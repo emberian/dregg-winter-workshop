@@ -52,6 +52,24 @@ impl<'a> WordGuest<'a> {
             .map_err(|e| format!("prove Studio words: {e:?}"))
     }
 
+    /// Additional evidence for a free Studio handover under the bound
+    /// account. The owner makes it at the same time as the ordinary proof.
+    /// Only the resulting transcript crosses the node boundary.
+    pub fn handover(&self, key: &super::CollectionKey, account: &Digest, piece: &super::Handover,
+                    held: &super::Held, sk: &[u8; 32], seed: [u8; 32]) -> Result<[Vec<u64>; 4], String> {
+        use super::{move_binding, move_program, moved, words4};
+        if !std::ptr::eq(self.source, move_program()) {
+            return Err("the registered guest is not Move".into());
+        }
+        let after = moved(&piece.before, piece.holder)?;
+        let context = move_binding(key, account, &[0;50], piece.number, [&piece.before, &after], &piece.envelope);
+        let input = [words4(sk), words4(&held.guard), held.blind].concat();
+        let proof = self.prove(&input, &piece.before.holder, &context, seed)?;
+        let public = piece.before.holder.map(u64::from);
+        crate::solana_squared::step::last_wire::hiding::streams(self.circuit(), &public, &context, &proof)
+            .map_err(|e| format!("Move transcript: {e:?}"))
+    }
+
     pub fn verify(&self, written: &[u8], binding: &Digest, proof: &Proof) -> Result<(), String> {
         let io: Vec<u64> = written.iter().copied().map(u64::from).collect();
         machine::record(&self.key, &io, binding, proof).map(|_| ())

@@ -10,6 +10,10 @@
 //! host allocation plan. The same verifier reads the same relative block alone at
 //! admission and again inside the closing proof.
 //!
+//! For shared bound accounts, SSQREG01 prefixes an SSQPRG01, SSQPRG02, or SSQPRG03
+//! block with a count and the ordered descriptor names. The checked output selects a
+//! member. The ledger authenticates the whole list via bound_vk.
+//!
 //! Two account key kinds are supported:
 //! - Unbound `ProvenKey::vk()` (`StateAbi { nargs: 4, nouts: 3 }`, closing lane 14):
 //!   state-only user programs; nonzero custody gains are refused here.
@@ -30,6 +34,8 @@ pub(crate) const VERIFIER_BOOK: &str = "verifier/verifier.sembook";
 const MAGIC: &[u8; 8] = b"SSQPRG01";
 const PACKED: &[u8; 8] = b"SSQPRG02";
 const PLANES: &[u8; 8] = b"SSQPRG03";
+const SHARED: &[u8; 8] = b"SSQREG01";
+const MAX_SHAPES: usize = 6; // seal, edit, scoped, trade, mint, move
 const OUTS_AT: usize = 19;
 const UNBOUND_OUTS: usize = 3;
 const BOUND_OUTS: usize = 17;
@@ -37,12 +43,13 @@ const BOUND_OUTS: usize = 17;
 #[derive(Clone, Debug)]
 pub struct ProgramCall {
     block: Arc<[u64]>,
+    shapes: Arc<[Root]>,
     // Only immutable proof data is cached. Always check the actual claim and instance.
     verified: Arc<OnceLock<Result<(), String>>>,
 }
 
 impl ProvenLeg {
-    /// Encode a single-shape program proof for wire transport. Works for
+    /// Encode a program proof. Multi-shape registries require the bound ABI. Works for
     /// both unbound `<4, 3>` (`ProvenKey::vk`) and bound `<4, 17>` (`ProvenKey::bound_vk`)
     /// registrations. The descriptor name and terms are recovered from the checked out record;
     /// the asset comes from the account's leg.
@@ -50,7 +57,10 @@ impl ProvenLeg {
         let name = self.shape.digest();
         let single = self.key.shapes == [name];
         let rights = self.key.shapes == [name, RIGHTS_MARK] && self.proof.statement.outs.len() == BOUND_OUTS;
-        if !(single || rights) || self.key.terms != self.proof.statement.args.as_slice() {
+        let shapes = if single || rights { &[][..] } else { &self.key.shapes[..] };
+        if self.key.terms != self.proof.statement.args.as_slice()
+            || (!single && !rights && (self.proof.statement.outs.len() != BOUND_OUTS || !shared(shapes, &name)))
+        {
             return Err(StepError::Shape("program registration"));
         }
         let block = self.shape.main_block(&self.proof.streams()?)?;
@@ -60,7 +70,7 @@ impl ProvenLeg {
                 return Err(StepError::Shape("program register padding"));
             }
         }
-        let bytes = encode(&block);
+        let bytes = wrap(encode(&block), shapes);
         if bytes.len() > ProgramCall::MAX_BYTES {
             return Err(StepError::Shape("program proof too large"));
         }
@@ -78,6 +88,24 @@ fn register_file(head: &[u64], n: usize) -> Option<usize> {
         return None;
     }
     Some(file)
+}
+
+fn shared(shapes: &[Root], name: &Root) -> bool {
+    (2..=MAX_SHAPES).contains(&shapes.len()) && shapes.contains(name)
+        && !shapes.contains(&RIGHTS_MARK) && !shapes.contains(&ZERO)
+        && shapes.iter().enumerate().all(|(i, d)| !shapes[..i].contains(d))
+}
+
+fn wrap(bytes: Vec<u8>, shapes: &[Root]) -> Vec<u8> {
+    if shapes.is_empty() { return bytes; }
+    let mut b = Vec::with_capacity(16 + shapes.len() * 32 + bytes.len());
+    b.extend(SHARED);
+    b.extend((shapes.len() as u64).to_le_bytes());
+    for x in shapes.as_flattened() {
+        b.extend(x.to_le_bytes());
+    }
+    b.extend(bytes);
+    b
 }
 
 // Each group of up to eight words has one u64 mask. Bit k is present
@@ -149,8 +177,28 @@ impl ProgramCall {
     pub const MAX_BYTES: usize = 8 + 8 * Self::MAX_WORDS;
 
     pub fn from_node_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > Self::MAX_BYTES {
+            return Err("program proof length".into());
+        }
+        let (shapes, bytes) = if let Some(rest) = bytes.strip_prefix(SHARED) {
+            let (count, rest) = rest.split_first_chunk::<8>().ok_or("missing shape count")?;
+            let n = u64::from_le_bytes(*count);
+            if !(2..=MAX_SHAPES as u64).contains(&n) {
+                return Err("program shape count".into());
+            }
+            let (names, raw) = rest.split_at_checked(32 * n as usize).ok_or("truncated program shapes")?;
+            let shapes: Arc<[Root]> = names
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .map(|bytes| std::array::from_fn(|i| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())))
+                .collect();
+            (shapes, raw)
+        } else {
+            (Arc::default(), bytes)
+        };
         let (tag, raw) = bytes.split_at_checked(8).ok_or("program proof format")?;
-        if bytes.len() > Self::MAX_BYTES || raw.len() < 32 * 8 {
+        if raw.len() < 32 * 8 {
             return Err("program proof length".into());
         }
         let mut words = raw.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
@@ -189,13 +237,21 @@ impl ProgramCall {
         if block[17] != (block.len() / 2) as u64 {
             return Err("program proof block length".into());
         }
-        let call = Self { block, verified: Default::default() };
-        call.record()?;
+        let call = Self { block, shapes, verified: Default::default() };
+        let out = call.record()?;
+        // 4 name words + 15 statement words + 4 terms + 17 outputs = 40 words.
+        // This extent is already register aligned. The pinned descriptor
+        // fixes the split between terms and outputs.
+        if !call.shapes.is_empty()
+            && (out.len() != 4 + OUTS_AT + BOUND_OUTS || !shared(&call.shapes, out[..4].try_into().unwrap()))
+        {
+            return Err("unregistered program shape".into());
+        }
         Ok(call)
     }
 
     pub fn node_bytes(&self) -> Vec<u8> {
-        encode(&self.block)
+        wrap(encode(&self.block), &self.shapes)
     }
 
     fn record(&self) -> Result<&[u64], String> {
@@ -215,7 +271,7 @@ impl ProgramCall {
         static BOOK: OnceLock<Result<SemVmProgram, String>> = OnceLock::new();
         let vm = BOOK.get_or_init(|| {
             let rooms = std::env::var_os("SSQ_L1_DIR").map(std::path::PathBuf::from).unwrap_or_else(||
-                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("../panzk-zkvm/artifacts/sem_vm/solana_squared_l1"));
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("artifacts/sem_vm/solana_squared_l1"));
             let file = rooms.parent().ok_or("missing verifier directory")?.join(VERIFIER_BOOK);
             let b = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             SemVmProgram::from_lean_book_bytes(&b).map_err(|e| format!("{}: {e:?}", file.display()))
@@ -243,9 +299,16 @@ impl ProgramCall {
         let mut pkey = ProvenKey { shapes: vec![name.try_into().unwrap()], terms: s[15..19].try_into().unwrap(), asset: moves.asset };
         // A marked key has exactly one descriptor and the rights marker.
         // The ledger selects the form, never a flag supplied by the caller.
-        if pkey.bound_vk() != *vk && pkey.vk() != *vk {
+        if !self.shapes.is_empty() {
+            pkey.shapes = self.shapes.to_vec();
+            if pkey.bound_vk() != *vk {
+                return Err("another bound registry".into());
+            }
+        } else if pkey.bound_vk() != *vk && pkey.vk() != *vk {
             pkey.shapes.push(RIGHTS_MARK);
-            if pkey.bound_vk() != *vk { return Err("unregistered bound program".into()); }
+            if pkey.bound_vk() != *vk {
+                return Err("unregistered bound program".into());
+            }
         }
         let cash = moves.lamports as u64;
         let amount = moves.amount as u64;
@@ -253,7 +316,7 @@ impl ProgramCall {
             return Err("program proof does not authorize this leg".into());
         }
         let bound = if pkey.bound_vk() == *vk {
-            if s.len() < OUTS_AT + BOUND_OUTS {
+            if s.len() < OUTS_AT + BOUND_OUTS || (!self.shapes.is_empty() && s.len() != OUTS_AT + BOUND_OUTS) {
                 return Err("bound program proof missing place outputs".into());
             }
             let place = Place { tx: *tx, nonce: *nonce, slot: *slot, key: *acct, inst: *inst };
@@ -288,11 +351,13 @@ impl ProgramCall {
         let Claim::Leg { tx, key, commitment, moves, before, nonce, slot, .. } = claim else {
             return Err(StepError::Refused);
         };
+        let name: &Root = self.record().map_err(|_| StepError::Refused)?[..4].try_into().unwrap();
+        let index = k.shapes.iter().position(|d| d == name).ok_or(StepError::Refused)?;
         let base = put(heap, self.block.iter().copied());
         let at = put(heap, k.shapes.iter().flatten().copied());
         let tag = if bound { BOUND } else { PROVED };
         Ok((tag, [*tx, *key, *commitment, moves.words(), *before, [*nonce, *slot, 0, 0],
-            chain(&k.shapes), k.terms, [base, 0, at, k.shapes.len() as u64]]))
+            chain(&k.shapes), k.terms, [base, index as u64, at, k.shapes.len() as u64]]))
     }
 }
 
@@ -311,6 +376,33 @@ mod tests {
         let call = ProgramCall::from_node_bytes(&bytes).unwrap();
         assert_eq!(call.node_bytes(), bytes);
         assert_eq!(call.record().unwrap().len(), 28);
+        let mut multi = block.clone();
+        multi.resize(80, 0);
+        multi[8] = 36;
+        multi[17] = 40;
+        multi[32..36].fill(2);
+        let shapes = [[1; 4], [2; 4]];
+        for file in [34, 35, 37, 38] {
+            let mut wrong = multi.clone();
+            wrong[8] = file;
+            assert!(ProgramCall::from_node_bytes(&wrap(encode(&wrong), &shapes)).is_err());
+        }
+        let encoded = wrap(encode(&multi), &shapes);
+        let call = ProgramCall::from_node_bytes(&encoded).unwrap();
+        assert_eq!(call.node_bytes(), encoded);
+        assert_eq!(call.record().unwrap().len(), 4 + OUTS_AT + BOUND_OUTS);
+        assert_eq!(&*call.shapes, &shapes);
+        for bad in [[[1; 4], [3; 4]], [[2; 4]; 2], [ZERO, [2; 4]], [RIGHTS_MARK, [2; 4]]] {
+            assert!(ProgramCall::from_node_bytes(&wrap(encode(&multi), &bad)).is_err());
+        }
+        for n in [0u64, 1, MAX_SHAPES as u64 + 1, u64::MAX] {
+            let mut bad = encoded.clone();
+            bad[8..16].copy_from_slice(&n.to_le_bytes());
+            assert!(ProgramCall::from_node_bytes(&bad).is_err());
+        }
+        for end in 0..encoded.len() {
+            assert!(ProgramCall::from_node_bytes(&encoded[..end]).is_err());
+        }
         // Trailing bytes / truncated bytes refused.
         assert!(ProgramCall::from_node_bytes(&bytes[..bytes.len() - 1]).is_err());
         assert!(ProgramCall::from_node_bytes(&[&bytes[..], &[0; 16]].concat()).is_err());
@@ -331,6 +423,36 @@ mod tests {
         let wire = encode(&big);
         assert_eq!(&wire[..8], PACKED);
         let restored = ProgramCall::from_node_bytes(&wire).unwrap();
+        let mut shared_big = big.clone();
+        shared_big[8] = 36;
+        shared_big[32..36].fill(2);
+        let wrapped = wrap(encode(&shared_big), &shapes);
+        assert_eq!(ProgramCall::from_node_bytes(&wrapped).unwrap().node_bytes(), wrapped);
+        assert!(ProgramCall::from_node_bytes(&wrap(wrapped, &shapes)).is_err());
+        // Registry prefix overhead (16 + 32*n bytes) counts toward MAX_BYTES.
+        let mut at_limit = vec![0u64; ProgramCall::MAX_WORDS];
+        at_limit[..32].copy_from_slice(&multi[..32]);
+        at_limit[8] = 36;
+        at_limit[17] = (at_limit.len() / 2) as u64;
+        at_limit[32..36].fill(2);
+        let bare_limit = encode(&at_limit);
+        assert_eq!(bare_limit.len(), ProgramCall::MAX_BYTES);
+        assert!(ProgramCall::from_node_bytes(&bare_limit).is_ok());
+        assert!(ProgramCall::from_node_bytes(&wrap(bare_limit, &shapes)).is_err());
+        // Packed block that fits alone, but overflows MAX_BYTES once prefixed.
+        let packed_n = 4 * ((ProgramCall::MAX_WORDS - 72) / 3) + 72;
+        let mut packed_limit = vec![0u64; packed_n];
+        packed_limit[..32].copy_from_slice(&multi[..32]);
+        packed_limit[8] = 36;
+        packed_limit[17] = (packed_limit.len() / 2) as u64;
+        packed_limit[32..36].fill(2);
+        let bare_packed = encode(&packed_limit);
+        assert_eq!(&bare_packed[..8], PACKED);
+        assert!(bare_packed.len() <= ProgramCall::MAX_BYTES);
+        assert!(ProgramCall::from_node_bytes(&bare_packed).is_ok());
+        let wrapped_packed = wrap(bare_packed, &shapes);
+        assert!(wrapped_packed.len() > ProgramCall::MAX_BYTES);
+        assert!(ProgramCall::from_node_bytes(&wrapped_packed).is_err());
         assert_eq!(&*restored.block, &big);
         assert_eq!(restored.node_bytes(), wire);
         assert!(ProgramCall::from_node_bytes(&wire[..wire.len() - 8]).is_err());
@@ -372,6 +494,15 @@ mod tests {
         let restored = ProgramCall::from_node_bytes(&wire).unwrap();
         assert_eq!(&*restored.block, &vault);
         assert_eq!(restored.node_bytes(), wire);
+        // SSQREG01 wrapping an SSQPRG03 (PLANES) block with exact 40-word bound record.
+        let mut shared_planes = vault.clone();
+        shared_planes[9] = (file / 2 - 20) as u64;
+        shared_planes[file - 40..file - 36].fill(2);
+        let wrapped_planes = wrap(encode(&shared_planes), &shapes);
+        assert_eq!(&wrapped_planes[16 + 64..16 + 72], PLANES);
+        let restored_planes = ProgramCall::from_node_bytes(&wrapped_planes).unwrap();
+        assert_eq!(&*restored_planes.block, &shared_planes);
+        assert_eq!(restored_planes.node_bytes(), wrapped_planes);
         let tail = wire.len() - 6 * (vault.len() - file);
         for (at, v) in [(264 + 8, 0), (tail - 1, 16)] {
             let mut bad = wire.clone();

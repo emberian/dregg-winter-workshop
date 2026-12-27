@@ -616,24 +616,19 @@ mod tests {
         let held = studio.envelopes[0].open(&wallet, &pk, &studio.records[0]).unwrap();
         let moved = studio.transfer(&account, &[0; 50], 0, &held, &sk, &to, profile, &[9; 32], [10; 32]).unwrap();
         assert!(Candidate::studio(pins, keys, AT, before, &moved, profile).is_err());
-        let binding = Binding { nonce: AT.nonce + 1, slot: AT.slot + 1, ..AT };
+        let (mut batch, registry, shapes) = bound_batch(c.after());
+        let salt = [9;4];
+        let binding = Binding::for_batch(&batch, AT.account, salt).unwrap();
         let transfer = Candidate::studio(pins, keys, binding, c.after(), &moved, profile).unwrap();
         refuses_guest_omission(&transfer, keys.0[3]);
-        use crate::solana_squared::collection::{CollectionMove, move_binding, move_program, words4, word_guest::WordGuest};
-        use crate::solana_squared::step::last_wire::hiding;
+        use crate::solana_squared::collection::{CollectionMove, move_program, word_guest::WordGuest};
         let CollectionMove::Transfer(t) = &moved.action else { unreachable!() };
-        let p = &t.piece;
-        let after = crate::solana_squared::collection::moved(&p.before, p.holder).unwrap();
-        let context = move_binding(&moved.key, &account, &[0;50], p.number, [&p.before, &after], &p.envelope);
-        let input = [words4(&sk), words4(&held.guard), held.blind].concat();
         let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("artifacts/rvlift_art/gen_art_move");
         let key = std::fs::read(path.join("guest.words.slbc")).unwrap();
         let order = std::fs::read(path.join("guest.words.slrn")).unwrap();
         let pin = WordGuest::registration(move_program(), &key, &order);
         let guest = WordGuest::load(move_program(), &key, &order, &pin).unwrap();
-        let proof = guest.prove(&input, &p.before.holder, &context, [37;32]).unwrap();
-        let public = p.before.holder.map(u64::from);
-        let ss = hiding::streams(guest.circuit(), &public, &context, &proof).unwrap();
+        let ss = guest.handover(&moved.key, &account, &t.piece, &held, &sk, [37;32]).unwrap();
         let mut arena = transfer.arena.clone();
         arena[10] = descriptor.append_main_block(&mut arena, &ss).unwrap();
         let run = transfer.execute(arena).unwrap();
@@ -645,6 +640,8 @@ mod tests {
         let close = transfer.prove_studio(&descriptor, &ss, [42;32]).unwrap();
         close.verify().unwrap();
         assert_eq!(close.statement.outs, binding.outputs());
+        let leg = transfer.append_bound(&mut batch, salt, &registry, &shapes[1], close).unwrap();
+        checked_wire(&batch, &leg, 1);
         studio.take(&account, &[0; 50], &moved, profile).unwrap();
         assert_eq!(transfer.after(), Frame { studio: short(&studio.state().commitment()), ..before });
     }
@@ -681,11 +678,62 @@ mod tests {
         assert!(batch.claims().is_empty());
     }
 
+    fn bound_batch(pre: Frame) -> (Batch, ProvenKey, [Descriptor; 2]) {
+        use crate::solana_squared::step::{Ledger, account, last_wire::tests::descriptor};
+        let shapes = [descriptor("directory_seal"), descriptor("studio_move_bound")];
+        let key = ProvenKey { terms: pre.config, shapes: shapes.iter().map(Descriptor::digest).collect(), asset: 0 };
+        let l = Ledger::genesis(vec![(AT.account, account(&key.bound_vk(), &pre.commitment()))], &[]).unwrap();
+        let mut b = Batch::new(AT.instance, &l);
+        b.tick();
+        (b, key, shapes)
+    }
+
+    // Exercise the same relative verifier block that the remote prover
+    // receives. Slot one must survive transport, not default to zero.
+    fn checked_wire(batch: &Batch, leg: &ProvenLeg, which: u64) {
+        use super::super::{Keys, ORDERS, ProgramCall, SHAPE, Shown, closing_book};
+        use crate::solana_squared::step::{fold::ROOMS, last_wire::tests::descriptor};
+        let claim = &batch.claims()[0];
+        let bytes = leg.node_bytes().unwrap();
+        assert_eq!(&bytes[..8], b"SSQREG01");
+        let call = ProgramCall::from_node_bytes(&bytes).unwrap();
+        // Verify exact 40-word bound statement extent (FILE - OUT in cells == 20).
+        let start = 88; // 16-byte SSQREG01 header + 2*32-byte registry + 8-byte block magic
+        let file = u64::from_le_bytes(bytes[start + 64..start + 72].try_into().unwrap());
+        let out = u64::from_le_bytes(bytes[start + 72..start + 80].try_into().unwrap());
+        assert_eq!(2 * (file - out), 40);
+        call.check_node(batch.instance(), claim).unwrap();
+        let (lane, words) = call.append(batch.instance(), &mut vec![], claim).unwrap();
+        assert_eq!((lane, words[8][1], words[8][3]), (18, which, 2));
+        assert!(call.check_node(&[99;4], claim).is_err());
+        let mut other = bytes.clone();
+        other[16..80].rotate_left(32); // same names in a different order
+        // Framing stays valid, but binding against the ledger key fails.
+        let reordered = ProgramCall::from_node_bytes(&other).unwrap();
+        assert!(reordered.check_node(batch.instance(), claim).is_err());
+        assert!(ProgramCall::from_node_bytes(&bytes[80..]).unwrap().check_node(batch.instance(), claim).is_err());
+        assert!(ProgramCall::from_node_bytes(&bytes[..80]).is_err());
+        // Close the multi-shape bound leg in ClosingBook lane 18 and reject the reversed registry.
+        let keys = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), ROOMS.map(descriptor));
+        let child = batch.proving_tape().prove_child("small", [5; 32]).unwrap();
+        let closed = closing_book().run(batch.instance(), &keys, &child, &[Shown::Transmitted(claim, &call)]).unwrap();
+        assert_eq!(closed.statement.outs[1..5], ZERO);
+        assert!(closing_book().run(batch.instance(), &keys, &child, &[Shown::Transmitted(claim, &reordered)]).is_err());
+        let mut corrupt = bytes;
+        // Change the first absorbed word after the descriptor.
+        let offset = 8 * u64::from_le_bytes(corrupt[start+32..start+40].try_into().unwrap()) as usize;
+        corrupt[start+offset] ^= 1;
+        assert!(ProgramCall::from_node_bytes(&corrupt).and_then(|c| c.check_node(batch.instance(), claim)).is_err());
+    }
+
     #[test]
     fn composite_seal_has_a_real_bound_proof() {
         let d = Directory::genesis([42; 50], 16);
-        let r = Replay::new(&d, &Clock, &Action::SealBatch(AT.slot)).unwrap();
-        let c = Candidate::directory(PINS, AT, frame(&d), [META; 2], &r).unwrap();
+        let (mut batch, registry, shapes) = bound_batch(frame(&d));
+        let salt = [7;4];
+        let here = Binding::for_batch(&batch, AT.account, salt).unwrap();
+        let r = Replay::new(&d, &Clock, &Action::SealBatch(here.slot)).unwrap();
+        let c = Candidate::directory(PINS, here, frame(&d), [META; 2], &r).unwrap();
         let (_, public) = r.opening().unwrap();
         assert_eq!(public[0], r.witness[1]);
         assert_eq!(public[1..5], r.witness[1006..1010]);
@@ -694,14 +742,16 @@ mod tests {
         assert_eq!(c.after(), frame(&after));
         let proof = c.prove(None, [7; 32]).unwrap();
         proof.verify().unwrap();
-        assert_eq!(proof.statement.outs, AT.outputs());
+        assert_eq!(proof.statement.outs, here.outputs());
         assert_eq!(proof.statement.settled_root, frame(&after).commitment());
         for i in [9, 12, 16, 20, 24, 28, 32, 36, 40, 52 + 1, 52 + 2, 52 + 4 + 21, 52 + 1006, 52 + 1331] {
             let mut arena = c.arena.clone();
             arena[i] ^= 1;
             assert_ne!(run(&c, arena).statement.outcome, SemOutcome::Ok, "accepted word {i}");
         }
-        let mut wrong = proof;
+        let leg = c.append_bound(&mut batch, salt, &registry, &shapes[0], proof).unwrap();
+        checked_wire(&batch, &leg, 0);
+        let mut wrong = leg.proof;
         wrong.statement.outs[8] += 1;
         assert!(wrong.verify().is_err());
     }
