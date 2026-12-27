@@ -985,6 +985,12 @@ pub fn exit_data(amount: u64, recipient: &Address) -> Vec<u8> {
     [&[1][..], &amount.to_le_bytes(), recipient].concat()
 }
 
+/// The instances that `message` gives accounts to or takes them back from.
+pub(super) fn below_of(message: &[u8]) -> Result<Vec<Address>, String> {
+    let child = |m| if let Move::Down { child, .. } | Move::Up { child, .. } = m { Some(child) } else { None };
+    Ok(moves(&parse(message)?)?.into_iter().filter_map(child).collect())
+}
+
 /// What `message` pays account `child` as deposits, and what it pays out of it.
 pub fn bridged_with(message: &[u8], child: &Address) -> Result<(Vec<Deposit>, Vec<Exit>), String> {
     let (mut deposits, mut paid) = (Vec::new(), Vec::new());

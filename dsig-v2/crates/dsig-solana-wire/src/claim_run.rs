@@ -159,6 +159,8 @@ const OPENS: u64 = 5;
 const SHIELDED: u64 = 6;
 /// A leg of private notes gave a pool an order, and nothing else is taken before the pool's leg.
 pub const ORDERED: u64 = 7;
+/// A leg of a child ledger was shown ([`step_child`]), and nothing else is taken before the evidence of the transaction that it is of.
+const AWAITS: u64 = 8;
 
 /// Compute units of the work, over what it costs.
 use price::BLOCK;
@@ -269,6 +271,9 @@ pub struct Head {
     frame: [[u64; 6]; FRAMES],
     // The order that a leg of private notes gave a pool, in the phase `ORDERED`.
     order: shielded::Order,
+    /// In the phase [`AWAITS`] and until the evidence is there, the transaction that it has to be of, and the child whose leg waits.
+    awaits: Dg,
+    child: Dg,
 }
 
 pub const HEAD: usize = size_of::<Head>();
@@ -780,6 +785,11 @@ impl Head {
         crossing::per_byte([u64_at(rent, 0), u64_at(rent, 8)]).is_some_and(|n| here.is_some_and(|here| n <= here))
     }
 
+    /// Nothing is under way, but for a child's leg that waits for the evidence of its transaction.
+    fn takes_message(&self) -> Res {
+        if self.magic == MAGIC && matches!(self.phase, IDLE | AWAITS) { Ok(()) } else { Err(Refused::State) }
+    }
+
     fn idle(&self) -> Res {
         if self.magic == MAGIC && self.phase == IDLE { Ok(()) } else { Err(Refused::State) }
     }
@@ -905,6 +915,10 @@ pub fn proven_leg(h: &mut Head, data: &[u8], check: &[u64]) -> Res {
 /// step code, and `VkDesc::Step` key are derived on-chain from the parent's authenticated `h.chain`
 /// and `h.inst`, and the child's deposits, exits, lamport delta, and parent transaction digest are
 /// recomputed directly from `m[..msg_len]`.
+///
+/// That an account which goes down was sealed by its program, and who signed the message, is shown by the evidence of the message alone ([`Tx`]). A batch leaves
+/// a claim of that only where the transaction writes an account of Solana, and which of the message's accounts are written is not to be seen here: one may be named as
+/// a program, or have a leg of its own. So the claims wait for the evidence of this very transaction ([`AWAITS`]): without it they are of no use to a vault.
 pub fn step_child(
     h: &mut Head,
     m: &[u8],
@@ -1130,6 +1144,7 @@ pub fn step_child(
     let blocks = [tx, child_key, b.post, [lamports as u64, 0, 0, 0], b.pre, child_vk, h.inst, [1, nonce, slot, 0]];
     h.foreign += 1;
     h.holds(&blocks);
+    (h.awaits, h.child, h.phase) = (tx, child_key, AWAITS);
     Ok(())
 }
 
@@ -1432,7 +1447,7 @@ pub struct Tx<'a> {
 
 /// Write into the memory of claims with nothing under way: a message, and at [`data_at`] the accounts as they were.
 pub fn write(h: &Head, m: &mut [u8], at: usize, b: &[u8]) -> Res {
-    h.idle()?;
+    h.takes_message()?;
     m.get_mut(at..at + b.len()).ok_or(Refused::Memory)?.copy_from_slice(b);
     Ok(())
 }
@@ -1500,7 +1515,7 @@ fn plan<'a>(h: &Head, b: &'a [u8], calls: usize) -> Res<(Message<'a>, u64, u64)>
 /// it takes in. Without `signed` the message is one that an entry of the queue ordered: the claim says so (Lean `EvItem.posted`), and only a
 /// transaction that the entry opened has a claim that does, so nobody's word is taken here for its signers.
 pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: Option<impl Fn(&Key, &[u8]) -> bool>) -> Res {
-    h.idle()?;
+    h.takes_message()?;
     if h.solana != 1 {
         return Err(Refused::Chain);
     }
@@ -1740,6 +1755,15 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// The leg of the child that an account goes down to or comes up from. What comes up is what the exits of the child's proved batch say, and what goes down is its entry: so
+    /// it is the one whose leg waits for this evidence ([`step_child`]), and not an account under another key, whose holder would say what comes.
+    fn below(&mut self, child: &Dg) -> Res<&mut Call> {
+        if self.h.awaits == ZERO || self.h.child != *child {
+            return Err(Refused::Rule);
+        }
+        self.call(child).ok_or(Refused::Rule)
+    }
+
     fn call(&mut self, key: &Dg) -> Option<&mut Call> {
         let n = self.h.calls as usize;
         self.h.call[..n].iter_mut().find(|c| c.key == *key)
@@ -1891,9 +1915,7 @@ impl<'a> Tx<'a> {
     /// Move an account that its program sealed for `child` down into that child ledger, leaving a
     /// 96-byte `BELOW` shell with its original departure mark (`evidence.rs` `Move::Down`).
     fn down(&mut self, index: usize, child: Dg, amount: u64, what: Dg) -> Res {
-        if self.call(&child).is_none() {
-            return Err(Refused::Rule);
-        }
+        self.below(&child)?;
         let i = *self.image(index).ok_or(Refused::Account)?;
         let at = i.at as usize;
         let data = &self.m[at..at + i.len as usize];
@@ -1923,9 +1945,7 @@ impl<'a> Tx<'a> {
     /// Restore an account from its `BELOW` shell using the matching unused entry in the `brought`
     /// table (`m[h.data..h.input]`) (`evidence.rs` `Move::Up`).
     fn up(&mut self, index: usize, key: Key, child: Dg, amount: u64, is_account: bool, exit_data: Dg) -> Res {
-        if self.call(&child).is_none() {
-            return Err(Refused::Rule);
-        }
+        self.below(&child)?;
         let i = *self.image(index).ok_or(Refused::Account)?;
         let at = i.at as usize;
         if i.mark == 0
@@ -1962,8 +1982,8 @@ impl<'a> Tx<'a> {
         let (used_off, owner, dstart, dlen) = found.ok_or(Refused::Account)?;
         let is_digest = if is_account { exit_data } else { shell_what };
         let payload = &self.m[dstart..dstart + dlen];
+        // A token program has back only what left as its account: another's tokens would not be in the ledger's record of it ([`crossing::may_own`]).
         let may_own = owner == SYSTEM
-            || owner == TOKEN
             || self.h.program[..self.h.programs as usize].contains(&dg(&owner))
             || owner == shell_owner;
         if crossing::marked(i.mark - 1, &owner, payload) != is_digest || !may_own || dlen > i.cap as usize {
@@ -2006,6 +2026,11 @@ impl<'a> Tx<'a> {
         for c in calls {
             tx = compress(&tx, &c.key);
         }
+        // The evidence that a child's leg waits for is of the leg's own transaction, so of its message.
+        if self.h.awaits != ZERO && self.h.awaits != tx {
+            return Err(Refused::Signature);
+        }
+        (self.h.awaits, self.h.child) = (ZERO, ZERO);
         let mut x = compress(&ZERO, &tx);
         if self.h.ordered == 1 {
             x = compress(&x, &[10, 0, 0, 0]);
@@ -3160,6 +3185,98 @@ mod tests {
         code[19..27].copy_from_slice(&3u64.to_le_bytes());
         code[27] = 1;
         code
+    }
+
+    /// An account that goes down into a child in a message which names it as an instruction's program, so that it is not written: the transaction has the child's leg alone,
+    /// its batch leaves no claim of evidence, and nobody has asked whether a program sealed the account. The leg is shown, and the claims are of no use to a vault.
+    #[test]
+    fn a_childs_leg_waits_for_the_evidence_of_its_message() {
+        use crate::keccak::HostKeccak256 as H;
+        let words = (space(64, 64, 0, 0) + 1024).div_ceil(8);
+        let mut backing = vec![0u64; words];
+        // SAFETY: aligned `u64` slice viewed as mutable bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), words * 8) };
+        let (h, m) = split(buf).unwrap();
+        let (vault, book) = ([2u8; 32], [0x11u8; BOOK]);
+        let (none, token, profile, rent) = (0u32.to_le_bytes(), TOKEN, [0u8], RENT);
+        let stack = 64u32.to_le_bytes();
+        let data = [&stack[..], &stack, &book, &[1], &none, &none, &token, &profile, &rent, &[0]].concat();
+        open(h, m, &[1; 32], &vault, &data, 0, |_| None).unwrap();
+
+        let (child, made_up) = ([0xC1u8; 32], [0xA1u8; 32]);
+        let id = wide(&chain(&[h.inst, dg(&child), [13, 0, 0, 0]]));
+        let below = digest50_framed(b"solana-squared.chain/v1", &[&id, &[], &[], &[], &token, &profile, &rent]);
+        let inst = short(&digest50_framed(b"solana-squared.step-instance/v1", &[&digest50_framed(b"solana-squared.step-solana/v1", &[&id, &below]), &book]));
+
+        // Tokens that no mint made, under a digest that no program sealed.
+        let what = crossing::marked(0, &TOKEN, &[0xFF; 165]);
+        let down = [&[5][..], &0u64.to_le_bytes(), bytes(&what)].concat();
+        let lifetime = [&bytes50(&h.chain)[..24], &[0; 8]].concat();
+        let msg = [&[1, 0, 1, 3][..], &child, &made_up, &BRIDGE, &lifetime, &[2, 2, 2, 1, 0, down.len() as u8], &down, &[1, 0, 0]].concat();
+
+        // The finished check of the child's batch, which took the account in.
+        let entry = Crossing { to: dg(&made_up), n: 0, kind: ACCOUNT, data: carried(&dg(&made_up), &what) };
+        let mut check = vec![0u64; machine::c::LEN + machine::STATEMENT_WORDS + settle::WORDS];
+        (check[machine::c::MAGIC], check[machine::c::PHASE]) = (machine::CHECK_MAGIC, machine::DONE);
+        let key: Dg = [5, 6, 7, 8];
+        check[machine::c::KEY..machine::c::PHASE].copy_from_slice(&key);
+        let st = &mut check[machine::c::LEN..];
+        st[4..8].copy_from_slice(&[21; 4]);
+        st[11..15].copy_from_slice(&[22; 4]);
+        st[15..19].copy_from_slice(&inst);
+        st[24..28].copy_from_slice(&chain_from(ZERO, &entry.blocks(1)));
+
+        let named = settle::name(&H, &h.inst, bytes(&key));
+        let step = [&child[..], &(msg.len() as u16).to_le_bytes(), &0u64.to_le_bytes(), &9u64.to_le_bytes(), &book, &none, &none, &none, &token, &profile, &rent, &32u32.to_le_bytes(), bytes(&key)].concat();
+        write(h, m, 0, &msg).unwrap();
+        step_child(h, m, &H, &named, &step, &check, None).unwrap();
+        let (claims, own) = (h.claims, h.inst);
+        assert!(!shows(h, &dg(&vault), &own, &claims), "a child's leg without evidence of its message");
+        // Nothing else is taken meanwhile.
+        assert_eq!(number(h, 1), Err(Refused::State));
+        assert_eq!(step_child(h, m, &H, &named, &step, &check, None), Err(Refused::State));
+        // The evidence asks for the signatures, and then for the account, which nothing here is.
+        let begins = [&(msg.len() as u16).to_le_bytes()[..], &0u32.to_le_bytes(), &9u64.to_le_bytes(), &child, bytes(&[22; 4]), &0u64.to_le_bytes()].concat();
+        write(h, m, 0, &msg).unwrap();
+        assert_eq!(begin(h, m, &begins, Some(|_: &Key, _: &[u8]| false)), Err(Refused::Signature));
+        begin(h, m, &begins, Some(|_: &Key, _: &[u8]| true)).unwrap();
+        let mut tx = Tx::of(h, m, |_, _| None, |_| true);
+        let end = (0..16).find_map(|_| tx.go(None, 10_000_000).err());
+        assert_eq!(end, Some(Refused::Account));
+        assert!(!shows(h, &dg(&vault), &own, &claims));
+    }
+
+    /// An account goes down to, and comes up from, the child whose leg waits alone. Beside a leg of a signer's key it would come up as whatever its holder writes.
+    #[test]
+    fn an_account_moves_only_to_the_child_whose_leg_waits() {
+        let words = (space(64, 64, 0, 0) + 1024).div_ceil(8);
+        let mut backing = vec![0u64; words];
+        // SAFETY: aligned `u64` slice viewed as mutable bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), words * 8) };
+        let (h, m) = split(buf).unwrap();
+        h.magic = MAGIC;
+        let (child, other, owner) = ([1u64, 2, 3, 4], [5u64, 6, 7, 8], [0x33u8; 32]);
+        (h.calls, h.images) = (1, 1);
+        let mut run = |leg: Dg, waits: Dg, owner: Key, from: Key| {
+            h.call[0] = Call { key: leg, commitment: ZERO, lamports: 0, flow: 0 };
+            (h.awaits, h.child) = (if waits == ZERO { ZERO } else { [9; 4] }, waits);
+            (h.programs, h.program[0]) = (1, dg(&[0x33; 32]));
+            let what = crossing::marked(6, &owner, &[7; 8]);
+            let at = data_at(64, 64);
+            m[at..at + 32].copy_from_slice(bytes(&leg));
+            m[at + 32..at + 64].copy_from_slice(&from);
+            let table = [&1u32.to_le_bytes()[..], &[0], &[0xA1; 32], &owner, &8u32.to_le_bytes(), &[7; 8]].concat();
+            m[at + 96..at + 96 + table.len()].copy_from_slice(&table);
+            (h.data, h.input) = ((at + 96) as u64, (at + 96 + table.len()) as u64);
+            h.image[0] = Image { index: 1, lamports: 0, owner: dg(&crossing::BELOW), at: at as u64, len: 96, cap: 96, there: 1, mark: 7, laid: 0, was: [0; 2], aside: [0; 2], old: ZERO, new: ZERO };
+            Tx::of(h, m, |_, _| None, |_| true).up(1, [0xA1; 32], leg, 0, true, what)
+        };
+        assert_eq!(run(child, child, owner, owner), Ok(()));
+        assert_eq!(run(other, ZERO, owner, owner), Err(Refused::Rule));
+        assert_eq!(run(other, child, owner, owner), Err(Refused::Rule));
+        // Tokens come up only where a token account went down.
+        assert_eq!(run(child, child, TOKEN, owner), Err(Refused::Rule));
+        assert_eq!(run(child, child, TOKEN, TOKEN), Ok(()));
     }
 
     #[test]

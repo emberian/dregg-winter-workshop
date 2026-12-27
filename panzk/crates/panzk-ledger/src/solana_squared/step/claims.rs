@@ -19,6 +19,7 @@
 
 use dsig_solana_wire::ledger_run::Crossing;
 use super::super::evidence::{
+    below_of,
     Aside, Chain, Exit, Form, Marks, Proof, SolanaProof, StepChain, Stripped, Verifier, Walked, World, exits_of, ledger_accounts, message_accounts, signers_of, step_account_of,
     step_consent, tx_digest,
 };
@@ -316,6 +317,18 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
             (_, Proof::Proven(t)) if !rights.contains_key(&i) => t.check_node(&of.instance(), c),
             (_, Proof::Mosaic(t)) if !rights.contains_key(&i) => t.check_node(c),
             (_, Proof::OwingPort(_)) => Ok(()),
+            // A child takes from the message who signs its calls, and that an account was sealed by its program. The evidence of the message shows both, and a batch leaves that
+            // claim only where the transaction writes an account of Solana.
+            (Claim::Leg { tx, .. }, Proof::Step(_)) if !claims[i + 1..].iter().any(|c| matches!(c, Claim::Evidence { tx: of, .. } if of == tx)) => {
+                Err("a child's leg without the evidence of its transaction".into())
+            }
+            (Claim::Evidence { tx, .. }, Proof::Solana(p))
+                if !below_of(&p.message)?.iter().all(|k| {
+                    claims[..i].iter().zip(proofs).any(|x| matches!(x, (Claim::Leg { tx: of, key, .. }, Proof::Step(_)) if of == tx && *key == short(&solana_key(k))))
+                }) =>
+            {
+                Err("an account into or from what is no child that settles here".into())
+            }
             _ => check(&v, solana, c, p, rights.get(&i)),
         };
         if let Err(e) = shown && !checked::pending() {
