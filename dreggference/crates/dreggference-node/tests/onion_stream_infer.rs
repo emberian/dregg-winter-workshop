@@ -179,7 +179,15 @@ struct RoundTrip {
     evidence: Option<PendingPackedDispute58Evidence>,
 }
 
-fn round_trip(client: &mut Client<'_>, onion: &mut OnionStreamClient, x: &[i8], rows: usize) -> RoundTrip {
+struct Prepared {
+    session: StreamSession,
+    query: dark_pouw::stream_reinspire::PackedStreamBatchQuery,
+    pending: dark_pouw::stream_reinspire::PackedStreamPending,
+    auth: WorkerQueryAuth,
+    frames: [DrgBinFrame; 2],
+}
+
+fn prepare(client: &mut Client<'_>, x: &[i8], rows: usize) -> Prepared {
     let p = client.plp.base.params;
     let session = StreamSession::new_single(&p, &CRS, &SeedSource::OsEntropy).unwrap();
     let (query, pending) = session.query_packed_rows(&client.plp, x, rows).unwrap();
@@ -211,6 +219,12 @@ fn round_trip(client: &mut Client<'_>, onion: &mut OnionStreamClient, x: &[i8], 
         DrgBinFrame { stream_id: 1, op: OP_STAGE_PACKED_KSK, flags: FLAG_PACKED_MULTI_ROW, matrix_idx: 0, payload: stage },
         DrgBinFrame { stream_id: 2, op: OP_QUERY_PACKED_COMPACT, flags: FLAG_PACKED_MULTI_ROW, matrix_idx: LAYER as u16, payload: q },
     ];
+    Prepared { session, query, pending, auth, frames }
+}
+
+fn round_trip(client: &mut Client<'_>, onion: &mut OnionStreamClient, prepared: Prepared, rows: usize) -> RoundTrip {
+    let Prepared { session, query, pending, auth, frames } = prepared;
+    let upload = &session.upload()[0];
     let up_bytes: usize = frames.iter().map(|f| FRAME_HEADER_LEN + f.payload.len()).sum();
 
     let expect_len = packed_query_reply_len(rows, client.plp.base.n_cols)
@@ -352,6 +366,24 @@ fn run_stream(rows: usize, w: IntWeight, court: Option<Arc<CourtFixture>>) {
         serve(&serving, served_by_hub.fetch_add(1, Ordering::SeqCst), request)
     }));
 
+    // Two providers hold the public weights; each sees one additive share of the client's probes.
+    let shares = PackedDirectStreamSketch::sample_probe_shares(&plp, 2, 2, &SeedSource::OsEntropy).unwrap();
+    let images: Vec<_> = shares.iter().map(|sh| PackedDirectStreamSketch::probe_images(&plp, &w, sh).unwrap()).collect();
+    let sketch = PackedDirectStreamSketch::from_linear_shares(&plp, &shares, &images).unwrap();
+    let mut client = Client { plp, mask: &mask, sketch, sk: Ed448SigningKey::from_seed([0x1c; 57]), worker_key, seq: 0, court_worker };
+
+    let x: Vec<i8> = (0..rows * w.k).map(|i| ((i * 13 + 5) % 15) as i8 - 7).collect();
+    let xi: Vec<i64> = x.iter().map(|&v| v as i64).collect();
+    let truth: Vec<i64> = exact_int_gemm(&xi, &w.w, rows, w.k, w.n).into_iter().map(|v| v as i64).collect();
+
+    // Both worker and entry sockets expire after 30 seconds of silence. Compute the
+    // projections, reference product and both independent queries before
+    // starting any conveyor, before its worker starts waiting on TCP.
+    let t = Instant::now();
+    let first = prepare(&mut client, &x, rows);
+    let prepared_s = t.elapsed().as_secs_f64();
+    let second = prepare(&mut client, &x, rows);
+
     let (t_start, t_end) = (0u32, 400u32);
     let mut conveyors = Vec::with_capacity(n);
     let mut circuits = Vec::with_capacity(n);
@@ -388,19 +420,9 @@ fn run_stream(rows: usize, w: IntWeight, court: Option<Arc<CourtFixture>>) {
     let coded = CodedMultiCircuitConveyor::from_circuits(circuits, params, class).unwrap();
     let entries = conveyors.iter().map(|c| c.connect().unwrap()).collect();
     let mut onion = OnionStreamClient::new(coded, entries, class, params, FIRST_TICK).unwrap();
-    // Two providers hold the public weights; each sees one additive share of the client's probes.
-    let shares = PackedDirectStreamSketch::sample_probe_shares(&plp, 2, 2, &SeedSource::OsEntropy).unwrap();
-    let images: Vec<_> = shares.iter().map(|sh| PackedDirectStreamSketch::probe_images(&plp, &w, sh).unwrap()).collect();
-    let sketch = PackedDirectStreamSketch::from_linear_shares(&plp, &shares, &images).unwrap();
-    let mut client = Client { plp, mask: &mask, sketch, sk: Ed448SigningKey::from_seed([0x1c; 57]), worker_key, seq: 0, court_worker };
-
-    let x: Vec<i8> = (0..rows * w.k).map(|i| ((i * 13 + 5) % 15) as i8 - 7).collect();
-    let xi: Vec<i64> = x.iter().map(|&v| v as i64).collect();
-    let truth: Vec<i64> = exact_int_gemm(&xi, &w.w, rows, w.k, w.n).into_iter().map(|v| v as i64).collect();
-
     let t = Instant::now();
-    let honest = round_trip(&mut client, &mut onion, &x, rows);
-    let honest_s = t.elapsed().as_secs_f64();
+    let honest = round_trip(&mut client, &mut onion, first, rows);
+    let honest_s = prepared_s + t.elapsed().as_secs_f64();
     assert_eq!(honest.result.as_deref(), Ok(truth.as_slice()));
     assert_eq!(honest.sk_reads, 1);
     assert!(honest.evidence.is_none());
@@ -409,7 +431,7 @@ fn run_stream(rows: usize, w: IntWeight, court: Option<Arc<CourtFixture>>) {
         assert!(honest.fwd_ticks > 1 && honest.reply_ticks > 1);
     }
 
-    let liar = round_trip(&mut client, &mut onion, &x, rows);
+    let liar = round_trip(&mut client, &mut onion, second, rows);
     assert_eq!(liar.result, Err(StreamReject::Direct));
     assert_eq!(liar.sk_reads, 0, "a signed lie is rejected before any secret read");
     assert!(client.sketch.is_retired());
