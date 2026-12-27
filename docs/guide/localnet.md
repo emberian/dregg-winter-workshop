@@ -30,19 +30,21 @@ scripts/emit-all --run solana-squared-node
 
 The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took an hour and forty minutes for it, on eight threads of a desktop of 2020 (Core i7-10700KF) with other builds beside it, under a limit of 14 GB of memory: 42 minutes for the Lean projects and the rest for the jobs. The keys of roots, which came to it the same day, take seven more, and the node 12 to 22. The clone then has 29 GB, and the tools in your home directory 10. To take in two hours of changes to `main` took half an hour. Up to four jobs run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
 
-`--run` finds the jobs from the crate's own sources, and from the list in its `Cargo.toml` of what its programs read when they run. `--for` leaves the latter out: that is enough for a network that settles by signatures, and to [follow](following.md) one. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
+`--run` finds the jobs from the crate's own sources, and from the list in its `Cargo.toml` of what its programs read when they run. Use `--run` for the proof network. `--for` omits the runtime files and suffices to [follow](following.md) a network. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
 
 ## Start it
 
 ```sh
 (cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
+(cd dsig-v2/crates/dsig-solana-sbf && cargo build-sbf --arch v3 -- --locked)
+export DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
 cargo build --release --locked -p solana-squared-node
 
 target/release/solana-squared localnet up --dir net \
   --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
 
-`$SOLANA_SQUARED_SBF_SO` can name the program instead of `--program`. When neither does, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
+The default pool needs `DSIG_SOLANA_SBF_SO` for its private-note proofs. `$SOLANA_SQUARED_SBF_SO` can name the vault program instead of `--program`. When neither does, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
 command says which are missing and starts nothing. The directory must not hold a network already: keys are never written over.
 
 That starts thirteen processes:
@@ -62,18 +64,18 @@ That starts thirteen processes:
 |---|---|---|
 | `--committee-size` | 4 | Members |
 | `--fault-bound` | 1 | Members that may be corrupt |
-| `--profile` | `one-sequencer` | Or `samasika`: [many producers](#many-producers) and sealed orders |
+| `--profile` | `one-sequencer` | `samasika` and `alpenglow` start [many producers](#many-producers) with sealed orders |
 | `--producers` | none | Stakes, as `keygen` has them. The producers are the committee then |
 | `--slot-orders`, `--lattice-tibe`, `--no-lattice-tibe`, `--seats`, `--slot-len`, `--max-seqs`, `--no-pool`, `--program-id`, `--trampoline-program-id`, `--relays` | as `keygen` | They go before what the profile says (`--lattice-tibe` defaults on for proof-settled multi-member networks with 0 `.reg` files; pass `--no-lattice-tibe` for legacy `.reg` slot keys; `--relays` defaults to `2` seat-vouched relays when `n >= 3`, or `0` for none) |
 | `--provers` | 2 | |
-| `--execution` | `committee-fast-path` | Or `step-ledger-run`, `l1-proof`: [the kinds of vault](architecture.md#two-kinds-of-vault) |
-| `--solana-program` | none | `<address>=<its .so>`, once for each Solana program that the ledger runs |
-| `--layers` | none | `crossing_counter.so`: the ledger runs that program, and a process shows an account of it going into a child network and home |
-| `--no-agent` | off | A network with producers that a committee settles begins with an agent that nobody has the key of. This leaves it out. A network of one sequencer never has one: an agent's episode waits for the random draw of a block, which producers make |
+| `--execution` | `l1-proof` | All profiles use the `venues` room by default. For direct execution use `step-ledger-run`. See [the kinds of vault](architecture.md#two-kinds-of-vault) |
+| `--solana-program` | none | The proof network does not run guest Solana programs |
+| `--layers` | none | The counter example requires guest program support |
+| `--no-agent` | off | Skip agent seeding. The default proof network starts without an agent |
 | `--name`, `--public-url` | | What the network calls itself, and where wallets reach it from outside |
 | `--credentials`, `--gated-pool` | off | [Credentials](credentials.md) for tests: an issuer, a poll and a faucet; and the shielded pool takes a trade only from whoever has one |
-| `--demo` | off | Enables test credentials and runs `solana-squared seed-demo` right after startup (demo credential enrollment, funded keyless `SovereignAgent`, and resting `FlowCurve` counterparty liquidity) |
-| `--demo-cohort` | off | Start with cross-chain markets and credentials for the demonstration. |
+| `--demo` | off | Enable test credentials and run `solana-squared seed-demo` to fund a resting private order |
+| `--demo-cohort` | off | Request demo markets. Check `genesis_markets` in the manifest for the openings available on this network |
 | `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url` | none | Endpoints for the demo cohort's chain relayer. |
 | `--solana-anchors-url` | none | Where [the anchors of Solana's latest slots](operating.md#slots-of-solana) are, 64 in a row or more. The demo cohort's market on SOL is opened on them, and not without: three of its five prices are in pools of Solana |
 | `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
@@ -122,7 +124,7 @@ The modules took half an hour to build on the same machine, the first time.
 
 ## A network that stays
 
-A local Solana validator keeps its ledger on disk across restarts. A proof network has one of two vaults. Where `keygen` finds the name of the batches' circuit in its environment, the vault is `vault_node.so` beside a verifier, a stake program and a trampoline, and the rest of this section is about that one. Where it finds none, the vault is `solana_squared_sbf.so`, which checks each proof itself: name it with `--program` or `SOLANA_SQUARED_SBF_SO`, as for a network that a committee settles. The escape circuit's name alone is refused.
+A local Solana validator keeps its ledger on disk across restarts. A proof network has one of two vaults. Where `keygen` finds the name of the batches' circuit in its environment, the vault is `vault_node.so` beside a verifier, a stake program and a trampoline, and the rest of this section is about that one. Where it finds none, the vault is `solana_squared_sbf.so`, which checks each proof itself: name it with `--program` or `SOLANA_SQUARED_SBF_SO`. The escape circuit's name alone is refused.
 
 For a vault beside a verifier, first obtain the verifier for your batch circuit. Set `SOLANA_SQUARED_LAST_PROOF_SO` to the circuit-bound program. Export its 32-byte name in hex as `SOLANA_SQUARED_BATCH_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. For the way out of a frozen vault `keygen` pins `escape_item.so` (`scripts/emit-all solift/escape-item`), under a name made of your network's ledger, and `solana-squared escape` uses it. Set `SOLANA_SQUARED_ESCAPE_CIRCUIT` only if your verifier writes those receipts too, under another circuit. The sample circuits in `solift/last-proof` check arithmetic and cannot establish the validity of a ledger batch.
 
@@ -209,7 +211,7 @@ target/release/solana-squared localnet up --profile samasika --dir net4 \
   --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
 
-With nothing to do it makes no block. Its members replenish [slot keys](consensus.md#sealed-orders) in windows of 256 batches with sealed orders. `--producers 40,25,20,10,5` starts one with other stakes, in units of the least bond. `keygen` takes the same and makes the keys alone, to run on machines of your choice:
+When idle it makes no block. By default the proof network uses lattice TIBE for [sealed orders](consensus.md#sealed-orders). With `--no-lattice-tibe` its members replenish slot keys in windows of 256 batches. `--producers 40,25,20,10,5` starts one with other stakes, in units of the least bond. `keygen` takes the same and makes the keys alone, to run on machines of your choice:
 
 ```sh
 target/release/solana-squared keygen --out-dir net5 --producers 40,25,20,10,5

@@ -358,8 +358,7 @@ limits as mainnet has them on 2026-12-23: 2,575 lamports a byte, 50M units a blo
   2.6M units that one took (`docs/notes/last-proof.md`), some 75 with 16 entries, if one could be made for every batch: one took a core 132 s.
 * **How long.** Whoever has read the queue makes a batch of 16 in 0.16 s and proves it in about half a second (eight threads). The check writes one account, so it takes four blocks or more. On top
   of that is the time until a post is final, and for a sealed entry its opening, or `V_KEYS` slots when its holders are silent. The delay over a network was not measured.
-* **Beside it**, a vault of a committee settles any batch in one transaction of 4,936 to 15,482 units, and an action in it is no transaction on Solana at all. It has the operator's promise at
-  once. For that its state rests on the committee's word, and on its data being kept.
+* **Historical measurement.** The legacy vault spent 4,936 to 15,482 units per batch in one transaction. It accepted a quorum certificate without verifying execution.
 
 A posted entry is signed on Solana, so a batch of entries has none of the lanes that check one-time signatures, which with their hashing are 59% of what the room `large` commits: the `queue` room proves 38 actions in a
 table of `2^25` bits, which has room for 11 actions with signatures (`docs/notes/proof-size.md`).
@@ -493,13 +492,13 @@ the root of the state's roster, and a node goes by no other. A holder who is not
 
 ## 6. The two kinds of vault
 
-| | Names no step ledger | Names a step ledger (`V_EXECUTION`) |
+| | Legacy vault without a step ledger | Vault with a step ledger (`V_EXECUTION`) |
 |---|---|---|
 | L1 settles on | a quorum of the committee, or the stakers' certificate | the quorum, and L1's own run of the batch or check of its proof |
 | A dishonest quorum | can settle a false state | cannot; it can still withhold data or stop |
 | A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs, and, where the instance names a checker of floors, treasuries' updates and upgrades; and legs of the account of private notes and of the pool it trades with |
 | A closed batch | | settles by its proof: it has no claims, and no `CLAIMS_*` call is made. Its vault names the key of the room `closed`, of `keyed` for batches with claims of keys, or of both |
-| Claims L1 cannot establish | | a leg under any other key: a post-quantum or guarded wallet, a collection, a pool that takes a public account's order, a concentrated pool, an order book, a market, a house, a payment channel, a dispatch cell, an agent, a gate, a bounty, a replaceable verifier, a step across instances, an instance below (`step/l1_claims.rs`, `holder` and `script`). Such a batch does not settle, and a node refuses the action: where L1 checks a proof, one whose claim it cannot be shown, and where L1 runs the batch itself, any that leaves a claim (`Env::shows`) |
+| Claims L1 cannot establish | | A batch cannot settle with an outstanding claim that L1 cannot verify. For example, the default proof network accepts taker orders under its pinned keys but cannot spend a demo house signature to fund a new position. See `Env::shows` and `step/l1_claims.rs`. |
 | A dead committee | the same as on the right, if whoever opened the vault named a time for it (`V_WIND_SLOTS`), whose word it then is that the state is a step ledger's: the state is the last one that the committee signed for. If not, the vault stops | anybody winds it out after the lease and `V_WIND_SLOTS` more (`WIND_OUT`): `RECLAIM` returns deposits, `ESCAPE` pays accounts: whole, but a treasury by updates its floor allows. An account under a key of the row above has no way out, and had none before |
 | In `demo` | the first half | the second half, a batch with no claims |
 | In `self-upgrade` | yes: **L1 takes the committee's word that the upgrade's certificate holds** | shown by `solana_squared_e2e` `treasury::` |
@@ -568,9 +567,8 @@ tenth of a second to make), and a signature.
   block is final: no node takes a chain without it, however long or dense (Lean `certified_stays`), and a node that was away for long begins again at a final block after which a lock begins,
   and at no other. With a third of the stake away nothing more is final and nobody loses anything. The producers keep every batch that is not final, and one that comes back takes them one after another
   and signs each. `/status` has the number of final blocks (`final_blocks`).
-* **L1 goes by that certificate.** Such a network opens a vault without a committee (`vault_committee`), which settles what its stakers certified and nothing else. Whoever made the block
-  shows L1 its certificate (`CERTIFY`), with as few signatures as make a quorum there, and then settles the batch; another producer does when the maker has not in twelve rounds. When the certificate
-  comes so late that L1 does not take that table any more, they have the next block measured by the stakes of these days.
+* **The certificate establishes finality.** A producer presents the quorum certificate to L1 (`CERTIFY`). On the default proof network, settlement also requires a proof of execution.
+  The vault checks it against the pinned room. A producer can take over if the block maker misses the deadline.
 * **Two statements of one number** with one staker's signature: whoever gets both hands them to the watchtowers, and L1 takes the stake, and what stood
   behind that staker in the table (`STAKER_SHARE`). What a quorum is
   measured against is then the stake that is left, so the others go on, also where that staker had a third or more.
@@ -623,8 +621,8 @@ solana-squared wind-out | reclaim | escape --address A [--to B --signer-key K]  
 vault by its circuit, and these commands do not do that (`L1Action::EscapeAccount` does).
 
 **L1** (`l1.rs`). The nodes speak Solana's JSON-RPC, to a cluster or to `solana-squared l1-server`, which is LiteSVM with the vault program behind
-the same calls and one more that moves its clock. `--execution` says what the vault asks of a batch: `committee-fast-path` or `step-ledger-run`,
-the two kinds of section 6, or `l1-proof`, a proof of it that L1 checks, in the room `open`. On a cluster `bootstrap` makes the token, seals the proofs' key
+the same calls and one more that moves its clock. Both `keygen` and every `localnet up` profile default to `--execution l1-proof`.
+The manifest pins the `venues` room and its sealed key. With `--execution step-ledger-run`, the Rust vault runs the items itself. On a cluster `bootstrap` makes the token, seals the proofs' key
 and opens the vault, `localnet up --on-cluster` starts the nodes, and `journey` does what a user does and checks each step.
 [`solana-squared-devnet.md`](../../docs/notes/solana-squared-devnet.md) is the network on Solana Devnet, and how to make another.
 
@@ -640,7 +638,7 @@ needs no address: it asks for work. `auth_token` in a node's configuration, one 
 `keygen` sets none. It is sent as it is: between machines, put the nodes on a private network or behind TLS. Votes, headers, releases and promises carry
 their own signatures and do not rest on it.
 
-**Solana programs.** A manifest names the programs that the ledger runs (`programs`; `keygen --solana-program <address>=<its .so>`, once for each). They are
+**Solana programs on legacy networks.** The default proof network rejects guest programs. A legacy manifest names the programs that the ledger runs (`programs`; `keygen --solana-program <address>=<its .so>`, once for each). They are
 in the instance's name. `localnet up` puts them on its L1, and opening the vault lets their accounts cross. Then:
 
 * An account that its program sends away on L1 arrives in the next batch, with its bytes, which every node reads from L1 and checks against the queue's digest.
@@ -654,7 +652,9 @@ in the instance's name. `localnet up` puts them on its L1, and opening the vault
 * When the committee is gone, `GET /light/account/<key>` has what lands an account as it last was (`L1Action::LandEscaped`), and `L1Action::ReclaimDeposit` gives
   back one that no batch took in.
 
-**The other venues** (`markets`). A committee's network begins with a pool with concentrated liquidity, an order book whose offers are the house's, and a hall
+**The other venues** (`markets`). Check `genesis_markets` before relying on these accounts. When `proof_shapes` is present, a taker can trade against the concentrated pool and the house book under the two registered keys.
+The ordinary proof network leaves the demo purse unfunded. Its seeder checks that both venues report `takersOnly` and `l1_proof`.
+A legacy network with these markets begins with a pool with concentrated liquidity, an order book whose offers are the house's, and a hall
 for baskets of three test goods. Each pool or book moves once a batch, by one proof of all its orders. The hall is an open market: an order is public when it is paid
 for, and the first batch of the ledger after the hall's window resolves it with every order that waits, at one price a good. Nobody signs the result: the
 receiver checks the certificate, and that nobody is left out (Lean `PanZk.Zkvm.BasketStores`). The money is in the hall's account and each good in a store
@@ -717,8 +717,8 @@ gives a vault whose batches L1 runs itself neither pool nor notes, and any other
 The table pairs each theorem with the code it is about. It does not say that a network runs that code. These have no caller in
 `panzk/crates/solana-squared-node`, and run in the tests and demonstrations of `panzk-zkvm` alone: `mempool.rs`, `sealed_queue.rs`,
 `gate.rs`, `home.rs`, `clock.rs`, `simulator.rs`, `refutes`, `step/span.rs`, `step/closed.rs`, `step/l1_floor.rs`, `step/fold.rs`, and the
-proof of a span of draws in `samasika_span.rs`. So a network settles batch by batch, each with its own proof or a quorum's signatures. On a
-network with Solana programs every member runs a message's programs again; nothing proves them.
+proof of a span of draws in `samasika_span.rs`. The default network checks proofs of execution. On a legacy
+network with Solana programs every member runs a message's programs again.
 
 | Theorem | Says | Rust |
 |---|---|---|

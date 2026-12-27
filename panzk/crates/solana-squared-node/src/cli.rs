@@ -94,8 +94,8 @@ pub enum Commands {
         base_port: u16,
         #[arg(long)]
         l1_rpc_url: Option<String>,
-        /// What L1 checks of a batch: the committee's word, or a run of its items.
-        #[arg(long, value_enum, default_value_t = ExecutionArg::CommitteeFastPath)]
+        /// How L1 verifies each batch. By default it checks a proof in the venues room.
+        #[arg(long, value_enum, default_value_t = ExecutionArg::L1Proof)]
         execution: ExecutionArg,
         /// Provers use a GPU.
         #[arg(long)]
@@ -496,6 +496,7 @@ pub enum LocalnetAction {
         program: Option<PathBuf>,
         #[arg(long)]
         gpu: bool,
+        /// Defaults to l1-proof in the venues room for every profile. The default pool needs DSIG_SOLANA_SBF_SO for private notes.
         #[arg(long, value_enum)]
         execution: Option<ExecutionArg>,
         /// A network by its name. What the options below say goes before what the name does.
@@ -652,6 +653,7 @@ const PROFILE: &str = "everyday80";
 /// The ways of settling that `keygen` makes a vault for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ExecutionArg {
+    #[value(hide = true)]
     CommitteeFastPath,
     StepLedgerRun,
     /// L1 checks a proof of each batch.
@@ -677,13 +679,11 @@ impl Profile {
     fn of(self, o: LocalnetOptions) -> LocalnetOptions {
         match self {
             Profile::OneSequencer => o,
-            Profile::Samasika => LocalnetOptions { producers: vec![30, 25, 25, 20], slot_orders: true, seats: 5, slot_len: 1, ..o },
-            Profile::Alpenglow => LocalnetOptions {
+            Profile::Samasika | Profile::Alpenglow => LocalnetOptions {
                 producers: vec![30, 25, 25, 20],
                 slot_orders: true,
                 seats: 5,
                 slot_len: 1,
-                execution: ExecutionArg::L1Proof.into(),
                 ..o
             },
         }
@@ -1214,7 +1214,7 @@ pub struct KeygenOptions {
 }
 
 impl KeygenOptions {
-    /// Four members of whom one may be corrupt, and two provers.
+    /// A proof-settled network with four members of whom one may be corrupt, and two provers.
     pub fn new(out_dir: impl Into<PathBuf>) -> Self {
         KeygenOptions {
             out_dir: out_dir.into(),
@@ -1227,7 +1227,7 @@ impl KeygenOptions {
             base_port: 18_900,
             l1_rpc_url: None,
             gpu: false,
-            execution: L1ExecutionKind::CommitteeFastPath,
+            execution: L1ExecutionKind::in_room(ROOM),
             custody: false,
             max_seqs: MAX_SEQS,
             first_epoch: None,
@@ -1238,7 +1238,7 @@ impl KeygenOptions {
             exit_verifier: None,
             sealer: None,
             wind_slots: WIND_SLOTS,
-            lease_slots: LEASE_SLOTS,
+            lease_slots: PROVING_LEASE_SLOTS,
             unbond_slots: UNBOND_SLOTS,
             slot_len: SLOT_LEN,
             pool: true,

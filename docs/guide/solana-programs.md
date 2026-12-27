@@ -93,7 +93,7 @@ About 11,000 units. The payer lends about 0.0009 SOL of rent for the record, and
 
 ## Before you send anything but SOL
 
-**A vault that settles by proof has no way back for an account.** The instructions that take an account into the ledger are open to anybody at every vault. Coming home is an instruction of a message, and such a vault's ledger runs no messages. So a token account or an empty address that you send to the public Devnet vault stays there for as long as the vault lives. Send accounts only to a network whose `settledBy` in `GET /network` is `committee` and whose `programs` name the program that owns them.
+**Do not send a program account to the default proof network.** Its queue can accept an account even though the ledger cannot run the message that brings it home. An account sent there can remain locked for the life of the vault. Check the network's manifest and its return path before sending anything but SOL.
 
 **A matching prefix no longer reserves your address.** The current ledger hashes all 32 bytes of an address. When two hashes share their first 32 bits, the ledger reads the next 32 bits in a tree below that leaf. It can use up to eight trees. A deposit to another address with the same prefix leaves yours available.
 
@@ -140,7 +140,7 @@ Your program has to be:
 
 An account may have 10,048 bytes at most when it crosses. `dsig-v2/crates/solana-crossing/src/lib.rs` has the whole contract, and `crossing-counter-sbf` is the smallest program that keeps it.
 
-A ledger runs a program if its manifest names it: `keygen --solana-program <address>=<its .so>`. That needs the `committee-fast-path` kind of vault. No public network runs programs today.
+The default `l1-proof` network rejects guest programs supplied with `keygen --solana-program`. The examples here describe the crossing protocol. No public network runs guest Solana programs today.
 
 **Tokens cannot be used below on any network you can start.** A manifest takes programs of SBPF version 3 only, and the token program that Solana runs is of version 0. The crossing of token accounts is written and tested without a node. And where Solana runs a batch again, a program below cannot invoke the token program: only a message's own instructions move tokens, so an exchange that pays out by a call would not settle.
 

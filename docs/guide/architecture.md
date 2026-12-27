@@ -6,16 +6,16 @@ What runs where, what is proved about it, and what each person keeps when everyb
 
 ```text
 Solana (L1)     vault program: the funds, one 50-byte state root, the queue of entries, stakes
-                  ▲ settles a batch: a proof, or a quorum's signatures
+                  ▲ checks a proof of the batch
 Solana² ledger  sequencer or producers → committee → provers → whoever settles
                   ▲ settles in one payment of its parent
 Child ledger    an account of Solana² whose state is another ledger's root
 ```
 
-In a vault that settles by a proof, that one proof is of the children too: a prover takes in the proof of what each did, at any depth, and Solana takes nobody's word for a child either ([Ledgers inside ledgers](ledgers.md)). Such a child has accounts under one-time keys. In a vault that settles by a quorum's signatures the committee checks a child's proof, and the child runs Solana programs.
+In a vault that settles by a proof, that one proof is of the children too: a prover takes in the proof of what each did, at any depth, and Solana takes nobody's word for a child either ([Ledgers inside ledgers](ledgers.md)). Such a child has accounts under one-time keys.
 
 * The **vault** is an account of the program `solana-squared-sbf`. It takes deposits into a queue, settles batches in order, and pays the exits that a settled batch names.
-* The **ledger** has accounts under keys (hash-based one-time keys, Ed25519, circuits, treasuries) and accounts of Solana programs that came down. Every member of the committee runs such a program again for each message; no proof is made of its run.
+* The **ledger** records accounts under keys, including hash-based one-time keys, Ed25519 keys and treasuries. Check the manifest before sending [a Solana program account](solana-programs.md#before-you-send-anything-but-sol).
 * A **batch** is a run of one program, `solanaSquaredStepBook`, which Lean emits. The program reads the actions and the old state and writes the new root.
 * A **committee** or the **stakers** say which batch is next and that its data is published.
 * **Provers** make the proof of a batch. Anybody may bring a proof, and a wrong one is refused from anybody.
@@ -23,23 +23,25 @@ In a vault that settles by a proof, that one proof is of the children too: a pro
 
 ## Two kinds of vault
 
-Whoever opens a vault chooses what it asks of a batch. The choice cannot be changed later. There are two vault programs in this tree, and three kinds of vault that networks are made with. Two of the three settle by a proof. What gets out of a vault when it stops depends on the program, and not only on whether it settles by a proof.
+New networks default to `keygen --execution l1-proof` in the `venues` room. The vault's rule is fixed when it opens. The committee orders batches, certifies data availability and opens sealed orders. Its signatures alone cannot settle a batch.
 
-| | Settled by a quorum | Checks proofs itself | Beside a verifier |
-|---|---|---|---|
-| Made with | `keygen --execution committee-fast-path` (the default) | `--execution l1-proof`; in the staging script `--vault checks` | `--execution l1-proof` and the digests of its circuits; in the staging script `--vault custody` |
-| Program | `solana_squared_sbf.so`, in Rust | the same one | `vault_node.so`, seven instructions, written by Lean, with `last_proof.so`, `stake.so`, `trampoline.so` and, unless its operator names another circuit for the way out, `escape_item.so` |
-| Which networks | local ones | **public Devnet, and the network of several producers that takes its place** | none yet: no job emits the verifier of a network's batches |
-| Solana checks | the quorum's signatures, the order of batches, that no more SOL leaves than came in | that, and a proof of the whole batch | a receipt of the verifier for a proof of the whole batch, the queue, the totals |
-| A dishonest quorum can | settle a false state | stop, delay, or hold back data; not settle a false state | the same |
-| Without the quorum | nothing settles | **nothing settles** | after the force window anybody may settle a proved batch that takes in the queue |
-| Cost of a batch on Solana | 4,936 to 15,482 units | [59.1 million units in 134 transactions](monitoring.md#what-it-costs) on Devnet, whatever is in it. [Batches that wait](provers.md#when-more-batches-come-than-solana-takes-one-by-one) share one | [the last proof](#the-last-proof) |
-| Accounts | public accounts, a shielded pool, Solana programs, markets, agents, contracts | public accounts under one-time and Ed25519 keys, a shielded pool, takers' orders at the pools and the house's book, ledgers inside; no Solana programs, agents or contracts | public accounts; no private notes |
-| Theorems about its program | none | none: it is tested against the Lean | those of [what is proved](#what-is-proved) |
+Two programs can settle a proof. Which one a network uses also determines what can leave it when it stops.
 
-`solana-squared vault --manifest network.toml` says which one a network has: beside a verifier, its list of programs has `last_proof`. `GET /network` says `settledBy`, which is `proof` for both of the last two.
+| | Checks proofs itself | Beside a verifier |
+|---|---|---|
+| Made with | `keygen` by default, or `--vault checks` in the staging script | `--execution l1-proof` with the digests of the circuits, or `--vault custody` in the staging script |
+| Program | `solana_squared_sbf.so`, in Rust | `vault_node.so`, seven instructions written in Lean, with `last_proof.so`, `stake.so`, `trampoline.so` and, unless its operator names another circuit for the way out, `escape_item.so` |
+| Which networks | Local proof networks by default, public Devnet and the network of several producers that takes its place | None yet. No job emits the verifier of a network's batches |
+| Solana checks | The proof of the whole batch, the queue, the totals and the quorum's signatures | A receipt of the verifier for a proof of the whole batch, the queue and the totals |
+| A dishonest quorum can | Stop or delay batches or withhold data. It cannot settle a false state | The same |
+| Without the quorum | **Nothing settles** | After the force window anybody may settle a proved batch that takes in the queue |
+| Cost of a batch on Solana | [59.1 million units in 134 transactions](monitoring.md#what-it-costs) on Devnet. [Batches that wait](provers.md#when-more-batches-come-than-solana-takes-one-by-one) share one proof | [The last proof](#the-last-proof) |
+| Accounts | Public accounts under one-time and Ed25519 keys, a shielded pool, takers' orders at the pools and the house's book, ledgers inside. No Solana programs, agents or contracts | Public accounts without private notes |
+| Theorems about its program | None. It is tested against the Lean program | Those of [what is proved](#what-is-proved) |
 
-A third mode, `step-ledger-run`, has Solana run the batch's items itself. It needs the Rust program.
+Run `solana-squared vault --manifest network.toml` to identify your vault. A vault beside a verifier lists `last_proof` among its programs. Both report `proof` in the `settledBy` field of `GET /network`.
+
+For direct execution, `step-ledger-run` has Solana run the batch's items itself. It needs the Rust vault program with `RUN_OPEN` and starts without a shielded pool.
 
 ## What is proved
 

@@ -6,7 +6,7 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 
 | `keygen` option | How to choose it |
 |---|---|
-| `--execution` | Select `l1-proof` explicitly. The CLI default is `committee-fast-path` |
+| `--execution` | Defaults to `l1-proof` in the `venues` room. Staging passes it explicitly |
 | `--producers` and `--seats` | Staging uses stakes `30,25,20,15,10` and 16 seats. Seats are apportioned by stake. A seat is not an independent operator |
 | `--lease-slots` | The cluster default is 216,000. On the new vault check the resulting lag and force windows separately |
 | `--wind-slots` | 6,480,000 on a cluster. Choose a nonzero interval longer than the outages you expect |
@@ -147,7 +147,7 @@ Use the operator's deployed `network.toml` to reach the sequencer, other produce
 * Each node must answer `/status` and report the same `build`. Build all hosts from the same revision with `SSQ_COMMIT=$(git rev-parse HEAD)` set during the build. If this tool has no build label it warns and compares the peers with one another. An unlabelled peer fails.
 * The clock check uses the node's `unix_us` and the local time before and after each request. It compares the two furthest clocks, including this host. Peers reject messages more than 60 seconds apart. A failed check can also mean the round trips leave too little margin to confirm the limit. Synchronize clocks and retry on the private network.
 * Solana must answer at the configured RPC (`SOLANA_SQUARED_L1_RPC_URL` overrides it). The vault program must be executable. The vault must be open and match the manifest's execution commitment or both custody verification key digests.
-* For proof settlement the check reads the statements, room and folding files the deployment uses, then makes a local test proof to compare its key with the manifest. This can take time. If files are missing, run `scripts/emit-all --run solana-squared-node` in the build checkout. For a host without the checkout, export with `solana-squared artifacts --room open --out-dir bundle` (replace `open` with the manifest's room name before the colon), copy the whole directory, and set `SSQ_L1_DIR` to the absolute path of `bundle/rooms` for both `doctor` and `prove`.
+* For proof settlement the check reads the statements, room and folding files the deployment uses, then makes a local test proof to compare its key with the manifest. This can take time. If files are missing, run `scripts/emit-all --run solana-squared-node` in the build checkout. For a host without the checkout, export with `solana-squared artifacts --room venues --out-dir bundle` (replace `venues` with the manifest's room name before the colon), copy the whole directory, and set `SSQ_L1_DIR` to the absolute path of `bundle/rooms` for both `doctor` and `prove`.
 
 A `FAIL` gives a nonzero exit. Use `status --manifest rollout/network.toml` for the nodes' own readiness and `check --config` for a role's private files.
 
@@ -286,7 +286,9 @@ In `sequencer.toml`:
 
 `any_prover = true` in `network.toml`, as `keygen` writes it, has the sequencer take proofs from [provers under any key](provers.md).
 
-<a id="producer-balances"></a>**Producer balances.** On a proof network with several producers, `bootstrap --dry-run` lists a fee budget for each producer, including producer zero (`payer.key`). The other producers pay from `producer-i.key`. The default is 36 busy hours for each share of the starting stake. Pass `--producer-hours 12` to both the dry run and bootstrap for a shorter run. Each producer gets at least 0.2 SOL for fees. Settlement rent is separate. The estimate uses 432,000 Solana slots per day, one winner per 40 ledger slots on average and 1,125,000 lamports per block including certification. At two Solana slots per ledger slot this budgets 6.075 SOL a day across the producers, or 9.1125 SOL for 36 hours before minimums. At one slot it is twice that. On a network whose producers take turns on demand that is about the most that Devnet can take at all, one settlement of some 210 transactions after another: an hour there is an hour of uninterrupted crowd, and without visitors no batch is made and nothing is paid. Recalculate earlier examples of bootstrap costs with the current dry run.
+### Producer balances
+
+On a proof network with several producers, `bootstrap --dry-run` lists a fee budget for each producer, including producer zero (`payer.key`). The other producers pay from `producer-i.key`. The default is 36 busy hours for each share of the starting stake. Pass `--producer-hours 12` to both the dry run and bootstrap for a shorter run. Each producer gets at least 0.2 SOL for fees. Settlement rent is separate. The estimate uses 432,000 Solana slots per day, one winner per 40 ledger slots on average and 1,125,000 lamports per block including certification. At two Solana slots per ledger slot this budgets 6.075 SOL a day across the producers, or 9.1125 SOL for 36 hours before minimums. At one slot it is twice that. On a network whose producers take turns on demand that is about the most that Devnet can take at all, one settlement of some 210 transactions after another: an hour there is an hour of uninterrupted crowd, and without visitors no batch is made and nothing is paid. Recalculate earlier examples of bootstrap costs with the current dry run.
 
 Idle blocks can [share a proof](provers.md). Priority fees, bursts of wins, changes of stake and covering for another producer all affect the actual duration. If a maker runs out, the other producers can still certify and settle after the standby interval of twelve rounds. [Monitor each payer](monitoring.md) and fund the key that is low.
 

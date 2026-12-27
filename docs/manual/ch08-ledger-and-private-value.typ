@@ -38,12 +38,12 @@ When a batch is folded, `foldBook` in `SolanaSquaredFold.lean` includes the regi
 
 === What Solana takes a batch on
 
-Look up the network manifest and the program bytes first. The node's `keygen` defaults to `CommitteeFastPath`. The Alpenglow localnet profile chooses `L1Proof`, recorded as `L1ZkProof`. A named program file takes precedence in `vault_program::of`. Otherwise the node uses its embedded `vault_node.so` if it has the instructions the manifest needs.
+Look up the network manifest and the program bytes first. Both `keygen` and all localnet profiles default to `l1-proof`, recorded as `L1ZkProof` in the `venues` room. A named program file takes precedence in `vault_program::of`. Otherwise the node uses its embedded `vault_node.so` if it has the instructions the manifest needs.
 
 #manual-table(
   (90pt, 1fr, 1fr),
   [*Path*], [*Who supplies what*], [*The check on Solana*],
-  [Committee], [A quorum signs the batch. The legacy instructions require a named program such as `solana_squared_sbf.so`.], [The certificate, sequence and flow limits. A dishonest quorum can certify a false state.],
+  [Committee, historical], [A quorum signed the batch.], [The certificate, sequence and flow limits. A dishonest quorum can certify a false state.],
   [Direct proof, historical], [The Rust vault checked the binary proof in pieces, in some 134 transactions per batch.], [59.1 million on Devnet, in compute units per batch. Both medians cover the first 158 public vault batches measured on 2026-12-23.],
   [Clean custody], [A prover supplies a proof to the external verifier for the registered circuit. The verifier writes a receipt.], [The vault checks the receipt against the batch and vault. The circuit and verifier determine what that receipt establishes.],
 )

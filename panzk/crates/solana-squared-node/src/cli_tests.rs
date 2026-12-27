@@ -205,7 +205,7 @@ fn a_batch_has_room_in_its_proof() {
     use crate::book::{DeskState, Draft, Entry, Env};
     use panzk_zkvm::solana_squared::Deposit;
     let dir = tempfile::tempdir().unwrap();
-    let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, execution: ExecutionArg::L1Proof.into(), ..KeygenOptions::new(dir.path().join("net")) };
+    let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.path().join("net")) };
     let m = generate_cluster_configs(&options).unwrap().manifest;
     let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { panic!("{:?}", m.execution) };
     let digest = room.strip_prefix(&format!("{ROOM}:")).unwrap();
@@ -232,9 +232,18 @@ fn a_localnet_has_the_producers_it_is_asked_for() {
         action.options().unwrap()
     };
     let (plain, new) = (of(&[]), LocalnetOptions::new("net"));
+    assert_eq!(plain.execution, L1ExecutionKind::in_room("venues"));
+    assert_eq!(new.execution, plain.execution);
+    assert_eq!(of(&["--profile", "one-sequencer"]).execution, plain.execution);
+    assert_eq!(of(&["--profile", "alpenglow"]).execution, plain.execution);
+    for args in [vec!["keygen", "--help"], vec!["localnet", "up", "--help"]] {
+        let help = Cli::try_parse_from(std::iter::once("solana-squared").chain(args)).err().unwrap().to_string();
+        assert!(help.contains("l1-proof") && !help.contains("committee-fast-path"), "{help}");
+    }
+    assert_eq!(of(&["--execution", "step-ledger-run"]).execution, L1ExecutionKind::StepLedgerRun);
     assert_eq!((&plain.producers, plain.slot_orders, plain.pool, plain.slot_len, plain.max_seqs), (&new.producers, false, true, SLOT_LEN, MAX_SEQS));
     let named = of(&["--profile", "samasika"]);
-    assert_eq!((named.producers.len(), named.slot_orders, named.pool, named.slot_len, &named.execution), (4, true, true, 1, &L1ExecutionKind::CommitteeFastPath));
+    assert_eq!((named.producers.len(), named.slot_orders, named.pool, named.slot_len, &named.execution), (4, true, true, 1, &L1ExecutionKind::in_room(ROOM)));
     assert!(named.producers.iter().all(|s| 3 * s < named.producers.iter().sum()), "any one may be away");
     assert!(Seating::by_stake(named.seats, &named.producers).is_some());
     // A deposit has the lease to get into a block, and half of it is for the blocks before that one. A gap as long as the other half is not to be met with, whatever a slot's length.
@@ -242,7 +251,7 @@ fn a_localnet_has_the_producers_it_is_asked_for() {
         let gap = own_lease(&named.execution, &named.producers, len) / 2 / len;
         assert!((1.0 - 1.0 / MEAN_GAP as f64).powf(gap as f64) < 1e-9, "{gap} slots without a block");
     }
-    assert_eq!(own_lease(&plain.execution, &plain.producers, plain.slot_len), LEASE_SLOTS);
+    assert_eq!(own_lease(&plain.execution, &plain.producers, plain.slot_len), PROVING_LEASE_SLOTS);
     let alpenglow = of(&["--profile", "alpenglow"]);
     assert_eq!((alpenglow.producers.len(), alpenglow.slot_orders, alpenglow.slot_len, alpenglow.execution), (4, true, 1, L1ExecutionKind::in_room(ROOM)));
     let other = of(&["--profile", "samasika", "--producers", "40,25,20,10,5", "--slot-len", "3", "--seats", "20", "--max-seqs", "64", "--no-pool", "--relays", "0"]);
@@ -274,8 +283,6 @@ fn multi_seat_keygen_enables_tickets_flow_keys_and_two_relays() {
         "12",
         "--tickets",
         "4096",
-        "--execution",
-        "committee-fast-path",
         "--trampoline-program-id",
         &trampoline.to_string(),
         "--relays",
@@ -292,13 +299,13 @@ fn multi_seat_keygen_enables_tickets_flow_keys_and_two_relays() {
     assert_eq!(m.cipherclerk_network_json().unwrap()["rosterOrQaxRoot"], serde_json::json!(hex::encode(m.roster_or_qax_root().unwrap())));
     // The Rust program opens a vault of producers with no committee at all. Lean's has the trampoline and the roster there, and is the vault's once it has all that a network sends.
     let none = [0u8; dsig_solana_wire::bridge_vault::HANDOFF_BODY];
-    assert_eq!(m.vault_committee().unwrap(), none);
-    let proved_m = NetworkManifest { execution: L1ExecutionKind::in_room(ROOM), ..m.clone() };
-    let body = proved_m.vault_committee().unwrap();
+    assert!(matches!(&m.execution, L1ExecutionKind::L1ZkProof { room, .. } if room.starts_with("venues:")));
+    assert!(!m.execution.keys().unwrap().is_empty());
+    let body = m.vault_committee().unwrap();
     let of_lean = [&[0; 8][..], &[0x7a; 32], &m.roster_or_qax_root().unwrap(), &[0; 44]].concat();
-    assert_eq!(body[..], if crate::vault_program::lacks(&proved_m).is_empty() { of_lean } else { none.to_vec() });
+    assert_eq!(body[..], if crate::vault_program::lacks(&m).is_empty() { of_lean } else { none.to_vec() });
     let held = dsig_solana_wire::bridge_vault::Handoff::from_body(m.vault_address().unwrap(), &body);
-    assert!(proved_m.is_with(&held));
+    assert!(m.is_with(&held));
     assert_eq!(m.producers.as_ref().unwrap().list.len(), 4);
 
     // Single-use GGM ticket slab (4096 tickets, threshold 3 of 4 seats) opens cleanly on every seat.
@@ -794,7 +801,7 @@ esac
 }
 
 /// A network that proofs settle has the vault beside a verifier where it is asked for, with the keys of that vault's programs, and otherwise the vault that checks each proof
-/// itself: its manifest has no custody that could not be opened. A network that a committee settles has no vault beside a verifier.
+/// itself: its manifest has no custody that could not be opened. A vault that runs each item itself cannot use a separate verifier.
 #[test]
 fn a_proof_network_has_the_vault_it_was_made_for() {
     let tmp = tempfile::tempdir().unwrap();
@@ -810,8 +817,8 @@ fn a_proof_network_has_the_vault_it_was_made_for() {
         assert_eq!(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes(), id, "{name}");
     }
     assert!(crate::vault_program::note(&beside.manifest).is_none());
-    let committee = KeygenOptions { custody: true, ..small(tmp.path().join("committee")) };
-    assert!(generate_cluster_configs(&committee).is_err_and(|e| e.contains("proofs settle")));
+    let run = KeygenOptions { custody: true, execution: L1ExecutionKind::StepLedgerRun, ..small(tmp.path().join("run")) };
+    assert!(generate_cluster_configs(&run).is_err_and(|e| e.contains("proofs settle")));
 }
 
 /// Every TCP client sees public messages and exactly one local secret. An old dealer has no new identity.
