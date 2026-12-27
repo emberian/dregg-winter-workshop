@@ -1,0 +1,2 @@
+state-reads	solana-squared-runtime	lib	-	book::tests::readable::	light	-	--nocapture
+state-reads	solana-squared-runtime	lib	-	book::tests::readable::a_large_ledger_inside_reads	heavy	-	--ignored --exact --nocapture

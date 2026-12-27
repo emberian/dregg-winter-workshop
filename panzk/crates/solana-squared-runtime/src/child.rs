@@ -221,7 +221,7 @@ impl Kept {
     }
 
     pub fn read(r: &mut BinReader<'_>) -> Option<Self> {
-        let (batches, ledger) = (r.u64()?, Ledger::from_snapshot_bytes(r.slice(64 << 20)?)?);
+        let (batches, ledger) = (r.u64()?, Ledger::from_snapshot_bytes(r.slice(u32::MAX as usize)?)?);
         let svm = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(r)?))).collect::<Option<_>>()?;
         Some(Kept { batches, ledger, svm })
     }
