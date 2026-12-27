@@ -404,20 +404,27 @@ theorem authenticated_of_replay {l r : SolanaFoldReceipt.Trace} {join : Array (B
   have m := admitted run sel ok
   exact ⟨m.root, shown_of_accepted deployed pin m.checked.1, replay_sound pin localCheck⟩
 
-/-- A nonzero marked leaf opens a selected account in a certified
-bank's last delta, up to the two explicit Keccak inputs of an opening. -/
+/-- A marked leaf has a path to the records root of a certified fold that was admitted. `row_of_path` says what is at its end. -/
 theorem leaf {w : World} {k : Nat} (g : Grounded (Origin cfg p schedule) ctx w)
-    (live : k ≠ 0) (small : k < 2 ^ 256) (marked : isLeaf ctx w k) :
+    (small : k < 2 ^ 256) (marked : isLeaf ctx w k) :
     ∃ c old seq root digest e i sibs,
       Shown cfg p c old (envelope c) seq root digest ∧
       Certified cfg p schedule seq root digest e ∧
-      ((∃ a, e.rows[i]? = some a ∧ SolanaFoldRecords.account p a ∈ PanZk.Solana.post e.changes ∧
-          k = SolanaRecordsWprg.recordLeaf (a.bytes p)) ∨
-        ShieldedIntentOnboarding.Clash (ShieldedIntentOnboarding.pathBlocks k i sibs)
-          (ShieldedIntentOnboarding.treeBlocks (SolanaRecordsWprg.slotLeaves p e.rows) 0 sibs.length i)) := by
+      List.length sibs = depth ∧ i < 2 ^ depth ∧ climbs k i sibs = root := by
   obtain ⟨root, i, sibs, bound, rt, len, idx, path⟩ := g.leaves k small marked
   obtain ⟨c, old, seq, digest, e, shown, cert⟩ := g.roots root bound rt
-  exact ⟨c, old, seq, root, digest, e, i, sibs, shown, cert, cert.records.leaf live small idx len path⟩
+  exact ⟨c, old, seq, root, digest, e, i, sibs, shown, cert, len, idx, path⟩
+
+/-- **What a path to a certified root opens**: a nonzero leaf at its foot is the record of a selected account in the certified
+bank's last delta, or a block of this path and one of the tree of these rows have one Keccak-256. -/
+theorem row_of_path {k seq root digest i : Nat} {e : Evidence} {sibs : List Nat}
+    (cert : Certified cfg p schedule seq root digest e) (live : k ≠ 0) (small : k < 2 ^ 256)
+    (len : List.length sibs = depth) (idx : i < 2 ^ depth) (path : climbs k i sibs = root) :
+    (∃ a, e.rows[i]? = some a ∧ SolanaFoldRecords.account p a ∈ PanZk.Solana.post e.changes ∧
+        k = SolanaRecordsWprg.recordLeaf (a.bytes p)) ∨
+      ShieldedIntentOnboarding.Clash (ShieldedIntentOnboarding.pathBlocks k i sibs)
+        (ShieldedIntentOnboarding.treeBlocks (SolanaRecordsWprg.slotLeaves p e.rows) 0 sibs.length i) :=
+  cert.records.leaf live small idx len path
 
 structure Deployed (p : Params) (receiver : Receiver) (ctx : CallContext) (w : World) (a : Nat) : Prop where
   stateGas : ctx.block.rules.stateGas = none
@@ -466,7 +473,7 @@ theorem settled_grounded {A : Nat → Prop} {pe : OrderEscrow.Params} {w w' : Wo
   | settled w0 w1 _ to _ known => exact known_grounded (U256.toNat_lt _) d hG g known
 
 #assert_std_axioms independent admitted other replay_sound receiverSound_of_replay authenticated authenticated_of_replay
-  preserves leaf known_marked known_grounded settled_grounded
+  preserves leaf row_of_path known_marked known_grounded settled_grounded
 
 /-- ABI encoder for two independently padded byte arrays. -/
 def admitData (root seq digest : Nat) (env proof : Bytes) : Bytes :=

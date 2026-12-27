@@ -122,6 +122,9 @@ premise never established	Dreggference.Evm.SysStmt.SysEnd.OfEnd	run: a check on 
 premise never established	Dreggference.Evm.SysStmt.SysEnd.Rest	to prove: for a frame whose selected path makes a message call; CallTree.published gives the output of a path that makes none
 premise never established	Dreggference.Evm.Tactics.IsRevertWithSelectorOrOog	meant: the reverting outcomes a test names
 premise never established	Dreggference.Evm.TmplBlock.OneCalls	run: a shape test of the key (one instance per call family)
+premise never established	Dreggference.Evm.TokenBlockCircuit.KeepsCode	run: what the code rows of an account say (codeW_sound)
+premise never established	Dreggference.Evm.TokenBlockCircuit.Moves	run: the balances after each posted transfer, which the transfer rows say
+premise never established	Dreggference.Evm.TokenBlockCircuit.OtherSays	run: what the rows of an other account say (otherW_sound)
 premise never established	Dreggference.Evm.TrieOpen.KidsRel	run: the opened children's reference words against their nodes
 premise never established	Dreggference.Evm.TxCallCircuit.AccsOk	size: each access entry has four words per field
 premise never established	Dreggference.Evm.TxCallCircuit.CallFork	run: the block's fork is one this circuit prices
