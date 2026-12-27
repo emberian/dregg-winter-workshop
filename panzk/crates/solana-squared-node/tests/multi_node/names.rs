@@ -9,9 +9,7 @@ use solana_squared_node::names::Published;
 
 use super::*;
 
-#[allow(dead_code)]
-#[path = "../../../../../dreggference/web/wallet-ext/names-wasm/src/lib.rs"]
-mod reader;
+use solana2_names as reader;
 use reader::Desk;
 
 /// Alice's wallet, as far as a name goes.

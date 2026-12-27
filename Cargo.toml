@@ -91,6 +91,8 @@ members = [
 # Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
 # and external differential validation / benchmark / fuzz harnesses.
 exclude = [
+    # Independent browser workspace, also used as a native test dependency.
+    "dreggference/web/wallet-ext/names-wasm",
     "consensus",
     "dsig-v2/crates/dsig-lastproof",
     "dsig-v2/crates/dsig-solana-sbf",

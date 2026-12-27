@@ -8446,6 +8446,7 @@ dependencies = [
  "solana-signer",
  "solana-system-interface",
  "solana-transaction",
+ "solana2-names",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8904,6 +8905,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "363190b5aedad14b5bc57b1095b06b0fd5e2a73923bc7708c422e727b9b1fdce"
 dependencies = [
  "solana-program-runtime",
+]
+
+[[package]]
+name = "solana2-names"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305 0.10.1",
+ "dreggference-wire",
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-realcrypto",
+ "getrandom 0.2.17",
+ "hex",
+ "oblivious-naming",
+ "panzk-passkey",
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]
