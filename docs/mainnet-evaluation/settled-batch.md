@@ -18,11 +18,16 @@ and a `SettleOnce` witness for that run.
 |---|---|
 | The receipt's pre-root matches the vault's old root. Its post-root differs and becomes the vault's new root. | [`SettleOnce.roots`](../../solana-lift/lean/SolanaLift/Vault/CleanRoots.lean#L24) |
 | If two **adjacent runs** in the history both settle the same vault, the four-word pre-root at receipt offset 168 differs between runs. The theorem makes no claim about receipt addresses. | [`CleanAssumes.no_replay`](../../solana-lift/lean/SolanaLift/Whole/Clean.lean#L120) |
-| The receipt owner matches the vault's verifier program ID. The receipt's first four statement words name this vault. | [`SettledRoots.owner` and `scope`](../../solana-lift/lean/SolanaLift/Vault/CleanRoots.lean#L33) |
-| The vault's pin equals the runtime's Keccak hash of `SSQVVK01`, the receipt owner, the circuit name and the vault key, in that order. | [`SettleOnce.pin`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledBatch.lean#L43), [`receiptKeyBytes`](../../solana-lift/lean/SolanaLift/Vault/CleanVk.lean#L21) |
+| The receipt's first four statement words always match the vault key. For settlement instructions shorter than 104 bytes (`vkPathLen`), the receipt owner must also match the vault's verifier program ID. The path form skips that direct comparison. | [`SettledRoots.scope`](../../solana-lift/lean/SolanaLift/Vault/CleanRoots.lean#L34), [`SettledRoots.owner`](../../solana-lift/lean/SolanaLift/Vault/CleanRoots.lean#L33), [`vkPath`](../../solana-lift/lean/SolanaLift/Vault/Clean.lean#L536) |
+| The leaf digest is the runtime's Keccak hash of `SSQVVK01`, the receipt owner, the circuit name and the vault key, in that order. Without the [104-byte path suffix](../../solana-lift/lean/SolanaLift/Vault/Clean.lean#L525), the pin equals this digest. With the suffix, it equals the digest after three parent hashes. | [`SettleOnce.pin`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledBatch.lean#L43), [`receiptKeyBytes`](../../solana-lift/lean/SolanaLift/Vault/CleanVk.lean#L21), [`ApprovedKey`](../../solana-lift/lean/SolanaLift/Vault/CleanVk.lean#L75), [`VkOpening`](../../solana-lift/lean/SolanaLift/Vault/CleanVk.lean#L72) |
 | The receipt names the current committee or zero. Only a nonzero match permits handover to the committee and epoch key in the instruction. Handover increments the epoch without wrap. | [`SettleOnce.committee`](../../solana-lift/lean/SolanaLift/Vault/CleanCommittee.lean#L72) |
 | With no new entries consumed, the receipt's inbox chain is zero. Otherwise it matches the vault's chain if consumption reaches the tip, or the last consumed record's chain if it stops earlier. | [`SettleOnce.inbox`](../../solana-lift/lean/SolanaLift/Vault/CleanInboxChain.lean#L29) |
 | In this history the batch number increases by one without wrap. The cursor becomes the receipt's `consumed_to`, with `old cursor ≤ consumed_to ≤ inbox tip`. It stays put if no entry is consumed. The reserve falls by the exit lamport total while the vault's balance stays unchanged. | [`SettleOnce.lamports`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledBatch.lean#L47) |
+
+At each [parent level](../../solana-lift/lean/SolanaLift/Vault/CleanVk.lean#L68), the vault hashes `SSQVKS03` followed by
+the current digest and a sibling digest in either order. Given a [configured tree](../../solana-lift/lean/SolanaLift/Vault/CleanVk.lean#L317)
+whose root hashes to the pin, [`approved_member`](../../solana-lift/lean/SolanaLift/Vault/CleanVk.lean#L372)
+shows that the tree contains this receipt's leaf or that two distinct inputs have the same digest.
 
 [`CleanAssumes.calls`](../../solana-lift/lean/SolanaLift/Whole/CustodyRuntime.lean) supplies the call contract for a run in this history.
 [`settled_runtime`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledRuntime.lean) gives the accounting on the SVM accounts
@@ -230,7 +235,7 @@ reserve and rent covered (`clean_vault_sol_reserve_accounting_sound`), and only 
 * **History and verifier.** The history assumes careful invocations (`Fair.careful`), including distinct keys for distinct key pointers and no writable executable accounts. [`History.custody_today`](../../solana-lift/lean/SolanaLift/Ran/CustodyAdmission.lean) derives those conditions for a transaction with the specified replay checks, decoded sysvar, course log and layout exclusions. The general `MultiEvidence` interface assumes opening agreement (`View.agrees`) and defined inputs (`MultiExecution.known`). The recorded-call route replaces the former with explicit failure cases. The remaining requirements are tracked in the [assumptions register](what-solana-squared-assumes.md#owed).
 * **Account history.** Applying these results to a deployment still requires a matching history and the checkpoint, key, header and funding observations above. The starting ledger's inbox index must equal the vault's old cursor. Each consumed record must map to the deposit at the corresponding queue index. The account history alone does not establish either ledger premise.
 * **Exits.** The classic token result needs callee evidence. It does not establish credits for every token program or every escape. [`escape_item.so`](../../solana-lift/lean/SolanaLift/Shown/EscapeItemBase.lean#L156) can write the separate receipt for `OP_ESCAPE_FROZEN`.
-* **Forced inclusion.** With a zero committee root the [vault code](../../solana-lift/lean/SolanaLift/Vault/Clean.lean#L559) requires an expired force window and strict cursor progress. A forced call enters the book as value. Replaying the deposit does not execute the call's payload.
+* **Forced inclusion.** With a zero committee root the [vault code](../../solana-lift/lean/SolanaLift/Vault/Clean.lean#L580) requires an expired force window and strict cursor progress. A forced call enters the book as value. Replaying the deposit does not execute the call's payload.
 * **Other vault.** `solana_squared_holds` concerns the full instruction set. Its conclusions do not transfer to `vault_node.so`.
 
 ## Reproducing the theorem paths
@@ -244,7 +249,7 @@ Rows outside the paths may still matter at missing links.
 ## Settlement evidence
 
 At `a8541af18b`, Rust's [`settlement_word`](../../panzk/crates/panzk-zkvm/src/solana_squared/step/approval.rs#L16) and Lean's
-[`settleOf`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3.lean#L237) list the same eight blocks. The [node](../../panzk/crates/solana-squared-node/src/quorum_seat.rs#L240)
+[`settleOf`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3.lean#L237) list the same eight blocks. The [node](../../panzk/crates/solana-squared-node/src/quorum_seat.rs#L262)
 computes `data_root(&h.zoda)` from the batch header. It goes in block seven, immediately before the nonce block.
 This comparison checks field order only.
 
