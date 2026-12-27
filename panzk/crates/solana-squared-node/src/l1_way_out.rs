@@ -11,6 +11,9 @@ use super::*;
 #[path = "l1_escape_bytes.rs"]
 mod escape_bytes;
 
+#[path = "l1_shares.rs"]
+mod shares;
+
 #[path = "l1_right.rs"]
 mod right;
 

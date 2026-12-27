@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Shown.EscapeBytes
+import SolanaLift.Shown.EscapeMaker
 import SolanaLift.Shown.EscapeRights
 import SolanaLift.Shown.EscapePartition
 
@@ -29,6 +30,8 @@ Any other account is one item, all of it, and the account of notes is none of th
 **An account of a ledger below** leaves too (`below`), by what its kind asks above, for the ledger that it is in. Its lamports are of one account of the vault's ledger, whose key is shown to be of a ledger inside it, so that account is no
 item itself. The vault does not count what it pays out of one account. This program is the one that writes its receipts, so it counts them (`counted`): what there are receipts for of a holding account is never more than it has.
 
+**An order book maker** leaves by slot, on the signature of the current key of the maker account in the ring.
+
 **Bearer rights** (Rights.handler) leave by a signature for the whole cell or by the proof of a note. The program counts the holder’s and the issuer’s units beside the issuer’s lamports.
 
 **A note in a partition market** leaves under its market-scoped nullifier. The public asset of the note circuit is the leg, and the key and outcome determine the lamports. Certification checks the vault pin and counts this share.
@@ -53,6 +56,7 @@ set_option autoImplicit false
 
 def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems, items), (opCertify, certify), (opAccount, account_), (opStep, step), (opBelow, below),
   (opBytes, buffer),
+  (opMaker, maker),
   (opPartition, partition),
   (Rights.op, Rights.handler),
   (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut)]

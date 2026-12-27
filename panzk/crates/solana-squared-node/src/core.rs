@@ -1904,7 +1904,9 @@ impl Common {
         }
         let Some(v) = self.view() else { return Ok(Value::Null) };
         let held = wide(key)[..32].try_into().ok().and_then(|k: [u8; 32]| v.state.svm.get(&k));
-        v.headed(self.walk(v.header.epoch)).account(&self.manifest.handoff()?, &v.state.ledger, held, key)
+        let mut proof = v.headed(self.walk(v.header.epoch)).account(&self.manifest.handoff()?, &v.state.ledger, held, key)?;
+        crate::ops::shares::describe(&self.env, &v.state, key, &mut proof);
+        Ok(proof)
     }
 
     /// What shows the root of all that is kept, in the directory's account at `key`: null until something is ([`crate::names::untouched`]).

@@ -23,6 +23,8 @@ use crate::wind_out::SELF;
 #[cfg(feature = "std")]
 use alloc::vec::Vec;
 
+pub mod public_share;
+
 /// The instructions beside those of a note's or an order's run (10, 11, 12).
 pub const CLOSE: u8 = 2;
 pub const ACCOUNT: u8 = 13;

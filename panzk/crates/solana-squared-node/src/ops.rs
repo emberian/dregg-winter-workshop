@@ -35,6 +35,9 @@ use crate::l1::way_out::{Holder as WayOutBy, WayOut};
 use crate::l1::{L1Action, L1Adapter as _, L1Rpc, L1VaultSnapshot, MOST_ACCOUNTS, NoteOut, PreparedPayout, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
 use crate::wal::{Wal, WalRecord};
 
+#[path = "ops_shares.rs"]
+pub(crate) mod shares;
+
 #[derive(Debug, Subcommand)]
 pub enum Ops {
     /// Look over a node's configuration, keys, log and L1 without starting it or changing anything.
@@ -157,6 +160,9 @@ pub enum Ops {
         /// The account's address in the network.
         #[arg(long, value_parser = address, required_unless_present = "notes")]
         address: Option<Pubkey>,
+        /// A public share of this account, e.g. maker:0 for the first order book slot.
+        #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["notes", "partition", "right", "below", "one_time_key", "recovery_code"])]
+        share: Option<String>,
         /// The private notes of the wallet whose recovery code it is, all of them, to `--to`. Each is paid by a transaction that names neither the note nor the wallet; that they go to one address in
         /// one hour, everybody sees.
         #[arg(long, requires_all = ["to", "recovery_code"], conflicts_with_all = ["address", "below", "kept"])]
@@ -382,6 +388,9 @@ pub fn run(ops: Ops) -> Result<(), String> {
         }
         Ops::Escape { by, partition: true, address: at, to, recovery_code, from, .. } =>
             partition_escape::escape(&by, at.ok_or("--address")?, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from),
+        Ops::Escape { by, share: Some(which), address, to, signer_key, from, kept, .. } => {
+            shares::take(&by, address.ok_or("--address")?, to.ok_or("--to")?, signer_key.as_deref(), &which, from, kept.as_deref())
+        }
         Ops::Escape { by, notes: true, to, recovery_code, from, .. } => escape_notes(&by, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from),
         Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept, notes: false, .. } => {
             let at = at.ok_or("--address")?;

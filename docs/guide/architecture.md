@@ -111,7 +111,8 @@ Solana opens an address with the rent of an account or more. To take out less th
 | A private note, or the lamports that a cleared order is owed | a proof by the spend key, in the program; no command yet |
 | An account in a ledger inside the network, up to three ledgers deep | the same signatures, for the ledger that it is in; in the program, no command yet. `escape_item.so` counts what it writes receipts for out of each ledger, so a ledger whose accounts claim more than is held for it pays that much and no more, first come first served |
 | A registered cover, ladder bin, venue cohort or dealer leg | [Use `escape --right`](frozen-rights.md) with the holder address and a wallet export. An Ed25519 signer takes the whole cell. A shielded holder proves one note. The issuer must cover the book in lamports. Other tokens and zero payouts stay behind. |
-| An order in a book, a range in a concentrated pool, a deposit in a basket market, an escrow, a channel, a payment that an agent owes | no way out of a frozen vault yet: take it back into an account of a key while batches settle |
+| An order book slot | `solana-squared escape --address BOOK --share maker:0 --signer-key KEY --to RECIPIENT` with the manifest and payer. Slots are numbered 0 to 7. The current Ed25519 signer of the maker account takes the remaining bid escrow rounded up, or the lamports already earned on an ask. Tokens and fees stay in the vault. |
+| A range in a concentrated pool, a deposit in a basket market, an escrow, a channel, a payment that an agent owes | no way out of a frozen vault yet: take it back into an account of a key while batches settle |
 | What is in an account that a program made in the ledger | none is possible in general: only the program's code says who has what in it, and no program runs in a frozen vault |
 | The reserves of a public constant-product pool | none is possible: no record says whose they are |
 

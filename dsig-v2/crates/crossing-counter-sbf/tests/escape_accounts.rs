@@ -6,6 +6,8 @@
 
 #[path = "escape_accounts/rights.rs"]
 mod rights;
+#[path = "escape_accounts/public_shares.rs"]
+mod public_shares;
 
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault as v;
