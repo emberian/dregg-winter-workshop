@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Exercise the LSP overlay protocol and the candidate stop condition without a build."""
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import change
+import rust_look as look
+
+
+class Fake:
+    def __init__(self, root):
+        self.root, self.diagnostics, self.open = root, {}, {}
+        self.deadline = time.monotonic() + 30
+        self.cancel = False
+
+    def notify(self, method, params):
+        doc = params['textDocument']
+        f = look.relative(doc['uri'])
+        if method.endswith('didOpen'):
+            assert f not in self.open
+            self.open[f] = doc['text']
+        elif method.endswith('didChange'):
+            self.open[f] = params['contentChanges'][0]['text']
+        elif method.endswith('didClose'):
+            assert self.open.pop(f) == (self.root / f).read_text()
+        else:
+            raise AssertionError(method)
+
+    def call(self, method, params):
+        f = look.relative(params['textDocument']['uri'])
+        pos = {'line': 0, 'character': 3}
+        loc = {'start': pos, 'end': pos}
+        if method.endswith('documentSymbol'):
+            return [{'range': loc, 'selectionRange': loc, 'kind': 12}]
+        if method.endswith('references'):
+            assert self.open['lib.rs'] == 'fn a() {}'
+            return [{'uri': look.uri('user.rs')}, {'uri': 'file:///outside.rs'}]
+        if method.endswith('diagnostic'):
+            assert f in self.open
+            old = {'code': 'E0609', 'message': 'old', 'severity': 1, 'range': loc}
+            items = [old]
+            if self.open['lib.rs'] == 'fn b() {}':
+                if self.cancel:
+                    raise TimeoutError()
+                if f == 'user.rs':
+                    items.append(dict(old, code='E0004', message='new'))
+            return {'items': items}
+        raise AssertionError(method)
+
+
+class QuickLook(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / 'lib.rs').write_text('fn a() {}')
+        (self.root / 'user.rs').write_text('a()')
+        self.ra = Fake(self.root)
+
+    def test_users_are_found_before_edit_and_only_new_errors_survive(self):
+        result = look.query(self.ra, {'changes': {'lib.rs': 'fn b() {}'}})
+        self.assertEqual(result['users'], ['user.rs'])
+        self.assertEqual(result['errors'], [('user.rs', 'E0004', 'new', 1, 4)])
+        self.assertEqual(self.ra.open, {})
+        self.assertEqual((self.root / 'lib.rs').read_text(), 'fn a() {}')
+
+    def test_restore_on_cancel_and_next_lane(self):
+        self.ra.cancel = True
+        with self.assertRaises(TimeoutError):
+            look.query(self.ra, {'changes': {'lib.rs': 'fn b() {}'}})
+        self.assertEqual(self.ra.open, {})
+        result = look.query(self.ra, {'changes': {'lib.rs': 'fn c() {}'}})
+        self.assertEqual(result['errors'], [])
+
+    def test_unsupported_changes_refused_before_open(self):
+        for name, text in [('absent.rs', ''), ('Cargo.toml', ''), ('lib.rs', None),
+                           ('lib.rs', 'pub mod\n foo;'), ('../lib.rs', ''), ('build.rs', '')]:
+            with self.assertRaisesRegex(ValueError, name):
+                look.query(self.ra, {'changes': {name: text}})
+            self.assertEqual(self.ra.open, {})
+
+    def test_rename_uses_utf16_and_is_preview_only(self):
+        src = '/*😀*/abc\n'
+        edit = {'changes': {look.uri('lib.rs'): [{'range': {'start': {'line': 0, 'character': 6},
+                'end': {'line': 0, 'character': 9}}, 'newText': 'other'}]}}
+        result = look.preview(self.ra, {'lib.rs': src}, edit)
+        self.assertIn('+/*😀*/other\n', result['patch'])
+        self.assertEqual((self.root / 'lib.rs').read_text(), 'fn a() {}')
+
+    def test_filter_and_offsets(self):
+        known = ('E0004', 'old', 12, 1)
+        bad = ('E0308', "expected u8, found &'static str", 3, 8)
+        noise = [('E0599', 'no method', 1, 2), ('E0308', 'expected &Path, found Option<&Path>', 4, 4)]
+        self.assertEqual(list(look.delta([known], [(*known[:2], 30, 1), bad, *noise])), [bad])
+
+    def test_only_complete_red_blocks(self):
+        for rc, stdout, stop in [(1, 'file.rs:1:2: E0004 missing arm\nlook: this cannot compile\n', True),
+                                 (1, 'interrupted', False), (0, 'nothing found', False), (2, 'skipped', False)]:
+            with patch.object(change.subprocess, 'run', return_value=subprocess.CompletedProcess([], rc, stdout, '')) as run:
+                self.assertEqual(change.quick_look('rev', {'lib.rs'}, self.root), stop)
+                self.assertEqual(run.call_args.args[0], ['lb', 'look', '--candidate', 'rev'])
+        with patch.object(change.subprocess, 'run', side_effect=FileNotFoundError):
+            self.assertFalse(change.quick_look('rev', {'lib.rs'}, self.root))
+
+    def test_candidate_does_not_read_working_copy(self):
+        rev = '0' * 40
+        args = argparse.Namespace(candidate=rev)
+        with patch('change_plan.git', side_effect=[b'lib.rs\0gone.rs\0README.md\0', b'gone.rs\0', b'fn exact() {}']):
+            self.assertEqual(look.question(args, self.root)['changes'], {'lib.rs': 'fn exact() {}', 'gone.rs': None})
+
+
+if __name__ == '__main__':
+    unittest.main()

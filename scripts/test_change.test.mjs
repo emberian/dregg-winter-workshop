@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 
 test("change selects and lands only the checked files", () => {
-    const result = spawnSync("python3", ["-B", "test_change.py", "-v"], {
+    const result = spawnSync("python3", ["-B", "-m", "unittest", "-v", "test_change", "test_rust_look"], {
         cwd: new URL(".", import.meta.url), encoding: "utf8"
     });
     if (result.error) throw result.error;

@@ -340,6 +340,21 @@ def check(tmp, lane, parent, tree, jobs, logs):
     return min(answers, key=lambda r: {1: 0, 2: 1, 0: 2}[r[0]])
 
 
+def quick_look(rev, changed, logs):
+    """Only a complete quick-look red can stop a build. The candidate lives in Git."""
+    if not any(f.endswith('.rs') or Path(f).name in ('Cargo.toml', 'Cargo.lock') for f in changed):
+        return False
+    try:
+        proc = subprocess.run(['lb', 'look', '--candidate', rev], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        say(f'look: unavailable ({e}), continuing checks')
+        return False
+    report = proc.stderr + proc.stdout
+    (logs / 'look.log').write_text(report)
+    say(report.strip())
+    return proc.returncode == 1 and proc.stdout.rstrip().endswith('\nlook: this cannot compile')
+
+
 def execute(args):
     root = Path(git('rev-parse', '--show-toplevel').decode().strip())
     name = args.lane or os.getenv('SWARM_LANE') or os.getenv('LB_LANE')
@@ -404,6 +419,8 @@ def execute(args):
                 return 2, 'plan only, no checks requested'
             logs = home / ('change-log-' + rev[:12] + '-' + secrets.token_hex(3))
             logs.mkdir()
+            if quick_look(rev, changed, logs):
+                return 1, f'quick Rust diagnostic, see {logs / "look.log"}'
             status, reason = check(tmp, name, parent, tree, jobs, logs)
             if status or not args.land:
                 return status, reason or f'checked {rev[:12]} on {parent[:12]}'
