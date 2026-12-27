@@ -53,7 +53,7 @@ naming	oblivious-naming	lib	-	toprf::tests:: public_locators_use_the_pinned_comm
 naming	solana-squared-node	lib	-	metered_toprf_survives_a_seat_restart	light	-	-
 naming	solana-squared-node	lib	-	browser_scopes_register_and_replace_without_a_remote_signer only_the_current_owner_can_rotate_or_update_a_name expired_lock_returns_the_funded_note_to_the_sender_once	light	-	-
 naming	solana-squared-node	lib	-	global_lease_needs_a_blind_token_and_the_paid_l1_manifest web_locator_requires_a_proved_exchange_on_the_same_statement approved_slot_releases_once_and_graduation_is_atomic	heavy	GATE_GB=34	--test-threads=1
-naming	solana-squared-node	lib	-	a_shared_account_batch_requires_its_venues_proof	heavy	GATE_GB=34	--test-threads=1
+naming	solana-squared-node	lib	-	a_shared_account_batch_requires_its_venues_proof browser_global_lease_credits_the_treasury_through_the_vault	heavy	GATE_GB=34	--test-threads=1
 naming	oblivious-naming	test:preonboarding_claim	-	preonboarding_claim_binds_the_billing_principal_and_reply_key	light	-	--exact
 naming	dreggference-sdk	test:capability_directory	-	only_a_current_named_solver_can_endorse_an_order	light	-	-
 naming	dreggference-sdk	test:delegated_watch	-	delegated_watch_rechecks_authority_and_earnings_before_scheduling	light	-	-
