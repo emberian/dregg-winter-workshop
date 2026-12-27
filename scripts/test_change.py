@@ -476,6 +476,11 @@ class Candidate(unittest.TestCase):
         self.assertEqual(set(plan(tree, self.base, set(files))[0]),
                          {Job('lb', ('git', 'diff', '--check', self.base, tree.commit))})
 
+    def test_spec_locks_run_their_check(self):
+        tree, _ = self.make({'scripts/lean_spec_locks.json': '{}'})
+        self.assertEqual(plan(tree, self.base, {'scripts/lean_spec_locks.json'})[0],
+                         [Job('lb', ('python3', '-B', 'scripts/check_lean_spec_lock.py'))])
+
     def test_manual_typ_is_docs_and_checks_manual_sources(self):
         files = {'docs/manual/ch02.typ': 'a\n', 'docs/papers/p/draft.typ': 'b\n'}
         tree, _ = self.make(files)

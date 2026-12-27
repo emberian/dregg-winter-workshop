@@ -375,6 +375,8 @@ def plan(tree, base, paths):
             scripts.add(f)
         elif f in (GATES, ARTS, '.gitignore', 'scripts/check-artifacts'):
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
+        elif f == 'scripts/lean_spec_locks.json':
+            jobs.append(Job('lb', ('python3', '-B', 'scripts/check_lean_spec_lock.py')))
         elif f.endswith(('.md', '.txt', '.rst', '.tex', '.bib', '.typ')):
             jobs.append(Job('lb', ('git', 'diff', '--check', base, tree.commit)))
         elif f.endswith('.py'):
