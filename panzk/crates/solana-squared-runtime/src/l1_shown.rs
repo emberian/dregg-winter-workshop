@@ -540,7 +540,13 @@ impl Shown {
         Self::read(Fields::Binary(b))
     }
 
-    fn read(mut r: Fields<'_>) -> Option<Self> {
+    fn read(r: Fields<'_>) -> Option<Self> {
+        Self::read_at(r, true)
+    }
+
+    /// `below` says whether batches of children may be among what is shown. They are among the claims of the vault's own ledger alone: L1 takes no leg of a child
+    /// in the claims of a child (`claim_run::step_child` compares the configuration with the vault's own name), so what a peer sends is read one ledger deep and no deeper.
+    fn read_at(mut r: Fields<'_>, below: bool) -> Option<Self> {
         const MOST: usize = 1 << 16;
         let (space, opening) = (usize::try_from(u64::from_le_bytes(r.fixed()?)).ok()?, r.vec(MOST)?);
         let mut s = Shown { space: Some(space).filter(|n| n % 8 == 0 && *n <= 10 << 20)?, opening, calls: vec![], checks: vec![], steps: vec![] };
@@ -557,7 +563,7 @@ impl Shown {
         }
         if !r.is_empty() {
             let count = r.u32()?;
-            if count == 0 || count > 16 {
+            if !below || count == 0 || count > 16 {
                 return None;
             }
             for _ in 0..count {
@@ -574,7 +580,7 @@ impl Shown {
                     0 => None,
                     1 => {
                         let cb = r.vec(4 << 20)?;
-                        Some(Box::new(Self::read(Fields::Binary(&cb))?))
+                        Some(Box::new(Self::read_at(Fields::Binary(&cb), false)?))
                     }
                     _ => return None,
                 };
@@ -735,6 +741,13 @@ fn resume_validates_the_suffix_and_skips_repeated_writes() {
         assert_eq!(&shown.after(&payer, &vault, n).unwrap(), w);
     }
     assert!(shown.after(&payer, &vault, 5).is_err());
+    // A child's batch is read beside the vault's own claims, and none beside a child's: what a peer nests deeper is not read at all.
+    let plain = Shown { calls: vec![], ..shown.clone() };
+    let one = Shown { steps: vec![StepCheck { proof: vec![1, 2], child: Some(Box::new(plain.clone())) }], ..plain.clone() };
+    assert_eq!(Shown::from_bytes(&one.to_bytes()), Some(one.clone()));
+    let two = Shown { steps: vec![StepCheck { proof: vec![3], child: Some(Box::new(one)) }], ..plain };
+    assert_eq!(Shown::from_bytes(&two.to_bytes()), None);
+    assert!(serde_json::from_str::<Shown>(&format!("\"{}\"", hex::encode(two.to_bytes()))).is_err());
     shown.calls.push(Call::default());
     assert!(shown.resume(&payer, &vault, Some(bytes(&all[1]))).is_err());
     assert!(shown.resume(&payer, &vault, None).is_err());
