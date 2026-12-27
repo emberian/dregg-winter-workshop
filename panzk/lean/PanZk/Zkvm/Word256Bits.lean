@@ -1363,7 +1363,7 @@ theorem testBit_sextNat {L t V : Nat} (ht : t < L) (i : Nat) :
     · simp [hi, show i < t + 1 by omega, show i < L by omega]
     · simp [hi, show ¬ (i < t + 1) by omega, Bool.eq_false_iff.mpr hs]
 
-theorem sextNat_lt {L t V : Nat} (ht : t < L) (hV : V < 2 ^ L) : sextNat L t V < 2 ^ L := by
+theorem sextNat_lt {L t V : Nat} (ht : t < L) : sextNat L t V < 2 ^ L := by
   apply Nat.lt_pow_two_of_testBit; intro i hi
   rw [testBit_sextNat ht]; simp [show ¬ i < L by omega]
 
@@ -1429,7 +1429,6 @@ theorem sextLitW_sound (w : Nat → BitVec 64) (b : Nat) (xs : List SlabLin) :
     exact SlabSound.pure w _ ⟨rfl, by rw [ite_eq_right (by omega)]⟩
   · rename_i hb
     rw [ite_eq_left (show 8 * b + 8 < 64 * xs.length by omega)]
-    have hV := linsVal_lt w xs
     have ht : 8 * b + 7 < 64 * xs.length := by omega
     have hr := Nat.mod_lt (8 * b + 7) (show 0 < 64 by decide)
     apply (asShiftable_sound w _).step; intro x ⟨hx, hxe⟩
@@ -1441,7 +1440,7 @@ theorem sextLitW_sound (w : Nat → BitVec 64) (b : Nat) (xs : List SlabLin) :
       rw [hyb' c hc hc', hxe, limbBit, decide_eq_true (by omega), Bool.true_and]
       congr 1; omega
     refine ⟨by simp, ?_⟩
-    apply linsVal_range_map w _ _ _ (sextNat_lt ht hV)
+    apply linsVal_range_map w _ _ _ (sextNat_lt (V := linsVal w xs) ht)
     intro j c hj hc
     rw [testBit_sextNat ht, decide_eq_true (show 64 * j + c < 64 * xs.length by omega),
       Bool.true_and]

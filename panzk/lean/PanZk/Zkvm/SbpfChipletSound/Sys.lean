@@ -209,8 +209,8 @@ theorem sys_back (hbr : IsRegion b sysRetSrc) {x : In} {s : SbpfWordSem.St} {loc
 
 /-- A copy or a fill by `R_16` of `n = len1 + 1` bytes, and the way back. -/
 theorem copy_bytes (hbc : IsRegion b sysCopySrc) (hf : Fits cfg) {fin : Word} (hfin : IsEnd cfg fin)
-    {save units dst src len1 mode aux op cp r0 ret : Word} {n : Nat} {m rd : Bytes} (hn : len1.toNat + 1 = n) (hn2 : n < 2 ^ 64)
-    (hram : mode.getLsbD 1 = false) (hrd : ∀ m, srcBytes mem (mode.getLsbD 1) (mode.getLsbD 2) aux (dst - src) m = rd)
+    {save units dst src len1 mode aux op cp r0 ret : Word} {n : Nat} {m rd : Bytes} (hn : len1.toNat + 1 = n)
+    (hrd : ∀ m, srcBytes mem (mode.getLsbD 1) (mode.getLsbD 2) aux (dst - src) m = rd)
     (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret)
     (hr : RamAt mem cfg m₀ recBase op m) :
     canWrite cfg dst n = true ∧ ∃ x0 x1 x2 op' : Word,
@@ -249,7 +249,7 @@ theorem result_bytes (hbc : IsRegion b sysCopySrc) (hf : Fits cfg) {fin : Word} 
     simp only [BitVec.toNat_ofNat] at this
     omega
   obtain ⟨hw, x0, x1, x2, op', h1, h2⟩ := copy_bytes (rd := fun a => patBytes (d.setWidth 64 ^^^ d.setWidth 64 <<< 32) (a + (out - src)))
-    hbc hf hfin (n := 4) rfl (by decide) rfl (fun _ => rfl) h hr
+    hbc hf hfin (n := 4) rfl (fun _ => rfl) h hr
   rw [readBytes_shift, readBytes_pat_result d out ha] at h1
   exact ⟨ha, hw, x0, x1, x2, _, op', h1, h2⟩
 
@@ -294,7 +294,6 @@ theorem copy_served (hbc : IsRegion b sysCopySrc) {fin units : Word} (he : SysEn
       RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op', x.cfg, 0#64, recBase, fin] ret := by
   have hf := he.fits
   have hl1 := len1_nat hn
-  have hnl := (x.regs 3).isLt
   obtain ⟨b0, b1, b2⟩ := moveMode_bits (decide ((x.regs 2).toNat < (x.regs 1).toNat)) (isRam (x.regs 2))
   -- The reference's side, once the slices are served.
   have fin_ : ∀ bs : ByteList, readSlice cfg s.mem ro (s.regs 2) (s.regs 3).toNat = some bs → bs.length = (s.regs 3).toNat →
@@ -331,7 +330,7 @@ theorem copy_served (hbc : IsRegion b sysCopySrc) {fin units : Word} (he : SysEn
     unfold placeAt at h
     rw [hram, he.ro.vaddr] at h
     simp only [Bool.false_eq_true, ↓reduceIte] at h
-    obtain ⟨hw, x0, x1, x2, op', r1, r2⟩ := copy_bytes (rd := arenaBytes mem (mem (x.cfg + 3#64)).1) hbc hf hfin hl1 hnl b1
+    obtain ⟨hw, x0, x1, x2, op', r1, r2⟩ := copy_bytes (rd := arenaBytes mem (mem (x.cfg + 3#64)).1) hbc hf hfin hl1
       (fun _ => by unfold srcBytes; rw [b1, b2]; rfl) h hr
     rw [h1, h2, h3] at r1
     rw [h2, h3] at hrs
@@ -372,7 +371,7 @@ theorem set_served (hbc : IsRegion b sysCopySrc) {fin units src : Word} (he : Sy
         some (served s (memOpCost (s.regs 3)) m 0#64) ∧ RamAt mem cfg m₀ recBase op' m ∧
       RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op', x.cfg, 0#64, recBase, fin] ret := by
   obtain ⟨hw, x0, x1, x2, op', r1, r2⟩ := copy_bytes (rd := fun a => patBytes (fillWord (x.regs 2)) (a + (x.regs 1 - src)))
-    hbc he.fits hfin (len1_nat hn) (x.regs 3).isLt rfl (fun _ => rfl) h hr
+    hbc he.fits hfin (len1_nat hn) (fun _ => rfl) h hr
   rw [readBytes_shift, patBytes_fillWord, readBytes_const, h1, h2, h3] at r1
   rw [h1, h3] at hw
   refine ⟨_, _, _, _, _, _, _, ?_, r1, r2⟩

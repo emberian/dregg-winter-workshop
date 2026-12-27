@@ -156,7 +156,7 @@ theorem pairwise_of_increasing : ∀ (xs : List Bytes), Increasing xs → xs.Pai
     · exact xy
     · exact List.lt_trans xy (List.rel_of_pairwise_cons p hz)
 
-theorem ordered_of (w : Nat → BitVec 64) (ps : List Placed) (ok : ∀ p ∈ ps, ChangeOk w p)
+theorem ordered_of (w : Nat → BitVec 64) (ps : List Placed)
     (inc : (ps.map (keyWords w)).Pairwise (· < ·)) (f : Placed → Option Bytes)
     (side : ∀ p ∈ ps, ∀ x, f p = some x → keyOf x = keyWords w p) :
     Bank.ordered (ps.filterMap f) := by
@@ -289,8 +289,8 @@ theorem shape_of (w : Nat → BitVec 64) (ps : List Placed) (ok : ∀ p ∈ ps, 
   unfold Bank.shape
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, Bool.not_eq_true',
     decide_eq_true_eq]
-  refine ⟨⟨⟨⟨⟨ordered_of w ps ok pw _ (fun p hp x e => ((ok p hp).old x e).2),
-    ordered_of w ps ok pw _ (fun p hp x e => ((ok p hp).new x e).2)⟩,
+  refine ⟨⟨⟨⟨⟨ordered_of w ps pw _ (fun p hp x e => ((ok p hp).old x e).2),
+    ordered_of w ps pw _ (fun p hp x e => ((ok p hp).new x e).2)⟩,
     live _ (fun p hp x e => ((ok p hp).old x e).1)⟩,
     live _ (fun p hp x e => ((ok p hp).new x e).1)⟩, fun x hx => ?_⟩, ?_⟩
   · have := post_not_pre w ps ok pw x hx

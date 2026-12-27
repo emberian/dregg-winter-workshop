@@ -52,7 +52,7 @@ theorem and_two_pow_ne (b j : Nat) (hb : b < 256) (hj : j < 8) :
       omega
     simpa using this
 
-theorem hasFlag_ad (sh : Shape) (mem : List Word) (hmem : mem.length = sh.cellsUsed) (f : UInt8)
+theorem hasFlag_ad (sh : Shape) (mem : List Word) (f : UInt8)
     (j : Nat) (hf : f = UInt8.ofNat (2 ^ j)) (hj : j < 8) :
     hasFlag (extract sh mem).authData f = (byteN (mem.getD 4 0) 0).testBit j := by
   rw [hasFlag, flags, getD_ad sh mem 32 (by omega), hf]
@@ -144,14 +144,14 @@ theorem ofNat_ne_zero (b : Nat) (hb : b < 256) (h : b ≠ 0) : UInt8.ofNat b ≠
 
 theorem xor_one_eq_zero {a : Word} (h : a ^^^ 1 = 0) : a = 1 := BitVec.xor_eq_zero_iff.mp h
 
-theorem testBit_of_flagBit_one (a : Word) (j : Nat) (hj : j < 8) (h : flagBit a j = 1) :
+theorem testBit_of_flagBit_one (a : Word) (j : Nat) (h : flagBit a j = 1) :
     (byteN a 0).testBit j = true := by
   rw [flagBit_eq a j] at h
   cases hb : (byteN a 0).testBit j
   · rw [hb] at h; exact absurd h (by decide)
   · rfl
 
-theorem testBit_of_flagBit_zero (a : Word) (j : Nat) (hj : j < 8) (h : flagBit a j = 0) :
+theorem testBit_of_flagBit_zero (a : Word) (j : Nat) (h : flagBit a j = 0) :
     (byteN a 0).testBit j = false := by
   rw [flagBit_eq a j] at h
   cases hb : (byteN a 0).testBit j
@@ -295,23 +295,23 @@ theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
     · intro _; right; simpa using h1
   -- the flags
   have hUP : hasFlag (extract sh mem).authData flagUP = true := by
-    rw [hasFlag_ad sh mem hmem flagUP 0 rfl (by omega)]
-    exact testBit_of_flagBit_one _ 0 (by omega) (xor_one_eq_zero f0)
+    rw [hasFlag_ad sh mem flagUP 0 rfl (by omega)]
+    exact testBit_of_flagBit_one _ 0 (xor_one_eq_zero f0)
   have hUV : (!st.requireUV || hasFlag (extract sh mem).authData flagUV) = true := by
-    rw [hasFlag_ad sh mem hmem flagUV 2 rfl (by omega)]
+    rw [hasFlag_ad sh mem flagUV 2 rfl (by omega)]
     have hu : V s' Shape.vUV = if st.requireUV then 1 else 0 := by
       rw [vIn _ (by simp only [Shape.vUV]; omega), inputVars_uv]
     rw [hu, flagBit_eq _ 2] at fUV
     revert fUV
     cases st.requireUV <;> cases (byteN (mem.getD 4 0) 0).testBit 2 <;> decide
   have hBS : (!hasFlag (extract sh mem).authData flagBS || hasFlag (extract sh mem).authData flagBE) = true := by
-    rw [hasFlag_ad sh mem hmem flagBS 4 rfl (by omega), hasFlag_ad sh mem hmem flagBE 3 rfl (by omega)]
+    rw [hasFlag_ad sh mem flagBS 4 rfl (by omega), hasFlag_ad sh mem flagBE 3 rfl (by omega)]
     rw [flagBit_eq _ 4, flagBit_eq _ 3] at fBS
     revert fBS
     cases (byteN (mem.getD 4 0) 0).testBit 4 <;> cases (byteN (mem.getD 4 0) 0).testBit 3 <;> decide
   have hshape : authDataShapeOk (extract sh mem).authData = true := by
-    rw [authDataShapeOk, hasFlag_ad sh mem hmem flagAT 6 rfl (by omega), hasFlag_ad sh mem hmem flagED 7 rfl (by omega),
-      testBit_of_flagBit_zero _ 6 (by omega) f6, testBit_of_flagBit_zero _ 7 (by omega) f7, length_ad sh mem hmem]
+    rw [authDataShapeOk, hasFlag_ad sh mem flagAT 6 rfl (by omega), hasFlag_ad sh mem flagED 7 rfl (by omega),
+      testBit_of_flagBit_zero _ 6 f6, testBit_of_flagBit_zero _ 7 f7, length_ad sh mem hmem]
     rfl
   -- the RP ID hash
   have hrp : rpIdHash (extract sh mem).authData = sha256 st.rpId := by

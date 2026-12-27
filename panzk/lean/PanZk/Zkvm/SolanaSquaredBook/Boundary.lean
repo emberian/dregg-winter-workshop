@@ -170,12 +170,14 @@ theorem counts_now {clock now : Nat} {p : Port} (h : Since H Q N vault clock p) 
     have := past u (List.mem_of_getLast? last)
     omega
 
-/-- **An entry is taken or returned by a slot its sender can compute**, whatever the operator and the committee do. The entry number `i` is counted
-from slot `t`, which the vault said when it was made. Once `window + lease + wind` slots are over, a batch has taken it in; or it was given back; or it can be given back now: the vault is
+/-- **An entry is taken or returned by a slot its sender can compute**, whatever the operator and the committee do. The slot for entry `i` is read
+from `sent`, which has one slot per deposit by `since_timed`. Once `window + lease + wind` slots are over, a batch has taken it in; or it was given back; or it can be given back now: the vault is
 frozen, or anybody freezes it, and then it pays the entry to whom it names. The slots of a vault's lease count from its last batch or, before the first, from its first slot, which may be later than the
 one the entry was made in: then from there (`settledAt`). What the sender reads in the vault when it sends is enough: `lease_counts_from`. -/
-theorem taken_or_returned {clock : Nat} {p : Port} (h : Since H Q N vault clock p) {i t n now : Nat} {back : Dg} (at_ : p.sent[i]? = some t)
-    (is : p.v.deposits[i]? = some (back, n)) (over : max (t + p.window) p.v.settledAt + p.v.lease + p.v.wind < now) :
+theorem taken_or_returned {clock : Nat} {p : Port} (h : Since H Q N vault clock p) {i n now : Nat} {back : Dg}
+    (is : p.v.deposits[i]? = some (back, n))
+    (over : max (p.sent[i]'(by rw [(since_timed h).all]; exact (List.getElem?_eq_some_iff.1 is).1) + p.window)
+      p.v.settledAt + p.v.lease + p.v.wind < now) :
     i < p.v.inbox ∨ i ∈ p.v.reclaimed ∨
       ∃ v, (p.v.frozen = true ∧ v = p.v ∨ Moves H Q N vault now p.v [] v) ∧ ∃ v', Moves H Q N vault now v [(back, n)] v' := by
   by_cases taken : i < p.v.inbox
@@ -197,8 +199,7 @@ theorem taken_or_returned {clock : Nat} {p : Port} (h : Since H Q N vault clock 
     omega
   by_cases f : p.v.frozen = true
   · exact ⟨p.v, .inl ⟨f, rfl⟩, _, .reclaim _ i back n f un is gone_ rich⟩
-  · have late := Nat.le_max_right (t + p.window) p.v.settledAt
-    exact ⟨{ p.v with frozen := true }, .inr (.windOut _ (by simpa using f) (by omega)), _,
+  · exact ⟨{ p.v with frozen := true }, .inr (.windOut _ (by simpa using f) (by omega)), _,
       .reclaim { p.v with frozen := true } i back n rfl un is gone_ rich⟩
 
 /-- **The bound does not move away from who waits**: while the entry `i` is not taken in, the slot that the lease counts from is, after any instruction, no later than the later of what it was and the end of the

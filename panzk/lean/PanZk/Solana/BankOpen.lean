@@ -1381,7 +1381,6 @@ theorem changeRows_sound_read (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows
     (hc : c.WF) (hk : c.read = true) (P O a : RecAt) (b : Nat)
     (h : ∀ r ∈ changeRows (placeOne c P O a b), r.Sat w)
     (hb : ∀ y ∈ changeInsts (placeOne c P O a b), InstSat w y)
-    (hpo : ∀ y ∈ termRootAt (placeOne c P O a b).old, PInstSat w y)
     (hpn : ∀ y ∈ termRootAt (placeOne c P O a b).new, PInstSat w y) : ChangeOk w (placeOne c P O a b) := by
   let p := placeOne c P O a b
   obtain ⟨l, hl⟩ : ∃ l, c.old = some l := Option.ne_none_iff_exists'.1 (hc.readOld hk)
@@ -1527,7 +1526,7 @@ theorem changeRows_sound (w : Nat → BitVec 64) (hcb : ∀ r ∈ constRows cbas
     (hpn : ∀ y ∈ termRootAt (placeOne c P O a b).new, PInstSat w y) : ChangeOk w (placeOne c P O a b) := by
   cases hk : c.read with
   | false => exact changeRows_sound_open w hcb c hc hk P O a b h hb hpo hpn
-  | true => exact changeRows_sound_read w hcb c hc hk P O a b h hb hpo hpn
+  | true => exact changeRows_sound_read w hcb c hc hk P O a b h hb hpn
 
 /-! ## The circuit of one bank -/
 

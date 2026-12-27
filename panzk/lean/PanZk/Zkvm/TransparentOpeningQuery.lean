@@ -181,7 +181,7 @@ theorem obligations_queries (steps : List (Step Dsig.BinField.bin320)) (calls : 
     (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
     TransparentOpeningSound.queryList r heap = Dsig.Spine.BinPcsVerify.dedupSorted
       ((TransparentOpeningSound.coinsAt r (heapStream heap 0#64)).qIdx.mergeSort (· ≤ ·)) := by
-  obtain ⟨-, -, -, -, hnq, hnqq, hqW, hpC, hsC⟩ :=
+  obtain ⟨-, -, -, -, hnq, hnqq, hqW, -, hsC⟩ :=
     queryChecked_facts _ _ (opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
   obtain ⟨hentry, re, hent, hre, hres⟩ := opening_entry steps calls op r desc rootPos claimOff hop hchk heap r0 hder
     hreg hsel hstatus
@@ -207,7 +207,7 @@ theorem obligations_queries (steps : List (Step Dsig.BinField.bin320)) (calls : 
     exact e2
   let K := (heap (BitVec.ofNat 64 (openingPlan r).arena.kCell)).1
   have hF := SemVmTranscript.q_chain_sound _ heap _ (openingPlan r).arena (openingPlan r).nq (4 + nRegions steps)
-    hsrcQ hqW hpC hsC K.toNat K.isLt ((openingPlan r).nq - 1) 0 _ (by omega) hrec rfl rfl (by simp [K]) rfl
+    hsrcQ hqW hsC K.toNat K.isLt ((openingPlan r).nq - 1) 0 _ (by omega) hrec rfl rfl (by simp [K]) rfl
   have hKle : K.toNat ≤ (openingPlan r).nq := Nat.le_of_not_lt hK
   have hs := SemVmTranscript.queries_sorted heap (openingPlan r).arena (openingPlan r).nq K.toNat hKle
     fun j hj => hF j (Nat.zero_le _) hj

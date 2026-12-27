@@ -1295,7 +1295,7 @@ with the same `K` and status `0`. -/
 theorem qLane_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (ar : TxArena) (nq o : Nat)
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (o + 2) → src = qSrc ar nq o)
-    (hqW : ar.qW + nq < 2 ^ 64) (hpC : ar.pCell + nq < 2 ^ 64) (hsC : ar.sCell + nq + 1 < 2 ^ 64)
+    (hqW : ar.qW + nq < 2 ^ 64) (hsC : ar.sCell + nq + 1 < 2 ^ 64)
     (i K : Nat) (hi : i < nq) (hK : K < 2 ^ 64) (r : SRec) (rcalls : List SRec) (hruns : Runs b heap sponge r rcalls)
     (hreg : r.region = BitVec.ofNat 64 (o + 2)) (harg0 : r.arg0 = BitVec.ofNat 64 i) (harg1 : r.arg1 = BitVec.ofNat 64 K)
     (hstatus : r.status = 0#64) :
@@ -1345,13 +1345,13 @@ theorem qLane_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) 
 region id `o + 2` are all `qSrc ar nq o`, a record of region `o + 2` that derives with
 status `0` at lane `i`, `i + m + 1 = nq`, with `arg1 = K`, gives `QFacts` at
 every lane `j` from `i` to `nq - 1`. Who discharges the hypotheses: `hsrc` is
-the book's; the three bounds are facts of the arena layout (`txArena`); `hder`
+the book's. The bounds on `qW` and `sCell` come from the arena layout (`txArena`). `hder`
 and the record's words are the transcript entry's call to lane `0` with
 `arg1 = K`, the deduplicated count it read and checked against `nq`. -/
 theorem q_chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (ar : TxArena) (nq o : Nat)
     (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 (o + 2) → src = qSrc ar nq o)
-    (hqW : ar.qW + nq < 2 ^ 64) (hpC : ar.pCell + nq < 2 ^ 64) (hsC : ar.sCell + nq + 1 < 2 ^ 64)
+    (hqW : ar.qW + nq < 2 ^ 64) (hsC : ar.sCell + nq + 1 < 2 ^ 64)
     (K : Nat) (hK : K < 2 ^ 64) :
     ∀ (m i : Nat) (r : SRec), i + m + 1 = nq → PanZk.Zkvm.ExecLookup.Derives (Runs b heap sponge) r →
       r.region = BitVec.ofNat 64 (o + 2) → r.arg0 = BitVec.ofNat 64 i → r.arg1 = BitVec.ofNat 64 K →
@@ -1363,14 +1363,14 @@ theorem q_chain_sound (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64
     intro i r him hder hreg harg0 harg1 hstatus j hj1 hj2
     cases hder with
     | mk _ rc hruns _ =>
-      obtain ⟨hF, -⟩ := qLane_sound b heap sponge ar nq o hsrc hqW hpC hsC i K (by omega) hK r rc hruns hreg harg0
+      obtain ⟨hF, -⟩ := qLane_sound b heap sponge ar nq o hsrc hqW hsC i K (by omega) hK r rc hruns hreg harg0
         harg1 hstatus
       rw [show j = i by omega]; exact hF
   | succ m ih =>
     intro i r him hder hreg harg0 harg1 hstatus j hj1 hj2
     cases hder with
     | mk _ rc hruns hall =>
-      obtain ⟨hF, hnext⟩ := qLane_sound b heap sponge ar nq o hsrc hqW hpC hsC i K (by omega) hK r rc hruns hreg
+      obtain ⟨hF, hnext⟩ := qLane_sound b heap sponge ar nq o hsrc hqW hsC i K (by omega) hK r rc hruns hreg
         harg0 harg1 hstatus
       by_cases hji : j = i
       · rw [hji]; exact hF

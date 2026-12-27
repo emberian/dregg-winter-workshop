@@ -233,7 +233,7 @@ theorem tick_refines {c : Cx} {s : L2State} (h : Rel H Q c s) (room : c.slot + 1
     rw [e, h.slot]
 
 /-- A deposit credited to an account. -/
-theorem credited_rel (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s) {k acc' : Dg} {n : Word} {v : Account}
+theorem credited_rel {c : Cx} {s : L2State} (h : Rel H Q c s) {k acc' : Dg} {n : Word} {v : Account}
     (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim) (held : (c.vault + n).toNat < lim)
     {o i : Option Digest} (cr : credited cfg s.accounts ⟨native, n.toNat, wide k, o, i, none⟩ = some v) (gl : GoodLedger (put (wide k) v s.accounts))
     (li : LedgerIn H Q (put (wide k) v s.accounts)) (mi : MintsIn H Q s.registry (put (wide k) v s.accounts))
@@ -278,7 +278,7 @@ theorem deposit_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
   rw [← enew] at put_ new
   have gnew : GoodVk { v with port := bump native (n.toNat : Int) v.port } := ⟨gv.vk, gv.floor, gv.commitment, gv.nonce, gp⟩
   obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.vk _ gnew) new (.inr ⟨_, rfl, by simp [solRec], old, rfl⟩) put_
-  refine credited_rel bc h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
+  refine credited_rel h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
   simp only [credited, bc.native, Bool.not_true, Bool.false_eq_true, ite_false, ga, creditTo, true_or, ite_true]
 
 /-- Lamports added to a Solana account or a mint, in the kernel and in its blocks. -/
@@ -333,7 +333,7 @@ theorem credit_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     obtain ⟨v, cv, gv, eq, mv⟩ := sol_credit (good_get h.good.ledger ga) ea kind amount total
     rw [← eq] at put_ new
     obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc gv new (.inr ⟨_, rfl, by simp [solRec], old, rfl⟩) put_
-    refine credited_rel bc h room amount held ?_ gl li (h.within.mints.put fun l b s d e => ?_) ha next
+    refine credited_rel h room amount held ?_ gl li (h.within.mints.put fun l b s d e => ?_) ha next
     · simp only [credited, bc.native, Bool.not_true, Bool.false_eq_true, ite_false, ga, cv, true_or, ite_true]
     · obtain ⟨l', rfl⟩ := mv l b s d e
       exact h.within.mints _ (mem_of_get_at ga) _ _ _ _ rfl
@@ -346,7 +346,7 @@ theorem credit_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     simp only at put_ new
     rw [← eq] at put_ new
     obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.svm _ _ amount (narrow_wide _)) new (.inl rfl) put_
-    refine credited_rel bc h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
+    refine credited_rel h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
     have fr : free cfg (wide k) s.accounts = true := List.all_eq_true.2 fun e m => by
       rw [bc.place, bc.place, slot_wide]; simpa using away e m
     simp only [credited, bc.native, Bool.not_true, Bool.false_eq_true, ite_false, get_none away, fr, and_self, ite_true, bc.empty]
@@ -387,7 +387,7 @@ theorem arrive_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
       rw [← em, BitVec.toNat_add, lim_word hm, Nat.mod_eq_of_lt (by omega)] at total; exact total
     rw [← made _ sum.1 sum.2] at put_ new
     obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.svm _ _ sum.1 (narrow_wide _)) new (.inr ⟨_, rfl, by simp [solRec], old, rfl⟩) put_
-    refine credited_rel bc h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
+    refine credited_rel h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
     simp only [credited, arrived, bc.native, Bool.not_true, Bool.false_eq_true, ite_false, ga, bc.empty, and_self, ite_true]
   | false =>
     obtain rfl := fresh rfl
@@ -395,7 +395,7 @@ theorem arrive_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     have away := absent_of_leaf nb h.within.ledger.records ev.symm
     rw [← made n.toNat amount (by rw [BitVec.zero_add, w64_of])] at put_ new
     obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.svm _ _ amount (narrow_wide _)) new (.inl rfl) put_
-    refine credited_rel bc h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
+    refine credited_rel h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
     have fr : free cfg (wide k) s.accounts = true := List.all_eq_true.2 fun e m => by
       rw [bc.place, bc.place, slot_wide]; simpa using away e m
     simp only [credited, arrived, bc.native, Bool.not_true, Bool.false_eq_true, ite_false, get_none away, fr, and_self, ite_true]

@@ -288,7 +288,10 @@ theorem nobody_holds_it (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) {cloc
   obtain ⟨_, _, port⟩ := (PanZk.Zkvm.SolanaSquared.Book.running_paired h).port
   have reached := PanZk.Zkvm.SolanaSquared.Book.port_reached port
   have locked := PanZk.Zkvm.SolanaSquared.Book.no_permanent_lock_under_dead_committee nb reached now
-  refine ⟨fun at_ is over => PanZk.Zkvm.SolanaSquared.Book.taken_or_returned port at_ is over, fun live margin regime => ?_, locked.1, fun f s u => ?_⟩
+  refine ⟨fun at_ is over => PanZk.Zkvm.SolanaSquared.Book.taken_or_returned port is ?_, fun live margin regime => ?_, locked.1, fun f s u => ?_⟩
+  · obtain ⟨_, ht⟩ := List.getElem?_eq_some_iff.1 at_
+    rw [ht]
+    exact over
   · obtain ⟨q', a, _, _, cov, all⟩ := PanZk.Zkvm.SolanaSquared.Book.silence_never_freezes h on live regime
     refine ⟨q', a, fun later root' from_ to_ => ?_⟩
     obtain ⟨go, stays⟩ := all later [] root' from_ to_ (by rw [List.append_nil]; exact cov)

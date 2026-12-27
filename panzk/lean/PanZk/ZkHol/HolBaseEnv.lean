@@ -76,14 +76,20 @@ private def givens : List (Name × Nat) :=
 
 private def numOf (n : Name) : Option Nat := (table ++ givens).lookup n
 
-/-- The arguments among `givens` that a declaration takes first, and its type at them. -/
-private def givensOf : Lean.Expr → Array Lean.Expr × Lean.Expr
-  | .forallE n _ b _ =>
-    if (givens.lookup n).isSome then
-      let r := givensOf b
-      (#[Lean.mkConst n] ++ r.1, r.2.instantiate1 (Lean.mkConst n))
-    else (#[], .forallE n (.sort .zero) b .default)
-  | e => (#[], e)
+/-- Read just the leading givens. Specialize as we go so later binder types refer to the same
+constants in every declaration, even when the declarations take different subsets. -/
+private def givensOf (ty : Lean.Expr) : Array (Name × Lean.Expr) := Id.run do
+  let mut ty := ty
+  let mut args := #[]
+  for (n, _) in givens do
+    let .forallE m t b _ := ty | break
+    if m == n then
+      args := args.push (n, t)
+      ty := b.instantiate1 (Lean.mkConst n)
+  return args
+
+private def givenArgs (ty : Lean.Expr) : Array Lean.Expr :=
+  (givensOf ty).map fun g => Lean.mkConst g.1
 
 private def qLevel : Lean.Level → MetaM Lean.Expr
   | .zero => return Lean.mkConst ``PanZk.ZkLean.Level.zero
@@ -103,7 +109,7 @@ private partial def qExpr (e : Lean.Expr) : MetaM Lean.Expr := do
       let some v := (← getConstInfo n).value? (allowOpaque := true) | throwError "{n} has no value"
       return ← qExpr (v.beta e.getAppArgs)
     unless (givens.lookup n).isSome do
-      let gs := (givensOf (← getConstInfo n).type).1
+      let gs := givenArgs (← getConstInfo n).type
       let as := e.getAppArgs
       unless as.extract 0 gs.size == gs do throwError "{n} at other arguments: {e}"
       return ← (as.extract gs.size as.size).foldlM (fun f a => return mkApp2 (Lean.mkConst ``PanZk.ZkLean.Expr.app) f (← qExpr a)) (← qConst n)
@@ -123,22 +129,26 @@ elab "base_decls%" : term => Term.withSynthesize do
   let ds ← table.mapM fun (n, i) => do
     let info ← getConstInfo n
     let some v := info.value? (allowOpaque := true) | throwError "{n} has no value"
-    let gs := (givensOf info.type).1
+    let gs := givenArgs info.type
     let c := match info with
       | .thmInfo _ => ``Decl.thm
       | _ => ``Decl.defn
     return mkApp4 (Lean.mkConst c) (mkNatLit i) (← mkListLit (Lean.mkConst ``Nat) []) (← qExpr (← instantiateForall info.type gs)) (← qExpr (v.beta gs))
   mkListLit (Lean.mkConst ``Decl) ds
 
-/-- The numbers and types of `givens`, from the arguments of the last theorem. -/
+/-- Collect the types from the declarations that use each given, in the receiver's fixed order. -/
 elab "given_types%" : term => Term.withSynthesize do
-  let mut ty := (← getConstInfo (src s!"dx{nData - 1}")).type
+  let mut types : List (Name × Lean.Expr) := []
+  for (decl, _) in table do
+    for (n, t) in givensOf (← getConstInfo decl).type do
+      if let some prev := types.lookup n then
+        unless prev == t do throwError "inconsistent type for {n} in {decl}"
+      else
+        types := (n, t) :: types
   let mut out := #[]
   for (n, i) in givens do
-    let .forallE m t b _ := ty | throwError "too few arguments"
-    unless m == n do throwError "{m} where {n} was expected"
+    let some t := types.lookup n | throwError "no declaration takes {n}"
     out := out.push (← mkAppM ``Prod.mk #[mkNatLit i, ← qExpr t])
-    ty := b.instantiate1 (Lean.mkConst n)
   mkListLit (← mkAppM ``Prod #[Lean.mkConst ``Nat, Lean.mkConst ``PanZk.ZkLean.Expr]) out.toList
 
 end Translate
