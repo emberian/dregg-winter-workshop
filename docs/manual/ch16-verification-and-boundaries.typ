@@ -305,7 +305,7 @@ Two sound checks can leave a gap if they refer to different requests, histories 
   caption: [Following a result into use. Each row asks for additional evidence. A failed recovery may leave a valid payment inaccessible.],
 ) <fig-verif-trust>
 
-#link(<ch-recursion>)[Chapter 18] illustrates the third row of @fig-verif-trust. A receiver experiment on the retired terminal DAG formats (SDG1 and SDG2) verified one approved history with a trusted native binary. It used the full graph statement as the SQLite key. Two fresh processes raced and recorded one checkpoint. A changed child passes the statement check and fails native verification. The checkpoint covers that database. Its output explicitly sets `evmAuthorized` to false. A second database, rollback or a payout after the commit needs its own treatment.
+#link(<ch-recursion>)[Chapter 18] illustrates the third row of @fig-verif-trust. A receiver experiment on the retired terminal DAG formats (SDG1 and SDG2) verified one approved history with a trusted native binary. It used the full graph statement as the SQLite key. Two fresh processes raced and recorded one checkpoint. A changed child passed the statement check and failed native verification. The checkpoint covered that database. As recorded in `docs/notes/receipt-terminal.md` at `227105f142`, the driver set `evmAuthorized` to false. A second database, rollback or a payout after the commit needs its own treatment.
 
 === Privacy and post-quantum claims
 
@@ -394,7 +394,7 @@ Finally, #link(<ch-operations>)[Chapter 22] distinguishes the installed services
     [[KLST26] I. Keidar, A. Lewis-Pye, E. Shapiro, N. Talmon, "Constitutional Consensus for Democratic Governance", arXiv:2505.19216, 2026.],
     [[KT51] H. W. Kuhn, A. W. Tucker, "Nonlinear Programming", Proc. Second Berkeley Symposium on Mathematical Statistics and Probability, pp. 481–492, 1951.],
     [[Kul13] U. W. Kulisch, _Computer Arithmetic and Validity: Theory, Implementation, and Applications_, 2nd ed., De Gruyter, 2013.],
-    [[Kup14] L. Kuper, R. R. Newton, "LVars: Lattice-Based Data Structures for Deterministic Parallelism", FHPC 2013 / POPL 2014.],
+    [[Kup14] L. Kuper, R. R. Newton, "LVars: Lattice-Based Data Structures for Deterministic Parallelism", FHPC 2013.],
     [[LCH14] S.-J. Lin, W.-H. Chung, Y. S. Han, "Novel Polynomial Basis and Its Application to Reed–Solomon Erasure Codes", FOCS 2014.],
     [[LFKN92] C. Lund, L. Fortnow, H. Karloff, N. Nisan, "Algebraic Methods for Interactive Proof Systems", J. ACM 39(4), pp. 859–868, 1992.],
     [[LHJ26] J. Lee, G. Hanrot, S. Jeon, "One Algebra to Multiply Them All: Fast Homomorphic Linear Algebra in Every Encoding", IACR ePrint 2026/3066, 2026.],
