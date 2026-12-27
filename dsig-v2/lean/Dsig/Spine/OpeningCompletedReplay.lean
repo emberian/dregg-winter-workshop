@@ -196,7 +196,7 @@ theorem recover_restricted (shape : r.shapeOk = true) (o : Oracles)
 
 /-- Binding plus observed starts supplies the charged transition,
 including when the state stays false through every field draw. -/
-private theorem recovered_flip (St : StateFn) (err : Nat → Frac) (hr : RbrPremises r St err)
+theorem recovered_flip (St : StateFn) (err : Nat → Frac) (hr : RbrPremises r St err)
     (shape : r.shapeOk = true) (bad : FsEvent r A p pinv)
     (recov : Recovered r route p pinv A C) :
     charged r St route p pinv (finish C A) [] = true := by
@@ -276,5 +276,5 @@ theorem no_calls (o : Output) :
 
 #assert_std_axioms strategy_bound no_calls
 #assert_std_axioms first_issued recover_restricted
-#assert_std_axioms finish_run finish_within fs_unrecovered_bound verifier_start
+#assert_std_axioms finish_run finish_within recovered_flip fs_unrecovered_bound verifier_start
 end Dsig.Spine.OpeningFs.Query
