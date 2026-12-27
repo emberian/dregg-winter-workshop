@@ -6,7 +6,7 @@ The cap is **lamports per unit × units per row × initial rows**. Exact payment
 
 ## Fund an optimization bounty
 
-Open [Optimization bounties](#/apps/optimize) with a funded one-time account on a proof network. Choose the price in lamports, units per pass and two, four or eight passes. Enter the number of whole payments, a reward in lamports per saved row and the bounty in SOL.
+Open **Optimization bounties** (`#/apps/optimize`) with a funded one-time account on a proof network. Choose the price in lamports, units per pass and two, four or eight passes. Enter the number of whole payments, a reward in lamports per saved row and the bounty in SOL.
 
 For example, 150,001 lamports × 7 units × 4 passes releases 4,200,028 lamports per payment. Two payments require 8,400,056 lamports in principal. At 1,000 lamports per saved row, a reduction from 12 rows to 3 earns up to 9,000 lamports (0.000009 SOL). The finder receives the smaller of that reward and the pot. Only a successful improvement can draw from the pot. The owner can release principal only. Any unclaimed bounty stays locked permanently.
 
