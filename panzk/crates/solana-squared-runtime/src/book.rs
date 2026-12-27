@@ -6032,9 +6032,6 @@ impl Assembled {
         let next = after(env, pre, &read, made.state, &header, &script, made.flow.as_ref(), &made.idle);
         let signed = After::of(&self.after, NonZeroU64::MAX).0;
         let whole = self.after.seq.is_multiple_of(every.get()).then(|| self.after.to_bytes());
-        if After::of(&next, NonZeroU64::MAX).0 != signed {
-            return Err("member replay made a different state".into());
-        }
         self.after.same_side_state(&next, env).map_err(|f| format!("member replay made a different state ({f})"))?;
         if let Some(expected) = &whole && next.to_bytes() != *expected {
             return Err("member replay made different checkpoint state bytes".into());
