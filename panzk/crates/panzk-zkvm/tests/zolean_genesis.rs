@@ -275,14 +275,28 @@ fn goal_hashes_are_leans() {
 /// recursors, instances and arities.
 #[test]
 fn the_export_loader_builds_leans_roots() {
+    // One export per interface, even when several sets of constructor marks give it different table roots.
+    let mut missing = BTreeSet::from([
+        "floor",
+        "floor_weak",
+        "vkrefine",
+        "vkrefine_weak",
+        "vaultfloor",
+        "vaultfloor_weak",
+        "ratchet",
+        "ratchet_weak",
+        "word_ratchet",
+        "slbc_upgrade",
+        "slbc_rows",
+        "agile",
+    ]);
     let text = vectors();
-    let mut seen = 0;
     for l in text.lines().filter_map(|l| l.strip_prefix("export ")) {
         let [name, count, root] = l.split(' ').collect::<Vec<_>>()[..] else { panic!("{l}") };
+        assert!(missing.remove(name), "unexpected or duplicate export: {name}");
         let file = LeanExportFile::parse(&artifact(&format!("zolean/zolean_genesis_{name}.export"))).unwrap();
         let env = HolographicExportEnv::from_trusted_lean_export(&file).unwrap();
         assert_eq!((env.holo.entries.len().to_string(), hex(&env.env_root())), (count.into(), root.into()), "{name}");
-        seen += 1;
     }
-    assert_eq!(seen, 10);
+    assert!(missing.is_empty(), "missing exports: {missing:?}");
 }
