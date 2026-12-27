@@ -99,7 +99,8 @@ const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, shared: 0, arrivals
 ///
 /// Each kind of item a room has costs every check in it, so these three have none that makes or registers an account. `open` is
 /// `large` with every kind of item L1 takes: a vault names its key beside the others', and then no deposit, wherever it goes, is
-/// one that its proofs cannot take in, and no account's change of key either. `claims` has room for what leaves claims too: Solana transactions, legs under keys the program
+/// one that its proofs cannot take in, and no account's change of key either. Eight people open an account in one batch of it: that is as many as leave its proof as long as with two (16 do not), and L1
+/// checks it in the same transactions for 0.3 percent more units. `claims` has room for what leaves claims too: Solana transactions, legs under keys the program
 /// does not read, floors and changes of key. L1 settles a batch of it with an account of the claims ([`super::l1_claims`]). `span`
 /// is for many batches at once ([`super::span`]): a thousand transactions, its tables no longer than `2^18` lanes. `queue` is of a vault that takes entries
 /// alone ([`super::super::mempool`]): what an entry can do, and nothing else.
@@ -107,7 +108,7 @@ pub const ROOMS: [(&str, Room); 7] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
-    ("open", Room { ticks: 4, deposits: 4, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, registers: 2, creates: 2, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
+    ("open", Room { ticks: 4, deposits: 8, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, registers: 8, creates: 8, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("claims", Room {
         ticks: 4, deposits: 4, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
         floors: 2, upgrades: 2,

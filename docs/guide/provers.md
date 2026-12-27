@@ -49,7 +49,7 @@ target/release/solana-squared prove-bench --room open --gpu
 
 It times a full batch, once for the committee and once for Solana, checks each proof, and sends nothing anywhere. `--profile` is the network's, which its `/status` names; the default is what `keygen` writes, `everyday80`.
 
-A *room* is the shape a proof is made for: how many of each kind of action fit. A vault names one key, so it has one room. `keygen` makes a vault for the room `open`, since it is the smallest that takes every kind of entry of the queue. It has room for 20 transactions, 8 deposits, 16 exits and 2 new accounts. A full batch of it at `everyday80`, on one core of a Ryzen AI 9 HX 370 held at 4 GHz with nothing else on it (2026-12-24):
+A *room* is the shape a proof is made for: how many of each kind of action fit. A vault names one key, so it has one room. `keygen` makes a vault for the room `open`, since it is the smallest that takes every kind of entry of the queue. It has room for 20 transactions, 12 deposits, of which 8 to accounts of keys, 16 exits and 8 new accounts. A full batch of it at `everyday80`, on one core of a Ryzen AI 9 HX 370 held at 4 GHz with nothing else on it (2026-12-24, when it had room for 2 new accounts and 4 deposits to accounts of keys; its tables are as long now):
 
 | Room | Proof | Size | Proved in | Memory |
 |---|---|---|---|---|

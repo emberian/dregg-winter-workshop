@@ -211,3 +211,18 @@ fn orders_that_the_proof_has_no_room_for_do_not_trade() {
     (s.t.sequencer.room, s.t.member.room) = was;
     assert!(s.t.batch(&[], vec![order], &[]).results[0].is_ok());
 }
+
+/// Eight people open an account in one batch of a network that settles by proofs, each with a key of their own, and the ninth waits for the next.
+#[test]
+fn eight_accounts_are_opened_in_one_batch() {
+    let mut s = Street::new();
+    let opens = |i: usize| MempoolAction::CreateAccount { vk: Keys::new([40 + i as u8; 32]).vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None };
+    let mut d = Draft::new(&mut s.t.sequencer, &s.t.state, &[]).unwrap();
+    for i in 0..8 {
+        d.offer(&mut s.t.sequencer, opens(i).into()).unwrap_or_else(|e| panic!("account {i}: {e}"));
+    }
+    assert!(d.offer(&mut s.t.sequencer, opens(8).into()).unwrap_err().contains(NO_ROOM));
+    let a = s.t.batch(&[], (0..8).map(opens).collect(), &[]);
+    assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+    assert!(SemTileCounts::of(&a.tape.run().unwrap()).fits(s.t.member.room.as_ref().unwrap()));
+}
