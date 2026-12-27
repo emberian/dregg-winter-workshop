@@ -137,7 +137,7 @@ what crosses. This is an invariant of every step of `apply`. `Ideal` has no step
   memory has every fact that one way through a handler needs, and the runtime answers its calls, the handler ends well. The runtime lays out the accounts that a transaction names (`Vault/InputOf`), the walk goes through them
   (`Vault/Given.starts`), and `Vault/Carried.one_more` has the run as one more step of the program's life, with its `Turn` proved, after which the vault's books are those of a port that one move of the model led to. So `anyone_opens` a
   vault, on terms that a check of the instruction's bytes takes, `anyone_deposits`, `anyone_freezes` a vault whose time is over, and `anyone_reclaims`: an entry that no batch took goes back to whom it names, who has that much more
-  afterwards; `anyone_claims` an exit of a settled batch, and by `anyone_escapes` an account of a frozen vault's last state is paid at its own address. `anyone_settles`: **strangers do not stop a settler.** Whoever holds a finished check of the next batch, which takes what is due and which pays no more than what came in, settles it, in a vault that takes batches of
+  afterwards; `anyone_claims` an exit of a settled batch, and by `anyone_escapes` an account of a frozen vault's last state is paid at its own address, which signs where its record is of lamports alone. `anyone_settles`: **strangers do not stop a settler.** Whoever holds a finished check of the next batch, which takes what is due and which pays no more than what came in, settles it, in a vault that takes batches of
   entries alone. Lamports that somebody sent to the address of an account that is to be made stop none of them.
 
   `Vault/Witness.a_whole_life` shows that the premises are met together, by a world with a vault: on one chain, for any hash, a vault opens, takes five lamports, ends and gives them back, by four runs of the emitted file.
@@ -259,9 +259,10 @@ name Lean's. A test of `lean_vault` lays the settled state out by hand and gives
   are not proved, so they are not in `handlers`, but in `Vault/NodeProgram`; so are those for a one-time signature (`Vault/Consent`) and for a note (`Shown/NoteOut`).
 * **Lamports sent to an address of a key** (`Config.home`) whose account was not made yet. The rule is: *lamports at an address of a key are the key's, whether its account was made or not*. While the vault lives
   anybody can make the account, and `create` gives it what waits there. A frozen vault takes no action of the ledger, and pays what waits as it would pay the account, shown the key, the floor, the first
-  commitment and the number that the address is of (`WindOut.Takes.unmade`, `whoever_could_make_it_has_what_waits`, `tooth_what_waits_is_no_other_keys`; `ESCAPE_UNMADE`, `bridge.rs` `escape_unmade`). Four things are
-  open. The record there looks like a Solana account's, so `ESCAPE` pays it at that address, where nobody can sign, and whoever sends that first has burned it. To ask the recipient's signature where the address is on the curve would stop that for about half of such
-  addresses alone: they are hashes, and a hash is as often off the curve, where an address of a program may not be told from one of a key. What waits for a book's key stays, as
+  commitment and the number that the address is of (`WindOut.Takes.unmade`, `whoever_could_make_it_has_what_waits`, `tooth_what_waits_is_no_other_keys`; `ESCAPE_UNMADE`, `bridge.rs` `escape_unmade`). The record there
+  looks like a Solana account's, and nobody can sign at that address. So `ESCAPE` pays lamports alone only to an address that signs (`Life.signsBare`, `Takes.itself`, `lamports_alone_are_signed_for`), and nobody else can send what waits for a key where it would be lost. The price: lamports
+  alone at the address of a program leave when that program signs for it by a call. Existing vaults keep their deployed programs. Earlier committee programs accepted unsigned requests. Three things are
+  open. What waits for a book's key stays, as
   its legs go on from an account that is there. So does what waits in an instance below, which the model pays and neither program does. And a wallet does not yet show such an address as one to pay to
   only when a settled batch has its account.
 * **That a claim can always be shown.** A batch that takes an entry in leaves a claim that L1 has to establish within its limits. That it can, for every message that anybody can post, is tested and not proved.

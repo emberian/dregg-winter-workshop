@@ -75,20 +75,20 @@ The consensus rule is Ouroboros Samasika with certificates of the stake on top. 
 
 ## What you keep when everybody is gone
 
-If no batch settles for the lease and the wind time after it, anybody may freeze the vault, for good (`WIND_OUT`). Nothing is taken in or settled after that. The last column is about the program and the command that this repository builds. **A vault goes by the program that is deployed under it, which may be older:** the Devnet network's was built before the row about accounts that were not made. There anybody can send such lamports to the key's address on Solana, where nobody can sign, so make your account soon after money comes to its address.
+If no batch settles for the lease and the wind time after it, anybody may freeze the vault for good (`WIND_OUT`). Nothing is taken in or settled after that. **Existing vaults keep their deployed programs.** These tables describe the programs built from this tree. Older committee programs allowed anyone to send bare lamports to the ledger address on Solana. That could strand a balance waiting for an account that had yet to be created. On such a vault make the account as soon as its address receives money.
 
 | You have | You get it out by | In today's source |
 |---|---|---|
 | An entry of the queue that no batch took | `solana-squared reclaim`, anybody | works |
 | An exit of a settled batch | `solana-squared claim`, anybody; one that is a call by `INVOKE`, which no command sends | works |
-| A Solana account's lamports in the ledger | `solana-squared escape`, nobody's word needed | works |
+| Bare lamports at a Solana address | `solana-squared escape --signer-key <address key>` | The address signs and receives the whole balance. |
 | An account under an Ed25519 or one-time key | `solana-squared escape --to … --signer-key` or `--one-time-key` | works |
-| Lamports at a key's address whose account was not made | the same command, with `--number` if the address is of another number than 0 | works, unless somebody sent them to that address on Solana first, where nobody can sign |
+| Lamports at a key’s address before account creation | Use the holder’s key and `--to`. Include `--number` for a nonzero account number. | The signature authorizes payment. |
 | A treasury with a floor | updates of its own circuit, none larger than the floor allows | in the program; no command yet |
 | A program's account that came down, up to two ledgers deep | landing it at its old address | in the program (`crossing::ESCAPE`) |
 | A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | `solana-squared escape --notes --recovery-code …` ([Following a network](following.md#leave-with-what-you-kept)), for a vault of either kind. A vault opened with an older program refuses the owner's proof |
 | An account under an Ed25519 or one-time key in a ledger inside the network, up to three ledgers deep | `solana-squared escape --below <account>/<account> --to … --signer-key` or `--one-time-key`: the key signs for the ledger that the account is in | works. The state of the first ledger on the way, which has all those inside it, comes from a node or from a file (`--below-state`) |
-| Lamports at a Solana address in such a ledger, where no account was made | the same command without a key: they go to that address | works |
+| Bare lamports at a Solana address in such a ledger | Use `--below` and the address’s own `--signer-key`. | The signing address receives the payment. |
 | An account there under a book's key, or with a program's data and made there | | no way out of a frozen vault: bring it up into the ledger while batches settle |
 | An account under ML-DSA device keys or a guarded wallet | Move it under a `WalletBook` key while batches settle (`PqQuorumWalletMove`). A device quorum can then sign an exit (`mldsa_wallet_escapes_frozen_vault_zero_l1_change`). After guardian recovery the new devices sign a separate exit (`recovered_wallet_escapes_frozen_vault`). | Lean emits `pq_wallet_v1` with `scripts/emit-all panzk/solana-squared-wallet`. Rust runs it with `wallet_book::Shown::run`. No escape command yet. The book now commits separately to the device set and recovery slots, changing the commitment and addresses derived from it relative to the earlier prototype. |
 | `DRGRIGHT/v1` bearer sub-assets | two calls. `QUOTE` reads the issuing venue's debt and committed state and says what the units are worth in lamports. `REDEEM` takes a public holder's whole balance on its Ed25519 signature, or a shielded note on its spend, and pays out of the venue's lamports (`StepWindOut.never_stranded`, `redeem_sound`) | in the program `solana_squared_sbf.so`; no command yet. For a proof network see the separate receipt path below. Holders under a one-time key or a program's key are not served, nor is what a right is worth in other tokens |
@@ -104,12 +104,13 @@ Solana opens an address with the rent of an account or more. To take out less th
 |---|---|
 | Lamports at a Solana address | the address's own signature, to wherever it says: `--signer-key <its key>`, with `--to` if not to itself. Without that signature nothing leaves, so nobody can send what waits for another key to an address where nobody signs |
 | An account under an Ed25519 or one-time key, made or not | the same options as above |
-| An account of a program without a floor, or with one that its state meets | its owner's signature, in the program; no command yet |
-| A treasury, or an account under a `WalletBook` key | steps, each an update that the owner signs or a last proof under the account's own key. The holder says which step is the last, and one receipt pays for all of them. What the last step leaves in the account stays in the vault, for the account leaves once. In the program; no command yet |
-| A program's account that came down | the same command without a key: it lands at its old address, by `crossing.so` |
+| An existing program key | [Use `--program-key`](following.md#program-keys-and-spl-accounts) and the owner’s signature. A key with a floor also checks the program on the settled state. |
+| A treasury or a `WalletBook` key | [Use `--treasury` or `--legs`](following.md#treasuries-and-book-keys). One receipt pays all signed updates or checked legs. The holder marks the last step. Any remainder stays in the vault permanently. |
+| A program account that came down | It returns to its old address through `crossing.so`. [Use `--home-below`](following.md#accounts-in-a-child-ledger) if it went on into one or two children. |
+| A live classic SPL account created in the ledger | [Use `--spl-account`](following.md#program-keys-and-spl-accounts). The owner signs and receives the lamports. Tokens stay in the ledger. |
 | A note in a partition market | [Run `escape --partition`](following.md#leaving-a-claims-market) with the market address and the wallet recovery code. Each unspent note receives its units times the price of its leg at the frozen outcome. An unresolved or failed market splits each set evenly. Open hall deposits and notes worth zero have no payment this way. |
 | A private note, or the lamports that a cleared order is owed | a proof by the spend key, in the program; no command yet |
-| An account in a ledger inside the network, up to three ledgers deep | the same signatures, for the ledger that it is in; in the program, no command yet. `escape_item.so` counts what it writes receipts for out of each ledger, so a ledger whose accounts claim more than is held for it pays that much and no more, first come first served |
+| An account up to three ledgers deep | [Add `--below`](following.md#accounts-in-a-child-ledger). Signatures and proofs name the child. Each ledger on the path pays at most what it holds, in receipt order. |
 | A registered cover, ladder bin, venue cohort or dealer leg | [Use `escape --right`](frozen-rights.md) with the holder address and a wallet export. An Ed25519 signer takes the whole cell. A shielded holder proves one note. The issuer must cover the book in lamports. Other tokens and zero payouts stay behind. |
 | An order book slot | `solana-squared escape --address BOOK --share maker:0 --signer-key KEY --to RECIPIENT` with the manifest and payer. Slots are numbered 0 to 7. The current Ed25519 signer of the maker account takes the remaining bid escrow rounded up, or the lamports already earned on an ask. Tokens and fees stay in the vault. |
 | A concentrated range | Use `--share range:ID` on the pool with the range owner's `--signer-key` and `--to`. You get the lamports at the frozen price, fees and amounts owed. A closed range can still have a balance. Token amounts stay behind. |
@@ -119,7 +120,7 @@ Solana opens an address with the rent of an account or more. To take out less th
 | A payment channel | The payee finalizes the last PayWord tick first with `--share payee:FILE` (including tick 0 with `finalize: true` in `FILE`), then the payer reclaims the remainder with `--share payer:FILE`. |
 | A payment that an agent's episode decided on | Use `--share agent:NUMBER` on the agent with `--to` set to the Solana address named in that `Way::Above` payment (no `--signer-key` needed). What the agent did not owe on Solana stays in the vault. |
 | An escrow inside a house, a contract without a bounty | no way out of a frozen vault yet: take it back into an account of a key while batches settle |
-| What is in an account that a program made in the ledger | none is possible in general: only the program's code says who has what in it, and no program runs in a frozen vault |
+| Other accounts that a program made in the ledger | none is possible in general: only the program's code says who has what in it, and no program runs in a frozen vault |
 | The reserves of a public constant-product pool | none is possible: no record says whose they are |
 
 What all of them can take together is at most what the vault holds beside its queue and its exits (`FrozenVaultItems.frozen_vault_covers_every_item`), and whoever was not paid yet can be (`whoever_was_not_paid_can_be`).

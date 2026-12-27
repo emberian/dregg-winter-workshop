@@ -98,7 +98,16 @@ solana-squared escape   --manifest devnet.toml --payer-key solana.json \
 
 A network keeps the keys it began with, so leave with a build of a version that makes them. For the Devnet vault `BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK` that is the commit `6cb26ac6a`; later ones make other one-time keys of a recovery code, and say that the address is not the wallet's.
 
-`--payer-key` is any Solana key with some SOL for fees. `--recovery-code` is a file with the recovery code of your web wallet; for another account name its key with `--signer-key` or `--one-time-key`. A Solana account of the ledger needs no key: it goes to its own address. In a vault that settles by proofs it needs its own, with `--signer-key`.
+The payer covers fees and temporary account rent. For a bare Solana balance, supply the address’s own key with `--signer-key`. The payer can be someone else. A committee vault sends those lamports to the signing address. A custody vault that settles by proofs also accepts a different `--to`. Existing vaults keep their deployed programs. Older committee programs allowed anyone to send a bare balance to its address.
+
+```sh
+solana-squared escape --manifest network.toml --payer-key payer.json \
+  --address "$ADDRESS" --signer-key owner.json
+```
+
+For a keyed account, name a separate Solana recipient with `--to` and supply the Ed25519 key with `--signer-key`, a seed with `--one-time-key`, or the web wallet’s code with `--recovery-code`. The same key can claim a balance sent before account creation. Include `--number` if its address used a number other than zero. Use a one-time key for only one recipient.
+
+**If a payment is interrupted**, check the recipient and repeat the same command with the same destination. On a custody vault the command checks the paid record before sending the withdrawal. For committee accounts it checks the address marker or paid count, including the child path, and reports the remaining amount when it pays. An `already paid` message means that item has used its one payment. A warning about rent after payment concerns only the temporary account. Never sign for a different destination to try to recover rent.
 
 Private notes leave by the recovery code alone, all of them that hold lamports:
 
@@ -108,6 +117,66 @@ solana-squared escape --manifest network.toml --payer-key solana.json \
 ```
 
 A wallet that a passkey opens has no recovery code, and no command takes its account out yet.
+
+### Treasuries and book keys
+
+These commands need a custody vault with the corresponding receipt program. For a treasury, put the original floor digest (50 bytes in hex), circuit code (hex) and the released count at the frozen state in `treasury.json`. The file has the form `{"floor":"…","circuit":"…","released":0}`.
+
+```sh
+solana-squared escape --manifest network.toml --payer-key payer.json \
+  --address "$TREASURY" --to "$RECIPIENT" --treasury treasury.json \
+  --signer-key owner.key --step 400000
+```
+
+The owner signs every update. Omit `--step` for one update. Use `--lamports` to release less than the balance. The circuit must accept every step, including the final one.
+
+For a book key, write the legs in order in `legs.json`. Each leg needs `after` (the next commitment, 32 bytes in hex) and `lamports`. A leg may change only the commitment. The total payment must be positive.
+
+```sh
+solana-squared escape --manifest network.toml --payer-key payer.json \
+  --address "$BOOK_ACCOUNT" --to "$RECIPIENT" --legs legs.json
+```
+
+For each missing check, the command prints the statement and slot and stops before payment. Make the corresponding proofs and have the last-proof program check them. Add the printed `slot` and the account address of each finished check as `checked` to its leg and run the same command. A check lasts 9,000 slots. Keep the path, order, destination and last leg unchanged.
+
+**The account is paid once. Any remainder stays in the vault permanently.** If the steps release 300 of 1,000 lamports, type `700` when prompted or supply `--leaves 700`. A different number stops the withdrawal. A noninteractive command needs the exact remainder when it is positive.
+
+### Program keys and SPL accounts
+
+On a custody vault, add `--program-key descriptor.json --signer-key owner.key --to "$RECIPIENT"` for an existing program key. Use the 50-byte hex digests `program` and `circuit` for a key without a floor. For a key with a floor supply `circuit`, the program bytes as hex in `code`, and the numeric settled `state`. The program must accept that state. This option needs an existing account.
+
+For a live classic SPL account created inside the ledger, save its 165 raw bytes at the frozen state. The owner recorded in those bytes signs and receives the full lamport balance. The token quantity stays in the ledger.
+
+```sh
+solana-squared escape --manifest network.toml --payer-key payer.json \
+  --address "$TOKEN_ACCOUNT" --spl-account token.raw --signer-key owner.key
+```
+
+The SPL option requires a custody vault. It excludes mints, wrapped SOL, frozen or uninitialized token accounts and Token-2022. An account that crossed from Solana follows the return path for its program.
+
+### Accounts in a child ledger
+
+Add `--below "$CHILD"` or a slash-separated path from the outermost ledger, up to three levels. For a custody vault the same options work for a Solana address, an Ed25519 or one-time key, a treasury, a book key, a program key or an eligible SPL account. Each signature or proof is for that ledger. The receipt program counts the payment against every parent balance on the path.
+
+```sh
+solana-squared escape --manifest network.toml --payer-key payer.json \
+  --below "$CHILD/$GRANDCHILD" --below-state first-ledger.json \
+  --address "$TREASURY" --treasury treasury.json --step 400000 \
+  --signer-key owner.key --to "$RECIPIENT"
+```
+
+`--below-state` takes the reply to `GET /ledger/<first child address in hex>`. For a frozen custody vault, the default [coded recovery](coded-escape.md) gets the ledger and parent openings from committee seats. Supply `--stripe-peer` once per seat to pick sources. For the light-client path use `--from` or `--below-state`. That path gets the first child’s opening from the light client. The recovery-code option works only in the outer ledger.
+
+On a committee vault, the child command needs the legacy bridge instruction `ESCAPE_BELOW` (83). It accepts a bare address or an existing Ed25519 or one-time key. A bare address signs and receives the payment itself. The committee command cannot send treasury updates, book legs, program-key requests, child program returns or SPL owner requests. The seven-instruction custody vault uses the separate receipt program for child withdrawals.
+
+A program account that came from Solana returns to its original address with its settled bytes. In the outer ledger, give only its `--address`, manifest and payer. In a custody child, supply the saved departures as well.
+
+```sh
+solana-squared escape --manifest network.toml --payer-key payer.json \
+  --below "$CHILD" --address "$PROGRAM_ACCOUNT" --home-below home.json
+```
+
+`home.json` contains the original L1 entry number in `number`, the final program address in `owner_hex`, the settled bytes in `data_hex` and a `gone_hex` array. In path order, each entry is the 96-byte departure record in hex (child address, previous owner and previous digest). The command needs the guest’s opening in the outer ledger too. It accepts one or two levels and at most 1,536 data bytes. A large two-level return can exceed the transaction’s compute limit. The program fetches the returned account on Solana. Without the crossing records a generic program account has no such return path.
 
 ### Leaving a claims market
 

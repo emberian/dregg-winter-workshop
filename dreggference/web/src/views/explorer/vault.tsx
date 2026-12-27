@@ -29,7 +29,7 @@ function Alone(p: { chain: Chain; v: At & { read: true } }) {
         </Show></dd>
       </Show>
       <dt>Recover SOL after a freeze</dt>
-      <dd>Use <code>solana-squared escape</code> with your key file or recovery code and evidence from the last settled state. The web wallet cannot do this. Funds left in pools, order books and other markets cannot be recovered this way.</dd>
+      <dd>Use <code>solana-squared escape</code> with evidence from the last settled state. For a bare Solana balance, sign with the address’s own <code>--signer-key</code>. For a wallet account, use its recovery code. The web wallet cannot submit a withdrawal.</dd>
     </dl>
   </Panel>;
 }
