@@ -662,7 +662,9 @@ impl<L: Ledger> ChainRelayer<L> {
     /// Hand in `a`, where the ledger as it is `held` would take it, without cloning `Followed`.
     fn bring(&mut self, held: &mut Followed, a: Anchor) -> Got<Value> {
         let prepared = held.prepare(&self.pins, &a).map_err(Unproved)?;
-        let name = *blake3::hash(&serde_json::to_vec(&a).map_err(|_| Malformed("an action"))?).as_bytes();
+        let mut h = blake3::Hasher::new();
+        serde_json::to_writer(&mut h, &a).map_err(|_| Malformed("an action"))?;
+        let name = *h.finalize().as_bytes();
         // The node took it, and its state is without it. It is handed in again when the source has rested.
         if self.sent.remove(&name) {
             return Err(RelayerRefusal::Waits);

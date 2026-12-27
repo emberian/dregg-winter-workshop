@@ -5,7 +5,7 @@
 //! alone. A visitor may do without it ([`Desk::vanish`]): from then on their account is brought home by what a node of the network has of the child, and the account's holder's signature, as anybody
 //! could ([`Desk::home`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use dsig_field::keccak::digest50_framed;
@@ -36,7 +36,7 @@ const WAITS: Duration = Duration::from_secs(20);
 #[derive(Default)]
 pub(super) struct Trips {
     of: BTreeMap<String, Trip>,
-    order: Vec<String>,
+    order: VecDeque<String>,
     /// The child's messages that have run and are not settled, each with whose it is.
     pub(super) waiting: Vec<(String, SignedMessage)>,
     since: Option<Instant>,
@@ -204,10 +204,11 @@ impl Desk {
         {
             let mut t = lock(&self.trips);
             if t.order.len() >= MOST {
-                let old = t.order.remove(0);
-                t.of.remove(&old);
+                if let Some(old) = t.order.pop_front() {
+                    t.of.remove(&old);
+                }
             }
-            t.order.push(id.clone());
+            t.order.push_back(id.clone());
             t.of.insert(id.clone(), Trip { at: at.to_bytes(), alone: false, told: None, log: vec![] });
         }
         self.until("the counter to arrive", || self.here(&at.to_bytes()))?;

@@ -3,7 +3,7 @@
 //! count in the configured window. This is a node's account of the outcome,
 //! with no transfer or debit on L1.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use panzk_zkvm::solana_squared::accountable_liveness::{Answered, Audited, BatchId, Bonds, Record, Refused, Rule};
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAggregate, FlowBatchShare, FlowEpochKey};
 use panzk_zkvm::solana_squared::flow_share_proof::{FlowShareKeys, FlowShareProof};
@@ -64,14 +64,14 @@ pub struct Audits {
     bonds: Bonds,
     flow: (FlowEpochKey, FlowShareKeys),
     sums: BTreeMap<u64, Shut>,
-    last_sums: Vec<(u64, u64, Result<Audited, Refused>)>,
+    last_sums: VecDeque<(u64, u64, Result<Audited, Refused>)>,
 }
 
 impl Audits {
     fn new(key: FlowEpochKey, checks: FlowShareKeys, rule: RuleConfig) -> Result<Self, String> {
         let of = Rule { t: key.threshold_weight as usize, keys: rule.keys, quotient: rule.quotient, rise: rule.rise, least: rule.least, comp: rule.comp, epoch: rule.epoch };
         let bonds = Bonds::open(of, &vec![rule.stake; key.num_seats()]).map_err(|e| format!("the rule of the seats' audits: {e:?}"))?;
-        Ok(Self { rule, bonds, flow: (key, checks), sums: BTreeMap::new(), last_sums: vec![] })
+        Ok(Self { rule, bonds, flow: (key, checks), sums: BTreeMap::new(), last_sums: VecDeque::new() })
     }
 
     pub fn of(m: &NetworkManifest) -> Result<Option<Self>, String> {
@@ -100,9 +100,9 @@ impl Audits {
                     self.bonds.audit(&record, &a)
             });
             if self.last_sums.len() == KEPT {
-                drop(self.last_sums.remove(0));
+                drop(self.last_sums.pop_front());
             }
-            self.last_sums.push((seq, now, r.clone()));
+            self.last_sums.push_back((seq, now, r.clone()));
             out.push((seq, r));
         }
         out

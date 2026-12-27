@@ -235,7 +235,10 @@ pub fn load(m: &NetworkManifest, dir: &Path) -> Result<Option<Arc<SlotKeys>>, St
     static LOADED: Mutex<BTreeMap<[u8; 32], Arc<SlotKeys>>> = Mutex::new(BTreeMap::new());
     let Some(c) = &m.slot_keys else { return Ok(None) };
     let roster = m.handoff()?;
-    let id = *blake3::hash(&[&serde_json::to_vec(c).map_err(|e| e.to_string())?[..], &roster.to_bytes()].concat()).as_bytes();
+    let mut h = blake3::Hasher::new();
+    serde_json::to_writer(&mut h, c).map_err(|e| e.to_string())?;
+    h.update(&roster.to_bytes());
+    let id = *h.finalize().as_bytes();
     let mut loaded = LOADED.lock().map_err(|e| e.to_string())?;
     if let Some(k) = loaded.get(&id) {
         return Ok(Some(k.clone()));

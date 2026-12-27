@@ -312,13 +312,50 @@ fn shows(path: &str) -> bool {
 
 /// Whether `POST /node<path>` with this body is something that strangers do here.
 fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
+    /// Whether a JSON value is an object containing a non-null `brain` field, without building a DOM tree.
+    struct WhatHasBrain(bool);
+
+    impl<'de> Deserialize<'de> for WhatHasBrain {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visit;
+            impl<'de> serde::de::Visitor<'de> for Visit {
+                type Value = WhatHasBrain;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(WhatHasBrain(false)) }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(WhatHasBrain(false)) }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(WhatHasBrain(false)) }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(WhatHasBrain(false)) }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(WhatHasBrain(false)) }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(WhatHasBrain(false)) }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(WhatHasBrain(false))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut has_brain = false;
+                    while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if k == "brain" {
+                            has_brain = map.next_value::<Option<serde::de::IgnoredAny>>()?.is_some();
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(WhatHasBrain(has_brain))
+                }
+            }
+            d.deserialize_any(Visit)
+        }
+    }
+
     #[derive(Deserialize)]
     struct Kind {
         kind: String,
         /// Every node keeps a brain for good, so whoever runs the network says which.
         brain: Option<serde::de::IgnoredAny>,
         /// A move of an agent may bring one too.
-        what: Option<serde_json::Value>,
+        what: Option<WhatHasBrain>,
         /// What is done once an account has its next key.
         then: Option<Box<Kind>>,
     }
@@ -360,7 +397,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
                 }
                 if seen.contains(&true) { Ok(()) } else { Err("no venue order") }
             }
-            Ok(k) if all(&k, |k| KINDS.contains(&k.kind.as_str()) && k.brain.is_none() && k.what.as_ref().is_none_or(|w| w["brain"].is_null())) => Ok(()),
+            Ok(k) if all(&k, |k| KINDS.contains(&k.kind.as_str()) && k.brain.is_none() && k.what.as_ref().is_none_or(|w| !w.0)) => Ok(()),
             Ok(k) => Err(NOT_HERE.iter().find(|(n, _)| *n == k.kind).map_or("not an action that this network takes from outside", |(_, why)| *why)),
             Err(_) => Err("not an action"),
         },
@@ -383,8 +420,46 @@ fn elsewhere(path: &str, body: &[u8]) -> bool {
 }
 
 /// Whether a private order comes with its opening, or cannot be read.
+/// Scans only the top-level `keeper_cap` / `keeperCap` fields without building a JSON DOM tree
+/// over multi-hundred-KiB proof strings.
 fn opened(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body).map_or(true, |v| ["keeper_cap", "keeperCap"].iter().any(|k| !v[*k].is_null()))
+    struct Opened(bool);
+    impl<'de> Deserialize<'de> for Opened {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visit;
+            impl<'de> serde::de::Visitor<'de> for Visit {
+                type Value = Opened;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a swap request object")
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(Opened(false)) }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(Opened(false)) }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(Opened(false)) }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(Opened(false)) }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(Opened(false)) }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(Opened(false)) }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(Opened(false))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let (mut snake, mut camel) = (false, false);
+                    while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if k == "keeper_cap" {
+                            snake = map.next_value::<Option<serde::de::IgnoredAny>>()?.is_some();
+                        } else if k == "keeperCap" {
+                            camel = map.next_value::<Option<serde::de::IgnoredAny>>()?.is_some();
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(Opened(snake || camel))
+                }
+            }
+            d.deserialize_any(Visit)
+        }
+    }
+    serde_json::from_slice::<Opened>(body).map_or(true, |o| o.0)
 }
 
 /// Whether the ledger takes this once, however many nodes have it ([`once`]).
@@ -864,8 +939,9 @@ impl Front {
         if !elsewhere(path, &body) {
             return self.nodes.only(method, path, body, wait).await;
         }
+        // For `/swap`, `elsewhere` already verified `!opened(&body)`; avoid reparsing multi-MB proofs.
         let same = body.clone();
-        self.nodes.act(path, body, wait, || runs_once(path, &same)).await
+        self.nodes.act(path, body, wait, || path == "/swap" || runs_once(path, &same)).await
     }
 
     /// A look, asked of the node once for all who want it within [`FRESH`].
@@ -1490,6 +1566,24 @@ mod tests {
         there.sort_unstable();
         named.sort_unstable();
         assert_eq!(there, named);
+    }
+
+    #[test]
+    fn streaming_front_filters_match_value_semantics() {
+        let big = "ab".repeat(512 << 10);
+        assert!(!opened(format!(r#"{{"spend":"{big}","flow_admit":"{big}"}}"#).as_bytes()));
+        assert!(!opened(br#"{"keeper_cap":null,"keeperCap":null}"#));
+        assert!(opened(format!(r#"{{"spend":"{big}","keeper_cap":"deadbeef"}}"#).as_bytes()));
+        assert!(opened(format!(r#"{{"spend":"{big}","keeperCap":"deadbeef"}}"#).as_bytes()));
+        assert!(opened(br#"{"keeper_cap":null,"keeperCap":"01"}"#));
+        assert!(opened(br#"not json"#));
+        assert!(!opened(br#"123"#));
+
+        assert!(acts("/submit", format!(r#"{{"kind":"agent_move","what":{{"move":"crank","shown_hex":"{big}"}}}}"#).as_bytes()).is_ok());
+        assert!(acts("/submit", br#"{"kind":"agent_move","what":{"move":"adopt","brain":null}}"#).is_ok());
+        assert!(acts("/submit", br#"{"kind":"agent_move","what":123}"#).is_ok());
+        assert!(acts("/submit", br#"{"kind":"agent_move","what":{"move":"adopt","brain":{"slbc_hex":"00"}}}"#).is_err());
+        assert!(acts("/submit", br#"{"kind":"agent_create","brain":{"slbc_hex":"00"}}"#).is_err());
     }
 
     #[test]

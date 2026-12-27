@@ -17,7 +17,7 @@
 //! payment out of a note, and any other note that comes without somebody having said that it is clean ([`Doors::notes`]). Notes that are merged make a clean one when the
 //! merge comes with an admission that shows each of them innocent ([`Doors::passes_merge`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
@@ -358,7 +358,7 @@ struct List {
 struct Clean {
     set: CleanAssociationTree,
     list: Vec<(u64, Hash)>,
-    roots: Vec<Hash>,
+    roots: VecDeque<Hash>,
 }
 
 /// The doors between two batches.
@@ -368,7 +368,7 @@ pub struct Doors {
     era: u64,
     leaves: Vec<Hash>,
     attested: Vec<u8>,
-    lists: Vec<List>,
+    lists: VecDeque<List>,
     book: ScopedActionBook,
     votes: Vec<u64>,
     /// Whom the faucet pays for which tag, of this era and the one before.
@@ -382,9 +382,9 @@ pub struct Doors {
 impl Doors {
     pub fn new(env: &DoorsEnv) -> Result<Self, String> {
         let (set, bad) = (CleanAssociationTree::new(SETS_DEPTH).map_err(why)?, BadDepositGapTree::new(SETS_DEPTH).map_err(why)?);
-        let clean = Clean { roots: vec![set.root()], set, list: vec![] };
+        let clean = Clean { roots: VecDeque::from([set.root()]), set, list: vec![] };
         Ok(Doors {
-            words: 0, era: 0, leaves: vec![], attested: vec![], lists: vec![], book: ScopedActionBook::default(), votes: vec![0; env.poll.options.len()], claims: BTreeMap::new(), bad,
+            words: 0, era: 0, leaves: vec![], attested: vec![], lists: VecDeque::new(), book: ScopedActionBook::default(), votes: vec![0; env.poll.options.len()], claims: BTreeMap::new(), bad,
             bad_list: vec![], unclean: BTreeSet::new(), clean,
         })
     }
@@ -532,11 +532,11 @@ impl Doors {
                 }
                 let attested = IssuerRootAttestation { issuer_vk: env.issuer.clone(), issuer_epoch: w.era, cred_root: w.root, signature: PqSignature::MlDsa44(w.attested.clone()) };
                 attested.verify(&env.issuer).map_err(why)?;
-                next.lists.push(List { root: w.root, heartbeat: w.heartbeat.clone() });
+                next.lists.push_back(List { root: w.root, heartbeat: w.heartbeat.clone() });
                 (next.words, next.era, next.attested) = (self.words + 1, w.era, w.attested.clone());
                 next.heartbeats(env).last().expect("it was pushed").verify(&env.issuer, None).map_err(why)?;
                 if next.lists.len() > LISTS {
-                    next.lists.remove(0);
+                    next.lists.pop_front();
                 }
                 *self = next;
             }
@@ -656,7 +656,7 @@ impl Doors {
 
     /// `GET /credentials/tree`: every leaf, from which a holder makes its own path.
     pub fn tree(&self) -> Result<Value, String> {
-        let last = self.lists.last().ok_or("the issuer has said nothing yet")?;
+        let last = self.lists.back().ok_or("the issuer has said nothing yet")?;
         Ok(json!({
             "era": dec(self.era), "leaves": self.leaves.iter().map(hex::encode).collect::<Vec<_>>(),
             "attestation": { "issuer_epoch": dec(self.era), "cred_root": hex::encode(last.root), "signature": hex::encode(&self.attested) },
@@ -685,9 +685,9 @@ impl Clean {
         // Where the set is full its owner cannot trade behind the door, and everybody else can.
         if self.set.insert_clean(at, cm).is_ok() {
             self.list.push((at, cm));
-            self.roots.push(self.set.root());
+            self.roots.push_back(self.set.root());
             if self.roots.len() > ROOTS {
-                self.roots.remove(0);
+                self.roots.pop_front();
             }
         }
     }
