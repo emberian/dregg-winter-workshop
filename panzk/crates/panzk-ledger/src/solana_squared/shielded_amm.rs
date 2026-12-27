@@ -81,7 +81,7 @@ use super::flow_keeper::{CLEARING_FEE, FlowClear, KeeperFillCap, clearing_fee};
 pub use super::flow_settle::l1_flow_key;
 use super::flow_settle::{self, SelfTerms, Settled, Terms};
 use super::routed_nullifiers::{self, Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
-use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, consolidate_binding, exit_binding, exit_notes, flow_order_binding_of, flow_self_settle_binding, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, swap_binding};
+use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, consolidate_binding, exit_binding, exit_notes, flow_order_binding_of, flow_self_settle_binding, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, renew_notes_from_total, swap_binding};
 pub use super::shielded_note::{
     CIRCUITS, CLEAR_KEY_SBF, CONSOLIDATE_CIRCUIT, ConsolidateInput, ConsolidateJob, Consolidating, FLOW_KEY_SBF, Hash, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, SecondInput, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
 };
@@ -2373,6 +2373,17 @@ impl Shielded {
         Spending::new(self.scope(), binding, owned, at, &self.tree, made, out).ok_or("no such note")?.prove_for(profile, seed, self.key.on_l1())
     }
 
+    /// Prove that `first` and `second`, two distinct notes of this account, become `made` and `out` lamports.
+    #[allow(clippy::too_many_arguments)]
+    fn spend_two(&self, first: &Owned, second: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
+        let at1 = self.find(&first.note.commitment()).ok_or("no such note")?;
+        let at2 = self.find(&second.note.commitment()).ok_or("no such second note")?;
+        Spending::new(self.scope(), binding, first, at1, &self.tree, made, out)
+            .and_then(|s| s.with_second(second, at2, &self.tree))
+            .ok_or("invalid two-input spend")?
+            .prove_for(profile, seed, self.key.on_l1())
+    }
+
     /// The owner's part of a swap: `owned` becomes an intent note of `offer` and change, spendable in this account's swaps until the
     /// slot `until`. Made by the owner, who keeps its key.
     pub fn intend(&self, owned: &Owned, offer: Offer, change_salt: [u8; 24], until: u64, profile: BinZkProfile, seed: [u8; 32]) -> Result<Intent, String> {
@@ -2562,6 +2573,27 @@ impl Shielded {
     ) -> Result<Made, String> {
         let made = renew_notes(owned, amount, keep, rest).ok_or("more than the note has")?;
         let spend = self.spend(owned, made, 0, renew_binding(&self.scope()), profile, seed)?;
+        self.renewed(spend, salt, slot)
+    }
+
+    /// Merge two distinct standard notes `first` and `second` of the same asset into one fresh note under `keep`
+    /// via a 2-in/3-out `Op::Renew` (`Body::Renew`, opcode 2, supported on L1 proof vaults without 8-to-1 consolidation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_two(
+        &self, first: &Owned, second: &Owned, keep: (Hash, [u8; 24]), rest: (Hash, [u8; 24]), salt: Root, slot: u64, profile: BinZkProfile, seed: [u8; 32],
+    ) -> Result<Made, String> {
+        if !first.note.is_standard() || !second.note.is_standard() {
+            return Err("only standard notes can be merged".into());
+        }
+        if first.note.asset_id != second.note.asset_id {
+            return Err("cannot merge notes of different assets".into());
+        }
+        if first.note.commitment() == second.note.commitment() {
+            return Err("cannot merge a note with itself".into());
+        }
+        let total = first.note.amount.checked_add(second.note.amount).ok_or("merged note amount overflows")?;
+        let made = renew_notes_from_total(first.note.asset_id, total, total, keep, rest).ok_or("invalid merge notes")?;
+        let spend = self.spend_two(first, second, made, 0, renew_binding(&self.scope()), profile, seed)?;
         self.renewed(spend, salt, slot)
     }
 
@@ -4306,6 +4338,100 @@ mod tests {
 
         // Replaying the consolidation on `made.after` fails because all 3 nullifiers are spent.
         assert!(made.after.consolidated((**consolidation).clone(), [11, 12, 13, 14], 11).is_err());
+    }
+
+    /// Two-input `Op::Renew` (`Shielded::merge_two`) merges fragmented notes over the existing L1
+    /// `Body::Renew` (`SPEND_KEY_SBF`, opcode 2) verifier with zero L1 change, supports cascading
+    /// merges, rejects replay and tampering, while raw 8-to-1 `consolidate` is explicitly refused on L1.
+    #[test]
+    fn renew_merge_two_settles_on_l1_and_rejects_replay_and_invalid() {
+        let profile = BinZkProfile::Everyday80;
+        let key = l1_key(4);
+        let sk = [0x44; 32];
+        let mk = |asset: Asset, amount: u64, g: u8, s: u8| {
+            let guard = [g; 32];
+            Owned {
+                note: DrgPool5Note::standard(note_asset(asset), amount, owner_of(&sk, &guard), [s; 24]),
+                key: sk,
+                guard,
+            }
+        };
+        let owned = [mk(NATIVE, 300_000, 0x11, 1), mk(NATIVE, 450_000, 0x22, 2), mk(NATIVE, 250_000, 0x33, 3)];
+        let other_asset = mk(7, 100_000, 0x44, 4);
+        let s = Shielded::new(key, INST, NOTES, 9)
+            .shield(
+                owned.iter().chain([&other_asset]).map(|o| o.note).collect(),
+                0,
+                Opening { exits: vec![], keys: vec![NOTES] },
+                9,
+            )
+            .unwrap()
+            .after;
+
+        // Raw 8-to-1 consolidation is explicitly refused on L1 proof vaults.
+        let err = s
+            .consolidate(&[&owned[0], &owned[1]], [0x99; 32], [0xAA; 24], [7, 8, 9, 10], 10, profile, [0x55; 32])
+            .err()
+            .expect("8-to-1 consolidate must be refused on L1");
+        assert!(err.contains("L1 shielded legs do not yet support 8-to-1 consolidation"), "{err}");
+
+        // Invalid 2-in merges are refused before proving.
+        let mut non_standard = owned[1];
+        non_standard.note.app_tag[0] = 1;
+        assert!(s.merge_two(&owned[0], &non_standard, (owned[0].note.owner_root, [10; 24]), (owned[0].note.owner_root, [11; 24]), [1; 4], 10, profile, [1; 32]).is_err());
+        assert!(s.merge_two(&owned[0], &owned[0], (owned[0].note.owner_root, [10; 24]), (owned[0].note.owner_root, [11; 24]), [1; 4], 10, profile, [1; 32]).is_err());
+        assert!(s.merge_two(&owned[0], &other_asset, (owned[0].note.owner_root, [10; 24]), (owned[0].note.owner_root, [11; 24]), [1; 4], 10, profile, [1; 32]).is_err());
+
+        // Step 1: merge owned[0] + owned[1] = 750_000 on L1 via 2-in Op::Renew.
+        let mid_guard = [0x88; 32];
+        let mid_owner = owner_of(&sk, &mid_guard);
+        let mid_salt = [0xA1; 24];
+        let made1 = s
+            .merge_two(&owned[0], &owned[1], (mid_owner, mid_salt), (mid_owner, [0xB1; 24]), [7, 8, 9, 10], 10, profile, [0x55; 32])
+            .unwrap();
+        assert_replay(&s, &made1, 10);
+        assert_eq!(made1.moved, [0, 0]);
+        let st1 = state(&made1, s.commitment(), 10);
+        made1.leg.verify(&INST, &st1, &Book::default(), profile).unwrap();
+        let l1_leg1 = made1.leg.on_l1(&INST, &st1, profile).unwrap();
+        assert_eq!(l1_leg1.proofs.iter().map(|p| p.vk_digest).collect::<Vec<_>>(), [SPEND_KEY_SBF]);
+        let (mut w, _calls) = on_chain(&l1_leg1, &st1, 1_300_000).unwrap();
+        let h = claim_run::split(slice(&mut w)).unwrap().0;
+        assert_eq!(h.claims, claim(&key, &st1));
+        assert_eq!(h.phase, claim_run::IDLE);
+
+        // Tampered statement delta is refused by L1.
+        let mut bad_st = st1.clone();
+        bad_st.deltas[0].delta = 1;
+        assert!(on_chain(&l1_leg1, &bad_st, 1_300_000).is_err());
+
+        // Replay of the 2-in spend on made1.after is refused (both nullifiers spent).
+        let Op::Renew { spend: spend1, .. } = &made1.leg.op else { panic!("expected Op::Renew") };
+        assert_ne!(spend1.nullifiers[0], [0; 32]);
+        assert_ne!(spend1.nullifiers[1], [0; 32]);
+        assert!(made1.after.renewed((**spend1).clone(), [11, 12, 13, 14], 11).is_err());
+
+        // Step 2: cascade merged mid note + owned[2] = 1_000_000 on L1.
+        let mid = Owned { note: DrgPool5Note::standard(note_asset(NATIVE), 750_000, mid_owner, mid_salt), key: sk, guard: mid_guard };
+        assert!(made1.after.find(&mid.note.commitment()).is_some());
+        let final_guard = [0x99; 32];
+        let final_owner = owner_of(&sk, &final_guard);
+        let final_salt = [0xA2; 24];
+        let made2 = made1
+            .after
+            .merge_two(&mid, &owned[2], (final_owner, final_salt), (final_owner, [0xB2; 24]), [15, 16, 17, 18], 11, profile, [0x66; 32])
+            .unwrap();
+        assert_replay(&made1.after, &made2, 11);
+        let st2 = state(&made2, made1.after.commitment(), 11);
+        made2.leg.verify(&INST, &st2, &Book::default(), profile).unwrap();
+        let l1_leg2 = made2.leg.on_l1(&INST, &st2, profile).unwrap();
+        let (mut w2, _) = on_chain(&l1_leg2, &st2, 1_300_000).unwrap();
+        let h2 = claim_run::split(slice(&mut w2)).unwrap().0;
+        assert_eq!(h2.claims, claim(&key, &st2));
+        assert_eq!(h2.phase, claim_run::IDLE);
+
+        let expected_final = DrgPool5Note::standard(note_asset(NATIVE), 1_000_000, final_owner, final_salt);
+        assert!(made2.after.find(&expected_final.commitment()).is_some());
     }
 
     /// A shielded `Op::Pay` leg (both NATIVE lamports and the pool's bearer asset, including multi-account
