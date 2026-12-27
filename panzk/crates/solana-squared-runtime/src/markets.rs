@@ -2095,7 +2095,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         "books": books,
         "ownBookProofMode": if env.proved && e.personal_shape.is_some() { ProofMode::L1Proof } else { ProofMode::CircuitChecked },
         "hall": {
-            "proofMode": ProofMode::CommitteeChecked,
+            "proofMode": ProofMode::Unproved,
             "l1Proved": env.proved,
             "address": at(&e.hall), "stores": e.stores.iter().map(at).collect::<Vec<_>>(),
             "market": { "goods": e.goods.iter().map(|g| json!({ "asset": dec(g.asset), "name": g.name })).collect::<Vec<_>>(), "level": dec(market.table[1]), "levels": market.table.len(),

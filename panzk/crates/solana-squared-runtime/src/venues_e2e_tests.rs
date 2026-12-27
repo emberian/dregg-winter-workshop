@@ -534,7 +534,7 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     assert_eq!(cview["polytopeCovers"][0]["proofMode"], "circuit_checked");
     let mut native = n.m().polytope_covers[0].clone();
     native.cover.bands_sets = None;
-    assert_eq!(native.view(&n.member, &n.state.ledger)["proofMode"], "committee_checked");
+    assert_eq!(native.view(&n.member, &n.state.ledger)["proofMode"], "unproved");
     assert_eq!(native.view(&n.member, &n.state.ledger)["l1Proved"], false);
     let mview = view(&n.member, &n.state);
     assert_eq!(mview["polytopeCovers"], cview["polytopeCovers"]);
@@ -969,19 +969,33 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     let mut n = Net::new();
     let markets = view(&n.member, &n.state);
     assert_eq!(markets["l1Proved"], false);
-    assert_eq!(markets["rootBook"]["proofMode"], "committee_checked");
+    assert_eq!(markets["rootBook"]["proofMode"], "unproved");
     assert_eq!(markets["rootBook"]["l1Proved"], false);
     assert!(markets["rootBook"].get("queueProofMode").is_none());
-    assert_eq!(markets["hall"]["proofMode"], "committee_checked");
+    assert_eq!(markets["hall"]["proofMode"], "unproved");
     assert_eq!(markets["clmm"]["proofMode"], "circuit_checked");
     assert_eq!(markets["clmm"]["l1Proved"], false);
     assert_eq!(markets["books"][0]["proofMode"], "circuit_checked");
     assert_eq!(markets["flowCurve"]["proofMode"], "circuit_checked");
     assert_eq!(markets["darkLadder"]["proofMode"], "circuit_checked");
     let index = markets["venueProofs"].as_array().unwrap();
-    let dealer = markets["claims"].as_array().unwrap().iter().find_map(|v| v["dealer"].as_object()).unwrap();
-    assert_eq!(dealer["proofMode"], "committee_checked");
-    assert!(index.iter().any(|row| row["venue"] == "scoringDealer" && row["address"] == dealer["address"] && row["proofMode"] == dealer["proofMode"]));
+    let dealers = |markets: &serde_json::Value| {
+        let rows = markets["venueProofs"].as_array().unwrap();
+        let mut count = 0;
+        for dealer in markets["claims"].as_array().unwrap().iter().filter_map(|v| v["dealer"].as_object()) {
+            assert_eq!(dealer["proofMode"], "circuit_checked");
+            assert!(rows.iter().any(|row| row["venue"] == "scoringDealer" && row["address"] == dealer["address"] && row["proofMode"] == dealer["proofMode"]));
+            count += 1;
+        }
+        assert_eq!(count, 2);
+    };
+    for d in n.m().claims.values().filter_map(|h| h.dealer.as_ref()) {
+        let vk = n.state.ledger.get(&d.address).unwrap().as_vk().unwrap().vk;
+        assert_eq!(vk, wide(&vk_of(&VkDesc::ScoringDealer(d.key))));
+        assert!(panzk_zkvm::solana_squared::venue_circuit::dealer_supported(&d.state));
+        assert!(!panzk_zkvm::solana_squared::venue_circuit::mosaic_dealer_supported(&d.state));
+    }
+    dealers(&markets);
     assert!(index.iter().all(|row| row["proofMode"] != "l1_proof" && row["l1Proved"] == false));
     // Only a proof vault that actually shows its note legs can use the L1 label.
     n.member.claimless = true;
@@ -993,7 +1007,7 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     assert_eq!(mixed["l1Proved"], true);
     assert_eq!(mixed["flowCurve"]["proofMode"], "l1_proof");
     assert_eq!(mixed["flowCurve"]["l1Proved"], true);
-    assert_eq!(mixed["hall"]["proofMode"], "committee_checked");
+    assert_eq!(mixed["hall"]["proofMode"], "unproved");
     assert!(mixed["rootBook"].get("queuedOrders").is_none());
     assert_eq!(mixed["books"][0]["proofMode"], "circuit_checked");
     assert!(mixed["venueProofs"].as_array().unwrap().iter().all(|row| row["l1Proved"] == true));
@@ -1001,6 +1015,7 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     // only accounts whose actual on-ledger VK is a canonical Mosaic step key receive l1_proof.
     n.member.venues = true;
     let with_room = view(&n.member, &n.state);
+    dealers(&with_room);
     assert_eq!(with_room["darkLadder"]["proofMode"], "circuit_checked");
     let mosaic_venues = [
         ("scoringDealer", panzk_zkvm::solana_squared::step::closed::mosaic::Venue::ScoringDealer),

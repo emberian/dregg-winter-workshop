@@ -171,7 +171,7 @@ fn contract(env: &Env, k: &Root, t: &bounty::Terms, c: &bounty::Contract) -> Val
     let dec = crate::book::dec;
     let m = Measure::of(&c.circuit);
     json!({
-        "proofMode": ProofMode::CommitteeChecked, "l1Proved": env.proved, "improvementCheck": "zolean",
+        "proofMode": ProofMode::Unproved, "l1Proved": env.proved, "improvementCheck": "zolean",
         "address": hex::encode(crate::book::address_of(k)), "owner": hex::encode(t.owner), "unit": dec(t.floor.unit), "count": dec(t.floor.count),
         "reward": dec(t.reward), "genesis": hex::encode(t.genesis), "circuit": hex::encode(c.circuit.code()), "rows": dec(c.circuit.rows),
         "cost": m.cost.to_string(), "steps": m.steps.to_string(), "reads": m.reads.to_string(),

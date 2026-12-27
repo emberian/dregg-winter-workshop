@@ -2150,7 +2150,7 @@ pub fn view(env: &Env, ledger: &Ledger, m: &Markets, slot: u64) -> Value {
             Shape::Curve { degree, knots, step } => json!({ "curve": { "degree": degree, "knots": numbers(knots), "step": dec(*step) } }),
         };
         json!({
-            "proofMode": ProofMode::CommitteeChecked,
+            "proofMode": ProofMode::Unproved,
             "l1Proved": env.proved,
             "name": h.of.name, "reads": if h.of.rule_hex.is_some() { json!("rule") } else { json!(h.of.reads) }, "sets": dec(h.market.state.sets),
             "now": if h.of.rule_hex.is_some() { Value::Null } else { dec(h.of.reads.of(&m.clmm)) },

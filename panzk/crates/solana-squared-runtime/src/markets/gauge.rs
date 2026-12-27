@@ -63,7 +63,7 @@ pub(super) fn summary(env: &Env, ledger: &Ledger, (home, leg): (&Root, &Arc<Auto
     // once, not just the unspent endowment. Never infer a ticker from an id.
     let held = ledger.get(home).map(Account::holds).unwrap_or_default();
     json!({
-        "proofMode": super::ProofMode::CommitteeChecked,
+        "proofMode": super::ProofMode::Unproved,
         "l1Proved": env.proved,
         "address": hex::encode(address_of(home)), "base": dec(k.base), "lotSize": dec(k.lot_size),
         "quote": dec(k.quote), "reward": dec(k.reward), "lockedReward": net(&held, k.reward).to_string(),

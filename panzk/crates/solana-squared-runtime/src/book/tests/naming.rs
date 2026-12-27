@@ -876,6 +876,6 @@ fn a_member_rejects_a_changed_directory_drain_word() {
     assert!(accepted(&mut t.member));
     let venues = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
     let row = venues.iter().find(|v| v["venue"] == "directoryV2").unwrap();
-    assert_eq!(row["proofMode"], "committee_checked");
+    assert_eq!(row["proofMode"], "unproved");
     assert_eq!(row["address"], hex::encode(address_of(&names::account())));
 }
