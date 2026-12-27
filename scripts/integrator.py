@@ -1188,9 +1188,9 @@ for a in "$@"; do
   prev=$a
 done
 err=$(mktemp); trap 'rm -f "$err"' EXIT
-"$rustc" "$@" 2> >(tee "$err" >&2); rc=$?
+"$rustc" "$@" 2> "$err"; rc=$?
+cat "$err" >&2
 [ "$rc" = 1 ] && [ -n "$name" ] && [ -n "$dir" ] || exit "$rc"
-wait
 rm -f "$dir/$name$extra"          # links to the last one that compiled stay what they are
 { echo '#!/bin/false not compiled'; cat "$err"; } > "$dir/$name$extra"; chmod +x "$dir/$name$extra"
 exit 0
