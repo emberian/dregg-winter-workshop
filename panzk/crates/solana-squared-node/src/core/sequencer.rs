@@ -562,6 +562,8 @@ struct Sequenced {
     pre_state: [u8; 50],
     release: WireMsg,
     how: Arc<Sequencing>,
+    /// Escrows of the original sum, even when the replay script has only receipts for its orders.
+    summed: Vec<[u8; 32]>,
     var: u64,
     waiting: Vec<Waiting>,
     job: ProverJob,
@@ -1852,7 +1854,8 @@ impl Sequencer {
         if hex::encode(q.how.locked()?.0.root()) != root.to_ascii_lowercase() {
             return Ok(vec![]);
         }
-        let paid = PublicPart::from_bytes(&q.a.script.public)?.flow_paid_hex;
+        // A compact replay script can omit orders. Answer from the batch as sent to the members.
+        let paid = PublicPart::from_bytes(q.how.public_hex.as_slice())?.flow_paid_hex;
         Ok(paid.map(|paid_hex| send(from, WireMsg::FlowPaidIs { seq, batch_root_hex: root.into(), paid_hex })).into_iter().collect())
     }
 
@@ -3005,9 +3008,9 @@ impl Sequencer {
         // Those of the batches that are made again are not in the window yet.
         if self.resume.is_empty() {
             // And those of a batch that L1 has not settled: whoever starts again makes it once more.
-            let mut keeps: BTreeSet<_> = self.window.iter().filter_map(intent_of).chain(sums).collect();
+            let mut keeps: BTreeSet<_> = self.window.iter().filter_map(intent_of).chain(sums.iter().copied()).collect();
             for q in self.behind.values() {
-                keeps.extend(PublicPart::from_bytes(&q.a.script.public)?.summed());
+                keeps.extend(q.summed.iter().copied());
             }
             self.taken.retain(|n, _| keeps.contains(n));
         }
@@ -3120,6 +3123,7 @@ impl Sequencer {
             pre_state,
             release,
             how: Arc::new(how),
+            summed: sums,
             var: r.value_at_risk * u64::from(r.promised),
             waiting,
             job,
