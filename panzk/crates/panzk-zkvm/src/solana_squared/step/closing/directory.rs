@@ -79,11 +79,13 @@ enum Kind {
     Edit,
     Scoped,
     Trade,
+    Mint,
+    Move,
 }
 
 impl Kind {
     fn program(self) -> &'static SemVmProgram {
-        static BOOKS: [OnceLock<SemVmProgram>; 4] = [const { OnceLock::new() }; 4];
+        static BOOKS: [OnceLock<SemVmProgram>; 6] = [const { OnceLock::new() }; 6];
         BOOKS[self as usize].get_or_init(|| {
             macro_rules! book {
                 ($name:literal) => {
@@ -95,6 +97,8 @@ impl Kind {
                 Self::Edit => book!("directory_edit"),
                 Self::Scoped => book!("credential_scoped"),
                 Self::Trade => book!("credential_trade"),
+                Self::Mint => include_bytes!("../../../../artifacts/sem_vm/studio_mint_bound.semstate").as_slice(),
+                Self::Move => include_bytes!("../../../../artifacts/sem_vm/studio_move_bound.semstate").as_slice(),
             };
             let b = SemVmProgram::from_lean_state_book_bytes(bytes).expect("composite state book");
             assert_eq!(b.state_abi(), Some(StateAbi { nargs: 4, nouts: 17 }));
@@ -173,7 +177,12 @@ impl Candidate {
         let request = if kind == Kind::Seal {
             None
         } else {
-            let descriptor = if kind == Kind::Edit { pins.edit } else { pins.gate };
+            let descriptor = match kind {
+                Kind::Edit => pins.edit,
+                Kind::Scoped | Kind::Trade => pins.gate,
+                Kind::Mint | Kind::Move => pins.studio,
+                Kind::Seal => unreachable!(),
+            };
             if descriptor == ZERO {
                 return Err(StepError::Shape("no receiver for this action"));
             }
@@ -264,6 +273,25 @@ impl Candidate {
             candidate.arena.extend_from_slice(p.as_flattened());
         }
         Ok((candidate, next))
+    }
+
+    /// The same leaf and two tree witnesses used by the browser-facing
+    /// collection. Guest verification by the host is a preflight. As for
+    /// an edit, the bound program additionally requires the receiver child.
+    pub fn studio(pins: Pins, binding: Binding, before: Frame,
+                  leg: &crate::solana_squared::collection::CollectionLeg,
+                  profile: dsig_binfield::BinZkProfile) -> Result<Self, StepError> {
+        use super::studio::{Beside, Update};
+        if pins.studio == ZERO || before.config != pins.config() || before.studio != super::super::short(&leg.before.commitment()) {
+            return Err(StepError::Refused);
+        }
+        let beside = Beside { directory: before.directory, doors: before.doors, config: before.config };
+        let update = Update::checked(&binding.instance, beside, leg, profile).map_err(|_| StepError::Refused)?;
+        let (mint, studio, request, tape) = update.into_parts();
+        let kind = if mint { Kind::Mint } else { Kind::Move };
+        let mut candidate = Self::prepare(kind, pins, binding, before, Frame { studio, ..before }, [ZERO; 2], request)?;
+        candidate.arena.extend(tape);
+        Ok(candidate)
     }
 
     pub fn after(&self) -> Frame {
@@ -362,6 +390,38 @@ mod tests {
         let computed = |r| exec.hash_ops.iter().any(|(_, output)| *output == r);
         assert!(computed(request.pre), "incorrect leg binding");
         assert!(computed(request.post), "incorrect fact or successor");
+    }
+
+    #[test]
+    fn studio_binds_a_mint_and_a_transfer_to_their_receiver() {
+        use crate::solana_squared::collection::{Book, CollectionKey, Secret, STUDIO};
+        use dreggference_wire::pool5::pool5_pk_prf;
+        use dsig_realcrypto::mlkem_diversified::Wallet;
+        let account = oblivious_naming::kept::studio(&super::super::super::wide(&AT.instance)[..32].try_into().unwrap());
+        let profile = dsig_binfield::BinZkProfile::Everyday80;
+        let sk = [29; 32];
+        let pk = pool5_pk_prf(&sk);
+        let wallet = Wallet::from_seed(&[42; 32], &pk);
+        let to = wallet.address(&wallet.index(&[43; 8]));
+        let mut studio = Book::new(CollectionKey::new(STUDIO));
+        let before = Frame { directory: [8; 4], studio: short(&studio.state().commitment()), doors: [9; 4], config: PINS.config() };
+        let secret = Secret { seed: [3,4,5,6], settings: 91 };
+        let mint = studio.mint(&account, 0, &secret, false, &to, profile, &[7; 32], [8; 32]).unwrap();
+        let c = Candidate::studio(PINS, AT, before, &mint, profile).unwrap();
+        assert_eq!(c.request().unwrap().descriptor, PINS.studio);
+        refuses_omission(&c);
+        let missing = Pins { studio: ZERO, ..PINS };
+        assert!(Candidate::studio(missing, AT, Frame { config: missing.config(), ..before }, &mint, profile).is_err());
+        studio.take(&account, &[0; 50], &mint, profile).unwrap();
+        assert_eq!(c.after(), Frame { studio: short(&studio.state().commitment()), ..before });
+        let held = studio.envelopes[0].open(&wallet, &pk, &studio.records[0]).unwrap();
+        let moved = studio.transfer(&account, &[0; 50], 0, &held, &sk, &to, profile, &[9; 32], [10; 32]).unwrap();
+        assert!(Candidate::studio(PINS, AT, before, &moved, profile).is_err());
+        let binding = Binding { nonce: AT.nonce + 1, slot: AT.slot + 1, ..AT };
+        let transfer = Candidate::studio(PINS, binding, c.after(), &moved, profile).unwrap();
+        refuses_omission(&transfer);
+        studio.take(&account, &[0; 50], &moved, profile).unwrap();
+        assert_eq!(transfer.after(), Frame { studio: short(&studio.state().commitment()), ..before });
     }
 
     #[test]

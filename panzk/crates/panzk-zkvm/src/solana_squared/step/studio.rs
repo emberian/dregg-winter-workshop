@@ -46,6 +46,7 @@ pub struct Update {
     mint: bool,
     before: Root,
     after: Root,
+    studio: Root,
     request: Root,
     tape: Vec<u64>,
 }
@@ -110,7 +111,11 @@ impl Update {
             }
         }
         tape.resize(tape.len().next_multiple_of(4), 0);
-        Ok(Self { mint, before: beside.commitment(&leg.before), after: beside.commitment(&state), request, tape })
+        Ok(Self { mint, before: beside.commitment(&leg.before), after: beside.commitment(&state), studio: short(&state.commitment()), request, tape })
+    }
+
+    pub(super) fn into_parts(self) -> (bool, Root, Root, Vec<u64>) {
+        (self.mint, self.studio, self.request, self.tape)
     }
 
     /// Check all rows again under the typed request and compare both
