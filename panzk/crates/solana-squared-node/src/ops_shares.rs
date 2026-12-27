@@ -97,7 +97,7 @@ pub(super) fn take(by: &Payer, address: Pubkey, to: Pubkey, signer: Option<&Path
     let (m, l1) = by.open()?;
     let m = asked_at(m, from);
     if m.custody.is_none() {
-        return Err("public share receipts require a proof-settled vault".into());
+        return Err("--share is for a vault beside a verifier, and this is none: what lies in books, pools and halls has no way out of it".into());
     }
     let at = address.to_bytes();
     let v = match kept {

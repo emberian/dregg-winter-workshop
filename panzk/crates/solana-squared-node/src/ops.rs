@@ -184,7 +184,7 @@ pub enum Ops {
         /// Take this wallet's positive leg notes out of the claims market at --address.
         #[arg(long, requires_all = ["address", "to", "recovery_code"], conflicts_with_all = ["notes", "below", "kept"])]
         partition: bool,
-        /// Where its lamports go (default: the same address on L1, which signs for that, with `--signer-key`; out of a vault that settles by proofs it may name another).
+        /// Where its lamports go (default: the same address on L1, which signs for that, with `--signer-key`; out of a vault beside a verifier it may name another).
         #[arg(long, value_parser = address)]
         to: Option<Pubkey>,
         /// The Ed25519 key of an account that a key signs for; for a Solana address, that address's own key.
@@ -205,11 +205,11 @@ pub enum Ops {
         /// Saved departure records and final program bytes for an account that crossed from Solana into a child.
         #[arg(long, requires_all = ["address", "below"], conflicts_with_all = ["signer_key", "one_time_key", "recovery_code", "notes", "partition", "right", "share", "treasury", "legs"])]
         home_below: Option<PathBuf>,
-        /// Out of a vault that settles by proofs, a treasury: a JSON file with its `floor` (50 bytes in hex), the code of its `circuit` in hex and the count that it had `released` in the settled state. Its owner,
+        /// Out of a vault beside a verifier, a treasury: a JSON file with its `floor` (50 bytes in hex), the code of its `circuit` in hex and the count that it had `released` in the settled state. Its owner,
         /// `--signer-key`, signs one update after another.
         #[arg(long, requires_all = ["address", "to", "signer_key"], conflicts_with_all = ["one_time_key", "recovery_code", "notes", "partition", "right", "share", "legs"])]
         treasury: Option<PathBuf>,
-        /// Out of a vault that settles by proofs, an account under a book's key: a JSON file with its legs in order, each `{"after": <commitment>, "lamports": n, "slot": <Solana's slot it is for>, "checked":
+        /// Out of a vault beside a verifier, an account under a book's key: a JSON file with its legs in order, each `{"after": <commitment>, "lamports": n, "slot": <Solana's slot it is for>, "checked":
         /// <the account of the finished check>}`. For legs without `checked` it says what a proof has to be of, and does no more.
         #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["signer_key", "one_time_key", "recovery_code", "notes", "partition", "right", "share"])]
         legs: Option<PathBuf>,
@@ -1257,7 +1257,7 @@ fn keys_of(seed: [u8; 32], a: Option<&panzk_zkvm::solana_squared::VkAccount>) ->
 }
 
 fn recovered(m: &NetworkManifest, vault: &L1VaultSnapshot, peers: &[String]) -> Result<crate::da::recovery::Recovered, String> {
-    if m.custody.is_none() { return Err("coded escape requires a custody vault".into()) }
+    if m.custody.is_none() { return Err("the seats' coded rows are for a vault beside a verifier. Here use --from with a follower or a node, or --kept".into()) }
     let members: Vec<_> = m.members.iter().map(|v| v.endpoint.clone()).collect();
     crate::da::recovery::reconstruct_escape_from_zoda_stripes(m, vault, if peers.is_empty() { &members } else { peers })
 }
@@ -1317,10 +1317,10 @@ fn escape(
         return leaving::leave(&m, &l1, address, to, holder, None, Some(&v));
     }
     if holder.program_key.is_some() || holder.spl_account.is_some() || holder.home_below.is_some() {
-        return Err("--program-key, --spl-account and --home-below need a custody vault".into());
+        return Err("--program-key, --spl-account and --home-below are for a vault beside a verifier, and this is none".into());
     }
     if holder.treasury.is_some() || holder.legs.is_some() {
-        return Err("this vault pays each update and each leg by itself, by ESCAPE: no command sends them. --treasury and --legs are for a vault that settles by proofs".into());
+        return Err("this vault pays each update and each leg by itself, by ESCAPE: no command sends them. --treasury and --legs are for a vault beside a verifier".into());
     }
     let leaving::By { signer_key, one_time_key, recovery_code, number, .. } = holder;
     if !vault.frozen {
@@ -1346,7 +1346,7 @@ fn escape(
         return Err("the address or amount differs from the frozen opening, or there is nothing to withdraw".into());
     }
     if !matches!(record[2][0], 1 | 5 | 6) {
-        return Err("this committee vault cannot pay a token account or mint by this command".into());
+        return Err("no command pays a token account or a mint out of this vault".into());
     }
     let lamports = leaving::committee_due(&l1, &at, record[2][0] == 1, lamports)?;
     if let Some(owner) = v["owner_hex"].as_str() {
@@ -1478,7 +1478,7 @@ fn escape_below(
     let holder = holder_of(m, &inst, &key, signer_key, one_time_key, None)?.ok_or(HOLDER_SIGNS)?;
     let own = own_key(&holder, &at);
     let by = match (&own, &holder) {
-        (Some(_), _) if recipient != at => return Err("a committee vault pays the signing address itself. Leave --to out".into()),
+        (Some(_), _) if recipient != at => return Err("this vault pays the signing address itself. Leave --to out".into()),
         (Some(_), _) => wind_out::SELF,
         _ if recipient == at => return Err("name --to: the address of an account of a key is one where nobody signs on L1".into()),
         (_, HolderKey::Signer(_)) => wind_out::SIGNER,

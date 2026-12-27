@@ -956,7 +956,7 @@ pub enum LedgerCmd {
     },
     /// Run the ledger `--in`: collect what its holders sign, prove batches of it and settle them.
     Serve(Serve),
-    /// Open the account of a key in the ledger: prints its address, which is the same in every ledger.
+    /// Open the account of a key in the ledger: prints its address, which is another one in each ledger.
     Open {
         #[command(flatten)]
         at: At,
