@@ -148,6 +148,31 @@ def Snapshot.Proved (p : Snapshot) (i vault root to nf : Dg) (n : Nat) : Prop :=
     (PanZk.Pool.FrozenEscape.noteCircuit pool5Depth).Sat
       (notePublics anchor.words scope.words nf.words (legAsset scope.words leg) units bind.words) w
 
+/-- The emitted key uses compacted wires. Recover a witness for the original
+note circuit at the very same public words, with the payment computed from
+the frozen market. The block supplies the anchor and nullifier checks. -/
+theorem Snapshot.proved_of_key {p : Snapshot} {i vault root to nf anchor : Dg}
+    {key : SlabCircuit} {kept : Array Nat} (emitted : noteKey = some (key, kept))
+    {leg units : BitVec 64} (known : anchor ∈ p.anchors) (fresh : nf.words ∉ p.spent)
+    (inside : leg.toNat < p.market.K) (positive : 0 < units.toNat)
+    (paying : 0 < p.market.pays.pay (atFreeze p.state) leg.toNat)
+    {w : Nat → BitVec 64}
+    (sat : let scope := p.marketScope i
+           let n := units.toNat * p.market.pays.pay (atFreeze p.state) leg.toNat
+           let bind := digest "solana-squared.frozen-claim/v1"
+             [le 32 scope.nat, le 32 vault.nat, le 32 root.nat, le 32 to.nat, le 8 n]
+           key.Sat (notePublics anchor.words scope.words nf.words (legAsset scope.words leg) units bind.words) w) :
+    p.Proved i vault root to nf (worth p.market p.state ⟨leg.toNat, units.toNat⟩) := by
+  obtain ⟨v, trace⟩ := PanZk.Pool.FrozenEscape.key_sound
+    (c := PanZk.Pool.FrozenEscape.noteCircuit pool5Depth) emitted sat
+  exact ⟨anchor, leg, units, v, known, fresh, inside, rfl, Nat.mul_pos positive paying, trace⟩
+
+/-- A spent nullifier cannot certify another payment, even for a paying leg. -/
+theorem Snapshot.spent_refused {p : Snapshot} {i vault root to nf : Dg} {n : Nat}
+    (spent : nf.words ∈ p.spent) : ¬ p.Proved i vault root to nf n := by
+  rintro ⟨_, _, _, _, _, fresh, _⟩
+  exact fresh spent
+
 theorem Snapshot.owner {p : Snapshot} {i vault root to nf : Dg} {n : Nat}
     (proof : p.Proved i vault root to nf n) :
     ∃ x : Share pool5Depth (p.marketScope i).words (p.anchors.map Dg.words) p.spent p.market,
@@ -178,6 +203,6 @@ theorem example_loan :
   exact ⟨by rfl, shares_fit history (by change (100 : Int) ≤ 100; decide) live rfl [lender] (by simp)
     (fun x h => by obtain rfl := List.mem_singleton.1 h; exact List.mem_cons_self)⟩
 
-#assert_std_axioms Snapshot.owner Share.unspent from_key shares_fit unresolved example_loan
+#assert_std_axioms Snapshot.proved_of_key Snapshot.spent_refused Snapshot.owner Share.unspent from_key shares_fit unresolved example_loan
 
 end PanZk.Zkvm.FrozenPartition
