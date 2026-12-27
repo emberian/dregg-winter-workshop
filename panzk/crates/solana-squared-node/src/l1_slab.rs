@@ -59,6 +59,15 @@ impl<R: L1Rpc> By<R> for Direct<'_, R> {
     }
 }
 
+/// An account that gives its rent to the key that closes it, and what closes it.
+#[derive(Clone, Debug)]
+pub(crate) struct Rent {
+    pub what: &'static str,
+    pub at: Pubkey,
+    pub lamports: u64,
+    pub close: Instruction,
+}
+
 fn salt(p: &ProvedSlab) -> [u8; 32] {
     HostKeccak256.keccak256(&p.proof_bytes)
 }
@@ -212,6 +221,31 @@ impl<R: L1Rpc> VaultClient<R> {
             }
         }
         Ok(())
+    }
+
+    /// The accounts whose rent this client's payer has back when it closes them: what it sealed, the keys `words` of the batches' proofs and the circuits of private notes, and what its settlements
+    /// leave. The account of a check stays for the next proof, so whoever settles has its rent there and not in its purse. What was kept ([`Self::keep_sealed`]) or sealed by somebody else is not among
+    /// them, and of a vault that has a program of its own for proofs there are none here.
+    pub(crate) fn rents(&self, m: &NetworkManifest, words: &[Vec<u64>]) -> Result<Vec<Rent>, String> {
+        if self.clean.is_some() {
+            return Ok(vec![]);
+        }
+        let payer = self.payer()?;
+        let me = payer.pubkey();
+        let sealed = |program: &Pubkey, digest: &[u8; 32]| Pubkey::find_program_address(&[wire::VK_SEED, me.as_ref(), digest], program).0;
+        let vault = self.program();
+        let mut all: Vec<_> = self.of_settling()?.into_iter().map(|(at, op)| ("the account of its settlements", vault, at, op)).collect();
+        all.extend(words.iter().map(|w| ("a key of the batches' proofs", vault, sealed(&vault, &sealed_key_digest(w)), wire::OP_CLOSE_VK)));
+        if let Some(verifier) = circuits_verifier(m)?.map(Pubkey::new_from_array) {
+            all.extend(l1_circuit_keys().map(|(_, d)| ("a circuit of private notes", verifier, sealed(&verifier, &d), wire::OP_CLOSE_VK)));
+        }
+        let ats: Vec<Pubkey> = all.iter().map(|a| a.2).collect();
+        let mine = |head: &[u8]| head.starts_with(wire::VK_MAGIC) && head.get(wire::VK_WRITER..wire::VK_DIGEST) == Some(me.as_ref());
+        let there = all.into_iter().zip(self.rpc.heads(&ats, wire::VK_DIGEST)?).filter_map(|((what, program, at, op), a)| {
+            let a = a.filter(|a| a.owner == program.to_bytes() && (op != wire::OP_CLOSE_VK || mine(&a.data)))?;
+            Some(Rent { what, at, lamports: a.lamports, close: Instruction { program_id: program, accounts: vec![signer(payer), rw(at)], data: vec![op] } })
+        });
+        Ok(there.collect())
     }
 
     /// Give up closing the sealed key at `at` of `program`, for good, if it is this client's payer that could. One that somebody else sealed stays as it is.

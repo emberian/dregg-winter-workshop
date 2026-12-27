@@ -167,7 +167,7 @@ solana-squared watch --manifest network.toml --node prover-0=http://10.0.0.4:189
 * **The disk** is the nodes', as they say it in `/status`, and not that of the machine that the watch is on. How fast it fills is what it lost in the last day, by the network or by anything else on that machine, and is known after an hour.
 * **Give `--within`.** Without it a network that settles nothing breaks nothing for a whole lease.
 
-The staging script does all of this in the units `ssqnew-watch` and `solana2-watch`. Put the command in the env file as `SSQ_TELL_CMD`. The script's `status` says `NOBODY IS TOLD` when there is none. `SSQ_WATCH_WITHIN` is the bound in slots, 3000 unless you say otherwise.
+The staging script does all of this in the units `ssqnew-watch` and `solana2-watch`. Put the command in the env file as `SSQ_TELL_CMD`. For a phone that has the app ntfy, put a topic of 16 random letters or more into a file of your own (`openssl rand -hex 16`), name the file as `SSQ_NTFY_TOPIC_FILE`, and subscribe to that topic on the phone. A message then says what broke and since when, and leaves out the details, which name addresses. Whoever knows the topic can read it and write to it. The script's `status` says `NOBODY IS TOLD` when there is none. `SSQ_WATCH_WITHIN` is the bound in slots, 3000 unless you say otherwise.
 
 **A watch on the same machine dies with it, and then nobody is told.** Run a second one on another machine, with its own command. A front's address is enough for it: `--manifest https://<host>/node`.
 

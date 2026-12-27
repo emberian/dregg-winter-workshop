@@ -2,7 +2,8 @@
 //! `solana-squared sweep`: what the keys of a network that is over still have on Solana, and all of it to one address.
 //!
 //! `bootstrap` fills the purses of the payer, the producers, the provers, the operator, the authority, the watchtower and the faucet, and nothing empties them again. Without `--execute` this prints what each
-//! has and what would go. With it each key signs one transfer of all that it has less that transfer's fee, which it pays itself, so its account is gone and nothing stays behind.
+//! has and what would go. Before that it closes what these keys have standing on Solana, whose rent comes back to them: the accounts of their settlements, some 1.9 SOL for each that settles, and the
+//! sealed keys and circuits. With `--execute` each key signs one transfer of all that it has less that transfer's fee, which it pays itself, so its account is gone and nothing stays behind.
 //!
 //! It does nothing while the vault holds anybody's lamports or a node of the network answers. Whoever settles, winds out or pays people out of the vault does it from these purses.
 
@@ -16,14 +17,18 @@ use solana_keypair::Keypair;
 use solana_signer::Signer as _;
 use solana_system_interface::instruction::transfer;
 
+use crate::bill::words;
+use crate::cli::{KEY_FILES, ROOT_FILES};
 use crate::config::{NetworkManifest, load_solana_keypair};
 use crate::keys::Kind;
-use crate::l1::{HttpRpc, L1Adapter as _, L1Rpc, Unlanded, VaultClient, rpc_url, signed_tx};
+use crate::l1::{HttpRpc, L1Adapter as _, L1Rpc, Rent, Unlanded, VaultClient, rpc_url, signed_tx};
 
 /// What a transaction with one signature costs, where it gives nobody a tip.
 const FEE: u64 = 5_000;
 /// A transfer and the limit itself are 150 each.
 const UNITS: u32 = 1_000;
+/// Closing an account overwrites what is in it, and the largest has some megabytes.
+const CLOSING_UNITS: u32 = 400_000;
 const SYSTEM: Pubkey = Pubkey::new_from_array([0; 32]);
 /// How often a transfer is made anew when what its key has changed under it.
 const TRIES: usize = 4;
@@ -39,7 +44,8 @@ pub struct Options {
     /// Send it. Without this nothing is sent.
     #[arg(long)]
     pub execute: bool,
-    /// Go on although the vault holds lamports beyond its own rent. They are somebody's, or the pool's, and are not touched; but whoever settles, winds out or pays people out then needs another purse.
+    /// Go on although the vault holds lamports beyond its own rent. They are somebody's, or the pool's, and are not touched; but whoever settles, winds out or pays people out then needs another purse,
+    /// and has to seal the circuits again before a private note leaves the vault.
     #[arg(long)]
     pub although_the_vault_owes: bool,
     /// Go on although nodes of the network answer. They stop settling when their purses are empty.
@@ -105,6 +111,19 @@ fn purses<R: L1Rpc>(rpc: &R, keys: Vec<(Vec<String>, Keypair)>) -> Result<Vec<Pu
         }
     }
     all.sort_by(|a, b| b.goes().cmp(&a.goes()).then_with(|| a.names.cmp(&b.names)));
+    Ok(all)
+}
+
+/// The accounts on Solana whose rent these keys have back when they close them, each with the number of its key in `purses`.
+fn rents<R: L1Rpc>(l1: &VaultClient<R>, dir: &Path, purses: &[Purse]) -> Result<Vec<(usize, Rent)>, String> {
+    let m = NetworkManifest::load(dir.join("network.toml"))?;
+    // A network from before there were roots has no files of them.
+    let words = KEY_FILES.iter().chain(&ROOT_FILES).map(|f| dir.join(f)).filter(|f| f.exists()).map(|f| words(&f)).collect::<Result<Vec<_>, _>>()?;
+    let mut all = vec![];
+    for (i, p) in purses.iter().enumerate() {
+        let of = VaultClient::new(l1.rpc.clone(), &m, Some(Arc::new(p.key.insecure_clone())), None)?;
+        all.extend(of.rents(&m, &words)?.into_iter().map(|r| (i, r)));
+    }
     Ok(all)
 }
 
@@ -206,11 +225,16 @@ pub fn run(o: &Options) -> Result<(), String> {
 }
 
 /// The whole of it, on the L1 of `l1`. `up`: the nodes that answer.
-fn sweep<R: L1Rpc>(l1: &VaultClient<R>, o: &Options, up: &[&String], say: &mut dyn FnMut(String)) -> Result<(), String> {
+pub(crate) fn sweep<R: L1Rpc>(l1: &VaultClient<R>, o: &Options, up: &[&String], say: &mut dyn FnMut(String)) -> Result<(), String> {
     let rpc = &*l1.rpc;
     let (keys, unknown) = keys_in(&o.dir.join("keys"))?;
-    let all = purses(rpc, keys)?;
+    let mut all = purses(rpc, keys)?;
+    let rents = rents(l1, &o.dir, &all)?;
     let mut goes = 0u64;
+    for (i, r) in &rents {
+        goes = goes.checked_add(r.lamports).ok_or("more lamports than there are")?;
+        say(format!("{:<44} {:>13} lamports  come back when it is closed: {} ({})", r.at.to_string(), r.lamports, r.what, all[*i].names.join(", ")));
+    }
     for p in &all {
         goes = goes.checked_add(p.goes()).ok_or("more lamports than there are")?;
         let what = p.stays.as_ref().map_or_else(|| format!("{} would go", p.goes()), |why| format!("stays: {why}"));
@@ -220,7 +244,7 @@ fn sweep<R: L1Rpc>(l1: &VaultClient<R>, o: &Options, up: &[&String], say: &mut d
         say(format!("not looked at, for keygen made none of these: {}", unknown.join(", ")));
     }
     let count = all.iter().filter(|p| p.stays.is_none()).count();
-    say(format!("together {goes} lamports of {count} keys would go to {}, after {} of fees", o.to, FEE * count as u64));
+    say(format!("together {goes} lamports of {count} keys and {} accounts would go to {}, after {} of fees", rents.len(), o.to, FEE * (count + 2 * rents.len()) as u64));
     takes(rpc, &o.to, &all)?;
     // Both are looked at whatever the first says, and whoever only looks is told of them too.
     let vault = match owes(l1) {
@@ -245,6 +269,18 @@ fn sweep<R: L1Rpc>(l1: &VaultClient<R>, o: &Options, up: &[&String], say: &mut d
         return Err(format!("nothing was sent. {}", no.join("\n")));
     }
     let (mut went, mut failed) = (0u64, vec![]);
+    for (i, r) in &rents {
+        // A key that has nothing for the fee has another one pay it: the fullest.
+        let (own, first) = (&all[*i], &all[0]);
+        let by = if own.goes() > FEE || *i == 0 { vec![&own.key] } else { vec![&first.key, &own.key] };
+        match l1.send(std::slice::from_ref(&r.close), &by, CLOSING_UNITS) {
+            Ok(_) => say(format!("closed {}, {}: {} lamports are back with {}", r.at, r.what, r.lamports, own.names.join(", "))),
+            Err(e) => failed.push(format!("{}, {}: {e}", r.at, r.what)),
+        }
+    }
+    if !rents.is_empty() {
+        all = purses(rpc, all.into_iter().map(|p| (p.names, p.key)).collect())?;
+    }
     for p in all.iter().filter(|p| p.stays.is_none()) {
         match empty(rpc, &p.key, &o.to) {
             Ok(Some((n, signature))) => {

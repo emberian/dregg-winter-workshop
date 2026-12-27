@@ -2381,6 +2381,7 @@ use settling::{Check, Steps, Work};
 
 #[path = "l1_slab.rs"]
 mod slab;
+pub(crate) use slab::Rent;
 #[path = "l1_notes.rs"]
 mod notes;
 pub use notes::NoteOut;

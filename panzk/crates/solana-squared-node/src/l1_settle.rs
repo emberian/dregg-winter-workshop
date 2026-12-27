@@ -394,10 +394,15 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(vec![transfer(&me, &at, missing), allocate_with_seed(&at, &me, seed, space as u64, &program), assign_with_seed(&at, &me, seed, &program)])
     }
 
+    /// Where the accounts of a settlement's work are that this payer has, and what closes each.
+    pub(super) fn of_settling(&self) -> Result<[(Pubkey, u8); 3], String> {
+        Ok([(self.check_address()?.0, vault::CHECK_CLOSE), (self.claims_address()?.0, vault::CLAIMS_CLOSE), (self.run_address(SETTLEMENT_RUN)?, vault::RUN_CLOSE)])
+    }
+
     /// Close the accounts of a settlement's work that this payer has, and the records of the deposits that were taken in ([`L1Action::Tidy`]).
     pub(super) fn tidy(&self) -> Result<u64, String> {
         let (payer, mut units) = (self.payer()?, 0);
-        for (at, op) in [(self.check_address()?.0, vault::CHECK_CLOSE), (self.claims_address()?.0, vault::CLAIMS_CLOSE), (self.run_address(SETTLEMENT_RUN)?, vault::RUN_CLOSE)] {
+        for (at, op) in self.of_settling()? {
             if self.account(&at)?.is_some_and(|a| a.owner == self.program_id) {
                 units += self.send(&[self.ix(vec![signer(payer), rw(at)], vec![op])], &[payer], CALL_UNITS)?;
             }

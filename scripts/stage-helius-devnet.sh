@@ -115,8 +115,9 @@ PLAY_MEMORY_MAX="${SSQ_PLAY_MEMORY_MAX:-12G}"
 
 # Where the release was unpacked: `deploy` takes the binary and the page from it where they are not in the deployment directory yet.
 BUNDLE_DIR="${SSQ_BUNDLE:-${BUNDLE:-}}"
-# `teardown`: who gets what the keys of the network still have, and whether the release's files go too.
+# `teardown`: who gets what the network's keys, accounts and programs hold, whether that is done although its vault owes, and whether the release's files go too.
 SWEEP_TO="${SSQ_SWEEP_TO:-}"
+GIVE_UP_VAULT=0
 ERASE=0
 
 # GPU VkPipelineCache persistence (commit dd4ce2173: DSIG_VULKAN_CACHE_DIR)
@@ -131,6 +132,10 @@ PROVER_MEMORY_MAX="${SSQ_PROVER_MEMORY_MAX:-16G}"
 
 # Who is told when the network stops: a shell command that gets one plain message on its standard input (`solana-squared watch --tell`). Without it nobody is.
 TELL_CMD="${SSQ_TELL_CMD:-}"
+# In its place: a file with a topic of ntfy, 16 random letters or more that whoever subscribes has on a phone. A topic has no password but itself, so the file is its owner's alone. What goes there is
+# what broke and since when, and none of the details, which name addresses.
+NTFY_TOPIC_FILE="${SSQ_NTFY_TOPIC_FILE:-}"
+NTFY_SERVER="${SSQ_NTFY_SERVER:-https://ntfy.sh}"
 # What the watch holds the network to, in slots of Solana: some 20 minutes. The vault's own lease is a day.
 WATCH_WITHIN="${SSQ_WATCH_WITHIN:-3000}"
 
@@ -158,9 +163,10 @@ Subcommands:
                 program, bootstrap, up, playground, stage, journey, maker, playwright and stranger. What is
                 done is not done again, so after a break the same command goes on. It never swaps.
                 What follows `--` goes to `bootstrap`.
-  teardown      All of it down again: every staged unit of this release. With `--sweep-to ADDRESS` the
-                keys' SOL goes there; with `--erase` the release's files go too, but never the keys of a
-                network on a public cluster. Run it again after a break.
+  teardown      All of it down again: every staged unit of this release. With `--sweep-to ADDRESS` all SOL
+                that can come back goes there: what the keys have, the rent of what they sealed and lent,
+                and of the network's programs. It says what did not. With `--erase` the release's files go
+                too, but never the keys of a network on a public cluster. Run it again after a break.
   playground    Start `ssqnew-play`, a Playground of this release at --play-base-port (with --playground).
   program       After network, deploy vault_node.so, stake.so, trampoline.so,
                 escape_item.so, dsig_solana_sbf.so (the proofs of private notes, for
@@ -173,7 +179,8 @@ Subcommands:
                 open the vault, deposit pool liquidity and bond producers.
   up            Start all staged nodes + 2 HORNET relays + local onion-gateway
                 as isolated transient systemd user units (`ssqnew-*`), and then a watch over
-                them, which runs SSQ_TELL_CMD of the env file with a message when something breaks.
+                them, which sends a push message to the topic of SSQ_NTFY_TOPIC_FILE, or runs SSQ_TELL_CMD,
+                when something breaks.
   down          Stop all staged `ssqnew-*` node & relay units.
   stage         Start staged faucet, explorer, and front on `--stage-bind`
                 (default 127.0.0.1:18847) serving both /node and /play/node.
@@ -233,7 +240,9 @@ Options:
   --playground                Keep a Playground: `/play` shows a network of this release that its committee
                               settles, with markets, agents and contracts. `stage` and `swap` need the same choice.
   --play-base-port PORT       Base port of that Playground (default: 21100; it takes 100 from there).
-  --sweep-to ADDRESS          With `teardown`: where the lamports of the network's keys go.
+  --sweep-to ADDRESS          With `teardown`: where the SOL goes that comes back.
+  --give-up-vault             With `--sweep-to`: also where the vault still owes, the pool's own SOL for one. Nobody
+                              can ever take that out again, for the vault's program is closed too.
   --erase                     With `teardown`: remove the release's files as well.
 EOF
 }
@@ -289,7 +298,7 @@ SUBCMD=""
 EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run|--execute-stage|--confirm-public-cutover|--no-gpu|--credentials|--no-play-alias|--playground|--erase|--help|--) ;;
+    --dry-run|--execute-stage|--confirm-public-cutover|--no-gpu|--credentials|--no-play-alias|--playground|--erase|--give-up-vault|--help|--) ;;
     --*) [[ $# -ge 2 && "$2" != --* ]] || die "$1 requires a value" ;;
   esac
   case "$1" in
@@ -324,6 +333,7 @@ while [[ $# -gt 0 ]]; do
     --play-base-port) PLAY_BASE_PORT="$2"; shift 2 ;;
     --sweep-to) SWEEP_TO="$2"; shift 2 ;;
     --erase) ERASE=1; shift ;;
+    --give-up-vault) GIVE_UP_VAULT=1; shift ;;
     -h|--help|help) usage; exit 0 ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
     -*) die "unknown option: $1 (try --help)" ;;
@@ -521,16 +531,25 @@ write_solana_cli_cfg() {
   printf '%s' "$cli_cfg"
 }
 
+# CLI_CFG ADDRESS: what is said of the program there; false where there is none. The command wants a signer for looking too, and a machine may have none by default. Anything but a clear no ends the script:
+# a program that is taken for gone is paid for twice, or its rent is left behind.
+program_show() {
+  local said
+  if said="$("$SOLANA_CMD" -C "$1" -k "$FUNDER_KEY" program show --output json "$2" 2>&1)"; then printf '%s\n' "$said"; return; fi
+  [[ "$said" == *"Unable to find the account"* || "$said" == *"has been closed"* ]] && return 1
+  die "looking at the program $2: $(sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g' <<<"$said")"
+}
+
 # CLI_CFG KEY SO: whether exactly this program is at that key's address, by the funder's authority. What follows the program in its account is empty room.
 program_is_there() {
   local at funder tmp size
   tmp="$(dirname "$2")"
   at="$("$SOLANA_CMD" address -k "$2" 2>/dev/null)" && funder="$("$SOLANA_CMD" address -k "$FUNDER_KEY" 2>/dev/null)" || return 1
-  "$SOLANA_CMD" -C "$1" program show --output json "$at" > "$tmp/show.json" 2>/dev/null || return 1
+  program_show "$1" "$at" > "$tmp/show.json" || return 1
   python3 -I -c 'import json, sys
 sys.exit(json.load(open(sys.argv[1])).get("authority") != sys.argv[2])' "$tmp/show.json" "$funder" 2>/dev/null || return 1
   rm -f -- "$tmp/there.so"
-  "$SOLANA_CMD" -C "$1" program dump "$at" "$tmp/there.so" > /dev/null 2>&1 || return 1
+  "$SOLANA_CMD" -C "$1" -k "$FUNDER_KEY" program dump "$at" "$tmp/there.so" > /dev/null 2>&1 || return 1
   size="$(wc -c < "$3")"
   cmp -s -n "$size" "$3" "$tmp/there.so" && [[ -z "$(tail -c "+$((size + 1))" "$tmp/there.so" | tr -d '\0' | head -c 1)" ]]
 }
@@ -1127,6 +1146,10 @@ cmd_up() {
 tell_file() { printf '%s/tell.sh' "$NET_DIR"; }
 
 write_tell_file() {
+  if [[ -z "$TELL_CMD" && -n "$NTFY_TOPIC_FILE" ]]; then
+    write_push_file
+    return
+  fi
   [[ -n "$TELL_CMD" ]] || return 0
   if [[ "$EXECUTE" == 1 ]]; then
     printf '#!/bin/sh\n# SSQ_TELL_CMD, as the staging script had it.\n%s\n' "$TELL_CMD" | write_file_or_preview "$(tell_file)" 700
@@ -1135,7 +1158,23 @@ write_tell_file() {
   fi
 }
 
-somebody_is_told() { [[ -n "$TELL_CMD" || -s "$(tell_file)" ]]; }
+# The command for a phone. The topic is in a file for curl, and on no command line, which every user of the machine can read.
+write_push_file() {
+  local topic=preview
+  if [[ "$EXECUTE" == 1 ]]; then
+    topic="$(tr -d ' \r\n' < "$NTFY_TOPIC_FILE")" || die "cannot read $NTFY_TOPIC_FILE"
+    [[ "$topic" =~ ^[A-Za-z0-9_-]{16,64}$ ]] || die "$NTFY_TOPIC_FILE has no topic in it: 16 to 64 random letters and digits, as \`openssl rand -hex 16\` makes them"
+    printf 'url = "%s/%s"\n' "$NTFY_SERVER" "$topic" | write_file_or_preview "$NET_DIR/push.curl" 600
+  fi
+  write_file_or_preview "$(tell_file)" 700 <<EOF
+#!/bin/sh
+# What the watch says, to a phone: what broke and since when. Its details name addresses and stay in the watch's log.
+awk 'NR == 1 { sub(/^.* is in trouble\\./, "Trouble."); sub(/^.* is whole again/, "Whole again") } /In detail:/ || /runbook/ || !NF { next } { print }' | head -c 3000 \\
+  | curl -fsS --max-time 20 --config "\$(dirname "\$0")/push.curl" -H "Title: Devnet" --data-binary @- > /dev/null
+EOF
+}
+
+somebody_is_told() { [[ -n "$TELL_CMD" || -n "$NTFY_TOPIC_FILE" || -s "$(tell_file)" ]]; }
 
 # NET: the arguments of the watch over the network in that directory, in `watch_args`. The provers are in no manifest.
 watch_command() {
@@ -1192,7 +1231,7 @@ say_who_is_told() {
   if somebody_is_told; then
     note "told when the network stops: whoever the command in $(tell_file) reaches"
   else
-    note "NOBODY IS TOLD when this network stops: set SSQ_TELL_CMD in the env file and run 'up' or 'swap' with it"
+    note "NOBODY IS TOLD when this network stops: set SSQ_NTFY_TOPIC_FILE or SSQ_TELL_CMD in the env file and run 'up' or 'swap' with it"
   fi
 }
 
@@ -1994,6 +2033,18 @@ install_release() {
   fi
 }
 
+sol() { python3 -I -c 'import sys; print(f"{int(sys.argv[1]) / 1e9:.5f}")' "$1"; }
+
+# KEY_FILE|ADDRESS: its lamports on the network's Solana.
+lamports_of() (
+  tmp="$(mktemp -d "$DEPLOY_DIR/.look.XXXXXXXX")"
+  trap 'rm -rf -- "$tmp"' EXIT
+  cfg="$(write_solana_cli_cfg "$tmp")"
+  at="$1"
+  if [[ -f "$at" ]]; then at="$("$SOLANA_CMD" address -k "$at")"; fi
+  "$SOLANA_CMD" -C "$cfg" balance --lamports "$at" | awk '{print $1}'
+)
+
 alone_here() {
   mkdir -p "$DEPLOY_DIR"
   exec 9> "$DEPLOY_DIR/.stage-$REV.lock"
@@ -2028,6 +2079,11 @@ cmd_deploy() {
     mv -T -- "$NET_DIR" "$NET_DIR.unfinished.$(date -u +%Y%m%dT%H%M%SZ)"
   fi
   if [[ "$EXECUTE" == 1 && -e "$NET_DIR" ]]; then note "== network: $NET_DIR is there"; else step network cmd_network; fi
+  if [[ "$EXECUTE" == 1 && ! -e "$DONE/funder-had" ]]; then
+    mkdir -p "$DONE"
+    lamports_of "$FUNDER_KEY" > "$DONE/funder-had.new"
+    mv -- "$DONE/funder-had.new" "$DONE/funder-had"
+  fi
   if was_done bootstrap; then
     note "== program, bootstrap: done before"
   else
@@ -2035,6 +2091,10 @@ cmd_deploy() {
     EXTRA_ARGS=(${for_bootstrap[@]+"${for_bootstrap[@]}"})
     step bootstrap cmd_bootstrap
     EXTRA_ARGS=()
+    if [[ "$EXECUTE" == 1 ]]; then
+      echo $(($(cat "$DONE/funder-had") - $(lamports_of "$FUNDER_KEY"))) > "$DONE/funder-paid"
+      note "the network took $(sol "$(cat "$DONE/funder-paid")") SOL of the funder's"
+    fi
   fi
   step up cmd_up
   if [[ "$PLAYGROUND" == 1 ]]; then step playground cmd_playground; fi
@@ -2110,21 +2170,99 @@ release_link_names() {
   return 1
 }
 
-# What the keys have is said in any case. It is sent where somebody named an address, and then `sweep` itself refuses while the vault owes anybody or a node answers.
+# What there is, is said in any case. It is sent where somebody named an address, and then `sweep` itself refuses while the vault owes anybody or a node answers.
 sweep_keys() {
-  local to="${SWEEP_TO:-}" args
+  local to="${SWEEP_TO:-}" args had
   if [[ -z "$to" ]]; then
     if [[ "$EXECUTE" == 0 ]]; then note "would say what the keys of $NET_DIR have; --sweep-to ADDRESS sends it there"; return; fi
     to="$("$SOLANA_CMD" address -k "$FUNDER_KEY")"
   fi
   args=("$BIN" sweep --dir "$NET_DIR" --to "$to")
   if [[ -n "$SWEEP_TO" ]]; then args+=(--execute); fi
-  if [[ -n "$SWEEP_TO" ]] && on_own_validator; then args+=(--although-the-vault-owes); fi
-  if [[ "$EXECUTE" == 0 ]]; then printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${args[@]}")"; return; fi
-  if "${args[@]}"; then return; fi
-  [[ -z "$SWEEP_TO" ]] || die "the keys' SOL was not all sent: nothing was erased"
-  note "what the keys have could not be read"
+  if [[ -n "$SWEEP_TO" && "$GIVE_UP_VAULT" == 1 ]]; then args+=(--although-the-vault-owes); fi
+  if [[ "$EXECUTE" == 0 ]]; then
+    printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${args[@]}")"
+    if [[ -n "$SWEEP_TO" ]]; then note "would close the network's own programs then, and say what of the SOL that it took is back with $SWEEP_TO"; fi
+    return
+  fi
+  if [[ -z "$SWEEP_TO" ]]; then
+    "${args[@]}" || note "what the keys have could not be read"
+    return
+  fi
+  if [[ ! -e "$DONE/swept-from" ]]; then
+    mkdir -p "$DONE"
+    lamports_of "$SWEEP_TO" > "$DONE/swept-from.new"
+    mv -- "$DONE/swept-from.new" "$DONE/swept-from"
+  fi
+  "${args[@]}" || die "not all of it was sent: no program was closed and nothing erased. Where the vault owes the pool's own SOL alone, --give-up-vault goes on"
+  close_programs
+  had="$(($(lamports_of "$SWEEP_TO") - $(cat "$DONE/swept-from")))"
+  if [[ -e "$DONE/funder-paid" ]]; then
+    note "back with $SWEEP_TO: $(sol "$had") SOL, of $(sol "$(cat "$DONE/funder-paid")") that the network took. $(sol "$(($(cat "$DONE/funder-paid") - had))") are not: fees, what is in the vault, and the rent of accounts that nobody can close"
+  else
+    note "back with $SWEEP_TO: $(sol "$had") SOL"
+  fi
 }
+
+# The programs that `program` deployed for this network, whose rent goes to whoever may replace them. One that another network goes by too is left: a vault that is not this one's stands under it, or
+# something that somebody else sealed. A closed program is gone for good, and its address with it.
+close_programs() (
+  tmp="$(mktemp -d "$NET_DIR/.close.XXXXXXXX")"
+  trap 'rm -rf -- "$tmp"' EXIT
+  cfg="$(write_solana_cli_cfg "$tmp")"
+  python3 -I - "$NET_DIR" "$cfg" > "$tmp/programs" <<'PY'
+import base64, json, pathlib, re, sys, tomllib, urllib.request
+net = pathlib.Path(sys.argv[1])
+url = json.loads(re.search(r"^json_rpc_url: (.*)$", pathlib.Path(sys.argv[2]).read_text(), re.M).group(1))
+m = tomllib.loads((net / "network.toml").read_text())
+ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+def b58(raw):
+    n, out = int.from_bytes(raw, "big"), ""
+    while n:
+        n, r = divmod(n, 58)
+        out = ALPHABET[r] + out
+    return "1" * (len(raw) - len(raw.lstrip(b"\0"))) + out
+def rpc(method, params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, body, {"content-type": "application/json"}), timeout=60) as r:
+            return json.load(r)["result"]
+    except Exception as e:
+        sys.exit(f"Solana's RPC did not answer {method}: {type(e).__name__}")
+ids = {"program": bytes.fromhex(m["program_id_hex"]), "trampoline": bytes.fromhex(m["trampoline_program_id_hex"])}
+if m.get("genesis_pool"):
+    ids["verifier"] = bytes.fromhex(m["genesis_pool"]["exit_verifier_hex"])
+c = m.get("custody") or {}
+for name, field in (("stake", "stake"), ("decider", "decider"), ("escape", "escape_verifier")):
+    if c.get(field):
+        ids[name] = bytes(c[field])
+ours = b58(bytes.fromhex(m["vault_address_hex"]))
+for name, key in ids.items():
+    at = b58(key)
+    if not (net / "keys" / (name + ".key")).exists():
+        print("left", at, name, "another network's: its key is not here")
+        continue
+    under = rpc("getProgramAccounts", [at, {"encoding": "base64", "dataSlice": {"offset": 0, "length": 8}}])
+    heads = [(a["pubkey"], base64.b64decode(a["account"]["data"][0])) for a in under]
+    others = sum(1 for k, h in heads if k != ours and h in (b"SSQVAULT", b"WPRGVK01"))
+    print("left" if others else "close", at, name, f"{others} accounts of others stand under it" if others else "")
+PY
+  while read -r what at name why; do
+    if [[ "$what" == left ]]; then note "the program $name at $at stays: $why"; continue; fi
+    if ! program_show "$cfg" "$at" > /dev/null; then note "the program $name at $at is not there"; continue; fi
+    "$SOLANA_CMD" -C "$cfg" -k "$FUNDER_KEY" program close "$at" --authority "$FUNDER_KEY" --recipient "$SWEEP_TO" --bypass-warning 2>&1 | sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g' \
+      || die "the program $name at $at was not closed"
+  done < "$tmp/programs"
+  # An upload that broke off has a program's whole rent in its buffer.
+  for buffer in "$NET_DIR"/buffers/*.json; do
+    [[ -e "$buffer" ]] || continue
+    at="$("$SOLANA_CMD" address -k "$buffer")"
+    if "$SOLANA_CMD" -C "$cfg" account "$at" > /dev/null 2>&1; then
+      "$SOLANA_CMD" -C "$cfg" -k "$FUNDER_KEY" program close "$at" --authority "$FUNDER_KEY" --recipient "$SWEEP_TO" 2>&1 | sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g' || die "the buffer $at was not closed"
+    fi
+    rm -f -- "$buffer"
+  done
+)
 
 cmd_status() {
   say_who_is_told

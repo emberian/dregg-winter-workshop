@@ -594,7 +594,7 @@ fn the_staging_script_runs_commands_of_this_program() {
     let mut seen = std::collections::BTreeSet::new();
     let to = Pubkey::new_from_array([7; 32]).to_string();
     let deploy = vec!["--vault", "checks", "--playground", "deploy"];
-    for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["maker"], vec!["journey"], vec!["sync-manifest"], deploy.clone(), vec!["--sweep-to", &to, "--erase", "teardown"]] {
+    for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["maker"], vec!["journey"], vec!["sync-manifest"], deploy.clone(), vec!["--sweep-to", &to, "--give-up-vault", "--erase", "teardown"]] {
         let args = [&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", BIN, "--deploy-dir", at.to_str().unwrap()][..], &sub[..]].concat();
         // What earlier networks left there is named by its address on Solana.
         let there = Pubkey::new_from_array([9; 32]).to_string();
@@ -649,6 +649,12 @@ fn the_staging_script_says_whether_anybody_is_told() {
         assert!(!said.contains("NOBODY IS TOLD") && !said.contains("s3cret"), "{sub}: {said}");
     }
     assert!(!run("status").contains("NOBODY IS TOLD"));
+    // By push, the file for a phone leaves out what the watch says in detail, and no line that is printed has the topic.
+    let topic = at.join("topic");
+    std::fs::write(&topic, "0123456789abcdef0123").unwrap();
+    std::fs::write(&env, format!("SSQ_NTFY_TOPIC_FILE={}\n", topic.display())).unwrap();
+    let said = run("up");
+    assert!(said.contains("/tell.sh --told ") && said.contains("In detail:/ ||") && !said.contains("NOBODY IS TOLD") && !said.contains("0123456789abcdef"), "{said}");
 }
 
 /// The staging script deploys the four programs of a proof network at the addresses that `keygen` gave them, with the keys that `keygen` wrote: it reads the manifest
