@@ -150,7 +150,8 @@ function State(p: { chain: Chain; of: Thing }) {
 
 /** Readings from the node, separate from the verified balance. Rebuild only these rows on refresh. */
 export function What(p: { chain: Chain; of: Thing }) {
-  return <details class="chapter state-detail" open>
+  // Before a private swap come its form and not a page of counters. The line that stays has the three that matter.
+  return <details class="chapter state-detail" open={p.of.kind !== "notes"}>
     <summary><span>{standing(p.of)}</span> <span>Account state</span></summary>
     <p class="note">{KINDS[p.of.kind].is} The node reports these readings.</p>
     <Show when={p.of} keyed>{t => <State chain={p.chain} of={t} />}</Show>

@@ -215,7 +215,12 @@ export function Activity(p: { session: Session }) {
 /** A trade with the pool: by a shielded note at its price now, or by one that waits for a price. */
 function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "limit" }) {
   const [sell, setSell] = createSignal(false), [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("1"), [limit, setLimit] = createSignal(""), [setting, setSetting] = createSignal(false), [else_, setElse] = createSignal(false);
-  const [keeper, setKeeper] = createSignal(false);
+  const [keeper, setKeeper] = createSignal(false), [typed, setTyped] = createSignal(false);
+  /** Where Solana follows every leg of the notes, no order goes without its terms told to the producers. */
+  const mustTell = () => (p.chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs === true && !keeper();
+  // The example amount is one that this wallet can give.
+  createEffect(() => { const h = p.hand.held(!sell()), n = units(amount(), sell() ? 6 : 9); if (!typed() && !sell() && h && n && n > h) setAmount(decimal(h, 9).replaceAll(",", "")); });
+  const write = (v: string) => { setTyped(true); setAmount(v); };
   const to = addressed(p.session, "payment"), gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
   const give = createMemo(() => { const n = units(amount(), sell() ? 6 : 9); return n || undefined; }), below = createMemo(() => { const n = units(slack(), 2); return n !== undefined && n < 10_000n ? n : undefined; });
   const buyLotFee = () => BigInt(p.chain.state()?.flowBuyLotFee ?? "0");
@@ -259,13 +264,14 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   const short = () => { const n = give(), h = has(); return n !== undefined && h !== undefined && n > h; };
   /** For one SOL, by this very amount. */
   const rate = () => { const n = give(), got = pays(); if (!n || !got) return; const [sol_, usd] = sell() ? [Number(got) / 1e9, Number(n) / 1e6] : [Number(n) / 1e9, Number(got) / 1e6]; return usd / sol_; };
-  const turn = () => { const got = pays(); setSell(!sell()); setLimit(""); if (got) setAmount(decimal(got, sell() ? 6 : 9).replaceAll(",", "")); };
+  const turn = () => { const got = pays(); setTyped(true); setSell(!sell()); setLimit(""); if (got) setAmount(decimal(got, sell() ? 6 : 9).replaceAll(",", "")); };
   return <><div class="form" onInput={go.clear}>
-    <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={setAmount} places={sell() ? 6 : 9} most={has()} has={has() === undefined ? undefined : dial(has()!, sell() ? 6 : 9) + " " + gives()} />
+    <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={write} places={sell() ? 6 : 9} most={has()} has={has() === undefined ? undefined : dial(has()!, sell() ? 6 : 9) + " " + gives()} />
       <Turn turn={turn} />
-      <Show when={p.is === "limit"} fallback={<Sum name="Estimated return" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} />}>
+      <Show when={p.is === "limit"} fallback={<Sum name="At the pool’s price" label="Estimated return" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} />}>
         <Sum name="You want at least" of={gets()} value={limit()} set={setLimit} has={pays() === undefined ? undefined : `Current estimate ${out(pays()!)}`} /></Show></div>
-    <Show when={buyLot()}>{cost => <p class="fine">One lot at the current price costs {sol(cost())}, including fees.</p>}</Show>
+    <p class="fine">You trade with the other orders in your batch. The pool takes only what rounding leaves. All get one price, never a worse one than your minimum comes to. If too few want the other side, only part of your order fills, or none, and the rest of what you give comes back.</p>
+    <Show when={buyLot()}>{cost => <p class="fine">One lot at the pool’s price costs {sol(cost())}, including fees.</p>}</Show>
     <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
     <WayOut session={p.session} into="trade" />
     <Show when={orderError()}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
@@ -277,7 +283,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
     <Show when={setting() && p.is !== "limit"}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric /></div></Show>
     <Show when={else_()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setElse(true)}>Send proceeds to another wallet</button></p>}>
       <To session={p.session} of={to} name="Pay the result to" placeholder="@name, or their shielded address" /></Show>
-    <Do session={p.session} hand={p.hand}><Go of={go} name={short() ? `Not enough ${gives()}` : p.is === "limit" ? "Leave the offer" : "Swap"} busy="Proving on this device…" disabled={short() || !!orderError()} /></Do>
+    <Do session={p.session} hand={p.hand}><Go of={go} name={short() ? `Not enough ${gives()}` : mustTell() ? "Allow the keeper to go on" : p.is === "limit" ? "Leave the offer" : "Swap"} busy="Approve it in the wallet. This device then proves it…" disabled={short() || mustTell() || !!orderError()} /></Do>
   </div></>;
 }
 
@@ -392,7 +398,7 @@ function Send(p: { session: Session; hand: Hand }) {
     const target = await to.solanaAddress();
     const detail = await p.session.act(x => x.exit(target, n));
     setAmount("");
-    return detail || "Sent. Solana pays it out once the batch has settled.";
+    return detail || "Sent. Once the batch has settled it can be paid out on Solana. Follow it under Move SOL.";
   });
   return <><div class="form" onInput={go.clear}>
     <Sum name="You send" label="Amount" of="SOL" value={amount()} set={setAmount} most={sendable()} has={p.hand.held(true) === undefined ? undefined : dial(p.hand.held(true)!, 9) + " SOL"} />

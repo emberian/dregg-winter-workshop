@@ -10,11 +10,11 @@ export function FlowSettlement(p: { chain: Chain; keeper: boolean; set: (on: boo
     <label><input type="checkbox" checked={p.keeper} onChange={e => p.set(e.currentTarget.checked)} /> Let a keeper collect for me</label>
     <Show when={p.keeper} fallback={
       <p class="fine">{required()
-        ? "This vault requires a keeper. To keep your terms private, choose a network that supports wallet collection."
+        ? "This network takes a private order only with this allowed. Its node and producers then read your side, size and limit. They are not published."
         : "Your wallet keeps the order terms. You can go offline. Reopen this wallet here after clearing to prove and receive both notes. Keep its local history until then."}</p>
     }>
       <p class="fine">{required()
-        ? "This vault settles in the clearing batch. The node and producers receiving the opening read your side, size and limit."
+        ? "The network’s node and producers read your side, size and limit, and pay you in the batch that clears. They are not published."
         : "The receiving node reads your side, size and limit. It can collect for you while you stay offline."}</p>
     </Show>
     <p class="fine">The batch sum is public. In a two-order batch, the other trader can work out your order. <a href="#/docs/user-manual">Who can see what</a></p>

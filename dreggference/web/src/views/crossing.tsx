@@ -3,7 +3,8 @@
 import { Match, Show, Switch, createSignal } from "solid-js";
 import type { Crossing as Where } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
-import { base58, count, money, size, sol, units } from "../format";
+import { base58, count, decimal, money, size, sol, units } from "../format";
+import { PAYMENT_FEE, mostOut } from "../lib/own_account";
 import type { Session } from "../session";
 import { Copy, Facts, Field, Go, Panel, Rows, bad, doing, good, type Fact } from "../ui";
 import { Activity } from "./cash";
@@ -21,7 +22,11 @@ export function Crossing(p: { chain: Chain; session: Session }) {
     const s = solana(), r = rent() ?? (p.chain.network() ? await rentAt(p.chain.network()!) : undefined);
     const n = s && r ? toPayIn(lamports(), BigInt(s.balance), r, onDevnet(p.chain)) : lamports();
     return session.act(x => x.deposit(n));
-  }), withdraw = doing(async () => session.act(x => x.withdraw(lamports())));
+  }), withdraw = doing(async () => {
+    const n = lamports(), a = account();
+    if (a && n > mostOut(BigInt(a.lamports))) throw new Error(`You can withdraw up to ${sol(mostOut(BigInt(a.lamports)))}. The fee is ${sol(PAYMENT_FEE)}.`);
+    return session.act(x => x.withdraw(n));
+  });
   const wallet = doing(() => session.start("new"));
   const open = doing(async () => session.act(x => x.open()));
   const account = () => good(session.view()?.account), none = () => session.view()?.account === null, solana = () => good(session.view()?.solana);
@@ -46,6 +51,7 @@ export function Crossing(p: { chain: Chain; session: Session }) {
             </Show>
           </Show>
           <Go of={withdraw} name="Withdraw to Solana" busy="Withdrawing…" quiet disabled={!account()} />
+          <Show when={mostOut(BigInt(account()?.lamports ?? 0)) || undefined}>{n => <p class="fine"><button type="button" class="text" onClick={() => { setAmount(decimal(n(), 9).replaceAll(",", "")); withdraw.clear(); deposit.clear(); }}>Withdraw it all</button>, {sol(n())} after the fee.</p>}</Show>
           <WayOut session={session} into="account" />
         </div>
         <Panel title="On Solana²">

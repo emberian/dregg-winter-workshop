@@ -607,7 +607,7 @@ function Withdraw(p: { chain: Chain; session: Session; gate: Gate }) {
 }
 
 /** Until the account's address may be given out. */
-const NotYet = (p: { session: Session }) => <>Solana is still settling the batch that has your new account, {about(p.session.addressReady().seconds)} left. Ask for SOL after that.</>;
+const NotYet = (p: { session: Session }) => <>Solana has not settled a batch with this account in it yet, {about(p.session.addressReady().seconds)} left. Ask for SOL after that.</>;
 
 function Request(p: { chain: Chain; session: Session; gate: Gate }) {
   const [amount, setAmount] = createSignal(""), [key] = createResource(() => p.session.me()?.address, () => p.session.accountKey());

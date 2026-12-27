@@ -62,11 +62,11 @@ What the machines in the middle can do to you depends on [how the vault settles]
 
 ## A. Open an account and bring SOL in
 
-**1. Make a wallet.** On the site press **Open an account here**, or open a wallet with a passkey or with your Solana wallet. The browser extension, the Cipherclerk, is built from this repository; no store has it.
+**1. Make a wallet.** On the site choose **You** and press **Open an account here**, or open a wallet with a passkey or with your Solana wallet. The browser extension, the Cipherclerk, is built from this repository; no store has it.
 
 | Your wallet is of | If you lose the device | If the network ends |
 |---|---|---|
-| A recovery code of 72 digits | The code opens it anywhere | Keep the code and settled proof data |
+| A recovery code of 72 letters and digits | The code opens it anywhere | Keep the code and settled proof data |
 | A passkey | It is there if your passkey manager has it elsewhere. There is no code | **No command takes your account or its private notes out yet** |
 | A passkey that can only sign | You need the recovery code, which you see when you make the wallet. This browser stores the wallet, and the passkey does not encrypt it | Keep the recovery code and settled proof data |
 | Your Solana wallet | The same Solana wallet makes it again | Keep the recovery code and settled proof data |
@@ -77,7 +77,7 @@ A wallet that you open on a second device changes the account's key before it si
 
 **2. Know what signs.** On Devnet your account is under hash-based one-time keys. Each signs one message, and the wallet changes them for you. A quantum computer that breaks Ed25519 does not break them. Your Solana address is an ordinary Ed25519 key all the same.
 
-**3. Add SOL.** Under **Add SOL** your Solana wallet signs one deposit. From a shell:
+**3. Add SOL.** A new account asks the faucet for test SOL by itself. To bring SOL from Solana, open **You**, then **Payments** and **Add SOL**, where your Solana wallet signs one deposit. **Move SOL** moves what lies at the wallet’s own Solana address. From a shell:
 
 ```sh
 solana-squared deposit --manifest network.toml --payer-key solana.json --to <your account> --lamports 5000000
@@ -96,7 +96,7 @@ A note (`DRGPOOL5`) is an amount with an owner, of which the ledger keeps only a
 1. **Pay in.** The wallet's public account pays lamports into a note of yours. Everybody sees that payment and its amount. The fee is 5,000 lamports.
 2. **Wait.** You hide among the notes that are there. A note that is paid in and spent a minute later, for the same amount, hides nothing. Few users hide little.
 3. **Be paid.** Under **Receive**, make an address for each payer. One secret makes any number of addresses of 1,584 bytes, and no payer can tell from two of them that they are one person's. That rests on Module-LWE, by an argument on paper.
-4. **Take out.** Under **Send**, name a Solana address and an amount. Solana shows both. Let the network or whoever is paid claim it: if your own wallet claims, everybody sees that the note was yours.
+4. **Take out.** Under **You**, **Notes**, **Send to Solana**, name a Solana address and an amount. Solana shows both. Only SOL leaves this way. Swap a private token to SOL first, and allow for a swap that fills only in part. Let the network or whoever is paid claim it: if your own wallet claims, everybody sees that the note was yours.
 
 **Look for your notes without saying which.** The wallet reads all payments and all nullifiers and finds its own. A client that has kept up asks `GET /pool/buckets?from=0&to=1` for whole epochs of nullifiers, and checks the answer against the account's proof. The node learns when you last asked, and nothing of your notes.
 
@@ -119,7 +119,7 @@ The first relay sees your IP address. The node sees what you ask. Even a small l
 | Place | Good for | What others see |
 |---|---|---|
 | Private order (`POST /swap`) | Size that must not move the market before it is filled | The batch's sum |
-| Public pool | A small trade at once | The order |
+| Public pool | A small trade at once, on a network whose committee settles. One that settles by a proof takes no public order here: use the concentrated pool | The order |
 | Concentrated pool | A trade that is filled whole at your limit or not at all; earning fees with a range | The order, the range |
 | Order book | A resting offer at your price | The offer |
 | Hall | A bundle of goods, all or nothing, at one price a good | The order |
@@ -129,7 +129,7 @@ On a network that settles by a proof you can take from the concentrated pool and
 
 ### What a private order is
 
-Give the amount you want to trade and the least you will accept. The wallet uses the market’s 128 prices to set a limit and a whole number of lots. It calculates the quote on this device.
+Give the amount you want to trade and the least you will accept. The wallet uses the market’s 128 prices to set a limit and a whole number of lots. The quote is the public pool’s price, worked out on this device. Your order trades with the other orders in its batch, at one price for all that is never worse than your limit. The pool takes only what rounding leaves. When few orders want the other side, part or all of what you gave comes back.
 
 **Where `of.exit.legs` in `GET /state` is true, as on the Devnet network of several producers, a keeper is required**: check the box below, and every producer reads your side, size and limit. The batch that clears the order pays it, and there is nothing to collect. A vault beside a verifier refuses private swaps. The steps below are for a network where the wallet collects.
 
@@ -154,7 +154,7 @@ On a [network you started](localnet.md#start-it), run `solana-squared journey --
 ### For a large order
 
 - **Count the crowd, not the encryption.** Committee members require at least three non-public orders (`K = 3`, not counting any standing maker whose terms are public) before opening a sum, unless every non-public order in the batch explicitly signed `trade_now`. That hides your order **against the other traders in a batch**, not **against everybody**: somebody who puts in two orders of their own learns the third for the price of two fees, until covers come from the committee's own shared noise (which hides from the operator too). When a quiet batch waits, the wallet tells you how many orders are in the window and asks whether to wait on, trade now though the others in the batch may work out your order, or take it back.
-- **The pool's part is public.** What the orders do not match among themselves goes to the pool, and everybody sees that amount and its price. If you are most of the batch, that is your size. Split over batches, and look at how much others bring.
+- **The pool takes only what rounding leaves**, less than a lot, and everybody sees that amount and its price. The larger side of a batch is filled in part and the rest comes back, so a large order can need several batches. Look at how much others bring.
 - **Set a limit that you mean.** Everybody pays the one price, so a better limit costs nothing if others set it, and is the price if you are the last one needed.
 - **Your deposit and your exit are public.** A trade between them that nobody saw is still guessed if the two amounts match. Use other amounts and other times.
 - **One order has one limit.** The ciphertext has room for a curve of many steps, and the capability that settles an order has not: it holds one side, one size, one limit. For several prices send several orders, each from its own note.
@@ -227,7 +227,7 @@ solana-squared prove --sequencer https://<host>/node --key-file prover.key
 
 ### While batches settle
 
-1. Under **Withdraw**, or **Send** for private notes, name a Solana address and an amount.
+1. Under **You**, **Payments**, **Withdraw**, or **Notes**, **Send to Solana** for private notes, name a Solana address and an amount. The fee of 5,000 lamports comes on top.
 2. The batch is made, and Solana settles it.
 3. Keep the exit leaf and Merkle path from the settled batch. Anyone may submit `CLAIM_EXIT` for the recorded recipient. Check the claim bit before retrying. A service can submit it for you only if it has the path. A new account may also need rent. The [vault and trampoline](operating.md#what-the-four-programs-do) handle token payments and call exits.
 

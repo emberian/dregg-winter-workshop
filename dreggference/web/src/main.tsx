@@ -290,7 +290,7 @@ function FirstVisit(p: Context) {
     { name: "Deposit from Solana", href: "#/you/crossing", done: did("Added from Solana"), says: "SOL at your Solana address moves into the vault." },
     ...(directoryWrite(chain, "directory") ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name"), says: "Others can pay you by it. Your order for it is sealed until its batch is fixed." }] : []),
     { name: "Make a private note", href: "#/you/notes", done: did("Paid into the private balance"), says: "The deposit is public. What you do with the note is not." },
-    { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Collect a private swap"), says: "Everybody in a batch gets one price. Only the sum of the orders is opened." },
+    { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Collect a private swap"), says: (chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs === true ? "Everybody in a batch gets one price. The sum of the orders is public, and the producers read yours." : "Everybody in a batch gets one price. Only the sum of the orders is opened." },
     { name: "Withdraw to Solana", href: "#/you/pay", done: did("Sent to Solana", "Shielded exit"), says: "Solana pays once it has checked the proof of the batch." },
   ]);
   const next = () => steps().findIndex(x => !x.done);
@@ -310,12 +310,13 @@ function Overview(p: Context) {
         <Show when={chain.status()?.l1_slot != null}>Solana slot {count(chain.status()!.l1_slot)}</Show>
       </a>
     </div>
+    <p class="lead">Solana² is a network of its own that settles on Solana. You bring SOL in, pay, trade and hold it there in public or in private, and take it back out.{chain.status()?.settled_by === "proof" ? " Solana checks a proof of every batch before it pays anything out." : ""} The SOL here is test SOL, without value. <a href="#/docs/about">How it works</a></p>
     <div class="deck-tools">
       <div class="lookup"><Search chain={chain} at="/" /></div>
       <nav class="start-here" aria-label="Quick actions">
-        <a class="button primary" href="#/you">{session.me() ? "Your holdings" : session.passkeys() === "no" ? "Open wallet" : "Open passkey wallet"}</a>
+        <a class="button primary" href="#/you">{session.me() ? "Your holdings" : "Open a wallet"}</a>
         <Show when={import.meta.env.VITE_BRIDGE_ROUTES}><a class="button" href="#/markets/interchain/bridge">Private bridge</a></Show>
-        <a class="button" href="#/markets/notes">Trade dark markets</a>
+        <a class="button" href="#/markets/notes">Trade privately</a>
       </nav>
     </div>
     <FirstVisit chain={chain} session={session} />

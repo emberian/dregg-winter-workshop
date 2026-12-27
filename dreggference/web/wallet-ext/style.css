@@ -43,6 +43,9 @@ summary { cursor: pointer; font-weight: 600; }
 h3 { margin: 12px 0 0; font-size: 13px; }
 .act { margin: 8px 0; padding: 4px 12px 10px; background: #1d2c27; border-radius: 6px; }
 .act .row { margin-top: 10px; }
+/* A long request scrolls under the two answers, so nobody has to find them. */
+.row.answer { position: sticky; bottom: 0; margin: 16px -18px 0; padding: 12px 18px; border-top: 1px solid #30423a; background: #17231f; }
+main:has(> .answer) { padding-bottom: 0; }
 .facts, .crossing { margin: 8px 0; display: grid; grid-template-columns: 8.5em 1fr; gap: 1px; background: #30423a; }
 :is(.facts, .crossing) > * { margin: 0; padding: 6px 9px; background: #17231f; overflow-wrap: anywhere; }
 :is(.facts, .crossing) dt { color: #b9c4bd; font-size: 12px; }

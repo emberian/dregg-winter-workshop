@@ -572,9 +572,9 @@ h2.part { margin: 28px 0 8px; font-size: 19px; }
 .items li:has(> span:only-child) { grid-template-columns: 1fr; color: var(--soft); }
 .items li[data-is=upgrade] b { color: var(--wait); }
 .data { max-height: 220px; overflow-y: auto; margin-top: 10px; font-size: 14px; }
-.bridge { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, .6fr) minmax(0, 1fr); gap: 16px; }
+.bridge { margin-bottom: 16px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, .6fr) minmax(0, 1fr); gap: 16px; }
 .moves { display: grid; align-content: center; gap: 8px; }
-.moves button { width: 100%; }
+.moves button:not(.text) { width: 100%; }
 .exits > li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 0; }
 .quiet { color: var(--soft); }
 .where { margin: 12px 0 6px; font-weight: 600; }

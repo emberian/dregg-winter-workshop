@@ -840,7 +840,7 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
   const set = (m: Mode) => { setMode(m); setFiles(false); edit(""); };
   return <div class="columns found">
     <Panel title={p.routes ? "Routed services" : "Look somebody up"}>
-      <Show when={p.routes} fallback={<p class="fine">The node sees when you look. Use a pinned snapshot for verified three-table retrieval. Ordinary lookup may read a small directory locally.</p>}>
+      <Show when={p.routes} fallback={<p class="fine">The node sees when you look. To check the answer yourself, use a snapshot of the directory.</p>}>
         <Tabs name="Route type" of={[["slot", "Public service"], ["secret", "Private rendezvous"]]} value={mode()} set={set} />
       </Show>
       <form class="form" onSubmit={e => { e.preventDefault(); if (!files()) void go.start(); }}>

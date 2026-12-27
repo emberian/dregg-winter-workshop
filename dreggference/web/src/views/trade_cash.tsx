@@ -62,6 +62,7 @@ function Actions(p: ObjectActions) {
   </p>;
   if (kind === "pool") return <p class="empty" role="status">
     This pool takes no public orders. <Show when={privateOrders(chain) && chain.state()?.of}>{of => <a href={"#/markets/notes/" + base58(of().account)}>Open private swaps</a>}</Show>
+    <Show when={chain.runs().markets}> To trade in public, go to the <a href="#/markets/clmm">concentrated pool</a>.</Show>
   </p>;
   if (kind === "notes" || kind === "balance") {
     const current = () => {

@@ -8,6 +8,7 @@ import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
 import { type CredentialProver, type Keeper, extension, prepareEmbedded } from "../wallet-ext/src/embedded";
 import { type Crossing, type Entry, Ledger, type LinkCheck, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
+import { addressGate } from "./lib/own_account";
 import { NamingClient } from "./lib/naming_client";
 import type { Person } from "./lib/naming_book";
 import { forgetContacts } from "./lib/naming_storage";
@@ -145,7 +146,7 @@ export function createSession(chain: Chain) {
     return cap;
   }
   let wallet: SolanaSquaredWallet | undefined, ledger: Ledger | undefined, touched = Date.now(), reading: Promise<void> | undefined, seen = "";
-  /** The first batch in which this page saw the account. */
+  /** The batch at which this page load first read the account. */
   const [since, setSince] = createSignal<number>();
   for (const e of ["pointerdown", "keydown"]) addEventListener(e, () => { touched = Date.now(); }, { passive: true });
 
@@ -480,7 +481,7 @@ export function createSession(chain: Chain) {
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
     overdue: (id: string) => { view(); return Date.now() - (payable.get(id) ?? Infinity) > 10_000; },
     /** Whether the account's address may be given out, and about how many seconds are left if not. */
-    addressReady: (): { done: boolean; seconds: number } => !ADDRESS_AFTER_SETTLEMENT ? { done: true, seconds: 0 } : since() === undefined ? { done: false, seconds: 0 } : chain.settles(since()!),
+    addressReady: (): { done: boolean; seconds: number } => !ADDRESS_AFTER_SETTLEMENT ? { done: true, seconds: 0 } : addressGate(localStorage, chain.network(), me()?.address, since(), chain.settles),
     /** The address of the wallet's account here, in hex. */
     accountKey: () => mine().here(),
     /** Whether this browser has the only key of the wallet, and its holder has not said that they have its recovery code. */

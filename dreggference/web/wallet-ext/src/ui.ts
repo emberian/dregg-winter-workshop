@@ -58,7 +58,7 @@ function intent(root: HTMLElement, d: { origin: string; review: Review; network:
   }
   root.replaceChildren(el("h1", "", review.title), site(d.origin), el("p", "quiet", d.network === null ? "No Solana² network is pinned." : "Pinned network: " + d.network),
     effects(review), el("p", "quiet", "Digest of what you approve"), el("code", "digest", review.shown),
-    el("div", "row", button("Decline", "", () => line.decide(null)), button("Approve", "primary", () => {
+    el("div", "row answer", button("Decline", "", () => line.decide(null)), button("Approve", "primary", () => {
       if (d.proves) root.replaceChildren(el("h1", "", "Proving on this device"), site(d.origin), el("p", "", "Your keys and your credentials stay in the wallet. This closes when the proof is made."), document.createElement("progress"));
       return line.decide(review.shown);
     })));
