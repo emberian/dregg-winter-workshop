@@ -17,13 +17,15 @@ use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Owned, Spending};
-use panzk_zkvm::solana_squared::shielded_note::flow_order_binding;
+use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes, flow_order_binding};
+use panzk_zkvm::solana_squared::step::{Keys as StepKeys, home_of, tx_of};
 use serde_json::{Value, json};
 use solana_squared_node::book::PoolEnv;
 use solana_squared_node::cli::{KeygenOptions, generate_cluster_configs};
 use solana_squared_node::config::{NetworkManifest, RoleConfig, write_secret_0600};
 use solana_squared_node::net::{Daemon, spawn_daemon_with_shutdown};
 use solana_squared_node::onion::{OnionClient, OnionRequest, OnionRoute, load_key, public_hex, run_gateway, spawn_relay};
+use solana_squared_node::wire::MempoolAction;
 
 const REQUEST_HEADER: usize = 8 + SETUP_CAPSULE_LEN + 4;
 
@@ -118,6 +120,7 @@ include!("multi_node/swap.rs");
 /// The sequencer checks the admission proof before it looks up the spend's anchor.
 fn shielded_swap(m: &NetworkManifest) -> Value {
     let pool = PoolEnv::of(m).unwrap().unwrap();
+    assert!(pool.shielded.on_l1(), "onion relay test must run on a proof-settled network");
     let key = pool.flow_key.as_ref().unwrap();
     let (side, tick) = (FlowSide::Sell, 50);
     let lot = pool.ladder.collateral(side, tick).unwrap();
@@ -129,6 +132,66 @@ fn shielded_swap(m: &NetworkManifest) -> Value {
     let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
     let (at, _) = tree.insert(note.commitment()).unwrap();
     wallet_swap(m, key, &pool.ladder, &wallet, &(at, owned), &tree, side, lot, tick, [2, 3], 9).0
+}
+
+/// A real L1-proved shielded exit spending a SOL note.
+fn shielded_exit(m: &NetworkManifest) -> Value {
+    let pool = PoolEnv::of(m).unwrap().unwrap();
+    assert!(pool.shielded.on_l1(), "onion relay test must run on a proof-settled network");
+    let scope = amm::scope(&m.step_chain().unwrap().instance(), &pool.notes);
+    let sk = [0x43; 32];
+    let wallet = Wallet::from_seed(&[0x94; 32], &pool5_pk_prf(&sk));
+    let to = wallet.address(&wallet.index(&[1; 8]));
+    let (note, rec) = amm::pay_to(&to, NATIVE, 10_000_000, &[0x54; 32]).unwrap();
+    let owned = rec.open(&wallet, &sk).unwrap();
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    let (at, _) = tree.insert(note.commitment()).unwrap();
+    let home = [0x77; 32];
+    let to_root: [u64; 4] = std::array::from_fn(|i| u64::from_le_bytes(home[i * 8..i * 8 + 8].try_into().unwrap()));
+    let (lamports, fee) = (5_000_000u64, 5_000u64);
+    let back = wallet.address(&wallet.index(&[4; 8]));
+    let (left, change) = amm::pay_to(&back, NATIVE, 10_000_000 - lamports - fee, &[0x55; 32]).unwrap();
+    let made = exit_notes(&owned, lamports + fee, (left.owner_root, left.salt)).unwrap();
+    let spend = Spending::new(scope, exit_binding(&scope, &to_root, lamports, fee), &owned, at, &tree, made, lamports + fee)
+        .unwrap()
+        .prove_for(m.bin_profile(), [0x16; 32], pool.shielded.on_l1())
+        .unwrap();
+    json!({
+        "to": hex::encode(home),
+        "lamports": lamports.to_string(),
+        "fee": fee.to_string(),
+        "spend": hex::encode(spend.to_bytes()),
+        "change": record(&change),
+    })
+}
+
+/// A real one-time-key transfer (`/submit` send) signed under this network's instance.
+fn signed_send() -> Value {
+    const PLAIN: [u64; 4] = [1, 0, 0, 0];
+    let sender = StepKeys::new([0x5e; 32]);
+    let receiver = StepKeys::new([0x5f; 32]);
+    let from = home_of(&sender.vk(), None, &PLAIN, 0);
+    let to = home_of(&receiver.vk(), None, &PLAIN, 0);
+    let salt = [1, 2, 3, 4];
+    let (lamports, fee) = (1_000_000u64, 5_000u64);
+    let tx = tx_of(&salt, &[], [from, to].into_iter());
+    let sig = sender.sign(0, &tx).unwrap();
+    serde_json::to_value(MempoolAction::TransferOrExit {
+        salt,
+        from,
+        from_new_commitment: PLAIN,
+        to: Some(to),
+        to_new_commitment: Some(PLAIN),
+        to_new_vk: None,
+        exit_recipient_hex: None,
+        lamports,
+        asset: NATIVE,
+        token_amount: 0,
+        fee,
+        auth_hex: hex::encode(sig.to_bytes()),
+        signer_pubkey_hex: None,
+    })
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -144,19 +207,28 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
     tokio::task::spawn_blocking(move || {
         let wallet = OnionClient::new(route.clone()).unwrap();
         // The same answers as of the node itself, for what it shows and for orders its state machine judges.
+        let send = signed_send();
         let mut swap = shielded_swap(&net.manifest);
         // Include the full epoch key just as the browser does.
         swap["epochKey"] = json!(net.manifest.genesis_pool.as_ref().unwrap().flow_epoch_key_hex.as_ref().unwrap().to_ascii_lowercase());
-        println!("{} bytes in a proved /swap request body", swap.to_string().len());
+        let exit = shielded_exit(&net.manifest);
+        println!(
+            "proof-settled request bodies: /submit send={} B, /swap={} B, /exit={} B",
+            send.to_string().len(),
+            swap.to_string().len(),
+            exit.to_string().len(),
+        );
         let quote = json!({ "sell": true, "amount": "1000000" });
         let rpc_health = json!({ "method": "health" });
-        let asked: [(&str, Option<&Value>); 7] = [
+        let asked: [(&str, Option<&Value>); 9] = [
             ("/health", None),
             ("/network", None),
             ("/ticket-keys?seq=0&round=none", None),
             ("/quote", Some(&quote)),
             ("/rpc", Some(&rpc_health)),
+            ("/submit", Some(&send)),
             ("/swap", Some(&swap)),
+            ("/exit", Some(&exit)),
             ("/no-such-thing", None),
         ];
         for (target, body) in asked {
@@ -185,16 +257,29 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
         );
         let (status, refused) = http(&direct, "/swap", Some(&swap));
         assert_eq!((status, refused), (400, json!({ "error": "a spend under a root the account does not keep" })));
+        let (exit_status, exit_refused) = http(&direct, "/exit", Some(&exit));
+        assert_eq!((exit_status, exit_refused), (400, json!({ "error": "a spend under a root the account does not keep" })));
         // Peers' messages have a token, and no way in here.
         assert_eq!(through(&wallet, "/peer", Some(&json!({}))).unwrap().0, 404);
 
-        // The egress relay sees one length for all of these, and none of their words.
+        // The egress relay sees one 1 MiB length for lookups, send, swap and exit alike, and none of their words.
         let seen = std::mem::take(&mut *sent.lock().unwrap());
-        assert_eq!(seen.len(), 18);
+        assert_eq!(seen.len(), 22);
+        let (send_wire, swap_wire, exit_wire) = (&seen[10], &seen[12], &seen[14]);
+        assert_eq!(
+            (send_wire.len(), swap_wire.len(), exit_wire.len()),
+            (
+                REQUEST_HEADER + (1 << 20) + WORKER_E2E_OVERHEAD,
+                REQUEST_HEADER + (1 << 20) + WORKER_E2E_OVERHEAD,
+                REQUEST_HEADER + (1 << 20) + WORKER_E2E_OVERHEAD,
+            ),
+            "send, swap and exit must have the same length on the wire in the 1 MiB bucket"
+        );
         let proof = swap["flowAdmit"].as_str().unwrap().as_bytes();
+        let exit_proof = exit["spend"].as_str().unwrap().as_bytes();
         for wire in &seen {
-            assert_eq!(wire.len(), REQUEST_HEADER + (512 << 10) + WORKER_E2E_OVERHEAD);
-            for word in [&b"swap"[..], b"quote", b"health", b"getBalance", b"flowAdmit", &proof[..16]] {
+            assert_eq!(wire.len(), REQUEST_HEADER + (1 << 20) + WORKER_E2E_OVERHEAD);
+            for word in [&b"swap"[..], b"exit", b"transfer_or_exit", b"quote", b"health", b"getBalance", b"flowAdmit", &proof[..16], &exit_proof[..16]] {
                 assert!(!wire.windows(word.len()).any(|w| w == word));
             }
         }

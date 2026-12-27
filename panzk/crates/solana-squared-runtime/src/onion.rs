@@ -67,10 +67,10 @@ const MAGIC: &[u8; 8] = b"SSQONIO1";
 /// Which side a sealed text is of, in the place of [`seal_worker_payload`]'s tick.
 const ASKED: u64 = 0;
 const ANSWERED: u64 = 1;
-/// A lookup and a complete proved order (including the spend and ciphertext)
-/// use the same first bucket. Both relay routes use this request codec.
-const LEAST_REQUEST: usize = 512 << 10;
-const STANDARD_REQUEST: usize = 1 << 20;
+/// A lookup, a send, a shielded exit, a renewal and a packed private swap
+/// (with L1 spend and admission proofs) use the same 1 MiB first bucket on
+/// both Everyday80 and Standard128. Both relay routes use this request codec.
+const LEAST_REQUEST: usize = 1 << 20;
 const LEAST_ANSWER: usize = 512 << 10;
 /// Each size has this many times the one before.
 const STEP: usize = 4;
@@ -453,9 +453,6 @@ impl OnionClient {
     /// check of all live accounts at the receiver's tip.
     pub fn with_verified_slots(m: &NetworkManifest, file: Option<&Path>) -> Result<Self, String> {
         let mut client = Self::new(OnionRoute::of(m)?)?;
-        if m.bin_profile() == dsig_binfield::BinZkProfile::Standard128 {
-            client.request_min = STANDARD_REQUEST;
-        }
         if let Some(path) = file {
             client.slots = Some(slots::Pins::open(path, m.program_id()?)?);
         }
@@ -695,21 +692,27 @@ mod tests {
 
     #[test]
     fn a_large_swap_round_trips_in_the_lookup_bucket() {
-        let key = format!("464c4f574b455931{}", "ff".repeat(102_600));
-        let text = format!(r#"{{ "epochKey":"{key}", "spend":"{}", "flowCiphertext":"{}", "flowAdmit":"{}", "extra":"ABC" }}"#,
-            "EF".repeat(104_920), "01".repeat(88_200), "bc".repeat(320_784));
-        let ask = OnionRequest { post: true, target: "/swap".into(), body: text.into_bytes() };
+        let key = format!("464c4f574b455931{}", "ff".repeat(102_604));
         let lookup = OnionRequest { post: false, target: "/health".into(), body: vec![] };
-        let plain = ask.encode(42, LEAST_REQUEST).unwrap();
-        assert_eq!(plain.len(), lookup.encode(42, LEAST_REQUEST).unwrap().len());
-        assert_eq!(plain[8], 2);
-        assert_eq!(ask.encode(42, STANDARD_REQUEST).unwrap().len(), lookup.encode(42, STANDARD_REQUEST).unwrap().len());
-        assert!(OnionRequest::decode(&plain, None).is_none());
-        assert!(OnionRequest::decode(&plain, Some("other key")).is_none());
-        assert_eq!(OnionRequest::decode(&plain, Some(&key)), Some((42, ask)));
-        let mut bad = plain;
-        bad[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(OnionRequest::decode(&bad, Some(&key)).is_none());
+        let bucket = lookup.encode(42, LEAST_REQUEST).unwrap().len();
+        assert_eq!(bucket, LEAST_REQUEST);
+        // Proof-settled Everyday80 (~591 KiB packed) and Standard128 (~991 KiB packed) both share the 1 MiB bucket.
+        for (spend, ct, admit) in [(181_064, 88_200, 321_936), (454_944, 88_200, 443_240)] {
+            let text = format!(
+                r#"{{ "epochKey":"{key}", "spend":"{}", "flowCiphertext":"{}", "flowAdmit":"{}", "extra":"ABC" }}"#,
+                "EF".repeat(spend), "01".repeat(ct), "bc".repeat(admit),
+            );
+            let ask = OnionRequest { post: true, target: "/swap".into(), body: text.into_bytes() };
+            let plain = ask.encode(42, LEAST_REQUEST).unwrap();
+            assert_eq!(plain.len(), bucket);
+            assert_eq!(plain[8], 2);
+            assert!(OnionRequest::decode(&plain, None).is_none());
+            assert!(OnionRequest::decode(&plain, Some("other key")).is_none());
+            assert_eq!(OnionRequest::decode(&plain, Some(&key)), Some((42, ask)));
+            let mut bad = plain;
+            bad[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(OnionRequest::decode(&bad, Some(&key)).is_none());
+        }
         assert!(unpack_swap(&[1, 0, 0, 128], None).is_none());
         assert!(unpack_swap(&[0; 4], None).is_none());
         let n = MAX_BODY / 2 + 1;
