@@ -25,6 +25,44 @@ const PROGRAM_LEN: usize = 36;
 const CIRCUITS: &str = "sealed circuits of private notes";
 const PROGRAM_DATA_HEAD: usize = 45;
 
+/// Budget for a busy day, without relying on idle savings. The observed
+/// high end was 1.083 million lamports per proof. Allow for the stake
+/// certificate too. A fast L1 slot is 200 ms, one draw in forty wins.
+/// Contention, priority fees and settling for a missing peer can cost more.
+fn share_per_day(stakes: &[u64], i: usize, slot_len: u64) -> Option<u64> {
+    let stake = u128::from(*stakes.get(i)?);
+    let total = stakes.iter().map(|&s| u128::from(s)).sum::<u128>();
+    if stake == 0 || slot_len == 0 {
+        return None;
+    }
+    let blocks = 432_000u128.div_ceil(40 * u128::from(slot_len));
+    Some((blocks * 1_125_000 * stake).div_ceil(total) as u64)
+}
+
+pub(crate) fn fees_per_day(m: &NetworkManifest, i: usize) -> Option<u64> {
+    if m.custody.is_some() || !matches!(m.execution, crate::config::L1ExecutionKind::L1ZkProof { .. }) {
+        return None;
+    }
+    share_per_day(&m.stakes(), i, m.slot_len)
+}
+
+pub(crate) fn hours(fees: u64, daily: u64) -> u64 {
+    (u128::from(fees) * 24 / u128::from(daily)).min(u128::from(u64::MAX)) as u64
+}
+
+#[test]
+fn idle_purses_cover_a_busy_day_by_stake() {
+    let stakes = [30, 25, 20, 15, 10];
+    let daily = |i| share_per_day(&stakes, i, 2).unwrap();
+    assert_eq!((0..5).map(daily).sum::<u64>(), 5_400 * 1_125_000);
+    assert_eq!(daily(0), daily(4) * 3);
+    assert_eq!(hours(daily(1), daily(1)), 24);
+    assert_eq!(hours(daily(1) / 4, daily(1)), 6);
+    assert_eq!(hours(0, daily(4)), 0);
+    assert_eq!(share_per_day(&stakes, 1, 4), Some(daily(1) / 2));
+    assert_eq!(share_per_day(&[u64::MAX], 0, 1), Some(10_800 * 1_125_000));
+}
+
 /// A part of what a key is given: what for, and how it comes back when the network ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {
@@ -151,7 +189,12 @@ impl Bill {
         let lent = l1.needs_to_settle(&m.execution)?;
         let settles = || vec![fees(), part("lent to Solana while it settles a batch", lent, LENT)];
 
-        let mut of_payer = vec![part("fees of the batches it settles", FEES_OF_THE_PAYER, SWEPT), part("lent to Solana while it settles a batch", lent, LENT)];
+        let producer = |i: usize, fallback: Part| {
+            let Some(daily) = fees_per_day(m, i) else { return fallback };
+            let budget = daily.max(FEES_OF_ONE);
+            part(format!("producer {i} fees at {} SOL per busy day, about {} hours", sol(daily), hours(budget, daily)), budget, SWEPT)
+        };
+        let mut of_payer = vec![producer(0, part("fees of the batches it settles", FEES_OF_THE_PAYER, SWEPT)), part("lent to Solana while it settles a batch", lent, LENT)];
         let (mut of_sealer, mut of_authority) = (vec![], vec![fees()]);
         if m.custody.is_none() {
             let (mut rent, mut bytes) = (0, 0);
@@ -206,7 +249,9 @@ impl Bill {
             purses.push(purse(&format!("prover {j}"), key(&name)?.pubkey(), settles())?);
         }
         for i in 1..m.producers.as_ref().map_or(0, |p| p.list.len()) {
-            purses.push(purse(&format!("producer {i}"), key(&format!("producer-{i}.key"))?.pubkey(), settles())?);
+            let mut parts = settles();
+            parts[0] = producer(i, fees());
+            purses.push(purse(&format!("producer {i}"), key(&format!("producer-{i}.key"))?.pubkey(), parts)?);
         }
         purses.push(purse("faucet", key("faucet.key")?.pubkey(), vec![part("what `solana-squared faucet` gives away", faucet, SWEPT)])?);
         let rent = |n| l1.rpc.rent_exempt_minimum(n);

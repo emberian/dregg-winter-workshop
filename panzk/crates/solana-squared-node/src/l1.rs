@@ -1081,6 +1081,17 @@ impl<R: L1Rpc> VaultClient<R> {
         self.payer.as_ref().map(|p| self.balance(&p.pubkey().to_bytes()))
     }
 
+    /// In one view, what is liquid and what this very payer is lending
+    /// to the vault for checks. A kept check can outlive its settlement.
+    pub(crate) fn settler_funds(&self) -> Result<(u64, u64), String> {
+        let keys = [self.payer()?.pubkey(), self.check_address()?.0, self.claims_address()?.0];
+        let accounts = self.rpc.heads(&keys, 0)?;
+        let [payer, check, claims] = accounts.as_slice() else { return Err("incomplete payer balances".into()) };
+        let held = [check, claims].into_iter().filter_map(Option::as_ref)
+            .filter(|a| a.owner == self.program_id).fold(0u64, |s, a| s.saturating_add(a.lamports));
+        Ok((payer.as_ref().map_or(0, |a| a.lamports), held))
+    }
+
     fn payer(&self) -> Result<&Keypair, String> {
         self.payer.as_deref().ok_or_else(|| "no payer key: this L1 client only observes".into())
     }

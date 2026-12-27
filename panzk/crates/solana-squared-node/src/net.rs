@@ -571,7 +571,9 @@ fn settles(a: &L1Action) -> Option<(u64, u64)> {
 fn l1_loop(
     role: RoleKind, client: &SolanaRpcL1Client, name: &[u8; 32], every: Duration, actions: std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>,
     slot: &watch::Sender<u64>, ws: &broadcast::Sender<WsEvent>, watch: &L1Watch,
+    budget: Option<(u64, &crate::config::L1ExecutionKind)>,
 ) {
+    let mut reserve = None;
     let (did, done) = std_mpsc::channel();
     std::thread::scope(|s| {
         s.spawn(move || l1_actions(role, client, &actions, core, slot, ws, watch, &did));
@@ -593,8 +595,17 @@ fn l1_loop(
                     }
                     slot.send_replace(snap.slot);
                     // What it does not say now it is asked for at the next look.
-                    if let Some(Ok(n)) = watch.wants_payer().then(|| client.payer_lamports()).flatten() {
-                        watch.payer_has(n);
+                    if watch.wants_payer() {
+                        if let Some((daily, execution)) = budget {
+                            reserve = reserve.or_else(|| client.needs_to_settle(execution).ok());
+                            if let (Some(rent), Ok((liquid, held))) = (reserve, client.settler_funds()) {
+                                watch.settler_has(liquid, held, rent, daily);
+                            } else if let Some(Ok(n)) = client.payer_lamports() {
+                                watch.payer_has(n);
+                            }
+                        } else if let Some(Ok(n)) = client.payer_lamports() {
+                            watch.payer_has(n);
+                        }
                     }
                     let sealed = snap.log_seq;
                     if core.blocking_send(CoreCmd::Event(NodeIn::L1Observed(snap))).is_err() {
@@ -2647,7 +2658,8 @@ async fn start_daemon(
         match SolanaRpcL1Client::from_manifest(&l1_manifest, l1_cfg.payer_key_file.as_deref(), operator) {
             Ok(client) => {
                 let _ = made_tx.send(Ok(()));
-                l1_loop(role, &client, &name, looks, l1_rx, &l1_core, &l1_slot, &l1_ws, &watching);
+                let budget = l1_cfg.producer_index.and_then(|i| crate::bill::fees_per_day(&l1_manifest, i as usize)).map(|d| (d, &l1_manifest.execution));
+                l1_loop(role, &client, &name, looks, l1_rx, &l1_core, &l1_slot, &l1_ws, &watching, budget);
             }
             Err(e) => drop(made_tx.send(Err(e))),
         }

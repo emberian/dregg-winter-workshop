@@ -271,3 +271,24 @@ fn a_watch_that_ends_untold_says_so_once() {
     watch(&["--died"]).unwrap();
     has(&said()[first.len()..], &["its process died or was killed", "3 minutes ago", "Batch 41 was the next"]);
 }
+
+#[test]
+fn idle_purse_warns_before_empty_and_clears_after_funding() {
+    let (mut w, mut t) = (a_watch(), teller("true", None));
+    let update = |w: &mut Watch, ms, hours| {
+        let mut a = says("sequencer", true, 4, Some(3));
+        if let Answer::Says { status, .. } = &mut a {
+            status["l1"]["payer_hours_left"] = serde_json::json!(hours);
+        }
+        w.node(ms, ms, "sequencer", a);
+    };
+    update(&mut w, 100, 7);
+    assert!(hears(&mut t, &mut w, 200).is_none());
+    update(&mut w, 300, 6);
+    has(&hears(&mut t, &mut w, 6_300).unwrap(), &["sequencer", "6 hours left"]);
+    update(&mut w, 7_000, 0);
+    assert!(w.troubles.iter().any(|x| x.said.contains("0 hours left") && x.over_ms.is_none()));
+    update(&mut w, 8_000, 24);
+    assert!(w.troubles.iter().all(|x| x.over_ms.is_some()));
+    assert!(w.well());
+}

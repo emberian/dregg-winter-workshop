@@ -239,6 +239,7 @@ enum Kind {
     /// The watch does not hear from Solana, and so sees nothing late.
     Solana,
     /// A disk that nodes write to will be full in days, or is nearly.
+    Purse,
     DiskShort,
     DiskFull,
     Whole,
@@ -251,6 +252,7 @@ impl fmt::Display for Kind {
             Kind::Broken(s) => s.fmt(f),
             Kind::NotReady => f.write_str("a node is not ready"),
             Kind::Solana => f.write_str("Solana is silent"),
+            Kind::Purse => f.write_str("a settler needs funds"),
             Kind::DiskShort => f.write_str("a disk gets short"),
             Kind::DiskFull => f.write_str("a disk is nearly full"),
             Kind::Whole => f.write_str("whole again"),
@@ -277,6 +279,7 @@ enum Until {
     /// The node shows the batches before this one.
     Shows(String, u64),
     Solvent(String),
+    Funded(String),
     /// L1's slot goes on.
     Solana,
     /// The disk of this name has room again.
@@ -286,7 +289,7 @@ enum Until {
 impl Until {
     fn node(&self) -> Option<&str> {
         match self {
-            Until::Answers(n) | Until::Ready(n) | Until::Hears(n, _) | Until::Shows(n, _) | Until::Solvent(n) => Some(n),
+            Until::Answers(n) | Until::Ready(n) | Until::Hears(n, _) | Until::Shows(n, _) | Until::Solvent(n) | Until::Funded(n) => Some(n),
             _ => None,
         }
     }
@@ -305,6 +308,7 @@ impl Until {
             Until::Ready(n) => format!("{n} is behind Solana and does not catch up."),
             Until::Hears(n, _) => format!("{n} says that it is ready, and has not heard what Solana settled."),
             Until::Shows(n, _) => format!("{n} says that it is ready, and lacks batches that Solana settled."),
+            Until::Funded(n) => format!("Top up the settlement payer of {n}."),
             Until::Solvent(_) => "The vault holds less than it owes.".into(),
             Until::Room(d) if kind == Kind::DiskFull => format!("The disk of {d} is nearly full. A node that cannot write stops, and with it the network."),
             Until::Room(d) => format!("The disk of {d} will be full in a few days."),
@@ -768,6 +772,10 @@ impl Watch {
             return;
         }
         let mut all: Vec<(u64, Statement, String, Until, String)> = vec![];
+        let hours = match &answer {
+            Answer::Says { status, .. } => status["l1"]["payer_hours_left"].as_u64(),
+            _ => None,
+        };
         let mut unready = None;
         // What this answer shows to be right again.
         let mut right: Vec<Until> = vec![];
@@ -852,6 +860,19 @@ impl Watch {
             Until::Shows(n, seq) => n == name && has_all >= *seq,
             _ => right.contains(u),
         });
+        if let Some(h) = hours {
+            let until = Until::Funded(name.into());
+            if h <= 6 {
+                let said = format!("{name} has {h} hours left for settlement fees at the estimated busy-day rate.");
+                if let Some(t) = self.troubles.iter_mut().find(|t| t.over_ms.is_none() && t.until == until) {
+                    t.said = said;
+                } else {
+                    self.trouble(ms, ms, Kind::Purse, name, until, &said);
+                }
+            } else {
+                self.mends(ms, |u| *u == until);
+            }
+        }
         if let Some((since, why)) = unready {
             self.trouble(ms, since, Kind::NotReady, name, Until::Ready(name.into()), &format!("it says: {why}"));
         }

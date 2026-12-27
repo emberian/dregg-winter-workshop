@@ -90,9 +90,20 @@ A fold and a root take 8.5 GB of memory, on eight threads: ten times what the ot
 
 A root settles all the batches under it, 64 at most, with 256 exits between them, by one transaction and the certificate of the last. The headers name the batches before them, so that certificate is of all.
 
+**Idle producers.** Each winning block still has its committee proof and a separate certificate on Solana. A producer can prove consecutive batches together under the ordinary key when only the last has deposits, exits, claims or queue progress. The first such batch closes the run immediately. The producer checks the combined tape against the room before handing it out. A direct span earns one ordinary proof fee. The `open` and `venues` rooms fit up to four ticks. A recursive tree with four leaves would need four child proofs, three folds and a root.
+
+The idle timer starts at the first block's slot on Solana and survives restarts. Stop waiting at 300 Solana slots at the latest. Take the earliest of these limits and leave time for twelve standby rounds, a prover lease and the estimated settlement, rounding up at 200 ms per slot.
+
+* The first block plus the least of 1,500 slots, half the vault lease and half its queue window.
+* The last settlement plus the lease, before the wind period.
+* The beginning of the next lottery epoch.
+* The oldest pending entry's slot plus the queue window.
+
+A shorter margin means immediate work. If the tape cannot fit, a recursive claim needs its own proof or the queue requires more entries, the existing settlement planner takes over. These are bounds on waiting to start work. The network still needs live provers, a funded payer and a responding Solana cluster.
+
 The sequencer decides by itself, and there is nothing to set. It measures how long a settlement and each kind of proof take. A batch is proved alone if Solana would come to it before it could be under a root, and is folded otherwise. A root is begun when Solana will need it by the time it is made, over the first proof that there is then, so that it has as many batches under it as could be folded until that moment. How many that is depends on the provers. Whatever the depth, each batch costs about one proof of the size of a fold, so with two provers that take 15 s for one, and a Solana that takes 8 s for a settlement, two batches settle at once; with six such provers, or a Solana that takes 30 s, it is four and more. `together.takes_ms` in the sequencer's `/status` has what it reckons with. A batch in which a [ledger inside the network](ledgers.md) settled always goes this way, by a root of its own if it comes alone. When Solana would wait and nothing is ready, the next batch is proved alone after all: one of the operator's provers that takes a fold and does nothing holds up the others for its lease, which is twice as long as such a fold has taken here, and for 30 seconds at least. A root that two provers in turn have let lie, each for its lease, is given up: its batches settle one by one, no other is begun for ten times as long as was lost, and the sequencer says `root_not_made`. Those in which a ledger inside settled have no other way, and wait for the next root.
 
-A batch with a Mosaic venue order always settles alone. A root ends before
+A batch with a Mosaic venue order requires a direct proof. A recursive root ends before
 that batch, and the next root can begin after it. Keep provers available
 to settle direct batches before a later deposit is overdue.
 
@@ -119,7 +130,7 @@ The operator pays outside provers in SOL at the address of the key that signed t
 
 **The first good proof of a job keeps its share.** When payments are enabled, the sequencer records the prover on disk before it replies `accepted`. If the sequencer restarts and another prover reconstructs the same proof, the first prover keeps the credit. The record is one entry of about seventy bytes at the end of a log in the sequencer's `provers` directory, whatever the number of proofs that wait for a settlement; the log is written anew once most of it is about settled batches. A release from before this log does not start on that directory.
 
-The sequencer credits the work when Solana settles the batches. A batch earns either the standalone rate or its share of the root tree. For example, a two-batch root pays for two children, one fold and one root, even if a standalone proof arrived later. Committee proofs count separately. The operator keeps the share of its own provers.
+The sequencer credits the work when Solana settles the batches. A settlement earns either the standalone rate for one direct proof or the shares of the root tree. For example, a two-batch root pays for two children, one fold and one root, even if a standalone proof arrived later. Committee proofs count separately. The operator keeps the share of its own provers.
 
 Once you are owed at least 0.001 SOL, the sequencer checks for payment every half minute. It records the transaction before sending it so it can resume an interrupted payment without paying twice.
 

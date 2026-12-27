@@ -34,6 +34,8 @@ struct Seen {
     last_refusal: Option<String>,
     /// What the payer had when it was last asked for.
     payer: Option<(u64, Instant)>,
+    /// Estimated lamports per busy day and remaining whole hours after rent.
+    budget: Option<(u64, u64)>,
 }
 
 /// A sequencer whose payer has less than this many lamports cannot settle for long: a batch settled by proof cost 793,000 on Devnet (docs/guide/monitoring.md), so it is some 25 batches.
@@ -79,7 +81,16 @@ impl L1Watch {
     }
 
     pub fn payer_has(&self, lamports: u64) {
-        self.seen().payer = Some((lamports, Instant::now()));
+        let mut s = self.seen();
+        s.payer = Some((lamports, Instant::now()));
+        s.budget = None;
+    }
+
+    pub fn settler_has(&self, liquid: u64, held: u64, reserve: u64, daily: u64) {
+        let mut s = self.seen();
+        s.payer = Some((liquid, Instant::now()));
+        let free = liquid.saturating_sub(reserve.saturating_sub(held));
+        s.budget = Some((daily, crate::bill::hours(free, daily)));
     }
 
     pub fn begins(&self, action: &str) {
@@ -117,6 +128,7 @@ impl L1Watch {
         let s = self.seen();
         json!({
             "answered_ms_ago": s.answered.map(|t| t.elapsed().as_millis() as u64), "patience_ms": self.patience.as_millis() as u64, "error": s.error, "actions_taken": s.taken, "actions_refused": s.refused,
+            "payer_hours_left": s.budget.map(|p| p.1), "payer_lamports_per_day": s.budget.map(|p| p.0.to_string()),
             "last_refusal": s.last_refusal, "payer_lamports": s.payer.map(|p| p.0.to_string()), "doing": s.doing.as_ref().map(|d| json!({ "action": d.0, "for_ms": d.1.elapsed().as_millis() as u64 })),
         })
     }
@@ -219,6 +231,8 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("l1_action_milliseconds", false, "How long the L1 action in hand has taken so far; absent when there is none", "/l1/doing/for_ms"),
     ("l1_actions_taken_total", true, "L1 actions that were carried out", "/l1/actions_taken"),
     ("l1_actions_refused_total", true, "L1 actions that failed or had no answer", "/l1/actions_refused"),
+    ("payer_hours_left", false, "Whole hours of producer fees at the busy-day estimate after settlement rent", "/l1/payer_hours_left"),
+    ("payer_lamports_per_day", false, "Estimated producer fees per busy day in lamports", "/l1/payer_lamports_per_day"),
     ("payer_lamports", false, "What the account has that pays for this node's transactions; absent where there is none", "/l1/payer_lamports"),
     ("vault_seq", false, "Number of the batch L1 settles next", "/vault/seq"),
     ("vault_inbox", false, "First entry of L1's queue that no settled batch took in", "/vault/inbox"),
@@ -350,6 +364,12 @@ mod tests {
         l1.payer_has(LEAST_PAYER - 1);
         assert!(unready(RoleKind::Sequencer, &l1, &good)[0].contains("19999999 lamports") && unready(RoleKind::Prover, &l1, &good).is_empty());
         assert!(metrics(RoleKind::Sequencer, &[], &json!({ "l1": l1.to_json() })).contains("payer_lamports{role=\"sequencer\"} 19999999"));
+        l1.settler_has(300, 0, 240, 240);
+        assert_eq!(l1.to_json()["payer_hours_left"], 6);
+        l1.settler_has(100, 200, 240, 240);
+        assert_eq!(l1.to_json()["payer_hours_left"], 6);
+        l1.settler_has(0, 500, 240, 240);
+        assert_eq!(l1.to_json()["payer_hours_left"], 0);
         l1.payer_has(u64::MAX);
         l1.ends(&Err::<u64, _>("no".to_string()));
         assert!(standing(STANDS_MS + 1, false)[0].contains("L1 last refused SettleBatch: no"));
