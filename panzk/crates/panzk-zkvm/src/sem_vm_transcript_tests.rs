@@ -285,8 +285,6 @@ pub(super) struct TxPlan {
     bits: usize,
     pub(super) nq: usize,
     pub(super) enc_tag: usize,
-    #[allow(dead_code)] // The production advice plan now owns the bound-plan check.
-    pub(super) is_bound: bool,
     pub(super) lanes: usize,
     /// Per lane, its 91-word row of the public table.
     table: Vec<Vec<u64>>,
@@ -319,7 +317,6 @@ pub(super) fn tx_plan(bytes: &[u8]) -> TxPlan {
         bits: h[8],
         nq: h[9],
         enc_tag: h[10],
-        is_bound: h[11] != 0,
         lanes,
         table,
         chals,
