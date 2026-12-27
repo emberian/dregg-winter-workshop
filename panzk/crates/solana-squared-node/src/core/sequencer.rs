@@ -1494,6 +1494,18 @@ impl Sequencer {
             }
         }
         self.queue = held;
+        // A trial spend or swap first puts resting orders into the
+        // draft. If the new action is still being checked (or failed),
+        // the old order alone is not demand. Rebuild from the unchanged
+        // window so a deposit can still arrive during verification.
+        if c.manifest.two_gear.is_some() && !self.full && !self.waiting.is_empty()
+            && self.waiting.iter().all(|w| matches!(w.own, Some(Own::Window)))
+            && self.draft.as_ref().is_some_and(|d| !d.clears(&c.env))
+        {
+            self.waiting.clear();
+            self.draft = None;
+            self.begin(c)?;
+        }
         out.extend(std::mem::take(&mut self.signs).into_iter().map(|(action, p)| to_all(BroadcastTarget::AllProducers, WireMsg::GossipAction { action, signed: Some(p) })));
         Ok(out)
     }
