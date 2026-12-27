@@ -33,6 +33,7 @@ impl<'a> Plan<'a> {
         shape: &RvCfgShape,
         output: &[u8],
         hiding: bool,
+        public_input: Option<(&[u8], usize)>,
     ) -> Result<Self> {
         let cap = |n: usize| n.is_power_of_two() && n <= (1 << 24);
         if shape.lanes.len() != vk.region_count()
@@ -163,7 +164,19 @@ impl<'a> Plan<'a> {
         wiring.fix_word_slice(bit(text), 1, vk.text.clone());
         wiring.fix_word_slice(bit(rom), 1, vk.rom.clone());
         wiring.fix_word_slice(bit(memory) + 3 * 64, 4, vec![1; shape.memory]);
-        wiring.fix_zero_strided(bit(input) + 8, 64, shape.input, 56);
+        // The same table supplies every enabled read port. Bind its public
+        // prefix here, and the exact stream length in the initial machine
+        // state. The suffix remains private, including its unused padding.
+        let mut pinned = 0;
+        if let Some((prefix, len)) = public_input {
+            if prefix.len() > len || len > shape.input {
+                return Err(RvCfgError::Capacity);
+            }
+            wiring.fix_word_slice(bit(root) + 64 * IN_LEN, 1, vec![len as u64]);
+            wiring.fix_word_slice(bit(input), 1, prefix.iter().map(|&b| u64::from(b)).collect());
+            pinned = prefix.len();
+        }
+        wiring.fix_zero_strided(bit(input) + 64 * pinned + 8, 64, shape.input - pinned, 56);
         wiring.fix_word_slice(bit(lengths), 1, vec![1; shape.input + 1]);
         wiring.fix_zero_strided(
             bit(lengths) + 64 * (shape.input + 1),
@@ -254,6 +267,13 @@ impl<'a> Plan<'a> {
         statement.extend_from_slice(&shape.pages.to_bytes());
         statement.extend_from_slice(&(output.len() as u64).to_le_bytes());
         statement.extend_from_slice(output);
+        // Legacy, wholly private statements keep their original bytes.
+        if let Some((prefix, len)) = public_input {
+            statement.extend_from_slice(b"RVCFGIN1");
+            statement.extend_from_slice(&(len as u64).to_le_bytes());
+            statement.extend_from_slice(&(prefix.len() as u64).to_le_bytes());
+            statement.extend_from_slice(prefix);
+        }
         Ok(Self {
             book: Book {
                 tag: b"dsig-slab/rv-cfg/v1",

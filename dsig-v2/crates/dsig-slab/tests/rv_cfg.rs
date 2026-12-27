@@ -432,3 +432,23 @@ fn cfg_torture_one_elf() {
         );
     }
 }
+
+#[test]
+fn rv_cfg_pins_stdin_bytes_and_exact_length_in_hiding_mode() {
+    let (key, m) = key();
+    let vk = RvCfgVerifyingKey::from_bytes(&key, &m.to_mosvk_bytes()).unwrap();
+    let mut rng = XofRng::from_os().unwrap();
+    let shape = policy(&vk);
+    let profile = BinZkProfile::Standard128;
+    let w = run(&m.vk, 9);
+    let (out, proof) = vk.prove_bound(&w, &shape, profile, (&[9], 1), &mut rng).unwrap();
+    vk.verify_bound(&out, &shape, profile, (&[9], 1), &proof).unwrap();
+    for input in [(&[8][..], 1), (&[9], 2), (&[9], 0), (&[], 1)] {
+        assert!(vk.verify_bound(&out, &shape, profile, input, &proof).is_err());
+    }
+    assert!(vk.prove_bound(&w, &shape, profile, (&[8], 1), &mut rng).is_err());
+    assert!(vk.verify(&out, &shape, RvCfgMode::Hiding(profile), &proof).is_err());
+    let (out, hidden) = vk.prove_bound(&w, &shape, profile, (&[], 1), &mut rng).unwrap();
+    vk.verify_bound(&out, &shape, profile, (&[], 1), &hidden).unwrap();
+    assert!(vk.verify_bound(&out, &shape, profile, (&[9], 1), &hidden).is_err());
+}
