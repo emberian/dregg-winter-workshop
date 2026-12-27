@@ -246,6 +246,19 @@ test("what the front turns away for now has not run, and what the node may have 
     assert.ok(unconfirmed(await said(status, error)), status + " " + error);
 });
 
+test("the wallet waits for a sequencer that does not say yet which batch is next, and for no other silence", async t => {
+  const real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; });
+  let asks = 0;
+  globalThis.fetch = async () => ++asks <= 5 ? Response.json({ error: "the sequencer does not say which batch is next" }, { status: 503 }) : Response.json({ ok: { seq: "7", slot: "9" } });
+  assert.deepEqual(await new Node("https://a.example").next(), { seq: "7", slot: "9" });
+  assert.equal(asks, 6);
+  asks = 0;
+  globalThis.fetch = async () => { asks++; return Response.json({ error: "the node is stopping" }, { status: 503 }); };
+  await assert.rejects(new Node("https://a.example").next(), /is stopping/);
+  assert.equal(asks, 4);
+});
+
 test("readNetwork validates advertised relays and loopback onionGateway strictly", () => {
   const h = n => "11".repeat(n), base = {
     name: "n", rpc: "https://rpc.example", sequencer: "https://node.example",

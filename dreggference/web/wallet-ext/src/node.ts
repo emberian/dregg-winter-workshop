@@ -455,7 +455,11 @@ export class Node {
     return readState(this.url, path => this.#ask(path));
   }
   /** The batch that an action sent now goes into, and its slot. */
-  next(): Promise<NextBatch> { return this.#ask("/next"); }
+  /** A sequencer that is making a batch does not say for some seconds which is next, and longer on a busy machine. Nothing is sent before it does, so it is asked for half a minute. */
+  async next(): Promise<NextBatch> {
+    for (const end = Date.now() + 30_000; ; )
+      try { return await this.#ask("/next"); } catch (e) { if (!(e instanceof Unanswered) || !e.message.endsWith("does not say which batch is next") || Date.now() >= end) throw e; }
+  }
   agents(): Promise<Agent[]> { return this.#ask("/agents"); }
   /** `null` where the node says there is none. */
   account(address: string): Promise<NodeAccount | null> { return this.#ask("/light/account/" + address); }
