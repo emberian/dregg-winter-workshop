@@ -2097,7 +2097,13 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::DarkLadder(p) if self.name(&p.key.bearer_vk()) == *vk => p.check_bearer(st, matches!(self.form, Form::Step(_))),
             Proof::PolytopeCover(p) if step::wide(&p.vk()) == *vk => self.step_ledger().and_then(|_| p.check(st)),
             Proof::ScoringDealer(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st),
-            Proof::DarkLadder(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
+            Proof::DarkLadder(p) if self.name(&p.key.digest()) == *vk => {
+                p.checked_trade(&|d| self.name(d), st, &self.usage(vk, st)).map(|trade| {
+                    if let (Form::Step(_), Some((asset, lamports, tokens))) = (&self.form, trade) {
+                        self.orders.traded(st.tx, asset, lamports, tokens);
+                    }
+                })
+            }
             Proof::AutopoieticVenue(p) if self.name(&p.key.digest()) == *vk => match self.form {
                 // A trade of the venue's may be what a flow curve's batch crossed its residual with: a step ledger's receiver looks at a transaction's legs together.
                 Form::Step(of) => p.check(&|d| self.name(d), st, &of.instance(), &self.world.seen).map(|()| {

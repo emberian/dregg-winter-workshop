@@ -451,10 +451,18 @@ impl DarkLadderLeg {
 
     /// Check that ledger leg `st` matches this `DarkLadder` transition.
     pub fn check(&self, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, signed: &Digest) -> Result<(), String> {
+        self.checked_trade(name, st, signed).map(drop)
+    }
+
+    /// Only a clearing can pay a flow residual. Return the vault's signed deltas from
+    /// the same step that checks its backing, circuit, commitments and asset.
+    pub(super) fn checked_trade(
+        &self, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, signed: &Digest,
+    ) -> Result<Option<(u64, i128, i128)>, String> {
         if name(&vault_commitment(&self.before)) != st.before {
             return Err("not the dark ladder as it is now".into());
         }
-        let (after, lamports, tokens, _) = self.step()?;
+        let (after, lamports, tokens, clear) = self.step()?;
         if name(&vault_commitment(&after)) != st.after {
             return Err("the dark ladder after it is another".into());
         }
@@ -478,7 +486,7 @@ impl DarkLadderLeg {
         if got_native != lamports || got_asset != tokens {
             return Err("the leg does not move what the dark ladder does".into());
         }
-        Ok(())
+        Ok((clear.is_some() && tokens != 0).then_some((self.key.asset, lamports, tokens)))
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {

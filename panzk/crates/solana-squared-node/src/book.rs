@@ -4637,7 +4637,18 @@ impl Draft {
         let demand = opened.demand();
         let (notes, pool) = self.w.state.notes.as_deref().zip(self.w.state.pool).ok_or("no shielded account")?;
         let clears = if notes.key.on_l1() { FlowClear::candidates(&p.ladder, demand) } else { FlowClear::clearings(&p.ladder, demand) };
-        let dl_ctx = env.markets.as_ref().zip(self.w.state.markets.as_ref()).filter(|(e, _)| e.dark_ladder_key.asset == p.shielded.asset);
+        // L1 follows a residual with a pool proof alone. Elsewhere quote only the
+        // ladder whose terms and current book the account in this batch commits to.
+        let markets = self.w.state.markets.as_ref().filter(|_| !notes.key.on_l1());
+        let ledger = self.w.batch.ledger();
+        let dl_ctx = env.markets.as_ref().zip(markets).filter(|(e, m)| {
+            e.dark_ladder_key.asset == p.shielded.asset
+                && ledger.get(&e.dark_ladder).and_then(Account::as_vk).is_some_and(|v| {
+                    v.vk == wide(&short(&e.dark_ladder_key.digest()))
+                        && v.commitment == wide(&short(&vault_commitment(&m.dark_ladder)))
+                        && has_room_for(v, p.shielded.asset).is_ok()
+                })
+        });
         let reserve = notes.reserve();
         let slot = self.w.slot();
         // What the pool, resting `DarkLadder` liquidity or a self-funding venue pays for an order, the best of the three, and which it is. Where they pay alike the venue comes
@@ -4650,7 +4661,7 @@ impl Draft {
             // must pay the orders in full, even if the same trader owns the venue.
             let full = Ask { least: crossing.owed, ..*ask };
             let ladder_paid = dl_ctx.and_then(|(e, m)| markets::clear_dark_ladder_for_flow_ask(e, &m.dark_ladder, full)).map(|(_, paid, ..)| paid);
-            let venue_paid = self.w.state.markets.as_ref().and_then(|m| markets::venue_for_flow_ask(m, self.w.batch.ledger(), slot, p.shielded.asset, &full));
+            let venue_paid = markets.and_then(|m| markets::venue_for_flow_ask(m, ledger, slot, p.shielded.asset, &full));
             let ways = [pool_paid.map(|n| (n, FlowWay::Pool)), ladder_paid.map(|n| (n, FlowWay::Ladder)), venue_paid.map(|(home, fill)| (fill.paid, FlowWay::Venue(home)))];
             ways.into_iter().flatten().filter(|(paid, way)| *way == FlowWay::Pool || *paid >= crossing.owed).max_by_key(|w| w.0)
         };
@@ -7369,6 +7380,124 @@ mod tests {
         let other = PublicPart { flow_paid_hex: Some(hex::encode(paid.to_bytes())), ..public.clone() };
         let b = assemble(&mut another, &before, &other, &[], false).unwrap();
         assert!(b.results.iter().all(Result::is_err), "{:?}", b.results);
+    }
+
+    /// At tick 75 one grain on each of 456 buy lots leaves 200 grains beyond the
+    /// seller's 256. The first ladder bin beats the pool, but only off L1.
+    #[test]
+    fn dark_ladder_flow_is_paid_once_and_l1_uses_the_pool() {
+        use panzk_zkvm::solana_squared::flow_curve::FlowSide;
+        for on_l1 in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+            let m = &mut made.manifest;
+            // Give the same market an account whose legs L1 follows, including its ledger key.
+            if on_l1 {
+                m.genesis_pool.as_mut().unwrap().shown_to_l1 = true;
+                let p = PoolEnv::of(m).unwrap().unwrap();
+                let accounts = m.genesis_ledger().unwrap().accounts().map(|(&k, a)| {
+                    let mut a = a.clone();
+                    if k == p.notes && let Account::Vk(v) = &mut a {
+                        v.vk = wide(&vk_of(&VkDesc::Shielded(p.shielded)));
+                    }
+                    (k, a)
+                }).collect();
+                let ledger = Ledger::genesis(accounts, &[panzk_zkvm::solana_squared::note_box::note_box_vk()]).unwrap();
+                m.genesis_ledger_hex = hex::encode(ledger.to_snapshot_bytes());
+            }
+            let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+            let (mut sequencer, member) = (env(1), env(2));
+            sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+            let state = DeskState::genesis(&member, m).unwrap();
+            let mut t = Two::new(sequencer, member, state);
+            let pool = t.member.pool.clone().unwrap();
+            let me = t.member.markets.clone().unwrap();
+            assert_eq!(pool.shielded.on_l1(), on_l1);
+            t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+            let mut who = [Trader::new(0), Trader::new(1)];
+            let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+            assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+            let before = t.state.clone();
+            let until = before.tip.slot + 3;
+            let orders = [
+                who[0].offer(&t, false, 456 * pool.ladder.collateral(FlowSide::Buy, 75).unwrap(), 75, until),
+                who[1].offer(&t, true, pool.ladder.collateral(FlowSide::Sell, 50).unwrap(), 50, until),
+            ];
+            let ask = Ask { sell: false, amount: 4_316_800, least: 819_200 };
+            let pool_fill = fission::run(&pool.amm, &before.pool.unwrap(), &[ask]).unwrap().0;
+            let (after, paid, surplus, _, _) = markets::clear_dark_ladder_for_flow_ask(&me, &before.markets.as_ref().unwrap().dark_ladder, ask).unwrap();
+            assert!(paid > pool_fill.paid[0] && pool_fill.paid[0] >= ask.least && surplus > 0);
+            // Two::batch also checks the wire proofs together with stripped -> Book::settle.
+            let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
+            assert_eq!(a.results.len(), 2);
+            assert!(
+                a.results.iter().all(|r| r.as_ref().is_ok_and(|r| if on_l1 { r["money"].is_string() } else { r["pendingSelfSettle"] == json!(true) })),
+                "{:?}",
+                a.results,
+            );
+            a.tape.run().unwrap();
+            let x = &t.state.cleared.as_ref().unwrap().flow_curve.as_ref().unwrap().fees;
+            assert_eq!((x.crossed, x.gave, x.owed, x.ladder, &x.venue), ([200, 0], ask.amount, ask.least, !on_l1, &None));
+            let ladder = a.proofs.iter().position(|p| matches!(p, Proof::DarkLadder(_)));
+            if on_l1 {
+                assert!(ladder.is_none());
+                assert_eq!(t.state.ledger.get(&me.dark_ladder), before.ledger.get(&me.dark_ladder));
+                assert_eq!((t.state.pool, x.paid), (Some(pool_fill.after), pool_fill.paid[0]));
+                assert_eq!((x.clearing_fee, x.settler_fee, x.reserve, fees_collected(&before, &t.state)), (0, 0, [0; 2], 0));
+                continue;
+            }
+            let public = PublicPart::from_bytes(&a.script.public).unwrap();
+            let clear = FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap().clear;
+            let x = flow_audit(&pool, &before, &t.state, &clear, &caps_of(&orders));
+            assert_eq!((x.paid, x.reserve_gain, x.pool_fee), (paid, [0, (paid - ask.least) as i64], 0));
+            assert_eq!((x.clearing_fee, x.settler_fee), (456 * 5_000, 456 * 5_000 + surplus));
+            assert_eq!(t.state.markets.as_ref().unwrap().dark_ladder, after);
+            let port = |s: &DeskState| vk_account(&s.ledger, &me.dark_ladder).unwrap().port.clone();
+            let moved = [NATIVE, pool.shielded.asset].map(|asset| net(&port(&t.state), asset) - net(&port(&before), asset));
+            assert_eq!(moved, [i128::from(ask.amount - surplus), -i128::from(paid)]);
+            assert_eq!(a.proofs.iter().filter(|p| matches!(p, Proof::DarkLadder(_))).count(), 1);
+
+            // Real trade, wrong transaction: its evidence cannot pay this residual.
+            let mut claims = a.batch.claims().to_vec();
+            let Claim::Leg { tx, key, .. } = &mut claims[ladder.unwrap()] else { panic!("a ladder leg") };
+            assert_eq!(*key, me.dark_ladder);
+            tx[0] ^= 1;
+            let err = t.member.with_tables(&public, |env| stripped(&env.world, &env.of, &claims, &a.proofs)).unwrap_err();
+            assert!(err.contains("orders of a pool's proof"), "{err}");
+
+            // Bearer proof of the same sweep in the same transaction: bearer_vk adds nothing to Book::traded.
+            let mut bearer_claims = a.batch.claims().to_vec();
+            let Claim::Leg { key, vk, .. } = &mut bearer_claims[ladder.unwrap()] else { panic!("a ladder leg") };
+            *key = short(&me.dark_ladder_key.bearer_home(true));
+            *vk = short(&me.dark_ladder_key.bearer_vk());
+            let err = t.member.with_tables(&public, |env| stripped(&env.world, &env.of, &bearer_claims, &a.proofs)).unwrap_err();
+            assert!(err.contains("orders of a pool's proof"), "{err}");
+
+            // Replay the same payment with a different ladder number or asset.
+            // Neither key may quote the real ladder's better fill.
+            for wrong_asset in [false, true] {
+                let mut other = me.clone();
+                if wrong_asset { other.dark_ladder_key.asset += 1 } else { other.dark_ladder_key.number += 1 }
+                t.member.markets = Some(other);
+                let b = assemble(&mut t.member, &before, &public, &[], false).unwrap();
+                assert_eq!(b.results.len(), 2);
+                assert!(
+                    b.results.iter().all(|r| r.as_ref().is_err_and(|e| e.contains("a clearing that is not what the sums and the venue make it"))),
+                    "{:?}",
+                    b.results,
+                );
+                for k in [pool.notes, pool.pool, me.dark_ladder] {
+                    assert_eq!(b.after.ledger.get(&k), before.ledger.get(&k));
+                }
+                assert_eq!(fees_collected(&before, &b.after), 0);
+                assert_eq!(b.after.notes.as_ref().unwrap().reserve(), before.notes.as_ref().unwrap().reserve());
+                assert_eq!(b.after.markets.as_ref().unwrap().dark_ladder, before.markets.as_ref().unwrap().dark_ladder);
+            }
+            t.member.markets = Some(me);
+            let settle = settlements(&t, &orders, &clear);
+            assert!(t.batch(&[], settle, &[]).results.iter().all(Result::is_ok));
+            assert!(t.state.notes.as_ref().unwrap().pending().is_empty());
+        }
     }
 
     /// The keepers' openings of orders made by [`Trader::offer`].
