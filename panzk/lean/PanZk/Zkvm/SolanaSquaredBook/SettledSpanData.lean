@@ -25,6 +25,12 @@ variable {H : Comp} {Q : Asked} {B : Type}
 /-- The data root of several batches with the roots `ds`. -/
 def spanData (H : Comp) (ds : List Dg) : Dg := chain H ds
 
+/-- A span always starts at zero. The level-zero signature of a batch
+    alone uses its original data root (SettledData), not a new span signature. -/
+theorem spanData_singleton (d : Dg) : spanData H [d] = H Dg.zero d := rfl
+
+theorem spanData_pair (a b : Dg) : spanData H [a, b] = H (H Dg.zero a) b := rfl
+
 theorem spanData_inj (nb : ¬ Broken H Q) {ds es : List Dg} (hd : ChainIn H Q Dg.zero ds) (he : ChainIn H Q Dg.zero es) (e : spanData H ds = spanData H es) : ds = es :=
   chain_eq nb hd he e
 
