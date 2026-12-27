@@ -30,8 +30,12 @@ struct Network {
 
 impl Network {
     fn new(gated_pool: bool) -> Self {
+        Self::of(gated_pool, gated_pool)
+    }
+
+    fn of(pool: bool, gated_pool: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: gated_pool, credentials: true, gated_pool, ..KeygenOptions::new(dir.path().join("net")) };
+        let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool, credentials: true, gated_pool, ..KeygenOptions::new(dir.path().join("net")) };
         let made = generate_cluster_configs(&options).unwrap();
         let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
@@ -163,6 +167,120 @@ fn a_credential_acts_once_in_a_scope_in_everybodys_batch() {
     let e = n.t.member.doors.as_ref().unwrap();
     Arc::make_mut(other.doors.as_mut().unwrap()).apply(e, &crate::doors::Entry::Voted { choice: 0, tag: [5; 32] }).unwrap();
     assert!(DeskState::from_bytes(&n.t.member, &other.to_bytes()).is_err());
+}
+
+/// The state here of an Ethereum token whose code asks for a credential of everybody who receives it, and who pays for one that Alice receives.
+struct Gated {
+    alice: Credential,
+    asks: panzk_zkvm::solana_squared::credentials::CredentialPolicy,
+    payer: SigningKey,
+    from: Root,
+    terms: evm_vk_account::Terms,
+    vault: EvmVault,
+    account: Root,
+}
+
+const GWEI: u64 = 1_000_000_000;
+
+fn wei(lamports: u64) -> [u8; 32] {
+    let n = (u128::from(lamports) * u128::from(GWEI)).to_be_bytes();
+    std::array::from_fn(|i| if i < 16 { 0 } else { n[i - 16] })
+}
+
+impl Gated {
+    fn new(n: &mut Network) -> Self {
+        n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
+        assert!(n.word(TODAY));
+        let (alice, asks, payer) = (n.held(0, ALICE), policy(&n.told(), "faucet"), SigningKey::from_bytes(&[0x31; 32]));
+        let pk = payer.verifying_key().to_bytes();
+        let vk = vk_of(&VkDesc::Signer(pk));
+        let from = home_of(&vk, None, &PLAIN, 0);
+        let terms = evm_vk_account::Terms::equity([0x32; 20], [0x10; 20], NATIVE, GWEI, n.t.member.doors.as_ref().unwrap().faucet.digest());
+        let made = n.t.batch(&[(address_of(&from), 20_000)], vec![
+            MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(pk)) },
+            MempoolAction::EvmAccountCreate { terms_hex: hex::encode(terms.to_bytes()), initial_supply_hex: Some(hex::encode(wei(1_000_000))), initial_root_hex: None, circuit_slcl_hex: None, number: 0 },
+        ], &[]);
+        let account = serde_json::from_value(made.results[1].as_ref().unwrap()["account"].clone()).unwrap();
+        Gated { alice, asks, payer, from, terms, vault: EvmVault::new(terms, wei(1_000_000)).unwrap(), account }
+    }
+
+    /// The first step of the account, in the batch after `state`: `lamports` for as much of the token.
+    fn step(&self, inst: &Root, state: &DeskState, lamports: u64) -> MempoolAction {
+        use panzk_zkvm::solana_squared::credentials::{Admission, Presentation, present};
+        use panzk_zkvm::solana_squared::evm_vk_account::{Transfer, receiver};
+        let (to, salt, account, from) = ([0xA1; 20], [1, 2, 3, lamports], self.account, self.from);
+        let transfers = vec![Transfer { from: self.terms.reserve, to, amount: wei(lamports) }];
+        let tx = tx_of(&salt, &[], [from, account].into_iter());
+        let shown = present(&self.asks, &self.alice, &self.terms.scope(&wide(&account)), &receiver(&to, &wide(&tx)), None, [6; 32]).unwrap();
+        let proof = EvmProof::from_step(self.vault.step(transfers.clone()), vec![], vec![(to, Admission { presentation: Presentation::UniformBlind(shown), innocence: None })]);
+        let (pk, n) = (self.payer.verifying_key().to_bytes(), lamports as i64);
+        let leg = Claim::Leg { tx, key: from, commitment: PLAIN, moves: Moves::lamports(-n), before: PLAIN, vk: vk_of(&VkDesc::Signer(pk)), nonce: 0, slot: state.ledger.slot + 1 };
+        MempoolAction::EvmAccountStep {
+            account, salt, fee: 0, moved: n, after_root_hex: hex::encode(self.vault.follow(&transfers).unwrap().root()), evm_proof_hex: hex::encode(proof.to_bytes()), pool_spend: None,
+            payer: Some(EvmPayerWire {
+                account: from, new_commitment: PLAIN, amount_delta: -n, lamports_delta: 0, signer_pubkey_hex: hex::encode(pk),
+                signature_hex: hex::encode(self.payer.sign(&wide(&leg.digest(inst).unwrap())).to_bytes()),
+            }),
+        }
+    }
+}
+
+/// Somebody receives an Ethereum token at a door, and after that in the same batch the issuer's next word, which anybody may pass on under a ticket, begins a new list. Each of the two is good when it comes,
+/// so the batch is one that can be proved. Whoever comes with the old list after the word is not let in.
+#[test]
+fn a_step_through_a_door_stays_good_when_the_issuer_speaks_after_it() {
+    let mut n = Network::new(false);
+    let g = Gated::new(&mut n);
+    let step = g.step(&n.t.member.inst, &n.t.state, 600);
+    let next = n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap();
+    let speaks = MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(next.to_bytes()) } };
+    let envelope = MempoolAction::SealedGgEnvelope {
+        envelope_wire_hex: hex::encode(SingleUseTicketEnvelope { epoch: 1, slab_id: 0, ticket_j: 0, blind_token: None, ciphertext: vec![42; 32], owned: None }.to_bytes()),
+        payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
+    };
+    let s = n.t.state.clone();
+    let public = |items: Vec<&MempoolAction>, sealed: &[&MempoolAction]| PublicPart {
+        slot: s.tip.slot + 1, inbox: s.ledger.inbox, prices: [1, 1, 1_000], items: items.into_iter().cloned().map(Into::into).collect(),
+        open_tickets: sealed.iter().map(|_| 0).collect(), opened_ggm_hex: sealed.iter().map(|a| hex::encode(serde_json::to_vec(a).unwrap())).collect(), ..PublicPart::default()
+    };
+    // By itself; with the word under a ticket after it; and with the word in the open between it and something else.
+    let other = MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(g.payer.verifying_key().to_bytes())), commitment: PLAIN, number: 1, signer_pubkey_hex: None };
+    for (p, goes) in [
+        (public(vec![&step], &[]), vec![true]),
+        (public(vec![&step, &envelope], &[&speaks]), vec![true, true]),
+        (public(vec![&step, &speaks, &other], &[]), vec![true, true, true]),
+        (public(vec![&speaks, &step, &other], &[]), vec![true, false, true]),
+    ] {
+        let a = assemble(&mut n.t.sequencer, &s, &p, &[], true).unwrap();
+        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), goes, "{:?}", a.results);
+        assert_eq!(assemble(&mut n.t.member, &s, &p, &[], false).unwrap().header, a.header);
+        a.provable(&mut n.t.sequencer, &p).unwrap();
+        a.provable(&mut n.t.member, &p).unwrap();
+    }
+    // The proof of a batch comes when the next ones are made, and is checked by the doors of its own.
+    let p = public(vec![&step], &[]);
+    let a = assemble(&mut n.t.sequencer, &s, &p, &[], true).unwrap();
+    let q = PublicPart { slot: a.after.tip.slot + 1, inbox: a.after.ledger.inbox, items: vec![speaks.into(), other.into()], ..PublicPart::default() };
+    assert!(assemble(&mut n.t.sequencer, &a.after, &q, &[], true).unwrap().results.iter().all(Result::is_ok));
+    a.provable(&mut n.t.sequencer, &p).unwrap();
+}
+
+/// The search of [`super::locked_generated`] on a network with doors: what receives at one, two words of the issuer of which either is its next, and what a credential does.
+#[test]
+fn what_comes_in_at_a_door_goes_through_with_everything_else() {
+    let mut n = Network::of(true, false);
+    let g = Gated::new(&mut n);
+    let speaks = |w: crate::doors::Word| MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(w.to_bytes()) } };
+    let tomorrow = speaks(n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap());
+    let claims = MempoolAction::Door { act: n.claim(&g.alice, TODAY, [0xA1; 32], 1) };
+    let votes = MempoolAction::Door { act: n.vote(&g.alice, 1, 2) };
+    order(&n.config, "revoke 0").unwrap();
+    let revoked = speaks(n.office.next(&n.doors().told(), &n.t.member.inst, TODAY).unwrap().unwrap());
+    let Network { t: Two { sequencer, member, state, .. }, _dir, .. } = n;
+    super::locked_generated::at_the_doors(sequencer, member, state, |inst, state| {
+        let steps = [600, 601].map(|k| g.step(inst, state, k));
+        steps.into_iter().chain([tomorrow, revoked, claims, votes]).collect()
+    });
 }
 
 /// What everybody sees of the pool's sets and of the shielded account: the sets as their trees, the account's notes as a tree, and its scope.

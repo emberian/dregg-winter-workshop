@@ -1573,8 +1573,9 @@ pub struct World {
     pub seen: super::market_evidence::Seen,
     /// The circuits of batches admitted for [`Proof::EvmAccount`], by `LoadedSlabCircuit::digest50`.
     pub evm_circuits: BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
-    /// The doors at which receivers of an Ethereum-state account's token come in, by their venues' digests.
-    pub doors: BTreeMap<Digest, OpenDoor>,
+    /// The doors at which receivers of an Ethereum-state account's token come in, by their venues' digests: each as it was in the course of the batch, the last as it is now. The issuer may speak
+    /// between two legs, and whoever came in before that came in.
+    pub doors: BTreeMap<Digest, Vec<OpenDoor>>,
 }
 
 /// A venue, with its issuer's words for the era.
@@ -1610,7 +1611,7 @@ impl World {
     /// Know the door `d`, and return the digest its venue goes by.
     pub fn add_door(&mut self, d: OpenDoor) -> Digest {
         let of = d.venue.digest();
-        self.doors.insert(of, d);
+        self.doors.insert(of, vec![d]);
         of
     }
 
@@ -2107,10 +2108,14 @@ impl Backend<Proof> for Verifier<'_> {
                 Form::Kernel(chain) => p.check_kernel(st, &step::short(&chain.digest()), &self.world.seen),
             },
             Proof::EvmAccount(p) if self.name(&p.terms.vk()) == *vk => {
-                let door = p.terms.venue.and_then(|v| self.world.doors.get(&v)).map(|d| d.at(st.slot));
-                p.proof.check_in_draft(&p.terms, st, door, &self.world.evm_circuits, &|d| self.name(d), self.batches)
-                    .map(|_| ())
-                    .map_err(|e| format!("evm account leg: {e:?}"))
+                let doors = p.terms.venue.and_then(|v| self.world.doors.get(&v)).map_or(&[][..], Vec::as_slice);
+                let at = |door: Option<&OpenDoor>| {
+                    p.proof.check_in_draft(&p.terms, st, door.map(|d| d.at(st.slot)), &self.world.evm_circuits, &|d| self.name(d), self.batches)
+                        .map(|_| ())
+                        .map_err(|e| format!("evm account leg: {e:?}"))
+                };
+                let now = at(doors.last());
+                doors.iter().rev().skip(1).fold(now, |said, before| said.or_else(|e| at(Some(before)).map_err(|_| e)))
             }
             Proof::BasketMarket(p) if self.name(&p.key.digest()) == *vk => p.verify(&self.ledger(), &|d| self.name(d), st).and_then(|rest| {
                 // Only a step ledger's receiver looks at a transaction's legs together.

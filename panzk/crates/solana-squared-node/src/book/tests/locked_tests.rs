@@ -106,6 +106,77 @@ fn sealed_trades_do_not_outgrow_the_proof() {
     assert_eq!(a.after.pool, s.t.state.pool);
 }
 
+/// Who lacks a certificate that the others have cannot say whether a treasury's payment is good. It learns of a sealed one when the lock opens it, and makes no batch then: without the payment it would be another
+/// than the members sign.
+#[test]
+fn a_sealed_payment_that_a_node_cannot_judge_makes_no_other_batch() {
+    let mut s = Sealed::new(None, 1);
+    let pays = MempoolAction::TreasuryPay { address_hex: hex::encode([5; 32]), payouts: vec![(hex::encode([6; 32]), 1)], vault_proof_wire_hex: "00".into(), wires: vec![] };
+    let opened = |a: &MempoolAction| {
+        let envelope = SingleUseTicketEnvelope { epoch: 1, slab_id: 0, ticket_j: 0, blind_token: None, ciphertext: vec![42; 32], owned: None }.to_bytes();
+        let item = MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(envelope), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None };
+        PublicPart { open_tickets: vec![0], opened_ggm_hex: vec![hex::encode(serde_json::to_vec(a).unwrap())], ..s.public(vec![item]) }
+    };
+    let (pays, other) = (opened(&pays), opened(&s.buys(s.account(1))));
+    // Nobody lacks anything: it pays nobody, for every node alike.
+    assert!(s.locked(&pays, &[]).results[0].is_err());
+    s.t.state.admitted.insert(([3; 50], [4; 50]));
+    let why = assemble(&mut s.t.sequencer, &s.t.state, &pays, &[], true).err().expect("a batch without the payment");
+    assert!(why.contains("whose certificate this node lacks"), "{why}");
+    // What asks nothing of a certificate goes on.
+    assert!(assemble(&mut s.t.sequencer, &s.t.state, &other, &[], true).unwrap().results[0].is_ok());
+}
+
+/// A node remembers a brain that the ledger let go of, and a circuit of a draft that came to nothing. Another that began later knows neither, and both make the same batch.
+#[test]
+fn a_batch_is_of_the_state_and_not_of_what_a_node_remembers() {
+    let mut s = Sealed::new(None, 1);
+    let idle = Arc::new(Brain::load(Brain::letters().parts().0.to_vec(), vec![]).unwrap());
+    let terms = agent::Terms { least: 5_000, reserve: 1, epoch_cap: 1, epoch_slots: 100, bounty: 5_000, room: 2, words: 16, lapse: 3_600, delay: 1_800, asset_caps: vec![], soon_vks: vec![], asks: None };
+    let makes = |brain: Option<BrainWire>| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(Mind::Vk(idle.digest()).to_bytes()), number: 0, brain };
+    let (slbc, slrn) = idle.parts();
+    let brings = BrainWire { slbc_hex: hex::encode(slbc), slrn_hex: hex::encode(slrn) };
+    s.t.sequencer.world.agents.brains.insert(idle.digest(), idle.clone());
+    let (without, with) = (s.public(vec![makes(None)]), s.public(vec![makes(Some(brings))]));
+    let a = s.locked(&without, &[]);
+    assert!(a.results[0].as_ref().unwrap_err().contains("a brain that the network does not have"), "{:?}", a.results);
+    assert!(s.locked(&with, &[]).results[0].is_ok());
+
+    let slcl = include_bytes!("../../../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.slcl");
+    let pin = *load_evm_circuit(slcl).unwrap().digest50();
+    let terms = evm_vk_account::Terms { circuit: Some(pin), ..evm_vk_account::Terms::weth9(1, [7; 20], [0x10; 20], NATIVE, 1) };
+    let create = MempoolAction::EvmAccountCreate { terms_hex: hex::encode(terms.to_bytes()), initial_supply_hex: None, initial_root_hex: None, circuit_slcl_hex: Some(hex::encode(slcl)), number: 0 };
+    let mut d = Draft::new(&mut s.t.sequencer, &s.t.state, &[]).unwrap();
+    d.offer(&mut s.t.sequencer, create.into()).unwrap();
+    assert!(s.t.sequencer.world.evm_circuits.contains_key(&pin), "the draft has it");
+    drop(d);
+    let nothing = s.public(vec![]);
+    s.locked(&nothing, &[]);
+    assert!(s.t.sequencer.world.evm_circuits.is_empty() && s.t.member.world.evm_circuits.is_empty());
+}
+
+/// A blind order pays for the trace bits of what it holds, a payload of its own kind as an action.
+#[test]
+fn a_blind_name_pays_for_its_trace() {
+    use oblivious_naming::job::Job;
+    use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
+    let mut s = Sealed::new(None, 1);
+    let job = Job {
+        secret: [1; 32], random: [2; 32], scope: s.t.state.names.dir.directory_scope(), guardians: [0; 32], replaces: None, account: [1; 32], solana: [1; 32], payment: payment(1), name: "alice".into(),
+    };
+    let tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(dsig_slab::micro_voleith::MicroVoleithProfile::Qrom128)).unwrap();
+    let claim = SealedPayload::ObliviousHandleClaim { handle_commitment: [0; 32], owner_root: [0; 32], lease_epochs: 1, claim_witness: tx.to_bytes() };
+    let public = s.public(vec![]);
+    for (bits, runs) in [(0, false), (transfer_bits(1, 0) - 1, false), (transfer_bits(1, 0), true)] {
+        let (ciphertext, payer) = (vec![0xAB; 320], s.pk());
+        let lamports = blind_fee(&Prices { byte: 1, bit: 1, margin: 1_000 }, ciphertext.len(), bits, 0).unwrap();
+        let fee = blind_fee_message(&s.t.member.inst, s.account(0), &payer, &PLAIN, 0, s.t.state.ledger.slot + 1, &ciphertext, lamports);
+        let order = SealedOrder { ticket: 0, payer, ciphertext, bits, tip: 0, fee_signature: s.key.sign(&fee).to_bytes(), fee, void: None, signature: [0; 64] };
+        let holds = Some(Payload { message: claim.to_bytes(), signatures: vec![] });
+        assert_eq!(s.locked(&public, &[Unsealed { order, holds, void: false }]).ran, [runs], "{bits} bits");
+    }
+}
+
 /// A public ticket opens before the pool clears. A refused public item has
 /// a receipt but no slot in the draft, so the two positions differ here.
 #[test]

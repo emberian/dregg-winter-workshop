@@ -852,6 +852,8 @@ pub(super) struct Sequencer {
     steps_ms: Option<u64>,
     handed_ms: Option<u64>,
     stuck: Option<Stuck>,
+    /// When it last asked for the certificates of circuits that treasuries pay under, where it took a state and not the batches that brought them.
+    lacked_ms: Option<u64>,
     /// How many drafts could not be proved since the start, and what still keeps something out of the next one.
     unprovable: u64,
     held_back: Option<HeldBack>,
@@ -1116,6 +1118,7 @@ impl Sequencer {
             steps_ms: None,
             handed_ms: None,
             stuck: None,
+            lacked_ms: None,
             unprovable: 0,
             held_back: None,
             takes_in: None,
@@ -3142,6 +3145,16 @@ impl Sequencer {
         let a = match self.made.take().filter(|m| blind.is_empty() && !sealed && m.0 == PublicPart::digest(&public.locked_bytes(f.p.public.as_slice())) && m.1.header.seq == lane.seq) {
             Some((_, a)) => a,
             None => {
+                // What the lock opened may be a payment of a treasury. This node opens the batch when it can judge that as the members do, and not before.
+                let lacks = c.env.lacks(&self.head.admitted)?;
+                if !lacks.is_empty() {
+                    if self.lacked_ms.is_some_and(|at| c.now_ms < at + c.retry_ms()) {
+                        return Ok(vec![]);
+                    }
+                    self.lacked_ms = Some(c.now_ms);
+                    let ask = |(f, k): &crate::book::Admission| WireMsg::FetchAdmission { floor_hex: hex::encode(f), circuit_hex: hex::encode(k) };
+                    return Ok(lacks.iter().map(|x| to_all(BroadcastTarget::AllCommittee, ask(x))).collect());
+                }
                 c.know_draw(self.head.seq);
                 let mut a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
                 // How the orders of the flow curve are paid is of the batch, and everybody checks it there. Whoever has what pays them makes the same notes.
@@ -3543,7 +3556,8 @@ impl Sequencer {
                     }
                     c.env.prepare(s.batch.claims.iter().zip(&s.claims.proofs))?;
                     let public = PublicPart::from_bytes(q.how.public_hex.as_slice())?;
-                    c.env.with_tables(&public, |env| s.verify(&env.world, &env.of, &q.a.place, q.a.inbox, &q.pre_state))?;
+                    // As the members checked it, though the next batches are made here already.
+                    q.a.as_made(&mut c.env, &public, |env| s.verify(&env.world, &env.of, &q.a.place, q.a.inbox, &q.pre_state))?;
                     checked::none_waits()?;
                     c.env.keep_admissions(&s.claims.proofs)
                 });
@@ -4010,6 +4024,13 @@ impl Sequencer {
             },
             WireMsg::SampleDa { seq, .. } => Ok(self.strip(seq).map(|m| send(from, m)).into_iter().collect()),
             WireMsg::FetchAdmission { floor_hex, circuit_hex } => c.admission(from, &floor_hex, &circuit_hex),
+            WireMsg::AdmissionReply { statement_words, zolean_cert_hex } => {
+                let lacks = c.env.lacks(&self.head.admitted)?;
+                if !lacks.is_empty() {
+                    c.env.admit(&lacks, statement_words, unhex("a certificate", &zolean_cert_hex)?)?;
+                }
+                self.try_open(c, wal)
+            }
             WireMsg::PolkaReached { polka_cert_hex } if self.turn.is_some() => {
                 let mut out = self.hear_polka(c, from, &wire::decode_blind_cert(&unhex("a certificate", &polka_cert_hex)?).ok_or("not a certificate")?)?;
                 out.extend(self.follow(c, wal)?);

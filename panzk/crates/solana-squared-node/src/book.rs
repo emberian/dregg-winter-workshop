@@ -801,6 +801,11 @@ impl Env {
         Ok(admitted.iter().filter(|(f, c)| r.key(f, c).is_none()).copied().collect())
     }
 
+    /// Whether this node can say what `a` does where the circuits `admitted` are: it checks no payment of a treasury whose certificate it lacks.
+    fn judges(&mut self, a: &MempoolAction, admitted: &BTreeSet<Admission>) -> Result<(), String> {
+        if self.is_told() || !matches!(a, MempoolAction::TreasuryPay { .. }) || self.lacks(admitted)?.is_empty() { Ok(()) } else { Err("a treasury pays under a circuit whose certificate this node lacks".into()) }
+    }
+
     /// Take the certificate of one of the `wanted` circuits from a peer: it is checked here.
     pub fn admit(&mut self, wanted: &[Admission], statement: Vec<u64>, cert: Vec<u8>) -> Result<(), String> {
         self.know_floors()?;
@@ -1574,12 +1579,19 @@ impl DeskState {
         self.doors.as_ref().zip(env.doors.as_ref()).map_or(vec![], |(d, e)| d.open(e))
     }
 
-    /// Whoever checks legs of Ethereum-state accounts has their circuits and the doors of this era.
+    /// Whoever checks legs of Ethereum-state accounts has their circuits, and the doors as they are now beside those that were open before in this batch ([`draws`]). Its claims are checked once more when it is
+    /// whole, and the issuer may have spoken after the first of them. An action itself is held to the doors of its moment ([`Work::act`]).
     fn shown_to(&self, env: &mut Env) {
         for (k, c) in &self.evm_circuits {
             env.world.evm_circuits.entry(*k).or_insert_with(|| c.clone());
         }
-        env.world.doors = self.open_doors(env).into_iter().map(|d| (d.venue.digest(), d)).collect();
+        let says = |d: &OpenDoor| (d.era, d.heartbeats.iter().map(|h| h.heartbeat_digest).collect::<Vec<_>>());
+        for d in self.open_doors(env) {
+            let seen = env.world.doors.entry(d.venue.digest()).or_default();
+            if seen.last().is_none_or(|l| says(l) != says(&d)) {
+                seen.push(d);
+            }
+        }
     }
 
     /// What the directory's account has of the doors.
@@ -2486,6 +2498,8 @@ pub struct Draft {
     goes_on: bool,
     /// Accounts whose nonce something that runs later has signed: nothing else may move them.
     held: BTreeSet<Root>,
+    /// Why this node cannot say what an action does that was opened. It makes no batch then: it would be another than the others make.
+    unjudged: Option<String>,
     items: Vec<PublicItem>,
     /// Bytes of the items as the public part has them.
     bytes: usize,
@@ -4077,9 +4091,11 @@ fn draws(env: &mut Env, state: &mut DeskState) -> Result<(), String> {
     while env.world.agents.draws.len() > DRAWS {
         env.world.agents.draws.pop_first();
     }
-    for (key, b) in &state.brains {
-        env.world.agents.brains.entry(*key).or_insert_with(|| b.clone());
-    }
+    // What this node remembers beside the state is not everybody's: a circuit of a draft that came to nothing, or a brain that the ledger let go of. An action that only such a node takes would be in its batch
+    // and in nobody else's.
+    env.world.agents.brains = state.brains.clone();
+    env.world.evm_circuits = state.evm_circuits.clone();
+    env.world.doors.clear();
     state.shown_to(env);
     Ok(())
 }
@@ -4150,6 +4166,7 @@ impl Draft {
             venues: vec![],
             goes_on,
             held: BTreeSet::new(),
+            unjudged: None,
             items: vec![],
             bytes: 0,
             results: vec![],
@@ -5023,7 +5040,14 @@ impl Draft {
     /// Phase (3): Execute an opened single-use GGM [`SealedPayload`] or blind [`Payload`] BEFORE Phase (4)
     /// venue clearing (`FlowCurve` `AggregateExcessDemand` + `DarkLadder` / `ScoringDealer` / AMM).
     fn run_opened_ggm_bytes(&mut self, env: &mut Env, raw: &[u8], bits: Option<u64>) -> Result<(), String> {
+        let paid_for = |takes: u64| if bits.is_some_and(|b| takes > b) { Err("more trace bits than it paid for".to_string()) } else { Ok(()) };
         if let Ok(sp) = SealedPayload::from_bytes(raw) {
+            // The contract's or the agent's leg, and the prize that leaves; a letter's leg; and the directory's for a name.
+            paid_for(match &sp {
+                SealedPayload::CombinatorialIntent { .. } => 0,
+                SealedPayload::ZoleanSupercompilerBounty { .. } => transfer_bits(1, 1),
+                SealedPayload::SovereignAgentTurn { .. } | SealedPayload::ObliviousHandleClaim { .. } => transfer_bits(1, 0),
+            })?;
             return match sp {
                 // Saying that it was taken would be a lie: nothing here clears one.
                 SealedPayload::CombinatorialIntent { .. } => Err("no venue of this ledger clears an intent on several markets yet".into()),
@@ -5104,18 +5128,19 @@ impl Draft {
             };
         }
         let a: MempoolAction = serde_json::from_slice(raw).map_err(why)?;
-        if let Some(bits) = bits {
-            let takes = match &a {
+        if bits.is_some() {
+            paid_for(match &a {
                 MempoolAction::TransferOrExit { to, exit_recipient_hex, .. } => {
                     transfer_bits(1 + to.iter().len(), exit_recipient_hex.iter().len())
                 }
                 MempoolAction::Market { act } => markets::sealed_bits(env, act, self.w.slot())?,
                 MempoolAction::FissionOrder { .. } | MempoolAction::FlowCurveOrder { .. } => trace_bits(4, 0),
                 _ => return Err("not a supported sealed action".into()),
-            };
-            if takes > bits {
-                return Err("more trace bits than it paid for".into());
-            }
+            })?;
+        }
+        if let Err(e) = env.judges(&a, &self.w.state.admitted) {
+            self.unjudged = Some(e.clone());
+            return Err(e);
         }
         self.may_take(env, &a)?;
         match &a {
@@ -5180,16 +5205,25 @@ fn tried_with<R, T: Clone>(
         alone.batch.run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
         all_shown(env, alone.batch.claims(), &alone.proofs, Some(&alone.batches))
     });
-    let good = if env.is_told() { Ok(()) } else { env.unnoted(alone) };
+    let good = if env.is_told() {
+        Ok(())
+    } else {
+        // What an action brings when it is tried is not there yet.
+        let had = (env.world.doors.clone(), env.world.evm_circuits.clone());
+        let good = env.unnoted(alone);
+        (env.world.doors, env.world.evm_circuits) = had;
+        good
+    };
     env.checked(|| good)?;
     env.takes()?;
-    w.try_append(|next| {
+    let r = w.try_append(|next| {
         let r = f(env, next, input)?;
-        next.state.shown_to(env);
         next.fits(env)?;
         finish(env)?;
         Ok(r)
-    })
+    })?;
+    w.state.shown_to(env);
+    Ok(r)
 }
 
 /// Whether `proofs` show the claims, as whoever receives the proved batch asks it: from the bytes that go to the others.
@@ -5208,8 +5242,35 @@ fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof], memo: Option<&ev
 
 // --- A whole batch ---
 
+/// What a batch's claims are checked by, beside the batch: the doors that were open in the course of it, and the circuits, the brains and the other chains as its state had them. Its proof comes when the next
+/// batches are made, and by then the issuer may have spoken.
+#[derive(Clone)]
+struct Known {
+    doors: BTreeMap<Digest, Vec<OpenDoor>>,
+    evm_circuits: BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
+    brains: BTreeMap<Digest, Arc<Brain>>,
+    seen: panzk_zkvm::solana_squared::market_evidence::Seen,
+}
+
+impl Known {
+    fn of(world: &World) -> Self {
+        Known { doors: world.doors.clone(), evm_circuits: world.evm_circuits.clone(), brains: world.agents.brains.clone(), seen: world.seen.clone() }
+    }
+
+    fn put(self, world: &mut World) -> Self {
+        Known {
+            doors: std::mem::replace(&mut world.doors, self.doors),
+            evm_circuits: std::mem::replace(&mut world.evm_circuits, self.evm_circuits),
+            brains: std::mem::replace(&mut world.agents.brains, self.brains),
+            seen: std::mem::replace(&mut world.seen, self.seen),
+        }
+    }
+}
+
 /// A batch with its header, before it is proved.
 pub struct Assembled {
+    /// None where it leaves nothing to be shown.
+    known: Option<Known>,
     /// Only when the replay script omits idle orders. Settlement still
     /// names exactly the inputs the seats saw, never the replay receipts.
     original_inputs: Option<Vec<u8>>,
@@ -5255,7 +5316,16 @@ impl Assembled {
     /// the others can read. Nobody signs the header of one that cannot, so it is asked before a batch is proposed, and before it is promised.
     pub fn provable(&self, env: &mut Env, public: &PublicPart) -> Result<(), String> {
         self.tape.run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
-        env.with_tables(public, |env| all_shown(env, self.batch.claims(), &self.proofs, None))
+        self.as_made(env, public, |env| all_shown(env, self.batch.claims(), &self.proofs, None))
+    }
+
+    /// Do `f`, which checks what this batch of `public` leaves to be shown, with what the node knew when the batch was made, whatever it made since.
+    pub(crate) fn as_made<R>(&self, env: &mut Env, public: &PublicPart, f: impl FnOnce(&mut Env) -> R) -> R {
+        let Some(known) = &self.known else { return env.with_tables(public, f) };
+        let now = known.clone().put(&mut env.world);
+        let r = env.with_tables(public, f);
+        now.put(&mut env.world);
+        r
     }
 
     /// The chain of the unified log up to this batch: L1's entries that it takes, and then its inputs as the seats seal them ([`batch_seal`]).
@@ -5366,7 +5436,8 @@ pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Un
     let Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings } = made;
     let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: env.drawn, checks, epoch_openings };
     let after = after(env, pre, public, state, &header, &script, flow.as_ref(), &idle);
-    Ok(Assembled { original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid, flow_owed })
+    let known = (!batch.claims().is_empty()).then(|| Known::of(&env.world));
+    Ok(Assembled { known, original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid, flow_owed })
 }
 
 /// The state after the batch with the certified header `h`, by its script: what [`assemble`] made, with none of its checks. Who has it from somebody else compares its [`DeskState::made`] with the one
@@ -5580,10 +5651,8 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     if replay.is_none() {
         env.check_custody_openings(pre.seq, public)?;
     }
-    // A node that cannot check a payment says so. If it left the payment out, it would make another batch than the others.
-    if !env.is_told() && public.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) && !env.lacks(&pre.admitted)?.is_empty() {
-        return Err("a treasury pays under a circuit whose certificate this node lacks".into());
-    }
+    // A node that cannot check a payment says so. If it left the payment out, it would make another batch than the others. What is sealed is asked the same when it is opened.
+    public.items.iter().try_for_each(|i| env.judges(&i.action, &pre.admitted))?;
     // Deterministic total `TurnSys` batch execution order:
     // (1) L1 inbox entries in the order they were posted.
     let next = public.entries().ok().filter(|_| public.inbox == pre.ledger.inbox).unwrap_or_default();
@@ -5670,6 +5739,10 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         .zip(paid)
         .map(|(b, paid)| paid && b.holds.as_ref().is_some_and(|p| d.run_blind(env, b.order.bits, p).is_ok()))
         .collect();
+
+    if let Some(e) = d.unjudged.take() {
+        return Err(e);
+    }
 
     // (4) FlowCurve homomorphic `AggregateExcessDemand` reconstruction + venue clearing (`DarkLadder` / `ScoringDealer` / AMM)
     let rollback = (!d.swaps.is_empty() || !d.trades.is_empty()).then(|| (d.w.clone(), d.results.clone()));
@@ -5884,6 +5957,7 @@ mod tests {
     mod naming;
     mod doors_tests;
     mod flow_orders_tests;
+    mod locked_generated;
     mod locked_tests;
     mod proved_tests;
     mod work_parity;

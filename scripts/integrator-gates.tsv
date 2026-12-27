@@ -1153,3 +1153,4 @@ ssq-prop-fission	panzk-zkvm	lib	-	fission_properties::	light	-	-
 ssq-prop-forks	solana-squared-node	lib	-	samasika_properties::	light	-	-
 ssq-prop-log	solana-squared-node	lib	-	durable_properties::	light	-	-
 ssq-way-out	solana-squared-node	lib	-	l1::way_out::tests::each_owner_has_theirs_out_of_a_frozen_proof_vault	light	-	--nocapture
+ssq-locked-batches	solana-squared-node	lib	-	book::tests::locked_generated:: a_step_through_a_door what_comes_in_at_a_door a_sealed_payment_that_a_node a_batch_is_of_the_state a_blind_name_pays	light	SSQ_BOOK_CASES=150	--nocapture
