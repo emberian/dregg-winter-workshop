@@ -11,8 +11,8 @@ import SolanaLift.Ran.SystemRequests
 `History` is a list of transactions of the specification, `Svm.runInstructions` each, with whatever became of the accounts between them, from the day that the program was deployed; and the runs of the program that there were in them, the
 last first. `Event.past` is such a run as the vault's proofs have it.
 
-A run is a run on the older account layout, of the emitted file (`Fair`). What `Fair` and `History` ask is what no program's text says: what is in the program's account, what the runtime keeps of every table, what the token programs do, who
-signs, and what was certified.
+A run is a run on the older account layout, of the emitted file (`Fair`). What `Fair` and `History` ask is what no program's text says: what is in the program's account, what the runtime keeps of every table, what the token programs do, and who
+signs.
 -/
 
 namespace SolanaLift.Ran
@@ -87,13 +87,12 @@ variable (out : Assembled) (Q : Asked) (I : Svm.Pubkey) (Vs : Dg → Prop)
 /-- An address of one of the vaults, or of one of their records. -/
 def Ours (k : Svm.Pubkey) : Prop := ¬ Nowhere anyDay Q (dgK I) Vs (dgK k)
 
-/-- **What is said of a run by others than the runtime**, in the words of the vault's proofs: `made`, that an account which it made at the address of a record has that record's name, for an address is the hash of a name; `asked`, that `Q`
-has what its input opens; and `certified`, that a header which was certified for a vault without a step ledger is of some exits. -/
+/-- **What is said of a run by others than the runtime**, in the words of the vault's proofs: `made`, that an account which it made at the address of a record has that record's name, for an address is the hash of a name; and `asked`, that `Q`
+has what its input opens. -/
 structure Words (r : Past_) : Prop where
   made : ∀ {m u : Sbpf.GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks r.runtime r.input m → Began r.input m c A L D l → Leaves_ r.runtime m u → ∀ i, i < c → (Acc.mk m (A i)).nobodys → (Acc.mk u (A i)).own (dgK I) → ∀ V, Vs V →
     ∀ {t : Kind} {n : Nat}, At anyDay Q (dgK I) V t n (keyOf_ m A i) → (Acc.mk u (A i)).w 0 = some (Kit.word t.tag)
   asked : ∀ {m : Sbpf.GuestMem}, Walks r.runtime r.input m → ∀ o p y, input ≤ o → o < 2 ^ 41 → input ≤ p → wd m p = some y → ∀ b ∈ openBlocks m o y.toNat, Q b.1 b.2
-  certified : ∀ {m : Sbpf.GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks r.runtime r.input m → Began r.input m c A L D l → (at_ tagAt).val m = some (.ofNat Settle.opSettle) → Settle.HeaderSays keccak m c A D
   /-- `Vs` has every vault that there is. -/
   begun : ∀ d, IsVault (r.after d) (dgK I) → Vs d
 

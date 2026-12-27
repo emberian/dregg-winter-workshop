@@ -147,7 +147,7 @@ theorem course_life_v3 (x : Event) (v3 : out.prog.version = .v3) (fitB : Fit x.b
   have name : ∀ i, i < c → ∃ k a, x.course.table.keys[idxOf x.course.instr i]? = some k ∧ x.course.table.accounts[idxOf x.course.instr i]? = some a ∧ keyOf_ m A i = dgK k := fun i hi => by
     obtain ⟨k, a, hk, ha⟩ := idx_there l (cn ▸ hi); exact ⟨k, a, hk, ha, f.key i k hi hk⟩
   have Sm : ∀ i, i < c → Sound ⟨m, A i⟩ := fun i hi => ⟨Bg.flat, (f.low i hi).1, (f.low i hi).2⟩
-  refine ⟨f.prog I own, f.whole, fun i j hi hj e => ?_, fun i hi => ?_, fun i hi lt y hy => ?_, fun u lv i hi no own' V hV t n a => ?_, fun i hi s hs ne => ?_, fc.words.asked wk, fun i hi => ?_, fun d no => ?_, after.sound, fc.words.certified wk Bg⟩
+  refine ⟨f.prog I own, f.whole, fun i j hi hj e => ?_, fun i hi => ?_, fun i hi lt y hy => ?_, fun u lv i hi no own' V hV t n a => ?_, fun i hi s hs ne => ?_, fc.words.asked wk, fun i hi => ?_, fun d no => ?_, after.sound⟩
   · obtain ⟨k1, a1, h1, -, e1⟩ := name i hi
     obtain ⟨k2, a2, h2, -, e2⟩ := name j hj
     rw [e1, e2] at e

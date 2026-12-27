@@ -390,7 +390,7 @@ def takenSum : Stm := .all [
 
 /-- Data: the header; then the number of the instruction with the signatures and the roster, or in a vault of the stakers the digest of the block, or in one of entries alone nothing; and last the digests of the
 batches before the header's that have not settled, in order. Accounts: prover (signer), vault, batch record, the record of the last entry taken, that of the first left behind, instructions sysvar, System program, and
-the check, when the vault names a step ledger. Whoever has these settles the batches. -/
+the check. Every settlement requires a checked proof. Whoever has these settles the batches. -/
 def settle : Stm :=
   let v := vault
   .all [
@@ -407,9 +407,8 @@ def settle : Stm :=
     .unless (eq (w1 v (aData + vEntries)) 1) <| .all [
       certified,
       put yFound (.bin .or (.bin .or (field v vExecution) (field v (vExecution + 8))) (.bin .or (field v (vExecution + 16)) (field v (vExecution + 24)))),
-      -- Its committee's word is on what this one header says, and that is not what the others pay.
-      .unless (ne (at_ yFound) 0) <| .all [must 638 (eq (at_ countAt) 7), must 644 (eq (at_ zMany) 0), put zTotal (w8 ixd hTotal), copy 32 (lit zRoot) ixd 0 hExits, put zSettler (at_ zProver + lit aKey)],
-      .unless (eq (at_ yFound) 0) <| .all [must 639 (eq (at_ countAt) 8), put yCheck (acct 7), proved]],
+      must 638 (ne (at_ yFound) 0),
+      must 639 (eq (at_ countAt) 8), put yCheck (acct 7), proved],
     clock, put zNow slotNow, tipTests, waitTests, takenSum,
     -- What is paid is covered by what batches took in.
     must 640 (le (at_ zTotal) (.lit 0xffffffffffffffff - field v vExited)), put zSum2 (field v vExited + at_ zTotal), must 641 (le (at_ zSum2) (at_ zSum)),

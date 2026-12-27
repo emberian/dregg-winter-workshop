@@ -47,7 +47,7 @@ def Met (S₀ : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked) (I : Dg
 structure Handled (Tx : Acc → Prop) (K : List UInt8 → Nat → UInt64) (Q : Asked) (N : Native Unit) : Prop where
   kept : ∀ {S : Runtime}, Tidy' S → SystemDoes S → Hashes S K → ∀ (vault : Dg) {op v : Nat} {s : Stm}, (op, v) ∈ onVault → (op, s) ∈ handlers → op ≠ Settle.opSettle → Kept turbo N vault S Tx K Q v s
   settle : ∀ {S : Runtime}, Tidy' S → SystemDoes S → Hashes S K → ∀ vault : Dg,
-    KeptWhen (fun g c A D _ => Settle.HeaderSays K g c A D) turbo N vault S Tx K Q 1 Settle.settle
+    Kept turbo N vault S Tx K Q 1 Settle.settle
 
 /-- **What a life carries of each vault's port**: `J` holds of the port that a vault is opened with, and every run of this life that takes a vault from one port to another by an instruction of the model keeps it.
 It says `Since` at least. What else it says is for whoever uses the theorem to choose: `Since` alone does not know which run made a step, and a settlement there may put any root. -/
@@ -605,7 +605,7 @@ theorem ran_feet {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I
       · have hs : x = (Settle.opSettle, Settle.settle) := handler_is hx (by simp only [handlers, List.mem_cons, true_or, or_true]) (congrArg UInt64.ofNat es)
         subst hs
         obtain rfl : v' = 1 := one_vault _ hv' (Settle.opSettle, 1) (by decide) rfl
-        exact hd.settle T Y host.hashes (keyOf_ m A 1) B r set nz' tx (tn.certified t) (Nat.le_trans le on) host.clock (car.since since) bk.mine (early.slots on host.clock hn ht) held seat right
+        exact hd.settle T Y host.hashes (keyOf_ m A 1) B r set nz' tx (Nat.le_trans le on) host.clock (car.since since) bk.mine (early.slots on host.clock hn ht) held seat right
       · exact hd.kept T Y host.hashes (keyOf_ m A v') hv' (show (x.1, x.2) ∈ handlers from hx) es B r set nz' tx (Nat.le_trans le on) host.clock (car.since since) bk.mine (early.slots on host.clock hn ht) held seat right
     rcases all with clash | ⟨P', Bs', ps, step, mine, held', seat', same, right', beside, foot⟩
     · exact .inl ⟨_, List.mem_cons_self, m, c, A, L, D, l, v', P, Bs, rent, more, wks, B, lt, bk, clash⟩

@@ -548,7 +548,6 @@
       "fields": {
         "made": "trust [HASH-COLLISION]: an account made at the address of a record has that record's name",
         "asked": "run: what the input opens is among what the statement counts as hashed",
-        "certified": "trust [HONEST-SIGNER]: a header certified for a vault without a step ledger is of some exits",
         "begun": "run: the set of vaults has each one there is"
       }
     },

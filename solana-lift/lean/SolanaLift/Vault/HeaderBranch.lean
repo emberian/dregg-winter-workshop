@@ -1,14 +1,16 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.SettledKept
+import SolanaLift.Vault.OpenKept
 import Dsig.Tooth
 
 /-!
-# The header premise of a settlement
+# Proof-only settlement and opening invariants
 
-The settlement with a check has eight accounts. A nonzero word of the
-vault's execution identity also excludes the certificate-only case. The
-only remaining branch, seven accounts and a zero identity, still needs an
-opening of the certified header to exits.
+Every accepted `OPEN` writes a nonzero execution identity (`vExecution ≠ 0`) and a nonzero wind
+window (`vWindSlots ≠ 0`). Every accepted `SETTLE` takes eight accounts (`c = 8`), uses the eighth
+account as a checked proof (`Telling`), and—for committee or staker vaults—requires a nonzero
+execution identity (`vExecution ≠ 0`). The seven-account unproved committee-word settlement branch
+is retired, so no header-opening assumption (`HeaderSays` / `Words.certified`) enters any theorem.
 -/
 
 namespace SolanaLift.Vault.Settle
@@ -18,83 +20,112 @@ set_option autoImplicit false
 
 variable {K : List UInt8 → Nat → UInt64} {g : GuestMem} {c D : Nat} {A : Nat → Nat}
 
-/-- The nonzero word must actually be present in the four-word identity.
-A failed read is not evidence of a nonzero identity. -/
-theorem headerSays_of_checked
-    (checked : c = 8 ∨ ∃ j, j < 4 ∧ ∃ x, dw g (A 1) (vExecution + 8 * j) = some x ∧ x ≠ 0) :
-    HeaderSays K g c A D := by
-  intro seven zero
-  rcases checked with eight | ⟨j, hj, x, read, nonzero⟩
-  · omega
-  · exact absurd (Option.some.inj (read.symm.trans (zero j hj))) nonzero
+/-- Every accepted settlement has eight accounts. -/
+theorem settle_requires_eight {S : Runtime} (T : Tidy' S) (Y : SystemDoes S)
+    {g0 g' : GuestMem} {l n : Nat} {L : Nat → Nat}
+    (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) 1 g = .ok g') :
+    c = 8 :=
+  settle_count T Y B r
 
-/-- The books follow from the run and the check, without any promise
-about who signed the header or what exits they certified. -/
-theorem settle_kept_of_checked {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K)
-    {H : Comp} {N : Native Unit} {vault : Dg} {Q : Asked} {Tx : Acc → Prop}
-    (told : ∀ x, Tx x → ∃ es, Telling K x.g x.a es) :
-    KeptWhen (fun g c A _ _ => c = 8 ∨
-      ∃ j, j < 4 ∧ ∃ x, dw g (A 1) (vExecution + 8 * j) = some x ∧ x ≠ 0)
-      H N vault S Tx K Q 1 settle := by
-  intro g0 g g' c D l n A L B r st nz chk checked
-  exact settle_kept T Y hK told B r st nz chk (headerSays_of_checked checked)
-
-/-- A successful checked settlement actually has the eighth account.
-The program checks its owner and tag. The history of that account therefore
-supplies the batch of exits without a header-opening assumption. -/
+/-- Every accepted settlement has the eighth account and checks its owner and tag.
+The history of that account supplies the batch of exits unconditionally, without any
+header-opening or honest-certifier assumption. -/
 theorem settle_checked_source {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K)
     {Q : Asked} {g0 g' : GuestMem} {l n : Nat} {L : Nat → Nat}
     (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) 1 g = .ok g')
     (st : Setting S Q g g' c A D l 1)
     (history : ∀ i, i < c → (Acc.mk g (A i)).own (progOf g D l) →
-      (Acc.mk g (A i)).w 0 = some checkTag → CheckLife S g (A i))
-    (checked : c = 8 ∨ ∃ j, j < 4 ∧ ∃ x, dw g (A 1) (vExecution + 8 * j) = some x ∧ x ≠ 0) :
+      (Acc.mk g (A i)).w 0 = some checkTag → CheckLife S g (A i)) :
     c = 8 ∧ ∃ es, Telling K g (A 7) es := by
-  obtain ⟨Ks, who, o, ε, -, -, -, says, -, lt, -, eb, ex, e0, H', log, evs, -⟩ := settle_ran T Y B r
-  rcases says with ⟨rfl, rfl, says⟩ | ⟨rfl, rfl, says⟩
-  · rcases checked with bad | ⟨j, hj, x, read, ne⟩
-    · cases bad
-    simp only [says7, Bool.and_eq_true] at says
-    obtain ⟨⟨⟨says, nl⟩, -⟩, -⟩ := says
-    have R := ran_of B st lt says eb ex e0 H' log evs
-    have w1 : who 1 = 1 := by
-      simp only [settledSays, Bool.and_eq_true, decide_eq_true_eq] at says
-      exact says.1.1.1.1.1.1.1.2
-    have p1 := placeIn (Ks := K7) (who := who) B e0 eb (j := 1) (by decide) (by decide) w1
-    obtain ⟨z0, z1, z2, z3⟩ := or_none (R.eq nl)
-    have old := p1.old st.whole B (o := aData + (vExecution + 8 * j))
-      (by have : vExecution = 578 := rfl; have : aData = 88 := rfl; omega)
-    exfalso
-    apply ne
-    refine (Option.some.inj (read.symm.trans old)).trans ?_
-    rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl
-    · exact z0
-    · exact z1
-    · exact z2
-    · exact z3
-  · simp only [says8, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at says
-    obtain ⟨_, _, _, rt, _⟩ := says
-    simp only [rootIs, Bool.and_eq_true] at rt
-    obtain ⟨own, tag⟩ := named_ok st.whole B H' e0 eb (by decide) rt.1.1.1.1.1.1
-    exact ⟨rfl, check_told T hK (history 7 (by decide) own tag)⟩
+  obtain ⟨who, o, ε, -, -, -, rfl, says, -, -, -, eb, -, e0, H', -, -, -⟩ := settle_ran T Y B r
+  simp only [says8, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at says
+  obtain ⟨_, _, _, rt, _⟩ := says
+  simp only [rootIs, Bool.and_eq_true] at rt
+  obtain ⟨own, tag⟩ := named_ok st.whole B H' e0 eb (by decide) rt.1.1.1.1.1.1
+  exact ⟨rfl, check_told T hK (history 7 (by decide) own tag)⟩
 
-/-- A certificate without a ledger still has to commit to an actual batch. -/
-theorem headerSays_certificate
-    (zero : ∀ j, j < 4 → dw g (A 1) (vExecution + 8 * j) = some 0) :
-    HeaderSays K g 7 A D ↔ ∃ es, HeaderOf K g (A 1) D es :=
-  ⟨fun word => word rfl zero, fun batch _ _ => batch⟩
+/-- Every accepted settlement on a non-entries-alone vault has a nonzero execution identity. -/
+theorem settle_requires_execution {S : Runtime} (T : Tidy' S) (Y : SystemDoes S)
+    {Q : Asked} {g0 g' : GuestMem} {l n : Nat} {L : Nat → Nat}
+    (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) 1 g = .ok g')
+    (st : Setting S Q g g' c A D l 1)
+    {b : UInt64} (entries : g.load .b1 (.ofNat (A 1 + (aData + vEntries))) = some b) (notEntries : b ≠ 1) :
+    ∃ j, j < 4 ∧ ∃ x, dw g (A 1) (vExecution + 8 * j) = some x ∧ x ≠ 0 := by
+  obtain ⟨who, o, ε, -, -, -, rfl, says, -, -, -, eb, -, e0, H', -, -, -⟩ := settle_ran T Y B r
+  simp only [says8, hasLedger, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, List.any_eq_true] at says
+  obtain ⟨⟨⟨-, hl⟩, -⟩, _, _, _, s8⟩ := says
+  have w1 : who 1 = 1 := by
+    simp only [settledSays, Bool.and_eq_true, decide_eq_true_eq] at s8
+    exact s8.1.1.1.1.1.1.1.2
+  have p1 := placeIn (Ks := K8) (who := who) B e0 eb (j := 1) (by decide) (by decide) w1
+  rcases hl with ent | nz
+  · exfalso
+    have f := H'.fact (of_decide_eq_true ent)
+    simp only [Fact.holds, evalJcc64, bne_eq_false_iff_eq] at f
+    have v : (V.old .b1 2 (aData + vEntries)).val ε = b := by
+      show (ε.g0.load .b1 (.ofNat (ε.base 2 + (aData + vEntries)))).getD 0 = b
+      rw [p1.start, p1.base, show g.load .b1 (.ofNat (A 1 + (aData + vEntries))) = some b from entries]; rfl
+    rw [v] at f
+    exact notEntries f
+  · have f := H'.fact (of_decide_eq_true nz)
+    simp only [Fact.holds, evalJcc64, bne_iff_ne] at f
+    have old : ∀ j, j < 4 → dw g (A 1) (vExecution + 8 * j) = some ((was 2 (vExecution + 8 * j)).val ε) := fun j hj =>
+      p1.old st.whole B (o := aData + (vExecution + 8 * j)) (by have : vExecution = 578 := rfl; have : aData = 88 := rfl; omega)
+    exact Classical.byContradiction fun none_ => f <| by
+      have z : ∀ j, j < 4 → (was 2 (vExecution + 8 * j)).val ε = 0 := fun j hj =>
+        Classical.byContradiction fun h => none_ ⟨j, hj, _, old j hj, h⟩
+      show ((was 2 (vExecution + 8 * 0)).val ε ||| (was 2 (vExecution + 8 * 1)).val ε) ||| ((was 2 (vExecution + 8 * 2)).val ε ||| (was 2 (vExecution + 8 * 3)).val ε) = 0
+      rw [z 0 (by decide), z 1 (by decide), z 2 (by decide), z 3 (by decide)]
+      rfl
 
-/-- Erasing the exit total refutes the certificate-only premise. -/
-#tooth tooth_header_without_total :
-    (∀ j, j < 4 → dw g (A 1) (vExecution + 8 * j) = some 0) →
-    wd g (D + hTotal) = none → ¬ HeaderSays K g 7 A D := by
-  intro zero missing word
-  obtain ⟨_, header⟩ := (headerSays_certificate zero).mp word
-  obtain ⟨_, read, _⟩ := header.total
-  rw [missing] at read
-  cases read
+/-- No stranger can open a vault with a zero execution identity or a zero wind window. -/
+theorem open_requires_execution {S : Runtime} (T : Tidy' S) (Y : SystemDoes S)
+    {g0 g' : GuestMem} {l n : Nat} {L : Nat → Nat}
+    (B : Began g0 g c A L D l) (W : Whole g D l)
+    (r : Life.open_.eval S statements (n + 1) 1 g = .ok g') :
+    (∃ j, j < 4 ∧ ∃ x, dw g' (A 1) (vExecution + 8 * j) = some x ∧ x ≠ 0) ∧
+    (∃ w, dw g' (A 1) vWindSlots = some w ∧ w ≠ 0) :=
+  open_has_execution T Y B W r
 
-#assert_std_axioms headerSays_of_checked settle_kept_of_checked settle_checked_source
-  headerSays_certificate tooth_header_without_total
+/-- A seven-account settlement is always refused. -/
+#tooth tooth_settle_rejects_seven :
+    ∀ {S : Runtime}, Tidy' S → SystemDoes S → ∀ {g0 g' : GuestMem} {l n : Nat} {L : Nat → Nat},
+      Began g0 g 7 A L D l → settle.eval S statements (n + 1) 1 g ≠ .ok g' := by
+  intro S T Y g0 g' l n L B r
+  exact absurd (settle_requires_eight T Y B r) (by decide)
+
+/-- A non-entries vault with a zero execution identity can never settle. -/
+#tooth tooth_settle_rejects_zero_execution :
+    ∀ {S : Runtime}, Tidy' S → SystemDoes S → ∀ {Q : Asked} {g0 g' : GuestMem} {l n : Nat} {L : Nat → Nat},
+      Began g0 g c A L D l → Setting S Q g g' c A D l 1 →
+      g.load .b1 (.ofNat (A 1 + (aData + vEntries))) = some 0 →
+      (∀ j, j < 4 → dw g (A 1) (vExecution + 8 * j) = some 0) →
+      settle.eval S statements (n + 1) 1 g ≠ .ok g' := by
+  intro S T Y Q g0 g' l n L B st ent zero r
+  obtain ⟨j, hj, x, read, ne⟩ := settle_requires_execution T Y B r st ent (by decide)
+  exact ne (Option.some.inj (read.symm.trans (zero j hj)))
+
+/-- `OPEN` never leaves a vault with an all-zero execution identity. -/
+#tooth tooth_open_rejects_zero_execution :
+    ∀ {S : Runtime}, Tidy' S → SystemDoes S → ∀ {g0 g' : GuestMem} {l n : Nat} {L : Nat → Nat},
+      Began g0 g c A L D l → Whole g D l →
+      (∀ j, j < 4 → dw g' (A 1) (vExecution + 8 * j) = some 0) →
+      Life.open_.eval S statements (n + 1) 1 g ≠ .ok g' := by
+  intro S T Y g0 g' l n L B W zero r
+  obtain ⟨⟨j, hj, x, read, ne⟩, _⟩ := open_requires_execution T Y B W r
+  exact ne (Option.some.inj (read.symm.trans (zero j hj)))
+
+/-- `OPEN` never leaves a vault with a zero wind window. -/
+#tooth tooth_open_rejects_zero_wind :
+    ∀ {S : Runtime}, Tidy' S → SystemDoes S → ∀ {g0 g' : GuestMem} {l n : Nat} {L : Nat → Nat},
+      Began g0 g c A L D l → Whole g D l →
+      dw g' (A 1) vWindSlots = some 0 →
+      Life.open_.eval S statements (n + 1) 1 g ≠ .ok g' := by
+  intro S T Y g0 g' l n L B W zero r
+  obtain ⟨_, ⟨w, read, ne⟩⟩ := open_requires_execution T Y B W r
+  exact ne (Option.some.inj (read.symm.trans zero))
+
+#assert_std_axioms settle_requires_eight settle_checked_source settle_requires_execution open_requires_execution
+  tooth_settle_rejects_seven tooth_settle_rejects_zero_execution tooth_open_rejects_zero_execution tooth_open_rejects_zero_wind
 
 end SolanaLift.Vault.Settle

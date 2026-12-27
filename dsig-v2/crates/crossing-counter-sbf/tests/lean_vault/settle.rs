@@ -332,7 +332,7 @@ fn which_batches_settle_together() {
     let h = Header { prev_state: header(&b, &of).prev_state, ..h };
     assert_eq!(settle(&mut b, &h), Err(Some(478)));
 
-    // Entries alone, and a vault that names no step ledger, settle one after another.
+    // Entries alone settles one batch at a time; Lean's vault refuses committee/staker settlement without a step-ledger execution identity (check 638).
     let (mut b, of) = checked(Kind::Entries);
     let (h, between) = together(&b, &of, 3);
     assert_eq!(settle_after(&mut b, &h, &between), Err(Some(635)));
@@ -340,10 +340,11 @@ fn which_batches_settle_together() {
     b.vault_put(V_EXECUTION, &[0; 32]);
     let (h, between) = together(&b, &of, 3);
     let (before, a, d) = settlement(&mut b, &h);
-    assert_eq!(b.send(&before, a[..7].to_vec(), [&d[..], between.as_flattened()].concat(), &[]), Err(Some(644)));
+    assert_eq!(node::send_lean(&mut b, PROGRAM, &before, a[..7].to_vec(), [&d[..], between.as_flattened()].concat(), &[]), Err(Some(638)));
     let h = header(&b, &of);
     let (before, a, d) = settlement(&mut b, &h);
-    b.send(&before, a[..7].to_vec(), d, &[]).unwrap();
+    assert_eq!(node::send_lean(&mut b, PROGRAM, &before, a[..7].to_vec(), d.clone(), &[]), Err(Some(638)));
+    assert_eq!(node::send_lean(&mut b, PROGRAM, &before, a, d, &[]), Err(Some(638)));
 }
 
 #[test]

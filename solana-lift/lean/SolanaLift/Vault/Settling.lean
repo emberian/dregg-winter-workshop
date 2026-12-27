@@ -330,7 +330,7 @@ theorem anyone_settles {out : Assembled} (b : build = .ok out) (names : Names S�
   have signs : ∀ (j : Nat) k w, ns[j]? = some (Passed.new k true w) → Nowhere S₀ Q I Vs k :=
     fun j k w h => by rw [(signer.only j k w h).2]; exact quiet
   obtain ⟨g', m, B, Wm, t, _, result⟩ := one_more_using b names life st on host N d (op := Settle.opSettle) (v := 1) (s := Settle.settle)
-    (C := fun _ _ _ _ _ => False) (by decide +kernel) (fun _ => by omega) op here iv signs heard (fun {m u} B Wm wk lv i hi no _ U hU t n a => by
+    (C := fun _ _ _ _ _ => False) (by decide +kernel) op here iv signs heard (fun {m u} B Wm wk lv i hi no _ U hU t n a => by
       obtain ⟨j, x, s, w, h1, h2, h3, sh, fu⟩ := began_shows N d B hi
       rw [h3] at a
       rcases free j x s w h1 ((sh.like B.flat fu).1.nobodys_.1 no) with f | ⟨rfl, some_, f⟩
@@ -346,10 +346,10 @@ theorem anyone_settles {out : Assembled} (b : build = .ok out) (names : Names S�
       intro m u n r B eval
       dsimp only
       intro setting _ tx held seat right
-      have source : BatchSource K m ns.length (headOf W ns) (dataOf W ns) es :=
-        .inr ⟨eight, (due B).check.told⟩
+      have source : BatchSource K m ns.length (headOf W ns) es :=
+        ⟨eight, (due B).check.told⟩
       have all := (settle_run T Y host.hashes (Tx := WasTold K) (fun _ h => h) B eval setting tx
-        (fun seven => by omega) host.clock since bk.mine held seat right).2 es source
+        host.clock since bk.mine held seat right).2 es source
       rw [eight] at all
       obtain ⟨act, rest⟩ := (due B).step seat all
       refine .inr ⟨post m, Bs ++ [es], [], ⟨rfl, rfl, rfl, act⟩, ?_⟩

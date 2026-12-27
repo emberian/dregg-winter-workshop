@@ -608,14 +608,9 @@ end
 header's; the last has the header's digest; and the trail that the vault then has is the one that it had, gone on over what the history has at those places (`Recorded`). -/
 theorem settle_history {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {K : List UInt8 → Nat → UInt64} (hK : Hashes S K) {Q : Asked} {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l)
     (r : settle.eval S statements (n + 1) 1 g = .ok g') (st : Setting S Q g g' c A D l 1) : ∃ s n, Recorded K g g' (A 1) D l s n := by
-  obtain ⟨Ks, who, o, ε, e, es, m, says, kt, lt, q, eb, ex, e0, H', log, evs, ee, Hm, rm⟩ := settle_ran T Y B r
-  obtain ⟨tot, rt, says, h⟩ : ∃ tot rt, settledSays Ks who tot rt o = true ∧ historyIs (regionsOf Ks who) o = true := by
-    rcases says with ⟨-, rfl, says⟩ | ⟨-, rfl, says⟩
-    · simp only [says7, Bool.and_eq_true] at says
-      exact ⟨_, _, says.1.1.1, says.2⟩
-    · simp only [says8, Bool.and_eq_true, List.any_eq_true] at says
-      obtain ⟨⟨-, h⟩, e, -, -, says⟩ := says
-      exact ⟨_, _, says, h⟩
+  obtain ⟨who, o, ε, e, es, m, -, says, kt, lt, q, eb, ex, e0, H', log, evs, ee, Hm, rm⟩ := settle_ran T Y B r
+  simp only [says8, Bool.and_eq_true, List.any_eq_true] at says
+  obtain ⟨⟨-, h⟩, e', -, -, says⟩ := says
   have R := ran_of B st lt says eb ex e0 H' log evs
   simp only [settledSays, Bool.and_eq_true, decide_eq_true_eq] at says
   have k1 := kt 1 (by decide)

@@ -29,11 +29,6 @@ structure HeaderOf (K : List UInt8 → Nat → UInt64) (g : GuestMem) (a D : Nat
   total : ∃ x, wd g (D + hTotal) = some x ∧ x.toNat = amt (Life.flows es)
   root : dgOf g (.ofNat (D + hExits)) = treeRoot (nodeH K) 8 (leaves K (dgOf g (.ofNat (a + aKey))) (wAt g (.ofNat (a + (aData + vSeq)))) es)
 
-/-- **What a vault that names no step ledger has for the exits of a batch**: the word of who certified it, that the header is of some exits. No check comes with such a settlement, so its accounts are
-seven. L1 compares nothing else with the root and the total that the header has. -/
-def HeaderSays (K : List UInt8 → Nat → UInt64) (g : GuestMem) (c : Nat) (A : Nat → Nat) (D : Nat) : Prop :=
-  c = 7 → (∀ j, j < 4 → dw g (A 1) (vExecution + 8 * j) = some 0) → ∃ es, HeaderOf K g (A 1) D es
-
 end Settle
 
 /-! ## What the runtime is asked for -/
@@ -87,8 +82,6 @@ structure Turn (S₀ S : Runtime) (K : List UInt8 → Nat → UInt64) (I : Dg) (
   after : ∀ i, i < c → W' (keyOf_ m A i) = ⟨g', A i⟩
   rest : ∀ k, (∀ i, i < c → k ≠ keyOf_ m A i) → W' k = W k
   sound : ∀ k, Sound (W' k)
-  /-- Where a vault names no step ledger, the header that was certified is of some exits. That is the word of who certified it, and not the runtime's. -/
-  certified : (at_ tagAt).val m = some (.ofNat Settle.opSettle) → Settle.HeaderSays K m c A D
 
 /-- A run that was: all accounts before it and after, its slot, the runtime, and the input. -/
 structure Past_ where

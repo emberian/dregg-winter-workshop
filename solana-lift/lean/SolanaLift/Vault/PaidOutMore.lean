@@ -260,7 +260,7 @@ theorem anyone_claims {out : Assembled} (b : build = .ok out) (names : Names S�
         · exact few who (.inr (.inr (.inr rfl))) x (b3.symm.trans hx))
     exact ⟨g', y, y', t, En', b2.symm.trans hy, by rw [← p2]; exact hy', le_⟩
   obtain ⟨g', m, B, Wm, t, -, r⟩ := one_more b names life st hn ht on host N d (op := Life.opClaim) (v := 0) (s := Life.claim)
-    (by decide +kernel) (fun e => absurd e (by decide)) hop (here := s0) iv (Kept.or (claim_kept T Y host.hashes)) (fun j x w e => by cases (only e).1) heard
+    (by decide +kernel) hop (here := s0) iv (Kept.or (claim_kept T Y host.hashes)) (fun j x w e => by cases (only e).1) heard
     (fun B _ _ _ i hi no _ _ hV' _ _ a => none_made N d (fun j x s w e z => by
       rcases (only e).2 with ⟨-, rfl⟩ | ⟨-, rfl⟩ | ⟨-, rfl⟩ | ⟨-, rfl, -⟩
       · exact absurd iv.own (z.not_own names.prog)
@@ -668,7 +668,7 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
     · rw [ite_eq_left charge]; rw [ite_eq_left (fee.mpr charge)] at eq; exact eq
     · rw [ite_eq_right charge]; rw [ite_eq_right (mt fee.mp charge)] at eq; exact eq
   obtain ⟨g', m, B, Wm, t, -, r⟩ := one_more b names life st hn ht on host N d (op := Life.opEscape) (v := 1) (s := Life.escape)
-    (by decide +kernel) (fun e => absurd e (by decide)) hop (here := s1) iv (Sure.or (escape_sure T Y nb)) (fun j x w e => by
+    (by decide +kernel) hop (here := s1) iv (Sure.or (escape_sure T Y nb)) (fun j x w e => by
       rcases only e with ⟨-, rfl⟩ | ⟨r, q⟩
       · exact signer
       · obtain ⟨rfl, hs⟩ := q rfl

@@ -104,16 +104,15 @@ def openChecks : Stm :=
     must 507 (ne (w8 ixd iWindow) 0), must 507 (le (w8 ixd iWindow) (lit maxWind)),
     -- Without a gap whoever sends more in one slot than a window of batches takes would stop them all (`tooth_many_entries_stop_a_vault_without_gaps`).
     must 524 (ne (w8 ixd iGap) 0), must 524 (le (w8 ixd iGap) (w8 ixd iWindow)),
-    -- It ends some day, and what it names is a step ledger; or it says that it does not.
-    .unless (ne (w8 ixd iWind) 0) <| allZero 508 32 ixd iExecution,
-    .unless (eq (w8 ixd iWind) 0) <| .all [must 509 (le (w8 ixd iLease) (lit maxWind)), must 509 (le (w8 ixd iWind) (lit maxWind)), must 509 (le (w8 ixd iLease + w8 ixd iWind) (lit maxWind))],
+    -- Every vault settles on proofs and ends some day, so it names a nonzero step ledger and a nonzero wind window.
+    nonzero 513 32 ixd iExecution,
+    must 508 (ne (w8 ixd iWind) 0),
+    must 509 (le (w8 ixd iLease) (lit maxWind)), must 509 (le (w8 ixd iWind) (lit maxWind)), must 509 (le (w8 ixd iLease + w8 ixd iWind) (lit maxWind)),
     -- Key holders where there is a time for them.
     must 510 (le (w1 ixd (iQueue + 42)) 1),
     .unless (ne (w8 ixd iQueue) 0) <| allZero 511 34 ixd (iQueue + 8),
     .unless (eq (w8 ixd iQueue) 0) <| .all [must 512 (le (w8 ixd iQueue) (lit maxWind)), must 512 (le (w1 ixd (iQueue + 40)) 32), must 512 (ne (w1 ixd (iQueue + 41)) 0),
       must 512 (le (w1 ixd (iQueue + 41)) (w1 ixd (iQueue + 40)))],
-    -- A vault of entries alone settles on proofs, so it names what they are of.
-    .unless (ne (w1 ixd (iQueue + 42)) 1) <| nonzero 513 32 ixd iExecution,
     -- The ledger's clock is this chain's. It may begin later.
     clock, put oNow slotNow, put oGenesis (w8 ixd iGenesis), .unless (ne (at_ oGenesis) 0) <| put oGenesis (at_ oNow),
     must 514 (ne (w8 ixd iSlotLen) 0), must 514 (le (w8 ixd iSlotLen) (lit maxSlotLen)),

@@ -256,20 +256,12 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
   have tn : Turn S₀ S K I Vs Q W (afterOf W (openSlots who V bond) u.mem) m u.mem _ _ _ _ := sent_turn N d st.sound Ed.flat wk B (fun j k w e => by
       rcases only e with ⟨-, rfl⟩ | ⟨-, q⟩
       · exact apart
-      · cases q) heard made (fun wk' B' t => by
-        exfalso
-        rw [at_val, show wd _ tagAt = wd m tagAt from (walks_same wk wk').all B.flat _ _] at t
-        rw [at_val] at tag
-        exact absurd (Option.some.inj (tag.symm.trans t)) (by decide)) wk B
+      · cases q) heard made wk B
   have turn : ∀ {m' : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S (inputOf W I (openSlots who V bond) data) m' → Began (inputOf W I (openSlots who V bond) data) m' c A L D l → Turn S₀ S K I Vs Q W (afterOf W (openSlots who V bond) u.mem) m' u.mem c A D l :=
     fun wk' B' => sent_turn N d st.sound Ed.flat wk B (fun j k w e => by
       rcases only e with ⟨-, rfl⟩ | ⟨-, q⟩
       · exact apart
-      · cases q) heard made (fun wk' B' t => by
-        exfalso
-        rw [at_val, show wd _ tagAt = wd m tagAt from (walks_same wk wk').all B.flat _ _] at t
-        rw [at_val] at tag
-        exact absurd (Option.some.inj (tag.symm.trans t)) (by decide)) wk' B'
+      · cases q) heard made wk' B'
   have eI := tn.prog
   obtain ⟨n, hr⟩ := r
   have r1 : Life.open_.eval S statements (n + 1) 1 m = .ok u.mem := hr _ (Nat.le_succ _)
@@ -511,7 +503,7 @@ theorem anyone_deposits {out : Assembled} (b : build = .ok out) (names : Names S
       rw [h2]; exact tag
     · exact absurd a ((sys U hU).2 t n')
   obtain ⟨g', m, B, Wm, t, Ed, c | ⟨next, still, stays, P', Bs', rent', ps, step, bk', on'⟩⟩ := one_more b names life st hn ht on host N d (op := Life.opDeposit) (v := 1) (s := Life.deposit)
-    (by decide) (fun e => absurd e (by decide)) hop (here := s1) iv (Sure.or (deposit_sure T Y)) (fun j x w e => by
+    (by decide) hop (here := s1) iv (Sure.or (deposit_sure T Y)) (fun j x w e => by
       rcases only e with ⟨-, rfl⟩ | ⟨-, q⟩
       · exact apart
       · cases q) heard made (fun B Wm => by obtain ⟨g', t, E, -⟩ := run B Wm; exact ⟨g', t, E⟩) En hm pays le since early bk

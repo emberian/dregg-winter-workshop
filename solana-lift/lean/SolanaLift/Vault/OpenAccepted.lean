@@ -244,7 +244,7 @@ def openAsks : List (List Fact) := shapeAsks 4 openLen ++ zeros 4 aKey ++ bondAs
 
 def openRun (d : Nat) (ss : List Stm) (a : Way) : Way × List Need := (walks (claimU id) (capOf openLen) 4000 d ss a).getD default
 /-- The checks, up to the account; the ends that a vault may choose are chosen: it ends, waits for no keys, and begins now. -/
-def openA : Way × List Need := openRun 1 (Life.open_.list.take 2) ⟨begins [0, 1, 2, 3] id, [], [], [true, false, false, true, false]⟩
+def openA : Way × List Need := openRun 1 (Life.open_.list.take 2) ⟨begins [0, 1, 2, 3] id, [], [], [false, true, false]⟩
 def openB (c3 c4 : Bool) : Way × List Need := openRun 1 [openMakes] (openA.1.bare [c3, c4, c4])
 def openC (c3 c4 : Bool) : Way × List Need := openRun 1 openTail ((openB c3 c4).1.bare [])
 
@@ -262,7 +262,7 @@ def openIs (ss : List Stm) (a : Way) (r : Way × List Need) (ok : Need → Bool)
 def openSays (c3 c4 : Bool) (b : Way) : Bool := decide (Sym.look .b8 2 aLamports b.sym.cells = some (madeLam (.ofNat (vaultLen + 128)) 7 c3 c4 2)) && rentIn 7 b.log && (tagHeld b && decide (Sym.look .b8 2 (aData + vSettled) b.sym.cells = some (.new 0)) && decide (Sym.look .b8 2 (aData + Life.vLease) b.sym.cells = some (.old .b8 rData iLease)) &&
   decide (Sym.look .b8 2 (aData + vWindSlots) b.sym.cells = some (.old .b8 rData iWind)) && b.log.any fun c => c.name = sysClock && c.args = [.lit (.ofNat clockAt)] && c.given = 0 && c.notes[0]? = some (0, clockAt - heap))
 
-theorem openA_is : openIs (Life.open_.list.take 2) ⟨begins [0, 1, 2, 3] id, [], [], [true, false, false, true, false]⟩ openA openNeedA = true := by decide +kernel
+theorem openA_is : openIs (Life.open_.list.take 2) ⟨begins [0, 1, 2, 3] id, [], [], [false, true, false]⟩ openA openNeedA = true := by decide +kernel
 theorem openB_is (c3 c4 : Bool) : openIs [openMakes] (openA.1.bare [c3, c4, c4]) (openB c3 c4) (openNeedB c3 c4) = true := by cases c3 <;> cases c4 <;> decide +kernel
 theorem openC_is (c3 c4 : Bool) : (openIs openTail ((openB c3 c4).1.bare []) (openC c3 c4) (·.isHash (claimU id) (capOf openLen)) && openSays c3 c4 (openC c3 c4).1) = true := by cases c3 <;> cases c4 <;> decide +kernel
 
@@ -311,7 +311,7 @@ theorem open_accepted (Sv : Serves S) (Py : Pays S (progOf g D openLen)) {rate y
   rw [cost] at has
   generalize h3 : (years != 0x4000000000000000) = c3
   generalize h4 : decide (lr < vaultCost per) = c4
-  have st0 := begins_stands (S := S) (K := [0, 1, 2, 3]) (who := id) B W (by decide) q [true, false, false, true, false]
+  have st0 := begins_stands (S := S) (K := [0, 1, 2, 3]) (who := id) B W (by decide) q [false, true, false]
   let Good : Env → Prop := fun ε => ε.base = baseOf A D openLen ∧ ε.g0 = g
   have grows : ∀ {ε ε' : Env} {n : Nat}, Good ε → ε.Grows ε' n → Good ε' := fun a G => ⟨G.base.trans a.1, G.g0.trans a.2⟩
   have lowD := B.walked.low; have highD := B.walked.high

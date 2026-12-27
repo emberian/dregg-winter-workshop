@@ -31,6 +31,10 @@ def headSays (o : Trail) : Bool :=
   makesWs.all (fun x => Sym.look .b8 0 (x.1 - heap) o.at_.sym.cells = some x.2) && Sym.look .b8 1 aLen o.at_.sym.cells = some (.old .b8 1 aLen) &&
   ([⟨.le, .old .b8 rData iGap, .old .b8 rData iWindow, true⟩] : List Fact) ∈ o.at_.sym.facts && ([⟨.le, .old .b8 rData iWindow, .lit (.ofNat maxWind), true⟩] : List Fact) ∈ o.at_.sym.facts &&
   Sym.look .b8 rData iGap o.at_.sym.cells = some (.old .b8 rData iGap) &&
+  ((List.range 4).map fun j => ⟨.ne, .old .b8 rData (iExecution + 8 * j), .lit 0, true⟩) ∈ o.at_.sym.facts &&
+  (List.range 4).all (fun j => Sym.look .b8 rData (iExecution + 8 * j) o.at_.sym.cells = some (.old .b8 rData (iExecution + 8 * j))) &&
+  ([⟨.ne, .old .b8 rData iWind, .lit 0, true⟩] : List Fact) ∈ o.at_.sym.facts &&
+  Sym.look .b8 rData iWind o.at_.sym.cells = some (.old .b8 rData iWind) &&
   match Sym.look .b8 0 (oGenesis - heap) o.at_.sym.cells with
   | some v => o.at_.log.any fun x => x.name = sysClock && x.args = [.lit (.ofNat clockAt)] && x.notes[0]? = some (0, clockAt - heap) && (([⟨.le, .new x.given, v, true⟩] : List Fact) ∈ o.at_.sym.facts || v = .new x.given)
   | none => false
@@ -40,7 +44,9 @@ def tailWs : List (Nat × V) := [(dataAt, .ptr rData 0), (idAt, .ptr rProg 0), (
 def unwritten : List Nat := [vDeposits, vDeposited, vInbox, vTaken, vExited, vReclaimed, vEscaped, vNext, vSeq, vResolved, vClaimed]
 def tailSays (o : Trail) : Bool :=
   unwritten.all (fun q => Sym.look .b8 2 (aData + q) o.at_.sym.cells = some (was 2 q)) && Sym.look .b1 2 (aData + vFrozen) o.at_.sym.cells = some (.old .b1 2 (aData + vFrozen)) &&
-  Sym.look .b8 2 (aData + vSettled) o.at_.sym.cells = some (.old .b8 0 (oGenesis - heap)) && Sym.look .b8 2 (aData + vGap) o.at_.sym.cells = some (.old .b8 rData iGap)
+  Sym.look .b8 2 (aData + vSettled) o.at_.sym.cells = some (.old .b8 0 (oGenesis - heap)) && Sym.look .b8 2 (aData + vGap) o.at_.sym.cells = some (.old .b8 rData iGap) &&
+  (List.range 4).all (fun j => Sym.look .b8 2 (aData + (vExecution + 8 * j)) o.at_.sym.cells = some (.old .b8 rData (iExecution + 8 * j))) &&
+  Sym.look .b8 2 (aData + vWindSlots) o.at_.sym.cells = some (.old .b8 rData iWind)
 
 theorem head_runs : (match sweep (regionsOf [0, 1] id) [] 4000 ⟨⟨begins [0, 1] id, [], openHead⟩, []⟩ with | some outs => outs.all fun o => absurd_ o.at_.sym || headSays o | none => false) = true := by decide +kernel
 theorem tail_runs : (match sweep (regionsOf [0, 1] id) [] 4000 ⟨⟨{ words tailWs with facts := [] }, [], openTail⟩, []⟩ with | some outs => outs.all tailSays | none => false) = true := by decide +kernel
@@ -51,8 +57,11 @@ theorem open_apart_runs : sweepsOf [0, 1] (fun _ => []) Life.open_ 4000 (fun who
 section
 variable {S : Runtime} {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}
 
-theorem open_port (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) (r : Life.open_.eval S statements (n + 1) 1 g = .ok g') :
-    ∃ root now start lease wind window gap rent more, Clock S now ∧ now ≤ start ∧ gap ≤ maxWind ∧ Held (fresh_ root start lease wind window gap) rent g' (A 1) ∧ Seat more (fresh_ root start lease wind window gap) [] g' (A 1) := by
+theorem open_port_full (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) (r : Life.open_.eval S statements (n + 1) 1 g = .ok g') :
+    ∃ root now start lease wind window gap rent more, Clock S now ∧ now ≤ start ∧ gap ≤ maxWind ∧
+      (∃ j, j < 4 ∧ ∃ x, dw g' (A 1) (vExecution + 8 * j) = some x ∧ x ≠ 0) ∧
+      (∃ w, dw g' (A 1) vWindSlots = some w ∧ w ≠ 0) ∧
+      Held (fresh_ root start lease wind window gap) rent g' (A 1) ∧ Seat more (fresh_ root start lease wind window gap) [] g' (A 1) := by
   have c4 : c = 4 := by obtain ⟨m, h1, -⟩ := Res.bind_ok r; exact count_is (by decide +kernel) B h1
   have lt : ∀ i ∈ [0, 1], i < c := by rw [c4]; decide
   have q : SameOf [0, 1] A id := by
@@ -96,8 +105,8 @@ theorem open_port (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
   obtain ⟨o, hm, ε, eb, ex, e0, H, log, -⟩ := sweepOf_ran T Y B lt q ho (Runs.glue r0 r1)
   have hs := List.all_eq_true.mp hr o hm
   rw [not_absurd H, Bool.false_or] at hs
-  simp only [headSays, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hs
-  obtain ⟨⟨⟨⟨⟨ws, ln⟩, f1⟩, f2⟩, gl⟩, ck⟩ := hs
+  simp only [headSays, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at hs
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨ws, ln⟩, f1⟩, f2⟩, gl⟩, fex⟩, exl⟩, fwn⟩, wnl⟩, ck⟩ := hs
   have R0 : Roomy 32768 ε.g0 := by rw [e0]; obtain ⟨y, hy⟩ := W.heap; exact roomy_of B.flat (o := 32760) (by decide) hy
   have m0 : 0 ∈ regionsOf [0, 1] id := by rw [cu]; decide
   have b1 : ε.base 1 = A 0 := by rw [eb]; exact base_acct (by decide)
@@ -171,8 +180,8 @@ theorem open_port (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
       · rw [b2]; exact s1.1
   obtain ⟨o', hm', ε', eb', -, e0', H'⟩ := sweep_words T Y F1 H.lay grd tw (fs := []) (fun _ h => by cases h) (fun _ h => by cases h) ho' r2
   have ts := List.all_eq_true.mp hr o' hm'
-  simp only [tailSays, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ts
-  obtain ⟨⟨⟨un, fz⟩, st⟩, gp⟩ := ts
+  simp only [tailSays, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at ts
+  obtain ⟨⟨⟨⟨⟨un, fz⟩, st⟩, gp⟩, exs⟩, wns⟩ := ts
   have b2' : ε'.base 2 = A 1 := by rw [eb', b2]
   have bd' : ε'.base rData = D := by rw [eb', bd]
   have b0' : ε'.base 0 = heap := by rw [eb', b0]
@@ -242,39 +251,58 @@ theorem open_port (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
       · show (ε'.g0.load .b8 (.ofNat (ε'.base 0 + (oGenesis - heap)))).getD 0 = _
         rw [b0', e0', show heap + (oGenesis - heap) = oGenesis by decide, show m1.load .b8 _ = _ from gen]; rfl
     · cases ck
+  -- Any data word preserved by `openHead` and copied to the vault keeps its original value.
+  have data_same : ∀ {q : Nat}, q < 1000 → Sym.look .b8 rData q o.at_.sym.cells = some (.old .b8 rData q) →
+      (V.old .b8 rData q).val ε' = (V.old .b8 rData q).val ε := fun {q} hq hl => by
+    have c0 := B.walked.high; have c1 := B.walked.low
+    show (ε'.g0.load .b8 (.ofNat (ε'.base rData + q))).getD 0 = (ε.g0.load .b8 (.ofNat (ε.base rData + q))).getD 0
+    rw [bd', e0', bd, e0]
+    have a : wd m1 (D + q) = wd m (D + q) := keep (by omega) fun w hw => by
+      have nums : idAt - heap = 24 := by decide
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+      rcases hw with rfl | rfl | rfl | rfl | rfl <;> simp only <;> omega
+    rw [show m1.load .b8 (.ofNat (D + q)) = m.load .b8 (.ofNat (D + q)) from a]
+    have e : ε.at_ rData q = .ofNat (D + q) := congrArg (fun a => UInt64.ofNat (a + q)) bd
+    have mr : rData ∈ regionsOf [0, 1] id := by rw [cu]; decide
+    cases z : g.load .b8 (.ofNat (D + q)) with
+    | some x =>
+      have := H.field (w := .b8) mr (by show q + 8 ≤ room rData; have : room rData = 65536 := rfl; omega) hl (y := x) (by rw [e0, e]; exact z)
+      rw [e] at this; rw [this]
+      show (ε.g0.load .b8 (ε.at_ rData q)).getD 0 = _
+      rw [e0, e, z]
+    | none =>
+      cases z' : m.load .b8 (.ofNat (D + q)) with
+      | none => rfl
+      | some x =>
+        have := H.reads .b8 rData q _ mr (by show q + 8 ≤ room rData; have : room rData = 65536 := rfl; omega) hl x (by rw [e]; exact z')
+        rw [this]
+        show (ε.g0.load .b8 (ε.at_ rData q)).getD 0 = _
+        rw [e0, e, z]
   -- The slots between two entries.
   obtain ⟨gap, hg, small⟩ : ∃ gap : UInt64, dw g' (A 1) vGap = some gap ∧ gap.toNat ≤ maxWind := by
     have g1 := H.fact f1; have g2 := H.fact f2
     simp only [Fact.holds, evalJcc64, decide_eq_true_eq, UInt64.le_iff_toNat_le] at g1 g2
     have mw : ((V.lit (.ofNat maxWind)).val ε).toNat = maxWind := lit_toNat (by decide)
     rw [mw] at g2
-    refine ⟨_, last (by decide) gp, Nat.le_trans (Nat.le_of_eq (congrArg UInt64.toNat ?_)) (Nat.le_trans g1 g2)⟩
-    have iw : iGap + 8 = openLen := rfl
-    have is : iGap < 1000 := by decide
-    have c0 := B.walked.high; have c1 := B.walked.low
-    show (ε'.g0.load .b8 (.ofNat (ε'.base rData + iGap))).getD 0 = (ε.g0.load .b8 (.ofNat (ε.base rData + iGap))).getD 0
-    rw [bd', e0', bd, e0]
-    have a : wd m1 (D + iGap) = wd m (D + iGap) := keep (by omega) fun w hw => by
-      have nums : idAt - heap = 24 := by decide
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
-      rcases hw with rfl | rfl | rfl | rfl | rfl <;> simp only <;> omega
-    rw [show m1.load .b8 (.ofNat (D + iGap)) = m.load .b8 (.ofNat (D + iGap)) from a]
-    have e : ε.at_ rData iGap = .ofNat (D + iGap) := congrArg (fun a => UInt64.ofNat (a + iGap)) bd
-    have mr : rData ∈ regionsOf [0, 1] id := by rw [cu]; decide
-    cases z : g.load .b8 (.ofNat (D + iGap)) with
-    | some x =>
-      have := H.field (w := .b8) mr (by decide) gl (y := x) (by rw [e0, e]; exact z)
-      rw [e] at this; rw [this]
-      show (ε.g0.load .b8 (ε.at_ rData iGap)).getD 0 = _
-      rw [e0, e, z]
-    | none =>
-      cases z' : m.load .b8 (.ofNat (D + iGap)) with
-      | none => rfl
-      | some x =>
-        have := H.reads .b8 rData iGap _ mr (by decide) gl x (by rw [e]; exact z')
-        rw [this]
-        show (ε.g0.load .b8 (ε.at_ rData iGap)).getD 0 = _
-        rw [e0, e, z]
+    exact ⟨_, last (by decide) gp, Nat.le_trans (Nat.le_of_eq (congrArg UInt64.toNat (data_same (by decide) gl))) (Nat.le_trans g1 g2)⟩
+  -- The execution identity written by `OPEN` has at least one nonzero word.
+  have exec_nz : ∃ j, j < 4 ∧ ∃ x, dw g' (A 1) (vExecution + 8 * j) = some x ∧ x ≠ 0 := by
+    obtain ⟨f, hf, hholds⟩ := H.facts _ fex
+    obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hf
+    have hj : j < 4 := List.mem_range.1 hj
+    simp only [Fact.holds, evalJcc64, bne_iff_ne] at hholds
+    have hv : aData + (vExecution + 8 * j) + 8 ≤ 10328 := by have : aData = 88 := rfl; have : vExecution = 578 := rfl; omega
+    have hi : iExecution + 8 * j < 1000 := by have : iExecution = 263 := rfl; omega
+    refine ⟨j, hj, _, last hv (exs j hj), ?_⟩
+    rw [data_same hi (exl j hj)]
+    exact hholds
+  -- The wind window written by `OPEN` is nonzero.
+  have wind_nz : ∃ w, dw g' (A 1) vWindSlots = some w ∧ w ≠ 0 := by
+    have hholds := H.fact fwn
+    simp only [Fact.holds, evalJcc64, bne_iff_ne] at hholds
+    refine ⟨_, last (by decide) wns, ?_⟩
+    rw [data_same (by decide) wnl]
+    exact hholds
   obtain ⟨lease, h1⟩ := there (p := Life.vLease) (by decide)
   obtain ⟨wind, h2⟩ := there (p := vWindSlots) (by decide)
   obtain ⟨window, h3⟩ := there (p := vWindow) (by decide)
@@ -291,7 +319,7 @@ theorem open_port (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
     obtain ⟨x, hx⟩ := there1 (p := aLamports) (by decide)
     exact H'.frame.there H'.flat0 (w := .b8) ⟨x, by rw [e0']; exact hx⟩
   have z0 : (0 : UInt64).toNat = 0 := rfl
-  refine ⟨dg4 root, now, start.toNat, lease.toNat, wind.toNat, window.toNat, gap.toNat, lam.toNat, more.toNat, clk, le, small,
+  refine ⟨dg4 root, now, start.toNat, lease.toNat, wind.toNat, window.toNat, gap.toNat, lam.toNat, more.toNat, clk, le, small, exec_nz, wind_nz,
     { frozen := frozen
       made := ⟨0, zero (by simp [unwritten]), rfl⟩
       sum := ⟨0, zero (by simp [unwritten]), rfl⟩
@@ -313,6 +341,19 @@ theorem open_port (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
       claimed := ⟨⟨0, zero (by simp [unwritten]), rfl⟩⟩
       exits := rfl
       keys := ⟨more, h4, rfl⟩ }⟩
+
+theorem open_port (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) (r : Life.open_.eval S statements (n + 1) 1 g = .ok g') :
+    ∃ root now start lease wind window gap rent more, Clock S now ∧ now ≤ start ∧ gap ≤ maxWind ∧ Held (fresh_ root start lease wind window gap) rent g' (A 1) ∧ Seat more (fresh_ root start lease wind window gap) [] g' (A 1) := by
+  obtain ⟨root, now, start, lease, wind, window, gap, rent, more, clk, le, small, -, -, held, seat⟩ := open_port_full T Y B W r
+  exact ⟨root, now, start, lease, wind, window, gap, rent, more, clk, le, small, held, seat⟩
+
+/-- Every vault opened by `OPEN` names a nonzero step-ledger execution identity and a nonzero wind window:
+no stranger can open a committee-only (`vExecution = 0`) or endless (`vWindSlots = 0`) vault on the emitted program. -/
+theorem open_has_execution (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) (r : Life.open_.eval S statements (n + 1) 1 g = .ok g') :
+    (∃ j, j < 4 ∧ ∃ x, dw g' (A 1) (vExecution + 8 * j) = some x ∧ x ≠ 0) ∧
+    (∃ w, dw g' (A 1) vWindSlots = some w ∧ w ≠ 0) := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, ex, wn, _, _⟩ := open_port_full T Y B W r
+  exact ⟨ex, wn⟩
 end
-#assert_std_axioms open_port
+#assert_std_axioms open_port_full open_port open_has_execution
 end SolanaLift.Vault

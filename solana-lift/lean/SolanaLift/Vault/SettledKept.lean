@@ -8,14 +8,13 @@ import Dsig.Tooth
 /-!
 # A settlement keeps the records, whoever certifies
 
-`settle_run` identifies the exact settlement. Its projection `settle_kept` supplies the common handler invariant. A settlement of any vault is the model's (`Acts.settle`) and leaves all its records right: of entries alone, of a committee or of stakers, with a step ledger or without. The handler is run
+`settle_run` identifies the exact settlement. Its projection `settle_kept` supplies the common handler invariant. Every settlement is backed by a checked proof (`c = 8`, `says8`), is the model's (`Acts.settle`), and leaves all its records right: of entries alone, of a committee or of stakers. The handler is run
 on symbols from its beginning to its end, for each way in which its accounts can be the same, in a few legs (`legs`): between two of them the states go that contradict themselves.
 
 * The signatures and the chain's tip are run through as pieces of which only is asked where they write (`signedJ`, `tipJ`): the model's settlement asks for neither.
 * The root over the exits, the sum of a slot and a wait, and the making of the new record are pieces that are told (`Act.piece`): `Ran.root`, `Ran.adds` and `Ran.record` say what they did. So are the vault's trail and its
   history, of which `SettledHistory` says it.
-* Where the vault names a step ledger the exits are those that the check was told. Where it names none there is the word of who certified alone, so there `HeaderSays` is asked of the run: that the header
-  is of some exits.
+* Every accepted settlement requires the eighth account (the check) and, for committee/staker vaults, a nonzero execution identity (`vExecution ≠ 0`): the exits are unconditionally those that the check was told.
 * Batches that settle at once are one settlement of the model, with all their exits. In the list of the batches the first of them has the exits and the others have none, and so have the records.
 * `settle_foot`: what it did to the accounts of its transaction asks neither for that nor for right books, so another vault's books do not depend on it.
 -/
@@ -254,9 +253,10 @@ def waitIs (f : Nat) (o : Trail) : Bool := hasF o ⟨.ge, hd hInbox, was 2 vDepo
 def rootIs (e : Ev) (o : Trail) : Bool := named 8 checkTag o && hasF o ⟨.eq, ck (bw bSeq), was 2 vSeq, true⟩ &&
   (List.range 4).all (fun j => hasF o ⟨.eq, ck (bw bVault + 8 * j), hd (hInstance + 8 * j), true⟩ && hasF o ⟨.eq, hd (hInstance + 8 * j), .old .b8 2 (aKey + 8 * j), true⟩) &&
   e.act = .piece exitsRoot && e.notes = rootNotes && e.cells.all Cell.inHeap && Sym.look .b8 0 (yCheck - heap) e.cells = some (.ptr 8 0)
-/-- The vault names no step ledger, and does not say that its batches are of entries alone. -/
+/-- The four words of the vault's execution identity, OR'd together. -/
 def ledgerV : V := .bin .or (.bin .or (was 2 vExecution) (was 2 (vExecution + 8))) (.bin .or (was 2 (vExecution + 16)) (was 2 (vExecution + 24)))
-def noLedger (o : Trail) : Bool := hasF o ⟨.eq, ledgerV, .lit 0, true⟩
+/-- Either the vault is entries-alone or its execution identity is nonzero. -/
+def hasLedger (o : Trail) : Bool := hasF o ⟨.ne, .old .b1 2 (aData + vEntries), .lit 1, false⟩ || hasF o ⟨.ne, ledgerV, .lit 0, true⟩
 
 /-- What `createF` is called with, from the state of the event `e`. -/
 def makes (U : List Nat) (e : Ev) : Bool := match through U statements [4] 400 20 ⟨⟨e.cells, [], e.given⟩, [], [createStm]⟩ with
@@ -306,11 +306,8 @@ def K7 : List Nat := [0, 1, 2, 3, 4]
 def K8 : List Nat := [0, 1, 2, 3, 4, 7]
 def settledSays (K : List Nat) (who : Nat → Nat) (tot : V) (rt : Nat → V) (o : Trail) : Bool :=
   who 0 = 0 && who 1 = 1 && who 2 = 2 && who 3 = 3 && portSays tot o && clockIs o && takenIs tot o && waitIs (who 4 + 1) o && restIs K who tot rt o
-/-- With no check it is the header that says what is paid, and its batch comes alone. -/
-def headRoot (j : Nat) : V := hd (hExits + 8 * j)
-def says7 (who : Nat → Nat) (o : Trail) : Bool := settledSays K7 who (hd hTotal) headRoot o && noLedger o && hasF o ⟨.eq, manyV, .lit 0, true⟩ && historyIs (regionsOf K7 who) o
 def toldRoot (e : Ev) (j : Nat) : V := .new (e.given + j)
-def says8 (who : Nat → Nat) (o : Trail) : Bool := who 7 = 7 && historyIs (regionsOf K8 who) o && o.evs.any fun e => rootIs e o && settledSays K8 who (ck (bw bTotal)) (toldRoot e) o
+def says8 (who : Nat → Nat) (o : Trail) : Bool := who 7 = 7 && hasLedger o && historyIs (regionsOf K8 who) o && o.evs.any fun e => rootIs e o && settledSays K8 who (ck (bw bTotal)) (toldRoot e) o
 end Settle
 
 /-! ## What a run says that has ended -/
@@ -454,12 +451,6 @@ theorem Ran.root (T : Tidy' S) (hK : Hashes S K) (p1 : Place ε U g A D l c 1) (
     have z := noted (p := zRoot + 8 * j) (gave j 0 (zRoot - heap + 8 * j) (by rw [en, rootNotes, List.getElem?_map, List.getElem?_range hj]; rfl)) (by rw [He.lay.heap]; omega) hx
     rw [ofNat_add]
     exact hx.trans (congrArg some z.symm)
-
-/-- Where the vault names no step ledger, it is the header's word. -/
-theorem Ran.said {es : List Exit} (h : HeaderOf K g (A 1) D es) : PaysThese K g (A 1) ((hd hTotal).val ε) (fun j => (headRoot j).val ε) es := by
-  obtain ⟨x, h1, h2⟩ := h.total
-  refine ⟨h.few, by rw [← h2]; exact congrArg UInt64.toNat (Option.some.inj ((R.head (by decide)).symm.trans h1)), (dgOf_load R.began.flat fun j hj => ?_).symm.trans h.root⟩
-  rw [ofNat_add, Nat.add_assoc]; exact R.head (by have : hExits = 333 := rfl; omega)
 
 omit R in
 /-- A slot and more of it, or the largest word: never more than the sum. -/
@@ -1017,8 +1008,8 @@ end Settle
 namespace Settle
 /-! ## Every way to certify -/
 
-/-- With a check, or with none: eight accounts or seven. -/
-def counted_ (o : Trail) : Bool := hasF o ⟨.eq, .old .b8 0 (countAt - heap), .lit 7, true⟩ || hasF o ⟨.eq, .old .b8 0 (countAt - heap), .lit 8, true⟩
+/-- Every accepted settlement has eight accounts (including the check). -/
+def counted_ (o : Trail) : Bool := hasF o ⟨.eq, .old .b8 0 (countAt - heap), .lit 8, true⟩
 theorem count_runs : (match sweep (regionsOf [1] id) settleJ 4000 ⟨⟨begins [1] id, [], text.take 17⟩, []⟩ with
     | some outs => outs.all fun o => contra o.at_.sym || absurd_ o.at_.sym || counted_ o
     | none => false) = true := by decide +kernel
@@ -1031,7 +1022,7 @@ theorem runs_text {S : Runtime} : ∀ (n : Nat) {s : Stm} {g g' : GuestMem}, Run
     exact ⟨i, d, m, e, runs_text n r⟩
   | _ + 1, .skip, _, _, h | _ + 1, .st .., _, _, h | _ + 1, .sys .., _, _, h | _ + 1, .refuse _, _, _, h | _ + 1, .unless .., _, _, h | _ + 1, .ite .., _, _, h | _ + 1, .loop .., _, _, h | _ + 1, .call _, _, _, h | _ + 1, .raw _, _, _, h | _ + 1, .ask .., _, _, h => h
 
-theorem settle_count {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) d g = .ok g') : c = 7 ∨ c = 8 := by
+theorem settle_count {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) d g = .ok g') : c = 8 := by
   have few := B.walked.few
   have c7 : 7 ≤ c := by
     obtain ⟨_, _, _, e1, -⟩ := Runs.cons (b := must 630 (Kit.le 7 (at_ countAt))) (k := text.drop 1) (runs_text 37 (Runs.one r))
@@ -1049,19 +1040,16 @@ theorem settle_count {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g g' : G
     have v : (V.old .b8 0 (countAt - heap)).val ε = .ofNat c := by
       show (ε.g0.load .b8 (.ofNat (ε.base 0 + _))).getD 0 = _
       rw [H.lay.heap, e0, show g.load .b8 (.ofNat (heap + (countAt - heap))) = _ from B.walked.count]; rfl
-    have go : ∀ {x : UInt64}, hasF o ⟨.eq, .old .b8 0 (countAt - heap), .lit x, true⟩ = true → c = x.toNat := fun {x} h => by
-      have f := H.fact (of_decide_eq_true h)
-      simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
-      rw [v] at f
-      have := congrArg UInt64.toNat f
-      rw [lit_toNat (by omega)] at this; exact this
-    simp only [Bool.false_or, counted_, Bool.or_eq_true] at k
-    exact k.imp go go
+    simp only [Bool.false_or, counted_] at k
+    have f := H.fact (of_decide_eq_true k)
+    simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
+    rw [v] at f
+    have := congrArg UInt64.toNat f
+    rw [lit_toNat (by omega)] at this; exact this
   · cases e
 
 /-- All of the text, the history as a leg of its own. -/
 def allLegs : List (List Stm) := settleLegs ++ [[history]]
-theorem runs_7 : legsIn (shapes K7.length) K7 7 settleJ allLegs says7 = true := by decide +kernel
 /-- Some shapes and then the others, as `sweepsIn_cut`. -/
 theorem legsIn_cut {ls : List (List Nat)} {K : List Nat} {n : Nat} {J : List Join} {ps : List (List Stm)} {ok : (Nat → Nat) → Trail → Bool} (k : Nat) (a : legsIn (ls.take k) K n J ps ok = true) (b : legsIn (ls.drop k) K n J ps ok = true) :
     legsIn ls K n J ps ok = true := by
@@ -1093,20 +1081,18 @@ theorem or_none {a b c d : UInt64} (h : (a ||| b) ||| (c ||| d) = 0) : a = 0 ∧
 
 deriving instance DecidableEq for Join
 
-/-- **A run of either kind**, without a check or with one: the last state that it comes to, and the memory `m` that the writing of the history began with. -/
+/-- **Every accepted settlement has eight accounts and a checked proof**: the last state that it comes to, and the memory `m` that the writing of the history began with. -/
 theorem settle_ran {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) 1 g = .ok g') :
-    ∃ (Ks : List Nat) (who : Nat → Nat) (o : Trail) (ε : Env) (e : Ev) (es : List Ev) (m : GuestMem), ((c = 7 ∧ Ks = K7 ∧ says7 who o = true) ∨ (c = 8 ∧ Ks = K8 ∧ says8 who o = true)) ∧ (∀ i ∈ K7, i ∈ Ks) ∧ (∀ i ∈ Ks, i < c) ∧
-      SameOf Ks A who ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧ Holds ε (regionsOf Ks who) o.at_.sym g' ∧ (∀ x ∈ o.at_.log, x.holds S ε (regionsOf Ks who)) ∧ (∀ e ∈ o.evs, e.holds S ε (regionsOf Ks who)) ∧
-      o.evs = e :: es ∧ Holds ε (regionsOf Ks who) ⟨e.cells, [], e.given⟩ m ∧ Runs S statements [history] m g' := by
+    ∃ (who : Nat → Nat) (o : Trail) (ε : Env) (e : Ev) (es : List Ev) (m : GuestMem), c = 8 ∧ says8 who o = true ∧ (∀ i ∈ K7, i ∈ K8) ∧ (∀ i ∈ K8, i < c) ∧
+      SameOf K8 A who ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧ Holds ε (regionsOf K8 who) o.at_.sym g' ∧ (∀ x ∈ o.at_.log, x.holds S ε (regionsOf K8 who)) ∧ (∀ e ∈ o.evs, e.holds S ε (regionsOf K8 who)) ∧
+      o.evs = e :: es ∧ Holds ε (regionsOf K8 who) ⟨e.cells, [], e.given⟩ m ∧ Runs S statements [history] m g' := by
   have rs : Runs S statements (settleLegs.flatten ++ [history]) g g' := by rw [legs_text]; exact runs_text 37 (Runs.one r)
   have hj : (settleJ.find? fun j => j.stm = history) = some historyJ := by decide +kernel
-  rcases settle_count T Y B r with rfl | rfl
-  · obtain ⟨who, o, ε, e, es, m, q, says, eb, ex, e0, H', log, evs, ee, -, Hm, rm⟩ := legsOf_told T Y B (by decide) (by decide) hj rfl runs_7 rs
-    exact ⟨K7, who, o, ε, e, es, m, .inl ⟨rfl, rfl, says⟩, fun _ h => h, by decide, q, eb, ex, e0, H', log, evs, ee, Hm, rm⟩
-  · obtain ⟨who, o, ε, e, es, m, q, says, eb, ex, e0, H', log, evs, ee, -, Hm, rm⟩ := legsOf_told T Y B (by decide) (by decide) hj rfl runs_8 rs
-    exact ⟨K8, who, o, ε, e, es, m, .inr ⟨rfl, rfl, says⟩, by decide, by decide, q, eb, ex, e0, H', log, evs, ee, Hm, rm⟩
+  obtain rfl := settle_count T Y B r
+  obtain ⟨who, o, ε, e, es, m, q, says, eb, ex, e0, H', log, evs, ee, -, Hm, rm⟩ := legsOf_told T Y B (by decide) (by decide) hj rfl runs_8 rs
+  exact ⟨who, o, ε, e, es, m, rfl, says, by decide, by decide, q, eb, ex, e0, H', log, evs, ee, Hm, rm⟩
 
-/-- What is known of either kind of run. -/
+/-- What is known of a run. -/
 theorem ran_of {S : Runtime} {Q : Asked} {g0 g g' : GuestMem} {c D l : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (st : Setting S Q g g' c A D l 1) {Ks : List Nat} {who : Nat → Nat} {o : Trail} {ε : Env} (lt : ∀ i ∈ Ks, i < c)
     {tot : V} {rt : Nat → V} (says : settledSays Ks who tot rt o = true) (eb : ε.base = baseOf A D l) (ex : ε.ext = extOf L) (e0 : ε.g0 = g) (H' : Holds ε (regionsOf Ks who) o.at_.sym g') (log : ∀ x ∈ o.at_.log, x.holds S ε (regionsOf Ks who))
     (evs : ∀ e ∈ o.evs, e.holds S ε (regionsOf Ks who)) : Ran S g0 g g' c D l A L ε (regionsOf Ks who) o := by
@@ -1122,76 +1108,50 @@ theorem ran_of {S : Runtime} {Q : Asked} {g0 g g' : GuestMem} {c D l : Nat} {A L
   · have := (ground (who := who) B lt).long
     unfold Env.Long Env.at_ at *; rw [eb, ex, e0]; exact this
 
-/-- **What a settlement does to the accounts of its transaction**, of any vault: with no premise on its books nor on who certified it. So the books of every other vault stay right, even where a committee signs for a header
-that is of nothing. -/
+/-- **What a settlement does to the accounts of its transaction**, of any vault: with no premise on its books. -/
 theorem settle_foot {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {Q : Asked} {Tx : Acc → Prop} {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) 1 g = .ok g')
     (st : Setting S Q g g' c A D l 1) : Foot S Q Tx g g' c A D l 1 := by
-  obtain ⟨Ks, who, o, ε, -, -, -, says, kt, lt, q, eb, ex, e0, H', log, evs, -⟩ := settle_ran T Y B r
-  rcases says with ⟨-, rfl, says⟩ | ⟨-, rfl, says⟩
-  · simp only [says7, Bool.and_eq_true] at says
-    exact settled_foot T Y kt lt q ex (ran_of B st lt says.1.1.1 eb ex e0 H' log evs) says.1.1.1
-  · simp only [says8, Bool.and_eq_true, List.any_eq_true] at says
-    obtain ⟨-, e, -, -, says⟩ := says
-    exact settled_foot T Y kt lt q ex (ran_of B st lt says eb ex e0 H' log evs) says
+  obtain ⟨who, o, ε, -, -, -, -, says, kt, lt, q, eb, ex, e0, H', log, evs, -⟩ := settle_ran T Y B r
+  simp only [says8, Bool.and_eq_true, List.any_eq_true] at says
+  obtain ⟨-, e, -, -, says⟩ := says
+  exact settled_foot T Y kt lt q ex (ran_of B st lt says eb ex e0 H' log evs) says
 
-/-- The exits read by either settlement mode, at the addresses of this run. -/
+/-- The exits read by a checked settlement, at the check account (slot 7) of this run. -/
 def BatchSource (K : List UInt8 → Nat → UInt64) (g : GuestMem) (c : Nat) (A : Nat → Nat)
-    (D : Nat) (es : List Exit) : Prop :=
-  (c = 7 ∧ HeaderOf K g (A 1) D es) ∨ (c = 8 ∧ Told K g (A 7) es)
+    (es : List Exit) : Prop :=
+  c = 8 ∧ Told K g (A 7) es
 
-/-- A successful settlement has a source for the exits. The exact step and
-books hold for every matching opening, so a caller can use its own batch
-without assuming uniqueness of the hash preimage. -/
+/-- A successful settlement always has a checked proof as its eighth account, supplying the exits without any header-opening assumption. The exact step and
+books hold for every matching opening, so a caller can use its own batch without assuming uniqueness of the hash preimage. -/
 theorem settle_run {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {K : List UInt8 → Nat → UInt64} (hK : Hashes S K) {H : Comp} {N : Native Unit} {vault : Dg} {Q : Asked} {Tx : Acc → Prop} (told : ∀ x, Tx x → ∃ es, Telling K x.g x.a es)
     {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) 1 g = .ok g') (st : Setting S Q g g' c A D l 1)
-    (chk : ∀ i, i < c → (Acc.mk g (A i)).own (progOf g D l) → (Acc.mk g (A i)).w 0 = some checkTag → Tx ⟨g, A i⟩) (word : HeaderSays K g c A D)
+    (chk : ∀ i, i < c → (Acc.mk g (A i)).own (progOf g D l) → (Acc.mk g (A i)).w 0 = some checkTag → Tx ⟨g, A i⟩)
     {P : Port} {Bs : List (List Exit)} {rent more slot now : Nat} (clk : Tells S now) (since : Since H Q N vault slot (patient P more)) (mine : Mine P) (hV : Held P rent g (A 1)) (seat : Seat more P Bs g (A 1))
     (right : Right S K Q g g c A D l 1 P Bs) :
-    (∃ es, BatchSource K g c A D es) ∧
-    ∀ es, BatchSource K g c A D es → Leaves_ H N vault S Tx K Q g g' c A D l P Bs rent more now es := by
-  obtain ⟨Ks, who, o, ε, -, -, -, says, kt, lt, q, eb, ex, e0, H', log, evs, -⟩ := settle_ran T Y B r
-  rcases says with ⟨rfl, rfl, says⟩ | ⟨rfl, rfl, says⟩
-  · simp only [says7, Bool.and_eq_true] at says
-    obtain ⟨⟨⟨says, nl⟩, -⟩, -⟩ := says
-    have R := ran_of B st lt says eb ex e0 H' log evs
-    have w1 : who 1 = 1 := by have := says; simp only [settledSays, Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1.1.1.1.1.1.1.2
-    have p1 := placeIn (Ks := K7) (who := who) B e0 eb (j := 1) (by decide) (by decide) w1
-    obtain ⟨z0, z1, z2, z3⟩ := or_none (R.eq nl)
-    obtain ⟨es, hd_⟩ := word rfl fun j hj => by
-      have a := p1.old st.whole B (o := aData + (vExecution + 8 * j)) (by have : vExecution = 578 := rfl; have : aData = 88 := rfl; omega)
-      refine a.trans (congrArg some ?_)
-      rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl
-      · exact z0
-      · exact z1
-      · exact z2
-      · exact z3
-    refine ⟨⟨es, .inl ⟨rfl, hd_⟩⟩, ?_⟩
-    rintro fs (⟨_, header⟩ | ⟨bad, _⟩)
-    · exact settled_kept T Y kt lt B st q H' e0 eb ex R says (R.said header) clk since mine hV seat right
-    · cases bad
-  · simp only [says8, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at says
-    obtain ⟨⟨w7, -⟩, e, he, rt, says⟩ := says
-    have R := ran_of B st lt says eb ex e0 H' log evs
-    have w1 : who 1 = 1 := by have := says; simp only [settledSays, Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1.1.1.1.1.1.1.2
-    have p1 := placeIn (Ks := K8) (who := who) B e0 eb (j := 1) (by decide) (by decide) w1
-    have p7 := placeIn (Ks := K8) (who := who) B e0 eb (j := 7) (by decide) (by decide) w7
-    have nm := rt
-    simp only [rootIs, Bool.and_eq_true] at nm
-    obtain ⟨own, tag⟩ := named_ok st.whole B H' e0 eb (by decide) nm.1.1.1.1.1.1
-    obtain ⟨es, tl⟩ := told _ (chk 7 (by decide) own tag)
-    refine ⟨⟨es, .inr ⟨rfl, tl.told⟩⟩, ?_⟩
-    rintro fs (⟨bad, _⟩ | ⟨_, source⟩)
-    · cases bad
-    · exact settled_kept T Y kt lt B st q H' e0 eb ex R says (R.root T hK p1 p7 he rt source) clk since mine hV seat right
+    (∃ es, BatchSource K g c A es) ∧
+    ∀ es, BatchSource K g c A es → Leaves_ H N vault S Tx K Q g g' c A D l P Bs rent more now es := by
+  obtain ⟨who, o, ε, -, -, -, rfl, says, kt, lt, q, eb, ex, e0, H', log, evs, -⟩ := settle_ran T Y B r
+  simp only [says8, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at says
+  obtain ⟨⟨⟨w7, -⟩, -⟩, e, he, rt, says⟩ := says
+  have R := ran_of B st lt says eb ex e0 H' log evs
+  have w1 : who 1 = 1 := by have := says; simp only [settledSays, Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1.1.1.1.1.1.1.2
+  have p1 := placeIn (Ks := K8) (who := who) B e0 eb (j := 1) (by decide) (by decide) w1
+  have p7 := placeIn (Ks := K8) (who := who) B e0 eb (j := 7) (by decide) (by decide) w7
+  have nm := rt
+  simp only [rootIs, Bool.and_eq_true] at nm
+  obtain ⟨own, tag⟩ := named_ok st.whole B H' e0 eb (by decide) nm.1.1.1.1.1.1
+  obtain ⟨es, tl⟩ := told _ (chk 7 (by decide) own tag)
+  refine ⟨⟨es, rfl, tl.told⟩, ?_⟩
+  rintro fs ⟨_, source⟩
+  exact settled_kept T Y kt lt B st q H' e0 eb ex R says (R.root T hK p1 p7 he rt source) clk since mine hV seat right
 
-/-- The common handler invariant projected from `settle_run`. One thing is asked of the run beside what every handler has (`Kept`), and that only where the vault names no
-step ledger: that the header that was certified is of some exits (`HeaderSays`). Nothing on L1 says so but the word of who certified it. -/
+/-- The common handler invariant projected from `settle_run`: unconditional `Kept`, since every accepted settlement is backed by its eighth check account. -/
 theorem settle_kept {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {K : List UInt8 → Nat → UInt64} (hK : Hashes S K) {H : Comp} {N : Native Unit} {vault : Dg} {Q : Asked} {Tx : Acc → Prop} (told : ∀ x, Tx x → ∃ es, Telling K x.g x.a es) :
-    KeptWhen (fun g c A D _ => HeaderSays K g c A D) H N vault S Tx K Q 1 settle := by
-  intro g0 g g' c D l n A L B r st _ chk w P Bs rent more slot now _ clk since mine _ hV seat right
-  obtain ⟨⟨es, source⟩, result⟩ := settle_run T Y hK told B r st chk w clk since mine hV seat right
+    Kept H N vault S Tx K Q 1 settle := by
+  intro g0 g g' c D l n A L B r st _ chk P Bs rent more slot now _ clk since mine _ hV seat right
+  obtain ⟨⟨es, source⟩, result⟩ := settle_run T Y hK told B r st chk clk since mine hV seat right
   obtain ⟨ib, seq, k, _, _, _, step, rest⟩ := result es source
   exact .inr ⟨settledPort P ib.toNat es (dgOf g (.ofNat (D + hPost))) now, more_ (Bs ++ [es]) k, [], .inr step, rest⟩
-#assert_std_axioms runs_7 runs_8 tooth_settlement_replayed settle_ran settle_foot settle_run settle_kept
+#assert_std_axioms runs_8 tooth_settlement_replayed settle_ran settle_foot settle_run settle_kept
 end Settle
 end SolanaLift.Vault

@@ -49,7 +49,7 @@ theorem life_asked {S₀ : Runtime} {K : List UInt8 → Nat → UInt64} {Q Q' : 
   | ran _ on host V F run turn begun ih =>
     refine fun h => .ran (ih fun r hr => h r (List.mem_cons_of_mem _ hr)) on host V F run (fun wk B => ?_) begun
     have t := turn wk B
-    exact ⟨t.prog, t.whole, t.keys, t.given_, t.past, fun u lv i hi no own V hV _ _ a => t.made u lv i hi no own V hV (At.fewer sub a), fun i hi s h1 h2 => Nowhere.fewer sub (t.signs i hi s h1 h2), h _ List.mem_cons_self _ wk, t.after, t.rest, t.sound, t.certified⟩
+    exact ⟨t.prog, t.whole, t.keys, t.given_, t.past, fun u lv i hi no own V hV _ _ a => t.made u lv i hi no own V hV (At.fewer sub a), fun i hi s h1 h2 => Nowhere.fewer sub (t.signs i hi s h1 h2), h _ List.mem_cons_self _ wk, t.after, t.rest, t.sound⟩
   | other _ on sound owned made quiet ih => exact fun h => .other (ih h) on sound owned made fun k no => quiet k fun w => no (Nowhere.fewer sub w)
 
 /-- The blocks of the first ledger's commitment: of a tree with nothing in it, and of the two chains over three such. -/

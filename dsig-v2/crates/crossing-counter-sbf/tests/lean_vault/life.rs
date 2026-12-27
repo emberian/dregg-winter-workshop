@@ -116,12 +116,24 @@ fn a_vault_is_opened_once_and_as_it_says() {
         ("that begins later", |t| t.genesis = 100 + MAX_WIND_SLOTS),
         ("of entries alone", |t| t.queue.entries = true),
         ("with key holders", |t| t.queue = Mempool { keys: 5, holders: [3; 32], n: 3, t: 2, entries: false }),
-        ("that never ends", |t| (t.wind, t.execution) = (0, [0; 32])),
+        ("with a single nonzero execution byte", |t| { t.execution = [0; 32]; t.execution[31] = 1; }),
     ];
     for (what, f) in ok {
         let mut t = t.clone();
         f(&mut t);
         assert!(open(&mut unopened(), &t).is_ok(), "{what}");
+    }
+    // Lean's vault program refuses opening a vault without a step-ledger execution identity (check 513),
+    // whether or not a wind window is supplied.
+    for (what, f) in [
+        ("zero execution and no wind", (|t: &mut Terms| (t.wind, t.execution) = (0, [0; 32])) as fn(&mut Terms)),
+        ("zero execution with wind", |t: &mut Terms| t.execution = [0; 32]),
+    ] {
+        let mut t = t.clone();
+        f(&mut t);
+        let mut b = unopened();
+        let a = opening(&b);
+        assert_eq!(node::send_lean(&mut b, PROGRAM, &[], a, t.data(), &[]), Err(Some(513)), "{what}");
     }
     let no: [(&str, fn(&mut Terms), u64); 21] = [
         ("a window that outlasts what accounts say", |t| t.unbond = 2 * 63 * (1 << 14), 523),

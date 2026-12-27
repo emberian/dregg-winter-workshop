@@ -197,7 +197,6 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable` | the notary's signature on (root, leaves) at the roots shown, and that it signs only its accumulator's roots (the accumulator's half: rootScheme_unforgeable) |
 | `PanZk.Zkvm.SignsOnce.Kept` | the operator's conduct, which no program gives: the program only answers requests and stops, and signs once a place while nobody puts an older record back or runs a second machine with the key (tooth_a_record_put_back_signs_twice) |
 | `PanZk.Zkvm.SolanaSquared.Book.Keeps` | an honest seat of a custody vault's committee signs only a settlement that it made itself, from data that it holds |
-| `SolanaLift.Ran.Words.certified` | a header certified for a vault without a step ledger is of some exits |
 | `SolanaLift.SolanaSquared.Whole.Grants.signs` | the others sign headers by the rules |
 | `SolanaLift.SolanaSquared.Whole.Grants.votes` | the others vote by the rules |
 | `SolanaLift.SolanaSquared.Whole.Producers.drawn` | the producers' blocks are chained and drawn as the rule says |

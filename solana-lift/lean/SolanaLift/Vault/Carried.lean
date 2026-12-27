@@ -144,7 +144,6 @@ theorem sent_turn (N : Allowed W ns) (d : data.length < 2 ^ 20) (sw : ∀ k, Sou
     (signs : ∀ (j : Nat) k w, ns[j]? = some (Passed.new k true w) → Nowhere S₀ Q I Vs k) (heard : Heard S Q (inputOf W I ns data))
     (made : ∀ {m u : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length → Walks S (inputOf W I ns data) m → Leaves_ S m u → ∀ i, i < ns.length → (Acc.mk m (headOf W ns i)).nobodys → (Acc.mk u (headOf W ns i)).own I →
       ∀ V, Vs V → ∀ {t : Kind} {n : Nat}, At S₀ Q I V t n (keyOf_ m (headOf W ns) i) → (Acc.mk u (headOf W ns i)).w 0 = some (Kit.word t.tag))
-    (cert : ∀ {m : GuestMem}, Walks S (inputOf W I ns data) m → Begins W I ns data m → (at_ tagAt).val m = some (.ofNat Settle.opSettle) → Settle.HeaderSays K m ns.length (headOf W ns) (dataOf W ns))
     {m : GuestMem} {c D l : Nat} {A L : Nat → Nat} (wk : Walks S (inputOf W I ns data) m) (B : Began (inputOf W I ns data) m c A L D l) : Turn S₀ S K I Vs Q W (afterOf W ns g') m g' c A D l := by
   obtain ⟨F, -, Wh, prog, -, -⟩ := input_laid (I := I) N d
   have Km := walks_same w0 wk
@@ -160,7 +159,7 @@ theorem sent_turn (N : Allowed W ns) (d : data.length < 2 ^ 20) (sw : ∀ k, Sou
   have i0 : input = 17179869184 := rfl
   have lowD := B1.walked.low; have highD := B1.walked.high
   have Wm : Whole m (dataOf W ns) data.length := ⟨B.kept.there F Wh.heap, B.kept.there F Wh.input⟩
-  refine ⟨?_, Wm, fun i j hi hj e => ?_, fun i hi => ?_, fun i hi lt x hx => ?_, fun u lv i hi no own V hV t n a => ?_, fun i hi s hs ne => ?_, heard m wk, fun i hi => ?_, fun k no => ?_, fun k => ?_, fun t => ?_⟩
+  refine ⟨?_, Wm, fun i j hi hj e => ?_, fun i hi => ?_, fun i hi lt x hx => ?_, fun u lv i hi no own V hV t n a => ?_, fun i hi s hs ne => ?_, heard m wk, fun i hi => ?_, fun k no => ?_, fun k => ?_⟩
   · -- The program's address.
     have : progOf m (dataOf W ns) data.length = progOf (inputOf W I ns data) (dataOf W ns) data.length := B.kept.dg (fun y hy => by cases List.mem_singleton.1 hy; rw [lit_toNat (by omega)]; simp only; omega) (by rw [lit_toNat (by omega)]; omega)
     rw [this]; exact prog
@@ -217,9 +216,6 @@ theorem sent_turn (N : Allowed W ns) (d : data.length < 2 ^ 20) (sw : ∀ k, Sou
       rw [show headOf W ns j = slotAt W ns j by unfold headOf; rw [e]] at small
       exact ⟨F', small.1, by show slotAt W ns j < _; omega⟩
     · rw [after_not fun j s w e => h ⟨j, s, w, e⟩]; exact sw k
-  · intro c7 z
-    rw [eA 1 (by omega)] at z ⊢
-    exact cert wk B1 t c7 z
 
 /-- Where each account that nobody has is at no address of a vault's or of its records', the run made none there. -/
 theorem none_made (N : Allowed W ns) (d : data.length < 2 ^ 20) (free : ∀ (j : Nat) k s w, ns[j]? = some (Passed.new k s w) → (W k).nobodys → Nowhere S₀ Q I Vs k) {m u : GuestMem} (B : Begins W I ns data m) {i : Nat} (hi : i < ns.length)
@@ -250,7 +246,7 @@ world. The caller shows both that the step is legal and that the handler
 actually produces it on the transaction's input. -/
 theorem one_more_using {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
     (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (on : clock ≤ now) (host : Host S₀ S K I h now) (N : Allowed W ns) (d : data.length < 2 ^ 20)
-    {op v : Nat} {s : Stm} (hs : (op, s) ∈ handlers) (ne : op = Settle.opSettle → ns.length ≠ 7) (hd : data[0]? = some (.ofNat op)) {V : Dg} {s' w' : Bool} (here : ns[v]? = some (Passed.new V s' w')) (iv : IsVault (W V) I)
+    {op v : Nat} {s : Stm} (hs : (op, s) ∈ handlers) (hd : data[0]? = some (.ofNat op)) {V : Dg} {s' w' : Bool} (here : ns[v]? = some (Passed.new V s' w')) (iv : IsVault (W V) I)
     {C : GuestMem → Nat → (Nat → Nat) → Nat → List (List Exit) → Prop}
     (signs : ∀ (j : Nat) k w, ns[j]? = some (Passed.new k true w) → Nowhere S₀ Q I Vs k) (heard : Heard S Q (inputOf W I ns data))
     (made : ∀ {m u : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length → Walks S (inputOf W I ns data) m → Leaves_ S m u → ∀ i, i < ns.length → (Acc.mk m (headOf W ns i)).nobodys → (Acc.mk u (headOf W ns i)).own I →
@@ -276,15 +272,8 @@ theorem one_more_using {out : Assembled} (b : build = .ok out) (names : Names S�
   obtain ⟨u, m, acc, En, wk, B, Wm, tag, r⟩ := one_run b host.answers N d hs hd goes E hm pays
   rw [hm] at wk
   have hvl : v < ns.length := (List.getElem?_eq_some_iff.1 here).1
-  have small : op < 256 := of_decide_eq_true (List.all_eq_true.mp (show handlers.all (fun x => decide (x.1 < 256)) = true by decide) _ hs)
-  have cert : ∀ {m' : GuestMem}, Begins W I ns data m' → Walks S (inputOf W I ns data) m' → (at_ tagAt).val m' = some (.ofNat Settle.opSettle) → op = Settle.opSettle := fun {m'} B' wk' t => by
-    rw [at_val, show wd m' tagAt = wd m tagAt from (walks_same wk wk').all B.flat _ _] at t
-    rw [at_val] at tag
-    have e := congrArg UInt64.toNat (Option.some.inj (tag.symm.trans t))
-    rw [lit_toNat (by omega), lit_toNat (by decide)] at e
-    exact e
   have turn : ∀ {m' : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S (inputOf W I ns data) m' → Began (inputOf W I ns data) m' c A L D l → Turn S₀ S K I Vs Q W (afterOf W ns u.mem) m' u.mem c A D l := fun wk' B' =>
-    sent_turn N d st.sound En.flat wk B signs heard made (fun wk'' B'' t c7 _ => absurd c7 (ne (cert B'' wk'' t))) wk' B'
+    sent_turn N d st.sound En.flat wk B signs heard made wk' B'
   have tn := turn wk B
   have eI := tn.prog
   have nz := names.prog
@@ -390,7 +379,7 @@ theorem one_more_using {out : Assembled} (b : build = .ok out) (names : Names S�
 so, which is nothing at all for a handler that is `Sure`, and for a claim that two things hashed for it have one digest (`Clash`). -/
 theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
     (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (hn : rs.length < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (N : Allowed W ns) (d : data.length < 2 ^ 20)
-    {op v : Nat} {s : Stm} (hs : (op, s) ∈ handlers) (ne : op = Settle.opSettle → ns.length ≠ 7) (hd : data[0]? = some (.ofNat op)) {V : Dg} {s' w' : Bool} (here : ns[v]? = some (Passed.new V s' w')) (iv : IsVault (W V) I)
+    {op v : Nat} {s : Stm} (hs : (op, s) ∈ handlers) (hd : data[0]? = some (.ofNat op)) {V : Dg} {s' w' : Bool} (here : ns[v]? = some (Passed.new V s' w')) (iv : IsVault (W V) I)
     {C : GuestMem → Nat → (Nat → Nat) → Nat → List (List Exit) → Prop} (kept : KeptOr ns.length C Nt V S K Q v s)
     (signs : ∀ (j : Nat) k w, ns[j]? = some (Passed.new k true w) → Nowhere S₀ Q I Vs k) (heard : Heard S Q (inputOf W I ns data))
     (made : ∀ {m u : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length → Walks S (inputOf W I ns data) m → Leaves_ S m u → ∀ i, i < ns.length → (Acc.mk m (headOf W ns i)).nobodys → (Acc.mk u (headOf W ns i)).own I →
@@ -401,7 +390,7 @@ theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I
       (C m ns.length (headOf W ns) (dataOf W ns) Bs ∨ Life S₀ K Q I Vs out (⟨W, afterOf W ns g', now, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W ns g') ∧ IsVault (afterOf W ns g' V) I ∧
         ∃ P' Bs' rent' ps, (P' = P ∨ Acts turbo Q Nt V now (Settle.patient P more) ps (Settle.patient P' more)) ∧ BooksOf S₀ K Q I (afterOf W ns g') V P' Bs' rent' more ∧
           ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') := by
-  refine one_more_using (C := C) b names life st on host N d hs ne hd here iv signs heard made goes E hm pays le since early bk
+  refine one_more_using (C := C) b names life st on host N d hs hd here iv signs heard made goes E hm pays le since early bk
     (fun _ P' _ ps => P' = P ∨ Acts turbo Q Nt V now (Settle.patient P more) ps (Settle.patient P' more))
     (fun h => h) ?_
   intro m u n r B run
@@ -476,7 +465,7 @@ theorem anyone_freezes {out : Assembled} (b : build = .ok out) (names : Names S�
     have iv' := iv.like lk
     exact Life.freeze_accepted Sv T Y B Wm (by rw [prog]; exact IsVault.ours Wm B Nat.zero_lt_one iv') held live ends host.clock late
   obtain ⟨g', m, B, Wm, t, En, c | ⟨next, still, stays, P', Bs', rent', ps, step, bk', on'⟩⟩ := one_more b names life st hn ht on host N d (op := Life.opFreeze) (v := 0) (s := Life.freeze)
-    (by decide +kernel) (fun e => absurd e (by decide)) rfl (here := rfl) iv (Sure.or (freeze_sure T Y)) (fun j k w e => by cases (only e).2.2) heard
+    (by decide +kernel) rfl (here := rfl) iv (Sure.or (freeze_sure T Y)) (fun j k w e => by cases (only e).2.2) heard
     (fun B _ _ _ i hi no _ _ hV _ _ a => none_made N d (fun j k s w e z => by obtain ⟨-, rfl, -⟩ := only e; exact absurd iv.own (z.not_own names.prog)) B hi no hV a) goes E hm pays le since early bk
   · exact c.elim
   -- It is the same port, and frozen.
