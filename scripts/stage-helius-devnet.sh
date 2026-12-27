@@ -1025,13 +1025,20 @@ cmd_bootstrap() {
   if [[ -n "$PRODUCER_HOURS" && " ${EXTRA_ARGS[*]-} " != *" --producer-hours"* ]]; then hours=(--producer-hours "$PRODUCER_HOURS"); fi
   if [[ "$EXECUTE" -eq 1 ]]; then
     [[ -r "$NET_DIR/node.env" ]] || die "missing $NET_DIR/node.env (run 'network' first)"
-    (
-      set -a
-      # shellcheck disable=SC1090
-      source "$NET_DIR/node.env"
-      set +a
-      "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${hours[@]+"${hours[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
-    )
+    # It goes on from what is there. On a slow Solana it can stop between two steps, for a balance that it read too soon, and then it is begun again.
+    local try
+    for try in 1 2 3; do
+      if (
+        set -a
+        # shellcheck disable=SC1090
+        source "$NET_DIR/node.env"
+        set +a
+        "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${hours[@]+"${hours[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+      ); then break; fi
+      (( try < 3 )) || die "bootstrap did not end well, three times. What it paid is where it says: the same command goes on"
+      note "bootstrap is begun again in 10 s"
+      sleep 10
+    done
     [[ " ${EXTRA_ARGS[*]-} " == *" --dry-run "* ]] || is_done bootstrap
   else
     printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' \
@@ -1126,8 +1133,18 @@ goes_on() {
   local want="$1" from="" now deadline=$((SECONDS + READY_SECONDS))
   if (( want == 0 )); then return; fi
   if grep -q '^\[two_gear\]' "$NET_DIR/network.toml"; then
-    note "this network makes a batch when somebody asks for one: whether it goes on after the restart was not looked at. \`journey\` shows it"
-    return
+    # A batch is made there when somebody wants one. So somebody does: a visitor, by the public front, with a deposit, a payment and an exit that Solana pays.
+    note "a visitor goes through http://$PUBLIC_BIND_ADDR/node, for this network makes no batch without one"
+    if ! (
+      set -a
+      # shellcheck disable=SC1090
+      source "$NET_DIR/node.env"
+      set +a
+      "$BIN" journey --dir "$NET_DIR/visitors/$(date -u +%Y%m%dT%H%M%SZ)" --manifest "http://$PUBLIC_BIND_ADDR/node" --payer-key "$NET_DIR/keys/payer.key" --no-private-orders --patience-s "$READY_SECONDS"
+    ); then
+      die "every node answers, and a visitor does not get through"
+    fi
+    return 0
   fi
   while true; do
     now="$(certified_now)"
@@ -2019,7 +2036,7 @@ cmd_swap() {
     note "  5. Set aside every solana2* unit file, drop-in and boot link of the release that ran, and write this release's: nodes, front, faucet, explorer, relays, prover MemoryMax=$PROVER_MEMORY_MAX"
     note "  6. Flip symlinks: net-fi -> $NET_DIR, bin/current -> $BIN_TAG, bin/door -> current, web/current -> $web"
     note "  7. Start unified proof-settled units, and have them (and no unit of the release before) start with the machine: ${new_units[*]}, and then solana2-maker and solana2-watch"
-    note "  8. Verify all services, HTTP routes and $SWAP_BATCHES batches made after the restart before publishing, restore automatically on failure"
+    note "  8. Verify all services, HTTP routes and $SWAP_BATCHES batches made after the restart (on demand: a visitor's deposit, payment and exit) before publishing, restore automatically on failure"
     install_public_units "$r1_addr" "$r1_key" "$r2_addr" "$door_addr"
     say_who_is_told
     return 0
