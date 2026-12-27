@@ -1261,8 +1261,8 @@ fn flow_public_board_subset_activation_over_gossip_and_zoda_tolerates_offline_se
 
         let board_dir = tmp.path().join("board-files");
         fs::create_dir_all(&board_dir).unwrap();
-        for (idx, hex_post) in restored.flow_board.iter().enumerate() {
-            fs::write(board_dir.join(format!("{idx:03}.post")), hex::decode(hex_post).unwrap()).unwrap();
+        for (idx, post) in restored.flow_board.iter().enumerate() {
+            fs::write(board_dir.join(format!("{idx:03}.post")), post.strict().unwrap()).unwrap();
         }
         let cli_out = tmp.path().join("board-cli-out");
         flow_ceremony::Action::Board {

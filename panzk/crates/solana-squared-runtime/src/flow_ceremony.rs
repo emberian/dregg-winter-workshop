@@ -21,7 +21,7 @@ use panzk_zkvm::solana_squared::{
 
 use crate::config::{NetworkManifest, decode_hex_exact, load_ed25519_signing_key, write_private};
 use crate::slots::Seating;
-use crate::wire::WireMsg;
+use crate::wire::{HexBytes, WireMsg};
 
 type Hash = [u8; 32];
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -237,12 +237,12 @@ impl BoardExchange {
         }
     }
 
-    /// Encode all accumulated posts as hex strings suitable for ZODA-published batch metadata (`PublicPart.flow_board`).
-    pub fn to_zoda_board_hex(&self) -> Vec<String> {
+    /// Encode all accumulated posts as shared hex-encoded bytes suitable for ZODA-published batch metadata (`PublicPart.flow_board`).
+    pub fn to_zoda_board_hex(&self) -> Vec<HexBytes> {
         self.registrations
             .values()
             .chain(self.posts.iter())
-            .map(hex::encode)
+            .map(|b| HexBytes::from(b.as_slice()))
             .collect()
     }
 
@@ -260,10 +260,10 @@ impl BoardExchange {
     }
 
     /// Admit posts carried in ZODA-published batch metadata (`PublicPart.flow_board`).
-    pub fn admit_zoda_board(&mut self, hex_posts: &[String]) -> Result<(), String> {
+    pub fn admit_zoda_board(&mut self, hex_posts: &[HexBytes]) -> Result<(), String> {
         for h in hex_posts {
-            let wire = hex::decode(h).map_err(|e| format!("flow zoda board post hex: {e}"))?;
-            self.admit_bytes(&wire)?;
+            let wire = h.strict().ok_or_else(|| "flow zoda board post hex: invalid hex".to_string())?;
+            self.admit_bytes(wire)?;
         }
         Ok(())
     }

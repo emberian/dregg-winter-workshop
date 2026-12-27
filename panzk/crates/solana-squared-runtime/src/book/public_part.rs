@@ -65,7 +65,8 @@ pub struct PublicPart {
     pub flow_shares_hex: Vec<HexBytes>,
     /// Quorum-certified zero-depth-leak clamped price-only clearing (`ZeroLeakClearingCert::to_bytes` in hex), replacing `flow_shares_hex` in dark clearing mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flow_clearing_hex: Option<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_payment")]
+    pub flow_clearing_hex: Option<HexBytes>,
     /// How the orders of the flow curve that clear in this batch are paid ([`FlowPaid::to_bytes`] in hex): two notes each, and the proof. Who makes the batch makes it, from the orders'
     /// capabilities; everybody else checks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +79,8 @@ pub struct PublicPart {
     /// Authenticated Flow public-board posts (`FLOWREG1`, `FLOWDL01`, `FLOWRS02`, `FLOWCMP1`, `FLOWANS1`, `FLOWESC1`, `FLOWWIT1`, `FLOWOK01`)
     /// carried in ZODA-published batch metadata for non-interactive subset-activating dealing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub flow_board: Vec<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_words")]
+    pub flow_board: Vec<HexBytes>,
     /// Optional finalized epoch/window encryption key descriptor committed inside this batch's ZODA payload
     /// and persisted into `DeskState` / `After` checkpoints (pinned against L1 `VaultV3.epoch_enc_key_hash`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,13 +131,13 @@ pub(crate) struct PublicView<'a, Items> {
     #[serde(skip_serializing_if = "<[HexBytes]>::is_empty")]
     pub(crate) flow_shares_hex: &'a [HexBytes],
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) flow_clearing_hex: Option<&'a str>,
+    pub(crate) flow_clearing_hex: Option<&'a HexBytes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) flow_paid_hex: Option<&'a HexBytes>,
     #[serde(skip_serializing_if = "<[HexBytes]>::is_empty")]
     opened_ggm_hex: &'a [HexBytes],
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    flow_board: &'a [String],
+    #[serde(skip_serializing_if = "<[HexBytes]>::is_empty")]
+    flow_board: &'a [HexBytes],
     #[serde(skip_serializing_if = "Option::is_none")]
     epoch_key_descriptor: Option<&'a crate::l1::clean::EpochKeyDescriptor>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -154,13 +156,13 @@ impl<Items: Serialize> PublicView<'_, Items> {
         cap = cap.saturating_add(self.tables.iter().fold(0usize, |acc, (_, b)| acc.saturating_add(b.len().saturating_mul(2).saturating_add(24))));
         cap = cap.saturating_add(hex_slice(self.flow_shares_hex));
         if let Some(c) = self.flow_clearing_hex {
-            cap = cap.saturating_add(c.len().saturating_add(32));
+            cap = cap.saturating_add(c.len().saturating_mul(2).saturating_add(32));
         }
         if let Some(p) = self.flow_paid_hex {
             cap = cap.saturating_add(p.len().saturating_mul(2).saturating_add(32));
         }
         cap = cap.saturating_add(hex_slice(self.opened_ggm_hex));
-        cap = cap.saturating_add(self.flow_board.iter().fold(0usize, |acc, s| acc.saturating_add(s.len().saturating_add(3))));
+        cap = cap.saturating_add(hex_slice(self.flow_board));
         cap = cap.saturating_add(self.silent_words.iter().fold(0usize, |acc, (_, s)| acc.saturating_add(s.len().saturating_add(16))));
         if self.epoch_key_descriptor.is_some() {
             cap = cap.saturating_add(512);
@@ -280,7 +282,7 @@ impl PublicPart {
         } = self;
         PublicView {
             slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys,
-            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_deref(), flow_paid_hex: flow_paid_hex.as_ref(), opened_ggm_hex, flow_board,
+            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_ref(), flow_paid_hex: flow_paid_hex.as_ref(), opened_ggm_hex, flow_board,
             epoch_key_descriptor: epoch_key_descriptor.as_ref(), consumed_inbox,
         }
     }

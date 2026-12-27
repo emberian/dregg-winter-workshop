@@ -608,7 +608,7 @@ impl Env {
             if !p.zero_leak_clearing {
                 return None;
             }
-            let cert = panzk_zkvm::solana_squared::flow_zero_leak::ZeroLeakClearingCert::from_bytes(&hex::decode(cert_hex).ok()?)?;
+            let cert = panzk_zkvm::solana_squared::flow_zero_leak::ZeroLeakClearingCert::from_bytes(cert_hex.strict()?)?;
             let seq = cert.log_seq;
             let reserve = !p.shielded.on_l1();
             return admitted_flow(self, public).ok()??.open_zero_leak(scope, seq, cert, reserve).ok().map(Arc::new);

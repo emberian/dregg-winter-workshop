@@ -281,14 +281,14 @@ fn offered_tickets_track_the_current_draft() {
 
 #[test]
 fn shared_public_bytes_keep_the_original_json_and_lock() {
-    let sealed = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11]}"#;
-    let opened = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11],"flow_shares_hex":["01"],"flow_paid_hex":"02","opened_ggm_hex":["","03"]}"#;
+    let sealed = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11],"flow_board":["0f"]}"#;
+    let opened = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11],"flow_shares_hex":["01"],"flow_clearing_hex":"0e","flow_paid_hex":"02","opened_ggm_hex":["","03"],"flow_board":["0f"]}"#;
     let p = PublicPart::from_bytes(opened).unwrap();
     assert_eq!(p.to_bytes(), opened);
     assert_eq!(p.with_items(&p.items).to_bytes(), opened);
     assert_eq!(p.inputs(), sealed);
     assert_eq!(PublicPart::locked(opened).unwrap(), digest50_framed(b"solana-squared.public-part/v1", &[sealed]));
-    let mixed = |bytes: &[u8]| std::str::from_utf8(bytes).unwrap().replace("00ff", " 00fF ").replace("\"ab\"", "\"Ab\"");
+    let mixed = |bytes: &[u8]| std::str::from_utf8(bytes).unwrap().replace("00ff", " 00fF ").replace("\"ab\"", "\"Ab\"").replace("\"0e\"", "\"0E\"").replace("\"0f\"", "\"0F\"");
     let legacy = mixed(opened);
     let inputs = mixed(sealed);
     let read = PublicPart::from_bytes(legacy.as_bytes()).unwrap();
@@ -296,19 +296,37 @@ fn shared_public_bytes_keep_the_original_json_and_lock() {
     assert_eq!(PublicPart::locked(legacy.as_bytes()).unwrap(), PublicPart::digest(inputs.as_bytes()));
     // Invalid hex used to be rejected only by the relevant consumer.
     // The spelling still participates in hashes and omitted updates.
-    let words = br#"{"slot":1,"inbox":0,"deposits":["zz"],"items":[],"prices":[0,0,0],"keys":["123","z0"," 00 ","AB"],"tables":[[1,"!"]],"flow_paid_hex":"x","opened_ggm_hex":[" 00 "]}"#;
+    let words = br#"{"slot":1,"inbox":0,"deposits":["zz"],"items":[],"prices":[0,0,0],"keys":["123","z0"," 00 ","AB"],"tables":[[1,"!"]],"flow_clearing_hex":"x","flow_paid_hex":"x","opened_ggm_hex":[" 00 "],"flow_board":[" 00 ","zz","AB"]}"#;
     let legacy = PublicPart::from_bytes(words).unwrap();
     assert_eq!(legacy.to_bytes(), words);
     assert!(legacy.entries().is_err() && legacy.tables().is_err());
     assert!(legacy.keys[..3].iter().all(|k| k.strict().is_none()));
     assert_eq!(legacy.keys[3].strict(), Some([0xab].as_slice()));
+    assert!(legacy.flow_clearing_hex.unwrap().strict().is_none());
     assert!(legacy.flow_paid_hex.unwrap().trimmed().is_err());
     assert!(legacy.opened_ggm_hex[0].strict().is_none());
+    assert!(legacy.flow_board[..2].iter().all(|b| b.strict().is_none()));
+    assert_eq!(legacy.flow_board[2].strict(), Some([0xab].as_slice()));
+    // Edge-case matrix for the converted clearing/board fields: missing, null, empty, uppercase, and invalid null array.
+    let base_min = br#"{"slot":1,"inbox":0,"deposits":[],"items":[],"prices":[0,0,0]}"#;
+    let missing = PublicPart::from_bytes(base_min).unwrap();
+    assert!(missing.flow_clearing_hex.is_none() && missing.flow_board.is_empty());
+    let null_clear = PublicPart::from_bytes(br#"{"slot":1,"inbox":0,"deposits":[],"items":[],"prices":[0,0,0],"flow_clearing_hex":null,"flow_board":[]}"#).unwrap();
+    assert!(null_clear.flow_clearing_hex.is_none() && null_clear.flow_board.is_empty());
+    assert_eq!(null_clear.to_bytes(), base_min);
+    let empty_clear = PublicPart::from_bytes(br#"{"slot":1,"inbox":0,"deposits":[],"items":[],"prices":[0,0,0],"flow_clearing_hex":""}"#).unwrap();
+    assert_eq!(empty_clear.flow_clearing_hex.as_ref().and_then(|c| c.strict()), Some(&[][..]));
+    assert_eq!(empty_clear.to_bytes(), br#"{"slot":1,"inbox":0,"deposits":[],"items":[],"prices":[0,0,0],"flow_clearing_hex":""}"#);
+    let upper_clear = PublicPart::from_bytes(br#"{"slot":1,"inbox":0,"deposits":[],"items":[],"prices":[0,0,0],"flow_clearing_hex":"AB"}"#).unwrap();
+    assert_eq!(upper_clear.flow_clearing_hex.as_ref().and_then(|c| c.strict()), Some([0xab].as_slice()));
+    assert_eq!(upper_clear.to_bytes(), br#"{"slot":1,"inbox":0,"deposits":[],"items":[],"prices":[0,0,0],"flow_clearing_hex":"AB"}"#);
+    assert!(PublicPart::from_bytes(br#"{"slot":1,"inbox":0,"deposits":[],"items":[],"prices":[0,0,0],"flow_board":null}"#).is_err());
     let copy = p.clone();
     let fields = |p: PublicPart| [
         p.deposits[0].clone(), p.keys[0].clone(), p.seats[0].clone(), p.slabs[0].clone(),
         p.step_keys[0].clone(), p.tables[0].1.clone(), p.flow_shares_hex[0].clone(),
-        p.flow_paid_hex.unwrap(), p.opened_ggm_hex[1].clone(),
+        p.flow_clearing_hex.unwrap(), p.flow_paid_hex.unwrap(), p.opened_ggm_hex[1].clone(),
+        p.flow_board[0].clone(),
     ];
     for (a, b) in fields(p).iter().zip(fields(copy)) {
         assert!(Arc::ptr_eq(&a.shared(), &b.shared()));
@@ -448,7 +466,7 @@ impl Two {
                 )
                 .unwrap();
                 assert!(public.flow_shares_hex.is_empty());
-                public.flow_clearing_hex = Some(hex::encode(cert.to_bytes()));
+                public.flow_clearing_hex = Some(cert.to_bytes().into());
                 public.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap().flow_paid.map(Into::into);
             } else {
                 public.flow_shares_hex = self.seats[1..].iter().map(|s| s.partial_decrypt(&sum, self.state.seq).unwrap().to_bytes().into()).collect();
@@ -509,7 +527,7 @@ impl Two {
                 &[0xB2; 32],
             )
             .unwrap();
-            let mut other = PublicPart { flow_paid_hex: None, flow_clearing_hex: Some(hex::encode(other_cert.to_bytes())), ..public.clone() };
+            let mut other = PublicPart { flow_paid_hex: None, flow_clearing_hex: Some(other_cert.to_bytes().into()), ..public.clone() };
             let own = std::mem::replace(&mut self.sequencer.entropy, [0x5A; 32]);
             other.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap().flow_paid.map(Into::into);
             let o = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap();
@@ -4756,7 +4774,7 @@ fn zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end() {
     let pub_part = PublicPart::from_bytes(&cleared_batch.script.public).unwrap();
     assert!(pub_part.flow_shares_hex.is_empty(), "zero-leak mode must NEVER emit 256-tick flow_shares_hex");
     let cert_hex = pub_part.flow_clearing_hex.as_ref().expect("zero-leak cert present");
-    let cert = ZeroLeakClearingCert::from_bytes(&hex::decode(cert_hex).unwrap()).unwrap();
+    let cert = ZeroLeakClearingCert::from_bytes(cert_hex.strict().unwrap()).unwrap();
     assert_eq!(cert.outcome.matched_lots, 10);
     assert!(cert.outcome.tick >= 50 && cert.outcome.tick <= 80, "clearing tick {}", cert.outcome.tick);
 

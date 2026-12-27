@@ -1,0 +1,1 @@
+wire-rss-bench	solana-squared-node	test:wire_rss_bench	-	wire_rss_and_allocation_benchmark	light	-	--exact --nocapture

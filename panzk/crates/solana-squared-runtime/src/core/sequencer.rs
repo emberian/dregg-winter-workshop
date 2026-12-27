@@ -3887,7 +3887,7 @@ impl Sequencer {
             if s.of.sum.is_some() {
                 if s.zero_leak_mode {
                     let Some(cert) = &s.zero_leak_cert else { return Ok(vec![]) };
-                    public.flow_clearing_hex = Some(hex::encode(cert.to_bytes()));
+                    public.flow_clearing_hex = Some(cert.to_bytes().into());
                     public.flow_shares_hex.clear();
                 } else {
                     let Some(shares) = Self::opens_sum(c, s, lane.seq)? else { return Ok(vec![]) };
