@@ -1990,9 +1990,9 @@ fn cache_blocks(columns: Columns<'_>, code: &mut [GF2_64], m: usize, luts: &[[[G
 /// `log2` of the longest code (words) encoded in one piece (`512 MiB`). A longer one is encoded and
 /// hashed a part at a time ([`PartEncoder`]): the transform needs two buffers of what it encodes.
 const WHOLE_CODE_BITS: usize = 26;
-/// `log2` of the longest code a prover state keeps between the commitment and the opening (`4 GiB`).
-/// A longer one is encoded again for the queries.
-const KEPT_CODE_BITS: usize = 29;
+/// `log2` of the longest code a prover state keeps between the commitment and the opening (`2 GiB`).
+/// A longer one is encoded again for the queries: the coefficients are kept, and [`encode_fibers`] evaluates the fibers asked for.
+const KEPT_CODE_BITS: usize = 28;
 /// `log2` of the longest part of a code encoded at once (`1 GiB`).
 const CODE_PART_BITS: usize = 27;
 /// `log2` of the longest part that is more than one coset of the coefficients' size (`512 MiB`), and of how many cosets it is at most: the
@@ -2158,11 +2158,8 @@ fn commit_by_parts(params: &BinPcsParams, mut table: Buf<GF2_64>, keep: bool) ->
     BinProverState { params: params.clone(), commitment, coeffs: table, code0: Buf::empty(), code_parts, tree0: Some(tree0), accel: None }
 }
 
-// At 29 variables a chain proof would keep 4 GiB of encoded parts through every
-// coprocessor. Keep its tree and coefficients and evaluate just the queried fibers.
 fn keep_cpu_code(params: &BinPcsParams) -> bool {
-    let bits = params.word_vars + params.log_inv_rate;
-    bits <= KEPT_CODE_BITS && !(params.uses_keccak_merkle() && bits == 29)
+    params.word_vars + params.log_inv_rate <= KEPT_CODE_BITS
 }
 
 /// Whether a prover state of `params` keeps the coefficients and the code from the commitment to the opening
@@ -4764,8 +4761,8 @@ mod tests {
     #[test]
     fn a_code_made_by_parts_commits_and_opens_as_the_kept_one() {
         let root = BinPcsParams::new_with_schedule(31, 4, vec![5, 4, 4, 3, 3], 6, BinTarget::Everyday80, 20).unwrap();
-        assert!(keeps_code(&root));
-        assert!(!keeps_code(&root.with_keccak_merkle()));
+        let child = BinPcsParams::new_with_schedule(30, 4, vec![5, 4, 4, 3, 2], 6, BinTarget::Everyday80, 20).unwrap();
+        assert!(keeps_code(&child) && !keeps_code(&root) && !keeps_code(&root.with_keccak_merkle()));
         let mut rng = SplitMix64::new(0xC05E7);
         for (bit_vars, rate, folds) in [(25usize, 1usize, vec![5usize, 3]), (24, 2, vec![4, 3])] {
             let m = bit_vars - 6;
