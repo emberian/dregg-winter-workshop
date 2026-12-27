@@ -201,17 +201,26 @@ def At.candidates (a : At) (price : Nat → Word) (size : Word) : List Clear :=
       ⟨BitVec.ofNat 64 a.t, price a.t, size, BitVec.ofNat 64 (if buysLong then r else grains),
         BitVec.ofNat 64 (if buysLong then grains else r)⟩
 
+/-- Owner settlement records a zero-ration clearing when the keeper's
+candidate list is empty and neither side makes a strictly better trade. -/
+def At.clearings (a : At) (price : Nat → Word) (size : Word) (reserve : Bool) : List Clear :=
+  let cs := a.candidates price size
+  if reserve ∧ cs.isEmpty ∧ a.t < 128 ∧ price a.t ≠ 0#64 ∧ size ≠ 0#64 ∧
+      a.pastBuy = 0 ∧ a.pastSell = 0 then
+    [⟨BitVec.ofNat 64 a.t, price a.t, size, 0#64, 0#64⟩]
+  else cs
+
 /-- Every candidate in priority order, including each order's fill and both
 grains totals used to choose among candidates with the same public venue. -/
 theorem same_clearing_and_fills (os : List FlowStepSchedule) (price : Nat → Word)
-    (size : Word) (o : Order) :
+    (size : Word) (reserve : Bool) (o : Order) :
     let s := sumSchedules os
     let a := readView (observe s)
     a.t = first s ∧
-    ((a.candidates price size).map fun c =>
+    ((a.clearings price size reserve).map fun c =>
       (c, o.fill c, grains * a.pastBuy + c.kBuy.toNat * (a.buy - a.pastBuy),
         grains * a.pastSell + c.kSell.toNat * (a.sell - a.pastSell))) =
-    ((full s).candidates price size).map fun c =>
+    ((full s).clearings price size reserve).map fun c =>
       (c, o.fill c, boughtOf s (tick (first s)) c.kBuy.toNat, soldOf s (tick (first s)) c.kSell.toNat) := by
   intro s a
   have he : a = full s := (read_exact os).2
@@ -363,7 +372,17 @@ theorem two_rations_and_fee :
     observe s = observe u ∧ (tape true s).2 = some 2 ∧ (tape true u).2 = some 3 := by
   decide +kernel
 
+set_option maxRecDepth 4096 in
+/-- No match, with two asks at one. Only an owner-settled book records a refund. -/
+theorem no_match_refund :
+    let s : FlowStepSchedule := ⟨fun _ => 0, fun i => if i = 1 then 2 else 0⟩
+    let a := readView (observe s)
+    (a.clearings (fun _ => 1#64) 1#64 false).length = 0 ∧
+    ((a.clearings (fun _ => 1#64) 1#64 true).map fun c =>
+      (c.tick.toNat, c.kBuy.toNat, c.kSell.toNat, seller.fill c)) = [(0, 0, 0, 0)] := by
+  decide +kernel
+
 #assert_std_axioms first_spec read_exact same_clearing_and_fills same_view_iff bits_from_tick
-  projected_exact distinct_books two_rations_and_fee fee_input
+  projected_exact distinct_books two_rations_and_fee fee_input no_match_refund
 
 end PanZk.Pool.FlowClearingSearch
