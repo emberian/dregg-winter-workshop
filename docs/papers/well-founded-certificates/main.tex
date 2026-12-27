@@ -401,10 +401,11 @@ atom as its head and $v_1 = 1$, and if $f = 0$, the second must carry this atom 
 meets the second condition, since its support for test~(1) is a support for test~(3).
 
 \para{Size.} Let $L^{+}$ and $L^{-}$ be the numbers of positive and negative literal
-occurrences and $M$ the length of the lookup table, which for $m < 2^{32}$ is the least power of two that is at least $\max(m, 2)$. The emitted system has
+occurrences and $M$ the length of the lookup table, which for $m < 2^{32}$ is the least power of two that is at least $\max(m, 2)$.
+Write $D=\max(M-m,0)$ for the number of padding entries. The emitted system has
 \begin{align*}
 & 10n + M + 2m + 7L^{+} + 5L^{-} \ \text{words,}\\
-& 11n + 6m + 11L^{+} + 8L^{-} + \max(M-m,0) \ \text{AND constraints}
+& 11n + 6m + 11L^{+} + 8L^{-} + D \ \text{AND constraints}
 \end{align*}
 and $2n$ lookups into one table of $M$ entries (Result~\ref{res:size}). For
 program~\eqref{eq:example}, with $L^{+} = 5$ and $L^{-} = 4$, these are 159 words, 223 AND constraints and 16
