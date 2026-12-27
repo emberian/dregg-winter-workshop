@@ -261,6 +261,9 @@ fn native_calls_match_lean() {
     audit.compare("kept", "Settlement", "Settlement.kept", |f| {
         settlement::kept(|op| f(label(op, op.name())))
     });
+    audit.compare("prepare", "Settlement", "Settlement.prepare", |f| {
+        settlement::prepare(|op| f(label(op, op.name())))
+    });
     audit.compare("clean", "Settlement.Clean", "Settlement.Clean.driver", |f| {
         settlement::clean(|op| f(label(op, op.name())))
     });

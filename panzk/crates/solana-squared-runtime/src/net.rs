@@ -708,6 +708,7 @@ fn name_of(a: &L1Action) -> &'static str {
         L1Action::AnchorMicroBatch { .. } => "AnchorMicroBatch",
         L1Action::Certify { .. } => "Certify",
         L1Action::Remeasure => "Remeasure",
+        L1Action::PrepareTrustlessProof { .. } => "PrepareTrustlessProof",
         L1Action::SettleTrustlessProof { .. } => "SettleTrustlessProof",
         #[cfg(feature = "last-proof")]
         L1Action::SettleLastProof { .. } => "SettleLastProof",

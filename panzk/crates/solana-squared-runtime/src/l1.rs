@@ -473,6 +473,19 @@ pub enum L1Action {
     },
     /// Have the next block certified by the stakes of these days, when L1 takes no certificate by those of the last block any more (`CERTIFY` with no data).
     Remeasure,
+    /// Check the certified span after the still unsettled headers in `prefix`.
+    /// No flows or settlement authority. The ordinary action must read the vault afresh.
+    PrepareTrustlessProof {
+        prefix: Vec<[u8; 32]>,
+        /// Digests within the proof, excluding the last header itself.
+        between: Vec<[u8; 32]>,
+        header: Header,
+        cert: Warrant,
+        vk_words: Vec<u64>,
+        book_words: Vec<u64>,
+        proof_words: Vec<u64>,
+        shown: Option<Shown>,
+    },
     /// Trustless L1 proof check (`seal_vk` if needed + `CHECK_OPEN`/`WRITE`/`CRANK`/`FLOWS`/`SETTLE`) + `SETTLE`.
     SettleTrustlessProof {
         /// Of the last batch that it settles.
@@ -2334,6 +2347,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 self.send(&[by, self.ix(accounts, [&[vault::CERTIFY, 0][..], &signed].concat())], &[self.payer()?], CALL_UNITS)
             }
             L1Action::Remeasure => self.send(&[self.ix(vec![rw(self.vault())], vec![vault::CERTIFY])], &[self.payer()?], CALL_UNITS),
+            L1Action::PrepareTrustlessProof { prefix, between, header, cert, vk_words, book_words, proof_words, shown } => {
+                let check = Check { between, vk_words, book_words, proof_words, flows: [&[], &[]], shown: shown.as_ref() };
+                self.prepare(header, cert, check, prefix)
+            }
             L1Action::SettleTrustlessProof { header, cert, between, vk_words, book_words, proof_words, deposits, exits, shown, keep } => {
                 self.settle(header, cert, Work::Check(Check { between, vk_words, book_words, proof_words, flows: [deposits, exits], shown: shown.as_ref() }), *keep)
             }
@@ -2456,6 +2473,7 @@ mod external;
 #[path = "l1_settle.rs"]
 mod settling;
 pub use settling::{most_at_once, word_fits};
+pub(crate) use settling::Ahead;
 use settling::{Check, Work};
 
 #[path = "l1_slab.rs"]

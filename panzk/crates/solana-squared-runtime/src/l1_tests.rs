@@ -1090,6 +1090,10 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
 /// theirs with the pool at one price, one takes lamports out to an address on L1. Whoever settles is told no more than what the batch's data says.
 #[test]
 fn accounts_and_private_notes_settle_by_proofs() {
+    private_ledger(false);
+}
+
+fn private_ledger(queue: bool) {
     use crate::book::{Assembled, DeskState, Env, PublicPart, assemble};
     use crate::l1_proof::{Claimed, Takes, Words, check};
     use crate::l1_shown::Shown;
@@ -1103,7 +1107,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
     const SOL: u64 = 1_000_000_000;
     let dir = tempfile::tempdir().unwrap();
     let execution = L1ExecutionKind::in_room("open");
-    let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 1, slot_len: 1, execution, ..KeygenOptions::new(dir.path().join("net")) };
+    let options = KeygenOptions { max_seqs: if queue { 16 } else { 8 }, max_rounds: 1, ticket_bits: 1, slot_len: 1, execution, ..KeygenOptions::new(dir.path().join("net")) };
     let mut made = generate_cluster_configs(&options).unwrap();
     // This test exercises the legacy verifier and its claims protocol.
     made.manifest.custody = None;
@@ -1116,6 +1120,12 @@ fn accounts_and_private_notes_settle_by_proofs() {
     let mut env = Env::new(&n.manifest, None, &n.keys).unwrap();
     let mut state = DeskState::genesis(&env, &n.manifest).unwrap();
 
+    let jobs = std::cell::RefCell::new(Vec::new());
+    let payers: Vec<_> = (0..if queue { 5 } else { 0 }).map(|_| {
+        let key = Arc::new(Keypair::new());
+        l.airdrop(key.pubkey().as_array(), l.needs_to_settle(&n.manifest.execution).unwrap()).unwrap();
+        key
+    }).collect();
     let one = std::cell::Cell::new(0);
     // A settler whose work on a batch another ended.
     let broken_off = std::cell::RefCell::new(None::<Arc<Keypair>>);
@@ -1147,6 +1157,19 @@ fn accounts_and_private_notes_settle_by_proofs() {
             header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![], vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words: proof_words.clone(),
             deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(), shown, keep: true,
         };
+        if queue {
+            let this = action(shown);
+            // Settle the control first. All owners use separate purses.
+            if s.seq < 3 {
+                l.execute_action(&this).unwrap();
+            } else {
+                let key = payers[OWNERS[s.seq as usize - 3]].clone();
+                InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(key), None).unwrap().execute_action(&this).unwrap();
+            }
+            jobs.borrow_mut().push(this);
+            *state = a.after.clone();
+            return a;
+        }
         if claims > 0 {
             // Lean's program wants the account that has them shown.
             refused(l.execute_action(&action(None)), at(&format!("Custom({})", dsig_solana_wire::semvm::machine::Refused::Claims as u32), 445));
@@ -1243,6 +1266,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
     assert_eq!((has(&state, &alice), has(&state, &p.notes)), (i128::from(11 * SOL - fee), i128::from(9 * SOL)));
 
     // Two owners cut their notes into what they keep and a lamport note of one SOL. Nobody is told whose notes they were.
+    let change = if queue { SOL / 10 } else { SOL };
     let cut = |state: &DeskState, of: &[Owned], salts: [u8; 2], env: &Env| -> Vec<MempoolAction> {
         of.iter()
             .enumerate()
@@ -1250,14 +1274,29 @@ fn accounts_and_private_notes_settle_by_proofs() {
                 let i = i as u8;
                 let note = |n, k: u8| DrgPool5Note::standard([0; 32], n, o.note.owner_root, [k + i; 24]);
                 let made = state.notes.as_ref().unwrap().renew(
-                    o, o.note.amount - SOL, (o.note.owner_root, [salts[0] + i; 24]), (o.note.owner_root, [salts[1] + i; 24]), [0; 4], slot(state), env.profile(), [salts[0] + i; 32],
+                    o, o.note.amount - change, (o.note.owner_root, [salts[0] + i; 24]), (o.note.owner_root, [salts[1] + i; 24]), [0; 4], slot(state), env.profile(), [salts[0] + i; 32],
                 );
                 let amm::Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
-                assert_eq!(spend.made[1], note(SOL, salts[1]).commitment());
+                assert_eq!(spend.made[1], note(change, salts[1]).commitment());
                 MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: crate::book::a_record(&spend.made[0]), admission_hex: None }
             })
             .collect()
     };
+    if queue {
+        // Two fresh private spends per batch. Each spends what the previous
+        // batch left. The same signed batches and proofs are used in both runs.
+        let mut owned = mine;
+        for j in 0..OWNERS.len() as u8 {
+            let salts = [0x40 + 2 * j, 0x60 + 2 * j];
+            let actions = cut(&state, &owned, salts, &env);
+            batch(&mut env, &mut state, actions);
+            for (i, o) in owned.iter_mut().enumerate() {
+                o.note = DrgPool5Note::standard([0; 32], o.note.amount - change, o.note.owner_root, [salts[0] + i as u8; 24]);
+            }
+        }
+        replay_queue(&n, &l, &jobs.borrow(), &payers, &alice);
+        return;
+    }
     // Both in one batch, which has two proofs then.
     let cuts = cut(&state, &mine, [0x40, 0x60], &env);
     batch(&mut env, &mut state, cuts);
@@ -2664,4 +2703,211 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
     let carrier_retained = total_collected - on_chain_paid;
     assert_eq!(carrier_retained, carrier_kept + prover_dust);
     assert_eq!(carrier_retained + on_chain_paid, total_collected);
+}
+
+/// The same two batches in two vaults. The control pays for the second after the first
+/// settles. This payer checks it in advance and loses all of its local state.
+#[test]
+fn a_check_ahead_survives_restart_and_costs_the_same() {
+    let (mut n, mut ledger, keys) = step_net();
+    n.manifest.custody = None;
+    n.manifest.bond_account_hex = hex::encode(associated_token_address(&n.manifest.vault_address().unwrap(), &n.manifest.dregg_mint().unwrap()));
+    let (l, control) = (n.open(), n.open());
+    let (h, first) = prove_payments(&n, &control, &mut ledger, &keys[0], &[]);
+    let first = first(&h, n.certify(&h, &[0, 1, 2]));
+    control.execute_action(&first).unwrap();
+    let payer = Arc::new(Keypair::new());
+    let funds = l.needs_to_settle(&n.manifest.execution).unwrap();
+    for v in [&control, &l] {
+        v.warp_slots(n.manifest.slot_len).unwrap();
+        v.airdrop(payer.pubkey().as_array(), funds).unwrap();
+    }
+    let fresh = |v: &InMemoryLiteSvmL1| VaultClient::new(v.rpc.clone(), &n.manifest, Some(payer.clone()), None).unwrap();
+    let fees = |v: &InMemoryLiteSvmL1| v.rpc.fees_paid(&payer.pubkey());
+    let before_second = ledger.clone();
+    let (header, second) = prove_payments(&n, &control, &mut ledger, &keys[0], &[]);
+    let second = second(&header, n.certify(&header, &[0, 1, 2]));
+    fresh(&control).execute_action(&second).unwrap();
+    let early = second.clone().prepare_after(vec![h.digest(&HostKeccak256)]).unwrap();
+    // An unsealed verification key must not become a speculative charge.
+    assert_eq!(fresh(&l).execute_action(&early).unwrap(), 0);
+    for k in &crate::core::vault_key(&n.manifest).unwrap() {
+        l.seal_key(k).unwrap();
+    }
+    let wrong = second.clone().prepare_after(vec![[1; 32]]).unwrap();
+    assert!(fresh(&l).execute_action(&wrong).is_err());
+    assert_eq!(fees(&l), 0);
+    assert!(fresh(&l).execute_action(&early).unwrap() > 0);
+    assert_eq!(l.observe_vault().unwrap().seq, 0);
+    let (liquid, rent) = fresh(&l).settler_funds().unwrap();
+    let staged = fees(&l);
+    assert!(rent > 0 && staged > 0);
+    assert_eq!(funds - liquid - rent, staged);
+    fresh(&l).execute_action(&early).unwrap();
+    assert_eq!(fees(&l), staged, "a duplicate preparation paid twice");
+    l.execute_action(&first).unwrap();
+    let before = l.rpc.spent(&l.program_id).len();
+    fresh(&l).execute_action(&second).unwrap();
+    let paid = l.rpc.spent(&l.program_id);
+    assert_eq!(paid.len(), before + 1);
+    assert!(paid[before].ops.iter().any(|(op, _)| *op == vault::SETTLE));
+    assert_eq!(l.observe_vault().unwrap().state, control.observe_vault().unwrap().state);
+    assert_eq!(l.observe_vault().unwrap().seq, 2);
+    assert_eq!(fees(&l), fees(&control));
+    fresh(&l).tidy().unwrap();
+    let (liquid, rent) = fresh(&l).settler_funds().unwrap();
+    assert_eq!((rent, liquid + fees(&l)), (0, funds));
+
+    // A second producer wins with one proof covering batches 1 and 2.
+    // The pending prefix contains batch 0 alone. The digest of batch 1
+    // must still be part of the proof's own settlement.
+    let race = n.open();
+    race.warp_slots(2 * n.manifest.slot_len).unwrap();
+    race.airdrop(payer.pubkey().as_array(), funds).unwrap();
+    let [vk_words, book_words] = crate::core::vault_key(&n.manifest).unwrap();
+    for k in [&vk_words, &book_words] {
+        race.seal_key(k).unwrap();
+    }
+    let inst = n.manifest.step_chain().unwrap().instance();
+    let mut left = Batch::new(inst, &before_second);
+    left.tick();
+    let mut right = Batch::new(inst, left.ledger());
+    right.tick();
+    let mut tape = left.proving_tape();
+    tape.push(right.proving_tape()).unwrap();
+    control.warp_slots(n.manifest.slot_len).unwrap();
+    let end = next(&control, control.vault_address, right.ledger().commitment(), &[]);
+    let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution;
+    let job = crate::wire::ProverJob::L1TransparentSpan {
+        job_id: 0, first_seq: header.seq, last_seq: end.seq, room_name: room.clone(),
+        tape_wire_hex: hex::encode(crate::wire::encode_proving_tape(&tape)),
+    };
+    let crate::wire::ProverOutput::L1TransparentSpan { proof_words, .. } =
+        crate::core::execute_prover_job(&job, n.manifest.bin_profile(), 0, false).unwrap() else { unreachable!() };
+    let span = L1Action::SettleTrustlessProof {
+        header: end, cert: n.certify(&end, &[0, 1, 2]).into(), between: vec![header.digest(&HostKeccak256)],
+        vk_words, book_words, proof_words, deposits: vec![], exits: vec![], shown: None, keep: true,
+    };
+    let loser = fresh(&race);
+    assert!(loser.execute_action(&early).unwrap() > 0);
+    let foreign = race.ix(vec![signer(race.payer().unwrap()), rw(loser.check_address().unwrap().0)], vec![vault::CHECK_CLOSE]);
+    assert!(race.send(&[foreign], &[race.payer().unwrap()], CALL_UNITS).is_err());
+    let ahead = span.clone().prepare_after(vec![h.digest(&HostKeccak256)]).unwrap();
+    // Use a third payer for the predecessor to keep both early checks intact.
+    let key = Arc::new(Keypair::new());
+    race.airdrop(key.pubkey().as_array(), funds).unwrap();
+    let predecessor = InMemoryLiteSvmL1::new(race.rpc.clone(), &n.manifest, Some(key), None).unwrap();
+    assert!(race.execute_action(&ahead).unwrap() > 0);
+    assert_eq!(race.observe_vault().unwrap().seq, 0);
+    predecessor.execute_action(&first).unwrap();
+    let checked = race.rpc.spent(&race.program_id).len();
+    race.execute_action(&span).unwrap();
+    assert_eq!(race.rpc.spent(&race.program_id).len(), checked + 1);
+    assert_eq!(race.observe_vault().unwrap().seq, 3);
+    assert!(loser.execute_action(&second).is_err());
+    loser.tidy().unwrap();
+    assert_eq!(loser.settler_funds().unwrap(), (funds - fees(&race), 0));
+}
+
+/// A backlog with its proofs already available, unevenly distributed over
+/// five producers. Run the serial control first in private_ledger. Here the
+/// same payer keys pay the same bills on a second copy of that vault.
+fn replay_queue(n: &Net, control: &InMemoryLiteSvmL1, jobs: &[L1Action], payers: &[Arc<Keypair>], alice: &Root) {
+    let l = n.open();
+    for (i, a) in jobs[..3].iter().enumerate() {
+        if i == 1 {
+            l.deposit(20_000_000_000, &step::wide(alice), None).unwrap();
+        }
+        l.warp_slots(n.manifest.slot_len).unwrap();
+        l.execute_action(a).unwrap();
+    }
+    let queue = &jobs[3..];
+    assert_eq!(queue.len(), OWNERS.len());
+    l.warp_slots(n.manifest.slot_len * queue.len() as u64).unwrap();
+    let clients: Vec<_> = payers.iter().map(|k| {
+        l.airdrop(k.pubkey().as_array(), l.needs_to_settle(&n.manifest.execution).unwrap()).unwrap();
+        InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(k.clone()), None).unwrap()
+    }).collect();
+    let headers: Vec<_> = queue.iter().map(|job| {
+        let L1Action::SettleTrustlessProof { header, shown: Some(s), .. } = job else { panic!("missing claims") };
+        assert!(!s.checks.is_empty(), "not a private spend");
+        header.digest(&HostKeccak256)
+    }).collect();
+
+    // Discrete event time in ms. A private batch takes nine seconds on
+    // the validator. Reserve two 400 ms slots for the one final transaction.
+    // Calls below execute the actual programs. Only the delivery time is simulated.
+    const FULL: u64 = 9_000;
+    const LAST: u64 = 800;
+    let mut workers: [Ahead; 5] = std::array::from_fn(|_| Default::default());
+    let mut ready = [0; 5];
+    let (mut first, mut now, mut landing, mut used) = (0, 0, 0, 0);
+    while first < queue.len() {
+        let by = OWNERS[first];
+        if landing == 0 {
+            let prepared = workers[by].sent == Some(first as u64);
+            landing = if prepared { now.max(ready[by]) + LAST } else { now + FULL };
+        }
+        if now == landing {
+            let before = l.rpc.spent(&l.program_id).len();
+            clients[by].execute_action(&queue[first]).unwrap();
+            if workers[by].sent.take().is_some() {
+                assert_eq!(l.rpc.spent(&l.program_id).len(), before + 1, "private check was paid again");
+                used += 1;
+            }
+            first += 1;
+            assert_eq!(l.observe_vault().unwrap().seq, first as u64 + 3);
+            landing = 0;
+            continue;
+        }
+        for (i, w) in workers.iter_mut().enumerate().filter(|(i, _)| *i != by) {
+            let Some(seq) = w.ready(first as u64, now,
+                |s| OWNERS.get(s as usize).is_some_and(|p| *p != i),
+                |s| OWNERS.get(s as usize) == Some(&i)) else { continue };
+            let prefix = headers[first..seq as usize].to_vec();
+            let a = queue[seq as usize].clone().prepare_after(prefix).unwrap();
+            assert!(clients[i].execute_action(&a).unwrap() > 0);
+            assert_eq!(l.observe_vault().unwrap().seq, first as u64 + 3);
+            w.sent = Some(seq);
+            ready[i] = now + FULL - LAST;
+        }
+        now += 50;
+    }
+    let fees = |v: &InMemoryLiteSvmL1| payers.iter().map(|k| v.rpc.fees_paid(&k.pubkey())).sum::<u64>();
+    let serial = FULL * queue.len() as u64;
+    println!("ten private batches, {used} checked early, {serial} -> {now} ms, {} -> {} lamports", fees(control), fees(&l));
+    assert_eq!(l.observe_vault().unwrap().state, control.observe_vault().unwrap().state);
+    assert!(fees(&l) <= fees(control));
+    assert!(now * 2 <= serial);
+}
+
+// First ten producers from the five-producer, three-prover simulator queue.
+// The same payer wins twice in a row and two payers win three times each.
+const OWNERS: [usize; 10] = [1, 3, 3, 0, 4, 1, 2, 0, 1, 3];
+
+#[test]
+#[ignore = "ten actual private spends and two LiteSVM vaults"]
+fn ten_private_batches_checked_ahead() {
+    private_ledger(true);
+}
+
+/// Other producers must cover the whole gap, and the candidate itself must
+/// have no competing word. Neither a late word nor the clock can buy a second
+/// speculative check from the same payer.
+#[test]
+fn one_uncontested_check_per_payer() {
+    let mut ahead = Ahead::default();
+    assert_eq!(ahead.ready(10, 0, |s| s == 10, |s| s == 12), None);
+    assert_eq!(ahead.ready(10, 1_000, |s| s < 12, |s| s == 12), None);
+    assert_eq!(ahead.ready(10, 1_500, |s| s <= 12, |s| s == 12), None);
+    assert_eq!(ahead.ready(10, 2_000, |s| s < 12, |s| s == 12), None);
+    assert_eq!(ahead.ready(11, 2_399, |s| s == 11, |s| s == 12), None);
+    assert_eq!(ahead.ready(11, 2_400, |s| s == 11, |s| s == 12), Some(12));
+    ahead.sent = Some(12);
+    for now in [3_000, 4_000] {
+        assert_eq!(ahead.ready(11, now, |s| s <= 12, |s| s == 13), None);
+    }
+    ahead.sent = None;
+    assert_eq!(ahead.ready(12, 5_000, |_| false, |_| true), None);
+    assert_eq!(ahead.ready(12, 6_000, |_| false, |_| true), None);
 }

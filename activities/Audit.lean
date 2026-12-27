@@ -65,6 +65,8 @@ import Settlement
 #assert_std_axioms Resources.capacity_exact
 #assert_std_axioms Resources.capacity_edge
 #assert_std_axioms Resources.admitted_prefix
+#assert_std_axioms Settlement.prepare_only
+#assert_std_axioms Settlement.prepare_then_restart
 #assert_std_axioms Settlement.checked
 #assert_std_axioms Settlement.sent_when_allowed
 #assert_std_axioms Settlement.ends_clean

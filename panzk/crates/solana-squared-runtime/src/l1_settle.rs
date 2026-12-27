@@ -5,6 +5,10 @@
 //! often it is interrupted. Here is what each operation asks of L1 or does there. An operation answers yes or no only when L1 did: a
 //! transaction or a read without an answer ends the attempt ([`Unlanded::Unanswered`], [`Unlanded::Expired`]) and leaves the account of the work as it is, for the next one.
 //!
+//! A different producer can prepare one certified batch while the preceding ones settle. The same serial L1 worker runs both
+//! attempts. Preparation stops at DONE. CHECK_FLOWS takes the current sequence and inbox from the vault, so even an empty
+//! list of flows waits for the ordinary settlement, which checks the predecessor, certificate and clock again.
+//!
 //! Clean proof custody uses the separate generated `program::clean` driver
 //! in `l1_external.rs`. Upload and verifier rent are refunded independently.
 //!
@@ -99,6 +103,74 @@ fn word_with(members: u32, quorum: u32, between: usize) -> Result<(), String> {
     let all = [ed25519_ix(&signed)?, ix(accounts, &data), ix(vec![signer(&by), rw(check)], &[vault::CHECK_CLOSE]), ix(vec![signer(&by), rw(claims)], &[vault::CLAIMS_CLOSE])];
     let fits = |e| format!("a committee of {members} with a quorum of {quorum} could settle no batch: its word on one goes into one transaction of Solana, and is {e}");
     encode_transaction(&signed_tx(&all, &[&by], HEAVY_UNITS, Hash::default())?).map(|_| ()).map_err(fits)
+}
+
+/// There is one check and one claims account per payer. Different payers may
+/// work concurrently, but each may be ahead by only one check. Losing this
+/// hint costs no safety on restart: both attempts read the same L1 accounts.
+#[derive(Default)]
+pub(crate) struct Ahead {
+    candidate: Option<(u64, u64)>,
+    pub(crate) sent: Option<u64>,
+}
+
+impl Ahead {
+    /// Only the first uncovered batch after an uninterrupted run of other
+    /// producers' words. Give competing announcements one Solana slot to arrive.
+    /// The delay applies only to preparation. A current batch never waits here.
+    pub(crate) fn ready(&mut self, first: u64, now: u64, mut covered: impl FnMut(u64) -> bool, mine: impl FnOnce(u64) -> bool) -> Option<u64> {
+        if self.sent.is_some() {
+            return None;
+        }
+        // Bound the search even if a remote word claims an arbitrarily long span.
+        // Leave room for four preceding settlements, each covering many batches.
+        let next = (first..=first.saturating_add(4 * vault::MOST_AT_ONCE as u64)).find(|s| !covered(*s));
+        let Some(seq) = next.filter(|s| *s > first && mine(*s)) else {
+            self.candidate = None;
+            return None;
+        };
+        if let Some((waiting, since)) = self.candidate.filter(|c| c.0 == seq) {
+            return (now.saturating_sub(since) >= 400).then_some(waiting);
+        }
+        self.candidate = Some((seq, now));
+        None
+    }
+}
+
+impl L1Action {
+    /// Preserve the exact proof and the span it covers. Earlier batches are
+    /// only a prediction, never part of the proof or an instruction to settle.
+    pub(crate) fn prepare_after(self, prefix: Vec<[u8; 32]>) -> Option<Self> {
+        let Self::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, shown, between, keep: true, .. } = self else { return None };
+        (between.len() < vault::MOST_AT_ONCE && !prefix.is_empty()).then_some(Self::PrepareTrustlessProof { prefix, between, header, cert, vk_words, book_words, proof_words, shown })
+    }
+}
+
+/// Keep only predecessors still outstanding when a queued request reaches
+/// the worker. The proof covers first..=last. Its own intervening headers
+/// are never dropped, even if someone else settled part of that span.
+fn outstanding(prefix: &[[u8; 32]], last: u64, between: usize, cursor: u64) -> Option<&[[u8; 32]]> {
+    let first = last.checked_sub(between as u64)?;
+    let start = first.checked_sub(prefix.len() as u64)?;
+    let skipped = cursor.checked_sub(start)?.min(prefix.len() as u64);
+    Some(&prefix[skipped as usize..])
+}
+
+#[test]
+fn a_queued_check_keeps_only_the_outstanding_predecessors() {
+    let prefix = [[4; 32], [5; 32], [6; 32]];
+    // Batch 7 alone, and a span covering 7, 8, 9.
+    for last in [7, 9] {
+        let at = |seq| outstanding(&prefix, last, (last - 7) as usize, seq);
+        assert_eq!(at(3), None);
+        assert_eq!(at(4), Some(&prefix[..]));
+        assert_eq!(at(5), Some(&prefix[1..]));
+        assert_eq!(at(6), Some(&prefix[2..]));
+        for cursor in [7, 8, 10, u64::MAX] {
+            assert_eq!(at(cursor), Some(&prefix[3..]));
+        }
+    }
+    assert!(outstanding(&prefix, 3, 1, 0).is_none());
 }
 
 /// The check of a proof.
@@ -298,6 +370,52 @@ impl<R: L1Rpc> VaultClient<R> {
         self.settle_prepared(&frame)
     }
 
+    fn attempt<'a>(&'a self, h: &'a Header, cert: &'a Warrant, work: Work<'a>, keep: bool) -> Result<Settling<'a, R>, String> {
+        let by = self.payer()?;
+        let keep = keep && matches!(work, Work::Check(_));
+        Ok(Settling { l1: self, h, cert, by, work, keep, calls: 0, told: 0, sent: (0, 0), flying: vec![], units: 0, slot: 0, seen: None, hash: None, claimed: false, refused: vec![] })
+    }
+
+    fn resume_stages(&self, shown: Option<&Shown>) {
+        if let Err(e) = self.begins_with(shown.map_or(&[], |s| &s.checks)) {
+            eprintln!("the accounts of proofs that this settler has left stay for now: {e}");
+        }
+    }
+
+    /// The prefix is a prediction, never part of the proof. A stale request or an unsealed key
+    /// costs nothing. Only after all three reads may we reclaim obsolete verifier stages.
+    pub(super) fn prepare(&self, h: &Header, cert: &Warrant, check: Check<'_>, prefix: &[[u8; 32]]) -> Result<u64, String> {
+        let mut s = self.attempt(h, cert, Work::Check(check), true)?;
+        let begun = Instant::now();
+        let ready = program::prepare(|op| {
+            if op == SettlementOp::Ahead {
+                if prefix.is_empty() || !s.follows(prefix)? {
+                    return Ok(false);
+                }
+                // Sealing a missing key would leave long-lived rent even if the proof is never used.
+                if self.key_cost(check.vk_words)? != 0 || self.key_cost(check.book_words)? != 0 {
+                    return Ok(false);
+                }
+                for c in check.shown.into_iter().flat_map(|s| &s.checks) {
+                    if self.circuit_at(&c.verifier, &c.proof.vk_digest)?.is_none() {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            if op == SettlementOp::Held {
+                self.resume_stages(check.shown);
+            }
+            s.ask(op)
+        }).map_err(|e| format!("preparing batch {} stopped: {e}", h.seq))?;
+        if ready {
+            eprintln!("batch {} checked ahead on L1 in {} ms, by {} transactions in {} turns", h.seq, begun.elapsed().as_millis(), s.sent.0, s.sent.1);
+        } else if !s.refused.is_empty() {
+            return Err(s.refused.join("; ") + &self.lacks_for(check.shown, true));
+        }
+        Ok(s.units)
+    }
+
     /// Settle batch `h`, going on from wherever an earlier attempt with this payer stopped: the compute units it took. An error is
     /// L1's reasons not to have it, or that L1 did not answer, and then it is to be tried again.
     pub(super) fn settle(&self, h: &Header, cert: &Warrant, work: Work<'_>, keep: bool) -> Result<u64, String> {
@@ -310,13 +428,9 @@ impl<R: L1Rpc> VaultClient<R> {
             };
             return self.settle_clean_header(h, exits, proof);
         }
-        let by = self.payer()?;
-        let keep = keep && matches!(work, Work::Check(_));
         let (shown, lends) = work.check().map_or((None, false), |c| (c.shown, true));
-        if let Err(e) = self.begins_with(shown.map_or(&[], |s| &s.checks)) {
-            eprintln!("the accounts of proofs that this settler has left stay for now: {e}");
-        }
-        let mut s = Settling { l1: self, h, cert, by, work, keep, calls: 0, told: 0, sent: (0, 0), flying: vec![], units: 0, slot: 0, seen: None, hash: None, claimed: false, refused: vec![] };
+        let mut s = self.attempt(h, cert, work, keep)?;
+        self.resume_stages(shown);
         let (begun, mut times) = (Instant::now(), String::new());
         let ask = |op: SettlementOp| {
             if op == SettlementOp::Settle && s.sent.0 > 0 {
@@ -532,6 +646,39 @@ impl<R: L1Rpc> Settling<'_, R> {
         Ok(self.l1.check_address()?.0)
     }
 
+    /// The normal driver always passes an empty prefix. Ahead must also
+    /// connect every earlier, still-unsettled header to the current trail.
+    fn follows(&mut self, prefix: &[[u8; 32]]) -> Result<bool, String> {
+        let (l1, h) = (self.l1, self.h);
+        let mut read = l1.rpc.accounts(&[l1.vault(), SYSVAR_CLOCK])?.into_iter();
+        let v = l1.of_vault(read.next().flatten())?;
+        self.seen = Some((v.clone(), read.next().flatten().ok_or("no clock on this L1")?));
+        let seq = u64_at(&v, vault::V_SEQ)?;
+        if v[vault::V_FROZEN] == 1 {
+            return self.no("the vault is frozen");
+        }
+        let epoch = self.committee(&v)?.epoch;
+        let between = self.between();
+        let prefix = if prefix.is_empty() {
+            // Next must check the exact frontier even if the request waited in the queue.
+            prefix
+        } else {
+            match outstanding(prefix, h.seq, between.len(), seq) {
+                Some([]) => return Ok(false), // Already current or past. Leave it to Next.
+                Some(left) => left,
+                None => return self.no("the pending headers do not reach back to the vault"),
+            }
+        };
+        let distance = prefix.len() + between.len();
+        let trail = prefix.iter().chain(between).fold(bytes_at(&v, vault::V_LAST_BATCH)?, |t, d| vault::trail(&HostKeccak256, &t, d));
+        let from = distance != 0 || h.prev_state[..] == v[vault::V_STATE..vault::V_LAST_BATCH];
+        if (h.instance, h.epoch, Some(h.seq), h.trail) != (l1.vault_address, epoch, seq.checked_add(distance as u64), trail) || !from {
+            let with = if distance == 0 { String::new() } else { format!(", with the {distance} before it,") };
+            return self.no(format!("batch {} of epoch {}{with} does not follow the vault, which is at batch {seq} of epoch {epoch}", h.seq, h.epoch));
+        }
+        Ok(true)
+    }
+
     fn ask(&mut self, op: SettlementOp) -> Result<bool, String> {
         let (l1, h) = (self.l1, self.h);
         #[cfg(feature = "last-proof")]
@@ -546,24 +693,8 @@ impl<R: L1Rpc> Settling<'_, R> {
             }
         }
         match op {
-            SettlementOp::Next => {
-                let mut read = l1.rpc.accounts(&[l1.vault(), SYSVAR_CLOCK])?.into_iter();
-                let v = l1.of_vault(read.next().flatten())?;
-                self.seen = Some((v.clone(), read.next().flatten().ok_or("no clock on this L1")?));
-                let seq = u64_at(&v, vault::V_SEQ)?;
-                if v[vault::V_FROZEN] == 1 {
-                    return self.no("the vault is frozen");
-                }
-                let epoch = self.committee(&v)?.epoch;
-                let between = self.between();
-                let trail = between.iter().fold(bytes_at(&v, vault::V_LAST_BATCH)?, |t, d| vault::trail(&HostKeccak256, &t, d));
-                let from = !between.is_empty() || h.prev_state[..] == v[vault::V_STATE..vault::V_LAST_BATCH];
-                if (h.instance, h.epoch, Some(h.seq), h.trail) != (l1.vault_address, epoch, seq.checked_add(between.len() as u64), trail) || !from {
-                    let with = if between.is_empty() { String::new() } else { format!(", with the {} before it,", between.len()) };
-                    return self.no(format!("batch {} of epoch {}{with} does not follow the vault, which is at batch {seq} of epoch {epoch}", h.seq, h.epoch));
-                }
-                Ok(true)
-            }
+            SettlementOp::Ahead => Err("a settlement cannot substitute a predicted predecessor".into()),
+            SettlementOp::Next => self.follows(&[]),
             SettlementOp::Certified => {
                 let v = &self.seen()?.0;
                 let cert = match self.cert {
@@ -612,7 +743,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Ok(self.claimed && self.make()?)
             }
             SettlementOp::Rush => self.rush(),
-            SettlementOp::Work => Ok(self.claims()? && self.check()?),
+            SettlementOp::Work => Ok((std::mem::take(&mut self.claimed) || self.claims()?) && self.check()?),
             SettlementOp::Settle => self.finish(),
             SettlementOp::Ours => {
                 let v = l1.vault_data()?;
