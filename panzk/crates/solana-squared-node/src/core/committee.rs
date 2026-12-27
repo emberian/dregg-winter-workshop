@@ -30,7 +30,7 @@ use super::{
 };
 use crate::again::After;
 use crate::anchor::{SealWire, SeatQAxSigner, batch_seal, sign_anchor_ed25519_once};
-use crate::book::{Admission, PublicPart, assemble};
+use crate::book::{Admission, DeskState, Env, PublicPart, assemble};
 use crate::config::{RoleConfig, load_secret_32};
 use crate::durable::forget;
 use crate::handover::{self, Above, Closed};
@@ -1014,21 +1014,27 @@ impl Seat {
         c.know_draw(seq);
         let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq)).cloned();
         if let Some(pre) = pre.as_deref().filter(|_| !p.flow_items.is_empty()) {
-            // Only a completed run tells us which orders wait. A payment may need a certificate this member missed.
-            // Ask now so a repeated proposal can pass. Certification only starts after a quorum has voted.
-            let run = assemble(&mut c.env, pre, &p, &[], false);
-            if run.is_err() && p.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) {
-                let lacks = c.env.lacks(&pre.admitted)?;
-                if !lacks.is_empty() {
-                    checked::none_waits()?;
-                    return Ok(VoteCheck::Missing(lacks));
-                }
+            return Self::check_unopened(&mut c.env, pre, &p);
+        }
+        checked::none_waits()?;
+        Ok(VoteCheck::Ready)
+    }
+
+    // Only a completed run tells us which orders wait. A payment may need a certificate this member missed.
+    // Ask now so a repeated proposal can pass. Certification only starts after a quorum has voted.
+    fn check_unopened(env: &mut Env, pre: &DeskState, p: &PublicPart) -> Result<VoteCheck, String> {
+        let run = assemble(env, pre, p, &[], false);
+        if run.is_err() && p.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) {
+            let lacks = env.lacks(&pre.admitted)?;
+            if !lacks.is_empty() {
+                checked::none_waits()?;
+                return Ok(VoteCheck::Missing(lacks));
             }
-            let unopened = run?;
-            let waits = |i: &u32| unopened.results.get(*i as usize).is_some_and(|r| r.as_ref().is_ok_and(|v| v["waits"] == true));
-            if let Some(i) = p.flow_items.iter().find(|i| !waits(i)) {
-                return Err(format!("item {i} is summed, and the state before batch {seq} does not take it as an order that waits"));
-            }
+        }
+        let unopened = run?;
+        let waits = |i: &u32| unopened.results.get(*i as usize).is_some_and(|r| r.as_ref().is_ok_and(|v| v["waits"] == true));
+        if let Some(i) = p.flow_items.iter().find(|i| !waits(i)) {
+            return Err(format!("item {i} is summed, and the state before batch {} does not take it as an order that waits", pre.seq));
         }
         checked::none_waits()?;
         Ok(VoteCheck::Ready)
@@ -1597,6 +1603,37 @@ mod tests {
     use crate::core::{NodeCore, NodeIn};
     use crate::l1::L1Adapter as _;
     use panzk_zkvm::solana_squared::{Deposit, solana_key};
+
+    #[test]
+    fn a_treasury_payment_requests_the_missing_certificate_before_a_vote() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 1, tickets: 0, ticket_bits: 0, pool: false,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let cfg = RoleConfig::load(&made.committee[0]).unwrap();
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let c = &mut node.common;
+        let pre = std::sync::Arc::make_mut(&mut c.genesis);
+        let missing = ([3; 50], [4; 50]);
+        pre.admitted.insert(missing);
+
+        // At the assembly step, only a payment needs the missing admission.
+        let mut p = PublicPart { slot: 1, ..PublicPart::default() };
+        assert!(matches!(Seat::check_unopened(&mut c.env, pre, &p).unwrap(), VoteCheck::Ready));
+        p.items.push(MempoolAction::TreasuryPay {
+            address_hex: hex::encode([5; 32]), payouts: vec![(hex::encode([6; 32]), 1)],
+            vault_proof_wire_hex: "00".into(), wires: vec![],
+        }.into());
+        let VoteCheck::Missing(lacks) = Seat::check_unopened(&mut c.env, pre, &p).unwrap() else { panic!("ready without the certificate") };
+        let out = fetch_admissions(PeerId::Sequencer, &lacks);
+        let asks = |m: &WireMsg| matches!(m, WireMsg::FetchAdmission { floor_hex, circuit_hex }
+            if *floor_hex == hex::encode(missing.0) && *circuit_hex == hex::encode(missing.1));
+        assert!(matches!(&out[..], [
+            NodeEffect::Send { to: PeerId::Sequencer, msg: direct },
+            NodeEffect::Broadcast { target: crate::core::BroadcastTarget::AllCommittee, msg: peers },
+        ] if asks(direct) && asks(peers)), "{out:?}");
+    }
 
     #[test]
     fn idle_committee_reuses_state_sealers_and_checked_inputs() {

@@ -2831,6 +2831,58 @@ pub async fn run_daemon(role_cfg: RoleConfig, manifest: NetworkManifest) -> Resu
 mod tests {
     use super::*;
 
+    #[test]
+    fn action_names_match_the_first_word_of_debug() {
+        use crate::l1::{Evidence, Warrant, clean::Frame};
+        use dsig_solana_wire::{bridge_vault as vault, finality::{AnchorSeal, Final}};
+        use panzk_zkvm::solana_squared::operator::Certificate;
+        use L1Action::*;
+
+        let key = [0; 32];
+        let frame = Frame { batch: 0, statement: vault::SettleStatementV3::from_bytes(&[0; 256]).unwrap(), rotation: None };
+        let seal = AnchorSeal { vault: key, log_seq: 0, inputs_root: key, zoda_da_root: key };
+        let header = vault::Header::from_bytes(&[0; vault::HEADER_BYTES]);
+        let cert = || Warrant::Stake { block: key };
+        let actions = [
+            SettlePending,
+            SettleExternal { frame, proof: vec![], state_size: 0 },
+            SettleReceipt { frame, receipt: key },
+            EscapeFrozen { receipt: key, destination: None },
+            AnchorMicroBatch { seal, signers: vec![] },
+            Certify { statement: Final::genesis(key, key), signatures: vec![] },
+            Remeasure,
+            SettleBatch { header, cert: cert() },
+            SettleTrustlessProof {
+                header, cert: cert(), between: vec![], vk_words: vec![], book_words: vec![], proof_words: vec![],
+                deposits: vec![], exits: vec![], shown: None, keep: false,
+            },
+            #[cfg(feature = "last-proof")]
+            SettleLastProof {
+                header, cert: cert(), deposits: vec![], exits: vec![],
+                proof: crate::l1::last_proof::LastProof { program: key, circuit: key, state: 0, bytes: vec![] },
+            },
+            SettleLedgerRun { header, cert: cert(), opening: vec![], items: vec![] },
+            Tidy,
+            ClaimExit { first: 0, exits: vec![], index: 0 },
+            LandAccount { first: 0, exits: vec![], index: 0, owner: key, data: vec![] },
+            FetchToken { account: key },
+            Slash { staker: key, evidence: Evidence::DoubleSeal([(seal, [0; 64]); 2]) },
+            WindOut,
+            LandEscaped { account: key, escape_data: vec![], owner: key, data: vec![] },
+            ReclaimDeposit { index: 0, recipient: key },
+            EscapeAccount { key, recipient: key, escape_data: vec![], ed25519_consent: None, onetime_consent_run: None },
+            EscapeUnmade { key, recipient: key, escape_data: vec![], ed25519_consent: None, onetime_consent_run: None },
+            EscapeAccountBelow { way: vec![], account: key, recipient: key, escape_data: vec![], ed25519_consent: None, onetime_consent_run: None },
+            HandoffCommittee {
+                next: vault::Handoff::from_body(key, &[0; vault::HANDOFF_BODY]),
+                cert: Certificate { members: vec![], stakes: vec![], signatures: vec![] },
+            },
+        ];
+        for action in &actions {
+            assert_eq!(name_of(action), format!("{action:?}").split_whitespace().next().unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn success_envelopes_preserve_the_wire_values() {
         let read = async |r: Reply, public: bool| {
