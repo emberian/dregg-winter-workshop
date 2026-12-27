@@ -44,6 +44,8 @@
   "provers": true,
   "markets": true,
   "credentials": false,
+  "provenContracts": true,
+  "provenTreasuries": true,
   "programLegs": true,
   "programCalls": true,
   "mosaicVenues": true,

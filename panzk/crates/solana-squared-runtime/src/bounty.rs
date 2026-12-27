@@ -194,7 +194,7 @@ impl Desk {
     }
 
     /// An account of a key, and its state.
-    fn account(&self, key: &Root) -> Result<(VkAccount, Root), String> {
+    pub(crate) fn account(&self, key: &Root) -> Result<(VkAccount, Root), String> {
         let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(key))), None)?;
         let bytes = unhex("an account", text(&v, "account_hex")?)?;
         let k = Account::read(&mut &bytes[..]).as_ref().and_then(Account::as_vk).cloned().ok_or("not an account of a key")?;

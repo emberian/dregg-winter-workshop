@@ -29,6 +29,8 @@ use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, c
 use std::borrow::Cow;
 use std::cell::RefCell;
 pub mod custody;
+pub mod proven_contract;
+pub use proven_contract::{ProvenContract, ProvenContractEnv};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
@@ -247,6 +249,8 @@ pub struct Env {
     /// Where the interface of treasuries' floors is, and where this node keeps the certificates it has checked.
     floors: PathBuf,
     admissions: PathBuf,
+    /// Pinned `[contract, contract-improve]` shapes and canonical Ratchet statement loaded once in `Env::new`.
+    pub proven_contract: Option<ProvenContractEnv>,
 }
 
 /// Why an order without what opens it is refused where a keeper pays it in the batch.
@@ -277,8 +281,12 @@ pub(crate) const STATEMENTS: [&str; 8] = [
 
 /// Where they are: beside the rooms where the environment names those and they are there ([`crate::deploy::write_artifacts`]), and otherwise in the checkout this program was built in.
 pub(crate) fn statements_dir() -> PathBuf {
-    let beside = std::env::var_os(crate::core::ROOMS_DIR).and_then(|d| Some(PathBuf::from(d).parent()?.to_path_buf())).filter(|d| d.join(STATEMENTS[0]).exists());
-    beside.unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts").into())
+    let has = |d: &Path| d.join(STATEMENTS[0]).exists();
+    std::env::var_os(crate::core::ROOMS_DIR)
+        .and_then(|d| PathBuf::from(d).parent().map(Path::to_path_buf))
+        .filter(|d| has(d))
+        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).filter(|d| has(d)))
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts").into())
 }
 
 impl Env {
@@ -423,6 +431,22 @@ impl Env {
             flow_caps: flow_orders::Caps::default(),
             checks: RefCell::default(),
             entropy: panzk_zkvm::fresh_zk_seed(b"solana-squared/node-entropy/v1", [0; 32]).map_err(|e| format!("the system's randomness: {e}"))?,
+            proven_contract: match (&m.contract_shapes_hex, &m.contract_ratchet_hex) {
+                (Some(sh), Some(st)) => {
+                    let expected = ProvenContractEnv {
+                        shapes: ProvenContractEnv::decode_shapes(sh)?,
+                        statement: ProvenContractEnv::decode_statement(st)?,
+                    };
+                    let floor_dir = floors.as_ref().cloned().unwrap_or_else(statements_dir);
+                    let local = ProvenContractEnv::load(&floor_dir)?;
+                    if local != expected {
+                        return Err("installed contract verifiers or ratchet environment do not match network manifest".into());
+                    }
+                    Some(expected)
+                }
+                (None, None) => None,
+                _ => return Err("network manifest must set both contract_shapes_hex and contract_ratchet_hex or neither".into()),
+            },
             floors: floors.unwrap_or_else(statements_dir),
             admissions: dir.join("admissions"),
         })
@@ -695,9 +719,17 @@ impl Env {
                 (Claim::Leg { .. }, Proof::Child(_)) => self.know_tree()?,
                 (_, Proof::Vault(_)) => self.know_floors()?,
                 (_, Proof::Bounty(_)) => self.know_ratchets()?,
+                // An agent's floor is its rule, which every node has without extra files.
+                (_, Proof::Floor { desc: VkDesc::Agent(..), .. }) => {}
+                // On a proof-settled vault (`L1ZkProof`), committee-checked `Proof::Floor` and `Proof::AgileFirst`
+                // shortcuts are refused: contracts and verifiers must discharge through bound program calls
+                // (`Proof::Proven`) or the `venues` room (`Proof::Mosaic`). Placed before `Proof::Agile(_)` so
+                // `Proof::AgileFirst(_)` cannot bypass the check.
+                (_, Proof::Floor { .. } | Proof::AgileFirst(_)) if self.proved => {
+                    return Err("committee-checked Proof::Floor / Proof::AgileFirst is not allowed on a proof-settled vault; use a bound program call or Mosaic proof".into());
+                }
                 (_, Proof::Agile(_) | Proof::AgileFirst(_)) => self.know_verifiers()?,
-                // An agent's or kernel bounty's floor is its rule, which every node has without extra files.
-                (_, Proof::Floor { desc: VkDesc::Agent(..) | VkDesc::KernelBounty(_), .. }) => {}
+                (_, Proof::Floor { desc: VkDesc::KernelBounty(_), .. }) => {}
                 (_, Proof::Floor { desc, admission }) => {
                     self.know_floors()?;
                     if matches!(desc, VkDesc::Bounty(_)) {
@@ -1025,6 +1057,8 @@ pub struct DeskState {
     pub contracts: BTreeMap<Root, (bounty::Terms, Contract)>,
     /// The `(SLBC, SLRN)` 64-bit word supercompiler bounty contracts, whose commitments the ledger has.
     pub kernel_contracts: BTreeMap<Root, (KernelTerms, KernelContract)>,
+    /// The contracts with a bounty whose every move a bound program proof shows.
+    pub proven_contracts: BTreeMap<Root, ProvenContract>,
     /// Accounts whose state is an Ethereum token MPT root (`VkDesc::EvmAccount`), settled by
     /// `Weth9BlockCircuit` zero-knowledge proofs or direct MPT transition steps.
     pub evm_accounts: BTreeMap<Root, EvmAccountKept>,
@@ -1853,7 +1887,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -1915,6 +1949,9 @@ impl DeskState {
         };
         if !self.kernel_contracts.iter().all(is_kernel) {
             return Err("a kernel contract is not the ledger's".into());
+        }
+        if !self.proven_contracts.iter().all(|(k, c)| self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&c.vk()) && v.commitment == wide(&c.held.commitment()))) {
+            return Err("a contract that proofs move is not the ledger's".into());
         }
         let is_evm = |(k, e): (&Root, &EvmAccountKept)| {
             self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| {
@@ -2035,7 +2072,7 @@ impl DeskState {
             seq, inbox_chain, tip, trail, made, ledger,
             pool, proved_pool, notes, leaves, spent, records,
             admitted, agents, brains, svm, names, studio, doors,
-            children, below, contracts, kernel_contracts,
+            children, below, contracts, kernel_contracts, proven_contracts,
             evm_accounts, evm_circuits, cells,
             window, pending_flow_clean, opened_notes, cleared,
             markets, seats, epoch_keys, consumed_inbox,
@@ -2100,6 +2137,7 @@ impl DeskState {
         if below != &other.below { return Err("below"); }
         if contracts != &other.contracts { return Err("contracts"); }
         if kernel_contracts != &other.kernel_contracts { return Err("kernel_contracts"); }
+        if proven_contracts != &other.proven_contracts { return Err("proven_contracts"); }
         if evm_accounts.len() != other.evm_accounts.len()
             || !evm_accounts.iter().zip(&other.evm_accounts).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.same_as(v2))
         {
@@ -2204,6 +2242,11 @@ impl DeskState {
             w.root(k);
             write_kernel_bounty_terms(&mut w, t);
             write_kernel_contract(&mut w, c);
+        }
+        w.u32(self.proven_contracts.len() as u32);
+        for (k, c) in &self.proven_contracts {
+            w.root(k);
+            w.bytes(&c.to_bytes());
         }
         w.u32(self.evm_accounts.len() as u32);
         for (k, e) in &self.evm_accounts {
@@ -2366,6 +2409,7 @@ impl DeskState {
             let below = below::Kept::read_all(&mut r)?;
             let contracts = (0..r.u32()?).map(|_| Some((r.root()?, (read_bounty_terms(&mut r)?, read_contract(&mut r)?)))).collect::<Option<_>>()?;
             let kernel_contracts = (0..r.u32()?).map(|_| Some((r.root()?, (read_kernel_bounty_terms(&mut r)?, read_kernel_contract(&mut r)?)))).collect::<Option<_>>()?;
+            let proven_contracts = (0..r.u32()?).map(|_| Some((r.root()?, ProvenContract::from_bytes(r.slice(1 << 18)?)?))).collect::<Option<_>>()?;
             let evm_accounts = (0..r.u32()?).map(|_| Some((r.root()?, EvmAccountKept::read(&mut r)?))).collect::<Option<_>>()?;
             let evm_circuits = (0..r.u32()?)
                 .map(|_| {
@@ -2480,10 +2524,10 @@ impl DeskState {
             };
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
             let pool = (pool, proved_pool);
-            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
         };
-        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
+        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, proven_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
             if epoch > p.shielded.epoch(s.ledger.slot) {
                 return Err("shielded epoch exceeds ledger slot".into());
@@ -3477,6 +3521,21 @@ impl Work {
             return Err("the directory's account is nobody's to move".into());
         }
         match action {
+            MempoolAction::TreasuryOpen(policy) => {
+                if !env.proved || env.code_below().is_err() {
+                    return Err("a treasury needs a proof network with recursive program calls".into());
+                }
+                let pinned = env.proven_contract.as_ref().ok_or("no pinned treasury verifiers")?;
+                let c = policy.open(pinned)?;
+                let vk = c.vk();
+                self.register(vk);
+                let key = self.batch.create(vk, None, c.held.commitment(), 0).map_err(why)?;
+                self.state.proven_contracts.insert(key, c);
+                Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
+            }
+            MempoolAction::TreasuryPay { .. } | MempoolAction::TreasuryUpgrade { .. } | MempoolAction::AgileMove { .. } if env.proved => {
+                Err("use a bound contract proof and a signed payment leg on this network".into())
+            }
             MempoolAction::CreateAccount { vk, commitment, number, signer_pubkey_hex } => {
                 if let Some(pk) = signer_pubkey_hex {
                     if vk_of(&VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", pk)?)) != *vk {
@@ -3509,6 +3568,7 @@ impl Work {
                         | MempoolAction::KernelBountyFund { .. } | MempoolAction::KernelBountyImprove { .. }
                         | MempoolAction::Shield { .. }),
                     ) => self.act(env, a, beside),
+                    Some(a) if crate::treasury::paired(a) => self.act(env, a, beside),
                     Some(_) => Err("this does not go in one action with a change of key: send the change first".into()),
                 }
             }
@@ -3516,11 +3576,27 @@ impl Work {
                 let keys: Vec<Root> = legs.iter().map(|l| l.account).collect();
                 let mut proofs = Vec::new();
                 let mut steps = Vec::with_capacity(legs.len());
+                let mut moved = Vec::new();
                 for l in legs {
+                    if let AcrossProof::Contract { opening_hex, proof_hex } = &l.shown {
+                        let pinned = env.proven_contract.as_ref().ok_or("proven contracts are not enabled on this network")?;
+                        moved.push((l.account, ProvenContract::after(pinned, opening_hex, proof_hex, l, vk_account(self.batch.ledger(), &l.account)?)?));
+                    }
+                    if let AcrossProof::Proven(proof_hex) = &l.shown {
+                        if self.state.proven_contracts.contains_key(&l.account) {
+                            return Err("a contract's move must use AcrossProof::Contract with its opening".into());
+                        }
+                        if let Some(pinned) = &env.proven_contract {
+                            let call = panzk_zkvm::solana_squared::step::closing::ProgramCall::from_node_bytes(&unhex("a program's proof", proof_hex)?)?;
+                            if call.shapes()?.as_slice() == pinned.shapes.as_slice() {
+                                return Err("a contract's move must use AcrossProof::Contract with its opening".into());
+                            }
+                        }
+                    }
                     let mut commitment = l.commitment;
                     let auth = match &l.shown {
                         AcrossProof::OneTime(s) => authority(s, None)?.0,
-                        AcrossProof::Proven(_) => {
+                        AcrossProof::Proven(_) | AcrossProof::Contract { .. } => {
                             if !env.proved || env.code_below().is_err() {
                                 return Err("the vault takes no program proofs".into());
                             }
@@ -3565,7 +3641,9 @@ impl Work {
                     let moves = Moves { lamports: l.lamports, asset: l.asset, amount: l.amount };
                     steps.push(StepLeg { key: l.account, commitment, moves, auth });
                 }
-                self.run(&Transaction { salt: *salt, legs: steps, fee: *fee, ..Transaction::default() }, proofs).map(|()| Value::Null)
+                self.run(&Transaction { salt: *salt, legs: steps, fee: *fee, ..Transaction::default() }, proofs)?;
+                self.state.proven_contracts.extend(moved);
+                none
             }
             MempoolAction::ShieldedFaucet { payment_address_hex } => self.faucet(env, payment_address_hex, beside),
             MempoolAction::Shield { from, from_new_commitment, notes, records, fee, auth_hex, signer_pubkey_hex } => {
@@ -3714,6 +3792,9 @@ impl Work {
             MempoolAction::SettleChild { child, above, arrivals, calls, batch_hex } => self.settle_child(env, *child, above, arrivals, calls, batch_hex).map(|()| Value::Null),
             MempoolAction::SettleBelow(s) => self.settle_below(env, s),
             MempoolAction::TreasuryCreate { owner_pubkey_hex, floor_hex, circuit_code_hex, statement_words, zolean_cert_hex } => {
+                if env.proved {
+                    return Err("committee-checked Proof::Floor contract creation is disabled on L1ZkProof; register a bound ProvenKey contract (`AcrossProof::Contract` / `AcrossProof::Proven`) or Mosaic venue".into());
+                }
                 let desc = VkDesc::Vault {
                     floor: decode_hex_exact("floor_hex", floor_hex)?,
                     circuit: circuit_of(circuit_code_hex)?,
@@ -3766,6 +3847,9 @@ impl Work {
                 none
             }
             MempoolAction::AgileCreate { first_hex } => {
+                if env.proved {
+                    return Err("committee-checked Proof::Floor contract creation is disabled on L1ZkProof; register a bound ProvenKey contract (`AcrossProof::Contract` / `AcrossProof::Proven`) or Mosaic venue".into());
+                }
                 let first = agile::First::from_bytes(&unhex("how an account begins", first_hex)?).ok_or("not how an account begins")?;
                 let held = first.held()?;
                 let vk = vk_of(&VkDesc::Agile(Box::new(first.terms.clone())));
@@ -3808,6 +3892,9 @@ impl Work {
                 Ok(json!({ "gained": lamports.to_string() }))
             }
             MempoolAction::BountyCreate { terms_hex, circuit_code_hex, statement_words, zolean_cert_hex } => {
+                if env.proved {
+                    return Err("committee-checked Proof::Floor contract creation is disabled on L1ZkProof; register a bound ProvenKey contract (`AcrossProof::Contract` / `AcrossProof::Proven`) or Mosaic venue".into());
+                }
                 let raw = unhex("a contract's terms", terms_hex)?;
                 let mut r = BinReader::new(&raw);
                 let terms = read_bounty_terms(&mut r).filter(|_| r.is_empty()).ok_or("not a contract's terms")?;
@@ -3855,6 +3942,9 @@ impl Work {
                 Ok(json!({ "prize": dec(gain.unsigned_abs()) }))
             }
             MempoolAction::KernelBountyCreate { terms_hex, slbc_hex, slrn_hex } => {
+                if env.proved {
+                    return Err("committee-checked Proof::Floor contract creation is disabled on L1ZkProof; register a bound ProvenKey contract (`AcrossProof::Contract` / `AcrossProof::Proven`) or Mosaic venue".into());
+                }
                 let raw = unhex("a kernel contract's terms", terms_hex)?;
                 let mut r = BinReader::new(&raw);
                 let terms = read_kernel_bounty_terms(&mut r).filter(|_| r.is_empty()).ok_or("not a kernel contract's terms")?;
@@ -4613,6 +4703,7 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
             };
             address(address_hex).into_iter().chain(with.iter().map(|w| w.account)).chain(into).collect()
         }
+        MempoolAction::TreasuryOpen(p) => env.proven_contract.as_ref().and_then(|pins| p.open(pins).ok()).map(|c| crate::treasury::address(&c)).into_iter().collect(),
         MempoolAction::CreateAccount { vk, commitment, number, .. } => vec![home_of(vk, None, commitment, *number)],
         MempoolAction::TransferOrExit { from, to, .. } => std::iter::once(*from).chain(*to).collect(),
         MempoolAction::ChangeKey { account, then, .. } => std::iter::once(*account).chain(then.iter().flat_map(|a| touches(env, a))).collect(),

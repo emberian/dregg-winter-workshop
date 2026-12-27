@@ -179,6 +179,28 @@ fn contract(env: &Env, k: &Root, t: &bounty::Terms, c: &bounty::Contract) -> Val
     })
 }
 
+/// A contract whose moves are shown by bound closing-book proofs: all that somebody needs to make the next one.
+fn proven_contract(env: &Env, k: &Root, c: &crate::book::ProvenContract, ledger: &Ledger) -> Value {
+    let (dec, hex) = (crate::book::dec, |r: &Root| hex::encode(crate::book::address_of(r)));
+    let (t, h) = (&c.terms, &c.held);
+    let m = Measure::of(&h.circuit);
+    let (nonce, held) = ledger
+        .get(k)
+        .and_then(panzk_zkvm::solana_squared::Account::as_vk)
+        .map_or((0, 0), |v| (v.nonce, net(&v.port, NATIVE).max(0) as u64));
+    json!({
+        "proofMode": ProofMode::proven_contract(env), "l1Proved": env.proved, "improvementCheck": "zolean",
+        "address": hex(k), "owner": hex(&t.owner), "shapes": c.shapes.iter().map(hex).collect::<Vec<_>>(),
+        "reward": dec(t.reward), "number": dec(t.number),
+        "statement": { "root": t.statement.root.iter().map(|w| dec(*w)).collect::<Vec<_>>(), "depth": dec(t.statement.depth) },
+        "first": hex::encode(t.first.code()), "circuit": hex::encode(h.circuit.code()), "rows": dec(h.circuit.rows),
+        "cost": m.cost.to_string(), "steps": m.steps.to_string(), "reads": m.reads.to_string(),
+        "released": dec(h.released), "principal": dec(h.principal), "bounty": dec(h.bounty),
+        "nonce": dec(nonce), "lamports": dec(held), "opening": hex::encode(c.to_bytes()),
+        "treasury": crate::treasury::describe(k, c),
+    })
+}
+
 /// A `(SLBC, SLRN)` 64-bit word supercompiler bounty contract, as `hunt-bounties` and wallets read it.
 fn kernel_contract(env: &Env, state: &DeskState, k: &Root, t: &bounty::KernelTerms, c: &bounty::KernelContract) -> Value {
     let dec = crate::book::dec;
@@ -2125,6 +2147,7 @@ impl Common {
             "contracts": s.contracts.iter().map(|(k, (t, c))| contract(&self.env, k, t, c))
                 .chain(s.kernel_contracts.iter().map(|(k, (t, c))| kernel_contract(&self.env, s, k, t, c)))
                 .collect::<Vec<_>>(),
+            "provenContracts": s.proven_contracts.iter().map(|(k, c)| proven_contract(&self.env, k, c, &s.ledger)).collect::<Vec<_>>(),
             "cells": s.cells.iter().map(|(k, c)| cell(k, c)).collect::<Vec<_>>(),
         })
     }

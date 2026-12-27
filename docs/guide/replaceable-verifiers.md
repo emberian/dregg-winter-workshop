@@ -116,6 +116,17 @@ solana-squared bounty show    --network net/network.toml
 
 `--artifacts` is where `scripts/emit-all panzk/zklean-vaultfloor` wrote the statements: `panzk/crates/panzk-zkvm/artifacts`.
 
+### A contract whose moves are shown by proofs
+
+The commands above are for a network whose committee checks each move. On a network that settles by proof (`provenContracts` in its description), legacy committee-checked `Proof::Floor` creation is disabled and a contract is instead an account under a `ProvenKey::bound_vk` of the program `PanZk.Zkvm.SolanaSquared.Contract` (Rust `step::contract`). A payment evaluates the circuit's gates inside the proof. An improvement runs the `.zolean` kernel there on a derivation of `Ratchets` whose goal has the finder's account in it, so whoever copies the derivation cannot be paid for it. The batch's proof takes these proofs in through the closing book's bound program lane, and no member's word counts.
+
+* An accepted run is a move of the contract that its words commit to, or two hashed blocks show a hash event (`contract_moves`).
+* A payment and an improvement are between the contract and one other account. That account signs a salt with the contract's commitments before and after, its count and what it gains, so whoever makes the batch cannot take more and keep the rest as a fee (`Agreed`).
+* The owner can always be paid by the first circuit too, so an improvement need not have wires that the owner can find (`owner_can_pay`).
+* **A proof names the slot of its leg, and every batch has a new slot.** Measured on an 8-core x86_64 host, a `fund` or `pay` proof takes ~3.6 seconds and a `.zolean` `upgrade` proof takes ~33 seconds. Submit against a slot window wide enough to cover the proving time (and check the account's nonce before retrying if a batch closed first).
+
+`book::tests::across_tests::a_contract_is_paid_improved_and_drawn_on_under_the_vault_proof` exercises every move and L1 proof-vault settlement.
+
 ### Word64 kernel bounties
 
 A kernel bounty pays for a cheaper implementation of the same public relation. The node calls this account a `KernelContract`. Its Lean model is `PanZk.ZkLean.SkewRatchetBounty`. Run the hunter with the network manifest and your **32-byte L1 payout address in hex**. The address is public. Keep the signing key private.

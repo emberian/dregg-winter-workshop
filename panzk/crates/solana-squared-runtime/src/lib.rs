@@ -29,6 +29,7 @@ pub mod anchor;
 pub mod book;
 pub mod agile;
 pub mod bounty;
+pub mod treasury;
 pub mod bounty_hunter_service;
 pub mod bill;
 pub mod bootstrap;

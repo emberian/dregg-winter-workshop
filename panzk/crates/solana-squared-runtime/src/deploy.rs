@@ -869,6 +869,7 @@ mod tests {
             Programs::read(&rooms, name).unwrap();
         }
         assert!(rooms.join(fold::ROOT).join(fold::KEY_FILE).exists() && fold::files().iter().all(|f| dir.path().join(f).exists()));
+        crate::book::ProvenContractEnv::load_strict(dir.path()).unwrap();
         assert!(write_artifacts("no-such-room", dir.path()).is_err());
     }
 

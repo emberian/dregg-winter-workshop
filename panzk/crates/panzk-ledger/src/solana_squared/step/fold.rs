@@ -92,12 +92,12 @@ pub const ROOT: &str = "root";
 /// The file of its key beside its verifier, for a network of `Everyday80` ([`FoldBook::root_key`]).
 pub const KEY_FILE: &str = "key.words";
 
-/// The files that folds, closings and roots are made with ([`Keys::read`], [`FoldBook::read_root`], and the shape of the proofs of a market's orders), in the directory of all programs.
+/// The files that folds, closings and roots are made with ([`Keys::read`], [`FoldBook::read_root`], and the shapes of the proofs of a market's orders and of a contract's moves), in the directory of all programs.
 pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
     use super::super::venue_circuit::general::LADDER_SHAPE;
-    SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK, ROOT_CLEARING, LADDER_SHAPE])
+    SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK, ROOT_CLEARING, LADDER_SHAPE, super::contract::PLAIN, super::contract::BETTER])
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
 }

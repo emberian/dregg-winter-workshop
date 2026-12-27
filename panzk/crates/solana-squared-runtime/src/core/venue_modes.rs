@@ -135,6 +135,11 @@ impl ProofMode {
         }
     }
 
+    // Every `proven_contracts` move discharges inside the L1 batch proof via the closing book.
+    pub(crate) fn proven_contract(env: &Env) -> Self {
+        if env.proved { L1Proof } else { Unproved }
+    }
+
     // A Mosaic-keyed kernel bounty on a `venues`-room proof vault discharges in L1 proof;
     // other kernel contracts lack a proved transition.
     pub(crate) fn kernel_bounty(env: &Env, ledger: &Ledger, key: &Root) -> Self {
@@ -191,6 +196,9 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
     // unless the account is registered under a Mosaic step key in the `venues` room.
     for k in state.contracts.keys() {
         add("bounty", address_of(k), Unproved);
+    }
+    for k in state.proven_contracts.keys() {
+        add("provenContract", address_of(k), ProofMode::proven_contract(env));
     }
     for k in state.kernel_contracts.keys() {
         add("kernelBounty", address_of(k), ProofMode::kernel_bounty(env, &state.ledger, k));
