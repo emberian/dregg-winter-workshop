@@ -46,10 +46,15 @@ pub(crate) fn token_balance(rec: &[Root; 6]) -> Option<(u64, u64)> {
 }
 
 impl<R: L1Rpc> VaultClient<R> {
+    /// Return the `SSQESCAP` replay record PDA if the vault has already paid `id`.
+    pub(crate) fn paid_record(&self, id: &[u8; 32]) -> Result<Option<Pubkey>, String> {
+        let used = self.pda(&[b"SSQESCAP", &self.vault_address, id]);
+        Ok(self.account(&used)?.is_some_and(|a| a.owner == self.program_id && a.data.starts_with(b"SSQESCAP")).then_some(used))
+    }
+
     /// Whether the vault has paid the item `id`, of a frozen ledger's.
     pub(crate) fn has_paid(&self, id: &[u8; 32]) -> Result<bool, String> {
-        let used = self.pda(&[b"SSQESCAP", &self.vault_address, id]);
-        Ok(self.account(&used)?.is_some_and(|a| a.owner == self.program_id && a.data.starts_with(b"SSQESCAP")))
+        Ok(self.paid_record(id)?.is_some())
     }
 
     /// Decimals of an initialized SPL Token or Token-2022 mint on L1.
@@ -175,13 +180,17 @@ impl<R: L1Rpc> VaultClient<R> {
             return Err("the vault still settles: leave by an exit".into());
         }
         let rec = opened(&head.state, head.consumed, route.as_ref(), &w.key, w.opening)?;
+        let mut already_paid: Option<Pubkey> = None;
         let sol_due = match amount(&rec).ok().filter(|&n| n > 0) {
             None => None,
             Some(n) => {
                 let id = if route.is_some() { item::below_id(&HostKeccak256, &scope, &w.key) } else { item::account_id(&HostKeccak256, &w.key) };
-                let used = self.pda(&[b"SSQESCAP", &self.vault_address, &id]);
-                let paid = self.account(&used)?.is_some_and(|a| a.owner == self.program_id && a.data.starts_with(b"SSQESCAP"));
-                (!paid).then_some(n)
+                if let Some(used) = self.paid_record(&id)? {
+                    already_paid = Some(used);
+                    None
+                } else {
+                    Some(n)
+                }
             }
         };
         let tok_due = match token {
@@ -199,12 +208,18 @@ impl<R: L1Rpc> VaultClient<R> {
                 } else {
                     wire_bridged::account_token_id(&HostKeccak256, &w.key, &t.mint)
                 };
-                let used = self.pda(&[b"SSQESCAP", &self.vault_address, &id]);
-                let paid = self.account(&used)?.is_some_and(|a| a.owner == self.program_id && a.data.starts_with(b"SSQESCAP"));
-                (!paid).then_some((t, bal))
+                if let Some(used) = self.paid_record(&id)? {
+                    already_paid = already_paid.or(Some(used));
+                    None
+                } else {
+                    Some((t, bal))
+                }
             }
         };
         if sol_due.is_none() && tok_due.is_none() {
+            if let Some(used) = already_paid {
+                return Err(format!("already paid by this vault (record {used}). Nothing unpaid remains for this account."));
+            }
             return Err("nothing unpaid remains for this account".into());
         }
 

@@ -429,8 +429,14 @@ pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey
             has_room(l1, &to, a.lamports)?;
         }
         let signature = owner.sign(&consent.message).to_bytes();
+        let sol_id = if below.is_some() {
+            dsig_solana_wire::escape_item::below_id(&dsig_solana_wire::keccak::HostKeccak256, &name, &key)
+        } else {
+            dsig_solana_wire::escape_item::account_id(&dsig_solana_wire::keccak::HostKeccak256, &key)
+        };
+        let sol_paid = l1.paid_record(&sol_id)?;
         let tok_ref = a.bridged.as_ref().map(escape_door::OwnedBridgedToken::as_ref);
-        if a.lamports > 0 || tok_ref.is_some() {
+        if (a.lamports > 0 && sol_paid.is_none()) || tok_ref.is_some() {
             let rep = l1.way_out_all(
                 m,
                 &WayOut { key, to, opening: &a.opening, unmade: None, holder: WayOutBy::Program { kind, signature, pk, shows: &shows } },
@@ -443,6 +449,11 @@ pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey
             } else {
                 went(rep.sol_paid, &to, rep.units);
             }
+        } else if tok_bal.is_none() {
+            if let Some(used) = sol_paid {
+                return Err(format!("already paid by this vault (record {used}). Nothing unpaid remains for this account."));
+            }
+            return Err("nothing unpaid remains for this account".into());
         }
         if let Some((asset, bal)) = tok_bal && tok_ref.is_none() {
             return Err(format!("account {address} still holds {bal} units of bridged asset {asset:#018x}, but no registry opening was supplied (pass --mint <PUBKEY> with ZODA recovery or a light client listing it)"));
@@ -499,9 +510,9 @@ pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey
     } else {
         dsig_solana_wire::escape_item::account_id(&dsig_solana_wire::keccak::HostKeccak256, &key)
     };
-    let sol_already_paid = l1.has_paid(&sol_id)?;
+    let sol_paid = l1.paid_record(&sol_id)?;
     let tok_ref = a.bridged.as_ref().map(escape_door::OwnedBridgedToken::as_ref);
-    if (a.lamports > 0 && !sol_already_paid) || tok_ref.is_some() {
+    if (a.lamports > 0 && sol_paid.is_none()) || tok_ref.is_some() {
         let rep = l1.way_out_all(
             m,
             &WayOut { key, to: recipient, opening: &a.opening, unmade: unmade.as_ref(), holder: shown },
@@ -518,6 +529,9 @@ pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey
             went(rep.sol_paid, &recipient, rep.units);
         }
     } else if tok_bal.is_none() {
+        if let Some(used) = sol_paid {
+            return Err(format!("already paid by this vault (record {used}). Nothing unpaid remains for this account."));
+        }
         return Err("nothing unpaid remains for this account".into());
     }
     if let Some((asset, bal)) = tok_bal && tok_ref.is_none() {
