@@ -89,3 +89,27 @@ fn what_it_did_is_on_the_disk() {
     std::fs::write(Kept::file(dir.path()), "{").unwrap();
     assert!(Kept::load(dir.path()).is_err());
 }
+
+/// It has a batch made when Solana settled none for half of the lease, once, and again when that did not come to anything; and none while something is on its way there anyway.
+#[test]
+fn it_asks_for_a_batch_when_the_network_is_quiet() {
+    let v = |slot| Vault {
+        slot, seq: 4, state: vec![], settled: vec![], last_settled_slot: 7_000, inbox: 2, waiting: vec![], window: 1_000, lease: 1_000, bonded: 0, convicted: false, supply: 0, frozen: false,
+        freezes_after: Some(13_000),
+    };
+    let mut k = Kept::default();
+    let at = |k: &Kept, v: Vault, unsettled, now| k.wants_a_batch(&v, unsettled, now);
+    assert!(!at(&k, v(7_499), Some(0), 10_000) && at(&k, v(7_500), Some(0), 10_000) && at(&k, v(12_999), Some(0), 10_000));
+    // A batch or an entry is on its way, nobody says whether one is, the vault is over, or nobody can ever freeze it.
+    assert!(!at(&k, v(7_500), Some(1), 10_000) && !at(&k, v(7_500), None, 10_000));
+    for v in [Vault { waiting: vec![(2, 7_400)], ..v(7_500) }, Vault { frozen: true, ..v(7_500) }, Vault { freezes_after: None, ..v(7_500) }] {
+        assert!(!at(&k, v, Some(0), 10_000));
+    }
+    k.batch_asked = Some((4, 10_000));
+    assert!(!at(&k, v(7_500), Some(0), 10_000 + ON_ITS_WAY_S - 1) && at(&k, v(7_500), Some(0), 10_000 + ON_ITS_WAY_S));
+    // That one was settled, and there was none for half a lease again.
+    assert!(at(&k, Vault { seq: 5, ..v(7_500) }, Some(0), 10_001));
+    // What a maker of the release before kept is read.
+    let old: Kept = serde_json::from_value(json!({ "order": null, "owed": [], "day": 3, "lamports": 5, "orders": 2 })).unwrap();
+    assert_eq!((old.batch_asked, old.orders), (None, 2));
+}

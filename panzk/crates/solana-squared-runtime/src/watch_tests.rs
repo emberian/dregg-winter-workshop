@@ -23,7 +23,7 @@ pub(super) fn after(seq: u64) -> Vec<u8> {
 pub(super) fn vault(slot: u64, seq: u64, last: u64) -> Vault {
     Vault {
         slot, seq, last_settled_slot: last, state: seq.checked_sub(1).map_or(vec![0; 50], after), settled: (0..seq).map(digest).collect(), inbox: 0, waiting: vec![], window: LEASE, lease: LEASE,
-        bonded: 1_000, convicted: false, supply: 9_000, frozen: false,
+        bonded: 1_000, convicted: false, supply: 9_000, frozen: false, freezes_after: None,
     }
 }
 
