@@ -640,7 +640,9 @@ theorem rootClearingSays_of_accepted {t pre post : Dg} {outs : List Word}
 
 /-- Common hypotheses of lane 16 for a co-signed payment group anchored on a
 48×3 public clearing receipt. Every funding account signs the exact ordered
-claim block and the cleared post-state commitment. -/
+claim block and the cleared post-state commitment. `books` requires every
+descriptor listed in `l` (in practice the singleton `[rootClearingDesc]`, with
+no unrelated program alongside it) to satisfy `RootClearingAccepted`. -/
 structure ClearedRootVenue (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop)
     (l : List Dg) (S : Nat → Word) (inst tx market prior mid terms pre post : Dg) (d0 d1 : Word) : Prop where
   names : ChainIn H Q Dg.zero l
@@ -677,8 +679,20 @@ theorem ClearedRootVenue.payments (nb : ¬ Book.Broken H Q) {pre : Dg}
   rw [← count, ← g.lamports, ← g.amount, ← g.before, ← g.after, ← g.terms]
   exact acc
 
-/-- **A funded RootBook clearing closes only as one co-signed payment group against a
-`checkRootClearing`-verified 48×3 allocation, moving zero funds on the anchor leg.** -/
+/-- **Lane-16 RootBook closure: co-signed payment group plus verified 48×3
+clearing receipt, with zero funds moved on the anchor leg.**
+
+This establishes:
+1. The anchor leg moves `(0, 0)` and its clearing witness `w` satisfies
+   `checkRootClearing` on the committed pending order book (`pre → post`).
+2. Every funding account in `os` signed the exact ordered claim list and the
+   same cleared receipt `post` (`SignedPayments`), with the 64-bit count word
+   `w64 os.length` matching the clearing's word 27 in `[2, 8]`.
+
+The 48×3 clearing book does not itself recompute each payment leg's per-owner
+`(lamports, tokens)` from `price * fill`; that correspondence rests on the
+funding accounts' co-signatures over the quoted claim list and receipt (and on
+the node's `funded::plan` check). -/
 theorem rootClearing_traded (nb : ¬ Book.Broken H Q)
     (b : RootSystemFlowBook) (qty : Fin b.channels → Fin b.tiers → Nat) (opened : Nat → Word)
     (hopen : ChainIn H Q ⟨506#64, 0#64, 0#64, 0#64⟩

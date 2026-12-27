@@ -264,10 +264,13 @@ def RootClearingAccepted (H : Comp) (Q : Asked) (pre terms post : Dg) (outs : Li
     outs = [w 27, 0#64, 0#64] ++ post.words
 
 theorem RootClearingAccepted.tierOk {H : Comp} {Q : Asked} {pre t post : Dg} {outs : List Word}
-    (h : RootClearingAccepted H Q pre t post outs) {i : Nat} (hi : i < 48) :
-    ∃ w, TierOk w i := by
-  obtain ⟨w, _, _, ht, _⟩ := h
-  exact ⟨w, ht i hi⟩
+    (h : RootClearingAccepted H Q pre t post outs) :
+    ∃ w, HeaderOk w ∧ (∀ i < 48, TierOk w i) ∧
+      pre = stateDigest H (shape.pending.map w) ∧
+      post = stateDigest H (shape.cleared.map w) ∧
+      outs = [w 27, 0#64, 0#64] ++ post.words := by
+  obtain ⟨w, _, hdr, ht, _, _, epre, _, epost, _, _, houts⟩ := h
+  exact ⟨w, hdr, ht, epre, epost, houts⟩
 
 /-- Helper: `blocksOf` splits cleanly across a 4-aligned prefix. -/
 private theorem blocksOf_append {a b : List Word} (ha : a.length % 4 = 0) :
