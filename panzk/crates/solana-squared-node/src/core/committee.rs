@@ -804,7 +804,7 @@ impl Seat {
                 return Ok(vec![]);
             }
             self.asked_ms = c.now_ms;
-            return Ok(c.ask_chain(None).map(|m| super::to_all(super::BroadcastTarget::AllProducers, m)).into_iter().collect());
+            return Ok(c.ask_chain_of(c.maker(c.now_ms / c.retry_ms()), None).into_iter().collect());
         };
         // A lock is of all the blocks from this number on, and the first of them alone has anything sealed. The chain that a member holds has no block whose batch it has not read
         // ([`Chain::vouch`], [`Chain::of_batch`]), and it has asked for that batch ([`Common::check_bodies`]). Were there one, this member would not vote for it.
@@ -843,11 +843,11 @@ impl Seat {
     }
 
     /// What a member answers that is asked about the votes of another number than it votes on.
-    fn elsewhere(&self, c: &Common, from: PeerId, number: u64, batch: &Digest) -> Effects {
+    fn elsewhere(&self, c: &mut Common, from: PeerId, number: u64, batch: &Digest) -> Effects {
         match c.chain.as_ref().and_then(|k| k.voting()) {
             Some(h) if number < h => self.votes_again(from, number, batch),
             // It lacks a lock.
-            _ => c.ask_chain(None).map(|m| send(from, m)).into_iter().collect(),
+            _ => c.ask_chain_of(from, None).into_iter().collect(),
         }
     }
 
@@ -1183,7 +1183,7 @@ impl Seat {
             // Late prevotes for a block that is not here, when a later quorum's are known, lock nothing.
             let here = k.prefer(&polka)? && k.of_batch(&b.batch).and_then(|r| k.any(&r)).is_some_and(|x| k.holds(x.seq, &b.batch) || k.fast_ready(x));
             if !here {
-                return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+                return Ok(c.ask_chain_of(from, None).into_iter().collect());
             }
         }
         let member = own(&mut self.members, c.com.roster.epoch)?;
@@ -1221,7 +1221,7 @@ impl Seat {
         let seq = batch.lane.seq;
         if !self.release_locked(c, wal, &batch, &lock)? {
             // The blocks before it are missing here.
-            return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+            return Ok(c.ask_chain_of(from, None).into_iter().collect());
         }
         // Of a batch that was final before this member was back it has given nothing, and nobody needs it.
         if self.said.committee_releases.get(&seq).is_none_or(|r| r.root != batch.root()) {
@@ -1503,7 +1503,7 @@ impl Seat {
             return Err("a lock of another number".into());
         }
         if !self.release_locked(c, wal, &batch, &lock)? {
-            return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+            return Ok(c.ask_chain_of(from, None).into_iter().collect());
         }
         let Some(pre) = c.before.get(&seq).cloned() else {
             // It was away. It makes the states up to this one by the batches that it missed.

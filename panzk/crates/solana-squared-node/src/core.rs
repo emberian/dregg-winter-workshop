@@ -599,6 +599,14 @@ enum Reading {
 }
 
 
+/// The question for the chain that is out: when it was asked, how often before that, and what it says.
+struct ChainAsked {
+    at_ms: u64,
+    times: u32,
+    from: u64,
+    have: Vec<Root>,
+}
+
 struct Common {
     manifest: NetworkManifest,
     /// What the vault has to have been opened for ([`crate::l1::execution_name`]).
@@ -636,7 +644,7 @@ struct Common {
     /// The batches that this node asked for and does not have yet, by their roots: when it asked last, and how often.
     fetched: BTreeMap<Digest, (u64, u32)>,
     /// What it asked each node of the chain last, and when. The same question gets the same answer.
-    chain_asked: BTreeMap<PeerId, (u64, u64, Vec<Root>)>,
+    chain_asked: Option<ChainAsked>,
     /// What came of reading the batches of the blocks in doubt, by the blocks' roots.
     read: BTreeMap<Root, Reading>,
     /// How many batches it read.
@@ -1178,14 +1186,17 @@ impl Common {
         Some(WireMsg::FetchChain { from: k.lacks_from(), have: k.have(&after.unwrap_or_else(|| k.tip().root())) })
     }
 
-    /// The same question to the node `to`. While it has had no time to answer, it is not asked the same again: what it says would be what it said.
+    /// The same question to the node `to`. An answer is up to 64 blocks with their proofs, and whoever asks everybody twice a second is sent more than it can read. So while the question is the
+    /// same it is out to one node at a time: another is asked when that one had time to answer, which is longer each time that nothing new came of it.
     fn ask_chain_of(&mut self, to: PeerId, after: Option<Root>) -> Option<NodeEffect> {
         let m = self.ask_chain(after)?;
         let WireMsg::FetchChain { from, have } = &m else { return None };
-        if self.chain_asked.get(&to).is_some_and(|a| (a.1, &a.2) == (*from, have) && self.now_ms < a.0 + self.retry_ms()) {
+        let (now, retry, most) = (self.now_ms, self.retry_ms(), (4 * self.round_ms).max(self.retry_ms()));
+        let times = self.chain_asked.as_ref().filter(|a| (a.from, &a.have) == (*from, have)).map(|a| (a.at_ms, a.times));
+        if times.is_some_and(|(at, n)| now < at + (retry << n.min(8)).min(most)) {
             return None;
         }
-        self.chain_asked.insert(to, (self.now_ms, *from, have.clone()));
+        self.chain_asked = Some(ChainAsked { at_ms: now, times: times.map_or(0, |t| t.1 + 1), from: *from, have: have.clone() });
         Some(send(to, m))
     }
 
@@ -1208,7 +1219,7 @@ impl Common {
 
     /// The batch of a block came from `from`: its lock, and the blocks after it, can be taken now.
     fn ask_on(&mut self, from: PeerId) -> Option<NodeEffect> {
-        self.chain_asked.remove(&from);
+        self.chain_asked = None;
         self.ask_chain_of(from, None)
     }
 
@@ -2192,7 +2203,7 @@ impl NodeCore {
             tickets: Tickets::of(manifest)?.map(Arc::new),
             bodies: (manifest.producers.is_some() && matches!(cfg.role, RoleKind::Sequencer | RoleKind::Committee)).then(|| Bodies::open(cfg.wal_dir.join("bodies"))).transpose()?,
             fetched: BTreeMap::new(),
-            chain_asked: BTreeMap::new(),
+            chain_asked: None,
             read: BTreeMap::new(),
             reads: 0,
             finals: manifest.producers.as_ref().map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), &cfg.wal_dir.join("statements"))).transpose()?,

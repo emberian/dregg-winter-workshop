@@ -140,6 +140,10 @@ const MOST_ASKED_MS: u64 = 60_000;
 const HEIRS_ROUNDS: u64 = 20;
 /// Tickets whose keys are kept, at most: 13 kB each at four members.
 const MOST_COLUMNS: usize = 1_024;
+/// Whether a maker writes into its batch that a seat sends no key of a ticket. The members judge that when they vote, by what they know then, and a seat that was away for some seconds has answered them by
+/// that time. They refuse such a batch for good, and where there are many producers all of them have built on it by then: a restart of all nodes, with one member up three seconds after the others, stopped the
+/// network so. Until the word brings with it who else was not answered, whoever waits for a ticket waits until the seat is back.
+const SAYS_SILENT: bool = false;
 /// The members' keys of so many tickets are here before anybody asks for one.
 const AHEAD: usize = 32;
 /// L1's deposits a batch takes, at most.
@@ -413,7 +417,25 @@ struct Turn {
     trouble: Option<String>,
     /// When this one last asked the others for what it lacks: of the chain, and the body or the state for the next batch it opens.
     asked_ms: u64,
+    /// Its own place among the producers, and whose turn it is to be asked for the chain.
+    me: u32,
+    turn_of: u64,
     lacks_ms: u64,
+    /// The batch that it lacks, and how often it asked for that.
+    lacks: (u64, u32),
+}
+
+impl Turn {
+    /// Whether it asks now for the batch `seq`, which it lacks: a batch may be megabytes, and is on its way for as long as it takes, so each time it waits longer.
+    fn asks_for(&mut self, seq: u64, c: &Common) -> bool {
+        let n = if self.lacks.0 == seq { self.lacks.1 } else { 0 };
+        let wait = (c.retry_ms() << n.saturating_sub(1).min(8)).min((4 * c.round_ms).max(c.retry_ms()));
+        let asks = n == 0 || c.now_ms >= self.lacks_ms + wait;
+        if asks {
+            (self.lacks_ms, self.lacks) = (c.now_ms, (seq, n + 1));
+        }
+        asks
+    }
 }
 
 /// The batch that is with the committee.
@@ -1039,7 +1061,7 @@ impl Sequencer {
                 let mut draws = Draws::new(&key);
                 let (signed, proposed) = k.signed_position()?;
                 signed.into_iter().for_each(|slot| draws.after(slot));
-                turn = Some(Turn { draws, demand: None, proposed, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, lacks_ms: 0 });
+                turn = Some(Turn { draws, demand: None, proposed, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, me: i.unwrap_or(0) as u32, turn_of: i.unwrap_or(0) as u64 + 1, lacks_ms: 0, lacks: (0, 0) });
             }
         }
         // Which of the makers of batches this is, and of how many.
@@ -1267,7 +1289,7 @@ impl Sequencer {
             // Batches whose inputs the members sealed before anything of them was opened, and how long that took last.
             "inputs": json!({
                 "opened": self.opens.0, "last_ms": self.opens.1,
-                "opening": self.flight.as_ref().filter(|f| f.p.lock.is_some()).and_then(|f| f.sealed.as_ref()).map(|s| json!({ "orders": s.of.orders.len(), "envelopes": s.of.envelopes.len(), "shares": s.shares.len(), "keys": s.given.len() })),
+                "opening": self.flight.as_ref().filter(|f| f.p.lock.is_some()).and_then(|f| f.sealed.as_ref()).map(|s| json!({ "orders": s.of.orders.len(), "envelopes": s.of.envelopes.len(), "shares": s.shares.len(), "keys": s.given.len(), "lacks": self.shut(c) })),
             }),
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
@@ -1275,6 +1297,8 @@ impl Sequencer {
             // Single-use tickets that this node can still give in the epoch that runs, of the slabs that the members have registered.
             // Envelopes that are in no batch yet, since a member's key of the ticket is not here or too few of the members that would open it answer.
             "envelopes_held_back": self.lacks.len(),
+            // How many wait for a ticket here, for how long the first has, and the members whose keys of it are not here: a ticket is given when each of them is up.
+            "tickets_wait": self.ticket_asks.iter().min_by_key(|a| a.2).map(|a| json!({ "asked": self.ticket_asks.len(), "for_ms": c.now_ms.saturating_sub(a.2), "most_ms": MOST_ASKED_MS, "members": self.lacks_of(c, a.1) })),
             "tickets_left": c.tickets.as_ref().map(|t| self.stock.left(t, c.env.shares.epoch_of(next))),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
             "unprovable": json!({ "count": self.unprovable, "held_back": self.held_back.as_ref().map(|u| json!({ "seq": u.seq, "entry": u.entry, "for_ms": c.now_ms.saturating_sub(u.since_ms), "why": u.why })) }),
@@ -1835,7 +1859,14 @@ impl Sequencer {
             let (late, asks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ticket_asks).into_iter().partition(|a| c.now_ms.saturating_sub(a.2) >= MOST_ASKED_MS);
             self.ticket_asks = asks;
             late.iter().for_each(|a| drop(self.leases.remove(&a.1)));
-            out.extend(late.into_iter().map(|a| reply(a.0, Err("too few members sent their key of this ticket, or their word that it is yours: try again".into()))));
+            for a in late {
+                let lacks = self.lacks_of(c, a.1);
+                out.push(reply(a.0, Err(if lacks.is_empty() {
+                    "too few members sent their word that this ticket is yours: try again".into()
+                } else {
+                    format!("members {lacks:?} have not sent their keys of this ticket for {} s. One that is being started does when it is up: try again", MOST_ASKED_MS / 1_000)
+                })));
+            }
             for (at, owner) in self.ticket_asks.iter().map(|a| (a.1, a.3)).collect::<Vec<_>>() {
                 out.extend(self.ask_columns(c, at));
                 out.extend(self.ask_lease(c, at, &owner));
@@ -2112,6 +2143,26 @@ impl Sequencer {
         Shows { seal: s.seal, tickets_hex }
     }
 
+    /// What the locked batch in flight lacks to be opened, for whoever looks at a network that stands still: that so many members have answered does not say that what they gave opens it.
+    fn shut(&self, c: &Common) -> Vec<String> {
+        let Some(s) = self.flight.as_ref().filter(|f| f.p.lock.is_some()).and_then(|f| f.sealed.as_ref()) else { return vec![] };
+        let mut out = vec![];
+        if s.seal.is_none() {
+            out.push(format!("no quorum has signed what it holds: members {:?} have", s.votes.seats()));
+        }
+        if s.of.sum.is_some() {
+            let need = c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()).map_or(0, |k| k.sharing_degree() + 1);
+            if s.shares.len() < need {
+                out.push(format!("{need} members' shares open its private orders: those of members {:?} are here", s.shares.keys().collect::<Vec<_>>()));
+            }
+        }
+        for (i, e) in s.of.envelopes.iter().enumerate() {
+            let columns = self.columns.get(&ticket_of(e)).into_iter().flat_map(|k| k.values());
+            out.extend(c.tickets.as_ref().and_then(|t| t.shut(e, columns, s.given.values().map(|r| &r[i]))));
+        }
+        out
+    }
+
     /// Ask the other producers how the orders of the batch in flight are paid, once in a while; and for the batch as it was published, where L1 has settled it.
     fn ask_paid(&mut self, c: &mut Common) -> Effects {
         let Some(f) = self.flight.as_mut().filter(|f| f.paid_ms.is_none_or(|at| c.now_ms >= at + c.retry_ms())) else { return vec![] };
@@ -2236,8 +2287,10 @@ impl Sequencer {
 
     /// What the next batch says of a seat that sends no key ([`PublicPart::tickets_without`]): the members were asked for it three retries ago or longer, nobody had it, and the state
     /// takes the word. The slab's further tickets are then sealed to the other seats, and whoever waits is given one.
+    ///
+    /// No maker says it now ([`SAYS_SILENT`]).
     fn says_silent(&self, c: &Common) -> Option<(u32, u32, u32)> {
-        let (at, seat, since) = self.silent?;
+        let (at, seat, since) = self.silent.filter(|_| SAYS_SILENT)?;
         let word = (at.0, at.1, seat);
         (c.now_ms.saturating_sub(since) >= 3 * c.retry_ms() && self.lacks_of(c, at).contains(&(seat as usize)) && self.head.seats.drops(&c.env, self.head.seq, word)).then_some(word)
     }
@@ -3039,8 +3092,7 @@ impl Sequencer {
             // The ones between are gone for it, or it began at one that is certified in place of those.
             if k.first() > seq {
                 let t = self.turn.as_mut().expect("a turn");
-                if c.now_ms >= t.lacks_ms + c.retry_ms() {
-                    t.lacks_ms = c.now_ms;
+                if t.asks_for(seq, c) {
                     out.extend(self.ask_state(c));
                 }
                 break;
@@ -3053,8 +3105,7 @@ impl Sequencer {
             let missing = body.is_none();
             let Some((lock, body)) = k.lock_of(seq).map(|l| l.0).zip(body) else {
                 let t = self.turn.as_mut().expect("a turn");
-                if c.now_ms >= t.lacks_ms + c.retry_ms() {
-                    t.lacks_ms = c.now_ms;
+                if t.asks_for(seq, c) {
                     if missing {
                         out.push(to_all(BroadcastTarget::AllProducers, WireMsg::FetchBody { batch_root_hex: hex::encode(block.batch) }));
                     }
@@ -3183,7 +3234,7 @@ impl Sequencer {
         let voting = c.chain.as_ref().and_then(|k| k.voting());
         if voting.is_none_or(|n| number > n) {
             // That one has a lock which this one lacks.
-            return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+            return Ok(c.ask_chain_of(from, None).into_iter().collect());
         }
         polka.map_or(Ok(vec![]), |p| self.hear_polka(c, from, p))
     }
@@ -3199,7 +3250,7 @@ impl Sequencer {
         }
         c.com.certified(p).map_err(why)?;
         if !k.prefer(p)? {
-            return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+            return Ok(c.ask_chain_of(from, None).into_iter().collect());
         }
         (t.stirred_ms, t.again) = (c.now_ms, 0);
         Ok(vec![])
@@ -3239,18 +3290,27 @@ impl Sequencer {
         Ok(out)
     }
 
-    /// Ask the others for what this node lacks of the chain, soon when L1 is further, and now and then in any case.
-    fn catch_up(&mut self, c: &Common) -> Effects {
+    /// Ask the others for what this node lacks of the chain: one after another while L1 or a lock is further, and all producers now and then in any case.
+    fn catch_up(&mut self, c: &mut Common) -> Effects {
         let Some(t) = &mut self.turn else { return vec![] };
         let lacks = c.chain.as_ref().is_some_and(|k| k.lacks_from() < k.locked());
-        let behind = lacks || c.l1.as_ref().zip(c.chain.as_ref()).is_some_and(|(l, k)| l.seq > k.locked());
-        if c.now_ms.saturating_sub(t.asked_ms) < if behind { c.retry_ms() } else { 4 * c.round_ms } {
+        if lacks || c.l1.as_ref().zip(c.chain.as_ref()).is_some_and(|(l, k)| l.seq > k.locked()) {
+            // A quorum of the members has each lock, or there would be none after it.
+            let (makers, n) = (c.chain.as_ref().map_or(1, |k| k.producer_keys().len()) as u64, c.roster.len() as u64);
+            let i = t.turn_of % (makers + n);
+            let to = if i < makers { PeerId::Producer(i as u32) } else { PeerId::Committee((i - makers) as u32) };
+            let out = if to == PeerId::Producer(t.me) { None } else { c.ask_chain_of(to, None) };
+            // Itself it need not ask.
+            if out.is_some() || to == PeerId::Producer(t.me) {
+                t.turn_of += 1;
+            }
+            return out.into_iter().collect();
+        }
+        if c.now_ms.saturating_sub(t.asked_ms) < 4 * c.round_ms {
             return vec![];
         }
         t.asked_ms = c.now_ms;
-        // A quorum of the members has each lock, or there would be none after it.
-        let whom = [BroadcastTarget::AllProducers, BroadcastTarget::AllCommittee].into_iter().take(if lacks { 2 } else { 1 });
-        c.ask_chain(None).map(|m| whom.map(|t| to_all(t, m.clone())).collect()).unwrap_or_default()
+        c.ask_chain(None).map(|m| to_all(BroadcastTarget::AllProducers, m)).into_iter().collect()
     }
 
     /// A vote for the block that this node asks for: with a quorum's precommits it is locked, and all before it.

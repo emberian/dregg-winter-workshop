@@ -39,7 +39,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::operator::{Step, follow, roster_root, signed_by};
 use panzk_zkvm::solana_squared::slot_encrypt::{
     self, GgmEnvelopeError, GgmTicketMaster, Hash, LeasedBy, NO_TICKET_KEYS, PreFetchedTicket, Release, Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, TicketLease, TicketName, TicketSlab,
-    TicketSlabTree, Vector, open_single_use_ticket, seal_single_use_ticket, single_use_envelope_seats, verify_all_ticket_columns, verify_single_use_column,
+    TicketSlabTree, Vector, check_ticket_release, open_single_use_ticket, seal_single_use_ticket, single_use_envelope_seats, verify_all_ticket_columns, verify_single_use_column,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -482,6 +482,20 @@ impl Tickets {
         let threshold = s.threshold as usize;
         count < threshold && e.ciphertext.len() >= SingleUseTicketEnvelope::header_bytes_for_setup(&self.setup, threshold) + GGM_AEAD_TAG_BYTES
             && self.sealed_to(e).is_some()
+    }
+
+    /// Why `e` does not open with these, in words. `None`: it opens, or it holds nothing.
+    pub(crate) fn shut<'a>(
+        &self, e: &SingleUseTicketEnvelope, columns: impl Iterator<Item = &'a SingleUseTicketColumn>, releases: impl Iterator<Item = &'a Release>,
+    ) -> Option<String> {
+        let (s, seats) = self.slab_of(e.slab_id).zip(self.sealed_to(e))?;
+        let columns: Vec<_> = columns.filter(|c| seats.contains(&c.member)).cloned().collect();
+        let releases: Vec<_> = releases.filter(|r| !r.bytes.is_empty()).collect();
+        let why = self.open_from(e, columns.iter(), releases.iter().copied()).err()?;
+        let keys = verify_all_ticket_columns(&self.setup, s.epoch, s.slab_id, e.ticket_j, s.tickets, &s.roots, &columns).unwrap_or_default();
+        let is_good = |r: &&&Release| keys.get(r.member).is_some_and(|k| !k.is_empty() && check_ticket_release(&self.setup, k, r).is_ok());
+        let (gave, good): (Vec<_>, Vec<_>) = (releases.iter().map(|r| r.member).collect(), releases.iter().filter(is_good).map(|r| r.member).collect());
+        Some(format!("the envelope under ticket {} of slab {} is sealed to members {seats:?}, and {} of them open it: {gave:?} gave, and what {good:?} gave is good ({why})", e.ticket_j, e.slab_id, s.threshold))
     }
 
     /// The producer already holds columns and releases in member order.

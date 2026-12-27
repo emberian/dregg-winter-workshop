@@ -295,6 +295,10 @@ impl SealVotes {
         u16::try_from(member).is_ok_and(|i| self.seats.contains(&i))
     }
 
+    pub(crate) fn seats(&self) -> &BTreeSet<u16> {
+        &self.seats
+    }
+
     pub(crate) fn take(&mut self, by: &Arc<Sealers>, seal: &AnchorSeal, vote: AnchorVote) -> Result<Option<SealWire>, String> {
         by.is_vote(seal, &vote)?;
         let stake = |i: u16| by.now().seats.get(usize::from(i)).map_or(0, |s| s.stake);

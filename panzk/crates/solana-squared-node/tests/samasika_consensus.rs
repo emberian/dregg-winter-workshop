@@ -497,7 +497,12 @@ impl Sim {
                 let r = if let RpcResponse::Ok(v) = resp { Ok(v) } else if let RpcResponse::Err(e) = resp { Err(e) } else { unreachable!() };
                 assert!(self.replies.insert(req_id, r).is_none(), "a request answered twice");
             }
-            NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. }) => self.alerts.push((p, kind)),
+            NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, detail }) => {
+                if std::env::var_os("CHAOS_LOG").is_some() {
+                    println!("{:>7} {p:?} says {kind}: {detail}", self.now);
+                }
+                self.alerts.push((p, kind));
+            }
             NodeEffect::WsBroadcast(_) | NodeEffect::Proofs(_) => {}
             NodeEffect::RunProverJob(job) => {
                 let output: ProverOutput = execute_prover_job(&job, self.manifest.bin_profile(), 0, false).unwrap();

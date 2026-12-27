@@ -855,30 +855,34 @@ fn first_without(s: &Sim) -> Value {
     s.sequencer().unwrap().status()["ticket_slabs"]["first_without"].clone()
 }
 
-/// The first run of the 25-member rehearsal (f-boxes §1), with four. A member goes away inside an epoch. The sequencer has the members' keys of its next 32 tickets, and then none of
-/// that member's: it asks the others, who ask the member themselves and are not answered, says so in a batch, and the slab's further tickets are sealed to the three. Nobody waits for
-/// the fourth: forty tickets are given, what is sealed under a later one is opened by the three, and so is what was sealed to all four before. When the member is back it begins the
-/// next slab, of which all four have keys. Before, the 33rd ticket was never given.
+/// A member goes away inside an epoch. The sequencer has the members' keys of its next 32 tickets, and those are given. Whoever asks for one more waits for the member, and is told so after a minute;
+/// `/status` says for whom from the first moment. All that needs no ticket goes on. What was sealed before is opened by the three that are there, and when the member is back tickets are given again,
+/// sealed to all four. No batch says that the member is silent: the members would refuse it once the member has answered them, and nothing would be locked after it.
 #[test]
-fn a_member_that_goes_away_inside_an_epoch_stops_no_ticket() {
+fn a_member_that_goes_away_inside_an_epoch_keeps_tickets_waiting_and_nothing_else() {
     let c = cluster_with((4, 1), |o| o.tickets = 256, |_| ());
     let mut s = Sim::new(&c, 59, 0, None);
     s.until("a first batch", 30_000, |s| s.open().is_some());
     let (early, _) = ticket(&mut s);
     s.run(5_000);
     s.down(PeerId::Committee(2), false);
-    let all: Vec<Value> = (0..40).map(|_| ticket(&mut s).0).collect();
+    let all: Vec<Value> = (0..32).map(|_| ticket(&mut s).0).collect();
     let keys = |v: &Value| v["columns"].as_array().unwrap().iter().map(|k| k["member"].as_u64().unwrap()).collect::<Vec<_>>();
-    assert_eq!((keys(&early), keys(&all[0]), keys(&all[39]), first_without(&s)), (vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 3], json!([2])));
-    assert!(all.iter().all(|v| v["slab"]["slab"] == 0 && v["slab"]["threshold"] == 3));
-    // Under a ticket of the three, and under one that was sealed to all four before: the three that are there open both.
-    assert_eq!(pays_under(&mut s, &all[39], 1), (BTreeSet::from([0, 1, 3]), true));
+    assert!(all.iter().chain([&early]).all(|v| keys(v) == [0, 1, 2, 3]));
+    let id = s.ask(SEQ, asks_ticket());
+    s.run(5_000);
+    let waits = s.sequencer().unwrap().status()["tickets_wait"].clone();
+    assert_eq!((&waits["asked"], &waits["members"]), (&json!(1), &json!([2])), "{waits}");
     assert_eq!(pays_under(&mut s, &early, 2), (BTreeSet::from([0, 1, 3]), true));
-    // The member is back, and begins the next slab: all four register it, and tickets are given of that.
+    let pays = s.submit(s.pay(&user(1), recipient(0xA1), SOL, 0));
+    s.told(pays).unwrap();
+    s.until("a word about the ticket", 60_000, |s| s.replies.contains_key(&id));
+    let told = s.replies[&id].clone().unwrap_err();
+    assert!(told.contains("members [2] have not sent their keys"), "{told}");
     s.up(PeerId::Committee(2));
-    s.until("the slab that member 2 began is made", 240_000, |s| slabs_of(s).iter().any(|x| x.0 == 0 && x.1 == [0, 1, 2, 3] && x.2));
     let (v, gave, paid) = pays_sealed(&mut s, 3);
-    assert!(v["slab"]["slab"].as_u64() > Some(0) && keys(&v) == [0, 1, 2, 3] && gave.len() >= 3 && paid, "{} {gave:?}", v["slab"]);
+    assert!(keys(&v) == [0, 1, 2, 3] && gave.len() >= 3 && paid, "{} {gave:?}", v["slab"]);
+    assert_eq!(first_without(&s), json!([]));
 }
 
 /// A member's keys do not reach the sequencer, and reach the other members. The sequencer asks them: they have the member's key, or ask for it and are given it, and pass it on. So
@@ -1025,7 +1029,8 @@ fn tickets_do_not_run_out_within_an_epoch() {
 }
 
 /// A committee of 28 seats has no signatures that L1 could check for the inputs of its batches. Its members seal them with the one-time hash keys that they registered with their other keys of the
-/// epoch, and one proof carries the quorum's. So envelopes open in the first epoch, and in the next one under keys that the members made themselves, with a seat away in both.
+/// epoch, and one proof carries the quorum's. So envelopes open in the first epoch, and in the next one under keys that the members made themselves, with a seat away in both. The sequencer has that
+/// seat's keys of its next tickets: of an epoch's first ones it does when the seat was up since that began.
 #[test]
 fn a_committee_past_27_seats_seals_under_the_keys_of_each_epoch() {
     let c = cluster_with((28, 9), |o| (o.first_epoch, o.max_seqs, o.ticket_bits, o.max_rounds) = (Some(3), 4, 0, 2), |_| ());
@@ -1036,6 +1041,9 @@ fn a_committee_past_27_seats_seals_under_the_keys_of_each_epoch() {
     for epoch in 0..=1u64 {
         if epoch > 0 {
             comes_to(&mut s, &c, epoch);
+            s.up(PeerId::Committee(27));
+            s.run(5_000);
+            s.down(PeerId::Committee(27), false);
         }
         let (v, gave, paid) = pays_sealed(&mut s, epoch as usize);
         assert_eq!(v["slab"]["epoch"], json!(epoch.to_string()));

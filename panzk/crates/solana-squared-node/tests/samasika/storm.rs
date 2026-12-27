@@ -213,10 +213,16 @@ pub(super) struct Storm<const TWO_GEAR: bool = false> {
     still: Option<u64>,
     /// The batch that is locked and that nobody has opened, and since when, with nothing in the way.
     shut: Option<(u64, u64)>,
+    /// Who is behind what L1 has in the calm, and since when.
+    behind: BTreeMap<PeerId, u64>,
 }
 
 /// A batch that is locked is opened one answer of the members later. This is many times that.
 const OPENS: u64 = 30_000;
+
+/// See [`Storm::all_keep_up`].
+const FAR: u64 = 4;
+const LEVELS: u64 = 60_000;
 
 /// Votes that were cast while a quorum was up have made their lock by then.
 const FLIES: u64 = 5_000;
@@ -341,6 +347,19 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
         let since = self.shut.filter(|s| s.0 == open).map_or(self.s.now, |s| s.1).max(self.trouble);
         self.shut = Some((open, since));
         assert!(self.s.now - since < OPENS, "at {} ms batch {open} has been locked for {OPENS} ms, more than two thirds of the stake are up with nothing in their way, and nobody has opened it", self.s.now);
+    }
+
+    /// Whoever is up in the calm comes level with the others: nobody stays more than [`FAR`] batches behind what L1 has for [`LEVELS`]. The others go on without it, so nothing else shows it: a node on a slow
+    /// link once asked for more than the link takes, and was further behind each minute.
+    fn all_keep_up(&mut self) {
+        let Some(calm) = self.calm else { return };
+        let on_l1 = self.s.settled();
+        let late: Vec<PeerId> = self.s.live().filter(|(_, n)| n.chain().is_some_and(|k| k.locked() + FAR < on_l1)).map(|n| n.0).collect();
+        self.behind.retain(|p, _| late.contains(p));
+        for p in late {
+            let since = (*self.behind.entry(p).or_insert(self.s.now)).max(calm);
+            assert!(self.s.now < since + LEVELS, "{p:?} has been more than {FAR} batches behind L1 since {since} ms, and the storm was over at {calm} ms: {}", self.node(p).status());
+        }
     }
 
     /// Seal an order to the round that is open, with nothing asked for before but the columns.
@@ -689,7 +708,7 @@ impl<const TWO_GEAR: bool> World for Storm<TWO_GEAR> {
         }
         let v = s.l1.observe_vault().unwrap();
         let people = of.steps.iter().filter_map(|t| if let Step::Rush(n) = t.1 { Some(n as usize) } else { None }).max().unwrap_or(0).max(PEOPLE);
-        Storm { trades: of.steps.iter().any(|t| matches!(t.1, Step::Order { .. } | Step::Rush(_))), people: (1..=people as u8).map(|i| (Trader::new(i), None)).collect(), wants: vec![], offers: vec![], summed: BTreeMap::new(), read: 0, sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.stakers.iter().map(|x| (x.key, x.bonded)).collect(), signs_two: [&s.doubles, &s.sign_twice].into_iter().flatten().map(address).collect(), s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), kind: of.kind, trouble: 0, over: false, calm: None, gone: BTreeSet::new(), tickets: vec![], seals: vec![], quorate: 0, still: None, shut: None }
+        Storm { trades: of.steps.iter().any(|t| matches!(t.1, Step::Order { .. } | Step::Rush(_))), people: (1..=people as u8).map(|i| (Trader::new(i), None)).collect(), wants: vec![], offers: vec![], summed: BTreeMap::new(), read: 0, sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.stakers.iter().map(|x| (x.key, x.bonded)).collect(), signs_two: [&s.doubles, &s.sign_twice].into_iter().flatten().map(address).collect(), s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), kind: of.kind, trouble: 0, over: false, calm: None, gone: BTreeSet::new(), tickets: vec![], seals: vec![], quorate: 0, still: None, shut: None, behind: BTreeMap::new() }
     }
 
     fn now(&self) -> u64 {
@@ -765,6 +784,7 @@ impl<const TWO_GEAR: bool> World for Storm<TWO_GEAR> {
         }
         self.locks_by_a_quorum();
         self.opens_what_it_locks();
+        self.all_keep_up();
         self.encloses();
         self.looks();
         self.receive();

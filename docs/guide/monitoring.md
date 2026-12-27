@@ -59,6 +59,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `vault_operator_convicted`, `equivocation_seen` | 1 |
 | `faults_open` | above zero for more than some minutes: the watchtower holds two signatures of one staker, and Solana has not taken the stake for them. See `last_refusal` and the watchtower's purse |
 | `tickets_left` | near zero: the members have not registered their next slab, and soon no envelope can be sealed |
+| `tickets_wait` | there for more than a few seconds: people wait for a ticket (`asked`), the first of them for `for_ms`, since the members in `members` do not send their keys. Start those |
 | `envelopes_held_back` | above zero for more than a minute: members that would open an envelope do not answer, so it is in no batch. After a minute its sender is told |
 | `flow_reserve_lamports`, `flow_reserve_tokens` | they fall over days. Private orders' crossings fill and draw on them |
 | `till_owed_lamports` | it grows while `payer_lamports` is high: payments to provers fail |
