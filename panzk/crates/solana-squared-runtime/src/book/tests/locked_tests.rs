@@ -421,3 +421,95 @@ fn turn_sys_one_time_action_matches_wallet_words() {
         assert_eq!(hex::encode(HostKeccak256.keccak256_slices(&[&bytes])), hash);
     }
 }
+
+/// Exercise the wire boundary in addition to the pure TurnSys regression.
+/// The emitted V3 program receives the exact three payloads made by the
+/// wallet ABI. Consume its actual inbox records. No settlement receipt is
+/// injected, and this test stops at proof admission before L1 settlement.
+#[cfg(feature = "litesvm-backend")]
+#[test]
+fn turn_sys_forces_a_wallet_order_through_the_litesvm_vault() {
+    use crate::l1::clean::{EpochKeyDescriptor, Kind, encode_epoch_public_key};
+    use forced_action::detached::{CAPSULE_BYTES, PART_BYTES};
+    use panzk_zkvm::solana_squared::slot_encrypt::partial_decrypt_l1_inbox_entry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = generate_cluster_configs(&KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        pool: true, custody: true, seal_window_log2: 0, max_seqs: 8,
+        max_rounds: 1, ticket_bits: 0, tickets: 0, relays: Some(0),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let (pk, mut seats) = L1EpochPublicKey::deal(0, 2, &[1, 1, 1], &[33; 32]).unwrap();
+    // As in the other ingress tests the vault needs distinct circuit names.
+    let pins = made.manifest.custody.as_mut().unwrap();
+    (pins.batch_circuit, pins.escape_circuit, pins.epoch_key_hash) = ([0x77; 32], [0xe3; 32], pk.key_hash());
+    let m = &made.manifest;
+    let so = crate::vault_program::of(m, None).unwrap();
+    assert_eq!(&*so, crate::vault_program::LEAN);
+    let checker = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so")).unwrap();
+    let l1 = crate::cli::bootstrap_l1_with_verifier(m, &so, &made.keys_dir, Some(&checker)).unwrap();
+    let vault = l1.vault_address;
+    l1.verify_and_record_epoch_descriptor(&EpochKeyDescriptor::from_epoch_key(vault, &pk)).unwrap();
+    let mut t = Two::proof(m, dir.path());
+    assert!(t.member.claimless && t.member.proved);
+    assert_eq!(t.member.instance, vault);
+    let owner = solana2_wallet::engine::step::Keys::new([71; 32]);
+    let key = home_of(&owner.vk(), None, &PLAIN, 0);
+    let create = MempoolAction::CreateAccount { vk: owner.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None };
+    let at = |i| l1.inbox_record(i).unwrap().wire().to_entry().unwrap();
+    let mut setup: Vec<_> = (0..l1.head().unwrap().total).map(at).collect();
+    l1.enqueue(Kind::Deposit, address_of(&key), 5 * SOL, None, &[], None).unwrap();
+    setup.push(at(setup.len() as u64));
+    let start = t.take(setup, vec![create], &[]);
+    assert!(start.results[0].is_ok(), "{:?}", start.results);
+    let first = t.state.ledger.inbox;
+    assert_eq!(l1.head().unwrap().total, first);
+    let pool = t.member.pool.as_ref().unwrap().proved.unwrap();
+    let order = orders::Order {
+        market: pool.at, asset: pool.key.asset, sell: false, amount: SOL,
+        least: 1, fee: 5_000, last: t.state.ledger.slot + 5,
+    };
+    let sig = owner.sign(0, &order.said(&t.member.inst, &key, 0)).unwrap();
+    let action = MempoolAction::FissionOrder {
+        owner_key: key, signer_pubkey_hex: String::new(), sell: order.sell, amount: order.amount,
+        least: order.least, fee: order.fee, until: order.last, signature_hex: hex::encode(sig.to_bytes()),
+    };
+    let raw = l1.account(&vault.into()).unwrap().unwrap().data;
+    let request = json!({"sealL1": {
+        "pins": {"bridge": hex::encode(l1.program_id), "vault": hex::encode(vault)},
+        "key": hex::encode(encode_epoch_public_key(&pk)), "random": hex::encode([57; 32]),
+        "plaintext": hex::encode(forced_action::encode(&action).unwrap())
+    }});
+    let sealed = solana2_wallet::call(request.to_string().as_bytes(), &raw).unwrap();
+    let bundle = hex::decode(serde_json::from_str::<String>(&sealed.to_string()).unwrap()).unwrap();
+    let (body, envelope) = bundle.split_at(2 * PART_BYTES);
+    assert_eq!(envelope.len(), L1EpochEnvelope::OVERHEAD + CAPSULE_BYTES);
+    for part in body.chunks_exact(PART_BYTES).chain([envelope]) {
+        l1.enqueue(Kind::EpochEnvelope, [8; 32], 0, None, part, None).unwrap();
+    }
+    assert_eq!(l1.head().unwrap().total, first + 3);
+    let seq = first + 2;
+    let entry = at(seq);
+    let parts = t.take(vec![at(first), at(first + 1)], vec![], &[]);
+    assert_eq!(parts.script.epoch_openings, [None, None]);
+    t.state = DeskState::from_bytes(&t.member, &parts.after.to_bytes()).unwrap();
+    let shares: Vec<_> = seats.iter_mut().map(|seat| {
+        let sealed = l1.record_finalized_epoch(seq, seat).unwrap();
+        partial_decrypt_l1_inbox_entry(seat, &vault, seq, &sealed).unwrap()
+    }).collect();
+    for env in [&mut t.member, &mut t.sequencer] {
+        env.open_finalized_epoch_entry(seq, &entry, &pk.key_hash(), &pk, &shares).unwrap();
+    }
+    let tokens = t.state.proved_pool.unwrap().tokens;
+    let traded = t.take(vec![entry], vec![], &[]);
+    let after = vk_account(&traded.after.ledger, &key).unwrap();
+    let paid = tokens - traded.after.proved_pool.unwrap().tokens;
+    assert_eq!((traded.after.ledger.inbox, after.nonce), (seq + 1, 1));
+    assert!(paid > 0);
+    assert_eq!(net(&after.port, pool.key.asset), i128::from(paid));
+    assert_eq!(net(&after.port, NATIVE), i128::from(4 * SOL - order.fee));
+    assert!(traded.proofs.iter().any(|proof| matches!(proof, Proof::Ordered(_))));
+    let public = PublicPart::from_bytes(&traded.script.public).unwrap();
+    traded.provable(&mut t.sequencer, &public).unwrap();
+}
