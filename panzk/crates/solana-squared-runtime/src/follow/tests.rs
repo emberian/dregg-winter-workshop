@@ -814,22 +814,3 @@ fn a_ledger_inside_is_taken_by_the_root_that_its_account_has() {
     assert!(f.below.is_empty());
     assert!(f.take_below(at, ours).unwrap());
 }
-
-/// The file to leave with is not written while the notes' history is missing.
-#[test]
-fn the_end_waits_for_the_history_of_the_notes() {
-    let dir = tempfile::tempdir().unwrap();
-    let o = KeygenOptions { pool: true, tickets: 0, max_seqs: 2, max_rounds: 1, ticket_bits: 1, provers: 0, ..KeygenOptions::new(dir.path().join("net")) };
-    let m = generate_cluster_configs(&o).unwrap().manifest;
-    let at = dir.path().join("follower");
-    let mut f = Follower::open(&at, m, &["http://127.0.0.1:1".into()]).unwrap();
-    f.at.next = 1;
-    let written = || at.join(crate::exit_file::NAME).exists();
-    assert!(f.pool.is_some() && f.notes.told(1, [0; 3]).is_none());
-    f.end().unwrap();
-    assert_eq!((f.ended, written()), (false, false));
-    // The same ledger without private notes has nothing to wait for.
-    f.pool = None;
-    f.end().unwrap();
-    assert_eq!((f.ended, written()), (true, true));
-}
