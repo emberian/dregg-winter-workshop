@@ -29,6 +29,39 @@ abbrev Demand (m : BasketMarket.Market) (b : Nat) (p : Nat → Int) (r : FilledR
   r.d.batch = b ∧ m.collateral o = some r.d.held ∧ o.basket.span m.K ≠ none ∧
     r.x ≤ o.lots ∧ ((o.limit : Int) ≤ y ∨ r.x = o.lots) ∧ (y ≤ o.limit ∨ r.x = 0)
 
+/-- Optimal Walrasian fill quantity for order `o` at prices `p`, taking `min tie o.lots` at indifference. -/
+def walrasianFill (m : BasketMarket.Market) (p : Nat → Int) (o : BasketMarket.Order) (tie : Nat) : Nat :=
+  let y := basketPrice m.K p o.basket
+  if y < o.limit then o.lots
+  else if (o.limit : Int) < y then 0
+  else min tie o.lots
+
+/-- Any deposit backed by exact `Market.collateral` for a valid basket span, filled by
+`walrasianFill`, satisfies the Walrasian demand condition `Demand`. -/
+theorem demand_of_walrasian (m : BasketMarket.Market) (b : Nat) (p : Nat → Int)
+    (o : BasketMarket.Order) (owner tie l r : Nat) (hspan : o.basket.span m.K = some (l, r)) :
+    let held := if o.sell then m.run l r (m.lot * o.lots) else [(m.money, o.limit * o.lots)]
+    Demand m b p ⟨⟨b, held, o, owner⟩, walrasianFill m p o tie⟩ := by
+  dsimp only [Demand, walrasianFill, BasketMarket.Market.collateral]
+  rw [hspan]
+  refine ⟨rfl, rfl, by simp, ?_, ?_, ?_⟩
+  · split
+    · exact Nat.le_refl _
+    · split
+      · exact Nat.zero_le _
+      · exact Nat.min_le_right _ _
+  · split
+    · exact .inr rfl
+    · rename_i hlt
+      exact .inl (by omega)
+  · split
+    · rename_i hlt
+      exact .inl (by omega)
+    · split
+      · exact .inr rfl
+      · rename_i hgt
+        exact .inl (by omega)
+
 theorem tight (o : BasketMarket.Order) (x : Nat) (y : Int)
     (bound : x ≤ o.lots) (lo : (o.limit : Int) ≤ y ∨ x = o.lots) (hi : y ≤ o.limit ∨ x = 0) :
     primalUtility o.book.tiers x - (x : Int) * y = indirectUtility o.book.tiers y := by
@@ -95,5 +128,5 @@ theorem clear_step {s : PartitionHall.State Ω} {R : MarketRule.Seen}
     (valid rows pos total balance) (by simp) (by simp [room])
   simpa [BasketMarket.cross, BasketMarket.worth_zero] using h
 
-#assert_std_axioms tight scan_certificate valid clear_step
+#assert_std_axioms demand_of_walrasian tight scan_certificate valid clear_step
 end PanZk.Zkvm.GeneralVenueBook.Hall

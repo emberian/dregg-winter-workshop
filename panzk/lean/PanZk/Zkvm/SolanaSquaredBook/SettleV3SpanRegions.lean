@@ -1515,10 +1515,41 @@ theorem custodySpanBook_helper_regions (fixed : Dg) (hs : IsComp H Q sponge) (hk
   show spanContracts fixed H Q src.regionId mem a0 a1 cs _
   simp [spanContracts, h10, h11, h12, h13, h14, h15, h16, h17, h18]
 
+/-- Every record that derives in `custodySpanBook fixed` meets its helper contract in `spanContracts`. -/
+theorem custodySpanBook_helper_all (fixed : Dg) (hs : IsComp H Q sponge) (hk : MlDsaBook.IsPerm sponge)
+    (mem : Heap) (rec : SRec) (hsem : BookSem (custodySpanBook fixed) mem sponge rec) :
+    ContractCallOk (spanContracts fixed H Q) mem rec := by
+  induction hsem with
+  | mk r calls hruns hcalls ih =>
+    intro hok
+    obtain ⟨src, hsrc, hreg, hclen, rs, hret, _, hst, hfilt, hlogOk⟩ := hruns
+    have hlt : src.regionId < 19 := by
+      have hm := List.mem_map_of_mem (f := (·.regionId)) hsrc
+      rw [custodySpanBook_ids fixed, List.mem_range] at hm
+      exact hm
+    have hToNat : r.region.toNat = src.regionId := by
+      rw [← hreg, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_trans hlt (by decide))]
+    rw [hToNat, ← hret]
+    exact custodySpanBook_helper_regions fixed hs hk src hsrc mem r.arg0 r.arg1 r.fuelIn r.carry rs
+      hclen (hst.trans hok) fun qr hqr => ⟨hlogOk qr hqr, fun c hcr => ih c (by
+        rw [← hfilt]; exact List.mem_filterMap.mpr ⟨qr, hqr, hcr⟩)⟩
+
+/-- An accepted run of `custodySpanBook fixed` on the record lane (`rSpanRecord`) establishes
+`Record.SpanCarried Q` for every record read on the inbox tape. -/
+theorem spanRecord_carried (fixed : Dg) (hs : IsComp H Q sponge) (hk : MlDsaBook.IsPerm sponge)
+    (mem : Heap) (rec : SRec) (hsem : BookSem (custodySpanBook fixed) mem sponge rec)
+    (hreg : rec.region = BitVec.ofNat 64 rSpanRecord) (hok : rec.status = 0#64) (hne : rec.arg1 ≠ 0#64) :
+    ∀ r ∈ recordsAt mem rec.arg1.toNat rec.arg0, r.SpanCarried Q := by
+  have hc := custodySpanBook_helper_all fixed hs hk mem rec hsem hok
+  rw [hreg, show (BitVec.ofNat 64 rSpanRecord).toNat = rSpanRecord from rfl, spanC_record] at hc
+  obtain ⟨_, _, hcarried, _⟩ := hc.2 hne
+  exact hcarried
+
 #assert_std_axioms SpanTaken.length spanCalls_le owes_eq_len_add_spanCalls tokenKind_ne_kCall
   spanCrossing_kind_kCall spanDepositOf_of_no_call SpanEntersAs.entryIs SpanTaken.next
   SpanTaken.taken_of_no_calls spanChain_region spanClimb_region spanSig_region spanClimbM_bwp
   spanSignedM_bwp spanMembersM_bwp spanMember_region spanReturned_region spanRecord_region
   spanOut_region spanLeaf_region spanNode_region custodySpanBook_ids custodySpanBook_helper_regions
+  custodySpanBook_helper_all spanRecord_carried
 
 end PanZk.Zkvm.SolanaSquared.Book

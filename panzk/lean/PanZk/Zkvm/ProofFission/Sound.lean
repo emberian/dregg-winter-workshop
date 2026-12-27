@@ -53,6 +53,13 @@ theorem cpmmFissionBook_semantics {sponge : SpongeRel} (hs : IsComp H Q sponge) 
     Batch H Q mem (dgAt rec.carry 0) (dgAt rec.carry 4) rec.ret :=
   prove_sembook_sound cpmmFissionBook 0 cpmmFissionBook_anchors_ok sponge (cpmmContracts H Q) (cpmmFissionBook_regions hs) mem rec sem entry ok
 
+/-- An accepted run of `cpmmFissionBook` exhibits nonempty order blocks taking the pre-pool to the post-pool (`Took`). -/
+theorem cpmmFissionBook_took {sponge : SpongeRel} (hs : IsComp H Q sponge) (mem : Heap) (rec : SRec)
+    (sem : BookSem cpmmFissionBook mem sponge rec) (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
+    ∃ (p : Dg) (ks : List Dg) (q : Dg), ks ≠ [] ∧ Took (termsOf (dgAt rec.carry 4)) (poolOf p) ks (poolOf q) := by
+  obtain ⟨p, ks, q, _, _, _, _, hne, htook, _⟩ := cpmmFissionBook_semantics hs mem rec sem entry ok
+  exact ⟨p, ks, q, hne, htook⟩
+
 /-- What a statement of the book says: the terms `t`, the pool's commitment before and after, and the outputs. -/
 def Accepted (H : Comp) (Q : Asked) (pre t post : Dg) (outs : List Word) : Prop :=
   ∃ (p : Dg) (ks : List Dg) (q : Dg), Q p poolTag ∧ H p poolTag = pre ∧ (poolOf p).Ok ∧ (termsOf t).Ok ∧ ks ≠ [] ∧
@@ -206,6 +213,6 @@ theorem orders_settle_as_transactions {P : Type} (nb : ¬ Broken H Q) {t post : 
 def cpmmBookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List cpmmStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
-#assert_std_axioms cpmmFissionBook_semantics cpmmFissionBook_sound batch_fills orders_settle_as_transactions
+#assert_std_axioms cpmmFissionBook_semantics cpmmFissionBook_took cpmmFissionBook_sound batch_fills orders_settle_as_transactions
 
 end PanZk.Zkvm.ProofFission.Book

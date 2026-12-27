@@ -33,6 +33,20 @@ theorem Took.fills {t : Terms} : ∀ {ks : List Dg} {p q : Pool}, Took t p ks q 
     have ih := Took.fills h
     simp only [List.map_cons, ProofFission.fills, ih, e]
 
+/-- Converse of `Took.fills`: bounded order blocks whose answers match `fills` take `p` to `q`. -/
+theorem took_of_fills {t : Terms} : ∀ {ks : List Dg} {p q : Pool},
+    (∀ k ∈ ks, (orderOf k).amount < lim) →
+    fills t p (ks.map orderOf) = (q, ks.map fun k => (orderOf k, k.d.toNat)) →
+    Took t p ks q
+  | [], _, _, _, h => by
+    simp only [List.map_nil, ProofFission.fills, Prod.mk.injEq] at h
+    exact h.1
+  | k :: ks, p, q, hb, h => by
+    simp only [List.map_cons, ProofFission.fills, Prod.mk.injEq, List.cons.injEq] at h
+    obtain ⟨h1, ⟨_, h2⟩, h3⟩ := h
+    exact ⟨hb k List.mem_cons_self, h2,
+      took_of_fills (fun x hx => hb x (List.mem_cons_of_mem _ hx)) (Prod.ext h1 h3)⟩
+
 variable (H : Comp) (Q : Asked)
 
 /-- What the last region returns: the pool's commitment, and the outputs. -/
@@ -350,6 +364,6 @@ theorem entry_region (hs : IsComp H Q sponge) : RegionSatisfiesContract cpmmFiss
   rw [h3, h4, BitVec.zero_add] at fin
   exact ⟨p.v V, ks, q, h1.2, h1.1.symm.trans (h2 rfl), okp, okt, ne, took, hin, fin⟩
 
-#assert_std_axioms end_region lane_fill lane_region entry_region Took.fills
+#assert_std_axioms end_region lane_fill lane_region entry_region Took.fills took_of_fills
 
 end PanZk.Zkvm.ProofFission.Book

@@ -508,6 +508,14 @@ inductive TokenPays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed :
 def TokenRoom (H : Comp) (Q : Asked) (root : Dg) (l : List TokenPaid) (p : TokenPaid) : Prop :=
   ∀ R, Opens H Q root p.place R → outAsset p.item.asset l p.place + p.n ≤ tokOf p.item.asset R
 
+/-- **The program's per-asset room check is enough**: comparing its count against the one opened
+record's token balance suffices because no other record can open at `p.place` without breaking `H`. -/
+theorem tokenRoom_of_count (nb : ¬ Broken H Q) {l : List TokenPaid} {p : TokenPaid} {R : List Dg}
+    (shown : Opens H Q root p.place R)
+    (count : outAsset p.item.asset l p.place + p.n ≤ tokOf p.item.asset R) :
+    TokenRoom H Q root l p :=
+  fun _ o => opened_unique nb o shown ▸ count
+
 /-- Sequential bridged-token frozen escapes: each paid item has a fresh replay identity (`new`),
 valid proof/authorization (`pays`), and per-asset room when drawn from a shared holding account (`room`). -/
 inductive TokenLeft (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop)
@@ -1031,7 +1039,7 @@ theorem a_bridged_goods_leg_leaves (nb : ¬ Broken H Q) {s : L2State} (g : Good 
 #assert_std_axioms
   tokOf_enc one_mint_per_bridged_asset reg_opens_state standsAsset_at_freeze a_token_note_leaves_whole
   a_pending_order_leaves_with_its_goods tooth_a_goods_leg_without_its_key
-  no_token_item_is_paid_twice tooth_second_token_escape_refused token_left_is_fine
+  no_token_item_is_paid_twice tooth_second_token_escape_refused tokenRoom_of_count token_left_is_fine
   frozen_token_vault_covers_every_item whoever_was_not_paid_tokens_can_be
   a_plain_account_leaves_tokens an_unmade_key_leaves_tokens a_key_leaves_tokens
   a_bridged_note_leaves a_bridged_goods_leg_leaves
