@@ -171,14 +171,27 @@ async function until(what, read) {
   throw new Error("Timed out waiting for " + what);
 }
 async function run() {
+  // Identify the vault before the first faucet. A failed private-note
+  // deposit must still say which proof path the run actually exercised.
+  const manifest = await getJson(url + "/manifest");
+  const initial = await node.state();
+  const custody = !!manifest.custody;
+  console.log("Owner collection network", {
+    vault: manifest.vault_address_hex, execution: manifest.execution?.mode,
+    programs: custody ? "custody" : "per-leg", profile: initial.of?.profile,
+    legs: initial.of?.exit?.legs, proofMode: initial.of?.proofMode,
+  });
+  assert.equal(manifest.execution?.mode, "l1-zk-proof", "owner test needs a proof localnet");
+  assert.equal(initial.of?.exit?.legs, !custody, "private account and vault disagree on which legs L1 checks");
+  assert.equal(custody, true, "the per-leg vault still requires keeper settlement at clearing");
   const a = await trader(), b = await trader();
   const f = (await a.wallet.network()).flow;
   const lots = 7n, grains = lots * 256n, goods = grains * BigInt(f.size);
   const cost = tick => grains * (BigInt(f.base) + tick * BigInt(f.step));
   const escrow = cost(85n) + 1n; // a positive refund even at the buyer's limit
   const before = await node.state();
-  console.log("Profile", before.of.profile, "legs", before.of.exit?.legs);
-  assert.equal(before.of.exit.legs, false, "the real vault must support owner collection");
+  assert.equal(before.of.account, initial.of.account, "the owner test must retain the same custody account");
+  assert.equal(before.of.exit.legs, false);
   assert.equal(before.flowBuyLotFee, "5000");
   const budget = escrow + lots * BigInt(before.flowBuyLotFee);
   globalThis.fetch = watched;
