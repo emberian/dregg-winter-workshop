@@ -122,6 +122,19 @@ theorem unit_relays {I O : PortSig} (M : OpenParitySys I O) :
     (hcomp (hid I) M).k = I.n + M.k ∧ (hcomp M (hid O)).k = M.k + O.n := by
   exact ⟨by simp, by simp⟩
 
-#assert_std_axioms assoc_natural pentagon triangle unit_relays
+/-- The unit square identifies an input with the head of its relay, so no square undoes it. -/
+theorem unit_not_invertible {I O : PortSig} (M : OpenParitySys I O) (h : 0 < I.n) :
+    ¬ ∃ β : SimSquare (idV I) (idV O) M (hcomp (hid I) M),
+      ∀ u, (vcomp2 (leftUnitor M) β).map u = u := by
+  rintro ⟨β, e⟩
+  have a := e (.inp ⟨0, h⟩)
+  have b := e (.mid ⟨0, by simp only [hcomp, hid]; omega⟩)
+  have same : (leftUnitor M).map (.mid ⟨0, by simp only [hcomp, hid]; omega⟩) = (leftUnitor M).map (.inp ⟨0, h⟩) := by
+    simp [leftUnitor, leftUnitorMap, h]
+  change β.map ((leftUnitor M).map _) = _ at a b
+  rw [same, a] at b
+  cases b
+
+#assert_std_axioms assoc_natural pentagon triangle unit_relays unit_not_invertible
 
 end Dsig.Logic.OpenFixCoherence
