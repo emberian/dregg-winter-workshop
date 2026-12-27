@@ -1156,6 +1156,12 @@ impl Sequencer {
         })
     }
 
+    #[cfg(all(test, feature = "litesvm-backend"))]
+    pub(super) fn follow_test_lock(&mut self, batch: BlindBatch, cert: BlindCert) {
+        self.head.seq = batch.lane.seq + 1;
+        self.last = Some((batch, cert));
+    }
+
     pub(super) fn head(&self) -> &DeskState {
         &self.head
     }
@@ -1193,12 +1199,17 @@ impl Sequencer {
 
     /// What such an order is sealed with, for the batch that is being made. While one is with the committee nobody knows what the next follows.
     pub(super) fn slot_columns(&self, c: &Common) -> Result<Value, String> {
-        let s = c.slots.as_ref().ok_or("this network takes no orders under slot encryption")?;
+        let rules = c.com.slots.ok_or("this network takes no orders under slot encryption")?;
         if !self.open_round(c) {
             return Err("a batch is with the committee: ask again when it is locked".into());
         }
         let (prev, pair) = self.before(c);
+        let s = c.slot_keys(pair).filter(|_| pair < rules.pairs).ok_or("waiting for slot registrations")?;
         let mut v = s.columns(&c.com.lane(self.head.seq, self.round(c)), &prev, pair)?;
+        if s.id != 0 {
+            let proof = c.windows.active[&s.id].proof.as_ref().ok_or("waiting for slot window signatures")?;
+            v["sealers"]["certificate"] = json!(proof);
+        }
         // What else its sender needs: the prices it pays by, and the batch's slot, which its payer's signatures name.
         v["prices"] = json!({ "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin });
         v["slot"] = json!(self.head.ledger.slot + 1);
@@ -1251,9 +1262,11 @@ impl Sequencer {
             "tickets_left": c.tickets.as_ref().map(|t| self.stock.left(t, c.env.shares.epoch_of(next))),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
             "unprovable": json!({ "count": self.unprovable, "held_back": self.held_back.as_ref().map(|u| json!({ "seq": u.seq, "entry": u.entry, "for_ms": c.now_ms.saturating_sub(u.since_ms), "why": u.why })) }),
-            "slot_orders": c.slots.as_ref().filter(|_| self.open_round(c)).map(|s| json!({
+            "slot_orders": c.slot_keys(pair).filter(|s| self.open_round(c) && c.com.slots.is_some_and(|r| pair < r.pairs)
+                && (s.id == 0 || c.windows.active[&s.id].proof.is_some())).map(|s| json!({
                 "lane_hex": hex::encode(c.com.lane(self.head.seq, self.round(c)).bytes()), "anchor_hex": hex::encode(prev), "pair": pair,
-                "pairs": s.com.rules().pairs, "key_set_bytes": s.key_set(), "sealed_across_rounds": s.seals_twins(),
+                "window": s.id, "roots": s.com.roots().iter().map(hex::encode).collect::<Vec<_>>(),
+                "pairs": (s.id + 1).saturating_mul(slots::windows::WIDTH), "key_set_bytes": s.key_set(), "sealed_across_rounds": s.seals_twins(),
             })),
             "prices": { "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin },
             "proving": self.lent.iter().filter(|l| l.1.is_lent()).map(|(t, l)| {
@@ -1571,6 +1584,9 @@ impl Sequencer {
         let o = wire::read_sealed_order(&mut r).filter(|_| r.is_empty()).ok_or("not a sealed order")?;
         if self.blind.contains_key(&o.ticket) {
             return Err("the ticket has its order".into());
+        }
+        if o.slotted() && c.slot_keys(pair).is_none() {
+            return Err("waiting for slot registrations".into());
         }
         if o.slotted() && self.blind.values().filter(|o| o.slotted()).count() >= MOST_SLOT_ORDERS {
             return Err("the batch has all the orders it can: seal it for the next".into());
@@ -2341,12 +2357,17 @@ impl Sequencer {
         out
     }
 
+    fn slot_plan(&self, c: &Common) -> Option<slots::windows::Plan> {
+        let next = self.head.seats.slot_windows.last().map_or(1, |w| w.id.saturating_add(1));
+        c.windows.proposal(c.slots.as_ref()?, self.before(c).1, next)
+    }
+
     /// Whether to close the draft now: a while after the first request, and when the holders of tickets have used them or had a round's
     /// time to; and one with nothing to do settles an empty batch
     /// when L1 has waited for half of the time after which the vault may be wound out. A batch is the block of a slot, so there is one a slot.
     fn due(&mut self, c: &Common) -> bool {
         let Some(d) = &self.draft else { return false };
-        let some = !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some() || self.restocks(c);
+        let some = !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some() || self.restocks(c) || self.slot_plan(c).is_some();
         let quiet = c.l1.as_ref().is_some_and(|l| {
             let half = l.freezes_after().map(|at| l.last_settled_slot + (at - l.last_settled_slot) / 2);
             half.is_some_and(|at| c.l1_slot >= at) && self.behind.is_empty() && l.seq == self.head.seq
@@ -2429,6 +2450,7 @@ impl Sequencer {
             seats: c.gifts_for(&self.head).map(|g| hex::encode(g.to_bytes())).collect(),
             step_keys: c.told_steps.values().filter(|k| self.head.seats.takes_step(&c.env, self.head.seq, k)).map(|k| hex::encode(k.to_bytes())).collect(),
             rotation: self.head.seats.rotation(&c.env, self.head.seq)?,
+            slot_window: self.slot_plan(c),
             slabs: c.slabs_for(&self.head).map(|k| hex::encode(k.to_bytes())).collect(),
             tickets_given: c.tickets.as_ref().and_then(|t| self.stock.given(t, c.env.shares.epoch_of(self.head.seq))).filter(|g| g.1 > self.head.seats.given_of(g.0)),
             tickets_without: self.says_silent(c),
@@ -3158,7 +3180,9 @@ impl Sequencer {
         // The lock is in the log, so what its own precommits carried is opened, with nobody asked: the seeds of the lock's round alone, whatever round the batch's orders are sealed to. The members are
         // still shown the lock. By it they erase the number's keys, and whoever's layer was not good answers it as before.
         if let (Some(keys), Some(lock)) = (&c.round_keys, &f.p.lock) {
-            f.releases.extend(self.layers.releases(keys, &c.com, &f.p.blind, lock).into_iter().map(|r| (r.member, r)));
+            let (tickets, slots) = self.layers.releases(keys, &c.com, c.slot_keys(f.p.blind.pair), &f.p.blind, lock);
+            f.releases.extend(tickets.into_iter().map(|r| (r.member, r)));
+            f.slot_keys.extend(slots.into_iter().map(|k| (k.member as u32, k)));
         }
         self.layers.forget_below(b.lane.seq + 1);
         // It is locked, so what it has sealed is opened, and is in no other batch. The time of its opening begins.
@@ -3196,7 +3220,7 @@ impl Sequencer {
         if !given.signed(&c.roster, b) {
             return Err("not the member's signature of what it gives".into());
         }
-        let (release, keys) = match given.judge(&c.com, c.slots.as_deref(), b) {
+        let (release, keys) = match given.judge(&c.com, c.slot_keys(b.pair), b) {
             Ok(of) => of,
             Err(why) => {
                 let detail = format!("member {} signed for batch {seq} what its lock does not ask of it ({why}): {}", given.member, hex::encode(given.to_bytes()));
@@ -3238,7 +3262,8 @@ impl Sequencer {
         let releases: Vec<TicketRelease> = f.releases.values().cloned().collect();
         let Ok(opened) = c.com.open(&f.p.blind, &|t| Ok(keys[&t].clone()), &releases) else { return Ok(vec![]) };
         let (mut part, mut slotted) = (None, vec![]);
-        if let Some(s) = c.slots.as_ref().filter(|_| f.p.blind.slotted().next().is_some()) {
+        if f.p.blind.slotted().next().is_some() {
+            let Some(s) = c.slot_keys(f.p.blind.pair) else { return Ok(vec![]) };
             let keys: Vec<Release> = f.slot_keys.values().cloned().collect();
             let Some(p) = s.part(&f.p.blind, &keys)? else { return Ok(vec![]) };
             slotted = s.read(&f.p.blind, &p)?;

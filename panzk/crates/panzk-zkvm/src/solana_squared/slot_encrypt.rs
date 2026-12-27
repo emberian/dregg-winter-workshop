@@ -632,6 +632,45 @@ impl Setup {
         self.committee_of(slot, &pairs, t, mode)
     }
 
+    /// Committee for batch `batch` of a rolling window where up to `n - t` seats
+    /// may be absent. Preserves each admitted seat's original member index.
+    pub fn committee_for_window_batch(
+        &self,
+        slot: u64,
+        batch: usize,
+        roster: &[Admitted],
+        t: usize,
+        mode: Mode,
+    ) -> Result<Committee<'_>, Error> {
+        if roster.len() == self.n {
+            return self.committee_for_batch(slot, batch, roster, t, mode);
+        }
+        let Some(first) = roster.first() else {
+            return Err(Error::Parameters);
+        };
+        let epoch = first.epoch;
+        if batch >= epoch.slots || t > roster.len() || t < 16 / mode.width() {
+            return Err(Error::Parameters);
+        }
+        let mut pairs = vec![(vec![], vec![]); self.n];
+        let mut prev: Option<usize> = None;
+        for a in roster {
+            let i = a.member;
+            if i >= self.n || a.epoch != epoch || prev.is_some_and(|p| p >= i) {
+                return Err(Error::Registration(i));
+            }
+            pairs[i] = self.decode_pair(i, &a.pairs[batch])?;
+            prev = Some(i);
+        }
+        Ok(Committee {
+            setup: self,
+            slot,
+            pairs,
+            t,
+            mode,
+        })
+    }
+
     /// Decode full precision columns, in roster order. This checks syntax
     /// only: with shared sender randomness, columns that nobody proved
     /// well formed let their owners read every other member's wrap.
@@ -647,15 +686,7 @@ impl Setup {
         }
         let mut pairs = Vec::with_capacity(self.n);
         for (i, raw) in roster.iter().enumerate() {
-            if raw.len() != 2 * self.k * D * self.bits / 8 {
-                return Err(Error::Registration(i));
-            }
-            let mut pair = vectors(unpack(raw, self.bits), 2 * self.k);
-            if pair.iter().flatten().any(|&v| v >= self.ring.q) {
-                return Err(Error::Registration(i));
-            }
-            let b = pair.split_off(self.k);
-            pairs.push((pair, b));
+            pairs.push(self.decode_pair(i, raw)?);
         }
         Ok(Committee {
             setup: self,
@@ -664,6 +695,18 @@ impl Setup {
             t,
             mode,
         })
+    }
+
+    fn decode_pair(&self, i: usize, raw: &[u8]) -> Result<(Vector, Vector), Error> {
+        if raw.len() != 2 * self.k * D * self.bits / 8 {
+            return Err(Error::Registration(i));
+        }
+        let mut pair = vectors(unpack(raw, self.bits), 2 * self.k);
+        if pair.iter().flatten().any(|&v| v >= self.ring.q) {
+            return Err(Error::Registration(i));
+        }
+        let b = pair.split_off(self.k);
+        Ok((pair, b))
     }
 }
 
@@ -718,6 +761,11 @@ pub struct Release {
 impl Secret {
     /// Consumes the slot secret. Never issue two releases for this pair.
     pub fn release(self, id: &Hash) -> Release {
+        self.opening(id)
+    }
+
+    // The only non-consuming use is inside a sealed round layer.
+    fn opening(&self, id: &Hash) -> Release {
         let z = identity(&self.x, &self.y, &self.code, self.member, id);
         Release {
             member: self.member,
@@ -770,7 +818,7 @@ impl<'s> Committee<'s> {
     fn checked(&self, id: &Hash, r: &Release) -> Result<Vector, Error> {
         let s = self.setup;
         let i = r.member;
-        if i >= s.n || r.bytes.len() != s.k * D * 4 / 8 {
+        if i >= s.n || self.pairs[i].0.is_empty() || r.bytes.len() != s.k * D * 4 / 8 {
             return Err(Error::InvalidRelease(i));
         }
         let z = vectors(unpack(&r.bytes, 4).map(|v| v - 4), s.k);

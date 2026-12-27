@@ -159,7 +159,7 @@ impl Common {
 
     /// Somebody shows this node a locked batch with what opened it. It has checked the lock and the opening when it takes it.
     fn on_opened(&mut self, batch: &str, lock: &str, part: Option<&str>) -> Result<(), String> {
-        let Some(s) = self.slots.clone() else { return Ok(()) };
+        if self.slots.is_none() { return Ok(()); }
         let b = wire::decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
         let seq = b.lane.seq;
         if self.course(seq).is_some() {
@@ -174,7 +174,11 @@ impl Common {
                 self.committee_of(b.lane.epoch).ok_or("a batch of another committee")?.locks(&lock, &b, &[]).map_err(why)?;
             }
         }
-        let c = read(&s, &b, part)?;
+        if self.seats.1.slot_windows.first().is_some_and(|p| crate::slots::windows::window(b.pair) < p.id && b.pair >= crate::slots::windows::WIDTH) {
+            return Err("the locked batch predates the retained slot windows".into());
+        }
+        let s = self.slot_keys(b.pair).ok_or("waiting for the locked batch's slot window")?;
+        let c = read(s, &b, part)?;
         if let Some(shelf) = &self.shelf {
             shelf.put_course(seq, &c)?;
         }

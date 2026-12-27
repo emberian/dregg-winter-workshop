@@ -240,6 +240,7 @@ pub struct KeyJob {
     pub seals: bool,
     /// Its keys of this slab of tickets instead, from the secret that is there: seconds of work.
     pub slab: Option<SlabJob>,
+    pub(crate) window: Option<crate::slots::windows::Job>,
 }
 
 /// The keys that a [`KeyJob`] made. Whoever takes them first has them.
@@ -250,6 +251,7 @@ pub struct MadeKeys {
     /// Whether the job was a slab of tickets, and the keys of that.
     of_slab: bool,
     pub slab: Option<Arc<TicketSlabTree>>,
+    pub(crate) window: Option<((u32, u32), Arc<Mutex<Option<Result<crate::slots::windows::Checked, String>>>>)>,
 }
 
 impl fmt::Debug for MadeKeys {
@@ -285,17 +287,21 @@ pub fn member_keys(roster: &Handoff, index: u32, secret: &[u8; 32], numbers: std
 impl KeyJob {
     /// The secret is there first, and durable: after a stop the same keys are made again.
     pub fn run(&self) -> Result<MadeKeys, String> {
+        if let Some(job) = &self.window {
+            let result = Arc::new(Mutex::new(Some(job.run())));
+            return Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::default(), of_slab: false, slab: None, window: Some((job.at, result)) });
+        }
         if let Some(s) = &self.slab {
             // An epoch that was over before this began has no secret, and nobody waits for its keys.
             let tree = if self.secret.exists() { Some(Arc::new(s.run(&self.roster, self.index, &load_secret_32(&self.secret)?)?)) } else { None };
-            return Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::default(), of_slab: true, slab: tree });
+            return Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::default(), of_slab: true, slab: tree, window: None });
         }
         if !self.secret.exists() {
             keep_secret(&self.secret, &crate::cli::fresh_secret()?).map_err(|e| format!("{}: {e}", self.secret.display()))?;
         }
         let secret = load_secret_32(&self.secret)?;
         let m = member_keys(&self.roster, self.index, &secret, self.numbers.clone(), self.rounds, self.bits, self.seals).map_err(|e| format!("the keys of epoch {}: {e}", self.roster.epoch))?;
-        Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::new(Mutex::new(Some(m))), of_slab: false, slab: None })
+        Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::new(Mutex::new(Some(m))), of_slab: false, slab: None, window: None })
     }
 }
 

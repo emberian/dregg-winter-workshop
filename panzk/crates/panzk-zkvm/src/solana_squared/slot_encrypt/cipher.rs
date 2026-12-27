@@ -77,6 +77,14 @@ pub(crate) fn block_domain(
     h.update(&[mode.tag()]);
     h.update(id);
     absorb_keys(&mut h, setup, u_keys);
+    // As for a partial GGM slab, bind the original positions of omitted
+    // seats. Full committees keep exactly the original transcript.
+    if u_keys.iter().any(Vec::is_empty) {
+        h.update(b"srpw/1/without");
+        for (i, _) in u_keys.iter().enumerate().filter(|(_, u)| u.is_empty()) {
+            h.update(&(i as u32).to_le_bytes());
+        }
+    }
     read(&mut h.finalize_xof())
 }
 
@@ -178,6 +186,12 @@ impl<'a> BlockCtx<'a> {
         let bits = width * 16;
         let mut noise = [0; 128];
         for (i, share) in shares.chunks_exact(width).enumerate() {
+            // No wrap and no share for a missing seat. Keep the length and
+            // all other seats' interpolation points and offsets unchanged.
+            if self.u_keys[i].is_empty() {
+                raw.resize(raw.len() + self.mode.wrap_bytes(), 0);
+                continue;
+            }
             match self.mode {
                 Mode::Ramp | Mode::Exact128 => {
                     let dot = inner(&self.u_keys[i], &r, bits);

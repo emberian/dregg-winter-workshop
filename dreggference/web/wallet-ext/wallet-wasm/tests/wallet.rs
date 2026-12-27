@@ -20,7 +20,7 @@ use solana2_prover::flow_curve::{FlowEpochKey, FlowOrderCiphertext, FlowSide};
 use solana2_prover::flow_keeper::{FlowClear, FlowLadder, GRAINS, KeeperFillCap};
 use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, flow_order_binding, note_asset, renew_binding, scope};
 use solana2_wallet::engine::sealed_order::{Lane, Payload, slot_ticket};
-use solana2_wallet::engine::slot_encrypt::seal::{Sealers, batch_id};
+use solana2_wallet::engine::slot_encrypt::seal::{ABSENT, Sealers, batch_id, window_word};
 use solana2_wallet::engine::slot_encrypt::{
     Admitted, EPOCH_SLOTS, Epoch, EpochTree, GgmTicketMaster, PreFetchedTicket, Release, SealedPayload, Secret, Setup, SingleUseTicketEnvelope, TicketName, TicketSlab,
     open_single_use_ticket, verify_all_ticket_columns,
@@ -1875,6 +1875,149 @@ fn a_sealed_order_is_read_by_the_seats_alone() {
     let r = look(&v, &s.pins);
     let got = ask1("authorize", json!({ "request": v, "pins": s.pins, "shown": r["shown"], "random": hex(&[1; 32]) }));
     assert!(got.unwrap_err().contains("not those of the network's committee"));
+
+    // Pair 255 (last pair of window 0) still seals under the pinned digest without a certificate.
+    let trees0: Vec<EpochTree> = s.admitted.iter().map(|a| EpochTree::new(&s.setup, a)).collect();
+    let cols255: Vec<Value> = trees0.iter().map(|t| {
+        let c = t.open_silent_column(&s.setup, EPOCH_SLOTS - 1, &id).unwrap();
+        json!({ "member": c.member, "key": hex(&c.u_bytes), "path": hex(c.path.as_flattened()) })
+    }).collect();
+    let mut v255 = made[0].0.clone();
+    v255["sealedBasket"]["pair"] = json!(EPOCH_SLOTS as u32 - 1);
+    v255["sealedBasket"]["columns"] = json!(cols255);
+    let r255 = look(&v255, &s.pins);
+    assert_eq!(r255["refused"], Value::Null, "{r255}");
+    let got255 = ask1("authorize", json!({ "request": v255, "pins": s.pins, "shown": r255["shown"], "random": hex(&[11; 32]) })).unwrap();
+    let raw255: Vec<u8> = got255["order"].as_str().unwrap().as_bytes().chunks(2)
+        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect();
+    let len255 = u32::from_le_bytes(raw255[36..40].try_into().unwrap()) as usize;
+    let com255 = s.setup.committee_for_window_batch(LANE.1, EPOCH_SLOTS - 1, &s.admitted, 3, Sealers::mode(3)).unwrap();
+    let rel255: Vec<Release> = s.secrets[1..].iter_mut().map(|l| l.pop().unwrap().release(&id)).collect();
+    assert!(com255.combine(&id, &rel255[..2]).is_err());
+    let (_, plain255) = com255.combine(&id, &rel255).unwrap().open(&raw255[40..40 + len255]).unwrap();
+    assert!(Payload::from_bytes(&plain255[32..]).is_some());
+}
+
+#[test]
+fn a_sealed_basket_crosses_a_certified_partial_slot_window() {
+    me();
+    let setup = Setup::new([5; 32], 4).unwrap();
+    let first_sealers = Sealers { seed: [5; 32], roots: [[1; 32], [2; 32], [3; 32], [4; 32]].to_vec(), threshold: 3 };
+    let keys = committee(10);
+    let anchor = roster(&keys, 0, [0; 32], [0; 32]);
+    let mut pins = pins();
+    pins["sealers"] = json!(hex(&first_sealers.digest()));
+    pins["anchor"] = json!(hex(&anchor.to_bytes()));
+
+    let encode_cert = |c: &Certificate| {
+        let mut out = vec![c.members.len() as u8, c.signatures.len() as u8];
+        out.extend(c.members.as_flattened());
+        out.push(!c.stakes.is_empty() as u8);
+        c.stakes.iter().for_each(|w| out.extend(w.to_le_bytes()));
+        c.signatures.iter().for_each(|(i, sig)| { out.push(*i as u8); out.extend(sig); });
+        out
+    };
+    let make_req = |told: Value| {
+        let mut b = basket(false, 0, 2)["basket"].clone();
+        (b["fee"], b["slot"]) = (json!("0"), json!("14"));
+        let mut v = told;
+        let more = json!({ "basket": b, "prices": { "byte": "10", "bit": "1", "margin": "1000" }, "bits": "4096", "nonce": "1" });
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "sealedBasket": v })
+    };
+    let look = |v: &Value, p: &Value| ask1("review", json!({ "request": v, "pins": p })).unwrap();
+    let open_order = |req: &Value, p: &Value, rand_byte: u8| {
+        let r = look(req, p);
+        assert_eq!(r["refused"], Value::Null, "{r}");
+        let got = ask1("authorize", json!({ "request": req, "pins": p, "shown": r["shown"], "random": hex(&[rand_byte; 32]) })).unwrap();
+        let raw: Vec<u8> = got["order"].as_str().unwrap().as_bytes().chunks(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect();
+        let len = u32::from_le_bytes(raw[36..40].try_into().unwrap()) as usize;
+        raw[40..40 + len].to_vec()
+    };
+
+    // Pair 256 (first pair of window 1) with seat 1 absent: needs quorum certificate over window_word.
+    let lane = Lane { instance: LANE.0, epoch: 0, seq: LANE.1, round: 0 };
+    let id = batch_id(&lane.bytes(), &[6; 50]);
+    let epoch1 = Epoch { number: 0, first_slot: EPOCH_SLOTS as u64, slots: EPOCH_SLOTS };
+    let (mut admitted1, mut secrets1, mut trees1) = (vec![], vec![], vec![]);
+    let mut roots1 = vec![ABSENT; 4];
+    for i in [0usize, 2, 3] {
+        let (posted, own) = setup.register_seeded(&epoch1, i, [i as u8 + 41; 32]).unwrap();
+        let adm = setup.admit(&epoch1, i, &posted).unwrap();
+        let tree = EpochTree::new(&setup, &adm);
+        roots1[i] = tree.root();
+        admitted1.push(adm);
+        secrets1.push(own);
+        trees1.push(tree);
+    }
+    let next_sealers = Sealers { seed: [5; 32], roots: roots1.clone(), threshold: 3 };
+    let word1 = window_word(&first_sealers.digest(), &anchor.instance, anchor.epoch, 1, &next_sealers);
+    let cert1 = encode_cert(&certificate(&keys, &word1, &[0, 2, 3]));
+    let cols1: Vec<Value> = trees1.iter().map(|t| {
+        let c = t.open_silent_column(&setup, 0, &id).unwrap();
+        json!({ "member": c.member, "key": hex(&c.u_bytes), "path": hex(c.path.as_flattened()) })
+    }).collect();
+    let told256 = json!({
+        "lane": hex(&lane.bytes()), "anchor": hex(&[6; 50]), "pair": EPOCH_SLOTS as u32, "columns": cols1,
+        "sealers": { "seed": hex(&next_sealers.seed), "roots": roots1.iter().map(|r| hex(r)).collect::<Vec<_>>(), "threshold": 3, "certificate": hex(&cert1) }
+    });
+    let req256 = make_req(told256);
+    let ct256 = open_order(&req256, &pins, 12);
+    let com256 = setup.committee_for_window_batch(LANE.1, 0, &admitted1, 3, Sealers::mode(3)).unwrap();
+    let rel256: Vec<Release> = secrets1.iter_mut().map(|l| l.remove(0).release(&id)).collect();
+    assert!(com256.combine(&id, &rel256[..2]).is_err());
+    let (_, plain256) = com256.combine(&id, &rel256).unwrap().open(&ct256).unwrap();
+    let held256 = Payload::from_bytes(&plain256[32..]).unwrap();
+    let act256: Value = serde_json::from_slice(&held256.message).unwrap();
+    assert_eq!((&act256["kind"], &act256["act"]["act"], &act256["act"]["lots"]), (&json!("market"), &json!("basket"), &json!(3)));
+
+    // Reject missing cert, trailing cert bytes, mutated threshold/root/absence/window/epoch/instance/anchor.
+    let mut no_cert = req256.clone();
+    no_cert["sealedBasket"]["sealers"].as_object_mut().unwrap().remove("certificate");
+    assert!(look(&no_cert, &pins)["refused"].as_str().unwrap().contains("missing slot window certificate"));
+
+    let mut trailing = req256.clone();
+    trailing["sealedBasket"]["sealers"]["certificate"] = json!(format!("{}00", hex(&cert1)));
+    assert!(look(&trailing, &pins)["refused"].as_str().unwrap().contains("invalid slot window certificate"));
+
+    let mut bad_threshold = req256.clone();
+    bad_threshold["sealedBasket"]["sealers"]["threshold"] = json!(2);
+    assert!(look(&bad_threshold, &pins)["refused"].as_str().unwrap().contains("could read the order now"));
+
+    let mut bad_root = req256.clone();
+    bad_root["sealedBasket"]["sealers"]["roots"][0] = json!(hex(&[0xaa; 32]));
+    assert!(look(&bad_root, &pins)["refused"].as_str().unwrap().contains("could read the order now"));
+
+    let mut bad_absent = req256.clone();
+    let r2 = bad_absent["sealedBasket"]["sealers"]["roots"][2].clone();
+    bad_absent["sealedBasket"]["sealers"]["roots"][1] = r2;
+    bad_absent["sealedBasket"]["sealers"]["roots"][2] = json!(hex(&ABSENT));
+    assert!(look(&bad_absent, &pins)["refused"].as_str().unwrap().contains("could read the order now"));
+
+    let mut bad_window = req256.clone();
+    bad_window["sealedBasket"]["pair"] = json!(2 * EPOCH_SLOTS as u32);
+    assert!(look(&bad_window, &pins)["refused"].as_str().unwrap().contains("could read the order now"));
+
+    let mut bad_epoch = req256.clone();
+    bad_epoch["sealedBasket"]["lane"] = json!(hex(&Lane { epoch: 1, ..lane }.bytes()));
+    assert!(look(&bad_epoch, &pins)["refused"].as_str().unwrap().contains("could read the order now"));
+
+    let mut bad_instance = req256.clone();
+    bad_instance["sealedBasket"]["lane"] = json!(hex(&Lane { instance: [9; 32], ..lane }.bytes()));
+    assert!(look(&bad_instance, &pins)["refused"].as_str().unwrap().contains("another ledger"));
+
+    let mut bad_anchor_pins = pins.clone();
+    bad_anchor_pins["anchor"] = json!(hex(&roster(&committee(20), 0, [0; 32], [0; 32]).to_bytes()));
+    assert!(look(&req256, &bad_anchor_pins)["refused"].as_str().unwrap().contains("could read the order now"));
+
+    // A partial Merkle path is refused cleanly instead of panicking or silently truncating.
+    let mut bad_path = req256.clone();
+    bad_path["sealedBasket"]["columns"][0]["path"] = json!("aa");
+    let r = look(&bad_path, &pins);
+    assert_eq!(r["refused"], Value::Null);
+    let err = ask1("authorize", json!({ "request": bad_path, "pins": pins, "shown": r["shown"], "random": hex(&[13; 32]) })).unwrap_err();
+    assert!(err.contains("partial slot path"), "{err}");
 }
 
 /// What these tests make the wallet's key for a ticket of.

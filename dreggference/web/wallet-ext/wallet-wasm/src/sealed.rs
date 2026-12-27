@@ -37,10 +37,11 @@ type H32 = Hex<32>;
 record! {
     /// Whom a node says orders are sealed to.
     #[derive(Clone, Debug)]
-    pub told struct Seats {
+    pub told(certificate) struct Seats {
         pub seed: H32,
         pub roots: Vec<H32>,
         pub threshold: u32,
+        pub certificate: Option<Bytes>,
     }
 }
 
@@ -112,7 +113,19 @@ fn number(n: u64) -> Value {
 impl SealedBasket {
     fn seats(&self, pins: &Pins) -> Result<Sealers, String> {
         let s = Sealers { seed: self.sealers.seed.0, roots: self.sealers.roots.iter().map(|r| r.0).collect(), threshold: self.sealers.threshold };
-        if s.digest() != pinned(pins.sealers, "committee to seal orders to")?.0 {
+        let first = pinned(pins.sealers, "committee to seal orders to")?.0;
+        let window = self.pair / EPOCH_SLOTS as u32;
+        let valid = if window == 0 {
+            s.digest() == first
+        } else {
+            let h = crate::light::entry(&pinned(pins.anchor, "committee's entry")?.0)?;
+            let lane = self.round(pins)?;
+            let mut r = crate::light::Reader(&self.sealers.certificate.as_ref().ok_or("missing slot window certificate")?.0);
+            let cert = r.cert().filter(|_| r.0.is_empty()).ok_or("invalid slot window certificate")?;
+            let word = crate::engine::slot_encrypt::seal::window_word(&first, &h.instance, h.epoch, window, &s);
+            (lane.instance, lane.epoch) == (h.instance, h.epoch) && crate::engine::operator::certified(&h, &word, &cert)
+        };
+        if !valid {
             return Err("the node names others than those whom this network's orders are sealed to: they could read the order now".into());
         }
         Ok(s)
@@ -216,10 +229,13 @@ impl SealedBasket {
         let plaintext = Payload { message, signatures: vec![] }.to_bytes();
 
         let setup = self.setup(&seats)?;
+        if self.columns.iter().any(|c| c.path.0.len() % 32 != 0) {
+            return Err("a partial slot path".into());
+        }
         let columns: Vec<SilentColumn> =
             self.columns.iter().map(|c| SilentColumn { member: c.member, u_bytes: c.key.0.clone(), path: c.path.0.as_chunks::<32>().0.to_vec() }).collect();
         let ticket = slot_ticket(&lane, &self.anchor.0, payer);
-        let at = Place { lane: &self.lane.0, seq: lane.seq, anchor: &self.anchor.0, pair: self.pair, ticket, payer };
+        let at = Place { lane: &self.lane.0, seq: lane.seq, anchor: &self.anchor.0, pair: self.pair % EPOCH_SLOTS as u32, ticket, payer };
         let ciphertext = seal(&setup, &seats, EPOCH_SLOTS, &at, &columns, &plaintext, tape)
             .map_err(|_| "The node's keys for this batch are not those of the network's committee. Nothing was sent.")?;
 

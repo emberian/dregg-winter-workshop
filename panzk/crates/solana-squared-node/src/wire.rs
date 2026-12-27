@@ -3108,6 +3108,12 @@ pub struct SignedPay {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireMsg {
+    /// A signed root and file hash, the file on demand, and signatures
+    /// over the ordered set once a batch has selected it.
+    SlotRegistration { offer: crate::slots::windows::Offer },
+    FetchSlotRegistration { id: u32, seat: u32 },
+    SlotRegistrationFile { offer: crate::slots::windows::Offer, file: PayloadBytes },
+    SlotWindowSignature { id: u32, member: u32, signature_hex: String },
     /// A member's keys of the epoch that comes, or of this one when it was late with them: [`encode_registration`].
     MemberKeys {
         registration_hex: String,

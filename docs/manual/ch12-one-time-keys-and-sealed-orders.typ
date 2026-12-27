@@ -93,6 +93,12 @@ What the sender knows is the instance, epoch, sequence number, round and previou
   `tooth_shared_challenge_opens_twin_block` counts usable keys in a four-member example. Leaving the identity out of the challenge gives the second batch a quorum too.
 ]
 
+A batch with slot orders spends a single pair, regardless of the number of orders. Within a roster epoch the absolute pair $p$ uses window $floor(p / 256)$ and column `p % 256`. Registration begins at 128 pairs. From 192 a batch may select a partial set. The batch fixes the ordered file hashes and a quorum authenticates the resulting roots for wallets. Missing seats have no wrap and the opening threshold stays fixed.
+
+`EpochKeyReplenishment.rolling_slot_window_ready` specializes the stock bound to one pair per batch. It assumes replenishment within 63 batches of the three-quarter mark, the epoch lead time in `Keeps`, and registration by every seat outside the fault set. `retired_slot_window` excludes every pair below a persisted window boundary. These bounds leave actual delivery time and disk erasure to the implementation.
+
+Where round keys are configured, a member can seal its opening into the precommit. The layer binds the ballot's round while the enclosed opening uses the order's identity, even on a reproposal. The round log is spent once per number and round. Only the eventual lock spends the pair. See `RoundKeyLayer.rounds_do_not_add` and `round_layer_opens_iff_quorum_in_one_round`.
+
 === An order that does not open <sec-void>
 
 A sender can post rubbish. Somebody has to show that the ciphertext really does fail to open. Publishing $t$ keys for each such order would make everybody pay over and over.

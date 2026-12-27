@@ -205,7 +205,8 @@ impl Remote {
         (config.secret_key_file, config.payer_key_file, config.member_master_seed_file) = (place(&secret), place(&payer), place(&master));
         config.step_key_file = place(&step);
         let rounds = master.as_ref().filter(|_| network.round_keys_hex.is_some()).map(|f| format!("{f}.rounds"));
-        let first = master.into_iter().chain(rounds).chain(step.into_iter().flat_map(|f| [f.clone(), format!("{f}.signed")])).collect();
+        let slots = master.as_ref().filter(|_| network.slot_keys.as_ref().is_some_and(|k| k.separate_seed)).map(|f| format!("{f}.slots"));
+        let first = master.into_iter().chain(rounds).chain(slots).chain(step.into_iter().flat_map(|f| [f.clone(), format!("{f}.signed")])).collect();
         // A network without such a key has no file of it.
         config.flow_secret_file = files.beside.as_ref().filter(|_| n.role == RoleKind::Committee && network.genesis_pool.as_ref().is_some_and(|p| p.flow_epoch_key_hex.is_some())).map(|f| at.join(READ).join(f));
         config.certs_dir = Some(at.join("etc/artifacts"));

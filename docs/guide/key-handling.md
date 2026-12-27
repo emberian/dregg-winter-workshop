@@ -33,6 +33,7 @@ solana-squared keys inspect --dir <dir> --json
 | `operator.key`, `producer-<i>.key` | Sign blocks and promises, and **take the whole stake out to an account of their own** | Send `unstake` at once. The thief can too, so it is a race. The network has no way to give a producer another key |
 | `committee-<i>.ed25519.key` | Sign headers that Solana takes, seal inputs, give the seat away. In a network of producers it is the same key as the producer's, and `keys inspect` says so | One sequencer: `seat give` to a new key at once. It counts in one to two epochs |
 | `committee-<i>.master.key` | Vote and open sealed orders in the first epoch | Hand over. Erased when the epoch ends. In a network of many producers there is no hand-over yet, so it stays, and is as precious as the key above |
+| `committee-<i>.master.key.slots` | Open the first 256 batches with slot orders | Sent once with the voting seed and erased when the window ends. Older manifests without `separate_seed` use the voting seed itself, so their first window can be reconstructed until that seed is erased |
 | `committee-<i>.master.key.rounds` | With the key above, open what that member's precommits of the first epoch carried | It goes to the same host with that key, once, and is erased with it |
 | `epoch-secrets/<n>` in the node's directory | The same for epoch *n*. The node makes them itself | The same |
 | `committee-<i>.step.key` | A member's one-time keys, which sign each settlement of the vault beside a verifier together with the batch's header | The vault goes to every member's next key at the end of an epoch, which the same secret makes. So a new secret is a new seat |
@@ -49,6 +50,7 @@ solana-squared keys inspect --dir <dir> --json
 | State | Where | What a copy costs |
 |---|---|---|
 | Votes, seals, promises, signed headers (`SignsOnce`) | `node.wal` in the node's directory | A second signature for one number. The bond, where the stake program holds it |
+| Precommit layers by sequence number and round, releases and the spent pair floor | `node.wal` and the private `slot-secrets` directory in the same node | An old copy can restore spent slot secrets. Each later window has an independent seed. The public registration files live under `slot-windows` |
 | Which tickets' keys were given, and to whom each ticket is leased (`GgmTicketRelease`, `GgmTicketOwners`) | the same log | A ticket's key given for a second envelope: somebody's sealed order is read |
 | Which private orders were opened, under which number (`FlowOrdersOpened`) | the same log | Two sums with one order apart: that order is read |
 | What a producer's slot key drew and signed | `blocks` in the node's directory | Two blocks for one slot |

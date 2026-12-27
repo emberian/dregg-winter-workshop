@@ -40,6 +40,7 @@ mod sequencer;
 mod settlement_tests;
 mod shelf;
 mod standing;
+mod slot_windows;
 mod states;
 pub(crate) mod venue_modes;
 mod voter;
@@ -420,7 +421,7 @@ pub struct View {
     pub state: Arc<DeskState>,
 }
 
-fn packed(out: &mut Vec<u8>, c: &Certificate) {
+pub(crate) fn packed(out: &mut Vec<u8>, c: &Certificate) {
     out.extend([c.members.len() as u8, c.signatures.len() as u8]);
     out.extend(c.members.as_flattened());
     out.push(!c.stakes.is_empty() as u8);
@@ -617,6 +618,7 @@ struct Common {
     sitting: Sitting,
     /// The committee's keys of slot encryption, in a network that has them.
     slots: Option<Arc<SlotKeys>>,
+    windows: slots::windows::Windows,
     /// Its tickets that are used once, in a network that has them.
     tickets: Option<Arc<Tickets>>,
     /// The chain of blocks, in a network of many producers.
@@ -776,7 +778,11 @@ impl Common {
         for n in if goes_on { seq } else { k.first() }..=seq {
             let Some(w) = k.header_before(n).ok().and_then(|h| k.votes_of(table(h), &self.roster)) else { continue };
             if n == k.floor() {
-                self.com.slots = self.slots.as_ref().filter(|s| s.seating.opens(&w.of, w.total) && s.seating.shut(&w.of, w.total)).map(|s| s.com.rules());
+                self.com.slots = self.slots.as_ref().filter(|s| s.seating.opens(&w.of, w.total) && s.seating.shut(&w.of, w.total)).map(|s| {
+                    let mut rules = s.com.rules();
+                    if let Some(id) = self.windows.active.keys().next_back() { rules.pairs = (id + 1).saturating_mul(slots::windows::WIDTH); }
+                    rules
+                });
             }
             self.com.weigh(n, w);
         }
@@ -2127,6 +2133,7 @@ impl NodeCore {
             env,
             com,
             slots,
+            windows: Default::default(),
             tickets: Tickets::of(manifest)?.map(Arc::new),
             bodies: (manifest.producers.is_some() && matches!(cfg.role, RoleKind::Sequencer | RoleKind::Committee)).then(|| Bodies::open(cfg.wal_dir.join("bodies"))).transpose()?,
             fetched: BTreeMap::new(),
@@ -2292,6 +2299,7 @@ impl NodeCore {
                     }
                 });
                 out.extend(c.sits());
+                out.extend(c.keep_windows().unwrap_or_else(|e| vec![alert("slot_windows", e)]));
                 Ok(out)
             }
             NodeIn::L1Observed(mut l1) => {
@@ -2351,6 +2359,19 @@ impl NodeCore {
                 _ => Ok(vec![]),
             },
             NodeIn::Checked { .. } => Err("checks of nothing".into()),
+            NodeIn::KeysMade(keys) if keys.window.is_some() => {
+                let signer = match &self.of { Role::Committee(s) => Some(s.window_signer()), _ => None };
+                c.checked_window(keys, signer)
+            }
+            NodeIn::Net { from, msg: WireMsg::SlotRegistration { offer } } => c.offered(from, offer),
+            NodeIn::Net { from, msg: WireMsg::FetchSlotRegistration { id, seat } } => Ok(c.show_registration(from, id, seat)),
+            NodeIn::Net { msg: WireMsg::SlotRegistrationFile { offer, file }, .. } => c.check_registration(offer, file),
+            NodeIn::Net { msg: WireMsg::SlotWindowSignature { id, member, signature_hex }, .. } => {
+                if let Some(active) = c.windows.active.get_mut(&id) {
+                    active.endorse(member, decode_hex_exact("slot window signature", &signature_hex)?)?;
+                }
+                Ok(vec![])
+            }
             NodeIn::KeysMade(keys) => match &mut self.of {
                 Role::Committee(s) => s.on_keys(c, &keys).map(|()| vec![]),
                 _ => Ok(vec![]),

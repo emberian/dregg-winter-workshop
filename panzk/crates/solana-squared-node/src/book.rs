@@ -1028,6 +1028,8 @@ pub struct Seats {
     held: Arc<BTreeMap<u64, Arc<Vec<Holder>>>>,
     /// The slabs of tickets after the manifest's, as the members register them (Lean `EpochKeyReplenishment.Book`), by slab.
     slabs: Arc<BTreeMap<u32, Arc<Slab>>>,
+    /// The last three agreed slot windows, including the one prepared ahead.
+    pub(crate) slot_windows: Arc<Vec<crate::slots::windows::Plan>>,
     /// How many slabs there have been, the manifest's among them: the number of the next. Zero while no batch has brought one.
     made: u32,
     /// The slabs that makers of batches said they give tickets of, each with how far they had come when they last said so.
@@ -1059,6 +1061,16 @@ const LEAD: u64 = 8;
 const GRACE: u64 = 4;
 
 impl Seats {
+    pub(crate) fn take_window(&mut self, plan: Option<&crate::slots::windows::Plan>) {
+        if let Some(plan) = plan {
+            let windows = Arc::make_mut(&mut self.slot_windows);
+            if windows.last().map_or(Some(1), |p| p.id.checked_add(1)) == Some(plan.id) {
+                windows.push(plan.clone());
+                if windows.len() > 3 { windows.remove(0); }
+            }
+        }
+    }
+
     pub fn has(&self, epoch: u64, member: u32) -> bool {
         self.keys.contains_key(&(epoch, member))
     }
@@ -1828,6 +1840,11 @@ impl DeskState {
             w.u32(*member);
             w.fixed(key);
         }
+        // The old next field is a bounded byte string, never this marker.
+        if !self.seats.slot_windows.is_empty() {
+            w.u32(u32::MAX);
+            w.bytes(&serde_json::to_vec(self.seats.slot_windows.as_ref()).expect("slot windows"));
+        }
         w.bytes(&self.names.to_bytes());
         w.bytes(&self.studio.to_bytes());
         w.opt(self.doors.as_ref(), |w, d| w.bytes(&d.to_bytes()));
@@ -1924,7 +1941,13 @@ impl DeskState {
             let dropped = |r: &mut BinReader<'_>| Some((r.u32()?, (0..r.u32()?.min(env.members.len() as u32 + 1)).map(|_| r.u32()).collect::<Option<BTreeSet<u32>>>()?));
             let without = (0..r.u32()?).map(|_| dropped(&mut r)).collect::<Option<_>>()?;
             let steps = (0..r.u32()?).map(|_| Some(((r.u64()?, r.u32()?), r.fixed()?))).collect::<Option<_>>()?;
-            let seats = Seats { keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, without, steps };
+            let slot_windows = if r.0.starts_with(&u32::MAX.to_le_bytes()) {
+                r.u32()?;
+                let plans: Vec<crate::slots::windows::Plan> = serde_json::from_slice(r.slice(1 << 20)?).ok()?;
+                if plans.len() > 3 || !plans.windows(2).all(|p| p[0].id.checked_add(1) == Some(p[1].id)) { return None; }
+                Arc::new(plans)
+            } else { Arc::default() };
+            let seats = Seats { slot_windows, keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, without, steps };
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -2107,6 +2130,8 @@ pub struct PublicPart {
     /// Members' words of their keys of the slabs of tickets that are to be next ([`SlabKeys`] in hex).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slabs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_window: Option<crate::slots::windows::Plan>,
     /// Members' words of their one-time keys for the vault's next epoch ([`NextKey`] in hex).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_keys: Vec<String>,
@@ -2161,6 +2186,8 @@ pub(crate) struct PublicView<'a, Items> {
     seats: &'a Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     slabs: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot_window: &'a Option<crate::slots::windows::Plan>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     step_keys: &'a Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2252,11 +2279,11 @@ impl PublicPart {
 
     pub(crate) fn with_items<Items>(&self, items: Items) -> PublicView<'_, Items> {
         let Self {
-            slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, step_keys, tickets_given, tickets_without, tables, flow_items, open_tickets,
+            slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, slot_window, step_keys, tickets_given, tickets_without, tables, flow_items, open_tickets,
             flow_shares_hex, flow_paid_hex, opened_ggm_hex,
         } = self;
         PublicView {
-            slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, step_keys,
+            slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys,
             tickets_given: *tickets_given, tickets_without: *tickets_without, tables, flow_items, open_tickets, flow_shares_hex, flow_paid_hex: flow_paid_hex.as_deref(), opened_ggm_hex,
         }
     }
@@ -5703,6 +5730,7 @@ fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, 
     state.seats.take(env, pre.seq, &public.keys);
     state.seats.take_steps(env, pre.seq, &public.step_keys);
     state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given, public.tickets_without);
+    state.seats.take_window(public.slot_window.as_ref());
     state.made = if idle.orders.is_empty() {
         script.follows_public(&pre.made, h, flow, Some(public.with_items(&public.items)))
     } else {

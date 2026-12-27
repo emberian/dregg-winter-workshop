@@ -92,6 +92,7 @@ pub const KINDS: &[Kind] = &[
     kind("producer-*.key", Tier::Hot, true, LOG, "signs a producer's blocks, votes and statements, pays for its transactions, and puts its stake in and takes it out"),
     kind("committee-*.ed25519.key", Tier::Hot, true, LOG, "a member's word: the headers that Solana takes, its seals, and who has the seat next"),
     kind("committee-*.master.key", Tier::Erased, false, LOG, "makes a member's votes and opens what was sealed to it, for the whole first epoch"),
+    kind("committee-*.master.key.slots", Tier::Erased, false, LOG, "opens this member's first window of slot orders, erased when pair 255 is spent"),
     kind("committee-*.master.key.rounds", Tier::Erased, false, Some("the .master.key of the same member"), "with that key, opens what the member's precommits of the first epoch carried"),
     kind("committee-*.step.key", Tier::Hot, false, SIGNED, "a member's one-time keys, which sign settlements for a vault beside a verifier"),
     kind("committee-*.flow.key", Tier::Hot, false, LOG, "a member's share of the key that private orders are encrypted to, in every epoch"),

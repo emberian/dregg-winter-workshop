@@ -20,7 +20,8 @@ use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, S
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowEpochKey, FlowSeatSecret};
 use panzk_zkvm::solana_squared::flow_share_proof::FlowShareProver;
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
-use panzk_zkvm::solana_squared::slot_encrypt::{Secret, SingleUseTicketColumn};
+use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketColumn;
+use crate::slots::windows::{self, REPLENISH_AT, WIDTH, window};
 use panzk_zkvm::solana_squared::step::Root;
 
 use super::observer::Follower;
@@ -115,7 +116,7 @@ pub(super) struct Seat {
     /// Another committee has the vault, and its secrets are gone.
     over: bool,
     /// The secrets of its seats of slot encryption, by pair. They are taken when their keys are made, and those are written before they are sent.
-    slots: Vec<Vec<Secret>>,
+    slots: windows::Secrets,
     /// Its keys of the tickets that are used once, and its share of the key that orders of the flow curve are encrypted to.
     tickets: Option<Keys>,
     flow: Option<FlowSeatSecret>,
@@ -244,7 +245,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), proposal: None, rounds: None, lacks_rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: BTreeMap::new(), step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tickets: None, flow: None, flow_prover: None, flow_file: None, qax: BTreeMap::new(), step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -258,9 +259,24 @@ impl Seat {
             }
         }
         // They are of the first epoch and made of its secret, which is gone once the member has closed that epoch, whatever batch its last checkpoint is of.
-        if let Some(s) = c.slots.as_ref().filter(|_| seat.first_secret.exists()) {
-            let master_seed = load_secret_32(&seat.first_secret)?;
-            seat.slots = s.secrets(index, &master_seed)?;
+        if c.manifest.slot_keys.is_some() && first {
+            let mut next = seat.said.committee_floor.1;
+            for r in seat.said.committee_releases.values().filter_map(|r| r.slot_key.as_ref()) {
+                let gave = slots::decode_slot_keys(r).ok_or("unreadable slot keys in the log")?;
+                if let Some(k) = gave.first() { next = next.max(k.0.saturating_add(1)); }
+            }
+            seat.slots = windows::Secrets::open(&c.dir, next)?;
+            let path = seat.first_secret.with_added_extension("slots");
+            let separate = c.manifest.slot_keys.as_ref().is_some_and(|s| s.separate_seed);
+            if c.slots.is_none() || !seat.first_secret.exists() {
+                seat.slots.close()?;
+            } else if let Some(keys) = c.slot_keys(next).filter(|k| k.id == 0) {
+                let material = zeroize::Zeroizing::new(load_secret_32(if separate { &path } else { &seat.first_secret })?);
+                seat.slots.install(keys, index, Some(&material))?;
+            }
+            if separate && (next >= WIDTH || c.slots.is_none() || !seat.first_secret.exists()) {
+                forget(&path).map_err(|e| e.to_string())?;
+            }
         }
         // Its keys of the tickets are of the epochs whose secrets it has: whoever starts again in a later one has that one's.
         if c.tickets.is_some() {
@@ -305,14 +321,6 @@ impl Seat {
                 super::rounds::spend(book, &seat.said);
             }
         }
-        let (said, slots) = (&seat.said, &mut seat.slots);
-        slots.iter_mut().take(said.committee_floor.1 as usize).for_each(Vec::clear);
-        for r in said.committee_releases.values() {
-            let gave = r.slot_key.as_ref().map(|k| slots::decode_slot_keys(k).ok_or("keys in the log that do not read")).transpose()?;
-            if let Some(s) = gave.and_then(|k| slots.get_mut(k.first()?.0 as usize)) {
-                s.clear();
-            }
-        }
         Ok(seat)
     }
 
@@ -325,7 +333,7 @@ impl Seat {
     fn job(&self, c: &Common, epoch: u64) -> KeyJob {
         let numbers = if c.terms.is_none() { 0..c.manifest.max_seqs_per_epoch } else { c.env.shares.numbers(epoch) };
         let roster = c.seats.1.roster(&c.env, epoch);
-        KeyJob { roster, index: self.index, secret: self.secret_of(c, epoch), numbers, rounds: c.manifest.max_rounds, bits: c.manifest.ticket_bits, seals: c.terms.is_some(), slab: None }
+        KeyJob { roster, index: self.index, secret: self.secret_of(c, epoch), numbers, rounds: c.manifest.max_rounds, bits: c.manifest.ticket_bits, seals: c.terms.is_some(), slab: None, window: None }
     }
 
     /// Whether it has its seat in `epoch`, as far as it knows who has them.
@@ -372,6 +380,7 @@ impl Seat {
         std::mem::replace(&mut self.members, on).values_mut().for_each(Member::close);
         self.qax.retain(|e, _| *e >= c.com.roster.epoch);
         // Also of an epoch that ended without it: the others have closed that one, and nobody needs its secret.
+        if now.epoch > 0 && self.forgot == 0 { self.slots.close()?; }
         while self.forgot < now.epoch {
             handover::forget_generation(&self.secret_of(c, self.forgot)).map_err(|e| format!("the secret of epoch {}: {e}", self.forgot))?;
             self.forgot += 1;
@@ -497,7 +506,7 @@ impl Seat {
         // What it holds of the epoch in memory goes before it signs, as the files have: each of these is written over when it is dropped.
         self.rounds = None;
         self.proposal = None;
-        self.slots.clear();
+        self.slots.close()?;
         self.qax.remove(&now.epoch);
         // Nothing of the epoch is to be said any more.
         if let Some(mut m) = self.members.remove(&now.epoch) {
@@ -525,7 +534,7 @@ impl Seat {
         self.rounds = None;
         self.proposal = None;
         self.qax.clear();
-        self.slots.clear();
+        self.slots.close()?;
         self.unwritten.clear();
         (self.tickets, self.flow, self.flow_prover) = (None, None, None);
         self.tickets_unwritten.clear();
@@ -545,6 +554,56 @@ impl Seat {
         Ok(vec![super::alert("epoch_over", format!("another committee has the vault from epoch {}: this member's secrets are gone", next.epoch))])
     }
 
+    pub(super) fn window_signer(&self) -> &SigningKey { &self.key }
+
+    fn keep_windows(&mut self, c: &mut Common) -> Result<Effects, String> {
+        let Some(first) = c.slots.clone().filter(|_| self.members.contains_key(&c.com.roster.epoch)) else { return Ok(vec![]) };
+        if c.now_ms.saturating_sub(c.windows.told) < 4 * c.retry_ms() { return Ok(vec![]); }
+        c.windows.told = c.now_ms;
+        let mut out = vec![];
+        // A signature authenticates the complete ordered set to senders,
+        // including its missing seats. Only sign what a batch selected.
+        for (&id, active) in &c.windows.active {
+            if id >= window(self.slots.next) && c.seats.1.slot_windows.iter().any(|p| p.id == id) {
+                let signature_hex = hex::encode(self.key.sign(&active.word).to_bytes());
+                out.push(Self::to_makers(c, WireMsg::SlotWindowSignature { id, member: self.index, signature_hex }));
+            }
+        }
+        let id = c.next_window();
+        if id > window(u32::MAX) || self.slots.next < (id - 1) * WIDTH + REPLENISH_AT { return Ok(out); }
+        for seat in first.seating.of(self.index) {
+            let at = (id, seat);
+            if let Some(offer) = c.windows.offers.get(&at) {
+                out.extend(c.announce(WireMsg::SlotRegistration { offer: offer.clone() }));
+            } else if !c.windows.working.contains(&at) {
+                if let Some((offer, file)) = windows::Windows::load(&c.dir, id, seat)
+                    && let Ok(effects) = c.check_registration(offer, file)
+                    && !effects.is_empty() {
+                    out.extend(effects);
+                    continue;
+                }
+                let seed = self.slots.seed(id, true)?;
+                out.push(c.window_job(windows::Job { first: first.clone(), at, seed: Some(seed), received: None }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A lock can arrive after an outage, skipping pairs. Record the
+    /// retired window even for a member that had no seats in it.
+    fn slot_floor(&mut self, wal: &mut Wal, next: u32) -> Result<(), String> {
+        let (seq, pairs) = self.said.committee_floor;
+        if window(next) > window(pairs) {
+            let floor = WalRecord::CommitteeFloor { seq, pairs: next };
+            wal.append(&floor).map_err(|e| e.to_string())?;
+            self.said.apply(&floor);
+        }
+        if self.slots.next <= WIDTH && next >= WIDTH {
+            forget(&self.first_secret.with_added_extension("slots")).map_err(|e| e.to_string())?;
+        }
+        self.slots.retire(next)
+    }
+
     /// Get the published batches that did not reach this member.
     pub(super) fn tick(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let mut out = self.follows.tick(c, Some(self.index))?;
@@ -554,6 +613,7 @@ impl Seat {
         out.extend(self.lacks_rounds.take().map(|e| super::alert("round_keys", format!("this member's precommits open nothing by themselves: {e}"))));
         out.extend(self.keep_terms(c)?);
         out.extend(self.say_step(c));
+        out.extend(self.keep_windows(c).unwrap_or_else(|e| vec![super::alert("slot_keys", e)]));
         // What is wrong with its tickets keeps it from no vote.
         out.extend(self.keep_slabs(c).unwrap_or_else(|e| vec![super::alert("tickets", e)]));
         out.extend(self.keep_asked(c));
@@ -975,6 +1035,9 @@ impl Seat {
         let old = member.stand(lane.seq);
         let b = member.prevote(&c.com, lane, &batch, polka.as_ref()).ok_or("no prevote: another batch is locked, or the round is over")?;
         if self.rounds.is_some() {
+            if batch.slotted().next().is_some() && let Some(keys) = c.slot_keys(batch.pair).filter(|k| k.id != 0) {
+                self.slots.install(keys, self.index, None)?;
+            }
             self.proposal = Some(batch);
         }
         self.cast(wal, &[from], old, b)
@@ -1017,6 +1080,13 @@ impl Seat {
     fn may_take(&mut self, c: &mut Common, seq: u64, public: &PayloadBytes) -> Result<VoteCheck, String> {
         c.knows_newest();
         let p = self.public_part(public)?;
+        if let Some(plan) = &p.slot_window {
+            let pair = match &c.chain {
+                Some(k) => k.before(seq).map(|(_, p)| p),
+                None => seq.checked_sub(1).and_then(|n| self.locked.get(&n).map(|b| b.pair)),
+            }.ok_or("no previous pair for a new slot window")?;
+            c.check_window(plan, pair)?;
+        }
         let of = sealed_part(&c.env, c.tickets.as_deref(), seq, &p, public.as_slice())?;
         if let Some(o) = of.once().find(|o| self.said.flow_opened.contains(*o)) {
             return Err(format!("the order or note {} was in a sum that this member opened", hex::encode(o)));
@@ -1105,7 +1175,7 @@ impl Seat {
                         let cover = if batch.ticketed().next().is_some() {
                             encode_ticket_release(&member.precommit_cover(&c.com, batch, &b)?).ok()?
                         } else { Vec::new() };
-                        super::rounds::seal(book, &b, &zeroize::Zeroizing::new(cover))
+                        super::rounds::seal_cover(book, &b, &zeroize::Zeroizing::new(cover), Some((batch, self.slots.cover(batch))))
                     })?;
                     if layer.is_some() {
                         let vote = &self.said.committee_votes[&(b.lane.seq, b.lane.round, Phase::Precommit)].1;
@@ -1283,11 +1353,21 @@ impl Seat {
             }
         } else {
             if !self.unwritten.contains_key(&seq) {
+                if batch.slotted().next().is_some() {
+                    let keys = c.slot_keys(batch.pair).ok_or("missing slot window")?;
+                    if keys.id > window(self.slots.next) {
+                        // A catch-up lock permits retiring *earlier* windows.
+                        // Do this fallible work before consuming the stand.
+                        c.com.locks(&lock, batch, &above).map_err(why)?;
+                        self.slot_floor(wal, batch.pair)?;
+                    }
+                    if keys.id != 0 { self.slots.install(keys, self.index, None)?; }
+                }
                 let member = own(&mut self.members, batch.lane.epoch)?;
                 let r = member.release(&c.com, &lock, batch, &above).map_err(why)?;
                 let release_wire = r.as_ref().map(encode_ticket_release).transpose()?;
                 let stand = member.stand(seq).ok_or("a stand")?;
-                let slot_key = slots::release(&mut self.slots, batch).as_ref().map(slots::encode_slot_keys);
+                let slot_key = self.slots.release(batch).as_ref().map(slots::encode_slot_keys);
                 self.unwritten.insert(seq, WalRecord::CommitteeRelease { seq, round: batch.lane.round, batch_root: root, stand, release_wire, slot_key });
             }
             let r = &self.unwritten[&seq];
@@ -1300,6 +1380,11 @@ impl Seat {
             if self.proposal.as_ref().is_some_and(|p| p.lane.seq == seq) {
                 self.proposal = None;
             }
+        }
+        // The final release is durable before the floor or erasure.
+        // On a retry the log still holds that exact answer.
+        if c.slots.is_some() && batch.next_pair() > self.slots.next {
+            self.slot_floor(wal, batch.next_pair())?;
         }
         if !self.locked.contains_key(&seq) {
             // The root has all that the next batch is checked by.
@@ -1426,7 +1511,7 @@ impl Seat {
         let releases = how.releases.iter().map(|r| decode_ticket_release(&unhex("a release", r)?).ok_or("not a release".to_string()));
         let releases = releases.collect::<Result<Vec<_>, _>>()?;
         let opened = c.com.open(&batch, &|t| Ok(keys.get(&t).cloned().unwrap_or_default()), &releases).map_err(why)?;
-        let slotted = match (&how.slot_part_hex, &c.slots) {
+        let slotted = match (&how.slot_part_hex, c.slot_keys(batch.pair)) {
             (Some(p), Some(s)) => s.read(&batch, &slots::decode_part(&unhex("a key part", p)?).ok_or("not a key part")?)?,
             _ if batch.slotted().next().is_some() => return Err("nothing opens the orders under slot encryption".into()),
             _ => vec![],
@@ -1937,3 +2022,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "slot_windows_test.rs"]
+mod slot_windows_test;

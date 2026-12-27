@@ -500,7 +500,9 @@ pub(crate) fn public_keys(setup: &Setup, roots: &[Hash], epoch_slots: usize, id:
     if roots.len() != setup.n || batch >= epoch_slots {
         return Err(DirFreeError::Parameters);
     }
-    let mut keys = vec![None; roots.len()];
+    // An absent seat cannot supply a column. An omitted *registered*
+    // seat remains None and is refused by all_of.
+    let mut keys: Vec<_> = roots.iter().map(|root| (*root == super::seal::ABSENT).then(Vec::new)).collect();
     for c in columns {
         tracker.column(setup, id, batch, c, &mut keys)?;
     }

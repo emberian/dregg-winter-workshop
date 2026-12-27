@@ -35,7 +35,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use super::super::Digest;
-use super::super::blind_seq::{Lane, SealedOrder, SlotRules};
+use super::super::blind_seq::{BlindBatch, Lane, SealedOrder, SlotRules};
+use super::super::round_layer::{Binding, RoundBook, RoundLayer};
 use super::super::economics::Prices;
 use super::super::evidence::Address;
 use super::seal::{self, bound};
@@ -45,6 +46,37 @@ use super::{
     Registration, Release, Settled, Setup, SilentColumn, SlotSpec, SuccinctError, SuccinctShape, TicketVerdict, VoidProof, build_directory_free_witness, cipher, ct_digest,
     settle, succinct,
 };
+
+/// A combined ticket and slot cover. The ticket-only format is unchanged.
+pub const SLOT_COVER: &[u8; 8] = b"SSQSLOT1";
+
+/// Only the sealed layer leaves here. A failed ballot spends its round,
+/// never the slot pair: the member still owes the eventual lock a release.
+/// Bind to the *voted* round, compute openings for the *order's* lane.
+pub fn slot_layer(book: &mut RoundBook, bind: &Binding, batch: &BlindBatch, tickets: &[u8], secrets: &[super::Secret]) -> Option<RoundLayer> {
+    use zeroize::{Zeroize, Zeroizing};
+    let setup = &book.keys.setup;
+    if (batch.lane.instance, batch.lane.epoch, batch.lane.seq) != (setup.instance, setup.epoch, bind.seq)
+        || batch.root() != bind.batch || batch.slotted().next().is_none() || secrets.is_empty() {
+        return None;
+    }
+    let id = batch_id(&batch.lane, &batch.prev);
+    // ticket length, ticket bytes and slots::encode_slot_keys.
+    let mut raw = Zeroizing::new(Vec::with_capacity(16 + tickets.len() + secrets.len() * (12 + super::RANK * super::D / 2)));
+    raw.extend(SLOT_COVER);
+    raw.extend(u32::try_from(tickets.len()).ok()?.to_le_bytes());
+    raw.extend(tickets);
+    raw.extend(u32::try_from(secrets.len()).ok()?.to_le_bytes());
+    for s in secrets {
+        let mut k = s.opening(&id);
+        raw.extend(batch.pair.to_le_bytes());
+        raw.extend((k.member as u32).to_le_bytes());
+        raw.extend((k.bytes.len() as u32).to_le_bytes());
+        raw.extend(&k.bytes);
+        k.bytes.zeroize();
+    }
+    book.layer(bind, &raw)
+}
 
 /// The identity that the orders of `lane` are sealed to, over the batch before with root `anchor`.
 pub fn batch_id(lane: &Lane, anchor: &Digest) -> Hash {
@@ -123,6 +155,26 @@ fn spec(lane: &Lane, anchor: &Digest, t: usize, mode: Mode) -> SlotSpec {
     SlotSpec { slot: lane.seq, t, mode, id: batch_id(lane, anchor) }
 }
 
+/// One independently checked seat. Build its tree off the voting thread
+/// and keep it attached to the exact registration that was admitted.
+pub struct WindowSeat {
+    setup: Arc<Setup>,
+    admitted: Admitted,
+    tree: EpochTree,
+}
+
+impl WindowSeat {
+    pub fn check(setup: Arc<Setup>, epoch: Epoch, seat: usize, posted: &Registration) -> Result<Self, Error> {
+        let admitted = setup.admit(&epoch, seat, posted)?;
+        let tree = EpochTree::new(&setup, &admitted);
+        Ok(Self { setup, admitted, tree })
+    }
+
+    pub fn root(&self) -> Hash {
+        self.tree.root()
+    }
+}
+
 /// A committee's admitted keys of an epoch, as senders and builders hold them.
 pub struct SlotBlindCommittee {
     setup: Arc<Setup>,
@@ -141,6 +193,27 @@ impl SlotBlindCommittee {
     pub fn new(setup: Arc<Setup>, epoch: Epoch, threshold: usize, mode: Mode, registrations: &[Registration]) -> Result<Self, Error> {
         let admitted = registrations.iter().enumerate().map(|(i, r)| setup.admit(&epoch, i, r)).collect::<Result<Vec<_>, _>>()?;
         Self::from_admitted(setup, threshold, mode, admitted)
+    }
+
+    /// The agreed, ordered subset. Preserve original member indices even
+    /// for holes in the middle: each challenge is for that exact seat.
+    pub fn from_window(setup: Arc<Setup>, epoch: Epoch, threshold: usize, mode: Mode, seats: Vec<WindowSeat>) -> Result<Self, Error> {
+        if threshold < 16 / mode.width() || seats.len() < threshold {
+            return Err(Error::Parameters);
+        }
+        let mut roots = vec![seal::ABSENT; setup.n];
+        let (mut admitted, mut trees) = (Vec::new(), Vec::new());
+        for s in seats {
+            let i = s.admitted.member();
+            if !Arc::ptr_eq(&setup, &s.setup) || s.admitted.epoch() != epoch || s.root() == seal::ABSENT
+                || admitted.last().is_some_and(|a: &Admitted| a.member() >= i) {
+                return Err(Error::Registration(i));
+            }
+            roots[i] = s.root();
+            trees.push(s.tree);
+            admitted.push(s.admitted);
+        }
+        Ok(Self { setup, epoch, threshold, mode, admitted, trees: OnceLock::from(trees), named: Some(roots) })
     }
 
     /// The committee of members admitted before, in the roster's order and of one epoch.
@@ -193,7 +266,7 @@ impl SlotBlindCommittee {
 
     /// The keys of the `batch`-th batch of the epoch that has orders, for `lane`.
     fn committee(&self, lane: &Lane, batch: usize) -> Result<Committee<'_>, Error> {
-        self.setup.committee_for_batch(lane.seq, batch, &self.admitted, self.threshold, self.mode)
+        self.setup.committee_for_window_batch(lane.seq, batch, &self.admitted, self.threshold, self.mode)
     }
 
     /// Seal `plaintext` as the order of `ticket` in `lane`, over the batch before with root `anchor`. `batch` is how
@@ -227,6 +300,9 @@ impl SlotBlindCommittee {
         let full: Vec<FullRelease> = releases.iter().filter_map(|r| with_error(&c, &keys, &id, r)).collect();
         let cts: Vec<&[u8]> = orders.iter().map(|o| &o.ciphertext[..]).collect();
         let block = BlockSpec { epoch: self.epoch, batch_idx: pair as usize, slot: lane.seq, block_id: id, threshold: self.threshold, mode: self.mode };
+        // The succinct circuit has a full roster. A partial window uses
+        // the already budgeted explicit key set, checked seat by seat.
+        let policy = if self.admitted.len() < self.setup.n { ProofPolicy::KeySet } else { policy };
         let (statement, proof) = succinct::open_block_with_u_keys(&self.setup, self.shape()?, &block, self.roots(), &keys, &cts, &full, policy).map_err(SlotBlindError::Part)?;
         let tape = |v: TicketVerdict| if let TicketVerdict::Opened { tape, .. } = v { Some(tape) } else { None };
         Ok(SlotPart { tapes: statement.verdicts.into_iter().map(tape).collect(), proof })
@@ -241,6 +317,9 @@ impl SlotBlindCommittee {
     /// that a tape makes again.
     pub fn read(&self, lane: &Lane, anchor: &Digest, pair: u32, orders: &[&SealedOrder], part: &SlotPart) -> Result<Vec<SlotOpening>, SlotBlindError> {
         let (c, id) = (self.committee(lane, pair as usize)?, batch_id(lane, anchor));
+        if self.admitted.len() < self.setup.n && matches!(part.proof, VoidProof::Succinct(_)) {
+            return Err(Error::Parameters.into());
+        }
         if part.tapes.len() != orders.len() {
             return Err(SlotBlindError::Part(SuccinctError::TicketCountMismatch));
         }
@@ -282,6 +361,9 @@ impl SlotBlindCommittee {
     pub fn open(&self, lane: &Lane, anchor: &Digest, batch: usize, orders: &[SlotSealedOrder], releases: &[FullRelease]) -> Result<DirectoryFreeWitness, SlotBlindError> {
         if orders.is_empty() {
             return Ok(DirectoryFreeWitness::Empty);
+        }
+        if self.admitted.len() < self.setup.n {
+            return Err(Error::Parameters.into());
         }
         let cts = listed(orders)?;
         let spec = spec(lane, anchor, self.threshold, self.mode);

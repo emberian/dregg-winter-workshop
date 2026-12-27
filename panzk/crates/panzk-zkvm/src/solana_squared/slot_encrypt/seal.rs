@@ -15,6 +15,15 @@ pub(crate) fn bound(id: &Hash, ticket: u32, payer: &Hash) -> Hash {
     read(&mut xof(&[b"solana-squared.slot-encrypt.order/v1", id, &ticket.to_le_bytes(), payer]))
 }
 
+/// A seat that did not register this window. It has no column or wrap.
+pub const ABSENT: Hash = [0; 32];
+
+/// Signed by the committee after it has agreed on the registrations and
+/// checked their proofs and roots. A wallet already pins the first digest.
+pub fn window_word(first: &Hash, instance: &Hash, epoch: u64, window: u32, next: &Sealers) -> Hash {
+    read(&mut xof(&[b"solana-squared.slot-encrypt.window/v1", first, instance, &epoch.to_le_bytes(), &window.to_le_bytes(), &next.digest()]))
+}
+
 /// Whom orders are sealed to for an epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sealers {
@@ -63,7 +72,7 @@ pub struct Place<'a> {
 pub fn seal(setup: &Setup, sealers: &Sealers, epoch_slots: usize, at: &Place<'_>, columns: &[SilentColumn], plaintext: &[u8], tape: &[u8; 32]) -> Result<Vec<u8>, Unsealable> {
     let (id, t) = (batch_id(at.lane, at.anchor), sealers.threshold as usize);
     let mode = Sealers::mode(sealers.threshold);
-    if t > sealers.roots.len() || t < 16 / mode.width() {
+    if t > sealers.roots.iter().filter(|r| **r != ABSENT).count() || t < 16 / mode.width() {
         return Err(Unsealable::Keys(Error::Parameters));
     }
     let keys = dirfree::public_keys(setup, &sealers.roots, epoch_slots, &id, at.pair as usize, columns).map_err(Unsealable::Columns)?;

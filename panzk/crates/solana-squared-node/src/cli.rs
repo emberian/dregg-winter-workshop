@@ -1501,7 +1501,13 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         return Err(uneven(&o.producers, "envelopes", "--tickets 0"));
     }
     let ticket_slab = (o.tickets != 0 && crate::tickets::takes(&roster, &stakes)).then(|| crate::tickets::keygen(&roster, &stakes, &secrets, fresh("tickets")?, o.tickets)).transpose()?;
-    let slot_keys = takes.then(|| crate::slots::keygen(&roster, &seating, &secrets, fresh("slot keys")?, &dir.join("slot-keys"))).transpose()?;
+    let slot_keys = if takes {
+        // Erasing a slot window must not require erasing the voting key.
+        let seeds = (0..n).map(|i| secret(&format!("committee-{i}.master.key.slots"))).collect::<Result<Vec<_>, _>>()?;
+        let mut config = crate::slots::keygen(&roster, &seating, &zeroize::Zeroizing::new(seeds), fresh("slot keys")?, &dir.join("slot-keys"))?;
+        config.separate_seed = true;
+        Some(config)
+    } else { None };
 
     let url = |port: u16| format!("http://127.0.0.1:{port}");
     let entry = |(i, stake): (u32, &u64)| {

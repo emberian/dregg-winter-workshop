@@ -138,7 +138,7 @@ impl<'a> Reader<'a> {
         self.take::<1>().map(|b| b[0])
     }
 
-    fn cert(&mut self) -> Option<Certificate> {
+    pub(crate) fn cert(&mut self) -> Option<Certificate> {
         let [n, k] = *self.take::<2>()?;
         if n as usize > MAX_MEMBERS || k > n {
             return None;

@@ -43,12 +43,14 @@ fn why(e: std::io::Error) -> String {
 /// Round grants are private material of the same generation as the master.
 /// Erase them first so that a surviving master always triggers recovery.
 pub(crate) fn forget_generation(seed: &Path) -> std::io::Result<()> {
-    let path = seed.with_added_extension("rounds");
-    match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.is_file() => forget(&path)?,
-        Ok(_) => return Err(std::io::Error::other("round grants must be a regular file")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    for suffix in ["rounds", "slots"] {
+        let path = seed.with_added_extension(suffix);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => forget(&path)?,
+            Ok(_) => return Err(std::io::Error::other(format!("{suffix} must be a regular file"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
     forget(seed)
 }
@@ -127,9 +129,15 @@ pub fn close(cfg: &RoleConfig, m: &NetworkManifest, next: &Handoff, l1: &L1Vault
     let (now, seed) = (m.handoff()?, cfg.member_master_seed_file.as_deref().ok_or("not a member of a committee: no member_master_seed_file")?);
     let key = load_ed25519_signing_key(cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?)?;
     let l1 = Above { roster: l1.roster.to_handoff()?, seq: l1.seq, trail: l1.trail };
-    sign(&mut Closed::open(&cfg.wal_dir)?, &now, next, &l1, &ReplayState::from_records(&records), seed, &key)
+    let mut closed = Closed::open(&cfg.wal_dir)?;
+    prepare(&mut closed, &now, next, &l1, &ReplayState::from_records(&records), seed)?;
+    if m.slot_keys.is_some() {
+        crate::slots::windows::Secrets::open(&cfg.wal_dir, 0)?.close()?;
+    }
+    Ok(key.sign(&next.to_bytes()).to_bytes())
 }
 
+#[cfg(test)]
 pub(crate) fn sign(closed: &mut Closed, now: &Handoff, next: &Handoff, l1: &Above, said: &ReplayState, seed: &Path, key: &SigningKey) -> Result<[u8; 64], String> {
     prepare(closed, now, next, l1, said, seed)?;
     Ok(key.sign(&next.to_bytes()).to_bytes())

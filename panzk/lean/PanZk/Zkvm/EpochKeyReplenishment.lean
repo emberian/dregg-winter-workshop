@@ -566,6 +566,31 @@ theorem quorum_slab_activation_survives_f_absent_seats {n f : Nat} {b : Book} {e
   have enough : n - f ≤ cnt n (registered b epoch slab) := by omega
   exact ⟨by simp [isMade, enough], up⟩
 
+/-- The node's absolute pair counter and window-local column, within one
+roster epoch. An empty batch spends no pair, so the rate is at most one.
+Counting from the 192nd pair leaves room for 63 batches of lag under
+`Keeps`. The timing and participation premises are explicit: registering a
+quorum alone does not say that every available seat registered. -/
+theorem rolling_slot_window_ready {sh : Shares} {k : Stock} {lag n f : Nat} {b : Book}
+    (keeps : Keeps sh 256 1 lag k) (timely : lag ≤ 63)
+    (quarter : 4 * lag ≤ sh.first ∧ 4 * lag ≤ sh.each) (s : Nat)
+    (away : Nat → Bool) (few : cnt n away ≤ f)
+    (there : ∀ i, i < n → away i = false →
+      registered b (sh.epochOf s) (k.out (sh.epochOf s) s / 256) i = true) :
+    let e := sh.epochOf s
+    let p := k.out e s
+    p / 256 < k.whole e s ∧ p % 256 < 256 ∧ 256 * (p / 256) + p % 256 = p ∧
+      isMade n f b e (p / 256) true = true ∧
+      n - f ≤ cnt n (fun i => registered b e (p / 256) i && !away i) := by
+  have h := zero_gap_ticket_replenishment keeps (by decide) (by omega) quarter s
+  exact ⟨(Nat.div_lt_iff_lt_mul (by decide : 0 < 256)).2 h, Nat.mod_lt _ (by decide), Nat.div_add_mod _ _,
+    quorum_slab_activation_survives_f_absent_seats away few there⟩
+
+/-- A persisted prefix floor rules out all offsets of every retired window,
+including the last one. Equal offsets alone never authorize a release. -/
+theorem retired_slot_window {floor pair id offset : Nat} (spent : 256 * (id + 1) ≤ floor)
+    (live : floor ≤ pair) (inside : offset < 256) : pair ≠ id * 256 + offset := by omega
+
 /-- **What is opened under a slab of a quorum is in a later quorum's logs.** `n` seats of which `f` are corrupt at the
 most, `3 f + 1 ≤ n`. An envelope under the slab is opened with the keys of `n - f` seats, each of which has a
 registration in the slab and writes the ticket into its log before it gives its key (`gave`). Then `f + 1` honest
@@ -688,7 +713,8 @@ locked: seat 1 answers the seats 2 and 3, and the votes of seat 0 and of seat 1 
   toyShares_start toy_keeps toy_has_a_ticket erased_keys_stay_unknown old_epoch_puncture_erasure
   tooth_a_kept_secret_opens_an_old_envelope of_takes a_registration_needs_its_seats_key registered_by_its_seat
   one_root_a_seat a_whole_slab_is_its_members unauthorized_staker_registration_rejected cnt_all a_whole_slab_is_made
-  a_quorum_is_at_hand quorum_slab_activation_survives_f_absent_seats quorum_slab_preserves_s2_honest_log_intersection
+  a_quorum_is_at_hand quorum_slab_activation_survives_f_absent_seats rolling_slot_window_ready retired_slot_window
+  quorum_slab_preserves_s2_honest_log_intersection
   tooth_two_who_open_leave_a_quorum_that_knows_nothing tooth_another_quorum_does_not_open_a_quorum_slab cnt_none
   only_a_silent_seat_is_dropped a_seat_that_answers_is_not_dropped an_envelope_of_the_current_seats_opens
   tooth_a_makers_bare_word_thins_a_slab_to_the_corrupt

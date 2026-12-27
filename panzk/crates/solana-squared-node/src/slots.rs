@@ -15,6 +15,9 @@
 //! The seats' registrations are 5.4 MB each and in files beside the manifest, `slot-keys/member-<i>.reg`. The manifest has the hash of each, and
 //! a node checks the hash and the proof in it before it uses one.
 
+pub(crate) mod windows;
+use windows::{window, offset};
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -53,6 +56,10 @@ pub struct SlotMember {
 /// The committee's keys of slot encryption for its epoch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotKeysConfig {
+    /// New clusters can erase the genesis window without losing the
+    /// voting key. Older deployments used the voting seed for both.
+    #[serde(default)]
+    pub separate_seed: bool,
     pub seed_hex: String,
     pub seating: Seating,
     pub members: Vec<SlotMember>,
@@ -141,10 +148,15 @@ impl SlotKeysConfig {
 }
 
 pub fn epoch(r: &Handoff) -> Epoch {
-    Epoch { number: r.epoch, first_slot: 0, slots: EPOCH_SLOTS }
+    window_epoch(r, 0)
 }
 
-/// The seed of a seat's keys of slot encryption, from the one secret of its holder's votes and tickets.
+pub fn window_epoch(r: &Handoff, id: u32) -> Epoch {
+    Epoch { number: r.epoch, first_slot: u64::from(id) * EPOCH_SLOTS as u64, slots: EPOCH_SLOTS }
+}
+
+/// Each seat derives a distinct seed. Setup also binds every sample to
+/// epoch.first_slot + offset, and the proof to the complete window.
 fn member_seed(r: &Handoff, seat: u32, secret: &[u8; 32]) -> Hash {
     let mut h = blake3::Hasher::new_derive_key("solana-squared-node slot encryption keys v1");
     h.update(secret).update(&r.instance).update(&r.epoch.to_le_bytes()).update(&seat.to_le_bytes());
@@ -198,7 +210,7 @@ pub fn keygen(roster: &Handoff, seating: &Seating, secrets: &[[u8; 32]], seed: H
     }
     let com = admit(&setup, roster, seating, &made, None)?;
     let members = hashes.into_iter().zip(com.roots()).map(|(blake3_hex, r)| SlotMember { blake3_hex, root_hex: hex::encode(r) }).collect();
-    Ok(SlotKeysConfig { seed_hex: hex::encode(seed), seating: seating.clone(), members })
+    Ok(SlotKeysConfig { separate_seed: false, seed_hex: hex::encode(seed), seating: seating.clone(), members })
 }
 
 /// Check the seats' registrations, each on a thread of its own. `roots`: the seats' roots as the manifest has them beside the hashes of these
@@ -243,12 +255,13 @@ pub fn load(m: &NetworkManifest, dir: &Path) -> Result<Option<Arc<SlotKeys>>, St
         all.push(from_file(&b).ok_or_else(|| format!("{} does not read", path.display()))?);
     }
     let setup = Arc::new(Setup::new(decode_hex_exact("slot_keys.seed_hex", &c.seed_hex)?, all.len()).map_err(|e| format!("slot encryption: {e:?}"))?);
-    let of = Arc::new(SlotKeys { com: admit(&setup, &roster, &c.seating, &all, Some(roots))?, setup, roster, seating: c.seating.clone(), sealers: c.sealers()? });
+    let of = Arc::new(SlotKeys { id: 0, com: admit(&setup, &roster, &c.seating, &all, Some(roots))?, setup, roster, seating: c.seating.clone(), sealers: c.sealers()? });
     loaded.insert(id, of.clone());
     Ok(Some(of))
 }
 
 pub struct SlotKeys {
+    pub id: u32,
     pub com: SlotBlindCommittee,
     setup: Arc<Setup>,
     roster: Handoff,
@@ -281,7 +294,10 @@ impl SlotKeys {
     pub fn secrets(&self, member: u32, secret: &[u8; 32]) -> Result<Vec<Vec<Secret>>, String> {
         let mut by_pair: Vec<Vec<Secret>> = vec![];
         for seat in self.seating.of(member) {
-            let all = self.setup.secrets(&epoch(&self.roster), seat as usize, member_seed(&self.roster, seat, secret)).map_err(|e| format!("slot encryption: {e:?}"))?;
+            if self.sealers.roots[seat as usize] == panzk_zkvm::solana_squared::slot_encrypt::seal::ABSENT {
+                continue;
+            }
+            let all = self.setup.secrets(&window_epoch(&self.roster, self.id), seat as usize, member_seed(&self.roster, seat, secret)).map_err(|e| format!("slot encryption: {e:?}"))?;
             by_pair.resize_with(all.len(), Vec::new);
             all.into_iter().zip(&mut by_pair).for_each(|(s, of)| of.push(s));
         }
@@ -289,23 +305,29 @@ impl SlotKeys {
     }
 
     pub fn release_ok(&self, b: &BlindBatch, k: &SlotKey) -> bool {
-        k.0 == b.pair && self.com.release_ok(&b.lane, &b.prev, b.pair, &k.1)
+        self.id == window(b.pair) && k.0 == b.pair && self.com.release_ok(&b.lane, &b.prev, offset(b.pair), &k.1)
     }
 
     /// The part of a locked batch, once enough seats' keys are there: the tapes of its orders that open, and for the others the keys or a proof of
     /// them, whichever is shorter.
     pub fn part(&self, b: &BlindBatch, keys: &[Release]) -> Result<Option<SlotPart>, String> {
+        if self.id != window(b.pair) {
+            return Err("keys of another slot window".into());
+        }
         let orders: Vec<&SealedOrder> = b.slotted().collect();
         if orders.is_empty() || keys.len() < self.com.threshold() {
             return Ok(None);
         }
-        self.com.key_part(&b.lane, &b.prev, b.pair, &orders, keys, ProofPolicy::Smallest).map(Some).map_err(|e| format!("{e:?}"))
+        self.com.key_part(&b.lane, &b.prev, offset(b.pair), &orders, keys, ProofPolicy::Smallest).map(Some).map_err(|e| format!("{e:?}"))
     }
 
     /// What the orders under slot encryption of a locked batch hold, by its part. An order is void here only where no tape makes its ciphertext.
     pub fn read(&self, b: &BlindBatch, part: &SlotPart) -> Result<Vec<Unsealed>, String> {
+        if self.id != window(b.pair) {
+            return Err("keys of another slot window".into());
+        }
         let orders: Vec<&SealedOrder> = b.slotted().collect();
-        let read = self.com.read(&b.lane, &b.prev, b.pair, &orders, part).map_err(|e| format!("not the orders' key part: {e:?}"))?;
+        let read = self.com.read(&b.lane, &b.prev, offset(b.pair), &orders, part).map_err(|e| format!("not the orders' key part: {e:?}"))?;
         let one = |(o, r): (&&SealedOrder, SlotOpening)| Unsealed {
             order: (*o).clone(),
             void: r == SlotOpening::Void,
@@ -316,11 +338,14 @@ impl SlotKeys {
 
     /// The members' keys for one batch, for a [`SlotSender`].
     pub fn columns(&self, lane: &Lane, prev: &Digest, pair: u32) -> Result<Value, String> {
-        let c = self.com.columns(lane, prev, pair).map_err(|e| format!("{e:?}"))?;
+        if self.id != window(pair) || (lane.instance, lane.epoch) != (self.roster.instance, self.roster.epoch) {
+            return Err("keys of another slot window".into());
+        }
+        let c = self.com.columns(lane, prev, offset(pair)).map_err(|e| format!("{e:?}"))?;
         let one = |c: &SilentColumn| json!({ "member": c.member, "key_hex": hex::encode(&c.u_bytes), "path_hex": hex::encode(c.path.as_flattened()) });
         let of = &self.sealers;
         Ok(json!({
-            "lane_hex": hex::encode(lane.bytes()), "anchor_hex": hex::encode(prev), "pair": pair, "columns": c.iter().map(one).collect::<Vec<_>>(),
+            "lane_hex": hex::encode(lane.bytes()), "anchor_hex": hex::encode(prev), "pair": pair, "window": self.id, "columns": c.iter().map(one).collect::<Vec<_>>(),
             // A wallet compares them with the digest it pinned.
             "sealers": { "seed": hex::encode(of.seed), "roots": of.roots.iter().map(hex::encode).collect::<Vec<_>>(), "threshold": of.threshold },
         }))
@@ -551,14 +576,32 @@ impl SlotSender {
         let pair = columns["pair"].as_u64().and_then(|p| u32::try_from(p).ok()).ok_or("a pair")?;
         let one = |c: &Value| {
             let path = crate::book::unhex("a path", &text(c, "path_hex")?)?;
+            if path.len() % 32 != 0 { return Err("a partial slot path".to_string()); }
             let member = c["member"].as_u64().ok_or("a member")? as usize;
             Ok(SilentColumn { member, u_bytes: crate::book::unhex("a key", &text(c, "key_hex")?)?, path: path.as_chunks::<32>().0.to_vec() })
         };
         let list = columns["columns"].as_array().ok_or("columns")?.iter().map(one).collect::<Result<Vec<_>, String>>()?;
         let ticket = slot_ticket(&lane, &anchor, payer);
         let tape = crate::cli::fresh_secret()?;
-        let at = Place { lane: &lane.bytes(), seq: lane.seq, anchor: &anchor, pair, ticket, payer };
-        let ct = seal(&self.setup, &self.sealers, EPOCH_SLOTS, &at, &list, plaintext, &tape);
+        let at = Place { lane: &lane.bytes(), seq: lane.seq, anchor: &anchor, pair: offset(pair), ticket, payer };
+        let later;
+        let sealers = if window(pair) == 0 {
+            &self.sealers
+        } else {
+            let of = &columns["sealers"];
+            let roots = of["roots"].as_array().ok_or("missing slot roots")?.iter()
+                .map(|r| decode_hex_exact("slot root", r.as_str().ok_or("a slot root")?)).collect::<Result<Vec<_>, String>>()?;
+            later = Sealers { seed: self.sealers.seed, roots, threshold: self.sealers.threshold };
+            let bytes = crate::book::unhex("slot window certificate", &text(of, "certificate")?)?;
+            let mut r = BinReader::new(&bytes);
+            let cert = crate::core::unpacked(&mut r).filter(|_| r.is_empty()).ok_or("invalid slot window certificate")?;
+            let word = windows::word(&self.roster, &self.sealers, window(pair), &later);
+            if later.roots.len() != self.sealers.roots.len() || !panzk_zkvm::solana_squared::operator::certified(&self.roster, &word, &cert) {
+                return Err("uncertified slot window".into());
+            }
+            &later
+        };
+        let ct = seal(&self.setup, sealers, EPOCH_SLOTS, &at, &list, plaintext, &tape);
         Ok((lane, ticket, ct.map_err(|e| format!("the members' keys: {e:?}"))?))
     }
 

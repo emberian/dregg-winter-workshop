@@ -19,6 +19,8 @@ use panzk_zkvm::solana_squared::{
     round_layer::{Binding, RoundBook, RoundKeys, RoundLayer, RoundSeeds, RoundSetup, open_round_layers},
 };
 use pqtr_sched::TicketRelease;
+use crate::slots::{SlotKeys, decode_slot_keys};
+use panzk_zkvm::solana_squared::slot_encrypt::{Release, Secret, blind::{SLOT_COVER, slot_layer}};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{NetworkManifest, load_secret_32, write_private};
@@ -128,13 +130,21 @@ pub(super) fn spend(book: &mut RoundBook, said: &ReplayState) {
     voted.chain(said.round_releases.keys().copied()).for_each(|(seq, round)| book.erase_round(seq, round));
 }
 
-pub(super) fn seal(book: &mut RoundBook, b: &Ballot, payload: &[u8]) -> Option<Vec<u8>> {
+#[cfg(test)]
+fn seal(book: &mut RoundBook, b: &Ballot, payload: &[u8]) -> Option<Vec<u8>> {
+    seal_cover(book, b, payload, None)
+}
+
+pub(super) fn seal_cover(book: &mut RoundBook, b: &Ballot, payload: &[u8], slots: Option<(&BlindBatch, &[Secret])>) -> Option<Vec<u8>> {
     let r = &book.keys.setup;
     if b.phase != Phase::Precommit || (b.lane.instance, b.lane.epoch) != (r.instance, r.epoch) {
         return None;
     }
     let bind = Binding { seq: b.lane.seq, round: b.lane.round, batch: b.batch, seat: book.seeds.seat };
-    let wire = book.layer(&bind, payload)?.to_bytes();
+    let wire = match slots {
+        Some((batch, secrets)) if !secrets.is_empty() => slot_layer(book, &bind, batch, payload, secrets),
+        _ => book.layer(&bind, payload),
+    }?.to_bytes();
     (wire.len() <= MOST).then_some(wire)
 }
 
@@ -172,13 +182,33 @@ impl Layers {
         seats.map(|m| (m, opened.remove(&m).and_then(|o| Some(o.ok()?.payload)))).collect()
     }
 
-    /// The signers' keys of the tickets of `batch`, which `lock` locks: of each signer whose keys are its own and of exactly those tickets. The other signers have still to answer the lock.
-    pub(super) fn releases(&self, keys: &RoundKeys, com: &Committee, batch: &BlindBatch, lock: &Certificate) -> Vec<TicketRelease> {
+    /// Check each opening against the locked batch and the signer's
+    /// actual seats. A missing or malformed cover leaves the normal
+    /// answer to the lock available, also for a mixed batch.
+    pub(super) fn releases(&self, keys: &RoundKeys, com: &Committee, slots: Option<&SlotKeys>, batch: &BlindBatch, lock: &Certificate)
+        -> (Vec<TicketRelease>, Vec<Release>) {
+        let mut tickets = vec![];
+        let mut given = vec![];
         if lock.ballot.batch != batch.root() || lock.ballot.lane.seq != batch.lane.seq {
-            return vec![];
+            return (tickets, given);
         }
-        let read = |(seat, payload): (u32, Option<Vec<u8>>)| crate::wire::decode_ticket_release(&payload?).filter(|r| r.member == seat && com.release_ok(batch, r));
-        self.open(keys, lock).into_iter().filter_map(read).collect()
+        for (member, payload) in self.open(keys, lock) {
+            let Some(bytes) = payload else { continue };
+            let ticket = if let Some(b) = bytes.strip_prefix(SLOT_COVER) {
+                let mut r = crate::wire::BinReader::new(b);
+                let Some(ticket) = r.slice(MOST) else { continue };
+                if let (Some(s), Some(all)) = (slots, decode_slot_keys(r.0)) {
+                    given.extend(all.into_iter().filter(|k| s.seating.holder(k.1.member as u32) == Some(member)
+                        && s.release_ok(batch, k)).map(|k| k.1));
+                }
+                ticket
+            } else { &bytes[..] };
+            if !ticket.is_empty() && let Some(t) = crate::wire::decode_ticket_release(ticket)
+                && t.member == member && com.release_ok(batch, &t) {
+                tickets.push(t);
+            }
+        }
+        (tickets, given)
     }
 }
 

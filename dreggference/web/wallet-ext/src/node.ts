@@ -167,8 +167,8 @@ export type FeeQuote = {
   desk: { answer: "Promised" | "Sequenced"; risk: string; headroom: string };
 };
 /** All sealed baskets use the same public byte and trace budgets. */
-export type SlotKeys = { hall_bytes: number | null; lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
-  sealers: { seed: string; roots: string[]; threshold: number }; prices: { byte: number; bit: number; margin: number } };
+export type SlotKeys = { window?: number; hall_bytes: number | null; lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
+  sealers: { seed: string; roots: string[]; threshold: number; certificate?: string }; prices: { byte: number; bit: number; margin: number } };
 /** Newer nodes include these views in /markets. The decimal strings can exceed 53 bits. */
 export type VenueSummary = VenueStatus & {
   address: string; base: string; lotSize: string; quote: string; reward: string; lockedReward: string;

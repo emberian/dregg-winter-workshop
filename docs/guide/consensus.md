@@ -76,7 +76,7 @@ solana-squared unstake --manifest https://<host>/node --staker-key <your key>
 
 `keygen --slot-orders` has the members register keys of slot encryption. A network of many producers always has them. In a network of one sequencer they end with the first epoch: the committee hands over to itself with new keys for its votes and none for sealed orders, and from then on such an order is refused. The construction is Construction S: one short ciphertext to the whole committee, under lattice keys.
 
-1. The sender reads `slot_orders` in `/status` (the round and the root of the batch before) and the members' keys at `GET /slot-keys`, and checks each key against the root in the manifest.
+1. The sender reads `slot_orders` in `/status` (the round and the root of the batch before) and the members' keys at `GET /slot-keys`, and checks each column against its root. The manifest pins the first roots. A quorum of that roster signs each later set.
 2. It seals the order: about 2.3 kB beside its content for four members, 3.5 kB at 128 seats. A payer has one order a round.
 3. A quorum locks the batch by two votes.
 4. Each member releases its key for that batch and no other. The batch opens.
@@ -92,7 +92,11 @@ What is proved for every number of seats: an order that somebody encrypted hones
 
 `--seats` is among how many equal seats the keys are shared by stake. More seats follow the stake more closely, and each has 5.4 MB of keys that every node reads. When the stakes have moved too far from the seats, the network stops taking such orders until its members register new keys, and that step is not built.
 
-**The keys run out.** The members register 256 keys for each seat when the network is made, and every batch with a sealed order in it uses one of each seat's. After 256 such batches no sealed order is taken any more: at one in every block of a network that makes a block in 40 seconds that is less than three hours, and one person who sends an order for each batch is enough. With one sequencer they end with the first epoch if that comes sooner. `slot_orders` in `/status` has `pair`, the next key, and `pairs`, how many there are. Everything but sealed orders goes on. New keys while a network runs are not built.
+**Rolling slot keys.** A batch with one or more slot orders consumes one pair. The global pair number never resets within the roster. At 128 pairs the members begin making the next 256 and gossip signed registrations. A batch fixes the set of verified files, in seat order. It can include a full set immediately or, after 192 pairs, a set with at least the original opening threshold. An absent seat has no wrap. The remaining seats must still provide the same number of releases. A late registration cannot change a window already selected.
+
+At pair 256, 512 and each boundary thereafter, senders use the next certified roots. If registrations or signatures lag, the node stops offering slot orders until it catches up. Other batches can still proceed. This works within the original roster epoch. A hand-over to a new roster still ends slot orders.
+
+On a single sequencer with round keys, precommits can carry both slot openings and reserved-ticket openings. Only the precommits of the locked round count together. Members still answer the lock for any missing layers and erase the spent pairs. A network of producers uses the lock replies.
 
 ## Private orders and envelopes
 
