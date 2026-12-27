@@ -11,6 +11,7 @@
 //! Public inputs are the mapped slices, the call tape and the limits in
 //! SbpfCfgShape. For hiding, choose one cover before seeing private runs.
 
+pub mod execwit;
 mod plan;
 mod proof;
 mod span;
