@@ -101,7 +101,11 @@ struct Front {
 /// What a node answers `req` with this body.
 async fn answered(req: reqwest::RequestBuilder, body: Bytes) -> (StatusCode, Bytes) {
     let failed = |why: &str| (StatusCode::BAD_GATEWAY, Bytes::from(serde_json::json!({ "error": why }).to_string()));
-    let Ok(mut r) = req.header(header::CONTENT_TYPE, "application/json").body(body).send().await else { return failed("the node does not answer") };
+    let mut r = match req.header(header::CONTENT_TYPE, "application/json").body(body).send().await {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => return failed(NOBODY),
+        Err(_) => return failed("the node does not answer"),
+    };
     let (status, mut out) = (r.status(), Vec::new());
     loop {
         match r.chunk().await {
@@ -365,6 +369,9 @@ impl Front {
                     return r;
                 }
                 let (status, b) = self.ask(Method::POST, path, body, if matches!(what, What::Look | What::Solana) { LOOK } else { ACT }).await;
+                if what == What::Faucet && nobody_paid(&b) {
+                    self.known().unpaid(who);
+                }
                 passed(status, b)
             }
             _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),

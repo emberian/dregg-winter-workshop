@@ -34,7 +34,9 @@ const MISSED: u32 = 2;
 /// Producers have a batch one after the other: one that is so many behind the others still goes on with them, and takes an action.
 const ABREAST: u64 = 2;
 /// What is said when no node had the request: it came to nothing, and may be sent again as it is.
-pub(crate) const NOBODY: &str = "no node behind this one answers";
+pub const NOBODY: &str = "no node behind this one answers";
+/// What a node without the faucet's key says to who asks it for a payment (`Draft::item` in `book.rs`).
+pub(crate) const NO_FAUCET: &str = "this node has no faucet";
 
 #[derive(Clone, Copy, Default)]
 struct Seen {

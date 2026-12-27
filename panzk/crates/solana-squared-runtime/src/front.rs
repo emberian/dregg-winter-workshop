@@ -62,7 +62,8 @@ use tokio::sync::{broadcast, watch};
 use crate::net::{Reply, refuse};
 #[cfg(test)]
 use crate::net::{reply, websocket};
-pub use crate::upstream::{Nodes, once};
+pub use crate::upstream::{NOBODY, Nodes, once};
+use crate::upstream::{NO_FAUCET, error_of};
 use crate::prove;
 #[cfg(test)]
 use crate::peers;
@@ -640,6 +641,11 @@ const SPAN: fn(What) -> Duration = |w| match w {
     What::Faucet | What::SolanaDay => Duration::from_secs(86_400),
 };
 
+/// Whether the faucet's answer `b` says that nobody heard who asked, or that there is no faucet: then nothing was paid.
+pub fn nobody_paid(b: &[u8]) -> bool {
+    error_of(b).is_some_and(|e| e.starts_with(NOBODY) || e == NO_FAUCET)
+}
+
 #[derive(Default)]
 pub struct Known {
     /// By the address, or with `true` by the network that it is in ([`network_of`]).
@@ -711,6 +717,15 @@ impl Known {
             self.each.get_mut(key).expect("looked at above").left -= 1.0;
         }
         Ok(())
+    }
+
+    /// Nobody was there who could pay `who`: that was none of the day's payments. An answer that was lost is one, for it may have been paid. The minute's share of everybody stays taken.
+    pub fn unpaid(&mut self, who: IpAddr) {
+        for key in [Some((who, false, What::Faucet)), network_of(who).map(|n| (n, true, What::Faucet))].into_iter().flatten() {
+            if let Some(b) = self.each.get_mut(&key) {
+                b.left += 1.0;
+            }
+        }
     }
 }
 
@@ -1154,6 +1169,63 @@ mod tests {
         }
         k.admit(&l, IpAddr::from([8, 8, 8, 8]), What::Act, now).unwrap();
         assert!(k.admit(&l, spent, What::Faucet, now).is_err(), "a crowd of looks gives nobody a new day at the faucet");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_what_the_faucet_may_have_paid_counts_against_a_day() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let ours = IpAddr::from([127, 0, 0, 1]);
+        let says = Arc::new(Mutex::new((StatusCode::BAD_REQUEST, String::new())));
+        let faucet = TcpListener::bind((ours, 0)).await.unwrap();
+        let paying = format!("http://{}", faucet.local_addr().unwrap());
+        let now = says.clone();
+        tokio::spawn(listen(faucet, 16, move |_, _| {
+            let (status, b) = now.lock().unwrap().clone();
+            async move { passed(status, b.into()) }
+        }));
+        let front = async |faucet: &str| {
+            let a = Also { at: String::new(), web_root: None, node: "http://127.0.0.1:9".into(), others: vec![], faucet: Some(faucet.into()), solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+            let (running, stop) = watch::channel(false);
+            let front = Arc::new(Front::new(&a, &[ours], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
+            let site = Arc::new(Site { apps: vec![], networks: vec![(String::new(), front)], origin: None });
+            let listener = TcpListener::bind((ours, 0)).await.unwrap();
+            let at = listener.local_addr().unwrap();
+            tokio::spawn(listen_to_each(listener, 64, |_| usize::MAX, move |from, req| site.clone().serve(from, req)));
+            (at, running)
+        };
+        let ask = async |at: SocketAddr, who: &str| {
+            let (mut c, body) = (TcpStream::connect(at).await.unwrap(), r#"{"address":"00"}"#);
+            c.write_all(format!("POST /node/faucet HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {who}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut b = [0; 12];
+            tokio::time::timeout(Duration::from_secs(20), c.read_exact(&mut b)).await.expect("an answer").unwrap();
+            String::from_utf8_lossy(&b[9..]).to_string()
+        };
+        let say = |status: StatusCode, what: &str, why: &str| *says.lock().unwrap() = (status, serde_json::json!({ what: why }).to_string());
+
+        // The faucet is not there, or its node is not, or has no key for it: nobody is a payment poorer.
+        let (nowhere, _a) = front("http://127.0.0.1:9").await;
+        let (at, _b) = front(&paying).await;
+        for _ in 0..5 {
+            assert_eq!(ask(nowhere, "1.1.1.1").await, "502");
+            say(StatusCode::BAD_REQUEST, "error", &format!("{NOBODY}: connection refused"));
+            assert_eq!(ask(at, "1.1.1.1").await, "400");
+            say(StatusCode::BAD_REQUEST, "error", NO_FAUCET);
+            assert_eq!(ask(at, "1.1.1.1").await, "400");
+        }
+        // Paid, and three of a day.
+        say(StatusCode::OK, "ok", "paid");
+        for _ in 0..Limits::default().faucet {
+            assert_eq!(ask(at, "1.1.1.1").await, "200");
+        }
+        assert_eq!(ask(at, "1.1.1.1").await, "429");
+        // What was refused counts, and what may have been paid.
+        for (who, why) in [("2.2.2.2", "not an address"), ("3.3.3.3", "the node: timed out reading response")] {
+            say(StatusCode::BAD_REQUEST, "error", why);
+            for _ in 0..Limits::default().faucet {
+                assert_eq!(ask(at, who).await, "400");
+            }
+            assert_eq!(ask(at, who).await, "429");
+        }
     }
 
     /// Whoever sends slowly, or says that much will come, has its own share of the room and no more; and what it had is there again when it ends.

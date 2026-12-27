@@ -549,6 +549,8 @@ fn notes(node: &str, address: &str) -> Result<Value, String> {
     let r = ureq::post(&format!("{node}/faucet")).timeout(crate::net::ANSWER_TIMEOUT).send_json(json!({ "address": address }));
     let mut v = match r {
         Ok(a) | Err(ureq::Error::Status(_, a)) => a.into_json::<Value>().map_err(|e| format!("the node: {e}"))?,
+        // Nobody heard it, so nothing was paid: the front counts it against nobody's day.
+        Err(ureq::Error::Transport(t)) if matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => return Err(format!("{}: {t}", crate::upstream::NOBODY)),
         Err(e) => return Err(format!("the node: {e}")),
     };
     v.get_mut("ok").map(Value::take).ok_or_else(|| v["error"].as_str().unwrap_or("the node gives no reason").into())
