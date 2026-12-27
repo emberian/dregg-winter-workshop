@@ -306,7 +306,7 @@ theorem eqnProg_eval (w : Nat → BitVec 64) (xA yA xR yR : F) :
     simp [hl, hl2, ladderPart_length, ladderEnd]
   have hins : ∀ i ∈ [0, 1, 2, 3, 11546, 11547, 11549, 5], i < ([xA, yA, xR, yR] ++ t ++ t2).length := by
     intro i hi; rw [hV2]; simp [ladderEnd] at hi ⊢; omega
-  have hrel := evalProg_relocate w hins checkProg [] (by simpa using checkProg_wf)
+  have hrel := evalProg_relocate w hins checkProg []
   rw [List.append_nil, hV2] at hrel
   have hvs : vs = [xA, yA, xR, yR] ++ t ++ t2 ++
       (evalProg w ([0, 1, 2, 3, 11546, 11547, 11549, 5].map

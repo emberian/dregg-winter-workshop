@@ -178,6 +178,7 @@ abbrev ClaimsHoldRs (u : List R) : Prop :=
 variable (h2 : Char2 R)
 include h2
 
+omit h2 in
 theorem wclaimRs_eq (u : List R) : wclaimRs I P u = wclaim I P u := by
   unfold wclaimRs wclaim
   have hstep : (fun acc p => (List.range (wd I.cs (wcol I.cs p).2)).foldl
@@ -194,7 +195,7 @@ theorem run1Rs_eq (hnd : NodesDistinct node (max (I.cs.length + 3) 4)) (u : List
   unfold run1Rs run1 claim1Rs claim1
   rw [scRunRust_eq_scRunNodes node _ (mainDegW I.cs)
     (fun m => nodesDistinct_mono node (by unfold mainDegW; split <;> omega) hnd),
-    one_mul, sub_char2 h2, wclaimRs_eq I P h2]
+    one_mul, sub_char2 h2, wclaimRs_eq I P]
 
 theorem linearRs_eq (u : List R) : linearRs I P u = linear I P u := by
   unfold linearRs linear
@@ -219,6 +220,7 @@ theorem fin2Rs_eq (u : List R) : fin2Rs I P u = fin2 I P u := by
   unfold fin2Rs fin2 orthRs
   rw [ltPointsRs_eq h2, eqPointsRs_eq h2, productRs_eq, foldl_add_range, zero_add]
 
+omit h2 in
 theorem run3Rs_eq (hnd : NodesDistinct node (max (I.cs.length + 3) 4)) (u : List R) :
     run3Rs I P node u = run3 I P node u := by
   unfold run3Rs run3
@@ -231,7 +233,7 @@ theorem fin3Rs_eq (u : List R) : fin3Rs I P u = fin3 I P u := by
 theorem acceptsRs_iff (hnd : NodesDistinct node (max (I.cs.length + 3) 4)) (u : List R) :
     AcceptsRs I P node u ↔ Accepts I P node u := by
   rw [AcceptsRs, Accepts, Chk2, Chk3, Chk5, run1Rs_eq I P node h2 hnd, fin1Rs_eq I P h2,
-    run2Rs_eq I P node h2 hnd, fin2Rs_eq I P h2, run3Rs_eq I P node h2 hnd, fin3Rs_eq I P h2]
+    run2Rs_eq I P node h2 hnd, fin2Rs_eq I P h2, run3Rs_eq I P node hnd, fin3Rs_eq I P h2]
 
 theorem digClaimRs_iff (cs : List Nat) (a : Nat → Nat) (A : Nat → Nat → R) (i : Nat) (x y : List R)
     (v : R) : digClaimRs cs a A i x y v ↔ digClaim cs a A i x y v := by

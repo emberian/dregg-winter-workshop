@@ -132,7 +132,7 @@ theorem seg_app_left (p w : List R) (c k : Nat) : seg (p ++ w) (p.length + c) k 
   unfold seg
   rw [List.drop_append, List.drop_eq_nil_of_le (by omega), List.nil_append, Nat.add_sub_cancel_left]
 
-theorem tuples_split (u : List R) (a b : Nat) (S : List R) (hu : u ∈ tuples S (a + b)) :
+theorem tuples_split {α : Type} (u : List α) (a : Nat) :
     u = u.take a ++ u.drop a := (List.take_append_drop a u).symm
 
 theorem degSum_readDeg : degSum I.readDeg 0 (I.κ + I.τ) = I.κ * 2 + I.τ * 3 := by
@@ -158,7 +158,8 @@ theorem evalMle_read (u : List R) (hx : (xa I u).length = I.κ) (hr : (rp I u).l
 
 theorem take_seg_self (p : List R) (a b : Nat) (hp : p.length = a + b) : p.take a ++ seg p a b = p := by
   unfold seg
-  rw [List.take_of_length_le (l := p.drop a) (by rw [List.length_drop]; omega), List.take_append_drop]
+  rw [List.take_of_length_le (l := p.drop a) (by rw [List.length_drop]; omega)]
+  exact (tuples_split p a).symm
 
 /-- **The first state, a bad read.** -/
 theorem stage1_read (S : List R) (hS : S.Nodup) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 4)
@@ -294,8 +295,7 @@ theorem stage1_mirror (h2 : Char2 R) (S : List R) (hS : S.Nodup) (hb : I.Bits) (
     obtain ⟨_, _, _, _, _, hm, _⟩ := of_decide_eq_true hG
     apply decide_eq_true
     have hxl : (xa I u).length = I.κ := seg_len _ _ _ (by rw [hul]; soffs)
-    have hyl : (yc I u).length = I.τ := seg_len _ _ _ (by rw [hul]; soffs)
-    have hz := SInst.mirL_defect I (xa I u) (yc I u) hxl hyl p0 (by rw [hwc]; exact hi)
+    have hz := SInst.mirL_defect I (xa I u) (yc I u) hxl p0 (by rw [hwc]; exact hi)
     rw [hm p0 hp0, add_self_char2 h2, hwc] at hz
     have hxi : I.xi (xa I u) i = seg u (I.o1 + I.off i) (I.wd i) := seg_seg u _ _ _ _ hle
     rw [hxi] at hz

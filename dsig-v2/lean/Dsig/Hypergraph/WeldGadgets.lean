@@ -568,7 +568,7 @@ theorem muxW_good (nz t e : Nat) : Good (muxW nz t e) := by
   exact ⟨e1.trans (e2.trans e3), i3⟩
 
 /-- The merge is the taken arm. -/
-theorem muxW_sound (nz t e : Nat) (st : LSt) (hi : Inv st) (v : Assign) (hs : Sat (muxW nz t e st).2 v)
+theorem muxW_sound (nz t e : Nat) (st : LSt) (v : Assign) (hs : Sat (muxW nz t e st).2 v)
     (hnz : iv (v nz) = 0 ∨ iv (v nz) = 1) :
     v (muxW nz t e st).1 = (if iv (v nz) = 1 then v t else v e) := by
   let s1 := subW t e st

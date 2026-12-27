@@ -327,7 +327,7 @@ theorem mle_inc5 (rho5 r5 : List R) (hrho5 : rho5.length = I.ν) :
 
 /-- The mirror test's left side plus its right side is the extension of the cycles' mirror
 defects. -/
-theorem mirL_defect (x y : List R) (hx : x.length = I.κ) (hy : y.length = I.τ) (p : Nat) (hp : I.wc p < I.d) :
+theorem mirL_defect (x y : List R) (hx : x.length = I.κ) (p : Nat) (hp : I.wc p < I.d) :
     add (I.MirL x y p) (mirrorRhs (I.xi x (I.wc p)))
       = mle (fun j => mirDef (fun v => I.fullV (I.wc p) v j) (I.xi x (I.wc p))) y := by
   have hl := xi_length I x hx (I.wc p) hp

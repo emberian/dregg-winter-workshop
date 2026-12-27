@@ -117,14 +117,14 @@ structure KeyIn (c : ECfg) (pub w : TableAssignment) (qx qy : Nat) : Prop where
   ec : ∀ r < c.rows, (limbCols "qx" c.L).map (E c pub w r) = (digits c.B c.L qx).map Int.ofNat ∧
     (limbCols "qy" c.L).map (E c pub w r) = (digits c.B c.L qy).map Int.ofNat
 
-theorem key_rep (hwf : c.WF) (hpre : c.Pre) {qx qy : Nat} (hk : c.KeyIn pub w qx qy) {r : Nat} (hr : r < c.rows) :
+theorem key_rep (hwf : c.WF) {qx qy : Nat} (hk : c.KeyIn pub w qx qy) {r : Nat} (hr : r < c.rows) :
     Rep c.C 0 (c.val (E c pub w r) "qx") (c.val (E c pub w r) "qy") (qPt qx qy) ∧
     (c.num "qx").Ok (E c pub w r) ∧ (c.num "qy").Ok (E c pub w r) := by
   have ex := (hk.ec r hr).1
   have ey := (hk.ec r hr).2
   refine ⟨.inr ⟨rfl, qx, qy, rfl, hk.hqx, hk.hqy, ?_, ?_⟩, c.num_ok_digits ex, c.num_ok_digits ey⟩
-  · rw [c.val_digits hwf (Nat.lt_trans hk.hqx hwf.hpL) ex]; exact Cg.refl _
-  · rw [c.val_digits hwf (Nat.lt_trans hk.hqy hwf.hpL) ey]; exact Cg.refl _
+  · rw [c.val_digits (Nat.lt_trans hk.hqx hwf.hpL) ex]; exact Cg.refl _
+  · rw [c.val_digits (Nat.lt_trans hk.hqy hwf.hpL) ey]; exact Cg.refl _
 
 /-- **Row `0` computes `G + Q`.** -/
 theorem row0_rep (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w) {qx qy : Nat}
@@ -134,12 +134,12 @@ theorem row0_rep (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w)
   have hg := ec_gatesZ h h0
   obtain ⟨hkd, hka, hkg⟩ := kinds_zero (w := w) hwf hpre
   obtain ⟨hkd', hka', hkg'⟩ := kinds_bits (w := w) hwf hpre h0
-  have hf := c.ec_flags hwf (E_range 0) hg hkd' hka' hkg'
+  have hf := c.ec_flags (E_range 0) hg hkd' hka' hkg'
   obtain ⟨hi1, hx1, hy1, hi2, hx2, hy2⟩ := c.ec_row0 hwf (E_range 0) hg hf hkd hka hkg
-  obtain ⟨hQ, hqxo, hqyo⟩ := key_rep (w := w) hwf hpre hk h0
+  obtain ⟨hQ, hqxo, hqyo⟩ := key_rep (w := w) hwf hk h0
   refine c.ec_add hwf (E_range 0) hg (ec_range hwf h h0) hkd' hka' hkg' (c.num_ok_digits hx1) (c.num_ok_digits hy1)
     (c.num_ok_congr hx2 hqxo) (c.num_ok_congr hy2 hqyo) ?_ ?_
-  · rw [hi1, c.val_digits hwf (Nat.lt_trans hwf.hgx hwf.hpL) hx1, c.val_digits hwf (Nat.lt_trans hwf.hgy hwf.hpL) hy1]
+  · rw [hi1, c.val_digits (Nat.lt_trans hwf.hgx hwf.hpL) hx1, c.val_digits (Nat.lt_trans hwf.hgy hwf.hpL) hy1]
     exact Rep.some_canon hwf.hgx hwf.hgy
   · rw [hi2, val_eq hx2, val_eq hy2]; exact hQ
 
@@ -174,8 +174,8 @@ theorem add_row_sel (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
   have hg := ec_gatesZ h hr
   obtain ⟨hkd, hka, hkg⟩ := kinds_add (w := w) hwf hpre hr
   obtain ⟨hkd', hka', hkg'⟩ := kinds_bits (w := w) hwf hpre hr
-  have hf := c.ec_flags hwf (E_range r) hg hkd' hka' hkg'
-  obtain ⟨hQ, hqxo, hqyo⟩ := key_rep (w := w) hwf hpre hk hr
+  have hf := c.ec_flags (E_range r) hg hkd' hka' hkg'
+  obtain ⟨hQ, hqxo, hqyo⟩ := key_rep (w := w) hwf hk hr
   obtain ⟨hgi, hgx, hgy⟩ := gq_pull hwf hpre h hr hka
   have h0 : 0 < c.rows := by omega
   have hb0 := c.ec_basics hwf (E_range 0) (ec_gatesZ h h0) (ec_range hwf h h0)
@@ -210,7 +210,7 @@ theorem dbl_step (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w)
   have hg := ec_gatesZ h ht
   obtain ⟨hkd, hka, hkg⟩ := kinds_dbl (w := w) hwf hpre ht
   obtain ⟨hkd', hka', hkg'⟩ := kinds_bits (w := w) hwf hpre ht
-  have hf := c.ec_flags hwf (E_range _) hg hkd' hka' hkg'
+  have hf := c.ec_flags (E_range _) hg hkd' hka' hkg'
   obtain ⟨hi, hx, hy⟩ := c.ec_p2_dbl (E_range _) hg hf hkd hka hkg
   refine c.ec_add hwf (E_range _) hg (ec_range hwf h ht) hkd' hka' hkg' hx1 hy1 (c.num_ok_congr hx hx1) (c.num_ok_congr hy hy1) hA ?_
   rw [hi, val_eq hx, val_eq hy]; exact hA

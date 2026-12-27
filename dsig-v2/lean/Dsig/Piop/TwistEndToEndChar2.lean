@@ -99,6 +99,7 @@ theorem fin2Rs_eq (u : List R) : fin2Rs I P u = fin2 I P u := by
   unfold fin2Rs fin2
   rw [ltPointsRs_eq h2, productRs_eq, mul_zero, add_zero]
 
+omit h2 in
 theorem run3Rs_eq (hnd : NodesDistinct node (I.κ + 3)) (u : List R) :
     run3Rs I P node u = run3 I P node u := by
   unfold run3Rs run3
@@ -111,7 +112,7 @@ theorem fin3Rs_eq (u : List R) : fin3Rs I P u = fin3 I P u := by
 theorem acceptsRs_iff (hnd : NodesDistinct node (I.κ + 3)) (u : List R) :
     AcceptsRs I P node u ↔ Accepts I P node u := by
   rw [AcceptsRs, Accepts, Chk2, Chk3, Chk5, run1Rs_eq I P node h2 hnd, fin1Rs_eq I P h2,
-    run2Rs_eq I P node h2 hnd, fin2Rs_eq I P h2, run3Rs_eq I P node h2 hnd, fin3Rs_eq I P h2]
+    run2Rs_eq I P node h2 hnd, fin2Rs_eq I P h2, run3Rs_eq I P node hnd, fin3Rs_eq I P h2]
 
 theorem claimsHoldRs_iff (u : List R) : ClaimsHoldRs I P u ↔ ClaimsHold I P u := by
   simp only [ClaimsHoldRs, ClaimsHold, DigitsOk, Digits2Ok, eqBit_claim_char2 h2]

@@ -418,7 +418,6 @@ theorem receipt_hslab_or_copBad (B : Nat) (P : SlabPlan)
       2 ^ d.nW)
     (htermsW : Dsig.Compiler.SlabWordAndCop.TermsIn d.kW
       (Dsig.Compiler.SlabWordAndCop.andRowsOf (sheetpanReceiptBatchCircuit B) P))
-    (hcountM : P.mulSlots.length ≤ 2 ^ d.nM)
     (hnQ : ∀ col, col < P.columns.length →
       Dsig.Compiler.SlabShoutCop.colQueries P col ≤ 2 ^ d.lnOf col)
     (hwin : ∀ k ∈ (Dsig.Compiler.DeployedSlabSound.wiringE (sheetpanReceiptBatchCircuit B) P pubIo :
@@ -471,7 +470,7 @@ theorem receipt_hslab_or_copBad (B : Nat) (P : SlabPlan)
   by_cases hrel : (d.cop B P pubIo).relation (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable)
   · exact Or.inr (Dsig.Compiler.DeployedSlabSound.slabCop_relation_sat BinExt320.elems
       (sheetpanReceiptBatchCircuit B) (sheetpanReceiptBatchCircuit_wf B) P hP pubIo hlen
-      d.nW d.kW d.sW d.PrW hrowsW htermsW d.nM d.sM d.sK d.basis d.PrM hcountM
+      d.nW d.kW d.sW d.PrW hrowsW htermsW d.nM d.sM d.sK d.basis d.PrM
       d.lnOf d.sAOf d.sQOf d.PrS hnQ d.bI d.kI d.sI d.Pw d.ew hwin wTable
       (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable)
       hlayW mulBit maskBit hsegM hmaskM hposM harena hval haddr hlayI hrel)

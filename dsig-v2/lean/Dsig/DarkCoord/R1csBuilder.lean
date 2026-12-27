@@ -290,15 +290,15 @@ def sealWordsNat (hdr body : List (Nat × Nat)) : List Nat :=
 def u32Bits (x : Nat) : List Nat :=
   (List.range 32).map fun j => (x >>> j) &&& 1
 
-private theorem u32ToLeBytes_eq_bitsToLeBytes (x : Nat) (hx : x < 2 ^ 32) :
+private theorem u32ToLeBytes_eq_bitsToLeBytes (x : Nat) :
     bitsToLeBytes (u32Bits x) = u32ToLeBytes x := by
-  have hb : ∀ k < 4,
+  have hb : ∀ k : Nat,
       UInt8.ofNat ((((x >>> (8 * k)) &&& 1) + 2 * ((x >>> (8 * k + 1)) &&& 1) +
         4 * ((x >>> (8 * k + 2)) &&& 1) + 8 * ((x >>> (8 * k + 3)) &&& 1) +
         16 * ((x >>> (8 * k + 4)) &&& 1) + 32 * ((x >>> (8 * k + 5)) &&& 1) +
         64 * ((x >>> (8 * k + 6)) &&& 1) + 128 * ((x >>> (8 * k + 7)) &&& 1))) =
       UInt8.ofNat ((x / 2 ^ (8 * k)) % 256) := by
-    intro k hk
+    intro k
     congr 1
     have hbyte : ∀ m, (x >>> m) &&& 1 = (x / 2 ^ m) % 2 := fun m => by
       rw [Nat.shiftRight_eq_div_pow, Nat.and_one_is_mod]
@@ -313,10 +313,10 @@ private theorem u32ToLeBytes_eq_bitsToLeBytes (x : Nat) (hx : x < 2 ^ 32) :
   unfold u32Bits u32ToLeBytes
   simp only [List.range_succ, List.range_zero, List.nil_append, List.cons_append,
     List.map_append, List.map_cons, List.map_nil, bitsToLeBytes]
-  have h0 := hb 0 (by decide)
-  have h1 := hb 1 (by decide)
-  have h2 := hb 2 (by decide)
-  have h3 := hb 3 (by decide)
+  have h0 := hb 0
+  have h1 := hb 1
+  have h2 := hb 2
+  have h3 := hb 3
   simp only [Nat.mul_zero, Nat.zero_add, Nat.pow_zero, Nat.div_one] at h0
   simp only [Nat.reduceMul, Nat.reduceAdd, Nat.reducePow] at h1 h2 h3
   rw [h0, h1, h2, h3]
@@ -331,14 +331,12 @@ private theorem bitsToLeBytes_append_32 (xs ys : List Nat) (hx : xs.length = 32)
     rfl
 
 private theorem bitsToLeBytes_flatMap_u32 :
-    ∀ xs : List Nat, (∀ x ∈ xs, x < 2 ^ 32) →
-      bitsToLeBytes (xs.flatMap u32Bits) = xs.flatMap u32ToLeBytes
-  | [], _ => rfl
-  | x :: xs, hx => by
+    ∀ xs : List Nat, bitsToLeBytes (xs.flatMap u32Bits) = xs.flatMap u32ToLeBytes
+  | [] => rfl
+  | x :: xs => by
     simp only [List.flatMap_cons]
     rw [bitsToLeBytes_append_32 _ _ (by simp [u32Bits]),
-      u32ToLeBytes_eq_bitsToLeBytes x (hx x List.mem_cons_self),
-      bitsToLeBytes_flatMap_u32 xs (fun y hy => hx y (List.mem_cons_of_mem _ hy))]
+      u32ToLeBytes_eq_bitsToLeBytes x, bitsToLeBytes_flatMap_u32 xs]
 
 /-- Pack a list of boolean forms in Horner form `Σ 2^j b_j`. -/
 private def packBitsR : List R1csLin → R1csLin
@@ -476,11 +474,7 @@ theorem sealFromR_sound {w : Nat → Fp61} (hdr body digest : List R1csLin) (b :
   obtain ⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hDigLen⟩, _⟩, _⟩, hDigEq⟩ := hSeal
   have hBitsEq : bitsToLeBytes ((unpackU32List body b).1.map fun l => (evalR1csLin l w).val) =
       (body.map fun x => (evalR1csLin x w).val).flatMap u32ToLeBytes := by
-    rw [hUnp.2]
-    apply bitsToLeBytes_flatMap_u32
-    intro v hv
-    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hv
-    exact hUnp.1 x hx
+    rw [hUnp.2, bitsToLeBytes_flatMap_u32]
   have hLimbs : turboShakeSealLimbsOfBits (hdr.map fun l => (evalR1csLin l w).val)
       ((unpackU32List body b).1.map fun l => (evalR1csLin l w).val) =
       sealLimbsNat (hdr.map fun l => (evalR1csLin l w).val) (body.map fun x => (evalR1csLin x w).val) := by

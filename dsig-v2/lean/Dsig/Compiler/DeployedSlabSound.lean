@@ -260,7 +260,7 @@ theorem slabCop_relation_sat (S : List E) (c : SlabCircuit) (hwf : c.WF) (P : Sl
     (hP : P.Lowers c) (pubIo : List (BitVec 64)) (hlen : pubIo.length = c.pubIoWords.length)
     (nW kW sW : Nat) (PrW : Strat E) (hrowsW : (andRowsOf c P).length * 64 ≤ 2 ^ nW)
     (htermsW : TermsIn kW (andRowsOf c P))
-    (nM sM sK : Nat) (basis : Nat → E) (PrM : Strat E) (hcountM : P.mulSlots.length ≤ 2 ^ nM)
+    (nM sM sK : Nat) (basis : Nat → E) (PrM : Strat E)
     (lnOf sAOf sQOf : Nat → Nat) (PrS : Nat → Strat E)
     (hnQ : ∀ col, col < P.columns.length → colQueries P col ≤ 2 ^ lnOf col)
     (bI kI sI : Nat) (Pw : List E → List E → UniPoly E) (ew : List E → List E → E)
@@ -292,7 +292,7 @@ theorem slabCop_relation_sat (S : List E) (c : SlabCircuit) (hwf : c.WF) (P : Sl
   have hSh' := (CoinCop.all_relation V _).mp hSh
   refine slabClaimsHold_implies_slabCircuitSat c hwf P hP pubIo hlen wTable ⟨?_, ?_, ?_, ?_⟩
   · exact wordAnd_holds_of_relation binExt_char2 hne c P wTable nW kW sW V hrowsW htermsW hlayW hW
-  · exact intMul_holds_of_relation P wTable nM sM sK V mulBit maskBit hcountM hsegM hmaskM hposM hM
+  · exact intMul_holds_of_relation P wTable nM sM sK V mulBit maskBit hsegM hmaskM hposM hM
   · refine shout_holds_of_relation hne c P wTable lnOf sAOf sQOf V hnQ harena hval haddr
       fun col hcol => ?_
     exact hSh' _ (List.mem_map.mpr ⟨col, List.mem_range.mpr hcol, rfl⟩)
@@ -402,7 +402,7 @@ theorem deployed_slab_binPcs_sound (p : BinPcsShape)
       hvW hvM hvK hvA hvQ hvI)
     segs hwfS hvars hpt tables
     (fun t ht hrel => hunsat t ht (slabCop_relation_sat S c hwf P hP pubIo hlen nW kW sW PrW hrowsW
-      htermsW nM sM sK basis PrM hcountM lnOf sAOf sQOf PrS hnQ bI kI sI Pw ew hwin t
+      htermsW nM sM sK basis PrM lnOf sAOf sQOf PrS hnQ bI kI sI Pw ew hwin t
       (tiledViews segs t) (hlayW t ht) (mulBit t) (maskBit t) (hsegM t ht) (hmaskM t ht) (hposM t ht)
       (harena t ht) (hval t ht) (haddr t ht) (hlayI t ht) hrel))
     Pb e laneEvals ringP finalOf finalEval wEval baseFoldAccepts merkleCollision members hmem hhonest

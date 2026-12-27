@@ -76,11 +76,11 @@ theorem map_tblAt (vs : List (Fin q)) (tbl : List Nat) (hl : tbl.length = 24) :
 
 /-- **A placed block** appends what the block computes from the registers `ins` it reads. -/
 theorem evalProg_block (w : Nat → BitVec 64) {ins : List Nat} {vs : List (Fin q)} {m : Nat} (hm : vs.length = m)
-    (hn : ∀ i ∈ ins, i < vs.length) {ops : List FOp} (hwf : ProgWF ins.length ops) :
+    (hn : ∀ i ∈ ins, i < vs.length) {ops : List FOp} :
     evalProg w vs (relocate ins m ops) =
       vs ++ (evalProg w (ins.map fun i => vs.getD i 0) ops).drop ins.length := by
   subst hm
-  have := evalProg_relocate w hn ops [] (by simpa using hwf)
+  have := evalProg_relocate w hn ops []
   simpa [relocate] using this
 
 /-- Three reads at equal indices give the same point. -/
@@ -157,8 +157,7 @@ theorem stepProg_wf (F : Formulas q) {ew rw sw b : Nat} (hb : b < 64) : ProgWF 2
       show 27 + (F.dblProg.length + 21) = F.dblProg.length + 48 by omega]
     exact w3
 
-theorem stepProg_eval (F : Formulas q) (w : Nat → BitVec 64) (T : Tbl q) (A : P3 q) (ew rw sw b : Nat)
-    (hb : b < 64) :
+theorem stepProg_eval (F : Formulas q) (w : Nat → BitVec 64) (T : Tbl q) (A : P3 q) (ew rw sw b : Nat) :
     pt3 (evalProg w (T.toList ++ A.toList) (stepProg F ew rw sw b)) (stepOut F) =
       F.add (F.dbl A) (pick T (bitOf (w ew) b) (bitOf (w rw) b) (bitOf (w sw) b)) := by
   obtain ⟨dX1, dX2, dY1, dY2, dZ1, dZ2⟩ := F.dOut
@@ -175,7 +174,7 @@ theorem stepProg_eval (F : Formulas q) (w : Nat → BitVec 64) (T : Tbl q) (A : 
     rw [rd_right (by omega), rd_right (by omega), rd_right (by omega), hT]
     rfl
   have e1 : evalProg w L0 (relocate [24, 25, 26] 27 F.dblProg) = L0 ++ D.drop 3 := by
-    rw [evalProg_block w l0 (by intro i hi; simp at hi; omega) (by simpa using F.dblProg_wf), mA, hD]; rfl
+    rw [evalProg_block w l0 (by intro i hi; simp at hi; omega), mA, hD]; rfl
   generalize hL1 : L0 ++ D.drop 3 = L1
   have l1 : L1.length = 27 + F.dblProg.length := by
     rw [← hL1, List.length_append, List.length_drop, l0, lD]; omega
@@ -190,7 +189,7 @@ theorem stepProg_eval (F : Formulas q) (w : Nat → BitVec 64) (T : Tbl q) (A : 
     simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show i < T.toList.length by omega)]
   have e2 : evalProg w L1 (relocate (List.range 24) (27 + F.dblProg.length) (selProg ew rw sw b)) =
       L1 ++ S.drop 24 := by
-    rw [evalProg_block w l1 (by intro i hi; simp at hi; omega) (by simpa using selProg_wf hb), mT, hS]
+    rw [evalProg_block w l1 (by intro i hi; simp at hi; omega), mT, hS]
     simp
   generalize hL2 : L1 ++ S.drop 24 = L2
   have l2 : L2.length = F.dblProg.length + 48 := by
@@ -221,7 +220,7 @@ theorem stepProg_eval (F : Formulas q) (w : Nat → BitVec 64) (T : Tbl q) (A : 
     F.addProg = R
   have e3 : evalProg w L2 (relocate [F.dX + 24, F.dY + 24, F.dZ + 24, F.dblProg.length + 45, F.dblProg.length + 46,
       F.dblProg.length + 47] (F.dblProg.length + 48) F.addProg) = L2 ++ R.drop 6 := by
-    rw [evalProg_block w l2 (by intro i hi; simp at hi; omega) (by simpa using F.addProg_wf), mP, hR]; rfl
+    rw [evalProg_block w l2 (by intro i hi; simp at hi; omega), mP, hR]; rfl
   have ha := F.addProg_eval w (F.dbl A) (pick T (bitOf (w ew) b) (bitOf (w rw) b) (bitOf (w sw) b))
   rw [hR] at ha
   rw [stepProg, evalProg_append, evalProg_append, e1, hL1, e2, hL2, e3, ← ha]
@@ -256,7 +255,6 @@ theorem ladderOps_eval (F : Formulas q) (w : Nat → BitVec 64) {tbl : List Nat}
   | [], vs, acc, _, _, _ => by simp [ladderOps, evalProg, ladder, bitsAt]
   | i :: is, vs, acc, ht, ha, la => by
     obtain ⟨aX1, aX2, aY1, aY2, aZ1, aZ2⟩ := F.aOut
-    have hb : i % 64 < 64 := Nat.mod_lt _ (by decide)
     have hins : ∀ r ∈ tbl ++ acc, r < vs.length := by
       intro r hr; rcases List.mem_append.1 hr with h | h
       · exact ht r h
@@ -267,7 +265,7 @@ theorem ladderOps_eval (F : Formulas q) (w : Nat → BitVec 64) {tbl : List Nat}
     have lSt : St.length = 27 + stepLen F := by
       rw [← hSt, evalProg_length, stepProg_length, List.length_map, hlen]
     have e := evalProg_block w (ins := tbl ++ acc) (vs := vs) rfl hins
-      (ops := stepProg F (i / 64) (4 + i / 64) (8 + i / 64) (i % 64)) (by rw [hlen]; exact stepProg_wf F hb)
+      (ops := stepProg F (i / 64) (4 + i / 64) (8 + i / 64) (i % 64))
     rw [hSt, hlen] at e
     have hv' : (vs ++ St.drop 27).length = vs.length + stepLen F := by
       rw [List.length_append, List.length_drop, lSt]; omega
@@ -285,7 +283,7 @@ theorem ladderOps_eval (F : Formulas q) (w : Nat → BitVec 64) {tbl : List Nat}
       match acc, la with
       | [a, b, c], _ => rfl
     rw [hm] at hSt
-    have hs := stepProg_eval F w (tblAt vs tbl) (pt3 vs acc) (i / 64) (4 + i / 64) (8 + i / 64) (i % 64) hb
+    have hs := stepProg_eval F w (tblAt vs tbl) (pt3 vs acc) (i / 64) (4 + i / 64) (8 + i / 64) (i % 64)
     rw [hSt] at hs
     refine Eq.trans ?_ hs
     simp only [pt3, stepOutAt, stepOut, List.getD_cons_zero, List.getD_cons_succ]
@@ -322,7 +320,7 @@ theorem addBlock (F : Formulas q) (w : Nat → BitVec 64) {vs : List (Fin q)} {m
       pt3 (evalProg w vs (relocate ins m F.addProg)) (blk F m) =
         F.add (pt3 vs (ins.take 3)) (pt3 vs (ins.drop 3)) := by
   obtain ⟨aX1, _, aY1, _, aZ1, _⟩ := F.aOut
-  have e := evalProg_block w hm (fun i hi => hm ▸ hn i hi) (ops := F.addProg) (by rw [hl]; exact F.addProg_wf)
+  have e := evalProg_block w hm (fun i hi => hm ▸ hn i hi) (ops := F.addProg)
   rw [e, hl]
   have lR : (evalProg w (ins.map fun i => vs.getD i 0) F.addProg).length = 6 + F.addProg.length := by
     rw [evalProg_length]; simp [hl]

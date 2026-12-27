@@ -131,8 +131,8 @@ theorem ecdsa_sound (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
   have hqxK := K_pub (w := w) hwf (fun k hk => hpre.pubKey k (List.mem_append_left _ hk)) hp.2.1
   have hqyK := K_pub (w := w) hwf (fun k hk => hpre.pubKey k (List.mem_append_right _ hk)) hp.2.2.1
   have kf := c.key_row hwf K_range (key_gatesZ h) (K_live hwf hpre) (c.num_ok_digits hqxK) (c.num_ok_digits hqyK)
-  have vqx := c.val_digits hwf hqx hqxK
-  have vqy := c.val_digits hwf hqy hqyK
+  have vqx := c.val_digits hqx hqxK
+  have vqy := c.val_digits hqy hqyK
   have hqxp : qx < c.C.p := by have := kf.rqx; have := kf.zqx0; omega
   have hqyp : qy < c.C.p := by have := kf.rqy; have := kf.zqy0; omega
   have hk : c.KeyIn pub w qx qy := ⟨hqxp, hqyp, fun r hr => by
@@ -140,8 +140,8 @@ theorem ecdsa_sound (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
     · have hpe := hp.1 hkp r hr
       have hsub : ∀ k ∈ c.ecPubCols, isPubCol c.ecTable k = true := hpre.pubEc
       simp only [ECfg.ecPubCols, ECfg.ecQCols, hkp, Bool.false_eq_true, ↓reduceIte] at hsub
-      exact ⟨E_pub (w := w) hwf hpre (fun k hk => hsub k (List.mem_append_left _ hk)) hpe.1,
-        E_pub (w := w) hwf hpre (fun k hk => hsub k (List.mem_append_right _ hk)) hpe.2⟩
+      exact ⟨E_pub (w := w) hwf (fun k hk => hsub k (List.mem_append_left _ hk)) hpe.1,
+        E_pub (w := w) hwf (fun k hk => hsub k (List.mem_append_right _ hk)) hpe.2⟩
     · obtain ⟨ex, ey⟩ := ec_key hwf hpre h hkp hr
       exact ⟨ex.trans hqxK, ey.trans hqyK⟩⟩
   -- the ladder's result
@@ -161,7 +161,7 @@ theorem ecdsa_sound (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
   have heF := F_pub (w := w) hwf hpre hp.2.2.2
   have ff := c.fin_row hwf F_range (fin_gatesZ h) (c.num_ok_digits heF) (ok_transfer hxr hbl.x3)
     (ok_transfer hxc kf.xc)
-  have ve := c.val_digits hwf he heF
+  have ve := c.val_digits he heF
   have vxr : c.val (F c pub w) "xr" = c.val (E c pub w (c.rows - 1)) "x3" := val_eq hxr
   have vxc : c.val (F c pub w) "xc" = c.val (Kr c pub w) "xc" := val_eq hxc
   -- the abscissa: `a = xc`

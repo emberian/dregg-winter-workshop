@@ -290,7 +290,7 @@ structure EcFlags (ν : String → Int) : Prop where
   g1inf : ν "kg" = 1 → ν "inf1" = 0
   p2inf : ν "inf2" = ν "kd" * ν "inf1" + ν "ka" * (ν "so" + ν "sgq" * ν "gqinf")
 
-theorem ec_flags (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates)
+theorem ec_flags {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates)
     (hkd : ν "kd" = 0 ∨ ν "kd" = 1) (hka : ν "ka" = 0 ∨ ν "ka" = 1) (hkg : ν "kg" = 0 ∨ ν "kg" = 1)
     : EcFlags ν := by
   have bf : ∀ k ∈ ecFlagCols, ν k = 0 ∨ ν k = 1 := c.ec_flagbits hν hg
@@ -336,7 +336,7 @@ theorem ec_flags (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Gat
   have := bnd hfa; have := bnd hfb; have := bnd hfc; have := bnd hfd; have := bnd hfe; have := bnd hso
   have := bnd hsg; have := bnd hsq; have := bnd hsgq; have := bnd hi1; have := bnd hi2; have := bnd hi3
   have := bnd hgi; have := bnd hkd; have := bnd hka; have := bnd hkg
-  clear hg bf hν hwf hfa hfb hfc hfd hfe hso hsg hsq hsgq hi1 hi2 hi3 hgi hkd hka hkg hs1 bnd
+  clear hg bf hν hfa hfb hfc hfd hfe hso hsg hsq hsgq hi1 hi2 hi3 hgi hkd hka hkg hs1 bnd
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · omega
   · omega
@@ -495,7 +495,7 @@ theorem ec_add (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Gates
   have hfc := bf "fc" (by decide)
   have hfd := bf "fd" (by decide)
   have hfe := bf "fe" (by decide)
-  have hf := c.ec_flags hwf hν hg hkd hka hkg
+  have hf := c.ec_flags hν hg hkd hka hkg
   obtain ⟨h0, h1, h2, h3, h4, h5⟩ := c.ec_slots hwf hν hg hrg hx1 hy1 hx2 hy2
   have hcp := c.ec_copy hν hg
   have hcx : (ν "fa" + ν "fb") * c.val ν "x3" = ν "fa" * c.val ν "x2" + ν "fb" * c.val ν "x1" ∧
@@ -565,7 +565,7 @@ theorem digit_range (hwf : c.WF) (x i : Nat) :
   have hp : p61 = 2287828610704211969 := rfl
   omega
 
-theorem val_digits (hwf : c.WF) {ν : String → Int} {nm : String} {x : Nat} (hx : x < c.cfg.B ^ c.L)
+theorem val_digits {ν : String → Int} {nm : String} {x : Nat} (hx : x < c.cfg.B ^ c.L)
     (h : (limbCols nm c.L).map ν = (digits c.B c.L x).map Int.ofNat) : c.val ν nm = x := by
   unfold val; rw [h, lval_cast]; exact congrArg _ (lvalN_digits _ _ _ hx)
 
@@ -655,8 +655,8 @@ theorem ec_p2_add (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Ga
     have ey := limbs_eq_digits fun i h => eq_of_gate (gy i h) (hν _) (c.digit_range hwf _ i)
     refine ⟨by simp, by simp, c.num_ok_digits ex, c.num_ok_digits ey, .inr ⟨hi, c.C.gx, c.C.gy, rfl,
       hwf.hgx, hwf.hgy, ?_, ?_⟩⟩
-    · rw [c.val_digits hwf (Nat.lt_trans hwf.hgx hwf.hpL) ex]; exact Cg.refl _
-    · rw [c.val_digits hwf (Nat.lt_trans hwf.hgy hwf.hpL) ey]; exact Cg.refl _
+    · rw [c.val_digits (Nat.lt_trans hwf.hgx hwf.hpL) ex]; exact Cg.refl _
+    · rw [c.val_digits (Nat.lt_trans hwf.hgy hwf.hpL) ey]; exact Cg.refl _
   · have ex := limbs_eq fun i h => eq_of_gate (gx i h) (hν _) (hν _)
     have ey := limbs_eq fun i h => eq_of_gate (gy i h) (hν _) (hν _)
     refine ⟨by simp, by simp, c.num_ok_congr ex hqx, c.num_ok_congr ey hqy, ?_⟩
@@ -843,7 +843,7 @@ structure KeyFacts (ν : String → Int) : Prop where
   zqy0 : 0 ≤ c.val ν "zqy"
   t0 : 0 ≤ c.val ν "t"
 
-theorem key_ne (hwf : c.WF) {ν : String → Int} (hν : InRange ν) {nm wit : String} {m : Nat}
+theorem key_ne (hwf : c.WF) {ν : String → Int} {nm wit : String} {m : Nat}
     (hm : m < c.cfg.B ^ c.L) (hlive : ν "live" = 1) (hxc : (c.num "xc").Ok ν)
     (hg : evalZ ν (c.neGate nm wit m).expr % (p61 : Int) = 0) : c.val ν "xc" ≠ m := by
   intro he
@@ -917,8 +917,8 @@ theorem key_row (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Gate
   have g0 := hne _ (List.mem_cons_self)
   have gn := hne _ (List.mem_cons_of_mem _ List.mem_cons_self)
   exact ⟨by grind, by grind, by grind, by grind, by grind,
-    by exact_mod_cast c.key_ne hwf hν (Nat.lt_of_le_of_lt (Nat.zero_le _) hwf.hpL) hlive hxc g0,
-    c.key_ne hwf hν hwf.hnL hlive hxc gn, hxc, c.val_nonneg hxc, c.val_nonneg hzxc, c.val_nonneg hzqx,
+    by exact_mod_cast c.key_ne hwf (Nat.lt_of_le_of_lt (Nat.zero_le _) hwf.hpL) hlive hxc g0,
+    c.key_ne hwf hwf.hnL hlive hxc gn, hxc, c.val_nonneg hxc, c.val_nonneg hzxc, c.val_nonneg hzqx,
     c.val_nonneg hzqy, c.val_nonneg ht⟩
 
 end ECfg

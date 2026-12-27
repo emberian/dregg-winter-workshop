@@ -1,4 +1,5 @@
 import Dsig.Curves.Limbs
+import Dsig.Curves.Reloc
 
 /-!
 # `Dsig.Curves.WordProg` — straight-line 64-bit word programs, compiled to `SLBC`
@@ -213,59 +214,30 @@ def WOp.reloc (f : Nat → Nat) : WOp → WOp
 def relocate (ins : List Nat) (n : Nat) (ops : List WOp) : List WOp := ops.map (WOp.reloc (relocReg ins n))
 
 theorem relocReg_getD {ins : List Nat} {vs out : List W64} (hn : ∀ i ∈ ins, i < vs.length)
-    {r : Nat} (hr : r < ins.length + out.length) :
-    (vs ++ out).getD (relocReg ins vs.length r) 0 = (ins.map (fun i => vs.getD i 0) ++ out).getD r 0 := by
-  simp only [relocReg, List.getD_eq_getElem?_getD]
-  by_cases h : r < ins.length
-  · rw [if_pos h]
-    have hlt : ins[r] < vs.length := hn _ (List.getElem_mem h)
-    simp only [List.getElem?_eq_getElem h, Option.getD_some]
-    rw [List.getElem?_append_left hlt, List.getElem?_append_left (by simpa using h)]
-    simp [h]
-  · rw [if_neg h, List.getElem?_append_right (by omega), List.getElem?_append_right (by simp; omega)]
-    simp only [List.length_map]
-    congr 2
-    omega
+    {r : Nat} :
+    (vs ++ out).getD (relocReg ins vs.length r) 0 = (ins.map (fun i => vs.getD i 0) ++ out).getD r 0 :=
+  getD_relocReg (out := out) hn r 0
 
 theorem linVal_reloc {ins : List Nat} {vs out : List W64} (hn : ∀ i ∈ ins, i < vs.length)
-    (ts : List (Nat × SlabShiftOp)) (h : ∀ t ∈ ts, t.1 < ins.length + out.length) :
+    (ts : List (Nat × SlabShiftOp)) :
     linVal (vs ++ out) (ts.map fun t => (relocReg ins vs.length t.1, t.2)) =
       linVal (ins.map (fun i => vs.getD i 0) ++ out) ts := by
-  simp only [linVal, List.foldl_map]
-  suffices ∀ (ts : List (Nat × SlabShiftOp)) (acc : W64), (∀ t ∈ ts, t.1 < ins.length + out.length) →
-      ts.foldl (fun a t => a ^^^ t.2.eval ((vs ++ out).getD (relocReg ins vs.length t.1) 0)) acc =
-        ts.foldl (fun a t => a ^^^ t.2.eval ((ins.map (fun i => vs.getD i 0) ++ out).getD t.1 0)) acc from
-    this ts _ h
-  intro ts
-  induction ts with
-  | nil => intro _ _; rfl
-  | cons t ts ih =>
-    intro acc h
-    simp only [List.foldl_cons]
-    rw [relocReg_getD hn (h t (List.mem_cons_self ..))]
-    exact ih _ (fun t' ht' => h t' (List.mem_cons_of_mem _ ht'))
+  simp only [linVal, List.foldl_map, relocReg_getD hn]
 
-theorem evalOp_reloc {ins : List Nat} {vs out : List W64} (hn : ∀ i ∈ ins, i < vs.length) {op : WOp}
-    (hwf : op.WF (ins.length + out.length)) :
+theorem evalOp_reloc {ins : List Nat} {vs out : List W64} (hn : ∀ i ∈ ins, i < vs.length) {op : WOp} :
     evalOp (vs ++ out) (op.reloc (relocReg ins vs.length)) = evalOp (ins.map (fun i => vs.getD i 0) ++ out) op := by
-  cases op with
-  | add i j => simp only [WOp.reloc, evalOp, relocReg_getD hn hwf.1, relocReg_getD hn hwf.2]
-  | addc i c => simp only [WOp.reloc, evalOp, relocReg_getD hn hwf]
-  | lin ts => simp only [WOp.reloc, evalOp]; exact linVal_reloc hn ts hwf
-  | andx i j k =>
-    simp only [WOp.reloc, evalOp, relocReg_getD hn hwf.1, relocReg_getD hn hwf.2.1, relocReg_getD hn hwf.2.2]
+  cases op <;> simp only [WOp.reloc, evalOp, relocReg_getD hn, linVal_reloc hn]
 
 /-- **Relocation.** A block placed after `vs` appends exactly what it computes on its inputs. -/
 theorem evalProg_relocate {ins : List Nat} {vs : List W64} (hn : ∀ i ∈ ins, i < vs.length) :
-    ∀ (ops : List WOp) (out : List W64), ProgWF (ins.length + out.length) ops →
+    ∀ (ops : List WOp) (out : List W64),
     evalProg (vs ++ out) (ops.map (WOp.reloc (relocReg ins vs.length))) =
       vs ++ (evalProg (ins.map (fun i => vs.getD i 0) ++ out) ops).drop ins.length
-  | [], out, _ => by simp [evalProg]
-  | op :: ops, out, hwf => by
+  | [], out => by simp [evalProg]
+  | op :: ops, out => by
     simp only [List.map_cons, evalProg]
-    rw [evalOp_reloc hn hwf.1]
+    rw [evalOp_reloc hn]
     have := evalProg_relocate hn ops (out ++ [evalOp (ins.map (fun i => vs.getD i 0) ++ out) op])
-      (by simpa [Nat.add_assoc] using hwf.2)
     rw [List.append_assoc vs out, this]
     simp only [List.append_assoc]
 

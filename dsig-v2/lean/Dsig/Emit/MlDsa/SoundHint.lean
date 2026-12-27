@@ -86,6 +86,7 @@ theorem h_pack {cs : List String} (hcs : ∀ c ∈ cs, c ∈ hBitCols) (t : Nat)
     0 ≤ evalZ (he pub wit t) (packL cs) ∧ evalZ (he pub wit t) (packL cs) < ((2 ^ cs.length : Nat) : Int) :=
   packL_bounds _ cs fun c hc => h_bit hsat (hcs c hc) t htl
 
+omit hsat in
 theorem he_live (t : Nat) (ht : t < hLive) : he pub wit t "live" = 1 := by
   show rowZ (d := DS) pub wit hT t "live" = 1
   rw [rowZ_pre find_h_live t (by unfold hLive at ht; omega) (b2n_lt _)]
@@ -105,7 +106,7 @@ structure HRow (pub wit : TableAssignment) (t : Nat) : Prop where
 set_option maxHeartbeats 400000 in
 theorem h_row (t : Nat) (ht : t < hLive) : HRow pub wit t := by
   have htl : t < 2048 := by unfold hLive at ht; omega
-  have hl := he_live hsat t ht
+  have hl := he_live (pub := pub) (wit := wit) t ht
   have bits : ∀ c ∈ hBitCols, he pub wit t c = 0 ∨ he pub wit t c = 1 := fun c hc => h_bit hsat hc t htl
   have pWB := h_pack hsat (cs := wbBits) (by decide) t htl
   have pWC := h_pack hsat (cs := wcBits) (by decide) t htl
@@ -266,7 +267,7 @@ theorem h_acc_chain : ∀ t, t < hLive →
     rw [show he pub wit 0 "first" = 1 by
       show rowZ (d := DS) pub wit hT 0 "first" = 1
       rw [rowZ_pre find_h_first 0 (by decide) (b2n_lt _)]; rfl] at g0
-    rw [he_live hsat 0 ht, he_hb hsat 0 (by decide)] at gA
+    rw [he_live (pub := pub) (wit := wit) 0 ht, he_hb hsat 0 (by decide)] at gA
     have hb := h_bit hsat (c := "hb") (by decide) 0 (by decide)
     have a0 := he_nn (pub := pub) (wit := wit) 0 "accin"
     have a1 := he_lt (pub := pub) (wit := wit) 0 "accin"
@@ -284,7 +285,7 @@ theorem h_acc_chain : ∀ t, t < hLive →
     have htl : t + 1 < 2048 := by unfold hLive at ht; omega
     have gA := h_gate hsat (g := g_h_acc) (by simp [hGates]) rfl (t + 1) htl
     simp only [g_h_acc, gate, live, c, evalZ, evalZAdd, evalZMul, Int.mul_one, Int.add_zero] at gA
-    rw [he_live hsat (t + 1) ht, he_hb hsat (t + 1) htl, Int.one_mul] at gA
+    rw [he_live (pub := pub) (wit := wit) (t + 1) ht, he_hb hsat (t + 1) htl, Int.one_mul] at gA
     have hch := pull_idx (p := p_h_chain) find_h find_h (shift_lt 11 (by decide))
       (shift_lt 11 (by decide)) (hsat.2.1 _ (hPull_mem (by simp [hPulls]))) find_h_i rfl rfl
       (t + 1) htl (act_of_pre find_h_nf (t + 1) htl (by simp [b2n, ht])) (a := t)

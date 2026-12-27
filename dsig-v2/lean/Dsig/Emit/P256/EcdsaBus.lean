@@ -265,7 +265,7 @@ def PubOk (c : ECfg) (pub : TableAssignment) (qx qy e : Nat) : Prop :=
 theorem digits_p61 (hwf : c.WF) (x : Nat) : ∀ k ∈ digits c.B c.L x, k < p61 := fun k hk =>
   Nat.lt_trans (digits_lt _ hwf.hB0 _ _ k hk) hwf.hB
 
-theorem E_pub (hwf : c.WF) (hpre : c.Pre) {r : Nat} {nm : String} {x : Nat}
+theorem E_pub (hwf : c.WF) {r : Nat} {nm : String} {x : Nat}
     (hnm : ∀ k ∈ limbCols nm c.L, isPubCol c.ecTable k = true) (h : PubNum pub "ec" nm c.B c.L r x) :
     (limbCols nm c.L).map (E c pub w r) = (digits c.B c.L x).map Int.ofNat :=
   pub_rowZ pub w r hnm h (digits_p61 hwf x)

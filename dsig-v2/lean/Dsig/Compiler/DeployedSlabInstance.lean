@@ -369,7 +369,7 @@ abbrev demoCop :=
 the trace read off the table does not satisfy the circuit. -/
 theorem demo_forged_fails : ¬ (demoCop S PrW basis PrM PrS Pw ew).relation (demoView demoForged) :=
   fun hrel => demo_forged_unsat (slabCop_relation_sat S demoCircuit demo_wf demoPlan demo_lowers []
-    rfl nW kW 0 PrW demo_shapes.1 demo_shapes.2.1 0 1 2 basis PrM demo_shapes.2.2.1 (fun _ => 0)
+    rfl nW kW 0 PrW demo_shapes.1 demo_shapes.2.1 0 1 2 basis PrM (fun _ => 0)
     (fun _ => 3) (fun _ => 4) PrS demo_shapes.2.2.2.1 bI kI 5 Pw ew demo_shapes.2.2.2.2.2
     demoForged (demoView demoForged) (demo_layoutW _) (demoMulBit demoForged) (fun _ => false)
     (demo_layoutM _) (demo_layoutK _) (demo_layoutPos _) (demo_layoutA _) (demo_layoutV _)

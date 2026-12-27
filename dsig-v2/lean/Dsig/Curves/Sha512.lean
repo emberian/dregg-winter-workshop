@@ -216,7 +216,7 @@ theorem schedOps_eval (H M : List W64) (hH : H.length = 8) (hM : M.length = 16) 
     have hins : ∀ i ∈ [wreg (n + 14), wreg (n + 9), wreg (n + 1), wreg n], i < vs.length := by
       intro i hi; simp at hi; rw [hlen]
       rcases hi with rfl | rfl | rfl | rfl <;> exact wreg_lt n _ (by omega)
-    have hrel := evalProg_relocate hins schedBlock [] (by simpa using schedBlock_wf)
+    have hrel := evalProg_relocate hins schedBlock []
     simp only [List.append_nil] at hrel
     rw [hlen] at hrel
     have hstep : evalProg (H ++ M) (schedOps (n + 1)) = vs ++
@@ -287,7 +287,7 @@ theorem roundOps_eval (H M V : List W64) (hH : H.length = 8) (hM : M.length = 16
       rcases hi with hi | rfl
       · exact hslt i hi
       · omega
-    have hrel := evalProg_relocate hins (roundBlock (K.getD r 0)) [] (by simpa [hsl] using roundBlock_wf _)
+    have hrel := evalProg_relocate hins (roundBlock (K.getD r 0)) []
     simp only [List.append_nil] at hrel
     rw [hlen] at hrel
     have hw : vs.getD (wreg r) 0 = (schedN M 64).getD r 0 := by

@@ -115,7 +115,7 @@ def xorStep (st : Array UInt64) (bi : UInt8 × Nat) : Array UInt64 :=
 theorem xorBytes_eq (st : Array UInt64) (bs : List UInt8) : xorBytes st bs = bs.zipIdx.foldl xorStep st := rfl
 
 theorem laneBit_xorStep (st : Array UInt64) (hs : st.size = 25) (b : UInt8) (L : Nat) (hL : L < 200)
-    (n : Nat) (hn : n < 1600) :
+    (n : Nat) :
     laneBit (xorStep st (b, L)) n = (laneBit st n ^^ (decide (n / 8 = L) && b.toNat.testBit (n % 8))) := by
   unfold xorStep
   rw [laneBit_set!]
@@ -147,9 +147,9 @@ theorem laneBit_xorStep (st : Array UInt64) (hs : st.size = 25) (b : UInt8) (L :
 theorem xorStep_size (st : Array UInt64) (bi : UInt8 × Nat) : (xorStep st bi).size = st.size := by
   simp [xorStep]
 
-/-- **Absorbing at bit level.** -/
-theorem laneBit_xorBytes (st : Array UInt64) (hs : st.size = 25) (bs : List UInt8) (hb : bs.length ≤ 136)
-    (n : Nat) (hn : n < 1600) :
+/-- **Absorbing at bit level.** Any block that fits the 25 lanes, at either SHAKE rate. -/
+theorem laneBit_xorBytes (st : Array UInt64) (hs : st.size = 25) (bs : List UInt8) (hb : bs.length ≤ 200)
+    (n : Nat) :
     laneBit (xorBytes st bs) n =
       (laneBit st n ^^ (decide (n / 8 < bs.length) && (bs.getD (n / 8) 0).toNat.testBit (n % 8))) := by
   have key : ∀ k, k ≤ bs.length →
@@ -168,7 +168,7 @@ theorem laneBit_xorBytes (st : Array UInt64) (hs : st.size = 25) (bs : List UInt
       simp only [List.zipIdx_cons, List.zipIdx_nil, List.foldl_cons, List.foldl_nil, Nat.zero_add,
         List.length_take, show min k bs.length = k by omega]
       refine ⟨by rw [xorStep_size, hsz], ?_⟩
-      rw [laneBit_xorStep _ hsz _ _ (by omega) n hn, hbit]
+      rw [laneBit_xorStep _ hsz _ _ (by omega) n, hbit]
       by_cases hnk : n / 8 = k
       · simp only [hnk, Nat.lt_irrefl, decide_false, Bool.false_and, Bool.xor_false, decide_true,
           Bool.true_and, show k < k + 1 by omega]

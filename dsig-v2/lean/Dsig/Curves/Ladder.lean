@@ -125,7 +125,7 @@ theorem dblBlock_eval (w : Nat → BitVec 64) {vs : List F} {q : List Nat}
         edDbl (ptAt vs q) := by
   match q, hql with
   | [a, b, c, d], _ =>
-    have e := evalProg_relocate w (ins := [a, b, c, d]) (vs := vs) hq dblProg [] (by simpa using dblProg_wf)
+    have e := evalProg_relocate w (ins := [a, b, c, d]) (vs := vs) hq dblProg []
     simp only [List.append_nil] at e
     refine ⟨_, e, ?_, ?_⟩
     · simp [evalProg_length, dblProg]
@@ -144,7 +144,6 @@ theorem addBlock_eval (w : Nat → BitVec 64) {vs : List F} {pq : List Nat}
   match pq, hql with
   | [a, b, c, d, a', b', c', d'], _ =>
     have e := evalProg_relocate w (ins := [a, b, c, d, a', b', c', d']) (vs := vs) hq addProg []
-      (by simpa using addProg_wf)
     simp only [List.append_nil] at e
     refine ⟨_, e, ?_, ?_⟩
     · simp [evalProg_length, addProg]

@@ -1,4 +1,5 @@
 import Dsig.Curves.FpOps
+import Dsig.Curves.Reloc
 
 /-!
 # `Dsig.Curves.FieldProg` — straight-line programs over `GF(2^255 - 19)`, compiled to `SLBC`
@@ -350,44 +351,27 @@ def FOp.reloc (f : Nat → Nat) : FOp → FOp
 def relocate (ins : List Nat) (n : Nat) (ops : List FOp) : List FOp := ops.map (FOp.reloc (relocReg ins n))
 
 theorem relocReg_getD {ins : List Nat} {vs out : List (Fin q)} (hn : ∀ i ∈ ins, i < vs.length)
-    {r : Nat} (hr : r < ins.length + out.length) :
-    (vs ++ out).getD (relocReg ins vs.length r) 0 = (ins.map (fun i => vs.getD i 0) ++ out).getD r 0 := by
-  simp only [relocReg, List.getD_eq_getElem?_getD]
-  by_cases h : r < ins.length
-  · rw [if_pos h]
-    have hlt : ins[r] < vs.length := hn _ (List.getElem_mem h)
-    simp only [List.getElem?_eq_getElem h, Option.getD_some]
-    rw [List.getElem?_append_left hlt, List.getElem?_append_left (by simpa using h)]
-    simp [h]
-  · rw [if_neg h, List.getElem?_append_right (by omega), List.getElem?_append_right (by simp; omega)]
-    simp only [List.length_map]
-    congr 2
-    omega
+    {r : Nat} :
+    (vs ++ out).getD (relocReg ins vs.length r) 0 = (ins.map (fun i => vs.getD i 0) ++ out).getD r 0 :=
+  getD_relocReg (out := out) hn r 0
 
 theorem evalOp_reloc {w : Nat → BitVec 64} {ins : List Nat} {vs out : List (Fin q)}
-    (hn : ∀ i ∈ ins, i < vs.length) {op : FOp} (hwf : op.WF (ins.length + out.length)) :
+    (hn : ∀ i ∈ ins, i < vs.length) {op : FOp} :
     evalOp w (vs ++ out) (op.reloc (relocReg ins vs.length)) =
       evalOp w (ins.map (fun i => vs.getD i 0) ++ out) op := by
-  cases op with
-  | add i j => simp only [FOp.reloc, evalOp, relocReg_getD hn hwf.1, relocReg_getD hn hwf.2]
-  | sub i j => simp only [FOp.reloc, evalOp, relocReg_getD hn hwf.1, relocReg_getD hn hwf.2]
-  | mul i j => simp only [FOp.reloc, evalOp, relocReg_getD hn hwf.1, relocReg_getD hn hwf.2]
-  | const c => rfl
-  | sel s k i j => simp only [FOp.reloc, evalOp, relocReg_getD hn hwf.2.1, relocReg_getD hn hwf.2.2]
+  cases op <;> simp only [FOp.reloc, evalOp, relocReg_getD hn]
 
 /-- **Relocation.** A block placed after `n = vs.length` registers appends exactly the values
 the block computes on its inputs' values. -/
 theorem evalProg_relocate (w : Nat → BitVec 64) {ins : List Nat} {vs : List (Fin q)}
     (hn : ∀ i ∈ ins, i < vs.length) : ∀ (ops : List FOp) (out : List (Fin q)),
-    ProgWF (ins.length + out.length) ops →
     evalProg w (vs ++ out) (ops.map (FOp.reloc (relocReg ins vs.length))) =
       vs ++ (evalProg w (ins.map (fun i => vs.getD i 0) ++ out) ops).drop ins.length
-  | [], out, _ => by simp [evalProg]
-  | op :: ops, out, hwf => by
+  | [], out => by simp [evalProg]
+  | op :: ops, out => by
     simp only [List.map_cons, evalProg]
-    rw [evalOp_reloc hn hwf.1]
+    rw [evalOp_reloc hn]
     have := evalProg_relocate w hn ops (out ++ [evalOp w (ins.map (fun i => vs.getD i 0) ++ out) op])
-      (by simpa [Nat.add_assoc] using hwf.2)
     rw [List.append_assoc vs out, this]
     simp only [List.append_assoc]
 

@@ -279,6 +279,7 @@ theorem rvOk_of (hp : ∀ j, j < 2 ^ M.τ → M.rd j < 2 ^ M.k) (u : List R) (hu
   rw [hlane] at hy
   exact (M.Rv_at j y hy).symm
 
+omit hlw in
 /-- The second claim is the key claim. -/
 theorem keyOk_of (hp : ∀ j, j < 2 ^ M.τ → M.key j < 2 ^ M.k) (u z : List R) (hz : z.length = 6)
     (h : LinClaim.Holds (wtab M.host) (gather M.k M.τ one (V.r6 M.inst u) M.key z, M.inst.keyAt M.tabs (V.rowM M.inst P.tw u) z)) :
@@ -464,7 +465,7 @@ theorem memPort_count (h2 : Char2 R) (S : List R) (hS : S.Nodup) (node : Nat →
       · exact M.rvOk_of P hlw (fun j hj => (hpos j hj).2.1) _ hul (hall _ (by simp [claims]))
       · show ¬ q < 0
         omega
-      · exact M.keyOk_of P hlw (fun j hj => (hpos j hj).1) _ _ hzl (hall _ (by simp [claims]))
+      · exact M.keyOk_of P (fun j hj => (hpos j hj).1) _ _ hzl (hall _ (by simp [claims]))
     have hlen : ∀ c ∈ M.claims P (w.take M.inst.a7) (w.drop M.inst.a7), ∀ t ∈ c.1, t.2.length = 6 + M.k := by
       intro c hc t ht
       simp only [claims, List.mem_cons, List.not_mem_nil, or_false] at hc

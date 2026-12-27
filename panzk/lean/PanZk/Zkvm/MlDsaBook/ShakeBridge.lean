@@ -19,7 +19,7 @@ open PanZk.Zkvm.SolanaSquared.Book (Word w64)
 open PanZk.Keccak.Keccak256Slab (keccakFArray_bridge)
 open Dsig.Compiler.SlabKeccak (stateBits keccakF keccakFRounds_congr)
 open Dsig.Emit.MlDsa (ofBits laneBit ofBits_size laneBit_ofBits ofBits_congr ofBits_laneBit
-  xorStep xorStep_size xorBytes xorBytes_eq xorBytes_size laneBit_xorStep stateByte
+  xorBytes xorBytes_size laneBit_xorBytes stateByte
   stateByte_testBit zeroState shakePad chunks shakeAbsorb shakeSqueeze shake shake128 shake256)
 
 set_option autoImplicit false
@@ -109,38 +109,10 @@ theorem iterK_succ_right : ∀ k st, iterK (k + 1) st = Dsig.Emit.MlDsa.keccakF 
 /-- Absorbing at bit level for any block up to 200 bytes (covers both SHAKE256 rate 136 and
 SHAKE128 rate 168). -/
 theorem laneBit_xorBytes_le200 (st : Array UInt64) (hs : st.size = 25) (bs : List UInt8)
-    (hb : bs.length ≤ 200) (n : Nat) (hn : n < 1600) :
+    (hb : bs.length ≤ 200) (n : Nat) :
     laneBit (xorBytes st bs) n =
-      (laneBit st n ^^ (decide (n / 8 < bs.length) && (bs.getD (n / 8) 0).toNat.testBit (n % 8))) := by
-  have key : ∀ k, k ≤ bs.length →
-      ((bs.take k).zipIdx.foldl xorStep st).size = 25 ∧
-      laneBit ((bs.take k).zipIdx.foldl xorStep st) n =
-        (laneBit st n ^^ (decide (n / 8 < k) && (bs.getD (n / 8) 0).toNat.testBit (n % 8))) := by
-    intro k
-    induction k with
-    | zero => intro _; simp [hs]
-    | succ k ih =>
-      intro hk
-      obtain ⟨hsz, hbit⟩ := ih (by omega)
-      have hget : bs[k]? = some (bs.getD k 0) := by
-        simp [List.getD, List.getElem?_eq_getElem (show k < bs.length by omega)]
-      rw [List.take_add_one, hget, Option.toList_some, List.zipIdx_append, List.foldl_append]
-      simp only [List.zipIdx_cons, List.zipIdx_nil, List.foldl_cons, List.foldl_nil, Nat.zero_add,
-        List.length_take, show min k bs.length = k by omega]
-      refine ⟨by rw [xorStep_size, hsz], ?_⟩
-      rw [laneBit_xorStep _ hsz _ _ (by omega) n hn, hbit]
-      by_cases hnk : n / 8 = k
-      · simp only [hnk, Nat.lt_irrefl, decide_false, Bool.false_and, Bool.xor_false, decide_true,
-          Bool.true_and, show k < k + 1 by omega]
-      · by_cases hlt : n / 8 < k
-        · simp only [hnk, decide_false, Bool.false_and, Bool.xor_false, hlt, decide_true,
-            show n / 8 < k + 1 by omega]
-        · simp only [hnk, decide_false, Bool.false_and, Bool.xor_false, hlt,
-            show ¬ n / 8 < k + 1 by omega]
-  have := (key bs.length (Nat.le_refl _)).2
-  rw [List.take_length] at this
-  rw [xorBytes_eq]
-  exact this
+      (laneBit st n ^^ (decide (n / 8 < bs.length) && (bs.getD (n / 8) 0).toNat.testBit (n % 8))) :=
+  laneBit_xorBytes st hs bs hb n
 
 theorem stateByte_stateWords (s : Nat → Word) (i : Nat) (hi : i < 200) :
     stateByte (stateWords s) i = wordByte (s (i / 8)) (i % 8) := by
@@ -158,7 +130,7 @@ theorem xorBytes_stateWords (s : Nat → Word) (blk : List UInt8) (w : Nat → W
   rw [← ofBits_laneBit (xorBytes (stateWords s) blk) (by rw [xorBytes_size, stateWords_size])]
   apply ofBits_congr
   intro n hn
-  rw [laneBit_xorBytes_le200 _ (stateWords_size s) blk hlen n hn, stateWords,
+  rw [laneBit_xorBytes_le200 _ (stateWords_size s) blk hlen n, stateWords,
     laneBit_ofBits _ n hn]
   unfold stateBits
   rw [BitVec.getLsbD_xor]

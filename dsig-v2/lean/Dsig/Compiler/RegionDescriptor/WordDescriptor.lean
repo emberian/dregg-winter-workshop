@@ -856,16 +856,11 @@ theorem bit_and_finish (E : String → Int) (vx vy X0 X1 X2 X3 Y0 Y1 Y2 Y3 : Nat
     (hq : E "qand" = ((1 : Nat) : Int)) (g1 : evalZ E gAndLo.expr % (p61 : Int) = 0)
     (g2 : evalZ E gAndHi.expr % (p61 : Int) = 0)
     (ho : ∀ col ∈ ["o0", "o1", "o2", "o3"], 0 ≤ E col ∧ E col < 65536)
-    (ha : ∀ col ∈ ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"], 0 ≤ E col)
     (k0 : E "a0" + 256 * E "a1" = ((X0 &&& Y0 : Nat) : Int)) (k1 : E "a2" + 256 * E "a3" = ((X1 &&& Y1 : Nat) : Int))
     (k2 : E "a4" + 256 * E "a5" = ((X2 &&& Y2 : Nat) : Int)) (k3 : E "a6" + 256 * E "a7" = ((X3 &&& Y3 : Nat) : Int))
-    (ex0 : E "x0" + 65536 * E "x1" = ((X0 + 65536 * X1 : Nat) : Int))
-    (ex1 : E "x2" + 65536 * E "x3" = ((X2 + 65536 * X3 : Nat) : Int))
-    (ey0 : E "y0" + 65536 * E "y1" = ((Y0 + 65536 * Y1 : Nat) : Int))
-    (ey1 : E "y2" + 65536 * E "y3" = ((Y2 + 65536 * Y3 : Nat) : Int))
     (hvx : vx = X0 + 65536 * X1 + 4294967296 * (X2 + 65536 * X3))
     (hvy : vy = Y0 + 65536 * Y1 + 4294967296 * (Y2 + 65536 * Y3))
-    (tx0 : X0 < 65536) (tx1 : X1 < 65536) (tx2 : X2 < 65536) (tx3 : X3 < 65536)
+    (tx0 : X0 < 65536) (tx1 : X1 < 65536) (tx2 : X2 < 65536)
     (ty0 : Y0 < 65536) (ty1 : Y1 < 65536) (ty2 : Y2 < 65536) (ty3 : Y3 < 65536) :
     E "o0" + 65536 * E "o1" + 4294967296 * (E "o2" + 65536 * E "o3") = ((evalBOp .and vx vy : Nat) : Int) := by
   simp only [gAndLo, gAndHi, wGate, andHalf, lo2, evalZ, evalZAdd, evalZMul, hq, Int.mul_one, Int.add_zero] at g1 g2
@@ -873,14 +868,6 @@ theorem bit_and_finish (E : String → Int) (vx vy X0 X1 X2 X3 Y0 Y1 Y2 Y3 : Nat
   have o1 := ho "o1" (by decide)
   have o2 := ho "o2" (by decide)
   have o3 := ho "o3" (by decide)
-  have a0 := ha "a0" (by decide)
-  have a1 := ha "a1" (by decide)
-  have a2 := ha "a2" (by decide)
-  have a3 := ha "a3" (by decide)
-  have a4 := ha "a4" (by decide)
-  have a5 := ha "a5" (by decide)
-  have a6 := ha "a6" (by decide)
-  have a7 := ha "a7" (by decide)
   have la0 := and_lt_65536 X0 Y0 ty0
   have la1 := and_lt_65536 X1 Y1 ty1
   have la2 := and_lt_65536 X2 Y2 ty2
@@ -1273,13 +1260,10 @@ theorem wSat_values (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24) 
       have ix := ih x hw1 (by omega)
       have iy := ih y hw2 (by omega)
       unfold WCircuit.eval at ix iy
-      have hbx := evalW_lt pin c.gates x
-      have hby := evalW_lt pin c.gates y
-      simp only [W64] at hbx hby
       obtain ⟨⟨x0a, x0b⟩, ⟨x1a, x1b⟩, ⟨x2a, x2b⟩, ⟨x3a, x3b⟩, xe⟩ := hx
       obtain ⟨⟨y0a, y0b⟩, ⟨y1a, y1b⟩, ⟨y2a, y2b⟩, ⟨y3a, y3b⟩, ye⟩ := hy
       obtain ⟨k0, k1, k2, k3⟩ := wAndRow c pub wit hfit hsat r hrN
-      obtain ⟨hvx, tx0, tx1, tx2, tx3⟩ := toNat_limbs _ _ _ _ _ ⟨x0a, x0b⟩ ⟨x1a, x1b⟩ ⟨x2a, x2b⟩ ⟨x3a, x3b⟩
+      obtain ⟨hvx, tx0, tx1, tx2, -⟩ := toNat_limbs _ _ _ _ _ ⟨x0a, x0b⟩ ⟨x1a, x1b⟩ ⟨x2a, x2b⟩ ⟨x3a, x3b⟩
         (xe.trans ix)
       obtain ⟨hvy, ty0, ty1, ty2, ty3⟩ := toNat_limbs _ _ _ _ _ ⟨y0a, y0b⟩ ⟨y1a, y1b⟩ ⟨y2a, y2b⟩ ⟨y3a, y3b⟩
         (ye.trans iy)
@@ -1290,9 +1274,7 @@ theorem wSat_values (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24) 
         (fun col h => ⟨rowZ_nonneg _ _ _ _ _, hR r hrN col (by
           simp only [List.mem_cons, List.not_mem_nil, or_false] at h
           rcases h with rfl | rfl | rfl | rfl <;> decide)⟩)
-        (fun col _ => rowZ_nonneg _ _ _ _ _) k0 k1 k2 k3 (pair_toNat _ _ x0a x1a) (pair_toNat _ _ x2a x3a)
-        (pair_toNat _ _ y0a y1a) (pair_toNat _ _ y2a y3a) hvx hvy
-        tx0 tx1 tx2 tx3 ty0 ty1 ty2 ty3
+        k0 k1 k2 k3 hvx hvy tx0 tx1 tx2 ty0 ty1 ty2 ty3
     | or x y =>
       have q2 := wSel2 c pub wit r hrN
       rw [hopt, hgr] at q2

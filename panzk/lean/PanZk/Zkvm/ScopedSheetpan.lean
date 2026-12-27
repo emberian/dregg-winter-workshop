@@ -385,7 +385,6 @@ structure ReceiptLowering (B : Nat) (P : SlabPlan) (bundles : Pcs ReceiptChainSt
     2 ^ copData.nW
   termsW : Dsig.Compiler.SlabWordAndCop.TermsIn copData.kW
     (Dsig.Compiler.SlabWordAndCop.andRowsOf (sheetpanReceiptBatchCircuit B) P)
-  countM : P.mulSlots.length ≤ 2 ^ copData.nM
   nQ : ∀ col, col < P.columns.length →
     Dsig.Compiler.SlabShoutCop.colQueries P col ≤ 2 ^ copData.lnOf col
   win : ∀ cur h root,
@@ -470,7 +469,7 @@ theorem receipt_contract
   obtain ⟨q, mem, prev, next, parent⟩ := lower.link cur h root ok logged holds
   obtain ⟨mulBit, maskBit, hsegM, hmaskM, hposM⟩ := lower.mulMask cur h root
   rcases receipt_hslab_or_copBad B P lower.plan (claims vk genesis cur h root).pubIo
-      (lower.split vk genesis cur h root).1 copData lower.rowsW lower.termsW lower.countM
+      (lower.split vk genesis cur h root).1 copData lower.rowsW lower.termsW
       lower.nQ (lower.win cur h root) (bundles vk genesis cur h root).wTable
       (lower.layW cur h root) mulBit maskBit hsegM hmaskM hposM
       (lower.arena cur h root) (lower.val cur h root) (lower.addr cur h root)

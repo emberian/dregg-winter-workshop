@@ -191,7 +191,8 @@ theorem kin_chain (hK : KeccakPermutationRelation pub wit) (msg : List UInt8) (h
     intro n hn
     have hr : 2048 * 0 + n < 32768 := by omega
     rw [kin_bit hsat _ hr]
-    rw [laneBit_xorBytes _ (hsz 0) _ (Nat.le_of_eq (padBlock_length msg 0 7 hplen (by decide))) n hn,
+    rw [laneBit_xorBytes _ (hsz 0) _
+      (Nat.le_trans (Nat.le_of_eq (padBlock_length msg 0 7 hplen (by decide))) (by decide)) n,
       padBlock_length msg 0 7 hplen (by decide)]
     have hx : kinXor ((2048 * 0 + n) / 2048) ((2048 * 0 + n) % 2048) = false := by
       unfold kinXor; simp; omega
@@ -218,8 +219,9 @@ theorem kin_chain (hK : KeccakPermutationRelation pub wit) (msg : List UInt8) (h
     have hdiv : (2048 * (p + 1) + n) / 2048 = p + 1 := by omega
     have hmod : (2048 * (p + 1) + n) % 2048 = n := by omega
     rw [kin_bit hsat _ hr]
-    rw [laneBit_xorBytes _ (hsz (p + 1)) _ (Nat.le_of_eq (padBlock_length msg (p + 1) 7 hplen (by omega)))
-      n hn, padBlock_length msg (p + 1) 7 hplen (by omega)]
+    rw [laneBit_xorBytes _ (hsz (p + 1)) _
+      (Nat.le_trans (Nat.le_of_eq (padBlock_length msg (p + 1) 7 hplen (by omega))) (by decide)) n,
+      padBlock_length msg (p + 1) 7 hplen (by omega)]
     have hx : kinXor ((2048 * (p + 1) + n) / 2048) ((2048 * (p + 1) + n) % 2048) = true := by
       rw [hdiv, hmod]; unfold kinXor; simp; omega
     simp only [hx, ite_true]
@@ -302,8 +304,9 @@ theorem kin_sib (hK : KeccakPermutationRelation pub wit) :
   have hr : 2048 * 7 + n < 32768 := by omega
   have hdiv : (2048 * 7 + n) / 2048 = 7 := by omega
   have hmod : (2048 * 7 + n) % 2048 = n := by omega
-  rw [kin_bit hsat _ hr, laneBit_xorBytes _ rfl _ (Nat.le_of_eq (padBlock_length _ 0 1 hplen (by decide)))
-    n hn, padBlock_length _ 0 1 hplen (by decide)]
+  rw [kin_bit hsat _ hr, laneBit_xorBytes _ rfl _
+    (Nat.le_trans (Nat.le_of_eq (padBlock_length _ 0 1 hplen (by decide))) (by decide)) n,
+    padBlock_length _ 0 1 hplen (by decide)]
   have hz : laneBit zeroState n = false := by simp [zeroState, laneBit, Array.getD]
   rw [hz, Bool.false_xor]
   by_cases h384 : n < 384

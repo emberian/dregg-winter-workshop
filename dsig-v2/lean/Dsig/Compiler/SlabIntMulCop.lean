@@ -233,11 +233,10 @@ theorem slotRow_sat (L : Nat) (seg : Nat → BitVec 64) (k : Nat) (hk : k < L) :
 set_option exponentiation.threshold 512 in
 /-- **The relation gives `IntMulHolds`.** The multiplier's segment `sM` is a table of bits
 `mulBit` and its mask `sK` a table of bits `maskBit` (`hseg`, `hmask`); slot `x`'s run `ρ` has its
-bit `b` at `P.mulPos x ρ b` (`hpos`); the slots are the plan's rows (`hcount`). Then every slot's
-product holds over the naturals. -/
+bit `b` at `P.mulPos x ρ b` (`hpos`). The relation already covers every slot, so its product
+holds over the naturals. The converse below needs the segment capacity bound. -/
 theorem intMul_holds_of_relation (P : SlabPlan) (wTable : Nat → GF2_64) (n sM sK : Nat)
     (V : Nat → List Bool → E) (mulBit maskBit : Nat → Bool)
-    (hcount : P.mulSlots.length ≤ 2 ^ n)
     (hseg : ∀ y, y < 2 ^ (6 + (slotPlan P.mulSlots.length n).m) →
       segTab (6 + (slotPlan P.mulSlots.length n).m) (V sM) y = bitVal (mulBit y))
     (hmask : ∀ y, y < 2 ^ (6 + (slotPlan P.mulSlots.length n).mm) →

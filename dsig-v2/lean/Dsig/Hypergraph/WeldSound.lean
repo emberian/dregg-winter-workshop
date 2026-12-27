@@ -981,14 +981,13 @@ theorem armActs_good (nz : Nat) (act : Option Nat) : Good (armActs nz act) := by
     exact ⟨e1.trans e2, i2⟩
 
 theorem armActs_sound (nz : Nat) (act : Option Nat) (st : LSt) (hi : Inv st) (v : Assign)
-    (hs : Sat (armActs nz act st).2 v) (hon : On v act) (hb : IsBit v nz) :
+    (hs : Sat (armActs nz act st).2 v) (hon : On v act) :
     (iv (v nz) = 1 → On v (some (armActs nz act st).1.1)) ∧
     (iv (v nz) = 0 → On v (some (armActs nz act st).1.2)) := by
-  simp only [On, IsBit] at hb ⊢
+  simp only [On]
   cases act with
   | none =>
     simp only [armActs] at hs ⊢
-    have i1 := (oneW_good st hi).2
     have hone := oneW_val st hi v (Sat.of_ext (subW_ext _ _ _) hs)
     have h := subW_val _ nz _ v hs
     rw [hone, iv_one] at h
@@ -1064,7 +1063,7 @@ theorem mergeL_sound (nz : Nat) (v : Assign) (hb : IsBit v nz) :
         rw [if_neg hw] at hs
         have i1 := (muxW_good nz t.wire e.wire st hi).2
         have hsm : Sat (muxW nz t.wire e.wire st).2 v := Sat.of_ext (mergeL_good nz ts es _ i1).1 hs
-        have hmux := muxW_sound nz t.wire e.wire st hi v hsm hb
+        have hmux := muxW_sound nz t.wire e.wire st v hsm hb
         refine .cons ⟨?_, hbits⟩ (mergeL_sound nz v hb ts es yr _ i1 hs (by simpa using hl)
           (fun h => (hty h).2) (fun h => (hey h).2))
         show (v (muxW nz t.wire e.wire st).1).val = _
@@ -1465,7 +1464,7 @@ theorem lowerNode_sound : ∀ (n : Node) (ins : List Lv) (act : Option Nat) (val
     obtain ⟨P, hP, hrp⟩ := getL_sound v ins xs vals ys hin hv pred p hp
     obtain ⟨zs, hzs, hrz⟩ := mapM_getL_sound v ins xs vals ys hin hv args argv ha
     obtain ⟨hbit, hnz⟩ := nonzeroH_sound p act st hi v P hs1 hon hrp
-    obtain ⟨hat, hae⟩ := armActs_sound s1.1 act s1.2 i1 v hs2 hon hbit
+    obtain ⟨hat, hae⟩ := armActs_sound s1.1 act s1.2 i1 v hs2 hon
     have hl : tv.length = ev.length := by simpa using hlen
     by_cases hP0 : P.asWord ≠ 0
     · have h1 : iv (v s1.1) = 1 := hnz.mpr hP0
