@@ -194,11 +194,11 @@ theorem below_top {b b' : Build} {l : List Step} {k : Nat} (g : Grown b b' l k) 
     b'.next ≤ b'.top := by rw [g.next, g.top]; exact Nat.le_max_right _ _
 
 theorem hash_wp {p : Plan} {one naught claim : Nat} {b : Build} {Q : Nat × Nat → Build → Prop}
-    (hone : one + 24 ≤ b.next) (hr : b.next + 24 * hashRooms p ≤ input)
+    (hr : b.next + 24 * hashRooms p ≤ input)
     (hm : b.marks = false) (ht : b.next ≤ b.top)
     (k : ∀ t, HashGrown p one naught claim b t → Q (b.next, b.next + 24 * p.n) t) :
     wpG (hashPart p one naught claim) Q b := by
-  obtain ⟨e, g⟩ := hashPart_run p one naught claim b hone hr hm ht
+  obtain ⟨e, g⟩ := hashPart_run p one naught claim b hr hm ht
   unfold wpG
   rw [e]
   exact k _ g
@@ -232,7 +232,7 @@ private theorem made (p : Plan) (name : List UInt64) (hk : p.nch ≤ 12) :
   rw [wpG_bind, wpG_mark, m₂, ite_eq_right Bool.false_ne_true, wpG_bind]
   have hr : b₂.next + 24 * hashRooms p ≤ input := by
     unfold hashRooms bodyRooms Plan.n; omega
-  refine hash_wp (p := p) (by change cellsN + 24 ≤ b₂.next; omega) hr m₂ (below_top g₂) fun b₃ g₃ => ?_
+  refine hash_wp (p := p) hr m₂ (below_top g₂) fun b₃ g₃ => ?_
   have n₃ : b₃.next = readN p := by rw [g₃.next, n₂]; rfl
   have m₃ : b₃.marks = false := g₃.marks.trans m₂
   have t₃ : b₃.next ≤ b₃.top := by rw [g₃.next, g₃.top]; unfold hashRooms; omega

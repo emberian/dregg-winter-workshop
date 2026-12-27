@@ -104,7 +104,7 @@ theorem offsetOf_none {r : MemRegion} {a n : UInt64} (h : ¬ (r.vaddr.toNat ≤ 
     a.toNat - r.vaddr.toNat + n.toNat ≤ r.data.size)) : r.offsetOf a n = none := by
   rw [offsetOf_eq, ite_eq_right h]
 
-theorem byte_stack (F : Flat g) {x : UInt64} (h : 0x200000000 ≤ x.toNat ∧ x.toNat < 0x200000000 + g.stack.data.size) :
+theorem byte_stack {x : UInt64} (h : 0x200000000 ≤ x.toNat ∧ x.toNat < 0x200000000 + g.stack.data.size) :
     (memOf g).byte x = g.stack.data.get! (x.toNat - 0x200000000) := by
   simp only [memOf, inStack, ite_eq_left h]
 
@@ -148,7 +148,7 @@ theorem resolve_flat {cfg : AgaveConfig} (hg : cfg.enableStackFrameGaps = false)
       offsetOf_some (by rw [vS]; omega) (by rw [vS]; omega)
     rw [e]
     refine ⟨_, _, rfl, by rw [vS]; omega, fun i hi => ?_⟩
-    rw [byte_stack F (by rw [hk i hi]; omega), hk i hi, vS]
+    rw [byte_stack (by rw [hk i hi]; omega), hk i hi, vS]
     exact congrArg _ (by omega)
   · have e1 : g.stack.offsetOf a n = none := offsetOf_none (by rw [vS]; omega)
     have e : g.input.offsetOf a n = some (a.toNat - g.input.vaddr.toNat) :=
@@ -246,7 +246,7 @@ theorem locate_flat {cfg : AgaveConfig} (hg : cfg.enableStackFrameGaps = false) 
       by_cases hr : (d.region g).vaddr.toNat ≤ x.toNat ∧ x.toNat < (d.region g).vaddr.toNat + (d.region g).data.size
       · rw [ite_eq_left hr, hout _ (by omega) (by rw [hsub] at hin; omega)]
         rcases hd with rfl | rfl | rfl
-        · simp only [SliceDst.region] at hr ⊢; rw [byte_stack F (by rw [F.stack] at hr; simpa using hr), F.stack]; rfl
+        · simp only [SliceDst.region] at hr ⊢; rw [byte_stack (by rw [F.stack] at hr; simpa using hr), F.stack]; rfl
         · simp only [SliceDst.region] at hr ⊢; rw [byte_input F (by rw [F.input] at hr; simpa using hr), F.input]; rfl
         · simp only [SliceDst.region] at hr ⊢; rw [byte_heap F (by rw [F.heap] at hr; simpa using hr), F.heap]; rfl
       · rw [ite_eq_right hr]

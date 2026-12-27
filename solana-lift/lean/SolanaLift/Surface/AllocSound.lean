@@ -28,19 +28,21 @@ theorem slot_addr {i : Nat} (h : i < 64) : oS (frame + off (slotOff i)) = 4096 -
 
 section
 variable {m : GuestMem} (F : Flat m) (big : 4096 ≤ m.stack.data.size) {i : Nat} (h : i < 64)
-include F big h
+include big h
 
 theorem slot_in : inS m .b8 (frame + off (slotOff i)) := by
   have := slot_addr h
   simp only [inS, show len .b8 = 8 from rfl]; omega
 
+include F
+
 theorem slot_load : m.load .b8 (frame + off (slotOff i)) = some (slotVal m i) := by
-  rw [load_S F (slot_in F big h), (slot_addr h).1]; rfl
+  rw [load_S F (slot_in big h), (slot_addr h).1]; rfl
 
 /-- A store to a word of the stack. -/
 theorem slot_store (v : UInt64) : ∃ m', m.store .b8 (frame + off (slotOff i)) v = some m' ∧ Flat m' ∧ 4096 ≤ m'.stack.data.size ∧
     m'.input = m.input ∧ m'.heap = m.heap ∧ m'.rodata = m.rodata ∧ slotVal m' i = v ∧ ∀ j, j < 64 → j ≠ i → slotVal m' j = slotVal m j := by
-  have e := store_S F v (slot_in F big h)
+  have e := store_S F v (slot_in big h)
   obtain ⟨F', s, _, _, _⟩ := store_shape F e
   rw [(slot_addr h).1] at e F' s
   have v1 : slotVal (upS m (writeBytesLE m.stack.data (4096 - 8 * (i + 1)) .b8 v)) i = v := by

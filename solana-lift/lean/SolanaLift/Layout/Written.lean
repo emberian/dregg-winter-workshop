@@ -151,7 +151,7 @@ theorem write_one (ix : s.ctx.instr = instr ∧ t.ctx.instr = instr) (dep : s.ct
   obtain ⟨rh', hr1, hr2, hr3, -⟩ := E.parts _ _ hrh.1
   obtain ⟨rd', hd1, -, -, hd4⟩ := E.parts _ _ hrd
   obtain rfl := hd4 ⟨d, j, p.data, p.dataOf.2.1⟩
-  obtain ⟨a', b', q1, q2, q3, q4, q5⟩ := rest_one (s := s) old small C2 U U' p hG cp gn2 ⟨hr1, hr3.trans hrh.2.1, hr2.trans hrh.2.2⟩ hd1 tidy al lo dep.2 c t' (by omega) run
+  obtain ⟨a', b', q1, q2, q3, q4, q5⟩ := rest_one (s := s) old small C2 U U' p hG cp gn2 ⟨hr1, hr3.trans hrh.2.1, hr2.trans hrh.2.2⟩ hd1 tidy al lo c t' (by omega) run
   have sd4 : a2.resizeDelta = a.resizeDelta := k2.trans k1
   have E3 : Evo regions b2 b' ∧ ∀ l : Loc, (∀ i, l.region ≠ .input i) → (ca'.len.region ≠ l.region ∨ l.off + 8 ≤ ca'.len.off ∨ ca'.len.off + 8 ≤ l.off) → b'.load l 8 = b2.load l 8 := by
     rcases q5 with rfl | rfl

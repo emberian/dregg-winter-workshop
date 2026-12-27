@@ -129,7 +129,7 @@ theorem came_left (o : c.Older) (l : c.Clean) {s s' : VmState} {e e' : InvokeCtx
     obtain ⟨a1, a2, -⟩ := K.allowed.first a' (by simpa using Array.mem_of_getElem? ga)
     obtain ⟨b1, b2, -⟩ := K.allowed.first b' (by simpa using Array.mem_of_getElem? gb)
     rw [ca.index, cb.index] at e ⊢
-    exact fresh_one l.named.few a1 b1 a2 b2 e
+    exact fresh_one a1 b1 a2 b2 e
   have copies : ∀ ca ∈ cas, ca.indexInCaller < c.instr.accounts.size ∧ Layout.Fresh c.instr ca.indexInCaller ∧ (∃ j, j < (s.getReg 3).toNat ∧ Copy_ s.mem (seen c s e).memCfg (s.getReg 2).toNat (hd c.table c.instr ca.indexInCaller) (acctOf c.table c.instr ca.indexInCaller).data.size ca.indexInCaller j ca.writable (claimed s.mem ca) ca) ∧
       ∃ x, e.txn.accounts[idxOf c.instr ca.indexInCaller]? = some x := fun ca m => by
     obtain ⟨_, j, n, a, x, _, ga, hx, -, hj, C⟩ := K.taken.each ca m

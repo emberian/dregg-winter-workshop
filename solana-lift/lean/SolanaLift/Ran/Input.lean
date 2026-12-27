@@ -146,7 +146,7 @@ theorem place_one (res : Resolves T instr) (few : ∀ j, j < instr.accounts.size
     · have := near_lt (T := T) res c (by omega); omega
   · intro e
     unfold placeOf
-    rw [fresh_one few (by omega) (by omega) a2 b2 (a3.trans (e.trans b3.symm))]
+    rw [fresh_one (by omega) (by omega) a2 b2 (a3.trans (e.trans b3.symm))]
 
 /-- **The record of an account** is in the buffer where it is named first. -/
 theorem record_there {cfg : Svm.SerializeCfg} {pk : Svm.Pubkey} {j : Nat} (hj : j < instr.accounts.size) (f : Fresh instr j) {a : Svm.Account} {k : Svm.Pubkey} (ha : T.accounts[idxOf instr j]? = some a) (hk : T.keys[idxOf instr j]? = some k) :

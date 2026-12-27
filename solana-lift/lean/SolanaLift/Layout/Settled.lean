@@ -85,7 +85,7 @@ theorem settled (K : Known T₀ instr regions metas) {amb : Nat → Prop} {T T' 
     obtain ⟨r', e1, -, -, e4⟩ := I.evo.parts _ _ hr
     obtain rfl := e4 ⟨d, j, p.data, p.dataOf.2.1⟩
     have dx := (looked j m h d _ x hj fj p hr hx).1
-    have idx : ∀ (q : Nat) (e : Entry), es[q]? = some e → idxOf instr e.j = idxOf instr j → e.j = j := fun q e he c => fresh_one K.few (fresh_es q e he).1 hj (fresh_es q e he).2.1 fj c
+    have idx : ∀ (q : Nat) (e : Entry), es[q]? = some e → idxOf instr e.j = idxOf instr j → e.j = j := fun q e he c => fresh_one (fresh_es q e he).1 hj (fresh_es q e he).2.1 fj c
     by_cases en : ∃ (q : Nat) (e : Entry), es[q]? = some e ∧ e.j = j
     · obtain ⟨q, e, he, ej⟩ := en
       have hq := (Array.getElem?_eq_some_iff.1 he).1

@@ -322,7 +322,7 @@ structure DrawInv (M : Bytes) (D drawn t : Nat) (F : UInt64) (q : Nat) (u : St) 
   tab : ∀ n, n < q → get64 u.mem.byte (adr (drawn + 8 * n)) = adr (drawWord M n % 2 ^ D * 256 + n + 1)
   frame : ∀ z, ¬ InStack z → ¬ Within heap 32 z → ¬ Within slices 32 z → ¬ Within drawn (8 * t) z → u.mem.byte z = M z
 
-theorem qDrawOps_run (D drawn q : Nat) (u : St) (h7 : u.reg 7 = adr q) (hq : q < 255) (hD : D ≤ 27) (hdr : drawn + 8 * 255 < 2 ^ 64) :
+theorem qDrawOps_run (D drawn q : Nat) (u : St) (h7 : u.reg 7 = adr q) (hq : q < 255) (hD : D ≤ 27) :
     (run (qDrawOps D drawn) u).reg 7 = adr (q + 1) ∧ (run (qDrawOps D drawn) u).reg 10 = u.reg 10 ∧
     (run (qDrawOps D drawn) u).mem.byte = put64 u.mem.byte (adr (drawn + 8 * q))
       (adr ((get32 u.mem.byte (adr (heap + 4 * (q % 8)))).toNat % 2 ^ D * 256 + q + 1)) := by
@@ -404,20 +404,20 @@ theorem draws_spec {fs : List Code} (hN : fs[fNext]? = some nextF) {D' n : Nat} 
         rw [em, d3, I.dig, shaN_succ', show (q + 7) / 8 = q / 8 by omega]
         rfl
     obtain ⟨b7, b10, bd, bf⟩ := bs
-    obtain ⟨c7, c10, cm⟩ := qDrawOps_run D drawn q b b7 (by omega) hD hdr.2
+    obtain ⟨c7, c10, cm⟩ := qDrawOps_run D drawn q b b7 (by omega) hD
     have hslot : ∀ z, Within heap 32 z → ¬ Within (drawn + 8 * q) 8 z := fun z hz =>
       within_apart (Or.inl (by unfold heap at *; omega)) (by decide) (by omega) hz
     have keepd : ∀ z, ¬ Within (drawn + 8 * q) 8 z → (run (qDrawOps D drawn) b).mem.byte z = b.mem.byte z := fun z hz => by
       rw [cm]; exact put64_out _ _ hz
     refine ⟨q, hq, ⟨c7, by rw [c10, b10], ?_, fun m hm => ?_, fun z h1 h2 h3 h4 => ?_⟩⟩
     · rw [show digestAt (run (qDrawOps D drawn) b).mem.byte = digestAt b.mem.byte from
-        bytesAt_kept (a := heap) (n := 32) (fun z hz => keepd z (hslot z hz)) (by decide), bd]
+        bytesAt_kept (a := heap) (n := 32) (fun z hz => keepd z (hslot z hz)), bd]
       congr 1; omega
     · rcases Nat.lt_or_ge m q with hlt | hge
       · rw [get64_kept (M := w.mem.byte) (fun z hz => by
             rw [keepd z (within_apart (Or.inl (by omega)) (by omega) (by omega) hz)]
             exact bf z (within_apart (Or.inr (by unfold heap at *; omega)) (by omega) (by decide) hz)
-              (within_apart (Or.inr (by unfold slices heap at *; omega)) (by omega) (by decide) hz)) (by omega)]
+              (within_apart (Or.inr (by unfold slices heap at *; omega)) (by omega) (by decide) hz))]
         exact I.tab m hlt
       · obtain rfl : m = q := by omega
         rw [cm, get64_put64]
@@ -659,7 +659,7 @@ theorem chunks_same {M M' : Bytes} {A k : Nat}
   unfold chunks
   refine List.map_congr_left fun j hj => ?_
   have hj := List.mem_range.mp hj
-  exact bytesAt_kept (fun z hz => same z (within_in ⟨by omega, by omega⟩ hb hz)) (by omega)
+  exact bytesAt_kept (fun z hz => same z (within_in ⟨by omega, by omega⟩ hb hz))
 
 /-- The index and digest stored together in the node array. -/
 theorem climb_row (F : Functions fs) {N A j x b a : Nat}
@@ -717,7 +717,7 @@ theorem climb_row (F : Functions fs) {N A j x b a : Nat}
   · unfold nodeAt
     rw [vm, get64_put64, adr_toNat (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hx)]
     exact congrArg (Prod.mk _) ((bytesAt_kept (M := t.mem.byte)
-      (fun z hz => put64_out _ _ (within_apart (.inr (by omega)) (by omega) (by omega) hz)) (by omega)).trans dig)
+      (fun z hz => put64_out _ _ (within_apart (.inr (by omega)) (by omega) (by omega) hz))).trans dig)
   · intro z hz hsl
     rw [vm, put64_out _ _ (fun hh => hz (within_in ⟨by omega, by omega⟩ (by omega) hh))]
     exact frame z (fun hh => hz (within_in ⟨by omega, by omega⟩ (by omega) hh)) hsl
@@ -796,7 +796,7 @@ theorem decode {A N t j previous : Nat} {M : Bytes} {place : Nat → Nat}
 theorem kept_element {b b' : Bytes} {A : Nat} (ok : Ok24 A) (h : ∀ z, ¬ InStack z → b' z = b z) :
     elt b' A = elt b A ∧ (canonAt b' A ↔ canonAt b A) := by
   have eq : ∀ z, Within A 24 z → b' z = b z := fun z hz => h z (within_stack hz (.inl ok.1) ok.2)
-  exact ⟨elt_kept_of eq ok.2, canon_kept (fun z hz => (eq z hz).symm) ok.2, canon_kept eq ok.2⟩
+  exact ⟨elt_kept_of eq, canon_kept (fun z hz => (eq z hz).symm), canon_kept eq⟩
 
 theorem base_dot (F : Functions fs) {w : Places} {A d : Nat}
     (h : Exec fs D (qDot p 0 w) s n v) (ctx : Context s)
@@ -1269,11 +1269,11 @@ theorem Stable.coeff (h : q.Stable M) (a : q.Setup) {x : Nat}
     (hx : Ok24 x ∧ heap + 128 ≤ x ∧ canonAt q.initial x ∧ q.separate x 24) :
     canonAt M x ∧ elt M x = elt q.initial x :=
   have eq := h.read a hx.2.1 hx.1.2 hx.2.2.2
-  ⟨canon_kept eq hx.1.2 hx.2.2.1, elt_kept_of eq hx.1.2⟩
+  ⟨canon_kept eq hx.2.2.1, elt_kept_of eq⟩
 
 theorem Stable.roots (h : q.Stable M) (a : q.Setup) (j : Nat) (hj : j ≤ 27) :
     get64 M (adr (8 * j)) = get64 q.initial (adr (8 * j)) :=
-  get64_kept (h.fixed a (by omega)) (by omega)
+  get64_kept (h.fixed a (by omega))
 
 theorem Stable.point (h : q.Stable M) (a : q.Setup) (x : Nat) :
     rootPowN M q.r.D x = rootPowN q.initial q.r.D x := by
@@ -1283,7 +1283,7 @@ theorem Stable.point (h : q.Stable M) (a : q.Setup) (x : Nat) :
 theorem Stable.rows (h : q.Stable M) (a : q.Setup) (hj : j < q.r.t) :
     bytesAt M (adr (q.addr j)) q.len = rowBytesOf q.plan q.idx q.start q.initial j := by
   obtain ⟨start,last⟩ := a.rng hj
-  exact bytesAt_kept (h.input a start (by omega)) (by omega)
+  exact bytesAt_kept (h.input a start (by omega))
 
 theorem Stable.byte (h : q.Stable M) (a : q.Setup) (hj : j < q.r.t) :
     M (adr (q.start + j)) = q.initial (adr (q.start + j)) := by
@@ -1383,7 +1383,7 @@ theorem Frame.drawn (h : q.Frame j M M') (a : q.Setup) (hj : j < q.r.t) (hk : k 
   obtain ⟨lo,hi⟩ := a.drawn
   have hb : q.w.drawn + 8 * k + 8 ≤ 2 ^ 64 := by have := a.drawn.bound; omega
   refine get64_kept (h.read a hj (by omega) hb (by unfold slices; omega)
-    (by have := a.vd; unfold valAt; omega) (by have := a.pd; unfold ptAt; omega) ?_) hb
+    (by have := a.vd; unfold valAt; omega) (by have := a.pd; unfold ptAt; omega) ?_)
   intro N hn
   have := (a.tree hn).2.2.2
   omega
@@ -1403,7 +1403,7 @@ theorem Frame.point (h : q.Frame j M M') (a : q.Setup) (hj : j < q.r.t) (hk : k 
   obtain ⟨lo,hi⟩ := a.points
   have hb : q.ptAt k + 8 ≤ 2 ^ 64 := by have := a.points.bound; unfold ptAt; omega
   refine get64_kept (h.read a hj (by unfold ptAt; omega) hb (by unfold ptAt slices; omega)
-    (by have := a.vp; unfold valAt ptAt; omega) (by unfold ptAt; omega) ?_) hb
+    (by have := a.vp; unfold valAt ptAt; omega) (by unfold ptAt; omega) ?_)
   intro N hn
   have := (a.tree hn).2.2.1
   unfold ptAt
@@ -1573,16 +1573,16 @@ def Answer (q : RoundData) (j : Nat) (M : Bytes) : Prop :=
     sumTo (fun b => CommRingOps.mul (elt q.initial (q.final + 24 * b))
       (ringPow (natToRing (q.pt j)) b)) (2 ^ q.plan.fin))
 
-theorem Combo.move (h : q.Combo j M) (a : q.Setup) (hj : j < q.r.t)
+theorem Combo.move (h : q.Combo j M)
     (hv : ∀ z, Within (q.valAt j) 24 z → M' z = M z) : q.Combo j M' :=
-  ⟨canon_kept hv (a.vOK hj).2 h.1, (elt_kept_of hv (a.vOK hj).2).trans h.2.1, h.2.2⟩
+  ⟨canon_kept hv h.1, (elt_kept_of hv).trans h.2.1, h.2.2⟩
 
-theorem Answer.move (h : q.Answer j M) (a : q.Setup) (hj : j < q.r.t)
+theorem Answer.move (h : q.Answer j M)
     (hv : ∀ z, Within (q.valAt j) 24 z → M' z = M z)
     (hp : get64 M' (adr (q.ptAt j)) = get64 M (adr (q.ptAt j))) : q.Answer j M' := by
   obtain ⟨can,elt',words,syms,pt',last'⟩ := h
-  have ve := elt_kept_of hv (a.vOK hj).2
-  exact ⟨canon_kept hv (a.vOK hj).2 can, ve.trans elt', words, syms,
+  have ve := elt_kept_of hv
+  exact ⟨canon_kept hv can, ve.trans elt', words, syms,
     (congrArg UInt64.toNat hp).trans pt', fun hl => ve.trans (last' hl)⟩
 
 theorem dot (F : Functions fs) (a : q.Setup) (hj : j < q.r.t) (st : q.Stable s.mem.byte)
@@ -1628,8 +1628,8 @@ theorem dot (F : Functions fs) (a : q.Setup) (hj : j < q.r.t) (st : q.Stable s.m
     refine ⟨high, ⟨can, ?_, fun he => absurd he e, ?_⟩, fr⟩
     · rw [eq]
       exact sumTo_congr _ fun b hb => by
-        rw [symOf, ite_eq_right e, elt_kept_of (keep b hb) (row b hb).2, (st.coeff a (a.table b hb)).2]
-    · exact fun _ b hb => canon_kept (fun z hz => (keep b hb z hz).symm) (row b hb).2 (syms b hb)
+        rw [symOf, ite_eq_right e, elt_kept_of (keep b hb), (st.coeff a (a.table b hb)).2]
+    · exact fun _ b hb => canon_kept (fun z hz => (keep b hb z hz).symm) (syms b hb)
 
 theorem finish (F : Functions fs) (a : q.Setup) (hj : j < q.r.t) (st : q.Stable s.mem.byte)
     (r : q.Registers j s) (ctx : Context s) (val : q.Combo j s.mem.byte)
@@ -1653,7 +1653,7 @@ theorem finish (F : Functions fs) (a : q.Setup) (hj : j < q.r.t) (st : q.Stable 
     exact ⟨lo,hi,fun b hb => ⟨(a.last end_ b hb).1,(st'.coeff a (a.last end_ b hb)).1⟩⟩)
   have hb : q.ptAt j + 8 ≤ 2 ^ 64 := by have := a.points.bound; unfold ptAt; omega
   have ok := a.vOK hj
-  have c : q.Combo j u.mem.byte := val.move a hj (kept_of fr (.inl ok.1) ok.2
+  have c : q.Combo j u.mem.byte := val.move (kept_of fr (.inl ok.1) ok.2
     (fun _ hz => within_apart (by have := a.vp; unfold valAt ptAt; omega) ok.2 hb hz))
   have ans : q.Answer j u.mem.byte := by
     refine ⟨c.1,c.2.1,c.2.2.1,c.2.2.2,?_,?_⟩
@@ -1661,10 +1661,10 @@ theorem finish (F : Functions fs) (a : q.Setup) (hj : j < q.r.t) (st : q.Stable 
       rw [mem, get64_put64, adr_toNat (Nat.lt_trans hp (by decide))]
     · intro end_
       exact (eq end_).trans (sumTo_congr _ fun b h' => by rw [(st'.coeff a (a.last end_ b h')).2])
-  refine ⟨high.trans hv, ans.move a hj (fun z hz => keep z (within_stack hz (.inl ok.1) ok.2)) ?_,
+  refine ⟨high.trans hv, ans.move (fun z hz => keep z (within_stack hz (.inl ok.1) ok.2)) ?_,
     fun z hs hz => (keep z hs).trans (fr z hs hz)⟩
   exact get64_kept (fun z hz => keep z (within_stack hz
-    (.inl (Nat.le_trans (by decide) (Nat.le_trans a.points.1 (Nat.le_add_right _ _)))) hb)) hb
+    (.inl (Nat.le_trans (by decide) (Nat.le_trans a.points.1 (Nat.le_add_right _ _)))) hb))
 
 end RoundData
 
@@ -1689,7 +1689,7 @@ structure Response (q : RoundData) (j : Nat) (M : Bytes) : Prop where
 
 theorem Response.move (h : q.Response k M) (a : q.Setup) (hj : j < q.r.t) (hk : k < j)
     (fr : q.Frame j M M') : q.Response k M' :=
-  ⟨h.answer.move a (by omega) (fr.value a hj hk) (fr.point a hj hk),
+  ⟨h.answer.move (fr.value a hj hk) (fr.point a hj hk),
     (fr.node a hj hk (.inl rfl)).trans h.node,
     fun f hf => (fr.node a hj hk (.inr ⟨f,hf,rfl⟩)).trans (h.node2 f hf)⟩
 
@@ -1729,9 +1729,9 @@ theorem Inv.next (h : q.Inv j s) (a : q.Setup) (hj : j < q.r.t) (ctx : Context v
     (fr : q.Frame j s.mem.byte v.mem.byte) : q.Inv (j + 1) v := by
   refine ⟨ctx, fr.next a hj h.stable, ?_, ?_, ?_, h6, h7, h9, ?_, ?_, ?_⟩
   · exact (bytesAt_kept (a := heap) (n := 32)
-      (fr.low a hj (by decide) (by decide) (by decide)) (by decide)).trans h.digest
+      (fr.low a hj (by decide) (by decide) (by decide))).trans h.digest
   · exact (get64_kept (a := pool)
-      (fr.low a hj (by decide) (by decide) (by decide)) (by decide)).trans h.pooled
+      (fr.low a hj (by decide) (by decide) (by decide))).trans h.pooled
   · exact fun b hb => (fr.drawn a hj hb).trans (h.drawn b hb)
   · intro k h'
     rcases Nat.lt_or_ge k j with hlt | hge
@@ -1875,15 +1875,15 @@ theorem Common.after (a : q.Setup) (hn : q.Tree N) {P' : Nat} (h : q.Common P s)
     · exact hz (.inr (.inl hsl))
     · exact hz (.inr (.inr (.inl hpo)))
   · apply Eq.trans _ h.digest
-    refine bytesAt_kept (a := heap) (n := 32) (kept_of fr (.inl (by decide)) (by decide) ?_) (by decide)
+    refine bytesAt_kept (a := heap) (n := 32) (kept_of fr (.inl (by decide)) (by decide) ?_)
     rintro z hz (ht | hs | hp)
     · exact within_apart (.inl (Nat.le_trans (by decide) rng.1)) (by decide) rng.bound hz ht
     · exact within_apart (by decide) (by decide) (by decide) hz hs
     · exact within_apart (by decide) (by decide) (by decide) hz hp
   · intro j hj
     have bound : q.ptAt j + 8 ≤ 2 ^ 64 := by have := a.points.bound; unfold ptAt; omega
-    refine (h.answers j hj).move a hj (fr.move a hn ?_ (a.vOK hj).2 ?_)
-      (get64_kept (fr.move a hn ?_ bound ?_) bound)
+    refine (h.answers j hj).move (fr.move a hn ?_ (a.vOK hj).2 ?_)
+      (get64_kept (fr.move a hn ?_ bound ?_))
     · exact Nat.le_trans a.values.1 (Nat.le_add_right _ _)
     · unfold valAt; omega
     · exact Nat.le_trans a.points.1 (Nat.le_add_right _ _)
@@ -2020,7 +2020,7 @@ theorem start_loop (a : q.Setup) (h : Exec fs D (.ops
       (fun h' => hz (.inr (.inr (.inr ⟨_,q.dMem,h'⟩))))
   · rw [mem]
     apply Eq.trans _ UInt64.ofNat_toNat.symm
-    refine get64_kept (fun z hz => inv.frame z (within_stack hz (.inl (by decide)) (by decide)) ?_ ?_ ?_) (by decide)
+    refine get64_kept (fun z hz => inv.frame z (within_stack hz (.inl (by decide)) (by decide)) ?_ ?_ ?_)
     · exact within_apart (by decide) (by decide) (by decide) hz
     · exact within_apart (by decide) (by decide) (by decide) hz
     · exact within_apart (.inl (Nat.le_trans (by decide) a.drawn.1)) (by decide) a.drawn.bound hz

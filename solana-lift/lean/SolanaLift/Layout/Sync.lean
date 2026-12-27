@@ -191,7 +191,7 @@ theorem sync_one (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat →
   obtain ⟨⟨rfl, -⟩, rfl, rfl⟩ := q
   refine Moves.when (Q := fun U U' => Pair lag instr regions L U U' ∧ (∀ k, k ≠ idxOf instr j → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) ∧ U'.accounts[idxOf instr j]? = some { x' with lamports := lam } ∧ U.accounts[idxOf instr j]? = some { x with lamports := lam } ∧ Kin T' U') (by rw [g1])
     (fun _ => Moves.lift fun U' h => ?_) (fun n => ⟨P, fun _ _ => ⟨rfl, rfl⟩, by rw [e']; have := Decidable.not_not.1 n; subst this; rfl, by rw [e]; have := Decidable.not_not.1 n; subst this; rw [← g1], .refl T'⟩) fun U U' q => ?_
-  · obtain ⟨U, h1, h2, h3, h4⟩ := (P.lamports K hj e' lam).2 U' h
+  · obtain ⟨U, h1, h2, h3, h4⟩ := (P.lamports hj e' lam).2 U' h
     exact ⟨U, h1, h2, h3, h4, lamports_get hj e h1, lamports_kin hj e' h⟩
   obtain ⟨P1, o1, e1', e1, k1⟩ := q
   -- The bytes that the older runtime copies.
@@ -293,7 +293,7 @@ theorem synced (S : Seen T₀ instr regions metas ch ne f f' s t) {L : Nat → P
     obtain ⟨hj, fj, -, c1, c2, z1, z2, cp⟩ := C.copy q e he
     rw [hc] at z1; rw [hc'] at z2; cases z1; cases z2
     have apart : ∀ (p : Nat) (e' : Entry), p < q → es[p]? = some e' → idxOf instr e.j ≠ idxOf instr e'.j := fun p e' lt h' c => by
-      have := fresh_one S.caller.known.few hj (C.copy p e' h').1 fj (C.copy p e' h').2.1 c
+      have := fresh_one hj (C.copy p e' h').1 fj (C.copy p e' h').2.1 c
       exact C.oneJ q p e e' he h' (by omega) this
     obtain ⟨x, hx⟩ := h.pair.there e.j hj fj
     have hx0 := hx

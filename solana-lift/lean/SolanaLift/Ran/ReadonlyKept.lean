@@ -200,7 +200,7 @@ theorem mark (h : KeptAt K D G sys t) (idx : Nat) : KeptAt K D G sys (t.markCurr
           obtain ⟨a', ha', ho, hsz, hpre⟩ := h.sysvar i hg hk
           rw [ha] at ha'; cases ha'
           have lt := (Array.getElem?_eq_some_iff.1 ha).1
-          have w := wrote_store a.data (a.data.size - 2) 2 (idx % 65536) (by omega)
+          have w := wrote_store a.data (a.data.size - 2) 2 (idx % 65536)
           refine ⟨{ a with data := storeLE a.data (a.data.size - 2) (idx % 65536) 2 }, ?_, ho, w.size.trans hsz, fun o ho' => ?_⟩
           · show (t.accounts.set! i _)[i]? = _
             rw [Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds_self_of_lt lt]

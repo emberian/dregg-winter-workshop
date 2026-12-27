@@ -475,9 +475,9 @@ structure Fair (T : TxnCtx) : Prop where
   told : ∀ (k : Nat) (x : Account), T.keys.findIdx? (· = Pubkey.sysvarInstructions) = some k → T.accounts[k]? = some x → Keeper x.owner
   grown : T.resizeDelta ≤ maxAccountDataAllocsPerTxn
 
-theorem store_twice (d : ByteArray) (o v : Nat) (h : o + 2 ≤ d.size) : storeLE (storeLE d o v 2) o v 2 = storeLE d o v 2 := by
-  have w := wrote_store d o 2 v h
-  have w2 := wrote_store (storeLE d o v 2) o 2 v (by rw [w.size]; exact h)
+theorem store_twice (d : ByteArray) (o v : Nat) : storeLE (storeLE d o v 2) o v 2 = storeLE d o v 2 := by
+  have w := wrote_store d o 2 v
+  have w2 := wrote_store (storeLE d o v 2) o 2 v
   apply Cpi.ba_ext w2.size
   intro i hi
   rw [w2.size] at hi
@@ -502,7 +502,7 @@ theorem Fair.marked {T : TxnCtx} (h : Fair T) (n : Nat) (hn : T.currentIdx = n) 
       · rename_i c
         exact ⟨h.sizes, h.flagged, fun k x e e' => ⟨h.told k x e e', fun l => by rw [hk] at e; cases e; rw [hx] at e'; cases e'; omega⟩⟩
       · rename_i c
-        have sz : (storeLE a.data (a.data.size - 2) (T.currentIdx % 65536) 2).size = a.data.size := (wrote_store a.data _ 2 _ (by omega)).size
+        have sz : (storeLE a.data (a.data.size - 2) (T.currentIdx % 65536) 2).size = a.data.size := (wrote_store a.data _ 2 _).size
         refine ⟨fun k x e => ?_, fun k x e ex => ?_, fun k x e e' => ?_⟩
         · rw [set_get hx] at e
           split at e
@@ -518,7 +518,7 @@ theorem Fair.marked {T : TxnCtx} (h : Fair T) (n : Nat) (hn : T.currentIdx = n) 
           cases e'
           refine ⟨h.told i a hk hx, fun _ => ?_⟩
           show storeLE (storeLE a.data _ _ 2) ((storeLE a.data _ _ 2).size - 2) _ 2 = _
-          rw [sz]; exact store_twice _ _ _ (by omega)
+          rw [sz]; exact store_twice _ _ _
 
 theorem Sane.fair {T : TxnCtx} (h : Sane T) (g : T.resizeDelta ≤ maxAccountDataAllocsPerTxn) : Fair T := ⟨h.sizes, h.flagged, fun k x a b => (h.told k x a b).1, g⟩
 

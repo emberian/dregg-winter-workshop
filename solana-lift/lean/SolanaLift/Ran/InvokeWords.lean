@@ -92,14 +92,14 @@ theorem Put.one {b : ByteArray} (p : Put m m' a b) (o : One m) : One m' := o.of_
 
 theorem Put.none (m : Svm.Memory) (a : Nat) {b : ByteArray} (h : b.size = 0) : Put m m a b := ⟨.refl _, fun x => by rw [ite_eq_right (by omega)]⟩
 
-theorem Put.rd {b : ByteArray} (p : Put m m' a b) (o : One m) : (memOf (guest m')).rd = (memOf (guest m)).rd := by
+theorem Put.rd {b : ByteArray} (p : Put m m' a b) : (memOf (guest m')).rd = (memOf (guest m)).rd := by
   have h1 := p.shape.rodata; have h2 := p.shape.stack; have h3 := p.shape.heap
   have h4 : (inputOf_ m').size = (inputOf_ m).size := p.shape.size (.input 0)
   funext x
   show ((_ ∧ _ < _ + m'.stack.size) ∨ (_ ∧ _ < _ + (inputOf_ m').size) ∨ (_ ∧ _ < _ + m'.heap.size) ∨ _ < m'.rodata.size) = _
   rw [h1, h2, h3, h4]; rfl
 
-theorem Put.wr {b : ByteArray} (p : Put m m' a b) (o : One m) : (memOf (guest m')).wr = (memOf (guest m)).wr := by
+theorem Put.wr {b : ByteArray} (p : Put m m' a b) : (memOf (guest m')).wr = (memOf (guest m)).wr := by
   have h2 := p.shape.stack; have h3 := p.shape.heap
   have h4 : (inputOf_ m').size = (inputOf_ m).size := p.shape.size (.input 0)
   funext x
@@ -107,7 +107,7 @@ theorem Put.wr {b : ByteArray} (p : Put m m' a b) (o : One m) : (memOf (guest m'
   rw [h2, h3, h4]; rfl
 
 theorem Put.keeps {b : ByteArray} (p : Put m m' a b) (o : One m) {W : List (Nat × Nat)} (hw : b.size = 0 ∨ ∃ w ∈ W, w.1 ≤ a ∧ a + b.size ≤ w.1 + w.2) : Keeps W (guest m) (guest m') :=
-  ⟨guest_flat (p.one o), p.rd o, p.wr o, fun x no => by
+  ⟨guest_flat (p.one o), p.rd, p.wr, fun x no => by
     have := p.byte x
     unfold byteOf at this
     rw [this, ite_eq_right]
@@ -117,14 +117,14 @@ theorem Put.keeps {b : ByteArray} (p : Put m m' a b) (o : One m) {W : List (Nat 
     · exact no ⟨w, m, by omega, by omega⟩⟩
 
 /-- What is elsewhere is still there. -/
-theorem Put.far {b d : ByteArray} {x : Nat} (p : Put m m' a b) (o : One m) (h : Has m x d) (hx : x + d.size ≤ 2 ^ 64) (ap : x + d.size ≤ a ∨ a + b.size ≤ x) : Has m' x d := fun i hi => by
+theorem Put.far {b d : ByteArray} {x : Nat} (p : Put m m' a b) (h : Has m x d) (hx : x + d.size ≤ 2 ^ 64) (ap : x + d.size ≤ a ∨ a + b.size ≤ x) : Has m' x d := fun i hi => by
   obtain ⟨h1, h2⟩ := h i hi
-  refine ⟨by rw [p.rd o]; exact h1, ?_⟩
+  refine ⟨by rw [p.rd]; exact h1, ?_⟩
   rw [p.byte, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega), ite_eq_right (by omega)]; exact h2
 
 /-- **What was written is there.** -/
-theorem Put.near {b : ByteArray} (p : Put m m' a b) (o : One m) (ha : a + b.size ≤ 2 ^ 64) (r : ∀ i, i < b.size → (memOf (guest m)).rd (.ofNat (a + i))) : Has m' a b := fun i hi => by
-  refine ⟨by rw [p.rd o]; exact r i hi, ?_⟩
+theorem Put.near {b : ByteArray} (p : Put m m' a b) (ha : a + b.size ≤ 2 ^ 64) (r : ∀ i, i < b.size → (memOf (guest m)).rd (.ofNat (a + i))) : Has m' a b := fun i hi => by
+  refine ⟨by rw [p.rd]; exact r i hi, ?_⟩
   rw [p.byte, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega), ite_eq_left (by omega), Nat.add_sub_cancel_left]
 
 /-- What is at an address, by the lengths of the four buffers. -/
@@ -204,10 +204,9 @@ theorem put_bytes (o : One m) (l : Lower c) (ha : a < 2 ^ 64) (h : m.translate c
 
 /-- **A word written at an address.** -/
 theorem put_word (o : One m) (l : Lower c) (ha : a < 2 ^ 64) (h : m.translate c (.ofNat a) 8 true = some q) (v : Nat) : Put m (m.store q 8 (.ofNat v)) a (Bytes.le 8 v) := by
-  have f := (translate_there o l h (by decide)).2.2.1
   refine put_at o l ha h (by decide) (Nat.le_of_eq (Alike.le_size _ _)) ?_ (Cpi.shape_store _ _ _ _)
-  have w := wrote_store (m.bytes q.region) q.off 8 (UInt64.ofNat v).toNat f
-  have w' := wrote_store (Bytes.zeros 8) 0 8 v (by rw [Path.zeros_size]; exact Nat.le_refl _)
+  have w := wrote_store (m.bytes q.region) q.off 8 (UInt64.ofNat v).toNat
+  have w' := wrote_store (Bytes.zeros 8) 0 8 v
   rw [Alike.le_size]
   refine ⟨w.size, fun k hk => ?_⟩
   refine (w.get k hk).trans ?_

@@ -291,7 +291,7 @@ private theorem made_open (p : Plan) (name : List UInt64) (hk : p.nch ≤ 12) :
   rw [wpG_bind, wpG_mark, m₂, ite_eq_right Bool.false_ne_true, wpG_bind]
   have hr : b₂.next + 24 * hashRooms p ≤ input := by
     unfold hashRooms bodyRooms Plan.n; omega
-  refine hash_wp (p := p) (by change cellsN + 24 ≤ b₂.next; omega) hr m₂ (below_top g₂) fun b₃ g₃ => ?_
+  refine hash_wp (p := p) hr m₂ (below_top g₂) fun b₃ g₃ => ?_
   have n₃ : b₃.next = readN p := by rw [g₃.next, n₂]; rfl
   have m₃ : b₃.marks = false := g₃.marks.trans m₂
   have t₃ : b₃.next ≤ b₃.top := by rw [g₃.next, g₃.top]; unfold hashRooms; omega

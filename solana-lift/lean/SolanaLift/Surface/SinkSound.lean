@@ -50,11 +50,11 @@ theorem made_flat {e : Env} : ∀ {P : Pends} {m m' : GuestMem}, Flat m → made
     obtain ⟨m1, a, b⟩ := h
     exact made_flat (store_flat F a) b
 
-theorem apart_addr {e : Env} {m m' : GuestMem} (F : Flat m) {p : Pend} {w : MemWidth} {b : Var} {o : Nat} (h : p.apart w b o = true) {v : UInt64}
-    (s : m.store .b8 (addr e p.b p.o) v = some m') : Apart .b8 w (addr e p.b p.o) (addr e b o) := by
+theorem apart_addr {e : Env} {p : Pend} {w : MemWidth} {b : Var} {o : Nat} (h : p.apart w b o = true) :
+    Apart .b8 w (addr e p.b p.o) (addr e b o) := by
   simp only [Pend.apart, decide_eq_true_eq] at h
   obtain ⟨rfl, h1, h2, h3⟩ := h
-  exact apart_of h1 h2 h3 (store_low F s)
+  exact apart_of h1 h2 h3
 
 theorem apart_symm {w w' : MemWidth} {a a' : UInt64} (h : Apart w w' a a') : Apart w' w a' a := h.symm
 
@@ -78,7 +78,7 @@ theorem made_comm {e : Env} {p : Pend} : ∀ {Q : Pends} {m : GuestMem}, Flat m 
       | some m1 =>
         rw [Option.bind_some, made_comm (store_flat F y) hQ, (store_again F y).mpr x, Option.bind_none]
     | some m2 =>
-      have c := store_comm F (v := p.a.val e) (v' := q.a.val e) (apart_addr F hq x)
+      have c := store_comm F (v := p.a.val e) (v' := q.a.val e) (apart_addr (e := e) hq)
       rw [x, Option.bind_some] at c
       rw [Option.bind_some]
       try simp only [made]
@@ -128,7 +128,7 @@ theorem made_load {e : Env} {w : MemWidth} {b : Var} {o : Nat} : ∀ {P : Pends}
   | p :: P, m, m', F, k, h => by
     simp only [made, Option.bind_eq_some_iff] at h
     obtain ⟨m1, a, c⟩ := h
-    rw [made_load (store_flat F a) (fun q hq => k q (by simp [hq])) c, load_apart F a (apart_addr F (k p (by simp)) a)]
+    rw [made_load (store_flat F a) (fun q hq => k q (by simp [hq])) c, load_apart F a (apart_addr (e := e) (k p (by simp)))]
 
 /-- A store makes the pending ones to its place idle. -/
 theorem made_over {e : Env} {b : Var} {o : Nat} {v : UInt64} : ∀ {P : Pends} {m : GuestMem}, Flat m →
@@ -163,7 +163,7 @@ theorem made_over {e : Env} {b : Var} {o : Nat} {v : UInt64} : ∀ {P : Pends} {
         | none => rw [Option.bind_none]
         | some m1 => simp only [Option.bind_some, made, (store_again F y).mpr x, Option.bind_none]
       | some m1 =>
-        have c := store_comm F (v := p.a.val e) (v' := v) (apart_addr F d x)
+        have c := store_comm F (v := p.a.val e) (v' := v) (apart_addr (e := e) d)
         rw [x, Option.bind_some] at c
         rw [Option.bind_some, made_over (store_flat F x) hP, c]
         cases y : m.store .b8 (addr e b o) v with

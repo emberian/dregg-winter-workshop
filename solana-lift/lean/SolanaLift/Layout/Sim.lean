@@ -481,7 +481,7 @@ theorem readDescBytes (d : SliceDesc) : Sim P s t (Sys.readDescBytes d) (Sys.rea
   exact bind (sliceLd _ _ _ ⟨8, rfl⟩) fun a b _ _ _ g => readSlice g
 
 /-- A loop that never ends early, whose two runs have accumulators related by `I` of what is behind it. -/
-theorem forIn_inv {I : List γ → β → β → SysState → Prop} {f g : γ → β → SysM (ForInStep β)} (mono : ∀ l a b t t', Grown t.vm.mem t'.vm.mem → I l a b t → I l a b t') (xs : List γ) :
+theorem forIn_inv {I : List γ → β → β → SysState → Prop} {f g : γ → β → SysM (ForInStep β)} (xs : List γ) :
     ∀ (pre : List γ) (a b : β) (s t : SysState), I pre a b t →
       (∀ pre x a b s' t', x ∈ xs → I pre a b t' → Sim P s' t' (f x a) (g x b) fun c d t'' => ∃ a' b', c = .yield a' ∧ d = .yield b' ∧ I (pre ++ [x]) a' b' t'') →
       Sim P s t (forIn xs a f) (forIn xs b g) (I (pre ++ xs)) := by
@@ -544,7 +544,7 @@ theorem translateMut (qs : List Query) (hal : ∀ q ∈ qs, q.align ∣ 8) (hz :
   unfold Sys.translateMut
   refine bind (R := Eqv) (forIn_list _ _ _ _ fun q _ _ _ _ _ => ite (fun _ => then_ (touchSt _ _) fun _ _ _ _ => same _) fun _ => same _) fun _ _ s1 t1 _ _ => ?_
   refine bind (R := Got P qs) ?_ fun a b s2 t2 st2 q => ?_
-  · refine forIn_inv (I := Got P) (fun l a b t t' g h => ⟨h.1, h.2.1, fun x m => ⟨(h.2.2 x m).1, (h.2.2 x m).2.1, fun l e => ⟨((h.2.2 x m).2.2 l e).1, g.good ((h.2.2 x m).2.2 l e).2⟩⟩⟩) qs [] _ _ _ _ ⟨by simp, rfl, fun _ m => by simp at m⟩ ?_
+  · refine forIn_inv (I := Got P) qs [] _ _ _ _ ⟨by simp, rfl, fun _ m => by simp at m⟩ ?_
     intro pre x a b s' t' m h
     have push : ∀ {s'' t'' : SysState} {u v : Option Loc}, Grown t'.vm.mem t''.vm.mem → AtO P true x.sz u v t'' → Got P (pre ++ [x]) (a.push (u, x.sz)) (b.push (v, x.sz)) t'' := by
       intro s'' t'' u v g ⟨h1, h2, h3, h4⟩

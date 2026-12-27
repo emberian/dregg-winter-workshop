@@ -279,7 +279,7 @@ theorem chHead_run (s : St) : (run chHead s).mem = s.mem ∧ (run chHead s).reg 
   refine ⟨?_, ?_, ?_, ?_⟩ <;> asm [chHead, state, heap, UInt64.reduceOfNat]
 
 /-- A byte of the transcript's first 33 is none of the 24 at `R1`, where those are apart. -/
-theorem ch_far {R1 : UInt64} (hsep : ∀ z, z - 0x300000000 < 33 → ¬ (z - R1 < 24)) (j k : Nat) (hk : k < 6) (i : UInt64)
+theorem ch_far {R1 : UInt64} (hsep : ∀ z, z - 0x300000000 < 33 → ¬ (z - R1 < 24)) (j k : Nat) (i : UInt64)
     (hi : i < 8) : ¬ ((0x300000000 + c5 j + i) - (R1 + cOf k) < 4) := by
   apply out_far (cOf_le k)
   apply hsep
@@ -308,7 +308,7 @@ theorem chmid_step (s : St) (hsep : ∀ z, z - 0x300000000 < 33 → ¬ (z - s.re
   have keep (q : Reg) (hq : q ≠ 0) : (run (chB k) t).reg q = t.reg q := run_reg q _ t (chB_keeps k hk q hq)
   refine ⟨(keep 1 (by decide)).trans M.r1, (keep 2 (by decide)).trans M.r2, (keep 3 (by decide)).trans M.r3,
     (run_rd _ t).trans M.rd, (run_wr _ t).trans M.wr, fun j => ?_, fun j hj => ?_, fun z hz => ?_⟩
-  · rw [hm, get64_congr fun i hi => put32_apart _ (ch_far hsep j k hk i hi)]
+  · rw [hm, get64_congr fun i hi => put32_apart _ (ch_far hsep j k i hi)]
     exact M.old j
   · rw [hm]
     by_cases e : j = k

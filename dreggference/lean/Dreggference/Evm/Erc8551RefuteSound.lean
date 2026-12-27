@@ -118,7 +118,7 @@ theorem stepConds_ev {τ : St} (h : (allE stepConds).ev ctx τ ≠ 0) : (stepAt 
   · exact ⟨le30 3 (by decide), le30 4 (by decide), le30 5 (by decide)⟩
 
 /-- The comparison of its states with the commitments `v 14` and `v 13`. -/
-theorem opened_states {τ : St} {Q : St → Prop} {c : Cmd} (hv : (at' 10 0 10).ev ctx τ < 256)
+theorem opened_states {τ : St} {Q : St → Prop} {c : Cmd}
     (h : ∀ x y, (stepAt ctx τ).before (τ.v 12) = τ.v 14 → (stepAt ctx τ).after (τ.v 12) = τ.v 13 → wp ctx Z True c Q ((τ.set 16 x).set 17 y)) :
     wp ctx Z True (.seq (.set 16 (inputE 10 0)) (.seq (.set 17 (unitsE 1))
       (.seq (.ite (v 12) (.block [.set 16 (unitsE 0), .set 17 (verdictE (at' 10 0 10))]) .skip)
@@ -195,7 +195,7 @@ theorem refute_wp {σ : St} {Q : St → Prop} (hZ : ∀ w', Refuted p ctx σ.w w
   have tw : τ.w = σ.w := by rw [← hτ]; rfl
   clear hτ
   have ok := stepConds_ev hc
-  refine opened_states ok.x.verdict fun x y hb hc => ?_
+  refine opened_states fun x y hb hc => ?_
   rw [t12, t14] at hb
   rw [t12, t13] at hc
   refine wp_set fun sd hsd => wp_set fun k hk => wp_set fun off _ => wp_set fun len _ => ?_

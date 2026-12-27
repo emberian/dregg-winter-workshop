@@ -28,7 +28,7 @@ theorem upper_ {qD R tD pD L H D : Nat} (h1 : R * 2 ^ 32 < tD + 4 * D + 2 ^ 64) 
 
 /-- `A * h` lies between the estimate `u * h / s` times `D` and that and a little more, where `u` and `s` are the upper
 parts of `A` and of `D`, the latter rounded up. -/
-theorem part {A D h : Nat} (hA : A ≤ D) (hD : D < 2 ^ 62) (hh : h < 2 ^ 32) :
+theorem part {A D h : Nat} (hA : A ≤ D) (hh : h < 2 ^ 32) :
     let s := D / 2 ^ 30 + 1; let u := A / 2 ^ 30; let q := u * h / s
     q < 2 ^ 32 ∧ q * D ≤ A * h ∧ A * h < q * D + D + 2 ^ 63 := by
   intro s u q
@@ -87,8 +87,8 @@ theorem low {a b d : Nat} (h0 : 0 < d) (ha : a ≤ d) (hd : d < 2 ^ 59) (hb : b 
   have hA : A ≤ D := by rw [eA0, eD0]; exact Nat.mul_le_mul_left _ ha
   have hl : b % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by decide)
   have hh : b / 2 ^ 32 < 2 ^ 32 := by omega
-  obtain ⟨q0, q1, q2⟩ := part (h := b / 2 ^ 32) hA (by omega) hh
-  obtain ⟨p0, p1, p2⟩ := part (h := b % 2 ^ 32) hA (by omega) hl
+  obtain ⟨q0, q1, q2⟩ := part (h := b / 2 ^ 32) hA hh
+  obtain ⟨p0, p1, p2⟩ := part (h := b % 2 ^ 32) hA hl
   rw [← es, ← eu, ← eq] at q0 q1 q2
   rw [← es, ← eu] at p0 p1 p2
   generalize hp : u * (b % 2 ^ 32) / s = p at p0 p1 p2 ev

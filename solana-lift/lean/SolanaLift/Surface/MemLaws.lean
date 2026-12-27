@@ -330,8 +330,8 @@ theorem store_twice {m : GuestMem} (F : Flat m) {a v v' : UInt64} :
       rw [upHH, dHH, wr_twice _ _ _ _ (by simp only [inH, oS_eq, oI_eq, oH_eq] at c ⊢; omega)]
 
 /-- Two places at offsets from one address. -/
-theorem apart_of {b : UInt64} {o o' : Nat} {w w' : MemWidth} (h : o + len w ≤ o' ∨ o' + len w' ≤ o) (ho : o < 32768) (ho' : o' < 32768)
-    (l : (b + UInt64.ofNat o).toNat < 2 ^ 35) : Apart w w' (b + UInt64.ofNat o) (b + UInt64.ofNat o') := by
+theorem apart_of {b : UInt64} {o o' : Nat} {w w' : MemWidth} (h : o + len w ≤ o' ∨ o' + len w' ≤ o) (ho : o < 32768) (ho' : o' < 32768) :
+    Apart w w' (b + UInt64.ofNat o) (b + UInt64.ofNat o') := by
   have := b.toNat_lt; have := len_pos w; have := len_pos w'
   simp only [Apart, UInt64.toNat_add, UInt64.toNat_ofNat'] at *
   omega

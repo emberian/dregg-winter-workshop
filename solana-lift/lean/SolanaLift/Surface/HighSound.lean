@@ -36,7 +36,7 @@ theorem cv {e : Env} {op : JmpCond} {a b : Opd} {x y : UInt64} (ha : a.val e = x
 theorem fix_ok {S : Runtime} {N : Nat} {D : List Den} {m : GuestMem} {e : Env} {n : Nat} {l : List Nat} {ih it iq iE H Y q E Q R : Nat}
     (h1 : l[ih]? = some H) (h2 : l[it]? = some Y) (h3 : l[iq]? = some q) (h4 : l[iE]? = some E)
     (n1 : iq ≠ ih) (n2 : iq ≠ it) (n3 : iE ≠ iq) (n4 : iE ≠ ih) (n5 : it ≠ ih)
-    (bH : H < 2 ^ 64) (bT : Y < 2 ^ 64) (bE : E < 2 ^ 64) (bE' : 2 ^ 63 ≤ E) (hHE : H < E)
+    (bH : H < 2 ^ 64) (bT : Y < 2 ^ 64) (bE : E < 2 ^ 64) (bE' : 2 ^ 63 ≤ E)
     (c1 : Y ≤ H → Q = q ∧ R = H - Y)
     (c2 : H < Y → 1 ≤ q ∧ (Y ≤ H + E → Q = q - 1 ∧ R = H + E - Y) ∧ (H + E < Y → 2 ≤ q ∧ Q = q - 2 ∧ R = H + E + E - Y)) :
     (fixDigit (n + ih) (n + it) (n + iq) (n + iE)).run S N D (ext e n l) m =
@@ -172,7 +172,7 @@ theorem wideHigh_ok (r : Round) (x : Var) : Ends S N (wideHigh n r x a b d) n x 
   obtain ⟨R1, hR1⟩ : ∃ z, z = N1 % E := ⟨_, rfl⟩
   have d1 := Quotient.digit s1 s2 s3 (r := u) (by rw [eE]; exact uE) w1'
   simp only [eE, ← hq, ← hc, ← hc', ← hH, ← hT1, ← hN1, ← hQ1, ← hR1] at d1
-  obtain ⟨d1a, d1b, d1c, d1d, d1e⟩ := d1
+  obtain ⟨d1a, d1b, -, d1d, d1e⟩ := d1
   have R1E : R1 < E := by rw [hR1]; exact Nat.mod_lt _ (by omega)
   -- the second
   obtain ⟨p, hp⟩ : ∃ z, z = R1 / s := ⟨_, rfl⟩
@@ -185,7 +185,7 @@ theorem wideHigh_ok (r : Round) (x : Var) : Ends S N (wideHigh n r x a b d) n x 
   obtain ⟨R2, hR2⟩ : ∃ z, z = N2 % E := ⟨_, rfl⟩
   have d2 := Quotient.digit s1 s2 s3 (r := R1) (by rw [eE]; exact R1E) w0'
   simp only [eE, ← hp, ← hg, ← hg', ← hG, ← hT2, ← hN2, ← hQ2, ← hR2] at d2
-  obtain ⟨d2a, d2b, d2c, d2d, d2e⟩ := d2
+  obtain ⟨d2a, d2b, -, d2d, d2e⟩ := d2
   have R2E : R2 < E := by rw [hR2]; exact Nat.mod_lt _ (by omega)
   -- the quotient
   have whole : P / E = Q1 * 2 ^ 32 + Q2 ∧ P % E = R2 := by
@@ -321,7 +321,7 @@ theorem wideHigh_ok (r : Round) (x : Var) : Ends S N (wideHigh n r x a b d) n x 
     rw [List.append_assoc]; simp only [List.cons_append, List.nil_append]
     rw [run_join]
     exact fix_ok (Q := Q2) (R := R2) (new [R1, p, g, g', w0, G, T2] 5 _ rfl) (new [R1, p, g, g', w0, G, T2] 6 _ rfl) (new [R1, p, g, g', w0, G, T2] 1 _ rfl)
-      (old _ 2 _ l2 (by decide)) (by decide) (by decide) (by decide) (by decide) (by decide) d2a d2b E1 E2 d2c d2d d2e
+      (old _ 2 _ l2 (by decide)) (by decide) (by decide) (by decide) (by decide) (by decide) d2a d2b E1 E2 d2d d2e
   -- the first
   obtain ⟨L', hL'⟩ := second [2 ^ 64 - 1, M, E, A, lo, A0, A1, B0, z0, z, y1, z1, B1, y2, t, hi, hh, t1, u, s, E0, Q1, c, c', w1, T1 + R1, T1] rfl rfl rfl rfl rfl rfl rfl rfl
   refine ⟨L', fun D => ?_⟩
@@ -340,7 +340,7 @@ theorem wideHigh_ok (r : Round) (x : Var) : Ends S N (wideHigh n r x a b d) n x 
   step nm hT1 (mulE _ _)
   rw [run_join]
   exact fix_ok (Q := Q1) (R := R1) (l := [2 ^ 64 - 1, M, E, A, lo, A0, A1, B0, z0, z, y1, z1, B1, y2, t, hi, hh, t1, u, s, E0, q, c, c', w1, H, T1])
-    rfl rfl rfl rfl (by decide) (by decide) (by decide) (by decide) (by decide) d1a d1b E1 E2 d1c d1d d1e
+    rfl rfl rfl rfl (by decide) (by decide) (by decide) (by decide) (by decide) d1a d1b E1 E2 d1d d1e
 
 end
 

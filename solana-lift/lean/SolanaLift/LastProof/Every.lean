@@ -170,10 +170,10 @@ theorem within_in {a n b m : Nat} {z : UInt64} (hab : b ≤ a ∧ a + n ≤ b + 
   split at h <;> split <;> omega
 
 /-- Byte `j` of the region at `a`. -/
-theorem within_at {a n j : Nat} (hj : j < n) (ha : a + n ≤ 2 ^ 64) : Within a n (adr a + UInt64.ofNat j) := by
+theorem within_at {a n j : Nat} (hj : j < n) : Within a n (adr a + UInt64.ofNat j) := by
   unfold Within
   rw [show adr a + UInt64.ofNat j - adr a = UInt64.ofNat j by grind, UInt64.toNat_ofNat']
-  omega
+  exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) hj
 
 theorem within_stack {a n : Nat} {z : UInt64} (h : Within a n z) (ha : 0x300000000 ≤ a ∨ a + n ≤ 0x200000000) (hb : a + n ≤ 2 ^ 64) :
     ¬ InStack z := by
@@ -184,36 +184,36 @@ theorem within_stack {a n : Nat} {z : UInt64} (h : Within a n z) (ha : 0x3000000
   split at h <;> omega
 
 /-- Bytes of a region read as before where they were kept. -/
-theorem bytesAt_kept {M M' : Bytes} {a n : Nat} (h : ∀ z, Within a n z → M' z = M z) (ha : a + n ≤ 2 ^ 64) :
+theorem bytesAt_kept {M M' : Bytes} {a n : Nat} (h : ∀ z, Within a n z → M' z = M z) :
     bytesAt M' (adr a) n = bytesAt M (adr a) n :=
-  bytesAt_congr fun j hj => h _ (within_at hj ha)
+  bytesAt_congr fun j hj => h _ (within_at hj)
 
-theorem get64_kept {M M' : Bytes} {a : Nat} (h : ∀ z, Within a 8 z → M' z = M z) (ha : a + 8 ≤ 2 ^ 64) :
+theorem get64_kept {M M' : Bytes} {a : Nat} (h : ∀ z, Within a 8 z → M' z = M z) :
     get64 M' (adr a) = get64 M (adr a) := by
   refine get64_congr fun i hi => ?_
-  have := within_at (a := a) (n := 8) (j := i.toNat) (UInt64.lt_iff_toNat_lt.mp hi) ha
+  have := within_at (a := a) (n := 8) (j := i.toNat) (UInt64.lt_iff_toNat_lt.mp hi)
   rw [UInt64.ofNat_toNat] at this
   exact h _ this
 
 theorem cof_toNat (i : Nat) (hi : i < 6) : (cOf i).toNat = 4 * i := by
   rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5) with rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
 
-theorem elt_bytes_kept {M M' : Bytes} {a : Nat} (h : ∀ z, Within a 24 z → M' z = M z) (ha : a + 24 ≤ 2 ^ 64) :
+theorem elt_bytes_kept {M M' : Bytes} {a : Nat} (h : ∀ z, Within a 24 z → M' z = M z) :
     ∀ i, i < 6 → ∀ j, j < 4 → M (adr a + cOf i + j) = M' (adr a + cOf i + j) := by
   intro i hi j hj
   refine (h _ ?_).symm
-  have := within_at (a := a) (n := 24) (j := 4 * i + j.toNat) (by have := UInt64.lt_iff_toNat_lt.mp hj; simp at this; omega) ha
+  have := within_at (a := a) (n := 24) (j := 4 * i + j.toNat) (by have := UInt64.lt_iff_toNat_lt.mp hj; simp at this; omega)
   rwa [show adr a + UInt64.ofNat (4 * i + j.toNat) = adr a + cOf i + j by
     rw [UInt64.add_assoc]; congr 1
     apply UInt64.toNat_inj.mp
     have := UInt64.lt_iff_toNat_lt.mp hj
     rw [UInt64.toNat_add, UInt64.toNat_ofNat', cof_toNat i hi] <;> simp at this ⊢ <;> omega] at this
 
-theorem elt_kept_of {M M' : Bytes} {a : Nat} (h : ∀ z, Within a 24 z → M' z = M z) (ha : a + 24 ≤ 2 ^ 64) : elt M' a = elt M a :=
-  (eltAt_congr (elt_bytes_kept h ha)).symm
+theorem elt_kept_of {M M' : Bytes} {a : Nat} (h : ∀ z, Within a 24 z → M' z = M z) : elt M' a = elt M a :=
+  (eltAt_congr (elt_bytes_kept h)).symm
 
-theorem canon_kept {M M' : Bytes} {a : Nat} (h : ∀ z, Within a 24 z → M' z = M z) (ha : a + 24 ≤ 2 ^ 64) (c : canonAt M a) :
-    canonAt M' a := canon_congr (elt_bytes_kept h ha) c
+theorem canon_kept {M M' : Bytes} {a : Nat} (h : ∀ z, Within a 24 z → M' z = M z) (c : canonAt M a) :
+    canonAt M' a := canon_congr (elt_bytes_kept h) c
 
 /-- What a state's bytes are, given which it keeps. -/
 theorem kept_of {M M' : Bytes} {X : UInt64 → Prop} (k : Keeps M M' X) {a n : Nat} (ha : 0x300000000 ≤ a ∨ a + n ≤ 0x200000000)

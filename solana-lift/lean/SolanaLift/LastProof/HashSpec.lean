@@ -968,7 +968,7 @@ theorem hashAddr_ge (p : Plan) : input ≤ hashAddr p := by
 
 set_option maxRecDepth 100000 in
 /-- **What the hashing's function makes**, from rooms at `N1 = N + 24 (n + 14)`. -/
-theorem body_makes (m : Bool) (p : Plan) (one naught claim N : Nat) (hone : one + 24 ≤ N)
+theorem body_makes (m : Bool) (p : Plan) (one naught claim N : Nat)
     (hroom : N + 24 * hashRooms p ≤ input) :
     Makes m (hashBodyG p one naught claim N) (N + 24 * (p.n + 14)) () (hashBodyL p one naught claim N) (bodyRooms p) := by
   have hn : p.n = 11 + p.k := rfl
@@ -1017,7 +1017,7 @@ structure HashGrown (p : Plan) (one naught claim : Nat) (b b' : Build) : Prop wh
 set_option maxHeartbeats 1000000 in
 /-- **What the section's code adds to a build**: from a build whose `marks` is off, it returns the rooms of `zh` and `κ`, adds the
 hashing's function as one `.part` and the columns' steps after it, takes `n + 14` rooms and leaves its function's free. -/
-theorem hashPart_run (p : Plan) (one naught claim : Nat) (b : Build) (hone : one + 24 ≤ b.next)
+theorem hashPart_run (p : Plan) (one naught claim : Nat) (b : Build)
     (hroom : b.next + 24 * hashRooms p ≤ input) (hm : b.marks = false) (ht : b.next ≤ b.top) :
     ((hashPart p one naught claim).run b).1 = (b.next, b.next + 24 * p.n) ∧
       HashGrown p one naught claim b ((hashPart p one naught claim).run b).2 := by
@@ -1026,7 +1026,7 @@ theorem hashPart_run (p : Plan) (one naught claim : Nat) (b : Build) (hone : one
   unfold hashPart
   dsimp only
   rw [wpG_bind, wpG_room, wpG_bind, wpG_room, wpG_bind, wpG_inFunction, wpG_withRooms]
-  refine Makes.wpG (body_makes false p one naught claim b.next hone hroom) ?_ ?_ ?_ (fun bB gB => ?_)
+  refine Makes.wpG (body_makes false p one naught claim b.next hroom) ?_ ?_ ?_ (fun bB gB => ?_)
   · simp only; omega
   · exact hm
   · simp only; omega

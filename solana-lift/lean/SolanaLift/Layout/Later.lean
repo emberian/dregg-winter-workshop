@@ -332,9 +332,9 @@ theorem at_writeBytes (t : SysState) (c : Nat) (U : TxnCtx) (b : Memory) (l : Lo
 theorem at_loadU64 (t : SysState) (c : Nat) (U : TxnCtx) (b : Memory) (l : Loc) : exec (Sys.loadU64 l) (at_ t c U b) = (.ok (b.load l 8).toNat, at_ t c U b) := rfl
 
 /-- A word stored in the one buffer. -/
-theorem word0 (P : Plan) (q : Nat) (v : U64) (h : q + 8 ≤ P.end_) : ∃ x : ByteArray, x.size = 8 ∧ ∀ (a : Memory), (a.bytes (.input 0)).size = P.end_ → a.input = #[P.whole (a.bytes (.input 0))] → Wrote0 P a (a.store ⟨.input 0, q⟩ 8 v) q x := by
+theorem word0 (P : Plan) (q : Nat) (v : U64) : ∃ x : ByteArray, x.size = 8 ∧ ∀ (a : Memory), (a.bytes (.input 0)).size = P.end_ → a.input = #[P.whole (a.bytes (.input 0))] → Wrote0 P a (a.store ⟨.input 0, q⟩ 8 v) q x := by
   refine ⟨⟨(List.range 8).toArray.map fun k => UInt8.ofNat (v.toNat / 256 ^ k % 256)⟩, by simp [ByteArray.size], fun a long one => ?_⟩
-  have w := wrote_store (a.bytes (.input 0)) q 8 v.toNat (by omega)
+  have w := wrote_store (a.bytes (.input 0)) q 8 v.toNat
   have e : (a.store ⟨.input 0, q⟩ 8 v).bytes (.input 0) = storeLE (a.bytes (.input 0)) q v.toNat 8 := by
     unfold Memory.store storeLE64
     rw [Cpi.bytes_setBytes, ite_eq_left rfl]
@@ -358,7 +358,7 @@ theorem word0 (P : Plan) (q : Nat) (v : U64) (h : q + 8 ≤ P.end_) : ∃ x : By
 theorem rest_one (dep : s.memCfg.vasAdjust = false) (small : (planOf regions ch ne).end_ ≤ 2 ^ 32) {G : Nat → Option ByteArray} {a b : Memory} (C : Cut (planOf regions ch ne) a (later G b)) (U U' : TxnCtx) {d : ByteArray} {j m n lenAt : Nat} {h dd : RegionDesc}
     (p : Placed T₀ instr regions j m h dd) (hG : G m = none ∧ G (m + 1) = none) {ca ca' : CallerAccount} {t₀ : SysState} (cp : Copy (planOf regions ch ne) T₀ instr regions lenAt j n true ca ca' t₀)
     (gn : Sim.Good (planOf regions ch ne) true 8 ca'.len b) {rh rd : InputRegion} (hrh : b.input[m]? = some rh ∧ rh.data.size = h.regionSz ∧ rh.writable = true) (hrd : b.input[m + 1]? = some rd)
-    (tidy : ∀ k, n ≤ k → k < rd.data.size → rd.data.get! k = 0) (al : near T₀ instr j % 8 = 0) (lo : h.vaddrOffset ≤ near T₀ instr j) (align : t.ctx.isDeprecated = false) (c : Nat) (t' : SysState) (room : d.size ≤ (acctOf T₀ instr j).data.size + 10240)
+    (tidy : ∀ k, n ≤ k → k < rd.data.size → rd.data.get! k = 0) (al : near T₀ instr j % 8 = 0) (lo : h.vaddrOffset ≤ near T₀ instr j) (c : Nat) (t' : SysState) (room : d.size ≤ (acctOf T₀ instr j).data.size + 10240)
     (run : exec (if n ≠ d.size then (do Sys.storeU64 ca'.len d.size; Sys.storeU64 (← Sys.st (ca'.vmDataAddr - 8) 8 8) d.size) else pure () : SysM Unit) (at_ t c U' b) = (.ok (), t')) :
     ∃ a' b', t' = at_ t c U' b' ∧ exec (if n ≠ d.size then do
         (if d.size < n then if ca.serializedLen < d.size then (fail (.instr .accountDataTooSmall) : SysM Unit) else zeroSerialized ca.data d.size ca.serializedLen else pure ())
@@ -443,7 +443,7 @@ theorem rest_one (dep : s.memCfg.vasAdjust = false) (small : (planOf regions ch 
     have l5 : ((az.store ca'.len 8 v).bytes (.input 0)).size = (planOf regions ch ne).end_ := by rw [b5]; exact zl
     have o5' : (a.store ca'.len 8 v).input = #[(planOf regions ch ne).whole ((a.store ca'.len 8 v).bytes (.input 0))] := by rw [(store_outside (a := a) (a' := a) non rfl rfl rfl 8 v).2.2.2.1, b5']; exact C.one
     have l5' : ((a.store ca'.len 8 v).bytes (.input 0)).size = (planOf regions ch ne).end_ := by rw [b5']; exact C.long
-    obtain ⟨wx, ws, wf⟩ := word0 (planOf regions ch ne) (near T₀ instr j + 80) v (by omega)
+    obtain ⟨wx, ws, wf⟩ := word0 (planOf regions ch ne) (near T₀ instr j + 80) v
     have w6 := wf _ l5 o5
     have w4 := wf _ l5' o5'
     obtain ⟨a7, e7, w7⟩ := older_write (s := s) w6.long w6.one (o := near T₀ instr j + 88) d (by omega) c U

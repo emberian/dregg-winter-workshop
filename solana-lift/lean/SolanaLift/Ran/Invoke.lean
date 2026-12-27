@@ -301,8 +301,8 @@ theorem does_create (o' : c.Older) (l : c.Clean) (hashed : c.Hashed) {t p : Nat}
     rcases hw with rfl | rfl | rfl <;> dsimp only <;> omega
 
 /-- **And without one.** -/
-theorem does_create_free (o' : c.Older) (l : c.Clean) (hashed : c.Hashed) {t : Nat} {n sp : UInt64} {o : Nat → UInt64} (f : c.CarefulAt [.ofNat ix, .ofNat infos, 1, signers, k] g) (hi : heap ≤ infos ∧ infos + 112 ≤ input) (T : ToSystem g ix metas data 1 52) (A : Named g metas infos 0 t 1)
-    (tg : Says g .b4 data 13) (hn : Says g .b8 (data + 4) n) (hsp : Says g .b8 (data + 12) sp) (ho : ∀ j, j < 4 → Says g .b8 (data + (20 + 8 * j)) (o j)) (h : c.recorded [.ofNat ix, .ofNat infos, 1, signers, k] g = some (0, g')) :
+theorem does_create_free (o' : c.Older) (l : c.Clean) (hashed : c.Hashed) {t : Nat} {sp : UInt64} {o : Nat → UInt64} (f : c.CarefulAt [.ofNat ix, .ofNat infos, 1, signers, k] g) (hi : heap ≤ infos ∧ infos + 112 ≤ input) (T : ToSystem g ix metas data 1 52) (A : Named g metas infos 0 t 1)
+    (tg : Says g .b4 data 13) (hsp : Says g .b8 (data + 12) sp) (ho : ∀ j, j < 4 → Says g .b8 (data + (20 + 8 * j)) (o j)) (h : c.recorded [.ofNat ix, .ofNat infos, 1, signers, k] g = some (0, g')) :
     (∃ y, wd g (t + aLamports) = some y ∧ wd g' (t + aLamports) = some y) ∧ Fresh g' t sp o ∧ Keeps [(infos, 112), (t + aOwner, 48 + sp.toNat)] g g' := by
   have iR : input = 0x400000000 := rfl
   obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o' l hashed f (n := 1) h (points_one T A) (by omega)
@@ -431,7 +431,7 @@ end
 theorem careful_does (c : Course) (o : c.Older) (l : c.Clean) (t : c.Tokens) (z : c.Hashed) {S : Vault.Runtime} (h : ∀ {vs g x}, S sysInvoke vs g = some x → c.recorded vs g = some x ∧ c.CarefulAt vs g) : SystemDoes S where
   transfer := fun _ hi T A B ap tg hn ran => does_transfer o l z (h ran).2 hi T A B ap tg hn (h ran).1
   create := fun _ hi T A B ap tg hn hs ho ran => does_create o l z (h ran).2 hi T A B ap tg hn hs ho (h ran).1
-  createFree := fun _ hi T A tg hn hs ho ran => does_create_free o l z (h ran).2 hi T A tg hn hs ho (h ran).1
+  createFree := fun _ hi T A tg _ hs ho ran => does_create_free o l z (h ran).2 hi T A tg hs ho (h ran).1
   assign := fun _ hi T A tg ran => does_assign o l z (h ran).2 hi T A tg (h ran).1
   token := fun _ hi hk pr h1 h2 h3 ht tt each ran => does_token o l t z (h ran).2 hi hk pr h1 h2 h3 ht (List.mem_append_left _ tt) each (h ran).1
 

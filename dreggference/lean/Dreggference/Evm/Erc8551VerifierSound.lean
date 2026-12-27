@@ -136,7 +136,7 @@ theorem checkScreen_wp {τ : St} {Q : St → Prop} {c : Cmd} {d : Nat} (t1 : τ.
   refine wp_req (fun _ => trivial) fun r6 => wp_set fun k hk => wp_set fun off _ => wp_set fun len _ => ?_
   have hdig : d = ((openAt ctx τ 2 0).claim p.model p.policy).digest := by
     have q := bit_ne.mp r6
-    rw [digestE_ev ok.verdict, ev_v, t1] at q; exact q
+    rw [digestE_ev, ev_v, t1] at q; exact q
   have hk' : k = keccakNat (blockBytes (publicPairs p d (openAt ctx τ 2 0))) := by
     rw [hk]; exact blockHash_ev (screen_holds (by rw [ev_v, t1]) ok) (by simp [publicPairs, digestPairs, digestWords, screenPairs, withdrawalPairs])
   refine checkRoot_wp p.keys_lt.1 fun w' hr => h _ t1 ⟨openAt ctx τ 2 0, cdRange ctx off len, ok, hdig, ?_⟩
@@ -297,7 +297,7 @@ theorem settleBatch_wp {σ : St} {Q : St → Prop} (hZ : ∀ w', BatchScreened p
   have r : asked ctx = batchRoot (fun k => ((openAt ctx τ 2 (192 * k)).claim p.model p.policy).digest) := by
     have r := bit_ne.mp r
     rw [spareE_ev, treeE_ev (n := 2 ^ batchLog) (l' := fun k => leaf ((openAt ctx τ 2 (192 * k)).claim p.model p.policy).digest)
-      (fun k hk => by rw [leafE_ev, digestE_ev (ok k hk).verdict]) batchLog 0 (by omega), ev_v, t1] at r
+      (fun _ _ => by rw [leafE_ev, digestE_ev]) batchLog 0 (by omega), ev_v, t1] at r
     exact r
   have hk' : k = keccakNat (blockBytes (batchPairs p fun k => openAt ctx τ 2 (192 * k))) := by
     rw [hk]; exact blockHash_ev (batch_holds ok) (by simp [batchPairs, screenPairs, withdrawalPairs, batchLog, List.length_flatMap]; decide)

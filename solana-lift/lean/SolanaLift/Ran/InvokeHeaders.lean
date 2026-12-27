@@ -74,7 +74,7 @@ theorem header_difference (l : c.Clean) {m : Memory} {p q : UInt64}
       ← ofNat_plus (_ + 8) k, ← ofNat_plus (_ + 8) k]
     exact Classical.byContradiction fun diff => no ⟨k, by rwa [Pubkey.size_eq] at hk, diff⟩
   subst y
-  have ij := fresh_one l.named.few hi hj fi fj (l.once _ _ _ xi yj)
+  have ij := fresh_one hi hj fi fj (l.once _ _ _ xi yj)
   exact ne (by rw [ij])
 
 theorem distinct_of_headers (l : c.Clean) {m : Memory} {vs : List UInt64}

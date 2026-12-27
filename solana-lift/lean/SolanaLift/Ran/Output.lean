@@ -72,7 +72,7 @@ theorem upto {pk : Svm.Pubkey} (B : c.Buffer pk) (l : c.Clean) : ∀ i, i ≤ c.
       have no : idxOf c.instr i ∉ w.seen := fun m => by
         obtain ⟨j, hj, e⟩ := (U.seen _).1 m
         obtain ⟨g1, g2, g3⟩ := first_is (instr := c.instr) (i := j) (by omega) few
-        have := fresh_one few (by omega) hi g2 f (g3.trans e)
+        have := fresh_one (by omega) hi g2 f (g3.trans e)
         omega
       rw [ite_eq_right (by simpa using no)]
       have pl : placeOf c.table c.instr i = near c.table c.instr i := by unfold placeOf; rw [first_fresh f]

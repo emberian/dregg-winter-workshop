@@ -249,7 +249,7 @@ theorem coming_fresh {i : Nat} (hi : i < instr.accounts.size) (res : Resolves t 
     rw [hbuf]
     refine ⟨by have := r.1; omega, by have := r.2; omega⟩
 
-theorem coming_start (hn : instr.accounts.size ≤ maxInstrAccounts) : Coming t instr 0 (Serialize.St.push {} (Bytes.u64le instr.accounts.size), Array.replicate instr.accounts.size {}, Array.replicate instr.accounts.size 0) := by
+theorem coming_start : Coming t instr 0 (Serialize.St.push {} (Bytes.u64le instr.accounts.size), Array.replicate instr.accounts.size {}, Array.replicate instr.accounts.size 0) := by
   have e : legacyPre t instr 0 = ByteArray.empty ++ Bytes.u64le instr.accounts.size := by simp only [legacyPre, legacyRecords, ByteArray.append_empty, ByteArray.empty_append]
   have s : (ByteArray.empty ++ Bytes.u64le instr.accounts.size).size = 8 := by rw [ByteArray.empty_append, u64le_size]
   refine ⟨by rw [e]; exact (Good.init t instr).push _, s, ⟨by simp, fun j hj => absurd hj (Nat.not_lt_zero j), fun j _ hj => absurd hj (Nat.not_lt_zero j), fun k d hd => ?_, fun k k' d d' j hd => ?_, fun k k' d d' _ hd => ?_⟩, rfl, fun k d hd => ?_, ?_⟩
@@ -262,7 +262,7 @@ theorem serialize_places (cfg : SerializeCfg) (hv : cfg.vasAdjust = true) (hd : 
   simp only [serializeParameters, Serialize.run, prog, Nat.not_lt.2 count, ite_false]
   unfold Serialize.writeParameters
   simp only [Bool.false_eq_true, ite_false, Bool.not_false, Bool.true_and, writeAccount_mapped cfg hv hd]
-  refine forIn_range_bind (Coming t instr) _ _ _ _ _ ?_ (coming_start count) ?_
+  refine forIn_range_bind (Coming t instr) _ _ _ _ _ ?_ coming_start ?_
   · rintro i ⟨s, metas, pre⟩ hi inv
     cases hdu : Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) with
     | some first => exact ⟨_, rfl, coming_again hi inv hdu⟩

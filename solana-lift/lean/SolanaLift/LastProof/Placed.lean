@@ -536,7 +536,7 @@ theorem tail_parts {suf : List Code} (hT : fs.tail = fixedFns e ++ qs ++ suf ++ 
 end at_
 
 /-- A plain step is placed. -/
-theorem placed_plain {p : Plan} {E : Env} (hE : E.p = p) {fs qs parts : List Code} {e : Nat}
+theorem placed_plain {p : Plan} {E : Env} {fs qs parts : List Code} {e : Nat}
     (hT : fs.tail = fixedFns e ++ qs ++ [roundF (p.nch + 1), roundF 5, shiftF] ++ parts) (hL : qs.length = p.rounds.length) {st : Step}
     (h : st.Plain p) : st.Placed E fs := by
   have hw : fRoundW p = fQueries + qs.length + 0 := by unfold fRoundW; rw [hL]; rfl
@@ -591,8 +591,8 @@ theorem mainSteps_placed (p : Plan) (cap : ByteArray) (marks : Bool) :
       rw [this, tail_parts T rfl]
       exact h2
     · cases e
-      exact ⟨plain_part (h3 x hx), placed_plain hE T hl (h3 x hx)⟩
-  all_goals exact ⟨placed_plain hE T hl G, fun _ _ h => by cases h⟩
+      exact ⟨plain_part (h3 x hx), placed_plain T hl (h3 x hx)⟩
+  all_goals exact ⟨placed_plain T hl G, fun _ _ h => by cases h⟩
 
 #assert_std_axioms SolanaLift.LastProof.mainSteps_placed SolanaLift.LastProof.verifier_tail
 

@@ -338,7 +338,7 @@ structure Wrote (D D' : ByteArray) (o n : Nat) (f : Nat → UInt8) : Prop where
 theorem wrote_copy (x D : ByteArray) (o : Nat) (h : o + x.size ≤ D.size) : Wrote D (x.copySlice 0 D o x.size) o x.size fun k => x.get! k :=
   ⟨by rw [Cpi.size_copy _ _ _ (by omega)]; omega, fun k hk => Cpi.get_copy _ _ _ _ (by omega) (by omega)⟩
 
-theorem wrote_store (D : ByteArray) (o n v : Nat) (h : o + n ≤ D.size) : Wrote D (storeLE D o v n) o n fun k => UInt8.ofNat (v / 256 ^ k % 256) :=
+theorem wrote_store (D : ByteArray) (o n v : Nat) : Wrote D (storeLE D o v n) o n fun k => UInt8.ofNat (v / 256 ^ k % 256) :=
   ⟨by simp, fun k hk => by rw [Refine.storeLE_get!]; congr 1; simp only [eq_iff_iff]; omega⟩
 
 theorem bytes_set (m : Memory) (r r' : RegionId) (D : ByteArray) (h : r ≠ r') : (m.setBytes r D).bytes r' = m.bytes r' := by
@@ -423,7 +423,7 @@ theorem Cut.put (C : Cut P a b) {l : Loc} {n : Nat} {f : Nat → UInt8} {F : Byt
     exact ⟨C.rodata, C.stack, by show F _ _ = F _ _; rw [e], C.one, C.long, C.count, C.parts⟩
 
 theorem Cut.store (C : Cut P a b) {l : Loc} {n : Nat} (n0 : 0 < n) (h : Fits b l n) (v : U64) : Cut P (a.store (P.flat l) n v) (b.store l n v) :=
-  C.put (F := fun D o => storeLE64 D o v n) n0 (fun D o h => wrote_store D o n v.toNat h) h
+  C.put (F := fun D o => storeLE64 D o v n) n0 (fun D o _ => wrote_store D o n v.toNat) h
 
 theorem Cut.write (C : Cut P a b) {l : Loc} (x : ByteArray) (h : Fits b l x.size) :
     Cut P (a.setBytes (P.flat l).region (x.copySlice 0 (a.bytes (P.flat l).region) (P.flat l).off x.size)) (b.setBytes l.region (x.copySlice 0 (b.bytes l.region) l.off x.size)) := by

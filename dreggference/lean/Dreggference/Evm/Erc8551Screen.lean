@@ -177,7 +177,7 @@ theorem inputE_ev (b : Fin 48) (o : Nat) : (inputE b o).ev ctx σ = (openAt ctx 
   rw [inputE, ev_hash]; simp only [Args.ofList, Args.ev]; rw [abi_take (by simp)]; rfl
 
 /-- The hashed claim is the opened one. -/
-theorem digestE_ev {b : Fin 48} {o : Nat} (h : (openAt ctx σ b o).verdict < 256) :
+theorem digestE_ev {b : Fin 48} {o : Nat} :
     (digestE p b o).ev ctx σ = ((openAt ctx σ b o).claim p.model p.policy).digest := by
   rw [digestE, ev_hash]
   simp only [Args.ofList, Args.ev]

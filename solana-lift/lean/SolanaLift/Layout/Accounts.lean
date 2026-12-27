@@ -52,7 +52,7 @@ structure Known (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc)
   /-- The transaction has no more accounts than a byte can say. -/
   few : ∀ j, j < instr.accounts.size → idxOf instr j < 256
 
-theorem fresh_one {i j : Nat} (few : ∀ j, j < instr.accounts.size → idxOf instr j < 256) (hi : i < instr.accounts.size) (hj : j < instr.accounts.size) (fi : Fresh instr i) (fj : Fresh instr j) (e : idxOf instr i = idxOf instr j) : i = j := by
+theorem fresh_one {i j : Nat} (hi : i < instr.accounts.size) (hj : j < instr.accounts.size) (fi : Fresh instr i) (fj : Fresh instr j) (e : idxOf instr i = idxOf instr j) : i = j := by
   have key : ∀ {i j : Nat}, i < j → j < instr.accounts.size → Fresh instr j → idxOf instr i = idxOf instr j → False := fun {i j} lt hj fj e => by
     unfold Fresh Serialize.duplicateOf at fj
     rw [List.findIdx?_eq_none_iff] at fj
@@ -119,7 +119,7 @@ theorem sum_acct (K : Known T₀ instr regions metas) {j : Nat} (hj : j < instr.
           · have : i' = i := by have := p'.dataOf.2.1; rw [hc] at this; exact (Option.some.inj this).symm
             subst this
             have ne' : idxOf instr i' ≠ idxOf instr j := fun e => by
-              have := fresh_one K.few hi' hj fi' f e
+              have := fresh_one hi' hj fi' f e
               subst this
               exact ne (K.table.one _ _ _ _ _ p.data hx p.dataOf.2.1 hc)
             simp only [acctOf, rest _ ne']
@@ -199,7 +199,7 @@ theorem change_other {k : Nat} {a b : Account} (h : T.accounts[k]? = some a) {j 
 /-! ## Three things that a program says of an account -/
 
 /-- **Its lamports.** -/
-theorem Pair.lamports (K : Known T₀ instr regions metas) (P : Pair lag instr regions L T T') {j : Nat} (hj : j < instr.accounts.size) {a' : Account} (e' : T'.accounts[idxOf instr j]? = some a') (n : Nat) :
+theorem Pair.lamports (P : Pair lag instr regions L T T') {j : Nat} (hj : j < instr.accounts.size) {a' : Account} (e' : T'.accounts[idxOf instr j]? = some a') (n : Nat) :
     (∀ x, T'.setLamports instr j n = .error x → T.setLamports instr j n = .error x) ∧ ∀ T₂', T'.setLamports instr j n = .ok T₂' → ∃ T₂, T.setLamports instr j n = .ok T₂ ∧ Pair lag instr regions L T₂ T₂' ∧
       (∀ k, k ≠ idxOf instr j → T₂'.accounts[k]? = T'.accounts[k]? ∧ T₂.accounts[k]? = T.accounts[k]?) ∧ T₂'.accounts[idxOf instr j]? = some { a' with lamports := n } := by
   obtain ⟨a, e⟩ := P.same.get e'

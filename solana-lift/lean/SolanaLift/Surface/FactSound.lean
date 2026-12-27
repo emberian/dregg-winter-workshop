@@ -420,7 +420,7 @@ theorem store_facts {F : Facts} {e : Env} {m m' : GuestMem} (T : Facts.True F e 
       simp only [decide_eq_true_eq] at h2
       obtain ⟨rfl, d, l1, l2⟩ := h2
       simp only [Fact.True, Rhs.eval] at t ⊢
-      have la := load_apart P h (w' := w') (a' := addr e b' o') (apart_of d.symm l1 l2 (store_low P h))
+      have la := load_apart P h (w' := w') (a' := addr e b' o') (apart_of d.symm l1 l2)
       rw [la]; exact t
     | _ => exact t
   | _ => exact t

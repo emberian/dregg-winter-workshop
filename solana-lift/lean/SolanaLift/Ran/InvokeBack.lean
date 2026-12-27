@@ -74,7 +74,7 @@ theorem Wr.put {W : List (Nat × Nat)} {m₁ m m' : Memory} {a : Nat} {b : ByteA
   refine ⟨p.one h.one, p.shape.trans h.shape, h.keeps.trans ?_⟩
   rcases k with k | k
   · exact p.keeps h.one (.inr k)
-  · refine ⟨guest_flat (p.one h.one), p.rd h.one, p.wr h.one, fun x _ => ?_⟩
+  · refine ⟨guest_flat (p.one h.one), p.rd, p.wr, fun x _ => ?_⟩
     have := p.byte x
     unfold byteOf at this
     rw [this]
@@ -172,16 +172,16 @@ theorem back_one {instr : InstrInfo} {s : SysState} {V : TxnCtx} {m₀ m : Memor
   -- Its lamports and its owner.
   refine .bind (.store (a := h + 72) o L (by omega) (by rw [tr X0]; exact C.lam) _) fun _ m1 p1 => ?_
   have X1 := X0.put p1 (by rw [sz8]; exact c1)
-  have l1 : Has m1 (h + 72) (Bytes.le 8 v.lamports) := p1.near o (by rw [sz8]; omega) (by rw [sz8]; exact rd X0 (by omega) C.lam)
-  have o1 : Cov W (h + 40) 32 ∨ Has m1 (h + 40) v.owner.bytes := c2.imp_right fun k => p1.far o k (by omega) (by rw [sz8]; omega)
-  have d1 : Cov W (h + 88) (max n v.data.size) ∨ (n = v.data.size ∧ Has m1 (h + 88) v.data) := c3.imp_right fun k => ⟨k.1, p1.far o k.2 (by have := k.1; omega) (by rw [sz8]; omega)⟩
-  have n1 : Has m1 (infos + 56 * j + 16) (Bytes.le 8 n) := p1.far o hn (by rw [sz8]; omega) (by rw [sz8]; omega)
+  have l1 : Has m1 (h + 72) (Bytes.le 8 v.lamports) := p1.near (by rw [sz8]; omega) (by rw [sz8]; exact rd X0 (by omega) C.lam)
+  have o1 : Cov W (h + 40) 32 ∨ Has m1 (h + 40) v.owner.bytes := c2.imp_right fun k => p1.far k (by omega) (by rw [sz8]; omega)
+  have d1 : Cov W (h + 88) (max n v.data.size) ∨ (n = v.data.size ∧ Has m1 (h + 88) v.data) := c3.imp_right fun k => ⟨k.1, p1.far k.2 (by have := k.1; omega) (by rw [sz8]; omega)⟩
+  have n1 : Has m1 (infos + 56 * j + 16) (Bytes.le 8 n) := p1.far hn (by rw [sz8]; omega) (by rw [sz8]; omega)
   refine .bind (.write (a := h + 40) X1.one L (n := 32) (by omega) (by rw [tr X1]; exact C.own) (by decide) (Nat.le_of_eq szo)) fun _ m2 p2 => ?_
   have X2 := X1.put p2 (by rw [szo]; exact o1)
-  have l2 := p2.far X1.one l1 (by rw [sz8]; omega) (by rw [sz8]; omega)
-  have o2 : Has m2 (h + 40) v.owner.bytes := p2.near X1.one (by omega) (by rw [szo]; exact rd X1 (by omega) C.own)
-  have d2 : Cov W (h + 88) (max n v.data.size) ∨ (n = v.data.size ∧ Has m2 (h + 88) v.data) := d1.imp_right fun k => ⟨k.1, p2.far X1.one k.2 (by have := k.1; omega) (by omega)⟩
-  have n2 : Has m2 (infos + 56 * j + 16) (Bytes.le 8 n) := p2.far X1.one n1 (by rw [sz8]; omega) (by rw [sz8]; omega)
+  have l2 := p2.far l1 (by rw [sz8]; omega) (by rw [sz8]; omega)
+  have o2 : Has m2 (h + 40) v.owner.bytes := p2.near (by omega) (by rw [szo]; exact rd X1 (by omega) C.own)
+  have d2 : Cov W (h + 88) (max n v.data.size) ∨ (n = v.data.size ∧ Has m2 (h + 88) v.data) := d1.imp_right fun k => ⟨k.1, p2.far k.2 (by have := k.1; omega) (by omega)⟩
+  have n2 : Has m2 (infos + 56 * j + 16) (Bytes.le 8 n) := p2.far n1 (by rw [sz8]; omega) (by rw [sz8]; omega)
   clear d1 o1 n1 l1 c1 c2 c3
   -- Its length, before.
   refine .bind (.looks (r := fun x => x = n) ?_) fun x m3 ⟨hx, hm⟩ => ?_
@@ -203,30 +203,30 @@ theorem back_one {instr : InstrInfo} {s : SysState} {V : TxnCtx} {m₀ m : Memor
     refine .bind (R := fun _ m' => Wr W m m' ∧ Has m' (h + 72) (Bytes.le 8 v.lamports) ∧ Has m' (h + 40) v.owner.bytes) (.ite (fun lt => .ite (fun _ => .fail _) fun _ => ?_) fun _ => .pure ⟨X2, l2, o2⟩) fun _ m4 ⟨X4, l4, o4⟩ => ?_
     · refine (Puts.zeros (a := h + 88) X2.one L (by omega) (by simp only [tr X2]; exact C.data) lt).mono fun _ m' p => ?_
       have zs : (Bytes.zeros (n - v.data.size)).size = n - v.data.size := Path.zeros_size _
-      exact ⟨X2.put p (.inl (by rw [zs]; exact c3.less (by omega) (by omega))), p.far X2.one l2 (by rw [sz8]; omega) (by rw [sz8]; omega), p.far X2.one o2 (by omega) (by omega)⟩
+      exact ⟨X2.put p (.inl (by rw [zs]; exact c3.less (by omega) (by omega))), p.far l2 (by rw [sz8]; omega) (by rw [sz8]; omega), p.far o2 (by omega) (by omega)⟩
     refine .bind (.looks (Gives.sliceSt (s := at_ s 0 V m4) L.vas _ _ _)) fun d m5 ⟨hd, hm⟩ => ?_
     rw [hm]
     refine .bind (.store (a := infos + 56 * j + 16) X4.one L (by omega) (by rw [tr X4]; exact C.len) _) fun _ m6 p6 => ?_
     have X6 := X4.put p6 (by rw [sz8]; exact .inl c5)
-    have l6 := p6.far X4.one l4 (by rw [sz8]; omega) (by rw [sz8, sz8]; omega)
-    have o6 := p6.far X4.one o4 (by omega) (by rw [sz8]; omega)
+    have l6 := p6.far l4 (by rw [sz8]; omega) (by rw [sz8, sz8]; omega)
+    have o6 := p6.far o4 (by omega) (by rw [sz8]; omega)
     refine .bind (.looks (Gives.st (s := at_ s 0 V m6) L.vas _ _ _)) fun q m7 ⟨hq, hm⟩ => ?_
     rw [hm]
     have hq : m6.translate s.memCfg (.ofNat (h + 80)) 8 true = some q := by
       have := hq; rw [C.addr] at this; exact this
     refine .bind (.store (a := h + 80) X6.one L (by omega) hq _) fun _ m8 p8 => ?_
     have X8 := X6.put p8 (by rw [sz8]; exact .inl c6)
-    have l8 := p8.far X6.one l6 (by rw [sz8]; omega) (by rw [sz8, sz8]; omega)
-    have o8 := p8.far X6.one o6 (by omega) (by rw [sz8]; omega)
-    have n8 : Has m8 (h + 80) (Bytes.le 8 v.data.size) := p8.near X6.one (by rw [sz8]; omega) (by rw [sz8]; exact there_rd X6.one L (by omega) hq)
+    have l8 := p8.far l6 (by rw [sz8]; omega) (by rw [sz8, sz8]; omega)
+    have o8 := p8.far o6 (by omega) (by rw [sz8]; omega)
+    have n8 : Has m8 (h + 80) (Bytes.le 8 v.data.size) := p8.near (by rw [sz8]; omega) (by rw [sz8]; exact there_rd X6.one L (by omega) hq)
     have hd : (v.data.size = 0 ∧ d = none) ∨ (0 < v.data.size ∧ ∃ q, d = some q ∧ m₀.translate s.memCfg (.ofNat (h + 88)) v.data.size true = some q) := by
       have := hd; rw [C.addr] at this
       rcases this with k | ⟨p, q, e, t⟩
       · exact .inl k
       · exact .inr ⟨p, q, e, by rw [← tr X4]; exact t⟩
     refine (Puts.data (a := h + 88) X8.one L (by omega) (by simp only [tr X8]; exact hd) rfl).mono fun _ m' p => ?_
-    refine ⟨X8.put p (.inl (c3.less (by omega) (by omega))), ⟨p.far X8.one l8 (by rw [sz8]; omega) (by rw [sz8]; omega), p.far X8.one o8 (by omega) (by omega), ?_, fun _ => p.far X8.one n8 (by rw [sz8]; omega) (by rw [sz8]; omega)⟩, by omega⟩
-    refine p.near X8.one (by omega) fun i hi => ?_
+    refine ⟨X8.put p (.inl (c3.less (by omega) (by omega))), ⟨p.far l8 (by rw [sz8]; omega) (by rw [sz8]; omega), p.far o8 (by omega) (by omega), ?_, fun _ => p.far n8 (by rw [sz8]; omega) (by rw [sz8]; omega)⟩, by omega⟩
+    refine p.near (by omega) fun i hi => ?_
     rcases hd with ⟨z, -⟩ | ⟨pos, q, -, t⟩
     · omega
     · exact rd X8 (by omega) t i hi
@@ -234,8 +234,8 @@ theorem back_one {instr : InstrInfo} {s : SysState} {V : TxnCtx} {m₀ m : Memor
     have same := Decidable.not_not.1 same
     refine .ite (fun ne => absurd same ne) fun _ => ?_
     refine (Puts.data (a := h + 88) (n := n) X2.one L (by omega) (by simp only [tr X2]; exact C.data) same.symm).mono fun _ m' p => ?_
-    refine ⟨X2.put p (d2.imp (fun k => k.less (by omega) (by omega)) And.right), ⟨p.far X2.one l2 (by rw [sz8]; omega) (by rw [sz8]; omega), p.far X2.one o2 (by omega) (by omega), ?_, fun ne => absurd same ne⟩, by omega⟩
-    refine p.near X2.one (by omega) fun i hi => ?_
+    refine ⟨X2.put p (d2.imp (fun k => k.less (by omega) (by omega)) And.right), ⟨p.far l2 (by rw [sz8]; omega) (by rw [sz8]; omega), p.far o2 (by omega) (by omega), ?_, fun ne => absurd same ne⟩, by omega⟩
+    refine p.near (by omega) fun i hi => ?_
     rcases C.data with ⟨z, -⟩ | ⟨pos, q, -, t⟩
     · omega
     · exact rd X2 (by omega) t i (by omega)

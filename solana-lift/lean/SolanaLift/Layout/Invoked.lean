@@ -372,12 +372,12 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
               · rw [Array.getElem?_eq_getElem hq'] at w2; cases w2; exact cp.index.2
           obtain ⟨w3, -, w5⟩ := k5 bf
           have := (still (idxOf instr e.j) fun q' e' he' w' c => by
-            have : e'.j = e.j := fresh_one K.few (fresh_es q' e' he').1 hj (fresh_es q' e' he').2.1 fj c
+            have : e'.j = e.j := fresh_one (fresh_es q' e' he').1 hj (fresh_es q' e' he').2.1 fj c
             by_cases qq : q' = q
             · subst qq; rw [he] at he'; cases he'; rw [w3] at w'; cases w'
             · exact Cp.oneJ q' q e' e he' he qq this).2 y2 v k2 hv
           rw [this.2.1, w5]
-        · have no : ∀ (q : Nat) (e : Entry), es[q]? = some e → idxOf instr e.j ≠ idxOf instr j := fun q e he c => en ⟨q, e, he, fresh_one K.few (fresh_es q e he).1 hj (fresh_es q e he).2.1 fj c⟩
+        · have no : ∀ (q : Nat) (e : Entry), es[q]? = some e → idxOf instr e.j ≠ idxOf instr j := fun q e he c => en ⟨q, e, he, fresh_one (fresh_es q e he).1 hj (fresh_es q e he).2.1 fj c⟩
           have e3 := (Y.rest (idxOf instr j) fun q e _ he => (no q e he).symm).1
           exact ((still (idxOf instr j) fun q e he _ => no q e he).2 x v (e3.trans hx) hv).2.1
       · rw [p.data] at q1; cases q1

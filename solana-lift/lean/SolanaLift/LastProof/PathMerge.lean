@@ -57,8 +57,8 @@ theorem hash_two {B B' : Bytes} (hk : ∀ z, ¬ Within slices 32 z → B' z = B 
     List.append_nil, e0, e1, e2, e3, adr_toNat hn0, adr_toNat hn1]
   have sl : slices + 32 ≤ 2 ^ 64 := by decide
   congr 1
-  · exact bytesAt_kept (fun z hz => hk z (within_apart d0 b0 sl hz)) b0
-  · exact bytesAt_kept (fun z hz => hk z (within_apart d1 b1 sl hz)) b1
+  · exact bytesAt_kept (fun z hz => hk z (within_apart d0 b0 sl hz))
+  · exact bytesAt_kept (fun z hz => hk z (within_apart d1 b1 sl hz))
 
 /-- The input of a digest of one slice. -/
 theorem hash_one {B B' : Bytes} (hk : ∀ z, ¬ Within slices 32 z → B' z = B z) {p0 n0 : Nat}
@@ -70,7 +70,7 @@ theorem hash_one {B B' : Bytes} (hk : ∀ z, ¬ Within slices 32 z → B' z = B 
   show (List.range 1).flatMap (fun i => bytesAt B' (slicePtr B' 0x300000040 i) (sliceLen B' 0x300000040 i).toNat) = _
   simp only [List.range_succ, List.range_zero, List.nil_append, List.cons_append, List.flatMap_cons, List.flatMap_nil,
     List.append_nil, e0, e1, adr_toNat hn0]
-  exact bytesAt_kept (fun z hz => hk z (within_apart d0 b0 (by decide) hz)) b0
+  exact bytesAt_kept (fun z hz => hk z (within_apart d0 b0 (by decide) hz))
 
 theorem sha_length (l : List UInt8) : (sha l).length = 32 := SolanaLift.Refine.sha256_length l
 
@@ -235,7 +235,7 @@ theorem path_body {fs : List Code} {M : Bytes} {i S L X : Nat} {x0 : List UInt8}
     · rw [m3, get64_put64_far f4, get64_put64_far f3, I.len1]; rfl
   -- the sibling, and the bytes after the digest
   have hsib : bytesAt u.mem.byte (adr (S + 32 * j)) 32 = bytesAt M (adr (S + 32 * j)) 32 := by
-    refine bytesAt_kept (fun z hz => I.keep z ?_ ?_) hSj
+    refine bytesAt_kept (fun z hz => I.keep z ?_ ?_)
     · exact within_apart (by omega) hSj hX hz
     · exact within_apart (by omega) hSj (by decide) hz
   have hv : (run pathB3 u2).reg 3 = adr X := by rw [pathB3_r3, r2hi 9 (by decide), I.r9]
@@ -292,7 +292,7 @@ theorem pathF_spec {fs : List Code} {D n : Nat} {s t : St} (h : Exec fs D pathF 
     · rw [pathA_mem, get64_put64_far f7, get64_put64]
     · rw [pathA_mem, get64_put64]
     · show _ = climb node2 i _ []
-      exact bytesAt_kept (fun z hz => keepA z (within_apart dX hX (by decide) hz)) hX
+      exact bytesAt_kept (fun z hz => keepA z (within_apart dX hX (by decide) hz))
   have post : ∀ v, PathInv s.mem.byte i S L X (bytesAt s.mem.byte (adr X) 32) L v →
       bytesAt v.mem.byte (adr X) 32 = climb node2 i (bytesAt s.mem.byte (adr X) 32) (chunks s.mem.byte S L) ∧
       ∀ z, ¬ Within X 32 z → ¬ Within slices 32 z → v.mem.byte z = s.mem.byte z := fun v I => ⟨I.node, I.keep⟩
@@ -706,8 +706,8 @@ def nodeAt (M : Bytes) (N j : Nat) : Nat × List UInt8 :=
 theorem nodeAt_kept {B B' : Bytes} {N j : Nat} (h : ∀ z, Within (N + 40 * j) 40 z → B' z = B z) (hb : N + 40 * j + 40 ≤ 2 ^ 64) :
     nodeAt B' N j = nodeAt B N j := by
   unfold nodeAt
-  rw [get64_kept (fun z hz => h z (within_in ⟨Nat.le_refl _, by omega⟩ hb hz)) (by omega),
-    bytesAt_kept (fun z hz => h z (within_in ⟨by omega, by omega⟩ hb hz)) (by omega)]
+  rw [get64_kept (fun z hz => h z (within_in ⟨Nat.le_refl _, by omega⟩ hb hz)),
+    bytesAt_kept (fun z hz => h z (within_in ⟨by omega, by omega⟩ hb hz))]
 
 theorem nodeAt_place {B : Bytes} {N j i : Nat} {d : List UInt8} (h : nodeAt B N j = (i, d)) : get64 B (adr (N + 40 * j)) = adr i := by
   have := congrArg Prod.fst h
@@ -742,7 +742,7 @@ theorem nodeWrite_place (hA : A + 40 ≤ 2 ^ 64) (hs : heap + 128 ≤ A) : get64
     unfold nodeWrite
     rw [putBytes_kept _ (sha_length _) (within_apart (Or.inl (by omega)) (by omega) (by omega) hz), put64_slices _ (by simp) _ ns,
       put64_slices _ (by simp) _ ns]
-  rw [get64_kept k (by omega), get64_put64]
+  rw [get64_kept k, get64_put64]
 
 theorem nodeWrite_dig : bytesAt (nodeWrite U A pl l r dig) (adr (A + 8)) 32 = sha dig := bytesAt_put_sha _ _ _
 
@@ -948,7 +948,7 @@ theorem merge_node {fs : List Code} {q : MP} {m : Nat} (ok : q.Ok m) {R OUT : Li
         have := (levelS_level node2 q.sib (R.drop (a + 1)) (k + 1) []).1
         rw [← I.kend, e1]; exact this
       have hsib : bytesAt u.mem.byte (adr (q.P0 + 32 * k)) 32 = q.sib k := by
-        refine bytesAt_kept (fun z hz => I.frame z ?_ ?_ ?_) (by have := Nat.mul_le_mul_left 32 (Nat.le_trans kk hK); omega)
+        refine bytesAt_kept (fun z hz => I.frame z ?_ ?_ ?_)
         · exact within_stack hz (.inl (by unfold heap at hN; omega)) (by have := Nat.mul_le_mul_left 32 (Nat.le_trans kk hK); omega)
         · exact within_apart (Or.inr (by omega)) (by have := Nat.mul_le_mul_left 32 (Nat.le_trans kk hK); omega) hb hz
         · exact within_apart (Or.inr (by unfold slices heap at *; omega)) (by have := Nat.mul_le_mul_left 32 (Nat.le_trans kk hK); omega)
@@ -1044,7 +1044,7 @@ theorem merge_node {fs : List Code} {q : MP} {m : Nat} (ok : q.Ok m) {R OUT : Li
   have nodeOut : ∀ z, Within slices 32 z → (put64 u.mem.byte (adr (q.N0 + 40 * w)) (adr (i / 2))) z = u.mem.byte z := fun z hz =>
     put64_out _ _ (within_apart (Or.inl (by unfold slices heap at *; omega)) (by decide) (by omega) hz)
   have keepB : ∀ {p : Nat}, q.N0 + 40 * w + 8 ≤ p → p + 32 ≤ 2 ^ 64 → bytesAt (put64 u.mem.byte (adr (q.N0 + 40 * w)) (adr (i / 2))) (adr p) 32 = bytesAt u.mem.byte (adr p) 32 :=
-    fun {p} h1 h2 => bytesAt_kept (fun z hz => put64_out _ _ (within_apart (Or.inr h1) h2 (by omega) hz)) h2
+    fun {p} h1 h2 => bytesAt_kept (fun z hz => put64_out _ _ (within_apart (Or.inr h1) h2 (by omega) hz))
   have inp : hashInput (run mergeN5 u3).mem.byte 0x300000040 2 = bytesAt u.mem.byte (adr L) 32 ++ bytesAt u.mem.byte (adr Rt) 32 := by
     rw [← keepB rL.2.1 rL.1, ← keepB rR.2.1 rR.1]
     refine hash_two (fun z hz => by rw [m4, put64_slices _ (by simp) _ hz, put64_slices _ (by simp) _ hz]) ?_ ?_ ?_ ?_
@@ -1103,7 +1103,7 @@ theorem merge_node {fs : List Code} {q : MP} {m : Nat} (ok : q.Ok m) {R OUT : Li
   · rw [B5, (nodeWrite_lens hA (by omega)).1, I.len0]
   · rw [B5, (nodeWrite_lens hA (by omega)).2, I.len1]
   · rw [get64_kept (fun z hz => outw z (within_apart (Or.inr (by omega)) (by omega) hA hz)
-      (within_apart (Or.inr (by unfold slices heap at *; omega)) (by omega) (by decide) hz)) (by omega), I.sent]
+      (within_apart (Or.inr (by unfold slices heap at *; omega)) (by omega) (by decide) hz)), I.sent]
   · intro j hj hj'
     rw [keepj j (by omega) (by omega)]
     exact I.todo j hj (by omega)
@@ -1310,7 +1310,7 @@ structure CheckInv (q : MP) (Bf : Bytes) (rd0 : UInt64 → Prop) (TOP : List (Na
   ok : ∀ j' (h : j' < TOP.length), j' < j → bytesAt q.M (adr (q.C + 32 * TOP[j'].1)) 32 = TOP[j'].2
 
 theorem merge_check {fs : List Code} {q : MP} {Bf : Bytes} {rd0 : UInt64 → Prop} {TOP : List (Nat × List UInt8)} {K : Nat}
-    (hb : q.N0 + 40 * (TOP.length + 1) ≤ 2 ^ 64) (hC : q.C + 32 * 2 ^ K ≤ 2 ^ 64) (hK : K ≤ 58)
+    (hK : K ≤ 58)
     (hrej : ¬ ∀ i : UInt64, i < 8 → rd0 (rejectAt + i))
     (hnodes : ∀ j (h : j < TOP.length), nodeAt Bf q.N0 j = TOP[j]) (hpl : ∀ p ∈ TOP, p.1 < 2 ^ K)
     (hcap : ∀ p, p < 2 ^ K → bytesAt Bf (adr (q.C + 32 * p)) 32 = bytesAt q.M (adr (q.C + 32 * p)) 32) :
@@ -1422,7 +1422,7 @@ theorem mergeF_spec {fs : List Code} {D n : Nat} {s t : St} (h : Exec fs D merge
   have I0 : LevelInv q m TOP KTOT 0 R0 0 (run mergeA s) := by
     refine ⟨by rw [mergeA_r8, h3]; rfl, ?_, mergeA_fp s, ?_, ?_, ?_, ?_, ?_, ?_, ?_, by rw [hR0]; exact Nat.le_refl _, ?_, by simp [TOP, KTOT], Nat.zero_le _, ?_⟩
     · rw [mergeA_r9, show (0x300000060 : UInt64) = adr pool by decide,
-        get64_kept (fun z hz => stkA z (within_stack hz (.inl (by decide)) (by decide))) (by decide), hpool]
+        get64_kept (fun z hz => stkA z (within_stack hz (.inl (by decide)) (by decide))), hpool]
       rfl
     · rw [slotA _ (.inl rfl), frame3, get64_put64_slot _ _ _ _ _ (by decide), get64_put64_slot _ _ _ _ _ (by decide), get64_put64,
         h2, hR0]
@@ -1491,7 +1491,7 @@ theorem mergeF_spec {fs : List Code} {D n : Nat} {s t : St} (h : Exec fs D merge
       bytesAt q.M (adr (q.C + 32 * p)) 32 := by
     intro p hp
     have hp32 : 32 * p + 32 ≤ 32 * 2 ^ K := by omega
-    refine bytesAt_kept (fun z hz => ?_) (by show C + 32 * p + 32 ≤ 2 ^ 64; omega)
+    refine bytesAt_kept (fun z hz => ?_)
     have hz' : Within C (32 * 2 ^ K) z := within_in ⟨by show C ≤ C + 32 * p; omega, by show C + 32 * p + 32 ≤ C + 32 * 2 ^ K; omega⟩
       hCb hz
     rw [poolOut z (within_apart (by unfold pool heap at *; rcases hC with h | ⟨h, _⟩ <;> omega) hCb (by decide) hz')]
@@ -1512,7 +1512,7 @@ theorem mergeF_spec {fs : List Code} {D n : Nat} {s t : St} (h : Exec fs D merge
     exact this
   have hrej0 : ¬ ∀ i : UInt64, i < 8 → s.mem.rd (rejectAt + i) := hrej
   obtain ⟨j, J2⟩ := every_loop (Q := fun u => ∃ j, j = TOP.length ∧ CheckInv q _ s.mem.rd TOP j u)
-    (merge_check (by omega) hCb hK58 hrej0 hnodesB hTp hcapB)
+    (merge_check hK58 hrej0 hnodesB hTp hcapB)
     (fun u ⟨j, _, _, I⟩ c => by
       rw [holds_lt_reg, I.r6, I.r7, decide_eq_true_eq, adr_lt_iff (by omega) (by omega)] at c
       exact ⟨j, by omega, I⟩)

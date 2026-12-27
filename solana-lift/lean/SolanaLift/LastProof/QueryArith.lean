@@ -939,7 +939,7 @@ theorem dotBaseF_spec {fs : List Code} {D' n : Nat} {s t : St} (h : Exec fs D' d
     exact this
   -- the groups
   have heapB : ∀ a n : Nat, 0x300000000 ≤ a → a + n ≤ 2 ^ 64 → ∀ j : Nat, j < n → ¬ InStack (adr a + UInt64.ofNat j) :=
-    fun a n ha hb j hj => within_stack (within_at (a := a) (n := n) hj hb) (.inl ha) hb
+    fun a n ha hb j hj => within_stack (within_at (a := a) (n := n) hj) (.inl ha) hb
   have hDI : DotInv s row tab G G u2 := by
     refine every_loop (I := fun u => ∃ g, g < G ∧ DotInv s row tab G g u) (J := fun u => ∃ g, g < G ∧ DotInv s row tab G (g + 1) u)
       (Q := fun u => DotInv s row tab G G u) ?_ ?_ ?_ D' _ _ u2 x3 ⟨0, hG, I0⟩

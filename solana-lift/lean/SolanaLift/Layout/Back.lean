@@ -93,7 +93,7 @@ theorem Worlds.pulled (K : Known T₀ instr regions metas) (W : Worlds lag T₀ 
         fun j' m' h' d' r' x hj' f' p' hr' hx => ?_, fun k no => ?_⟩
       · rw [set_get now]
         by_cases c : idxOf instr j = idxOf instr j'
-        · obtain rfl := fresh_one K.few hj hj' f f' c
+        · obtain rfl := fresh_one hj hj' f f' c
           have := same_m _ _ _ p'
           rw [ite_eq_left rfl, ite_eq_left (by omega)]
           rw [this, gr] at hr'; cases hr'
@@ -146,7 +146,7 @@ theorem Worlds.pull (K : Known T₀ instr regions metas) (W : Worlds lag T₀ in
       exact t.acct k x x' hx hx'
   · rcases l with l | ⟨j', hj', f', e, o⟩
     · exact (away j hj l).elim
-    · obtain rfl := fresh_one K.few hj' hj f' f e
+    · obtain rfl := fresh_one hj' hj f' f e
       rw [ch _ hj f]; exact o
   · rw [f7, W.count]
     congr 2
@@ -422,7 +422,7 @@ theorem read_one {t B₀ B₀' : TxnCtx} (K : Known T₀ instr regions metas) {c
     rw [Array.contains_iff_mem, G.seen]
     constructor
     · rintro ⟨j, hj, f, e⟩ f'
-      have := fresh_one K.few (by omega) hi f f' e; omega
+      have := fresh_one (by omega) hi f f' e; omega
     · intro nf
       cases hdu : Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) with
       | none => exact (nf hdu).elim
@@ -481,7 +481,7 @@ theorem read_one {t B₀ B₀' : TxnCtx} (K : Known T₀ instr regions metas) {c
   -- Its lamports.
   refine two_when (Q := fun U U' => Pair lag instr regions (fun k => L k ∧ ¬ k ∈ seen) U U' ∧ (∀ k, k ≠ idxOf instr i → U'.accounts[k]? = T'.accounts[k]? ∧ U.accounts[k]? = T.accounts[k]?) ∧ U'.accounts[idxOf instr i]? = some { a' with lamports := lam } ∧ Kin T' U')
     (by rw [g1]) (fun _ => ?_) (fun n => ⟨G.pair, fun _ _ => ⟨rfl, rfl⟩, by rw [e']; have := Decidable.not_not.1 n; subst this; rfl, .refl _⟩) fun U U' q => ?_
-  · obtain ⟨h1, h2⟩ := G.pair.lamports K hi e' lam
+  · obtain ⟨h1, h2⟩ := G.pair.lamports hi e' lam
     exact Two.upd (fun x h => .inr (h1 x h)) fun U' h => by obtain ⟨U, a, b, c, d⟩ := h2 U' h; exact ⟨U, a, b, c, d, lamports_kin hi e' h⟩
   obtain ⟨P1, o1, e1', k1⟩ := q
   obtain ⟨a1, e1⟩ := P1.same.get e1'
@@ -541,7 +541,7 @@ theorem read_one {t B₀ B₀' : TxnCtx} (K : Known T₀ instr regions metas) {c
       · exact .inl ⟨j, by omega, q1, q2⟩
   · obtain ⟨x, hx, dx⟩ := G.data j (by omega) h2 f'
     refine ⟨x, ?_, dx⟩
-    rw [(o3 _ fun c => by have := fresh_one K.few h2 hi f' f c; omega).1]; exact hx
+    rw [(o3 _ fun c => by have := fresh_one h2 hi f' f c; omega).1]; exact hx
   · simp only [Array.mem_push, not_or] at no
     exact both (o3 k no.2) (G.rest k no.1)
   · by_cases c : k = idxOf instr i
