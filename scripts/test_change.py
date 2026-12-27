@@ -444,6 +444,13 @@ class Candidate(unittest.TestCase):
         tree, _ = self.make({script: '#!/usr/bin/env bash\n'})
         self.assertEqual(plan(tree, self.base, {script})[0], [Job('lb', ('bash', '-n', script))])
 
+    def test_same_module_name_in_another_project(self):
+        files = {f'{p}/{f}': s for p in 'pq' for f, s in
+                 {'lakefile.toml': 'name = "x"', 'M.lean': 'def n := 1', 'Client.lean': 'import M'}.items()}
+        tree, _ = self.make(files | {'r/lakefile.toml': 'name = "r"', 'r/Far.lean': 'import M'})
+        jobs = plan(tree, self.base, {'p/M.lean'})[0]
+        self.assertEqual({(j.cwd, j.args[-1]) for j in jobs}, {('p', '+M'), ('p', '+Client'), ('r', '+Far')})
+
     def test_paper_text_is_docs(self):
         files = {'docs/papers/p/main.tex': 'a\n', 'docs/papers/p/refs.bib': 'b\n'}
         tree, _ = self.make(files)

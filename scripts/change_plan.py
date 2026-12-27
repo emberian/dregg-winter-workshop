@@ -90,6 +90,7 @@ def lean(tree, files, rows, notes):
     if unknown := files - modules.keys():
         raise ValueError('no Lake project for ' + ', '.join(sorted(unknown)))
     names = {modules[f][1] for f in files}
+    edited, local = {modules[f] for f in files}, set(modules.values())
     targets = defaultdict(set)
     # Ask for direct clients. Track their full import closure to decide whether a
     # green can be carried over a concurrent change to main.
@@ -98,7 +99,8 @@ def lean(tree, files, rows, notes):
         d, mod = modules[f]
         paths[mod].add(f)
         imports[f] = set(re.findall(r"^[ \t]*(?:public )?(?:meta )?import (?:all )?([\w.']+)", s, re.M))
-        if f in files or names & imports[f]:
+        # A project's own module comes before one of the same name elsewhere.
+        if f in files or any((d, m) in edited or (d, m) not in local for m in names & imports[f]):
             targets[d].add('+' + mod)
     if not targets:
         raise ValueError('no surviving Lean module or importer to check')
