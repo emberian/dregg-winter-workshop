@@ -38,8 +38,9 @@ use dsig_field::keccak::{Sponge, digest50_framed};
 
 use crate::bridge_vault::{Call as Asked, call_digest};
 use crate::crossing::{self, System};
-use crate::ledger_run::{ACCOUNT, CALL, Crossing, Dg, LIMIT, ZERO, chain_from, compress, owe, wide};
-use crate::semvm::machine;
+use crate::keccak::Keccak256Oracle;
+use crate::ledger_run::{ACCOUNT, CALL, Crossing, Dg, LIMIT, VALUE, ZERO, carried, chain_from, compress, owe, wide};
+use crate::semvm::{machine, settle};
 use crate::vault_floor::{self, CHECKER, Checker, Circuit, Terms};
 
 pub mod shielded;
@@ -520,7 +521,11 @@ pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], recor
     }
     let book = r.take(BOOK)?;
     let mut id = wide(&dg(vault));
-    if r.u8()? == 1 {
+    let solana = r.u8()?;
+    if solana == 1 || solana == 2 {
+        if solana == 2 {
+            id = r.take(50)?.try_into().expect("50 bytes");
+        }
         let (assets, bridged, token, profile, rent) = (r.long()?, r.long()?, r.take(32)?, r.take(1)?, r.take(17)?);
         if records > MAX_PROGRAMS {
             return Err(Refused::Chain);
@@ -535,7 +540,7 @@ pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], recor
         (h.chain, h.solana, h.programs) = (words50(&chain), 1, records as u64);
         h.rent = [u64_at(rent, 0), u64_at(rent, 8), rent[16] as u64];
         id = digest50_framed(b"solana-squared.step-solana/v1", &[&id, &chain]);
-    } else if records != 0 {
+    } else if solana != 0 || records != 0 {
         return Err(Refused::Chain);
     }
     if r.u8()? == 1 {
@@ -695,6 +700,241 @@ pub fn proven_leg(h: &mut Head, data: &[u8], check: &[u64]) -> Res {
     if !proves(check, &vk, &chain(&blocks)) {
         return Err(Refused::Signature);
     }
+    h.foreign += 1;
+    h.holds(&blocks);
+    Ok(())
+}
+
+/// A leg of a child ledger settled by a transparent `SemVm` batch proof (`child_check`) under one
+/// of this vault's registered proof keys and optional child claims (`child_claims`).
+///
+/// The parent's Solana message must already be written at `m[..msg_len]`. The child's instance,
+/// step code, and `VkDesc::Step` key are derived on-chain from the parent's authenticated `h.chain`
+/// and `h.inst`, and the child's deposits, exits, lamport delta, and parent transaction digest are
+/// recomputed directly from `m[..msg_len]`.
+pub fn step_child(
+    h: &mut Head,
+    m: &[u8],
+    hash: &impl Keccak256Oracle,
+    vault_execution: &[u8; 32],
+    data: &[u8],
+    child_check: &[u64],
+    child_claims: Option<&Head>,
+) -> Res {
+    h.idle()?;
+    if h.solana != 1 {
+        return Err(Refused::Chain);
+    }
+    let mut r = Reader(data);
+    let child_key = r.dg()?;
+    let msg_len = u16::from_le_bytes(r.take(2)?.try_into().expect("2 bytes")) as usize;
+    let nonce = r.u64()?;
+    let slot = r.u64()?;
+    let book = r.take(BOOK)?;
+    let (assets, bridged, programs) = (r.long()?, r.long()?, r.long()?);
+    let (token, profile, rent) = (r.take(32)?, r.take(1)?, r.take(17)?);
+    let vault_keys = r.long()?;
+    if !r.0.is_empty() || msg_len > MESSAGE || programs.len() != 50 * h.programs as usize {
+        return Err(Refused::Shape);
+    }
+
+    // Authenticate `(book, assets, bridged, programs, token, profile, rent)` against `h.chain` and `h.inst`.
+    let parent_id = wide(&h.vault);
+    let parent_chain = digest50_framed(b"solana-squared.chain/v1", &[&parent_id, assets, bridged, programs, token, profile, rent]);
+    if words50(&parent_chain) != h.chain {
+        return Err(Refused::Chain);
+    }
+    let mut pid = digest50_framed(b"solana-squared.step-solana/v1", &[&parent_id, &parent_chain]);
+    if h.floors == 1 {
+        pid = digest50_framed(b"solana-squared.step-floors/v1", &[&pid, &h.checker.digest()]);
+    }
+    if short(&digest50_framed(b"solana-squared.step-instance/v1", &[&pid, book])) != h.inst {
+        return Err(Refused::Chain);
+    }
+
+    // Derive the child's authentic instance and `VkDesc::Step` key.
+    let child_id = wide(&chain(&[h.inst, child_key, [13, 0, 0, 0]]));
+    let child_chain = digest50_framed(b"solana-squared.chain/v1", &[&child_id, assets, bridged, programs, token, profile, rent]);
+    let child_step_id = digest50_framed(b"solana-squared.step-solana/v1", &[&child_id, &child_chain]);
+    let child_inst = short(&digest50_framed(b"solana-squared.step-instance/v1", &[&child_step_id, book]));
+    let child_chain_code = digest50_framed(b"solana-squared.chain-code/v1", &[&[], assets, bridged, programs, token, profile, rent]);
+    let child_step_code = digest50_framed(b"solana-squared.step-code/v1", &[book, profile, &child_chain_code, &[]]);
+    let child_vk = short(&digest50_framed(b"solana-squared.vk.step/v1", &[&child_step_code]));
+
+    // Verify `child_check` is a finished check under one of the vault's registered proof keys.
+    if vault_keys.is_empty()
+        || vault_keys.len() > 32 * settle::MAX_KEYS
+        || vault_keys.len() % 32 != 0
+        || settle::name(hash, &h.inst, vault_keys) != *vault_execution
+    {
+        return Err(Refused::Chain);
+    }
+    if child_check.len() < machine::c::LEN + machine::STATEMENT_WORDS
+        || child_check[machine::c::MAGIC] != machine::CHECK_MAGIC
+        || child_check[machine::c::PHASE] != machine::DONE
+    {
+        return Err(Refused::Signature);
+    }
+    let ck: Dg = child_check[machine::c::KEY..machine::c::PHASE].try_into().expect("a digest");
+    if !vault_keys.chunks_exact(32).any(|k| k == bytes(&ck)) {
+        return Err(Refused::Chain);
+    }
+    let b = settle::batch_ref(child_check).ok_or(Refused::Shape)?;
+    if b.instance != child_inst {
+        return Err(Refused::Chain);
+    }
+    if b.claims != ZERO && !child_claims.is_some_and(|c| shows(c, &h.vault, &child_inst, &b.claims)) {
+        return Err(Refused::Signature);
+    }
+
+    // Parse parent message at `m[..msg_len]` and verify tx digest and child deposits/exits.
+    let msg_bytes = m.get(..msg_len).ok_or(Refused::Memory)?;
+    let (msg, prog_bits, _) = plan(h, msg_bytes, 1)?;
+    if !msg.keys.iter().any(|k| dg(k) == child_key) {
+        return Err(Refused::Message);
+    }
+    let (exit_count, _) = exits(msg_bytes, &msg)?;
+    let mut owed = ZERO;
+    for n in (0..exit_count).rev() {
+        owed = owe(&exit_at(msg_bytes, &msg, n)?, &owed);
+    }
+    let salt = short(&digest50_framed(b"solana-squared.tx/v1", &[msg_bytes]));
+    let mut tx = compress(&ZERO, &compress(&salt, &owed));
+    for (i, k) in msg.keys.iter().enumerate() {
+        let kd = dg(k);
+        if kd != child_key && written(h, &prog_bits, i, &kd) {
+            tx = compress(&tx, &kd);
+        }
+    }
+    tx = compress(&tx, &child_key);
+
+    let (mut dep_told, mut exit_told, mut gained) = (ZERO, ZERO, 0i128);
+    let mut at = msg.body;
+    for _ in 0..msg.instructions {
+        let (ix, next) = instruction(msg_bytes, at)?;
+        let program = msg.key(ix.program)?;
+        let acct = |idx: usize| -> Res<Dg> {
+            let i = *ix.accounts.get(idx).ok_or(Refused::Message)? as usize;
+            Ok(dg(msg.key(i)?))
+        };
+        if *program == SYSTEM {
+            if let [2, 0, 0, 0, amt @ ..] = ix.data
+                && amt.len() == 8
+            {
+                let (src, dst, amount) = (acct(0)?, acct(1)?, u64_at(amt, 0));
+                if dst == child_key {
+                    return Err(Refused::Rule);
+                }
+                if src == child_key {
+                    if amount >= LIMIT {
+                        return Err(Refused::Amount);
+                    }
+                    let x = Crossing::value(dst, amount);
+                    exit_told = chain_from(exit_told, &x.blocks(2));
+                    gained -= i128::from(amount);
+                }
+            }
+        } else if *program == BRIDGE {
+            match ix.data {
+                [0, rest @ ..] if rest.len() == 58 => {
+                    let (src, dst, amount) = (acct(0)?, acct(1)?, u64_at(rest, 0));
+                    if src == child_key {
+                        return Err(Refused::Rule);
+                    }
+                    if dst == child_key {
+                        if rest[40..58] != [0; 18] || amount >= LIMIT {
+                            return Err(Refused::Amount);
+                        }
+                        let x = Crossing { to: dg(&rest[8..40]), n: amount, kind: VALUE, data: carried(&src, &ZERO) };
+                        dep_told = chain_from(dep_told, &x.blocks(1));
+                        gained += i128::from(amount);
+                    }
+                }
+                [1, rest @ ..] if rest.len() == 40 => {
+                    if acct(0)? == child_key {
+                        return Err(Refused::Rule);
+                    }
+                }
+                [2, rest @ ..] if rest.len() > 40 => {
+                    if acct(0)? == child_key {
+                        return Err(Refused::Rule);
+                    }
+                }
+                [3, rest @ ..] if rest.len() > 8 => {
+                    let (src, dst, amount) = (acct(0)?, acct(1)?, u64_at(rest, 0));
+                    if src == child_key {
+                        return Err(Refused::Rule);
+                    }
+                    if dst == child_key {
+                        let sub = &rest[8..];
+                        let sub_msg = Message::read(sub)?;
+                        if sub_msg.signers == 0 || !sub_msg.keys[..sub_msg.signers].iter().all(|k| msg.keys[..msg.signers].contains(k)) {
+                            return Err(Refused::Message);
+                        }
+                        if amount >= LIMIT {
+                            return Err(Refused::Amount);
+                        }
+                        let to = dg(&sub_msg.keys[0]);
+                        let what = short(&digest50_framed(b"solana-squared.tx/v1", &[sub]));
+                        let x = Crossing { to, n: amount, kind: CALL, data: carried(&src, &what) };
+                        dep_told = chain_from(dep_told, &x.blocks(1));
+                        gained += i128::from(amount);
+                    }
+                }
+                [5, rest @ ..] if rest.len() == 40 => {
+                    let (back, dst, amount) = (acct(0)?, acct(1)?, u64_at(rest, 0));
+                    if dst == child_key {
+                        if amount >= LIMIT {
+                            return Err(Refused::Amount);
+                        }
+                        let x = Crossing { to: back, n: amount, kind: ACCOUNT, data: carried(&back, &dg(&rest[8..])) };
+                        dep_told = chain_from(dep_told, &x.blocks(1));
+                        gained += i128::from(amount);
+                    }
+                }
+                [6, rest @ ..] if rest.len() == 40 || rest.len() == 16 => {
+                    let (acc, dst, amount) = (acct(0)?, acct(1)?, u64_at(rest, 0));
+                    if dst == child_key {
+                        if amount >= LIMIT {
+                            return Err(Refused::Amount);
+                        }
+                        let x = if rest.len() == 40 {
+                            Crossing { to: acc, n: amount, kind: ACCOUNT, data: dg(&rest[8..]) }
+                        } else {
+                            Crossing::given_back(acc, amount, u64_at(&rest[8..], 0))
+                        };
+                        exit_told = chain_from(exit_told, &x.blocks(2));
+                        gained -= i128::from(amount);
+                    }
+                }
+                [7, rest @ ..] if rest.len() == 16 => {
+                    let (src, dst, amount) = (acct(0)?, acct(1)?, u64_at(rest, 0));
+                    if dst == child_key {
+                        return Err(Refused::Rule);
+                    }
+                    if src == child_key {
+                        if amount >= LIMIT {
+                            return Err(Refused::Amount);
+                        }
+                        let x = Crossing::given_back(dst, amount, u64_at(&rest[8..], 0));
+                        exit_told = chain_from(exit_told, &x.blocks(2));
+                        gained -= i128::from(amount);
+                    }
+                }
+                _ => {}
+            }
+        }
+        at = next;
+    }
+
+    if dep_told != b.deposits_digest() || exit_told != b.exits_digest() {
+        return Err(Refused::Amount);
+    }
+    let lamports = i64::try_from(gained).map_err(|_| Refused::Amount)?;
+    if lamports.unsigned_abs() >= LIMIT {
+        return Err(Refused::Amount);
+    }
+    let blocks = [tx, child_key, b.post, [lamports as u64, 0, 0, 0], b.pre, child_vk, h.inst, [1, nonce, slot, 0]];
     h.foreign += 1;
     h.holds(&blocks);
     Ok(())
@@ -963,6 +1203,9 @@ fn moved(program: &Key, ix: &Ix<'_>) -> Res<Option<(u64, Option<Dg>)>> {
         }
         // An account that its program gave to the bridge: its lamports and digest.
         [4, n @ ..] if *program == BRIDGE && n.len() == 40 => Some((u64_at(n, 0), Some(dg(&n[8..])))),
+        // An account crossing into a child ledger or returning from one (`Tx::down`, `Tx::up`).
+        [5, n @ ..] if *program == BRIDGE && n.len() == 40 => None,
+        [6, n @ ..] if *program == BRIDGE && (n.len() == 40 || n.len() == 16) => None,
         [crossing::TAKE | crossing::SEND_TOKEN] if *program == BRIDGE => None,
         _ if *program == BRIDGE => return Err(Refused::Message),
         _ => None,
@@ -1118,11 +1361,43 @@ pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: Option<impl Fn(&Ke
         at += cap as usize;
         images += 1;
     }
-    if calls != h.calls as usize || at - start != len {
+    if calls != h.calls as usize || len % 8 != 0 || start + len > end || at > start + len {
         return Err(Refused::Account);
     }
+    // Optional 8-byte-aligned `brought` table for `BRIDGE` opcode 6 (`Move::Up`) entries at `m[at..start + len]`.
+    if at < start + len {
+        let limit = start + len;
+        if at + 4 > limit {
+            return Err(Refused::Account);
+        }
+        let count = u32_at(m, at) as usize;
+        if count == 0 || count > MAX_IMAGES {
+            return Err(Refused::Account);
+        }
+        let mut cur = at + 4;
+        let mut seen = [[0u8; 32]; MAX_IMAGES];
+        for idx in 0..count {
+            if cur + 69 > limit || m[cur] != 0 {
+                return Err(Refused::Account);
+            }
+            let key: [u8; 32] = m[cur + 1..cur + 33].try_into().expect("32 bytes");
+            if seen[..idx].contains(&key) {
+                return Err(Refused::Account);
+            }
+            seen[idx] = key;
+            let dlen = u32_at(m, cur + 65) as usize;
+            cur += 69;
+            if cur + dlen > limit {
+                return Err(Refused::Account);
+            }
+            cur += dlen;
+        }
+        if limit - cur >= 8 || m[cur..limit].iter().any(|&b| b != 0) {
+            return Err(Refused::Account);
+        }
+    }
     (h.message, h.next, h.left, h.images) = (n as u64, msg.body as u64, msg.instructions as u64, images as u64);
-    (h.data, h.input, h.at, h.trace) = (start as u64, at as u64, 0, 0);
+    (h.data, h.input, h.at, h.trace) = (at as u64, (start + len) as u64, 0, 0);
     h.phase = BEFORE;
     Ok(())
 }
@@ -1312,6 +1587,29 @@ impl<'a> Tx<'a> {
                 return Err(Refused::Message);
             }
             self.release(k as usize, amount, x.ok_or(Refused::Message)?)?;
+        } else if *program == BRIDGE && ix.data.first() == Some(&5) {
+            if ix.data.len() != 41 {
+                return Err(Refused::Message);
+            }
+            let &[acc, child] = ix.accounts else { return Err(Refused::Message) };
+            if !msg.writable(acc as usize) || !msg.writable(child as usize) {
+                return Err(Refused::Message);
+            }
+            let (amount, what) = (u64_at(&ix.data[1..], 0), dg(&ix.data[9..]));
+            let child_key = dg(msg.key(child as usize)?);
+            self.down(acc as usize, child_key, amount, what)?;
+        } else if *program == BRIDGE && ix.data.first() == Some(&6) {
+            if ix.data.len() != 41 && ix.data.len() != 17 {
+                return Err(Refused::Message);
+            }
+            let &[acc, child] = ix.accounts else { return Err(Refused::Message) };
+            if !msg.writable(acc as usize) || !msg.writable(child as usize) {
+                return Err(Refused::Message);
+            }
+            let (amount, is_account) = (u64_at(&ix.data[1..], 0), ix.data.len() == 41);
+            let exit_data = if is_account { dg(&ix.data[9..]) } else { ZERO };
+            let (acc_key, child_key) = (*msg.key(acc as usize)?, dg(msg.key(child as usize)?));
+            self.up(acc as usize, acc_key, child_key, amount, is_account, exit_data)?;
         } else if let Some((amount, exit)) = moved(program, &ix)? {
             let [from, rest @ ..] = ix.accounts else { return Err(Refused::Message) };
             let from = *from as usize;
@@ -1394,6 +1692,99 @@ impl<'a> Tx<'a> {
         self.kept(&i)?;
         let i = self.image(index).ok_or(Refused::Account)?;
         (i.lamports, i.owner, i.len, i.mark) = (0, ZERO, 0, 0);
+        Ok(())
+    }
+
+    /// Move an account that its program sealed for `child` down into that child ledger, leaving a
+    /// 96-byte `BELOW` shell with its original departure mark (`evidence.rs` `Move::Down`).
+    fn down(&mut self, index: usize, child: Dg, amount: u64, what: Dg) -> Res {
+        if self.call(&child).is_none() {
+            return Err(Refused::Rule);
+        }
+        let i = *self.image(index).ok_or(Refused::Account)?;
+        let at = i.at as usize;
+        let data = &self.m[at..at + i.len as usize];
+        let (to, rest) = data.split_first_chunk::<32>().ok_or(Refused::Rule)?;
+        let (owner_ref, payload) = rest.split_first_chunk::<32>().ok_or(Refused::Rule)?;
+        let owner = *owner_ref;
+        if i.mark == 0
+            || *bytes(&i.owner) != BRIDGE
+            || to != bytes(&child)
+            || crossing::marked(i.mark - 1, &owner, payload) != what
+            || i.lamports != amount
+            || (i.cap as usize) < crossing::AWAY_LEN
+        {
+            return Err(Refused::Rule);
+        }
+        self.kept(&i)?;
+        let c = self.call(&child).ok_or(Refused::Rule)?;
+        c.flow = signed_add(c.flow, amount, false)?;
+        self.m[at..at + 32].copy_from_slice(bytes(&child));
+        self.m[at + 32..at + 64].copy_from_slice(&owner);
+        self.m[at + 64..at + 96].copy_from_slice(bytes(&what));
+        let i = self.image(index).ok_or(Refused::Account)?;
+        (i.lamports, i.owner, i.len) = (0, dg(&crossing::BELOW), crossing::AWAY_LEN as u64);
+        Ok(())
+    }
+
+    /// Restore an account from its `BELOW` shell using the matching unused entry in the `brought`
+    /// table (`m[h.data..h.input]`) (`evidence.rs` `Move::Up`).
+    fn up(&mut self, index: usize, key: Key, child: Dg, amount: u64, is_account: bool, exit_data: Dg) -> Res {
+        if self.call(&child).is_none() {
+            return Err(Refused::Rule);
+        }
+        let i = *self.image(index).ok_or(Refused::Account)?;
+        let at = i.at as usize;
+        if i.mark == 0
+            || *bytes(&i.owner) != crossing::BELOW
+            || i.len as usize != crossing::AWAY_LEN
+            || &self.m[at..at + 32] != bytes(&child)
+        {
+            return Err(Refused::Rule);
+        }
+        let shell_owner: Key = self.m[at + 32..at + 64].try_into().expect("32 bytes");
+        let shell_what = dg(&self.m[at + 64..at + 96]);
+        let (tstart, tend) = (self.h.data as usize, self.h.input as usize);
+        if tstart >= tend {
+            return Err(Refused::Account);
+        }
+        let count = u32_at(self.m, tstart) as usize;
+        let mut cur = tstart + 4;
+        let mut found = None;
+        for _ in 0..count {
+            let used_off = cur;
+            let ekey = &self.m[cur + 1..cur + 33];
+            let owner: Key = self.m[cur + 33..cur + 65].try_into().expect("32 bytes");
+            let dlen = u32_at(self.m, cur + 65) as usize;
+            let dstart = cur + 69;
+            cur = dstart + dlen;
+            if ekey == key {
+                if self.m[used_off] != 0 {
+                    return Err(Refused::Account);
+                }
+                found = Some((used_off, owner, dstart, dlen));
+                break;
+            }
+        }
+        let (used_off, owner, dstart, dlen) = found.ok_or(Refused::Account)?;
+        let is_digest = if is_account { exit_data } else { shell_what };
+        let payload = &self.m[dstart..dstart + dlen];
+        let may_own = owner == SYSTEM
+            || owner == TOKEN
+            || self.h.program[..self.h.programs as usize].contains(&dg(&owner))
+            || owner == shell_owner;
+        if crossing::marked(i.mark - 1, &owner, payload) != is_digest || !may_own || dlen > i.cap as usize {
+            return Err(Refused::Rule);
+        }
+        let was_content = crossing::content(&owner, payload).map_or(0, |n| n + 1);
+        let new_lamports = i.lamports.checked_add(amount).ok_or(Refused::Amount)?;
+        let c = self.call(&child).ok_or(Refused::Rule)?;
+        c.flow = signed_add(c.flow, amount, true)?;
+        self.m[used_off] = 1;
+        self.m.copy_within(dstart..dstart + dlen, at);
+        let i = self.image(index).ok_or(Refused::Account)?;
+        (i.lamports, i.owner, i.len) = (new_lamports, dg(&owner), dlen as u64);
+        i.was = [was_content, new_lamports];
         Ok(())
     }
 
@@ -1497,12 +1888,15 @@ impl<'a> Tx<'a> {
                 }
             }
             let image = image.map(|x| &*x);
+            let is_call = image.is_none() && self.h.call[..self.h.calls as usize].iter().any(|c| c.key == dg(key));
             let (executable, owner, lamports, held) = match image {
                 Some(x) => (false, *bytes(&x.owner), x.lamports, data(x)),
+                // An account of a key is the bridge's to a program: it sees nothing of it and changes nothing of it.
+                None if is_call => (false, BRIDGE, 0, &[][..]),
                 // A program, as the off-chain walk has it.
                 None => (true, [2; 32], 1, &[][..]),
             };
-            if image.is_none() && *key != SYSTEM && *key != BRIDGE && !self.h.program[..self.h.programs as usize].contains(&dg(key)) {
+            if image.is_none() && !is_call && *key != SYSTEM && *key != BRIDGE && !self.h.program[..self.h.programs as usize].contains(&dg(key)) {
                 return Err(Refused::Account);
             }
             sum += lamports as u128;
@@ -1563,8 +1957,14 @@ impl<'a> Tx<'a> {
             let from = at + 88;
             sum += lamports as u128;
             let Some(i) = self.h.image[..self.h.images as usize].iter_mut().find(|x| x.index == a as u64) else {
-                // A program's account stays as it is.
-                if (owner, lamports, len) != (dg(&[2; 32]), 1, 0) {
+                let key = dg(msg.key(a as usize)?);
+                let expected = if self.h.call[..self.h.calls as usize].iter().any(|c| c.key == key) {
+                    (dg(&BRIDGE), 0, 0)
+                } else {
+                    (dg(&[2; 32]), 1, 0)
+                };
+                // A program's or called key's account stays as it is.
+                if (owner, lamports, len) != expected {
                     return Err(Refused::Rule);
                 }
                 at = from + GROWTH + 8;
@@ -2175,7 +2575,10 @@ fn invoke(h: &mut Head, base: *mut u8, m: &Memory<'_>, number: u32, r: &[u64; 11
     let mut sum = 0u128;
     for (n, a) in ix.accounts.iter().enumerate() {
         if !ix.accounts[..n].contains(a) {
-            sum += place(h, *a as usize).map_or(1, |i| h.image[i].lamports as u128);
+            sum += place(h, *a as usize).map_or_else(
+                || u128::from(!h.call[..h.calls as usize].iter().any(|c| c.key == dg(&msg.keys[*a as usize]))),
+                |i| h.image[i].lamports as u128,
+            );
         }
     }
     if [sum as u64, (sum >> 64) as u64] != h.start {

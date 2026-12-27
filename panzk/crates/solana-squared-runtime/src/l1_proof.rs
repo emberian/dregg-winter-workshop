@@ -15,9 +15,9 @@ use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::batch::Place;
 
-use crate::config::NetworkManifest;
+use crate::config::{L1ExecutionKind, NetworkManifest};
 use crate::l1::{execution_name, sealed_key_digest};
-use crate::l1_shown::Shown;
+use crate::l1_shown::{ReplayCtx, Shown};
 
 /// More than a check of any room takes, and a bound on how long one call goes on.
 const BUDGET: u64 = 1 << 32;
@@ -36,12 +36,35 @@ pub struct Words<'a> {
 pub struct Takes {
     name: [u8; 32],
     keys: Vec<u8>,
+    progs: Vec<Vec<u64>>,
+    step_key: Option<[Vec<u64>; 2]>,
 }
 
 impl Takes {
     pub fn of(m: &NetworkManifest) -> Result<Self, String> {
         let keys = m.execution.keys()?.concat();
-        if keys.is_empty() { Err("this vault settles by no proof".into()) } else { Ok(Takes { name: execution_name(m)?, keys }) }
+        if keys.is_empty() {
+            return Err("this vault settles by no proof".into());
+        }
+        let progs = m
+            .solana_chain()?
+            .map(|c| panzk_zkvm::solana_squared::step::l1_claims::programs(&c))
+            .unwrap_or_default();
+        let step_key = if progs.is_empty() {
+            None
+        } else {
+            let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
+            Some(crate::core::room_key(m.bin_profile(), crate::l1::room_name(room))?)
+        };
+        Ok(Takes { name: execution_name(m)?, keys, progs, step_key })
+    }
+
+    fn replay_ctx(&self) -> ReplayCtx<'_> {
+        ReplayCtx {
+            progs: &self.progs,
+            vault_exec: self.name,
+            step_key: self.step_key.as_ref().map(|[k, b]| (k.as_slice(), b.as_slice())),
+        }
     }
 }
 
@@ -64,7 +87,8 @@ pub struct Claimed<'a> {
 /// defers its checks ([`checked`]).
 pub fn check(t: &Takes, w: Words<'_>, of: &Claimed<'_>) -> Result<(), String> {
     let list = |l: &[Crossing]| l.iter().flat_map(Crossing::to_bytes).collect::<Vec<u8>>();
-    let shown = of.shown.map(|s| s.whole(&of.header.instance)).transpose()?;
+    let ctx = t.replay_ctx();
+    let shown = of.shown.map(|s| s.whole_with(&of.header.instance, &ctx)).transpose()?;
     let p = of.place;
     let at = [&p.epoch.to_le_bytes()[..], &p.seq.to_le_bytes(), &of.inbox.to_le_bytes(), &p.inbox_chain, of.pre].concat();
     let key = checked::key("a proof for L1", &[

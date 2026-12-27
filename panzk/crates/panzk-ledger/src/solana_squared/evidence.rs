@@ -180,7 +180,7 @@ impl Chain {
     }
 
     /// What its digests are of but which instance it is: the assets, those that are bridged, the digest of each program, the token program, the profile, the rent.
-    fn parts(&self) -> [Vec<u8>; 6] {
+    pub(crate) fn parts(&self) -> [Vec<u8>; 6] {
         let assets: Vec<u8> = self.assets.iter().flat_map(|(k, a)| [&k[..], &a.to_le_bytes()].concat()).collect();
         let bridged: Vec<u8> = self.bridged.iter().flat_map(|a| a.to_le_bytes()).collect();
         let programs: Vec<u8> = self
@@ -763,6 +763,8 @@ pub struct StepProof {
     pub batch: BatchZk,
     /// What shows the claims the batch leaves.
     pub claims: ClaimBundle,
+    /// Transparent L1 batch proof words for settling this child on an `L1ZkProof` vault (`CLAIMS_STEP`).
+    pub l1_proof: Option<Vec<u64>>,
 }
 
 // --- Messages ---

@@ -1001,6 +1001,14 @@ pub struct VaultClient<R> {
     verifier: Option<Address>,
     /// The accounts in which this payer has such proofs checked, or had, each with its program; `None` before L1 was asked for those of an earlier process ([`Self::begins_with`]).
     stages: Mutex<Option<BTreeMap<Pubkey, Address>>>,
+    /// Sealed-word encodings of deployed Solana programs for `CLAIMS_PROGRAM` / `CLAIMS_GO` settlement.
+    pub(crate) programs: Vec<Vec<u64>>,
+    /// Vault execution digest (`V_EXECUTION`), room name, and profile for child `CLAIMS_STEP` settlement.
+    pub(crate) execution_digest: [u8; 32],
+    pub(crate) room_name: String,
+    pub(crate) profile: dsig_binfield::BinZkProfile,
+    /// Cached `(sealed_program_pda, record_pda)` pairs for deployed programs once sealed and hashed on L1.
+    sealed_programs: Mutex<Option<Vec<(Pubkey, Pubkey)>>>,
 }
 
 /// L1 over HTTP: `solana-test-validator`, Solana Devnet, `emberdancer` or a [`LiteSvmRpcServer`].
@@ -1048,6 +1056,17 @@ impl<R: L1Rpc> VaultClient<R> {
             proven_by: manifest.execution.keys()?.concat(),
             keys: Mutex::new(BTreeMap::new()),
             inbox_archive: Arc::new(clean::FinalizedInboxArchive::default()),
+            programs: manifest
+                .solana_chain()?
+                .map(|c| panzk_zkvm::solana_squared::step::l1_claims::programs(&c))
+                .unwrap_or_default(),
+            execution_digest: execution_name(manifest)?,
+            room_name: {
+                let crate::config::L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution;
+                room_name(room).to_owned()
+            },
+            profile: manifest.bin_profile(),
+            sealed_programs: Mutex::new(None),
         })
     }
 
@@ -1495,8 +1514,7 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(Some(pending))
     }
 
-    /// Open the manifest's vault in its genesis state, stake the operator's least bond, and let the accounts of the manifest's programs cross
-    /// where the committee vouches for the ledger. The token accounts and the programs are there already.
+    /// Open the manifest's vault in its genesis state, stake the operator's least bond, and let the accounts of the manifest's programs cross. The token accounts and the programs are there already.
     pub fn open_and_bond(&self, manifest: &NetworkManifest, authority: &Keypair) -> Result<u64, String> {
         let namespace = manifest.namespace()?;
         if vault_address(&self.program_id, &authority.pubkey().to_bytes(), &namespace) != self.vault_address {
@@ -1529,7 +1547,7 @@ impl<R: L1Rpc> VaultClient<R> {
             let bond = manifest.producers.as_ref().and_then(|p| p.list.first()).map_or(manifest.min_bond, |p| p.stake);
             units += self.stake(bond, &manifest.operator_vrf()?).map_err(|e| format!("bonding the operator: {e}"))?;
         }
-        Ok(units)
+        Ok(units + self.let_cross(manifest)?)
     }
 
     /// Have the producers after the first stake what the manifest says they do, in its order: `keys` are theirs. One that has a stake keeps it.
@@ -1596,6 +1614,52 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[self.ix(vec![signer(payer), rw(account)], vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS)?;
         keys.insert((self.program_id, digest), account);
         Ok(account)
+    }
+
+    /// Seal every deployed Solana program and crank `CLAIMS_PROGRAM` until its `RECORD_SEED` PDA is
+    /// hashed (`done == 1`), returning `(sealed_account, record_pda)` pairs in chain order.
+    pub fn seal_programs_cached(&self, keep: bool) -> Result<Vec<(Pubkey, Pubkey)>, String> {
+        if self.programs.is_empty() {
+            return Ok(Vec::new());
+        }
+        {
+            let guard = self.sealed_programs.lock().map_err(|_| "program sealing lock poisoned")?;
+            if let Some(cached) = &*guard {
+                return Ok(cached.clone());
+            }
+        }
+        let payer = self.payer()?;
+        let mut out = Vec::with_capacity(self.programs.len());
+        for w in &self.programs {
+            let account = self.seal_key(w)?;
+            if keep {
+                self.keep_sealed(&self.program_id, &account)?;
+            }
+            let digest = sealed_key_digest(w);
+            let record = self.pda(&[dsig_solana_wire::claim_run::RECORD_SEED, &digest]);
+            loop {
+                let done = self
+                    .rpc
+                    .accounts(&[record])?
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .and_then(|a| dsig_solana_wire::claim_run::record(&a.data).map(|r| r.done == 1))
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                let ix = self.ix(
+                    vec![signer(payer), ro(account), rw(record), ro(Pubkey::default())],
+                    [&[vault::CLAIMS_PROGRAM][..], &1_200_000u32.to_le_bytes()].concat(),
+                );
+                self.send(&[ix], &[payer], HEAVY_UNITS)?;
+            }
+            out.push((account, record));
+        }
+        let mut guard = self.sealed_programs.lock().map_err(|_| "program sealing lock poisoned")?;
+        *guard = Some(out.clone());
+        Ok(out)
     }
 
     /// The custody vault counts proofs. Its live outboxes are indexed by

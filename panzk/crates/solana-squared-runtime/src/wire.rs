@@ -362,6 +362,7 @@ const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
 const MOSAIC: u8 = 45;
 const PROVEN: u8 = 46;
+const STEP_L1: u8 = 47;
 use panzk_zkvm::solana_squared::step::closing::ProgramCall;
 /// The tag of what shows that a call does not run.
 const STUCK: u8 = 8;
@@ -561,7 +562,7 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
             write_ordered(w, f);
         }
         Proof::Step(p) => {
-            w.u8(13);
+            w.u8(if p.l1_proof.is_some() { STEP_L1 } else { 13 });
             w.fixed(&p.chain);
             w.bytes(&p.message);
             w.u32(p.called.len() as u32);
@@ -577,6 +578,9 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                     return Err("a child's claim that is no message's".into());
                 }
                 write_claim_proof(w, c)?;
+            }
+            if let Some(words) = &p.l1_proof {
+                w.u64_slice(words);
             }
         }
         Proof::NoteBox(b) => {
@@ -1066,14 +1070,15 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             panzk_zkvm::solana_squared::blind_combinatorial::funded::ClearingReport::from_words(&r.u64_vec(1 << 15)?).ok()?,
         )),
         ORDERED => Proof::Ordered(Box::new(read_ordered(r)?)),
-        13 => {
+        tag @ (13 | STEP_L1) => {
             let (chain, message) = (r.fixed()?, r.vec(65_536)?);
             let called = (0..r.u32().filter(|n| *n <= 64)?).map(|_| r.root()).collect::<Option<_>>()?;
             let batch = read_batch_zk(r)?;
             // A message's evidence alone, so that nothing nests.
             let one = |r: &mut BinReader<'_>| if r.0.first() == Some(&MESSAGE) { read_claim_proof(r) } else { None };
             let proofs = (0..r.u32().filter(|n| *n <= 4_096)?).map(|_| one(r)).collect::<Option<_>>()?;
-            Proof::Step(Box::new(StepProof { chain, message, called, batch, claims: ClaimBundle { proofs, pq: None } }))
+            let l1_proof = if tag == STEP_L1 { Some(r.u64_vec(1 << 20)?) } else { None };
+            Proof::Step(Box::new(StepProof { chain, message, called, batch, claims: ClaimBundle { proofs, pq: None }, l1_proof }))
         }
         11 => Proof::Lane(Box::new(LaneLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
         12 => Proof::Book(Box::new(BookLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
@@ -1633,6 +1638,9 @@ pub enum MempoolAction {
         calls: Vec<SignedMessage>,
         /// The proof of the child's batch: [`write_batch_zk`].
         batch_hex: String,
+        /// Optional transparent L1 batch proof words (little-endian) for `L1ZkProof` settlement (`CLAIMS_STEP`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        l1_proof_hex: Option<String>,
     },
     /// Settle a batch of a ledger inside this one by its own proof, and with it those of the ledgers inside that ([`crate::below`]).
     SettleBelow(Box<crate::below::Settle>),

@@ -234,6 +234,10 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
             println!("{what:<9} {at} ({} bytes)", 8 * w.len());
         }
     }
+    if m.custody.is_none() && !m.programs.is_empty() {
+        let progs = sealing.seal_programs_cached(keep).map_err(|e| format!("sealing deployed programs: {e}"))?;
+        println!("programs  {} deployed program(s) sealed and hashed", progs.len());
+    }
 
     l1.open_and_bond(m, &authority)?;
     // The vault is new, so these are the first entries of its queue: the ledger's pool has its lamports before anybody trades with it.

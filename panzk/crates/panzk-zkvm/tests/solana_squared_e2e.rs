@@ -1538,7 +1538,7 @@ fn with_step_child(c: &Child) -> (World, Node) {
 }
 
 fn step_leg(c: &Child, m: &[u8], batch: BatchZk, after: Digest, delta: i64) -> Vec<Leg<Proof>> {
-    let proof = Proof::Step(Box::new(StepProof { chain: c.chain.code(&World::default()).unwrap(), message: m.to_vec(), called: vec![], batch, claims: Default::default() }));
+    let proof = Proof::Step(Box::new(StepProof { chain: c.chain.code(&World::default()).unwrap(), message: m.to_vec(), called: vec![], batch, claims: Default::default(), l1_proof: None }));
     vec![Leg { skip: 0, key: solana_key(&CHILD), commitment: after, deltas: lamports(delta), proof }]
 }
 
@@ -1866,7 +1866,7 @@ fn a_child_settles_with_what_it_claims() {
     let mut asked = deposits.map(|(to, n)| into_child(alice, n, to)).to_vec();
     asked.push(transfer(CHILD, false, carol, 30_000));
     let leg = |z: &BatchZk, b: &ClaimBundle, m: &[u8]| {
-        let proof = StepProof { chain: code, message: m.to_vec(), called: vec![], batch: z.clone(), claims: b.clone() };
+        let proof = StepProof { chain: code, message: m.to_vec(), called: vec![], batch: z.clone(), claims: b.clone(), l1_proof: None };
         vec![Leg { skip: 0, key: solana_key(&CHILD), commitment: after, deltas: lamports(140_000), proof: Proof::Step(Box::new(proof)) }]
     };
     // Replacing Alice's exit with a refund of entry 3 must fail even with the same recipient and amount.

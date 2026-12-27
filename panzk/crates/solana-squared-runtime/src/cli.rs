@@ -1668,7 +1668,27 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     let members = (0..n).map(member).collect::<Result<Vec<_>, String>>()?;
 
     let salt = fresh("salt")?[..8].try_into().expect("8 bytes");
-    let namespace = dsig_solana_wire::ledger_name::namespace(salt, &ledger_code(&o.execution, PROFILE, &o.programs)?);
+    let (pinned_root, pinned_tree, root_words) = match &o.execution {
+        L1ExecutionKind::L1ZkProof { room, .. } if !room.contains(':') => {
+            if crate::core::has_roots(crate::config::profile_named(PROFILE)?) {
+                let rw = crate::core::root_key()?;
+                let r = hex::encode(sealed_key_digest(&rw[0]));
+                let t = hex::encode(crate::book::address_of(&crate::core::tree_keys()?.digest()));
+                (Some(r), Some(t), Some(rw))
+            } else {
+                (None, None, None)
+            }
+        }
+        L1ExecutionKind::L1ZkProof { root, tree, .. } => (root.clone(), tree.clone(), None),
+    };
+    let pinned_execution = match &o.execution {
+        L1ExecutionKind::L1ZkProof { room, .. } => L1ExecutionKind::L1ZkProof {
+            room: room.clone(),
+            root: pinned_root.clone(),
+            tree: pinned_tree.clone(),
+        },
+    };
+    let namespace = dsig_solana_wire::ledger_name::namespace(salt, &ledger_code(&pinned_execution, PROFILE, &o.programs)?);
     let vault = vault_address(&program_id, &authority, &namespace);
     let addresses: Vec<[u8; 32]> = members.iter().map(|(k, _)| k.verifying_key().to_bytes()).collect();
     let roster = Handoff {
@@ -1863,7 +1883,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         whole_every: crate::again::EVERY,
         first_epoch_seqs: o.first_epoch,
         profile: PROFILE.into(),
-        execution: o.execution.clone(),
+        execution: pinned_execution,
         handoff_hex: hex::encode(roster.to_bytes()),
         chain_digest_hex: String::new(),
         step_instance_hex: String::new(),
@@ -2003,12 +2023,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         };
         let named = format!("{room}:{}", write(KEY_FILES, &crate::core::l1_key(&manifest, room)?)?);
         // A vault's keys are in its name, so it takes roots from its beginning on or never.
-        let (root, tree) = if crate::core::has_roots(manifest.bin_profile()) {
-            (Some(write(ROOT_FILES, &crate::core::root_key()?)?), Some(hex::encode(crate::book::address_of(&crate::core::tree_keys()?.digest()))))
-        } else {
-            (None, None)
-        };
-        manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root, tree };
+        if let Some(rw) = &root_words {
+            write(ROOT_FILES, rw)?;
+        }
+        manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root: pinned_root, tree: pinned_tree };
     }
     if o.custody {
         // The verifier names a compiled circuit. Its name is distinct from the
@@ -2241,6 +2259,9 @@ pub fn bootstrap_l1_with_verifier(manifest: &NetworkManifest, program: &[u8], ke
         for (to, lamports) in p.deposits()? {
             l1.deposit(lamports, &to, None)?;
         }
+    }
+    if manifest.custody.is_none() && !manifest.programs.is_empty() {
+        l1.seal_programs_cached(false)?;
     }
     for (to, lamports) in manifest.genesis_markets.as_ref().map(MarketsConfig::deposits).transpose()?.into_iter().flatten() {
         l1.deposit(lamports, &solana_key(&to), None)?;
@@ -2678,9 +2699,14 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             return Err(format!("{} has no network: `keygen` makes it, and `bootstrap` opens its vault", dir.display()));
         }
         // The counter's program was built to name the bridge at an address of its own.
-        let (programs, program_id) = match &o.layers {
-            Some(so) => (vec![ProgramEntry { address_hex: hex::encode([0xC0; 32]), elf_hex: hex::encode(fs::read(so).map_err(|e| format!("{}: {e}", so.display()))?) }], Some([97; 32])),
-            None => (o.programs.clone(), o.program_id),
+        // Ledgers running Solana programs need the `claims` room (which carries Solana writes).
+        let (programs, program_id, execution) = match &o.layers {
+            Some(so) => (
+                vec![ProgramEntry { address_hex: hex::encode([0xC0; 32]), elf_hex: hex::encode(fs::read(so).map_err(|e| format!("{}: {e}", so.display()))?) }],
+                Some([97; 32]),
+                if o.execution == L1ExecutionKind::in_room(ROOM) { L1ExecutionKind::in_room("claims") } else { o.execution.clone() },
+            ),
+            None => (o.programs.clone(), o.program_id, o.execution.clone()),
         };
         let made = KeygenOptions::new(&dir);
         generate_cluster_configs(&KeygenOptions {
@@ -2691,7 +2717,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             provers: o.provers,
             base_port: o.base_port,
             gpu: o.gpu,
-            execution: o.execution.clone(),
+            execution,
             programs,
             program_id,
             trampoline_program_id: o.trampoline_program_id,
