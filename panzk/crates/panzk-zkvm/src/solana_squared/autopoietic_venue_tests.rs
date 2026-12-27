@@ -785,3 +785,21 @@ fn kernel_dealer_and_venue_issue_only_registered_home_rights() {
     let leg = AutopoieticLeg { key, before: venue, action };
     apply(leg.key.digest(), leg.before.commitment(), done.after.commitment(), Proof::AutopoieticVenue(Box::new(leg)), done.moved, kind, 10);
 }
+
+#[test]
+fn gauge_book_accrues_across_an_epoch_boundary() {
+    let mut w = funded(key());
+    w.run("alice", START + 100, open(2_000, 10)).unwrap();
+    let mut place = [1; 14];
+    let slot = START + EPOCH + 200;
+    place[5] = slot;
+    let steps = [(START + 200, 1_000_111), (slot, 0)];
+    let run = super::super::venue_circuit::general::gauge(&w.key, &w.venue, 0, &steps, place).unwrap();
+    let e = run.execute().unwrap();
+    assert_eq!(e.activation_counts, [1,2,1]);
+    assert_eq!(e.statement.outs[0], 2);
+    let proof = run.prove(&run.room().unwrap(), [19;32]).unwrap();
+    assert_eq!(proof.statement.outs, e.statement.outs);
+    place[5] -= 1;
+    assert!(super::super::venue_circuit::general::gauge(&w.key, &w.venue, 0, &steps, place).unwrap().execute().is_err());
+}

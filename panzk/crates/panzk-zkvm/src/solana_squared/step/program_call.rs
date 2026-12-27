@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use super::*;
+use super::super::super::venue_circuit::general::RIGHTS_MARK;
 use super::super::fold::root_room;
 
 /// Installed alongside the root descriptors. Embedding the verifier in
@@ -39,7 +40,10 @@ impl ProvenLeg {
     /// registrations. The descriptor name and terms are recovered from the checked out record;
     /// the asset comes from the account's leg.
     pub fn node_bytes(&self) -> Result<Vec<u8>, StepError> {
-        if self.key.shapes != [self.shape.digest()] || self.key.terms != self.proof.statement.args.as_slice() {
+        let name = self.shape.digest();
+        let single = self.key.shapes == [name];
+        let rights = self.key.shapes == [name, RIGHTS_MARK] && self.proof.statement.outs.len() == BOUND_OUTS;
+        if !(single || rights) || self.key.terms != self.proof.statement.args.as_slice() {
             return Err(StepError::Shape("program registration"));
         }
         let block = self.shape.main_block(&self.proof.streams()?)?;
@@ -125,7 +129,13 @@ impl ProgramCall {
             return Err("a program only proves a leg".into());
         };
         let (name, s) = self.record()?.split_at(4);
-        let pkey = ProvenKey { shapes: vec![name.try_into().unwrap()], terms: s[15..19].try_into().unwrap(), asset: moves.asset };
+        let mut pkey = ProvenKey { shapes: vec![name.try_into().unwrap()], terms: s[15..19].try_into().unwrap(), asset: moves.asset };
+        // A marked key has exactly one descriptor and the rights marker.
+        // The ledger selects the form, never a flag supplied by the caller.
+        if pkey.bound_vk() != *vk && pkey.vk() != *vk {
+            pkey.shapes.push(RIGHTS_MARK);
+            if pkey.bound_vk() != *vk { return Err("unregistered bound program".into()); }
+        }
         let cash = moves.lamports as u64;
         let amount = moves.amount as u64;
         if &s[4..8] != before || &s[11..15] != commitment || s[OUTS_AT + 1] != cash || s[OUTS_AT + 2] != amount {
@@ -168,10 +178,10 @@ impl ProgramCall {
             return Err(StepError::Refused);
         };
         let base = put(heap, self.block.iter().copied());
-        let at = put(heap, k.shapes[0]);
+        let at = put(heap, k.shapes.iter().flatten().copied());
         let tag = if bound { BOUND } else { PROVED };
         Ok((tag, [*tx, *key, *commitment, moves.words(), *before, [*nonce, *slot, 0, 0],
-            chain(&k.shapes), k.terms, [base, 0, at, 1]]))
+            chain(&k.shapes), k.terms, [base, 0, at, k.shapes.len() as u64]]))
     }
 }
 

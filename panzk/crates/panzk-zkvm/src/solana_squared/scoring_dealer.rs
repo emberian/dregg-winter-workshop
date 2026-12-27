@@ -230,7 +230,7 @@ pub fn quote_dealer_against_flow_curve(
 // ============================================================================
 
 /// Maximum explicit states or legs accepted in a serialized keyless `ScoringDealer` account.
-pub const MAX_DEALER_LEGS: usize = 32;
+pub const MAX_DEALER_LEGS: usize = 64;
 pub const MAX_DEALER_STATES: usize = 512;
 
 /// Immutable parameters identifying a keyless `ScoringDealer` account (`VkDesc::ScoringDealer`).
@@ -406,13 +406,14 @@ impl ScoringDealerLeg {
             }
             DealerMove::Trade { fill } => {
                 let w_before = hull_lmsr_value(b.b, &b.states, &b.inventory).map_err(|e| format!("{e:?}"))?;
+                let physical = fill;
                 let (receive, deliver, retired) = normalized(b, &fill.receive, &fill.deliver)?;
                 let debit = fill.debit.checked_sub(retired).ok_or("dealer debit overflow")?;
                 let fill = ScoringDealerFill { receive, deliver, debit, fee: fill.fee };
                 let after = b.apply_fill(&fill).map_err(|e| format!("scoring dealer refused fill: {e:?}"))?;
                 let w_after = hull_lmsr_value(after.b, &after.states, &after.inventory).map_err(|e| format!("{e:?}"))?;
                 let gain = after.cash.checked_sub(b.cash).and_then(|n| n.checked_sub(retired)).ok_or("dealer cash delta overflow")?;
-                // Check native accounting at every width, then run the emitted market circuit where the payout basis fits.
+                // Check native accounting and the full matrix in the emitted state book.
                 let shift = w_before.max(w_after).max(0);
                 let cash_before = u64::try_from(b.cash.checked_add(shift).ok_or("dealer shift")?).map_err(|_| "dealer cash out of u64")?;
                 let cash_after = u64::try_from(after.cash.checked_add(shift).ok_or("dealer shift")?).map_err(|_| "dealer cash out of u64")?;
@@ -445,9 +446,12 @@ impl ScoringDealerLeg {
                 ) {
                     return Err("scoring dealer public inputs failed soundness relation".into());
                 }
-                if super::venue_circuit::dealer_supported(b) {
-                    super::venue_circuit::dealer(&pub_in, b, &after, [cash_before, cost_before, cash_after, cost_after])?;
-                }
+                // Local replay has no transaction context. A closing must repeat
+                // this on the claim's actual place and match the rights digest.
+                let parties = super::venue_circuit::general::Parties { holder: [2; 4], number: 0 };
+                let mut place = [1; 14];
+                place[..4].copy_from_slice(&parties.transaction([1; 4], physical)?);
+                super::venue_circuit::general::trade(&self.key, b, &after, physical, parties, place)?.execute()?;
                 Ok((after, gain))
             }
         }

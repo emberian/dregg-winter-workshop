@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Direct evaluation of Lean's venue circuits. The ledger leg supplies the openings.
+//! The variable-width dealer runs the state book in `general`. The old
+//! three-leg Mosaic registration has a distinct key and statement.
 //! Running SLRN computes the wires. Checking SLBC on the public statement is a
 //! separate, mandatory step. Neither operation makes a proof for the L1 batch.
+
+#[path = "general_venue.rs"]
+pub mod general;
 
 use std::sync::OnceLock;
 
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 
 use super::dark_ladder::{DarkLadderClearPublicInputs, LadderLot, dark_ladder_book_commit};
-use super::scoring_dealer::{Q62_ONE, ScoringClearPublicInputs, ScoringDealerState};
+pub use general::dealer_supported;
+use super::scoring_dealer::Q62_ONE;
+#[cfg(test)]
+use super::scoring_dealer::{ScoringClearPublicInputs, ScoringDealerState};
 
 struct Circuit {
     name: &'static str,
@@ -17,6 +25,7 @@ struct Circuit {
     loaded: OnceLock<LoadedSlabCircuit>,
 }
 
+#[cfg(test)]
 static DEALER: Circuit = Circuit {
     name: "dealer",
     code: include_bytes!("../../artifacts/polytope_margin/dealer.slbc"),
@@ -78,28 +87,14 @@ pub(super) fn ladder(p: &DarkLadderClearPublicInputs, book: &[LadderLot]) -> Res
     Ok(())
 }
 
+/// Only the historical Mosaic descriptor contains these nine payoff words.
+pub fn mosaic_dealer_supported(state: &super::scoring_dealer::ScoringDealerState) -> bool {
+    BASIS.iter().all(|r| state.states.iter().any(|s| s == r))
+}
+
 const BASIS: [[u64; 3]; 3] = [[Q62_ONE, 0, 0], [0, Q62_ONE, 0], [0, 0, Q62_ONE]];
 
-/// The three pure payouts must actually occur in the committed market.
-/// There may also be other rows (e.g. the failure payout), which the full
-/// dealer price and solvency calculation still includes.
-pub fn dealer_supported(state: &ScoringDealerState) -> bool {
-    state.inventory.len() == 3 && BASIS.iter().all(|row| state.states.iter().any(|s| s == row))
-}
-
-/// The 15 accounting words plus the nine public payoff words of
-/// marketScoringDealerCircuit. We check membership against the account's
-/// matrix, without assuming it was generated from a particular spline.
-pub(super) fn dealer(
-    p: &ScoringClearPublicInputs,
-    before: &ScoringDealerState,
-    after: &ScoringDealerState,
-    opening: [u64; 4],
-) -> Result<(), String> {
-    let (public, input) = dealer_witness(p, before, after, opening)?;
-    DEALER.check(&public, &input)
-}
-
+#[cfg(test)]
 fn dealer_witness(
     p: &ScoringClearPublicInputs,
     before: &ScoringDealerState,
@@ -205,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn dealer_checks_both_directions_and_requires_real_payouts() {
+    fn dealer_checks_both_directions_and_requires_unit_rows() {
         let mut state = ScoringDealerState::founded(1 << 20, 2_000_000, 3, 12, 18).unwrap();
         assert!(dealer_supported(&state));
         let key = DealerKey::of([1; 4], &state, 0);
@@ -216,7 +211,7 @@ mod tests {
             state = leg.step().unwrap().0;
         }
         assert_eq!(state.inventory, [0; 3]);
-        state.states.pop();
+        state.states[0][0] -= 1;
         assert!(!dealer_supported(&state));
     }
 }
