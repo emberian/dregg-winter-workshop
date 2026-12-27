@@ -152,20 +152,44 @@ mod tests {
 
     #[test]
     fn custody_client_pays_a_cover_bundle() {
+        cover_bundle(false)
+    }
+
+    #[test]
+    fn custody_client_stages_and_pays_a_cover_note() {
+        cover_bundle(true)
+    }
+
+    fn cover_bundle(private: bool) {
+        use dreggference_wire::pool5::DrgPool5Note;
+        use panzk_zkvm::solana_squared::{
+            shielded_amm::{Opening, Shielded},
+            shielded_note::{Owned, ShieldedKey, WayOut, note_asset, owner_of},
+        };
         let dir = tempfile::tempdir().unwrap();
         let mut made = generate_cluster_configs(&KeygenOptions {
-            pool: false, custody: true,
+            pool: private, custody: true,
             execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
             max_rounds: 1, max_seqs: 4, ticket_bits: 0, tickets: 0, relays: Some(0),
             ..KeygenOptions::new(dir.path().join("net"))
         }).unwrap();
         let m = &mut made.manifest;
+        if let Some(p) = &mut m.genesis_pool {
+            // The only L1 deposit in this fixture is the cover.
+            (p.pool_lamports, p.faucet_lamports, p.proved) = (0, 0, None);
+        }
+        let pins = escape_pins(m).unwrap();
         let (name, program) = pinned(m, [1; 32], [0; 32], || Ok([0x5e; 32])).unwrap();
         let p = m.custody.as_mut().unwrap();
         (p.batch_circuit, p.escape_circuit, p.escape_verifier) = ([1; 32], name, program);
         let p = p.clone();
         let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
 
+        if private && std::env::var_os("DSIG_SOLANA_SBF_SO").is_none() {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+            let so = root.join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so");
+            l.rpc.add_program(&pins.verifier, &std::fs::read(so).unwrap()).unwrap();
+        }
         let signer = Keypair::new_from_array([19; 32]);
         let owner = [7, 9, 1, 3];
         let cover = PolytopeEscrow { cover: [3, 1, 4, 1], posted: 3_000_000 };
@@ -177,21 +201,44 @@ mod tests {
         let mut issuer = account(&vk, &cover.bearer_state(1).unwrap());
         let Account::Vk(rec) = &mut issuer else { unreachable!() };
         rec.nonce = 1;
-        let holder = account(&vk_of(&VkDesc::Signer(signer.pubkey().to_bytes())), &[0; 4]);
+        let saved = private.then(|| {
+            let asset = cell.asset();
+            let (key, guard) = ([7; 32], [8; 32]);
+            let note = Owned { note: DrgPool5Note::standard(note_asset(asset), 1, owner_of(&key, &guard), [1; 24]), key, guard };
+            let k = ShieldedKey { asset, pool: wide(&[4; 4]), slack: [4096; 2], floor: 1_000, epoch_slots: 2, out: Some(WayOut::by(pins.verifier, pins.tier)) };
+            let pool = Shielded::new(k, pins.instance, owner, 0)
+                .shield(vec![note.note], 0, Opening { exits: vec![], keys: vec![] }, 1).unwrap().after;
+            (pool, note)
+        });
+        let holder = match &saved {
+            None => account(&vk_of(&VkDesc::Signer(signer.pubkey().to_bytes())), &[0; 4]),
+            Some((pool, _)) => account(&short(&pool.key.digest()), &pool.commitment()),
+        };
         let genesis = Ledger::genesis(vec![(home, issuer), (owner, holder), word(cell, 1), word(debt, u64::MAX)], &[cell.vk()]).unwrap();
         let mut b = Batch::new(escape_pins(m).unwrap().instance, &genesis);
         b.deposit(home, cover.posted).unwrap();
         let x = cell.frozen_exit(b.ledger(), 1, Valuation::Cover(&cover)).unwrap();
-        let bundle = x.custody_bundle(None).unwrap();
+        let to = [0xb0; 32];
+        let spend = saved.as_ref().map(|(pool, note)| x.custody_note(&l.vault_address, pool, note, to, pins.tier, [82; 32]).unwrap());
+        let bundle = x.custody_bundle(spend.as_ref()).unwrap();
         l.enqueue(clean::Kind::Deposit, bytes(&home), cover.posted, None, &[], None).unwrap();
         let frame = l.settlement_frame(bytes(&b.ledger().root()), &[], 1, None).unwrap();
         let payer = l.payer().unwrap().pubkey().to_bytes();
         l.rpc.put(&[0x81; 32], &p.decider, frame.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
         l.settle_receipt([0x81; 32], &frame).unwrap();
-        let to = [0xb0; 32];
         let take = |key| l.escape_right(m, owner, to, key, &bundle);
         assert!(take(Some(&signer)).unwrap_err().contains("still settles"));
         l.warp_slots(m.wind_slots + 1).unwrap();
+        if private {
+            assert!(take(Some(&signer)).is_err());
+            assert!(l.escape_right(m, owner, [0xee; 32], None, &bundle).unwrap_err().contains("recipient"));
+            let had = l.balance(&to).unwrap();
+            take(None).unwrap();
+            l.warp_slots(1).unwrap();
+            assert!(take(None).is_err());
+            assert_eq!(l.balance(&to).unwrap(), had + cover.posted);
+            return;
+        }
         assert!(take(None).is_err());
         assert!(take(Some(l.payer().unwrap())).is_err());
         // A previous attempt paid rent for the opening and stopped before pricing.
