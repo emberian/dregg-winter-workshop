@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.ProofFission.Program
-import PanZk.Zkvm.SolanaSquaredBook.Closed
 import PanZk.Zkvm.ScoringDealer
 import Dsig.Tactics.StdAxioms
 
@@ -63,10 +62,26 @@ def finish (post : DW) (first lamports amount : U) : SemM U := do
   let middle ← atD 4
   let last ← consReadW (← lit 6).toConsPtr
   let root ← allocD post
-  let mut tail ← lit 0
-  for x in ([first, lamports, amount] ++ tx.wires ++ place.wires ++ middle.wires ++ [last.1, last.2]).reverse do
-    tail := (← consAllocW x tail).fromConsPtr
-  return (← consAllocW root.fromHashPtr tail).fromConsPtr
+  let zero ← lit 0
+  let c16 ← consAllocW last.2 zero
+  let c15 ← consAllocW last.1 c16.fromConsPtr
+  let c14 ← consAllocW middle.d c15.fromConsPtr
+  let c13 ← consAllocW middle.c c14.fromConsPtr
+  let c12 ← consAllocW middle.b c13.fromConsPtr
+  let c11 ← consAllocW middle.a c12.fromConsPtr
+  let c10 ← consAllocW place.d c11.fromConsPtr
+  let c9 ← consAllocW place.c c10.fromConsPtr
+  let c8 ← consAllocW place.b c9.fromConsPtr
+  let c7 ← consAllocW place.a c8.fromConsPtr
+  let c6 ← consAllocW tx.d c7.fromConsPtr
+  let c5 ← consAllocW tx.c c6.fromConsPtr
+  let c4 ← consAllocW tx.b c5.fromConsPtr
+  let c3 ← consAllocW tx.a c4.fromConsPtr
+  let c2 ← consAllocW amount c3.fromConsPtr
+  let c1 ← consAllocW lamports c2.fromConsPtr
+  let c0 ← consAllocW first c1.fromConsPtr
+  let out ← consAllocW root.fromHashPtr c0.fromConsPtr
+  pure out.fromConsPtr
 
 def region (id carry : Nat) (name : String) (prog : SemM U) :=
   SemM.regionCF id name 1 carry prog
@@ -201,7 +216,7 @@ def cost (b : U) (s : Wide) : SemM U := do
 /-- Cells 8..19 hold the parameters, row count, both cash balances,
 signed retired sets, minima, gross dispersion, fee, market, total of the
 biased inventory deltas, and dealer number. Cells 20..23 carry the counterparty and its rights digest. Each inventory row
-from cell 24 is (old, new, received, delivered). -/
+from cell 24 is (old, new, received, delivered) followed by the two cell addresses. -/
 def entry : SemM U := do
   let t ← atD 8
   let a ← atD 10
@@ -257,7 +272,7 @@ def leg : SemM U := do
   let rights ← muxD (← neZeroW u) updated (dwAt 30)
   let j ← addKW i 1#64
   let go ← muxW (← j <w t.d) (← lit 1) (← lit 2)
-  callW go j (← addKW p 2#64) ((dwAt 2).wires ++ (dwAt 6).wires ++ (dwAt 10).wires ++ old.wires ++ new.wires ++
+  callW go j (← addKW p 6#64) ((dwAt 2).wires ++ (dwAt 6).wires ++ (dwAt 10).wires ++ old.wires ++ new.wires ++
     [total.1,total.2,gross.1,gross.2,lo,hi,← minM ⟨28⟩ row.a,← minM ⟨29⟩ row.b] ++ rights.wires)
 
 def fees : SemM U := do
@@ -287,7 +302,7 @@ def cell : SemM U := do
   let t ← atD 8
   let z ← lit 0
   let w := (← consReadW p.toConsPtr).1
-  let pos ← addKW (← shlW j 1) 24#64
+  let pos ← addKW (← addW (← shlW j 1) (← shlW j 2)) 24#64
   let inv ← consReadW pos.toConsPtr
   let mass ← plus ⟨16⟩ w
   let old ← wideAdd (⟨17⟩,⟨18⟩) (← mulW w inv.1)
@@ -335,8 +350,8 @@ def close : SemM U := do
   requireLeW ka after
   requireLeW (← plus (← before -w kb) advice.d) (← after -w ka)
   let gain ← subW (← a.c -w a.b) a.d
-  -- Two owners in the salt, ordered by their first word. Opening the
-  -- salt alone would not force a transaction to touch any cells.
+  -- One program and one signer, in that order. The rights book checks
+  -- the second owner's digest. The venue verifies its own digest.
   let z ← lit 0
   let zero : DW := ⟨z,z,z,z⟩
   let place ← atD 2
@@ -345,70 +360,38 @@ def close : SemM U := do
   let holder ← atD 20
   let theirs ← atD 22
   let number ← atD 18
-  let first ← home.a <w holder.a
-  let low ← muxD first home holder
-  let high ← muxD first holder home
-  requireLtW z low.a
-  requireLtW low.a high.a
-  let salt ← chainM zero [⟨← lit 26,number.b,z,z⟩, low, ← muxD first (dwAt 27) theirs,
-    high, ← muxD first theirs (dwAt 27)]
+  let salt ← chainM zero [⟨← lit 26,number.b,z,z⟩, home, dwAt 27, holder, theirs]
   let tx ← chainM zero [← hashD salt zero, home, holder]
-  next 6 z (← lit 24) ((dwAt 10).wires ++ tx.wires ++ home.wires ++ holder.wires ++ [advice.d,gain])
+  next 6 z (← lit 24) ((dwAt 10).wires ++ tx.wires ++ [advice.d,gain])
 
--- The same two blocks as SignedRights.rightVkM, adapted from M2A.
-/-- The 17 words of a block into the empty state. -/
-private def oneBlockM (l : List (W .u64)) (zero : W .u64) : SemM (List (W .u64)) := permW (l ++ List.replicate 8 zero)
-
-private def rightVkM (home : DW) (kind zero : W .u64) : SemM DW := do
-  let c0 ← constW 0x5448474952475244#64
-  let c1 ← constW 0x31762f0000000000#64
-  let pad ← constW 0x1f#64
-  let top ← constW 0x8000000000000000#64
-  let a ← spillM 24 40 c1 (home.wires ++ [zero])
-  let b ← spillM 40 24 zero [kind, pad]
-  let x ← oneBlockM ([c0] ++ a ++ [zero] ++ b ++ List.replicate 7 zero ++ [top]) zero
-  let d0 ← constW 0x1c#64
-  let d1 ← constW 0x732d616e616c6f73#64
-  let d2 ← constW 0x6f2e646572617571#64
-  let d3 ← constW 0x726f702d676e6977#64
-  let d4 ← constW 0x0000003231762f74#64
-  let d5 ← constW 0x0008000000000000#64
-  let e ← spillM 32 32 zero (home.wires ++ [zero])
-  let f ← spillM 48 16 zero [kind, pad]
-  let y ← oneBlockM ([d0, d1, d2, d3, d4] ++ e ++ [zero, d5] ++ f ++ List.replicate 2 zero ++ [top]) zero
-  let i ← (headD x).a ||w top
-  pure ⟨i, (headD y).b, (headD y).c, (headD y).d⟩
-
-def cellKey (vk owner : DW) (z : U) : SemM DW := do
-  let zero : DW := ⟨z,z,z,z⟩
-  chainM zero [vk,zero,⟨z,owner.b,owner.c,owner.d⟩,⟨← constW tagPlain,owner.a,z,z⟩]
-
-/-- Reopen the very inventory records that determined the issuer digest.
-For each non-zero change require both touched cells in StepRightsBook order.
-There are no exits on this two-owner trade. -/
+/-- Each inventory record has two cell addresses beside it. The signed
+rights program derives them and verifies all cell claims. For the venue
+it suffices to open the same list with the reserved account last. -/
 def touched : SemM U := do
   let i : U := ⟨0⟩
   let p : U := ⟨1⟩
   let row ← readD p
-  let z ← lit 0
   let t ← atD 8
-  let home := dwAt 10
-  let holder := dwAt 14
-  let vk ← rightVkM home i z
-  let both ← chainM (dwAt 6) [← cellKey vk holder z, ← cellKey vk home z]
+  let x ← readD (← addKW p 2#64)
+  let y ← readD (← addKW p 4#64)
+  let both ← chainM (dwAt 6) [x,y]
   let tx ← muxD (← eqW row.c row.d) (dwAt 6) both
   let j ← addKW i 1#64
   let go ← muxW (← j <w t.d) (← lit 6) (← lit 7)
-  callW go j (← addKW p 2#64) ((dwAt 2).wires ++ tx.wires ++ home.wires ++ holder.wires ++ [⟨18⟩,⟨19⟩])
+  callW go j (← addKW p 6#64) ((dwAt 2).wires ++ tx.wires ++ [⟨10⟩,⟨11⟩])
 
 def settle : SemM U := do
-  sameD (dwAt 6) (← atD 0)
-  finish (dwAt 2) ⟨18⟩ ⟨19⟩ (← lit 0)
+  let z ← lit 0
+  let zero : DW := ⟨z,z,z,z⟩
+  let rights ← chainM zero [⟨← lit 28,z,z,z⟩,zero,zero,⟨← constW tagPlain,z,z,z⟩]
+  let tx ← hashD (dwAt 6) rights
+  sameD tx (← atD 0)
+  finish (dwAt 2) ⟨10⟩ ⟨11⟩ z
 
 def book := program "general_dealer_v1" [
   region 0 8 "entry" entry, region 1 32 "leg" leg, region 2 32 "fees" fees,
   region 3 29 "cell" cell, region 4 29 "row" row, region 5 29 "close" close,
-  region 6 18 "touched" touched, region 7 18 "settle" settle]
+  region 6 10 "touched" touched, region 7 10 "settle" settle]
 
 end Dealer
 
