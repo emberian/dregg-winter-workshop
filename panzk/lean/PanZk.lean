@@ -430,6 +430,8 @@ import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.LedgersAtAnyDepth
 import PanZk.Zkvm.BlindSequencing
 import PanZk.Zkvm.SlotEncryption
+import PanZk.Zkvm.SlotWraps
+import PanZk.Zkvm.BlindKem
 import PanZk.Zkvm.TicketLease
 import PanZk.Zkvm.LockOpens
 import PanZk.Zkvm.RoundKeyLayer
