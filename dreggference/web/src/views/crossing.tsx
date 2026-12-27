@@ -7,7 +7,8 @@ import { base58, count, money, size, sol, units } from "../format";
 import type { Session } from "../session";
 import { Copy, Facts, Field, Go, Panel, Rows, bad, doing, good, type Fact } from "../ui";
 import { Activity } from "./cash";
-import { payable, solanaRent, toPayIn } from "./outside";
+import { onDevnet } from "./links";
+import { depositFloor, payable, rentAt, solanaRent, toPayIn } from "./outside";
 import { WayOut } from "./way_out";
 
 export function Crossing(p: { chain: Chain; session: Session }) {
@@ -16,7 +17,11 @@ export function Crossing(p: { chain: Chain; session: Session }) {
   const lamports = () => { const n = units(amount(), 9); if (!n) throw new Error("Enter an amount of SOL above zero."); return n; };
   // A deposit leaves on Solana its fee, the rent of its record and what an address holds at the least. The form says how much that lets through, and not the program's number for an error.
   const rent = solanaRent(p.chain), most = () => { const s = solana(), r = rent(); return s && r ? payable(BigInt(s.balance), r) : undefined; };
-  const deposit = doing(async () => { const s = solana(), r = rent(), n = s && r ? toPayIn(lamports(), BigInt(s.balance), r) : lamports(); return session.act(x => x.deposit(n)); }), withdraw = doing(async () => session.act(x => x.withdraw(lamports())));
+  const deposit = doing(async () => {
+    const s = solana(), r = rent() ?? (p.chain.network() ? await rentAt(p.chain.network()!) : undefined);
+    const n = s && r ? toPayIn(lamports(), BigInt(s.balance), r, onDevnet(p.chain)) : lamports();
+    return session.act(x => x.deposit(n));
+  }), withdraw = doing(async () => session.act(x => x.withdraw(lamports())));
   const wallet = doing(() => session.start("new"));
   const open = doing(async () => session.act(x => x.open()));
   const account = () => good(session.view()?.account), none = () => session.view()?.account === null, solana = () => good(session.view()?.solana);
@@ -33,7 +38,13 @@ export function Crossing(p: { chain: Chain; session: Session }) {
         <div class="moves">
           <Field name="Amount" unit="SOL" value={amount()} set={v => { setAmount(v); deposit.clear(); withdraw.clear(); }} numeric placeholder="0" />
           <Go of={deposit} name="Deposit to Solana²" busy="Depositing…" disabled={none() && p.chain.network()?.solana === null} />
-          <Show when={most() !== undefined}><p class="fine">You can deposit up to {sol(most()!)}. The rest of the balance on Solana covers its fee and deposit record.</p></Show>
+          <Show when={most() !== undefined}>
+            <Show when={most()! > 0n} fallback={
+              <p class="fine">This address has {sol(solana()!.balance)} on Solana, which is too little for a deposit — Solana needs more than {sol(depositFloor(rent()!))} for its fee, deposit record, and account minimum. <Show when={onDevnet(p.chain)} fallback={<>Send more test SOL to this address on Solana first.</>}>Get Devnet SOL from <a href="https://faucet.solana.com" target="_blank" rel="noopener">faucet.solana.com</a> (or with <code>solana airdrop</code>) and send it to the address on the left.</Show></p>
+            }>
+              <p class="fine">You can deposit up to {sol(most()!)}. The rest of the balance on Solana covers its fee and deposit record.</p>
+            </Show>
+          </Show>
           <Go of={withdraw} name="Withdraw to Solana" busy="Withdrawing…" quiet disabled={!account()} />
           <WayOut session={session} into="account" />
         </div>

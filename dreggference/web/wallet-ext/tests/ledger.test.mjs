@@ -223,62 +223,83 @@ const USED = "another has the place of this key or of the change to it: sign the
 /** Run `f` with every wait cut to 5 ms. */
 const hurried = async f => { const real = globalThis.setTimeout; globalThis.setTimeout = (g, ms, ...x) => real(g, Math.min(ms, 5), ...x); try { return await f(); } finally { globalThis.setTimeout = real; } };
 
-test("where another device went first in this batch, the next one is waited for, and the front is not asked for every choice", async () => {
+test("where another device went first in this batch, the next one is waited for after the first refusal", async () => {
   const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA);
   net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
   let closed = false; const nonces = [];
-  // The other device's payment is in the open batch: until that closes no choice is taken.
+  // The other device's payment is in the open batch: after the first refusal wait for the next batch and sign anew.
   net.takes = (_, times) => {
     nonces.push(net.signed.nonce);
     if (closed) return { seq: done(net.signed, 1000) };
-    if (times === 3) setTimeout(() => { net.accounts.set(ANA, { nonce: 4, lamports: 1e9 - 7 }); make(["97".repeat(32)]); closed = true; }, 5);
+    if (times === 1) setTimeout(() => { net.accounts.set(ANA, { nonce: 4, lamports: 1e9 - 7 }); make(["97".repeat(32)]); closed = true; }, 5);
     return { refuses: USED };
   };
   const e = await ana.ledger.give(1000n);
-  assert.deepEqual([e.status, net.sent.length, nonces, net.accounts.get(ANA).lamports], ["done", 4, [3n, 3n, 3n, 4n], 1e9 - 7 - 1000]);
+  assert.deepEqual([e.status, net.sent.length, nonces, net.accounts.get(ANA).lamports], ["done", 2, [3n, 4n], 1e9 - 7 - 1000]);
 });
 
 test("where the other device's batch is over already and nobody makes another, the payment goes on by itself", { timeout: 20_000 }, async () => {
   const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA);
   net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
-  // The refusals come just after the batch, and the node shows the account a moment later. No batch comes but by a payment.
+  // The refusal comes just after the batch, and the node shows the account a moment later. No batch comes but by a payment.
   net.takes = (_, times) => {
     if (net.signed.nonce === 4n) return { seq: done(net.signed, 1000) };
-    if (times === 1) make(["97".repeat(32)]);
-    if (times === 3) setTimeout(() => net.accounts.set(ANA, { nonce: 4, lamports: 1e9 - 7 }), 1500);
+    if (times === 1) { make(["97".repeat(32)]); setTimeout(() => net.accounts.set(ANA, { nonce: 4, lamports: 1e9 - 7 }), 1500); }
     return { refuses: USED };
   };
   const e = await ana.ledger.give(1000n);
-  assert.deepEqual([e.status, net.sent.length, net.accounts.get(ANA).lamports], ["done", 4, 1e9 - 7 - 1000]);
+  assert.deepEqual([e.status, net.sent.length, net.accounts.get(ANA).lamports], ["done", 3, 1e9 - 7 - 1000]);
 });
 
-test("two that drew the same next key are told apart by the next choice, in the same batch", async () => {
-  const { net, wallet, done } = network1(), ana = wallet("ana", ANA), was = net.batches.length;
+test("when the next batch arrives without moving the account, the next choice is used on retry", async () => {
+  const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA), choices = [];
+  const origApprove = ana.party.approve;
+  ana.party.approve = async req => { if (req.update) choices.push(req.update.choice); return origApprove(req); };
   net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
-  net.takes = (_, times) => times === 1 ? { refuses: USED } : { seq: done(net.signed, 1000) };
-  assert.deepEqual([(await ana.ledger.give(1000n)).seq, net.sent.length], [String(was), 2]);
+  net.takes = (_, times) => {
+    if (times === 1) { setTimeout(() => make([]), 5); return { refuses: USED }; }
+    return { seq: done(net.signed, 1000) };
+  };
+  const e = await hurried(() => ana.ledger.give(1000n));
+  assert.deepEqual([e.status, net.sent.length, choices], ["done", 2, ["0", "1"]]);
 });
 
 test("a copy that may have run and is refused here is found in the next batch, and not paid again", async () => {
   const { net, wallet, done } = network1(), ana = wallet("ana", ANA);
   net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
   net.takes = (_, times) => {
-    if (times === 3) setTimeout(() => done(net.signed, 1000), 5);
-    return { refuses: times < 4 ? "it may have run: the other producers have it as well. Here it is refused: " + USED : "sent after it was in a batch" };
+    if (times === 1) setTimeout(() => done(net.signed, 1000), 5);
+    return { refuses: times === 1 ? "it may have run: the other producers have it as well. Here it is refused: " + USED : "sent after it was in a batch" };
   };
   const e = await ana.ledger.give(1000n);
-  assert.deepEqual([e.status, net.sent.length, net.accounts.get(ANA).lamports], ["done", 3, 1e9 - 1000]);
+  assert.deepEqual([e.status, net.sent.length, net.accounts.get(ANA).lamports], ["done", 1, 1e9 - 1000]);
 });
 
-test("whoever gives up behind another device says so, and says that nothing was done only where that is known", async () => {
-  for (const [refuses, says, status] of [[USED, /used on another device too.*Nothing was done here/, "failed"], ["it may have run: ask again. Here it is refused: " + USED, /^Error: Submission unconfirmed\..*another device/, "unconfirmed"]]) {
+test("where another device moved the nonce and the light client lags behind, the wallet waits for the new nonce instead of throwing a raw nonce error", { timeout: 20_000 }, async () => {
+  const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA), nonces = [];
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+  net.takes = (_, times) => {
+    nonces.push(net.signed.nonce);
+    if (net.signed.nonce === 4n) return { seq: done(net.signed, 1000) };
+    if (times === 1) { make(["97".repeat(32)]); setTimeout(() => net.accounts.set(ANA, { nonce: 4, lamports: 1e9 - 7 }), 2500); }
+    return { refuses: "a nonce that the account has gone past, or one that its key does not have." };
+  };
+  const e = await ana.ledger.give(1000n);
+  assert.deepEqual([e.status, net.sent.length, nonces, net.accounts.get(ANA).lamports], ["done", 2, [3n, 4n], 1e9 - 7 - 1000]);
+});
+
+test("whoever gives up behind another device says so, and never fires sixteen tries", async () => {
+  for (const [refuses, says, status] of [
+    [USED, /^Error: This wallet is paying from another device\. Try again in a moment\.$/, "failed"],
+    ["it may have run: ask again. Here it is refused: " + USED, /^Error: Submission unconfirmed\..*This wallet is paying from another device\. Try again in a moment\.$/, "unconfirmed"],
+  ]) {
     const { net, wallet, make } = network1(), ana = wallet("ana", ANA);
     net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
-    net.takes = (_, times) => { if (times % 3 === 0) make([]); return { refuses }; };
+    net.takes = () => { setTimeout(() => make([]), 2); return { refuses }; };
     const date = Date.now, began = date(); let ahead = 0; Date.now = () => began + (ahead += 50);
     try { await hurried(() => assert.rejects(ana.ledger.give(1000n), says)); } finally { Date.now = date; }
     assert.equal(ana.store.get("activity")[0].status, status);
-    assert(net.sent.length <= 21, `${net.sent.length} sent`);
+    assert(net.sent.length <= 7, `expected <= 7 sends, got ${net.sent.length}`);
   }
 });
 
@@ -707,6 +728,24 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     assert.equal(beside.approvals(), 0, "a venue that L1 is not shown must never reach wallet.approve");
   }
 
+  // An unmatched venue address must never inherit another instance's l1_proof from venueProofs by venue name alone.
+  {
+    const otherBook = "99".repeat(32);
+    const mixed = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
+    const prevMixedFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (new URL(url).pathname === "/markets") {
+        const m = baseMarkets({ pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
+        m.books.push({ address: otherBook, house: false, makers: [], slots: [] });
+        m.venueProofs = [{ venue: "orderbook", address: bookAddr, proofMode: "l1_proof" }];
+        return Response.json({ ok: m });
+      }
+      return prevMixedFetch(url, init);
+    };
+    await assert.rejects(mixed.ledger.trade(otherBook, false, 100n, 1n), /Refusing to submit to orderbook/);
+    assert.equal(mixed.approvals(), 0, "unmatched book address must not inherit another book's l1_proof");
+  }
+
   // An l1_proof venue proceeds to wallet.approve on proved: true (and unproved proceeds when dev override is set).
   const allowed = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "circuit_checked", ladder: "l1_proof", hall: "unproved", contract: "unproved" });
   await allowed.ledger.trade(null, false, 100n, 1n).catch(() => {});
@@ -919,7 +958,10 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       }
       if (p === "/submit") {
         submitCalls++;
-        if (submitCalls <= 2) return Response.json({ error: "another has the place of this key" }, { status: 400 });
+        if (submitCalls <= 2) {
+          setTimeout(() => { net.batches++; net.state.slot = String(Number(net.state.slot) + 1); }, 5);
+          return Response.json({ error: "another has the place of this key" }, { status: 400 });
+        }
         landedChanges++;
         net.batches++;
         net.state.slot = String(Number(net.state.slot) + 1);
@@ -933,9 +975,9 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       return baseFetch(url, init);
     };
     const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
-    const entry = await ledger.trade(null, false, 100n, 50n);
+    const entry = await hurried(() => ledger.trade(null, false, 100n, 50n));
     assert.equal(entry.detail, "Filled: 123 units of asset 1.");
-    assert.deepEqual(choices, ["0", "1", "2", "0", "0"], "TAKEN advances choice 0->1->2, then resets to 0 after each landed rotation");
+    assert.deepEqual(choices, ["0", "1", "2", "0", "0"], "TAKEN waits for next batch and advances choice 0->1->2, then resets to 0 after each landed rotation");
   }
 
   // Proof-settled DarkLadder sweeps (`oneTime: true`) sign via `update.what.sweep` with empty
@@ -1460,4 +1502,150 @@ test("mergeNotes preserves gated cleanliness, stops cleanly around open-offer no
   assert.equal(exited.status, "done");
   assert.equal(renews.length, 2, "exit auto-merged once before submitting /exit");
   assert.equal(exits.length, 1);
+});
+
+test("opening an account retries automatically on node restart, waits on 400 Place, and never resends after a receipt", async () => {
+  // Case 1: first send meets 503 'the node is stopping', then next() meets 503, then succeeds on retry.
+  {
+    const net = { batches: 4 };
+    const { wallet, ledger } = played(net);
+    wallet.madeOneTime = async () => {};
+    const baseFetch = globalThis.fetch;
+    let submits = 0, nexts = 0;
+    globalThis.fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/next" && ++nexts === 2) return new Response(JSON.stringify({ error: "the node is stopping" }), { status: 503 });
+      if (p === "/submit" && ++submits === 1) return new Response(JSON.stringify({ error: "the node is stopping" }), { status: 503 });
+      if (p === "/light/account/" + HERE && submits < 2) return new Response(JSON.stringify({ error: "the node is stopping" }), { status: 503 });
+      return baseFetch(url, init);
+    };
+    const e = await hurried(() => ledger.open());
+    assert.equal(e.status, "done");
+    assert.equal(submits, 2);
+  }
+  // Case 2: first send ran in the open batch, answer was lost (503), second send gets 400 'Place',
+  // and the account only becomes readable two batches / several polls later -> must wait and succeed.
+  {
+    const net = { batches: 4 };
+    const { wallet, ledger } = played(net);
+    wallet.madeOneTime = async () => {};
+    const baseFetch = globalThis.fetch;
+    let submits = 0, accountPolls = 0;
+    globalThis.fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/submit") {
+        submits++;
+        if (submits === 1) return new Response(JSON.stringify({ error: "the node is stopping" }), { status: 503 });
+        return new Response(JSON.stringify({ error: "Place" }), { status: 400 });
+      }
+      if (p === "/light/account/" + HERE) {
+        accountPolls++;
+        if (accountPolls < 5) return Response.json({ ok: null });
+        net.batches = 6;
+      }
+      return baseFetch(url, init);
+    };
+    const e = await hurried(() => ledger.open());
+    assert.equal(e.status, "done");
+    assert.equal(submits, 2);
+    assert.ok(accountPolls >= 5, `waited across polls until account appeared (${accountPolls})`);
+  }
+  // Case 3: submit returns a receipt { seq }, then #until sees 503 during node restart -> must NEVER send create_account a second time.
+  {
+    const net = { batches: 4 };
+    const { wallet, ledger } = played(net);
+    wallet.madeOneTime = async () => {};
+    const baseFetch = globalThis.fetch;
+    let submits = 0, stateReads = 0;
+    globalThis.fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/submit") {
+        submits++;
+        return Response.json({ ok: { seq: 4 } });
+      }
+      if (p === "/state") {
+        stateReads++;
+        if (stateReads <= 2) return new Response(JSON.stringify({ error: "the node is stopping" }), { status: 503 });
+        net.batches = 5;
+      }
+      return baseFetch(url, init);
+    };
+    const e = await hurried(() => ledger.open());
+    assert.equal(e.status, "done");
+    assert.equal(submits, 1, "must never resend create_account after receiving a receipt");
+  }
+  // Case 4: 400 'Place' where the account belongs to another key (mine: false) -> must refuse, not accept.
+  {
+    const net = { batches: 4 };
+    const { wallet, ledger } = played(net);
+    wallet.madeOneTime = async () => {};
+    const origCall = wallet.core.call;
+    wallet.core.call = r => r.verifyAccount
+      ? { seq: "4", lamports: "0", asset: "0", tokens: "0", nonce: "0", commitment: h(50), mine: false, under: "ee".repeat(32), plain: false, held: null }
+      : origCall(r);
+    wallet.holdsKey = async () => false;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (new URL(url).pathname === "/submit") return new Response(JSON.stringify({ error: "Place" }), { status: 400 });
+      return baseFetch(url, init);
+    };
+    await assert.rejects(hurried(() => ledger.open()), /another key now/);
+  }
+});
+
+test("a note not found while recordsWhole is false tells the user to wait instead of not found", async () => {
+  const state = {
+    of: { account: h(32), asset: "1", pool: "00".repeat(50), slack: ["0", "0"], floor: "0", epochSlots: "100", profile: "everyday80",
+      exit: { verifier: h(32), key: h(32), tier: "1", legs: false }, proofMode: "l1_proof",
+      recordsWhole: false, leaves: [], spent: [], records: [] },
+    window: [], slot: "10",
+  };
+  const { wallet, ledger } = played({ batches: 4, state }, [
+    { id: "o1", status: "done", offer: { intent: h(32), nullifier: h(32), sell: false, amount: "1000000", least: "1", until: "100" } },
+  ]);
+  wallet.holdings = async () => [];
+  wallet.approve = async () => { throw new Error("no unspent note of this wallet has 0.005 SOL"); };
+  await assert.rejects(ledger.exit(base58, 5_000_000n), /Wait a moment and try again/);
+  await assert.rejects(ledger.renew("o1"), /Wait a moment and try again/);
+  await assert.rejects(ledger.mergeNotes("0"), /Wait a moment and try again/);
+  wallet.holdings = async () => { throw new Error("Incomplete payment history."); };
+  const ov = await ledger.overview();
+  assert.equal(ov.recordsWhole, false);
+  assert.deepEqual(ov.notes, []);
+  state.of.recordsWhole = true;
+  wallet.holdings = async () => [];
+  await assert.rejects(ledger.exit(base58, 5_000_000n), /no unspent note/);
+  assert.equal((await ledger.overview()).recordsWhole, true);
+});
+
+test("overview checks only shown open links, not dozens of links at every refresh", async () => {
+  const entries = Array.from({ length: 30 }, (_, i) => ({
+    id: `link-${i}`, at: 1000 - i, title: "Sent by link", status: "done", seq: String(i + 1), detail: "",
+    link: { seed: i.toString(16).padStart(64, "0"), lamports: "100000", taken: false },
+  }));
+  const { wallet, ledger } = played({ batches: 40 }, entries);
+  const origCall = wallet.core.call;
+  wallet.core.call = r => r.link ? { address: r.link.seed } : origCall(r);
+  const baseFetch = globalThis.fetch;
+  let linkAccountCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (p.startsWith("/light/account/") && !p.endsWith("/" + HERE)) linkAccountCalls++;
+    return baseFetch(url, init);
+  };
+  const def = await ledger.overview();
+  assert.equal(def.links.length, 30, "all 30 open links remain listed");
+  assert.equal(linkAccountCalls, 5, "default overview checks only SHOWN_LINKS (5), not 30");
+  linkAccountCalls = 0;
+  const none = await ledger.overview({ checkLinks: 0 });
+  assert.equal(none.links.length, 30);
+  assert.equal(linkAccountCalls, 0, "checkLinks: 0 checks no open links when none are shown");
+  linkAccountCalls = 0;
+  const subset = await ledger.overview({ checkLinks: ["link-1", "link-4"] });
+  assert.equal(subset.links.length, 30);
+  assert.equal(linkAccountCalls, 2, "explicit link id list checks only those links");
+  linkAccountCalls = 0;
+  const all = await ledger.overview({ checkLinks: "all" });
+  assert.equal(all.links.length, 30);
+  assert.equal(linkAccountCalls, 30, "checkLinks: 'all' checks every open link when requested");
 });

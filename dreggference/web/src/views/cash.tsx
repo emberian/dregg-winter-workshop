@@ -53,6 +53,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
     count: native => shown() ? count(native) : 0,
     merge: native => native ? mergeSol : mergeToken,
     show,
+    partial: () => chain.state()?.of?.recordsWhole === false,
     add: () => {
       if (kind === "balance") setWay("add");
       else location.hash = "#/you/notes";
@@ -104,9 +105,10 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
           <Match when={bad(session.view()?.batch)}>{error => <p class="banner" role="alert">Couldn’t verify notes. {error()}</p>}</Match>
           <Match when={!session.showing()}><p class="empty">Your wallet finds your notes by trying each payment on the ledger with its key. This page then sees which ones are yours.</p><Go of={show} name="Show my notes" quiet /></Match>
           <Match when={!session.view()}><p class="empty"><span class="skeleton wide" /></p></Match>
+          <Match when={!session.view()!.notes.length && chain.state()?.of?.recordsWhole === false}><p class="empty" role="status">Waiting for this node to finish loading payment history. Wait a moment, or <a href="#/network/node">ask another node</a>.</p></Match>
           <Match when={!session.view()!.notes.length}><p class="empty">No notes yet. Add SOL from your public account.</p></Match>
         </Switch>
-        <Show when={chain.state()?.of?.recordsWhole === false}><p class="notice">This node does not have every payment that there was. If one of your notes is missing here, <a href="#/network/node">ask another node</a>.</p></Show>
+        <Show when={chain.state()?.of?.recordsWhole === false && session.view()?.notes.length}><p class="notice">This node does not have every payment that there was. If one of your notes is missing here, wait a moment or <a href="#/network/node">ask another node</a>.</p></Show>
         <Show when={session.trouble()}><p class="outcome" data-is="failed" role="alert">{session.trouble()}</p></Show>
       </Panel></Show>
       <Show when={session.elsewhere()}><p class="empty">The wallet is on another network.</p></Show>
@@ -121,7 +123,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
 }
 
 /** What the wallet has to give, and how it comes to have something. */
-type Hand = { held: (native: boolean) => bigint | undefined; count: (native: boolean) => number; merge: (native: boolean) => Doing; show: Doing;
+type Hand = { held: (native: boolean) => bigint | undefined; count: (native: boolean) => number; merge: (native: boolean) => Doing; show: Doing; partial: () => boolean;
   /** To the form by which the public account pays into notes, where a wallet gets its first ones so. */
   add: () => void };
 /** The action's button, or what comes before it: a wallet, a look at its notes, or something in it. */
@@ -133,6 +135,7 @@ function Do(p: { session: Session; hand: Hand; needs?: boolean; children: JSX.El
     <Match when={!p.session.me()}><Go of={open} name="Open a wallet to start" busy="Making your keys…" quiet={p.session.waits()} />
       <Show when={!p.session.hasExtension() && p.session.passkeys() !== "no"}><details open={p.session.waits()}><summary>Use a passkey</summary><ByPasskey session={p.session} name={p.session.waits() ? "Open my wallet" : "Open a wallet with a passkey"} quiet={!p.session.waits()} then={from => p.session.start(from)} /></details></Show></Match>
     <Match when={p.needs !== false && p.hand.held(true) === undefined}><Go of={p.hand.show} name="Show my balance" busy="Looking for your notes…" /></Match>
+    <Match when={empty() && p.hand.partial()}><p class="empty" role="status">Waiting for this node to finish loading payment history. Try again in a moment.</p></Match>
     <Match when={empty()}><div class="go"><button type="button" class="primary" onClick={p.hand.add}>Add SOL first</button></div></Match>
   </Switch>;
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Open an account, send or request SOL, and follow the batch that settles each payment.
 import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, onCleanup } from "solid-js";
-import type { Entry } from "../../wallet-ext/src/ledger";
+import { type Entry, SHOWN_LINKS } from "../../wallet-ext/src/ledger";
 import { Solana } from "../../wallet-ext/src/node";
 import { address32 } from "../../wallet-ext/src/wire";
 import { type Chain, asked } from "../chain";
@@ -20,7 +20,7 @@ import { TradeCash } from "./trade_cash";
 import { Crossing } from "./crossing";
 import { priceOf } from "./ranges";
 import { ByPasskey, Locked } from "./passkey";
-import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
+import { Connected, DevnetFirst, FEE, PickWallet, depositFloor, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 import { WayOut } from "./way_out";
 
 type Personal = { chain: Chain; session: Session };
@@ -137,8 +137,12 @@ function Holdings(p: Personal & { me: Me }) {
           <Show when={session.showing() && show.state().is !== "busy"} fallback={
             <Go of={show} name="Show private balance" busy="Reading notes…" quiet />
           }>
-            <Show when={chain.state()?.of?.recordsWhole === false}><p class="notice">This node has a partial payment history. Some notes may be missing.</p></Show>
-            <Show when={notes().length} fallback={<p class="empty">No unspent notes found.</p>}>
+            <Show when={chain.state()?.of?.recordsWhole === false && notes().length}><p class="notice">This node has a partial payment history. Some notes may be missing.</p></Show>
+            <Show when={notes().length} fallback={
+              chain.state()?.of?.recordsWhole === false
+                ? <p class="empty" role="status">Waiting for this node to finish loading payment history. Try again in a moment.</p>
+                : <p class="empty">No unspent notes found.</p>
+            }>
               <p class="balance">{notes().join(" + ")}</p>
             </Show>
             <a href="#/you/notes">Manage notes</a>
@@ -538,7 +542,7 @@ function AddTo(p: { chain: Chain; session: Session }) {
   const [offer, { refetch: askAgain }] = createResource(() => chain.network() && chain.url(), () => asked<Offer>(chain.node(), "/faucet").catch(e => ({ error: said(e) })));
   const had = () => session.view()?.activity.some(e => e.title.startsWith("Test SOL") && e.status === "done");
   const rent = solanaRent(chain), most = (n: bigint | undefined) => { const r = rent(); return n === undefined || !r ? undefined : payable(n, r); };
-  const need = async (text: string, has: Promise<bigint>) => toPayIn(units(text, 9), await has, await rentAt(chain.network()!));
+  const need = async (text: string, has: Promise<bigint>) => toPayIn(units(text, 9), await has, await rentAt(chain.network()!), onDevnet(chain));
   const from = doing(async () => {
     const n = await need(amount(), now()), detail = await session.act(x => x.deposit(n, solana.outside()));
     setAmount(""); void refetch();
@@ -556,7 +560,7 @@ function AddTo(p: { chain: Chain; session: Session }) {
     <Show when={solana.outside()} fallback={<div class="form"><p class="fine">Pay in from a Solana wallet in this browser.</p><PickWallet session={session} quiet name={w => "Connect " + w} /></div>}>
       <form class="form" onInput={from.clear} onSubmit={e => { e.preventDefault(); void from.start(); }}>
         <Amount name="You add" value={amount()} set={setAmount} most={most(balance())} /><Connected session={session} />
-        <Show when={balance() === 0n}><p class="fine">This wallet has no SOL on this network. <Show when={onDevnet(chain)}><a href="https://faucet.solana.com" target="_blank" rel="noopener">Get Devnet SOL</a>.</Show></p></Show>
+        <Show when={balance() === 0n || (balance() !== undefined && rent() && most(balance()) === 0n)}><p class="fine">{balance() === 0n ? "This wallet has no SOL on this network." : `This wallet has ${sol(balance()!)} on Solana, which is too little for a deposit (needs more than ${sol(depositFloor(rent()!))} for fee, deposit record, and account minimum).`} <Show when={onDevnet(chain)}>Get Devnet SOL from <a href="https://faucet.solana.com" target="_blank" rel="noopener">faucet.solana.com</a> (or with <code>solana airdrop</code>).</Show></p></Show>
         <Lines of={[["Fee on Solana", sol(FEE)], rent() && ["Lent until it settles", sol(rent()!.record)]]} />
         <DevnetFirst session={session} chain={chain} /><Go of={from} name="Add it" busy="Waiting for your wallet and Solana…" /></form></Show>
     <Show when={!had()}><h3>Test SOL from the faucet</h3>
@@ -569,7 +573,9 @@ function AddTo(p: { chain: Chain; session: Session }) {
     <h3>This wallet on Solana</h3>
     <p class="fine"><Copy text={session.me()!.address} what="this wallet's Solana address" head={8} tail={8} /> on {onDevnet(chain) ? "Devnet" : chain.network()?.name}</p>
     <Show when={own() !== undefined} fallback={<p class="empty">{bad(session.view()?.solana) ?? "Reading balance…"}</p>}>
-      <p class="fine">Balance {sol(own()!)}. You can also send test SOL to this address before depositing.</p>
+      <Show when={most(own()) === 0n && rent()} fallback={<p class="fine">Balance {sol(own()!)}. You can also send test SOL to this address before depositing.</p>}>
+        <p class="fine">Balance {sol(own()!)} — too little for a deposit (Solana needs more than {sol(depositFloor(rent()!))} for its fee, deposit record, and account minimum). <Show when={onDevnet(chain)} fallback={<>Send more test SOL to this address before depositing.</>}>Get Devnet SOL from <a href="https://faucet.solana.com" target="_blank" rel="noopener">faucet.solana.com</a> (or with <code>solana airdrop</code>) and send it to this address first.</Show></p>
+      </Show>
     </Show>
     <Show when={(most(own()) ?? 0n) > 0n}><form class="form" onInput={move.clear} onSubmit={e => { e.preventDefault(); void move.start(); }}><Amount name="You move in" value={here()} set={setHere} most={most(own())} /><Go of={move} name="Move it in" busy="Waiting for Solana…" quiet /></form></Show>
   </>;
@@ -616,7 +622,11 @@ function Request(p: { chain: Chain; session: Session; gate: Gate }) {
 
 /** What has not arrived yet: SOL on its way to Solana, and links that nobody has opened. */
 function Waiting(p: { chain: Chain; session: Session }) {
+  const [all, setAll] = createSignal(false);
+  onCleanup(p.session.watchLinks(() => all() ? "all" : SHOWN_LINKS));
+  if (p.session.view()?.links.some(l => !l.taken)) void p.session.refresh(true);
   const exits = () => p.session.view()?.exits.filter(x => !x.claimed) ?? [], links = () => p.session.view()?.links.filter(l => !l.taken) ?? [], letters = () => p.session.view()?.letters ?? [];
+  const shown = () => all() ? links() : links().slice(0, SHOWN_LINKS);
   return <Show when={exits().length + links().length + letters().length}><Panel title="In progress"><ul class="rows">
     <Rows each={letters()} by={l => l.number}>{l => <Waits session={p.session} of={l} />}</Rows>
     <Rows each={exits()} by={x => x.id}>{x => {
@@ -626,12 +636,12 @@ function Waiting(p: { chain: Chain; session: Session }) {
           <small>Batch settled. Awaiting payout.</small></Show></div>
         <Show when={x.settled && p.session.overdue(x.id)}><Go of={claim} name="Pay it out" busy="Waiting for Solana…" quiet /></Show></li>;
     }}</Rows>
-    <Rows each={links()} by={x => x.id}>{x => {
+    <Rows each={shown()} by={x => x.id}>{x => {
       const back = doing(async () => { await p.session.act(l => l.take(x.seed)); }), tell = doing(async () => { await p.session.act(l => l.tell(x.id)); });
       return <li><strong>{sol(x.lamports)}</strong><div><Show when={x.name} fallback={<><span>Unclaimed link</span><small>Anyone with the link can claim it</small></>}>{n => <><span>{x.untold ? "Paid" : "Sent"} to @{n()}</span><small>{x.untold ? "They were not told, so they cannot take it yet" : "Not taken yet"}</small></>}</Show></div>
         <div class="actions"><Show when={!x.name}><CopyButton text={linkTo(p.chain, x.seed)} name="Copy the link" /></Show><Show when={x.untold}><Go of={tell} name="Tell them" busy="Telling them, a few seconds…" /></Show><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
     }}</Rows>
-  </ul></Panel></Show>;
+  </ul><Show when={links().length > SHOWN_LINKS && !all()}><p class="fine"><button type="button" class="text" onClick={() => { setAll(true); void p.session.refresh(true); }}>Show all {some(links().length, "open link", "open links")}</button></p></Show></Panel></Show>;
 }
 
 function Activity(p: { chain: Chain; session: Session }) {

@@ -28,7 +28,7 @@ export function venueProofMode(
   if (!venueProofs) return undefined;
   if (address) {
     const byAddr = venueProofs.find(v => v.address === address && (!venue || v.venue === venue));
-    if (byAddr?.proofMode !== undefined) return byAddr.proofMode;
+    return byAddr?.proofMode;
   }
   if (venue) {
     const byName = venueProofs.find(v => v.venue === venue);

@@ -6,7 +6,7 @@ import { authorityPanel } from "./extension-authority.ts";
 import type { Account } from "./core.ts";
 import { type Credential, DEMO_SCHEMA } from "./credentials.ts";
 import type { Permissions } from "./gate.ts";
-import type { Crossing, Entry, Overview } from "./ledger.ts";
+import { type Crossing, type Entry, type Overview, SHOWN_LINKS } from "./ledger.ts";
 import { partsOf } from "./parts.ts";
 import { button, draw, el, field, setup } from "./ui.ts";
 import type { Sealed } from "./vault.ts";
@@ -81,10 +81,10 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
   const solanaToo = n.solana !== null, has = partsOf(n), links = el("div", "exits");
   const facts = el("dl", "facts"), notes = el("ul", "notes"), exits = el("div", "exits"), list = el("ul", "activity"), problem = el("p", "danger");
   const claims = el("div", "exits");
-  let last: Overview | undefined;
+  let last: Overview | undefined, showAllLinks = false;
   const refresh = async () => {
     let o: Overview;
-    try { o = last = await send({ do: "overview" }) as Overview; problem.textContent = ""; } catch (e) {
+    try { o = last = await send({ do: "overview", checkLinks: showAllLinks ? "all" : SHOWN_LINKS }) as Overview; problem.textContent = ""; } catch (e) {
       problem.textContent = said(e);
       // The browser stopped the background, and the keys went with it.
       if (!(await send({ do: "state" }) as State).account) await overview();
@@ -103,11 +103,17 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
       ...pool ? row("Pool", sol(pool.lamports) + " and " + of(o.asset ?? "?", pool.tokens)) : []);
     disclosure.textContent = o.told ? shared : kept;
     const live = o.notes.filter(n => !n.spent);
-    notes.replaceChildren(...live.length ? live.map(n => el("li", "", el("strong", "", of(n.asset, n.amount)), el("code", "", " note " + n.leafIndex))) : [el("li", "quiet", "No private notes of yours.")]);
+    notes.replaceChildren(...live.length
+      ? live.map(n => el("li", "", el("strong", "", of(n.asset, n.amount)), el("code", "", " note " + n.leafIndex)))
+      : [el("li", "quiet", o.recordsWhole === false ? "Waiting for this node to finish loading payment history." : "No private notes of yours.")]);
     exits.replaceChildren(...o.exits.map(x => el("div", "exit", el("span", "", `${sol(x.lamports)}, batch ${x.seq}: ` + (x.claimed ? "claimed on Solana" : x.settled ? "settled on Solana" : "not settled yet")),
       ...x.settled && !x.claimed ? [button("Claim", "", async () => { try { await send({ do: "claim", id: x.id }); } catch (e) { problem.textContent = said(e); } await refresh(); })] : [])));
-    links.replaceChildren(...o.links.filter(l => !l.taken).map(l => el("div", "exit", el("span", "", `${sol(l.lamports)} in a link that is not claimed yet`), copies(site(n) + l.seed + (site(n) && "/" + n.vault.slice(0, 8))),
-      button("Take it back", "", async () => { try { await send({ do: "take", seed: l.seed }); } catch (e) { problem.textContent = said(e); } await refresh(); }))));
+    const openLinks = o.links.filter(l => !l.taken), shownLinks = showAllLinks ? openLinks : openLinks.slice(0, SHOWN_LINKS);
+    links.replaceChildren(
+      ...shownLinks.map(l => el("div", "exit", el("span", "", `${sol(l.lamports)} in a link that is not claimed yet`), copies(site(n) + l.seed + (site(n) && "/" + n.vault.slice(0, 8))),
+        button("Take it back", "", async () => { try { await send({ do: "take", seed: l.seed }); } catch (e) { problem.textContent = said(e); } await refresh(); }))),
+      ...!showAllLinks && openLinks.length > SHOWN_LINKS ? [el("div", "row", button(`Show all ${openLinks.length} open links`, "", async () => { showAllLinks = true; await refresh(); }))] : [],
+    );
     const ready = o.waiting.filter(w => w.cleared || w.waited || (!w.over && !w.opened && !w.unknown));
     const ids = ready.map(w => `${w.id}:${w.cleared}:${w.waited}:${w.over}:${w.windowNonPublic}:${w.windowPublicMaker}`).join(",");
     if (claims.dataset.ids !== ids) {

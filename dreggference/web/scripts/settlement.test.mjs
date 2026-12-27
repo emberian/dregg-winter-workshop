@@ -55,7 +55,7 @@ test("a market whose trades no proof covers is not offered where proofs settle",
 });
 
 test("venueTakesActs resolves direct mode and venueProofs fallback without enabling unproved writes", () => {
-  const addr = "11".repeat(32), other = "22".repeat(32);
+  const addr = "11".repeat(32), other = "22".repeat(32), missing = "33".repeat(32);
   const rows = [
     { venue: "darkLadder", address: addr, proofMode: "l1_proof" },
     { venue: "scoringDealer", address: other, proofMode: "circuit_checked" },
@@ -63,6 +63,10 @@ test("venueTakesActs resolves direct mode and venueProofs fallback without enabl
   assert.equal(venueProofMode("circuit_checked", rows, addr, "darkLadder"), "circuit_checked");
   assert.equal(venueProofMode(undefined, rows, addr, "darkLadder"), "l1_proof");
   assert.equal(venueProofMode(undefined, rows, other, "scoringDealer"), "circuit_checked");
+  assert.equal(venueProofMode(undefined, rows, undefined, "darkLadder"), "l1_proof");
+  // An unmatched address must never inherit another instance's l1_proof by venue name alone.
+  assert.equal(venueProofMode(undefined, rows, missing, "darkLadder"), undefined);
+  assert.equal(venueTakesActs(true, undefined, rows, missing, "darkLadder", true), false);
   assert.equal(venueTakesActs(true, "circuit_checked", rows, addr, "darkLadder", true), false);
   assert.equal(venueTakesActs(true, undefined, rows, addr, "darkLadder", true), true);
   assert.equal(venueTakesActs(true, "l1_proof", rows, addr, "darkLadder", false), false);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The wallet that is in this browser, whatever network the page reads: its address, its recovery code, and how to leave without losing what it holds.
 // One key opens the wallet on every network of this site, so nothing takes it out of the browser but the panel below.
-import { For, Show, createResource, createSignal } from "solid-js";
+import { For, Show, createResource, createSignal, onCleanup } from "solid-js";
 import type { Chain } from "../chain";
 import { unhex } from "../../wallet-ext/src/wire";
 import { pqtr16 } from "../lib/pqtr16";
@@ -34,6 +34,7 @@ export function Unsaved(p: { session: Session; holds: boolean }) {
 /** Take the key out of this browser. Unless a Solana wallet makes it again, its code is shown first, and whoever leaves says that they have it. */
 export function SignOut(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, [leaving, setLeaving] = createSignal(false), [saved, setSaved] = createSignal(false);
+  onCleanup(session.watchLinks(() => leaving() ? "all" : 0));
   const [passkey] = createResource(() => session.me()?.address, () => session.ofPasskey());
   const needs = () => leaving() && !session.hasExtension() && !session.ofSolana() && !passkey();
   const [code] = createResource(needs, () => session.backup()), [elsewhere] = createResource(leaving, () => session.openElsewhere());
@@ -41,7 +42,7 @@ export function SignOut(p: { chain: Chain; session: Session }) {
   const unopened = () => session.view()?.links.filter(l => !l.taken) ?? [], empties = doing(async () => { for (const l of unopened()) await session.act(x => x.take(l.seed)); await leave.start(); });
   const may = () => !elsewhere.loading && (!needs() || (saved() && code.state === "ready"));
   return <><h3>Sign out</h3>
-    <Show when={leaving()} fallback={<button type="button" onClick={() => setLeaving(true)}>Sign out of this browser</button>}>
+    <Show when={leaving()} fallback={<button type="button" onClick={() => { setLeaving(true); void session.refresh(true); }}>Sign out of this browser</button>}>
       <Show when={!session.hasExtension()} fallback={<p class="fine">This site forgets the extension's account until you connect it again. The keys stay in the extension.</p>}>
         <p class="fine">Signing out removes your wallet key, saved contacts, activity and payment links from this browser for <Networks chain={chain} />. The browser keeps your account address and a record of used one-time keys to prevent signing twice.</p>
         <Show when={needs()} fallback={<p class="fine">{passkey() ? "Your passkey opens it again." : "Continue with the same Solana wallet to come back."}</p>}>

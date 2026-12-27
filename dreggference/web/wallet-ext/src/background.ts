@@ -3,7 +3,7 @@
 // the wallet is locked.
 import { Core } from "./core.ts";
 import { Decisions, type FromWindow, METHODS, Rate, type Sender, type Windows, isOwnPage } from "./gate.ts";
-import { Ledger } from "./ledger.ts";
+import { Ledger, type LinkCheck } from "./ledger.ts";
 import { Desk } from "./module.ts";
 import { Names } from "./names.ts";
 import { offscreenProver } from "./offscreen-client.ts";
@@ -88,7 +88,7 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     }
     case "network": return w.setNetwork(m.network);
     case "connect": return w.connect(String(m.url));
-    case "overview": return l.overview();
+    case "overview": return l.overview(m.checkLinks === undefined ? undefined : { checkLinks: m.checkLinks as LinkCheck });
     case "quote": return l.quote(m.sell === true, amount("amount"), m.privateFlow !== false);
     case "faucet": return l.faucet();
     case "swap": return l.swap(m.sell === true, amount("amount"), amount("least"), undefined, m.useKeeper === true);

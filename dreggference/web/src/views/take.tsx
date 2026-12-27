@@ -94,7 +94,7 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
   const enabled = () => chain.link().is === "up" && !chain.status()?.vault?.frozen;
   const go = doing(async () => {
     const network = chain.network(), link = p.at, address = asked()!.address;
-    const n = toPayIn(lamports() ?? units(typed(), 9), await now(), await rentAt(chain.network()!));
+    const n = toPayIn(lamports() ?? units(typed(), 9), await now(), await rentAt(chain.network()!), onDevnet(chain));
     if (!enabled() || network !== chain.network() || link !== p.at) throw new Error("Review the payment again on this network.");
     const signature = await session.payIn(address, n);
     if (network === chain.network() && link === p.at) setPaid({ n, signature });

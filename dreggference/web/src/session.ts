@@ -7,7 +7,7 @@ import walletStyle from "../wallet-ext/style.css?raw";
 import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
 import { type CredentialProver, type Keeper, extension, prepareEmbedded } from "../wallet-ext/src/embedded";
-import { type Crossing, type Entry, Ledger, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
+import { type Crossing, type Entry, Ledger, type LinkCheck, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
 import { NamingClient } from "./lib/naming_client";
 import type { Person } from "./lib/naming_book";
 import { forgetContacts } from "./lib/naming_storage";
@@ -131,6 +131,19 @@ export function createSession(chain: Chain) {
   let keeper: Keeper | undefined, paying = false, looks: ReturnType<typeof setTimeout> | undefined;
   /** Since when each exit could be paid out. */
   const payable = new Map<string, number>();
+  const linkWatchers = new Set<() => LinkCheck>();
+  function wantedLinks(): LinkCheck {
+    let cap = 0;
+    const ids = new Set<string>();
+    for (const w of linkWatchers) {
+      const m = w();
+      if (m === "all") return "all";
+      if (typeof m === "number") cap = Math.max(cap, m);
+      else for (const id of m) ids.add(id);
+    }
+    if (ids.size && !cap) return [...ids];
+    return cap;
+  }
   let wallet: SolanaSquaredWallet | undefined, ledger: Ledger | undefined, touched = Date.now(), reading: Promise<void> | undefined, seen = "";
   /** The first batch in which this page saw the account. */
   const [since, setSince] = createSignal<number>();
@@ -278,7 +291,7 @@ export function createSession(chain: Chain) {
         // A locked wallet would ask for its passphrase; one that is asked for ever would never lock.
         if (showing() && !keeper && !(await w.features["standard:connect"].connect({ silent: true })).accounts.length) return;
         if (!active()) return;
-        const now = await l.overview();
+        const now = await l.overview({ checkLinks: wantedLinks() });
         if (!active()) return;
         // Keep the last good reading only within this session.
         const had = view(), kept = <K extends "account" | "solana">(k: K) => bad(now[k]) !== undefined && had && bad(had[k]) === undefined ? had[k] : now[k];
@@ -457,7 +470,13 @@ export function createSession(chain: Chain) {
     passkeys, waits,
     /** Whether a passkey makes the wallet's keys, so that there is no recovery code. */
     ofPasskey: async () => (await keeper?.ofPasskey())?.makes === true,
-    registering, openAccount, credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, actEntry, ledger: mine,
+    registering, openAccount, credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana,
+    refresh: (force?: boolean) => force === true ? again() : refresh(),
+    watchLinks(read: () => LinkCheck): () => void {
+      linkWatchers.add(read);
+      return () => { linkWatchers.delete(read); };
+    },
+    moved, act, actEntry, ledger: mine,
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
     overdue: (id: string) => { view(); return Date.now() - (payable.get(id) ?? Infinity) > 10_000; },
     /** Whether the account's address may be given out, and about how many seconds are left if not. */

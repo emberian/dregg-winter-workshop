@@ -50,12 +50,21 @@ export function solanaRent(chain: Chain) {
   return () => rent.error ? undefined : rent.latest;
 }
 export type Rent = Awaited<ReturnType<typeof rentAt>>;
+/** Minimum Solana balance that must stay behind for a deposit: fee, deposit record rent, and account minimum. */
+export const depositFloor = (r: Rent) => FEE + r.record + r.least;
 /** The most that an address with `has` can pay in, and still be there afterwards. */
-export const payable = (has: bigint, r: Rent) => { const n = has - FEE - r.record - r.least; return n > 0n ? n : 0n; };
+export const payable = (has: bigint, r: Rent) => { const n = has - depositFloor(r); return n > 0n ? n : 0n; };
 /** An amount to pay in that the address has. */
-export function toPayIn(n: bigint | undefined, has: bigint, r: Rent): bigint {
+export function toPayIn(n: bigint | undefined, has: bigint, r: Rent, devnet = false): bigint {
   if (!n) throw new Error("Enter an amount of SOL above zero.");
-  if (n > payable(has, r)) throw new Error(`The address has ${sol(has)} on Solana and can pay in up to ${sol(payable(has, r))}. The rest covers Solana's fee and deposit record.`);
+  const most = payable(has, r);
+  if (most === 0n) {
+    const how = devnet
+      ? "Get Devnet SOL at https://faucet.solana.com (or with `solana airdrop`) and send it to this address first."
+      : "Send more test SOL to this address on Solana first.";
+    throw new Error(`The address has ${sol(has)} on Solana, which is too little for a deposit — Solana needs more than ${sol(depositFloor(r))} to cover its fee, deposit record, and account minimum. ${how}`);
+  }
+  if (n > most) throw new Error(`The address has ${sol(has)} on Solana and can pay in up to ${sol(most)}. The rest covers Solana's fee and deposit record.`);
   return n;
 }
 

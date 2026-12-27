@@ -28,13 +28,18 @@ const NEED_TWO_NOTES = "need at least 2 unspent notes of this asset to merge";
 const GOOD_FOR = 20n;
 /** What the wallet answers when its account goes over to its next one-time key. */
 type Change = { account: string; next: string; auth: string };
-/** How the ledger says that another key has the place of that one (`solana_squared_node::holder::TAKEN`), and how many choices are sent for one batch. Another choice helps where two devices drew the
- *  same next key. Where the account itself went on in the open batch none does (`Batch::may_change`), and each that is sent is one of the few actions that the front lets an address do: then the next batch is waited for. */
+/** How the ledger says that another key has the place of that one (`solana_squared_node::holder::TAKEN`), or that another device already moved the account past this nonce.
+ *  Where another device used the account in the open batch (`Batch::may_change`) or a just-closed batch the light client has not shown yet, wait for the next batch or moved account after the first refusal and sign anew. */
 const TAKEN = /another has the place of this key/;
-const DRAWS = 3;
-const ELSEWHERE = "This wallet is being used on another device too, and that one went first.";
+const STALE_NONCE = /a nonce that the account has gone past/;
+const ELSEWHERE = "This wallet is paying from another device. Try again in a moment.";
+/** How many open payment links `overview()` checks by default (the rest stay listed and are checked when shown). */
+export const SHOWN_LINKS = 5;
+export type LinkCheck = number | readonly string[] | "all";
 /** What becomes of a link that two open at once: one has what was in it. */
 const LOST = "Somebody else was faster and has taken what was in this link.";
+/** Shown when a note lookup misses while a freshly restarted node has not loaded every payment record yet (`recordsWhole === false`). */
+const PARTIAL_NOTES = "This node does not have every payment record yet. Wait a moment and try again.";
 /** How often a payment is signed again because the account went on by something else. */
 const AGAIN = 6;
 /** `action`, and before it in the same batch the change of key that it was signed with. */
@@ -103,6 +108,8 @@ export type Overview = {
   network: { name: string; node: string };
   batch: Or<{ seq: string; postState: string; signers: number; soundnessBits: number; bytes: number } | null>;
   notes: Holding[]; asset: string | null; pool: NodeState["pool"];
+  /** Whether the node's shielded archive has every payment record (`of.recordsWhole`). */
+  recordsWhole?: boolean;
   /** Whether a private order has to name its terms, which every producer then reads. */
   told: boolean;
   /** The wallet's account in the ledger: `null` when the node says there is none. */
@@ -318,7 +325,7 @@ function venueMode(
   if (!venueProofs) return undefined;
   if (address) {
     const byAddr = venueProofs.find(v => v.address === address && (!venue || v.venue === venue));
-    if (byAddr?.proofMode !== undefined) return byAddr.proofMode;
+    return byAddr?.proofMode;
   }
   if (venue) {
     const byName = venueProofs.find(v => v.venue === venue);
@@ -442,7 +449,7 @@ export class Ledger {
     return { settled: this.wallet.core.call<{ settled: string }>("vault", a.data).settled, data: a.data };
   }
 
-  async overview(): Promise<Overview> {
+  async overview(options?: { checkLinks?: LinkCheck }): Promise<Overview> {
     const { n, node, solana, address } = await this.#pinned();
     const [s, account, l1] = await Promise.all([node.state(), failing(this.#own()),
       // What the ledger has does not wait for Solana. A public RPC can take a quarter of a minute to let a call through.
@@ -451,7 +458,11 @@ export class Ledger {
     let batch: Overview["batch"];
     try { const c = this.#checked(n, s); batch = c && { seq: c.seq, postState: c.postState, signers: c.signers, soundnessBits: c.soundnessBits, bytes: s.light.length / 2 }; } catch (e) { batch = { error: said(e) }; }
     const good = !batch || !("error" in batch);
-    const notes = good && s.of ? await this.wallet.holdings(s.of) : [];
+    const recordsWhole = typeof s.of?.recordsWhole === "boolean" ? s.of.recordsWhole : undefined;
+    const notes = good && s.of ? await this.wallet.holdings(s.of).catch(e => {
+      if (s.of?.recordsWhole === false && /Incomplete payment history/i.test(said(e))) return [];
+      throw e;
+    }) : [];
     const activity = good ? await this.#orders() : await this.activity(), waiting = good ? this.#waiting(s, activity) : [];
     if (good) {
       for (const a of activity) if (a.leaving && a.status !== "working") await this.#looks(node, s, a);
@@ -487,14 +498,24 @@ export class Ledger {
       if (claimed && !a.exit!.claimed) { a.exit = { ...a.exit!, claimed }; await this.#note(a.id, { exit: a.exit }); }
       return { id: a.id, seq: a.seq!, to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed, ofNote: a.exit!.ofNote === true };
     }));
+    const mode = options?.checkLinks ?? SHOWN_LINKS;
+    const wanted = Array.isArray(mode) ? new Set(mode) : undefined;
+    let checkedOpen = 0;
     const links = (await Promise.all(activity.filter(a => a.link && a.status !== "working").map(async (a): Promise<Payment[]> => {
-      const { seed, lamports, taken } = a.link!, now = await stillIn(a.link!, s => this.payment(s));
+      const { seed, lamports, taken } = a.link!;
+      if (taken) return [{ id: a.id, seed, lamports, taken: true, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
+      const check = mode === "all" || (wanted ? wanted.has(a.id) : checkedOpen++ < (typeof mode === "number" ? mode : SHOWN_LINKS));
+      if (!check) {
+        if (a.status === "failed" && a.seq === undefined) return [];
+        return [{ id: a.id, seed, lamports, taken: false, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
+      }
+      const now = await stillIn(a.link!, s => this.payment(s));
       if (now === null) return [];
-      if (now === 0n && !taken) await this.#note(a.id, { link: { seed, lamports, taken: true } });
+      if (now === 0n) await this.#note(a.id, { link: { seed, lamports, taken: true } });
       return [{ id: a.id, seed, lamports, taken: now === 0n, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
     }))).flat();
     const { names, letters } = await failing(this.#letters(node)).then(l => "error" in l ? { names: [], letters: [] } : l);
-    return { names, letters, network: { name: n.name, node: node.url }, batch, notes, asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
+    return { names, letters, network: { name: n.name, node: node.url }, batch, notes, ...(recordsWhole === undefined ? {} : { recordsWhole }), asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
   }
 
   /** Include cleared escrows even after their inputs are spent or their order has expired. */
@@ -606,7 +627,21 @@ export class Ledger {
 
   /** What `look` finds once it is there. An answer that a node gave a moment ago is good for others for a second. */
   async #appears<T>(look: () => Promise<T | null | undefined>): Promise<T | null | undefined> {
-    for (const end = Date.now() + 6_000; ; await wait(500)) { const x = await look(); if ((x !== null && x !== undefined) || Date.now() > end) return x; }
+    for (const end = Date.now() + 6_000; ; await wait(500)) {
+      const x = await failing(look());
+      if (x !== null && x !== undefined && !(typeof x === "object" && "error" in x)) return x;
+      if (Date.now() > end) { if (x && typeof x === "object" && "error" in x) throw new Error(x.error); return x; }
+    }
+  }
+
+  /** A note missing while a node has not synced every record (`recordsWhole === false`) means wait, not that the note is absent. */
+  async #withNotes<T>(of: Record<string, unknown> | null | undefined, run: () => Promise<T>): Promise<T> {
+    try { return await run(); } catch (e) {
+      if (of?.recordsWhole === false && /no unspent note|across \d+ unspent notes|not in the tree|Incomplete payment history|need at least 2 unspent notes/i.test(said(e))) {
+        throw new Error(PARTIAL_NOTES);
+      }
+      throw e;
+    }
   }
 
   async #shielded(node: Node, n: Network): Promise<NodeState & { of: NonNullable<NodeState["of"]> }> {
@@ -641,8 +676,8 @@ export class Ledger {
       const before = BigInt((await this.#mine()).lamports), got = await node.lamports(here, me), given = BigInt(got.lamports);
       const paid = { signature: got.signature, moved: got.lamports, detail: BigInt(got.above) ? `And ${got.above} lamports on Devnet, for this wallet's fees there.` : "" };
       for (let pause = 200, end = Date.now() + PATIENCE; Date.now() < end; await wait(pause), pause = Math.min(1_000, pause * 2)) {
-        const now = await this.#account(here);
-        if (now && BigInt(now.lamports) >= before + given) return { seq: now.seq, ...paid };
+        const now = await failing(this.#account(here));
+        if (now && !("error" in now) && BigInt(now.lamports) >= before + given) return { seq: now.seq, ...paid };
       }
       return { ...paid, detail: "Solana has it, and no batch has taken it in yet." };
     });
@@ -693,8 +728,9 @@ export class Ledger {
       const delegated = useKeeper && !needsKeeper;
       const draft = { ...(delegated ? { delegated } : {}), ...(useKeeper ? { useKeeper } : {}), ...(tradeNow ? { tradeNow } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
       if (!needsKeeper) await this.#note(id, { draft });
-      const p = await this.wallet.approve({ submitFlowOrder: { ...(!needsKeeper ? { receiptId: id } : {}), of, sell, amount, least, until, to, avoid, useKeeper: useKeeper && needsKeeper,
-        ...(delegated ? { collectForMe: true } : {}), ...(tradeNow ? { tradeNow: true } : {}), gate: await this.#gate(node) } });
+      const gate = await this.#gate(node);
+      const p = await this.#withNotes(of, () => this.wallet.approve({ submitFlowOrder: { ...(!needsKeeper ? { receiptId: id } : {}), of, sell, amount, least, until, to, avoid, useKeeper: useKeeper && needsKeeper,
+        ...(delegated ? { collectForMe: true } : {}), ...(tradeNow ? { tradeNow: true } : {}), gate } }));
       const offer = { ...draft, intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
         ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), until: String(p.until),
         ...(!tradeNow ? { waitUntilMs: Date.now() + FLOW_WAIT_ASK_MS } : {}) };
@@ -719,10 +755,16 @@ export class Ledger {
       if (result.waits) return { offer, detail: useKeeper ? "The keeper will settle when the order clears." : "Waiting for clearing. Reopen this wallet here to collect both notes." };
       if (!result.money || !result.goods || result.price === undefined) throw new Error("The keeper returned an incomplete settlement receipt.");
       const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq;
-      const held = to === undefined ? await this.wallet.holdings(s.of) : [];
-      if (!held.length) return { seq, detail: `The keeper reports two payout notes at price ${result.price}.` };
+      const held = to === undefined ? await this.wallet.holdings(s.of).catch(e => {
+        if (s.of.recordsWhole === false && /Incomplete payment history/i.test(said(e))) return [];
+        throw e;
+      }) : [];
+      if (!held.length) return { seq, detail: s.of.recordsWhole === false ? `The keeper reports two payout notes at price ${result.price}. This node is still loading payment history — wait a moment for them to appear.` : `The keeper reports two payout notes at price ${result.price}.` };
       const money = held.find(h => h.commitment === result.money), goods = held.find(h => h.commitment === result.goods);
-      if (!money && !goods) throw new Error("The keeper reported settlement but this wallet could not open either payout.");
+      if (!money && !goods) {
+        if (s.of.recordsWhole === false) return { seq, detail: `The keeper reports two payout notes at price ${result.price}. This node is still loading payment history — wait a moment for them to appear.` };
+        throw new Error("The keeper reported settlement but this wallet could not open either payout.");
+      }
       if ((money && money.asset !== "0") || (goods && goods.asset !== String(of.asset))) throw new Error("The payout has an unexpected asset.");
       const [received, returned] = (sell ? [money, goods] : [goods, money]).map(h => BigInt(h?.amount ?? "0")) as [bigint, bigint];
       // The locally approved fee is fixed even on a partial fill. The limit
@@ -822,7 +864,8 @@ export class Ledger {
     return this.#do("Offer taken back", async () => {
       const { node, n } = await this.#pinned(), { of } = await this.#shielded(node, n), offer = (await this.activity()).find(a => a.id === id)?.offer;
       if (!offer) throw new Error("There is no such offer.");
-      const p = await this.wallet.approve({ shieldedRenew: { of, nullifier: offer.nullifier, gate: shown ? await this.#gate(node) : undefined } });
+      const gate = shown ? await this.#gate(node) : undefined;
+      const p = await this.#withNotes(of, () => this.wallet.approve({ shieldedRenew: { of, nullifier: offer.nullifier, gate } }));
       await node.desk("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
       const s = await this.#shielded(node, n);
       return { seq: this.#checked(n, s)!.seq, detail: `Your note of ${offer.amount} ${offer.sell ? "units of asset " + of.asset : "lamports"} or more is a new note, and no batch can fill the offer.` };
@@ -878,15 +921,15 @@ export class Ledger {
       const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
       const gate = await this.#gate(node);
       let s = await this.#shielded(node, n), merges = 0;
-      const start = (await this.wallet.holdings(s.of)).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n).length;
+      const start = (await this.#withNotes(s.of, () => this.wallet.holdings(s.of))).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n).length;
       const planned = Math.max(0, start - targetNotes);
       for (; merges < 16; merges++) {
-        const held = (await this.wallet.holdings(s.of)).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n);
+        const held = (await this.#withNotes(s.of, () => this.wallet.holdings(s.of))).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n);
         if (held.length <= targetNotes || held.length < 2) break;
         if (planned > 0) await this.#note(id, { detail: `Merging ${merges + 1} of ${planned}…` });
         let p: Record<string, unknown>;
         try {
-          p = await this.wallet.approve({ shieldedRenew: { of: s.of, asset, avoid, gate } });
+          p = await this.#withNotes(s.of, () => this.wallet.approve({ shieldedRenew: { of: s.of, asset, avoid, gate } }));
         } catch (e) {
           if (merges > 0 && said(e).includes(NEED_TWO_NOTES)) break;
           throw e;
@@ -894,7 +937,7 @@ export class Ledger {
         await node.desk("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
         s = await this.#shielded(node, n);
       }
-      if (merges === 0) throw new Error("Nothing to merge: fewer than two eligible notes of this asset.");
+      if (merges === 0) throw new Error(s.of.recordsWhole === false ? PARTIAL_NOTES : "Nothing to merge: fewer than two eligible notes of this asset.");
       return { seq: this.#checked(n, s)!.seq, detail: `Merged notes in ${merges} ${merges === 1 ? "step" : "steps"}.` };
     });
   }
@@ -907,7 +950,7 @@ export class Ledger {
     let s = s0;
     let gate: Policy | undefined | null = null;
     for (let step = 0; step < 16; step++) {
-      const amounts = (await this.wallet.holdings(s.of))
+      const amounts = (await this.#withNotes(s.of, () => this.wallet.holdings(s.of)))
         .filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n)
         .map(h => BigInt(h.amount))
         .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
@@ -940,7 +983,8 @@ export class Ledger {
       const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
       const s = await this.#ensureCoverable(id, node, n, await this.#shielded(node, n), "0", lamports + FEE, avoid);
       const { of, batches } = s;
-      const p = await this.wallet.approve({ shieldedExit: { of, to: at, lamports, fee: FEE, gate: shown ? await this.#gate(node) : undefined } });
+      const gate = shown ? await this.#gate(node) : undefined;
+      const p = await this.#withNotes(of, () => this.wallet.approve({ shieldedExit: { of, to: at, lamports, fee: FEE, gate } }));
       return this.#leaves(id, node, n, at, lamports, async () => {
         await node.desk("/exit", { to: at, lamports, fee: FEE, spend: p.spend, change: p.change, admission: p.admission });
         return BigInt(batches);
@@ -953,7 +997,7 @@ export class Ledger {
   payAbroad(o: { chainId: bigint; delivery: string; recipient: string; asset: string; amount: bigint; expiry: bigint; lamports: bigint }): Promise<Entry> {
     return this.#do("Locked for a payment on another chain", async id => {
       const { node, n } = await this.#pinned(), { of } = await this.#shielded(node, n), random = hex(crypto.getRandomValues(new Uint8Array(32)));
-      const p = await this.wallet.approve({ reverseOrder: { of, ...o, fee: FEE, lockFee: FEE, random } }) as { spend: string; change: unknown; locked: Omit<Outbound, "asked"> };
+      const p = await this.#withNotes(of, () => this.wallet.approve({ reverseOrder: { of, ...o, fee: FEE, lockFee: FEE, random } })) as { spend: string; change: unknown; locked: Omit<Outbound, "asked"> };
       const asked = { chainId: String(o.chainId), delivery: o.delivery, recipient: o.recipient, asset: o.asset, amount: String(o.amount), expiry: String(o.expiry), lamports: String(o.lamports) };
       await this.#note(id, { outbound: { asked, ...p.locked } });
       const { seq } = await node.submit({ kind: "reverse_order_fund", terms_hex: p.locked.terms, salt: words(p.locked.salt), pays: { spend_wire_hex: p.spend, change: recorded(p.change) }, fee: new U64(FEE) });
@@ -1026,12 +1070,97 @@ export class Ledger {
     return a as Shown & { nonce: string; commitment: string };
   }
 
-  /** Make the account under the one-time key `under`: its batch, when the node has it. */
+  /** Make the account under the one-time key `under`: its batch, when the node has it.
+   *  `create_account` is idempotent for the same address: if the node is stopping or restarting (`Unanswered`), retry until a receipt arrives;
+   *  once a receipt arrives, never send again (only keep waiting); if a retry hits `Place` (already there or in the open batch), wait for the account and accept it only when it is `mine`. */
   async #make(node: Node, n: Network, under: string): Promise<number> {
+    const address = this.wallet.core.call<string>({ accountAt: { key: under } });
     const make = { kind: "create_account", vk: words(under), commitment: words(PLAIN), number: new U64(0n), signer_pubkey_hex: null };
-    for (let tries = 1; ; tries++) {
-      const { slot } = await node.next();
-      try { const { seq } = await node.submit(make); await this.wallet.madeOneTime(); await this.#until(node, n, BigInt(seq)); return seq; } catch (e) { if (!full(e) || tries === 5) throw e; await this.#after(node, slot); }
+    const end = Date.now() + 90_000;
+    const waitOpened = async (untilMs: number): Promise<number | undefined> => {
+      for (let pause = 500; ; ) {
+        const there = await failing(this.#account(address, true));
+        if (there && !("error" in there)) {
+          if (!there.plain && there.mine) {
+            await this.wallet.madeOneTime();
+            return Number(there.seq);
+          }
+          if (!there.plain && !there.mine) throw new Error("The account has another key now than the wallet made it with.");
+        }
+        if (Date.now() >= untilMs) return undefined;
+        await wait(pause);
+        pause = Math.min(2_000, pause * 2);
+      }
+    };
+    for (let fullTries = 0, pause = 1_000, sent = false, receiptSeq: number | undefined; ; ) {
+      let slot: string | undefined;
+      try {
+        if (receiptSeq !== undefined) {
+          const got = await failing(this.#until(node, n, BigInt(receiptSeq)));
+          if (!("error" in got)) {
+            const there = await failing(this.#account(address, true));
+            if (there && !("error" in there) && !there.plain && there.mine) return Number(there.seq);
+            return receiptSeq;
+          }
+          const found = await waitOpened(Math.min(end, Date.now() + pause));
+          if (found !== undefined) return found;
+          if (Date.now() >= end) throw new Unconfirmed(got.error);
+          pause = Math.min(4_000, pause * 2);
+          continue;
+        }
+        if (sent) {
+          const there = await failing(this.#account(address, true));
+          if (there && !("error" in there)) {
+            if (!there.plain && there.mine) {
+              await this.wallet.madeOneTime();
+              return Number(there.seq);
+            }
+            if (!there.plain && !there.mine) throw new Error("The account has another key now than the wallet made it with.");
+          }
+        }
+        slot = (await node.next()).slot;
+        sent = true;
+        const { seq } = await node.submit(make);
+        receiptSeq = seq;
+        await this.wallet.madeOneTime();
+        await this.#until(node, n, BigInt(seq));
+        return seq;
+      } catch (e) {
+        if (sent && /\bPlace\b|already/i.test(said(e))) {
+          const found = await waitOpened(end);
+          if (found !== undefined) return found;
+          throw e;
+        }
+        if (receiptSeq !== undefined) {
+          if (Date.now() < end) {
+            await wait(pause);
+            pause = Math.min(4_000, pause * 2);
+            continue;
+          }
+          throw e;
+        }
+        if (sent && e instanceof Unanswered) {
+          const there = await failing(this.#account(address, true));
+          if (there && !("error" in there)) {
+            if (!there.plain && there.mine) {
+              await this.wallet.madeOneTime();
+              return Number(there.seq);
+            }
+            if (!there.plain && !there.mine) throw new Error("The account has another key now than the wallet made it with.");
+          }
+        }
+        if (full(e)) {
+          if (++fullTries === 5) throw e;
+          if (slot !== undefined) await this.#after(node, slot);
+          continue;
+        }
+        if (e instanceof Unanswered && Date.now() < end) {
+          await wait(pause);
+          pause = Math.min(4_000, pause * 2);
+          continue;
+        }
+        throw e;
+      }
     }
   }
 
@@ -1111,8 +1240,10 @@ export class Ledger {
     /** The wallet's account, when it is not as it was signed for. The node shows it as it was up to a second ago. */
     const moved = async () => {
       await wait(1_200);
-      const a = await this.#account(link ? signed.to! : signed.from);
-      return a?.mine && a.nonce !== null && a.commitment !== null && (a.nonce !== now.nonce || a.commitment !== now.commitment || a.under !== now.under) ? a as Shown & { nonce: string; commitment: string } : undefined;
+      const res = await failing(this.#account(link ? signed.to! : signed.from));
+      const a = res && !("error" in res) ? res : null;
+      if (a && !a.mine) throw new Error("The account has another key now than the wallet made it with.");
+      return a && a.nonce !== null && a.commitment !== null && (a.nonce !== now.nonce || a.commitment !== now.commitment || a.under !== now.under) ? a as Shown & { nonce: string; commitment: string } : undefined;
     };
     /** The link's account went on. That may be by a copy of ours that was taken a moment ago: the batches are looked through once more before somebody else is said to have it. */
     const lost = async () => { const at = await look(); if (at !== undefined) return at; throw new Error(LOST); };
@@ -1131,16 +1262,18 @@ export class Ledger {
       } catch (e) {
         const text = said(e), resign = async () => { signed = await sign(); txs.add(signed.tx); tries = 0; };
         if (e instanceof Unanswered) asked = true;
-        if (TAKEN.test(text)) {
-          if (++choice < DRAWS) { await resign(); continue; }
-          const { a, went } = ++passed > AGAIN ? { a: undefined, went: false } : await this.#goesOn(node, slot, moved);
+        if (TAKEN.test(text) || STALE_NONCE.test(text)) {
+          if (link && await taken()) return await lost();
+          const waitSlot = STALE_NONCE.test(text) && !link ? undefined : slot;
+          const { a, went } = ++passed > AGAIN ? { a: undefined, went: false } : await this.#goesOn(node, waitSlot, moved);
           // By this transaction, or by another device's. The batches up to that state are looked through before it is signed again.
           if (a) await this.#until(node, n, BigInt(a.seq));
           const at = await look();
           if (at !== undefined) return at;
           if (link && await taken()) return await lost();
-          if (!went) throw asked ? new Unconfirmed(ELSEWHERE) : new Error(ELSEWHERE + " Nothing was done here. Try again in a moment.");
-          now = a ?? now; choice = 0;
+          if (!went) throw asked ? new Unconfirmed(ELSEWHERE) : new Error(ELSEWHERE);
+          now = a ?? now;
+          choice = a ? 0 : (choice + 1) % 16;
           await resign();
           continue;
         }
@@ -1169,7 +1302,7 @@ export class Ledger {
             await this.#until(node, n, BigInt(a.seq));
             const at = await look();
             if (at !== undefined) return at;
-            if (++again > AGAIN) throw asked ? new Unconfirmed(text) : e;
+            if (++again > AGAIN) throw asked ? new Unconfirmed(ELSEWHERE) : new Error(ELSEWHERE);
             now = a;
             await resign();
             continue;
@@ -1198,7 +1331,7 @@ export class Ledger {
   /** Lamports of the wallet's account into a contract, for its owner to pay out or for whoever makes its circuit cheaper. */
   fund(contract: string, principal: bigint, bounty: bigint): Promise<Entry> {
     return this.#do("Paid into a contract", async () => {
-      const { contract: c, n, venueProofs } = await this.#contract(contract);
+      const { contract: c, venueProofs } = await this.#contract(contract);
       this.#requireProofVenue("bounty", venueMode(c.proofMode, venueProofs, contract));
       const a = await this.#mine();
       const seq = await this.#update(a, principal + bounty, FEE, { fund: { contract } }, undefined,
@@ -1210,7 +1343,7 @@ export class Ledger {
   /** Offer a contract another circuit, with the certificate that it is an improvement, for the prize of the rows it saves. */
   improve(contract: string, next: { circuit: string; cost: bigint; certificate: string }): Promise<Entry> {
     return this.#do("Offered a contract a circuit", async () => {
-      const { contract: c, n, venueProofs } = await this.#contract(contract);
+      const { contract: c, venueProofs } = await this.#contract(contract);
       this.#requireProofVenue("bounty", venueMode(c.proofMode, venueProofs, contract));
       const a = await this.#mine();
       const saved = BigInt(c.cost) > next.cost ? BigInt(c.cost) - next.cost : 0n, whole = saved * BigInt(c.reward), prize = whole < BigInt(c.bounty) ? whole : BigInt(c.bounty);
@@ -1467,13 +1600,19 @@ export class Ledger {
           const { seq } = await node.submit({ kind: "change_key", account: words(signed.change.account), next: words(signed.change.next), auth_hex: signed.change.auth, then: null });
           await this.#until(node, n, BigInt(seq));
         } catch (e) {
-          if (TAKEN.test(said(e))) {
-            if (++choice < DRAWS) continue;
+          if (TAKEN.test(said(e)) || STALE_NONCE.test(said(e))) {
             if (++retries < 4) {
-              await this.#goesOn(node, changeSlot, async () => { await wait(1_200); const b = await this.#mine(); return b.nonce !== a.nonce || b.under !== a.under ? b : undefined; });
-              choice = 0; continue;
+              const waitSlot = STALE_NONCE.test(said(e)) ? undefined : changeSlot;
+              const { a: movedAcc, went } = await this.#goesOn(node, waitSlot, async () => {
+                await wait(1_200);
+                const b = await failing(this.#mine());
+                return !("error" in b) && (b.nonce !== a.nonce || b.under !== a.under) ? b : undefined;
+              });
+              if (!went) throw new Error(ELSEWHERE);
+              choice = movedAcc ? 0 : (choice + 1) % 16;
+              continue;
             }
-            throw e instanceof Unanswered ? e : new Error(ELSEWHERE + " Nothing was done here. Try again in a moment.");
+            throw e instanceof Unanswered ? e : new Error(ELSEWHERE);
           }
           if (full(e) && ++retries < 4) { await this.#after(node, changeSlot); continue; }
           throw e;
@@ -1687,7 +1826,9 @@ export class Ledger {
       const got = await this.#venue<{ deposit: string; batch: string; closes: string }>(node, async () => {
         const [nonces, { slot }] = await Promise.all([Promise.all(from.map(a => this.#nonce(a))), node.next()]), batch = (BigInt(slot) - BigInt(of.hall.start)) / BigInt(of.hall.open);
         const basket = { ...of, batch, limit, lots, sell, first, last, salt, fee, nonces, slot };
-        const s = note ? await this.wallet.approve({ shieldedBasket: { of: (await this.#shielded(node, n)).of, basket } }) : await this.wallet.approve({ basket });
+        const s = note
+          ? await (async () => { const sh = (await this.#shielded(node, n)).of; return this.#withNotes(sh, () => this.wallet.approve({ shieldedBasket: { of: sh, basket } })); })()
+          : await this.wallet.approve({ basket });
         return { note: note ? { spend_wire_hex: s.spend, change: recorded(s.change) } : null, act: "basket", signer_pubkey_hex: me, batch: new U64(batch), limit: new U64(limit), lots: new U64(lots), sell, basket: [first, last], salt_hex: salt, fee: new U64(fee), signatures: note ? [] : s.signatures };
       });
       const { seq } = await this.#at(node, n, before.slot);
@@ -1819,7 +1960,11 @@ export class Ledger {
       const { node, n, me } = await this.#pinned(), before = await node.state();
       const told = await this.#venue<{ lamports?: string } | null>(node, async () => {
         const of = await this.#claims(node, address, checkVenueProof), [nonce, { slot }] = await Promise.all([this.#nonce("0"), node.next()]);
-        const s = await this.wallet.approve(await ask(of, { nonce, slot })) as unknown as ClaimProofs;
+        const req = await ask(of, { nonce, slot });
+        const fromNote = (req.claimsSplit as { from?: { note?: { recordsWhole?: boolean } } } | undefined)?.from?.note
+          ?? (req.claimsOrder as { from?: { note?: { recordsWhole?: boolean } } } | undefined)?.from?.note;
+        const partial = of.recordsWhole === false || fromNote?.recordsWhole === false ? { recordsWhole: false } : undefined;
+        const s = await this.#withNotes(partial, () => this.wallet.approve(req)) as unknown as ClaimProofs;
         return { act: "claims", of: { market: words(address), ...make(s, me) } };
       }, signs ? () => this.#nonce("0") : undefined);
       const { seq } = await this.#at(node, n, before.slot);
