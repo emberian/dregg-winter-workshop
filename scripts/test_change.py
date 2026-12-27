@@ -338,6 +338,42 @@ class Candidate(unittest.TestCase):
         peer, _ = self.make(files | {'p/D.lean': 'def x := 2'})
         self.assertEqual(c.retry_jobs(jobs, jobs, old, peer), jobs)
 
+    def test_emission_retry_only_carries_identical_commands_after_green(self):
+        files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': '', GATES: '# gates\n'}
+        first, _ = self.make(files)
+        peer, _ = self.make(files | {'unrelated.rs': 'fn f() {}'})
+        emit = Job('lb', ('scripts/emit-all', 'solift/escape-item'))
+        cargo = Job('lb', ('cargo', 'test', '--locked', '-p', 'pkg', '--lib', '--', 't', '--exact'))
+        jobs = [emit, cargo]
+        key = 'd' * 64
+        def retry(new, records, edited=()):
+            return retry_jobs(jobs, jobs, first, new, edited, records)[1]
+
+        # Unknown, changed source or a new sensitive gate must run unconditionally.
+        self.assertFalse(retry(peer, {}).prior_inputs)
+        code, _ = self.make(files | {'a/src/lib.rs': 'fn f() {}'})
+        gate, _ = self.make(files | {GATES: '# gate moved\n'})
+        self.assertFalse(retry(code, {cargo: key}).prior_inputs)
+        scanner, _ = self.make(files | {'scripts/check-artifacts': '# changed'})
+        self.assertFalse(retry(scanner, {cargo: key}).prior_inputs)
+        self.assertFalse(retry(gate, {cargo: key}, {'solana-lift/lean/Shown.lean'}).prior_inputs)
+        self.assertFalse(retry(peer, {Job('lb', cargo.args + ('--ignored',)): key}).prior_inputs)
+
+        evidence = f'change: candidate ready\nchange: run {emit}\nok\nchange: run {cargo}\nchange: cargo inputs run {key}\n'
+        evidence += 'test t ... ok\nlb: END 0\n'
+        (self.scratch / 'lb.log').write_text(evidence)
+        receipts = c.cargo_receipts(jobs, self.scratch)
+        self.assertEqual(c.cargo_receipts([Job("lb", ("lake", "build", "X")), *jobs], self.scratch), receipts)
+        (self.scratch / 'lb.log').write_text(evidence + "change: run extra\n")
+        self.assertEqual(c.cargo_receipts(jobs, self.scratch), {})
+        retained = retry(peer, receipts)
+        self.assertEqual(retained.prior_inputs, key)
+        section = f'{cargo}\nchange: cargo inputs reuse {key}\n'
+        self.assertTrue(c.retained(retained, section))
+        self.assertFalse(c.retained(cargo, section))
+        self.assertFalse(c.retained(retained, section + "change: cargo inputs run -\n"))
+        self.assertFalse(c.retained(retained, section.replace(key, '0' * 64)))
+
     def test_rust_retry_follows_workspace_path_dependencies(self):
         files = {'Cargo.toml': '[workspace.dependencies]\ndep={path="dep"}',
                  'a/Cargo.toml': '[package]\nname="pkg"\n[dependencies]\ndep.workspace=true',

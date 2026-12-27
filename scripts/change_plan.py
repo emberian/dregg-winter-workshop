@@ -66,6 +66,9 @@ class Job:
     omitted: tuple = ()
     sources: frozenset = field(default_factory=frozenset, compare=False, repr=False)
 
+    # Set on an emitting retry only. Its presence does not change the command.
+    prior_inputs: str = field(default="", compare=False, repr=False)
+
     def __str__(self):
         return f'{self.engine} {self.cwd} ' + shlex.join(self.env + self.args)
 
@@ -643,19 +646,21 @@ TIP = re.compile(r'panzk/crates/solana-squared-(?:runtime|node)/src/(?:.*/)?(?:c
                  r'panzk/crates/panzk-ledger/src/solana_squared/step|panzk/lean/PanZk/Zkvm/SolanaSquared')
 
 
-def retry_jobs(previous, selected, old, tree, edited=()):
+def retry_jobs(previous, selected, old, tree, edited=(), receipts=None):
     """Compare consecutive candidate trees, not the moving shared checkout.
 
     No compiler or test reads the list of gates, and a row that selects other
     tests makes another job. For the paths of TIP a new row counts all the same.
     """
-    shared = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', 'scripts/registries.py'}
+    shared = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', 'scripts/registries.py', 'scripts/check-artifacts'}
     sensitive = any(TIP.match(f) for f in edited)
     delta = {f for f in old.files.keys() | tree.files.keys() if old.files.get(f) != tree.files.get(f)}
     lake_config = any(Path(f).name in ('lakefile.toml', 'lakefile.lean', 'lean-toolchain', 'lake-manifest.json')
                       for f in delta)
     roots = {}
     emitting = any(j.args[0] == 'scripts/emit-all' for j in selected)
+
+    conditional = {}
 
     def needed(job):
         if job.args[0] == 'git':  # diff --check, restricted to our own delta
@@ -671,13 +676,21 @@ def retry_jobs(previous, selected, old, tree, edited=()):
             crate = cargo_package(job)
             if crate not in roots:
                 roots[crate] = cargo_roots(tree, crate)
-            return emitting or not roots[crate] or any(
-                f in shared or registries.matches(f, ARTS) or (sensitive and registries.matches(f, GATES)) or
-                f.startswith(roots[crate] + ('.cargo/', 'scripts/emit')) for f in delta)
+            if not roots[crate] or any(
+                    f in shared or registries.matches(f, ARTS) or (sensitive and registries.matches(f, GATES)) or
+                    f.startswith(roots[crate] + ('.cargo/', 'scripts/emit')) for f in delta):
+                return True
+            # Emitting plans always put Rust on the pool, after the emitters.
+            # Inputs supplied by a gate's environment may live outside the
+            # generated inventory. For these, and unknown jobs, run as before.
+            if emitting and receipts and job in receipts and job.engine == "lb" and not job.env:
+                conditional[job] = receipts[job]
+            return emitting
         if 'scripts/test_integrator.py' in job.args and 'scripts/integrator.py' in delta:
             return True
         if job.cwd != '.':
             directory = 'dreggference/web' if job.cwd.startswith('dreggference/web') else job.cwd
             return any(f.startswith(directory + '/') for f in delta)
         return bool(set(job.args) & delta)
-    return [job for job in selected if needed(job)]
+    return [replace(job, prior_inputs=conditional[job]) if job in conditional else job
+            for job in selected if needed(job)]

@@ -438,6 +438,36 @@ def lean_overlay(overlay, parent, rev, jobs):
         *sorted(paths & tree.files.keys()))
 
 
+def cargo_input(job, section):
+    """Reject missing, ambiguous and mismatched evidence. An extra control
+    line in the output of the generator or test must never grant reuse."""
+    if job.args[0] != 'cargo' or job.env or not section.startswith(str(job) + '\n'):
+        return None
+    lines = re.findall(r'^change: cargo inputs (.*)$', section, re.M)
+    if len(lines) != 1 or not (m := re.fullmatch(r'(run|reuse) ([a-f0-9]{64})', lines[0])):
+        return None
+    return m.groups()
+
+
+def cargo_receipts(jobs, logs):
+    """Only called after the preceding plan passed, within one land."""
+    log = logs / 'lb.log'
+    if not log.is_file() or not any(j.args[0] == 'scripts/emit-all' for j in jobs):
+        return {}
+    # check() sends Lean jobs to logs/lean in mixed plans.
+    pool_jobs = [j for j in jobs if j.engine == 'lb' and j.args[0] != 'lake']
+    sections = log.read_text().split('\nchange: run ')[1:]
+    if len(sections) != len(pool_jobs):
+        return {}
+    return {j: evidence[1] for j, part in zip(pool_jobs, sections)
+            if (evidence := cargo_input(j, part))}
+
+
+def retained(job, section):
+    """A receipt is no substitute for the first round's passing test lines."""
+    return bool(job.prior_inputs and cargo_input(job, section) == ('reuse', job.prior_inputs))
+
+
 def pool(tmp, parent, rev, jobs, lane, log):
     # Only the upload is ephemeral. lb keeps the lane's compiler state and box.
     prefix = '.lb/change-' + secrets.token_hex(8)
@@ -467,6 +497,7 @@ def pool(tmp, parent, rev, jobs, lane, log):
                 f'python3 {prefix}/lay.py ' + ('lean' if lean_only else rev)]
     cmd.append('echo change: candidate ready')
     quick, npm = True, set()
+    emitting = any(j.args[0] == 'scripts/emit-all' for j in jobs)
     for job in jobs:
         if job.args[0] in ('cargo', 'scripts/emit-all'):
             quick = False
@@ -477,7 +508,10 @@ def pool(tmp, parent, rev, jobs, lane, log):
                 npm.add(d)
         command = pool_env(job.env) + shlex.join(job.args)
         if job.args[0] == 'cargo':
-            command = 'scripts/emit-all --guard -- ' + command
+            if emitting and not job.env:
+                command = shlex.join(('scripts/emit-all', '--change-cargo', job.prior_inputs or '-', *job.args[1:]))
+            else:
+                command = 'scripts/emit-all --guard -- ' + command
         if gate_only:
             command = f'python3 {prefix}/checker {rev}'
         cmd += ['echo ' + shlex.quote('change: run ' + str(job)), f'(cd {shlex.quote(job.cwd)} && {command})']
@@ -487,7 +521,9 @@ def pool(tmp, parent, rev, jobs, lane, log):
     (overlay / 'run.sh').write_text('\n'.join(cmd) + '\n')
     script = f'bash {prefix}/run.sh'
     argv = ['lb', 'run', '--lane', workspace(lane), '--overlay', str(payload)]
-    tests = [name for j in jobs for name in expected(j)]
+    # Conditional commands are checked in their own section below: either
+    # the guard confirmed equality or every expected test must pass again.
+    tests = [name for j in jobs if not j.prior_inputs for name in expected(j)]
     answer = run(argv + (['--quick'] if quick else []) + ['--', script], 'lb', log, tests)
     transcript = log.read_text()
     if quick and any(j.args[0] == 'lake' for j in jobs) and quick_limit(transcript):
@@ -499,6 +535,9 @@ def pool(tmp, parent, rev, jobs, lane, log):
     if answer[0] == 0:
         sections = transcript.split('\nchange: run ')[1:]
         for job, section in zip(jobs, sections):
+            if retained(job, section):
+                say(f'reusing verified Cargo results for {cargo_package(job)}')
+                continue
             for name in expected(job):
                 if not re.search(r'^test ' + re.escape(name) + r' \.\.\. ok\s*$', section, re.M):
                     return 2, 'missing passing test ' + name
@@ -823,6 +862,8 @@ def run_jobs(tmp, lane, parent, tree, jobs, logs):
         reports.extend(zip(pool_jobs, parts))
     if not status:
         for job, report in reports:
+            if retained(job, report):
+                continue
             if unmatched := missing_filter(job, report):
                 return 2, 'no passing test for gate filter ' + unmatched
     if status == 2 and 'emission unavailable' in reason:
@@ -907,7 +948,7 @@ def execute(args):
         tmp = Path(scratch)
         msg = tmp / 'message'
         msg.write_text((args.message or 'Update ' + ', '.join(sorted(edits))[:120]) + '\n')
-        verified, previous = {}, ()
+        verified, previous, receipts = {}, (), {}
         for attempt in range(12):
             tree, changed = candidate(tmp, parent, before, edits, msg)
             rev = tree.commit
@@ -915,7 +956,7 @@ def execute(args):
             selected, notes = plan(tree, parent, changed)
             selected = route(selected, name, previous)
             if attempt:
-                jobs = retry_jobs(previous, selected, old_tree, tree, changed)
+                jobs = retry_jobs(previous, selected, old_tree, tree, changed, receipts)
                 say(f'main advanced, reusing {len(selected) - len(jobs)} unchanged checks')
             else:
                 jobs = selected.copy()
@@ -932,7 +973,7 @@ def execute(args):
                 return 2, 'plan only, no checks requested'
             logs = home / ('change-log-' + rev[:12] + '-' + secrets.token_hex(3))
             logs.mkdir()
-            if quick_look(rev, changed, logs):
+            if (not attempt or any(j.args[0] != 'scripts/check-artifacts' for j in jobs)) and quick_look(rev, changed, logs):
                 return 1, f'quick Rust diagnostic, see {logs / "look.log"}'
             verified = {j: base for j, base in verified.items() if j in selected and j not in jobs}
             status, reason = check(tmp, name, parent, tree, jobs, logs, verified)
@@ -940,6 +981,7 @@ def execute(args):
                 if status or 'Rust over verified' in reason:
                     return status, reason
                 return 0, f'checked {rev[:12]} on {parent[:12]}' + (' · ' + reason if reason else '')
+            receipts = cargo_receipts(jobs, logs)
             evidence = land_evidence(selected, verified, parent)
             if any(source(f) != value for f, value in inputs.items()):
                 raise ValueError('an input changed during the check. Nothing pushed')

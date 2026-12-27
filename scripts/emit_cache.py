@@ -701,6 +701,7 @@ def pool_cargo(stage):
 
 
 def emit(opts, stage):
+    report = os.environ.pop("EMIT_INPUT_REPORT", None)
     # The graph, retirement rules and receipt must all see the same rows,
     # even if another lane edits its fragment while these jobs run.
     manifest = manifest_text()
@@ -854,6 +855,14 @@ def emit(opts, stage):
         if opts.batch:
             write_record(STATE / "pass.json", dict(sha=sha(RECEIPT), completed=sorted(entries),
                                                    failed=sorted(failed), deferred=sorted(deferred)))
+    # Only this pass's verified files, never other jobs from the receipt.
+    # No comparison for an unknown reader, a producer with an unknown key,
+    # a partial selection, or a workspace with no declared artifact inputs.
+    if (opts.workspace and report
+            and (opts.crates or opts.run or opts.tests) and jobs and entries.keys() == jobs.keys()
+            and all(record.get("key") for record in entries.values())):
+        with Path(report).open("x") as f:
+            f.write(digest(results))
     say(f"{ran} ran, {hits} restored, {kept} verified in place, {changed} {'different' if opts.check else 'installed'}")
     return int(bool(failed) or opts.check and changed != 0)
 
@@ -918,13 +927,16 @@ def generator_env():
     return env
 
 
-def guard(args, argv):
+def guard(args, argv, report=None):
     try:
         selection_ = cargo_selection(args)
         if selection_ is not None:
             cmd = ["bash", str(SCRIPTS / "emit-all"), "--workspace", *selection_]
             limit = os.getenv("EMIT_LIMIT", "120")
-            rc = subprocess.call(["timeout", "-k", "5", limit, *cmd], cwd=ROOT, env=generator_env(), stdout=sys.stderr)
+            env = generator_env()
+            if report:
+                env["EMIT_INPUT_REPORT"] = str(report)
+            rc = subprocess.call(["timeout", "-k", "5", limit, *cmd], cwd=ROOT, env=env, stdout=sys.stderr)
             if rc:
                 raise RuntimeError(f"generation exceeded {limit}s" if rc in (124, 137) else f"generation failed (exit {rc})")
     except (OSError, ValueError, IndexError, RuntimeError) as e:
@@ -935,7 +947,30 @@ def guard(args, argv):
         return 2
     if os.getenv("EMIT_BLOCKED") and os.environ.get("EMIT_DIRECT") == "1":
         Path(os.environ["EMIT_BLOCKED"]).unlink(missing_ok=True)
+    if report:
+        return 0
     os.execvp(argv[0], argv)
+
+
+def change_cargo(args, previous):
+    """Run a pool job or retain the preceding green after its normal guard.
+    Only change.py supplies previous, after checking command and sources.
+    """
+    STATE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=STATE) as d:
+        report = Path(d) / "inputs"
+        status = guard(args, None, report)
+        if status:
+            return status
+        current = report.read_text() if report.is_file() else ""
+    # Exactly one control line, including on an unknown selection. The
+    # reader rejects duplicates, even if a child prints a matching line.
+    key = digest([args, current]) if re.fullmatch(r"[0-9a-f]{64}", current) else "-"
+    reuse = previous == key and key != "-"
+    print(f"change: cargo inputs {'reuse' if reuse else 'run'} {key}", flush=True)
+    if reuse:
+        return 0
+    os.execvp("cargo", ["cargo", *args])
 
 
 def verify(expected):
@@ -968,6 +1003,8 @@ def main():
         if not marker.get("verified") or marker.get("failed") or marker.get("deferred"):
             sys.exit("emit-all: incomplete emission cannot supply a base")
         return verify(marker["verified"])
+    if args[:1] == ["--change-cargo"]:
+        return change_cargo(args[2:], args[1])
     if args[:1] == ["--cargo"]:
         return guard(args[1:], ["cargo", *args[1:]])
     if args[:1] == ["--guard-cargo"]:

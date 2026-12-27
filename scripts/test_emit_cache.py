@@ -61,6 +61,41 @@ mod tests {
         self.assertEqual(r.returncode, rc, r.stdout)
         return r.stdout
 
+    def test_landing_retry_compares_verified_cargo_inputs(self):
+        def write_program(value):
+            self.write("lean/Write.lean", """def main (args : List String) : IO Unit := do
+  match args with
+  | [dst] => IO.FS.writeFile dst "VALUE"
+  | [dst, src] => IO.FS.writeFile dst (← IO.FS.readFile src)
+  | _ => throw (IO.userError "missing argument")
+""".replace("VALUE", value))
+
+        def run(previous, expected="one"):
+            self.env["EXPECTED"] = expected
+            return self.call("--change-cargo", previous, "test", "--offline", "-p", "reader", "--lib",
+                             "--", "tests::emitted_bytes", "--exact")
+
+        write_program("one")
+        first = run("-")
+        self.assertIn("test tests::emitted_bytes ... ok", first)
+        key = first.split("change: cargo inputs run ")[1].splitlines()[0]
+        self.assertEqual(len(key), 64)
+        self.write("reader/read", "tampered")
+        same = run(key)
+        self.assertIn("change: cargo inputs reuse " + key, same)
+        self.assertNotIn("test result:", same)
+        self.assertEqual((self.root / "reader/read").read_text(), "one")
+
+        write_program("two")
+        changed = run(key, "two")
+        self.assertIn("test tests::emitted_bytes ... ok", changed)
+        self.assertNotIn("change: cargo inputs reuse", changed)
+        # An unreviewed command cannot supply reusable evidence.
+        self.write("scripts/artifacts.tsv", "tiny/other\tcmd\t.\tprintf one >\t@OUT@/reader/read\treader/read\t1\t-\n")
+        unknown = run(key)
+        self.assertIn("test tests::emitted_bytes ... ok", unknown)
+        self.assertIn("change: cargo inputs run -", unknown)
+
     def test_warm_export_keeps_its_producers_when_listing_a_crate(self):
         self.write("scripts/artifacts.tsv", "")
         self.write("scripts/artifacts.d/source.tsv",
