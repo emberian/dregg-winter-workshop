@@ -704,12 +704,12 @@ mod tests {
         let key = self_word_key();
         let mut refused = 0;
         for c in &caps {
-            // The settlement at `st`'s public clearing, with the notes that the clearing `of` pays.
+            let mint = |of: &SelfTerms| c.mint(&of.clear, &st.money, &st.goods).unwrap();
+            // The settlement at `st`'s clearing, where the statement names the notes that the clearing `of` pays.
             let words = |of: &SelfTerms| {
-                let paid = c.mint(&of.clear, &st.money, &st.goods).unwrap();
-                let settled = [c.escrow(&st.money, &st.goods).commitment(), paid.money.commitment(), paid.goods.commitment()];
-                let public = st.public_words(&settled).unwrap();
-                let full = st.word_witness(c, &paid, &public).unwrap();
+                let named = mint(of);
+                let public = st.public_words(&[c.escrow(&st.money, &st.goods).commitment(), named.money.commitment(), named.goods.commitment()]).unwrap();
+                let full = st.word_witness(c, &mint(&st), &public).unwrap();
                 (public, key.kept.iter().map(|k| full[*k]).collect::<Vec<u64>>())
             };
             let (public, w) = words(&st);
@@ -718,6 +718,8 @@ mod tests {
             let (public, w) = words(&dear);
             let filled = c.fill(&st.clear).unwrap().0 != 0;
             assert_eq!(key.circuit.lean_check(&public, &w), !filled);
+            // And the tape of the dearer payout itself is not written.
+            assert_eq!(st.word_witness(c, &mint(&dear), &public).is_none(), filled);
             refused += usize::from(filled);
         }
         assert_eq!(refused, 3);
