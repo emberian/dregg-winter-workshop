@@ -295,7 +295,7 @@ export function prepare(kind: Action, draft: Draft, target?: Target) {
   const body = actionJson({ kind, ...payload });
   const length = new TextEncoder().encode(body).length;
   if (length > 16 << 20) fail("The request exceeds the node’s 16 MiB limit.");
-  const contract = kind === "across_instances" && contractPair(payload);
+  const contract = kind === "across_instances" && contractPair({ ...payload, kind });
   const path: "/improve" | "/submit" = contract || ["agile_create", "settle_child", "settle_below"].includes(kind) ? "/improve" : "/submit";
   const forwarded = kind === "treasury_open" || (kind === "agent_create" && !payload.brain);
   return { kind, path, body, direct: path === "/submit" && (!forwarded || length > 2 << 20) };

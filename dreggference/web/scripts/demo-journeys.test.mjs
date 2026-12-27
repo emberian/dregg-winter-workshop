@@ -270,7 +270,19 @@ row("treasury: open through the public gateway and wait for L1", async (t, visit
   await form.getByText(/queued this request for batch/).waitFor();
   const opened = await until("the node publishes the treasury", async () =>
     (await ask("/state")).provenContracts?.find(c => c.owner === wire.owner && c.number === "18446744073709551615"));
-  assert.equal(opened.treasury.cap, "20000000");
+  const pins = await ask("/manifest");
+  assert.deepEqual(opened.shapes, pins.contract_shapes_hex);
+  assert.equal(opened.shapes.length, 2);
+  const words = [...opened.statement.root, opened.statement.depth];
+  assert.equal(words.length, 7);
+  const encoded = Buffer.alloc(56);
+  words.forEach((n, i) => encoded.writeBigUInt64LE(BigInt(n), i * 8));
+  assert.equal(encoded.toString("hex"), pins.contract_ratchet_hex);
+  assert.equal(opened.reward, String(wire.reward));
+  assert.equal(opened.first, opened.circuit);
+  assert.equal(opened.nonce, "0");
+  assert.equal(opened.released, "0");
+  assert.deepEqual(opened.treasury, { cap: "20000000", flexible: false, unit: "1000000", share: "5", rows: "4" });
   assert.equal(opened.l1Proved, true);
   assert.equal(opened.proofMode, "l1_proof");
   assert.equal(opened.principal, "0");

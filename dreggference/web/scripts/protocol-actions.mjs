@@ -2,6 +2,7 @@
 // Wire shapes are separate from proof acceptance. These sample proof bodies
 // exercise framing only, and never leave this process.
 import assert from "node:assert/strict";
+import { contractPair } from "../src/lib/contract_pair.ts";
 import { prepare } from "../src/lib/protocol_actions.ts";
 import { recognizeTreasury, vaultDescriptor, childPath, ledgerPath, readLedger } from "../src/lib/ledger_objects.ts";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
@@ -56,6 +57,19 @@ export function checkProtocolActions(check) {
     assert.throws(() => json("treasury_pay", { ...payment, payouts: JSON.stringify([[addr, "8"]]) }));
     assert.throws(() => json("treasury_upgrade", { ...upgrade, next_floor_hex: zero(50) }));
     assert.throws(() => json("treasury_upgrade", { ...upgrade, statement_words: "1" }));
+  });
+  test("only a contract and a wallet signature can use the proof route across a key change", () => {
+    const c = { ...leg, lamports: "-1", asset: "0", amount: "0", shown: { Contract: { opening_hex: "01", proof_hex: "02" } } };
+    const paid = { ...c, account: zero(32), lamports: "1", shown: { OneTime: "03" } };
+    const req = prepare("across_instances", { salt: addr, fee: "0", legs: JSON.stringify([c, paid]) });
+    assert.equal(req.path, "/improve");
+    assert.equal(req.direct, false);
+    const tx = JSON.parse(req.body), rotate = then => ({ kind: "change_key", then });
+    assert.ok(contractPair(tx) && contractPair(rotate(tx)));
+    assert.ok(!contractPair(rotate(rotate(tx))) && !contractPair(rotate({ ...tx, kind: "market" })));
+    assert.ok(!contractPair(rotate({ ...tx, legs: [paid, paid] })));
+    assert.ok(!contractPair({ ...tx, legs: [paid, { ...c, shown: { Proven: "01" } }] }));
+    assert.ok(!contractPair({ ...tx, legs: [paid, c, c] }));
   });
   test("cross-instance proof tags and signed values survive JSON", () => {
     const across = shown => prepare("across_instances", { salt: addr, fee: "0", legs: JSON.stringify([{ ...leg, shown }]) }).body;

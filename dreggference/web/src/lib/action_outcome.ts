@@ -40,7 +40,7 @@ export function blocked(chain: Chain, req: Wire) {
   if (!appEnabled(chain, "contracts")) return "This network does not settle contract actions by proof.";
   if (directNode(chain)) return "";
   const open = req.kind === "treasury_open" && chain.runs().provenTreasuries;
-  const across = req.kind === "across_instances" && chain.runs().provenContracts && contractPair(req);
+  const across = (chain.runs().provenContracts || chain.runs().provenTreasuries) && contractPair(req);
   if (dispatchPath(req) === "/submit" && !open && !across) return "This gateway does not forward this action.";
   const limit = open ? 2 : 16;
   if (new TextEncoder().encode(actionJson(req)).length > limit << 20) return `This request exceeds the public gateway’s ${limit} MiB limit.`;
@@ -54,6 +54,6 @@ export async function dispatch(node: Node, req: Wire): Promise<unknown> {
     const { kind, ...body } = req;
     return postWire(node, path, body);
   }
-  if (req.kind === "across_instances" && contractPair(req)) return node.reviewed("/improve", actionJson(req));
+  if (contractPair(req)) return node.reviewed("/improve", actionJson(req));
   return node.submit(req);
 }
