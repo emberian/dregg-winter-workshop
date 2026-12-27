@@ -20,6 +20,7 @@
 //! record ([`oblivious_naming::mail`]). Envelopes live in certified batch data. Snapshots carry just the count and chain.
 
 use std::collections::VecDeque;
+pub mod bound;
 pub mod v2;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -116,9 +117,16 @@ pub fn is_names(k: &Root) -> bool {
     *k == account()
 }
 
-/// The account, as every ledger begins with it.
+/// The account, as legacy non-bound ledgers begin with it.
 pub fn genesis() -> Vec<(Root, Account)> {
     vec![(account(), step::account(&keys(0).choice(0).vk(), &FRESH))]
+}
+
+/// The account, as proof-settled (`L1ZkProof`) bound-directory ledgers begin with it:
+/// keyed with the 5-shape `boundKey` lane-18 VK and genesis `Frame` commitment.
+/// Never uses `names::seed()`.
+pub fn bound_genesis(env: &bound::BoundDirectoryEnv) -> Vec<(Root, Account)> {
+    vec![env.genesis_account()]
 }
 
 /// Whether nothing kept has changed yet, so that the account has no root.
@@ -167,6 +175,16 @@ impl Names {
         Ok(Names { v2: Arc::default(), dir: Arc::new(dir), sent: 0, mail: [0; 32] })
     }
 
+    pub fn new_for(inst: &Root, bound_env: Option<&bound::BoundDirectoryEnv>) -> Result<Self, String> {
+        let mut names = Self::new(inst)?;
+        if let Some(b) = bound_env {
+            let mut v2 = (*names.v2).clone();
+            v2.machine = b.genesis_directory();
+            names.v2 = Arc::new(v2);
+        }
+        Ok(names)
+    }
+
     /// The names' part of the account's state: of the directory's root digest, the letters' chain and their number.
     pub fn digest(&self) -> [u8; 32] {
         ledger::names(&self.dir.directory_root(), &self.mail().0, self.sent)
@@ -200,13 +218,23 @@ impl Names {
     }
 
     pub fn from_bytes(inst: &Root, b: &[u8]) -> Option<Self> {
+        Self::from_bytes_for(inst, b, None)
+    }
+
+    pub fn from_bytes_for(inst: &Root, b: &[u8], bound_env: Option<&bound::BoundDirectoryEnv>) -> Option<Self> {
         let mut r = BinReader::new(b);
         let dir = ObliviousDirectory::from_bytes(r.slice(b.len())?).filter(|d| d.directory_scope() == Self::scope(inst) && d.depth() == DEPTH)?;
         let (sent, mail) = (r.u64()?, r.fixed()?);
         // The envelopes are in the archive of batches, and none is here.
         if r.u32()? != 0 { return None; }
-        let v2 = Arc::new(v2::State::read(&Self::scope(inst), &mut r)?);
-        r.is_empty().then_some(Names { v2, dir: Arc::new(dir), sent, mail })
+        // R3: begin replay from bound_env.genesis_directory() so any pre-Configure seal
+        // replays on the exact bound genesis key/epoch and preserves batch_seq + bound_v2_chain.
+        let v2 = v2::State::read_for(
+            &Self::scope(inst),
+            &mut r,
+            bound_env.map(bound::BoundDirectoryEnv::genesis_directory),
+        )?;
+        r.is_empty().then_some(Names { v2: Arc::new(v2), dir: Arc::new(dir), sent, mail })
     }
 
 }
@@ -285,8 +313,30 @@ fn commitment_of(digest: &[u8; 32], studio: &Studio, doors: &[u8; 32]) -> Root {
     key_of(&ledger::state(digest, &studio.state().commitment(), doors))
 }
 
-/// Whether the ledger's account has the state of these; an account that waits for its first root goes with a directory and a studio nobody has touched, and `closed`, the doors where nobody came.
-pub fn held_by(names: &Names, of: &Studio, doors: &[u8; 32], closed: &[u8; 32], inst: &Root, l: &Ledger) -> bool {
+/// Whether the ledger's account has the state of these; on a bound-key (`L1ZkProof`) network
+/// compares against `Frame::commitment()` under `boundKey`. On legacy non-bound networks compares
+/// against `names::commitment(...)`.
+pub fn held_by(
+    names: &Names,
+    of: &Studio,
+    doors: &[u8; 32],
+    closed: &[u8; 32],
+    inst: &Root,
+    l: &Ledger,
+    bound_env: Option<&bound::BoundDirectoryEnv>,
+) -> bool {
+    if let Some(b) = bound_env {
+        // R2/S2: keep doors, studio, and legacy mail cursor pinned to genesis until lane-18
+        // doors/studio claims land (legacy v1 `names.dir` is unused on bound networks).
+        return names.sent == 0
+            && names.mail == [0; 32]
+            && doors == closed
+            && of.state().commitment() == studio().state().commitment()
+            && held(l).is_some_and(|v| {
+                v.vk == wide(&b.key.bound_vk())
+                    && v.commitment == wide(&b.frame(names, of).commitment())
+            });
+    }
     let at = held(l).map(|v| v.commitment).filter(|c| *c != wide(&FRESH));
     at.unwrap_or_else(|| Names::new(inst).map_or([0; 50], |n| wide(&commitment(&n, &studio(), closed)))) == wide(&commitment(names, of, doors))
 }
@@ -339,6 +389,9 @@ pub struct Book {
     /// In execution order, carried into both trial and final seals.
     payouts: Vec<Root>,
     v2_expiry: bool,
+    /// Bound-key lane-18 `DirectoryEdit` claims already appended to the batch and VM-verified,
+    /// awaiting ZK proving during `Book::seal`.
+    pub(crate) pending_bound: Vec<bound::PendingBoundEdit>,
     /// What came of what L1 ordered, by what each upload goes by ([`oblivious_naming::forced::upload`]).
     ordered: Vec<([u8; 32], Outcome)>,
     entries: Vec<SealedDirectoryEntry>,
@@ -354,7 +407,7 @@ pub struct Book {
 
 impl Book {
     pub fn is_empty(&self) -> bool {
-        !self.v2_expiry && self.v2_ops.is_empty() && !self.moved && self.letters.is_empty() && self.pieces.is_empty() && self.doors.is_empty()
+        !self.v2_expiry && self.v2_ops.is_empty() && self.pending_bound.is_empty() && !self.moved && self.letters.is_empty() && self.pieces.is_empty() && self.doors.is_empty()
     }
 
     fn room(&self) -> Result<(), String> {
@@ -427,33 +480,55 @@ impl Book {
 
     /// Take in the entry at `place` of L1's queue, which is for the directory, in the ledger's slot `slot`. Where it makes an upload whole, the name is registered here, before any action of
     /// the batch: whoever makes the batch cannot fill it with other names first, and [`Self::room`] is not asked.
-    pub fn ordered(&mut self, names: &mut Arc<Names>, payload: &[u8], place: u64, slot: u64, profile: BinZkProfile, deposit: (Root, u64)) {
+    pub fn ordered(
+        &mut self,
+        names: &mut Arc<Names>,
+        payload: &[u8],
+        place: u64,
+        slot: u64,
+        profile: BinZkProfile,
+        deposit: (Root, u64),
+        bound_mode: bool,
+    ) {
         let paid = names.v2.setup.as_ref().and_then(|s| s.lease.as_ref())
             .is_some_and(|fee| deposit == (key_of(&fee.treasury), fee.lamports));
         let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
         match dir.take_inbox(payload, place, slot, paid) {
             Taken::Nothing => return,
             Taken::Compact(id, payload, lease) => {
-                let came = if lease { v2::Came::Paid } else { v2::Came::L1 };
-                let before = names.v2.machine.receipts().len();
-                let what = match self.v2(names, &[0; 32], slot, &payload, Some(came)) {
-                    Ok(_) if names.v2.machine.receipts().len() == before => Outcome::Done,
-                    _ => Outcome::Refused,
-                };
-                self.ordered.push((id, what));
+                // R1: on a bound-key L1ZkProof network, forced L1 uploads cannot step
+                // `names.v2.machine` without a lane-18 bound claim (and paid L1 deposits are
+                // not L2 `leasePaidTx` legs). Refuse BEFORE touching `names.v2.machine`!
+                if bound_mode {
+                    self.ordered.push((id, Outcome::Refused));
+                } else {
+                    let came = if lease { v2::Came::Paid } else { v2::Came::L1 };
+                    let before = names.v2.machine.receipts().len();
+                    let what = match self.v2(names, &[0; 32], slot, &payload, Some(came)) {
+                        Ok(_) if names.v2.machine.receipts().len() == before => Outcome::Done,
+                        _ => Outcome::Refused,
+                    };
+                    self.ordered.push((id, what));
+                }
             }
             Taken::Kept => {}
             Taken::Bad(id) => self.ordered.push((id, Outcome::Malformed)),
             Taken::Queued(id) => {
-                for o in dir.drain_all_forced(accepted(profile)) {
-                    let what = match o {
-                        ForcedDrainOutcome::Included { slot_idx, .. } => {
-                            self.entries.extend(dir.entry_at_slot(slot_idx).cloned());
-                            Outcome::Done
-                        }
-                        ForcedDrainOutcome::Rejected { reason, .. } => Outcome::of(&reason),
-                    };
-                    self.ordered.push((id, what));
+                if bound_mode {
+                    // R1/S2: refuse legacy v1 forced inbox uploads on bound-key networks without
+                    // mutating the legacy v1 directory.
+                    self.ordered.push((id, Outcome::Refused));
+                } else {
+                    for o in dir.drain_all_forced(accepted(profile)) {
+                        let what = match o {
+                            ForcedDrainOutcome::Included { slot_idx, .. } => {
+                                self.entries.extend(dir.entry_at_slot(slot_idx).cloned());
+                                Outcome::Done
+                            }
+                            ForcedDrainOutcome::Rejected { reason, .. } => Outcome::of(&reason),
+                        };
+                        self.ordered.push((id, what));
+                    }
                 }
             }
         }
@@ -467,6 +542,73 @@ impl Book {
             self.ordered.extend(over.into_iter().map(|id| (id, Outcome::Unfinished)));
             self.moved = true;
         }
+    }
+
+    /// Close the directory's epoch where a name changed, and leave its root in the ledger.
+    /// On a bound-key (`L1ZkProof`) network, proves all queued `DirectoryEdit` claims + closing
+    /// `DirectorySeal` under `ClosingBook` lane 18 (`Proof::Proven`) and NEVER calls `names::seed()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_with_bound(
+        &self,
+        names: &mut Arc<Names>,
+        studio: &Studio,
+        doors: &[u8; 32],
+        batch: &mut Batch,
+        proofs: &mut Vec<Option<panzk_zkvm::solana_squared::evidence::Proof>>,
+        recursive: &mut bool,
+        bound_env: Option<&bound::BoundDirectoryEnv>,
+        seq: u64,
+        prove: bool,
+        entropy: [u8; 32],
+    ) -> Result<(), String> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if let Some(b) = bound_env {
+            let slot = batch.ledger().slot;
+            let inst = *batch.instance();
+            if prove {
+                for (idx, pending) in self.pending_bound.iter().enumerate() {
+                    let claim = batch
+                        .claims()
+                        .get(pending.claim_idx)
+                        .ok_or("missing pending bound directory claim")?
+                        .clone();
+                    let proof = bound::prove_pending_edit(b, &inst, &claim, pending, seq, idx, entropy)?;
+                    let slot_ref = proofs
+                        .get_mut(pending.claim_idx)
+                        .ok_or("missing proof slot for bound directory edit")?;
+                    *slot_ref = Some(proof);
+                }
+            }
+            let seal_idx = self.pending_bound.len();
+            let before_dir = names.v2.machine.clone();
+            let seal_meta = names.v2.bound_meta();
+            // Advance `names.v2` in lockstep via `SealBatch(slot)` (without emitting an
+            // extra `AdvanceClock` `DirectoryEdit`; B1 lets `SealBatch` advance `machine.slot()`
+            // while keeping `DirectoryMeta` unchanged across the seal).
+            // R1/R3: ensures a bound batch with `self.moved` (e.g., refused inbox upload before
+            // Op::Configure) also closes `names.v2` so `batch_seq`, `bound_v2_chain`, and
+            // `bound_meta_slot` stay aligned on restart!
+            let next_v2 = names.v2.closed_bound(&names.dir.directory_scope(), slot)?;
+            Arc::make_mut(names).v2 = next_v2;
+            bound::append_directory_seal(
+                b,
+                &before_dir,
+                &seal_meta,
+                studio,
+                batch,
+                proofs,
+                seq,
+                slot,
+                prove,
+                entropy,
+                seal_idx,
+            )?;
+            *recursive = true;
+            return Ok(());
+        }
+        self.seal(names, studio, doors, batch, seq)
     }
 
     /// Close the directory's epoch where a name changed, and leave its root in the ledger. The batch is number `seq`, in the ledger's slot.
@@ -485,9 +627,34 @@ impl Book {
     }
 
     /// Apply the same ledger steps to a trial batch without copying or advancing the directory.
-    pub(crate) fn preview_seal(&self, names: &Names, studio: &Studio, doors: &[u8; 32], batch: &mut Batch, seq: u64) -> Result<(), String> {
+    pub(crate) fn preview_seal(
+        &self,
+        names: &Names,
+        studio: &Studio,
+        doors: &[u8; 32],
+        batch: &mut Batch,
+        bound_env: Option<&bound::BoundDirectoryEnv>,
+        seq: u64,
+    ) -> Result<(), String> {
         if self.is_empty() {
             return Ok(());
+        }
+        if let Some(b) = bound_env {
+            let mut trial = Arc::new(names.clone());
+            let mut dummy_proofs = vec![None; batch.claims().len()];
+            let mut dummy_recursive = false;
+            return self.seal_with_bound(
+                &mut trial,
+                studio,
+                doors,
+                batch,
+                &mut dummy_proofs,
+                &mut dummy_recursive,
+                Some(b),
+                seq,
+                false,
+                [0; 32],
+            );
         }
         let mut trial;
         let names = if self.v2_expiry || !self.v2_ops.is_empty() {
@@ -638,14 +805,14 @@ mod tests {
             let mut b = Batch::new(inst, &l);
             b.tick();
             let mut preview = b.clone();
-            book.preview_seal(&names, &studio, &doors, &mut preview, seq).unwrap();
+            book.preview_seal(&names, &studio, &doors, &mut preview, None, seq).unwrap();
             book.seal(&mut names, &studio, &doors, &mut b, seq).unwrap();
             assert_eq!(preview.proving_tape(), b.proving_tape());
             b.proving_tape().run().unwrap();
             assert!(b.claims().is_empty());
             l = b.ledger().clone();
             assert_eq!(held(&l).unwrap().nonce, nonce);
-            assert!(held_by(&names, &studio, &doors, &doors, &inst, &l));
+            assert!(held_by(&names, &studio, &doors, &doors, &inst, &l, None));
         }
         assert_ne!(held(&l).unwrap().vk, wide(&first.vk()));
         assert_eq!(held(&l).unwrap().vk, wide(&next.choices[0].get().unwrap().vk()));
@@ -680,7 +847,7 @@ mod tests {
         b.tick();
         let before = names.dir.directory_root();
         let mut preview = b.clone();
-        register.preview_seal(&names, &studio, &[0; 32], &mut preview, 0).unwrap();
+        register.preview_seal(&names, &studio, &[0; 32], &mut preview, None, 0).unwrap();
         assert_eq!(names.dir.directory_root(), before);
         register.seal(&mut names, &studio, &[0; 32], &mut b, 0).unwrap();
         assert_eq!(preview.proving_tape(), b.proving_tape());
@@ -694,7 +861,7 @@ mod tests {
             let mut batch = Batch::new(inst, b.ledger());
             batch.tick();
             let mut trial = batch.clone();
-            letters.preview_seal(&names, &studio, &[0; 32], &mut trial, 1).unwrap();
+            letters.preview_seal(&names, &studio, &[0; 32], &mut trial, None, 1).unwrap();
             letters.seal(&mut preview, &studio, &[0; 32], &mut batch, 1).unwrap();
             assert_eq!(trial.proving_tape(), batch.proving_tape());
             assert!(Arc::ptr_eq(&preview, &names));
@@ -723,7 +890,7 @@ mod tests {
         };
         let mut names = Arc::new(Names::new(&inst).unwrap());
         let mut book = Book { acts: MOST, ..Book::default() };
-        let take = |book: &mut Book, names: &mut Arc<Names>, entries: &[Vec<u8>]| entries.iter().for_each(|e| book.ordered(names, e, 5, 5, BinZkProfile::Standard128, ([0; 4], 0)));
+        let take = |book: &mut Book, names: &mut Arc<Names>, entries: &[Vec<u8>]| entries.iter().for_each(|e| book.ordered(names, e, 5, 5, BinZkProfile::Standard128, ([0; 4], 0), false));
         let alice = tx(1, "alice");
         assert!(book.name(&mut names, &alice.to_bytes(), BinZkProfile::Standard128).unwrap_err().contains("all the names"));
         let (first, entries) = upload(&alice.to_bytes()).unwrap();

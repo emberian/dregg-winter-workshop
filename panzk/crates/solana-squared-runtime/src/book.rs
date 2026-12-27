@@ -184,6 +184,7 @@ pub use pool_env::{PoolEnv, ProvedPoolEnv};
 pub struct Env {
     naming_authority: [u8; 32],
     directory_pins: names::v2::ManifestPins,
+    pub bound_names: Option<names::bound::BoundDirectoryEnv>,
     pub of: StepChain,
     pub inst: Root,
     /// The vault's address, its first committee, whose numbers every later one has, its members, and which batches each has. Who has the seats later is in the state ([`Seats`]).
@@ -325,6 +326,7 @@ impl Env {
         env.proved = false;
         env.venues = false;
         env.room = None;
+        env.bound_names = None;
         env
     }
 
@@ -363,9 +365,15 @@ impl Env {
         }
         let has = |p: &Path| p.join(STATEMENTS[0]).is_file();
         let floors = floors.filter(|p| has(p)).map(Path::to_path_buf).or_else(|| std::env::var_os("SSQ_FLOOR_DIR").map(PathBuf::from));
+        let bound_names = if names::bound::BoundDirectoryEnv::should_bind(m) {
+            Some(names::bound::BoundDirectoryEnv::load(m, of.instance())?)
+        } else {
+            None
+        };
         Ok(Env {
             naming_authority: m.authority_pubkey()?,
             directory_pins: names::v2::ManifestPins::from_manifest(m)?,
+            bound_names,
             inst: of.instance(),
             of,
             instance: m.vault_address()?,
@@ -1853,7 +1861,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new_for(&env.inst, env.bound_names.as_ref())?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -1880,7 +1888,7 @@ impl DeskState {
         };
         if self.names.v2.setup.as_ref().is_some_and(|s| s.authority != env.naming_authority)
             || self.names.v2.check_manifest_pins(&env.directory_pins).is_err()
-            || self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.doors_digest(env), &closed, &env.inst, &self.ledger) {
+            || self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.doors_digest(env), &closed, &env.inst, &self.ledger, env.bound_names.as_ref()) {
             return Err("the directory of names, the studio or the doors are not the ledger's".into());
         }
         if env.solana.is_some() {
@@ -2464,7 +2472,7 @@ impl DeskState {
             } else {
                 (BTreeMap::new(), BTreeMap::new())
             };
-            let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
+            let names = Arc::new(Names::from_bytes_for(&env.inst, r.slice(MOST)?, env.bound_names.as_ref())?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
             let doors = r.opt(|r| Doors::from_bytes(env.doors.as_ref()?, r.slice(MOST)?, leaves).map(Arc::new))?;
@@ -3218,7 +3226,7 @@ impl Work {
                 self.batch.deposit_back(to, d.amount, back).map_err(why)?;
                 if is_forced(brings) {
                     let slot = self.slot();
-                    self.book.ordered(&mut self.state.names, brings, index, slot, env.of.profile, (to, d.amount));
+                    self.book.ordered(&mut self.state.names, brings, index, slot, env.of.profile, (to, d.amount), env.bound_names.is_some());
                 }
             }
             _ if !brings.is_empty() => return Err("lamports that bring something".into()),
@@ -4081,20 +4089,19 @@ impl Work {
             MempoolAction::Name { tx_hex } => {
                 let payload = unhex("a name's transaction", tx_hex)?;
                 if payload.starts_with(names::v2::MAGIC) {
-                    use names::v2::Op;
-                    match Op::decode(&payload)? {
-                        Op::Configure { ref setup, .. } => env.directory_pins.check(setup)?,
-                        Op::Register { .. } => {}
-                        _ => return Err("onboarding needs a ledger action".into()),
-                    }
-                    let slot = self.slot();
-                    self.book.v2(&mut self.state.names, &env.naming_authority, slot, &payload, None)?;
+                    self.apply_v2_name(env, &payload)?;
                 } else {
+                    if env.bound_names.is_some() {
+                        return Err("legacy v1 name transactions are disabled on bound-key L1ZkProof directories".into());
+                    }
                     self.book.name(&mut self.state.names, &payload, env.of.profile)?;
                 }
                 Ok(Value::Null)
             }
             MempoolAction::NameV2 { tx_hex } => {
+                if env.bound_names.is_some() {
+                    return Err("WebAttested onboarding actions are not supported on bound-key L1ZkProof directories".into());
+                }
                 let mut next = self.clone();
                 let result = next.onboard(env, &unhex("an onboarding action", tx_hex)?)?;
                 *self = next;
@@ -4102,19 +4109,235 @@ impl Work {
             }
             MempoolAction::WalletAuthority { turn_hex } => custody::run(self, env, unhex("wallet turn", turn_hex)?),
             MempoolAction::NameLetter { envelope_hex } => {
+                if env.bound_names.is_some() {
+                    return Err("unproved legacy name letters are disabled on bound-key L1ZkProof directories".into());
+                }
                 let number = self.book.letter(&mut self.state.names, &unhex("a letter", envelope_hex)?)?;
                 Ok(json!({ "letter": number.to_string() }))
             }
             MempoolAction::Piece { given_hex } => {
+                if env.bound_names.is_some() {
+                    return Err("Studio piece mutations require lane-18 bound proofs on bound-key L1ZkProof directories".into());
+                }
                 let number = self.book.piece(&mut self.state.studio, &env.inst, &unhex("a piece", given_hex)?, env.of.profile)?;
                 Ok(json!({ "piece": number.to_string() }))
             }
             MempoolAction::Door { act } => {
+                if env.bound_names.is_some() {
+                    return Err("Credential door mutations require lane-18 bound proofs on bound-key L1ZkProof directories".into());
+                }
                 let e = env.doors.as_ref().ok_or("this network has no credentials")?;
                 self.book.door(self.state.doors.as_mut().ok_or("this network has no credentials")?, e, act)
             }
             MempoolAction::ReserveBlindTicket { .. } | MempoolAction::SubmitBlindOrder { .. } => Err("not an action of the ledger".into()),
         }
+    }
+
+    /// Admit a v2 directory operation (`Op::Configure` or `Op::Register` with optional direct
+    /// L2 atomic 2-leg `lease_payment`). Enforces `P1`–`P4` and executes `DirectoryEditChild` VM
+    /// validation on bound-key `L1ZkProof` networks.
+    fn apply_v2_name(&mut self, env: &Env, payload: &[u8]) -> Result<(), String> {
+        use names::v2::{LeasePayment, Op, RecordedEdit};
+        use panzk_zkvm::solana_squared::step::closing::directory::{
+            EditWitness, lease_paid_tx, lease_pay_salt,
+        };
+
+        let op = Op::decode(payload)?;
+        let lease_payment: Option<LeasePayment> = match op {
+            Op::Configure { ref setup, .. } => {
+                env.directory_pins.check(setup)?;
+                None
+            }
+            Op::Register { lease_payment, .. } => lease_payment,
+            _ => return Err("onboarding needs a ledger action".into()),
+        };
+
+        // P4: enforce batch L1 exit cap before admitting another paid lease.
+        if lease_payment.is_some() {
+            let exit_cap = dsig_solana_wire::bridge_vault::MAX_EXITS
+                .min(dsig_solana_wire::bridge_vault::MAX_EXITS_V3);
+            if self.batch.exits().len() >= exit_cap {
+                return Err(format!(
+                    "batch L1 exit cap ({exit_cap}) reached: send lease for the next batch"
+                ));
+            }
+        }
+
+        let slot = self.slot();
+        let Some(bound) = env.bound_names.as_ref() else {
+            if lease_payment.is_some() {
+                return Err("direct L2 lease_payment requires a bound-key L1ZkProof directory".into());
+            }
+            self.book
+                .v2(&mut self.state.names, &env.naming_authority, slot, payload, None)?;
+            return Ok(());
+        };
+
+        // P1 (Option 3): apply State::apply_recorded BEFORE committing any 2-leg payment tx
+        // so rejected direct submissions (KeyTaken, bad cert, expired, etc.) charge 0 lamports.
+        let mut edits: Vec<RecordedEdit> = Vec::new();
+        self.book.v2_recorded(
+            &mut self.state.names,
+            &env.naming_authority,
+            slot,
+            payload,
+            None,
+            true,
+            &mut edits,
+        )?;
+
+        let roster = self.state.names.v2.receipt_roster()?;
+        let paid_edit_count = edits.iter().filter(|e| e.paid_stmt.is_some()).count();
+        match (&lease_payment, paid_edit_count) {
+            (Some(_), 1) | (None, 0) => {}
+            (Some(_), 0) => {
+                return Err("unexpected lease_payment on an unpaid directory operation".into());
+            }
+            (None, _) => {
+                return Err("paid global handle operation requires lease_payment".into());
+            }
+            (Some(_), _) => {
+                return Err("at most one paid edit per directory operation".into());
+            }
+        }
+
+        let dir_key = names::account();
+        let studio = self.state.studio.clone();
+        let seq = self.state.seq;
+        let run_vm = !env.is_told();
+
+        for edit in edits {
+            let before_frame = bound.frame_for(&edit.before_dir, &edit.before_meta, &studio);
+            let after_frame = bound.frame_for(&edit.after_dir, &edit.after_meta, &studio);
+            let (payer_key, pay_salt_seed, tx) = if let Some(stmt) = edit.paid_stmt {
+                let lp = lease_payment
+                    .as_ref()
+                    .ok_or("missing lease_payment for paid directory edit")?;
+                // P3: treasury, price, max_term, and grace_slots come STRICTLY from pinned dir_authority.
+                let lease = bound.lease;
+                if lease.treasury == panzk_zkvm::solana_squared::step::ZERO
+                    || lease.price < names::v2::MIN_DIRECTORY_LEASE_LAMPORTS
+                    || lease.max_term == 0
+                {
+                    return Err("pinned bound directory lease is disabled or below L1 exit rent floor".into());
+                }
+                if lease.treasury == key_of(&env.instance) {
+                    return Err("directory treasury cannot be the vault address".into());
+                }
+                let payer = key_of(&decode_hex_exact::<32>("lease_payment.payer", &lp.payer)?);
+                if payer == dir_key {
+                    return Err("lease payer cannot be the directory account".into());
+                }
+                let pay_salt_seed = key_of(&decode_hex_exact::<32>(
+                    "lease_payment.pay_salt_seed",
+                    &lp.pay_salt_seed,
+                )?);
+                if lp.auth.len() != 1 {
+                    return Err("lease_payment.auth must contain exactly one payer signature".into());
+                }
+                let (payer_auth, proof_opt) = authority(&lp.auth[0], None)?;
+                if proof_opt.is_some() {
+                    return Err("lease_payment requires a one-time signature".into());
+                }
+                match payer_auth {
+                    Auth::SignedUntil(_, until) if until == lp.until => {}
+                    _ => {
+                        return Err("lease_payment.auth must encode Auth::SignedUntil matching until".into());
+                    }
+                }
+                if let Some(chg) = &lp.change {
+                    let next_vk = key_of(&decode_hex_exact::<32>(
+                        "lease_payment.change.next",
+                        &chg.next,
+                    )?);
+                    let chg_sig = Signature::from_bytes(&unhex("lease_payment.change.auth", &chg.auth)?)
+                        .ok_or("invalid lease_payment.change.auth signature")?;
+                    if vk_account(self.batch.ledger(), &payer)?.floor.is_some() {
+                        return Err("cannot roll key of an account with a floor inside lease_payment".into());
+                    }
+                    if !self.batch.may_change(&payer, &next_vk, chg_sig.nonce) {
+                        return Err(TAKEN.into());
+                    }
+                    self.batch.change_key(payer, next_vk, chg_sig).map_err(why)?;
+                }
+                let payer_acc = vk_account(self.batch.ledger(), &payer)?;
+                let payer_com = narrow(&payer_acc.commitment).ok_or("invalid payer commitment")?;
+                let salt = lease_pay_salt(&stmt, pay_salt_seed);
+                let tx = Transaction {
+                    salt,
+                    exits: vec![Crossing::value(lease.treasury, lease.price)],
+                    legs: vec![
+                        StepLeg {
+                            key: payer,
+                            commitment: payer_com,
+                            moves: Moves::lamports(-signed(lease.price)?),
+                            auth: payer_auth,
+                        },
+                        // P2: directory leg MUST carry Moves::lamports(0) (0 lamports, 0 asset).
+                        StepLeg {
+                            key: dir_key,
+                            commitment: after_frame.commitment(),
+                            moves: Moves::lamports(0),
+                            auth: Auth::Claimed,
+                        },
+                    ],
+                    fee: 0,
+                    writes: vec![],
+                };
+                if tx.digest() != lease_paid_tx(&stmt, lease, payer, dir_key, pay_salt_seed) {
+                    return Err("lease payment transaction digest disagrees with lease_paid_tx".into());
+                }
+                (payer, pay_salt_seed, tx)
+            } else {
+                let held = vk_account(self.batch.ledger(), &dir_key)?;
+                let salt = names::bound::unpaid_salt(seq, held.nonce, slot, 1);
+                let tx = Transaction {
+                    salt,
+                    legs: vec![StepLeg {
+                        key: dir_key,
+                        commitment: after_frame.commitment(),
+                        moves: Moves::lamports(0),
+                        auth: Auth::Claimed,
+                    }],
+                    ..Transaction::default()
+                };
+                (panzk_zkvm::solana_squared::step::ZERO, panzk_zkvm::solana_squared::step::ZERO, tx)
+            };
+
+            self.run_shown(&tx, vec![None])?;
+            self.mark_recursive();
+            let claim_idx = self.batch.claims().len() - 1;
+            let claim = self.batch.claims()[claim_idx].clone();
+            let witness = EditWitness::from_action(
+                &edit.before_dir,
+                &edit.after_dir,
+                &edit.action,
+                bound.home,
+                bound.lease,
+                roster.clone(),
+                payer_key,
+                pay_salt_seed,
+            )
+            .map_err(|e| format!("directory edit witness: {e:?}"))?;
+            let pending = names::bound::prepare_edit(
+                bound,
+                &env.inst,
+                claim_idx,
+                &claim,
+                before_frame,
+                after_frame,
+                edit.before_meta,
+                edit.after_meta,
+                edit.replay,
+                witness,
+                run_vm,
+            )?;
+            self.book.pending_bound.push(pending);
+        }
+
+        // Verify StepBook tape immediately so bad payer signatures / balances roll back atomically.
+        self.run_check()?;
+        Ok(())
     }
 
     /// Trade `asked` with the pool of one-time keys, and what each is paid. The orders' legs are before the pool's, as the proof that takes them in has them ([`crate::core::inside`]).
@@ -4157,8 +4380,11 @@ impl Work {
                 }
                 let direct = shown.iter().flatten().any(|p| matches!(p, Proof::Mosaic(_)));
                 // Safe across `prove == true`/`false`: `Proof::ProvedPool` requires a sibling
-                // `Some(Proof::Ordered(_))`, and deferred `Proof::Proven` sweeps set `self.recursive`.
-                let recursive = self.recursive || shown.iter().flatten().any(|p| crate::core::is_taken_in(p));
+                // `Some(Proof::Ordered(_))`, and deferred `Proof::Proven` sweeps / bound directory
+                // edits set `self.recursive` (or non-empty `self.book` on bound-key networks).
+                let recursive = self.recursive
+                    || (env.bound_names.is_some() && !self.book.is_empty())
+                    || shown.iter().flatten().any(|p| crate::core::is_taken_in(p));
                 if (direct && recursive) || (!recursive && !mosaic::fits(&shown)) {
                     return Err(format!("{NO_ROOM} for this combination of claims: send it for the next batch"));
                 }
@@ -4170,7 +4396,7 @@ impl Work {
             let doors = self.state.doors_digest(env);
             // A preview always rolls back, including when the sealed batch fits.
             self.batch.try_append(|batch| {
-                let sealed = self.book.preview_seal(&self.state.names, &self.state.studio, &doors, batch, self.state.seq);
+                let sealed = self.book.preview_seal(&self.state.names, &self.state.studio, &doors, batch, env.bound_names.as_ref(), self.state.seq);
                 Err(sealed.and_then(|()| {
                     if env.room.is_none() { Ok(()) } else { env.has_room(batch, self.book.published().len()) }
                 }))
@@ -4627,6 +4853,16 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::ShieldedFaucet { .. } => env.pool.iter().map(|p| key_of(&p.faucet)).collect(),
         MempoolAction::Shield { from, .. } | MempoolAction::TokensOut { from, .. } => vec![*from],
         MempoolAction::WalletAuthority { turn_hex } => custody::address(&env.inst, turn_hex).into_iter().collect(),
+        MempoolAction::Name { tx_hex } => unhex("", tx_hex)
+            .ok()
+            .filter(|b| b.starts_with(names::v2::MAGIC))
+            .and_then(|b| names::v2::Op::decode(&b).ok())
+            .and_then(|op| match op {
+                names::v2::Op::Register { lease_payment: Some(lp), .. } => address(&lp.payer),
+                _ => None,
+            })
+            .into_iter()
+            .collect(),
         MempoolAction::NameV2 { .. } => env.pool.iter().map(|p| p.notes).collect(),
         MempoolAction::ReverseOrderFund { terms_hex, .. } => reverse_terms(terms_hex).map(|t| t.address()).into_iter().collect(),
         MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map(|l| l.terms.address()).into_iter().collect(),
@@ -6556,9 +6792,20 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         .for_each(|((r, _), t)| *r = t);
 
     let (deposits, flow_paid, flow_owed) = (d.deposits, d.flow_paid, d.flow_owed);
-    let Work { history, mut batch, proofs, mut state, gone, book, recursive, .. } = d.w;
+    let Work { history, mut batch, mut proofs, mut state, gone, book, mut recursive, .. } = d.w;
     let doors = state.doors_digest(env);
-    book.seal(&mut state.names, &state.studio, &doors, &mut batch, pre.seq)?;
+    book.seal_with_bound(
+        &mut state.names,
+        &state.studio,
+        &doors,
+        &mut batch,
+        &mut proofs,
+        &mut recursive,
+        env.bound_names.as_ref(),
+        pre.seq,
+        prove,
+        env.seed(b"bound-names", &[&pre.seq.to_le_bytes()]),
+    )?;
     let mut tape = batch.proving_tape();
     // The run is given them with the rest of its advice, and nothing in the tape points to them.
     let accounts = accounts_beside(&tape, &state.svm, &gone)?;

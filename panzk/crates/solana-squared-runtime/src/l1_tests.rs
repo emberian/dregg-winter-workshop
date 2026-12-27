@@ -56,10 +56,25 @@ pub(crate) fn settle_all(
 pub(crate) fn settle_batches(
     dir: tempfile::TempDir, keys: PathBuf, manifest: NetworkManifest, batches: Vec<([Vec<u64>; 2], &crate::book::Assembled, Vec<u64>, Option<Shown>)>, check_corrupt: bool,
 ) {
+    settle_batches_and_claim(dir, keys, manifest, batches, check_corrupt, &[]);
+}
+
+/// Settle a sequence of proved batches on the real LiteSVM vault program, checking omitted-proof
+/// (`InvalidInstructionData`) and corrupted-proof (`Custom(...)`) refusal, then claiming any
+/// listed `(batch_index, exit_index, recipient, expected_lamports)` L1 exits and asserting the
+/// exact L1 balance credit.
+pub(crate) fn settle_batches_and_claim(
+    dir: tempfile::TempDir,
+    keys: PathBuf,
+    manifest: NetworkManifest,
+    batches: Vec<([Vec<u64>; 2], &crate::book::Assembled, Vec<u64>, Option<Shown>)>,
+    check_corrupt: bool,
+    claims: &[(usize, usize, [u8; 32], u64)],
+) {
     let committee = (0..4).map(|i| load_ed25519_signing_key(keys.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     let n = Net { _dir: dir, keys, manifest, committee };
     let l = n.open();
-    for ([vk_words, book_words], a, proof_words, shown) in batches {
+    for (batch_idx, ([vk_words, book_words], a, proof_words, shown)) in batches.into_iter().enumerate() {
         let there = l.observe_vault().unwrap().pending_deposits.len();
         for d in a.deposits.iter().skip(there) {
             l.deposit(d.amount, &d.to, Some(d.back)).unwrap();
@@ -104,6 +119,18 @@ pub(crate) fn settle_batches(
         assert_eq!(after.state, a.header.post_state);
         assert_eq!((after.seq, after.inbox), (before.seq + 1, a.header.inbox));
         assert!(after.pending_deposits.is_empty());
+        for &(ci, exit_idx, recipient, expected) in claims {
+            if ci == batch_idx {
+                let had = l.balance(&recipient).unwrap();
+                l.execute_action(&L1Action::ClaimExit {
+                    first: a.header.seq,
+                    exits: a.exits.clone(),
+                    index: exit_idx,
+                })
+                .unwrap();
+                assert_eq!(l.balance(&recipient).unwrap() - had, expected);
+            }
+        }
         l.warp_slots(n.manifest.slot_len).unwrap();
     }
 }

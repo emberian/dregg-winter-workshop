@@ -97,9 +97,25 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
     use super::super::venue_circuit::general::LADDER_SHAPE;
-    SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK, ROOT_CLEARING, LADDER_SHAPE])
+    use super::closing::directory::BOUND_SHAPE_NAMES;
+    SHAPES
+        .iter()
+        .chain(&ROOMS)
+        .chain(&[
+            super::closing::MARKET,
+            CLMM,
+            ORDERBOOK,
+            ROOT_CLEARING,
+            LADDER_SHAPE,
+            "directory_edit_child",
+            "credential_gate_child",
+            "credential",
+            "move",
+        ])
+        .chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
-        .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
+        .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()])
+        .collect()
 }
 const ROOT_BOOK: &str = "solana_squared_root.semstate";
 

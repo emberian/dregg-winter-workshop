@@ -47,6 +47,20 @@ pub(crate) fn is_mosaic_account(env: &Env, ledger: &Ledger, key: &Root, venue: m
             .is_some_and(|a| a.vk == wide(&venue.registration().step_key()))
 }
 
+/// True only when L1 checks proofs with recursive ClosingBook roots and `names::account()`
+/// is keyed with the deployed 5-shape `boundKey` lane-18 verifying key (with `directory_edit`
+/// and `directory_edit_child` verifiers loaded, never `names::seed()` one-time keys).
+pub(crate) fn is_bound_directory_account(env: &Env, ledger: &Ledger) -> bool {
+    env.proved
+        && env.code_below().is_ok()
+        && env.bound_names.as_ref().is_some_and(|b| {
+            ledger
+                .get(&crate::names::account())
+                .and_then(Account::as_vk)
+                .is_some_and(|a| a.vk == wide(&b.key.bound_vk()))
+        })
+}
+
 impl ProofMode {
     fn rank(self) -> u8 {
         match self {
@@ -171,11 +185,11 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
             rows.push(json!({ "venue": venue, "address": hex::encode(address), "proofMode": mode, "l1Proved": env.proved }));
         }
     };
-    // Members check every v2 directory step against the Mosaic rows.
-    // Members also check owner signatures, web transcripts, lease payments,
-    // table openings, escrow and the shared commitment outside the proof.
+    // Report `L1Proof` for `directoryV2` strictly when L1 checks proofs with recursive
+    // roots and the on-ledger shared account is keyed with the deployed `boundKey` lane-18 VK.
     if state.names.v2.setup.is_some() {
-        add("directoryV2", address_of(&crate::names::account()), Unproved);
+        let mode = if is_bound_directory_account(env, &state.ledger) { L1Proof } else { Unproved };
+        add("directoryV2", address_of(&crate::names::account()), mode);
     }
     if let Some(pool) = &env.pool {
         let mode = ProofMode::pool(env);

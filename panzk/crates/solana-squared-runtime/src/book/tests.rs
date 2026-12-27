@@ -5,6 +5,7 @@ use super::*;
 mod across_tests;
 mod epoch_rotation;
 mod child_tests;
+mod directory_l1_proof;
 mod naming;
 mod doors_tests;
 mod flow_orders_tests;
