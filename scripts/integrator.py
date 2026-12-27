@@ -110,9 +110,8 @@ WIDE_S = 1200 if BOX else 3600                                    # hbox starts 
 ALONE_S = 5400                                       # forge builds the standalone workspaces at most this often: minutes, while requests wait
 FEATURES_S = 4 * 3600                                # gates of a feature set are built this often
 GATES = "scripts/integrator-gates.tsv"
-# No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
-# among every lane's compilers (a cold build stood still behind other lanes' for minutes).
-# Nothing is compiled incrementally, but the crates of QUICK on forge (build() says so for each), where an edit in a large crate then rebuilds
+# No machine-wide sccache server. CACHE_BUILD starts one inside the scope on opted-in hosts.
+# Only the crates of QUICK on the light builder compile incrementally (build() says so for each), where an edit in a large crate then rebuilds
 # the parts it touches. On hbox the two targets held 47 GB of such state on a disk with 41 left. Without rustc's crate-local thin LTO, whose
 # promoted symbols incremental objects failed to link against on 2026-12-17 ("undefined hidden symbol anon.*.llvm").
 BUILD_ENV = {**({} if LIGHT_PART else {"CARGO_INCREMENTAL": "0"}), "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
@@ -1017,6 +1016,106 @@ def uniting(src, here=LIGHT_PART):
     return str(tc / UNITING / "bin/cargo"), " -Zfeature-unification --config 'resolver.feature-unification=\"workspace\"'", str(rustc)
 
 
+# Shared by scripts/cargo_unified.py, the desk and the light batch. Setting
+# CARGO_INCREMENTAL to either 0 or 1 would override the per-package settings.
+UNIFIED_PROFILE = [arg for mode in ("dev", "test")
+                   for key in ["incremental=false", *(f"package.{c}.incremental=true" for c in QUICK)]
+                   for arg in ("--config", f"profile.{mode}.{key}")]
+
+
+# An operator opts in per machine with shared-rust in the service root.
+# Remove it to disable sharing on the next build. The desk snapshots the
+# choice alongside its target. A batch records the path for queued tests.
+# One socket per invocation. rustc runs in the server's namespace and cgroup, so a
+# machine-wide server could compile the other ticket's files. Match lbd's CPU partition.
+# Pass target and actual concurrency to Cargo as options. sccache 0.10 keys
+# even on CARGO_BUILD_JOBS. Keep the pool's value for build scripts and rustc.
+CACHE_BUILD = r"""
+set -eu
+cd /w/dww
+jobs=$CARGO_BUILD_JOBS
+target=$CARGO_TARGET_DIR
+unset CARGO_TARGET_DIR CARGO_TERM_COLOR CARGO_INCREMENTAL
+export CARGO_BUILD_JOBS=8 CARGO_HOME=/root/.cargo
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+sc=/opt/sccache/sccache
+cpu=$(grep -m1 "^flags" /proc/cpuinfo | cut -d: -f2 | tr " " "\n" | sed "/^$/d" | LC_ALL=C sort -u | md5sum | cut -c1-8)
+case "$cpu" in ""|d41d8cd9) cpu=$(hostname);; esac
+dir=$(mktemp -d /dev/shm/dww-cache.XXXXXXXX)
+export SCCACHE_REDIS_ENDPOINT=tcp://127.0.0.1:6390 SCCACHE_REDIS_KEY_PREFIX=lb-$cpu
+export SCCACHE_SERVER_UDS=$dir/sock SCCACHE_IDLE_TIMEOUT=600 SCCACHE_IGNORE_SERVER_IO_ERROR=1
+cg=/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)
+before=$(awk '$1=="usage_usec" {print $2}' "$cg/cpu.stat")
+finish() {
+    if [[ -S $SCCACHE_SERVER_UDS ]]; then
+        "$sc" --show-stats 2>/dev/null | awk '
+          /^Cache hits +[0-9]/ {h=$3}
+          /^Cache misses +[0-9]/ {m=$3}
+          /^Non-cacheable calls/ {n=$3}
+          /^Cache (write|read) errors/ {e+=$4}
+          END {printf "sccache %s hits, %s misses, %s uncacheable, %d errors\n", h,m,n,e}' >&2 || :
+        "$sc" --stop-server >/dev/null 2>&1 || :
+        rm -f "$SCCACHE_SERVER_UDS"
+    fi
+    rmdir "$dir" 2>/dev/null || :
+    awk -v b="$before" '$1=="usage_usec" {printf "Build CPU %.3fs\n", ($2-b)/1e6}' "$cg/cpu.stat" >&2 || :
+}
+trap finish EXIT
+if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/6390 && printf "PING\r\n" >&3 && read -t 2 -u 3 p && [[ $p == +PONG* ]]' 2>/dev/null &&
+   "$sc" --start-server >/dev/null 2>&1; then
+    if [[ -n ${RUSTC_WRAPPER:-} ]]; then export DWW_SCCACHE=$sc; else export RUSTC_WRAPPER=$sc; fi
+else
+    echo "Shared cache unavailable, compiling locally" >&2
+fi
+cargo=$1; verb=$2; shift 2
+opts=()
+if [[ $cargo == cargo ]]; then
+    # The heavy builder uses ordinary Cargo, no QUICK incremental state.
+    # Match ordinary pool builds without changing feature resolution.
+    unset CARGO_PROFILE_DEV_LTO CARGO_PROFILE_TEST_LTO
+    export CARGO_INCREMENTAL=0
+else
+    opts+=(@PROFILE@)
+fi
+for a in "$@"; do
+    case "$a" in
+        --) break ;;
+        -j*|--jobs|--jobs=*) jobs= ;;
+        --target-dir|--target-dir=*) target= ;;
+    esac
+done
+[[ -z $jobs ]] || opts+=(-j "$jobs")
+[[ -z $target ]] || opts+=(--target-dir "$target")
+"$cargo" "$verb" "${opts[@]}" "$@"
+""".replace("@PROFILE@", shlex.join(UNIFIED_PROFILE))
+
+
+def share_rust(root):
+    """Opt in one service on one machine. Remove the switch for the next build."""
+    return ((root / "shared-rust").is_file() and Path("/w/dww").is_dir()
+            and os.access("/opt/sccache/sccache", os.X_OK))
+
+
+def cache_mounts(src, home):
+    """Only inside a private mount namespace. At the pool registry path show
+    the caller's own Cargo files, never the host root user's home."""
+    cmd = f"mount --bind {shlex.quote(str(src))} /w/dww"
+    if str(home) != "/root":
+        cmd += (" && mount -t tmpfs -o size=64k,mode=755 tmpfs /root && mkdir /root/.cargo"
+                f" && mount --bind {shlex.quote(str(home / '.cargo'))} /root/.cargo")
+    return cmd
+
+
+def cache_batch(cmd, src):
+    """Keep the caller's environment across sudo, and drop privileges before Cargo."""
+    mounts = cache_mounts(src, Path.home())
+    run = shlex.join(["bash", "-c", CACHE_BUILD, "_"]) + " " + cmd
+    if os.getuid() == 0:
+        return f"exec unshare -m --propagation private bash -c {shlex.quote(mounts + ' && exec ' + run)}"
+    mounts += f' && exec setpriv --reuid {os.getuid()} --regid {os.getgid()} --init-groups env -i "$@"'
+    return f'mapfile -d "" E < <(env -0); exec sudo -n unshare -m --propagation private bash -c {shlex.quote(mounts)} _ "${{E[@]}}" bash -c {shlex.quote(run)}'
+
+
 # The rustc of a batch. cargo starts nothing new after a compile error and has no --keep-going for tests; but
 # nothing is built from a test harness, so when one does not compile, this leaves a file with the errors where
 # its executable would be and lets cargo go on. build() reads and removes it, so that the next build tries again.
@@ -1024,6 +1123,19 @@ def uniting(src, here=LIGHT_PART):
 LEAF_MARK = b"#!/bin/false not compiled\n"
 LEAF_RUSTC = """#!/bin/bash
 rustc=$1; shift
+# Use a strict cache entry only if it compiled. On failure, the same
+# compiler and lint cap as the ordinary batch decide. Never cache harnesses.
+if [[ -n $DWW_SCCACHE && " $* " != *" --test "* && " $* " != *" incremental="* ]]; then
+    case " $* " in
+        *" --cap-lints "*|*" --cap-lints="*) exec "$DWW_SCCACHE" "$rustc" "$@" ;;
+    esac
+    diag=$(mktemp "${SCCACHE_SERVER_UDS%/*}/diag.XXXXXXXX") || exit 1
+    trap 'rm -f "$diag"' EXIT
+    "$DWW_SCCACHE" "$rustc" "$@" 2>"$diag"; rc=$?
+    if [ "$rc" != 1 ]; then cat "$diag" >&2; exit "$rc"; fi
+    rm -f "$diag"
+    trap - EXIT
+fi
 case " $* " in *" --cap-lints "*|*" --cap-lints="*) ;; *) set -- "$@" --cap-lints warn ;; esac
 case " $* " in *" --test "*) ;; *) exec "$rustc" "$@" ;; esac
 name= dir= extra= prev=
@@ -1079,6 +1191,7 @@ def build(src, commit, gates, d, crates, ws, last):
     Returns {(package id, features, kind, name): executable}, what did not compile under the same keys,
     {crate: kinds that failed} for libraries, and the packages that compiled."""
     groups, exe, err, libs, compiled = {}, {}, {}, {}, set()
+    shared = share_rust(ROOT)
     unite = uniting(src)
     for g in gates:
         if g.get("cmd"):
@@ -1138,9 +1251,16 @@ def build(src, commit, gates, d, crates, ws, last):
             sel += [x for t in sorted(want) if t[0] != "lib" for x in (f"--{t[0]}", t[1])] + (["--features", feat] if feat else [])
             lg = d / f"build-{n}.{k}.log"
             doing("batch", f"building {what}{' with ' + feat if feat else ''} at {commit[:9]}{f', again without {len(said)} that failed' if said else ''}")
-            quick = "" if man != "Cargo.toml" or not LIGHT_PART else " --config profile.test.incremental=false" + "".join(
+            cached = shared and man == "Cargo.toml" and not feat and (not LIGHT_PART or bool(same))
+            quick = "" if cached or man != "Cargo.toml" or not LIGHT_PART else " --config profile.test.incremental=false" + "".join(
                 f" --config profile.test.package.{c}.incremental=true" for c in QUICK if c in ws.member)
             cmd = f"{same[0] if same else 'cargo'} test{same[1] if same else ''}{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
+            # Queue the compiled path even when Redis is unavailable. An
+            # executable can outlive both this checkout and the opt-in switch.
+            for g in gs:
+                g["shared_rust"] = cached
+            if cached:
+                cmd = cache_batch(cmd, src)
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
                                 BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(target_of(man)), **({"RUSTC": same[2]} if same else {})},
                                 "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=(100 if testing() else 400) if LIGHT_PART else 250)
@@ -1152,6 +1272,9 @@ def build(src, commit, gates, d, crates, ws, last):
                     continue
                 e = json.loads(l)
                 if e.get("reason") == "compiler-artifact":
+                    # metadata was queried outside this invocation's private mount.
+                    if cached:
+                        e["package_id"] = host_package_id(e["package_id"], src)
                     ks = e["target"]["kind"]
                     kind = "lib" if any("lib" in x or x == "proc-macro" for x in ks) else ks[0]
                     compiled.add(e["package_id"])
@@ -1424,6 +1547,19 @@ def cause(why):
     return re.sub(r"0x[0-9a-f]+|[0-9a-f]{12,}|\d+", "#", re.sub(r"/\S*/", "", m[1]))[:110] if m else re.sub(r":\d+$", "", place)
 
 
+def host_package_id(pid, src):
+    prefix = "path+file:///w/dww"
+    if pid.startswith((prefix + "/", prefix + "#")):
+        return "path+" + src.as_uri() + pid[len(prefix):]
+    return pid
+
+
+def test_alias(src, shared):
+    # env!("CARGO_MANIFEST_DIR") survives inside a test executable, even
+    # one queued before rollback. Point it at the same snapshot as the gate.
+    return f"mount --bind {shlex.quote(str(src))} /w/dww && " if shared else ""
+
+
 class View:
     """The batch's tree, executables and Solana programs as they are now, in hard links, mounted for a test over the paths
     the tests were compiled with. What replaces a file there afterwards makes a new one and leaves the link alone: git, rsync,
@@ -1450,8 +1586,8 @@ class View:
         x = Path(x)
         return str(self.at / "debug" / x.relative_to(GATE / "target/debug")) if x.is_relative_to(GATE / "target/debug") else str(x)
 
-    def inside(self, cmd, cwd):
-        mount = (f"mount --bind {self.at}/src {GATE}/src && mount --bind {self.at}/debug {GATE}/target/debug && cd {shlex.quote(str(cwd))} "
+    def inside(self, cmd, cwd, shared=False):
+        mount = (test_alias(self.at / "src", shared) + f"mount --bind {self.at}/src {GATE}/src && mount --bind {self.at}/debug {GATE}/target/debug && cd {shlex.quote(str(cwd))} "
                  '&& exec bash -c "$1"')
         return f"exec unshare -m bash -c {shlex.quote(mount)} _ {shlex.quote(cmd)}"
 
@@ -1493,11 +1629,11 @@ def drop_trees():
             shutil.rmtree(t, ignore_errors=True)
 
 
-def enter(tree, cmd, cwd):
+def enter(tree, cmd, cwd, shared=False):
     """`cmd` with a kept tree mounted over the paths its executables were compiled with. hbox's loop is not root there: sudo mounts, and then the
     command is this user's again, with the environment it had."""
     debug = GATE / "target/debug"
-    mounts = " && ".join([f"mount --bind {tree}/src {GATE}/src"] + [f"mount --bind {debug}/{d} {tree}/debug/{d}" for d in ("build", "deps")]
+    mounts = test_alias(tree / "src", shared) + " && ".join([f"mount --bind {tree}/src {GATE}/src"] + [f"mount --bind {debug}/{d} {tree}/debug/{d}" for d in ("build", "deps")]
                          + [f"mount --rbind {tree}/debug {debug}", f"cd {shlex.quote(str(cwd))}"])
     if LIGHT_PART:
         return f"exec unshare -m bash -c {shlex.quote(mounts + ' && exec bash -c "$1"')} _ {shlex.quote(cmd)}"
@@ -1580,13 +1716,15 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
         # The browser worker’s slow queue retains both the source tree and this batch's SBF images.
         env |= {"BROWSER_TOOLS": str(ROOT / "tools/browser"), "BROWSER_STAGE": str(tree / "browser"),
                 "SOURCE_REPO": str(GIT), "SOURCE_COMMIT": g["commit"], "CARGO_TARGET_DIR": str(GATE / "target/browser")}
+    shared = g.get("shared_rust", False)
     if view:
-        cmd = view.inside(cmd, src / g["dir"])
+        cmd = view.inside(cmd, src / g["dir"], shared)
     if tree and not on:
-        cmd = enter(tree, cmd, src / g["dir"])
+        cmd = enter(tree, cmd, src / g["dir"], shared)
     if on:                                           # a directory of AWAY_AT/run with the executables and Solana programs. A mount shows all at the paths of this machine
         # Each has a network of its own, loopback alone: two gates of the node's process tests took one port, and one was red for that.
-        go = (f"exec bwrap --unshare-pid --unshare-net --dev-bind / / --proc /proc --tmpfs /home --bind /home/ember /home/ember --dir {GATE} --bind {AWAY_AT}/trees/{tree.name}/src {GATE}/src --bind {AWAY_AT}/trees/{tree.name}/debug {GATE}/target/debug --bind {AWAY_AT}/run {HEAVY_BINS} "
+        alias = f"--bind {AWAY_AT}/trees/{tree.name}/src /w/dww " if shared else ""
+        go = (f"exec bwrap --unshare-pid --unshare-net --dev-bind / / --proc /proc --tmpfs /home --bind /home/ember /home/ember --dir {GATE} {alias}--bind {AWAY_AT}/trees/{tree.name}/src {GATE}/src --bind {AWAY_AT}/trees/{tree.name}/debug {GATE}/target/debug --bind {AWAY_AT}/run {HEAVY_BINS} "
               f"--bind {AWAY_AT}/admissions {ROOT}/admissions --die-with-parent --chdir {shlex.quote(str(src / g['dir']))} env TMPDIR={AWAY_AT}/tmp "
               + " ".join(shlex.quote(f"{k}={v}") for k, v in env.items()) + f" bash -c {shlex.quote(cmd)}\n")
         away(f"cat > {AWAY_AT}/run/{on}/go.sh", go)
@@ -1691,7 +1829,10 @@ def run_merged(src, gs, lg, who, view):
     whose tests came to an end; a gate missing there has to be run by itself. So does one with a failed test
     whose output is not there: the harness prints that after the last test, and a run killed before it has none."""
     g0 = gs[0]
-    names = subprocess.run([view.exe(g0["exes"][0]), "--list", "--format", "terse"], cwd=src / g0["dir"], capture_output=True, text=True, timeout=120,
+    discover = [view.exe(g0["exes"][0]), "--list", "--format", "terse"]
+    if g0.get("shared_rust"):
+        discover = ["bash", "-c", view.inside(shlex.join(discover), src / g0["dir"], True)]
+    names = subprocess.run(discover, cwd=src / g0["dir"], capture_output=True, text=True, timeout=120,
                            env=dict(os.environ, CARGO_MANIFEST_DIR=str(src / g0["dir"]))).stdout
     names = [l[:-6] for l in names.splitlines() if l.endswith(": test")]
     want = {g["id"]: {n for n in names if not g["filters"] or any(f in n for f in g["filters"].split())} for g in gs}
@@ -2462,7 +2603,7 @@ def queue(g, c, bid, seq, behind=None, view=None):
         for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
             os.link(x, HEAVY_BINS / own / "sbf" / x.name)
         (HEAVY_BINS / own / "tree").write_text(f"{bid}-{c[:9]}")
-    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd", "bins")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "absent": g.get("absent", []), "older": g.get("older", "")}
+    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd", "bins", "shared_rust")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "absent": g.get("absent", []), "older": g.get("older", "")}
 
 
 def may_name(rq, f):

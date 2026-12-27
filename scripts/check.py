@@ -748,6 +748,8 @@ def run_it(v, req):
             at = shlex.quote(str(W / "rust/src" / d / ".lake"))
             inner += (f'install -d -o {os.getuid()} -g {os.getgid()} {at}; mount -t overlay overlay -o '
                       + shlex.quote(f"volatile,lowerdir={lean}/src/{d}/.lake,upperdir={v}/lake{i}u,workdir={v}/lake{i}w") + f' {at}; ')
+    if req["do"] in ("cargo", "test") and info.get("shared"):
+        inner += I.cache_mounts(W / "rust/src", Path("/home/hbox")) + " || exit 1; "
     inner += 'shift 3; exec "$@"'
     argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, WEIGHT[size(req | {"began": None})],
                  [*NEW_MOUNTS, "bash", "-c", inner, "_", ":".join(info["layers"]) if POOL else str(gen), str(v), str(W / req["kind"]),
@@ -921,7 +923,7 @@ def pass_on(pipe, src, cwd, lost, keep=None):
                 lost.add(str(q.relative_to(src)))
 
 
-def guard_cargo(src, argv, marker, seconds):
+def guard_cargo(src, argv, marker, seconds, shared=False):
     """Interpose after overlays, including for cargo calls in a shell command."""
     if REPO:
         return argv
@@ -942,7 +944,18 @@ def guard_cargo(src, argv, marker, seconds):
         remote = json.loads((BASE / "emit-remote.json").read_text())
         settings += [f"EMIT_REMOTE={remote['store']}", f"EMIT_RSH={remote['rsh']}"]
     return ["env", *settings, f"EMIT_BLOCKED={marker}", f"EMIT_LIMIT={max(1, min(120, int(seconds) - 5))}",
-            "bash", str(src / "scripts/emit-all"), *guard, "--", *argv]
+            "bash", str(src / "scripts/emit-all"), *guard, "--", *cargo_args(shared, argv)]
+
+
+def cargo_args(shared, argv):
+    # commands() runs structured check/test requests from the workspace root.
+    # Leave shell commands, custom toolchains and working directories alone.
+    if not shared or argv[:2] not in (["cargo", "check"], ["cargo", "test"]):
+        return argv
+    # Under /w/dww Cargo cannot see the desk's parent .cargo/config.toml.
+    # It pins rustc and enables workspace feature unification, including alloc.
+    cargo = Path("/home/hbox/.rustup/toolchains") / CARGO / "bin/cargo"
+    return ["bash", "-c", I.CACHE_BUILD, "_", str(cargo), argv[1], "--config", str(W / ".cargo/config.toml"), *argv[2:]]
 
 
 def work(v):
@@ -987,7 +1000,7 @@ def work(v):
                 print(f"check: {shlex.join(argv)}" + (f"  (in {cwd.relative_to(src)})" if cwd != src else ""), flush=True)
                 left = req["limit"] * 60 - (time.time() - t0)
                 marker = v / "emit-blocked"
-                argv = guard_cargo(src, argv, marker, left)
+                argv = guard_cargo(src, argv, marker, left, req["info"].get("shared"))
                 p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
                 t = threading.Thread(target=pass_on, args=(p.stdout, src, cwd, lost), daemon=True)
                 t.start()
@@ -1005,7 +1018,7 @@ def work(v):
                 if r == 124:
                     break
             head, behind = tip()
-            res |= {"status": "green" if rc == 0 else "timeout" if rc == 124 else "red", "rc": rc if rc > 0 else 128 - rc, "commit": at, "behind": None if req["at"] else behind}
+            res |= {"status": "green" if rc == 0 else "timeout" if rc == 124 else "red", "rc": rc if rc >= 0 else 128 - rc, "commit": at, "behind": None if req["at"] else behind}
             res["lost"] = sorted(lost)
             if res["status"] == "green" and req["do"] == "test" and "ran" in BUILT and "ended" not in BUILT:
                 res |= {"status": "no-test-matched", "rc": 1, "note": f"no test ran: nothing in {' '.join(req['crate'] + req['target'])} that is not ignored has {' or '.join(req['filters'])} in its name"}
@@ -1080,7 +1093,7 @@ def joint(v, req, src, at, res, t0):
         if req["do"] == "test":
             argv = [*argv[:3], "--no-fail-fast", *argv[3:]]
         marker = v / "emit-blocked"
-        argv = guard_cargo(src, argv, marker, req["limit"] * 60 - (time.time() - t0))
+        argv = guard_cargo(src, argv, marker, req["limit"] * 60 - (time.time() - t0), req["info"].get("shared"))
         p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         said = []
         pass_on(p.stdout, src, cwd, set(), said)
@@ -1192,7 +1205,7 @@ def emitting():
         return False
 
 
-def step(name, cmd, cwd, mem, limit_s, weight=300, env=None, share=None):
+def step(name, cmd, cwd, mem, limit_s, weight=300, env=None, share=None, shared=False):
     """A follower's build in the service's slice. (exit code, seconds, its log). With `share`, that is called every
     two minutes meanwhile, to snapshot what is built so far: cargo and Lake take a tree caught in the middle of a
     build as they take one after a crash, and build again what was not finished."""
@@ -1202,8 +1215,13 @@ def step(name, cmd, cwd, mem, limit_s, weight=300, env=None, share=None):
     while min(free_gb("/"), free_gb(W)) < FLOOR_GB:
         log(f"{name}: waiting, {free_gb('/')} GB free on /, {free_gb(W)} in the image")
         time.sleep(60)
-    argv = scope(f"dwwfollow-{name}-{os.getpid()}-{int(t0)}", mem, limit_s, weight,
-                 as_user(["env", "-i", *(f"{k}={x}" for k, x in e.items()), "bash", "-c", f"cd {shlex.quote(str(cwd))} && {cmd}"]))
+    call = ["bash", "-c", f"cd {shlex.quote(str(cwd))} && {cmd}"]
+    if shared:
+        call = cargo_args(True, shlex.split(cmd))
+    argv = as_user(["env", "-i", *(f"{k}={x}" for k, x in e.items()), *call])
+    if shared:
+        argv = [*NEW_MOUNTS, "bash", "-c", I.cache_mounts(cwd, Path(e["HOME"])) + ' && exec "$@"', "_", *argv]
+    argv = scope(f"dwwfollow-{name}-{os.getpid()}-{int(t0)}", mem, limit_s, weight, argv)
     while not SECOND and int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20 < 20 + claimed():
         time.sleep(5)                                         # under 12 the machine ends compilers, the lanes' first
     while REPO and emitting():                                # the other repository's builds do not start beside an emission
@@ -1275,18 +1293,19 @@ def rust_loop():
         try:
             fetch()
             c = emitted_commit()
-            now = (c, (W / "extra").stat().st_mtime, (I.LOOP / "emitted.json").stat().st_mtime)
+            shared = not POOL and not REPO and I.share_rust(BASE)
+            now = (c, (W / "extra").stat().st_mtime, (I.LOOP / "emitted.json").stat().st_mtime, shared)
             if now == done or heard_of() and time.time() - STATE.get("rust_at", 0) < 1200:      # on hbox once in 20 minutes: what is asked here needs hbox itself, and a red goes on at the tip
                 time.sleep(10)
                 continue
             STATE["rust_at"] = time.time()
             I.checkout(src, c)
             verified = artifacts(src, c)
-            rc, s, lg = step("rust-lib", "cargo check --locked --workspace --lib --keep-going", src, 24, 3600, weight=2000)
+            rc, s, lg = step("rust-lib", "cargo check --locked --workspace --lib --keep-going", src, 24, 3600, weight=2000, shared=shared)
             red = failed(lg) or (["the workspace"] if rc else [])
             STATE["good"] = STATE["good"] if red else c
             ws = I.Workspace.of(src, "Cargo.toml", c)
-            info = {"matched": verified, "red": red, "good": STATE["good"], "closure": {n: ws.closure(n) for n in ws.member}, "dir": {n: ws.dir(i) for n, i in ws.member.items()},
+            info = {"matched": verified, "shared": shared, "red": red, "good": STATE["good"], "closure": {n: ws.closure(n) for n in ws.member}, "dir": {n: ws.dir(i) for n, i in ws.member.items()},
                     "errors": "\n".join(re.findall(r"^error.*\n.*-->.*", lg.read_text(errors="replace"), re.M)[:20])}
 
             def share():
@@ -1302,7 +1321,7 @@ def rust_loop():
                 continue
             if not heard_of() and time.time() - STATE["all_at"] > 2700 and STATE["tests"]:
                 STATE["all_at"] = time.time()
-                rc, s, lg = step("rust-all", "cargo check --locked --workspace --all-targets --keep-going", src, 32, 3600, weight=50)
+                rc, s, lg = step("rust-all", "cargo check --locked --workspace --all-targets --keep-going", src, 32, 3600, weight=50, shared=shared)
                 STATE["rust"] = {"status": "no-artifact-yet" if rc and I.only_lacks(lg) else "red" if rc else "green", "secs": s, "peak": 0, "log": str(lg), "commit": c, "red": failed(lg)}
             else:
                 crates = {g["crate"] for g in I.gate_rows(src) if not g.get("bad") and g["target"] == "lib" and not g["features"] and ":" not in g["crate"]}
@@ -1313,7 +1332,7 @@ def rust_loop():
                     return names | {n for n in crates if dirs & set(info["closure"].get(n, []))}
                 bad = without({x.split(" ")[0] for x in red if x.endswith("(lib)")})
                 for _ in range(5):
-                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, weight=1000, share=share)      # each check that runs a test starts from this
+                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, weight=1000, share=share, shared=shared)      # each check that runs a test starts from this
                     more = {m[1] for m in I.FAILED.finditer(lg.read_text(errors="replace"))} - bad
                     if not rc or not more:
                         break

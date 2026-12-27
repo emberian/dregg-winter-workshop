@@ -39,12 +39,8 @@ def main(args):
                CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
     env.update({k: v for k, v in I.BUILD_ENV.items() if k.startswith("CARGO_PROFILE_")})
     env.pop("CARGO_INCREMENTAL", None)
-    profile = ["--config", "profile.dev.incremental=false", "--config", "profile.test.incremental=false"]
-    for crate in I.QUICK:
-        for mode in ("dev", "test"):
-            profile += ["--config", f"profile.{mode}.package.{crate}.incremental=true"]
     lock = [] if "--locked" in opts or "--frozen" in opts else ["--locked"]
-    os.execve(cargo, [cargo, verb, *lock, *shlex.split(flags), *profile, *rest], env)
+    os.execve(cargo, [cargo, verb, *lock, *shlex.split(flags), *I.UNIFIED_PROFILE, *rest], env)
 
 
 if __name__ == "__main__":

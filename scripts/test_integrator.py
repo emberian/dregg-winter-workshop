@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The Rust test desk consumes both emitted books and separately built Solana programs."""
+import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,6 +14,78 @@ else:
     import check
 
 I = check.I
+
+
+class SharedRust(unittest.TestCase):
+    def test_metadata_uses_the_host_tree(self):
+        tree = Path("/srv/batch/src")
+        for suffix in ("#root@1", "/member#member@1"):
+            self.assertEqual(I.host_package_id("path+file:///w/dww" + suffix, tree), f"path+{tree.as_uri()}{suffix}")
+        for pid in ("path+file:///w/dwwn/crate#x", "registry+https://example.org#x"):
+            self.assertEqual(I.host_package_id(pid, tree), pid)
+
+    def test_gate_paths_follow_the_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d) / "snapshot"
+            cmd = I.enter(tree, "true", Path(d))
+            self.assertNotIn("/w/dww", cmd)
+            self.assertIn(f"mount --bind {tree}/src /w/dww", I.enter(tree, "true", Path(d), True))
+
+    def test_checks_and_joined_tests_keep_their_arguments(self):
+        for argv in (["cargo", "check", "--locked", "--lib"],
+                     ["cargo", "test", "--locked", "--no-fail-fast", "--", "filter with spaces", "--exact"]):
+            self.assertEqual(check.cargo_args(False, argv), argv)
+            call = check.cargo_args(True, argv)
+            self.assertTrue(call[4].endswith(f"/{I.UNITING}/bin/cargo"))
+            self.assertEqual(call[5:6] + call[8:], argv[1:])
+            self.assertEqual(call[6:8], ["--config", str(check.W / ".cargo/config.toml")])
+        script = ["bash", "-c", "cargo +other check"]
+        self.assertEqual(check.cargo_args(True, script), script)
+        self.assertEqual(check.cargo_args(True, ["cargo", "+other", "test"]), ["cargo", "+other", "test"])
+
+    def test_guard_sees_original_cargo_before_cached_execution(self):
+        argv = ["cargo", "test", "--locked", "-p", "dregg-tab", "--", "literal filter"]
+        with tempfile.TemporaryDirectory() as d, patch.object(check, "REPO", ""), patch.object(check, "BASE", Path(d)):
+            src = Path(d)
+            marker = src / "reason"
+            self.assertEqual(check.guard_cargo(src, argv, marker, 60, True), ["false"])
+            self.assertTrue(marker.exists())
+            wrapper = src / "scripts/emit-bin/cargo"
+            wrapper.parent.mkdir(parents=True)
+            wrapper.touch(mode=0o755)
+            for name in ("emit-all", "emit_cache.py", "check-artifacts"):
+                (src / "scripts" / name).touch()
+            call = check.guard_cargo(src, argv, marker, 60, True)
+            self.assertEqual(marker.read_text(), "generation guard did not start")
+            i = call.index("--guard-cargo")
+            self.assertEqual(json.loads(call[i + 1]), argv)
+            self.assertEqual(call[i + 2:], ["--", *check.cargo_args(True, argv)])
+
+    def test_profile_only_keeps_quick_edits_incremental(self):
+        args = I.UNIFIED_PROFILE
+        self.assertEqual(args[::2], ["--config"] * (len(args) // 2))
+        expected = {f"profile.{p}.incremental=false" for p in ("dev", "test")}
+        expected |= {f"profile.{p}.package.{c}.incremental=true" for c in I.QUICK for p in ("dev", "test")}
+        self.assertEqual(set(args[1::2]), expected)
+        self.assertEqual(len(args), len(expected) * 2)
+
+    def test_broken_harness_cannot_reuse_an_older_executable(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rustc, exe = root / "rustc", root / "probe-abc"
+            error = '{"level":"error","message":"failure","rendered":"error: planted failure"}'
+            rustc.write_text(f"#!/bin/bash\necho '{error}' >&2\nexit 1\n")
+            rustc.chmod(0o755)
+            exe.write_text("old")
+            kept = root / "kept"
+            os.link(exe, kept)
+            env = dict(os.environ, DWW_SCCACHE="/bin/true", TMPDIR=d)
+            p = subprocess.run(["bash", "-c", I.LEAF_RUSTC, "_", rustc, "--crate-name", "probe", "--test",
+                                "--out-dir", root, "-C", "extra-filename=-abc"], env=env, capture_output=True)
+            self.assertEqual(p.returncode, 0)
+            self.assertIn("planted failure", I.not_compiled(exe))
+            self.assertFalse(exe.exists())
+            self.assertEqual(kept.read_text(), "old")
 
 
 class GateResults(unittest.TestCase):
