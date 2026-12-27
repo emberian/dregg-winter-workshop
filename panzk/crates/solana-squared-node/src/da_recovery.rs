@@ -153,18 +153,11 @@ impl Recovered {
 
     pub fn shielded(&self, pool: &PoolEnv, inst: Root) -> Result<(History, Shielded), String> {
         let told = self.notes.as_ref().ok_or("no shielded history in the recovered batches")?;
-        let hash = |s: &String| crate::config::decode_hex_exact::<32>("commitment", s);
-        let leaves = told.leaves.iter().map(hash).collect::<Result<Vec<_>, _>>()?;
-        let anchors = told.anchors.iter().map(hash).collect::<Result<Vec<_>, _>>()?;
-        let spent = told.spent.iter().map(|(n, e)| hash(n).map(|h| (h, *e))).collect::<Result<Vec<_>, _>>()?;
-        let mut s = Shielded::restore(pool.shielded, inst, pool.notes, 0, &leaves, anchors, &spent, told.epoch)?;
-        s.restore_pending(self.pending.clone());
-        s.restore_reserve(self.reserve);
-        let root = self.ledger.get(&pool.notes).and_then(Account::as_vk).and_then(|v| narrow(&v.commitment));
-        if root != Some(s.commitment()) {
-            return Err("shielded history differs from frozen account".into());
-        }
-        Ok((History::of(told)?, s))
+        let history = History::from_coded(told, self.reserve, &self.pending)?;
+        let root = self.ledger.get(&pool.notes).and_then(Account::as_vk).and_then(|v| narrow(&v.commitment))
+            .ok_or("no private notes account at the frozen root")?;
+        let s = history.account(pool, inst, &root)?;
+        Ok((history, s))
     }
 
     pub fn account(&self, key: &Root) -> Result<Value, String> {

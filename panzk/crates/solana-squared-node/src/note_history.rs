@@ -36,11 +36,15 @@ const HAS_FLOW: u32 = 1 << 31;
 /// The two reserve amounts, then the same sorted (escrow, clearing) pairs
 /// as the account and the frozen path. A snapshot never contains a cap.
 fn flow_bytes(s: &Shielded) -> Vec<u8> {
-    if s.pending().is_empty() && s.reserve() == [0; 2] {
+    encode_flow(s.reserve(), s.pending())
+}
+
+fn encode_flow(reserve: [u64; 2], pending: &BTreeMap<Hash, FlowClear>) -> Vec<u8> {
+    if pending.is_empty() && reserve == [0; 2] {
         return Vec::new();
     }
-    let mut b = s.reserve().map(u64::to_le_bytes).as_flattened().to_vec();
-    for (cm, clear) in s.pending() {
+    let mut b = reserve.map(u64::to_le_bytes).as_flattened().to_vec();
+    for (cm, clear) in pending {
         b.extend(cm);
         b.extend(clear.to_bytes());
     }
@@ -54,6 +58,7 @@ fn flow_state(b: &[u8]) -> Option<([u64; 2], BTreeMap<Hash, FlowClear>)> {
     }
     let mut r = BinReader::new(b);
     let reserve = [r.u64()?, r.u64()?];
+    // Zero is the padding slot. View::add_pending refuses it.
     let mut last = [0; 32];
     while !r.is_empty() {
         let cm = r.fixed::<32>()?;
@@ -142,6 +147,17 @@ impl History {
     pub fn of(t: &Told) -> Result<Self, String> {
         let mut h = History::default();
         h.go_on(t)?;
+        Ok(h)
+    }
+
+    /// Coded batches carry the reserve and pending table after the
+    /// history JSON. Keep them when returning that history to the owner.
+    pub(crate) fn from_coded(t: &Told, reserve: [u64; 2], pending: &BTreeMap<Hash, FlowClear>) -> Result<Self, String> {
+        if !t.flow.is_empty() {
+            return Err("duplicate flow state in coded recovery".into());
+        }
+        let mut h = Self::of(t)?;
+        h.flow = encode_flow(reserve, pending).into();
         Ok(h)
     }
 
@@ -645,6 +661,9 @@ mod tests {
             let v = snapshot(seq, s).with_flow(s).json();
             serde_json::from_value::<Told>(v).unwrap()
         };
+        let coded = History::from_coded(&snapshot(1, &s), s.reserve(), s.pending()).unwrap();
+        assert_eq!(coded.account(&pool, inst, &full).unwrap().shown(), s.shown());
+        assert!(History::from_coded(&told(1, &s), s.reserve(), s.pending()).is_err());
         let mut changed = told(1, &s);
         changed.flow = hex::encode(&flow_bytes(&s)[..16 + 65]);
         assert!(kept.take(&changed, &pool, inst, &full).is_err());
@@ -652,6 +671,13 @@ mod tests {
         twice.extend_from_within(16 + 65..);
         assert!(flow_state(&twice).is_none());
         kept.take(&told(1, &s), &pool, inst, &full).unwrap();
+        let before = kept.to_bytes();
+        let mut other = flow_bytes(&s);
+        other[16 + 32 + 1] ^= 1; // Another well-formed price.
+        assert!(flow_state(&other).is_some());
+        changed.flow = hex::encode(other);
+        assert!(kept.take(&changed, &pool, inst, &full).is_err());
+        assert_eq!(kept.to_bytes(), before);
         // A collection replaces the table. An unchanged leaf now has another path.
         s.restore_pending(BTreeMap::from([(b, c)]));
         let one = s.commitment();
