@@ -11,6 +11,7 @@ Solana² is a validity rollup on Solana, built so that rollups can settle inside
 | Use it: hold SOL, trade, earn, and leave, with little or a lot | [Using Solana² (for traders, whales and participants)](user-manual.md) |
 | Know what is proved and what you still trust | [Architecture and trust](architecture.md) |
 | Know who sees what | [Privacy, path by path](privacy.md) |
+| Run split-key note discovery | [Private note sync](private-note-sync.md) |
 | Run a whole network on one machine, for an hour or to stay | [A local network](localnet.md) |
 | Try one over several machines, break it and take it away again | [A rehearsal over several machines](rehearsal.md) |
 | Run one for other people | [A public network](operating.md) |
