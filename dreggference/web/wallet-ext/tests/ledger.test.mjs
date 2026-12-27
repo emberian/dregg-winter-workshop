@@ -743,7 +743,7 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
     approvedReq = r;
     return {
       name: r.name.name,
-      v2: { record: "deadbeef", signature: "cafebabe", principalPin: "11".repeat(32), nameKey: "22".repeat(50), locatorMessage: "33".repeat(50) },
+      v2: { record: "deadbeef", signature: "cafebabe", principalPin: "11".repeat(32), nameKey: "22".repeat(50), webChallenge: "33".repeat(32) },
     };
   };
   const baseFetch = globalThis.fetch;
@@ -771,19 +771,27 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
   const ledger = new Ledger(wallet, { find: async () => null });
 
   // Refused on proved: true while directoryV2 reports committee_checked (before wallet.approve!).
-  await assert.rejects(ledger.takeName("alice", { attest: async () => "aa".repeat(64) }), /Refusing to submit to directoryV2/);
+  await assert.rejects(ledger.takeName("alice", { mode: "scoped_public" }), /Refusing to submit to directoryV2/);
   assert.equal(approvedReq, null);
 
   // Allowed when directoryV2 reports l1_proof; submits exact Op::Register wire JSON.
   mode = "l1_proof";
-  let seenLoc = null;
-  const entry = await ledger.takeName("alice", {
-    expiry: 900n,
-    attest: async loc => { seenLoc = loc; return "99".repeat(64); },
-  });
+  const entry = await ledger.takeName("alice", { expiry: 900n });
   assert.equal(entry.seq, "2");
   assert.equal(approvedReq.name.v2.slot, "7");
   assert.equal(approvedReq.name.v2.expiry, "900");
-  assert.equal(seenLoc, "33".repeat(50));
-  assert.deepEqual(submitted, { op: "register", record: "deadbeef", signature: "cafebabe", attestation: "99".repeat(64) });
+  assert.equal(approvedReq.name.v2.toprfKeyCommit, undefined);
+  assert.deepEqual(submitted, { op: "register", record: "deadbeef", signature: "cafebabe", attestation: null });
+  assert.match(entry.detail, /@1{64}\/alice/);
+  submitted = null;
+  await assert.rejects(ledger.takeName("alice", { mode: "scoped_secret", salt: "42".repeat(32), proof: "aa" }), /own proof/);
+  await assert.rejects(ledger.takeName("alice", { mode: "global_handle" }), /paid L1/);
+  assert.equal(submitted, null);
+  await ledger.takeName("alice", { mode: "web_attested", recordSeq: 2n, proveWeb: async (challenge, record) => {
+    assert.equal(challenge, "33".repeat(32));
+    assert.equal(record, "deadbeef");
+    return "profile proof";
+  } });
+  assert.equal(submitted.attestation, "profile proof");
+  assert.equal(approvedReq.name.v2.toprfKeyCommit, "55".repeat(50));
 });

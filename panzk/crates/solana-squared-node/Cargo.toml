@@ -95,7 +95,7 @@ solana2-wallet = { path = "../../../dreggference/web/wallet-ext/wallet-wasm" }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 dsig-lastproof = { path = "../../../dsig-v2/crates/dsig-lastproof" }
 # A corrupt member's leaks (`blind_seq::Member::leak`).
-panzk-zkvm = { workspace = true, features = ["deterministic-testing"] }
+panzk-zkvm = { workspace = true, features = ["deterministic-testing", "session-fixtures"] }
 # A committee of Ethereum made up for a test signs with it.
 blst = "0.3.16"
 

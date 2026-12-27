@@ -4,7 +4,7 @@
 //! their combined commitment once at the end of a batch. A light reader
 //! checks the account opening under the certified batch header.
 //!
-//! For a compact name, every member reconstructs the owner and notary
+//! For a compact name, every member reconstructs the owner and locator
 //! checks and checks the registered Mosaic rows for the directory action.
 //! [`v2`] also checks the compact tables before closing. Legacy uploads,
 //! the studio and doors have their own rules. Members replay those too.
@@ -338,6 +338,8 @@ impl Outcome {
 #[derive(Clone, Default)]
 pub struct Book {
     v2_ops: Vec<Vec<u8>>,
+    /// In execution order, carried into both trial and final seals.
+    payouts: Vec<Root>,
     v2_expiry: bool,
     /// What came of what L1 ordered, by what each upload goes by ([`oblivious_naming::forced::upload`]).
     ordered: Vec<([u8; 32], Outcome)>,
@@ -427,13 +429,16 @@ impl Book {
 
     /// Take in the entry at `place` of L1's queue, which is for the directory, in the ledger's slot `slot`. Where it makes an upload whole, the name is registered here, before any action of
     /// the batch: whoever makes the batch cannot fill it with other names first, and [`Self::room`] is not asked.
-    pub fn ordered(&mut self, names: &mut Arc<Names>, payload: &[u8], place: u64, slot: u64, profile: BinZkProfile) {
+    pub fn ordered(&mut self, names: &mut Arc<Names>, payload: &[u8], place: u64, slot: u64, profile: BinZkProfile, deposit: (Root, u64)) {
+        let paid = names.v2.setup.as_ref().and_then(|s| s.lease.as_ref())
+            .is_some_and(|fee| deposit == (key_of(&fee.treasury), fee.lamports));
         let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
-        match dir.take_forced(payload, place, slot) {
+        match dir.take_inbox(payload, place, slot, paid) {
             Taken::Nothing => return,
-            Taken::Compact(id, payload) => {
+            Taken::Compact(id, payload, lease) => {
+                let came = if lease { v2::Came::Paid } else { v2::Came::L1 };
                 let before = names.v2.machine.receipts().len();
-                let what = match self.v2(names, &[0; 32], slot, &payload, true) {
+                let what = match self.v2(names, &[0; 32], slot, &payload, Some(came)) {
                     Ok(_) if names.v2.machine.receipts().len() == before => Outcome::Done,
                     _ => Outcome::Refused,
                 };
@@ -478,7 +483,7 @@ impl Book {
         } else {
             names.dir.directory_root()
         };
-        Self::seal_root(names, &root, studio, doors, batch, seq)
+        self.seal_root(names, &root, studio, doors, batch, seq)
     }
 
     /// Apply the same ledger steps to a trial batch without copying or advancing the directory.
@@ -497,20 +502,28 @@ impl Book {
         } else {
             names.dir.directory_root()
         };
-        Self::seal_root(names, &root, studio, doors, batch, seq)
+        self.seal_root(names, &root, studio, doors, batch, seq)
     }
 
-    fn seal_root(names: &Names, root: &oblivious_naming::DirectoryRoot, studio: &Studio, doors: &[u8; 32], batch: &mut Batch, seq: u64) -> Result<(), String> {
+    fn seal_root(&self, names: &Names, root: &oblivious_naming::DirectoryRoot, studio: &Studio, doors: &[u8; 32], batch: &mut Batch, seq: u64) -> Result<(), String> {
         let digest = ledger::names(root, &names.mail().0, names.sent);
         let state = commitment_of(&digest, studio, doors);
         let key = account();
         let v = held(batch.ledger()).ok_or("this ledger does not begin with the directory's account")?;
         let nonce = v.nonce;
         let vk = narrow(&v.vk).ok_or("the directory's key")?;
+        let salt = if self.payouts.is_empty() {
+            [seq, SALT, 0, 0]
+        } else {
+            // The shield verifier fixes the payment salt to the note and
+            // box nonce. Bind those transactions into the directory side.
+            step::chain(&[[seq, SALT, nonce, batch.ledger().slot], *batch.instance(),
+                key, narrow(&v.commitment).ok_or("directory commitment")?, state, step::chain(&self.payouts)])
+        };
         let current = keys(nonce);
         let now = current.candidates().find(|k| k.vk() == vk).ok_or("the directory's account is not under a key of its own")?;
         if !due(nonce) {
-            return step(batch, key, state, seq, now);
+            return step(batch, key, state, salt, now);
         }
 
         let no_place = "no next key of the directory's account has a place";
@@ -518,7 +531,7 @@ impl Book {
         let next = generation.candidates().find(|k| batch.may_change(&key, &k.vk(), nonce)).ok_or(no_place)?;
         let by = now.changes(&key, &next.vk(), nonce, batch.instance()).ok_or("the directory's account has no change of key left")?;
         batch.change_key(key, next.vk(), by).map_err(|e| format!("{e:?}"))?;
-        step(batch, key, state, seq, next)
+        step(batch, key, state, salt, next)
     }
 
     /// What of this goes into the batch's data: blocks of four words, of which the last ends in a mark and the number of words before the two.
@@ -556,9 +569,8 @@ impl Book {
 }
 
 /// Move the directory's account to `state`. It has no lamports and pays no fee.
-fn step(batch: &mut Batch, key: Root, state: Root, seq: u64, signer: &Keys) -> Result<(), String> {
+fn step(batch: &mut Batch, key: Root, state: Root, salt: Root, signer: &Keys) -> Result<(), String> {
     let moves = Moves::lamports(0);
-    let salt = [seq, SALT, 0, 0];
     let tx = tx_of(&salt, &[], std::iter::once(key));
     let digest = batch.leg_digest(&tx, &key, &state, &moves).ok_or("the directory's account")?;
     let v = held(batch.ledger()).ok_or("the directory's account")?;
@@ -713,7 +725,7 @@ mod tests {
         };
         let mut names = Arc::new(Names::new(&inst).unwrap());
         let mut book = Book { acts: MOST, ..Book::default() };
-        let take = |book: &mut Book, names: &mut Arc<Names>, entries: &[Vec<u8>]| entries.iter().for_each(|e| book.ordered(names, e, 5, 5, BinZkProfile::Standard128));
+        let take = |book: &mut Book, names: &mut Arc<Names>, entries: &[Vec<u8>]| entries.iter().for_each(|e| book.ordered(names, e, 5, 5, BinZkProfile::Standard128, ([0; 4], 0)));
         let alice = tx(1, "alice");
         assert!(book.name(&mut names, &alice.to_bytes(), BinZkProfile::Standard128).unwrap_err().contains("all the names"));
         let (first, entries) = upload(&alice.to_bytes()).unwrap();

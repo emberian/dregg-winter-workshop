@@ -2,6 +2,7 @@
 //! Submit through a draft, compare independent member replay, then read the
 //! restored state through the same binary responders used by the HTTP desk.
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 
 #[path = "shared_vault.rs"]
 mod shared_vault;
@@ -47,7 +48,7 @@ fn attest(seed: u8, ctx: &[u8], value: &[u8]) -> Vec<u8> {
     signing_key(seed).sign_internal(&[&framed], &ml_dsa::B32::from([7; 32])).encode().to_vec()
 }
 
-fn cluster(dir: &Path, committee: Option<&ToprfPublicParams>, schedules: Vec<Schedule>) -> (Two, Hash, SigningKey) {
+fn cluster(dir: &Path, committee: Option<&ToprfPublicParams>, schedules: Vec<Schedule>) -> (Two, Hash) {
     let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.join("net")) };
     let m = generate_cluster_configs(&options).unwrap().manifest;
     let env = |i: u8| Env::new(&m, None, &dir.join(i.to_string())).unwrap();
@@ -55,27 +56,42 @@ fn cluster(dir: &Path, committee: Option<&ToprfPublicParams>, schedules: Vec<Sch
     let deposits: Vec<_> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
     let scope = t.state.names.dir.directory_scope();
     let auth = load_ed25519_signing_key(dir.join("net/keys/authority.key")).unwrap();
-    let notary = SigningKey::from_bytes(&[83; 32]);
     let setup = Setup {
-        web_notaries: Some(names::v2::WebNotaries { threshold: 2, keys: [83, 86, 87].map(|i| pk(&SigningKey::from_bytes(&[i; 32]))).to_vec() }),
-        authority: pk(&auth), notary: pk(&notary), fact_notary: hex::encode(signing_key(84).verifying_key().encode()), threshold: schedules.len(), schedules,
+        lease: committee.filter(|p| p.threshold() >= 2).map(|_| names::v2::Lease {
+            treasury: [71; 32], lamports: 101, slots: 1000,
+        }),
+        web: Some(names::v2::WebPolicy {
+            threshold: 2, public_profile_roots: None, earliest: 1_765_151_700, latest: 1_765_152_300,
+            relay_hashes: panzk_zkvm::zktls_oracle::tests::session::profile_pins().iter().map(hex::encode).collect(),
+        }),
+        authority: pk(&auth), threshold: schedules.len(), schedules,
         toprf_key_commit: hex::encode(committee.map_or([0; 50], |p| *p.key_commit())),
         params: committee.map_or_else(String::new, |p| hex::encode(p.to_bytes())),
     };
     let signature = sig(&auth, &setup.message(&scope));
     t.batch(&deposits, vec![item(Op::Configure { setup, signature })], &[]).results[0].as_ref().unwrap();
-    (t, scope, notary)
+    (t, scope)
 }
 
 fn pack(scope: &Hash, mode: u8, key: Digest, encryption: &Hash, record: &LivingPrincipalRecord) -> Vec<u8> {
     seal_living_record(encryption, scope, &key, mode, 0, 0, record, [8; 24]).unwrap()
 }
 
-fn register(scope: &Hash, owner: &Owner, notary: &SigningKey, key: Digest, slots: Vec<RoutedCapSlot>) -> Op {
+fn location(id: u8) -> oblivious_naming::living::ScopeOpening {
+    oblivious_naming::living::NameLocator::ScopedSecret { salt256: [id; 32], path: "pay".into() }
+        .scope_opening().unwrap()
+}
+
+fn scoped(scope: &Hash, owner: &Owner, id: u8, raw: &[u8]) -> Op {
+    let msg = registration_message(scope, raw, None);
+    let signature = owner_sig(owner, &msg, names::v2::OWNER_CONTEXT) + &hex::encode(location(id).prove(&msg));
+    Op::Register { record: hex::encode(raw), signature, attestation: None }
+}
+
+fn register(scope: &Hash, owner: &Owner, id: u8, slots: Vec<RoutedCapSlot>) -> Op {
     let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(owner), edge_label: None, slots };
-    let raw = pack(scope, 0, key, &[6; 32], &record);
-    Op::Register { record: hex::encode(&raw), signature: owner_sig(owner, &registration_message(scope, &raw, None), names::v2::OWNER_CONTEXT),
-        attestation: Some(sig(notary, &names::v2::locator_message(scope, &[0; 50], &raw).unwrap())) }
+    let raw = pack(scope, 0, location(id).key(), &[6; 32], &record);
+    scoped(scope, owner, id, &raw)
 }
 
 fn signed_update(scope: &Hash, signer: &Owner, raw: &[u8]) -> Op {
@@ -83,36 +99,52 @@ fn signed_update(scope: &Hash, signer: &Owner, raw: &[u8]) -> Op {
     Op::Register { record: hex::encode(raw), signature: owner_sig(signer, &msg, od::UPDATE_CONTEXT), attestation: None }
 }
 
-fn web_votes(msg: &Digest) -> String {
-    [("00", 83), ("02", 87)].map(|(seat, seed)| format!("{seat}{}", sig(&SigningKey::from_bytes(&[seed; 32]), msg))).concat()
+fn profile(msg: &Digest) -> names::v2::WebProof {
+    let challenge = names::v2::web_challenge(msg);
+    let t = panzk_zkvm::zktls_oracle::tests::session::profile_get("/.well-known/dregg/bob-aurora.json", &challenge);
+    names::v2::WebProof { origin: "api.oracle.example".into(), handle: "bob-aurora".into(),
+        tag: hex::encode([34; 50]), transcript: B64.encode(t.to_wire_bytes()) }
+}
+
+fn profile_key() -> Digest {
+    web_name_key("api.oracle.example", "bob-aurora", &[34; 50])
 }
 
 #[test]
-fn web_locator_requires_distinct_notaries_on_the_same_statement() {
+fn web_locator_requires_a_proved_exchange_on_the_same_statement() {
     let dir = tempfile::tempdir().unwrap();
     let c = ToprfCommitteeSetup::deal_deterministic(17, 1, 1, &[31; 32]).unwrap();
-    let (mut t, scope, notary) = cluster(dir.path(), Some(&c.public), vec![]);
+    let (mut t, scope) = cluster(dir.path(), Some(&c.public), vec![]);
     let owner = principal(7);
     let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
-    let key = [17; 50];
+    let key = profile_key();
     let raw = pack(&scope, 3, key, &[6; 32], &record);
     let msg = names::v2::locator_message(&scope, c.public.key_commit(), &raw).unwrap();
-    let votes = web_votes(&msg);
+    let evidence = profile(&msg);
     let op = |proof| Op::Register { record: hex::encode(&raw),
         signature: owner_sig(&owner, &registration_message(&scope, &raw, None), names::v2::OWNER_CONTEXT),
         attestation: Some(proof) };
-    let mut web = t.state.names.v2.setup.as_ref().unwrap().web_notaries.clone().unwrap();
-    for bad in [sig(&notary, &msg), votes[..130].to_owned(), votes[..130].repeat(2),
-                format!("{}03{}", &votes[..130], &votes[132..]), web_votes(&[0; 50])] {
+    let proof = serde_json::to_string(&evidence).unwrap();
+    let old_vote = sig(&SigningKey::from_bytes(&[83; 32]), &msg);
+    let mut changed = evidence.clone();
+    changed.handle = "alice".into();
+    for bad in [old_vote.clone(), format!("00{old_vote}01{old_vote}"), serde_json::to_string(&changed).unwrap()] {
         assert!(t.batch(&[], vec![item(op(bad))], &[]).results[0].is_err());
         assert!(t.state.names.v2.machine.entry(&key).is_none());
     }
-    web.threshold = 1;
-    assert!(web.verify(&msg, &votes).is_err());
-    web.threshold = 2;
-    web.keys[1] = web.keys[0];
-    assert!(web.verify(&msg, &votes).is_err());
-    one(&mut t, op(votes));
+    let mut wrong = t.state.names.v2.setup.as_ref().unwrap().clone();
+    let pins = wrong.web.as_mut().unwrap();
+    pins.public_profile_roots = Some(vec!["01".into()]);
+    pins.relay_hashes = (1..=3).map(|i| hex::encode([i; 32])).collect();
+    assert!(evidence.verify(&wrong, &key, &msg).is_err());
+    wrong = t.state.names.v2.setup.as_ref().unwrap().clone();
+    wrong.web.as_mut().unwrap().threshold = 1;
+    assert!(evidence.verify(&wrong, &key, &msg).is_err());
+    let w = wrong.web.as_mut().unwrap();
+    w.threshold = 2;
+    w.relay_hashes[1] = w.relay_hashes[0].clone();
+    assert!(evidence.verify(&wrong, &key, &msg).is_err());
+    one(&mut t, op(proof.clone()));
     let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
     assert_eq!(restored.names.v2.machine.entry(&key).unwrap().mode, od::Mode::WebAttested);
     let replacement = LivingPrincipalRecord { record_seq: 2, principal_pin: owner_pin(&principal(8)), ..record };
@@ -120,7 +152,11 @@ fn web_locator_requires_distinct_notaries_on_the_same_statement() {
     let mut rotate = signed_update(&scope, &owner, &raw);
     assert!(t.batch(&[], vec![item(rotate.clone())], &[]).results[0].is_err());
     let Op::Register { attestation, .. } = &mut rotate else { unreachable!() };
-    *attestation = Some(web_votes(&names::v2::locator_message(&scope, c.public.key_commit(), &raw).unwrap()));
+    *attestation = Some(proof);
+    assert!(t.batch(&[], vec![item(rotate.clone())], &[]).results[0].is_err());
+    let Op::Register { attestation, .. } = &mut rotate else { unreachable!() };
+    let changed = names::v2::locator_message(&scope, c.public.key_commit(), &raw).unwrap();
+    *attestation = Some(serde_json::to_string(&profile(&changed)).unwrap());
     one(&mut t, rotate);
     assert_eq!(t.state.names.v2.machine.entry(&key).unwrap().owner_pin, replacement.principal_pin);
 }
@@ -128,10 +164,18 @@ fn web_locator_requires_distinct_notaries_on_the_same_statement() {
 #[test]
 fn only_the_current_owner_can_rotate_or_update_a_name() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
+    let (mut t, scope) = cluster(dir.path(), None, vec![]);
     let (first, second) = (principal(7), principal(8));
-    let key = [17; 50];
-    one(&mut t, register(&scope, &first, &notary, key, vec![]));
+    let key = location(17).key();
+    let op = register(&scope, &first, 17, vec![]);
+    let mut bad = op.clone();
+    let Op::Register { signature, .. } = &mut bad else { unreachable!() };
+    signature.pop();
+    assert!(t.batch(&[], vec![item(bad)], &[]).results[0].is_err());
+    let other = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&second), edge_label: None, slots: vec![] };
+    let copied = pack(&scope, 0, key, &[6; 32], &other);
+    assert!(t.batch(&[], vec![item(scoped(&scope, &second, 18, &copied))], &[]).results[0].is_err());
+    one(&mut t, op);
 
     let pin = owner_pin(&second);
     let replacement = |record_seq, nonce| {
@@ -159,11 +203,11 @@ fn only_the_current_owner_can_rotate_or_update_a_name() {
 #[test]
 fn forced_registration_and_both_active_readers_use_the_sealed_root() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
+    let (mut t, scope) = cluster(dir.path(), None, vec![]);
     let owner = principal(7);
-    let key = [17; 50];
+    let key = location(17).key();
     let slots = vec![RoutedCapSlot::ShieldedPay { mlkem1024_ek_digest: [4; 32], fmd_detect_tag: [5; 32], pool_home: [6; 32] }];
-    let op = register(&scope, &owner, &notary, key, slots.clone());
+    let op = register(&scope, &owner, 17, slots.clone());
     crate::inclusion::listed(&item(op.clone())).unwrap();
     let (id, parts) = oblivious_naming::forced::upload(&op.encode()).unwrap();
     let mut entries: Vec<Entry> = parts.into_iter().map(|brings| {
@@ -235,13 +279,12 @@ fn forced_registration_and_both_active_readers_use_the_sealed_root() {
 #[test]
 fn a_registration_by_l1_outlasts_the_names_that_register_first() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
-    let sealed = |owner: u8, key: Digest, slot: u64| {
+    let (mut t, scope) = cluster(dir.path(), None, vec![]);
+    let sealed = |owner: u8, id: u8, slot: u64| {
         let owner = principal(owner);
         let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
-        let raw = seal_living_record(&[6; 32], &scope, &key, 0, slot, 0, &record, [8; 24]).unwrap();
-        Op::Register { record: hex::encode(&raw), signature: owner_sig(&owner, &registration_message(&scope, &raw, None), names::v2::OWNER_CONTEXT),
-            attestation: Some(sig(&notary, &names::v2::locator_message(&scope, &[0; 50], &raw).unwrap())) }
+        let raw = seal_living_record(&[6; 32], &scope, &location(id).key(), 0, slot, 0, &record, [8; 24]).unwrap();
+        scoped(&scope, &owner, id, &raw)
     };
     let by_l1 = |op: &Op| {
         let (id, parts) = oblivious_naming::forced::upload(&op.encode()).unwrap();
@@ -252,11 +295,11 @@ fn a_registration_by_l1_outlasts_the_names_that_register_first() {
         (id, entries)
     };
     // Alice seals for five slots ahead and sends all but the last part. Bob's name is in a batch before the one that takes that part in.
-    let (alice, bob) = ([17; 50], [18; 50]);
-    let (id, mut entries) = by_l1(&sealed(7, alice, 5));
+    let (alice, bob) = (location(17).key(), location(18).key());
+    let (id, mut entries) = by_l1(&sealed(7, 17, 5));
     let last = entries.pop().unwrap();
     t.take(entries, vec![], &[]);
-    one(&mut t, sealed(8, bob, 0));
+    one(&mut t, sealed(8, 18, 0));
     let told = names_of(&t.take(vec![last], vec![], &[]).data).unwrap();
     assert_eq!(told.ordered, [(id, names::Outcome::Done)]);
     let state = &t.state.names.v2;
@@ -266,11 +309,11 @@ fn a_registration_by_l1_outlasts_the_names_that_register_first() {
     // The readers' snapshot is of both, with the slots between them empty.
     names::v2::Pins::read(&meta, &scope, &t.state.names.mail().0).unwrap();
 
-    assert!(t.batch(&[], vec![item(sealed(9, [19; 50], 9))], &[]).results[0].is_err());
-    one(&mut t, sealed(9, [19; 50], 6));
+    assert!(t.batch(&[], vec![item(sealed(9, 19, 9))], &[]).results[0].is_err());
+    one(&mut t, sealed(9, 19, 6));
     let far = 7 + names::v2::AHEAD;
     for (key, slot, what) in [([20; 50], 6, names::Outcome::Refused), ([21; 50], far + 1, names::Outcome::Refused), ([22; 50], far, names::Outcome::Done)] {
-        let (id, entries) = by_l1(&sealed(key[0], key, slot));
+        let (id, entries) = by_l1(&sealed(key[0], key[0], slot));
         assert_eq!(names_of(&t.take(entries, vec![], &[]).data).unwrap().ordered, [(id, what)], "slot {slot}");
     }
     let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
@@ -282,11 +325,11 @@ fn a_registration_by_l1_outlasts_the_names_that_register_first() {
 #[test]
 fn a_long_sidecar_takes_its_own_room_and_a_batch_closes_once() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
+    let (mut t, scope) = cluster(dir.path(), None, vec![]);
     let (owner, other) = (principal(7), principal(8));
-    let (first, second) = ([17; 50], [19; 50]);
+    let (first, second) = (location(17).key(), location(19).key());
     let pay = vec![RoutedCapSlot::ShieldedPay { mlkem1024_ek_digest: [4; 32], fmd_detect_tag: [5; 32], pool_home: [6; 32] }];
-    one(&mut t, register(&scope, &owner, &notary, first, pay.clone()));
+    one(&mut t, register(&scope, &owner, 17, pay.clone()));
 
     // The first owner replaces its record with one of sixty-four routes. No notary signs an update.
     let wide: Vec<_> = (0..64).map(|chain_id| RoutedCapSlot::ExternalChainVoucher {
@@ -300,9 +343,7 @@ fn a_long_sidecar_takes_its_own_room_and_a_batch_closes_once() {
     // Another owner's registration is admitted after it, in the next slot.
     let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&other), edge_label: None, slots: pay.clone() };
     let raw = seal_living_record(&[6; 32], &scope, &second, 0, 1, 0, &record, [8; 24]).unwrap();
-    one(&mut t, Op::Register { record: hex::encode(&raw),
-        signature: owner_sig(&other, &registration_message(&scope, &raw, None), names::v2::OWNER_CONTEXT),
-        attestation: Some(sig(&notary, &names::v2::locator_message(&scope, &[0; 50], &raw).unwrap())) });
+    one(&mut t, scoped(&scope, &other, 19, &raw));
     let state = &t.state.names.v2;
     assert_eq!(state.records, [long.clone(), raw.clone()]);
 
@@ -349,12 +390,103 @@ fn a_long_sidecar_takes_its_own_room_and_a_batch_closes_once() {
     assert_eq!(CompactRecordHeaderRow::from_bytes(header).unwrap().open_living(blob, &[6; 32], &scope).unwrap().slots, wide);
 }
 
+/// Run the browser codec and signer, without constructing either the
+/// compact row or the signature on the node.
+fn browser(scope: Hash, secret: bool, seq: u64, slot: u64) -> (Digest, Op) {
+    let job = oblivious_naming::job::Job {
+        secret: [11; 32], random: [seq as u8; 32], scope, guardians: [0; 32], replaces: None,
+        account: [33; 32], solana: [44; 32], payment: [55; 1584], name: "alice".into(),
+    };
+    let mut meta = json!({"slot":slot.to_string(), "expiry":"800", "recordSeq":seq.to_string()});
+    if secret {
+        meta["mode"] = json!("scoped_secret");
+        meta["salt"] = json!(hex::encode([88; 32]));
+    }
+    let meta = serde_json::to_vec(&meta).unwrap();
+    let mut body = b"DRGNV2J1".to_vec();
+    body.extend((meta.len() as u32).to_le_bytes());
+    body.extend(meta);
+    body.extend(job.to_bytes());
+    let value: serde_json::Value = serde_json::from_slice(&solana2_names::prove(&body).unwrap()).unwrap();
+    assert!(value["locatorMessage"].is_null());
+    let field = |key: &str| value[key].as_str().unwrap().to_owned();
+    (names::v2::bytes(&field("nameKey")).unwrap(), Op::Register {
+        record: field("record"), signature: field("signature"), attestation: None,
+    })
+}
+
+#[test]
+fn browser_scopes_register_and_replace_without_a_remote_signer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut t, scope) = cluster(dir.path(), None, vec![]);
+    for (slot, secret) in [(0, false), (1, true)] {
+        let (key, op) = browser(scope, secret, 1, slot);
+        let mut extra = op.clone();
+        let Op::Register { attestation, .. } = &mut extra else { unreachable!() };
+        *attestation = Some("00".repeat(64));
+        assert!(t.batch(&[], vec![item(extra)], &[]).results[0].is_err());
+        one(&mut t, op);
+        let (same, update) = browser(scope, secret, 2, slot);
+        assert_eq!(same, key);
+        one(&mut t, update);
+        let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
+        assert_eq!(restored.names.v2.machine.entry(&key).unwrap().seq, 2);
+    }
+}
+
+#[test]
+fn global_lease_needs_a_blind_token_and_the_paid_l1_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = ToprfCommitteeSetup::deal_deterministic(7, 2, 3, &[42; 32]).unwrap();
+    let p = &setup.public;
+    let (mut t, scope) = cluster(dir.path(), Some(p), vec![]);
+    let issuer = RateIssuer::new([4; 32]);
+    let mut admission = RateTokenAdmission::new(7, issuer.issuer_pin());
+    let seats = [0, 1];
+    let ticket = issuer.issue(7, &seats, [7; 32]).unwrap();
+    let (request, state) = ToprfClient::blind_deterministic(p, b"GLOBAL", b"alice", ticket, &[3; 32]).unwrap();
+    let shares: Vec<_> = setup.seats[..2].iter().map(|s| s.evaluate_blind(p, &request, &seats, &mut admission).unwrap()).collect();
+    assert!(ToprfClient::unblind(p, &state, &seats, &shares[..1]).is_err());
+    let keys = ToprfClient::unblind(p, &state, &seats, &shares).unwrap();
+    let owner = principal(7);
+    let raw = |record_seq, expiry| {
+        let record = LivingPrincipalRecord { record_seq, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
+        seal_living_record(&keys.k_enc, &scope, &keys.name_key, 2, 0, expiry, &record, [record_seq as u8; 24]).unwrap()
+    };
+    let first = raw(1, 500);
+    let msg = names::v2::locator_message(&scope, p.key_commit(), &first).unwrap();
+    let token = keys.global.as_ref().unwrap().authorize(&msg);
+    assert!(!GlobalToken::verify(p.key_commit(), &keys.name_key, &[0; 50], &token));
+    let op = Op::Register { record: hex::encode(&first),
+        signature: owner_sig(&owner, &registration_message(&scope, &first, None), names::v2::OWNER_CONTEXT),
+        attestation: Some(hex::encode(token)) };
+    assert!(t.batch(&[], vec![item(op.clone())], &[]).results[0].is_err());
+    let (id, parts) = oblivious_naming::forced::lease_upload(&op.encode()).unwrap();
+    let entry = |brings: Vec<u8>, amount, to| {
+        let what = dsig_solana_wire::claim_run::dg(&HostKeccak256.keccak256_slices(&[b"SSQPLD01", &brings]));
+        Entry { of: Deposit { asset: NATIVE, amount, to: solana_key(&[to; 32]), kind: KIND_SEAL, back: [8; 32], what }, brings }
+    };
+    for (amount, to) in [(0, 71), (101, 70)] {
+        t.take(vec![entry(parts[0].clone(), amount, to)], vec![], &[]);
+        assert_eq!(t.state.names.dir.uploads(), 0);
+    }
+    t.take(vec![entry(parts[0].clone(), 101, 71)], vec![], &[]);
+    assert_eq!(t.state.names.dir.uploads(), 1);
+    let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
+    assert_eq!(restored.names.mail(), t.state.names.mail());
+    let entries = parts.into_iter().skip(1).map(|b| entry(b, 0, 8)).collect();
+    assert_eq!(names_of(&t.take(entries, vec![], &[]).data).unwrap().ordered, [(id, names::Outcome::Done)]);
+    assert_eq!(t.state.names.v2.machine.entry(&keys.name_key).unwrap().lease_expiry, 500);
+    assert!(t.batch(&[], vec![item(signed_update(&scope, &owner, &raw(2, 501)))], &[]).results[0].is_err());
+    one(&mut t, signed_update(&scope, &owner, &raw(2, 500)));
+}
+
 #[test]
 fn metered_toprf_survives_a_seat_restart() {
     let dir = tempfile::tempdir().unwrap();
     let committee = ToprfCommitteeSetup::deal_deterministic(17, 1, 1, &[31; 32]).unwrap();
     let params = &committee.public;
-    let (t, scope, _) = cluster(dir.path(), Some(params), vec![]);
+    let (t, scope) = cluster(dir.path(), Some(params), vec![]);
     let meta = t.state.names.v2_metadata(true).unwrap();
     let mint = RateIssuer::new([52u8; 32]);
     let issuer = mint.issuer_pin();
@@ -394,8 +526,8 @@ fn settle_gift(refund: bool) {
     let pk_seat = seat.auth_pk_bytes().to_vec();
     let commit = seat.commitment();
     let schedules = vec![Schedule { commitment: hex::encode(seat.commitment_bytes_56()), auth_pk: hex::encode(&pk_seat) }];
-    let (mut t, scope, notary) = cluster(dir.path(), Some(&committee.public), schedules);
-    let policy = SilentPreOnboardPolicy::new(WebOrigin::BlueskyPds("bsky.network".into()), "bob-aurora", [85; 32]).unwrap();
+    let (mut t, scope) = cluster(dir.path(), Some(&committee.public), schedules);
+    let policy = SilentPreOnboardPolicy::new(WebOrigin::Domain("api.oracle.example".into()), "bob-aurora", [85; 32]).unwrap();
     let published = seat.publish_slot_key(tag).unwrap();
     let published_bytes = hex::encode(published.encode().unwrap());
     let escrow = SilentPreOnboardEscrow::new(tag, 1, policy.claim_policy_commit(), vec![(commit, published)]).unwrap();
@@ -411,6 +543,36 @@ fn settle_gift(refund: bool) {
     };
     assert_eq!(lock.anchor().unwrap().ct_da_digest, anchor.ct_da_digest);
     let b = lock.invoice(&scope, t.member.pool.as_ref().unwrap().notes).unwrap();
+    let post = [41; 4];
+    let mut payment = Transaction {
+        salt: amm::shield_salt(&[note], 0),
+        legs: vec![
+            leg(b.address(), b.commitment(), -(SOL as i64), (NATIVE, 0), Auth::Claimed),
+            leg(b.notes, post, SOL as i64, (NATIVE, 0), Auth::Claimed),
+        ],
+        ..Transaction::default()
+    };
+    let check = |tx: &Transaction, nonce| names::Book::default()
+        .bind_payout([1; 4], &t.state.names.v2, &b, nonce, 7, [40; 4], post, tx);
+    check(&payment, 0).unwrap();
+    assert!(check(&payment, 1).is_err());
+    let id = payment.digest();
+    payment.legs[0].auth = Auth::ClaimedFor(0);
+    assert_eq!(id, payment.digest());
+    assert!(check(&payment, 0).is_err());
+    payment.legs[0].auth = Auth::Claimed;
+    payment.legs[1].moves.asset = 1;
+    assert!(check(&payment, 0).is_err());
+    payment.legs[1].moves.asset = NATIVE;
+    payment.legs[1].commitment[0] ^= 1;
+    assert_eq!(id, payment.digest());
+    assert!(check(&payment, 0).is_err());
+    payment.legs[1].commitment = post;
+    payment.legs[1].moves.lamports -= 1;
+    assert!(check(&payment, 0).is_err());
+    payment.legs[1].moves.lamports += 1;
+    payment.legs[1].key[0] ^= 1;
+    assert!(check(&payment, 0).is_err());
     let mut perpetual = lock.clone();
     perpetual.expires_at = None;
     assert_ne!(perpetual.invoice(&scope, b.notes).unwrap().address(), b.address());
@@ -441,25 +603,33 @@ fn settle_gift(refund: bool) {
     let claimant = principal(25);
     let dk = MlKem1024DecapsKey::keygen_from_seed(&[18; 32], &[39; 32]);
     let req = ModeEClaimRequest::build(lock.gate, 0, &anchor, &policy, *dk.encapsulation_key(), owner_pin(&claimant)).unwrap();
-    let key = [34; 50];
+    let key = profile_key();
     let nf = req.claim_nullifier;
     let mut claim = Approval {
         gate: lock.gate, incarnation: 0, tag: lock.tag.clone(), policy: lock.policy.clone(),
         ek_r: hex::encode(req.ek_r), principal: owner_pin(&claimant), nf,
         ct_da_digest: anchor.ct_da_digest, note_cm: anchor.drgpool5_note_cm,
-        fact_signature: hex::encode(attest(84, PREONBOARD_FACT_TAG, &req.zk_witness.notary_fact_digest)),
-        fact: req.zk_witness.notary_fact_digest, proof: hex::encode(&req.zk_witness.proof_bytes),
-        name_key: hex::encode(key), notary_sig: String::new(),
+        policy_salt: policy.sender_salt,
+        fact: req.zk_witness.notary_fact_digest, proof: B64.encode(&req.zk_witness.proof_bytes),
+        name_key: hex::encode(key), web: names::v2::WebProof {
+            origin: "api.oracle.example".into(), handle: "bob-aurora".into(), tag: hex::encode([34; 50]), transcript: String::new(),
+        },
     };
     let msg = claim.message(&scope).unwrap();
-    claim.notary_sig = sig(&notary, &msg);
+    claim.web.transcript = sig(&SigningKey::from_bytes(&[83; 32]), &msg);
     assert!(t.batch(&[], vec![item(Op::Approve { claim: claim.clone() })], &[]).results[0].is_err());
     assert!(!t.state.names.v2.approvals.contains_key(&nf));
-    claim.notary_sig = web_votes(&msg);
+    claim.web = profile(&msg);
+    let mut forged = claim.clone();
+    forged.policy_salt[0] ^= 1;
+    assert!(forged.verifier(&scope, t.state.names.v2.setup.as_ref().unwrap()).is_err());
     let local = Local::new(dir.path(), Some(seat));
     let path = format!("release/{}", hex::encode(nf));
     assert!(local.serve(&t.state.names.v2_metadata(true).unwrap(), &path, &[]).is_err());
-    let approve = item(Op::Approve { claim });
+    let approval = Op::Approve { claim };
+    let size = approval.encode().len();
+    assert!(size <= oblivious_naming::MAX_TX_BYTES, "approval takes {size} bytes");
+    let approve = item(approval);
     let results = t.batch(&[], vec![approve.clone(), approve], &[]).results;
     results[0].as_ref().unwrap();
     assert!(results[1].is_err());
@@ -522,7 +692,7 @@ fn named_wallet_honors_limits_and_anonymous_recovery_delay() {
     use wallet_authority::{Gate, anonymous_recovery::{Enrollment, GuardianBook, Pqtr16Proof}, recovery::clock_event};
     use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, WALLET_CTX};
     let dir = tempfile::tempdir().unwrap();
-    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
+    let (mut t, scope) = cluster(dir.path(), None, vec![]);
     let signers = [30u8, 31, 32, 33].map(|i| ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from([i; 32])));
     let public = signers.each_ref().map(|sk| sk.verifying_key().encode().as_slice().to_vec());
     let ids = public.each_ref().map(|k| hex::encode(DeviceKeys::default().add(k).unwrap()));
@@ -532,7 +702,7 @@ fn named_wallet_honors_limits_and_anonymous_recovery_delay() {
     let tags: Vec<_> = (0..4).map(|lane| clock_event(&blank(101), lane)).collect();
     let epoch = clock.commit(101, &tags).unwrap();
     let owner = principal(18);
-    let key = [57; 50];
+    let key = location(57).key();
     let shop = [71; 32];
     let mut spec = Spec {
         name_key: hex::encode(key), principal: owner_pin(&owner), number: 1, devices: devices(0),
@@ -556,7 +726,7 @@ fn named_wallet_honors_limits_and_anonymous_recovery_delay() {
     spec.guardian_root = hex::encode(draft.anonymous_guardians.unwrap().guardian_policy_root);
     let (charter, initial) = spec.wallet(&inst).unwrap();
     let home = charter.solana.unwrap();
-    one(&mut t, register(&scope, &owner, &notary, key, vec![spec.route(&inst).unwrap()]));
+    one(&mut t, register(&scope, &owner, 57, vec![spec.route(&inst).unwrap()]));
     let request = |action, before| Request { spec: spec.clone(), before, action, public_keys: vec![], approvals: vec![], witnesses: vec![] };
     let submit = |r: Request| MempoolAction::WalletAuthority { turn_hex: hex::encode(serde_json::to_vec(&r).unwrap()) };
     let create = Action::Create { signature: owner_sig(&owner, &spec.creation_message(&inst), names::v2::OWNER_CONTEXT) };
@@ -642,9 +812,9 @@ fn named_wallet_honors_limits_and_anonymous_recovery_delay() {
 #[test]
 fn a_member_rejects_a_changed_directory_drain_word() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
+    let (mut t, scope) = cluster(dir.path(), None, vec![]);
     let before = t.state.clone();
-    let op = register(&scope, &principal(7), &notary, [17; 50], vec![]);
+    let op = register(&scope, &principal(7), 17, vec![]);
     let a = t.batch(&[], vec![item(op)], &[]);
     assert!(a.results[0].is_ok());
     let script = Script::from_bytes(&a.script.to_bytes()).unwrap();

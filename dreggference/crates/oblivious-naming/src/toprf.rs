@@ -87,10 +87,15 @@ pub struct ToprfBlindState {
     scope: [u8; 32],
     epoch: u64,
     inner: v4::BlindState,
+    web: Option<[u8; 32]>,
 }
 
 pub struct ToprfUnblindedKeys {
     pub name_key: Digest50,
+    /// Opaque preimage of the web key, never the value or AEAD key.
+    pub web_tag: Option<Digest50>,
+    /// Present only for the GLOBAL scope, after all shares check.
+    pub global: Option<GlobalToken>,
     pub k_enc: Zeroizing<[u8; 32]>,
     /// The function's value: one bit per coefficient.
     pub rounded: [u8; v4::OUTPUT_BYTES],
@@ -100,6 +105,60 @@ pub struct ToprfUnblindedKeys {
 /// commitment and every byte of the proof.
 fn request_digest(statement: &[u8; 32], request: &v4::ProvenRequest) -> [u8; 32] {
     tshake32(&[b"DRGTOPRF/REQUEST-DIGEST/v4", statement, &request.c, &request.proof])
+}
+
+/// Capability of a blind evaluation. The public index commits to a
+/// verification key derived independently from the record encryption key.
+/// A proof of possession for this index never shows the OPRF output.
+/// Arbitrary keys can still be created, but will not resolve under a
+/// handle unless they match that handle's blind evaluation.
+pub struct GlobalToken {
+    secret: Zeroizing<[u8; 32]>,
+    committee: Digest50,
+}
+
+impl GlobalToken {
+    const CONTEXT: &'static [u8] = b"DRGNAME/GLOBAL/REGISTER/v1";
+
+    fn signing_key(&self) -> ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44> {
+        ml_dsa::ExpandedSigningKey::from_seed(&ml_dsa::Seed::from(*self.secret))
+    }
+
+    fn index(committee: &Digest50, pk: &[u8]) -> Digest50 {
+        clamp_digest50_open_domain(tshake50(&[b"DRGNAME/GLOBAL/LOCATOR/v1", committee, pk]))
+    }
+
+    pub fn name_key(&self) -> Digest50 {
+        Self::index(&self.committee, &self.signing_key().verifying_key().encode())
+    }
+
+    pub fn authorize(&self, statement: &Digest50) -> Vec<u8> {
+        let sk = self.signing_key();
+        let mut proof = sk.verifying_key().encode().to_vec();
+        proof.extend_from_slice(&sk.sign_deterministic(statement, Self::CONTEXT).expect("short context").encode());
+        proof
+    }
+
+    pub fn verify(committee: &Digest50, key: &Digest50, statement: &Digest50, proof: &[u8]) -> bool {
+        use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
+        let Some((pk, sig)) = proof.split_at_checked(MLDSA44_PK_LEN) else { return false };
+        sig.len() == MLDSA44_SIG_LEN && Self::index(committee, pk) == *key
+            && mldsa44_verify(pk, statement, Self::CONTEXT, sig)
+    }
+}
+
+fn web_identity(scope: &[u8], handle: &[u8]) -> [u8; 32] {
+    tshake32(&[b"DRGNAME/WEB/IDENTITY/v1", &(scope.len() as u64).to_le_bytes(), scope, handle])
+}
+
+fn web_key(identity: &[u8; 32], tag: &Digest50) -> Digest50 {
+    clamp_digest50_open_domain(tshake50(&[b"DRGNAME/WEB/LOCATOR/v1", identity, tag]))
+}
+
+/// A site can authorize keys only under its own locator. Revealing the
+/// lookup tag to a verifier does not reveal the independent encryption key.
+pub fn web_name_key(origin: &str, handle: &str, tag: &Digest50) -> Digest50 {
+    web_key(&web_identity(format!("WEB:{origin}").as_bytes(), handle.as_bytes()), tag)
 }
 
 pub struct ToprfClient;
@@ -123,6 +182,7 @@ impl ToprfClient {
         let rate_token = token.bind(p.epoch(), request_digest(&inner.statement, &request))?;
         let state = ToprfBlindState {
             scope: v4::scope_tag(scope),
+            web: scope.starts_with(b"WEB:").then(|| web_identity(scope, input)),
             epoch: p.epoch(),
             inner,
         };
@@ -161,8 +221,15 @@ impl ToprfClient {
         let name_key = clamp_digest50_open_domain(tshake50(&under(b"DRGNAME/TOPRF/KEY/v4")));
         let mut k_enc = Zeroizing::new([0; 32]);
         tshake_into(&under(b"DRGNAME/TOPRF/AEAD/v4"), &mut k_enc[..]);
+        let global = (state.scope == v4::scope_tag(b"GLOBAL")).then(|| GlobalToken {
+            secret: Zeroizing::new(tshake32(&under(b"DRGNAME/GLOBAL/AUTH/v1"))),
+            committee: *p.key_commit(),
+        });
+        let name_key = global.as_ref().map_or(name_key, GlobalToken::name_key);
         Ok(ToprfUnblindedKeys {
-            name_key,
+            global,
+            web_tag: state.web.map(|_| name_key),
+            name_key: state.web.map_or(name_key, |id| web_key(&id, &name_key)),
             k_enc,
             rounded,
         })

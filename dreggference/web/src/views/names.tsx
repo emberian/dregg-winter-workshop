@@ -62,12 +62,22 @@ export function YourName(p: { chain: Chain; session: Session }) {
     await session.act(x => x.takeName(locator.handle));
     setName(""); return "It is yours.";
   });
+  const scoped = doing(async () => {
+    const path = name().trim();
+    const detail = await session.act(x => x.takeName(path, { mode: "scoped_public" }));
+    setName("");
+    return detail;
+  });
   return <Panel title={names().length ? "Your name" : "Take a name"} note="Register a handle so people can pay you by name.">
     <Show when={names().length}><ul class="rows"><For each={names()}>{n => <li><strong>@{n}</strong><div><small>Pays into this account</small></div></li>}</For></ul></Show>
     <form class="form" onSubmit={e => { e.preventDefault(); void go.start(); }}>
-      <Field name={names().length ? "Another name" : "Name"} value={name()} set={v => { setName(v); go.clear(); }} placeholder="alice" help="Use 3 to 63 letters, digits or hyphens. Start and end with a letter or digit." />
+      <Field name={names().length ? "Another name" : "Name"} value={name()} set={v => { setName(v); go.clear(); scoped.clear(); }} placeholder="alice" help="Use 3 to 63 letters, digits or hyphens. Start and end with a letter or digit." />
       <Go of={go} name="Take it" busy="Proving it and waiting for a batch…" quiet={names().length > 0} />
     </form>
+    <details><summary>Register under your owner key</summary>
+      <p class="fine">Use the name above as a path under your wallet’s public owner key. Share the full path for lookup. This leaves the bare handle available.</p>
+      <Go of={scoped} name="Submit scoped name" busy="Signing the record…" quiet />
+    </details>
     <Show when={!names().length}><p class="fine">Already registered a name in another browser? Enter it here to find it again.</p></Show>
     <p class="fine">Anyone who knows or guesses your name can look up your Solana² account and Solana address.</p>
   </Panel>;

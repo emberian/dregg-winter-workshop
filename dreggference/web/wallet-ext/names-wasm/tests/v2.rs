@@ -240,7 +240,7 @@ fn v2_register_job_seals_and_signs_owner_mldsa44_and_updates() {
         out
     };
 
-    // 1. Initial registration (record_seq = 1, OWNER_CONTEXT, locatorMessage computed)
+    // 1. Initial registration under the owner and its path commitment.
     let top = [0x99; 50];
     let meta = json!({
         "slot": "3",
@@ -254,7 +254,8 @@ fn v2_register_job_seals_and_signs_owner_mldsa44_and_updates() {
     let sig_wire = hex::decode(out["signature"].as_str().unwrap()).unwrap();
     let pin = hex::decode(out["principalPin"].as_str().unwrap()).unwrap();
     let name_key = hex::decode(out["nameKey"].as_str().unwrap()).unwrap();
-    let (pk, sig) = sig_wire.split_at(MLDSA44_PK_LEN);
+    let (pk, rest) = sig_wire.split_at(MLDSA44_PK_LEN);
+    let (sig, scope_proof) = rest.split_at(MLDSA44_SIG_LEN);
     assert_eq!(sig.len(), MLDSA44_SIG_LEN);
     assert_eq!(oblivious_naming::principal_pin(pk).as_slice(), pin.as_slice());
 
@@ -262,8 +263,14 @@ fn v2_register_job_seals_and_signs_owner_mldsa44_and_updates() {
     let reg_msg = digest50_framed(b"solana-squared.living-record/v2", &[&scope, &sealed, &[]]);
     assert!(mldsa44_verify(pk, &reg_msg, b"solana-squared.directory-owner/v3", sig));
 
-    // Verify exact locator_message matches node's Registration::statement(&home, &top).
-    let (hdr_b, blob_b) = sealed.split_at(COMPACT_RECORD_ROW_BYTES);
+    // No remote attestation. The public namespace is bound to the signer.
+    let scoped = |mode, owner, proof: &[u8]| oblivious_naming::living::ScopeOpening::verify(
+        mode, &owner, &name_key.as_slice().try_into().unwrap(), &reg_msg, proof);
+    assert!(scoped(1, pin.as_slice().try_into().unwrap(), scope_proof));
+    assert!(!scoped(1, [0; 32], scope_proof));
+    assert!(!scoped(0, pin.as_slice().try_into().unwrap(), scope_proof));
+    assert!(out["locatorMessage"].is_null());
+    let (hdr_b, _) = sealed.split_at(COMPACT_RECORD_ROW_BYTES);
     let hdr = CompactRecordHeaderRow::from_bytes(hdr_b).unwrap();
     assert_eq!(hdr.slot_idx, 3);
     assert_eq!(hdr.lease_expiry, 500);
@@ -271,19 +278,6 @@ fn v2_register_job_seals_and_signs_owner_mldsa44_and_updates() {
     assert_eq!(hdr.mode_tag, 1);
     assert_eq!(hdr.owner_principal_commit.as_slice(), pin.as_slice());
     let home = digest50_framed(b"solana-squared.directory-home/v3", &[&scope]);
-    let ct_digest = hdr.living_ciphertext_digest(blob_b).unwrap();
-    let fee_nf: [u8; 32] = digest50_framed(b"solana-squared.name-use/v2", &[&reg_msg])[..32].try_into().unwrap();
-    let mut expected_loc = [0u8; 50];
-    turboshake256(
-        &[
-            b"DRGDIR/REGISTER/v3".as_slice(), &home, &top, &name_key, &[1u8], &pin, &ct_digest,
-            &hdr.blob_digest, &500u64.to_le_bytes(), &fee_nf,
-        ].concat(),
-        0x1f,
-        &mut expected_loc,
-    );
-    assert_eq!(out["locatorMessage"].as_str().unwrap(), hex::encode(expected_loc));
-
     // Sealed record opens cleanly through Desk v2 reader!
     let mut d = Desk::default();
     let open_begin = json!({

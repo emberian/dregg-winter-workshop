@@ -200,6 +200,97 @@ pub struct ZkTlsSessionTranscript {
     pub receipt: SessionHttpExchangeReceipt,
 }
 
+/// The authenticated pqtlsn engine for an entirely public profile.
+/// This backend opens the public response. Never send it private API data.
+pub struct PublicProfilePolicy {
+    pub threshold: usize,
+    pub seats: Vec<[u8; 32]>,
+    pub roots: Vec<Vec<u8>>,
+    pub earliest: u64,
+    pub latest: u64,
+}
+
+fn profile_get(host: &str, path: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: SolanaSquared\r\nContent-Length: 0\r\n\r\n")
+}
+
+impl PublicProfilePolicy {
+    pub fn check(&self) -> Result<(), ZkTlsError> {
+        let distinct = self.seats.iter().collect::<std::collections::BTreeSet<_>>();
+        if self.threshold < 2 || self.threshold > self.seats.len() || distinct.len() != self.seats.len()
+            || self.latest < self.earliest || self.roots.is_empty() || self.roots.iter().any(Vec::is_empty) {
+            return Err(ZkTlsError::InvalidStatement("invalid public profile policy".into()));
+        }
+        Ok(())
+    }
+
+    pub fn verify_get(&self, receipt: &PqTlsnOracleTranscript, host: &str, path: &str,
+        field: &[u8], expected: &[u8]) -> Result<(), ZkTlsError>
+    {
+        self.check()?;
+        let request = profile_get(host, path);
+        let call = NotarizedJsonCall::read(&receipt.receipt, &self.seats, &self.roots, request.as_bytes())?;
+        let v = &call.verified;
+        if !v.server_name.eq_ignore_ascii_case(host.as_bytes()) || v.requests[0].text.len() != request.len()
+            || usize::from(v.statement.threshold) != self.threshold || v.statement.engine != ENGINE_AUTHENTICATED
+            || v.statement.core.group != 0x11EC || !(self.earliest..=self.latest).contains(&v.statement.core.time_unix) {
+            return Err(ZkTlsError::Provenance("profile call outside the signed directory policy".into()));
+        }
+        let found = extract_json_path(&call.body, &vec![false; call.body.len()], &[JsonPathSegment::Key(field)])?;
+        if found.kind != panzk_zktls::JsonKind::String || &call.body[found.span] != expected {
+            return Err(ZkTlsError::InvalidStatement("missing public profile challenge".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Pin the relays independently of the transcript. No single relay may
+/// authorize an identity. Both TLS records must verify under the same session.
+pub struct ProfilePolicy {
+    pub threshold: usize,
+    pub relays: Vec<Digest50>,
+    pub earliest: u64,
+    pub latest: u64,
+}
+
+impl ProfilePolicy {
+    fn committee(&self) -> Result<NotaryCommittee, ZkTlsError> {
+        if self.threshold < 2 || self.latest < self.earliest {
+            return Err(ZkTlsError::InvalidStatement("invalid profile quorum or time window".into()));
+        }
+        NotaryCommittee::new(self.threshold, self.relays.clone())
+    }
+
+    pub fn check(&self) -> Result<(), ZkTlsError> { self.committee().map(|_| ()) }
+
+    /// One canonical, bodyless HTTPS GET. The public field must be a JSON
+    /// string, with neither the path nor its value supplied by the prover.
+    pub fn verify_get(&self, exchange: &ZkTlsSessionTranscript, host: &str, path: &str,
+        field: &[u8], expected: &[u8]) -> Result<(), ZkTlsError>
+    {
+        let policy = ThresholdSessionPolicy {
+            committee: self.committee()?,
+            sni_hostname: host.as_bytes().to_vec(),
+            min_timestamp: self.earliest,
+            max_timestamp: self.latest,
+            expected_request_commitment: Some(request_commitment(format!("GET {path}").as_bytes())),
+        };
+        let request = profile_get(host, path);
+        if exchange.receipt.request_header_template != request.as_bytes()
+            || !exchange.receipt.request_hidden_values.is_empty()
+            || exchange.wire.request.ciphertext.len() != request.len() + 1
+        {
+            return Err(ZkTlsError::InvalidStatement("unexpected profile request".into()));
+        }
+        let claim = verify_session_exchange(&policy, &exchange.wire, Some(&[JsonPathSegment::Key(field)]),
+            BinZkProfile::Standard128, &exchange.receipt)?;
+        if !matches!(claim.value, Some((v, panzk_zktls::JsonKind::String)) if v == expected) {
+            return Err(ZkTlsError::InvalidStatement("missing profile challenge".into()));
+        }
+        Ok(())
+    }
+}
+
 impl ZkTlsSessionTranscript {
     /// The quorum-signed transcript's digest; it fixes both records' wire digests.
     pub fn wire_commitment(&self) -> Digest50 {
@@ -566,9 +657,11 @@ pub fn verify_pqtlsn_discharge(
     caveat.verify_transcript(transcript)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[doc(hidden)]
+#[cfg(any(test, feature = "session-fixtures"))]
+pub mod tests {
     use super::*;
+    #[cfg(test)]
     use crate::bushel_host::GrantScope;
     use dsig_field::rng::XofRng;
     use panzk_zktls::aead::chacha20_poly1305_encrypt;
@@ -576,10 +669,12 @@ pub(crate) mod tests {
     use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
     pub(crate) const SNI: &[u8] = b"api.oracle.example";
+    #[cfg(test)]
     pub(crate) const REQUEST_PRICE: &[u8] = b"GET /v1/price";
+    #[cfg(test)]
     pub(crate) const REQUEST_ECHO: &[u8] = b"GET /echo";
     pub(crate) const NOW: u64 = 1_765_152_000;
-    pub(crate) mod session {
+    pub mod session {
         use super::*;
         use dsig_realcrypto::sha256::{hmac_sha256, sha256};
         use panzk_zktls::key_schedule::{
@@ -596,8 +691,10 @@ pub(crate) mod tests {
         pub(crate) const REQUEST_METHOD_TARGET: &[u8] = b"POST /v1/quote";
         pub(crate) const POST_BODY: &[u8] = b"{\"mint\":\"SOL\",\"side\":\"bid\"}";
         pub(crate) const BEARER: &[u8] = b"Bearer sk_live_9c1d";
+        #[cfg(test)]
         const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 35\r\n\r\n{\"mint\":\"SOL\",\"price_e6\":187420000}";
 
+        #[cfg(test)]
         fn request() -> Vec<u8> {
             let mut out = format!(
                 "{} HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n",
@@ -632,7 +729,7 @@ pub(crate) mod tests {
 
         /// The wire of one session (`ClientHello`, `ServerHello`, the server flight under `SHTS`,
         /// one request and one response record) and its `SHTS`.
-        fn session() -> (NotaryObservation, [u8; 32]) {
+        fn session(request: &[u8], response: &[u8]) -> (NotaryObservation, [u8; 32]) {
             let mut name = vec![0u8, 0, SNI.len() as u8];
             name.extend_from_slice(SNI);
             let mut ext = vec![0, 0, 0, (name.len() + 2) as u8, 0, name.len() as u8];
@@ -660,25 +757,42 @@ pub(crate) mod tests {
             plain.push(0x16);
             let cats = application_traffic_secret(&HANDSHAKE_SECRET, Tls13Direction::Client, &handshake_hash);
             let sats = application_traffic_secret(&HANDSHAKE_SECRET, Tls13Direction::Server, &handshake_hash);
-            let request = request();
             let wire = ExchangeWire {
                 request_seq: 0,
-                request: seal(&cats, 0, &with_content_type(&request)),
+                request: seal(&cats, 0, &with_content_type(request)),
                 response_seq: 0,
-                response: seal(&sats, 0, &with_content_type(RESPONSE)),
+                response: seal(&sats, 0, &with_content_type(response)),
             };
             (NotaryObservation { client_hello, server_hello, flight: vec![seal(&shts, 0, &plain)], wire }, shts)
         }
 
         /// A `(t, n)` committee relays one redacted-Authorization POST, `t` members sign and
         /// release, and the client proves the exchange under the reconstructed handshake secret.
+        #[cfg(test)]
         pub(crate) fn discharge(
             notary: PrincipalId,
             caveat_id: u64,
             t: usize,
             n: usize,
         ) -> (ZkTlsSessionOracleCaveat, ZkTlsSessionTranscript) {
-            let (observation, shts) = session();
+            exchange(notary, caveat_id, t, n, &request(), RESPONSE, b"price_e6", true)
+        }
+
+        pub fn profile_pins() -> Vec<Digest50> {
+            (0..3).map(|i| proxy_key_hash(&ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x60 + i; 32]).0)).collect()
+        }
+
+        pub fn profile_get(path: &str, challenge: &str) -> ZkTlsSessionTranscript {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: api.oracle.example\r\nUser-Agent: SolanaSquared\r\nContent-Length: 0\r\n\r\n");
+            let body = format!(r#"{{"challenge":"{challenge}"}}"#);
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            exchange(0, 0, 2, 3, request.as_bytes(), response.as_bytes(), b"challenge", false).1
+        }
+
+        fn exchange(notary: PrincipalId, caveat_id: u64, t: usize, n: usize, request: &[u8], response: &[u8],
+            field: &[u8], post: bool) -> (ZkTlsSessionOracleCaveat, ZkTlsSessionTranscript)
+        {
+            let (observation, shts) = session(request, response);
             let keys: Vec<_> = (0..n).map(|i| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x60 + i as u8; 32])).collect();
             let committee = NotaryCommittee::new(t, keys.iter().map(|(pk, _)| proxy_key_hash(pk)).collect()).unwrap();
             // The seats' XOR shares of this fixture's handshake secret, as the dealerless handshake
@@ -712,10 +826,10 @@ pub(crate) mod tests {
                 .map(|i| members[i].release_share(&committee, &attestation, |m, c| ml_dsa_sign_deterministic(&keys[i].1, m, c)).unwrap())
                 .collect();
             let secret = reconstruct_handshake_secret(&committee, &attestation.transcript, &releases).unwrap().handshake_secret;
-            let request_pt = with_content_type(&request());
-            let response_pt = with_content_type(RESPONSE);
-            let bearer_at = request_pt.windows(BEARER.len()).position(|w| w == BEARER).unwrap();
-            let hidden_request = [bearer_at..bearer_at + BEARER.len()];
+            let request_pt = with_content_type(request);
+            let response_pt = with_content_type(response);
+            let hidden_request: Vec<_> = request_pt.windows(BEARER.len()).position(|w| w == BEARER)
+                .map(|at| at..at + BEARER.len()).into_iter().collect();
             let receipt = prove_session_exchange(
                 &secret,
                 &committee,
@@ -724,10 +838,10 @@ pub(crate) mod tests {
                 &SessionRequestOpening {
                     inner_plaintext: &request_pt,
                     hidden_header_values: &hidden_request,
-                    body_reveal: Some(0..POST_BODY.len()),
+                    body_reveal: post.then_some(0..POST_BODY.len()),
                 },
                 &SessionResponseOpening { inner_plaintext: &response_pt, hidden_header_values: &[], hidden_json_strings: &[] },
-                Some(&[JsonPathSegment::Key(b"price_e6")][..]),
+                Some(&[JsonPathSegment::Key(field)][..]),
                 BinZkProfile::Standard128,
                 &mut XofRng::from_seed([0x72; 32]),
             )
@@ -798,6 +912,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(test)]
     pub(crate) mod pqtlsn {
         use super::*;
         use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt;

@@ -1753,21 +1753,26 @@ export class Ledger {
   }
 
   #takeNameV2(name: string, opts: TakeNameV2Options): Promise<Entry> {
-    return this.#do("Took a name", async id => {
+    return this.#do("Directory registration", async id => {
       const { node, n } = await this.#pinned(), address = await this.dealsAt();
-      await this.#note(id, { name });
+      const mode = opts.mode ?? "scoped_public";
+      if (mode !== "scoped_secret") await this.#note(id, { name });
       const [info, s0] = await Promise.all([node.namesV2(), node.state()]);
       this.#checked(n, s0);
       if (!info.v2) throw new Error("This network has no directory v2 setup.");
       this.#requireProofVenue(n, "directoryV2", venueMode(undefined, s0.venueProofs, info.key_hex, "directoryV2"));
       const recordSeq = opts.recordSeq !== undefined ? BigInt(opts.recordSeq) : 1n;
       if (recordSeq < 1n) throw new Error("Directory v2 record sequence must be at least 1.");
+      if (mode === "global_handle" && recordSeq === 1n) {
+        throw new Error("Global leases require a paid L1 directory upload.");
+      }
+      if (mode !== "web_attested" && opts.proveWeb) throw new Error("Only web profiles require a transcript.");
       const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : BigInt(s0.slot) + 10_000n;
       const meta: Record<string, unknown> = {
         slot: opts.slot !== undefined ? String(opts.slot) : info.v2.nextSlot,
         expiry: String(expiry),
         recordSeq: String(recordSeq),
-        ...(recordSeq === 1n ? { toprfKeyCommit: info.v2.toprfKeyCommit } : {}),
+        ...(mode === "web_attested" ? { toprfKeyCommit: info.v2.toprfKeyCommit } : {}),
         ...(opts.poolHome ? { poolHome: opts.poolHome } : s0.of ? { poolHome: s0.of.account } : {}),
         ...(opts.mode ? { mode: opts.mode } : {}),
         ...(opts.salt ? { salt: opts.salt } : {}),
@@ -1777,20 +1782,23 @@ export class Ledger {
       const approved = await this.wallet.approve({
         name: { name, account: address, replaces: recordSeq > 1n ? String(recordSeq - 1n) : null, v2: meta },
       });
-      const signed = approved.v2 as { record: string; signature: string; principalPin: string; nameKey: string; locatorMessage?: string | null } | undefined;
+      const signed = approved.v2 as { record: string; signature: string; principalPin: string; nameKey: string; webChallenge?: string | null } | undefined;
       if (!signed?.record || !signed?.signature) throw new Error("Directory v2 owner signing produced no record.");
-      let attestation: string | null = opts.attestation ?? null;
-      if (attestation === null && opts.attest && (recordSeq === 1n || opts.mode === "web_attested")) {
-        if (!signed.locatorMessage) throw new Error("Missing locator message for directory v2 attestation.");
-        attestation = await opts.attest(signed.locatorMessage, signed.record);
+      let attestation = opts.proof ?? null;
+      if (mode === "web_attested" && opts.proveWeb) {
+        if (!signed.webChallenge) throw new Error("The sealed profile has no challenge.");
+        attestation = await opts.proveWeb(signed.webChallenge, signed.record);
       }
-      if ((recordSeq === 1n || opts.mode === "web_attested") && !attestation) {
-        throw new Error("Directory v2 registration requires a locator notary attestation.");
+      if (mode === "web_attested" && !attestation) throw new Error("A verified web transcript is required.");
+      if (mode === "scoped_public" || mode === "scoped_secret") {
+        if (attestation !== null) throw new Error("A scoped name uses only the wallet’s own proof.");
       }
       const { seq } = await node.submitNameV2({ op: "register", record: signed.record, signature: signed.signature, attestation });
       await this.#until(node, n, BigInt(seq));
-      await this.#remember(name);
-      return { seq: String(seq), detail: "Registered in directory v2." };
+      // Scoped rows are not bare handles. A batch receipt alone also
+      // does not establish that its directory contains this row.
+      return { seq: String(seq), detail: mode === "scoped_public"
+        ? `Submitted @${signed.principalPin}/${name} to the directory.` : "Submitted a directory record." };
     });
   }
 
@@ -1974,10 +1982,10 @@ export class Ledger {
 
 /** Options for registering or updating a directory v2 living record via `POST /names/v2/submit`. */
 export type TakeNameV2Options = {
-  /** Pre-signed locator notary attestation (hex), or `null` for non-web updates (`recordSeq > 1`). */
-  attestation?: string | null;
-  /** Callback that obtains the locator notary attestation over the node's `locator_message` hex. */
-  attest?: (locatorMessage: string, record: string) => Promise<string | null>;
+  /** Evidence for a non-scoped registration. Scoped records carry their own opening. */
+  proof?: string;
+  /** Publish this challenge on the profile and prove the resulting HTTPS GET. */
+  proveWeb?: (challenge: string, record: string) => Promise<string>;
   /** Override target slot index (defaults to `GET /names/v2`'s `v2.nextSlot`). */
   slot?: bigint | string;
   /** Lease expiry slot (defaults to current slot + 10,000). */

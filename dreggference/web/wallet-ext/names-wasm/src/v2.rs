@@ -339,11 +339,13 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
         let pin = oblivious_naming::principal_pin(&pk);
 
         let mode_str = meta.mode.as_deref().unwrap_or("scoped_public");
+        let mut opening = None;
         let (mode_tag, name_key, enc_key): (u8, [u8; 50], Zeroizing<[u8; 32]>) = match mode_str {
             "scoped_public" => {
                 let loc = NameLocator::ScopedPublic { owner_root: pin, path: job.name.clone() };
                 loc.validate().map_err(|_| "Invalid scoped name.")?;
                 let (nk, ek) = loc.derive_zero_committee_keys().map_err(|_| BAD)?;
+                if record_seq == 1 { opening = Some(loc.scope_opening().map_err(|_| BAD)?); }
                 (loc.mode_tag(), nk, ek)
             }
             "scoped_secret" => {
@@ -354,6 +356,7 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
                 };
                 loc.validate().map_err(|_| "Invalid scoped secret name.")?;
                 let (nk, ek) = loc.derive_zero_committee_keys().map_err(|_| BAD)?;
+                if record_seq == 1 { opening = Some(loc.scope_opening().map_err(|_| BAD)?); }
                 if let NameLocator::ScopedSecret { salt256, .. } = &mut loc {
                     salt256.zeroize();
                 }
@@ -402,8 +405,7 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
                 .try_into()
                 .expect("32 bytes");
 
-        let (ctx, msg, locator_msg) = if record_seq == 1 {
-            let loc_msg = match meta.toprf_key_commit.as_deref() {
+        let locator_msg = match meta.toprf_key_commit.as_deref().filter(|_| mode_tag >= 2) {
                 Some(top_hex) => {
                     let top = bytes::<50>("toprfKeyCommit", top_hex)?;
                     Some(dir_hash(&[
@@ -421,7 +423,8 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
                 }
                 None => None,
             };
-            (OWNER_CONTEXT, reg_msg, loc_msg)
+        let (ctx, msg) = if record_seq == 1 {
+            (OWNER_CONTEXT, reg_msg)
         } else {
             let upd_msg = dir_hash(&[
                 UPDATE_CONTEXT,
@@ -433,7 +436,7 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
                 &hdr.blob_digest,
                 &expiry.to_le_bytes(),
             ]);
-            (UPDATE_CONTEXT, upd_msg, None)
+            (UPDATE_CONTEXT, upd_msg)
         };
 
         let sig = dsig_mldsa::ml_dsa_sign_deterministic(&sk, &msg, ctx)
@@ -444,6 +447,9 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
         let mut wire_sig = Vec::with_capacity(pk.len() + sig.len());
         wire_sig.extend_from_slice(&pk);
         wire_sig.extend_from_slice(&sig);
+        if let Some(scope) = opening {
+            wire_sig.extend_from_slice(&scope.prove(&msg));
+        }
 
         serde_json::to_vec(&json!({
             "record": hex::encode(&sealed),
@@ -451,6 +457,8 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
             "principalPin": hex::encode(pin),
             "nameKey": hex::encode(name_key),
             "locatorMessage": locator_msg.map(hex::encode),
+            "webChallenge": locator_msg.filter(|_| mode_tag == 3).map(|m| hex::encode(
+                &crate::bushel_host::digest50(b"solana-squared.web-challenge/v1", &[&m])[..32])),
         }))
         .map_err(|e| format!("Failed to encode directory v2 payload: {e}"))
     })();

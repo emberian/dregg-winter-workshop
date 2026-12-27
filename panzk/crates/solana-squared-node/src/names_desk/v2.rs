@@ -23,6 +23,28 @@
 //!
 //! # Wire protocol
 //!
+//! Start a new directory for the v3 setup and lookup domains. A legacy
+//! setup and its signed history cannot be relabelled or replayed. Keep
+//! the old snapshot available until owners register on the new directory.
+//!
+//! Scoped registrations carry the opening after the owner signature and
+//! omit attestation. For a global lease upload the parts returned by
+//! oblivious_naming::forced::lease_upload in the L1 queue. Deposit the
+//! configured native fee to the treasury with the manifest. The proof is
+//! the hex GlobalToken authorization of the registration statement.
+//!
+//! For a web operation publish the lowercase hex challenge in the public
+//! profile. For github.com use bio and for bsky.network use description.
+//! A domain serves the challenge field at /.well-known/dregg/<handle>.json.
+//! The attestation string holds WebProof JSON. Encode the TLS transcript
+//! and the Mode E opening proof in standard padded base64. By default
+//! the transcript is the ZTS1 encoding of a selectively disclosed exchange.
+//! A deployment with public_profile_roots instead requires an authenticated
+//! pqtlsn-receipt/6. Its response is fully public. Use only public profiles.
+//! A claim supplies the same evidence and opens the sender policy only at
+//! redemption. Relay and certificate policy lifetimes are deployment terms.
+//! The sender must use a fresh independent salt for every lock.
+//!
 //! A sender choosing expires_at keeps the gift seed. From that slot the
 //! sender can submit Refund with the tag and original discovery record if
 //! no approval was issued. Old invoices without a deadline remain valid.
@@ -52,8 +74,8 @@
 //! * POST the raw ML-DSA-65 ledger signature to `release/<nullifier>`.
 //!   The attester checks finalized state and signs the 32 bytes named by
 //!   `approvalDigests[nullifier]` under `APPROVAL_CTX`. The seat pins its
-//!   ledger key at provision. The signed setup pins a separate `fact_notary`
-//!   which signs the salted claim fact under `PREONBOARD_FACT_TAG`.
+//!   ledger key at provision. It rechecks the threshold TLS exchange and
+//!   the public profile challenge against the certified request.
 //!   The reply is a [`Share`] sealed for the claimant. A complaint at
 //!   `blame/<nullifier>` discloses the ephemeral key to this test server.
 //! * POST a [`crate::book::custody::Request`] as JSON to `/custody`.

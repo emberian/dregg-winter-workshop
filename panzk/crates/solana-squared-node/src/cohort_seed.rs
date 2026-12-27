@@ -33,8 +33,6 @@ fn setup(keys: &Path, authority: [u8; 32]) -> Result<Setup, String> {
         }
         let committee = ToprfCommitteeSetup::deal_deterministic(1, 2, 3, &fresh_secret()?).map_err(|e| format!("TOPRF: {e:?}"))?;
         let rate = fresh_secret()?;
-        let notary = fresh_secret()?;
-        write_secret_0600(tmp.path().join("notary.key"), &notary)?;
         write_secret_0600(tmp.path().join("rate.key"), &rate)?;
         let config = json!({"issuer":RateIssuer::new(rate).issuer_pin(), "quorum":[0,1,2]}).to_string();
         let params = committee.public.to_bytes();
@@ -48,17 +46,17 @@ fn setup(keys: &Path, authority: [u8; 32]) -> Result<Setup, String> {
             write_private(&at.join("spent.bin"), &[])?;
         }
         let setup = Setup {
-            authority, notary: SigningKey::from_bytes(&notary).verifying_key().to_bytes(),
+            authority,
             params: hex::encode(params), toprf_key_commit: hex::encode(pin),
-            web_notaries: None, fact_notary: String::new(), threshold: 0, schedules: vec![],
+            web: None, lease: None, threshold: 0, schedules: vec![],
         };
         write_private(&tmp.path().join("setup.json"), &serde_json::to_vec(&setup).map_err(error)?)?;
         fs::rename(tmp.path(), &dir).map_err(error)?;
     }
     let s: Setup = serde_json::from_slice(&fs::read(dir.join("setup.json")).map_err(error)?).map_err(error)?;
     let params = s.committee()?.ok_or("no TOPRF pins")?;
-    if s.authority != authority || load_ed25519_signing_key(dir.join("notary.key"))?.verifying_key().to_bytes() != s.notary {
-        return Err("directory belongs to another authority or notary".into());
+    if s.authority != authority {
+        return Err("directory belongs to another authority".into());
     }
     let issuer = RateIssuer::new(load_secret_32(dir.join("rate.key"))?).issuer_pin();
     for i in 0..3 {

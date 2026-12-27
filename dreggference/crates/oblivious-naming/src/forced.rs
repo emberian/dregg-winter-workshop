@@ -23,6 +23,7 @@ pub const MOST_PARTS: usize = 64;
 /// that L1 gives them. No more manifests than this are under way at once, and what is kept of uploads is five megabytes at most.
 pub const UPLOAD_ENTRIES: u64 = 2_048;
 const MANIFEST: &[u8; 8] = b"DRGNFRM1";
+const LEASE: &[u8; 8] = b"DRGNFRM2";
 const PART: &[u8; 8] = b"DRGNFRP1";
 const PART_HEAD: usize = 8 + 32 + 2;
 /// Bytes of the transaction in a part.
@@ -37,6 +38,7 @@ type Id = [u8; 32];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Upload {
     id: Id,
+    lease: bool,
     /// The place of its manifest in L1's queue.
     since: u64,
     digests: Vec<Id>,
@@ -47,7 +49,7 @@ pub(crate) struct Upload {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Taken {
     /// A complete v2 payload for the ledger's compact directory.
-    Compact(Id, Vec<u8>),
+    Compact(Id, Vec<u8>, bool),
     /// It is no part of an upload that is under way, or is there already.
     Nothing,
     /// The upload goes on.
@@ -60,7 +62,7 @@ pub enum Taken {
 
 /// Whether an entry of L1's queue is for the directory.
 pub fn is_forced(payload: &[u8]) -> bool {
-    payload.starts_with(MANIFEST) || payload.starts_with(PART)
+    payload.starts_with(MANIFEST) || payload.starts_with(LEASE) || payload.starts_with(PART)
 }
 
 fn part_digest(place: u16, body: &[u8]) -> Id {
@@ -69,11 +71,21 @@ fn part_digest(place: u16, body: &[u8]) -> Id {
 
 /// The entries by which `tx` ([`ZeroRevealTx::to_bytes`]) goes in, the manifest first, and what the upload goes by. `None` for one with too many parts.
 pub fn upload(tx: &[u8]) -> Option<(Id, Vec<Vec<u8>>)> {
+    parts_for(tx, MANIFEST)
+}
+
+/// Submit the fee with the manifest. The distinct ID prevents an unpaid
+/// copy of a part or manifest from consuming a paid upload.
+pub fn lease_upload(tx: &[u8]) -> Option<(Id, Vec<Vec<u8>>)> {
+    parts_for(tx, LEASE)
+}
+
+fn parts_for(tx: &[u8], header: &[u8; 8]) -> Option<(Id, Vec<Vec<u8>>)> {
     let bodies: Vec<&[u8]> = tx.chunks(PART_BYTES).collect();
     if bodies.is_empty() || bodies.len() > MOST_PARTS {
         return None;
     }
-    let mut manifest = MANIFEST.to_vec();
+    let mut manifest = header.to_vec();
     bodies.iter().zip(0u16..).for_each(|(b, i)| manifest.extend(part_digest(i, b)));
     let id = tshake32(&[UPLOAD_TAG, &manifest]);
     let part = |(b, i): (&&[u8], u16)| [&PART[..], &id, &i.to_le_bytes(), b].concat();
@@ -83,8 +95,9 @@ pub fn upload(tx: &[u8]) -> Option<(Id, Vec<Vec<u8>>)> {
 
 impl Upload {
     fn begin(manifest: &[u8], since: u64) -> Option<Self> {
-        let (digests, []) = manifest.strip_prefix(MANIFEST)?.as_chunks::<32>() else { return None };
-        (1..=MOST_PARTS).contains(&digests.len()).then(|| Upload { id: tshake32(&[UPLOAD_TAG, manifest]), since, digests: digests.to_vec(), parts: vec![None; digests.len()] })
+        let lease = manifest.starts_with(LEASE);
+        let (digests, []) = manifest.strip_prefix(if lease { LEASE } else { MANIFEST })?.as_chunks::<32>() else { return None };
+        (1..=MOST_PARTS).contains(&digests.len()).then(|| Upload { id: tshake32(&[UPLOAD_TAG, manifest]), lease, since, digests: digests.to_vec(), parts: vec![None; digests.len()] })
     }
 
     /// The parts themselves are the manifest's, so which of them are here says all.
@@ -95,7 +108,7 @@ impl Upload {
 
     pub(crate) fn write(&self, out: &mut Vec<u8>) {
         out.extend(self.since.to_le_bytes());
-        out.extend((self.digests.len() as u32).to_le_bytes());
+        out.extend(((self.digests.len() as u32) | ((self.lease as u32) << 31)).to_le_bytes());
         self.digests.iter().for_each(|d| out.extend(d));
         for p in &self.parts {
             let p = p.as_deref().unwrap_or_default();
@@ -105,11 +118,13 @@ impl Upload {
     }
 
     pub(crate) fn read(r: &mut wire::Reader<'_>) -> Option<Self> {
-        let (since, n) = (r.u64()?, r.u32()? as usize);
+        let (since, count) = (r.u64()?, r.u32()?);
+        let header = if count >> 31 == 1 { LEASE } else { MANIFEST };
+        let n = (count & 0x7fff_ffff) as usize;
         if n > MOST_PARTS {
             return None;
         }
-        let mut u = Self::begin(&[MANIFEST, r.take(32 * n)?].concat(), since)?;
+        let mut u = Self::begin(&[header, r.take(32 * n)?].concat(), since)?;
         for (i, (p, d)) in u.parts.iter_mut().zip(&u.digests).enumerate() {
             let len = r.u32()? as usize;
             let body = r.take(len)?;
@@ -130,7 +145,13 @@ impl ObliviousDirectory {
 
     /// Take in the entry at `place` of L1's queue, in the ledger's slot `slot`.
     pub fn take_forced(&mut self, payload: &[u8], place: u64, slot: u64) -> Taken {
-        if payload.len() > PAYLOAD {
+        self.take_inbox(payload, place, slot, false)
+    }
+
+    /// The caller has already credited the configured treasury from this
+    /// exact L1 entry when paid is true. No payment flag comes from the wire.
+    pub fn take_inbox(&mut self, payload: &[u8], place: u64, slot: u64, paid: bool) -> Taken {
+        if payload.len() > PAYLOAD || (payload.starts_with(LEASE) && !paid) {
             return Taken::Nothing;
         }
         if let Some(u) = Upload::begin(payload, place) {
@@ -159,7 +180,7 @@ impl ObliviousDirectory {
         let u = self.uploads.remove(at);
         let bytes: Vec<u8> = u.parts.into_iter().flatten().flatten().collect();
         if bytes.starts_with(b"DRGNAM02") {
-            return Taken::Compact(u.id, bytes);
+            return Taken::Compact(u.id, bytes, u.lease);
         }
         let tx = ZeroRevealTx::from_bytes(&bytes);
         match tx.map(|tx| self.enqueue_forced_at(tx, slot)) {

@@ -437,7 +437,15 @@ pub struct PreOnboardZkWitness {
     pub proof_bytes: Vec<u8>,
 }
 
-/// ML-DSA-65 authority pinned by the ledger configuration, outside the request.
+/// The integrating ledger chooses the verifier independently of the request.
+/// Its commitment is covered by the approval certificate and recomputed
+/// by each releasing seat before a share leaves the seat.
+pub trait OriginVerifier {
+    fn pin(&self) -> [u8; 32];
+    fn verify_authorization(&self, req: &ModeEClaimRequest) -> Result<(), SilentPreOnboardError>;
+}
+
+/// Legacy ML-DSA-65 authority for standalone users of this crate.
 #[derive(Clone)]
 pub struct NotaryFactVerifier {
     pk: Vec<u8>,
@@ -450,6 +458,11 @@ impl NotaryFactVerifier {
         }
         Ok(Self { pk })
     }
+
+}
+
+impl OriginVerifier for NotaryFactVerifier {
+    fn pin(&self) -> [u8; 32] { seat_pk_digest(&self.pk) }
 
     fn verify_authorization(&self, req: &ModeEClaimRequest) -> Result<(), SilentPreOnboardError> {
         let w = &req.zk_witness;
@@ -543,7 +556,7 @@ impl ModeEClaimRequest {
         )
     }
 
-    pub fn verify_mode_e_claim(&self, verifier: &NotaryFactVerifier) -> Result<(), SilentPreOnboardError> {
+    pub fn verify_mode_e_claim(&self, verifier: &impl OriginVerifier) -> Result<(), SilentPreOnboardError> {
         verifier.verify_authorization(self)?;
         self.verify_policy_proof()
     }
@@ -637,10 +650,10 @@ impl ApprovedClaimCertificate<'_> {
         ])
     }
 
-    fn verify(&self, ledger_pk: &[u8], verifier: &NotaryFactVerifier) -> Result<(), SilentPreOnboardError> {
+    fn verify(&self, ledger_pk: &[u8], verifier: &impl OriginVerifier) -> Result<(), SilentPreOnboardError> {
         let req = &self.approved.request;
         self.escrow.check(req)?;
-        if self.approved.notary != seat_pk_digest(&verifier.pk)
+        if self.approved.notary != verifier.pin()
             || !mldsa65::verify(ledger_pk, &self.digest(), APPROVAL_CTX, self.ledger_signature)
         {
             return Err(SilentPreOnboardError::InvalidApproval);
@@ -759,7 +772,7 @@ impl PreOnboardIncarnationBoard {
     pub fn approve_claim(
         &mut self,
         req: ModeEClaimRequest,
-        verifier: &NotaryFactVerifier,
+        verifier: &impl OriginVerifier,
     ) -> Result<ApprovedModeEClaim, SilentPreOnboardError> {
         let entry = self
             .escrows
@@ -784,7 +797,7 @@ impl PreOnboardIncarnationBoard {
         let approved = ApprovedModeEClaim {
             request: req,
             retry_attempt: 1,
-            notary: seat_pk_digest(&verifier.pk),
+            notary: verifier.pin(),
         };
         self.approved_by_nf
             .insert(approved.request.claim_nullifier, approved.clone());
@@ -1153,7 +1166,7 @@ impl SilentPreOnboardSeat {
     pub fn seal_mode_e_release(
         &mut self,
         certificate: &ApprovedClaimCertificate<'_>,
-        verifier: &NotaryFactVerifier,
+        verifier: &impl OriginVerifier,
         rng: &mut XofRng,
     ) -> Result<ModeESealedShare, SilentPreOnboardError> {
         if self.failed {

@@ -28,9 +28,12 @@ use crate::{
     PetnameBook, PetnameError, PrincipalPin, NAMING_AEAD_NONCE_BYTES, NAMING_AEAD_TAG_BYTES,
 };
 
-const SSEC_KEY_V2_TAG: &[u8] = b"DRGNAME/SSEC/KEY/v2";
+const SECRET_SEED: &[u8] = b"DRGNAME/SSEC/AUTH/v3";
+const SECRET_REGISTER: &[u8] = b"DRGNAME/SSEC/REGISTER/v3";
+const SECRET_KEY: &[u8] = b"DRGNAME/SSEC/KEY/v3";
 const SSEC_AEAD_V2_TAG: &[u8] = b"DRGNAME/SSEC/AEAD/v2";
-const SPUB_KEY_V2_TAG: &[u8] = b"DRGNAME/SPUB/KEY/v2";
+const PUBLIC_PATH: &[u8] = b"DRGNAME/SPUB/PATH/v3";
+const PUBLIC_KEY: &[u8] = b"DRGNAME/SPUB/KEY/v3";
 const SPUB_AEAD_V2_TAG: &[u8] = b"DRGNAME/SPUB/AEAD/v2";
 
 const LIVING_WIRE_MAGIC: &[u8; 8] = b"DRGLPR02";
@@ -132,7 +135,66 @@ pub fn validate_web_handle(handle: &str) -> Result<(), NamingError> {
     Ok(())
 }
 
+/// Local opening of a scoped name. The public path is committed under
+/// its owner. For a secret path only a holder can authorize the first
+/// record, even after the sealed row has appeared in the upload queue.
+pub enum ScopeOpening {
+    Public { owner: PrincipalPin, path: Digest50 },
+    Secret(Box<ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>>),
+}
+
+impl ScopeOpening {
+    pub fn key(&self) -> Digest50 {
+        clamp_digest50_open_domain(match self {
+            Self::Public { owner, path } => tshake50(&[PUBLIC_KEY, owner, path]),
+            Self::Secret(sk) => tshake50(&[SECRET_KEY, &sk.verifying_key().encode()]),
+        })
+    }
+
+    /// Suffix to the principal's ML-DSA-44 signature on the same message.
+    pub fn prove(&self, message: &Digest50) -> Vec<u8> {
+        match self {
+            Self::Public { path, .. } => path.to_vec(),
+            Self::Secret(sk) => {
+                let mut proof = sk.verifying_key().encode().to_vec();
+                proof.extend_from_slice(&sk.sign_deterministic(message, SECRET_REGISTER)
+                    .expect("fixed short context").encode());
+                proof
+            }
+        }
+    }
+
+    pub fn verify(mode: u8, owner: &PrincipalPin, key: &Digest50, message: &Digest50, proof: &[u8]) -> bool {
+        use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
+        match mode {
+            1 => proof.len() == 50 && clamp_digest50_open_domain(tshake50(&[PUBLIC_KEY, owner, proof])) == *key,
+            0 if proof.len() == MLDSA44_PK_LEN + MLDSA44_SIG_LEN => {
+                let (pk, sig) = proof.split_at(MLDSA44_PK_LEN);
+                clamp_digest50_open_domain(tshake50(&[SECRET_KEY, pk])) == *key
+                    && mldsa44_verify(pk, message, SECRET_REGISTER, sig)
+            }
+            _ => false,
+        }
+    }
+}
+
 impl NameLocator {
+    pub fn scope_opening(&self) -> Result<ScopeOpening, NamingError> {
+        self.validate()?;
+        match self {
+            Self::ScopedPublic { owner_root, path } => Ok(ScopeOpening::Public {
+                owner: *owner_root,
+                path: tshake50(&[PUBLIC_PATH, owner_root, &(path.len() as u64).to_le_bytes(), path.as_bytes()]),
+            }),
+            Self::ScopedSecret { salt256, path } => {
+                let seed = Zeroizing::new(tshake32(&[SECRET_SEED, salt256, &(path.len() as u64).to_le_bytes(), path.as_bytes()]));
+                Ok(ScopeOpening::Secret(Box::new(ml_dsa::ExpandedSigningKey::from_seed(&ml_dsa::Seed::from(*seed)))))
+            }
+            _ => Err(NamingError::InvalidScopeMode("expected a scoped locator")),
+        }
+    }
+
+
     /// Mode tag byte (`0..=3`) matching Lean `NameMode.toByte`.
     pub const fn mode_tag(&self) -> u8 {
         match self {
@@ -183,12 +245,7 @@ impl NameLocator {
         match self {
             Self::ScopedSecret { salt256, path } => {
                 let len_le = (path.len() as u64).to_le_bytes();
-                let nk = clamp_digest50_open_domain(tshake50(&[
-                    SSEC_KEY_V2_TAG,
-                    salt256,
-                    &len_le,
-                    path.as_bytes(),
-                ]));
+                let nk = self.scope_opening()?.key();
                 let mut k_enc = Zeroizing::new([0u8; 32]);
                 tshake_into(
                     &[SSEC_AEAD_V2_TAG, salt256, &len_le, path.as_bytes()],
@@ -198,12 +255,7 @@ impl NameLocator {
             }
             Self::ScopedPublic { owner_root, path } => {
                 let len_le = (path.len() as u64).to_le_bytes();
-                let nk = clamp_digest50_open_domain(tshake50(&[
-                    SPUB_KEY_V2_TAG,
-                    owner_root,
-                    &len_le,
-                    path.as_bytes(),
-                ]));
+                let nk = self.scope_opening()?.key();
                 let mut k_enc = Zeroizing::new([0u8; 32]);
                 tshake_into(
                     &[SPUB_AEAD_V2_TAG, owner_root, &len_le, path.as_bytes()],

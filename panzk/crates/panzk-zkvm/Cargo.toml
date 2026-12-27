@@ -212,6 +212,7 @@ comparison-params = ["dsig-binfield/comparison-params"]
 # Opt-in reproducible fixed-seed ZK proving entry points (`*_with_fixed_seed_for_testing`) for
 # tests and deterministic benchmarks ONLY. Never enable in production!
 deterministic-testing = []
+session-fixtures = ["full", "panzk-zktls/test-fixtures"]
 # The symmetric `MacKeyring` authenticator (`bushel_host::MacKeyring`), for tests and examples
 # ONLY: enabled by `[dev-dependencies]`, never by a deployment.
 test-keyring = ["full", "dregg-authmesh/test-keyring"]

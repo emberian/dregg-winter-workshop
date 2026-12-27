@@ -3,6 +3,7 @@
 //! certified state can authorize a release. The WAL is never touched by a
 //! draft, a speculative seal or replay.
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use std::collections::BTreeMap;
 use dsig_realcrypto::sha256::sha256;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -35,61 +36,128 @@ pub struct Schedule {
     pub auth_pk: String,
 }
 
-/// Independent authorizations of the same web locator or Mode E claim.
-/// The setup authority signs the ordered roster. Release seats, TOPRF shares
-/// and the ML-DSA origin witness have separate roles and never count as votes.
+/// Threshold handshake and record proof pins, signed once at configuration.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WebNotaries {
+pub struct WebPolicy {
     pub threshold: usize,
-    pub keys: Vec<Hash>,
+    pub relay_hashes: Vec<String>,
+    /// When present, pin DER roots and require pqtlsn-receipt/6 with
+    /// ML-DSA-87 seat pins. Otherwise require ZTS1. Never try both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_profile_roots: Option<Vec<String>>,
+    pub earliest: u64,
+    pub latest: u64,
 }
 
-impl WebNotaries {
-    fn validate(&self) -> Result<(), String> {
-        if !(2..=self.keys.len()).contains(&self.threshold) || self.keys.len() > 128 {
-            return Err("invalid web notary threshold".into());
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for key in &self.keys {
-            if VerifyingKey::from_bytes(key).map_err(err)?.is_weak() || !seen.insert(*key) {
-                return Err("invalid or repeated web notary".into());
-            }
-        }
-        Ok(())
+impl WebPolicy {
+    fn public_policy(&self, roots: &[String]) -> Result<panzk_zkvm::zktls_oracle::PublicProfilePolicy, String> {
+        Ok(panzk_zkvm::zktls_oracle::PublicProfilePolicy {
+            threshold: self.threshold,
+            seats: self.relay_hashes.iter().map(|s| bytes(s)).collect::<Result<_, _>>()?,
+            roots: roots.iter().map(|s| hex::decode(s).map_err(err)).collect::<Result<_, _>>()?,
+            earliest: self.earliest, latest: self.latest,
+        })
     }
 
-    /// Hex of (zero-based seat byte, Ed25519 signature) pairs in ascending
-    /// seat order. Every supplied share must verify, including any beyond t.
-    pub fn verify(&self, msg: &Digest, proof: &str) -> Result<(), String> {
-        self.validate()?;
-        if proof.len() % 130 != 0 || !(self.threshold..=self.keys.len()).contains(&(proof.len() / 130)) {
-            return Err("missing web notary quorum".into());
+    fn validate(&self) -> Result<(), String> {
+        match &self.public_profile_roots {
+            Some(roots) => self.public_policy(roots)?.check(),
+            None => self.policy()?.check(),
+        }.map_err(err)
+    }
+
+    fn policy(&self) -> Result<panzk_zkvm::zktls_oracle::ProfilePolicy, String> {
+        Ok(panzk_zkvm::zktls_oracle::ProfilePolicy {
+            threshold: self.threshold,
+            relays: self.relay_hashes.iter().map(|s| bytes(s)).collect::<Result<_, _>>()?,
+            earliest: self.earliest,
+            latest: self.latest,
+        })
+    }
+}
+
+/// Proof that a public profile published the challenge. Redemption
+/// discloses the origin, handle, lookup tag, policy salt and any HTTP fields
+/// left unredacted. The challenge binds the record or the claim destination.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebProof {
+    pub origin: String,
+    pub handle: String,
+    pub tag: String,
+    pub transcript: String,
+}
+
+pub fn web_challenge(message: &Digest) -> String {
+    hex::encode(short_digest(b"solana-squared.web-challenge/v1", &[message]))
+}
+
+impl WebProof {
+    fn endpoint(&self) -> Result<(WebOrigin, String, String, &'static [u8]), String> {
+        use oblivious_naming::living::NameLocator;
+        let handle = &self.handle;
+        NameLocator::WebAttested { origin: self.origin.clone(), handle: handle.clone() }.validate().map_err(err)?;
+        Ok(match self.origin.as_str() {
+            "github.com" => (WebOrigin::Github(self.origin.clone()), "api.github.com".into(),
+                format!("/users/{handle}"), b"bio"),
+            "bsky.network" => (WebOrigin::BlueskyPds(self.origin.clone()), "public.api.bsky.app".into(),
+                format!("/xrpc/app.bsky.actor.getProfile?actor={handle}"), b"description"),
+            _ => (WebOrigin::Domain(self.origin.clone()), self.origin.clone(),
+                format!("/.well-known/dregg/{handle}.json"), b"challenge"),
+        })
+    }
+
+    pub(crate) fn verify(&self, setup: &Setup, key: &Digest, msg: &Digest) -> Result<Digest, String> {
+        use panzk_zkvm::zktls_oracle::ZkTlsSessionTranscript;
+        let (_, host, path, field) = self.endpoint()?;
+        if *key != oblivious_naming::toprf::web_name_key(&self.origin, &self.handle, &bytes(&self.tag)?) {
+            return Err("profile and directory key differ".into());
         }
-        let mut last = None;
-        for vote in hex::decode(proof).map_err(err)?.chunks_exact(65) {
-            let seat = vote[0] as usize;
-            if last.is_some_and(|i| i >= seat) { return Err("unordered web notary votes".into()); }
-            let key = self.keys.get(seat).ok_or("unknown web notary")?;
-            VerifyingKey::from_bytes(key).map_err(err)?.verify_strict(msg, &Signature::from_slice(&vote[1..]).map_err(err)?).map_err(err)?;
-            last = Some(seat);
+        let pins = setup.web_policy()?;
+        let raw = B64.decode(&self.transcript).map_err(err)?;
+        if let Some(roots) = &pins.public_profile_roots {
+            let transcript = panzk_zkvm::zktls_oracle::PqTlsnOracleTranscript { receipt: raw };
+            pins.public_policy(roots)?.verify_get(&transcript, &host, &path, field, web_challenge(msg).as_bytes()).map_err(err)?;
+            return Ok(transcript.wire_commitment());
+        }
+        let policy = pins.policy()?;
+        let transcript = ZkTlsSessionTranscript::from_wire_bytes(&raw).map_err(err)?;
+        policy.verify_get(&transcript, &host, &path, field, web_challenge(msg).as_bytes()).map_err(err)?;
+        Ok(transcript.wire_commitment())
+    }
+}
+
+pub(crate) struct VerifiedOrigin { pin: Hash, request: Hash }
+
+impl OriginVerifier for VerifiedOrigin {
+    fn pin(&self) -> Hash { self.pin }
+
+    fn verify_authorization(&self, req: &ModeEClaimRequest) -> Result<(), SilentPreOnboardError> {
+        if !req.zk_witness.notary_signature.is_empty() || req.authorization_digest() != self.request {
+            return Err(SilentPreOnboardError::PolicyProofRejected("mismatched web claim"));
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lease {
+    pub treasury: Hash,
+    pub lamports: u64,
+    pub slots: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Setup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<Lease>,
     pub authority: Hash,
-    /// Locator signer for scoped and global names only.
-    pub notary: Hash,
     /// Omit to disable WebAttested registrations and silent gifts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web_notaries: Option<WebNotaries>,
-    /// ML-DSA-65 key for origin facts, covered by the signed setup.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub fact_notary: String,
+    pub web: Option<WebPolicy>,
     pub toprf_key_commit: String,
     pub params: String,
     pub threshold: usize,
@@ -97,12 +165,12 @@ pub struct Setup {
 }
 
 impl Setup {
-    fn web_quorum(&self) -> Result<&WebNotaries, String> {
-        self.web_notaries.as_ref().ok_or_else(|| "no web notary committee".into())
+    fn web_policy(&self) -> Result<&WebPolicy, String> {
+        self.web.as_ref().ok_or_else(|| "no web transcript policy".into())
     }
 
     pub fn message(&self, scope: &Hash) -> Digest {
-        digest50_framed(b"solana-squared.directory-setup/v2", &[scope, &serde_json::to_vec(self).unwrap()])
+        digest50_framed(b"solana-squared.directory-setup/v3", &[scope, &serde_json::to_vec(self).unwrap()])
     }
 
     pub fn committee(&self) -> Result<Option<ToprfPublicParams>, String> {
@@ -212,10 +280,12 @@ pub struct Approval {
     pub ct_da_digest: Hash,
     pub note_cm: Hash,
     pub fact: Hash,
-    pub fact_signature: String,
+    /// Revealed only at redemption to match the verified public profile
+    /// to the sender's previously hidden origin and handle.
+    pub policy_salt: Hash,
     pub proof: String,
     pub name_key: String,
-    pub notary_sig: String,
+    pub web: WebProof,
 }
 
 impl Approval {
@@ -227,7 +297,7 @@ impl Approval {
             claim_policy_commit: bytes(&self.policy)?, ek_r: bytes(&self.ek_r)?,
             new_principal_pin: self.principal, claim_nullifier: self.nf,
             zk_witness: PreOnboardZkWitness { notary_fact_digest: self.fact,
-                notary_signature: hex::decode(&self.fact_signature).map_err(err)?, proof_bytes: hex::decode(&self.proof).map_err(err)? },
+                notary_signature: vec![], proof_bytes: B64.decode(&self.proof).map_err(err)? },
         })
     }
 
@@ -236,9 +306,20 @@ impl Approval {
             &[scope, &self.request()?.authorization_digest(), &bytes::<50>(&self.name_key)?]))
     }
 
-    pub fn verifier(&self, scope: &Hash, setup: &Setup) -> Result<NotaryFactVerifier, String> {
-        setup.web_quorum()?.verify(&self.message(scope)?, &self.notary_sig)?;
-        NotaryFactVerifier::new(hex::decode(&setup.fact_notary).map_err(err)?).map_err(err)
+    pub(crate) fn verifier(&self, scope: &Hash, setup: &Setup) -> Result<VerifiedOrigin, String> {
+        let request = self.request()?;
+        let (origin, ..) = self.web.endpoint()?;
+        let opening = SilentPreOnboardPolicy::new(origin, &self.web.handle, self.policy_salt).map_err(err)?;
+        if opening.claim_policy_commit() != request.claim_policy_commit
+            || opening.derive_notary_fact_digest(&self.nf, &self.principal, &derive_ek_r_digest(&request.ek_r)) != self.fact {
+            return Err("web identity differs from the locked policy".into());
+        }
+        let message = self.message(scope)?;
+        let wire = self.web.verify(setup, &bytes(&self.name_key)?, &message)?;
+        Ok(VerifiedOrigin {
+            pin: short_digest(b"solana-squared.web-approval/v1", &[&setup.message(scope), &message, &wire]),
+            request: request.authorization_digest(),
+        })
     }
 }
 
@@ -288,7 +369,8 @@ pub(crate) fn header(record: &[u8]) -> Result<CompactRecordHeaderRow, String> {
 }
 
 /// The principal signs the initial registration and custody account creation
-/// under this context. The wire encoding is hex(public key || signature).
+/// under this context. The wire is hex(public key || signature || opening).
+/// The opening is empty for handles, web names and all updates.
 pub const OWNER_CONTEXT: &[u8] = b"solana-squared.directory-owner/v3";
 pub(crate) fn owner_signed(pin: &Hash, msg: &Digest, sig: &str) -> Result<(), String> {
     use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
@@ -317,9 +399,7 @@ fn registration(scope: &Hash, raw: &[u8], claim: Option<&Hash>) -> Result<od::Re
     })
 }
 
-/// Each web notary verifies the locator and the derived mode and key
-/// before signing a registration or replacement. For other modes the
-/// setup locator signer signs only the initial registration.
+/// The complete statement a web proof must authorize.
 pub fn locator_message(scope: &Hash, top: &Digest, raw: &[u8]) -> Result<Digest, String> {
     Ok(registration(scope, raw, None)?.statement(&home(scope), top))
 }
@@ -332,7 +412,7 @@ pub fn update(scope: &Hash, raw: &[u8]) -> Result<od::Update, String> {
         ciphertext_digest: r.ciphertext_digest, blob_digest: r.blob_digest, lease_expiry: r.lease_expiry })
 }
 
-// Constructed only after verifying the notary and the principal (or an
+// Constructed only after verifying the locator and principal (or an
 // approved name, claimant and escrow authorization for graduation).
 struct Checked<'a> {
     home: Digest,
@@ -404,6 +484,7 @@ pub(crate) enum Came {
     Batch = 0,
     Queued = 1,
     L1 = 3,
+    Paid = 4,
 }
 
 impl Came {
@@ -412,7 +493,7 @@ impl Came {
     }
 
     fn read(b: u8) -> Option<Self> {
-        [Came::Batch, Came::Queued, Came::L1].into_iter().find(|c| *c as u8 == b)
+        [Came::Batch, Came::Queued, Came::L1, Came::Paid].into_iter().find(|c| *c as u8 == b)
     }
 }
 
@@ -456,6 +537,9 @@ thread_local! {
 }
 
 impl State {
+    /// Includes the previous chain, slot, ingress and exact operation bytes.
+    pub(crate) fn action_root(&self) -> Root { key_of(&self.chain) }
+
     /// Proposer, member, script replay and snapshot restoration all use
     /// this path. Only a checked candidate becomes the live machine.
     fn step(&mut self, judge: &impl od::Judge, action: &od::Action) -> Result<Option<od::Receipt>, String> {
@@ -496,7 +580,7 @@ impl State {
         };
         let slot = if h.record_seq == 1 { self.next_slot } else { header(&self.records[at])?.slot_idx };
         // What L1 ordered was sealed before the names of the batches since: it may be ahead of the next slot, and the slots in between stay empty.
-        let ahead = came == Came::L1 && h.record_seq == 1 && h.slot_idx.checked_sub(slot).is_some_and(|n| n <= AHEAD);
+        let ahead = matches!(came, Came::L1 | Came::Paid) && h.record_seq == 1 && h.slot_idx.checked_sub(slot).is_some_and(|n| n <= AHEAD);
         // A duplicate ordered by L1 still earns a committed refusal receipt,
         // even if another upload has already occupied its proposed slot.
         let occupied = forced && self.machine.entry(&h.name_key).is_some();
@@ -506,20 +590,40 @@ impl State {
         let top = bytes(&setup.toprf_key_commit)?;
         let r = registration(scope, &raw, claim.map(|c| &c.nf))?;
         if h.record_seq == 1 {
-            owner_signed(&r.owner_pin, &registration_message(scope, &raw, claim.map(|c| &c.nf)), sig)?;
+            use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
+            let message = registration_message(scope, &raw, claim.map(|c| &c.nf));
+            let (owner, opening) = sig.split_at_checked(2 * (MLDSA44_PK_LEN + MLDSA44_SIG_LEN))
+                .ok_or("short principal signature")?;
+            owner_signed(&r.owner_pin, &message, owner)?;
+            if h.mode_tag < 2 {
+                if !oblivious_naming::living::ScopeOpening::verify(h.mode_tag, &r.owner_pin, &r.name_key,
+                    &message, &hex::decode(opening).map_err(err)?) {
+                    return Err("the scope does not authorize this name".into());
+                }
+            } else if !opening.is_empty() {
+                return Err("unexpected scoped opening".into());
+            }
         }
         if let Some(c) = claim {
             if h.mode_tag != 3 || h.name_key != bytes(&c.name_key)? || h.owner_principal_commit != c.principal || h.record_seq != 1 {
                 return Err("not the approved name and owner".into());
             }
-        } else if h.record_seq == 1 || r.mode == od::Mode::WebAttested {
+        } else if r.mode == od::Mode::WebAttested {
             let msg = r.statement(&home(scope), &top);
-            let proof = attest.ok_or("missing locator authorization")?;
-            if r.mode == od::Mode::WebAttested {
-                setup.web_quorum()?.verify(&msg, proof)?;
-            } else {
-                signed(&setup.notary, &msg, proof)?;
+            let proof: WebProof = serde_json::from_str(attest.ok_or("missing web proof")?).map_err(err)?;
+            proof.verify(setup, &r.name_key, &msg)?;
+        } else if r.mode == od::Mode::GlobalHandle && h.record_seq == 1 {
+            let fee = setup.lease.as_ref().ok_or("global leases disabled")?;
+            if came != Came::Paid || h.lease_expiry <= self.machine.slot()
+                || h.lease_expiry - self.machine.slot() > fee.slots {
+                return Err("global lease requires a paid L1 manifest and a bounded term".into());
             }
+            let token = hex::decode(attest.ok_or("missing blind evaluation token")?).map_err(err)?;
+            if !oblivious_naming::toprf::GlobalToken::verify(&top, &r.name_key, &r.statement(&home(scope), &top), &token) {
+                return Err("invalid global lease token".into());
+            }
+        } else if attest.is_some() {
+            return Err("unexpected locator attestation".into());
         }
         let judge = Checked { home: home(scope), top, registration: r.clone(), payload };
         if forced {
@@ -536,6 +640,9 @@ impl State {
             self.step(&judge, &od::Action::Register(r, payload.to_vec()))?;
         } else {
             let old = self.machine.entry(&r.name_key).ok_or("unknown living record")?;
+            if old.mode == od::Mode::GlobalHandle && r.lease_expiry != old.lease_expiry {
+                return Err("an owner update cannot change a paid lease".into());
+            }
             if old.mode != r.mode { return Err("cannot change the name mode".into()); }
             // The account checks the signer against the stored pin before installing the signed replacement.
             self.step(&judge, &od::Action::Update(update(scope, &raw)?, hex::decode(sig).map_err(err)?))?;
@@ -563,12 +670,16 @@ impl State {
             Op::Configure { setup, signature } => {
                 if self.setup.is_some() || &setup.authority != authority { return Err("wrong directory authority or repeated setup".into()); }
                 signed(authority, &setup.message(scope), &signature)?;
-                if let Some(web) = &setup.web_notaries { web.validate()?; }
-                if !setup.schedules.is_empty() {
-                    setup.web_quorum()?;
-                    NotaryFactVerifier::new(hex::decode(&setup.fact_notary).map_err(err)?).map_err(err)?;
+                if let Some(web) = &setup.web { web.validate()?; }
+                if !setup.schedules.is_empty() { setup.web_policy()?; }
+                let committee = setup.committee()?;
+                if let Some(lease) = &setup.lease {
+                    if lease.treasury == [0; 32] || lease.lamports == 0 || lease.slots == 0
+                        || committee.as_ref().is_none_or(|p| p.threshold() < 2) {
+                        return Err("a global lease requires a treasury, positive fee, term and threshold TOPRF".into());
+                    }
                 }
-                let epoch = setup.committee()?.map_or(0, |p| p.epoch());
+                let epoch = committee.map_or(0, |p| p.epoch());
                 if setup.schedules.len() > 128 || setup.threshold > setup.schedules.len()
                     || (setup.threshold == 0) != setup.schedules.is_empty() { return Err("invalid release quorum".into()); }
                 let mut members = std::collections::BTreeSet::new();
@@ -611,7 +722,7 @@ impl State {
                 payout = Some((lock, discovery));
             }
             Op::Approve { claim } => {
-                let verifier = claim.verifier(scope, self.setup.as_ref().ok_or("no notary")?)?;
+                let verifier = claim.verifier(scope, self.setup.as_ref().ok_or("no directory setup")?)?;
                 self.board.approve_claim(claim.request()?, &verifier).map_err(err)?;
                 self.approvals.insert(claim.nf, claim);
             }
@@ -688,6 +799,7 @@ impl State {
             "slot": self.machine.slot(), "nextSlot": self.next_slot, "count": self.records.len(), "dirStateCommit": hex::encode(self.machine.commitment()),
             "preimage": hex::encode(self.machine.preimage()), "snapshot": hex::encode(descriptor), "root": hex::encode(root.to_bytes()),
             "epoch": self.machine.epoch, "batchSeq": self.machine.batch_seq(), "queueHead": hex::encode(self.machine.queue_head()),
+            "lease": self.setup.as_ref().and_then(|s| s.lease.as_ref()),
             "toprfKeyCommit": self.setup.as_ref().map(|s| &s.toprf_key_commit),
             "gapBytes": COMPACT_GAP_ITEM_BYTES, "headerBytes": COMPACT_RECORD_ROW_BYTES,
         });
@@ -741,15 +853,41 @@ impl State {
 }
 
 impl Book {
-    pub(crate) fn v2(&mut self, names: &mut Arc<Names>, authority: &Hash, slot: u64, payload: &[u8], forced: bool)
+    /// Match the shield transaction against the consumed lock independently
+    /// of its builder. The action roots distinguish refund from graduation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_payout(&mut self, prior: Root, next: &State, invoice: &NoteBox,
+        nonce: u64, pool_nonce: u64, before: Root, after: Root, tx: &Transaction) -> Result<(), String> {
+        let [debit, credit] = tx.legs.as_slice() else { return Err("expected a two-leg payout".into()) };
+        let amount = invoice.takes().ok_or("invalid payout amount")?;
+        let salt = key_of(&short_digest(b"solana-squared.shield/v1", &[&invoice.note, &nonce.to_le_bytes()]));
+        if invoice.fee != 0 || tx.fee != 0 || tx.salt != salt
+            || !tx.exits.is_empty() || !tx.writes.is_empty()
+            || !matches!(debit.auth, Auth::Claimed) || !matches!(credit.auth, Auth::Claimed)
+            || tx.digest() != tx_of(&salt, &[], [invoice.address(), invoice.notes].into_iter())
+            || debit.key != invoice.address() || debit.commitment != invoice.commitment()
+            || debit.moves != Moves::lamports(-amount) || credit.key != invoice.notes
+            || credit.commitment != after || credit.moves != Moves::lamports(amount)
+        {
+            return Err("payout does not settle the funded invoice".into());
+        }
+        self.payouts.push(step::chain(&[
+            [u64::from_le_bytes(*b"SSQGIFT1"), nonce, pool_nonce, amount as u64],
+            prior, next.action_root(), invoice.commitment(), tx.digest(), before, after,
+            debit.key, debit.commitment, credit.key, credit.commitment,
+        ]));
+        Ok(())
+    }
+
+    pub(crate) fn v2(&mut self, names: &mut Arc<Names>, authority: &Hash, slot: u64, payload: &[u8], ingress: Option<Came>)
         -> Result<Option<(Lock, ShieldedRecordWire)>, String> {
-        let inbox = forced;
+        let inbox = ingress.is_some();
         if !inbox { self.room()?; }
         // FOCIL and ordinary first registrations follow the same FIFO
         // transition as completed uploads, including its refusal semantics.
         let first = matches!(Op::decode(payload)?, Op::Register { ref record, .. }
             if header(&hex::decode(record).map_err(err)?)?.record_seq == 1);
-        let came = if inbox { Came::L1 } else if first { Came::Queued } else { Came::Batch };
+        let came = ingress.unwrap_or(if first { Came::Queued } else { Came::Batch });
         let mut next = (*names.v2).clone();
         let output = next.apply(&names.dir.directory_scope(), authority, slot, payload, came)?;
         if !inbox && next.machine.receipts().len() != names.v2.machine.receipts().len() {

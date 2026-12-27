@@ -30,17 +30,12 @@ fn a_shared_account_batch_requires_its_venues_proof() {
 
     let scope = t.state.names.dir.directory_scope();
     let authority = load_ed25519_signing_key(generated.keys_dir.join("authority.key")).unwrap();
-    let notary = SigningKey::from_bytes(&[83; 32]);
     let setup = Setup {
-        authority: pk(&authority), notary: pk(&notary), fact_notary: hex::encode(signing_key(84).verifying_key().encode()),
-        web_notaries: None, threshold: 0, schedules: vec![], toprf_key_commit: hex::encode([0; 50]), params: String::new(),
+        authority: pk(&authority), web: None, lease: None, threshold: 0, schedules: vec![], toprf_key_commit: hex::encode([0; 50]), params: String::new(),
     };
     let setup = Op::Configure { signature: sig(&authority, &setup.message(&scope)), setup };
-    let owner = principal(7);
-    let key = [17; 50];
-    let first = register(&scope, &owner, &notary, key, vec![]);
-    let record = LivingPrincipalRecord { record_seq: 2, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
-    let replacement = seal_living_record(&[6; 32], &scope, &key, 0, 0, 0, &record, [9; 24]).unwrap();
+    let (key, first) = browser(scope, false, 1, 0);
+    let (_, replacement) = browser(scope, false, 2, 0);
 
     let piece = NewPiece::make(&CollectionKey::new(STUDIO), &names::studio_of(&t.member.inst), 1,
         &Secret { seed: [41, 42, 43, 44], settings: 5 }, false, &dsig_realcrypto::mlkem_diversified::Address(payment(1)),
@@ -64,7 +59,7 @@ fn a_shared_account_batch_requires_its_venues_proof() {
     let proof = holder::act(&holder::policy(&told, "poll"), &credential, b"poll", 1, &vote_subject(1, 1), 23).unwrap();
     let vote = DoorAct::Vote { poll: 1, choice: 1, admission_hex: hex::encode(proof.to_bytes().unwrap()) };
     let a = t.batch(&[], vec![
-        item(setup), item(first), item(signed_update(&scope, &owner, &replacement)), mint,
+        item(setup), item(first), item(replacement), mint,
         MempoolAction::Door { act: enroll }, MempoolAction::Door { act: vote },
     ], &[]);
     assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);

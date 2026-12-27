@@ -2898,7 +2898,7 @@ impl Work {
                 self.batch.deposit_back(to, d.amount, back).map_err(why)?;
                 if is_forced(brings) {
                     let slot = self.slot();
-                    self.book.ordered(&mut self.state.names, brings, index, slot, env.of.profile);
+                    self.book.ordered(&mut self.state.names, brings, index, slot, env.of.profile, (to, d.amount));
                 }
             }
             _ if !brings.is_empty() => return Err("lamports that bring something".into()),
@@ -2956,7 +2956,7 @@ impl Work {
 
     /// Run one action. `prove` is whether the proposer's own proofs are wanted.
     fn land(&mut self, env: &Env, note: &PaidNote, fee: u64, record: &Option<ShieldedRecordWire>, memo: Hash, salt: Root,
-            escrow: Option<&names::v2::Lock>) -> Result<Value, String> {
+            escrow: Option<(&names::v2::Lock, Root)>) -> Result<Value, String> {
         let (mut b, n) = note_box(env, note, fee, memo)?;
         let discovery = if let Some(r) = record {
             // Swap metadata switches the wallet to a different opener and is outside memo_digest.
@@ -2974,8 +2974,12 @@ impl Work {
         if !b.accepts_record(discovery.as_ref()) {
             return Err("missing or incorrect invoice memo".into());
         }
-        if let Some(lock) = escrow {
-            b = lock.invoice(&self.state.names.dir.directory_scope(), b.notes)?;
+        if let Some((lock, _)) = escrow {
+            let invoice = lock.invoice(&self.state.names.dir.directory_scope(), b.notes)?;
+            if b.memo != lock.memo || b != (NoteBox { memo: lock.memo, ..invoice }) {
+                return Err("the payout differs from the locked note".into());
+            }
+            b = invoice;
         }
         let (at, takes) = (b.address(), b.takes().filter(|n| (*n as u64) < LIMIT).ok_or("an amount")?);
         let there = self.batch.ledger().get(&at);
@@ -2986,15 +2990,28 @@ impl Work {
         if there.and_then(Account::as_vk).is_none() {
             self.batch.create(b.vk(), None, b.commitment(), 0).map_err(why)?;
         }
-        let nonce = vk_account(self.batch.ledger(), &at)?.nonce;
+        let held = vk_account(self.batch.ledger(), &at)?;
+        if held.vk != wide(&b.vk()) || held.commitment != wide(&b.commitment()) {
+            return Err("wrong funding account or invoice".into());
+        }
+        let nonce = held.nonce;
         if salt != amm::shield_salt(&[n], nonce) {
             return Err("the transaction salt does not open the note".into());
         }
         let (salt, keys) = (salt, vec![at, b.notes]);
         let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(vec![n], nonce, Opening { exits: vec![], keys }, self.slot())?;
         let legs = vec![leg(at, b.commitment(), -takes, (NATIVE, 0), Auth::Claimed), leg(b.notes, m.after.commitment(), m.moved[0], (NATIVE, 0), Auth::Claimed)];
+        let tx = Transaction { salt, legs, fee, ..Transaction::default() };
+        if let Some((_, prior)) = escrow {
+            let pool = vk_account(self.batch.ledger(), &b.notes)?;
+            let before = narrow(&pool.commitment).ok_or("invalid pool commitment")?;
+            if before != m.leg.before.commitment() {
+                return Err("payout from another pool state".into());
+            }
+            self.book.bind_payout(prior, &self.state.names.v2, &b, nonce, pool.nonce, before, m.after.commitment(), &tx)?;
+        }
         self.notes_made(env, m.after, [b.note], record.iter().cloned().collect(), true);
-        self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, vec![Proof::NoteBox(b), Proof::Shielded(Box::new(m.leg))])?;
+        self.run(&tx, vec![Proof::NoteBox(b), Proof::Shielded(Box::new(m.leg))])?;
         Ok(json!({ "commitment": hex::encode(b.note) }))
     }
 
@@ -3095,13 +3112,14 @@ impl Work {
             _ => return Err("expected an onboarding action".into()),
         }
         let slot = self.slot();
-        let Some((lock, discovery)) = self.book.v2(&mut self.state.names, &env.naming_authority, slot, payload, false)? else {
+        let prior = self.state.names.v2.action_root();
+        let Some((lock, discovery)) = self.book.v2(&mut self.state.names, &env.naming_authority, slot, payload, None)? else {
             return Ok(Value::Null);
         };
         let at = lock.invoice(&scope, notes)?.address();
         let nonce = self.batch.ledger().get(&at).and_then(Account::as_vk).map_or(0, |a| a.nonce);
         let salt = amm::shield_salt(&[lock.note.note()?], nonce);
-        self.land(env, &lock.note, 0, &Some(discovery), lock.memo, salt, Some(&lock))
+        self.land(env, &lock.note, 0, &Some(discovery), lock.memo, salt, Some((&lock, prior)))
     }
 
     fn act(&mut self, env: &Env, action: &MempoolAction, beside: Beside) -> Result<Value, String> {
@@ -3704,7 +3722,7 @@ impl Work {
                         return Err("onboarding needs a ledger action".into());
                     }
                     let slot = self.slot();
-                    self.book.v2(&mut self.state.names, &env.naming_authority, slot, &payload, false)?;
+                    self.book.v2(&mut self.state.names, &env.naming_authority, slot, &payload, None)?;
                 } else {
                     self.book.name(&mut self.state.names, &payload, env.of.profile)?;
                 }
