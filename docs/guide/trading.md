@@ -121,6 +121,8 @@ The answer comes when the batch is certified. An envelope that the batch left ou
 
 ## Forced submission on Solana
 
+**Only a vault beside a verifier has this**, and no public network has that vault. Elsewhere nothing but a deposit can be forced.
+
 Use the [vault inbox](operating.md#what-the-four-programs-do) for a forced request. For an encrypted envelope, authenticate the current epoch's Module-LWE key against the vault, encrypt without choosing an inbox position and post `ENQUEUE`. No `/ggm/ticket` reservation is involved. Track the assigned sequence until the consumed prefix passes it. A transaction can need a retry if another append wins the race, even though the encryption positions cannot collide. [Privacy](privacy.md#sealed-orders-and-single-use-ggm-envelopes) covers key erasure and what observers see.
 
 ## Limits

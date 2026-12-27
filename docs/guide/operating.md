@@ -11,7 +11,7 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 | `--lease-slots` | The cluster default is 216,000. On the new vault check the resulting lag and force windows separately |
 | `--wind-slots` | 6,480,000 on a cluster. Choose a nonzero interval longer than the outages you expect |
 | `--unbond-slots` | 216,000 on a cluster. Count from unbonding and check the recorded release slot |
-| `--slot-len` | Five Solana slots per ledger slot by default |
+| `--slot-len` | 1 slot of Solana for each of the ledger's with `--producers`, and 5 without them or with `--lottery-only` |
 | `--max-seqs` and `--first-epoch` | The CLI defaults to 256 batches and a first epoch of the same size. Staging requests 16,384 and 64. These do not impose a lifetime on producer networks |
 | `--ticket-bits` and `--tickets` | Staging passes 12 for the legacy width. Producer keygen normalizes it to zero. The separate `--tickets 4096` enables rolling single-use GGM slabs |
 | `--relays` | Staging requests two seat-vouched HORNET relays. Local addresses test routing only |
@@ -419,7 +419,7 @@ all_sockets = 500
 * `node`, `others`, `faucet`, `explorer` and `sequencer` need an IP address and a port. A confined process can look up no name.
 * **When a node is away.** The front looks at `node` and at each of `others` twice a second. While `node` does not answer, is not ready, or shows fewer batches than a visitor was already shown, the next one in the list is asked. So any one of them may stop or be restarted, and the site goes on. Without `others` the site is away whenever `node` is.
   * An action that found nobody goes to the next. One that a node had and did not answer goes to the next, byte for byte, only if the ledger takes it once: a payment, a change of key, a shield, a new account, a sealed envelope, an exit, a renewal or a merge of notes, a private order without a keeper's opening, and its collection. If that one refuses it, or if it is anything else, its sender hears [`it may have run`](http-api.md#act) and never that it was refused.
-  * **What the others see.** They get what visitors ask and send as `node` does, and like it no visitor's address. Name only nodes that you would name as `node`. A quote, an order with its opening for a keeper, private look-ups of names, and what the issuer of credentials does go to `node` alone, and wait until it is back. A wallet checks what the others say as it checks what `node` says.
+  * **What the others see.** They get what visitors ask and send as `node` does, and like it no visitor's address. Name only nodes that you would name as `node`. A quote, an order with its opening for a keeper, private look-ups of names, and what the issuer of credentials does go to `node` alone, which gives the order and its opening to every producer where there are many, and wait until it is back. A wallet checks what the others say as it checks what `node` says.
   * A producer keeps the last 64 batches, and no letters to names or proofs of studio pieces. While every light client is away, older batches and those are not to be had.
   * The light client finds the producers in `network.toml` and does the same with them. That needs no setting.
   * Provers outside and members who are not the operator still come by `sequencer` alone.

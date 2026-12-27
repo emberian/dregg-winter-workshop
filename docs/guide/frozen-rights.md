@@ -1,5 +1,7 @@
 # Take a venue right out of a frozen proof vault
 
+**Only for a vault beside a verifier** (`--vault custody`). No public network has one: [what leaves the others](architecture.md#what-you-keep-when-everybody-is-gone).
+
 Use this for a registered `DRGRIGHT/v1` balance on a proof network whose
 vault pins the version of `escape_item.so` with instruction 16. The vault
 must be frozen or past its wind-out slot. The first successful escape after

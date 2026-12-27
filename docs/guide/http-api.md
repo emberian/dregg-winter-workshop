@@ -124,7 +124,7 @@ One JSON object a message, by its `event`:
 | `POST /swap/keeper` | yes | Optional on a deferred network. The receiving node keeps the `keeperCap` opening, forwards the rest as `/swap` and submits the payout later. This discloses the terms. For owner collection send `/swap` without the opening. |
 | `POST /flow-settle` | yes | Collect an escrow in `pendingFlowSettles` with `{escrowCm, moneyRecord, goodsRecord, proof}`. Answers `{money, goods}` when the batch is certified. |
 | `POST /renew` | yes | All of a shielded note into a new one of its owner: `{spend, kept}`, where `kept` is the new note's record. Takes back an offer of the note |
-| `POST /consolidate` | yes | Two to eight shielded notes of one key and one asset into one new note of their owner: `{consolidation, kept}`, where `kept` is the new note's record. Before a pool that asks for credentials, `admission` shows every merged note clean, and the new note is clean then; without it the notes are merged and the new one is not |
+| `POST /consolidate` | yes | Refused where the vault checks proofs itself. Two to eight shielded notes of one key and one asset into one new note of their owner: `{consolidation, kept}`, where `kept` is the new note's record. Before a pool that asks for credentials, `admission` shows every merged note clean, and the new note is clean then; without it the notes are merged and the new one is not |
 | `POST /improve` | yes | Submit a contract improvement or an Agile verifier change with its certificates |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |

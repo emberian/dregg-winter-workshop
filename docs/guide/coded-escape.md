@@ -1,5 +1,7 @@
 # Recover a frozen custody vault from committee seats
 
+**Only for a vault beside a verifier** (`--vault custody`). No public network has one: [what leaves the others](architecture.md#what-you-keep-when-everybody-is-gone).
+
 Keep the network manifest with its initial ledger and committee. You also need
 your own keys, the L1 RPC, a fee payer, and enough reachable seats for each
 batch. The sequencer and the light client can both be offline. The vault must

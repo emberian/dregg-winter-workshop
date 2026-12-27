@@ -8,7 +8,7 @@ What to do, in order, when a network is opened, changed or in trouble. [A public
 
 | Never | Because |
 |---|---|
-| Start a member or a producer without its `wal` directory, or with an older copy | It can sign again what it signed differently. On a proof network two seals of one number cost the bond |
+| Start a member or a producer without its `wal` directory, or with an older copy | It can sign again what it signed differently. Two blocks for a slot, or two different finality statements of one number, cost the whole stake where the vault holds it. Where `stake.so` does, two seals of one number cost the bond |
 | Run one key on two machines, also for a minute, also as a standby | The same |
 | Delete anything in `wal` to make room | The same. Stop the node and add disk |
 | Restart everything because Solana does not answer | Certified batches wait and go on by themselves |

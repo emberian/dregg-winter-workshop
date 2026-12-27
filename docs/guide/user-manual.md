@@ -14,7 +14,7 @@ A site can also mount one proof network at both `/node` and `/play/node`. Compar
 
 ## The system on one page
 
-**On Solana** the [seven-instruction vault](operating.md#what-the-four-programs-do) holds SOL and controls the token reserves. It keeps the settled state root and an ordered inbox. A separate staking program holds validator bonds. Check the deployed program addresses and the proof verifier before relying on any of these rules. Older networks can have a different vault.
+**On Solana** a vault holds the SOL. It keeps the settled state root and an ordered queue of deposits. On public Devnet it is the Rust program `solana_squared_sbf.so`, which checks each batch's proof itself and holds the producers' stakes too. No theorem is about that program. [There are others](architecture.md#two-kinds-of-vault), and what gets out of a stopped vault differs between them.
 
 **Off Solana** there are machines that others run. A sequencer puts actions in a batch. A committee signs the batch inputs and supplies shares to open the selected ciphertexts. Opening needs a quorum. Provers prove that the batch followed the rules. Somebody hands the result to the vault.
 
@@ -26,10 +26,10 @@ What the machines in the middle can do to you depends on [how the vault settles]
 |---|---|---|
 | Spend from your account, or make money from nothing | No: the vault refuses the batch | Yes, if a quorum of the committee agrees to it |
 | Leave your payment or withdrawal out | Yes | Yes |
-| Keep out for good what you sent to the queue on Solana | A stalled queue can be advanced by a valid proof. A frozen vault refunds unconsumed deposits | Check the deployed program |
+| Keep out for good what you sent to the queue on Solana | No: a batch that leaves your deposit waiting longer than the vault's window does not settle. If the producers stop, anybody can send it back with `reclaim` after the freeze | The same |
 | Stop | Yes. [Recovery](#g-leave-and-leave-when-everybody-is-gone) requires the data, a supported asset and an escape proof | Check the deployed program |
 
-**Forced inclusion has limits.** Anyone can pay to queue a supported request and, after the [force window](operating.md#when-the-inbox-falls-behind), propose a proved batch that advances the queue. That still takes the data and a valid proof. Posting a request does not guarantee a fill or enable an unsigned withdrawal. The upgrade authorities of the programs can change their rules.
+**You cannot force a withdrawal.** Whoever makes the batches can leave yours out for as long as they go on. Others can prove and settle a batch that the producers have certified, and cannot put anything into one. The queue on Solana takes deposits. Only a vault beside a verifier has a [force window](operating.md#when-the-inbox-falls-behind), and no public network has that vault. Whoever holds the upgrade authority of the programs can change every rule.
 
 **Proved**, of the rules: no asset is made or lost but by what crosses (`supply_gains`), an account changes by its own key, a change of key that it agreed to, or a deposit (`vkAccount_needs_its_key`), and a queue entry is taken in or returned (`taken_or_returned`). [Architecture and trust](architecture.md) has the rest, and what is not proved.
 
@@ -43,7 +43,7 @@ What the machines in the middle can do to you depends on [how the vault settles]
 | Sealed envelope | Something that must not be front-run | What it is and who sent it, until its place is fixed | A network with `tickets` |
 | Order from Ethereum | Whoever has ETH and no SOL | Nothing until the money is in a note | Not deployed anywhere |
 
-**Private swaps default to collection by your wallet where supported.** The page knows what you enter. The wallet sends an encrypted order and keeps the opening on this device. A batch still reveals the combined orders. In a two-order batch either trader can subtract their own to find the other. Giving a keeper the opening lets it read your order and pay you while you are away. [How to choose and collect](#what-a-private-order-is).
+**Who can read your private order depends on the vault.** Where the vault checks proofs itself, as on the Devnet network of several producers, every producer is given its side, size and limit, and an order without them is refused: it is private from the public and not from the operator. Where the wallet collects, it sends an encrypted order and keeps the opening on this device. A batch still reveals the combined orders. In a two-order batch either trader can subtract their own to find the other. Giving a keeper the opening lets it read your order and pay you while you are away. [How to choose and collect](#what-a-private-order-is).
 
 ### Who sees what
 
@@ -51,7 +51,7 @@ What the machines in the middle can do to you depends on [how the vault settles]
 |---|---|---|---|---|
 | Pay from a public account | The node: all of it | The same | Accounts, amount, time | The node: your IP address |
 | Pay into a private note | The node: all of it | The same | Which account paid, and how much | The same |
-| Private order | The page and wallet, plus any keeper you allow | The committee opens the batch sum | Sum, price, count, public pool trade, commitments and the link between escrow and payout | The node, unless you use relays |
+| Private order | The page and wallet, and every producer where the vault checks proofs itself; elsewhere a keeper you allow | The committee opens the batch sum | Sum, price, count, public pool trade, commitments and the link between escrow and payout | The node, unless you use relays |
 | Take SOL from a note to Solana | The node: address and amount. Not whose note | The same | Address and amount | The node, unless you use relays |
 | Sealed envelope | Its length and ticket | Opened after more than two thirds have signed the inputs | What was in it, if it was opened | The node, unless you use relays |
 | Envelope that was left out | Its length and ticket | Stays sealed | Nothing | The same |
@@ -67,7 +67,7 @@ What the machines in the middle can do to you depends on [how the vault settles]
 | Your wallet is of | If you lose the device | If the network ends |
 |---|---|---|
 | A recovery code of 72 digits | The code opens it anywhere | Keep the code and settled proof data |
-| A passkey | It is there if your passkey manager has it elsewhere. There is no code | **No command takes your account out yet** |
+| A passkey | It is there if your passkey manager has it elsewhere. There is no code | **No command takes your account or its private notes out yet** |
 | A passkey that can only sign | You need the recovery code, which you see when you make the wallet. This browser stores the wallet, and the passkey does not encrypt it | Keep the recovery code and settled proof data |
 | Your Solana wallet | The same Solana wallet makes it again | Keep the recovery code and settled proof data |
 
@@ -83,7 +83,7 @@ A wallet that you open on a second device changes the account's key before it si
 solana-squared deposit --manifest network.toml --payer-key solana.json --to <your account> --lamports 5000000
 ```
 
-The lamports wait in the vault's queue until a batch takes them in. **Make the account first**, and check the address: nobody has the key of an account that a deposit makes.
+The lamports wait in the vault's queue until a batch takes them in. **Make the account first**, and check the address. What you sent before is yours when you make the account. What you send to a mistyped address is somebody else's or nobody's.
 
 **Several devices for one account.** On a network that settles by quorum, several ML-DSA-65 devices can share a wallet and guardians can replace lost devices. **No command takes this wallet out of a frozen vault.** The [WalletBook program](architecture.md) can check a recovery and a payment in the VM. That path requires moving the wallet under the book's key while batches still settle. Keep another way to reach your funds.
 
@@ -100,7 +100,7 @@ A note (`DRGPOOL5`) is an amount with an owner, of which the ledger keeps only a
 
 **Look for your notes without saying which.** The wallet reads all payments and all nullifiers and finds its own. A client that has kept up asks `GET /pool/buckets?from=0&to=1` for whole epochs of nullifiers, and checks the answer against the account's proof. The node learns when you last asked, and nothing of your notes.
 
-**Hide your address on the internet.** On a network whose manifest names two relays, run this and give the wallet `http://127.0.0.1:18990` as its node:
+**Hide your address on the internet.** The Devnet network names no relays that you could use, so its operator sees your IP address. On a network whose manifest names two, run this and give the wallet `http://127.0.0.1:18990` as its node:
 
 ```sh
 solana-squared onion-gateway --network network.toml --bind-addr 127.0.0.1:18990
@@ -125,13 +125,13 @@ The first relay sees your IP address. The node sees what you ask. Even a small l
 | Hall | A bundle of goods, all or nothing, at one price a good | The order |
 | Markets of claims | Loans, hedges and forecasts that nobody can liquidate | The order. Not who holds a claim |
 
-A vault that settles by a proof takes no orders from public accounts to the concentrated pool, the books, the hall or the markets of claims. [Trade from a program](trading.md) has every request, and [Markets of claims](markets.md) the last row.
+On a network that settles by a proof you can take from the concentrated pool and the house's book. Its plain pool takes orders under one-time keys from a program, and the web wallet sends none. You cannot rest an offer in a book, own a range, or use the hall and the markets of claims. [Trade from a program](trading.md) has every request, and [Markets of claims](markets.md) the last row.
 
 ### What a private order is
 
 Give the amount you want to trade and the least you will accept. The wallet uses the market’s 128 prices to set a limit and a whole number of lots. It calculates the quote on this device.
 
-A proof-settled network with custody currently refuses private swaps, even with a keeper.
+**Where `of.exit.legs` in `GET /state` is true, as on the Devnet network of several producers, a keeper is required**: check the box below, and every producer reads your side, size and limit. The batch that clears the order pays it, and there is nothing to collect. A vault beside a verifier refuses private swaps. The steps below are for a network where the wallet collects.
 
 Leave **Let a keeper collect for me** unchecked for owner collection. You can close the wallet after the order is accepted. Keep this browser’s wallet and order history until you have collected, even if you chose to pay someone else. The recovery code alone does not contain the order details.
 
@@ -182,7 +182,7 @@ For what somebody could copy or get ahead of: a name that is free, the certifica
 
 By default an off-chain slab has 4,096 tickets, and the members make the next one before it is used up. A ticket is good until its epoch ends. When both manifest and node advertise tickets, `solana-squared journey` seals a payment this way, and `exercise_ggm_envelope` in `panzk/crates/solana-squared-node/src/journey.rs` is the code to copy. That each seat runs in hardware of another maker, or belongs to another operator, is checked by a library (`DomainCapPolicy`) that no node calls. So ask who the members are.
 
-**Straight to Solana.** For a forced envelope on the new vault, check the epoch encryption key against the vault's pinned digest, seal to that key and send `ENQUEUE`. You choose no slot index. There is no ticket to reserve and no collision between senders choosing an encryption position. Solana assigns the inbox sequence. Wait for a receipt and track that entry. The vault takes no fee for an entry: you pay Solana's transaction fee and the rent of the entry's record, and the rent goes back to the entry's refund address when somebody closes the record after a batch has taken it. Entries are taken in order, so yours waits for those before it. The committee erases the old key after that epoch's inbox drains. [How the two paths differ](privacy.md#sealed-orders-and-single-use-ggm-envelopes).
+**Straight to Solana**, on a vault beside a verifier only, which no public network has. For a forced envelope, check the epoch encryption key against the vault's pinned digest, seal to that key and send `ENQUEUE`. You choose no slot index. There is no ticket to reserve and no collision between senders choosing an encryption position. Solana assigns the inbox sequence. Wait for a receipt and track that entry. The vault takes no fee for an entry: you pay Solana's transaction fee and the rent of the entry's record, and the rent goes back to the entry's refund address when somebody closes the record after a batch has taken it. Entries are taken in order, so yours waits for those before it. The committee erases the old key after that epoch's inbox drains. [How the two paths differ](privacy.md#sealed-orders-and-single-use-ggm-envelopes).
 
 ## E. Trade where a credential is asked for
 
@@ -234,17 +234,13 @@ Take money out of pools, books, halls, markets, contracts and agents back into y
 
 ### When no batch comes any more
 
-For the seven-instruction vault, the first successful reclaim or escape after `last_settle_slot + wind_slots` freezes settlement permanently. An old network's `wind-out` or `escape --notes` command is no evidence that its recovery procedure works on this program.
+1. `solana-squared vault --manifest network.toml` says after which slot the vault may be frozen, and which vault it is.
+2. After that slot anybody runs `solana-squared wind-out`.
+3. `reclaim` takes out a deposit that no batch took, `claim` a settled withdrawal, `escape --address … --to …` an account, `escape --notes` private notes. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone) has every kind of thing and its command.
 
-| You have | What you need |
-|---|---|
-| Lamports of a Solana key, or an account under an Ed25519 or one-time key | `solana-squared escape --address <it> --to <address>` with `--signer-key`, `--one-time-key` or `--recovery-code`. The account leaves whole, once. Lamports that came before the account was made leave the same way |
-| A private note | A proof by its spend key and evidence under the frozen state. `ESCAPE_FROZEN` checks a verifier receipt and records a one-use nullifier |
-| A cover receipt, ladder bin, venue share or dealer leg | [A wallet export for `escape --right`](frozen-rights.md), the holder address and a recipient. Use the Ed25519 signer for a whole public balance or a proof for one unspent note. An underfunded issuer pays nobody. |
-| A deposit the vault never consumed | Its inbox record and the recorded refund destination for `RECLAIM_UNCONSUMED_INBOX` |
-| A network-only test token | No corresponding Solana reserve to claim |
-| A passkey or a quorum wallet | Confirm the prover supports that authorization before funding it |
-| Money in a market, contract or agent | Move it to a supported account while batches still settle |
+**What does not leave**: what lies in a pool, a book, a hall, a market, a contract or an agent; a test token; and, until there is a command, an account that a passkey made and a payment link that nobody has claimed. Take those back while batches settle.
+
+A vault beside a verifier has no step 2: the first `reclaim`, or `escape` of an account, after the time freezes it. `escape --notes` and `--flow-order` need it frozen already. No public network has one.
 
 **Proofs of what you have are not on Solana.** The vault holds one digest. To leave you show your account's record and its path under the last settled one, or for a note its place in the public history. If only the operator kept those, nobody leaves without the operator. So do one of these:
 

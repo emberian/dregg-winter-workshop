@@ -2,6 +2,8 @@
 
 A follower is a light client that you run. It takes a network's batches from whoever serves them, checks each one, keeps them all, and answers what the network's own light client answers. It has no key, and no node knows of it.
 
+**It does not have the ledgers inside a network.** If your money is in one, also save `GET /ledger/<the outer ledger>` after each batch that changes it.
+
 Run one if you have something on a network and do not want to depend on its operator to leave, if you want to watch what a network does with other people's money, or if you serve a wallet.
 
 ## What you need

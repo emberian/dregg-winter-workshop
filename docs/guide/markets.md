@@ -1,5 +1,7 @@
 # Markets of claims
 
+**These markets work where signatures settle the batches.** A network that settles by a proof, as public Devnet does, shows them and refuses every trade in them.
+
 A market of claims takes money in and pays all of it out. Whoever puts in the price of a set gets one claim on each *leg* of the market. When the market has its number, each leg is paid by a rule fixed at the start, and the legs together are paid exactly what the set cost. So nobody owes the market anything, nobody is asked for more, and nobody is liquidated.
 
 | Market | Its legs |
@@ -34,7 +36,7 @@ What that gives is proved in Lean:
 
 There is no other kind of rule (`Rule.signers` was removed). No key says what a market comes to, so these theorems hold of every market.
 
-## On this network
+## Where signatures settle
 
 The markets of the network are about the price of its own concentrated pool. Every node reads that price under the ledger's root after each batch that a market asks for. In the first batch where this is enough, the ledger settles the market by itself. A market whose window did not come about by its deadline pays each leg an even part.
 

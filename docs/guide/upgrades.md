@@ -37,7 +37,7 @@ The seven-instruction vault holds 32 bytes for its committee and 32 for the epoc
 
 What it does not say: that the new committee was the wish of the old one. That is the batch circuit's to prove.
 
-The vault that checks proofs itself hands over by `HANDOFF`, by a quorum's signatures. The nodes do that at each epoch's end, and a hand-over does not change the key of private orders.
+The vault that checks proofs itself hands over by `HANDOFF`, by a quorum's signatures. The nodes do that at each epoch's end in a network of one sequencer. Where several producers have stakes, the table of stakes says who signs, and nothing is handed over. A hand-over does not change the key of private orders.
 
 ## Why a circuit cannot be changed
 

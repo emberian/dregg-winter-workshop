@@ -202,14 +202,14 @@ $S stake  --manifest $N --staker-key staker.json                  # puts up a st
 
 ## Many producers
 
-Each producer stakes, and a lottery weighted by stake picks who makes the next block. This starts a network of four, with stakes of 30, 25, 25 and 20 and sealed orders, any one of whom may be away:
+Each producer stakes. They take turns by stake and make a block when there is something to do, and a lottery weighted by stake takes over when they stall. This starts a network of four, with stakes of 30, 25, 25 and 20 and sealed orders, any one of whom may be away:
 
 ```sh
 target/release/solana-squared localnet up --profile samasika --dir net4 \
   --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
 
-It makes a block about every 16 seconds. Its members replenish [slot keys](consensus.md#sealed-orders) in windows of 256 batches with sealed orders. `--producers 40,25,20,10,5` starts one with other stakes, in units of the least bond. `keygen` takes the same and makes the keys alone, to run on machines of your choice:
+With nothing to do it makes no block. Its members replenish [slot keys](consensus.md#sealed-orders) in windows of 256 batches with sealed orders. `--producers 40,25,20,10,5` starts one with other stakes, in units of the least bond. `keygen` takes the same and makes the keys alone, to run on machines of your choice:
 
 ```sh
 target/release/solana-squared keygen --out-dir net5 --producers 40,25,20,10,5
