@@ -562,6 +562,25 @@ def nextState (H : Comp) (x : Words) (tag tags : Dg) : State :=
     claims := nextClaims H x (isVote x) tag
     tags := tags }
 
+/-- `tx` is the digest of a transaction of `key` alone, under the salt at `salt`. -/
+structure Alone (H : Comp) (Q : Asked) (tx key salt : Dg) : Prop where
+  asked : Q salt Dg.zero
+  opened : Opens H Q tx [H salt Dg.zero,key]
+
+private theorem alone_bwp (hs : IsComp H Q sponge) (hx : Below x n) (i : Nat) :
+    SemBWP mem sponge C V g true n es (aloneM x i) (fun _ _ _ =>
+      Alone H Q (dgS (values V x) 0) (dgS (values V x) 4) (dgS (values V x) i)) := by
+  unfold aloneM
+  bstep z hz
+  bfrag hashD_bwp hs (by xd hx) (by dlt) with salted eh
+  bfrag chainM_bwp hs _ (by dlt) (by xall hx) with tx txEq
+  refine (sameD_bwp (by dlt) (by xd hx)).weaken ?_
+  intro _ _ _ _ ⟨_,etx⟩
+  rw [zero_v hz] at eh txEq
+  rw [etx rfl] at txEq
+  simp only [List.map_cons,List.map_nil,eh.1] at txEq
+  exact ⟨eh.2,txEq⟩
+
 structure Action (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap)
     (pre config post : Dg) (x : Words) (tag tags binding : Dg) : Prop where
   pinned : Pinned H Q config (actTerms x)
@@ -581,6 +600,7 @@ structure Action (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap)
   closedTally : ChainIn H Q Dg.zero (counted x (selected x))
   safe : NoWrap x (selected x)
   claims : (x 17).toNat ≤ (nextState H x tag tags).count.toNat
+  alone : Alone H Q (dgS x 0) (dgS x 4) (dgS x 1124)
 
 def ActRun (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap) (pre config : Dg) (ret : Word) : Prop :=
   ∃ x tag tags binding, Returned mem ret x ∧ Action H Q C mem pre config (result mem ret) x tag tags binding
@@ -627,6 +647,8 @@ private theorem act_bwp (hs : IsComp H Q sponge) (hn : 11 ≤ n) :
   bfrag claim_bwp hs (hx.mono (by omega)) (by wlt) (by dlt) with claims claimEq
   bfrag bump_bwp _ (by wlt) (by xw hx) with count inc
   bfrag state_bwp hs (by xw hx) (by wlt) (by xd hx) (by xd hx) (by dlt) (by dlt) (by dlt) with post after
+  refine (alone_bwp hs (hx.mono (by omega)) 1124).step ?_
+  intro _ _ _ _ solo
   refine (DirectoryFrame.resultM_bwp (by dlt) (by xd hx) (by xd hx) (by xd hx)
     (by xw hx) (by xw hx) (by wlt) hz).weaken ?_
   intro r _ _ _ ⟨_,_,out,spine⟩
@@ -646,7 +668,74 @@ private theorem act_bwp (hs : IsComp H Q sponge) (hn : 11 ≤ n) :
   rw [inc.1] at safe
   exact ⟨values V x,tag.v V,tags.v V,binding.v V,spine,pinned,before,after,root,
     (modeEq rfl).trans hm,choice rfl,rnz,bindEq.2,bindEq.1,proof.1,proof.2,spent,ht.2,
-    countedEq.1.2,countedEq.2,safe⟩
+    countedEq.1.2,countedEq.2,safe,solo⟩
+
+/-! ## The pass -/
+
+def held (x : Words) : State := ⟨x 16,x 17,dgS x 60,dgS x 64,dgS x 76,dgS x 68,dgS x 72⟩
+def approvalBlocks (x : Words) : List Dg := [⟨tagCredPass,x 92,0,0⟩,dgS x 0]
+def passBlocks (H : Comp) (x : Words) : List Dg := [dgS x 8,dgS x 4,chain H (approvalBlocks x)]
+
+/-- A holder that the account's terms let in, by the list that stands, approves the transaction `dgS x 0` until the slot `x 92`. -/
+structure Pass (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap)
+    (pre config : Dg) (x : Words) (tag binding : Dg) : Prop where
+  pinned : Pinned H Q config (actTerms x)
+  opened : Opens H Q pre (held x).blocks
+  live : (held x).root ≠ Dg.zero
+  before : (x 13).toNat ≤ (x 92).toNat
+  approval : ChainIn H Q Dg.zero (approvalBlocks x)
+  bound : Opens H Q binding (passBlocks H x)
+  checked : Closing.Checked C mem (x 14) (actTerms x).desc
+  presented : Presented (Closing.outOf mem (x 14)) (actTerms x) (held x).root
+    (held x).era (x 13) Dg.zero tag (actTerms x).pollCap binding
+
+/-- The account is left as it was. -/
+def PassRun (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap) (pre config : Dg) (ret : Word) : Prop :=
+  ∃ x tag binding, Returned mem ret x ∧ result mem ret = pre ∧ Pass H Q C mem pre config x tag binding
+
+private theorem approval_bwp (hs : IsComp H Q sponge) (hx : Below x n) :
+    let w := values V x
+    SemBWP mem sponge C V g true n es (approvalM x) (fun b m _ => n ≤ m ∧ b.Lt m ∧
+      Opens H Q (b.v V) (passBlocks H w) ∧ ChainIn H Q Dg.zero (approvalBlocks w)) := by
+  dsimp only
+  unfold approvalM
+  bstep z hz
+  bstep t ht
+  bfrag chainM_bwp hs _ (by dlt) (by xall hx) with a ha
+  refine (chainM_bwp hs _ (by dlt) (by xall hx)).weaken ?_
+  intro o _ _ _ ⟨_,ho,h⟩
+  have h := h rfl
+  rw [zero_v hz] at ha h
+  simp only [List.map_cons,List.map_nil,ha.1] at h
+  simp only [List.map_cons,List.map_nil,DW.v,ht,hz] at ha h
+  exact ⟨by omega,ho,h,ha.2⟩
+
+private theorem pass_bwp (hs : IsComp H Q sponge) (hn : 11 ≤ n) :
+    SemBWP mem sponge C V g true n es passProg (fun r _ _ =>
+      PassRun H Q C mem ((dwAt 2).v V) ((dwAt 6).v V) (V r.id)) := by
+  unfold passProg
+  refine (header_bwp _).step ?_
+  intro x _ _ _ hx
+  bstep z hz
+  refine (terms_bwp hs (hx.mono (by omega)) (by omega)
+    (by xw hx) (by xw hx) (by xw hx) (by xw hx) (by xw hx) (by xw hx)).step ?_
+  intro _ _ _ _ pinned
+  bfrag state_bwp hs (by xw hx) (by xw hx) (by xd hx) (by xd hx) (by xd hx) (by xd hx) (by xd hx) with pre opened
+  refine (sameD_bwp (by dlt) (dwAt_lt (by omega))).step ?_
+  intro _ _ _ _ ⟨_,ep⟩
+  refine (different_bwp (by xd hx) (by dlt)).step ?_
+  intro _ _ _ _ root
+  refine (SemBWP.of_semWP (wp_requireLeW (by xw hx) (by xw hx))).step ?_
+  intro _ _ _ _ ⟨_,_,before⟩
+  bfrag approval_bwp hs (hx.mono (by omega)) with binding bindEq
+  bfrag verify_bwp (hx.mono (by omega)) (by dlt) (by xd hx) (by dlt) with tag proof
+  refine (DirectoryFrame.resultM_bwp (by dlt) (by xd hx) (by xd hx) (by xd hx)
+    (by xw hx) (by xw hx) (by wlt) hz).weaken ?_
+  intro r _ _ _ ⟨_,_,out,spine⟩
+  rw [zero_v hz] at root proof
+  rw [ep rfl] at opened out
+  exact ⟨values V x,tag.v V,binding.v V,spine,out,pinned,opened,root,before rfl,
+    bindEq.2,bindEq.1,proof.1,proof.2⟩
 
 private theorem entry_run (b : SemBook) (id : Nat) (name : String) (prog : SemM Wire)
     (P : Dg → Dg → Word → Prop)
@@ -698,6 +787,38 @@ theorem act_sound (hs : IsComp H Q sponge) {r : SRec} (run : BookSem book mem sp
       Nat.mod_eq_of_lt (by decide : entryId < 2^64)] at e
   exact has_of book 10 (by decide) book_ids 9 _ rfl src hm (by rw [e]; rfl)
 
+/-- An accepted pass leaves the account as it was, and a holder whom its terms let in approved the transaction it returns. -/
+theorem pass_sound (hs : IsComp H Q sponge) {r : SRec} (run : BookSem passBook mem sponge r)
+    (region : r.region = BitVec.ofNat 64 entryId) (status : r.status = 0#64) :
+    PassRun H Q (BookSem passBook mem sponge) mem (dgAt r.carry 0) (dgAt r.carry 4) r.ret := by
+  refine entry_run passBook entryId "credential_pass_entry" passProg (PassRun H Q (BookSem passBook mem sponge) mem)
+    ?_ (fun _ _ => pass_bwp hs (Nat.le_refl _)) run region status
+  intro src hm he
+  have lt := List.mem_map_of_mem (f := (·.regionId)) hm
+  rw [pass_ids,List.mem_range] at lt
+  have e := congrArg BitVec.toNat he
+  rw [BitVec.toNat_ofNat,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega : src.regionId < 2^64),
+      Nat.mod_eq_of_lt (by decide : entryId < 2^64)] at e
+  exact has_of passBook 10 (by decide) pass_ids 9 _ rfl src hm (by rw [e]; rfl)
+
+/-- What a program learns that opens its own transaction and finds the door among the accounts. The three programs of the
+door's key are all there is to take a leg of it. A vote or a claim is of a transaction of the door alone, and the
+issuer's word of the door and the issuer. So beside any other account the door's leg is a pass. -/
+theorem accompanied_only_by_pass (nb : ¬ Book.Broken H Q) {x : Words} {salted : Dg} {keys : List Dg} {other : Dg}
+    (tx : Opens H Q (dgS x 0) (salted :: keys)) (there : other ∈ keys) (notDoor : other ≠ dgS x 4) :
+    (∀ {C mem pre config post tag tags binding}, ¬ Action H Q C mem pre config post x tag tags binding) ∧
+    (∀ {pre config post}, Rotation H Q pre config post x → other = (wordTerms x).signer) := by
+  constructor
+  · intro C mem pre config post tag tags binding act
+    have e := chain_eq nb tx.2 act.alone.opened.2 (tx.1.symm.trans act.alone.opened.1)
+    rw [(List.cons.inj e).2,List.mem_singleton] at there
+    exact notDoor there
+  · intro pre config post rot
+    have e := chain_eq nb tx.2 rot.tx.2 (tx.1.symm.trans rot.tx.1)
+    rw [(List.cons.inj e).2] at there
+    simp only [List.mem_cons,List.not_mem_nil,or_false] at there
+    exact there.resolve_left notDoor
+
 /-- The public stream used for policy, expiry, tag and context is the
 very one attested by the hiding machine. The descriptor and circuit
 well-formedness hypotheses concern the independently registered child. -/
@@ -723,7 +844,7 @@ theorem verified_action {dom : UInt8} (hs : IsComp H Q (realSponge 12 dom)) {r :
   rw [len] at h
   exact h
 
-#assert_std_axioms terms_unique state_unique word_sound act_sound verified_action
+#assert_std_axioms terms_unique state_unique word_sound act_sound pass_sound accompanied_only_by_pass verified_action
 
 /-! Refusals for the exact opening extracted by act_sound. Neither the
 committee nor a native presentation checker is a hypothesis. -/
@@ -831,6 +952,43 @@ slots and nonces and with different paths. -/
   simp only [actionBlocks,va,vb,↓reduceIte,voteBlocks,List.cons.injEq,Dg.mk.injEq,and_true,true_and] at choices
   exact choices.1.2
 
+/-- One presentation approves one transaction. Whoever sees a pass cannot put it beside a payment of their own. -/
+#tooth other_transaction_refused :
+    ∀ {w' : Words} {mem' : Heap} {tag' binding' : Dg}, ¬ Book.Broken H Q →
+      Pass H Q C mem pre config w tag binding →
+      Pass H Q C mem' pre config w' tag' binding' →
+      Matches (Closing.outOf mem (w 14)) 47 (packed binding') → dgS w 0 = dgS w' 0 ∧ w 92 = w' 92 := by
+  intro w' mem' tag' binding' nb a b same
+  have bind := packed_unique a.presented.context same
+  have e := chain_eq nb a.bound.2 b.bound.2 (a.bound.1.symm.trans (bind.trans b.bound.1))
+  simp only [passBlocks,List.cons.injEq,and_true] at e
+  have one := chain_eq nb a.approval b.approval e.2.2
+  simp only [approvalBlocks,List.cons.injEq,Dg.mk.injEq,and_true,true_and] at one
+  exact ⟨one.2,one.1⟩
+
+/-- A vote's presentation is no pass, and a pass is no vote: their contexts are under two marks. -/
+#tooth vote_is_no_pass :
+    ∀ {w' : Words} {mem' : Heap} {tag' binding' : Dg}, ¬ Book.Broken H Q →
+      Action H Q C mem pre config post w tag tags binding → isVote w = true →
+      Pass H Q C mem' pre config w' tag' binding' →
+      ¬ Matches (Closing.outOf mem (w 14)) 47 (packed binding') := by
+  intro w' mem' tag' binding' nb a vote b same
+  have bind := packed_unique a.presented.context same
+  have e := chain_eq nb a.bound.2 b.bound.2 (a.bound.1.symm.trans (bind.trans b.bound.1))
+  simp only [contextBlocks,passBlocks,List.cons.injEq,and_true] at e
+  have marks := chain_eq nb a.action b.approval e.2.2
+  simp only [actionBlocks,vote,↓reduceIte,voteBlocks,approvalBlocks,List.cons.injEq,Dg.mk.injEq] at marks
+  exact absurd marks.1.1 (by decide)
+
+/-- A list from before a revocation lets nobody pass. -/
+#tooth revoked_pass_refused :
+    ∀ {s : State}, ¬ Book.Broken H Q → Opens H Q pre s.blocks →
+      dgS (Closing.outOf mem (w 14)) nameWords ≠ s.root →
+      ¬ Pass H Q C mem pre config w tag binding := by
+  intro s nb opened wrong pass
+  exact wrong (pass.presented.current.trans (congrArg State.root (state_unique nb pass.opened opened)))
+
+#assert_std_axioms other_transaction_refused vote_is_no_pass revoked_pass_refused
 #assert_std_axioms foreign_root_refused revoked_root_refused stale_epoch_refused other_scope_refused
   trivial_predicate_refused duplicate_refused packed_unique changed_choice_refused
 

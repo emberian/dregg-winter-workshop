@@ -5,7 +5,7 @@
 //! **Who checks.** A claim, a vote and an admission to the gated pool are actions of a batch, and whoever makes the batch again checks each of them by this state: every producer,
 //! every member of the committee and every node that follows. A batch that let somebody in whom the policy does not let in has another header than theirs, and gets no certificate.
 //! So a credential acts once in a scope whichever node it goes to, though the book of a day that is over is forgotten (Lean `CredentialLedger.tag_once_in_history`, `day_sybil_bound`).
-//! On proof-settled networks with recursive roots, the credential door is a dedicated two-shape bound account (`credential_word` + `credential_leg`, `SSQREG01`) discharged through `ClosingBook` lane 18 (`ProofMode::L1Proof`), so L1's proof verifies every issuer update, poll vote, and faucet claim.
+//! On proof-settled networks with recursive roots, the credential door is a dedicated bound account of three programs (`credential_word`, `credential_leg` and `credential_pass`, `SSQREG01`) discharged through `ClosingBook` lane 18 (`ProofMode::L1Proof`), so L1's proof verifies every issuer update, poll vote, and faucet claim.
 //!
 //! **Where the root is.** The digest of all of it ([`Doors::digest`]) is in the state of the directory's account, beside the names and the studio, so a state that somebody hands on
 //! is checked against the ledger. Of the clean set only the places that are not clean are in it: the notes are the shielded account's.
@@ -25,7 +25,7 @@ use dsig_solana_wire::ledger_run::{GENERATION, ZERO, compress};
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::Account;
 use panzk_zkvm::solana_squared::credentials::{
-    Admission, CredentialPolicy, Innocence, Issuer, MergeAdmission, Presentation, ScopedActionBook, Sets, Standing, Venue, admit_merge, admit_spend, claim, claim_machine, claim_subject, door, no_grants, scope_id,
+    Admission, CredentialPolicy, Innocence, Issuer, MergeAdmission, Presentation, ScopedActionBook, Sets, Standing, Venue, admit_merge, admit_spend, claim, claim_machine, claim_subject, door, no_grants, pass_machine, pass_subject, scope_id,
     vote_subject,
 };
 use panzk_zkvm::solana_squared::evidence::OpenDoor;
@@ -33,8 +33,8 @@ use panzk_zkvm::solana_squared::shielded_amm::{Consolidation, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{self, bytes, words};
 use panzk_zkvm::solana_squared::step::closing::credential_door::{
     self, CredentialActCandidate, CredentialDoorMove, CredentialDoorState, CredentialDoorTerms,
-    CredentialWordCandidate, TAG_CRED_CLAIM, TAG_CRED_DOOR, credential_act_program,
-    credential_word_program,
+    CredentialPassCandidate, CredentialWordCandidate, TAG_CRED_CLAIM, TAG_CRED_DOOR, credential_act_program,
+    credential_pass_program, credential_word_program,
 };
 use panzk_zkvm::solana_squared::step::closing::directory::TagSet;
 use panzk_zkvm::solana_squared::step::closing::{Place, ProvenKey};
@@ -125,6 +125,9 @@ pub struct DoorsConfig {
     /// Pinned 32-byte digest of `verifier/credential_leg/verifier.desc`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act_shape_hex: Option<String>,
+    /// Pinned 32-byte digest of `verifier/credential_pass/verifier.desc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_shape_hex: Option<String>,
 }
 
 /// The door before the shielded pool: its sanctions and its set of clean notes are what the nodes keep, and no proof of a batch says them, so no network has it.
@@ -151,12 +154,13 @@ pub fn issuer_vk_pop_digest(issuer_acct: &Root, issuer_pk: &Root, inst: &Root) -
     chain(&[[credential_door::TAG_CRED_WORD, ISSUER_POP_LEAF, 0, 0], *issuer_acct, *issuer_pk, *inst])
 }
 
-/// Pinned two-shape lane-18 bound credential door configuration (`ClosingBook` lane 18).
+/// Pinned lane-18 bound credential door configuration (`ClosingBook` lane 18).
 #[derive(Clone, Debug)]
 pub struct BoundCredentials {
     pub terms: CredentialDoorTerms,
     pub word_shape: Root,
     pub act_shape: Root,
+    pub pass_shape: Root,
     pub key: ProvenKey,
     pub account: Root,
     pub issuer_acct: Root,
@@ -256,8 +260,9 @@ impl DoorsEnv {
             c.cred_desc_hex.as_deref(),
             c.word_shape_hex.as_deref(),
             c.act_shape_hex.as_deref(),
+            c.pass_shape_hex.as_deref(),
         ) {
-            (Some(ia), Some(ifvk), Some(ipop), Some(cd), Some(ws), Some(as_)) => {
+            (Some(ia), Some(ifvk), Some(ipop), Some(cd), Some(ws), Some(as_), Some(ps)) => {
                 let issuer_acct = words(&decode_hex_exact::<32>("genesis_credentials.issuer_account_hex", ia)?);
                 let issuer_first_vk = words(&decode_hex_exact::<32>("genesis_credentials.issuer_first_vk_hex", ifvk)?);
                 let pop_sig = step::Signature::from_bytes(&unhex("genesis_credentials.issuer_vk_pop_hex", ipop)?)
@@ -273,13 +278,15 @@ impl DoorsEnv {
                 let cred_desc = words(&decode_hex_exact::<32>("genesis_credentials.cred_desc_hex", cd)?);
                 let word_shape = words(&decode_hex_exact::<32>("genesis_credentials.word_shape_hex", ws)?);
                 let act_shape = words(&decode_hex_exact::<32>("genesis_credentials.act_shape_hex", as_)?);
+                let pass_shape = words(&decode_hex_exact::<32>("genesis_credentials.pass_shape_hex", ps)?);
                 if cred_desc != crate::core::credential_descriptor()?.digest()
                     || word_shape != crate::core::credential_word_descriptor()?.digest()
                     || act_shape != crate::core::credential_leg_descriptor()?.digest()
+                    || pass_shape != crate::core::credential_pass_descriptor()?.digest()
                 {
                     return Err("installed credential door verifier descriptors do not match network manifest".into());
                 }
-                panzk_zkvm::solana_squared::step::closing::ProgramCall::credential_registry(&[word_shape, act_shape])?;
+                panzk_zkvm::solana_squared::step::closing::ProgramCall::credential_registry(&[word_shape, act_shape, pass_shape])?;
                 let poll_scope = scope_id(&polls.policy.venue, b"poll", c.poll.id);
                 let genesis_faucet_scope = words(&scope_id(&faucet.policy.venue, b"faucet", 0));
                 let terms = CredentialDoorTerms {
@@ -301,13 +308,14 @@ impl DoorsEnv {
                 if !terms.valid() {
                     return Err("invalid bound credential door terms".into());
                 }
-                let key = terms.proven_key(word_shape, act_shape);
+                let key = terms.proven_key([word_shape, act_shape, pass_shape]);
                 let initial_commitment = CredentialDoorState::genesis(terms, genesis_faucet_scope).commitment();
                 let account = home_of(&key.bound_vk(), None, &initial_commitment, 0);
                 Some(BoundCredentials {
                     terms,
                     word_shape,
                     act_shape,
+                    pass_shape,
                     key,
                     account,
                     issuer_acct,
@@ -316,8 +324,8 @@ impl DoorsEnv {
                     initial_commitment,
                 })
             }
-            (None, None, None, None, None, None) => None,
-            _ => return Err("genesis_credentials must pin all six bound credential door fields or none".into()),
+            (None, None, None, None, None, None, None) => None,
+            _ => return Err("genesis_credentials must pin all seven bound credential door fields or none".into()),
         };
         Ok(DoorsEnv { key, issuer, inst: words_bytes.try_into().expect("32 bytes"), faucet, polls, pool, poll: c.poll.clone(), bound })
     }
@@ -1014,6 +1022,7 @@ impl Doors {
                 let cand = CredentialActCandidate::prepare(
                     &before_state,
                     place,
+                    salt,
                     CredentialDoorMove::Claim { to: words(&to) },
                     &circuit,
                     &pres.statement,
@@ -1058,6 +1067,7 @@ impl Doors {
                 let cand = CredentialActCandidate::prepare(
                     &before_state,
                     place,
+                    salt,
                     CredentialDoorMove::Vote { choice: *choice },
                     &circuit,
                     &pres.statement,
@@ -1075,6 +1085,23 @@ impl Doors {
                 Ok((e, told, BoundDoorPrepared::Act(Box::new(cand), salt)))
             }
         }
+    }
+
+    /// The leg of the doors in the transaction at `place`, which a holder of a credential approves until `until` ([`crate::wire::AcrossProof::Pass`]). It changes nothing here.
+    pub fn pass(&self, env: &DoorsEnv, b: &BoundCredentials, place: Place, until: u64, admission_hex: &str, cred_desc: &Descriptor) -> Result<BoundDoorPrepared, String> {
+        let a = Admission::from_bytes(&unhex("a pass", admission_hex)?).ok_or("not a pass")?;
+        let latest: Vec<IssuerEraHeartbeat> = self.heartbeats(env).into_iter().last().into_iter().collect();
+        let s = Standing { heartbeats: &latest, wheel: None, era: self.era, slot: place.slot, sets: None };
+        let binding = credential_door::pass_binding(place.inst, place.key, place.tx, until);
+        pass_machine(&env.polls, &s, &pass_subject(&bytes(&place.tx), until), &bytes(&binding), &a).map_err(|e| e.to_string())?;
+        let Presentation::UniformBlindMachine(shown) = &a.presentation else {
+            return Err("a pass is a recursive Common128 presentation".into());
+        };
+        let circuit = UniformBlindVcCircuit::load().map_err(|e| format!("{e:?}"))?;
+        let cand = CredentialPassCandidate::prepare(&self.door_state(b), place, until, &circuit, &shown.statement, &shown.proof, cred_desc)
+            .map_err(|e| format!("the pass is of another transaction or its slot is over: {e:?}"))?;
+        cand.execute(credential_pass_program()).map_err(|e| format!("credential_pass execute: {e:?}"))?;
+        Ok(BoundDoorPrepared::Pass(Box::new(cand)))
     }
 
     /// Whether what `spend` makes is clean: before a gated pool, with an admission. An admission that is no good is an error, and none is one for whoever `trades`.
@@ -1192,6 +1219,8 @@ impl Clean {
 pub enum BoundDoorPrepared {
     Word(Box<CredentialWordCandidate>, IssuerWordAuth),
     Act(Box<CredentialActCandidate>, Root),
+    /// A leg among others of somebody's transaction, which leaves the account as it is.
+    Pass(Box<CredentialPassCandidate>),
 }
 
 /// Of a ledger without doors, in the directory's account.
@@ -1224,6 +1253,7 @@ mod tests {
             cred_desc_hex: None,
             word_shape_hex: None,
             act_shape_hex: None,
+            pass_shape_hex: None,
         };
         let env = DoorsEnv::of(&config, &inst, Some(&address)).unwrap();
         let mut doors = Doors::new(&env).unwrap();

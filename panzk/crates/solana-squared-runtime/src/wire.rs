@@ -6,6 +6,8 @@
 //!   AMM orders, `ShieldedAmm` Pool5 swap/exit intents, `.zolean` treasury upgrades),
 //! - Horizontal Prover Worker queue (`ProverJob` single-batch & `GF(2^192)` `BatchSpan`, `ProverOutput`),
 //! - Watchtower gossip (`Preconf`) and `Solana² Cipherclerk` / Web Desk light-client RPC payloads.
+// Two kinds of one number: the second would be read as the first.
+#![deny(unreachable_patterns)]
 
 use dsig_solana_wire::ledger_run::Crossing;
 use std::sync::Arc;
@@ -365,6 +367,9 @@ const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
 const MOSAIC: u8 = 45;
 const PROVEN: u8 = 46;
+const DOOR: u8 = 59;
+/// A leg of the doors with what its program read: the header, and the four streams of a hiding proof.
+const MOST_DOOR: usize = 4 << 20;
 const STEP_L1: u8 = 47;
 const PROVED_AGENT: u8 = 58;
 use panzk_zkvm::solana_squared::step::closing::ProgramCall;
@@ -613,6 +618,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         Proof::Proven(t) => {
             w.u8(PROVEN);
             w.bytes(&t.node_bytes());
+        }
+        Proof::Door(l) => {
+            w.u8(DOOR);
+            w.bytes(&l.to_bytes());
         }
         Proof::Mosaic(t) => {
             w.u8(MOSAIC);
@@ -931,6 +940,9 @@ pub enum AcrossProof {
     Book(String),
     /// A `DRGPOOL5` shielded note payment (`shielded_amm::Op::Pay`) participating atomically in this transaction.
     ShieldedPay(crate::markets::NotePays),
+    /// The leg of the network's doors: somebody with a credential approves this transaction until the slot `until` (`credentials::Admission`, without a tag).
+    /// A program that finds the doors' account among the accounts of its transaction has let nobody in who has no credential.
+    Pass { until: u64, admission_hex: String },
 }
 
 impl AcrossLeg {
@@ -948,6 +960,7 @@ impl AcrossLeg {
             AcrossProof::Panel(b) => Proof::Panel(Box::new(PanelLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a panel's account")?)),
             AcrossProof::Book(b) => Proof::Book(Box::new(BookLeg::from_bytes(&bytes(b)?).ok_or("not an entry of a book")?)),
             AcrossProof::ShieldedPay(_) => return Err("shielded payments are checked against the note tree".into()),
+            AcrossProof::Pass { .. } => return Err("a pass is checked against the issuer's list".into()),
         })
     }
 }
@@ -1116,6 +1129,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         }
         ISSUE_PART => Proof::IssuePart,
         PROVEN => Proof::Proven(Box::new(ProgramCall::from_node_bytes(r.slice(ProgramCall::MAX_BYTES)?).ok()?)),
+        DOOR => Proof::Door(Box::new(panzk_zkvm::solana_squared::step::closing::credential_door::DoorWork::from_bytes(r.slice(MOST_DOOR)?)?)),
         MOSAIC => Proof::Mosaic(Box::new(panzk_zkvm::solana_squared::step::closed::mosaic::Transition::from_node_bytes(r.slice(1024)?).ok()?)),
         PANEL => Proof::Panel(Box::new(PanelLeg::from_bytes(r.slice(1 << 17)?)?)),
         0 => Proof::Signed {

@@ -61,7 +61,11 @@ Look up `account` in `GET /credentials`. In `GET /state`, find the `venueProofs`
 * **The holder votes or claims.** The wallet proves membership under the current root and epoch. The door checks the issuer, schema, scope, exact disclosure policy, capability and expiry. The demo checks that the holder is a person and that the hidden age is between 18 and 150 inclusive. A tag can be spent once in its scope. If the list changes before the proof arrives, the wallet needs a fresh path and proof.
 * **The proof binds the result.** A vote increments the chosen option. A claim increments the count and commits the day, recipient and tag to the claims log. The faucet reads the claim from a node and sends the payment separately.
 
-The two programs are `credential_word` and `credential_leg`. Their entry theorems are `word_sound`, `act_sound` and `verified_action` in `PanZk.Zkvm.SolanaSquaredCredentialLegSound`. The ledger step checks the issuer account signature. The proof of membership uses the holder's secret and the door's public capability.
+* **A pass lets one transaction in.** Put a leg of the door's account (`AcrossProof::Pass`) into a transaction of several legs. Somebody whom the door's policy lets in has then approved that transaction, until a slot that they chose. The account stays as it was, and a pass has no tag, so nobody can match two passes of one person by one. The digest of a transaction covers its salt, its exits and its accounts, and not the amounts of its legs: whoever approves one relies on the other legs' own signatures and proofs for those.
+
+A program of yours can ask for a pass without any setting of the network. It opens its transaction and requires the door's account among the accounts. A vote, a claim and the issuer's word are of a fixed list of accounts, so beside your program's account that leg can only be a pass (`accompanied_only_by_pass`).
+
+The three programs are `credential_word`, `credential_leg` and `credential_pass`. Their entry theorems are `word_sound`, `act_sound`, `verified_action` and `pass_sound` in `PanZk.Zkvm.SolanaSquaredCredentialLegSound`. The ledger step checks the issuer account signature. The proof of membership uses the holder's secret and the door's public capability.
 
 No network has a door before its shielded pool yet: `gated_pool` in a manifest is refused, because no proof of a batch says whom such a door let in. The committee signs whole snapshots, including the list of leaves and the lookup from claim tags to recipients. The proof commits to the list root and the claims log root. A reader using those lookups relies on the snapshot or can replay the published entries.
 
@@ -93,7 +97,7 @@ Know these limits:
 
 * The issuer's list has room for 1,024 people for as long as `dir` is kept. A revoked one keeps the place.
 * The issuer's day is the scope of a claim. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
-* A batch takes up to sixteen names, claims and votes together. A proof-bound door takes at most one vote or faucet claim in that batch. Its proof needs the first closing of the original batch.
+* A batch takes up to sixteen names, claims and votes together. A proof-bound door takes at most one vote, faucet claim or pass in that batch. Its proof needs the first closing of the original batch.
 * A proof-bound door retains 65,536 spent tags across all scopes. At that limit it refuses further votes and claims. A new day does not free space.
 * An exit or a renewal needs no admission. The notes that it makes without one are not clean, and cannot be traded there.
 * A merge of up to eight notes needs none either, and the note it makes without one is not clean. With an admission that shows every merged note in the clean set and outside the bad one, two notes to a proof, the note it makes is clean (Lean `gated_merge_innocent`). The wallet merges only clean notes when it shows its credential.

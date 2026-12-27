@@ -3670,7 +3670,8 @@ impl Work {
             }
             MempoolAction::AcrossInstances { salt, legs, fee } => {
                 let keys: Vec<Root> = legs.iter().map(|l| l.account).collect();
-                let mut proofs = Vec::new();
+                let mut proofs: Vec<Option<Proof>> = Vec::new();
+                let mut passed = None;
                 let mut steps = Vec::with_capacity(legs.len());
                 let mut moved = Vec::new();
                 for l in legs {
@@ -3712,7 +3713,7 @@ impl Work {
                                     return Err("payment for another program transition".into());
                                 }
                             }
-                            proofs.push(proof);
+                            proofs.push(Some(proof));
                             Auth::Claimed
                         }
                         AcrossProof::ShieldedPay(note_pays) => {
@@ -3732,19 +3733,48 @@ impl Work {
                                 return Err("shielded payment commitment does not match the note state".into());
                             }
                             commitment = pool_com;
-                            proofs.push(pool_proof);
+                            proofs.push(Some(pool_proof));
+                            Auth::Claimed
+                        }
+                        AcrossProof::Pass { until, admission_hex } => {
+                            let e = env.doors.as_ref().ok_or("this network has no credentials")?;
+                            let b = e.bound.as_ref().filter(|b| b.account == l.account).ok_or("a pass is of the account of the network's doors")?;
+                            if legs.len() < 2 || legs.iter().filter(|x| x.account == l.account).count() != 1 {
+                                return Err("a pass goes with what it lets in".into());
+                            }
+                            if (l.lamports, l.amount) != (0, 0) || passed.is_some() {
+                                return Err("a pass pays nothing".into());
+                            }
+                            if self.first_programs != 0 {
+                                return Err(format!("{NO_ROOM} for more than one credential action in a batch: send it for the next batch"));
+                            }
+                            if !e.has_proved_credentials(self.batch.ledger()) {
+                                return Err("credential door account is not bound to its pinned verifying key".into());
+                            }
+                            let held = vk_account(self.batch.ledger(), &b.account)?;
+                            let place = panzk_zkvm::solana_squared::step::closing::Place { tx: tx_of(salt, &[], keys.iter().copied()), nonce: held.nonce, slot: self.slot(), key: b.account, inst: env.inst };
+                            let doors = self.state.doors.as_ref().ok_or("this network has no credentials")?;
+                            passed = Some((proofs.len(), doors.pass(e, b, place, *until, admission_hex, &*crate::core::credential_descriptor()?)?));
+                            commitment = doors.leg_commitment(b);
+                            proofs.push(None);
                             Auth::Claimed
                         }
                         AcrossProof::Mosaic(_) if !env.venues => return Err("the vault has no Mosaic venue key".into()),
                         _ => {
-                            proofs.push(l.proof()?);
+                            proofs.push(Some(l.proof()?));
                             Auth::Claimed
                         }
                     };
                     let moves = Moves { lamports: l.lamports, asset: l.asset, amount: l.amount };
                     steps.push(StepLeg { key: l.account, commitment, moves, auth });
                 }
-                self.run(&Transaction { salt: *salt, legs: steps, fee: *fee, ..Transaction::default() }, proofs)?;
+                let at = self.proofs.len();
+                self.run_shown(&Transaction { salt: *salt, legs: steps, fee: *fee, ..Transaction::default() }, proofs)?;
+                if let Some((n, pass)) = passed {
+                    self.first_programs += 1;
+                    self.mark_recursive();
+                    self.pending_doors.push((at + n, Arc::new(pass)));
+                }
                 self.state.proven_contracts.extend(moved);
                 none
             }
@@ -4473,6 +4503,7 @@ impl Work {
                 self.run_shown(&Transaction { salt: cand.salt, legs, ..Transaction::default() }, vec![None])?;
                 self.run_check()?;
             }
+            doors::BoundDoorPrepared::Pass(_) => return Err("a pass goes with what it lets in".into()),
             doors::BoundDoorPrepared::Act(cand, salt) => {
                 let legs = vec![
                     StepLeg { key: b.account, commitment: cand.after.commitment(), moves: Moves::lamports(0), auth: Auth::Claimed },
@@ -6307,30 +6338,18 @@ impl Draft {
         }
     }
 
-    /// Proof construction may be delayed. The state change and its
-    /// position in the transaction tape were fixed by apply_credential.
-    fn prove_doors(&mut self, env: &Env) -> Result<(), String> {
-        use panzk_zkvm::solana_squared::step::closing::{
-            ProgramCall, ProvenLeg, credential_door::{credential_act_program, credential_word_program},
-        };
-        if self.w.pending_doors.is_empty() { return Ok(()); }
-        let b = env.doors.as_ref().and_then(|e| e.bound.as_ref()).ok_or("no bound credential door")?;
+    /// Put down what a prover makes the proofs of the doors' legs from ([`crate::core::prove_span`]).
+    fn show_doors(&mut self, env: &Env) -> Result<(), String> {
         for (idx, prepared) in std::mem::take(&mut self.w.pending_doors) {
-            let claim = self.w.batch.claims().get(idx).ok_or("missing credential claim")?;
-            let entropy = address_of(&claim.digest(&env.inst).ok_or("missing credential claim digest")?);
-            let (desc, expected, proof) = match prepared.as_ref() {
-                doors::BoundDoorPrepared::Word(cand, _) =>
-                    (crate::core::credential_word_descriptor()?, b.word_shape, cand.prove(credential_word_program(), entropy)),
-                doors::BoundDoorPrepared::Act(cand, _) =>
-                    (crate::core::credential_leg_descriptor()?, b.act_shape, cand.prove(credential_act_program(), entropy)),
+            let b = env.doors.as_ref().and_then(|e| e.bound.as_ref()).ok_or("no bound credential door")?;
+            let shapes = [b.word_shape, b.act_shape, b.pass_shape];
+            let work = match prepared.as_ref() {
+                doors::BoundDoorPrepared::Word(c, _) => c.work(shapes),
+                doors::BoundDoorPrepared::Act(c, _) => c.work(shapes),
+                doors::BoundDoorPrepared::Pass(c) => c.work(shapes),
             };
-            if desc.digest() != expected {
-                return Err("unrecognized credential proof key".into());
-            }
-            let leg = ProvenLeg { key: b.key.clone(), shape: (*desc).clone(), proof: proof.map_err(why)? };
-            let call = ProgramCall::from_node_bytes(&leg.node_bytes().map_err(why)?)?;
-            call.check_node(&env.inst, claim)?;
-            self.w.set_proof(idx, Proof::Proven(Box::new(call)));
+            work.check(&env.inst, self.w.batch.claims().get(idx).ok_or("missing credential claim")?)?;
+            self.w.set_proof(idx, Proof::Door(Box::new(work)));
         }
         Ok(())
     }
@@ -7344,7 +7363,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     });
     d.trade_proved(env, prove);
     d.trade_ladders(env, prove);
-    if prove { d.prove_doors(env)?; }
+    if prove { d.show_doors(env)?; }
     for (at, act) in std::mem::take(&mut d.dealers) {
         let result = d.w.try_append(|w| {
             let told = w.issue_claim(env, &act, prove)?;
@@ -7415,7 +7434,7 @@ fn finish_proofs(prove: bool, venues: bool, recursive: bool, tape: &mut ProvingT
         if proofs.len() != tape.claims.len() {
             return Err(format!("{} proofs for {} claims", proofs.len(), tape.claims.len()));
         }
-        if proofs.iter().filter(|p| matches!(p, Proof::Proven(c) if c.requires_first())).count() > 1 {
+        if proofs.iter().filter(|p| match p { Proof::Proven(c) => c.requires_first(), Proof::Door(w) => w.requires_first(), _ => false }).count() > 1 {
             return Err("at most one credential action proof per batch".into());
         }
         // `Proof::ProvedPool` is the only `is_taken_in` variant that becomes `None` on

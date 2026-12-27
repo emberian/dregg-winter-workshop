@@ -3431,6 +3431,15 @@ pub(crate) fn credential_word_descriptor() -> Result<Arc<Descriptor>, String> {
     Ok(read.insert(Arc::new(installed(closing::credential_door::WORD_SHAPE)?)).clone())
 }
 
+pub(crate) fn credential_pass_descriptor() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read {
+        return Ok(d.clone());
+    }
+    Ok(read.insert(Arc::new(installed(closing::credential_door::PASS_SHAPE)?)).clone())
+}
+
 pub(crate) fn credential_leg_descriptor() -> Result<Arc<Descriptor>, String> {
     static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
     let mut read = READ.lock().map_err(why)?;
@@ -3479,7 +3488,7 @@ fn proven_market(pool: &ProvedPool, claim: &Claim) -> Result<closing::ProvenLeg,
 
 /// Whether the proof of a batch takes in what shows a claim, and leaves L1 nothing of it.
 pub(crate) fn is_taken_in(p: &Proof) -> bool {
-    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::ProvedAgent(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_))
+    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::Door(_) | Proof::ProvedAgent(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_))
 }
 
 /// Those of `proofs`, with the places of the claims they show.
@@ -3492,6 +3501,8 @@ use panzk_zkvm::solana_squared::step::rights_proof::{self, Issue};
 /// What a batch's proof takes in at once.
 pub(crate) enum Inside<'a> {
     Program(usize, &'a closing::ProgramCall),
+    /// A leg of the doors, which [`prove_span`] makes a program's proof of first.
+    Door(&'a closing::credential_door::DoorWork),
     Issue(usize, &'a Issue),
     /// A move of an agent, which whoever proves the batch proves from what the move is.
     Agent(usize, &'a agent::AgentLeg),
@@ -3542,6 +3553,7 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
             }
             Proof::ProvedAgent(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Agent(at, l)),
             Proof::Proven(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Program(at, l)),
+            Proof::Door(w) if orders.is_empty() && payments.is_empty() => all.push(Inside::Door(w)),
             Proof::Child(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Below(at, l)),
             Proof::ProvedPool(_) => return Err("a pool's leg without its orders".into()),
             _ => return Err("a claim that a batch's proof does not take in here".into()),
@@ -3550,7 +3562,7 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
     if parts != 0 { return Err("truncated rights issue".into()); }
     if !payments.is_empty() { return Err("root payments without a clearing".into()); }
     if !orders.is_empty() { return Err("orders that no pool's leg follows".into()); }
-    let first_count = all.iter().filter(|x| matches!(x, Inside::Program(_, by) if by.requires_first())).count();
+    let first_count = all.iter().filter(|x| match x { Inside::Program(_, by) => by.requires_first(), Inside::Door(w) => w.requires_first(), _ => false }).count();
     if first_count > 1 {
         return Err("at most one credential action proof may close per batch".into());
     }
@@ -3561,8 +3573,14 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
 /// (e.g. a credential action) closes first against the raw batch proof so the combined execution fits `closing::room()`; then a pool's leg goes in with those of its orders, then remaining
 /// programs in their order, then the legs of ledgers inside as many per closing as fit together. The other claims keep their places relative to each other.
 pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof)], gpu: bool) -> Result<fold::Child, String> {
-    let inside = inside(shown)?;
     let claim = |at: usize| tape.claims.get(at).ok_or("no such claim");
+    // The proofs of the doors' legs are made here, and not where the batch was: they take minutes.
+    inside(shown)?;
+    let doors = shown.iter().filter_map(|(at, p)| if let Proof::Door(w) = p { Some((*at, w)) } else { None })
+        .map(|(at, w)| Ok((at, Proof::Proven(Box::new(on_device(gpu, || w.prove(claim(at)?))??)))))
+        .collect::<Result<BTreeMap<usize, Proof>, String>>()?;
+    let shown: Vec<(usize, &Proof)> = shown.iter().map(|(at, p)| (*at, doors.get(at).unwrap_or(p))).collect();
+    let inside = inside(&shown)?;
     // Reject missing or invalid market children before proving any part of the span.
     enum Authorizations<'a> {
         Orders(&'a [OrderFilled]),
@@ -3784,20 +3802,23 @@ pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) 
             return Err("this program proves a pool's orders in another shape than the network's pool names: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
         }
         if let Some(c) = manifest.genesis_credentials.as_ref()
-            && let (Some(cd), Some(ws), Some(as_)) = (c.cred_desc_hex.as_deref(), c.word_shape_hex.as_deref(), c.act_shape_hex.as_deref())
+            && let (Some(cd), Some(ws), Some(as_), Some(ps)) = (c.cred_desc_hex.as_deref(), c.word_shape_hex.as_deref(), c.act_shape_hex.as_deref(), c.pass_shape_hex.as_deref())
         {
             let cd = decode_hex_exact::<32>("cred_desc_hex", cd)?;
             let ws = decode_hex_exact::<32>("word_shape_hex", ws)?;
             let as_ = decode_hex_exact::<32>("act_shape_hex", as_)?;
+            let ps = decode_hex_exact::<32>("pass_shape_hex", ps)?;
             let word = credential_word_descriptor()?.digest();
             let act = credential_leg_descriptor()?.digest();
+            let pass = credential_pass_descriptor()?.digest();
             if cd != crate::book::address_of(&credential_descriptor()?.digest())
                 || ws != crate::book::address_of(&word)
                 || as_ != crate::book::address_of(&act)
+                || ps != crate::book::address_of(&pass)
             {
                 return Err("this build's credential door descriptors do not match the network's manifest".into());
             }
-            closing::ProgramCall::credential_registry(&[word, act])?;
+            closing::ProgramCall::credential_registry(&[word, act, pass])?;
         }
         if let Some(shape) = manifest.agent_shape()?
             && shape != agent_descriptor()?.digest()

@@ -740,20 +740,17 @@ fn bound_door_enforces_single_action_per_batch_and_closes_action_first() {
     assert_eq!(combined.results[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
     assert_eq!(combined.results[1].as_ref().unwrap()["tally"], json!([1, 1]));
     assert_eq!(combined.proofs.len(), 2);
-    let word_call = match &combined.proofs[0] {
-        Proof::Proven(c) => {
-            assert!(!c.requires_first(), "Word (claim 0) must NOT be requires_first()");
-            c.clone()
-        }
-        other => panic!("expected Proof::Proven for Word, got {other:?}"),
-    };
-    let vote_call = match &combined.proofs[1] {
-        Proof::Proven(c) => {
-            assert!(c.requires_first(), "Vote (claim 1) must be requires_first()");
-            c.clone()
-        }
-        other => panic!("expected Proof::Proven for Vote, got {other:?}"),
-    };
+    // The batch has what a prover makes the two proofs from. A prover on another machine reads it, and makes the same ones.
+    let [word_call, vote_call] = [0, 1].map(|i| {
+        let Proof::Door(work) = &combined.proofs[i] else { panic!("expected the doors' work, got {:?}", combined.proofs[i]) };
+        assert_eq!(work.requires_first(), i == 1, "a vote closes first, and a word does not");
+        let claim = &combined.batch.claims()[i];
+        let sent = crate::wire::decode_claim_proof(&crate::wire::encode_claim_proof(&combined.proofs[i]).unwrap()).unwrap();
+        let Proof::Door(sent) = sent else { panic!("another proof came out") };
+        sent.check(&n.t.member.inst, claim).unwrap();
+        assert!(sent.check(&n.t.member.inst, &combined.batch.claims()[1 - i]).is_err(), "it shows the other leg too");
+        sent.prove(claim).unwrap()
+    });
     let shown: Vec<(usize, &Proof)> = crate::core::taken_in(&combined.proofs).collect();
     let closed_span = crate::core::prove_span(&combined.tape, "small", &shown, false).unwrap();
     closed_span.holds().unwrap();
@@ -779,6 +776,67 @@ fn bound_door_enforces_single_action_per_batch_and_closes_action_first() {
         let res = n.t.batch(&[], vec![across], &[]).results;
         assert!(res[0].is_err(), "{label} must be refused in public AcrossInstances: {res:?}");
     }
+}
+
+/// A payment goes in one transaction with a pass: somebody with a credential approves this payment and no other, no tag is left of it, and the doors stay as they are. A closing takes the
+/// pass in. What is refused: the pass of another payment, one whose slot is over, one alone, and one by a list from before a revocation.
+#[test]
+fn a_pass_goes_with_one_payment_and_leaves_no_tag() {
+    let mut n = Network::new(false);
+    assert!(n.word(TODAY));
+    assert_eq!(n.office.enroll(ALICE.0, vc_hold(&ALICE.1)), Ok(0));
+    assert_eq!(n.office.enroll(BOB.0, vc_hold(&BOB.1)), Ok(1));
+    assert!(n.word(TODAY));
+    let (inst, door) = (n.t.member.inst, n.t.member.doors.as_ref().unwrap().bound.as_ref().unwrap().account);
+    let keys = Keys::new([0x41; 32]);
+    let payer = home_of(&keys.vk(), None, &PLAIN, 0);
+    let made = n.t.batch(&[(address_of(&payer), 1_000)], vec![MempoolAction::CreateAccount { vk: keys.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None }], &[]);
+    assert!(made.results[0].is_ok());
+
+    // The payment under `salt`, with a pass that `approves` a transaction until a slot.
+    let pays = |n: &Network, salt: Root, approves: Root, until: u64, who: &Credential, seed: u8| {
+        let tx = tx_of(&salt, &[], [payer, door].into_iter());
+        let (v, moves) = (n.t.state.ledger.get(&payer).unwrap().as_vk().unwrap(), Moves::lamports(-5));
+        let digest = Batch::new(inst, &n.t.state.ledger).leg_digest_until(&tx, &payer, &PLAIN, &moves, v.nonce, 1_000).unwrap();
+        let signed = keys.sign(v.nonce, &digest).unwrap().to_bytes_until(1_000);
+        let approved = tx_of(&approves, &[], [payer, door].into_iter());
+        let pass = holder::pass_bound(&policy(&n.told(), "poll"), who, inst, door, approved, until, seed).unwrap();
+        let leg = |account, lamports, shown| AcrossLeg { account, commitment: PLAIN, lamports, asset: NATIVE, amount: 0, shown };
+        MempoolAction::AcrossInstances { salt, fee: 5, legs: vec![
+            leg(payer, -5, AcrossProof::OneTime(hex::encode(signed))),
+            leg(door, 0, AcrossProof::Pass { until, admission_hex: hex::encode(pass.to_bytes().unwrap()) }),
+        ] }
+    };
+    let (alice, bob) = (n.held(0, ALICE), n.held(1, BOB));
+    let held = |n: &Network| { let v = n.t.state.ledger.get(&door).unwrap().as_vk().unwrap(); (v.nonce, v.commitment, n.doors().to_bytes()) };
+    let before = held(&n);
+    let (one, other) = ([1, 2, 3, 4], [1, 2, 3, 5]);
+
+    let taken = pays(&n, one, other, 900, &alice, 1);
+    refused(&n.t.batch(&[], vec![taken], &[]).results[0], "does not hold here");
+    let over = pays(&n, one, one, 0, &alice, 2);
+    refused(&n.t.batch(&[], vec![over], &[]).results[0], "its slot is over");
+    let mut alone = pays(&n, one, one, 900, &alice, 3);
+    if let MempoolAction::AcrossInstances { legs, fee, .. } = &mut alone { legs.remove(0); *fee = 0; }
+    refused(&n.t.batch(&[], vec![alone], &[]).results[0], "goes with what it lets in");
+    assert_eq!(held(&n), before, "a refused pass left something");
+
+    let good = pays(&n, one, one, 900, &alice, 4);
+    let a = n.t.batch(&[], vec![good], &[]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    let after = held(&n);
+    assert_eq!((after.0, &after.1, &after.2), (before.0 + 1, &before.1, &before.2), "a pass changed the doors");
+    let shown: Vec<(usize, &Proof)> = crate::core::taken_in(&a.proofs).collect();
+    assert!(matches!(&shown[..], [(_, Proof::Door(w))] if w.requires_first()));
+    let span = crate::core::prove_span(&a.tape, "small", &shown, false).unwrap();
+    span.holds().unwrap();
+    assert!(span.claims.is_empty());
+
+    // Bob's list is over when he is revoked, and so is his pass.
+    let late = pays(&n, other, other, 900, &bob, 5);
+    order(&n.config, "revoke 1").unwrap();
+    assert!(n.word(TODAY));
+    refused(&n.t.batch(&[], vec![late], &[]).results[0], "renewed its list");
 }
 
 /// Opus R1 + R4 control:
@@ -864,7 +922,7 @@ fn one_batch_has_a_name_and_a_vote_and_one_closing_takes_both() {
     assert_eq!(n.t.state.names.v2.machine.entry(&key).unwrap().seq, 1);
     assert_eq!((a.exits.len(), a.exits[0].amount), (1, setup.lease.as_ref().unwrap().lamports));
     // The vote's program is read against the batch as it was made, whatever comes before it.
-    let firsts = |a: &Assembled| a.proofs.iter().filter(|p| matches!(p, Proof::Proven(c) if c.requires_first())).count();
+    let firsts = |a: &Assembled| a.proofs.iter().filter(|p| matches!(p, Proof::Door(w) if w.requires_first())).count();
     assert_eq!(firsts(&a), 1);
     let shown: Vec<(usize, &Proof)> = crate::core::taken_in(&a.proofs).collect();
     assert_eq!(shown.len(), a.batch.claims().iter().filter(|c| matches!(c, Claim::Leg { key, .. } if *key == door || *key == names::account())).count());
@@ -873,7 +931,7 @@ fn one_batch_has_a_name_and_a_vote_and_one_closing_takes_both() {
     assert!(span.claims.is_empty(), "a claim is left for a member's word");
 
     // Without the vote's proof there is a claim over, so no root is made of it.
-    let less: Vec<(usize, &Proof)> = shown.iter().copied().filter(|(_, p)| !matches!(p, Proof::Proven(c) if c.requires_first())).collect();
+    let less: Vec<(usize, &Proof)> = shown.iter().copied().filter(|(_, p)| !matches!(p, Proof::Door(w) if w.requires_first())).collect();
     assert_eq!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &less, false).unwrap().claims.len(), 1);
     let again = DeskState::from_bytes(&n.t.member, &n.t.state.to_bytes()).unwrap();
     assert_eq!(again.ledger.root(), n.t.state.ledger.root());

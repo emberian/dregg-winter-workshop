@@ -2,11 +2,15 @@
 import PanZk.Zkvm.SolanaSquaredDirectoryLeg
 import PanZk.Zkvm.SolanaSquaredFoldSound
 
-/-! Two programs under one bound key. The only writer of issuer standing
+/-! Three programs under one bound key. The only writer of issuer standing
 is a transaction with the issuer's ledger account as the second leg. The
 holder program verifies a hiding child against that standing and the
 venue's policy, consumes a tag, and updates the tally or the claims log.
-Both programs return zero gains and the entire lane-18 place. -/
+A pass changes nothing: somebody whom the policy lets in approves one
+transaction, whatever else is in it. The two others open their transaction to
+a fixed list of accounts, so a program that finds the door among the accounts of
+its own transaction has a pass (`accompanied_only_by_pass`).
+All return zero gains and the entire lane-18 place. -/
 namespace PanZk.Zkvm.SolanaSquared.CredentialLeg
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemDsl
@@ -23,6 +27,7 @@ def tagCredDoor  : Word := 0x53535143444f5231#64  -- "SSQCDOR1"
 def tagCredWord  : Word := 0x5353514357524431#64  -- "SSQCWRD1"
 def tagCredVote  : Word := 0x53535143564f5431#64  -- "SSQCVOT1"
 def tagCredClaim : Word := 0x53535143434c4d31#64  -- "SSQCCLM1"
+def tagCredPass  : Word := 0x5353514350415331#64  -- "SSQCPAS1"
 def tagCredTally : Word := 0x53535143544c5931#64  -- "SSQCTLY1"
 def tagCredState : Word := 0x5353514353544131#64  -- "SSQCSTA1"
 
@@ -184,8 +189,16 @@ def claimM (x : Header) (vote : W .mask) (tag : DW) : SemM DW := do
   let updated ← hashD (block x 68) entry
   muxD vote (block x 68) updated
 
+/-- The transaction is of this account and of no other: no exits, no writes, one leg. -/
+def aloneM (x : Header) (salt : Nat) : SemM Unit := do
+  let zero ← constW 0#64
+  let z : DW := ⟨zero,zero,zero,zero⟩
+  let salted ← hashD (block x salt) z
+  let tx ← chainM z [salted, block x 4]
+  sameD tx (block x 0)
+
 def entryProg : SemM Wire := do
-  let x ← headerM 562
+  let x ← headerM 564
   let zero ← constW 0#64
   let z : DW := ⟨zero,zero,zero,zero⟩
   termsM x (x 20) (x 21) (x 22) (x 23) (x 18) (x 19)
@@ -209,7 +222,31 @@ def entryProg : SemM Wire := do
   let claims ← claimM x vote tag
   let count ← bumpM which 16 (x 17)
   let post ← stateM (x 16) count (block x 60) (block x 64) next claims tags
+  aloneM x 1124
   DirectoryFrame.resultM post (block x 0) (block x 4) (block x 8) (x 12) (x 13) zero
+
+/-- What the holder of a pass approves: the transaction, until a slot. The digest of a transaction does not
+have its legs' nonces, so the slot is what ends a pass. -/
+def approvalM (x : Header) : SemM DW := do
+  let zero ← constW 0#64
+  let z : DW := ⟨zero,zero,zero,zero⟩
+  let one ← chainM z [⟨← constW tagCredPass,x 92,zero,zero⟩,block x 0]
+  chainM z [block x 8,block x 4,one]
+
+/-- The header is the action's up to word 76, where the tally's digest stands. The presentation is under the
+poll's public capability and has no scope, so it has no tag that two passes of one person could be matched by. -/
+def passProg : SemM Wire := do
+  let x ← headerM 48
+  let zero ← constW 0#64
+  let z : DW := ⟨zero,zero,zero,zero⟩
+  termsM x (x 20) (x 21) (x 22) (x 23) (x 18) (x 19)
+  let pre ← stateM (x 16) (x 17) (block x 60) (block x 64) (block x 76) (block x 68) (block x 72)
+  sameD pre (dwAt 2)
+  differentM (block x 60) z
+  requireLeW (x 13) (x 92)
+  let binding ← approvalM x
+  let _ ← verifyM x z (block x 48) binding
+  DirectoryFrame.resultM pre (block x 0) (block x 4) (block x 8) (x 12) (x 13) zero
 
 def wordBook : SemBook where
   name := "credential_word"
@@ -222,6 +259,12 @@ def book : SemBook where
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := machineBook.srcs ++ [SemM.regionC entryId "uniform_vc_entry" 1 8 entryProg]
+
+def passBook : SemBook where
+  name := "credential_pass"
+  hashKind := .turboShake12
+  rootMode := .arenaHashPtr
+  srcs := machineBook.srcs ++ [SemM.regionC entryId "credential_pass_entry" 1 8 passProg]
 
 def abi : StateAbi := ⟨4, 17⟩
 
@@ -236,6 +279,17 @@ theorem installed : IsMachine book := by
   have h := has_of book 10 (by decide) book_ids
   exact ⟨h 0 _ rfl, h 1 _ rfl, h 2 _ rfl, h 3 _ rfl, h 4 _ rfl, h 5 _ rfl, h 6 _ rfl, h 7 _ rfl, h 8 _ rfl⟩
 
+theorem pass_ids : passBook.srcs.map (·.regionId) = List.range 10 := by
+  show (machineBook.srcs ++ _).map (·.regionId) = _
+  rw [List.map_append, ids]
+  obtain ⟨e, _, _, _⟩ := semRegionC_no_slots entryId "credential_pass_entry" 1 8 passProg
+  simp only [List.map_cons, List.map_nil, e]
+  rfl
+
+theorem pass_installed : IsMachine passBook := by
+  have h := has_of passBook 10 (by decide) pass_ids
+  exact ⟨h 0 _ rfl, h 1 _ rfl, h 2 _ rfl, h 3 _ rfl, h 4 _ rfl, h 5 _ rfl, h 6 _ rfl, h 7 _ rfl, h 8 _ rfl⟩
+
 private def writeBook (b : SemBook) (entry : Nat) (dest : String) : IO Unit := do
   unless checkBookCosts b && checkUniqueRegionIds b && (chainedRegions b).isEmpty &&
       b.srcs.any (fun src => src.regionId == entry) &&
@@ -245,7 +299,9 @@ private def writeBook (b : SemBook) (entry : Nat) (dest : String) : IO Unit := d
 
 def emit (dest : String) := writeBook book entryId dest
 def emitWord (dest : String) := writeBook wordBook wordEntryId dest
+def emitPass (dest : String) := writeBook passBook entryId dest
 
 #assert_std_axioms packContextM entryProg wordProg wordBook book book_ids installed
+  passProg passBook pass_ids pass_installed
 
 end PanZk.Zkvm.SolanaSquared.CredentialLeg

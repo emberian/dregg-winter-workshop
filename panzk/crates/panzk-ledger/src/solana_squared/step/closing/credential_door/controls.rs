@@ -63,16 +63,34 @@ fn vote(s: &CredentialDoorState, w: &UniformBlindVcWitness, nonce: u64) -> Crede
     let binding = vote_binding(INST, ACCOUNT, 1, 0, s.terms.poll_scope);
     let (st, proof) = c.prove_machine_slab(w, &door(&POLL).registry, &bytes(&binding), [17; 32]).unwrap();
     let place = Place { tx: tx_of(&SALT, &[], std::iter::once(ACCOUNT)), nonce, slot: 0, key: ACCOUNT, inst: INST };
-    CredentialActCandidate::prepare(s, place, CredentialDoorMove::Vote { choice: 0 }, &c,
+    CredentialActCandidate::prepare(s, place, SALT, CredentialDoorMove::Vote { choice: 0 }, &c,
         &st, &proof, &descriptor(CRED_CHILD_SHAPE)).unwrap()
 }
 
+/// The transaction that a pass of these tests approves: of another account and of the door.
+const OTHER: Root = [66, 7, 8, 9];
+fn joint() -> Root {
+    tx_of(&SALT, &[], [OTHER, ACCOUNT].into_iter())
+}
+
+fn pass(s: &CredentialDoorState, w: &UniformBlindVcWitness, nonce: u64, until: u64) -> CredentialPassCandidate {
+    let c = UniformBlindVcCircuit::load().unwrap();
+    let place = Place { tx: joint(), nonce, slot: 5, key: ACCOUNT, inst: INST };
+    let w = UniformBlindVcWitness { scope: None, ..w.clone() };
+    let (st, proof) = c.prove_machine_slab(&w, &door(&POLL).registry, &bytes(&pass_binding(INST, ACCOUNT, place.tx, until)), [21; 32]).unwrap();
+    assert_eq!((st.scope, st.scope_tag), ([0; 32], [0; 32]), "a pass has a tag to be matched by");
+    CredentialPassCandidate::prepare(s, place, until, &c, &st, &proof, &descriptor(CRED_CHILD_SHAPE)).unwrap()
+}
+
 fn refuse(label: &str, state: &CredentialDoorState, arena: Vec<u64>, word: bool) {
-    let (prog, id) = if word { (credential_word_program(), WORD_ENTRY) } else { (credential_act_program(), ACT_ENTRY) };
+    refuse_of(label, state, arena, if word { (credential_word_program(), WORD_ENTRY) } else { (credential_act_program(), ACT_ENTRY) }, !word && label != "choice at option bound")
+}
+
+fn refuse_of(label: &str, state: &CredentialDoorState, arena: Vec<u64>, (prog, id): (&SemVmProgram, u64), child: bool) {
     let exec = prog.execute_with_args(id, 0, 0, &state.terms.commitment(), FUEL, state.commitment(), arena).unwrap();
     assert_eq!(exec.statement.outcome, SemOutcome::Trap, "{label}");
     assert_eq!(exec.statement.settled_root, state.commitment());
-    if !word && label != "choice at option bound" {
+    if child {
         assert_eq!(exec.activation_counts[0], 1, "{label} never ran the child");
     }
     eprintln!("credential {label} refused by emitted entry {id}");
@@ -112,7 +130,7 @@ fn credential_door_refusals() {
         let child = verifier.execute(0, 0, 0, FUEL, ZERO, d.main_block(&streams).unwrap()).unwrap();
         assert_eq!(child.statement.outcome, SemOutcome::Ok, "{label} invalid child");
         drop(child);
-        let mut arena = good.arena[..2 * 562].to_vec();
+        let mut arena = good.arena[..2 * 564].to_vec();
         arena[14] = d.append_main_block(&mut arena, &streams).unwrap();
         refuse(label, s, arena, false);
     }
@@ -164,7 +182,7 @@ fn credential_door_refusals() {
     let claim = UniformBlindVcWitness { root_cap: faucet.cap, scope: Some(bytes(&s.faucet_scope)), ..w };
     let binding = claim_binding(INST, ACCOUNT, s.era, to, s.faucet_scope);
     let (st, proof) = c.prove_machine_slab(&claim, &faucet.registry, &bytes(&binding), [19; 32]).unwrap();
-    let cand = CredentialActCandidate::prepare(&good.after, Place { nonce: 1, ..good.place },
+    let cand = CredentialActCandidate::prepare(&good.after, Place { nonce: 1, ..good.place }, SALT,
         CredentialDoorMove::Claim { to }, &c, &st, &proof, &d).unwrap();
     cand.execute(credential_act_program()).unwrap();
     assert_eq!(cand.after.claims_count, 1);
@@ -182,7 +200,7 @@ fn credential_door_refusals() {
     let streams = hiding::streams(c.circuit(), &st.pub_io(), &ctx, &proof).unwrap();
     let child = verifier.execute(0, 0, 0, FUEL, ZERO, d.main_block(&streams).unwrap()).unwrap();
     assert_eq!(child.statement.outcome, SemOutcome::Ok);
-    let mut cap = cand.arena[..2 * 562].to_vec();
+    let mut cap = cand.arena[..2 * 564].to_vec();
     cap[14] = d.append_main_block(&mut cap, &streams).unwrap();
     refuse("poll capability at faucet", &good.after, cap, false);
     let mut changed = cand.arena;
@@ -190,8 +208,52 @@ fn credential_door_refusals() {
     refuse("mutated recipient", &good.after, changed, false);
 }
 
+/// A pass is of one transaction, until its slot, on the list that stands. A vote is of a transaction of the door alone.
 #[test]
-fn credential_door_closes_both_shapes() {
+fn a_pass_lets_one_transaction_in_and_a_vote_lets_none() {
+    let w = witness(1);
+    let first = enroll(&w);
+    let s = &first.after;
+    let program = (credential_pass_program(), ACT_ENTRY);
+    let good = pass(s, &w, 0, 9);
+    let exec = good.execute(credential_pass_program()).unwrap();
+    let counts = SemTileCounts::of(&exec);
+    eprintln!("credential pass {counts:?}");
+    assert!(counts.fits(&CredentialActCandidate::room()));
+    drop(exec);
+
+    let mut elsewhere = good.arena.clone();
+    put_dw(&mut elsewhere, 0, tx_of(&[89, 0, 0, 0], &[], [OTHER, ACCOUNT].into_iter()));
+    refuse_of("pass for another transaction", s, elsewhere, program, true);
+    let mut longer = good.arena.clone();
+    longer[2 * 46] += 1;
+    refuse_of("pass drawn out", s, longer, program, true);
+    let mut late = good.arena.clone();
+    late[2 * 6 + 1] = 10;
+    refuse_of("pass after its slot", s, late, program, false);
+    let gone = CredentialWordCandidate::prepare(s, ACCOUNT, INST, 1, 1, 7, words(&witness(2).cred_root), s.faucet_scope).unwrap().after;
+    let mut old = good.arena.clone();
+    put_dw(&mut old, 30, gone.cred_root);
+    refuse_of("pass by the list before a revocation", &gone, old, program, true);
+
+    // The presentation of a vote, seen on its way, is no pass, though the heap says that it is.
+    let cast = vote(s, &w, 0);
+    let c = UniformBlindVcCircuit::load().unwrap();
+    let binding = bytes(&vote_binding(INST, ACCOUNT, 1, 0, s.terms.poll_scope));
+    let (st, proof) = c.prove_machine_slab(&w, &door(&POLL).registry, &binding, [17; 32]).unwrap();
+    let streams = hiding::streams(c.circuit(), &st.pub_io(), &UniformBlindVcCircuit::machine_context(&binding), &proof).unwrap();
+    let mut heap = good.arena[..2 * 48].to_vec();
+    heap[2 * 7] = descriptor(CRED_CHILD_SHAPE).append_main_block(&mut heap, &streams).unwrap();
+    refuse_of("a vote's presentation as a pass", s, heap, program, true);
+    // Nor does the vote's own leg go with another account: its program opens the transaction.
+    cast.execute(credential_act_program()).unwrap();
+    let mut beside = cast.arena.clone();
+    put_dw(&mut beside, 0, joint());
+    refuse("a vote beside another account", s, beside, false);
+}
+
+#[test]
+fn credential_door_closes_its_shapes() {
     let w = witness(1);
     let update = enroll(&w);
     let t = update.before.terms;
@@ -203,7 +265,11 @@ fn credential_door_closes_both_shapes() {
         let fits = closing::program_call::action_fits(&act, &descriptor(name));
         assert_eq!(fits, matches!(name, "small" | "open"), "{name} beside credential action");
     }
-    let key = t.proven_key(word.digest(), act.digest());
+    let passes = descriptor(PASS_SHAPE);
+    for name in ["small", "open"] {
+        assert!(closing::program_call::action_fits(&passes, &descriptor(name)), "a pass beside {name}");
+    }
+    let key = t.proven_key([word.digest(), act.digest(), passes.digest()]);
     let signer = Signers::new([31; 32]);
     let keys = Keys::read(&dir()).unwrap();
     let genesis = Ledger::genesis(vec![
@@ -230,8 +296,11 @@ fn credential_door_closes_both_shapes() {
         wire.check_node(&INST, &claim).unwrap();
         assert_eq!(wire.requires_first(), !issuer);
         if !issuer {
-            // SSQREG01 + count + two names, followed by the local stream codec.
-            assert_eq!(&encoded[80..88], b"SSQVC001");
+            // SSQREG01 + count + three names, followed by the local stream codec.
+            assert_eq!(&encoded[112..120], b"SSQVC001");
+            let mut as_pass = encoded.clone();
+            as_pass[112..120].copy_from_slice(b"SSQVP001");
+            assert!(closing::ProgramCall::from_node_bytes(&as_pass).is_ok_and(|c| c.check_node(&INST, &claim).is_err()) || closing::ProgramCall::from_node_bytes(&as_pass).is_err());
             let mut other_registry = encoded.clone();
             other_registry[16] ^= 1;
             assert!(closing::ProgramCall::from_node_bytes(&other_registry).is_err());
@@ -240,11 +309,11 @@ fn credential_door_closes_both_shapes() {
             long.extend([0; 8]);
             assert!(closing::ProgramCall::from_node_bytes(&long).is_err());
             let mut swapped = encoded.clone();
-            swapped[16..80].rotate_left(32);
+            swapped[16..112].rotate_left(32);
             assert!(closing::ProgramCall::from_node_bytes(&swapped).is_err());
-            assert!(closing::ProgramCall::from_node_bytes(&encoded[80..]).is_err());
+            assert!(closing::ProgramCall::from_node_bytes(&encoded[112..]).is_err());
             let mut corrupted = encoded.clone();
-            corrupted[88] ^= 1;
+            corrupted[120] ^= 1;
             let bad = closing::ProgramCall::from_node_bytes(&corrupted).unwrap();
             assert!(bad.check_node(&INST, &claim).is_err());
         }

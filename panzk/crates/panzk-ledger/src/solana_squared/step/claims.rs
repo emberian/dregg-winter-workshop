@@ -315,6 +315,7 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
             (_, Proof::IssuePart) if i < issue_end => Ok(()),
             (_, Proof::IssuePart) => Err("orphan right".into()),
             (_, Proof::Proven(t)) if !rights.contains_key(&i) => t.check_node(&of.instance(), c),
+            (_, Proof::Door(w)) if !rights.contains_key(&i) => w.check(&of.instance(), c),
             (_, Proof::Mosaic(t)) if !rights.contains_key(&i) => t.check_node(c),
             (_, Proof::OwingPort(_)) => Ok(()),
             // A child takes from the message who signs its calls, and that an account was sealed by its program. The evidence of the message shows both, and a batch leaves that

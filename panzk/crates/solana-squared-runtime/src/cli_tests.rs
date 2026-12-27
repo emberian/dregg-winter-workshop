@@ -528,7 +528,7 @@ fn demo_flags_and_credentials_faucet_wire_cleanly() {
     let cli = Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net", "--demo"]).unwrap();
     let Commands::Localnet { action } = cli.command else { panic!("expected localnet") };
     let opts = action.options().unwrap();
-    assert!(!opts.credentials && opts.pool);
+    assert!(opts.credentials && opts.pool);
 
     let seed_cli = Cli::try_parse_from([
         "solana-squared",

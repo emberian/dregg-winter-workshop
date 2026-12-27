@@ -514,6 +514,8 @@ impl PolytopeEscrow {
 pub enum Proof {
     /// A registered program proof taken into the recursive closing.
     Proven(Box<step::closing::ProgramCall>),
+    /// A leg of the credential doors, whose proof a prover makes when it proves the batch.
+    Door(Box<step::closing::credential_door::DoorWork>),
     /// A bound issuer, one signed holder, their two cells and the rights terminator.
     Issued(Box<step::rights_proof::Issue>),
     IssuePart,

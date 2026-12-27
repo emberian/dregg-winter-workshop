@@ -245,6 +245,12 @@ impl Shown {
                 }
                 t.check_node(&env.inst, claim)?;
             }
+            if let Proof::Door(w) = proof {
+                if !env.proved || env.code_below().is_err() {
+                    return Err("the doors need a recursive proof root".into());
+                }
+                w.check(&env.inst, claim)?;
+            }
             if let Proof::ProvedAgent(leg) = proof {
                 if !env.proved || env.code_below().is_err() {
                     return Err("a proved agent leg needs a recursive proof root".into());

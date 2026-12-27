@@ -1874,6 +1874,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             hex::encode(crate::book::address_of(&crate::core::credential_descriptor()?.digest())),
             hex::encode(crate::book::address_of(&crate::core::credential_word_descriptor()?.digest())),
             hex::encode(crate::book::address_of(&crate::core::credential_leg_descriptor()?.digest())),
+            hex::encode(crate::book::address_of(&crate::core::credential_pass_descriptor()?.digest())),
         ))
     } else {
         None
@@ -1949,6 +1950,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             cred_desc_hex: None,
             word_shape_hex: None,
             act_shape_hex: None,
+            pass_shape_hex: None,
         }),
         directory_toprf_key_commit_hex: directory.as_ref().map(|d| d.toprf_key_commit.clone()),
         directory_epoch: directory.as_ref().map_or(0, |_| DIRECTORY_EPOCH),
@@ -2037,7 +2039,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     };
     let mut accounts = crate::names::genesis(&crate::names::bound::BoundDirectoryEnv::load(&manifest, chain.instance())?);
     if let (Some((issuer_pubkey_hex, issuer_acct, issuer_first)), Some(cfg)) = (&issuer, manifest.genesis_credentials.as_mut()) {
-        if let Some((cred_desc_hex, word_shape_hex, act_shape_hex)) = &cred_pins {
+        if let Some((cred_desc_hex, word_shape_hex, act_shape_hex, pass_shape_hex)) = &cred_pins {
             let issuer_vk_mldsa = panzk_zkvm::tab::PqVerifierKey::mldsa44(
                 hex::decode(issuer_pubkey_hex).map_err(|e| format!("issuer pubkey hex: {e}"))?,
             )
@@ -2055,6 +2057,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             cfg.cred_desc_hex = Some(cred_desc_hex.clone());
             cfg.word_shape_hex = Some(word_shape_hex.clone());
             cfg.act_shape_hex = Some(act_shape_hex.clone());
+            cfg.pass_shape_hex = Some(pass_shape_hex.clone());
         }
         let doors_env = crate::doors::DoorsEnv::of(cfg, &chain.instance(), pool.as_ref().map(|p| dsig_solana_wire::claim_run::dg(&crate::config::decode_hex_exact::<32>("notes_address_hex", &p.notes_address_hex).unwrap())).as_ref())?;
         if let Some(bound) = &doors_env.bound {

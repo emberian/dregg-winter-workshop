@@ -2,10 +2,10 @@
 //! What the holder of a credential makes of the JSON under `/credentials`, and of nothing else.
 
 use dsig_binfield::BinZkProfile;
-use panzk_zkvm::solana_squared::credentials::{Admission, Credential, CredentialPolicy, Presentation, present, present_machine, scope_id};
+use panzk_zkvm::solana_squared::credentials::{Admission, Credential, CredentialPolicy, Presentation, present, pass_subject, present_machine, scope_id};
 use panzk_zkvm::solana_squared::shielded_note::{bytes as root_bytes, words as root_words};
 use panzk_zkvm::solana_squared::step::Root;
-use panzk_zkvm::solana_squared::step::closing::credential_door::{claim_binding, vote_binding};
+use panzk_zkvm::solana_squared::step::closing::credential_door::{claim_binding, pass_binding, vote_binding};
 use panzk_zkvm::tab::{PqSignature, PqVerifierKey};
 use panzk_zkvm::uniform_blind_vc::{IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH};
 use serde_json::Value;
@@ -85,5 +85,13 @@ pub fn act_claim_bound(
     let scope = scope_id(&p.venue, b"faucet", day);
     let binding = root_bytes(&claim_binding(inst, door_account, day, root_words(to), root_words(&scope)));
     let presentation = present_machine(p, c, &scope, subject, &binding, None, [seed; 32])?;
+    Ok(Admission { presentation: Presentation::UniformBlindMachine(presentation), innocence: None })
+}
+
+/// A pass for the transaction `tx` until the slot `until`: a presentation without a scope, which has no tag.
+#[allow(dead_code)]
+pub fn pass_bound(p: &CredentialPolicy, c: &Credential, inst: Root, door_account: Root, tx: Root, until: u64, seed: u8) -> Result<Admission, String> {
+    let binding = root_bytes(&pass_binding(inst, door_account, tx, until));
+    let presentation = present_machine(p, c, &[0; 32], &pass_subject(&root_bytes(&tx), until), &binding, None, [seed; 32])?;
     Ok(Admission { presentation: Presentation::UniformBlindMachine(presentation), innocence: None })
 }

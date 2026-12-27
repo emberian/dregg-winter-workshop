@@ -392,7 +392,8 @@ fn shown_uniform_blind_machine(
 ) -> Result<Admitted, Refused> {
     let st = &p.statement;
     let heartbeat = s.heartbeats.iter().rev().find(|h| h.era == s.era && h.cred_root == st.cred_root).ok_or(Refused::Stale)?;
-    if *scope == UNLINKABLE_TRADE_SCOPE || st.scope != *scope || st.scope_tag == [0; 32] {
+    // A pass has no scope and so no tag. An act has both.
+    if st.scope != *scope || (st.scope_tag == [0; 32]) != (*scope == UNLINKABLE_TRADE_SCOPE) {
         return Err(Refused::Scope);
     }
     if st.schema_id != policy.schema_id {
@@ -604,6 +605,22 @@ pub fn claim_machine(
     let admitted = shown_uniform_blind_machine(&venue.policy, s, &scope, subject, binding, p)?;
     book.act(&scope, &admitted.tag)?;
     Ok(admitted)
+}
+
+/// What a pass is asked for: the transaction `tx`, whatever it does, until the slot `until`.
+pub fn pass_subject(tx: &Hash, until: u64) -> Hash {
+    digest50(b"solana-squared.credential-pass/v1", &[tx, &until.to_le_bytes()])[..32].try_into().expect("32 bytes")
+}
+
+/// Whether the holder of a credential that the venue lets in approves what `subject` and `binding` name. Nothing is written down: a pass has no tag, and what it is of ends it.
+pub fn pass_machine(venue: &Venue, s: &Standing<'_>, subject: &Hash, binding: &Hash, a: &Admission) -> Result<Admitted, Refused> {
+    let Presentation::UniformBlindMachine(p) = &a.presentation else {
+        return Err(Refused::Kind);
+    };
+    if !venue.uniform_blind {
+        return Err(Refused::Kind);
+    }
+    shown_uniform_blind_machine(&venue.policy, s, &UNLINKABLE_TRADE_SCOPE, subject, binding, p)
 }
 
 /// Admit a spend of a shielded note at a gated venue: an intent of a swap, or any other spend the venue takes. The subject is the
