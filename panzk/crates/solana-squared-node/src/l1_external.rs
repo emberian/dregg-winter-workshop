@@ -192,7 +192,7 @@ impl<R: L1Rpc> VaultClient<R> {
     /// Upload missing bytes and run at most one `SSQBWIR1` sparse-wired decider crank.
     pub fn crank_wired_decider(&self, bytes: &[u8], escape: bool) -> Result<(Address, bool), String> {
         let ok = bytes.len() >= ssqbdec2::OFF_CFG + 16
-            && ssqbdec2::WiredConfig::parse(&bytes[ssqbdec2::OFF_CFG..ssqbdec2::OFF_CFG + 16])
+            && ssqbdec2::WiredConfig::from_bytes(&bytes[ssqbdec2::OFF_CFG..ssqbdec2::OFF_CFG + 16])
                 .is_some_and(|c| c.ok() && bytes.len() == c.payload_bytes());
         if !ok {
             return Err("wrong SSQBWIR1 proof header or length".into());
@@ -261,7 +261,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let decider = state_size == DECIDER_STATE && bytes.len() == ssqbdec1::PAYLOAD;
         let wired_cfg = (state_size == DECIDER_STATE && bytes.len() >= ssqbdec2::OFF_CFG + 16)
             .then(|| {
-                ssqbdec2::WiredConfig::parse(&bytes[ssqbdec2::OFF_CFG..ssqbdec2::OFF_CFG + 16])
+                ssqbdec2::WiredConfig::from_bytes(&bytes[ssqbdec2::OFF_CFG..ssqbdec2::OFF_CFG + 16])
             })
             .flatten()
             .filter(|c| c.ok() && bytes.len() == c.payload_bytes());
