@@ -43,6 +43,14 @@ pub(crate) struct Net {
 pub(crate) fn settle_proved_batch(
     dir: tempfile::TempDir, keys: PathBuf, manifest: NetworkManifest, a: &crate::book::Assembled, proof_words: Vec<u64>, shown: Shown,
 ) {
+    settle_first(dir, keys, manifest, a, proof_words, Some(shown));
+}
+
+/// The closed-root case has no leftover claims to show L1. Its sealed
+/// verifier key differs from that of a single direct venue batch.
+pub(crate) fn settle_first(
+    dir: tempfile::TempDir, keys: PathBuf, manifest: NetworkManifest, a: &crate::book::Assembled, proof_words: Vec<u64>, shown: Option<Shown>,
+) {
     let committee = (0..4).map(|i| load_ed25519_signing_key(keys.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     let n = Net { _dir: dir, keys, manifest, committee };
     let l = n.open();
@@ -51,11 +59,11 @@ pub(crate) fn settle_proved_batch(
     }
     let before = l.observe_vault().unwrap();
     assert_eq!(before.state, a.header.prev_state);
-    let [vk_words, book_words] = crate::core::vault_key(&n.manifest).unwrap();
+    let [vk_words, book_words] = if shown.is_some() { crate::core::vault_key(&n.manifest) } else { crate::core::root_key() }.unwrap();
     let action = L1Action::SettleTrustlessProof {
         header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![],
         vk_words, book_words, proof_words, deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
-        shown: Some(shown), keep: true,
+        shown, keep: true,
     };
     l.execute_action(&action).unwrap();
     let after = l.observe_vault().unwrap();
