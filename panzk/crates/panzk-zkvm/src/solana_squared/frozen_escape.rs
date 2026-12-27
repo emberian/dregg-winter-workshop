@@ -206,19 +206,27 @@ fn tier(t: u8) -> Result<SolanaSecurityTier, String> {
     SolanaSecurityTier::from_tag(t).ok_or("no tier of the verifier on Solana".into())
 }
 
+/// Prove one real, untagged note of the public asset and units under this scope.
+/// The receipt program derives the asset and the binding from the account kind.
+pub fn prove_note(owned: &Owned, at: u32, path: &[QuadStep], root: &Hash, scope: &Hash, bind: &Hash, at_tier: u8, seed: Hash) -> Result<(Hash, ProvedSlab), String> {
+    if path.len() != POOL5_QUAD_DEPTH || owned.note.app_tag != [0; 32] || owner_of(&owned.key, &owned.guard) != owned.note.owner_root {
+        return Err("expected the opening and spend key of an untagged note".into());
+    }
+    let nf = pool5_nullifier(&owned.key, &owned.note.commitment(), at.into(), scope);
+    let (public, full) = note_trace(owned, at, path, root, scope, &nf, bind);
+    Ok((nf, prove(&NOTE, note_key(), &public, &full, tier(at_tier)?, seed)?))
+}
+
 impl Shielded {
     /// All of `owned`, an unspent note of lamports of this account, to `to`, an address on Solana.
     pub fn escape_note(&self, owned: &Owned, to: &Hash, at_tier: u8, seed: [u8; 32]) -> Result<EscapeItem, String> {
-        if owned.note.asset_id != note_asset(NATIVE) || owned.note.app_tag != [0; 32] || owner_of(&owned.key, &owned.guard) != owned.note.owner_root {
+        if owned.note.asset_id != note_asset(NATIVE) {
             return Err("a frozen vault pays lamports, for a note without a tag, to who has its key".into());
         }
         let cm = owned.note.commitment();
         let (at, path, root) = self.placed_note(&cm).ok_or("no such note")?;
-        debug_assert_eq!(path.len(), POOL5_QUAD_DEPTH);
         let (scope, amount) = (self.scope(), owned.note.amount);
-        let nullifier = pool5_nullifier(&owned.key, &cm, at.into(), &scope);
-        let (public, full) = note_trace(owned, at, &path, &root, &scope, &nullifier, &binding(&scope, to, amount));
-        let proof = prove(&NOTE, note_key(), &public, &full, tier(at_tier)?, seed)?;
+        let (nullifier, proof) = prove_note(owned, at, &path, &root, &scope, &binding(&scope, to, amount), at_tier, seed)?;
         Ok(EscapeItem { item: Item::Note { root, nullifier }, to: *to, amount, proof })
     }
 
