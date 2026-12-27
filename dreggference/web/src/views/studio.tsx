@@ -8,7 +8,7 @@ import type { Chain } from "../chain";
 import { count, ms, said, short, size, some } from "../format";
 import type { Session } from "../session";
 import { studio } from "../studio";
-import { directory, objectHref, RECORDS } from "../objects";
+import { directory, directoryWrite, objectHref, RECORDS } from "../objects";
 import { Copy, CopyButton, Facts, Field, Go, Outcome, Panel, Tabs, doing } from "../ui";
 import { linkOf } from "./links";
 import { To, addressed } from "./names";
@@ -138,11 +138,13 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
           <label><input type="radio" name="sees" checked={shown()} onChange={() => setShown(true)} /><span><strong>Public</strong><small>Anyone can see the picture.</small></span></label>
           <label><input type="radio" name="sees" checked={!shown()} onChange={() => setShown(false)} /><span><strong>Keep the picture private</strong><small>Only the holder can open it.</small></span></label></div>
         </div>
-        <Show when={!busy()} fallback={<ol class="progress" role="status"><li data-is={made() ? "done" : "now"}>{made() ? `Proved on this device in ${took(made()!.ms)}` : `Proving on this device, ${count(seconds())} s`}</li><li data-is={made() ? "now" : "later"}>Waiting for the network to take it into a batch</li></ol>}>
-          <button type="button" class="primary big" disabled={!p.ready() || !drawn() || drawn()!.of !== draft() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open wallet and mint"}</button></Show>
+        <Show when={directoryWrite(p.chain, "studio")} fallback={<p class="fine" role="status">You can draw here. Minting and transfers require a Studio proof on this network.</p>}>
+          <Show when={!busy()} fallback={<ol class="progress" role="status"><li data-is={made() ? "done" : "now"}>{made() ? `Proved on this device in ${took(made()!.ms)}` : `Proving on this device, ${count(seconds())} s`}</li><li data-is={made() ? "now" : "later"}>Waiting for the network to take it into a batch</li></ol>}>
+            <button type="button" class="primary big" disabled={!p.ready() || !drawn() || drawn()!.of !== draft() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open wallet and mint"}</button></Show>
+        </Show>
         <Outcome of={mint} />
         <div class="studio-seed">
-          <small>Minting is free. <Show when={p.room()}>{n => <>{full() ? "The collection is full." : `${count(n() - p.all().length)} of ${count(n())} places left.`}</>}</Show></small>
+          <Show when={directoryWrite(p.chain, "studio")}><small>Minting is free. <Show when={p.room()}>{n => <>{full() ? "The collection is full." : `${count(n() - p.all().length)} of ${count(n())} places left.`}</>}</Show></small></Show>
           <button type="button" class="text" aria-expanded={open()} onClick={() => setOpen(!open())}>{open() ? "Hide the seed" : "Show the seed"}</button>
         </div>
         <Show when={open()}><Field name="Secret seed" value={draft()?.seed ?? ""} set={seed => change({ seed })} area help={short() ? "Use a longer secret. The public digest lets people check their guesses." : "Enter text or 64 lowercase hexadecimal digits. The seed stays in this browser."} /></Show>
@@ -209,7 +211,7 @@ function Collection(p: { chain: Chain; session: Session; at: string }) {
     });
   });
   const every = () => all.error ? [] : all.latest ?? [];
-  const writable = () => !all.error && !!all.latest && chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
+  const writable = () => directoryWrite(chain, "studio") && !all.error && !!all.latest && chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
   const list = createMemo(() => {
     const q = query().trim().toLowerCase();
     return every().filter(x => (which() === "all" || (which() === "shown" ? x.shown : x.mine)) &&
@@ -263,7 +265,7 @@ function Collection(p: { chain: Chain; session: Session; at: string }) {
       </section>
       <section class="gallery" ref={editor} tabindex="-1" aria-label="Draw a piece">
         <h2>Draw a piece</h2>
-        <p class="lead">Mint a picture with a public proof of how it was drawn. Your secret seed stays in this browser.</p>
+        <p class="lead">Draw a picture from a secret seed that stays in this browser.</p>
         <Make chain={chain} session={session} all={every} ready={writable} room={() => all.error ? undefined : room()} minted={() => void refetch()} />
       </section>
       <Programs />

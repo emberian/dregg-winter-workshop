@@ -8,7 +8,7 @@
 // `relays` (plus unified `/play/node` parity when served by `solana-squared front`),
 // installs the unpacked Cipherclerk Chrome extension in Chromium, opens `<FlowCurveInstrument />`
 // on Markets, shapes the interactive curve, proves & submits a real confidential
-// `FlowCurveOrder` swap (`POST /swap`), and submits a real single-use GGM sealed envelope
+// `FlowCurveOrder` swap (`POST /swap`), and, where registration is proved, submits a single-use GGM sealed envelope
 // (`GET /ggm/ticket` -> `submitSealedEnvelope` -> `POST /submit` `sealed_gg_envelope`).
 //
 // Usage:
@@ -19,6 +19,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules \
 //     node dreggference/web/scripts/demo-flow-e2e.mjs --localnet --bin <path/to/solana-squared> [--dist DIR]
 import assert from "node:assert/strict";
+import { directoryProof } from "../src/lib/directory_proof.ts";
 import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -490,7 +491,8 @@ try {
   step(`confidential FlowCurveOrder proved in browser & accepted in ${((Date.now() - swapStart) / 1000).toFixed(1)} s: ${swapOutcomeText.replace(/\s+/g, " ").trim()}`);
 
   // --- Phase 4C: Drive real single-use GGM sealed envelope (`sealed_gg_envelope`) via @name registration ---
-  if (!SKIP_ENVELOPE) {
+  const canRegister = !SKIP_ENVELOPE && net.names && directoryProof(await fetchJson(nodeUrl + "/state"), (await fetchJson(nodeUrl + "/names")).key_hex, "directory");
+  if (canRegister) {
     const demoHandle = `flowdemo${Date.now().toString(36).slice(-6)}`;
     await page.goto(`${stageUrl}/#/apps/names`);
     const takePanel = page.getByRole("region", { name: /Take a name|Your name/ });
@@ -515,8 +517,14 @@ try {
     step(`single-use GGM sealed_gg_envelope submitted & settled (@${demoHandle}) in ${((Date.now() - envStart) / 1000).toFixed(1)} s`);
   }
 
+  if (!SKIP_ENVELOPE && !canRegister) {
+    await page.goto(stageUrl + "/#/apps/names");
+    await page.getByText(/Registration requires a proof|Names are unavailable/).first().waitFor();
+    assert.equal(await page.getByRole("button", { name: "Take it", exact: true }).count(), 0);
+    step("no proof for name registration on this network, verified read-only directory");
+  }
   assert.deepEqual(consoleErrors, [], `unexpected browser/extension console errors:\n${consoleErrors.join("\n")}`);
-  console.log("Flow order settled on L1", { envelope: !SKIP_ENVELOPE, onionGateway: Boolean(onionUrl) });
+  console.log("Flow order settled on L1", { envelope: !!canRegister, onionGateway: Boolean(onionUrl) });
 } catch (err) {
   for (const [idx, p] of openHandles.flatMap(c => c.pages()).entries()) {
     const url = p.url();

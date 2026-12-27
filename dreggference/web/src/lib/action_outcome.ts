@@ -11,8 +11,12 @@ export function directNode(chain: Chain): boolean {
   return new URL(chain.url()).pathname === "/" && !chain.networks().some(p => p.url === chain.url());
 }
 
+export function appEnabled(chain: Chain, feature: "agents" | "contracts" | "programCalls"): boolean {
+  return !!chain.network() && chain.runs().proved && chain.status()?.settled_by === "proof" && chain.runs()[feature];
+}
+
 export function available(chain: Chain, action: Action): boolean {
-  if (!chain.network()) return false;
+  if (!chain.network() || !chain.runs().proved || chain.status()?.settled_by !== "proof") return false;
   if (action === "agent_create") return chain.runs().agents;
   if (action === "settle_child") return !!chain.network()?.solana;
   return chain.runs().contracts;
@@ -27,7 +31,7 @@ function dispatchPath(req: Wire) {
 }
 export function blocked(chain: Chain, req: Wire) {
   if ("act" in req) return chain.runs().markets ? "" : "This network does not run markets.";
-  if (!chain.runs().contracts) return "This network does not run contracts.";
+  if (!appEnabled(chain, "contracts")) return "This network does not settle contract actions by proof.";
   if (directNode(chain)) return "";
   if (dispatchPath(req) === "/submit") return "Kernel actions require a direct node. The public gateway does not forward them.";
   if (actionJson(req).length > 2 << 20) return "This request exceeds the public gateway’s 2 MiB limit.";

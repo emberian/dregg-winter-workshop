@@ -8,7 +8,7 @@ import { Node, behindRelays } from "../../wallet-ext/src/node";
 import type { Letter } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, units } from "../format";
-import { directory, objectHref } from "../objects";
+import { directory, directoryWrite, objectHref } from "../objects";
 import { registrations } from "../lib/naming_status";
 import { ShadowError } from "../lib/naming_client";
 import type { Exchange, ExchangeResult, Start } from "../lib/naming_v2";
@@ -593,8 +593,12 @@ function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
   const [tab, setTab] = createSignal<Journey>("handle"), [initial, setInitial] = createSignal(p.initial);
   return <div class="stack">
     <Tabs name="Names" of={journeys} value={tab()} set={t => { setInitial(""); setTab(t); }} />
-    <div class="found" hidden={tab() !== "web"}><WebGift chain={p.chain} session={p.session} /></div>
-    <div class="found" hidden={tab() !== "inclusion"}><Inclusion chain={p.chain} session={p.session} /></div>
+    <Show when={directoryWrite(p.chain, "directoryV2")} fallback={<Show when={tab() === "web"}><p role="status">Web gifts require a proof for the directory on this network.</p></Show>}>
+      <div class="found" hidden={tab() !== "web"}><WebGift chain={p.chain} session={p.session} /></div>
+    </Show>
+    <Show when={directoryWrite(p.chain, "directory")} fallback={<Show when={tab() === "inclusion"}><DirectoryProofs chain={p.chain} /></Show>}>
+      <div class="found" hidden={tab() !== "inclusion"}><Inclusion chain={p.chain} session={p.session} /></div>
+    </Show>
     <Show when={tab() === "handle" || tab() === "slot"}>
       <Show when={tab()} keyed>{mode => <Search chain={p.chain} session={p.session} initial={initial()} routes={mode === "slot"} />}</Show>
     </Show>
@@ -669,12 +673,14 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
           </Show>
         </Panel>
       }>
-        <Show when={good(session.view()?.account)} fallback={<Panel title="Register a handle"><p>Give people a name they can pay. Anyone who guesses it can find both public accounts.</p><a href="#/you">Open your account</a></Panel>}>
-          <YourName chain={p.chain} session={session} />
+        <Show when={directoryWrite(p.chain, "directory")} fallback={<p class="empty" role="status">You can look up names. Registration requires a proof for the directory on this network.</p>}>
+          <Show when={good(session.view()?.account)} fallback={<Panel title="Register a handle"><p>Give people a name they can pay. Anyone who guesses it can find both public accounts.</p><a href="#/you">Open your account</a></Panel>}>
+            <YourName chain={p.chain} session={session} />
+          </Show>
+          <Show when={session.view()?.letters.length}><Panel title="Payments to your names">
+            <ul class="rows"><For each={session.view()?.letters}>{letter => <Waits session={session} of={letter} />}</For></ul>
+          </Panel></Show>
         </Show>
-        <Show when={session.view()?.letters.length}><Panel title="Payments to your names">
-          <ul class="rows"><For each={session.view()?.letters}>{letter => <Waits session={session} of={letter} />}</For></ul>
-        </Panel></Show>
       </Show>
     </div>
   </div>;

@@ -6,6 +6,7 @@
 import { createMemo, createResource, createRoot, createSignal } from "solid-js";
 export { venueSettlement } from "./lib/settlement";
 import type { VenueStatus, DarkLadder, PolytopeCover, ScoringDealer, Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
+import { directoryProof, type DirectoryService } from "./lib/directory_proof";
 import { type Chain, type ProofTask, type ProofWork, type Status, type WindowOrder, asked } from "./chain";
 import type { NodeDesk } from "../wallet-ext/src/credentials";
 import { Reader, base58, said, count, short, sol, some, token } from "./format";
@@ -284,6 +285,14 @@ export function directory(chain: Chain): Directory {
   if (!d) made.set(chain, d = createRoot(() => make(chain)));
   return last = d;
 }
+/** These services share a single account. The presence of a read endpoint
+ * or a proof for another service on that account does not authorize writes. */
+export function directoryWrite(chain: Chain, venue: DirectoryService): boolean {
+  if (!chain.runs().proved || chain.status()?.settled_by !== "proof") return false;
+  const account = directory(chain).all().find(t => t.kind === "directory");
+  return directoryProof(chain.state(), account?.address, venue);
+}
+
 /** What an address is called, where the list has been read and knows it. A page has one network. */
 export function accountHref(address: string): string {
   const item = last?.at(address);

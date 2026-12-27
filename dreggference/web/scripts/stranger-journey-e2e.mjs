@@ -16,6 +16,7 @@
 //     --localnet --bin target/release/solana-squared [--profile samasika] [--execution l1-proof] \
 //     [--gated-pool] [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
+import { directoryProof } from "../src/lib/directory_proof.ts";
 import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { execFileSync } from "node:child_process";
@@ -159,7 +160,8 @@ try {
   step(
     `live /network: name=${net.name}, settledBy=${net.settledBy}, credentials=${net.credentials}, agents=${net.agents}, notes=${net.notes}, flow=${Boolean(net.flow)}, markets=${net.markets}, contracts=${net.contracts}`,
   );
-  if (REQUIRE_CREDENTIALS) assert.equal(net.credentials, true, "--require-credentials set but /network reports credentials=false");
+  const credentials = net.credentials && directoryProof(initialState, (await fetchJson(nodeUrl + "/names")).key_hex, "credentials");
+  if (REQUIRE_CREDENTIALS) assert.ok(credentials, "the node must prove credential changes on L1");
   if (REQUIRE_AGENT) assert.equal(net.agents, true, "--require-agent set but /network reports agents=false");
   if (REQUIRE_FLOW) assert.ok(net.flow && net.notes && initialState.of, "--require-flow needs a shielded account with private orders");
 
@@ -254,7 +256,7 @@ try {
   step("checked family indexes, app pages and the recorded prices");
 
   // --- 4. Credentials & Zero-PII Doors (#/apps/credentials) ---
-  if (net.credentials) {
+  if (credentials) {
     await page.goto(`${siteUrl}/#/apps/credentials`);
     await page.getByRole("heading", { level: 1, name: "Credentials" }).waitFor();
     const credPanel = panel("Your credential");
@@ -298,7 +300,10 @@ try {
       step(`claimed credential-gated faucet (${claimRes.text})`);
     }
   } else {
-    step("credentials disabled on connected node — skipped live #/apps/credentials doors");
+    await page.goto(siteUrl + "/#/apps/credentials");
+    await page.getByText(/require a credential proof|has no test issuer/).first().waitFor();
+    assert.equal(await page.getByRole("button", { name: "Get a test credential", exact: true }).count(), 0);
+    step("checked that the page withholds credential enrollment without an L1 proof");
   }
 
   // --- 5. Fund private notes, then trade on the shielded account's own page ---

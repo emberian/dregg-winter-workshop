@@ -3,6 +3,7 @@ import { For, type JSX, Match, Show, Suspense, Switch, createEffect, createMemo,
 import { render } from "solid-js/web";
 import { address32 } from "../wallet-ext/src/wire";
 import { type Chain, PLACE, createChain } from "./chain";
+import { appEnabled } from "./lib/action_outcome";
 import { base58, count, decimal, lasts, short, sol, some, token } from "./format";
 import { THEMES, type ThemePref, proverPhase, setTheme, theme } from "./lens";
 import { type Session, createSession } from "./session";
@@ -250,14 +251,14 @@ function AppDeck(p: { chain: Chain }) {
   return <section class="deck-section">
     <header><h2>Apps and infrastructure</h2><a href="#/apps">All apps →</a></header>
     <div class="app-grid">
-      <Show when={chain.runs().contracts}>
+      <Show when={appEnabled(chain, "contracts")}>
         <Destination mark="bounty" title="PrAOD bounties" href={bounties().length === 1 ? objectHref(bounties()[0]!) : bounties().length ? "#/apps" : "#/apps/contract/new"}
         value={bounties().length ? sol(bounties().reduce((n, t) => n + BigInt(t.of.bounty), 0n)) + " left" : dir.read() ? "No open bounties" : "Loading…"}
         note={costs() ? "Supercompiler, " + costs() : "Reduce circuit rows or kernel weight"} />
       </Show>
-      <Show when={chain.runs().agents}>
+      <Show when={appEnabled(chain, "agents")}>
         <Destination mark="agent" title="Autonomous agents" href={agents()?.length ? "#/apps/agent" : "#/apps/agent/new"}
-        value={agents() ? some(agents()!.length, "agent") : availability(chain.runs().agents)}
+        value={agents() ? some(agents()!.length, "agent") : availability(appEnabled(chain, "agents"))}
         note={agents()?.length ? count(agents()!.reduce((n, a) => n + a.inbox.length, 0)) + " letters waiting" : "Create an agent"} />
       </Show>
       <Show when={chain.runs().names}>
@@ -332,12 +333,14 @@ function Actions(p: Context & { item: Thing; at: string; floor?: string | null |
       const current = () => directory(chain).at(item.address);
       const principal = () => { const now = current(); return now?.kind === "contract" ? now.of.principal : "0"; };
       return <>
-        <nav class="actions"><a href={"#/apps/" + item.kind + "/new"}>{item.kind === "agent" ? "Create an agent" : item.kind === "identity" ? "Create a replaceable verifier" : "Create a circuit bounty"}</a></nav>
-        <Show when={item.kind === "contract"}><ObjectActions chain={chain} kind="contract" target={{ address: item.address, available: principal() }} /></Show>
-        {item.kind === "agent" ? <Agents chain={chain} session={session} at={item.address} embedded /> : <Optimize chain={chain} floor={p.floor} session={session} at={item.address} embedded />}
+        <Show when={appEnabled(chain, item.kind === "agent" ? "agents" : "contracts")}>
+          <nav class="actions"><a href={"#/apps/" + item.kind + "/new"}>{item.kind === "agent" ? "Create an agent" : item.kind === "identity" ? "Create a replaceable verifier" : "Create a circuit bounty"}</a></nav>
+          <Show when={item.kind === "contract"}><ObjectActions chain={chain} kind="contract" target={{ address: item.address, available: principal() }} /></Show>
+          {item.kind === "agent" ? <Agents chain={chain} session={session} at={item.address} embedded /> : <Optimize chain={chain} floor={p.floor} session={session} at={item.address} embedded />}
+        </Show>
       </>;
     }
-    case "directory": return <nav class="actions"><Show when={chain.runs().names}><a href="#/apps/names">Look up or take a name</a></Show><Show when={chain.runs().studio}><a href="#/apps/studio">Browse or mint pieces</a></Show></nav>;
+    case "directory": return <nav class="actions"><Show when={chain.runs().names}><a href="#/apps/names">Look up names</a></Show><Show when={chain.runs().studio}><a href="#/apps/studio">Browse pieces</a></Show></nav>;
     case "store": return <a href={"#/markets/hall/" + base58(item.hall)}>View orders in the bundle hall</a>;
     case "child": return <><LedgerState chain={chain} child={item.of} /><Layers chain={chain} /></>;
     default: return <TradeCash chain={chain} session={session} kind={item.kind} address={item.address} at={p.at} />;
@@ -462,7 +465,10 @@ function App() {
           <h1>Pool offline</h1><p role="status">Connect to a node to see current reserves and prices. <a href="#/network/node">Check connection</a></p>
         </Match>
         <Match when={place() === "apps" && (at() === "new" || ["agent", "identity", "contract", "treasury", "across"].includes(kind()) && address() === "new")}>
-          <NewApp chain={chain} kind={kind()} />
+          <Show when={appEnabled(chain, "agents") && (at() === "new" || kind() === "agent") || appEnabled(chain, "contracts") && kind() !== "agent"}
+            fallback={<><h1>App accounts are unavailable on this network</h1><a href="#/apps">View apps</a></>}>
+            <NewApp chain={chain} kind={kind()} />
+          </Show>
         </Match>
         <Match when={!chain.state()}><Offline chain={chain} /></Match>
         <Match when={place() === ""}><Overview chain={chain} session={session} /></Match>
@@ -491,7 +497,7 @@ function App() {
         </Match>
         <Match when={place() === "apps" && ["evm", "kernel"].includes(kind()) && (address() === "new" ||
           !address() && dir.read() && !dir.all().some(t => t.kind === kind()))}>
-          <Show when={chain.runs().contracts} fallback={<h1>Contracts are unavailable on this network</h1>}>
+          <Show when={appEnabled(chain, "contracts")} fallback={<h1>Contracts are unavailable on this network</h1>}>
             <KernelEvm chain={chain} kind={kind()} />
           </Show>
         </Match>
@@ -530,11 +536,11 @@ function App() {
             </ul>
           </Show>
           <Show when={place() === "apps"}><nav class="actions">
-            <Show when={chain.runs().agents || chain.runs().contracts}><a href="#/apps/new">Create an app account</a></Show>
-            <a href="#/apps/treasury/open">Open treasury</a>
-            <Show when={chain.runs().programCalls}><a href="#/apps/programs">Deploy or call a program</a></Show>
+            <Show when={appEnabled(chain, "agents") || appEnabled(chain, "contracts")}><a href="#/apps/new">Create an app account</a></Show>
+            <Show when={appEnabled(chain, "programCalls")}><a href="#/apps/programs">Deploy or call a program</a></Show>
             <a href="#/apps/ledgers">Child ledgers</a>
-            <Show when={chain.runs().contracts}>
+            <Show when={appEnabled(chain, "contracts")}>
+              <a href="#/apps/treasury/open">Open treasury</a>
               <a href="#/apps/across/new">Transfer across instances</a>
               <a href="#/apps/kernel/new">Create kernel bounty</a>
             </Show>

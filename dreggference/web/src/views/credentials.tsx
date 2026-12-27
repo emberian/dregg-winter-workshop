@@ -4,7 +4,7 @@ import { For, Match, Show, Switch, createMemo, createResource, createSignal, onC
 import type { Review } from "../../wallet-ext/src/core";
 import { type Act, type Credential, type NodeDesk, type NodePolicy, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
 import { partsOf } from "../admission";
-import { type Door, directory, doors as doorIds, recordLink } from "../objects";
+import { type Door, directory, directoryWrite, doors as doorIds, recordLink } from "../objects";
 import { RecordLink } from "./explorer/parts";
 import { FlowSettlement } from "./flow_settlement";
 import { flowQuote } from "../flow-order";
@@ -36,6 +36,7 @@ type Whole = Awaited<ReturnType<Session["credentials"]["whole"]>>;
 
 export function Credentials(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p;
+  const writable = () => directoryWrite(chain, "credentials");
 
   const { issuerResult: current, issuer: now, refreshIssuer: refetch, issuerLoading } = directory(chain);
   const [device, setDevice] = createSignal(false);
@@ -103,6 +104,7 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
         <Show when={p.at && !(era() === d().era || doors().some(id => id === p.at))} fallback={
           <div class="columns found">
           <div class="stack">
+            <Show when={!writable()}><p class="empty" role="status">Enrollment, votes and claims require a credential proof on this network.</p></Show>
             <Panel title="Your credential">
               <div class="form">
                 <Choice name="Venue" of={doors().map(d => [d, DOORS[d]] as const)} value={door()} set={setDoor} />
@@ -118,7 +120,7 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
                   </div>
                 </Show>
                 <Switch fallback={<p class="empty" role="status">Checking your wallet…</p>}>
-                  <Match when={!session.me()}><p class="empty">Open your wallet to get a test credential and preview what a venue will see.</p>
+                  <Match when={!session.me()}><p class="empty">{writable() ? "Open your wallet to get a test credential and preview what a venue will see." : "Open your wallet to review a stored credential."}</p>
                     <a href="#/you">Go to wallet</a></Match>
                   <Match when={session.elsewhere()}><p class="empty">Your wallet is on another network. <a href="#/network/node">Check the node</a></p></Match>
                   <Match when={bad(standing())}>{e => <div class="actions"><p class="outcome" data-is="failed" role="alert">{e()}</p>
@@ -127,7 +129,7 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
                     <Show when={h().summary} fallback={<p class="empty">No credential for this issuer and venue.</p>}>
                       <Held whole={h().whole} standing={h().summary!.standing} />
                     </Show>
-                    <Enroll session={session} then={changed} any={!!h().summary} />
+                    <Show when={writable()}><Enroll session={session} then={changed} any={!!h().summary} /></Show>
                   </>}</Match>
                 </Switch>
               </div>
@@ -146,11 +148,11 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
                 <p class="fine">Use fictional details. The issuer knows them. Venues see only the attributes they request. A rare combination can identify you. <a href="#/docs/credentials">How credentials work</a></p>
               </Panel>
             }>
-              <Show when={door() === "poll" && d().venues.poll.schema === mine()?.summary?.schema}><Poll desk={d()} session={session} then={refetch} /></Show>
-              <Show when={door() === "faucet" && d().venues.faucet.schema === mine()?.summary?.schema}><Show when={d().faucet.lamports !== null} fallback={<p class="empty">The faucet on this network does not pay claims.</p>}>
+              <Show when={writable() && door() === "poll" && d().venues.poll.schema === mine()?.summary?.schema}><Poll desk={d()} session={session} then={refetch} /></Show>
+              <Show when={writable() && door() === "faucet" && d().venues.faucet.schema === mine()?.summary?.schema}><Show when={d().faucet.lamports !== null} fallback={<p class="empty">The faucet on this network does not pay claims.</p>}>
                 <Faucet desk={d()} session={session} then={refetch} which={mine()?.whole?.slot} />
               </Show></Show>
-              <Show when={door() === "pool" && d().venues.pool?.schema === mine()?.summary?.schema && d().venues.pool}>{pool => <Pool session={session} chain={chain} asks={pool()} />}</Show>
+              <Show when={writable() && door() === "pool" && d().venues.pool?.schema === mine()?.summary?.schema && d().venues.pool}>{pool => <Pool session={session} chain={chain} asks={pool()} />}</Show>
               <Show when={session.credentials.handed()}>{a => <Left admission={a()} />}</Show>
             </Show>
           </div>
@@ -176,7 +178,7 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
         </div>
       </div>
     </details>
-    <Show when={chain.runs().credentials}>
+    <Show when={chain.runs().credentials && writable()}>
       <details class="chapter">
         <summary>Use credentials without the app</summary>
         <div class="text">

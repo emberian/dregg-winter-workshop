@@ -181,6 +181,45 @@ try {
     check("claims of the next wallet", own().includes("2 of No"));
     dispose();
 
+    // Hold the outcome read open across unrelated batches. Replacing the
+    // market object on each poll must not keep superseding this answer.
+    let remaining = 30, reads = 0, finishScan, heldScan = false, paid;
+    const holdings = () => [0, 1].map(leg => ({ leg, amount: String(remaining) }));
+    ledger = { ...ledger,
+      claimsIn: async () => {
+        reads++;
+        if (heldScan) await new Promise(resolve => { finishScan ??= resolve; });
+        return paid ? holdings().slice(1) : holdings();
+      },
+      claimBack: async (_, n) => { remaining -= Number(n); return "Given back."; },
+      claimPaid: async (...args) => { paid = args; return "Paid."; },
+    };
+    chain.node = () => ({
+      markets: async () => ({ ...markets, claims: [{ ...claims, sets: String(remaining), notes: 2 * (31 - remaining),
+        outcome: heldScan ? { number: "0", pays: ["1000", "0"] } : null }] }),
+      marketQuote: async ({ at }) => ({ pays: at.map(() => ["1000", "0"]) }),
+    });
+    dispose = render(() => Markets({ chain, session: { ...session, me: () => ({ address: "a1", publicKey: "a1" }) },
+      kind: "claims", address: "cd", at: "", tools: () => null }), root);
+    await tick();
+    const claimButton = prefix => [...root.querySelectorAll('[aria-label="Your claims"] button')].find(b => b.innerText.startsWith(prefix));
+    for (let i = 0; i < 25; i++) {
+      const back = claimButton("Give back");
+      if (!back || back.disabled) throw Error("Cannot give back set " + (i + 1));
+      back.click(); await tick(); advance(batches() + 1); await tick();
+    }
+    check("25 give-backs leave five sets", remaining === 5 && own().includes("5 of No"));
+    heldScan = true; advance(batches() + 1); await tick();
+    const started = reads;
+    check("redeem waits for the final scan", claimButton("Redeem").disabled && !!finishScan);
+    for (let i = 0; i < 8; i++) { advance(batches() + 1); await tick(); }
+    finishScan(); await tick();
+    check("unrelated batches do not starve Redeem", reads === started && !claimButton("Redeem").disabled);
+    heldScan = false;
+    claimButton("Redeem").click(); await tick();
+    check("redeem the remaining five of the winning leg once", paid?.join("/") === "cd/0/5/0" && !claimButton("Redeem") && own().includes("5 of Yes"));
+    dispose();
+
     // Start with no indexed home so the test needs no external service.
     const { NetworkList } = await import("/src/views/ledger.tsx");
     const [status, setStatus] = createSignal();
@@ -333,7 +372,7 @@ try {
     };
     const [snapshot, connect] = createSignal();
     window.testChain = { ...chain, node: () => node, network: () => net2, link: () => ({ is: "up" }), state: snapshot,
-      runs: () => ({ credentials: true, markets: true, agents: true }), restarted: () => false, light: () => undefined, networks: () => [],
+      runs: () => ({ proved: true, credentials: true, markets: true, agents: true }), restarted: () => false, light: () => undefined, networks: () => [],
       status: () => ({ proving: [work], ticket_slabs: stock, vault: { seq: 4 }, settled_by: "proof" }) };
     window.testSession = { ...session, view: () => undefined, me: () => undefined, moved() {}, resume() {}, waits: () => false, passkeys: () => "no", opening: () => false,
       credentials: { handed: () => undefined }, crossing: async () => ({}) };
@@ -361,6 +400,16 @@ try {
     location.hash = "#/network/provers/peer/7";
     await wait(() => el('a[href="#/network/provers/job/fold-2-5"]'), "prover jobs");
     check("proof frontier links last settled batch", el('a[href="#/network/batch/3"]'));
+    const { directoryProof } = await import("/src/lib/directory_proof.ts");
+    const { appEnabled } = await import("/src/lib/action_outcome.ts");
+    const address = "cd".repeat(32), dirPolicy = { venue: "directoryV2", address, proofMode: "l1_proof" };
+    check("the directory proof matches the requested service and address", directoryProof({ venueProofs: [dirPolicy] }, address, "directoryV2") &&
+      !["directory", "studio", "credentials"].some(service => directoryProof({ venueProofs: [dirPolicy] }, address, service)) &&
+      !directoryProof({ venueProofs: [dirPolicy] }, "ab".repeat(32), "directoryV2") &&
+      !directoryProof({ venueProofs: [dirPolicy, dirPolicy] }, address, "directoryV2") &&
+      !directoryProof({ venueProofs: [{ ...dirPolicy, proofMode: "committee_checked" }] }, address, "directoryV2"));
+    check("proof network with agents does not offer contracts", appEnabled(window.testChain, "agents") &&
+      !appEnabled(window.testChain, "contracts") && !appEnabled({ ...window.testChain, status: () => ({ settled_by: "committee" }) }, "agents"));
     location.hash = "#/apps/agent";
     await wait(() => root.innerText.includes("Spending limits"), "agent");
     check("agent inbox, budget, brain and account evidence", location.hash === "#/apps/agent/" + base58(agent.address) &&
