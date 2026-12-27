@@ -74,13 +74,10 @@ fn proof_key(digest: [u8; 32]) -> Result<(&'static [u8], [u8; 32]), String> {
     if let Some(key) = l1_circuit_keys().into_iter().find(|k| k.1 == digest) {
         return Ok(key);
     }
-    #[cfg(all(test, feature = "litesvm-backend"))]
-    {
-        use panzk_zkvm::solana_squared::frozen_escape::{leg_key, note_key};
-        for (payload, id) in [note_key(), leg_key()] {
-            if *id == digest {
-                return Ok((payload.as_slice(), digest));
-            }
+    use panzk_zkvm::solana_squared::frozen_escape::{leg_key, note_key};
+    for (payload, id) in [note_key(), leg_key()] {
+        if *id == digest {
+            return Ok((payload.as_slice(), digest));
         }
     }
     Err("a proof of a circuit that this node does not know".into())
