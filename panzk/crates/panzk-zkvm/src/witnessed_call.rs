@@ -533,11 +533,15 @@ pub fn call_settled_root(
     blocks: &[[u64; 4]],
     shape: &RespShape,
 ) -> Result<[u64; 4], SemVmError> {
-    let h = |a: [u64; 4], b: [u64; 4]| SPONGE.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]);
     let r = settled_root(response.0, &chain_digest(response.1)?);
     let q = settled_root(request.0, &chain_digest(request.1)?);
     let l = crate::witnessed_text::layout_digest(SPONGE, [0; 4], blocks);
-    Ok(h(h(h(r, q), l), shape.root()))
+    Ok(call_root(q, r, l, shape))
+}
+
+/// Same call root when the peer authenticates the two settled direction roots directly.
+pub(crate) fn call_root(q: [u64; 4], r: [u64; 4], layout: [u64; 4], shape: &RespShape) -> [u64; 4] {
+    hash_pair(hash_pair(hash_pair(r, q), layout), shape.root())
 }
 
 /// What a verifier checks of a call's statement beside the proof: the entry `call_root` on the

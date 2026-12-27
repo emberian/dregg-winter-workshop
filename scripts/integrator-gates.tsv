@@ -1236,3 +1236,4 @@ rolling-slot-keys	solana-squared-node	lib	-	core::committee::slot_windows_test::
 rolling-slot-keys	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	a_sealed_basket_crosses_a_certified_partial_slot_window	light	-	--exact
 jorts-tick	dsig-agg	lib	-	jorts_tick::tests::	light	-	--nocapture
 step-payword-tick	dsig-agg	lib	-	step_payword_tick	light	-	--nocapture
+certcall-records	panzk-zkvm	test:witnessed_call_records	-	agent_fulfil_needs_the_origin_and_the_witnessed_answer	light	-	--nocapture

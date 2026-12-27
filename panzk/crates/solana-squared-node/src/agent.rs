@@ -472,7 +472,7 @@ pub enum AgentCmd {
         #[arg(long)]
         key: Option<PathBuf>,
     },
-    /// What an agent offers for a call, and the context that the notarized session of it has to be made with for the account under `--key` to be paid.
+    /// What an agent offers for a call, and the context that the origin-authenticated session has to be made with for the account under `--key` to be paid.
     Offers {
         #[command(flatten)]
         at: At,
@@ -484,7 +484,7 @@ pub enum AgentCmd {
         #[arg(long)]
         call: PathBuf,
     },
-    /// Be paid for the answer to a call that an agent offers money for. The call and its notarized receipt are in files.
+    /// Be paid for the answer to a call that an agent offers money for. The call and its WitnessedCall proof and origin signature are in files.
     Fulfil {
         #[command(flatten)]
         at: At,

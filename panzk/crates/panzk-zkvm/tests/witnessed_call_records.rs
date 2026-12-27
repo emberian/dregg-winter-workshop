@@ -441,3 +441,61 @@ fn a_content_length_body_call_is_checked_under_the_json_shape() {
         proof.to_bytes().len()
     );
 }
+
+#[test]
+fn agent_fulfil_needs_the_origin_and_the_witnessed_answer() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use panzk_zkvm::solana_squared::agent::{Agent, Ask, Due, Host, Move, Receipt, Terms, Way, call};
+    let (me, keeper, ask) = ([3; 50], [7; 50], Ask { episode: 4, place: 1 });
+    let service = SigningKey::from_bytes(&[41; 32]);
+    let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
+    let path = vec![PathSeg::Key(b"size".to_vec())];
+    let call = call::Call::new(service.verifying_key().to_bytes(), &blocks, path).unwrap();
+    assert_eq!(call::Call::from_bytes(&call.to_bytes()).unwrap(), call);
+    let made = call::context(&me, &ask, &call.digest(), &keeper);
+    let (q, q_records) = request_side();
+    let (r, r_records, _) = json_session();
+    let request = || CallSide { secret: &q, records: &q_records };
+    let response = || CallSide { secret: &r, records: &r_records };
+    let msg = call::origin_message(&made, &request(), &response()).unwrap();
+    let sig = service.sign(&msg).to_bytes();
+    let salts = run_salts(REQUEST_EXAMPLE_SALTS).unwrap();
+    let prove = |s| call.prove(made, s, request(), response(), &blocks, &salts, [73; 32]);
+    assert!(prove(SigningKey::from_bytes(&[42; 32]).sign(&msg).to_bytes()).is_err());
+    let proof = prove(sig).unwrap();
+    println!("origin and WitnessedCall receipt {} bytes", proof.len());
+    let shown = call.with(&ask, &keeper, &proof);
+    assert!(!shown.windows(q.len()).any(|s| s == q));
+    assert!(!shown.windows(REQUEST_EXAMPLE_BYTES.len()).any(|s| s == REQUEST_EXAMPLE_BYTES));
+    let t = Terms {
+        least: 5000, reserve: 0, epoch_cap: 500_000, epoch_slots: 100, bounty: 10_000, room: 8, words: 8, lapse: 50, delay: 20,
+        asset_caps: vec![], soon_vks: vec![], asks: None,
+    };
+    let due = Due { to: call.digest(), lamports: 50_000, way: Way::Call(ask), last: 90 };
+    let before = Agent { episode: 5, dues: vec![due], ..Agent::default() };
+    let fulfil = Move::Fulfil { keeper, receipt: Receipt(shown.clone()) };
+    let host = Host::default();
+    let leg = panzk_zkvm::solana_squared::agent::AgentLeg {
+        terms: t.clone(), before: before.clone(), action: fulfil.clone(), number: 7, receiver: None,
+    };
+    let wire = leg.to_bytes();
+    assert!(wire.len() <= 1 << 20);
+    let recovered = panzk_zkvm::solana_squared::agent::AgentLeg::from_bytes(&wire).unwrap();
+    assert_eq!(leg, recovered);
+    let (after, gain) = before.step(&t, &me, 7, &host, &recovered.action).unwrap();
+    assert_eq!((gain, after.dues.len()), (-45_000, 0));
+    assert_eq!(after.inbox[0].words, call::answer_words(b"1024"));
+    assert!(after.step(&t, &me, 7, &host, &fulfil).is_err());
+    let stale = Move::Fulfil { keeper, receipt: Receipt(call.with(&ask, &keeper, &proof[..40])) };
+    assert!(after.step(&t, &me, 7, &host, &stale).unwrap_err().contains("no payment waits"));
+    assert!(call::answered(&[5; 50], &shown).is_err());
+    assert!(call::answered(&me, &call.with(&Ask { place: 0, ..ask }, &keeper, &proof)).is_err());
+    assert!(call::answered(&me, &call.with(&ask, &[9; 50], &proof)).is_err());
+    for pos in [8, 40, 72, 104, 176, proof.len() - 5] {
+        let mut changed = proof.clone();
+        changed[pos] ^= 1;
+        assert!(call.read(&changed).is_err(), "accepted mutation at {pos}");
+    }
+    assert!(call.read(&proof[..176]).is_err());
+    assert!(call.read(RECEIPT).is_err());
+}

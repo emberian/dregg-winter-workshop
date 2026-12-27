@@ -687,47 +687,12 @@ fn a_context_is_leans() {
     assert_eq!(u64::from_le_bytes(c[..8].try_into().unwrap()), 16222958179319428218);
 }
 
-/// A receipt answers the offer that its session was made for: of that agent, under that number, for that keeper.
+/// A seat receipt on its own has no WitnessedCall proof.
 #[test]
-fn a_notarized_call_answers_the_offer_it_was_made_for() {
-    use crate::zktls_oracle::tests::pqtlsn::price_call;
-    let (t, me, host) = (terms(), key(ME), Host::default());
-    let ask = |episode, place| Ask { episode, place };
-    let made = |a: Ask, k: &Key| price_call(|request| call::context(&me, &a, request, k));
-    let (call, receipt) = made(ask(4, 0), &KEEPER);
-    assert_eq!(call::Call::from_bytes(&call.to_bytes()).as_ref(), Some(&call));
-    let shown = call.with(&ask(4, 0), &KEEPER, &receipt);
-    let a = call::answered(&me, &shown).unwrap();
-    assert_eq!((a.request, a.ask, a.keeper, &a.words), (call.digest(), ask(4, 0), KEEPER, &call::answer_words(&call.read(&receipt).unwrap().0)));
-    assert_eq!(a.words[0], 6, "187.42");
-    // The same session under another number, for another keeper, or shown to another agent.
-    let other = [(me, ask(4, 1), KEEPER), (me, ask(5, 0), KEEPER), (me, ask(4, 0), key(BOB)), (key(BOB), ask(4, 0), KEEPER)];
-    for (me, a, k) in other {
-        assert!(call::answered(&me, &call.with(&a, &k, &receipt)).unwrap_err().contains("another offer"));
-    }
-    // A session that was made for nobody, and one whose context was changed after the seats signed.
-    let (plain, untouched) = price_call(|_| [0; 32]);
-    assert!(call::answered(&me, &plain.with(&ask(4, 0), &KEEPER, &untouched)).unwrap_err().contains("another offer"));
-    let at = receipt.windows(32).position(|w| w == call::context(&me, &ask(4, 0), &call.digest(), &KEEPER)).unwrap();
-    let mut bent = receipt.clone();
-    bent[at..at + 32].copy_from_slice(&call::context(&me, &ask(4, 1), &call.digest(), &KEEPER));
-    assert!(call::answered(&me, &call.with(&ask(4, 1), &KEEPER, &bent)).unwrap_err().contains("not a receipt"));
-
-    // An agent that asked twice for the same call is told twice, in either order, and pays each session once.
-    let due = |place| Due { to: call.digest(), lamports: 50_000, way: Way::Call(ask(4, place)), last: 90 };
-    let s = Agent { episode: 5, dues: vec![due(0), due(1)], ..Agent::default() };
-    let (same, second) = made(ask(4, 1), &KEEPER);
-    assert_eq!(same, call);
-    let fulfil = |shown: &[u8]| Move::Fulfil { keeper: KEEPER, receipt: Receipt(shown.to_vec()) };
-    let shown_too = call.with(&ask(4, 1), &KEEPER, &second);
-    let (s, gain) = s.step(&t, &me, 7, &host, &fulfil(&shown_too)).unwrap();
-    assert_eq!((gain, &s.dues[..]), (-45_000, &[due(0)][..]));
-    assert!(s.step(&t, &me, 7, &host, &fulfil(&shown_too)).unwrap_err().contains("no payment waits"));
-    let (s, gain) = s.step(&t, &me, 7, &host, &fulfil(&shown)).unwrap();
-    assert_eq!((gain, s.dues.len()), (-45_000, 0));
-    let mut words = a.words;
-    words.truncate(8);
-    assert_eq!(s.inbox, vec![Letter { sender: call.digest(), words, fee: 5000 }; 2]);
+fn an_old_notary_receipt_cannot_fulfil_an_offer() {
+    let raw = include_bytes!("../../../panzk-zktls/tests/fixtures/pqtlsn/witnessed-call.pqtlsn");
+    assert!(call::Call::from_bytes(raw).is_none());
+    assert!(call::answered(&key(ME), raw).is_err());
 }
 
 /// Lean `Quote.region`: it pays the sender of `[5, a, b, p]` `a * p + b * p`.
