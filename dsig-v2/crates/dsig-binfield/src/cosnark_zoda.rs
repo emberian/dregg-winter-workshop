@@ -1,15 +1,29 @@
 //! Carry-Free Malicious Post-Quantum `(t, N)` Collaborative Proving (`coZodaBinPcs`) over
 //! Additive Binary Witness Shares (`GF(2^64) subset GF(2^320)`).
 //!
-//! # Current Execution Status (Honest Boundary)
+//! # Execution Modes & Security Boundary
 //!
-//! The `t <= N - 1` zero-knowledge and active-security properties below are **properties of the
-//! protocol**, not yet of this single-process implementation: as currently wired, all `N` seats
-//! run inside one process, `PairwiseMacNetwork::beaver_triple` and `beaver_triple_gf64` sum all
-//! seats' shares in memory to form `c = a * b`, pairwise IT-MAC tags/keys are created in one
-//! address space, and there is no network transport yet. Multi-process execution over an
-//! authenticated host mesh with dealerless correlated randomness is tracked separately; until
-//! that lands, do not treat an in-process call to this module as providing multi-host secrecy.
+//! * **Multi-process dealerless RSS prover ([`rss_driver`]):** Each host runs in its own OS
+//!   process starting with ONLY its own additive binary witness share and its own `(d, N)` RSS
+//!   seeds agreed over an authenticated host mesh (`dark-3pc-core::net::tcp`). All `BinExt` Beaver
+//!   triples, `D = 0` MAC checks, commit-before-reveal `T = 0` product checks, and unanimous RSS
+//!   openings come from [`crate::rss_pcg`] with zero trusted dealer (`1`-colluder privacy on `3`
+//!   hosts under `(1, 3)` RSS; `2`-colluder privacy on `5` hosts under `(2, 5)` RSS).
+//!   - Phase 0 rejects an invalid witness with overwhelming probability (false-accept error
+//!     `<= (L + 1) / 2^320` for `L` linear constraints, including `lambda = 0` and batching roots)
+//!     before committing to any ZODA matrix or releasing any sumcheck round.
+//!   - Active tampering on malformed frames names the sender via [`CoSnarkError::IdentifiableAbort`];
+//!     holder disagreements on unanimous RSS openings or `D`/`T` checks abort conservatively with
+//!     [`CoSnarkError::VerificationFailed`] rather than risking majority-vote false accusation.
+//!   - Enable `hiding_shape = Some(...)` for zero-knowledge hiding of opened ZODA rows, columns,
+//!     and partial projections against up to `d` colluders; plain mode (`hiding_shape = None`)
+//!     reveals queried per-seat ZODA fibers in the assembled proof.
+//!   - The emitted proof is verified by [`verify_co_zoda`] unchanged.
+//! * **In-process reference / fault-injection harnesses (`prove_co_prefix_binpcs`, `prove_co_zoda`):**
+//!   The `t <= N - 1` dishonest-majority IT-MAC guarantee below is a property of the protocol; those legacy
+//!   single-process entry points run all `N` seats in one address space and sum shares in memory
+//!   inside `PairwiseMacNetwork::beaver_triple` / `beaver_triple_gf64`. For multi-host execution
+//!   without a dealer, use [`rss_driver`] over an authenticated mesh.
 //!
 //! # Architecture & Security Properties
 //!
@@ -23,13 +37,17 @@
 //!    `Qrom128` (`<= 2^-128` multi-round quantum random-oracle soundness at `t = 2^64` queries,
 //!    pure `TurboSHAKE256` + Lin–Chung–Han additive Reed–Solomon codes, zero elliptic curves,
 //!    zero lattice trapdoors, zero integer carries).
-//! 2. **Dishonest-Majority `t`-Zero-Knowledge (`t <= N - 1`):** Any coalition of up to `N - 1`
-//!    malicious seats learns nothing about an honest seat's witness share `w_H` beyond the single
-//!    predicate `R(x, w) == 1`. Every seat independently blinds its own Stage-0 commitment using
-//!    fresh OS CSPRNG (`/dev/urandom`) uniform pad blocks (`2^pad_bits > queries`) and wholly
-//!    uniform rows (`>= 16`), plus straightline prefix-causal pad coupling and Diamond virtual
-//!    mask combination ([`crate::pcs::prefix::PrefixZkBlind`]), characteristic-2 product masks
-//!    ([`crate::zk_sumcheck::Char2Mask`]) and blinded quadratic evaluation rows.
+//! 2. **Zero-Knowledge / Privacy Boundary (Mode-Specific):**
+//!    * **Multi-process dealerless RSS (`rss_driver`):** Provides honest-majority `d`-colluder
+//!      privacy (`d = 1` on `3` hosts under `(1, 3)` RSS; `d = 2` on `5` hosts under `(2, 5)` RSS).
+//!      Hiding of opened ZODA rows, columns, and partial projections requires `hiding_shape = Some(...)`
+//!      (fresh OS CSPRNG uniform hiding rows/cols and 5-limb virtual mask matrices); plain mode
+//!      (`hiding_shape = None`) discloses queried per-seat fibers in the assembled proof.
+//!    * **Legacy in-process protocol (`prove_co_prefix_binpcs`, `prove_co_zoda`):** Models
+//!      dishonest-majority `t <= N - 1` zero-knowledge (when hiding is enabled) using independent
+//!      per-seat OS CSPRNG pad blocks (`2^pad_bits > queries`), uniform rows (`>= 16`), straightline
+//!      prefix-causal pad coupling (`PrefixZkBlind`), and `Char2Mask` product masks — executed
+//!      inside one process for reference/fault-injection testing only.
 //! 3. **Malicious coSNARK Invariants (`ePrint 2025/1026`):**
 //!    * **OS CSPRNG Entropy Default:** All production entry points draw fresh per-seat blinding
 //!      pads, masks, and `BinExt` (`320`-bit) pairwise IT-MAC keys from `/dev/urandom` via
@@ -48,6 +66,8 @@
 //!      is authenticated by pairwise `320`-bit `BinExt` IT-MACs (`<= 2^-320` forgery) and checked
 //!      before absorbing into Fiat–Shamir or drawing the next challenge, pinpointing any deviating
 //!      seat `culprit` before subsequent rounds execute.
+
+pub mod rss_driver;
 
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;

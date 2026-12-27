@@ -17,6 +17,7 @@
 pub mod accounting;
 pub mod clmul;
 pub mod cosnark_zoda;
+pub mod rss_pcg;
 pub mod ext;
 pub mod geometric;
 pub mod gf256_rank;
