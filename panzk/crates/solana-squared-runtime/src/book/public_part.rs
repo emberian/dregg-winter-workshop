@@ -2,6 +2,8 @@
 
 use super::*;
 
+type DecodeResult<T> = Result<T, String>;
+
 /// What a batch does in public. Its bytes are under the blind batch's `public` digest, which the committee locks.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PublicPart {
@@ -47,11 +49,12 @@ pub struct PublicPart {
     pub tickets_without: Option<(u32, u32, u32)>,
     /// The members that this seat did not answer, each with its signature of that ([`tickets::silent_word`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub silent_words: Vec<(u32, String)>,
+    #[serde(deserialize_with = "crate::wire::legacy_indexed_words")]
+    pub silent_words: Vec<(u32, HexBytes)>,
     /// The tables of stakes that its actions write in the instance's book, each with its epoch (`Weights` in hex). Who votes for the batch compares them with L1 first: once
     /// it is locked everybody takes them from here, or two nodes that see L1 at two moments would make two batches of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[serde(deserialize_with = "crate::wire::legacy_tables")]
+    #[serde(deserialize_with = "crate::wire::legacy_indexed_words")]
     pub tables: Vec<(u64, HexBytes)>,
     /// The items that are orders of the flow curve and are summed, ascending: two or more, or none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -121,7 +124,7 @@ pub(crate) struct PublicView<'a, Items> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tickets_without: Option<(u32, u32, u32)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    silent_words: &'a Vec<(u32, String)>,
+    silent_words: &'a Vec<(u32, HexBytes)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tables: &'a Vec<(u64, HexBytes)>,
     #[serde(skip_serializing_if = "<[u32]>::is_empty")]
@@ -146,24 +149,24 @@ pub(crate) struct PublicView<'a, Items> {
 
 impl<Items: Serialize> PublicView<'_, Items> {
     fn capacity_hint(&self) -> usize {
-        let hex_slice = |s: &[HexBytes]| s.iter().fold(0usize, |acc, b| acc.saturating_add(b.len().saturating_mul(2).saturating_add(3)));
+        let hex_slice = |s: &[HexBytes]| s.iter().fold(0usize, |acc, b| acc.saturating_add(b.hex_len().saturating_add(3)));
         let mut cap = 256usize;
         cap = cap.saturating_add(hex_slice(self.deposits));
         cap = cap.saturating_add(hex_slice(self.keys));
         cap = cap.saturating_add(hex_slice(self.seats));
         cap = cap.saturating_add(hex_slice(self.slabs));
         cap = cap.saturating_add(hex_slice(self.step_keys));
-        cap = cap.saturating_add(self.tables.iter().fold(0usize, |acc, (_, b)| acc.saturating_add(b.len().saturating_mul(2).saturating_add(24))));
+        cap = cap.saturating_add(self.tables.iter().fold(0usize, |acc, (_, b)| acc.saturating_add(b.hex_len().saturating_add(24))));
         cap = cap.saturating_add(hex_slice(self.flow_shares_hex));
         if let Some(c) = self.flow_clearing_hex {
-            cap = cap.saturating_add(c.len().saturating_mul(2).saturating_add(32));
+            cap = cap.saturating_add(c.hex_len().saturating_add(32));
         }
         if let Some(p) = self.flow_paid_hex {
-            cap = cap.saturating_add(p.len().saturating_mul(2).saturating_add(32));
+            cap = cap.saturating_add(p.hex_len().saturating_add(32));
         }
         cap = cap.saturating_add(hex_slice(self.opened_ggm_hex));
         cap = cap.saturating_add(hex_slice(self.flow_board));
-        cap = cap.saturating_add(self.silent_words.iter().fold(0usize, |acc, (_, s)| acc.saturating_add(s.len().saturating_add(16))));
+        cap = cap.saturating_add(self.silent_words.iter().fold(0usize, |acc, (_, s)| acc.saturating_add(s.hex_len().saturating_add(16))));
         if self.epoch_key_descriptor.is_some() {
             cap = cap.saturating_add(512);
         }
@@ -195,7 +198,7 @@ impl PublicPart {
         self.with_items(&self.items).to_bytes()
     }
 
-    pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
+    pub fn from_bytes(b: &[u8]) -> DecodeResult<Self> {
         #[cfg(test)]
         PUBLIC_READS.set(PUBLIC_READS.get() + 1);
         serde_json::from_slice(b).map_err(|e| format!("a public part: {e}"))
@@ -206,7 +209,7 @@ impl PublicPart {
     }
 
     /// The digest that a batch names of the public part `bytes`: of its inputs, which the committee locks. What the lock opens of them comes after, and is beside them ([`crate::inputs`]).
-    pub fn locked(bytes: &[u8]) -> Result<Digest, String> {
+    pub fn locked(bytes: &[u8]) -> DecodeResult<Digest> {
         let p = Self::from_bytes(bytes)?;
         Ok(p.locked_digest(bytes))
     }
@@ -288,15 +291,15 @@ impl PublicPart {
     }
 
     /// Only off-chain items can spend the roster's single-use tickets.
-    pub fn envelopes(&self) -> Result<Vec<SingleUseTicketEnvelope>, String> {
+    pub fn envelopes(&self) -> DecodeResult<Vec<SingleUseTicketEnvelope>> {
         Ok(self.items.iter().filter_map(|i| envelope_of(&i.action)).collect())
     }
 
-    pub fn entries(&self) -> Result<Vec<Entry>, String> {
+    pub fn entries(&self) -> DecodeResult<Vec<Entry>> {
         self.deposits.iter().map(|d| Entry::from_bytes(d.trimmed()?).ok_or("an entry cut short".into())).collect()
     }
 
-    pub fn tables(&self) -> Result<BTreeMap<u64, Weights>, String> {
+    pub fn tables(&self) -> DecodeResult<BTreeMap<u64, Weights>> {
         self.tables.iter().map(|(e, t)| Ok((*e, Weights::from_bytes(t.trimmed()?).ok_or("not a table of stakes")?))).collect()
     }
 

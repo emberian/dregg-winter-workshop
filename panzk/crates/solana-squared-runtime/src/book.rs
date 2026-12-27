@@ -1553,9 +1553,12 @@ impl Seats {
 
     /// Whether the batch `seq` drops the seat of `word`: it can, and members with more than two thirds of the stake, or as many as open an envelope where they have a vote each, signed that the seat did
     /// not answer them. A seat that answers is dropped by no maker, whoever helps it (Lean `SilentSeat.a_seat_that_answers_has_no_good_claim`), and no vote hangs on what a member knows of the seat by then.
-    pub fn drops(&self, env: &Env, seq: u64, word: (u32, u32, u32), by: &[(u32, String)]) -> bool {
+    pub fn drops(&self, env: &Env, seq: u64, word: (u32, u32, u32), by: &[(u32, HexBytes)]) -> bool {
         by.len() <= MAX_MEMBERS && self.can_drop(env, seq, word) && {
-            let good: BTreeSet<u32> = by.iter().filter(|(i, s)| hex::decode(s).ok().and_then(|s| s.try_into().ok()).is_some_and(|s| self.is_silent_word(env, word, *i, &s))).map(|x| x.0).collect();
+            let good: BTreeSet<u32> = by.iter().filter_map(|(i, s)| {
+                let signature = s.strict()?.try_into().ok()?;
+                self.is_silent_word(env, word, *i, signature).then_some(*i)
+            }).collect();
             self.are_enough(env, word.0, good.into_iter())
         }
     }
@@ -1671,7 +1674,7 @@ impl Seats {
     /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over. A slab is made when every member has
     /// registered it. One that as many have as open an envelope is made without the others when its epoch runs or begins with the next batch, [`GRACE`] batches after the last of those words at
     /// the earliest: nobody who is away keeps the others from sealing, and whoever is up has had the time.
-    pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[HexBytes], given: Option<(u32, u32)>, without: Option<((u32, u32, u32), &[(u32, String)])>, used: &[u64]) {
+    pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[HexBytes], given: Option<(u32, u32)>, without: Option<((u32, u32, u32), &[(u32, HexBytes)])>, used: &[u64]) {
         for w in words.iter().take(2 * MAX_MEMBERS) {
             let Some(k) = w.strict().and_then(SlabKeys::from_bytes) else { continue };
             if self.takes_slab(env, seq, &k) {

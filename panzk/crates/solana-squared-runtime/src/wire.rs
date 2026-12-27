@@ -1979,6 +1979,11 @@ impl HexBytes {
         self.1.is_none()
     }
 
+    /// Length of the spelling emitted in JSON, before any JSON escaping.
+    pub(crate) fn hex_len(&self) -> usize {
+        self.1.as_ref().map_or_else(|| self.len().saturating_mul(2), |s| s.len())
+    }
+
     // Some historical consumers used hex::decode without trimming.
     pub(crate) fn strict(&self) -> Option<&[u8]> {
         if self.1.as_ref().is_some_and(|s| s.len() != 2 * self.len()) {
@@ -2136,8 +2141,8 @@ pub(crate) fn legacy_words<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec
     Ok(Vec::<Word>::deserialize(d)?.into_iter().map(|w| w.0).collect())
 }
 
-pub(crate) fn legacy_tables<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(u64, HexBytes)>, D::Error> {
-    Ok(Vec::<(u64, Word)>::deserialize(d)?.into_iter().map(|(e, w)| (e, w.0)).collect())
+pub(crate) fn legacy_indexed_words<'de, D: serde::Deserializer<'de>, I: Deserialize<'de>>(d: D) -> Result<Vec<(I, HexBytes)>, D::Error> {
+    Ok(Vec::<(I, Word)>::deserialize(d)?.into_iter().map(|(e, w)| (e, w.0)).collect())
 }
 
 pub(crate) fn legacy_payment<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<HexBytes>, D::Error> {

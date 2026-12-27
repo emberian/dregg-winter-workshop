@@ -921,7 +921,7 @@ fn a_makers_word_alone_drops_nobody_and_stops_nothing() {
     let slot = s.slot() + 4;
     s.down(SEQ, false);
     let (before, _) = s.last_lock();
-    let says = PublicPart { slot, tickets_without: Some((tickets::SLAB, 200, 1)), silent_words: vec![(0, hex::encode([7; 64])), (2, String::new()), (9, hex::encode([7; 64]))], ..PublicPart::default() };
+    let says = PublicPart { slot, tickets_without: Some((tickets::SLAB, 200, 1)), silent_words: vec![(0, vec![7; 64].into()), (2, Default::default()), (9, vec![7; 64].into())], ..PublicPart::default() };
     assert_eq!(s.prevotes(&before, before.lane.seq + 1, &says, true), 4);
 }
 

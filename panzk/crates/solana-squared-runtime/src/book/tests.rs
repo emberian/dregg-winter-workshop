@@ -281,14 +281,14 @@ fn offered_tickets_track_the_current_draft() {
 
 #[test]
 fn shared_public_bytes_keep_the_original_json_and_lock() {
-    let sealed = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11],"flow_board":["0f"]}"#;
-    let opened = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11],"flow_shares_hex":["01"],"flow_clearing_hex":"0e","flow_paid_hex":"02","opened_ggm_hex":["","03"],"flow_board":["0f"]}"#;
+    let sealed = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"silent_words":[[4,"ac"]],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11],"flow_board":["0f"]}"#;
+    let opened = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"silent_words":[[4,"ac"]],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11],"flow_shares_hex":["01"],"flow_clearing_hex":"0e","flow_paid_hex":"02","opened_ggm_hex":["","03"],"flow_board":["0f"]}"#;
     let p = PublicPart::from_bytes(opened).unwrap();
     assert_eq!(p.to_bytes(), opened);
     assert_eq!(p.with_items(&p.items).to_bytes(), opened);
     assert_eq!(p.inputs(), sealed);
     assert_eq!(PublicPart::locked(opened).unwrap(), digest50_framed(b"solana-squared.public-part/v1", &[sealed]));
-    let mixed = |bytes: &[u8]| std::str::from_utf8(bytes).unwrap().replace("00ff", " 00fF ").replace("\"ab\"", "\"Ab\"").replace("\"0e\"", "\"0E\"").replace("\"0f\"", "\"0F\"");
+    let mixed = |bytes: &[u8]| std::str::from_utf8(bytes).unwrap().replace("00ff", " 00fF ").replace("ac", "aC").replace("\"ab\"", "\"Ab\"").replace("\"0e\"", "\"0E\"").replace("\"0f\"", "\"0F\"");
     let legacy = mixed(opened);
     let inputs = mixed(sealed);
     let read = PublicPart::from_bytes(legacy.as_bytes()).unwrap();
@@ -296,12 +296,16 @@ fn shared_public_bytes_keep_the_original_json_and_lock() {
     assert_eq!(PublicPart::locked(legacy.as_bytes()).unwrap(), PublicPart::digest(inputs.as_bytes()));
     // Invalid hex used to be rejected only by the relevant consumer.
     // The spelling still participates in hashes and omitted updates.
-    let words = br#"{"slot":1,"inbox":0,"deposits":["zz"],"items":[],"prices":[0,0,0],"keys":["123","z0"," 00 ","AB"],"tables":[[1,"!"]],"flow_clearing_hex":"x","flow_paid_hex":"x","opened_ggm_hex":[" 00 "],"flow_board":[" 00 ","zz","AB"]}"#;
+    let words = br#"{"slot":1,"inbox":0,"deposits":["zz"],"items":[],"prices":[0,0,0],"keys":["123","z0"," 00 ","AB"],"silent_words":[[1,"123"],[2,"zz"],[3," Ab "],[4,"Ab"]],"tables":[[1,"!"]],"flow_clearing_hex":"x","flow_paid_hex":"x","opened_ggm_hex":[" 00 "],"flow_board":[" 00 ","zz","AB"]}"#;
     let legacy = PublicPart::from_bytes(words).unwrap();
     assert_eq!(legacy.to_bytes(), words);
+    assert_eq!(PublicPart::locked(words).unwrap(), PublicPart::digest(&legacy.inputs()));
+    assert_eq!(legacy.silent_words.iter().map(|(_, s)| s.hex_len()).collect::<Vec<_>>(), [3, 2, 4, 2]);
     assert!(legacy.entries().is_err() && legacy.tables().is_err());
     assert!(legacy.keys[..3].iter().all(|k| k.strict().is_none()));
     assert_eq!(legacy.keys[3].strict(), Some([0xab].as_slice()));
+    assert!(legacy.silent_words[..3].iter().all(|(_, s)| s.strict().is_none()));
+    assert_eq!(legacy.silent_words[3].1.strict(), Some([0xab].as_slice()));
     assert!(legacy.flow_clearing_hex.unwrap().strict().is_none());
     assert!(legacy.flow_paid_hex.unwrap().trimmed().is_err());
     assert!(legacy.opened_ggm_hex[0].strict().is_none());
@@ -324,7 +328,7 @@ fn shared_public_bytes_keep_the_original_json_and_lock() {
     let copy = p.clone();
     let fields = |p: PublicPart| [
         p.deposits[0].clone(), p.keys[0].clone(), p.seats[0].clone(), p.slabs[0].clone(),
-        p.step_keys[0].clone(), p.tables[0].1.clone(), p.flow_shares_hex[0].clone(),
+        p.step_keys[0].clone(), p.silent_words[0].1.clone(), p.tables[0].1.clone(), p.flow_shares_hex[0].clone(),
         p.flow_clearing_hex.unwrap(), p.flow_paid_hex.unwrap(), p.opened_ggm_hex[1].clone(),
         p.flow_board[0].clone(),
     ];
@@ -2061,17 +2065,22 @@ fn a_seat_is_dropped_by_the_words_of_a_quorum_and_by_nothing_less() {
     let s = DeskState::genesis(&env, &made.manifest).unwrap().seats;
     let keys: Vec<SigningKey> = (0..5).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     let (word, epoch) = ((tickets::SLAB, 7, 4), env.roster.epoch);
-    let says = |by: usize, of: (u32, u32, u32), instance: &[u8; 32]| hex::encode(keys[by].sign(&tickets::silent_word(instance, epoch, (of.0, of.1), of.2)).to_bytes());
+    let says = |by: usize, of: (u32, u32, u32), instance: &[u8; 32]| HexBytes::from(keys[by].sign(&tickets::silent_word(instance, epoch, (of.0, of.1), of.2)).to_bytes().as_slice());
     let of = |who: &[usize], w| who.iter().map(|i| (*i as u32, says(*i, w, &env.instance))).collect::<Vec<_>>();
-    let drops = |by: &[(u32, String)]| s.drops(&env, 0, word, by);
+    let drops = |by: &[(u32, HexBytes)]| s.drops(&env, 0, word, by);
     assert!(drops(&of(&[0, 1, 2], word)) && drops(&of(&[0, 1, 3], word)) && drops(&of(&[0, 1, 2, 3], word)));
     // 65, and 60 of 100.
     assert!(!drops(&of(&[0, 2, 3], word)) && !drops(&of(&[1, 2, 3], word)) && !drops(&[]));
     assert!(!drops(&of(&[0, 1, 4], word)), "a seat's word of itself");
     assert!(!drops(&of(&[0, 1, 2], (tickets::SLAB, 8, 4))) && !drops(&of(&[0, 1, 2], (tickets::SLAB, 7, 3))));
     let two = of(&[0, 1], word);
-    let and = |x: (u32, String)| [two.clone(), vec![x]].concat();
+    let and = |x: (u32, HexBytes)| [two.clone(), vec![x]].concat();
     assert!(!drops(&and((2, says(2, word, &[9; 32])))) && !drops(&and((2, says(3, word, &env.instance)))) && !drops(&and(two[1].clone())));
+    // Hex case belongs to the lock. Whitespace must still invalidate a signature.
+    let signed = hex::encode_upper(&says(2, word, &env.instance)[..]);
+    let read = |s| serde_json::from_value(serde_json::Value::String(s)).unwrap();
+    assert!(drops(&and((2, read(signed.clone())))));
+    assert!(!drops(&and((2, read(format!(" {signed} "))))));
     // The one with 15: a reduced stake plan (2 of {30, 25, 20}) stays openable by every quorum and shut against any third; a non-quorum cannot drop it.
     let fourth = (tickets::SLAB, 7, 3);
     assert!(s.drops(&env, 0, fourth, &of(&[0, 1, 2, 4], fourth)));

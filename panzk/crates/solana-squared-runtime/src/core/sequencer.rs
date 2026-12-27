@@ -2574,12 +2574,12 @@ impl Sequencer {
 
     /// What the next batch says of a seat that sends no key ([`PublicPart::tickets_without`]), and the words that show it: as many members were asked for the key, and asked that seat in vain for
     /// [`tickets::SILENT_MS`], as the state takes. The slab's further tickets are then sealed to the other seats, and whoever waits is given one.
-    fn says_silent(&self, c: &Common) -> Option<((u32, u32, u32), Vec<(u32, String)>)> {
+    fn says_silent(&self, c: &Common) -> Option<((u32, u32, u32), Vec<(u32, wire::HexBytes)>)> {
         let s = &self.head.seats;
         self.silent_words.iter().find_map(|(((slab, ticket), seat), (last, by))| {
             let word = (*slab, *ticket, *seat);
             let good = c.now_ms < last + 4 * c.round_ms && s.are_enough(&c.env, *slab, by.keys().copied()) && s.can_drop(&c.env, self.head.seq, word);
-            good.then(|| (word, by.iter().map(|(i, s)| (*i, hex::encode(s))).collect()))
+            good.then(|| (word, by.iter().map(|(i, s)| (*i, s.as_slice().into())).collect()))
         })
     }
 
