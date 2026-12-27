@@ -25,7 +25,7 @@ theorem read_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 0 C
 /-- Of what is found of the ledger and of the program no more than that it is written down in the heap.
 
 A program's record is made under a name of its own, and nothing else is written. Who pays, the vault and the record are all that it touches. -/
-def moverJ : List Join := (.unless (eq (at_ mNamed) 0) ledgerHas :: ledgerHas.branches).map fun s => { stm := s, outs := [heapAt slices 192, heapAt names 32, heapAt rentAt 32, heapAt mI (mDigest + 32 - mI)] }
+def moverJ : List Join := (ledgerHas :: ledgerHas.branches).map fun s => { stm := s, outs := [heapAt slices 192, heapAt names 32, heapAt rentAt 32, heapAt mI (mDigest + 32 - mI)] }
 theorem mover_runs : sweepsOf [0, 1, 6] (fun _ => moverJ) Calls.mover 6000 (fun who o => tidy (who 1 + 1) [0, 1, 6] who (fun _ _ => false) o && sits (who 1 + 1) o && untouches o.at_ (who 1 + 1)) = true := by decide +kernel
 theorem mover_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 Calls.mover :=
   still_ends (Ks := [0, 1, 6]) (by decide) (by decide) (fun B r => by rw [count_is (N := 8) (by decide +kernel) B r]; decide) (endsAs_of T Y (by decide) mover_runs)

@@ -2,9 +2,8 @@
 //! What the settled ledger has is told to who asks, and whose accounts cross to it (Lean `SolanaLift.Vault.Calls`).
 use super::*;
 use dsig_solana_wire::bridge_vault::READ;
-use dsig_solana_wire::claim_run::{self as run, bytes, dg};
-use dsig_solana_wire::crossing::{MOVER, MOVER_SEED, strict_elf};
-use dsig_solana_wire::semvm::settle;
+use dsig_solana_wire::claim_run::bytes;
+use dsig_solana_wire::crossing::{MOVER, MOVER_SEED};
 use dsig_solana_wire::places::{LEVELS, climb, digit, element, place};
 use dsig_solana_wire::ledger_run::{Dg, ZERO, chain_from, compress, wide};
 
@@ -85,8 +84,9 @@ fn a_message_that_ran_is_told() {
 
 // --- Programs whose accounts cross ---
 
-const CLAIMS: Address = Address::new_from_array([77; 32]);
-const SEALED: Address = Address::new_from_array([79; 32]);
+#[path = "../on_solana/ledger.rs"]
+mod ledger;
+use ledger::{CLAIMS, SEALED};
 
 fn movers(b: &Both) -> Vec<AccountMeta> {
     let loader = b.get(&crossing::COUNTERS).owner;
@@ -95,54 +95,40 @@ fn movers(b: &Both) -> Vec<AccountMeta> {
     vec![by(b.payer.pubkey()), ro(b.vault), ro(CLAIMS), ro(SEALED), ro(crossing::COUNTERS), ro(code), rw(record), ro(SYSTEM)]
 }
 
-/// A vault that trusts its committee for what its ledger is, whose authority says that the counters cross.
-pub fn moving() -> (Both, Vec<AccountMeta>, Vec<u8>) {
+/// A vault, claims that were opened for it, and the counters' program as its ledger has it. The vault does not name that ledger yet.
+fn unnamed() -> (Both, Vec<AccountMeta>, ledger::Ledger) {
     let mut b = crossing::new();
     let accounts = movers(&b);
     b.put(accounts[6].pubkey, SYSTEM, 0, vec![]);
-    (b, accounts, vec![MOVER])
+    let of = ledger::with(&b.vault, &crossing::COUNTERS, &b.get(&accounts[5].pubkey).data[45..]);
+    b.put(SEALED, PROGRAM, 1_000_000_000, of.sealed.clone());
+    b.put(CLAIMS, PROGRAM, 1_000_000_000, of.claims.clone());
+    (b, accounts, of)
 }
 
-/// A vault that names its ledger, claims that were opened for it, and the counters' program as that ledger has it.
+/// The same; the vault names it.
 pub fn moving_by_the_ledger() -> (Both, Vec<AccountMeta>, Vec<u8>) {
-    let (mut b, accounts, _) = moving();
-    let elf = b.get(&accounts[5].pubkey).data[45..].to_vec();
-    let (code, ro, entry) = strict_elf(&elf).unwrap();
-    let key = dg(crossing::COUNTERS.as_ref());
-    let tail = [ro, &vec![0; ro.len().next_multiple_of(8) - ro.len()]].concat();
-    let head: Vec<u8> = [run::PROGRAM_MAGIC, key[0], key[1], key[2], key[3], 3, entry, code.len() as u64 / 8, ro.len() as u64].iter().flat_map(|w| w.to_le_bytes()).collect();
-    let words = [&head[..], code, &tail].concat();
-    let digest = [0x5e; 32];
-    let sealed = [&b"WPRGVK01"[..], &[1; 32], &digest, &[1, 0, 0, 0], &(words.len() as u32 + 4).to_le_bytes(), &[0; 4], &[0xff; 4], &words].concat();
-    b.put(SEALED, PROGRAM, 1_000_000_000, sealed);
-    // An account of claims (`claim_run::Head`): of the vault, a ledger's name, a rent, two programs.
-    let (inst, keys): (Dg, _) = ([21, 22, 23, 24], [[8u8; 32], [9; 32]].concat());
-    let mut c = vec![0; run::HEAD + 2_000];
-    let mut word = |i: usize, x: &[u8]| c[8 * i..8 * i + x.len()].copy_from_slice(x);
-    word(0, &run::MAGIC.to_le_bytes());
-    word(5, b.vault.as_ref());
-    word(9, bytes(&inst));
-    word(430, &run::RENT[..16]);
-    word(433, &2u64.to_le_bytes());
-    word(434, &[4; 32]);
-    word(438, crossing::COUNTERS.as_ref());
-    word(450, &digest);
-    word(454, &digest);
-    b.put(CLAIMS, PROGRAM, 1_000_000_000, c);
-    b.vault_put(v::V_EXECUTION, &settle::name(&H, &inst, &keys));
-    (b, accounts, [&[MOVER][..], &keys].concat())
+    let (mut b, accounts, of) = unnamed();
+    b.vault_put(v::V_EXECUTION, &of.execution);
+    (b, accounts, [&[MOVER][..], &of.keys].concat())
+}
+
+/// Not who opened the vault nor anybody else says for a vault without a ledger's name whose accounts cross.
+#[test]
+fn a_vault_that_names_no_ledger_takes_nobodys_word() {
+    let (mut b, accounts, of) = unnamed();
+    for data in [vec![MOVER], [&[MOVER][..], &of.keys].concat()] {
+        assert_eq!(b.send(&[], accounts.clone(), data, &[]), Err(Some(805)));
+    }
+    assert!(b.get(&accounts[6].pubkey).data.is_empty());
 }
 
 #[test]
-fn who_opened_the_vault_says_whose_accounts_cross() {
-    let (mut b, accounts, data) = moving();
-    let mut strangers = accounts.clone();
-    strangers[0] = by(crossing::alice().pubkey());
-    assert_eq!(b.send(&[], strangers, data.clone(), &[&crossing::alice()]), Err(Some(806)));
+fn only_a_program_that_nobody_can_change_crosses() {
+    let (mut b, accounts, data) = moving_by_the_ledger();
     b.vault_put(v::V_ENTRIES, &[1]);
     assert_eq!(b.send(&[], accounts.clone(), data.clone(), &[]), Err(Some(773)));
     b.vault_put(v::V_ENTRIES, &[0]);
-    // A program that somebody may still change.
     let (code, whole) = (accounts[5].pubkey, b.get(&accounts[5].pubkey));
     let mut open = whole.data.clone();
     open[12] = 1;

@@ -457,10 +457,6 @@ fn reading_what_ran() -> Case {
     let accounts = vec![ro(b.vault)];
     plain(b, accounts, data)
 }
-fn a_program_crossing() -> Case {
-    let (b, accounts, data) = calls::moving();
-    plain(b, accounts, data)
-}
 fn a_program_of_the_ledger_crossing() -> Case {
     let (b, accounts, data) = calls::moving_by_the_ledger();
     plain(b, accounts, data)
@@ -519,5 +515,5 @@ mod each {
         opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; handing_over 700;
         a_last_proofs_word_taken 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700;
         staking_first 500; staking_more 500; unstaking 500; paying_a_stake_back 500; convicting 500; sharing 500; certifying 500; a_later_table 500; settling_three_batches 700;
-        sending_tokens 700; fetching_tokens 700; reading_an_account 250; reading_what_ran 250; a_program_crossing 700; a_program_of_the_ledger_crossing 700; }
+        sending_tokens 700; fetching_tokens 700; reading_an_account 250; reading_what_ran 250; a_program_of_the_ledger_crossing 700; }
 }

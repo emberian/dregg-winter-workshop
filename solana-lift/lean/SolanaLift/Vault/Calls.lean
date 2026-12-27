@@ -63,7 +63,6 @@ def read : Stm := .all [
 
 def opMover := 76
 
-def mNamed := own + 1480
 def mI := own + 1488
 def mFound := own + 1496
 def mRent := own + 1504
@@ -145,8 +144,7 @@ def ledgerHas : Stm :=
       .unless (le (w8 c (cw hPrograms)) (lit i)) <| .unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) (put mFound 1),
     must 789 (eq (at_ mFound) 1), sealedIs s]
 
-/-- Data: the digests of the keys that the vault names. Accounts: payer (signer), vault, claims opened for it, the sealed program, the program, its code, the record, System program. Where a vault trusts its
-committee for what its ledger is, who opened it says so. -/
+/-- Data: the digests of the keys that the vault names. Accounts: payer (signer), vault, claims opened for it, the sealed program, the program, its code, the record, System program. -/
 def mover : Stm :=
   let program := acct 4
   let code := acct 5
@@ -156,9 +154,8 @@ def mover : Stm :=
     SealedQueue.isKey 774 program aOwner loaderKey, SealedQueue.isKey 775 code aOwner loaderKey, must 776 (eq (w8 program aLen) 36), must 777 (eq (w4 program aData) 2),
     same 778 32 program code (aData + 4) aKey, must 779 (.mk .ge (w8 code aLen) 45), must 779 (eq (w4 code aData) 3), must 779 (eq (w1 code (aData + 12)) 0),
     put mElf (code + lit (aData + 45)), put mLen (w8 code aLen - 45),
-    put mNamed (.bin .or (.bin .or (field vault vExecution) (field vault (vExecution + 8))) (.bin .or (field vault (vExecution + 16)) (field vault (vExecution + 24)))),
-    .unless (ne (at_ mNamed) 0) <| .all [signer 805 (acct 0), same 806 32 (acct 0) vault aKey (aData + Life.vAuthority)],
-    .unless (eq (at_ mNamed) 0) ledgerHas,
+    -- Every vault that is opened names its ledger (check 513). One that names none has nobody to say whose accounts cross.
+    nonzero 805 32 vault (aData + vExecution), ledgerHas,
     putName 0 "SSQMOVER", create (acct 0) (acct 6) [(lit (nameAt 0), 8), (vault + lit aKey, 32), (program + lit aKey, 32)] 8,
     .st .b8 (acct 6) aData (.lit (word "SSQMOVER"))]
 
