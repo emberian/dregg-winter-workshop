@@ -465,11 +465,9 @@ impl Seeder {
 
     fn account_raw(&self, key: &Root) -> Result<Option<(Account, u64)>, String> {
         let addr = hex::encode(address_of(key));
-        let v = match self.ask(&format!("/light/account/{addr}"), None) {
-            Ok(Value::Null) => return Ok(None),
-            Ok(v) => v,
-            Err(e) if e.contains("no certified batch yet") => return Ok(None),
-            Err(e) => return Err(e),
+        let v = match self.ask(&format!("/light/account/{addr}"), None)? {
+            Value::Null => return Ok(None),
+            v => v,
         };
         let bytes = unhex("account_hex", v["account_hex"].as_str().ok_or("no account_hex")?)?;
         let mut rest = &bytes[..];
