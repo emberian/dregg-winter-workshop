@@ -946,4 +946,3 @@ impl UniformBlindVcMachinePresentation {
         Ok(Self { statement, proof, issuer_attestation, holder_vk, holder_signature })
     }
 }
-

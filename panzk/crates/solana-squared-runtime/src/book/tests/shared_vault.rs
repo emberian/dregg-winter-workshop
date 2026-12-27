@@ -110,16 +110,24 @@ fn a_shared_account_batch_requires_its_venues_proof() {
     // Legacy Standard128 presentation must be refused on a bound L1-proved credential door.
     let legacy = holder::act(&holder::policy(&told, "poll"), &credential, b"poll", 1, &vote_subject(1, 1), 22).unwrap();
     let legacy_vote = DoorAct::Vote { poll: 1, choice: 1, admission_hex: hex::encode(legacy.to_bytes().unwrap()) };
-    assert!(t.batch(&[], vec![MempoolAction::Door { act: legacy_vote }], &[]).results[0].is_err());
 
     let bound_proof = holder::act_vote_bound(&holder::policy(&told, "poll"), &credential, t.member.inst, bound_account, 1, 1, &vote_subject(1, 1), 23).unwrap();
     let vote = DoorAct::Vote { poll: 1, choice: 1, admission_hex: hex::encode(bound_proof.to_bytes().unwrap()) };
     let t1 = std::time::Instant::now();
-    let b_vote = t.batch(&[], vec![MempoolAction::Door { act: vote }], &[]);
+    // Even an all-refused batch advances Two's tip. Put the rejected
+    // presentation first in the same batch so the vault sees every header.
+    let b_vote = t.batch(&[], vec![
+        MempoolAction::Door { act: legacy_vote },
+        MempoolAction::Door { act: vote },
+    ], &[]);
     eprintln!("R3 timing: bound credential_leg vote batch assembly+prove = {:.2}s", t1.elapsed().as_secs_f64());
-    assert!(b_vote.results[0].is_ok(), "{:?}", b_vote.results);
-    assert_eq!(b_vote.results[0].as_ref().unwrap()["tally"], json!([0, 1]));
-    assert_eq!(b_vote.results[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+    assert_eq!(b_word.header.seq, a.header.seq + 1);
+    assert_eq!(b_vote.header.seq, b_word.header.seq + 1);
+    assert_eq!(b_vote.header.prev_state, b_word.header.post_state);
+    assert!(b_vote.results[0].as_ref().unwrap_err().contains("does not take this kind of credential"));
+    assert!(b_vote.results[1].is_ok(), "{:?}", b_vote.results);
+    assert_eq!(b_vote.results[1].as_ref().unwrap()["tally"], json!([0, 1]));
+    assert_eq!(b_vote.results[1].as_ref().unwrap()["proofMode"], json!("l1_proof"));
     assert_eq!(b_vote.proofs.len(), 1);
     assert!(matches!(b_vote.proofs[0], Proof::Proven(_)));
 
