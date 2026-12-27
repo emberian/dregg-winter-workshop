@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|orders|fold|keys|root|root-key|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|orders|fold|keys|root|root-key|l1|last|custody]..`: what Lean's emitters of verifiers read of the proofs those verify.
 //!
 //! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
 //! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
@@ -20,7 +20,9 @@
 //! * `root`: `solana_squared_l1/root`, a root as L1 checks it: a fold of one proof with its keys in its program. It reads `solana_squared_root.semstate`;
 //! * `root-key`: `solana_squared_l1/root/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `root` writes.
 //!
-//! These but `orders`, `fold`, `keys`, `root` and `root-key` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! * `custody`: `last_proof/custody`, the room of the custody vault's batches on the last proof's wire, which `ssq-lastproof-emit <dir> custody` reads.
+//!
+//! These but `orders`, `fold`, `keys`, `root`, `root-key` and `custody` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
@@ -120,6 +122,7 @@ fn run() -> Result<(), Failed> {
                     write(&format!("verifier/{name}"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;
                 }
             }
+            "custody" => write("last_proof/custody", &mut || Ok(closed::custody_room::ROOM.last_wire_files(LastOpening::ROOM)?))?,
             "legs" => write("verifier/cpmm", &mut || Ok(fission_child::shape_files()?))?,
             "last" => {
                 for (name, room) in l1::ROOMS.into_iter().filter(|r| ["small", "large"].contains(&r.0)) {

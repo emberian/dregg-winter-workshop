@@ -263,6 +263,8 @@ fn the_program_is_leans() {
     assert!(lines.lines().any(|l| l == format!("solana_squared_step.semstate {hex}")));
     let hex: String = super::closed::closed_book().book_digest().iter().map(|b| format!("{b:02x}")).collect();
     assert!(lines.lines().any(|l| l == format!("solana_squared_closed_step.semstate {hex}")));
+    let hex: String = super::closed::custody::custody_book().book_digest().iter().map(|b| format!("{b:02x}")).collect();
+    assert!(lines.lines().any(|l| l == format!("solana_squared_custody.semstate {hex}")));
 }
 
 #[test]

@@ -40,6 +40,10 @@ pub mod directory;
 
 #[path = "closed_program.rs"]
 pub mod program;
+#[path = "custody.rs"]
+pub mod custody;
+#[path = "custody_room.rs"]
+pub mod custody_room;
 
 use program::{Hint, Lane, ProgramKey};
 
@@ -496,10 +500,18 @@ impl Closed {
     }
 
     fn arena(&self) -> Vec<u64> {
+        self.arena_with(&[])
+    }
+
+    /// The arena, with the words `after` in the cells that follow the instance's opening ([`custody`]).
+    fn arena_with(&self, after: &[u64]) -> Vec<u64> {
         let mut a = self.batch.arena();
         a.resize(a.len().next_multiple_of(4), 0);
         a[NAMES_AT] = a.len() as u64 / 2;
         a.extend(self.names.words());
+        a.extend(after);
+        // The claims' lanes begin at an even cell.
+        a.resize(a.len().next_multiple_of(4), 0);
         a[CLAIMS_AT] = a.len() as u64 / 2;
         let at = a.len();
         a.extend(&self.tape);
@@ -624,6 +636,14 @@ pub const ROOMS: [(&str, Room); 3] = [
 impl Room {
     /// A batch that fills it.
     fn full(&self) -> Result<Closed, StepError> {
+        let names = Opening { id: [1; 50], chain: [2; 50] };
+        let (b, shown) = self.fill(&names, &mut |b, to, n| b.deposit(to, n))?;
+        Closed::of(b, names, &shown).map_err(|_| StepError::Shape("a room"))
+    }
+
+    /// The actions of a batch of the instance `names` opens that fills it, and what shows their claims. `enter` takes in an entry of lamports: for whom, and how
+    /// many ([`custody_room`] makes a record of it).
+    fn fill(&self, names: &Opening, enter: &mut dyn FnMut(&mut Batch, Root, u64) -> Result<(), StepError>) -> Result<(Batch, Vec<Shown>), StepError> {
         // The payer, whose account at 1 has tokens of the mint 3, as another's at 2 has.
         let (payer, mint) = ([1 << 20, 0, 0, 0], [3, 0, 0, 0]);
         let accounts = [([1 << 21, 0, 0, 0], payer), ([1 << 22, 0, 0, 0], [9, 0, 0, 0])].map(|(k, owner)| token_account(&k, &mint, &owner, 1, 1_000));
@@ -660,13 +680,12 @@ impl Room {
             genesis.extend([(escrow(i), super::account(&terms.vk(), &panel::OPEN)), (payee(i), super::account(&keys.vk(), &ZERO))]);
         }
 
-        let names = Opening { id: [1; 50], chain: [2; 50] };
         let mut b = Batch::new(names.instance(), &Ledger::genesis(genesis, &[next])?);
         (0..self.ticks).for_each(|_| b.tick());
         let [src, dst] = accounts.each_ref().map(|a| root_at(&a.pubkey, 0).expect("32 bytes"));
-        [src, dst].into_iter().chain((2..self.credits).map(|_| payer)).try_for_each(|k| b.deposit(k, 1))?;
+        [src, dst].into_iter().chain((2..self.credits).map(|_| payer)).try_for_each(|k| enter(&mut b, k, 1))?;
         let funded = if of_several.is_empty() { payee(0) } else { holder(0) };
-        (0..self.deposits).try_for_each(|_| b.deposit(funded, self.exits as u64))?;
+        (0..self.deposits).try_for_each(|_| enter(&mut b, funded, self.exits as u64))?;
         (0..self.shared).try_for_each(|_| b.deposit(other, 1))?;
         (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
         let mut shown = Vec::new();
@@ -718,7 +737,7 @@ impl Room {
             shown.push(if of_several[i] { agree(&m) } else { Shown::Signed(sign(&m)) });
             shown.extend((i < legs + self.floors).then(|| list.shows(&next).expect("the key it lists")));
         }
-        Closed::of(b, names, &shown).map_err(|_| StepError::Shape("a room"))
+        Ok((b, shown))
     }
 
     /// The counts of every proof in this room.
