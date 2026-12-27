@@ -1429,6 +1429,17 @@ theorem checkTropical_spec (G : Graph) (d : Dist) (r : Nat → Nat) :
     fun u b => (h u b).2.2.2⟩,?_⟩,trivial⟩
   exact fun h u b => ⟨h.bounded u b,(h.lower u b).1,(h.lower u b).2,h.support u b⟩
 
+/-- Every finite non-target vertex in an accepted tropical certificate has an
+outgoing edge satisfying `Progress`. -/
+theorem checkTropical_progress (G : Graph) (d : Dist) (r : Nat → Nat) {u b : Nat}
+    (hc : (checkTropical G d r).1 = true) (hu : u < G.n) (ht : G.target u = false)
+    (hb : d u = some b) :
+    ∃ e ∈ G.edges u, ∃ c, d e.1 = some c ∧ Progress u e.1 e.2 b c r := by
+  rcases ((checkTropical_spec G d r).1.mp hc).support u hu b hb with g | h
+  · rw [ht] at g
+    exact Bool.noConfusion g
+  · exact h
+
 theorem quantitative_tie_breaking (wf : G.WF) (d : Dist) :
     ((∃ r, (checkTropical G d r).1 = true) ↔ Shortest G d ∧ LeastBellman G d) ∧
     ∀ r, (checkTropical G d r).2 = G.n + edgeCount G := by
@@ -1479,7 +1490,7 @@ satisfies Bellman equality but supplies no decreasing edge. -/
   · intro u _ b hb
     exact .inr ⟨(0,0),List.mem_cons_self,0,rfl,Option.some.inj hb⟩
 
-#assert_std_axioms checkTropical_spec quantitative_tie_breaking cycle_wf zero_cycle_spurious no_exit
+#assert_std_axioms checkTropical_spec checkTropical_progress quantitative_tie_breaking cycle_wf zero_cycle_spurious no_exit
 end Tropical
 
 /-! ## Separating examples
