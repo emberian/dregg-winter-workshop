@@ -1059,6 +1059,16 @@ impl Common {
             out.push(send(self.maker(self.now_ms / retry), WireMsg::FetchStatements { from: on_l1.max(f.done() + 1) }));
         }
         out.extend(need.and_then(|n| f.lacks(n)).map(|from| send(self.maker(self.now_ms / retry), WireMsg::FetchStatements { from })));
+        // Settlement and the final statement can reach a returning seat
+        // without the locks. With no idle proposals there may never be
+        // another call to expose the gap. Fetch the missing chain even
+        // when the state and every final statement are already here.
+        if self.manifest.two_gear.is_some() {
+            let known = f.done().max(on_l1).max(self.l1.as_ref().map_or(0, |l| l.seq));
+            if self.chain.as_ref().is_some_and(|k| k.lacks_from() < known.max(k.locked())) {
+                out.extend(self.ask_chain_of(self.maker(self.now_ms / (2 * retry)), None));
+            }
+        }
         out.extend(self.say(|f, by| f.go_on(by))?);
         Ok(out)
     }
