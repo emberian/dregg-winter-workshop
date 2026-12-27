@@ -136,6 +136,9 @@ impl<'a> Cursor<'a> {
 
     fn ports(&mut self, width: usize) -> Option<Vec<Vec<usize>>> {
         let cnt = self.u32()?;
+        if width > 0 && cnt > self.0.len() / (width * 4) {
+            return None;
+        }
         let mut out = Vec::with_capacity(cnt);
         for _ in 0..cnt {
             let mut row = Vec::with_capacity(width);
@@ -270,6 +273,9 @@ impl RvCfgProgram {
         let (_entry, _sp) = (c.u64()?, c.u64()?);
         let (n, fallback) = (c.u32()?, c.u32()?);
         let ntext = c.u32()?;
+        if ntext > c.0.len() / 56 {
+            return None;
+        }
         let mut text_leaves = Vec::with_capacity(ntext);
         let mut text_index = HashMap::with_capacity(ntext);
         for i in 0..ntext {
@@ -281,6 +287,9 @@ impl RvCfgProgram {
             text_index.entry(row).or_insert(i);
         }
         let nrom = c.u32()?;
+        if nrom > c.0.len() / 16 {
+            return None;
+        }
         let mut rom_leaves = Vec::with_capacity(nrom);
         let mut rom_index = HashMap::with_capacity(nrom);
         for i in 0..nrom {
