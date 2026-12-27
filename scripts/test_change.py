@@ -259,6 +259,21 @@ class Candidate(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.make({'other': 'mine'}, main.commit)
 
+    def test_a_copy_leaves_a_program_executable(self):
+        remote = self.scratch / 'origin'
+        git('init', '-q', '--bare', str(remote))
+        git('remote', 'add', 'origin', str(remote))
+        os.chmod('README.md', 0o755)
+        git('commit', '-qam', 'a program')
+        git('push', '-q', 'origin', 'HEAD:refs/heads/main')
+        copy = self.scratch / 'copy'
+        copy.write_text('new\n')
+        copy.chmod(0o644)
+        with patch.object(c, 'check', lambda *a: (0, '')), patch.object(Path, 'home', return_value=self.scratch):
+            self.assertEqual(c.main(['land', '--lane', 'fixture', '--as', str(copy), 'README.md', '-m', 'edit']), 0)
+        self.assertEqual(git('show', 'origin/main:README.md'), b'new\n')
+        self.assertTrue(git('ls-tree', 'origin/main', 'README.md').startswith(b'100755'))
+
     def test_racing_push_merges_disjoint_rows(self):
         # A real local bare origin moves after the client has checked its candidate.
         remote = self.scratch / 'origin'

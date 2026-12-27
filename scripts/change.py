@@ -880,11 +880,19 @@ def execute(args):
     os.chdir(root)
     start = git('rev-parse', '--verify', '--end-of-options', args.base + '^{commit}').decode().strip()
     before = Tree(start)
-    edits = {}
-    for f, disk in sources.items():
+    edits, edited_from = {}, before.files
+
+    def source(f):
+        value = read(sources[f])
+        # A copy written by `git show REV:f > copy` has lost the execute bit, and that is no edit.
+        if value and sources[f] != root / f and edited_from.get(f, ('',))[0] == '100755':
+            return '100755', value[1]
+        return value
+
+    for f in sources:
         if f not in before.files and subprocess.run(['git', 'check-ignore', '-q', '--', f]).returncode == 0:
             raise ValueError(f'{f} is ignored. Name the emitter instead')
-        value = read(disk)
+        value = source(f)
         if not value and f not in before.files:
             raise ValueError('no such file ' + f)
         if value != before.files.get(f):
@@ -933,7 +941,7 @@ def execute(args):
                     return status, reason
                 return 0, f'checked {rev[:12]} on {parent[:12]}' + (' · ' + reason if reason else '')
             evidence = land_evidence(selected, verified, parent)
-            if any(read(sources[f]) != value for f, value in inputs.items()):
+            if any(source(f) != value for f, value in inputs.items()):
                 raise ValueError('an input changed during the check. Nothing pushed')
             say(f'pushing {rev[:12]} to origin/main')
             push = subprocess.run(['git', 'push', '--porcelain', 'origin', rev + ':refs/heads/main'],
