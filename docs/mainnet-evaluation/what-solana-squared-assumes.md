@@ -39,7 +39,6 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | Where it enters | What is taken there |
 |---|---|
 | `Dreggference.Evm.Erc8551.Verifier.Clash` | no keccak collision between the two lists' blocks, nor one to zero (located) |
-| `Dreggference.Evm.MarketEvidence.Apart` | no two of the nodes shown have one digest |
 | `Dreggference.Evm.Sym.CodesApart` | keccak separates the two states' codes at the account and the empty code, three named inputs |
 | `Dreggference.Finality.History.Binds` | no keccak collision between the two supplied paths (located) |
 | `Dreggference.Finality.Trie.Binds` | no keccak collision between the two walks' hashed nodes (located) |
