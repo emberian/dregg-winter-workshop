@@ -9,6 +9,12 @@ use panzk_zkvm::solana_squared::{
     frozen_escape::{ITEMS, statements_root}, shielded_note::{scope, words}, step::rights::frozen::CustodyNote,
 };
 
+// Stable across slots, so the same payer can find a run after an interruption.
+fn right_salt(vault: &Address, state: &Address, id: &Address) -> u64 {
+    let h = HostKeccak256.keccak256_slices(&[b"SSQERUNR", vault, state, id]);
+    u64::from_le_bytes(h[..8].try_into().unwrap()) >> 8
+}
+
 impl<R: L1Rpc> VaultClient<R> {
     fn right_piece(&self, program: Pubkey, salt: u64, bytes: &[u8], call: impl FnOnce(Pubkey, Vec<u8>) -> Result<u64, String>) -> Result<u64, String> {
         if bytes.len() <= 2_400 {
@@ -63,7 +69,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let payer = self.payer()?;
         let me = payer.pubkey();
         let program = Pubkey::new_from_array(programs.verifier(true));
-        let salt = ((head.slot << 20) ^ u64::from_le_bytes(id[..8].try_into().unwrap())) & ((1 << 56) - 1);
+        let salt = right_salt(&self.vault_address, &head.state, &id);
         let find = |seeds: &[&[u8]]| Pubkey::find_program_address(seeds, &program).0;
         let run = find(&[item::ACCOUNT_SEED, me.as_ref(), &rights::run_salt(salt)]);
         let share = find(&[item::SHARE_SEED, &self.vault_address, &head.state, &id]);
@@ -73,7 +79,22 @@ impl<R: L1Rpc> VaultClient<R> {
         let send = |accounts, data| self.send(&[ix(accounts, data)], &[payer], HEAVY_UNITS);
         let open = |src| vec![signer(payer), rw(run), ro(SYSTEM), ro(src)];
         let read = |src| vec![signer(payer), rw(run), ro(src)];
-        let mut units = self.right_piece(program, salt, first, |src, b| send(open(src), request.issue(salt, &b)))?;
+        let close = || self.send(&[ix(vec![signer(payer), rw(run), rw(me)], vec![item::CLOSE])], &[payer], CALL_UNITS);
+        let mut units = 0;
+        if let Some(old) = self.account(&run)?.filter(|a| !a.data.is_empty()) {
+            let expected = item::statement(&self.vault_address, &head.state, id, &to, q.lamports).to_bytes();
+            if old.data.get(136..392) == Some(&expected[..]) {
+                let paid = self.escape_frozen(run.to_bytes(), None);
+                let closed = close();
+                let n = paid?;
+                return Ok(n + closed.map_err(|e| eprintln!("paid, but rent remains in {run}: {e}")).unwrap_or(0));
+            }
+            if !old.data.starts_with(b"SSQESRUN") || old.data.get(40..72) != Some(&self.vault_address[..]) || old.data.get(512..544) != Some(&head.state[..]) {
+                return Err(format!("another receipt occupies {run}"));
+            }
+            units += close()?;
+        }
+        units += self.right_piece(program, salt, first, |src, b| send(open(src), request.issue(salt, &b)))?;
         let paid = (|| -> Result<(), String> {
             units += self.right_piece(program, salt + 1, valuation, |src, b| send(read(src), rights::price(&b)))?;
             if let Some(k) = key {
@@ -98,7 +119,7 @@ impl<R: L1Rpc> VaultClient<R> {
             units += self.escape_frozen(run.to_bytes(), None)?;
             Ok(())
         })();
-        match self.send(&[ix(vec![signer(payer), rw(run), rw(me)], vec![item::CLOSE])], &[payer], CALL_UNITS) {
+        match close() {
             Ok(n) => units += n,
             Err(e) => eprintln!("rent remains in {run} after the close failed: {e}"),
         }
@@ -173,8 +194,24 @@ mod tests {
         l.warp_slots(m.wind_slots + 1).unwrap();
         assert!(take(None).is_err());
         assert!(take(Some(l.payer().unwrap())).is_err());
+        // A previous attempt paid rent for the opening and stopped before pricing.
+        let root = bytes(&b.ledger().root());
+        let id = rights::cell_id(&HostKeccak256, &cell.vk(), &owner);
+        let salt = right_salt(&l.vault_address, &root, &id);
+        let program: Pubkey = program.unwrap().into();
+        let run = Pubkey::find_program_address(&[item::ACCOUNT_SEED, &payer, &rights::run_salt(salt)], &program).0;
+        let ask = rights::Request { vault: &l.vault_address, root: &root, inbox: 1, pins: &escape_pins(m).unwrap().to_bytes(), to: &to, lamports: cover.posted };
+        let first = rights::split(&root, 1, &x.issuer).unwrap().0;
+        let me = l.payer().unwrap();
+        l.right_piece(program, salt, first, |src, b| {
+            let accounts = vec![super::signer(me), rw(run), ro(SYSTEM), ro(src)];
+            l.send(&[Instruction { program_id: program, accounts, data: ask.issue(salt, &b) }], &[me], HEAVY_UNITS)
+        }).unwrap();
+        assert!(l.account(&run).unwrap().is_some());
+        l.warp_slots(1).unwrap();
         let had = l.balance(&to).unwrap();
         take(Some(&signer)).unwrap();
+        assert!(l.account(&run).unwrap().is_none());
         l.warp_slots(1).unwrap();
         assert!(take(Some(&signer)).is_err());
         assert_eq!(l.balance(&to).unwrap(), had + cover.posted);
