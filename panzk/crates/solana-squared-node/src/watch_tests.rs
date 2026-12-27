@@ -3,31 +3,31 @@
 
 use super::*;
 
-const LEASE: u64 = 100;
+pub(super) const LEASE: u64 = 100;
 const PATIENCE: u64 = 10_000;
 
-fn plan() -> Plan {
+pub(super) fn plan() -> Plan {
     let names = ["sequencer", "committee-0", "committee-1", "committee-2", "committee-3", "light-client", "watchtower", "prover-0", "prover-1"];
     Plan { nodes: names.iter().map(|n| (n.to_string(), String::new())).collect(), quorum: 3, members: 4, stakes: vec![], execution: L1ExecutionKind::CommitteeFastPath }
 }
 
-fn digest(seq: u64) -> [u8; 32] {
+pub(super) fn digest(seq: u64) -> [u8; 32] {
     [seq as u8 + 1; 32]
 }
 
-fn after(seq: u64) -> Vec<u8> {
+pub(super) fn after(seq: u64) -> Vec<u8> {
     vec![seq as u8 + 0x80; 50]
 }
 
 /// A vault that has settled the honest batches before `seq`, the last of them at `last`.
-fn vault(slot: u64, seq: u64, last: u64) -> Vault {
+pub(super) fn vault(slot: u64, seq: u64, last: u64) -> Vault {
     Vault {
         slot, seq, last_settled_slot: last, state: seq.checked_sub(1).map_or(vec![0; 50], after), settled: (0..seq).map(digest).collect(), inbox: 0, waiting: vec![], window: LEASE, lease: LEASE,
         bonded: 1_000, convicted: false, supply: 9_000, frozen: false,
     }
 }
 
-fn says(role: &str, ready: bool, l1: u64, certified: Option<u64>) -> Answer {
+pub(super) fn says(role: &str, ready: bool, l1: u64, certified: Option<u64>) -> Answer {
     let why = if ready { String::new() } else { format!("{LACKS} the state after batch {}, the last that L1 settled", l1.saturating_sub(1)) };
     Answer::Says { ready: Some(ready), why, status: json!({ "role": role, "certified_seq": certified, "vault": { "seq": l1, "solvent": true }, "l1": { "patience_ms": PATIENCE } }) }
 }

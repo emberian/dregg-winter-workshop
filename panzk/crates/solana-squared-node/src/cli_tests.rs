@@ -610,7 +610,32 @@ fn the_staging_script_runs_commands_of_this_program() {
             seen.insert(words[0].clone());
         }
     }
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bootstrap", "explorer", "faucet", "front", "journey", "keygen", "manifest", "node", "onion-gateway", "onion-relay", "seed-demo"]);
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bootstrap", "explorer", "faucet", "front", "journey", "keygen", "manifest", "node", "onion-gateway", "onion-relay", "seed-demo", "watch"]);
+}
+
+/// The staging script runs the watch over the staged network and over the public one with the command of the env file, which is in a file of its owner's and in nothing that the script prints; and
+/// says who is told. Without a command it says that nobody is.
+#[test]
+fn the_staging_script_says_whether_anybody_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = std::fs::canonicalize(dir.path()).unwrap();
+    let env = at.join("operator.env");
+    let run = |sub: &str| {
+        let (ok, said) = stage(&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", "/release/solana-squared", "--deploy-dir", at.to_str().unwrap(), sub], &[]);
+        assert!(ok, "{sub}: {said}");
+        said
+    };
+    for sub in ["up", "swap", "status"] {
+        let said = run(sub);
+        assert!(said.contains("NOBODY IS TOLD") && !said.contains("--tell"), "{sub}: {said}");
+    }
+    std::fs::write(&env, "SSQ_TELL_CMD='notify --token s3cret'\n").unwrap();
+    for (sub, unit) in [("up", "ssqnew-watch-died.service"), ("swap", "solana2-watch-died.service")] {
+        let said = run(sub);
+        assert!(said.contains(&format!("OnFailure={unit}")) && said.contains("/tell.sh --told ") && said.contains("--died") && said.contains("--node prover-0="), "{sub}: {said}");
+        assert!(!said.contains("NOBODY IS TOLD") && !said.contains("s3cret"), "{sub}: {said}");
+    }
+    assert!(!run("status").contains("NOBODY IS TOLD"));
 }
 
 /// The staging script deploys the four programs of a proof network at the addresses that `keygen` gave them, with the keys that `keygen` wrote: it reads the manifest

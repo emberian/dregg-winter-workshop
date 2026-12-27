@@ -65,7 +65,7 @@ fn statements(r: &Value) -> std::collections::BTreeSet<&str> {
 }
 
 /// A front changes one digit of the header of a batch long settled, and the watcher ends with both headers. Then the provers go while a deposit waits. One watcher is told and owes nobody anything for it; one is
-/// not told, and says that they are silent, that L1 stands, and which entry was to be taken in by when.
+/// not told, and says that they are silent, that L1 stands, and which entry was to be taken in by when; it tells a person that they do not answer, and that all is whole when they are back.
 #[test]
 fn a_watcher_says_what_is_broken() {
     let n = Net::with(|o| o.pool = false);
@@ -87,7 +87,10 @@ fn a_watcher_says_what_is_broken() {
     assert!(said.contains("batch 1 ") && said.contains("follower-0"), "{said}");
     println!("  {said}");
 
-    let (mut told, mut not_told) = (Watching::over(&n, &[]), Watching::over(&n, &["--go-on"]));
+    let person = tempfile::tempdir().unwrap();
+    let heard = person.path().join("heard");
+    let hears = |what: &str| until(&format!("a person to hear {what:?}"), || std::fs::read_to_string(&heard).ok().filter(|t| t.contains(what)));
+    let (mut told, mut not_told) = (Watching::over(&n, &[]), Watching::over(&n, &["--go-on", "--tell", &format!("cat >> {}", heard.display())]));
     [&told, &not_told].iter().for_each(|w| until("the watcher to begin", || w.said().contains("watching").then_some(())));
     std::thread::sleep(Duration::from_secs(2));
     for p in ["prover-0", "prover-1"] {
@@ -96,9 +99,12 @@ fn a_watcher_says_what_is_broken() {
     }
     n.l1.deposit(3_000_000, &wide(&key_of(&addr(&alice))), None).unwrap();
     until("the watcher to say that a promise is not kept", || not_told.said().contains("every promise is kept: entry").then_some(()));
+    let text = hears("is in trouble");
+    assert!(text.contains("prover-0 does not answer.") && text.contains("batch "), "{text}");
     ["prover-0", "prover-1"].iter().for_each(|p| n.of.start(p).unwrap());
     ["up prover-0", "up prover-1"].iter().for_each(|l| told.tell(l));
     n.still();
+    println!("{}", hears("is whole again"));
     [&told, &not_told].iter().for_each(|w| w.tell("stop"));
     let (well, r) = not_told.ends();
     assert!(!well && statements(&r).into_iter().eq(["a node that says it is ready is", "every promise is kept", "it goes on"]), "{r}");

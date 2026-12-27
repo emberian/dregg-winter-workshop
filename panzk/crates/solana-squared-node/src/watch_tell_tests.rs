@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What a person hears of a network that breaks, and what the command of `--tell` is given. Every command here writes to a file.
+
+use std::sync::Mutex;
+
+use super::super::tests::{LEASE, after, digest, plan, says, vault};
+use super::super::{Answer, Statement, Word, run as watch_command};
+use super::*;
+
+/// When the watches here begin: 2026-12-26 14:02 UTC.
+const BEGUN: u64 = 1_798_293_720_000;
+const MINUTE: u64 = 60_000;
+
+fn teller(command: &str, file: Option<&Path>) -> Teller {
+    Teller::new("Test net", command, file)
+}
+
+fn silence() -> Answer {
+    Answer::Silence("connection refused".into())
+}
+
+fn names() -> Vec<String> {
+    plan().nodes.into_iter().map(|n| n.0).collect()
+}
+
+/// Every node answers at `ms`, and is as it has to be: L1 has settled the four batches before the next.
+fn all_answer(w: &mut Watch, ms: u64, but: &[&str]) {
+    for n in names().iter().filter(|n| !but.contains(&n.as_str())) {
+        let role = n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
+        w.node(ms, ms, n, says(role, true, 4, matches!(role, "sequencer" | "committee" | "light-client").then_some(3)));
+    }
+}
+
+fn a_watch() -> Watch {
+    let mut w = Watch::new(plan());
+    w.vault(0, vault(1_000, 4, 1_000));
+    w.header(0, "light-client", 3, 3, &digest(3), &after(3));
+    all_answer(&mut w, 0, &[]);
+    assert!(w.well());
+    w
+}
+
+/// What is told at `ms`, which reaches somebody.
+fn hears(t: &mut Teller, w: &mut Watch, ms: u64) -> Option<String> {
+    let m = t.next(BEGUN + ms, BEGUN, w, false)?;
+    t.was_told(BEGUN + ms, &m);
+    if m.kinds.contains(&Kind::Whole) {
+        w.troubles.retain(|x| !m.troubles.contains(&x.id));
+    }
+    Some(m.text)
+}
+
+#[track_caller]
+fn has(text: &str, all: &[&str]) {
+    all.iter().for_each(|s| assert!(text.contains(s), "no {s:?} in:\n{text}"));
+}
+
+#[test]
+fn dates_are_right() {
+    let days = [(0, "1970-01-01 00:00 UTC"), (951_782_400, "2000-02-29 00:00 UTC"), (951_868_800, "2000-03-01 00:00 UTC"), (1_798_293_720, "2026-12-26 14:02 UTC"), (1_798_761_599, "2026-12-31 23:59 UTC")];
+    days.iter().for_each(|(s, d)| assert_eq!(date(s * 1_000), *d));
+}
+
+/// Seven nodes go at once, an eighth two minutes later, and they come back: a message, one ten minutes after it, and one that all is whole.
+#[test]
+fn a_flood_is_one_message() {
+    let (mut w, mut t) = (a_watch(), teller("true", None));
+    assert_eq!(hears(&mut t, &mut w, 9_000), None);
+    let gone: Vec<String> = names().into_iter().take(7).collect();
+    for (i, n) in gone.iter().enumerate() {
+        w.node(10_000, 10_001, n, silence());
+        w.node(22_000, 22_000 + i as u64 * 300, n, silence());
+    }
+    assert_eq!(hears(&mut t, &mut w, 24_000), None, "what comes together is told together");
+    let text = hears(&mut t, &mut w, 27_000).unwrap();
+    has(&text, &["Test net is in trouble. sequencer does not answer. And 6 more.", "2026-12-26 14:02 UTC, 17 seconds ago", "batch 4 was the next", "connection refused", "2 more are in"]);
+    for ms in (28_000..10 * MINUTE).step_by(1_000) {
+        if ms == 2 * MINUTE {
+            w.node(ms, ms, "prover-0", silence());
+            w.node(ms + 12_000, ms + 12_000, "prover-0", silence());
+        }
+        assert_eq!(hears(&mut t, &mut w, ms), None, "at {ms}");
+    }
+    let text = hears(&mut t, &mut w, 11 * MINUTE).unwrap();
+    has(&text, &["Test net is in trouble. prover-0 does not answer.\n"]);
+    // Whole is when everybody answers, and stays so for a moment.
+    all_answer(&mut w, 12 * MINUTE, &["prover-0"]);
+    assert_eq!(hears(&mut t, &mut w, 13 * MINUTE), None);
+    all_answer(&mut w, 14 * MINUTE, &[]);
+    assert_eq!(hears(&mut t, &mut w, 14 * MINUTE + 4_000), None);
+    has(&hears(&mut t, &mut w, 14 * MINUTE + 5_000).unwrap(), &["Test net is whole again, at 2026-12-26 14:16 UTC. Solana has settled 4 batches.", "Over: sequencer does not answer."]);
+    assert_eq!(hears(&mut t, &mut w, 60 * MINUTE), None);
+}
+
+/// A network that settles nothing is told of with what waits, and is whole when Solana has another batch of it.
+#[test]
+fn a_network_that_stands_is_told_and_that_it_goes_on() {
+    let (mut w, mut t) = (a_watch(), teller("true", None));
+    w.receipt(1_000, "sequencer", 4, &digest(4));
+    w.vault(2_000, vault(1_001, 4, 1_000));
+    w.vault(8 * MINUTE, vault(1_002 + LEASE, 4, 1_000));
+    let text = hears(&mut t, &mut w, 9 * MINUTE).unwrap();
+    has(&text, &["Batch 4 is late: somebody has a receipt", "The network stands: something waits, and Solana settles nothing.", "Since 2026-12-26 14:02 UTC, 9 minutes ago"]);
+    w.vault(20 * MINUTE, vault(2_000, 5, 1_999));
+    has(&hears(&mut t, &mut w, 21 * MINUTE).unwrap(), &["whole again", "Solana has settled 5 batches"]);
+}
+
+/// What breaks no statement and stops a network all the same: a node that says for five minutes that it cannot work, and a Solana that nobody hears.
+#[test]
+fn a_node_that_says_it_cannot_and_a_silent_solana_are_told() {
+    let empty = || Answer::Says { ready: Some(false), why: "the payer has 12 lamports".into(), status: serde_json::json!({ "role": "sequencer", "certified_seq": 3, "vault": { "seq": 4, "solvent": true } }) };
+    let (mut w, mut t) = (a_watch(), teller("true", None));
+    w.node(1_000, 1_000, "sequencer", empty());
+    w.vault(1_000, vault(1_001, 4, 1_000));
+    w.node(5 * MINUTE, 5 * MINUTE, "sequencer", empty());
+    w.no_slot(5 * MINUTE, "429 Too Many Requests");
+    assert_eq!(hears(&mut t, &mut w, 5 * MINUTE + 6_000), None);
+    w.node(5 * MINUTE + 1_000, 5 * MINUTE + 1_000, "sequencer", empty());
+    w.vault(5 * MINUTE + 1_000, vault(1_001, 4, 1_000));
+    has(&hears(&mut t, &mut w, 5 * MINUTE + 6_000).unwrap(), &["sequencer says that it cannot do its work.", "the payer has 12 lamports", "Solana does not answer the watch", "the last slot that was heard of is 1001"]);
+    assert!(w.broken().is_empty(), "a watch without --tell is as it was: {:#?}", w.broken());
+    w.vault(6 * MINUTE, vault(1_002, 4, 1_000));
+    assert_eq!(hears(&mut t, &mut w, 7 * MINUTE), None);
+    all_answer(&mut w, 7 * MINUTE, &[]);
+    has(&hears(&mut t, &mut w, 8 * MINUTE).unwrap(), &["whole again"]);
+}
+
+/// What a person says is done on purpose is no trouble any more, and what nothing mends is named beside what is whole.
+#[test]
+fn what_cannot_mend_is_said_and_does_not_hide_the_rest() {
+    let (mut w, mut t) = (a_watch(), teller("true", None));
+    w.header(1_000, "committee-1", 3, 3, &digest(9), &after(3));
+    w.node(1_000, 1_000, "prover-1", silence());
+    w.node(13_000, 13_000, "prover-1", silence());
+    has(&hears(&mut t, &mut w, 20_000).unwrap(), &["Two answers about the same batch differ. Keep every log", "prover-1 does not answer"]);
+    w.word(30_000, &Word::Down("prover-1".into()));
+    has(&hears(&mut t, &mut w, 40_000).unwrap(), &["whole again", "Over: prover-1 does not answer.", "does not mend by itself", "Two answers"]);
+    assert_eq!(hears(&mut t, &mut w, 60 * MINUTE), None);
+}
+
+/// A message that nobody got is owed: what was wrong and is over before the command works again is told as that.
+#[test]
+fn what_nobody_was_told_is_told_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, out) = (dir.path().join("ok"), dir.path().join("out"));
+    let mut t = teller(&format!("test -e {} && cat >> {}", ok.display(), out.display()), None);
+    let mut w = Watch::new(plan());
+    let begun = unix_ms() - MINUTE;
+    w.vault(0, vault(1_000, 4, 1_000));
+    w.header(0, "light-client", 3, 3, &digest(3), &after(3));
+    all_answer(&mut w, 0, &["prover-0"]);
+    w.node(1, 1, "prover-0", silence());
+    w.node(13_000, 13_000, "prover-0", silence());
+    let w = Mutex::new(w);
+    t.look(&w, begun, false);
+    assert!(t.told.is_empty() && t.record.told.is_empty() && !out.exists() && t.again > unix_ms());
+    std::fs::write(&ok, "").unwrap();
+    t.look(&w, begun, false);
+    assert!(!out.exists(), "it is not run again at once");
+    all_answer(&mut w.lock().unwrap(), 20_000, &[]);
+    t.again = 0;
+    t.look(&w, begun, false);
+    let text = std::fs::read_to_string(&out).unwrap();
+    has(&text, &["Test net is whole again", "Over: prover-0 does not answer."]);
+    assert!(w.lock().unwrap().troubles.is_empty());
+}
+
+/// A command that hangs is stopped with what it started, and one that reads nothing is none that failed.
+#[test]
+fn a_command_that_hangs_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let late = dir.path().join("late");
+    let t = Teller { patience: Duration::from_millis(300), ..teller(&format!("(sleep 2; touch {}) & wait", late.display()), None) };
+    let begun = Instant::now();
+    has(&t.run("x").unwrap_err(), &["was stopped"]);
+    assert!(begun.elapsed() < Duration::from_millis(1_500));
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert!(!late.exists(), "what the command started went on");
+    teller("exit 0", None).run(&"x".repeat(1 << 20)).unwrap();
+    has(&teller("exit 3", None).run("x").unwrap_err(), &["3"]);
+}
+
+/// A watch that is started again tells nothing twice, and does not take a network for whole before it has looked for a lease.
+#[test]
+fn a_new_watch_knows_what_an_old_one_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("told.json");
+    let mut old = teller("true", Some(&file));
+    let mut w = a_watch();
+    w.node(1_000, 1_000, "prover-1", silence());
+    w.node(13_000, 13_000, "prover-1", silence());
+    assert!(hears(&mut old, &mut w, 20_000).is_some());
+
+    let (mut w, mut t) = (a_watch(), teller("true", Some(&file)));
+    w.node(1_000, 1_000, "prover-1", silence());
+    w.node(13_000, 13_000, "prover-1", silence());
+    assert_eq!(hears(&mut t, &mut w, 30_000), None, "told by the old one");
+    all_answer(&mut w, 40_000, &[]);
+    w.vault(MINUTE, vault(1_000 + LEASE, 4, 1_000));
+    assert_eq!(hears(&mut t, &mut w, 2 * MINUTE), None, "it cannot know yet");
+    w.vault(3 * MINUTE, vault(1_001 + LEASE, 4, 1_000));
+    has(&hears(&mut t, &mut w, 3 * MINUTE).unwrap(), &["whole again", "an earlier watch"]);
+    assert_eq!(teller("true", Some(&file)).record.told.keys().collect::<Vec<_>>(), [&Kind::Broken(Statement::Ready).to_string(), &Kind::Whole.to_string()]);
+}
+
+/// The command itself: a watch that cannot begin tells so, and whoever sees its process end does not tell it again; of one that was killed only they can.
+#[test]
+fn a_watch_that_ends_untold_says_so_once() {
+    #[derive(clap::Parser)]
+    struct Line {
+        #[command(flatten)]
+        o: super::super::Options,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let at = |f: &str| dir.path().join(f).to_string_lossy().into_owned();
+    let watch = |more: &[&str]| {
+        let (tell, manifest, told) = (format!("cat >> {}", at("out")), at("none.toml"), at("told.json"));
+        let args = [&["watch", "--manifest", &manifest, "--go-on", "--tell", &tell, "--told", &told][..], more].concat();
+        watch_command(&<Line as clap::Parser>::parse_from(args).o)
+    };
+    let said = || std::fs::read_to_string(at("out")).unwrap_or_default();
+    watch(&[]).unwrap_err();
+    has(&said(), &["Nobody watches", "none.toml", "was not told to"]);
+    let first = said();
+    watch(&[]).unwrap_err();
+    watch(&["--died"]).unwrap();
+    assert_eq!(said(), first, "once in ten minutes");
+    let looked = unix_ms() - 3 * MINUTE;
+    std::fs::write(at("told.json"), format!("{{\"looked\":{looked},\"batch\":41}}")).unwrap();
+    watch(&["--died"]).unwrap();
+    has(&said()[first.len()..], &["its process died or was killed", "3 minutes ago", "Batch 41 was the next"]);
+}

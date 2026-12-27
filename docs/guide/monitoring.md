@@ -139,6 +139,33 @@ It asks the nodes over HTTP and WebSocket, and Solana, and believes none of them
 
 With too few nodes up to make a batch, by what it was told, nothing is owed, and there is a fresh lease when they are back. It ends at the first thing that is broken, or with `--go-on` when it is stopped, and then fails. It also fails when it never saw a node that was up. A lease is some 14 hours on a cluster: `--within <slots>` holds the network to less, which is your bound and not the vault's. A sequencer whose purse is empty leaves an entry waiting for half of the lease, and that is as it should be.
 
+### Have it tell somebody
+
+With `--tell` it runs a command of yours, which gets one plain message on its standard input. The message says the network, what broke, since when, and which batch was the next for Solana to settle.
+
+```sh
+solana-squared watch --manifest network.toml --node prover-0=http://10.0.0.4:18920 --go-on --within 3000 --every-ms 5000 \
+  --tell ./tell.sh --told told.json
+```
+
+`tell.sh` is whatever sends its standard input to you. Try it once by hand, `echo test | ./tell.sh`, before you rely on it.
+
+| It tells | When |
+|---|---|
+| What broke | Something of the table above is broken. Beyond that: a node has said for 5 minutes that it is not ready, for instance because its payer is empty, or Solana has not answered the watch for as long, so that it sees nothing that is late |
+| That all is whole again | None of it is so any more, and every node answers and is ready. What nothing mends, two histories or a stake that is gone, is named there again |
+| That the watch has ended | Nobody told it to: it could not begin, a line of `--control` was wrong, or something broke without `--go-on` |
+
+* **A flood is one message.** What breaks together is told together, and there is a message of each kind of thing at most every ten minutes. What came between is in the next one if it is still so, and otherwise in the one that says that all is whole.
+* **A command that fails** or takes longer than 30 seconds is logged as `NOBODY WAS TOLD` and run again a minute later, with how the network stands by then. The watch goes on meanwhile.
+* **`--told`** is a small file with what was told. A watch that is started again with it does not repeat itself. It says that all is whole only after it has looked for a lease, or for `--within` if that is less.
+* **`--died`**, added to the same options, watches nothing. It tells that the watch died, unless the watch said so itself. Have systemd run it with `OnFailure=`, since a watch that is killed can say nothing.
+* **Give `--within`.** Without it a network that settles nothing breaks nothing for a whole lease.
+
+The staging script does all of this in the units `ssqnew-watch` and `solana2-watch`. Put the command in the env file as `SSQ_TELL_CMD`. The script's `status` says `NOBODY IS TOLD` when there is none. `SSQ_WATCH_WITHIN` is the bound in slots, 3000 unless you say otherwise.
+
+**A watch on the same machine dies with it, and then nobody is told.** Run a second one on another machine, with its own command. A front's address is enough for it: `--manifest https://<host>/node`.
+
 ## What it costs
 
 Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.

@@ -111,6 +111,11 @@ RAYON_THREADS="${RAYON_NUM_THREADS:-6}"
 NODE_MEMORY_MAX="${SSQ_NODE_MEMORY_MAX:-8G}"
 PROVER_MEMORY_MAX="${SSQ_PROVER_MEMORY_MAX:-16G}"
 
+# Who is told when the network stops: a shell command that gets one plain message on its standard input (`solana-squared watch --tell`). Without it nobody is.
+TELL_CMD="${SSQ_TELL_CMD:-}"
+# What the watch holds the network to, in slots of Solana: some 20 minutes. The vault's own lease is a day.
+WATCH_WITHIN="${SSQ_WATCH_WITHIN:-3000}"
+
 # Optional command wrapper (e.g. memory-capped launcher in operator.env), demo seeder & Playwright
 EXEC_WRAPPER="${SSQ_EXEC_WRAPPER:-}"
 STAGE_SEED_CMD="${STAGE_SEED_CMD:-}"
@@ -135,7 +140,8 @@ Subcommands:
   bootstrap     Check executable programs, fund purses and the public faucet,
                 open the vault, deposit pool liquidity and bond producers.
   up            Start all staged nodes + 2 HORNET relays + local onion-gateway
-                as isolated transient systemd user units (`ssqnew-*`).
+                as isolated transient systemd user units (`ssqnew-*`), and then a watch over
+                them, which runs SSQ_TELL_CMD of the env file with a message when something breaks.
   down          Stop all staged `ssqnew-*` node & relay units.
   stage         Start staged faucet, explorer, and front on `--stage-bind`
                 (default 127.0.0.1:18847) serving both /node and /play/node.
@@ -154,7 +160,8 @@ Subcommands:
                 REFUSES unless BOTH `--execute-stage` AND `--confirm-public-cutover`.
   back          Restore links, services and publications from `swap-<rev>.was`.
                 REFUSES unless BOTH `--execute-stage` AND `--confirm-public-cutover`.
-  status        Read-only status of staged `ssqnew-*` units and `/network`.
+  status        Read-only status of staged `ssqnew-*` units and `/network`, and whether
+                anybody is told when the network stops.
   help          Show this help message.
 
 Safety Flags:
@@ -307,6 +314,7 @@ L1_DIR="${SSQ_L1_DIR:-$ARTIFACTS/sem_vm/solana_squared_l1}"
 FLOOR_DIR="${SSQ_FLOOR_DIR:-$ARTIFACTS}"
 PUBLISH="$REPO_ROOT/dreggference/web/ops/network"
 UNITS="$HOME/.config/systemd/user"
+RUNTIME_UNITS="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user"
 BACKUP="$DEPLOY_DIR/swap-$REV.was"
 if [[ "$EXECUTE" == 1 && "$SUBCMD" != back ]]; then
   [[ ! -L "$NET_DIR" ]] && python3 -I -c 'import os, sys
@@ -957,10 +965,86 @@ cmd_up() {
     wait_http "http://$STAGE_ONION_GW_ADDR/network" "$(read_manifest_field "$NET_DIR/network.toml" vault_address_hex "")"
     require_active "${units[@]}"
   fi
+  start_staged_watch
+}
+
+# The watch over the network of a directory, and what tells of its own end. The command of SSQ_TELL_CMD may have a secret in it, so it is in a file
+# that its owner alone reads, and on no command line and in no unit.
+tell_file() { printf '%s/tell.sh' "$NET_DIR"; }
+
+write_tell_file() {
+  [[ -n "$TELL_CMD" ]] || return 0
+  if [[ "$EXECUTE" == 1 ]]; then
+    printf '#!/bin/sh\n# SSQ_TELL_CMD, as the staging script had it.\n%s\n' "$TELL_CMD" | write_file_or_preview "$(tell_file)" 700
+  else
+    printf '[dry-run] write %s (mode 700) with the command of SSQ_TELL_CMD\n' "$(tell_file)"
+  fi
+}
+
+somebody_is_told() { [[ -n "$TELL_CMD" || -s "$(tell_file)" ]]; }
+
+# NET: the arguments of the watch over the network in that directory, in `watch_args`. The provers are in no manifest.
+watch_command() {
+  local net="$1" i
+  watch_args=(watch --manifest "$net/network.toml" --go-on --within "$WATCH_WITHIN" --every-ms 5000)
+  for ((i = 0; i < PROVERS; i++)); do
+    if [[ "$EXECUTE" == 1 && ! -e "$NET_DIR/prover-$i.toml" ]]; then break; fi
+    watch_args+=(--node "prover-$i=http://$(read_manifest_field "$NET_DIR/prover-$i.toml" bind_addr "127.0.0.1:$((BASE_PORT + 74 + i))")")
+  done
+  if somebody_is_told; then watch_args+=(--tell "$net/tell.sh" --told "$net/told.json"); fi
+}
+
+# PROGRAM LOG ARGUMENTS...: the unit that systemd starts when the watch died. It goes on until somebody was told.
+render_watch_died_unit() {
+  local program="$1" log="$2"
+  shift 2
+  cat <<EOF
+[Unit]
+Description=Solana² Devnet: tell that the watch died
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=${program} $* --died
+Restart=on-failure
+RestartSec=60
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=append:${log}
+StandardError=append:${log}
+EOF
+}
+
+start_staged_watch() {
+  local watch_args=() died=()
+  write_tell_file
+  watch_command "$NET_DIR"
+  if somebody_is_told; then
+    render_watch_died_unit "$BIN" "$NET_DIR/logs/watch.log" "${watch_args[@]}" | write_file_or_preview "$RUNTIME_UNITS/ssqnew-watch-died.service" 644
+    run_cmd systemctl --user daemon-reload
+    died=(-p "OnFailure=ssqnew-watch-died.service")
+  fi
+  run_cmd systemd-run --user -q --unit=ssqnew-watch ${died[@]+"${died[@]}"} \
+    -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=2G" -p "UMask=0077" -p "NoNewPrivileges=true" \
+    -p "Restart=always" -p "RestartSec=5" -p "StartLimitIntervalSec=0" \
+    -p "StandardOutput=append:$NET_DIR/logs/watch.log" \
+    -p "StandardError=append:$NET_DIR/logs/watch.log" \
+    "$BIN" "${watch_args[@]}"
+  if [[ "$EXECUTE" == 1 ]]; then require_active ssqnew-watch; fi
+  say_who_is_told
+}
+
+say_who_is_told() {
+  if somebody_is_told; then
+    note "told when the network stops: whoever the command in $(tell_file) reaches"
+  else
+    note "NOBODY IS TOLD when this network stops: set SSQ_TELL_CMD in the env file and run 'up' or 'swap' with it"
+  fi
 }
 
 cmd_down() {
-  local units=() n node_names=()
+  # The watch goes first: what is stopped after it is no news.
+  local units=(ssqnew-watch ssqnew-watch-died) n node_names=()
   node_list
   for n in "${node_names[@]}"; do units+=("ssqnew-$n"); done
   units+=(ssqnew-onion-gateway ssqnew-relay-first ssqnew-relay-second)
@@ -1236,6 +1320,16 @@ install_public_units() {
     | write_file_or_preview "$UNITS/solana2-explorer.service" 644
   render_relay_unit "second" "$r2_addr" "$door_addr" "$r1_key" | write_file_or_preview "$UNITS/solana2-relay-second.service" 644
   render_relay_unit "first" "$r1_addr" "$r2_addr" "" | write_file_or_preview "$UNITS/solana2-relay-first.service" 644
+  local watch_args=()
+  write_tell_file
+  watch_command "$net"
+  render_side_unit watch "a watch over the network" 1 "${watch_args[@]}" \
+    | if somebody_is_told; then sed 's/^StartLimitIntervalSec=0$/&\nOnFailure=solana2-watch-died.service/'; else cat; fi \
+    | write_file_or_preview "$UNITS/solana2-watch.service" 644
+  if somebody_is_told; then
+    render_watch_died_unit "$DEPLOY_DIR/bin/current/solana-squared" "$net/logs/watch.log" "${watch_args[@]}" \
+      | write_file_or_preview "$UNITS/solana2-watch-died.service" 644
+  fi
   printf '[Service]\nMemoryMax=%s\n' "$PROVER_MEMORY_MAX" \
     | write_file_or_preview "$UNITS/solana2@prover-0.service.d/memory.conf" 644
 }
@@ -1505,9 +1599,10 @@ cmd_swap() {
     note "  4. Stop active live solana2@*, solana2-{faucet,explorer,front,relay-first,relay-second}, AND retire legacy committee-settled solana2-play.service"
     note "  5. Set aside every solana2* unit file, drop-in and boot link of the release that ran, and write this release's: nodes, front, faucet, explorer, relays, prover MemoryMax=$PROVER_MEMORY_MAX"
     note "  6. Flip symlinks: net-fi -> $NET_DIR, bin/current -> $BIN_TAG, bin/door -> current, web/current -> $web"
-    note "  7. Start unified proof-settled units, and have them (and no unit of the release before) start with the machine: ${new_units[*]}"
+    note "  7. Start unified proof-settled units, and have them (and no unit of the release before) start with the machine: ${new_units[*]}, and then solana2-watch"
     note "  8. Verify all services and HTTP routes before publishing, restore automatically on failure"
     install_public_units "$r1_addr" "$r1_key" "$r2_addr" "$door_addr"
+    say_who_is_told
     return 0
   fi
 
@@ -1548,11 +1643,14 @@ PY
   replace_link current "$DEPLOY_DIR/bin/door"
   replace_link "$web" "$DEPLOY_DIR/web/current"
   # After a reboot the machine starts this network whole, and nothing of the one before.
-  systemctl --user --quiet enable "${new_units[@]}"
+  systemctl --user --quiet enable "${new_units[@]}" solana2-watch
   systemctl --user start "${new_units[@]}"
   check_nodes "${node_names[@]}"
   check_front "$PUBLIC_BIND_ADDR" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR"
-  require_active "${new_units[@]}"
+  # It looks from when all is there: before that it would tell somebody of nodes that are only starting.
+  systemctl --user start solana2-watch
+  require_active "${new_units[@]}" solana2-watch
+  say_who_is_told
   publish_manifest "$BACKUP/next"
   trap - EXIT
 }
@@ -1568,6 +1666,7 @@ cmd_back() {
 }
 
 cmd_status() {
+  say_who_is_told
   if [[ "$EXECUTE" == 0 ]]; then note "would inspect ssqnew-* and http://$STAGE_BIND_ADDR/node/network"; return; fi
   note "mode=$([[ "$EXECUTE" -eq 1 ]] && echo execute || echo dry-run) rev=$REV deploy_dir=$DEPLOY_DIR net_dir=$NET_DIR"
   if command -v systemctl >/dev/null 2>&1; then

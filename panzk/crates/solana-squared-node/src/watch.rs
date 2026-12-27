@@ -32,6 +32,11 @@ use crate::l1::{L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client};
 use crate::ops::LOOK;
 use crate::wire::{WsEvent, read_header};
 
+#[path = "watch_tell.rs"]
+mod tell;
+
+use tell::Teller;
+
 // --- What is watched ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +230,102 @@ impl fmt::Display for Statement {
     }
 }
 
+/// What a person is told of, each with its own time since it was told last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Broken(Statement),
+    /// A node says itself that it cannot do its work. That breaks no statement, and somebody has to do something.
+    NotReady,
+    /// The watch does not hear from Solana, and so sees nothing late.
+    Solana,
+    Whole,
+    Ended,
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Kind::Broken(s) => s.fmt(f),
+            Kind::NotReady => f.write_str("a node is not ready"),
+            Kind::Solana => f.write_str("Solana is silent"),
+            Kind::Whole => f.write_str("whole again"),
+            Kind::Ended => f.write_str("the watch ended"),
+        }
+    }
+}
+
+/// What has to be seen before something that was wrong is right again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Until {
+    /// Nothing mends it: two histories, or a stake that is gone.
+    Never,
+    /// L1 settled this batch.
+    Settled(u64),
+    /// This entry of L1's queue does not wait any more.
+    Taken(u64),
+    /// L1 has another next batch or entry than these.
+    Moved((u64, u64)),
+    Answers(String),
+    Ready(String),
+    /// The node has seen L1 settle the batches before this one.
+    Hears(String, u64),
+    /// The node shows the batches before this one.
+    Shows(String, u64),
+    Solvent(String),
+    /// L1's slot goes on.
+    Solana,
+}
+
+impl Until {
+    fn node(&self) -> Option<&str> {
+        match self {
+            Until::Answers(n) | Until::Ready(n) | Until::Hears(n, _) | Until::Shows(n, _) | Until::Solvent(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// For whoever has not read what this watches, and is tired.
+    fn plain(&self, kind: Kind) -> String {
+        match self {
+            Until::Never if kind == Kind::Broken(Statement::OneHistory) => "Two answers about the same batch differ. Keep every log, and restart nothing yet.".into(),
+            Until::Never if kind == Kind::Broken(Statement::NobodyPays) => "A stake was taken, tokens were burnt or the vault was frozen, and nobody had said that it would be.".into(),
+            Until::Never => "The watch itself is broken in part.".into(),
+            Until::Settled(n) => format!("Batch {n} is late: somebody has a receipt for it, and Solana has not settled it."),
+            Until::Taken(n) => format!("Entry {n} of the vault's queue, a deposit or a way out, waits for too long."),
+            Until::Moved(_) => "The network stands: something waits, and Solana settles nothing.".into(),
+            Until::Answers(n) => format!("{n} does not answer."),
+            Until::Ready(n) if kind == Kind::NotReady => format!("{n} says that it cannot do its work."),
+            Until::Ready(n) => format!("{n} is behind Solana and does not catch up."),
+            Until::Hears(n, _) => format!("{n} says that it is ready, and has not heard what Solana settled."),
+            Until::Shows(n, _) => format!("{n} says that it is ready, and lacks batches that Solana settled."),
+            Until::Solvent(_) => "The vault holds less than it owes.".into(),
+            Until::Solana => "Solana does not answer the watch, which sees nothing that is late meanwhile.".into(),
+        }
+    }
+}
+
+/// Something that is wrong, or was.
+#[derive(Clone, Debug)]
+struct Trouble {
+    id: u64,
+    kind: Kind,
+    key: String,
+    plain: String,
+    said: String,
+    since_ms: u64,
+    seen_ms: u64,
+    /// The batch that L1 was to settle next when it was seen.
+    batch: Option<u64>,
+    until: Until,
+    over_ms: Option<u64>,
+}
+
+impl Trouble {
+    fn for_good(&self) -> bool {
+        self.until == Until::Never
+    }
+}
+
 impl fmt::Display for Broken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "BROKEN after {:.1} s: {}: {}", self.at_ms as f64 / 1_000.0, self.what, self.said)
@@ -287,6 +388,10 @@ struct Node {
     lacks: VecDeque<(u64, u64)>,
 }
 
+/// Troubles that are remembered until somebody is told.
+const TROUBLES: usize = 1 << 10;
+/// So long a node may say that it is not ready, and Solana be silent, before a person is told.
+const PATIENT_MS: u64 = 300_000;
 /// Batches of which it is remembered what was shown.
 const KEPT: usize = 1 << 16;
 
@@ -315,6 +420,11 @@ pub struct Watch {
     nodes: BTreeMap<String, Node>,
     broken: Vec<Broken>,
     said: BTreeSet<(Statement, String)>,
+    /// What is wrong now, and what was since somebody was told that all is well.
+    troubles: Vec<Trouble>,
+    next_trouble: u64,
+    /// The last slot of L1's, and when it was first seen.
+    heard: Option<(u64, u64)>,
     receipts: u64,
     entries: BTreeSet<u64>,
     slowest: u64,
@@ -325,7 +435,7 @@ impl Watch {
         let nodes = plan.nodes.iter().map(|n| (n.0.clone(), Node::default())).collect();
         let mut w = Watch {
             plan, nodes, within: None, down: BTreeSet::new(), ended: false, expected: BTreeSet::new(), first: None, l1: None, looks: VecDeque::new(), batches: BTreeMap::new(), late: BTreeSet::new(),
-            makes: None, settles: None, stood: None, broken: vec![], said: BTreeSet::new(), receipts: 0, entries: BTreeSet::new(), slowest: 0,
+            makes: None, settles: None, stood: None, broken: vec![], said: BTreeSet::new(), troubles: vec![], next_trouble: 0, heard: None, receipts: 0, entries: BTreeSet::new(), slowest: 0,
         };
         w.works();
         w
@@ -335,10 +445,54 @@ impl Watch {
         &self.broken
     }
 
-    /// `key`: what makes it another breach than one that was said.
-    fn breaks(&mut self, ms: u64, what: Statement, key: String, said: String) {
+    /// `key`: what makes it another breach than one that was said. `since`: when it began, and `until`: what ends it.
+    fn breaks(&mut self, ms: u64, since: u64, what: Statement, key: String, until: Until, said: String) {
+        self.trouble(ms, since, Kind::Broken(what), &key, until, &said);
         if self.said.insert((what, key)) {
             self.broken.push(Broken { what, said, at_ms: ms });
+        }
+    }
+
+    // --- What is wrong now ---
+
+    fn trouble(&mut self, ms: u64, since: u64, kind: Kind, key: &str, until: Until, said: &str) {
+        if self.troubles.iter().any(|t| t.over_ms.is_none() && t.kind == kind && t.key == key) {
+            return;
+        }
+        if self.troubles.len() >= TROUBLES {
+            // One that is over is forgotten before one that is not.
+            let i = self.troubles.iter().position(|t| t.over_ms.is_some()).unwrap_or(0);
+            self.troubles.remove(i);
+        }
+        let (id, batch) = (self.next_trouble, self.settled());
+        self.next_trouble += 1;
+        self.troubles.push(Trouble { id, kind, key: key.into(), plain: until.plain(kind), said: said.into(), since_ms: since, seen_ms: ms, batch, until, over_ms: None });
+    }
+
+    fn mends(&mut self, ms: u64, by: impl Fn(&Until) -> bool) {
+        self.troubles.iter_mut().filter(|t| t.over_ms.is_none() && by(&t.until)).for_each(|t| t.over_ms = Some(ms));
+    }
+
+    /// How many batches L1 has settled.
+    fn settled(&self) -> Option<u64> {
+        self.l1.as_ref().map(|l| l.seq)
+    }
+
+    /// Everybody who is to be there answers now, and none says that it is not ready.
+    fn well(&self) -> bool {
+        self.blind().is_empty() && self.nodes.iter().all(|(name, n)| !self.is_up(name) || (n.silent.is_none() && n.unready.is_none()))
+    }
+
+    /// It has looked for so long that whatever was late when it began has been said to be.
+    fn has_looked(&self) -> bool {
+        self.first.as_ref().zip(self.l1.as_ref()).is_some_and(|(first, l)| l.slot > first.slot.saturating_add(l.lease.max(l.window)))
+    }
+
+    /// L1 gave no answer at `ms`, or none of a later slot than before.
+    pub fn no_slot(&mut self, ms: u64, why: &str) {
+        let (slot, since) = *self.heard.get_or_insert((0, ms));
+        if ms.saturating_sub(since) >= PATIENT_MS {
+            self.trouble(ms, since, Kind::Solana, "L1", Until::Solana, &format!("the last slot that was heard of is {slot}. {why}"));
         }
     }
 
@@ -355,7 +509,10 @@ impl Watch {
     /// Be told what is done to the network.
     pub fn word(&mut self, ms: u64, w: &Word) {
         match w {
-            Word::Down(n) => drop(self.down.insert(n.clone())),
+            Word::Down(n) => {
+                self.down.insert(n.clone());
+                self.mends(ms, |u| u.node() == Some(n));
+            }
             Word::Up(n) => {
                 self.down.remove(n);
                 let node = self.nodes.entry(n.clone()).or_default();
@@ -365,7 +522,10 @@ impl Watch {
             Word::Conviction => drop(self.expected.insert("conviction")),
             Word::Unstake => drop(self.expected.insert("unstake")),
             Word::Freeze => drop(self.expected.insert("freeze")),
-            Word::Ended => self.ended = true,
+            Word::Ended => {
+                self.ended = true;
+                self.mends(ms, |u| matches!(u, Until::Settled(_) | Until::Taken(_) | Until::Moved(_)));
+            }
         }
         self.works();
     }
@@ -387,7 +547,7 @@ impl Watch {
             }
         }
         for (name, said) in other {
-            self.breaks(ms, Statement::OneHistory, format!("{name} of {seq} at {by}"), said);
+            self.breaks(ms, ms, Statement::OneHistory, format!("{name} of {seq} at {by}"), Until::Never, said);
         }
         while self.batches.len() > KEPT {
             self.batches.pop_first();
@@ -398,7 +558,7 @@ impl Watch {
     pub fn header(&mut self, ms: u64, by: &str, asked: u64, seq: u64, digest: &[u8], state: &[u8]) {
         self.nodes.entry(by.into()).or_default().headers += 1;
         if asked != seq {
-            self.breaks(ms, Statement::OneHistory, format!("{asked} at {by}"), format!("{by} shows batch {seq} as batch {asked}"));
+            self.breaks(ms, ms, Statement::OneHistory, format!("{asked} at {by}"), Until::Never, format!("{by} shows batch {seq} as batch {asked}"));
         }
         self.shows(ms, by, seq, Some(digest), Some(state));
         self.certified(by, seq);
@@ -429,13 +589,19 @@ impl Watch {
     pub fn vault(&mut self, ms: u64, mut v: Vault) {
         let most = self.within.unwrap_or(u64::MAX);
         (v.lease, v.window) = (v.lease.min(most), v.window.min(most));
+        if self.heard.is_none_or(|(slot, _)| v.slot > slot) {
+            self.heard = Some((v.slot, ms));
+            self.mends(ms, |u| *u == Until::Solana);
+        } else {
+            self.no_slot(ms, "It answers, and its slot does not go on.");
+        }
         // An RPC of many machines answers with an older slot now and then.
         if self.l1.as_ref().is_some_and(|l| v.slot < l.slot) {
             return;
         }
         if let Some(l) = self.l1.as_ref().filter(|l| v.seq < l.seq) {
             let said = format!("L1 has settled {} batches at slot {}, and had settled {} at slot {}", v.seq, v.slot, l.seq, l.slot);
-            self.breaks(ms, Statement::OneHistory, format!("L1 back to {}", v.seq), said);
+            self.breaks(ms, ms, Statement::OneHistory, format!("L1 back to {}", v.seq), Until::Never, said);
         }
         let begins = v.seq.saturating_sub(v.settled.len() as u64);
         for (seq, d) in (begins..v.seq).zip(&v.settled) {
@@ -444,8 +610,21 @@ impl Watch {
         if let Some(last) = v.seq.checked_sub(1) {
             self.shows(ms, "L1", last, None, Some(&v.state));
         }
+        self.mends(ms, |u| match u {
+            Until::Settled(seq) => v.seq > *seq,
+            Until::Taken(index) => v.waiting.iter().all(|w| w.0 != *index),
+            Until::Moved(at) => (v.seq, v.inbox) != *at,
+            _ => false,
+        });
         self.pays(ms, &v);
         if v.frozen {
+            // Also where too few were up for it to be anybody's breach: it is the end of the vault, and nobody said that it would come.
+            if self.expected.contains("freeze") || self.ended {
+                self.mends(ms, |u| matches!(u, Until::Settled(_) | Until::Taken(_) | Until::Moved(_)));
+            } else if self.first.as_ref().is_some_and(|f| !f.frozen) {
+                let said = format!("the vault is frozen at slot {} before batch {}", v.slot, v.seq);
+                self.trouble(ms, ms, Kind::Broken(Statement::NobodyPays), "freeze", Until::Never, &said);
+            }
             self.ended = true;
             self.works();
         }
@@ -484,7 +663,7 @@ impl Watch {
             all.push(("freeze", format!("the vault is frozen at slot {} before batch {}, and enough of the network was up to go on", v.slot, v.seq)));
         }
         for (key, said) in all {
-            self.breaks(ms, Statement::NobodyPays, key.into(), said);
+            self.breaks(ms, ms, Statement::NobodyPays, key.into(), Until::Never, said);
         }
     }
 
@@ -514,7 +693,7 @@ impl Watch {
                 waits.push((from.max(since), format!("entry {index} of L1's queue")));
                 let due = from.saturating_add(v.window).max(since.saturating_add(v.lease));
                 if v.slot > due && self.late.insert(index) {
-                    late.push((format!("entry {index}"), format!("entry {index} of L1's queue is counted from slot {from} and was to be taken in by slot {due}. At slot {} L1 has taken in those before {}", v.slot, v.inbox)));
+                    late.push((format!("entry {index}"), Until::Taken(index), format!("entry {index} of L1's queue is counted from slot {from} and was to be taken in by slot {due}. At slot {} L1 has taken in those before {}", v.slot, v.inbox)));
                 }
             }
             for (seq, b) in self.batches.range_mut(v.seq..) {
@@ -524,7 +703,7 @@ impl Watch {
                 let due = from.saturating_add(o.leases.saturating_mul(v.lease));
                 if v.slot > due && !o.late {
                     o.late = true;
-                    late.push((format!("receipt {seq}"), format!("{} gave a receipt for batch {seq} by slot {}, and L1 was to settle it by slot {due}. At slot {} L1 has settled those before {}", o.by, o.from.unwrap_or(v.slot), v.slot, v.seq)));
+                    late.push((format!("receipt {seq}"), Until::Settled(*seq), format!("{} gave a receipt for batch {seq} by slot {}, and L1 was to settle it by slot {due}. At slot {} L1 has settled those before {}", o.by, o.from.unwrap_or(v.slot), v.slot, v.seq)));
                 }
             }
         }
@@ -535,9 +714,9 @@ impl Watch {
                 }
             }
         }
-        for (key, said) in late {
+        for (key, until, said) in late {
             let said = format!("{said}. {}", self.stand());
-            self.breaks(ms, Statement::Promises, key, said);
+            self.breaks(ms, ms, Statement::Promises, key, until, said);
         }
         let at = (v.seq, v.inbox);
         if let Some((from, what)) = waits.into_iter().min().map(|(from, what)| (from.max(v.last_settled_slot), what))
@@ -546,7 +725,9 @@ impl Watch {
         {
             self.stood = Some(at);
             let said = format!("{what} waits, and L1 stands before batch {} since slot {from}: at slot {} that is longer than the lease of {} slots. {}", v.seq, v.slot, v.lease, self.stand());
-            self.breaks(ms, Statement::GoesOn, format!("{at:?}"), said);
+            // The last batch that L1 took came then, or this watch.
+            let since = self.looks.back().map_or(ms, |l| l.0);
+            self.breaks(ms, since, Statement::GoesOn, format!("{at:?}"), Until::Moved(at), said);
         }
     }
 
@@ -565,28 +746,45 @@ impl Watch {
         if !up || asked < n.up_ms {
             return;
         }
-        let mut all: Vec<(Statement, String, String)> = vec![];
+        let mut all: Vec<(u64, Statement, String, Until, String)> = vec![];
+        let mut unready = None;
+        // What this answer shows to be right again.
+        let mut right: Vec<Until> = vec![];
+        let (mut hears, mut has_all) = (0, 0);
         match answer {
             Answer::Silence(why) => {
                 let since = *n.silent.get_or_insert(asked);
                 if ms.saturating_sub(since) >= LOOK.as_millis() as u64 {
-                    all.push((Statement::Ready, format!("silence of {name} since {since}"), format!("{name} has not answered for {:.1} s, and nobody said that it would be down: {why}", (ms - since) as f64 / 1_000.0)));
+                    all.push((since, Statement::Ready, format!("silence of {name} since {since}"), Until::Answers(name.into()), format!("{name} has not answered for {:.1} s, and nobody said that it would be down: {why}", (ms - since) as f64 / 1_000.0)));
                 }
             }
             Answer::Says { ready, why, status } => {
                 n.silent = None;
                 n.answers += 1;
+                right.push(Until::Answers(name.into()));
+                if ready == Some(true) {
+                    right.push(Until::Ready(name.into()));
+                }
                 match (ready, n.unready) {
                     (Some(false), None) => n.unready = Some(asked),
                     (Some(true), Some(since)) => (n.unready, n.unready_ms) = (None, n.unready_ms + asked.saturating_sub(since)),
                     _ => {}
                 }
+                if ready == Some(false)
+                    && let Some(since) = n.unready.filter(|since| asked.saturating_sub(*since) >= PATIENT_MS)
+                {
+                    unready = Some((since, why.clone()));
+                }
                 let vault = &status["vault"];
+                if vault["solvent"] == true {
+                    right.push(Until::Solvent(name.into()));
+                }
                 if vault["solvent"] == false {
                     let said = format!("{name} says at batch {} that the vault holds {} lamports and owes {}", vault["seq"], vault["held_lamports"], vault["owed_lamports"]);
-                    all.push((Statement::NobodyPays, "solvent".into(), said));
+                    all.push((ms, Statement::NobodyPays, "solvent".into(), Until::Solvent(name.into()), said));
                 }
                 n.certified = status["certified_seq"].as_u64();
+                (hears, has_all) = (vault["seq"].as_u64().unwrap_or(0), n.certified.map_or(0, |c| c + 1));
                 let shows = matches!(status["role"].as_str(), Some("light-client" | "committee" | "follower" | "sequencer"));
                 let behind = ready == Some(false) && why.split("; ").all(|w| w.starts_with(LACKS));
                 match (slot, settled) {
@@ -602,7 +800,7 @@ impl Watch {
                             && then.saturating_add(lease) < now
                             && lacks >= lacked
                         {
-                            all.push((Statement::GetsThere, format!("{name} since {:?}", n.unready), format!(
+                            all.push((n.unready.unwrap_or(ms), Statement::GetsThere, format!("{name} since {:?}", n.unready), Until::Ready(name.into()), format!(
                                 "{name} is up and not ready, lacked {lacked} batches of those that L1 had settled at slot {then}, and lacks {lacks} at slot {now}, more than a lease of {lease} slots later. It says no more than: {why}"
                             )));
                         }
@@ -615,7 +813,7 @@ impl Watch {
                     if let (Some(has), Some(l1)) = (vault["seq"].as_u64(), had(patience))
                         && has < l1
                     {
-                        all.push((Statement::Ready, format!("{name} behind {l1}"), format!("{name} says that it is ready and that L1 has settled the batches before {has}, and those before {l1} were settled {patience} ms ago")));
+                        all.push((ms, Statement::Ready, format!("{name} behind {l1}"), Until::Hears(name.into(), l1), format!("{name} says that it is ready and that L1 has settled the batches before {has}, and those before {l1} were settled {patience} ms ago")));
                     }
                     let long = n.up_slot.zip(slot).is_some_and(|(up, (now, lease))| now > up.saturating_add(lease));
                     if shows && long && can
@@ -623,13 +821,21 @@ impl Watch {
                         && n.certified.map_or(0, |c| c + 1) < l1
                     {
                         let has = n.certified.map_or("no batch".into(), |c| format!("batch {c} as its last"));
-                        all.push((Statement::Promises, format!("{name} lacks {l1}"), format!("{name} says that it is ready and has {has}: L1 had settled those before {l1} a lease ago")));
+                        all.push((ms, Statement::Promises, format!("{name} lacks {l1}"), Until::Shows(name.into(), l1), format!("{name} says that it is ready and has {has}: L1 had settled those before {l1} a lease ago")));
                     }
                 }
             }
         }
-        for (what, key, said) in all {
-            self.breaks(ms, what, key, said);
+        self.mends(ms, |u| match u {
+            Until::Hears(n, seq) => n == name && hears >= *seq,
+            Until::Shows(n, seq) => n == name && has_all >= *seq,
+            _ => right.contains(u),
+        });
+        if let Some((since, why)) = unready {
+            self.trouble(ms, since, Kind::NotReady, name, Until::Ready(name.into()), &format!("it says: {why}"));
+        }
+        for (since, what, key, until, said) in all {
+            self.breaks(ms, since, what, key, until, said);
         }
     }
 
@@ -816,7 +1022,7 @@ fn ask_node(s: &Shared, agent: &ureq::Agent, name: &str, url: &str, asked: &mut 
         let (h, ms, mut w) = (header_in(&v), s.ms(), s.lock());
         match h {
             Ok((of, digest, state)) => w.header(ms, name, seq, of, &digest, &state),
-            Err(e) => w.breaks(ms, Statement::OneHistory, format!("{seq} at {name}"), format!("{name} shows something as batch {seq} that is no header: {e}")),
+            Err(e) => w.breaks(ms, ms, Statement::OneHistory, format!("{seq} at {name}"), Until::Never, format!("{name} shows something as batch {seq} that is no header: {e}")),
         }
     }
 }
@@ -840,11 +1046,11 @@ async fn listen(s: &Shared, http: &reqwest::Client, name: &str, url: &str) -> Re
         match e {
             WsEvent::PreconfIssued(r) => match decode_hex_exact::<32>("a receipt's digest", &r.preconf_digest_hex) {
                 Ok(d) => w.receipt(ms, name, r.seq, &d),
-                Err(e) => w.breaks(ms, Statement::OneHistory, format!("receipt {} at {name}", r.seq), format!("{name} gave a receipt for batch {} that names none: {e}", r.seq)),
+                Err(e) => w.breaks(ms, ms, Statement::OneHistory, format!("receipt {} at {name}", r.seq), Until::Never, format!("{name} gave a receipt for batch {} that names none: {e}", r.seq)),
             },
             WsEvent::BatchCertified { seq, post_state_hex, .. } => match hex::decode(&post_state_hex) {
                 Ok(state) => w.state(ms, name, seq, &state),
-                Err(e) => w.breaks(ms, Statement::OneHistory, format!("state {seq} at {name}"), format!("{name} says that batch {seq} is certified, with a state that is none: {e}")),
+                Err(e) => w.breaks(ms, ms, Statement::OneHistory, format!("state {seq} at {name}"), Until::Never, format!("{name} says that batch {seq} is certified, with a state that is none: {e}")),
             },
             WsEvent::BlindBatchLocked { .. } | WsEvent::BatchSettledOnL1 { .. } | WsEvent::WatchtowerAlert { .. } => {}
         }
@@ -866,7 +1072,13 @@ impl Watcher {
             s.each(|| match l1.observe_vault() {
                 Ok(v) => s.lock().vault(s.ms(), Vault::from(&v)),
                 // While it is silent its slots are not seen either, and nothing is late by them.
-                Err(e) => if s.lock().l1.is_none() { eprintln!("L1: {e}") },
+                Err(e) => {
+                    let (ms, mut w) = (s.ms(), s.lock());
+                    if w.l1.is_none() {
+                        eprintln!("L1: {e}");
+                    }
+                    w.no_slot(ms, &e);
+                }
             });
         })?;
         for (name, url) in nodes.clone() {
@@ -916,6 +1128,11 @@ impl Watcher {
         self.shared.lock().word(ms, w);
     }
 
+    /// Whether a thread of this broke off, so that something is not looked at any more.
+    fn lame(&self) -> bool {
+        self.shared.goes_on() && self.threads.iter().any(JoinHandle::is_finished)
+    }
+
     pub fn broken(&self) -> Vec<Broken> {
         self.shared.lock().broken().to_vec()
     }
@@ -931,7 +1148,7 @@ impl Watcher {
         for t in self.threads.drain(..) {
             if t.join().is_err() {
                 let ms = self.shared.ms();
-                self.shared.lock().breaks(ms, Statement::Ready, "watcher".into(), "a thread of the watcher itself broke off: what it was to look at was not looked at".into());
+                self.shared.lock().breaks(ms, ms, Statement::Ready, "watcher".into(), Until::Never, "a thread of the watcher itself broke off: what it was to look at was not looked at".into());
             }
         }
     }
@@ -982,6 +1199,16 @@ pub struct Options {
     /// Go on after something is broken, and fail at the end.
     #[arg(long)]
     pub go_on: bool,
+    /// Run this shell command with a message for a person on its standard input: when something breaks, a node says for five minutes that it is not ready or Solana is silent for as long; when all is
+    /// whole again; and when this ends without being told to. Of each kind of thing at most every ten minutes. A command that fails or takes longer than 30 seconds is run again a minute later.
+    #[arg(long, value_name = "COMMAND")]
+    pub tell: Option<String>,
+    /// Keep in this file what was told, so that a watch that is started again does not say it again, and says when it is over.
+    #[arg(long, requires = "tell")]
+    pub told: Option<PathBuf>,
+    /// Watch nothing. Tell that the watch with these options died, unless it said so itself, and end: for whatever sees its process end, as systemd's `OnFailure`.
+    #[arg(long, requires = "tell")]
+    pub died: bool,
 }
 
 /// The whole lines of the control file after the first `had` bytes.
@@ -997,31 +1224,68 @@ fn new_lines(file: &std::path::Path, had: &mut usize) -> Result<Vec<String>, Str
     Ok(new[..whole].lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_owned).collect())
 }
 
+/// How a watch ended that did not fail itself.
+#[derive(PartialEq, Eq)]
+enum End {
+    Told,
+    Broken,
+}
+
 /// Watch until told to stop. An error is what broke.
 pub fn run(o: &Options) -> Result<(), String> {
+    let teller = o.tell.as_ref().map(|c| Arc::new(Mutex::new(Teller::new(&o.manifest.display().to_string(), c, o.told.as_deref()))));
+    let ended = |why: &str| teller.as_ref().map_or(Ok(()), |t| t.lock().unwrap_or_else(|e| e.into_inner()).ended(why));
+    if o.died {
+        if let (Some(t), Ok(m)) = (&teller, NetworkManifest::load(&o.manifest)) {
+            t.lock().unwrap_or_else(|e| e.into_inner()).name(&m.name);
+        }
+        return ended("its process died or was killed. The reason is in the log of its unit.");
+    }
+    let (why, result) = match watch(o, teller.as_ref()) {
+        Ok((End::Told, r)) => (None, r.result()),
+        Ok((End::Broken, r)) => (Some("something broke, and without --go-on it ends then.".to_string()), r.result()),
+        Err(e) => (Some(e.clone()), Err(e)),
+    };
+    if let Some(why) = why
+        && let Err(e) = ended(&why)
+    {
+        eprintln!("{e}");
+    }
+    result
+}
+
+fn watch(o: &Options, teller: Option<&Arc<Mutex<Teller>>>) -> Result<(End, Report), String> {
     let mut m = NetworkManifest::load(&o.manifest)?;
     if let Some(u) = &o.rpc_url {
         m.l1_rpc_url = u.clone();
     }
-    let w = Watcher::start(&m, &o.nodes, Duration::from_millis(o.every_ms.max(10)), o.within)?;
+    if let Some(t) = teller {
+        t.lock().unwrap_or_else(|e| e.into_inner()).name(&m.name);
+    }
+    let mut w = Watcher::start(&m, &o.nodes, Duration::from_millis(o.every_ms.max(10)), o.within)?;
+    let begun = tell::unix_ms().saturating_sub(w.shared.ms());
+    if let Some(t) = teller.cloned() {
+        // The command may take its time, and so has a thread for itself.
+        w.thread("watch-tell", move |s| s.each(|| t.lock().unwrap_or_else(|e| e.into_inner()).look(&s.watch, begun, false)))?;
+    }
     println!("watching {:?}: {} nodes", m.name, w.shared.lock().plan.nodes.len());
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))?;
-    let stopped: Result<(), String> = runtime.block_on(async {
+    let stopped: Result<End, String> = runtime.block_on(async {
         use tokio::signal::unix::{SignalKind, signal};
         let of = |k| signal(k).map_err(|e| format!("signals: {e}"));
         let (mut int, mut term) = (of(SignalKind::interrupt())?, of(SignalKind::terminate())?);
         let (mut told, mut had) = (0, 0);
         loop {
             tokio::select! {
-                _ = int.recv() => return Ok(()),
-                _ = term.recv() => return Ok(()),
+                _ = int.recv() => return Ok(End::Told),
+                _ = term.recv() => return Ok(End::Told),
                 () = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
             for line in o.control.iter().map(|f| new_lines(f, &mut had)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
                 // Whoever writes it may say when, in milliseconds, for whoever reads it afterwards.
                 let what = line.split_once(' ').filter(|l| l.0.bytes().all(|c| c.is_ascii_digit())).map_or(&line[..], |l| l.1);
                 if what == "stop" {
-                    return Ok(());
+                    return Ok(End::Told);
                 }
                 let word: Word = what.parse()?;
                 if let Word::Down(n) | Word::Up(n) = &word
@@ -1035,19 +1299,28 @@ pub fn run(o: &Options) -> Result<(), String> {
             let broken = w.broken();
             broken[told..].iter().for_each(|b| println!("{b}"));
             told = broken.len();
-            if (told > 0 && !o.go_on) || o.seconds.is_some_and(|n| w.shared.begun.elapsed() >= Duration::from_secs(n)) {
-                return Ok(());
+            if w.lame() {
+                return Err("a thread of the watch broke off, and part of the network was not looked at any more".into());
+            }
+            if told > 0 && !o.go_on {
+                return Ok(End::Broken);
+            }
+            if o.seconds.is_some_and(|n| w.shared.begun.elapsed() >= Duration::from_secs(n)) {
+                return Ok(End::Told);
             }
         }
     });
+    let shared = w.shared.clone();
     let r = w.end();
+    if let Some(t) = teller {
+        t.lock().unwrap_or_else(|e| e.into_inner()).look(&shared.watch, begun, true);
+    }
     let text = serde_json::to_string_pretty(&r.to_json()).map_err(|e| e.to_string())?;
     if let Some(f) = &o.report {
         std::fs::write(f, &text).map_err(|e| format!("{}: {e}", f.display()))?;
     }
     println!("{text}");
-    stopped?;
-    r.result()
+    Ok((stopped?, r))
 }
 
 #[cfg(test)]
