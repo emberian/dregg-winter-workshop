@@ -51,6 +51,7 @@ pub mod flow_claim;
 pub mod deploy;
 pub mod doors;
 pub mod durable;
+pub mod da;
 pub mod explorer;
 pub mod faucet;
 pub mod follow;

@@ -67,6 +67,14 @@ pub fn pinned(m: &NetworkManifest, batch: Address, escape: Address, id: impl FnO
 impl<R: L1Rpc> VaultClient<R> {
     /// The account of `w` leaves the frozen vault, or the vault that may be frozen now: the units of all that it took.
     pub fn way_out(&self, m: &NetworkManifest, w: &WayOut<'_>) -> Result<u64, String> {
+        self.way_out_along(m, w, &[], &[])
+    }
+
+    pub fn way_out_along(&self, m: &NetworkManifest, w: &WayOut<'_>, path: &[Address], down: &[item::Down<'_>]) -> Result<u64, String> {
+        if path.len() != down.len() || path.len() > item::MOST_BELOW || !path.is_empty() && matches!(&w.holder, Holder::Guest { .. }) {
+            return Err("invalid path for this child account".into());
+        }
+        let scope = if path.is_empty() { self.vault_address } else { crossing::name_along(&self.vault_address, path) };
         let programs = &self.settings()?.programs;
         let head = self.head()?;
         if !head.can_wind_out() {
@@ -84,40 +92,64 @@ impl<R: L1Rpc> VaultClient<R> {
         let salt = head.slot << 20 ^ w.key[0] & 0xf_ffff;
         let at = |seeds: &[&[u8]]| Pubkey::find_program_address(seeds, &program).0;
         let (receipt, name) = (at(&[item::ACCOUNT_SEED, by.as_ref(), &salt.to_le_bytes()]), pins.to_bytes());
-        let ask = |by: u8, shows: &[u8]| {
-            Leaves { by, vault: &self.vault_address, root: &head.state, inbox: head.consumed, pins: &name, to: &w.to, opening: w.opening, unmade: w.unmade }.data(salt, shows)
+        let submit = |kind, shows: &[u8], shown: Option<AccountMeta>, mut first: Vec<Instruction>, who: &[&Keypair]| {
+            let a = Leaves { by: kind, vault: &self.vault_address, root: &head.state, inbox: head.consumed, pins: &name, to: &w.to, opening: w.opening, unmade: w.unmade };
+            let mut accounts = vec![signer(payer), rw(receipt), ro(SYSTEM)];
+            if path.is_empty() {
+                accounts.extend(shown);
+                first.push(ix(accounts, a.data(salt, shows)));
+                return self.send(&first, who, HEAVY_UNITS);
+            }
+            let id = item::below_id(&HostKeccak256, &scope, &w.key);
+            let all = a.below(down, shows);
+            let send = |source, data| {
+                accounts.push(ro(source));
+                accounts.extend(shown);
+                accounts.push(rw(at(&[item::SHARE_SEED, &self.vault_address, &head.state, &id])));
+                for n in 1..=path.len() {
+                    let name = crossing::name_along(&self.vault_address, &path[..n]);
+                    accounts.push(rw(at(&[item::COUNT_SEED, &self.vault_address, &head.state, &name])));
+                }
+                first.push(ix(accounts, data));
+                self.send(&first, who, HEAVY_UNITS)
+            };
+            let deep = path.len() as u8;
+            if all.len() <= 3000 {
+                send(SYSTEM, a.below_data(salt, deep, Ok(&all)))
+            } else {
+                self.with_escape_bytes(program, salt, &all, |at, _| send(at, a.below_data(salt, deep, Err((item::BUFFER_HEADER, all.len() as u32)))))
+            }
         };
-        let all = |fourth: Option<AccountMeta>| [signer(payer), rw(receipt), ro(SYSTEM)].into_iter().chain(fourth).collect::<Vec<_>>();
         let mut units = 0;
         let mut signed = None;
         units += match &w.holder {
             Holder::Itself(k) => {
                 let who: Vec<&Keypair> = if k.pubkey() == by { vec![payer] } else { vec![payer, k] };
-                self.send(&[ix(all(Some(AccountMeta::new_readonly(k.pubkey(), true))), ask(SELF, &[]))], &who, HEAVY_UNITS)?
+                submit(SELF, &[], Some(AccountMeta::new_readonly(k.pubkey(), true)), vec![], &who)?
             }
             Holder::Signer(signature, pk) => {
-                let message = wide(&wind_out::consent(&self.vault_address, &w.key, &w.to)).to_vec();
+                let message = wide(&wind_out::consent(&scope, &w.key, &w.to)).to_vec();
                 let first = ed25519_ix(&[(*pk, *signature, message)])?;
-                self.send(&[first, ix(all(Some(ro(SYSVAR_INSTRUCTIONS))), ask(SIGNER, &[0]))], &[payer], HEAVY_UNITS)?
+                submit(SIGNER, &[0], Some(ro(SYSVAR_INSTRUCTIONS)), vec![first], &[payer])?
             }
             Holder::OneTime(keys) => {
-                let run = at(&[RUN_SEED, &self.vault_address, by.as_ref(), &salt.to_le_bytes()]);
-                let s = keys.sign_last(&wind_out::consent(&self.vault_address, &w.key, &w.to));
+                let run = at(&[RUN_SEED, &scope, by.as_ref(), &salt.to_le_bytes()]);
+                let s = keys.sign_last(&wind_out::consent(&scope, &w.key, &w.to));
                 let le = |x: &[u64]| x.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-                let begun = item::consent_data(salt, &self.vault_address, &w.key, &keys.vk(), &w.to, s.salt, keys.generation());
+                let begun = item::consent_data(salt, &scope, &w.key, &keys.vk(), &w.to, s.salt, keys.generation());
                 let mut n = self.send(&[ix(vec![signer(payer), rw(run), ro(SYSTEM)], begun)], &[payer], CALL_UNITS)?;
                 signed = Some(run);
                 let shown = s.shown.chunks(CONSENT_SHOWN).map(|some| [&[ledger_run::SHOWN, some.len() as u8][..], &le(some.as_flattened())].concat());
                 for some in shown.chain([[&[ledger_run::KEY_PATH][..], &le(s.path.as_flattened())].concat()]) {
                     n += self.send(&[ix(vec![signer(payer), rw(run)], [&[item::CONSENT_ITEMS][..], &some].concat())], &[payer], HEAVY_UNITS)?;
                 }
-                n + self.send(&[ix(all(Some(ro(run))), ask(ONE_TIME, &[]))], &[payer], HEAVY_UNITS)?
+                n + submit(ONE_TIME, &[], Some(ro(run)), vec![], &[payer])?
             }
             Holder::Guest { number, owner, data } => {
                 if data.len() > GUEST_INLINE {
                     return Err(format!("an account of {} bytes: this command brings up to {GUEST_INLINE} back", data.len()));
                 }
-                self.send(&[ix(all(None), ask(item::GUEST, &[&number.to_le_bytes()[..], owner, &[0], data].concat()))], &[payer], HEAVY_UNITS)?
+                submit(item::GUEST, &[&number.to_le_bytes()[..], owner, &[0], data].concat(), None, vec![], &[payer])?
             }
         };
         units += match &w.holder {
@@ -149,3 +181,6 @@ impl<R: L1Rpc> VaultClient<R> {
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_way_out_tests.rs"]
 mod tests;
+
+#[path = "l1_da.rs"]
+mod recovered;

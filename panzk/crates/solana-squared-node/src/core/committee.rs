@@ -1292,6 +1292,19 @@ impl Seat {
         }
     }
 
+    // The places of the committee whose word the vault consumes. Where
+    // only the header is signed, use the weights that certify that header.
+    fn custody_stakes(c: &Common, seq: u64) -> Result<Vec<u64>, String> {
+        if let Some(q) = c.quorum_at(seq)? {
+            return Ok(q.members.iter().map(|m| m.1).collect());
+        }
+        if let Some(w) = c.weighed_then(seq) {
+            return Ok(w.of);
+        }
+        let stakes = c.manifest.stakes();
+        Ok(if stakes.is_empty() { vec![1; c.com.roster.committee_size as usize] } else { stakes })
+    }
+
     fn header_msg(&mut self, c: &Common, seq: u64) -> Option<WireMsg> {
         let nonce = quorum_seat::nonce_of(&c.manifest.vault_shares(), seq, 0);
         let settlement = self.step.as_mut().and_then(|k| k.as_mut().ok()?.again(nonce?));
@@ -1313,6 +1326,14 @@ impl Seat {
         if let Some((was, ..)) = self.said.committee_header_sigs.get(&seq) {
             if *was != header {
                 return Err("another header has this member's signature".into());
+            }
+            let stakes = Self::custody_stakes(c, seq)?;
+            let dir = c.dir.join("batches");
+            if !crate::da::kept(&dir, &settled.header, &stakes, self.index as usize) {
+                // A crash, a damaged file or a signature made before row custody.
+                // Repair only from data that reproduces the exact signed commitment.
+                let (_, coded) = panzk_zkvm::solana_squared::batch::publish(&settled.data).map_err(why)?;
+                crate::da::keep(&dir, &settled.header, c.walk(settled.header.epoch), &coded, &stakes, self.index as usize)?;
             }
             return Ok(self.header_msg(c, seq).map(|m| send(from, m)).into_iter().collect());
         }
@@ -1385,7 +1406,7 @@ impl Seat {
         let blind = slots::unsealed(&batch, opened, slotted);
         c.keep_course(seq, super::standing::Course::of(&batch.root(), &blind));
         c.know_draw(seq);
-        let made = assemble(&mut c.env, &pre, &public, &blind, false)?;
+        let (made, coded) = crate::book::assemble_coded(&mut c.env, &pre, &public, &blind, false)?;
         if made.flow_owed {
             return Err("a batch whose orders were opened and are not paid as their sum clears".into());
         }
@@ -1408,6 +1429,11 @@ impl Seat {
         if let Some(s) = c.shown(&settled.batch.claims, &settled.claims.proofs)? {
             super::keep(&mut self.shows, seq, s);
         }
+        // Both signatures depend on this durable write. Failure is fatal here,
+        // unlike an unavailable settlement key, which need not block header votes.
+        let stakes = Self::custody_stakes(c, seq)?;
+        crate::da::keep(&c.dir.join("batches"), &made.header, c.walk(made.header.epoch), &coded, &stakes, self.index as usize)?;
+        drop(coded);
         // What keeps it from this keeps nobody from the batch: L1 waits for as many as have to sign.
         let lacks = self.sign_settlement(c, &made, &public).err().map(|e| super::alert("settlement_not_signed", format!("batch {seq}: {e}")));
         let signature = self.key.sign(&cert_message(&digest_of(&settled.header))).to_bytes();

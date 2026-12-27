@@ -2170,7 +2170,8 @@ impl Server {
             return refuse(StatusCode::NOT_FOUND, "no such endpoint");
         }
         // Its address is everybody's, and it serves no wallets.
-        if self.outside && path != "/peer" && !matches!(path.as_str(), "/health" | "/ready" | "/status" | crate::l1_snapshot::WITNESS | note_sync::WITNESS) {
+        let da = (req.method() == Method::GET).then(|| crate::da::request(&path, req.uri().query())).flatten();
+        if self.outside && da.is_none() && path != "/peer" && !matches!(path.as_str(), "/health" | "/ready" | "/status" | crate::l1_snapshot::WITNESS | note_sync::WITNESS) {
             return refuse(StatusCode::NOT_FOUND, "this is the node of a member of the committee: the network's front serves wallets");
         }
         if path == "/ws" && req.method() == Method::GET {
@@ -2234,6 +2235,24 @@ impl Server {
         };
         if let Some(by) = speaker {
             return self.peer(by, &parts.headers, &body).await;
+        }
+        if let Some((seq, request)) = da {
+            use crate::da::Refused;
+            let dir = self.dir.join("batches");
+            let ticks = match parts.headers.get("x-zoda-tick") {
+                None => body,
+                Some(value) => match hex::decode(value.as_bytes()) {
+                    Ok(bytes) if body.is_empty() => bytes,
+                    _ => return refuse(StatusCode::BAD_REQUEST, "invalid PayWord frame"),
+                },
+            };
+            return match aside(move || crate::da::serve(&dir, seq, request, &ticks)).await {
+                Ok(Ok(bytes)) => octets(bytes),
+                Ok(Err(Refused::Missing)) => refuse(StatusCode::NOT_FOUND, "no such stripe here"),
+                Ok(Err(Refused::Payment)) => refuse(StatusCode::PAYMENT_REQUIRED, "one PayWord tick per stripe"),
+                Ok(Err(Refused::Storage)) => refuse(StatusCode::SERVICE_UNAVAILABLE, "stripe storage unavailable"),
+                Err(reply) => reply,
+            };
         }
         match asker {
             Some(by) if parts.method == Method::GET => self.lease(by, parts.uri.query()).await,

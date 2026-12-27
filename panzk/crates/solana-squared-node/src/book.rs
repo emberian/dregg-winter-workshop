@@ -5460,6 +5460,12 @@ impl Assembled {
 /// Make the batch after `pre`. With `prove`, the proposer's proofs of its own legs are made too; the header is the same without. While proofs wait for their checks it is the batch that comes of it if they are
 /// good, and nobody may sign or keep anything of it ([`checked::pending`]).
 pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool) -> Result<Assembled, String> {
+    assemble_coded(env, pre, public, blind, prove).map(|(made, _)| made)
+}
+
+/// Keep the encoder's trees available to a seat until it has checked the batch and persisted its assigned rows.
+pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool)
+    -> Result<(Assembled, dsig_binfield::zoda::ZodaProverState), String> {
     *env.checks.get_mut() = Checks::Noted(vec![]);
     let made = env.with_tables(public, |env| run(env, pre, public, blind, prove, None, &Idle::default()));
     let Checks::Noted(checks) = std::mem::take(env.checks.get_mut()) else { unreachable!("they are noted") };
@@ -5472,7 +5478,7 @@ pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Un
     let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: env.drawn, checks, epoch_openings };
     let after = after(env, pre, public, state, &header, &script, flow.as_ref(), &idle);
     let known = (!batch.claims().is_empty()).then(|| Known::of(&env.world));
-    Ok(Assembled { known, original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid, flow_owed })
+    Ok((Assembled { known, original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid, flow_owed }, coded))
 }
 
 /// The state after the batch with the certified header `h`, by its script: what [`assemble`] made, with none of its checks. Who has it from somebody else compares its [`DeskState::made`] with the one
@@ -5827,13 +5833,14 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     if env.venues && !proofs.iter().any(crate::core::is_taken_in) {
         mosaic::attach(&mut tape, &proofs)?;
     }
+    history.finish(&mut state);
+    tape.far.extend(crate::da::recovery::beside(pre, &state)?);
     tape.far.extend(book.published());
     tape.far.extend(accounts);
     let data = tape.published();
     let exits: Vec<Exit> = tape.exits.iter().map(Exit::of).collect();
     let place = pre.place(env, public.slot).ok_or("a batch in a slot that is over")?;
     state.ledger = batch.ledger().clone();
-    history.finish(&mut state);
     let flow = env.world.flow.as_ref().map(|o| {
         digest50_framed(b"solana-squared.opened-sum/v1", &[&o.demand().to_bytes(), o.notes().as_flattened()])
     });

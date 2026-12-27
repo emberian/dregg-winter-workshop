@@ -160,7 +160,7 @@ pub enum Ops {
         #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["notes", "below", "one_time_key", "recovery_code", "kept", "from", "below_state"])]
         right: Option<PathBuf>,
         /// The account's address in the network.
-        #[arg(long, value_parser = address, required_unless_present = "notes")]
+        #[arg(long, value_parser = address, required_unless_present_any = ["notes", "flow_order"])]
         address: Option<Pubkey>,
         /// A public share of this account, e.g. maker:0 for the first order book slot.
         #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["notes", "partition", "right", "below", "one_time_key", "recovery_code"])]
@@ -169,6 +169,12 @@ pub enum Ops {
         /// one hour, everybody sees.
         #[arg(long, requires_all = ["to", "recovery_code"], conflicts_with_all = ["address", "below", "kept"])]
         notes: bool,
+        /// Fetch certified coded rows directly from these seats (repeatable, defaults to manifest members on a frozen custody vault).
+        #[arg(long, conflicts_with_all = ["kept", "from", "below_state", "right", "partition", "share"])]
+        stripe_peer: Vec<String>,
+        /// Withdraw a cleared order's pending SOL leg. Local binary file containing the 32-byte money key, 32-byte guard, then KeeperFillCap.
+        #[arg(long, requires = "to", conflicts_with_all = ["address", "notes", "below", "kept", "from"])]
+        flow_order: Option<PathBuf>,
         /// Take this wallet's positive leg notes out of the claims market at --address.
         #[arg(long, requires_all = ["address", "to", "recovery_code"], conflicts_with_all = ["notes", "below", "kept"])]
         partition: bool,
@@ -394,11 +400,31 @@ pub fn run(ops: Ops) -> Result<(), String> {
         Ops::Escape { by, share: Some(which), address, to, signer_key, from, kept, .. } => {
             shares::take(&by, address.ok_or("--address")?, to.ok_or("--to")?, signer_key.as_deref(), &which, from, kept.as_deref())
         }
-        Ops::Escape { by, notes: true, to, recovery_code, from, .. } => escape_notes(&by, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from),
-        Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept, notes: false, .. } => {
+        Ops::Escape { by, to, stripe_peer, flow_order: Some(file), .. } => {
+            let (m, l1) = by.open()?;
+            let vault = l1.observe_vault()?;
+            let state = recovered(&m, &vault, &stripe_peer)?;
+            let pool = PoolEnv::of(&m)?.ok_or("no shielded pool")?;
+            let pins = crate::l1::way_out::escape_pins(&m)?;
+            let (_, notes) = state.shielded(&pool, pins.instance)?;
+            let data = zeroize::Zeroizing::new(std::fs::read(file).map_err(|e| e.to_string())?);
+            let (key, data) = data.split_first_chunk::<32>().ok_or("missing order key")?;
+            let (guard, data) = data.split_first_chunk::<32>().ok_or("missing guard")?;
+            let cap = panzk_zkvm::solana_squared::flow_keeper::KeeperFillCap::from_bytes(data).map_err(|e| format!("order: {e:?}"))?;
+            let to = to.ok_or("--to")?.to_bytes();
+            let item = notes.escape_leg(&cap, (key, guard), &to, pins.tier, crate::cli::fresh_secret()?)?;
+            has_room(&l1, &to, item.amount)?;
+            let opening = state.ledger.escape(&pool.notes, 0).ok_or("no notes account")?;
+            let amount = item.amount;
+            l1.pay_frozen_item(&pins, &notes, &opening[1..], item)?;
+            println!("{amount} lamports paid from the cleared order");
+            Ok(())
+        }
+        Ops::Escape { by, notes: true, to, recovery_code, from, stripe_peer, .. } => escape_notes(&by, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from, &stripe_peer),
+        Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept, notes: false, stripe_peer, flow_order: None, .. } => {
             let at = at.ok_or("--address")?;
             let way = below.split('/').filter(|p| !p.is_empty()).map(|p| address(p).map(|k| k.to_bytes())).collect::<Result<Vec<_>, _>>()?;
-            escape(&by, at, to, signer_key.as_deref(), one_time_key.as_deref(), recovery_code.as_deref(), number, &way, below_state.as_deref(), from, kept.as_deref())
+            escape(&by, at, to, signer_key.as_deref(), one_time_key.as_deref(), recovery_code.as_deref(), number, &way, below_state.as_deref(), from, kept.as_deref(), &stripe_peer)
         }
         Ops::Stake { by, amount, behind } => {
             let (l1, me) = by.open()?;
@@ -1109,8 +1135,17 @@ fn keys_now(seed: [u8; 32], unmade: bool, v: &Value) -> Result<Keys, String> {
     narrow(&a.vk).and_then(|vk| Keys::held(seed, &vk, a.nonce)).ok_or_else(|| "the account is not under a key of this secret".into())
 }
 
+fn recovered(m: &NetworkManifest, vault: &L1VaultSnapshot, peers: &[String]) -> Result<crate::da::recovery::Recovered, String> {
+    if m.custody.is_none() { return Err("coded escape requires a custody vault".into()) }
+    let members: Vec<_> = m.members.iter().map(|v| v.endpoint.clone()).collect();
+    crate::da::recovery::reconstruct_escape_from_zoda_stripes(m, vault, if peers.is_empty() { &members } else { peers })
+}
+
 /// The account `v` leaves a vault that settled by proofs, which pays on a receipt (`l1::way_out`). There a Solana address signs for what is its own: so nothing that waits for another key can be sent to an address where nobody signs.
-fn escape_by_receipt<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey, to: Option<Pubkey>, holder: Option<HolderKey>, number: u64, v: &Value) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn escape_by_receipt<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey, to: Option<Pubkey>, holder: Option<HolderKey>, number: u64, v: &Value,
+    path: &[[u8; 32]], down: &[dsig_solana_wire::escape_item::Down<'_>]) -> Result<(), String> {
+    let scope = if path.is_empty() { m.vault_address()? } else { name_along(&m.vault_address()?, path) };
     let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
     let opening = hex::decode(v["escape"]["self"].as_str().or(v["escape"]["one_time"].as_str()).ok_or("the settled ledger has no such account")?).map_err(|e| e.to_string())?.split_off(1);
     let lamports: u64 = v["lamports"].as_str().and_then(|n| n.parse().ok()).ok_or("the light client says of no lamports there")?;
@@ -1133,13 +1168,13 @@ fn escape_by_receipt<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address
     let keys;
     let by = match (&own, holder) {
         (Some(k), _) => WayOutBy::Itself(k),
-        (None, HolderKey::Signer(k)) => WayOutBy::Signer(k.sign(&escape_message(&m.vault_address()?, &key, &recipient)).to_bytes(), k.verifying_key().to_bytes()),
+        (None, HolderKey::Signer(k)) => WayOutBy::Signer(k.sign(&escape_message(&scope, &key, &recipient)).to_bytes(), k.verifying_key().to_bytes()),
         (None, HolderKey::OneTime(seed)) => {
             keys = keys_now(seed, unmade.is_some(), v)?;
             WayOutBy::OneTime(&keys)
         }
     };
-    let units = l1.way_out(m, &WayOut { key, to: recipient, opening: &opening, unmade: unmade.as_ref(), holder: by })?;
+    let units = l1.way_out_along(m, &WayOut { key, to: recipient, opening: &opening, unmade: unmade.as_ref(), holder: by }, path, down)?;
     println!("{lamports} lamports of {address} went to {} ({units} units)", Pubkey::new_from_array(recipient));
     Ok(())
 }
@@ -1148,12 +1183,40 @@ fn escape_by_receipt<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address
 fn escape(
     by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, recovery_code: Option<&Path>, number: u64, way: &[[u8; 32]], state: Option<&Path>,
     from: Option<String>,
-    kept: Option<&Path>,
+    kept: Option<&Path>, peers: &[String],
 ) -> Result<(), String> {
     let (m, l1) = by.open()?;
+    let direct = kept.is_none() && from.is_none() && state.is_none();
     let m = asked_at(m, from);
     let vault = l1.observe_vault()?;
     let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
+    if !peers.is_empty() || (m.custody.is_some() && vault.frozen && direct) {
+        let mut state = recovered(&m, &vault, peers)?;
+        let mut levels = vec![];
+        let mut chain = m.step_chain()?;
+        for at in way {
+            let k = key_of(at);
+            let child = state.below.remove(&k).ok_or("no such child in the recovered ledger")?;
+            let page = state.ledger.escape(&k, 0).ok_or("missing child account")?;
+            levels.push((page, child.ledger.inbox));
+            state.ledger = child.ledger.clone();
+            state.below = child.below.clone();
+            state.held.clear();
+            chain = panzk_zkvm::solana_squared::step::child::below(&chain, &k);
+        }
+        let mut down = Vec::new();
+        for (page, inbox) in &levels {
+            down.push(dsig_solana_wire::escape_item::Down {
+                opening: &page[1..], inbox: *inbox, program: panzk_zkvm::solana_squared::step::child::Code::program(),
+                tree: m.execution.tree()?.ok_or("the network has no child circuit")?,
+            });
+        }
+        let holder = match one_time_key.filter(|_| !way.is_empty()) {
+            Some(f) => Some(HolderKey::OneTime(crate::holder::seed_of(&load_secret_32(f)?, &chain.instance()))),
+            None => holder_of(&m, &key, signer_key, one_time_key, recovery_code)?,
+        };
+        return escape_by_receipt(&m, &l1, address, to, holder, number, &state.account(&key)?, way, &down);
+    }
     if m.custody.is_some() {
         if !way.is_empty() {
             return Err("a vault that settles by proofs pays accounts of its own ledger: bring this one up while batches settle".into());
@@ -1162,7 +1225,7 @@ fn escape(
             Some(f) => account_kept(f, &at, &vault.state)?,
             None => account(&m, &at)?,
         };
-        return escape_by_receipt(&m, &l1, address, to, holder_of(&m, &key, signer_key, one_time_key, recovery_code)?, number, &v);
+        return escape_by_receipt(&m, &l1, address, to, holder_of(&m, &key, signer_key, one_time_key, recovery_code)?, number, &v, &[], &[]);
     }
     if !vault.frozen {
         return Err("the vault is not frozen: leave by an exit".into());
@@ -1225,7 +1288,7 @@ fn escape(
 /// An account of the ledger that `way` leads to leaves the frozen vault. The network's light client opens the first ledger's account, that ledger's state opens the rest, and the holder signs for the ledger the account is in:
 /// the same key at the same address in the network, or in another ledger, has not signed. L1 checks all of it, so a node that tells something else has it refused.
 #[allow(clippy::too_many_arguments)]
-fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>) -> Result<(), String> {
+fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>, peers: &[String]) -> Result<(), String> {
     let secret = secrets_of(&std::fs::read_to_string(code).map_err(|e| format!("{}: {e}", code.display()))?)?;
     let keys = note_history::Keys::new(secret("drgpool5-spend"), &secret("drgpool5-view"));
     let (m, l1) = by.open()?;
@@ -1235,6 +1298,21 @@ fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>) -> Re
         return Err("the vault is not frozen: leave by an exit".into());
     }
     let pool = PoolEnv::of(&m)?.ok_or("this network has no private notes")?;
+    if m.custody.is_some() || !peers.is_empty() {
+        let state = recovered(&m, &vault, peers)?;
+        let pins = crate::l1::way_out::escape_pins(&m)?;
+        let (history, s) = state.shielded(&pool, pins.instance)?;
+        let page = state.ledger.escape(&pool.notes, 0).ok_or("no frozen notes account")?;
+        let mine = history.unspent(&keys, &s, pool.shielded.asset);
+        if mine.is_empty() { return Err("no unspent SOL notes for this recovery code".into()) }
+        return each(&mine, |o| {
+            let to = to.to_bytes();
+            has_room(&l1, &to, o.note.amount)?;
+            let item = s.escape_note(o, &to, pins.tier, crate::cli::fresh_secret()?)?;
+            let units = l1.pay_frozen_item(&pins, &s, &page[1..], item)?;
+            Ok(format!("a note of {} lamports paid ({units} units)", o.note.amount))
+        })
+    }
     let v = account(&m, &pool.notes_address)?;
     let raw = |name: &Value| hex::decode(name.as_str().ok_or("the settled ledger has no account of private notes")?).map_err(|e| e.to_string());
     let held = raw(&v["account_hex"])?;

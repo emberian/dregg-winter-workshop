@@ -2,7 +2,7 @@
 //! The certified batches that a node keeps on its disk, for whoever has to be shown one later: a member that was away, a prover that settles for an
 //! operator that is gone, somebody whose exit is still to be claimed, and the holders of accounts when the vault is frozen.
 //!
-//! `<number>.batch` is a batch as it was published, and stays. `<number>.script` makes the state after it from the one before ([`crate::again`]), and stays until nobody begins at so old a state any
+//! `<number>.batch` is a batch as published. Archival nodes keep it. A seat configured for coded retention keeps the two restart checkpoints and their suffix. `<number>.script` makes the state after it from the one before ([`crate::again`]), and stays until nobody begins at so old a state any
 //! more ([`super::states`]). A file is there whole or not at all. What is read is checked again like what comes from a peer, so a file that went bad is as one that is missing.
 //!
 //! `<number>.orders` is what became of the batch's sealed orders ([`super::standing`]), which this node checked when it wrote it. It stays.
@@ -78,6 +78,12 @@ impl Shelf {
     /// Keep a checked batch, with its script when somebody may still need that and it has one.
     pub(super) fn put(&self, s: &Strip, needed: bool) -> Result<(), String> {
         let seq = s.header.seq;
+        // Keep the certificate separately. A frozen reader needs neither the batch nor the script.
+        if self.path(seq, "zoda").is_file() {
+            let mut head = s.header.to_bytes().to_vec();
+            super::packed(&mut head, &s.cert);
+            write(&self.path(seq, "zcert"), &head)?;
+        }
         if let Some(script) = s.script.as_ref().filter(|_| needed && !self.has_script(seq)) {
             write(&self.path(seq, "script"), script)?;
         }
@@ -125,7 +131,16 @@ impl Shelf {
 
     /// Remove the scripts of the batches before `from`. One that stays costs room and nothing else.
     pub(super) fn drop_scripts(&self, from: u64) {
-        (self.scripts.get()..from).for_each(|seq| self.drop_script(seq));
+        let compact = std::env::var_os("SOLANA_SQUARED_CODED_RETENTION").is_some_and(|v| v == "1");
+        // Revisit the preceding checkpoint's authenticating batch when the window advances.
+        for seq in self.scripts.get().saturating_sub(1)..from {
+            self.drop_script(seq);
+            // The oldest retained state is authenticated by the batch immediately before it.
+            // Never compact an archive predating row custody, or a light client's archive.
+            if compact && seq + 1 < from && crate::da::intact(&self.dir, seq) {
+                let _ = fs::remove_file(self.path(seq, "batch"));
+            }
+        }
         self.scripts.set(self.scripts.get().max(from));
     }
 }
