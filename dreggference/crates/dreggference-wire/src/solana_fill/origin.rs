@@ -38,6 +38,61 @@ pub enum RefundRule {
     Challenge(core::num::NonZeroU64),
 }
 
+/// Upper bounds in seconds, pinned by each participant independently. Relay
+/// time includes finality and inclusion of the successful claim on Solana.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RelayBounds {
+    pub max_clock_skew: u64,
+    pub max_relay_delay: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AdmissionError {
+    UnsafeRefundWindow,
+    InvalidReservation,
+    Fill(InterchainError),
+}
+
+impl RelayBounds {
+    /// Dreggference.InterchainRefund.refund_meets_no_fill. Both deadlines
+    /// are strict. The sums must be computed as naturals even at u64::MAX.
+    pub fn check(self, grace: u64, challenge: u64) -> Result<(), AdmissionError> {
+        if u128::from(self.max_clock_skew) + u128::from(self.max_relay_delay)
+            > u128::from(grace) + u128::from(challenge) + 1
+        {
+            return Err(AdmissionError::UnsafeRefundWindow);
+        }
+        Ok(())
+    }
+
+    pub fn check_rule(self, rule: RefundRule) -> Result<(), AdmissionError> {
+        match rule {
+            RefundRule::ProvenEmpty => Ok(()),
+            // The deployed reservation uses the same word for both periods.
+            RefundRule::Challenge(g) => self.check(g.get(), g.get()),
+        }
+    }
+
+    /// Assemble an unsigned RESERVE instruction from the packed order and
+    /// deployment parameters. Validate the bytes the origin will actually read.
+    pub fn reserve_instruction(
+        self, program: Word, maker: Word, terms_and_route: &[u8], rule: RefundRule, now: u64,
+    ) -> Result<[u8; 605], AdmissionError> {
+        self.check_rule(rule)?;
+        let mut ix = [0; 605];
+        ix[0] = RESERVE;
+        if terms_and_route.len() != 596 {
+            return Err(AdmissionError::InvalidReservation);
+        }
+        ix[1..597].copy_from_slice(terms_and_route);
+        ix[597..].copy_from_slice(&rule.word().to_be_bytes());
+        let r = Reservation::reserve(program, maker, &ix[1..], now)
+            .ok_or(AdmissionError::InvalidReservation)?;
+        u64::try_from(r.terms.sell_amount).map_err(|_| AdmissionError::InvalidReservation)?;
+        Ok(ix)
+    }
+}
+
 impl RefundRule {
     pub fn decode(word: u64) -> Self {
         match core::num::NonZeroU64::new(word) {

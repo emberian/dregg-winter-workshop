@@ -643,6 +643,7 @@ pub const CALLER_SEED: &[u8; 8] = b"SSQCALLR";
 pub struct Call<'a> {
     pub program: &'a [u8; 32],
     pub told: bool,
+    pub sweep: Option<ReturnSweep>,
     accounts: &'a [[u8; 33]],
     pub data: &'a [u8],
 }
@@ -663,14 +664,70 @@ pub fn origin(seq: u64, index: u32, amount: u64, from: &[u8; 32]) -> [u8; ORIGIN
     o
 }
 
+/// Appended to the authenticated preimage, never passed to the venue.
+/// The frozen-vault recovery key is independent of the rent sponsor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReturnSweep {
+    pub out_mint: [u8; 32],
+    pub min_out: u64,
+    pub stealth_out_recipient: [u8; 32],
+    pub stealth_refund_recipient: [u8; 32],
+    pub recovery: [u8; 32],
+}
+
+impl ReturnSweep {
+    pub const LEN: usize = 136;
+
+    /// Turn an ordinary call (without origin trailer) into a swept call.
+    /// Venue accounts 0 and 1 must be the caller and its SPL output account.
+    #[cfg(feature = "std")]
+    pub fn bind(&self, call: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let parsed = Call::read_trampoline(call)?;
+        if parsed.told || parsed.sweep.is_some() { return None; }
+        let mut body = call.to_vec();
+        body[32] = 2;
+        body.extend(self.out_mint);
+        body.extend(self.min_out.to_le_bytes());
+        body.extend(self.stealth_out_recipient);
+        body.extend(self.stealth_refund_recipient);
+        body.extend(self.recovery);
+        Call::read_trampoline(&body)?;
+        Some(body)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let terms = Self {
+            out_mint: bytes[..32].try_into().ok()?,
+            min_out: u64::from_le_bytes(bytes[32..40].try_into().ok()?),
+            stealth_out_recipient: bytes[40..72].try_into().ok()?,
+            stealth_refund_recipient: bytes[72..104].try_into().ok()?,
+            recovery: bytes[104..].try_into().ok()?,
+        };
+        [terms.out_mint, terms.stealth_out_recipient, terms.stealth_refund_recipient, terms.recovery]
+            .iter().all(|k| *k != [0; 32]).then_some(terms)
+    }
+}
+
 impl<'a> Call<'a> {
     pub fn read(b: &'a [u8]) -> Option<Self> {
+        Self::read_trampoline(b).filter(|c| c.sweep.is_none())
+    }
+
+    /// Only the stateless trampoline implements the authenticated return path.
+    pub fn read_trampoline(b: &'a [u8]) -> Option<Self> {
         let (program, rest) = b.split_first_chunk::<32>()?;
-        let [told @ 0..=1, n, rest @ ..] = rest else { return None };
+        let [told @ 0..=2, n, rest @ ..] = rest else { return None };
         let (accounts, data) = rest.split_at_checked(33 * *n as usize)?;
         let accounts = accounts.as_chunks::<33>().0;
+        let (data, sweep) = if *told == 2 {
+            if accounts.len() < 2 || accounts[0][32] != 1 || accounts[1][32] != 1 { return None; }
+            let (payload, tail) = data.split_last_chunk::<{ ReturnSweep::LEN }>()?;
+            (payload, Some(ReturnSweep::read(tail)?))
+        } else {
+            (data, None)
+        };
         (*n as usize <= MAX_CALL_ACCOUNTS && data.len() <= MAX_CALL_DATA && accounts.iter().all(|a| a[32] <= 1))
-            .then_some(Call { program, told: *told == 1, accounts, data })
+            .then_some(Call { program, told: *told == 1, sweep, accounts, data })
     }
 
     /// Its accounts: each address, and whether it is written.
