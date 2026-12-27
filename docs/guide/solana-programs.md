@@ -103,10 +103,10 @@ This format changes the state root, account openings, proof keys and frozen-vaul
 
 Nobody can keep an entry of the vault's queue out for good. No batch settles that leaves behind an entry older than the vault's window. An entry counted from slot `t` is taken in, or can be had back, from slot `t + window + lease + wind` on, whatever the operator and the committee do (`Boundary.taken_or_returned`).
 
-`POST` puts a Solana message in the queue. Whoever signs the instruction signs the message, as the same address below. A program signs by invoking `POST` with its seeds.
+`POST` puts a Solana message in the queue on the older vault; on `vault_node.so`, `ENQUEUE` with `mint = 0` and `kind = 1` (`INBOX_KIND_FORCED_PUBLIC_TX`) puts a bare legacy Solana message in the inbox. Whoever signs `POST` signs the message as the same address below, and a program can invoke `POST` with its seeds while another account pays. On `vault_node.so`, a native forced public transaction must carry a bare legacy message (no versioned message) with at most 127 account keys (1 to 127) and one writable signer, who must be both the payer and `l2_recipient`; so a program cannot post for a derived address unless it pays as that address itself. Minted entries always take the token path regardless of `kind`.
 
-* **Accounts:** payer (signer), vault, record, System program, then the message's signers in its order.
-* **Data:** `[80]`, lamports for the account that pays for the message (8 bytes), who has them back if it does not run (32), the message.
+* **Accounts (`POST`):** payer (signer), vault, record, System program, then the message's signers in its order.
+* **Data (`POST`):** `[80]`, lamports for the account that pays for the message (8 bytes), who has them back if it does not run (32), the message.
 
 The batch that takes the entry runs the message or gives the lamports back (`Pays.calls_answered`). A network that settles by proof runs no Solana programs, so it gives every message back, with its lamports. It gives back no account that you send it ([above](#before-you-send-anything-but-sol)).
 
@@ -134,7 +134,7 @@ That goes first in your entrypoint, with your own rule of who may send an accoun
 
 Your program has to be:
 
-* deployed for good, with no upgrade authority, and built for SBPF version 3 (the vault program itself is not held to that on Devnet: its operator has a key that can replace it);
+* deployed for good, with no upgrade authority, and built for sBPF versions 0 through 3 (the vault program itself is not held to that on Devnet: its operator has a key that can replace it);
 * one that asks the runtime for nothing that differs between the layers. The ledger has rent, and no clock or other sysvar;
 * one that keeps to its own accounts and their sizes. The ledger hands a program its accounts in one copied buffer, as Solana did before `virtual_address_space_adjustments` (on Devnet since slot 463,536,000). On Solana today a write to an account that the program may not write fails at once, and below it fails after the run. A run that succeeds in Solana's layout of today succeeds in the older one and leaves the same (`SolanaLift/Layout/Transaction`, which says what it leaves out). That a run ends the same on every layer is proved for layers with the older layout.
 
@@ -142,6 +142,6 @@ An account may have 10,048 bytes at most when it crosses. `dsig-v2/crates/solana
 
 The default `l1-proof` network rejects guest programs supplied with `keygen --solana-program`. The examples here describe the crossing protocol. No public network runs guest Solana programs today.
 
-**Tokens cannot be used below on any network you can start.** A manifest takes programs of SBPF version 3 only, and the token program that Solana runs is of version 0. The crossing of token accounts is written and tested without a node. And where Solana runs a batch again, a program below cannot invoke the token program: only a message's own instructions move tokens, so an exchange that pays out by a call would not settle.
+**Tokens cannot be used below on any proof network yet.** `keygen --solana-program` loads sBPF versions 0 through 3, including the version 0 token program, but `l1-proof` still refuses deployed programs until the network's pinned proof tree carries the registered sBPF execution key. The crossing of token accounts is written and tested without a node. And where Solana runs a batch again, a program below cannot invoke the token program: only a message's own instructions move tokens, so an exchange that pays out by a call would not settle.
 
 The counter and the caller above are run by the tests, which lay their accounts and the vault program's address into a chain of their own (`crossing-counter-sbf` has that address compiled in, and the caller has no instruction that makes its own account).

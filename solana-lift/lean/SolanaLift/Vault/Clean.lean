@@ -430,6 +430,19 @@ def enqueue : Stm :=
     must 201 (le (lit enqueueHeaderIxLen) ixl),
     must 201 (le ixl (lit (enqueueHeaderIxLen + maxPayloadLen))),
     signer 202 payer,
+    -- A native public post carries a bare legacy message. The payer
+    -- authorizes exactly its first (and only signing) account. A mint
+    -- always selects the token path, regardless of the record tag.
+    .ite (eq (w4 ixd 105) 1)
+      (.ite (eq (any32 ixd 1) 0) (.all [
+        must 202 (le (lit (enqueueHeaderIxLen + 36)) ixl),
+        must 202 (eq (w1 ixd enqueueHeaderIxLen) 1),
+        must 202 (eq (w1 ixd (enqueueHeaderIxLen + 1)) 0),
+        must 202 (ne (w1 ixd (enqueueHeaderIxLen + 3)) 0),
+        must 202 (lt (w1 ixd (enqueueHeaderIxLen + 3)) 128),
+        same 202 32 ixd payer 73 aKey,
+        same 202 32 ixd payer (enqueueHeaderIxLen + 4) aKey
+      ]) .skip) .skip,
     isSystem 203 (acct 3),
     isLiveCleanVault v,
     Crossing.apart 204 [(0, 1), (0, 2), (1, 2)],

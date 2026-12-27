@@ -1069,8 +1069,26 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
 
     // Leave the same reference slot and cursor in place until the deadline.
     // A committee settlement must refresh wind-out without postponing self-proposal.
-    l.enqueue(Kind::Public, alice, 0, None, b"public", None)
-        .unwrap();
+    let mut message = vec![1, 0, 0, 1];
+    message.extend(payer);
+    message.extend([0; 33]);
+    let tip = l.head().unwrap().total;
+    assert!(l.enqueue(Kind::Public, payer, 0, None, b"public", None).is_err());
+    assert!(l.enqueue(Kind::Public, alice, 0, None, &message, None).is_err());
+    let mut wrong_signer = message.clone();
+    wrong_signer[4] ^= 1;
+    assert!(l.enqueue(Kind::Public, payer, 0, None, &wrong_signer, None).is_err());
+    let mut two_signers = message.clone();
+    two_signers[0] = 2;
+    assert!(l.enqueue(Kind::Public, payer, 0, None, &two_signers, None).is_err());
+    let mut versioned = message.clone();
+    versioned[0] = 0x80;
+    assert!(l.enqueue(Kind::Public, payer, 0, None, &versioned, None).is_err());
+    let mut too_many_keys = message.clone();
+    too_many_keys[3] = 128;
+    assert!(l.enqueue(Kind::Public, payer, 0, None, &too_many_keys, None).is_err());
+    assert_eq!(l.head().unwrap().total, tip);
+    l.enqueue(Kind::Public, payer, 0, None, &message, None).unwrap();
     let order = flow_terms(
         &specs[0],
         &FlowPayee {

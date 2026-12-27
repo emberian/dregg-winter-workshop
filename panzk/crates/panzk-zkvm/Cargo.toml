@@ -147,6 +147,8 @@ solana-transaction = { version = "4.1.5", features = ["wincode"] }
 panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-testing", "test-keyring", "devnet"] }
 
 [features]
+# Runtime ELF relocation without the full validator test harness.
+sbpf-loader = ["dep:solana-program-runtime", "solana-program-runtime/agave-unstable-api"]
 # Compiled Lean zkLean and zkHOL witness folds. Native hosts with the pinned Lean toolchain.
 lean-native = []
 policy-spend = ["full", "dreggference-wire/evm-proof"]

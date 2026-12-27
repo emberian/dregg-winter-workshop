@@ -392,7 +392,7 @@ fn exchange_conviction_handover_halt_and_wind_out() {
 
     // The remaining signers name both successors. Withdraw the rest of the
     // traded SPL mint and send all but the private port via the trampoline.
-    l.enqueue(Kind::Public, who, 0, None, &rotation.commitment(), None).unwrap();
+    l.enqueue(Kind::Deposit, who, 0, None, &rotation.commitment(), None).unwrap();
     let from = [0x33; 32];
     let tramp = m.trampoline_program_id().unwrap().unwrap();
     let caller = Pubkey::find_program_address(&[vault::CALLER_SEED, &vault, &from], &tramp.into()).0;

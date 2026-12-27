@@ -195,6 +195,37 @@ fn transaction_of(
 
 /// Check the evidence of a transaction's writes.
 fn check_evidence(chain: &Chain, tx: &Root, slot: u64, fee: u64, items: &[EvItem], p: &SolanaProof) -> Result<(), String> {
+    check_execution(chain, tx, slot, fee, items, p, None)
+}
+
+/// Check an ordered V3 execution after the vault authenticated its signer.
+/// The raw message, the entry digest, and the transaction must all agree.
+pub fn check_posted(
+    chain: &Chain,
+    entry: &dsig_solana_wire::bridge_vault::InboxRecordV3,
+    claim: &Claim,
+    proof: &SolanaProof,
+) -> Result<(), String> {
+    use dsig_solana_wire::{bridge_vault as vault, claim_run::dg, keccak::HostKeccak256};
+    let Claim::Evidence { tx, slot, fee, items } = claim else {
+        return Err("expected program evidence".into());
+    };
+    let signers = vault::message_signers(&proof.message).ok_or("malformed posted message")?;
+    if entry.mint != [0; 32]
+        || entry.kind != vault::INBOX_KIND_FORCED_PUBLIC_TX
+        || signers != [entry.l2_recipient]
+        || vault::inbox_payload_hash_v3(&HostKeccak256, &proof.message) != entry.payload_hash
+        || proof.steps.is_none()
+        || proof.runs.is_empty()
+    {
+        return Err("execution is not the posted program message".into());
+    }
+    check_execution(chain, tx, *slot, *fee, items, proof, Some(dg(&entry.payload_hash)))
+}
+
+/// An ordered V3 message has the payload hash from the verified inbox, not
+/// the salt of a legacy bridge POST. Keep the two receivers disjoint.
+pub(super) fn check_execution(chain: &Chain, tx: &Root, slot: u64, fee: u64, items: &[EvItem], p: &SolanaProof, posted: Option<Root>) -> Result<(), String> {
     let (mut before, mut after, mut calls, mut exits) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for i in items {
         match i {
@@ -208,6 +239,12 @@ fn check_evidence(chain: &Chain, tx: &Root, slot: u64, fee: u64, items: &[EvItem
         }
     }
     let (of, writes) = read_message(chain, &p.message, &calls.iter().map(|c| c.0).collect::<Vec<_>>())?;
+    let of = match posted {
+        None => of,
+        Some(salt) if items.first() == Some(&EvItem::Posted) && calls.is_empty() =>
+            tx_of(&salt, &exit_roots(&exits_of(&p.message)?), writes.iter().map(solana_key).map(|k| short(&k))),
+        Some(_) => return Err("expected an ordered execution without external legs".into()),
+    };
     if of != *tx {
         return Err("another transaction".into());
     }

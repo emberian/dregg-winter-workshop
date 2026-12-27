@@ -66,6 +66,8 @@ use crate::{fresh_zk_seed, ts12};
 
 pub(crate) mod address;
 pub mod cpi;
+#[cfg(feature = "sbpf-loader")]
+pub mod elf;
 mod sparse;
 pub mod host;
 mod syscalls;

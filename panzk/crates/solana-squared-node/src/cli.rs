@@ -100,7 +100,7 @@ pub enum Commands {
         /// Provers use a GPU.
         #[arg(long)]
         gpu: bool,
-        /// A Solana program that the ledger runs, as `<its address on L1>=<its .so>`: built for SBPF version 3, and without an upgrade authority. Once
+        /// A Solana program that the ledger runs, as `<its address on L1>=<its .so>`: built for sBPF versions 0 through 3, without an upgrade authority. Once
         /// for each.
         #[arg(long = "solana-program", value_parser = program_entry)]
         programs: Vec<ProgramEntry>,

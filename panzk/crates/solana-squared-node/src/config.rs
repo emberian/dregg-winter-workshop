@@ -7,13 +7,11 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use dsig_binfield::BinZkProfile;
-use dsig_solana_wire::crossing::strict_elf;
 use dsig_solana_wire::ledger_name;
 use dsig_solana_wire::bridge_vault::{HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff};
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::blind_seq::Registration;
 use panzk_zkvm::solana_squared::economics::{Prices, Risk};
-use panzk_zkvm::sbpf_zk_exec::SbpfVersion;
 use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, RENT, Reserved};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
 use panzk_zkvm::solana_squared::evidence::{Chain, StepChain, World};
@@ -236,7 +234,7 @@ fn default_epoch_slots() -> u64 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramEntry {
     pub address_hex: String,
-    /// The program's file as it is deployed, built for SBPF version 3.
+    /// The program's file as it is deployed, built for sBPF versions 0 through 3.
     pub elf_hex: String,
 }
 
@@ -345,8 +343,7 @@ pub struct NetworkManifest {
     pub genesis_agent: Option<crate::agent::GenesisAgentConfig>,
     /// `step::Ledger::to_snapshot_bytes()` in hex.
     pub genesis_ledger_hex: String,
-    /// The Solana programs the ledger runs. They are in its name: another list is another instance. Only a ledger whose batches the committee vouches for
-    /// ([`L1ExecutionKind::CommitteeFastPath`]) may have any; in another no message runs.
+    /// The Solana programs the ledger runs. They are in its name: another list is another instance.
     #[serde(default)]
     pub programs: Vec<ProgramEntry>,
     /// The members' keys of slot encryption, whose registrations are in `slot-keys` beside this file. `None`: orders are sealed to reserved tickets.
@@ -405,23 +402,35 @@ pub(crate) fn ledger_code(execution: &L1ExecutionKind, profile: &str, programs: 
 }
 
 /// The configuration by which the ledger `id` runs `programs`; `None` when there are none.
-fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
-    // The custody book opens the Solana configuration even when no programs were deployed (SettleV3Program.instM).
-    if programs.is_empty() && !execution.custody_room() {
-        return Ok(None);
+pub(crate) fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
+    if programs.is_empty() {
+        // Even a program-free custody book opens the Solana configuration.
+        return if execution.custody_room() { deployed_chain(id, profile, programs) } else { Ok(None) };
     }
-    if !programs.is_empty() && *execution != L1ExecutionKind::CommitteeFastPath {
-        return Err("programs for a ledger whose batches L1 runs or checks itself".into());
+    match execution {
+        L1ExecutionKind::StepLedgerRun => return Err("direct step ledgers cannot run deployed programs".into()),
+        L1ExecutionKind::L1ZkProof { root, .. } => {
+            let expected = execution.tree()?.ok_or("deployed programs require a pinned execution tree")?;
+            let keys = crate::core::tree_keys()?;
+            if root.is_none() || keys.digest() != expected {
+                return Err("the proof vault needs its pinned execution tree".into());
+            }
+            return Err("the proof vault needs its registered sBPF evidence key".into());
+        }
+        L1ExecutionKind::CommitteeFastPath => {}
     }
+    deployed_chain(id, profile, programs)
+}
+
+pub(crate) fn deployed_chain(id: [u8; 50], profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
     let mut deployed: Vec<([u8; 32], Program)> = Vec::new();
     for p in programs {
         let (address, elf) = (decode_hex_exact("programs.address_hex", &p.address_hex)?, p.elf()?);
-        let (code, data, entry) = strict_elf(&elf).ok_or_else(|| format!("the program {} is not of SBPF version 3", p.address_hex))?;
         if deployed.iter().any(|d| d.0 == address) {
             return Err(format!("the program {} is named twice", p.address_hex));
         }
-        let code = code.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
-        deployed.push((address, Program::new(SbpfVersion::V3, code, entry as usize, data.to_vec())));
+        let program = crate::sbpf_proved::load(&elf).map_err(|e| format!("program {}: {e}", p.address_hex))?;
+        deployed.push((address, program));
     }
     let programs = Programs { deployed, token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: RENT };
     Ok(Some(Chain { id, assets: Default::default(), bridged: Default::default(), programs, profile }))

@@ -90,6 +90,7 @@ pub mod purse;
 pub mod liar;
 pub mod refill;
 pub mod rehearse;
+pub mod sbpf_proved;
 pub mod seats;
 pub mod slots;
 pub mod studio_desk;

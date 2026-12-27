@@ -1102,6 +1102,7 @@ census	panzk-passkey	test:cdj_xorand	-	accepting_a_rejected_text_needs_a_false_t
 census	panzk-voleith	example:sealed_decision	-	equilibrium::	light	-	-
 census	panzk-zktls	lib	-	byte_class_gadgets_decide_every_byte_at_every_position word_record_limits_cover_header_and_circuit_boundaries	light	-	-
 webprover	dsig-solana-wire	lib	std	prover::code_tests prover::lanes prover::hashes	light	-	-
+ssq-execution	solana-squared-node	lib	-	sbpf_proved::	heavy	GATE_GB=32	--test-threads=1
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::fold_plan_reserves_each_terminal_and_checks_exit_count	light	-	--nocapture
 ssq-node-on-lean	solana-squared-node	lib	-	l1_shown::resume_validates_the_suffix_and_skips_repeated_writes	light	-	--nocapture
 ssq-node-on-lean	panzk-zkvm	lib	-	exit_tree_v3_every_path_matches_the_wire_proof legacy_payout_paths_encode_each_exit_at_its_own_index	light	-	--nocapture

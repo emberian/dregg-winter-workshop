@@ -363,16 +363,29 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
 
     b.clock(120, 1_020);
     let inbox_1 = at(&[v::INBOX_V3_SEED, vault.as_ref(), &1u64.to_le_bytes()]);
-    let enq_1 = v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), &[0xBB; 32], v::INBOX_KIND_FORCED_PUBLIC_TX, 0, b"second-tx");
-    send_lean(
-        &mut b,
-        PROGRAM,
-        &[],
-        metas(&v::enqueue_sol_v3_accounts(*me.as_array(), *vault.as_array(), *inbox_1.as_array(), *SYSTEM.as_array())),
-        enq_1,
-        &[],
-    )
-    .unwrap();
+    let enq_1_accts = metas(&v::enqueue_sol_v3_accounts(*me.as_array(), *vault.as_array(), *inbox_1.as_array(), *SYSTEM.as_array()));
+    let mut public_msg = vec![1, 0, 0, 1];
+    public_msg.extend(me.as_array());
+    public_msg.extend([0; 33]);
+    // Native forced public tx requires one writable signer equal to payer and l2_recipient, legacy message, 1..=127 keys (check 202).
+    assert_eq!(
+        send_lean(&mut b, PROGRAM, &[], enq_1_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), me.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, b"second-tx"), &[]),
+        Err(Some(202)),
+    );
+    assert_eq!(
+        send_lean(&mut b, PROGRAM, &[], enq_1_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), &[0xBB; 32], v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &public_msg), &[]),
+        Err(Some(202)),
+    );
+    for (idx, val) in [(0usize, 0x80u8), (0, 2), (1, 1), (3, 0), (3, 128), (4, public_msg[4] ^ 1)] {
+        let mut bad = public_msg.clone();
+        bad[idx] = val;
+        assert_eq!(
+            send_lean(&mut b, PROGRAM, &[], enq_1_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), me.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &bad), &[]),
+            Err(Some(202)),
+        );
+    }
+    let enq_1 = v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), me.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &public_msg);
+    send_lean(&mut b, PROGRAM, &[], enq_1_accts, enq_1, &[]).unwrap();
 
     let first = b.get(&inbox_0);
     let (rec0, pl0) = v::InboxRecordV3::from_account_bytes(&first.data).unwrap();
