@@ -207,18 +207,16 @@ export type LedgerOptions = {
   allowUnprovedVenues?: boolean;
 };
 
-/** On a proof-settled network, refuse value-moving acts targeting any venue that reports
- * `committee_checked`, legacy `indicative_only`, or any other non-proof-backed mode. */
+/** On a proof-settled network only `l1_proof` says that the batch's proof has the venue's trades. `circuit_checked` is what
+ * the members checked beside it, and a venue without a report may be anything: both are refused with the others. */
 export function assertVenueProofMode(
   network: Pick<Network, "proved">,
   venue: string,
   mode: ProofMode | string | undefined,
   options?: LedgerOptions,
 ): void {
-  if (network.proved !== true || options?.allowUnprovedVenues || mode === undefined) return;
-  if (mode !== "l1_proof" && mode !== "circuit_checked") {
-    throw new Error(`Refusing to submit to ${venue} on a proof-settled network: venue reports proofMode "${mode}".`);
-  }
+  if (network.proved !== true || options?.allowUnprovedVenues || mode === "l1_proof") return;
+  throw new Error(`Refusing to submit to ${venue} on a proof-settled network: ${mode === undefined ? "the node does not report how it settles" : `venue reports proofMode "${mode}"`}.`);
 }
 
 function venueMode(
