@@ -6,6 +6,7 @@ use super::*;
 struct Sealed {
     t: Two,
     key: SigningKey,
+    proved_key: Keys,
     other: u64,
     _dir: tempfile::TempDir,
 }
@@ -19,12 +20,34 @@ impl Sealed {
         let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
         let (sequencer, member) = (env(1), env(2));
         let state = DeskState::genesis(&member, &m).unwrap();
-        let mut s = Sealed { t: Two::new(sequencer, member, state), key: SigningKey::from_bytes(&[0x31; 32]), other, _dir: dir };
+        let mut s = Sealed {
+            t: Two::new(sequencer, member, state),
+            key: SigningKey::from_bytes(&[0x31; 32]),
+            proved_key: Keys::new([0x32; 32]),
+            other,
+            _dir: dir,
+        };
         let (vk, numbers) = (vk_of(&VkDesc::Signer(s.pk())), [0, other]);
-        let create = numbers.map(|number| MempoolAction::CreateAccount { vk, commitment: PLAIN, number, signer_pubkey_hex: Some(hex::encode(s.pk())) });
-        let pool = (address_of(&s.pool().pool), m.genesis_pool.as_ref().unwrap().pool_lamports);
-        let deposits = [pool, (address_of(&s.account(0)), 20 * SOL), (address_of(&s.account(other)), 20 * SOL)];
-        s.t.batch(&deposits, create.to_vec(), &[]);
+        let mut create: Vec<MempoolAction> = numbers
+            .into_iter()
+            .map(|number| MempoolAction::CreateAccount { vk, commitment: PLAIN, number, signer_pubkey_hex: Some(hex::encode(s.pk())) })
+            .collect();
+        create.push(MempoolAction::CreateAccount { vk: s.proved_key.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None });
+        let mut deposits: Vec<([u8; 32], u64)> = m
+            .genesis_pool
+            .as_ref()
+            .unwrap()
+            .deposits()
+            .unwrap()
+            .into_iter()
+            .map(|(k, n)| (k[..32].try_into().unwrap(), n))
+            .collect();
+        deposits.extend([
+            (address_of(&s.account(0)), 20 * SOL),
+            (address_of(&s.account(other)), 20 * SOL),
+            (address_of(&s.proved_account()), 20 * SOL),
+        ]);
+        s.t.batch(&deposits, create, &[]);
         s
     }
 
@@ -40,13 +63,29 @@ impl Sealed {
         home_of(&vk_of(&VkDesc::Signer(self.pk())), None, &PLAIN, number)
     }
 
-    /// An order of the pool by the account `owner`, which has made no update.
+    fn proved_account(&self) -> Root {
+        home_of(&self.proved_key.vk(), None, &PLAIN, 0)
+    }
+
+    /// An Ed25519-signed order of the legacy pool by `owner` (refused on proof-settled networks).
     fn buys(&self, owner: Root) -> MempoolAction {
         let (pool, until) = (self.pool(), self.t.state.ledger.slot + 1);
         let order = Order { pool: wide(&pool.pool), asset: pool.amm.asset, ask: Ask { sell: false, amount: 2 * SOL, least: 1 }, fee: 500, until };
         MempoolAction::FissionOrder {
             owner_key: owner, signer_pubkey_hex: hex::encode(self.pk()), sell: false, amount: 2 * SOL, least: 1, fee: 500, until,
             signature_hex: hex::encode(self.key.sign(&order.signed_digest(&self.t.member.inst, &owner, 0)).to_bytes()),
+        }
+    }
+
+    /// A one-time-key order of the proved pool by [`Self::proved_account`].
+    fn proved_buys(&self) -> MempoolAction {
+        let (p, until, owner) = (self.pool().proved.unwrap(), self.t.state.ledger.slot + 1, self.proved_account());
+        let nonce = self.t.state.ledger.get(&owner).unwrap().as_vk().unwrap().nonce;
+        let order = orders::Order { market: p.at, asset: p.key.asset, sell: false, amount: 2 * SOL, least: 1, fee: 500, last: until };
+        let sig = self.proved_key.sign(nonce, &order.said(&self.t.member.inst, &owner, nonce)).unwrap();
+        MempoolAction::FissionOrder {
+            owner_key: owner, signer_pubkey_hex: String::new(), sell: false, amount: 2 * SOL, least: 1, fee: 500, until,
+            signature_hex: hex::encode(sig.to_bytes()),
         }
     }
 
@@ -98,12 +137,14 @@ fn sealed_trades_do_not_outgrow_the_proof() {
     let mut s = Sealed::new(None, 1);
     let (public, nothing) = (s.public(vec![]), s.sealed(None));
     let without = s.locked(&public, &[nothing]);
+    let blind = s.sealed(Some(&s.proved_buys()));
+    // Without a room cap, the sealed one-time-key trade fills against the proved pool.
+    assert!(s.locked(&public, &[blind.clone()]).after.proved_pool.unwrap().lamports > s.t.state.proved_pool.unwrap().lamports);
     let room = || Some(SemTileCounts::of(&without.tape.run().unwrap()));
     (s.t.sequencer.room, s.t.member.room) = (room(), room());
-    let blind = s.sealed(Some(&s.buys(s.account(1))));
     let a = s.locked(&public, &[blind]);
     assert!(SemTileCounts::of(&a.tape.run().unwrap()).fits(s.t.member.room.as_ref().unwrap()));
-    assert_eq!(a.after.pool, s.t.state.pool);
+    assert_eq!(a.after.proved_pool, s.t.state.proved_pool);
 }
 
 /// Who lacks a certificate that the others have cannot say whether a treasury's payment is good. It learns of a sealed one when the lock opens it, and makes no batch then: without the payment it would be another
@@ -117,7 +158,7 @@ fn a_sealed_payment_that_a_node_cannot_judge_makes_no_other_batch() {
         let item = MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(envelope), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None };
         PublicPart { open_tickets: vec![0], opened_ggm_hex: vec![serde_json::to_vec(a).unwrap().into()], ..s.public(vec![item]) }
     };
-    let (pays, other) = (opened(&pays), opened(&s.buys(s.account(1))));
+    let (pays, other) = (opened(&pays), opened(&s.proved_buys()));
     // Nobody lacks anything: it pays nobody, for every node alike.
     assert!(s.locked(&pays, &[]).results[0].is_err());
     s.t.state.admitted.insert(([3; 50], [4; 50]));
@@ -140,16 +181,23 @@ fn a_batch_is_of_the_state_and_not_of_what_a_node_remembers() {
     let (without, with) = (s.public(vec![makes(None)]), s.public(vec![makes(Some(brings))]));
     let a = s.locked(&without, &[]);
     assert!(a.results[0].as_ref().unwrap_err().contains("a brain that the network does not have"), "{:?}", a.results);
-    assert!(s.locked(&with, &[]).results[0].is_ok());
+    let b = s.locked(&with, &[]);
+    assert!(b.results[0].as_ref().unwrap_err().contains("a key L1 does not read"), "{:?}", b.results);
+    assert!(s.t.sequencer.world.agents.brains.is_empty() && s.t.member.world.agents.brains.is_empty());
 
     let slcl = include_bytes!("../../../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.slcl");
-    let pin = *load_evm_circuit(slcl).unwrap().digest50();
+    let circuit = Arc::new(load_evm_circuit(slcl).unwrap());
+    let pin = *circuit.digest50();
     let terms = evm_vk_account::Terms { circuit: Some(pin), ..evm_vk_account::Terms::weth9(1, [7; 20], [0x10; 20], NATIVE, 1) };
     let create = MempoolAction::EvmAccountCreate { terms_hex: hex::encode(terms.to_bytes()), initial_supply_hex: None, initial_root_hex: None, circuit_slcl_hex: Some(hex::encode(slcl)), number: 0 };
     let mut d = Draft::new(&mut s.t.sequencer, &s.t.state, &[]).unwrap();
-    d.offer(&mut s.t.sequencer, create.into()).unwrap();
-    assert!(s.t.sequencer.world.evm_circuits.contains_key(&pin), "the draft has it");
+    assert!(
+        d.offer(&mut s.t.sequencer, create.into())
+            .unwrap_err()
+            .contains("a registered EVM account requires a circuit and a recursive program proof")
+    );
     drop(d);
+    s.t.sequencer.world.evm_circuits.insert(pin, circuit);
     let nothing = s.public(vec![]);
     s.locked(&nothing, &[]);
     assert!(s.t.sequencer.world.evm_circuits.is_empty() && s.t.member.world.evm_circuits.is_empty());
@@ -185,7 +233,7 @@ fn turn_sys_runs_a_public_ticket_trade_before_clearing() {
         GgmTicketMaster, Setup, TicketLease, open_single_use_ticket, seal_single_use_ticket, verify_all_ticket_columns,
     };
     let mut s = Sealed::new(None, 1);
-    let message = serde_json::to_vec(&s.buys(s.account(1))).unwrap();
+    let message = serde_json::to_vec(&s.proved_buys()).unwrap();
     let setup = Setup::new_single_use([0x55; 32], 4).unwrap();
     let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 1, [i as u8 + 1; 32])).collect();
     let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, 2, 8).unwrap()).collect();
@@ -214,5 +262,5 @@ fn turn_sys_runs_a_public_ticket_trade_before_clearing() {
     let a = s.locked(&public, &[]);
     let [Err(_), Ok(receipt)] = a.results.as_slice() else { panic!("{:?}", a.results) };
     assert_eq!(receipt, &json!({ "opened": true, "ticket_j": 5 }));
-    assert!(a.after.pool.unwrap().lamports > s.t.state.pool.unwrap().lamports);
+    assert!(a.after.proved_pool.unwrap().lamports > s.t.state.proved_pool.unwrap().lamports);
 }

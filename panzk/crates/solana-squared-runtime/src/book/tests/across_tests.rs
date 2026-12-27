@@ -50,12 +50,11 @@ fn a_party_locks_through_the_node() {
     let holds = |t: &Two| [from, to].map(|k| net(&t.state.ledger.get(&k).unwrap().holds(), NATIVE));
     let a = t.batch(&[(address_of(&from), 9_000)], vec![], &[]);
     assert!(a.batch.claims().is_empty());
+    // On a proof-settled network, `Proof::Lane` has no L1 claim decoder yet and is refused cleanly without moving funds.
     let lock = moves(&t, 0, 5_000);
     let a = t.batch(&[], vec![lock], &[]);
-    assert_eq!((ok(&a), a.batch.claims().len(), holds(&t)), (vec![true], 2, [4_000, 5_000]));
-    // Her own signature on it, and still not hers to take.
-    let back = moves(&t, 1, -5_000);
-    assert_eq!((ok(&t.batch(&[], vec![back], &[])), holds(&t)), (vec![false], [4_000, 5_000]));
+    assert!(a.results[0].as_ref().unwrap_err().contains("nothing here shows L1 this claim"), "{:?}", a.results);
+    assert_eq!((ok(&a), a.batch.claims().len(), holds(&t)), (vec![false], 0, [9_000, 0]));
 }
 
 /// Two nodes see L1's stakes at two moments. What the batch says of them is in its public part, so both make one batch, and what is not there neither takes.
@@ -79,12 +78,15 @@ fn a_table_of_stakes_is_what_the_public_part_says() {
     t.member.world.tables = BTreeMap::from([(1, table(7))]);
     let own = [t.sequencer.world.tables.clone(), t.member.world.tables.clone()];
     let mut book = records::Book::default();
+    // On a proof-settled network, `Proof::Book` has no L1 claim decoder yet: refused cleanly, while `tables_in` and consensus header agreement still hold.
+    let empty_root = wide(&book.root());
     let a = t.batch(&[], vec![writes(&mut book, 1, table(1))], &[]);
-    assert_eq!((ok(&a), t.commitment(&at)), (vec![true], wide(&book.root())));
+    assert!(a.results[0].as_ref().unwrap_err().contains("nothing here shows L1 this claim"), "{:?}", a.results);
+    assert_eq!((ok(&a), t.commitment(&at)), (vec![false], empty_root));
     assert_eq!([&t.sequencer, &t.member].map(|e| e.world.tables.clone()), own, "and each has its own sight again");
 
     // A public part that has another table, or none, or is of a network where nobody votes for stake.
-    let action = writes(&mut book.clone(), 2, table(2));
+    let action = writes(&mut records::Book::default(), 2, table(2));
     let items = vec![PublicItem::from(action)];
     let said = t.sequencer.tables_in(&items);
     assert_eq!(said, [(2, table(2).to_bytes().into())]);
@@ -93,11 +95,11 @@ fn a_table_of_stakes_is_what_the_public_part_says() {
     let other = vec![(2, table(3).to_bytes().into())];
     let bad = vec![(2, vec![0].into())];
     let mut headers = vec![];
-    for (tables, stakers, taken) in [(said.clone(), true, true), (vec![], true, false), (other, true, false), (bad, true, false), (said, false, false)] {
+    for (tables, stakers) in [(said.clone(), true), (vec![], true), (other, true), (bad, true), (said, false)] {
         for env in [&mut t.sequencer, &mut t.member] {
             env.stakers = stakers;
             let a = assemble(env, &t.state, &public(tables.clone()), &[], false).unwrap();
-            assert_eq!(ok(&a), [taken]);
+            assert_eq!(ok(&a), [false]);
             headers.push(a.header);
         }
     }

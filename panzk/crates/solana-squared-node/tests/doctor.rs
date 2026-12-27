@@ -63,17 +63,18 @@ fn serve(mut socket: TcpStream, owner: &str, header: &[u8]) -> bool {
     true
 }
 
-fn run(path: &Path, owner: &str, data: &[u8], prepare: impl FnOnce(&str), success: bool) -> String {
+fn run(path: &Path, owner: &str, data: &[u8], l1_dir: Option<&Path>, prepare: impl FnOnce(&str), success: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     prepare(&format!("http://{addr}"));
     let result = std::thread::scope(|scope| {
         scope.spawn(|| while serve(listener.accept().unwrap().0, owner, data) {});
-        let output = Command::new(env!("CARGO_BIN_EXE_solana-squared"))
-            .args(["doctor", "--manifest"]).arg(path)
-            .env_remove("SOLANA_SQUARED_L1_RPC_URL")
-            .env("SSQ_L1_DIR", path.with_file_name("missing-rooms"))
-            .output();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_solana-squared"));
+        cmd.args(["doctor", "--manifest"]).arg(path).env_remove("SOLANA_SQUARED_L1_RPC_URL");
+        if let Some(dir) = l1_dir {
+            cmd.env("SSQ_L1_DIR", dir);
+        }
+        let output = cmd.output();
         drop(TcpStream::connect(addr).unwrap());
         output.unwrap()
     });
@@ -103,21 +104,24 @@ fn doctor_checks_the_deployment_and_reports_independent_failures_together() {
     let owner = bs58::encode(m.program_id().unwrap()).into_string();
     let mut header = vec![0; vault::VAULT_SPACE];
     header[..8].copy_from_slice(vault::VAULT_SEED);
+    let exec_name = solana_squared_node::l1::execution_name(&m).unwrap();
+    header[vault::V_EXECUTION..vault::V_EXECUTION + 32].copy_from_slice(&exec_name);
+    let missing_rooms = made.network.with_file_name("missing-rooms");
 
     let mut cluster = ClusterManifest::load(&made.cluster).unwrap();
-    let good = run(&made.cluster, &owner, &header, |url| {
+    let good = run(&made.cluster, &owner, &header, None, |url| {
         cluster.l1_rpc_url = url.into();
         for n in &mut cluster.nodes {
             n.public_url = format!("{url}/{}", n.unit_name);
         }
         cluster.save(&made.cluster).unwrap();
     }, true);
-    for label in ["prover-0 /status build", "clock skew", "is executable", "no proof VK required"] {
+    for label in ["prover-0 /status build", "clock skew", "is executable", "execution and VK digests match", "local VK matches the manifest"] {
         assert!(good.contains(label), "{good}");
     }
 
     m.execution = L1ExecutionKind::in_room(format!("open:{}", "42".repeat(32)));
-    let bad = run(&made.network, &owner, &header, |url| {
+    let bad = run(&made.network, &owner, &header, Some(&missing_rooms), |url| {
         point(&mut m, url);
         m.l1_rpc_url = format!("{url}/missing");
         m.members[0].endpoint = format!("{url}/behind");
@@ -152,7 +156,7 @@ fn doctor_checks_the_deployment_and_reports_independent_failures_together() {
     m.custody = Some(p);
     for wrong in [false, true] {
         v.escape_vk_hash[0] ^= u8::from(wrong);
-        let text = run(&made.network, &owner, &v.to_bytes(), |url| {
+        let text = run(&made.network, &owner, &v.to_bytes(), Some(&missing_rooms), |url| {
             point(&mut m, url);
             m.save(&made.network).unwrap();
         }, false); // The prover directory is still missing.
