@@ -23,7 +23,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use crate::engine::shielded_note::{
     CONSOLIDATE_MAX_INPUTS, ConsolidateJob, Consolidating, Job, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut,
-    Offer, intent_notes_from_total, swap_binding, consolidate_binding, exit_binding, exit_notes_from_total, flow_order_binding, flow_order_notes_from_total, note_asset, pay_binding, pay_to, renew_binding, renew_notes, scope, seal_flow_amount,
+    Offer, FlowOrderCrowd, intent_notes_from_total, swap_binding, consolidate_binding, exit_binding, exit_notes_from_total, flow_order_binding_with, flow_order_notes_from_total, note_asset, pay_binding, pay_to, renew_binding, renew_notes, scope, seal_flow_amount,
 };
 use crate::credentials::{Gate, Gated, Sets};
 use crate::engine::credentials::GatedSpend;
@@ -143,6 +143,8 @@ record! {
         use_keeper: Option<bool>,
         /// Separate consent to give the receiving node a deferred collection job.
         collect_for_me: Option<bool>,
+        /// Owner's explicit consent to trade now even with fewer than 3 non-public orders.
+        trade_now: Option<bool>,
     }
 }
 
@@ -376,6 +378,8 @@ record! {
         keeper_cap: Option<Bytes>,
         venue_id: Option<Hex<32>>,
         until: Option<Num>,
+        /// Owner-bound crowd choice when explicitly allowing a batch with fewer than 3 non-public orders.
+        crowd: Option<String>,
         /// The record of what the order is paid. Its commitment is the escrow's until the order clears.
         payout: Option<Record>,
         change: Option<Record>,
@@ -720,6 +724,7 @@ impl Shielded {
             keeper_cap: None,
             venue_id: None,
             until: None,
+            crowd: None,
             payout: None,
             change: change_record,
             nullifier: Hex(picked.first.nullifier),
@@ -830,7 +835,7 @@ impl Swap {
             offer: Some(Terms {
                 sell: offer.sell, amount: Num(offer.amount), least: Num(offer.least), owner: Hex(offer.owner), salt_in: Hex(offer.salt_in), salt_out: Hex(offer.salt_out),
             }),
-            until: Some(self.until), payout: Some(record.into()), change: change_record, nullifier: Hex(picked.first.nullifier), second_nullifier: picked.second_nullifier(), root: Hex(spending.root), locked: None,
+            until: Some(self.until), crowd: None, payout: Some(record.into()), change: change_record, nullifier: Hex(picked.first.nullifier), second_nullifier: picked.second_nullifier(), root: Hex(spending.root), locked: None,
         };
         Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
     }
@@ -941,7 +946,8 @@ impl Swap {
         let enc_seed = Zeroizing::new(fresh.bytes(b"encrypt"));
         let (ct, _) = encrypt_flow_limit_order(&key, venue, spec, collateral, escrow, cap.to, &enc_seed).map_err(|e| format!("Cannot encrypt the flow order: {e:?}"))?;
         let wire = ct.to_bytes();
-        let binding = flow_order_binding(&scope, &venue, self.until.0, &wire);
+        let crowd = if self.trade_now == Some(true) { FlowOrderCrowd::TradeNow } else { FlowOrderCrowd::Private };
+        let binding = flow_order_binding_with(&scope, &venue, self.until.0, &wire, crowd);
         let (change, change_record) = fresh.change(give, total - amount)?;
         let third = cap.third_output(&escrow, self.of.key().on_l1()).ok_or("Flow fee overflow.")?;
         let mut made = flow_order_notes_from_total(picked.first.owned.note.asset_id, total - third.amount, cap.amount, escrow.app_tag, escrow.owner_root, escrow.salt, change).ok_or("Invalid escrow amount.")?;
@@ -950,6 +956,17 @@ impl Swap {
         let spending = picked.spending(scope, binding, &tree, made, 0)?;
         record.cm = ct.escrow_note_cm;
         let want = if self.sell { 0 } else { self.of.asset.0 };
+        let crowd_effect = if crowd == FlowOrderCrowd::TradeNow {
+            warn(
+                "Smaller batch",
+                "Trade now though the others in the batch may work out your order (fewer than 3 non-public orders).",
+            )
+        } else {
+            info(
+                "Privacy batch",
+                "Waits for at least 3 non-public orders (the standing maker is not counted). Hides your order against the other traders in a batch, not against somebody who puts in two orders of their own.",
+            )
+        };
         let terms_effect = if keeperless {
             info(
                 "Who learns the terms",
@@ -976,6 +993,7 @@ impl Swap {
             info("Clearing fee", format!("{} lamports included in the maximum, charged once when the batch spends the order, even on a partial fill or refund", made[2].amount)),
             info("Limit", format!("{lots} lots of {goods} units, at tick {limit_tick} of the market's prices")),
             info("While waiting", format!("The order can clear through slot {}. Collect both notes even for a partial or zero fill. An expired, uncleared order leaves your note unspent.", self.until.0)),
+            crowd_effect,
             terms_effect,
             info("Pinned flow key", format!("{} (threshold {} of {seats})",
                 hex(&digest50(b"solana2-wallet.flow-key/v1", &[&market.epoch_key.0])[..16]), key.threshold_weight)),
@@ -988,6 +1006,7 @@ impl Swap {
         let public = Public {
             offer: None,
             until: Some(self.until),
+            crowd: (crowd == FlowOrderCrowd::TradeNow).then(|| crowd.as_str().into()),
             payout: Some(record.into()),
             change: change_record,
             nullifier: Hex(picked.first.nullifier),
@@ -1093,7 +1112,7 @@ impl Renew {
         ];
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
-        let public = Public { offer: None, flow_ciphertext: None, clearing_fee: None, keeper_cap: None, venue_id: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), second_nullifier: None, root: Hex(spending.root), locked: None };
+        let public = Public { offer: None, flow_ciphertext: None, clearing_fee: None, keeper_cap: None, venue_id: None, until: None, crowd: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), second_nullifier: None, root: Hex(spending.root), locked: None };
         Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
     }
 }
@@ -1124,6 +1143,7 @@ impl Exit {
             keeper_cap: None,
             venue_id: None,
             until: None,
+            crowd: None,
             payout: None,
             change: change_record,
             nullifier: Hex(picked.first.nullifier),

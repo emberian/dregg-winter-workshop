@@ -279,7 +279,8 @@ fn prove_flow_admit(bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
         let (ct, witness) = encrypt_flow_limit_order(&key, cap.venue_id, cap.spec, cap.collateral_per_lot, escrow, cap.to, &seed).map_err(error)?;
         verify_flow_order_ntt_relation(&key, &ct, &witness).map_err(error)?;
-        if s.binding != shielded_note::flow_order_binding(&s.scope, &cap.venue_id, until, &ct.to_bytes()) {
+        let ct_bytes = ct.to_bytes();
+        if shielded_note::flow_order_crowd_from_binding(&s.scope, &cap.venue_id, until, &ct_bytes, &s.binding).is_none() {
             return Err("The spend does not bind the approved ciphertext and expiry.".into());
         }
         if job.circuit != wide_circuit(&shielded_note::SPEND_KEY_SBF) && cap.fee_note(&escrow) != Some(s.made[2]) {

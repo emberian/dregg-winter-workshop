@@ -64,13 +64,20 @@ fn stands(n: &Net, side: &str, last: &str) -> String {
 }
 
 /// One order of `w` on `side`, with the notes that it has: what the network says of it.
-fn offers(n: &Net, network: &Value, w: &Notes, side: FlowSide, payees: [u8; 2]) -> Value {
+fn offers_with(n: &Net, network: &Value, w: &Notes, side: FlowSide, payees: [u8; 2], crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd, until_offset: u64) -> Value {
     let (asset, give, tick) = if side == FlowSide::Buy { (NATIVE, 200_000_000, 80) } else { (PoolEnv::of(n.m()).unwrap().unwrap().amm.asset, 100_000_000, 50) };
     let s = state(n);
     let (mine, tree) = w.find(&s);
     let note = mine.into_iter().filter(|m| m.1.note.asset_id == amm::note_asset(asset)).max_by_key(|m| m.1.note.amount).expect("a note of the faucet's");
-    let (body, ..) = order(n, network, w, &s, &note, &tree, side, give, tick, payees);
+    let flow = &network["flow"];
+    let ladder = FlowLadder { base: num(&flow["base"]), step: num(&flow["step"]), size: num(&flow["size"]) };
+    let key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])).unwrap();
+    let (body, ..) = wallet_swap_with_crowd(n.m(), &key, &ladder, &w.wallet, &note, &tree, side, give, tick, payees, num(&s["slot"]) + until_offset, crowd);
     n.post("/swap", &body).unwrap()
+}
+
+fn offers(n: &Net, network: &Value, w: &Notes, side: FlowSide, payees: [u8; 2]) -> Value {
+    offers_with(n, network, w, side, payees, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow, 40)
 }
 
 /// Somebody new, with what the network's faucet gives.
@@ -90,9 +97,15 @@ fn the_maker_stands_again() {
     let visitor = |i: u8| visitor(&n, i);
     let keeper = Keeper::of(&n, "maker-1.log", 200, 0);
     let first = stands(&n, "sell_tusd", "");
+    assert!(state(&n)["window"].as_array().unwrap().iter().any(|w| w["intent"] == first.as_str() && w["crowd"] == "public_maker"), "standing maker must advertise public_maker");
 
-    // One who buys is met by it, and it stands again.
-    let said = offers(&n, &network, &visitor(0x31), FlowSide::Buy, [2, 3]);
+    // A default private visitor does NOT clear against the standing maker alone (standing maker is not counted toward K=3);
+    // once the same visitor explicitly replaces with owner-signed `trade_now`, it clears with the maker and the maker stands again.
+    let v1 = visitor(0x31);
+    let waits_priv = offers_with(&n, &network, &v1, FlowSide::Buy, [2, 3], panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private, 40);
+    assert_eq!(waits_priv["waits"], true, "default private visitor must wait beside public standing maker: {waits_priv}");
+    assert_eq!(state(&n)["window"].as_array().unwrap().len(), 2);
+    let said = offers_with(&n, &network, &v1, FlowSide::Buy, [4, 5], panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow, 80);
     let immediate = PoolEnv::of(n.m()).unwrap().unwrap().shielded.on_l1();
     let paid = if immediate { said["money"].is_string() } else { said["pendingSelfSettle"] == true };
     assert!(paid || said["waits"] == true, "{said}");

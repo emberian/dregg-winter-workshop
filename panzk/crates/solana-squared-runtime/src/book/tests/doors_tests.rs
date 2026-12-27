@@ -334,7 +334,7 @@ fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     assert_eq!(clean(&n), [0, 1, 2, 3], "what the faucet pays is clean");
 
     let until = n.t.state.tip.slot + 40;
-    let (bare, _good_spend) = who[0].offer(&n.t, false, SOL, 1, until);
+    let (bare, _good_spend) = who[0].offer_with(&n.t, false, SOL, 1, until, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let good = with(&bare, &admission(&n, &who[0], &alice, 1).unwrap());
     // Deferred self-settle clearing without a keeper capability is refused under L1 proof until op 5 has an authenticated aggregate.
     let mut keeperless = good.clone();
@@ -347,7 +347,7 @@ fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     drop(probe);
     // Bob is of another region, and Alice's admission is for her own spend.
     let abroad = with(&bare, &admission(&n, &who[0], &bob, 2).unwrap());
-    let (hers, _sale_spend) = who[1].offer(&n.t, true, 200_000_000, 0, until);
+    let (hers, _sale_spend) = who[1].offer_with(&n.t, true, 200_000_000, 0, until, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let sale = with(&hers, &admission(&n, &who[1], &alice, 3).unwrap());
     let MempoolAction::FlowCurveOrder { admission_hex: Some(a), .. } = &good else { unreachable!() };
     let all_of = [bare.clone(), abroad, with(&hers, a), with(&bare, "00"), good.clone(), sale.clone()];

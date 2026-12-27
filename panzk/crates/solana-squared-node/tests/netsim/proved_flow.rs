@@ -13,7 +13,6 @@ use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Op, Owned};
-use panzk_zkvm::solana_squared::shielded_note::flow_ciphertext_digest;
 use panzk_zkvm::solana_squared::step::{Moves, tx_of, wide};
 use solana_squared_node::config::{L1ExecutionKind, decode_hex_exact};
 use solana_squared_node::wire::{PaidNote, ShieldedRecordWire};
@@ -79,6 +78,17 @@ impl ProofTrader {
     }
 
     fn flow_order(&mut self, s: &Sim, side: FlowSide, amount: u64, limit_tick: u8) -> (MempoolAction, KeeperFillCap) {
+        self.flow_order_with(s, side, amount, limit_tick, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private)
+    }
+
+    fn flow_order_with(
+        &mut self,
+        s: &Sim,
+        side: FlowSide,
+        amount: u64,
+        limit_tick: u8,
+        crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd,
+    ) -> (MempoolAction, KeeperFillCap) {
         let env = s.sequencer().unwrap().env();
         let pool = env.pool.as_ref().unwrap();
         assert!(pool.shielded.on_l1(), "proof-settled shielded account must have on_l1() == true");
@@ -101,7 +111,8 @@ impl ProofTrader {
         let (ct, admission) = solana_squared_node::demo_seed::admitted_order(pool, key, &cap, env.profile()).unwrap();
         let until = s.slot() + 40;
         let notes = s.sequencer().unwrap().head().unwrap().notes.as_ref().unwrap();
-        let spend = notes.escrow(&owned, [escrow, change, none], until, flow_ciphertext_digest(&ct), env.profile(), [m; 32]).unwrap().spend;
+        let digest = panzk_zkvm::solana_squared::shielded_note::flow_order_digest(&ct, crowd);
+        let spend = notes.escrow(&owned, [escrow, change, none], until, digest, env.profile(), [m; 32]).unwrap().spend;
         let action = MempoolAction::FlowCurveOrder {
             venue_id_hex: hex::encode(venue_id),
             until,
@@ -112,6 +123,7 @@ impl ProofTrader {
             change: Some(wired(&kept)),
             keeper_cap_hex: Some(hex::encode(cap.to_bytes())),
             admission_hex: None,
+            crowd,
         };
         (action, cap)
     }
@@ -225,13 +237,13 @@ fn proof_settled_flow_orders_and_single_use_ticket_settle_on_l1() {
     assert_eq!(reply_of(&mut s, env_id).unwrap(), json!({ "opened": true, "ticket_j": ticket_j }));
     assert_eq!(s.account(&alice).nonce, alice_nonce_before + 1);
 
-    // Submit two quorum-sealed Hint-MLWE FlowCurveOrders (with L1-proved Pool5Spend proofs).
-    let (buy_act, buy_cap) = buyer.flow_order(&s, FlowSide::Buy, SOL, 80);
+    // Submit two quorum-sealed Hint-MLWE FlowCurveOrders (explicitly signed TradeNow for this 2-order batch).
+    let (buy_act, buy_cap) = buyer.flow_order_with(&s, FlowSide::Buy, SOL, 80, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let first_id = s.submit(buy_act);
     assert_eq!(reply_of(&mut s, first_id).unwrap()["waits"], true);
     assert!(s.audit.shares.is_empty(), "single order must never be opened alone");
 
-    let (sell_act, sell_cap) = seller.flow_order(&s, FlowSide::Sell, 200_000_000, 50);
+    let (sell_act, sell_cap) = seller.flow_order_with(&s, FlowSide::Sell, 200_000_000, 50, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let second_id = s.submit(sell_act);
     let sold = reply_of(&mut s, second_id).unwrap();
     assert!(sold["money"].is_string() && sold["goods"].is_string(), "{sold}");

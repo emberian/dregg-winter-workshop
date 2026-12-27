@@ -340,7 +340,7 @@ fn an_order_that_waits_outlives_a_restart_of_all_and_whoever_made_its_batch() {
     let (mut maker, mut bought) = (0, None);
     for _ in 0..12 {
         let (from, note, had) = (s.blocks().len() as u64, buyer.largest(NATIVE), buyer.notes.len());
-        let (buy, cap, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &note, SOL, 80, 1_000);
+        let (buy, cap, _) = buyer.offer_of_with(s.producer(0), FlowSide::Buy, &note, SOL, 80, 1_000, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
         let id = s.act(p(1), buy.clone());
         bought = Some((buy, cap));
         assert_eq!(s.told(id).unwrap()["waits"], true);
@@ -366,7 +366,7 @@ fn an_order_that_waits_outlives_a_restart_of_all_and_whoever_made_its_batch() {
 
     let had = [buyer.notes.len(), seller.notes.len()];
     let note = seller.largest(usd(s.producer(0)));
-    let (sell, cap, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &note, 200_000_000, 50, 1_000);
+    let (sell, cap, _) = seller.offer_of_with(s.producer(0), FlowSide::Sell, &note, 200_000_000, 50, 1_000, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let to = (1..5).find(|i| *i != maker as u32).unwrap();
     s.act(p(to), sell.clone());
     s.until("both have cleared", 240_000, |s| s.producer(0).head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
@@ -437,12 +437,12 @@ fn whoever_wins_the_slot_its_lock_opens_what_its_batch_has_sealed() {
     let had = [buyer.notes.len(), seller.notes.len()];
     let (mut cleared, mut made) = (false, vec![]);
     for _ in 0..6 {
-        let (buy, buy_cap) = buyer.offer(s.producer(0), FlowSide::Buy, SOL, 80);
+        let (buy, buy_cap) = buyer.offer_with(s.producer(0), FlowSide::Buy, SOL, 80, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
         let first = s.act(p(1), buy.clone());
         assert_eq!(s.told(first).unwrap()["waits"], true);
         assert!(s.openings(from).is_empty());
         s.until("one state", 60_000, Sim::agree);
-        let (sell, sell_cap) = seller.offer(s.producer(0), FlowSide::Sell, 200_000_000, 50);
+        let (sell, sell_cap) = seller.offer_with(s.producer(0), FlowSide::Sell, 200_000_000, 50, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
         let second = s.act(p(3), sell.clone());
         made = vec![(buy, buy_cap), (sell, sell_cap)];
         match s.told(second) {
@@ -540,12 +540,12 @@ fn two_private_orders_clear_when_the_seats_are_slow() {
     s.weather.takes(&super::scenario::Step::Slow { who: (0..5).map(PeerId::Committee).collect(), by: 700, ms: super::scenario::ALWAYS });
 
     let gives = buyer.largest(NATIVE);
-    let (buy, _, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &gives, SOL, 62, 1_000);
+    let (buy, _, _) = buyer.offer_of_with(s.producer(0), FlowSide::Buy, &gives, SOL, 62, 1_000, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let first = s.act(p(1), buy);
     assert_eq!(s.told(first).unwrap()["waits"], true);
     s.until("one state", 60_000, Sim::agree);
     let gives = seller.largest(usd(s.producer(0)));
-    let (sell, _, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &gives, 100_000_000, 32, 1_000);
+    let (sell, _, _) = seller.offer_of_with(s.producer(0), FlowSide::Sell, &gives, 100_000_000, 32, 1_000, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let second = s.act(p(3), sell);
     // Where a block has only one of them, or no quorum answered in time, the answer is that the order waits.
     let told = s.told(second);
@@ -640,11 +640,11 @@ fn nobody_calls_an_order_shut_before_its_batch_is_opened() {
     ids.into_iter().for_each(|id| drop(s.told(id).unwrap()));
     s.look_for(&mut [&mut buyer, &mut seller], [2, 2]);
     let gives = [buyer.largest(NATIVE), seller.largest(usd(s.producer(0)))];
-    let (buy, _, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &gives[0], SOL, 62, 1_000);
+    let (buy, _, _) = buyer.offer_of_with(s.producer(0), FlowSide::Buy, &gives[0], SOL, 62, 1_000, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let first = s.act(p(1), buy);
     assert_eq!(s.told(first).unwrap()["waits"], true);
     s.until("one state", 60_000, Sim::agree);
-    let (sell, _, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &gives[1], 100_000_000, 32, 1_000);
+    let (sell, _, _) = seller.offer_of_with(s.producer(0), FlowSide::Sell, &gives[1], 100_000_000, 32, 1_000, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     // The members keep what opens the batch of the two.
     s.weather.now = s.now;
     s.weather.takes(&super::scenario::Step::Keeps { who: (0..5).map(PeerId::Committee).collect(), ms: 1 << 40 });

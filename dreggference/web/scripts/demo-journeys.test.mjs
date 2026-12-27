@@ -665,9 +665,23 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   const minimum = reviewPrivateBuy(await dialog.innerText(), minimumLine, before.of.asset);
   await page.getByRole("button", { name: "Approve", exact: true }).click();
   await until("private order receipt", async () => { await v.noFailure(); return trade.locator(".outcome[data-is=done]").count(); });
-  const response = await swap();
+  let response = await swap();
+  const firstBody = await response.json();
   await v.go("you/notes");
   const collect = page.getByRole("button", { name: "Collect payout", exact: true });
+  const tradeNow = page.getByRole("button", { name: "Trade now (others may work out your order)", exact: true });
+  if (response.ok() && firstBody?.ok?.waits) {
+    const next = await until("private payout, collection, or wait-expired owner choice", async () =>
+      (await balance()).token > had.token ? "paid" : await collect.isVisible() ? "collect" : await tradeNow.isVisible() ? "tradeNow" : undefined);
+    if (next === "tradeNow") {
+      const retrySwap = observeSwap(context, NODE);
+      await tradeNow.click();
+      await until("smaller-batch privacy review", async () => { await v.noFailure(); return dialog.isVisible(); });
+      assert.match(await dialog.innerText(), /others in the batch may work out your order/i);
+      await page.getByRole("button", { name: "Approve", exact: true }).click();
+      response = await retrySwap();
+    }
+  }
   await until("private payout or collection", async () => (await balance()).token > had.token || await collect.isVisible());
   if (await collect.isVisible()) await collect.click();
   await checkClearing(response, NODE, before, net.flow.epochKey, T, owner);

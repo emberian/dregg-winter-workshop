@@ -14,7 +14,7 @@ export type Windows = {
 
 /** The pages that ask, one a kind of decision. */
 export const PAGES = { intent: "confirm-intent.html", permission: "origin-permission.html", disclosure: "disclosure-picker.html",
-  unlock: "unlock.html", network: "confirm-network.html" } as const;
+  unlock: "unlock.html", network: "confirm-network.html", flowWait: "confirm-intent.html" } as const;
 export type Kind = keyof typeof PAGES;
 
 /** What a window may try before it answers: a passphrase, or a choice whose reading it wants to show. */

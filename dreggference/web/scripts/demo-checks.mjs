@@ -222,7 +222,7 @@ export function flowEvidence(packet, receipt, epochKey, collection) {
   assert.ok(packet.spend.length > 384 && packet.spend.slice(192, 256) === packet.payout?.commitment, "wrong escrow commitment");
   if (collection) {
     const { request, payout } = collection;
-    const allowed = ["venueId", "epochKey", "until", "spend", "flowCiphertext", "flowAdmit", "payout", "change", "admission"];
+    const allowed = ["venueId", "epochKey", "until", "spend", "flowCiphertext", "flowAdmit", "payout", "change", "admission", "crowd"];
     assert.ok(Object.keys(packet).every(k => allowed.includes(k)), "unexpected owner order field");
     assert.deepEqual(Object.keys(request).sort(), ["escrowCm", "goodsRecord", "moneyRecord", "proof"], "unexpected collection field");
     assert.ok(receipt.pendingSelfSettle && !receipt.waits && receipt.escrowCm === packet.payout.commitment, "unexpected pending order");

@@ -354,8 +354,22 @@ try {
     await receipt.or(failed).first().waitFor();
     if (await failed.count()) throw new Error(await failed.innerText());
     const result = await receipt.innerText();
-    assert.doesNotMatch(result, /Unconfirmed|waiting for a clearing|expired/i);
-    await checkClearing(await swapResponse(), nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS, owner);
+    assert.doesNotMatch(result, /Unconfirmed|expired/i);
+    let settledResponse = await swapResponse();
+    const firstBody = await settledResponse.json();
+    if (settledResponse.ok() && firstBody?.ok?.waits) {
+      // K = 3 non-public orders (standing maker not counted): wait runs out, then owner explicitly signs trade_now.
+      const tradeNowBtn = page.getByRole("button", { name: "Trade now (others may work out your order)", exact: true });
+      await tradeNowBtn.waitFor();
+      const retryResponse = observeSwap(context, nodeUrl);
+      await tradeNowBtn.click();
+      await approve.or(failed).first().waitFor();
+      if (await failed.count()) throw new Error(await failed.innerText());
+      assert.match(await page.locator("dialog main").innerText(), /others in the batch may work out your order/i);
+      await approve.click();
+      settledResponse = await retryResponse();
+    }
+    await checkClearing(settledResponse, nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS, owner);
     await shot("05-flow-order-done");
     step(`submitted confidential FlowCurveOrder from incognito embedded wallet in ${((Date.now() - swapStart) / 1000).toFixed(1)} s: ${result}`);
   } else {

@@ -134,8 +134,8 @@ fn private_orders_beside_venue_trades_are_made_again_and_settle() {
     let until = t.state.tip.slot + 3;
     let orders = vec![
         trade(&t, &venues[1], &payers[1], true),
-        who[4].offer(&t, false, worth(FlowSide::Buy, 30), 30, until).0,
-        who[5].offer(&t, true, worth(FlowSide::Sell, 90), 90, until).0,
+        who[4].offer_with(&t, false, worth(FlowSide::Buy, 30), 30, until, FlowOrderCrowd::TradeNow).0,
+        who[5].offer_with(&t, true, worth(FlowSide::Sell, 90), 90, until, FlowOrderCrowd::TradeNow).0,
     ];
     let a = t.batch(&[], orders, &[]);
     assert_eq!((crosses(&a), trades(&a)), (0, 1), "{:?}", a.results);
@@ -144,7 +144,7 @@ fn private_orders_beside_venue_trades_are_made_again_and_settle() {
 
     // Two that have all they want of each other: the pool is not asked.
     let until = t.state.tip.slot + 3;
-    let orders = vec![who[8].offer(&t, false, worth(FlowSide::Buy, 63), 63, until).0, who[9].offer(&t, true, worth(FlowSide::Sell, 63), 63, until).0];
+    let orders = vec![who[8].offer_with(&t, false, worth(FlowSide::Buy, 63), 63, until, FlowOrderCrowd::TradeNow).0, who[9].offer_with(&t, true, worth(FlowSide::Sell, 63), 63, until, FlowOrderCrowd::TradeNow).0];
     let a = t.batch(&[], orders, &[]);
     assert_eq!((crosses(&a), trades(&a)), (0, 0), "{:?}", a.results);
     assert!(a.results.iter().all(paid), "{:?}", a.results);
@@ -153,7 +153,7 @@ fn private_orders_beside_venue_trades_are_made_again_and_settle() {
     // And once more with a remainder, by itself, in the batch right after.
     let before = t.state.clone();
     let until = t.state.tip.slot + 3;
-    let orders = vec![who[6].offer(&t, false, 456 * buys, 75, until).0, who[7].offer(&t, true, sells, 50, until).0];
+    let orders = vec![who[6].offer_with(&t, false, 456 * buys, 75, until, FlowOrderCrowd::TradeNow).0, who[7].offer_with(&t, true, sells, 50, until, FlowOrderCrowd::TradeNow).0];
     let a = t.batch(&[], orders, &[]);
     assert_eq!((crosses(&a), trades(&a)), (1, 0), "{:?}", a.results);
     assert!(a.results.iter().all(paid), "{:?}", a.results);
@@ -226,8 +226,8 @@ fn idle_only_private_orders_and_replay_guards() {
     let pre = t.state.clone();
     let until = t.state.tip.slot + 4;
     let uneven = vec![
-        who[2].offer(&t, false, 456 * worth(FlowSide::Buy, 75), 75, until).0,
-        who[3].offer(&t, true, worth(FlowSide::Sell, 50), 50, until).0,
+        who[2].offer_with(&t, false, 456 * worth(FlowSide::Buy, 75), 75, until, FlowOrderCrowd::TradeNow).0,
+        who[3].offer_with(&t, true, worth(FlowSide::Sell, 50), 50, until, FlowOrderCrowd::TradeNow).0,
     ];
     let mut a = t.batch(&[], uneven, &[]);
     assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
@@ -327,7 +327,7 @@ fn replays_catches_off_ledger_side_state_and_finish_proofs_guards() {
         |s| { s.opened_notes.remove(&[[0xA5; 32], [0x5A; 32]]); },
     );
     check_caught(&mut a, &mut env, &pre, &public, every, "window",
-        |s| { s.window.push(Resting { intent: [0x11; 32], until: 999 }); },
+        |s| { s.window.push(Resting { intent: [0x11; 32], until: 999, crowd: FlowOrderCrowd::Private }); },
         |s| { s.window.pop(); },
     );
     check_caught(&mut a, &mut env, &pre, &public, every, "pending_flow_clean",

@@ -653,7 +653,7 @@ export class Wallet {
       // A change of keeper or key must find the old spend before authorizing
       // another. Older wallets included both in the journal address.
       const address = async (market: Network["flow"] | null) => {
-        const terms = [origin, account.address, network.vault, network.anchor, market, flow.collectForMe === true ? "delegate" : flow.useKeeper === true, flow.sell, flow.amount, flow.least, flow.to ?? null, (flow.gate as { policy?: unknown } | undefined)?.policy ?? null];
+        const terms = [origin, account.address, network.vault, network.anchor, market, flow.collectForMe === true ? "delegate" : flow.useKeeper === true, flow.tradeNow === true ? "trade_now" : "private", flow.sell, flow.amount, flow.least, flow.to ?? null, (flow.gate as { policy?: unknown } | undefined)?.policy ?? null];
         return "pending-flow/" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(terms)))));
       };
       const key = await address(null);
@@ -698,6 +698,12 @@ export class Wallet {
         aad: hex(aad),
       };
     } finally { done(); }
+  }
+
+  /** Ask the owner what to do when a private flow order's wait has run out. No node decides this. */
+  async askFlowWait(details: { nonPublic: number; publicMaker: number; needed: number; expired: boolean }): Promise<"wait" | "trade_now" | "take_back" | null> {
+    const answer = await this.ask<"wait" | "trade_now" | "take_back" | null>("flowWait", details);
+    return answer === "wait" || answer === "trade_now" || answer === "take_back" ? answer : null;
   }
 
   async #submitFlow(store: Store, key: string, order: SubmittedFlow, recovering: boolean, remember: (order: SubmittedFlow) => Promise<void>): Promise<Record<string, unknown>> {
@@ -856,6 +862,7 @@ export class Wallet {
         if (delegated && typeof signed.keeperCap !== "string") throw new Error("This wallet cannot delegate collection.");
         const body = { venueId: signed.venueId, flowCiphertext: signed.flowCiphertext,
           until: signed.until, spend, flowAdmit, epochKey: flow.epochKey,
+          ...(typeof signed.crowd === "string" ? { crowd: signed.crowd } : {}),
           ...((delegated || swap.useKeeper === true) && typeof signed.keeperCap === "string" ? { keeperCap: signed.keeperCap } : {}),
           payout: signed.payout, change: signed.change,
           ...(gated ? { admission: hex(parts[1]!) } : {}) };

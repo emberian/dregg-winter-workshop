@@ -18,7 +18,7 @@ use solana2_wallet::sealed::slab_word;
 use solana2_wallet::engine::shielded_note::{Offer, back_salt, seal_paid, swap_binding, told_paid};
 use solana2_prover::flow_curve::{FlowEpochKey, FlowOrderCiphertext, FlowSide};
 use solana2_prover::flow_keeper::{FlowClear, FlowLadder, GRAINS, KeeperFillCap};
-use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, flow_order_binding, note_asset, renew_binding, scope};
+use solana2_wallet::engine::shielded_note::{CIRCUITS, FlowOrderCrowd, Job, flow_order_binding, flow_order_binding_with, note_asset, renew_binding, scope};
 use solana2_wallet::engine::sealed_order::{Lane, Payload, slot_ticket};
 use solana2_wallet::engine::slot_encrypt::seal::{ABSENT, Sealers, batch_id, window_word};
 use solana2_wallet::engine::slot_encrypt::{
@@ -985,8 +985,28 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     assert_eq!((proof.made[0], hex(&proof.nullifiers[0])), (ct.escrow_note_cm, s["nullifier"].as_str().unwrap().into()));
     assert_eq!(admit.fee_cm, proof.made[2]);
     assert_eq!(s["clearingFee"], json!("10000"));
+    assert_eq!(s["crowd"], Value::Null, "default private order omits crowd");
+    assert!(text_of(&r).contains("3 non-public orders") && text_of(&r).contains("against the other traders in a batch"), "{r}");
     let admit_st = AdmitStatement { venue: cap.venue_id, money, goods, ladder, most: FLOW_ADMIT_MAX_LOTS };
     verify_flow_admission(&admit_st, &ct.escrow_note_cm, &key, &ct, &admit, job.profile).unwrap();
+    // Explicit owner-chosen `tradeNow`: warns that others in the batch may work out the order, binds `FlowOrderCrowd::TradeNow` in the spend, and proves cleanly.
+    let mut tn_req = request.clone();
+    tn_req["submitFlowOrder"]["tradeNow"] = json!(true);
+    assert!(sign(&tn_req, &r["shown"]).is_err() && take_job().is_none(), "private approval cannot authorize tradeNow");
+    let tn_review = review(&tn_req);
+    assert!(tn_review["refused"].is_null() && text_of(&tn_review).contains("may work out your order"), "{tn_review}");
+    let tn_signed = sign(&tn_req, &tn_review["shown"]).unwrap();
+    assert_eq!(tn_signed["crowd"], json!("trade_now"));
+    let tn_job_bytes = take_job().expect("trade_now job");
+    let tn_job = Job::from_bytes(spend_of(&tn_job_bytes)).unwrap();
+    let tn_wire = un(&tn_signed["flowCiphertext"]);
+    assert_eq!(tn_job.spending.binding, flow_order_binding_with(&at, &cap.venue_id, 99, &tn_wire, FlowOrderCrowd::TradeNow));
+    assert_ne!(tn_job.spending.binding, flow_order_binding(&at, &cap.venue_id, 99, &tn_wire));
+    let tn_proved = unframe(&solana2_prover::prove(&tn_job_bytes).unwrap());
+    assert_eq!(tn_proved.len(), 2);
+    let tn_spend = Spend::from_bytes(&tn_proved[0]).unwrap();
+    tn_spend.check(&at, 0, &flow_order_binding_with(&at, &cap.venue_id, 99, &tn_wire, FlowOrderCrowd::TradeNow), tn_job.profile).unwrap();
+    assert!(tn_spend.check(&at, 0, &flow_order_binding(&at, &cap.venue_id, 99, &tn_wire), tn_job.profile).is_err(), "trade_now spend cannot validate as private");
     // Of the note that is spent, no key, salt, owner or commitment is in the answer.
     let told = s.to_string();
     for secret in [&x.owned.key[..], &x.owned.guard, &x.owned.note.salt, &x.owned.note.owner_root, &x.owned.note.commitment()] {

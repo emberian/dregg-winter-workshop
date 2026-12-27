@@ -170,10 +170,29 @@ function Do(p: { session: Session; hand: Hand; needs?: boolean; children: JSX.El
 function Waits(p: { session: Session }) {
   const all = () => p.session.view()?.waiting ?? [], amounts = (w: { sell: boolean; amount: string; least: string }) => w.sell ? [token(BigInt(w.amount)), sol(BigInt(w.least))] : [sol(BigInt(w.amount)), token(BigInt(w.least))];
   const one = (id: string, cleared = false) => doing(() => p.session.act(x => cleared ? x.settleFlow(id) : x.renew(id)));
+  const waitOn = (id: string) => doing(() => p.session.act(x => x.waitOnFlow(id)));
+  const tradeNow = (id: string) => doing(() => p.session.act(x => x.tradeNowFlow(id)));
   return <Show when={all().length}><Panel title="Waiting offers">
-    <ul class="log"><Rows each={all()} by={w => w.id + String(w.cleared) + String(w.over) + String(w.unknown) + String(w.opened)}>{w => { const back = one(w.id, w.cleared); return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
-      <span>{w.cleared ? "cleared" : w.opened ? "Nobody was paid" : w.over ? "Window closed without a trade" : w.unknown ? "Checking the order" : `until slot ${w.until}`}</span><p>{w.cleared ? "Prove the payout to release both notes." : w.opened ? "The sum was opened, and the note is still yours. Take it back before you offer it again: no note goes into two sums." : w.over ? "The note is still in your wallet. You can take it back." : w.unknown ? "The node has not shown this order in the current window." : "Your note is unspent until the order clears."}</p>
-      <Go of={back} name={w.cleared ? "Collect payout" : "Take back"} busy="Proving on this device…" quiet /></li>; }}</Rows></ul>
+    <ul class="log"><Rows each={all()} by={w => w.id + String(w.cleared) + String(w.over) + String(w.unknown) + String(w.opened) + String(w.waited) + String(w.windowNonPublic)}>{w => {
+      const back = one(w.id, w.cleared);
+      const np = w.windowNonPublic ?? 0, pm = w.windowPublicMaker ?? 0;
+      const crowd = `${np} of 3 non-public ${np === 1 ? "order" : "orders"} in the window${pm > 0 ? ` (+ ${pm} public standing maker, not counted)` : ""}.`;
+      return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
+      <span>{w.cleared ? "cleared" : w.opened ? "Nobody was paid" : w.waited ? "Wait ran out" : w.over ? "Window closed without a trade" : w.unknown ? "Checking the order" : `until slot ${w.until}`}</span>
+      <p>{w.cleared ? "Prove the payout to release both notes."
+        : w.opened ? "The sum was opened, and the note is still yours. Take it back before you offer it again: no note goes into two sums."
+        : w.waited ? `${crowd} Wait on, trade now though the others in the batch may work out your order, or take it back. Your choice goes into the signed order.`
+        : w.over ? "The note is still in your wallet. You can take it back."
+        : w.unknown ? "The node has not shown this order in the current window."
+        : `${crowd} Your note is unspent until the order clears.`}</p>
+      <div class="actions">
+        <Show when={w.waited}>
+          <Go of={waitOn(w.id)} name="Wait on" busy="Waiting on…" quiet />
+          <Go of={tradeNow(w.id)} name="Trade now (others may work out your order)" busy="Proving on this device…" quiet />
+        </Show>
+        <Go of={back} name={w.cleared ? "Collect payout" : "Take back"} busy="Proving on this device…" quiet />
+      </div></li>;
+    }}</Rows></ul>
   </Panel></Show>;
 }
 

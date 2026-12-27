@@ -6,6 +6,7 @@
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowSide, reconstruct_excess_demand};
 use panzk_zkvm::solana_squared::shielded_amm as amm;
+use panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd;
 use panzk_zkvm::solana_squared::slot_encrypt::{Release, Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, seal_single_use_ticket, verify_all_ticket_columns};
 use solana_squared_node::book::{PublicItem, PublicPart, intent_of};
 use solana_squared_node::slots::{Given, encode_opens};
@@ -65,13 +66,13 @@ fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
     buyer.look(s.sequencer().unwrap(), s.last_notes());
     seller.look(s.sequencer().unwrap(), s.last_notes());
 
-    // One order alone is opened by nobody: its sum would say what it is.
-    let (buy, buy_cap) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
+    // One order alone is opened by nobody: its sum would say what it is. Two orders clear when both owners sign TradeNow.
+    let (buy, buy_cap) = buyer.offer_with(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80, FlowOrderCrowd::TradeNow);
     let first = s.submit(buy.clone());
     assert_eq!(s.told(first).unwrap()["waits"], true);
     assert!(s.audit.shares.is_empty());
 
-    let (sell, sell_cap) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let (sell, sell_cap) = seller.offer_with(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50, FlowOrderCrowd::TradeNow);
     let second = s.submit(sell.clone());
     let sold = s.told(second).unwrap();
     assert!(sold["pendingSelfSettle"] == true, "{sold}");
@@ -212,7 +213,7 @@ fn orders_clear_however_slow_the_members_are_and_across_a_restart() {
     let mut s = Sim::new(&c, 23, 0, None);
     let [mut buyer, mut seller] = two_traders(&mut s);
     let gives = buyer.largest(NATIVE);
-    let (buy, _, _) = buyer.offer_of(s.sequencer().unwrap(), FlowSide::Buy, &gives, SOL, 80, 1_000);
+    let (buy, _, _) = buyer.offer_of_with(s.sequencer().unwrap(), FlowSide::Buy, &gives, SOL, 80, 1_000, FlowOrderCrowd::TradeNow);
     let id = s.submit(buy.clone());
     assert_eq!(s.told(id).unwrap()["waits"], true);
     s.down(SEQ, false);
@@ -220,7 +221,7 @@ fn orders_clear_however_slow_the_members_are_and_across_a_restart() {
     s.until("the sequencer is back", 60_000, |s| s.open().is_some());
     slow_members(&mut s, 2_500);
     let gives = seller.largest(usd(s.sequencer().unwrap()));
-    let (sell, _, _) = seller.offer_of(s.sequencer().unwrap(), FlowSide::Sell, &gives, 200_000_000, 50, 1_000);
+    let (sell, _, _) = seller.offer_of_with(s.sequencer().unwrap(), FlowSide::Sell, &gives, 200_000_000, 50, 1_000, FlowOrderCrowd::TradeNow);
     let id = s.submit(sell);
     s.until("an answer", 120_000, |s| s.replies.contains_key(&id));
     s.until("both are paid", 120_000, |s| s.sequencer().unwrap().head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
@@ -238,7 +239,7 @@ fn what_is_locked_waits_for_the_members_and_is_opened_when_they_answer() {
     let mut s = Sim::new(&c, 29, 0, None);
     let [mut buyer, mut seller] = two_traders(&mut s);
     let gives = buyer.largest(NATIVE);
-    let (buy, _, _) = buyer.offer_of(s.sequencer().unwrap(), FlowSide::Buy, &gives, SOL, 80, 1_000);
+    let (buy, _, _) = buyer.offer_of_with(s.sequencer().unwrap(), FlowSide::Buy, &gives, SOL, 80, 1_000, FlowOrderCrowd::TradeNow);
     let id = s.submit(buy.clone());
     assert_eq!((s.told(id).unwrap()["waits"].clone(), in_window(&mut s, &buy)), (json!(true), Some(false)));
 
@@ -248,7 +249,7 @@ fn what_is_locked_waits_for_the_members_and_is_opened_when_they_answer() {
     let (_, sealed) = s.envelope(&pay);
     s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::TicketReleaseReply { .. })));
     let from = seller.largest(usd(s.sequencer().unwrap()));
-    let (sell, _, _) = seller.offer_of(s.sequencer().unwrap(), FlowSide::Sell, &from, 200_000_000, 50, 1_000);
+    let (sell, _, _) = seller.offer_of_with(s.sequencer().unwrap(), FlowSide::Sell, &from, 200_000_000, 50, 1_000, FlowOrderCrowd::TradeNow);
     let seq = s.open().unwrap();
     let ids = [s.submit(sell), s.submit(sealed)];
     s.until("the batch with them is locked", 30_000, |s| s.audit.locks.iter().any(|l| l.0.lane.seq == seq));
@@ -273,14 +274,14 @@ fn a_member_that_votes_and_gives_nothing_holds_up_nothing() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 53, 0, None);
     let [mut buyer, mut seller] = two_traders(&mut s);
-    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
+    let (buy, _) = buyer.offer_with(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80, FlowOrderCrowd::TradeNow);
     let id = s.submit(buy);
     assert_eq!(s.told(id).unwrap()["waits"], true);
     let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
     let (_, sealed) = s.envelope(&pay);
     let silent = PeerId::Committee(0);
     s.cuts.push(Box::new(move |from, _, m| from == silent && matches!(m, WireMsg::TicketReleaseReply { .. })));
-    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let (sell, _) = seller.offer_with(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50, FlowOrderCrowd::TradeNow);
     let seq = s.open().unwrap();
     let ids = [s.submit(sell), s.submit(sealed)];
     let since = s.now;
@@ -407,8 +408,8 @@ fn a_flow_vote_checks_the_unopened_batch_where_the_prefix_is_known() {
     s.down(late, false);
     let [mut buyer, mut seller] = two_traders(&mut s);
     let maker = s.sequencer().unwrap();
-    let (buy, _) = buyer.offer(maker, FlowSide::Buy, SOL, 80);
-    let (sell, _) = seller.offer(maker, FlowSide::Sell, 200_000_000, 50);
+    let (buy, _) = buyer.offer_with(maker, FlowSide::Buy, SOL, 80, FlowOrderCrowd::TradeNow);
+    let (sell, _) = seller.offer_with(maker, FlowSide::Sell, 200_000_000, 50, FlowOrderCrowd::TradeNow);
     let pre = maker.head().unwrap();
     let seq = pre.seq;
     let good = part(pre.tip.slot + 1, vec![bare(&buy), bare(&sell)], 2, vec![]);
@@ -470,8 +471,8 @@ fn a_flow_vote_retries_after_a_missing_admission() {
     assert!(!has(&s));
 
     let maker = s.sequencer().unwrap();
-    let (buy, _) = buyer.offer(maker, FlowSide::Buy, SOL, 80);
-    let (sell, _) = seller.offer(maker, FlowSide::Sell, 200_000_000, 50);
+    let (buy, _) = buyer.offer_with(maker, FlowSide::Buy, SOL, 80, FlowOrderCrowd::TradeNow);
+    let (sell, _) = seller.offer_with(maker, FlowSide::Sell, 200_000_000, 50, FlowOrderCrowd::TradeNow);
     let pre = maker.head().unwrap();
     let public = part(pre.tip.slot + 1, vec![bare(&buy), bare(&sell), pay.into()], 2, vec![]);
     let mut env = Env::new(&c.manifest, None, &s.wal(SEQ)).unwrap();
@@ -514,15 +515,15 @@ fn of_two_locked_sums_with_one_order_in_both_only_one_is_opened() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 61, 0, None);
     let [mut buyer, mut seller, mut third, mut fourth, mut fifth] = traders(&mut s, [1, 2, 3, 4, 5]);
-    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
-    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
-    let (one, _) = third.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
-    let (two, _) = fourth.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 60);
-    let (three, _) = fifth.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 75);
+    let (buy, _) = buyer.offer_with(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80, FlowOrderCrowd::TradeNow);
+    let (sell, _) = seller.offer_with(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50, FlowOrderCrowd::TradeNow);
+    let (one, _) = third.offer_with(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70, FlowOrderCrowd::TradeNow);
+    let (two, _) = fourth.offer_with(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 60, FlowOrderCrowd::TradeNow);
+    let (three, _) = fifth.offer_with(s.sequencer().unwrap(), FlowSide::Buy, SOL, 75, FlowOrderCrowd::TradeNow);
     // The same two people with the same notes, in orders that were in no sum.
-    let (buy_again, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
-    let (sell_again, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
-    let (two_too, _) = fourth.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 55);
+    let (buy_again, _) = buyer.offer_with(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80, FlowOrderCrowd::TradeNow);
+    let (sell_again, _) = seller.offer_with(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50, FlowOrderCrowd::TradeNow);
+    let (two_too, _) = fourth.offer_with(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 55, FlowOrderCrowd::TradeNow);
     let slot = s.slot() + 4;
     s.down(SEQ, false);
     let (before, _) = s.last_lock();
@@ -568,9 +569,11 @@ fn the_lock_opens_a_batch_for_whoever_shows_it_and_nothing_does_before() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 71, 0, None);
     let [mut buyer, mut seller] = two_traders(&mut s);
-    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
-    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
-    let (third, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
+    let (private_buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
+    let (private_sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let (buy, _) = buyer.offer_with(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80, FlowOrderCrowd::TradeNow);
+    let (sell, _) = seller.offer_with(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50, FlowOrderCrowd::TradeNow);
+    let (third, _) = buyer.offer_with(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70, FlowOrderCrowd::TradeNow);
     let id = s.ask(SEQ, asks_ticket());
     let told = s.told(id).unwrap();
     let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
@@ -598,6 +601,7 @@ fn the_lock_opens_a_batch_for_whoever_shows_it_and_nothing_does_before() {
     assert!(s.votes_for(&[0, 1, 2, 3], &unnamed, Phase::Prevote, &bent, 3_000).is_empty(), "a batch was voted for with another's public part");
     for (bad, why) in [
         (part(slot, vec![bare(&buy)], 1, vec![]), "a sum of one order"),
+        (part(slot, vec![bare(&private_buy), bare(&private_sell)], 2, vec![]), "a sum of two private orders without a third non-public order"),
         (part(slot, vec![bare(&buy), bare(&buy)], 2, vec![]), "one order twice"),
         (PublicPart { flow_shares_hex: vec![vec![0x00].into()], ..public.clone() }, "a sum that is open before the lock"),
         (PublicPart { opened_ggm_hex: vec![vec![0x00].into()], ..public.clone() }, "an envelope that is open before the lock"),

@@ -159,6 +159,23 @@ function disclosure(root: HTMLElement, d: { origin: string; notes: Disclosable[]
   void read();
 }
 
+function flowWait(root: HTMLElement, d: { nonPublic: number; publicMaker: number; needed: number; expired: boolean }, line: Line) {
+  const maker = d.publicMaker > 0 ? ` (plus ${d.publicMaker} public standing maker, which is not counted)` : "";
+  const countText = `${d.nonPublic} non-public ${d.nonPublic === 1 ? "order is" : "orders are"} in the window${maker}. A private batch waits for ${d.needed} non-public orders.`;
+  const lead = d.expired
+    ? "The wait ran out before enough non-public orders arrived. Your note is still unspent."
+    : "Your private order is still waiting for a fuller batch. Your note is still unspent.";
+  root.replaceChildren(
+    el("h1", "", "Private order still waiting"),
+    el("p", "", lead),
+    el("p", "", countText),
+    el("p", "quiet", "Your choice goes into the signed order, so no node can decide it for you."),
+    el("div", "row",
+      button("Wait on", "primary", () => line.decide("wait")),
+      button("Trade now though the others in the batch may work out your order", "", () => line.decide("trade_now")),
+      button("Take it back", "", () => line.decide("take_back"))));
+}
+
 export function draw(root: HTMLElement, kind: Kind, details: unknown, line: Line): void {
   switch (kind) {
     case "intent": return intent(root, details as Parameters<typeof intent>[1], line);
@@ -166,6 +183,7 @@ export function draw(root: HTMLElement, kind: Kind, details: unknown, line: Line
     case "unlock": return unlock(root, details as Parameters<typeof unlock>[1], line);
     case "network": return network(root, details as Parameters<typeof network>[1], line);
     case "disclosure": return disclosure(root, details as Parameters<typeof disclosure>[1], line);
+    case "flowWait": return flowWait(root, details as Parameters<typeof flowWait>[1], line);
   }
 }
 

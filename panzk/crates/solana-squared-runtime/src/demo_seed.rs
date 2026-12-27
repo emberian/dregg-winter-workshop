@@ -48,7 +48,7 @@ use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSi
 use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::self_upgrade::interface;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, NoteRecord, Owned};
-use panzk_zkvm::solana_squared::shielded_note::{Spending, flow_order_binding};
+use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, Spending, flow_order_binding_with};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Moves, Root, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::FloorSpec;
@@ -1206,7 +1206,7 @@ impl Seeder {
             &self.m.step_chain()?.instance(),
             &pool_env.notes,
         );
-        let binding = flow_order_binding(&scope, &venue_id, until, &ct_bytes);
+        let binding = flow_order_binding_with(&scope, &venue_id, until, &ct_bytes, FlowOrderCrowd::PublicMaker);
         let spending = Spending::new(scope, binding, &owned, leaf_idx as u32, &tree, made, 0)
             .ok_or("Spending::new failed for maker note")?;
         let proof_seed = fresh_secret()?;
@@ -1225,6 +1225,7 @@ impl Seeder {
             "payout": wallet_rec(&payout_rec),
             "change": wallet_rec(&kept_rec),
             "epochKey": epoch_key_hex,
+            "crowd": FlowOrderCrowd::PublicMaker.as_str(),
         });
 
         if pool_env.shielded.on_l1() {

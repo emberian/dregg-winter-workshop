@@ -1534,6 +1534,9 @@ pub enum MempoolAction {
         /// What a gated pool asks for ([`crate::doors`]): `credentials::Admission::to_bytes`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_hex: Option<String>,
+        /// Owner-bound privacy crowd rule (`private` default = K=3 non-public, `trade_now`, or `public_maker`).
+        #[serde(default, skip_serializing_if = "crate::inputs::is_default_crowd", with = "crate::inputs::crowd_serde")]
+        crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd,
     },
     /// Owner self-settlement of one cleared keeperless flow-curve escrow (`PanZk.Pool.FlowSelfSettle`):
     /// consumes `escrow_cm_hex` from `Pending` once and inserts the two payout notes `(money_record, goods_record)`.

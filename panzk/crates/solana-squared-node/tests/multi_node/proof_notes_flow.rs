@@ -390,8 +390,8 @@ fn venues_room_multi_producer_private_notes_unbalanced_flow_and_wallet_reader() 
     let ladder = FlowLadder { base: num(&flow["base"]), step: num(&flow["step"]), size: num(&flow["size"]) };
     let epoch_key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])).unwrap();
     let order_until = num(&s_pre["slot"]) + 1_000;
-    let (buy_body, buy_change_note, buy_cap) = wallet_swap(n.m(), &epoch_key, &ladder, &buyer.wallet, &buyer_in, &tree, FlowSide::Buy, SOL, 80, [2, 3], order_until);
-    let (sell_body, _sell_change_note, sell_cap) = wallet_swap(n.m(), &epoch_key, &ladder, &seller.wallet, &seller_in, &tree, FlowSide::Sell, 200_000_000, 50, [2, 3], order_until);
+    let (buy_body, buy_change_note, buy_cap) = wallet_swap_with_crowd(n.m(), &epoch_key, &ladder, &buyer.wallet, &buyer_in, &tree, FlowSide::Buy, SOL, 80, [2, 3], order_until, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
+    let (sell_body, _sell_change_note, sell_cap) = wallet_swap_with_crowd(n.m(), &epoch_key, &ladder, &seller.wallet, &seller_in, &tree, FlowSide::Sell, 200_000_000, 50, [2, 3], order_until, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     assert_ne!(
         buy_cap.spec.lot_qty, sell_cap.spec.lot_qty,
         "test must submit strictly unbalanced orders to force a FissionedPool residual"

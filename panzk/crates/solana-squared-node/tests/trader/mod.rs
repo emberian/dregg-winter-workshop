@@ -9,7 +9,7 @@ use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::flow_settle::{SelfTerms, prove_self_settle};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Op, Owned};
-use panzk_zkvm::solana_squared::shielded_note::{flow_ciphertext_digest, flow_self_settle_binding};
+use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, flow_order_digest, flow_self_settle_binding};
 use serde_json::Value;
 use solana_squared_node::config::{NetworkManifest, decode_hex_exact};
 use solana_squared_node::core::NodeCore;
@@ -107,13 +107,21 @@ impl Trader {
 
     /// An order of the flow curve that escrows `amount`, and what opens it. The action has that as well, as a wallet of before may send it: a node drops it unread.
     pub fn offer(&mut self, n: &NodeCore, side: FlowSide, amount: u64, limit_tick: u8) -> (MempoolAction, KeeperFillCap) {
+        self.offer_with(n, side, amount, limit_tick, FlowOrderCrowd::Private)
+    }
+
+    pub fn offer_with(&mut self, n: &NodeCore, side: FlowSide, amount: u64, limit_tick: u8, crowd: FlowOrderCrowd) -> (MempoolAction, KeeperFillCap) {
         let owned = self.largest(if side == FlowSide::Sell { usd(n) } else { NATIVE });
-        let (action, cap, _) = self.offer_of(n, side, &owned, amount, limit_tick, 15);
+        let (action, cap, _) = self.offer_of_with(n, side, &owned, amount, limit_tick, 15, crowd);
         (action, cap)
     }
 
     /// The same from the note `owned`, good for `lasts` slots, with the nullifiers that say when it is paid.
     pub fn offer_of(&mut self, n: &NodeCore, side: FlowSide, owned: &Owned, amount: u64, limit_tick: u8, lasts: u64) -> (MempoolAction, KeeperFillCap, [[u8; 32]; 2]) {
+        self.offer_of_with(n, side, owned, amount, limit_tick, lasts, FlowOrderCrowd::Private)
+    }
+
+    pub fn offer_of_with(&mut self, n: &NodeCore, side: FlowSide, owned: &Owned, amount: u64, limit_tick: u8, lasts: u64, crowd: FlowOrderCrowd) -> (MempoolAction, KeeperFillCap, [[u8; 32]; 2]) {
         let env = n.env();
         let pool = env.pool.as_ref().unwrap();
         let (usd, venue_id) = (pool.shielded.asset, amm::flow_venue(&pool.shielded));
@@ -133,7 +141,7 @@ impl Trader {
         let (ct, admission) = solana_squared_node::demo_seed::admitted_order(pool, key, &cap, env.profile()).unwrap();
         let until = slot(n) + lasts;
         let notes = n.head().unwrap().notes.as_ref().unwrap();
-        let spend = notes.escrow(owned, [escrow, change, third], until, flow_ciphertext_digest(&ct), env.profile(), [m; 32]).unwrap().spend;
+        let spend = notes.escrow(owned, [escrow, change, third], until, flow_order_digest(&ct, crowd), env.profile(), [m; 32]).unwrap().spend;
         let nullifiers = spend.nullifiers;
         let action = MempoolAction::FlowCurveOrder {
             venue_id_hex: hex::encode(venue_id),
@@ -145,6 +153,7 @@ impl Trader {
             change: Some(wired(&kept)),
             keeper_cap_hex: Some(hex::encode(cap.to_bytes())),
             admission_hex: None,
+            crowd,
         };
         (action, cap, nullifiers)
     }

@@ -52,7 +52,7 @@ async function trader() {
     assert.equal(terms.level, delegated ? "warn" : "info");
     assert.match(terms.text, delegated ? /side, size and limit/ : /wallet keeps the opening/);
     const fee = q.review.effects.find(e => e.label === "Clearing fee");
-    assert.match(fee.text, openings.length % 2 === 0 ? /^35000 lamports/ : /^0 lamports/);
+    assert.match(fee.text, q.request?.submitFlowOrder?.sell ? /^0 lamports/ : /^35000 lamports/);
     // While the buyer is still reading the approval, another tab can
     // refresh with the draft visible and no signing receipt yet.
     if (!openings.length) {
@@ -184,7 +184,7 @@ async function run() {
   assert.equal(manifest.execution?.mode, "l1-zk-proof", "owner test needs a proof localnet");
   assert.equal(initial.of?.exit?.legs, !custody, "private account and vault disagree on which legs L1 checks");
   assert.equal(custody, true, "the per-leg vault still requires keeper settlement at clearing");
-  const a = await trader(), b = await trader();
+  const a = await trader(), b = await trader(), c = await trader();
   const f = (await a.wallet.network()).flow;
   const lots = 7n, grains = lots * 256n, goods = grains * BigInt(f.size);
   const cost = tick => grains * (BigInt(f.base) + tick * BigInt(f.step));
@@ -227,12 +227,17 @@ async function run() {
   assert.equal(sale.status, "done");
   assert.equal(sale.offer.intent, lost.offer.intent);
   assert.equal(sent.length, 2);
+  // Two non-public Private orders must still wait (K = 3 non-public orders required).
+  assert.equal((await node.state()).pendingFlowSettles?.length ?? 0, 0, "two non-public private orders must not clear");
+  const third = await c.ledger.swap(true, goods, cost(46n));
+  assert.equal(third.status, "done");
+  assert.equal(sent.length, 3);
   const state = await until("clearing", async () => {
     const s = await node.state();
     return s.pendingFlowSettles?.some(c => c.escrowCm === cm) && s;
   });
-  assert.equal(openings.length, 2);
-  assert.equal(state.pendingFlowSettles.length, 2);
+  assert.equal(openings.length, 3);
+  assert.equal(state.pendingFlowSettles.length, 3);
   assert.ok(state.of.spent.includes(sent[0].spend.slice(64, 128)));
   const clear = state.pendingFlowSettles.find(c => c.escrowCm === cm);
   fields(clear, "escrowCm", "tick", "price", "size", "kBuy", "kSell");
@@ -248,11 +253,11 @@ async function run() {
   assert.ok(result, "no collection receipt");
   console.log("Collection with receipt and signed state", Math.round(performance.now() - start), "ms");
   assert.equal(result.status, "done");
-  assert.equal(sent.length, 3);
-  const packet = sent[2];
+  assert.equal(sent.length, 4);
+  const packet = sent[3];
   assert.equal(packet.escrowCm, cm);
   const after = await node.state();
-  assert.deepEqual(after.pendingFlowSettles.map(c => c.escrowCm), [sale.offer.intent]);
+  assert.deepEqual(after.pendingFlowSettles.map(c => c.escrowCm).sort(), [sale.offer.intent, third.offer.intent].sort());
   // Read the actual published records with the reopened wallet, independent of the receipt.
   const [mine] = back.wallet.core.call({ holdingsWithScope: { of: after.of, pins: await back.wallet.pins() } });
   const filled = lots * (clear.tick === 85 ? BigInt(clear.kBuy) : 256n);
@@ -267,8 +272,8 @@ async function run() {
   assert.equal(times.filter(t => t.kind === "SSQSELF1").length, 1);
   console.log("Cleared", state.cleared.seq, "collected", result.seq, "proof times", times);
 
-  // Use the other two faucet notes, this time with explicit collection by
-  // the light client. No wallet is online to prove this payout.
+  // Use the other faucet notes, this time with explicit collection by
+  // the light client for b while back and c stay owner-collected (3 non-public orders).
   delegated = true;
   const second = await b.ledger.swap(false, budget, goods, undefined, true);
   assert.equal(second.status, "done");
@@ -277,17 +282,20 @@ async function run() {
   const other = await back.ledger.swap(true, goods, cost(46n));
   assert.equal(other.status, "done");
   back.wallet.lock();
+  const companion = await c.ledger.swap(false, budget, goods);
+  assert.equal(companion.status, "done");
+  c.wallet.lock();
   const paid = await until("unattended payout", async () => {
     const s = await node.state();
     return s.of.spent.includes(second.offer.nullifier) && s.pendingFlowSettles.some(c => c.escrowCm === other.offer.intent)
       && !s.pendingFlowSettles.some(c => c.escrowCm === second.offer.intent) && s;
   });
-  assert.equal(sent.length, 5);
+  assert.equal(sent.length, 7);
   assert.equal(times.filter(t => t.kind === "SSQSELF1").length, 1);
   privateBytes(JSON.stringify(paid));
   const reopened = await b.reopen();
   const [holdings] = reopened.wallet.core.call({ holdingsWithScope: { of: paid.of, pins: await reopened.wallet.pins() } });
-  const pair = paid.of.records.filter(r => r.ciphertext === sent[3].payout.ciphertext && r.sealed);
+  const pair = paid.of.records.filter(r => r.ciphertext === sent[4].payout.ciphertext && r.sealed);
   assert.equal(pair.length, 2);
   const latter = paid.pendingFlowSettles.find(c => c.escrowCm === other.offer.intent);
   const bought = lots * (latter.tick === 85 ? BigInt(latter.kBuy) : 256n);

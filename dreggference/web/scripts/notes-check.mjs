@@ -81,10 +81,24 @@ try {
   });
   await ana.go("notes");
   const collect = ana.page.getByRole("button", { name: "Collect payout", exact: true });
-  await until("the payout or an offer ready to collect", async () => {
+  const tradeNow = ana.page.getByRole("button", { name: "Trade now (others may work out your order)", exact: true });
+  const ready = await until("the payout, a ready collection, or wait-expired owner choice", async () => {
     await ana.well();
-    return sum(await ana.notes(), "tUSD") > 0 || await collect.isVisible();
+    if (sum(await ana.notes(), "tUSD") > 0) return "paid";
+    if (await collect.isVisible()) return "collect";
+    if (await tradeNow.isVisible()) return "tradeNow";
+    return undefined;
   });
+  if (ready === "tradeNow") {
+    await tradeNow.click();
+    await until("the wallet to show the smaller-batch order warning", async () => { await ana.well(); return dialog.isVisible(); });
+    assert.match(await dialog.innerText(), /others in the batch may work out your order/i);
+    await ana.press("Approve");
+    await until("the payout or an offer ready to collect", async () => {
+      await ana.well();
+      return sum(await ana.notes(), "tUSD") > 0 || await collect.isVisible();
+    });
+  }
   if (await collect.isVisible()) await collect.click();
   await ana.has("the quoted minimum and SOL change", all => sum(all, "tUSD") >= minimum && sum(all, "SOL") >= 10_000_000n && sum(all, "SOL") < 15_000_000n);
   await ana.shot("2-swapped"); step(`ana swapped up to ${DEMO_BUY_SOL} SOL in private for ${(await ana.notes()).find(t => t.endsWith("tUSD"))}`);

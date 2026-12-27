@@ -220,6 +220,7 @@ fn leased_payment_funds_a_dark_flow_crossing() {
         spend_wire_hex: String::new(), flow_ciphertext_wire_hex: String::new(), flow_admit_hex: None,
         payout: wire(&rec),
         change: None, keeper_cap_hex: None, admission_hex: None,
+        crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
     };
     let envelope = next.seal(None, &serde_json::to_vec(&nested).unwrap(), &[66; 32], |word| other.sign(word).to_bytes()).unwrap();
     let why = n.post("/submit", &json!({"kind":"sealed_gg_envelope","envelope_wire_hex":hex::encode(envelope.to_bytes())})).unwrap_err();
@@ -235,8 +236,8 @@ fn leased_payment_funds_a_dark_flow_crossing() {
     let cash_before = n.shown(&env.notes);
     let (mine, tree) = buyer.find(&state);
     let sells = seller.find(&state).0.into_iter().find(|(_, o)| o.note.asset_id == amm::note_asset(env.amm.asset)).unwrap();
-    let (buy, left, bought) = order(&n, &network, &buyer, &state, &mine[0], &tree, FlowSide::Buy, give, 63, [2,3]);
-    let (sell, rest, sold) = order(&n, &network, &seller, &state, &sells, &tree, FlowSide::Sell, goods, 63, [4,5]);
+    let (buy, left, bought) = order_with_crowd(&n, &network, &buyer, &state, &mine[0], &tree, FlowSide::Buy, give, 63, [2,3], panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
+    let (sell, rest, sold) = order_with_crowd(&n, &network, &seller, &state, &sells, &tree, FlowSide::Sell, goods, 63, [4,5], panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let mut wrong = buy.clone();
     wrong["until"] = json!((num(&buy["until"]) + 1).to_string());
     let why = n.post("/swap", &wrong).unwrap_err();

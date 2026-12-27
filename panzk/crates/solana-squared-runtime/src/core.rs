@@ -2004,6 +2004,9 @@ impl Common {
         });
         let window: Vec<Value> = s.window.iter().map(|r| {
             let mut w = json!({ "intent": hex::encode(r.intent), "until": dec(r.until) });
+            if !r.crowd.is_default() {
+                w["crowd"] = r.crowd.as_str().into();
+            }
             if self.shut.contains(&r.intent) {
                 w["shut"] = "the members sealed a sum with this order, and too few of them opened it in time. No order is in two sums, so no batch pays this one, and its note is not spent. No note is in two either: take it back (POST /renew) and offer the note that comes of it".into();
             }

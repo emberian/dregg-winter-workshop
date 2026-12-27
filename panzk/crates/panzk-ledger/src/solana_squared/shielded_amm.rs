@@ -875,7 +875,7 @@ impl Swap {
 pub struct FlowSpend {
     pub spend: Spend,
     pub until: u64,
-    /// [`super::shielded_note::flow_ciphertext_digest`] of the order's ciphertext.
+    /// [`super::shielded_note::flow_order_digest`] of the order's ciphertext and crowd rule.
     pub ciphertext: Hash,
 }
 
@@ -1325,13 +1325,14 @@ impl<'a> AdmittedFlow<'a> {
     }
 
     pub fn push(&mut self, cm: Hash, ct: &super::flow_curve::FlowOrderCiphertext,
+        crowd: super::shielded_note::FlowOrderCrowd,
         proof: &super::flow_admit::FlowAdmissionProof, profile: BinZkProfile) -> Result<(), String> {
         if self.orders.contains_key(&cm) {
             return Err("a sum with one order twice".into());
         }
         super::flow_admit::verify_flow_admission(&self.terms, &cm, self.epoch, ct, proof, profile)?;
         self.sum.push(ct).map_err(|e| format!("the orders' sum: {e:?}"))?;
-        self.orders.insert(cm, (super::shielded_note::flow_ciphertext_digest(&ct.to_bytes()), proof.fee_cm));
+        self.orders.insert(cm, (super::shielded_note::flow_order_digest(&ct.to_bytes(), crowd), proof.fee_cm));
         self.notes.push(cm);
         Ok(())
     }

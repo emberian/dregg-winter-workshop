@@ -1007,6 +1007,9 @@ struct FlowSwapRequest {
     #[allow(dead_code)]
     #[serde(default, alias = "epoch_key")]
     epoch_key: Option<String>,
+    /// Owner-bound privacy crowd rule (`private` default, `trade_now`, or `public_maker`).
+    #[serde(default, with = "crate::inputs::crowd_serde")]
+    crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd,
 }
 
 #[derive(Deserialize)]
@@ -1111,6 +1114,7 @@ fn swap_action(r: FlowSwapRequest) -> MempoolAction {
         change: r.change.map(Into::into),
         keeper_cap_hex: r.keeper_cap,
         admission_hex: None,
+        crowd: r.crowd,
     }
 }
 

@@ -1251,6 +1251,8 @@ fee-market	solana-squared-node	lib	-	till::tests::a_settlement_cannot_silently_c
 fee-market	solana-squared-runtime	lib	-	l1::tests::four_way_settlement_and_void_reserves_pay_every_lamport_once	light	-	--exact
 fee-market	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	capped_approval_binds_the_budget_and_last_slot	light	-	--exact
 fee-market	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	node::vault_v3_spl_and_token2022_auto_reserve_and_fee_on_transfer_tooth	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact
+flow-crowd	solana-squared-runtime	lib	-	inputs::flow_crowd_enforces_three_non_public_and_excludes_public_maker	light	-	--exact
+flow-crowd	solana-squared-runtime	lib	-	book::tests::private_flow_waits_for_three_non_public_and_owner_signed_trade_now_replaces_it	light	-	--exact
 keyless-bounties	solana-squared-runtime	lib	-	bounty_hunter_service::tests sealed_kernel_bounty_upgrades_circuit_and_credits_finder_in_node_batch	light	-	--nocapture
 studio	solana-squared-runtime	lib	-	studio_desk::tests	light	-	--nocapture
 agile-packed	panzk-ledger	lib	-	solana_squared::agile::tests::certified_packed_escrow_upgrade	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1

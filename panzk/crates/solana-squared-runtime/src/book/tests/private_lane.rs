@@ -59,7 +59,7 @@ fn what_solana_cannot_be_shown_waits_and_exits_go_on() {
     let ((none, _), (_, then)) = (sizes(&t), later(&t));
     allow(&mut t, KEPT_FOR_EXITS + SPARE_CLAIMS + none + 4 * then);
     let until = t.state.tip.slot + 3;
-    let mut acts: Vec<_> = [(false, buys, 75), (true, sells, 50)].into_iter().zip(&mut who[8..]).map(|((sell, n, tick), w)| w.offer(&t, sell, n, tick, until).0).collect();
+    let mut acts: Vec<_> = [(false, buys, 75), (true, sells, 50)].into_iter().zip(&mut who[8..]).map(|((sell, n, tick), w)| w.offer_with(&t, sell, n, tick, until, FlowOrderCrowd::TradeNow).0).collect();
     let note = who[6].notes(&t, NATIVE)[0];
     acts.push(who[6].renew(&t, &note));
     let a = t.batch(&[], acts, &[]);
@@ -112,7 +112,7 @@ fn quiet_weeks_end_no_epoch_of_the_notes() {
     t.state.tip.slot += quiet;
     let until = t.state.ledger.slot + 3;
     let worth = |side, tick| pool.ladder.collateral(side, tick).unwrap();
-    let orders = vec![who[0].offer(&t, false, worth(FlowSide::Buy, 75), 75, until).0, who[1].offer(&t, true, worth(FlowSide::Sell, 50), 50, until).0];
+    let orders = vec![who[0].offer_with(&t, false, worth(FlowSide::Buy, 75), 75, until, FlowOrderCrowd::TradeNow).0, who[1].offer_with(&t, true, worth(FlowSide::Sell, 50), 50, until, FlowOrderCrowd::TradeNow).0];
     let a = t.batch(&[], orders, &[]);
     assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["money"].is_string())), "{:?}", a.results);
     assert!(a.after.tip.slot > quiet && (a.after.ledger.slot, a.after.notes.as_ref().unwrap().nullifiers().epoch()) == (3, 0));

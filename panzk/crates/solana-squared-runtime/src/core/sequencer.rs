@@ -97,7 +97,7 @@ impl FlowLimit {
 
     fn missed(&mut self, n: usize) {
         if n >= crate::inputs::LEAST_ORDERS {
-            self.0 = self.0.min((n / 2).max(crate::inputs::LEAST_ORDERS));
+            self.0 = self.0.min((n / 2).max(crate::inputs::LEAST_PRIVATE_ORDERS));
         }
     }
 
@@ -114,7 +114,7 @@ impl FlowLimit {
         }
         let Some(next) = bulk(action) else { return true };
         let (n, bytes) = draft.items().iter().filter_map(|i| bulk(&i.action)).fold((0, next), |(n, sum), size| (n + 1, sum + size));
-        n < crate::inputs::LEAST_ORDERS || n < self.0 && bytes <= Self::BYTES
+        n < crate::inputs::LEAST_PRIVATE_ORDERS || n < self.0 && bytes <= Self::BYTES
     }
 }
 
@@ -1685,6 +1685,8 @@ impl Sequencer {
                 // The ones after it are asked all the same: their proofs are checked together.
                 Err(_) if checked::pending() => continue,
                 Err(e) if e.starts_with(NO_ROOM) && !draft.is_empty() => break,
+                // A newer replacement order for the same note (e.g. owner-signed `trade_now`) is already in the draft.
+                Err(e) if e.contains("one that replaces it is good for longer") => continue,
                 r => r?,
             }
             seen.insert(of);
@@ -3990,8 +3992,12 @@ impl Sequencer {
             std::mem::take(&mut self.window).into_iter().chain(public.items.into_iter().map(|i| i.action)),
             a.after.window.iter().map(|r| r.intent), &self.taken, &self.summed,
         );
-        // Two that wait make a sum, so this batch had them and nobody sealed it: the next offers them again, whatever the price is.
-        if self.window.len() >= crate::inputs::LEAST_ORDERS {
+        // An openable crowd that waits offers itself again in the next batch, whatever the price is.
+        let window_crowds: Vec<_> = self.window.iter().filter_map(|a| match a {
+            MempoolAction::FlowCurveOrder { crowd, .. } => Some(*crowd),
+            _ => None,
+        }).collect();
+        if crate::inputs::flow_crowd_allows_any(&window_crowds) {
             self.tried = None;
         }
         // Those of the batches that are made again are not in the window yet.
@@ -5282,7 +5288,7 @@ mod apart {
             venue_id_hex: String::new(), until, spend_wire_hex: "00".repeat(96) + &hex::encode(cm(i)),
             flow_ciphertext_wire_hex: String::new(), flow_admit_hex: None,
             payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
-            change: None, keeper_cap_hex: None, admission_hex: None,
+            change: None, keeper_cap_hex: None, admission_hex: None, crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
         };
         let pending: Vec<_> = (0..100).map(|i| order(i, 1)).chain((0..1000).map(|i| order(i, 2))).collect();
         let taken = BTreeMap::from([(cm(75), order(75, 3))]);

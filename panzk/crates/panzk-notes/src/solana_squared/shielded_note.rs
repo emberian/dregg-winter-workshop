@@ -256,15 +256,80 @@ pub fn pay_binding(scope: &Hash, tx: &Root, out: u64) -> Hash {
     hash32(b"solana-squared.shielded-pay/v1", &[scope, &bytes(tx), &out.to_le_bytes()])
 }
 
+/// Owner-bound privacy crowd rule for a confidential flow-curve order.
+/// Bound cryptographically into `Pool5Spend.binding` via [`flow_order_digest`],
+/// so no sequencer, producer, or relay can alter or spoof it.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlowOrderCrowd {
+    /// Default non-public order: counts toward `K = 3` non-public orders and requires
+    /// at least 3 non-public orders in the sum. Uses legacy `flow-ciphertext/v1` digest.
+    #[default]
+    Private = 0,
+    /// Owner explicitly consented to trade now even with fewer than 3 non-public orders
+    /// ("trade now though the others in the batch may work out your order"). Still counts
+    /// as a non-public order and requires at least 2 total orders; opens in a `< 3` non-public
+    /// sum only when every other non-public order in the sum also chose `TradeNow`.
+    TradeNow = 1,
+    /// Standing maker whose terms are public (e.g. `seed-demo --keep`): does not count
+    /// toward the non-public order threshold `K = 3`.
+    PublicMaker = 2,
+}
+
+impl FlowOrderCrowd {
+    pub const fn is_default(self) -> bool {
+        matches!(self, Self::Private)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::TradeNow => "trade_now",
+            Self::PublicMaker => "public_maker",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "private" => Some(Self::Private),
+            "trade_now" => Some(Self::TradeNow),
+            "public_maker" => Some(Self::PublicMaker),
+            _ => None,
+        }
+    }
+}
+
 /// What the spend that makes a flow curve's escrow is bound to: the account, the venue, the last slot the order is good in, and its ciphertext (`FlowOrderCiphertext::to_bytes`).
 /// So the spend is good for nothing but this order: not for a renewal, which would leave the escrow in the account's tree where nothing spends it.
 pub fn flow_order_binding(scope: &Hash, venue_id: &Hash, until: u64, ciphertext_bytes: &[u8]) -> Hash {
-    flow_order_binding_of(scope, venue_id, until, &flow_ciphertext_digest(ciphertext_bytes))
+    flow_order_binding_with(scope, venue_id, until, ciphertext_bytes, FlowOrderCrowd::Private)
+}
+
+/// The same, binding the owner's explicit [`FlowOrderCrowd`] rule into the ciphertext commitment.
+pub fn flow_order_binding_with(scope: &Hash, venue_id: &Hash, until: u64, ciphertext_bytes: &[u8], crowd: FlowOrderCrowd) -> Hash {
+    flow_order_binding_of(scope, venue_id, until, &flow_order_digest(ciphertext_bytes, crowd))
+}
+
+/// Recover the [`FlowOrderCrowd`] bound by `binding` for `(scope, venue_id, until, ciphertext_bytes)`, if valid.
+pub fn flow_order_crowd_from_binding(scope: &Hash, venue_id: &Hash, until: u64, ciphertext_bytes: &[u8], binding: &Hash) -> Option<FlowOrderCrowd> {
+    [FlowOrderCrowd::Private, FlowOrderCrowd::TradeNow, FlowOrderCrowd::PublicMaker]
+        .into_iter()
+        .find(|&crowd| flow_order_binding_with(scope, venue_id, until, ciphertext_bytes, crowd) == *binding)
 }
 
 /// The same, by the ciphertext's digest: a leg that pays the order names no more of it.
 pub fn flow_order_binding_of(scope: &Hash, venue_id: &Hash, until: u64, ciphertext: &Hash) -> Hash {
     hash32(b"solana-squared.flow-order/v2", &[scope, venue_id, &until.to_le_bytes(), ciphertext])
+}
+
+/// Domain-separated ciphertext digest binding `crowd` into `solana-squared.flow-order/v2`
+/// without altering the L1 `Body::Flow` binding check.
+pub fn flow_order_digest(wire: &[u8], crowd: FlowOrderCrowd) -> Hash {
+    match crowd {
+        FlowOrderCrowd::Private => flow_ciphertext_digest(wire),
+        FlowOrderCrowd::TradeNow => hash32(b"solana-squared.flow-ciphertext/v1/trade-now", &[wire]),
+        FlowOrderCrowd::PublicMaker => hash32(b"solana-squared.flow-ciphertext/v1/public-maker", &[wire]),
+    }
 }
 
 pub fn flow_ciphertext_digest(wire: &[u8]) -> Hash {

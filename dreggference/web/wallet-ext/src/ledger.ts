@@ -37,6 +37,10 @@ const AGAIN = 6;
 const changed = (change: Change | null, action: Record<string, unknown>) => change === null ? action : { kind: "change_key", account: words(change.account), next: words(change.next), auth_hex: change.auth, then: action };
 /** Slots a private offer waits for its price. */
 const WAITS = 1_500n;
+/** Default minimum non-public orders in a private flow batch (standing maker not counted). */
+export const LEAST_PRIVATE_ORDERS = 3;
+/** Milliseconds before a waiting private order prompts its owner to wait on, trade now, or take it back. */
+export const FLOW_WAIT_ASK_MS = 15_000;
 /** The state an account is made with that a key alone signs for. It says nothing. */
 const PLAIN = "01" + "00".repeat(31), PLAIN_STATE = PLAIN + "00".repeat(18);
 
@@ -61,9 +65,9 @@ export type Entry = {
   /** Lamports in an account that this seed opens, for whoever has it. */
   link?: { seed: string; lamports: string; taken: boolean };
   /** Saved before the signing wallet can send the order. Match its local receipt after an interruption. */
-  draft?: { sell: boolean; amount: string; least: string; to?: string; delegated?: boolean } | undefined;
+  draft?: { sell: boolean; amount: string; least: string; to?: string; delegated?: boolean; useKeeper?: boolean; tradeNow?: boolean } | undefined;
   /** An offer of a shielded note, by the intent's commitment and the note's nullifier. `gone`: its note is spent, or no batch fills it any more. */
-  offer?: { intent: string; nullifier: string; secondNullifier?: string; to?: string; sell: boolean; amount: string; least: string; until: string; delegated?: boolean; gone?: boolean };
+  offer?: { intent: string; nullifier: string; secondNullifier?: string; to?: string; sell: boolean; amount: string; least: string; until: string; delegated?: boolean; useKeeper?: boolean; tradeNow?: boolean; waitUntilMs?: number; gone?: boolean };
   /** The name that was paid or taken, and of one that was paid the key that it went by. */
   name?: string; owner?: string;
   /** Deposits in the hall of baskets that this wallet has not taken out. */
@@ -87,7 +91,7 @@ export type Unpaid = { header: string; account: readonly string[]; storage: read
  *  its account tells the node whose it is. */
 export type Letter = { number: string; seed: string };
 /** An offer that no batch has filled yet. Its note is not spent. `over`: no batch fills it any more. */
-export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean; cleared?: boolean; unknown?: boolean; /** Its sum was opened and paid nobody: the note is in no other, and has to be taken back before it is offered again. */ opened?: boolean };
+export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean; cleared?: boolean; unknown?: boolean; /** Its sum was opened and paid nobody: the note is in no other, and has to be taken back before it is offered again. */ opened?: boolean; /** Owner's wait ran out without clearing; ask wait on / trade now / take back (never fall back silently). */ waited?: boolean; waitUntilMs?: number; tradeNow?: boolean; windowTotal?: number; windowNonPublic?: number; windowPublicMaker?: number };
 /** `untold`: it is paid to a name, and whoever has the name was not told, so that they cannot take it. */
 export type Payment = { id: string; seed: string; lamports: string; taken: boolean; name?: string; untold?: boolean };
 /** `ofNote`: a note paid it. Whoever then asks Solana for the payment signs for it there, beside the address that is paid. */
@@ -259,6 +263,8 @@ export interface Party {
   pins(): Promise<Record<string, unknown>>;
   /** Have the user approve a request, and get what it was signed or proved to. */
   approve(request: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** Ask the owner what to do when a private flow order's wait has run out (wait on, trade now, or take it back). */
+  askFlowWait?(details: { nonPublic: number; publicMaker: number; needed: number; expired: boolean }): Promise<"wait" | "trade_now" | "take_back" | null>;
   directoryQuote?(): Promise<import("./name-registration.ts").DirectoryQuote>;
   approveEvaluatedName?(request: Record<string, unknown>, exchange: BlindEvaluation): Promise<Record<string, unknown>>;
   holdings(of: ShieldedAccount): Promise<Holding[]>;
@@ -491,11 +497,16 @@ export class Ledger {
 
   /** Include cleared escrows even after their inputs are spent or their order has expired. */
   #waiting(s: NodeState, activity: Entry[]): Waiting[] {
-    const spent = new Set(s.of?.spent ?? []), there = new Map((s.of ? s.window : []).map(w => [w.intent, w]));
+    const spent = new Set(s.of?.spent ?? []), liveWindow = s.of ? s.window : [];
+    const there = new Map(liveWindow.map(w => [w.intent, w]));
+    const active = liveWindow.filter(w => !w.shut && BigInt(w.until) >= BigInt(s.slot));
+    const windowTotal = active.length;
+    const windowPublicMaker = active.filter(w => w.crowd === "public_maker").length;
+    const windowNonPublic = windowTotal - windowPublicMaker;
     const pending = new Set(s.pendingFlowSettles?.map(c => c.escrowCm)), inSum = new Set(s.openedNotes ?? []);
-    const seen = new Set<string>();
-    return activity.flatMap(({ id, offer: o, status }) => {
-      if (!o || seen.has(o.intent)) return [];
+    const seen = new Set<string>(), nowMs = Date.now();
+    return activity.flatMap(({ id, at, offer: o, status }) => {
+      if (!o || o.gone || seen.has(o.intent)) return [];
       const cleared = pending.has(o.intent), live = there.get(o.intent);
       const opened = !cleared && (inSum.has(o.nullifier) || (!!o.secondNullifier && inSum.has(o.secondNullifier)));
       const over = !cleared && (opened || !!live?.shut || BigInt(live?.until ?? o.until) < BigInt(s.slot));
@@ -503,7 +514,10 @@ export class Ledger {
       if (!cleared && ((status !== "done" && !(status === "unconfirmed" && live)) || spent.has(o.nullifier) || (o.secondNullifier && spent.has(o.secondNullifier)) ||
         (over && !opened && BigInt(o.until) + WAITS <= BigInt(s.slot)))) return [];
       seen.add(o.intent);
-      return [{ id, sell: o.sell, amount: o.amount, least: o.least, until: o.until, over, ...(unknown ? { unknown } : {}), ...(cleared ? { cleared } : {}), ...(opened ? { opened } : {}) }];
+      const tradeNow = o.tradeNow === true || live?.crowd === "trade_now";
+      const waitUntilMs = !cleared && !opened && !unknown && !tradeNow ? (o.waitUntilMs ?? (at + FLOW_WAIT_ASK_MS)) : undefined;
+      const waited = waitUntilMs !== undefined && (over || nowMs >= waitUntilMs);
+      return [{ id, sell: o.sell, amount: o.amount, least: o.least, until: o.until, over, ...(unknown ? { unknown } : {}), ...(cleared ? { cleared } : {}), ...(opened ? { opened } : {}), ...(waited ? { waited } : {}), ...(waitUntilMs !== undefined && !waited ? { waitUntilMs } : {}), ...(tradeNow ? { tradeNow } : {}), windowTotal, windowNonPublic, windowPublicMaker }];
     });
   }
 
@@ -658,27 +672,38 @@ export class Ledger {
   }
 
   /** `to` is a payment address of somebody else, who is paid instead of this wallet. */
-  swap(sell: boolean, amount: bigint, least: bigint, to?: string, useKeeper = false): Promise<Entry> {
-    return this.#do("Private swap", async id => {
-      const { node, n } = await this.#pinned(), s0 = await this.#shielded(node, n), { of } = s0, until = BigInt(s0.slot) + WAITS;
+  swap(sell: boolean, amount: bigint, least: bigint, to?: string, useKeeper = false, opts?: { tradeNow?: boolean; replaceId?: string }): Promise<Entry> {
+    const tradeNow = opts?.tradeNow === true, replaceId = opts?.replaceId;
+    return this.#do(tradeNow ? "Private swap (trade now)" : "Private swap", async id => {
+      const { node, n } = await this.#pinned(), s0 = await this.#shielded(node, n), { of } = s0;
       this.#requireProofVenue(n, "flowCurve", venueMode(of.proofMode, s0.venueProofs, of.account, "flowCurve"));
-      const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []).concat(s0.openedNotes ?? []);
+      const entries = await this.activity();
+      const replaced = replaceId ? entries.find(a => a.id === replaceId)?.offer : undefined;
+      const baseUntil = BigInt(s0.slot) + WAITS;
+      const until = replaced && BigInt(replaced.until) >= baseUntil ? BigInt(replaced.until) + 1n : baseUntil;
+      const avoid = entries.flatMap(a => a.offer && !a.offer.gone && a.id !== replaceId ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []).concat(s0.openedNotes ?? []);
       if (!n.flow) throw new Error("This network has no pinned flow epoch key and settlement keeper.");
       const needsKeeper = (of.exit as { legs?: boolean } | null | undefined)?.legs === true;
       if (needsKeeper && !useKeeper) throw new Error("This vault requires a keeper. Choose keeper collection to share your order terms.");
       const delegated = useKeeper && !needsKeeper;
-      const draft = { ...(delegated ? { delegated } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
+      const draft = { ...(delegated ? { delegated } : {}), ...(useKeeper ? { useKeeper } : {}), ...(tradeNow ? { tradeNow } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
       if (!needsKeeper) await this.#note(id, { draft });
       const p = await this.wallet.approve({ submitFlowOrder: { ...(!needsKeeper ? { receiptId: id } : {}), of, sell, amount, least, until, to, avoid, useKeeper: useKeeper && needsKeeper,
-        ...(delegated ? { collectForMe: true } : {}), gate: await this.#gate(node) } });
+        ...(delegated ? { collectForMe: true } : {}), ...(tradeNow ? { tradeNow: true } : {}), gate: await this.#gate(node) } });
       const offer = { ...draft, intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
-        ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), until: String(p.until) };
+        ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), until: String(p.until),
+        ...(!tradeNow ? { waitUntilMs: Date.now() + FLOW_WAIT_ASK_MS } : {}) };
       const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; shut?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
+      if (replaceId && replaced && !result.unanswered && String(p.nullifier) === replaced.nullifier) {
+        await this.#note(replaceId, { offer: { ...replaced, gone: true } });
+      }
+      const unmet = result.waits === false && !result.pendingSelfSettle && !result.money;
+      const live = result.unanswered || result.shut || result.waits || result.pendingSelfSettle || unmet;
       if (!needsKeeper) {
-        const unmet = result.waits === false && !result.pendingSelfSettle && !result.money;
-        const live = result.unanswered || result.shut || result.waits || result.pendingSelfSettle || unmet;
         await this.#note(id, { draft: undefined, ...(live ? { offer } : {}) });
         await this.#recorded(id);
+      } else if (result.waits || result.shut || unmet) {
+        await this.#note(id, { offer });
       }
       if (result.unanswered) return { status: "unconfirmed", offer, detail: "The node did not acknowledge the order. Private swaps cannot enter the L1 inbox. Submit the same terms to check the original order and retry it if needed." };
       if (result.shut) return { offer, detail: "Window closed without a trade. Check the note in your wallet." };
@@ -719,6 +744,47 @@ export class Ledger {
     return done;
   }
   #collecting = false;
+
+  /** Keep waiting for 3 non-public orders. If the order's window already expired, submit a fresh `Private` order (with wallet approval). */
+  async waitOnFlow(id: string): Promise<Entry> {
+    const { node, n } = await this.#pinned(), s = await this.#shielded(node, n), entries = await this.#orders();
+    const a = entries.find(e => e.id === id), o = a?.offer;
+    if (!a || !o) throw new Error("That waiting offer is no longer recorded.");
+    const w = this.#waiting(s, entries).find(x => x.id === id);
+    if (!w || w.cleared) return a;
+    if (!w.over) {
+      const next = { ...o, waitUntilMs: Date.now() + FLOW_WAIT_ASK_MS };
+      await this.#note(id, { offer: next });
+      return { ...a, offer: next, detail: "Still waiting for 3 non-public orders." };
+    }
+    return this.swap(o.sell, BigInt(o.amount), BigInt(o.least), o.to, o.useKeeper === true || o.delegated === true, { tradeNow: false, replaceId: id });
+  }
+
+  /** Owner explicitly chose to trade now even with fewer than 3 non-public orders ("trade now though the others in the batch may work out your order"). */
+  async tradeNowFlow(id: string): Promise<Entry> {
+    const entries = await this.#orders();
+    const o = entries.find(e => e.id === id)?.offer;
+    if (!o) throw new Error("That waiting offer is no longer recorded.");
+    return this.swap(o.sell, BigInt(o.amount), BigInt(o.least), o.to, o.useKeeper === true || o.delegated === true, { tradeNow: true, replaceId: id });
+  }
+
+  /** Ask the owner in the wallet's own window what to do when a private order's wait runs out: wait on, trade now, or take it back. Never falls back silently. */
+  async decideWaitingFlow(id: string): Promise<Entry | undefined> {
+    const { node, n } = await this.#pinned(), s = await this.#shielded(node, n), entries = await this.#orders();
+    const w = this.#waiting(s, entries).find(x => x.id === id);
+    if (!w || w.cleared || w.opened) return undefined;
+    if (!this.wallet.askFlowWait) throw new Error("This wallet does not support interactive wait prompts; choose waitOnFlow, tradeNowFlow, or renew directly.");
+    const choice = await this.wallet.askFlowWait({
+      nonPublic: w.windowNonPublic ?? 0,
+      publicMaker: w.windowPublicMaker ?? 0,
+      needed: LEAST_PRIVATE_ORDERS,
+      expired: w.over,
+    });
+    if (choice === "wait") return this.waitOnFlow(id);
+    if (choice === "trade_now") return this.tradeNowFlow(id);
+    if (choice === "take_back") return this.renew(id);
+    return undefined;
+  }
 
   /** Recreate an order from the sealed activity log and the current public clearing. */
   settleFlow(id: string): Promise<Entry> {

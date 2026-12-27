@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The seeded maker, kept standing (`seed-demo --keep`): a private order rests in the window, and when it was filled or ran out the next one takes its place.
 //!
-//! * **One order at a time.** The committee sums whatever waits as soon as there are two orders. Two of the maker's own, one of each side, would be each other's: summed in the next batch, with no
-//!   visitor there.
+//! * **One order at a time, marked public.** The committee requires at least three non-public orders (`LEAST_PRIVATE_ORDERS = 3`) before opening a sum, and the standing maker's order is bound as `public_maker` so it is never counted toward that threshold unless every non-public order in the batch explicitly signed `trade_now`. Two of the maker's own, one of each side, would still match each other with no visitor there, so it keeps one resting at a time.
 //! * **Both sides, one after the other.** A sum of buyers alone or of sellers alone gives nobody anything, and no order is in two sums: the visitor's is gone from the window with the maker's, and each has
 //!   all of its own back. So an order that got nothing says on which side the visitor was, and the maker's next is on the other. The visitor offers again and is met. After an order that was filled it sells,
 //!   for most who come buy.

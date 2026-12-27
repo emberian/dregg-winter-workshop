@@ -22,7 +22,7 @@ use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillC
 use panzk_zkvm::solana_squared::operator::{Step, certified, follow};
 use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Owned, Spending};
-use panzk_zkvm::solana_squared::shielded_note::flow_order_binding;
+use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, flow_order_binding_with};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening, light_verify};
 use panzk_zkvm::solana_squared::step::{Moves, Root, narrow, tx_of, wide};
@@ -680,7 +680,7 @@ impl Journey {
             .map_err(|e| format!("flow change note: {e:?}"))?;
         let (ct, flow_admit_hex) = crate::demo_seed::admitted_order(pool_env, flow_key, &cap, self.m.bin_profile())?;
         let until = slot + 40;
-        let spend = Spending::new(scope, flow_order_binding(&scope, &venue, until, &ct), owned, *at, tree, [escrow, left, third], 0)
+        let spend = Spending::new(scope, flow_order_binding_with(&scope, &venue, until, &ct, FlowOrderCrowd::TradeNow), owned, *at, tree, [escrow, left, third], 0)
             .ok_or("flow spend: note not in tree")?
             .prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1())
             .map_err(|e| format!("flow spend proof: {e:?}"))?;
@@ -693,6 +693,7 @@ impl Journey {
             "flowAdmit": flow_admit_hex,
             "payout": wallet_record_json(&payout),
             "change": wallet_record_json(&change),
+            "crowd": FlowOrderCrowd::TradeNow.as_str(),
         });
         if pool_env.shielded.on_l1() {
             body["keeperCap"] = json!(hex::encode(cap.to_bytes()));

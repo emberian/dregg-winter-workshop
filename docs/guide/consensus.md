@@ -137,7 +137,7 @@ A block with something to open is locked as fast as any other, and opened one an
 
 A sum that is opened is public, and it is not one number: it shows how many lots are asked for and offered **at each of the 128 prices**. Which orders are in it is public too, by the notes that they spend. So everybody sees what the orders of a batch were together, and often each of them by itself, for few ask at the same price. What nobody is told is whose is which.
 
-* **There are two orders in a sum, or more**, for one alone would be read.
+* **There are at least three non-public orders in a sum (`K = 3`)**, not counting any standing maker whose terms are public (`public_maker`, cryptographically bound in its spend proof so no node can strip it), unless every non-public order in the sum explicitly signed `trade_now` (and never a one-order sum). Every member checks this exact rule and every spend's crowd binding before giving a share of a sum. No node decides when to fall back: when the wait runs out, the wallet shows how many orders are in the window and asks its owner whether to wait on, trade now though the others in the batch may work out their order, or take it back.
 * **No note is in two opened sums.** Where the pool does not pay for what is left over, the sum is open and the orders stay unspent. If the same people offered the same notes again and one more came, the second sum less the first would be the newcomer's order. That the second sum has two new orders is not enough: where one order of the first sum is in the second, what both show is that order. So the state keeps the notes of opened sums until they are spent (`openedNotes` in `GET /state`), no order of one is taken, and no member votes for a batch that has one, also by its own log if it lacks the state.
 * **With that, any two orders of a sum could have been each other's** and everything that was ever opened would be the same. That is proved (Lean `LockOpens.exchanged_orders_open_alike`), for any number of sums and whatever is computed from them.
 
@@ -145,8 +145,8 @@ To offer such a note again its owner first makes a new one of it, with `POST /re
 
 What stays, and no rule on sums can end:
 
-* **Whoever has an order in a sum knows that one.** With two orders in it, each of the two people reads the other's. Somebody who puts in all the orders but one reads that one.
-* **Somebody whose terms are known hides nobody.** A market maker that always offers the same leaves a single visitor's order readable by everybody.
+* **Whoever has orders in a sum knows those.** `K = 3` hides an individual order **against the other traders in a batch**, not **against everybody**: somebody who puts in two orders of their own learns the third, for the price of two fees, until covers come from the committee's own shared noise, which hides from the operator too. Somebody who puts in all the orders but one always reads that one.
+* **Somebody whose terms are known hides nobody.** A standing maker whose terms are public is bound as `public_maker` and is not counted toward `K = 3`; a lone visitor only clears against it if the visitor explicitly chooses and signs `trade_now`, leaving their order readable by everybody.
 * **The same terms again, under a new note, look the same.** The sums do not say that it is the same person, but the price and the number of lots may, and so may the moment: a note that is taken back and offered at once is guessed to be one person's. Change the size, or wait.
 
 ## Keys that forget

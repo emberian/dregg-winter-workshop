@@ -134,7 +134,7 @@ fn a_job_that_does_not_add_up_is_not_proved() {
 fn flow_job_binds_the_escrow_and_expiry() {
     use solana2_prover::flow_curve::{FlowKeyDeal, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
     use solana2_prover::flow_keeper::{FlowPayee, KeeperFillCap};
-    use solana2_prover::shielded_note::flow_order_binding;
+    use solana2_prover::shielded_note::{FlowOrderCrowd, flow_order_binding, flow_order_binding_with};
 
     let mut j = job(BinZkProfile::Everyday80);
     let cap = KeeperFillCap {
@@ -158,6 +158,12 @@ fn flow_job_binds_the_escrow_and_expiry() {
     let unpaid = cap.admit_spend_job(note_asset(0), note_asset(ASSET), ladder,
         solana2_prover::flow_admit::FLOW_ADMIT_MAX_LOTS, 75, &seed, &key.to_bytes(), &inner).unwrap();
     assert!(prove(&unpaid).unwrap_err().contains("clearing fee"));
+    // Owner-bound `TradeNow` binding passes binding check and reaches the clearing-fee check cleanly.
+    j.spending.binding = flow_order_binding_with(&j.spending.scope, &cap.venue_id, 75, &ct.to_bytes(), FlowOrderCrowd::TradeNow);
+    let tn_inner = j.to_bytes().unwrap();
+    let tn_unpaid = cap.admit_spend_job(note_asset(0), note_asset(ASSET), ladder,
+        solana2_prover::flow_admit::FLOW_ADMIT_MAX_LOTS, 75, &seed, &key.to_bytes(), &tn_inner).unwrap();
+    assert!(prove(&tn_unpaid).unwrap_err().contains("clearing fee"));
 }
 
 #[test]

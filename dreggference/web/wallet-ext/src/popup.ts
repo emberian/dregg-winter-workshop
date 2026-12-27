@@ -108,12 +108,37 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
       ...x.settled && !x.claimed ? [button("Claim", "", async () => { try { await send({ do: "claim", id: x.id }); } catch (e) { problem.textContent = said(e); } await refresh(); })] : [])));
     links.replaceChildren(...o.links.filter(l => !l.taken).map(l => el("div", "exit", el("span", "", `${sol(l.lamports)} in a link that is not claimed yet`), copies(site(n) + l.seed + (site(n) && "/" + n.vault.slice(0, 8))),
       button("Take it back", "", async () => { try { await send({ do: "take", seed: l.seed }); } catch (e) { problem.textContent = said(e); } await refresh(); }))));
-    const ready = o.waiting.filter(w => w.cleared);
-    const ids = ready.map(w => w.id).join(",");
+    const ready = o.waiting.filter(w => w.cleared || w.waited || (!w.over && !w.opened && !w.unknown));
+    const ids = ready.map(w => `${w.id}:${w.cleared}:${w.waited}:${w.over}:${w.windowNonPublic}:${w.windowPublicMaker}`).join(",");
     if (claims.dataset.ids !== ids) {
       claims.dataset.ids = ids;
-      claims.replaceChildren(...ready.map(w => act("Cleared order " + w.id.slice(0, 8), [], "Collect payout",
-        async () => ({ do: "settleFlow", id: w.id }), refresh)));
+      claims.replaceChildren(...ready.map(w => {
+        if (w.cleared) {
+          return act("Cleared order " + w.id.slice(0, 8), [], "Collect payout", async () => ({ do: "settleFlow", id: w.id }), refresh);
+        }
+        const np = w.windowNonPublic ?? 0, pm = w.windowPublicMaker ?? 0;
+        const countLine = `${np} of 3 non-public ${np === 1 ? "order" : "orders"} in the window${pm > 0 ? ` (+ ${pm} standing maker, not counted)` : ""}.`;
+        if (w.waited) {
+          const out = el("p", "outcome");
+          const run = (action: string) => async () => {
+            out.textContent = "Working…";
+            try { const r = await send({ do: action, id: w.id }) as Entry | undefined; out.textContent = r?.detail || "Done."; await refresh(); }
+            catch (e) { out.textContent = said(e); await refresh().catch(() => {}); }
+          };
+          return el("section", "act",
+            el("h3", "", "Waiting order " + w.id.slice(0, 8)),
+            el("p", "", countLine + " Wait on, trade now though the others in the batch may work out your order, or take it back."),
+            el("div", "row",
+              button("Wait on", "", run("waitOnFlow")),
+              button("Trade now (others may work out your order)", "", run("tradeNowFlow")),
+              button("Take it back", "", run("renew"))),
+            out);
+        }
+        return el("section", "act",
+          el("h3", "", "Waiting order " + w.id.slice(0, 8)),
+          el("p", "quiet", countLine),
+          el("div", "row", button("Take it back", "", async () => { try { await send({ do: "renew", id: w.id }); } catch (e) { problem.textContent = said(e); } await refresh(); })));
+      }));
     }
     list.replaceChildren(...o.activity.slice(0, 8).map(e => el("li", e.status, el("strong", "", e.title), el("span", "quiet", (e.status === "working" ? " under way" : e.status === "failed" ? " not done" : " done") + (e.seq === undefined ? "" : ", batch " + e.seq)), el("p", "", e.detail))));
     const none = a === null, plain = !!a && "held" in a && (a.plain || a.held !== null);

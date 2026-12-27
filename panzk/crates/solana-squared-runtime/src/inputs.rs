@@ -27,7 +27,8 @@ use dsig_solana_wire::finality::AnchorSeal;
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, FlowAdmissionProof, verify_flow_admission};
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAggregate, FlowOrderCiphertext};
-use panzk_zkvm::solana_squared::shielded_amm::{AdmittedFlow, Hash, flow_venue, note_asset};
+use panzk_zkvm::solana_squared::shielded_amm::{AdmittedFlow, Hash, Spend, flow_venue, note_asset};
+use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, flow_order_binding_of, flow_order_digest, scope as notes_scope};
 use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketEnvelope;
 use serde::{Deserialize, Serialize};
 
@@ -36,10 +37,65 @@ use crate::book::{Env, PublicPart, intent_of};
 use crate::tickets::{Opening, Tickets, number, ticket_of};
 use crate::wire::MempoolAction;
 
-/// Orders of the flow curve that are opened together, at the least.
+/// Absolute minimum total orders in any opened sum (one order alone is never summed).
 pub const LEAST_ORDERS: usize = 2;
+/// Default minimum number of non-public orders required to open a sum (standing maker orders
+/// with public terms do not count). A batch with fewer than `LEAST_PRIVATE_ORDERS` non-public
+/// orders opens only when every non-public order in it explicitly bound `FlowOrderCrowd::TradeNow`.
+pub const LEAST_PRIVATE_ORDERS: usize = 3;
 /// And at the most, in one batch.
 pub const MOST_ORDERS: usize = 48;
+
+pub(crate) fn is_default_crowd(crowd: &FlowOrderCrowd) -> bool {
+    crowd.is_default()
+}
+
+pub(crate) mod crowd_serde {
+    use panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(crowd: &FlowOrderCrowd, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(crowd.as_str())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<FlowOrderCrowd, D::Error> {
+        let s = String::deserialize(d)?;
+        FlowOrderCrowd::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown flow order crowd {s:?}")))
+    }
+}
+
+/// Whether the orders with privacy rules `crowds` may be summed and opened together:
+/// - Always requires at least `LEAST_ORDERS` (2) total orders.
+/// - Public standing-maker orders (`PublicMaker`) never count toward the non-public count.
+/// - If any order has the default `Private` rule, the batch must have at least `LEAST_PRIVATE_ORDERS` (3)
+///   non-public orders (`Private` + `TradeNow`).
+/// - With fewer than 3 non-public orders, every non-public order in the sum must have explicitly bound `TradeNow`.
+pub fn flow_crowd_allows(crowds: impl IntoIterator<Item = FlowOrderCrowd>) -> bool {
+    let mut total = 0usize;
+    let mut non_public = 0usize;
+    let mut any_strict_private = false;
+    for crowd in crowds {
+        total += 1;
+        match crowd {
+            FlowOrderCrowd::Private => {
+                non_public += 1;
+                any_strict_private = true;
+            }
+            FlowOrderCrowd::TradeNow => {
+                non_public += 1;
+            }
+            FlowOrderCrowd::PublicMaker => {}
+        }
+    }
+    total >= LEAST_ORDERS && (!any_strict_private || non_public >= LEAST_PRIVATE_ORDERS)
+}
+
+/// Whether `crowds` contains an openable sum — either all of `crowds`, or the non-`Private`
+/// (`TradeNow` + `PublicMaker`) subset leaving waiting `Private` orders untouched.
+pub fn flow_crowd_allows_any(crowds: &[FlowOrderCrowd]) -> bool {
+    flow_crowd_allows(crowds.iter().copied())
+        || flow_crowd_allows(crowds.iter().copied().filter(|c| *c != FlowOrderCrowd::Private))
+}
 /// What the owner of such a note is told.
 pub const IN_A_SUM: &str = "the note was in a sum of orders that was opened, and no note is in two: it is not spent. Take it back first (POST /renew), and offer the note that comes of it";
 /// The bytes of a public part with something sealed in it, at the most. A member reads all of it before it votes, proofs and all, and it goes to every member in one message, as hex
@@ -91,7 +147,27 @@ fn flow_admission_rejects_absent_and_malformed_proofs() {
     }
 }
 
-/// Verify every summed order's mandatory `FlowOrderAdmission` proof and accumulate the admitted sum.
+#[test]
+fn flow_crowd_enforces_three_non_public_and_excludes_public_maker() {
+    use FlowOrderCrowd::{Private, PublicMaker, TradeNow};
+    assert!(!flow_crowd_allows([]));
+    assert!(!flow_crowd_allows([Private]));
+    assert!(!flow_crowd_allows([TradeNow]));
+    assert!(!flow_crowd_allows([PublicMaker]));
+    assert!(!flow_crowd_allows([PublicMaker, Private]), "standing maker must not count");
+    assert!(!flow_crowd_allows([Private, Private]), "2 private orders leak by subtraction");
+    assert!(!flow_crowd_allows([PublicMaker, Private, Private]), "2 private + standing maker still only 2 non-public");
+    assert!(!flow_crowd_allows([PublicMaker, Private, TradeNow]), "another trader's trade_now cannot force open a private order");
+    assert!(flow_crowd_allows([Private, Private, Private]));
+    assert!(flow_crowd_allows([PublicMaker, Private, Private, Private]));
+    assert!(flow_crowd_allows([PublicMaker, TradeNow]), "owner-signed trade_now clears against standing maker");
+    assert!(flow_crowd_allows([TradeNow, TradeNow]), "two owner-signed trade_now orders clear");
+    assert!(flow_crowd_allows_any(&[PublicMaker, Private, TradeNow]), "TradeNow + PublicMaker subset can clear while Private waits");
+    assert!(!flow_crowd_allows_any(&[PublicMaker, Private, Private]));
+}
+
+/// Verify every summed order's mandatory `FlowOrderAdmission` proof, owner-bound `FlowOrderCrowd`
+/// spend binding, and the `K = 3` non-public crowd rule, then accumulate the admitted sum.
 pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<AdmittedFlow<'a>>, String> {
     if p.flow_items.is_empty() {
         return Ok(None);
@@ -102,6 +178,20 @@ pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<Admitted
     let pool = env.pool.as_ref().ok_or("no shielded account")?;
     let key = pool.flow_key.as_ref().ok_or("no Flow epoch key")?;
     let venue = flow_venue(&pool.shielded);
+    let scope = notes_scope(&env.inst, &pool.notes);
+    let mut crowds = Vec::with_capacity(p.flow_items.len());
+    for i in &p.flow_items {
+        let a = &p.items.get(*i as usize).ok_or("an order that is not in the batch")?.action;
+        let MempoolAction::FlowCurveOrder { crowd, .. } = a else {
+            return Err("something else than an order in the sum".to_string());
+        };
+        crowds.push(*crowd);
+    }
+    if !flow_crowd_allows(crowds) {
+        return Err(format!(
+            "a sum needs at least {LEAST_PRIVATE_ORDERS} non-public orders (the standing maker is not counted) unless every non-public order in it chose trade_now"
+        ));
+    }
     let terms = AdmitStatement {
         venue,
         money: note_asset(NATIVE),
@@ -112,7 +202,7 @@ pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<Admitted
     let mut admitted = AdmittedFlow::new(terms, key);
     for i in &p.flow_items {
         let a = &p.items.get(*i as usize).ok_or("an order that is not in the batch")?.action;
-        let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex: x, flow_admit_hex, spend_wire_hex, .. } = a else {
+        let MempoolAction::FlowCurveOrder { until, flow_ciphertext_wire_hex: x, flow_admit_hex, spend_wire_hex, crowd, .. } = a else {
             return Err("something else than an order in the sum".to_string());
         };
         let proof = admission_proof(flow_admit_hex.as_deref())?;
@@ -120,10 +210,18 @@ pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<Admitted
         if spend_wire_hex.get(320..384).is_none_or(|s| !s.eq_ignore_ascii_case(&hex::encode(proof.fee_cm))) {
             return Err("flow fee commitment differs from the third spend output".into());
         }
-        let c = FlowOrderCiphertext::from_bytes(&hex::decode(x).map_err(|e| e.to_string())?)
+        let wire = hex::decode(x).map_err(|e| e.to_string())?;
+        let c = FlowOrderCiphertext::from_bytes(&wire)
             .map_err(|e| format!("an order's ciphertext: {e:?}"))?;
         let note = intent_of(a).filter(|n| *n == c.escrow_note_cm && c.venue_id == venue).ok_or("a ciphertext of another order")?;
-        admitted.push(note, &c, &proof, env.profile())?;
+        let spend_bytes = hex::decode(spend_wire_hex).map_err(|e| format!("an order's spend: {e}"))?;
+        let spend = Spend::from_bytes(&spend_bytes).ok_or("malformed flow spend")?;
+        if spend.made[0] != note {
+            return Err("a ciphertext of another order".into());
+        }
+        let expected_binding = flow_order_binding_of(&scope, &venue, *until, &flow_order_digest(&wire, *crowd));
+        spend.check_for(&scope, 0, &expected_binding, env.profile(), pool.shielded.on_l1())?;
+        admitted.push(note, &c, *crowd, &proof, env.profile())?;
     }
     Ok(Some(admitted))
 }

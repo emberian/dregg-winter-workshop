@@ -151,11 +151,11 @@ export function createSession(chain: Chain) {
     return wallet;
   }
   const [registering, setRegistering] = createSignal<string>();
-  let generation = 0, retry: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0, retry: ReturnType<typeof setTimeout> | undefined, waitTimer: ReturnType<typeof setTimeout> | undefined;
   function left() {
     ++generation;
-    clearTimeout(retry); clearTimeout(looks);
-    retry = looks = undefined;
+    clearTimeout(retry); clearTimeout(looks); clearTimeout(waitTimer);
+    retry = looks = waitTimer = undefined;
     names?.close(); names = undefined;
     reading = ledger = listsOf = undefined;
     seen = ""; paying = false; payable.clear();
@@ -268,6 +268,7 @@ export function createSession(chain: Chain) {
     if (!l || !w) return Promise.resolve();
     const active = () => current === generation && l === ledger;
     clearTimeout(retry); retry = undefined;
+    clearTimeout(waitTimer); waitTimer = undefined;
     const pending: Promise<void> = (async () => {
       try {
         const locked = (await keeper?.ofPasskey())?.open === false;
@@ -285,6 +286,11 @@ export function createSession(chain: Chain) {
         if (there && since() === undefined) setSince(Number(there.seq));
         setView({ ...now, account: kept("account"), solana: kept("solana") }); setTrouble(had && bad(now.account));
         if (bad(now.solana)) retry = setTimeout(() => { if (active()) void refresh(); }, 5_000);
+        const nextWait = now.waiting.reduce<number | undefined>((soon, w) =>
+          w.waitUntilMs !== undefined ? (soon === undefined ? w.waitUntilMs : Math.min(soon, w.waitUntilMs)) : soon, undefined);
+        if (nextWait !== undefined) {
+          waitTimer = setTimeout(() => { if (active()) void refresh(); }, Math.max(250, nextWait - Date.now() + 100));
+        }
         void collect(); void settled(now.waiting.some(w => w.cleared));
       } catch (e) { if (active()) setTrouble(said(e)); }
     })().finally(() => { if (reading === pending) reading = undefined; });

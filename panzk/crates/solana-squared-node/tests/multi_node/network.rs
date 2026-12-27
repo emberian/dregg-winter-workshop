@@ -529,8 +529,13 @@ include!("swap.rs");
 /// An order of the flow curve as a wallet makes it, by what `/network` says: the body of `/swap`, and what comes back of the note.
 #[allow(clippy::too_many_arguments)]
 fn order(n: &Net, network: &Value, w: &Notes, state: &Value, input: &(u32, Owned), tree: &SparsePool5Tree, side: FlowSide, give: u64, limit_tick: u8, payees: [u8; 2]) -> (Value, DrgPool5Note, KeeperFillCap) {
+    order_with_crowd(n, network, w, state, input, tree, side, give, limit_tick, payees, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn order_with_crowd(n: &Net, network: &Value, w: &Notes, state: &Value, input: &(u32, Owned), tree: &SparsePool5Tree, side: FlowSide, give: u64, limit_tick: u8, payees: [u8; 2], crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd) -> (Value, DrgPool5Note, KeeperFillCap) {
     let flow = &network["flow"];
     let ladder = FlowLadder { base: num(&flow["base"]), step: num(&flow["step"]), size: num(&flow["size"]) };
     let key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])).unwrap();
-    wallet_swap(n.m(), &key, &ladder, &w.wallet, input, tree, side, give, limit_tick, payees, num(&state["slot"]) + 40)
+    wallet_swap_with_crowd(n.m(), &key, &ladder, &w.wallet, input, tree, side, give, limit_tick, payees, num(&state["slot"]) + 40, crowd)
 }

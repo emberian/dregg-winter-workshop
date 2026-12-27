@@ -84,7 +84,7 @@ use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
 use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Consolidation, FlowBatch, FlowPaid, FlowSelfSettle, FlowSpend, Hash, OpenedFlow, Opening, Shielded, ShieldedKey, Spend};
-use panzk_zkvm::solana_squared::shielded_note::{consolidate_binding, exit_binding, flow_ciphertext_digest, flow_order_binding_of, flow_self_settle_binding, renew_binding};
+use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, consolidate_binding, exit_binding, flow_order_binding_of, flow_order_digest, flow_self_settle_binding, renew_binding};
 use panzk_zkvm::solana_squared::slot_encrypt::{SealedPayload, SingleUseTicketEnvelope, TicketSlab};
 use panzk_zkvm::solana_squared::step::child::Code;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped_in_draft, vk_of};
@@ -108,7 +108,7 @@ use crate::anchor::{UnifiedInputsChain, batch_seal};
 use crate::config::{GenesisPoolConfig, L1ExecutionKind, NetworkManifest, decode_hex_exact};
 use crate::doors::{self, Doors, DoorsEnv};
 use crate::holder::TAKEN;
-use crate::inputs::{LEAST_ORDERS, admitted_flow};
+use crate::inputs::{admitted_flow, flow_crowd_allows, flow_crowd_allows_any};
 #[cfg(test)]
 use crate::inputs::sum_of;
 use crate::names::{self, Names, is_names};
@@ -1663,6 +1663,8 @@ pub struct Evolving {
 pub struct Resting {
     pub intent: Hash,
     pub until: u64,
+    #[serde(default, skip_serializing_if = "crate::inputs::is_default_crowd", with = "crate::inputs::crowd_serde")]
+    pub crowd: FlowOrderCrowd,
 }
 
 /// Aggregate Hint-MLWE `FlowCurve` clearing record reconstructed strictly from `> 2/3` `4 kB`
@@ -2755,6 +2757,8 @@ struct Intent {
     nullifiers: [Hash; 2],
     note: Hash,
     until: u64,
+    #[serde(default, skip_serializing_if = "crate::inputs::is_default_crowd", with = "crate::inputs::crowd_serde")]
+    crowd: FlowOrderCrowd,
 }
 
 struct FlowSwap {
@@ -4896,20 +4900,30 @@ impl Draft {
 
     /// Whether something here may clear: orders enough for a sum of them, trades with the pool, or envelopes.
     pub fn clears(&self, _env: &Env) -> bool {
-        self.swaps.len() >= LEAST_ORDERS || !self.trades.is_empty() || !self.orders.is_empty() || !self.offered_tickets.is_empty()
+        let crowds: Vec<FlowOrderCrowd> = self.swaps.iter().map(|s| s.intent.crowd).collect();
+        flow_crowd_allows_any(&crowds) || !self.trades.is_empty() || !self.orders.is_empty() || !self.offered_tickets.is_empty()
     }
 
     /// The items whose orders are to be summed: all that wait, or where a keeper pays them in the batch ([`Env::keeps_caps`]) those that this node can pay; and none that is in a sum of `before`.
+    /// Enforces `K = 3` non-public orders (standing maker excluded): if `Private` orders wait with fewer than 3 non-public orders, only an explicit `TradeNow` + `PublicMaker` subset may clear while `Private` orders keep waiting safely.
     pub(crate) fn flow_items(&self, env: &Env, before: &BTreeSet<Hash>) -> Vec<u32> {
         let on_l1 = env.keeps_caps();
         let good = |s: &&FlowSwap| (!on_l1 || env.flow_caps.contains_key(&s.intent.note)) && !before.contains(&s.intent.note);
-        let mut all: Vec<u32> = self.swaps.iter().filter(good).filter_map(|s| Some(s.item? as u32)).collect();
-        all.sort_unstable();
+        let mut all: Vec<(u32, FlowOrderCrowd)> = self.swaps.iter().filter(good).filter_map(|s| Some((s.item? as u32, s.intent.crowd))).collect();
+        all.sort_unstable_by_key(|(i, _)| *i);
         // The others wait for the next batch.
         if let Some(notes) = self.w.state.notes.as_ref().filter(|_| on_l1) {
             all.truncate(env.orders_to_open(notes, self.w.slot()).unwrap_or(0));
         }
-        if all.len() < LEAST_ORDERS { vec![] } else { all }
+        if flow_crowd_allows(all.iter().map(|(_, c)| *c)) {
+            return all.into_iter().map(|(i, _)| i).collect();
+        }
+        let non_private: Vec<(u32, FlowOrderCrowd)> = all.into_iter().filter(|(_, c)| *c != FlowOrderCrowd::Private).collect();
+        if flow_crowd_allows(non_private.iter().map(|(_, c)| *c)) {
+            non_private.into_iter().map(|(i, _)| i).collect()
+        } else {
+            vec![]
+        }
     }
 
     /// Take the flow swap at `at` out of the batch and tell who waits for it `why`. Its note is not spent.
@@ -4933,6 +4947,7 @@ impl Draft {
             change,
             admission_hex,
             keeper_cap_hex,
+            crowd,
         } = a
         else {
             return Err("not a confidential flow-curve order".into());
@@ -4994,7 +5009,7 @@ impl Draft {
         }
         env.checked(|| crate::inputs::check_flow_admission(env, &ciphertext, &spend.made[2], flow_admit_hex.as_deref()))?;
         recorded(change.as_ref(), &spend.made[1])?;
-        let ciphertext = flow_ciphertext_digest(&wire);
+        let ciphertext = flow_order_digest(&wire, *crowd);
         fresh(env, &self.w, notes, &spend, 0, &flow_order_binding_of(&notes.scope(), &venue_id, *until, &ciphertext))?;
         let clean = self.w.passes(env, &spend, admission_hex.as_deref(), true)?;
         env.takes()?;
@@ -5011,7 +5026,7 @@ impl Draft {
         }
         Ok(FlowSwap {
             item: item_idx,
-            intent: Intent { anchor: spend.anchor, nullifiers: spend.nullifiers, note: spend.made[0], until: *until },
+            intent: Intent { anchor: spend.anchor, nullifiers: spend.nullifiers, note: spend.made[0], until: *until, crowd: *crowd },
             fill: Some(Box::new(Fill { spend, ciphertext, payout: payout.clone(), change: change.clone(), clean })),
         })
     }
@@ -5088,7 +5103,7 @@ impl Draft {
     /// The order at `i` waits for another batch. Its note is not spent.
     fn rest(&mut self, i: usize) {
         let s = &self.swaps[i];
-        self.w.state.window.push(Resting { intent: s.intent.note, until: s.intent.until });
+        self.w.state.window.push(Resting { intent: s.intent.note, until: s.intent.until, crowd: s.intent.crowd });
         if let Some(r) = s.item.and_then(|at| self.results.get_mut(at)) {
             *r = Ok(json!({ "waits": true, "until": dec(s.intent.until), "met": false }));
         }
@@ -6167,7 +6182,7 @@ impl Idle {
                     venue_id_hex: String::new(), until: 0, spend_wire_hex: String::new(),
                     flow_ciphertext_wire_hex: String::new(), flow_admit_hex: None,
                     payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
-                    change: None, keeper_cap_hex: None, admission_hex: None,
+                    change: None, keeper_cap_hex: None, admission_hex: None, crowd: FlowOrderCrowd::Private,
                 }.into(),
             };
             p.items.push(item);
