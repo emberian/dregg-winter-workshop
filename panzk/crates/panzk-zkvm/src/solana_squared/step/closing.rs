@@ -24,6 +24,8 @@ pub mod studio;
 
 use std::sync::OnceLock;
 
+pub mod directory;
+
 use dsig_binfield::{BinZkProfile, Destination};
 
 use super::claims::Claim;

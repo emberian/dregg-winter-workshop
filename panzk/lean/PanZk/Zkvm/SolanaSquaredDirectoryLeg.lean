@@ -51,6 +51,19 @@ def Kind.name : Kind → String
 def Kind.code : Kind → Word
   | .seal => 0 | .edit => 1 | .scoped => 2 | .trade => 3
 
+/-- Climb both trees on the same siblings, consuming one low bit
+per level. Splitting the path by limb avoids a four-word shift. -/
+def limbM (prior next : DW) (cursor : Wire) : List DW → SemM (DW × DW)
+  | [] => pure (prior, next)
+  | s :: rest => do
+    let side ← bit0W cursor
+    let a ← hashD (← muxD side s prior) (← muxD side prior s)
+    let b ← hashD (← muxD side s next) (← muxD side next s)
+    limbM a b (← shrW cursor 1) rest
+
+def siblings (sibling : Nat → DW) (start : Nat) : List DW :=
+  (List.range 64).map (fun j => sibling (start + j))
+
 /-- Consume an empty leaf at the full 256-bit index H(scope, tag).
 The same sibling on both paths prevents changing any other leaf. -/
 def insertM (scope tag root z : DW) (sibling : Nat → DW) : SemM DW := do
@@ -58,20 +71,12 @@ def insertM (scope tag root z : DW) (sibling : Nat → DW) : SemM DW := do
   requireW (← ~w (← eqD tag z))
   let index ← hashD scope tag
   requireW (← ~w (← eqD index z))
-  let mut prior := z
-  let mut next := index
-  let mut i := 0
-  for limb in index.wires do
-    let mut cursor := limb
-    for _ in [0:64] do
-      let side ← bit0W cursor
-      let s := sibling i
-      prior ← hashD (← muxD side s prior) (← muxD side prior s)
-      next ← hashD (← muxD side s next) (← muxD side next s)
-      cursor ← shrW cursor 1
-      i := i + 1
-  sameD prior root
-  return next
+  let a ← limbM z index index.a (siblings sibling 0)
+  let b ← limbM a.1 a.2 index.b (siblings sibling 64)
+  let c ← limbM b.1 b.2 index.c (siblings sibling 128)
+  let d ← limbM c.1 c.2 index.d (siblings sibling 192)
+  sameD d.1 root
+  return d.2
 
 /-- Common heap prefix of 52 words. Blocks 0..2 are the claim and verifier
 pointer, 3..6 open the terms, 7..9 the three state components. 10..11 are

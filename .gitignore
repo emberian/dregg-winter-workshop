@@ -1086,6 +1086,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/bounty.slbc
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/bounty.slrn
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/mosaic.semstate
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/directory_seal.semstate
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/directory_edit.semstate
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/credential_scoped.semstate
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/credential_trade.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/venues/venues.semstate
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slbc
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slrn

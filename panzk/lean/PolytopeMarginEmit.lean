@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.Mosaic
+import PanZk.Zkvm.SolanaSquaredDirectoryLeg
 
 
 open PanZk.Zkvm.SolanaSquared.PolytopeVault
@@ -30,4 +31,5 @@ def main (args : List String) : IO UInt32 := do
     throw (IO.userError "invalid venue book anchors")
   IO.FS.createDirAll room
   IO.FS.writeBinFile s!"{room}/venues.semstate" nodeStateBook
+  PanZk.Zkvm.SolanaSquared.DirectoryFrame.emit dir
   return 0

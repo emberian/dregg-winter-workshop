@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The directory, studio and door account. See Lean `SolanaSquaredDirectoryLeg`.
+//!
+//! The edit and gate programs verify an additional child. The edit receiver
+//! must establish the table openings, authorizations and metadata transition.
+//! The gate receiver must check the hiding presentation, issuer, subject and
+//! policy (and, for trades, the spend and port). Their descriptors must come
+//! from the deployment. Never source these pins from the proof or register
+//! the programs against an unchecked receiver.
+
+use std::sync::OnceLock;
+
+use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
+use crate::solana_squared::step::{
+    FUEL, Root, StepError, ZERO, chain, chain_from,
+    closed::{directory::Replay, mosaic::Venue},
+    h,
+    last_wire::{LastOpening, LastWireProof},
+};
+use crate::uniform_blind_vc::{UniformBlindVcCircuit, UniformBlindVcStatement};
+use crate::verifier_machine::Descriptor;
+use dsig_slab::mosaic_vk::MosaicVkArtifact;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Frame {
+    pub directory: Root,
+    pub studio: Root,
+    pub doors: Root,
+    pub config: Root,
+}
+
+impl Frame {
+    pub fn commitment(&self) -> Root {
+        chain(&[self.directory, self.studio, self.doors, self.config])
+    }
+}
+
+/// The terms of the bound key. The authority root commits to the network's
+/// policy and setup. The remaining roots are verifier descriptor names.
+#[derive(Clone, Copy, Debug)]
+pub struct Pins {
+    pub authority: Root,
+    pub edit: Root,
+    pub gate: Root,
+    pub studio: Root,
+}
+
+impl Pins {
+    pub fn config(self) -> Root {
+        chain(&[self.authority, self.edit, self.gate, self.studio])
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Binding {
+    pub instance: Root,
+    pub tx: Root,
+    pub account: Root,
+    pub nonce: u64,
+    pub slot: u64,
+}
+
+impl Binding {
+    fn outputs(self) -> [u64; 17] {
+        let mut out = [0; 17];
+        out[3..7].copy_from_slice(&self.tx);
+        out[7] = self.nonce;
+        out[8] = self.slot;
+        out[9..13].copy_from_slice(&self.account);
+        out[13..].copy_from_slice(&self.instance);
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+enum Kind {
+    Seal,
+    Edit,
+    Scoped,
+    Trade,
+}
+
+impl Kind {
+    fn program(self) -> &'static SemVmProgram {
+        static BOOKS: [OnceLock<SemVmProgram>; 4] = [const { OnceLock::new() }; 4];
+        BOOKS[self as usize].get_or_init(|| {
+            macro_rules! book {
+                ($name:literal) => {
+                    include_bytes!(concat!("../../../../artifacts/polytope_margin/", $name, ".semstate")).as_slice()
+                };
+            }
+            let bytes = match self {
+                Self::Seal => book!("directory_seal"),
+                Self::Edit => book!("directory_edit"),
+                Self::Scoped => book!("credential_scoped"),
+                Self::Trade => book!("credential_trade"),
+            };
+            let b = SemVmProgram::from_lean_state_book_bytes(bytes).expect("composite state book");
+            assert_eq!(b.state_abi(), Some(StateAbi { nargs: 4, nouts: 17 }));
+            b
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Request {
+    pub descriptor: Root,
+    pub config: Root,
+    pub pre: Root,
+    pub post: Root,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Doors {
+    pub standing: Root,
+    pub history: Root,
+    pub tags: Root,
+}
+
+impl Doors {
+    pub fn commitment(self) -> Root {
+        h(self.standing, h(self.history, self.tags))
+    }
+}
+
+/// The same 256 siblings, least significant bit first, must open the
+/// empty leaf before and the consumed leaf after. No tag can be cleared.
+pub fn enter(tags: Root, scope: Root, tag: Root, path: &[Root; 256]) -> Result<Root, StepError> {
+    let index = h(scope, tag);
+    if scope == ZERO || tag == ZERO || index == ZERO {
+        return Err(StepError::Refused);
+    }
+    let mut old = ZERO;
+    let mut new = index;
+    for (i, &s) in path.iter().enumerate() {
+        let up = |v| if (index[i / 64] >> (i % 64)) & 1 == 0 { h(v, s) } else { h(s, v) };
+        old = up(old);
+        new = up(new);
+    }
+    if old != tags {
+        return Err(StepError::Refused);
+    }
+    Ok(new)
+}
+
+fn credential_key() -> Root {
+    static KEY: OnceLock<Root> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        let circuit = UniformBlindVcCircuit::load().expect("pinned UniformBlindVC circuit");
+        let digest = MosaicVkArtifact::from_circuit(circuit.circuit()).vk;
+        std::array::from_fn(|i| u64::from_le_bytes(digest[8 * i..8 * i + 8].try_into().unwrap()))
+    })
+}
+
+/// Only a candidate. The checked receiver's proof is needed to execute it.
+pub struct Candidate {
+    kind: Kind,
+    before: Frame,
+    after: Frame,
+    binding: Binding,
+    request: Option<Request>,
+    arena: Vec<u64>,
+}
+
+impl Candidate {
+    fn prepare(kind: Kind, pins: Pins, binding: Binding, before: Frame, after: Frame, extra: [Root; 2], fact: Root) -> Result<Self, StepError> {
+        let config = pins.config();
+        if config != before.config {
+            return Err(StepError::Refused);
+        }
+        let Binding { instance, tx, account, nonce, slot } = binding;
+        let request = if kind == Kind::Seal {
+            None
+        } else {
+            let descriptor = if kind == Kind::Edit { pins.edit } else { pins.gate };
+            if descriptor == ZERO {
+                return Err(StepError::Shape("no receiver for this action"));
+            }
+            Some(Request {
+                descriptor,
+                config,
+                pre: chain_from(before.commitment(), &[instance, tx, account, [nonce, slot, kind as u64, 0]]),
+                post: h(after.commitment(), fact),
+            })
+        };
+        let arena = [
+            tx,
+            account,
+            [nonce, slot, 0, 0],
+            pins.authority,
+            pins.edit,
+            pins.gate,
+            pins.studio,
+            before.directory,
+            before.studio,
+            before.doors,
+            extra[0],
+            extra[1],
+            instance,
+        ]
+        .as_flattened()
+        .to_vec();
+        Ok(Self { kind, before, after, binding, request, arena })
+    }
+
+    pub fn directory(pins: Pins, binding: Binding, before: Frame, metadata: [Root; 2], replay: &Replay) -> Result<Self, StepError> {
+        let (venue, words) = replay.opening().map_err(|_| StepError::Refused)?;
+        // opening() returns the checked public projection, not the
+        // entire witness that the VM receives below.
+        let (kind, start) = match venue {
+            Venue::DirectorySeal if words.len() == 9 && metadata[0] == metadata[1] && words[0] == binding.slot => (Kind::Seal, 1),
+            Venue::DirectoryEdit if words.len() == 28 && words[2] == binding.slot => (Kind::Edit, 20),
+            _ => return Err(StepError::Refused),
+        };
+        let a = words[start..start + 4].try_into().unwrap();
+        let b = words[start + 4..].try_into().unwrap();
+        if h(a, metadata[0]) != before.directory {
+            return Err(StepError::Refused);
+        }
+        let after = Frame { directory: h(b, metadata[1]), ..before };
+        let fact = if kind == Kind::Edit {
+            chain_from(chain(&[venue.registration().step_key(), a, b, metadata[0], metadata[1]]), words[..20].as_chunks::<4>().0)
+        } else {
+            ZERO
+        };
+        let mut candidate = Self::prepare(kind, pins, binding, before, after, metadata, fact)?;
+        candidate.arena.extend_from_slice(&replay.witness);
+        candidate.arena.resize(candidate.arena.len().next_multiple_of(4), 0);
+        Ok(candidate)
+    }
+
+    /// A zero-scope trade has no path and must carry a port. A scoped act
+    /// always opens the tag set. Neither form accepts a native verdict.
+    pub fn door(
+        pins: Pins,
+        binding: Binding,
+        before: Frame,
+        doors: Doors,
+        statement: &UniformBlindVcStatement,
+        subject: Root,
+        path: Option<&[Root; 256]>,
+    ) -> Result<(Self, Doors), StepError> {
+        if doors.commitment() != before.doors || statement.eff_expiry < binding.slot {
+            return Err(StepError::Refused);
+        }
+        let mut words = statement.pub_io();
+        let scope = words[19..23].try_into().unwrap();
+        let tag = words[23..27].try_into().unwrap();
+        let (kind, tags) = match path {
+            Some(p) => (Kind::Scoped, enter(doors.tags, scope, tag, p)?),
+            None if scope == ZERO && tag == ZERO && statement.bus_port_commit != [0; 32] => (Kind::Trade, doors.tags),
+            None => return Err(StepError::Refused),
+        };
+        words.push(0);
+        words.extend(subject);
+        let fact = chain_from(chain(&[credential_key(), doors.standing]), words.as_chunks::<4>().0);
+        let next = Doors { tags, history: h(doors.history, fact), ..doors };
+        let after = Frame { doors: next.commitment(), ..before };
+        let mut candidate = Self::prepare(kind, pins, binding, before, after, [doors.standing, doors.history], fact)?;
+        candidate.arena.extend(words);
+        candidate.arena.extend(doors.tags);
+        if let Some(p) = path {
+            candidate.arena.extend_from_slice(p.as_flattened());
+        }
+        Ok((candidate, next))
+    }
+
+    pub fn after(&self) -> Frame {
+        self.after
+    }
+    pub fn request(&self) -> Option<Request> {
+        self.request
+    }
+
+    fn execute(&self, arena: Vec<u64>) -> Result<SemExecution, StepError> {
+        let entry = if self.kind == Kind::Seal { 0 } else { 9 };
+        let run = self.kind.program().execute_with_args(entry, 0, 0, &self.before.config, FUEL, self.before.commitment(), arena)?;
+        let s = &run.statement;
+        if s.outcome != SemOutcome::Ok || s.settled_root != self.after.commitment() || s.outs != self.binding.outputs() {
+            return Err(StepError::Refused);
+        }
+        Ok(run)
+    }
+
+    /// A descriptor is recorded once for a room. An invocation cannot
+    /// choose a new proof shape by changing the size of its evidence.
+    pub fn room(&self) -> SemTileCounts {
+        if self.kind == Kind::Seal {
+            return SemTileCounts { activations: vec![1], arena_words: 4096, hash_ops: 16 };
+        }
+        let mut room = crate::solana_squared::step::fold::root_room();
+        room.activations.truncate(10);
+        room
+    }
+
+    pub fn prove(&self, receiver: Option<(&Descriptor, &LastWireProof)>, seed: [u8; 32]) -> Result<LastWireProof, StepError> {
+        let mut arena = self.arena.clone();
+        match (self.request, receiver) {
+            (None, None) => (),
+            (Some(r), Some((desc, proof)))
+                if desc.digest() == r.descriptor
+                    && proof.statement.args == r.config
+                    && proof.statement.pre_root == r.pre
+                    && proof.statement.settled_root == r.post =>
+            {
+                arena[10] = desc.append_main_block(&mut arena, &proof.streams()?)?;
+            }
+            _ => return Err(StepError::Shape("missing or mismatched directory receiver")),
+        }
+        let exec = self.execute(arena)?;
+        let room = self.room();
+        if !SemTileCounts::of(&exec).fits(&room) {
+            return Err(StepError::Shape("composite proof exceeds its room"));
+        }
+        Ok(LastWireProof::of(self.kind.program(), exec, LastOpening::ROOM, &room, seed)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solana_squared::credentials::{
+        Admission, CredentialPolicy, Issuer, Presentation, ScopedActionBook, Standing, Venue as Door, claim, present, scope_id,
+    };
+    use crate::solana_squared::oblivious_directory_account::{Action, Directory, Judge, Mode};
+    use crate::solana_squared::step::short;
+    use crate::uniform_blind_vc::vc_hold;
+
+    const PINS: Pins = Pins { authority: [3; 4], edit: [4; 4], gate: [5; 4], studio: [6; 4] };
+    const AT: Binding = Binding { instance: [1, 2, 3, 4], tx: [5, 6, 7, 8], nonce: 8, slot: 17, account: [9, 10, 11, 12] };
+    const META: Root = [86; 4];
+    struct Clock;
+    impl Judge for Clock {
+        fn home(&self) -> [u8; 50] {
+            [0; 50]
+        }
+        fn certified_key(&self, _: &[u8; 50], _: &[u8; 50], _: &[u8]) -> Option<(Mode, [u8; 50])> {
+            None
+        }
+    }
+
+    fn frame(d: &Directory) -> Frame {
+        Frame { directory: h(short(&d.commitment()), META), studio: [8; 4], doors: [9; 4], config: PINS.config() }
+    }
+
+    fn run(c: &Candidate, arena: Vec<u64>) -> SemExecution {
+        let entry = if c.kind == Kind::Seal { 0 } else { 9 };
+        c.kind.program().execute_with_args(entry, 0, 0, &c.before.config, FUEL, c.before.commitment(), arena).unwrap()
+    }
+
+    // Exercise the actual VM with no child, bypassing Candidate::prove's
+    // early refusal. Also make sure it reached the *right* request.
+    fn refuses_omission(c: &Candidate) {
+        let request = c.request().unwrap();
+        assert!(c.prove(None, [0; 32]).is_err());
+        assert_ne!(run(c, c.arena.clone()).statement.outcome, SemOutcome::Ok);
+        let mut arena = c.arena.clone();
+        arena[10] = 1; // odd base, refused inside Fold.childM
+        let exec = run(c, arena);
+        assert_ne!(exec.statement.outcome, SemOutcome::Ok);
+        let computed = |r| exec.hash_ops.iter().any(|(_, output)| *output == r);
+        assert!(computed(request.pre), "incorrect leg binding");
+        assert!(computed(request.post), "incorrect fact or successor");
+    }
+
+    #[test]
+    fn composite_seal_has_a_real_bound_proof() {
+        let d = Directory::genesis([42; 50], 16);
+        let r = Replay::new(&d, &Clock, &Action::SealBatch(AT.slot)).unwrap();
+        let c = Candidate::directory(PINS, AT, frame(&d), [META; 2], &r).unwrap();
+        let (_, public) = r.opening().unwrap();
+        assert_eq!(public[0], r.witness[1]);
+        assert_eq!(public[1..5], r.witness[1006..1010]);
+        assert_eq!(public[5..9], r.witness[1331..1335]);
+        let after = r.verify().unwrap().0;
+        assert_eq!(c.after(), frame(&after));
+        let proof = c.prove(None, [7; 32]).unwrap();
+        proof.verify().unwrap();
+        assert_eq!(proof.statement.outs, AT.outputs());
+        assert_eq!(proof.statement.settled_root, frame(&after).commitment());
+        for i in [9, 12, 16, 20, 24, 28, 32, 36, 40, 52 + 1, 52 + 2, 52 + 4 + 21, 52 + 1006, 52 + 1331] {
+            let mut arena = c.arena.clone();
+            arena[i] ^= 1;
+            assert_ne!(run(&c, arena).statement.outcome, SemOutcome::Ok, "accepted word {i}");
+        }
+        let mut wrong = proof;
+        wrong.statement.outs[8] += 1;
+        assert!(wrong.verify().is_err());
+    }
+
+    #[test]
+    fn edit_rows_cannot_replace_authentication() {
+        let d = Directory::genesis([42; 50], 16);
+        let r = Replay::new(&d, &Clock, &Action::AdvanceClock(AT.slot)).unwrap();
+        let c = Candidate::directory(PINS, AT, frame(&d), [META; 2], &r).unwrap();
+        assert_eq!(c.after(), frame(&r.verify().unwrap().0));
+        refuses_omission(&c);
+        let mut bad = c.arena.clone();
+        bad[52 + 11] ^= 1;
+        bad[10] = 1;
+        let exec = run(&c, bad);
+        assert_ne!(exec.statement.outcome, SemOutcome::Ok);
+        assert!(!exec.hash_ops.iter().any(|(_, digest)| *digest == c.request().unwrap().pre));
+    }
+
+    #[test]
+    fn scoped_act_requires_the_receiver_and_consumes_its_leaf() {
+        let mut issuer = Issuer::new([3; 32], 7, 40).unwrap();
+        let p = CredentialPolicy {
+            venue: [90; 32],
+            issuer: issuer.key(),
+            schema_id: 7,
+            must_show: 6,
+            shown: [0, 756, 1, 0, 0, 0],
+            range: (18, 150),
+            association: None,
+            profile: dsig_binfield::BinZkProfile::Everyday80,
+        };
+        let blind = [130, 31, 123];
+        let i = issuer.enroll([34, 756, 1, 0, 999, 1024], vc_hold(&blind)).unwrap();
+        let cred = issuer.credential(i, blind).unwrap().unwrap();
+        let hb = [issuer.word().unwrap().1];
+        let subject = [33; 32];
+        let scope = scope_id(&p.venue, b"poll", 1);
+        let shown = present(&p, &cred, &scope, &subject, None, [23; 32]).unwrap();
+        let st = shown.statement;
+        let admission = Admission { presentation: Presentation::UniformBlind(shown), innocence: None };
+        let standing = Standing { heartbeats: &hb, wheel: None, era: 40, slot: AT.slot, sets: None };
+        let venue = Door::from(p.clone());
+        let check = |a: &Admission| claim(&venue, &standing, &mut ScopedActionBook::default(), b"poll", 1, &subject, a);
+        check(&admission).unwrap();
+        let mut corrupt = admission.clone();
+        let Presentation::UniformBlind(shown) = &mut corrupt.presentation else { unreachable!() };
+        let dsig_slab::zk::ZkSlabOpening::Uniform(opening) = &mut shown.proof.opening;
+        opening.commitment.root[0] ^= 1;
+        assert!(check(&corrupt).is_err());
+
+        let mut empty = ZERO;
+        let path = std::array::from_fn(|_| {
+            let sib = empty;
+            empty = h(sib, sib);
+            sib
+        });
+        let doors = Doors { standing: short(&venue.digest()), history: ZERO, tags: empty };
+        let before = Frame { directory: [1; 4], studio: [2; 4], doors: doors.commitment(), config: PINS.config() };
+        let (c, next) = Candidate::door(PINS, AT, before, doors, &st, [u64::from_le_bytes([33; 8]); 4], Some(&path)).unwrap();
+        refuses_omission(&c);
+        assert!(Candidate::door(PINS, AT, c.after(), next, &st, ZERO, Some(&path)).is_err());
+        assert!(Candidate::door(PINS, AT, before, doors, &st, ZERO, None).is_err());
+        let mut reused = c.arena.clone();
+        reused[36..40].copy_from_slice(&next.commitment());
+        reused[44..48].copy_from_slice(&next.history);
+        reused[104..108].copy_from_slice(&next.tags);
+        reused[10] = 1;
+        let mut retry = c;
+        retry.before = retry.after;
+        let exec = run(&retry, reused);
+        assert_ne!(exec.statement.outcome, SemOutcome::Ok);
+        let retry_pre = chain_from(retry.before.commitment(), &[AT.instance, AT.tx, AT.account, [AT.nonce, AT.slot, Kind::Scoped as u64, 0]]);
+        assert!(!exec.hash_ops.iter().any(|(_, root)| *root == retry_pre), "second use reached the receiver");
+
+        let mut trade = present(&p, &cred, &[0; 32], &subject, Some([9; 32]), [24; 32]).unwrap().statement;
+        let (c, next) = Candidate::door(PINS, AT, before, doors, &trade, [u64::from_le_bytes([33; 8]); 4], None).unwrap();
+        assert_eq!(next.tags, doors.tags);
+        refuses_omission(&c);
+        assert!(Candidate::door(PINS, AT, before, doors, &trade, ZERO, Some(&path)).is_err());
+        trade.bus_port_commit = [0; 32];
+        assert!(Candidate::door(PINS, AT, before, doors, &trade, ZERO, None).is_err());
+    }
+}

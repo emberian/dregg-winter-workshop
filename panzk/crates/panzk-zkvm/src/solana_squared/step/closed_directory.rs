@@ -233,10 +233,17 @@ impl Replay {
         Ok(Self { venue, expected, after, receipt, witness })
     }
 
+    /// The public observation vector and the emitted order's witness,
+    /// for the composite state program. This alone never authorizes an edit.
+    pub(in crate::solana_squared::step) fn opening(&self) -> Result<(Venue, &[u64]), String> {
+        self.venue.registration().check(&self.expected, &self.witness)?;
+        Ok((self.venue, &self.expected))
+    }
+
     /// Release the candidate state only if every row and both native
     /// commitment projections agree with the registered circuit.
     pub fn verify(self) -> Result<(Directory, Option<Receipt>), String> {
-        self.venue.registration().check(&self.expected, &self.witness)?;
+        self.opening()?;
         Ok((self.after, self.receipt))
     }
 }

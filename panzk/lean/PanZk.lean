@@ -179,6 +179,7 @@ import PanZk.Zkvm.SemVmHiddenRows
 import PanZk.Zkvm.SemVmHiddenSolanaSquared
 import PanZk.Zkvm.SolanaSquaredClosingTree
 import PanZk.Zkvm.SolanaSquaredClosingVenue
+import PanZk.Zkvm.SolanaSquaredDirectoryFrameSound
 import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.ClmmRangeLeg
