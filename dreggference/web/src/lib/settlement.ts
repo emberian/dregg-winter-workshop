@@ -20,13 +20,13 @@ export function takesActs(proved: boolean, mode: unknown): boolean {
 const labels = {
   l1_proof: "Settled in L1 batch proof",
   circuit_checked: "Verified by venue circuit",
-  committee_checked: "Committee-checked (not yet in L1 batch proof)",
+  unproved: "Outside the L1 batch proof",
 } satisfies Record<ProofMode, string>;
 
 const unprovedLabels = {
-  l1_proof: "L1 settled by committee (not proof)",
-  circuit_checked: "Verified by venue circuit (L1 settled by committee, not proof)",
-  committee_checked: "Committee-checked (L1 settled by committee, not proof)",
+  l1_proof: "No L1 settlement proof",
+  circuit_checked: "Verified by venue circuit (no L1 settlement proof)",
+  unproved: "No settlement proof",
 } satisfies Record<ProofMode, string>;
 
 /** A node reports how the venue settles. This says nothing about finality of a pending order.

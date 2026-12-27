@@ -109,7 +109,7 @@ export const words = (hex: string): U64[] => [0, 1, 2, 3].map(i => new U64("0x" 
 
 export type PendingFlow = { escrowCm: string; tick: number; price: string; size: string; kBuy: string; kSell: string };
 /** Present on newer nodes. An omitted mode makes no claim about settlement. */
-export type ProofMode = "l1_proof" | "circuit_checked" | "committee_checked";
+export type ProofMode = "l1_proof" | "circuit_checked" | "unproved";
 export type VenueStatus = { proofMode?: ProofMode; l1Proved?: boolean };
 export type VenueSettlement = VenueStatus & { venue: string; address: string };
 export type L1ProofsStatus = { room: string; target?: string; log_inv_rate?: number; venues?: { venue: string; vk: string }[] };

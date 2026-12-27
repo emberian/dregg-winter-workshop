@@ -640,7 +640,7 @@ test("an act on a venue with rights is sent only where the wallet signed what th
 
 });
 
-test("on a proof-settled network, Ledger refuses value-moving acts to committee_checked or legacy indicative_only venues before signing", async () => {
+test("on a proof-settled network, Ledger refuses value-moving acts to unproved or legacy indicative_only venues before signing", async () => {
   // Pure policy checks
   assertVenueProofMode({ proved: true }, "cpmm", "l1_proof");
   assertVenueProofMode({ proved: false }, "clmm", "circuit_checked");
@@ -648,9 +648,10 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
   // What a proof-settled network with custody reports of its private notes, whose spends its node refuses.
   assert.throws(() => assertVenueProofMode({ proved: true }, "flowCurve", "circuit_checked"), /Refusing to submit to flowCurve/);
   assert.throws(() => assertVenueProofMode({ proved: true }, "clmm", undefined), /does not report how it settles/);
-  assertVenueProofMode({ proved: false }, "hall", "committee_checked");
-  assertVenueProofMode({ proved: undefined }, "hall", "committee_checked");
-  assertVenueProofMode({ proved: true }, "hall", "committee_checked", { allowUnprovedVenues: true });
+  assertVenueProofMode({ proved: false }, "hall", "unproved");
+  assertVenueProofMode({ proved: undefined }, "hall", "unproved");
+  assertVenueProofMode({ proved: true }, "hall", "unproved", { allowUnprovedVenues: true });
+  assert.throws(() => assertVenueProofMode({ proved: true }, "hall", "unproved"), /Refusing to submit to hall/);
   assert.throws(() => assertVenueProofMode({ proved: true }, "hall", "committee_checked"), /Refusing to submit to hall/);
   assert.throws(() => assertVenueProofMode({ proved: true }, "rootBook", "indicative_only"), /Refusing to submit to rootBook/);
 
@@ -685,8 +686,8 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
     return { ledger, approvals: () => approvals, store };
   };
 
-  // Every committee_checked venue is rejected BEFORE wallet.approve is ever called on proved: true.
-  const blocked = setup(true, { pool: "committee_checked", clmm: "committee_checked", book: "committee_checked", ladder: "committee_checked", hall: "committee_checked", contract: "committee_checked" });
+  // Every unproved venue is rejected BEFORE wallet.approve is ever called on proved: true.
+  const blocked = setup(true, { pool: "unproved", clmm: "unproved", book: "unproved", ladder: "unproved", hall: "unproved", contract: "unproved" });
   await assert.rejects(blocked.ledger.order(false, 100n, 1n), /Refusing to submit to cpmm/);
   await assert.rejects(blocked.ledger.trade(null, false, 100n, 1n), /Refusing to submit to clmm/);
   await assert.rejects(blocked.ledger.trade(bookAddr, false, 100n, 1n), /Refusing to submit to orderbook/);
@@ -706,12 +707,12 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
     assert.equal(beside.approvals(), 0, "a venue that L1 is not shown must never reach wallet.approve");
   }
 
-  // An l1_proof venue proceeds to wallet.approve on proved: true (and committee_checked proceeds when dev override is set).
-  const allowed = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "circuit_checked", ladder: "l1_proof", hall: "committee_checked", contract: "committee_checked" });
+  // An l1_proof venue proceeds to wallet.approve on proved: true (and unproved proceeds when dev override is set).
+  const allowed = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "circuit_checked", ladder: "l1_proof", hall: "unproved", contract: "unproved" });
   await allowed.ledger.trade(null, false, 100n, 1n).catch(() => {});
   assert.ok(allowed.approvals() >= 1, "l1_proof clmm should reach wallet.approve");
 
-  const overridden = setup(true, { pool: "committee_checked", clmm: "committee_checked", book: "committee_checked", ladder: "committee_checked", hall: "committee_checked", contract: "committee_checked" }, { allowUnprovedVenues: true });
+  const overridden = setup(true, { pool: "unproved", clmm: "unproved", book: "unproved", ladder: "unproved", hall: "unproved", contract: "unproved" }, { allowUnprovedVenues: true });
   await overridden.ledger.trade(null, false, 100n, 1n).catch(() => {});
   assert.ok(overridden.approvals() >= 1, "dev override should allow unproved venue in tests");
 
@@ -830,7 +831,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
 
 test("takeName with v2 options gates directoryV2 proofMode and submits signed Op::Register to /names/v2/submit", async () => {
   const dirKey = "ab".repeat(32);
-  let submitted = null, approvedReq = null, mode = "committee_checked", fee = "101";
+  let submitted = null, approvedReq = null, mode = "unproved", fee = "101";
   const net = {
     batches: 2,
     state: { venueProofs: [{ venue: "directoryV2", address: dirKey, proofMode: mode }] },
@@ -869,7 +870,7 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
   };
   const ledger = new Ledger(wallet, { find: async () => null });
 
-  // Refused on proved: true while directoryV2 reports committee_checked (before wallet.approve!).
+  // Refused on proved: true while directoryV2 reports unproved (before wallet.approve!).
   await assert.rejects(ledger.takeName("alice", { mode: "scoped_public" }), /Refusing to submit to directoryV2/);
   assert.equal(approvedReq, null);
 
