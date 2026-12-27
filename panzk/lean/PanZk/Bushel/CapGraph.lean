@@ -599,6 +599,51 @@ theorem invokeViaSlot_sliceHi_lt (S : CapSys) (hfit : SlicesFit S) (actor : Prin
   rw [← hg]
   exact hfit actor slot c hc
 
+/-- Endow the slots in order, as in `CapTable::genesis`. The node has depth 16 with
+four leaves per slot. The word addition must not carry out of bit 63. -/
+def endow (S : CapSys) : List (PrincipalId × UInt32 × AuthGrant) → Option CapSys
+  | [] => some S
+  | (a, slot, g) :: rest =>
+    if g.holder = a ∧ slot.toNat < 2 ^ 14 ∧ (S.nodes a slot.toNat).isNone = true ∧
+        g.offset.toNat ≤ (g.offset + g.cap).toNat then
+      endow (S.put a slot.toNat ⟨S.next, [], g⟩) rest
+    else none
+
+def genesis (es : List (PrincipalId × UInt32 × AuthGrant)) : Option CapSys :=
+  endow ⟨fun _ _ => none, 0⟩ es
+
+theorem genesis_slicesFit {es : List (PrincipalId × UInt32 × AuthGrant)} {S : CapSys}
+    (ok : genesis es = some S) : SlicesFit S := by
+  suffices aux : ∀ (xs : List (PrincipalId × UInt32 × AuthGrant)) (A : CapSys),
+      SlicesFit A → endow A xs = some S → SlicesFit S from
+    aux es ⟨fun _ _ => none, 0⟩ (fun _ _ _ h => nomatch h) ok
+  intro xs
+  induction xs with
+  | nil => intro A fit h; cases h; exact fit
+  | cons x xs ih =>
+    obtain ⟨a, slot, g⟩ := x
+    intro A fit h
+    rw [endow] at h
+    split at h
+    · rename_i passed
+      refine ih _ (fun b j c hc => ?_) h
+      rcases put_nodes _ _ _ _ _ _ _ hc with ⟨_, _, rfl⟩ | old
+      · have lo := passed.2.2.2
+        rw [BitVec.toNat_add] at lo
+        have := g.offset.isLt
+        have := g.cap.isLt
+        show g.offset.toNat + g.cap.toNat < 2 ^ 64
+        omega
+      · exact fit b j c old
+    · cases h
+
+/-- A returned grant can supply the no-wrap field of `slotCtx` after any number of turns. -/
+theorem endowed_invoke_sliceHi_lt {es : List (PrincipalId × UInt32 × AuthGrant)} {S : CapSys}
+    (ok : genesis es = some S) (turns : List CapTurn) (actor : PrincipalId) (slot : Nat)
+    (t : Target) (bit : Nat) (g : AuthGrant) (h : (S.run turns).invokeViaSlot actor slot t bit = some g) :
+    g.sliceHi < 2 ^ 64 :=
+  invokeViaSlot_sliceHi_lt _ (run_slicesFit turns S (genesis_slicesFit ok)) actor slot t bit g h
+
 /-! ## Slots and call contexts -/
 
 /-- The call context of an object that presents the grant of one of its slots. -/

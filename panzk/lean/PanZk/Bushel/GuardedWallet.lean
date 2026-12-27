@@ -280,6 +280,12 @@ def releaseOk (H : Bytes → Nat) (g : GuardianRec) (lane : Nat) (r : Release) :
     r.index < g.count ∧ ∀ o ∈ r.path, o < word) &&
     decide (climb H r.path r.index g.count (H (releaseLeaf H g lane r)) = some g.root)
 
+/-- The event name used by an accepted release is losslessly encoded by `Tag.bytes`. -/
+theorem release_tag_fits {H : Bytes → Nat} {g : GuardianRec} {lane : Nat} {r : Release}
+    (h : releaseOk H g lane r = true) : (eventOf g lane).Fits := by
+  simp only [releaseOk, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1.2.1
+
 /-- What checking a release hashes. -/
 def releaseAsks (H : Bytes → Nat) (g : GuardianRec) (lane : Nat) (r : Release) : List Bytes :=
   r.seed :: releaseLeaf H g lane r :: climbed H r.path r.index (H (releaseLeaf H g lane r))
@@ -303,9 +309,10 @@ theorem release_sound {H : Bytes → Nat} (hH : ∀ b, H b < word) {g : Guardian
     (C : Commits H g es Q) {lane : Nat} {r : Release} (h : releaseOk H g lane r = true) :
     (∃ e ∈ es, e.tag = eventOf g lane ∧ e.seedHash = H r.seed ∧ e.keyHash = r.keyHash) ∨
       Broken H (releaseAsks H g lane r ++ Q) := by
+  have fit := release_tag_fits h
   obtain ⟨Q', T, rfl⟩ := C.tree
   simp only [releaseOk, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨-, fit, -, hk, hi, hp⟩, hc⟩ := h
+  obtain ⟨⟨-, -, -, hk, hi, hp⟩, hc⟩ := h
   have hlen : (es.map fun e => H (e.leaf g.member)).length = g.count := by rw [List.length_map, C.count]
   rw [← hlen] at hi hc
   rcases climb_sound hH T _ _ _ hi (fun x hx => by obtain ⟨e, _, rfl⟩ := List.mem_map.1 hx; exact hH _) (hH _) hp hc with e | bad
@@ -783,6 +790,68 @@ theorem policy_of_key {D : Bytes → Dsig.Digest50} {P Q : Policy} (hP : P.Fits)
     simp only at e1 e2 e3 e4
     rw [e1, e2, e3, e4]
   · exact .inr bad
+
+/-- Reject a field if reading its emitted bytes changes the value. -/
+def exactLE (width n : Nat) : Bool := num (le width n) == n
+
+theorem lt_of_exactLE {width n : Nat} (h : exactLE width n = true) : n < 256 ^ width := by
+  have e : num (le width n) = n := beq_iff_eq.mp h
+  have b := num_lt (le width n)
+  rwa [e, le_length] at b
+
+mutual
+def Formula.encodable : Formula → Bool
+  | .guardian i | .after i => exactLE 8 i
+  | .thr k cs => exactLE 8 k && exactLE 8 cs.length && encodableList cs
+
+def encodableList : List Formula → Bool
+  | [] => true
+  | f :: fs => Formula.encodable f && encodableList fs
+end
+
+mutual
+theorem formula_fits_of_encodable : ∀ f, Formula.encodable f = true → FormulaFits f
+  | .guardian _, h | .after _, h => lt_of_exactLE h
+  | .thr k cs, h => by
+    simp only [Formula.encodable, Bool.and_eq_true] at h
+    exact ⟨lt_of_exactLE h.1.1, lt_of_exactLE h.1.2, formulas_fit_of_encodable cs h.2⟩
+
+theorem formulas_fit_of_encodable : ∀ fs, encodableList fs = true → FormulasFit fs
+  | [], _ => trivial
+  | f :: fs, h => by
+    simp only [encodableList, Bool.and_eq_true] at h
+    exact ⟨formula_fits_of_encodable f h.1, formulas_fit_of_encodable fs h.2⟩
+end
+
+/-- Key admission for the 50-byte poster format. Check the length prefixes as well as the
+fields, since posters are concatenated without individual delimiters. -/
+def Policy.key? (D : Bytes → Dsig.Digest50) (P : Policy) : Option Dsig.Digest50 :=
+  let guards := P.guardians.all fun g =>
+    exactLE 4 g.member && exactLE 8 g.chainId && exactLE 8 g.epoch && exactLE 4 g.count && exactLE 32 g.root
+  if exactLE 8 P.guardians.length && guards && exactLE 8 P.posters.length &&
+      P.posters.all (fun d => d.length == 50) && Formula.encodable P.recovery && exactLE 8 P.delay
+  then some (D P.bytes) else none
+
+theorem Policy.key?_spec {D : Bytes → Dsig.Digest50} {P : Policy} {key : Dsig.Digest50}
+    (h : P.key? D = some key) : P.Fits ∧ D P.bytes = key := by
+  unfold Policy.key? at h
+  dsimp only at h
+  split at h
+  · rename_i ok
+    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at ok
+    obtain ⟨⟨⟨⟨⟨ng, gs⟩, np⟩, ps⟩, recov⟩, delay⟩ := ok
+    refine ⟨⟨⟨lt_of_exactLE ng, ?_⟩, ⟨lt_of_exactLE np, ps⟩,
+      formula_fits_of_encodable _ recov, lt_of_exactLE delay⟩, Option.some.inj h⟩
+    intro g hg
+    obtain ⟨⟨⟨⟨a, b⟩, c⟩, d⟩, e⟩ := gs g hg
+    exact ⟨lt_of_exactLE a, lt_of_exactLE b, lt_of_exactLE c, lt_of_exactLE d, lt_of_exactLE e⟩
+  · cases h
+
+theorem policy_of_admitted_key {D : Bytes → Dsig.Digest50} {P Q : Policy} {key : Dsig.Digest50}
+    (p : P.key? D = some key) (q : Q.key? D = some key) : P = Q ∨ Broken D [P.bytes, Q.bytes] := by
+  obtain ⟨hp, ep⟩ := Policy.key?_spec p
+  obtain ⟨hq, eq⟩ := Policy.key?_spec q
+  exact policy_of_key hp hq (ep.trans eq.symm)
 
 /-! ## In the kernel -/
 
