@@ -76,7 +76,8 @@ pub fn room() -> SemTileCounts {
     let most = |x: &mut usize, n: usize| *x = n.max(*x);
     most(&mut room.activations[0], 4);
     most(&mut room.activations[4], 64);
-    most(&mut room.activations[7], 4_096);
+    // The parent batch and two child ledgers each need 1,441 word checks in the open room.
+    most(&mut room.activations[7], 4_608);
     most(&mut room.activations[8], 12);
     room.activations.truncate(9);
     room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3]);
