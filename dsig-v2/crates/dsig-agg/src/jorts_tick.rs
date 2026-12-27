@@ -169,8 +169,35 @@ mod tests {
         moved[1].message[0] ^= 1;
         let other = TickStatement { members: vec![TickMember::Jorts(moved)], ..stmt.clone() };
         assert!(check_direct(&wired_calls(&other, &hints).unwrap(), &table, inputs.len()).is_err());
-        let twice = TickStatement { members: vec![TickMember::Jorts(vec![claims[0].clone()]); 2], ..stmt };
+        let twice = TickStatement { members: vec![TickMember::Jorts(vec![claims[0].clone()]); 2], ..stmt.clone() };
         assert!(wired_calls(&twice, &[hints[0].clone(), hints[0].clone()]).is_err());
+        // Tampered claim seed or leaf must fail graph verification against the honest trace.
+        let mut bad_seed = claims.clone();
+        bad_seed[0].seed[0] ^= 1;
+        let other = TickStatement { members: vec![TickMember::Jorts(bad_seed)], ..stmt.clone() };
+        assert!(check_direct(&wired_calls(&other, &hints).unwrap(), &table, inputs.len()).is_err());
+        let mut bad_leaf = claims.clone();
+        bad_leaf[0].leaf ^= 1;
+        let other = TickStatement { members: vec![TickMember::Jorts(bad_leaf)], ..stmt.clone() };
+        assert!(wired_calls(&other, &hints).is_err());
+        // Forged Hint encoding (wrong target sum) and out-of-range grind counter must be rejected.
+        let TickHint::Jorts(mut bad_hint) = hints[0].clone() else { unreachable!() };
+        bad_hint.encoding = [0; 32];
+        assert!(wired_calls(&stmt, &[TickHint::Jorts(bad_hint), hints[1].clone()]).is_err());
+        let TickHint::Jorts(mut bad_ctr) = hints[0].clone() else { unreachable!() };
+        bad_ctr.counter = P.grind_limit();
+        assert!(wired_calls(&stmt, &[TickHint::Jorts(bad_ctr), hints[1].clone()]).is_err());
+        // Tampered wire bytes (chain opening, Merkle sibling, wrong leaf, truncated wire) must be rejected.
+        let mut flipped_chain = signatures[0].clone();
+        flipped_chain[40] ^= 1;
+        assert!(trace(&claims[0], &flipped_chain).is_none());
+        let mut flipped_sib = signatures[0].clone();
+        *flipped_sib.last_mut().unwrap() ^= 1;
+        assert!(trace(&claims[0], &flipped_sib).is_none());
+        let mut wrong_leaf_claim = claims[0].clone();
+        wrong_leaf_claim.leaf ^= 1;
+        assert!(Hint::of(&wrong_leaf_claim, &signatures[0]).is_none());
+        assert!(Hint::of(&claims[0], &signatures[0][..signatures[0].len() - 1]).is_none());
     }
 
     #[test]
@@ -191,6 +218,18 @@ mod tests {
             assert!(verify_wired_tick(&wrong, &proof).is_err());
             let mut changed = claims[..n].to_vec();
             changed[0].root[0] ^= 1;
+            wrong = TickStatement { members: vec![TickMember::Jorts(changed)], ..stmt.clone() };
+            assert!(verify_wired_tick(&wrong, &proof).is_err());
+            let mut changed = claims[..n].to_vec();
+            changed[0].seed[0] ^= 1;
+            wrong = TickStatement { members: vec![TickMember::Jorts(changed)], ..stmt.clone() };
+            assert!(verify_wired_tick(&wrong, &proof).is_err());
+            let mut changed = claims[..n].to_vec();
+            changed[0].message[0] ^= 1;
+            wrong = TickStatement { members: vec![TickMember::Jorts(changed)], ..stmt.clone() };
+            assert!(verify_wired_tick(&wrong, &proof).is_err());
+            let mut changed = claims[..n].to_vec();
+            changed[0].leaf ^= 1;
             wrong = TickStatement { members: vec![TickMember::Jorts(changed)], ..stmt };
             assert!(verify_wired_tick(&wrong, &proof).is_err());
         }
