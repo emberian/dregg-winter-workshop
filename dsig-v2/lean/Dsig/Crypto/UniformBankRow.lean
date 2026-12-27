@@ -10,7 +10,7 @@ checks three public conditions on the table-order batch point `r` and
 opened fiber indices `queries`:
 
 1. `pad_row_rank(r, queries) == E::BITS`: the 64 binary scalings of one
-   row's pad-null basis span all 320 bits of `BinExt320` under `padEval`
+   row's pad-null basis span all bits of the challenge field under `padEval`
    at `r[0 .. 6 + padBits]`.
 2. High word coordinates `r[6 + padBits .. 6 + rowBits]` avoid `1`, so
    the common pad-block factor `∏ (1 - r)` is invertible.
@@ -18,7 +18,7 @@ opened fiber indices `queries`:
    the single aligned uniform block's selector `∏ r` is invertible.
 
 This module proves that conditions (1) and (2) yield `PadKernelReachesCoupling`
-on the `5 * B` limbs of the bank rows' folded scalars (independently of table
+on the `words * B` limbs of the bank rows' folded scalars (independently of table
 height), and that cancelling those bank-row folds together with (3) and a
 preserved final evaluation forces every claim-batch round message `(c0, c2)`
 in all `2 * bitVars` rounds to zero. -/
@@ -37,40 +37,69 @@ local instance : Lean.Grind.Field GF2 := PadsInterpolation.fieldOfLawfulField GF
 /-- `log2` of a row's words (`UniformPlan::row_bits`). -/
 def rowBits (p : Row) : Nat := p.bitVars - 6 - PadRows.f0 p
 
-/-- The single `BinExt320` scalar obtained by folding all `6 + rowBits` bit
+/-- Place a single row vector `p` in row `u`, zero elsewhere. -/
+def rowTable (u : Nat) (p : Nat → GF2_64) : Table :=
+  fun idx => if idx.1 = u then p idx.2 else 0
+
+/-- Binary-scaled pad-null columns: `GF2_64(1 << (j % 64)) * ν(j / 64)`. -/
+def scaledPad (ν : Nat → Nat → GF2_64) (j y : Nat) : GF2_64 :=
+  CosetZkBaseFold.gf64StdBasis (j % 64) * ν (j / 64) y
+
+/-- Binary combination of `d` scaled pad-null vectors. -/
+def combinePad (ν : Nat → Nat → GF2_64) (a : Nat → GF2) : Nat → Nat → GF2_64
+  | 0, _ => 0
+  | d + 1, y =>
+    if GF2.toBool (a d) then combinePad ν a d y + scaledPad ν d y else combinePad ν a d y
+
+theorem combinePad_support (ν : Nat → Nat → GF2_64) (a : Nat → GF2) (w : Nat)
+    (hν : ∀ j y, w ≤ y → ν j y = 0) :
+    ∀ d y, w ≤ y → combinePad ν a d y = 0
+  | 0, _, _ => rfl
+  | d + 1, y, hy => by
+    simp only [combinePad]
+    split
+    · rw [combinePad_support ν a w hν d y hy, scaledPad, hν _ y hy]
+      grind
+    · exact combinePad_support ν a w hν d y hy
+
+namespace AtWidth
+
+variable {tier : ExtWidth}
+
+/-- The single `tier.E` scalar obtained by folding all `6 + rowBits` bit
 and word variables of row `u` at `B.point`. -/
-def rowFold (B : Batch.Inputs) (x : Table) (u : Nat) : BinExt320 :=
-  foldAll (tableBits B.plan x) (B.point.toList.take (6 + rowBits B.plan)) u
+def rowFold (B : Batch.InputsAt tier) (x : Table) (u : Nat) : tier.E :=
+  foldAll (tableBitsAt tier B.plan x) (B.point.toList.take (6 + rowBits B.plan)) u
 
 /-- The bit-level MLE of one row's pad block on `B.point[0 .. 6 + padBits]`
 (`crate::poly::mle_eval_bits(&scaled, &point[..6 + s])`). -/
-def padEval (B : Batch.Inputs) (p : Nat → GF2_64) : BinExt320 :=
+def padEval (B : Batch.InputsAt tier) (p : Nat → GF2_64) : tier.E :=
   mle (fun i => bitVal ((p (i / 64)).val.testBit (i % 64)))
     (B.point.toList.take (6 + PadRows.width B.plan))
 
 /-- Product `∏_{r ∈ rs} (1 - r)`, the high-word factor of a pad block (`y < 2^s`). -/
-def highWordFactor : List BinExt320 → BinExt320
+def highWordFactor : List tier.E → tier.E
   | [] => one
   | r :: rs => mul (sub one r) (highWordFactor rs)
 
 /-- Product `∏_{r ∈ rs} r`, the top-row selector of the last aligned `J`-row uniform block. -/
-def topRowFactor : List BinExt320 → BinExt320
+def topRowFactor : List tier.E → tier.E
   | [] => one
   | r :: rs => mul r (topRowFactor rs)
 
-private theorem twice (a : BinExt320) : add a a = zero := by
+private theorem twice (a : tier.E) : add a a = zero := by
   apply extBit_inj
   intro k _
   rw [extBit_add, extBit_zero, Bool.xor_self]
 
-private theorem sub_one_ne_zero {r : BinExt320} (h : r ≠ one) : sub one r ≠ zero := by
+private theorem sub_one_ne_zero {r : tier.E} (h : r ≠ one) : sub one r ≠ zero := by
   intro hz
   apply h
   have e := congrArg (fun x => add x r) hz
   rw [sub_eq_add_neg, add_assoc, add_left_neg, add_zero, zero_add] at e
   exact e.symm
 
-theorem highWordFactor_ne_zero : ∀ (rs : List BinExt320),
+theorem highWordFactor_ne_zero : ∀ (rs : List tier.E),
     (∀ r ∈ rs, r ≠ one) → highWordFactor rs ≠ zero
   | [], _ => fun h => LawfulIntegralDomain.zero_ne_one h.symm
   | r :: rs, h =>
@@ -78,7 +107,7 @@ theorem highWordFactor_ne_zero : ∀ (rs : List BinExt320),
       (sub_one_ne_zero (h r List.mem_cons_self))
       (highWordFactor_ne_zero rs fun x hx => h x (List.mem_cons_of_mem _ hx))
 
-theorem topRowFactor_ne_zero : ∀ (rs : List BinExt320),
+theorem topRowFactor_ne_zero : ∀ (rs : List tier.E),
     (∀ r ∈ rs, r ≠ zero) → topRowFactor rs ≠ zero
   | [], _ => fun h => LawfulIntegralDomain.zero_ne_one h.symm
   | r :: rs, h =>
@@ -86,39 +115,27 @@ theorem topRowFactor_ne_zero : ∀ (rs : List BinExt320),
       (h r List.mem_cons_self)
       (topRowFactor_ne_zero rs fun x hx => h x (List.mem_cons_of_mem _ hx))
 
-private theorem folded_add (x y : Nat → BinExt320) : ∀ rs : List BinExt320,
+private theorem folded_add (x y : Nat → tier.E) : ∀ rs : List tier.E,
     foldAll (fun j => add (x j) (y j)) rs = fun j => add (foldAll x rs j) (foldAll y rs j)
   | [] => rfl
   | r :: rs => by
     simp only [foldAll, foldLow_add]
     exact folded_add (foldLow x r) (foldLow y r) rs
 
-private theorem tableBits_add (p : Row) (x y : Table) :
-    tableBits p (OpeningMask.add x y) = fun i => add (tableBits p x i) (tableBits p y i) := by
-  funext i
-  let j := p.bitVars - 6 - PadRows.f0 p
-  let a := OpeningShipped.flat j x (i / 64)
-  let b := OpeningShipped.flat j y (i / 64)
-  change bitVal ((a.val ^^^ b.val).testBit (i % 64)) =
-    add (bitVal (a.val.testBit (i % 64))) (bitVal (b.val.testBit (i % 64)))
-  rw [Nat.testBit_xor]
-  cases a.val.testBit (i % 64) <;> cases b.val.testBit (i % 64) <;>
-    simp [bitVal, twice, LawfulCommRing.zero_add (R := BinExt320), LawfulCommRing.add_zero (R := BinExt320)]
-
-theorem rowFold_add (B : Batch.Inputs) (x y : Table) (u : Nat) :
+theorem rowFold_add (B : Batch.InputsAt tier) (x y : Table) (u : Nat) :
     rowFold B (OpeningMask.add x y) u = add (rowFold B x u) (rowFold B y u) := by
   unfold rowFold
   rw [tableBits_add]
   exact congrFun (folded_add _ _ _) u
 
-theorem rowFold_zero (B : Batch.Inputs) (u : Nat) :
+theorem rowFold_zero (B : Batch.InputsAt tier) (u : Nat) :
     rowFold B OpeningMask.zero u = zero := by
   have h := rowFold_add B OpeningMask.zero OpeningMask.zero u
   rw [OpeningMask.add_zero_zero, twice] at h
   exact h
 
 /-- `rowFold B x u` reads only row `u` of `x`. -/
-theorem rowFold_congr_row (B : Batch.Inputs) {x y : Table} {u : Nat}
+theorem rowFold_congr_row (B : Batch.InputsAt tier) {x y : Table} {u : Nat}
     (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
     (h : ∀ w, w < 2 ^ rowBits B.plan → x (u, w) = y (u, w)) :
     rowFold B x u = rowFold B y u := by
@@ -129,7 +146,7 @@ theorem rowFold_congr_row (B : Batch.Inputs) {x y : Table} {u : Nat}
   have hlen : (B.point.toList.take (6 + rowBits B.plan)).length = 6 + rowBits B.plan := by
     simp [Nat.min_eq_left fit]
   rw [hlen] at hlo ⊢
-  unfold tableBits OpeningShipped.flat
+  unfold tableBitsAt OpeningShipped.flat
   change bitVal ((x (((lo + 2 ^ (6 + rowBits B.plan) * u) / 64) / 2 ^ rowBits B.plan,
       ((lo + 2 ^ (6 + rowBits B.plan) * u) / 64) % 2 ^ rowBits B.plan)).val.testBit _) =
     bitVal ((y (((lo + 2 ^ (6 + rowBits B.plan) * u) / 64) / 2 ^ rowBits B.plan,
@@ -145,7 +162,7 @@ theorem rowFold_congr_row (B : Batch.Inputs) {x y : Table} {u : Nat}
     Nat.add_mul_div_right _ _ (Nat.two_pow_pos _), Nat.div_eq_of_lt hlo64, Nat.zero_add,
     Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hlo64, h _ hlo64]
 
-private theorem mle_at_zero_only : ∀ (rs : List BinExt320) (f : Nat → BinExt320),
+private theorem mle_at_zero_only : ∀ (rs : List tier.E) (f : Nat → tier.E),
     (∀ i, 0 < i → i < 2 ^ rs.length → f i = zero) →
     mle f rs = mul (highWordFactor rs) (f 0)
   | [], f, _ => by
@@ -167,7 +184,7 @@ private theorem mle_at_zero_only : ∀ (rs : List BinExt320) (f : Nat → BinExt
       have h1 : f (2 * i + 1) = zero := hz (2 * i + 1) (by omega) (by omega)
       rw [h0, h1, sub_self, mul_zero, add_zero]
 
-private theorem mle_at_last_only : ∀ (rs : List BinExt320) (f : Nat → BinExt320),
+private theorem mle_at_last_only : ∀ (rs : List tier.E) (f : Nat → tier.E),
     (∀ i, i + 1 < 2 ^ rs.length → f i = zero) →
     mle f rs = mul (topRowFactor rs) (f (2 ^ rs.length - 1))
   | [], f, _ => by
@@ -188,13 +205,9 @@ private theorem mle_at_last_only : ∀ (rs : List BinExt320) (f : Nat → BinExt
       have h1 : f (2 * i + 1) = zero := hz (2 * i + 1) (by omega)
       rw [h0, h1, sub_self, mul_zero, add_zero]
 
-/-- Place a single row vector `p` in row `u`, zero elsewhere. -/
-def rowTable (u : Nat) (p : Nat → GF2_64) : Table :=
-  fun idx => if idx.1 = u then p idx.2 else 0
-
 /-- Folding a pad-block vector in row `u` factors into the common high-word
 product times the low-point `padEval`. -/
-theorem rowFold_padBlock (B : Batch.Inputs) (u v : Nat) (p : Nat → GF2_64)
+theorem rowFold_padBlock (B : Batch.InputsAt tier) (u v : Nat) (p : Nat → GF2_64)
     (hp : ∀ y, 2 ^ PadRows.width B.plan ≤ y → p y = 0)
     (hw : PadRows.width B.plan ≤ rowBits B.plan)
     (fit : 6 + rowBits B.plan ≤ B.plan.bitVars) :
@@ -246,7 +259,7 @@ theorem rowFold_padBlock (B : Batch.Inputs) (u v : Nat) (p : Nat → GF2_64)
       have hlo64 : lo / 64 < 2 ^ rowBits B.plan := by
         rw [hpow] at hlo_lt
         exact Nat.div_lt_of_lt_mul hlo_lt
-      unfold tableBits OpeningShipped.flat
+      unfold tableBitsAt OpeningShipped.flat
       change bitVal ((rowTable u p (((lo + 2 ^ (rsLo ++ rsHi).length * u) / 64) / 2 ^ rowBits B.plan,
           ((lo + 2 ^ (rsLo ++ rsHi).length * u) / 64) % 2 ^ rowBits B.plan)).val.testBit
             ((lo + 2 ^ (rsLo ++ rsHi).length * u) % 64)) = _
@@ -255,7 +268,7 @@ theorem rowFold_padBlock (B : Batch.Inputs) (u v : Nat) (p : Nat → GF2_64)
         Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hlo64]
       simp [rowTable]
     · intro hi hhi hhi_lt
-      rw [← mle_const (zero : BinExt320) rsLo]
+      rw [← mle_const (zero : tier.E) rsLo]
       apply mle_congr
       intro lo hlo
       rw [hlenLo] at hlo ⊢
@@ -284,7 +297,7 @@ theorem rowFold_padBlock (B : Batch.Inputs) (u v : Nat) (p : Nat → GF2_64)
         rw [hpowS, Nat.mul_assoc, Nat.add_mul_div_left _ _ (by decide : 0 < 64)]
         have := Nat.le_mul_of_pos_right (2 ^ PadRows.width B.plan) hhi
         omega
-      unfold tableBits OpeningShipped.flat
+      unfold tableBitsAt OpeningShipped.flat
       change bitVal ((rowTable u p (((lo + 2 ^ (6 + PadRows.width B.plan) * hi + 2 ^ (rsLo ++ rsHi).length * u) / 64) / 2 ^ rowBits B.plan,
           ((lo + 2 ^ (6 + PadRows.width B.plan) * hi + 2 ^ (rsLo ++ rsHi).length * u) / 64) % 2 ^ rowBits B.plan)).val.testBit _) = zero
       rw [hdiv64, Nat.mul_comm (2 ^ rowBits B.plan) u,
@@ -299,21 +312,11 @@ theorem rowFold_padBlock (B : Batch.Inputs) (u v : Nat) (p : Nat → GF2_64)
     · intro w _
       simp [rowTable, hvu, OpeningMask.zero]
 
-/-- Binary-scaled pad-null columns: `GF2_64(1 << (j % 64)) * ν(j / 64)`. -/
-def scaledPad (ν : Nat → Nat → GF2_64) (j y : Nat) : GF2_64 :=
-  CosetZkBaseFold.gf64StdBasis (j % 64) * ν (j / 64) y
-
-/-- The `320 × (64 * d)` binary matrix checked by `UniformPlan::pad_row_rank`. -/
-def padRowMatrix (B : Batch.Inputs) (ν : Nat → Nat → GF2_64) (i j : Nat) : GF2 :=
+/-- The `tier.bits × d` binary matrix checked by `UniformPlan::pad_row_rank`. -/
+def padRowMatrix (B : Batch.InputsAt tier) (ν : Nat → Nat → GF2_64) (i j : Nat) : GF2 :=
   GF2.ofBool (extBit (padEval B (scaledPad ν j)) i)
 
-/-- Binary combination of `d` scaled pad-null vectors. -/
-def combinePad (ν : Nat → Nat → GF2_64) (a : Nat → GF2) : Nat → Nat → GF2_64
-  | 0, _ => 0
-  | d + 1, y =>
-    if GF2.toBool (a d) then combinePad ν a d y + scaledPad ν d y else combinePad ν a d y
-
-private theorem padEval_add (B : Batch.Inputs) (p q : Nat → GF2_64) :
+private theorem padEval_add (B : Batch.InputsAt tier) (p q : Nat → GF2_64) :
     padEval B (fun y => p y + q y) = add (padEval B p) (padEval B q) := by
   unfold padEval
   rw [← mle_add]
@@ -323,16 +326,16 @@ private theorem padEval_add (B : Batch.Inputs) (p q : Nat → GF2_64) :
     add (bitVal ((p (i / 64)).val.testBit (i % 64))) (bitVal ((q (i / 64)).val.testBit (i % 64)))
   rw [Nat.testBit_xor]
   cases (p (i / 64)).val.testBit (i % 64) <;> cases (q (i / 64)).val.testBit (i % 64) <;>
-    simp [bitVal, twice, LawfulCommRing.zero_add (R := BinExt320), LawfulCommRing.add_zero (R := BinExt320)]
+    simp [bitVal, twice, LawfulCommRing.zero_add (R := tier.E), LawfulCommRing.add_zero (R := tier.E)]
 
-private theorem padEval_zero (B : Batch.Inputs) :
+private theorem padEval_zero (B : Batch.InputsAt tier) :
     padEval B (fun _ => (0 : GF2_64)) = zero := by
   have h := padEval_add B (fun _ => 0) (fun _ => 0)
   have hz : (fun y : Nat => (0 : GF2_64) + 0) = fun _ => 0 := funext fun _ => by grind
   rw [hz, twice] at h
   exact h
 
-theorem padEval_combine (B : Batch.Inputs) (ν : Nat → Nat → GF2_64) (a : Nat → GF2) (i : Nat) :
+theorem padEval_combine (B : Batch.InputsAt tier) (ν : Nat → Nat → GF2_64) (a : Nat → GF2) (i : Nat) :
     ∀ d, GF2.ofBool (extBit (padEval B (combinePad ν a d)) i) =
       psum d (fun j => padRowMatrix B ν i j * a j)
   | 0 => by
@@ -355,35 +358,24 @@ theorem padEval_combine (B : Batch.Inputs) (ν : Nat → Nat → GF2_64) (a : Na
       cases extBit (padEval B (combinePad ν a d)) i <;>
         cases extBit (padEval B (scaledPad ν d)) i <;> rfl
 
-theorem combinePad_support (ν : Nat → Nat → GF2_64) (a : Nat → GF2) (w : Nat)
-    (hν : ∀ j y, w ≤ y → ν j y = 0) :
-    ∀ d y, w ≤ y → combinePad ν a d y = 0
-  | 0, _, _ => rfl
-  | d + 1, y, hy => by
-    simp only [combinePad]
-    split
-    · rw [combinePad_support ν a w hν d y hy, scaledPad, hν _ y hy]
-      grind
-    · exact combinePad_support ν a w hν d y hy
-
-/-- Full binary rank (`320` pivots) on `padRowMatrix` plus invertible high-word
-factors means one row's pad kernel hits any `BinExt320` value under `rowFold`. -/
-theorem padRow_surjective_of_pivots (B : Batch.Inputs) (ν : Nat → Nat → GF2_64) (d : Nat)
+/-- Full binary rank (`tier.bits` pivots) on `padRowMatrix` plus invertible high-word
+factors means one row's pad kernel hits any `tier.E` value under `rowFold`. -/
+theorem padRow_surjective_of_pivots (B : Batch.InputsAt tier) (ν : Nat → Nat → GF2_64) (d : Nat)
     (hν : ∀ j y, 2 ^ PadRows.width B.plan ≤ y → ν j y = 0)
     (hw : PadRows.width B.plan ≤ rowBits B.plan)
     (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
     (hiNe : ∀ r ∈ (B.point.toList.drop (6 + PadRows.width B.plan)).take
       (rowBits B.plan - PadRows.width B.plan), r ≠ one)
-    (pivot : (RowRank.eliminate 320 d (padRowMatrix B ν)).2.length = 320)
-    (u : Nat) (target : BinExt320) :
+    (pivot : (RowRank.eliminate tier.bits d (padRowMatrix B ν)).2.length = tier.bits)
+    (u : Nat) (target : tier.E) :
     ∃ a : Nat → GF2,
       ∀ v, rowFold B (rowTable u (combinePad ν a d)) v = if v = u then target else zero := by
   let rsHi := (B.point.toList.drop (6 + PadRows.width B.plan)).take
     (rowBits B.plan - PadRows.width B.plan)
   have hfac : highWordFactor rsHi ≠ zero := highWordFactor_ne_zero rsHi hiNe
-  let pre : BinExt320 := mul (LawfulField.inv (highWordFactor rsHi)) target
-  let y (i : Fin 320) : GF2 := GF2.ofBool (extBit pre i.val)
-  obtain ⟨a, ha⟩ := coupling_solve (by decide : (2 : GF2) = 0) 320 d (padRowMatrix B ν) pivot y
+  let pre : tier.E := mul (LawfulField.inv (highWordFactor rsHi)) target
+  let y (i : Fin tier.bits) : GF2 := GF2.ofBool (extBit pre i.val)
+  obtain ⟨a, ha⟩ := coupling_solve (by decide : (2 : GF2) = 0) tier.bits d (padRowMatrix B ν) pivot y
   let b (j : Nat) : GF2 := if h : j < d then a ⟨j, h⟩ else 0
   refine ⟨b, fun v => ?_⟩
   rw [rowFold_padBlock B u v _ (combinePad_support ν b _ hν d) hw fit]
@@ -393,7 +385,7 @@ theorem padRow_surjective_of_pivots (B : Batch.Inputs) (ν : Nat → Nat → GF2
     have hpe : padEval B (combinePad ν b d) = pre := by
       apply extBit_inj
       intro k hk
-      change k < 320 at hk
+      change k < tier.bits at hk
       have h1 := padEval_combine B ν b k d
       have h2 := ha ⟨k, hk⟩
       have hsum : rsum d (fun j => padRowMatrix B ν k j.val * a j) =
@@ -409,19 +401,24 @@ theorem padRow_surjective_of_pivots (B : Batch.Inputs) (ν : Nat → Nat → GF2
     rw [← mul_assoc, LawfulField.mul_inv_cancel _ hfac, one_mul]
   · rw [ite_eq_right hvu, ite_eq_right hvu]
 
-/-- The `5 * B_rows` `GF2_64` limbs of the row-folded scalars of bank rows `0 .. B_rows - 1`. -/
-def bankRowLimbs (B : Batch.Inputs) (B_rows : Nat) (x : Table) (i : Fin (5 * B_rows)) : GF2_64 :=
-  coeff (rowFold B x (i.val / 5)).val (i.val % 5)
+/-- The `tier.words * B_rows` `GF2_64` limbs of the row-folded scalars of bank rows `0 .. B_rows - 1`. -/
+def bankRowLimbs (B : Batch.InputsAt tier) (B_rows : Nat) (x : Table) (i : Fin (tier.words * B_rows)) : GF2_64 :=
+  coeff (rowFold B x (i.val / tier.words)).val (i.val % tier.words)
 
-/-- Build a `BinExt320` from five `GF2_64` limbs (matching `bankRowLimbs`). -/
-private def ofLimbs (f : Fin 5 → GF2_64) : BinExt320 :=
-  ⟨[f 0, f 1, f 2, f 3, f 4], rfl⟩
+/-- Reconstruct an extension element in the same limb order as Rust. -/
+def ofLimbs (tier : ExtWidth) (f : Fin tier.words → GF2_64) : tier.E :=
+  ⟨List.ofFn f, List.length_ofFn⟩
 
-private theorem coeff_ofLimbs (f : Fin 5 → GF2_64) (k : Fin 5) :
-    coeff (ofLimbs f).val k.val = f k := by
-  rcases k with ⟨k, hk⟩
-  match k, hk with
-  | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ => rfl
+theorem coeff_ofLimbs (tier : ExtWidth) (f : Fin tier.words → GF2_64) (k : Fin tier.words) :
+    coeff (ofLimbs tier f).val k.val = f k := by
+  rw [GF64.coeff_eq_getD, List.getD_eq_getElem?_getD]
+  simp [ofLimbs, k.isLt]
+
+theorem limb_lt {n i : Nat} (hi : i < n) (l : Fin tier.words) :
+    tier.words * i + l.val < tier.words * n := by
+  apply Nat.lt_of_lt_of_le _ (Nat.mul_le_mul_left tier.words hi)
+  rw [Nat.mul_succ]
+  exact Nat.add_lt_add_left l.isLt _
 
 private def sumTables : Nat → (Nat → Table) → Table
   | 0, _ => OpeningMask.zero
@@ -444,14 +441,14 @@ private theorem sumTables_quiet {I : Type} {read : Table → I → GF2_64}
     rw [sumTables, lin.1, sumTables_quiet lin f n (fun u hu => hq u (by omega)), hq n (by omega)]
     exact OpeningMask.add_zero_zero
 
-private theorem rowFold_sumTables (B : Batch.Inputs) (f : Nat → Table) (v : Nat) :
+private theorem rowFold_sumTables (B : Batch.InputsAt tier) (f : Nat → Table) (v : Nat) :
     ∀ n, rowFold B (sumTables n f) v =
       sumTo (fun u => rowFold B (f u) v) n
   | 0 => by simp [sumTables, rowFold_zero, sumTo]
   | n + 1 => by
     rw [sumTables, rowFold_add, rowFold_sumTables B f v n, sumTo]
 
-private theorem sumTo_single (g : Nat → BinExt320) (u : Nat) (val : BinExt320) :
+private theorem sumTo_single (g : Nat → tier.E) (u : Nat) (val : tier.E) :
     ∀ n, u < n → (∀ i, i < n → g i = if i = u then val else zero) → sumTo g n = val
   | 0, hu, _ => by omega
   | n + 1, hu, hg => by
@@ -464,17 +461,17 @@ private theorem sumTo_single (g : Nat → BinExt320) (u : Nat) (val : BinExt320)
       exact sumTo_single g u val n (by omega) (fun i hi => hg i (by omega))
 
 /-- **Main H4 bridge for `open_hidden_batch_encoded` (`bankRow_h4_of_pad_rank`):**
-When the single shared `padRowMatrix` has 320 binary pivots and the high word
+When the single shared `padRowMatrix` has tier.bits binary pivots and the high word
 coordinates avoid `1`, lifted quiet pad-kernel shifts on bank rows `0 .. B_rows - 1`
-establish `PadKernelReachesCoupling` onto all `5 * B_rows` bank-row limbs. -/
-theorem bankRow_h4_of_pad_rank {KF KS KL : Type} (B : Batch.Inputs) (B_rows d : Nat)
+establish `PadKernelReachesCoupling` onto all `tier.words * B_rows` bank-row limbs. -/
+theorem bankRow_h4_of_pad_rank {KF KS KL : Type} (B : Batch.InputsAt tier) (B_rows d : Nat)
     (ν : Nat → Nat → GF2_64) (κ : Nat → Nat → Table)
     (hν : ∀ j y, 2 ^ PadRows.width B.plan ≤ y → ν j y = 0)
     (hw : PadRows.width B.plan ≤ rowBits B.plan)
     (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
     (hiNe : ∀ r ∈ (B.point.toList.drop (6 + PadRows.width B.plan)).take
       (rowBits B.plan - PadRows.width B.plan), r ≠ one)
-    (pivot : (RowRank.eliminate 320 d (padRowMatrix B ν)).2.length = 320)
+    (pivot : (RowRank.eliminate tier.bits d (padRowMatrix B ν)).2.length = tier.bits)
     (unif : Nat × Nat → Bool)
     {Fib : Table → KF → GF2_64} {S : Table → KS → GF2_64} {LR : Table → KL → GF2_64}
     (hf : FLinear Fib) (hs : FLinear S) (hl : FLinear LR)
@@ -487,7 +484,7 @@ theorem bankRow_h4_of_pad_rank {KF KS KL : Type} (B : Batch.Inputs) (B_rows d : 
   intro target
   have rowSol (u : Nat) (hu : u < B_rows) :=
     padRow_surjective_of_pivots B ν d hν hw fit hiNe pivot u
-      (ofLimbs fun l => target ⟨5 * u + l.val, by omega⟩)
+      (ofLimbs tier fun l => target ⟨tier.words * u + l.val, limb_lt hu l⟩)
   let a (u : Nat) : Nat → GF2 :=
     if hu : u < B_rows then Classical.choose (rowSol u hu) else fun _ => 0
   let rowShift (u : Nat) : Table := combine (κ u) (a u) d
@@ -520,10 +517,10 @@ theorem bankRow_h4_of_pad_rank {KF KS KL : Type} (B : Batch.Inputs) (B_rows d : 
     sumTables_quiet hl rowShift B_rows (fun u hu =>
       combine_quiet hl (κ u) (a u) d (fun j hj => (quiet u hu j hj).2.2.2)), ?_⟩
   funext i
-  let v := i.val / 5
-  have hv : v < B_rows := by dsimp only [v]; omega
+  let v := i.val / tier.words
+  have hv : v < B_rows := Nat.div_lt_of_lt_mul i.isLt
   have hrf : rowFold B (sumTables B_rows rowShift) v =
-      ofLimbs fun l => target ⟨5 * v + l.val, by omega⟩ := by
+      ofLimbs tier fun l => target ⟨tier.words * v + l.val, limb_lt hv l⟩ := by
     rw [rowFold_sumTables]
     refine sumTo_single _ v _ B_rows hv fun u hu => ?_
     rw [rowFold_congr_row B (y := rowTable u (combinePad ν (a u) d)) fit
@@ -534,21 +531,20 @@ theorem bankRow_h4_of_pad_rank {KF KS KL : Type} (B : Batch.Inputs) (B_rows d : 
     · subst u; simpa using hspec
     · simpa [hvu, Ne.symm hvu] using hspec
   unfold bankRowLimbs
-  change coeff (rowFold B (sumTables B_rows rowShift) v).val (i.val % 5) = target i
+  change coeff (rowFold B (sumTables B_rows rowShift) v).val (i.val % tier.words) = target i
   rw [hrf]
-  have hc := coeff_ofLimbs (fun l => target ⟨5 * v + l.val, by omega⟩) ⟨i.val % 5, Nat.mod_lt _ (by decide)⟩
+  have hc := coeff_ofLimbs tier (fun l => target ⟨tier.words * v + l.val, limb_lt hv l⟩) ⟨i.val % tier.words, Nat.mod_lt _ tier.field.m.pos⟩
   dsimp only at hc
   rw [hc]
   congr 1
   apply Fin.ext
-  dsimp only [v]
-  omega
+  exact Nat.div_add_mod i.val tier.words
 
 /-! ## All claim-batch rounds vanish once bank rows are cancelled and top factors are nonzero -/
 
-private theorem fold_blank (f : Nat → BinExt320) : ∀ (rs : List BinExt320) (j : Nat),
+private theorem fold_blank (f : Nat → tier.E) : ∀ (rs : List tier.E) (j : Nat),
     (∀ i, i < 2 ^ rs.length → f (j * 2 ^ rs.length + i) = zero) → foldAll f rs j = zero
-  | [], j, hz => by simpa [foldAll] using hz 0 (by decide)
+  | [], j, hz => by simpa [foldAll] using hz 0 (Nat.two_pow_pos _)
   | r :: rs, j, hz => by
     simp only [List.length_cons, Nat.pow_succ, ← Nat.mul_assoc] at hz
     rw [foldAll]
@@ -558,7 +554,7 @@ private theorem fold_blank (f : Nat → BinExt320) : ∀ (rs : List BinExt320) (
     rw [show 2 * (j * 2 ^ rs.length + i) = j * 2 ^ rs.length * 2 + 2 * i by omega,
       Nat.add_assoc, hz _ (by omega), hz _ (by omega), sub_self, mul_zero, add_zero]
 
-private theorem pair_zero_of_block (f : Nat → BinExt320) (rs : List BinExt320) (j w : Nat)
+private theorem pair_zero_of_block (f : Nat → tier.E) (rs : List tier.E) (j w : Nat)
     (hw : rs.length + 1 ≤ w)
     (hz : ∀ i, i < 2 ^ w → f ((j / 2 ^ (w - (rs.length + 1))) * 2 ^ w + i) = zero) :
     foldAll f rs (2 * j) = zero ∧ slope (foldAll f rs) j = zero := by
@@ -593,10 +589,10 @@ private theorem pair_zero_of_block (f : Nat → BinExt320) (rs : List BinExt320)
 
 /-- **Whole-batch cancellation from the runtime bank-row check (`bankRow_all_rounds_zero`):**
 If `z` vanishes on all data-piece rows (where `weight B` lives), has `rowFold B z u = 0`
-on all bank rows `u < B_rows`, preserves the final evaluation `mle (tableBits B.plan z) point = 0`,
+on all bank rows `u < B_rows`, preserves the final evaluation `mle (tableBitsAt tier B.plan z) point = 0`,
 and the aligned top uniform block's selector `point[6 + rowBits + jBits ..]` has no `0`,
 then every round message `(c0, c2)` across all `2 * bitVars` rounds vanishes identically. -/
-theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Table)
+theorem bankRow_all_rounds_zero (B : Batch.InputsAt tier) (B_rows jBits : Nat) (z : Table)
     (hbit : B.plan.bitVars = 6 + rowBits B.plan + PadRows.f0 B.plan)
     (hj : jBits < PadRows.f0 B.plan)
     (wDisj : ∀ u, u < 2 ^ PadRows.f0 B.plan →
@@ -606,7 +602,7 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
       ∀ y, y < 2 ^ rowBits B.plan → z (u, y) = 0)
     (zBank : ∀ u, u < B_rows → rowFold B z u = zero)
     (topNe : ∀ r ∈ B.point.toList.drop (6 + rowBits B.plan + jBits), r ≠ zero)
-    (finalZero : mle (tableBits B.plan z) B.point.toList = zero) :
+    (finalZero : mle (tableBitsAt tier B.plan z) B.point.toList = zero) :
     ∀ i, i < 2 * B.plan.bitVars → clear B z i = zero := by
   let rb := rowBits B.plan
   let wRow := 6 + rb
@@ -615,8 +611,8 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
   have hfitTop : top ≤ B.plan.bitVars := by omega
   have hpowRow : 2 ^ wRow = 64 * 2 ^ rb := by dsimp only [wRow]; rw [Nat.pow_add]
   have zRowZero (u : Nat) (hlo : B_rows ≤ u) (hhi : u < 2 ^ PadRows.f0 B.plan - 2 ^ jBits)
-      (k : Nat) (hk : k < 2 ^ wRow) : tableBits B.plan z (u * 2 ^ wRow + k) = zero := by
-    unfold tableBits OpeningShipped.flat
+      (k : Nat) (hk : k < 2 ^ wRow) : tableBitsAt tier B.plan z (u * 2 ^ wRow + k) = zero := by
+    unfold tableBitsAt OpeningShipped.flat
     have hdiv64 : (u * 2 ^ wRow + k) / 64 = u * 2 ^ rb + k / 64 := by
       rw [hpowRow, ← Nat.mul_assoc, Nat.mul_comm u 64, Nat.mul_assoc,
         Nat.mul_add_div (by decide : 0 < 64)]
@@ -648,7 +644,7 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
   have hpowF0 : 2 ^ PadRows.f0 B.plan = 2 ^ (PadRows.f0 B.plan - jBits) * 2 ^ jBits := by
     rw [← Nat.pow_add, Nat.sub_add_cancel (Nat.le_of_lt hj)]
   have zAtTopLo (k : Nat) (hk : k + 1 < 2 ^ (PadRows.f0 B.plan - jBits)) :
-      foldAll (tableBits B.plan z) (B.point.toList.take top) k = zero := by
+      foldAll (tableBitsAt tier B.plan z) (B.point.toList.take top) k = zero := by
     rw [htakeTop, foldAll_append]
     apply fold_blank
     rw [hlenJ]
@@ -661,16 +657,16 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
       omega
     exact zFoldNonUni _ hu
   have zAtTopAll (k : Nat) (hk : k < 2 ^ (PadRows.f0 B.plan - jBits)) :
-      foldAll (tableBits B.plan z) (B.point.toList.take top) k = zero := by
+      foldAll (tableBitsAt tier B.plan z) (B.point.toList.take top) k = zero := by
     by_cases hlt : k + 1 < 2 ^ (PadRows.f0 B.plan - jBits)
     · exact zAtTopLo k hlt
     · have heq : k = 2 ^ (PadRows.f0 B.plan - jBits) - 1 := by omega
       subst k
-      have hfin : mle (foldAll (tableBits B.plan z) (B.point.toList.take top)) rsTop = zero := by
+      have hfin : mle (foldAll (tableBitsAt tier B.plan z) (B.point.toList.take top)) rsTop = zero := by
         have hfull : B.point.toList = B.point.toList.take top ++ rsTop :=
           (List.take_append_drop top B.point.toList).symm
-        have hm : mle (tableBits B.plan z) (B.point.toList.take top ++ rsTop) =
-            mle (foldAll (tableBits B.plan z) (B.point.toList.take top)) rsTop := by
+        have hm : mle (tableBitsAt tier B.plan z) (B.point.toList.take top ++ rsTop) =
+            mle (foldAll (tableBitsAt tier B.plan z) (B.point.toList.take top)) rsTop := by
           unfold mle
           rw [foldAll_append]
         rw [← hm, ← hfull]
@@ -694,7 +690,7 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
       refine sumTo_eq_zero _ fun j hj => ?_
     · let u := j / 2 ^ (wRow - (rs.length + 1))
       by_cases hu : B_rows ≤ u ∧ u < 2 ^ PadRows.f0 B.plan - 2 ^ jBits
-      · exact (congrArg (mul _ ·) (pair_zero_of_block (tableBits B.plan z) rs j wRow
+      · exact (congrArg (mul _ ·) (pair_zero_of_block (tableBitsAt tier B.plan z) rs j wRow
           (by rw [hlenR]; omega) (zRowZero u hu.1 hu.2)).1).trans (mul_zero _)
       · have huLt : u < 2 ^ PadRows.f0 B.plan := by
           dsimp only [u]
@@ -707,7 +703,7 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
           (by rw [hlenR]; omega) (wDisj u huLt hdisj)).1).trans (zero_mul _)
     · let u := j / 2 ^ (wRow - (rs.length + 1))
       by_cases hu : B_rows ≤ u ∧ u < 2 ^ PadRows.f0 B.plan - 2 ^ jBits
-      · exact (congrArg (mul _ ·) (pair_zero_of_block (tableBits B.plan z) rs j wRow
+      · exact (congrArg (mul _ ·) (pair_zero_of_block (tableBitsAt tier B.plan z) rs j wRow
           (by rw [hlenR]; omega) (zRowZero u hu.1 hu.2)).2).trans (mul_zero _)
       · have huLt : u < 2 ^ PadRows.f0 B.plan := by
           dsimp only [u]
@@ -807,7 +803,7 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
         dsimp only [rs, rsHi]
         rw [← List.take_add, show top + (r - top) = r by omega]
       have zAbove (k : Nat) (hk : k < 2 ^ (B.plan.bitVars - r)) :
-          foldAll (tableBits B.plan z) rs k = zero := by
+          foldAll (tableBitsAt tier B.plan z) rs k = zero := by
         rw [hrsSplit, foldAll_append]
         apply fold_blank
         rw [hlenHi]
@@ -836,6 +832,97 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
         rw [hrs_def]
         unfold slope
         rw [zAbove (2 * j) (by omega), zAbove (2 * j + 1) (by omega), sub_self, mul_zero]
+
+#assert_std_axioms highWordFactor_ne_zero topRowFactor_ne_zero rowFold_add rowFold_zero
+  rowFold_congr_row rowFold_padBlock padEval_combine coeff_ofLimbs
+  padRow_surjective_of_pivots bankRow_h4_of_pad_rank bankRow_all_rounds_zero
+
+end AtWidth
+
+/-! Five-word API. All rank, folding and cancellation proofs above are shared. -/
+
+abbrev rowFold := @AtWidth.rowFold .five
+abbrev padEval := @AtWidth.padEval .five
+abbrev highWordFactor := @AtWidth.highWordFactor .five
+abbrev topRowFactor := @AtWidth.topRowFactor .five
+abbrev padRowMatrix := @AtWidth.padRowMatrix .five
+abbrev bankRowLimbs (B : Batch.Inputs) (B_rows : Nat) (x : Table) : Fin (5 * B_rows) → GF2_64 :=
+  AtWidth.bankRowLimbs B B_rows x
+
+theorem highWordFactor_ne_zero : ∀ (rs : List BinExt320),
+    (∀ r ∈ rs, r ≠ one) → highWordFactor rs ≠ zero :=
+  @AtWidth.highWordFactor_ne_zero .five
+
+theorem topRowFactor_ne_zero : ∀ (rs : List BinExt320),
+    (∀ r ∈ rs, r ≠ zero) → topRowFactor rs ≠ zero :=
+  @AtWidth.topRowFactor_ne_zero .five
+
+theorem rowFold_add (B : Batch.Inputs) (x y : Table) (u : Nat) : rowFold B (OpeningMask.add x y) u = add (rowFold B x u) (rowFold B y u) :=
+  @AtWidth.rowFold_add .five B x y u
+
+theorem rowFold_zero (B : Batch.Inputs) (u : Nat) : rowFold B OpeningMask.zero u = zero :=
+  @AtWidth.rowFold_zero .five B u
+
+theorem rowFold_congr_row (B : Batch.Inputs) {x y : Table} {u : Nat}
+    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
+    (h : ∀ w, w < 2 ^ rowBits B.plan → x (u, w) = y (u, w)) : rowFold B x u = rowFold B y u :=
+  @AtWidth.rowFold_congr_row .five B x y u fit h
+
+theorem rowFold_padBlock (B : Batch.Inputs) (u v : Nat) (p : Nat → GF2_64)
+    (hp : ∀ y, 2 ^ PadRows.width B.plan ≤ y → p y = 0)
+    (hw : PadRows.width B.plan ≤ rowBits B.plan)
+    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars) : rowFold B (rowTable u p) v =
+      if v = u then
+        mul (highWordFactor ((B.point.toList.drop (6 + PadRows.width B.plan)).take
+          (rowBits B.plan - PadRows.width B.plan))) (padEval B p)
+      else zero :=
+  @AtWidth.rowFold_padBlock .five B u v p hp hw fit
+
+theorem padEval_combine (B : Batch.Inputs) (ν : Nat → Nat → GF2_64) (a : Nat → GF2) (i : Nat) : ∀ d, GF2.ofBool (extBit (padEval B (combinePad ν a d)) i) =
+      psum d (fun j => padRowMatrix B ν i j * a j) :=
+  @AtWidth.padEval_combine .five B ν a i
+
+theorem padRow_surjective_of_pivots (B : Batch.Inputs) (ν : Nat → Nat → GF2_64) (d : Nat)
+    (hν : ∀ j y, 2 ^ PadRows.width B.plan ≤ y → ν j y = 0)
+    (hw : PadRows.width B.plan ≤ rowBits B.plan)
+    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
+    (hiNe : ∀ r ∈ (B.point.toList.drop (6 + PadRows.width B.plan)).take
+      (rowBits B.plan - PadRows.width B.plan), r ≠ one)
+    (pivot : (RowRank.eliminate 320 d (padRowMatrix B ν)).2.length = 320)
+    (u : Nat) (target : BinExt320) : ∃ a : Nat → GF2,
+      ∀ v, rowFold B (rowTable u (combinePad ν a d)) v = if v = u then target else zero :=
+  @AtWidth.padRow_surjective_of_pivots .five B ν d hν hw fit hiNe pivot u target
+
+theorem bankRow_h4_of_pad_rank {KF KS KL : Type} (B : Batch.Inputs) (B_rows d : Nat)
+    (ν : Nat → Nat → GF2_64) (κ : Nat → Nat → Table)
+    (hν : ∀ j y, 2 ^ PadRows.width B.plan ≤ y → ν j y = 0)
+    (hw : PadRows.width B.plan ≤ rowBits B.plan)
+    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
+    (hiNe : ∀ r ∈ (B.point.toList.drop (6 + PadRows.width B.plan)).take
+      (rowBits B.plan - PadRows.width B.plan), r ≠ one)
+    (pivot : (RowRank.eliminate 320 d (padRowMatrix B ν)).2.length = 320)
+    (unif : Nat × Nat → Bool)
+    {Fib : Table → KF → GF2_64} {S : Table → KS → GF2_64} {LR : Table → KL → GF2_64}
+    (hf : FLinear Fib) (hs : FLinear S) (hl : FLinear LR)
+    (quiet : ∀ u, u < B_rows → ∀ j, j < d →
+      Supp unif (κ u (j / 64)) ∧ Fib (κ u (j / 64)) = OpeningMask.zero ∧
+      S (κ u (j / 64)) = OpeningMask.zero ∧ LR (κ u (j / 64)) = OpeningMask.zero)
+    (onBank : ∀ u, u < B_rows → ∀ j, j < d → ∀ v, v < B_rows → ∀ y, y < 2 ^ rowBits B.plan →
+      κ u (j / 64) (v, y) = rowTable u (ν (j / 64)) (v, y)) : PadKernelReachesCoupling unif Fib S LR (bankRowLimbs B B_rows) :=
+  @AtWidth.bankRow_h4_of_pad_rank .five KF KS KL B B_rows d ν κ hν hw fit hiNe pivot unif Fib S LR hf hs hl quiet onBank
+
+theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Table)
+    (hbit : B.plan.bitVars = 6 + rowBits B.plan + PadRows.f0 B.plan)
+    (hj : jBits < PadRows.f0 B.plan)
+    (wDisj : ∀ u, u < 2 ^ PadRows.f0 B.plan →
+      (u < B_rows ∨ 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ u) →
+      ∀ i, i < 2 ^ (6 + rowBits B.plan) → weight B (u * 2 ^ (6 + rowBits B.plan) + i) = zero)
+    (zData : ∀ u, B_rows ≤ u → u < 2 ^ PadRows.f0 B.plan - 2 ^ jBits →
+      ∀ y, y < 2 ^ rowBits B.plan → z (u, y) = 0)
+    (zBank : ∀ u, u < B_rows → rowFold B z u = zero)
+    (topNe : ∀ r ∈ B.point.toList.drop (6 + rowBits B.plan + jBits), r ≠ zero)
+    (finalZero : mle (tableBits B.plan z) B.point.toList = zero) : ∀ i, i < 2 * B.plan.bitVars → clear B z i = zero :=
+  @AtWidth.bankRow_all_rounds_zero .five B B_rows jBits z hbit hj wDisj zData zBank topNe finalZero
 
 #assert_std_axioms highWordFactor_ne_zero topRowFactor_ne_zero rowFold_add rowFold_zero
   rowFold_congr_row rowFold_padBlock padEval_combine combinePad_support

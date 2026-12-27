@@ -16,6 +16,31 @@ the final c0, so dropping both dependent constants leaves an independent
 projected coupling. Neither the opening pencil nor PadRows.five_pivots
 supplies that test. -/
 
+namespace Dsig.Crypto.UniformZkWholeProofHvzk
+
+/-- The two challenge extensions used by the hiding prover. -/
+inductive ExtWidth where
+  | three
+  | five
+
+namespace ExtWidth
+open Dsig.BinField
+
+abbrev field : ExtWidth → ChallengeField
+  | .three => bin192
+  | .five => bin320
+
+abbrev E (tier : ExtWidth) := tier.field.E
+abbrev words (tier : ExtWidth) := tier.field.words
+abbrev bits (tier : ExtWidth) := 64 * tier.words
+
+instance (tier : ExtWidth) : NeZero tier.words := ⟨Nat.ne_of_gt tier.field.m.pos⟩
+
+theorem bits_eq (tier : ExtWidth) : tier.bits = tier.field.bits := tier.field.bits_eq.symm
+
+end ExtWidth
+end Dsig.Crypto.UniformZkWholeProofHvzk
+
 namespace Dsig.Crypto.UniformZkWholeProofHvzk.Batch
 open Dsig.BinField Dsig.Spine Dsig.Spine.ClaimBatch Dsig.Spine.HonestRounds
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
@@ -29,13 +54,13 @@ local instance : Lean.Grind.Field GF2 := PadsInterpolation.fieldOfLawfulField GF
 
 /-- A view's terms are expanded before the sum-check. The same weights
 and the same challenges must be used on both sides of a correction. -/
-structure Inputs where
+structure InputsAt (tier : ExtWidth) where
   plan : Row
-  claims : List (LinClaim BinExt320)
-  gamma : BinExt320
-  point : Vector BinExt320 plan.bitVars
+  claims : List (LinClaim tier.E)
+  gamma : tier.E
+  point : Vector tier.E plan.bitVars
 
-variable (B : Inputs)
+abbrev Inputs := InputsAt .five
 
 def first (p : Row) := 2 * (6 + PadRows.width p)
 def slots (p : Row) := 2 * p.bitVars - first p
@@ -47,26 +72,31 @@ theorem active_size {p : Row} (n : p.bitVars = 18) (q : p.queries = 59) :
   rw [n, q]
   decide
 
-def tableBits (p : Row) (x : Table) (i : Nat) : BinExt320 :=
+def tableBitsAt (tier : ExtWidth) (p : Row) (x : Table) (i : Nat) : tier.E :=
   bitVal ((OpeningShipped.flat (p.bitVars - 6 - PadRows.f0 p) x (i / 64)).val.testBit (i % 64))
 
-def weight (i : Nat) : BinExt320 := batchWeight B.gamma B.claims (lsbBits B.plan.bitVars i)
+abbrev tableBits := tableBitsAt .five
+
+section
+variable {tier : ExtWidth} (B : InputsAt tier)
+
+def weight (i : Nat) : tier.E := batchWeight B.gamma B.claims (lsbBits B.plan.bitVars i)
 
 /-- Slots 2j and 2j+1 are c0 and c2 after binding j low variables. -/
-def clear (x : Table) (i : Nat) : BinExt320 :=
-  let g := honestPoly B.plan.bitVars (weight B) (tableBits B.plan x) (B.point.toList.take (i / 2))
+def clear (x : Table) (i : Nat) : tier.E :=
+  let g := honestPoly B.plan.bitVars (weight B) (tableBitsAt tier B.plan x) (B.point.toList.take (i / 2))
   if i % 2 = 0 then g.coeffs.getD 0 zero else g.coeffs.getD 2 zero
 
-def sent (x : Table) (bank : Nat → BinExt320) (i : Nat) :=
+def sent (x : Table) (bank : Nat → tier.E) (i : Nat) :=
   add (clear B x i) (bank i)
 
-private theorem twice (a : BinExt320) : add a a = zero := by
+private theorem twice {m : Modulus GF2_64} (a : K m) : add a a = zero := by
   apply extBit_inj
   intro k _
   rw [extBit_add, extBit_zero, Bool.xor_self]
 
-private theorem tableBits_add (p : Row) (x y : Table) :
-    tableBits p (OpeningMask.add x y) = fun i => add (tableBits p x i) (tableBits p y i) := by
+theorem tableBits_add (tier : ExtWidth) (p : Row) (x y : Table) :
+    tableBitsAt tier p (OpeningMask.add x y) = fun i => add (tableBitsAt tier p x i) (tableBitsAt tier p y i) := by
   funext i
   let j := p.bitVars - 6 - PadRows.f0 p
   let a := OpeningShipped.flat j x (i / 64)
@@ -77,7 +107,7 @@ private theorem tableBits_add (p : Row) (x y : Table) :
   cases a.val.testBit (i % 64) <;> cases b.val.testBit (i % 64) <;>
     simp [bitVal, twice, zero_add, add_zero]
 
-private theorem folded_add (x y : Nat → BinExt320) : ∀ rs : List BinExt320,
+private theorem folded_add {R : Type} [LawfulIntegralDomain R] (x y : Nat → R) : ∀ rs : List R,
     foldAll (fun j => add (x j) (y j)) rs = fun j => add (foldAll x rs j) (foldAll y rs j)
   | [] => rfl
   | r :: rs => by
@@ -91,6 +121,13 @@ theorem clear_add (x y : Table) (i : Nat) :
   split <;> simp only [honestPoly, List.getD_eq_getElem?_getD, List.getElem?_cons_zero,
     List.getElem?_cons_succ, Option.getD_some, folded_add, slope, ← add_sub_sub_comm,
     left_distrib, sumTo_add]
+
+def stateAt (x : Table) (j : Nat) : tier.E :=
+  honestSum B.plan.bitVars (weight B) (tableBitsAt tier B.plan x) (B.point.toList.take j)
+
+end
+
+variable (B : Inputs)
 
 /-- Binary columns in kernel-major, then bit-major order. -/
 def scaled (κ : Nat → Table) (j : Nat) : Table :=
@@ -462,9 +499,6 @@ The difference of the two sum-checks starts and ends at zero when their
 claims and final evaluations agree. Once all other messages agree, the
 last c0 is then fixed. Requiring a pivot there would be too strong. -/
 
-def stateAt (x : Table) (j : Nat) : BinExt320 :=
-  honestSum B.plan.bitVars (weight B) (tableBits B.plan x) (B.point.toList.take j)
-
 private theorem constant_eval (g : UniPoly BinExt320) (hlen : g.coeffs.length = 3)
     (sum : add (g.eval zero) (g.eval one) = zero) (top : g.coeffs.getD 2 zero = zero)
     (v : BinExt320) : g.eval v = g.coeffs.getD 0 zero := by
@@ -535,7 +569,7 @@ theorem separated_start (x : Table) (fit : 6 + PadRows.width B.plan ≤ B.plan.b
     simpa using smaller (Nat.zero_le w) h 0 (by decide)
   rcases either with a | a
   · rw [blank _ a, zero_mul]
-  · rw [blank _ a, mul_zero]
+  · rw [blank (tableBitsAt .five B.plan x) a, mul_zero]
 
 /-- Skip the penultimate slot (last c0), keeping the final c2. -/
 def skipLastConstant (p : Row) (i : Nat) :=

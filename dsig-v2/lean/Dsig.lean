@@ -427,6 +427,7 @@ import Dsig.Crypto.UniformZkWholeProofHvzk
 import Dsig.Crypto.UniformChar2MaskHvzk
 import Dsig.Crypto.UniformBankRow
 import Dsig.Crypto.UniformShippedBridge
+import Dsig.Crypto.UniformMachineSpend
 import Dsig.Crypto.BkzBlocksize
 import Dsig.Crypto.MicroVoleithAndFoldSound
 import Dsig.Spine.UniformZkByteCodec

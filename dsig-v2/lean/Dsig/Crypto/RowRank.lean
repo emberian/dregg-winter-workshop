@@ -405,18 +405,20 @@ variable {F : Type} [Field F] [DecidableEq F]
 
 set_option linter.unusedSectionVars false
 
-/-- Limb `i mod 5`. -/
-def limb (i : Nat) : Fin 5 := ⟨i % 5, Nat.mod_lt _ (by decide)⟩
+variable {limbs : Nat} [NeZero limbs]
 
-theorem limb_eq (d : Nat) (l : Fin 5) : limb (5 * d + l.val) = l := Fin.ext (by simp only [limb]; omega)
+/-- Limb `i mod limbs`. -/
+def limb (i : Nat) : Fin limbs := ⟨i % limbs, Nat.mod_lt _ (Nat.pos_of_ne_zero (NeZero.ne limbs))⟩
 
-/-- `UniformPlan::pencil_flat(weights, n)`: `5 (n + 1)` rows on the `J n` coefficients `e_(d, v)`
-(column `d J + v`); rows `5 d + l` hold limb `l` of `w0 v` and rows `5 (d + 1) + l` limb `l` of
+theorem limb_eq (d : Nat) (l : Fin limbs) : limb (limbs * d + l.val) = l := Fin.ext (by simp only [limb, Nat.mul_add_mod, Nat.mod_eq_of_lt l.isLt])
+
+/-- `UniformPlan::pencil_flat(weights, n)`: `limbs (n + 1)` rows on the `J n` coefficients `e_(d, v)`
+(column `d J + v`); rows `limbs d + l` hold limb `l` of `w0 v` and rows `limbs (d + 1) + l` limb `l` of
 `w1 v`. `J` is `weights.len()`, `(w0 v, w1 v)` its entry `v`. -/
-def pencilMat (J n : Nat) (w0 w1 : Nat → Fin 5 → F) : Nat → Nat → F := fun i j =>
+def pencilMat (J n : Nat) (w0 w1 : Nat → Fin limbs → F) : Nat → Nat → F := fun i j =>
   if j < J * n then
-    (if j / J = i / 5 then w0 (j % J) (limb i) else 0)
-      + (if j / J + 1 = i / 5 then w1 (j % J) (limb i) else 0)
+    (if j / J = i / limbs then w0 (j % J) (limb i) else 0)
+      + (if j / J + 1 = i / limbs then w1 (j % J) (limb i) else 0)
   else 0
 
 /-- `J n` columns as `n` blocks of `J`. -/
@@ -435,10 +437,10 @@ theorem psum_ite (P : Prop) [Decidable P] (J : Nat) (g : Nat → F) :
   · simp only [hP, ↓reduceIte]
   · simp only [hP, ↓reduceIte]; exact psum_zero' J
 
-/-- The entry of the pencil at row `5 d + l`, column `d' J + v`. -/
-theorem pencilMat_entry (J n : Nat) (hJ : 0 < J) (w0 w1 : Nat → Fin 5 → F) (d d' v : Nat) (l : Fin 5)
+/-- The entry of the pencil at row `limbs d + l`, column `d' J + v`. -/
+theorem pencilMat_entry (J n : Nat) (hJ : 0 < J) (w0 w1 : Nat → Fin limbs → F) (d d' v : Nat) (l : Fin limbs)
     (hd' : d' < n) (hv : v < J) :
-    pencilMat J n w0 w1 (5 * d + l.val) (d' * J + v)
+    pencilMat J n w0 w1 (limbs * d + l.val) (d' * J + v)
       = (if d' = d then w0 v l else 0) + (if d' + 1 = d then w1 v l else 0) := by
   have hdiv : (d' * J + v) / J = d' := by
     rw [Nat.mul_comm, Nat.mul_add_div hJ, Nat.div_eq_of_lt hv, Nat.add_zero]
@@ -446,19 +448,19 @@ theorem pencilMat_entry (J n : Nat) (hJ : 0 < J) (w0 w1 : Nat → Fin 5 → F) (
   have hjn : d' * J + v < J * n := by
     have : (d' + 1) * J ≤ n * J := Nat.mul_le_mul_right J (by omega)
     rw [Nat.succ_mul] at this; rw [Nat.mul_comm J n]; omega
-  have hi5 : (5 * d + l.val) / 5 = d := by omega
-  simp only [pencilMat, hjn, ↓reduceIte, hdiv, hmod, hi5, limb_eq]
+  have hiL : (limbs * d + l.val) / limbs = d := by rw [Nat.mul_add_div (Nat.pos_of_ne_zero (NeZero.ne limbs)), Nat.div_eq_of_lt l.isLt, Nat.add_zero]
+  simp only [pencilMat, hjn, ↓reduceIte, hdiv, hmod, hiL, limb_eq]
 
-/-- Row `5 d + l` of the pencil against `x`: limb `l` of `Σ_v w0 v x_(d, v)` (when `d < n`) plus
+/-- Row `limbs d + l` of the pencil against `x`: limb `l` of `Σ_v w0 v x_(d, v)` (when `d < n`) plus
 limb `l` of `Σ_v w1 v x_(d - 1, v)` (when `d ≥ 1`). -/
-theorem pencilMat_row (J n : Nat) (hJ : 0 < J) (w0 w1 : Nat → Fin 5 → F) (x : Nat → F) (d : Nat)
-    (l : Fin 5) (hd : d ≤ n) :
-    psum (J * n) (fun j => pencilMat J n w0 w1 (5 * d + l.val) j * x j)
+theorem pencilMat_row (J n : Nat) (hJ : 0 < J) (w0 w1 : Nat → Fin limbs → F) (x : Nat → F) (d : Nat)
+    (l : Fin limbs) (hd : d ≤ n) :
+    psum (J * n) (fun j => pencilMat J n w0 w1 (limbs * d + l.val) j * x j)
       = (if d < n then psum J (fun v => w0 v l * x (d * J + v)) else 0)
         + (if d = 0 then 0 else psum J (fun v => w1 v l * x ((d - 1) * J + v))) := by
   rw [psum_blocks J _ n]
   have hblk : ∀ d', d' < n →
-      psum J (fun v => pencilMat J n w0 w1 (5 * d + l.val) (d' * J + v) * x (d' * J + v))
+      psum J (fun v => pencilMat J n w0 w1 (limbs * d + l.val) (d' * J + v) * x (d' * J + v))
         = (if d' = d then psum J (fun v => w0 v l * x (d * J + v)) else 0)
           + (if d' = d - 1 ∧ d ≠ 0 then psum J (fun v => w1 v l * x ((d - 1) * J + v)) else 0) := by
     intro d' hd'
@@ -487,18 +489,18 @@ theorem pencilMat_row (J n : Nat) (hJ : 0 < J) (w0 w1 : Nat → Fin 5 → F) (x 
     simp only [show d - 1 < n by omega, ↓reduceIte]
 
 /-- **The pencil's rank gives `Reaches`.** If `FlatMatrix::eliminate` finds a pivot in each of the
-`5 (n + 1)` rows of `pencilMat J n w0 w1` (the check `UniformPlan::family` makes, with `n = n0`
+`limbs (n + 1)` rows of `pencilMat J n w0 w1` (the check `UniformPlan::family` makes, with `n = n0`
 and `(w0 v, w1 v)` the weights of uniform row `v`, the stage of the unit row), then every target of
-`n + 1` coefficients in `GF(2^64)^5` is `(C0 + w C1) e` for some `e` of `n` coefficients, `C0`,
+`n + 1` coefficients in `GF(2^64)^limbs` is `(C0 + w C1) e` for some `e` of `n` coefficients, `C0`,
 `C1` the pencil `e ↦ Σ_v w_v e_v` (`OpeningShipped.pencil`). -/
-theorem reaches_of_rank (h2 : (2 : F) = 0) (J n : Nat) (hJ : 0 < J) (w0 w1 : Nat → Fin 5 → F)
-    (h : (eliminate (5 * (n + 1)) (J * n) (pencilMat J n w0 w1)).2.length = 5 * (n + 1)) :
-    Reaches (fun (e : Nat → F) (r : Fin 5) => psum J (fun v => w0 v r * e v))
-      (fun (e : Nat → F) (r : Fin 5) => psum J (fun v => w1 v r * e v)) n := by
+theorem reaches_of_rank (h2 : (2 : F) = 0) (J n : Nat) (hJ : 0 < J) (w0 w1 : Nat → Fin limbs → F)
+    (h : (eliminate (limbs * (n + 1)) (J * n) (pencilMat J n w0 w1)).2.length = limbs * (n + 1)) :
+    Reaches (fun (e : Nat → F) (r : Fin limbs) => psum J (fun v => w0 v r * e v))
+      (fun (e : Nat → F) (r : Fin limbs) => psum J (fun v => w1 v r * e v)) n := by
   intro T
-  obtain ⟨x, -, hx⟩ := solvable_of_eliminate h2 _ _ _ h (fun i => T (i / 5) (limb i))
+  obtain ⟨x, -, hx⟩ := solvable_of_eliminate h2 _ _ _ h (fun i => T (i / limbs) (limb i))
   let e : Nat → Nat → F := fun d v => if d < n then x (d * J + v) else 0
-  have hC : ∀ (w : Nat → Fin 5 → F) d (l : Fin 5),
+  have hC : ∀ (w : Nat → Fin limbs → F) d (l : Fin limbs),
       psum J (fun v => w v l * e d v) = if d < n then psum J (fun v => w v l * x (d * J + v)) else 0 := by
     intro w d l
     rw [← psum_ite]
@@ -509,10 +511,12 @@ theorem reaches_of_rank (h2 : (2 : F) = 0) (J n : Nat) (hJ : 0 < J) (w0 w1 : Nat
   refine ⟨e, fun i hi => ?_, fun d hd => ?_⟩
   · funext v; simp only [e, zero, show ¬ i < n by omega, ↓reduceIte]
   · funext l
-    have hrow := hx (5 * d + l.val) (by omega)
+    have hrow := hx (limbs * d + l.val) (by
+      rw [Nat.mul_succ]
+      exact Nat.add_lt_add_of_le_of_lt (Nat.mul_le_mul_left _ hd) l.isLt)
     rw [pencilMat_row J n hJ w0 w1 x d l hd] at hrow
-    have hi5 : (5 * d + l.val) / 5 = d := by omega
-    simp only [hi5, limb_eq] at hrow
+    have hiL : (limbs * d + l.val) / limbs = d := by rw [Nat.mul_add_div (Nat.pos_of_ne_zero (NeZero.ne limbs)), Nat.div_eq_of_lt l.isLt, Nat.add_zero]
+    simp only [hiL, limb_eq] at hrow
     rw [← hrow]
     cases d with
     | zero => simp only [conv, hC, ↓reduceIte]; grind

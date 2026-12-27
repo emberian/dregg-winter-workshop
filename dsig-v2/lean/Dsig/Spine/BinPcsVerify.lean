@@ -269,25 +269,30 @@ example : (match @Transcript.newOf Permutation.keccak .chain [0x72, 0x6f, 0x77] 
 
 /-! ## The proof (`BinPcsProof`) and its decoding -/
 
-structure Opening where
+structure OpeningAt (R : Type) where
   base : List GF2_64
-  ext : List E
+  ext : List R
   sibs : List Bytes
+
+abbrev Opening := OpeningAt E
 
 instance : Inhabited Opening := ⟨⟨[], [], []⟩⟩
 
-structure Proof where
+/-- Opening data over a challenge field. The byte parser below remains specialized to five words. -/
+structure ProofAt (R : Type) where
   /-- Per claim, the 64 lane values. -/
-  lanes : List (List E)
+  lanes : List (List R)
   /-- `(c0, c2)` per round. -/
-  sumcheck : List (E × E)
+  sumcheck : List (R × R)
   /-- `(e0, e1)` per fold round. -/
-  terms : List (E × E)
+  terms : List (R × R)
   roots : List Bytes
-  final : List E
-  openings : List Opening
+  final : List R
+  openings : List (OpeningAt R)
   nonce : Nat
   canopies : List (List Bytes)
+
+abbrev Proof := ProofAt E
 
 /-- A parser over the unread bytes. -/
 abbrev Dec (α : Type) := Bytes → Option (α × Bytes)
@@ -926,7 +931,7 @@ theorem coinsBound_eq_coins [Permutation] (ms : MerkleSuite) (r : Row) (root : B
 /-! ## The checks, and the pieces of `binPcsVerifyAt` -/
 
 /-- Claim `i`'s lane `u` as the proof sends it. -/
-def laneEvalsOf (pf : Proof) (i u : Nat) : E := (pf.lanes.getD i []).getD u zero
+def laneEvalsOf {R : Type} [CommRingOps R] (pf : ProofAt R) (i u : Nat) : R := (pf.lanes.getD i []).getD u zero
 
 /-- The ring-switching column checks: `sum_u eq(z_lo, u) s_u = v` per claim. -/
 def colsOk (claims : List (Claim E)) (pf : Proof) : Bool :=
@@ -935,19 +940,19 @@ def colsOk (claims : List (Claim E)) (pf : Proof) : Bool :=
     decide (laneDot (cl.1.take 6) (laneEvalsOf pf i) = cl.2)
 
 /-- `sigma = sum_k alpha^k c_k`, `c_k` the `GF2_64` word of bit `k` of the 64 combined lanes. -/
-def sigmaOf (pf : Proof) (K : Nat) (η α : E) : E :=
-  let comb := (List.range 64).map (combinedProverLane K (laneEvalsOf pf) η)
-  sigma 320 (fun k => ofLimb0 (packedRow (fun u => comb.getD u zero) k)) α
+def sigmaOf {m : Modulus GF2_64} [LawfulIntegralDomain (K m)] (pf : ProofAt (K m)) (n : Nat) (η α : K m) : K m :=
+  let comb := (List.range 64).map (combinedProverLane n (laneEvalsOf pf) η)
+  sigma (64 * m.low.length) (fun k => ofLimb0 (packedRow (fun u => comb.getD u zero) k)) α
 
 /-- A round's message as a polynomial: `q = c0 + (claim + c2) X + c2 X^2`. -/
-def qOf (c : E) (m : E × E) : UniPoly E := ⟨[m.1, add c m.2, m.2]⟩
+def qOf {R : Type} [CommRingOps R] (c : R) (m : R × R) : UniPoly R := ⟨[m.1, add c m.2, m.2]⟩
 
 /-- A fold round's `beta` term `e = e0 + e1 X`. -/
-def eOf (t : E × E) : UniPoly E := ⟨[t.1, t.2]⟩
+def eOf {R : Type} [CommRingOps R] (t : R × R) : UniPoly R := ⟨[t.1, t.2]⟩
 
 /-- The sum-check's claim after rounds `i, i + 1, …` with coins `xs`: `q(a) + b e(a)` in a fold
 round, `q(a)` in a tail round (`fold_challenge`, `sumcheck_challenge`). -/
-def claimGo (pf : Proof) (tf : Nat) : Nat → E → List (E × E) → E
+def claimGo {R : Type} [LawfulIntegralDomain R] (pf : ProofAt R) (tf : Nat) : Nat → R → List (R × R) → R
   | _, c, [] => c
   | i, c, x :: xs =>
     claimGo pf tf (i + 1)
@@ -1160,7 +1165,7 @@ theorem sigmaOf_eq (pf : Proof) (K : Nat) (η α : E) :
       simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hu,
         Option.map_some, Option.getD_some]
   unfold sigmaOf
-  simp only [hrow]
+  simp only [hrow, show 64 * mExt.low.length = 320 from rfl]
 
 /-- **The checks that accept are an accept of the soundness model.** At a plan-table row `r` and
 the coins `c`, with a word claim `wc` or none: if the proof's lengths pass (`shapeBad`), the column

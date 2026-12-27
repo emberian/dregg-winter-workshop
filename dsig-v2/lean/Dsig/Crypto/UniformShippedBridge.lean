@@ -12,6 +12,10 @@ the exact algebraic maps, layout, and runtime coin checks of the shipped hiding 
 (`ZkSlabProver::open_uniform_encoded` in `dsig-v2/crates/dsig-slab/src/zk.rs`,
 `UniformPlan::open_hidden_batch_encoded` in `dsig-v2/crates/dsig-binfield/src/pcs_uniform.rs`).
 
+The proofs in `AtWidth` use the challenge field of the opening. The counts below
+describe the five-word specialization. At three words the pencil needs 6 pivots,
+the early view needs 192 + 12 * f0 - 3, and the binary pad matrix needs 192.
+
 ## What is proved
 
 1. **Disjoint `UniformPlan` layout & row-by-row H1 (`dataRowPad`, `tableBlockFib`, `tablePadSolve`,
@@ -45,28 +49,18 @@ the exact algebraic maps, layout, and runtime coin checks of the shipped hiding 
      limbs from `RowRank.eliminate 320 (64 * d) (padRowMatrix B ν)` and `hiNe` alone, while keeping
      every shift strictly zero on all data-piece rows `B_rows ≤ v < rows - J`.
 
-4. **Whole-protocol `ZKU1` shipped bijection & `pRHL` `TV = 0` (`shipped_zku1_two_witness_bijection`,
-   `shipped_zku1_prhl_zero_dist`, `shipped_zku1_zero_retry_leakage`):**
-   - Composes `HiddenRun.views` (coprocessor hiding runs), `Batch.sent` (all `2 * bitVars` claim-batch
-     rounds + clear `batch.value`), `batchEvalGo` (exact `claim_batch.rs` linear query recurrence),
-     `codeFib` (opened stage-0 base fibers), `shippedLR` (lanes + stage-0 rounds), `stage` (stage-1
-     polynomial, uniquely fixing the novel-basis coefficients by `gf64_novel_coeffs_unique`), and any
-     deterministic `laterStages(stage, coins)` (`inner_roots`, `sumcheck[f0..]`, `fold_terms[f0..]`,
-     `final_coeffs`, `openings[1..]`, `pow_nonce`).
-   - All four rank hypotheses H1–H4 are discharged from the plan shape and prover coin checks
-     (`pencil_flat` rank, `general_position` rank, `pad_row_rank == 320`, `hiNe`, `topNe`), which
-     depend solely on `(stmt, coins)` (zero witness-dependent retry leakage).
+4. **Algebraic view and retry.** For two valid witnesses at fixed coins,
+   `shipped_zku1_triangular_bijection` pairs the masks so `HiddenRun.views`, all claim-batch
+   messages, opened base fibers, lanes, early rounds, the stage polynomial and any deterministic
+   continuation of that polynomial agree. The public checks decide acceptance on both sides.
+   The triangular form gives both corrections as a function of the same bank difference.
+   The legacy `shipped_zku1_prhl_zero_dist` assumes a finite codec of an unrestricted tape.
+   Such a codec cannot exist. Distribution arguments need the finite sampled slots instead.
 
-5. **Unopened stage-0 fiber conditional min-entropy & exact honest boundary
-   (`pad_kernel_in_padEval_ker_silent_all_rounds`, `shippedHidingRows_bridge_shape_ok`):**
-   - Proves that on any data row `u ∈ [B_rows, rows - J)`, a pad-null shift in `ker(padEval B)`
-     lifts to a uniform shift leaving the entire algebraic transcript (all `2 * bitVars` claim-batch
-     rounds + `codeFib` + `stage` + `shippedLR` + `W`) identically fixed, leaving
-     `64 * (2^s - q) - 320` free bits per data row whenever `2^s - q ≥ 6`.
-   - States the exact boundary left outside unconditional `TV = 0`: stage-0 Merkle root and
-     stage-0 Merkle siblings (random-oracle assumption on TurboSHAKE256/Keccak-256), adaptive
-     Fiat-Shamir coins (programmable ROM/QROM from fixed-coin HVZK + witness-independent abort),
-     and the Rust prover's byte agreement with the Lean maps (checked by differential tests).
+5. **Unopened data rows.** `dataRow_padEval_ker_silent_lift` lifts a pad-null vector in
+   `ker(padEval B)` without changing the opening or the folded data rows. This algebraic
+   statement excludes the stage-0 Merkle root and siblings, adaptive Fiat-Shamir programming
+   and verification of the Rust implementation itself.
 -/
 
 namespace Dsig.Crypto.UniformShippedBridge
@@ -90,10 +84,9 @@ open Dsig.Crypto.UniformZkWholeProofHvzk (FLinear smul rsum rsum_congr linComb s
   fLinear_linComb PadKernelReachesCoupling DisjointPadRow MaskTape PublicStatement
   shippedHidingRows coupling_solve coupling_rsum_nat)
 open Dsig.Crypto.UniformZkWholeProofHvzk.PadRows (width rows f0 gamma)
-open Dsig.Crypto.UniformZkWholeProofHvzk.Batch (tableBits weight clear sent stateAt)
-open Dsig.Crypto.UniformZkWholeProofHvzk.BankRow (rowBits rowFold padEval highWordFactor
-  topRowFactor rowTable scaledPad padRowMatrix combinePad bankRowLimbs bankRow_h4_of_pad_rank
-  bankRow_all_rounds_zero rowFold_padBlock rowFold_add rowFold_zero rowFold_congr_row)
+open Dsig.Crypto.UniformZkWholeProofHvzk (ExtWidth)
+open Dsig.Crypto.UniformZkWholeProofHvzk.Batch (weight clear sent stateAt tableBitsAt)
+open Dsig.Crypto.UniformZkWholeProofHvzk.BankRow (rowBits rowTable scaledPad combinePad)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row padBits hidingRows0 microRows0)
 open Dsig.Prelude.CountingGame
 open Dsig.Prelude.ProbabilisticRelationalHoare
@@ -101,7 +94,6 @@ open Dsig.Prelude.ProbabilisticRelationalHoare
 local instance : Lean.Grind.Field GF2 := PadsInterpolation.fieldOfLawfulField GF2
 
 abbrev Table := Nat × Nat → GF2_64
-abbrev BatchInputs := Dsig.Crypto.UniformZkWholeProofHvzk.Batch.Inputs
 
 /-! ## 1. Disjoint `UniformPlan` layout, `tableBlockFib`, row-by-row H1, and H2 -/
 
@@ -367,14 +359,141 @@ theorem dataRowPad_padsReachFibers (h2 : (2 : F) = 0) (γ : Nat → F) (D s n q 
 
 end RowByRowH1
 
+/-! ## 2. Shipped `LR` (`shippedLanes`, `shippedRounds`), `mle = 0`, and H3 from `general_position` -/
+
+/-- The table word committed at code index `c` (`UniformPlan::table_index`). -/
+def codeWord (f0 rb : Nat) (x : Table) (c : Nat) : GF2_64 :=
+  flat rb x (tableIndex f0 rb c)
+
+theorem codeWord_add (f0 rb : Nat) (a b : Table) (c : Nat) :
+    codeWord f0 rb (OpeningMask.add a b) c = codeWord f0 rb a c + codeWord f0 rb b c := rfl
+
+theorem codeWord_smul (f0 rb : Nat) (s : GF2_64) (x : Table) (c : Nat) :
+    codeWord f0 rb (smul s x) c = s * codeWord f0 rb x c := rfl
+
+/-- A syzygy family of `total` tables `uniTable (syz m)` as constructed by `UniformPlan::family`. -/
+structure SyzygyFamily {limbs : Nat} (γ κ : Nat → GF2_64) (rb rows J q : Nat) (X : Nat → GF2_64)
+    (c0 c1 : Nat → Fin limbs → GF2_64) (total : Nat) where
+  syz : Nat → Nat → Nat → GF2_64
+  degBound : ∀ m, m < total → ∀ d, 2 ^ rb - q ≤ d → syz m d = OpeningMask.zero
+  isSyzygy : ∀ m, m < total → ∀ d, conv (pencil rows J c0) (pencil rows J c1) (syz m) d = OpeningMask.zero
+
+/-- The `m`-th member table `σ_v V(w) w^e` of the syzygy family (`UniformPlan::family`). -/
+noncomputable def SyzygyFamily.member {limbs : Nat} {γ κ : Nat → GF2_64} {rb rows J q : Nat} {X : Nat → GF2_64}
+    {c0 c1 : Nat → Fin limbs → GF2_64} {total : Nat}
+    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) (m : Nat) : Table :=
+  uniTable γ κ rb rows J q X (2 ^ rb - q) (F.syz m)
+
+theorem SyzygyFamily.member_supp {limbs : Nat} {γ κ : Nat → GF2_64} {rb rows J q : Nat} {X : Nat → GF2_64}
+    {c0 c1 : Nat → Fin limbs → GF2_64} {total : Nat}
+    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) (m : Nat) :
+    Supp (uniRow rows J) (F.member m) := by
+  intro k hk
+  have hk' : ¬ (rows - J ≤ k.1 ∧ k.1 < rows) := by simpa [uniRow] using hk
+  exact ite_eq_right hk'
+
+theorem SyzygyFamily.member_fib {limbs : Nat} {γ κ : Nat → GF2_64} {rb rows J q : Nat} {X : Nat → GF2_64}
+    {c0 c1 : Nat → Fin limbs → GF2_64} {total : Nat}
+    (hκ : ∀ t, t < rb → κ t ≠ 0) (hq : q ≤ 2 ^ rb) (hJ : J ≤ rows)
+    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) (m : Nat) :
+    tableBlockFib rows γ κ rb q X (F.member m) = OpeningMask.zero := by
+  have hNq : q + (2 ^ rb - q) ≤ 2 ^ rb := by omega
+  funext k
+  simp only [tableBlockFib, OpeningMask.zero]
+  split
+  · simp only [blockFib]
+    split
+    · rename_i hk
+      by_cases hu : rows - J ≤ k.1 ∧ k.1 < rows
+      · have hv : k.1 = rows - J + (k.1 - (rows - J)) := by omega
+        change rowRead γ κ rb (F.member m) k.1 (X k.2) = 0
+        rw [hv, SyzygyFamily.member, rowRead_uniTable_on γ κ rb rows J q X _ hκ hNq hJ _ (by omega)]
+        unfold uniPoly
+        rw [vanishPoly_root q X hk]; grind
+      · exact rowRead_uniTable_off γ κ rb rows J q X _ _ hu _
+    · rfl
+  · rfl
+
+theorem SyzygyFamily.member_stage {limbs : Nat} {γ κ : Nat → GF2_64} {rb rows J q : Nat} {X : Nat → GF2_64}
+    {c0 c1 : Nat → Fin limbs → GF2_64} {total : Nat}
+    (hκ : ∀ t, t < rb → κ t ≠ 0) (hq : q ≤ 2 ^ rb) (hJ : J ≤ rows)
+    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) {m : Nat} (hm : m < total) :
+    stage γ κ rb rows c0 c1 (F.member m) = OpeningMask.zero := by
+  have hNq : q + (2 ^ rb - q) ≤ 2 ^ rb := by omega
+  funext p
+  obtain ⟨w, r⟩ := p
+  show psum rows (fun u => (c0 u r + w * c1 u r) * rowRead γ κ rb (F.member m) u w) = 0
+  have hsplit := psum_split (rows - J) J
+    (fun u => (c0 u r + w * c1 u r) * rowRead γ κ rb (F.member m) u w)
+  rw [Nat.sub_add_cancel hJ] at hsplit
+  rw [hsplit, psum_congr (rows - J) _ (fun _ => 0) (fun u hu => by
+      rw [SyzygyFamily.member, rowRead_uniTable_off γ κ rb rows J q X _ _ (by omega)]; grind),
+    Dsig.Crypto.PadsInterpolation.psum_zero',
+    psum_congr J _ (fun v => vanishPoly q X w * ((c0 (rows - J + v) r + w * c1 (rows - J + v) r) *
+        psum (2 ^ rb - q) (fun d => F.syz m d v * w ^ d))) (fun v hv => by
+      rw [SyzygyFamily.member, rowRead_uniTable_on γ κ rb rows J q X _ hκ hNq hJ _ hv]
+      unfold uniPoly; grind),
+    psum_mul_left,
+    lin_identity w J (2 ^ rb - q) _ _ (F.syz m) (fun v => congrFun (F.degBound m hm _ (Nat.le_refl _)) v)]
+  have hzero : psum (2 ^ rb - q + 1) (fun d =>
+      (psum J (fun v => c0 (rows - J + v) r * F.syz m d v) +
+        if d = 0 then 0 else psum J (fun v => c1 (rows - J + v) r * F.syz m (d - 1) v)) * w ^ d) = 0 := by
+    rw [psum_congr _ _ (fun _ => 0) (fun d _ => by
+      have hconv := congrFun (F.isSyzygy m hm d) r
+      rw [conv_apply] at hconv
+      change psum J (fun v => c0 (rows - J + v) r * F.syz m d v) +
+        (if d = 0 then 0 else psum J (fun v => c1 (rows - J + v) r * F.syz m (d - 1) v)) = 0 at hconv
+      rw [hconv]; grind)]
+    exact Dsig.Crypto.PadsInterpolation.psum_zero' _
+  rw [hzero]; grind
+
+/-! ## 3. H4 directly from `pad_row_rank` (no `κ`/`quiet`/`onBank` hypotheses) -/
+
+/-- Lift a pad-supported fiber-kernel shift `p` via H2 + H3 while preserving every non-uniform row
+(all bank rows and all data-piece rows) untouched. -/
+theorem compensate_table {KF KS KL KW : Type} {pad row : Nat × Nat → Bool}
+    {Fib : Table → KF → GF2_64} {S : Table → KS → GF2_64}
+    {LR : Table → KL → GF2_64} {W : Table → KW → GF2_64}
+    (hFib : OpeningMask.Additive Fib) (hS : OpeningMask.Additive S)
+    (hWu : VanishesOn (uniform pad row) W)
+    (hrows : RowsReachStage row Fib S) (hearly : KernelReachesEarlyKer row Fib S LR W)
+    (p : Table) (hp : Supp pad p) (hf : Fib p = OpeningMask.zero) :
+    ∃ x : Table, Supp (uniform pad row) x ∧ Fib x = OpeningMask.zero ∧ S x = OpeningMask.zero ∧
+      LR x = OpeningMask.zero ∧ W x = OpeningMask.zero ∧ ∀ a, row a = false → x a = p a := by
+  obtain ⟨e, he, fe, se⟩ := hrows p hf
+  have fpe : Fib (OpeningMask.add p e) = OpeningMask.zero := by
+    rw [hFib p e, hf, fe, OpeningMask.add_zero_zero]
+  have we : W (OpeningMask.add p e) = OpeningMask.zero := by
+    apply hWu
+    intro a ha
+    simp only [uniform, Bool.or_eq_false_iff] at ha
+    simp only [OpeningMask.add, hp a ha.1, he a ha.2]; grind
+  obtain ⟨z, hz, fz, sz, lz⟩ := hearly (OpeningMask.add p e) we fpe se
+  have hsupp : Supp (uniform pad row) (OpeningMask.add (OpeningMask.add p e) z) := by
+    intro a ha
+    simp only [uniform, Bool.or_eq_false_iff] at ha
+    simp only [OpeningMask.add, hp a ha.1, he a ha.2, hz a ha.2]; grind
+  refine ⟨OpeningMask.add (OpeningMask.add p e) z, hsupp, ?_, ?_, lz, hWu _ hsupp, ?_⟩
+  · rw [hFib _ z, fpe, fz, OpeningMask.add_zero_zero]
+  · rw [hS _ z, se, sz, OpeningMask.add_zero_zero]
+  · intro a ha
+    simp only [OpeningMask.add, he a ha, hz a ha]; grind
+
+namespace AtWidth
+
+open Dsig.Crypto.UniformZkWholeProofHvzk.BankRow.AtWidth
+
+abbrev BatchInputs := Dsig.Crypto.UniformZkWholeProofHvzk.Batch.InputsAt
+variable {tier : ExtWidth}
+
 /-- **H2 for `tableBlockFib` directly from `RowRank.eliminate` on `UniformPlan::pencil_flat`.** -/
-theorem tableBlockFib_stage_rowsReach {F : Type} [Lean.Grind.Field F] [DecidableEq F]
+theorem tableBlockFib_stage_rowsReach {limbs : Nat} [NeZero limbs] {F : Type} [Lean.Grind.Field F] [DecidableEq F]
     (h2 : (2 : F) = 0) (γ κ : Nat → F) (rb : Nat) (hκ : ∀ t, t < rb → κ t ≠ 0)
     (rows J q N0 : Nat) (hJ0 : 0 < J) (hJ : J ≤ rows) (hN : N0 + q ≤ 2 ^ rb) (X : Nat → F)
-    (hdist : ∀ i j, i < q → j < q → i ≠ j → X i ≠ X j) (c0 c1 : Nat → Fin 5 → F)
-    (hrank : (Dsig.Crypto.RowRank.eliminate (5 * (N0 + 1)) (J * N0)
+    (hdist : ∀ i j, i < q → j < q → i ≠ j → X i ≠ X j) (c0 c1 : Nat → Fin limbs → F)
+    (hrank : (Dsig.Crypto.RowRank.eliminate (limbs * (N0 + 1)) (J * N0)
       (Dsig.Crypto.RowRank.pencilMat J N0
-        (fun v => c0 (rows - J + v)) (fun v => c1 (rows - J + v)))).2.length = 5 * (N0 + 1)) :
+        (fun v => c0 (rows - J + v)) (fun v => c1 (rows - J + v)))).2.length = limbs * (N0 + 1)) :
     RowsReachStage (uniRow rows J) (tableBlockFib rows γ κ rb q X) (stage γ κ rb rows c0 c1) := by
   have hreach : Reaches (pencil rows J c0) (pencil rows J c1) N0 :=
     Dsig.Crypto.RowRank.reaches_of_rank h2 J N0 hJ0 _ _ hrank
@@ -411,35 +530,23 @@ theorem tableBlockFib_stage_rowsReach {F : Type} [Lean.Grind.Field F] [Decidable
     rw [stage_additive, hSx, ← stage_additive]
     exact heS
 
-/-! ## 2. Shipped `LR` (`shippedLanes`, `shippedRounds`), `mle = 0`, and H3 from `general_position` -/
-
-/-- The table word committed at code index `c` (`UniformPlan::table_index`). -/
-def codeWord (f0 rb : Nat) (x : Table) (c : Nat) : GF2_64 :=
-  flat rb x (tableIndex f0 rb c)
-
 /-- `UniformPlan::code_point` on a `bitVars`-length point `z`: `[z[0..6], z[6+rb..6+rb+f0], z[6..6+rb]]`. -/
-def codePointList (rb f0 : Nat) (z : List BinExt320) : List BinExt320 :=
+def codePointList (rb f0 : Nat) (z : List tier.E) : List tier.E :=
   z.take 6 ++ (z.drop (6 + rb)).take f0 ++ (z.drop 6).take rb
 
 /-- Exact lane evaluation `s_u = m_code~(u, z_code[6..])` emitted by the `BinPcs` prover. -/
-def shippedLaneEval (f0 rb : Nat) (z : List BinExt320) (x : Table) (u : Nat) : BinExt320 :=
+def shippedLaneEval (f0 rb : Nat) (z : List tier.E) (x : Table) (u : Nat) : tier.E :=
   Dsig.Spine.trueLane (codeWord f0 rb x) ((codePointList rb f0 z).drop 6) u
 
-/-- The 320 packed lane words (`pack_lanes(lane_evals)`), directly as a `GF2_64`-linear map of `x`. -/
-def shippedLanes (f0 rb : Nat) (z : List BinExt320) (x : Table) (k : Fin 320) : GF2_64 :=
+/-- The packed lane words (`pack_lanes(lane_evals)`), directly as a `GF2_64`-linear map of `x`. -/
+def shippedLanes (f0 rb : Nat) (z : List tier.E) (x : Table) (k : Fin tier.bits) : GF2_64 :=
   psum (2 ^ (f0 + rb)) fun c =>
     (if Dsig.Spine.extBit
         (Dsig.Spine.eqCube ((codePointList rb f0 z).drop 6)
           (Dsig.Spine.lsbBits (f0 + rb) c)) k.val
       then (1 : GF2_64) else 0) * codeWord f0 rb x c
 
-theorem codeWord_add (f0 rb : Nat) (a b : Table) (c : Nat) :
-    codeWord f0 rb (OpeningMask.add a b) c = codeWord f0 rb a c + codeWord f0 rb b c := rfl
-
-theorem codeWord_smul (f0 rb : Nat) (s : GF2_64) (x : Table) (c : Nat) :
-    codeWord f0 rb (smul s x) c = s * codeWord f0 rb x c := rfl
-
-theorem shippedLanes_fLinear (f0 rb : Nat) (z : List BinExt320) :
+theorem shippedLanes_fLinear (f0 rb : Nat) (z : List tier.E) :
     FLinear (shippedLanes f0 rb z) := by
   refine ⟨fun a b => ?_, fun s x => ?_⟩
   · funext k
@@ -452,8 +559,8 @@ theorem shippedLanes_fLinear (f0 rb : Nat) (z : List BinExt320) :
     exact psum_congr _ _ _ fun c _ => by grind
 
 private theorem ofLimb0_psum_gf64 (f : Nat → GF2_64) :
-    ∀ n, (Dsig.Crypto.RingSwitchSubfield.ofLimb0 (psum n f) : BinExt320) =
-      Dsig.Crypto.RingSwitchSubfield.rsum n (fun i => (Dsig.Crypto.RingSwitchSubfield.ofLimb0 (f i) : BinExt320))
+    ∀ n, (Dsig.Crypto.RingSwitchSubfield.ofLimb0 (psum n f) : tier.E) =
+      Dsig.Crypto.RingSwitchSubfield.rsum n (fun i => (Dsig.Crypto.RingSwitchSubfield.ofLimb0 (f i) : tier.E))
   | 0 => by
     apply Dsig.Spine.extBit_inj
     intro k _
@@ -473,7 +580,7 @@ private theorem ofLimb0_psum_gf64 (f : Nat → GF2_64) :
     · simp [hk]
 
 private theorem ofLimb0_ind_mul (b : Bool) (w : GF2_64) :
-    (Dsig.Crypto.RingSwitchSubfield.ofLimb0 ((if b then (1 : GF2_64) else 0) * w) : BinExt320) =
+    (Dsig.Crypto.RingSwitchSubfield.ofLimb0 ((if b then (1 : GF2_64) else 0) * w) : tier.E) =
       mul (Dsig.Crypto.RingSwitchSubfield.ind b) (Dsig.Crypto.RingSwitchSubfield.ofLimb0 w) := by
   cases b
   · simp only [Bool.false_eq_true, ↓reduceIte, Dsig.Crypto.RingSwitchSubfield.ind, zero_mul]
@@ -488,7 +595,7 @@ private theorem ofLimb0_ind_mul (b : Bool) (w : GF2_64) :
     have h1 : (1 : GF2_64) * w = w := by grind
     rw [h1]
 
-theorem codePointList_drop6_length {rb f0 : Nat} {z : List BinExt320}
+theorem codePointList_drop6_length {rb f0 : Nat} {z : List tier.E}
     (hz : z.length = 6 + rb + f0) :
     ((codePointList rb f0 z).drop 6).length = f0 + rb := by
   unfold codePointList
@@ -498,12 +605,12 @@ theorem codePointList_drop6_length {rb f0 : Nat} {z : List BinExt320}
   omega
 
 /-- **Bit-exact agreement of `shippedLanes` with the verifier's `BinPcsVerify.packedRow`.** -/
-theorem shippedLanes_eq_packedRow {f0 rb : Nat} {z : List BinExt320}
-    (hz : z.length = 6 + rb + f0) (x : Table) (k : Fin 320) :
+theorem shippedLanes_eq_packedRow {f0 rb : Nat} {z : List tier.E}
+    (hz : z.length = 6 + rb + f0) (x : Table) (k : Fin tier.bits) :
     shippedLanes f0 rb z x k = Dsig.Spine.packedRow (shippedLaneEval f0 rb z x) k.val := by
   have hlen := codePointList_drop6_length hz
-  apply Dsig.Spine.ofLimb0_inj (m := Dsig.BinField.mExt)
-  have hpack := Dsig.Spine.packedRow_eq_ring_row Dsig.BinField.bin320
+  apply Dsig.Spine.ofLimb0_inj (m := tier.field.m)
+  have hpack := Dsig.Spine.packedRow_eq_ring_row tier.field
     (codeWord f0 rb x)
     (fun c => Dsig.Spine.eqCube ((codePointList rb f0 z).drop 6)
       (Dsig.Spine.lsbBits (f0 + rb) c))
@@ -518,18 +625,18 @@ theorem shippedLanes_eq_packedRow {f0 rb : Nat} {z : List BinExt320}
   rw [hl] at hpack
   rw [hpack]
   unfold shippedLanes Dsig.Crypto.RingSwitchSubfield.row
-  rw [ofLimb0_psum_gf64]
+  rw [ofLimb0_psum_gf64 (tier := tier)]
   refine Dsig.Spine.rsum_congr (2 ^ (f0 + rb)) _ _ fun c _ => ?_
   exact ofLimb0_ind_mul _ _
 
 /-- Zero `shippedLanes` forces all 64 prover lane evaluations to vanish. -/
-theorem shippedLaneEval_zero_of_shippedLanes_zero {f0 rb : Nat} {z : List BinExt320}
+theorem shippedLaneEval_zero_of_shippedLanes_zero {f0 rb : Nat} {z : List tier.E}
     (hz : z.length = 6 + rb + f0) {x : Table}
     (hL : shippedLanes f0 rb z x = OpeningMask.zero) (u : Nat) (hu : u < 64) :
     shippedLaneEval f0 rb z x u = zero := by
   apply Dsig.Spine.extBit_inj
   intro k hk
-  change k < 320 at hk
+  change k < tier.bits at hk
   rw [Dsig.Spine.extBit_zero]
   have h0 : shippedLanes f0 rb z x ⟨k, hk⟩ = 0 := congrFun hL ⟨k, hk⟩
   rw [shippedLanes_eq_packedRow hz x ⟨k, hk⟩] at h0
@@ -539,16 +646,16 @@ theorem shippedLaneEval_zero_of_shippedLanes_zero {f0 rb : Nat} {z : List BinExt
   simpa [Dsig.Spine.packedRow, Dsig.Spine.packBits_testBit, hu] using htb
 
 /-- Zero `shippedLanes` forces the verifier's initial ring-switch claim `BinPcsVerify.sigmaOf` to `0`. -/
-theorem sigmaOf_zero_of_shippedLanes_zero {f0 rb : Nat} {z : List BinExt320}
+theorem sigmaOf_zero_of_shippedLanes_zero {f0 rb : Nat} {z : List tier.E}
     (hz : z.length = 6 + rb + f0) {x : Table}
     (hL : shippedLanes f0 rb z x = OpeningMask.zero)
-    (pf : Dsig.Spine.BinPcsVerify.Proof)
+    (pf : Dsig.Spine.BinPcsVerify.ProofAt tier.E)
     (hlanes : ∀ u, u < 64 → Dsig.Spine.BinPcsVerify.laneEvalsOf pf 0 u = shippedLaneEval f0 rb z x u)
-    (η α : BinExt320) :
+    (η α : tier.E) :
     Dsig.Spine.BinPcsVerify.sigmaOf pf 1 η α = zero := by
   unfold Dsig.Spine.BinPcsVerify.sigmaOf Dsig.Crypto.RingSwitchSubfield.sigma
   refine Dsig.Piop.UniPoly.evalCoeffs_eq_zero_of_all_zero α _ fun c hc => ?_
-  obtain ⟨k, hk, rfl⟩ := Dsig.Crypto.RingSwitchSubfield.mem_cl 320 _ c hc
+  obtain ⟨k, hk, rfl⟩ := Dsig.Crypto.RingSwitchSubfield.mem_cl tier.bits _ c hc
   have hcomb : ∀ u, u < 64 →
       (((List.range 64).map (Dsig.Spine.combinedProverLane 1
         (Dsig.Spine.BinPcsVerify.laneEvalsOf pf) η)).getD u zero) = zero := by
@@ -585,9 +692,9 @@ private theorem bitsNat_append : ∀ (a b : List Bool),
     cases x <;> simp <;> omega
 
 /-- **Table-order MLE equals code-order MLE at `codePointList` (`mle_tableBits_eq_codePoint_mle`).** -/
-theorem mle_tableBits_eq_codePoint_mle (p : Row) (x : Table) (z : List BinExt320)
+theorem mle_tableBits_eq_codePoint_mle (p : Row) (x : Table) (z : List tier.E)
     (hbit : p.bitVars = 6 + rowBits p + f0 p) (hz : z.length = p.bitVars) :
-    Twist.mle (tableBits p x) z =
+    Twist.mle (tableBitsAt tier p x) z =
       Dsig.Category.mle (codePointList (rowBits p) (f0 p) z)
         (Dsig.Spine.committedBitTable (codeWord (f0 p) (rowBits p) x)) := by
   let rb := rowBits p
@@ -608,12 +715,12 @@ theorem mle_tableBits_eq_codePoint_mle (p : Row) (x : Table) (z : List BinExt320
   have hcodeSplit : codePointList rb f z = zLo ++ (zRow ++ zCol) := by
     unfold codePointList
     exact List.append_assoc zLo zRow zCol
-  have hL : Twist.mle (tableBits p x) z =
+  have hL : Twist.mle (tableBitsAt tier p x) z =
       Dsig.Category.mle z (Dsig.Spine.committedBitTable (flat rb x)) := by
     rw [Dsig.Spine.ClaimBatch.mle_eq_twist]
     apply Twist.mle_congr
     intro i hi
-    unfold tableBits Dsig.Spine.committedBitTable
+    unfold tableBitsAt Dsig.Spine.committedBitTable
     have htake : (Dsig.Spine.lsbBits z.length i).take 6 =
         Dsig.Spine.lsbBits 6 (i % 64) := by
       have hlen6 : 6 ≤ z.length := by omega
@@ -722,12 +829,12 @@ theorem mle_tableBits_eq_codePoint_mle (p : Row) (x : Table) (z : List BinExt320
   rw [hidx]
 
 /-- **Key corollary (`mle_zero_of_shippedLanes_zero`):**
-Zero `shippedLanes` forces `Twist.mle (tableBits p x) z = 0`, discharging `finalZero` of
+Zero `shippedLanes` forces `Twist.mle (tableBitsAt tier p x) z = 0`, discharging `finalZero` of
 `BankRow.bankRow_all_rounds_zero` directly from `LR = 0`. -/
-theorem mle_zero_of_shippedLanes_zero (p : Row) (x : Table) (z : List BinExt320)
+theorem mle_zero_of_shippedLanes_zero (p : Row) (x : Table) (z : List tier.E)
     (hbit : p.bitVars = 6 + rowBits p + f0 p) (hz : z.length = p.bitVars)
     (hL : shippedLanes (f0 p) (rowBits p) z x = OpeningMask.zero) :
-    Twist.mle (tableBits p x) z = zero := by
+    Twist.mle (tableBitsAt tier p x) z = zero := by
   have hlen : (codePointList (rowBits p) (f0 p) z).length = p.bitVars := by
     unfold codePointList
     simp only [List.length_append, List.length_take, List.length_drop, hz]
@@ -746,15 +853,15 @@ theorem mle_zero_of_shippedLanes_zero (p : Row) (x : Table) (z : List BinExt320)
       rwa [hbs] at this
     exact shippedLaneEval_zero_of_shippedLanes_zero (hz.trans hbit) hL _ hu
 
-/-- Stage-0 early round messages `(c0_t, c2_t, e0_t, e1_t)` for `t < f0` (`4 * f0` `BinExt320`
-elements = `20 * f0` `GF2_64` limbs), given the coin-dependent linear weights `roundW` of
+/-- Stage-0 early round messages `(c0_t, c2_t, e0_t, e1_t)` for `t < f0` (`4 * f0` `tier.E`
+elements = `tier.words * 4 * f0` `GF2_64` limbs), given the coin-dependent linear weights `roundW` of
 `stage_rounds_transpose`. -/
-def shippedRounds (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → BinExt320) (x : Table)
-    (i : Fin (20 * f0)) : GF2_64 :=
+def shippedRounds (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → tier.E) (x : Table)
+    (i : Fin (tier.words * 4 * f0)) : GF2_64 :=
   psum (2 ^ (f0 + rb)) fun c =>
-    coeff (roundW ⟨i.val / 5, by omega⟩ c).val (i.val % 5) * codeWord f0 rb x c
+    coeff (roundW ⟨i.val / tier.words, Nat.div_lt_of_lt_mul (by rw [← Nat.mul_assoc]; exact i.isLt)⟩ c).val (i.val % tier.words) * codeWord f0 rb x c
 
-theorem shippedRounds_fLinear (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → BinExt320) :
+theorem shippedRounds_fLinear (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → tier.E) :
     FLinear (shippedRounds f0 rb roundW) := by
   refine ⟨fun a b => ?_, fun s x => ?_⟩
   · funext i
@@ -766,44 +873,48 @@ theorem shippedRounds_fLinear (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → B
     rw [← psum_mul_left]
     exact psum_congr _ _ _ fun c _ => by grind
 
-/-- Reconstruct one `BinExt320` round message (`4 * t + slot`) from its 5 limbs in `shippedRounds`. -/
-def roundElemOf (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → BinExt320) (x : Table)
-    (r : Fin (4 * f0)) : BinExt320 :=
-  ⟨[shippedRounds f0 rb roundW x ⟨5 * r.val + 0, by omega⟩,
-    shippedRounds f0 rb roundW x ⟨5 * r.val + 1, by omega⟩,
-    shippedRounds f0 rb roundW x ⟨5 * r.val + 2, by omega⟩,
-    shippedRounds f0 rb roundW x ⟨5 * r.val + 3, by omega⟩,
-    shippedRounds f0 rb roundW x ⟨5 * r.val + 4, by omega⟩], rfl⟩
+private theorem roundLimb_lt {f0 r : Nat} (hr : r < 4 * f0) (l : Fin tier.words) :
+    tier.words * r + l.val < tier.words * 4 * f0 := by
+  rw [Nat.mul_assoc]
+  exact limb_lt hr l
 
-theorem roundElemOf_eq_zero_iff (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → BinExt320)
+/-- Reconstruct a round entry from its consecutive little-endian limbs. -/
+def roundElemOf (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → tier.E) (x : Table)
+    (r : Fin (4 * f0)) : tier.E :=
+  ofLimbs tier fun l =>
+    shippedRounds f0 rb roundW x ⟨tier.words * r.val + l.val, roundLimb_lt r.isLt l⟩
+
+theorem roundElemOf_eq_zero_iff (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → tier.E)
     (x : Table) (r : Fin (4 * f0)) :
     roundElemOf f0 rb roundW x r = zero ↔
-      ∀ l : Fin 5, shippedRounds f0 rb roundW x ⟨5 * r.val + l.val, by omega⟩ = 0 := by
+      ∀ l : Fin tier.words, shippedRounds f0 rb roundW x
+        ⟨tier.words * r.val + l.val, roundLimb_lt r.isLt l⟩ = 0 := by
   constructor
   · intro h l
-    have hc : coeff (roundElemOf f0 rb roundW x r).val l.val = coeff (zero : BinExt320).val l.val :=
-      congrArg (fun e : BinExt320 => coeff e.val l.val) h
-    rcases l with ⟨l, hl⟩
-    match l, hl with
-    | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ => exact hc
-  · intro hl
+    have hc := congrArg (fun a : tier.E => coeff a.val l.val) h
+    change coeff (ofLimbs tier _).val l.val = coeff (List.replicate tier.words (zero : GF2_64)) l.val at hc
+    rw [coeff_ofLimbs, Dsig.Spine.coeff_replicate_zero] at hc
+    exact hc
+  · intro h
     apply K.ext
-    show [shippedRounds f0 rb roundW x ⟨5 * r.val + 0, _⟩,
-          shippedRounds f0 rb roundW x ⟨5 * r.val + 1, _⟩,
-          shippedRounds f0 rb roundW x ⟨5 * r.val + 2, _⟩,
-          shippedRounds f0 rb roundW x ⟨5 * r.val + 3, _⟩,
-          shippedRounds f0 rb roundW x ⟨5 * r.val + 4, _⟩] = [0, 0, 0, 0, 0]
-    rw [hl ⟨0, by decide⟩, hl ⟨1, by decide⟩, hl ⟨2, by decide⟩, hl ⟨3, by decide⟩, hl ⟨4, by decide⟩]
+    apply eq_of_peq_of_length_eq ((roundElemOf f0 rb roundW x r).2.trans (zero : tier.E).2.symm)
+    intro l
+    by_cases hl : l < tier.words
+    · unfold roundElemOf
+      rw [coeff_ofLimbs tier _ ⟨l, hl⟩, h ⟨l, hl⟩]
+      exact (Dsig.Spine.coeff_replicate_zero l tier.words).symm
+    · rw [coeff_of_length_le _ _ (by rw [(roundElemOf f0 rb roundW x r).2]; exact Nat.le_of_not_lt hl),
+          coeff_of_length_le _ _ (by rw [(zero : tier.E).2]; exact Nat.le_of_not_lt hl)]
 
-/-- Full Stage-0 early view `LR` (`320 + 20 * f0` `GF2_64` words): the 320 packed lane words
-followed by the `20 * f0` words of the `f0` fold rounds' `(c0, c2, e0, e1)`. -/
-def shippedLR (f0 rb : Nat) (z : List BinExt320) (roundW : Fin (4 * f0) → Nat → BinExt320)
-    (x : Table) (i : Fin (320 + 20 * f0)) : GF2_64 :=
-  if h : i.val < 320 then shippedLanes f0 rb z x ⟨i.val, h⟩
-  else shippedRounds f0 rb roundW x ⟨i.val - 320, by omega⟩
+/-- Full Stage-0 early view `LR` (`tier.bits + tier.words * 4 * f0` `GF2_64` words): the packed lane words
+followed by the `tier.words * 4 * f0` words of the `f0` fold rounds' `(c0, c2, e0, e1)`. -/
+def shippedLR (f0 rb : Nat) (z : List tier.E) (roundW : Fin (4 * f0) → Nat → tier.E)
+    (x : Table) (i : Fin (tier.bits + tier.words * 4 * f0)) : GF2_64 :=
+  if h : i.val < tier.bits then shippedLanes f0 rb z x ⟨i.val, h⟩
+  else shippedRounds f0 rb roundW x ⟨i.val - tier.bits, by omega⟩
 
-theorem shippedLR_fLinear (f0 rb : Nat) (z : List BinExt320)
-    (roundW : Fin (4 * f0) → Nat → BinExt320) :
+theorem shippedLR_fLinear (f0 rb : Nat) (z : List tier.E)
+    (roundW : Fin (4 * f0) → Nat → tier.E) :
     FLinear (shippedLR f0 rb z roundW) := by
   refine ⟨fun a b => ?_, fun s x => ?_⟩
   · funext i
@@ -819,7 +930,7 @@ theorem shippedLR_fLinear (f0 rb : Nat) (z : List BinExt320)
 
 /-! ### Exact `BinPcsVerify.claimGo` relation & H3 from `general_position` -/
 
-private theorem affNext_zero_step (a b : BinExt320) :
+private theorem affNext_zero_step (a b : tier.E) :
     Dsig.Spine.affNext true
       (Dsig.Spine.BinPcsVerify.qOf zero (zero, zero))
       (Dsig.Spine.BinPcsVerify.eOf (zero, zero)) a b = zero := by
@@ -827,7 +938,7 @@ private theorem affNext_zero_step (a b : BinExt320) :
     Dsig.Spine.BinPcsVerify.eOf, UniPoly.eval, UniPoly.evalCoeffs]
   field_alg
 
-private theorem affNext_last_c0 (c0 a b : BinExt320) :
+private theorem affNext_last_c0 (c0 a b : tier.E) :
     Dsig.Spine.affNext true
       (Dsig.Spine.BinPcsVerify.qOf zero (c0, zero))
       (Dsig.Spine.BinPcsVerify.eOf (zero, zero)) a b = c0 := by
@@ -835,8 +946,8 @@ private theorem affNext_last_c0 (c0 a b : BinExt320) :
     Dsig.Spine.BinPcsVerify.eOf, UniPoly.eval, UniPoly.evalCoeffs]
   field_alg
 
-private theorem claimGo_zero_prefix (pf : Dsig.Spine.BinPcsVerify.Proof) (tf : Nat) :
-    ∀ (i : Nat) (rs : List (BinExt320 × BinExt320)),
+private theorem claimGo_zero_prefix (pf : Dsig.Spine.BinPcsVerify.ProofAt tier.E) (tf : Nat) :
+    ∀ (i : Nat) (rs : List (tier.E × tier.E)),
       i + rs.length ≤ tf →
       (∀ t, i ≤ t → t < i + rs.length →
         pf.sumcheck.getD t (zero, zero) = (zero, zero) ∧
@@ -850,8 +961,8 @@ private theorem claimGo_zero_prefix (pf : Dsig.Spine.BinPcsVerify.Proof) (tf : N
     exact claimGo_zero_prefix pf tf (i + 1) rs (by simp at htf ⊢; omega)
       (fun t h1 h2 => hzero t (by omega) (by simp at h2 ⊢; omega))
 
-private theorem claimGo_append (pf : Dsig.Spine.BinPcsVerify.Proof) (tf : Nat) :
-    ∀ (i : Nat) (c : BinExt320) (xs ys : List (BinExt320 × BinExt320)),
+private theorem claimGo_append (pf : Dsig.Spine.BinPcsVerify.ProofAt tier.E) (tf : Nat) :
+    ∀ (i : Nat) (c : tier.E) (xs ys : List (tier.E × tier.E)),
       Dsig.Spine.BinPcsVerify.claimGo pf tf i c (xs ++ ys) =
         Dsig.Spine.BinPcsVerify.claimGo pf tf (i + xs.length)
           (Dsig.Spine.BinPcsVerify.claimGo pf tf i c xs) ys
@@ -871,9 +982,9 @@ private theorem list_split_last {α : Type} :
 /-- **Exact verifier sum-check relation on `BinPcsVerify.claimGo` (`claimGo_eq_last_c0`):**
 When the incoming claim is `0`, rounds `0 .. f0 - 2` vanish, and `c2 = e0 = e1 = 0` in the final
 stage-0 round `f0 - 1`, the claim after `f0` fold rounds equals `(pf.sumcheck[f0 - 1]).1` (`c0`),
-the exact 5 limbs dropped by `UniformPlan::general_position`. -/
-theorem claimGo_eq_last_c0 (pf : Dsig.Spine.BinPcsVerify.Proof) (tf f0 : Nat)
-    (hf0 : 1 ≤ f0) (htf : f0 ≤ tf) (rs : List (BinExt320 × BinExt320)) (hrs : rs.length = f0)
+the exact limbs dropped by `UniformPlan::general_position`. -/
+theorem claimGo_eq_last_c0 (pf : Dsig.Spine.BinPcsVerify.ProofAt tier.E) (tf f0 : Nat)
+    (hf0 : 1 ≤ f0) (htf : f0 ≤ tf) (rs : List (tier.E × tier.E)) (hrs : rs.length = f0)
     (hprev : ∀ t, t < f0 - 1 →
       pf.sumcheck.getD t (zero, zero) = (zero, zero) ∧
       pf.terms.getD t (zero, zero) = (zero, zero))
@@ -895,114 +1006,40 @@ theorem claimGo_eq_last_c0 (pf : Dsig.Spine.BinPcsVerify.Proof) (tf f0 : Nat)
       rfl
   rw [hpair, affNext_last_c0]
 
-/-- Column-index map skipping the 5 dependent limbs of `c0_{f0-1}` at offset
-`320 + 20 * (f0 - 1)` (`pcs_uniform.rs`: `c0 = need - 4 * E::WORDS`). -/
-def dropLastC0 (f0 i : Nat) : Nat :=
-  if i < 320 + 20 * (f0 - 1) then i else i + 5
+/-- Column-index map skipping the dependent limbs of `c0_{f0-1}` at offset
+`tier.bits + tier.words * 4 * (f0 - 1)` (`pcs_uniform.rs`: `c0 = need - 4 * E::WORDS`). -/
+def dropLastC0 (tier : ExtWidth) (f0 i : Nat) : Nat :=
+  if i < tier.bits + tier.words * 4 * (f0 - 1) then i else i + tier.words
 
-theorem dropLastC0_lt {f0 i : Nat} (hf0 : 1 ≤ f0) (hi : i < 320 + 20 * f0 - 5) :
-    dropLastC0 f0 i < 320 + 20 * f0 := by
+theorem dropLastC0_lt {f0 i : Nat} (hf0 : 1 ≤ f0) (hi : i < tier.bits + tier.words * 4 * f0 - tier.words) :
+    dropLastC0 tier f0 i < tier.bits + tier.words * 4 * f0 := by
+  have := Nat.mul_le_mul_left (tier.words * 4) (show f0 - 1 + 1 ≤ f0 by omega)
+  rw [Nat.mul_succ] at this
   unfold dropLastC0; split <;> omega
 
-/-- A syzygy family of `total` tables `uniTable (syz m)` as constructed by `UniformPlan::family`. -/
-structure SyzygyFamily (γ κ : Nat → GF2_64) (rb rows J q : Nat) (X : Nat → GF2_64)
-    (c0 c1 : Nat → Fin 5 → GF2_64) (total : Nat) where
-  syz : Nat → Nat → Nat → GF2_64
-  degBound : ∀ m, m < total → ∀ d, 2 ^ rb - q ≤ d → syz m d = OpeningMask.zero
-  isSyzygy : ∀ m, m < total → ∀ d, conv (pencil rows J c0) (pencil rows J c1) (syz m) d = OpeningMask.zero
-
-/-- The `m`-th member table `σ_v V(w) w^e` of the syzygy family (`UniformPlan::family`). -/
-noncomputable def SyzygyFamily.member {γ κ : Nat → GF2_64} {rb rows J q : Nat} {X : Nat → GF2_64}
-    {c0 c1 : Nat → Fin 5 → GF2_64} {total : Nat}
-    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) (m : Nat) : Table :=
-  uniTable γ κ rb rows J q X (2 ^ rb - q) (F.syz m)
-
-theorem SyzygyFamily.member_supp {γ κ : Nat → GF2_64} {rb rows J q : Nat} {X : Nat → GF2_64}
-    {c0 c1 : Nat → Fin 5 → GF2_64} {total : Nat}
-    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) (m : Nat) :
-    Supp (uniRow rows J) (F.member m) := by
-  intro k hk
-  have hk' : ¬ (rows - J ≤ k.1 ∧ k.1 < rows) := by simpa [uniRow] using hk
-  exact ite_eq_right hk'
-
-theorem SyzygyFamily.member_fib {γ κ : Nat → GF2_64} {rb rows J q : Nat} {X : Nat → GF2_64}
-    {c0 c1 : Nat → Fin 5 → GF2_64} {total : Nat}
-    (hκ : ∀ t, t < rb → κ t ≠ 0) (hq : q ≤ 2 ^ rb) (hJ : J ≤ rows)
-    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) (m : Nat) :
-    tableBlockFib rows γ κ rb q X (F.member m) = OpeningMask.zero := by
-  have hNq : q + (2 ^ rb - q) ≤ 2 ^ rb := by omega
-  funext k
-  simp only [tableBlockFib, OpeningMask.zero]
-  split
-  · simp only [blockFib]
-    split
-    · rename_i hk
-      by_cases hu : rows - J ≤ k.1 ∧ k.1 < rows
-      · have hv : k.1 = rows - J + (k.1 - (rows - J)) := by omega
-        change rowRead γ κ rb (F.member m) k.1 (X k.2) = 0
-        rw [hv, SyzygyFamily.member, rowRead_uniTable_on γ κ rb rows J q X _ hκ hNq hJ _ (by omega)]
-        unfold uniPoly
-        rw [vanishPoly_root q X hk]; grind
-      · exact rowRead_uniTable_off γ κ rb rows J q X _ _ hu _
-    · rfl
-  · rfl
-
-theorem SyzygyFamily.member_stage {γ κ : Nat → GF2_64} {rb rows J q : Nat} {X : Nat → GF2_64}
-    {c0 c1 : Nat → Fin 5 → GF2_64} {total : Nat}
-    (hκ : ∀ t, t < rb → κ t ≠ 0) (hq : q ≤ 2 ^ rb) (hJ : J ≤ rows)
-    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) {m : Nat} (hm : m < total) :
-    stage γ κ rb rows c0 c1 (F.member m) = OpeningMask.zero := by
-  have hNq : q + (2 ^ rb - q) ≤ 2 ^ rb := by omega
-  funext p
-  obtain ⟨w, r⟩ := p
-  show psum rows (fun u => (c0 u r + w * c1 u r) * rowRead γ κ rb (F.member m) u w) = 0
-  have hsplit := psum_split (rows - J) J
-    (fun u => (c0 u r + w * c1 u r) * rowRead γ κ rb (F.member m) u w)
-  rw [Nat.sub_add_cancel hJ] at hsplit
-  rw [hsplit, psum_congr (rows - J) _ (fun _ => 0) (fun u hu => by
-      rw [SyzygyFamily.member, rowRead_uniTable_off γ κ rb rows J q X _ _ (by omega)]; grind),
-    Dsig.Crypto.PadsInterpolation.psum_zero',
-    psum_congr J _ (fun v => vanishPoly q X w * ((c0 (rows - J + v) r + w * c1 (rows - J + v) r) *
-        psum (2 ^ rb - q) (fun d => F.syz m d v * w ^ d))) (fun v hv => by
-      rw [SyzygyFamily.member, rowRead_uniTable_on γ κ rb rows J q X _ hκ hNq hJ _ hv]
-      unfold uniPoly; grind),
-    psum_mul_left,
-    lin_identity w J (2 ^ rb - q) _ _ (F.syz m) (fun v => congrFun (F.degBound m hm _ (Nat.le_refl _)) v)]
-  have hzero : psum (2 ^ rb - q + 1) (fun d =>
-      (psum J (fun v => c0 (rows - J + v) r * F.syz m d v) +
-        if d = 0 then 0 else psum J (fun v => c1 (rows - J + v) r * F.syz m (d - 1) v)) * w ^ d) = 0 := by
-    rw [psum_congr _ _ (fun _ => 0) (fun d _ => by
-      have hconv := congrFun (F.isSyzygy m hm d) r
-      rw [conv_apply] at hconv
-      change psum J (fun v => c0 (rows - J + v) r * F.syz m d v) +
-        (if d = 0 then 0 else psum J (fun v => c1 (rows - J + v) r * F.syz m (d - 1) v)) = 0 at hconv
-      rw [hconv]; grind)]
-    exact Dsig.Crypto.PadsInterpolation.psum_zero' _
-  rw [hzero]; grind
-
-/-- The `(320 + 20 * f0 - 5) × total` dropped-column matrix checked by `UniformPlan::general_position`. -/
-noncomputable def gpMatrix (f0 rb : Nat) (z : List BinExt320)
-    (roundW : Fin (4 * f0) → Nat → BinExt320) (hf0 : 1 ≤ f0)
+/-- The `(tier.bits + tier.words * 4 * f0 - tier.words) × total` dropped-column matrix checked by `UniformPlan::general_position`. -/
+noncomputable def gpMatrix (f0 rb : Nat) (z : List tier.E)
+    (roundW : Fin (4 * f0) → Nat → tier.E) (hf0 : 1 ≤ f0)
     {γ κ : Nat → GF2_64} {rows J q : Nat} {X : Nat → GF2_64}
-    {c0 c1 : Nat → Fin 5 → GF2_64} {total : Nat}
+    {c0 c1 : Nat → Fin tier.words → GF2_64} {total : Nat}
     (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) (i m : Nat) : GF2_64 :=
-  if h : i < 320 + 20 * f0 - 5 then
-    shippedLR f0 rb z roundW (F.member m) ⟨dropLastC0 f0 i, dropLastC0_lt hf0 h⟩
+  if h : i < tier.bits + tier.words * 4 * f0 - tier.words then
+    shippedLR f0 rb z roundW (F.member m) ⟨dropLastC0 tier f0 i, dropLastC0_lt (tier := tier) hf0 h⟩
   else 0
 
 /-- **H3 discharged from `UniformPlan::general_position` (`h3_of_general_position`):**
-If `RowRank.eliminate` finds `320 + 20 * f0 - 5` pivots on the dropped syzygy-family matrix `gpMatrix`
+If `RowRank.eliminate` finds `tier.bits + tier.words * 4 * f0 - tier.words` pivots on the dropped syzygy-family matrix `gpMatrix`
 and the stage-0 sum-check ends at a stage-1 claim determined by `stage x` (vanishing when `stage x = 0`),
 then `KernelReachesEarlyKer` holds for the shipped `(tableBlockFib, stage, shippedLR, W)`. -/
 theorem h3_of_general_position {KW : Type}
     (f0 rb rows J q total tf : Nat) (hf0 : 1 ≤ f0) (htf : f0 ≤ tf) (hq : q ≤ 2 ^ rb) (hJ : J ≤ rows)
     (γ κ : Nat → GF2_64) (hκ : ∀ t, t < rb → κ t ≠ 0) (X : Nat → GF2_64)
-    (c0 c1 : Nat → Fin 5 → GF2_64)
-    (z : List BinExt320) (hz : z.length = 6 + rb + f0)
-    (roundW : Fin (4 * f0) → Nat → BinExt320)
+    (c0 c1 : Nat → Fin tier.words → GF2_64)
+    (z : List tier.E) (hz : z.length = 6 + rb + f0)
+    (roundW : Fin (4 * f0) → Nat → tier.E)
     (W : Table → KW → GF2_64)
-    (pfOf : Table → Dsig.Spine.BinPcsVerify.Proof)
-    (η α : BinExt320) (rs : List (BinExt320 × BinExt320)) (hrs : rs.length = f0)
+    (pfOf : Table → Dsig.Spine.BinPcsVerify.ProofAt tier.E)
+    (η α : tier.E) (rs : List (tier.E × tier.E)) (hrs : rs.length = f0)
     (hpfLanes : ∀ x u, u < 64 →
       Dsig.Spine.BinPcsVerify.laneEvalsOf (pfOf x) 0 u = shippedLaneEval f0 rb z x u)
     (hpfSum : ∀ x t, (ht : t < f0) →
@@ -1017,17 +1054,19 @@ theorem h3_of_general_position {KW : Type}
       Dsig.Spine.BinPcsVerify.claimGo (pfOf x) tf 0
         (Dsig.Spine.BinPcsVerify.sigmaOf (pfOf x) 1 η α) rs = zero)
     (F : SyzygyFamily γ κ rb rows J q X c0 c1 total)
-    (hgp : (Dsig.Crypto.RowRank.eliminate (320 + 20 * f0 - 5) total
-      (gpMatrix f0 rb z roundW hf0 F)).2.length = 320 + 20 * f0 - 5)
+    (hgp : (Dsig.Crypto.RowRank.eliminate (tier.bits + tier.words * 4 * f0 - tier.words) total
+      (gpMatrix f0 rb z roundW hf0 F)).2.length = tier.bits + tier.words * 4 * f0 - tier.words)
     (hW : OpeningMask.Additive W) (hWrow : VanishesOn (uniRow rows J) W) :
     KernelReachesEarlyKer (uniRow rows J)
       (tableBlockFib rows γ κ rb q X)
       (stage γ κ rb rows c0 c1)
       (shippedLR f0 rb z roundW) W := by
+  have size := Nat.mul_le_mul_left (tier.words * 4) (show f0 - 1 + 1 ≤ f0 by omega)
+  rw [Nat.mul_succ] at size
   intro x hxW hxF hxS
-  let target : Fin (320 + 20 * f0 - 5) → GF2_64 :=
-    fun i => shippedLR f0 rb z roundW x ⟨dropLastC0 f0 i.val, dropLastC0_lt hf0 i.isLt⟩
-  obtain ⟨a, ha⟩ := coupling_solve gf2_64_two_eq_zero (320 + 20 * f0 - 5) total
+  let target : Fin (tier.bits + tier.words * 4 * f0 - tier.words) → GF2_64 :=
+    fun i => shippedLR f0 rb z roundW x ⟨dropLastC0 tier f0 i.val, dropLastC0_lt (tier := tier) hf0 i.isLt⟩
+  obtain ⟨a, ha⟩ := coupling_solve gf2_64_two_eq_zero (tier.bits + tier.words * 4 * f0 - tier.words) total
     (gpMatrix f0 rb z roundW hf0 F) hgp target
   let corr : Table := linComb total a (fun m => F.member m.val)
   have hcorrSupp : Supp (uniRow rows J) corr :=
@@ -1042,8 +1081,8 @@ theorem h3_of_general_position {KW : Type}
     funext p
     rw [rsum_congr (g := fun _ => (0 : GF2_64)), UniformZkWholeProofHvzk.rsum_zero]; · rfl
     · intro m; rw [F.member_stage hκ hq hJ m.isLt]; simp only [OpeningMask.zero]; grind
-  have hsumLR : ∀ i : Fin (320 + 20 * f0 - 5),
-      shippedLR f0 rb z roundW (OpeningMask.add x corr) ⟨dropLastC0 f0 i.val, dropLastC0_lt hf0 i.isLt⟩ = 0 := by
+  have hsumLR : ∀ i : Fin (tier.bits + tier.words * 4 * f0 - tier.words),
+      shippedLR f0 rb z roundW (OpeningMask.add x corr) ⟨dropLastC0 tier f0 i.val, dropLastC0_lt (tier := tier) hf0 i.isLt⟩ = 0 := by
     intro i
     rw [(shippedLR_fLinear f0 rb z roundW).1 x corr]
     simp only [OpeningMask.add]
@@ -1052,9 +1091,9 @@ theorem h3_of_general_position {KW : Type}
     have hai := ha i
     simp only [gpMatrix, i.isLt, ↓reduceDIte, target] at hai
     have hcomm : rsum total (fun m => a m * shippedLR f0 rb z roundW (F.member m.val)
-        ⟨dropLastC0 f0 i.val, dropLastC0_lt hf0 i.isLt⟩) =
+        ⟨dropLastC0 tier f0 i.val, dropLastC0_lt (tier := tier) hf0 i.isLt⟩) =
         rsum total (fun m => shippedLR f0 rb z roundW (F.member m.val)
-          ⟨dropLastC0 f0 i.val, dropLastC0_lt hf0 i.isLt⟩ * a m) :=
+          ⟨dropLastC0 tier f0 i.val, dropLastC0_lt (tier := tier) hf0 i.isLt⟩ * a m) :=
       rsum_congr fun m => by grind
     rw [hcomm, hai]
     have h2 := gf2_64_two_eq_zero
@@ -1067,8 +1106,8 @@ theorem h3_of_general_position {KW : Type}
   have hx'Lanes : shippedLanes f0 rb z x' = OpeningMask.zero := by
     funext k
     have hi := hsumLR ⟨k.val, by omega⟩
-    have hd : dropLastC0 f0 k.val = k.val := by unfold dropLastC0; split <;> omega
-    have hlt : k.val < 320 := k.isLt
+    have hd : dropLastC0 tier f0 k.val = k.val := by unfold dropLastC0; split <;> omega
+    have hlt : k.val < tier.bits := k.isLt
     simp only [shippedLR, hd, hlt, ↓reduceDIte] at hi
     exact hi
   have hx'Prev : ∀ t, t < f0 - 1 →
@@ -1080,13 +1119,14 @@ theorem h3_of_general_position {KW : Type}
       intro s hs
       rw [roundElemOf_eq_zero_iff]
       intro l
-      have idx_lt : 320 + 5 * (4 * t + s) + l.val < 320 + 20 * (f0 - 1) := by omega
-      have hi := hsumLR ⟨320 + 5 * (4 * t + s) + l.val, by omega⟩
-      have hd : dropLastC0 f0 (320 + 5 * (4 * t + s) + l.val) = 320 + 5 * (4 * t + s) + l.val := by
+      have prev := roundLimb_lt (f0 := f0 - 1) (r := 4 * t + s) (by omega) l
+      have idx_lt : tier.bits + tier.words * (4 * t + s) + l.val < tier.bits + tier.words * 4 * (f0 - 1) := by omega
+      have hi := hsumLR ⟨tier.bits + tier.words * (4 * t + s) + l.val, by omega⟩
+      have hd : dropLastC0 tier f0 (tier.bits + tier.words * (4 * t + s) + l.val) = tier.bits + tier.words * (4 * t + s) + l.val := by
         unfold dropLastC0; simp [idx_lt]
-      have hge : ¬ (320 + 5 * (4 * t + s) + l.val < 320) := by omega
+      have hge : ¬ (tier.bits + tier.words * (4 * t + s) + l.val < tier.bits) := by omega
       simp only [shippedLR, hd, hge, ↓reduceDIte] at hi
-      simpa only [show 320 + 5 * (4 * t + s) + l.val - 320 = 5 * (4 * t + s) + l.val by omega] using hi
+      simpa only [show tier.bits + tier.words * (4 * t + s) + l.val - tier.bits = tier.words * (4 * t + s) + l.val by omega] using hi
     exact ⟨by rw [hslot 0 (by decide), hslot 1 (by decide)],
            by rw [hslot 2 (by decide), hslot 3 (by decide)]⟩
   have hslotLast : ∀ s : Nat, 1 ≤ s → (hs4 : s < 4) →
@@ -1094,13 +1134,19 @@ theorem h3_of_general_position {KW : Type}
     intro s hs1 hs4
     rw [roundElemOf_eq_zero_iff]
     intro l
-    let idx := 320 + 20 * (f0 - 1) + 5 * (s - 1) + l.val
+    have slotBound := limb_lt (n := 3) (i := s - 1) (by omega) l
+    let idx := tier.bits + tier.words * 4 * (f0 - 1) + tier.words * (s - 1) + l.val
     have hi := hsumLR ⟨idx, by dsimp only [idx]; omega⟩
-    have hnot : ¬ idx < 320 + 20 * (f0 - 1) := by dsimp only [idx]; omega
-    have hd : dropLastC0 f0 idx = idx + 5 := by unfold dropLastC0; simp [hnot]
-    have hge : ¬ (idx + 5 < 320) := by dsimp only [idx]; omega
+    have hnot : ¬ idx < tier.bits + tier.words * 4 * (f0 - 1) := by dsimp only [idx]; omega
+    have hd : dropLastC0 tier f0 idx = idx + tier.words := by unfold dropLastC0; simp [hnot]
+    have hge : ¬ (idx + tier.words < tier.bits) := by dsimp only [idx]; omega
     simp only [shippedLR, hd, hge, ↓reduceDIte] at hi
-    have hsub : idx + 5 - 320 = 5 * (4 * (f0 - 1) + s) + l.val := by dsimp only [idx]; omega
+    have hsub : idx + tier.words - tier.bits = tier.words * (4 * (f0 - 1) + s) + l.val := by
+      dsimp only [idx]
+      rw [Nat.mul_add, ← Nat.mul_assoc, Nat.mul_sub tier.words s 1, Nat.mul_one]
+      have := Nat.mul_le_mul_left tier.words hs1
+      rw [Nat.mul_one] at this
+      omega
     simpa only [hsub] using hi
   have hx'LastC2 : ((pfOf x').sumcheck.getD (f0 - 1) (zero, zero)).2 = zero := by
     rw [hpfSum x' (f0 - 1) (by omega)]
@@ -1115,67 +1161,35 @@ theorem h3_of_general_position {KW : Type}
     have hgo := claimGo_eq_last_c0 (pfOf x') tf f0 hf0 htf rs hrs hx'Prev hx'LastC2 hx'LastT
     rw [hgo, hpfSum x' (f0 - 1) (by omega)] at hend
     exact hend
-  have hlastC0_limbs : ∀ l : Fin 5,
-      shippedRounds f0 rb roundW x' ⟨5 * (4 * (f0 - 1) + 0) + l.val, by omega⟩ = 0 :=
+  have hlastC0_limbs : ∀ l : Fin tier.words,
+      shippedRounds f0 rb roundW x' ⟨tier.words * (4 * (f0 - 1) + 0) + l.val, roundLimb_lt (by omega) l⟩ = 0 :=
     (roundElemOf_eq_zero_iff f0 rb roundW x' ⟨4 * (f0 - 1) + 0, by omega⟩).mp hlastC0_zero
   refine ⟨corr, hcorrSupp, hcorrF, hcorrS, ?_⟩
   funext i
   simp only [OpeningMask.zero]
-  by_cases h1 : i.val < 320 + 20 * (f0 - 1)
+  by_cases h1 : i.val < tier.bits + tier.words * 4 * (f0 - 1)
   · have hi := hsumLR ⟨i.val, by omega⟩
-    have hd : dropLastC0 f0 i.val = i.val := by unfold dropLastC0; simp [h1]
+    have hd : dropLastC0 tier f0 i.val = i.val := by unfold dropLastC0; simp [h1]
     simpa only [hd, Fin.eta] using hi
-  · by_cases h2 : i.val < 320 + 20 * (f0 - 1) + 5
-    · have hge : ¬ i.val < 320 := by omega
+  · by_cases h2 : i.val < tier.bits + tier.words * 4 * (f0 - 1) + tier.words
+    · have hge : ¬ i.val < tier.bits := by omega
       unfold shippedLR
       simp only [hge, ↓reduceDIte]
-      have hl := hlastC0_limbs ⟨i.val - (320 + 20 * (f0 - 1)), by omega⟩
-      have heq : 5 * (4 * (f0 - 1) + 0) + (i.val - (320 + 20 * (f0 - 1))) = i.val - 320 := by omega
+      have hl := hlastC0_limbs ⟨i.val - (tier.bits + tier.words * 4 * (f0 - 1)), by omega⟩
+      have heq : tier.words * (4 * (f0 - 1) + 0) + (i.val - (tier.bits + tier.words * 4 * (f0 - 1))) = i.val - tier.bits := by rw [Nat.add_zero, ← Nat.mul_assoc]; omega
       simpa only [heq] using hl
-    · have hi := hsumLR ⟨i.val - 5, by omega⟩
-      have hnot : ¬ (i.val - 5 < 320 + 20 * (f0 - 1)) := by omega
-      have hd : dropLastC0 f0 (i.val - 5) = i.val := by unfold dropLastC0; simp [hnot]; omega
+    · have hi := hsumLR ⟨i.val - tier.words, by omega⟩
+      have hnot : ¬ (i.val - tier.words < tier.bits + tier.words * 4 * (f0 - 1)) := by omega
+      have hd : dropLastC0 tier f0 (i.val - tier.words) = i.val := by unfold dropLastC0; simp [hnot]; omega
       simpa only [hd, Fin.eta] using hi
 
-/-! ## 3. H4 directly from `pad_row_rank` (no `κ`/`quiet`/`onBank` hypotheses) -/
-
-/-- Lift a pad-supported fiber-kernel shift `p` via H2 + H3 while preserving every non-uniform row
-(all bank rows and all data-piece rows) untouched. -/
-theorem compensate_table {KF KS KL KW : Type} {pad row : Nat × Nat → Bool}
-    {Fib : Table → KF → GF2_64} {S : Table → KS → GF2_64}
-    {LR : Table → KL → GF2_64} {W : Table → KW → GF2_64}
-    (hFib : OpeningMask.Additive Fib) (hS : OpeningMask.Additive S)
-    (hWu : VanishesOn (uniform pad row) W)
-    (hrows : RowsReachStage row Fib S) (hearly : KernelReachesEarlyKer row Fib S LR W)
-    (p : Table) (hp : Supp pad p) (hf : Fib p = OpeningMask.zero) :
-    ∃ x : Table, Supp (uniform pad row) x ∧ Fib x = OpeningMask.zero ∧ S x = OpeningMask.zero ∧
-      LR x = OpeningMask.zero ∧ W x = OpeningMask.zero ∧ ∀ a, row a = false → x a = p a := by
-  obtain ⟨e, he, fe, se⟩ := hrows p hf
-  have fpe : Fib (OpeningMask.add p e) = OpeningMask.zero := by
-    rw [hFib p e, hf, fe, OpeningMask.add_zero_zero]
-  have we : W (OpeningMask.add p e) = OpeningMask.zero := by
-    apply hWu
-    intro a ha
-    simp only [uniform, Bool.or_eq_false_iff] at ha
-    simp only [OpeningMask.add, hp a ha.1, he a ha.2]; grind
-  obtain ⟨z, hz, fz, sz, lz⟩ := hearly (OpeningMask.add p e) we fpe se
-  have hsupp : Supp (uniform pad row) (OpeningMask.add (OpeningMask.add p e) z) := by
-    intro a ha
-    simp only [uniform, Bool.or_eq_false_iff] at ha
-    simp only [OpeningMask.add, hp a ha.1, he a ha.2, hz a ha.2]; grind
-  refine ⟨OpeningMask.add (OpeningMask.add p e) z, hsupp, ?_, ?_, lz, hWu _ hsupp, ?_⟩
-  · rw [hFib _ z, fpe, fz, OpeningMask.add_zero_zero]
-  · rw [hS _ z, se, sz, OpeningMask.add_zero_zero]
-  · intro a ha
-    simp only [OpeningMask.add, he a ha, hz a ha]; grind
-
 /-- **H4 discharged from `pad_row_rank` (`h4_of_pad_row_rank`) with zero lifted-table hypotheses:**
-Given a pad-null basis `ν` of `mlRead s` on the `q` opened points, `hiNe`, `pad_row_rank == 320`,
+Given a pad-null basis `ν` of `mlRead s` on the `q` opened points, `hiNe`, `pad_row_rank == tier.bits`,
 H2 (`RowsReachStage`), and H3 (`KernelReachesEarlyKer`), lifts each `rowTable u (ν j)` for bank
-rows `u < B_rows` and proves BOTH `PadKernelReachesCoupling` onto all `5 * B_rows` bank-row limbs
+rows `u < B_rows` and proves BOTH `PadKernelReachesCoupling` onto all `tier.words * B_rows` bank-row limbs
 AND strict vanishing on every data-piece row `B_rows ≤ v < 2^f0 - J`. -/
-theorem bankRow_shift_off_data {KS KL KW : Type}
-    (B : BatchInputs) (B_rows J d : Nat)
+theorem bankRow_shift_off_data {KS KL KW : Type} {q : Nat}
+    (B : BatchInputs tier) (B_rows J d : Nat)
     (γ κ_norm : Nat → GF2_64) (X : Nat → GF2_64)
     (hB : B_rows ≤ rows B.plan - J)
     (hw : width B.plan ≤ rowBits B.plan)
@@ -1184,27 +1198,27 @@ theorem bankRow_shift_off_data {KS KL KW : Type}
       (rowBits B.plan - width B.plan), r ≠ one)
     (ν : Nat → Nat → GF2_64)
     (hνSupp : ∀ j y, 2 ^ width B.plan ≤ y → ν j y = 0)
-    (hνKer : ∀ j i, i < B.plan.queries →
+    (hνKer : ∀ j i, i < q →
       mlRead (width B.plan)
         (fun t => κ_norm t * Dsig.Crypto.PadsInterpolation.subspacePoly γ t (X i)) (ν j) = 0)
-    (pivot : (Dsig.Crypto.RowRank.eliminate 320 d (padRowMatrix B ν)).2.length = 320)
+    (pivot : (Dsig.Crypto.RowRank.eliminate tier.bits d (padRowMatrix B ν)).2.length = tier.bits)
     {S : Table → KS → GF2_64} {LR : Table → KL → GF2_64} {W : Table → KW → GF2_64}
     (hs : FLinear S) (hl : FLinear LR)
     (hWu : VanishesOn (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) W)
     (hrows : RowsReachStage (uniRow (rows B.plan) J)
-      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X) S)
     (hearly : KernelReachesEarlyKer (uniRow (rows B.plan) J)
-      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S LR W)
-    (target : Fin (5 * B_rows) → GF2_64) :
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X) S LR W)
+    (target : Fin (tier.words * B_rows) → GF2_64) :
     ∃ u_ker : Table,
       Supp (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) u_ker ∧
       (∀ v, B_rows ≤ v → v < rows B.plan - J → ∀ y, u_ker (v, y) = 0) ∧
-      tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X u_ker = OpeningMask.zero ∧
+      tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X u_ker = OpeningMask.zero ∧
       S u_ker = OpeningMask.zero ∧ LR u_ker = OpeningMask.zero ∧ W u_ker = OpeningMask.zero ∧
       bankRowLimbs B B_rows u_ker = target := by
   let pad := dataRowPad (rows B.plan) J (width B.plan)
   let row := uniRow (rows B.plan) J
-  let Fib := tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X
+  let Fib := tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X
   have hf : FLinear Fib := tableBlockFib_fLinear _ _ _ _ _ _
   have rowFibZero (u : Nat) (hu : u < B_rows) (k : Nat) :
       Fib (rowTable u (ν k)) = OpeningMask.zero := by
@@ -1275,8 +1289,8 @@ theorem bankRow_shift_off_data {KS KL KW : Type}
   simp only [uniform, bankPad, row, uniRow, Bool.or_eq_false_iff, decide_eq_false_iff_not]
   exact ⟨fun ⟨h, _⟩ => by omega, fun ⟨h, _⟩ => by omega⟩
 
-theorem h4_of_pad_row_rank {KS KL KW : Type}
-    (B : BatchInputs) (B_rows J d : Nat)
+theorem h4_of_pad_row_rank {KS KL KW : Type} {q : Nat}
+    (B : BatchInputs tier) (B_rows J d : Nat)
     (γ κ_norm : Nat → GF2_64) (X : Nat → GF2_64)
     (hB : B_rows ≤ rows B.plan - J)
     (hw : width B.plan ≤ rowBits B.plan)
@@ -1285,20 +1299,20 @@ theorem h4_of_pad_row_rank {KS KL KW : Type}
       (rowBits B.plan - width B.plan), r ≠ one)
     (ν : Nat → Nat → GF2_64)
     (hνSupp : ∀ j y, 2 ^ width B.plan ≤ y → ν j y = 0)
-    (hνKer : ∀ j i, i < B.plan.queries →
+    (hνKer : ∀ j i, i < q →
       mlRead (width B.plan)
         (fun t => κ_norm t * Dsig.Crypto.PadsInterpolation.subspacePoly γ t (X i)) (ν j) = 0)
-    (pivot : (Dsig.Crypto.RowRank.eliminate 320 d (padRowMatrix B ν)).2.length = 320)
+    (pivot : (Dsig.Crypto.RowRank.eliminate tier.bits d (padRowMatrix B ν)).2.length = tier.bits)
     {S : Table → KS → GF2_64} {LR : Table → KL → GF2_64} {W : Table → KW → GF2_64}
     (hs : FLinear S) (hl : FLinear LR)
     (hWu : VanishesOn (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) W)
     (hrows : RowsReachStage (uniRow (rows B.plan) J)
-      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X) S)
     (hearly : KernelReachesEarlyKer (uniRow (rows B.plan) J)
-      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S LR W) :
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X) S LR W) :
     PadKernelReachesCoupling
       (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J))
-      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X)
       S LR (bankRowLimbs B B_rows) := fun target => by
   obtain ⟨u, h1, _, h2, h3, h4, _, h5⟩ :=
     bankRow_shift_off_data B B_rows J d γ κ_norm X hB hw fit hiNe ν hνSupp hνKer pivot hs hl hWu
@@ -1307,7 +1321,7 @@ theorem h4_of_pad_row_rank {KS KL KW : Type}
 
 /-! ## 4. Claim-Batch Query Recurrence (`batchEvalGo`) & Whole-Protocol `ZKU1` Bijection -/
 
-private theorem ext320_twice (a : BinExt320) : add a a = zero := by
+private theorem ext_twice (a : tier.E) : add a a = zero := by
   apply Dsig.Spine.extBit_inj
   intro k _
   rw [Dsig.Spine.extBit_add, Dsig.Spine.extBit_zero, Bool.xor_self]
@@ -1329,14 +1343,14 @@ private theorem gf64_cancel_pad (x u : GF2_64) :
 
 /-- Exact claim-batch linear query recurrence from `claim_batch.rs:685-690`:
 `hid_claim ← m0 + (hid_claim + m2 + m2 * r) * r` across all rounds `r ∈ rs`. -/
-def batchEvalGo (bat : Nat → BinExt320) : Nat → BinExt320 → List BinExt320 → BinExt320
+def batchEvalGo (bat : Nat → tier.E) : Nat → tier.E → List tier.E → tier.E
   | _, cur, [] => cur
   | j, cur, r :: rs =>
     batchEvalGo bat (j + 1)
       (add (bat (2 * j)) (mul (add (add cur (bat (2 * j + 1))) (mul (bat (2 * j + 1)) r)) r)) rs
 
-theorem batchEvalGo_add (b1 b2 : Nat → BinExt320) :
-    ∀ (j : Nat) (c1 c2 : BinExt320) (rs : List BinExt320),
+theorem batchEvalGo_add (b1 b2 : Nat → tier.E) :
+    ∀ (j : Nat) (c1 c2 : tier.E) (rs : List tier.E),
       batchEvalGo (fun k => add (b1 k) (b2 k)) j (add c1 c2) rs =
         add (batchEvalGo b1 j c1 rs) (batchEvalGo b2 j c2 rs)
   | _, _, _, [] => rfl
@@ -1352,7 +1366,7 @@ theorem batchEvalGo_add (b1 b2 : Nat → BinExt320) :
     rw [hstep, batchEvalGo_add b1 b2 (j + 1) _ _ rs]
 
 /-- Evaluating `batchEvalGo` on the honest clear round messages `clear B x` telescopes to `stateAt`. -/
-theorem batchEvalGo_clear_eq_stateAt (B : BatchInputs) (x : Table) :
+theorem batchEvalGo_clear_eq_stateAt (B : BatchInputs tier) (x : Table) :
     ∀ (k : Nat), k ≤ B.plan.bitVars →
       batchEvalGo (clear B x) k (stateAt B x k) (B.point.toList.drop k) =
         stateAt B x B.plan.bitVars := by
@@ -1379,15 +1393,15 @@ theorem batchEvalGo_clear_eq_stateAt (B : BatchInputs) (x : Table) :
       have hlt : rs.length < B.plan.bitVars := by
         simp only [rs, List.length_take, Vector.length_toList]; omega
       have hsplit := Dsig.Spine.HonestRounds.honestSum_split B.plan.bitVars
-        (weight B) (tableBits B.plan x) rs hlt
+        (weight B) (tableBitsAt tier B.plan x) rs hlt
       have he0 := Dsig.Spine.HonestRounds.honestPoly_eval B.plan.bitVars
-        (weight B) (tableBits B.plan x) rs hlt zero
+        (weight B) (tableBitsAt tier B.plan x) rs hlt zero
       have he1 := Dsig.Spine.HonestRounds.honestPoly_eval B.plan.bitVars
-        (weight B) (tableBits B.plan x) rs hlt one
+        (weight B) (tableBitsAt tier B.plan x) rs hlt one
       have her := Dsig.Spine.HonestRounds.honestPoly_eval B.plan.bitVars
-        (weight B) (tableBits B.plan x) rs hlt r
+        (weight B) (tableBitsAt tier B.plan x) rs hlt r
       let g := Dsig.Spine.HonestRounds.honestPoly B.plan.bitVars
-        (weight B) (tableBits B.plan x) rs
+        (weight B) (tableBitsAt tier B.plan x) rs
       have hlen : g.coeffs.length = 3 := Dsig.Spine.HonestRounds.honestPoly_length _ _ _ _
       have hsum : add (g.eval zero) (g.eval one) = stateAt B x j := by
         rw [he0, he1]; exact hsplit.symm
@@ -1414,8 +1428,8 @@ theorem batchEvalGo_clear_eq_stateAt (B : BatchInputs) (x : Table) :
         subst hl
         simp only [UniPoly.eval, UniPoly.evalCoeffs, List.getD_eq_getElem?_getD,
           List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some]
-        have h2a0 : add a0 a0 = zero := ext320_twice a0
-        have h2a2 : add a2 a2 = zero := ext320_twice a2
+        have h2a0 : add a0 a0 = zero := ext_twice a0
+        have h2a2 : add a2 a2 = zero := ext_twice a2
         have h1 : add (add a0 (mul zero (add a1 (mul zero (add a2 (mul zero zero))))))
             (add a0 (mul one (add a1 (mul one (add a2 (mul one zero)))))) = add a1 a2 := by
           rw [mul_zero, add_zero, mul_zero, add_zero, zero_mul, add_zero, one_mul, one_mul,
@@ -1430,11 +1444,11 @@ theorem batchEvalGo_clear_eq_stateAt (B : BatchInputs) (x : Table) :
 
 /-- Initial batch-slot vector cancelling any `copRhs` in the last `c0` slot `2 * (rs.length - 1)`
 with coefficient `1` (no division, works for all `rs`). -/
-def initBatch (copRhs : BinExt320) (rs : List BinExt320) (k : Nat) : BinExt320 :=
+def initBatch (copRhs : tier.E) (rs : List tier.E) (k : Nat) : tier.E :=
   if k = 2 * (rs.length - 1) then mul copRhs (topRowFactor rs) else zero
 
-private theorem batchEvalGo_zero_bat (j : Nat) (cur : BinExt320) :
-    ∀ (rs : List BinExt320),
+private theorem batchEvalGo_zero_bat (j : Nat) (cur : tier.E) :
+    ∀ (rs : List tier.E),
       batchEvalGo (fun _ => zero) j cur rs = mul cur (topRowFactor rs)
   | [] => by simp [batchEvalGo, topRowFactor, mul_one]
   | r :: rs => by
@@ -1443,8 +1457,8 @@ private theorem batchEvalGo_zero_bat (j : Nat) (cur : BinExt320) :
     rw [hstep, batchEvalGo_zero_bat (j + 1) (mul cur r) rs]
     field_alg
 
-private theorem batchEvalGo_single_last (val : BinExt320) :
-    ∀ (j : Nat) (cur : BinExt320) (rs : List BinExt320),
+private theorem batchEvalGo_single_last (val : tier.E) :
+    ∀ (j : Nat) (cur : tier.E) (rs : List tier.E),
       1 ≤ rs.length →
       batchEvalGo (fun k => if k = 2 * (j + rs.length - 1) then val else zero) j cur rs =
         add (mul cur (topRowFactor rs)) val
@@ -1478,23 +1492,23 @@ private theorem batchEvalGo_single_last (val : BinExt320) :
     field_alg
 
 /-- `initBatch copRhs rs` cancels `copRhs` in `batchEvalGo` with ZERO nonzero-coin hypothesis. -/
-theorem batchEvalGo_initBatch (copRhs : BinExt320) (rs : List BinExt320) (hrs : 1 ≤ rs.length) :
+theorem batchEvalGo_initBatch (copRhs : tier.E) (rs : List tier.E) (hrs : 1 ≤ rs.length) :
     batchEvalGo (initBatch copRhs rs) 0 copRhs rs = zero := by
   have h := batchEvalGo_single_last (mul copRhs (topRowFactor rs)) 0 copRhs rs hrs
   simp only [Nat.zero_add] at h
   rw [show initBatch copRhs rs = fun k => if k = 2 * (rs.length - 1) then
-      mul copRhs (topRowFactor rs) else zero from rfl, h, ext320_twice]
+      mul copRhs (topRowFactor rs) else zero from rfl, h, ext_twice]
 
-/-- Full masking tape of a `ZKU1` hiding slab proof: coprocessor bank slots (`< baseBatch`),
+/-- Algebraic masking tape of a `ZKU1` hiding slab proof: coprocessor bank slots (`< baseBatch`),
 claim-batch mask slots (`< 2 * bitVars`), and the `UniformPlan` table mask `(uRows, padRand)`. -/
-structure ShippedZku1Tape (rows J s : Nat) where
-  copBank : Nat → BinExt320
-  batchBank : Nat → BinExt320
+structure ShippedZku1Tape (tier : ExtWidth) (rows J s : Nat) where
+  copBank : Nat → tier.E
+  batchBank : Nat → tier.E
   pcsTape : MaskTape GF2_64 (Nat × Nat) (dataRowPad rows J s) (uniRow rows J)
 
 namespace ShippedZku1Tape
 
-theorem ext {rows J s : Nat} {t₁ t₂ : ShippedZku1Tape rows J s}
+theorem ext {rows J s : Nat} {t₁ t₂ : ShippedZku1Tape tier rows J s}
     (hc : t₁.copBank = t₂.copBank) (hb : t₁.batchBank = t₂.batchBank)
     (hp : t₁.pcsTape = t₂.pcsTape) : t₁ = t₂ := by
   cases t₁; cases t₂; simp only at hc hb hp; subst hc hb hp; rfl
@@ -1503,46 +1517,49 @@ end ShippedZku1Tape
 
 /-- Complete algebraic transcript of a shipped `ZKU1` hiding slab proof at fixed coins (everything
 the verifier checks except the stage-0 Merkle root and stage-0 Merkle siblings). -/
-structure ShippedZku1View (bitVars f0 : Nat) (LaterOut : Type) where
-  copViews : List (HiddenRun.View BinExt320)
-  batchRounds : Fin (2 * bitVars) → BinExt320
-  batchValue : BinExt320
-  pcsLanes : Fin 64 → BinExt320
-  pcsEarlyRounds : Fin (20 * f0) → GF2_64
-  pcsStage1Poly : GF2_64 × Fin 5 → GF2_64
+structure ShippedZku1View (tier : ExtWidth) (bitVars f0 : Nat) (LaterOut : Type) where
+  copViews : List (HiddenRun.View tier.E)
+  batchRounds : Fin (2 * bitVars) → tier.E
+  batchValue : tier.E
+  pcsLanes : Fin 64 → tier.E
+  pcsEarlyRounds : Fin (tier.words * 4 * f0) → GF2_64
+  pcsStage1Poly : GF2_64 × Fin tier.words → GF2_64
   pcsStage0Fibers : Nat × Nat → GF2_64
   pcsLaterStages : LaterOut
 
-/-- Exact finite bijection between `Fin tapeSize` and `ShippedZku1Tape`. -/
-structure ShippedTapeCodec (rows J s tapeSize : Nat) where
-  encode : ShippedZku1Tape rows J s → Fin tapeSize
-  decode : Fin tapeSize → ShippedZku1Tape rows J s
+/-- Legacy codec hypothesis. The unrestricted banks prevent a finite bijection between `Fin tapeSize` and `ShippedZku1Tape`. -/
+structure ShippedTapeCodec (tier : ExtWidth) (rows J s tapeSize : Nat) where
+  encode : ShippedZku1Tape tier rows J s → Fin tapeSize
+  decode : Fin tapeSize → ShippedZku1Tape tier rows J s
   encode_decode : ∀ i : Fin tapeSize, encode (decode i) = i
-  decode_encode : ∀ r : ShippedZku1Tape rows J s, decode (encode r) = r
+  decode_encode : ∀ r : ShippedZku1Tape tier rows J s, decode (encode r) = r
 
 /-- All fixed-coin inputs and shipped layout bindings of `ZkSlabProver::open_uniform_encoded` +
 `UniformPlan::open_hidden_batch_encoded` at a `Row` `B.plan`. Every rank condition (H1, H2, H3, H4)
 is verified from the prover's actual coin checks (`pencil_flat`, `general_position`, `pad_row_rank`,
 `hiNe`, `topNe`) rather than assumed abstractly. -/
-structure ShippedZku1Context (KW Shape PubIo Witness Coins LaterOut : Type) where
-  B : BatchInputs
+structure ShippedZku1Context (tier : ExtWidth) (KW Shape PubIo Witness Coins LaterOut : Type) where
+  B : BatchInputs tier
+  /-- Distinct stage-0 fibers after Rust sorts and deduplicates the draws. The pad
+  width remains fixed by the original schedule, even when several draws coincide. -/
+  opened : Nat := B.plan.queries
   B_rows : Nat
   jBits : Nat
   totalSyz : Nat
   padNullDim : Nat
   idx : Nat → Nat
-  c0 : Nat → Fin 5 → GF2_64
-  c1 : Nat → Fin 5 → GF2_64
-  roundW : Fin (4 * f0 B.plan) → Nat → BinExt320
+  c0 : Nat → Fin tier.words → GF2_64
+  c1 : Nat → Fin tier.words → GF2_64
+  roundW : Fin (4 * f0 B.plan) → Nat → tier.E
   W : Table → KW → GF2_64
-  pfOf : Table → Dsig.Spine.BinPcsVerify.Proof
-  η : BinExt320
-  α : BinExt320
-  rsFold : List (BinExt320 × BinExt320)
+  pfOf : Table → Dsig.Spine.BinPcsVerify.ProofAt tier.E
+  η : tier.E
+  α : tier.E
+  rsFold : List (tier.E × tier.E)
   ν : Nat → Nat → GF2_64
-  laterStages : (GF2_64 × Fin 5 → GF2_64) → Coins → LaterOut
+  laterStages : (GF2_64 × Fin tier.words → GF2_64) → Coins → LaterOut
   -- Bank placement into bank rows `0 .. B_rows - 1` (outside pad blocks)
-  placeBank : (Nat → BinExt320) → (Nat → BinExt320) → Table
+  placeBank : (Nat → tier.E) → (Nat → tier.E) → Table
   placeBank_add : ∀ c1 c2 b1 b2,
     placeBank (fun s => add (c1 s) (c2 s)) (fun s => add (b1 s) (b2 s)) =
       OpeningMask.add (placeBank c1 b1) (placeBank c2 b2)
@@ -1557,12 +1574,12 @@ structure ShippedZku1Context (KW Shape PubIo Witness Coins LaterOut : Type) wher
       (dataOfWitness w)
   data_only_dataRows : ∀ w u y, (u < B_rows ∨ rows B.plan - 2 ^ jBits ≤ u) → dataOfWitness w (u, y) = 0
   validWitness : PublicStatement Shape PubIo → Witness → Prop
-  runsOf : Witness → Witness → List (HiddenRun.Run BinExt320)
+  runsOf : Witness → Witness → List (HiddenRun.Run tier.E)
   runs_swap : ∀ w0 w1, (runsOf w0 w1).map HiddenRun.Run.swap = runsOf w1 w0
   runs_apart : ∀ stmt w0 w1, validWitness stmt w0 → validWitness stmt w1 →
     HiddenRun.Apart (runsOf w0 w1)
   -- Claim-batch and WordClaim consistency of honest witnesses
-  copClaimSum : (Nat → BinExt320) → BinExt320
+  copClaimSum : (Nat → tier.E) → tier.E
   copClaimSum_add : ∀ c1 c2, copClaimSum (fun s => add (c1 s) (c2 s)) =
     add (copClaimSum c1) (copClaimSum c2)
   valid_cop_claim_matches_data : ∀ stmt w0 w1 cop0,
@@ -1588,10 +1605,10 @@ structure ShippedZku1Context (KW Shape PubIo Witness Coins LaterOut : Type) wher
   hj : jBits < f0 B.plan
   hw : width B.plan < rowBits B.plan
   hB : B_rows ≤ rows B.plan - 2 ^ jBits
-  hq : B.plan.queries ≤ 2 ^ width B.plan
+  hq : opened ≤ 2 ^ width B.plan
   hfsn : f0 B.plan + rowBits B.plan ≤ B.plan.bitVars - 6 + B.plan.logInvRate
-  hidx : ∀ i, i < B.plan.queries → idx i < 2 ^ (B.plan.bitVars - 6 + B.plan.logInvRate - f0 B.plan)
-  hdist : ∀ i j, i < B.plan.queries → j < B.plan.queries → i ≠ j → idx i ≠ idx j
+  hidx : ∀ i, i < opened → idx i < 2 ^ (B.plan.bitVars - 6 + B.plan.logInvRate - f0 B.plan)
+  hdist : ∀ i j, i < opened → j < opened → i ≠ j → idx i ≠ idx j
   wDisjUnif : ∀ i, i < 2 ^ B.plan.bitVars →
     ((i / 64) / 2 ^ rowBits B.plan < B_rows ∨
       rows B.plan - 2 ^ jBits ≤ (i / 64) / 2 ^ rowBits B.plan ∨
@@ -1617,12 +1634,12 @@ structure ShippedZku1Context (KW Shape PubIo Witness Coins LaterOut : Type) wher
       (Dsig.Spine.BinPcsVerify.sigmaOf (pfOf x) 1 η α) rsFold = zero
   -- Syzygy family and pad-null basis produced by the prover's public coin checks
   syzFam : SyzygyFamily (gamma B.plan) (normKappa (gamma B.plan)) (rowBits B.plan) (rows B.plan)
-    (2 ^ jBits) B.plan.queries
+    (2 ^ jBits) opened
     (fun i => Dsig.Crypto.PadsInterpolation.affinePt (gamma B.plan)
       (B.plan.bitVars - 6 + B.plan.logInvRate - f0 B.plan) (idx i))
     c0 c1 totalSyz
   hνSupp : ∀ j y, 2 ^ width B.plan ≤ y → ν j y = 0
-  hνKer : ∀ j i, i < B.plan.queries →
+  hνKer : ∀ j i, i < opened →
     mlRead (width B.plan)
       (fun t => normKappa (gamma B.plan) t *
         Dsig.Crypto.PadsInterpolation.subspacePoly (gamma B.plan) t
@@ -1636,72 +1653,72 @@ variable {KW Shape PubIo Witness Coins LaterOut : Type}
 
 /-- Exact conjunction of the prover's public runtime coin checks in
 `UniformPlan::open_hidden_batch_encoded`:
-1. `pencil_flat(weights, 1)` rank `10` (H2),
-2. `general_position` dropped syzygy-family rank `320 + 20 * f0 - 5` (H3),
+1. `pencil_flat(weights, 1)` rank `2 * tier.words` (H2),
+2. `general_position` dropped syzygy-family rank `tier.bits + tier.words * 4 * f0 - tier.words` (H3),
 3. `hiNe`: `point[6 + s .. 6 + rb)` avoids `1`,
-4. `pad_row_rank == 320` over `GF(2)` (H4),
+4. `pad_row_rank == tier.bits` over `GF(2)` (H4),
 5. `topNe`: `point[6 + rb + jBits ..)` avoids `0`.
 
 Because every conjunct depends strictly on the public plan and verifier coins (never on witness `w`
 or tape `t`), this predicate is witness- and tape-independent by construction rather than by an
 arbitrary Boolean gate. -/
-def runtimeChecksOk (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut) : Prop :=
-  (Dsig.Crypto.RowRank.eliminate (5 * (1 + 1)) (2 ^ ctx.jBits * 1)
+def runtimeChecksOk (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut) : Prop :=
+  (Dsig.Crypto.RowRank.eliminate (tier.words * (1 + 1)) (2 ^ ctx.jBits * 1)
     (Dsig.Crypto.RowRank.pencilMat (2 ^ ctx.jBits) 1
       (fun v => ctx.c0 (rows ctx.B.plan - 2 ^ ctx.jBits + v))
-      (fun v => ctx.c1 (rows ctx.B.plan - 2 ^ ctx.jBits + v)))).2.length = 5 * (1 + 1) ∧
-  (Dsig.Crypto.RowRank.eliminate (320 + 20 * f0 ctx.B.plan - 5) ctx.totalSyz
+      (fun v => ctx.c1 (rows ctx.B.plan - 2 ^ ctx.jBits + v)))).2.length = tier.words * (1 + 1) ∧
+  (Dsig.Crypto.RowRank.eliminate (tier.bits + tier.words * 4 * f0 ctx.B.plan - tier.words) ctx.totalSyz
     (gpMatrix (f0 ctx.B.plan) (rowBits ctx.B.plan) ctx.B.point.toList ctx.roundW ctx.hf0 ctx.syzFam)).2.length =
-    320 + 20 * f0 ctx.B.plan - 5 ∧
+    tier.bits + tier.words * 4 * f0 ctx.B.plan - tier.words ∧
   (∀ r ∈ (ctx.B.point.toList.drop (6 + width ctx.B.plan)).take
     (rowBits ctx.B.plan - width ctx.B.plan), r ≠ one) ∧
-  (Dsig.Crypto.RowRank.eliminate 320 ctx.padNullDim
-    (padRowMatrix ctx.B ctx.ν)).2.length = 320 ∧
+  (Dsig.Crypto.RowRank.eliminate tier.bits ctx.padNullDim
+    (padRowMatrix ctx.B ctx.ν)).2.length = tier.bits ∧
   (∀ r ∈ ctx.B.point.toList.drop (6 + rowBits ctx.B.plan + ctx.jBits), r ≠ zero)
 
 /-- Assemble the committed table from witness data, bank slots, and uniform tape. -/
-def table (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
-    (w : Witness) (t : ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) : Table :=
+def table (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut)
+    (w : Witness) (t : ShippedZku1Tape tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) : Table :=
   MaskTape.assemble (OpeningMask.add (ctx.dataOfWitness w) (ctx.placeBank t.copBank t.batchBank)) t.pcsTape
 
 /-- The full algebraic transcript produced on witness `w` and tape `t` at fixed coins. -/
-def view (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
+def view (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut)
     (coins : Coins) (w : Witness) (wRef : Witness)
-    (t : ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) :
-    ShippedZku1View ctx.B.plan.bitVars (f0 ctx.B.plan) LaterOut :=
+    (t : ShippedZku1Tape tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) :
+    ShippedZku1View tier ctx.B.plan.bitVars (f0 ctx.B.plan) LaterOut :=
   let tbl := ctx.table w t
   let D := ctx.B.plan.bitVars - 6 + ctx.B.plan.logInvRate
   let st := stage (gamma ctx.B.plan) (normKappa (gamma ctx.B.plan)) (rowBits ctx.B.plan)
     (rows ctx.B.plan) ctx.c0 ctx.c1 tbl
   { copViews := HiddenRun.views (ctx.runsOf w wRef) t.copBank
     batchRounds := fun i => sent ctx.B tbl t.batchBank i.val
-    batchValue := Twist.mle (tableBits ctx.B.plan tbl) ctx.B.point.toList
+    batchValue := Twist.mle (tableBitsAt tier ctx.B.plan tbl) ctx.B.point.toList
     pcsLanes := fun u => shippedLaneEval (f0 ctx.B.plan) (rowBits ctx.B.plan) ctx.B.point.toList tbl u.val
     pcsEarlyRounds := shippedRounds (f0 ctx.B.plan) (rowBits ctx.B.plan) ctx.roundW tbl
     pcsStage1Poly := st
     pcsStage0Fibers := codeFib gf64StdBasis (f0 ctx.B.plan) (rowBits ctx.B.plan)
-      ctx.B.plan.queries D ctx.idx tbl
+      ctx.opened D ctx.idx tbl
     pcsLaterStages := ctx.laterStages st coins }
 
-noncomputable def proverOut (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
+noncomputable def proverOut (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut)
     (coins : Coins) (w wRef : Witness)
-    (t : ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) :
-    Option (ShippedZku1View ctx.B.plan.bitVars (f0 ctx.B.plan) LaterOut) :=
+    (t : ShippedZku1Tape tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) :
+    Option (ShippedZku1View tier ctx.B.plan.bitVars (f0 ctx.B.plan) LaterOut) :=
   letI := Classical.propDecidable ctx.runtimeChecksOk
   if ctx.runtimeChecksOk then some (ctx.view coins w wRef t) else none
 
-noncomputable def proverDist {tapeSize : Nat} (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
-    (codec : ShippedTapeCodec (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan) tapeSize)
+noncomputable def proverDist {tapeSize : Nat} (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut)
+    (codec : ShippedTapeCodec tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan) tapeSize)
     (coins : Coins) (w wRef : Witness) :
-    Dist tapeSize (Option (ShippedZku1View ctx.B.plan.bitVars (f0 ctx.B.plan) LaterOut)) :=
+    Dist tapeSize (Option (ShippedZku1View tier ctx.B.plan.bitVars (f0 ctx.B.plan) LaterOut)) :=
   fun i => ctx.proverOut coins w wRef (codec.decode i)
 
 /-- Acceptance (`proverOut.isSome = true`) holds if and only if the five concrete runtime coin
 checks (`runtimeChecksOk`) hold (ruling out vacuous always-rejecting Boolean gates). -/
 theorem proverOut_isSome_iff
-    (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
+    (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut)
     (coins : Coins) (w wRef : Witness)
-    (t : ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) :
+    (t : ShippedZku1Tape tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) :
     (ctx.proverOut coins w wRef t).isSome = true ↔ ctx.runtimeChecksOk := by
   classical
   unfold proverOut
@@ -1709,27 +1726,38 @@ theorem proverOut_isSome_iff
   · simp [h]
   · simp [h]
 
-/-- **Whole-Protocol Shipped `ZKU1` Two-Witness Bijection (`shipped_zku1_two_witness_bijection`):**
+/-- **Whole-protocol triangular bijection.** The coprocessor bank changes first. The shifts of the
+other masks depend only on that bank. This permits restriction to finite tapes.
 Unconditionally at any fixed coins (whether the prover's five runtime coin checks
 `runtimeChecksOk` pass or reject and trigger retry), constructs an explicit two-sided inverse
 bijection `(φ₀₁, φ₁₀)` on `(copBank, batchBank, padRand, uRows)` preserving `proverOut` —
 including when `runtimeChecksOk` holds the ENTIRE algebraic transcript (`copViews`, all
-`2 * bitVars` `batchRounds`, `batchValue`, all `64` `pcsLanes`, all `20 * f0` `pcsEarlyRounds`,
+`2 * bitVars` `batchRounds`, `batchValue`, all `64` `pcsLanes`, all `tier.words * 4 * f0` `pcsEarlyRounds`,
 `pcsStage1Poly`, `pcsStage0Fibers`, and `pcsLaterStages`). -/
-theorem shipped_zku1_two_witness_bijection
-    (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
+theorem shipped_zku1_triangular_bijection
+    (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut)
     (stmt : PublicStatement Shape PubIo) (coins : Coins) (w0 w1 : Witness)
     (hw0 : ctx.validWitness stmt w0) (hw1 : ctx.validWitness stmt w1) :
-    ∃ (φ₀₁ φ₁₀ : ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan) →
-                 ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)),
+    ∃ (φ₀₁ φ₁₀ : ShippedZku1Tape tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan) →
+                 ShippedZku1Tape tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)),
       (∀ t, φ₁₀ (φ₀₁ t) = t) ∧
       (∀ t, φ₀₁ (φ₁₀ t) = t) ∧
       Function.Injective φ₀₁ ∧
       Function.Surjective φ₀₁ ∧
-      (∀ t, ctx.proverOut coins w0 w1 t = ctx.proverOut coins w1 w0 (φ₀₁ t)) := by
+      (∀ t, ctx.proverOut coins w0 w1 t = ctx.proverOut coins w1 w0 (φ₀₁ t)) ∧
+      (ctx.runtimeChecksOk → ∃ solve : (Nat → tier.E) → (Nat → tier.E) × Table,
+        (∀ t, let Δ := fun i => add (t.copBank i) ((φ₀₁ t).copBank i)
+              (φ₀₁ t).copBank = HiddenRun.rebankAll (ctx.runsOf w0 w1) t.copBank ∧
+              (φ₀₁ t).batchBank = (fun i => add (t.batchBank i) ((solve Δ).1 i)) ∧
+              (φ₀₁ t).pcsTape = MaskTape.shift (solve Δ).2 t.pcsTape) ∧
+        (∀ t, let Δ := fun i => add ((φ₁₀ t).copBank i) (t.copBank i)
+              (φ₁₀ t).copBank = HiddenRun.rebankAll (ctx.runsOf w1 w0) t.copBank ∧
+              (φ₁₀ t).batchBank = (fun i => add (t.batchBank i) ((solve Δ).1 i)) ∧
+              (φ₁₀ t).pcsTape = MaskTape.shift (solve Δ).2 t.pcsTape)) := by
   classical
   by_cases hNeg : ¬ ctx.runtimeChecksOk
-  · refine ⟨id, id, fun _ => rfl, fun _ => rfl, Function.injective_id, Function.surjective_id, fun t => ?_⟩
+  · refine ⟨id, id, fun _ => rfl, fun _ => rfl, Function.injective_id, Function.surjective_id, fun t => ?_,
+      fun ok => (hNeg ok).elim⟩
     unfold proverOut
     simp [hNeg]
   obtain ⟨hPencil, hGP, hiNe, hPadRank, topNe⟩ := Classical.not_not.mp hNeg
@@ -1765,37 +1793,37 @@ theorem shipped_zku1_two_witness_bijection
     inv_ne_zero' (basis_norm_ne_zero hindγ (by omega))
   have hJ0 : 0 < J := Nat.two_pow_pos _
   have hJle : J ≤ rows p := Nat.pow_le_pow_right (by decide) (Nat.le_of_lt ctx.hj)
-  have hN1 : 1 + p.queries ≤ 2 ^ rb := by
+  have hN1 : 1 + ctx.opened ≤ 2 ^ rb := by
     have hpow : 2 ^ (s + 1) ≤ 2 ^ rb := Nat.pow_le_pow_right (by decide) (by dsimp only [p, s, rb]; have := ctx.hw; omega)
     rw [Nat.pow_succ] at hpow
-    have hq : p.queries ≤ 2 ^ s := ctx.hq
+    have hq : ctx.opened ≤ 2 ^ s := ctx.hq
     have := Nat.two_pow_pos s
     omega
   let X := fun i => Dsig.Crypto.PadsInterpolation.affinePt (gamma p) (D - f) (ctx.idx i)
-  have hXdist : ∀ i j, i < p.queries → j < p.queries → i ≠ j → X i ≠ X j :=
+  have hXdist : ∀ i j, i < ctx.opened → j < ctx.opened → i ≠ j → X i ≠ X j :=
     fun i j hi hj hij => Dsig.Crypto.PadsInterpolation.affinePt_ne_of_ne (gamma p) hindγ
       (ctx.hidx i hi) (ctx.hidx j hj) (ctx.hdist i j hi hj hij)
-  let Fib := tableBlockFib (rows p) (gamma p) (normKappa (gamma p)) rb p.queries X
+  let Fib := tableBlockFib (rows p) (gamma p) (normKappa (gamma p)) rb ctx.opened X
   let Stg := stage (gamma p) (normKappa (gamma p)) rb (rows p) ctx.c0 ctx.c1
   let LR := shippedLR f rb ctx.B.point.toList ctx.roundW
   have hFibLin : FLinear Fib := tableBlockFib_fLinear _ _ _ _ _ _
   have hStgLin : FLinear Stg := stage_fLinear _ _ _ _ _ _
   have hLRLin : FLinear LR := shippedLR_fLinear _ _ _ _
   have hFibZeroCode : ∀ x, Fib x = OpeningMask.zero →
-      codeFib gf64StdBasis f rb p.queries D ctx.idx x = OpeningMask.zero := by
+      codeFib gf64StdBasis f rb ctx.opened D ctx.idx x = OpeningMask.zero := by
     intro x hx
     have hx' : tableBlockFib (2 ^ f) (foldedBasis gf64StdBasis f c_tw)
-        (normKappa (foldedBasis gf64StdBasis f c_tw)) rb p.queries
+        (normKappa (foldedBasis gf64StdBasis f c_tw)) rb ctx.opened
         (fun i => Dsig.Crypto.PadsInterpolation.affinePt (foldedBasis gf64StdBasis f c_tw)
           (D - f) (ctx.idx i)) x = OpeningMask.zero := by
       simpa only [Fib, X, ← hγ_eq, rows] using hx
-    exact codeFib_zero_of_tableBlockFib_zero h2 gf64StdBasis hfD hc_tw rb p.queries ctx.idx x hx'
+    exact codeFib_zero_of_tableBlockFib_zero h2 gf64StdBasis hfD hc_tw rb ctx.opened ctx.idx x hx'
   have hrows : RowsReachStage row Fib Stg :=
-    tableBlockFib_stage_rowsReach h2 (gamma p) (normKappa (gamma p)) rb hκ (rows p) J p.queries 1
+    tableBlockFib_stage_rowsReach h2 (gamma p) (normKappa (gamma p)) rb hκ (rows p) J ctx.opened 1
       hJ0 hJle hN1 X hXdist ctx.c0 ctx.c1 hPencil
-  have hqRb : p.queries ≤ 2 ^ rb := by omega
+  have hqRb : ctx.opened ≤ 2 ^ rb := by omega
   have hearly : KernelReachesEarlyKer row Fib Stg LR ctx.W :=
-    h3_of_general_position f rb (rows p) J p.queries ctx.totalSyz ctx.tf ctx.hf0 ctx.htf hqRb hJle
+    h3_of_general_position f rb (rows p) J ctx.opened ctx.totalSyz ctx.tf ctx.hf0 ctx.htf hqRb hJle
       (gamma p) (normKappa (gamma p)) hκ X ctx.c0 ctx.c1 ctx.B.point.toList
       (by simp [ctx.hbit, p, rb, f]) ctx.roundW ctx.W ctx.pfOf ctx.η ctx.α ctx.rsFold ctx.hrs
       ctx.hpfLanes ctx.hpfSum ctx.hpfTerms ctx.hstageEnd ctx.syzFam hGP ctx.hW ctx.hWu.of_row
@@ -1824,18 +1852,18 @@ theorem shipped_zku1_two_witness_bijection
       (hdW : ctx.W d = OpeningMask.zero) :
       ∃ u : Table, Supp (uniform pad row) u ∧
         (∀ k, pad k = true → u k =
-          tablePadSolve h2 (gamma p) (D - f) s n p.queries (rows p) J hindγ hsn ctx.hq
+          tablePadSolve h2 (gamma p) (D - f) s n ctx.opened (rows p) J hindγ hsn ctx.hq
             ctx.idx ctx.hidx ctx.hdist d k) ∧
         Fib (OpeningMask.add d u) = OpeningMask.zero ∧
         Stg (OpeningMask.add d u) = OpeningMask.zero ∧
         LR (OpeningMask.add d u) = OpeningMask.zero ∧
         ctx.W (OpeningMask.add d u) = OpeningMask.zero := by
-    let g := tablePadSolve h2 (gamma p) (D - f) s n p.queries (rows p) J hindγ hsn ctx.hq
+    let g := tablePadSolve h2 (gamma p) (D - f) s n ctx.opened (rows p) J hindγ hsn ctx.hq
       ctx.idx ctx.hidx ctx.hdist d
-    have hgSupp : Supp pad g := tablePadSolve_supp h2 (gamma p) (D - f) s n p.queries (rows p) J
+    have hgSupp : Supp pad g := tablePadSolve_supp h2 (gamma p) (D - f) s n ctx.opened (rows p) J
       hindγ hsn ctx.hq ctx.idx ctx.hidx ctx.hdist d
     have hgF : Fib (OpeningMask.add d g) = OpeningMask.zero := by
-      have hc := tablePadSolve_cancels h2 (gamma p) (D - f) s n p.queries (rows p) J hindγ hsn
+      have hc := tablePadSolve_cancels h2 (gamma p) (D - f) s n ctx.opened (rows p) J hindγ hsn
         ctx.hq ctx.idx ctx.hidx ctx.hdist d hdOff
       simpa only [Fib, X, hrb_eq] using hc
     obtain ⟨e, heSupp, heF, heS⟩ := hrows (OpeningMask.add d g) hgF
@@ -1868,7 +1896,7 @@ theorem shipped_zku1_two_witness_bijection
     simp only [Δ_data, OpeningMask.add, ctx.data_off_unif w0 k hk, ctx.data_off_unif w1 k hk]; grind
   have hfitRow : 6 + rb ≤ p.bitVars := by dsimp only [p, rb]; have := ctx.hbit; omega
   have h1bit : 1 ≤ ctx.B.point.toList.length := by simp; have := ctx.hbit; omega
-  let solvePair (Δ_cop : Nat → BinExt320) : (Nat → BinExt320) × Table :=
+  let solvePair (Δ_cop : Nat → tier.E) : (Nat → tier.E) × Table :=
     let copRhs := ctx.copClaimSum Δ_cop
     let initB := initBatch copRhs ctx.B.point.toList
     let d0 := OpeningMask.add Δ_data (ctx.placeBank Δ_cop initB)
@@ -1888,7 +1916,7 @@ theorem shipped_zku1_two_witness_bijection
         (Δ_bat, OpeningMask.add u1 u_ker)
       else (fun _ => zero, OpeningMask.zero)
     else (fun _ => zero, OpeningMask.zero)
-  have hsolveSpec (cop0 : Nat → BinExt320) :
+  have hsolveSpec (cop0 : Nat → tier.E) :
       let cop1 := HiddenRun.rebankAll (ctx.runsOf w0 w1) cop0
       let Δ_cop := fun i => add (cop0 i) (cop1 i)
       let (Δ_bat, u_tot) := solvePair Δ_cop
@@ -1898,7 +1926,7 @@ theorem shipped_zku1_two_witness_bijection
       Stg δ = OpeningMask.zero ∧
       LR δ = OpeningMask.zero ∧
       (∀ i, i < 2 * p.bitVars → clear ctx.B δ i = Δ_bat i) ∧
-      Twist.mle (tableBits p δ) ctx.B.point.toList = zero := by
+      Twist.mle (tableBitsAt tier p δ) ctx.B.point.toList = zero := by
     intro cop1 Δ_cop
     let copRhs := ctx.copClaimSum Δ_cop
     let initB := initBatch copRhs ctx.B.point.toList
@@ -1913,7 +1941,7 @@ theorem shipped_zku1_two_witness_bijection
     have hu0 := Classical.choose_spec (solveOpenExists d0 h0.1 h0.2)
     have hu0Supp : Supp (uniform pad row) u0 := hu0.1
     have hu0Pad : ∀ k, pad k = true → u0 k =
-        tablePadSolve h2 (gamma p) (D - f) s n p.queries (rows p) J hindγ hsn ctx.hq
+        tablePadSolve h2 (gamma p) (D - f) s n ctx.opened (rows p) J hindγ hsn ctx.hq
           ctx.idx ctx.hidx ctx.hdist d0 k := hu0.2.1
     let d0_full := OpeningMask.add d0 u0
     let Δ_bat := clear ctx.B d0_full
@@ -1922,7 +1950,7 @@ theorem shipped_zku1_two_witness_bijection
       funext k
       have hk := congrFun hu0L ⟨k.val, by omega⟩
       simpa only [LR, shippedLR, k.isLt, ↓reduceDIte, Fin.eta, OpeningMask.zero] using hk
-    have hd0_mle : Twist.mle (tableBits p d0_full) ctx.B.point.toList = zero :=
+    have hd0_mle : Twist.mle (tableBitsAt tier p d0_full) ctx.B.point.toList = zero :=
       mle_zero_of_shippedLanes_zero p d0_full ctx.B.point.toList ctx.hbit (by simp [p]) hd0_lanes
     have hd0_state0 : stateAt ctx.B d0_full 0 = copRhs := by
       dsimp only [copRhs, Δ_cop, cop1]
@@ -1946,7 +1974,7 @@ theorem shipped_zku1_two_witness_bijection
           rw [ctx.placeBank_only_bank Δ_cop initB u y hu1, hu0Supp (u, y) hnotU,
             gf64_add_zero, gf64_add_zero]
         congr 1
-        unfold tableBits flat
+        unfold tableBitsAt flat
         change bitVal ((d0_full (u, y)).val.testBit (i % 64)) =
           bitVal ((Δ_data (u, y)).val.testBit (i % 64))
         rw [hval]
@@ -1977,7 +2005,7 @@ theorem shipped_zku1_two_witness_bijection
       (bankRowLimbs ctx.B ctx.B_rows z))
     have hu1Supp : Supp (uniform pad row) u1 := hu1.1
     have hu1Pad : ∀ k, pad k = true → u1 k =
-        tablePadSolve h2 (gamma p) (D - f) s n p.queries (rows p) J hindγ hsn ctx.hq
+        tablePadSolve h2 (gamma p) (D - f) s n ctx.opened (rows p) J hindγ hsn ctx.hq
           ctx.idx ctx.hidx ctx.hdist d1 k := hu1.2.1
     have hu1F : Fib d1_full = OpeningMask.zero := hu1.2.2.1
     have hu1S : Stg d1_full = OpeningMask.zero := hu1.2.2.2.1
@@ -2012,7 +2040,7 @@ theorem shipped_zku1_two_witness_bijection
       funext k
       have hk := congrFun hδL ⟨k.val, by omega⟩
       simpa only [LR, shippedLR, k.isLt, ↓reduceDIte, Fin.eta, OpeningMask.zero] using hk
-    have hδMle : Twist.mle (tableBits p δ) ctx.B.point.toList = zero :=
+    have hδMle : Twist.mle (tableBitsAt tier p δ) ctx.B.point.toList = zero :=
       mle_zero_of_shippedLanes_zero p δ ctx.B.point.toList ctx.hbit (by simp [p]) hδLanes
     -- Apply `bankRow_all_rounds_zero` to `z' = add d0_full δ = add z u_ker`
     let z' := OpeningMask.add z u_ker
@@ -2028,7 +2056,7 @@ theorem shipped_zku1_two_witness_bijection
         by_cases hy : y < 2 ^ s
         · have hpad : pad (u, y) = true := by simp [pad, dataRowPad, hu2', hy]
           rw [hu0Pad (u, y) hpad, hu1Pad (u, y) hpad]
-          exact tablePadSolve_congr_row h2 (gamma p) (D - f) s n p.queries (rows p) J hindγ hsn
+          exact tablePadSolve_congr_row h2 (gamma p) (D - f) s n ctx.opened (rows p) J hindγ hsn
             ctx.hq ctx.idx ctx.hidx ctx.hdist hrowD y
         · have hnotU : uniform pad row (u, y) = false := by
             simp only [uniform, pad, row, dataRowPad, uniRow, Bool.or_eq_false_iff,
@@ -2049,14 +2077,15 @@ theorem shipped_zku1_two_witness_bijection
         apply K.ext
         apply eq_of_peq_of_length_eq ((rowFold ctx.B u_ker u).2.trans (rowFold ctx.B z u).2.symm)
         intro l
-        by_cases hl : l < 5
-        · have hlimb := congrFun huKerBank ⟨5 * u + l, by omega⟩
+        by_cases hl : l < tier.words
+        · have hlimb := congrFun huKerBank ⟨tier.words * u + l, limb_lt hu ⟨l, hl⟩⟩
           unfold bankRowLimbs at hlimb
-          simpa only [show (5 * u + l) / 5 = u by omega, show (5 * u + l) % 5 = l by omega] using hlimb
-        · rw [coeff_of_length_le _ _ (by rw [(rowFold ctx.B u_ker u).2]; show mExt.low.length ≤ l; rw [show mExt.low.length = 5 from rfl]; omega),
-              coeff_of_length_le _ _ (by rw [(rowFold ctx.B z u).2]; show mExt.low.length ≤ l; rw [show mExt.low.length = 5 from rfl]; omega)]
-      rw [heq, ext320_twice]
-    have hz'Mle : Twist.mle (tableBits p z') ctx.B.point.toList = zero := by
+          simpa only [Nat.mul_add_div (show 0 < tier.words from tier.field.m.pos), Nat.div_eq_of_lt hl, Nat.add_zero,
+            Nat.mul_add_mod, Nat.mod_eq_of_lt hl] using hlimb
+        · rw [coeff_of_length_le _ _ (by rw [(rowFold ctx.B u_ker u).2]; exact Nat.le_of_not_lt hl),
+              coeff_of_length_le _ _ (by rw [(rowFold ctx.B z u).2]; exact Nat.le_of_not_lt hl)]
+      rw [heq, ext_twice]
+    have hz'Mle : Twist.mle (tableBitsAt tier p z') ctx.B.point.toList = zero := by
       have hu0L : LR d0_full = OpeningMask.zero := hu0.2.2.2.2.1
       have hz'L : LR z' = OpeningMask.zero := by
         rw [hz'_eq, hLRLin.1, hu0L, hδL, OpeningMask.add_zero_zero]
@@ -2072,24 +2101,24 @@ theorem shipped_zku1_two_witness_bijection
     have hc := hz'Clear i hi
     rw [hz'_eq, UniformZkWholeProofHvzk.Batch.clear_add] at hc
     have hadd := congrArg (fun v => add (clear ctx.B d0_full i) v) hc
-    rw [← add_assoc, ext320_twice, zero_add, add_zero] at hadd
+    rw [← add_assoc, ext_twice, zero_add, add_zero] at hadd
     exact hadd
   -- Construct the exact two-sided inverse pair `(φ₀₁, φ₁₀)`
-  let φ₀₁ (t : ShippedZku1Tape (rows p) J s) : ShippedZku1Tape (rows p) J s :=
+  let φ₀₁ (t : ShippedZku1Tape tier (rows p) J s) : ShippedZku1Tape tier (rows p) J s :=
     let cop1 := HiddenRun.rebankAll (ctx.runsOf w0 w1) t.copBank
     let Δ_cop := fun i => add (t.copBank i) (cop1 i)
     let (Δ_bat, u_tot) := solvePair Δ_cop
     { copBank := cop1
       batchBank := fun i => add (t.batchBank i) (Δ_bat i)
       pcsTape := MaskTape.shift u_tot t.pcsTape }
-  let φ₁₀ (t : ShippedZku1Tape (rows p) J s) : ShippedZku1Tape (rows p) J s :=
+  let φ₁₀ (t : ShippedZku1Tape tier (rows p) J s) : ShippedZku1Tape tier (rows p) J s :=
     let cop0 := HiddenRun.rebankAll (ctx.runsOf w1 w0) t.copBank
     let Δ_cop := fun i => add (cop0 i) (t.copBank i)
     let (Δ_bat, u_tot) := solvePair Δ_cop
     { copBank := cop0
       batchBank := fun i => add (t.batchBank i) (Δ_bat i)
       pcsTape := MaskTape.shift u_tot t.pcsTape }
-  have hchar2 : add (one : BinExt320) one = zero := ext320_twice one
+  have hchar2 : add (one : tier.E) one = zero := ext_twice one
   have hap01 : HiddenRun.Apart (ctx.runsOf w0 w1) := ctx.runs_apart stmt w0 w1 hw0 hw1
   have hap10 : HiddenRun.Apart (ctx.runsOf w1 w0) := ctx.runs_apart stmt w1 w0 hw1 hw0
   have h10_01 : ∀ t, φ₁₀ (φ₀₁ t) = t := by
@@ -2103,7 +2132,7 @@ theorem shipped_zku1_two_witness_bijection
     · exact hcop
     · funext i
       dsimp only [φ₁₀, φ₀₁]
-      rw [hcop, add_assoc, ext320_twice, add_zero]
+      rw [hcop, add_assoc, ext_twice, add_zero]
     · dsimp only [φ₁₀, φ₀₁]
       rw [hcop]
       exact MaskTape.shift_invol h2 _ t.pcsTape
@@ -2122,14 +2151,15 @@ theorem shipped_zku1_two_witness_bijection
     · exact hcop
     · funext i
       dsimp only [φ₀₁, φ₁₀]
-      rw [hΔeq, add_assoc, ext320_twice, add_zero]
+      rw [hΔeq, add_assoc, ext_twice, add_zero]
     · dsimp only [φ₀₁, φ₁₀]
       rw [hΔeq]
       exact MaskTape.shift_invol h2 _ t.pcsTape
   have hinj : Function.Injective φ₀₁ := fun a b h => by
     have := congrArg φ₁₀ h; rwa [h10_01, h10_01] at this
   have hsurj : Function.Surjective φ₀₁ := fun y => ⟨φ₁₀ y, h01_10 y⟩
-  refine ⟨φ₀₁, φ₁₀, h10_01, h01_10, hinj, hsurj, fun t => ?_⟩
+  refine ⟨φ₀₁, φ₁₀, h10_01, h01_10, hinj, hsurj, fun t => ?_, fun _ =>
+    ⟨solvePair, fun _ => ⟨rfl, rfl, rfl⟩, fun _ => ⟨rfl, rfl, rfl⟩⟩⟩
   have hChecks' : ctx.runtimeChecksOk := ⟨hPencil, hGP, hiNe, hPadRank, topNe⟩
   unfold proverOut
   simp only [hChecks', ↓reduceIte]
@@ -2145,7 +2175,7 @@ theorem shipped_zku1_two_witness_bijection
     have hδS : Stg δ = OpeningMask.zero := hδS0
     have hδL : LR δ = OpeningMask.zero := hδL0
     have hδClear : ∀ i, i < 2 * p.bitVars → clear ctx.B δ i = Δ_bat i := hδClear0
-    have hδMle : Twist.mle (tableBits p δ) ctx.B.point.toList = zero := hδMle0
+    have hδMle : Twist.mle (tableBitsAt tier p δ) ctx.B.point.toList = zero := hδMle0
     have htbl : ctx.table w1 (φ₀₁ t) = OpeningMask.add (ctx.table w0 t) δ := by
       funext k
       have hbank : ctx.placeBank cop1 (fun i => add (t.batchBank i) (Δ_bat i)) =
@@ -2154,7 +2184,7 @@ theorem shipped_zku1_two_witness_bijection
         congr 1
         funext i
         dsimp only [Δ_cop]
-        rw [← add_assoc, ext320_twice, zero_add]
+        rw [← add_assoc, ext_twice, zero_add]
       change (if row k = true then (if row k = true then t.pcsTape.uRows k + u_tot k else 0)
               else if pad k = true then (if pad k = true then t.pcsTape.padRand k + u_tot k else 0)
               else (ctx.dataOfWitness w1 k + ctx.placeBank cop1 (fun i => add (t.batchBank i) (Δ_bat i)) k)) =
@@ -2187,16 +2217,16 @@ theorem shipped_zku1_two_witness_bijection
       simpa only [LR, shippedLR, k.isLt, ↓reduceDIte, Fin.eta, OpeningMask.zero] using hk
     have hδRounds : shippedRounds f rb ctx.roundW δ = OpeningMask.zero := by
       funext i
-      have hi := congrFun hδL ⟨320 + i.val, by omega⟩
-      have hge : ¬ (320 + i.val < 320) := by omega
+      have hi := congrFun hδL ⟨tier.bits + i.val, by omega⟩
+      have hge : ¬ (tier.bits + i.val < tier.bits) := by omega
       simp only [LR, shippedLR, hge, ↓reduceDIte, OpeningMask.zero] at hi
-      simpa only [show 320 + i.val - 320 = i.val by omega, Fin.eta, OpeningMask.zero] using hi
+      simpa only [show tier.bits + i.val - tier.bits = i.val by omega, Fin.eta, OpeningMask.zero] using hi
     have hstageEq : Stg (ctx.table w1 (φ₀₁ t)) = Stg (ctx.table w0 t) := by
       rw [htbl, hStgLin.1, hδS]
       funext q; exact gf64_add_zero _
-    have hcodeFibEq : codeFib gf64StdBasis f rb p.queries D ctx.idx (ctx.table w1 (φ₀₁ t)) =
-        codeFib gf64StdBasis f rb p.queries D ctx.idx (ctx.table w0 t) := by
-      rw [htbl, OpeningShipped.codeFib_additive h2 gf64StdBasis hfD hc_tw rb p.queries ctx.idx,
+    have hcodeFibEq : codeFib gf64StdBasis f rb ctx.opened D ctx.idx (ctx.table w1 (φ₀₁ t)) =
+        codeFib gf64StdBasis f rb ctx.opened D ctx.idx (ctx.table w0 t) := by
+      rw [htbl, OpeningShipped.codeFib_additive h2 gf64StdBasis hfD hc_tw rb ctx.opened ctx.idx,
         hFibZeroCode δ hδF]
       funext q; exact gf64_add_zero _
     have hlanesEq : ∀ u : Fin 64,
@@ -2217,7 +2247,7 @@ theorem shipped_zku1_two_witness_bijection
         rw [hxor]
         cases (codeWord f rb (ctx.table w0 t) c).val.testBit u.val <;>
           cases (codeWord f rb δ c).val.testBit u.val <;>
-          simp [Dsig.Crypto.RingSwitchSubfield.ind, zero_mul, one_mul, zero_add, add_zero, ext320_twice]
+          simp [Dsig.Crypto.RingSwitchSubfield.ind, zero_mul, one_mul, zero_add, add_zero, ext_twice]
       rw [htbl, haddL, shippedLaneEval_zero_of_shippedLanes_zero (by simp [ctx.hbit, p, rb, f]) hδLanes u.val u.isLt,
         add_zero]
     have hroundsEq : shippedRounds f rb ctx.roundW (ctx.table w0 t) =
@@ -2235,22 +2265,11 @@ theorem shipped_zku1_two_witness_bijection
       generalize t.batchBank i.val = b
       change add a b = add (add a (Δ_bat i.val)) (add b (Δ_bat i.val))
       generalize Δ_bat i.val = c
-      rw [add_assoc a c (add b c), add_comm c (add b c), add_assoc b c c, ext320_twice, add_zero]
-    have hvalEq : Twist.mle (tableBits p (ctx.table w0 t)) ctx.B.point.toList =
-        Twist.mle (tableBits p (ctx.table w1 (φ₀₁ t))) ctx.B.point.toList := by
+      rw [add_assoc a c (add b c), add_comm c (add b c), add_assoc b c c, ext_twice, add_zero]
+    have hvalEq : Twist.mle (tableBitsAt tier p (ctx.table w0 t)) ctx.B.point.toList =
+        Twist.mle (tableBitsAt tier p (ctx.table w1 (φ₀₁ t))) ctx.B.point.toList := by
       rw [htbl]
-      have htab : tableBits p (OpeningMask.add (ctx.table w0 t) δ) =
-          fun i => add (tableBits p (ctx.table w0 t) i) (tableBits p δ i) := by
-        funext i
-        unfold tableBits
-        let a := flat rb (ctx.table w0 t) (i / 64)
-        let b := flat rb δ (i / 64)
-        change bitVal ((a.val ^^^ b.val).testBit (i % 64)) =
-          add (bitVal (a.val.testBit (i % 64))) (bitVal (b.val.testBit (i % 64)))
-        rw [Nat.testBit_xor]
-        cases a.val.testBit (i % 64) <;> cases b.val.testBit (i % 64) <;>
-          simp [bitVal, ext320_twice, zero_add, add_zero]
-      rw [htab, Twist.mle_add, hδMle, add_zero]
+      rw [UniformZkWholeProofHvzk.Batch.tableBits_add, Twist.mle_add, hδMle, add_zero]
     have hcopEq : HiddenRun.views (ctx.runsOf w0 w1) t.copBank =
         HiddenRun.views (ctx.runsOf w1 w0) (φ₀₁ t).copBank := by
       dsimp only [φ₀₁]
@@ -2266,16 +2285,32 @@ theorem shipped_zku1_two_witness_bijection
     · exact hcodeFibEq.symm
     · exact congrArg (fun s => ctx.laterStages s coins) hstageEq.symm
 
-/-- **Whole-Protocol Shipped `ZKU1` `pRHL` Statistical Zero-Knowledge Theorem
+/-- Forget the triangular form when only the algebraic bijection is needed. -/
+theorem shipped_zku1_two_witness_bijection
+    (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut)
+    (stmt : PublicStatement Shape PubIo) (coins : Coins) (w0 w1 : Witness)
+    (hw0 : ctx.validWitness stmt w0) (hw1 : ctx.validWitness stmt w1) :
+    ∃ (φ₀₁ φ₁₀ : ShippedZku1Tape tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan) →
+                 ShippedZku1Tape tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)),
+      (∀ t, φ₁₀ (φ₀₁ t) = t) ∧
+      (∀ t, φ₀₁ (φ₁₀ t) = t) ∧
+      Function.Injective φ₀₁ ∧
+      Function.Surjective φ₀₁ ∧
+      (∀ t, ctx.proverOut coins w0 w1 t = ctx.proverOut coins w1 w0 (φ₀₁ t)) := by
+  obtain ⟨f, g, h₁, h₂, hi, hs, heq, _⟩ :=
+    ctx.shipped_zku1_triangular_bijection stmt coins w0 w1 hw0 hw1
+  exact ⟨f, g, h₁, h₂, hi, hs, heq⟩
+
+/-- **Legacy codec implication
 (`shipped_zku1_prhl_zero_dist`):**
-At fixed verifier coins, gating output directly on the prover's five runtime coin checks
-(`runtimeChecksOk`: `pencil_flat`, `general_position`, `hiNe`, `pad_row_rank == 320`, `topNe`),
+Conditional on a tape codec. At fixed verifier coins, gating output directly on the prover's five runtime coin checks
+(`runtimeChecksOk`: `pencil_flat`, `general_position`, `hiNe`, `pad_row_rank == tier.bits`, `topNe`),
 the full algebraic transcript distribution of `ZkSlabProver::open_uniform_encoded` has exact `0`
 total-variation distance between any two valid witnesses `w0, w1` of `stmt` (both on accepting
 coin draws and on rejecting/retrying draws). -/
 theorem shipped_zku1_prhl_zero_dist {tapeSize : Nat}
-    (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
-    (codec : ShippedTapeCodec (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan) tapeSize)
+    (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut)
+    (codec : ShippedTapeCodec tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan) tapeSize)
     (stmt : PublicStatement Shape PubIo) (coins : Coins) (w0 w1 : Witness)
     (hw0 : ctx.validWitness stmt w0) (hw1 : ctx.validWitness stmt w1) :
     PrhlTriple tapeSize
@@ -2284,7 +2319,7 @@ theorem shipped_zku1_prhl_zero_dist {tapeSize : Nat}
     PrhlCoupling tapeSize tapeSize
       (ctx.proverDist codec coins w0 w1)
       (ctx.proverDist codec coins w1 w0) Eq 0 ∧
-    ∀ D : Option (ShippedZku1View ctx.B.plan.bitVars (f0 ctx.B.plan) LaterOut) → Bool,
+    ∀ D : Option (ShippedZku1View tier ctx.B.plan.bitVars (f0 ctx.B.plan) LaterOut) → Bool,
       natAbsDiff
         ((ctx.proverDist codec coins w0 w1).mass D)
         ((ctx.proverDist codec coins w1 w0).mass D) = 0 := by
@@ -2312,9 +2347,9 @@ theorem shipped_zku1_prhl_zero_dist {tapeSize : Nat}
 Whether `open_hidden_batch_encoded`'s five runtime checks (`runtimeChecksOk`) accept or reject
 and retry depends exclusively on the public plan and verifier coins, never on witness or tape. -/
 theorem shipped_zku1_zero_retry_leakage
-    (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
+    (ctx : ShippedZku1Context tier KW Shape PubIo Witness Coins LaterOut)
     (coins : Coins) (w0 w1 wRef0 wRef1 : Witness)
-    (t0 t1 : ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) :
+    (t0 t1 : ShippedZku1Tape tier (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) :
     (ctx.proverOut coins w0 wRef0 t0).isSome = (ctx.proverOut coins w1 wRef1 t1).isSome := by
   classical
   unfold proverOut
@@ -2327,15 +2362,15 @@ end ShippedZku1Context
 /-- Any pad-null vector `p` in `ker(padEval B)` on a data row `u ∈ [B_rows, rows - J)` leaves
 `rowFold B (rowTable u p) v = 0` for every row `v`, so its H2+H3 lift leaves every opening
 observation `(tableBlockFib, stage, shippedLR, W)` AND every row fold of `u < rows - J` at zero. -/
-theorem dataRow_padEval_ker_silent_lift {KS KL KW : Type}
-    (B : BatchInputs) (_B_rows J u : Nat)
+theorem dataRow_padEval_ker_silent_lift {KS KL KW : Type} {q : Nat}
+    (B : BatchInputs tier) (_B_rows J u : Nat)
     (γ κ_norm : Nat → GF2_64) (X : Nat → GF2_64)
     (hu : u < rows B.plan - J)
     (hw : width B.plan ≤ rowBits B.plan)
     (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
     (p : Nat → GF2_64)
     (hpSupp : ∀ y, 2 ^ width B.plan ≤ y → p y = 0)
-    (hpFib : ∀ i, i < B.plan.queries →
+    (hpFib : ∀ i, i < q →
       mlRead (width B.plan)
         (fun t => κ_norm t * Dsig.Crypto.PadsInterpolation.subspacePoly γ t (X i)) p = 0)
     (hpEval : padEval B p = zero)
@@ -2343,16 +2378,16 @@ theorem dataRow_padEval_ker_silent_lift {KS KL KW : Type}
     (hs : FLinear S)
     (hWu : VanishesOn (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) W)
     (hrows : RowsReachStage (uniRow (rows B.plan) J)
-      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X) S)
     (hearly : KernelReachesEarlyKer (uniRow (rows B.plan) J)
-      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S LR W) :
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X) S LR W) :
     ∃ κ : Table,
       Supp (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) κ ∧
-      tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X κ = OpeningMask.zero ∧
+      tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X κ = OpeningMask.zero ∧
       S κ = OpeningMask.zero ∧ LR κ = OpeningMask.zero ∧ W κ = OpeningMask.zero ∧
       (∀ v, v < rows B.plan - J → rowFold B κ v = zero) ∧
       (∀ y, κ (u, y) = p y) := by
-  let Fib := tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X
+  let Fib := tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) q X
   have hf : FLinear Fib := tableBlockFib_fLinear _ _ _ _ _ _
   have hpS : Supp (dataRowPad (rows B.plan) J (width B.plan)) (rowTable u p) := by
     intro a ha
@@ -2388,13 +2423,380 @@ theorem dataRow_padEval_ker_silent_lift {KS KL KW : Type}
 /-! ## 6. Shipped-Plan Shape Verification, Concrete Instances & Negative Teeth -/
 
 /-- All shape preconditions required by `ShippedZku1Context` for a `Row` with `J = 16` (`jBits = 4`). -/
-def shippedBridgeShapeOk (r : Row) : Bool :=
+def shippedBridgeShapeOk (tier : ExtWidth) (r : Row) : Bool :=
   let f := r.folds.headD 0
   let rb := r.bitVars - 6 - f
   let s := padBits r.queries
   let D := r.bitVars - 6 + r.logInvRate
   decide (r.bitVars = 6 + rb + f ∧ D < 64 ∧ 1 ≤ f ∧ 4 < f ∧ s < rb ∧
-    r.queries ≤ 2 ^ s ∧ 5 ≤ 2 ^ s - r.queries ∧ f + rb ≤ D)
+    r.queries ≤ 2 ^ s ∧ tier.words ≤ 2 ^ s - r.queries ∧ f + rb ≤ D)
+/-! ### Negative teeth: why each coin check of `open_hidden_batch_encoded` is required -/
+
+/-- **Tooth 1 (`hiNe` is required):** if any high word coordinate in `rsHi` equals `1`, then
+`highWordFactor rsHi = 0`, so `rowFold B (rowTable u p) v = 0` identically for EVERY pad-block
+vector `p` — bank-row pad-kernel reach collapses to rank `0`. -/
+theorem tooth_hiNe_needed_for_pad_row_rank (B : BatchInputs tier) (u v : Nat) (p : Nat → GF2_64)
+    (hp : ∀ y, 2 ^ width B.plan ≤ y → p y = 0)
+    (hw : width B.plan ≤ rowBits B.plan)
+    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
+    (hbad : one ∈ (B.point.toList.drop (6 + width B.plan)).take (rowBits B.plan - width B.plan)) :
+    rowFold B (rowTable u p) v = zero := by
+  have hfac0 : ∀ rs : List tier.E, one ∈ rs → highWordFactor rs = zero := by
+    intro rs hrs
+    induction rs with
+    | nil => cases hrs
+    | cons r rs ih =>
+      simp only [highWordFactor]
+      rcases List.mem_cons.mp hrs with rfl | hmem
+      · rw [sub_self, zero_mul]
+      · rw [ih hmem, mul_zero]
+  rw [rowFold_padBlock B u v p hp hw fit, hfac0 _ hbad, zero_mul]
+  split <;> rfl
+
+/-- **Tooth 2 (`pad_row_rank` is required; Boolean low point collapses `padEval`):**
+when every low coordinate in `point[0 .. 6 + s)` is `0`, `padEval B p` evaluates to bit `0` of
+word `0` alone (at most `1` bit in `{0, 1}`, never spanning `tier.bits` bits of `tier.E`). -/
+theorem tooth_boolean_zero_low_point_collapses_padEval (B : BatchInputs tier) (p : Nat → GF2_64)
+    (hzero : B.point.toList.take (6 + width B.plan) = List.replicate (6 + width B.plan) zero) :
+    padEval B p = bitVal ((p 0).val.testBit 0) := by
+  have go : ∀ (k : Nat) (f : Nat → tier.E), Twist.mle f (List.replicate k zero) = f 0 := by
+    intro k
+    induction k with
+    | zero => intro f; rfl
+    | succ k ih =>
+      intro f
+      change Twist.mle (foldLow f zero) (List.replicate k zero) = f 0
+      rw [ih]
+      simp only [foldLow, Nat.mul_zero, zero_mul, add_zero]
+  unfold padEval
+  rw [hzero, go]
+
+/-- **Tooth 3 (`topNe` is required):** if `topRowFactor` vanishes because a top-row coordinate is `0`,
+`topRowFactor = 0` so a nonzero aligned uniform block can still satisfy `mle = 0` while leaving
+earlier claim-batch rounds nonzero. -/
+theorem tooth_topNe_needed_topRowFactor_zero :
+    ∀ (rs : List tier.E), zero ∈ rs → topRowFactor rs = zero := by
+  intro rs hrs
+  induction rs with
+  | nil => cases hrs
+  | cons r rs ih =>
+    simp only [topRowFactor]
+    rcases List.mem_cons.mp hrs with rfl | hmem
+    · rw [zero_mul]
+    · rw [ih hmem, mul_zero]
+
+
+end AtWidth
+
+
+/-! ## Five-word specializations for the existing verifier and wallet proofs -/
+
+open Dsig.Crypto.UniformZkWholeProofHvzk.Batch (tableBits)
+open Dsig.Crypto.UniformZkWholeProofHvzk.BankRow (rowFold padEval highWordFactor topRowFactor
+  padRowMatrix bankRowLimbs)
+
+abbrev BatchInputs := AtWidth.BatchInputs .five
+abbrev codePointList := @AtWidth.codePointList .five
+abbrev shippedLaneEval := @AtWidth.shippedLaneEval .five
+abbrev shippedLanes (f0 rb : Nat) (z : List BinExt320) (x : Table) : Fin 320 → GF2_64 :=
+  AtWidth.shippedLanes (tier := .five) f0 rb z x
+abbrev shippedRounds (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → BinExt320) (x : Table) :
+    Fin (20 * f0) → GF2_64 :=
+  AtWidth.shippedRounds (tier := .five) f0 rb roundW x
+abbrev roundElemOf := @AtWidth.roundElemOf .five
+abbrev shippedLR (f0 rb : Nat) (z : List BinExt320) (roundW : Fin (4 * f0) → Nat → BinExt320)
+    (x : Table) : Fin (320 + 20 * f0) → GF2_64 :=
+  AtWidth.shippedLR (tier := .five) f0 rb z roundW x
+abbrev dropLastC0 := @AtWidth.dropLastC0 .five
+abbrev batchEvalGo := @AtWidth.batchEvalGo .five
+abbrev initBatch := @AtWidth.initBatch .five
+abbrev ShippedZku1Tape := @AtWidth.ShippedZku1Tape .five
+abbrev ShippedZku1View := @AtWidth.ShippedZku1View .five
+abbrev ShippedTapeCodec := @AtWidth.ShippedTapeCodec .five
+abbrev ShippedZku1Context := @AtWidth.ShippedZku1Context .five
+abbrev shippedBridgeShapeOk := @AtWidth.shippedBridgeShapeOk .five
+
+noncomputable abbrev gpMatrix (f0 rb : Nat) (z : List BinExt320)
+    (roundW : Fin (4 * f0) → Nat → BinExt320) (hf0 : 1 ≤ f0)
+    {γ κ : Nat → GF2_64} {rows J q : Nat} {X : Nat → GF2_64}
+    {c0 c1 : Nat → Fin 5 → GF2_64} {total : Nat}
+    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total) :=
+  AtWidth.gpMatrix (tier := .five) f0 rb z roundW hf0 F
+
+theorem tableBlockFib_stage_rowsReach {F : Type} [Lean.Grind.Field F] [DecidableEq F]
+    (h2 : (2 : F) = 0) (γ κ : Nat → F) (rb : Nat) (hκ : ∀ t, t < rb → κ t ≠ 0)
+    (rows J q N0 : Nat) (hJ0 : 0 < J) (hJ : J ≤ rows) (hN : N0 + q ≤ 2 ^ rb) (X : Nat → F)
+    (hdist : ∀ i j, i < q → j < q → i ≠ j → X i ≠ X j) (c0 c1 : Nat → Fin 5 → F)
+    (hrank : (Dsig.Crypto.RowRank.eliminate (5 * (N0 + 1)) (J * N0)
+      (Dsig.Crypto.RowRank.pencilMat J N0
+        (fun v => c0 (rows - J + v)) (fun v => c1 (rows - J + v)))).2.length = 5 * (N0 + 1)) : RowsReachStage (uniRow rows J) (tableBlockFib rows γ κ rb q X) (stage γ κ rb rows c0 c1) :=
+  @AtWidth.tableBlockFib_stage_rowsReach 5 inferInstance F inferInstance inferInstance h2 γ κ rb hκ rows J q N0 hJ0 hJ hN X hdist c0 c1 hrank
+
+theorem shippedLanes_fLinear (f0 rb : Nat) (z : List BinExt320) : FLinear (shippedLanes f0 rb z) :=
+  @AtWidth.shippedLanes_fLinear .five f0 rb z
+
+theorem codePointList_drop6_length {rb f0 : Nat} {z : List BinExt320}
+    (hz : z.length = 6 + rb + f0) : ((codePointList rb f0 z).drop 6).length = f0 + rb :=
+  @AtWidth.codePointList_drop6_length .five rb f0 z hz
+
+theorem shippedLanes_eq_packedRow {f0 rb : Nat} {z : List BinExt320}
+    (hz : z.length = 6 + rb + f0) (x : Table) (k : Fin 320) : shippedLanes f0 rb z x k = Dsig.Spine.packedRow (shippedLaneEval f0 rb z x) k.val :=
+  @AtWidth.shippedLanes_eq_packedRow .five f0 rb z hz x k
+
+theorem shippedLaneEval_zero_of_shippedLanes_zero {f0 rb : Nat} {z : List BinExt320}
+    (hz : z.length = 6 + rb + f0) {x : Table}
+    (hL : shippedLanes f0 rb z x = OpeningMask.zero) (u : Nat) (hu : u < 64) : shippedLaneEval f0 rb z x u = zero :=
+  @AtWidth.shippedLaneEval_zero_of_shippedLanes_zero .five f0 rb z hz x hL u hu
+
+theorem sigmaOf_zero_of_shippedLanes_zero {f0 rb : Nat} {z : List BinExt320}
+    (hz : z.length = 6 + rb + f0) {x : Table}
+    (hL : shippedLanes f0 rb z x = OpeningMask.zero)
+    (pf : Dsig.Spine.BinPcsVerify.Proof)
+    (hlanes : ∀ u, u < 64 → Dsig.Spine.BinPcsVerify.laneEvalsOf pf 0 u = shippedLaneEval f0 rb z x u)
+    (η α : BinExt320) : Dsig.Spine.BinPcsVerify.sigmaOf pf 1 η α = zero :=
+  @AtWidth.sigmaOf_zero_of_shippedLanes_zero .five f0 rb z hz x hL pf hlanes η α
+
+theorem mle_tableBits_eq_codePoint_mle (p : Row) (x : Table) (z : List BinExt320)
+    (hbit : p.bitVars = 6 + rowBits p + f0 p) (hz : z.length = p.bitVars) : Twist.mle (tableBits p x) z =
+      Dsig.Category.mle (codePointList (rowBits p) (f0 p) z)
+        (Dsig.Spine.committedBitTable (codeWord (f0 p) (rowBits p) x)) :=
+  @AtWidth.mle_tableBits_eq_codePoint_mle .five p x z hbit hz
+
+theorem mle_zero_of_shippedLanes_zero (p : Row) (x : Table) (z : List BinExt320)
+    (hbit : p.bitVars = 6 + rowBits p + f0 p) (hz : z.length = p.bitVars)
+    (hL : shippedLanes (f0 p) (rowBits p) z x = OpeningMask.zero) : Twist.mle (tableBits p x) z = zero :=
+  @AtWidth.mle_zero_of_shippedLanes_zero .five p x z hbit hz hL
+
+theorem shippedRounds_fLinear (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → BinExt320) : FLinear (shippedRounds f0 rb roundW) :=
+  @AtWidth.shippedRounds_fLinear .five f0 rb roundW
+
+theorem roundElemOf_eq_zero_iff (f0 rb : Nat) (roundW : Fin (4 * f0) → Nat → BinExt320)
+    (x : Table) (r : Fin (4 * f0)) : roundElemOf f0 rb roundW x r = zero ↔
+      ∀ l : Fin 5, shippedRounds f0 rb roundW x ⟨5 * r.val + l.val, by omega⟩ = 0 :=
+  @AtWidth.roundElemOf_eq_zero_iff .five f0 rb roundW x r
+
+theorem shippedLR_fLinear (f0 rb : Nat) (z : List BinExt320)
+    (roundW : Fin (4 * f0) → Nat → BinExt320) : FLinear (shippedLR f0 rb z roundW) :=
+  @AtWidth.shippedLR_fLinear .five f0 rb z roundW
+
+theorem claimGo_eq_last_c0 (pf : Dsig.Spine.BinPcsVerify.Proof) (tf f0 : Nat)
+    (hf0 : 1 ≤ f0) (htf : f0 ≤ tf) (rs : List (BinExt320 × BinExt320)) (hrs : rs.length = f0)
+    (hprev : ∀ t, t < f0 - 1 →
+      pf.sumcheck.getD t (zero, zero) = (zero, zero) ∧
+      pf.terms.getD t (zero, zero) = (zero, zero))
+    (hlastC2 : (pf.sumcheck.getD (f0 - 1) (zero, zero)).2 = zero)
+    (hlastT : pf.terms.getD (f0 - 1) (zero, zero) = (zero, zero)) : Dsig.Spine.BinPcsVerify.claimGo pf tf 0 zero rs =
+      (pf.sumcheck.getD (f0 - 1) (zero, zero)).1 :=
+  @AtWidth.claimGo_eq_last_c0 .five pf tf f0 hf0 htf rs hrs hprev hlastC2 hlastT
+
+theorem dropLastC0_lt {f0 i : Nat} (hf0 : 1 ≤ f0) (hi : i < 320 + 20 * f0 - 5) : dropLastC0 f0 i < 320 + 20 * f0 :=
+  @AtWidth.dropLastC0_lt .five f0 i hf0 hi
+
+theorem h3_of_general_position {KW : Type}
+    (f0 rb rows J q total tf : Nat) (hf0 : 1 ≤ f0) (htf : f0 ≤ tf) (hq : q ≤ 2 ^ rb) (hJ : J ≤ rows)
+    (γ κ : Nat → GF2_64) (hκ : ∀ t, t < rb → κ t ≠ 0) (X : Nat → GF2_64)
+    (c0 c1 : Nat → Fin 5 → GF2_64)
+    (z : List BinExt320) (hz : z.length = 6 + rb + f0)
+    (roundW : Fin (4 * f0) → Nat → BinExt320)
+    (W : Table → KW → GF2_64)
+    (pfOf : Table → Dsig.Spine.BinPcsVerify.Proof)
+    (η α : BinExt320) (rs : List (BinExt320 × BinExt320)) (hrs : rs.length = f0)
+    (hpfLanes : ∀ x u, u < 64 →
+      Dsig.Spine.BinPcsVerify.laneEvalsOf (pfOf x) 0 u = shippedLaneEval f0 rb z x u)
+    (hpfSum : ∀ x t, (ht : t < f0) →
+      (pfOf x).sumcheck.getD t (zero, zero) =
+        (roundElemOf f0 rb roundW x ⟨4 * t + 0, by omega⟩,
+         roundElemOf f0 rb roundW x ⟨4 * t + 1, by omega⟩))
+    (hpfTerms : ∀ x t, (ht : t < f0) →
+      (pfOf x).terms.getD t (zero, zero) =
+        (roundElemOf f0 rb roundW x ⟨4 * t + 2, by omega⟩,
+         roundElemOf f0 rb roundW x ⟨4 * t + 3, by omega⟩))
+    (hstageEnd : ∀ x, W x = OpeningMask.zero → stage γ κ rb rows c0 c1 x = OpeningMask.zero →
+      Dsig.Spine.BinPcsVerify.claimGo (pfOf x) tf 0
+        (Dsig.Spine.BinPcsVerify.sigmaOf (pfOf x) 1 η α) rs = zero)
+    (F : SyzygyFamily γ κ rb rows J q X c0 c1 total)
+    (hgp : (Dsig.Crypto.RowRank.eliminate (320 + 20 * f0 - 5) total
+      (gpMatrix f0 rb z roundW hf0 F)).2.length = 320 + 20 * f0 - 5)
+    (hW : OpeningMask.Additive W) (hWrow : VanishesOn (uniRow rows J) W) : KernelReachesEarlyKer (uniRow rows J)
+      (tableBlockFib rows γ κ rb q X)
+      (stage γ κ rb rows c0 c1)
+      (shippedLR f0 rb z roundW) W :=
+  @AtWidth.h3_of_general_position .five KW f0 rb rows J q total tf hf0 htf hq hJ γ κ hκ X c0 c1 z hz roundW W pfOf η α rs hrs hpfLanes hpfSum hpfTerms hstageEnd F hgp hW hWrow
+
+theorem bankRow_shift_off_data {KS KL KW : Type}
+    (B : BatchInputs) (B_rows J d : Nat)
+    (γ κ_norm : Nat → GF2_64) (X : Nat → GF2_64)
+    (hB : B_rows ≤ rows B.plan - J)
+    (hw : width B.plan ≤ rowBits B.plan)
+    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
+    (hiNe : ∀ r ∈ (B.point.toList.drop (6 + width B.plan)).take
+      (rowBits B.plan - width B.plan), r ≠ one)
+    (ν : Nat → Nat → GF2_64)
+    (hνSupp : ∀ j y, 2 ^ width B.plan ≤ y → ν j y = 0)
+    (hνKer : ∀ j i, i < B.plan.queries →
+      mlRead (width B.plan)
+        (fun t => κ_norm t * Dsig.Crypto.PadsInterpolation.subspacePoly γ t (X i)) (ν j) = 0)
+    (pivot : (Dsig.Crypto.RowRank.eliminate 320 d (padRowMatrix B ν)).2.length = 320)
+    {S : Table → KS → GF2_64} {LR : Table → KL → GF2_64} {W : Table → KW → GF2_64}
+    (hs : FLinear S) (hl : FLinear LR)
+    (hWu : VanishesOn (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) W)
+    (hrows : RowsReachStage (uniRow (rows B.plan) J)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S)
+    (hearly : KernelReachesEarlyKer (uniRow (rows B.plan) J)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S LR W)
+    (target : Fin (5 * B_rows) → GF2_64) : ∃ u_ker : Table,
+      Supp (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) u_ker ∧
+      (∀ v, B_rows ≤ v → v < rows B.plan - J → ∀ y, u_ker (v, y) = 0) ∧
+      tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X u_ker = OpeningMask.zero ∧
+      S u_ker = OpeningMask.zero ∧ LR u_ker = OpeningMask.zero ∧ W u_ker = OpeningMask.zero ∧
+      bankRowLimbs B B_rows u_ker = target :=
+  @AtWidth.bankRow_shift_off_data .five KS KL KW B.plan.queries B B_rows J d γ κ_norm X hB hw fit hiNe ν hνSupp hνKer pivot S LR W hs hl hWu hrows hearly target
+
+theorem h4_of_pad_row_rank {KS KL KW : Type}
+    (B : BatchInputs) (B_rows J d : Nat)
+    (γ κ_norm : Nat → GF2_64) (X : Nat → GF2_64)
+    (hB : B_rows ≤ rows B.plan - J)
+    (hw : width B.plan ≤ rowBits B.plan)
+    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
+    (hiNe : ∀ r ∈ (B.point.toList.drop (6 + width B.plan)).take
+      (rowBits B.plan - width B.plan), r ≠ one)
+    (ν : Nat → Nat → GF2_64)
+    (hνSupp : ∀ j y, 2 ^ width B.plan ≤ y → ν j y = 0)
+    (hνKer : ∀ j i, i < B.plan.queries →
+      mlRead (width B.plan)
+        (fun t => κ_norm t * Dsig.Crypto.PadsInterpolation.subspacePoly γ t (X i)) (ν j) = 0)
+    (pivot : (Dsig.Crypto.RowRank.eliminate 320 d (padRowMatrix B ν)).2.length = 320)
+    {S : Table → KS → GF2_64} {LR : Table → KL → GF2_64} {W : Table → KW → GF2_64}
+    (hs : FLinear S) (hl : FLinear LR)
+    (hWu : VanishesOn (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) W)
+    (hrows : RowsReachStage (uniRow (rows B.plan) J)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S)
+    (hearly : KernelReachesEarlyKer (uniRow (rows B.plan) J)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S LR W) : PadKernelReachesCoupling
+      (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J))
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X)
+      S LR (bankRowLimbs B B_rows) :=
+  @AtWidth.h4_of_pad_row_rank .five KS KL KW B.plan.queries B B_rows J d γ κ_norm X hB hw fit hiNe ν hνSupp hνKer pivot S LR W hs hl hWu hrows hearly
+
+theorem batchEvalGo_add (b1 b2 : Nat → BinExt320) : ∀ (j : Nat) (c1 c2 : BinExt320) (rs : List BinExt320),
+      batchEvalGo (fun k => add (b1 k) (b2 k)) j (add c1 c2) rs =
+        add (batchEvalGo b1 j c1 rs) (batchEvalGo b2 j c2 rs) :=
+  @AtWidth.batchEvalGo_add .five b1 b2
+
+theorem batchEvalGo_clear_eq_stateAt (B : BatchInputs) (x : Table) : ∀ (k : Nat), k ≤ B.plan.bitVars →
+      batchEvalGo (clear B x) k (stateAt B x k) (B.point.toList.drop k) =
+        stateAt B x B.plan.bitVars :=
+  @AtWidth.batchEvalGo_clear_eq_stateAt .five B x
+
+theorem batchEvalGo_initBatch (copRhs : BinExt320) (rs : List BinExt320) (hrs : 1 ≤ rs.length) : batchEvalGo (initBatch copRhs rs) 0 copRhs rs = zero :=
+  @AtWidth.batchEvalGo_initBatch .five copRhs rs hrs
+
+theorem dataRow_padEval_ker_silent_lift {KS KL KW : Type}
+    (B : BatchInputs) (_B_rows J u : Nat)
+    (γ κ_norm : Nat → GF2_64) (X : Nat → GF2_64)
+    (hu : u < rows B.plan - J)
+    (hw : width B.plan ≤ rowBits B.plan)
+    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
+    (p : Nat → GF2_64)
+    (hpSupp : ∀ y, 2 ^ width B.plan ≤ y → p y = 0)
+    (hpFib : ∀ i, i < B.plan.queries →
+      mlRead (width B.plan)
+        (fun t => κ_norm t * Dsig.Crypto.PadsInterpolation.subspacePoly γ t (X i)) p = 0)
+    (hpEval : padEval B p = zero)
+    {S : Table → KS → GF2_64} {LR : Table → KL → GF2_64} {W : Table → KW → GF2_64}
+    (hs : FLinear S)
+    (hWu : VanishesOn (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) W)
+    (hrows : RowsReachStage (uniRow (rows B.plan) J)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S)
+    (hearly : KernelReachesEarlyKer (uniRow (rows B.plan) J)
+      (tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X) S LR W) : ∃ κ : Table,
+      Supp (uniform (dataRowPad (rows B.plan) J (width B.plan)) (uniRow (rows B.plan) J)) κ ∧
+      tableBlockFib (rows B.plan) γ κ_norm (rowBits B.plan) B.plan.queries X κ = OpeningMask.zero ∧
+      S κ = OpeningMask.zero ∧ LR κ = OpeningMask.zero ∧ W κ = OpeningMask.zero ∧
+      (∀ v, v < rows B.plan - J → rowFold B κ v = zero) ∧
+      (∀ y, κ (u, y) = p y) :=
+  @AtWidth.dataRow_padEval_ker_silent_lift .five KS KL KW B.plan.queries B _B_rows J u γ κ_norm X hu hw fit p hpSupp hpFib hpEval S LR W hs hWu hrows hearly
+
+theorem tooth_hiNe_needed_for_pad_row_rank (B : BatchInputs) (u v : Nat) (p : Nat → GF2_64)
+    (hp : ∀ y, 2 ^ width B.plan ≤ y → p y = 0)
+    (hw : width B.plan ≤ rowBits B.plan)
+    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
+    (hbad : one ∈ (B.point.toList.drop (6 + width B.plan)).take (rowBits B.plan - width B.plan)) : rowFold B (rowTable u p) v = zero :=
+  @AtWidth.tooth_hiNe_needed_for_pad_row_rank .five B u v p hp hw fit hbad
+
+theorem tooth_boolean_zero_low_point_collapses_padEval (B : BatchInputs) (p : Nat → GF2_64)
+    (hzero : B.point.toList.take (6 + width B.plan) = List.replicate (6 + width B.plan) zero) : padEval B p = bitVal ((p 0).val.testBit 0) :=
+  @AtWidth.tooth_boolean_zero_low_point_collapses_padEval .five B p hzero
+
+theorem tooth_topNe_needed_topRowFactor_zero : ∀ (rs : List BinExt320), zero ∈ rs → topRowFactor rs = zero :=
+  @AtWidth.tooth_topNe_needed_topRowFactor_zero .five
+
+namespace ShippedZku1Tape
+
+theorem ext {rows J s : Nat} {t₁ t₂ : ShippedZku1Tape rows J s}
+    (hc : t₁.copBank = t₂.copBank) (hb : t₁.batchBank = t₂.batchBank)
+    (hp : t₁.pcsTape = t₂.pcsTape) : t₁ = t₂ :=
+  @AtWidth.ShippedZku1Tape.ext .five rows J s t₁ t₂ hc hb hp
+
+end ShippedZku1Tape
+
+namespace ShippedZku1Context
+
+variable {KW Shape PubIo Witness Coins LaterOut : Type}
+
+abbrev runtimeChecksOk (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut) :=
+  @AtWidth.ShippedZku1Context.runtimeChecksOk .five KW Shape PubIo Witness Coins LaterOut ctx
+
+abbrev table (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut) :=
+  @AtWidth.ShippedZku1Context.table .five KW Shape PubIo Witness Coins LaterOut ctx
+
+abbrev view (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut) :=
+  @AtWidth.ShippedZku1Context.view .five KW Shape PubIo Witness Coins LaterOut ctx
+
+noncomputable abbrev proverOut (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut) :=
+  @AtWidth.ShippedZku1Context.proverOut .five KW Shape PubIo Witness Coins LaterOut ctx
+
+noncomputable abbrev proverDist {tapeSize : Nat} (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut) :=
+  @AtWidth.ShippedZku1Context.proverDist .five KW Shape PubIo Witness Coins LaterOut tapeSize ctx
+
+theorem proverOut_isSome_iff (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
+    (coins : Coins) (w wRef : Witness)
+    (t : ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) : (ctx.proverOut coins w wRef t).isSome = true ↔ ctx.runtimeChecksOk :=
+  @AtWidth.ShippedZku1Context.proverOut_isSome_iff .five KW Shape PubIo Witness Coins LaterOut ctx coins w wRef t
+
+theorem shipped_zku1_two_witness_bijection (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
+    (stmt : PublicStatement Shape PubIo) (coins : Coins) (w0 w1 : Witness)
+    (hw0 : ctx.validWitness stmt w0) (hw1 : ctx.validWitness stmt w1) : ∃ (φ₀₁ φ₁₀ : ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan) →
+                 ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)),
+      (∀ t, φ₁₀ (φ₀₁ t) = t) ∧
+      (∀ t, φ₀₁ (φ₁₀ t) = t) ∧
+      Function.Injective φ₀₁ ∧
+      Function.Surjective φ₀₁ ∧
+      (∀ t, ctx.proverOut coins w0 w1 t = ctx.proverOut coins w1 w0 (φ₀₁ t)) :=
+  @AtWidth.ShippedZku1Context.shipped_zku1_two_witness_bijection .five KW Shape PubIo Witness Coins LaterOut ctx stmt coins w0 w1 hw0 hw1
+
+theorem shipped_zku1_prhl_zero_dist {tapeSize : Nat}
+    (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
+    (codec : ShippedTapeCodec (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan) tapeSize)
+    (stmt : PublicStatement Shape PubIo) (coins : Coins) (w0 w1 : Witness)
+    (hw0 : ctx.validWitness stmt w0) (hw1 : ctx.validWitness stmt w1) : PrhlTriple tapeSize
+      (ctx.proverDist codec coins w0 w1)
+      (ctx.proverDist codec coins w1 w0) Eq 0 ∧
+    PrhlCoupling tapeSize tapeSize
+      (ctx.proverDist codec coins w0 w1)
+      (ctx.proverDist codec coins w1 w0) Eq 0 ∧
+    ∀ D : Option (ShippedZku1View ctx.B.plan.bitVars (f0 ctx.B.plan) LaterOut) → Bool,
+      natAbsDiff
+        ((ctx.proverDist codec coins w0 w1).mass D)
+        ((ctx.proverDist codec coins w1 w0).mass D) = 0 :=
+  @AtWidth.ShippedZku1Context.shipped_zku1_prhl_zero_dist .five KW Shape PubIo Witness Coins LaterOut tapeSize ctx codec stmt coins w0 w1 hw0 hw1
+
+theorem shipped_zku1_zero_retry_leakage (ctx : ShippedZku1Context KW Shape PubIo Witness Coins LaterOut)
+    (coins : Coins) (w0 w1 wRef0 wRef1 : Witness)
+    (t0 t1 : ShippedZku1Tape (rows ctx.B.plan) (2 ^ ctx.jBits) (width ctx.B.plan)) : (ctx.proverOut coins w0 wRef0 t0).isSome = (ctx.proverOut coins w1 wRef1 t1).isSome :=
+  @AtWidth.ShippedZku1Context.shipped_zku1_zero_retry_leakage .five KW Shape PubIo Witness Coins LaterOut ctx coins w0 w1 wRef0 wRef1 t0 t1
+
+end ShippedZku1Context
 
 /-- **Every shipped hiding row across all tiers satisfies every shape precondition of
 `ShippedZku1Context`** (all 75 `hidingRows`, `everydayHiding{Chain,Offchain}Rows`,
@@ -2462,64 +2864,13 @@ theorem hidingRows_qrom128_unopened_entropy :
       (fun r => decide (960 ≤ 64 * (2 ^ padBits r.queries - r.queries) - 320)) = true := by
   decide +kernel
 
-/-! ### Negative teeth: why each coin check of `open_hidden_batch_encoded` is required -/
-
-/-- **Tooth 1 (`hiNe` is required):** if any high word coordinate in `rsHi` equals `1`, then
-`highWordFactor rsHi = 0`, so `rowFold B (rowTable u p) v = 0` identically for EVERY pad-block
-vector `p` — bank-row pad-kernel reach collapses to rank `0`. -/
-theorem tooth_hiNe_needed_for_pad_row_rank (B : BatchInputs) (u v : Nat) (p : Nat → GF2_64)
-    (hp : ∀ y, 2 ^ width B.plan ≤ y → p y = 0)
-    (hw : width B.plan ≤ rowBits B.plan)
-    (fit : 6 + rowBits B.plan ≤ B.plan.bitVars)
-    (hbad : one ∈ (B.point.toList.drop (6 + width B.plan)).take (rowBits B.plan - width B.plan)) :
-    rowFold B (rowTable u p) v = zero := by
-  have hfac0 : ∀ rs : List BinExt320, one ∈ rs → highWordFactor rs = zero := by
-    intro rs hrs
-    induction rs with
-    | nil => cases hrs
-    | cons r rs ih =>
-      simp only [highWordFactor]
-      rcases List.mem_cons.mp hrs with rfl | hmem
-      · rw [sub_self, zero_mul]
-      · rw [ih hmem, mul_zero]
-  rw [rowFold_padBlock B u v p hp hw fit, hfac0 _ hbad, zero_mul]
-  split <;> rfl
-
-/-- **Tooth 2 (`pad_row_rank` is required; Boolean low point collapses `padEval`):**
-when every low coordinate in `point[0 .. 6 + s)` is `0`, `padEval B p` evaluates to bit `0` of
-word `0` alone (at most `1` bit in `{0, 1}`, never spanning `320` bits of `BinExt320`). -/
-theorem tooth_boolean_zero_low_point_collapses_padEval (B : BatchInputs) (p : Nat → GF2_64)
-    (hzero : B.point.toList.take (6 + width B.plan) = List.replicate (6 + width B.plan) zero) :
-    padEval B p = bitVal ((p 0).val.testBit 0) := by
-  have go : ∀ (k : Nat) (f : Nat → BinExt320), Twist.mle f (List.replicate k zero) = f 0 := by
-    intro k
-    induction k with
-    | zero => intro f; rfl
-    | succ k ih =>
-      intro f
-      change Twist.mle (foldLow f zero) (List.replicate k zero) = f 0
-      rw [ih]
-      simp only [foldLow, Nat.mul_zero, zero_mul, add_zero]
-  unfold padEval
-  rw [hzero, go]
-
-/-- **Tooth 3 (`topNe` is required):** if `topRowFactor` vanishes because a top-row coordinate is `0`,
-`topRowFactor = 0` so a nonzero aligned uniform block can still satisfy `mle = 0` while leaving
-earlier claim-batch rounds nonzero. -/
-theorem tooth_topNe_needed_topRowFactor_zero :
-    ∀ (rs : List BinExt320), zero ∈ rs → topRowFactor rs = zero := by
-  intro rs hrs
-  induction rs with
-  | nil => cases hrs
-  | cons r rs ih =>
-    simp only [topRowFactor]
-    rcases List.mem_cons.mp hrs with rfl | hmem
-    · rw [zero_mul]
-    · rw [ih hmem, mul_zero]
-
 end Dsig.Crypto.UniformShippedBridge
 
 #assert_std_axioms
+  Dsig.Crypto.UniformShippedBridge.AtWidth.h3_of_general_position
+  Dsig.Crypto.UniformShippedBridge.AtWidth.h4_of_pad_row_rank
+  Dsig.Crypto.UniformShippedBridge.AtWidth.ShippedZku1Context.shipped_zku1_triangular_bijection
+  Dsig.Crypto.UniformShippedBridge.AtWidth.ShippedZku1Context.shipped_zku1_prhl_zero_dist
   Dsig.Crypto.UniformShippedBridge.disjoint_dataRowPad_uniRow
   Dsig.Crypto.UniformShippedBridge.uniform_dataRowPad_eq_isUniform
   Dsig.Crypto.UniformShippedBridge.tableBlockFib_fLinear
