@@ -14,3 +14,4 @@ census	dsig-vulkan	test:zoda_gpu_parity	-	zoda_gpu_commitment_and_proofs_match_c
 census	dsig-whir	lib	-	domain:: evm:: pair:: prover:: schedule:: verifier::	light	-	-
 census	dsig-whir	lib	-	merkle:: round0:: stack:: sumcheck::	light	-	-
 census	dsig-slab	lib	-	zk::direct::tests::both_binary_images_are_required_before_publishing	light	-	--exact
+census	dsig-slab	lib	row-lab	zk::tests::row_lab_pins_quarter_and_separates_the_first_challenge zk::tests::two_witnesses_one_whole_row_lab_proof_view zk::tests::two_keccak_witnesses_one_whole_row_lab_proof_view	light	-	--exact
