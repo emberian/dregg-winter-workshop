@@ -310,11 +310,11 @@ fn prove_flow_admit(bytes: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(feature = "spends")]
 fn prove_flow_self_settle(bytes: &[u8]) -> Result<Vec<u8>, String> {
     use flow_keeper::{FlowClear, KeeperFillCap};
-    use flow_settle::{SelfTerms, prove_self_settle};
-    use flow_settle::check_self_settle;
+    use flow_settle::SelfTerms;
     let mut r = wire::WireReader::new(bytes).map_err(|e| e.to_string())?;
     let [prof_idx] = r.arr::<1>().map_err(|e| e.to_string())?;
-    let profile = *shielded_note::PROFILES.get(prof_idx as usize).ok_or("Unknown proof profile.")?;
+    let on_l1 = prof_idx & 0x80 != 0;
+    let profile = *shielded_note::PROFILES.get((prof_idx & 0x7f) as usize).ok_or("Unknown proof profile.")?;
     let seed = zeroize::Zeroizing::new(r.arr::<32>().map_err(|e| e.to_string())?);
     if *seed == [0; 32] { return Err("Missing self-settlement randomness.".into()); }
     let scope: Hash = r.arr().map_err(|e| e.to_string())?;
@@ -328,8 +328,8 @@ fn prove_flow_self_settle(bytes: &[u8]) -> Result<Vec<u8>, String> {
 
     let terms = SelfTerms { venue: cap.venue_id, money, goods, clear };
     let binding = shielded_note::flow_self_settle_binding(&scope);
-    let (settled, amounts, proof) = prove_self_settle(&terms, &cap, &binding, profile, *seed)?;
-    check_self_settle(&terms, &settled, &binding, profile, &proof)?;
+    let (settled, amounts, proof) = terms.prove_for(&cap, &binding, profile, *seed, on_l1)?;
+    terms.check_for(&settled, &binding, profile, &proof, on_l1)?;
     Ok(framed(&[
         settled[0].to_vec(),
         settled[1].to_vec(),

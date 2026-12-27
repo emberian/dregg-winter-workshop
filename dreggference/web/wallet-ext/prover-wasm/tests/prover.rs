@@ -234,6 +234,19 @@ fn flow_admit_and_self_settle_jobs_prove_and_verify() {
     assert_eq!(settled, [ct.escrow_note_cm, paid.money.commitment(), paid.goods.commitment()]);
     let self_terms = SelfTerms { venue: cap.venue_id, money, goods, clear };
     check_self_settle(&self_terms, &settled, &flow_self_settle_binding(&j.spending.scope), j.profile, &proof).unwrap();
+
+    // Same order, same two notes and sealed memos, but Solana checks the
+    // proof. An account expecting the original proof must reject this one.
+    let mut leg_job = cap.self_settle_job(0x80, &[0x45; 32], &j.spending.scope, &money, &goods, &clear);
+    let sent = unframe(&prove(&leg_job).unwrap());
+    assert_eq!(sent.len(), 6);
+    assert_eq!(&sent[..5], &self_parts[..5]);
+    let slab = solana2_prover::shielded_spend::Proven::from_bytes(&sent[5]).unwrap();
+    let binding = flow_self_settle_binding(&j.spending.scope);
+    self_terms.check_for(&settled, &binding, j.profile, &slab, true).unwrap();
+    assert!(self_terms.check_for(&settled, &binding, j.profile, &slab, false).is_err());
+    leg_job[8] = 0xff;
+    assert!(prove(&leg_job).is_err());
 }
 
 #[test]
