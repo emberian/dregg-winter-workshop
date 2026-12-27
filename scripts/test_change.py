@@ -587,6 +587,12 @@ class Candidate(unittest.TestCase):
             tree, _ = self.make({config: text})
             self.assertEqual(plan(tree, self.base, {config})[0], [Job('lb', ('sh', '-c', 'lake env true'), 'p')])
 
+    def test_lake_manifest_resolves_its_package_once(self):
+        config, manifest = 'p/lakefile.toml', 'p/lake-manifest.json'
+        tree, _ = self.make({config: 'name="p"', manifest: '{"packages":[]}'})
+        for changed in [{manifest}, {manifest, config}]:
+            self.assertEqual(plan(tree, self.base, changed)[0], [Job('lb', ('sh', '-c', 'lake env true'), 'p')])
+
     def test_paper_metadata_and_measurements(self):
         meta = 'docs/papers/article/hexagon_meta.json'
         data = 'docs/papers/article/benchmarks.tsv'
