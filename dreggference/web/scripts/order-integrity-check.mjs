@@ -67,7 +67,7 @@ try {
     const [batches, advance] = createSignal(1);
     const chain = {
       state: () => ({ of: {}, batches: String(batches()) }), url: () => location.origin, network: () => net, status: () => ({}),
-      runs: () => ({ markets: true }), settles: n => ({ done: n < 5, seconds: 1 }),
+      runs: () => ({ markets: true }), settles: n => ({ done: n < 5, seconds: 1 }), transport: () => undefined,
     };
     const calls = [];
     let reply, ledger;
