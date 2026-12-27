@@ -1101,7 +1101,7 @@ flow-admit	panzk-zkvm	lib	-	solana_squared::flow_admit:: solana_squared::flow_se
 partition-note-trace	panzk-zkvm	lib	-	partition_note_trace_and_recovery	light	-	--nocapture
 partition-command	solana-squared-node	lib	-	ops::partition_escape::tests::	light	-	--nocapture
 frozen-escape	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::a_notes_trace solana_squared::frozen_escape::tests::a_legs_trace solana_squared::frozen_escape::tests::the_vault_that_checks solana_squared::frozen_escape::tests::a_waiting_order_is_read solana_squared::shielded_amm::tests::a_waiting_escrow_is_shown_by_a_path	light	-	--nocapture
-frozen-escape-l1	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::notes_and_cleared_orders_leave_the_frozen_vault	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+frozen-escape-l1	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::notes_and_cleared_orders_leave_the_frozen_vault solana_squared::frozen_escape::tests::partition::partition_holders_leave_once	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 flow-self-settle-node	solana-squared-node	lib	-	book::tests::keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end	light	-	--nocapture
 envelope-fee-node	solana-squared-node	lib	-	book::tests::envelope_fee_is_signed_debited_once_and_required_before_execution	light	-	--nocapture
 flow-reserve-node	solana-squared-node	lib	-	book::tests::a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve	light	-	--nocapture
