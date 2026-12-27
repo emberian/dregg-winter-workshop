@@ -1601,11 +1601,14 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
     assert_eq!(aborted_s["uses"].as_array().unwrap().len(), 1);
     assert_eq!(aborted_s["uses"][0]["nonce"], json!("1022"));
 
-    // Restored wallet with unknown history (`signed: null`) also rotates cleanly to 1024.
+    // Restored wallet with unknown history (`signed: null`) sends ChangeKey alone (`auth: []`) with a drawn choice
+    // so two racing devices without history never sign conflicting orders at `next_first`.
     let restored = make(0, Value::Null, None, false, 1_000_000, 100_000, 80);
-    let restored_s = sign(&restored, &review(&restored)["shown"]).unwrap();
-    assert!(!restored_s["change"].is_null());
-    assert_eq!(Signature::from_bytes(&un(&restored_s["auth"][0])).unwrap().nonce, 1_024);
+    let restored_shown = review(&restored)["shown"].clone();
+    let restored_s1 = ask1("authorize", json!({ "request": restored, "pins": pins(), "shown": restored_shown, "random": hex(&[1; 32]) })).unwrap();
+    let restored_s2 = ask1("authorize", json!({ "request": restored, "pins": pins(), "shown": restored_shown, "random": hex(&[2; 32]) })).unwrap();
+    assert!(!restored_s1["change"].is_null() && restored_s1["auth"].as_array().unwrap().is_empty());
+    assert_ne!(restored_s1["change"]["next"], restored_s2["change"]["next"], "two restored devices draw distinct next keys");
 
     // At 3/4 generation (`CHANGE_FROM = 768`), rotates automatically; at `LAST_KEY = 1023`, refuses.
     let due = make(768, json!(["767"]), None, false, 1_000_000, 100_000, 85);

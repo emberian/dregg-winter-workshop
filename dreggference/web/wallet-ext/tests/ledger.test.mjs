@@ -773,6 +773,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
     const entry = await ledger.trade(withChange ? bookAddr : null, false, 100n, 50n);
     assert.equal(entry.detail, "Filled: 250 units of asset 1.");
     assert.equal(approved.length, 1);
+    assert.equal("choice" in approved[0].update, false, "initial approval leaves choice unset so restored wallets draw randomly");
     assert.equal(approved[0].update.what.order.market, withChange ? bookAddr : clmmAddr);
     assert.equal(approved[0].update.lamports, 0n);
     if (withChange) {
@@ -791,6 +792,39 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
       assert.equal(submitted[0].body.limit, null);
       assert.equal(submitted[0].body.signature_hex, "aa".repeat(16));
     }
+  }
+
+  // Restored wallet sends ChangeKey alone (`auth: []`), then signs the order once the key lands;
+  // an unanswered /market submission surfaces Unconfirmed naming the order's expiry slot.
+  {
+    const net = { batches: 2, state: { slot: "9" } };
+    const { wallet } = played(net);
+    wallet.network = async () => ({ ...network, proved: true, oneTime: true });
+    let calls = 0;
+    wallet.approve = async req => {
+      calls++;
+      if (calls === 1) return { auth: [], change: { account: h(32), next: "bb".repeat(32), auth: "cc".repeat(16) }, until: String(req.update.until) };
+      return { auth: ["dd".repeat(16)], change: null, until: String(req.update.until) };
+    };
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/markets") {
+        const m = baseMarkets({ pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
+        m.clmm.takersOnly = true;
+        return Response.json({ ok: m });
+      }
+      if (p === "/submit") {
+        net.batches++;
+        net.state.slot = String(Number(net.state.slot) + 1);
+        return Response.json({ ok: { seq: net.batches - 1, promised: true } });
+      }
+      if (p === "/market") return new Response("upstream timeout", { status: 504 });
+      return baseFetch(url, init);
+    };
+    const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
+    await assert.rejects(ledger.trade(null, false, 100n, 50n), /Submission unconfirmed\..*up to slot \d+/);
+    assert.equal(calls, 2, "restored wallet rotates key first, then approves order at the new nonce");
   }
 });
 

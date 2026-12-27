@@ -299,20 +299,27 @@ impl Update {
     /// Plan one-time nonces for `step::orders::Order`, which requires `signature.nonce == account.nonce`
     /// and forbids bundling `ChangeKey` with `Market::Order`. If `self.nonce` cannot be used directly,
     /// roll to the next generation (`ChangeKey` at `change`); pre-sign the order at `next_first(nonce)`
-    /// only if no key in that generation has ever been signed locally.
-    fn order_plan(&self, choice: u32, draw: u64) -> Result<(Option<u64>, Option<u64>), String> {
+    /// only when local history is known (`self.signed.is_some()`) and no key in that generation has ever
+    /// been signed locally. A restored wallet without history (`self.signed.is_none()`) sends the key
+    /// change alone (with a drawn `choice` when none is forced) and signs the order once it lands.
+    fn order_plan(&self, choice: u32, draw: u64) -> Result<(Option<u64>, Option<u64>, u32), String> {
         let list = self.signed.is_some().then(|| nonces(&self.signed));
-        let p = plan(self.nonce.0, list.as_deref(), choice, draw)
+        let eff_choice = if self.signed.is_none() && self.choice.is_none() {
+            (draw as u32) % step::CHOICES
+        } else {
+            choice
+        };
+        let p = plan(self.nonce.0, list.as_deref(), eff_choice, draw)
             .ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
         if p.change.is_none() && p.leg == self.nonce.0 {
-            return Ok((None, Some(self.nonce.0)));
+            return Ok((None, Some(self.nonce.0), eff_choice));
         }
         let change = p.change
-            .or_else(|| plan(self.nonce.0, None, choice, draw).and_then(|c| c.change))
+            .or_else(|| plan(self.nonce.0, None, eff_choice, draw).and_then(|c| c.change))
             .ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
         let first = step::next_first(self.nonce.0).ok_or("an account that has counted to its end")?;
-        let used_next_gen = list.as_deref().is_some_and(|s| s.iter().any(|n| *n / GENERATION == first / GENERATION));
-        Ok((Some(change), (!used_next_gen).then_some(first)))
+        let pre_sign = list.as_deref().is_some_and(|s| !s.iter().any(|n| *n / GENERATION == first / GENERATION));
+        Ok((Some(change), pre_sign.then_some(first), eff_choice))
     }
 
     pub fn read(&self, pins: &Pins, me: &Account) -> Result<(&'static str, Vec<Effect>), String> {
@@ -321,7 +328,10 @@ impl Update {
         let at_link = |l: &Link| Ok::<_, String>(account(&solana_key(&step::account_at(&link_keys(&pins.vault.as_ref().ok_or(NO_VAULT)?.0, &l.seed.0).vk())), &me.public_key.0));
         // The number of the wallet's part where the next key begins is drawn when it signs, and is in nothing that is said here.
         let (change_at, leg_at) = match &self.what {
-            What::Order { .. } => self.order_plan(0, 0)?,
+            What::Order { .. } => {
+                let (c, l, _) = self.order_plan(0, 0)?;
+                (c, l)
+            }
             _ => {
                 let next = plan(self.nonce.0, self.signed.is_some().then(|| nonces(&self.signed)).as_deref(), 0, 0)
                     .ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
@@ -427,17 +437,17 @@ impl Update {
         let (mut auth, mut uses, mut change) = (Vec::new(), Vec::new(), None);
         let now = later.as_deref().unwrap_or(&*first);
         let choice = u32::try_from(self.choice.map_or(0, |c| c.0)).map_err(|_| "not a choice")?;
-        let (plan_change, plan_leg) = match &self.what {
+        let (plan_change, plan_leg, change_choice) = match &self.what {
             What::Order { .. } => self.order_plan(choice, draw(0))?,
             _ => {
                 let p = plan(self.nonce.0, self.signed.is_some().then(|| nonces(&self.signed)).as_deref(), choice, draw(0))
                     .ok_or("The account has one one-time key left, which takes its lamports out of a ledger that has ended.")?;
-                (p.change, Some(p.leg))
+                (p.change, Some(p.leg), choice)
             }
         };
         let next = if let Some(n) = plan_change {
             let at = short(&here);
-            let next = now.next(self.nonce.0, choice).ok_or("an account that has counted to its end")?;
+            let next = now.next(self.nonce.0, change_choice).ok_or("an account that has counted to its end")?;
             let digest = change_of(&now.vk(), &at, &next.vk(), n, &inst)[1];
             let s = now.sign_change(n, &digest).ok_or("The account is under another key than the wallet was told.")?;
             if !step::sig_ok(&now.vk(), n, &digest, &s) {

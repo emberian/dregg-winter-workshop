@@ -152,7 +152,7 @@ pub mod step {
     pub use dsig_solana_wire::claim_run::dg as short;
     use dsig_solana_wire::ledger_run::{Crossing, ZERO, chain_from, compress, owed};
     pub use dsig_solana_wire::ledger_run::{Dg as Root, KEY_DEPTH, wide};
-    pub use super::one_time::{Keys, Signature, plan, plan_shared, seed_in, sig_ok};
+    pub use super::one_time::{CHOICES, Keys, Signature, plan, plan_shared, seed_in, sig_ok};
     pub use dsig_solana_wire::ledger_run::{GENERATION, change_of, next_first, place_of};
 
     pub fn chain(l: &[Root]) -> Root {
