@@ -34,8 +34,9 @@ tree extraction (`StraightlineTreeReduction`) directly to the predicates consume
 4. **Checked state replay & L1 runtime → `Book.Honest`.** Uses `Court.same_of_header`,
    `Sound.header_of_root`, and `Court.taken_same` to prove `same_of_root` and `credit_same`:
    when `¬ Broken H Q`, any backend whose `stuck` check opens a `Kept H Q` state under `root` and
-   checks `credit` / `law` directly (or L1's runtime `l1Backend` when `N.stuck` witnesses such a
-   refusal) satisfies `Book.Honest`, discharging `MempoolBook.entries_alone` and `solana_settles`.
+   checks `Stuck` directly satisfies `Book.Honest`. On L1 the instance can also rule out
+   every account without a state witness. `Honest.for_entries` recovers strict replay
+   for queues whose doors exclude whole accounts.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.RecursionExtraction
@@ -767,85 +768,90 @@ theorem credit_same {s t : L2State} (h : Same s t) (d : Deposit) :
     exact ⟨h.accounts.put d.to v, h.registry, h.done, by rw [h.vault], h.fees,
       by rw [h.inbox], h.bond, h.slot⟩
 
+/-- Whether an owner can run depends only on the instance and account digest.
+The remaining two reasons for refusal agree on states that differ only in list order. -/
+theorem stuck_same {runsOwner : Digest → Bool} {s t : L2State} {d : Deposit}
+    (lawSame : ∀ u v m, Same u v → law u m = law v m)
+    (h : Same s t) (why : Book.Stuck cfg law runsOwner t d) : Book.Stuck cfg law runsOwner s d := by
+  have cs := credit_same (cfg := cfg) h d
+  cases c : credit cfg s d with
+  | none => exact .inl c
+  | some v =>
+    rw [c] at cs
+    rcases why with no | ⟨u, m, paid, call, failed⟩ | off
+    · rw [no] at cs
+      exact False.elim cs
+    · rw [paid] at cs
+      exact .inr (.inl ⟨v, m, c, call, (lawSame v u m cs).trans failed⟩)
+    · exact .inr (.inr off)
+
 open Classical in
-/-- Restrict a backend's `stuck` check so it accepts `(r, d, p)` only when `openSt r d p` supplies
-a `Kept H Q` state `s₀` committing to `r` on which `d` genuinely cannot settle (either `credit`
-refuses or `d.call = some m` with `law v₀ m = none`). -/
+/-- Check a refusal against a state opened under the claimed root. -/
 noncomputable def stuckReplayBackend (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P)
-    (law : Law) (openSt : Digest → Deposit → P → Option L2State) : Backend P :=
+    (law : Law) (openSt : Digest → Deposit → P → Option L2State)
+    (runsOwner : Digest → Bool := fun _ => true) : Backend P :=
   { be with
     stuck := fun r d p =>
       be.stuck r d p &&
         decide (∃ s₀ : L2State, openSt r d p = some s₀ ∧ Kept H Q s₀ ∧ wide (rootOf H s₀) = r ∧
-          (credit cfg s₀ d = none ∨ ∃ v₀ m, credit cfg s₀ d = some v₀ ∧ d.call = some m ∧ law v₀ m = none)) }
+          Book.Stuck cfg law runsOwner s₀ d) }
 
-/-- **Producer for `Book.Honest` from checked state replay.**
-When `¬ Broken H Q` and `law` respects state equality up to list order (`Same`), any stuck claim
-accepted by `stuckReplayBackend` holds of every `Kept` state with that root. -/
+/-- A refusal checked by replay holds at every kept state with the claimed root. -/
 theorem honest_of_checked_replay (nb : ¬ Book.Broken H Q)
     (lawSame : ∀ u v m, Same u v → law u m = law v m)
-    (openSt : Digest → Deposit → P → Option L2State) :
-    Book.Honest H Q cfg (stuckReplayBackend H Q cfg be law openSt) law := by
+    (openSt : Digest → Deposit → P → Option L2State) (runsOwner : Digest → Bool := fun _ => true) :
+    Book.Honest H Q cfg (stuckReplayBackend H Q cfg be law openSt runsOwner) law runsOwner := by
   classical
-  intro s v d p gs ws rs hst hcr
+  intro s d p gs ws rs _ hst
   simp only [stuckReplayBackend, Bool.and_eq_true, decide_eq_true_eq] at hst
   obtain ⟨_, s₀, _, hkept₀, hroot₀, hwhy⟩ := hst
-  have hsame : Same s s₀ :=
-    same_of_root nb ⟨gs, ws, rs⟩ hkept₀ (wide_inj hroot₀.symm)
-  have hcs := credit_same (cfg := cfg) hsame d
-  rw [hcr] at hcs
-  rcases hwhy with hnone | ⟨v₀, m, hcr₀, hcall, hlaw⟩
-  · rw [hnone] at hcs
-    exact False.elim hcs
-  · rw [hcr₀] at hcs
-    exact ⟨m, hcall, (lawSame v v₀ m hcs).trans hlaw⟩
+  exact stuck_same lawSame (same_of_root nb ⟨gs, ws, rs⟩ hkept₀ (wide_inj hroot₀.symm)) hwhy
 
-/-- **Producer for `Book.Honest` for L1's native backend (`l1Backend`).**
-When `N.stuck m root k s n kind = true` only when the L1 runtime witnesses a `Kept` state under
-`root` where `entryOf k s n kind` cannot credit or its ordered message fails under `law`,
-`l1Backend H Q N inst` satisfies `Book.Honest` whenever `¬ Broken H Q`. -/
-theorem honest_of_l1_runtime {M : Type} (N : Native M) (inst : Dg)
+/-- The witness-free reason 7 applies to every account of a ledger without
+Solana execution. It needs neither a path nor an opening of the owner. -/
+theorem no_accounts_stuck {solana remaining : UInt64} {s : L2State} {k what : Dg} {n : Word}
+    (ok : ClaimRun.noAccounts solana remaining = true) :
+    Book.Stuck cfg law (fun _ => solana == 1) s (entryOf k what n kAccount) := by
+  apply account_stuck_iff.mpr
+  exact .inr (by simp [(ClaimRun.noAccounts_iff.mp ok).2])
+
+/-- L1 either proves an ordinary refusal under the named root or checks
+`NO_ACCOUNTS` for kind ACCOUNT against the same instance's Solana flag.
+The latter is independent of the contents of the account tree. -/
+theorem honest_of_l1_runtime {M : Type} (N : Native M) (inst : Dg) (solana : UInt64)
     (nb : ¬ Book.Broken H Q) (lawSame : ∀ u v m, Same u v → law u m = law v m)
-    (hRuntime : ∀ m root k s₀ n kind, N.stuck m root k s₀ n kind = true →
-      ∃ st : L2State, Kept H Q st ∧ rootOf H st = root ∧
-        (credit cfg st (entryOf k s₀ n kind) = none ∨
-          ∃ v₀ msg, credit cfg st (entryOf k s₀ n kind) = some v₀ ∧
-            (entryOf k s₀ n kind).call = some msg ∧ law v₀ msg = none)) :
-    Book.Honest H Q cfg (l1Backend H Q N inst) law := by
+    (hRuntime : ∀ m root k x n kind, N.stuck m root k x n kind = true →
+      (∃ st : L2State, Kept H Q st ∧ rootOf H st = root ∧
+        Book.Stuck cfg law (fun _ => true) st (entryOf k x n kind)) ∨
+      (kind = kAccount ∧ ClaimRun.noAccounts solana 0 = true)) :
+    Book.Honest H Q cfg (l1Backend H Q N inst) law (fun _ => solana == 1) := by
   classical
-  intro s v d p gs ws rs hst hcr
+  intro s d p gs ws rs _ hst
   cases p with
   | tx m =>
     simp only [l1Backend, decide_eq_true_eq] at hst
-    obtain ⟨root, k, s₀, n, kind, hr, rfl, hns⟩ := hst
-    obtain ⟨st, hkept, hroot, hwhy⟩ := hRuntime m root k s₀ n kind hns
-    have hsame : Same s st :=
-      same_of_root nb ⟨gs, ws, rs⟩ hkept ((wide_inj hr).trans hroot.symm)
-    have hcs := credit_same (cfg := cfg) hsame (entryOf k s₀ n kind)
-    rw [hcr] at hcs
-    rcases hwhy with hnone | ⟨v₀, msg, hcr₀, hcall, hlaw⟩
-    · rw [hnone] at hcs; exact False.elim hcs
-    · rw [hcr₀] at hcs; exact ⟨msg, hcall, (lawSame v v₀ msg hcs).trans hlaw⟩
+    obtain ⟨root, k, x, n, kind, hr, rfl, hns⟩ := hst
+    rcases hRuntime m root k x n kind hns with ⟨st, hkept, hroot, hwhy⟩ | ⟨rfl, ok⟩
+    · have same : Same s st :=
+        same_of_root nb ⟨gs, ws, rs⟩ hkept ((wide_inj hr).trans hroot.symm)
+      rcases stuck_same lawSame same hwhy with no | call | ⟨_, _, _, off⟩
+      · exact .inl no
+      · exact .inr (.inl call)
+      · cases off
+    · exact no_accounts_stuck ok
   | _ => simp [l1Backend] at hst
 
-/-- **Producer for `Book.Honest` on a run's shown questions `be.only C`** when every shown stuck
-claim in `C` is backed by a verified refusal against a `Kept` state under its root. -/
-theorem honest_of_only_shown (nb : ¬ Book.Broken H Q)
+/-- Refusals for the questions shown are enough for the restricted backend. -/
+theorem honest_of_only_shown {runsOwner : Digest → Bool} (nb : ¬ Book.Broken H Q)
     (lawSame : ∀ u v m, Same u v → law u m = law v m)
     (C : List (Question P))
     (hShown : ∀ r d p, Question.stuck r d p ∈ C → be.stuck r d p = true →
-      ∃ st : L2State, Kept H Q st ∧ wide (rootOf H st) = r ∧
-        (credit cfg st d = none ∨ ∃ v₀ m, credit cfg st d = some v₀ ∧ d.call = some m ∧ law v₀ m = none)) :
-    Book.Honest H Q cfg (be.only C) law := by
+      ∃ st : L2State, Kept H Q st ∧ wide (rootOf H st) = r ∧ Book.Stuck cfg law runsOwner st d) :
+    Book.Honest H Q cfg (be.only C) law runsOwner := by
   rw [honest_only]
-  intro s v d p gs ws rs hmem hok hcr
+  intro s d p gs ws rs _ hmem hok
   obtain ⟨st, hkept, hroot, hwhy⟩ := hShown _ d p hmem hok
-  have hsame : Same s st := same_of_root nb ⟨gs, ws, rs⟩ hkept (wide_inj hroot.symm)
-  have hcs := credit_same (cfg := cfg) hsame d
-  rw [hcr] at hcs
-  rcases hwhy with hnone | ⟨v₀, m, hcr₀, hcall, hlaw⟩
-  · rw [hnone] at hcs; exact False.elim hcs
-  · rw [hcr₀] at hcs; exact ⟨m, hcall, (lawSame v v₀ m hcs).trans hlaw⟩
+  exact stuck_same lawSame (same_of_root nb ⟨gs, ws, rs⟩ hkept (wide_inj hroot.symm)) hwhy
 
 /-- Discharges `MempoolBook.entries_alone` directly using `honest_of_checked_replay`. -/
 theorem entries_alone_of_checked_replay [Nonempty P] (nb : ¬ Book.Broken H Q)
@@ -903,7 +909,7 @@ end MempoolHonest
   spongeFn_and_isComp_of_real
   same_of_root
   credit_same
-  honest_of_checked_replay
+  stuck_same no_accounts_stuck honest_of_checked_replay
   honest_of_l1_runtime
   honest_of_only_shown
   entries_alone_of_checked_replay

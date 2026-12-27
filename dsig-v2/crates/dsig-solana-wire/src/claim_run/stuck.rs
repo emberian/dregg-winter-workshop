@@ -32,6 +32,8 @@ pub const DONE: u8 = 4;
 pub const STOPS: u8 = 5;
 /// It is an account, and at its place is something else than lamports at its address.
 pub const TAKEN: u8 = 6;
+/// It is an account, and the ledger runs no Solana programs: no message there uses it or sends it home.
+pub const NO_ACCOUNTS: u8 = 7;
 
 /// The call in question, while its message is carried out.
 #[derive(Clone, Copy, Default)]
@@ -75,7 +77,8 @@ fn record_of(r: &mut Reader<'_>) -> Res<[Dg; 6]> {
 }
 
 /// Say that a call does not run, or begin to show it. Data: the state's roots of accounts, of done transactions and of the registry; its vault, fees, inbox, slot
-/// and bond pool; whom the call is for, its lamports, its message's salt; why ([`NO_MESSAGE`] and on), and by that:
+/// and bond pool; whom the call is for, its lamports, its message's salt; why ([`NO_MESSAGE`] and on), and by that, with nothing more for
+/// [`NO_MESSAGE`], [`NO_PROGRAMS`] and [`NO_ACCOUNTS`]:
 /// * [`NOT_OURS`]: the message's bytes (`u16`), which are written at the front of the memory, as for all below;
 /// * [`BLOCKED`]: the same, the account's place in the message (one byte), its record, a key's, and what shows it;
 /// * [`DONE`]: the same, what shows its transaction among the done ones;
@@ -89,7 +92,7 @@ pub fn stuck(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
     let root = chain(&[chain(&[acc, done, [fees, inbox, 0, 0]]), reg, [vault, slot, bond, 0]]);
     let (to, lamports, what) = (r.dg()?, r.u64()?, r.dg()?);
     let why = r.u8()?;
-    let kind = if why == TAKEN { ACCOUNT } else { CALL };
+    let kind = if matches!(why, TAKEN | NO_ACCOUNTS) { ACCOUNT } else { CALL };
     let call = Stuck { on: 0, root, acc, to, what, lamports, kind };
     if why == TAKEN {
         let rec = record_of(&mut r)?;
@@ -100,7 +103,7 @@ pub fn stuck(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
         h.holds(&call.blocks());
         return Ok(());
     }
-    if matches!(why, NO_MESSAGE | NO_PROGRAMS) {
+    if matches!(why, NO_MESSAGE | NO_PROGRAMS | NO_ACCOUNTS) {
         if !r.0.is_empty() {
             return Err(Refused::Shape);
         }

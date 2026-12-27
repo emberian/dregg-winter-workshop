@@ -62,10 +62,21 @@ structure Native (M : Type) where
   opened, or of none. -/
   ordered : M → Option (Dg × Word × List EvItem)
   /-- L1 carried the message with this salt out, on the accounts that paths open under a root, with these lamports for the account that pays for it, and
-  came to an instruction that it does not carry out; or for an account, a path shows what is in its place. -/
+  came to an instruction that it does not carry out. For an account, a path shows its place is taken or
+  the instance has no Solana runtime (`ClaimRun.noAccounts`). -/
   stuck : M → Dg → Dg → Dg → Word → Word → Bool
   /-- There is a finished check, for accounts under the key with this digest, of a proof of the statement with this digest. -/
   proves : Dg → Dg → Bool
+
+/-- `claim_run::stuck` after reading reason 7 (`NO_ACCOUNTS`). The Solana flag
+comes from opening the claims account for the instance. No payload follows the
+reason byte and the four claim blocks still carry `kAccount`. -/
+def ClaimRun.noAccounts (solana remaining : UInt64) : Bool :=
+  remaining == 0 && solana != 1
+
+theorem ClaimRun.noAccounts_iff {solana remaining : UInt64} :
+    noAccounts solana remaining = true ↔ remaining = 0 ∧ solana ≠ 1 := by
+  simp [noAccounts]
 
 /-- What L1 saw. -/
 inductive Seen (M : Type) where
@@ -271,6 +282,29 @@ theorem Call.finds_ok {N : Native M} {inst : Dg} {c : Call M} {d : Discharge (Se
       exact decide_eq_true ⟨root, k, s, n, kind, rfl, rfl, g⟩
     · cases h
 
+/-- With reason 7 as the decoded native evidence, the live book can consume the
+account and issue its indexed BACK in one action. Only the inbox advances.
+The proof needs no fact about the prior contents of the account's place. -/
+theorem ClaimRun.no_accounts_step {N : Native M} {c : Cx} {k back what : Dg} {n : Word}
+    {solana : UInt64} (off : solana ≠ 1) (m : M)
+    (decoded : N.stuck m (chain H (topBlocks H c)) k what n kAccount = noAccounts solana 0)
+    (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim) :
+    let root := chain H (topBlocks H c)
+    let claim := chain H (stuckOf root k what n kAccount)
+    Step H All 17 c
+      { claims := [claim], deposits := [⟨k, n, kAccount, carried H back what⟩],
+        exits := [givenBack back n c.inbox], acts := 1 }
+      { c with inbox := c.inbox + 1#64 } ∧
+      Held H All (l1Backend H All N c.inst) c.inst claim := by
+  intro root claim
+  have found : (Call.stuck m root k what n kAccount).finds H N c.inst =
+      some (.stuck root k what n kAccount (.tx m)) := by
+    have ok : N.stuck m root k what n kAccount = true := decoded.trans (noAccounts_iff.mpr ⟨rfl, off⟩)
+    exact if_pos ok
+  exact ⟨.bounce c k back what n kAccount (.inr rfl) idle room amount trivial
+      (chainIn_all _ _) (chainIn_all _ _) (chainIn_all _ _),
+    _, .stuck root k what n kAccount (.tx m) (Call.finds_ok (Q := All) found), chainIn_all _ _, rfl⟩
+
 /-- The statements the calls show, in order; `none` when one is refused. -/
 def found (H : Comp) (N : Native M) (inst : Dg) : List (Call M) → Option (List (Discharge (Seen M)))
   | [] => some []
@@ -374,7 +408,7 @@ refuses the batch. -/
 /-- And a batch with no claims asks for no account. -/
 theorem a_quorum_and_no_claims (n : Nat) : settlesOnL1 n (List.range n) Dg.zero none := ⟨by simp, .inl rfl⟩
 
-#assert_std_axioms l1Backend_sigs Call.finds_ok established_eq found_ok l1_claims_chain_settles corrupt_committee_cannot_settle_unverified_claim
+#assert_std_axioms ClaimRun.noAccounts_iff ClaimRun.no_accounts_step l1Backend_sigs Call.finds_ok established_eq found_ok l1_claims_chain_settles corrupt_committee_cannot_settle_unverified_claim
   tooth_committee_signs_a_false_write tooth_a_quorum_is_no_evidence a_quorum_and_no_claims
 
 end PanZk.Zkvm.SolanaSquared.Book

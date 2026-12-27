@@ -571,6 +571,28 @@ mod tests {
         }
     }
 
+    /// L1 takes a batch's word that an account does not stay only of a ledger without programs, and not for a call.
+    #[test]
+    fn an_account_goes_back_only_from_a_ledger_without_programs() {
+        use dsig_solana_wire::ledger_run::{ACCOUNT, CALL};
+        let mut world = World::default();
+        let id = solana_key(&[9; 32]);
+        let programs = Programs { deployed: vec![], token: l1::TOKEN, reserved: Reserved::runtime(), rent: l1::RENT };
+        let chain = Chain { id, assets: Default::default(), bridged: Default::default(), programs, profile: BinZkProfile::Everyday80 };
+        let without = StepChain { id, profile: BinZkProfile::Everyday80, solana: None, floors: None };
+        let with = StepChain { solana: Some(world.add(chain)), ..without };
+        let ledger = Ledger::genesis(Vec::new(), &[]).unwrap();
+        let (to, what) = ([7; 4], [8; 4]);
+        let p = super::super::stuck::no_accounts(&ledger, &to, 1, &what);
+        let claim = |kind| Claim::Stuck { root: ledger.root(), to, what, lamports: 1, kind };
+        stuck_holds(&world, &without, &claim(ACCOUNT), &p).unwrap();
+        stuck_holds(&world, &without, &claim(CALL), &p).unwrap_err();
+        let runs = stuck_holds(&world, &with, &claim(ACCOUNT), &p).unwrap_err();
+        assert!(runs.contains(&format!("{:?}", l1::Refused::Runs)), "{runs}");
+        let long = StuckProof { data: [&p.data[..], &[0]].concat(), ..p };
+        stuck_holds(&world, &without, &claim(ACCOUNT), &long).unwrap_err();
+    }
+
     const RUNNER: Address = [0x51; 32];
     const CELL: Address = [0xD5; 32];
     /// Where the account's data is in the input: after the count, and the account's 88 bytes.

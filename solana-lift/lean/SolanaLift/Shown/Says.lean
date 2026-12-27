@@ -24,6 +24,47 @@ set_option autoImplicit false
 section
 variable {S : Runtime} {g g' m : GuestMem} {n d : Nat}
 
+/-- The two checks executed by reason 7 agree with the native claim rule.
+Their inputs are the bytes left after the reason and the instance's Solana flag. -/
+theorem noAccountsCheck_iff {fs : List Stm} {solana remaining : UInt64}
+    (bytes : left_.val g = some remaining) (flag : (hd hSolana).val g = some solana) :
+    noAccountsCheck.eval S fs (n + 1) d g = .ok g' ↔ ClaimRun.noAccounts solana remaining = true ∧ g = g' := by
+  have len : (Kit.eq left_ 0).val g = some (remaining == 0) := by
+    change (left_.val g).bind (fun a => (some (0 : UInt64)).map (evalJcc64 .eq a)) = _
+    rw [bytes]
+    rfl
+  have mode : (Kit.ne (hd hSolana) 1).val g = some (solana != 1) := by
+    change ((hd hSolana).val g).bind (fun a => (some (1 : UInt64)).map (evalJcc64 .ne a)) = _
+    rw [flag]
+    rfl
+  change (Stm.seq (must 877 (Kit.eq left_ 0)) (must 879 (Kit.ne (hd hSolana) 1))).eval S fs (n + 1) d g = .ok g' ↔ _
+  cases lo : (remaining == 0) <;> cases off : (solana != 1) <;>
+    simp only [Stm.eval, Stm.evalWith, must, len, mode, lo, off, Res.bind, ClaimRun.noAccounts] <;> simp
+
+/-- Read the guard directly at the handler's cursor and claims account.
+A successful check consumes no evidence beyond the reason byte and writes nothing. -/
+theorem noAccountsCheck_at {fs : List Stm} {C : Nat} {solana first last : UInt64}
+    (where_ : wd g gClaims = some (.ofNat C)) (flag : wd g (C + hw hSolana) = some solana)
+    (start : wd g gFrom = some first) (stop : wd g gEnd = some last) :
+    noAccountsCheck.eval S fs (n + 1) d g = .ok g' ↔ (last - first = 0 ∧ solana ≠ 1) ∧ g = g' := by
+  have bytes : left_.val g = some (last - first) := by
+    change (E.bin .sub (at_ gEnd) (at_ gFrom)).val g = _
+    simp only [E.val_bin, at_val, start, stop, Option.bind_some]
+    rfl
+  have mode : (hd hSolana).val g = some solana := by
+    change (E.ld .b8 (at_ gClaims) (hw hSolana)).val g = _
+    rw [ld_at where_, ofNat_off _ (by decide)]
+    exact flag
+  rw [noAccountsCheck_iff bytes mode, ClaimRun.noAccounts_iff]
+
+/-- A running instance cannot use the witness-free account branch, even with
+an empty payload. -/
+#tooth tooth_no_accounts_on_active_instance : ∀ {fs : List Stm} {g g' : GuestMem} {remaining : UInt64},
+    left_.val g = some remaining → (hd hSolana).val g = some 1 →
+    noAccountsCheck.eval S fs (n + 1) d g ≠ .ok g' := by
+  intro fs g g' remaining bytes flag h
+  exact (ClaimRun.noAccounts_iff.mp ((noAccountsCheck_iff bytes flag).mp h).1).2 rfl
+
 /-- The digest at an address. -/
 abbrev at4 (g : GuestMem) (p : Nat) : Dg := dgAt4 g (.ofNat p)
 
@@ -562,5 +603,5 @@ theorem proved_finds (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
 end
 
 end
-#assert_std_axioms leg_blocks named_one held_ok proved_says proved_finds tooth_proven_leg_nonce
+#assert_std_axioms noAccountsCheck_iff noAccountsCheck_at tooth_no_accounts_on_active_instance leg_blocks named_one held_ok proved_says proved_finds tooth_proven_leg_nonce
 end SolanaLift.Shown

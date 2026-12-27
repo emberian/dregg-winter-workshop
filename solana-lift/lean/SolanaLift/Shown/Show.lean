@@ -7,7 +7,8 @@ import SolanaLift.Vault.Escape
 
 `CLAIMS_PROGRAM` hashes a sealed program, `CLAIMS_GO` carries a message on, and `CLAIMS_STUCK` and `CLAIMS_OPENED` show that an entry of the queue does not stay in the ledger
 (`dsig_solana_wire::claim_run::stuck`, Lean `stuckOf`): its message is none for this ledger, or an account that it writes belongs to a verifier key, or it ran before, or it is carried out on the accounts that paths open
-under the state's root and stops.
+under the state's root and stops. A whole account goes back if its place is taken
+or this instance has no Solana runtime.
 -/
 
 namespace SolanaLift.Shown
@@ -135,6 +136,9 @@ def openLeaf (key : E) (done : Bool := false) : Stm := .all [
 def record : Stm := .all [
   has 871 192, put kRec (at_ gFrom), pass 192, chain0, link_ (at_ kRec) 0, link_ (at_ kRec) 32, link_ (at_ kRec) 64, link_ (at_ kRec) 96, link_ (at_ kRec) 128, link_ (at_ kRec) 160, copy 32 (lit kLeaf) (lit gChain)]
 
+/-- `NO_ACCOUNTS` has no payload. Its authority is the instance flag in the head. -/
+def noAccountsCheck : Stm := .all [must 877 (eq left_ 0), must 879 (ne (hd hSolana) 1)]
+
 /-- Say that a call does not run, or begin to show it (`claim_run::stuck::stuck`). Data: the state's roots of accounts, of done transactions and of the registry; its vault, fees, inbox, slot and bond pool;
 whom the call is for, its lamports, its message's salt; why; and what that asks for. Accounts: payer (signer), claims. -/
 def stuck : Stm :=
@@ -145,9 +149,10 @@ def stuck : Stm :=
   .all [
     opened, must 872 (eq (at_ countAt) 2), must 873 (le 210 ixl), idle,
     chain0, link_ (dat 1), link_ (dat 33), linkW (d 1) (d 2) 0 0, copy 32 (lit kLeaf) (lit gChain), chain0, link_ (lit kLeaf), link_ (dat 65), linkW (d 0) (d 3) (d 4) 0,
-    put kWhy (w1 ixd 209), put kKind 1, is 6 (put kKind 2),
+    put kWhy (w1 ixd 209), put kKind 1, is 6 (put kKind 2), is 7 (put kKind 2),
     put (n 0) 0, copy 32 (lit (n 1)) (lit gChain), copy 32 (lit (n 5)) (dat 1), copy 32 (lit (n 9)) (dat 137), copy 32 (lit (n 13)) (dat 177), put (n 17) (w8 ixd 169), put (n 18) (at_ kKind),
-    copy (8 * 19) claims (lit (n 0)) (hw hStuck), from_ 210, must 874 (le (at_ kWhy) 6),
+    copy (8 * 19) claims (lit (n 0)) (hw hStuck), from_ 210, must 874 (le (at_ kWhy) 7),
+    is 7 <| .all [noAccountsCheck, stops],
     is 6 <| .all [
       record,
       -- Lamports at its own address have room for more.
@@ -156,7 +161,7 @@ def stuck : Stm :=
       must 875 (eq (at_ kGood) 0), openLeaf (dat 137), same 876 32 (lit kLeaf) (dat 1), must 877 (eq left_ 0), stops],
     is 0 <| .all [must 877 (eq left_ 0), allZero 878 32 (dat 177), stops],
     is 1 <| .all [must 877 (eq left_ 0), must 879 (ne (hd hSolana) 1), stops],
-    .unless (lt (at_ kWhy) 2) <| .unless (eq (at_ kWhy) 6) <| .all [
+    .unless (lt (at_ kWhy) 2) <| when (lt (at_ kWhy) 6) <| .all [
       must 880 (eq (hd hSolana) 1), has 881 2, put mAt mem, put mLen (w2 (at_ gFrom)), must 882 (le (at_ mLen) (lit messageLen)),
       framed "solana-squared.tx/v1" [(at_ mAt, at_ mLen)], same 883 32 (lit lanes) (dat 177),
       is 5 <| .all [

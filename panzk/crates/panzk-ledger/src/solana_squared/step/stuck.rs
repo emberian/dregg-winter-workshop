@@ -65,6 +65,11 @@ pub fn no_programs(ledger: &Ledger, to: &Root, lamports: u64, what: &Root) -> St
     StuckProof { data: front(ledger, to, lamports, what, why), ..Default::default() }
 }
 
+/// For an account that comes down to a ledger that runs no Solana programs, whatever is at `to`: nothing there could use it or send it home.
+pub fn no_accounts(ledger: &Ledger, to: &Root, lamports: u64, what: &Root) -> StuckProof {
+    StuckProof { data: front(ledger, to, lamports, what, stuck::NO_ACCOUNTS), ..Default::default() }
+}
+
 /// For an account that comes down to `to`, where something is already; `None` where nothing is.
 pub fn taken(ledger: &Ledger, to: &Root, lamports: u64, what: &Root) -> Option<StuckProof> {
     let a = ledger.get(to)?;

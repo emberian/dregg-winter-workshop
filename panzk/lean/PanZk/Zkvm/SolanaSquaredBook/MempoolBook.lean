@@ -170,23 +170,72 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
 theorem run_deposits_fit {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) :
     Fits c.inbox x.deposits := (acts_at_least run).fits
 
-/-- What L1 or a member sees as an entry that does not stay is one: in the state with that root no account can take it, or it is a call that `law` has nothing for.
+/-- The account digest binds its owner and data. `runsOwner` is fixed by the ledger and
+the authenticated openings of these digests. A ledger without Solana execution can
+answer false for every digest without opening any of them. -/
+def Stuck (cfg : Config) (law : Law) (runsOwner : Digest → Bool) (s : L2State) (d : Deposit) : Prop :=
+  credit cfg s d = none ∨
+  (∃ v m, credit cfg s d = some v ∧ d.call = some m ∧ law v m = none) ∨
+  (d.call = none ∧ ∃ x, d.account = some x ∧ runsOwner x = false)
 
-Of a backend whose `stuck` checks a succinct proof it is false as written, over every proof: accepted proofs of false statements exist. It is
-taken of the verifiers a run shows, `be.only C`, where it is said of the stuck claims shown and accepted (`honest_only`); with L1's
-backend `stuck` is what the runtime reports of a transaction. -/
-def Honest (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (law : Law) : Prop :=
-  ∀ (s v : L2State) (d : Deposit) (p : P), Good s → StateIn H Q s → RootIn H Q s → be.stuck (wide (rootOf H s)) d p = true →
-    credit cfg s d = some v → ∃ m, d.call = some m ∧ law v m = none
+variable {runsOwner : Digest → Bool}
 
-/-- **What `Honest` asks of a run**: of the verifiers asked nothing but `C`, it is said of the stuck claims that were shown and
-accepted. -/
+/-- An account can go back if its place is taken or its owner cannot run. -/
+theorem account_stuck_iff {s : L2State} {k x : Dg} {n : Word} :
+    Stuck cfg law runsOwner s (entryOf k x n kAccount) ↔
+      credit cfg s (entryOf k x n kAccount) = none ∨ runsOwner (wide x) = false := by
+  simp [Stuck, entryOf, show kAccount ≠ kCall by decide]
+
+/-- Even if a different owner is missing, a registered owner keeps its free place. -/
+#tooth tooth_active_owner_cannot_be_sent_back :
+    ∀ (ownerOf : Digest → Key) (programs : List Key) (s v : L2State) (k x : Dg) (n : Word),
+    ownerOf (wide x) ∈ programs → credit cfg s (entryOf k x n kAccount) = some v →
+    ¬ Stuck cfg law (fun a => programs.contains (ownerOf a)) s (entryOf k x n kAccount) := by
+  intro ownerOf programs s v k x n active room
+  rw [account_stuck_iff, room]
+  simp [active]
+
+/-- An accepted refusal of the next entry must hold in the state named by its root.
+For succinct proofs use the questions shown in the run (`honest_only`). For native
+claims the runtime checks the reason. The default is the strict rule used by
+entries-only replay, where a creditable account cannot be sent back. -/
+def Honest (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (law : Law)
+    (runsOwner : Digest → Bool := fun _ => true) : Prop :=
+  ∀ (s : L2State) (d : Deposit) (p : P), Good s → StateIn H Q s → RootIn H Q s →
+    cfg.deposits[s.inbox]? = some d → be.stuck (wide (rootOf H s)) d p = true → Stuck cfg law runsOwner s d
+
+/-- Restrict the verifier to the questions actually asked. -/
 theorem honest_only {C : List (Question P)} :
-    Honest H Q cfg (be.only C) law ↔ ∀ (s v : L2State) (d : Deposit) (p : P), Good s → StateIn H Q s → RootIn H Q s →
-      Question.stuck (wide (rootOf H s)) d p ∈ C → be.stuck (wide (rootOf H s)) d p = true →
-      credit cfg s d = some v → ∃ m, d.call = some m ∧ law v m = none :=
-  ⟨fun h s v d p g w r m ok c => h s v d p g w r (only_stuck.2 ⟨m, ok⟩) c,
-   fun h s v d p g w r ok c => h s v d p g w r (only_stuck.1 ok).1 (only_stuck.1 ok).2 c⟩
+    Honest H Q cfg (be.only C) law runsOwner ↔ ∀ (s : L2State) (d : Deposit) (p : P),
+      Good s → StateIn H Q s → RootIn H Q s → cfg.deposits[s.inbox]? = some d →
+      Question.stuck (wide (rootOf H s)) d p ∈ C → be.stuck (wide (rootOf H s)) d p = true → Stuck cfg law runsOwner s d :=
+  ⟨fun h s d p g w r next m ok => h s d p g w r next (only_stuck.2 ⟨m, ok⟩),
+   fun h s d p g w r next ok => h s d p g w r next (only_stuck.1 ok).1 (only_stuck.1 ok).2⟩
+
+/-- The step book also permits `arrive` wherever there is room. Deterministic replay
+therefore needs the strict rule. Both account doors refuse crossings in entries-only
+mode (`V_ENTRIES`), so the additional reason cannot apply to any of its entries. -/
+theorem Honest.for_entries (h : Honest H Q cfg be law runsOwner)
+    (doors : ∀ d ∈ cfg.deposits, d.account = none) : Honest H Q cfg be law := by
+  intro s d p g w r next ok
+  rcases h s d p g w r next ok with no | call | ⟨_, x, acc, _⟩
+  · exact .inl no
+  · exact .inr (.inl call)
+  · rw [doors d (List.mem_of_getElem? next)] at acc
+    cases acc
+
+/-- In entries-only replay a refused entry that could credit must be a failed call. -/
+theorem Honest.failed_call (h : Honest H Q cfg be law) {s v : L2State} {d : Deposit} {p : P}
+    (g : Good s) (w : StateIn H Q s) (r : RootIn H Q s) (next : cfg.deposits[s.inbox]? = some d)
+    (ok : be.stuck (wide (rootOf H s)) d p = true) (cr : credit cfg s d = some v) :
+    ∃ m, d.call = some m ∧ law v m = none := by
+  rcases h s d p g w r next ok with no | ⟨u, m, paid, call, failed⟩ | ⟨_, _, _, off⟩
+  · rw [cr] at no
+    cases no
+  · rw [cr] at paid
+    cases paid
+    exact ⟨m, call, failed⟩
+  · cases off
 
 /-- The root of a state is hashed when that of its counters is. -/
 theorem Rel.rootIn {c : Cx} {s : L2State} (h : Rel H Q c s) (h₁ : ChainIn H Q Dg.zero (accBlocks c)) (h₂ : ChainIn H Q Dg.zero (topBlocks H c)) :
@@ -325,15 +374,16 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       have e' := owes_rest least _ idle room rfl rfl rfl (.inr (.inl ⟨_, _, rfl⟩)) e
       obtain ⟨p, hp⟩ := stuck_held (held_list nb hs (hx _ (List.mem_singleton.2 rfl)))
       rw [← h.root] at hp
-      have stays := fun v => honest s v _ p h.good h.within (h.rootIn h₁ h₂) hp
       rcases more with rfl | rfl
       · rw [is.call nb hd] at first
         obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr (.inl rfl))
         have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
         have rest_ := go t idle (by simpa using e') h' (by rw [ei]; exact next)
         refine rest_.before ei fun _ _ took => ⟨_, .returned _ _ first rfl (fun v cr => ?_) ap took⟩
-        obtain ⟨m, q, no⟩ := stays v (by simpa only [entryOf, ite_true] using cr)
-        simp only [entryOf, ite_true, Option.some.injEq] at q
+        have ent : entryOf k s₀ n kCall = ⟨native, n.toNat, wide k, some (wide s₀), none, none⟩ := if_pos rfl
+        rw [ent] at hp
+        obtain ⟨m, q, no⟩ := honest.failed_call h.good h.within (h.rootIn h₁ h₂) first hp cr
+        simp only [Option.some.injEq] at q
         rw [q]; exact no
       · rw [is.account nb hd] at first
         obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr (.inr rfl))
@@ -344,8 +394,9 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
         cases cr : credit cfg s ⟨native, n.toNat, wide k, none, some (wide s₀), none⟩ with
         | none => rfl
         | some v =>
-          obtain ⟨m, q, _⟩ := stays v (by rw [ent]; exact cr)
-          rw [ent] at q; cases q
+          rw [ent] at hp
+          obtain ⟨m, q, _⟩ := honest.failed_call h.good h.within (h.rootIn h₁ h₂) first hp cr
+          cases q
     | call _ k x₀ m acc' back s₀ tx pay there n idle room amount kind fresh total held_ old new put hd hs hn he =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun s _ e h nd => ?_, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
@@ -428,6 +479,7 @@ theorem solana_settles [Nonempty P] (bc : BookCfg H Q cfg) (honest : Honest H Q 
   simp only [ite_true] at this
   simp only [Left.add]; omega
 
-#assert_std_axioms acts_at_least owes_rest run_entries entries_alone solana_settles tooth_a_tick_is_counted
+#assert_std_axioms account_stuck_iff tooth_active_owner_cannot_be_sent_back honest_only Honest.for_entries Honest.failed_call
+  acts_at_least owes_rest run_entries entries_alone solana_settles tooth_a_tick_is_counted
 
 end PanZk.Zkvm.SolanaSquared.Book
