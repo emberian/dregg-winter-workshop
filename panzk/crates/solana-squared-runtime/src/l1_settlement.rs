@@ -15,6 +15,7 @@ pub enum SettlementOp {
     Due,
     Certified,
     Next,
+    Ahead,
 }
 
 impl SettlementOp {
@@ -32,6 +33,7 @@ impl SettlementOp {
             Self::Due => "due",
             Self::Certified => "certified",
             Self::Next => "next",
+            Self::Ahead => "ahead",
         }
     }
 }
@@ -142,6 +144,34 @@ pub fn kept<E>(mut ask: impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<b
         if ask(SettlementOp::Next)? { k15(ask) } else { k5(ask) }
     }
     k16(&mut ask)
+}
+
+pub fn prepare<E>(mut ask: impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+    fn k2<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Work)? { Ok(true) } else { Ok(false) }
+    }
+    fn k3<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Make)? { k2(ask) } else { Ok(false) }
+    }
+    fn k4<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Clear)? { k3(ask) } else { Ok(false) }
+    }
+    fn k5<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Fits)? { k2(ask) } else { k4(ask) }
+    }
+    fn k6<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Held)? { k5(ask) } else { k3(ask) }
+    }
+    fn k7<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Due)? { k6(ask) } else { Ok(false) }
+    }
+    fn k8<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Certified)? { k7(ask) } else { Ok(false) }
+    }
+    fn k9<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Ahead)? { k8(ask) } else { Ok(false) }
+    }
+    k9(&mut ask)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -7,6 +7,12 @@ Settling one batch of a SolanaSquared vault on L1, by a payer who may stop anywh
 Clean custody uses the separate `Clean.driver` at the end of this module. Its upload and verifier
 accounts have independent refunds. Direct proof checks use one work account.
 
+A producer with a certified proof can run `prepare` while the preceding settlement travels.
+It leaves a complete check, never tells flows (which would bind the current cursor), and
+never settles. The ordinary `kept` attempt must read the vault and check the certificate and slot
+again. One account here counts the batch proof only. The separate claims and private verifier
+accounts are internal to make/work, and have their own rent.
+
 A payer uses one address per vault for checking proofs. After a restart the
 payer can resume an interrupted check or close a stale account to recover its rent.
 
@@ -29,11 +35,13 @@ namespace Settlement
 open Activity
 
 inductive Op where
+  /-- The vault is still behind this batch, live, in the right epoch and on the observed prefix. -/
+  | ahead
   /-- The batch is the vault's next: its number, its epoch, the state it starts from; and the vault is not frozen. -/
   | next
   /-- A quorum of the vault's committee signed the header. -/
   | certified
-  /-- The key that settles holds the lease, or nobody does. -/
+  /-- The header’s slot has begun. -/
   | due
   /-- There is an account at the payer's address for this vault's work. -/
   | held
@@ -56,6 +64,7 @@ inductive Op where
   deriving DecidableEq, Repr
 
 def Op.name : Op → String
+  | .ahead => "ahead"
   | .next => "next"
   | .certified => "certified"
   | .due => "due"
@@ -77,14 +86,23 @@ def tidied : Process := .step .tidy .done .done
 /-- Leave no account behind. -/
 def dropped (after : Process) : Process := .step .held (.step .clear after .refuse) after
 
+/-- Both attempts read the same durable account and can reuse it. -/
+def resumeWith (finish failed : Process) : Process :=
+  let fresh : Process := .step .make finish failed
+  .step .held (.step .fits finish (.step .clear fresh .refuse)) fresh
+
+/-- Failure leaves any partial work for the ordinary attempt. No rush or flow transaction here. -/
+def prepare : Process :=
+  let resume := resumeWith (.step .work .done .refuse) .refuse
+  .step .ahead (.step .certified (.step .due resume .refuse) .refuse) .refuse
+
 /-- For a vault that settles by work done on L1, and a payer who ends with `after` when the batch is settled. A settlement whose answer was lost looks like a
 refusal of the next one, and so does one by another payer. -/
 def byWork (after : Process) : Process :=
   let passed : Process := .step .ours after (dropped .refuse)
   let seen : Process := .step .work (.step .settle after passed) passed
   let finish : Process := .step .rush (.step .settle after seen) seen
-  let fresh : Process := .step .make finish (dropped .refuse)
-  let resume : Process := .step .held (.step .fits finish (.step .clear fresh .refuse)) fresh
+  let resume := resumeWith finish (dropped .refuse)
   .step .next (.step .certified (.step .due resume (dropped .refuse)) (dropped .refuse)) passed
 
 /-- By a payer who settles this batch and no other. -/
@@ -104,6 +122,7 @@ inductive Slot where
   deriving DecidableEq, Repr
 
 inductive Vault where
+  | behind
   | next
   /-- This batch is the last it settled. -/
   | ours
@@ -133,12 +152,14 @@ def landing (k : Kind) : Slot → List Slot
 /-- What the world may have become since the last operation: by others, who move the vault, and by what is on its way. -/
 def others (k : Kind) (w : World) : List World :=
   (landing k w.slot).flatMap fun s => match w.vault with
+    | .behind => [⟨s, .behind⟩, ⟨s, .next⟩, ⟨s, .ours⟩, ⟨s, .other⟩]
     | .next => [⟨s, .next⟩, ⟨s, .ours⟩, ⟨s, .other⟩]
     | .ours => [⟨s, .ours⟩, ⟨s, .other⟩]
     | .other => [⟨s, .other⟩]
 
 /-- The answers an operation may have in a world, with the world it leaves. -/
 def answers (k : Kind) (w : World) : Op → List (Bool × World)
+  | .ahead => (false, w) :: if w.vault = .behind then [(true, w)] else []
   | .next => (false, w) :: if w.vault = .next then [(true, w)] else []
   | .certified | .due | .tidy => [(true, w), (false, w)]
   | .held => [(w.slot != .empty, w)]
@@ -155,6 +176,7 @@ def answers (k : Kind) (w : World) : Op → List (Bool × World)
 
 /-- What this attempt was told so far. A restart begins with nothing. -/
 structure Told where
+  current : Bool := false
   certified : Bool := false
   due : Bool := false
   /-- The vault settled this batch. -/
@@ -164,6 +186,7 @@ structure Told where
   deriving DecidableEq, Repr
 
 def Told.hear (t : Told) : Op → Bool → Told
+  | .next, true => { t with current := true }
   | .certified, true => { t with certified := true }
   | .due, true => { t with due := true }
   | .settle, true | .ours, true => { t with landed := true }
@@ -198,7 +221,7 @@ def host (k : Kind) (s : State) (op : Op) : Option Bool → State → Prop
 
 /-- When an operation may be sent. This is of the sending: a refused one counts too. -/
 def allowed (k : Kind) (told : Told) (w : World) : Op → Bool
-  | .settle => told.certified && told.due && (w.slot == .part || w.slot == .whole)
+  | .settle => told.current && told.certified && told.due && (w.slot == .part || w.slot == .whole)
   | .make => told.certified && told.due && w.slot == .empty
   | .rush | .work => told.certified && told.due && (w.slot == .part || w.slot == .whole || (k == .kept && w.slot == .stale))
   | .clear => w.slot != .empty
@@ -210,20 +233,22 @@ def ended (k : Kind) (accepted : Bool) (told : Told) (w : World) : Bool :=
     (!accepted || (told.landed && w.vault != .next))
 
 /-- Follow a program through every answer and everything others may do. -/
-def check (k : Kind) (may : Told → World → Op → Bool) : Process → Told → World → Bool
-  | .done, t, w => ended k true t w
-  | .refuse, t, w => ended k false t w
+def checkWith (post : Bool → Told → World → Bool) (k : Kind) (may : Told → World → Op → Bool) : Process → Told → World → Bool
+  | .done, t, w => post true t w
+  | .refuse, t, w => post false t w
   | .step op y n, t, w => (others k w).all fun u => may t u op && (answers k u op).all fun a =>
-      if a.1 then check k may y (t.hear op true) a.2 else check k may n (t.hear op false) a.2
+      if a.1 then checkWith post k may y (t.hear op true) a.2 else checkWith post k may n (t.hear op false) a.2
+
+abbrev check (k : Kind) := checkWith (ended k) k
 
 theorem checked (k : Kind) (w : World) : check k (allowed k) (activity k) {} w = true := by
   rcases w with ⟨s, v⟩
   cases k <;> cases s <;> cases v <;> decide +kernel
 
-private theorem check_sound {k may} {p : Process} {s u : State} {trace stop}
-    (run : Attempts (host k) p s trace stop u) (ok : check k may p s.told s.world = true) :
+private theorem check_sound {post k may} {p : Process} {s u : State} {trace stop}
+    (run : Attempts (host k) p s trace stop u) (ok : checkWith post k may p s.told s.world = true) :
     (∃ new, u.log = s.log ++ new ∧ ∀ e ∈ new, may e.told e.before e.op = true) ∧
-    ∀ b, stop = .completed b → ended k b u.told u.world = true := by
+    ∀ b, stop = .completed b → post b u.told u.world = true := by
   induction run with
   | done => exact ⟨⟨[], by simp, by simp⟩, fun b h => by cases h; exact ok⟩
   | refuse => exact ⟨⟨[], by simp, by simp⟩, fun b h => by cases h; exact ok⟩
@@ -231,11 +256,11 @@ private theorem check_sound {k may} {p : Process} {s u : State} {trace stop}
     refine ⟨?_, by simp⟩
     obtain ⟨v, near, rfl | ⟨b, w, _, rfl⟩⟩ := act
     · exact ⟨[], by simp, by simp⟩
-    · simp only [check, List.all_eq_true, Bool.and_eq_true] at ok
+    · simp only [checkWith, List.all_eq_true, Bool.and_eq_true] at ok
       exact ⟨[_], rfl, by simpa using (ok v near).1⟩
   | @answer _ _ b _ _ _ _ _ _ act _ ih =>
     obtain ⟨v, near, w, reply, rfl⟩ := act
-    simp only [check, List.all_eq_true, Bool.and_eq_true] at ok
+    simp only [checkWith, List.all_eq_true, Bool.and_eq_true] at ok
     obtain ⟨⟨new, eq, good⟩, fin⟩ := ih (by cases b <;> simpa [State.after] using (ok v near).2 _ reply)
     refine ⟨⟨_ :: new, by rw [eq, State.after, List.append_assoc]; rfl, ?_⟩, fin⟩
     simpa using ⟨(ok v near).1, good⟩
@@ -302,6 +327,29 @@ theorem early_once {k w stop u} (h : Attempt k w stop u) : u.log.countP (·.op =
   simp only [State.enter, List.countP_nil] at this
   omega
 
+/-- The actual preparatory entry point, including interruption and a lost reply. -/
+def Preparation (w : World) (stop : Stop Op) (u : State) : Prop :=
+  let code := compile prepare
+  ∃ trace, Native.link (host .kept) code.rows code.rows.length code.entry (.enter w) trace stop u
+
+private theorem Preparation.source {w stop u} (h : Preparation w stop u) :
+    ∃ trace, Attempts (host .kept) prepare (.enter w) trace stop u := by
+  simpa only [Preparation, Native.native_correct] using h
+
+/-- Even when another producer moves the vault during the check, preparation sends
+no settlement and records no success on the vault. A positive reply means the work is whole. -/
+theorem prepare_only {w stop u} (h : Preparation w stop u) :
+    (∀ e ∈ u.log, allowed .kept e.told e.before e.op = true ∧ e.op ≠ .settle ∧ e.op ≠ .rush) ∧
+    (stop = .completed true → u.world.slot = .whole ∧ u.told.landed = false) := by
+  obtain ⟨_, run⟩ := h.source
+  have ok : checkWith (fun b t v => !b || (v.slot == .whole && !t.landed)) .kept
+      (fun t v op => allowed .kept t v op && op != .settle && op != .rush) prepare {} w = true := by
+    rcases w with ⟨s, v⟩
+    cases s <;> cases v <;> decide +kernel
+  obtain ⟨⟨new, eq, good⟩, fin⟩ := check_sound run ok
+  refine ⟨?_, fun done => by simpa using fin true done⟩
+  simpa [eq, State.enter, and_assoc] using good
+
 /-! ## Any number of attempts, and of batches -/
 
 /-- What was left for one batch is stale for the next. -/
@@ -312,7 +360,10 @@ inductive History (k : Kind) : World → Nat → List Event → World → Prop w
   | rest {w} : History k w 0 [] w
   | attempt {w stop u n log z} (now : Attempt k w stop u) (later : History k u.world n log z) :
       History k w n (u.log ++ log) z
-  | batch {w n log z} (over : w.vault ≠ .next) (later : History k w.following n log z) :
+  | prepare {w stop u n log z} (kept : k = .kept) (now : Preparation w stop u) (later : History k u.world n log z) :
+      History k w n (u.log ++ log) z
+  | advance {w v n log z} (move : v ∈ others k w) (later : History k v n log z) : History k w n log z
+  | batch {w n log z} (over : w.vault = .ours ∨ w.vault = .other) (later : History k w.following n log z) :
       History k w (n + 1) log z
 
 def made (e : Event) : Bool := e.op == .make && e.ok
@@ -321,7 +372,7 @@ def cleared (k : Kind) (e : Event) : Bool := (e.op == .clear || (e.op == .settle
 def landed (e : Event) : Bool := e.op == .settle && e.ok
 
 def World.rent (w : World) : Nat := if w.slot = .empty then 0 else 1
-def World.waits (w : World) : Nat := if w.vault = .next then 1 else 0
+def World.waits (w : World) : Nat := if w.vault = .next ∨ w.vault = .behind then 1 else 0
 
 private theorem others_keep : ∀ k w, ∀ u ∈ others k w, u.rent = w.rent ∧ u.waits ≤ w.waits := by
   rintro k ⟨s, v⟩; cases k <;> cases s <;> cases v <;> decide
@@ -371,6 +422,17 @@ private theorem history_counts {k w n log z} (h : History k w n log z) : Counts 
     simp only [State.enter, List.nil_append] at eq c
     simp only [Counts, eq, List.countP_append] at c ih ⊢
     omega
+  | prepare kept now _ ih =>
+    subst k
+    obtain ⟨_, run⟩ := now.source
+    obtain ⟨new, eq, c⟩ := attempts_count run
+    simp only [State.enter, List.nil_append] at eq c
+    simp only [Counts, eq, List.countP_append] at c ih ⊢
+    omega
+  | advance move _ ih =>
+    have h := others_keep _ _ _ move
+    unfold Counts at ih ⊢
+    omega
   | @batch w _ _ _ over _ ih =>
     have same : w.following.rent = w.rent := by
       cases w with | mk s v => cases s <;> rfl
@@ -398,6 +460,13 @@ theorem history_allowed {k w n log z} (h : History k w n log z) :
     rcases List.mem_append.mp mem with l | r
     · exact sent_when_allowed now e l
     · exact ih e r
+  | prepare kept now _ ih =>
+    subst k
+    intro e mem
+    rcases List.mem_append.mp mem with l | r
+    · exact ((prepare_only now).1 e l).1
+    · exact ih e r
+  | advance _ _ ih => exact ih
   | batch _ _ ih => exact ih
 
 /-- What this payer does to the vault is among the things `others` lets another payer expect. So the theorems hold for each of any
@@ -482,6 +551,32 @@ theorem native_restart (k : Kind) (s : Slot) :
       ⟨v.world, same, _, willing_answers k v.world o, rfl⟩, rfl⟩)
     (activity k) (.enter ⟨s, .next⟩) h
   exact ⟨t, ⟨trace, run⟩, endAt⟩
+
+/-- A real native trace from every initial slot. Someone else advances the
+predecessor, and a new attempt with no remembered answers can use the prepared account. -/
+theorem prepare_then_restart (s : Slot) :
+    ∃ p t, Preparation ⟨s, .behind⟩ (.completed true) p ∧ p.world = ⟨.whole, .behind⟩ ∧
+      Attempt .kept ⟨.whole, .next⟩ (.completed true) t ∧ t.world = ⟨.whole, .ours⟩ ∧
+      History .kept ⟨s, .behind⟩ 0 (p.log ++ t.log) t.world := by
+  have ready : ∃ tr, exec (willing .kept) (compile prepare) ⟨s, .behind⟩ =
+      some (tr, true, ⟨.whole, .behind⟩) := by
+    rw [compile_correct]
+    cases s <;> exact ⟨_, rfl⟩
+  obtain ⟨tr, h⟩ := ready
+  obtain ⟨p, run, fin⟩ := lift_exec State.world (willing .kept) (host .kept) (by
+    intro v o
+    have same : v.world ∈ others .kept v.world := by
+      generalize v.world = w
+      rcases w with ⟨a, b⟩
+      cases a <;> cases b <;> decide
+    exact ⟨v.after o v.world (willing .kept v.world o).1 (willing .kept v.world o).2,
+      ⟨v.world, same, _, willing_answers .kept v.world o, rfl⟩, rfl⟩)
+    prepare (.enter ⟨s, .behind⟩) h
+  have early : Preparation ⟨s, .behind⟩ (.completed true) p := ⟨tr, run⟩
+  obtain ⟨t, now, endAt⟩ := native_restart .kept .whole
+  refine ⟨p, t, early, fin, now, endAt, .prepare rfl early ?_⟩
+  have move : (⟨.whole, .next⟩ : World) ∈ others .kept p.world := by rw [fin]; decide
+  exact .advance move (by simpa using History.attempt now (.rest (w := t.world)))
 
 /-- The same after a settlement whose answer was lost. -/
 theorem restart_finds (k : Kind) (s : Slot) :
@@ -814,6 +909,7 @@ theorem native_restart {w log z} (h : History w log z) :
       t.world = ⟨.empty, .empty, if z.vault == .next then .ours else z.vault⟩ := by
     rcases z with ⟨b, v, a⟩
     cases a
+    · exact willing_attempt (restart_refunds ⟨b, v, .behind⟩ (by simp))
     · obtain ⟨_, run, _⟩ := restart_settles b v
       exact willing_attempt run
     · exact willing_attempt (restart_refunds ⟨b, v, .ours⟩ (by simp))

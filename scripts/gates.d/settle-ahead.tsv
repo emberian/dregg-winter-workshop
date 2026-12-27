@@ -1,0 +1,2 @@
+settle-ahead	solana-squared-runtime	lib	-	l1::tests::ten_private_batches_checked_ahead	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=16 DSIG_THREADS=4 RAYON_NUM_THREADS=4 DSIG_PIN=0	--ignored --exact --nocapture
+settle-ahead	solana-squared-runtime	lib	-	l1::settling::a_queued_check_keeps_only_the_outstanding_predecessors	light	-	--exact
