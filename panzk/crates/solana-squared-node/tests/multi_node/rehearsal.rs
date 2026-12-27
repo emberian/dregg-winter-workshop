@@ -96,7 +96,8 @@ fn rich_network(proof: bool) {
         println!("{report}");
         assert_eq!(report["proof_settled"], proof);
         assert!(num(&report["batches"]) > 0 && num(&report["inbox"]) > 0);
-        assert_eq!(report["dealers"].as_array().unwrap().len(), 5);
+        // Two on Ethereum's price, one on Base's, and the equity's. No anchors of Solana's slots are named, so no market on SOL is opened.
+        assert_eq!(report["dealers"].as_array().unwrap().len(), 4);
         assert!(num(&report["densities"]) > 0 && num(&report["pqtr16_proof_bytes"]) > 0);
         assert!(num(&report["indicative_orders"]) >= 2);
         report
