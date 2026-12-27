@@ -73,6 +73,19 @@ def decode (env : ExecEnv) (t : TxnCtx) (ix : InstrInfo) : Option Terms :=
   if shape t ix then readTerms env t ix else none
 
 def Terms.fee (q : Terms) := q.rate.charge q.amount
+
+/-- The split multiplication used by Vault.Clean.predictWithheld gives the
+same charge as the selected Token-2022 schedule. Only the remainder term
+needs rounding, even when the unsplit product would overflow one word. -/
+theorem reserve_charge (q : Terms) :
+    q.fee = min q.rate.maximum.toNat
+      (q.amount.toNat / 10000 * q.rate.basisPoints +
+       (q.amount.toNat % 10000 * q.rate.basisPoints + 9999) / 10000) := by
+  have h := congrArg (fun n : Nat => n * q.rate.basisPoints) (Nat.mod_add_div q.amount.toNat 10000)
+  rw [Nat.add_mul, Nat.mul_assoc] at h
+  unfold Terms.fee Token2022.Schedule.charge
+  rw [← h, Nat.add_right_comm, Nat.add_mul_div_left _ _ (by decide : 0 < 10000), Nat.add_comm]
+
 def Terms.src (q : Terms) (a : Nat → Account) := loadLE (a 0).data 64 8 - q.amount.toNat
 def Terms.dst (q : Terms) (a : Nat → Account) := loadLE (a 2).data 64 8 + (q.amount.toNat - q.fee)
 def Terms.withheld (q : Terms) (a : Nat → Account) := loadLE (a 2).data q.held 8 + q.fee

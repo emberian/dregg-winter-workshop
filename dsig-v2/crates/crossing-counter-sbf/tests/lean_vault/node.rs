@@ -11,7 +11,7 @@
 //!   `BatchOutbox` rent close on last claim), and `OP_CLOSE_CONSUMED_INBOX (5)`.
 //! - SPL Token & Token-2022 custody: automatic `[b"SSQRESRV", vault, mint]` reserve creation &
 //!   `InitializeAccount3 (18)`, `TransferChecked (12)` deposits/payouts, and real Token-2022
-//!   `TransferFeeConfig` (1% fee-on-transfer) solvency refusal tooth (`check 228`).
+//!   `TransferFeeConfig` (1% fee-on-transfer) net reserve and withheld balance checks.
 //! - Frozen wind-out: `OP_RECLAIM_UNCONSUMED_INBOX (6)` and `OP_ESCAPE_FROZEN (7)` for both native SOL
 //!   and SPL Token / Token-2022 (`SSQEVK01` receipt, `[b"SSQESCAP", vault, escape_item_id]` nullifier-first).
 //! - Standalone `stake.so`: `OP_BOND (1)`, `OP_UNBOND (2)`, `OP_WITHDRAW_STAKE (3)`, and
@@ -823,7 +823,7 @@ fn vault_v3_spl_and_token2022_auto_reserve_and_fee_on_transfer_tooth() {
 
     // Fee-on-transfer Token-2022 mint tooth (`TransferFeeConfig = 1`, 100 bps = 1% fee):
     // `GetAccountDataSize (21)` auto-sizes the 178-byte reserve ATA, and `OP_ENQUEUE (2)` with `amount = 1_000`
-    // deterministically refuses at check 228 (`post - pre == 990 != 1_000`)!
+    // credits the 990 spendable units. Ten more are withheld, unavailable to later claims.
     let mut b = both();
     b.clock(100, 1_000);
     let me = b.payer.pubkey();
@@ -836,11 +836,13 @@ fn vault_v3_spl_and_token2022_auto_reserve_and_fee_on_transfer_tooth() {
     fee_mint_data[165] = 1; // AccountType::Mint
     fee_mint_data[166..168].copy_from_slice(&1u16.to_le_bytes()); // ExtensionType::TransferFeeConfig
     fee_mint_data[168..170].copy_from_slice(&108u16.to_le_bytes());
-    // older_transfer_fee (epoch=0, max_fee=u64::MAX, bps=100) + newer_transfer_fee (epoch=0, max_fee=u64::MAX, bps=100)
+    // The older schedule rounds 101 tokens up to two withheld. At
+    // epoch one the newer schedule caps the charge at seven tokens.
     fee_mint_data[250..258].copy_from_slice(&u64::MAX.to_le_bytes());
     fee_mint_data[258..260].copy_from_slice(&100u16.to_le_bytes());
-    fee_mint_data[268..276].copy_from_slice(&u64::MAX.to_le_bytes());
-    fee_mint_data[276..278].copy_from_slice(&100u16.to_le_bytes());
+    fee_mint_data[260..268].copy_from_slice(&1u64.to_le_bytes());
+    fee_mint_data[268..276].copy_from_slice(&7u64.to_le_bytes());
+    fee_mint_data[276..278].copy_from_slice(&101u16.to_le_bytes());
     b.put(fee_mint, tok22, 10_000_000, fee_mint_data);
 
     let fee_user_ata = Address::new_from_array([0x72; 32]);
@@ -852,27 +854,40 @@ fn vault_v3_spl_and_token2022_auto_reserve_and_fee_on_transfer_tooth() {
     b.put(fee_user_ata, tok22, 10_000_000, fee_ata_data);
 
     let fee_reserve = at(&[v::RESERVE_V3_SEED, vault.as_ref(), fee_mint.as_ref()]);
-    let fee_inbox = at(&[v::INBOX_V3_SEED, vault.as_ref(), &0u64.to_le_bytes()]);
-    assert_eq!(
+    let (mut source, mut spendable, mut withheld) = (50_000, 0, 0);
+    let mut prev = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().inbox_chain;
+    for (seq, (epoch, gross, fee)) in [(0, 1_000, 10), (0, 101, 2), (1, 1_000, 7)].into_iter().enumerate() {
+        let seq = seq as u64;
+        let slot = 100 + seq;
+        for svm in b.each() {
+            svm.set_sysvar(&Clock { slot, epoch, unix_timestamp: 1_000, ..Default::default() });
+        }
+        let fee_inbox = at(&[v::INBOX_V3_SEED, vault.as_ref(), &seq.to_le_bytes()]);
         send_lean(
             &mut b,
             PROGRAM,
             &[],
             metas(&v::enqueue_spl_v3_accounts(
-                *me.as_array(),
-                *vault.as_array(),
-                *fee_inbox.as_array(),
-                *SYSTEM.as_array(),
-                *fee_user_ata.as_array(),
-                *fee_mint.as_array(),
-                *fee_reserve.as_array(),
-                TOKEN_2022,
+                *me.as_array(), *vault.as_array(), *fee_inbox.as_array(), *SYSTEM.as_array(),
+                *fee_user_ata.as_array(), *fee_mint.as_array(), *fee_reserve.as_array(), TOKEN_2022,
             )),
-            v::encode_enqueue_v3(fee_mint.as_array(), 1_000, me.as_array(), &[0xAA; 32], v::INBOX_KIND_DEPOSIT, 6, b""),
+            v::encode_enqueue_v3(fee_mint.as_array(), gross, me.as_array(), &[0xAA; 32], v::INBOX_KIND_DEPOSIT, 6, b""),
             &[],
-        ),
-        Err(Some(228))
-    );
+        ).unwrap();
+        source -= gross;
+        spendable += gross - fee;
+        withheld += fee;
+        assert_eq!(word(&b.get(&fee_user_ata).data, 64), source);
+        assert_eq!(word(&b.get(&fee_reserve).data, 64), spendable);
+        assert_eq!(word(&b.get(&fee_reserve).data, 170), withheld);
+        assert_eq!(source + spendable + withheld, 50_000);
+        let (record, _) = v::InboxRecordV3::from_account_bytes(&b.get(&fee_inbox).data).unwrap();
+        assert_eq!(record.amount, gross - fee);
+        prev = v::inbox_chain_link_v3(&H, &prev, seq, slot, fee_mint.as_array(), gross - fee,
+            me.as_array(), &[0xAA; 32], v::INBOX_KIND_DEPOSIT, 6, &record.payload_hash);
+        assert_eq!(record.chain, prev);
+        assert_eq!(v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().inbox_chain, prev);
+    }
 }
 
 #[test]

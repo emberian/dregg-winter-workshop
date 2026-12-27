@@ -10,7 +10,7 @@ Implements the 7-opcode non-reentrant Solana² L1 custody vault (`[1, 2, 3, 4, 5
 1. `OP_INIT_VAULT (1)` — Creates the 416-byte `Vault` PDA (`[b"SSQVAULT", authority, namespace]`).
 2. `OP_ENQUEUE (2)` — Appends a SOL (`mint == [0; 32]`) or SPL Token / Token-2022 (`mint != [0; 32]`)
    `InboxRecord` PDA (`[b"SSQINBOX", vault, seq_le8]`) of an amount below `2^62`, auto-initializing the canonical reserve ATA
-   `[b"SSQRESRV", vault, mint]` on first deposit and verifying exact reserve balance delta `post - pre == amount`.
+   `[b"SSQRESRV", vault, mint]` on first deposit and recording only the spendable reserve delta after any Token-2022 withheld fee.
 3. `OP_SETTLE (3)` — Verifies an external `>= 448`-byte `VerifiedReceipt` (`status == 2`,
    `owner == vault.decider_program`, `vk == vault.vk_hash`), monotonic non-suicidal `l1_ref_slot`
    (`last_l1_ref_slot <= l1_ref_slot <= Clock::slot` and `< next_record.posted_slot + lag_slots`),
@@ -389,6 +389,38 @@ def initVault : Stm :=
 
 /-! ## 2. `OP_ENQUEUE (2)` -/
 
+/-- The mint and reserve layouts of `Cpi.MappedFee.mintRate` and the canonical
+`TransferFeeAmount` account made by `ensureReserveAta`. The clock names the
+active schedule. Split the gross amount at 10,000 before multiplying so even
+a deposit just below 2^62 needs only word arithmetic. -/
+def cFee : Nat := cBase + 400
+def cBps : Nat := cBase + 408
+def cMaximum : Nat := cBase + 416
+def cHeld : Nat := cBase + 424
+example : cHeld + 8 ≤ heap + 32768 := by decide
+
+def predictWithheld : Stm :=
+  let mint := at_ cMintAcct
+  let reserve := at_ cReserve
+  let rate (off : Nat) := put cMaximum (vf mint (off + 8)) ++ put cBps (w2 mint (aData + off + 16))
+  .all [
+    put cFee 0,
+    .unless (ne (at_ cWhich) 2) <|
+      .unless (ne (w8 mint aLen) 278) <| .all [
+        must 228 (eq (w1 mint (aData + 165)) 1),
+        must 228 (eq (w2 mint (aData + 166)) 1),
+        must 228 (eq (w2 mint (aData + 168)) 108),
+        must 228 (eq (w8 reserve aLen) 178),
+        must 228 (eq (w1 reserve (aData + 165)) 2),
+        must 228 (eq (w2 reserve (aData + 166)) 2),
+        must 228 (eq (w2 reserve (aData + 168)) 8),
+        put cHeld (vf reserve 170),
+        .ite (lt (w8 (lit clockAt) 16) (vf mint 260)) (rate 242) (rate 260),
+        must 228 (le (at_ cBps) 10000),
+        put cFee (.bin .mul (.bin .div (at_ cAmount) 10000) (at_ cBps)),
+        put cFee (at_ cFee + .bin .div ((.bin .mul (.bin .mod (at_ cAmount) 10000) (at_ cBps) : E) + 9999) 10000),
+        .unless (le (at_ cFee) (at_ cMaximum)) (put cFee (at_ cMaximum))]]
+
 def enqueue : Stm :=
   let payer := acct 0
   let v := acct 1
@@ -429,10 +461,6 @@ def enqueue : Stm :=
     copy 32 r ixd (aData + inL2Recipient) 73,
     .st .b8 r (aData + inKindAndDecimals) (w8 ixd 105),
     copy 32 r (lit cDigest1) (aData + inPayloadHash) 0,
-    -- Compute `chain = Keccak256(b"SSQILNK1" || prev_inbox_chain (32) || record[8..168] (160))`.
-    putName 0 "SSQILNK1",
-    hash (lit cDigest2) [(lit (nameAt 0), 8), (v + lit (aData + v3InboxChain), 32), (r + lit (aData + 8), 160)],
-    copy 32 r (lit cDigest2) (aData + inChain) 0,
     .unless (eq ixl (lit enqueueHeaderIxLen)) <|
       copyN (r + lit (aData + inPayload)) (ixd + lit enqueueHeaderIxLen) (ixl - lit enqueueHeaderIxLen),
     -- Native SOL (`mint == [0; 32]`) vs SPL Token / Token-2022 (`mint != [0; 32]`) custody move.
@@ -462,11 +490,20 @@ def enqueue : Stm :=
           same 225 32 (acct 4) (at_ cTokProg) aOwner aKey,
           must 226 (.mk .ge (w8 (acct 4) aLen) (lit tokenMinLen)),
           same 227 32 (acct 4) (ixd + 1) (aData + tkMint) 0,
+          predictWithheld,
           put cPreBal (w8 (at_ cReserve) (aData + tkAmount)),
           transferChecked (acct 4) (at_ cMintAcct) (at_ cReserve) payer (at_ cAmount) (at_ cDecimals) false,
           put cPostBal (w8 (at_ cReserve) (aData + tkAmount)),
           must 228 (le (at_ cPreBal) (at_ cPostBal)),
-          must 228 (eq (at_ cPostBal - at_ cPreBal) (at_ cAmount))]]),
+          must 228 (eq (at_ cPostBal - at_ cPreBal) (at_ cAmount - at_ cFee)),
+          .unless (eq (at_ cFee) 0) <| .all [
+            must 228 (le (at_ cHeld) (vf (at_ cReserve) 170)),
+            must 228 (eq (vf (at_ cReserve) 170 - at_ cHeld) (at_ cFee)),
+            .st .b8 r (aData + inAmount) (at_ cPostBal - at_ cPreBal)]]]),
+    -- Compute `chain = Keccak256(b"SSQILNK1" || prev_inbox_chain (32) || record[8..168] (160))`.
+    putName 0 "SSQILNK1",
+    hash (lit cDigest2) [(lit (nameAt 0), 8), (v + lit (aData + v3InboxChain), 32), (r + lit (aData + 8), 160)],
+    copy 32 r (lit cDigest2) (aData + inChain) 0,
     .st .b8 v (aData + v3InboxSeq) (at_ cSeq + 1),
     copy 32 v (lit cDigest2) (aData + v3InboxChain) 0]
 
