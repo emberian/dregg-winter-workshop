@@ -501,6 +501,22 @@ class Candidate(unittest.TestCase):
         self.assertNotIn('tests::survey', run)
         self.assertIn('omit tests::survey (ignored, and no gate asks for it)', notes)
 
+    def test_solidity_reaches_only_importing_suites(self):
+        d = 'dreggference/evm'
+        files = {d + '/src/Orders.sol': 'contract Orders {}',
+                 d + '/test/Helpers.sol': 'import {\n Orders\n} from "../src/Orders.sol";',
+                 d + '/test/One.t.sol': 'import "./Helpers.sol";\ncontract FirstTest {}',
+                 d + '/test/Two.t.sol': "import 'src/Orders.sol';\ncontract SecondTest {}",
+                 d + '/test/Other.t.sol': 'contract Other {}',
+                 d + '/src/Uncovered.sol': 'contract Uncovered {}'}
+        tree, _ = self.make(files)
+        jobs, _ = plan(tree, self.base, {d + '/src/Orders.sol', d + '/test/Two.t.sol'})
+        self.assertEqual(jobs, [Job('lb', ('forge', 'test', '--match-contract', '^(FirstTest|SecondTest)$'), d)])
+        jobs, _ = plan(tree, self.base, {d + '/test/Two.t.sol'})
+        self.assertEqual(jobs[0].args[-1], '^(SecondTest)$')
+        with self.assertRaisesRegex(ValueError, 'no importing Foundry suite'):
+            plan(tree, self.base, {d + '/src/Uncovered.sol'})
+
     def test_lakefile_is_read_by_lake(self):
         for config, text in [('p/lakefile.toml', 'name="p"'), ('p/lakefile.lean', 'import Lake')]:
             tree, _ = self.make({config: text})

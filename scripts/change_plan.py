@@ -459,6 +459,39 @@ def check_new_members(tree, base, paths):
     return added
 
 
+def solidity(tree, changed, notes):
+    """Run suites that import a changed Solidity file, including through test helpers."""
+    d = 'dreggference/evm'
+    sources = tree.texts(f for f in tree.files if f.startswith(d + '/') and f.endswith('.sol'))
+    readers = defaultdict(set)
+    suites = {}
+    for f, source in sources.items():
+        for imp in re.findall(r"""^\s*import\s+(?:[^;]*?\s+from\s+)?["']([^"']+)["']""", source, re.M):
+            path = Path(f).parent / imp if imp.startswith('.') else Path(d) / imp
+            readers[os.path.normpath(str(path))].add(f)
+        if f.startswith(d + '/test/') and f.endswith('.t.sol'):
+            suites[f] = re.findall(r'^\s*contract\s+([a-zA-Z_$][\w$]*)', source, re.M)
+    selected = set()
+    for f in sorted(changed):
+        seen, todo, tests = set(), [f], set()
+        while todo:
+            name = todo.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            tests.update(suites.get(name, ()))
+            todo.extend(readers[name])
+        if not tests:
+            if f not in tree.files:
+                notes.append('removed, no remaining Foundry import: ' + f)
+                continue
+            raise ValueError('no importing Foundry suite for ' + f)
+        selected.update(tests)
+    if selected:
+        pattern = '^(' + '|'.join(map(re.escape, sorted(selected))) + ')$'
+        yield Job('lb', ('forge', 'test', '--match-contract', pattern), d)
+
+
 def plan(tree, base, paths):
     jobs, notes, leans, crates, scripts = [], [], set(), defaultdict(set), set()
     meta = {key: table(tree, key) for key in (GATES, ARTS)}
@@ -477,7 +510,10 @@ def plan(tree, base, paths):
     added_members = check_new_members(tree, base, paths) if workspace else set()
     if workspace:
         jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
-    for f in sorted(paths - workspace):
+    contracts = {f for f in paths if f.startswith(('dreggference/evm/src/', 'dreggference/evm/test/', 'dreggference/evm/script/')) and f.endswith('.sol')}
+    if contracts:
+        jobs.extend(solidity(tree, contracts, notes))
+    for f in sorted(paths - workspace - contracts):
         if f.endswith('.lean') and not f.endswith('lakefile.lean'):
             leans.add(f)
         elif f == 'scripts/emit-all':
