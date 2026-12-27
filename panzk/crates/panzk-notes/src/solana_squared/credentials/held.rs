@@ -360,7 +360,6 @@ impl GatedMerge {
 
 impl HeldNotes {
     pub const TAG: &'static [u8; 8] = b"SSQHELD2";
-    pub const LEGACY_TAG: &'static [u8; 8] = b"SSQHELD1";
     /// The most notes of one job.
     pub const MOST: usize = 64;
 
@@ -377,12 +376,6 @@ impl HeldNotes {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, WireError> {
-        if b.starts_with(Self::LEGACY_TAG) {
-            let mut r = reader(Self::LEGACY_TAG, b)?;
-            let (memo, sets) = (r.arr()?, get_sets(&mut r)?);
-            let notes: Vec<Job> = (0..r.count(1 << 10, Self::MOST)?).map(|_| get_job(&mut r)).collect::<Result<_, _>>()?;
-            return r.end().map(|()| HeldNotes { memo, sets, notes, opened: Vec::new() });
-        }
         let mut r = reader(Self::TAG, b)?;
         let (memo, sets) = (r.arr()?, get_sets(&mut r)?);
         let notes: Vec<Job> = (0..r.count(1 << 10, Self::MOST)?).map(|_| get_job(&mut r)).collect::<Result<_, _>>()?;

@@ -225,7 +225,7 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         #[cfg(feature = "spends")]
         Some(ClaimJob::TAG) => prove_claims(ClaimJob::from_bytes(job).ok_or("Not a job this prover knows.")?),
         #[cfg(feature = "spends")]
-        Some(HeldNotes::TAG | HeldNotes::LEGACY_TAG) => prove_held(HeldNotes::from_bytes(job).map_err(bad)?),
+        Some(HeldNotes::TAG) => prove_held(HeldNotes::from_bytes(job).map_err(bad)?),
         #[cfg(feature = "spends")]
         Some(ConsolidateJob::TAG) => {
             let mut job = ConsolidateJob::from_bytes(job).ok_or("Not a consolidation to prove.")?;
