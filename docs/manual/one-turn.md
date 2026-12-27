@@ -15,40 +15,40 @@ unable to obtain it.
 
 ## Follow one operation
 
-1. **Authorize one debit.** Follow the delegated right from the [exported
-   capability](../../panzk/crates/panzk-zkvm/src/captp_vat.rs#L1304) through
+1. **Authorize one debit.** Trace the right through [`invoke_exported_cap`](../../panzk/crates/panzk-zkvm/src/captp_vat.rs#L1285),
    the [host](../../panzk/crates/panzk-zkvm/src/bushel_host.rs) and
-   [local ledger](../../panzk/crates/panzk-zkvm/src/lair.rs#L339).
+   [`settle_pool5_cell_turn`](../../panzk/crates/panzk-zkvm/src/lair.rs#L385).
    Have each check refer to the same method, prior state, amount and payee.
-   Submit twice across a restart. Count one consumed caveat, one debit,
+   Submit twice across a restart. Count one consumed discharge, one debit,
    one note and one outbound record. Keep the correlation local or use
    scoped commitments. A public global operation ID links private activity.
 2. **Wait without freezing the treasury.** A CapTP promise can route a
-   reply. A Soonvar can constrain it. A [pending turn](../../panzk/crates/panzk-zkvm/src/bushel_host/agent.rs#L482)
+   reply. A Soonvar can constrain it. A [pending turn](../../panzk/crates/panzk-zkvm/src/bushel_host/agent.rs#L568)
    controls which state change can resume. Let the grant pool advance, then
    deliver an old reply after cancellation. Require zero duplicate effects.
    Until a destination can restore the authority, working state and waits,
-   drain outstanding work before migration. [CellSnapshot](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L3801)
-   carries class and optional tab or instance data. Transferring ordering
-   rights alone cannot resume Alice's application.
+   drain outstanding work before migration. [CellSnapshot](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L3290)
+   carries the class and sequence, an optional tab and an optional instance
+   digest. Transferring ordering rights alone cannot resume Alice's application.
 3. **Prove what Bob relies on.** Pin the program and authenticate its
-   reads against the accepted state. The [default VM](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L151)
-   checks a consistent heap and uses the prior root on failure. The program
-   must establish the link on success. Check all required parents and
-   [shared proof ports](ch06-semvm-and-cospans.typ). Matching ports
+   reads against the accepted state. The [ordinary VM entry](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L282)
+   checks reads against one heap. It uses the prior root on failure.
+   On success show how the book authenticates those reads. Check all required
+   parents and [shared proof ports](ch06-semvm-and-cospans.typ). Matching ports
    connect verified claims. Their equality alone verifies neither side.
 4. **Choose the settlement guarantee.** Compare immediate chain verification
    with [local acceptance and a later checkpoint](../../dreggference/evm/COMPARISON.md#immediate-settlement-and-local-acceptance).
    Both must cover the same debit, nullifier, output and recovery data.
-   [SpineBridge.lean](../../panzk/lean/PanZk/Bushel/SpineBridge.lean#L151)
-   starts with a valid execution trace and an accepted block. For a stranger
-   relying on the chain, prove that accepting the receipt implies a justified
-   transition. See the [settlement diagram](../map/map.html#proof-to-settlement).
+   [`spineStep_carries_trace`](../../panzk/lean/PanZk/Bushel/SpineBridge.lean#L151)
+   assumes a successful trace whose receipts ride in an accepted block
+   without ephemeral links. It identifies the deltas and nullifiers.
+   For a stranger relying on the chain, prove that accepting the receipt implies a justified
+   transition. See the [archived walkthrough](../map/survey/atlas-2026-12-14.html#proof-to-settlement).
 5. **Collect after an upgrade.** Withhold the new proving key and hide the
-   extension. Test the actual payout and resulting state root. [The existing
-   theorem and counterexample](../../panzk/lean/PanZk/Bushel/UmemPcm.lean#L2585)
-   explain why keeping the old exit circuit callable is insufficient.
-   Every method must preserve the protected reserve and memory separation.
+   extension. Test the actual payout and resulting state root. The [exit theorem](../../panzk/lean/PanZk/Bushel/UmemPcm.lean#L2547)
+   assumes the exit pays from a funded floor and each step preserves
+   the reserve and spatial split. In the [counterexample](../../panzk/lean/PanZk/Bushel/UmemPcm.lean#L2587)
+   the exit still runs after a drain. It pays nothing.
    Apply the same test to a cheaper implementation seeking an optimization
    bounty and to the last recipient of two locally accepted payments.
 
@@ -56,10 +56,10 @@ unable to obtain it.
 
 | Chapters | Keep distinct | Share or measure together |
 | --- | --- | --- |
-| 3 and 7 | A specialized predicate, a transferable theorem and a live class upgrade | Charge setup once, then count every certificate still produced and verified for 100 admissions. [The bundle verifier](../../panzk/crates/panzk-zkvm/src/proof_compiler.rs#L2144) checks more than the specialized rows. Pin the environment, checker, floor and interface before reusing work. |
-| 8–10 | Output preparation, irreversible inclusion, root publication and origin finality | Share the bucket and recovery logic in the [local](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs#L3550) and [interchain](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs#L5153) coordinators. Restart after a target fill but before publication. Recover exactly one note and honor timely evidence delivered during refund review. |
-| 11–12 | Stopping a wait, revoking unused authority and paying an outstanding voucher | Use the existing [QSAG intervals and claim windows](../foundations/paid-resumption.md#when-a-reservation-becomes-a-claim) for durable grants. Local pacing governs when ticks are released. |
-| 13–15 | A signed answer, checked computation and collected payment | Try the same signed answer at a [logging callback](../../panzk/crates/panzk-zkvm/src/agent_continuation.rs#L817) and a [paid replay check](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L3065). Bind the same model release across two layers and their nonlinear step. Price the accepted answer, including delivery and payment. |
+| 3 and 7 | A specialized predicate, a transferable theorem and a live class upgrade | Charge setup once, then count every certificate still produced and verified for 100 admissions. [`verify_bundle`](../../panzk/crates/panzk-zkvm/src/proof_compiler.rs#L2154) checks the specialized proof and a certificate chain against the environment and goal. Pin the environment, checker, floor and interface before reusing work. |
+| 8–10 | Output preparation, irreversible inclusion, root publication and origin finality | The [SDK coordinator](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs#L3809) stages both pools, orders and venues before committing. Test the gap that a local copy hides. Restart after a target fill but before publication. Recover exactly one note and honor timely evidence delivered during refund review. |
+| 11–12 | Stopping a wait, revoking unused authority and paying an outstanding voucher | Register the allowance in [`TabEscrowState`](../../panzk/crates/panzk-zkvm/src/tab.rs#L2918). Stop releasing ticks. Check the claim deadline and both stages of expiry reclaim against the consensus era. |
+| 13–15 | A signed answer, checked computation and collected payment | Check the [worker signature and request fields](../../panzk/crates/panzk-zkvm/src/agent_continuation.rs#L767). Try to [release a tick](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L3206) with projections alone, then with a whole-pass replay verdict. Bind the same model release across two layers and their nonlinear step. Price the accepted answer, including delivery and payment. |
 | 16–18 | Proving an execution, trusting the initial state and accepting a whole history | Check the [lifted reader](ch17-evidence-compiler.typ) on the wrong heap. Change a predecessor in the [registered history](ch18-recursive-histories.typ). |
 | 19–20 | Direct exit, shared verification, authenticated state and chain selection | Compare a [single-note exit](ch19-browser-payments.typ) with a [foreign claim](ch20-foreign-execution.typ). Charge every step through collection. |
 | 21–22 | Finishing the computation, collecting payment and recovering the answer | Lose the last reply in a [funded purchase](ch21-paid-computation.typ). Give each [returning participant](ch22-operations.typ) only its promised records. |
@@ -69,9 +69,9 @@ ordered, what it verified and what Bob recovered. Run with a lone recipient
 first, then a shared checkpoint. Record all transactions, proof and recovery
 bytes, wait time, and the largest loss either side can suffer by stopping.
 
-Start with the daemon's Spine mirror (`dreggfi-devnetd.rs` at revision `30062aeaf`).
-It contains both vault assertions and daemon-local settlements. A fiat
-fill (`dreggfi-devnetd.rs` at revision `30062aeaf`)
-can create a discoverable note without a chain insertion. Show Bob which
-receipt he holds and whether he can redeem it. Repeat discovery from a
-backup after taking the daemon offline.
+For a historical control, take the retired Devnet relay at revision `30062aeaf`.
+Its [fiat release](https://github.com/emberian/dregg-winter-workshop/blob/30062aeaf/dreggference/crates/dreggference-node/src/bin/devnet/fiat.rs#L356)
+went to Solana first. The relay refreshed its mirror and looked up the
+proceeds leaf before publishing the discovery memo. Lose the reply
+between inclusion and delivery. Show Bob how to find his note from a
+backup with the relay offline.
