@@ -159,7 +159,7 @@ In `solana_squared_e2e.rs`, `an_order_is_filled_once_or_expires` fills one order
 
 The strict forward policy and the recorded reverse expiry both demand destination evidence. The alternative Solana `Challenge` reservation lets the maker recover on origin time alone. This shifts the cost of unavailable evidence to the solver. In `InterchainRefund.lean` start with an open, unfilled order. Bound how far the origin clock can lead at a fill and how much further it can advance before relay. If the two bounds sum to at most grace plus challenge window plus one second, no schedule refunds a filled order (`refund_meets_no_fill`). One second more admits a losing schedule (`a_late_relay_loses`).
 
-Take expiry 1000 and grace 600. A solver fills at destination time 900. At origin time 1601 the relay has yet to arrive. A one-step timer refund pays the maker even though the solver has delivered. Split that action in two (@fig-ch10-refund-sm). A request at 1601 with a challenge window of 600 leaves the principal untouched through 2201. A successful claim for a timely fill preempts the request. Otherwise the maker can finalize at 2202. On the native reservation both intervals use the same grace. The delay bound there must cover successful inclusion of the claim. Merely publishing an adapter record leaves the refund available.
+Take expiry 1000 and grace 600. A solver fills at destination time 900. At origin time 1601 the relay has yet to arrive. Paying the maker on that timer alone would refund a delivered order. The challenge rule splits the action in two (@fig-ch10-refund-sm). A request at 1601 with a challenge window of 600 bars a refund through 2201. A successful claim for a timely fill preempts the request. Otherwise the maker can finalize at 2202. On the native reservation both intervals use the same grace. The delay bound there must cover successful inclusion of the claim. Merely publishing an adapter record leaves the refund available.
 
 #figure(
   diagram(
@@ -198,7 +198,7 @@ Take expiry 1000 and grace 600. A solver fills at destination time 900. At origi
     ],
     edge((0, 0), (1, 0), "->", label: text(size: 6.8pt)[request], label-side: left),
     edge((1, 0), (2, 0), "->", label: text(size: 6.8pt)[finalize], label-side: left),
-    edge((0, 1), (1, 1), "->", stroke: (paint: rgb("#2f6b3c"), thickness: 0.8pt, dash: "dashed"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[relay], label-side: right),
+    edge((0, 1), (1, 1), "->", stroke: (paint: rgb("#2f6b3c"), thickness: 0.8pt, dash: "dashed"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[relay then settle], label-side: right),
     edge((0, 0), (1, 1), "->", stroke: 0.8pt + rgb("#2f6b3c"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[settle], label-pos: 0.35, label-side: right),
     edge((1, 0), (1, 1), "->", stroke: 0.8pt + rgb("#2f6b3c"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[preempt], label-side: left),
     edge((1, 0), (2, 1), "->", stroke: 0.75pt + rgb("#8a2424"), label: text(size: 6.8pt, fill: rgb("#8a2424"))[early], label-pos: 0.6, label-side: left),
@@ -206,7 +206,7 @@ Take expiry 1000 and grace 600. A solver fills at destination time 900. At origi
   ),
   kind: image,
   supplement: [Figure],
-  caption: [The asynchronous challenge model. A target fill becomes visible to the origin only through relay. Finalization is refused through the deadline and at every time after settlement.],
+  caption: [The asynchronous challenge model. Relaying a fill records it on the origin and blocks the refund. Settlement pays the solver. Without a recorded fill, finalization still has to wait until after the deadline.],
 ) <fig-ch10-refund-sm>
 
 `async_2phase_refund_challenge_blocks_inflight_race` proves that early finalization fails, the delayed fill can settle during the window and finalization then fails at every later clock. The theorem supplies a successful sequence of steps. The network must still deliver it. Accounting for clock skew, target finality, publication, relay and inclusion is essential. Delay beyond the actual refund can leave a solver unpaid.
