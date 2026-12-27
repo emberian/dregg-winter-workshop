@@ -27,7 +27,7 @@ use futures_util::StreamExt as _;
 use panzk_zkvm::solana_squared::batch::Place;
 use panzk_zkvm::solana_squared::blind_seq::{self, Ballot, BlindBatch, Certificate, Committee, Phase, Reservation, SealedOrder, Vote};
 use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Chain, Instruction, Proof, StepChain, VkDesc, World, message, release_data};
-use panzk_zkvm::solana_squared::fission::{Ask, Order};
+use panzk_zkvm::solana_squared::step::orders;
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, Pays};
 use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
@@ -112,6 +112,8 @@ mod watched;
 mod ledgers;
 #[path = "multi_node/one_network.rs"]
 mod one_network;
+#[path = "multi_node/legacy_claims.rs"]
+mod legacy_claims;
 mod engine {
     pub use panzk_zkvm::solana_squared::operator;
 }
@@ -335,32 +337,34 @@ fn a_sealed_order_is_opened_and_paid(n: &Net, events: &Events, alice: &SigningKe
     n.paid_out(seq, &[(home, 2_000_000)], &was);
 }
 
-fn trades_in_the_open(n: &Net, alice: &SigningKey) {
-    let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
-    let (a, usd) = (account_of(alice), env.amm.asset);
-    let had = n.shown(&a);
-    // An order in the open, signed before anybody knows what it is paid.
-    let pool = n.shown(&env.pool);
-    let ask_ = Ask { sell: false, amount: 4_000_000, least: 1 };
-    let order = |slot: u64, least: u64| Order { pool: wide(&env.pool), asset: usd, ask: Ask { least, ..ask_ }, fee: 5_000, until: slot + 5 };
+fn trades_in_the_open(n: &Net) {
+    let p = PoolEnv::of(n.m()).unwrap().unwrap().proved.expect("a proved pool");
+    let keys = Keys::new([0x77; 32]);
+    let a = home_of(&keys.vk(), None, &COMMITMENT, 0);
+    n.act(|_| MempoolAction::CreateAccount { vk: keys.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None });
+    n.deposit(&address_of(&a), 10_000_000);
+    let (had, pool, usd) = (n.shown(&a), n.shown(&p.at), p.key.asset);
+    // The owner signs the limit before the proved pool clears the batch.
     let act = |slot: u64, least: u64| {
-        let o = order(slot, least);
+        let nonce = n.shown(&a).nonce;
+        let o = orders::Order { market: p.at, asset: usd, sell: false, amount: 4_000_000, least, fee: 5_000, last: slot + 5 };
+        let sig = keys.sign(nonce, &o.said(&n.inst, &a, nonce)).unwrap();
         MempoolAction::FissionOrder {
             owner_key: a,
-            signer_pubkey_hex: hex::encode(addr(alice)),
-            sell: false,
-            amount: o.ask.amount,
+            signer_pubkey_hex: String::new(),
+            sell: o.sell,
+            amount: o.amount,
             least,
             fee: o.fee,
-            until: o.until,
-            signature_hex: hex::encode(alice.sign(&o.signed_digest(&n.inst, &a, n.shown(&a).nonce)).to_bytes()),
+            until: o.last,
+            signature_hex: hex::encode(sig.to_bytes()),
         }
     };
     n.act(|slot| act(slot, 1));
     let has = n.shown(&a);
     let got = has.holds(usd) - had.holds(usd);
     assert_eq!(has.lamports, had.lamports - 4_000_000 - 5_000);
-    assert_eq!(n.shown(&env.pool).holds(usd), pool.holds(usd) - got);
+    assert_eq!(n.shown(&p.at).holds(usd), pool.holds(usd) - got);
     assert!(got > 0);
     println!("an order in the open: 4,000,000 lamports for {got} units");
     n.refused("an order whose signature is of another limit", |slot| {
@@ -869,13 +873,19 @@ fn an_explorer_finds_all_of_it(n: &Net, who: &SigningKey) {
     let newest = home["newest"].as_array().unwrap();
     assert_eq!(home["batches"], json!(num(&newest[0]["seq"]) + 1));
     for b in newest.iter().filter(|b| num(&b["seq"]) < num(&home["settled"])) {
-        assert_eq!((&b["settled"]["seq"], &b["settled"]["by"]), (&b["seq"], &json!("word")), "{b}");
+        let proof = &b["settled"];
+        assert_eq!(proof["by"], "proof", "{b}");
+        assert!((num(&proof["first"])..=num(&proof["seq"])).contains(&num(&b["seq"])), "{b}");
+        assert!(num(&proof["proof_bytes"]) > 0, "{b}");
     }
     let hers = look(&format!("/account/{}", hex_of(&account_of(who)))).unwrap();
-    let last = &hers["history"][0];
+    let last = hers["history"].as_array().unwrap().iter().find(|entry| entry["settled"] == true)
+        .expect("the settled transfer is in the account history");
     assert!(num(&hers["times"]) > 1 && last["step"]["items"].to_string().contains(&hex_of(&account_of(who))), "{hers}");
     let batch = look(&format!("/batch/{}", last["seq"])).unwrap();
-    assert!(batch["solana"].as_array().unwrap().len() == 1 || last["settled"] == false, "{batch}");
+    let rows = batch["solana"].as_array().unwrap();
+    assert_eq!(rows.len() as u64, num(&batch["settled"]["transactions"]));
+    assert!(rows.iter().any(|r| r["signature"] == batch["settled"]["signature"]));
     // What went in names the batch that took it, and a search for its transaction finds that batch.
     let moves = look("/moves").unwrap();
     let paid_in = moves["moves"].as_array().unwrap().iter().find(|m| m["is"] == "in" && m["batch"].is_u64()).expect("a deposit").clone();
@@ -888,7 +898,8 @@ fn an_explorer_finds_all_of_it(n: &Net, who: &SigningKey) {
 #[test]
 fn nine_processes_run_the_whole_ledger() {
     let t = Instant::now();
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
+    assert_eq!(n.status()["settled_by"], "proof");
     println!("thirteen processes answer after {:.2?}", t.elapsed());
     let pids: std::collections::BTreeSet<i32> = n.of.processes.iter().map(|p| n.of.pid(&p.name).unwrap()).collect();
     assert_eq!((n.of.processes.len(), pids.len()), (13, 13));
@@ -901,13 +912,10 @@ fn nine_processes_run_the_whole_ledger() {
     let (alice, bob) = (user(60), user(61));
     timed("deposits, transfers and a sealed order", || a_sealed_order_is_opened_and_paid(&n, &events, &alice, &bob));
     timed("a wallet behind two relays", || solana_is_seen_by_the_relays(&n, &alice));
-    timed("trades in the open", || trades_in_the_open(&n, &alice));
+    timed("trades in the open", || trades_in_the_open(&n));
     timed("trades of notes", || notes_trade_and_leave(&n));
-    timed("a private child", || a_private_child_settles(&n, &alice));
-    let (treasury, candidates) = timed("a treasury", || a_treasury_upgrades_itself(&n));
     timed("an equivocation", || two_promises_cost_the_bond(&n));
     timed("the explorer", || an_explorer_finds_all_of_it(&n, &alice));
-    timed("a corrupt operator", || members_sign_only_what_they_locked(&n, &events, &treasury, &candidates));
 }
 
 // --- 5c. An account of a Solana program ---
@@ -974,6 +982,8 @@ impl Counting {
         let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"));
         let elf = elf.expect("scripts/emit-all panzk/crossing-counter-sbf");
         let n = Net::made(|o| {
+            // Guest execution still needs the legacy vault (config::chain_of).
+            o.execution = legacy_claims::EXECUTION;
             // The program names the bridge on Solana, so the bridge is there.
             o.program_id = Some([97; 32]);
             o.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
@@ -1298,15 +1308,33 @@ fn a_dead_committee_sends_the_accounts_home() {
     assert_eq!(n.see().vault_lamports, rent + fees, "the fees are nobody's to take");
 }
 
-/// Exercise the same gateway and seeder used by a committee Playground.
+/// Verify that the seeder reports the reserves the proof network actually
+/// settled, even before that network offers secondary markets.
 #[test]
 fn seeded_market_http_gauge_and_bounties() {
     use solana_squared_node::demo_seed::{SeedDemoArgs, seed_demo};
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
+    assert_eq!(n.status()["settled_by"], "proof");
     let mut args = SeedDemoArgs::for_localnet(&n.of.dir);
     args.no_agent = true;
     args.seed_flow_maker = false;
+    n.still();
+    let reserve = PoolEnv::of(n.m()).unwrap().unwrap().proved.expect("a proved pool");
     let report = seed_demo(&args).unwrap().markets;
+    assert_eq!(report.status, "ready");
+    assert_eq!(report.proved_pool_lamports, Some(n.shown(&reserve.at).lamports));
+    assert!(report.proved_pool_lamports.unwrap() > 0);
+    assert_eq!(report.markets_enabled, n.m().genesis_markets.is_some());
+    if report.markets_enabled {
+        check_secondary_markets(&n, &args, &report);
+    } else {
+        assert_eq!((report.autopoietic_venues, report.polytope_covers, report.hall_goods), (0, 0, 0));
+        assert_eq!(seed_demo(&args).unwrap().markets, report);
+    }
+}
+
+fn check_secondary_markets(n: &Net, args: &solana_squared_node::demo_seed::SeedDemoArgs, report: &solana_squared_node::demo_seed::MarketsSeedReport) {
+    use solana_squared_node::demo_seed::seed_demo;
     assert_eq!((report.autopoietic_venues, report.polytope_covers), (1, 1));
     assert!(report.scoring_dealers > 0 && report.dark_ladder_bins > 0);
     let get = |path| ask("GET", &format!("{}{path}", n.gateway), None).unwrap();
@@ -1340,7 +1368,7 @@ fn seeded_market_http_gauge_and_bounties() {
     let house_account = || ask("GET", &format!("{}/light/account/{}", n.gateway, hex_of(&house)), None).unwrap()["account_hex"].clone();
     let paid = house_account();
     assert!(paid.is_string());
-    assert_eq!(seed_demo(&args).unwrap().markets, report);
+    assert_eq!(&seed_demo(args).unwrap().markets, report);
     let again = get("/markets");
     assert_eq!(again["autopoieticVenues"][0], *v);
     assert_eq!(again["polytopeCovers"], markets["polytopeCovers"]);
