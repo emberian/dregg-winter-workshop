@@ -3,6 +3,7 @@ import PanZk.Zkvm.TransparentMachineChild
 import PanZk.Zkvm.TransparentHidingOpening
 import PanZk.Zkvm.SolanaSquaredMosaicLeg
 import PanZk.Zkvm.SolanaSquaredRvCfgLeg
+import PanZk.Zkvm.CpiJoin
 import PanZk.Zkvm.LastProofHashing
 import PanZk.Zkvm.SemVmLinkChecks
 
@@ -69,6 +70,7 @@ def emitBook (dir : String) : IO Unit := do
 /-- `panzk-verifier-emit <dir> <shape dir>..`: the verifier to `dir`, and to each shape's directory its descriptor. -/
 def main (args : List String) : IO Unit :=
   match args with
+  | ["--cpi-join", dest] => SolanaSquared.CpiJoin.emit dest
   | ["--hiding", dir] => do writeChild dir (← TransparentHiding.childOf dir)
   | ["--mosaic-leg", source, states, dest] => do
     let some n := states.toNat? | throw (IO.userError "expected a state word count")
