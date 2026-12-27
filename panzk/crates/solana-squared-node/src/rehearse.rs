@@ -447,6 +447,7 @@ impl Plan {
     fn keygen(&self, net: &Path, at: &Programs) -> Result<KeygenOptions, String> {
         let members = if self.producers.is_empty() { self.of("committee-") } else { self.producers.len() as u32 };
         let made = KeygenOptions::new(net);
+        let slot_len = self.slot_len.unwrap_or(if self.producers.is_empty() { made.slot_len } else { 1 });
         Ok(KeygenOptions {
             name: self.name.clone(),
             committee_size: members,
@@ -463,9 +464,10 @@ impl Plan {
             agent_lamports: if self.rich { crate::agent::DESK_LAMPORTS } else { 0 },
             program_id: Some(at.vault),
             exit_verifier: Some(at.verifier),
-            slot_len: self.slot_len.unwrap_or(if self.producers.is_empty() { made.slot_len } else { 1 }),
+            slot_len,
             lease_slots: self.lease_slots,
-            unbond_slots: self.lease_slots,
+            // A lease may be longer than an epoch, for a turn of one, and the time that a stake stays bound may not.
+            unbond_slots: self.lease_slots.min(crate::cli::most_unbond(slot_len)),
             wind_slots: self.wind_slots,
             producers: self.producers.clone(),
             slot_orders: self.kind == Kind::Samasika,

@@ -1043,6 +1043,11 @@ const MEAN_GAP: u64 = 40;
 /// older than this: with a lease of 100 slots one gap in twelve was longer, and one deposit in it stopped the vault for good.
 const GAPS_OF_A_LEASE: u64 = 75;
 const UNBOND_SLOTS: u64 = 50;
+
+/// The most of Solana's slots that a stake may stay bound after it is asked back: an account says behind whom a stake stood for four epochs, so the vault opens with less than one alone.
+pub(crate) fn most_unbond(slot_len: u64) -> u64 {
+    dsig_solana_wire::samasika::EPOCH_SLOTS.saturating_mul(slot_len) - 1
+}
 /// Slots of L1 in one of the ledger's: a second where L1's take 200 ms, 1.2 s at the 0.24 s of Devnet and 2 s at 0.4 s. Lean `designDelay` is four of the ledger's.
 const SLOT_LEN: u64 = 5;
 const MAX_SEQS: u64 = 256;
@@ -1380,6 +1385,9 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             "a lease of {} slots on a cluster: an entry of Solana's queue may wait for no longer, or the vault takes no batch any more, and a batch takes minutes. It is at least {LEAST_LEASE_ON_A_CLUSTER}",
             o.lease_slots
         ));
+    }
+    if o.unbond_slots > most_unbond(o.slot_len) {
+        return Err(format!("a stake that stays bound for {} slots: the vault opens with less than an epoch alone, which is at most {} where a slot of the ledger has {}", o.unbond_slots, most_unbond(o.slot_len), o.slot_len));
     }
     // Their ports are between the watchtower's and the members'.
     if o.producers.len() > 7 || o.producers.contains(&0) {

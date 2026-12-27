@@ -501,6 +501,22 @@ fn a_build_says_whether_its_nodes_can_lie() {
     assert_eq!(crate::BUILD == crate::LIAR, cfg!(feature = "liars"));
 }
 
+/// A network whose lease is longer than an epoch, which a turn needs, has a vault that opens: its stakes are bound for less than one. With a short lease they are bound as long as it.
+#[test]
+fn a_lease_may_be_longer_than_an_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = |more: &str| {
+        let many = PLAN.replace("[solana]", &format!("kind = \"samasika\"\nproducers = [30, 25, 25, 20]\nslot_len = 2\n{more}\n[solana]")).replace("\"watchtower\"", "\"producer-1..3\", \"watchtower\"");
+        let p = plan(dir.path(), &many).unwrap();
+        p.keygen(&dir.path().join("net"), &Programs { vault: [1; 32], verifier: [2; 32] }).unwrap()
+    };
+    let epoch = 2 * dsig_solana_wire::samasika::EPOCH_SLOTS;
+    let long = options("lease_slots = 5000000");
+    assert!(long.lease_slots > epoch && long.unbond_slots == epoch - 1);
+    let short = options("lease_slots = 9000");
+    assert_eq!((short.lease_slots, short.unbond_slots), (9_000, 9_000));
+}
+
 /// The slot that Solana goes on in is of the next epoch by the ledger's own reckoning, a little after its beginning, wherever in an epoch it was.
 #[test]
 fn solana_goes_on_after_the_turn() {
