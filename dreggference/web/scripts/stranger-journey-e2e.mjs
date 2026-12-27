@@ -224,7 +224,7 @@ try {
   await page.getByRole("navigation", { name: "Quick actions" }).getByRole("link", { name: /^Open (passkey )?wallet$/ }).click();
   await page.getByRole("button", { name: "Open an account here", exact: true }).click();
   await page.getByRole("link", { name: "Your wallet", exact: true }).waitFor();
-  await fundedAccount(page, net, net.oneTime ? 0.012005 : 0, TIMEOUT_MS);
+  await fundedAccount(page, net, 0.012005, TIMEOUT_MS);
   const hasVaultInPage = await page.evaluate(() => Boolean(localStorage.getItem("solana2-cipherclerk/2/vault")));
   assert.equal(hasVaultInPage, true, "embedded in-page wallet vault must be created in incognito storage (zero extension)");
   step("created embedded in-page Cipherclerk wallet with zero browser extension");
@@ -313,12 +313,10 @@ try {
     await page.goto(`${siteUrl}/#/you/notes`);
     const cashCard = panel("Manage private notes");
     await cashCard.waitFor();
-    if (net.oneTime) {
-      await cashCard.getByRole("button", { name: "Add SOL", exact: true }).click();
-      await cashCard.getByLabel("Amount").fill("0.012");
-      const added = await clickOutcome(cashCard, "Add to your private balance");
-      assert.equal(added.is, "done", added.text);
-    }
+    await cashCard.getByRole("button", { name: "Add SOL", exact: true }).click();
+    await cashCard.getByLabel("Amount").fill("0.012");
+    const added = await clickOutcome(cashCard, "Add to your private balance");
+    assert.equal(added.is, "done", added.text);
     const notes = panel("Your notes");
     const show = notes.getByRole("button", { name: "Show my notes", exact: true });
     const first = notes.locator("li:not([data-spent]) strong").first();
@@ -331,7 +329,7 @@ try {
     await flowPanel.waitFor();
     const submitBtn = flowPanel.getByRole("button", { name: "Submit private order", exact: true });
     await page.locator('svg[aria-label="Order limits by price"] circle.viz-knot').nth(1).click();
-    const gives = net.oneTime ? DEMO_BUY_SOL : "1";
+    const gives = DEMO_BUY_SOL;
     await page.getByLabel("Amount to split").fill(gives);
     await submitBtn.waitFor();
     await until("executable order", () => submitBtn.isEnabled());

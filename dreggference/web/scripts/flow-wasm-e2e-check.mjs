@@ -58,7 +58,7 @@ const APART = { "cross-origin-opener-policy": "same-origin", "cross-origin-embed
 let SITE;
 const plays = {
   "/node/network": () => ({ name: "Flow check", rpc: SITE + "/solana", sequencer: SITE + "/node", bridge: fill(32, 97), vault: light.anchor.slice(16, 80), chain: fill(50, 11), instance, anchor: light.anchor,
-    oneTime: false, notes: true, flow: { ...market, keeper: "sequencer" } }),
+    settledBy: "proof", oneTime: true, notes: true, flow: { ...market, keeper: "sequencer" } }),
   "/node/status": () => ({ role: "light_client", epoch: 0, certified_seq: Number(header.seq), l1_slot: 1, shows_settled: false, vault: null, producers: null, sealed: null }),
   "/node/state": () => ({ batches: String(BigInt(header.seq) + 1n), slot: "42", commitment: header.postState, light: light.package, of: null, pool: null, window: [], cleared: null }),
   "/node/relays": () => ({ relays: 0 }),
@@ -131,7 +131,8 @@ async function opened(browser, who, unprepared) {
   page.on("response", r => { if (r.status() >= 400) errors.push(`${who}: ${r.status()} ${r.url()}`); });
   await page.goto(SITE + "/");
   assert.equal(await page.evaluate(() => crossOriginIsolated && typeof SharedArrayBuffer === "function"), true, "the page has shared memory");
-  await page.getByRole("button", { name: "Open wallet", exact: true }).click();
+  await page.getByRole("link", { name: "Open wallet", exact: true }).click();
+  await page.getByRole("button", { name: "Open an account here", exact: true }).click();
   await page.getByRole("link", { name: "Your wallet" }).waitFor();
   // As any page finds it: by the Wallet Standard.
   const address = await page.evaluate(async () => {

@@ -49,20 +49,11 @@ async function person(who, at, phone = false) {
     if (await locator.first().isVisible()) return true;
     const no = page.locator(".outcome[data-is=failed]:not(:empty)"); if (await no.count()) { await shot("fails"); throw new Error(`${who}: ${what}: the page says: ${await no.first().innerText()}`); }
   });
-  // Where notes hold the money, the page of the markets makes the public account and puts test money into it.
   const opens = async () => {
     await go("you");
-    const wallet = page.locator("header.top").getByRole("button", { name: "Open wallet", exact: true });
     await page.getByRole("button", { name: "Open an account here", exact: true }).waitFor();
-    if (!await wallet.count()) {
-      await press("Open an account here");
-      return shows(page.locator(".balance"), "an account");
-    }
-    await go("markets");
-    await page.locator('.object-list a[href^="#/markets/hall/"]').first().click();
-    const account = page.getByRole("region", { name: "Your account", exact: true });
-    await press("Get test money", account);
-    await shows(account.getByText("3 SOL", { exact: true }), "test money");
+    await press("Open an account here");
+    await shows(page.locator(".balance"), "an account");
   };
   return { who, page, sent, press, go, shot, shows, opens };
 }

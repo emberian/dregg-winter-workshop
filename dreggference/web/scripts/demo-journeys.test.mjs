@@ -172,22 +172,12 @@ async function visitor(t, who, all, { key } = {}) {
     if (t.name.startsWith("account:")) assert.ok(visible < 1000, "address and recovery took " + visible + " ms");
     await page.locator("dt", { hasText: /^Public account$/ }).waitFor(batch);
     const opened = Date.now() - began;
-    const initial = net.oneTime ? BigInt((await ask("/faucet")).lamports) : 0n;
-    if (net.oneTime) {
-      assert.ok(initial > 0n, "the public faucet offers SOL");
-      await until(who + " receives " + sol(initial), () => holds(initial));
-    } else if (net.notes) await page.getByText("Two notes were paid to a new address of this wallet.").waitFor(batch);
+    const initial = BigInt((await ask("/faucet")).lamports);
+    assert.ok(initial > 0n, "the public faucet offers SOL");
+    await until(who + " receives " + sol(initial), () => holds(initial));
     assert.ok(await page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault") !== null), "the wallet is kept in this browser");
     t.diagnostic(`${who}: the account was there ${(opened / 1000).toFixed(1)} s after the press${net.notes ? `, the faucet paid ${((Date.now() - began) / 1000).toFixed(1)} s after it` : ""}`);
     return initial;
-  };
-  /** Public test money, from one press on a venue's page: 3 SOL and 500 of the token. */
-  const money = async () => {
-    if (net.oneTime) return; // account() already checked the public grant
-    await go("markets");
-    await page.locator('.object-list a[href^="#/markets/clmm/"]').first().click();
-    await panel("Your account").getByRole("button", { name: "Get test money" }).click();
-    await panel("Your account").locator("dd", { hasText: /^3 SOL$/ }).waitFor(batch);
   };
   /** The visitor's address on Solana, as the accounts page shows it. */
   const addresses = async () => {
@@ -205,7 +195,7 @@ async function visitor(t, who, all, { key } = {}) {
   };
   /** Something the visitor pressed did not work: the row says what the page says. */
   const noFailure = async () => { const bad = page.locator("main .outcome[data-is=failed]:not(:empty)"); if (await bad.count()) throw new Error(`${who}: ${await bad.first().innerText()}`); };
-  const v = { holds, noFailure, who, page, context, panel, go, said, settled, account, money, addresses, end, refused };
+  const v = { holds, noFailure, who, page, context, panel, go, said, settled, account, addresses, end, refused };
   all.push(v);
   return v;
 }
@@ -335,9 +325,9 @@ row("credential: a test credential, a vote that is counted, and a claim that is 
 
 row("link: SOL sent by a link, taken by a browser that has nothing, seen on its accounts page, and sent to Solana", async (t, visitor) => {
   const a = await visitor("sender"), b = await visitor("receiver");
-  await a.account(); await a.money();
+  await a.account();
   await a.go("you/pay");
-  const amount = net.oneTime ? "0.005" : "0.25";
+  const amount = "0.005";
   await a.page.getByLabel("Amount").first().fill(amount);
   await a.page.getByRole("button", { name: "Make the link", exact: true }).click();
   await a.page.getByText("Your link is ready").waitFor(batch);
@@ -351,28 +341,18 @@ row("link: SOL sent by a link, taken by a browser that has nothing, seen on its 
   await b.page.getByRole("button", { name: `Take ${amount} SOL`, exact: true }).click();
   await b.page.getByRole("heading", { level: 1, name: `You received ${amount} SOL` }).waitFor(batch);
   assert.deepEqual((await b.page.evaluate(() => window.__titles)).filter(h => /empty|Nothing|cannot/.test(h)), [], "a link that holds SOL is never called empty on the way");
-  const { solana } = await b.addresses();
-  if (net.oneTime) await until("receiver holds the link amount", () => b.holds(5_000_000n));
-  else {
-    // Where public accounts have an ordinary key, a link is taken into the wallet's second account. Its balance is on the accounts page, with the way out.
-    const had = await lamportsOnSolana(solana);
-    await b.page.getByRole("heading", { name: "Payments and apps" }).waitFor();
-    await b.page.locator("p.amount", { hasText: /^0\.25 SOL$/ }).waitFor();
-    await b.said(b.page.locator("main"), "Send it to Solana", /on its way to your address on Solana/);
-    await until("Solana has what the receiver sent out", async () => await lamportsOnSolana(solana) - had === 249_995_000);
-    await b.page.locator("dt", { hasText: "Solana balance" }).locator("xpath=following-sibling::dd[1]").getByText("0.249995 SOL").waitFor();
-  }
+  await until("receiver holds the link amount", () => b.holds(5_000_000n));
   await a.end(); await b.end();
 });
 
 row("withdraw: SOL from the public account to an address on Solana", async (t, visitor) => {
   const v = await visitor("owner"), { page } = v;
-  await v.account(); await v.money();
+  await v.account();
   const { solana } = await v.addresses(), had = await lamportsOnSolana(solana);
   await v.go("you/pay");
   await page.getByRole("button", { name: "Withdraw", exact: true }).first().click();
-  const amount = net.oneTime ? 10_000_000n : 100_000_000n;
-  await page.getByLabel("Amount").first().fill(net.oneTime ? "0.01" : "0.1");
+  const amount = 10_000_000n;
+  await page.getByLabel("Amount").first().fill("0.01");
   await page.getByLabel("Solana address").first().fill(solana);
   await page.locator("main .go button", { hasText: "Withdraw" }).first().click();
   await until("Solana has what was withdrawn", async () => { await v.noFailure(); return BigInt(await lamportsOnSolana(solana) - had) === amount; });
@@ -384,7 +364,7 @@ row("name: a name is taken, and somebody with no wallet finds its account by it"
   if (!net.names) return t.skip("this network has no names");
   if (!await supports("directory")) return t.skip("no L1 proof for wallet name registration");
   const a = await visitor("owner"), c = await visitor("reader"), name = "gate" + Date.now().toString(36);
-  await a.account(); await a.money();
+  await a.account();
   await a.go("apps/names");
   const own = a.panel("Take a name"), field = at => at.locator("input:not([type=checkbox])").first();
   await field(own).fill(name);
@@ -403,7 +383,7 @@ row("agent: a letter to an agent that nobody has the key of, its inbox closed, a
   const agents = net.agents ? await ask("/agents") : [], agent = agents.find(a => a.mind?.is === "brain" && a.mind.name === "letters" && BigInt(a.treasury) > BigInt(a.reserve));
   if (!agent) return t.skip("this network has no funded agent that reads letters");
   const v = await visitor("writer"), { page, panel } = v, now = async () => (await ask("/agents")).find(a => a.address === agent.address);
-  await v.account(); await v.money();
+  await v.account();
   await v.go("apps");
   await page.locator(`.object-list a[href="#/apps/agent/${base58(agent.address)}"]`).click();
   await panel("Spending limits").waitFor();
@@ -521,28 +501,6 @@ row("crossing: SOL of the wallet's own address on Solana moved in, and moved bac
   await v.end();
 });
 
-row("pool: an order by hand to the public pool, at the price the page quoted or better", async (t, visitor) => {
-  if (!net.markets || net.oneTime) return t.skip("this network's pool takes private orders alone");
-  const v = await visitor("trader"), { page } = v, at = base58((await ask("/state")).of.pool.slice(0, 64));
-  // A visitor who opened an account elsewhere and comes here with nothing gets the funds here, once.
-  await v.account();
-  await v.go("markets/pool/" + at);
-  const funds = page.getByRole("button", { name: "Get test funds", exact: true });
-  await funds.click();
-  await until("the account has the test funds", async () => { await v.noFailure(); return /^3 SOL$/.test(await v.panel("Your public account").locator("dd").first().innerText().catch(() => "")); });
-  await until("they are offered once", async () => await funds.count() === 0);
-  const mine = v.panel("Your public account").locator("dd").nth(1), held = async () => Number((await mine.innerText()).replace(/[^\d.]/g, ""));
-  await mine.waitFor();
-  const had = await held();
-  await page.getByLabel("Give", { exact: true }).fill("0.5");
-  const least = Number((await page.locator("dt", { hasText: "Minimum received" }).locator("xpath=following-sibling::dd[1]").innerText()).match(/[\d,.]+/)[0].replaceAll(",", ""));
-  assert.ok(least > 0, "the page quotes the order");
-  await page.getByRole("button", { name: "Place the order", exact: true }).click();
-  await until("the order is filled", async () => { await v.noFailure(); return await held() > had; });
-  assert.ok(await held() - had >= least, `at least the ${least} that the page promised`);
-  await v.end();
-});
-
 row("ladder: a lot bought from the price ladder at the price quoted, and sold back to it", async (t, visitor) => {
   const markets = async () => await ask("/markets"), m0 = net.markets ? await markets() : undefined;
   const ladder = async () => (await markets()).darkLadder, before = m0?.darkLadder;
@@ -561,7 +519,7 @@ row("ladder: a lot bought from the price ladder at the price quoted, and sold ba
     return t.skip("no L1 proof for darkLadder");
   }
   const v = await visitor("trader"), { page } = v, desk = v.panel("Sweep lots");
-  await v.account(); await v.money();
+  await v.account();
   await v.go("markets/dark-ladder/" + base58(before.address));
   if (net.settledBy === "proof") {
     assert.equal(
@@ -599,7 +557,7 @@ row("liquidity: a share of a venue's liquidity bought with the page's wallet, an
     return t.skip("no L1 proof for liquidity shares");
   }
   const v = await visitor("provider"), { page } = v, desk = v.panel("$DREGG Liquidity & Dependency Gauges");
-  await v.account(); await v.money();
+  await v.account();
   await page.getByRole("button", { name: "Liquidity & rewards", exact: true }).click();
   await desk.getByLabel(/Shares to mint/).fill("1");
   await desk.getByRole("button", { name: "Buy these shares", exact: true }).click();
@@ -624,7 +582,7 @@ const pictures = (...before) => shots ? [...before, shots] : [], minutes = ["--m
 const script = (name, lacks, run) => test(name, { skip: !runs(name.split(":")[0]), timeout: 4 * T }, async t => { const no = await lacks(); if (no) return t.skip(no); await run(); });
 /** The network that the site itself has under `at`. */
 const served = async at => (await fetch(SITE + at + "/node/network").then(r => r.json()).catch(() => undefined))?.ok;
-const oneTime = async () => !net.oneTime ? "the accounts of this network have an ordinary key" : (await served(""))?.vault !== net.vault && "the site does not have this network at /node";
+const elsewhere = async () => (await served(""))?.vault !== net.vault && "the site does not have this network at /node";
 
 row("private: SOL swapped for the token out of private notes, and what came of it is in the wallet's private balance", async (t, visitor) => {
   if (!net.notes || !net.flow) {
@@ -652,11 +610,9 @@ row("private: SOL swapped for the token out of private notes, and what came of i
     const notes = await page.locator("ul.notes > li:not([data-spent]) strong").allInnerTexts();
     return { sol: noteTotal(notes, "SOL"), token: noteTotal(notes, "tUSD") };
   };
-  if (net.oneTime) {
-    await page.getByRole("button", { name: "Add SOL", exact: true }).click();
-    await page.getByLabel("Amount").first().fill("0.015");
-    await page.getByRole("button", { name: "Add to your private balance" }).click();
-  }
+  await page.getByRole("button", { name: "Add SOL", exact: true }).click();
+  await page.getByLabel("Amount").first().fill("0.015");
+  await page.getByRole("button", { name: "Add to your private balance" }).click();
   const had = await until("a private SOL note", async () => { const b = await balance(); return b.sol >= 15_000_000n && b; });
   await page.getByRole("link", { name: "Trade with private notes" }).click();
   const trade = v.panel("Private order");
@@ -704,9 +660,7 @@ row("private: SOL swapped for the token out of private notes, and what came of i
 test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T, concurrency: 4 }, async t => {
   if (!net.markets) return t.skip("this network has no markets");
   const m = await ask("/markets");
-  const venues = net.oneTime
-    ? [m.clmm?.proofMode === "l1_proof" && "pool", m.books?.some(b => b.proofMode === "l1_proof") && "books"].filter(Boolean)
-    : ["hall", "pool", "books", "claims"];
+  const venues = [m.clmm?.proofMode === "l1_proof" && "pool", m.books?.some(b => b.proofMode === "l1_proof") && "books"].filter(Boolean);
   if (!venues.length) return t.skip("no proof-settled markets on this network");
   // One visitor for each venue, at once, as `markets-check.mjs` has them: a row for each.
   const ends = await Promise.allSettled(venues.map(which => t.test(which, () => check("markets-check.mjs", "--node", NODE, "--site", SITE, "--only", which, ...pictures("--shots")))));
@@ -718,9 +672,9 @@ script("bridge: a funding order for each chain and asset, and the least that the
 script("gauge: what shares of a funded venue redeem for, as the node quotes it", async () => !(net.markets && (await ask("/markets")).autopoieticVenues?.some(v => BigInt(v.totalShares) > 0n)) && "this network has no funded venue",
   () => check("lp-check.mjs", SITE, NODE));
 script("studio: a piece is minted, checked, one trait of it shown, and given away by a name", async () => !(net.studio && net.names && await supports("studio") && await supports("directory")) && "no L1 proof for minting and wallet name registration", () => check("studio-check.mjs", "--site", SITE, "--node", NODE, ...minutes, ...pictures("--shots")));
-script("notes: SOL paid into notes, swapped, sent to Solana, and found again by the recovery code", async () => await oneTime() || !flowProof(await ask("/state")) && "the notes account lacks an L1 proof for swaps", () => check("notes-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
-script("payments: links, requests, withdrawals and a passkey's account, among five visitors", oneTime, () => check("journey-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
-script("keys: no page takes a wallet's key away before its owner has the recovery code", async () => await oneTime() || !await served("/play") && "the site has no second network at /play", () => check("keys-check.mjs", SITE, ...pictures()));
+script("notes: SOL paid into notes, swapped, sent to Solana, and found again by the recovery code", async () => await elsewhere() || !flowProof(await ask("/state")) && "the notes account lacks an L1 proof for swaps", () => check("notes-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
+script("payments: links, requests, withdrawals and a passkey's account, among five visitors", elsewhere, () => check("journey-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
+script("keys: no page takes a wallet's key away before its owner has the recovery code", async () => await elsewhere() || !await served("/play") && "the site has no second network at /play", () => check("keys-check.mjs", SITE, ...pictures()));
 
 test("senders: the node reads each request that the pages of treasuries, bounties, agents, verifiers and ledgers below make", { skip: !runs("senders") }, async () => {
   const { prepare } = await import("../src/lib/protocol_actions.ts"), { vaultDescriptor } = await import("../src/lib/ledger_objects.ts");

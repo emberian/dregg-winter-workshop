@@ -11,8 +11,8 @@ import { Glance } from "./pace";
 import { Reference, Sent, When } from "./parts";
 
 /** What a batch did, in a line. A network with more than accounts that pay (`pays`) has other transactions too. */
-export const did = ({ did: d }: Row, pays: boolean) => [
-  d.payments && some(d.payments, pays ? "payment" : "transaction"), d.exits && `${some(d.exits, "withdrawal")}, ${sol(d.lamports_out)}`, d.deposits && `${some(d.deposits, "deposit")}, ${sol(d.lamports_in)}`,
+export const did = ({ did: d }: Row) => [
+  d.payments && some(d.payments, "payment"), d.exits && `${some(d.exits, "withdrawal")}, ${sol(d.lamports_out)}`, d.deposits && `${some(d.deposits, "deposit")}, ${sol(d.lamports_in)}`,
   d.opened && some(d.opened, "account") + " opened", d.keys && some(d.keys, "key") + " replaced", d.returned && some(d.returned, "deposit") + " returned"].filter(Boolean).join("; ") || "No transactions";
 
 /** From when a batch was due to be made until Solana settled it. */
@@ -47,7 +47,7 @@ export function Batches(p: { chain: Chain }) {
     <Show when={rows().length}><section class="panel" aria-label="Batches">
       <table class="stacks batches"><thead><tr><th scope="col">Batch</th><th scope="col">Made</th><th scope="col">Activity</th><th scope="col">Solana usage</th><th scope="col">Settlement</th></tr></thead>
         <tbody><For each={rows()}>{r => <tr>
-          <td data-name="Batch"><a href={"#/network/batch/" + r.seq}>{count(r.seq)}</a></td><td data-name="Made"><When at={r.made_at} chain={chain} slot={r.made_slot} slotMs={h().slot_ms} /></td><td data-name="Activity">{did(r, chain.network()?.oneTime !== false)}</td>
+          <td data-name="Batch"><a href={"#/network/batch/" + r.seq}>{count(r.seq)}</a></td><td data-name="Made"><When at={r.made_at} chain={chain} slot={r.made_slot} slotMs={h().slot_ms} /></td><td data-name="Activity">{did(r)}</td>
           <td data-name="Solana usage"><Show when={r.settled} fallback="–">{s => <>{some(s().transactions, "transaction")}, {round(s().units)} units</>}</Show></td>
           <td data-name="Settlement"><Show when={r.settled} fallback={chain.settles(r.seq).done ? "Settled" : <span class="waits">{waits(r)}</span>}>{s => <Sent chain={chain} of={s().signature}>{took(r, h().slot_ms) === undefined ? "Settled" : "Settled in " + lasts(took(r, h().slot_ms)!)}</Sent>}</Show></td></tr>}</For></tbody></table>
       <Show when={rows().at(-1)!.seq > 0}><div class="more"><Go of={more} name="Show older batches" busy="Reading…" quiet /></div></Show>

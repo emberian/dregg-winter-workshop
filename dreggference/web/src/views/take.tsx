@@ -45,7 +45,7 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
   return <div class="narrow alone">
     <Switch fallback={<><h1>A payment for you</h1><p class="empty" role="status">Looking it up…</p></>}>
       <Match when={!ok()}><h1>This link is incomplete</h1><p class="lead">Ask the sender for the complete link.</p></Match>
-      <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">{chain.network()?.oneTime ? "You can send it on or withdraw it to Solana." : "It is in your wallet’s second account, for payments and apps. Open your accounts to check the balance or withdraw it to Solana."}</p><p><a class="button primary" href="#/you">Open your account</a></p>
+      <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">You can send it on or withdraw it to Solana.</p><p><a class="button primary" href="#/you">Open your account</a></p>
         <Show when={!session.hasExtension() && ofPasskey() !== undefined}><p class="fine">{ofPasskey() ? "Use the same passkey to reopen your account." : "Save the recovery code in Keys and recovery before clearing this browser’s data."}</p></Show></>}</Match>
       <Match when={there() && !taking() && !enabled()}><h1>A payment for you</h1><p role="status">Connect an account on this network while the vault is open to claim it.</p></Match>
       <Match when={there()}>{n => <><h1>Somebody sent you {sol(n())}</h1>

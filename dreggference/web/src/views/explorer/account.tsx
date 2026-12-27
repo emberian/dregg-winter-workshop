@@ -132,7 +132,7 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
             ...(s().shell ? [["Crossing", `Departure ${s().shell!.number}: ${s().shell!.phase === "away" ? "it left Solana and has not come back" : "it is back on Solana"}`]] : [])] as Fact[]} />}</Match></Switch>
           <Show when={!crossing.error && side()?.solana && a() && !side()?.shell}><p class="fine">The two are separate accounts that share an address. SOL moves between them only by a deposit or a withdrawal.</p></Show></Panel>
       </div></div>
-      <AccountReference item={item()} privateOnly={chain.network()?.oneTime} address={key()!} />
+      <AccountReference item={item()} address={key()!} />
     </Show>
   </>;
 }
@@ -166,11 +166,12 @@ const RESULTS: Partial<Record<Thing["kind"] | "account", Result>> = {
 // transaction template: roots and u64s must survive the wallet's own serializer.
 type Request = [path: string, instructions: string, guide: string, file?: string];
 const order = "Use act = order with venue, owner_key, signer_pubkey_hex, sell, amount, least, fee, until and signature_hex. The optional limit is a decimal string.";
-const fission = "Use kind = fission_order with owner_key, signer_pubkey_hex, sell, amount, least, fee, until and signature_hex.";
+const NOTES: Request = ["/swap", "Send venueId, until, spend, flowCiphertext, flowAdmit, epochKey, payout and any change or admission. Where of.exit.legs in GET /state is true, keeperCap is required, and every producer reads your side, size and limit. Elsewhere omit it for owner collection and later submit the proof and both notes to /flow-settle. Sharing keeperCap reveals your terms.", "trading/a-private-order", "flow-order"];
 const REQUESTS: Record<Thing["kind"], Request> = {
-  pool: ["/submit", fission, "http-api/actions", "pool-order"],
+  // The pool trades with the orders of private notes alone.
+  pool: NOTES,
   proved: ["/state", "Read the one-time-key pool under provedPool if the node advertises it. Public pool orders require a signer.", "http-api/actions"],
-  notes: ["/swap", "Send venueId, until, spend, flowCiphertext, flowAdmit, epochKey, payout and any change or admission. Where of.exit.legs in GET /state is true, keeperCap is required, and every producer reads your side, size and limit. Elsewhere omit it for owner collection and later submit the proof and both notes to /flow-settle. Sharing keeperCap reveals your terms.", "trading/a-private-order", "flow-order"],
+  notes: NOTES,
   clmm: ["/market", order + " For liquidity, use mint_range, burn_range or collect_range instead.", "trading/a-whole-trade", "order"],
   book: ["/market", order + " To post or remove an offer use act = quote with book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until and signature_hex.", "trading/the-acts", "order"],
   hall: ["/market", "For a public order use act = basket with signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee and signatures. Slot sealing uses POST /submit with kind = submit_blind_order, lane_hex and order_wire_hex.", "trading/the-acts", "basket"],
@@ -189,14 +190,9 @@ const REQUESTS: Record<Thing["kind"], Request> = {
   child: ["/child", "Read the state of this child by its number.", "ledgers"],
 };
 
-function AccountReference(p: { item: Thing | undefined; privateOnly: boolean | undefined; address: string }) {
+function AccountReference(p: { item: Thing | undefined; address: string }) {
   const proof = () => RESULTS[p.item?.kind ?? "account"];
-  const request = () => {
-    if (!p.item) return;
-    if (p.item.kind !== "pool") return REQUESTS[p.item.kind];
-    if (p.privateOnly === undefined) return;
-    return p.privateOnly ? REQUESTS.notes : REQUESTS.pool;
-  };
+  const request = () => p.item && REQUESTS[p.item.kind];
   const http = () => {
     const r = request();
     if (!r) return `curl -fsS "$NODE/light/account/${p.address}"`;

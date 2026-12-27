@@ -29,7 +29,7 @@ export function Glance(p: { chain: Chain; of: Home; settled: number }) {
   const [at, setAt] = createSignal<number>();
   const caption = createMemo(() => {
     const index = at(), selected = index === undefined ? undefined : bars()[index];
-    if (selected) return `Batch ${count(selected.r.seq)} took ${lasts(selected.ms)}. ${did(selected.r, p.chain.network()?.oneTime !== false)}`;
+    if (selected) return `Batch ${count(selected.r.seq)} took ${lasts(selected.ms)}. ${did(selected.r)}`;
     const ms = medianMs(bars());
     return ms === undefined ? "" : `Median ${lasts(ms)} across ${bars().length} batches`;
   });

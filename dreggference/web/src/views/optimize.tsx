@@ -121,7 +121,7 @@ function OfferRow(p: { chain: Chain; session: Session; contract: Contract; offer
     const address = p.contract.address, cert = await bytes();
     if (!said_()?.taken || !prize()) throw new Error("The contract changed. Check the offer again.");
     if (!session.me()) await session.start("new");
-    if (chain.network()!.oneTime && !session.view()?.account) await session.act(l => l.open());
+    if (!session.view()?.account) await session.act(l => l.open());
     if (p.contract.address !== address || !said_()?.taken || !prize()) throw new Error("The contract changed. Check the offer again.");
     const entry = await session.actEntry(l => l.improve(address, { circuit: p.offer.circuit, cost: BigInt(p.offer.cost), certificate: cert }), true);
     return entry.moved ? `Circuit installed. You received ${sol(entry.moved)}.` : "Circuit installed.";
@@ -275,8 +275,7 @@ function Offers(p: Page & { contract: Contract }) {
   </Panel>;
 }
 
-// Ledger.fund charges this fee. On networks with a second account, Ledger.#dealer may
-// first top that account up from the public one in a separate, fee-paying transaction.
+// Ledger.fund charges this fee.
 const FUND_FEE = 5_000n;
 const MAX_AMOUNT = (1n << 63n) - 1n;
 type Funding = { principal: bigint; bounty: bigint; key: string };
@@ -346,9 +345,6 @@ function Fund(p: Page & { contract: Contract }) {
           ["Funding fee", sol(FUND_FEE)],
           ["Debit with fee", <strong>{sol(r().principal + r().bounty + FUND_FEE)}</strong>],
         ]} />
-        <Show when={!p.chain.network()?.oneTime}>
-          <p class="fine">Your contracts account pays. If it needs funds, the wallet first transfers the larger of the shortfall or a quarter of your public balance into it. That transfer costs another {sol(FUND_FEE)}.</p>
-        </Show>
         <Show when={r().bounty > 0n}><p class="before">Nobody can reclaim the bounty. If nobody improves the circuit, the funds stay here.</p></Show>
         <p class="fine">Funds in contracts cannot be withdrawn from a frozen vault. <a href="#/docs/replaceable-verifiers/paid-improvement">Funding rules</a></p>
         <Show when={go.state().is !== "busy" && changed()}><p role="alert" class="outcome" data-is="failed">The contract or wallet changed. Review the amounts again.</p></Show>

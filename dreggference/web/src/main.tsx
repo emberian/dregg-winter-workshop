@@ -10,7 +10,7 @@ import { type Session, createSession } from "./session";
 import { type Home, live } from "./explorer";
 import { KINDS, PLACES, type Kind, type Thing, chainHeads, directory, directoryWrite, doors, families, kinds, label, objectHref, recordLink, usableReserves } from "./objects";
 import { medianMs, settlementSeries } from "./views/explorer/pace";
-import { Badge, DepthBar, Metric, MetricStrip, Outcome, SparklineSvg, bad, doing } from "./ui";
+import { Badge, DepthBar, Metric, MetricStrip, SparklineSvg, bad } from "./ui";
 import { Names } from "./views/names";
 import { Tagged } from "./views/links";
 import { Offline } from "./views/node";
@@ -287,14 +287,14 @@ function FirstVisit(p: Context) {
   const swaps = () => directory(chain).all().find(t => t.kind === "notes");
   const steps = createMemo(() => [
     { name: "Open an account", href: "#/you", done: !!session.me() && session.view()?.account != null, says: "A key in this browser, and test SOL from the faucet." },
-    ...(chain.network()?.oneTime ? [{ name: "Deposit from Solana", href: "#/you/crossing", done: did("Added from Solana"), says: "SOL at your Solana address moves into the vault." }] : []),
+    { name: "Deposit from Solana", href: "#/you/crossing", done: did("Added from Solana"), says: "SOL at your Solana address moves into the vault." },
     ...(directoryWrite(chain, "directory") ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name"), says: "Others can pay you by it. Your order for it is sealed until its batch is fixed." }] : []),
     { name: "Make a private note", href: "#/you/notes", done: did("Paid into the private balance"), says: "The deposit is public. What you do with the note is not." },
     { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Collect a private swap"), says: "Everybody in a batch gets one price. Only the sum of the orders is opened." },
     { name: "Withdraw to Solana", href: "#/you/pay", done: did("Sent to Solana", "Shielded exit"), says: "Solana pays once it has checked the proof of the batch." },
   ]);
   const next = () => steps().findIndex(x => !x.done);
-  return <Show when={chain.network()?.oneTime && chain.runs().notes}><section class="first-visit" aria-label="Six steps through the network">
+  return <Show when={chain.runs().notes}><section class="first-visit" aria-label="Six steps through the network">
     <ol><For each={steps()}>{(x, i) => <li data-is={x.done ? "done" : i() === next() ? "next" : undefined}>
       <a href={x.href}><b>{x.name}</b><span>{x.done ? "Done" : x.says}</span></a></li>}</For></ol>
   </section></Show>;
@@ -414,7 +414,6 @@ function App() {
     }
   });
   const studioAt = () => at().slice("studio/".length);
-  const open = doing(() => session.start("new"));
   addEventListener("hashchange", () => { setSearch(false); setRoute(read()); scrollTo(0, 0); });
   addEventListener("keydown", e => {
     if (e.key === "/" && !e.altKey && !e.metaKey && !e.ctrlKey && !document.querySelector("dialog[open]") &&
@@ -455,8 +454,7 @@ function App() {
           }}><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <circle cx="8.5" cy="8.5" r="6" /><path d="M13 13l5 5" /></svg></button>
         </Show>
-        <Show when={session.me()} fallback={<Show when={chain.network()?.oneTime === false} fallback={<a class="button primary" href="#/you">Open wallet</a>}>
-          <button type="button" class="primary" disabled={open.state().is === "busy" || session.opening()} onClick={() => void open.start()}>Open wallet</button></Show>}>
+        <Show when={session.me()} fallback={<a class="button primary" href="#/you">Open wallet</a>}>
           {me => <a class="button account-link" href="#/you" title={me().address} aria-label="Your wallet">{short(me().address, 4, 4)}</a>}</Show>
       </div>
     </header>
@@ -467,7 +465,6 @@ function App() {
         </div>
       </Show>
       <Show when={proverPhase() === "proving"}><p role="status" class="banner news">Creating a proof on this device…</p></Show>
-      <Outcome of={open} />
       <Show when={missing()}><p class="banner" role="alert">A part of this page did not load, because the server did not answer. It is asked for again. If nothing happens, reload the page.</p></Show>
       <Show when={bad(chain.light()) ? builds() : undefined}>{b => <p class="banner" role="alert">This page cannot check what {chain.network()?.name ?? "the network"} signed last, so parts of it will fail or stay empty. Its checking code is of build <span class="mono">{b().page}</span> and the node runs <span class="mono">{b().node}</span>: one may not read the other’s formats. Reload the page. If this stays, the site is of another release than the network. <a href="#/network/node">Builds and header check</a></p>}</Show>
       <Show when={chain.link().is === "down" && chain.state()}><p class="banner" role="status">The network does not answer at the moment. This page keeps trying, and shows what it read last.</p></Show>

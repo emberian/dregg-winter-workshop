@@ -100,13 +100,6 @@ function Holdings(p: Personal & { me: Me }) {
   const account = () => good(session.view()?.account);
   const here = () => account()?.plain ? me.publicKey : key.error ? undefined : key();
   const show = doing(() => session.show());
-  // The wallet's second account, where public accounts have an ordinary key: links, contracts and agents pay into it and are paid from it, by one-time keys.
-  // The wallet moves SOL into it and takes links into it, so its balance belongs beside the public one, and not behind a press.
-  const [second, { refetch: again }] = createResource(() => !chain.network()?.oneTime ? me.address + chain.state()?.batches : undefined, async () => {
-    const ledger = session.ledger(), lamports = await ledger.dealt().catch(() => undefined);
-    return lamports === undefined ? undefined : { lamports, address: await ledger.dealsAt() };
-  });
-  const out = doing(async () => { const told = await session.act(l => l.takeDealt()); void again(); return told || "It is on its way to your address on Solana."; });
   const notes = createMemo(() => {
     const totals = new Map<string, bigint>();
     if (session.showing()) for (const note of session.view()?.notes ?? [])
@@ -157,14 +150,8 @@ function Holdings(p: Personal & { me: Me }) {
           ["Address", <Copy text={me.address} what="your Solana address" />],
           ["Solana balance", <Show when={good(session.view()?.solana)} fallback={bad(session.view()?.solana) ?? "Reading…"}>{/* An element: Show runs a child that is a bare value once, and it never changes after. */ s => <>{sol(s().balance)}</>}</Show>],
         ]} />
-        <Show when={second.latest}>{a => <>
-          <h3>Payments and apps</h3>
-          <p class="amount">{sol(a().lamports)}</p>
-          <p class="fine">A second account of your wallet. Payment links that you make or take, contracts and agents are paid from it and pay into it. Everybody can see it. <a href={"#/network/account/" + base58(a().address)}>History</a></p>
-          <Go of={out} name="Send it to Solana" busy="Sending…" quiet disabled={a().lamports <= FEE} />
-        </>}</Show>
       </Panel>
-      <Positions chain={chain} session={session} objects={objects} here={here()} deals={second.latest?.address} />
+      <Positions chain={chain} session={session} objects={objects} here={here()} />
     </div>
     <div class="stack">
       <Unsaved session={session} holds={(!!account()?.mine && (account()?.lamports !== "0" || account()?.tokens !== "0")) || notes().length > 0} />
@@ -203,7 +190,7 @@ function Contacts(p: { session: Session }) {
 type Position = { href: string; name: string; holding: string; status: string };
 
 // The maker of a book is a ledger address, but ranges and basket orders use the signing key.
-function openPositions(things: readonly Thing[], key: string, here: string | undefined, deals: string | undefined) {
+function openPositions(things: readonly Thing[], key: string, here: string | undefined) {
   const rows: Position[] = [];
   for (const t of things) {
     const href = objectHref(t), name = nameOf(t);
@@ -242,18 +229,18 @@ function openPositions(things: readonly Thing[], key: string, here: string | und
       }
       case "agent":
         for (const d of t.of.dues) {
-          if (d.way === "here" && d.to === deals) add(sol(d.lamports), "Collect");
+          if (d.way === "here" && d.to === here) add(sol(d.lamports), "Collect");
           if (d.way === "above" && d.to === key) add(sol(d.lamports), "To Solana");
         }
-        for (const d of t.of.asset_dues ?? []) if (d.to === deals)
+        for (const d of t.of.asset_dues ?? []) if (d.to === here)
           add(d.deltas.map(x => money(x.asset, x.amount)).join(", "), "Owed");
         for (const [letters, status] of [[t.of.inbox, "In inbox"], [t.of.cut?.letters, "In current episode"], [t.of.last?.letters, "Last episode"]] as const) {
-          const n = letters?.filter(l => l.from === deals).length;
+          const n = letters?.filter(l => l.from === here).length;
           if (n) add(some(n, "letter"), status);
         }
         break;
       case "contract":
-        if (t.of.owner === deals || t.of.owner === here) add(sol(t.of.bounty) + " bounty", "Owner");
+        if (t.of.owner === here) add(sol(t.of.bounty) + " bounty", "Owner");
         break;
       case "identity":
         if (t.of.stewards.includes(key)) add("Verifier", "Steward");
@@ -266,13 +253,13 @@ function openPositions(things: readonly Thing[], key: string, here: string | und
   return rows;
 }
 
-function Positions(p: Personal & { objects: Directory; here: string | undefined; deals: string | undefined }) {
+function Positions(p: Personal & { objects: Directory; here: string | undefined }) {
   const { chain, session, objects } = p, me = session.me()!;
   const [found, setFound] = createSignal<Position[]>([]);
   const [errors, setErrors] = createSignal<string[]>([]);
   const [checked, setChecked] = createSignal<string>();
   const rows = createMemo(() => {
-    const result = openPositions(objects.all(), me.publicKey, p.here, chain.network()?.oneTime ? p.here : p.deals);
+    const result = openPositions(objects.all(), me.publicKey, p.here);
     const notes = objects.all().find(t => t.kind === "notes");
     for (const w of session.view()?.waiting ?? []) {
       const give = w.sell ? token(w.amount) : sol(w.amount), get = w.sell ? sol(w.least) : token(w.least);
@@ -387,7 +374,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
     ready: () => account()?.mine === true,
     busy: () => !chain.network() ? "Connecting…" : session.registering() ?? (bad(session.view()?.account) ? "Account unavailable"
       : session.opening() || (session.me() && !session.view()) ? "Reading your account…" : undefined),
-    name: () => none() ? (chain.network()?.oneTime ? "Open it and get test SOL" : "Open a public account") : session.waits() ? "Open your account" : "Open an account", go: () => { if (session.me()) void opens.start(); else setAsks(true); } };
+    name: () => none() ? "Open it and get test SOL" : session.waits() ? "Open your account" : "Open an account", go: () => { if (session.me()) void opens.start(); else setAsks(true); } };
   const task = () => {
     switch (way()) {
       case "send": return chain.runs().names ? "Send SOL" : "Send SOL with a link";
@@ -404,7 +391,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
           <Show when={session.trouble()}>{e => <p class="banner" role="alert">{e()}</p>}</Show>
           <p class="lead">{session.waits() ? "Use your passkey to reopen your account." : chain.network() ? `Open an account to continue on ${chain.network()!.name}.` : "Connecting to the network…"}</p></Match>
         <Match when={!account() && session.registering()}>{step => <><h1>Opening your account</h1><p class="lead" role="status">{step()}</p></>}</Match>
-        <Match when={none()}><h1>{chain.restarted() ? "Open your account again" : "Your account is not open yet"}</h1><p class="lead">Open a public account on {chain.network()?.name}. The wallet will request {chain.network()?.oneTime ? "test SOL" : "private test notes"} from the faucet.</p></Match>
+        <Match when={none()}><h1>{chain.restarted() ? "Open your account again" : "Your account is not open yet"}</h1><p class="lead">Open a public account on {chain.network()?.name}. The wallet will request test SOL from the faucet.</p></Match>
         <Match when={other()}><h1>Your account</h1><p class="banner" role="alert">This account is under a key that is not this wallet's, so it cannot pay from here. Do not send SOL to it.</p></Match>
         <Match when={account()}>{a => <><h1 class="balance-of">Public balance</h1><p class="balance">{decimal(BigInt(a().lamports), 9)} <span>SOL</span></p><Locked session={session} /></>}</Match>
         <Match when={session.trouble() ?? bad(session.view()?.account)}>{e => <><h1>Your account</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void session.refresh()}>Try again</button></p></>}</Match>
@@ -463,7 +450,7 @@ function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> })
     <form class="form" onInput={again.clear} onSubmit={e => { e.preventDefault(); void again.start(); }}><Field name="Recovery code" value={code()} set={setCode} area /><Go of={again} name="Open it" busy="Making your keys…" quiet /></form></Show></div>;
   return <>
     <Show when={!session.waits()} fallback={<p class="fine">Your account and its balance are where you left them. Your passkey opens them again.</p>}>
-      <p class="fine">A new account on {p.chain.network()?.name} requests {p.chain.network()?.oneTime ? "test SOL" : "private test notes"} from the faucet. Availability depends on its limits.</p>
+      <p class="fine">A new account on {p.chain.network()?.name} requests test SOL from the faucet. Availability depends on its limits.</p>
     </Show>
     <Show when={session.trouble()}><p class="banner" role="alert">{session.trouble()}</p></Show>
     <Show when={!session.hasExtension()} fallback={<><p class="fine">The Solana² Cipherclerk is installed in this browser. It shows you each request before it signs.</p><Go of={fresh} name="Connect the extension" busy="Waiting for the extension…" /></>}>
@@ -522,9 +509,6 @@ function Send(p: { chain: Chain; session: Session; gate: Gate }) {
       <Show when={!to().trim()}><p class="fine">Anyone with the link can claim the SOL. Share it privately. You can reclaim the payment until someone takes it.</p></Show>
       <WayOut session={p.session} into="link" />
       <Show when={found() && !found()?.payment}><p class="outcome" role="alert" data-is="failed">This name has no payment address.</p></Show>
-      <Show when={p.chain.network()?.oneTime === false && p.gate.ready()}>
-        <p class="fine">Link payments use a separate wallet account. Funding it from your public balance costs an additional {sol(FEE)}.</p>
-      </Show>
       <Lines of={[["Payment fee", sol(FEE)], p.gate.settles() !== undefined && ["Recent settlement median", p.gate.settles()]]} />
       <Do gate={p.gate} pays><Switch>
         <Match when={!to().trim()}><Go of={go} name="Make the link" busy="Creating link…" /></Match>
@@ -551,7 +535,7 @@ function AddTo(p: { chain: Chain; session: Session }) {
     const value = good(session.view()?.solana)?.balance;
     return value === undefined ? undefined : BigInt(value);
   };
-  const [offer, { refetch: askAgain }] = createResource(() => chain.network()?.oneTime && chain.url(), () => asked<Offer>(chain.node(), "/faucet").catch(e => ({ error: said(e) })));
+  const [offer, { refetch: askAgain }] = createResource(() => chain.network() && chain.url(), () => asked<Offer>(chain.node(), "/faucet").catch(e => ({ error: said(e) })));
   const had = () => session.view()?.activity.some(e => e.title.startsWith("Test SOL") && e.status === "done");
   const rent = solanaRent(chain), most = (n: bigint | undefined) => { const r = rent(); return n === undefined || !r ? undefined : payable(n, r); };
   const need = async (text: string, has: Promise<bigint>) => toPayIn(units(text, 9), await has, await rentAt(chain.network()!));
@@ -569,16 +553,13 @@ function AddTo(p: { chain: Chain; session: Session }) {
   const free = doing(async () => (await session.act(x => x.faucet())) || "Test SOL received.");
   return <>
     <WayOut session={session} into="account" />
-    <Show when={!chain.network()?.oneTime}>
-      <p class="fine">This network’s faucet issues private notes. They don’t increase your public balance. <Show when={chain.runs().markets}><a href="#/markets">Get public test funds in Markets</a>.</Show></p>
-    </Show>
     <Show when={solana.outside()} fallback={<div class="form"><p class="fine">Pay in from a Solana wallet in this browser.</p><PickWallet session={session} quiet name={w => "Connect " + w} /></div>}>
       <form class="form" onInput={from.clear} onSubmit={e => { e.preventDefault(); void from.start(); }}>
         <Amount name="You add" value={amount()} set={setAmount} most={most(balance())} /><Connected session={session} />
         <Show when={balance() === 0n}><p class="fine">This wallet has no SOL on this network. <Show when={onDevnet(chain)}><a href="https://faucet.solana.com" target="_blank" rel="noopener">Get Devnet SOL</a>.</Show></p></Show>
         <Lines of={[["Fee on Solana", sol(FEE)], rent() && ["Lent until it settles", sol(rent()!.record)]]} />
         <DevnetFirst session={session} chain={chain} /><Go of={from} name="Add it" busy="Waiting for your wallet and Solana…" /></form></Show>
-    <Show when={chain.network()?.oneTime && !had()}><h3>Test SOL from the faucet</h3>
+    <Show when={!had()}><h3>Test SOL from the faucet</h3>
       <Switch fallback={<p class="empty">Asking the faucet…</p>}>
         <Match when={bad(offer())}>{e => <p class="empty">Couldn’t reach the faucet. {e()} <button type="button" class="text" onClick={() => void askAgain()}>Try again</button></p>}</Match>
         <Match when={good(offer())?.left_today === 0}><p class="empty">The faucet has reached its daily limit. Try tomorrow or deposit from Solana.</p></Match>

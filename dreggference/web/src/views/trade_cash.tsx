@@ -60,10 +60,13 @@ function Actions(p: ObjectActions) {
   if (kind === "proved") return <p class="notice">
     This wallet cannot submit an order to the one-time-key pool. <a href="#/docs/trading">Order requirements</a>
   </p>;
-  if (kind === "pool" || kind === "notes" || kind === "balance") {
+  if (kind === "pool") return <p class="empty" role="status">
+    This pool takes no public orders. <Show when={privateOrders(chain) && chain.state()?.of}>{of => <a href={"#/markets/notes/" + base58(of().account)}>Open private swaps</a>}</Show>
+  </p>;
+  if (kind === "notes" || kind === "balance") {
     const current = () => {
       const of = chain.state()?.of;
-      return of && (kind === "balance" || address === (kind === "notes" ? of.account : of.pool.slice(0, 64)));
+      return of && (kind === "balance" || address === of.account);
     };
     const reserves = createMemo(() => chain.link().is === "up" ? usableReserves(chain.state()?.pool) : undefined);
     return <>

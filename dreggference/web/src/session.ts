@@ -302,7 +302,7 @@ export function createSession(chain: Chain) {
    *  asks for: whoever asks is seen on Solana beside it. */
   async function collect(): Promise<void> {
     const due = view()?.exits.find(x => x.settled && !x.claimed && !x.ofNote), there = view()?.solana;
-    if (paying || !chain.network()?.oneTime || !due || !keeper || !ledger || !there || "error" in there) return;
+    if (paying || !due || !keeper || !ledger || !there || "error" in there) return;
     if (payable.get(due.id) === undefined) payable.set(due.id, Date.now());
     if (Date.now() - payable.get(due.id)! < 12_000 || BigInt(there.balance) < 10_000n) { clearTimeout(looks); looks = setTimeout(() => void refresh(), 3_000); return; }
     paying = true;
@@ -353,13 +353,13 @@ export function createSession(chain: Chain) {
   async function openAccount(): Promise<void> {
     if (registering()) return;
     if (view()?.account !== null) { if (good(view()?.account)) chain.arrived(); return; }
-    const l = mine(), network = chain.network()!;
-    setRegistering(network.oneTime ? "Opening your account…" : "Opening your account and requesting test notes…");
+    const l = mine();
+    setRegistering("Opening your account…");
     try {
       await actEntry(x => x.openAndFund(() => {
         if (l !== ledger) throw new Error("Wallet or network changed.");
         chain.arrived();
-        setRegistering(network.oneTime ? "Getting test SOL…" : "Checking your test notes…");
+        setRegistering("Getting test SOL…");
       }), true);
     } finally { if (l === ledger) setRegistering(undefined); }
   }

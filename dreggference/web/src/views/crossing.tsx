@@ -35,7 +35,7 @@ export function Crossing(p: { chain: Chain; session: Session }) {
           <Go of={deposit} name="Deposit to Solana²" busy="Depositing…" disabled={none() && p.chain.network()?.solana === null} />
           <Show when={most() !== undefined}><p class="fine">You can deposit up to {sol(most()!)}. The rest of the balance on Solana covers its fee and deposit record.</p></Show>
           <Go of={withdraw} name="Withdraw to Solana" busy="Withdrawing…" quiet disabled={!account()} />
-          <Show when={p.chain.network()?.oneTime}><WayOut session={session} into="account" /></Show>
+          <WayOut session={session} into="account" />
         </div>
         <Panel title="On Solana²">
           <Switch fallback={<p class="empty" role="status">Reading account…</p>}>
