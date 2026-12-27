@@ -226,7 +226,7 @@ pub fn asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
         Some(_) => l.push(("the stakers' certificates", vec![v::CERTIFY, v::STAKER_SHARE])),
     }
     if let Some(p) = &m.genesis_pool {
-        l.push(("the way out for a shielded note", vec![note_out::OPEN, note_out::ITEMS, note_out::OUT, note_out::CLOSE]));
+        l.push(("the way out for a shielded note", vec![note_out::OPEN, note_out::OPEN_LEG, note_out::ITEMS, note_out::OUT, note_out::CLOSE]));
         if p.shown_to_l1 {
             l.push(("private notes that L1 follows itself", vec![v::CLAIMS_NOTES, v::CLAIMS_NOTES_GO, v::CLAIMS_SPENT, v::CLAIMS_POOL]));
         }

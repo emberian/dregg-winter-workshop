@@ -173,7 +173,7 @@ pub enum Ops {
         #[arg(long, conflicts_with_all = ["kept", "from", "below_state", "right", "partition", "share"])]
         stripe_peer: Vec<String>,
         /// Withdraw a cleared order's pending SOL leg. Local binary file containing the 32-byte money key, 32-byte guard, then KeeperFillCap.
-        #[arg(long, requires = "to", conflicts_with_all = ["address", "notes", "below", "kept", "from"])]
+        #[arg(long, requires = "to", conflicts_with_all = ["address", "notes", "below", "kept"])]
         flow_order: Option<PathBuf>,
         /// Take this wallet's positive leg notes out of the claims market at --address.
         #[arg(long, requires_all = ["address", "to", "recovery_code"], conflicts_with_all = ["notes", "below", "kept"])]
@@ -426,23 +426,44 @@ pub fn run(ops: Ops) -> Result<(), String> {
         Ops::Escape { by, share: Some(which), address, to, signer_key, from, kept, .. } => {
             shares::take(&by, address.ok_or("--address")?, to.ok_or("--to")?, signer_key.as_deref(), &which, from, kept.as_deref())
         }
-        Ops::Escape { by, to, stripe_peer, flow_order: Some(file), .. } => {
+        Ops::Escape { by, to, from, stripe_peer, flow_order: Some(file), .. } => {
             let (m, l1) = by.open()?;
             let vault = l1.observe_vault()?;
-            let state = recovered(&m, &vault, &stripe_peer)?;
+            if !vault.frozen {
+                return Err("the vault is not frozen: collect the order in a batch".into());
+            }
             let pool = PoolEnv::of(&m)?.ok_or("no shielded pool")?;
-            let pins = crate::l1::way_out::escape_pins(&m)?;
-            let (_, notes) = state.shielded(&pool, pins.instance)?;
+            let (notes, record, tier, custody) = if m.custody.is_some() {
+                if from.is_some() {
+                    return Err("use --stripe-peer for a custody vault".into());
+                }
+                let state = recovered(&m, &vault, &stripe_peer)?;
+                let pins = crate::l1::way_out::escape_pins(&m)?;
+                let (_, notes) = state.shielded(&pool, pins.instance)?;
+                let opening = state.ledger.escape(&pool.notes, 0).ok_or("no notes account")?;
+                (notes, opening[1..].to_vec(), pins.tier, Some(pins))
+            } else {
+                if !stripe_peer.is_empty() {
+                    return Err("use --from for a vault that reads the account itself".into());
+                }
+                let out = pool.shielded.out.ok_or("notes that have no way out of this frozen vault")?;
+                let (_, notes, record) = light_notes(&asked_at(m.clone(), from), &pool)?;
+                (notes, record, out.tier, None)
+            };
+            // No server receives the file or a request identifying this order.
             let data = zeroize::Zeroizing::new(std::fs::read(file).map_err(|e| e.to_string())?);
             let (key, data) = data.split_first_chunk::<32>().ok_or("missing order key")?;
             let (guard, data) = data.split_first_chunk::<32>().ok_or("missing guard")?;
             let cap = panzk_zkvm::solana_squared::flow_keeper::KeeperFillCap::from_bytes(data).map_err(|e| format!("order: {e:?}"))?;
             let to = to.ok_or("--to")?.to_bytes();
-            let item = notes.escape_leg(&cap, (key, guard), &to, pins.tier, crate::cli::fresh_secret()?)?;
+            let item = notes.escape_leg(&cap, (key, guard), &to, tier, crate::cli::fresh_secret()?)?;
             has_room(&l1, &to, item.amount)?;
-            let opening = state.ledger.escape(&pool.notes, 0).ok_or("no notes account")?;
             let amount = item.amount;
-            l1.pay_frozen_item(&pins, &notes, &opening[1..], item)?;
+            if let Some(pins) = custody {
+                l1.pay_frozen_item(&pins, &notes, &record, item)?;
+            } else {
+                l1.pay_flow_leg(&m, &vault, &notes, &record, item)?;
+            }
             println!("{amount} lamports paid from the cleared order");
             Ok(())
         }
@@ -1318,6 +1339,22 @@ fn escape(
     Ok(())
 }
 
+/// A follower supplies the entire public history and the account opening.
+/// No owner identifier is needed to reconstruct a frozen path.
+fn light_notes(m: &NetworkManifest, pool: &PoolEnv) -> Result<(History, panzk_zkvm::solana_squared::shielded_amm::Shielded, Vec<u8>), String> {
+    let v = account(m, &pool.notes_address)?;
+    let raw = |name: &Value| hex::decode(name.as_str().ok_or("the settled ledger has no account of private notes")?).map_err(|e| e.to_string());
+    let held = raw(&v["account_hex"])?;
+    let a = Account::read(&mut &held[..]);
+    let commitment = a.as_ref().and_then(Account::as_vk).and_then(|a| narrow(&a.commitment)).ok_or("not the account of private notes")?;
+    let told: Told = serde_json::from_value(ask(&format!("{}/light/notes", base(&m.light_client_url)), None, LOOK)?).map_err(|e| format!("the notes' history: {e}"))?;
+    let history = History::of(&told)?;
+    let s = history.account(pool, m.step_chain()?.instance(), &commitment)?;
+    // The opening after its kind, as every account's.
+    let record = raw(&v["escape"]["one_time"])?.get(1..).ok_or("missing account opening")?.to_vec();
+    Ok((history, s, record))
+}
+
 /// The wallet’s unspent private notes, one at a time.
 fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>, peers: &[String]) -> Result<(), String> {
     let secret = secrets_of(&std::fs::read_to_string(code).map_err(|e| format!("{}: {e}", code.display()))?)?;
@@ -1344,16 +1381,7 @@ fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>, peers
             Ok(format!("a note of {} lamports paid ({units} units)", o.note.amount))
         })
     }
-    let v = account(&m, &pool.notes_address)?;
-    let raw = |name: &Value| hex::decode(name.as_str().ok_or("the settled ledger has no account of private notes")?).map_err(|e| e.to_string());
-    let held = raw(&v["account_hex"])?;
-    let a = Account::read(&mut &held[..]);
-    let commitment = a.as_ref().and_then(Account::as_vk).and_then(|a| narrow(&a.commitment)).ok_or("not the account of private notes")?;
-    let told: Told = serde_json::from_value(ask(&format!("{}/light/notes", base(&m.light_client_url)), None, LOOK)?).map_err(|e| format!("the notes' history: {e}"))?;
-    let history = History::of(&told)?;
-    let s = history.account(&pool, m.step_chain()?.instance(), &commitment)?;
-    // The opening after its kind, as every account's.
-    let record = raw(&v["escape"]["one_time"])?.split_off(1);
+    let (history, s, record) = light_notes(&m, &pool)?;
     let mine = history.unspent(&keys, &s, pool.shielded.asset);
     if mine.is_empty() {
         return Err(format!("no unspent note of lamports of this wallet is among the {} of the settled ledger", s.notes()));

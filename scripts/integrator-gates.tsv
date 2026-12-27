@@ -1207,3 +1207,4 @@ ssq-front	solana-squared-node	lib	-	upstream::tests	light	-	-
 ssq-front	solana-squared-node	test:multi_node_e2e	-	front::	heavy	-	--nocapture --test-threads=2
 ssq-sweep	solana-squared-node	lib	-	sweep::tests::	light	-	--nocapture
 ssq-follow-waiting	solana-squared-node	lib	-	note_history::tests::waiting_orders_survive_follower_restart_and_disappear_on_collection	light	-	--exact
+ssq-frozen-flow-owner	solana-squared-node	lib	-	l1::notes::frozen_flow_opening_is_bound_to_the_account_owner_and_recipient	light	-	--exact
