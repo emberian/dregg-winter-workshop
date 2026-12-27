@@ -44,7 +44,7 @@ namespace Dreggference.Evm.WhirOrderGate
 
 open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551 Dreggference.Evm.Erc8551.Gate
 open Dreggference.Evm.Erc8551.Verifier (blockBytes rootOf blockHash rootE Holds blockHash_ev rootE_ev
-  swapE limbE limbE_ev swap_term toNat_le8 toNat_be8)
+  swapE limbE limbE_ev swap8_ev toNat_be8)
 open Dsig.Compiler.SlabKeccak (le8)
 open PanZk.Keccak.Keccak256Slab (bswap64)
 open Dreggference.Evm.OrderEscrow (at_)
@@ -338,31 +338,6 @@ theorem statementE_ev (seq root anchor : Exp) (σ : St) :
   rw [statementE, ev_hash]
   simp only [Args.ofList, Args.ev, ev_lit, Nat.mod_eq_of_lt s3, Nat.mod_eq_of_lt s4, Nat.mod_eq_of_lt recordsTag_lt]
   rw [abi_take (by simp)]; rfl
-
-private theorem swap8_fold (b0 b1 b2 b3 b4 b5 b6 b7 : Nat)
-    (l0 : b0 < 2 ^ 8) (l1 : b1 < 2 ^ 8) (l2 : b2 < 2 ^ 8) (l3 : b3 < 2 ^ 8)
-    (l4 : b4 < 2 ^ 8) (l5 : b5 < 2 ^ 8) (l6 : b6 < 2 ^ 8) (l7 : b7 < 2 ^ 8) :
-    ((((((((0 + b0 * 2 ^ 56) % 2 ^ 256 + b1 * 2 ^ 48) % 2 ^ 256 + b2 * 2 ^ 40) % 2 ^ 256 +
-      b3 * 2 ^ 32) % 2 ^ 256 + b4 * 2 ^ 24) % 2 ^ 256 + b5 * 2 ^ 16) % 2 ^ 256 +
-      b6 * 2 ^ 8) % 2 ^ 256 + b7 * 1) % 2 ^ 256 =
-      b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 +
-      b4 * 2 ^ 24 + b5 * 2 ^ 16 + b6 * 2 ^ 8 + b7 := by
-  simp only [Nat.reducePow] at *
-  omega
-
-theorem swap8_ev {e : Exp} {x : Nat} {σ : St} (h : e.ev ctx σ = x) (hx : x < 2 ^ 64) :
-    (swapE e 0 8).ev ctx σ = Bytes.toNat (le8 (BitVec.ofNat 64 x)) := by
-  rw [toNat_le8]
-  have f := fun t (ht : t < 8) => swap_term (ctx := ctx) (σ := σ) (lo := 0) (t := t) h (by decide) ht
-  simp only [swapE, show List.range 8 = [0, 1, 2, 3, 4, 5, 6, 7] from rfl, List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil]
-  simp only [ev_add, ev_lit, f 0 (by decide), f 1 (by decide), f 2 (by decide), f 3 (by decide),
-    f 4 (by decide), f 5 (by decide), f 6 (by decide), f 7 (by decide), BitVec.toNat_ofNat]
-  rw [Nat.mod_eq_of_lt hx]
-  have lt : ∀ k, x / 2 ^ k % 2 ^ 8 < 2 ^ 8 := fun k => Nat.mod_lt _ (by decide)
-  have l0 := lt 0; have l1 := lt 8; have l2 := lt 16; have l3 := lt 24
-  have l4 := lt 32; have l5 := lt 40; have l6 := lt 48; have l7 := lt 56
-  simp only [Nat.mul_zero, Nat.pow_zero, Nat.div_one, Nat.reduceMul, Nat.reduceSub, Nat.zero_mod] at l0 ⊢
-  exact swap8_fold _ _ _ _ _ _ _ _ l0 l1 l2 l3 l4 l5 l6 l7
 
 theorem word4_holds {base : Nat} (hb : base + 3 < 2 ^ 16) {e : Exp} {d : Nat} {σ : St} (h : e.ev ctx σ = d) :
     Holds ctx σ (word4Entries base e) (word4Pairs base d) := by

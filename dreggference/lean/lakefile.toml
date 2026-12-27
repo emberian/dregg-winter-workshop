@@ -101,6 +101,12 @@ root = "Dreggference.Evm.WhirOrderGateRun"
 name = "evm-crosschain-deploy"
 root = "EvmCrosschainDeployEmit"
 
+# The Alpenglow certificate verifier of the order gate on a captured mainnet certificate, under Jaune: `alpenglow-cert REPOSITORY [VOTERS]`
+# (AlpenglowCertRun.lean).
+[[lean_exe]]
+name = "alpenglow-cert"
+root = "Dreggference.Evm.AlpenglowCertRun"
+
 # Research and gate modules outside Dreggference/, under their own module names.
 # scripts/bank_gate: the bank footer, account XOF and code-path projection, and their axiom check.
 [[lean_lib]]
