@@ -339,6 +339,15 @@ mod tests {
             self.assertIn("1 verified in place", again)
             self.assertNotIn("lake build", again)
 
+    def test_every_command_of_the_manifest_is_reviewed(self):
+        """A row whose command changed is made again by every emission and every lane, until its fingerprint in COMMANDS is renewed.
+        See first that it opens nothing but its sources and files of the jobs before it."""
+        import hashlib
+        from emit_cache import jobs_of, reviewed_command
+        jobs = jobs_of(HERE / "artifacts.tsv")
+        self.assertEqual({n: hashlib.sha256("\t".join(j["row"][2:5]).encode()).hexdigest()[:24]
+                          for n, j in jobs.items() if j["kind"] == "cmd" and not reviewed_command(j)}, {})
+
     def test_recording_selectors_require_reviewed_inputs(self):
         from emit_cache import reviewed_command
         def approved(name, folder, target, args, *deps):
