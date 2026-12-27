@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Pool.FlowKeeperSettle
+import Dsig.Compiler.SlabMulWords
 
 /-!
 # An order of a flow curve that its owner settles
@@ -304,6 +305,17 @@ theorem selfKey_settles {key : SlabCircuit} {kept : Array Nat} (h : selfKey = so
   let ⟨_, v⟩ := selfKey_sound h sat
   selfCircuit_sound hm hs v
 
+/-- `selfCircuit` for the verifier that runs as a program: its three products are word rows (`SlabMulWords.expand`). -/
+def selfWordKey : Option (SlabCircuit × Array Nat) := (Dsig.Compiler.SlabMulWords.expand selfCircuit).bind elimKey
+
+/-- **An accepted trace of the word key settles that escrow at that clearing**, as one of `selfKey` does. -/
+theorem selfWordKey_settles {key : SlabCircuit} {kept : Array Nat} (h : selfWordKey = some (key, kept)) {m : Market} {c : Clear}
+    {s : Slot} (hm : m.Shaped) (hs : Slot.Shaped s) {w : Nat → Word}
+    (sat : key.Sat (selfPublics m c s) w) : SelfOk m c s :=
+  let ⟨_, e, k⟩ := Option.bind_eq_some_iff.1 h
+  selfCircuit_sound hm hs
+    (Dsig.Compiler.SlabMulWords.expand_sound e (Dsig.Compiler.SlabLinElim.elimCompact_sound (elimKey_spec k) _ w ⟨sat, by simp⟩).1)
+
 end PanZk.Pool.FlowSelfSettle
 
 #assert_std_axioms
@@ -312,6 +324,7 @@ end PanZk.Pool.FlowSelfSettle
   PanZk.Pool.FlowSelfSettle.orders_that_meet_nobody_have_all_back
   PanZk.Pool.FlowSelfSettle.selfCircuit_sound
   PanZk.Pool.FlowSelfSettle.selfKey_settles
+  PanZk.Pool.FlowSelfSettle.selfWordKey_settles
   PanZk.Pool.FlowSelfSettle.selfKey_complete
   PanZk.Pool.FlowSelfSettle.self_settle_payout_eq_keeper_payout
   PanZk.Pool.FlowSelfSettle.self_settle_nullifier_prevents_double_claim

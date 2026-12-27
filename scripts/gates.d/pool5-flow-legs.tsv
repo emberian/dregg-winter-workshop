@@ -1,0 +1,2 @@
+flow-self-settle-words	panzk-notes	lib	-	the_self_settle_word_witness_is_one_by_the_lean_check	light	-	--nocapture
+flow-self-settle-machine	panzk-ledger	lib	-	hiding_machine_flow_self_settle	heavy	GATE_GB=28 DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture --test-threads=1

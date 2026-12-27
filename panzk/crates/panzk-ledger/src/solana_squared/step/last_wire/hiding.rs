@@ -129,6 +129,39 @@ fn hiding_machine_pool5() {
     assert_child("pool5", spend_circuit(), &spend.words(&scope, 400, &binding), &binding, p);
 }
 
+/// An owner's settlement of a waiting order, in the form that `Pool5FlowCollect` takes: a buyer filled whole, one filled by half at the tick, and a seller.
+#[test]
+fn hiding_machine_flow_self_settle() {
+    use crate::solana_squared::flow_curve::{FlowOrderSpec, FlowSide};
+    use crate::solana_squared::flow_keeper::{FlowClear, FlowLadder, FlowPayee, GRAINS, KeeperFillCap};
+    use crate::solana_squared::flow_settle::{SelfTerms, self_circuit};
+    use crate::solana_squared::shielded_spend::Proven;
+    let ladder = FlowLadder { base: 10, step: 1, size: 7 };
+    let clear = FlowClear::new(&ladder, 60, 128, GRAINS).unwrap();
+    let terms = SelfTerms { venue: [9; 32], money: [0; 32], goods: [2; 32], clear };
+    let binding = [4; 32];
+    for (side, lot_qty, limit_tick) in [(FlowSide::Buy, 1, 70), (FlowSide::Buy, 3, 60), (FlowSide::Sell, 2, 50)] {
+        let collateral_per_lot = ladder.collateral(side, limit_tick).unwrap();
+        let cap = KeeperFillCap {
+            venue_id: terms.venue,
+            spec: FlowOrderSpec { side, lot_qty, limit_tick },
+            collateral_per_lot,
+            amount: lot_qty * collateral_per_lot + 5,
+            owner: [1; 32],
+            salt: [2; 24],
+            to: FlowPayee { money_owner: [3; 32], goods_owner: [5; 32], salt: [6; 24] },
+        };
+        let (settled, _, proof) = terms.prove_machine(&cap, &binding, [7; 32]).unwrap();
+        terms.check_machine(&settled, &binding, &proof).unwrap();
+        assert!(terms.check_machine(&settled, &[1; 32], &proof).is_err());
+        // The notes of this clearing under one that pays more goods for the same money.
+        let more = SelfTerms { clear: FlowClear { size: clear.size + 1, ..clear }, ..terms };
+        assert!(more.check_machine(&settled, &binding, &proof).is_err());
+        let Proven::Machine(p) = &proof else { panic!() };
+        assert_child("flow_self_settle", self_circuit(), &terms.public_words(&settled).unwrap(), &binding, p);
+    }
+}
+
 #[test]
 fn hiding_machine_move() {
     use crate::solana_squared::collection::{move_program, word_guest::WordGuest};
