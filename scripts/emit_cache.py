@@ -285,9 +285,6 @@ COMMANDS = {
     "solift/sbpf-cfg": "4c5a31c2a31b61f118fef5f7",
     "rvlift/guests": "5b6cc950eefd162de8780bdb",
     "rvlift/cfg-guest": "f8a204987ee936db4d713423",
-    "panzk/private-runtime-sbf": "9871c67259ce505cbdb27f39",
-    "panzk/private-vault-sbf": "4910c1d28e8e2e4b4e4c77c7",
-    "panzk/private-shares-sbf": "c44ece3230453d26562f58a8",
 }
 
 

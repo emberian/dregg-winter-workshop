@@ -509,7 +509,7 @@ zolean-genesis	panzk-zkvm	test:zolean_genesis	-	-	light	-	-
 ssq17-pq-wallet	panzk-zkvm	test:solana_squared_pq_wallet	-	a_wallet	light	-	--nocapture
 vinf7-withdrawal-gate	panzk-zkvm	test:solana_squared_erc8551_gate	-	a_clean a_drain a_gate	light	-	--nocapture
 vinf9-qwen-gate	panzk-zkvm	test:solana_squared_qwen24l_gate	-	a_	light	-	--nocapture
-ssq32-private-defi	panzk-zkvm	test:solana_squared_private_defi	-	many_owners a_batch_fills a_clearing_leaves a_private	light	-	--nocapture
+ssq32-private-defi	panzk-zkvm	test:solana_squared_private_defi	-	many_owners a_batch_fills a_clearing_leaves	light	-	--nocapture
 private-batch-swaps	solana-squared-runtime	lib	-	private_offers_cross a_member_makes	light	-	--nocapture
 gpu3-width	dsig-vulkan	test:field_width_differential	-	at_192 at_320 at_both_fields	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 gpu3-width	dsig-vulkan	test:differential	-	dense_session_on_streams wiring_blocks weighted_zerocheck live_row_weight zerocheck_bit_sums device_rounds_have_the_host_transcript	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
@@ -1168,7 +1168,6 @@ closed-by-proofs	panzk-ledger	lib	-	solana_squared::step::closing::tests::a_clos
 closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::a_market_settles_by_one_proof	heavy	-	--nocapture
 closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::signed_price_limits_settle_in_the_vault	heavy	GATE_GB=24	--exact --nocapture
 closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::one_time_maker_settles_fills_and_reclaims_in_the_vault	heavy	GATE_GB=24	--exact --nocapture
-private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture
 closed-by-proofs	dsig-slab	lib	-	intmul::tests::a_mask_for_the_wider intmul::tests::the_transparent_shape	light	-	-
 closed-by-proofs	panzk-ledger	lib	-	solana_squared::fission_child::	light	-	--nocapture
 lean-known-answers	dsig-piop	test:lean_known_answers	-	-	light	DSIG_KATS=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsig-kats LEAN_NUM_THREADS=6 GATE_GB=1	--ignored --nocapture

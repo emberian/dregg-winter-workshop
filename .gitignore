@@ -1210,9 +1210,6 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_charged.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_settle_4.kept
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_settle_4.slbc
-/panzk/crates/panzk-zkvm/artifacts/private_defi/private_runtime.so
-/panzk/crates/panzk-zkvm/artifacts/private_defi/private_shares.so
-/panzk/crates/panzk-zkvm/artifacts/private_defi/private_vault.so
 /panzk/crates/panzk-zkvm/artifacts/private_defi/split_12.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/split_3.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/split_32.slbc

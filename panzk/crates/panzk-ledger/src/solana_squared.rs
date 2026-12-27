@@ -138,7 +138,6 @@ pub mod partition_split;
 pub mod payword;
 pub mod polytope_margin;
 pub mod portfolio;
-pub mod private_l3;
 pub mod qwen_gate;
 pub use panzk_notes::solana_squared::routed_nullifiers;
 pub use panzk_samasika::solana_squared::samasika;

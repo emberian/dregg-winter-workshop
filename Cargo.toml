@@ -46,7 +46,6 @@ members = [
     "panzk/crates/panzk-ledger",
     "panzk/crates/panzk-programs",
     "panzk/crates/panzk-zkvm",
-    "panzk/crates/private-runtime",
     "panzk/crates/solana-squared-wire",
     "panzk/crates/solana-squared-book",
     "panzk/crates/solana-squared-prover-market",
@@ -187,7 +186,6 @@ panzk-tibe = { path = "panzk/crates/panzk-tibe" }
 panzk-ledger = { path = "panzk/crates/panzk-ledger" }
 panzk-programs = { path = "panzk/crates/panzk-programs" }
 panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
-private-runtime = { path = "panzk/crates/private-runtime" }
 solana-squared-wire = { path = "panzk/crates/solana-squared-wire" }
 solana-squared-book = { path = "panzk/crates/solana-squared-book" }
 solana-squared-prover-market = { path = "panzk/crates/solana-squared-prover-market" }

@@ -34,7 +34,7 @@ use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, Step
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolLeg};
 use panzk_zkvm::solana_squared::guarded_wallet::{Approval as WalletApproval, Devices as WalletDevices, Formula as WalletFormula, Move as WalletMove, Policy as WalletPolicy, Request as WalletRequest, Slot as WalletSlot, State as WalletState, WalletLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
-use panzk_zkvm::solana_squared::shielded_amm::{Buy, Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, Routed, ShieldedLeg, Spend, View as ShieldedView};
+use panzk_zkvm::solana_squared::shielded_amm::{Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, Routed, ShieldedLeg, Spend, View as ShieldedView};
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::fission_child::ProvedPool;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
@@ -278,32 +278,6 @@ pub fn read_tx_opening(r: &mut BinReader<'_>) -> Option<TxOpening> {
     Some(TxOpening { exits, keys })
 }
 
-pub fn write_buy(w: &mut BinWriter, b: &Buy) {
-    w.fixed(&b.pool);
-    w.u64(b.asset);
-    w.u64(b.lamports);
-    w.u64(b.least);
-    w.u64(b.fee);
-    w.u64(b.until);
-    w.fixed(&b.owner);
-    w.fixed(&b.salt);
-    w.root(&b.shielded);
-}
-
-pub fn read_buy(r: &mut BinReader<'_>) -> Option<Buy> {
-    Some(Buy {
-        pool: r.fixed::<50>()?,
-        asset: r.u64()?,
-        lamports: r.u64()?,
-        least: r.u64()?,
-        fee: r.u64()?,
-        until: r.u64()?,
-        owner: r.fixed::<32>()?,
-        salt: r.fixed::<24>()?,
-        shielded: r.root()?,
-    })
-}
-
 /// Calls of one batch that do not run: each is an entry of L1's queue, of which a batch takes so many (`core::sequencer::MOST_DEPOSITS`).
 const MOST_STUCK: usize = 64;
 /// The most bytes that are mostly zeros here: sixteen accounts as large as they come, with room.
@@ -476,14 +450,6 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                 ShieldedOp::FlowSelfSettle(s) => {
                     w.u8(7);
                     w.bytes(&s.to_bytes());
-                }
-                ShieldedOp::Bought(buys) => {
-                    w.u8(2);
-                    w.u32(buys.len() as u32);
-                    for (b, paid) in buys {
-                        write_buy(w, b);
-                        w.u64(*paid);
-                    }
                 }
                 ShieldedOp::Exit { spend, to, lamports, fee, salt } => {
                     w.u8(3);
@@ -1184,14 +1150,6 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                     }
                 }
                 // Tag 1 is retired. Keep the remaining operation numbers stable.
-                2 => {
-                    let nb = r.u32()? as usize;
-                    if nb > 256 {
-                        return None;
-                    }
-                    let buys = (0..nb).map(|_| Some((read_buy(r)?, r.u64()?))).collect::<Option<Vec<_>>>()?;
-                    ShieldedOp::Bought(buys)
-                }
                 3 => ShieldedOp::Exit {
                     spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?),
                     to: r.root()?,

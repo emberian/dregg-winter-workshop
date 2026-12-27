@@ -374,18 +374,18 @@ mod tests {
 
     def test_sbf_rebuild_uses_the_local_root(self):
         from emit_cache import read_record
-        name = "panzk/private-runtime-sbf"
-        crate = "panzk/crates/private-runtime-sbf"
-        dest = "panzk/crates/panzk-zkvm/artifacts/private_defi/private_runtime.so"
-        self.write(f"{crate}/Cargo.toml", '[package]\nname="private-runtime-sbf"\nversion="0.1.0"\n[workspace]\n')
+        name = "dregg/voice-cell-rs-sbf"
+        crate = "dreggference/crates/voice-cell-rs"
+        dest = "dreggference/crates/voice-cell-rs/artifacts/voice_cell_rs.so"
+        self.write(f"{crate}/Cargo.toml", '[package]\nname="voice-cell-rs"\nversion="0.1.0"\n[workspace]\n')
         self.write("scripts/artifacts.tsv",
                    f'{name}\tcmd\t{crate}\tcargo-build-sbf\t--arch v3 -- --locked && cp '
-                   '"${CARGO_TARGET_DIR:-target}/deploy/private_runtime_sbf.so" '
+                   '"${CARGO_TARGET_DIR:-target}/deploy/voice_cell_rs.so" '
                    f'@OUT@/{dest}\t{dest}\t2\t-\n')
         self.write("bin/cargo-build-sbf", '''#!/bin/sh
 if [ "$1" = --version ]; then echo stub; exit; fi
 mkdir -p "$CARGO_TARGET_DIR/deploy"
-printf %s "$PWD" > "$CARGO_TARGET_DIR/deploy/private_runtime_sbf.so"
+printf %s "$PWD" > "$CARGO_TARGET_DIR/deploy/voice_cell_rs.so"
 ''').chmod(0o755)
         self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
         self.assertIn("1 ran", self.call(name))

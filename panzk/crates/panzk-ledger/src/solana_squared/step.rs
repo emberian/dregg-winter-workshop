@@ -942,17 +942,6 @@ impl Batch {
         Ok(exec)
     }
 
-    /// Ticks, until the batch has `actions` of them, so that their number tells nothing.
-    pub fn pad(&mut self, actions: u64) -> Result<(), StepError> {
-        if self.acts > actions {
-            return Err(StepError::Shape("more actions than are allowed"));
-        }
-        while self.acts < actions {
-            self.tick();
-        }
-        Ok(())
-    }
-
     /// The batch's run in `room`.
     pub fn execute_in(&self, room: &CondSClkEnvelope) -> Result<SemExecution, StepError> {
         let exec = step_book().execute_in(room, &self.inst, self.pre, self.arena())?;
@@ -1166,11 +1155,6 @@ impl BatchZk {
         Some(chain(&self.claims.iter().map(|c| c.digest(inst)).collect::<Option<Vec<_>>>()?))
     }
 
-    /// The batch with its claims' digest in their place, and without what its room says ([`Batch::prove_in`]).
-    pub fn hide(self, inst: &Root) -> Option<HiddenBatch> {
-        let claims = self.claims_digest(inst)?;
-        Some(HiddenBatch { post: self.post, claims, proof: self.proof })
-    }
 }
 
 /// What a batch's proof states: the digest of its claims, its flows in and out, and the run's fuel, result and fuel left.
@@ -1190,31 +1174,6 @@ fn batch_statement(
         settled_root: *post,
         args: inst.to_vec(),
         outs: [&[acts][..], claims, &flows(1, deposits), &flows(2, exits)].concat(),
-    }
-}
-
-/// A batch proved in a room, whose claims its receiver does not see ([`super::private_l3`]).
-#[derive(Clone, Debug)]
-pub struct HiddenBatch {
-    pub post: Root,
-    /// The digest of the claims' digests.
-    pub claims: Root,
-    pub proof: SemVmZkProof,
-}
-
-impl HiddenBatch {
-    /// [`verify_batch_zk`] of a batch of `actions` proved in `room`. The caller has still to be shown what the claims are answered by.
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_in(
-        &self, room: &'static CondSClkEnvelope, actions: u64, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile,
-    ) -> Result<(), SemVmError> {
-        if deposits.iter().chain(exits).any(|x| x.lamports() >= LIMIT) {
-            return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
-        }
-        let fuel = room.resolved_fuel_bucket(step_book()).fuel_envelope;
-        let last = super::private_l3::tier::last_cell(room);
-        let st = batch_statement(inst, pre, &self.post, actions, &self.claims, [deposits, exits], [fuel, last, 0]);
-        crate::checked::vm(step_book(), &st, &self.proof, profile, Some(room))
     }
 }
 

@@ -798,14 +798,6 @@ pub fn record(
     Ok((record, txn))
 }
 
-/// The addresses that the seeds in an invocation's record derive of `program`, in order.
-/// The ledger checks the same call signer set as the VM.
-pub fn signers_of(r: &SbpfCallRecord, program: &Key) -> Res<Vec<Key>> {
-    let now = r.reads.iter().map(|x| x.1.clone()).collect();
-    let mut mem = Mem { whole: None, reads: r.reads.clone(), now, writes: Vec::new() };
-    translate_signers(&mut mem, r.args[3], r.args[4], program)
-}
-
 /// The accounts after the invocation a record describes, when it is one the runtime makes with this callee.
 pub fn join(caller: &Caller<'_>, r: &SbpfCallRecord, callee: &mut Callee<'_>) -> Res<Txn> {
     let c = is_c(r.number)?;

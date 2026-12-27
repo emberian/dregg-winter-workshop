@@ -10,7 +10,6 @@
 //! * [`Op::Swap`] trades many owners' notes with one public venue of the ledger, at once: a constant-product pool ([`super::fission`]),
 //!   a concentrated-liquidity pool ([`super::fission_clmm`]) or an order book ([`super::fission_lob`]), whichever account the key names;
 //! * [`Op::Flow`] pays every order of a flow curve that cleared, two notes each, whether it was filled or not ([`super::flow_keeper`]);
-//! * [`Op::Bought`] makes the notes that a private child's orders bought ([`super::private_l3`]);
 //! * [`Op::Exit`] spends a note to an address above;
 //! * [`Op::Renew`] spends a note into new ones of this account, and nothing moves: a payment inside it, or an owner that takes back an
 //!   intent before its last slot.
@@ -90,7 +89,7 @@ pub use super::shielded_consolidate::{Consolidation, consolidate_circuit};
 pub use super::shielded_spend::{Proven, Spend, l1_spend_key, spend_circuit, tier};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
 use super::tape::Tape;
-use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
+use super::{Delta, Digest, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 
 pub use panzk_notes::solana_squared::note_keys::SLOTS;
@@ -832,42 +831,6 @@ fn clear_witness(key: &ShieldedKey, m: [i64; 2], rate: &Rate, slots: &[(Offer, u
 }
 
 // --- Legs ---
-
-/// A private child's order for tokens of the public pool: its exit's recipient is this order's digest ([`Self::digest`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Buy {
-    pub pool: Key,
-    pub asset: Asset,
-    pub lamports: u64,
-    pub least: u64,
-    /// Lamports for the proposer.
-    pub fee: u64,
-    pub until: u64,
-    pub owner: Hash,
-    pub salt: [u8; 24],
-    /// The shielded account that makes the note.
-    pub shielded: Root,
-}
-
-impl Buy {
-    /// The recipient of the child's exit of [`Self::spends`] lamports.
-    pub fn digest(&self) -> Root {
-        let w: Vec<u8> = [self.asset, self.lamports, self.least, self.fee, self.until].iter().flat_map(|w| w.to_le_bytes()).collect();
-        short(&digest50(b"solana-squared.child-order/v2", &[&self.pool, &w, &self.owner, &self.salt, &bytes(&self.shielded)]))
-    }
-
-    pub fn spends(&self) -> Option<u64> {
-        self.lamports.checked_add(self.fee)
-    }
-
-    pub fn ask(&self) -> Ask {
-        Ask { sell: false, amount: self.lamports, least: self.least }
-    }
-
-    fn note(&self, paid: u64) -> DrgPool5Note {
-        DrgPool5Note::standard(note_asset(self.asset), paid, self.owner, self.salt)
-    }
-}
 
 /// What a transaction's digest is of, but for its salt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1694,8 +1657,6 @@ pub enum Op {
     Flow(Box<FlowBatch>),
     /// Owner self-settlement of one cleared keeperless flow escrow (`PanZk.Pool.FlowSelfSettle`).
     FlowSelfSettle(Box<FlowSelfSettle>),
-    /// Children's orders, and what the pool paid for each.
-    Bought(Vec<(Buy, u64)>),
     /// Lamports to an address above, and a fee.
     Exit { spend: Box<Spend>, to: Root, lamports: u64, fee: u64, salt: Root },
     /// Lamports to other accounts of the ledger, in the transaction that `opening` opens with `salt`. What of `out` they do not take is the fee: whoever
@@ -1725,7 +1686,6 @@ impl Op {
             Op::Swap(s) => (s.intents.iter().flat_map(|x| x.nullifiers).collect(), s.made()),
             Op::Flow(f) => (f.nullifiers(), f.made(key)),
             Op::FlowSelfSettle(s) => (vec![], s.notes.to_vec()),
-            Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
             Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
             Op::Consolidate { consolidation, .. } => (consolidation.active_nullifiers(), vec![consolidation.out_cm]),
         }
@@ -1872,24 +1832,6 @@ impl Op {
                 view.spend(&[], routed)?;
                 view.add(s.notes)?;
                 [0, 0]
-            }
-            Op::Bought(buys) => {
-                let mut got = 0i64;
-                for (b, paid) in buys {
-                    // The order names the account that makes its notes, or a proposer could deliver it into any account of the pool.
-                    if b.shielded != short(&st.key) {
-                        return Err("an order for another shielded account".into());
-                    }
-                    if (b.pool, b.asset) != (key.pool, key.asset) || st.slot > b.until || *paid == 0 || *paid < b.least {
-                        return Err("an order of another pool, past its last slot, or not filled".into());
-                    }
-                    got = i64::try_from(*paid).ok().and_then(|p| got.checked_add(p)).ok_or("an amount")?;
-                    book.order(st.tx, key.pool, key.asset, &b.ask(), *paid);
-                    book.delivered(st.tx, b.digest(), b.spends().ok_or("an amount")?);
-                }
-                view.spend(&[], routed)?;
-                view.add(buys.iter().map(|(b, paid)| b.note(*paid).commitment()))?;
-                [0, got]
             }
             Op::Exit { spend, to, lamports, fee, salt } => {
                 let only = Opening { exits: vec![Crossing::value(*to, *lamports)], keys: vec![short(&st.key)] };
@@ -2147,8 +2089,8 @@ impl ShieldedLeg {
                 let words = spend.words_of(&scope, (&asset, *out), &pay_binding(&scope, &short(&st.tx), *out));
                 proofs.push(slab(&spend.proof, SPEND_KEY_SBF, &words)?);
             }
-            Op::Bought(_) | Op::Consolidate { .. } => {
-                return Err("the orders of a private child or consolidation, which L1 does not follow".into());
+            Op::Consolidate { .. } => {
+                return Err("a consolidation, which L1 does not follow".into());
             }
         }
         let extra = if matches!(&self.op, Op::FlowSelfSettle(_)) {
@@ -2525,12 +2467,6 @@ impl Shielded {
         self.made(Op::Shield { notes, nonce, opening }, moved, slot)
     }
 
-    /// The notes of children's orders, each with what it was paid, at `slot`.
-    pub fn bought(&self, buys: Vec<(Buy, u64)>, slot: u64) -> Result<Made, String> {
-        let got = buys.iter().map(|b| b.1 as i64).sum();
-        self.made(Op::Bought(buys), [0, got], slot)
-    }
-
     /// The account after a swap of `intents` cleared as `c` at `slot`, before anything is proved, and what the leg moves.
     pub fn swapped(&self, intents: &[Intent], c: &Clearing, slot: u64) -> Result<(Shielded, [i64; 2]), String> {
         let nfs = Self::spent_by(intents, c);
@@ -2874,7 +2810,7 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
         Op::FlowSelfSettle(s) => {
             m.insert("self_settlement", s.proof.to_bytes().len());
         }
-        Op::Shield { .. } | Op::Bought(_) => {}
+        Op::Shield { .. } => {}
     }
     m
 }
@@ -2882,6 +2818,7 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Asset;
 
     const WAY: WayOut = WayOut { verifier: [0xC1; 32], key: [0xC2; 32], tier: 1, legs: false };
 

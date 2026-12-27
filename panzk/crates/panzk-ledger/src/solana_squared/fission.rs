@@ -384,8 +384,6 @@ pub struct Book {
     taken: RefCell<BTreeSet<Place>>,
     /// The makers whose quotes were seen: the number each quote names, and the account whose leg it is.
     makers: RefCell<Vec<(Place, u64, Key)>>,
-    /// What private children pay for their orders, less what was delivered for them: by transaction and order, the lamports of each.
-    owed: RefCell<BTreeMap<(Digest, Root, u64), i64>>,
     /// What the legs of markets of baskets leave to their stores, less what the stores moved: by transaction, market and asset.
     stores: RefCell<BTreeMap<Place, i128>>,
     /// The notes made of what others paid in, by transaction, account of notes and commitment, and those that boxes asked for ([`super::note_box`]).
@@ -482,16 +480,6 @@ impl Book {
         self.called.borrow_mut().insert((tx, key));
     }
 
-    /// A private child pays `lamports` for the order with the digest `order`.
-    pub(super) fn owes(&self, tx: Digest, order: Root, lamports: u64) {
-        *self.owed.borrow_mut().entry((tx, order, lamports)).or_default() += 1;
-    }
-
-    /// The notes of the order are made.
-    pub(super) fn delivered(&self, tx: Digest, order: Root, lamports: u64) {
-        *self.owed.borrow_mut().entry((tx, order, lamports)).or_default() -= 1;
-    }
-
     /// The account `notes` makes `note` in `tx`.
     pub(super) fn makes_note(&self, tx: Digest, notes: Key, note: [u8; 32]) {
         *self.noted.borrow_mut().entry((tx, notes, note)).or_default() += 1;
@@ -555,14 +543,11 @@ impl Book {
 
     /// Check that the legs by orders are the orders of the venues' proofs, all of them, in the proofs' order (Lean `batch_fills`,
     /// `clmm_batch_fills`, `lob_batch_fills`), each signed in the way that its venue's proof goes with, and that every quote is of the account its book's ring has under the maker's number.
-    /// Every order a private child pays for is delivered, once. The stores of a market of baskets move what its leg leaves to them (Lean
+    /// The stores of a market of baskets move what its leg leaves to them (Lean
     /// `stores_are_the_port`). Whoever a house was called by signed the transaction.
     pub fn settle(&self) -> Result<(), String> {
         if !self.called.borrow().is_subset(&self.signed.borrow()) {
             return Err("a house's call by an account that does not sign the transaction".into());
-        }
-        if self.owed.borrow().values().any(|n| *n != 0) {
-            return Err("a child's order that is not delivered, or not paid for".into());
         }
         let noted = self.noted.borrow();
         if self.boxed.borrow().iter().any(|(k, n)| noted.get(k).is_none_or(|m| m < n)) {

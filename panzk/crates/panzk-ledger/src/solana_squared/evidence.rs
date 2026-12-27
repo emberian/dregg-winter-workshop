@@ -63,8 +63,6 @@
 //!   a maker's account shows its signed quote ([`Proof::LobMaker`]);
 //! * a shielded account's asset and pool ([`shielded_amm`](super::shielded_amm)), in a step ledger: the commitment is of its notes,
 //!   and a leg makes notes, spends them, or trades many owners' notes with the public pool by one order;
-//! * a child ledger whose programs are private ([`private_l3`]), in a step ledger: like an instance whose batches are one proof, with
-//!   its claims answered by proofs that do not say what they are of;
 //! * a child ledger under keys ([`step::child`](super::step::child)), in a step ledger: a leg is a proof of its batch that L1 checks itself, so it settles where no
 //!   committee's word is taken, and so do its own children in it.
 
@@ -103,7 +101,6 @@ use super::partition_market::{self, MarketKey as PartitionKey};
 use super::payword::{Channel, PayLeg};
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
 use super::qwen_gate::{self, GateKey, GateLeg, Opening, Screens};
-use super::private_l3::{self, PrivateLeg};
 use super::scoring_dealer::{DealerKey, ScoringDealerLeg};
 use super::note_box::NoteBox;
 use super::reverse_order::ReverseLeg;
@@ -348,8 +345,6 @@ pub enum VkDesc {
     /// An order whose lamports are for a payment on an EVM chain. Its terms are in the account's commitment.
     ReverseOrder,
     Collection(CollectionKey),
-    /// A child ledger of private programs, by its [`StepChain::code`].
-    PrivateStep(Digest),
     /// A child ledger under keys, whose batches L1 checks by their own proofs.
     Child(child::Code),
     /// What a party gives in a step across instances.
@@ -404,7 +399,6 @@ impl VkDesc {
             VkDesc::NoteBox => super::note_box::note_box_digest(),
             VkDesc::ReverseOrder => super::reverse_order::reverse_order_digest(),
             VkDesc::Collection(key) => key.digest(),
-            VkDesc::PrivateStep(chain) => private_l3::vk_digest(chain),
             VkDesc::Child(code) => code.digest(),
             VkDesc::Lane(key) => key.digest(),
             VkDesc::Book => atomic::book::key_digest(),
@@ -449,7 +443,6 @@ impl VkDesc {
             | VkDesc::Collection(_)
             | VkDesc::Lane(_)
             | VkDesc::Book
-            | VkDesc::PrivateStep(_)
             | VkDesc::Child(_)
             | VkDesc::Bounty(_)
             | VkDesc::KernelBounty(_)
@@ -601,8 +594,6 @@ pub enum Proof {
     ReverseOrder(Box<ReverseLeg>),
     /// A mint or a move of a collection of generative pieces.
     Collection(Box<CollectionLeg>),
-    /// A batch of a child ledger of private programs.
-    PrivateStep(Box<PrivateLeg>),
     /// The leg of a ledger inside this one, by the proof of what it did.
     Child(Box<ChildLeg>),
     /// A move of what a party gives in a step across instances.
@@ -2089,9 +2080,6 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::Collection(p) if self.name(&p.key.digest()) == *vk => {
                 self.step_ledger().and_then(|of| p.verify(&|d| self.name(d), st, of.profile))
             }
-            Proof::PrivateStep(p) if self.name(&private_l3::vk_digest(&p.chain)) == *vk => self.step_ledger().and_then(|_| {
-                p.verify(self.world.step_child(&self.child_id(&st.key), &p.chain)?, st, &self.orders)
-            }),
             Proof::Child(p) if p.code.digest() == *vk => self.step_ledger().and_then(|of| p.verify(self.world, of, vk, st)),
             Proof::Lane(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.check(&of.instance(), st, &self.usage(vk, st))),
             Proof::Panel(p) if step::wide(&p.terms.vk()) == *vk => self.step_ledger().and_then(|_| p.check(st, &step::narrow(&self.usage(vk, st)).ok_or("not a leg's digest")?)),

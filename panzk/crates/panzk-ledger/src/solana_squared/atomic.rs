@@ -38,7 +38,7 @@
 //!
 //! These legs are claims that the stakers of an instance check before they sign its batch. L1 does not check them, so a batch with one settles only in a vault that takes its stakers' certificate for that: a vault
 //! that names a step ledger does not settle it (`step::l1_claims`). A party may instead have what it gives in an account of [`panel`], under a key that is a program: there the arbiters seal what they accepted, and the proof of the
-//! closed step book reads their seals, so nobody is left a claim to check. Two accounts of one ledger, a private child's and a venue's, need none of this: one transaction has a leg of each, and the ledger's proof has both or neither.
+//! closed step book reads their seals, so nobody is left a claim to check. Two accounts of one ledger, a wallet's and a venue's, need none of this: one transaction has a leg of each, and the ledger's proof has both or neither.
 
 pub mod audit;
 pub mod book;

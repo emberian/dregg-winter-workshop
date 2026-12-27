@@ -9,7 +9,7 @@
 use super::SbpfShardInput;
 use super::cpi::SbpfCallRecord;
 use super::syscalls::{is_derivation, on_curve};
-use private_runtime::curve;
+use super::curve;
 
 /// A root for each digest of a search, in its order; the last is of one that is no point.
 pub type Roots = Vec<[u8; 32]>;
