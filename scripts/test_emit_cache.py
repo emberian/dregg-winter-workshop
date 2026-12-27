@@ -111,6 +111,15 @@ mod tests {
         self.assertIn("Cargo did not run", result)
         self.assertNotIn("1 passed", result)
 
+    def test_newer_runtime_requirement_on_older_base(self):
+        with (self.root / "reader/Cargo.toml").open("a") as f:
+            f.write('[package.metadata.artifacts]\nrun = ["tiny/new"]\n')
+        result = self.call("--guard", "--", "cargo", "test", "--offline", "-p", "reader", rc=2)
+        self.assertIn("reader/Cargo.toml (reader) requests runtime job tiny/new", result)
+        self.assertIn("scripts/artifacts.tsv does not declare", result)
+        self.assertIn("Cargo did not run", result)
+        self.assertNotIn("lake build", result)
+
     def test_publication_is_complete_and_bound_to_the_checkout(self):
         import integrator as I
         from unittest.mock import patch

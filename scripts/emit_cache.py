@@ -423,6 +423,12 @@ def selection(opts):
         if c in opts.tests:
             selected.update(crates[c]["tests"])
         if c in opts.run:
+            undeclared = set(crates[c]["run"]) - jobs.keys()
+            if undeclared:
+                cargo = Path(crates[c]["dir"]) / "Cargo.toml"
+                raise ValueError(f"{cargo} ({c}) requests runtime job {sorted(undeclared)[0]} "
+                                 f"which {path} does not declare. Check that the crate and emission "
+                                 "manifest come from compatible revisions.")
             selected.update(crates[c]["run"])
     if not (opts.jobs or opts.crates or opts.tests or opts.run):
         selected.update(jobs)
