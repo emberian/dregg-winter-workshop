@@ -1,0 +1,4 @@
+wallet-authority	panzk-programs	lib	-	wallet_authority_account::tests::the_program_refuses_what_the_terms_forbid	light	-	--nocapture
+wallet-authority	solana-squared-runtime	lib	-	book::tests::port_tests::a_wallet_pays_by_its_tiers_and_no_further book::tests::port_tests::a_proof_of_one_turn_moves_nothing_else	light	-	--nocapture
+wallet-authority	solana-squared-runtime	lib	-	book::tests::port_tests::one_device_pays_within_its_cap_under_the_vault_proof	heavy	GATE_GB=30	--ignored --exact --nocapture
+wallet-authority	solana-squared-runtime	lib	-	book::tests::port_tests::three_devices_pay_past_every_cap_under_the_vault_proof	heavy	GATE_GB=30	--ignored --exact --nocapture

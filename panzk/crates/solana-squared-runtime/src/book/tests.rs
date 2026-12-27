@@ -6,6 +6,7 @@ mod across_tests;
 mod epoch_rotation;
 mod child_tests;
 mod naming;
+mod port_tests;
 mod doors_tests;
 mod flow_orders_tests;
 mod locked_generated;

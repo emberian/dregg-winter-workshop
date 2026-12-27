@@ -29,6 +29,7 @@ use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, c
 use std::borrow::Cow;
 use std::cell::RefCell;
 pub mod custody;
+pub mod port;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
@@ -4101,6 +4102,16 @@ impl Work {
                 Ok(result)
             }
             MempoolAction::WalletAuthority { turn_hex } => custody::run(self, env, unhex("wallet turn", turn_hex)?),
+            MempoolAction::PortTurn { account, commitment, nonce, debit, fee, payee, salt, proof_hex } => {
+                if !env.proved || env.code_below().is_err() {
+                    return Err("the vault takes no program proofs".into());
+                }
+                let exits = port::exits(*debit, *fee, payee.as_ref())?;
+                let shown = Proof::Proven(Box::new(panzk_zkvm::solana_squared::step::closing::ProgramCall::from_node_bytes(&unhex("a port's proof", proof_hex)?)?));
+                // For the count that its devices signed: the account's, or a later one where a turn missed its slot.
+                let legs = vec![leg(*account, *commitment, -signed(*debit)?, (NATIVE, 0), Auth::ClaimedFor(*nonce))];
+                self.run(&Transaction { salt: *salt, legs, exits, fee: *fee, ..Transaction::default() }, vec![shown]).map(|()| Value::Null)
+            }
             MempoolAction::NameLetter { envelope_hex } => {
                 let number = self.book.letter(&mut self.state.names, &unhex("a letter", envelope_hex)?)?;
                 Ok(json!({ "letter": number.to_string() }))
@@ -4627,6 +4638,7 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::ShieldedFaucet { .. } => env.pool.iter().map(|p| key_of(&p.faucet)).collect(),
         MempoolAction::Shield { from, .. } | MempoolAction::TokensOut { from, .. } => vec![*from],
         MempoolAction::WalletAuthority { turn_hex } => custody::address(&env.inst, turn_hex).into_iter().collect(),
+        MempoolAction::PortTurn { account, .. } => vec![*account],
         MempoolAction::NameV2 { .. } => env.pool.iter().map(|p| p.notes).collect(),
         MempoolAction::ReverseOrderFund { terms_hex, .. } => reverse_terms(terms_hex).map(|t| t.address()).into_iter().collect(),
         MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map(|l| l.terms.address()).into_iter().collect(),
@@ -4804,6 +4816,7 @@ impl Draft {
             MempoolAction::ReverseOrderFund { terms_hex, fee, .. } => reverse_terms(terms_hex).map_or(0, |t| t.lamports.saturating_add(*fee)),
             MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map_or(0, |l| l.terms.lamports),
             MempoolAction::AgileMove { exits, fee, .. } => exits.iter().fold(*fee, |s, e| s.saturating_add(e.1)),
+            MempoolAction::PortTurn { debit, .. } => *debit,
             MempoolAction::BountyPay { lamports, .. }
             | MempoolAction::KernelBountyPay { lamports, .. }
             | MempoolAction::KernelBountyRefund { lamports, .. } => *lamports,

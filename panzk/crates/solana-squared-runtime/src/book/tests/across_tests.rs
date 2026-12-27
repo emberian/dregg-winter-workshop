@@ -482,7 +482,7 @@ fn top_level_program_closes_by_proof() {
     settle_program(dir, generated.keys_dir, m, &t, &a);
 }
 
-fn settle_program(dir: tempfile::TempDir, keys_dir: std::path::PathBuf, m: crate::config::NetworkManifest, t: &Two, a: &Assembled) {
+pub(super) fn settle_program(dir: tempfile::TempDir, keys_dir: std::path::PathBuf, m: crate::config::NetworkManifest, t: &Two, a: &Assembled) {
     use panzk_zkvm::solana_squared::step::{fold::FoldBook, l1::Opening1};
     assert!(crate::l1_shown::Shown::of(&t.member, &a.tape.claims, &[]).is_err());
     let [p] = &a.proofs[..] else { panic!("one program proof") };

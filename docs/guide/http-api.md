@@ -132,6 +132,7 @@ One JSON object a message, by its `event`:
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
 | `POST /programs/deploy`, `/programs/call` | yes | Signed [program registration and execution](#registered-programs) |
 | `POST /evm/create`, `/evm/step` | yes | Signed [EVM circuit registration and execution](#evm-accounts) |
+| `POST /custody/port`, `/custody/port/prove` | yes | A turn of [a wallet of three devices](#a-wallet-of-three-devices) with its proof, and the proof of a turn that the devices signed |
 | `POST /market`, `/markets/quote` | yes | [An act on the markets](trading.md), and what an order would come to now |
 | `POST /credentials/enroll` | yes | `{attrs, hold}`: the test issuer enrolls whoever asks. `hold` is a hash of the holder's blinding factor (`uniform_blind_vc::vc_hold`). Answers `{slot, era}` when the ledger has them |
 | `POST /credentials/claim`, `/credentials/vote` | yes | A credential's presentation at the faucet, once a day each, and at the poll, once. Each is an action of the ledger, answered when its batch is certified. A claim whose payment failed is sent again for the same address |
@@ -169,6 +170,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `agent_create`, `agent_move` | yes | An [agent that nobody has the key of](#agents) |
 | `bounty_improve` | at `/improve` | See [Paid improvement](replaceable-verifiers.md#paid-improvement) |
 | `name`, `name_letter` | yes | `tx_hex`: a handle registered or changed, with its proof; `envelope_hex`: a sealed payment link |
+| `port_turn` | at `/custody/port` | `account`, `commitment`, `salt` (roots), `nonce`, `debit`, `fee`, `payee` (a root, or null), `proof_hex`: a turn of [a wallet of three devices](#a-wallet-of-three-devices) |
 | `name_v2` | yes | `tx_hex`: an operation of the certified directory with its part in the ledger, as onboarding makes it |
 | `piece` | yes | `given_hex`: a generative piece minted, or handed on, with its proof (`collection::Given::to_bytes`) |
 | `agile_create`, `agile_move` | at `/improve`; `agile_move` also here | See [Who may replace a verifier](replaceable-verifiers.md) |
@@ -281,6 +283,39 @@ The node reports `directoryV2` as `unproved`. Members check the operation and th
 7. For a silent gift, use a fresh policy salt and fund the invoice before submitting the lock. Redemption needs a fresh proof for the claim challenge and reveals the profile and policy salt. The ledger signer checks the finalized approval and its 32-byte digest from `GET /names/v2/approval/<nullifier>`, then signs the digest under `APPROVAL_CTX`. POST the raw ML-DSA-65 signature to `/names/v2/release/<nullifier>` on the scheduled seats. Unseal enough replies locally. One signed graduation publishes the living record and lands the note together.
 
 `POST /custody` takes a wallet `Request`. A wallet authority action returns its certified result, including `state`, also when sent through `/submit` or `/rpc`. Apply the opening to the original wallet state and compare its commitment with the certified account before signing another turn. Anonymous opening sends the PQTR16 proof without guardian identities or nullifiers.
+
+### A wallet of three devices
+
+On a network whose vault checks proofs and takes program proofs (`programCalls` in `GET /network`), an account can be under the key of the wallet's
+port, a program that is written and proved in Lean (`PanZk.Zkvm.WalletAuthorityBook`). The key is made of the wallet's terms, which never change: three
+one-time keys, one for each device, one address on Solana that the wallet pays, and its caps. Each turn is shown by a proof of that program, which the
+batch's proof takes in, so the vault pays the address only for a turn that the program took.
+
+| Turn | Signed by | Bound |
+|---|---|---|
+| `hot` | one device | `per_tx` lamports at once, `hot` in the last `window` slots, `drawdown` ever |
+| `standard` | two | `standard` in the last `window` slots, `drawdown` ever |
+| `cold` | all three | none: it pays past every cap, also while the wallet is frozen |
+| `freeze` | one | for `freeze_for` slots nobody pays by `hot` or `standard`, and nobody freezes again |
+| `thaw` | all three | ends a freeze |
+
+A slot here is the ledger's, one a batch: a window is a number of batches and no length of time, and so is a freeze. Four payments by one or two devices fit
+a window, and a fifth waits. A device's key is one tree of 1,022 one-time keys, and the terms name it for good: a wallet takes 1,022 turns in all, each signed try
+counted, also one that missed its slot. With one device lost the other two still pay by `hot` and `standard` up to what is left of `drawdown`, and what the wallet
+holds beyond that stays there, since `cold` takes all three. A freeze and a thaw pay no fee. A wallet pays its one address and nobody else. It has no change of devices: whoever replaces a device opens another
+wallet with the new key and has all three pay into the pinned address, which pays into the new wallet. The guardians and the recovery of
+[the wallet authority](#testing-the-v2-directory-and-custody) are not this program's, and a network whose vault checks proofs does not take `/custody`.
+
+1. Make the account with `create_account`: `vk` is the bound key of the terms under the port's descriptor, `commitment` that of the first state
+   (`solana_squared_runtime::book::port::open`). Pay into its address from Solana or from another account.
+2. Each device signs the turn's message with its one-time key of the account's count (`port::SignedTurn::message`): the terms, this ledger, the account, both states, the
+   count, the slot of the batch that is to take it, the amount and the transaction. A turn is good in that one slot. One that missed it is signed again with the next
+   count, which the account then goes on from.
+3. `POST /custody/port/prove` with the `SignedTurn` answers `{"ok": Call}`, the `Call` to send: `{account_hex, commitment_hex, nonce, debit, fee, payee_hex, salt_hex, proof_hex}`. The node
+   works on it for some seconds, and an address is let ask a few times in ten minutes. The proof is 3.8 MB (7.6 MB of the `Call`, in hex), whatever the turn. The proof has nothing in it that the devices did not sign, and anybody with the
+   turn and its signatures makes the same with `port::SignedTurn::prove`. A turn that the program refuses has none, and the answer does not say which condition failed.
+4. `POST /custody/port` with the `Call`. The node asks the proof whether it states this debit, fee, address, count and state for this account, and refuses anything else.
+   `debit` is what leaves the account; the address gets `debit - fee`.
 
 ### Clearing venues
 

@@ -150,7 +150,8 @@ pub struct Limits {
     pub solana_day: u32,
     /// Faucet payments one address is let ask for in a day.
     pub faucet: u32,
-    /// Keys for private look-ups of names that one address may leave in ten minutes, and all in a minute; and queries under them, each of which reads a whole table.
+    /// Keys for private look-ups of names that one address may leave in ten minutes, and as many proofs of a wallet's turns that it may ask for; all of both in a minute; and queries under the keys, each of
+    /// which reads a whole table.
     pub keys: u32,
     pub all_keys: u32,
     pub queries: u32,
@@ -176,7 +177,7 @@ const KINDS: [&str; 18] = [
     "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
 ];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 31] = [
+const NOT_HERE: [(&str, &str); 32] = [
     ("evm_account_create", "create the account at /evm/create"),
     ("evm_account_step", "advance the account at /evm/step"),
     ("land_note", "send the invoice to a node of the network"),
@@ -209,6 +210,7 @@ const NOT_HERE: [(&str, &str); 31] = [
     ("bounty_create", "this front does not pass it on: it goes to a node of the network"),
     ("bounty_pay", "this front does not pass it on: it goes to a node of the network"),
     ("wallet_authority", "this front does not pass it on: it goes to a node of the network"),
+    ("port_turn", "a turn of a wallet's port goes to /custody/port"),
 ];
 /// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
 /// piece 0.9 to 1.05 MB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
@@ -217,6 +219,10 @@ pub const MOST: usize = 2 << 20;
 pub const TICKET: &str = "/ggm/ticket";
 /// A reader's key for private look-ups of names, which the node works on for seconds.
 const KEY: &str = "/names/key";
+/// A turn of a wallet's port with its proof ([`crate::book::port::Call`]), and the proof of one that its devices signed, which the node works on
+/// for seconds as it does on a reader's key.
+const PORT: &str = "/custody/port";
+const PROVE: &str = "/custody/port/prove";
 /// An Agile move submits both the admission and its equivalence or migration proof in hex.
 const MOST_IMPROVEMENT: usize = crate::net::MAX_BODY;
 /// The limit for concurrent bodies from one address and for a standalone certificate check.
@@ -303,7 +309,7 @@ pub fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 pub fn takes(path: &str) -> bool {
     if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -383,7 +389,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         // Signed records and on-boarding actions only. No seat RPC or
         // network setup through the browser's directory route.
@@ -432,7 +438,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
 /// action tells everybody (a quote's side and amount, an order's opening for a keeper), nor what the issuer or the faucet of one node does.
 pub fn elsewhere(path: &str, body: &[u8]) -> bool {
     match path {
-        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | "/renew" | "/consolidate" | "/exit" | "/flow-settle" => true,
+        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/renew" | "/consolidate" | "/exit" | "/flow-settle" => true,
         "/swap" => !opened(body),
         _ => false,
     }
@@ -488,18 +494,20 @@ pub fn runs_once(path: &str, body: &[u8]) -> bool {
         "/swap" => !opened(body),
         // They spend a note or an escrow, or move nothing.
         "/renew" | "/consolidate" | "/exit" | "/flow-settle" | "/improve/check" | "/verifier/check" => true,
+        // Its proof is for one count of the account, and a proof that is asked for twice is made twice and moves nothing.
+        PORT | PROVE => true,
         _ => false,
     }
 }
 
 fn improves(path: &str) -> bool {
-    path.starts_with("/improve") || path == "/verifier/check" || matches!(path, "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step")
+    path.starts_with("/improve") || path == "/verifier/check" || matches!(path, "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT)
 }
 
 pub fn post_limit(path: &str) -> usize {
     if let Some(n) = crate::net::blind_names::limit(path) { return n; }
     match path {
-        "/improve" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" => MOST_IMPROVEMENT,
+        "/improve" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT => MOST_IMPROVEMENT,
         _ if improves(path) => BODY_SHARE,
         KEY => crate::names_desk::MOST_KEY,
         p if crate::net::note_sync::public(p, true) => crate::names_desk::MOST_ASK,
@@ -520,6 +528,7 @@ pub fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Resu
         "/names/ask" | crate::net::blind_names::EVAL | crate::net::blind_names::PROFILE => What::Query,
         crate::net::blind_names::TICKET => What::Ticket,
         KEY => What::Key,
+        PROVE => What::Prove,
         // An issuer for tests enrolls whoever asks, so that is what an address is let do a few times. A claim is a credential's, once a day from anywhere.
         "/credentials/enroll" => What::Faucet,
         "/solana" => What::Solana,
@@ -533,7 +542,7 @@ pub fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Resu
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute"));
     };
     // What is not taken here uses up nobody's share.
-    if let Err(why) = if matches!(what, What::Look | What::Solana | What::Key | What::Query | What::Ticket) { Ok(()) } else { acts(path, body) } {
+    if let Err(why) = if matches!(what, What::Look | What::Solana | What::Key | What::Prove | What::Query | What::Ticket) { Ok(()) } else { acts(path, body) } {
         return Err(refuse(StatusCode::BAD_REQUEST, why));
     }
     Ok((what, seat))
@@ -628,6 +637,8 @@ pub enum What {
     Act,
     Faucet,
     Key,
+    /// The proof of a turn of a wallet's port.
+    Prove,
     Query,
     Proof,
     Peer,
@@ -637,7 +648,7 @@ pub enum What {
 const SPAN: fn(What) -> Duration = |w| match w {
     What::Look | What::Peer => Duration::from_secs(10),
     What::Solana => Duration::from_secs(10),
-    What::Act | What::Key | What::Query | What::Proof | What::Ticket => Duration::from_secs(600),
+    What::Act | What::Key | What::Prove | What::Query | What::Proof | What::Ticket => Duration::from_secs(600),
     What::Faucet | What::SolanaDay => Duration::from_secs(86_400),
 };
 
@@ -687,11 +698,12 @@ impl Known {
             What::Proof => (l.proofs, "too many proofs from your address: wait some minutes"),
             What::Query => (l.queries, "too many look-ups from your address: wait some minutes"),
             What::Key => (l.keys, "too many keys for private look-ups from your address: wait some minutes"),
+            What::Prove => (l.keys, "too many proofs of a wallet's turns asked from your address: wait some minutes"),
             What::Faucet => (l.faucet, "too many requests to the faucet from your address: come back tomorrow"),
         };
         let mut all = match what {
             What::Look | What::Solana | What::SolanaDay | What::Proof | What::Peer => None,
-            What::Key => Some((&mut self.all_keys, l.all_keys)),
+            What::Key | What::Prove => Some((&mut self.all_keys, l.all_keys)),
             What::Query => Some((&mut self.all_queries, l.all_queries)),
             What::Ticket => Some((&mut self.all_tickets, l.all_actions)),
             What::Act | What::Faucet => Some((&mut self.all, l.all_actions)),

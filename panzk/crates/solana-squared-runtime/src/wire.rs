@@ -1850,6 +1850,23 @@ pub enum MempoolAction {
     NameV2 { tx_hex: String },
     /// Native wallet leg. Public evidence contains no guardian openings.
     WalletAuthority { turn_hex: String },
+    /// One leg of an account under a program's bound key that pays an address on L1, as a turn of a wallet's native port does
+    /// ([`crate::book::port`]): `debit` lamports leave the account, `fee` of them for the ledger and the rest for `payee`. `proof_hex` is
+    /// `ProvenLeg::node_bytes` of a proof that states this transaction, the count `nonce`, the batch's slot, the account and the ledger, so
+    /// nobody signs beside it. A turn that moves nothing has no `payee`.
+    PortTurn {
+        account: Root,
+        commitment: Root,
+        nonce: u64,
+        #[serde(default)]
+        debit: u64,
+        #[serde(default)]
+        fee: u64,
+        #[serde(default)]
+        payee: Option<Root>,
+        salt: Root,
+        proof_hex: String,
+    },
 }
 
 impl MempoolAction {

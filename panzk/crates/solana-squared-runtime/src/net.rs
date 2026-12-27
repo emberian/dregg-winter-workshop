@@ -1181,6 +1181,8 @@ pub(crate) mod blind_names;
 
 pub(crate) struct Server {
     program_calls: bool,
+    /// The ledger's instance, which a turn of a wallet's port is signed for.
+    inst: panzk_zkvm::solana_squared::step::Root,
     collection: Option<Arc<flow_collection::Collection>>,
     role: RoleKind,
     me: PeerId,
@@ -2069,6 +2071,19 @@ impl Server {
         match path {
             "/rpc" => self.rpc(body).await,
             "/custody" => self.act(path, body, |b| Ok(MempoolAction::WalletAuthority { turn_hex: hex::encode(b) })).await,
+            "/custody/port" | "/custody/port/prove" if !self.program_calls => bad("a wallet's port requires an L1 proof network with recursive roots".into()),
+            // Whether the proof is of this turn is asked where a batch takes it.
+            "/custody/port" => self.act(path, body, |b| parse::<crate::book::port::Call>(b).and_then(|c| c.action())).await,
+            // Nothing of the node's is in the proof, and nothing of the wallet's but what its devices signed.
+            "/custody/port/prove" => {
+                let inst = self.inst;
+                let made = aside(move || parse::<crate::book::port::SignedTurn>(&body).and_then(|t| t.prove(&inst, crate::cli::fresh_secret()?))).await;
+                match made {
+                    Ok(Ok(call)) => success(call, true),
+                    Ok(Err(e)) => bad(e),
+                    Err(r) => r,
+                }
+            }
             "/names/key" | "/names/ask" => self.read_names(path, body).await,
             "/quote" => match parse::<QuoteRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::QuoteAmm { sell: r.sell, amount: r.amount.0 }).await,
@@ -2792,7 +2807,7 @@ pub async fn start_daemon(
         None
     };
     let blind_gateway = blind_names::Gateway::load_dir(&names_v2_dir)?.map(Arc::new);
-    let server = Arc::new(Server { blind_gateway, program_calls: manifest.execution.program_calls(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let server = Arc::new(Server { blind_gateway, program_calls: manifest.execution.program_calls(), inst: manifest.step_chain()?.instance(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some(collection) = server.collection.clone() {
         tasks.spawn(collection.run(server.clone()));
     }

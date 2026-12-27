@@ -171,14 +171,18 @@ impl Turn {
     }
 
     fn arena(&self, signatures: &[Option<Signature>; 3]) -> Result<Vec<u64>, StepError> {
-        let message = self.message()?;
+        self.witness(&self.message()?, signatures)
+    }
+
+    /// The program's witness of the turn, whose devices signed `message`.
+    fn witness(&self, message: &Root, signatures: &[Option<Signature>; 3]) -> Result<Vec<u64>, StepError> {
         let mut words = self.policy.words().as_flattened().to_vec();
         words.extend_from_slice(self.before.words().as_flattened());
         words.extend_from_slice([self.next_wallet, self.account, self.instance, self.operation(), self.salt].as_flattened());
         let mut cell = 20 * 2;
         for (sig, key) in signatures.iter().zip(&self.policy.devices) {
             if let Some(sig) = sig {
-                if !sig_ok(key, self.nonce, &message, sig) { return Err(StepError::Refused); }
+                if !sig_ok(key, self.nonce, message, sig) { return Err(StepError::Refused); }
                 let path = cell + 2 * sig.shown.len() as u64;
                 words.extend([1, sig.salt, cell, path]);
                 cell = path + 2 * sig.path.len() as u64;
@@ -340,6 +344,104 @@ mod tests {
         assert!(t.after().is_err(), "past lifetime drawdown");
         t.amount = 4;
         t.run(&sign(&t, 1)).unwrap();
+    }
+
+    /// Whether the emitted program takes the turn as it is, where nothing checks it before: the devices `by` sign what the program
+    /// makes of it, so only the program's own rules are left to refuse it.
+    fn taken(t: &Turn, keys: &[Keys; 3], by: &[usize]) -> bool {
+        let mut after = t.before.clone();
+        match t.action {
+            Action::Freeze => after.frozen_until = t.slot + t.policy.freeze_for,
+            Action::Thaw => after.frozen_until = 0,
+            Action::Cold => {}
+            Action::Hot | Action::Standard => {
+                after.times.rotate_left(1);
+                after.amounts.rotate_left(1);
+                (after.times[3], after.amounts[3]) = (t.slot, t.amount);
+                after.spent += t.amount;
+            }
+        }
+        (after.wallet, after.slot) = (t.next_wallet, t.slot);
+        let tx = tx_of(&t.salt, &t.exits(), std::iter::once(t.account));
+        let m = chain(&[[0x5741504f52543031, 0, 0, 0], t.policy.terms(), t.instance, t.account, t.before.commitment(), after.commitment(), t.operation(), tx]);
+        let signatures = std::array::from_fn(|i| by.contains(&i).then(|| keys[i].sign(t.nonce, &m)).flatten());
+        let arena = t.witness(&m, &signatures).unwrap();
+        let took = book().execute_with_args(0, 0, 0, &t.policy.terms(), 1 << 32, t.before.commitment(), arena)
+            .is_ok_and(|e| e.statement.outcome == SemOutcome::Ok && e.statement.settled_root == after.commitment());
+        // The devices' own check of a turn says the same, where the turn has the signatures of its tier.
+        if took {
+            assert_eq!(t.after().unwrap(), after);
+        } else if by.len() == 3 {
+            assert!(t.after().is_err());
+        }
+        took
+    }
+
+    /// Turns that real devices signed and that the terms forbid, each beside the nearest turn that they allow.
+    #[test]
+    fn the_program_refuses_what_the_terms_forbid() {
+        let keys = [71, 72, 73].map(|b| Keys::new([b; 32]));
+        let policy = Policy { devices: keys.each_ref().map(Keys::vk), charter: [20; 4], payee: [21; 4],
+            window: 10, per_tx: 5, hot: 8, standard: 12, freeze_for: 3, drawdown: 20 };
+        let turn = |before: &State, slot: u64, action: Action, amount: u64, fee: u64| Turn {
+            policy: policy.clone(), before: before.clone(), next_wallet: [22; 4], account: [23; 4], instance: [24; 4],
+            nonce: 0, slot, action, amount, fee, salt: [25; 4],
+        };
+        let fresh = State::default();
+        let paid = turn(&fresh, 1, Action::Hot, 5, 1).after().unwrap();
+        let spent = State { spent: 18, slot: 50, ..State::default() };
+        let frozen = State { frozen_until: 10, slot: 7, ..State::default() };
+        let later = State { times: [0, 0, 0, 9], amounts: [0, 0, 0, 1], ..State::default() };
+        use Action::*;
+        let cases: [(&State, u64, Action, u64, u64, &[usize], bool); 35] = [
+            // One device pays the cap of a payment and no more, and any one of the three does.
+            (&fresh, 1, Hot, 5, 1, &[0], true),
+            (&fresh, 1, Hot, 6, 1, &[0], false),
+            (&fresh, 1, Hot, 5, 1, &[2], true),
+            (&fresh, 1, Hot, 5, 1, &[], false),
+            // A payment pays the address something.
+            (&fresh, 1, Hot, 2, 2, &[0], false),
+            // Two pay the window's cap and no more, and one does not pay what two may.
+            (&fresh, 1, Standard, 12, 1, &[0, 1], true),
+            (&fresh, 1, Standard, 12, 1, &[0, 2], true),
+            (&fresh, 1, Standard, 13, 1, &[0, 1], false),
+            (&fresh, 1, Standard, 12, 1, &[1], false),
+            // What was paid counts for a window, and not after it.
+            (&paid, 2, Hot, 3, 1, &[0], true),
+            (&paid, 2, Hot, 4, 1, &[0], false),
+            (&paid, 10, Hot, 4, 1, &[0], false),
+            (&paid, 11, Hot, 4, 1, &[0], true),
+            (&paid, 2, Standard, 7, 1, &[0, 1], true),
+            (&paid, 2, Standard, 8, 1, &[0, 1], false),
+            // One or two devices pay 20 ever. All three pay past it.
+            (&spent, 100, Hot, 2, 1, &[0], true),
+            (&spent, 100, Hot, 3, 1, &[0], false),
+            (&spent, 100, Standard, 3, 1, &[0, 1], false),
+            (&spent, 100, Cold, 3, 1, &[0, 1, 2], true),
+            (&fresh, 1, Cold, 30, 1, &[0, 1, 2], true),
+            (&fresh, 1, Cold, 30, 1, &[0, 1], false),
+            // While it is frozen neither one nor two pay, nobody freezes again, and all three pay or end it.
+            (&frozen, 8, Hot, 2, 1, &[0], false),
+            (&frozen, 8, Standard, 2, 1, &[0, 1], false),
+            (&frozen, 8, Freeze, 0, 0, &[0], false),
+            (&frozen, 8, Cold, 2, 1, &[0, 1, 2], true),
+            (&frozen, 8, Thaw, 0, 0, &[0, 1, 2], true),
+            (&frozen, 8, Thaw, 0, 0, &[0, 1], false),
+            (&frozen, 10, Hot, 2, 1, &[0], true),
+            (&frozen, 10, Freeze, 0, 0, &[1], true),
+            // No turn is before the wallet's last, or before a payment that it counts.
+            (&frozen, 6, Cold, 2, 1, &[0, 1, 2], false),
+            (&later, 5, Hot, 2, 1, &[0], false),
+            // All three pay the address something, and end a freeze with nothing.
+            (&fresh, 1, Cold, 2, 2, &[0, 1, 2], false),
+            (&frozen, 8, Thaw, 1, 0, &[0, 1, 2], false),
+            // A freeze moves nothing.
+            (&fresh, 1, Freeze, 1, 0, &[0], false),
+            (&fresh, 1, Freeze, 0, 0, &[0], true),
+        ];
+        for (i, (before, slot, action, amount, fee, by, allowed)) in cases.into_iter().enumerate() {
+            assert_eq!(taken(&turn(before, slot, action, amount, fee), &keys, by), allowed, "case {i}: {action:?} of {amount} at {slot} by {by:?}");
+        }
     }
 
     #[test]
