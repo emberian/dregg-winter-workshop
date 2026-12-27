@@ -379,7 +379,7 @@ fn directory(samples: usize) {
             p.to_bytes().len(),
             payload(&b[..]),
             w.commitment().len(),
-            payload(&[shares[0].y]) + ShareProof::BYTES,
+            payload(&[shares[0].y]) + shares[0].proof.to_bytes().len(),
             out.len()
         );
     }

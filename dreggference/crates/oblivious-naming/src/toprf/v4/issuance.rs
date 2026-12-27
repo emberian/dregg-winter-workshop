@@ -291,9 +291,12 @@ impl Seat {
         if q & (1 << self.id) == 0 {
             return None;
         }
-        let width = 10 + 8 * DEGREE + ShareProof::BYTES;
-        r.take(32 + PK + 32 + VECTOR_BYTES + width * (q & ((1 << self.id) - 1)).count_ones() as usize)?;
-        r.take(width)
+        r.take(32 + PK + 32 + VECTOR_BYTES)?;
+        // The quorum's shares are in the order of its seats; this seat's follows those of the seats below it.
+        for _ in 0..(q & ((1 << self.id) - 1)).count_ones() {
+            r.take(Share::wire_len(r.0)?)?;
+        }
+        r.take(Share::wire_len(r.0)?)
     }
 
     pub fn certify(&self, p: &PublicParams, frame: &[u8]) -> Result<Vec<u8>, ToprfError> {
@@ -309,8 +312,12 @@ impl Seat {
         let pk = r.take(PK).ok_or(BAD)?;
         let c = r.fixed().ok_or(BAD)?;
         let b = read_vector(r.take(VECTOR_BYTES).ok_or(BAD)?);
-        let n = q.count_ones() as usize * (10 + 8 * DEGREE + ShareProof::BYTES);
-        let shares = Share::read_shares(r.take(n).ok_or(BAD)?).ok_or(BAD)?;
+        let mut shares = Vec::with_capacity(q.count_ones() as usize);
+        for _ in 0..q.count_ones() {
+            let (share, rest) = Share::read_one(r.0).ok_or(BAD)?;
+            shares.push(share);
+            r.0 = rest;
+        }
         let y = combined(p, &b, q, &shares)?;
         let ctx = statement(p, &frame[..frame.len() - r.0.len()]);
         let proof = SlabCircuitProof::from_wire_bytes(r.0).map_err(|_| BAD)?;

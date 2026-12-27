@@ -4,12 +4,16 @@
 //! private evaluation. The committee's own bytes are
 //! `ToprfPublicParams::{to_bytes, from_pinned_bytes}`.
 use super::Bytes;
-use crate::toprf::{v4, BoundRateToken, ToprfBlindRequest, ToprfSeatShare, MAX_PROOF_BYTES, TOPRF_MAX_SEATS};
+use crate::toprf::{
+    v4, BoundRateToken, ToprfBlindRequest, ToprfSeatShare, MAX_PROOF_BYTES, MAX_SHARE_BYTES, MAX_SHARE_PROOF_BYTES,
+    TOPRF_MAX_SEATS,
+};
 
 const REQUEST_MAGIC: &[u8; 8] = b"DRGBLD04";
-const SHARE_MAGIC: &[u8; 8] = b"DRGSHR04";
-/// Tag, seat, share, proof.
-const SHARE_BYTES: usize = 8 + 2 + 8 * v4::DEGREE + v4::ShareProof::BYTES;
+const SHARE_MAGIC: &[u8; 8] = b"DRGSHR05";
+/// Tag, seat, share, commitment and the proof's length: what precedes the proof.
+const SHARE_HEAD: usize = 8 + 2 + 8 * v4::DEGREE + 32 + 4;
+const _: () = assert!(SHARE_HEAD + MAX_SHARE_PROOF_BYTES == MAX_SHARE_BYTES);
 
 fn polynomial(r: &mut Bytes<'_>) -> Option<v4::Poly> {
     let mut p = [0u64; v4::DEGREE];
@@ -66,7 +70,8 @@ impl ToprfBlindRequest {
 }
 
 impl ToprfSeatShare {
-    /// Concatenate one fixed-width response per seat.
+    /// One response: tag, seat, share, commitment, the proof's length, the proof. A quorum's
+    /// responses are concatenated.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = SHARE_MAGIC.to_vec();
         out.extend(self.seat_id.to_le_bytes());
@@ -75,21 +80,36 @@ impl ToprfSeatShare {
         out
     }
 
-    pub fn read_shares(b: &[u8]) -> Option<Vec<Self>> {
-        if b.is_empty() || b.len() % SHARE_BYTES != 0 || b.len() > SHARE_BYTES * TOPRF_MAX_SEATS {
-            return None;
-        }
-        let mut r = Bytes(b);
+    /// The length of the response at the front of `b`, when there is one: its tag is this
+    /// version's and its proof is no longer than a reader takes.
+    pub fn wire_len(b: &[u8]) -> Option<usize> {
+        let head = b.get(..SHARE_HEAD)?;
+        let len = u32::from_le_bytes(head[SHARE_HEAD - 4..].try_into().unwrap()) as usize;
+        (head[..8] == SHARE_MAGIC[..] && len <= MAX_SHARE_PROOF_BYTES && b.len() - SHARE_HEAD >= len)
+            .then_some(SHARE_HEAD + len)
+    }
+
+    /// Read the response at the front of `b`: the share and what follows it.
+    pub fn read_one(b: &[u8]) -> Option<(Self, &[u8])> {
+        let (one, rest) = b.split_at_checked(Self::wire_len(b)?)?;
+        let mut r = Bytes(&one[8..]);
+        let seat_id = u16::from_le_bytes(r.fixed()?);
+        let y = polynomial(&mut r)?;
+        let (proof, tail) = v4::ShareProof::from_prefix(r.0)?;
+        tail.is_empty().then_some((Self { seat_id, y, proof }, rest))
+    }
+
+    /// Read the responses of a quorum.
+    pub fn read_shares(mut b: &[u8]) -> Option<Vec<Self>> {
         let mut shares = Vec::new();
-        while !r.0.is_empty() {
-            if r.take(8)? != SHARE_MAGIC {
+        while !b.is_empty() {
+            if shares.len() == TOPRF_MAX_SEATS {
                 return None;
             }
-            let seat_id = u16::from_le_bytes(r.fixed()?);
-            let y = polynomial(&mut r)?;
-            let proof = v4::ShareProof::from_bytes(r.take(v4::ShareProof::BYTES)?)?;
-            shares.push(Self { seat_id, y, proof });
+            let (share, rest) = Self::read_one(b)?;
+            shares.push(share);
+            b = rest;
         }
-        Some(shares)
+        (!shares.is_empty()).then_some(shares)
     }
 }

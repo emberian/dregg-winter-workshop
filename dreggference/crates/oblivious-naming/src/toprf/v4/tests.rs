@@ -41,6 +41,74 @@ fn lookup(
     (state, shares)
 }
 
+/// The seat's `(K, e, 0)` in `quorum`: the sums of the keys and key errors of the subsets it answers for.
+fn seat_keys(seat: &Seat, quorum: u16) -> Vec<Signed> {
+    let mut w = vec![[0i64; DEGREE]; 2 * RANK + 1];
+    for s in seat.subshares.iter().filter(|s| owner(s.subset, quorum) == seat.id) {
+        for (acc, part) in w.iter_mut().zip(s.key.iter().chain(s.err.iter())) {
+            for (a, &v) in acc.iter_mut().zip(part) {
+                *a += i64::from(v);
+            }
+        }
+    }
+    w
+}
+
+/// `(A^T K + e, <B, K> + E)` for `w = (K, e, E)`: the public values that `w` opens.
+fn image(p: &PublicParams, b: &[Poly], w: &[Signed]) -> Vec<Poly> {
+    let lifted: Vec<Poly> = w.iter().map(|s| s.map(|v| v as u64)).collect();
+    let (key, rest) = lifted.split_at(RANK);
+    let mut out = apply_transposed(&p.crs, key).to_vec();
+    for (v, e) in out.iter_mut().zip(rest) {
+        add_assign(v, e);
+    }
+    let mut y = inner(b, key);
+    add_assign(&mut y, &rest[RANK]);
+    out.push(y);
+    out
+}
+
+fn copy_of(o: &ShareWitness) -> ShareWitness {
+    ShareWitness {
+        salt: o.salt.clone(),
+        kc: o.kc.clone(),
+        xc: o.xc.clone(),
+        tc: o.tc.clone(),
+    }
+}
+
+/// A lookup whose shares are timed: what a seat spends on a share and a reader on checking it.
+fn timed_lookup(
+    label: &str,
+    p: &PublicParams,
+    seats: &[Seat],
+    seed: &[u8; 32],
+    quorum: &[u16],
+    blind_seed: u8,
+) -> (BlindState, Vec<Share>) {
+    let (b, state) = blind(p, seed, &[blind_seed; 32]);
+    let w = RequestWitness::of(p, &state).unwrap();
+    let req = VerifiedRequest::from_opening(p, &b, &w.commitment(), &w).unwrap();
+    let mask = p.quorum(quorum).unwrap();
+    let mut shares = Vec::new();
+    for &id in quorum {
+        let begun = std::time::Instant::now();
+        let share = seats[usize::from(id)].share(p, mask, &req, &[blind_seed ^ id as u8 ^ 0x5a; 32]).unwrap();
+        let proving = begun.elapsed();
+        let begun = std::time::Instant::now();
+        check_share(p, &state, mask, &share).unwrap();
+        println!(
+            "toprf v4 share proof, {label}, seat {id}: {} bytes ({} on the wire), made in {} ms, checked in {} ms",
+            share.proof.proof.len(),
+            share.to_bytes().len(),
+            proving.as_millis(),
+            begun.elapsed().as_millis()
+        );
+        shares.push(share);
+    }
+    (state, shares)
+}
+
 #[test]
 fn every_quorum_rounds_to_the_noiseless_value() {
     let (p, seats) = committee(2, 3);
@@ -87,8 +155,9 @@ fn a_share_is_accepted_from_its_seat_for_its_request_only() {
     let expected = unblind(&p, &state, &[0, 2], &shares).unwrap();
     for share in &shares {
         check_share(&p, &state, 0b101, share).unwrap();
-        assert_eq!(share.proof.challenge.iter().filter(|&&c| c != 0).count(), share::WEIGHT);
-        assert_eq!(ShareProof::from_bytes(&share.proof.to_bytes()).as_ref(), Some(&share.proof));
+        let wire = share.proof.to_bytes();
+        assert_eq!(ShareProof::from_prefix(&wire), Some((share.proof.clone(), &[][..])));
+        assert!(ShareProof::from_prefix(&wire[..wire.len() - 1]).is_none());
         // A share is made for one quorum: in another the seat answers for other subsets.
         assert!(check_share(&p, &state, 0b111, share).is_err());
     }
@@ -100,13 +169,20 @@ fn a_share_is_accepted_from_its_seat_for_its_request_only() {
             Err(true)
         );
     };
-    // A share moved by one, by more than the noise, a response out of range,
-    // a response moved inside its range, another challenge.
+    // A share moved by one, by more than the noise, by half the modulus in one coefficient and in
+    // every coefficient; another commitment; a changed and a shortened proof.
     refused(0, &|s| s.y[0] = s.y[0].wrapping_add(1));
     refused(2, &|s| s.y[255] = s.y[255].wrapping_add(1 << 40));
-    refused(2, &|s| s.proof.responses[24][3] = i64::MIN);
-    refused(0, &|s| s.proof.responses[0][0] += 1);
-    refused(0, &|s| s.proof.challenge = [0; DEGREE]);
+    refused(2, &|s| s.y[7] = s.y[7].wrapping_add(1 << 63));
+    refused(0, &|s| s.y = s.y.map(|v| v.wrapping_add(1 << 63)));
+    refused(0, &|s| s.proof.c[0] ^= 1);
+    refused(2, &|s| {
+        let at = s.proof.proof.len() / 2;
+        s.proof.proof[at] ^= 1;
+    });
+    refused(0, &|s| {
+        s.proof.proof.pop();
+    });
     // The share of another request, and of the same request made by a seat
     // that holds other keys.
     let (other, others) = lookup(&p, &seats, &seed, &[0, 2], 4);
@@ -132,20 +208,240 @@ fn a_share_is_accepted_from_its_seat_for_its_request_only() {
     let mut wrong = bytes.to_vec();
     wrong[62] = (wrong[62] + 1) % 3;
     assert!(Seat::from_private(&p, &wrong).is_none());
+}
 
-    // Every threshold of ten seats: the masks cover a seat that answers for
-    // all its subsets with the largest keys and noise.
-    for t in [1u16, 5, 10] {
-        let (p, seats) = deal(9, t, 10, &[3; 32]).unwrap();
-        let n = seats[0].subshares.len() as i64;
-        let mut w = vec![[n; DEGREE]; 2 * RANK];
-        w.push([SMUDGE_BOUND as i64; DEGREE]);
-        let b = p.master_pk.clone();
-        let first = share::prove(&p, &b[..], &[9; 32], &w, &[t as u8; 32]).unwrap();
-        assert_ne!(first, share::prove(&p, &b[..], &[9; 32], &w, &[10 + t as u8; 32]).unwrap());
-        w[0][0] = n + 1;
-        assert!(share::prove(&p, &b[..], &[9; 32], &w, &[t as u8; 32]).is_err());
+#[test]
+fn the_share_circuit_accepts_what_the_relation_does() {
+    assert_eq!(
+        share::artifact().map(|a| a.0),
+        Some((169_257, 108_325, 4 * (DIM + DEGREE) + 3 * DIM, 0, 0))
+    );
+    let (p, seats) = committee(2, 3);
+    let seed = input_seed(b"GLOBAL", b"dave").unwrap();
+    let (b, _) = blind(&p, &seed, &[6; 32]);
+    let quorum = p.quorum(&[0, 1]).unwrap();
+    let seat = &seats[1];
+    // The seat's keys, with a noise that touches both ends of its range.
+    let bound = SMUDGE_BOUND as i64;
+    let mut w = seat_keys(seat, quorum);
+    w[2 * RANK] = smudge(&mut XofRng::from_seed([8; 32])).map(|v| v as i64);
+    w[2 * RANK][0] = bound;
+    w[2 * RANK][1] = -bound;
+    let target = image(&p, &b[..], &w);
+    assert_eq!(target[..RANK], p.effective_seat_vk(quorum, seat.id)[..]);
+    let statement = [5u8; 32];
+    let opening = ShareWitness::of(&p, &b[..], &target, &w, [1; 32]).unwrap();
+    let public = SharePublic::derive(&p, &b[..], &target, &statement, &opening.commitment());
+    assert_eq!(public.words().len(), 7 + 2 * (DIM + DEGREE) + 3 * DIM);
+    assert!(public.holds(&opening));
+    assert!(share::circuit_accepts(&public.words(), &opening));
+    // The carries of two subset keys stay near the offset.
+    assert!(opening.tc.iter().all(|t| t.abs_diff(1 << 18) < 1024));
+    assert!(opening.tc.iter().any(|&t| t != 1 << 18));
+
+    // The public words alone: another sum, another commitment.
+    let mut words = public.words();
+    words[5] ^= 1;
+    assert!(!share::circuit_accepts(&words, &opening));
+    let mut words = public.words();
+    words[2] ^= 1 << 40;
+    assert!(!share::circuit_accepts(&words, &opening));
+
+    // An opening changed in one place, under its own commitment and the
+    // challenge drawn from it: only the check on that place can refuse it.
+    let refused = |edit: &dyn Fn(&mut ShareWitness)| {
+        let mut bad = copy_of(&opening);
+        edit(&mut bad);
+        let public = SharePublic::derive(&p, &b[..], &target, &statement, &bad.commitment());
+        assert!(!public.holds(&bad));
+        assert!(!share::circuit_accepts(&public.words(), &bad));
+    };
+    // A key coordinate, a key error, a noise coefficient and a carry, each by one.
+    refused(&|o| o.kc[0] ^= 1);
+    refused(&|o| o.kc[DIM - 1] ^= 1);
+    refused(&|o| o.xc[1000] ^= 1);
+    refused(&|o| o.xc[DIM + 7] ^= 1);
+    refused(&|o| o.tc[77] ^= 1);
+    refused(&|o| o.tc[DIM + DEGREE - 1] ^= 1);
+    // Codes outside their ranges: a ninth bit of a key code and of a key error, a noise code of
+    // 2^31 + 1, a 33rd bit and a top bit of one, a carry of twenty bits.
+    refused(&|o| o.kc[2000] |= 256);
+    refused(&|o| o.xc[5] |= 256);
+    refused(&|o| o.xc[DIM] += 1);
+    refused(&|o| o.xc[DIM + 3] |= 1 << 32);
+    refused(&|o| o.xc[DIM + 3] |= 1 << 63);
+    refused(&|o| o.tc[3000] |= 1 << 19);
+
+    // A noise coefficient set by hand, in the share and in the opening, with the carry of its row
+    // or a neighbour of it: accepted at each end of the range, refused one past it and at 2^31.
+    let forced = |at: usize, value: i64| -> bool {
+        let mut wide = w.clone();
+        wide[2 * RANK][at] = value;
+        let far = image(&p, &b[..], &wide);
+        [-1i64, 0, 1].iter().any(|&dt| {
+            let mut o = copy_of(&opening);
+            o.xc[DIM + at] = (value + bound) as u64;
+            o.tc[DIM + at] = (o.tc[DIM + at] as i64 + dt) as u64;
+            let public = SharePublic::derive(&p, &b[..], &far, &statement, &o.commitment());
+            let held = public.holds(&o);
+            assert_eq!(share::circuit_accepts(&public.words(), &o), held);
+            held
+        })
+    };
+    assert!(forced(5, bound));
+    assert!(forced(5, -bound));
+    assert!(!forced(5, bound + 1));
+    assert!(!forced(5, -bound - 1));
+    assert!(!forced(5, 1 << 31));
+    assert!(ShareWitness::of(&p, &b[..], &target, &w, [1; 32]).is_ok());
+    for excess in [bound + 1, -bound - 1, 1 << 31, 1 << 51] {
+        let mut wide = w.clone();
+        wide[2 * RANK][5] = excess;
+        let far = image(&p, &b[..], &wide);
+        assert!(ShareWitness::of(&p, &b[..], &far, &wide, [1; 32]).is_err());
     }
+
+    // The share of the finding: 2^63 added to every coefficient. The seat's own keys and noise
+    // do not open it, and with their codes the relation fails whatever the carries are.
+    let mut moved = target.clone();
+    moved[RANK] = moved[RANK].map(|v| v.wrapping_add(1 << 63));
+    assert!(ShareWitness::of(&p, &b[..], &moved, &w, [1; 32]).is_err());
+    for carry in [None, Some(0u64), Some(1 << 18), Some((1 << 19) - 1)] {
+        let mut forged = copy_of(&opening);
+        if let Some(c) = carry {
+            forged.tc[DIM..].fill(c);
+        }
+        let public = SharePublic::derive(&p, &b[..], &moved, &statement, &forged.commitment());
+        assert!(!public.holds(&forged));
+        assert!(!share::circuit_accepts(&public.words(), &forged));
+    }
+
+    // Key coefficients at the ends of their range are opened, and one past either end is not.
+    let mut edge = w.clone();
+    edge[0][0] = -128;
+    edge[1][255] = 127;
+    edge[RANK][3] = 127;
+    edge[2 * RANK - 1][0] = -128;
+    let wide = image(&p, &b[..], &edge);
+    let o = ShareWitness::of(&p, &b[..], &wide, &edge, [2; 32]).unwrap();
+    let public = SharePublic::derive(&p, &b[..], &wide, &statement, &o.commitment());
+    assert!(public.holds(&o));
+    assert!(share::circuit_accepts(&public.words(), &o));
+    for (part, value) in [(0, 128), (0, -129), (RANK, 128), (RANK, -129)] {
+        let mut past = edge.clone();
+        past[part][9] = value;
+        assert!(ShareWitness::of(&p, &b[..], &image(&p, &b[..], &past), &past, [2; 32]).is_err());
+    }
+
+    // Ten seats, every key and key-error coefficient at an end of its range and every noise
+    // coefficient at its bound: the carries stay in their words.
+    let (p, _) = deal(9, 5, 10, &[3; 32]).unwrap();
+    let b = p.master_pk.clone();
+    let mut w: Vec<Signed> = (0..2 * RANK)
+        .map(|i| std::array::from_fn(|c| if (i * 7 + c * 13) % 3 == 0 { -128 } else { 127 }))
+        .collect();
+    w.push([bound; DEGREE]);
+    let target = image(&p, &b[..], &w);
+    let o = ShareWitness::of(&p, &b[..], &target, &w, [3; 32]).unwrap();
+    assert!(SharePublic::derive(&p, &b[..], &target, &[9; 32], &o.commitment()).holds(&o));
+    let widest = o.tc.iter().map(|t| t.abs_diff(1 << 18)).max().unwrap();
+    println!("toprf v4 share carries of the largest keys: within {widest} of the offset (word range 2^18)");
+    assert!(widest < 196_611);
+}
+
+#[test]
+fn a_share_proof_refuses_the_moved_share_and_a_wide_noise() {
+    let (p, seats) = committee(2, 3);
+    let seed = input_seed(b"GLOBAL", b"alice").unwrap();
+    let ids = [0u16, 1];
+    let (state, shares) = timed_lookup("2 of 3", &p, &seats, &seed, &ids, 9);
+    let quorum = p.quorum(&ids).unwrap();
+    let out = unblind(&p, &state, &ids, &shares).unwrap();
+    assert_eq!(out, round(&noiseless(&seats, &seed), 0).unwrap());
+
+    // The share of seat 1 moved by 2^63 in every coefficient, with the proof of the honest share.
+    let seat = &seats[1];
+    let mut moved = shares[1].clone();
+    moved.y = moved.y.map(|v| v.wrapping_add(1 << 63));
+    assert!(check_share(&p, &state, quorum, &moved).is_err());
+    assert!(matches!(
+        unblind(&p, &state, &ids, &[shares[0].clone(), moved.clone()]),
+        Err(ToprfError::CorruptSeatShare { seat_id: 1, .. })
+    ));
+    // The seat's witness for the honest share: its keys, and the noise it added.
+    let mut w = seat_keys(seat, quorum);
+    let key: Vec<Poly> = w[..RANK].iter().map(|k| k.map(|v| v as u64)).collect();
+    let mut noise = shares[1].y;
+    sub_assign(&mut noise, &inner(&state.b[..], &key));
+    w[2 * RANK] = noise.map(|v| v as i64);
+    let mut target = p.effective_seat_vk(quorum, seat.id).to_vec();
+    target.push(shares[1].y);
+    let request = p.statement(&state.b[..]);
+    let honest_statement = share_statement(&request, quorum, seat.id, &shares[1].y);
+    let moved_statement = share_statement(&request, quorum, seat.id, &moved.y);
+    // No proof can be made for the moved share from the seat's keys: with its own noise, with no
+    // noise and with the largest.
+    let mut moved_target = target.clone();
+    moved_target[RANK] = moved.y;
+    for guess in [None, Some(0), Some(SMUDGE_BOUND as i64), Some(-(SMUDGE_BOUND as i64))] {
+        let mut attempt = w.clone();
+        if let Some(g) = guess {
+            attempt[2 * RANK] = [g; DEGREE];
+        }
+        assert!(share::prove(&p, &state.b[..], &moved_target, &moved_statement, &attempt, &[7; 32]).is_err());
+    }
+    // What the old forgery did: the honest witness, bound to the statement of the moved share.
+    // The proof exists, and it is a proof of neither share.
+    let crossed = share::prove(&p, &state.b[..], &target, &moved_statement, &w, &[8; 32]).unwrap();
+    for y in [moved.y, shares[1].y] {
+        let forged = Share {
+            seat_id: seat.id,
+            y,
+            proof: crossed.clone(),
+        };
+        assert!(check_share(&p, &state, quorum, &forged).is_err());
+    }
+    // The same witness under its own statement is the seat's honest answer again.
+    let again = Share {
+        seat_id: seat.id,
+        y: shares[1].y,
+        proof: share::prove(&p, &state.b[..], &target, &honest_statement, &w, &[8; 32]).unwrap(),
+    };
+    check_share(&p, &state, quorum, &again).unwrap();
+    assert_ne!(again.proof, shares[1].proof);
+
+    // A noise of 2^31, of 2^51 and of one more than the bound in one coefficient: no proof is
+    // made for it, and the share with the honest proof is refused.
+    for wide in [1i64 << 31, 1 << 51, SMUDGE_BOUND as i64 + 1] {
+        let mut noisy = w.clone();
+        noisy[2 * RANK][0] = wide;
+        let far = image(&p, &state.b[..], &noisy);
+        assert_eq!(far[..RANK], target[..RANK]);
+        let statement = share_statement(&request, quorum, seat.id, &far[RANK]);
+        assert!(share::prove(&p, &state.b[..], &far, &statement, &noisy, &[7; 32]).is_err());
+        let forged = Share {
+            seat_id: seat.id,
+            y: far[RANK],
+            proof: shares[1].proof.clone(),
+        };
+        assert!(check_share(&p, &state, quorum, &forged).is_err());
+    }
+
+    // Five of ten: every share is checked and the reader rounds to the noiseless value.
+    let (p, seats) = deal(9, 5, 10, &[3; 32]).unwrap();
+    assert_eq!(p.subsets(), 210);
+    let ids = [0u16, 2, 4, 6, 9];
+    let (state, shares) = timed_lookup("5 of 10", &p, &seats, &seed, &ids, 4);
+    assert_eq!(
+        unblind(&p, &state, &ids, &shares).unwrap(),
+        round(&noiseless(&seats, &seed), 0).unwrap()
+    );
+    let wire: usize = shares.iter().map(|s| s.to_bytes().len()).sum();
+    println!(
+        "toprf v4 shares of a quorum of five: {wire} bytes; an issuance frame with them holds {} more and is read up to {}",
+        8 + 2 + 32 + issuance::PK + 32 + 8 * DIM,
+        super::super::MAX_ISSUE_BYTES
+    );
 }
 
 fn lookup_request(p: &PublicParams, seed: &[u8; 32]) -> VerifiedRequest {

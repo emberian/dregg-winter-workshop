@@ -81,6 +81,12 @@ fn a_lookup_spends_one_ticket_at_each_seat_before_the_proof_is_read() {
     let auth = result.global.as_mut().unwrap();
     assert!(auth.authorize(&[1;50]).is_err());
     let mut issue = auth.prove_issuance(p,&state,b"alice",&shares,&[34;32]).unwrap();
+    println!(
+        "toprf v4 issuance frame, 2 of 3: {} bytes with shares of {} and {} bytes (largest frame read: {MAX_ISSUE_BYTES})",
+        issue.len(),
+        shares[0].to_bytes().len(),
+        shares[1].to_bytes().len()
+    );
     let sigs: Vec<u8> = setup.seats[..2].iter().flat_map(|s| s.certify(p,&issue).unwrap()).collect();
     assert!(setup.seats[2].certify(p,&issue).is_err());
     issue[10] ^= 1;
@@ -95,7 +101,7 @@ fn a_lookup_spends_one_ticket_at_each_seat_before_the_proof_is_read() {
     proof[half..].copy_from_slice(&sigs[..sigs.len()/2]);
     assert!(!GlobalToken::verify(p,&result.name_key,&[1;50],&proof));
     assert_ne!(result.rounded, [0; 32]);
-    shares[1].proof.responses[9][3] = i64::MIN;
+    shares[1].y[9] = shares[1].y[9].wrapping_add(1 << 63);
     assert!(matches!(
         ToprfClient::unblind(p, &state, &quorum, &shares),
         Err(ToprfError::CorruptSeatShare { seat_id: 1, .. })

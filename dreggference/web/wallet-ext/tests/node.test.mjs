@@ -355,6 +355,27 @@ test("directory jobs use the same reader after a blind exchange and tolerate a t
   assert.equal(reviewed[2].origin, "bsky.network");
 });
 
+// A seat's answer to a request as it is framed: 2,094 bytes of tag, seat, share, commitment and the proof's length, then the proof.
+const share = (id, proof) => {
+  const r = new Uint8Array(2094 + proof);
+  r[8] = id;
+  new DataView(r.buffer).setUint32(2090, proof, true);
+  return r;
+};
+
+test("a seat's answer is a share by its own length, and one of the width before is not", async () => {
+  const { framedShare } = await import("../src/name-registration.ts");
+  assert.equal(framedShare(share(2, 301_792), 2), true);
+  assert.equal(framedShare(share(2, 0), 2), true);
+  assert.equal(framedShare(share(2, 301_792), 1), false, "another seat's");
+  assert.equal(framedShare(share(2, 301_792).subarray(0, 300_000), 2), false, "cut short");
+  assert.equal(framedShare(new Uint8Array([...share(2, 301_792), 0]), 2), false, "a byte after it");
+  assert.equal(framedShare(share(2, 400_001), 2), false, "a proof longer than a reader takes");
+  const before = new Uint8Array(53514);
+  before[8] = 2;
+  assert.equal(framedShare(before, 2), false, "the width of a share with the proof before");
+});
+
 test("a failed seat requires a fresh owner, grant, blind and quorum on the same gateway", async () => {
   const { evaluateName } = await import("../src/name-registration.ts");
   const committee = "55".repeat(50), name = "alice";
@@ -375,7 +396,8 @@ test("a failed seat requires a fresh owner, grant, blind and quorum on the same 
     --inFlight;
     rounds.push([id,body[52]]);
     if (id === 0) throw new Error("offline");
-    const r = new Uint8Array(body[52] === 9 ? 2420 : 53514);
+    if (body[52] !== 9) return share(id, 300_000 + id);
+    const r = new Uint8Array(2420);
     r[8] = id;
     return r;
   } };
@@ -388,9 +410,9 @@ test("a failed seat requires a fresh owner, grant, blind and quorum on the same 
     }
     if (v2 === "cancel") return;
     if (v2.issue) {
-      assert.equal(wire.length,107028);
+      assert.equal(wire.length,2 * 2094 + 300_001 + 300_002);
       assert.equal(wire[8],1);
-      assert.equal(wire[53522],2);
+      assert.equal(wire[2094 + 300_001 + 8],2);
       return {ok:{step:"certify"},blob:Uint8Array.of(9)};
     }
     assert.equal(v2,"certified");

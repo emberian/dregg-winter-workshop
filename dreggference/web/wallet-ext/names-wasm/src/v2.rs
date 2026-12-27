@@ -489,9 +489,14 @@ impl Reader {
                 let issuing = matches!(call, Call::Issue { .. });
                 let shares = match ToprfSeatShare::read_shares(blob) {
                     Some(s) => s,
-                    None if issuing && !seats.is_empty() && !blob.is_empty() && blob.len() % seats.len() == 0 => {
-                        for (&id,raw) in seats.iter().zip(blob.chunks_exact(blob.len()/seats.len())) {
-                            if ToprfSeatShare::read_shares(raw).is_none() { return retry(id); }
+                    None if issuing => {
+                        // The responses are in the order of the seats: the first that does not read is its seat's to send again.
+                        let mut rest = blob;
+                        for &id in &seats {
+                            match ToprfSeatShare::read_one(rest) {
+                                Some((_, tail)) => rest = tail,
+                                None => return retry(id),
+                            }
                         }
                         return Err(BAD.into());
                     }

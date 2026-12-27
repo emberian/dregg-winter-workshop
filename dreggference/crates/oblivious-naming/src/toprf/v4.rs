@@ -16,7 +16,9 @@
 //!
 //! This module holds the function, the request relation and the proof of it
 //! ([`prove`], [`VerifiedRequest::from_proof`]), and the proof a seat gives
-//! of its share ([`ShareProof`]). No seat evaluates a request here unless
+//! of its share ([`ShareProof`]: a circuit proof that the share is within the
+//! seat's noise of `<B, K>` for the key the committee published). No seat
+//! evaluates a request here unless
 //! its proof or its opening has been checked ([`VerifiedRequest`]). Tickets,
 //! metering and the wire are the parent module's.
 use super::ToprfError;
@@ -31,7 +33,7 @@ mod share;
 mod tests;
 
 pub use request::{prove, ProvenRequest, RequestPublic, RequestWitness, U192};
-pub use share::{ShareProof, Signed};
+pub use share::{ShareProof, SharePublic, ShareWitness, Signed};
 
 pub const DEGREE: usize = 256;
 pub const RANK: usize = 12;
@@ -583,7 +585,9 @@ impl Seat {
         let mut y = inner(&req.b[..], &key);
         add_assign(&mut y, &noise);
         let statement = share_statement(&req.statement, quorum, self.id, &y);
-        let proof = share::prove(p, &req.b[..], &statement, &w, entropy)?;
+        let mut target = p.effective_seat_vk(quorum, self.id).to_vec();
+        target.push(y);
+        let proof = share::prove(p, &req.b[..], &target, &statement, &w, entropy)?;
         Ok(Share {
             seat_id: self.id,
             y,
@@ -674,7 +678,7 @@ fn verify_response(p: &PublicParams, b: &Vector, quorum: u16, share: &Share) -> 
     let statement = share_statement(&p.statement(&b[..]), quorum, id, &share.y);
     let mut target = p.effective_seat_vk(quorum, id).to_vec();
     target.push(share.y);
-    if !share::verify(p, &b[..], &statement, &target, &share.proof) {
+    if !share::verify(p, &b[..], &target, &statement, &share.proof) {
         return Err(bad("invalid evaluation proof"));
     }
     Ok(())

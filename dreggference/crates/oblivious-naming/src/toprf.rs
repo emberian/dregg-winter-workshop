@@ -18,8 +18,9 @@
 //! signing seed. Never send it to a seat.
 //!
 //! Test keys only. The parameters rest on lattice estimates (see [`v4`]);
-//! there is no reduction for one-more unpredictability, and none for the
-//! soundness of a seat's share proof.
+//! there is no reduction for one-more unpredictability. A seat's share proof
+//! is a circuit proof that the share is within the seat's noise of the
+//! function of its published key ([`v4::ShareProof`]).
 //!
 //! A request is [`MAX_REQUEST_BYTES`] at most: 24,576 bytes of request, a
 //! proof of about 295,000 bytes (its length varies with the positions it
@@ -40,7 +41,21 @@ pub use v4::{PublicParams as ToprfPublicParams, Seat as ToprfSeat, Share as Topr
 pub const TOPRF_MAX_SEATS: usize = v4::MAX_SEATS;
 /// The largest request proof a seat reads, and a reader sends.
 pub const MAX_PROOF_BYTES: usize = 400_000;
-pub const MAX_ISSUE_BYTES: usize = 1_100_000;
+/// The largest share proof a reader and a certifying seat read, and a seat sends.
+pub const MAX_SHARE_PROOF_BYTES: usize = 400_000;
+/// The largest answer of a seat to a request, which is also what a gateway passes on from a seat:
+/// tag, seat, share, commitment, the proof's length and the proof.
+pub const MAX_SHARE_BYTES: usize = 8 + 2 + 8 * v4::DEGREE + 32 + 4 + MAX_SHARE_PROOF_BYTES;
+/// The largest issuance frame: tag, quorum, name tag, authorization key, commitment, request, the
+/// shares of the largest quorum with their proofs, and the issuance proof.
+pub const MAX_ISSUE_BYTES: usize = 8
+    + 2
+    + 32
+    + dreggference_wire::mldsa44::MLDSA44_PK_LEN
+    + 32
+    + 8 * v4::DIM
+    + TOPRF_MAX_SEATS * MAX_SHARE_BYTES
+    + MAX_PROOF_BYTES;
 /// Tag, epoch, request, commitment, proof with its length, ticket.
 pub const MAX_REQUEST_BYTES: usize = 16 + 8 * v4::DIM + 32 + 4 + MAX_PROOF_BYTES + BoundRateToken::MAX_BYTES;
 

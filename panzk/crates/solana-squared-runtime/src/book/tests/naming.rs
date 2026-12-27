@@ -552,7 +552,28 @@ fn metered_toprf_survives_a_seat_restart() {
     assert_eq!(local.serve(&meta, "toprf", &[]).unwrap(), params.to_bytes());
     assert!(local.serve(&meta, &format!("toprf/{}", hex::encode([0; 50])), &req.to_bytes()).is_err());
     let response = local.serve(&meta, &path, &req.to_bytes()).unwrap();
+    // What the seat's desk sends is one share with its circuit proof: more than the 64 KiB a
+    // gateway once passed on, and within what it passes on now.
+    assert!(response.len() > 64 << 10 && response.len() <= MAX_SHARE_BYTES, "{} bytes", response.len());
     ToprfClient::unblind(params, &client, &[0], &ToprfSeatShare::read_shares(&response).unwrap()).unwrap();
+    // The seat's own share, moved by 2^63 in one coefficient or in all of them, is refused by
+    // its proof and the refusal names the seat. Under the proof this one replaced, the share
+    // moved in every coefficient was accepted and turned every bit of the key.
+    for all in [false, true] {
+        let mut moved = ToprfSeatShare::read_shares(&response).unwrap();
+        for y in moved[0].y.iter_mut().take(if all { usize::MAX } else { 1 }) {
+            *y = y.wrapping_add(1 << 63);
+        }
+        let again = ToprfSeatShare::read_shares(&moved[0].to_bytes()).unwrap();
+        assert!(matches!(
+            ToprfClient::unblind(params, &client, &[0], &again),
+            Err(ToprfError::CorruptSeatShare { seat_id: 0, .. })
+        ));
+    }
+    // A share of the proof before, by its tag, is not read at all.
+    let mut old = response.clone();
+    old[7] = b'4';
+    assert!(ToprfSeatShare::read_shares(&old).is_none());
     drop(local);
     assert!(Local::new(dir.path(), None).serve(&meta, &path, &req.to_bytes()).is_err());
 }

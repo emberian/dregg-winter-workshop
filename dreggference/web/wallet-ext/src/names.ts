@@ -7,6 +7,7 @@ import type { Answer } from "./module.ts";
 export interface NamesDesk {
   call<T>(request: string | Record<string, unknown>, blob?: Uint8Array): Answer<T> | Promise<Answer<T>>;
 }
+import { framedShare } from "./name-registration.ts";
 import { Changed, type Node, type NodeNames } from "./node.ts";
 import type { Network } from "./wallet.ts";
 import { concat, hex, unhex } from "./wire.ts";
@@ -181,7 +182,7 @@ export class Names {
         const responses = await Promise.all(seats.map(async id => {
           try {
             const r = await this.#octets(node, V2_EVAL, concat([committeePin, Uint8Array.of(id, 0), request]));
-            if (r.length !== 10 + 8 * 256 + 256 + 25 * 8 * 256 || r[8] !== id || r[9] !== 0) throw new Error();
+            if (!framedShare(r, id)) throw new Error();
             return r;
           } catch {
             excluded.add(id);

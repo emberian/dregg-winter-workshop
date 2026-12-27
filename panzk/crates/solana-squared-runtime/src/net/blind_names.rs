@@ -3,7 +3,7 @@
 //! over the onion gateway. An operator-supplied table maps seat numbers
 //! to fixed origins. A caller can never name a URL or a private seat RPC.
 use super::*;
-use oblivious_naming::toprf::{RateIssuer, ToprfPublicParams, MAX_ISSUE_BYTES};
+use oblivious_naming::toprf::{RateIssuer, ToprfPublicParams, MAX_ISSUE_BYTES, MAX_SHARE_BYTES};
 use std::fs;
 
 pub(crate) const PARAMS: &str = "/names/v2/params";
@@ -12,6 +12,9 @@ pub(crate) const TICKET: &str = "/names/v2/ticket";
 pub(crate) const EVAL: &str = "/names/v2/blind-eval";
 pub(crate) const TICKET_BYTES: usize = 52 + dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 pub(crate) const EVAL_BYTES: usize = 52 + MAX_ISSUE_BYTES;
+/// The largest answer a gateway passes on from a seat: a share with its proof. The other answer,
+/// a seat's receipt for an issuance, is shorter.
+pub(crate) const REPLY_BYTES: usize = MAX_SHARE_BYTES;
 
 pub(crate) fn limit(path: &str) -> Option<usize> {
     match path {
@@ -214,7 +217,7 @@ impl Server {
         }
         let mut reply = Vec::new();
         while let Some(part) = r.chunk().await.map_err(|_| missing())? {
-            if reply.len() + part.len() > 64 << 10 {
+            if reply.len() + part.len() > REPLY_BYTES {
                 return Err(bad());
             }
             reply.extend_from_slice(&part);

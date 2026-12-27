@@ -179,6 +179,16 @@ impl Seats<'_> {
         }
         self.call(usize::from(quorum[0]), &route, Some(&wire), 400);
         assert!(ToprfClient::unblind(&self.params, &client, &quorum, &shares[..1]).is_err());
+        // A share that came through the gateway, moved by 2^63 in every coefficient: its proof
+        // refuses it and the refusal names its seat.
+        let mut moved = shares.iter().flat_map(|s| ToprfSeatShare::read_shares(&s.to_bytes()).unwrap()).collect::<Vec<_>>();
+        for y in &mut moved[1].y {
+            *y = y.wrapping_add(1 << 63);
+        }
+        assert!(matches!(
+            ToprfClient::unblind(&self.params, &client, &quorum, &moved),
+            Err(ToprfError::CorruptSeatShare { seat_id, .. }) if seat_id == quorum[1]
+        ));
         let mut keys = ToprfClient::unblind(&self.params, &client, &quorum, &shares).unwrap();
         if let Some(token) = keys.global.as_mut() {
             let proof = token.prove_issuance(&self.params,&client,&input,&shares,&[id+70;32]).unwrap();

@@ -20,6 +20,8 @@ const COMMITTEE = "88".repeat(50);
 const OWNER_PIN = "99".repeat(32);
 const ACCOUNT_HEX = "aa".repeat(32);
 const SOLANA_HEX = "bb".repeat(32);
+// A seat's answer as it is framed: tag, seat, share, commitment and the proof's length, then a proof of that length.
+const SHARE_HEAD = 8 + 2 + 8 * 256 + 32 + 4, STUB_PROOF = 300_000;
 
 function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -78,9 +80,10 @@ function makeFixture({ snapshotBytes = Uint8Array.of(1, 2, 3, 4), failSeat = -1,
         const seatId = body[50];
         assert.equal(body[51], 0);
         if (seatId === failSeat) throw new Error("seat offline");
-        const reply = new Uint8Array(10 + 8 * 256 + 256 + 25 * 8 * 256);
+        const reply = new Uint8Array(SHARE_HEAD + STUB_PROOF);
         reply[8] = seatId;
         reply[9] = 0;
+        new DataView(reply.buffer).setUint32(SHARE_HEAD - 4, STUB_PROOF, true);
         if (seatId === lyingSeat) reply[10] = 0xee; // well-framed corrupt share
         return reply;
       }
@@ -125,7 +128,7 @@ function makeFixture({ snapshotBytes = Uint8Array.of(1, 2, 3, 4), failSeat = -1,
       }
       if (req.v2 === "unblind") {
         deskSeen.push({ unblindLen: blob.length });
-        const shareWidth = 10 + 8 * 256 + 256 + 25 * 8 * 256;
+        const shareWidth = SHARE_HEAD + STUB_PROOF;
         for (let off = 0; off < blob.length; off += shareWidth) {
           if (blob[off + 10] === 0xee) throw new Error("The naming data does not check.");
         }
