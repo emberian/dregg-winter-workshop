@@ -419,6 +419,74 @@ theorem finiteRowsReach (h2 : (2 : K) = 0) (n w : Nat) (hn : 6 ≤ n)
 
 end ConstantFold
 
+/-! ### The committed quadratic tape and the verifier's equation 3
+
+The free slots in the blind tree are a and b, with the linear
+coefficient of each factor fixed to b. The lane contribution to the initial
+claim is L. The independent pad on c_data is σ. -/
+namespace DirectQuadratic
+
+open Dsig.Crypto.ZkSumcheckChar2
+variable {K : Type} [CommRing K]
+
+def coefficients (a b : Nat → K) (i c : Nat) : K :=
+  if c = 0 then a i else if c ≤ 2 then b i else 0
+
+theorem factor (a b : Nat → K) (i : Nat) (x : K) :
+    ev 2 (coefficients a b i) x = a i + (x + x * x) * b i := by
+  simp [ev, psum, coefficients, Semiring.pow_succ, Semiring.pow_zero]
+  <;> grind
+
+theorem cube_zero (h2 : (2 : K) = 0) (n : Nat) (a b r : Nat → K) :
+    cube (maskPoly n (fun _ => 2) (coefficients a b)) 0 n r = 0 := by
+  rw [maskPoly_cube_sum]
+  unfold maskSum
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [psum, ih]
+    simp only [sum01, factor]
+    grind
+
+/-- Reconstruct the two message coefficients used by the prover directly
+from the existing product-mask protocol with ρ = 1. -/
+theorem sent (n : Nat) (a b r : Nat → K) (W : Nat → Nat → K) (k : Nat) :
+    let msg := roundCoeff n (fun _ => 2) r 1 W (coefficients a b) k
+    msg 0 = W k 0 + pre r k * a k ∧ msg 2 = W k 2 + pre r k * b k := by
+  simp [roundCoeff, coefficients, Semiring.add_zero, Semiring.one_mul]
+
+/-- Difference of the claims, starting at the ring-switched lane mask. -/
+def residual (L : K) (a b r : Nat → K) : Nat → K
+  | 0 => L
+  | k + 1 => directRound (pre r k) (a k) (b k) (residual L a b r k) (r k)
+
+theorem residual_eq (h2 : (2 : K) = 0) (L : K) (a b r : Nat → K) (n : Nat) :
+    residual L a b r n = L * pre r n + acc (fun _ => 2) r (coefficients a b) n := by
+  induction n with
+  | zero => simp only [residual, pre, acc, Semiring.mul_one, Semiring.add_zero]
+  | succ k ih =>
+    rw [residual, (directRound_conservation h2 _ _ _ _ _).2, ih, acc, pre, factor]
+    grind
+
+/-- The contribution opened in equation 3, before multiplication by γ².
+The verifier's reverse pass supplies the suffix, the direct mask supplies
+the prefix, and the masked lane term receives the entire product. -/
+def query (n : Nat) (L σ : K) (a b r : Nat → K) : K :=
+  σ + L * pre r n + psum n (fun i =>
+    preEx r n i * a i + (preEx r n i * (r i + r i * r i)) * b i)
+
+theorem equation3 (h2 : (2 : K) = 0) (n : Nat) (L σ raw γ : K) (a b r : Nat → K) :
+    γ * γ * ((raw + residual L a b r n) + (raw + σ)) = γ * γ * query n L σ a b r := by
+  rw [residual_eq h2, acc_closed]
+  have eq := psum_congr n (fun i => ev 2 (coefficients a b i) (r i) * preEx r n i)
+    (fun i => preEx r n i * a i + (preEx r n i * (r i + r i * r i)) * b i)
+    (fun i _ => by rw [factor]; grind)
+  rw [eq]
+  unfold query
+  grind
+
+end DirectQuadratic
+
 
 /-! ## 2. Joint Tape Bijection & Exact `pRHL` `TV = 0` Whole-Proof HVZK -/
 
@@ -825,6 +893,9 @@ end ConcreteTeeth
 end Dsig.Crypto.UniformChar2MaskHvzk
 
 #assert_std_axioms
+  Dsig.Crypto.UniformChar2MaskHvzk.DirectQuadratic.cube_zero
+  Dsig.Crypto.UniformChar2MaskHvzk.DirectQuadratic.sent
+  Dsig.Crypto.UniformChar2MaskHvzk.DirectQuadratic.equation3
   Dsig.Crypto.UniformChar2MaskHvzk.ConstantFold.finiteRowsReach
   Dsig.Crypto.UniformChar2MaskHvzk.ConstantFold.rowsReach
   Dsig.Crypto.UniformChar2MaskHvzk.directLRReach_char2Split
