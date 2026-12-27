@@ -36,63 +36,71 @@ def committedLogs : Frame.Result → List Log
   | .success _ _ _ _ u _ => u.logs
   | _ => []
 
-private def callRow (rules : ForkRules) (sub : Nat → Frame → Option (Except Fault Frame.Result))
-    (i : Nat) (next : Frame.State → List (List Log)) : MessageOp.Outcome → List (List Log)
+def callRowWith {α : Type} (quiet : α) (row : Nat → Frame → Frame.Result → α)
+    (rules : ForkRules) (sub : Nat → Frame → Option (Except Fault Frame.Result))
+    (i : Nat) (next : Frame.State → List α) : MessageOp.Outcome → List α
   | .done (.error _) => []
-  | .done (.ok s) => [] :: next (strip s)
+  | .done (.ok s) => quiet :: next (strip s)
   | .spawn child p =>
     match sub i child with
     | some (.ok r) =>
       match resumeCaller rules child p (.ok r) with
-      | .ok s => committedLogs r :: next (strip s)
+      | .ok s => row i child r :: next (strip s)
       | _ => []
     | _ => []
 
-/-- Collect the child rows. Only successful paths are read, so guards and
-status checks can be left to the existing run. -/
-def Tree.childRows (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) :
-    Tree → Frame.State → List (List Log)
-  | .charge n k, e => k.childRows sub env (setGas e (e.machine.gasLeft - n))
+/-- One row per call on the path. The projection selects what to record
+for a child that resumed the caller. Guards and status checks belong to
+the existing run, and the reader is used only on finished paths. -/
+def Tree.rowsWith {α : Type} (quiet : α) (row : Nat → Frame → Frame.Result → α)
+    (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env) :
+    Tree → Frame.State → List α
+  | .charge n k, e => k.rowsWith quiet row sub env (setGas e (e.machine.gasLeft - n))
   | .grow n sz rs k, e =>
     let c := n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
-    k.childRows sub env (setGas e (e.machine.gasLeft - c))
+    k.rowsWith quiet row sub env (setGas e (e.machine.gasLeft - c))
   | .growR n w b len sz rs k, e =>
     let l := (len.eval env).toNat
     let c := n + w * ceilDiv l 32 + b * l +
       expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
-    k.childRows sub env (setGas e (e.machine.gasLeft - c))
+    k.rowsWith quiet row sub env (setGas e (e.machine.gasLeft - c))
   | .sload key k, e =>
     match effStep env.ctx .sload [key.eval env] e with
-    | .ok s => k.childRows sub env s
+    | .ok s => k.rowsWith quiet row sub env s
     | _ => []
   | .sstore key val k, e =>
     match effStep env.ctx .sstore [key.eval env, val.eval env] e with
-    | .ok s => k.childRows sub env s
+    | .ok s => k.rowsWith quiet row sub env s
     | _ => []
   | .log ts d k, e =>
-    k.childRows sub env (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), d.bytes env⟩)
+    k.rowsWith quiet row sub env (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), d.bytes env⟩)
   | .logR ts m x l k, e =>
-    k.childRows sub env (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), Mem.range env m x l⟩)
-  | .branch c nz z, e => if c.eval env = 0 then z.childRows sub env e else nz.childRows sub env e
-  | .guard _ _ k, e => k.childRows sub env e
+    k.rowsWith quiet row sub env (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), Mem.range env m x l⟩)
+  | .branch c nz z, e => if c.eval env = 0 then z.rowsWith quiet row sub env e else nz.rowsWith quiet row sub env e
+  | .guard _ _ k, e => k.rowsWith quiet row sub env e
   | .eff op args _ k, e =>
     match effRun env.ctx op (args.map (·.eval env)) e with
-    | .ok (s, _) => k.childRows sub env s
+    | .ok (s, _) => k.rowsWith quiet row sub env s
     | _ => []
   | .extcopy args sz _ k, e =>
     match PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (sz.eval env) 0 []) .extcodecopy with
-    | .ok s => k.childRows sub env (strip s)
+    | .ok s => k.rowsWith quiet row sub env (strip s)
     | _ => []
   | .call op args sz input i _ k, e =>
     let vs := args.map (·.eval env)
-    callRow env.ctx.block.rules sub i (k.childRows sub env)
+    callRowWith quiet row env.ctx.block.rules sub i (k.rowsWith quiet row sub env)
       (MessageOp.step env.ctx (bareCall e vs (sz.eval env) (callArg op vs 0) (input.bytes env)) op)
   | .callR op args sz m i k, e =>
     let vs := args.map (·.eval env)
     let input := (List.range (callArg op vs 1)).map fun q => m.byte env (callArg op vs 0 + q)
-    callRow env.ctx.block.rules sub i (k.childRows sub env)
+    callRowWith quiet row env.ctx.block.rules sub i (k.rowsWith quiet row sub env)
       (MessageOp.step env.ctx (bareCall e vs (sz.eval env) (callArg op vs 0) input) op)
   | _, _ => []
+
+/-- The projection used by the direct receipt reader. -/
+def Tree.childRows (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env)
+    (t : Tree) (e : Frame.State) : List (List Log) :=
+  t.rowsWith [] (fun _ _ r => committedLogs r) sub env e
 
 theorem resumeCaller_logs {rules : ForkRules} (hsg : rules.stateGas = none)
     {child : Frame} {p : Pending} {r : Frame.Result} {s : Frame.State}
@@ -130,11 +138,11 @@ private theorem receipt_call {sub : Nat → Frame → Option (Except Fault Frame
           match resumeCaller env.ctx.block.rules child p x with
           | .error out => Res.of out
           | .ok s => if cond s then k.runWith sub env (strip s) else .off) = .finished out s) :
-    let cs := callRow env.ctx.block.rules sub i (k.childRows sub env) o
+    let cs := callRowWith [] (fun _ _ r => committedLogs r) env.ctx.block.rules sub i (k.childRows sub env) o
     k.readReceipt env cs.tail (e.substate.logs ++ cs.headD []) = (out, s.substate.logs) := by
   have hu : (callSub env.ctx.block.rules e.world.state to e.substate).logs = e.substate.logs := by
     unfold callSub; split <;> rfl
-  rcases o with (⟨_, s0⟩ | s0) | ⟨child, p⟩ <;> dsimp only [CallSubPost, callRow] at hcs h ⊢
+  rcases o with (⟨_, s0⟩ | s0) | ⟨child, p⟩ <;> dsimp only [CallSubPost, callRowWith] at hcs h ⊢
   · cases h
   · split at h
     · have eq := ih _ h
@@ -180,7 +188,7 @@ theorem Tree.readReceipt_run {sub : Nat → Frame → Option (Except Fault Frame
     t.readReceipt env (t.childRows sub env e) e.substate.logs = (out, s.substate.logs) := by
   induction t generalizing e <;>
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hm <;>
-    simp only [Tree.runWith] at h <;> simp only [Tree.readReceipt, Tree.childRows]
+    simp only [Tree.runWith] at h <;> simp only [Tree.readReceipt, Tree.childRows, Tree.rowsWith]
   case charge n k ih | grow _ _ _ k ih | growR _ _ _ _ _ _ k ih | guard _ _ k ih =>
     split at h
     · exact ih _ hm h
