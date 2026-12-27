@@ -453,14 +453,32 @@ impl Tickets {
     /// Open `e` with the keys of the members that it is sealed to and what they gave out for its ticket. What is not such a member's is left out. `Err`: a key is not here, or too few gave.
     /// `Ok(None)`: the envelope holds nothing, which whoever has the same finds as well.
     pub fn open(&self, e: &SingleUseTicketEnvelope, by: &Opening) -> Result<Option<Vec<u8>>, String> {
+        self.open_from(e, by.columns.iter(), by.releases.iter())
+    }
+
+    /// A short or misaddressed envelope can be void even before a full
+    /// threshold arrives. Leave that decision to open_from.
+    pub(crate) fn needs_more(&self, e: &SingleUseTicketEnvelope, count: usize) -> bool {
+        use panzk_zkvm::solana_squared::slot_encrypt::ggm_envelope::GGM_AEAD_TAG_BYTES;
+        let Some(s) = self.slab_of(e.slab_id) else { return false };
+        let threshold = s.threshold as usize;
+        count < threshold && e.ciphertext.len() >= SingleUseTicketEnvelope::header_bytes_for_setup(&self.setup, threshold) + GGM_AEAD_TAG_BYTES
+            && self.sealed_to(e).is_some()
+    }
+
+    /// The producer already holds columns and releases in member order.
+    /// Borrow them until selecting the columns and checking the releases.
+    pub(crate) fn open_from<'a>(
+        &self, e: &SingleUseTicketEnvelope, columns: impl Iterator<Item = &'a SingleUseTicketColumn>, releases: impl Iterator<Item = &'a Release>,
+    ) -> Result<Option<Vec<u8>>, String> {
         let s = self.slab_of(e.slab_id).filter(|s| e.epoch == s.epoch && e.ticket_j < s.tickets).ok_or("an envelope under no ticket of this network")?;
         let Some(seats) = self.sealed_to(e) else { return Ok(None) };
-        let columns: Vec<_> = by.columns.iter().filter(|c| seats.contains(&c.member)).cloned().collect();
+        let columns: Vec<_> = columns.filter(|c| seats.contains(&c.member)).cloned().collect();
         let keys = verify_all_ticket_columns(&self.setup, s.epoch, s.slab_id, e.ticket_j, s.tickets, &s.roots, &columns).map_err(bad)?;
         if let Some(i) = seats.iter().find(|i| keys[**i].is_empty()) {
             return Err(format!("the key of member {i}, which the envelope is sealed to, is not here"));
         }
-        let mut given = by.releases.clone();
+        let mut given: Vec<_> = releases.cloned().collect();
         loop {
             match open_single_use_ticket(&self.setup, s.threshold as usize, &keys, e, &given) {
                 Ok((_, holds)) => return Ok(Some(holds)),
@@ -613,10 +631,16 @@ pub fn read_column(r: &mut BinReader<'_>) -> Option<SingleUseTicketColumn> {
 
 impl Opening {
     pub fn to_bytes(&self) -> Vec<u8> {
+        Self::encode(self.columns.iter(), self.releases.iter())
+    }
+
+    pub(crate) fn encode<'a>(
+        columns: impl ExactSizeIterator<Item = &'a SingleUseTicketColumn>, releases: impl ExactSizeIterator<Item = &'a Release>,
+    ) -> Vec<u8> {
         let mut w = BinWriter::new();
-        w.u32(self.columns.len() as u32);
-        self.columns.iter().for_each(|c| write_column(&mut w, c));
-        w.bytes(&encode_releases(&self.releases));
+        w.u32(columns.len() as u32);
+        columns.for_each(|c| write_column(&mut w, c));
+        w.bytes(&release_bytes(releases));
         w.finish()
     }
 
@@ -630,6 +654,10 @@ impl Opening {
 
 /// What members gave out, each of one ticket.
 pub fn encode_releases(all: &[Release]) -> Vec<u8> {
+    release_bytes(all.iter())
+}
+
+fn release_bytes<'a>(all: impl ExactSizeIterator<Item = &'a Release>) -> Vec<u8> {
     let mut w = BinWriter::new();
     w.u32(all.len() as u32);
     for r in all {
@@ -989,6 +1017,17 @@ mod tests {
         assert!(keys[..3].iter_mut().all(|k| k.give(&t, &[(SLAB, 3)]).is_err()));
         assert_eq!(Opening::from_bytes(&by.to_bytes()).unwrap(), by);
         assert_eq!(t.open(&one, &by).unwrap().unwrap(), b"one");
+        let ordered: BTreeMap<_, _> = by.columns.iter().cloned().map(|k| (k.member, k)).collect();
+        let releases: BTreeMap<_, _> = by.releases.iter().cloned().map(|r| (r.member, vec![r])).collect();
+        let given = || releases.values().map(|r| &r[0]);
+        assert!(t.needs_more(&one, 2));
+        assert!(!t.needs_more(&one, 3));
+        assert_eq!(t.open_from(&one, ordered.values(), given()).unwrap().unwrap(), b"one");
+        let mut old = BinWriter::new();
+        old.u32(by.columns.len() as u32);
+        by.columns.iter().for_each(|c| write_column(&mut old, c));
+        old.bytes(&encode_releases(&by.releases));
+        assert_eq!(Opening::encode(ordered.values(), given()), old.finish());
         // Two members are too few, and one that gives something else counts for nothing.
         let mut few = by.clone();
         few.releases[1].bytes[0] ^= 0x11;
