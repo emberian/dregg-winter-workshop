@@ -270,9 +270,6 @@ pub struct NetworkManifest {
     /// The key the operator's wins of a slot are drawn with, 32 bytes. Empty for one that draws no slot.
     #[serde(default)]
     pub operator_vrf_hex: String,
-    /// Whoever makes batches takes proofs from provers under any key, whom it does not have to know. None of them has a job in the way of the network's own ([`crate::prove`]).
-    #[serde(default)]
-    pub any_prover: bool,
     pub lease_slots: u64,
     pub unbond_slots: u64,
     pub min_bond: u64,
@@ -879,8 +876,6 @@ impl NetworkManifest {
             // Advertise only the features covered by the network's proofs. Native agents and contracts are omitted.
             "names": true,
             "studio": true,
-            // Whether a stranger's prover is given batches.
-            "provers": self.any_prover,
             "markets": self.genesis_markets.is_some(),
             "credentials": self.genesis_credentials.is_some(),
             // Proof-settled networks discharge registered SSQMOSVK1 SLBC program calls via closed recursive child spans (`programLegs`) and the four

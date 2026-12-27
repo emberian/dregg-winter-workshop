@@ -12,7 +12,7 @@
 //! as a prover behind a NAT, gets its jobs in the answers to its polls. `from` is what the sender says: votes, headers, releases and
 //! promises carry their own signatures, and `auth_token` keeps strangers from the endpoint. Who has a seat of the committee and is not the operator signs what it sends ([`crate::peers`]).
 //!
-//! **Provers outside.** `GET /v1/prover/lease` and `POST /v1/prover/submit`, signed by the prover's key: one that the sequencer's `prover_keys` has, or any with `any_prover` ([`crate::prove`]).
+//! **Provers outside.** `GET /v1/prover/lease` and `POST /v1/prover/submit`, signed by the prover's key, which may be any ([`crate::prove`]).
 //!
 //! **Wallets.** `/network`, `/state`, `/next`, `/quote`, `/faucet`, `/swap`, `/renew` and `/exit` take and give the JSON of the Solana² Cipherclerk and the
 //! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
@@ -1201,7 +1201,8 @@ pub(crate) struct Server {
     heard: Mutex<peers::Heard>,
     door: MemberDoor,
     orders: Arc<Mutex<frame::Cache>>,
-    provers: Outsiders,
+    /// Of a node that makes batches: who asks it for jobs and brings proofs.
+    provers: Option<Outsiders>,
     profile: String,
     /// Who takes what a gateway passes on.
     sequencers: Arc<upstream::Nodes>,
@@ -2287,7 +2288,8 @@ impl Server {
         let asker = if prover {
             let said = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
             let target = req.uri().path_and_query().map_or(path.as_str(), |t| t.as_str());
-            match self.provers.asker(said, req.method().as_str(), target) {
+            let Some(provers) = &self.provers else { return refuse(StatusCode::NOT_FOUND, "this node makes no batches, and has no jobs for provers") };
+            match provers.asker(said, req.method().as_str(), target) {
                 Ok(a) => Some(a),
                 Err(e) => return refuse(StatusCode::UNAUTHORIZED, &e),
             }
@@ -2615,10 +2617,10 @@ pub async fn start_daemon(
     };
     let onion_addr = onion.as_ref().map(|(l, _)| l.local_addr()).transpose().map_err(|e| e.to_string())?;
     let makes = role == RoleKind::Sequencer;
-    let provers = Outsiders::of(manifest.vault_address()?, if makes { &cfg.prover_keys } else { &[] }, makes && manifest.any_prover)?;
-    if (provers.any || !provers.keys.is_empty()) && cfg.auth_token.is_none() && !cfg.outside {
-        return Err("prover_keys, and any_prover in the manifest, are for provers outside the network, and without an auth_token or outside = true everybody outside is a peer".into());
+    if makes && cfg.auth_token.is_none() && !cfg.outside {
+        return Err("whoever makes batches takes proofs from provers outside the network, and without an auth_token or outside = true everybody outside is a peer".into());
     }
+    let provers = makes.then(|| Outsiders::of(manifest.vault_address()?, &cfg.prover_keys)).transpose()?;
     let http = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).timeout(ANSWER_TIMEOUT).build().map_err(|e| format!("the HTTP client: {e}"))?;
     let credentials = match &cfg.credentials {
         Some(_) if role != RoleKind::Sequencer => return Err("credentials are the sequencer's".into()),
@@ -2639,7 +2641,7 @@ pub async fn start_daemon(
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
     let mut earned = None;
     // Even a producer with no external provers owes refunds for a shared key set.
-    let pays = cfg.provers_share_fees || manifest.slot_keys.is_some() || ((provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0);
+    let pays = cfg.provers_share_fees || manifest.slot_keys.is_some() || cfg.prover_lamports > 0;
     let (recorder, payments) = if makes && pays {
         let Payments { record, report, pay } = open(&cfg, &manifest)?;
         earned = Some(report);

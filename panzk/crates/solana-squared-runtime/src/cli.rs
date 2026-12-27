@@ -272,7 +272,7 @@ pub enum Commands {
         manifest: PathBuf,
     },
     /// Prove for a network from outside it: ask its sequencer for jobs, prove them, check the proofs and send them back. It has a key
-    /// and no other state; stop it at any time, and its job goes to another. A network that takes provers from everywhere (`any_prover`) needs to know nothing of the key.
+    /// and no other state; stop it at any time, and its job goes to another. The network needs to know nothing of the key.
     Prove {
         /// The network's address, `https://<host>/node`, or its sequencer's. Of a network with many producers each one's, which are asked in turn.
         #[arg(long = "sequencer", required = true)]
@@ -1861,7 +1861,6 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         studio_key_hex: hex::encode(crate::names::studio().key.digest()),
         sealer_pubkey_hex: { let payer = public(&secret("payer.key")?); hex::encode(o.sealer.unwrap_or(payer)) },
         operator_pubkey_hex: hex::encode(operator),
-        any_prover: true,
         lease_slots: o.lease_slots,
         unbond_slots: o.unbond_slots,
         min_bond: MIN_BOND,

@@ -41,7 +41,6 @@
   "tickets": "4db234ed1e51b0492e037afa27a39433effb3412dbb5723b7150cc1b16dc56e8",
   "names": true,
   "studio": true,
-  "provers": true,
   "markets": true,
   "credentials": false,
   "programLegs": true,

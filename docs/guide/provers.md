@@ -13,7 +13,7 @@ target/release/solana-squared prove \
   --key-file prover.key
 ```
 
-The key file is made if there is none, and the command prints its public key. Nobody has to know that key: a network that `keygen` made since 24 December 2026 takes proofs from everybody (`any_prover` in its manifest), through its public address if its [front](operating.md#face-strangers) names the sequencer. The public Devnet network of 23 December does not.
+The key file is made if there is none, and the command prints its public key. Nobody has to know that key: a network takes proofs from everybody, through its public address if its [front](operating.md#face-strangers) names the sequencer.
 
 **No claim keeps out a proof.** The sequencer takes the first good proof of a job, whoever brings it and whoever else is at it. The network's own provers share the jobs among them, and may take one that a stranger is at. So strangers make a batch sooner or leave it as it is, and one of the network's own provers that is gone holds up nothing that a stranger proves.
 

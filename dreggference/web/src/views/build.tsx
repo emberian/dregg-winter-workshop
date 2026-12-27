@@ -100,7 +100,7 @@ function ReadBalance(p: { chain: Chain; session: Session }) {
 }
 
 export function Build(p: { chain: Chain; session: Session }) {
-  const { chain } = p, provers = () => chain.network() && chain.runs().provers;
+  const { chain } = p;
   const endpoints = [
     ["/network", "Vault, committee and supported features"],
     ["/status", "Node status and settlement progress"],
@@ -146,8 +146,8 @@ export function Build(p: { chain: Chain; session: Session }) {
           </details>
           <details class="chapter">
             <summary>Prove batches</summary>
-            <p>{provers() ? "This network accepts proofs from outside provers." : "Choose a network that accepts outside provers and set SEQUENCER_URL to its address."} Match the node’s build and <a href="#/docs/provers">prepare a prover</a>.</p>
-            <Code text={PROVE + (provers() ? "'" + chain.url().replaceAll("'", "'\\''") + "'" : '"${SEQUENCER_URL:?Set the sequencer URL first}"')} what="the prover command" />
+            <p>{chain.network() ? "This network accepts proofs from outside provers." : "Choose a network and set SEQUENCER_URL to its address."} Match the node’s build and <a href="#/docs/provers">prepare a prover</a>.</p>
+            <Code text={PROVE + (chain.network() ? "'" + chain.url().replaceAll("'", "'\\''") + "'" : '"${SEQUENCER_URL:?Set the sequencer URL first}"')} what="the prover command" />
           </details>
           <details class="chapter">
             <summary>Start multiple producers</summary>

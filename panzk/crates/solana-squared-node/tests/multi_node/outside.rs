@@ -27,30 +27,26 @@ fn prover(n: &Net, key: &Path) -> Process {
     Process(Command::new(env!("CARGO_BIN_EXE_solana-squared")).args(args).stdout(Stdio::null()).spawn().unwrap())
 }
 
-/// The network's own provers are gone. One outside takes the job and is not heard of again, another sends something else than a proof, a stranger
-/// gets nothing; and the batch is settled by a third, when the lease of the first is over. The third is killed, and its key goes on elsewhere.
+/// The network's own provers are gone. One outside takes the job and is not heard of again, another sends something else than a proof;
+/// and the batch is settled by a third, when the lease of the first is over. The third is killed, and its key goes on elsewhere.
 #[test]
 fn provers_outside_come_and_go() {
     let keys = tempfile::tempdir().unwrap();
     let file = |i: u8| keys.path().join(format!("{i}.key"));
     let key = |i: u8| SigningKey::from_bytes(&[0xD0 + i; 32]);
-    (0..4).for_each(|i| std::fs::write(file(i), key(i).to_bytes()).unwrap());
+    (0..3).for_each(|i| std::fs::write(file(i), key(i).to_bytes()).unwrap());
     let n = Net::made(
         |o| o.pool = false,
         |made| {
             let c = RoleConfig::load(&made.sequencer).unwrap();
-            // Of the fourth nobody knows.
             let prover_keys = (0..3).map(|i| hex::encode(key(i).verifying_key().to_bytes())).collect();
             RoleConfig { prover_keys, ..c }.save(&made.sequencer).unwrap();
-            let m = NetworkManifest::load(&made.network).unwrap();
-            NetworkManifest { any_prover: false, ..m }.save(&made.network).unwrap();
         },
     );
     let alice = user(60);
     n.open_account(&alice);
     ["prover-0", "prover-1"].iter().for_each(|p| n.of.kill(p).unwrap());
     let outside = |i: u8| Outside::new(&n.sequencer, n.vault(), &file(i)).unwrap();
-    assert!(outside(3).lease(Duration::ZERO).unwrap_err().contains("no prover of this network"));
     // One whose program has another step book gets no job, and is told both.
     let (book, other) = (hex::encode(step_book().book_digest()), "ab".repeat(48));
     for (asks, has) in [(format!("{LEASE_PATH}?wait_ms=0&book={other}"), other.as_str()), (format!("{LEASE_PATH}?wait_ms=0"), "none")] {

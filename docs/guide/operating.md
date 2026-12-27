@@ -291,7 +291,7 @@ In `sequencer.toml`:
 | `provers_share_fees` | false | Whether outside provers also share [the part of a batch's fees that is for its proving](provers.md#getting-paid). `payer.key` pays it, and the fees come back to whoever settles |
 | `[purse]` `burst`, `every_ms`, `settle_lamports` | 50, 240,000, 1,750,000 | Batches that the operator settles for nothing |
 
-`any_prover = true` in `network.toml`, as `keygen` writes it, has the sequencer take proofs from [provers under any key](provers.md).
+The sequencer takes proofs from [provers under any key](provers.md).
 
 ### Producer balances
 

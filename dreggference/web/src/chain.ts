@@ -33,7 +33,7 @@ export type Sealed = { seats: number; threshold: number; sealed_across_rounds: b
 export type Round = { seq: number; round: number; takes: boolean; waiting: number; proposed: number | null; locked: boolean };
 
 /** What a network has beside accounts that pay, as its node says in `GET /network`. */
-const PARTS = ["notes", "markets", "agents", "contracts", "provenTreasuries", "provenContracts", "programCalls", "layers", "names", "studio", "credentials", "provers", "proved"] as const;
+const PARTS = ["notes", "markets", "agents", "contracts", "provenTreasuries", "provenContracts", "programCalls", "layers", "names", "studio", "credentials", "proved"] as const;
 export type Runs = Record<typeof PARTS[number], boolean>;
 const runsOf = (raw: Record<string, unknown>) => ({ ...Object.fromEntries(PARTS.map(p => [p, raw[p] === true])), proved: raw.settledBy === "proof" }) as Runs;
 /** A network that this site shows. */

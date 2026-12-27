@@ -93,7 +93,7 @@ pub struct FrontConfig {
     /// A follower serving the live recovery file at `/exit.ssq`.
     #[serde(default)]
     pub follower: Option<String>,
-    /// The sequencer, for provers outside: they sign for themselves, and it says who may ([`crate::config::NetworkManifest::any_prover`]).
+    /// The sequencer, for provers outside: they sign for themselves, and any key may ([`crate::prove`]).
     #[serde(default)]
     pub sequencer: Option<String>,
     /// Proxies whose word on who asks is taken.

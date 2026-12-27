@@ -12,7 +12,7 @@
 //! With `start_seq=a&end_seq=b` a prover says itself which batches of the log it wants to prove: it gets the job of just `[a, b)` if there is one, and otherwise one inside. `to_prove` in the sequencer's `/status` has
 //! all jobs there are.
 //!
-//! **Who may.** The provers in the sequencer's `prover_keys` are the operator's, and share the jobs among them: what one has the others are not given until its lease is over. With `any_prover` in the manifest every
+//! **Who may.** The provers in the sequencer's `prover_keys` are the operator's, and share the jobs among them: what one has the others are not given until its lease is over. Every
 //! other key may prove as well. Such a stranger may be at any job, whoever else is, and no lease keeps its proof out: the first good one is taken ([`crate::prover_market`]). So strangers make a batch sooner or leave it
 //! as it is, and one of the operator's provers that is gone holds up nothing that a stranger proves.
 //!
@@ -111,8 +111,6 @@ pub struct Outsiders {
     pub vault: [u8; 32],
     /// Those it knows, by their keys.
     pub keys: Vec<[u8; 32]>,
-    /// Whether any other key may prove too.
-    pub any: bool,
     strangers: Arc<Mutex<Strangers>>,
     seen: Arc<Mutex<ReplayGuard>>,
 }
@@ -210,13 +208,13 @@ impl Asker {
 
 impl Outsiders {
     /// Those a sequencer's configuration names: Ed25519 keys, in hex or as a Solana address.
-    pub fn of(vault: [u8; 32], keys: &[String], any: bool) -> Result<Self, String> {
+    pub fn of(vault: [u8; 32], keys: &[String]) -> Result<Self, String> {
         let one = |s: &String| {
             let s = s.trim();
             let b58 = || bs58::decode(s).into_vec().ok().and_then(|v| v.try_into().ok());
             decode_hex_exact("prover_keys", s).ok().or_else(b58).ok_or_else(|| format!("prover_keys: {s:?} is no public key"))
         };
-        Ok(Outsiders { vault, keys: keys.iter().map(one).collect::<Result<_, _>>()?, any, strangers: Arc::default(), seen: Arc::default() })
+        Ok(Outsiders { vault, keys: keys.iter().map(one).collect::<Result<_, _>>()?, strangers: Arc::default(), seen: Arc::default() })
     }
 
     /// A currently known key. Use the signed request for payment, since this table can evict a key.
@@ -239,9 +237,6 @@ impl Outsiders {
         };
         let key: [u8; 32] = decode_hex_exact("the key", key)?;
         let named = self.keys.iter().position(|k| *k == key);
-        if named.is_none() && !self.any {
-            return Err("no prover of this network".into());
-        }
         let at: u64 = at.parse().map_err(|_| "not a time")?;
         if now.abs_diff(at) > SKEW_MS {
             return Err(format!("signed {} s away from this clock", now.abs_diff(at) / 1_000));
@@ -481,7 +476,7 @@ mod tests {
     #[test]
     fn a_request_is_its_signers_for_one_vault_target_body_and_time() {
         let (key, vault, now) = (SigningKey::from_bytes(&[7; 32]), [3; 32], 1_000_000);
-        let all = Outsiders::of(vault, &[hex::encode([9; 32]), bs58::encode(key.verifying_key().to_bytes()).into_string()], false).unwrap();
+        let all = Outsiders::of(vault, &[hex::encode([9; 32]), bs58::encode(key.verifying_key().to_bytes()).into_string()]).unwrap();
         let a = sign_at(&key, &vault, "POST", SUBMIT_PATH, b"proof", now);
         let who = all.asker_at(Some(&a), "POST", SUBMIT_PATH, now + SKEW_MS).unwrap();
         assert_eq!(who.id, OUTSIDE + 1);
@@ -495,14 +490,13 @@ mod tests {
         assert!(no(&all, Some(&a), "POST", SUBMIT_PATH, now + SKEW_MS + 1).contains("clock"));
         assert!(no(&all, Some(&a), "POST", SUBMIT_PATH, now - SKEW_MS - 1).contains("clock"));
         assert!(no(&Outsiders { vault: [4; 32], seen: Arc::default(), ..all.clone() }, Some(&a), "POST", SUBMIT_PATH, now).contains("signature"));
-        assert!(no(&Outsiders { keys: vec![[9; 32]], seen: Arc::default(), ..all.clone() }, Some(&a), "POST", SUBMIT_PATH, now).contains("no prover"));
         // Another body's digest under the same signature.
         let other = a.replace(&*blake3::hash(b"proof").to_hex(), &blake3::hash(b"other").to_hex());
         assert!(no(&all, Some(&other), "POST", SUBMIT_PATH, now).contains("signature"));
         assert!(no(&all, None, "POST", SUBMIT_PATH, now).contains("signs"));
-        assert!(Outsiders::of(vault, &["not a key".into()], false).is_err());
-        // Where any key may prove, one that nobody named has a number of its own, the same each time, and still signs for itself.
-        let open = Outsiders { any: true, keys: vec![[9; 32]], strangers: Arc::default(), seen: Arc::default(), ..all.clone() };
+        assert!(Outsiders::of(vault, &["not a key".into()]).is_err());
+        // One that nobody named has a number of its own, the same each time, and still signs for itself.
+        let open = Outsiders { keys: vec![[9; 32]], strangers: Arc::default(), seen: Arc::default(), ..all.clone() };
         let stranger = open.asker_at(Some(&a), "POST", SUBMIT_PATH, now).unwrap();
         let b = sign_at(&SigningKey::from_bytes(&[8; 32]), &vault, "POST", SUBMIT_PATH, b"proof", now);
         let next = open.asker_at(Some(&b), "POST", SUBMIT_PATH, now).unwrap();
@@ -527,7 +521,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let vault = [3; 32];
-        let open = Outsiders::of(vault, &[], true).unwrap();
+        let open = Outsiders::of(vault, &[]).unwrap();
         let keys = [7, 8].map(|n| SigningKey::from_bytes(&[n; 32]));
         let tape = ROOMS.iter().find(|r| r.0 == "small").unwrap().1.full().unwrap().proving_tape();
         let job = ProverJob::L1TransparentSpan {

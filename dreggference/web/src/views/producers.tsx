@@ -118,7 +118,7 @@ export function Provers(p: { chain: Chain; at: string }) {
   return <>
     <div class="columns">
       <Panel title="Proving jobs" class="wide" side={<a href="#/docs/provers">Run a prover</a>}>
-        <p class="note">{chain.runs().provers ? "This network accepts proofs from outside provers." : "This network does not advertise outside proving."}</p>
+        <p class="note">This network accepts proofs from outside provers.</p>
         <Show when={p.at}><p class="crumbs"><a href="#/network/provers">All jobs</a>
           {/^peer\/\d+$/.test(p.at) && "Prover " + p.at.slice(5)}</p></Show>
         <Show when={status()?.proving || status()?.to_prove} fallback={<p class="empty">This node does not report the sequencer’s job queue.</p>}>

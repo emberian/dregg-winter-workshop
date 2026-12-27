@@ -92,7 +92,7 @@ SOLANA_SQUARED_L1_RPC_URL=<other endpoint> solana-squared vault --manifest netwo
 
 | It says | Do |
 |---|---|
-| `no prover has proved it` | Is a prover up, and does it have memory? It logs each job. Start another with `solana-squared prove`: where `any_prover` is set, any key will do |
+| `no prover has proved it` | Is a prover up, and does it have memory? It logs each job. Start another with `solana-squared prove`: any key will do |
 | `… proofs of it were refused, the last one because …` | The prover is of another build. `check` on its configuration compares the keys |
 | `… members have signed its header, of …` | Members are away. Bring them back with their logs |
 | `L1 has not settled it` | Read `last_refusal`. Often the payer's balance: `payer_lamports` |
