@@ -2,7 +2,7 @@
 // Run with node --test after emit-all and npm ci. The integrator snapshots
 // sources with hard links, so even the passkey must be written elsewhere.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,14 +37,21 @@ function tools(stage) {
     } finally { rmSync(work, { recursive: true, force: true }); }
   }
   env.PATH = join(binaryen, "bin") + ":" + env.PATH;
-  const pinned = execFileSync("rustup", ["show", "active-toolchain"], { cwd: web, encoding: "utf8" }).split(" ")[0];
   const nightly = readFileSync(join(web, "wallet-ext/wallet-wasm/build.sh"), "utf8").match(/^TOOLCHAIN=(\S+)$/m)[1];
   env.RUSTUP_HOME = join(cache, "rustup");
-  env.RUSTUP_TOOLCHAIN = pinned;
-  for (const [toolchain, flag, components] of [
-    [pinned, "--target", "wasm32-unknown-unknown,wasm32-wasip1-threads"],
-    [nightly, "--component", "rust-src"],
-  ]) {
+  const installs = [[nightly, "--component", "rust-src"]];
+  if (env.WALLET_SIZE_TEST === "1") {
+    // The signing wallet builds std from this exact nightly. Avoid syncing
+    // both channels over the network on every warm light batch.
+    env.RUSTUP_TOOLCHAIN = nightly;
+    const sysroot = spawnSync("rustup", ["run", nightly, "rustc", "--print", "sysroot"], { cwd: web, env, encoding: "utf8" });
+    if (sysroot.status === 0 && existsSync(join(sysroot.stdout.trim(), "lib/rustlib/src/rust/library"))) return;
+  } else {
+    const pinned = execFileSync("rustup", ["show", "active-toolchain"], { cwd: web, encoding: "utf8" }).split(" ")[0];
+    env.RUSTUP_TOOLCHAIN = pinned;
+    installs.unshift([pinned, "--target", "wasm32-unknown-unknown,wasm32-wasip1-threads"]);
+  }
+  for (const [toolchain, flag, components] of installs) {
     run("rustup", ["toolchain", "install", toolchain, "--profile", "minimal", "--no-self-update", flag, components]);
   }
 }
