@@ -91,7 +91,11 @@ fn a_network_goes_on_without_the_word() {
 /// Ten batches at once. While one settles the next are checked, by whoever has given its word for them, so they are settled in at most half the time, and no more is paid for it: each is checked once.
 #[test]
 fn a_queue_settles_in_half_the_time() {
-    let run = |name: &str, never_early| paced(name, 10, 500, Pace { never_early, ..Pace::default() }, |_| {});
+    let run = |name: &str, never_early| {
+        let mut pace = Pace::default();
+        pace.never_early = never_early;
+        paced(name, 10, 500, pace, |_| {})
+    };
     let (was, is) = (run("ten, one after another", true), run("ten, checked early", false));
     assert_eq!((was.early, was.found), (0, 0));
     assert!(2 * is.took_ms <= was.took_ms, "{} ms, and {} with nothing checked early", is.took_ms, was.took_ms);

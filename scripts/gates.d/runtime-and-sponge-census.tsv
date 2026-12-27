@@ -1,0 +1,4 @@
+beacon-draw	solana-squared-runtime	lib	-	beacon::tests::a_draw_takes_two_of_four_and_comes_from_any_three	light	-	--exact
+peer-frame-wire	solana-squared-runtime	lib	-	net::frame::tests::exact_presize_and_cold_miss_preserve_peer_frame_wire_and_validation	light	-	--exact
+packed-wire-bounds	solana-squared-runtime	lib	-	wire::packed::tests::encoded_len_and_skip_match_write_and_append_across_boundaries	light	-	--exact
+sponge-io	dsig-slab	lib	-	keccak::sponge_io_tests::io_sponge_accepts_tiled_and_untiled_and_refuses_forgeries keccak::sponge_io_tests::pad_eval_matches_bruteforce_sum	light	-	-
