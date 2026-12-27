@@ -30,13 +30,19 @@ fn settled(key: Root, commitment: Root, nonce: u64, kind: u64, debt: u64, port: 
 
 #[allow(clippy::too_many_arguments)]
 fn settled_at(home: Root, key: Root, commitment: Root, nonce: u64, kind: u64, debt: u64, port: u64, others: Vec<(Root, Account)>) -> (Ledger, OwingPort) {
-    let hers = OwingPort { home, kind, owner: ALICE };
+    settled_for(home, key, commitment, nonce, kind, debt, port, others, ALICE, account(&vk_of(&VkDesc::Signer([7; 32])), &[0; 4]))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::solana_squared) fn settled_for(home: Root, key: Root, commitment: Root, nonce: u64, kind: u64, debt: u64, port: u64,
+    others: Vec<(Root, Account)>, owner: Root, holder: Account) -> (Ledger, OwingPort) {
+    let hers = OwingPort { home, kind, owner };
     let owed = OwingPort { owner: home, ..hers };
     let word = |c: &OwingPort, n: i64| (c.key(), account(&c.vk(), &c.state(n)));
     let mut venue = account(&key, &commitment);
     let Account::Vk(v) = &mut venue else { panic!("an account of a key") };
     v.nonce = nonce;
-    let accounts = [others, vec![(home, venue), (ALICE, account(&vk_of(&VkDesc::Signer([7; 32])), &[0; 4])), word(&hers, debt as i64), word(&owed, -(debt as i64))]].concat();
+    let accounts = [others, vec![(home, venue), (owner, holder), word(&hers, debt as i64), word(&owed, -(debt as i64))]].concat();
     let genesis = Ledger::genesis(accounts, &[hers.vk()]).unwrap();
     let mut b = Batch::new([1; 4], &genesis);
     b.deposit(home, port).unwrap();
@@ -65,7 +71,7 @@ fn paid(l: &Ledger, c: &OwingPort, units: u64, v: Valuation<'_>) -> Result<u64, 
     Ok(x.quote.lamports)
 }
 
-fn market(basis: Basis, q: u64) -> MarketKey {
+pub(in crate::solana_squared) fn market(basis: Basis, q: u64) -> MarketKey {
     let path = Path { feed: Feed::Solana { chain: [0; 32], address: [9; 32], offset: 64 }, read: Read::Whole(Bits { lo: 0, n: 64 }), window: Window { start: 100, every: 1, count: 3 }, stat: Stat::Last };
     MarketKey { basis, q, rule: Rule::Path(path), opens: 200, deadline: 1000, epoch_slots: 100, hall: None }
 }
@@ -132,7 +138,7 @@ fn a_dealer_short_of_its_debt_pays_nobody() {
     }
 }
 
-fn venue_key(base: u64, quote: u64, reward: u64) -> VenueKey {
+pub(in crate::solana_squared) fn venue_key(base: u64, quote: u64, reward: u64) -> VenueKey {
     let (slbc, slrn) = demo_kernel();
     VenueKey {
         base, lot_size: 1_000, quote, reward, prices: vec![100, 200], kappa_bps: 12, kappa_prime_bps: 18, dealer: None, compile_bps: 1_500, keeper_bps: 500,

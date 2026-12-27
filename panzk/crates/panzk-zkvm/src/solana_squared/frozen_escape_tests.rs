@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#[path = "frozen_escape_rights_tests.rs"]
+mod rights;
 use super::super::flow_curve::FlowOrderSpec;
 use super::super::flow_keeper::{FlowLadder, FlowPayee, GRAINS};
 use super::super::shielded_amm::Opening;
