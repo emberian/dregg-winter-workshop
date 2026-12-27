@@ -1162,7 +1162,14 @@ impl Seats {
             return Err(format!("the vault cannot go over to its epoch {next}: too few members have said their keys of it"));
         }
         let committee = self.quorum(env, next).ok_or("no committee")?.root();
-        Ok(Some(crate::l1::clean::Rotation { committee, epoch_key_hash: s.epoch_key_hash }))
+        // Seats fix the committee. A network that stages window keys also fixes their hash before the input lock.
+        // After finality, replay of the closing batch sees that same successor as the active epoch.
+        let epoch_key_hash = match env.custody_epoch() {
+            None => s.epoch_key_hash,
+            Some(active) if active.number() == next => active.rotation().epoch_key_hash,
+            Some(_) => env.custody_key_hash(seq).ok_or("no staged custody successor for this boundary")?,
+        };
+        Ok(Some(crate::l1::clean::Rotation { committee, epoch_key_hash }))
     }
 
     /// Whether the batch `seq` takes the word `k`: of the next epoch, from who has the seat, once, and a key that no member has or had. The last batch of an epoch takes none, for whom it hands over to is
