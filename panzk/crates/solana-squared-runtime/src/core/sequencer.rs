@@ -1962,7 +1962,9 @@ impl Sequencer {
     pub(super) fn tick(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         c.advance(&self.head)?;
         // An order that is in the window, and that was in the sum of a locked batch which did not pay it, is in no other: whoever reads the state is told.
-        if self.flight.is_none() && self.resume.is_empty() {
+        // Not before this node has opened all that is locked: right after a restart its log has the order in a sum, and the batch that pays it is still to come.
+        let level = c.chain.as_ref().is_none_or(|k| k.locked() <= self.head.seq);
+        if level && self.flight.is_none() && self.resume.is_empty() {
             c.shut = self.head.window.iter().map(|r| r.intent).filter(|n| self.summed.contains(n)).collect();
         }
         if self.moved_ms == 0 || (self.behind.is_empty() && self.flight.is_none()) {
