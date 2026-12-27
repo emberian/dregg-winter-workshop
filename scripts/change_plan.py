@@ -335,7 +335,7 @@ def plan(tree, base, paths):
             scripts.add(f)
         elif f in (GATES, ARTS, '.gitignore', 'scripts/check-artifacts'):
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
-        elif f.endswith(('.md', '.txt', '.rst')):
+        elif f.endswith(('.md', '.txt', '.rst', '.tex', '.bib')):
             jobs.append(Job('lb', ('git', 'diff', '--check', base, tree.commit)))
         elif f.endswith('.py'):
             if f in ('scripts/check.py', 'scripts/change.py', 'scripts/change_plan.py', 'scripts/test_change.py'):

@@ -232,6 +232,12 @@ class Candidate(unittest.TestCase):
         tree, _ = self.make({script: '#!/usr/bin/env bash\n'})
         self.assertEqual(plan(tree, self.base, {script})[0], [Job('lb', ('bash', '-n', script))])
 
+    def test_paper_text_is_docs(self):
+        files = {'docs/papers/p/main.tex': 'a\n', 'docs/papers/p/refs.bib': 'b\n'}
+        tree, _ = self.make(files)
+        self.assertEqual(set(plan(tree, self.base, set(files))[0]),
+                         {Job('lb', ('git', 'diff', '--check', self.base, tree.commit))})
+
     def test_web_import(self):
         tree, _ = self.make({'web/a.ts': 'export const x = 1',
                              'web/run.test.mjs': 'import {x} from "./a.ts"',
