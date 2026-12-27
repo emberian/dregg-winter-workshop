@@ -33,7 +33,8 @@ use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Risk, Usage, q
 use panzk_zkvm::solana_squared::operator::Bond;
 use panzk_zkvm::solana_squared::flow_share_proof::{FlowShareProof, verify_flow_share};
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
-use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, flow_share_signing_message, reconstruct_excess_demand};
+use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowError, flow_share_signing_message, reconstruct_excess_demand};
+use panzk_zkvm::solana_squared::flow_zero_leak::{CoordStep, ZeroLeakClearingCert, ZeroLeakCoordinator, ZeroLeakSeatReply, ZeroLeakSeatStock};
 use dsig_solana_wire::finality::AnchorSeal;
 use panzk_zkvm::solana_squared::samasika::Win;
 use panzk_zkvm::solana_squared::slot_encrypt::{Release, SingleUseTicketColumn, SingleUseTicketEnvelope, TicketLease};
@@ -501,6 +502,14 @@ struct Sealed {
     proofs: BTreeMap<u32, FlowShareProof>,
     given: BTreeMap<u32, Vec<Release>>,
     opening: TicketOpenings,
+    /// Zero-depth-leak clamped price-only clearing state (when `PoolEnv::zero_leak_clearing == true`).
+    zero_leak_mode: bool,
+    sealed_voters: BTreeSet<u16>,
+    zero_leak: Option<ZeroLeakCoordinator>,
+    zero_leak_last_msg: Option<(Vec<u16>, WireMsg)>,
+    zero_leak_cert: Option<ZeroLeakClearingCert>,
+    zero_leak_faulted: BTreeSet<u16>,
+    zero_leak_retries: u8,
 }
 
 type Columns = BTreeMap<Ticket, BTreeMap<usize, SingleUseTicketColumn>>;
@@ -627,12 +636,45 @@ impl Sealed {
         let of = Inputs::from_parsed(&c.env, c.tickets.as_deref(), seq, p, public)?;
         let signed = batch_seal(&c.env.instance, seq, public)?;
         let opening = TicketOpenings::new(of.envelopes.iter().map(ticket_of));
-        Ok(Some(Sealed { opening, of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(), shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new() }))
+        let zero_leak_mode = c.env.pool.as_ref().is_some_and(|p| p.zero_leak_clearing);
+        Ok(Some(Sealed {
+            opening, of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(),
+            shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(),
+            zero_leak_mode, sealed_voters: BTreeSet::new(), zero_leak: None, zero_leak_last_msg: None,
+            zero_leak_cert: None, zero_leak_faulted: BTreeSet::new(),
+            zero_leak_retries: 0,
+        }))
     }
 
     /// Whether member `i` has answered with all that it has to give.
     fn has(&self, i: u32) -> bool {
-        self.votes.contains(i) && (self.of.sum.is_none() || self.shares.contains_key(&i)) && (self.of.envelopes.is_empty() || self.given.contains_key(&i))
+        self.votes.contains(i)
+            && (self.of.sum.is_none() || self.zero_leak_mode || self.shares.contains_key(&i))
+            && (self.of.envelopes.is_empty() || self.given.contains_key(&i))
+    }
+
+    /// Select the next eligible threshold `roster` and fresh `slot_idx` from `sealed_voters`
+    /// excluding any faulted/unresponsive seats, advancing `roster_slots` monotonically across batches.
+    fn next_zero_leak_attempt(
+        &self,
+        roster_slots: &mut BTreeMap<Vec<u16>, u32>,
+        num_seats: u16,
+        need: usize,
+    ) -> Option<(Vec<u16>, u32)> {
+        let stocked = ZeroLeakSeatStock::all_rosters(num_seats, need);
+        let eligible: Vec<Vec<u16>> = stocked
+            .into_iter()
+            .filter(|r| {
+                r.len() == need
+                    && r.iter().all(|s| self.sealed_voters.contains(s) && !self.zero_leak_faulted.contains(s))
+            })
+            .collect();
+        let chosen = eligible
+            .into_iter()
+            .min_by_key(|r| roster_slots.get(r).copied().unwrap_or(0))?;
+        let slot_idx = roster_slots.get(&chosen).copied().unwrap_or(0);
+        roster_slots.insert(chosen.clone(), slot_idx.saturating_add(1));
+        Some((chosen, slot_idx))
     }
 }
 
@@ -938,6 +980,8 @@ pub(super) struct Sequencer {
     replacement: Option<(u64, u8)>,
     /// How many batches had their orders' sum or their envelopes opened since the start, and how long the last one took from its lock.
     opens: (u64, u64),
+    /// Monotonic single-use dealer-stock slot cursor per threshold roster across batches of this epoch.
+    zero_leak_roster_slots: BTreeMap<Vec<u16>, u32>,
     /// The envelopes that wait for a member's key without which nothing opens them, by their tickets: since when, and when it was last asked for.
     lacks: BTreeMap<Ticket, (u64, u64)>,
     /// When each member last said anything here.
@@ -1209,6 +1253,7 @@ impl Sequencer {
             offered: (0, BTreeSet::new()),
             replacement: None,
             opens: (0, 0),
+            zero_leak_roster_slots: BTreeMap::new(),
             lacks: BTreeMap::new(),
             heard: BTreeMap::new(),
             taken,
@@ -2149,11 +2194,15 @@ impl Sequencer {
             out.push(to_all(BroadcastTarget::AllWatchtowers, WireMsg::anchor_signed(&s.signed, &[(*voter_pk, *sig)])));
         }
         // The first quorum's signatures are the batch's. Who signs after them has given as well.
+        let vote_seat = vote.seat();
         let quorum = s.votes.take(&by, &s.signed, vote)?;
+        s.sealed_voters.insert(vote_seat);
         if s.seal.is_none() {
             s.seal = quorum;
         }
-        if let (Some(raw), Some(sum)) = (&g.share, &s.of.sum) {
+        if !s.zero_leak_mode
+            && let (Some(raw), Some(sum)) = (&g.share, &s.of.sum)
+        {
             let x = FlowBatchShare::from_bytes(raw).map_err(|e| format!("a share: {e:?}"))?;
             let key = c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()).and_then(|k| k.seat_pubkeys.get(usize::from(x.seat))).ok_or("a share of nobody's")?;
             if u32::from(x.seat) != member || x.log_seq != seq || !signed_by(key, &flow_share_signing_message(&x.venue_id, x.log_seq, x.seat, &x.d_share), &x.signature) {
@@ -2189,6 +2238,93 @@ impl Sequencer {
         // One member may have signed a share that is none. The others' open the sum without it.
         let shares = opening_shares(s.shares.values(), key.sharing_degree(), |l| reconstruct_excess_demand(key, sum, seq, l).is_ok());
         Ok(shares.map(|l| l.iter().map(|x| hex::encode(x.to_bytes())).collect()))
+    }
+
+    /// Process one committee member's signed masked reply for a zero-depth-leak clearing MPC round.
+    /// Ignores stale/duplicate/invalid-signature messages without aborting an active honest session;
+    /// on genuine SPDZ MAC or protocol failure, clears the session and rotates to a fresh quorum/slot.
+    #[allow(clippy::too_many_arguments)]
+    fn on_zero_leak_reply(
+        &mut self,
+        c: &mut Common,
+        wal: &mut Wal,
+        from: PeerId,
+        seq: u64,
+        batch_root_hex: &str,
+        roster: &[u16],
+        slot_idx: u32,
+        member: u32,
+        round: u16,
+        payload_hex: &str,
+        signature_hex: &str,
+    ) -> Result<Effects, String> {
+        if from != PeerId::Committee(member) {
+            return Err("zero-leak reply from another peer".into());
+        }
+        let Some(f) = self.flight.as_mut().filter(|f| f.p.blind.lane.seq == seq && hex::encode(f.root) == batch_root_hex.to_ascii_lowercase()) else {
+            return Ok(vec![]);
+        };
+        let Some(s) = f.sealed.as_mut() else {
+            return Ok(vec![]);
+        };
+        let Some(coord) = s.zero_leak.as_mut() else {
+            return Ok(vec![]);
+        };
+        let Ok(seat) = u16::try_from(member) else {
+            return Ok(vec![]);
+        };
+        // Ignore stale rounds, wrong attempt/roster, or duplicate replies without disturbing the active session.
+        if coord.roster() != roster || coord.slot_idx() != slot_idx || round != coord.round() || !coord.roster().contains(&seat) || coord.has_reply(seat) {
+            return Ok(vec![]);
+        }
+        let payload = unhex("zero_leak payload", payload_hex)?;
+        let signature: [u8; 64] = decode_hex_exact("zero_leak signature", signature_hex)?;
+        let reply = ZeroLeakSeatReply { seat, round, payload, signature };
+        let step = match coord.push_reply(reply) {
+            Ok(step) => step,
+            Err(FlowError::InvalidShareSignature(_)) => {
+                // Ignore bad signature without aborting an active honest quorum (timeout/rotation handles a silent seat).
+                return Ok(vec![alert("zero_leak_bad_reply_sig", format!("ignored invalid zero-leak reply signature from member {member} round {round}"))]);
+            }
+            Err(e) => {
+                // Active SPDZ MAC or protocol error: clear session & last_msg, then rotate to a fresh quorum/slot.
+                s.zero_leak = None;
+                s.zero_leak_last_msg = None;
+                s.zero_leak_retries = 0;
+                let mut out = vec![alert("zero_leak_clearing_aborted", format!("batch {seq} zero-leak clearing aborted on member {member} round {round} slot {slot_idx}: {e:?}; rotating quorum"))];
+                out.extend(self.try_open(c, wal)?);
+                return Ok(out);
+            }
+        };
+        match step {
+            None => Ok(vec![]),
+            Some(CoordStep::Broadcast { next_round, next_incoming }) => {
+                let active_roster = coord.roster().to_vec();
+                let active_slot = coord.slot_idx();
+                let incoming_hex = hex::encode(next_incoming);
+                let msg = WireMsg::ZeroLeakClearingRound {
+                    seq,
+                    batch_root_hex: batch_root_hex.to_string(),
+                    roster: active_roster.clone(),
+                    slot_idx: active_slot,
+                    round: next_round,
+                    incoming_hex,
+                    public_hex: None,
+                    batch_wire_hex: None,
+                    lock_cert_hex: None,
+                };
+                s.zero_leak_retries = 0;
+                s.zero_leak_last_msg = Some((active_roster.clone(), msg.clone()));
+                Ok(active_roster.iter().map(|&seat| send(PeerId::Committee(u32::from(seat)), msg.clone())).collect())
+            }
+            Some(CoordStep::Finished { cert, .. }) => {
+                s.zero_leak = None;
+                s.zero_leak_last_msg = None;
+                s.zero_leak_retries = 0;
+                s.zero_leak_cert = Some(cert);
+                self.try_open(c, wal)
+            }
+        }
     }
 
     /// Encode the witnesses only once the batch goes ahead. Even if one
@@ -2834,6 +2970,35 @@ impl Sequencer {
                 out.extend(self.ask_opening(c, at));
             }
             out.extend(self.drive_tibe(c)?);
+            let mut rotate = false;
+            if let Some(s) = self.flight.as_mut().and_then(|f| f.sealed.as_mut())
+                && s.zero_leak_mode
+                && s.of.sum.is_some()
+                && s.zero_leak_cert.is_none()
+            {
+                if let (Some(coord), Some((roster, msg))) = (&s.zero_leak, &s.zero_leak_last_msg) {
+                    if s.zero_leak_retries < 2 {
+                        s.zero_leak_retries += 1;
+                        let waiting: Vec<u16> = roster.iter().copied().filter(|&seat| !coord.has_reply(seat)).collect();
+                        out.extend(waiting.into_iter().map(|seat| send(PeerId::Committee(u32::from(seat)), msg.clone())));
+                    } else {
+                        for &seat in roster {
+                            if !coord.has_reply(seat) {
+                                s.zero_leak_faulted.insert(seat);
+                            }
+                        }
+                        s.zero_leak = None;
+                        s.zero_leak_last_msg = None;
+                        s.zero_leak_retries = 0;
+                        rotate = true;
+                    }
+                } else if s.seal.is_some() {
+                    rotate = true;
+                }
+            }
+            if rotate {
+                out.extend(self.try_open(c, wal)?);
+            }
             return Ok(out);
         }
         // A member that was away needs the lock before, or it cannot check this batch.
@@ -3550,8 +3715,46 @@ impl Sequencer {
         if self.stuck.is_some() || f.p.lock.is_none() || (f.p.blind.ticketed().next().is_some() && f.releases.len() < c.com.threshold) {
             return Ok(vec![]);
         }
+        let batch_root = f.root;
         if let Some(s) = self.flight.as_mut().and_then(|f| f.sealed.as_mut()) {
             if s.seal.is_none() || !s.of.envelopes.is_empty() && !c.tickets.as_ref().is_some_and(|t| s.opening.ready(t, &self.columns, &s.of.envelopes)) {
+                return Ok(vec![]);
+            }
+            if s.zero_leak_mode && s.of.sum.is_some() && s.zero_leak_cert.is_none() {
+                if s.zero_leak.is_none() {
+                    let pool = c.env.pool.as_ref().ok_or("no flow pool")?;
+                    let key = pool.flow_key.as_ref().ok_or("no flow key")?;
+                    let need = key.sharing_degree() + 1;
+                    let num_seats = u16::try_from(key.num_seats()).map_err(|_| "flow seats out of range")?;
+                    let Some((roster, slot_idx)) = s.next_zero_leak_attempt(&mut self.zero_leak_roster_slots, num_seats, need) else {
+                        return Ok(vec![]);
+                    };
+                    let sum = s.of.sum.as_ref().expect("sum present");
+                    let coord = ZeroLeakCoordinator::new(key.clone(), sum, lane.seq, batch_root, pool.ladder, !pool.shielded.on_l1(), roster.clone(), slot_idx)
+                        .map_err(|e| format!("zero-leak coordinator init: {e:?}"))?;
+                    let f_ref = self.flight.as_ref().expect("a flight");
+                    let batch_root_hex = hex::encode(f_ref.root);
+                    let batch_wire_hex = Some(hex::encode(wire::encode_blind_batch(&f_ref.p.blind)));
+                    let lock_cert_hex = f_ref.p.lock.as_ref().map(wire::encode_blind_cert).transpose()?.map(hex::encode);
+                    let public_hex = Some(f_ref.p.public.clone());
+                    let msg = WireMsg::ZeroLeakClearingRound {
+                        seq: lane.seq,
+                        batch_root_hex,
+                        roster: roster.clone(),
+                        slot_idx,
+                        round: 0,
+                        incoming_hex: String::new(),
+                        public_hex,
+                        batch_wire_hex,
+                        lock_cert_hex,
+                    };
+                    if let Some(s_mut) = self.flight.as_mut().and_then(|f| f.sealed.as_mut()) {
+                        s_mut.zero_leak = Some(coord);
+                        s_mut.zero_leak_retries = 0;
+                        s_mut.zero_leak_last_msg = Some((roster.clone(), msg.clone()));
+                    }
+                    return Ok(roster.iter().map(|&seat| send(PeerId::Committee(u32::from(seat)), msg.clone())).collect());
+                }
                 return Ok(vec![]);
             }
         }
@@ -3583,8 +3786,14 @@ impl Sequencer {
         // What the lock opens: all of it, or the batch waits. With at most `f` members away the others' shares and keys are enough (Lean `LockOpens.shown_lock_opens`).
         if let Some(s) = &mut f.sealed {
             if s.of.sum.is_some() {
-                let Some(shares) = Self::opens_sum(c, s, lane.seq)? else { return Ok(vec![]) };
-                public.flow_shares_hex = shares;
+                if s.zero_leak_mode {
+                    let Some(cert) = &s.zero_leak_cert else { return Ok(vec![]) };
+                    public.flow_clearing_hex = Some(hex::encode(cert.to_bytes()));
+                    public.flow_shares_hex.clear();
+                } else {
+                    let Some(shares) = Self::opens_sum(c, s, lane.seq)? else { return Ok(vec![]) };
+                    public.flow_shares_hex = shares;
+                }
             }
             if !s.of.envelopes.is_empty() {
                 let t = c.tickets.as_ref().expect("a slab for every ticket");
@@ -4635,6 +4844,9 @@ impl Sequencer {
             WireMsg::TibeOmegaReply { seq, pool, omega_wire_hex } => self.on_tibe_omega(c, from, seq, pool, &omega_wire_hex),
             WireMsg::TibeEchoReply { seq, pool, echo_wire_hex } => self.on_tibe_echo(c, from, seq, pool, &echo_wire_hex),
             WireMsg::TibeZetaReply { seq, pool, zeta_wire_hex } => self.on_tibe_zeta(c, wal, from, seq, pool, &zeta_wire_hex),
+            WireMsg::ZeroLeakClearingReply { seq, batch_root_hex, roster, slot_idx, member, round, payload_hex, signature_hex } => {
+                self.on_zero_leak_reply(c, wal, from, seq, &batch_root_hex, &roster, slot_idx, member, round, &payload_hex, &signature_hex)
+            }
             WireMsg::PublishDaStrip { seq, .. } if self.unseen(c) == Some(seq) => {
                 let s = Strip::read(&msg)?;
                 if s.header.post_state != self.head.ledger.commitment() {
@@ -5359,7 +5571,7 @@ mod tests {
             let signed = batch_seal(&c.env.instance, seq, &PublicPart { slot: 1, deposits: vec!["ab".repeat(64)], ..Default::default() }.to_bytes()).unwrap();
             assert_eq!(signed.vault, crate::anchor::batch_domain(&c.env.instance));
             let of = Inputs { sum: None, orders: vec![], notes: vec![], envelopes: vec![] };
-            let mut s = Sealed { opening: TicketOpenings::default(), of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(), shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new() };
+            let mut s = Sealed { opening: TicketOpenings::default(), of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(), shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(), zero_leak_mode: false, sealed_voters: BTreeSet::new(), zero_leak: None, zero_leak_last_msg: None, zero_leak_cert: None, zero_leak_faulted: BTreeSet::new(), zero_leak_retries: 0 };
             let key = load_ed25519_signing_key(made.keys_dir.join("committee-1.ed25519.key")).unwrap();
             let vote = |of: &AnchorSeal| AnchorVote::Ed25519 { seat: 1, voter_pk: key.verifying_key().to_bytes(), sig: key.sign(&of.to_bytes()).to_bytes() };
             let gives = |s: &mut Sealed, from: u32, v: &AnchorVote| Sequencer::counts(c, s, seq, from, Gave { seal: Some(v.to_bytes()), ..Gave::default() });
@@ -5525,5 +5737,104 @@ mod tests {
         let public = &s.flight.as_ref().unwrap().public;
         assert_eq!(public.items.len(), 2);
         assert!(public.items.iter().all(|i| !matches!(i.action, MempoolAction::CreateAccount { number: 9, .. })));
+    }
+
+    /// Distinguishing tests for zero-leak threshold liveness and WAL mode isolation:
+    /// 1. Rejected `AnchorVote`s in `Sequencer::counts` MUST NOT poison `sealed_voters`.
+    /// 2. `Sealed::next_zero_leak_attempt` rotates cleanly past faulted/offline seats (`{0,1,2} -> {1,2,3}`)
+    ///    and never reuses a consumed `(roster, slot_idx)`.
+    /// 3. WAL `record_flow_share_once` distinguishes `b"ZLMODE01"` from legacy full-curve shares in both directions.
+    #[test]
+    fn zero_leak_voter_isolation_roster_rotation_and_wal_conflict_guard() {
+        use ed25519_dalek::Signer as _;
+        let dir = tempfile::tempdir().unwrap();
+        let o = KeygenOptions {
+            max_seqs: 2,
+            max_rounds: 1,
+            ticket_bits: 0,
+            execution: L1ExecutionKind::CommitteeFastPath,
+            zero_leak_clearing: true,
+            zero_leak_slots: 2,
+            ..KeygenOptions::new(dir.path().join("net"))
+        };
+        let made = generate_cluster_configs(&o).unwrap();
+        // Verify dealer-split 0600 per-seat stock files exist and have distinct contents.
+        let mut stock_bytes = Vec::new();
+        for i in 0..4 {
+            let p = made.keys_dir.join(format!("committee-{i}.flow-zl.key"));
+            let raw = std::fs::read(&p).expect("dealer stock written");
+            let stock = ZeroLeakSeatStock::from_bytes(&raw).expect("valid stock");
+            assert_eq!(stock.seat, i as u16);
+            assert_eq!(stock.has_slot(&[1, 2, 3], 0), i != 0, "seat 0 must hold zero material for roster [1, 2, 3]");
+            assert_eq!(stock.has_slot(&[0, 1, 2], 0), i != 3, "seat 3 must hold zero material for roster [0, 1, 2]");
+            stock_bytes.push(raw);
+        }
+        assert_ne!(stock_bytes[0], stock_bytes[1]);
+
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.sequencer).unwrap() };
+        let node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let c = &node.common;
+        let seq = 1;
+        let signed = batch_seal(&c.env.instance, seq, &PublicPart { slot: 1, ..Default::default() }.to_bytes()).unwrap();
+        let of = Inputs { sum: None, orders: vec![], notes: vec![], envelopes: vec![] };
+        let mut s = Sealed {
+            opening: TicketOpenings::default(),
+            of,
+            signed,
+            votes: SealVotes::default(),
+            seal: None,
+            told: BTreeSet::new(),
+            shares: BTreeMap::new(),
+            proofs: BTreeMap::new(),
+            given: BTreeMap::new(),
+            zero_leak_mode: true,
+            sealed_voters: BTreeSet::new(),
+            zero_leak: None,
+            zero_leak_last_msg: None,
+            zero_leak_cert: None,
+            zero_leak_faulted: BTreeSet::new(),
+            zero_leak_retries: 0,
+        };
+        let key0 = load_ed25519_signing_key(made.keys_dir.join("committee-0.ed25519.key")).unwrap();
+        let bad_seal = AnchorSeal { inputs_root: [0x99; 32], ..signed };
+        let bad_vote = AnchorVote::Ed25519 {
+            seat: 0,
+            voter_pk: key0.verifying_key().to_bytes(),
+            sig: key0.sign(&bad_seal.to_bytes()).to_bytes(),
+        };
+        assert!(Sequencer::counts(c, &mut s, seq, 0, Gave { seal: Some(bad_vote.to_bytes()), ..Gave::default() }).is_err());
+        assert!(!s.sealed_voters.contains(&0), "rejected vote MUST NOT enter sealed_voters");
+
+        // All 4 honest seats vote -> roster rotation starts at [0, 1, 2] slot 0, then rotates past faulted seat 0 to [1, 2, 3] slot 0!
+        for i in 0..4u16 {
+            let k = load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap();
+            let v = AnchorVote::Ed25519 { seat: i, voter_pk: k.verifying_key().to_bytes(), sig: k.sign(&signed.to_bytes()).to_bytes() };
+            Sequencer::counts(c, &mut s, seq, u32::from(i), Gave { seal: Some(v.to_bytes()), ..Gave::default() }).unwrap();
+        }
+        assert_eq!(s.sealed_voters.len(), 4);
+        let mut slots = BTreeMap::new();
+        assert_eq!(s.next_zero_leak_attempt(&mut slots, 4, 3), Some((vec![0, 1, 2], 0)));
+        s.zero_leak_faulted.insert(0);
+        assert_eq!(s.next_zero_leak_attempt(&mut slots, 4, 3), Some((vec![1, 2, 3], 0)));
+        assert_eq!(s.next_zero_leak_attempt(&mut slots, 4, 3), Some((vec![1, 2, 3], 1)));
+        assert_eq!(s.next_zero_leak_attempt(&mut slots, 4, 3), Some((vec![1, 2, 3], 2)));
+
+        // WAL mode-reservation check: pre-existing legacy share returns legacy bytes != b"ZLMODE01",
+        // and pre-existing b"ZLMODE01" blocks legacy share release.
+        let (mut wal, _records) = Wal::open(&dir.path().join("wal-mode-test")).unwrap();
+        let mut replay = ReplayState::default();
+        let venue = [0xAA; 32];
+        let digest = [0xBB; 32];
+        let orders = [[0xCC; 32]];
+        let legacy = wal.record_flow_share_once(&mut replay, 10, venue, digest, &orders, || Ok(b"LEGACY_SHARE".to_vec())).unwrap();
+        assert_eq!(legacy, b"LEGACY_SHARE");
+        let zl_attempt = wal.record_flow_share_once(&mut replay, 10, venue, digest, &orders, || Ok(b"ZLMODE01".to_vec())).unwrap();
+        assert_ne!(zl_attempt, b"ZLMODE01", "committee must detect pre-existing legacy WAL entry");
+
+        let orders2 = [[0xDD; 32]];
+        let zl_first = wal.record_flow_share_once(&mut replay, 11, venue, digest, &orders2, || Ok(b"ZLMODE01".to_vec())).unwrap();
+        assert_eq!(zl_first, b"ZLMODE01");
+        let legacy_after_zl = wal.record_flow_share_once(&mut replay, 11, venue, digest, &orders2, || Ok(b"LEGACY_SHARE".to_vec())).unwrap();
+        assert_eq!(legacy_after_zl, b"ZLMODE01", "give_share must reject b\"ZLMODE01\" WAL entry");
     }
 }

@@ -1196,6 +1196,10 @@ pub struct KeygenOptions {
     pub chains: crate::chains::ChainsConfig,
     /// Optional `[relayer]` configuration attached to the light-client node when chain markets are enabled.
     pub relayer: Option<crate::chain_relayer::RelayerConfig>,
+    /// Enable `(t, N)` zero-depth-leak clamped price-only dark clearing on the flow pool.
+    pub zero_leak_clearing: bool,
+    /// Single-use dealer-split preprocessing slots stocked per threshold roster when `zero_leak_clearing == true`.
+    pub zero_leak_slots: u32,
 }
 
 impl KeygenOptions {
@@ -1250,6 +1254,8 @@ impl KeygenOptions {
             demo_cohort: false,
             chains: Default::default(),
             relayer: None,
+            zero_leak_clearing: false,
+            zero_leak_slots: 4,
         }
     }
 }
@@ -1579,10 +1585,43 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     } else {
         None
     };
+    if o.zero_leak_clearing && has_pool && !defer_flow {
+        if let Some((ref key_hex, _)) = flow {
+            use panzk_zkvm::solana_squared::flow_curve::FlowEpochKey;
+            use panzk_zkvm::solana_squared::flow_zero_leak::{
+                MAX_PHASE1_AND_GATES, MAX_PHASE2_AND_GATES, ZeroLeakSeatStock, deal_zero_leak_stock,
+            };
+            let key_bytes = hex::decode(key_hex).map_err(|e| format!("flow epoch key hex: {e}"))?;
+            let epoch_key = FlowEpochKey::from_bytes(&key_bytes).map_err(|e| format!("flow epoch key: {e:?}"))?;
+            let num_seats = u16::try_from(epoch_key.num_seats()).map_err(|_| "flow seats out of range")?;
+            let threshold = epoch_key.sharing_degree() + 1;
+            let reserve = !(proved && !o.custody);
+            let rosters = ZeroLeakSeatStock::all_rosters(num_seats, threshold);
+            let dealer_seed = zeroize::Zeroizing::new(fresh("zero-leak clearing preprocessing")?);
+            let stocks = deal_zero_leak_stock(
+                &dealer_seed,
+                num_seats,
+                &rosters,
+                o.zero_leak_slots.max(1),
+                reserve,
+                MAX_PHASE1_AND_GATES,
+                MAX_PHASE2_AND_GATES,
+            )
+            .map_err(|e| format!("zero-leak preprocessing deal: {e:?}"))?;
+            for stock in &stocks {
+                crate::config::write_private(
+                    &keys_dir.join(format!("committee-{}.flow-zl.key", stock.seat)),
+                    &stock.to_bytes(),
+                )?;
+            }
+            drop(dealer_seed);
+        }
+    }
     let of_l1 = if o.pool_of_bridged { Some(o.bridged_mints.first().ok_or("a pool of a bridged mint without one")?.asset()?) } else { None };
     let pool = GenesisPoolConfig {
         flow_epoch_key_hex: flow.as_ref().map(|f| f.0.clone()),
         flow_share_keys_hex: flow.map(|f| f.1),
+        zero_leak_clearing: o.zero_leak_clearing,
         pool_address_hex: hex::encode(POOL),
         notes_address_hex: hex::encode(NOTES),
         faucet_pubkey_hex: hex::encode(faucet),
@@ -1861,6 +1900,12 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         let mut config = role_config(role, index, bind_addr.clone(), &keys_dir, dir.join("wal").join(&name), network.clone(), gpu).on_l1(&manifest.l1_rpc_url);
         if defer_flow && role == RoleKind::Committee {
             config.flow_secret_file = Some(keys_dir.join(format!("committee-{index}.flow.key")));
+        }
+        if o.zero_leak_clearing && has_pool && role == RoleKind::Committee {
+            let zl_path = keys_dir.join(format!("committee-{index}.flow-zl.key"));
+            if defer_flow || zl_path.is_file() {
+                config.flow_zl_prep_file = Some(zl_path);
+            }
         }
         if (o.credentials || o.demo_cohort) && role == RoleKind::Sequencer && index == 0 {
             config.credentials = Some(crate::credentials::CredentialsConfig {

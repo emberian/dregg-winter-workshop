@@ -2675,7 +2675,7 @@ impl FlowSeatSecret {
         })
     }
 
-    fn masked_decryption(
+    pub(super) fn masked_decryption(
         &self, agg: &FlowBatchAggregate, log_seq: u64, search: Option<&[u8; 32]>,
     ) -> Result<CrtPoly, FlowError> {
         let slab = if self.prss_terms.is_empty() {

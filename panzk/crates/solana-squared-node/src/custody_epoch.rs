@@ -346,7 +346,7 @@ impl Env {
         if self.custody.is_none() { return Ok(()) }
         self.check_custody_inputs(seq, public)?;
         if public.open_tickets.len() != public.opened_ggm_hex.len()
-            || public.flow_items.is_empty() != public.flow_shares_hex.is_empty()
+            || public.flow_items.is_empty() != (public.flow_shares_hex.is_empty() && public.flow_clearing_hex.is_none())
             || !public.flow_items.is_empty() && !self.world.flow.as_ref().is_some_and(|o| o.seq() == seq)
         {
             return Err("unresolved custody opening".into());

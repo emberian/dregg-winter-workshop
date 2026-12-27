@@ -1142,6 +1142,29 @@ pub fn flow_route_with_parts<R>(
     tried.min_by_key(given)
 }
 
+/// Route candidate clearings using an authenticated [`OpenedFlow`] (supports both full 256-tick
+/// openings and zero-depth-leak clamped clearings without fabricating a 256-tick curve).
+pub fn flow_route_opened<R>(
+    clears: &[FlowClear], opened: &OpenedFlow, reserve: [u64; 2], top: u64, venue: impl Fn(&FlowCrossing) -> Option<(u64, R)>,
+) -> Option<FlowRoute<R>> {
+    let tried = clears.iter().filter_map(|c| {
+        let bought = opened.bought(c)?;
+        let sold = opened.sold(c)?;
+        match FlowCrossing::with_parts(c, bought, sold, reserve, top, FLOW_RESERVE_PARTS).ok()? {
+            None => Some((*c, None)),
+            Some(x) => {
+                let (paid, way) = venue(&x)?;
+                x.settle(reserve, paid)?;
+                Some((*c, Some((x, paid, way))))
+            }
+        }
+    });
+    let given = |t: &FlowRoute<R>| {
+        t.1.as_ref().map_or(0, |(x, paid, _)| u128::from(x.owed.saturating_sub(*paid)) * u128::from(if x.ask.sell { t.0.size } else { t.0.price }))
+    };
+    tried.min_by_key(given)
+}
+
 impl FlowPaid {
     /// Pay the orders that `caps` open, which cleared at `clear`, for the account `key` with the scope `scope`. `pool_paid` is what its pool pays for [`flow_ask`].
     pub fn prove(
@@ -1153,7 +1176,17 @@ impl FlowPaid {
     /// What a batch says that lets all of its orders wait for their owners: no more than the clearing, the grains that cross, what the venue paid for them, and the escrows. It has no proof and nothing to choose, so whoever
     /// opens the sums makes the same one.
     pub fn waiting(clear: FlowClear, demand: &super::flow_curve::AggregateExcessDemand, pool_paid: Option<u64>, escrows: Vec<Hash>) -> Result<Self, String> {
-        let (bought, sold) = (clear.bought(demand), clear.sold(demand));
+        Self::waiting_grains(clear, clear.bought(demand), clear.sold(demand), pool_paid, escrows)
+    }
+
+    /// Same as [`Self::waiting`] from an [`OpenedFlow`] (works identically in zero-leak price-only mode).
+    pub fn waiting_opened(clear: FlowClear, opened: &OpenedFlow, pool_paid: Option<u64>, escrows: Vec<Hash>) -> Result<Self, String> {
+        let bought = opened.bought(&clear).ok_or_else(|| "clearing candidate not present in opened flow".to_string())?;
+        let sold = opened.sold(&clear).ok_or_else(|| "clearing candidate not present in opened flow".to_string())?;
+        Self::waiting_grains(clear, bought, sold, pool_paid, escrows)
+    }
+
+    fn waiting_grains(clear: FlowClear, bought: u128, sold: u128, pool_paid: Option<u64>, escrows: Vec<Hash>) -> Result<Self, String> {
         let crossed = |more: u128, less: u128| u64::try_from(more.saturating_sub(less)).map_err(|_| "more grains than an order can be of".to_string());
         Ok(FlowPaid {
             clear, notes: vec![], runs: vec![], amounts: vec![], pool_paid,
@@ -1341,8 +1374,37 @@ impl<'a> AdmittedFlow<'a> {
         let aggregate = sum.finish(n).map_err(|e| format!("the orders' sum: {e:?}"))?;
         let demand = super::flow_curve::reconstruct_excess_demand(epoch, &aggregate, seq, shares)
             .map_err(|e| format!("the opening of the sum: {e:?}"))?;
-        Ok(OpenedFlow { scope, seq, terms, orders, notes, demand })
+        Ok(OpenedFlow { scope, seq, terms, orders, notes, data: OpenedFlowData::FullCurve(demand) })
     }
+
+    /// Authenticate a zero-depth-leak clamped clearing certificate against the admitted sum
+    /// without reconstructing or publishing any 256-tick curve.
+    pub fn open_zero_leak(
+        self,
+        scope: Hash,
+        seq: u64,
+        cert: super::flow_zero_leak::ZeroLeakClearingCert,
+        reserve: bool,
+    ) -> Result<OpenedFlow, String> {
+        let Self { terms, epoch, sum, orders, notes } = self;
+        let n = u32::try_from(notes.len()).map_err(|_| "too many flow orders")?;
+        if n < 2 {
+            return Err("a sum of fewer than two orders".into());
+        }
+        if n > super::flow_zero_leak::MAX_BATCH_ORDERS {
+            return Err("too many flow orders for zero-leak clearing".into());
+        }
+        let aggregate = sum.finish(n).map_err(|e| format!("the orders' sum: {e:?}"))?;
+        cert.verify(epoch, &aggregate, seq, &terms.ladder, reserve)
+            .map_err(|e| format!("zero-leak clearing certificate: {e:?}"))?;
+        Ok(OpenedFlow { scope, seq, terms, orders, notes, data: OpenedFlowData::ZeroLeak(cert) })
+    }
+}
+
+#[derive(Debug)]
+enum OpenedFlowData {
+    FullCurve(super::flow_curve::AggregateExcessDemand),
+    ZeroLeak(super::flow_zero_leak::ZeroLeakClearingCert),
 }
 
 /// The signed opening carried by the receiver for this batch alone. The
@@ -1354,16 +1416,107 @@ pub struct OpenedFlow {
     terms: super::flow_admit::AdmitStatement,
     orders: BTreeMap<Hash, (Hash, Hash)>,
     notes: Vec<Hash>,
-    demand: super::flow_curve::AggregateExcessDemand,
+    data: OpenedFlowData,
 }
 
 impl OpenedFlow {
     pub fn seq(&self) -> u64 { self.seq }
-    pub fn demand(&self) -> &super::flow_curve::AggregateExcessDemand { &self.demand }
+
+    /// Full 256-tick curve (present ONLY in legacy full-curve mode; `None` in zero-leak mode).
+    pub fn demand_opt(&self) -> Option<&super::flow_curve::AggregateExcessDemand> {
+        match &self.data {
+            OpenedFlowData::FullCurve(d) => Some(d),
+            OpenedFlowData::ZeroLeak(_) => None,
+        }
+    }
+
+    pub fn zero_leak_cert(&self) -> Option<&super::flow_zero_leak::ZeroLeakClearingCert> {
+        match &self.data {
+            OpenedFlowData::ZeroLeak(c) => Some(c),
+            OpenedFlowData::FullCurve(_) => None,
+        }
+    }
+
+    pub fn venue_id(&self) -> Hash { self.terms.venue }
+
+    pub fn clearing_tick(&self) -> u8 {
+        match &self.data {
+            OpenedFlowData::FullCurve(d) => super::flow_keeper::clearing_tick(d),
+            OpenedFlowData::ZeroLeak(c) => c.outcome.tick,
+        }
+    }
+
+    pub fn matched_lots(&self) -> u64 {
+        match &self.data {
+            OpenedFlowData::FullCurve(d) => d.clearable_volume_at(usize::from(super::flow_keeper::clearing_tick(d))),
+            OpenedFlowData::ZeroLeak(c) => c.outcome.matched_lots,
+        }
+    }
+
+    /// Valid clearing candidates in venue trial order.
+    pub fn candidates(&self, on_l1: bool) -> Vec<FlowClear> {
+        match &self.data {
+            OpenedFlowData::FullCurve(d) => {
+                if on_l1 {
+                    FlowClear::candidates(&self.terms.ladder, d)
+                } else {
+                    FlowClear::clearings(&self.terms.ladder, d)
+                }
+            }
+            OpenedFlowData::ZeroLeak(c) => c.outcome.candidates.iter().map(|cand| cand.clear).collect(),
+        }
+    }
+
+    /// Aggregate bought grains for a valid clearing candidate `c`.
+    pub fn bought(&self, c: &FlowClear) -> Option<u128> {
+        match &self.data {
+            OpenedFlowData::FullCurve(d) => Some(c.bought(d)),
+            OpenedFlowData::ZeroLeak(cert) => cert.outcome.candidates.iter().find(|cand| cand.clear == *c).map(|cand| cand.bought_grains),
+        }
+    }
+
+    /// Aggregate sold grains for a valid clearing candidate `c`.
+    pub fn sold(&self, c: &FlowClear) -> Option<u128> {
+        match &self.data {
+            OpenedFlowData::FullCurve(d) => Some(c.sold(d)),
+            OpenedFlowData::ZeroLeak(cert) => cert.outcome.candidates.iter().find(|cand| cand.clear == *c).map(|cand| cand.sold_grains),
+        }
+    }
+
+    /// Version-separated canonical digest binding the admitted spends and the clearing outcome
+    /// (independent of which quorum subset opened it; never feeds a synthetic curve to v1!).
+    pub fn canonical_digest(&self) -> Digest {
+        match &self.data {
+            OpenedFlowData::FullCurve(d) => {
+                dsig_field::keccak::digest50_framed(b"solana-squared.opened-sum/v1", &[&d.to_bytes(), self.notes.as_flattened()])
+            }
+            OpenedFlowData::ZeroLeak(cert) => {
+                let mut sb = [0u8; 14];
+                for (i, &(m, b)) in cert.search_bits.iter().enumerate() {
+                    sb[2 * i] = m;
+                    sb[2 * i + 1] = u8::from(b);
+                }
+                dsig_field::keccak::digest50_framed(
+                    b"solana-squared.opened-sum/v2-zero-leak",
+                    &[&cert.venue_id, &cert.log_seq.to_le_bytes(), &sb, &cert.outcome.to_bytes(), self.notes.as_flattened()],
+                )
+            }
+        }
+    }
 
     /// The sum of all third outputs, checked by admission (Lean FlowReserve.charge_eq).
     pub fn fee(&self, key: &ShieldedKey) -> Result<u64, String> {
-        clearing_fee(self.demand.buy_demand_by_tick[0], key.on_l1()).filter(|n| *n < LIMIT).ok_or_else(|| "flow fee overflow".into())
+        let lots = match &self.data {
+            OpenedFlowData::FullCurve(d) => d.buy_demand_by_tick[0],
+            OpenedFlowData::ZeroLeak(cert) => {
+                if key.on_l1() {
+                    0
+                } else {
+                    cert.outcome.fee_lots.ok_or_else(|| "zero-leak clearing missing reserve fee lots".to_string())?
+                }
+            }
+        };
+        clearing_fee(lots, key.on_l1()).filter(|n| *n < LIMIT).ok_or_else(|| "flow fee overflow".into())
     }
 
     /// What of `reserve` these orders can have: all of it where they paid for a lot at least, and nothing where they did not (Lean `FlowReserve.fundedDraw`).
@@ -1375,15 +1528,18 @@ impl OpenedFlow {
 
     fn check(&self, key: &ShieldedKey, scope: &Hash, f: &FlowBatch) -> Result<(), String> {
         let c = f.paid.clear;
+        let valid_clears = self.candidates(key.on_l1());
         if *scope != self.scope || self.terms.venue != flow_venue(key)
             || self.terms.money != note_asset(NATIVE) || self.terms.goods != note_asset(key.asset)
-            || !FlowClear::clearings(&self.terms.ladder, &self.demand).contains(&c)
+            || !valid_clears.contains(&c)
             || self.orders.len() != f.orders.len() + f.waiting.len()
             || f.orders.iter().chain(&f.waiting).any(|o| self.orders.get(&o.spend.made[0]) != Some(&(o.ciphertext, o.spend.made[2]))) {
             return Err("a deferred clearing outside the admitted sum".into());
         }
+        let bought = self.bought(&c).ok_or("missing bought grains in opened flow")?;
+        let sold = self.sold(&c).ok_or("missing sold grains in opened flow")?;
         let [into, out] = f.paid.kept_crossed();
-        let (a, b) = (c.bought(&self.demand) + out, c.sold(&self.demand) + into);
+        let (a, b) = (bought + out, sold + into);
         if f.paid.waiting_crossed.map(u128::from) != [a.saturating_sub(b), b.saturating_sub(a)] {
             return Err("deferred grains differ from the signed opening".into());
         }
@@ -3242,12 +3398,16 @@ mod tests {
             terms: super::super::flow_admit::AdmitStatement { venue, money: note_asset(NATIVE), goods: note_asset(7), ladder, most: 2 },
             notes: batch.orders.iter().map(|o| o.spend.made[0]).collect(),
             orders: batch.orders.iter().map(|o| (o.spend.made[0], (o.ciphertext, o.spend.made[2]))).collect(),
-            demand: super::super::flow_curve::AggregateExcessDemand {
+            data: OpenedFlowData::FullCurve(super::super::flow_curve::AggregateExcessDemand {
                 venue_id: venue, log_seq: 3, buy_demand_by_tick: std::array::from_fn(|i| if i <= 70 { 2 } else { 0 }),
                 sell_supply_by_tick: std::array::from_fn(|i| if i >= 50 { 2 } else { 0 }),
-            },
+            }),
         };
-        opened.demand.buy_demand_by_tick[0] = 0;
+        let set_buy0 = |o: &mut OpenedFlow, v: u64| {
+            let OpenedFlowData::FullCurve(ref mut d) = o.data else { unreachable!() };
+            d.buy_demand_by_tick[0] = v;
+        };
+        set_buy0(&mut opened, 0);
         let mut attempt = batch.clone();
         attempt.paid.runs[0].0 = [0, 10];
         attempt.paid.pool_paid = Some(499);
@@ -3257,12 +3417,12 @@ mod tests {
         attempt.paid.pool_paid = Some(503);
         assert_eq!(attempt.moves(&s.key, [100, 0], Some(&opened)).unwrap().2, [103, 0]);
         // With one lot bought it gives the one that is missing.
-        opened.demand.buy_demand_by_tick[0] = 1;
+        set_buy0(&mut opened, 1);
         attempt.paid.pool_paid = Some(499);
         assert_eq!(attempt.moves(&s.key, [100, 0], Some(&opened)).unwrap().2, [99, 0]);
-        opened.demand.buy_demand_by_tick[0] = u64::MAX;
+        set_buy0(&mut opened, u64::MAX);
         assert!(opened.fee(&s.key).is_err());
-        opened.demand.buy_demand_by_tick[0] = 2;
+        set_buy0(&mut opened, 2);
         let made = s.flowed(batch, 3, Some(&opened)).unwrap();
         let book = Book::default();
         book.flow.replace(Some(Arc::new(opened)));

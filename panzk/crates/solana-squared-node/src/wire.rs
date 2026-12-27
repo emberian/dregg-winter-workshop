@@ -3355,6 +3355,32 @@ pub enum WireMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seal_vote_hex: Option<String>,
     },
+    /// Sequencer broadcasts one round of the `(t, N)` zero-depth-leak clamped clearing MPC to the active threshold roster.
+    ZeroLeakClearingRound {
+        seq: u64,
+        batch_root_hex: String,
+        roster: Vec<u16>,
+        slot_idx: u32,
+        round: u16,
+        incoming_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_hex: Option<PayloadBytes>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_wire_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock_cert_hex: Option<String>,
+    },
+    /// Committee member returns its signed masked reply for one round of zero-depth-leak clamped clearing MPC.
+    ZeroLeakClearingReply {
+        seq: u64,
+        batch_root_hex: String,
+        roster: Vec<u16>,
+        slot_idx: u32,
+        member: u32,
+        round: u16,
+        payload_hex: String,
+        signature_hex: String,
+    },
     /// Sequencer/Prover submits a proved `Settled` batch to Committee members for verification & L1 header signing.
     CertifySettledBatch {
         at_instance_hex: String,

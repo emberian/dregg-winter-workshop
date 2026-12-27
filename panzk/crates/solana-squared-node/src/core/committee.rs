@@ -19,6 +19,7 @@ use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowEpochKey, FlowSeatSecret};
 use panzk_zkvm::solana_squared::flow_share_proof::FlowShareProver;
+use panzk_zkvm::solana_squared::flow_zero_leak::{ZeroLeakSeatSession, ZeroLeakSeatStock};
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
 use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketColumn;
 use crate::slots::windows::{self, REPLENISH_AT, WIDTH, window};
@@ -137,6 +138,13 @@ pub(super) struct Seat {
     flow: Option<FlowSeatSecret>,
     flow_prover: Option<FlowShareProver>,
     flow_file: Option<PathBuf>,
+    /// Single-use offline dealer-split preprocessing stock for `(t, N)` zero-leak clearing.
+    flow_zl_stock: Option<ZeroLeakSeatStock>,
+    flow_zl_file: Option<PathBuf>,
+    /// Active `(seq, batch_root, roster, slot_idx, session)` for `(t, N)` zero-depth-leak clamped clearing MPC.
+    zero_leak: Option<(u64, Digest, Vec<u16>, u32, ZeroLeakSeatSession)>,
+    /// Cached signed replies for idempotent retransmission of zero-leak MPC rounds.
+    zero_leak_replies: BTreeMap<(u64, Digest, Vec<u16>, u32, u16), WireMsg>,
     /// Its one-time hash keys by epoch, with which it signs a batch's inputs when the roster has more than 27 seats. They are made and erased with the other keys of the epoch.
     qax: BTreeMap<u64, SeatQAxSigner>,
     /// Its one-time keys for the settlements of a custody vault, or why it has none.
@@ -263,7 +271,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), proposal: None, rounds: None, lacks_rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tibe_secret: None, tibe_preps: BTreeMap::new(), tibe_active: BTreeMap::new(), tickets: None, flow: None, flow_prover: None, flow_file: None, qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tibe_secret: None, tibe_preps: BTreeMap::new(), tibe_active: BTreeMap::new(), tickets: None, flow: None, flow_prover: None, flow_file: None, flow_zl_stock: None, flow_zl_file: None, zero_leak: None, zero_leak_replies: BTreeMap::new(), qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -332,6 +340,30 @@ impl Seat {
             }
             seat.flow = Some(of);
             seat.flow_file = Some(f.clone());
+        }
+        if let (true, Some(f), Some(pool)) = (first, &cfg.flow_zl_prep_file, c.env.pool.as_ref().filter(|p| p.zero_leak_clearing))
+            && f.exists()
+        {
+            let raw = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+            let mut stock = ZeroLeakSeatStock::from_bytes(&raw).ok_or_else(|| format!("{}: malformed zero-leak preprocessing stock", f.display()))?;
+            if u32::from(stock.seat) != index {
+                return Err(format!("{}: zero-leak preprocessing stock belongs to seat {}, not {index}", f.display(), stock.seat));
+            }
+            let expected_reserve = !pool.shielded.on_l1();
+            if stock.reserve != expected_reserve {
+                return Err(format!("{}: zero-leak preprocessing stock reserve={} differs from venue reserve={expected_reserve}", f.display(), stock.reserve));
+            }
+            let used_path = zl_used_path(f);
+            if used_path.exists() {
+                let used_raw = std::fs::read(&used_path).map_err(|e| format!("{}: {e}", used_path.display()))?;
+                if used_raw.len() % 32 != 0 {
+                    return Err(format!("{}: corrupt zero-leak consumed-slot journal", used_path.display()));
+                }
+                let tags: BTreeSet<[u8; 32]> = used_raw.chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect();
+                stock.apply_used_tags(&tags);
+            }
+            seat.flow_zl_stock = Some(stock);
+            seat.flow_zl_file = Some(f.clone());
         }
         if let Some(keys) = c.round_keys.as_ref().filter(|k| first && k.setup.epoch == now) {
             // An entry after this epoch, or this member's own word that it is over: what a stop left of the epoch's secrets goes now.
@@ -568,7 +600,8 @@ impl Seat {
         self.tibe_preps.clear();
         self.tibe_active.clear();
         self.unwritten.clear();
-        (self.tickets, self.flow, self.flow_prover) = (None, None, None);
+        (self.tickets, self.flow, self.flow_prover, self.flow_zl_stock, self.zero_leak) = (None, None, None, None, None);
+        self.zero_leak_replies.clear();
         self.tickets_unwritten.clear();
         self.unlocked.clear();
         self.parsed = None;
@@ -581,6 +614,13 @@ impl Seat {
         }
         if let Some(f) = &self.flow_file {
             forget(f).map_err(|e| format!("the share of the flow key: {e}"))?;
+        }
+        if let Some(f) = &self.flow_zl_file {
+            forget(f).map_err(|e| format!("zero-leak preprocessing stock: {e}"))?;
+            let used = zl_used_path(f);
+            if used.exists() {
+                forget(&used).map_err(|e| format!("zero-leak consumed-slot journal: {e}"))?;
+            }
         }
         self.over = true;
         Ok(vec![super::alert("epoch_over", format!("another committee has the vault from epoch {}: this member's secrets are gone", next.epoch))])
@@ -1307,11 +1347,15 @@ impl Seat {
         // A sum of one order, an order twice, an order without the proof that it is the one it encrypts, an envelope under another ticket: a quorum that locked such a batch is no reason to open it.
         let of = Inputs::from_parsed(&c.env, c.tickets.as_deref(), seq, &p, public)?;
         checked::none_waits()?;
-        let (share, keys) = (self.give_share(wal, seq, context, &of), self.give_keys(c, wal, seq, context, &of));
+        let zero_leak = c.env.pool.as_ref().is_some_and(|p| p.zero_leak_clearing);
+        let (share, keys) = (
+            if zero_leak { Ok(None) } else { self.give_share(wal, seq, context, &of) },
+            self.give_keys(c, wal, seq, context, &of),
+        );
         let mut lacks = share.as_ref().err().or(keys.as_ref().err()).cloned();
         let mut gave = Gave { flow: share.ok().flatten(), tickets: keys.ok().flatten(), seal: None };
         // Whoever gave signs for it, and whoever gave nothing signs nothing. What it gave counts with the signature alone, and the log has that for one batch a number.
-        if gave.flow.is_some() || gave.tickets.is_some() {
+        if gave.flow.is_some() || gave.tickets.is_some() || (zero_leak && of.sum.is_some() && self.flow.is_some() && self.flow_zl_stock.is_some()) {
             let signed = batch_seal(&c.env.instance, seq, public)?;
             let vote = if c.sealers(c.header_before(seq))?.uses_qax() {
                 // A key that the others have not from its registration, for it came late, signs nothing that counts.
@@ -1715,6 +1759,9 @@ impl Seat {
                     };
                     share.map(|s| s.to_bytes()).map_err(|e| format!("a share of the orders' sum: {e:?}"))
                 })?;
+                if share == b"ZLMODE01" {
+                    return Err("batch already reserved for zero-leak clearing in WAL".into());
+                }
                 // A share that the log has from before the members had such keys is none of a slot. It opens the sum as well, and nothing proves it.
                 let proof = prover.and_then(|p| secret.prove_share(p, sum, &FlowBatchShare::from_bytes(&share).ok()?).ok()).map(|p| p.to_bytes());
                 Some((share, proof))
@@ -1810,6 +1857,22 @@ impl Seat {
             }
             WireMsg::TibeCertW { seq, pool, w_cert_hex } => self.on_tibe_cert_w(c, wal, from, seq, pool, &w_cert_hex),
             WireMsg::TibeEchoCert { seq, pool, echo_cert_hex } => self.on_tibe_echo_cert(c, wal, from, seq, pool, &echo_cert_hex),
+            WireMsg::ZeroLeakClearingRound { seq, batch_root_hex, roster, slot_idx, round, incoming_hex, public_hex, batch_wire_hex, lock_cert_hex } => {
+                self.on_zero_leak_round(
+                    c,
+                    wal,
+                    from,
+                    seq,
+                    &batch_root_hex,
+                    &roster,
+                    slot_idx,
+                    round,
+                    &incoming_hex,
+                    public_hex.as_ref(),
+                    batch_wire_hex.as_deref(),
+                    lock_cert_hex.as_deref(),
+                )
+            }
             _ => Err("not a message for a member of the committee".into()),
         }
     }
@@ -2032,6 +2095,140 @@ impl Seat {
         self.said.apply(&rec);
         Ok(vec![send(from, WireMsg::TibeZetaReply { seq, pool, zeta_wire_hex: hex::encode(zeta_wire) })])
     }
+
+    /// Execute one round of the `(t, N)` zero-depth-leak clamped clearing MPC for a locked batch.
+    /// Keeps this seat's Hint-MLWE decryption strictly local in `Zeroizing<CrtPoly>`, consumes
+    /// single-use dealer-split preprocessing from `self.flow_zl_stock` (persisting the consumed
+    /// slot tag before replying), and never transmits raw `FlowBatchShare`s or off-tick depth.
+    #[allow(clippy::too_many_arguments)]
+    fn on_zero_leak_round(
+        &mut self,
+        c: &mut Common,
+        wal: &mut Wal,
+        from: PeerId,
+        seq: u64,
+        batch_root_hex: &str,
+        roster: &[u16],
+        slot_idx: u32,
+        round: u16,
+        incoming_hex: &str,
+        public_hex: Option<&PayloadBytes>,
+        batch_wire_hex: Option<&str>,
+        lock_cert_hex: Option<&str>,
+    ) -> Result<Effects, String> {
+        if !matches!(from, PeerId::Sequencer | PeerId::Producer(_)) {
+            return Err("zero-leak clearing round from unauthorized peer".into());
+        }
+        if !c.env.pool.as_ref().is_some_and(|p| p.zero_leak_clearing) {
+            return Err("zero-leak clearing is not enabled on this network".into());
+        }
+        let batch_root: Digest = unhex("batch_root", batch_root_hex)?.try_into().map_err(|_| "batch_root must be 50 bytes")?;
+        let cache_key = (seq, batch_root, roster.to_vec(), slot_idx, round);
+        if let Some(cached) = self.zero_leak_replies.get(&cache_key) {
+            return Ok(vec![send(from, cached.clone())]);
+        }
+        let incoming = if incoming_hex.is_empty() { Vec::new() } else { unhex("zero_leak incoming", incoming_hex)? };
+        if round == 0 {
+            if self.zero_leak.as_ref().is_some_and(|(s, r, _, _, _)| *s == seq && *r != batch_root) {
+                return Err("conflicting active zero-leak clearing session at this sequence".into());
+            }
+            let batch_raw = batch_wire_hex.ok_or("missing batch_wire_hex on round 0")?;
+            let lock_raw = lock_cert_hex.ok_or("missing lock_cert_hex on round 0")?;
+            let public = public_hex.ok_or("missing public_hex on round 0")?;
+            let batch = decode_blind_batch(&unhex("a batch", batch_raw)?).ok_or("not a batch")?;
+            let lock = decode_blind_cert(&unhex("a certificate", lock_raw)?).ok_or("not a certificate")?;
+            if batch.lane.seq != seq || batch.root() != batch_root {
+                return Err("zero-leak round 0 batch header mismatch".into());
+            }
+            if !self.release_locked(c, wal, &batch, &lock)? {
+                return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+            }
+            let digest = PublicPart::digest(public.as_slice());
+            let named = match &c.chain {
+                Some(k) => k.block(seq).is_some_and(|b| b.public == digest && b.names(&batch)),
+                None => digest == batch.public,
+            };
+            if !named {
+                return Err("not the public part of the locked batch".into());
+            }
+            let p = self.public_part(public)?;
+            if p.opens() || p.flow_paid_hex.is_some() {
+                return Err("zero-leak clearing requires unopened locked inputs".into());
+            }
+            let (lock, above) = c.chain.as_ref().and_then(|k| k.lock_of(seq)).unwrap_or_else(|| (lock.clone(), vec![]));
+            let com = c.committee_of(batch.lane.epoch).ok_or("unknown batch epoch committee")?;
+            let lock_ctx = *com.locked_context(&lock, &batch, &above).map_err(why)?.dc();
+            let of = Inputs::from_parsed(&c.env, c.tickets.as_deref(), seq, &p, public.as_slice())?;
+            checked::none_waits()?;
+            let sum = of.sum.as_ref().ok_or("zero-leak round 0 without flow sum")?;
+            let pool = c.env.pool.as_ref().filter(|p| p.zero_leak_clearing).ok_or("zero-leak clearing is not enabled on this network")?;
+            let key = pool.flow_key.as_ref().ok_or("missing flow epoch key")?;
+            let secret = self.flow.as_ref().ok_or("this committee member holds no flow secret")?;
+            if !roster.iter().any(|&s| u32::from(s) == self.index) {
+                return Err("seat not in zero-leak roster".into());
+            }
+            let reserve = !pool.shielded.on_l1();
+            // Persist mode reservation in WAL and verify no conflicting legacy full share was already recorded.
+            let once: Vec<_> = of.once().copied().collect();
+            let mode_tag = wal.record_flow_share_once(&mut self.said, seq, sum.venue_id, lock_ctx, &once, || Ok(b"ZLMODE01".to_vec()))?;
+            if mode_tag != b"ZLMODE01" {
+                return Err("conflicting legacy flow share already recorded in WAL for this batch".into());
+            }
+            // Permanently consume single-use dealer-split preprocessing slot (journaled with fsync before replying).
+            let stock = self.flow_zl_stock.as_mut().ok_or("this committee member holds no zero-leak preprocessing stock")?;
+            if !stock.has_slot(roster, slot_idx) {
+                return Err(format!("zero-leak preprocessing slot ({roster:?}, {slot_idx}) unavailable or already consumed"));
+            }
+            if let Some(f) = &self.flow_zl_file {
+                append_zl_used(&zl_used_path(f), &ZeroLeakSeatStock::slot_tag(roster, slot_idx))?;
+            }
+            let my_prep = stock.take_slot(roster, slot_idx).map_err(|e| format!("zero-leak stock consume: {e:?}"))?;
+            let session = ZeroLeakSeatSession::new(secret, key, sum, seq, batch_root, pool.ladder, reserve, roster, slot_idx, my_prep)
+                .map_err(|e| format!("zero-leak session init: {e:?}"))?;
+            self.zero_leak_replies.retain(|(s, _, _, _, _), _| s + 4 >= seq);
+            self.zero_leak = Some((seq, batch_root, roster.to_vec(), slot_idx, session));
+        }
+        let Some((_, _, _, _, session)) = self.zero_leak.as_mut().filter(|(s, r, ros, sl, _)| {
+            *s == seq && *r == batch_root && ros.as_slice() == roster && *sl == slot_idx
+        }) else {
+            return Err("no active zero-leak clearing session for this batch/attempt".into());
+        };
+        let reply = match session.step(&incoming) {
+            Ok(r) => r,
+            Err(e) => {
+                self.zero_leak = None;
+                return Err(format!("zero-leak round {round} failed: {e:?}"));
+            }
+        };
+        let msg = WireMsg::ZeroLeakClearingReply {
+            seq,
+            batch_root_hex: batch_root_hex.to_string(),
+            roster: roster.to_vec(),
+            slot_idx,
+            member: self.index,
+            round: reply.round,
+            payload_hex: hex::encode(&reply.payload),
+            signature_hex: hex::encode(reply.signature),
+        };
+        self.zero_leak_replies.insert((seq, batch_root, roster.to_vec(), slot_idx, reply.round), msg.clone());
+        Ok(vec![send(from, msg)])
+    }
+}
+
+fn zl_used_path(stock_path: &Path) -> PathBuf {
+    let mut os = stock_path.as_os_str().to_os_string();
+    os.push(".used");
+    PathBuf::from(os)
+}
+
+fn append_zl_used(path: &Path, tag: &[u8; 32]) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut of = std::fs::OpenOptions::new();
+    of.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut of, 0o600);
+    let mut f = of.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(tag).and_then(|()| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(all(test, feature = "litesvm-backend"))]

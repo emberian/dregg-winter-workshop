@@ -106,12 +106,13 @@ impl Script {
     }
 
     pub(crate) fn follows_public<T: serde::Serialize>(&self, before: &Digest, h: &Header, flow: Option<&Digest>, part: Option<crate::book::PublicView<'_, T>>) -> Digest {
-        let Some(mut p) = part.filter(|p| !p.flow_shares_hex.is_empty() || p.flow_paid_hex.is_some()) else {
+        let Some(mut p) = part.filter(|p| !p.flow_shares_hex.is_empty() || p.flow_clearing_hex.is_some() || p.flow_paid_hex.is_some()) else {
             return digest50_framed(b"solana-squared.made/v1", &[before, &h.to_bytes(), &self.to_bytes()]);
         };
         let mut w = BinWriter::new();
         // How the orders are paid stays as it came where it does not read: it pays nobody then.
         p.flow_shares_hex = &[];
+        p.flow_clearing_hex = None;
         if let Some(f) = p.flow_paid_hex.and_then(|x| FlowPaid::from_bytes(&hex::decode(x).ok()?)) {
             p.flow_paid_hex = None;
             w.bytes(&f.clear.to_bytes());

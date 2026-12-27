@@ -154,6 +154,11 @@ pub struct GenesisPoolConfig {
     /// share that is not proved counts for nothing when the members' silence is audited. `None`: this network's shares are signed and not proved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_share_keys_hex: Option<String>,
+    /// When `true`, flow batches clear via the `(t, N)` zero-depth-leak clamped price-only MPC
+    /// (`panzk_zkvm::solana_squared::flow_zero_leak`): seats keep Hint-MLWE decryptions strictly
+    /// local, never publish 256-tick `flow_shares_hex`, and certify only `(p*, matched_lots, candidates)`.
+    #[serde(default)]
+    pub zero_leak_clearing: bool,
     pub pool_address_hex: String,
     pub notes_address_hex: String,
     pub faucet_pubkey_hex: String,
@@ -932,6 +937,9 @@ pub struct RoleConfig {
     /// A member's share of the key that orders of the flow curve are encrypted to (`FlowSeatSecret::to_bytes`), where the network has one.
     #[serde(default)]
     pub flow_secret_file: Option<PathBuf>,
+    /// Single-use per-seat trusted-dealer preprocessing stock (`ZeroLeakSeatStock::to_bytes`, mode `0600`) for zero-depth-leak clamped clearing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_zl_prep_file: Option<PathBuf>,
     /// A member's secret of the one-time keys by which it signs settlements for a custody vault. What they signed is beside it, in `<file>.signed` ([`crate::quorum_seat::SeatKeys`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_key_file: Option<PathBuf>,
@@ -1021,6 +1029,7 @@ impl RoleConfig {
             member_index: None,
             member_master_seed_file: None,
             flow_secret_file: None,
+            flow_zl_prep_file: None,
             step_key_file: None,
             prover_id: None,
             producer_index: None,

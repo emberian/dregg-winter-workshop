@@ -194,6 +194,8 @@ pub struct PoolEnv {
     pub flow_key: Option<FlowEpochKey>,
     /// The members' keys by which their shares of a sum are checked, where the manifest has them.
     pub flow_checks: Option<panzk_zkvm::solana_squared::flow_share_proof::FlowShareKeys>,
+    /// True when flow clearing runs the `(t, N)` zero-depth-leak clamped price-only MPC instead of full 256-tick `flow_shares_hex`.
+    pub zero_leak_clearing: bool,
     /// The pool of the accounts under one-time keys, where L1 checks proofs.
     pub proved: Option<ProvedPoolEnv>,
 }
@@ -282,6 +284,7 @@ impl PoolEnv {
             ladder: FlowLadder::around(g.pool_lamports, g.pool_tokens),
             flow_key: g.flow_key()?,
             flow_checks: g.flow_share_keys()?,
+            zero_leak_clearing: g.zero_leak_clearing,
             proved: Self::proved_of(g)?,
         }))
     }
@@ -644,19 +647,34 @@ impl Env {
             .is_ok_and(|mut c| c.register(r.schedule.member, r, true).is_ok())
     }
 
-    /// Verify and open the batch's admitted flow sum (`OpenedFlow`) from `public` when `flow_shares_hex` is present.
+    /// Verify and open the batch's admitted flow sum (`OpenedFlow`) from `public` when either
+    /// `flow_clearing_hex` (zero-depth-leak clamped clearing) or `flow_shares_hex` (legacy 256-tick) is present.
+    /// Enforces strict bi-directional mode isolation: legacy networks refuse `flow_clearing_hex`,
+    /// zero-leak networks refuse `flow_shares_hex`, and batches carrying both are always refused.
     pub(crate) fn opened_flow(&self, public: &PublicPart) -> Option<Arc<OpenedFlow>> {
-        if public.flow_shares_hex.is_empty() {
+        let p = self.pool.as_ref()?;
+        let scope = panzk_zkvm::solana_squared::shielded_note::scope(&self.inst, &p.notes);
+        if !public.flow_shares_hex.is_empty() && public.flow_clearing_hex.is_some() {
             return None;
         }
-        let p = self.pool.as_ref()?;
+        if let Some(cert_hex) = &public.flow_clearing_hex {
+            if !p.zero_leak_clearing {
+                return None;
+            }
+            let cert = panzk_zkvm::solana_squared::flow_zero_leak::ZeroLeakClearingCert::from_bytes(&hex::decode(cert_hex).ok()?)?;
+            let seq = cert.log_seq;
+            let reserve = !p.shielded.on_l1();
+            return admitted_flow(self, public).ok()??.open_zero_leak(scope, seq, cert, reserve).ok().map(Arc::new);
+        }
+        if public.flow_shares_hex.is_empty() || p.zero_leak_clearing {
+            return None;
+        }
         let shares = public
             .flow_shares_hex
             .iter()
             .map(|h| FlowBatchShare::from_bytes(&hex::decode(h).ok()?).ok())
             .collect::<Option<Vec<_>>>()?;
         let seq = shares.first()?.log_seq;
-        let scope = panzk_zkvm::solana_squared::shielded_note::scope(&self.inst, &p.notes);
         admitted_flow(self, public).ok()??.open(scope, seq, &shares).ok().map(Arc::new)
     }
 
@@ -1808,6 +1826,28 @@ impl FlowClearedSummary {
             fees: FlowFees::default(),
         }
     }
+
+    /// Summary from any authenticated [`OpenedFlow`]: in zero-leak price-only mode, `buy_demand_by_tick`
+    /// and `sell_supply_by_tick` remain empty (zero off-tick demand numbers published). As in
+    /// [`Self::from_excess_demand`], `fee` and `fees` are populated by `Draft::pay_flow`.
+    pub fn from_opened(opened: &OpenedFlow, order_count: u32) -> Self {
+        if let Some(curve) = opened.demand_opt() {
+            return Self::from_excess_demand(curve, order_count);
+        }
+        let cert = opened.zero_leak_cert().expect("zero-leak opened flow carries cert");
+        FlowClearedSummary {
+            venue_id_hex: hex::encode(cert.venue_id),
+            log_seq: cert.log_seq,
+            order_count,
+            clearing_tick: cert.outcome.tick,
+            matched_lots: cert.outcome.matched_lots,
+            net_excess_demand: 0,
+            buy_demand_by_tick: Vec::new(),
+            sell_supply_by_tick: Vec::new(),
+            fee: 0,
+            fees: FlowFees::default(),
+        }
+    }
 }
 
 /// A clearing as everybody sees it: aggregate `FlowCurve` excess-demand reconstruction (`0` individual orders
@@ -2514,6 +2554,9 @@ pub struct PublicPart {
     /// The members' shares of the sum of those orders (`FlowBatchShare::to_bytes` in hex), given once the batch with all that is above was locked ([`Self::inputs`], [`Self::locked`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_shares_hex: Vec<String>,
+    /// Quorum-certified zero-depth-leak clamped price-only clearing (`ZeroLeakClearingCert::to_bytes` in hex), replacing `flow_shares_hex` in dark clearing mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_clearing_hex: Option<String>,
     /// How the orders of the flow curve that clear in this batch are paid ([`FlowPaid::to_bytes`] in hex): two notes each, and the proof. Who makes the batch makes it, from the orders'
     /// capabilities; everybody else checks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2563,6 +2606,8 @@ pub(crate) struct PublicView<'a, Items> {
     open_tickets: &'a Vec<u64>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     pub(crate) flow_shares_hex: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) flow_clearing_hex: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) flow_paid_hex: Option<&'a str>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
@@ -2626,13 +2671,14 @@ impl PublicPart {
 
     /// Whether it opens something of its inputs.
     pub fn opens(&self) -> bool {
-        !self.flow_shares_hex.is_empty() || !self.opened_ggm_hex.is_empty()
+        !self.flow_shares_hex.is_empty() || self.flow_clearing_hex.is_some() || !self.opened_ggm_hex.is_empty()
     }
 
     /// All that the batch takes in, without what was opened of it and what follows from that: the bytes that the committee locks ([`crate::inputs`]).
     pub fn inputs(&self) -> Vec<u8> {
         let mut view = self.with_items(&self.items);
         view.flow_shares_hex = &[];
+        view.flow_clearing_hex = None;
         view.flow_paid_hex = None;
         view.opened_ggm_hex = &[];
         view.to_bytes()
@@ -2641,11 +2687,11 @@ impl PublicPart {
     pub(crate) fn with_items<Items>(&self, items: Items) -> PublicView<'_, Items> {
         let Self {
             slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, slot_window, step_keys, tickets_given, tickets_without, silent_words, tables, flow_items, open_tickets,
-            flow_shares_hex, flow_paid_hex, opened_ggm_hex,
+            flow_shares_hex, flow_clearing_hex, flow_paid_hex, opened_ggm_hex,
         } = self;
         PublicView {
             slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys,
-            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_paid_hex: flow_paid_hex.as_deref(), opened_ggm_hex,
+            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_deref(), flow_paid_hex: flow_paid_hex.as_deref(), opened_ggm_hex,
         }
     }
 
@@ -5276,9 +5322,8 @@ impl Draft {
     ///
     /// Where Solana follows every leg ([`Env::keeps_caps`]) the orders are paid in the batch by whoever can open them.
     fn pay_flow(&mut self, env: &Env, public: &PublicPart, prove: bool, p: &PoolEnv, of: &[usize], opened: &OpenedFlow) -> Result<Option<(FlowClear, FlowFees)>, String> {
-        let demand = opened.demand();
         let (notes, pool) = self.w.state.notes.as_deref().zip(self.w.state.pool).ok_or("no shielded account")?;
-        let clears = if notes.key.on_l1() { FlowClear::candidates(&p.ladder, demand) } else { FlowClear::clearings(&p.ladder, demand) };
+        let clears = opened.candidates(notes.key.on_l1());
         // L1 follows a residual with a pool proof alone. Elsewhere quote only the
         // ladder whose terms and current book the account in this batch commits to.
         let markets = self.w.state.markets.as_ref().filter(|_| !notes.key.on_l1());
@@ -5310,10 +5355,10 @@ impl Draft {
         // The clearing that is paid, and the grains that cross by it: nobody chooses ([`amm::flow_route`]).
         // The reserve gives to orders that paid for their clearing, and to no others.
         let lends = opened.lends(&p.shielded, reserve)?;
-        let route = amm::flow_route(&clears, demand, lends, top, venue);
+        let route = amm::flow_route_opened(&clears, opened, lends, top, venue);
         self.flow_owed = route.is_some();
         let by_rule = (!notes.key.on_l1())
-            .then(|| route.as_ref().map(|(clear, crossing)| FlowPaid::waiting(*clear, demand, crossing.as_ref().map(|x| x.1), of.iter().map(|i| self.swaps[*i].intent.note).collect())))
+            .then(|| route.as_ref().map(|(clear, crossing)| FlowPaid::waiting_opened(*clear, opened, crossing.as_ref().map(|x| x.1), of.iter().map(|i| self.swaps[*i].intent.note).collect())))
             .flatten()
             .transpose()?;
         let paid = match &public.flow_paid_hex {
@@ -5362,13 +5407,17 @@ impl Draft {
         // The clearing is what the sums make of it, and so are the grains that cross: an order whose ciphertext says something else than its escrow pays nobody.
         let clear = paid.clear;
         let [into, out] = paid.crossed();
-        if !clears.contains(&clear) || into + clear.sold(demand) != out + clear.bought(demand) {
+        let (clear_bought, clear_sold) = opened
+            .bought(&clear)
+            .zip(opened.sold(&clear))
+            .ok_or("orders that are not paid as their sums say")?;
+        if !clears.contains(&clear) || into + clear_sold != out + clear_bought {
             return Err("orders that are not paid as their sums say".into());
         }
         let crossing = match route {
             Some((c, crossing)) if c == clear => crossing,
             // Another of the sums' clearings is taken where the venue pays it the batch's price by itself. The reserve gives for one alone, the one that takes least of it.
-            _ => match amm::FlowCrossing::new(&clear, clear.bought(demand), clear.sold(demand), lends, top)? {
+            _ => match amm::FlowCrossing::new(&clear, clear_bought, clear_sold, lends, top)? {
                 None => None,
                 Some(x) => {
                     let (paid, way) = venue(&x).ok_or("a pool that does not pay the batch's price")?;
@@ -5543,7 +5592,7 @@ impl Draft {
         }
         let mut clear = None;
         if let Some((of, opened)) = &summed {
-            let flow = FlowClearedSummary::from_excess_demand(opened.demand(), of.len() as u32);
+            let flow = FlowClearedSummary::from_opened(opened, of.len() as u32);
             // A sum of more orders than L1 can be shown was chosen by a maker that is not honest: nobody settles a batch that clears it, so none does.
             let fits = of.len() <= env.orders_that_fit(self.w.state.notes.as_ref().ok_or("no shielded account")?, slot)?;
             if fits && (flow.matched_lots > 0 || !env.keeps_caps()) {
@@ -6277,6 +6326,7 @@ impl Idle {
         if public.flow_items.iter().any(|i| self.orders.contains_key(&(*i as usize))) {
             view.flow_items = &[];
             view.flow_shares_hex = &[];
+            view.flow_clearing_hex = None;
             view.flow_paid_hex = None;
         }
         view
@@ -6550,9 +6600,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let exits: Vec<Exit> = tape.exits.iter().map(Exit::of).collect();
     let place = pre.place(env, public.slot).ok_or("a batch in a slot that is over")?;
     state.ledger = batch.ledger().clone();
-    let flow = env.world.flow.as_ref().map(|o| {
-        digest50_framed(b"solana-squared.opened-sum/v1", &[&o.demand().to_bytes(), o.notes().as_flattened()])
-    });
+    let flow = env.world.flow.as_ref().map(|o| o.canonical_digest());
     Ok(Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings })
 }
 
@@ -7088,11 +7136,30 @@ mod tests {
             // Three of the four seats open the sum of the orders that can be paid.
             public.flow_items = draft.as_ref().map(|d| d.flow_items(&self.sequencer, &BTreeSet::new())).unwrap_or_default().into_iter().map(|i| placed[i as usize]).collect();
             if let Some((sum, _)) = sum_of(&self.member, &public).unwrap() {
-                public.flow_shares_hex = self.seats[1..].iter().map(|s| hex::encode(s.partial_decrypt(&sum, self.state.seq).unwrap().to_bytes())).collect();
-                let shares: Vec<_> = self.seats[1..].iter().map(|s| s.partial_decrypt(&sum, self.state.seq).unwrap()).collect();
-                let demand = reconstruct_excess_demand(self.member.pool.as_ref().unwrap().flow_key.as_ref().unwrap(), &sum, self.state.seq, &shares).unwrap();
-                println!("{} orders, lots at the clearing tick: {}", public.flow_items.len(), FlowClearedSummary::from_excess_demand(&demand, 0).matched_lots);
-                public.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap().flow_paid.map(hex::encode);
+                let pool_env = self.member.pool.as_ref().unwrap();
+                if pool_env.zero_leak_clearing {
+                    let deal = FlowKeyDeal::deal_seeded([0x42; 32], 4, 3, 0, 0).unwrap();
+                    let reserve = !pool_env.shielded.on_l1();
+                    let (cert, _, _) = panzk_zkvm::solana_squared::flow_zero_leak::run_zero_leak_clearing(
+                        &deal,
+                        &[1, 2, 3],
+                        &sum,
+                        self.state.seq,
+                        &pool_env.ladder,
+                        reserve,
+                        &[0xA1; 32],
+                    )
+                    .unwrap();
+                    assert!(public.flow_shares_hex.is_empty());
+                    public.flow_clearing_hex = Some(hex::encode(cert.to_bytes()));
+                    public.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap().flow_paid.map(hex::encode);
+                } else {
+                    public.flow_shares_hex = self.seats[1..].iter().map(|s| hex::encode(s.partial_decrypt(&sum, self.state.seq).unwrap().to_bytes())).collect();
+                    let shares: Vec<_> = self.seats[1..].iter().map(|s| s.partial_decrypt(&sum, self.state.seq).unwrap()).collect();
+                    let demand = reconstruct_excess_demand(pool_env.flow_key.as_ref().unwrap(), &sum, self.state.seq, &shares).unwrap();
+                    println!("{} orders, lots at the clearing tick: {}", public.flow_items.len(), FlowClearedSummary::from_excess_demand(&demand, 0).matched_lots);
+                    public.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap().flow_paid.map(hex::encode);
+                }
             }
             // The member has its proofs checked beside it: it comes to all of them in one pass, and makes the batch in the next.
             let read = PublicPart::from_bytes(&public.to_bytes()).unwrap();
@@ -7127,6 +7194,33 @@ mod tests {
                 assert_eq!((o.header, o.after.to_bytes()), (a.header, a.after.to_bytes()));
                 // Without the shares it is another state, or none.
                 let shut = PublicPart { flow_shares_hex: vec![], ..public.clone() };
+                let bare = Script { public: shut.to_bytes(), ..told.clone() };
+                assert!(again(&mut self.member, &self.state, &bare, &a.header).map_or(true, |s| s.made != a.after.made));
+            }
+            if public.flow_clearing_hex.is_some() {
+                let (sum, _) = sum_of(&self.member, &public).unwrap().unwrap();
+                let pool_env = self.member.pool.as_ref().unwrap();
+                let deal = FlowKeyDeal::deal_seeded([0x42; 32], 4, 3, 0, 0).unwrap();
+                let reserve = !pool_env.shielded.on_l1();
+                let (other_cert, _, _) = panzk_zkvm::solana_squared::flow_zero_leak::run_zero_leak_clearing(
+                    &deal,
+                    &[0, 1, 2],
+                    &sum,
+                    self.state.seq,
+                    &pool_env.ladder,
+                    reserve,
+                    &[0xB2; 32],
+                )
+                .unwrap();
+                let mut other = PublicPart { flow_paid_hex: None, flow_clearing_hex: Some(hex::encode(other_cert.to_bytes())), ..public.clone() };
+                let own = std::mem::replace(&mut self.sequencer.entropy, [0x5A; 32]);
+                other.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap().flow_paid.map(hex::encode);
+                let o = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap();
+                self.sequencer.entropy = own;
+                assert_ne!(other.flow_clearing_hex, public.flow_clearing_hex);
+                assert_eq!((o.header, o.after.to_bytes()), (a.header, a.after.to_bytes()));
+                // Without the zero-leak certificate it is another state, or none.
+                let shut = PublicPart { flow_clearing_hex: None, ..public.clone() };
                 let bare = Script { public: shut.to_bytes(), ..told.clone() };
                 assert!(again(&mut self.member, &self.state, &bare, &a.header).map_or(true, |s| s.made != a.after.made));
             }
@@ -8585,7 +8679,14 @@ mod tests {
             let mut p = PublicPart { items: orders.iter().cloned().map(Into::into).collect(), flow_items: (0..orders.len() as u32).collect(), ..PublicPart::default() };
             let sum = sum_of(&t.member, &p).unwrap().unwrap().0;
             p.flow_shares_hex = t.seats[1..].iter().map(|s| hex::encode(s.partial_decrypt(&sum, seq).unwrap().to_bytes())).collect();
-            t.member.opened_flow(&p).expect("a quorum's shares open it").demand().clone()
+            let opened = t.member.opened_flow(&p).expect("a quorum's shares open it");
+            let demand = opened.demand_opt().expect("legacy full-curve mode carries demand curve");
+            assert_eq!(
+                opened.canonical_digest(),
+                dsig_field::keccak::digest50_framed(b"solana-squared.opened-sum/v1", &[&demand.to_bytes(), opened.notes().as_flattened()]),
+                "legacy v1 canonical_digest must match digest50_framed byte-for-byte"
+            );
+            demand.clone()
         };
         let before = t.state.clone();
         let until = t.state.tip.slot + 3;
@@ -10352,6 +10453,242 @@ mod tests {
         assert_eq!(after_notes[0].note.amount, total);
         let replay = t.batch(&[], vec![action], &[]);
         assert!(replay.results[0].as_ref().is_err_and(|e| e.contains("spent before")), "{:?}", replay.results[0]);
+    }
+
+    /// End-to-end multi-seat zero-depth-leak clamped price-only dark clearing + `FlowSelfSettle`:
+    /// 1. Two whales place massive resting depth away from `p*` (`BuyWhale` strictly below `p*`,
+    ///    `SellWhale` strictly above `p*`) alongside two crossing flow traders (`Buyer` & `Seller`);
+    /// 2. All 4 submit keeperless `FlowCurveOrder`s (`keeper_cap_hex: None`, verified `FlowOrderAdmission`);
+    /// 3. The `(3, 4)` committee runs `flow_zero_leak` MPC: `PublicPart::flow_shares_hex` is EMPTY,
+    ///    `FlowClearedSummary::{buy_demand_by_tick, sell_supply_by_tick}` are EMPTY (zero off-tick
+    ///    demand numbers published!), and bi-directional mode isolation is enforced (zero-leak network
+    ///    refuses `flow_shares_hex` AND legacy network refuses `flow_clearing_hex`!);
+    /// 4. All 4 owners self-settle exact `DRGPOOL5` `(money, goods)` payouts via `FlowSelfSettle`
+    ///    (crossing traders receive exact fills at `p*`, both massive resting whales receive 100% refunds);
+    /// 5. A formal distinguisher / bijection check on two zero-fee proof-mode batches with identical
+    ///    `(p*, fill)` and wildly different off-tick whale walls confirms bit-for-bit identical MPC transcripts.
+    #[test]
+    fn zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end() {
+        use panzk_zkvm::solana_squared::flow_admit::prove_flow_admission;
+        use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+        use panzk_zkvm::solana_squared::flow_keeper::FlowPayee;
+        use panzk_zkvm::solana_squared::flow_settle::prove_self_settle;
+        use panzk_zkvm::solana_squared::flow_zero_leak::{
+            ZeroLeakClearingCert, retarget_deal_for_transcript, run_zero_leak_clearing,
+            run_zero_leak_clearing_with_tape,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = owner_collection_network(dir.path());
+        made.manifest.genesis_pool.as_mut().unwrap().zero_leak_clearing = true;
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        assert!(pool.zero_leak_clearing && !t.member.keeps_caps());
+        let venue_id = address_of(&pool.pool);
+        t.batch(&[(pool.faucet, 1 << 46), (venue_id, m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+
+        // Fund 4 traders: crossing buyer, crossing seller, massive resting buy whale, massive resting sell whale.
+        let mut traders: Vec<Trader> = (0..4).map(Trader::new).collect();
+        for _ in 0..3 {
+            let pays: Vec<_> = traders.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+            assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+        }
+
+        let usd = pool.shielded.asset;
+        let (money_asset, goods_asset) = (amm::note_asset(NATIVE), amm::note_asset(usd));
+        let key = pool.flow_key.as_ref().unwrap();
+        let ladder = pool.ladder;
+        let admit_st = AdmitStatement { venue: venue_id, money: money_asset, goods: goods_asset, ladder, most: FLOW_ADMIT_MAX_LOTS };
+        let until = t.state.tip.slot + 6;
+
+        let make_order = |t: &Two, w: &mut Trader, side: FlowSide, lots: u64, limit_tick: u8| -> (MempoolAction, KeeperFillCap, ShieldedRecordWire) {
+            let sell = side == FlowSide::Sell;
+            let gives = if sell { usd } else { NATIVE };
+            let collateral_per_lot = ladder.collateral(side, limit_tick).unwrap();
+            let amount = lots * collateral_per_lot;
+            let fee_amt = if sell { 0 } else { lots * panzk_zkvm::solana_squared::flow_keeper::CLEARING_FEE };
+            let owned = *w
+                .notes(t, gives)
+                .iter()
+                .find(|o| o.note.amount >= amount + fee_amt)
+                .expect("trader holds funded note");
+            let (to, back, n) = (w.payee(), w.payee(), w.nonce);
+            let spec = FlowOrderSpec { side, lot_qty: lots, limit_tick };
+            let (paid, mut payout_rec) = amm::pay_to(&to, gives, amount, &[n; 32]).unwrap();
+            let payee = FlowPayee { money_owner: paid.owner_root, goods_owner: paid.owner_root, salt: paid.salt };
+            let cap = KeeperFillCap { venue_id, spec, collateral_per_lot, amount, owner: paid.owner_root, salt: [n ^ 0x33; 24], to: payee };
+            let escrow = cap.escrow(&money_asset, &goods_asset);
+            payout_rec.cm = escrow.commitment();
+            let third = cap.third_output(&escrow, false).unwrap();
+            let (change, kept) = amm::pay_to(&back, gives, owned.note.amount - amount - third.amount, &[n ^ 0x80; 32]).unwrap();
+            let (ct, wit) = encrypt_flow_limit_order(key, venue_id, spec, collateral_per_lot, escrow, payee, &[n ^ 0x55; 32]).unwrap();
+            let admit = prove_flow_admission(&admit_st, &cap, key, &ct, &wit.r_o[..], t.member.profile(), [n ^ 0x66; 32]).unwrap();
+            let notes = t.state.notes.as_ref().unwrap();
+            let spend = notes.escrow(&owned, [escrow, change, third], until, flow_ciphertext_digest(&ct.to_bytes()), t.member.profile(), [n; 32]).unwrap().spend;
+            let action = MempoolAction::FlowCurveOrder {
+                venue_id_hex: hex::encode(venue_id),
+                until,
+                spend_wire_hex: hex::encode(spend.to_bytes()),
+                flow_ciphertext_wire_hex: hex::encode(ct.to_bytes()),
+                flow_admit_hex: Some(hex::encode(admit.to_bytes())),
+                payout: wired(&payout_rec),
+                change: Some(wired(&kept)),
+                keeper_cap_hex: None,
+                admission_hex: None,
+            };
+            (action, cap, wired(&payout_rec))
+        };
+
+        // Crossing flow around tick 60 (10 lots buy at tick 80 vs 10 lots sell at tick 50),
+        // PLUS two massive resting off-tick whale walls:
+        // - BuyWhale: 60 lots resting way below p* at tick 12 (unfilled!)
+        // - SellWhale: 80 lots resting way above p* at tick 118 (unfilled!)
+        let (a0, cap0, rec0) = make_order(&t, &mut traders[0], FlowSide::Buy, 10, 80);
+        let (a1, cap1, rec1) = make_order(&t, &mut traders[1], FlowSide::Sell, 10, 50);
+        let (a2, cap2, rec2) = make_order(&t, &mut traders[2], FlowSide::Buy, 60, 12);
+        let (a3, cap3, rec3) = make_order(&t, &mut traders[3], FlowSide::Sell, 80, 118);
+
+        let cleared_batch = t.batch(&[], vec![a0, a1, a2, a3], &[]);
+        assert!(cleared_batch.results.iter().all(Result::is_ok), "{:?}", cleared_batch.results);
+
+        // Verify ZERO off-tick demand numbers in BOTH PublicPart and FlowClearedSummary!
+        let pub_part = PublicPart::from_bytes(&cleared_batch.script.public).unwrap();
+        assert!(pub_part.flow_shares_hex.is_empty(), "zero-leak mode must NEVER emit 256-tick flow_shares_hex");
+        let cert_hex = pub_part.flow_clearing_hex.as_ref().expect("zero-leak cert present");
+        let cert = ZeroLeakClearingCert::from_bytes(&hex::decode(cert_hex).unwrap()).unwrap();
+        assert_eq!(cert.outcome.matched_lots, 10);
+        assert!(cert.outcome.tick >= 50 && cert.outcome.tick <= 80, "clearing tick {}", cert.outcome.tick);
+
+        // Bi-directional mode-isolation checks:
+        // 1. Zero-leak network MUST refuse legacy 256-tick `flow_shares_hex`.
+        let (sum, _) = sum_of(&t.member, &pub_part).unwrap().unwrap();
+        let legacy_deal = FlowKeyDeal::deal_seeded([0x42; 32], 4, 3, 0, 0).unwrap();
+        let legacy_shares: Vec<String> = legacy_deal.seat_secrets[1..]
+            .iter()
+            .map(|s| hex::encode(s.partial_decrypt(&sum, cleared_batch.header.seq).unwrap().to_bytes()))
+            .collect();
+        let downgrade = PublicPart { flow_clearing_hex: None, flow_shares_hex: legacy_shares.clone(), ..pub_part.clone() };
+        assert!(t.member.opened_flow(&downgrade).is_none(), "zero-leak network must refuse legacy 256-tick flow_shares_hex");
+        // 2. Simultaneous `flow_shares_hex` + `flow_clearing_hex` MUST be refused.
+        let both = PublicPart { flow_shares_hex: legacy_shares.clone(), ..pub_part.clone() };
+        assert!(t.member.opened_flow(&both).is_none(), "batch carrying both opening modes must be refused");
+        // 3. Legacy network (`zero_leak_clearing == false`) MUST refuse `flow_clearing_hex` and accept v1 shares with exact `digest50_framed`.
+        let mut legacy_manifest = made.manifest.clone();
+        legacy_manifest.genesis_pool.as_mut().unwrap().zero_leak_clearing = false;
+        let mut legacy_env = Env::new(&legacy_manifest, None, &dir.path().join("legacy-check")).unwrap();
+        legacy_env.pool.as_mut().unwrap().flow_key = Some(legacy_deal.epoch_key.clone());
+        assert!(legacy_env.opened_flow(&pub_part).is_none(), "legacy network must refuse flow_clearing_hex");
+        let legacy_opened = legacy_env.opened_flow(&downgrade).expect("legacy network accepts legacy v1 shares");
+        let legacy_demand = legacy_opened.demand_opt().expect("legacy mode carries curve");
+        assert_eq!(
+            legacy_opened.canonical_digest(),
+            dsig_field::keccak::digest50_framed(b"solana-squared.opened-sum/v1", &[&legacy_demand.to_bytes(), legacy_opened.notes().as_flattened()]),
+            "legacy v1 canonical_digest must match digest50_framed byte-for-byte"
+        );
+
+        let cleared = t.state.cleared.clone().expect("batch cleared");
+        let summary = cleared.flow_curve.expect("flow summary");
+        assert!(summary.buy_demand_by_tick.is_empty(), "summary must contain ZERO off-tick buy depth");
+        assert!(summary.sell_supply_by_tick.is_empty(), "summary must contain ZERO off-tick sell depth");
+        assert_eq!(summary.clearing_tick, cert.outcome.tick);
+        assert_eq!(summary.matched_lots, 10);
+
+        // Every owner (both crossing traders AND both massive resting whales) self-settles exact DRGPOOL5 notes!
+        let clear = cert.outcome.candidates[0].clear;
+        let scope = panzk_zkvm::solana_squared::shielded_note::scope(&t.member.inst, &pool.notes);
+        let settle_terms = panzk_zkvm::solana_squared::flow_settle::SelfTerms {
+            venue: venue_id,
+            money: money_asset,
+            goods: goods_asset,
+            clear,
+        };
+        let binding = panzk_zkvm::solana_squared::shielded_note::flow_self_settle_binding(&scope);
+        for (idx, (cap, rec)) in [(cap0, rec0), (cap1, rec1), (cap2, rec2), (cap3, rec3)].into_iter().enumerate() {
+            let escrow_cm = cap.escrow(&money_asset, &goods_asset).commitment();
+            let expected = cap.mint(&clear, &money_asset, &goods_asset).unwrap();
+            if idx == 2 {
+                assert_eq!((expected.money.amount, expected.goods.amount), (cap.amount, 0));
+            } else if idx == 3 {
+                assert_eq!((expected.money.amount, expected.goods.amount), (0, cap.amount));
+            } else {
+                assert!(expected.goods.amount > 0 || expected.money.amount > 0);
+            }
+            let (made_pair, amounts, proof) = prove_self_settle(&settle_terms, &cap, &binding, t.member.profile(), [idx as u8 + 1; 32]).unwrap();
+            assert_eq!(made_pair[0], escrow_cm);
+            assert_eq!(made_pair[1], expected.money.commitment());
+            assert_eq!(made_pair[2], expected.goods.commitment());
+            let mut money_record = rec.clone();
+            money_record.commitment_hex = hex::encode(made_pair[1]);
+            money_record.sealed_hex = Some(hex::encode(amounts[0]));
+            let mut goods_record = rec;
+            goods_record.commitment_hex = hex::encode(made_pair[2]);
+            goods_record.sealed_hex = Some(hex::encode(amounts[1]));
+            let settle_act = MempoolAction::FlowSelfSettle {
+                escrow_cm_hex: hex::encode(escrow_cm),
+                money_record,
+                goods_record,
+                proof_hex: hex::encode(proof.to_bytes()),
+            };
+            let settled = t.batch(&[], vec![settle_act], &[]);
+            assert!(settled.results[0].is_ok(), "owner {idx} self-settle failed: {:?}", settled.results);
+        }
+
+        // Formal distinguisher / bijection check: in zero-fee mode (`reserve = false`), two batches
+        // with identical `(p*, fill)` and wildly different off-tick whale walls (`100_000` / `250_000`
+        // lots vs `1` / `2` lots at shifted ticks) produce BIT-FOR-BIT IDENTICAL MPC transcripts!
+        let deal_1 = FlowKeyDeal::deal_seeded([0x51; 32], 4, 3, 0, 0).unwrap();
+        let deal_2 = FlowKeyDeal::deal_seeded([0x51; 32], 4, 3, 0, 0).unwrap();
+        let encrypt_agg = |specs: &[FlowOrderSpec]| {
+            let mut acc = panzk_zkvm::solana_squared::flow_curve::FlowBatchAccumulator::new();
+            for (i, &spec) in specs.iter().enumerate() {
+                let col = ladder.collateral(spec.side, spec.limit_tick).unwrap();
+                let payee = FlowPayee { money_owner: [i as u8; 32], goods_owner: [i as u8; 32], salt: [i as u8; 24] };
+                let cap = KeeperFillCap { venue_id, spec, collateral_per_lot: col, amount: spec.lot_qty * col, owner: [i as u8; 32], salt: [i as u8; 24], to: payee };
+                let (ct, _) = encrypt_flow_limit_order(&deal_1.epoch_key, venue_id, spec, col, cap.escrow(&money_asset, &goods_asset), payee, &[i as u8 + 9; 32]).unwrap();
+                acc.push(&ct).unwrap();
+            }
+            acc.finish(specs.len() as u32).unwrap()
+        };
+        let agg_whales = encrypt_agg(&[
+            FlowOrderSpec { side: FlowSide::Buy, limit_tick: 12, lot_qty: 100_000 },
+            FlowOrderSpec { side: FlowSide::Sell, limit_tick: 118, lot_qty: 250_000 },
+            FlowOrderSpec { side: FlowSide::Buy, limit_tick: 80, lot_qty: 10 },
+            FlowOrderSpec { side: FlowSide::Sell, limit_tick: 50, lot_qty: 10 },
+        ]);
+        let agg_decoys = encrypt_agg(&[
+            FlowOrderSpec { side: FlowSide::Buy, limit_tick: 30, lot_qty: 1 },
+            FlowOrderSpec { side: FlowSide::Sell, limit_tick: 95, lot_qty: 2 },
+            FlowOrderSpec { side: FlowSide::Buy, limit_tick: 120, lot_qty: 10 },
+            FlowOrderSpec { side: FlowSide::Sell, limit_tick: 50, lot_qty: 10 },
+        ]);
+        let roster = [0u16, 1, 2];
+        let (c1, t1, tape1) = run_zero_leak_clearing(&deal_1, &roster, &agg_whales, 99, &ladder, false, &[0xE1; 32]).unwrap();
+        let (c2, _, _) = run_zero_leak_clearing(&FlowKeyDeal::deal_seeded([0x51; 32], 4, 3, 0, 0).unwrap(), &roster, &agg_decoys, 99, &ladder, false, &[0xE2; 32]).unwrap();
+        assert_eq!(c1.outcome, c2.outcome);
+        assert_eq!(c1.search_bits, c2.search_bits);
+        assert_eq!(c1.outcome.fee_lots, None);
+        let deal_retarget = FlowKeyDeal::deal_seeded([0x51; 32], 4, 3, 0, 0).unwrap();
+        let tape_bijected = retarget_deal_for_transcript(
+            &deal_retarget,
+            &roster,
+            &agg_decoys,
+            99,
+            &ladder,
+            false,
+            &t1,
+            tape1.delta_mac,
+            tape1.alpha_q1,
+        )
+        .unwrap();
+        let (c2_same, t2_same) =
+            run_zero_leak_clearing_with_tape(&deal_2, &roster, &agg_decoys, 99, &ladder, false, &[0xE3; 32], &tape_bijected).unwrap();
+        assert_eq!(c2_same.outcome, c1.outcome);
+        assert_eq!(t2_same, t1);
     }
 
     /// Dynamic committee sizing in `Seats` (`4 -> 7 -> 16 -> 28` crossing the 27-seat QAx boundary,

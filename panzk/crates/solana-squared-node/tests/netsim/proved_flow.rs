@@ -292,6 +292,157 @@ fn proof_settled_flow_orders_and_single_use_ticket_settle_on_l1() {
     );
 }
 
+/// Multi-seat proof-settled (`L1ZkProof`) end-to-end test of zero-depth-leak clamped price-only
+/// dark clearing over real `WireMsg::ZeroLeakClearingRound` / `WireMsg::ZeroLeakClearingReply`
+/// committee traffic with offline dealer-split `0600` per-seat preprocessing stocks:
+/// 1. Boots a 4-seat proof-settled cluster (`settledBy == "proof"`) with `zero_leak_clearing = true`
+///    and verifies per-seat `committee-{0..4}.flow-zl.key` files exist with mode `0o600`;
+/// 2. Two massive off-tick resting whales (`buy_whale` at tick 12, `sell_whale` at tick 118) submit
+///    alongside crossing flow traders (`buyer` at tick 80, `seller` at tick 50);
+/// 3. Committee runs the `(3, 4)` zero-leak MPC over the network: **ZERO** 256-tick `FlowBatchShare`
+///    is ever emitted (`s.audit.shares.is_empty()`), and `FlowClearedSummary` contains **ZERO**
+///    off-tick demand/supply arrays;
+/// 4. The batch settles on the L1 proof vault (`l1_seq` advances past `cleared_seq`), crossing
+///    traders decrypt exact filled `DRGPOOL5` payouts at `p*`, and both massive resting whales
+///    decrypt 100% exact escrow refunds!
+#[test]
+fn zero_leak_clamped_dark_clearing_settles_with_massive_whales_on_l1() {
+    let c = cluster_with(
+        (4, 1),
+        |o| {
+            o.execution = L1ExecutionKind::in_room(solana_squared_node::cli::ROOM);
+            o.zero_leak_clearing = true;
+        },
+        |_| (),
+    );
+    assert!(c.manifest.genesis_pool.as_ref().unwrap().zero_leak_clearing);
+    for i in 0..4 {
+        let p = c.made.keys_dir.join(format!("committee-{i}.flow-zl.key"));
+        let meta = std::fs::metadata(&p).expect("per-seat zero-leak dealer stock exists");
+        assert!(meta.len() > 32, "stock file populated for seat {i}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "seat {i} stock file must be 0600");
+        }
+    }
+
+    let mut s = Sim::new(&c, 23, 0, None);
+    s.until("initial deposits settle on proof-settled L1", 240_000, |s| s.open().is_some() && s.vault().seq >= 1);
+
+    let (mut buyer, mut seller, mut buy_whale, mut sell_whale, mut buyer2, mut seller2) = (
+        ProofTrader::new(11),
+        ProofTrader::new(12),
+        ProofTrader::new(13),
+        ProofTrader::new(14),
+        ProofTrader::new(15),
+        ProofTrader::new(16),
+    );
+    let (usd, ladder) = {
+        let env = s.sequencer().unwrap().env();
+        let p = env.pool.as_ref().unwrap();
+        (p.shielded.asset, p.ladder)
+    };
+    for t in [&mut buyer, &mut seller, &mut buy_whale, &mut sell_whale, &mut buyer2, &mut seller2] {
+        let id = s.submit(MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) });
+        reply_of(&mut s, id).unwrap();
+        t.scan(&s);
+    }
+    let exact_amt = |side: FlowSide, tick: u8, target: u64| -> u64 {
+        let col = ladder.collateral(side, tick).unwrap();
+        (target / col).max(1) * col
+    };
+
+    // Submit all 4 orders into the same batch: crossing pair + two massive off-tick resting whales!
+    let (buy_act, buy_cap) = buyer.flow_order(&s, FlowSide::Buy, exact_amt(FlowSide::Buy, 80, SOL / 2), 80);
+    let (sell_act, sell_cap) = seller.flow_order(&s, FlowSide::Sell, exact_amt(FlowSide::Sell, 50, 100_000_000), 50);
+    let (bw_act, bw_cap) = buy_whale.flow_order(&s, FlowSide::Buy, exact_amt(FlowSide::Buy, 12, 4 * SOL), 12);
+    let (sw_act, sw_cap) = sell_whale.flow_order(&s, FlowSide::Sell, exact_amt(FlowSide::Sell, 118, 800_000_000), 118);
+
+    let ids = [buy_act, sell_act, bw_act, sw_act].map(|a| s.submit(a));
+    let replies: Vec<Value> = ids.into_iter().map(|id| reply_of(&mut s, id).unwrap()).collect();
+    for r in &replies {
+        assert!(r["money"].is_string() && r["goods"].is_string(), "{r}");
+    }
+
+    // ZERO 256-tick FlowBatchShares were EVER sent by ANY committee seat on the wire!
+    assert!(s.audit.shares.is_empty(), "zero-leak mode must NEVER transmit raw 256-tick shares: {:?}", s.audit.shares);
+
+    let cleared = s.sequencer().unwrap().head().unwrap().cleared.clone().expect("zero-leak batch cleared");
+    let summary = cleared.flow_curve.as_ref().expect("flow summary present");
+    assert_eq!((cleared.filled, summary.order_count), (4, 4));
+    assert!(summary.matched_lots > 0);
+    assert!(summary.buy_demand_by_tick.is_empty(), "published summary must have ZERO off-tick buy depth");
+    assert!(summary.sell_supply_by_tick.is_empty(), "published summary must have ZERO off-tick sell depth");
+
+    let clear = FlowClear {
+        tick: replies[0]["clearing_tick"].as_u64().unwrap() as u8,
+        price: replies[0]["price"].as_str().unwrap().parse().unwrap(),
+        size: replies[0]["size"].as_str().unwrap().parse().unwrap(),
+        k_buy: replies[0]["k_buy"].as_u64().unwrap(),
+        k_sell: replies[0]["k_sell"].as_u64().unwrap(),
+    };
+    assert_eq!(clear.tick, summary.clearing_tick);
+    assert!(clear.tick >= 50 && clear.tick <= 80, "clearing tick {}", clear.tick);
+
+    // Wait for L1 proof-vault settlement!
+    let cleared_seq = cleared.seq;
+    s.until("zero-leak Op::Flow batch settles on proof-settled L1 vault", 360_000, |s| s.vault().seq > cleared_seq);
+    assert!(s.vault().seq > cleared_seq);
+    assert!(!s.vault().frozen);
+
+    let (money_id, goods_id) = (amm::note_asset(NATIVE), amm::note_asset(usd));
+    let find_cm = |notes: &[Owned], cm: &[u8; 32]| -> u64 {
+        notes.iter().find(|o| o.note.commitment() == *cm).expect("decrypted payout note").note.amount
+    };
+    for (idx, (trader, cap)) in [(&mut buyer, &buy_cap), (&mut seller, &sell_cap), (&mut buy_whale, &bw_cap), (&mut sell_whale, &sw_cap)]
+        .into_iter()
+        .enumerate()
+    {
+        let before = trader.notes.len();
+        trader.scan(&s);
+        let added = &trader.notes[before..];
+        let exp = cap.mint(&clear, &money_id, &goods_id).unwrap();
+        assert_eq!(find_cm(added, &exp.money.commitment()), exp.money.amount, "trader {idx} money");
+        assert_eq!(find_cm(added, &exp.goods.commitment()), exp.goods.amount, "trader {idx} goods");
+        if idx == 2 {
+            assert_eq!((exp.money.amount, exp.goods.amount), (cap.amount, 0), "buy whale gets 100% refund");
+        } else if idx == 3 {
+            assert_eq!((exp.money.amount, exp.goods.amount), (0, cap.amount), "sell whale gets 100% refund");
+        } else {
+            assert!(exp.goods.amount > 0 || exp.money.amount > 0);
+        }
+    }
+
+    // Live threshold failover: seat 0 drops every `ZeroLeakClearingReply` after voting to lock!
+    // The sequencer must detect the silent seat on `[0, 1, 2]`, rotate to `[1, 2, 3]` with fresh
+    // dealer-split preprocessing stock, clear batch 2 with ZERO raw shares sent, and settle on L1!
+    s.cuts.push(Box::new(|from, _, m| {
+        from == PeerId::Committee(0) && matches!(m, WireMsg::ZeroLeakClearingReply { .. })
+    }));
+    let (buy2_act, _) = buyer2.flow_order(&s, FlowSide::Buy, exact_amt(FlowSide::Buy, 80, SOL / 4), 80);
+    let buy2_id = s.submit(buy2_act);
+    assert_eq!(reply_of(&mut s, buy2_id).unwrap()["waits"], true, "single order must rest without opening alone");
+    let (sell2_act, _) = seller2.flow_order(&s, FlowSide::Sell, exact_amt(FlowSide::Sell, 50, 50_000_000), 50);
+    let sell2_id = s.submit(sell2_act);
+    let r2 = reply_of(&mut s, sell2_id).unwrap();
+    assert!(r2["money"].is_string() && r2["goods"].is_string(), "{r2}");
+    assert!(s.audit.shares.is_empty(), "failover zero-leak batch must also transmit ZERO raw shares");
+    let cleared2 = s.sequencer().unwrap().head().unwrap().cleared.clone().expect("failover batch cleared");
+    assert_eq!((cleared2.filled, cleared2.flow_curve.as_ref().unwrap().order_count), (2, 2));
+    assert!(cleared2.seq > cleared_seq);
+    assert!(cleared2.flow_curve.as_ref().unwrap().buy_demand_by_tick.is_empty());
+    s.until("failover zero-leak batch settles on proof-settled L1 vault", 360_000, |s| s.vault().seq > cleared2.seq);
+    assert!(s.vault().seq > cleared2.seq && !s.vault().frozen);
+    s.cuts.clear();
+
+    s.audit.honest_are_clean(&s.com, 0, c.manifest.ticket_bits);
+    println!(
+        "zero-leak proof-settled L1 flow E2E + failover GREEN: batch1={cleared_seq}, batch2={}, tick={}, matched_lots={}, raw_shares_sent=0, l1_seq={}",
+        cleared2.seq, clear.tick, summary.matched_lots, s.vault().seq
+    );
+}
+
 /// Kept scenarios with private orders, where L1 settles by proofs in the room of every network that `keygen` makes: each member makes each batch again, and what it writes is what is proved. A storm of
 /// fifteen batches takes two minutes, nearly all of it the proofs.
 #[test]
