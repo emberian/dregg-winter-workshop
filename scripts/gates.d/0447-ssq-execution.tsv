@@ -1,1 +1,2 @@
 ssq-execution	solana-squared-runtime	lib	-	sbpf_proved::	heavy	GATE_GB=32	--test-threads=1
+ssq-execution	solana-squared-runtime	lib	last-proof	sbpf_proved::tests_settle::a_forced_run_of_the_counter_settles_by_its_last_proof	heavy	GATE_GB=48 DSIG_PIN=0 RAYON_NUM_THREADS=8	--ignored --exact --nocapture --test-threads=1

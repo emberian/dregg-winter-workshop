@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Real-path end-to-end LiteSVM settlement and one-word-changed refusal test:
-//!   `OP_ENQUEUE` (native forced public counter +7) -> `PostedRun::replay` -> `Batch::call`
-//!   -> `Stretch::prove` (slot-5 joined child) -> `ClosingBook::run` (altered counter +8 refused)
-//!   -> `ClosingBook::prove_child` -> `CustodyWrap::run` (`SettleStatementV3`)
-//!   -> external decider (`last_proof.so` / `ssqbdec1`) + `vault_node.so` `OP_SETTLE`:
-//!      * with one word changed (in `post_root` proof frame, `instance_id`, `pre_root`,
-//!        `consumed_inbox_chain`, or `consumed_to`): REFUSED; vault root unchanged
-//!      * unchanged: SETTLED; vault advances to `batch_10.ledger().root()` and `consumed_seq == 1`.
+//! One forced message that adds 7 to a counter, from `OP_ENQUEUE` to `OP_SETTLE` in LiteSVM: the run, the batch, the evidence
+//! book's proof of the run, the closing book, the custody span book and its last proof, which `last_proof_span.so` checks.
+//! A proof of a run that adds 8 is refused by the closing book, the last proof with one word of its statement changed by
+//! `last_proof_span.so`, and a receipt for another state, chain or count of the queue by `vault_node.so`.
+//!
+//! `solana-squared-node/tests/emberdancer_proved_counter_vault_settle.rs` does this for a block that emberdancer ran.
 
 use super::load;
 use crate::cli::{KeygenOptions, bootstrap_l1_with_verifier, generate_cluster_configs};
 use crate::config::L1ExecutionKind;
 use crate::l1::{
-    InMemoryLiteSvmL1,
+    CustodySpanProver, InMemoryLiteSvmL1,
     clean::{self, Kind},
 };
 use crate::vault_program;
@@ -20,80 +18,38 @@ use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::{
     bridge_vault as vault,
     claim_run::{TOKEN, dg},
-    field::Ext3,
     keccak::HostKeccak256,
     ledger_run,
-    ssqbdec1::Circuit,
 };
 use panzk_zkvm::{
     sbpf_zk_exec::cpi::{Programs, RENT, Reserved},
-    sem_vm::{SemOutcome, SemTileCounts, SemVmProgram},
+    sem_vm::{SemTileCounts, SemVmProgram},
     solana_slot::account_proof::AccountInfoSnapshot as Image,
     solana_squared::{
         evidence::{self, Aside, Chain, Instruction},
         solana_key,
         step::{
             Batch, Ledger, StepError,
-            closed::Opening,
+            closed::{Opening, custody_span::CustodySpan},
             closing::{ClosingBook, Shown, closing_book},
             fold::Keys,
-            sbpf_closing::{Engine, Executed, custody::CustodyWrap, with_execution},
+            sbpf_closing::{Engine, Executed, with_execution},
             sbpf_evidence_book::{self, PostedRun, Stretch},
         },
     },
     verifier_machine::Descriptor,
 };
-use sha2::{Digest as _, Sha256};
 use solana_address::Address as Pubkey;
 use solana_instruction::{AccountMeta, Instruction as SolInstruction};
 use solana_keypair::Keypair;
 use solana_signer::Signer as _;
-use std::{fs, path::PathBuf};
+use std::{fs, path::{Path, PathBuf}};
 
 const ZERO: [u64; 4] = [0; 4];
 
 const PROGRAM: [u8; 32] = [0xc0; 32];
 const COUNTER: [u8; 32] = [0xc1; 32];
-const DECIDER_STATE: usize = vault::VERIFIED_RECEIPT_V3_MIN_LEN;
 const HEAVY_UNITS: u32 = 1_400_000;
-
-fn sha256(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
-}
-
-fn u64_at(bytes: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8 bytes"))
-}
-
-fn weight(j: usize) -> Ext3 {
-    Ext3([1 + j as u64, 3, 5])
-}
-
-/// Real SSQBDEC1 circuit constraining all 32 public frame words via the binary tower polynomial check.
-fn transport_circuit() -> Circuit {
-    let mut m = [[Ext3::ZERO; 256]; 4];
-    for j in 0..32 {
-        m[j / 16][4 * (2 * j + 1) + 2] = weight(j);
-    }
-    m[2][2] = Ext3::ONE;
-    m[0][3] = Ext3::ONE;
-    m[1][3 + 4] = Ext3::ONE;
-    m[2][3 + 8] = Ext3::ONE;
-    m[3][3] = Ext3::ONE;
-    Circuit(m)
-}
-
-fn transport_witness(frame: &[u8; 256]) -> [Ext3; 32] {
-    let word = |j| Ext3([u64_at(frame, 8 * j), 0, 0]);
-    let mut half = [Ext3::ZERO; 2];
-    for j in 0..32 {
-        half[j / 16] += weight(j) * word(j);
-    }
-    let mut w = [Ext3::ZERO; 32];
-    w[0] = half[0] * half[1];
-    w[1] = w[0] * word(0) + Ext3::ONE;
-    w
-}
 
 fn image(pubkey: [u8; 32], owner: [u8; 32], data: Vec<u8>) -> Image {
     Image {
@@ -151,7 +107,8 @@ fn assert_vault_refuses_settle(
 }
 
 #[test]
-fn counter_enqueue_close_wrap_and_litesvm_op_settle_refuses_altered_word() {
+#[ignore = "a last proof of 2^19: 40 GB"]
+fn a_forced_run_of_the_counter_settles_by_its_last_proof() {
     let dir = tempfile::tempdir().unwrap();
     let mut made = generate_cluster_configs(&KeygenOptions {
         pool: false,
@@ -191,19 +148,17 @@ fn counter_enqueue_close_wrap_and_litesvm_op_settle_refuses_altered_word() {
 
     let m = &mut made.manifest;
     m.genesis_ledger_hex = hex::encode(before_ledger.to_snapshot_bytes());
-    let batch_circuit = transport_circuit();
-    let mut escape_circuit = transport_circuit();
-    escape_circuit.0[3][0] = Ext3([1, 0, 0]);
     let p = m.custody.as_mut().unwrap();
-    p.batch_circuit = batch_circuit.key_id(sha256);
-    p.escape_circuit = escape_circuit.key_id(sha256);
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts");
+    let sem_vm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm");
+    let prover = CustodySpanProver::read(&sem_vm, &artifacts, p.decider).expect("scripts/emit-all solift/last-proof-custody-span");
+    (p.batch_circuit, p.escape_circuit) = (prover.last.circuit_name(), [0xE3; 32]);
     p.allow_forced_public_tx = true;
+    let (decider, circuit) = (p.decider, p.batch_circuit);
 
-    let verifier = vault_program::decider_of(None)
-        .unwrap()
-        .expect("emit solift/decider");
+    let verifier = fs::read(artifacts.join("last_proof_span.so")).expect("scripts/emit-all solift/last-proof-custody-span");
     let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(&verifier))
-        .expect("bootstrap clean vault_node.so + external decider in LiteSVM");
+        .expect("open the vault beside last_proof_span.so in LiteSVM");
     let vault_addr = l.vault_address;
     assert_eq!(l.head().unwrap().state, ledger_run::bytes(&before_ledger.root()));
 
@@ -297,7 +252,7 @@ fn counter_enqueue_close_wrap_and_litesvm_op_settle_refuses_altered_word() {
         chain: live_rec.chain,
     };
 
-    // 2. Real off-chain execution, step child, joined slot-5 child, ClosingBook R19 (with altered-counter refusal), and CustodyWrap.
+    // 2. Real off-chain execution, step child, joined slot-5 child, the closing book on both.
     let run_7 = PostedRun::replay(&chain, &msg_7, &before_imgs, &aside, 0).expect("replay +7");
     let run_8 = PostedRun::replay(&chain, &msg_8, &before_imgs, &aside, 0).expect("replay +8");
     assert_eq!(run_7.after()[1].data[32..], 10u64.to_le_bytes());
@@ -382,118 +337,50 @@ fn counter_enqueue_close_wrap_and_litesvm_op_settle_refuses_altered_word() {
         .unwrap();
     assert!(closed_child.claims.is_empty());
 
-    // Advance LiteSVM past force_window so permissionless CustodyWrap (proved_committee_root = 0) settles.
+    // No committee signs, so the vault waits for its force window.
     let head_before = l.head().unwrap();
     l.warp_slots(head_before.force + 1).unwrap();
     let ref_slot = l.head().unwrap().slot;
-
-    let wrap_records = [dep_wire_rec, wire_rec];
-    let wrap = CustodyWrap {
-        before: &before_ledger,
-        opening,
-        vault: vault_addr,
-        records: &wrap_records,
-        previous: [0; 32],
-        reference_slot: ref_slot,
-        child: &closed_child,
-    };
-    let stmt = wrap.statement().expect("CustodyWrap statement");
-    if let Some(wrap_path) = std::env::var_os("SSQ_CUSTODY_WRAP_BOOK") {
-        let wrap_vm = SemVmProgram::from_lean_state_book_bytes(&fs::read(wrap_path).unwrap()).unwrap();
-        let wrap_exec = wrap.run(&wrap_vm, &keys).expect("CustodyWrap::run");
-        assert_eq!(wrap_exec.statement.outcome, SemOutcome::Ok);
-        assert_eq!(wrap_exec.statement.settled_root, batch_10.ledger().root());
-    }
+    let records = vec![dep_wire_rec, wire_rec];
+    let span = CustodySpan::new(closed_child, vault_addr, opening, &before_ledger, records, [0; 32], ref_slot).expect("a closed batch is a span");
+    let stmt = span.statement();
     assert_eq!(stmt.consumed_inbox_chain, live_rec.chain);
     assert_eq!(stmt.consumed_to, 2);
+    assert_eq!(stmt.post_root, ledger_run::bytes(&batch_10.ledger().root()));
+    let frame = clean::Frame { batch: 0, statement: stmt, rotation: None };
+    let proof = l.prove_custody_span(&frame, &span, prover.book, &prover.keys, &prover.last, [0x66; 32]).expect("the last proof");
 
-    let frame = clean::Frame {
-        batch: 0,
-        statement: stmt,
-        rotation: None,
-    };
-    let good_proof = l
-        .prove_decider_settlement(&frame, &batch_circuit, &transport_witness(&frame.bytes()))
-        .expect("prove SSQBDEC1 settlement");
+    // The state after a run that adds 8, under the proof of one that adds 7.
+    let mut altered = proof.bytes.clone();
+    altered[64..96].copy_from_slice(&ledger_run::bytes(&batch_11.ledger().root()));
+    let err = l.verify_batch_with(&altered, proof.state, (proof.program, proof.circuit)).unwrap_err();
+    assert!(err.contains("verifier phase"), "{err}");
+    assert_eq!(l.head().unwrap().state, ledger_run::bytes(&before_ledger.root()));
 
-    // 3a. Refusal in LiteSVM with ONE WORD CHANGED in post_root inside the proof frame handed to decider:
-    //     cannot mint a VerifiedReceipt for an altered counter root.
-    {
-        let mut altered_proof = good_proof.clone();
-        // Words 8..12 (bytes 64..96) are post_root in SettleStatementV3::to_bytes().
-        let w = u64_at(&altered_proof, 64) ^ 1;
-        altered_proof[64..72].copy_from_slice(&w.to_le_bytes());
-        let err = l
-            .verify_external(&altered_proof, DECIDER_STATE, false)
-            .expect_err("external decider must refuse proof with one post_root word changed");
-        assert!(
-            !err.contains("invalid statement, proof or verifier size"),
-            "expected on-chain decider refusal, got client preflight error: {err}"
-        );
-        assert_eq!(l.head().unwrap().state, ledger_run::bytes(&before_ledger.root()));
-    }
-
-    // 3b. Refusal in LiteSVM OP_SETTLE on vault_node.so with ONE WORD CHANGED in a verified statement:
-    //     test pre_root (311), consumed_inbox_chain (321), and consumed_to (315) on-chain at OP_SETTLE,
-    //     plus wrong instance_id refused before minting a receipt for this vault.
+    // Receipts laid where the verifier's would be, as no proof makes them: what the vault itself compares.
     let inbox_last = Pubkey::find_program_address(
         &[vault::INBOX_V3_SEED, &vault_addr, &1u64.to_le_bytes()],
         &Pubkey::new_from_array(l.program_id),
     )
     .0
     .to_bytes();
-    let pin = batch_circuit.key_id(sha256);
-    {
-        let mut wrong_vault_stmt = stmt;
-        wrong_vault_stmt.instance_id[0] ^= 1;
-        let bad_frame = clean::Frame {
-            batch: 0,
-            statement: wrong_vault_stmt,
-            rotation: None,
-        };
-        let bad_bytes = bad_frame.bytes();
-        let bad_proof = batch_circuit
-            .prove(sha256, pin, &bad_bytes, &transport_witness(&bad_bytes))
-            .expect("prove wrong-vault statement");
-        assert!(l.verify_external(&bad_proof, DECIDER_STATE, false).is_err());
-    }
-    let mutations: [(&str, fn(&mut vault::SettleStatementV3), u32); 3] = [
-        ("pre_root word 0", |s| s.pre_root[0] ^= 1, 311),
-        ("consumed_inbox_chain word 0", |s| s.consumed_inbox_chain[0] ^= 1, 321),
-        ("consumed_to + 1", |s| s.consumed_to += 1, 315),
+    let mutations: [(&str, fn(&mut vault::SettleStatementV3), u32); 4] = [
+        ("the vault", |s| s.instance_id[0] ^= 1, 309),
+        ("the state before", |s| s.pre_root[0] ^= 1, 311),
+        ("the queue's chain", |s| s.consumed_inbox_chain[0] ^= 1, 321),
+        ("the queue's count", |s| s.consumed_to += 1, 315),
     ];
-    for (label, mutate, expected_check) in mutations {
-        let mut bad_stmt = stmt;
-        mutate(&mut bad_stmt);
-        let bad_frame = clean::Frame {
-            batch: 0,
-            statement: bad_stmt,
-            rotation: None,
-        };
-        let bad_bytes = bad_frame.bytes();
-        let bad_proof = batch_circuit
-            .prove(sha256, pin, &bad_bytes, &transport_witness(&bad_bytes))
-            .expect("prove mutated statement for vault-level refusal check");
-        let receipt_at = l
-            .verify_external(&bad_proof, DECIDER_STATE, false)
-            .expect("decider mints receipt for mutated statement");
-        assert_vault_refuses_settle(&l, &payer_kp, receipt_at, inbox_last, expected_check);
-        l.close_receipt(receipt_at).unwrap();
+    for (i, (label, mutate, check)) in mutations.into_iter().enumerate() {
+        let mut bad = stmt;
+        mutate(&mut bad);
+        let at = [0x90 + i as u8; 32];
+        l.rpc.put(&at, &decider, bad.to_verified_receipt(&circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
+        assert_vault_refuses_settle(&l, &payer_kp, at, inbox_last, check);
         let h = l.head().unwrap();
-        assert_eq!(
-            (h.batch, h.consumed, h.state),
-            (0, 0, ledger_run::bytes(&before_ledger.root())),
-            "vault must remain unsettled after refused {label}"
-        );
+        assert_eq!((h.batch, h.consumed, h.state), (0, 0, ledger_run::bytes(&before_ledger.root())), "{label}");
     }
 
-    // 4. Unchanged statement: SETTLED by real last_proof.so + vault_node.so OP_SETTLE in LiteSVM!
-    let _ = l
-        .verify_and_settle(&frame, &good_proof, DECIDER_STATE)
-        .expect("unchanged counter=10 statement must settle in LiteSVM");
+    l.settle_custody_span(&frame, &proof).expect("the run that adds 7 settles");
     let settled = l.head().unwrap();
-    assert_eq!(
-        (settled.batch, settled.consumed, settled.state),
-        (1, 2, ledger_run::bytes(&batch_10.ledger().root()))
-    );
+    assert_eq!((settled.batch, settled.consumed, settled.state), (1, 2, ledger_run::bytes(&batch_10.ledger().root())));
 }

@@ -644,7 +644,7 @@ impl FoldedCustodySpan<'_> {
         &self.child
     }
 
-    /// For the runtime's `prove_wired_decider_settlement`. Frame::bytes is
+    /// A proof of `wired_decider.so`, which no network vault takes. Frame::bytes is
     /// the statement alone. The L1 counter is not the L2 job sequence.
     pub fn wired_frame(&self, key: &WiredProverKey, approval: &custody::Approval) -> Result<[u8; 256], String> {
         let job = self.job;

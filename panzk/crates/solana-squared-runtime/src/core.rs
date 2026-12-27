@@ -623,7 +623,7 @@ pub(crate) fn vault_json(l: &L1VaultSnapshot, now: u64, settled: Option<&Ledger>
     });
     let left = |at: u64| at.saturating_sub(now);
     json!({
-        "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "staked": l.staked, "bonded": l.bonded, "convicted": l.convicted,
+        "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "allow_forced_public_tx": l.allow_forced_public_tx, "staked": l.staked, "bonded": l.bonded, "convicted": l.convicted,
         "wind_slots_left": l.freezes_after().filter(|_| !l.frozen).map(left),
         // At zero anybody's proof settles a batch that takes the oldest entry in, without the committee's word.
         "force_slots_left": l.forced_after().map(left),

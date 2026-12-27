@@ -61,7 +61,7 @@ theorem cap_depth (size : p.k = C.k) (plan : p ∈ [plan6, plan7, plan8] ∨ Mul
     change 1 ≤ (q.rounds[0]!).D ∧ (q.rounds[0]!).D ≤ 27 ∧
       5 + q.k ≤ (q.rounds[0]!).D ∧ q.fixed.cap ≤ (q.rounds[0]!).D
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-    rcases hq with rfl | rfl | rfl | rfl <;> decide +kernel
+    rcases hq with rfl | rfl | rfl | rfl | rfl <;> decide +kernel
 
 /-- The fixed cap that the query code reads at the end of the root table has
 exactly the specified number of nodes, and the node at each index is the

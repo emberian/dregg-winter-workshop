@@ -50,7 +50,7 @@ private theorem dimensions (hp : ClosingFrame.Listed p) :
   rw [he]
   change 0 < q.rounds.length ∧ q.bound q.rounds.length + q.fin = q.n
   simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel
 
 private theorem final_phases (p : Plan) (I : Bytes) (W : Words) (d : Block) (s : Opening.VSt Ext)
     (k : Nat) :

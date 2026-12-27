@@ -213,7 +213,7 @@ private theorem projected {p : Plan} (hp : ClosingFrame.Listed p) :
   apply eq_of_beq
   generalize p.cols = cols
   simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
 
 attribute [local irreducible] runV mainSteps claimState
 
@@ -300,7 +300,7 @@ private theorem frame {p : Plan} (hp : ClosingFrame.Listed p) :
   rw [he]
   generalize p.cols = cols
   simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
 
 theorem initial_at_listed {p : Plan} (hp : ClosingFrame.Listed p) (cap : ByteArray) (I : Bytes) :
     let t := startState p cap I

@@ -466,7 +466,8 @@ def main (args : List String) : IO Unit :=
   match args with
   | [dir] => emit dir
   | [dir, "custody"] => emit dir (some .custody)
-  | _ => throw (IO.userError "usage: ssq-lastproof-emit <dir> [custody]")
+  | [dir, "custody-span"] => emit dir (some .custodySpan)
+  | _ => throw (IO.userError "usage: ssq-lastproof-emit <dir> [custody|custody-span]")
 
 #assert_std_axioms isCall_sound Hashing.chain_of_ok Hashing.rows_ok Hashing.placed_alone transcript_of_hashed trees_of_hashed main
 

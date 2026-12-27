@@ -9,7 +9,7 @@ import SolanaLift.Whole.KnownRead
 
 Read the source operands at their point of use. Flatten the call to the
 hashing function in exactly the same way as the defined-read check. The
-kernel checks the order and kinds of the updates on the four cut schedules,
+kernel checks the order and kinds of the updates on the cut schedules,
 including both choices for the column layout. No check reads the resulting
 accumulator or the final comparison.
 -/
@@ -146,7 +146,7 @@ private theorem static (q : Plan) (hq : q ∈ plans)
     kinds (Sections.EndCheck.weight p) (emitted p name) = schedule p := by
   dsimp only
   simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨x, y⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨x, y⟩ <;> kernel_rfl
 
 attribute [local irreducible] mainSteps runV beforeClose weightAddr
 

@@ -67,7 +67,7 @@ private theorem ordinary_calls (p : Plan) (cap : ByteArray) (hp : MultiPlan p) :
     obtain ⟨q, hq, e⟩ := hp
     rw [e]
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-    rcases hq with rfl | rfl | rfl | rfl <;> first | exact .inl rfl | exact .inr rfl
+    rcases hq with rfl | rfl | rfl | rfl | rfl <;> first | exact .inl rfl | exact .inr rfl
   unfold pieceCodes
   generalize pieces p cap = ps at len ⊢
   have hn : (circuitName p cap).length = 4 := by simp [circuitName]
@@ -89,7 +89,7 @@ private theorem tailOk_of_plan (p : Plan) (cap : ByteArray) (hp : MultiPlan p) :
   generalize p.cols = cols at e
   subst p
   simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨l, r⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨l, r⟩ <;> kernel_rfl
 
 private theorem query_checks (p : Plan) (cap : ByteArray) (hp : MultiPlan p) :
     ((built p cap false).1.1.all codeChecked && [roundF (p.nch + 1), roundF 5, shiftF].all codeChecked) = true := by

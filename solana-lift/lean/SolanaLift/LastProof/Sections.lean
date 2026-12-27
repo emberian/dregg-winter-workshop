@@ -289,7 +289,7 @@ theorem supported (p : Plan) (hp : p ∈ plans) (cols : Option (Nat × Nat)) (cu
   apply emitted
   change p.nch ≤ 12
   simp only [plans, List.mem_cons, List.mem_nil_iff, or_false] at hp
-  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
 
 /-- The hash part at this index really is installed in the emitted function table. -/
 theorem hash_installed (p : Plan) (cap : ByteArray) (hk : p.nch ≤ 12) :
@@ -361,7 +361,7 @@ open PanZk.Zkvm.LastProofSteps (pubOf)
 They also discharge their own read obligations starting from an ok state. -/
 private theorem hash_frame (E : Env) (I : Bytes) (p : Plan) (σ : VSt) (d : List UInt8)
     (h1 : σ.elts cellsN = some (natToRing 1)) (h0 : σ.elts (cellsN + 24) = some (natToRing 0))
-    (hd : σ.dig = d) (hk : p.k ≤ 18) (hf : colAddr p + 24 ≤ 2 ^ 64)
+    (hd : σ.dig = d) (hk : p.k ≤ 19) (hf : colAddr p + 24 ≤ 2 ^ 64)
     (σ' : VSt) (he : runS (Step.val E I) (hashSteps p) σ = σ') :
     (σ.ok → σ'.ok) ∧ σ'.pool = σ.pool ∧
     σ'.dig = afterHash p I d ∧

@@ -155,20 +155,10 @@ pub fn decider_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
     load(named, DECIDER_SO_ENV, artifact("decider.so"))
 }
 
-/// Load the sparse-wired `GF(2^192)` `MosaicPCS` verifier emitted by
-/// `scripts/emit-all solift/wired-decider` (`SSQBWIR1`, `10 <= k <= 18`).
-pub fn wired_decider_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
-    let bytes = load(named, LAST_PROOF_SO_ENV, artifact("wired_decider.so"))?;
-    if let Some(so) = &bytes {
-        check_network_verifier(so)?;
-    }
-    Ok(bytes)
-}
-
-/// Refuse known forgeable 4-row (`gateVars = 2`) `SSQBDEC1` demo circuit key IDs (F1):
-/// four quadratic equations over 32 free witness words admit a trivial witness for every 256-byte
-/// `RootPublicFrame`, so neither `recursive::four_row_demo_key_id()` nor Lean's
-/// `frameFixtureCircuit` may ever authorize a custody vault's settlement or frozen escape.
+/// Refuse the circuits that are for tests: whoever has their rows can compute a private witness for any 256-byte frame, so a
+/// receipt under one of them says nothing, neither of a batch nor of a way out. They are the two four-row circuits of `decider.so`
+/// (`recursive::four_row_demo_key_id`, Lean's `frameFixtureCircuit`) and the circuits of `wired_decider.so` that
+/// `solift/wired-rows` writes.
 pub fn check_circuit_id(id: &[u8; 32]) -> Result<(), String> {
     use sha2::{Digest as _, Sha256};
     let sha = |b: &[u8]| -> [u8; 32] { Sha256::digest(b).into() };
@@ -183,18 +173,23 @@ pub fn check_circuit_id(id: &[u8; 32]) -> Result<(), String> {
                 .into(),
         );
     }
+    if dsig_solana_wire::ssqbdec2::is_fixture_key(id) {
+        return Err("a test circuit of wired_decider.so (solift/wired-rows) cannot authorize a custody vault: anybody can prove any statement under it".into());
+    }
     Ok(())
 }
 
-/// The four-row decider verifies a relation over the public frame. Its
-/// receipt alone does not certify ledger execution. Refuse this executable
-/// (both exact/padded `decider.so` and any recompiled `SSQBMOS2` `gateVars = 2` ELF)
-/// for every key, including both demonstration circuits. ProgramData can
-/// have trailing space after the ELF.
+/// Refuse the verifiers that no circuit of a network is written for. `decider.so` checks a four-row relation over the public
+/// frame. `wired_decider.so` checks any circuit of its form, and the only ones there are, are for tests ([`check_circuit_id`]).
+/// Neither receipt says that a ledger did anything. A program is told by its bytes, and one built again by the word that
+/// its circuits' names start with. ProgramData can have trailing space after the ELF.
 pub(crate) fn check_network_verifier(so: &[u8]) -> Result<(), String> {
     let decider = include_bytes!("../../../../dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so");
     if so.starts_with(decider) || dsig_solana_wire::ssqbdec1::elf_has_four_row_domain(so) {
         return Err("the four-row SSQBDEC1 program cannot authorize a network vault by itself".into());
+    }
+    if dsig_solana_wire::ssqbdec2::elf_has_wired_domain(so) {
+        return Err("wired_decider.so (SSQBWIR1) has no circuit but those for tests, and cannot be a network's verifier: last_proof.so or last_proof_span.so is".into());
     }
     // The vault in Rust, also as it is built to check last proofs itself, and the program that checks the proofs of private notes say which sources they are of.
     // The variable that names the verifier once named the first of them.
@@ -364,9 +359,6 @@ mod tests {
         assert!(check_network_verifier(&synthetic_rodata).unwrap_err().contains("SSQBDEC1"));
         let synthetic_lddw = [&b"\x7fELF____"[..], &dsig_solana_wire::ssqbdec1::FOUR_ROW_LDDW_MARKER, &[0; 32]].concat();
         assert!(check_network_verifier(&synthetic_lddw).unwrap_err().contains("SSQBDEC1"));
-        // Sparse-wired SSQBWIR1 verifier (k >= 10) is accepted!
-        let synthetic_wired = [&b"\x7fELF____"[..], b"SSQBWIR1", &[0; 32]].concat();
-        check_network_verifier(&synthetic_wired).unwrap();
         let wired = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so");
         assert!(last_proof_of(Some(&wired)).unwrap().is_some());
     }
@@ -417,6 +409,35 @@ mod tests {
             );
         }
         circuits_named(&make_m([9; 32], [10; 32], Vec::new())).unwrap();
+    }
+
+    /// Neither the circuits that `solift/wired-rows` writes nor the program that checks them can be a network's: not as the vault's circuit, nor as another of its batches',
+    /// nor as the way out of it, and not under the name of the last proof's program. A circuit of nobody's is the accepted one beside them.
+    #[test]
+    fn test_circuits_of_the_wired_verifier_open_no_vault() {
+        let programs = |batch: [u8; 32], escape: [u8; 32], more: Vec<([u8; 32], [u8; 32])>| NetworkManifest {
+            custody: Some(crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_verifiers: more, batch_circuit: batch, escape_circuit: escape, epoch_key_hash: [5; 32], force_window: 1, forced_fee: 0, seal_window_log2: 0, crossing: None, escape_verifier: None, allow_forced_public_tx: false }),
+            ..manifest(|_| {})
+        };
+        circuits_named(&programs([9; 32], [10; 32], vec![([7; 32], [8; 32])])).unwrap();
+        for (k, bad) in dsig_solana_wire::ssqbdec2::FIXTURE_KEYS {
+            assert_ne!(bad, [0; 32]);
+            for m in [programs(bad, [10; 32], vec![]), programs([9; 32], bad, vec![]), programs([9; 32], [10; 32], vec![([7; 32], bad)])] {
+                assert!(circuits_named(&m).unwrap_err().contains("wired_decider.so"), "k = {k}");
+            }
+        }
+        let wired = std::fs::read(artifact("wired_decider.so")).expect("scripts/emit-all solift/wired-decider");
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("last_proof.so");
+        // As it is, with the space that a deployed program may have after it, and another build of it.
+        for so in [wired.clone(), [&wired[..], &[0; 64]].concat(), [&b"\x7fELF____"[..], b"SSQBWIR1", &[0; 32]].concat()] {
+            std::fs::write(&named, so).unwrap();
+            assert!(last_proof_of(Some(&named)).unwrap_err().contains("SSQBWIR1"));
+            assert!(escape_of(Some(&named)).unwrap_err().contains("SSQBWIR1"));
+        }
+        // `wired-9.so` is of the last proof's family, and is no such program.
+        std::fs::copy(artifact("../../dsig-lastproof/artifacts/wired-9.so"), &named).unwrap();
+        last_proof_of(Some(&named)).unwrap().unwrap();
     }
 
     /// `SOLANA_SQUARED_LAST_PROOF_SO` was the vault in Rust built to check last proofs, and is the verifier beside Lean's vault. Whoever still names the first is told, and it

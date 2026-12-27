@@ -3845,6 +3845,20 @@ impl SemVmProgram {
         Ok((exec, st.allocs))
     }
 
+    /// Exercise a subroutine with its actual carry width, without interpreting its
+    /// return as a state-book receipt. Only tests can ask for the raw return and arena.
+    #[cfg(feature = "deterministic-testing")]
+    pub fn test_region(
+        &self, id: u64, args: [u64; 2], carry: &[u64], fuel: u64, arena: Vec<u64>,
+    ) -> Result<(SemOutcome, u64, Vec<u64>), SemVmError> {
+        if !arena.len().is_multiple_of(2) {
+            return Err(SemVmError::Execution("a partial arena cell".into()));
+        }
+        let mut state = ExecState::new(self.regions.len(), arena, None);
+        let (value, _, outcome) = self.exec_region(id, args[0], args[1], carry, fuel, &mut state)?;
+        Ok((outcome, value, state.arena_words))
+    }
+
     /// Run one enabled activation of `region_id` with every enabled effect performed, each call
     /// an activation of its own on an explicit stack of suspended lanes (so the depth of the
     /// calls is bounded by memory, not by the thread's stack). A lane ends callee-first; a chain

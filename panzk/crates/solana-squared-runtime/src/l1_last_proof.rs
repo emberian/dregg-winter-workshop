@@ -78,8 +78,14 @@ impl LastProver {
         Arc::ptr_eq(&self.key, &other.key)
     }
 
-    pub(crate) fn circuit_name(&self) -> Address {
+    /// The name of the circuit, which a vault is opened with and the program writes into its receipts.
+    pub fn circuit_name(&self) -> Address {
         self.key.name
+    }
+
+    /// The exact program and circuit that a custody vault must have registered.
+    pub(super) fn settle_key(&self) -> vault::SettleKeyV3 {
+        (self.program, self.key.name)
     }
 
     /// Whether this prover runs on the Vulkan GPU.

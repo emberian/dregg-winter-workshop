@@ -15,6 +15,7 @@ import SolanaLift.LastProof.Cap
 * `solana-lift-last-proof network ROWS DIR`: what a network whose vault takes this circuit's receipts is made with, both of one commitment:
   `DIR/last_proof.so`, the program, and `DIR/last_proof.name`, the 32 bytes in hex that it writes at byte 8 of a receipt (`circuitName`), which
   `keygen` puts into the vault.
+* `solana-lift-last-proof network-as ROWS OUT.so OUT.name` writes the same two files at explicit paths for another registered room.
 * `solana-lift-last-proof cap ROWS OUT`: that commitment alone. -/
 
 open SolanaLift.Asm SolanaLift.LastProof
@@ -78,8 +79,9 @@ def main (args : List String) : IO UInt32 := do
   | ["program", rows, out] => program rows out false
   | ["program", rows, out, "marks"] => program rows out true
   | ["network", rows, dir] => program rows s!"{dir}/last_proof.so" false s!"{dir}/last_proof.name"
+  | ["network-as", rows, outSo, outName] => program rows outSo false (some outName)
   | ["cap", rows, out] =>
     let some (p, C, H) ← planOf rows | return 1
     IO.FS.writeBinFile out (← capOf p C H)
     return 0
-  | _ => IO.eprintln "usage: solana-lift-last-proof plans OUT_DIR | program ROWS OUT.so [marks] | network ROWS DIR | cap ROWS OUT"; return 2
+  | _ => IO.eprintln "usage: solana-lift-last-proof plans OUT_DIR | program ROWS OUT.so [marks] | network ROWS DIR | network-as ROWS OUT.so OUT.name | cap ROWS OUT"; return 2

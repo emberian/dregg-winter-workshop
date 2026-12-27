@@ -268,7 +268,7 @@ private theorem room_for_errors {p : Plan} (hp : MultiPlan p) :
     let r := p.rounds[0]!
     let dim := p.n - r.k
     r.D ≤ 27 ∧ r.k = 6 ∧ (2 * 2^dim)^2 * 2^(r.D - dim) ≤ 2^(2*r.D) := by
-  have checks : [plan9, plan10, plan17, plan18].all (fun q =>
+  have checks : [plan9, plan10, plan17, plan18, plan19].all (fun q =>
       let r := q.rounds[0]!
       let dim := q.n - r.k
       decide (r.D ≤ 27 ∧ r.k = 6 ∧ (2 * 2^dim)^2 * 2^(r.D - dim) ≤ 2^(2*r.D))) = true := by

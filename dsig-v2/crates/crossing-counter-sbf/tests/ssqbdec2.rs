@@ -605,3 +605,30 @@ fn benchmark_wired_decider_vs_lastproof() {
         );
     }
 }
+
+/// The names in `FIXTURE_KEYS`, under which no vault is opened, are those of the rows that Lean emits today.
+fn pinned_names(most: u32) {
+    for (k, pinned) in ssqbdec2::FIXTURE_KEYS.into_iter().filter(|f| f.0 <= most) {
+        let id = WiredProverKey::new_with(&FastSha256, fixture::Fixture::load(k).circuit).unwrap().key_id;
+        println!("k = {k}: 0x{}", id.map(|b| format!("{b:02x}")).concat());
+        assert_eq!(id, pinned, "k = {k}");
+        assert!(ssqbdec2::is_fixture_key(&id));
+        let mut other = id;
+        other[0] ^= 1;
+        assert!(!ssqbdec2::is_fixture_key(&other));
+    }
+}
+
+/// The program that takes the test circuits is told by its domain word, which is in the emitted ELF.
+#[test]
+fn the_test_circuits_have_the_names_that_vaults_refuse() {
+    pinned_names(14);
+    assert!(ssqbdec2::elf_has_wired_domain(&wired_decider_bytes()));
+    assert!(!ssqbdec2::elf_has_wired_domain(&vault_node_bytes()));
+}
+
+#[test]
+#[ignore = "the keys of k = 17 and 18: three minutes"]
+fn every_test_circuit_has_the_name_that_vaults_refuse() {
+    pinned_names(18);
+}
