@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// A stranger trades on a network that settles by proof: one browser with nothing in it opens an account, brings SOL from Solana, takes a name,
+// swaps in the public pool, rests an offer in an order book that somebody else takes, and withdraws to an address on Solana that never held
+// anything. Then the proof of a withdrawal is kept from Solana, and of another it gets a damaged one: it pays neither until it has a good proof.
+//   node scripts/browser-network.mjs --markets --faulty-l1 node scripts/stranger-proof-trade-walk.mjs     (from a built page, see browser-gate.sh)
+//   DEMO_SITE=... DEMO_NODE=... node scripts/stranger-proof-trade-walk.mjs                                 (a network that runs; no control)
+// WALK_SHOTS=<dir> keeps pictures, a video and a trace. An act that the network does not prove is not done another way: it is not walked.
+// WALK_ALLOWS_UNPROVED=name,rest lets the walk end green without these two; one that is named there and is proved is red, so the list only shrinks.
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { watchChange } from "./kept-settlement.mjs";
+import { directoryProof } from "../src/lib/directory_proof.ts";
+import { base58 } from "../wallet-ext/src/wire.ts";
+import { announce, solanaKey, doneAgain, getJson, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
+import { base58 as name58, unbase58 } from "./l1-fault.mjs";
+
+const env = process.env, { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
+const SITE = env.DEMO_SITE?.replace(/\/+$/, ""), T = Number(env.DEMO_PATIENCE_MS ?? 300_000), shots = env.WALK_SHOTS;
+assert.ok(SITE, "DEMO_SITE names the network's front");
+const NODE = await readyNode(SITE, env.DEMO_NODE, T), FAULT = env.DEMO_L1_FAULT;
+if (shots) mkdirSync(shots, { recursive: true });
+const began = Date.now(), seconds = () => Number(((Date.now() - began) / 1000).toFixed(1)), walked = [], unwalked = {};
+let proving = 0;
+/** `waited`: seconds from the visitor's click to what it is for. `proving`: seconds more until Solana has the proof of it. */
+const step = (name, told) => { if ("batches" in told) told = { ...told, proving }; walked.push({ name, at: seconds(), ...told }); console.log(`${String(seconds()).padStart(6)} s  ${name}: ${JSON.stringify(told)}`); };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const until = async (what, f, within = T) => { for (const end = Date.now() + within; Date.now() < end; await sleep(200)) { const x = await f(); if (x) return x; } throw new Error(what + ": not within " + within / 1000 + " s"); };
+/** What the node says. For a moment after each batch it says to ask again. */
+const ask = async path => { for (let tries = 1; ; tries++) try { return await getJson(NODE + path); } catch (e) { if (tries === 20 || !/ask again|fetch failed/.test(e.message)) throw e; await sleep(400); } };
+const markets = () => ask("/markets");
+const sol = n => `${n / 1_000_000_000n}.${String(n % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "") + " SOL";
+
+// --- What Solana itself says ---
+const net = await ask("/network"), manifest = await ask("/manifest");
+const rpc = async (method, params) => {
+  const r = await (await fetch(net.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) })).json();
+  if (r.error) throw new Error(method + ": " + r.error.message);
+  return r.result;
+};
+const lamports = async at => BigInt((await rpc("getBalance", [at, { commitment: "confirmed" }])).value);
+const fresh = () => base58(Buffer.from(generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x, "base64url").toString("hex"));
+const program = name58(Buffer.from(manifest.program_id_hex, "hex")), vault = name58(Buffer.from(net.vault, "hex"));
+const SETTLE = 34, CHECK_SETTLE = 50;       // dsig_solana_wire::bridge_vault
+/** Every settlement that the vault took, read from its transactions: none may be without a check of a proof in the same transaction. The node's own word on how it settles is not asked. */
+async function settlements() {
+  const told = { settled: 0, last: -1n, refused: 0, bare: [] };
+  for (let before; ;) {
+    const page = await rpc("getSignaturesForAddress", [vault, { limit: 1000, commitment: "confirmed", ...(before && { before }) }]);
+    for (const { signature, err } of page) {
+      const { message: m } = (await rpc("getTransaction", [signature, { encoding: "json", commitment: "confirmed", maxSupportedTransactionVersion: 1 }])).transaction;
+      const data = m.instructions.filter(i => m.accountKeys[i.programIdIndex] === program).map(i => unbase58(i.data)), of = op => data.find(d => d[0] === op);
+      if (!of(SETTLE)) continue;
+      if (err) { told.refused++; continue; }
+      told.settled++;
+      if (!of(CHECK_SETTLE)) told.bare.push(signature);
+    }
+    if (page.length < 1000) return told;
+    before = page.at(-1).signature;
+  }
+}
+
+// --- The two browsers ---
+const browser = await chromium.launch(), people = [];
+async function person(who) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, ...(shots && who === "stranger" && { recordVideo: { dir: shots, size: { width: 1280, height: 900 } } }) });
+  if (shots && who === "stranger") await context.tracing.start({ screenshots: true, snapshots: true });
+  context.setDefaultTimeout(45_000);
+  await context.addInitScript(node => localStorage.setItem("solana2/node", node), NODE);
+  await context.addInitScript(openDialogs);
+  const page = await context.newPage(), wrong = [];
+  // The front closes a connection that says nothing for ten seconds. Chromium may give such a one to the page's socket for events, which then fails; the page opens another after a while.
+  let lost = 0;
+  page.on("websocket", ws => { let failed = false; ws.on("socketerror", () => { failed = true; lost = Date.now(); }); setTimeout(() => { if (!failed) lost = 0; }, 2_000); });
+  page.on("console", m => { if (m.type() === "error" && !optionalLine(m) && !/status of 4(00|29)|status of 503|WebSocket connection to .*\/ws' failed: .*ERR_SOCKET_NOT_CONNECTED/.test(m.text())) wrong.push(m.text()); });
+  page.on("pageerror", e => wrong.push(String(e)));
+  page.on("response", async r => { if (r.status() >= 400 && !(r.status() === 404 && optionalLook(r.url()))) { const line = `${new URL(r.url()).pathname} ${r.status()}: ${(await r.text().catch(() => "")).slice(0, 300)}`; if (!doneAgain(line)) wrong.push(line); } });
+  const p = { who, context, page, wrong, hears: () => lost === 0, go: hash => page.goto(SITE + "/#/" + hash), panel: name => page.getByRole("region", { name, exact: true }) };
+  p.failed = async () => { const bad = page.locator("main .outcome[data-is=failed]:not(:empty)"); if (await bad.count()) throw new Error(`${who}: the page says: ${await bad.first().innerText()}`); };
+  /** Press, and wait for what the page or the network then says. A failure on the page ends the wait. */
+  p.press = async (button, what, is) => {
+    await button.click();
+    const from = Date.now(), x = await until(`${who}: ${what}`, async () => { await p.failed(); return is(); });
+    p.waited = Number(((Date.now() - from) / 1000).toFixed(1));      // from the click to what the visitor waits for, without the settlement
+    return x;
+  };
+  p.shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
+  p.has = async () => await p.page.locator("p.balance").first().innerText({ timeout: 1_000 }).catch(() => "");
+  /** Open an account in the page, with what the public faucet gives. */
+  p.open = async () => {
+    await p.go("you");
+    await page.getByRole("button", { name: "Open an account here", exact: true }).click();
+    await page.locator("dt", { hasText: /^Public account$/ }).waitFor({ timeout: T });
+    const given = BigInt((await ask("/faucet")).lamports);
+    await until(who + " has the faucet's SOL", async () => await p.has() === sol(given));
+    p.solana = await page.getByRole("heading", { name: "On Solana", exact: true }).locator("xpath=following-sibling::dl[1]").locator("button[title]").first().getAttribute("title");
+    return given;
+  };
+  /** Bring SOL from the wallet's own address on Solana, by the page. */
+  p.deposit = async (amount, text) => {
+    await rpc("requestAirdrop", [p.solana, Number(amount) + 100_000_000]);
+    await until(who + " has SOL on Solana", async () => await lamports(p.solana) >= amount);
+    const there = await lamports(p.solana);
+    await p.go("you/crossing");
+    const here = p.panel("On Solana²").locator("p.amount"), had = await until("the account's balance", async () => { const t = await here.innerText().catch(() => ""); return / SOL$/.test(t) && t; });
+    // The page lets in what it has seen on Solana, and looks there every few seconds.
+    await until("the page sees the SOL on Solana", async () => { const t = await p.panel("On Solana").locator("p.amount").innerText().catch(() => ""); return / SOL$/.test(t) && t !== "0 SOL"; });
+    await page.getByLabel("Amount").first().fill(text);
+    await p.press(page.locator("main .moves").getByRole("button", { name: "Deposit to Solana²", exact: true }), "the deposit is in the account", async () => { const t = await here.innerText().catch(() => ""); return / SOL$/.test(t) && t !== had; });
+    const paid = there - await lamports(p.solana);
+    assert.ok(paid >= amount, `Solana took ${paid} lamports, less than the deposit`);
+    return { waited: p.waited, was: had, is: await here.innerText(), lamportsPaidOnSolana: String(paid) };
+  };
+  /** An order to a venue. The network's answer has to say that the batch's proof covers it. */
+  p.order = async (kind, address, panel, give) => {
+    await p.go(`markets/${kind}/${address}`);
+    const form = p.panel(panel);
+    await form.getByLabel("Give", { exact: true }).fill(give);
+    await form.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
+    const sent = page.waitForResponse(r => r.ok() && r.url().endsWith("/market") && r.request().postDataJSON()?.act === "order", { timeout: T });
+    const out = form.locator(".go", { has: page.getByRole("button", { name: "Place the order", exact: true }) }).locator(".outcome");
+    await p.press(form.getByRole("button", { name: "Place the order", exact: true }), "the order is filled", async () => /^Filled/.test(await out.innerText().catch(() => "")));
+    const r = await sent, act = r.request().postDataJSON(), { ok } = await r.json();
+    // The reply of a venue of the house names how it settles, that of an account's own book does not; `/markets` says it of both. What Solana took is read in `settlements`.
+    const m = await markets(), venue = kind === "clmm" ? m.clmm : m.books.find(b => base58(b.address) === address);
+    assert.deepEqual([venue?.proofMode, ok.proofMode ?? "l1_proof"], ["l1_proof", "l1_proof"]);
+    assert.equal(act.signer_pubkey_hex, "", "the order is signed with the account's one-time key");
+    assert.ok(BigInt(ok.paid) > 0n);
+    return { waited: p.waited, paid: ok.paid, says: await out.innerText() };
+  };
+  p.withdraw = async (amount, text, to) => {
+    await p.go("you/pay");
+    await page.getByRole("button", { name: "Withdraw", exact: true }).first().click();
+    await page.getByLabel("Amount").first().fill(text);
+    await page.getByLabel("Solana address").first().fill(to);
+    await page.locator("main .go button", { hasText: "Withdraw" }).first().click();
+  };
+  people.push(p);
+  return p;
+}
+const allowed = new Set((env.WALK_ALLOWS_UNPROVED ?? "").split(",").filter(Boolean));
+/** The steps that this network may not prove yet. */
+const proved = (name, is, why) => {
+  if (is) assert.ok(!allowed.has(name), `the network proves "${name}" now: take it out of WALK_ALLOWS_UNPROVED`);
+  else { assert.ok(allowed.has(name), `not walked, for this network does not prove it: ${name}: ${why}`); unwalked[name] = why; console.log(`${String(seconds()).padStart(6)} s  NOT WALKED ${name}: ${why}`); }
+  return is;
+};
+/** L1 has settled all that was done until now. */
+const allSettled = async () => { const from = Date.now(), n = (await ask("/state")).batches; await waitForSettlement(NODE, n, T); proving = Number(((Date.now() - from) / 1000).toFixed(1)); return Number(n); };
+
+try {
+  assert.equal(net.settledBy, "proof");
+  assert.ok(net.markets, "a network with public venues (--markets)");
+  const first = await markets();
+  const stranger = await person("stranger");
+  const given = await stranger.open();
+  await stranger.shot("1-account");
+  step("account", { faucet: sol(given), addressOnSolana: stranger.solana });
+
+  const came = await stranger.deposit(300_000_000n, "0.3");
+  await stranger.shot("2-deposit");
+  step("deposit", { ...came, batches: await allSettled() });
+
+  const names = net.names && await ask("/names"), state = await ask("/state");
+  if (proved("name", !!names?.v2 && directoryProof(state, names.key_hex, "directoryV2"), names?.v2 ? "the directory's row is not l1_proof" : "nobody has set up the directory of this network")) {
+    // Only here does the stranger need a Solana wallet of the browser: the lease of a bare name is paid through the inbox on Solana.
+    const name = "walk" + Date.now().toString(36), own = stranger.panel("Take a name"), key = solanaKey(), settled = await watchChange(NODE, "directoryV2", T);
+    await rpc("requestAirdrop", [key.address, 5_000_000_000]);
+    await until("the Solana wallet has SOL", async () => await lamports(key.address) > 0n);
+    await stranger.context.exposeFunction("standInSigns", h => key.sign(Buffer.from(h, "hex")).toString("hex"));
+    await stranger.page.evaluate(announce, { address: key.address, publicKey: key.publicKey.toString("hex") });
+    await stranger.go("apps/names");
+    assert.equal(await own.locator("input[type=file]").count(), 0, "a name takes no file");
+    await own.getByLabel("Name", { exact: true }).fill(name);
+    await own.getByRole("button", { name: "Connect Stand-in", exact: true }).click();
+    const register = own.getByRole("button", { name: "Register @" + name, exact: true });
+    await until("the page can register the name", () => register.isEnabled());
+    await register.click();
+    // The batch whose proof changed the directory, and that Solana took that proof.
+    await settled();
+    const reader = await person("reader");
+    await reader.go("apps/names");
+    const look = reader.panel("Look somebody up");
+    await look.locator("input:not([type=checkbox])").first().fill("@" + name);
+    await look.getByRole("button", { name: "Look it up", exact: true }).click();
+    await reader.page.locator(`button[title="${stranger.solana}"]`).first().waitFor({ timeout: T });
+    await stranger.failed();
+    await stranger.shot("3-name");
+    step("name", { name, batches: await allSettled() });
+  }
+
+  const house = first.books.find(b => b.house);
+  assert.deepEqual([first.clmm.proofMode, house.proofMode], ["l1_proof", "l1_proof"]);
+  const swap = await stranger.order("clmm", base58(first.clmm.address), "Trade with the pool", "0.05");
+  assert.notDeepEqual((await markets()).clmm.reserves, first.clmm.reserves, "the pool's reserves moved");
+  await stranger.shot("4-swap");
+  step("swap", { ...swap, batches: await allSettled() });
+
+  if (proved("rest", first.ownBookProofMode === "l1_proof", "the node says of books of the accounts' own: " + (first.ownBookProofMode ?? "nothing"))) {
+    const maker = stranger.panel("Open your own book"), at = "markets/book/" + base58(house.address);
+    // The page leads to the book that the first offer opened.
+    const link = stranger.panel("Your offers").getByRole("link", { name: "Open your book", exact: true });
+    let own; const mine = async () => (await markets()).books.find(b => b.address === own);
+    await stranger.go(at);
+    await maker.getByRole("button", { name: "Sell tUSD", exact: true }).click();
+    await maker.getByLabel("Amount").fill("2");
+    await stranger.press(maker.getByRole("button", { name: "Leave the offer", exact: true }), "the offer rests", async () => await link.count() > 0);
+    const { waited } = stranger;
+    own = unbase58((await link.getAttribute("href")).split("/").at(-1)).toString("hex");
+    const book = await mine(), offer = book.slots.find(s => s.qty !== "0");
+    assert.deepEqual([book.proofMode, offer.ask, offer.qty, offer.owed], ["l1_proof", true, "2000000", "0"]);
+    await link.click();
+    await stranger.panel("Post an offer").getByText(/^Sells 2 tUSD at/).waitFor();
+    await stranger.shot("5-offer-rests");
+    step("rest", { waited, book: base58(book.address), price: offer.price, qty: offer.qty, batches: await allSettled() });
+    // Somebody else, with SOL alone, takes a part of it.
+    const taker = await person("taker");
+    await taker.open();
+    const take = await taker.order("book", base58(book.address), "Trade with this book", "0.004");
+    const now = (await mine()).slots.find(s => s.qty !== "0");
+    assert.ok(BigInt(now.qty) < BigInt(offer.qty) && BigInt(now.owed) > 0n, "the offer is filled in part, and its price is owed to the stranger");
+    await taker.shot("5-taker");
+    step("fill", { ...take, owed: now.owed, batches: await allSettled() });
+    const held = async () => BigInt((await ask("/light/account/" + book.makers[0])).lamports);
+    const had = await held();
+    await stranger.press(stranger.page.getByRole("button", { name: "Take it out", exact: true }).first(), "the offer is out", async () => !await mine());
+    const out = stranger.waited;
+    const got = await held() - had;
+    assert.equal(got, BigInt(now.owed) - 5_000n, "the stranger has the whole price of what was taken, less the fee of the network");
+    // The ledger is ahead of the page by a moment. The stranger is told, and has the money.
+    await until("the page says that the offer is out", async () => { await stranger.failed(); return await stranger.page.locator(".toast").filter({ hasText: "Offer taken out" }).filter({ hasText: /In the batch|Settled/ }).count() > 0; });
+    await stranger.shot("5-collected");
+    step("collect", { waited: out, lamports: String(got), batches: await allSettled() });
+  }
+
+  const to = fresh();
+  assert.equal(await lamports(to), 0n);
+  await stranger.withdraw(100_000_000n, "0.1", to);
+  const asked = seconds();
+  await until("Solana pays the withdrawal", async () => { await stranger.failed(); return await lamports(to) === 100_000_000n; });
+  await stranger.shot("6-withdrawn");
+  step("withdraw", { waited: seconds() - asked, to, lamports: "100000000", batches: await allSettled() });
+
+  // The control: what the sequencer sends of a batch's proof is kept back, or damaged in one bit a piece, on its way to Solana. Everything else goes through, the committee's certificate too.
+  if (FAULT) for (const [way, amount, text] of [["withhold", 10_000_000n, "0.01"], ["damage", 20_000_000n, "0.02"]]) {
+    const fault = async (method, at = "") => (await fetch(FAULT + at, { method })).json(), other = fresh(), before = await settlements(), at = (await ask("/status")).l1_seq;
+    assert.equal((await fault("PUT", "/" + way)).on, way, "the fault is not on, and what follows would show nothing");
+    await stranger.withdraw(amount, text, other);
+    const seen = await until("L1 gets a proof that is " + (way === "damage" ? "damaged, and refuses it" : "not there"), async () => { const f = await fault("GET"); return f.touched > 0 && (way === "withhold" || f.refused.length > 0) && f; });
+    // `semvm::machine::Refused`: Program, Grinding, Root, Final. The check of the proof itself said no, and nothing before it did.
+    if (way === "damage") assert.ok(seen.refused.every(r => /Custom\(20[2-5]\)/.test(r)), "refused for something else: " + seen.refused[0]);
+    const { certified_seq } = await until("the committee has certified the batch", async () => { const s = await ask("/status"); return Number(s.certified_seq) >= Number(at) && s; });
+    for (const end = Date.now() + 8_000; Date.now() < end; await sleep(500)) assert.equal(await lamports(other), 0n, "Solana paid a withdrawal that no proof covers");
+    assert.equal((await ask("/status")).l1_seq, at, "the vault settled a batch without a good proof");
+    assert.equal((await settlements()).settled, before.settled, "a settlement landed without a good proof");
+    await stranger.shot("7-" + way);
+    step(way === "damage" ? "damaged proof refused" : "no proof, no payment", { transactions: seen.touched, refused: seen.refused[0], l1Seq: at, certified: certified_seq, paid: "0" });
+    assert.equal((await fault("DELETE")).on, false);
+    await until("Solana pays it when the proof is good", async () => await lamports(other) === amount);
+    step("then a good proof pays", { to: other, lamports: String(amount), batches: await allSettled() });
+  }
+
+  const batches = await allSettled(), chain = await settlements();
+  assert.ok(chain.settled > 0);
+  assert.deepEqual(chain.bare, [], "a batch settled without a proof in its transaction");
+  for (const p of people) await until(p.who + " hears of batches again", p.hears, 60_000);
+  for (const p of people) assert.deepEqual(p.wrong, [], `${p.who}: what the page or the node said that it should not`);
+  step("all settled by proof", { batches, settlementsOnSolana: chain.settled, withoutProof: 0, refusedOnSolana: chain.refused });
+  const report = { ok: true, build: (await ask("/status")).build, vault, walked, unwalked, seconds: seconds() };
+  if (shots) writeFileSync(join(shots, "walk.json"), JSON.stringify(report, null, 1));
+  const six = ["account", "deposit", "name", "swap", "rest", "withdraw"], done = six.filter(n => walked.some(w => w.name === n));
+  assert.deepEqual([...done, ...Object.keys(unwalked)].sort(), [...six].sort(), "each of the six steps is walked, or named as not walked");
+  if (done.length < six.length) console.log("NOT the whole walk. Not walked: " + Object.keys(unwalked).join(", "));
+  // The line that `scripts/integrator.py` counts.
+  console.log("walk pass " + done.length);
+} catch (e) {
+  for (const p of people) {
+    const text = await p.page.locator("main").innerText({ timeout: 2_000 }).catch(() => "(no page)");
+    e.message += `\n--- ${p.who} at ${p.page.url().replace(SITE, "")}: ${text.replace(/\s*\n\s*/g, " | ").slice(0, 1200)}\n    wrong: ${p.wrong.join("\n    ")}`;
+    await p.shot("failed-" + p.who).catch(() => undefined);
+  }
+  console.error("✖ walk: " + e.stack);
+  process.exitCode = 1;
+} finally {
+  for (const p of people) { if (shots && p.who === "stranger") await p.context.tracing.stop({ path: join(shots, "trace.zip") }).catch(() => undefined); await p.context.close().catch(() => undefined); }
+  await browser.close();
+}

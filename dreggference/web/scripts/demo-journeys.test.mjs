@@ -11,7 +11,6 @@ import assert from "node:assert/strict";
 import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { execFileSync, spawn } from "node:child_process";
-import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { preview } from "vite";
 import { createRequire } from "node:module";
@@ -21,7 +20,7 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { base58 } from "../wallet-ext/src/wire.ts";
-import { DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
@@ -92,33 +91,12 @@ function row(name, does, options = {}) {
   });
 }
 
-/** A key of a Solana wallet, which stays out of the page: the page gets signatures. `pays` has the test network give it SOL. */
-function solanaKey() {
-  const k = generateKeyPairSync("ed25519").privateKey, publicKey = Buffer.from(k.export({ format: "jwk" }).x, "base64url"), address = base58(publicKey.toString("hex"));
-  return { publicKey, address, sign: m => sign(null, m, k) };
-}
 const airdrop = async (address, lamports) => {
   const had = await lamportsOnSolana(address);
   const v = await (await fetch(net.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "requestAirdrop", params: [address, lamports] }) })).json();
   assert.ok(!v.error, "Solana's faucet: " + JSON.stringify(v.error));
   await until("Solana has the airdrop", async () => await lamportsOnSolana(address) >= had + lamports, 60_000);
 };
-/** Runs in the page before its own scripts: a Solana wallet that announces itself by the Wallet Standard, as Phantom does. */
-function announce({ address, publicKey }) {
-  const bytes = h => Uint8Array.from(h.match(/../g), x => parseInt(x, 16)), hex = b => Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
-  const account = Object.freeze({ address, publicKey: bytes(publicKey), chains: ["solana:devnet"], features: ["solana:signTransaction", "solana:signMessage"] });
-  let accounts = [];
-  const wallet = Object.freeze({ version: "1.0.0", name: "Stand-in", icon: "data:image/svg+xml;base64," + btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#5b6ee1"/></svg>'), chains: ["solana:devnet"], get accounts() { return accounts; }, features: {
-    "standard:connect": { version: "1.0.0", connect: async i => { if (!i?.silent) accounts = [account]; return { accounts }; } },
-    "standard:events": { version: "1.0.0", on: () => () => {} },
-    "solana:signMessage": { version: "1.1.0", signMessage: async (...all) => Promise.all(all.map(async i => ({ signedMessage: i.message, signature: bytes(await window.standInSigns(hex(i.message))) }))) },
-    "solana:signTransaction": { version: "1.0.0", supportedTransactionVersions: ["legacy", 0], signTransaction: async (...all) => Promise.all(all.map(async i => {
-      const t = new Uint8Array(i.transaction); t.set(bytes(await window.standInSigns(hex(t.subarray(65)))), 1); return { signedTransaction: t }; })) } } });
-  const register = api => api.register(wallet);
-  addEventListener("wallet-standard:app-ready", e => register(e.detail));
-  dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
-}
-
 /** One visitor: a browser with nothing in it, or with the Solana wallet of `key`. `end` is what the row ends with: nothing was refused that the wallet does not do again, and the page said nothing on the console. */
 async function visitor(t, who, all, { key } = {}) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
@@ -528,6 +506,8 @@ row("crossing: SOL of the wallet's own address on Solana moved in, and moved bac
   const { solana } = await v.addresses();
   await airdrop(solana, 1_000_000_000);
   await v.go("you/crossing");
+  // The page lets in what it has seen on Solana, and looks there every few seconds.
+  await until("the page sees the SOL on Solana", async () => await v.panel("On Solana").locator("p.amount").innerText().catch(() => "") === "1 SOL");
   await page.getByLabel("Amount").first().fill("0.3");
   const moves = page.locator("main .moves");
   await moves.getByRole("button", { name: "Deposit to Solana²", exact: true }).click();

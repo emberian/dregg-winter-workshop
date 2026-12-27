@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Browser checks shared by the extension and the embedded wallet.
 import assert from "node:assert/strict";
-import { units } from "../wallet-ext/src/wire.ts";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { base58, units } from "../wallet-ext/src/wire.ts";
 import { statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -296,4 +297,25 @@ export function observeSwap(context, nodeUrl) {
     if (!request) throw new Error("The wallet did not submit to " + nodeUrl + "/swap");
     return request.response();
   };
+}
+
+/** A key of a Solana wallet, which stays out of the page: the page gets signatures. */
+export function solanaKey() {
+  const k = generateKeyPairSync("ed25519").privateKey, publicKey = Buffer.from(k.export({ format: "jwk" }).x, "base64url"), address = base58(publicKey.toString("hex"));
+  return { publicKey, address, sign: m => sign(null, m, k) };
+}
+/** Runs in the page, before its own scripts or at any time after: a Solana wallet that announces itself by the Wallet Standard, as Phantom does. */
+export function announce({ address, publicKey }) {
+  const bytes = h => Uint8Array.from(h.match(/../g), x => parseInt(x, 16)), hex = b => Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+  const account = Object.freeze({ address, publicKey: bytes(publicKey), chains: ["solana:devnet"], features: ["solana:signTransaction", "solana:signMessage"] });
+  let accounts = [];
+  const wallet = Object.freeze({ version: "1.0.0", name: "Stand-in", icon: "data:image/svg+xml;base64," + btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#5b6ee1"/></svg>'), chains: ["solana:devnet"], get accounts() { return accounts; }, features: {
+    "standard:connect": { version: "1.0.0", connect: async i => { if (!i?.silent) accounts = [account]; return { accounts }; } },
+    "standard:events": { version: "1.0.0", on: () => () => {} },
+    "solana:signMessage": { version: "1.1.0", signMessage: async (...all) => Promise.all(all.map(async i => ({ signedMessage: i.message, signature: bytes(await window.standInSigns(hex(i.message))) }))) },
+    "solana:signTransaction": { version: "1.0.0", supportedTransactionVersions: ["legacy", 0], signTransaction: async (...all) => Promise.all(all.map(async i => {
+      const t = new Uint8Array(i.transaction); t.set(bytes(await window.standInSigns(hex(t.subarray(65)))), 1); return { signedTransaction: t }; })) } } });
+  const register = api => api.register(wallet);
+  addEventListener("wallet-standard:app-ready", e => register(e.detail));
+  dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# From dreggference/web in the retained batch. The four gates share one build.
+# From dreggference/web in the retained batch. The gates share one build.
 set -euo pipefail
 : "${BROWSER_STAGE:?}" "${BROWSER_TOOLS:?}" "${CARGO_TARGET_DIR:?}" "${SOURCE_REPO:?}" "${SOURCE_COMMIT:?}"
 [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
@@ -31,7 +31,7 @@ for stamp in "$(node scripts/commit.mjs)" "$(cat src/wasm/COMMIT)"; do
   [[ "$stamp" == "$SOURCE_COMMIT" || "$stamp" == "$SOURCE_COMMIT, which is not on the public main" ]] || exit 1
 done
 case "$1" in
-  scripts/demo-journeys.test.mjs)
+  scripts/demo-journeys.test.mjs|scripts/stranger-proof-trade-walk.mjs)
     : "${SOLANA_SQUARED_SBF_SO:?}"
     test -s "$SOLANA_SQUARED_SBF_SO"
     export SOLANA_SQUARED_BIN="$BROWSER_STAGE/solana-squared"
@@ -42,6 +42,9 @@ case "$1" in
         cargo build --locked --release -p solana-squared-node --bin solana-squared
       cp "$CARGO_TARGET_DIR/release/solana-squared" "$SOLANA_SQUARED_BIN"
     ) 9>"$CARGO_TARGET_DIR/node.lock"
+    if [[ "$1" == scripts/stranger-proof-trade-walk.mjs ]]; then
+      exec node "$root/scripts/browser-network.mjs" --markets --faulty-l1 node "$1"
+    fi
     exec node "$root/scripts/browser-network.mjs" node --test --test-reporter=spec "$1" ;;
   wallet-ext/passkey-check.mjs)
     node "$1" --wasm src/wasm

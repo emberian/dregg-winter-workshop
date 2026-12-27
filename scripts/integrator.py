@@ -2063,7 +2063,7 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
 
 def browser_programs(g):
     """A failed build may have left an older image at the same path."""
-    if not g["filters"].endswith("demo-journeys.test.mjs"):
+    if not g["filters"].endswith(("demo-journeys.test.mjs", "stranger-proof-trade-walk.mjs")):
         return ""
     for var in ("SOLANA_SQUARED_SBF_SO", "DSIG_SOLANA_SBF_SO"):
         if S["sbf"].get(var, {}).get("status") != "green":
