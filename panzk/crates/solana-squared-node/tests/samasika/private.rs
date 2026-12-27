@@ -628,3 +628,42 @@ fn was_away_and_is_sent_a_used_ticket(two_gear: bool) {
     assert!(matches!(s.replies.get(&again), Some(Err(e)) if e.contains("was used")), "{:?}", s.replies.get(&again));
     assert!(blocks(&s) > was + 10 && refused == 0, "nothing is locked any more");
 }
+
+/// A producer starts again with a locked batch of two private orders that it has not opened. Until it has, it says to nobody that no batch pays them.
+#[test]
+fn nobody_calls_an_order_shut_before_its_batch_is_opened() {
+    let mut s = Sim::staked(&PUBLIC, 96, None, 16);
+    let p = PeerId::Producer;
+    s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && s.agree());
+    let (mut buyer, mut seller) = (Trader::new(1), Trader::new(2));
+    let ids = [&mut buyer, &mut seller].map(|t| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) }).map(|a| s.act(p(0), a));
+    ids.into_iter().for_each(|id| drop(s.told(id).unwrap()));
+    s.look_for(&mut [&mut buyer, &mut seller], [2, 2]);
+    let gives = [buyer.largest(NATIVE), seller.largest(usd(s.producer(0)))];
+    let (buy, _, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &gives[0], SOL, 62, 1_000);
+    let first = s.act(p(1), buy);
+    assert_eq!(s.told(first).unwrap()["waits"], true);
+    s.until("one state", 60_000, Sim::agree);
+    let (sell, _, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &gives[1], 100_000_000, 32, 1_000);
+    // The members keep what opens the batch of the two.
+    s.weather.now = s.now;
+    s.weather.takes(&super::scenario::Step::Keeps { who: (0..5).map(PeerId::Committee).collect(), ms: 1 << 40 });
+    let from = s.blocks().len() as u64;
+    s.act(p(3), sell);
+    let locked = |s: &Sim| {
+        let n = s.producer(2);
+        let k = n.chain().unwrap();
+        (from..k.locked()).any(|q| k.block(q).and_then(|b| n.body(&b.batch)).is_some_and(|b| !PublicPart::from_bytes(&b.public).unwrap().flow_items.is_empty()))
+    };
+    s.until("a lock of their sum", 400_000, locked);
+    s.run(1_000);
+    s.nodes.insert(p(2), None);
+    s.up(p(2));
+    s.run(3_000);
+    let id = s.ask(p(2), RpcRequest::GetDeskState);
+    let desk = s.told(id).unwrap();
+    let window = desk["window"].as_array().unwrap();
+    assert!(!window.is_empty() && window.iter().all(|w| w["shut"].is_null()), "{window:?}");
+    s.weather.clears();
+    s.until("both are paid", 240_000, |s| s.producer(2).head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
+}

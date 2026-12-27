@@ -388,7 +388,11 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
     fn all_keep_up(&mut self) {
         let Some(calm) = self.calm else { return };
         let on_l1 = self.s.settled();
-        let late: Vec<PeerId> = self.s.live().filter(|(_, n)| n.chain().is_some_and(|k| k.locked() + FAR < on_l1)).map(|n| n.0).collect();
+        // The chain, and in a producer the state that it makes batches from: one that stood at an old batch for good had all the blocks.
+        let behind = |p: PeerId, n: &NodeCore| {
+            n.chain().is_some_and(|k| k.locked() + FAR < on_l1) || matches!(p, PeerId::Producer(_)) && n.head().is_some_and(|h| h.seq + FAR < on_l1)
+        };
+        let late: Vec<PeerId> = self.s.live().filter(|(p, n)| behind(*p, n)).map(|n| n.0).collect();
         self.behind.retain(|p, _| late.contains(p));
         for p in late {
             let since = (*self.behind.entry(p).or_insert(self.s.now)).max(calm);
