@@ -1337,6 +1337,10 @@ check-change	tree:scripts	node	-	test_change.test.mjs	light	-	-
 astra-dww-lockcheck	tree:scripts	node	-	test_lockcheck.test.mjs	light	-	-
 ssq-idle	solana-squared-node	test:multi_node_e2e	-	producers::idle_five_producers_and_an_empty_purse producers::idle_takeover_requires_a_peer_payment_for_the_last_maker	heavy	GATE_GB=32	--exact --show-output --test-threads=1
 general-ladder-close	panzk-zkvm	test:general_venue	-	general_ladder_closes_one_signed_sweep	heavy	GATE_GB=30	-
+general-margin-plan	panzk-ledger	lib	-	venue_circuit::general::margin_plan::tests	heavy	GATE_GB=22	--test-threads=1
+general-dealer-close	panzk-zkvm	test:general_venue	-	general_dealer_closes_binary_and_bspline_and_refuses_missing_rights_leg	heavy	GATE_GB=30	-
+general-margin-vault-close	panzk-zkvm	test:general_venue	-	general_margin_vault_closes_fund_and_partition_observe_release	heavy	GATE_GB=30	-
+general-gauge-bands-close	panzk-zkvm	test:general_venue	-	general_gauge_and_bands_close_in_closing_book	heavy	GATE_GB=30	-
 wallet-authority	panzk-zkvm	example:wallet_authority_closing	-	closes_two_device_payment	light	-	--nocapture
 wallet-authority	panzk-zkvm	example:wallet_authority_closing	-	proves_two_device_root	heavy	GATE_GB=28	--nocapture
 lattice-tibe	panzk-zkvm	test:lattice_tibe	-	key_committing_body pure_core_math dem_roundtrip lock_before_omega full_p_r4096_n4 stake_weighted_seating	light	-	--nocapture

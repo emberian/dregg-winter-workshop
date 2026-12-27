@@ -157,6 +157,22 @@ fn run() -> Result<(), Failed> {
                 use panzk_zkvm::solana_squared::venue_circuit::general;
                 write(&format!("verifier/{}", general::GAUGE_SHAPE), &mut || Ok(general::gauge_shape_files()?))?;
             }
+            "general-bands" => {
+                use panzk_zkvm::solana_squared::venue_circuit::general;
+                write(&format!("verifier/{}", general::BANDS_SHAPE), &mut || Ok(general::bands_shape_files()?))?;
+            }
+            "general-margin" => {
+                use panzk_zkvm::solana_squared::venue_circuit::general;
+                write(&format!("verifier/{}", general::MARGIN_SHAPE), &mut || Ok(general::margin_shape_files()?))?;
+            }
+            "general-margin-vault" => {
+                use panzk_zkvm::solana_squared::venue_circuit::general::margin_plan;
+                write(&format!("verifier/{}", margin_plan::SHAPE), &mut || Ok(margin_plan::shape_files()?))?;
+            }
+            "general-partition" => {
+                use panzk_zkvm::solana_squared::venue_circuit::general::margin_plan;
+                write(&format!("verifier/{}", margin_plan::PARTITION_SHAPE), &mut || Ok(margin_plan::partition_shape_files()?))?;
+            }
             "legs" => {
                 write("verifier/cpmm", &mut || Ok(fission_child::shape_files()?))?;
                 for venue in [fission_child::CLMM, fission_child::ORDERBOOK] {
