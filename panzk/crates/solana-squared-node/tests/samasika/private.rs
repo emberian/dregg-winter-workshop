@@ -106,6 +106,17 @@ impl Sim {
         (ticket, sealed, id)
     }
 
+    /// The proofs that are kept back come to nothing, those of the producers `whose`: no block is made of these slots.
+    fn lose(&mut self, whose: impl Fn(PeerId) -> bool) {
+        let (lost, kept) = std::mem::take(&mut self.held).into_iter().partition(|h| whose(h.0));
+        self.held = kept;
+        let lost: Vec<(PeerId, u64, NodeIn)> = lost;
+        for (p, _, done) in lost {
+            let NodeIn::SlotProved { seq, slot, .. } = done else { unreachable!("a slot's proof") };
+            self.feed(p, NodeIn::SlotProved { seq, slot, proof: Err("the prover is gone".into()) });
+        }
+    }
+
     fn maker(&self, seq: u64) -> usize {
         who(self, &self.blocks()[seq as usize].producer)
     }
@@ -146,6 +157,125 @@ fn who_waits_for_a_batch_is_answered_when_l1_shows_it_first() {
         }
     }
     panic!("{ran} renewals ran");
+}
+
+/// The payments of the faucet in the batch of number `seq`, by whom they are to.
+fn faucet_paid(n: &NodeCore, seq: u64) -> Vec<String> {
+    let Some(body) = n.body(&locked(n)[seq as usize].batch) else { return vec![] };
+    let items = PublicPart::from_bytes(&body.public).unwrap().items;
+    items.into_iter().filter_map(|i| if let MempoolAction::ShieldedFaucet { payment_address_hex: to } = i.action { Some(to) } else { None }).collect()
+}
+
+/// Each of `asked` is paid once in all that is locked, also when more batches have come. Who made the batches that paid.
+fn each_paid_once(s: &mut Sim, mut asked: Vec<String>) -> BTreeSet<usize> {
+    let n = s.blocks().len() + 4;
+    s.until("more batches", 900_000, |s| s.blocks().len() >= n && s.agree());
+    let paid: Vec<_> = (0..s.blocks().len() as u64).map(|n| (s.maker(n), faucet_paid(s.producer(0), n))).filter(|p| !p.1.is_empty()).collect();
+    let mut all: Vec<String> = paid.iter().flat_map(|p| p.1.clone()).collect();
+    (all.sort(), asked.sort());
+    assert_eq!(all, asked, "each is paid once");
+    paid.into_iter().map(|p| p.0).collect()
+}
+
+/// One producer has the faucet's key. It signs a payment when it is asked for one, and whoever makes the next batch pays it, once.
+#[test]
+fn whoever_makes_the_next_batch_pays_what_the_faucet_signed() {
+    let mut s = Sim::staked(&PUBLIC, 96, None, 16);
+    s.until("a first batch", 200_000, |s| s.settled() >= 1 && s.agree());
+    let mut asked = vec![];
+    for round in 0..6u8 {
+        s.until("one state", 60_000, Sim::agree);
+        // Three at once: each is signed for its place after the one before, and the messages come in any order.
+        let now: Vec<String> = (0..3).map(|i| hex::encode(Trader::new(10 + 3 * round + i).address().0)).collect();
+        let ids: Vec<u64> = now.iter().map(|to| s.act(PeerId::Producer(0), MempoolAction::ShieldedFaucet { payment_address_hex: to.clone() })).collect();
+        ids.into_iter().for_each(|id| drop(s.told(id).unwrap()));
+        asked.extend(now);
+    }
+    let makers = each_paid_once(&mut s, asked);
+    println!("the faucet paid in batches of producers {makers:?}");
+    assert!(makers.iter().any(|m| *m != 0), "only the producer with the key paid");
+}
+
+/// Another producer's batch is locked without the payment, so the key signs it again for the one after. That reaches a producer that has not opened the batch between, and the producer with the key is gone:
+/// the other pays in its next batch, also when a block of its that had the payment came to nothing.
+#[test]
+fn what_the_faucet_signs_again_is_paid_by_a_producer_that_is_a_batch_behind() {
+    let (signer, slow) = (PeerId::Producer(0), PeerId::Producer(1));
+    let mut s = Sim::staked(&PUBLIC, 96, None, 16);
+    s.until("a first batch", 200_000, |s| s.settled() >= 1 && s.agree());
+    s.weather.takes(&super::scenario::Step::Slow { who: vec![slow], by: 1_000, ms: super::scenario::ALWAYS });
+    let (mut asked, mut behind) = (vec![], 0);
+    for round in 0..10u8 {
+        s.until("one state", 90_000, Sim::agree);
+        let to = hex::encode(Trader::new(40 + round).address().0);
+        asked.push(to.clone());
+        // Nobody hears of the payment before a batch is locked without it.
+        s.silent.insert(signer);
+        let id = s.act(signer, MempoolAction::ShieldedFaucet { payment_address_hex: to.clone() });
+        let first = s.producer(0).head().unwrap().seq;
+        let again = |s: &Sim| {
+            s.letters.iter().find_map(|l| match &l.2 {
+                WireMsg::GossipAction { signed: Some(p), .. } if p.seq > first => Some((p.seq, l.2.clone())),
+                _ => None,
+            })
+        };
+        s.until("a batch of another", 900_000, |s| again(s).is_some() || s.replies.contains_key(&id));
+        s.silent.clear();
+        let letter = again(&s);
+        s.letters.clear();
+        let Some((seq, msg)) = letter.filter(|l| s.producer(1).head().unwrap().seq < l.0) else {
+            s.told(id).unwrap();
+            continue;
+        };
+        behind += 1;
+        s.feed(slow, NodeIn::Net { from: signer, msg });
+        // Only the slow one makes blocks now, and nobody signs anything again.
+        s.apart.extend([0, 2, 3, 4].map(PeerId::Producer));
+        s.until("the batch between", 10_000, |s| s.producer(1).head().unwrap().seq == seq);
+        s.keep = true;
+        s.until("a slot", 900_000, |s| s.held.iter().any(|h| h.0 == slow));
+        s.keep = false;
+        s.lose(|_| true);
+        s.until("the batch after it", 900_000, |s| locked(s.producer(1)).len() as u64 > seq);
+        assert_eq!(faucet_paid(s.producer(1), seq), [to], "batch {seq}, after one of producer {}", s.producer(1).chain().unwrap().block(seq - 1).map_or(9, |b| who(&s, &b.producer)));
+        s.apart.clear();
+        s.told(id).unwrap();
+        if behind == 2 {
+            break;
+        }
+    }
+    assert_eq!(behind, 2, "the slow producer was not behind when the payment came");
+    each_paid_once(&mut s, asked);
+}
+
+/// The producer with the key loses the block that a payment was in, and has taken another request meanwhile, which now comes first. The others have the payment as it was signed: signed again for its new
+/// place in the same batch it would be paid twice.
+#[test]
+fn the_faucet_signs_a_payment_once_a_batch() {
+    let signer = PeerId::Producer(0);
+    let mut s = Sim::staked(&PUBLIC, 96, None, 16);
+    s.until("a first batch", 200_000, |s| s.settled() >= 1 && s.agree());
+    let [one, two] = [70, 71].map(|n| hex::encode(Trader::new(n).address().0));
+    let pays = |to: &String| MempoolAction::ShieldedFaucet { payment_address_hex: to.clone() };
+    // No block is made as long as no slot has its proof.
+    s.keep = true;
+    let seq = s.producer(0).head().unwrap().seq;
+    let first = s.act(signer, pays(&one));
+    s.until("a slot of the producer with the key", 900_000, |s| s.held.iter().any(|h| h.0 == signer));
+    s.lose(|p| p != signer);
+    s.run(500);
+    let second = s.act(signer, pays(&two));
+    s.lose(|p| p == signer);
+    s.run(500);
+    s.keep = false;
+    s.lose(|_| true);
+    s.apart.insert(signer);
+    s.until("a batch of another", 900_000, |s| locked(s.producer(1)).len() as u64 > seq);
+    assert_eq!(faucet_paid(s.producer(1), seq), [one.clone()]);
+    s.apart.clear();
+    s.told(first).unwrap();
+    s.told(second).unwrap();
+    each_paid_once(&mut s, vec![one, two]);
 }
 
 /// An order waits in a batch for one that crosses it. Then every producer starts again, as they do when a network is moved, and the one that made that batch does not come back. The others have the

@@ -1414,7 +1414,7 @@ impl Server {
         } else {
             match self.legacy_peer(by, body) { Ok(pair) => pair, Err(r) => return r }
         };
-        if let WireMsg::GossipAction { action } = &mut msg
+        if let WireMsg::GossipAction { action, .. } = &mut msg
             && matches!(from, PeerId::Producer(_))
             && let Some(order) = frame::public_order(action)
         {

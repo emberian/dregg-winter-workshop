@@ -3035,6 +3035,17 @@ pub struct BatchNotes {
     pub markets: Vec<(Root, ShieldedRecordWire)>,
 }
 
+/// What the key of the faucet or of the house signed of a payment (`book::PublicItem`). The statement names the ledger's slot, so it is good in one batch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPay {
+    /// The number of that batch.
+    pub seq: u64,
+    /// The randomness of the faucet's notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_hex: Option<String>,
+    pub paid_hex: String,
+}
+
 /// Peer-to-peer protocol messages exchanged among `NodeCore` instances.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -3122,6 +3133,9 @@ pub enum WireMsg {
     /// A producer passes on an action: nobody knows who makes the next batch.
     GossipAction {
         action: MempoolAction,
+        /// Of what the faucet or the house pays, which one node has the keys of.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signed: Option<SignedPay>,
     },
     /// A lock, where there are many producers, with the block it was voted on: all blocks from the lock's number to that one are locked.
     LockedBlock {

@@ -51,7 +51,7 @@ use super::{
 use crate::again::{After, Parts, Script};
 use crate::markets::MarketAct;
 use super::Checks;
-use crate::book::{NO_ROOM, envelope_of, again, touches, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
+use crate::book::{NO_ROOM, PublicItem, envelope_of, again, touches, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1_shown::Shown;
 use crate::l1::RUN_SHOWN;
@@ -62,6 +62,7 @@ use crate::inputs::{Inputs, MOST_ORDERS, Shows};
 use crate::l1_proof::{self, Claimed, Takes, Words};
 use crate::tickets::{self, Stock, Ticket, ticket_of};
 use crate::wal::RecordedPreconf;
+use crate::wire::SignedPay;
 use crate::below::PROOF_FEE;
 use crate::prove::is_stranger;
 use crate::prover_market;
@@ -178,6 +179,8 @@ struct Waiting {
     promised: bool,
     /// Answered with the desk's JSON when the batch is certified.
     desk: bool,
+    /// Of what the faucet or the house pays: the signature it is in the draft with.
+    signed: Option<SignedPay>,
 }
 
 /// An action that nobody sent for this batch.
@@ -301,12 +304,26 @@ struct Waits {
     action: MempoolAction,
     /// How often its proofs were checked since it began to wait.
     rounds: u32,
+    /// Of what the faucet or the house pays: what their key signed last.
+    signed: Option<SignedPay>,
+    /// How many items the draft had that did not take it as it is signed. A payment signed for a place after others waits for those.
+    tried: Option<usize>,
 }
 
 impl Waits {
     fn new((req_id, action): (Option<u64>, MempoolAction)) -> Self {
-        Waits { req_id, action, rounds: 0 }
+        Waits { req_id, action, rounds: 0, signed: None, tried: None }
     }
+
+    /// It was in a draft or in a block that came to nothing.
+    fn again(w: Waiting) -> Self {
+        Waits { signed: w.signed, ..Waits::new((w.req_id, w.action)) }
+    }
+}
+
+/// Whether the key of the faucet or of the house pays this, which one node has.
+fn is_paid(a: &MempoolAction) -> bool {
+    matches!(a, MempoolAction::ShieldedFaucet { .. } | MempoolAction::Market { act: MarketAct::Fund { .. } })
 }
 
 /// A block for which this node gathers votes.
@@ -757,6 +774,8 @@ pub(super) struct Sequencer {
     silent: Option<(Ticket, u32, u64)>,
     /// Requests that may have run where this node does not see it, and why it does not. One that it takes into a draft has not, by the state that the draft is of.
     unsure: BTreeMap<u64, String>,
+    /// What the faucet's key and the house's signed here since the other producers were told last.
+    signs: Vec<(MempoolAction, SignedPay)>,
 }
 
 /// How often what opens is looked for among the members' answers: enough for all of four wrong ones of thirteen.
@@ -1000,6 +1019,7 @@ impl Sequencer {
             summed: replay.flow_opened,
             columns: BTreeMap::new(),
             unsure: BTreeMap::new(),
+            signs: vec![],
             ticket_asks: vec![],
             leases: BTreeMap::new(),
             silent: None,
@@ -1160,9 +1180,8 @@ impl Sequencer {
             return Ok(vec![reply(req_id, Err(e))]);
         }
         let mut out = vec![];
-        // What the faucet and the house pay is made by whoever has their keys. All else goes to every producer.
-        let paid = matches!(a, MempoolAction::ShieldedFaucet { .. } | MempoolAction::Market { act: MarketAct::Fund { .. } });
-        let others = (self.turn.is_some() && !paid && !matches!(a, MempoolAction::ReserveBlindTicket { .. })).then(|| a.clone());
+        // What the faucet and the house pay goes to the others when whoever has their keys has signed it ([`Self::act`]). All else goes to every producer at once.
+        let others = (self.turn.is_some() && !is_paid(&a) && !matches!(a, MempoolAction::ReserveBlindTicket { .. })).then(|| a.clone());
         self.queue.push_back(Waits::new((Some(req_id), a)));
         out.extend(self.take(c)?);
         // What is refused here at once goes to nobody: it would run with another, and its sender was told that it does not.
@@ -1171,7 +1190,7 @@ impl Sequencer {
             if self.queue.iter().chain(self.checking.values()).any(|w| w.req_id == Some(req_id)) {
                 self.unsure.insert(req_id, "the other producers have it as well".into());
             }
-            out.push(to_all(BroadcastTarget::AllProducers, WireMsg::GossipAction { action }));
+            out.push(to_all(BroadcastTarget::AllProducers, WireMsg::GossipAction { action, signed: None }));
         }
         Ok(out)
     }
@@ -1198,13 +1217,23 @@ impl Sequencer {
         self.full = false;
         let mut held = VecDeque::new();
         let mut moved: BTreeSet<Root> = self.checking.values().flat_map(|w| touches(&c.env, &w.action)).collect();
-        while let Some(Waits { req_id, action: a, rounds }) = self.queue.pop_front() {
+        while let Some(Waits { req_id, action: a, rounds, signed, tried }) = self.queue.pop_front() {
+            if let Some(p) = &signed {
+                // It is signed for one batch. Another producer signs again for the next, and this node may hear of that before it has opened the one between.
+                if req_id.is_none() && !(self.head.seq..=self.head.seq + MOST_UNSETTLED as u64).contains(&p.seq) {
+                    continue;
+                }
+                if p.seq > self.head.seq || p.seq == self.head.seq && tried.is_some() && tried == self.draft.as_ref().map(|d| d.items().len()) {
+                    held.push_back(Waits { req_id, action: a, rounds, signed, tried });
+                    continue;
+                }
+            }
             let own = touches(&c.env, &a);
             if let Some(wait) = self.lacks_keys(c, &a) {
                 match wait {
                     Ok(asks) => {
                         out.extend(asks);
-                        held.push_back(Waits { req_id, action: a, rounds });
+                        held.push_back(Waits { req_id, action: a, rounds, signed, tried });
                     }
                     Err(e) => out.extend(tell(req_id, Err(e))),
                 }
@@ -1212,24 +1241,24 @@ impl Sequencer {
             }
             if own.iter().any(|k| moved.contains(k)) || self.checking.len() >= MOST_CHECKING {
                 moved.extend(own);
-                held.push_back(Waits { req_id, action: a, rounds });
+                held.push_back(Waits { req_id, action: a, rounds, signed, tried });
                 continue;
             }
             let r = match &a {
                 MempoolAction::ReserveBlindTicket { payer_hex, signature_hex } => self.reserve(c, payer_hex, signature_hex).map(Some),
                 MempoolAction::SubmitBlindOrder { .. } => self.sealed(c, req_id, a.clone()).map(|()| None),
-                _ if c.beside => match judged(rounds, || self.act(c, req_id, a.clone())) {
+                _ if c.beside => match judged(rounds, || self.act(c, req_id, a.clone(), signed.as_ref())) {
                     // The draft took nothing (`Draft::offer`).
                     Err(jobs) => {
                         let id = c.next_check();
                         moved.extend(own);
-                        self.checking.insert(id, Waits { req_id, action: a, rounds });
+                        self.checking.insert(id, Waits { req_id, action: a, rounds, signed, tried });
                         out.push(NodeEffect::Check { id, jobs: Checks::of(jobs) });
                         continue;
                     }
                     Ok(r) => r.map(|()| None),
                 },
-                _ => self.act(c, req_id, a.clone()).map(|()| None),
+                _ => self.act(c, req_id, a.clone(), signed.as_ref()).map(|()| None),
             };
             match r {
                 Ok(None) => drop(req_id.map(|id| self.unsure.remove(&id))),
@@ -1238,7 +1267,12 @@ impl Sequencer {
                 Err(e) if e.starts_with(NO_ROOM) && self.draft.as_ref().is_some_and(|d| !d.is_empty()) => {
                     self.full = true;
                     moved.extend(own);
-                    held.push_back(Waits { req_id, action: a, rounds });
+                    held.push_back(Waits { req_id, action: a, rounds, signed, tried });
+                }
+                // What it is to come after may not be here yet. Signed for another place in this batch it could be paid twice, so it waits for the next.
+                Err(_) if signed.as_ref().is_some_and(|p| p.seq == self.head.seq) => {
+                    let tried = self.draft.as_ref().map(|d| d.items().len());
+                    held.push_back(Waits { req_id, action: a, rounds, signed, tried });
                 }
                 Err(e) => {
                     // Whoever hears that it was refused signs another in its place.
@@ -1248,6 +1282,7 @@ impl Sequencer {
             }
         }
         self.queue = held;
+        out.extend(std::mem::take(&mut self.signs).into_iter().map(|(action, p)| to_all(BroadcastTarget::AllProducers, WireMsg::GossipAction { action, signed: Some(p) })));
         Ok(out)
     }
 
@@ -1322,7 +1357,7 @@ impl Sequencer {
                 r => r?,
             }
             seen.insert(of);
-            self.waiting.push(Waiting { req_id: None, action: action.clone(), item: Some(item), own: Some(Own::Window), at_risk: 0, promised: false, desk: true });
+            self.waiting.push(Waiting { req_id: None, action: action.clone(), item: Some(item), own: Some(Own::Window), at_risk: 0, promised: false, desk: true, signed: None });
         }
         checked::none_waits()
     }
@@ -1414,7 +1449,7 @@ impl Sequencer {
         draft.hold(key)?;
         self.blind.insert(o.ticket, o);
         let promised = self.promise(fee);
-        self.waiting.push(Waiting { req_id, action, item: None, own: None, at_risk: fee, promised, desk: false });
+        self.waiting.push(Waiting { req_id, action, item: None, own: None, at_risk: fee, promised, desk: false, signed: None });
         self.house(c, None)
     }
 
@@ -1427,12 +1462,14 @@ impl Sequencer {
             if draft.offer(&mut c.env, action.clone().into()).is_err() {
                 break;
             }
-            self.waiting.push(Waiting { req_id: None, action, item: Some(item), own: Some(Own::Answer(asked)), at_risk: 0, promised: false, desk: true });
+            self.waiting.push(Waiting { req_id: None, action, item: Some(item), own: Some(Own::Answer(asked)), at_risk: 0, promised: false, desk: true, signed: None });
         }
         Ok(())
     }
 
-    fn act(&mut self, c: &mut Common, req_id: Option<u64>, mut action: MempoolAction) -> Result<(), String> {
+    /// Take `action` into the draft. `signed`: what the faucet's key or the house's signed of it last. A signature names its batch, so in another one it is signed again, by whoever has the key; in the same
+    /// one it is not, since both could be paid.
+    fn act(&mut self, c: &mut Common, req_id: Option<u64>, mut action: MempoolAction, signed: Option<&SignedPay>) -> Result<(), String> {
         let desk = desks(&action);
         // Another producer may have sent it.
         c.env.drop_cap(&mut action);
@@ -1467,24 +1504,37 @@ impl Sequencer {
             (_, nfs) if !nfs.is_empty() => self.put_window(c, |a| spends(a).is_some_and(|x| x.iter().any(|n| nfs.contains(n))))?,
             _ => {}
         }
+        let seq = self.head.seq;
+        let now = signed.filter(|p| p.seq == seq);
+        if signed.is_some() && now.is_none() && req_id.is_some_and(|id| self.unsure.contains_key(&id)) {
+            return Err("it was signed for a batch that this node has not seen".into());
+        }
         let draft = self.draft.as_mut().ok_or("no draft")?;
         if !self.flow_limit.fits(draft, &action) {
             return Err(format!("{NO_ROOM} for its proofs: send it for the next"));
         }
         let item = draft.items().len();
         let seed_hex = match &action {
-            MempoolAction::ShieldedFaucet { .. } => {
-                let at = [self.head.seq, item as u64].map(u64::to_le_bytes);
-                Some(hex::encode(c.env.seed(b"faucet", &[at.as_flattened(), &self.head.ledger.commitment()])))
+            MempoolAction::ShieldedFaucet { payment_address_hex: to } => {
+                let at = [seq, item as u64].map(u64::to_le_bytes);
+                Some(hex::encode(c.env.seed(b"faucet", &[at.as_flattened(), &self.head.ledger.commitment(), to.as_bytes()])))
             }
             _ => None,
         };
         let at_risk = draft.at_risk(&action);
-        let made = draft.item(&c.env, action.clone(), seed_hex)?;
-        draft.offer(&mut c.env, made)?;
+        let made = match now {
+            Some(p) => PublicItem { action: action.clone(), seed_hex: p.seed_hex.clone(), paid_hex: Some(p.paid_hex.clone()) },
+            None => draft.item(&c.env, action.clone(), seed_hex)?,
+        };
+        draft.offer(&mut c.env, made.clone())?;
+        let signed = made.paid_hex.map(|paid_hex| SignedPay { seq, seed_hex: made.seed_hex, paid_hex });
+        // Nobody knows who makes the next batch, and only this node can sign: whoever makes it pays with this.
+        if now.is_none() && self.turn.is_some() {
+            self.signs.extend(signed.clone().map(|p| (action.clone(), p)));
+        }
         let promised = self.promise(at_risk);
         let hall = matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } });
-        self.waiting.push(Waiting { req_id, action, item: Some(item), own: None, at_risk, promised, desk });
+        self.waiting.push(Waiting { req_id, action, item: Some(item), own: None, at_risk, promised, desk, signed });
         // The house answers the order in the same batch.
         if hall { self.house(c, Some(item)) } else { Ok(()) }
     }
@@ -2223,10 +2273,10 @@ impl Sequencer {
             },
         };
         let since_ms = self.held_back.as_ref().filter(|u| u.entry == entry).map_or(c.now_ms, |u| u.since_ms);
-        for (req_id, action) in self.unmade(out) {
+        for w in self.unmade(out) {
             match entry {
-                Some(_) => self.queue.push_back(Waits::new((req_id, action))),
-                None => out.extend(tell(req_id, Err(format!("no batch can be made now: {why}")))),
+                Some(_) => self.queue.push_back(w),
+                None => out.extend(tell(w.req_id, Err(format!("no batch can be made now: {why}")))),
             }
         }
         if let Some(n) = entry {
@@ -2249,7 +2299,7 @@ impl Sequencer {
             out.extend(tell(w.req_id, Err(format!("a batch with it could not be proved: {why}"))));
         }
         let again = self.unmade(out);
-        self.queue.extend(again.into_iter().map(Waits::new));
+        self.queue.extend(again);
     }
 
     fn unpromise(&mut self, w: &Waiting) {
@@ -2409,7 +2459,7 @@ impl Sequencer {
                 // Who waits for this batch waits for the next.
                 let mut out = vec![alert("producer", e)];
                 let again = self.unmade(&mut out);
-                self.queue.extend(again.into_iter().map(Waits::new));
+                self.queue.extend(again);
                 return Ok(out);
             }
         };
@@ -2428,7 +2478,7 @@ impl Sequencer {
             Err(e) => {
                 for w in m.waiting {
                     self.unpromise(&w);
-                    self.queue.push_back(Waits::new((w.req_id, w.action)));
+                    self.queue.push_back(Waits::again(w));
                 }
                 return Err(e);
             }
@@ -2559,7 +2609,7 @@ impl Sequencer {
         }
         if t.mine.as_ref().is_some_and(|m| !k.holds(m.0, &m.1)) || !self.level(c) && self.draft.is_some() {
             let waiting = self.unmade(&mut out);
-            self.queue.extend(waiting.into_iter().map(Waits::new));
+            self.queue.extend(waiting);
         }
         out.extend(self.take(c)?);
         out.extend(self.call(c)?);
@@ -2650,8 +2700,8 @@ impl Sequencer {
         let taken: BTreeMap<Vec<u8>, usize> = items.iter().enumerate().map(|(i, x)| (of(&x.action), i)).collect();
         let mut waiting = vec![];
         let mut all = self.unmade(out);
-        all.extend(std::mem::take(&mut self.queue).into_iter().map(|w| (w.req_id, w.action)));
-        for (req_id, mut action) in all {
+        all.extend(std::mem::take(&mut self.queue));
+        for Waits { req_id, mut action, signed, .. } in all {
             let found = taken.get(&of(&action));
             if found.is_some() {
                 // The order may wait after this batch, and this node pay it in one of its own, also after it started again: whoever made the batch may be away by then.
@@ -2663,19 +2713,19 @@ impl Sequencer {
                 }
             }
             let desk = desks(&action);
-            let w = |item| Waiting { req_id, action: action.clone(), item, own: None, at_risk: 0, promised: false, desk };
+            let w = |item| Waiting { req_id, action: action.clone(), item, own: None, at_risk: 0, promised: false, desk, signed: signed.clone() };
             match (found, order_of(&action)) {
                 (Some(i), _) => waiting.push(w(Some(*i))),
                 (None, Some(o)) if blind.orders.contains(&o) => waiting.push(w(None)),
                 (None, Some(_)) => out.extend(tell(req_id, Err("the batch of its round is locked without it: seal it for the next".into()))),
-                (None, None) => self.queue.push_back(Waits::new((req_id, action))),
+                (None, None) => self.queue.push_back(Waits { signed, ..Waits::new((req_id, action)) }),
             }
         }
         Ok(waiting)
     }
 
     /// Take back what waits in the draft and in a block of this node that is not locked, for the next. What an order was sealed to is over when another block has its number, but it may still be in that one.
-    fn unmade(&mut self, out: &mut Effects) -> Vec<(Option<u64>, MempoolAction)> {
+    fn unmade(&mut self, out: &mut Effects) -> Vec<Waits> {
         let mut all = std::mem::take(&mut self.waiting);
         all.extend(self.turn.as_mut().and_then(|t| t.mine.take()).into_iter().flat_map(|m| m.2));
         self.blind.clear();
@@ -2696,7 +2746,7 @@ impl Sequencer {
                     Err("excluded from finalized unified-log batch: single-use ticket keys are released strictly for finalized log entries and excluded ciphertexts stay closed forever".into()),
                 ));
             } else if w.req_id.is_some() || intent_of(&w.action).is_none_or(|i| self.window.iter().all(|a| intent_of(a) != Some(i))) {
-                again.push((w.req_id, w.action));
+                again.push(Waits::again(w));
             }
         }
         again
@@ -2739,10 +2789,10 @@ impl Sequencer {
         for (n, mut q) in std::mem::take(&mut self.behind) {
             out.extend(Self::let_go(c, n, &mut q)?);
         }
-        let opening = self.flight.take().into_iter().flat_map(|f| f.waiting).map(|w| (w.req_id, w.action));
-        let mut waiting: Vec<_> = opening.filter(|w| w.0.is_some()).collect();
+        let opening = self.flight.take().into_iter().flat_map(|f| f.waiting).map(Waits::again);
+        let mut waiting: Vec<_> = opening.filter(|w| w.req_id.is_some()).collect();
         waiting.extend(self.unmade(&mut out));
-        self.queue.extend(waiting.into_iter().map(Waits::new));
+        self.queue.extend(waiting);
         let seq = state.seq;
         let why = format!("this node went on from the state before batch {seq}, and has not seen what is in the batches from {} on", self.head.seq);
         let ids = self.queue.iter().chain(self.checking.values()).filter_map(|w| w.req_id);
@@ -3807,9 +3857,10 @@ impl Sequencer {
                 out.extend(self.follow(c, wal)?);
                 Ok(out)
             }
-            WireMsg::GossipAction { action } if matches!(from, PeerId::Producer(_)) && self.turn.is_some() => {
+            WireMsg::GossipAction { action, signed } if matches!(from, PeerId::Producer(_)) && self.turn.is_some() => {
                 if self.queue.len() < MOST_WAITING {
-                    self.queue.push_back(Waits::new((None, action)));
+                    let signed = signed.filter(|_| is_paid(&action));
+                    self.queue.push_back(Waits { signed, ..Waits::new((None, action)) });
                 }
                 self.take(c)
             }
