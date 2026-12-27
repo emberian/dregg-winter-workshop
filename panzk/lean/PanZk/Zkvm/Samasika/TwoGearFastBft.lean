@@ -1180,6 +1180,250 @@ theorem witness_fast_gear_on_toyTable :
   obtain ⟨hidle, v, p, hv, hprop, hhon, _, V, N, hF, hL, hC⟩ := h
   exact ⟨hidle, v, p, hv, hprop, hhon, V, N, hF, hL, hC⟩
 
+/-! ## 4. Stake-weighted WISH view synchronization (`2Δ` sync / `3Δ` full core status) and withheld-lock precedence -/
+
+/-- Public 5-producer stake table `[30, 25, 20, 15, 10]` (total `100`, quorum `≥ 67`, third `≤ 33`). -/
+def publicFiveTable : Table Nat :=
+  ⟨[0, 1, 2, 3, 4], fun i => [30, 25, 20, 15, 10].getD i 0, 100, by decide, by decide⟩
+
+/-- **Stake-weighted WISH view synchronization (`wish_quorum_entry_synchronizes`).**
+Under Bravo-Chockler-Gotsman's WISH synchronizer weighted by stake (`> 1/3` stake echo + `> 2/3` stake enter),
+whenever at most `1/3` stake is off-rule (`T.Third off`), the honest core holds `> 2/3` stake (`T.Quorum core`),
+and the first honest core entry into view `r` occurs at time `t₁` (witnessing `T.Quorum (wished t₁)`):
+1. Strictly more than `1/3` of total stake is honest and already wished `≥ r` by `t₁`.
+2. Within `Δ` (by `t₁ + Δ`), every core member echoes, giving `> 2/3` honest stake wishing `≥ r`.
+3. Within `2Δ` (by `t₁ + 2 * Δ`), the entire `> 2/3` honest core enters view `r`.
+4. Within `3Δ` (by `t₁ + 3 * Δ`), every leader (even one that entered at `t₁`) receives all honest core statuses. -/
+theorem wish_quorum_entry_synchronizes {ι : Type} {T : Table ι} {off core : ι → Bool}
+    (hThird : T.Third off)
+    (hCoreHonest : ∀ i ∈ T.voters, core i = true → off i = false)
+    (hCoreQuorum : T.Quorum core)
+    {Δ t₁ : Nat}
+    {wished entered statusSent : Nat → ι → Bool}
+    {statusDelivered : Nat → ι → ι → Bool}
+    (hFirstEntry : T.Quorum (wished t₁))
+    (hEchoRule : ∀ t, T.total < 3 * T.signed (fun i => wished t i && !off i) →
+      ∀ j ∈ T.voters, core j = true → wished (t + Δ) j = true)
+    (hEnterRule : ∀ t, T.Quorum (fun i => wished t i && !off i) →
+      ∀ j ∈ T.voters, core j = true → entered (t + Δ) j = true)
+    (hSendStatus : ∀ t j, j ∈ T.voters → core j = true → entered t j = true →
+      statusSent t j = true)
+    (hDeliverStatus : ∀ t j leader, j ∈ T.voters → core j = true → statusSent t j = true →
+      statusDelivered (t + Δ) leader j = true) :
+    T.total < 3 * T.signed (fun i => wished t₁ i && !off i) ∧
+    T.Quorum (fun i => wished (t₁ + Δ) i && !off i) ∧
+    (∀ j ∈ T.voters, core j = true → entered (t₁ + 2 * Δ) j = true) ∧
+    (∀ leader, ∀ j ∈ T.voters, core j = true → statusDelivered (t₁ + 3 * Δ) leader j = true) := by
+  have hHonestThird : T.total < 3 * T.signed (fun i => wished t₁ i && !off i) := by
+    have hSplit := weight_split T.stake T.voters (wished t₁) off
+    unfold Table.Third Table.signed at hThird
+    unfold Table.Quorum Table.signed at hFirstEntry
+    unfold Table.signed
+    omega
+  have hCoreWished : ∀ j ∈ T.voters, core j = true → wished (t₁ + Δ) j = true :=
+    hEchoRule t₁ hHonestThird
+  have hQuorumHonestWished : T.Quorum (fun i => wished (t₁ + Δ) i && !off i) := by
+    have hMono : T.signed core ≤ T.signed (fun i => wished (t₁ + Δ) i && !off i) :=
+      weight_mono _ fun j hj hc => by
+        simp only [Bool.and_eq_true, Bool.not_eq_true']
+        exact ⟨hCoreWished j hj hc, hCoreHonest j hj hc⟩
+    unfold Table.Quorum at hCoreQuorum ⊢
+    omega
+  have hCoreEntered : ∀ j ∈ T.voters, core j = true → entered (t₁ + 2 * Δ) j = true := by
+    rw [show t₁ + 2 * Δ = (t₁ + Δ) + Δ by omega]
+    exact hEnterRule (t₁ + Δ) hQuorumHonestWished
+  have hCoreStatuses : ∀ leader, ∀ j ∈ T.voters, core j = true → statusDelivered (t₁ + 3 * Δ) leader j = true := by
+    intro leader j hj hc
+    rw [show t₁ + 3 * Δ = (t₁ + 2 * Δ) + Δ by omega]
+    exact hDeliverStatus (t₁ + 2 * Δ) j leader hj hc (hSendStatus (t₁ + 2 * Δ) j hj hc (hCoreEntered j hj hc))
+  exact ⟨hHonestThird, hQuorumHonestWished, hCoreEntered, hCoreStatuses⟩
+
+/-- **Full-core `3Δ` status coverage covers any hidden `> 2/3` lock (`full_core_status_covers_hidden_lock`).**
+When the leader waits `3Δ` to collect all honest core statuses (`∀ i ∈ T.voters, core i = true → reported i = true`)
+instead of stopping at the first `> 2/3` quorum (such as `25 + 20 + 15 + 10 = 70%`), ANY prior `> 2/3`-stake
+precommit lock `Locked T V r₀ v`:
+1. Intersects the reported statuses in strictly more than `1/3` total honest stake;
+2. Includes at least one honest precommitter `i` with `reported i = true` carrying a verified `Polka T V r₀ v`;
+3. Ensures every polka at round `r' ≥ r₀` (and hence the highest reported verified polka) is for `v`. -/
+theorem full_core_status_covers_hidden_lock {ι β : Type} {T : Table ι} {off core reported : ι → Bool}
+    (hThird : T.Third off)
+    (hCoreHonest : ∀ i ∈ T.voters, core i = true → off i = false)
+    (hCoreQuorum : T.Quorum core)
+    (hFullCore : ∀ i ∈ T.voters, core i = true → reported i = true)
+    {V : Votes ι β} (hV : Finality.Follows T off V) {r₀ : Nat} {v : β}
+    (hLock : Locked T V r₀ v) :
+    T.total < 3 * T.signed (fun i => reported i && V.precommit r₀ i v && !off i) ∧
+    (∃ i ∈ T.voters, reported i = true ∧ off i = false ∧ V.precommit r₀ i v = true ∧ Polka T V r₀ v) ∧
+    (∀ r' w, r₀ ≤ r' → Polka T V r' w → w = v) := by
+  have hShare : T.total < 3 * T.signed (fun i => core i && V.precommit r₀ i v) :=
+    T.quorums_share hCoreQuorum hLock
+  have hMono : T.signed (fun i => core i && V.precommit r₀ i v) ≤
+      T.signed (fun i => reported i && V.precommit r₀ i v && !off i) :=
+    weight_mono _ fun i hi h => by
+      simp only [Bool.and_eq_true, Bool.not_eq_true'] at h ⊢
+      exact ⟨⟨hFullCore i hi h.1, h.2⟩, hCoreHonest i hi h.1⟩
+  have hGtThird : T.total < 3 * T.signed (fun i => reported i && V.precommit r₀ i v && !off i) := by omega
+  have hPos : 0 < weight T.stake T.voters (fun i => reported i && V.precommit r₀ i v && !off i) := by
+    unfold Table.signed at hGtThird
+    omega
+  obtain ⟨i, hi, his⟩ := exists_of_weight_pos hPos
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at his
+  have hPolka : Polka T V r₀ v := hV.precommit_polka i r₀ v his.2 his.1.2
+  exact ⟨hGtThird, ⟨i, hi, his.1.1, his.2, his.1.2, hPolka⟩,
+    fun r' w hr' hpk => (polka_after_lock hV hThird hLock r' w hr' hpk).symm⟩
+
+/-- **Full-core `3Δ` status coverage covers even a single honest core precommitter.**
+Even before a full lock forms, collecting all honest core statuses guarantees that if any honest core member `j`
+holds a precommit at round `r₀` for `v`, `j`'s status and its backing `Polka T V r₀ v` are reported to the leader. -/
+theorem full_core_status_covers_any_core_precommit {ι β : Type} {T : Table ι} {off core reported : ι → Bool}
+    (hCoreHonest : ∀ i ∈ T.voters, core i = true → off i = false)
+    (hFullCore : ∀ i ∈ T.voters, core i = true → reported i = true)
+    {V : Votes ι β} (hV : Finality.Follows T off V)
+    {j : ι} (hj : j ∈ T.voters) (hjc : core j = true) {r₀ : Nat} {v : β}
+    (hPre : V.precommit r₀ j v = true) :
+    reported j = true ∧ off j = false ∧ Polka T V r₀ v :=
+  ⟨hFullCore j hj hjc, hCoreHonest j hj hjc, hV.precommit_polka j r₀ v (hCoreHonest j hj hjc) hPre⟩
+
+/-- **Early-70% omission tooth on `[30, 25, 20, 15, 10]` (`tooth_early_70_omits_hidden_lock`).**
+With `off = {15, 10}` (`25 ≤ 33`, `Third`) and honest core `{30, 25, 20}` (`75 > 66`, `Quorum`):
+halting status collection at the first `70%` quorum `{25, 20, 15, 10}` omits seat `0`'s (`30%`) precommit on
+block `7`. If `{15, 10}` then fall silent, the remaining unlocked honest core `{25, 20}` weighs only `45%`
+(not a quorum), stalling a fresh proposal — whereas full `3Δ` core collection `{30, 25, 20}` includes seat `0`
+and its polka, enabling all `75%` of the core to converge on block `7`. -/
+theorem tooth_early_70_omits_hidden_lock :
+    let off : Nat → Bool := fun i => decide (i = 3 ∨ i = 4)
+    let core : Nat → Bool := fun i => decide (i = 0 ∨ i = 1 ∨ i = 2)
+    let early70 : Nat → Bool := fun i => decide (i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4)
+    let V : Votes Nat Nat :=
+      ⟨fun r i v => decide (r = 0 ∧ v = 7 ∧ (i = 0 ∨ i = 1 ∨ i = 3)),
+       fun r i v => decide (r = 0 ∧ v = 7 ∧ i = 0)⟩
+    publicFiveTable.Third off ∧
+    publicFiveTable.Quorum core ∧
+    publicFiveTable.Quorum early70 ∧
+    Finality.Follows publicFiveTable off V ∧
+    Polka publicFiveTable V 0 7 ∧
+    (∀ i ∈ publicFiveTable.voters, early70 i = true → V.precommit 0 i 7 = false) ∧
+    ¬ publicFiveTable.Quorum (fun i => core i && !V.precommit 0 i 7) ∧
+    (core 0 = true ∧ V.precommit 0 0 7 = true) := by
+  refine ⟨by decide, by decide, by decide, ?_, by decide, by decide, by decide, by decide⟩
+  refine ⟨fun i r v w _ h1 h2 => ?_, fun i r v _ h1 => ?_, fun i r r' v w _ lt h1 h2 _ => ?_⟩
+  · simp only [decide_eq_true_eq] at h1 h2; omega
+  · simp only [decide_eq_true_eq] at h1; obtain ⟨rfl, rfl, _⟩ := h1; decide
+  · simp only [decide_eq_true_eq] at h1 h2; omega
+
+/-- **Withheld fast lock supersedes incompatible provisional lottery growth (`withheld_lock_supersedes_provisional_tail`).**
+Suppose checkpoint `h` (`LockedTo N Vs [] h`) was followed in an earlier round `r_fast` by a valid `> 2/3` fast lock
+on `w_fast ++ h.headD []` (`w_fast ≠ []`), forming `p_fast := spanOn h (h.headD []) w_fast`, while during a partition
+or restart producers provisionally grew an incompatible lottery tail `tail_prov` (`¬ (w_fast ++ h.headD []) <:+ tail_prov`).
+Revealing the withheld fast lock across restart preserves `Finality.one_lock` and `CertifiedGrowth` safety:
+1. No round `r'` (earlier or later) can ever lock `tail_prov` or any chain other than `w_fast ++ h.headD []`;
+2. No round `r' ≥ r_fast` can ever form a polka for any chain other than `w_fast ++ h.headD []`;
+3. `p_fast` is the unique `Next N Vs h` lock, every `LockedAhead` and every `N.Certified` statement at height
+   `p_fast.length` equals `p_fast` (honest `SignsAhead` stakers never certify `tail_prov`), and every honest
+   `SignsAhead` staker remains `Net.Ruled` (unconvicted);
+4. Re-anchoring `tipHaving` on `p_fast.headD [] = w_fast ++ h.headD []` keeps every block of `p_fast` and strictly
+   supersedes `tail_prov` regardless of whether `tail_prov` appears in `evs`;
+5. Every post-revelation block built from slot `f` onward above `p_fast.headD []` contains every block of `p_fast`. -/
+theorem withheld_lock_supersedes_provisional_tail {ι α : Type} [DecidableEq α]
+    {N : Net ι (TaggedBlock α)} {Vs : Statement (TaggedBlock α) → Votes ι (List (TaggedBlock α))}
+    {off : ι → Bool}
+    (hV : ∀ s, Finality.Follows (N.table s) off (Vs s))
+    (ho : ∀ s, (N.table s).Third off)
+    (hS : SignsAhead N off Vs)
+    {h : Statement (TaggedBlock α)} (lh : LockedTo N Vs [] h)
+    {w_fast : List (TaggedBlock α)} {r_fast : Nat} (ne_fast : w_fast ≠ [])
+    (hFastLock : Locked (N.table h) (Vs h) r_fast (w_fast ++ h.headD []))
+    {tail_prov : List (TaggedBlock α)} (hIncompat : ¬ (w_fast ++ h.headD []) <:+ tail_prov)
+    (better : Nat → List (TaggedBlock α) → List (TaggedBlock α) → Bool)
+    (evs : List (Nat × List (TaggedBlock α)))
+    {slot : TaggedBlock α → Nat} {ruled : List (TaggedBlock α) → Bool}
+    (ruled_nil : ruled [] = false) {f : Nat}
+    (reanchored : ∀ {b : TaggedBlock α} {l : List (TaggedBlock α)},
+      ruled (b :: l) = true → f ≤ slot b →
+      ∃ c evs', (w_fast ++ h.headD []) <:+ c ∧ tipHaving better c evs' = l) :
+    let p_fast := spanOn h (h.headD []) w_fast
+    (∀ r' w, Locked (N.table h) (Vs h) r' w → w = w_fast ++ h.headD []) ∧
+    (∀ r', ¬ Locked (N.table h) (Vs h) r' tail_prov) ∧
+    (∀ r' w, r_fast ≤ r' → Polka (N.table h) (Vs h) r' w → w = w_fast ++ h.headD []) ∧
+    (Next N Vs h p_fast ∧
+      (∀ p', Next N Vs h p' → p' = p_fast) ∧
+      (∀ s, LockedAhead N Vs s → s.length = p_fast.length → s = p_fast) ∧
+      (∀ b g, N.Certified (b :: g) → (b :: g).length = p_fast.length → b :: g = p_fast) ∧
+      (∀ i, off i = false → ¬ N.Convicted i)) ∧
+    ((∀ x ∈ p_fast, x <:+ tipHaving better (w_fast ++ h.headD []) evs) ∧
+      tipHaving better (w_fast ++ h.headD []) evs ≠ tail_prov) ∧
+    (∀ {l : List (TaggedBlock α)}, ruled l = true → f ≤ label slot l → ∀ x ∈ p_fast, x <:+ l) := by
+  intro p_fast
+  have hNext : Next N Vs h p_fast := ⟨w_fast, r_fast, ne_fast, hFastLock, rfl⟩
+  have hAhead : LockedAhead N Vs p_fast := ⟨p_fast, .step lh hNext, List.suffix_refl _⟩
+  have hHead : p_fast.headD [] = w_fast ++ h.headD [] := spanOn_head h w_fast
+  refine ⟨fun r' w hl => one_lock (hV h) (ho h) hl hFastLock,
+    fun r' hl => hIncompat (one_lock (hV h) (ho h) hl hFastLock ▸ List.suffix_refl _),
+    fun r' w hr' hpk => (polka_after_lock (hV h) (ho h) hFastLock r' w hr' hpk).symm,
+    ⟨hNext,
+     fun p' hn' => Next.unique hV ho hn' hNext,
+     fun s hs hlen => lockedAhead_unique hV ho hs hAhead hlen,
+     fun b g hcert hlen =>
+       lockedAhead_unique hV ho (certified_is_locked (ho g).twoThirds hS hcert) hAhead hlen,
+     fun i hi => ruled_never_convicted (signsAhead_ruled hV ho hS hi)⟩,
+    ⟨fun x hx => keeps_every_lock hAhead better evs (hHead ▸ List.suffix_refl _) x hx,
+     fun heq => hIncompat (heq ▸ tipHaving_has better (w_fast ++ h.headD []) evs)⟩,
+    fun hr hf => no_locked_block_is_left hAhead ruled_nil (by rwa [hHead]) hr hf⟩
+
+/-- **Executable witness of `wish_quorum_entry_synchronizes` on `[30, 25, 20, 15, 10]`.**
+With `off = {3, 4}` (`25% ≤ 1/3`), `core = {0, 1, 2}` (`75% > 2/3`), and seat `0` entering first at `t₁ = 10`
+after seeing wishes from `{0, 1, 3}` (`70%`), the entire honest core enters by `t₁ + 2Δ = 12` and delivers all
+core statuses by `t₁ + 3Δ = 13`. -/
+theorem witness_wish_sync_on_public_five :
+    let off : Nat → Bool := fun i => decide (i = 3 ∨ i = 4)
+    let core : Nat → Bool := fun i => decide (i = 0 ∨ i = 1 ∨ i = 2)
+    let wished : Nat → Nat → Bool := fun t i =>
+      decide ((10 ≤ t ∧ (i = 0 ∨ i = 1 ∨ i = 3)) ∨ (11 ≤ t ∧ i = 2))
+    let entered : Nat → Nat → Bool := fun t i =>
+      decide ((10 ≤ t ∧ i = 0) ∨ (12 ≤ t ∧ (i = 1 ∨ i = 2)))
+    let statusSent : Nat → Nat → Bool := entered
+    let statusDelivered : Nat → Nat → Nat → Bool := fun t _ j =>
+      decide (11 ≤ t ∧ j = 0 ∨ 13 ≤ t ∧ (j = 1 ∨ j = 2))
+    publicFiveTable.total < 3 * publicFiveTable.signed (fun i => wished 10 i && !off i) ∧
+    publicFiveTable.Quorum (fun i => wished 11 i && !off i) ∧
+    (∀ j ∈ publicFiveTable.voters, core j = true → entered 12 j = true) ∧
+    (∀ leader, ∀ j ∈ publicFiveTable.voters, core j = true → statusDelivered 13 leader j = true) := by
+  have h := wish_quorum_entry_synchronizes (T := publicFiveTable)
+    (off := fun i => decide (i = 3 ∨ i = 4))
+    (core := fun i => decide (i = 0 ∨ i = 1 ∨ i = 2))
+    (Δ := 1) (t₁ := 10)
+    (wished := fun t i => decide ((10 ≤ t ∧ (i = 0 ∨ i = 1 ∨ i = 3)) ∨ (11 ≤ t ∧ i = 2)))
+    (entered := fun t i => decide ((10 ≤ t ∧ i = 0) ∨ (12 ≤ t ∧ (i = 1 ∨ i = 2))))
+    (statusSent := fun t i => decide ((10 ≤ t ∧ i = 0) ∨ (12 ≤ t ∧ (i = 1 ∨ i = 2))))
+    (statusDelivered := fun t _ j => decide (11 ≤ t ∧ j = 0 ∨ 13 ≤ t ∧ (j = 1 ∨ j = 2)))
+    (by decide) (by decide) (by decide) (by decide)
+    (fun t hgt j hj hc => by
+      have ht : 10 ≤ t := Nat.le_of_not_lt fun hlt => by
+        have hzero : publicFiveTable.signed (fun i => decide ((10 ≤ t ∧ (i = 0 ∨ i = 1 ∨ i = 3)) ∨ (11 ≤ t ∧ i = 2)) && !decide (i = 3 ∨ i = 4)) = 0 := by
+          simp only [Table.signed, publicFiveTable, weight_cons, weight_nil]
+          have h10 : ¬ 10 ≤ t := by omega
+          have h11 : ¬ 11 ≤ t := by omega
+          simp [h10, h11]
+        rw [hzero] at hgt
+        simp [publicFiveTable] at hgt
+      simp only [decide_eq_true_eq] at hc ⊢
+      omega)
+    (fun t hq j hj hc => by
+      have ht : 11 ≤ t := Nat.le_of_not_lt fun hlt => by
+        unfold Table.Quorum Table.signed at hq
+        simp only [publicFiveTable, weight_cons, weight_nil] at hq
+        have h11 : ¬ 11 ≤ t := by omega
+        by_cases h10 : 10 ≤ t
+        · simp [h10, h11] at hq
+        · simp [h10, h11] at hq
+      simp only [decide_eq_true_eq] at hc ⊢
+      omega)
+    (fun _ _ _ _ he => he)
+    (fun t j _ _ hc hs => by
+      simp only [decide_eq_true_eq] at hc hs ⊢
+      omega)
+  exact h
+
 #assert_std_axioms cross_gear_ballot_once cross_gear_ballot_shown_agree cross_gear_lock_unique
   cross_gear_fast_vs_lottery_impossible two_gear_safety_and_quorum_intersection
   tooth_cross_gear_conflict_convicts_and_honest_safe swrrPick_spec swrr_credit_invariant
@@ -1188,5 +1432,8 @@ theorem witness_fast_gear_on_toyTable :
   workshop_stakes_honest_bounds idle_produces_zero_blocks fast_round_locks_and_certifies
   fast_gear_demand_progress_and_zero_idle fallback_gear_preserves_certified_growth
   witness_fast_gear_on_toyTable
+  wish_quorum_entry_synchronizes full_core_status_covers_hidden_lock
+  full_core_status_covers_any_core_precommit tooth_early_70_omits_hidden_lock
+  withheld_lock_supersedes_provisional_tail witness_wish_sync_on_public_five
 
 end PanZk.Zkvm.Samasika.TwoGearFastBft
