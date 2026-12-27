@@ -684,13 +684,14 @@ theorem book_claim_unrefuted_of_folded {H : Comp} {Q : Asked} {P : Type} [Nonemp
 Composes `proofs_of_straightline`, `Closing.tree_runs`, and `Closing.root_settles_on_l1`: under
 `CollisionFree log` and per-node `NodeSound`, an accepted root proof either settles the ledger on
 L1 along its linked span or exhibits a failing node's `RbrBad` event. -/
-theorem root_settles_on_l1_of_straightline {H : Comp} {Q : Asked} {M : Type} {cfg : Config}
-    {Says : Dg → (Nat → Word) → Prop} {sponge : SpongeRel} {ns : List Dg}
+theorem root_settles_on_l1_of_straightline {H : Comp} {Q : Asked} {M E : Type} {cfg : Config}
+    {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {sponge : SpongeRel} {ns : List Dg}
     {Query D : Type} [DecidableEq Query] [DecidableEq D]
     (nb : ¬ Book.Broken H Q) (hs : IsComp H Q sponge) (bc : BookCfg H Q cfg) (N : Native M)
     (hns : ChainIn H Q Dg.zero ns)
     (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → Closing.OrdersSay H Q S)
     (righted : ∀ name, ns[rightsKey]? = some name → ∀ S, Says name S → Closing.RightsSay H Q S)
+    (joined : Closing.Joined H Q ev Says ns)
     (log : List (Query × D)) (hcf : CollisionFree log)
     (decode : Query → NodeWit NodeStmt D) (nodeOk : NodeStmt → List NodeStmt → Bool)
     (Accepts : NodeStmt → Nat → D → Prop) (RbrBad : Nat → NodeStmt → D → Prop) (vk : D)
@@ -706,12 +707,12 @@ theorem root_settles_on_l1_of_straightline {H : Comp} {Q : Asked} {M : Type} {cf
     (moved : movesL1 H state pre outs acts claims ds es quorum signers (established H N inst Dg.zero cs))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s)
     (e : rootOf H s = state) (nd : NextDeposits H Q cfg s.inbox ds) :
-    ((∃ ps, ClosedAlong H Q (ShownBy H Q Says (Closing.Runs H Q Says) inst) inst pre post outs ps) ∧
-      ∀ ps, ClosedAlong H Q (ShownBy H Q Says (Closing.Runs H Q Says) inst) inst pre post outs ps →
+    ((∃ ps, ClosedAlong H Q (ShownBy H Q ev Says (Closing.Runs H Q ev Says) inst) inst pre post outs ps) ∧
+      ∀ ps, ClosedAlong H Q (ShownBy H Q ev Says (Closing.Runs H Q ev Says) inst) inst pre post outs ps →
         (total ps).deposits = ds ∧ (total ps).exits = es ∧
-        ∃ (as : List (List (Action (Seen M)))) (s' : L2State),
-          Passes H cfg (withLegs (l1Backend H Q N inst) (Shows H Q Says inst)) s ps as s' ∧
-          applyAll cfg (withLegs (l1Backend H Q N inst) (Shows H Q Says inst)) s as.flatten = some s' ∧
+        ∃ (as : List (List (Action (Seen M ⊕ E)))) (s' : L2State),
+          Passes H cfg (withLegs (withEv (l1Backend H Q N inst) (ev inst)) (Shows H Q ev Says inst)) s ps as s' ∧
+          applyAll cfg (withLegs (withEv (l1Backend H Q N inst) (ev inst)) (Shows H Q ev Says inst)) s as.flatten = some s' ∧
           Good s' ∧ rootOf H s' = post ∧ as.flatten.length < 2 ^ 64 ∧
           as.flatten.length = acts.toNat ∧ w64 as.flatten.length = acts ∧
           as.flatten.flatMap exitsOf = es.map fun e => e.pays H) ∨
@@ -719,7 +720,7 @@ theorem root_settles_on_l1_of_straightline {H : Comp} {Q : Asked} {M : Type} {cf
   rcases proofs_of_straightline log hcf decode nodeOk Accepts RbrBad vk hnode hNode depth
       ⟨inst, pre, post, outs⟩ root hacc with hp | bad
   · left
-    have hruns := Closing.tree_runs hs nb hns signed righted hp
+    have hruns := Closing.tree_runs hs nb hns signed righted joined hp
     exact (root_settles_on_l1 bc N hruns hd he hq moved g w ri e nd).resolve_left nb
   · exact .inr bad
 

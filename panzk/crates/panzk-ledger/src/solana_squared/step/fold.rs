@@ -49,22 +49,30 @@ pub(super) const FOLD_KEY: usize = 0;
 pub(super) const CLOSING_KEY: usize = 1;
 pub(super) const ORDERS_KEY: usize = 2;
 pub(super) const RIGHTS_KEY: usize = 3;
-const FIRST_ROOM: usize = 4;
+pub(super) const FIRST_ROOM: usize = 4;
 
 /// Lean's `chainProg` consumes one lane per block and a final lane even on an empty list.
 /// `foldProg` calls it once for the keys and `kidM` three times per child (claims, deposits, exits).
 const CHAIN_LANES: usize = 1_024;
 const TERMINALS: usize = 1 + 3 * CHILDREN;
-const PAYLOAD_BLOCKS: usize = CHAIN_LANES - TERMINALS - SHAPES.len() - ROOMS.len();
+// A plan can be sent to a receiver with either or both joined execution keys.
+const PAYLOAD_BLOCKS: usize = CHAIN_LANES - TERMINALS - SHAPES.len() - ROOMS.len() - 2;
 
 /// The room `name` of [`ROOMS`].
 pub fn room(name: &str) -> Option<Room> {
-    L1_ROOMS.iter().find(|r| r.0 == name && ROOMS.contains(&name)).map(|r| r.1)
+    let (_, mut room) = *L1_ROOMS.iter().find(|r| r.0 == name && ROOMS.contains(&name))?;
+    // The recursive open room also carries execution claims. The standalone
+    // open-room key remains unchanged.
+    if name == "open" {
+        let (_, claims) = *L1_ROOMS.iter().find(|r| r.0 == "claims")?;
+        (room.calls, room.writes, room.mints) = (claims.calls, claims.writes, claims.mints);
+    }
+    Some(room)
 }
 
 /// The counts that every fold's proof is padded to when it is to be a child. `the_room_holds_any_two_children`
-/// measures the verifier lanes for each pair of shapes. The heap adds 40 words for the header and keys and four per payload block to the two child blocks.
-/// The last region has room for 1,011 payload blocks, six keys and seven terminal lanes. The table has `2^32` bits.
+/// measures the verifier lanes for each pair of shapes. The heap adds up to 52 words for the header and keys and four per payload block to the two child blocks.
+/// The last region has room for 1,009 payload blocks, eight keys and seven terminal lanes. The table has `2^32` bits.
 pub fn fold_room() -> SemTileCounts {
     SemTileCounts { activations: vec![2, 40_960, 5_120, 7_680, 48, 54_272, 229_376, 4_096, 6, 1, CHAIN_LANES], arena_words: 3 << 20, hash_ops: 2_048 }
 }
@@ -234,6 +242,9 @@ impl Child {
         let (ret0, b) = b.split_first_chunk::<8>()?;
         let (fuel_out, b) = b.split_first_chunk::<8>()?;
         let key = usize::from(key);
+        if key >= super::sbpf_closing::FIRST {
+            return None;
+        }
         keys.0.get(key)?;
         let run = [FUEL, u64::from_le_bytes(*ret0), u64::from_le_bytes(*fuel_out)];
         let mut statement = batch_statement(&told.inst, &told.pre, &told.post, told.acts, &chain(&told.claims), [&told.deposits, &told.exits], run);
@@ -252,6 +263,9 @@ impl Child {
 
     /// Whether its proof is one of its statement in its key's room, which a fold asks for. It is checked once, beside whoever defers its checks ([`crate::checked`]).
     pub fn holds(&self) -> Result<(), String> {
+        if self.key >= super::sbpf_closing::FIRST || self.key == ORDERS_KEY || self.key == RIGHTS_KEY {
+            return Err("not a span key".into());
+        }
         let s = self.statement();
         let shape = [s.args.len() as u64, s.outs.len() as u64].map(u64::to_le_bytes).concat();
         let key = crate::checked::key("a fold's child", &[self.proof.program.book_digest(), &shape, &s.to_bytes(), &[self.key as u8], &self.proof.proof.to_bytes()]);
@@ -288,6 +302,15 @@ pub fn shape_files_of<E: SemField>(c: &TransparentChild<'_, E>) -> Result<Vec<(&
 pub struct Keys(Vec<Descriptor>);
 
 impl Keys {
+    pub(super) fn with_execution_descriptors(mut self, sparse: Descriptor, batched: Option<Descriptor>) -> Result<Self, StepError> {
+        if self.0.len() != super::sbpf_closing::FIRST {
+            return Err(StepError::Shape("execution descriptors already assigned"));
+        }
+        self.0.push(sparse);
+        self.0.extend(batched);
+        Ok(self)
+    }
+
     pub fn new(fold: Descriptor, closing: Descriptor, orders: Descriptor, rights: Descriptor, rooms: [Descriptor; ROOMS.len()]) -> Self {
         Keys([fold, closing, orders, rights].into_iter().chain(rooms).collect())
     }
@@ -305,7 +328,8 @@ impl Keys {
 
     /// Those that Lean emitted, from the directory of all (`artifacts/sem_vm/verifier`).
     pub fn read(dir: &std::path::Path) -> Result<Self, String> {
-        Ok(Keys(SHAPES.iter().chain(&ROOMS).map(|name| super::closing::descriptor(dir, name)).collect::<Result<_, _>>()?))
+        let keys = Keys(SHAPES.iter().chain(&ROOMS).map(|name| super::closing::descriptor(dir, name)).collect::<Result<_, _>>()?);
+        super::sbpf_closing::read_execution(dir, keys)
     }
 
     /// The descriptor of the proofs of orders ([`super::orders`]).
@@ -412,7 +436,9 @@ impl FoldBook {
     /// exits, where their blocks are and how many; the same of the keys; each child's part; the blocks.
     fn arena(&self, keys: &Keys, children: &[&Child]) -> Result<Vec<u64>, SemVmError> {
         let header = (8 * children.len() + 2).next_multiple_of(4);
-        let descriptor = |c: &Child| keys.0.get(c.key).ok_or_else(|| SemVmError::Execution("a child of no key".into()));
+        let descriptor = |c: &Child| keys.0.get(c.key)
+            .filter(|_| c.key < super::sbpf_closing::FIRST && c.key != ORDERS_KEY && c.key != RIGHTS_KEY)
+            .ok_or_else(|| SemVmError::Execution("not a span key".into()));
         let mut words = header + 4 * keys.0.len();
         for c in children {
             words += descriptor(c)?.block_words().next_multiple_of(4) + 4 * c.claims.len() + 12 * (c.deposits.len() + c.exits.len());
@@ -787,16 +813,16 @@ mod tests {
         let batch = Told { inst: INST, pre: A, post: A, acts: 1, claims: vec![B], deposits: vec![], exits: vec![] };
         let mut prefix = Told { claims: vec![], deposits: vec![Crossing::value(L1, 1)], ..batch.clone() };
         let mut plan = prefix.plan();
-        for _ in 0..1_011 - 3 {
+        for _ in 0..1_009 - 3 {
             plan = plan.then(&batch).unwrap();
         }
-        prefix.claims.resize(1_011 - 4, B);
+        prefix.claims.resize(1_009 - 4, B);
         prefix.acts += prefix.claims.len() as u64;
         assert_eq!(plan, prefix.then(&batch).unwrap().plan());
-        assert_eq!(plan.blocks, 1_011);
+        assert_eq!(plan.blocks, 1_009);
         assert!(plan.then(&batch).is_none());
-        for blocks in 1_012..=1_019 {
-            let tail = Told { claims: vec![B; blocks - 1_010], ..batch.clone() };
+        for blocks in 1_010..=1_019 {
+            let tail = Told { claims: vec![B; blocks - 1_008], ..batch.clone() };
             assert!(prefix.then(&tail).is_none(), "{blocks} payload blocks");
         }
         let mut exits = Told { exits: vec![Crossing::value(L1, 1); dsig_solana_wire::bridge_vault::MAX_EXITS], ..batch.clone() };
@@ -811,9 +837,10 @@ mod tests {
     /// Compare the planner with the actual emitted fold, including an execution one lane too large to prove.
     #[test]
     fn the_room_holds_any_two_children_up_to_the_payload_limit() {
-        let (book, keys, room) = (fold_book(), keys(), fold_room());
+        let (book, room) = (fold_book(), fold_room());
+        let keys = keys().with_execution_descriptors(descriptor("orders"), Some(descriptor("orders"))).unwrap();
         let (signers, mut at) = setup();
-        // Eight open batches of 126 blocks each: 16 deposits, 20 exits, 18 claims.
+        // Seven open batches of 126 blocks and an eighth of 124 blocks (1,006 total).
         let mut prefix = None::<(Told, Child)>;
         for i in 0..8 {
             let mut b = Batch::new(INST, &at);
@@ -825,11 +852,12 @@ mod tests {
                 b.send_back(A, 1, ZERO, [5; 4]).unwrap();
                 transact(&mut b, &signers, [73, n], &[(0, -5), (1, 1)], vec![Crossing::value(L1, 1); 4], 0, false);
             }
-            for j in 0..3 {
+            let extra = if i == 7 { 2 } else { 3 };
+            for j in 0..extra {
                 transact(&mut b, &signers, [75, 3 * i + j], &[(0, -1), (1, 1)], vec![], 0, false);
             }
             let t = b.proving_tape().told().unwrap();
-            assert_eq!((t.deposits.len(), t.exits.len(), t.claims.len()), (16, 20, 18));
+            assert_eq!((t.deposits.len(), t.exits.len(), t.claims.len()), (16, 20, 12 + 2 * extra as usize));
             let (child, post) = b.prove_child("open", [70 + i as u8; 32]).unwrap();
             at = post;
             prefix = Some(match prefix {
@@ -838,9 +866,9 @@ mod tests {
             });
         }
         let (prev, left) = prefix.unwrap();
-        assert_eq!(prev.plan().blocks, 1_008);
+        assert_eq!(prev.plan().blocks, 1_006);
         // A deposit and no claim, or one. The last child's empty lists still need their final lanes.
-        for (blocks, legs, fee) in [(1_011, vec![], 0), (1_012, vec![(0, -1)], 1)] {
+        for (blocks, legs, fee) in [(1_009, vec![], 0), (1_010, vec![(0, -1)], 1)] {
             let mut b = Batch::new(INST, &at);
             b.deposit(A, 1).unwrap();
             if !legs.is_empty() {
@@ -851,8 +879,8 @@ mod tests {
             let (right, _) = b.prove_child("small", [90 + legs.len() as u8; 32]).unwrap();
             let actual = SemTileCounts::of(&book.run(&INST, &keys, &[&left, &right]).unwrap());
             println!("{blocks} payload blocks: {actual:?}");
-            assert_eq!(actual.activations.last().copied(), Some(blocks + 13));
-            assert_eq!(actual.fits(&room), blocks <= 1_011);
+            assert_eq!(actual.activations.last().copied(), Some(blocks + 15));
+            assert_eq!(actual.fits(&room), blocks <= 1_009);
             assert_eq!(prev.plan().then(&tail).is_some(), actual.fits(&room));
             assert_eq!(prev.then(&tail).is_some(), actual.fits(&room));
             let mut extra_lane = room.clone();

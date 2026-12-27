@@ -83,7 +83,7 @@ pub fn room() -> SemTileCounts {
     most(&mut room.activations[7], 4_608);
     most(&mut room.activations[8], 12);
     room.activations.truncate(9);
-    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3, 1]);
+    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3, 1, 3]);
     room
 }
 
@@ -193,8 +193,21 @@ pub enum Shown<'a> {
     Traded(&'a OrdersLegs, &'a Claim, &'a ProvenLeg),
     /// The proof shows the claims of a transaction of rights but for its programs' legs, which are the claims before.
     Rights(&'a RightsLegs),
+    /// One joined proof covers consecutive evidence claims.
+    Executed(&'a super::sbpf_closing::Executed),
     /// The proof of what a ledger inside did shows its account's leg.
     Below(&'a Claim, &'a BelowLeg),
+}
+
+impl Shown<'_> {
+    fn claim_count(&self) -> usize {
+        match self {
+            Self::Executed(by) => by.count(),
+            Self::Traded(orders, ..) => orders.proof.statement.outs[0] as usize + 1,
+            Self::Rights(r) => r.claims,
+            _ => 1,
+        }
+    }
 }
 
 /// The program, whose keys' digest is in its statement ([`closing_book`]). L1 settles by a root over such a proof ([`super::fold::FoldBook::read_root`]).
@@ -333,8 +346,15 @@ impl ClosingBook {
             claims = rest;
             Ok(some.last().copied().unwrap_or_default())
         };
+        let mut consumed = 0usize;
         for s in shown {
             match s {
+                Shown::Executed(by) => {
+                    let record = by.append(keys, batch, consumed, &mut heap, names)?;
+                    next(by.count() as u64)?;
+                    records.extend([super::sbpf_closing::REGION, 0, 0, 0]);
+                    records.extend(record);
+                }
                 Shown::Left => records.extend_from_slice([[LEFT, 0, 0, 0], next(1)?].as_flattened()),
                 Shown::Transmitted(claim, by) => {
                     next(1)?;
@@ -366,6 +386,7 @@ impl ClosingBook {
                     records.extend_from_slice(below(&mut heap, keys, names, claim, by)?.as_flattened());
                 }
             }
+            consumed += s.claim_count();
         }
         if !claims.is_empty() {
             return Err(StepError::Shape("not a word on every claim"));
@@ -379,9 +400,38 @@ impl ClosingBook {
         self.program.execute_with_args(ENTRY, 0, 0, [*inst, *keys].as_flattened(), FUEL, pre, heap)
     }
 
+    /// Wrap a decoded closing state book directly (e.g., an emitted test book).
+    pub fn from_program(program: SemVmProgram) -> Self {
+        Self { program }
+    }
+
     /// The run on the proof of a batch of the instance `inst`, of all whose claims, in order, `shown` says what becomes.
     pub fn run(&self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>]) -> Result<SemExecution, StepError> {
         let exec = self.execute(inst, &keys.digest(), batch.statement().pre_root, self.arena(inst, keys, batch, shown)?)?;
+        if exec.statement.outcome != SemOutcome::Ok {
+            return Err(StepError::Refused);
+        }
+        Ok(exec)
+    }
+
+    /// Build a closing arena bypassing host `Stretch::follows` preflight so negative-control tests
+    /// can deliver a valid child proof for an altered claim directly into ClosingBook region 20.
+    pub fn run_unchecked_executed(&self, inst: &Root, keys: &Keys, batch: &Child, by: &super::sbpf_closing::Executed) -> Result<SemExecution, StepError> {
+        let mut heap = vec![0; 12];
+        let all = keys.names();
+        let first = put(&mut heap, all.iter().flatten().copied());
+        let names = [first, all.len() as u64];
+        heap[8..10].copy_from_slice(&names);
+        let descriptor = keys.get(batch.key).ok_or(StepError::Shape("a batch of no key"))?;
+        let base = descriptor.append_main_block(&mut heap, &batch.proof.streams()?)?;
+        heap[..2].copy_from_slice(&[base, batch.key as u64]);
+        let record = by.append_unchecked(keys, &mut heap, names)?;
+        let mut records = Vec::new();
+        records.extend([super::sbpf_closing::REGION, 0, 0, 0]);
+        records.extend(record);
+        records.extend([DONE, 0, 0, 0]);
+        heap[2] = put(&mut heap, records);
+        let exec = self.execute(inst, &keys.digest(), batch.statement().pre_root, heap)?;
         if exec.statement.outcome != SemOutcome::Ok {
             return Err(StepError::Refused);
         }
@@ -428,16 +478,10 @@ impl ClosingBook {
         let proof = LastWireProof::of(&self.program, exec, FOLD_OPENING, &room(), entropy)?;
         let (mut claims, mut at) = (Vec::new(), 0);
         for s in shown {
-            match s {
-                Shown::Left => claims.push(batch.claims[at]),
-                Shown::Traded(orders, ..) => at += orders.proof.statement.outs[0] as usize,
-                Shown::Rights(r) => {
-                    at += r.claims;
-                    continue;
-                }
-                Shown::Transmitted(..) | Shown::Proven(..) | Shown::Bound(..) | Shown::Below(..) => {}
+            if matches!(s, Shown::Left) {
+                claims.push(batch.claims[at]);
             }
-            at += 1;
+            at += s.claim_count();
         }
         Ok(Child { proof, key: CLOSING_KEY, claims, deposits: batch.deposits.clone(), exits: batch.exits.clone() })
     }

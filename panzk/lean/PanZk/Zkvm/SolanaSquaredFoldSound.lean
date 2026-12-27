@@ -361,6 +361,8 @@ theorem keyM_bwp {n : Nat} {es : ESt} {p j first cnt : W .u64} {keys : DW} (hp :
       V o.id = V p.id + (if (V j.id).toNat < ordersKey then 2#64 else 0#64)) := by
   unfold keyM
   bstep u1 h1
+  bstep past hpast
+  bstep room hroom
   bstep t h2
   bstep c h3
   bfrag readD_bwp (by wlt) with want h4

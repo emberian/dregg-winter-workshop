@@ -224,10 +224,11 @@ variable {Says : Dg → (Nat → Word) → Prop} {sponge : SpongeRel} {ns : List
 
 omit [CommRingOps E] [DecidableEq E] in
 theorem spanTree_runs
+    {Ex : Type} {ev : Dg → Backend Ex}
     (nb : ¬ Book.Broken H Q)
-    (leaf : ∀ key u v w, registered key u v w → Closing.Runs H Q Says inst u v w)
+    (leaf : ∀ key u v w, registered key u v w → Closing.Runs H Q ev Says inst u v w)
     (tree : SpanTree H Q inst registered ks a b o ps) :
-    Closing.Runs H Q Says inst a b o ∧ ps.length + 1 = ks.length := by
+    Closing.Runs H Q ev Says inst a b o ∧ ps.length + 1 = ks.length := by
   induction tree with
   | leaf h => exact ⟨leaf _ _ _ _ h, rfl⟩
   | @join l r ls rs lp rp p _ _ kids fit left right =>
@@ -247,10 +248,12 @@ any additional claim bundle. Extraction is of the actual batch, fold and
 closing books under the same descriptor list, including all nested ledgers.
 `Says` is the relation of the registered program descriptors. -/
 theorem closed_span_settles
+    {Ex : Type} [Nonempty Ex] {ev : Dg → Backend Ex}
     (nb : ¬ Book.Broken H Q) (hs : IsComp H Q sponge)
     (hns : ChainIn H Q Dg.zero ns)
     (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → Closing.OrdersSay H Q S)
     (righted : ∀ name, ns[rightsKey]? = some name → ∀ S, Says name S → Closing.RightsSay H Q S)
+    (joined : Closing.Joined H Q ev Says ns)
     (extracted : ∀ key u v w, registered key u v w → Closing.Proofs H Q Says sponge ns inst u v w)
     {cfg : Config} (bc : BookCfg H Q cfg) {n : Word} {ds es : List Crossing}
     (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
@@ -261,13 +264,13 @@ theorem closed_span_settles
     (e : rootOf H before = a) (nd : NextDeposits H Q cfg before.inbox ds) :
     ps.length + 1 = ks.length ∧ IsFlushedAccState out ∧
     (∀ q ∈ p :: ps, q.witness.holds ∧ q.matrix.holds) ∧
-    ∃ (acts : List (Action Unit)) (after : L2State),
-      applyAll cfg (Closing.insideBackend H Q Says inst) before acts = some after ∧
+    ∃ (acts : List (Action Ex)) (after : L2State),
+      applyAll cfg (Closing.insideBackend H Q ev Says inst) before acts = some after ∧
       Good after ∧ StateIn H Q after ∧ RootIn H Q after ∧ rootOf H after = b ∧
       acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧
       acts.flatMap exitsOf = es.map fun x => x.pays H := by
   obtain ⟨runs, count⟩ := spanTree_runs nb
-    (fun k u v o h => Closing.tree_runs hs nb hns signed righted (extracted k u v o h)) tree
+    (fun k u v o h => Closing.tree_runs hs nb hns signed righted joined (extracted k u v o h)) tree
   have applied := (Closing.runs_settle bc hd he runs g w ri e nd).resolve_left nb
   unfold settle at ok
   split at ok

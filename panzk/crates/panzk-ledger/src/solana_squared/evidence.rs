@@ -188,6 +188,9 @@ impl Chain {
             .deployed
             .iter()
             .flat_map(|(k, p)| {
+                if p.sparse_identity {
+                    return step::sbpf_evidence_book::ProgramEntry::of(p).digest(k);
+                }
                 let code: Vec<u8> = p.code().iter().flat_map(|w| w.to_le_bytes()).collect();
                 let shape = [p.version().as_u64(), p.entry() as u64].map(u64::to_le_bytes).concat();
                 digest50(b"solana-squared.program/v1", &[k, &shape, &code, p.rodata()])

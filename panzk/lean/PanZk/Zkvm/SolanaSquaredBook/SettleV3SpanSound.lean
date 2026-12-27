@@ -920,8 +920,8 @@ theorem span_kid_proof (fixed : Dg) {mem : Heap} {dom : UInt8} {inst : Dg} {firs
 /-! ## Kernel settlement for folded & closed spans -/
 
 /-- `Closing.insideBackend` never accepts a stuck-call claim, so `MempoolBook.Honest` holds unconditionally. -/
-private theorem insideBackend_honest {Says : Dg → (Nat → Word) → Prop} {inst : Dg} (law : Mempool.Law) :
-    Honest H Q cfg (Closing.insideBackend H Q Says inst) law :=
+private theorem insideBackend_honest {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {inst : Dg} (law : Mempool.Law) :
+    Honest H Q cfg (Closing.insideBackend H Q ev Says inst) law :=
   fun _ _ _ _ _ _ _ h => Bool.noConfusion h
 
 /-- **Force-window entries-alone theorem (W2)**: for any `SpanRun` with `r.s.committee = Dg.zero` whose
@@ -929,20 +929,19 @@ child satisfies `Closing.Runs`, collapsing the linked span via `BatchSpan.span_i
 `MempoolBook.entries_alone` + `MempoolBook.solana_settles` shows that the whole multi-batch span is
 `Ends` (`Mempool.Took`) and `Mempool.replay` of Solana's inbox entries alone (including native `kind = 1`
 forced calls and refunds). `Honest` holds automatically because `Closing.insideBackend.stuck = false`. -/
-theorem custodySpan_entries_alone {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap} {fixed pre vault : Dg} {ret : Word}
+theorem custodySpan_entries_alone {E : Type} [Nonempty E] {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap} {fixed pre vault : Dg} {ret : Word}
     (bc : BookCfg H Q cfg) (r : SpanRun H Q P C mem fixed pre vault ret)
-    (hchild : Closing.Runs H Q Says r.inst pre r.s.post (spanChildOuts mem r.base r.key))
+    (hchild : Closing.Runs H Q ev Says r.inst pre r.s.post (spanChildOuts mem r.base r.key))
     (hcom : r.s.committee = Dg.zero)
     {st : L2State} (g : Good st) (w : StateIn H Q st) (ri : RootIn H Q st) (e : rootOf H st = pre)
     (queue : ∀ j (hj : j < r.rs.length), cfg.deposits[st.inbox + j]? = some (spanDepositOf H r.rs[j])) :
     Broken H Q ∨
-      (∀ (law : Mempool.Law), Ends H Q cfg (Closing.insideBackend H Q Says r.inst) law st r.rs.length r.s.post) ∧
-      (∀ (law : Mempool.Law), Mempool.Faithful cfg (Closing.insideBackend H Q Says r.inst) law → Mempool.Keeps law →
+      (∀ (law : Mempool.Law), Ends H Q cfg (Closing.insideBackend H Q ev Says r.inst) law st r.rs.length r.s.post) ∧
+      (∀ (law : Mempool.Law), Mempool.Faithful cfg (Closing.insideBackend H Q ev Says r.inst) law → Mempool.Keeps law →
         r.s.post = rootOf H (Mempool.replay cfg law st ((cfg.deposits.drop st.inbox).take r.rs.length))) := by
   by_cases nb : Broken H Q
   · exact .inl nb
-  haveI : Nonempty Unit := ⟨()⟩
-  have hchild' : Closing.Runs H Q Says r.inst pre r.s.post
+  have hchild' : Closing.Runs H Q ev Says r.inst pre r.s.post
       (r.acts :: (Dg.zero.words ++ ((chain H (inBlocks r.ds)).words ++ (chain H (outBlocks r.es)).words))) := by
     rwa [r.childOuts_eq] at hchild
   have i0e : r.i0 = w64 st.inbox := by
@@ -959,10 +958,10 @@ theorem custodySpan_entries_alone {Says : Dg → (Nat → Word) → Prop} {C : S
       simp only [accBlocks, List.cons.injEq, Dg.mk.injEq, and_true] at a
       rw [a.2.2.2, rel.inbox, w64_of]
   obtain ⟨ps, along⟩ := hchild'.unfold
-  have along' : Closing.ClosedAlong H Q (Closing.ShownBy H Q Says (Closing.Runs H Q Says) r.inst) r.inst pre r.s.post
+  have along' : Closing.ClosedAlong H Q (Closing.ShownBy H Q ev Says (Closing.Runs H Q ev Says) r.inst) r.inst pre r.s.post
       (r.acts :: ((chain H ([] : List Dg)).words ++ ((chain H (inBlocks r.ds)).words ++ (chain H (outBlocks r.es)).words))) ps := along
   have hclIn : ChainIn H Q Dg.zero ([] : List Dg) := trivial
-  have hclHeld : ∀ y ∈ ([] : List Dg), Held H Q (Closing.insideBackend H Q Says r.inst) r.inst y := fun _ m => absurd m List.not_mem_nil
+  have hclHeld : ∀ y ∈ ([] : List Dg), Held H Q (Closing.insideBackend H Q ev Says r.inst) r.inst y := fun _ m => absurd m List.not_mem_nil
   obtain ⟨ne, lk, last, ed, ee, _, count, _, all⟩ := along'.compared nb (fun _ m => m.held) hclIn hclHeld r.hd r.he
   have oneStep := span_is_one_run nb lk ne
   rw [last] at oneStep
@@ -988,31 +987,31 @@ AND embeds `Ends` (`Mempool.Took`) + `Mempool.replay` for the entire multi-batch
 (note: exit payment `acts.flatMap exitsOf = r.es.map (·.pays H)` is stated of the `acts` witness from
 `Closing.runs_settle`, whereas `Ends` gives the `Mempool.Took` action list `as`), plus the deposit-only
 `forcedPlan` specialization when no native `kind = 1` calls are present. -/
-theorem custodySpan_settles {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap} {fixed pre vault : Dg} {ret : Word}
+theorem custodySpan_settles {E : Type} [Nonempty E] {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap} {fixed pre vault : Dg} {ret : Word}
     (bc : BookCfg H Q cfg) (r : SpanRun H Q P C mem fixed pre vault ret)
-    (hchild : Closing.Runs H Q Says r.inst pre r.s.post (spanChildOuts mem r.base r.key))
+    (hchild : Closing.Runs H Q ev Says r.inst pre r.s.post (spanChildOuts mem r.base r.key))
     {st : L2State} (g : Good st) (w : StateIn H Q st) (ri : RootIn H Q st) (e : rootOf H st = pre) :
     Broken H Q ∨
       SpanTaken H r.s.ref (w64 st.inbox) r.rs r.ds ∧
       r.s.consumedTo = w64 st.inbox + w64 r.rs.length ∧
       ((∀ j (hj : j < r.rs.length), cfg.deposits[st.inbox + j]? = some (spanDepositOf H r.rs[j])) →
-        ∃ (acts : List (Action Unit)) (st' : L2State),
-          applyAll cfg (Closing.insideBackend H Q Says r.inst) st acts = some st' ∧
+        ∃ (acts : List (Action E)) (st' : L2State),
+          applyAll cfg (Closing.insideBackend H Q ev Says r.inst) st acts = some st' ∧
           Good st' ∧ StateIn H Q st' ∧ RootIn H Q st' ∧ rootOf H st' = r.s.post ∧
           acts.flatMap exitsOf = r.es.map (fun x => x.pays H) ∧
           r.es.length ≤ 2048 ∧ st'.inbox = st.inbox + r.rs.length ∧
           (r.s.committee = Dg.zero →
             acts.length = owes r.es (w64 st.inbox) r.ds ∧
             acts.length = r.rs.length + spanCalls r.es (w64 st.inbox) r.ds ∧
-            (∀ (law : Mempool.Law), Ends H Q cfg (Closing.insideBackend H Q Says r.inst) law st r.rs.length r.s.post) ∧
-            (∀ (law : Mempool.Law), Mempool.Faithful cfg (Closing.insideBackend H Q Says r.inst) law → Mempool.Keeps law →
+            (∀ (law : Mempool.Law), Ends H Q cfg (Closing.insideBackend H Q ev Says r.inst) law st r.rs.length r.s.post) ∧
+            (∀ (law : Mempool.Law), Mempool.Faithful cfg (Closing.insideBackend H Q ev Says r.inst) law → Mempool.Keeps law →
               r.s.post = rootOf H (Mempool.replay cfg law st ((cfg.deposits.drop st.inbox).take r.rs.length)))) ∧
           (r.s.committee = Dg.zero → (∀ rec ∈ r.rs, ¬(rec.mint = Dg.zero ∧ rec.kind = 1#64)) →
             acts.length = r.rs.length ∧ acts = forcedPlan H cfg st r.rs ∧
             st' = Mempool.replay cfg (fun _ _ => none) st (r.rs.map (depositOf H)))) := by
   by_cases nb : Broken H Q
   · exact .inl nb
-  have hchild' : Closing.Runs H Q Says r.inst pre r.s.post
+  have hchild' : Closing.Runs H Q ev Says r.inst pre r.s.post
       (r.acts :: (Dg.zero.words ++ ((chain H (inBlocks r.ds)).words ++ (chain H (outBlocks r.es)).words))) := by
     rwa [r.childOuts_eq] at hchild
   -- The pre-root's opened inbox cursor `r.i0` equals `w64 st.inbox`.
@@ -1036,12 +1035,11 @@ theorem custodySpan_settles {Says : Dg → (Nat → Word) → Prop} {C : SRec �
   · exact absurd b nb
   -- The final inbox cursor advances by exactly `r.rs.length` across the whole span.
   have cursor : st'.inbox = st.inbox + r.rs.length := by
-    haveI : Nonempty Unit := ⟨()⟩
     obtain ⟨ps, along⟩ := hchild'.unfold
-    have along' : Closing.ClosedAlong H Q (Closing.ShownBy H Q Says (Closing.Runs H Q Says) r.inst) r.inst pre r.s.post
+    have along' : Closing.ClosedAlong H Q (Closing.ShownBy H Q ev Says (Closing.Runs H Q ev Says) r.inst) r.inst pre r.s.post
         (r.acts :: ((chain H ([] : List Dg)).words ++ ((chain H (inBlocks r.ds)).words ++ (chain H (outBlocks r.es)).words))) ps := along
     have hclIn : ChainIn H Q Dg.zero ([] : List Dg) := trivial
-    have hclHeld : ∀ y ∈ ([] : List Dg), Held H Q (Closing.insideBackend H Q Says r.inst) r.inst y := fun _ m => absurd m List.not_mem_nil
+    have hclHeld : ∀ y ∈ ([] : List Dg), Held H Q (Closing.insideBackend H Q ev Says r.inst) r.inst y := fun _ m => absurd m List.not_mem_nil
     obtain ⟨ne, lk, last, ed, _, _, _, _, _⟩ := along'.compared nb (fun _ m => m.held) hclIn hclHeld r.hd r.he
     have oneStep := span_is_one_run nb lk ne
     rw [last] at oneStep
@@ -1070,13 +1068,14 @@ inputs and outputs, retaining `StateIn H Q st'` and `RootIn H Q st'`, and includ
 under force window.
 (Exit payment `acts.flatMap exitsOf = run.es.map (·.pays H)` is stated of the `acts` witness from
 `Closing.runs_settle`, whereas `Ends` gives the `Mempool.Took` action list `as` under force window.) -/
-theorem custodySpanBook_settles {Says : Dg → (Nat → Word) → Prop}
+theorem custodySpanBook_settles {E : Type} [Nonempty E] {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop}
     (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (hk : MlDsaBook.IsPerm sponge)
     (bc : BookCfg H Q cfg) (fixed : Dg) (mem : Heap) (r : SRec)
     (hder : BookSem (custodySpanBook fixed) mem sponge r)
     (hreg : r.region = BitVec.ofNat 64 rSpanSettle) (hst : r.status = 0#64)
     (signed : ∀ name, (spanKeysList mem)[Fold.ordersKey]? = some name → ∀ S, Says name S → Closing.OrdersSay H Q S)
     (righted : ∀ name, (spanKeysList mem)[Fold.rightsKey]? = some name → ∀ S, Says name S → Closing.RightsSay H Q S)
+    (joined : Closing.Joined H Q ev Says (spanKeysList mem))
     (hproof : Closing.Proofs H Q Says sponge (spanKeysList mem)
       (Fold.dgS (SpanChildChecked.stream mem (spanKidBase mem)) (Fold.nameWords + Fold.instAt))
       (dgAt r.carry 0) (recAt mem (mem r.ret).1) (spanChildOuts mem (spanKidBase mem) (spanKidKey mem)))
@@ -1088,16 +1087,16 @@ theorem custodySpanBook_settles {Says : Dg → (Nat → Word) → Prop}
         SpanTaken H run.s.ref (w64 st.inbox) run.rs run.ds ∧
         run.s.consumedTo = w64 st.inbox + w64 run.rs.length ∧
         ((∀ j (hj : j < run.rs.length), cfg.deposits[st.inbox + j]? = some (spanDepositOf H run.rs[j])) →
-          ∃ (acts : List (Action Unit)) (st' : L2State),
-            applyAll cfg (Closing.insideBackend H Q Says run.inst) st acts = some st' ∧
+          ∃ (acts : List (Action E)) (st' : L2State),
+            applyAll cfg (Closing.insideBackend H Q ev Says run.inst) st acts = some st' ∧
             Good st' ∧ StateIn H Q st' ∧ RootIn H Q st' ∧ rootOf H st' = run.s.post ∧
             acts.flatMap exitsOf = run.es.map (fun x => x.pays H) ∧
             run.es.length ≤ 2048 ∧ st'.inbox = st.inbox + run.rs.length ∧
             (run.s.committee = Dg.zero →
               acts.length = owes run.es (w64 st.inbox) run.ds ∧
               acts.length = run.rs.length + spanCalls run.es (w64 st.inbox) run.ds ∧
-              (∀ (law : Mempool.Law), Ends H Q cfg (Closing.insideBackend H Q Says run.inst) law st run.rs.length run.s.post) ∧
-              (∀ (law : Mempool.Law), Mempool.Faithful cfg (Closing.insideBackend H Q Says run.inst) law → Mempool.Keeps law →
+              (∀ (law : Mempool.Law), Ends H Q cfg (Closing.insideBackend H Q ev Says run.inst) law st run.rs.length run.s.post) ∧
+              (∀ (law : Mempool.Law), Mempool.Faithful cfg (Closing.insideBackend H Q ev Says run.inst) law → Mempool.Keeps law →
                 run.s.post = rootOf H (Mempool.replay cfg law st ((cfg.deposits.drop st.inbox).take run.rs.length)))) ∧
             (run.s.committee = Dg.zero → (∀ rec ∈ run.rs, ¬(rec.mint = Dg.zero ∧ rec.kind = 1#64)) →
               acts.length = run.rs.length ∧ acts = forcedPlan H cfg st run.rs ∧
@@ -1115,8 +1114,8 @@ theorem custodySpanBook_settles {Says : Dg → (Nat → Word) → Prop}
     unfold SpanChildChecked.stream at hproof
     rw [run.child.inst, run.retPost] at hproof
     exact hproof
-  have hchild : Closing.Runs H Q Says run.inst (dgAt r.carry 0) run.s.post (spanChildOuts mem run.base run.key) :=
-    Closing.tree_runs hs nb hnamed_list.2 signed righted hproof'
+  have hchild : Closing.Runs H Q ev Says run.inst (dgAt r.carry 0) run.s.post (spanChildOuts mem run.base run.key) :=
+    Closing.tree_runs hs nb hnamed_list.2 signed righted joined hproof'
   rcases custodySpan_settles bc run hchild g w ri e with b | ⟨htak, hcons, hset⟩
   · exact absurd b nb
   exact .inr ⟨run, hnamed_list.1, run.words, htak, hcons, hset⟩

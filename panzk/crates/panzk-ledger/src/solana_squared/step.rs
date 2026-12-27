@@ -57,6 +57,8 @@ mod room;
 pub mod rights;
 pub mod rights_proof;
 pub use rights::{OwingPort, StepRightsBook};
+pub mod sbpf_closing;
+pub mod sbpf_evidence_book;
 pub mod settle;
 pub mod span;
 pub mod stuck;

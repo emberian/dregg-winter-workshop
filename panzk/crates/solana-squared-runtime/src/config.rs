@@ -418,10 +418,11 @@ pub(crate) fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZk
     let L1ExecutionKind::L1ZkProof { root, .. } = execution;
     let expected = execution.tree()?.ok_or("deployed programs require a pinned execution tree")?;
     let keys = crate::core::tree_keys()?;
-    if root.is_none() || keys.digest() != expected {
-        return Err("the proof vault needs its pinned execution tree".into());
+    if root.is_none() || keys.digest() != expected || !step::sbpf_closing::supports(&keys, step::sbpf_closing::Engine::Sparse) {
+        return Err("the proof vault needs its registered sBPF evidence key".into());
     }
-    Err("the proof vault needs its registered sBPF evidence key".into())
+    crate::core::folding()?;
+    deployed_chain(id, profile, programs)
 }
 
 pub(crate) fn deployed_chain(id: [u8; 50], profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {

@@ -1380,3 +1380,6 @@ fee-market	solana-squared-node	test:chaos_netsim	-	fees_leave_with_the_next_batc
 consensus-guards	solana-squared-runtime	test:consensus_guards	-	committee_refuses_proposal_with_mismatched_public_part sequencer_refuses_spoofed_vote_sender_and_forged_header_signatures schedule_roster_refuses_unsound_quorum_and_insufficient_active_stake chain_refuses_prevote_certificate_as_block_lock committee_refuses_conflicting_ballot_and_below_floor_on_wal_recovery	light	-	--exact --test-threads=2
 confidentiality-guards	solana-squared-runtime	test:confidentiality_guards	-	committee_refuses_reused_ggm_ticket_in_proposal flow_order_refuses_expired_until_slot committee_refuses_reopened_flow_order_escrow watchtower_refuses_non_convicting_two_blocks_evidence	light	-	--exact --test-threads=2
 l1-guards	solana-squared-runtime	test:l1_guards	-	snapshot_verify_refuses_duplicate_and_out_of_order_signer_indices clean_vault_settle_receipt_refuses_exact_overdue_inbox_boundary	light	-	--exact --test-threads=2
+ssq-execution	panzk-ledger	lib	-	solana_squared::step::sbpf_closing::	light	-	--test-threads=1
+sbpf-evidence-book	panzk-zkvm	test:sbpf_evidence_book	-	roots_and_ordered_runs	light	-	--nocapture
+sbpf-closing-real-path	panzk-zkvm	test:sbpf_closing_real_path	-	-	heavy	GATE_GB=32	--nocapture --test-threads=1

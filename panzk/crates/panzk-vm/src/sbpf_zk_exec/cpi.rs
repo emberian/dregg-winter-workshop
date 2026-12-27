@@ -888,6 +888,7 @@ pub struct Program {
     pub(crate) code: Vec<u64>,
     pub(crate) entry: usize,
     pub(crate) rodata: Vec<u8>,
+    pub sparse_identity: bool,
     image: OnceLock<Arc<super::SparseProgramImage>>,
 }
 
@@ -899,7 +900,7 @@ impl Program {
     pub fn version(&self) -> super::SbpfVersion { self.version }
 
     pub fn new(version: super::SbpfVersion, code: Vec<u64>, entry: usize, rodata: Vec<u8>) -> Self {
-        Self { version, code, entry, rodata, image: OnceLock::new() }
+        Self { version, code, entry, rodata, sparse_identity: false, image: OnceLock::new() }
     }
 
     /// A program of the third version, as `cargo build-sbf --arch v3` writes it. `None` for a file that the loader does not take.
@@ -994,7 +995,7 @@ pub fn run_program(
 }
 
 /// The input buffer with the words a run touched as it left them.
-fn input_after(sr: &Serialized, post: &BTreeMap<u64, u64>) -> Vec<u8> {
+pub fn input_after(sr: &Serialized, post: &BTreeMap<u64, u64>) -> Vec<u8> {
     let mut b = sr.buffer.clone();
     for (&a, w) in post.range(SBPF_MM_INPUT_START..) {
         let at = (a - SBPF_MM_INPUT_START) as usize;

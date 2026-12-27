@@ -11,6 +11,8 @@ pub use svmrun::Run;
 mod execwit;
 #[cfg(test)]
 mod tests_runtime;
+#[cfg(test)]
+mod tests_settle;
 pub use execwit::{Block, ExecutedTx, PostedExecution};
 
 #[cfg(test)]

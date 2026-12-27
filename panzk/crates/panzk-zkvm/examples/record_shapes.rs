@@ -101,6 +101,9 @@ fn run() -> Result<(), Failed> {
                 write(&format!("verifier/{}", closing::SHAPE), &mut || Ok(closing::closing_book().shape_files(rooms.clone())?))?;
             }
             "keys" => std::fs::write(artifacts.join("sem_vm/verifier/keys.txt"), fold::Keys::read(&artifacts.join("sem_vm/verifier"))?.digest().map(|w| w.to_string()).join(" ") + "\n")?,
+            "sbpf-evidence" => write("verifier/sbpf-evidence", &mut || {
+                Ok(panzk_zkvm::solana_squared::step::sbpf_evidence_book::shape_files()?)
+            })?,
             "wallet-authority" => write("verifier/wallet-authority", &mut || Ok(panzk_zkvm::solana_squared::wallet_authority_account::shape_files()?))?,
             "lob-personal" => write("verifier/lob-personal", &mut || Ok(panzk_zkvm::solana_squared::fission_lob::personal::shape_files()?))?,
             "orders" => write("verifier/orders", &mut || Ok(orders::shape_files()?))?,
@@ -130,7 +133,8 @@ fn run() -> Result<(), Failed> {
                 write(&format!("solana_squared_l1/{}", l1_floor::ROOM), &mut || floor(&artifacts))?;
             }
             "verifier" => {
-                for (name, room) in l1::ROOMS.into_iter().filter(|r| fold::ROOMS.contains(&r.0)) {
+                for name in fold::ROOMS {
+                    let room = fold::room(name).ok_or("missing fold room")?;
                     write(&format!("verifier/{name}"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;
                 }
             }

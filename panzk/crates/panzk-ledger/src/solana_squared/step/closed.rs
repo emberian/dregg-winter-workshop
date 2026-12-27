@@ -173,7 +173,7 @@ impl Opening {
         [a, b, c, nonce]
     }
 
-    fn words(&self) -> Vec<u64> {
+    pub(super) fn words(&self) -> Vec<u64> {
         [words_of(&self.id), words_of(&self.chain), words_of(super::step_book().book_digest())].concat()
     }
 }

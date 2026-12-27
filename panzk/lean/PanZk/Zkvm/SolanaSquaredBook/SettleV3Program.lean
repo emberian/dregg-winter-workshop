@@ -209,7 +209,7 @@ def recordProg : SemM (W .u64) := do
 
 /-- `39`: an exit, a lane each; `a1` of them are left, which is one or more. Carried: the chain of what the step pays so far and where it has
 to end, the lamports so far, and a word that makes ten. The last lane returns the lamports. -/
-def outProg : SemM (W .u64) := do
+def outProgAt (rOut : Nat) : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
   let acc : DW := dwAt 2
@@ -246,6 +246,8 @@ def outProg : SemM (W .u64) := do
     sameD acc' target
     pure sum')
   muxW more o₁ e
+
+def outProg : SemM (W .u64) := outProgAt rOut
 
 /-- `41`: the leaf number `a0` of the exits at the cells from `base` on, of which there are `n`; zero past the last. Carried: `base`, `n`, the
 vault's key. Returns where the leaf is. -/
@@ -308,7 +310,7 @@ def leafProg : SemM (W .u64) := do
 
 /-- `40`: the node over the `a1` leaves from number `a0` on, `a1` a power of two that is two or more. Carried as `41`. Its left child always;
 its right child where it has a leaf at all, and otherwise the left once more, both being of zeros. Returns where the node is. -/
-def nodeProg : SemM (W .u64) := do
+def nodeProgAt (rNode rLeaf : Nat) : SemM (W .u64) := do
   let i ← arg0W
   let span ← arg1W
   let base ← carryInW 0
@@ -333,6 +335,8 @@ def nodeProg : SemM (W .u64) := do
   let x ← nodeM l r zero one
   let ret ← allocD x
   pure ret.fromHashPtr
+
+def nodeProg : SemM (W .u64) := nodeProgAt rNode rLeaf
 
 /-- `0`: a closed step for the instance of the vault whose key is carried after the root before, and the vault's statement of it. -/
 def settleProg : SemM (W .u64) := do

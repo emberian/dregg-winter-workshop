@@ -361,7 +361,7 @@ theorem sv3_out_region {H : Comp} {Q : Asked} {P : Permutation} {sponge : Sponge
     ChainIn H Q (dgAt cs 0) (outBlocks (crossingsAt mem a1.toNat a0)) ∧ chainFrom H (dgAt cs 0) (outBlocks (crossingsAt mem a1.toNat a0)) = dgAt cs 4 ∧
       (V o.id).toNat = (cs.getD 8 0#64).toNat + solTotal ((crossingsAt mem a1.toNat a0).map exitLeaf) ∧ (V o.id).toNat < lim))
   rw [← ha, ← ht, ← hsum]
-  unfold outProg
+  unfold outProg outProgAt
   dsimp only
   bstep p h1
   refine (SemBWP.of_semWP (wp_arg1W _ (by wlt))).step ?_

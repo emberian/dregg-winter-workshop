@@ -342,7 +342,7 @@ theorem sv3_node_region {H : Comp} {Q : Asked} {P : Permutation} {sponge : Spong
   have hv : DW.v V (dwAt 4) = dgAt cs 2 := Dg.ext (hvc 2 (by decide)) (hvc 3 (by decide)) (hvc 4 (by decide)) (hvc 5 (by decide))
   clear hvc
   show SemBWP mem sponge _ V _ true _ es₁ nodeProg (fun r _ _ => nodeC mem a0 a1 cs (V r.id))
-  unfold nodeProg
+  unfold nodeProg nodeProgAt
   dsimp only
   mstep i i0
   mstep span i1

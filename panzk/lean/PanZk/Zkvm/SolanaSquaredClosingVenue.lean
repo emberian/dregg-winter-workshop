@@ -138,11 +138,11 @@ theorem ledgerKey_is_not_bound (nb : ¬ Book.Broken H Q) {p k names terms : Dg} 
 
 /-- **A leg of a ledger's account is its own.** Whoever holds one proof that leaves nothing knows that each leg of the account of a ledger inside, which has the key `ledgerKey`, is of what that ledger did: from the root that it
 was at to the one it is at, with what it took in less what it paid. No one-time key signs such a leg and no program's proof shows it, but by a digest that is one of three blocks. -/
-theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Prop} {inst p k : Dg} (hk : ChainIn H Q ledgerHead (ledgerBlocks p k)) {st : LegStatement}
-    (h : (insideBackend H Q Says inst).leg (wide (ledgerKey H p k)) st () = true) :
+theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {inst p k : Dg} (hk : ChainIn H Q ledgerHead (ledgerBlocks p k)) {st : LegStatement} {pr : E}
+    (h : (insideBackend H Q ev Says inst).leg (wide (ledgerKey H p k)) st pr = true) :
     (∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ (∃ j, H a b = genOf j) ∨ H a b = rightsKeyOf ∨ ∃ home kind, H a b = rightVk rightsPerm home kind)) ∨
       ∃ g program b, wide (ledgerKey H p k) = wide (ledgerVk H program g.code) ∧ st = g.states H b ∧ LegFits H id inst g b ∧ g.gain.toInt = total' b.ds - total' b.es ∧ b.inst = chain H (childOf inst g.key) ∧
-        Runs H Q Says b.inst b.pre b.post (b.n :: (Dg.zero.words ++ ((chain H (inBlocks b.ds)).words ++ (chain H (outBlocks b.es)).words))) := by
+        Runs H Q ev Says b.inst b.pre b.post (b.n :: (Dg.zero.words ++ ((chain H (inBlocks b.ds)).words ++ (chain H (outBlocks b.es)).words))) := by
   have one : ∀ {j : Nat} {m : Dg} {s : Sig} {path : List Dg}, SigOk H Q (ledgerKey H p k) j m s path → ∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ (∃ j, H a b = genOf j) ∨ H a b = rightsKeyOf ∨ ∃ home kind, H a b = rightVk rightsPerm home kind) := fun o => by
     obtain ⟨a, b, q, e | e | e⟩ := ledgerKey_is_not_one nb hk o
     · exact ⟨a, b, q, .inl e⟩

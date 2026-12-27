@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredFold
 import PanZk.Zkvm.SolanaSquaredBook.ClosedProgram
+import PanZk.Zkvm.SolanaSquaredSbpfClosing
 
 /-!
 # A batch and the proofs of what it claims, as one proof
@@ -498,11 +499,12 @@ def tradedSrc : SemSrc := SemM.regionC tradedId "ssq_claims_traded" 1 20 tradedP
 def belowSrc : SemSrc := SemM.regionC belowId "ssq_claim_below" 1 20 belowProg
 def boundSrc : SemSrc := SemM.regionC boundId "ssq_claim_bound" 1 20 boundProg
 def rightsSrc : SemSrc := SemM.regionC rightsId "ssq_claims_rights" 1 20 rightsProg
+def executedSrc : SemSrc := SemM.regionC rSbpfEvidence "ssq_claims_executed" 1 20 (sbpfEvidenceProg takenM nextM)
 
 /-- The book. The hash of its keys is in its statement, as in a fold's. -/
 def closingBook : SemBook :=
   { name := "solana_squared_closing", hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc, boundSrc, rightsSrc] }
+    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc, boundSrc, rightsSrc, executedSrc] }
 
 /-- `ssq-closing-emit <dir>`: `solana_squared_closing`. -/
 def main (args : List String) : IO Unit := do

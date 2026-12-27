@@ -176,9 +176,17 @@ structure StretchOf (S : Nat → Word) (inst acc acc' : Dg) : Prop where
 def Righted (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (inst keys acc acc' : Dg) : Prop :=
   ∃ (ns : List Dg) (name : Dg) (base : Word), chain H ns = keys ∧ ChainIn H Q Dg.zero ns ∧ ns[rightsKey]? = some name ∧ Checked CallOk mem base name ∧ StretchOf (outOf mem base) inst acc acc'
 
+/-- A single checked execution descriptor consumed a nonempty stretch (slots 6 or 7). -/
+def Executed (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap) (inst keys acc post : Dg) : Prop :=
+  ∃ (ns : List Dg) (name : Dg) (base : Word) (j : Nat) (count : Word),
+    chain H ns = keys ∧ ChainIn H Q Dg.zero ns ∧ 5 < j ∧ j < 8 ∧ ns[j]? = some name ∧ Checked C mem base name ∧
+    dgS (outOf mem base) (nameWords + preAt) = acc ∧ dgS (outOf mem base) (nameWords + instAt) = inst ∧
+    dgS (outOf mem base) (nameWords + settledAt) = post ∧ outOf mem base (nameWords + outsAt) = count ∧
+    0 < count.toNat ∧ count.toNat < 65
+
 /-- Claims from the chain `acc` to `acc'` that are shown together. -/
 def Stretch (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (inst keys acc acc' : Dg) : Prop :=
-  Traded H Q CallOk mem inst keys acc acc' ∨ Righted H Q CallOk mem inst keys acc acc'
+  Traded H Q CallOk mem inst keys acc acc' ∨ Righted H Q CallOk mem inst keys acc acc' ∨ Executed H Q CallOk mem inst keys acc acc'
 
 /-- A record of a list of blocks is one of them. -/
 theorem mem_blocksAt (mem : Heap) : ∀ (n j : Nat) (p : Word), j < n → recAt mem (p + BitVec.ofNat 64 (2 * j)) ∈ blocksAt mem p n
@@ -693,7 +701,47 @@ theorem rights_bwp {es : ESt} :
   refine (nextM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
   intro r _ _ _ ⟨_, _, walk⟩
   rw [hS] at j1 j2 j3
-  exact .stretch (.inr ⟨ns, name, base, c1, c2, m, chk, ⟨j1.symm.trans e1, j2.symm.trans e2, j3.symm⟩⟩) walk
+  exact .stretch (.inr (.inl ⟨ns, name, base, c1, c2, m, chk, ⟨j1.symm.trans e1, j2.symm.trans e2, j3.symm⟩⟩)) walk
+
+set_option maxHeartbeats 2000000 in
+theorem executed_bwp {es : ESt} :
+    SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es (sbpfEvidenceProg takenM nextM)
+      (fun o _ _ => Lane_ H Q book sponge mem V (V o.id)) := by
+  unfold sbpfEvidenceProg
+  bstep p h1
+  bstep zero h0
+  bstep which w1
+  bstep lo elo
+  bstep hi ehi
+  bstep u1 low
+  bstep u2 high
+  have vz : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := dw0 h0
+  refine SemBWP.step (takenM_bwp (by wlt) (by dlt) (by dlt) vz) ?_
+  intro o _ _ _ ⟨_, _, ns, base, name, c1, c2, m, chk, hS⟩
+  refine SemBWP.step (fourM_bwp (by omega) nameWords preAt) ?_
+  intro pre _ _ _ ⟨_, _, j1⟩
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, e1⟩
+  refine SemBWP.step (fourM_bwp (by omega) nameWords instAt) ?_
+  intro args _ _ _ ⟨_, _, j2⟩
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, e2⟩
+  refine SemBWP.step (fourM_bwp (by omega) nameWords settledAt) ?_
+  intro post _ _ _ ⟨_, _, j3⟩
+  bfrag wordM_bwp (by omega) _ with count j4
+  bstep top etop
+  bstep u3 pos
+  bstep u4 bound
+  bstep q h5
+  refine (nextM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
+  intro r _ _ _ ⟨_, _, walk⟩
+  rw [hS] at j1 j2 j3 j4
+  rw [elo, w1.2] at low
+  rw [ehi, w1.2] at high
+  rw [h0] at pos
+  rw [etop] at bound
+  exact .stretch (.inr (.inr ⟨ns, name, base, _, V count.id, c1, c2, low, high, m, chk,
+    j1.symm.trans (e1 rfl), j2.symm.trans (e2 rfl), j3.symm, j4.symm, pos, bound⟩)) walk
 
 /-- A leg's amount, of two sums that are amounts. -/
 theorem toInt_sub {a b : Word} (ha : a.toNat < lim) (hb : b.toNat < lim) : (a - b).toInt = (a.toNat : Int) - b.toNat := by
@@ -1294,18 +1342,18 @@ theorem regionC_id {α : SemTy} (id : Nat) (name : String) (cost ncarry : Nat) (
 theorem entrySrc_id : entrySrc.regionId = entryId := regionC_id ..
 theorem chainSrc_id : chainSrc.regionId = chainId := regionC_id ..
 
-theorem closingBook_ids : closingBook.srcs.map (·.regionId) = List.range 20 := by
+theorem closingBook_ids : closingBook.srcs.map (·.regionId) = List.range 21 := by
   show (machineBook.srcs ++ _).map (·.regionId) = _
   rw [List.map_append, ids]
   simp only [List.map_cons, List.map_nil, entrySrc_id, chainSrc_id, show enteredSrc.regionId = enteredId from regionC_id ..,
     show exitedSrc.regionId = exitedId from regionC_id .., show belowSrc.regionId = belowId from regionC_id .., show leftSrc.regionId = leftId from regionC_id .., show provedSrc.regionId = provedId from regionC_id ..,
     show doneSrc.regionId = doneId from regionC_id .., show tradedSrc.regionId = tradedId from regionC_id .., show boundSrc.regionId = boundId from regionC_id ..,
-    show rightsSrc.regionId = rightsId from regionC_id ..]
+    show rightsSrc.regionId = rightsId from regionC_id .., show executedSrc.regionId = rSbpfEvidence from regionC_id ..]
   rfl
 
 /-- The verifier in this book is the one verifier. -/
 theorem closingBook_is : IsMachine closingBook := by
-  have key := has_of closingBook 20 (by decide) closingBook_ids
+  have key := has_of closingBook 21 (by decide) closingBook_ids
   exact ⟨key 0 _ rfl, key 1 _ rfl, key 2 _ rfl, key 3 _ rfl, key 4 _ rfl, key 5 _ rfl, key 6 _ rfl, key 7 _ rfl, key 8 _ rfl⟩
 
 theorem closingBook_small : ∀ src ∈ closingBook.srcs, src.regionId < 2 ^ 64 := fun s hm => by
@@ -1316,7 +1364,7 @@ theorem closingBook_small : ∀ src ∈ closingBook.srcs, src.regionId < 2 ^ 64 
 /-- A region of the book is one of the verifier's nine or of the eleven here. -/
 theorem closingBook_cases {src : SemSrc} (h : src ∈ closingBook.srcs) :
     src.regionId < entryId ∨ src = entrySrc ∨ src = chainSrc ∨ src = enteredSrc ∨ src = exitedSrc ∨ src = leftSrc ∨ src = provedSrc ∨ src = doneSrc ∨
-      src = tradedSrc ∨ src = belowSrc ∨ src = boundSrc ∨ src = rightsSrc := by
+      src = tradedSrc ∨ src = belowSrc ∨ src = boundSrc ∨ src = rightsSrc ∨ src = executedSrc := by
   rcases List.mem_append.1 (show src ∈ machineBook.srcs ++ _ from h) with m | m
   · have := List.mem_map_of_mem (f := (·.regionId)) m
     rw [ids] at this
@@ -1349,7 +1397,7 @@ theorem lane_meets {mem : Heap} {id : Nat} (hid : exitedId < id) (name : String)
 theorem closingBook_known (hs : IsComp H Q sponge) (mem : Heap) (r : SRec) (hder : BookSem closingBook mem sponge r) :
     Known H Q closingBook sponge mem r := by
   refine ⟨hder, records_meet _ (closingBook_small) _ mem (fun src hsrc a0 a1 fuelIn cs rs hcs hst hlog => ?_) r hder⟩
-  rcases closingBook_cases hsrc with low | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases closingBook_cases hsrc with low | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · rw [contracts_low (Nat.lt_of_lt_of_le low (by decide))]; trivial
   · rw [entrySrc_id, contracts_low (by decide)]; trivial
   · have c := chain_region (chain := chainId) hs closingBook (by decide) mem a0 a1 fuelIn cs rs hcs hst fun qr m => ⟨(hlog qr m).1, fun c e st => by
@@ -1376,6 +1424,7 @@ theorem closingBook_known (hs : IsComp H Q sponge) (mem : Heap) (r : SRec) (hder
   · exact lane_meets (id := belowId) (by decide) "ssq_claim_below" belowProg (fun _ _ => below_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
   · exact lane_meets (id := boundId) (by decide) "ssq_claim_bound" boundProg (fun _ _ => bound_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
   · exact lane_meets (id := rightsId) (by decide) "ssq_claims_rights" rightsProg (fun _ _ => rights_bwp) a0 a1 fuelIn cs rs hcs hst hlog
+  · exact lane_meets (id := rSbpfEvidence) (by decide) "ssq_claims_executed" (sbpfEvidenceProg takenM nextM) (fun _ _ => executed_bwp) a0 a1 fuelIn cs rs hcs hst hlog
 
 /-- **What a proof of a run of the emitted book says** (`ClosingRun`), for a record of its entry that derives in the book's semantics with status `0`, carrying the
 root before, the instance and the hash of the keys. -/
@@ -1388,7 +1437,7 @@ theorem closingBook_run (hs : IsComp H Q sponge) (mem : Heap) (r : SRec) (hder :
     have hz : src.regionId = entryId := by
       have e := congrArg BitVec.toNat (hid.trans hreg)
       rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (closingBook_small src hsrc), Nat.mod_eq_of_lt (by decide)] at e
-    have hsrc' : src = entrySrc := has_of closingBook 20 (by decide) closingBook_ids entryId entrySrc rfl src hsrc (by rw [hz])
+    have hsrc' : src = entrySrc := has_of closingBook 21 (by decide) closingBook_ids entryId entrySrc rfl src hsrc (by rw [hz])
     subst hsrc'
     have hlog : ∀ qr ∈ (evalSrc entrySrc r.arg0 r.arg1 r.fuelIn r.carry rs).log, EnvLogOk mem sponge (Known H Q closingBook sponge mem) qr :=
       fun qr hqr => ⟨hlogOk qr hqr, fun c hc => closingBook_known hs mem c (hcalls c (by rw [← hfilt]; exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩))⟩
@@ -1837,12 +1886,50 @@ theorem Righted.shown (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) �
   · rw [List.mem_singleton.1 hy]
     exact ⟨tx, _, _, _, _, _, _, _, count, slot, rfl, last, .inr (.inr (.inr (.inr ⟨os, rs, all, .inr (.inr ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)⟩)))⟩
 
-/-- A stretch of claims is of legs that are shown. -/
-theorem Stretch.shown (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap} (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
+/-- What each registered execution descriptor at slot 6 or 7 states under `Says`,
+parameterized by the per-instance execution backend `ev`.
+This is the tree-level premise matching `CustodySbpf.Joined` at every closing node. -/
+def Joined {E : Type} (H : Comp) (Q : Asked) (ev : Dg → Backend E)
+    (Says : Dg → (Nat → Word) → Prop) (ns : List Dg) : Prop :=
+  ∀ (j : Nat) (name : Dg) (S : Nat → Word), 5 < j → j < 8 → ns[j]? = some name → Says name S →
+    ∃ ds : List (Discharge E), EvidenceBatch H Q (ev (dgS S (nameWords + instAt)))
+      (dgS S (nameWords + instAt)) (dgS S (nameWords + preAt))
+      (dgS S (nameWords + settledAt)) (S (nameWords + outsAt)) ds
+
+#tooth joined_of_six_keys : ∀ {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {ns : List Dg},
+    ns.length ≤ 6 → Joined H Q ev Says ns := by
+  intro E ev Says ns hlen j name S lo _ slot _
+  rw [List.getElem?_eq_none (by omega)] at slot
+  contradiction
+
+/-- What an execution stretch states under `Joined`: 1..64 evidence claims
+connecting `x` to `x'`, each valid under `ev inst`. -/
+theorem Executed.shown (nb : ¬ Book.Broken H Q) {C : SRec → Prop} {mem : Heap} {ns : List Dg}
+    {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {inst x x' : Dg}
+    (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
+    (hns : ChainIn H Q Dg.zero ns) (joined : Joined H Q ev Says ns)
+    (h : Executed H Q C mem inst (chain H ns) x x') :
+    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, EvidenceHeld H Q (ev inst) inst y := by
+  obtain ⟨names, name, base, j, count, eq, asked, lo, hi, slot, checked, start, ledger, finish, size, _, _⟩ := h
+  obtain rfl : names = ns := chain_eq nb asked hns eq
+  obtain ⟨ds, batch⟩ := joined j name (outOf mem base) lo hi slot (sound base name checked)
+  rw [ledger, start, finish, size] at batch
+  exact ⟨_, batch.hashed, batch.endAt, batch.evidence_shown⟩
+
+/-- A stretch of claims is of legs that are shown or valid execution evidence under `ev`. -/
+theorem Stretch.shown (nb : ¬ Book.Broken H Q) {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap}
+    (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
     {ns : List Dg} (hns : ChainIn H Q Dg.zero ns) (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → OrdersSay H Q S)
-    (righted : ∀ name, ns[rightsKey]? = some name → ∀ S, Says name S → RightsSay H Q S) {inst x x' : Dg} (h : Stretch H Q C mem inst (chain H ns) x x') :
-    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, Shown_ H Q Says inst y :=
-  h.elim (·.shown nb sound hns signed) fun h => (h.shown nb sound hns righted).2
+    (righted : ∀ name, ns[rightsKey]? = some name → ∀ S, Says name S → RightsSay H Q S)
+    (joined : Joined H Q ev Says ns) {inst x x' : Dg} (h : Stretch H Q C mem inst (chain H ns) x x') :
+    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, Shown_ H Q Says inst y ∨ EvidenceHeld H Q (ev inst) inst y := by
+  rcases h with h | h | h
+  · obtain ⟨m, h₁, h₂, h₃⟩ := h.shown nb sound hns signed
+    exact ⟨m, h₁, h₂, fun y hy => .inl (h₃ y hy)⟩
+  · obtain ⟨m, h₁, h₂, h₃⟩ := (h.shown nb sound hns righted).2
+    exact ⟨m, h₁, h₂, fun y hy => .inl (h₃ y hy)⟩
+  · obtain ⟨m, h₁, h₂, h₃⟩ := h.shown nb sound hns joined
+    exact ⟨m, h₁, h₂, fun y hy => .inr (h₃ y hy)⟩
 
 /-- The verifiers take a leg that is `Proven`. -/
 def TakesProofs {E : Type} (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (be : Backend E) (inst : Dg) : Prop :=
@@ -1879,7 +1966,7 @@ theorem provenBackend_proofs (Says : Dg → (Nat → Word) → Prop) (inst : Dg)
   fun tx key com d0 a d1 before vk nonce slot h =>
     ⟨(), by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inr h⟩⟩
 
-#assert_std_axioms Walk.walked mem_blocksAt records_meet meets_of_bwp nextM_bwp left_bwp namedM_bwp takenM_bwp legM_bwp proved_bwp bound_bwp traded_bwp done_bwp closingProg_bwp closingBook_is
-  closingBook_known closingBook_run checked_proof tape_of_run tape_sound CheckedBatch.opening closing_is_closed ClosedAlong.compared closing_settles ByProof.shown Traded.shown Righted.shown Stretch.shown rights_bwp rightsSay_of_run Shown_.held provenBackend_sigs provenBackend_proofs entered_bwp exited_bwp spanM_bwp below_bwp
+#assert_std_axioms Walk.walked mem_blocksAt records_meet meets_of_bwp nextM_bwp left_bwp namedM_bwp takenM_bwp legM_bwp proved_bwp bound_bwp executed_bwp traded_bwp done_bwp closingProg_bwp closingBook_is
+  closingBook_known closingBook_run checked_proof tape_of_run tape_sound CheckedBatch.opening closing_is_closed ClosedAlong.compared closing_settles ByProof.shown Traded.shown Righted.shown Stretch.shown joined_of_six_keys Executed.shown rights_bwp rightsSay_of_run Shown_.held provenBackend_sigs provenBackend_proofs entered_bwp exited_bwp spanM_bwp below_bwp
 
 end PanZk.Zkvm.SolanaSquared.Closing

@@ -308,7 +308,7 @@ pub(crate) fn one_verifier_takes(name: &str, p: &LastWireProof) {
 fn one_verifier_reads_the_shape_of_its_proof() {
     let rooms = super::super::fold::ROOMS;
     for (name, n) in rooms.into_iter().zip([1, 10]) {
-        let (p, _) = batch(n).prove_last_wire(LastOpening::ROOM, &room(name).counts().unwrap(), [7; 32]).unwrap();
+        let (p, _) = batch(n).prove_last_wire(LastOpening::ROOM, &super::super::fold::room(name).unwrap().counts().unwrap(), [7; 32]).unwrap();
         one_verifier_takes(name, &p);
     }
     assert_ne!(descriptor(rooms[0]).digest(), descriptor(rooms[1]).digest());
@@ -320,7 +320,7 @@ fn one_verifier_reads_the_shape_of_its_proof() {
 fn what_a_verified_proof_costs() {
     let name = std::env::var("VERIFIER_ROOM").unwrap_or("open".into());
     let book = SemVmProgram::from_lean_book_bytes(&verifier("verifier.sembook")).unwrap();
-    let (p, _) = batch(if name == "small" { 1 } else { 10 }).prove_last_wire(LastOpening::ROOM, &room(&name).counts().unwrap(), [7; 32]).unwrap();
+    let (p, _) = batch(if name == "small" { 1 } else { 10 }).prove_last_wire(LastOpening::ROOM, &super::super::fold::room(&name).unwrap().counts().unwrap(), [7; 32]).unwrap();
     let block = descriptor(&name).main_block(&p.streams().unwrap()).unwrap();
     let exec = book.execute(0, 0, 0, 1 << 40, [0; 4], block).unwrap();
     let table = book.assemble_plain_table(&exec, false).unwrap();

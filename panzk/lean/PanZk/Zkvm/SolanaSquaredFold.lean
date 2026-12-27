@@ -121,6 +121,9 @@ it is one of the first two, a fold's or a closing's, its keys are `keys`. The re
 outputs are at one place from it. -/
 def keyM (p j first n : W .u64) (keys : DW) : SemM (W .u64) := do
   requireLtW j n
+  -- The two rooms end at slot five. Execution descriptors (slots 6 and 7) never state a span.
+  let past ← constW 6#64
+  requireLtW j past
   let t ← j +w j
   let c ← first +w t
   let want ← readD c
