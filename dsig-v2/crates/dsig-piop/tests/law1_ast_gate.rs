@@ -64,7 +64,7 @@
 //! (`notes/law1-inventory.md`) with their pinned site counts, which `open_moves_are_still_open`
 //! reports and checks, so adding a site to an open item fails the gate.
 //!
-//! A descriptor that a file includes is one that a job of `scripts/artifacts.tsv` writes, so its
+//! A descriptor that a file includes is one that a registered emission job writes, so its
 //! bytes are the output of a program of this tree (`scripts/check-artifacts` refuses a commit that
 //! also tracks them); any other needs its hash beside the include (`unpinned-descriptor-include`).
 //!
@@ -1968,13 +1968,19 @@ pub fn law1_violations(files: &[(String, String)], v: Vec<Violation>) -> Vec<Vio
     v.into_iter().filter(|x| !OPEN_MOVES.iter().any(|m| in_open_move(files, m, x))).collect()
 }
 
-/// The repository's files, relative to its root, that a job of `scripts/artifacts.tsv` writes: a
+/// The repository's files, relative to its root, that a registered emission job writes: a
 /// program of this repository makes them from its source, Git ignores them, and
 /// `scripts/check-artifacts` refuses a commit in which either fails.
 static EMITTED: LazyLock<HashSet<String>> = LazyLock::new(|| {
-    let table = std::fs::read_to_string(crates_dir().join("../../scripts/artifacts.tsv")).expect("scripts/artifacts.tsv");
+    let registry = std::process::Command::new("python3")
+        .current_dir(crates_dir().join("../.."))
+        .args(["-B", "scripts/registries.py", "artifacts"])
+        .output()
+        .expect("read the emission registry");
+    assert!(registry.status.success(), "{}", String::from_utf8_lossy(&registry.stderr));
+    let table = String::from_utf8(registry.stdout).expect("UTF-8 emission registry");
     let mut rows = table.lines().filter(|l| !l.is_empty() && !l.starts_with('#'));
-    assert_eq!(rows.next().and_then(|h| h.split('\t').nth(5)), Some("outputs"), "the columns of scripts/artifacts.tsv");
+    assert_eq!(rows.next().and_then(|h| h.split('\t').nth(5)), Some("outputs"), "the columns of the emission registry");
     rows.flat_map(|l| l.split('\t').nth(5).expect("outputs").split(' ').map(str::to_string)).collect()
 });
 
@@ -2695,7 +2701,7 @@ fn planted_violations_fire() {
     }
 }
 
-/// An include passes when a job of `scripts/artifacts.tsv` writes the file, or its hash is beside
+/// An include passes when a registered emission job writes the file, or its hash is beside
 /// it; a name that is one letter off, or one of a macro's names, does not.
 #[test]
 fn an_include_is_written_by_a_job_or_pinned() {

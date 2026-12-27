@@ -18,10 +18,10 @@ import tomllib
 
 sys.path.insert(0, "scripts")
 import gate_census as census
+import registries
 
 Z, N, Q = "panzk-zkvm", "solana-squared-node", "panzk-sequencing"
 C = Path("panzk/crates")
-G = Path("scripts/integrator-gates.tsv")
 SPDX = "// SPDX-License-Identifier: AGPL-3.0-or-later\n"
 SEQ = "accountable_liveness blind_seq flow_curve flow_handover flow_keeper flow_share_proof operator pq_wallet round_layer slot_encrypt venue_superposition".split()
 PINS = [
@@ -266,8 +266,16 @@ def gates(old, original, packages):
     if total != Counter(original):
         raise ValueError((total - Counter(original), Counter(original) - total))
     print("Unit tests", [(k, len(v)) for k, v in tests.items()])
+    for path in registries.workspace_paths(Path.cwd(), registries.GATES):
+        text = path.read_text()
+        revised = move_gates(text, old, tests, original)
+        if revised != text:
+            write(path, revised)
+
+
+def move_gates(text, old, tests, original):
     lines = []
-    for line in G.read_text().splitlines(keepends=True):
+    for line in text.splitlines(keepends=True):
         row = line.rstrip("\n").split("\t")
         if row[1:3] != [old, "lib"]:
             lines.append(line)
@@ -287,7 +295,7 @@ def gates(old, original, packages):
             lines.append(line)  # generated tests, checked against libtest on the builder
         elif seen != census.matches(original, filters, args):
             raise ValueError(line)
-    write(G, "".join(lines))
+    return "".join(lines)
 
 
 def workspace(base, name, description):

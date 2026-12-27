@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Which tests of the Rust workspace no line of scripts/integrator-gates.tsv reaches, and which filters there reach no test.
+"""Which tests of the Rust workspace no registered gate reaches, and which filters there reach no test.
 
   scripts/gate_census.py                 one line per crate: tests in no gate, of how many
   scripts/gate_census.py <crate>...      the names of those tests
@@ -16,6 +16,7 @@ called dead. An `#[ignore]`d test counts as reached only by a line that asks for
 """
 import concurrent.futures as cf
 import contextlib
+import registries
 import json
 import os
 import re
@@ -123,7 +124,7 @@ def walk(file, path, at, out, seen, needs=None, under=frozenset()):
 
 
 def rows(tree):
-    for l in (tree / "scripts/integrator-gates.tsv").read_text().splitlines():
+    for l in registries.workspace(tree, registries.GATES).splitlines():
         f = ["" if x == "-" else x for x in l.split("\t")]
         if l.strip() and not l.startswith("#") and len(f) == 8:
             yield l, f
@@ -208,7 +209,11 @@ def tree_of(rev):
         return
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as t:
         # cargo wants every target's file and every member's manifest, and nothing of a build.
-        tar = subprocess.run(["git", "-C", str(here), "archive", rev, "--", "Cargo.lock", ":(glob)**/Cargo.toml", ":(glob)**/*.rs", "scripts/integrator-gates.tsv"],
+        # Pin both path selection and archive. git archive rejects a missing directory on older commits.
+        rev = subprocess.check_output(["git", "-C", str(here), "rev-parse", "--verify", rev + "^{commit}"], text=True).strip()
+        gate_paths = subprocess.check_output(["git", "-C", str(here), "ls-tree", "--name-only", rev, "--",
+                                              registries.GATES, registries.DIRECTORY[registries.GATES]], text=True).splitlines()
+        tar = subprocess.run(["git", "-C", str(here), "archive", rev, "--", "Cargo.lock", ":(glob)**/Cargo.toml", ":(glob)**/*.rs", *gate_paths],
                              capture_output=True, check=True).stdout
         subprocess.run(["tar", "-x", "-C", t], input=tar, check=True)
         yield Path(t).resolve()

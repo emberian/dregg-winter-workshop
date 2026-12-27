@@ -102,6 +102,119 @@ class Candidate(unittest.TestCase):
         return c.candidate(self.scratch, parent or self.base, Tree(self.base),
                            {f: self.write(f, s) for f, s in files.items()}, self.message)
 
+    def test_list_split_is_not_a_thousand_new_jobs(self):
+        g = 'pay\tpkg\tlib\t-\tok\tlight\t-\t-\n'
+        a = 'feed\tcmd\t.\twrite\t-\tgen.bin\t1\t-\n'
+        old, _ = self.make({GATES: '# original\n' + g * 2, ARTS: a})
+        files = {GATES: '# original\n', ARTS: '', 'scripts/gates.d/pay.tsv': g * 2,
+                 'scripts/artifacts.d/feed.tsv': a}
+        split = c.candidate(self.scratch, old.commit, old,
+                            {f: self.write(f, s) for f, s in files.items()}, self.message)[0]
+        jobs, _ = plan(split, old.commit, set(files))
+        self.assertEqual(jobs, [Job('lb', ('scripts/check-artifacts', split.commit))])
+        self.assertEqual(c.outputs(split.commit), {'gen.bin': 'feed'})
+
+    def test_two_lanes_can_register_at_once(self):
+        def rows(name):
+            return {f'scripts/gates.d/{name}.tsv': f'{name}\tpkg\tlib\t-\t{name}\tlight\t-\t--exact\n',
+                    f'scripts/artifacts.d/{name}.tsv': f'{name}\tcmd\t.\twrite\t-\t{name}.bin\t1\t-\n'}
+        first, _ = self.make(rows('first'))
+        second, changed = self.make(rows('second'), first.commit)
+        self.assertEqual(changed, set(rows('second')))
+        # Planning is about the candidate, even if an unrelated checkout disagrees.
+        self.write('scripts/artifacts.d/second.tsv', 'broken\n')
+        self.assertEqual(c.outputs(second.commit), {'first.bin': 'first', 'second.bin': 'second'})
+        jobs, _ = plan(second, first.commit, changed)
+        self.assertEqual(jobs[0].args, ('scripts/emit-all', 'second'))
+        self.assertTrue(any('second' in j.args and '--exact' in j.args for j in jobs))
+        self.assertFalse(any('first' in j.args for j in jobs))
+        crate = [Job('lb', ('cargo', 'check', '--locked', '-p', 'pkg', '--lib'))]
+        self.assertEqual(retry_jobs(crate, crate, first, second), crate)
+
+    def test_fragments_extend_legacy_not_replace_it(self):
+        import registries as r
+        head = 'name\tkind\tdir\ttarget\targs\toutputs\tcap\tafter\n'
+        a = 'a\tcmd\t.\twrite\t-\tgen/a\t1\t-\n'
+        b = 'b\tcmd\t.\twrite\t-\tgen/b\t1\t-\n'
+        c1 = 'c\tcmd\t.\twrite\t-\tgen/c/\t1\t-\n'
+        old, _ = self.make({ARTS: head + c1, 'scripts/artifacts.d/z.tsv': b,
+                            'scripts/artifacts.d/a.tsv': a.rstrip('\n')})
+        self.assertEqual(r.at('.', old.commit, ARTS), head + a + b + c1)
+        self.assertEqual(r.workspace('.', ARTS), head + a + b + c1)
+        f = Path('.git/info/exclude')
+        f.write_text('personal\n')
+        r.sync_ignores('.', head + a + b + c1)
+        self.assertEqual(git('check-ignore', 'gen/a', 'gen/b', 'gen/c/value', 'gen/source', 'personal'),
+                         b'gen/a\ngen/b\ngen/c/value\npersonal\n')
+        r.sync_ignores('.', head + a)
+        self.assertEqual(git('check-ignore', 'gen/a', 'gen/b', 'gen/c/value', 'personal'), b'gen/a\npersonal\n')
+        with self.assertRaises(ValueError):
+            r.sync_ignores('.', a.replace('gen/a', 'gen/*'))
+
+    def test_in_flight_insert_survives_the_split_and_expires_only_for_writers(self):
+        import registries as r
+        from split_registries import split
+        first = 'one\tpkg\tlib\t-\tfirst\tlight\t-\t-\n'
+        second = 'two\tpkg\tlib\t-\tsecond\tlight\t-\t-\n'
+        mine = 'mine\tpkg\tlib\t-\tmiddle\tlight\t-\t-\n'
+        original = '# about this list\n' + first + second + first
+        old, _ = self.make({GATES: original})
+        inserted = original.replace(second, mine + second)
+        self.assertEqual(r.additions(original, inserted), mine)
+        with self.assertRaisesRegex(ValueError, 'changed or disappeared'):
+            r.additions(original, first)
+        files = split(original, GATES, '2099-01-01T00:00:00+00:00')
+        self.assertEqual(r.combine(files, GATES), original)
+        migrated, _ = c.candidate(self.scratch, old.commit, old,
+            {p: self.write(p, s) for p, s in files.items()}, self.message)
+        landed, paths = c.candidate(self.scratch, migrated.commit, old, {GATES: self.write(GATES, inserted)}, self.message)
+        self.assertEqual(paths, {GATES})
+        self.assertEqual(r.at('.', landed.commit, GATES), original + mine)
+        jobs, _ = plan(landed, migrated.commit, paths)
+        self.assertTrue(any('middle' in j.args for j in jobs))
+        self.assertFalse(any('first' in j.args for j in jobs))
+        files[GATES] = files[GATES].replace('2099-', '2001-') + mine
+        expired, _ = c.candidate(self.scratch, old.commit, old,
+            {p: self.write(p, s) for p, s in files.items()}, self.message)
+        with self.assertRaisesRegex(ValueError, 'split_registries'):
+            c.candidate(self.scratch, expired.commit, old, {GATES: self.write(GATES, inserted)}, self.message)
+        self.assertEqual(r.at('.', expired.commit, GATES), original + mine)
+
+    def test_cutover_keeps_root_products_and_moves_only_anchored_rules(self):
+        from split_registries import cutover, split
+        gate = 'one\tpkg\tlib\t-\tfirst\tlight\t-\t-\n'
+        row = 'a\tcmd\t.\tmake\t-\tapp/value target/blob root.txt\t1\t-\n'
+        review = '# reviewed-command\ta\t0123456789abcdef01234567\n'
+        extra = 'b\tcmd\t.\tmake\t-\tapp/next\t1\t-\n'
+        self.assertEqual(split(row + review + extra, ARTS),
+            {'scripts/artifacts.d/a.tsv': row + review, 'scripts/artifacts.d/b.tsv': extra})
+        tree, _ = self.make({GATES: gate, ARTS: row, 'Cargo.toml': '', 'app/lib.rs': '',
+                             '.gitignore': '/app/value\n/target/blob\n/root.txt\n',
+                             'app/.gitignore': 'local\n'})
+        overlay = cutover(tree.commit)
+        self.assertEqual(overlay['.gitignore'], '/target/blob\n/root.txt\n')
+        self.assertNotIn('target/.gitignore', overlay)
+        self.assertNotIn('root.txt/.gitignore', overlay)
+        self.assertTrue(overlay['app/.gitignore'].startswith('local\n'))
+        self.assertTrue(overlay['app/.gitignore'].endswith('/value\n'))
+
+    def test_truncated_registry_blob_stops_the_reader(self):
+        import registries as r
+        tree = b'100644 blob abc\tscripts/gates.d/test.tsv\0'
+        for reply in (b'', b'abc missing\n', b'abc blob 12\npartial\n', b'abc blob 7\npartial'):
+            with patch.object(r.subprocess, 'check_output', side_effect=[tree, reply]):
+                with self.assertRaisesRegex(ValueError, 'registry blob'):
+                    r.at('.', self.base, GATES)
+
+    def test_workshop_registries_round_trip_exactly(self):
+        import registries as r
+        from split_registries import split
+        root = Path(__file__).resolve().parent.parent
+        for key in r.DIRECTORY:
+            text = r.workspace(root, key)
+            self.assertTrue(text.strip(), key)
+            self.assertEqual(r.combine(split(text, key, '2099-01-01T00:00:00+00:00'), key), text)
+
     def test_private_index_and_conflict(self):
         self.write('neighbor', 'someone else')
         git('add', '--', 'neighbor')

@@ -6,10 +6,10 @@ Root lock errors and new standalone errors block a push. See scripts/lockcheck.p
 for the strict audit, including inherited errors and the case of a missing parent.
 
 Reads the tree of <rev> alone, so other people's edits in the checkout do not matter. Reports, one a line:
-  * a file that Rust includes (include_bytes!, include_str!) or a job of scripts/artifacts.tsv reads, which is neither
+  * a file that Rust includes (include_bytes!, include_str!) or a registered job reads, which is neither
     tracked nor an output of a job: a clean build stops at it;
   * an output of a job that is tracked: a copy that goes stale when its emitter changes;
-  * an output .gitignore does not name;
+  * a repeated job, duplicate output, or nonliteral Git exclude path;
   * a job that comes after, or reads an output of, a job that is not there or that it does not name in `after`;
   * a job that builds a crate which includes the output of a job that it does not come after: a fresh clone stops there;
   * a Lean job whose emitter no lakefile of its project declares;
@@ -27,7 +27,7 @@ scripts/check-artifacts --jobs-before <job>... [--at <rev>]   prints the jobs th
 have cargo build, or one it is built with, includes outside of its tests. `after` names only some of them (see the end of
 this file); `scripts/emit-all <job>` brings the others when they have written nothing here. A name that is no job of <rev> is skipped.
 """
-import fnmatch, functools, hashlib, json, os, re, subprocess, sys, tempfile
+import functools, hashlib, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 try:
@@ -37,14 +37,17 @@ except ImportError:
 
 # The emitter needs the view after lane overlays, including new files and exports
 # with no .git. Never use this path for the commit gate.
-workspace = sys.argv[1:] == ["--emit-graph"]
+query = sys.argv[1:3] in (["--workspace", "--jobs-for"], ["--workspace", "--jobs-to-run"])
+workspace = query or sys.argv[1:] == ["--emit-graph"]
 if workspace:
     wanted, of_jobs, blob, files = None, False, {}, {}
+    if query:
+        wanted, to_run = sys.argv[3:], sys.argv[2] == "--jobs-to-run"
     for base, children, names in os.walk("."):
         children[:] = [d for d in children if d not in
                        {".git", ".lake", ".lb", "target", "node_modules", "vendor-target", "__pycache__"}]
         for name in names:
-            if name.endswith(".rs") or name in {"Cargo.toml", ".gitignore", "lakefile.toml", "lakefile.lean", "artifacts.tsv"}:
+            if name.endswith(".rs") or name in {"Cargo.toml", "lakefile.toml", "lakefile.lean"}:
                 p = os.path.join(base, name)[2:]
                 blob[p] = hashlib.sha256(open(p, "rb").read()).hexdigest()
                 files[blob[p]] = p
@@ -70,6 +73,17 @@ else:
             meta, p = l.split("\t", 1)
             blob[p] = meta.split()[2]
     KEPT = os.path.join(git("rev-parse", "--absolute-git-dir").strip(), "check-artifacts.json")
+# The quick landing path copies just the checker, sometimes from an older
+# client. Load its reader from the same immutable candidate, never from HEAD.
+if Path(__file__).match(".lb/*/checker"):
+    with tempfile.TemporaryDirectory() as helpers:
+        Path(helpers, "registries.py").write_bytes(subprocess.check_output(
+            ["git", "cat-file", "blob", rev + ":scripts/registries.py"]))
+        sys.path.insert(0, helpers)
+        import registries
+        sys.path.pop(0)
+else:
+    import registries
 tracked = blob.keys()
 ME = hashlib.sha256(open(__file__, "rb").read()).hexdigest()
 try:
@@ -92,16 +106,28 @@ def blobs(ids):
             for i in ids:
                 size = int(cat.stdout.readline().split()[-1])
                 yield i, cat.stdout.read(size + 1)[:-1].decode(errors="replace")
-text = dict(blobs(list({i for p, i in blob.items() if os.path.basename(p) in ("Cargo.toml", ".gitignore", "lakefile.toml", "lakefile.lean", "artifacts.tsv")})))
+text = dict(blobs(list({i for p, i in blob.items() if os.path.basename(p) in ("Cargo.toml", "lakefile.toml", "lakefile.lean") or registries.matches(p, registries.ARTIFACTS)})))
 read = lambda p: text[blob[p]]
 show = lambda p: read(p) if p in tracked else ""
 bad = []
 
 jobs = {}
-manifest = open(os.environ["EMIT_MANIFEST"]).read() if workspace else show("scripts/artifacts.tsv")
+if workspace:
+    manifest = (Path(os.environ["EMIT_MANIFEST"]).read_text() if os.getenv("EMIT_MANIFEST")
+                else registries.workspace(".", registries.ARTIFACTS))
+else:
+    manifest = registries.combine({p: read(p) for p in registries.paths(blob, registries.ARTIFACTS)}, registries.ARTIFACTS)
+# These paths are exactly the literal exclusions installed at emission.
+declared = set()
+for output in registries.outputs(manifest):
+    if output in declared:
+        sys.exit(f"duplicate output {output}")
+    declared.add(output)
 for l in manifest.splitlines():
     if l and not l.startswith(("#", "name\t")):
         name, kind, d, target, args, outs, _cap, after = l.split("\t")
+        if name in jobs:
+            sys.exit(f"duplicate job {name}")
         jobs[name] = dict(kind=kind, dir=d, target=target, cmd=f"{target} {args}", outs=outs.split(), after=[a for a in after.split(",") if a != "-"])
 maker = {o: n for n, j in jobs.items() for o in j["outs"]}
 dirs = [o for o in maker if o.endswith("/")]
@@ -109,21 +135,8 @@ above = {p[:i] for ps in (tracked, maker) for p in ps for i, c in enumerate(p) i
 made = lambda p: maker.get(p) or next((maker[d] for d in dirs if p.startswith(d)), None)
 there = lambda p: p in tracked or made(p) or p.rstrip("/") in above
 
-ignored = set(show(".gitignore").splitlines())
-inside = "\n".join(ignored)
-up = lambda o: (o.endswith("/") and (f"/{o}" in inside or o + ".gitignore" in tracked)) or any("/" + o[:i + 1] in ignored for i, c in enumerate(o) if c == "/")      # a directory above it is ignored
-loose = [o for o in maker if o not in tracked and "/" + o not in ignored and not up(o)]
-# Patterns, those of .gitignore files further down included.
-globs = [("", l) for l in ignored if l and not l.startswith("#") and ("*" in l or l[0] != "/")]
-globs += [(os.path.dirname(g) + "/", l) for g in tracked if g.endswith("/.gitignore") for l in show(g).splitlines() if l and not l.startswith("#")]
-def fits(o, d, l):
-    if not o.startswith(d): return False
-    o, l = o[len(d):], l.rstrip("/")
-    ups = [o[:i] for i, c in enumerate(o + "/") if c == "/"]                     # the file and every directory above it
-    return any(fnmatch.fnmatch(u if "/" in l else os.path.basename(u), l.lstrip("/")) for u in ups)
-named = {o for o in loose if any(fits(o, d, l) for d, l in globs)}
-bad += [f"{o}: tracked, and written by {maker[o]}" for o in maker if o in tracked]
-bad += [f"{o}: written by {maker[o]}, and .gitignore does not name it" for o in loose if o not in named]
+if not workspace:
+    bad += [f"{o}: tracked, and written by {made(o)}" for o in tracked if made(o) and not o.endswith("/.gitignore")]
 
 def before(n, seen):
     for a in jobs[n]["after"]:
@@ -293,7 +306,7 @@ def jobs_for(names, to_run):
         out |= new
         new = build_reads({b for k in new for b in built_by(jobs[k])}) - out
     return [n for n in jobs if n in out]
-if workspace:
+if workspace and wanted is None:
     # Name the included outputs for each command individually. Adding these edges
     # makes Cargo inputs part of the key even when "after" relies on the Lean barrier.
     def reads(files, kind):

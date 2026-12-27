@@ -2,18 +2,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The batch integrator: origin/main built once per batch, with every registered test run in that build.
 
-  scripts/integrator.py deploy [host] [now]   install this file on both machines (or one); it takes over when the slow
+  scripts/integrator.py deploy [host] [now]   install the loop on both machines (or one); it takes over when the slow
                                         gates that run have ended, or, with `now`, at once
   scripts/integrator.py stop [host]     stop them by their PID files, with what they run
   scripts/integrator.py mac             the Mac's side (runs on)
   scripts/integrator.py show            the verdict of both
   scripts/integrator.py run             the loop itself, on one of the machines
 
-One script, and parts of the work that a machine has by its name or by its file loop/role (ROLE): hbox's, which a server of ours may have but for the GPU
+One loop, and parts of the work that a machine has by its name or by its file loop/role (ROLE): hbox's, which a server of ours may have but for the GPU
 and /tank (`box`, `gpu`), and forge's, the light gates, which a server may have too (`light`):
 
 * hbox, thread lean: in a Lean tree of the loop's own, for the newest commit, builds the emitters and runs
-  the jobs of scripts/artifacts.tsv whose emitter, arguments or inputs changed, and stores the artifacts
+  the jobs of scripts/artifacts.d whose emitter, arguments or inputs changed, and stores the artifacts
   with their commit. Nothing else runs in that thread, so a commit's emission starts when the last one ends, and no
   heavy gate starts beside it without room for both. When main has not moved: the check of the GPU paths, at most every six hours. The Lean
   projects and the check of the whole workspace are built by the follower of scripts/check.py; the verdict reads them there.
@@ -61,6 +61,11 @@ from pathlib import Path
 ROOTS = {"hbox": Path("/home/hbox/lanes/dww-integ"), "dregg-forge": Path("/srv/lanes/dww-integ")}
 FORGE = socket.gethostname() == "dregg-forge"
 HERE = Path(__file__).resolve().parent               # a loop's file lies in its own root; scripts/check.py, which reads this one too, names its root itself
+# Both the Mac and the build hosts invoke the script with python3 -I.
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import registries
+
 ROOT = HERE.parent if HERE.name == "loop" else ROOTS["dregg-forge" if FORGE else "hbox"]
 LOOP = ROOT / "loop"
 # hbox's part may be divided between a server of ours, laid out at the same paths, and hbox, which then keeps what it alone can do: the gates of its GPU
@@ -109,7 +114,6 @@ HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that 
 WIDE_S = 1200 if BOX else 3600                                    # hbox starts a batch this often while heavy gates wait
 ALONE_S = 5400                                       # forge builds the standalone workspaces at most this often: minutes, while requests wait
 FEATURES_S = 4 * 3600                                # gates of a feature set are built this often
-GATES = "scripts/integrator-gates.tsv"
 # No machine-wide sccache server. CACHE_BUILD starts one inside the scope on opted-in hosts.
 # Only the crates of QUICK on the light builder compile incrementally (build() says so for each), where an edit in a large crate then rebuilds
 # the parts it touches. On hbox the two targets held 47 GB of such state on a disk with 41 left. Without rustc's crate-local thin LTO, whose
@@ -275,7 +279,19 @@ def checkout(tree, commit):
     bad = git("diff-files", "--name-only", "-z", tree=tree)
     if bad:
         git("checkout-index", "-f", "-q", "-z", "--stdin", tree=tree, inp=bad)
-    git("clean", "-ffdq", "-e", "target", "-e", ".lake", tree=tree)
+    clean = ("clean", "-ffdq", "-e", "target", "-e", ".lake")
+    # These trees share a bare mirror. They have no .git/info/exclude, and the
+    # relay does not recopy an unchanged generation. Ignore this commit's outputs
+    # for this clean alone. Other desk repositories and older trees have no pieces.
+    if (tree / "scripts/artifacts.d").is_dir():
+        table = registries.at(GIT, commit, registries.ARTIFACTS)
+        parse_jobs(table, historical=commit != S.get("head"))
+        with tempfile.NamedTemporaryFile(mode="w", dir=GIT) as excludes:
+            excludes.writelines("/" + o + "\n" for o in registries.outputs(table))
+            excludes.flush()
+            git("-c", "core.excludesFile=" + excludes.name, *clean, tree=tree)
+    else:
+        git(*clean, tree=tree)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -588,13 +604,35 @@ def lean_projects(src):
     return sorted({os.path.dirname(x) for x in r.stdout.split() if os.path.dirname(x)})
 
 
+def check_count(name, count, previous):
+    """An empty or truncated registry must not discard the last good generation or the gates' history."""
+    if not count or 2 * count < previous:
+        raise RuntimeError(f"{name} registry has {count} rows, previously {previous}: not taken")
+
+
 def art_jobs(src):
+    return parse_jobs(registries.workspace(src, registries.ARTIFACTS))
+
+
+def parse_jobs(table, *, historical=False):
     jobs = []
-    for l in (src / "scripts/artifacts.tsv").read_text().splitlines():
+    for l in table.splitlines():
         if not l.strip() or l.startswith("#") or l.startswith("name\t"):
             continue
         f = (l.split("\t") + ["", "", "", "", "", "", "", "-"])[:8]
         jobs.append(dict(zip(("name", "kind", "dir", "target", "args", "outputs", "cap", "after"), f), row=l))
+    # A published generation must not shrink unexpectedly. An explicit
+    # historical query has no such relation to the current generation.
+    if historical:
+        check_count("artifact", len(jobs), 0)
+        return jobs
+    old = S.get("emitted") or {}
+    previous = old.get("job_count", 0)
+    if old and "job_count" not in old:  # first publication after upgrading the loop
+        receipt = ARTS / "target/emit-all/inputs.json"
+        if receipt.is_file():
+            previous = len(emission_record(receipt.read_bytes())["jobs"])
+    check_count("artifact", len(jobs), previous)
     return jobs
 
 
@@ -629,11 +667,12 @@ def publish_emission(src, commit, directory, secs, failed=None, deferred=()):
     receipt = "target/emit-all/inputs.json"
     raw = (src / receipt).read_bytes()
     manifest = emission_record(raw)
-    if manifest["manifest"] != hashlib.sha256((src / "scripts/artifacts.tsv").read_bytes()).hexdigest():
+    table = registries.workspace(src, registries.ARTIFACTS)
+    if manifest["manifest"] != hashlib.sha256(table.encode()).hexdigest():
         raise RuntimeError("the emitter inventory belongs to a different manifest")
     failed = failed or {}
     omitted = set(failed) | set(deferred)
-    jobs = art_jobs(src)
+    jobs = parse_jobs(table)
     inventory = {p: h for j in jobs if j["name"] not in omitted
                  for p, h in manifest["jobs"][j["name"]]["files"].items()}
     paths = set(inventory)
@@ -678,7 +717,7 @@ def publish_emission(src, commit, directory, secs, failed=None, deferred=()):
         prior = LOOP / "outputs"
         changed = wrote or not prior.exists() or prior.read_text() != listing
         stamp = time.time()
-        marker = {"commit": commit, "at": stamp, "secs": secs,
+        marker = {"commit": commit, "at": stamp, "secs": secs, "job_count": len(jobs),
                   "rev": stamp if changed or not old.get("rev") else old["rev"]}
         if omitted:
             marker.update(failed=sorted(failed), deferred=sorted(deferred), carried=len(carry))
@@ -948,9 +987,9 @@ def note(got, c):
 # Gates
 # ---------------------------------------------------------------------------------------------
 def gate_rows(src, asked=True):
-    """The rows of the gates file and, unless `asked` is false, the requests that wait."""
+    """The rows of the gate registry and, unless `asked` is false, the requests that wait."""
     rows = []
-    for l in (src / GATES).read_text().splitlines():
+    for l in registries.workspace(src, registries.GATES).splitlines():
         if not l.strip() or l.startswith("#"):
             continue
         f = l.split("\t")
@@ -959,6 +998,7 @@ def gate_rows(src, asked=True):
             continue
         rows.append(dict(zip(("lane", "crate", "target", "features", "filters", "class", "env", "args"),
                              ("" if x == "-" else x for x in f)), id=sha(l), line=l))
+    check_count("gate", len(rows), S.get("rows", 0))
     for p in sorted((LOOP / "requests").glob("*.json")) if asked else []:
         try:
             r = json.loads(p.read_text())
@@ -2131,14 +2171,10 @@ def rev():
 
 
 def lacks(commit):
-    """What the commit declares in scripts/artifacts.tsv and the store does not have, those of jobs that failed too: a crate that reads one
+    """What the commit declares in the artifact registry and the store does not have, those of jobs that failed too: a crate that reads one
     of these does not compile, and on hbox that is known only after a quarter of an hour of building."""
-    out = []
-    for l in git("show", f"{commit}:scripts/artifacts.tsv").splitlines():
-        f = l.split("\t")
-        if l.strip() and not l.startswith("#") and len(f) > 5 and f[0] != "name":
-            out += [o for o in f[5].split() if not (ARTS / o).exists()]
-    return out
+    jobs = parse_jobs(registries.at(GIT, commit, registries.ARTIFACTS), historical=True)
+    return [o for job in jobs for o in job["outputs"].split() if not (ARTS / o).exists()]
 
 
 def whole(pick):
@@ -2152,6 +2188,10 @@ def whole(pick):
 AIM = [None]                 # the commit that the light part would judge now
 
 
+def needs_emission(diff):
+    return diff is None or any(x.endswith(".lean") or registries.matches(x, registries.ARTIFACTS) for x in diff)
+
+
 def aim(tip):
     """The commit whose light gates are to be judged: the one the stored artifacts are of, when Lean has changed since or `tip` declares files that are not
     here. Until 2026-12-26 it was always the tip, and 33 of 38 reds were of tests newer than their artifacts, which says nothing about main. When no
@@ -2160,7 +2200,7 @@ def aim(tip):
     if LIGHT_PART and e and e["commit"] != tip and time.time() - e["at"] < LAG_S:
         ensure(e["commit"])
         diff = changed(e["commit"], tip)
-        if diff is None or any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in diff) or lacks(tip):
+        if needs_emission(diff) or lacks(tip):
             tip = e["commit"]
     AIM[0] = tip
     return tip
@@ -2239,7 +2279,7 @@ def batch_loop():
                 e = S["emitted"]
                 ensure(e["commit"])
                 diff = changed(e["commit"], pick)
-                if diff is None or any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in diff) or lacks(pick):
+                if needs_emission(diff) or lacks(pick):
                     if not S["emit"] and e["commit"] != last and not lacks(e["commit"]):
                         pick = e["commit"]
                     elif time.time() - began < 3 * 3600:
@@ -2293,7 +2333,7 @@ def batch_of(c, wide, asked, alone):
     behind = None                            # the artifacts' commit, when Lean changed since
     if arts and arts != c:
         ensure(arts)
-        if any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in changed(arts, c)):
+        if needs_emission(changed(arts, c)):
             behind = arts
     if new:
         with LOCK:
@@ -2303,9 +2343,6 @@ def batch_of(c, wide, asked, alone):
     sbf_build(src, c, d)
     t["sbf"] = time.time() - t0 - sum(t.values())
     good, bad, rows = [], [], gate_rows(src, asked or not LIGHT_PART or c == S["head"])      # a lane asks about the tip
-    # A file that lost its rows by accident (e5144827f was empty for a quarter of a minute) must not take every gate's history with it.
-    if S.get("rows") and sum(1 for g in rows if not g.get("request")) < S["rows"] // 2:
-        raise RuntimeError(f"{GATES} at {c[:9]} has {len(rows)} rows, and had {S['rows']}: not taken")
     S["rows"] = sum(1 for g in rows if not g.get("request"))
     for g in rows:
         if g.get("bad"):
@@ -2435,7 +2472,9 @@ def batch_of(c, wide, asked, alone):
         stale = not old or old.get("exe") != g["sha"] or g.get("request") or old["status"] != "green" and not old.get("queued")
         if not stale:
             diff = changed(old["commit"], c)
-            stale = diff is None or g["target"] in READS_ALL_RUST and any(p.endswith(".rs") or p == "scripts/artifacts.tsv" for p in diff) or any(under(p, g["closure"]) and (g.get("cmd") or not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p)) for p in diff)
+            stale = (diff is None or g["target"] in READS_ALL_RUST and any(
+                p.endswith(".rs") or registries.matches(p, registries.ARTIFACTS) for p in diff) or any(
+                under(p, g["closure"]) and (g.get("cmd") or not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p)) for p in diff))
         if not stale:
             art = {p for n, p in S["artlog"] if n > old["seq"]}
             sb = any(p.startswith("sbf:") for p in art) and any(re.search(r'[A-Z]_SO\b', Path(x).read_text(errors="replace")) for x in g["sources"])
@@ -2981,10 +3020,13 @@ def owner(who):
     return who
 
 
+def repo():
+    """The loop's mirror, or on the Mac the checkout this file lies in."""
+    return GIT if GIT.is_dir() else HERE.parent
+
+
 def repo_git(*a):
-    """Git in the loop's mirror, or on the Mac in the checkout this file lies in."""
-    at = GIT if GIT.is_dir() else Path(__file__).resolve().parent.parent
-    r = subprocess.run(["git", "-C", str(at), *a], capture_output=True, text=True, timeout=120)
+    r = subprocess.run(["git", "-C", str(repo()), *a], capture_output=True, text=True, timeout=120)
     return r.stdout if r.returncode in (0, 1) else ""
 
 
@@ -2994,7 +3036,10 @@ COVER = {}
 def cannot_run(rev):
     """The rows `#cannot-run` of a commit's gate list, of tests that are in no gate because no machine of ours can run them, with the reason."""
     if rev not in COVER:
-        rows = repo_git("show", f"{rev}:{GATES}").splitlines()
+        try:
+            rows = registries.at(repo(), rev, registries.GATES).splitlines()
+        except subprocess.CalledProcessError:       # the Mac may not yet have fetched the loop's tip
+            return []
         if not rows:
             return []
         COVER.clear()
@@ -3308,6 +3353,18 @@ def prune_logs():
             shutil.rmtree(f, ignore_errors=True) if f.is_dir() else f.unlink(missing_ok=True)
 
 
+def ready_to_take_over():
+    """Test the pending version in the same isolation as run. A bad next.py must not leave the workers paused."""
+    try:
+        subprocess.run([sys.executable, "-I", "-B", str(NEXT), "_trial"], timeout=30,
+                       capture_output=True, text=True, check=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"refusing handover: {e} {str(getattr(e, 'stderr', ''))[-500:]}")
+        NEXT.replace(LOOP / "rejected.py")
+        return False
+    return True
+
+
 def run():
     # deps and build: enter() mounts them, and UNITING's cargo makes no deps, which on a new machine was red for forty gates.
     for p in (LOOP / "logs/slow", LOOP / "requests", LOOP / "replies", GATE / "src", GATE / "target/debug/deps", GATE / "target/debug/build"):
@@ -3401,6 +3458,8 @@ def run():
         for _ in range(120):
             time.sleep(30)
             if NEXT.exists() and not RUNNING and not EMITTING.is_set() and not BUILDING.is_set() and not (TESTS[0] and TESTS[0].is_alive()):      # nothing slow is lost
+                if not ready_to_take_over():
+                    continue
                 log("a new version takes over")
                 NEXT.replace(LOOP / "integrator.py")
                 subprocess.Popen(["bash", "-c", "sleep 3; " + start_line(LOOP)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3445,16 +3504,25 @@ def deploy(*hosts):
     """A loop that runs begins no slow gate any more, ends those it has, and then starts this version: a restart that cut them short lost
     the longest tests, which are the ones of the vault's money, 27 times on 2026-12-23. With `now` it is stopped at once."""
     now, hosts = "now" in hosts, [h for h in hosts if h != "now"]
+    # One committed revision for all hosts and both files. The checkout has other lanes' half-written lines.
+    rev = subprocess.check_output(["git", "rev-parse", "origin/main"], cwd=HERE, text=True).strip()
+    reader, code = (subprocess.check_output(["git", "show", f"{rev}:scripts/{name}.py"], cwd=HERE, text=True)
+                    for name in ("registries", "integrator"))
     for h in hosts or ROOTS:
         lp = ROOTS[h] / "loop"
-        # What is committed: the checkout has other lanes' half-written lines.
-        text = subprocess.run(["git", "show", "origin/main:scripts/integrator.py"], cwd=Path(__file__).resolve().parent, capture_output=True, text=True, check=True).stdout
+        # An older loop accepts next.py without a trial. Install its dependency first and test both here.
+        ssh(h, f"mkdir -p {lp} && cd {lp} && cat > registries.new && "
+               f"echo '{hashlib.sha256(reader.encode()).hexdigest()}  registries.new' | sha256sum -c - && "
+               "mv registries.new registries.py", reader).check_returncode()
+        ssh(h, f"cd {lp} && cat > integrator.new && "
+               f"echo '{hashlib.sha256(code.encode()).hexdigest()}  integrator.new' | sha256sum -c - && "
+               "python3 -I -B integrator.new _trial", code).check_returncode()
         if not now and ssh(h, f"p=$(cat {lp}/pid 2>/dev/null) && ps -o args= -p $p | grep -q 'integrator.py run' && grep -q next.py {lp}/integrator.py").returncode == 0:
-            ssh(h, f"cat > {lp}/next.new && mv {lp}/next.new {lp}/next.py", text)
+            ssh(h, f"mv {lp}/integrator.new {lp}/next.py").check_returncode()
             print(f"{h}: takes over when the gates that run have ended (up to {HEAVY_S // 60} min); `deploy {h} now` cuts them short")
             continue
         stop(h)
-        ssh(h, f"mkdir -p {lp} && rm -f {lp}/next.py && cat > {lp}/integrator.py", text)
+        ssh(h, f"rm -f {lp}/next.py && mv {lp}/integrator.new {lp}/integrator.py").check_returncode()
         r = ssh(h, start_line(lp) + f"; sleep 3; echo {h}: $(ps -o pid=,args= -p $(cat pid)); cat run.out")
         print(r.stdout + r.stderr, end="")
 
@@ -3721,6 +3789,12 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd in ("run", "deploy", "stop", "mac"):
         globals()[cmd](*sys.argv[2:])
+    elif cmd == "_trial":
+        if Path(registries.__file__).resolve() != HERE / "registries.py":
+            sys.exit("missing registries.py beside integrator.py")
+        # An older module might import but lack the reader the loop needs.
+        if not all(hasattr(registries, n) for n in ("GATES", "ARTIFACTS", "workspace", "at", "matches", "outputs")):
+            sys.exit("incompatible registries.py")
     elif cmd == "show":
         print((ST / "verdict.txt").read_text(), end="")
     else:

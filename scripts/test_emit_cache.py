@@ -22,9 +22,10 @@ class Generation(unittest.TestCase):
         self.env = os.environ | dict(EMIT_STORE=str(self.root / "store"), EMIT_REMOTE="",
                                      CARGO_TARGET_DIR=str(self.root / "target"), EMIT_LIMIT="90",
                                      EMIT_BLOCKED=str(self.root / "blocked"))
-        for name in ("EMIT_MANIFEST", "EMIT_SOURCE_ROOT", "EMIT_WRAP"):
+        for name in ("EMIT_MANIFEST", "EMIT_SOURCE_ROOT", "EMIT_WRAP", "GIT_INDEX_FILE", "GIT_DIR",
+                     "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
             self.env.pop(name, None)
-        for name in ("emit-all", "emit_cache.py", "emit-bin/cargo", "check-artifacts"):
+        for name in ("emit-all", "emit_cache.py", "emit-bin/cargo", "check-artifacts", "registries.py"):
             dst = self.root / "scripts" / name
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(HERE / name, dst)
@@ -59,6 +60,63 @@ mod tests {
         print(f"{time.monotonic()-t:.3f}s {args}: {r.stdout}", flush=True)
         self.assertEqual(r.returncode, rc, r.stdout)
         return r.stdout
+
+    def test_warm_export_keeps_its_producers_when_listing_a_crate(self):
+        self.write("scripts/artifacts.tsv", "")
+        self.write("scripts/artifacts.d/source.tsv",
+                   "x/build\tcmd\t.\tprintf x >\t@OUT@/reader/value\treader/value\t1\t-\n")
+        self.write("scripts/artifacts.d/runtime.tsv",
+                   "x/run\tcmd\t.\tprintf y >\t@OUT@/reader/read\treader/read\t1\t-\n")
+        self.write("reader/src/lib.rs", 'pub const X: &str = include_str!("../value");')
+        self.write("reader/value", "x")
+        with (self.root / "reader/Cargo.toml").open("a") as f:
+            f.write('[package.metadata.artifacts]\nrun = ["x/run"]\n')
+        self.assertEqual(self.call("--outputs", "--for", "reader").splitlines(), ["reader/value"])
+        self.assertEqual(self.call("--outputs", "--run", "reader").splitlines(), ["reader/read", "reader/value"])
+
+    def test_split_manifest_preserves_keys_receipt_and_selection(self):
+        from emit_cache import read_record, sha
+        self.write("lean/Write.lean", """def main (args : List String) : IO Unit := do
+  match args with
+  | [dst] => IO.FS.writeFile dst "one"
+  | [dst, src] => IO.FS.writeFile dst (← IO.FS.readFile src)
+  | _ => throw (IO.userError "missing argument")
+""")
+        first, after, extra = (self.root / "scripts/artifacts.tsv").read_text().splitlines(True)
+        self.write("scripts/artifacts.tsv", first + after)
+        self.assertIn("2 ran", self.call("tiny/after"))
+        receipt = self.root / "target/emit-all/inputs.json"
+        expected = sha(receipt)
+        keys = {n: j["key"] for n, j in read_record(receipt)["jobs"].items()}
+        self.assertEqual(set(keys), {"tiny/emit", "tiny/after"})
+        self.assertTrue(all(keys.values()))
+
+        # Both jobs move in reverse creation order. No new generation is needed.
+        self.write("scripts/artifacts.tsv", "")
+        moved = self.write("scripts/artifacts.d/b.tsv", after)
+        self.write("scripts/artifacts.d/a.tsv", first)
+        self.call("--verify-files", expected)
+        self.assertEqual(self.call("--outputs", "tiny/after").splitlines(), ["reader/read", "reader/value"])
+        self.assertIn("2 verified in place", self.call("--tests-for", "reader"))
+        self.assertEqual(sha(receipt), expected)
+        self.call("--stage", "export", "tiny/after")
+        self.assertEqual((self.root / "export/reader/read").read_text(), "one")
+
+        # Changing the row without changing what its executable writes still
+        # changes its key. A legacy addition must be visible alongside both.
+        moved.write_text(after.replace("\t1\t", "\t2\t"))
+        self.assertIn("manifest differs", self.call("--verify-files", expected, rc=1))
+        self.write("scripts/artifacts.tsv", extra)
+        self.assertEqual(self.call("--outputs").splitlines(), ["reader/read", "reader/value", "unused"])
+        self.assertIn("1 ran", self.call("tiny/after"))
+        new = read_record(receipt)["jobs"]
+        self.assertEqual(keys["tiny/emit"], new["tiny/emit"]["key"])
+        self.assertNotEqual(keys["tiny/after"], new["tiny/after"]["key"])
+
+        self.env["EMIT_MANIFEST"] = "custom.tsv"
+        self.write("custom.tsv", first)
+        self.assertEqual(self.call("--outputs").splitlines(), ["reader/value"])
+        self.assertIn("no job matches", self.call("tiny/after", rc=1))
 
     def test_lane(self):
         def edit(value):
@@ -132,7 +190,7 @@ mod tests {
         state = dict(emitted=None, emit={})
         def git(*args):
             return subprocess.check_output(["git", "-c", "user.name=test", "-c", "user.email=test@localhost",
-                                            "-c", "commit.gpgSign=false", *args], cwd=self.root, text=True).strip()
+                                            "-c", "commit.gpgSign=false", *args], cwd=self.root, env=self.env, text=True).strip()
         git("init", "-q")
         git("add", "input", "scripts/artifacts.tsv")
         git("commit", "-qm", "first")
@@ -365,9 +423,26 @@ mod tests {
         See first that it opens nothing but its sources and files of the jobs before it."""
         import hashlib
         from emit_cache import jobs_of, reviewed_command
-        jobs = jobs_of(HERE / "artifacts.tsv")
+        from registries import ARTIFACTS, workspace
+        jobs = jobs_of(workspace(HERE.parent, ARTIFACTS))
         self.assertEqual({n: hashlib.sha256("\t".join(j["row"][2:5]).encode()).hexdigest()[:24]
                           for n, j in jobs.items() if j["kind"] == "cmd" and not reviewed_command(j)}, {})
+
+    def test_local_command_review_is_bound_to_the_row(self):
+        import hashlib
+        from emit_cache import jobs_of, reviewed_command
+        command = ".\tprintf example >\t@OUT@/reader/value"
+        fingerprint = hashlib.sha256(command.encode()).hexdigest()[:24]
+        def reviewed(name, cmd):
+            row = f"{name}\tcmd\t{cmd}\treader/value\t1\t-\n"
+            return reviewed_command(jobs_of(row + f"# reviewed-command\t{name}\t{fingerprint}\n")[name])
+        with self.assertRaisesRegex(ValueError, "invalid job"):
+            jobs_of("x\tcmd\t.\tmake\t-\tfirst\t1\t-\nx\tcmd\t.\tmake\t-\tsecond\t1\t-\n")
+        self.assertTrue(reviewed("new/job", command))
+        self.assertFalse(reviewed("new/job", command.replace("example", "changed")))
+        self.assertFalse(reviewed("panzk/recorded-shapes", command))
+        self.assertFalse(reviewed("panzk/verifier", command))
+        self.assertFalse(reviewed("panzk/passkey-wasm", command))
 
     def test_recording_selectors_require_reviewed_inputs(self):
         from emit_cache import reviewed_command

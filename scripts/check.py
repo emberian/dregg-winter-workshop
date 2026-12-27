@@ -2285,7 +2285,7 @@ def rules():
     names, and from a copy beside the live one, a ticket that waits, is resumed and is answered."""
     here = Path(__file__).resolve().parent
     subprocess.run(["uvx", "ruff", "check", "--quiet", "--select", "F821,F811,E9", str(here / "check.py")], check=True)
-    subprocess.run(["rsync", "-c", str(here / "check.py"), str(here / "integrator.py"), f"hbox:{BASE}/code.next/"], check=True)
+    subprocess.run(["rsync", "-c", str(here / "check.py"), str(here / "integrator.py"), str(here / "registries.py"), f"hbox:{BASE}/code.next/"], check=True)
     if I.THE_BOX:
         # Use the same host and already-installed identity as the artifact
         # relay. No private keys are transferred to any other desk.
@@ -2294,7 +2294,7 @@ def rules():
                "rsh": shlex.join(["ssh", "-i", peer["key"], "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])}
         subprocess.run([*SSH, f"cat > {BASE}/emit-remote.new && mv {BASE}/emit-remote.new {BASE}/emit-remote.json"],
                        input=json.dumps(cfg), text=True, check=True)
-    subprocess.run([*SSH, f"python3 -I {BASE}/code.next/check.py _trial && cp -p {BASE}/code.next/*.py {BASE}/ && mv {BASE}/integrator.py {CODE}/integrator.py && mv {BASE}/check.py {CODE}/check.py && echo the desk has them"], check=True)
+    subprocess.run([*SSH, f"python3 -I {BASE}/code.next/check.py _trial && cp -p {BASE}/code.next/*.py {BASE}/ && mv {BASE}/registries.py {CODE}/registries.py && mv {BASE}/integrator.py {CODE}/integrator.py && mv {BASE}/check.py {CODE}/check.py && echo the desk has them"], check=True)
 
 
 def trial():
@@ -2384,7 +2384,7 @@ def deploy(repo=""):
     here, w = Path(__file__).resolve().parent, BASE / repo
     if repo and repo not in OTHERS:
         subprocess.run(["uvx", "ruff", "check", "--quiet", "--select", "F821,F811,E9", str(here / "check.py")], check=True)
-        tar = subprocess.run(["tar", "-C", str(here), "-cf", "-", "check.py", "integrator.py"], capture_output=True, check=True, env=dict(os.environ, COPYFILE_DISABLE="1")).stdout
+        tar = subprocess.run(["tar", "-C", str(here), "-cf", "-", "registries.py", "integrator.py", "check.py"], capture_output=True, check=True, env=dict(os.environ, COPYFILE_DISABLE="1")).stdout
         if repo not in THERE:
             sys.exit(f"check: {SECOND_AT} would say where {repo} is")
         cmd, there = HOSTS[repo][:-1], THERE[repo]

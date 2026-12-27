@@ -10,7 +10,7 @@
 * In PAGES an identifier in backquotes, with an underscore or a dot in it, is a word of the sources, and a path in backquotes is a path of the tree.
   Names of other projects are in ELSEWHERE. A line that names a revision speaks of that revision and is left alone.
 * A piece of source that a page shows, between `// <shown: name>` and `// </shown>`, is on the page as it is in the source (SHOWN).
-* What the page `How it works` of the web app calls tested names the test, and scripts/integrator-gates.tsv has it.
+* What the page `How it works` of the web app calls tested names the test, and a gate runs it.
 * FIGURES has every figure of the public network that a page repeats, with the query it is an answer to. A page that loses one has to lose its row.
 
 The commands in docs/guide are parsed by the program itself (`cargo test -p solana-squared-node guide_`), and so are the paths of docs/guide/http-api.md.
@@ -19,6 +19,7 @@ import json
 import os
 import re
 import statistics
+import registries
 import subprocess
 import sys
 import urllib.parse
@@ -75,6 +76,12 @@ def read(path):
         return f.read()
 
 
+def registry(key):
+    if REV:
+        return registries.at(ROOT, REV, key)
+    return registries.workspace(ROOT, key)
+
+
 def prose(text):
     """The lines outside code blocks, with their numbers."""
     fenced = False
@@ -115,7 +122,13 @@ def links(files):
                     unknown.append((page, n, target, to))
                 elif anchor and to.startswith("docs/guide/") and anchor not in headings(read(to)):
                     red.append(f"{page}:{n}: no heading #{anchor} in {to}")
-    # What Git ignores by name is written by a program here (scripts/artifacts.tsv).
+    # An export or another checkout may not have emitted these files.
+    for output in registries.outputs(registry(registries.ARTIFACTS)):
+        there.add(output.rstrip("/"))
+        while "/" in output:
+            output = output.rsplit("/", 1)[0]
+            there.add(output)
+    unknown = [item for item in unknown if item[3] not in there]
     asked = "\n".join(sorted({u[3] for u in unknown}))
     out = subprocess.run(["git", "-C", ROOT, "check-ignore", "--no-index", "--stdin"], input=asked, capture_output=True, text=True, env=os.environ | {"GIT_WORK_TREE": ROOT}).stdout
     ignored = set(out.split("\n"))
@@ -137,8 +150,8 @@ def shown():
 def tested():
     """What the page `How it works` calls tested names a test that the integrator runs."""
     page = "dreggference/web/src/views/about.tsx"
-    gates, by = read("scripts/integrator-gates.tsv").split(), re.findall(r'<Tested by="([^"]+)"', read(page))
-    return [f"{page}: no line of scripts/integrator-gates.tsv runs {t}" for t in by if t not in gates]
+    gates, by = registry(registries.GATES).split(), re.findall(r'<Tested by="([^"]+)"', read(page))
+    return [f"{page}: no registered gate runs {t}" for t in by if t not in gates]
 
 
 def names(files):

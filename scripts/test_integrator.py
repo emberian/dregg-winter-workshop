@@ -16,6 +16,120 @@ else:
 I = check.I
 
 
+class Registries(unittest.TestCase):
+    def setUp(self):
+        # A landing runs with a private candidate index. The temporary
+        # repository, including the simulated host, must use its own.
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+            os.environ.pop(name, None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.scripts = self.root / "scripts"
+        self.scripts.mkdir()
+
+    def commit(self):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@localhost",
+                            "-c", "commit.gpgSign=false", *args], cwd=self.root, check=True)
+        git("init", "-q")
+        git("add", "scripts")
+        git("commit", "-qm", "fixture")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def test_batch_and_mirror_include_fragments_and_in_flight_rows(self):
+        gates, jobs = self.scripts / "gates.d", self.scripts / "artifacts.d"
+        gates.mkdir()
+        jobs.mkdir()
+        for label, g, j in (("old", self.scripts / "integrator-gates.tsv", self.scripts / "artifacts.tsv"),
+                            ("z", gates / "z.tsv", jobs / "z.tsv"), ("a", gates / "a.tsv", jobs / "a.tsv")):
+            g.write_text(f"{label}\tcrate\tlib\t-\tfilter\tlight\t-\t-\n"
+                         f"#cannot-run\t{label}\tcrate\tlib\tfilter\treason\n")
+            j.write_text(f"x/{label}\tcmd\t.\tmake\t-\tout/{label}\t1\t-\n")
+        self.commit()
+        order = ["a", "z", "old"]
+        rows = I.gate_rows(self.root, asked=False)
+        self.assertEqual([g["lane"] for g in rows], order)
+        self.assertEqual([g["id"] for g in rows], [I.sha(g["line"]) for g in rows])
+        self.assertEqual([j["name"] for j in I.art_jobs(self.root)], ["x/" + n for n in order])
+        self.assertTrue(I.needs_emission(["scripts/artifacts.d/z.tsv"]))
+        self.assertFalse(I.needs_emission(["scripts/gates.d/z.tsv"]))
+        (jobs / "a.tsv").unlink()
+        (gates / "z.tsv").unlink()
+        (self.root / "out").mkdir()
+        (self.root / "out/z").touch()
+        with patch.multiple(I, GIT=self.root / ".git", ARTS=self.root, COVER={},
+                            S={"emitted": {"job_count": 100}}):
+            self.assertEqual(I.lacks("HEAD"), ["out/a", "out/old"])
+            self.assertEqual([r[0] for r in I.cannot_run("HEAD")], order)
+            self.assertEqual(I.cannot_run("not-fetched"), [])
+
+    def test_empty_or_truncated_tables_do_not_lose_history(self):
+        gate = self.scripts / "integrator-gates.tsv"
+        job = self.scripts / "artifacts.tsv"
+        for new, old in ((0, 0), (1, 3), (2, 4)):
+            gate.write_text("lane\tcrate\tlib\t-\tfilter\tlight\t-\t-\n" * new)
+            job.write_text("job\tcmd\t.\tmake\t-\tgenerated\t1\t-\n" * new)
+            with patch.object(I, "S", {"rows": old, "emitted": {"job_count": old}}):
+                if new == 2:
+                    self.assertEqual(len(I.gate_rows(self.root, asked=False)), 2)
+                    self.assertEqual(len(I.art_jobs(self.root)), 2)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "gate registry"):
+                        I.gate_rows(self.root, asked=False)
+                    with self.assertRaisesRegex(RuntimeError, "artifact registry"):
+                        I.art_jobs(self.root)
+
+    def test_mirror_clean_keeps_only_declared_outputs(self):
+        jobs = self.scripts / "artifacts.d"
+        jobs.mkdir()
+        (jobs / "one.tsv").write_text("x/one\tcmd\t.\tmake\t-\tout/value out/site/\t1\t-\n")
+        self.commit()
+        src = self.root / "snapshot"
+        (src / "out/site").mkdir(parents=True)
+        (src / "out/site/index").touch()
+        (src / "out/value").touch()
+        (src / "out/other").touch()
+        with patch.object(I, "GIT", self.root / ".git"):
+            I.checkout(src, "HEAD")
+        self.assertTrue((src / "out/site/index").exists())
+        self.assertTrue((src / "out/value").exists())
+        self.assertFalse((src / "out/other").exists())
+
+    def test_isolated_handover_checks_the_pinned_reader(self):
+        for name in ("registries.py", "integrator.py"):
+            (self.scripts / name).write_bytes((I.HERE / name).read_bytes())
+        self.commit()
+        (self.scripts / "registries.py").write_text("uncommitted\n")
+        loop = self.root / "host/loop"
+        nxt = loop / "next.py"
+
+        def local(host, cmd, inp=None):
+            self.assertEqual(host, "fixture")
+            if cmd.startswith("p=$(cat "):  # simulate an old loop ready to queue a successor
+                return subprocess.CompletedProcess(cmd, 0)
+            self.assertTrue(cmd.startswith(("mkdir -p ", "cd ", "mv ")))
+            return subprocess.run(["bash", "-c", cmd], input=inp, text=True, capture_output=True)
+
+        with patch.multiple(I, HERE=self.scripts, ROOTS={"fixture": loop.parent}, LOOP=loop, NEXT=nxt, ssh=local):
+            I.deploy("fixture")
+            self.assertTrue(I.ready_to_take_over())
+            for broken in (None, "raise ImportError('broken reader')\n"):
+                reader = loop / "registries.py"
+                if broken is None:
+                    reader.unlink()
+                else:
+                    reader.write_text(broken)
+                self.assertFalse(I.ready_to_take_over())
+                self.assertFalse(nxt.exists())  # the running loop can resume
+                self.assertIn("refusing handover", (loop / "runner.log").read_text())
+                (loop / "rejected.py").replace(nxt)
+
+
 class SharedRust(unittest.TestCase):
     def test_metadata_uses_the_host_tree(self):
         tree = Path("/srv/batch/src")
@@ -53,7 +167,7 @@ class SharedRust(unittest.TestCase):
             wrapper = src / "scripts/emit-bin/cargo"
             wrapper.parent.mkdir(parents=True)
             wrapper.touch(mode=0o755)
-            for name in ("emit-all", "emit_cache.py", "check-artifacts"):
+            for name in ("emit-all", "emit_cache.py", "check-artifacts", "registries.py"):
                 (src / "scripts" / name).touch()
             call = check.guard_cargo(src, argv, marker, 60, True)
             self.assertEqual(marker.read_text(), "generation guard did not start")

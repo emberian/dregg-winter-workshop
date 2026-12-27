@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Select narrow checks from the proposed Git tree. Never inspect a neighbour's checkout."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath as Path
 import io
@@ -12,8 +12,8 @@ import tomllib
 
 import gate_census as census
 
-GATES = 'scripts/integrator-gates.tsv'
-ARTS = 'scripts/artifacts.tsv'
+import registries
+from registries import GATES, ARTIFACTS as ARTS
 # lb-rustc enables incremental test builds for these packages. Source paths
 # and test names always come from the proposed manifests and module trees.
 INCREMENTAL = {'panzk-vm', 'panzk-ledger', 'panzk-orders', 'panzk-programs', 'panzk-tibe', 'panzk-notes', 'panzk-contracts', 'panzk-samasika', 'panzk-sequencing', 'solana-squared-runtime', 'solana-squared-rehearsal', 'solana-squared-wire', 'solana-squared-web', 'solana-squared-book', 'solana-squared-prover-market', 'panzk-zkvm', 'solana-squared-node', 'dreggference-node', 'dreggference-sdk'}
@@ -339,11 +339,19 @@ def web(tree, files, gates, notes):
             raise ValueError('no web gate for ' + f)
 
 
-def added(tree, base, path):
-    diff = git('diff', '--no-ext-diff', '--no-renames', '-U0', base, tree.commit, '--', path)
-    for line in diff.decode().splitlines():
-        if line.startswith('+') and not line.startswith(('+++ ', '+#', '+name\t')) and line[1:].strip():
-            yield tuple('' if x == '-' else x for x in line[1:].split('\t'))
+def table(tree, key):
+    return registries.combine(tree.texts(registries.paths(tree.files, key)), key)
+
+
+def added(tree, base, key):
+    # A move between fragments, including the initial split, must not run
+    # every light gate or re-emit the entire workshop. Keep multiplicities.
+    old = Counter(registries.at('.', base, key).splitlines())
+    for line in table(tree, key).splitlines():
+        if old[line]:
+            old[line] -= 1
+        elif line.strip() and not line.startswith(('#', 'name\t')):
+            yield tuple('' if x == '-' else x for x in line.split('\t'))
 
 
 def added_gates(tree, base, jobs, scripts):
@@ -451,7 +459,11 @@ def check_new_members(tree, base, paths):
 
 def plan(tree, base, paths):
     jobs, notes, leans, crates, scripts = [], [], set(), defaultdict(set), set()
-    meta = tree.texts([GATES, ARTS])
+    meta = {key: table(tree, key) for key in (GATES, ARTS)}
+    for key, raw in tree.texts(set(paths) & {GATES, ARTS}).items():
+        if raw.startswith(registries.MARKER) and not git('ls-tree', base, '--', registries.DIRECTORY[key]):
+            if registries.at('.', base, key) != meta[key]:
+                raise ValueError(f'cutover changed {key}, regenerate the split from {base}')
     gates = [tuple('' if s == '-' else s for s in l.split('\t')) for l in meta.get(GATES, '').splitlines()
              if l.strip() and not l.startswith('#')]
     rows = [l.split('\t') for l in meta.get(ARTS, '').splitlines()
@@ -478,15 +490,17 @@ def plan(tree, base, paths):
             if not d or d == '.':
                 raise ValueError('no crate for ' + f)
             crates[d].add(f)
-        elif f.endswith('.sh'):
+        elif f.endswith('.sh') or f == 'scripts/check-consensus-wave':
             jobs.append(Job('lb', ('bash', '-n', f)))
+        elif Path(f).name == '.gitignore':
+            jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
         elif f.startswith('dreggference/web/') and f.endswith('.txt') and (readers := tree.includers(f)):
             # The Rust tests that hold these words in them say whether they are right.
             for r in readers:
                 crates[next(str(p) for p in Path(r).parents if str(p / 'Cargo.toml') in tree.files)].add(r)
         elif f.endswith(('.js', '.mjs', '.ts', '.tsx')) or f.startswith('dreggference/web/') and not f.endswith('.md'):
             scripts.add(f)
-        elif f in (GATES, ARTS, '.gitignore', 'scripts/check-artifacts'):
+        elif any(registries.matches(f, key) for key in (GATES, ARTS)) or f == 'scripts/check-artifacts':
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
         elif Path(f).name == 'lakefile.toml':
             # Lake reads and resolves the project. What a new target builds is checked by its modules.
@@ -495,8 +509,9 @@ def plan(tree, base, paths):
             jobs.append(Job('lb', ('python3', '-B', 'scripts/check_lean_spec_lock.py')))
         elif f.endswith(('.md', '.txt', '.rst', '.tex', '.bib', '.typ')):
             jobs.append(Job('lb', ('git', 'diff', '--check', base, tree.commit)))
-        elif f.endswith('.py'):
-            if f in ('scripts/check.py', 'scripts/change.py', 'scripts/change_plan.py', 'scripts/test_change.py'):
+        elif f.endswith('.py') or f == 'scripts/protocol-benchmarks':
+            if f in ('scripts/check.py', 'scripts/change.py', 'scripts/change_plan.py', 'scripts/test_change.py',
+                     'scripts/registries.py', 'scripts/split_registries.py'):
                 scripts.add('scripts/test_change.test.mjs')
             elif f in ('scripts/integrator.py', 'scripts/test_integrator.py'):
                 jobs.append(Job('lb', ('python3', '-B', 'scripts/test_integrator.py', '-v')))
@@ -510,13 +525,13 @@ def plan(tree, base, paths):
         jobs.extend(lean(tree, leans, rows, notes))
     for d, files in crates.items():
         jobs.extend(rust(tree, d, files, gates, notes, new_member=d in added_members))
-    if GATES in paths:
+    if any(registries.matches(f, GATES) for f in paths):
         added_gates(tree, base, jobs, scripts)
     if scripts:
         jobs.extend(web(tree, scripts, gates, notes))
     # A freshly generated file must reach its consumer in the same workspace.
     emit = {j.args[1] for j in jobs if j.args[0] == 'scripts/emit-all'}
-    if ARTS in paths:
+    if any(registries.matches(f, ARTS) for f in paths):
         emit.update(r[0] for r in added(tree, base, ARTS))
     for name, kind, d, command, args, outputs, cap, after in rows:
         if kind == 'cmd' and any(
@@ -592,9 +607,8 @@ def retry_jobs(previous, selected, old, tree, edited=()):
     No compiler or test reads the list of gates, and a row that selects other
     tests makes another job. For the paths of TIP a new row counts all the same.
     """
-    shared = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', ARTS}
-    if any(TIP.match(f) for f in edited):
-        shared.add(GATES)
+    shared = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', 'scripts/registries.py'}
+    sensitive = any(TIP.match(f) for f in edited)
     delta = {f for f in old.files.keys() | tree.files.keys() if old.files.get(f) != tree.files.get(f)}
     lake_config = any(Path(f).name in ('lakefile.toml', 'lakefile.lean', 'lean-toolchain', 'lake-manifest.json')
                       for f in delta)
@@ -616,7 +630,7 @@ def retry_jobs(previous, selected, old, tree, edited=()):
             if crate not in roots:
                 roots[crate] = cargo_roots(tree, crate)
             return emitting or not roots[crate] or any(
-                f in shared or
+                f in shared or registries.matches(f, ARTS) or (sensitive and registries.matches(f, GATES)) or
                 f.startswith(roots[crate] + ('.cargo/', 'scripts/emit')) for f in delta)
         if 'scripts/test_integrator.py' in job.args and 'scripts/integrator.py' in delta:
             return True

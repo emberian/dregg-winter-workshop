@@ -30,18 +30,19 @@
 #     --keep         keep the scratch root (and its logs) and print its path; it is always kept
 #                    when a job fails
 #     --for CRATE    select the jobs that a clone needs before cargo can build the crate (from the workspace
-#                    for emission, from the commit when listing); repeat it, or add selectors
+#                    for both listing and emission); repeat it, or add selectors
 #     --run CRATE    those, and the jobs that write what the crate's programs read when they run, which its
 #                    Cargo.toml names
 #   Selectors: a job name, or a family (the part of a job name before the first '/'); default all.
 #   A selected job brings the jobs it comes after. One that has cargo build a crate also brings each job
 #   that writes a file the crate includes, so that a selection emits in
-#   a clone that has emitted nothing yet (as the commit has them: scripts/check-artifacts --jobs-before).
+#   a clone that has emitted nothing yet (see scripts/check-artifacts --jobs-before).
 #
 # Needs bash 4, Git, Python 3.11, rsync, and Lean and Rust as the toolchain files have them; some jobs need more,
 # and it says before it builds anything what of that is not there.
 #
-# The jobs are the lines of scripts/artifacts.tsv:
+# The jobs are the lines of scripts/artifacts.d/*.tsv (plus legacy additions).
+# EMIT_MANIFEST names a single replacement table. Columns are tab-separated:
 #   name  kind  dir  target  args  outputs  cap  after
 #   kind lean:  `lake build <target>` in <dir> (a Lake project), then run
 #               `lake env <dir>/.lake/build/bin/<target> <args>` from <dir>.
@@ -56,6 +57,11 @@
 #               EMIT_WRAP='/path/to/memcap {cap}' on the Mac.
 #   after:      comma-separated job names that must finish first ('-' for none). A cmd job
 #               that builds a Cargo package also waits for jobs whose files its crates include.
+#
+# For a new cmd, review its inputs before enabling cache reuse. Immediately below
+# the row put three tab-separated fields: # reviewed-command, job name, and the
+# first 24 hex digits of SHA-256 of dir, target and args joined by tabs (no LF).
+# Unknown commands run uncached. Built-in command checks take precedence.
 #
 # Idempotent: a rerun installs nothing when the sources did not change. Outputs ending in .gz are
 # compared by their decompressed bytes (gzip programs differ in the stream they write). Emitters stay the authority on content; a pinned
@@ -79,7 +85,8 @@ case " $* " in
   *" --list "*|*" --outputs "*|*" --stage "*|*" --help "*|*" -h "*) ;;
   *) exec python3 "$REPO/scripts/emit_cache.py" "$@" ;;
 esac
-MANIFEST=${EMIT_MANIFEST:-$REPO/scripts/artifacts.tsv}
+SCRIPTS=$REPO/scripts
+REPO=${EMIT_SOURCE_ROOT:-$REPO}
 LIST=0 OUTPUTS=0 STAGE=
 SEL=() CRATES=() RUN=()
 while [ $# -gt 0 ]; do
@@ -103,34 +110,30 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# Read once, including the success status. Process substitution would hide
+# an invalid registry from --outputs, which supplies the integrator.
+if [ -n "${EMIT_MANIFEST:-}" ]; then
+  MANIFEST=$(cat -- "$EMIT_MANIFEST")
+else
+  MANIFEST=$(python3 "$SCRIPTS/registries.py" artifacts --root "$REPO")
+fi
 
-# check-artifacts reads a commit. An export of one (`git archive`) has none, and unpacked inside another repository it would be
-# asked about that one's: it gets a repository of its own in a scratch directory, whose one commit is the files here.
-OWNGIT=
-at_commit() { # command...
-  if [ -n "$OWNGIT" ]; then GIT_DIR=$OWNGIT GIT_WORK_TREE=$REPO "$@"; else "$@"; fi
-}
-own_commit() {
-  local top
-  top=$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null || true)
-  if [ -n "$top" ] && [ "$top" -ef "$REPO" ] && git -C "$REPO" rev-parse -q --verify 'HEAD^{commit}' > /dev/null 2>&1; then return; fi
-  OWNGIT=$(mktemp -d "${TMPDIR:-/tmp}/emit-all-git.XXXXXX")
-  trap 'rm -rf "$OWNGIT"' EXIT
-  echo "emit-all: this tree is no commit's checkout: making one of its files in $OWNGIT, to look up what crates include"
-  git init -q --bare "$OWNGIT"
-  (cd "$REPO" && export GIT_DIR=$OWNGIT GIT_WORK_TREE=$REPO && git config core.bare false && git -c core.compression=0 add -A . &&
-    git -c user.name=emit-all -c user.email=emit-all@localhost -c commit.gpgsign=false commit -q --no-verify -m 'The files of an export')
+# The checkout or export may already contain outputs. Ask about its own
+# sources and the same snapshot being listed, including any lane overlay.
+job_names() {
+  (cd "$REPO" && EMIT_MANIFEST=/dev/stdin "$SCRIPTS/check-artifacts" --workspace "$@" <<< "$MANIFEST")
 }
 
 if [ ${#CRATES[@]} -gt 0 ]; then
-  own_commit; jobs=$(cd "$REPO" && at_commit scripts/check-artifacts --jobs-for "${CRATES[@]}")
-  mapfile -t -O ${#SEL[@]} SEL <<<"$jobs"
-  if [ -z "$jobs" ] && [ ${#SEL[@]} -eq 1 ]; then echo "emit-all: ${CRATES[*]} needs no generated file"; exit 0; fi
+  jobs=$(job_names --jobs-for "${CRATES[@]}")
+  if [ -n "$jobs" ]; then mapfile -t -O ${#SEL[@]} SEL <<<"$jobs"; fi
 fi
-
 if [ ${#RUN[@]} -gt 0 ]; then
-  [ -n "$OWNGIT" ] || own_commit; jobs=$(cd "$REPO" && at_commit scripts/check-artifacts --jobs-to-run "${RUN[@]}")
-  mapfile -t -O ${#SEL[@]} SEL <<<"$jobs"
+  jobs=$(job_names --jobs-to-run "${RUN[@]}")
+  if [ -n "$jobs" ]; then mapfile -t -O ${#SEL[@]} SEL <<<"$jobs"; fi
+fi
+if [ $((${#CRATES[@]} + ${#RUN[@]})) -gt 0 ] && [ ${#SEL[@]} -eq 0 ]; then
+  exit 0
 fi
 
 # A selected job brings the jobs it comes after: it may read what they write under @OUT@, which is
@@ -150,7 +153,7 @@ bring_before() {
         done
         break
       done
-    done < "$MANIFEST"
+    done <<< "$MANIFEST"
   done
 }
 bring_before
@@ -165,7 +168,7 @@ while IFS=$'\t' read -r name kind dir target args outputs cap after; do
   fi
   N+=("$name") K+=("$kind") D+=("$dir") T+=("$target") A+=("$args") O+=("$outputs")
   C+=("${cap:-4}") F+=("${after:--}")
-done < "$MANIFEST"
+done <<< "$MANIFEST"
 if [ ${#N[@]} -eq 0 ]; then
   [ ${#SEL[@]} -eq 0 ] && exit 0
   echo "emit-all: no job matches ${SEL[*]}" >&2; exit 2

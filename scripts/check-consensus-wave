@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Experiments with the consensus records, run by hand; use a private checkout. No gate runs this script. The integrator runs the tests of
-# consensus/ that need nothing from outside (scripts/integrator-gates.tsv, path:consensus); the modes here need built SBF programs,
+# consensus/ that need nothing from outside (python3 scripts/registries.py gates, path:consensus); the modes here need built SBF programs,
 # recordings, or the variables they name.
 set -euo pipefail
 cd "$(dirname "$0")/.."

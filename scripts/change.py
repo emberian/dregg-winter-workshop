@@ -3,11 +3,13 @@
 import argparse
 import concurrent.futures
 import difflib
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import registries
 import secrets
 import shlex
 import subprocess
@@ -16,7 +18,7 @@ import tempfile
 import time
 import tomllib
 
-from change_plan import ARTS, GATES, Job, Tree, git, plan, retry_jobs, cargo_package, cargo_roots, pool_cargo, INCREMENTAL, target_args
+from change_plan import ARTS, GATES, Job, Tree, git, plan, table, retry_jobs, cargo_package, cargo_roots, pool_cargo, INCREMENTAL, target_args
 
 
 def pool_env(env):
@@ -98,9 +100,9 @@ def registry(path, old, ours, theirs):
                 difflib.SequenceMatcher(None, old, lines, autojunk=False).get_opcodes() if k != 'equal']
 
     def key(line):
-        if path == ARTS and not line.startswith(b'#'):
+        if registries.matches(path, ARTS) and not line.startswith(b'#'):
             return line.split(b'\t')[0]
-        if path == GATES and not line.startswith(b'#'):
+        if registries.matches(path, GATES) and not line.startswith(b'#'):
             a = line.split(b'\t')
             return tuple(a[:3] + a[4:5])
         return line.strip()
@@ -126,23 +128,48 @@ def registry(path, old, ours, theirs):
     return b''.join(out)
 
 
+def row_file(path):
+    return Path(path).name == '.gitignore' or any(registries.matches(path, key) for key in (GATES, ARTS))
+
+
 def merge(path, old, ours, theirs):
     if old == theirs or ours == theirs:
         return ours
     if old == ours:
         return theirs
-    if path not in (GATES, ARTS, '.gitignore') or not all((old, ours, theirs)) or len({old[0], ours[0], theirs[0]}) != 1:
+    if not row_file(path) or not all((old, ours, theirs)) or len({old[0], ours[0], theirs[0]}) != 1:
         raise ValueError(f'{path} also changed on main. Prepare a clean copy from main and use --base REV --as COPY {path}')
     merged = registry(path, *(git('cat-file', 'blob', oid).splitlines(keepends=True)
                               for mode, oid in (old, ours, theirs)))
     return old[0], git('hash-object', '-w', '--stdin', data=merged).decode().strip()
 
 
+def legacy_edit(path, before, value, current):
+    """An in-flight copy can insert anywhere in a table that has since moved.
+    Readers stay timeless. Only new edits expire, never rows already landed."""
+    if not current or not value or not before:
+        raise ValueError(f'{path}: keep the registration header')
+    existing = git('cat-file', 'blob', current[1]).decode()
+    if not existing.startswith(registries.MARKER):
+        return merge(path, before, value, current)
+    until = datetime.fromisoformat(existing.splitlines()[0].split()[-1])
+    if datetime.now(timezone.utc) >= until:
+        raise ValueError(f'{path}: add a file under {registries.DIRECTORY[path]} (scripts/split_registries.py --added)')
+    old, new = (git('cat-file', 'blob', oid).decode() for _, oid in (before, value))
+    added = registries.additions(old, new)
+    merged = registry(path, [], added.encode().splitlines(True), existing.encode().splitlines(True))
+    return current[0], git('hash-object', '-w', '--stdin', data=merged).decode().strip()
+
+
 def candidate(tmp, parent, before, edits, message):
     now = Tree(parent)
     entries = []
     for f, value in edits.items():
-        new = merge(f, before.files.get(f), value, now.files.get(f))
+        # The migration itself uses the ordinary merge. Later appends can
+        # come from a pre-migration --base even on the last push retry.
+        fn = legacy_edit if f in (GATES, ARTS) and any(
+            path != f and registries.matches(path, f) for path in now.files) else merge
+        new = fn(f, before.files.get(f), value, now.files.get(f))
         if new != now.files.get(f):
             mode, blob = new or ('0', '0' * 40)
             entries.append(f'{mode} {blob}\t{f}\0')
@@ -327,7 +354,8 @@ if rev != 'lean':
     os.environ.pop('GIT_INDEX_FILE', None)
     changed = paths('diff', '--name-only', '--no-renames', rev)
     changed.update(f for f in paths('ls-files', '--others', '--exclude-standard')
-                   if not f.startswith('.lb/') and f.endswith(('.rs', '.lean', '/Cargo.toml')))
+                   if not f.startswith('.lb/') and (f.endswith(('.rs', '.lean', '/Cargo.toml'))
+                   or (f.startswith(('scripts/artifacts.d/', 'scripts/gates.d/')) and f.endswith('.tsv'))))
     tracked = paths('ls-tree', '-r', '--name-only', rev)
     # git diff sees files absent from the index as deleted, even if an
     # untracked file of the same name already exists in the workspace.
@@ -489,7 +517,7 @@ def published(parent):
 
 
 def outputs(rev):
-    return {path: row[0] for line in git('show', rev + ':' + ARTS).decode().splitlines()
+    return {path: row[0] for line in registries.at('.', rev, ARTS).splitlines()
             if line and not line.startswith(('#', 'name\t')) and len(row := line.split('\t')) == 8
             for path in row[5].split()}
 
@@ -567,7 +595,7 @@ def obsolete(base, parent, diagnostic, roots=('',)):
 def rust_base(tmp, parent, tree, jobs):
     """Backport the exact delta, never the main-based file contents. Only a
     check can use this commit. The registry gate and push keep their own tree."""
-    if not jobs or ARTS not in tree.files:
+    if not jobs or not registries.paths(tree.files, ARTS):
         return None, ''
     base = published(parent)
     if not base or base == parent:
@@ -685,7 +713,7 @@ def emission_detail(tree, report):
     targets, directory = builds[-1]
     finished = set(re.findall(r'^emit-all: (?:hit|ok|kept)\s+(\S+)', report, re.M))
     names = []
-    for line in tree.texts([ARTS]).get(ARTS, '').splitlines():
+    for line in table(tree, ARTS).splitlines():
         fields = line.split('\t')
         if len(fields) != 8 or fields[0] in finished or fields[2] != directory:
             continue
@@ -739,7 +767,7 @@ def run_jobs(tmp, lane, parent, tree, jobs, logs):
     patch(tmp, parent, rev)
     pool_jobs = [j for j in jobs if j.engine == 'lb']
     desk_jobs = [j for j in jobs if j.engine == 'desk']
-    rows = set(git('diff', '--no-renames', '--name-only', parent, rev).decode().split()) <= {GATES, ARTS, '.gitignore'}
+    rows = all(map(row_file, git('diff', '--no-renames', '--name-only', parent, rev).decode().splitlines()))
 
     def desk():
         for i, job in enumerate(desk_jobs):

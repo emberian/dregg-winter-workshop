@@ -94,12 +94,12 @@ lean_targets() {
   fi
 }
 
-# The jobs of scripts/artifacts.tsv a Lake project's own emitters write inside the project. Its modules
+# The emission jobs a Lake project's own emitters write inside the project. Its modules
 # may compare those files with their definitions, Git does not
 # hold them, and the sync keeps this tree's old copies: they are emitted before the project builds.
 lean_own_artifacts() {
-  awk -F'\t' -v p="$1" '!/^#/ && $2 == "lean" && $3 == p {
-    n = split($6, o, " "); for (i = 1; i <= n; i++) if (index(o[i], p "/") == 1) { print $1; next } }' scripts/artifacts.tsv
+  python3 scripts/registries.py artifacts | awk -F'\t' -v p="$1" '!/^#/ && $2 == "lean" && $3 == p {
+    n = split($6, o, " "); for (i = 1; i <= n; i++) if (index(o[i], p "/") == 1) { print $1; next } }'
 }
 
 vulkan_crates() { # root-workspace crates that have a `vulkan` feature

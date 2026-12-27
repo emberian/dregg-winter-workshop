@@ -25,6 +25,8 @@ import zipfile
 import zlib
 import threading
 
+from registries import ARTIFACTS, sync_ignores, workspace
+
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("EMIT_SOURCE_ROOT", SCRIPTS.parent)).resolve()
 STATE = ROOT / "target/emit-all"
@@ -340,7 +342,9 @@ def reviewed_command(job):
                     and "panzk/recorded-shapes" in job["deps"] and target.startswith(prefix)
                     and re.fullmatch(r'''"\$1/[A-Za-z0-9_-]+"(?: "\$1/[A-Za-z0-9_-]+")*' emit''', target[len(prefix):]))
     command = "\t".join((d, target, args))
-    return COMMANDS.get(name) == hashlib.sha256(command.encode()).hexdigest()[:24]
+    # A new job can carry its reviewed fingerprint with its declaration.
+    # No annotation may override the established checks above or COMMANDS.
+    return COMMANDS.get(name, job.get("reviewed")) == hashlib.sha256(command.encode()).hexdigest()[:24]
 
 
 def key(job, records, results, graph):
@@ -400,9 +404,16 @@ def key(job, records, results, graph):
     return digest(inputs)
 
 
-def jobs_of(path):
+def jobs_of(manifest):
     jobs, owners = {}, {}
-    for line in path.read_text().splitlines():
+    previous = None
+    for line in manifest.splitlines():
+        if line.startswith("# reviewed-command\t"):
+            _, name, fingerprint = line.split("\t")
+            if name != previous or jobs[name]["kind"] != "cmd" or not re.fullmatch("[0-9a-f]{24}", fingerprint):
+                raise ValueError(f"invalid command review for {name}")
+            jobs[name]["reviewed"] = fingerprint
+        previous = None
         if not line.strip() or line.startswith(("#", "name\t")):
             continue
         name, kind, d, target, args, outs, cap, after = row = line.split("\t")
@@ -416,17 +427,27 @@ def jobs_of(path):
         jobs[name] = dict(name=name, kind=kind, dir=d, target=target, args=args, row=row,
                           command=f"{target} {args}", outputs=outs.split(), cap=int(cap),
                           deps=set(after.split(",")) - {"-"})
+        previous = name
     return jobs
 
 
-def selection(opts):
-    path = Path(os.environ["EMIT_MANIFEST"])
-    jobs = jobs_of(path)
+def manifest_text():
+    override = os.getenv("EMIT_MANIFEST")
+    return Path(override).read_text() if override else workspace(ROOT, ARTIFACTS)
+
+
+def selection(opts, jobs=None, manifest=None):
+    if manifest is None:
+        manifest = manifest_text()
+    if jobs is None:
+        jobs = jobs_of(manifest)
     graph, crates = {}, {}
     for j in jobs.values():
         j["feeds"] = j["deps"].copy()
     if opts.crates or opts.run or opts.tests or any(j["kind"] == "cmd" for j in jobs.values()):
-        data = json.loads(subprocess.check_output([sys.executable, SCRIPTS / "check-artifacts", "--emit-graph"]))
+        data = json.loads(subprocess.check_output(
+            [sys.executable, SCRIPTS / "check-artifacts", "--emit-graph"],
+            input=manifest.encode(), env=os.environ | {"EMIT_MANIFEST": "/dev/stdin"}))
         graph, crates = data["jobs"], data["crates"]
         for n, g in graph.items():
             jobs[n]["deps"].update(g["needs"])
@@ -449,6 +470,7 @@ def selection(opts):
             undeclared = set(crates[c]["run"]) - jobs.keys()
             if undeclared:
                 cargo = Path(crates[c]["dir"]) / "Cargo.toml"
+                path = os.getenv("EMIT_MANIFEST") or f"scripts/artifacts.d and {ARTIFACTS}"
                 raise ValueError(f"{cargo} ({c}) requests runtime job {sorted(undeclared)[0]} "
                                  f"which {path} does not declare. Check that the crate and emission "
                                  "manifest come from compatible revisions.")
@@ -668,14 +690,20 @@ def pool_cargo(stage):
 
 
 def emit(opts, stage):
-    jobs, graph = selection(opts)
+    # The graph, retirement rules and receipt must all see the same rows,
+    # even if another lane edits its fragment while these jobs run.
+    manifest = manifest_text()
+    all_jobs = jobs_of(manifest)
+    jobs, graph = selection(opts, all_jobs, manifest)
+    if not os.getenv("EMIT_MANIFEST") and not opts.check:
+        sync_ignores(ROOT, manifest)
     if ROOT == Path("/w/dww") and os.getenv("EMIT_SOURCE_ROOT") and any(
             "cargo" in j["command"] or j["name"] == "panzk/passkey-wasm" for j in jobs.values()):
         pool_cargo(stage)
     logs = stage / "logs"
     logs.mkdir()
     old = read_record(RECEIPT)
-    owners = {p: n for n, j in jobs_of(Path(os.environ["EMIT_MANIFEST"])).items() for p in j["outputs"]}
+    owners = {p: n for n, j in all_jobs.items() for p in j["outputs"]}
     broken, failed, deferred, staged = set(), set(), set(), {}
     records = build(jobs, old.get("lake", {}), logs, opts, broken)
     results, entries = {}, {}
@@ -811,7 +839,7 @@ def emit(opts, stage):
         # or deferred producer has no usable key in this generation.
         previous = {k: (v | {"key": None} if k in failed | deferred else v)
                     for k, v in old.get("jobs", {}).items()}
-        write_record(RECEIPT, dict(manifest=sha(os.environ["EMIT_MANIFEST"]),
+        write_record(RECEIPT, dict(manifest=hashlib.sha256(manifest.encode()).hexdigest(),
                                    jobs=previous | entries, lake=old.get("lake", {}) | records))
         if opts.batch:
             write_record(STATE / "pass.json", dict(sha=sha(RECEIPT), completed=sorted(entries),
@@ -896,9 +924,9 @@ def guard(args, argv):
 def verify(expected):
     """Check every installed file against the inventory pinned by the publisher."""
     os.chdir(ROOT)
-    manifest = ROOT / "scripts/artifacts.tsv"
+    manifest = workspace(ROOT, ARTIFACTS)
     receipt = read_record(RECEIPT)
-    if not receipt or sha(RECEIPT) != expected or receipt.get("manifest") != sha(manifest):
+    if not receipt or sha(RECEIPT) != expected or receipt.get("manifest") != hashlib.sha256(manifest.encode()).hexdigest():
         sys.exit("emit-all: inventory or manifest differs from the published generation")
     for n, job in jobs_of(manifest).items():
         files = receipt.get("jobs", {}).get(n, {}).get("files", {})
@@ -943,7 +971,8 @@ def main():
         parser.error("--defer requires --batch, which only supports a normal emission")
     if opts.j < 1 or opts.workspace and (opts.no_build or opts.check):
         parser.error("need positive parallelism and a verified workspace")
-    os.environ["EMIT_MANIFEST"] = str(Path(os.environ.get("EMIT_MANIFEST", ROOT / "scripts/artifacts.tsv")).resolve())
+    if os.getenv("EMIT_MANIFEST"):
+        os.environ["EMIT_MANIFEST"] = str(Path(os.environ["EMIT_MANIFEST"]).resolve())
     os.chdir(ROOT)
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
