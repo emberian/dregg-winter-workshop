@@ -479,7 +479,7 @@ fn second_keeper_rehearsal_all_accounts_notes_and_ed25519_leave_after_disk_loss(
         o.tickets = 0;
         o.relays = Some(0);
         o.execution = L1ExecutionKind::in_room("open");
-        o.lease_slots = solana_squared_node::cli::own_lease(&o.execution, &o.producers, o.slot_len);
+        o.lease_slots = solana_squared_node::cli::own_lease(&o.producers, o.slot_len);
         o.pool = true;
     });
     let prod_count = n.of.processes.iter().filter(|p| p.name == "sequencer" || p.name.starts_with("producer-")).count();
