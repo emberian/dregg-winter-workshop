@@ -127,21 +127,27 @@ export function localProxy(node, faucetPort) {
 }
 
 // A node running the ledger directly can also report settledBy=proof.
-// Require the sealed key of the venues room and an actual L1 settlement.
-export function proofNetwork(net, manifest, status) {
+// Require the sealed venues key or the exact custody circuit the caller pinned.
+export function proofNetwork(net, manifest, status, batchCircuit) {
   assert.equal(net.settledBy, "proof", "the node must settle by proof");
   assert.ok(net.vault && manifest.vault_address_hex === net.vault, "manifest for a different vault");
   assert.equal(manifest.execution?.mode, "l1-zk-proof");
-  assert.match(manifest.execution.room ?? "", /^venues:(?!0{64}$)[0-9a-f]{64}$/, "expected the sealed venues room");
+  if (batchCircuit === undefined) {
+    assert.match(manifest.execution.room ?? "", /^venues:(?!0{64}$)[0-9a-f]{64}$/, "expected the sealed venues room");
+  } else {
+    assert.match(batchCircuit, /^(?!0{64}$)[0-9a-f]{64}$/, "expected a nonzero batch circuit");
+    assert.equal(manifest.execution.room, "custody:" + batchCircuit, "wrong custody room");
+    assert.deepEqual(manifest.custody?.batch_circuit, [...Buffer.from(batchCircuit, "hex")], "wrong custody verifier circuit");
+  }
   assert.equal(status.settled_by, "proof", "the node's status must agree with the manifest");
 }
 
-export async function readyNode(site, explicit, timeout = 90_000, requireFlow = false) {
+export async function readyNode(site, explicit, timeout = 90_000, requireFlow = false, batchCircuit) {
   const url = (explicit || site.replace(/\/+$/, "") + "/node").replace(/\/+$/, "");
   return poll("proof settlement at " + url, timeout, async () => {
     const [net, manifest, status, state] = await Promise.all(
       ["/network", "/manifest", "/status", "/state"].map(path => getJson(url + path)));
-    proofNetwork(net, manifest, status);
+    proofNetwork(net, manifest, status, batchCircuit);
     if (!(BigInt(state.batches) > 0n)) throw new Error("waiting for the first certified batch");
     if (!(BigInt(status.l1_seq ?? 0) > 0n)) throw new Error("waiting for the first settled batch");
     if (requireFlow) {

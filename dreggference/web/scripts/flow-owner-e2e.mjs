@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Run from web after building wallet.wasm, prover.wasm and solana-squared.
+// Run from web after emitting solift/last-proof-custody and building wallet.wasm, prover.wasm and solana-squared --features last-proof.
 // SOLANA_SQUARED_SBF_SO=... node scripts/flow-owner-e2e.mjs /path/to/solana-squared
 // Two independent web wallets, the same WASM as the page, a real localnet and no browser UI.
 // All HTTP writes between funding and collection are inspected before reaching the light client.
@@ -180,7 +180,7 @@ async function run() {
   console.log("Owner collection network", {
     vault: manifest.vault_address_hex, execution: manifest.execution?.mode,
     programs: custody ? "custody" : "per-leg", profile: initial.of?.profile,
-    legs: initial.of?.exit?.legs, proofMode: initial.of?.proofMode,
+    legs: initial.of?.exit?.legs, room: manifest.execution?.room,
   });
   assert.equal(manifest.execution?.mode, "l1-zk-proof", "owner test needs a proof localnet");
   assert.equal(initial.of?.exit?.legs, !custody, "private account and vault disagree on which legs L1 checks");
@@ -343,12 +343,20 @@ async function readsPast({ wallet, ledger }, state) {
   }
   console.log("The module read the state, the hall and", markets.claims.length, "markets past words that it does not know");
 }
+// localnet up selects the custody vault by the name emitted beside its verifier.
+// Keep an explicit program and its name together, including for a packaged run.
+const verifier = process.env.SOLANA_SQUARED_LAST_PROOF_SO;
+const name = verifier ? resolve(verifier, "../last_proof.name")
+  : new URL("../../../dsig-v2/crates/dsig-lastproof/artifacts/last_proof.name", import.meta.url);
+const batchCircuit = process.env.SOLANA_SQUARED_BATCH_CIRCUIT || (await readFile(name, "utf8")).trim();
+assert.match(batchCircuit, /^(?!0{64}$)[0-9a-f]{64}$/, "expected a nonzero custody circuit");
+const env = shared ? process.env : { ...localProofEnv(), SOLANA_SQUARED_BATCH_CIRCUIT: batchCircuit };
 await mkdir(scratch, { recursive: true });
 const dir = shared || await mkdtemp(join(scratch, "owner-net-"));
-const network = (action, ...args) => execFileSync(bin, ["localnet", action, "--dir", dir, ...args], { env: action === "up" ? localProofEnv() : process.env, timeout: 300000, stdio: "inherit" });
+const network = (action, ...args) => execFileSync(bin, ["localnet", action, "--dir", dir, ...args], { env, timeout: 300000, stdio: "inherit" });
 try {
-  if (!shared) network("up", "--base-port", String(base), "--relays", "0", "--max-seqs", "128");
-  await readyNode("", url, 420_000, true);
+  if (!shared) network("up", "--base-port", String(base), "--no-agent", "--relays", "0", "--max-seqs", "128");
+  await readyNode("", url, 420_000, true, batchCircuit);
   await run();
   if (failed) throw failed;
 } catch (error) {

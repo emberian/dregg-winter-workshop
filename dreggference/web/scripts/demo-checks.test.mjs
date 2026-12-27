@@ -79,6 +79,19 @@ test("live journeys require proof settlement in the sealed venues room", () => {
   assert.throws(() => proofNetwork(net, manifest, { settled_by: "committee" }));
 });
 
+test("owner collection needs the pinned custody circuit in the room and the vault", () => {
+  const net = { vault: "test", settledBy: "proof" }, status = { settled_by: "proof" };
+  const pin = "cd".repeat(32);
+  const custody = { batch_circuit: Array(32).fill(0xcd) };
+  const manifest = { vault_address_hex: net.vault, execution: { ...execution, room: "custody:" + pin }, custody };
+  proofNetwork(net, manifest, status, pin);
+  assert.throws(() => proofNetwork(net, manifest, status));
+  assert.throws(() => proofNetwork(net, { ...manifest, execution }, status, pin));
+  assert.throws(() => proofNetwork(net, { ...manifest, custody: null }, status, pin));
+  assert.throws(() => proofNetwork(net, { ...manifest, custody: { batch_circuit: Array(32).fill(1) } }, status, pin));
+  assert.throws(() => proofNetwork(net, manifest, status, "00".repeat(32)));
+});
+
 test("only the selected request and a matching settled batch pass the gate", async t => {
   const before = { batches: "2", pool: { tokens: "1", lamports: "1" }, of: { account: "test", leaves: [], spent: [] } };
   let state = before, l1 = 1, manifest = {};
