@@ -3994,24 +3994,30 @@ mod tests {
         let (pkt_c1_t10, state_c1_t10) = mk_frame(&c1, 10, b"c1-t10");
         conveyor.advance_tick(10);
         let mut client0 = conveyor.connect().unwrap();
-        let mut client1 = conveyor.connect().unwrap();
-        let bar = Arc::new(Barrier::new(2));
-        let bar1 = bar.clone();
+        let mut client = conveyor.connect().unwrap();
+        let ready = Barrier::new(2);
         let pkt_c0_for_c1 = pkt_c0_t10.clone();
         let pkt_c1_for_c1 = pkt_c1_t10.clone();
-        let h1 = thread::spawn(move || {
-            bar1.wait();
-            thread::sleep(Duration::from_millis(3));
-            let r = client1
+        let r1 = &conveyor.relays[0];
+        let before = r1.fs_kem_decaps_ops();
+        let (rep1, rep2) = thread::scope(|scope| {
+            let h0 = scope.spawn(|| {
+                ready.wait();
+                client0
+                    .send_tick(10, std::slice::from_ref(&pkt_c0_t10))
+                    .unwrap()
+            });
+            ready.wait();
+            // Only client0 can advance this counter yet. Once R_1's single mixer starts
+            // its frame, it will finish it before the replay. Replies wait for the flush.
+            while r1.fs_kem_decaps_ops() == before && !h0.is_finished() {
+                thread::yield_now();
+            }
+            let rep2 = client
                 .send_tick(10, &[pkt_c0_for_c1, pkt_c1_for_c1])
                 .unwrap();
-            (client1, r)
+            (h0.join().unwrap(), rep2)
         });
-        bar.wait();
-        let rep1 = client0
-            .send_tick(10, std::slice::from_ref(&pkt_c0_t10))
-            .unwrap();
-        let (mut client, rep2) = h1.join().unwrap();
         drop(client0);
 
         // One reply cell per frame R_1 forwarded for the session (client1's c0 replay is dropped).
