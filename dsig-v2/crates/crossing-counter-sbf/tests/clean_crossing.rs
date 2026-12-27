@@ -115,6 +115,8 @@ impl World {
             50,
             100,
             WIND,
+            0,
+            0,
         );
         let me = w.payer.pubkey();
         w.send(VAULT_PROGRAM, metas(&v::init_vault_v3_accounts(*me.as_array(), *vault.as_array(), *SYSTEM.as_array())), ix.to_vec(), &[]).unwrap();
@@ -300,7 +302,7 @@ impl World {
     /// The ticket's entry, which a batch took in, is closed for who paid for it.
     fn close_ticket(&mut self) {
         let (me, entry) = (self.payer.pubkey(), self.entry(self.mark_was));
-        self.send(VAULT_PROGRAM, metas(&v::close_consumed_inbox_v3_accounts(*self.vault.as_array(), *entry.as_array(), *me.as_array())), vec![v::OP_CLOSE_CONSUMED_INBOX], &[]).unwrap();
+        self.send(VAULT_PROGRAM, metas(&v::close_consumed_inbox_v3_accounts(*self.vault.as_array(), *entry.as_array(), *me.as_array(), *me.as_array())), vec![v::OP_CLOSE_CONSUMED_INBOX], &[]).unwrap();
     }
 }
 

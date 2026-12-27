@@ -97,12 +97,13 @@ def solRecord (r : Nat) : Stm := .all [
   put xAt (w8 shell (sf sMark) - 1),
   putName 1 "SSQINBOX", Life.findPdaBy vaultProgram [(lit (nameAt 1), 8), (vault + lit aKey, 32), (lit xAt, 8)], isPda r (at_ xRecord)]
 
-/-- That entry is closed: a batch took it in, and what was paid for it goes to the shell. Where somebody closed it before, it went there then. -/
+/-- That entry is closed: a batch took it in, and what was paid for it goes to the shell, which is also the account that would have a forced entry's fee.
+Where somebody closed it before, it went there then. -/
 def closeRecord (r : Nat) : Stm := .all [
   solRecord r,
   .unless (ne (notOf (at_ xRecord)) 0) <| .all [
-    zAccount 0 vault false false, zAccount 1 (at_ xRecord) true false, zAccount 2 shell true false,
-    .st .b1 (lit zData) 0 (lit Clean.opCloseConsumedInbox), toVault 3 1]]
+    zAccount 0 vault false false, zAccount 1 (at_ xRecord) true false, zAccount 2 shell true false, zAccount 3 shell true false,
+    .st .b1 (lit zData) 0 (lit Clean.opCloseConsumedInbox), toVault 4 1]]
 
 /-- The ticket's mint of the vault: `zMint` is at its address, and `zBump` has the bump. -/
 def ticketSeeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32)]

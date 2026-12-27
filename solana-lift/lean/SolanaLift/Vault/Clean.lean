@@ -7,10 +7,15 @@ import SolanaLift.Vault.Invokes
 # Clean-Slate 7-Instruction L1 Custody Program (`vault_node.so`, `SolanaLift.Vault.Clean`)
 
 Implements the 7-opcode non-reentrant Solana² L1 custody vault (`[1, 2, 3, 4, 5, 6, 7]`):
-1. `OP_INIT_VAULT (1)` — Creates the 416-byte `Vault` PDA (`[b"SSQVAULT", authority, namespace]`).
+1. `OP_INIT_VAULT (1)` — Creates the 424-byte `Vault` PDA (`[b"SSQVAULT", authority, namespace]`), with the fee of a
+   forced entry (`forced_fee`, at most `2^32` lamports) and the length of a seal window (`seal_window_log2 <= 8`).
+   A vault stays shorter than a receipt (448 bytes at least), so no vault is taken for one.
 2. `OP_ENQUEUE (2)` — Appends a SOL (`mint == [0; 32]`) or SPL Token / Token-2022 (`mint != [0; 32]`)
    `InboxRecord` PDA (`[b"SSQINBOX", vault, seq_le8]`) of an amount below `2^62`, auto-initializing the canonical reserve ATA
    `[b"SSQRESRV", vault, mint]` on first deposit and recording only the spendable reserve delta after any Token-2022 withheld fee.
+   A deposit (`kind == 0`) pays nothing more. A forced entry (`kind >= 1`) pays `forced_fee` lamports into its own record,
+   which holds them beside its rent. A sealed entry (`kind == 3`, where `seal_window_log2 != 0`) begins
+   `window_le8 || epoch_le8` with `window == Clock::slot >> seal_window_log2` and `epoch == vault.epoch`. The vault checks these two words.
 3. `OP_SETTLE (3)` — Verifies an external `>= 448`-byte `VerifiedReceipt` (`status == 2`,
    owner and circuit approved under `vault.vk_hash`), monotonic non-suicidal `l1_ref_slot`
    (`last_l1_ref_slot <= l1_ref_slot <= Clock::slot` and `< next_record.posted_slot + lag_slots`),
@@ -21,9 +26,12 @@ Implements the 7-opcode non-reentrant Solana² L1 custody vault (`[1, 2, 3, 4, 5
    `BatchOutbox.exits_merkle_root`, marks bit `exit_idx` claimed FIRST, pays SOL / SPL `TransferChecked`
    (with exact reserve delta `pre - post == amount`) / zero-CPI `[b"SSQTRAMP", vault]` signer check
    on call exits (or direct recovery from a frozen vault), and closes `BatchOutbox` to `opener` once `claimed_count == exits_count`.
-5. `OP_CLOSE_CONSUMED_INBOX (5)` — Refunds `InboxRecord` rent to `refund_to` once `seq < vault.consumed_seq`.
+5. `OP_CLOSE_CONSUMED_INBOX (5)` — Refunds `InboxRecord` rent to `refund_to` once `seq < vault.consumed_seq`. The fee of
+   a forced entry goes to the fourth account: whoever closes the record of an entry that a settlement took has its
+   fee. Settlement does not reserve this fee for the settler.
 6. `OP_RECLAIM_UNCONSUMED_INBOX (6)` — Freezes `vault` once `Clock::slot > last_settle_slot + wind_slots`
-   (or when already frozen), refunds SOL or SPL `TransferChecked` for `seq >= consumed_seq`, and closes `InboxRecord`.
+   (or when already frozen), refunds SOL or SPL `TransferChecked` for `seq >= consumed_seq`, and closes `InboxRecord`
+   to `refund_to`, the fee of a forced entry with its rent.
 7. `OP_ESCAPE_FROZEN (7)` — Freezes `vault` past `wind_slots` (or when already frozen), verifies an
    external `EscapeReceipt` (of the program that `vault.escape_vk_hash` names under `SSQEVK01`, at `vault.state_root`), creates the
    16-byte `[b"SSQESCAP", vault, escape_item_id]` nullifier PDA FIRST, and pays SOL or SPL `TransferChecked`.
@@ -44,7 +52,7 @@ def opCloseConsumedInbox : Nat := 5
 def opReclaimUnconsumedInbox : Nat := 6
 def opEscapeFrozen : Nat := 7
 
-def vaultV3Len : Nat := 416
+def vaultV3Len : Nat := 424
 def inboxHeaderLen : Nat := 200
 /-- A sealed body of about 1.6 kB and its envelope, in one 4,096-byte transaction. -/
 def maxPayloadLen : Nat := 3584
@@ -55,12 +63,12 @@ def escapeNullifierLen : Nat := 16
 def receiptMinLen : Nat := 448
 def maxWindSlots : Nat := 2 ^ 26
 
-def initVaultIxLen : Nat := 281
+def initVaultIxLen : Nat := 290
 def enqueueHeaderIxLen : Nat := 113
 def settleRotIxLen : Nat := 65
 def claimExitIxLen : Nat := 481
 
--- `Vault` v3 byte offsets (416 bytes, all 8-byte aligned).
+-- `Vault` v3 byte offsets (424 bytes, including packed clock and fee fields).
 def v3Authority : Nat := 8
 def v3Namespace : Nat := 40
 def v3Decider : Nat := 72
@@ -83,6 +91,12 @@ def v3WindSlots : Nat := 392
 def v3SolReserve : Nat := 400
 def v3Bump : Nat := 408
 def v3Frozen : Nat := 409
+/-- Lamports a forced entry pays, at most `maxForcedFee`: the low seven bytes of the word at 416. -/
+def v3ForcedFee : Nat := 416
+/-- A sealed entry names the window `Clock::slot >> seal_window_log2`; at most 8, and 0 where the vault asks no window.
+One byte, the last of the fee's word. -/
+def v3SealWindowLog2 : Nat := 423
+def maxForcedFee : UInt64 := 0x100000000
 -- Bytes 410..415 store the inbox clock in the high 48 bits of the same word.
 def maxProgressSlot : UInt64 := 0xffffffffffff
 
@@ -98,6 +112,9 @@ def inDecimalsByte : Nat := 132
 def inPayloadHash : Nat := 136
 def inChain : Nat := 168
 def inPayload : Nat := 200
+
+-- `OP_ENQUEUE (2)` calldata: the kind at 105, the decimals at 109.
+def eqKind : Nat := 105
 
 -- `BatchOutbox` v3 byte offsets (344 bytes).
 def obMerkleRoot : Nat := 8
@@ -166,8 +183,9 @@ def cNeedInit : Nat := cBase + 264
 def cDigest1 : Nat := cBase + 272
 def cDigest2 : Nat := cBase + 304
 def cEffRecip : Nat := cBase + 336
+def cForcedFee : Nat := cBase + 368
 
-example : tokenAt + 32 ≤ cBase ∧ cEffRecip + 64 ≤ heap + 32768 := by decide
+example : tokenAt + 32 ≤ cBase ∧ cForcedFee + 64 ≤ heap + 32768 := by decide
 
 /-! ## Low-Depth Helpers & Token / Reserve Primitives -/
 
@@ -195,7 +213,7 @@ def updateInboxProgress (v : E) : Stm :=
   .ite (lt (vf v v3ConsumedSeq) (at_ cConsTo)) (stampInboxProgress v)
     (.ite (eq (at_ cConsTo) (vf v v3InboxSeq)) (stampInboxProgress v) .skip)
 
-/-- Verify `v` is a 416-byte `Vault` owned by `pid` with magic `SSQVAULT` and clean flag bytes. -/
+/-- Verify `v` is a 424-byte `Vault` owned by `pid` with magic `SSQVAULT` and clean flag bytes. -/
 def isCleanVault (v : E) : Stm := .all [
   owned 10 v,
   must 11 (eq (w8 v aLen) (lit vaultV3Len)),
@@ -307,7 +325,11 @@ def ensureReserveAta (payer v reserve mintAcct tokProg : E) (allowCreate : Bool)
     isPda 144 reserve,
     checkInitializedAta 145 reserve tokProg (mintAcct + lit aKey) (v + lit aKey)]
 
-/-- Debit `amount` native SOL from `v` to `dest`, preserving `v.lamports - amount >= rent_min(416) + v.sol_reserve`. -/
+/-- What a forced entry pays. -/
+def forcedFee (v : E) : E := .bin .and (vf v v3ForcedFee) (.lit 0x00ffffffffffffff)
+def sealWindowLog2 (v : E) : E := w1 v (aData + v3SealWindowLog2)
+
+/-- Debit `amount` native SOL from `v` to `dest`, preserving `v.lamports - amount >= rent_min(424) + v.sol_reserve`. -/
 def paySolFromVault (r : Nat) (v dest amount : E) : Stm :=
   .unless (eq amount 0) <| .all [
     rent,
@@ -365,6 +387,9 @@ def initVault : Stm :=
     must 111 (ne (w8 ixd 265) 0),
     must 111 (le (w8 ixd 265) (w8 ixd 273)),
     must 112 (le (w8 ixd 273) (lit maxWindSlots)),
+    -- `forced_fee <= 2^32` lamports and `seal_window_log2 <= 8` (0: sealed entries name no window).
+    must 114 (le (w8 ixd 281) (.lit maxForcedFee)),
+    must 115 (le (w1 ixd 289) 8),
     clock,
     put cNow slotNow,
     putName 0 "SSQVAULT",
@@ -384,6 +409,8 @@ def initVault : Stm :=
     c 8 257 v3LagSlots,
     c 8 265 v3ForceWindow,
     c 8 273 v3WindSlots,
+    c 8 281 v3ForcedFee,
+    .st .b1 v (aData + v3SealWindowLog2) (w1 ixd 289),
     .st .b1 v (aData + v3Bump) (w1 (lit bumpAt)),
     stampInboxProgress v]
 
@@ -397,6 +424,7 @@ def cFee : Nat := cBase + 400
 def cBps : Nat := cBase + 408
 def cMaximum : Nat := cBase + 416
 def cHeld : Nat := cBase + 424
+example : cForcedFee + 8 ≤ cFee := by decide
 example : cHeld + 8 ≤ heap + 32768 := by decide
 
 def predictWithheld : Stm :=
@@ -420,6 +448,16 @@ def predictWithheld : Stm :=
         put cFee (.bin .mul (.bin .div (at_ cAmount) 10000) (at_ cBps)),
         put cFee (at_ cFee + .bin .div ((.bin .mul (.bin .mod (at_ cAmount) 10000) (at_ cBps) : E) + 9999) 10000),
         .unless (le (at_ cFee) (at_ cMaximum)) (put cFee (at_ cMaximum))]]
+
+/-- A sealed entry names the window of this slot and the vault's epoch: the clock is its ticket. `cNow` holds the slot. -/
+def sealedGate (v : E) : Stm := .all [
+  must 232 (le (lit (enqueueHeaderIxLen + 16)) ixl),
+  must 233 (eq (w8 ixd enqueueHeaderIxLen) (.bin .rsh (at_ cNow) (sealWindowLog2 v))),
+  must 234 (eq (w8 ixd (enqueueHeaderIxLen + 8)) (vf v v3Epoch))]
+
+/-- Asked of a sealed entry (`kind == 3`) of a vault that names a window length. -/
+def enqueueSealedGate (v : E) : Stm :=
+  .unless (ne (w4 ixd eqKind) 3) <| .unless (eq (sealWindowLog2 v) 0) <| sealedGate v
 
 def enqueue : Stm :=
   let payer := acct 0
@@ -448,7 +486,7 @@ def enqueue : Stm :=
     Crossing.apart 204 [(0, 1), (0, 2), (1, 2)],
     differ 205 32 ixd v 41 aKey,
     -- `kind <= 3` and `pad3 == [0; 3]`.
-    must 206 (le (w4 ixd 105) 3),
+    must 206 (le (w4 ixd eqKind) 3),
     must 207 (eq (w2 ixd 110) 0),
     must 207 (eq (w1 ixd 112) 0),
     put cSeq (vf v v3InboxSeq),
@@ -459,6 +497,7 @@ def enqueue : Stm :=
     put cDecimals (w1 ixd 109),
     clock,
     put cNow slotNow,
+    enqueueSealedGate v,
     -- Compute `payload_hash = Keccak256(b"SSQPLD01" || payload)`.
     putName 0 "SSQPLD01",
     hash (lit cDigest1) [(lit (nameAt 0), 8), (ixd + lit enqueueHeaderIxLen, ixl - lit enqueueHeaderIxLen)],
@@ -513,6 +552,15 @@ def enqueue : Stm :=
             must 228 (le (at_ cHeld) (vf (at_ cReserve) 170)),
             must 228 (eq (vf (at_ cReserve) 170 - at_ cHeld) (at_ cFee)),
             .st .b8 r (aData + inAmount) (at_ cPostBal - at_ cPreBal)]]]),
+    -- A forced entry carries its fee: its record holds it beside the rent until the entry is taken or given back.
+    .unless (eq (w4 ixd eqKind) 0) <| .all [
+      put cForcedFee (forcedFee v),
+      .unless (eq (at_ cForcedFee) 0) <| .all [
+        put cPreBal (w8 r aLamports),
+        transfer payer r (at_ cForcedFee),
+        put cPostBal (w8 r aLamports),
+        must 252 (le (at_ cPreBal) (at_ cPostBal)),
+        must 252 (eq (at_ cPostBal - at_ cPreBal) (at_ cForcedFee))]],
     -- Compute `chain = Keccak256(b"SSQILNK1" || prev_inbox_chain (32) || record[8..168] (160))`.
     putName 0 "SSQILNK1",
     hash (lit cDigest2) [(lit (nameAt 0), 8), (v + lit (aData + v3InboxChain), 32), (r + lit (aData + 8), 160)],
@@ -767,17 +815,24 @@ def closeConsumedInbox : Stm :=
   let v := acct 0
   let r := acct 1
   let refund := acct 2
+  let taker := acct 3
   .all [
-    must 500 (eq (at_ countAt) 3),
+    must 500 (eq (at_ countAt) 4),
     must 501 (eq ixl 1),
     isCleanVault v,
     must 502 (ne (w1 r aWritable) 0),
     must 502 (ne (w1 refund aWritable) 0),
-    Crossing.apart 503 [(0, 1), (0, 2), (1, 2)],
+    Crossing.apart 503 [(0, 1), (0, 2), (1, 2), (0, 3), (1, 3)],
     put cSeq (w8 r (aData + inSeq)),
     checkInboxRecordAt 504 v r cSeq,
     must 505 (lt (at_ cSeq) (vf v v3ConsumedSeq)),
     same 506 32 refund r aKey (aData + inRefundTo),
+    -- The fee of a forced entry goes to the fourth account, the rest of the record's lamports to `refund_to`.
+    .unless (eq (w4 r (aData + inKindAndDecimals)) 0) <| .unless (eq (forcedFee v) 0) <| .all [
+      must 507 (ne (w1 taker aWritable) 0),
+      put cForcedFee (forcedFee v),
+      debit 508 r (at_ cForcedFee),
+      credit 509 taker (at_ cForcedFee)],
     close r refund]
 
 /-! ## 6. `OP_RECLAIM_UNCONSUMED_INBOX (6)` -/

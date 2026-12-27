@@ -209,7 +209,7 @@ theorem withdraw_signs (r : Dispatched S g m opWithdrawStake) (B : Began g₀ g 
 A vault signs for nothing but its program's own calls of a token program, so its signer's flag is not set. -/
 theorem stake_leaves_vaults (H : AccountScan.Calls S) (O : OwnersPay S) (B : Began g₀ g c A L D l) (r : Dispatched S g m op) (hi : i < c) {vault : Nat} (v : Clean.IsVault g vault (A i))
     (ne : ¬ ∀ j, j < 4 → ∃ x, wd g (vault + 8 * j) = some x ∧ wd g (D + l + 8 * j) = some x) (kn : ∀ key ∈ [0, 0, 0, 0] :: Crossing.tokenKeys, ¬ ∀ j, j < 4 → wd g (vault + 8 * j) = some (key.getD j 0))
-    (quiet : g.load .b1 (.ofNat (A i + aSigner)) = some 0) : SameBytes g m (A i) (aData + 416) := by
+    (quiet : g.load .b1 (.ofNat (A i + aSigner)) = some 0) : SameBytes g m (A i) (aData + vaultV3Len) := by
   have F : Foreign g (D + l) (A i) := by
     refine ⟨fun h => ne fun j hj => ?_, fun key hk h => kn key hk fun j hj => ?_⟩
     · obtain ⟨x, h1, h2⟩ := h j hj
@@ -218,7 +218,7 @@ theorem stake_leaves_vaults (H : AccountScan.Calls S) (O : OwnersPay S) (B : Beg
       exact ⟨x, h4, h2⟩
     · obtain ⟨y, h3, h4⟩ := v.owner j hj
       rw [h4, ← h3]; exact h j hj
-  have len : L i = 416 := by
+  have len : L i = vaultV3Len := by
     have a := (B.walked.walk.len i hi).symm.trans v.len
     have b := congrArg UInt64.toNat (Option.some.inj a)
     have most := B.walked.walk.most i hi

@@ -20,7 +20,7 @@ fn pda(seeds: &[&[u8]]) -> (Hash, u8) {
 
 fn vault() -> (Hash, v::VaultV3) {
     let (key, bump) = pda(&[b"SSQVAULT", &[1; 32], &[2; 32]]);
-    let mut data = [0; 416];
+    let mut data = [0; v::VAULT_V3_LEN];
     data[..8].copy_from_slice(b"SSQVAULT");
     let mut a = v::VaultV3::from_bytes(&data).unwrap();
     a.authority = [1; 32];
@@ -83,6 +83,7 @@ fn seal_once_then_sign_the_v1_prefix_at_the_actual_position() {
     for c in pk.pk_poly.iter().flatten() { key.extend(c.to_le_bytes()); }
     let seal = |a: &v::VaultV3, n| ask(json!({"sealL1":{"pins":pins(), "key":hex(&key), "random":hex(&[37;32]), "plaintext":hex(&vec![42;n])}}), &a.to_bytes());
     assert!(seal(&a,569).is_err());
+    assert!(seal(&v::VaultV3 { seal_window_log2: 8, ..a }, 568).is_err());
     let sealed = seal(&a,568).unwrap();
     a.inbox_seq += 1;
     assert_eq!(seal(&a,568).unwrap(),sealed);
@@ -97,7 +98,14 @@ fn seal_once_then_sign_the_v1_prefix_at_the_actual_position() {
 
     open(&mut [5;32]);
     let me: Hash = bytes(&ask(json!("account"),&[]).unwrap()["publicKey"]).try_into().unwrap();
-    let r = json!({"custody":request(&a,json!({"force":{"envelope":sealed}}))});
+    let force = json!({"force":{"envelope":sealed}});
+    // Who forces an entry sees its fee; and a vault that asks for the window is sent no envelope that names none.
+    let review_of = |a: &v::VaultV3| ask(json!({"review":{"pins":pins(),"request":{"custody":request(a,force.clone())}}}),&[]);
+    let paid = v::VaultV3 { forced_fee: 700_000, ..a };
+    assert!(review_of(&paid).unwrap().to_string().contains("Forced entry fee"));
+    assert!(!review_of(&a).unwrap().to_string().contains("Forced entry fee"));
+    assert!(review_of(&v::VaultV3 { seal_window_log2: 6, ..a }).unwrap()["refused"].as_str().unwrap().contains("window"));
+    let r = json!({"custody":request(&a,force.clone())});
     let review = ask(json!({"review":{"pins":pins(),"request":r}}),&[]).unwrap();
     assert_eq!(review["blockhash"],hex(&[77;32]));
     let auth = |r: &Value| ask(json!({"authorize":{"pins":pins(),"request":r,"shown":review["shown"],"random":hex(&[6;32])}}),&[]);
@@ -148,7 +156,9 @@ fn sol_and_spl_inbox_lifecycle() {
         a.consumed_seq = 3;
         assert!(tx(&a,reclaim("43")).is_err());
         let b = tx(&a,close).unwrap();
-        assert_eq!(legacy(&b).1,[5]);
+        let (keys,d) = legacy(&b);
+        // The fee of a forced entry would go to who closes the record.
+        assert_eq!((d,&keys[..]),(&[5][..],&[key,pda(&[b"SSQINBOX",&key,&2u64.to_le_bytes()]).0,r.refund_to,PAYER][..]));
         a.consumed_seq = 2;
     }
 }

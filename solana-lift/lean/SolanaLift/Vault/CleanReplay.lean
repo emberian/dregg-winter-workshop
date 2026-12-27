@@ -29,7 +29,7 @@ theorem init_asks : ends (loaders 3) statements initVault (fun _ => true) = true
 theorem enqueue_asks : ([4, 8].all fun c => ends (loaders c) statements enqueue fun _ => true) = true := by decide +kernel
 theorem settle_asks : ends (loaders 7) statements settle (fun _ => true) = true := by decide +kernel
 theorem claim_asks : ([4, 5, 8].all fun c => ends (loaders c) statements claimExit fun _ => true) = true := by decide +kernel
-theorem close_asks : ends (loaders 3) statements closeConsumedInbox (fun _ => true) = true := by decide +kernel
+theorem close_asks : ends (loaders 4) statements closeConsumedInbox (fun _ => true) = true := by decide +kernel
 theorem reclaim_asks : ([3, 7].all fun c => ends (loaders c) statements reclaimUnconsumedInbox fun _ => true) = true := by decide +kernel
 theorem escape_asks : ([6, 10].all fun c => ends (loaders c) statements escapeFrozen fun _ => true) = true := by decide +kernel
 

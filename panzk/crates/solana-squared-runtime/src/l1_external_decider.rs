@@ -209,6 +209,14 @@ impl L1Rpc for Cut {
         self.inner.accounts(keys)
     }
 
+    fn finalized_accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        self.inner.finalized_accounts(keys)
+    }
+
+    fn finalized_naming(&self, key: &Pubkey, most: usize) -> Result<Vec<crate::l1::FinalizedTx>, String> {
+        self.inner.finalized_naming(key, most)
+    }
+
     fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
         self.inner.heads(keys, len)
     }

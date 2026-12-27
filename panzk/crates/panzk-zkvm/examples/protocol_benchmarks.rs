@@ -510,7 +510,7 @@ fn vault() {
     send(
         &mut svm,
         &v::init_vault_v3_accounts(me, home, sys),
-        v::encode_init_vault_v3(&ns, &decider, &[98; 32], &vk, &evk, &committee, &[238; 32], &pre, 50, 100, 200).to_vec(),
+        v::encode_init_vault_v3(&ns, &decider, &[98; 32], &vk, &evk, &committee, &[238; 32], &pre, 50, 100, 200, 0, 0).to_vec(),
     );
     let alice = Keypair::new_from_array([131; 32]).pubkey().to_bytes();
     let inbox = |i: u64| at(&[v::INBOX_V3_SEED, &home, &i.to_le_bytes()]);

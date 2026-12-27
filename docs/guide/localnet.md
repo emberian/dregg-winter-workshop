@@ -77,6 +77,7 @@ That starts thirteen processes:
 | `--demo` | off | Enable test credentials and run `solana-squared seed-demo` to fund a resting private order |
 | `--demo-cohort` | off | Request demo markets. Check `genesis_markets` in the manifest for the openings available on this network |
 | `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url` | none | Endpoints for the demo cohort's chain relayer. |
+| `--forced-fee`, `--seal-window-log2` | `0`, `0` | Optional lamports a forced L1 inbox entry pays to whoever closes its consumed record, and optional clock-window exponent (`1..=8`) for timed window-ticket sealing |
 | `--solana-anchors-url` | none | Where [the anchors of Solana's latest slots](operating.md#slots-of-solana) are, 64 in a row or more. The demo cohort's market on SOL is opened on them, and not without: three of its five prices are in pools of Solana |
 | `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
 | `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |

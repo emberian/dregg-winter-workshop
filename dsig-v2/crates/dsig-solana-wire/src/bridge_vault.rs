@@ -1058,10 +1058,14 @@ pub const INBOX_KIND_FORCED_FLOW_ORDER: u32 = 2;
 pub const INBOX_KIND_FORCED_EPOCH_ENVELOPE: u32 = 3;
 
 /// Fixed account & instruction byte sizes for clean v3 programs.
-pub const VAULT_V3_LEN: usize = 416;
+/// Shorter than [`VERIFIED_RECEIPT_V3_MIN_LEN`], so no vault is taken for a receipt.
+pub const VAULT_V3_LEN: usize = 424;
 pub const INBOX_V3_HEADER_LEN: usize = 200;
 /// A sealed body of about 1.6 kB with its envelope: the enqueue then fits one 4,096-byte transaction.
 pub const MAX_INBOX_V3_PAYLOAD: usize = 3584;
+/// What a forced entry pays is at most so many lamports, and the window that a sealed entry names at most `2^8` slots long.
+pub const MAX_FORCED_FEE_V3: u64 = 1 << 32;
+pub const MAX_SEAL_WINDOW_LOG2_V3: u8 = 8;
 pub const OUTBOX_V3_LEN: usize = 344;
 pub const EXIT_V3_DEPTH: usize = 11;
 pub const MAX_EXITS_V3: usize = 1 << EXIT_V3_DEPTH;
@@ -1070,14 +1074,14 @@ pub const VERIFIED_RECEIPT_V3_MIN_LEN: usize = 448;
 pub const STAKE_POOL_V3_LEN: usize = 136;
 pub const STAKER_RECORD_V3_LEN: usize = 184;
 
-pub const INIT_VAULT_V3_IX_LEN: usize = 281;
+pub const INIT_VAULT_V3_IX_LEN: usize = 290;
 pub const ENQUEUE_V3_HEADER_IX_LEN: usize = 113;
 pub const SETTLE_ROTATION_V3_IX_LEN: usize = 65;
 pub const CLAIM_EXIT_V3_IX_LEN: usize = 481;
 pub const STAKE_BOND_V3_IX_LEN: usize = 105;
 pub const STAKE_UNBOND_V3_IX_LEN: usize = 9;
 
-// Byte offsets in `VaultV3` (416 bytes, 8-byte aligned).
+// Byte offsets in `VaultV3` (424 bytes).
 pub const V3_MAGIC: usize = 0;
 pub const V3_AUTHORITY: usize = 8;
 pub const V3_NAMESPACE: usize = 40;
@@ -1101,6 +1105,9 @@ pub const V3_WIND_SLOTS: usize = 392;
 pub const V3_SOL_RESERVE: usize = 400;
 pub const V3_BUMP: usize = 408;
 pub const V3_FROZEN: usize = 409;
+/// The low seven bytes of the word here; the last is [`V3_SEAL_WINDOW_LOG2`].
+pub const V3_FORCED_FEE: usize = 416;
+pub const V3_SEAL_WINDOW_LOG2: usize = 423;
 
 // Byte offsets in `InboxRecordV3` (200 + payload_len bytes).
 pub const INBOX_V3_SEQ: usize = 8;
@@ -1166,7 +1173,7 @@ impl V3AccountMeta {
     }
 }
 
-/// Clean 416-byte `Vault` PDA (`[b"SSQVAULT", authority, namespace]`).
+/// Clean 424-byte `Vault` PDA (`[b"SSQVAULT", authority, namespace]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VaultV3 {
     pub authority: [u8; 32],
@@ -1193,6 +1200,10 @@ pub struct VaultV3 {
     pub frozen: bool,
     /// Last settlement that advanced or emptied the inbox, or the creation slot.
     pub last_inbox_progress_slot: u64,
+    /// Lamports that a forced entry pays beside what it deposits. Its record holds them for whoever closes it once a settlement took the entry.
+    pub forced_fee: u64,
+    /// A sealed entry begins with the window `Clock::slot >> seal_window_log2` and the vault's epoch. Zero asks for neither.
+    pub seal_window_log2: u8,
 }
 
 impl VaultV3 {
@@ -1224,6 +1235,10 @@ impl VaultV3 {
         tail[0] = self.bump;
         tail[1] = u8::from(self.frozen);
         put(&mut b, &mut at, tail);
+        assert!(self.forced_fee < 1 << 56, "forced fee exceeds seven bytes");
+        let mut fee = self.forced_fee.to_le_bytes();
+        fee[7] = self.seal_window_log2;
+        put(&mut b, &mut at, fee);
         b
     }
 
@@ -1252,7 +1267,11 @@ impl VaultV3 {
         let wind_slots = u64::from_le_bytes(get(b, &mut at));
         let sol_reserve = u64::from_le_bytes(get(b, &mut at));
         let tail: [u8; 8] = get(b, &mut at);
-        (tail[1] <= 1).then_some(Self {
+        let mut fee: [u8; 8] = get(b, &mut at);
+        let seal_window_log2 = core::mem::take(&mut fee[7]);
+        let forced_fee = u64::from_le_bytes(fee);
+        // A packed word can represent fees and window lengths that OP_INIT_VAULT refuses.
+        (tail[1] <= 1 && forced_fee <= MAX_FORCED_FEE_V3 && seal_window_log2 <= MAX_SEAL_WINDOW_LOG2_V3).then_some(Self {
             authority,
             namespace,
             decider_program,
@@ -1276,6 +1295,8 @@ impl VaultV3 {
             bump: tail[0],
             frozen: tail[1] == 1,
             last_inbox_progress_slot: u64::from_le_bytes(tail) >> 16,
+            forced_fee,
+            seal_window_log2,
         })
     }
 }
@@ -1878,7 +1899,8 @@ pub fn stake_roster_link_v3(
 
 // --- Clean v3 Instruction Calldata & Account-List Builders ---
 
-/// Encode `OP_INIT_VAULT (1)` (`281` bytes).
+/// Encode `OP_INIT_VAULT (1)` (`290` bytes). A forced entry pays `forced_fee` lamports (at most `2^32`), and a sealed one names the
+/// window of `2^seal_window_log2` slots (at most `2^8`) that it is of; with 0 it names none.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_init_vault_v3(
     namespace: &[u8; 32],
@@ -1892,6 +1914,8 @@ pub fn encode_init_vault_v3(
     lag_slots: u64,
     force_window: u64,
     wind_slots: u64,
+    forced_fee: u64,
+    seal_window_log2: u8,
 ) -> [u8; INIT_VAULT_V3_IX_LEN] {
     let (mut b, mut at) = ([0u8; INIT_VAULT_V3_IX_LEN], 0);
     put(&mut b, &mut at, [OP_INIT_VAULT]);
@@ -1906,6 +1930,8 @@ pub fn encode_init_vault_v3(
     put(&mut b, &mut at, lag_slots.to_le_bytes());
     put(&mut b, &mut at, force_window.to_le_bytes());
     put(&mut b, &mut at, wind_slots.to_le_bytes());
+    put(&mut b, &mut at, forced_fee.to_le_bytes());
+    put(&mut b, &mut at, [seal_window_log2]);
     b
 }
 
@@ -2105,15 +2131,18 @@ pub fn encode_close_consumed_inbox_v3() -> [u8; 1] {
     [OP_CLOSE_CONSUMED_INBOX]
 }
 
+/// `taker` has the fee of a forced entry, and may be `refund_to`, which has the rest of the record's lamports.
 pub fn close_consumed_inbox_v3_accounts(
     vault: [u8; 32],
     inbox_record: [u8; 32],
     refund_to: [u8; 32],
-) -> [V3AccountMeta; 3] {
+    taker: [u8; 32],
+) -> [V3AccountMeta; 4] {
     [
         V3AccountMeta::readonly(vault),
         V3AccountMeta::writable(inbox_record),
         V3AccountMeta::writable(refund_to),
+        V3AccountMeta::writable(taker),
     ]
 }
 
@@ -2617,6 +2646,23 @@ mod tests {
     }
 
     #[test]
+    fn clean_v3_fee_and_window_match_init_bounds() {
+        let mut raw = [0u8; VAULT_V3_LEN];
+        raw[..8].copy_from_slice(VAULT_SEED);
+        raw[416..424].copy_from_slice(&(1u64 << 32).to_le_bytes());
+        raw[423] = 8;
+        let at_limit = VaultV3::from_bytes(&raw).unwrap();
+        assert_eq!((at_limit.forced_fee, at_limit.seal_window_log2), (1u64 << 32, 8));
+        assert_eq!(at_limit.to_bytes(), raw);
+        assert!(VaultV3::from_bytes(&raw[..416]).is_none());
+        raw[423] = 9;
+        assert!(VaultV3::from_bytes(&raw).is_none());
+        raw[423] = 8;
+        raw[416] = 1;
+        assert!(VaultV3::from_bytes(&raw).is_none());
+    }
+
+    #[test]
     fn clean_v3_layouts_merkle_and_builders_roundtrip() {
         assert_eq!(VAULT_NODE_OPCODES, [1, 2, 3, 4, 5, 6, 7]);
         assert!(VAULT_NODE_OPCODES.is_sorted());
@@ -2647,11 +2693,14 @@ mod tests {
             sol_reserve: 9_000_000,
             bump: 253,
             frozen: false,
+            forced_fee: 5_000,
+            seal_window_log2: 6,
         };
         assert_eq!(VaultV3::from_bytes(&v.to_bytes()), Some(v));
         let high = VaultV3 { frozen: true, last_inbox_progress_slot: 0xfedc_ba98_7654, ..v };
         let mut bytes = high.to_bytes();
-        assert_eq!(&bytes[408..], &[253, 1, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]);
+        assert_eq!(&bytes[408..416], &[253, 1, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]);
+        assert_eq!((bytes.len(), V3_SEAL_WINDOW_LOG2, &bytes[V3_FORCED_FEE..]), (424, 423, &[0x88, 0x13, 0, 0, 0, 0, 0, 6][..]));
         assert_eq!(VaultV3::from_bytes(&bytes), Some(high));
         bytes[409] = 2;
         assert!(VaultV3::from_bytes(&bytes).is_none());
@@ -2677,6 +2726,17 @@ mod tests {
         let (parsed_rec, parsed_pl) = InboxRecordV3::from_account_bytes(&rec_bytes).unwrap();
         assert_eq!(parsed_rec, rec);
         assert_eq!(parsed_pl, &payload);
+        // The chain is over bytes 8..168 of the record.
+        assert_eq!(ch, H.keccak256_slices(&[INBOX_LINK_TAG_V3, &[0; 32], &rec_bytes[8..168]]));
+        for pad in 133..136 {
+            let mut odd = rec_bytes;
+            odd[pad] = 1;
+            assert!(InboxRecordV3::from_account_bytes(&odd).is_none());
+        }
+
+        // The fee and the window are the end of `OP_INIT_VAULT`.
+        let init = encode_init_vault_v3(&[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], &[6; 32], &[7; 32], &[8; 32], 50, 100, 300, 5_000, 6);
+        assert_eq!((init.len(), &init[281..289], init[289]), (290, &5_000u64.to_le_bytes()[..], 6));
 
         let exits = [
             ExitV3 { mint: [0; 32], amount: 123, decimals: 0, recipient: [0xA1; 32], call_hash: [0; 32] },

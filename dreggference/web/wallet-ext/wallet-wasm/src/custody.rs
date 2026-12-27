@@ -51,6 +51,7 @@ pub fn head(pins: &Pins, raw: &[u8], seq: Option<Num>) -> Result<Head, String> {
 /// Only the PDA of an enqueue uses the sequence. No position enters sealing.
 pub fn seal(pins: &Pins, raw: &[u8], key: &[u8], plaintext: &[u8], random: &Key) -> Result<Bytes, String> {
     let (_, address, a) = vault(pins, raw)?;
+    if a.seal_window_log2 != 0 { return Err("this wallet cannot seal window tickets".into()); }
     let invalid = "invalid epoch key";
     if a.frozen || key.len() < 32 || !key.starts_with(b"SSQEKEY1") || word(key, 8) != a.epoch {
         return Err("frozen vault or wrong epoch".into());
@@ -134,6 +135,7 @@ impl Custody {
                 let inbox = pda(v::INBOX_V3_SEED, &a.inbox_seq.to_le_bytes());
                 let (mint, amount, decimals, to, kind, payload) = match &self.operation {
                     Force { envelope } => {
+                        if a.seal_window_log2 != 0 { return Err("this wallet cannot seal window tickets".into()); }
                         let e = L1EpochEnvelope::from_bytes(&envelope.0).map_err(|_| "invalid envelope")?;
                         if e.epoch != a.epoch || e.key_hash != a.epoch_enc_key_hash || e.ciphertext.is_empty() {
                             return Err("wrong epoch or empty envelope".into());
@@ -150,6 +152,9 @@ impl Custody {
                 let text = value(mint, amount, decimals)?;
                 if amount > 0 { effects.push(warn("Deposit", format!("{text} to {}", base58(&to)))); }
                 effects.push(warn("You pay rent", format!("Inbox record {} ({} bytes), refundable to {}", a.inbox_seq, v::INBOX_V3_HEADER_LEN + payload.len(), base58(&payer))));
+                if kind != v::INBOX_KIND_DEPOSIT && a.forced_fee != 0 {
+                    effects.push(warn("Forced entry fee", format!("{} into the record, for whoever closes it once the entry is settled", sol(a.forced_fee))));
+                }
                 let metas = if mint == SYSTEM {
                     a.sol_reserve.checked_add(amount).ok_or("SOL reserve overflow")?;
                     v::enqueue_sol_v3_accounts(payer, key, inbox, SYSTEM).to_vec()
@@ -191,7 +196,9 @@ impl Custody {
                 }
                 let inbox = pda(v::INBOX_V3_SEED, &r.seq.to_le_bytes());
                 effects.push(info("Return rent", format!("Record {} to {}", r.seq, base58(&r.refund_to))));
+                let fee = if r.kind == v::INBOX_KIND_DEPOSIT { 0 } else { a.forced_fee };
                 if let Reclaim { slot, .. } = self.operation {
+                    if fee != 0 { effects.push(info("Forced entry fee", format!("{} back to {}", sol(fee), base58(&r.refund_to)))); }
                     wind(slot)?;
                     if r.seq < a.consumed_seq { return Err("already consumed".into()); }
                     effects.push(warn("Freeze and refund", format!("{} to {}", value(r.mint, r.amount, r.decimals)?, base58(&r.refund_to))));
@@ -203,7 +210,8 @@ impl Custody {
                     (metas, v::encode_reclaim_unconsumed_inbox_v3().to_vec())
                 } else {
                     if r.seq >= a.consumed_seq { return Err("not yet consumed".into()); }
-                    (v::close_consumed_inbox_v3_accounts(key, inbox, r.refund_to).to_vec(), v::encode_close_consumed_inbox_v3().to_vec())
+                    if fee != 0 { effects.push(info("Forced entry fee", format!("{} to you", sol(fee)))); }
+                    (v::close_consumed_inbox_v3_accounts(key, inbox, r.refund_to, payer).to_vec(), v::encode_close_consumed_inbox_v3().to_vec())
                 }
             }
             Escape { receipt, owner, data, slot } => {

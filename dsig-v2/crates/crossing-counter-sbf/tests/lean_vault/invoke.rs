@@ -2,7 +2,7 @@
 //! Clean-slate call-exit execution (`SolanaLift.Vault.Trampoline` -> `vault_node.so` `OP_CLAIM_EXIT (4)`
 //! -> external target CPI):
 //! `vault_node.so` has zero self-CPI and zero arbitrary external CPI. Stateless `trampoline.so` checks the
-//! 416-byte `Vault` v3 layout (`trampoline_program` at offset `104`), verifies the `solana-squared.call/v1`
+//! 424-byte `Vault` v3 layout (`trampoline_program` at offset `104`), verifies the `solana-squared.call/v1`
 //! framed preimage against `call_hash`, CPIs `vault_node.so`'s 5-account `OP_CLAIM_EXIT (4)` (`481` bytes)
 //! signed by `[SSQTRAMP, vault]` to set the exit bitmap FIRST and transfer attached native SOL, and then
 //! CPIs the external target program signed only for `[SSQCALLR, vault, from]`.

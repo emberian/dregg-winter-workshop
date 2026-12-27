@@ -175,7 +175,7 @@ impl Chain {
         let me = c.me();
         let ix = v::encode_init_vault_v3(
             &NAMESPACE, &DECIDER, &[0xD1; 32], &v::settle_vk_hash_v3(&HostKeccak256, &DECIDER, &[1; 32], vault.as_array()),
-            &v::escape_vk_hash_v3(&HostKeccak256, PROGRAM.as_array(), &pins.circuit_id(), vault.as_array()), &[0x55; 32], &[0xEE; 32], state, 50, 100, WIND,
+            &v::escape_vk_hash_v3(&HostKeccak256, PROGRAM.as_array(), &pins.circuit_id(), vault.as_array()), &[0x55; 32], &[0xEE; 32], state, 50, 100, WIND, 0, 0,
         );
         c.send(VAULT_PROGRAM, metas(v::init_vault_v3_accounts(me.to_bytes(), vault.to_bytes(), [0; 32])), &ix).unwrap();
         let entry = Address::find_program_address(&[v::INBOX_V3_SEED, vault.as_ref(), &0u64.to_le_bytes()], &VAULT_PROGRAM).0;

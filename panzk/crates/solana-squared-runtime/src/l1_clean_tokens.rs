@@ -34,6 +34,515 @@ fn next(env: &mut Env, l: &InMemoryLiteSvmL1, pre: &DeskState, slot: u64, bend: 
     assemble(env, pre, &public, &[], false).unwrap()
 }
 
+/// The vault takes a fee for a forced entry and asks a sealed one for its window, and the client that closes a record has the fee.
+#[test]
+fn the_manifest_names_the_fee_and_the_window_and_the_fee_is_the_closers() {
+    const FEE: u64 = 700_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = generate_cluster_configs(&KeygenOptions {
+        pool: false,
+        custody: true,
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        max_rounds: 1,
+        max_seqs: 4,
+        ticket_bits: 0,
+        tickets: 0,
+        relays: Some(0),
+        ..KeygenOptions::new(dir.path().join("net"))
+    })
+    .unwrap();
+    let m = &mut made.manifest;
+    let p = m.custody.as_mut().unwrap();
+    assert_eq!((p.forced_fee, p.seal_window_log2), (0, 0));
+    assert!(!toml::to_string(&p).unwrap().contains("forced_fee"), "a manifest that names neither is the same as before");
+    (p.batch_circuit, p.escape_circuit, p.forced_fee, p.seal_window_log2) = ([1; 32], [2; 32], vault::MAX_FORCED_FEE_V3 + 1, 6);
+    let open = |m: &NetworkManifest| bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN));
+    assert!(open(m).err().unwrap().contains("2^32"));
+    let p = m.custody.as_mut().unwrap();
+    p.forced_fee = FEE;
+    p.seal_window_log2 = 9;
+    assert!(open(m).err().unwrap().contains("2^8"));
+    let p = m.custody.as_mut().unwrap();
+    p.seal_window_log2 = 8;
+    let p = p.clone();
+    let l = open(m).unwrap();
+    let payer = l.payer().unwrap().pubkey().to_bytes();
+    let h = l.head().unwrap();
+    assert_eq!((h.forced_fee, h.seal_window_log2), (FEE, 8));
+    // At slot 447 a 64-slot window would have ended. A 256-slot one is still open.
+    assert!(Head { slot: 447, ..h }.closed_ticket_window(271).is_err());
+    assert_eq!(Head { slot: 512, ..h }.closed_ticket_window(271).unwrap(), 1);
+    assert_eq!(Head { slot: 447, seal_window_log2: 0, ..h }.closed_ticket_window(271).unwrap(), 4);
+    let mut mismatched = m.clone();
+    mismatched.custody.as_mut().unwrap().forced_fee += 1;
+    let other = InMemoryLiteSvmL1::new(l.rpc.clone(), &mismatched, None, None).unwrap();
+    assert!(other.head().unwrap_err().contains("manifest"));
+
+    let back = [0xB4; 32];
+    l.rpc.put(&back, &[0; 32], vec![]).unwrap();
+    let names = |window: u64| [&window.to_le_bytes()[..], &h.epoch.to_le_bytes(), b"sealed"].concat();
+    let send = |kind, payload: &[u8]| l.enqueue(kind, WHO, 0, Some(back), payload, None);
+    assert!(send(Kind::EpochEnvelope, &names((h.slot >> 8) + 1)).is_err());
+    send(Kind::EpochEnvelope, &names(h.slot >> 8)).unwrap();
+    send(Kind::Deposit, &[]).unwrap();
+    let rent = |seq: u64, len| (l.account(&l.record(INBOX, seq)).unwrap().unwrap().lamports, l.rpc.rent_exempt_minimum(vault::INBOX_V3_HEADER_LEN + len).unwrap());
+    let ((forced, cost), (deposit, plain)) = (rent(0, 22), rent(1, 0));
+    assert_eq!((forced, deposit), (cost + FEE, plain));
+
+    let frame = l.settlement_frame([0x71; 32], &[], 2, None).unwrap();
+    let receipt = [0x81; 32];
+    l.rpc.put(&receipt, &p.decider, frame.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
+    let of = |k: &Address| l.balance(k).unwrap();
+    let outbox_rent = l.rpc.rent_exempt_minimum(vault::OUTBOX_V3_LEN).unwrap();
+    // Atomic `settle_receipt`: settles batch 0 AND closes both consumed inbox records in ONE transaction,
+    // paying `FEE` directly to the settler (`payer`) and refunding both rents to `back`!
+    let had = (of(&payer), of(&back));
+    let before_txs = l.rpc.spent(&l.program_id).len();
+    l.settle_receipt(receipt, &frame).unwrap();
+    let after_spent = l.rpc.spent(&l.program_id);
+    assert_eq!(after_spent.len(), before_txs + 1, "SETTLE + 2 close_consumed must land in ONE atomic transaction");
+    assert_eq!(
+        after_spent.last().unwrap().ops.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+        vec![vault::OP_SETTLE, vault::OP_CLOSE_CONSUMED_INBOX, vault::OP_CLOSE_CONSUMED_INBOX]
+    );
+    assert!(l.account(&l.record(INBOX, 0)).unwrap().is_none());
+    assert!(l.account(&l.record(INBOX, 1)).unwrap().is_none());
+    // Outbox is not created for 0 exits, so payer's exact delta is +FEE - 5_000 (single tx signature fee).
+    let _ = outbox_rent;
+    assert_eq!((of(&payer) + 5_000 - had.0, of(&back) - had.1), (FEE, cost + plain));
+
+    // Also verify standalone `close_consumed` when settlement is submitted without bundled closes (`settle_receipt_only`).
+    let h2 = l.head().unwrap();
+    send(Kind::EpochEnvelope, &names(h2.slot >> 8)).unwrap();
+    let (forced2, cost2) = rent(2, 22);
+    assert_eq!(forced2, cost2 + FEE);
+    let frame2 = l.settlement_frame([0x72; 32], &[], 3, None).unwrap();
+    let receipt2 = [0x82; 32];
+    l.rpc.put(&receipt2, &p.decider, frame2.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
+    l.settle_receipt_only(receipt2, &frame2).unwrap();
+    assert!(l.account(&l.record(INBOX, 2)).unwrap().is_some());
+    let had = (of(&payer), of(&back));
+    l.close_consumed(2).unwrap();
+    assert_eq!((of(&payer) + 5_000 - had.0, of(&back) - had.1), (FEE, cost2));
+}
+
+/// End-to-end replay control + timed (`K = 8`, not 6!) `seal_l1_window_ticket` client sender +
+/// atomic `SETTLE + close_consumed` `V3_FORCED_FEE` + cold restart (both untimed and timed, plus third-party close).
+#[test]
+fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_party_close() {
+    use crate::book::again;
+    use crate::anchor::{AnchorVote, Sealers, batch_seal};
+    use crate::book::Entry;
+    use crate::config::load_ed25519_signing_key;
+    use crate::handover::custody::{EpochKeys, Local};
+    use crate::quorum_seat::Quorum;
+    use crate::tickets::{Opening as GivenKeys, SlabJob, Tickets};
+    use crate::wire::MempoolAction;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use panzk_zkvm::solana_squared::{
+        blind_seq::Weights,
+        flow_curve::FlowKeyDeal,
+        flow_share_proof::FlowShareKeys,
+        round_layer::{RoundBook, RoundKeys, RoundSeeds, RoundSetup},
+        slot_encrypt::{
+            GgmTicketMaster, L1EpochPublicKey, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, Setup,
+            combine_l1_inbox_opening, l1_window_key_hash, l1_window_of_slot, partial_decrypt_l1_inbox_entry,
+            seal_l1_epoch_envelope,
+        },
+        step::{claims::vk_of, home_of},
+        evidence::VkDesc,
+    };
+
+    // === Part 1: Untimed (K = 0, forced_fee = 700_000) — atomic SETTLE+close_consumed, replay-control, cold restart, tampered archive rejection, third-party close ===
+    {
+        const FEE: u64 = 700_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = generate_cluster_configs(&KeygenOptions {
+            pool: false,
+            custody: true,
+            forced_fee: FEE,
+            seal_window_log2: 0,
+            execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+            max_rounds: 1,
+            max_seqs: 4,
+            ticket_bits: 0,
+            tickets: 0,
+            relays: Some(0),
+            ..KeygenOptions::new(dir.path().join("net0"))
+        })
+        .unwrap();
+        let (pk, mut seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
+        {
+            let p = made.manifest.custody.as_mut().unwrap();
+            (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = ([1; 32], [2; 32], pk.key_hash());
+        }
+        let m = &made.manifest;
+        let p = m.custody.clone().unwrap();
+        let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
+        let payer = l.payer().unwrap().pubkey().to_bytes();
+        let back = [0xC1; 32];
+        l.rpc.put(&back, &[0; 32], vec![]).unwrap();
+
+        // Build self-verifying EpochKeyDescriptor::EpochV0 and verify against finalized VaultV3.epoch_enc_key_hash.
+        let desc = EpochKeyDescriptor::from_epoch_key(l.vault_address, &pk);
+        l.verify_and_record_epoch_descriptor(&desc).unwrap();
+        // K = 0 regression: window sender refuses K = 0 vaults; untimed envelope succeeds.
+        assert!(l.seal_window_ticket_with_descriptor(&desc, &[], WHO, 0, Some(back), b"hi", &[1; 32], None).is_err());
+
+        l.enqueue(Kind::Deposit, WHO, 1_000_000, Some(back), &[], None).unwrap();
+        let env0 = seal_l1_epoch_envelope(&pk, &l.vault_address, b"forced-order-0", &[0x28; 32]).unwrap();
+        l.seal_envelope(0, &env0.envelope_hash(), &env0.to_bytes(), Some(back)).unwrap();
+        let rec0 = ConsumedInboxRecord::from_record(&l.inbox_record(0).unwrap());
+        let rec1 = ConsumedInboxRecord::from_record(&l.inbox_record(1).unwrap());
+        let expected = l.record_finalized_epoch(1, &mut seats[0]).unwrap();
+        assert_eq!(expected, env0);
+        // Verify opening works cleanly before settle.
+        let parts: Vec<_> = seats
+            .iter_mut()
+            .take(3)
+            .map(|s| {
+                let e = l.record_finalized_epoch(1, s).unwrap();
+                partial_decrypt_l1_inbox_entry(s, &l.vault_address, 1, &e).unwrap()
+            })
+            .collect();
+        assert_eq!(combine_l1_inbox_opening(&pk, &l.vault_address, 1, &env0, &parts).unwrap(), b"forced-order-0");
+
+        // Commit descriptor + consumed inbox records into PublicPart -> DeskState (After checkpoint) & roundtrip bytes!
+        let mut book_env = Env::new(m, None, &made.keys_dir).unwrap();
+        let genesis = DeskState::genesis(&book_env, m).unwrap();
+        book_env.open_finalized_epoch_entry(1, &l.inbox_record(1).unwrap().wire().to_entry().unwrap(), &pk.key_hash(), &pk, &parts).unwrap();
+        let deposits: Vec<crate::wire::HexBytes> = (0..2).map(|i| l.inbox_record(i).unwrap().wire().to_entry().unwrap().to_bytes().into()).collect();
+        let public = PublicPart {
+            slot: 1,
+            inbox: 0,
+            deposits,
+            prices: [1, 1, 1_000],
+            epoch_key_descriptor: Some(desc.clone()),
+            consumed_inbox: vec![rec0.clone(), rec1.clone()],
+            ..PublicPart::default()
+        };
+        let assembled = assemble(&mut book_env, &genesis, &public, &[], false).unwrap();
+        let restored_state = DeskState::from_bytes(&book_env, &assembled.after.to_bytes()).unwrap();
+        assert_eq!(restored_state.epoch_keys.get(&0), Some(&desc));
+        assert_eq!(restored_state.consumed_inbox.get(&1), Some(&rec1));
+
+        // Atomic SETTLE + close_consumed closes BOTH records and pays V3_FORCED_FEE to settler in ONE tx!
+        let payer_before = l.balance(&payer).unwrap();
+        let back_before = l.balance(&back).unwrap();
+        let rent0 = l.account(&l.record(INBOX, 0)).unwrap().unwrap().lamports;
+        let rent1_total = l.account(&l.record(INBOX, 1)).unwrap().unwrap().lamports;
+        let frame = l.settlement_frame([0x91; 32], &[], 2, None).unwrap();
+        let receipt = [0x92; 32];
+        l.rpc.put(&receipt, &p.decider, frame.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
+        l.settle_receipt(receipt, &frame).unwrap();
+        assert!(l.account(&l.record(INBOX, 0)).unwrap().is_none());
+        assert!(l.account(&l.record(INBOX, 1)).unwrap().is_none());
+        assert_eq!(l.balance(&payer).unwrap() + 5_000 - payer_before, FEE);
+        assert_eq!(l.balance(&back).unwrap() - back_before, rent0 + (rent1_total - FEE));
+
+        // (a) Same-process fresh seat replay across close_consumed (replay-control.diff)!
+        let (_, mut fresh) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
+        assert_eq!(l.record_finalized_epoch(1, &mut fresh[0]).unwrap(), expected);
+
+        // (b) Cold restart with persisted disk FinalizedInboxArchive seeded from DeskState (After checkpoint)!
+        let archive_path = dir.path().join("archive.json");
+        let writer_arch = FinalizedInboxArchive::open(&archive_path).unwrap();
+        writer_arch.seed_from_desk_state(&restored_state).unwrap();
+        let cold_arch = Arc::new(FinalizedInboxArchive::open(&archive_path).unwrap());
+        let cold_disk = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap().with_inbox_archive(cold_arch);
+        assert_eq!(cold_disk.verified_epoch_descriptor().unwrap().1, desc);
+        let (_, mut cold_disk_seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
+        assert_eq!(cold_disk.record_finalized_epoch(1, &mut cold_disk_seats[0]).unwrap(), expected);
+
+        // (c) Cold restart with EMPTY RAM (no disk archive at all), recovering via finalized L1 tx history pinned to VaultV3.inbox_chain!
+        let cold_empty = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap();
+        let (_, mut cold_empty_seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
+        assert_eq!(cold_empty.record_finalized_epoch(1, &mut cold_empty_seats[0]).unwrap(), expected);
+
+        // (d) Poisoned/stale-fork unverified archive hint MUST NOT break recovery when finalized L1 history exists:
+        //     `finalized_consumed_record` evicts the bad hint, recovers authentic seq 1 from finalized history, and verifies it!
+        let bad_arch = Arc::new(FinalizedInboxArchive::default());
+        let mut bad_rec1 = rec1.clone();
+        bad_rec1.payload[0] ^= 1;
+        bad_arch.record_inbox(rec0.clone()).unwrap();
+        bad_arch.record_inbox(bad_rec1).unwrap();
+        let cold_tampered = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap().with_inbox_archive(bad_arch.clone());
+        let (_, mut tampered_seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
+        assert_eq!(cold_tampered.record_finalized_epoch(1, &mut tampered_seats[0]).unwrap(), expected);
+        assert!(bad_arch.is_inbox_verified(1));
+        assert_eq!(bad_arch.inbox(1).unwrap().payload, rec1.payload);
+
+        // (e) Third-party close_consumed after settle_receipt_only: rival takes V3_FORCED_FEE, cold restart STILL replays!
+        let env2 = seal_l1_epoch_envelope(&pk, &l.vault_address, b"forced-order-2", &[0x29; 32]).unwrap();
+        l.seal_envelope(0, &env2.envelope_hash(), &env2.to_bytes(), Some(back)).unwrap();
+        let frame2 = l.settlement_frame([0x93; 32], &[], 3, None).unwrap();
+        let receipt2 = [0x94; 32];
+        l.rpc.put(&receipt2, &p.decider, frame2.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
+        l.settle_receipt_only(receipt2, &frame2).unwrap();
+        let rival_kp = Arc::new(Keypair::new_from_array([0xDD; 32]));
+        l.airdrop(&rival_kp.pubkey().to_bytes(), 5_000_000).unwrap();
+        let rival = InMemoryLiteSvmL1::new(l.rpc.clone(), m, Some(rival_kp.clone()), None).unwrap();
+        let rival_before = rival.balance(&rival_kp.pubkey().to_bytes()).unwrap();
+        rival.close_consumed(2).unwrap();
+        assert!(l.account(&l.record(INBOX, 2)).unwrap().is_none());
+        assert_eq!(rival.balance(&rival_kp.pubkey().to_bytes()).unwrap() + 5_000 - rival_before, FEE);
+        let cold_after_rival = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap();
+        let (_, mut rival_replay_seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
+        assert_eq!(cold_after_rival.record_finalized_epoch(1, &mut rival_replay_seats[0]).unwrap(), env0);
+        assert_eq!(cold_after_rival.record_finalized_epoch(2, &mut rival_replay_seats[0]).unwrap(), env2);
+    }
+
+    // === Part 2: Timed (K = 8 != 6, forced_fee = 500_000) — seal_l1_window_ticket sender -> vault_node.so -> committee open -> execute -> atomic SETTLE+close_consumed -> cold restart ===
+    {
+        const FEE: u64 = 500_000;
+        const K: u8 = 8; // 256-slot windows, explicitly distinct from K = 6 default!
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = generate_cluster_configs(&KeygenOptions {
+            drawn: Some([0x55; 32]),
+            pool: true,
+            pool_lamports: 0,
+            faucet_lamports: 0,
+            agent_lamports: 0,
+            custody: true,
+            forced_fee: FEE,
+            seal_window_log2: K,
+            execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+            max_rounds: 1,
+            max_seqs: 4,
+            ticket_bits: 0,
+            tickets: 8,
+            relays: Some(0),
+            ..KeygenOptions::new(dir.path().join("net8"))
+        })
+        .unwrap();
+        let first = Tickets::of(&made.manifest).unwrap().unwrap();
+        let mut sequencer = Env::new(&made.manifest, None, &made.keys_dir).unwrap();
+        let owners: Vec<_> = (0..4)
+            .map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap())
+            .collect();
+        let members: Vec<_> = owners.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let roster = sequencer.roster;
+        let setup_rounds = Arc::new(RoundSetup::new(sequencer.instance, 0, 4, 1, 0, 4, 1).unwrap());
+        let deal = FlowKeyDeal::deal_seeded(*blake3::keyed_hash(&[0x55; 32], b"flow key").as_bytes(), 4, 3, 0, 0).unwrap();
+        let mut steps = Vec::new();
+        let mut slab_roots = Vec::new();
+        let mut round_seeds = Vec::new();
+        let mut check_keys = Vec::new();
+        let mut locals_raw = Vec::new();
+        for (i, s) in deal.seat_secrets.into_iter().enumerate() {
+            let step_path = made.keys_dir.join(format!("committee-{i}.step.key"));
+            let master_path = made.keys_dir.join(format!("committee-{i}.master.key"));
+            let mut signer = crate::quorum_seat::SeatKeys::open(&step_path, &sequencer.inst).unwrap();
+            let secret = crate::config::load_secret_32(&master_path).unwrap();
+            steps.push(signer.vk(0));
+            let mut tkeys = crate::tickets::Keys::new(i as u32, &BTreeSet::new());
+            tkeys.enter(&roster, &secret);
+            let tree = SlabJob::new(&first, 0).run(&roster, i as u32, &secret).unwrap();
+            slab_roots.push(tree.root());
+            tkeys.put(tree);
+            round_seeds.push(RoundSeeds::generate(setup_rounds.clone(), i as u32, &secret));
+            check_keys.push(s.share_prover(0, 4).unwrap().key());
+            let wmaster = GgmTicketMaster::from_seed(i, 0, *blake3::keyed_hash(&secret, b"window-k8").as_bytes());
+            locals_raw.push((tkeys, s, wmaster));
+        }
+        let rounds = Arc::new(RoundKeys {
+            setup: setup_rounds,
+            roots: round_seeds.iter().enumerate().map(|(i, s)| (i as u32, s.root())).collect(),
+        });
+        let ekeys = EpochKeys {
+            committee: Quorum::each(steps, 3).unwrap(),
+            members: members.clone(),
+            slab: crate::tickets::slab_after(&first.slab, &roster, &[], 0, slab_roots),
+            rounds: rounds.clone(),
+            flow: deal.epoch_key,
+            checks: FlowShareKeys { first: 0, slots: 4, keys: check_keys },
+        };
+        let wseed = ekeys.window_seed();
+        let wsetup = Setup::new_single_use(wseed, 4).unwrap();
+        let clock0: solana_clock::Clock = litesvm::LiteSVM::new().get_sysvar();
+        let first_slab = (l1_window_of_slot(clock0.slot, K) >> 4) as u32;
+        let mut wkeys = L1WindowKeys { seed: wseed, epoch: 0, threshold: 3, tickets_log2: 4, slabs_log2: 1, first_slab, roots: vec![] };
+        let mut books: Vec<_> = round_seeds.into_iter().map(|s| RoundBook::new(rounds.clone(), s)).collect();
+        for j in 0..4 {
+            for i in 0..4 {
+                let grant = books[i].seeds.grant(j as u32);
+                books[j].receive(i as u32, grant);
+            }
+        }
+        let locals: Vec<Local> = locals_raw
+            .into_iter()
+            .zip(books)
+            .enumerate()
+            .map(|(i, ((tkeys, flow, wmaster), rbook))| {
+                let tree = L1WindowSeatTree::build(&wsetup, &wmaster, 4, first_slab, 1).unwrap();
+                wkeys.roots.push(tree.root());
+                Local { member: i as u32, tickets: tkeys, rounds: rbook, flow, master: wmaster, tree, files: vec![] }
+            })
+            .collect();
+        {
+            let p = made.manifest.custody.as_mut().unwrap();
+            (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = ([1; 32], [2; 32], l1_window_key_hash(&wkeys));
+        }
+        let m = &made.manifest;
+        let p = m.custody.clone().unwrap();
+        let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
+        assert_eq!((l.head().unwrap().forced_fee, l.head().unwrap().seal_window_log2), (FEE, K));
+
+        // Start custody on 4 seats + sequencer + member.
+        let mut state = DeskState::genesis(&sequencer, m).unwrap();
+        let mut seats: Vec<Env> = (0..4).map(|i| Env::new(m, None, &dir.path().join(format!("s{i}"))).unwrap()).collect();
+        let mut member = Env::new(m, None, &dir.path().join("mem")).unwrap();
+        for (env, local) in seats.iter_mut().zip(locals.into_iter().map(Some)).chain([(&mut sequencer, None), (&mut member, None)]) {
+            let mut ep = ekeys.clone().bind(env, &state, &first, L1WindowEpoch::new(wkeys.clone()).unwrap()).unwrap();
+            if let Some(loc) = local {
+                ep = ep.with_local(loc).unwrap();
+            }
+            env.start_custody(&l, ep, vec![]).unwrap();
+        }
+
+        // Persist EpochKeyDescriptor::Windowed and verify against finalized VaultV3.epoch_enc_key_hash.
+        let desc = sequencer.custody_epoch().unwrap().key_descriptor(l.vault_address, K).unwrap();
+        l.verify_and_record_epoch_descriptor(&desc).unwrap();
+
+        // Build real MempoolAction::CreateAccount plaintext and seal using production `VaultClient::seal_window_ticket_with_descriptor`!
+        let h0 = l.head().unwrap();
+        let w0 = l1_window_of_slot(h0.slot, K);
+        let cols: Vec<_> = seats
+            .iter_mut()
+            .map(|s| {
+                let loc = s.custody_local(0).unwrap();
+                loc.tree.column(&wsetup, &loc.master, w0).unwrap()
+            })
+            .collect();
+        let owner_pk = SigningKey::from_bytes(&[0xEE; 32]).verifying_key().to_bytes();
+        let vk = vk_of(&VkDesc::Signer(owner_pk));
+        const PLAIN: [u64; 4] = [1, 0, 0, 0];
+        let target_acct = home_of(&vk, None, &PLAIN, 0);
+        let action = MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(owner_pk)) };
+        let plain = serde_json::to_vec(&action).unwrap();
+        let back = [0xC2; 32];
+        l.rpc.put(&back, &[0; 32], vec![]).unwrap();
+
+        let (seq_posted, used_window, payload) = l
+            .seal_window_ticket_with_descriptor(&desc, &cols, owner_pk, 0, Some(back), &plain, &[0x77; 32], None)
+            .unwrap();
+        assert_eq!((seq_posted, used_window), (0, w0));
+        assert_eq!(&payload[..8], &w0.to_le_bytes());
+        assert_eq!(&payload[8..16], &0u64.to_le_bytes());
+        let rec_posted = l.inbox_record(0).unwrap();
+        assert_eq!(rec_posted.payload, payload);
+
+        // Lock inputs and attempt window release at +100 slots (K=6 would be closed, K=8 MUST still be open!).
+        let entry0: Entry = rec_posted.clone().wire().to_entry().unwrap();
+        let mut pub_part = PublicPart {
+            slot: 1,
+            inbox: 0,
+            deposits: vec![entry0.to_bytes().into()],
+            prices: [1, 1, 1_000],
+            epoch_key_descriptor: Some(desc.clone()),
+            consumed_inbox: vec![ConsumedInboxRecord::from_record(&rec_posted)],
+            ..PublicPart::default()
+        };
+        let signed = batch_seal(&member.instance, 0, &pub_part.inputs()).unwrap();
+        let sealers = Sealers::new(&members, &Weights { total: 4, of: vec![1; 4], before: vec![] }, None);
+        let votes: Vec<_> = [0usize, 1, 3]
+            .map(|i| AnchorVote::Ed25519 { seat: i as u16, voter_pk: members[i], sig: owners[i].sign(&signed.to_bytes()).to_bytes() })
+            .into();
+        let seal = sealers.assemble(&signed, &votes).unwrap();
+
+        l.warp_slots(100).unwrap();
+        assert!(seats[0].release_window(&l, 0, &pub_part, &seal).unwrap_err().contains("still open"));
+
+        // Warp past the 256-slot K=8 window close, open with 3-of-4 seats, and execute the CreateAccount action!
+        l.warp_slots(160).unwrap();
+        let (rel_cols, mut rels): (Vec<_>, Vec<_>) = seats.iter_mut().map(|s| s.release_window(&l, 0, &pub_part, &seal).unwrap()).unzip();
+        rels.truncate(3);
+        let given = GivenKeys { columns: rel_cols, releases: rels };
+        member.open_finalized_window(&l, 0, &given).unwrap();
+        let batch = assemble(&mut member, &state, &pub_part, &[], false).unwrap();
+        assert_eq!(batch.script.epoch_openings, [Some(plain.clone())]);
+        assert!(batch.after.ledger.get(&target_acct).is_some(), "timed forced CreateAccount must execute in ledger");
+
+        // Atomic SETTLE + close_consumed collects V3_FORCED_FEE (500_000) in ONE tx and refunds rent!
+        let payer = l.payer().unwrap().pubkey().to_bytes();
+        let payer_before = l.balance(&payer).unwrap();
+        let back_before = l.balance(&back).unwrap();
+        let pda_lamports = l.account(&l.record(INBOX, 0)).unwrap().unwrap().lamports;
+        let frame = l.settlement_frame(dsig_solana_wire::ledger_run::bytes(&batch.after.ledger.root()), &[], 1, None).unwrap();
+        let receipt = [0x99; 32];
+        l.rpc.put(&receipt, &p.decider, frame.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
+        l.settle_receipt(receipt, &frame).unwrap();
+        assert!(l.account(&l.record(INBOX, 0)).unwrap().is_none());
+        assert_eq!(l.balance(&payer).unwrap() + 5_000 - payer_before, FEE);
+        assert_eq!(l.balance(&back).unwrap() - back_before, pda_lamports - FEE);
+
+        // Cold restart after atomic SETTLE+close_consumed: restore DeskState (After checkpoint), verify EpochKeyDescriptor::Windowed
+        // directly against finalized VaultV3.epoch_enc_key_hash, replay script via `again`, and verify closed consumed record via chain!
+        let mut cold_env = Env::new(m, None, &dir.path().join("cold")).unwrap();
+        let cold_state = DeskState::from_bytes(&cold_env, &batch.after.to_bytes()).unwrap();
+        assert_eq!(cold_state.epoch_keys.get(&0), Some(&desc));
+        let cold_arch = Arc::new(FinalizedInboxArchive::default());
+        cold_arch.seed_from_desk_state(&cold_state).unwrap();
+        let cold_l1 = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap().with_inbox_archive(cold_arch);
+        let (cold_head, cold_desc) = cold_l1.verified_epoch_descriptor().unwrap();
+        assert_eq!((cold_head.epoch, cold_head.seal_window_log2, cold_desc), (0, K, desc));
+        let v_bytes = cold_l1.rpc.finalized_accounts(&[cold_l1.vault()]).unwrap()[0].as_ref().unwrap().data.clone();
+        let v_final = vault::VaultV3::from_bytes(&v_bytes).unwrap();
+        assert_eq!(cold_l1.finalized_consumed_record(&v_final, 0).unwrap().payload, payload);
+        let replayed = again(&mut cold_env, &state, &batch.script, &batch.header).unwrap();
+        assert_eq!(replayed.made, batch.after.made);
+        assert!(replayed.ledger.get(&target_acct).is_some());
+        let _ = (&mut pub_part, &mut state);
+    }
+
+    // === Part 3: 25 distinct-refund forced entries overflow Solana's 64-account tx cap: 24 closed atomically in SETTLE, 1 closed in immediate follow-up batch! ===
+    {
+        const FEE: u64 = 100_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = generate_cluster_configs(&KeygenOptions {
+            pool: false,
+            custody: true,
+            forced_fee: FEE,
+            seal_window_log2: 0,
+            execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+            max_rounds: 1,
+            max_seqs: 4,
+            ticket_bits: 0,
+            tickets: 0,
+            relays: Some(0),
+            ..KeygenOptions::new(dir.path().join("net25"))
+        })
+        .unwrap();
+        let p = made.manifest.custody.as_mut().unwrap();
+        (p.batch_circuit, p.escape_circuit) = ([1; 32], [2; 32]);
+        let p = p.clone();
+        let m = &made.manifest;
+        let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
+        let payer = l.payer().unwrap().pubkey().to_bytes();
+        let mut msg25 = vec![1u8, 0, 0, 1];
+        msg25.extend_from_slice(&payer);
+        msg25.extend_from_slice(b"forced-25");
+        for i in 0u8..25 {
+            let refund = [0x40 + i; 32];
+            l.rpc.put(&refund, &[0; 32], vec![]).unwrap();
+            l.enqueue(Kind::Public, payer, 0, Some(refund), &msg25, None).unwrap();
+        }
+        let h = l.head().unwrap();
+        let (atomic, overflow, skipped) = l.atomic_close_instructions(&h, 25).unwrap();
+        assert_eq!((atomic.len(), overflow.len(), skipped.len()), (24, 1, 0));
+        let payer_before = l.balance(&payer).unwrap();
+        let frame = l.settlement_frame([0xAA; 32], &[], 25, None).unwrap();
+        let receipt = [0xAB; 32];
+        l.rpc.put(&receipt, &p.decider, frame.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
+        l.settle_receipt(receipt, &frame).unwrap();
+        for seq in 0u64..25 {
+            assert!(l.account(&l.record(INBOX, seq)).unwrap().is_none(), "seq {seq} should be closed");
+        }
+        // Two transactions total (1 atomic SETTLE+24 closes + 1 follow-up close = 10_000 lamports tx fee).
+        assert_eq!(l.balance(&payer).unwrap() + 10_000 - payer_before, 25 * FEE);
+    }
+}
+
 /// A vault beside a verifier, with nothing in its queue.
 fn opened() -> (tempfile::TempDir, crate::cli::GeneratedCluster, InMemoryLiteSvmL1) {
     opened_with(Vec::new())

@@ -3,13 +3,19 @@
 //! The two boundary accounts are selected later, immediately before submission.
 
 use super::*;
-
 #[path = "l1_bond_approval.rs"]
 mod bond_approval;
-use panzk_zkvm::solana_squared::slot_encrypt::{L1EpochEnvelope, L1EpochSeatShare};
+use panzk_zkvm::solana_squared::slot_encrypt::{
+    L1EpochEnvelope, L1EpochPublicKey, L1EpochSeatShare, L1WindowEpoch, L1WindowKeys, RANK,
+    SingleUseTicketColumn, l1_entry_header, l1_window_key_hash, l1_window_of_slot,
+    seal_l1_window_ticket,
+};
+use zeroize::Zeroize as _;
 
 use crate::anchor::{AnchorRoster, QAX_ANCHOR_KIND, SealWire, WitnessSeal};
 use dsig_agg::qax::{Kinds, Params};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 pub use vault::{ExitV3 as ExitLeaf, VAULT_V3_LEN as VAULT_LEN};
 use vault::{INBOX_V3_SEED as INBOX, OUTBOX_V3_SEED as OUTBOX, V3AccountMeta};
@@ -21,6 +27,469 @@ fn metas<const N: usize>(a: [V3AccountMeta; N]) -> Vec<AccountMeta> {
 
 /// Entries that are tried, at most, to find one that goes back and freezes the vault.
 const FREEZE_TRIES: usize = 16;
+
+fn is_zero<T: Default + PartialEq>(x: &T) -> bool {
+    *x == T::default()
+}
+
+/// Canonical `SSQEKEY1` wire preimage of an `L1EpochPublicKey` (`K = 0`), matching `L1EpochPublicKey::key_hash()`.
+pub fn encode_epoch_public_key(pk: &L1EpochPublicKey) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + 8 * pk.seat_weights.len() + RANK * 256 * 4);
+    out.extend_from_slice(b"SSQEKEY1");
+    out.extend_from_slice(&pk.epoch.to_le_bytes());
+    out.extend_from_slice(&pk.threshold_weight.to_le_bytes());
+    out.extend_from_slice(&(pk.seat_weights.len() as u64).to_le_bytes());
+    for w in &pk.seat_weights {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out.extend_from_slice(&pk.matrix_seed);
+    for c in pk.pk_poly.iter().flatten() {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out
+}
+
+/// Decode a canonical `SSQEKEY1` preimage into an [`L1EpochPublicKey`].
+pub fn decode_epoch_public_key(key: &[u8]) -> Result<L1EpochPublicKey, String> {
+    if key.len() < 32 || !key.starts_with(b"SSQEKEY1") {
+        return Err("invalid SSQEKEY1 epoch key prefix".into());
+    }
+    let word = |at: usize| u64::from_le_bytes(key[at..at + 8].try_into().expect("8 bytes"));
+    let epoch = word(8);
+    let threshold_weight = word(16);
+    let n = word(24);
+    if !(1..=2048).contains(&n) || key.len() != 64 + 8 * n as usize + RANK * 256 * 4 {
+        return Err("invalid SSQEKEY1 epoch key length".into());
+    }
+    let offset = 32 + 8 * n as usize;
+    let seat_weights = (32..offset).step_by(8).map(word).collect();
+    let matrix_seed: Address = key[offset..offset + 32].try_into().expect("32 bytes");
+    let pk_poly = key[offset + 32..]
+        .chunks_exact(256 * 4)
+        .map(|p| core::array::from_fn(|i| i32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().expect("4 bytes"))))
+        .collect();
+    Ok(L1EpochPublicKey { epoch, threshold_weight, seat_weights, matrix_seed, pk_poly })
+}
+
+/// Self-verifying epoch/window encryption key descriptor committed inside certified batch ZODA payloads
+/// and `After` checkpoints, pinned directly against finalized L1 `VaultV3.epoch_enc_key_hash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EpochKeyDescriptor {
+    /// Untimed (`seal_window_log2 == 0`): legacy `L1EpochPublicKey` (`SSQEKEY1` preimage).
+    EpochV0 {
+        vault: Address,
+        epoch: u64,
+        key_bytes: Vec<u8>,
+    },
+    /// Timed (`seal_window_log2 in 1..=8`): `L1WindowKeys` (`SSQWKEY1` preimage).
+    Windowed {
+        vault: Address,
+        epoch: u64,
+        seal_window_log2: u8,
+        seed: Address,
+        threshold: u32,
+        tickets_log2: u8,
+        slabs_log2: u8,
+        first_slab: u32,
+        roots: Vec<Address>,
+    },
+}
+
+impl EpochKeyDescriptor {
+    pub fn from_epoch_key(vault: Address, pk: &L1EpochPublicKey) -> Self {
+        Self::EpochV0 { vault, epoch: pk.epoch, key_bytes: encode_epoch_public_key(pk) }
+    }
+
+    pub fn from_window_keys(vault: Address, seal_window_log2: u8, keys: &L1WindowKeys) -> Result<Self, String> {
+        if !(1..=vault::MAX_SEAL_WINDOW_LOG2_V3).contains(&seal_window_log2) {
+            return Err("windowed epoch descriptor requires seal_window_log2 in 1..=8".into());
+        }
+        L1WindowEpoch::new(keys.clone()).map_err(|e| format!("invalid L1WindowKeys: {e:?}"))?;
+        Ok(Self::Windowed {
+            vault,
+            epoch: keys.epoch,
+            seal_window_log2,
+            seed: keys.seed,
+            threshold: keys.threshold,
+            tickets_log2: keys.tickets_log2,
+            slabs_log2: keys.slabs_log2,
+            first_slab: keys.first_slab,
+            roots: keys.roots.clone(),
+        })
+    }
+
+    pub fn vault(&self) -> Address {
+        match self {
+            Self::EpochV0 { vault, .. } | Self::Windowed { vault, .. } => *vault,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        match self {
+            Self::EpochV0 { epoch, .. } | Self::Windowed { epoch, .. } => *epoch,
+        }
+    }
+
+    pub fn seal_window_log2(&self) -> u8 {
+        match self {
+            Self::EpochV0 { .. } => 0,
+            Self::Windowed { seal_window_log2, .. } => *seal_window_log2,
+        }
+    }
+
+    pub fn as_epoch_key(&self) -> Result<L1EpochPublicKey, String> {
+        match self {
+            Self::EpochV0 { epoch, key_bytes, .. } => {
+                let pk = decode_epoch_public_key(key_bytes)?;
+                if pk.epoch != *epoch {
+                    return Err("epoch descriptor epoch differs from SSQEKEY1 preimage".into());
+                }
+                Ok(pk)
+            }
+            Self::Windowed { .. } => Err("descriptor is windowed, not an untimed SSQEKEY1 epoch key".into()),
+        }
+    }
+
+    pub fn as_window_keys(&self) -> Result<L1WindowKeys, String> {
+        match self {
+            Self::Windowed { epoch, seal_window_log2, seed, threshold, tickets_log2, slabs_log2, first_slab, roots, .. } => {
+                if !(1..=vault::MAX_SEAL_WINDOW_LOG2_V3).contains(seal_window_log2) {
+                    return Err("invalid seal_window_log2 in epoch key descriptor".into());
+                }
+                let keys = L1WindowKeys {
+                    seed: *seed,
+                    epoch: *epoch,
+                    threshold: *threshold,
+                    tickets_log2: *tickets_log2,
+                    slabs_log2: *slabs_log2,
+                    first_slab: *first_slab,
+                    roots: roots.clone(),
+                };
+                L1WindowEpoch::new(keys.clone()).map_err(|e| format!("invalid L1WindowKeys: {e:?}"))?;
+                Ok(keys)
+            }
+            Self::EpochV0 { .. } => Err("descriptor is untimed SSQEKEY1, not L1WindowKeys".into()),
+        }
+    }
+
+    pub fn key_hash(&self) -> Result<Address, String> {
+        match self {
+            Self::EpochV0 { .. } => Ok(self.as_epoch_key()?.key_hash()),
+            Self::Windowed { .. } => Ok(l1_window_key_hash(&self.as_window_keys()?)),
+        }
+    }
+
+    /// Authenticate this descriptor directly against finalized L1 vault fields (`VaultV3.epoch_enc_key_hash`).
+    pub fn verify_against(&self, vault: &Address, epoch: u64, epoch_enc_key_hash: &Address, seal_window_log2: u8) -> Result<(), String> {
+        if self.vault() != *vault || self.epoch() != epoch || self.seal_window_log2() != seal_window_log2 {
+            return Err("epoch key descriptor vault, epoch or seal_window_log2 differs from finalized L1".into());
+        }
+        if self.key_hash()? != *epoch_enc_key_hash {
+            return Err("epoch key descriptor hash does not match finalized VaultV3.epoch_enc_key_hash".into());
+        }
+        Ok(())
+    }
+
+    pub fn verify_against_head(&self, vault: &Address, head: &Head) -> Result<(), String> {
+        self.verify_against(vault, head.epoch, &head.epoch_key_hash, head.seal_window_log2)
+    }
+}
+
+/// Serializable consumed inbox record carried in certified batch ZODA payloads, `After` checkpoints,
+/// and durable local archives so fresh/restarting seats can replay across `close_consumed` without
+/// keeping historical inbox PDAs open forever on Solana L1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumedInboxRecord {
+    pub seq: u64,
+    pub posted_slot: u64,
+    pub mint: Address,
+    pub amount: u64,
+    pub refund: Address,
+    pub recipient: Address,
+    pub kind: u32,
+    pub decimals: u8,
+    pub chain: Address,
+    pub payload: Vec<u8>,
+}
+
+impl ConsumedInboxRecord {
+    pub fn from_record(r: &Record) -> Self {
+        Self {
+            seq: r.seq,
+            posted_slot: r.posted_slot,
+            mint: r.mint,
+            amount: r.amount,
+            refund: r.refund,
+            recipient: r.recipient,
+            kind: r.kind as u32,
+            decimals: r.decimals,
+            chain: r.chain,
+            payload: r.payload.clone(),
+        }
+    }
+
+    pub fn to_record(&self) -> Result<Record, String> {
+        if self.payload.len() > vault::MAX_INBOX_V3_PAYLOAD {
+            return Err("oversized consumed inbox payload".into());
+        }
+        let kind = match self.kind {
+            vault::INBOX_KIND_DEPOSIT => Kind::Deposit,
+            vault::INBOX_KIND_FORCED_PUBLIC_TX => Kind::Public,
+            vault::INBOX_KIND_FORCED_FLOW_ORDER => Kind::FlowOrder,
+            vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE => Kind::EpochEnvelope,
+            _ => return Err("unknown consumed inbox kind".into()),
+        };
+        Ok(Record {
+            seq: self.seq,
+            posted_slot: self.posted_slot,
+            mint: self.mint,
+            amount: self.amount,
+            refund: self.refund,
+            recipient: self.recipient,
+            kind,
+            decimals: self.decimals,
+            chain: self.chain,
+            payload: self.payload.clone(),
+        })
+    }
+
+    pub fn computed_chain(&self, prev_chain: &Address) -> Address {
+        let payload_hash = vault::inbox_payload_hash_v3(&HostKeccak256, &self.payload);
+        vault::inbox_chain_link_v3(
+            &HostKeccak256,
+            prev_chain,
+            self.seq,
+            self.posted_slot,
+            &self.mint,
+            self.amount,
+            &self.refund,
+            &self.recipient,
+            self.kind,
+            self.decimals,
+            &payload_hash,
+        )
+    }
+
+    pub fn verify_link(&self, prev_chain: &Address) -> Result<Address, String> {
+        let expected = self.computed_chain(prev_chain);
+        if self.chain != [0; 32] && self.chain != expected {
+            return Err(format!("consumed inbox record {} chain mismatch", self.seq));
+        }
+        Ok(expected)
+    }
+}
+
+/// Maximum epoch key descriptors retained in a serialized `DeskState` checkpoint (active + recent epochs).
+pub(crate) const MAX_PERSISTED_EPOCH_KEYS: usize = 8;
+/// Maximum consumed inbox records retained in a serialized `DeskState` checkpoint (bounded checkpoint growth).
+pub(crate) const MAX_PERSISTED_CONSUMED_INBOX: usize = 256;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ArchiveInner {
+    descriptors: BTreeMap<u64, EpochKeyDescriptor>,
+    records: BTreeMap<u64, ConsumedInboxRecord>,
+    #[serde(default)]
+    verified_epochs: BTreeSet<u64>,
+    #[serde(default)]
+    verified_seqs: BTreeSet<u64>,
+    #[serde(skip)]
+    path: Option<PathBuf>,
+}
+
+/// Durable archive of epoch key descriptors and consumed inbox records, backed optionally by a JSON file
+/// on disk (and seeded from certified batch ZODA `PublicPart`s / `DeskState` `After` checkpoints).
+/// Entries from this archive are NEVER trusted blindly: unverified entries are strictly replaceable hints
+/// that cannot overwrite finalized-verified records and are evicted on chain mismatch before falling back
+/// to authoritative finalized L1 sources.
+#[derive(Default)]
+pub struct FinalizedInboxArchive {
+    inner: Mutex<ArchiveInner>,
+}
+
+impl FinalizedInboxArchive {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        let mut inner = if path.exists() {
+            let raw = std::fs::read(&path).map_err(|e| format!("read inbox archive {}: {e}", path.display()))?;
+            serde_json::from_slice::<ArchiveInner>(&raw).map_err(|e| format!("decode inbox archive {}: {e}", path.display()))?
+        } else {
+            ArchiveInner::default()
+        };
+        inner.path = Some(path);
+        Ok(Self { inner: Mutex::new(inner) })
+    }
+
+    fn persist_locked(inner: &ArchiveInner) -> Result<(), String> {
+        let Some(path) = &inner.path else { return Ok(()) };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create archive dir: {e}"))?;
+        }
+        let tmp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec(inner).map_err(|e| format!("encode inbox archive: {e}"))?;
+        std::fs::write(&tmp, bytes).map_err(|e| format!("write inbox archive: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename inbox archive: {e}"))
+    }
+
+    /// Persist a finalized-authenticated epoch key descriptor (never overwritten by unauthenticated hints).
+    pub fn record_descriptor(&self, desc: EpochKeyDescriptor) -> Result<(), String> {
+        let mut g = self.inner.lock().map_err(|_| "inbox archive lock poisoned")?;
+        let epoch = desc.epoch();
+        g.descriptors.insert(epoch, desc);
+        g.verified_epochs.insert(epoch);
+        Self::persist_locked(&g)
+    }
+
+    pub fn descriptor(&self, epoch: u64) -> Option<EpochKeyDescriptor> {
+        self.inner.lock().ok()?.descriptors.get(&epoch).cloned()
+    }
+
+    /// Record an unauthenticated consumed-inbox hint (does not overwrite a finalized-verified record).
+    pub fn record_inbox(&self, rec: ConsumedInboxRecord) -> Result<(), String> {
+        self.record_inboxes_batch(std::slice::from_ref(&rec), false)
+    }
+
+    /// Record a batch of consumed inbox records in a single lock & single disk flush (`O(1)` flush).
+    /// When `verified == false`, records already authenticated against finalized L1 are preserved.
+    pub fn record_inboxes_batch(&self, records: &[ConsumedInboxRecord], verified: bool) -> Result<(), String> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut g = self.inner.lock().map_err(|_| "inbox archive lock poisoned")?;
+        let mut changed = false;
+        for rec in records {
+            if !verified && g.verified_seqs.contains(&rec.seq) {
+                continue;
+            }
+            if verified {
+                g.verified_seqs.insert(rec.seq);
+            }
+            if g.records.get(&rec.seq) != Some(rec) {
+                g.records.insert(rec.seq, rec.clone());
+                changed = true;
+            }
+        }
+        if changed || verified {
+            Self::persist_locked(&g)?;
+        }
+        Ok(())
+    }
+
+    pub fn inbox(&self, seq: u64) -> Option<ConsumedInboxRecord> {
+        self.inner.lock().ok()?.records.get(&seq).cloned()
+    }
+
+    pub fn is_inbox_verified(&self, seq: u64) -> bool {
+        self.inner.lock().ok().is_some_and(|g| g.verified_seqs.contains(&seq))
+    }
+
+    /// Evict unverified hint records after a finalized-chain mismatch so authoritative L1 recovery can proceed.
+    pub fn evict_unverified_inboxes(&self, seqs: &[u64]) -> Result<(), String> {
+        if seqs.is_empty() {
+            return Ok(());
+        }
+        let mut g = self.inner.lock().map_err(|_| "inbox archive lock poisoned")?;
+        let mut changed = false;
+        for &seq in seqs {
+            if !g.verified_seqs.contains(&seq) && g.records.remove(&seq).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            Self::persist_locked(&g)?;
+        }
+        Ok(())
+    }
+
+    pub fn seed_from_public_part(&self, part: &crate::book::PublicPart) -> Result<(), String> {
+        let mut g = self.inner.lock().map_err(|_| "inbox archive lock poisoned")?;
+        if let Some(d) = &part.epoch_key_descriptor
+            && !g.verified_epochs.contains(&d.epoch())
+        {
+            g.descriptors.insert(d.epoch(), d.clone());
+        }
+        for r in &part.consumed_inbox {
+            if !g.verified_seqs.contains(&r.seq) {
+                g.records.insert(r.seq, r.clone());
+            }
+        }
+        Self::persist_locked(&g)
+    }
+
+    pub fn seed_from_desk_state(&self, state: &crate::book::DeskState) -> Result<(), String> {
+        let mut g = self.inner.lock().map_err(|_| "inbox archive lock poisoned")?;
+        for (epoch, d) in &state.epoch_keys {
+            if !g.verified_epochs.contains(epoch) {
+                g.descriptors.insert(*epoch, d.clone());
+            }
+        }
+        for (seq, r) in &state.consumed_inbox {
+            if !g.verified_seqs.contains(seq) {
+                g.records.insert(*seq, r.clone());
+            }
+        }
+        Self::persist_locked(&g)
+    }
+}
+
+/// Extract a candidate [`ConsumedInboxRecord`] from a finalized `OP_ENQUEUE` transaction targeting `(program, vault, inbox_pda)`.
+/// For SPL / Token-2022 deposits (`mint != 0`), uses the actual net reserve delta observed in finalized transaction metadata
+/// (`token_deltas` at `ix.accounts[6]`, the reserve ATA) when available so Token-2022 transfer-fee withholding is preserved.
+pub(crate) fn enqueue_record_from_tx(
+    program: &Address,
+    vault_addr: &Address,
+    inbox_pda: &Pubkey,
+    seq: u64,
+    ftx: &FinalizedTx,
+) -> Option<ConsumedInboxRecord> {
+    let keys = ftx.tx.message.static_account_keys();
+    for ix in ftx.tx.message.instructions() {
+        let pid = keys.get(usize::from(ix.program_id_index))?;
+        if pid.as_array() != program || ix.data.len() < vault::ENQUEUE_V3_HEADER_IX_LEN || ix.data[0] != vault::OP_ENQUEUE {
+            continue;
+        }
+        let v_key = ix.accounts.get(1).and_then(|&i| keys.get(usize::from(i)))?;
+        let r_key = ix.accounts.get(2).and_then(|&i| keys.get(usize::from(i)))?;
+        if v_key.as_array() != vault_addr || r_key != inbox_pda {
+            continue;
+        }
+        let d = &ix.data;
+        let mint: Address = d[1..33].try_into().ok()?;
+        let raw_amount = u64::from_le_bytes(d[33..41].try_into().ok()?);
+        let amount = if mint != [0; 32] {
+            ix.accounts
+                .get(6)
+                .and_then(|&reserve_idx| ftx.token_deltas.get(&usize::from(reserve_idx)))
+                .copied()
+                .unwrap_or(raw_amount)
+        } else {
+            raw_amount
+        };
+        let refund: Address = d[41..73].try_into().ok()?;
+        let recipient: Address = d[73..105].try_into().ok()?;
+        let kind = u32::from_le_bytes(d[105..109].try_into().ok()?);
+        let decimals = d[109];
+        if d[110..113] != [0; 3] {
+            continue;
+        }
+        let payload = d[vault::ENQUEUE_V3_HEADER_IX_LEN..].to_vec();
+        if payload.len() > vault::MAX_INBOX_V3_PAYLOAD {
+            continue;
+        }
+        return Some(ConsumedInboxRecord {
+            seq,
+            posted_slot: ftx.slot,
+            mint,
+            amount,
+            refund,
+            recipient,
+            kind,
+            decimals,
+            chain: [0; 32],
+            payload,
+        });
+    }
+    None
+}
 
 /// Program addresses and circuit names for a proof network. A circuit name is
 /// the 32 bytes the verifier writes at offset 8, before domain separation.
@@ -36,6 +505,12 @@ pub struct Programs {
     pub escape_circuit: Address,
     pub epoch_key_hash: Address,
     pub force_window: u64,
+    /// Lamports that a forced entry pays beside what it deposits, for whoever closes its record once a batch took it in.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub forced_fee: u64,
+    /// A sealed entry begins with the window `slot >> seal_window_log2` that it is of and the vault's epoch. Zero asks for neither.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seal_window_log2: u8,
     /// The program that has the accounts of Solana's programs while they are in the ledger (`crossing.so`). The vault has no
     /// instruction for them. `None` where the ledger runs no program of Solana.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -374,12 +849,26 @@ pub struct Head {
     pub force: u64,
     pub wind: u64,
     pub reserve: u64,
+    pub forced_fee: u64,
+    pub seal_window_log2: u8,
     /// Latched by reclaim or escape. Passing the wind deadline alone does not freeze the vault.
     pub frozen: bool,
     pub slot: u64,
 }
 
 impl Head {
+    /// The ticket opener historically uses 64 slots when the vault enforces no prefix.
+    /// This fallback belongs only to window tickets. Epoch envelopes have no window.
+    pub(crate) fn closed_ticket_window(&self, posted_slot: u64) -> Result<u64, String> {
+        use panzk_zkvm::solana_squared::slot_encrypt::{L1_WINDOW_LOG2_DEFAULT, l1_window_of_slot};
+        let k = if self.seal_window_log2 == 0 { L1_WINDOW_LOG2_DEFAULT } else { self.seal_window_log2 };
+        let window = l1_window_of_slot(posted_slot, k);
+        if window >= l1_window_of_slot(self.slot, k) {
+            return Err("window is still open".into());
+        }
+        Ok(window)
+    }
+
     pub fn can_wind_out(&self) -> bool {
         self.frozen || self.slot.saturating_sub(self.last_settle) > self.wind
     }
@@ -524,6 +1013,9 @@ impl<R: L1Rpc> VaultClient<R> {
         {
             return Err("proof vault requires distinct program IDs and distinct batch and escape circuits".into());
         }
+        if p.forced_fee > vault::MAX_FORCED_FEE_V3 || p.seal_window_log2 > vault::MAX_SEAL_WINDOW_LOG2_V3 {
+            return Err("a forced entry pays at most 2^32 lamports, and a seal window is at most 2^8 slots".into());
+        }
         let mut units = 0;
         if self.account(&self.vault())?.is_none_or(|a| a.owner != self.program_id) {
             let genesis = m.genesis_ledger()?.commitment();
@@ -539,6 +1031,8 @@ impl<R: L1Rpc> VaultClient<R> {
                 m.lease_slots,
                 p.force_window,
                 m.wind_slots,
+                p.forced_fee,
+                p.seal_window_log2,
             );
             let ix =
                 self.ix(metas(vault::init_vault_v3_accounts(authority.pubkey().to_bytes(), self.vault_address, [0; 32])), data.to_vec());
@@ -590,6 +1084,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let v = vault::VaultV3::from_bytes(v).ok_or("invalid custody account")?;
         if v.authority != self.authority
             || vault_address(&self.program_id, &v.authority, &v.namespace) != self.vault_address
+            || (v.forced_fee, v.seal_window_log2) != (p.forced_fee, p.seal_window_log2)
             || v.decider_program != p.decider
             || Some(v.trampoline_program) != self.trampoline_program_id
             || v.vk_hash != p.pin(&self.vault_address, false)?
@@ -613,6 +1108,8 @@ impl<R: L1Rpc> VaultClient<R> {
             force: v.force_window,
             wind: v.wind_slots,
             reserve: v.sol_reserve,
+            forced_fee: v.forced_fee,
+            seal_window_log2: v.seal_window_log2,
             frozen: v.frozen,
             slot,
         };
@@ -622,9 +1119,132 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(head)
     }
 
-    /// Read the epoch key and kind-3 PDA from one finalized bank. The caller
-    /// supplies only a sequence number, never a digest from a confirmed fork.
-    /// Visit kind-3 records in order, replaying from epoch start on restart.
+    /// Authenticate an [`EpochKeyDescriptor`] directly against finalized L1 `VaultV3.epoch_enc_key_hash`,
+    /// persisting it into this client's archive upon verification.
+    pub fn verify_and_record_epoch_descriptor(&self, descriptor: &EpochKeyDescriptor) -> Result<Head, String> {
+        let (head, _) = self.finalized_custody(None)?;
+        descriptor.verify_against_head(&self.vault_address, &head)?;
+        self.inbox_archive.record_descriptor(descriptor.clone())?;
+        Ok(head)
+    }
+
+    /// Return this client's archived descriptor for the finalized vault's current epoch, re-verified
+    /// directly against finalized L1 `VaultV3.epoch_enc_key_hash`.
+    pub fn verified_epoch_descriptor(&self) -> Result<(Head, EpochKeyDescriptor), String> {
+        let (head, _) = self.finalized_custody(None)?;
+        let desc = self
+            .inbox_archive
+            .descriptor(head.epoch)
+            .ok_or_else(|| format!("missing epoch key descriptor for finalized epoch {}", head.epoch))?;
+        desc.verify_against_head(&self.vault_address, &head)?;
+        Ok((head, desc))
+    }
+
+    fn fetch_authoritative_finalized_record(&self, i: u64) -> Result<ConsumedInboxRecord, String> {
+        let pda = self.record(INBOX, i);
+        if let Some(a) = self
+            .rpc
+            .finalized_accounts(&[pda])?
+            .into_iter()
+            .next()
+            .flatten()
+            .filter(|a| a.owner == self.program_id)
+        {
+            return Ok(ConsumedInboxRecord::from_record(&Record::read(i, &a.data)?));
+        }
+        let txs = self.rpc.finalized_naming(&pda, MOST_SHOWN)?;
+        txs.iter()
+            .find_map(|ftx| enqueue_record_from_tx(&self.program_id, &self.vault_address, &pda, i, ftx))
+            .ok_or_else(|| "missing finalized inbox record".into())
+    }
+
+    fn verify_consumed_chain(&self, v: &vault::VaultV3, records: &mut [ConsumedInboxRecord], use_hints: bool) -> Result<(), String> {
+        let mut prev = [0u8; 32];
+        for rec in records.iter_mut() {
+            let next_chain = rec.verify_link(&prev)?;
+            rec.chain = next_chain;
+            prev = next_chain;
+        }
+        if v.consumed_seq == v.inbox_seq {
+            if prev != v.inbox_chain {
+                return Err("consumed inbox chain does not match finalized VaultV3.inbox_chain".into());
+            }
+            return Ok(());
+        }
+        let next_pda = self.record(INBOX, v.consumed_seq);
+        if let Some(a) = self
+            .rpc
+            .finalized_accounts(&[next_pda])?
+            .into_iter()
+            .next()
+            .flatten()
+            .filter(|a| a.owner == self.program_id)
+        {
+            let next = Record::read(v.consumed_seq, &a.data)?;
+            let linked = ConsumedInboxRecord::from_record(&next).computed_chain(&prev);
+            if linked != next.chain {
+                return Err("consumed inbox chain does not match finalized pending inbox record".into());
+            }
+            return Ok(());
+        }
+        // Only reachable if the vault froze and unconsumed entries were reclaimed; walk to `v.inbox_seq`.
+        let mut tail_prev = prev;
+        for i in v.consumed_seq..v.inbox_seq {
+            let rec = if use_hints
+                && let Some(cached) = self.inbox_archive.inbox(i)
+            {
+                cached
+            } else {
+                self.fetch_authoritative_finalized_record(i)?
+            };
+            tail_prev = rec.verify_link(&tail_prev)?;
+        }
+        if tail_prev != v.inbox_chain {
+            return Err("consumed inbox chain does not match finalized VaultV3.inbox_chain".into());
+        }
+        Ok(())
+    }
+
+    /// Recover and cryptographically authenticate a closed consumed inbox record (`seq < v.consumed_seq`)
+    /// against the finalized L1 `VaultV3.inbox_chain` (or the finalized next pending inbox PDA's `chain`).
+    /// Archive entries are strictly replaceable hints: if a stale-fork or poisoned archive hint fails
+    /// finalized chain verification, it is evicted and recovery retries from authoritative finalized L1 sources.
+    pub fn finalized_consumed_record(&self, v: &vault::VaultV3, seq: u64) -> Result<Record, String> {
+        if seq >= v.consumed_seq || v.consumed_seq > v.inbox_seq {
+            return Err("missing finalized inbox record".into());
+        }
+        let mut records: Vec<ConsumedInboxRecord> = Vec::with_capacity(v.consumed_seq as usize);
+        let mut unverified_hint_seqs = Vec::new();
+        for i in 0..v.consumed_seq {
+            if let Some(cached) = self.inbox_archive.inbox(i) {
+                if !self.inbox_archive.is_inbox_verified(i) {
+                    unverified_hint_seqs.push(i);
+                }
+                records.push(cached);
+            } else {
+                records.push(self.fetch_authoritative_finalized_record(i)?);
+            }
+        }
+        if let Err(err) = self.verify_consumed_chain(v, &mut records, true) {
+            if unverified_hint_seqs.is_empty() && v.consumed_seq == v.inbox_seq {
+                return Err(err);
+            }
+            let _ = self.inbox_archive.evict_unverified_inboxes(&unverified_hint_seqs);
+            for &i in &unverified_hint_seqs {
+                records[i as usize] = self.fetch_authoritative_finalized_record(i)?;
+            }
+            self.verify_consumed_chain(v, &mut records, false)?;
+        }
+        let _ = self.inbox_archive.record_inboxes_batch(&records, true);
+        records[seq as usize].to_record()
+    }
+
+    /// For unprefixed epoch envelopes only. Window tickets use the full payload
+    /// in Env::open_finalized_window, including its 16-byte window and epoch.
+    /// Read the epoch key and kind-3 PDA from one finalized bank. If `seq < v.consumed_seq`
+    /// and the PDA was already closed via `close_consumed`, authenticate and replay the record
+    /// from the certified archive / finalized L1 history pinned to finalized `VaultV3.inbox_chain`
+    /// and `VaultV3.epoch_enc_key_hash`.
     pub fn record_finalized_epoch(&self, seq: u64, seat: &mut L1EpochSeatShare) -> Result<L1EpochEnvelope, String> {
         let keys = [self.vault(), self.record(INBOX, seq)];
         let mut read = self.rpc.finalized_accounts(&keys)?.into_iter();
@@ -635,10 +1255,20 @@ impl<R: L1Rpc> VaultClient<R> {
         {
             return Err("entry is outside the finalized vault inbox".into());
         }
-        let a = read.next().flatten().filter(|a| a.owner == self.program_id).ok_or("missing finalized inbox record")?;
-        let r = Record::read(seq, &a.data)?;
+        let r = match read.next().flatten().filter(|a| a.owner == self.program_id) {
+            Some(a) => {
+                let r = Record::read(seq, &a.data)?;
+                let _ = self.inbox_archive.record_inbox(ConsumedInboxRecord::from_record(&r));
+                r
+            }
+            None if seq < v.consumed_seq => self.finalized_consumed_record(&v, seq)?,
+            None => return Err("missing finalized inbox record".into()),
+        };
         if r.kind != Kind::EpochEnvelope {
             return Err("expected a finalized epoch envelope".into());
+        }
+        if v.seal_window_log2 != 0 || self.settings()?.programs.seal_window_log2 != 0 {
+            return Err("window tickets require the finalized window opener".into());
         }
         let env = L1EpochEnvelope::from_bytes(&r.payload).map_err(|e| format!("invalid epoch envelope: {e:?}"))?;
         if env.epoch != v.epoch || env.key_hash != v.epoch_enc_key_hash || !seat.matches_epoch(&env) {
@@ -729,6 +1359,93 @@ impl<R: L1Rpc> VaultClient<R> {
         }
     }
 
+    /// Seal `plaintext` to the vault's current clock window (`Clock::slot >> seal_window_log2`, `K in 1..=8`)
+    /// using [`seal_l1_window_ticket`] and enqueue it as a kind-3 forced entry on L1.
+    /// Returns `(inbox_seq, window, sealed_payload)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_window_ticket(
+        &self,
+        keys: &L1WindowKeys,
+        columns: &[SingleUseTicketColumn],
+        recipient: Address,
+        amount: u64,
+        refund: Option<Address>,
+        plaintext: &[u8],
+        raw_seed: &[u8; 32],
+        spl: Option<(Address, Address)>,
+    ) -> Result<(u64, u64, Vec<u8>), String> {
+        let payer = self.payer()?;
+        let h = self.head()?;
+        if h.frozen {
+            return Err("vault is frozen".into());
+        }
+        if !(1..=vault::MAX_SEAL_WINDOW_LOG2_V3).contains(&h.seal_window_log2) {
+            return Err("vault has seal_window_log2 == 0; use unprefixed seal_envelope".into());
+        }
+        if keys.epoch != h.epoch || l1_window_key_hash(keys) != h.epoch_key_hash {
+            return Err("window keys do not match vault epoch or epoch_enc_key_hash".into());
+        }
+        let window = l1_window_of_slot(h.slot, h.seal_window_log2);
+        if !keys.covers(window) {
+            return Err(format!("window {window} is outside the epoch's window key range"));
+        }
+        let epoch = L1WindowEpoch::new(keys.clone()).map_err(|e| format!("invalid window epoch keys: {e:?}"))?;
+        let ticket = epoch.ticket(window, columns).map_err(|e| format!("invalid window ticket columns: {e:?}"))?;
+        let token = spl.map(|(mint, source)| self.token(&mint).map(|t| (t, source.into()))).transpose()?;
+        let (mint, decimals) = token.map_or(([0u8; 32], 0u8), |(t, _)| (t.mint.to_bytes(), t.decimals));
+        let refund = refund.unwrap_or(payer.pubkey().to_bytes());
+        let entry_header = l1_entry_header(&mint, amount, &refund, &recipient, Kind::EpochEnvelope as u32, decimals);
+        let (payload, mut tape) = seal_l1_window_ticket(&ticket, &self.vault_address, &entry_header, plaintext, raw_seed)
+            .map_err(|e| format!("seal_l1_window_ticket: {e:?}"))?;
+        tape.zeroize();
+        if payload.len() > vault::MAX_INBOX_V3_PAYLOAD {
+            return Err(format!("sealed window ticket payload {} exceeds {}", payload.len(), vault::MAX_INBOX_V3_PAYLOAD));
+        }
+        let mut seq = h.total;
+        loop {
+            let ix = self.enqueue_ix(signer(payer), seq, amount, &recipient, &refund, Kind::EpochEnvelope, &payload, token);
+            match self.try_send(&[ix], &[payer], HEAVY_UNITS) {
+                Ok(_) => return Ok((seq, window, payload)),
+                Err(Unlanded::Refused(e)) => {
+                    let next_h = self.head()?;
+                    if next_h.total <= seq || l1_window_of_slot(next_h.slot, next_h.seal_window_log2) != window || next_h.epoch != h.epoch {
+                        return Err(e);
+                    }
+                    seq = next_h.total;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Seal and enqueue a timed kind-3 entry from a certified [`EpochKeyDescriptor::Windowed`],
+    /// authenticating the descriptor against the **finalized** vault's `epoch_enc_key_hash` first
+    /// and requiring the current sealing head to match that finalized epoch and key hash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_window_ticket_with_descriptor(
+        &self,
+        descriptor: &EpochKeyDescriptor,
+        columns: &[SingleUseTicketColumn],
+        recipient: Address,
+        amount: u64,
+        refund: Option<Address>,
+        plaintext: &[u8],
+        raw_seed: &[u8; 32],
+        spl: Option<(Address, Address)>,
+    ) -> Result<(u64, u64, Vec<u8>), String> {
+        let (finalized, _) = self.finalized_custody(None)?;
+        descriptor.verify_against_head(&self.vault_address, &finalized)?;
+        let h = self.head()?;
+        if h.epoch != finalized.epoch
+            || h.epoch_key_hash != finalized.epoch_key_hash
+            || h.seal_window_log2 != finalized.seal_window_log2
+        {
+            return Err("current vault head epoch key diverges from finalized vault anchor".into());
+        }
+        let keys = descriptor.as_window_keys()?;
+        self.seal_window_ticket(&keys, columns, recipient, amount, refund, plaintext, raw_seed, spl)
+    }
+
     /// Choose the prefix once. Later arrivals may require another account at
     /// submission, but must never change what the proof says.
     pub fn settlement_frame(&self, post: Address, exits: &[ExitLeaf], to: u64, certified: Option<&Certified>) -> Result<Frame, String> {
@@ -797,9 +1514,120 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(a)
     }
 
+    /// Settle the batch AND atomically close consumed inbox records in the same Solana transaction
+    /// (for up to 48 extra unique accounts within Solana's 64-account V1 transaction ceiling, prioritizing
+    /// forced `V3_FORCED_FEE` entries first; any overflow records beyond one transaction are closed in
+    /// immediate follow-up batched transactions).
     pub fn settle_receipt(&self, receipt: Address, frame: &Frame) -> Result<u64, String> {
+        let h = self.head()?;
         let ix = self.settlement_ix(receipt, frame)?;
-        self.send_settlement(ix, frame)
+        let (closes, overflow, _skipped_grief) = self.atomic_close_instructions(&h, frame.statement.consumed_to)?;
+        self.send_settlement_bundle(ix, &closes, &overflow, frame)
+    }
+
+    /// Settle the batch without bundling `close_consumed` (useful for testing standalone / third-party closes).
+    pub fn settle_receipt_only(&self, receipt: Address, frame: &Frame) -> Result<u64, String> {
+        let ix = self.settlement_ix(receipt, frame)?;
+        self.send_settlement_bundle(ix, &[], &[], frame)
+    }
+
+    fn close_consumed_ix(&self, seq: u64, refund: Address, taker: Address) -> Instruction {
+        let accounts = vault::close_consumed_inbox_v3_accounts(
+            self.vault_address,
+            self.record(INBOX, seq).to_bytes(),
+            refund,
+            taker,
+        );
+        self.ix(metas(accounts), vault::encode_close_consumed_inbox_v3().to_vec())
+    }
+
+    /// Build grief-repellent `OP_CLOSE_CONSUMED_INBOX` instructions for consumed records `h.consumed..to`,
+    /// prioritizing forced entries (`V3_FORCED_FEE`) first and batch-caching every record into `self.inbox_archive`
+    /// in a single flush. Returns `(atomic_bundle_closes, overflow_closes, skipped_grief_forced_seqs)`.
+    pub(crate) fn atomic_close_instructions(
+        &self,
+        h: &Head,
+        to: u64,
+    ) -> Result<(Vec<Instruction>, Vec<Instruction>, Vec<u64>), String> {
+        if to <= h.consumed {
+            return Ok((vec![], vec![], vec![]));
+        }
+        let taker = self.payer()?.pubkey().to_bytes();
+        let outbox = self.record(OUTBOX, h.batch).to_bytes();
+        let decider = self.settings()?.programs.decider;
+        let mut records = Vec::new();
+        for start in (h.consumed..to).step_by(MOST_ACCOUNTS) {
+            let end = start.saturating_add(MOST_ACCOUNTS as u64).min(to);
+            let keys: Vec<_> = (start..end).map(|i| self.record(INBOX, i)).collect();
+            for (seq, acct) in (start..end).zip(self.rpc.accounts(&keys)?) {
+                if let Some(a) = acct.filter(|a| a.owner == self.program_id)
+                    && let Ok(r) = Record::read(seq, &a.data)
+                {
+                    records.push(r);
+                }
+            }
+        }
+        if records.is_empty() {
+            return Ok((vec![], vec![], vec![]));
+        }
+        let batch_hints: Vec<ConsumedInboxRecord> = records.iter().map(ConsumedInboxRecord::from_record).collect();
+        let _ = self.inbox_archive.record_inboxes_batch(&batch_hints, false);
+        // Forced entries (kind != Deposit) carry `V3_FORCED_FEE`; close them first so settler captures fees atomically.
+        records.sort_by_key(|r| (usize::from(r.kind == Kind::Deposit), r.seq));
+        // Skip any malformed/griefing `refund_to` (executable program, vault, outbox, self record) that would revert OP_SETTLE.
+        let mut candidate_refunds = Vec::new();
+        let mut seen_refunds = BTreeSet::new();
+        for r in &records {
+            if seen_refunds.insert(r.refund) {
+                candidate_refunds.push(r.refund);
+            }
+        }
+        let mut executable_refunds = BTreeSet::new();
+        for chunk in candidate_refunds.chunks(MOST_ACCOUNTS) {
+            let keys: Vec<Pubkey> = chunk.iter().copied().map(Into::into).collect();
+            for (&addr, acct) in chunk.iter().zip(self.rpc.accounts(&keys)?) {
+                if acct.is_some_and(|a| a.executable) {
+                    executable_refunds.insert(addr);
+                }
+            }
+        }
+        // Keep unique extra accounts safely within Solana's 64-account transaction limit (OP_SETTLE uses <= 8 incl. ComputeBudget).
+        const MAX_EXTRA_ACCOUNTS: usize = 48;
+        let mut added_accounts = BTreeSet::new();
+        let mut atomic = Vec::new();
+        let mut overflow = Vec::new();
+        let mut skipped_grief_forced = Vec::new();
+        for r in records {
+            let rec_addr = self.record(INBOX, r.seq).to_bytes();
+            if taker == self.vault_address
+                || taker == rec_addr
+                || r.refund == self.vault_address
+                || r.refund == rec_addr
+                || r.refund == outbox
+                || r.refund == SYSTEM.to_bytes()
+                || r.refund == self.program_id
+                || r.refund == decider
+                || executable_refunds.contains(&r.refund)
+            {
+                if r.kind != Kind::Deposit {
+                    skipped_grief_forced.push(r.seq);
+                }
+                continue;
+            }
+            let ix = self.close_consumed_ix(r.seq, r.refund, taker);
+            let new_rec = usize::from(!added_accounts.contains(&rec_addr));
+            let new_ref = usize::from(r.refund != taker && !added_accounts.contains(&r.refund));
+            if added_accounts.len() + new_rec + new_ref > MAX_EXTRA_ACCOUNTS {
+                overflow.push(ix);
+                continue;
+            }
+            added_accounts.insert(rec_addr);
+            if r.refund != taker {
+                added_accounts.insert(r.refund);
+            }
+            atomic.push(ix);
+        }
+        Ok((atomic, overflow, skipped_grief_forced))
     }
 
     fn settlement_ix(&self, receipt: Address, frame: &Frame) -> Result<Instruction, String> {
@@ -854,33 +1682,69 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(self.ix(accounts, data))
     }
 
-    fn send_settlement(&self, ix: Instruction, frame: &Frame) -> Result<u64, String> {
+    fn send_settlement_bundle(
+        &self,
+        settle_ix: Instruction,
+        close_ixs: &[Instruction],
+        overflow_ixs: &[Instruction],
+        frame: &Frame,
+    ) -> Result<u64, String> {
+        let payer = self.payer()?;
         let hash = self.rpc.latest_blockhash()?;
-        let tx = signed_tx(&[ix], &[self.payer()?], HEAVY_UNITS, hash)?;
-        match self.rpc.submit(&tx) {
-            Ok(units) => Ok(units),
+        // Trim trailing closes only if the bundled transaction would exceed Solana's V1 packet size or 64-account cap.
+        let mut count = close_ixs.len();
+        let tx = loop {
+            let mut ixs = Vec::with_capacity(1 + count);
+            ixs.push(settle_ix.clone());
+            ixs.extend_from_slice(&close_ixs[..count]);
+            match signed_tx(&ixs, &[payer], HEAVY_UNITS, hash).and_then(|tx| {
+                encode_transaction(&tx)?;
+                if tx.message.static_account_keys().len() > 64 {
+                    return Err("transaction exceeds 64 static account keys".into());
+                }
+                Ok(tx)
+            }) {
+                Ok(tx) => break tx,
+                Err(_) if count > 0 => count -= 1,
+                Err(e) => return Err(e),
+            }
+        };
+        let landed_units = match self.rpc.submit(&tx) {
+            Ok(units) => units,
             Err(Unlanded::Unanswered(e)) => {
                 // A lost acknowledgement must not produce a second settlement.
                 // Only confirmation of this exact signature settles the ambiguity.
                 if matches!(self.rpc.fate(&tx.signatures[0].to_string(), &hash), Ok(Fate::Landed)) {
-                    return Ok(0);
+                    0
+                } else {
+                    return Err(format!("batch {} settlement {} is unconfirmed: {e}", frame.batch, tx.signatures[0]));
                 }
-                Err(format!("batch {} settlement {} is unconfirmed: {e}", frame.batch, tx.signatures[0]))
             }
-            Err(e) => Err(e.into()),
+            Err(e) => return Err(e.into()),
+        };
+        // Immediately follow up with batched closes for any records trimmed/overflowed past Solana's 64-account tx cap.
+        let remaining: Vec<Instruction> = close_ixs[count..].iter().chain(overflow_ixs.iter()).cloned().collect();
+        let mut extra_units = 0u64;
+        if !remaining.is_empty() {
+            for chunk in remaining.chunks(20) {
+                if let Ok(u) = self.send(chunk, &[payer], HEAVY_UNITS) {
+                    extra_units = extra_units.saturating_add(u);
+                }
+            }
         }
+        Ok(landed_units.saturating_add(extra_units))
     }
 
+    /// Close the record of an entry that a batch took in. Its rent goes to whom the entry names, and the fee of a forced one to this client's payer.
     pub fn close_consumed(&self, seq: u64) -> Result<u64, String> {
         if seq >= self.head()?.consumed {
             return Err("inbox record has not been consumed".into());
         }
         let r = self.inbox_record(seq)?;
-        let ix = self.ix(
-            metas(vault::close_consumed_inbox_v3_accounts(self.vault_address, self.record(INBOX, seq).to_bytes(), r.refund)),
-            vault::encode_close_consumed_inbox_v3().to_vec(),
-        );
-        self.send(&[ix], &[self.payer()?], CALL_UNITS)
+        let _ = self.inbox_archive.record_inbox(ConsumedInboxRecord::from_record(&r));
+        let payer = self.payer()?;
+        let ix = self.close_consumed_ix(seq, r.refund, payer.pubkey().to_bytes());
+        self.send(&[ix], &[payer], CALL_UNITS)
     }
 
     /// Freeze the vault once its wind time is over. It has no instruction that does only that: the first entry or account to leave does it. So an entry that no batch took goes back to whoever
@@ -1458,7 +2322,10 @@ impl<R: L1Rpc> VaultClient<R> {
         for (key, statement) in candidates {
             let frame = Frame { batch: h.batch, statement, rotation: None };
             match self.settlement_ix(key.to_bytes(), &frame) {
-                Ok(ix) => return self.send_settlement(ix, &frame),
+                Ok(ix) => {
+                    let (closes, overflow, _skipped) = self.atomic_close_instructions(&h, frame.statement.consumed_to)?;
+                    return self.send_settlement_bundle(ix, &closes, &overflow, &frame);
+                }
                 Err(e) => last = Some(e),
             }
         }
@@ -1584,6 +2451,8 @@ mod tests {
             force: 20,
             wind: 100,
             reserve: 700,
+            forced_fee: 0,
+            seal_window_log2: 0,
             frozen: false,
             slot: 55,
         };
@@ -1662,6 +2531,8 @@ mod tests {
             force: 20,
             wind: 100,
             reserve: 1_016,
+            forced_fee: 0,
+            seal_window_log2: 0,
             frozen: false,
             slot: 55,
         };

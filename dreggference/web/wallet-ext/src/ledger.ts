@@ -6,7 +6,7 @@
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { flowQuote } from "../../src/flow-order.ts";
 import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
-import { CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
+import { CLEAN_VAULT_BYTES, CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
@@ -439,7 +439,7 @@ export class Ledger {
     }
     const { vault } = this.wallet.core.call<{ vault: string }>({ places: { pins: await this.wallet.pins() } }), a = await solana.account(vault);
     if (!a || address32(a.owner) !== n.bridge) throw new Error("The pinned vault is not on this Solana.");
-    if (a.data.length === 416) {
+    if (a.data.length === CLEAN_VAULT_BYTES) {
       const { batchSeq } = this.wallet.core.call<{ batchSeq: string }>({ vaultV3: { pins: await this.wallet.pins() } }, a.data);
       return { settled: batchSeq, data: a.data };
     }
@@ -450,7 +450,7 @@ export class Ledger {
     const { n, node, solana, address } = await this.#pinned();
     const [s, account, l1] = await Promise.all([node.state(), failing(this.#own()),
       // What the ledger has does not wait for Solana. A public RPC can take a quarter of a minute to let a call through.
-      Promise.race([failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled, clean: v.data.length === 416 }))),
+      Promise.race([failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled, clean: v.data.length === CLEAN_VAULT_BYTES }))),
         wait(2_500).then(() => ({ error: "Solana has not answered yet." }))])]);
     let batch: Overview["batch"];
     try { const c = this.#checked(n, s); batch = c && { seq: c.seq, postState: c.postState, signers: c.signers, soundnessBits: c.soundnessBits, bytes: s.light.length / 2 }; } catch (e) { batch = { error: said(e) }; }
@@ -1454,7 +1454,7 @@ export class Ledger {
     const pins = await this.wallet.pins(), entries = (data: Uint8Array) => this.wallet.core.call<{ deposits: string }>("vault", data).deposits;
     for (let tries = 1; ; tries++) {
       const { data } = await this.#settled(n, solana);
-      if (data.length === 416) return (await new CleanVault(this.wallet, n).deposit(to, lamports, undefined, undefined, by)).signature;
+      if (data.length === CLEAN_VAULT_BYTES) return (await new CleanVault(this.wallet, n).deposit(to, lamports, undefined, undefined, by)).signature;
       const blockhash = address32(await solana.blockhash()), payer = by ?? this.#self((await this.#pinned()).me);
       const transaction = this.wallet.core.call<string>({ deposit: { pins, me: payer.publicKey, deposit: { to, lamports: String(lamports), blockhash } } }, data);
       try { return await this.#sendL1(solana, transaction, payer); } catch (e) {
@@ -2433,7 +2433,7 @@ export class Ledger {
       if (!a?.exit || a.seq === undefined) throw new Error("There is no such exit.");
       const vault = await this.#settled(n, solana);
       if (BigInt(vault.settled) <= BigInt(a.seq)) throw new Error("Its batch is not settled on Solana yet.");
-      if (vault.data.length === 416) {
+      if (vault.data.length === CLEAN_VAULT_BYTES) {
         const client = new CleanVault(this.wallet, n), batch = BigInt(a.seq);
         if (!await client.claimed(batch, a.exit.index)) {
           const b = await new Node(n.sequencer).batch(batch);

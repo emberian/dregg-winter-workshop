@@ -14,6 +14,8 @@
 //!   `TransferFeeConfig` (1% fee-on-transfer) net reserve and withheld balance checks.
 //! - Frozen wind-out: `OP_RECLAIM_UNCONSUMED_INBOX (6)` and `OP_ESCAPE_FROZEN (7)` for both native SOL
 //!   and SPL Token / Token-2022 (`SSQEVK01` receipt, `[b"SSQESCAP", vault, escape_item_id]` nullifier-first).
+//! - Forced entries: the fee that each pays into its record, for whoever closes that once a settlement took the entry; the window and epoch that a sealed
+//!   entry names; and a payload of 3,584 bytes in one transaction.
 //! - Standalone `stake.so`: `OP_BOND (1)`, `OP_UNBOND (2)`, `OP_WITHDRAW_STAKE (3)`, and
 //!   `OP_SLASH_EQUIVOCATION (4)` over real Solana Ed25519 precompile `DoubleSeal` (`SSQRTFY1`) signatures
 //!   (90% SPL `Burn` + 10% finder bounty via `TransferChecked`).
@@ -147,7 +149,8 @@ pub fn send_lean_traced(
     }
 }
 
-/// Initialize a clean v3 `Vault` PDA and return `(vault_addr, vk_hash, escape_vk_hash)`.
+/// Initialize a clean v3 `Vault` PDA whose forced entries pay nothing and whose sealed ones name no window, and return
+/// `(vault_addr, vk_hash, escape_vk_hash)`.
 pub fn init_clean_vault(
     b: &mut Both,
     ns: [u8; 32],
@@ -157,6 +160,19 @@ pub fn init_clean_vault(
     force_window: u64,
     wind_slots: u64,
 ) -> (Address, [u8; 32], [u8; 32]) {
+    try_init(b, ns, committee_root, genesis_root, [lag_slots, force_window, wind_slots], 0, 0).unwrap()
+}
+
+#[allow(clippy::type_complexity)]
+fn try_init(
+    b: &mut Both,
+    ns: [u8; 32],
+    committee_root: [u8; 32],
+    genesis_root: [u8; 32],
+    [lag_slots, force_window, wind_slots]: [u64; 3],
+    forced_fee: u64,
+    seal_window_log2: u8,
+) -> Result<(Address, [u8; 32], [u8; 32]), Option<u64>> {
     let authority = b.payer.pubkey();
     let vault = at(&[v::VAULT_SEED, authority.as_ref(), &ns]);
     let vk_hash = v::settle_vk_hash_v3(&H, DECIDER_PROGRAM.as_array(), &CIRCUIT_KEY_ID, vault.as_array());
@@ -173,11 +189,13 @@ pub fn init_clean_vault(
         lag_slots,
         force_window,
         wind_slots,
+        forced_fee,
+        seal_window_log2,
     );
     let accts = metas(&v::init_vault_v3_accounts(*authority.as_array(), *vault.as_array(), *SYSTEM.as_array()));
-    send_lean(b, PROGRAM, &[], accts, ix.to_vec(), &[]).unwrap();
+    send_lean(b, PROGRAM, &[], accts, ix.to_vec(), &[])?;
     b.vault = vault;
-    (vault, vk_hash, esc_vk_hash)
+    Ok((vault, vk_hash, esc_vk_hash))
 }
 
 pub(super) fn make_mint_bytes(authority: &[u8; 32], supply: u64, decimals: u8) -> Vec<u8> {
@@ -298,7 +316,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
             PROGRAM,
             &[],
             bad_accts.clone(),
-            v::encode_init_vault_v3(&ns_bad, &[0; 32], TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 50, 100, 200).to_vec(),
+            v::encode_init_vault_v3(&ns_bad, &[0; 32], TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 50, 100, 200, 0, 0).to_vec(),
             &[],
         ),
         Err(Some(105))
@@ -309,7 +327,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
             PROGRAM,
             &[],
             bad_accts.clone(),
-            v::encode_init_vault_v3(&ns_bad, PROGRAM.as_array(), TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 50, 100, 200).to_vec(),
+            v::encode_init_vault_v3(&ns_bad, PROGRAM.as_array(), TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 50, 100, 200, 0, 0).to_vec(),
             &[],
         ),
         Err(Some(106))
@@ -320,7 +338,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
             PROGRAM,
             &[],
             bad_accts.clone(),
-            v::encode_init_vault_v3(&ns_bad, DECIDER_PROGRAM.as_array(), TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 0, 100, 200).to_vec(),
+            v::encode_init_vault_v3(&ns_bad, DECIDER_PROGRAM.as_array(), TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 0, 100, 200, 0, 0).to_vec(),
             &[],
         ),
         Err(Some(110))
@@ -331,7 +349,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
             PROGRAM,
             &[],
             bad_accts,
-            v::encode_init_vault_v3(&ns_bad, DECIDER_PROGRAM.as_array(), TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 50, 300, 200).to_vec(),
+            v::encode_init_vault_v3(&ns_bad, DECIDER_PROGRAM.as_array(), TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 50, 300, 200, 0, 0).to_vec(),
             &[],
         ),
         Err(Some(111))
@@ -467,7 +485,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
             &mut b,
             PROGRAM,
             &[],
-            metas(&v::close_consumed_inbox_v3_accounts(*vault.as_array(), *inbox_1.as_array(), *refund_0.as_array())),
+            metas(&v::close_consumed_inbox_v3_accounts(*vault.as_array(), *inbox_1.as_array(), *refund_0.as_array(), *me.as_array())),
             vec![v::OP_CLOSE_CONSUMED_INBOX],
             &[],
         ),
@@ -478,7 +496,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
         &mut b,
         PROGRAM,
         &[],
-        metas(&v::close_consumed_inbox_v3_accounts(*vault.as_array(), *inbox_0.as_array(), *refund_0.as_array())),
+        metas(&v::close_consumed_inbox_v3_accounts(*vault.as_array(), *inbox_0.as_array(), *refund_0.as_array(), *me.as_array())),
         vec![v::OP_CLOSE_CONSUMED_INBOX],
         &[],
     )
@@ -928,6 +946,34 @@ fn vault_v3_spl_and_token2022_auto_reserve_and_fee_on_transfer_tooth() {
         assert_eq!(record.chain, prev);
         assert_eq!(v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().inbox_chain, prev);
     }
+
+    // The mint withholds seven tokens and a separate forced fee goes into the record in lamports.
+    let (paid, _, _) = try_init(&mut b, [0xFC; 32], [0x33; 32], [0x11; 32], [50, 100, 300], 700_000, 0).unwrap();
+    let before = v::VaultV3::from_bytes(&b.get(&paid).data).unwrap();
+    let reserve = at(&[v::RESERVE_V3_SEED, paid.as_ref(), fee_mint.as_ref()]);
+    let inbox = at(&[v::INBOX_V3_SEED, paid.as_ref(), &0u64.to_le_bytes()]);
+    let kind = v::INBOX_KIND_FORCED_PUBLIC_TX;
+    send_lean(
+        &mut b,
+        PROGRAM,
+        &[],
+        metas(&v::enqueue_spl_v3_accounts(
+            *me.as_array(), *paid.as_array(), *inbox.as_array(), *SYSTEM.as_array(),
+            *fee_user_ata.as_array(), *fee_mint.as_array(), *reserve.as_array(), TOKEN_2022,
+        )),
+        v::encode_enqueue_v3(fee_mint.as_array(), 1_000, me.as_array(), &[0xAA; 32], kind, 6, b"forced"),
+        &[],
+    ).unwrap();
+    let account = b.get(&inbox);
+    let (record, _) = v::InboxRecordV3::from_account_bytes(&account.data).unwrap();
+    assert_eq!(record.amount, 993);
+    assert_eq!(word(&b.get(&reserve).data, 64), 993);
+    assert_eq!(word(&b.get(&reserve).data, 170), 7);
+    assert_eq!(account.lamports, b.lean.minimum_balance_for_rent_exemption(account.data.len()) + 700_000);
+    let chain = v::inbox_chain_link_v3(&H, &before.inbox_chain, 0, record.posted_slot, fee_mint.as_array(), 993,
+        me.as_array(), &[0xAA; 32], kind, 6, &record.payload_hash);
+    assert_eq!(record.chain, chain);
+    assert_eq!(v::VaultV3::from_bytes(&b.get(&paid).data).unwrap().inbox_chain, chain);
 }
 
 #[test]
@@ -1179,6 +1225,329 @@ fn vault_v3_wind_out_reclaim_unconsumed_and_escape_frozen_sol_and_spl() {
     .unwrap();
     assert_eq!((word(&b.get(&alice_ata).data, 64), word(&b.get(&reserve).data, 64)), (55_000, 0));
     assert_eq!(v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().sol_reserve, 0);
+}
+
+const COMMITTEE: [u8; 32] = [0x44; 32];
+
+/// A vault with a fee for forced entries, and who uses it. Nobody here pays for a transaction, so that what an account has more or less
+/// afterwards is what the program moved.
+struct Queue {
+    b: Both,
+    vault: Address,
+    fee: u64,
+    /// Enqueues, and pays for records.
+    alice: Keypair,
+    /// Settles.
+    crank: Keypair,
+    /// Has back what an entry's accounts cost.
+    refund: Address,
+}
+
+impl Queue {
+    /// Opened at slot `slot`: a lag of 50 slots, a force window of 100, and wound out after 200.
+    fn new(slot: u64, fee: u64, seal_window_log2: u8) -> Self {
+        let mut b = both();
+        b.clock(slot, 1_000);
+        let (vault, _, _) = try_init(&mut b, [0x5F; 32], COMMITTEE, [1; 32], [50, 100, 200], fee, seal_window_log2).unwrap();
+        let [alice, crank] = [[0xA1; 32], [0xA2; 32]].map(Keypair::new_from_array);
+        let refund = Keypair::new_from_array([0xA3; 32]).pubkey();
+        for k in [alice.pubkey(), crank.pubkey(), refund] {
+            b.put(k, SYSTEM, 5_000_000_000, vec![]);
+        }
+        let q = Queue { b, vault, fee, alice, crank, refund };
+        q.whole();
+        q
+    }
+
+    fn v(&self) -> v::VaultV3 {
+        v::VaultV3::from_bytes(&self.b.get(&self.vault).data).unwrap()
+    }
+    fn lamports(&self, k: &Address) -> u64 {
+        self.b.get(k).lamports
+    }
+    fn rent(&self, len: usize) -> u64 {
+        self.b.lean.minimum_balance_for_rent_exemption(len)
+    }
+    fn entry(&self, seq: u64) -> Address {
+        at(&[v::INBOX_V3_SEED, self.vault.as_ref(), &seq.to_le_bytes()])
+    }
+    fn record(&self, seq: u64) -> (v::InboxRecordV3, Vec<u8>) {
+        let a = self.b.get(&self.entry(seq));
+        let (r, payload) = v::InboxRecordV3::from_account_bytes(&a.data).unwrap();
+        (r, payload.to_vec())
+    }
+
+    /// The vault has its rent and its reserve, and no fee.
+    fn whole(&self) {
+        let v = self.v();
+        assert_eq!(v.forced_fee, self.fee);
+        assert_eq!(self.lamports(&self.vault), self.rent(v::VAULT_V3_LEN) + v.sol_reserve);
+    }
+
+    /// `alice` enqueues `amount` lamports.
+    fn enqueue(&mut self, kind: u32, amount: u64, payload: &[u8]) -> Result<u64, Option<u64>> {
+        let alice = self.alice.insecure_clone();
+        let entry = self.entry(self.v().inbox_seq);
+        let accounts = v::enqueue_sol_v3_accounts(*alice.pubkey().as_array(), *self.vault.as_array(), *entry.as_array(), *SYSTEM.as_array());
+        let recipient = if kind == v::INBOX_KIND_FORCED_PUBLIC_TX { *alice.pubkey().as_array() } else { [0xBB; 32] };
+        let data = v::encode_enqueue_v3(&[0; 32], amount, self.refund.as_array(), &recipient, kind, 0, payload);
+        send_lean(&mut self.b, PROGRAM, &[], metas(&accounts), data, &[&alice])
+    }
+
+    /// `crank` settles a batch that takes the entries before `to`, behind the instructions `before`.
+    fn settle(&mut self, to: u64, before: &[Instruction]) -> Result<u64, Option<u64>> {
+        let ix = self.settle_ix(to);
+        let crank = self.crank.insecure_clone();
+        send_lean(&mut self.b, PROGRAM, before, ix.accounts, ix.data, &[&crank])
+    }
+    fn settle_ix(&mut self, to: u64) -> Instruction {
+        let s = self.v();
+        let mut post_root = s.state_root;
+        post_root[0] += 1;
+        let waiting = |seq: u64| if seq < s.inbox_seq { self.entry(seq) } else { self.vault };
+        let stmt = v::SettleStatementV3 {
+            instance_id: *self.vault.as_array(),
+            pre_root: s.state_root,
+            post_root,
+            next_committee_or_enc_update: [0; 32],
+            exits_merkle_root: [0; 32],
+            exits_count: 0,
+            exits_sol_total: 0,
+            proved_committee_root: s.committee_root,
+            consumed_inbox_chain: if to == s.consumed_seq { [0; 32] } else if to == s.inbox_seq { s.inbox_chain } else { self.record(to - 1).0.chain },
+            consumed_to: to,
+            l1_ref_slot: s.last_l1_ref_slot,
+        };
+        let receipt = Address::new_from_array([0x69; 32]);
+        let boundary = if to > s.consumed_seq { waiting(to - 1) } else { self.vault };
+        let outbox = at(&[v::OUTBOX_V3_SEED, self.vault.as_ref(), &s.batch_seq.to_le_bytes()]);
+        let accounts = metas(&v::settle_v3_accounts(
+            *self.crank.pubkey().as_array(),
+            *self.vault.as_array(),
+            *receipt.as_array(),
+            *outbox.as_array(),
+            *SYSTEM.as_array(),
+            *boundary.as_array(),
+            *waiting(to).as_array(),
+        ));
+        self.b.put(receipt, DECIDER_PROGRAM, 10_000_000, stmt.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], &[0x6A; 32]).to_vec());
+        Instruction { program_id: PROGRAM, accounts, data: vec![v::OP_SETTLE] }
+    }
+
+    /// Close the record of entry `seq`, which a settlement took. `taker` has its fee.
+    fn close_ix(&self, seq: u64, taker: Address) -> Instruction {
+        let accounts = v::close_consumed_inbox_v3_accounts(*self.vault.as_array(), *self.entry(seq).as_array(), *self.refund.as_array(), *taker.as_array());
+        Instruction { program_id: PROGRAM, accounts: metas(&accounts), data: vec![v::OP_CLOSE_CONSUMED_INBOX] }
+    }
+    fn close(&mut self, seq: u64, taker: Address) -> Result<u64, Option<u64>> {
+        let ix = self.close_ix(seq, taker);
+        send_lean(&mut self.b, PROGRAM, &[], ix.accounts, ix.data, &[])
+    }
+    /// Give the lamports of entry `seq` back, which no settlement took.
+    fn reclaim(&mut self, seq: u64) -> Result<u64, Option<u64>> {
+        let accounts = v::reclaim_unconsumed_sol_v3_accounts(*self.vault.as_array(), *self.entry(seq).as_array(), *self.refund.as_array());
+        send_lean(&mut self.b, PROGRAM, &[], metas(&accounts), vec![v::OP_RECLAIM_UNCONSUMED_INBOX], &[])
+    }
+}
+
+fn legacy_public_msg(payer: &Address, tail: &[u8]) -> Vec<u8> {
+    let mut msg = vec![1u8, 0, 0, 1];
+    msg.extend_from_slice(payer.as_array());
+    msg.extend_from_slice(tail);
+    msg
+}
+
+#[test]
+fn a_forced_entry_pays_a_fee_into_its_record_and_who_closes_that_has_it() {
+    const F: u64 = 700_000;
+    let mut b = both();
+    let windows = [50, 100, 200];
+    assert_eq!(try_init(&mut b, [0x5E; 32], COMMITTEE, [1; 32], windows, v::MAX_FORCED_FEE_V3 + 1, 0), Err(Some(114)));
+    assert_eq!(try_init(&mut b, [0x5E; 32], COMMITTEE, [1; 32], windows, 0, v::MAX_SEAL_WINDOW_LOG2_V3 + 1), Err(Some(115)));
+    let (limit, _, _) = try_init(&mut b, [0x5E; 32], COMMITTEE, [1; 32], windows, 1 << 32, 8).unwrap();
+    let initialized = v::VaultV3::from_bytes(&b.get(&limit).data).unwrap();
+    assert_eq!((initialized.forced_fee, initialized.seal_window_log2), (1 << 32, 8));
+
+    let mut q = Queue::new(100, F, 0);
+    let (alice, crank, refund) = (q.alice.pubkey(), q.crank.pubkey(), q.refund);
+    let entries = [
+        (v::INBOX_KIND_DEPOSIT, 5_000_000),
+        (v::INBOX_KIND_FORCED_PUBLIC_TX, 1_000_000),
+        (v::INBOX_KIND_FORCED_FLOW_ORDER, 0),
+        (v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 2_000_000),
+        (v::INBOX_KIND_DEPOSIT, 3_000_000),
+        (v::INBOX_KIND_FORCED_PUBLIC_TX, 4_000_000),
+    ];
+    let body = legacy_public_msg(&alice, b"what it says");
+    let rent = q.rent(v::INBOX_V3_HEADER_LEN + body.len());
+    let mut reserve = 0;
+    for (seq, (kind, amount)) in (0..).zip(entries) {
+        let had = q.lamports(&alice);
+        q.enqueue(kind, amount, &body).unwrap();
+        let fee = if kind == v::INBOX_KIND_DEPOSIT { 0 } else { F };
+        assert_eq!((q.lamports(&q.entry(seq)), had - q.lamports(&alice)), (rent + fee, amount + rent + fee), "entry {seq}");
+        let (r, payload) = q.record(seq);
+        assert_eq!((r.kind, r.amount, &payload[..]), (kind, amount, &body[..]));
+        reserve += amount;
+        assert_eq!(q.v().sol_reserve, reserve);
+        q.whole();
+    }
+
+    // A settlement takes the first three. It pays nobody, and until it is there their records stay.
+    assert_eq!(q.close(1, crank), Err(Some(505)));
+    let had = q.lamports(&crank);
+    q.settle(3, &[]).unwrap();
+    assert_eq!(q.lamports(&crank), had);
+    q.whole();
+    // Whoever closes a forced entry's record has its fee, and who paid for the record has the rent.
+    for not in [q.vault, q.entry(1)] {
+        assert_eq!(q.close(1, not), Err(Some(503)));
+    }
+    let mut unwritten = q.close_ix(1, crank);
+    unwritten.accounts[3].is_writable = false;
+    assert_eq!(send_lean(&mut q.b, PROGRAM, &[], unwritten.accounts.clone(), unwritten.data.clone(), &[]), Err(Some(507)));
+    unwritten.accounts.pop();
+    assert_eq!(send_lean(&mut q.b, PROGRAM, &[], unwritten.accounts, unwritten.data, &[]), Err(Some(500)));
+    let had = [crank, refund].map(|k| q.lamports(&k));
+    q.close(1, crank).unwrap();
+    assert_eq!([crank, refund].map(|k| q.lamports(&k)), [had[0] + F, had[1] + rent]);
+    assert!(q.b.lean.get_account(&q.entry(1)).is_none());
+    // They may be one account.
+    q.close(2, refund).unwrap();
+    assert_eq!([crank, refund].map(|k| q.lamports(&k)), [had[0] + F, had[1] + 2 * rent + F]);
+    // A deposit's record has no fee to take.
+    q.close(0, crank).unwrap();
+    assert_eq!([crank, refund].map(|k| q.lamports(&k)), [had[0] + F, had[1] + 3 * rent + F]);
+
+    // The settler closes its batch's records behind the settlement in one transaction: a record is a fee.
+    let had = [crank, refund].map(|k| q.lamports(&k));
+    let settle = q.settle_ix(6);
+    let last = q.close_ix(5, crank);
+    let who = q.crank.insecure_clone();
+    let before = [settle, q.close_ix(3, crank), q.close_ix(4, crank)];
+    let units = send_lean(&mut q.b, PROGRAM, &before, last.accounts, last.data, &[&who]).unwrap();
+    println!("a settlement and three records closed: {units} units");
+    assert_eq!([crank, refund].map(|k| q.lamports(&k)), [had[0] + 2 * F, had[1] + 3 * rent]);
+    assert_eq!((q.v().consumed_seq, q.v().sol_reserve), (6, reserve));
+    q.whole();
+}
+
+#[test]
+fn a_frozen_vault_gives_the_fee_of_a_forced_entry_back() {
+    const F: u64 = 700_000;
+    let mut q = Queue::new(100, F, 0);
+    let alice = q.alice.insecure_clone();
+    let refund = q.refund;
+    let pub_msg = legacy_public_msg(&alice.pubkey(), b"a message");
+    q.enqueue(v::INBOX_KIND_DEPOSIT, 5_000_000, b"").unwrap();
+    q.enqueue(v::INBOX_KIND_FORCED_PUBLIC_TX, 1_000_000, &pub_msg).unwrap();
+    q.enqueue(v::INBOX_KIND_FORCED_FLOW_ORDER, 0, b"").unwrap();
+    // A forced entry of tokens pays its fee in lamports.
+    let [mint, theirs, back] = [[0x31; 32], [0x32; 32], [0x33; 32]].map(Address::new_from_array);
+    let reserve = at(&[v::RESERVE_V3_SEED, q.vault.as_ref(), mint.as_ref()]);
+    let token = Address::new_from_array(TOKEN);
+    q.b.put(mint, token, 10_000_000, make_mint_bytes(&[0x99; 32], 1_000_000, 6));
+    q.b.put(theirs, token, 10_000_000, make_token_bytes(&mint, &alice.pubkey(), 900));
+    q.b.put(back, token, 10_000_000, make_token_bytes(&mint, &refund, 0));
+    let eight = v::enqueue_spl_v3_accounts(
+        *alice.pubkey().as_array(), *q.vault.as_array(), *q.entry(3).as_array(), *SYSTEM.as_array(),
+        *theirs.as_array(), *mint.as_array(), *reserve.as_array(), TOKEN,
+    );
+    let held = q.lamports(&q.vault);
+    let data = v::encode_enqueue_v3(mint.as_array(), 900, refund.as_array(), &[0xBB; 32], v::INBOX_KIND_FORCED_PUBLIC_TX, 6, b"tokens");
+    send_lean(&mut q.b, PROGRAM, &[], metas(&eight), data, &[&alice]).unwrap();
+    assert_eq!((q.lamports(&q.vault), word(&q.b.get(&reserve).data, 64)), (held, 900));
+
+    assert_eq!(q.reclaim(1), Err(Some(16)));
+    q.b.clock(301, 1_301);
+    for (seq, amount, says, fee) in [(1, 1_000_000, pub_msg.len(), F), (0, 5_000_000, 0, 0), (2, 0, 0, F)] {
+        let had = q.lamports(&refund);
+        q.reclaim(seq).unwrap();
+        assert_eq!(q.lamports(&refund) - had, amount + q.rent(v::INBOX_V3_HEADER_LEN + says) + fee, "entry {seq}");
+        assert!(q.v().frozen && q.b.lean.get_account(&q.entry(seq)).is_none());
+        q.whole();
+    }
+    let seven = v::reclaim_unconsumed_spl_v3_accounts(
+        *q.vault.as_array(), *q.entry(3).as_array(), *refund.as_array(), *reserve.as_array(), *mint.as_array(), *back.as_array(), TOKEN,
+    );
+    let had = q.lamports(&refund);
+    send_lean(&mut q.b, PROGRAM, &[], metas(&seven), vec![v::OP_RECLAIM_UNCONSUMED_INBOX], &[]).unwrap();
+    assert_eq!((q.lamports(&refund) - had, word(&q.b.get(&back).data, 64)), (q.rent(v::INBOX_V3_HEADER_LEN + 6) + F, 900));
+    assert_eq!(q.v().sol_reserve, 0);
+    q.whole();
+}
+
+#[test]
+fn a_sealed_entry_names_the_window_of_its_slot_and_the_vaults_epoch() {
+    // Slot 6,410 is of window 100 of 64 slots, which ends with slot 6,463.
+    let mut q = Queue::new(6_410, 1_000, 6);
+    let names = |window: u64, epoch: u64| [&window.to_le_bytes()[..], &epoch.to_le_bytes(), b"sealed"].concat();
+    let sealed = v::INBOX_KIND_FORCED_EPOCH_ENVELOPE;
+    q.enqueue(sealed, 0, &names(100, 0)).unwrap();
+    assert_eq!(q.record(0).1, names(100, 0));
+    for window in [99, 101, 6_410, 0, u64::MAX] {
+        assert_eq!(q.enqueue(sealed, 0, &names(window, 0)), Err(Some(233)), "window {window}");
+    }
+    assert_eq!(q.enqueue(sealed, 0, &names(100, 1)), Err(Some(234)));
+    assert_eq!(q.enqueue(sealed, 0, &names(100, 0)[..15]), Err(Some(232)));
+    assert_eq!(q.enqueue(sealed, 0, b""), Err(Some(232)));
+    q.enqueue(sealed, 0, &names(100, 0)[..16]).unwrap();
+    // No other kind is asked.
+    let alice = q.alice.pubkey();
+    for kind in [v::INBOX_KIND_DEPOSIT, v::INBOX_KIND_FORCED_PUBLIC_TX, v::INBOX_KIND_FORCED_FLOW_ORDER] {
+        if kind == v::INBOX_KIND_FORCED_PUBLIC_TX {
+            q.enqueue(kind, 0, &legacy_public_msg(&alice, &names(99, 1))).unwrap();
+            q.enqueue(kind, 0, &legacy_public_msg(&alice, b"short")).unwrap();
+        } else {
+            q.enqueue(kind, 0, &names(99, 1)).unwrap();
+            q.enqueue(kind, 0, b"short").unwrap();
+        }
+    }
+    // It is the epoch that the vault is in.
+    q.b.vault_put(v::V3_EPOCH, &7u64.to_le_bytes());
+    assert_eq!(q.enqueue(sealed, 0, &names(100, 0)), Err(Some(234)));
+    q.b.clock(6_463, 1_000);
+    q.enqueue(sealed, 0, &names(100, 7)).unwrap();
+    // One slot later the same instruction is too late.
+    q.b.clock(6_464, 1_000);
+    assert_eq!(q.enqueue(sealed, 0, &names(100, 7)), Err(Some(233)));
+    q.enqueue(sealed, 0, &names(101, 7)).unwrap();
+    q.whole();
+
+    // A vault without a window asks nothing of a sealed entry.
+    let mut q = Queue::new(6_410, 1_000, 0);
+    for payload in [names(99, 1), b"short".to_vec(), vec![]] {
+        q.enqueue(sealed, 0, &payload).unwrap();
+    }
+    q.whole();
+}
+
+/// The bytes of a transaction of Solana's old form with one signature, as `tipped_tx` of the node counts them.
+fn transaction_bytes(payer: &Keypair, ixs: &[Instruction]) -> usize {
+    let tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &[payer], Default::default());
+    1 + 64 * tx.signatures.len() + tx.message_data().len()
+}
+
+#[test]
+fn a_sealed_payload_of_3584_bytes_goes_in_one_transaction() {
+    let mut q = Queue::new(6_410, 1_000, 6);
+    let mut payload = vec![0x5A; v::MAX_INBOX_V3_PAYLOAD];
+    payload[..16].copy_from_slice(&[100u64.to_le_bytes(), 0u64.to_le_bytes()].concat());
+    let units = q.enqueue(v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0, &payload).unwrap();
+    assert_eq!(q.record(0).1, payload);
+
+    // As a user sends it: one signature, a limit on units, and the entry.
+    let who = q.alice.insecure_clone();
+    let accounts = v::enqueue_sol_v3_accounts(*who.pubkey().as_array(), *q.vault.as_array(), *q.entry(1).as_array(), *SYSTEM.as_array());
+    let mut data = v::encode_enqueue_v3(&[0; 32], 0, q.refund.as_array(), &[0xBB; 32], v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0, &payload);
+    let limit = Instruction { program_id: COMPUTE_BUDGET, accounts: vec![], data: [&[2u8][..], &1_400_000u32.to_le_bytes()].concat() };
+    let entry = Instruction { program_id: PROGRAM, accounts: metas(&accounts), data: data.clone() };
+    let bytes = transaction_bytes(&who, &[limit, entry]);
+    println!("an enqueue of 3,584 bytes: {bytes} bytes, {units} units");
+    assert!(bytes <= 4_096, "{bytes} bytes");
+
+    data.push(0);
+    assert_eq!(send_lean(&mut q.b, PROGRAM, &[], metas(&accounts), data, &[&who]), Err(Some(201)));
 }
 
 #[test]

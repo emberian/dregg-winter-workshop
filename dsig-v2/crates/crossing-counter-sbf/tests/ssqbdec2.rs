@@ -245,6 +245,8 @@ fn ssqbwir1_honest_settle_vault_node_and_negative_controls() {
             10,
             20,
             100,
+            0,
+            0,
         );
         let init_accts = vault::init_vault_v3_accounts(
             *authority.pubkey().as_array(),

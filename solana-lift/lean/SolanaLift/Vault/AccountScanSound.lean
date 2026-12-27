@@ -126,7 +126,7 @@ def Q.rel (n old new : Nat) : Q → Prop
   | .minus => new + n = old
   | .up => old ≤ new
 
-/-- The lamports are no less than the rent of 416 bytes, as this run was told it, and the reserve. -/
+/-- The lamports are no less than the vault rent, as this run was told it, and the reserve. -/
 def Covered (S : Runtime) (m : GuestMem) (a : Nat) : Prop :=
   ∃ per, RentSaid S per ∧ ((.ofNat vaultV3Len + 128) * per).toNat + num m (a + resAt) ≤ num m (a + aLamports)
 
@@ -957,7 +957,8 @@ theorem store_ok (F : Fits P Γ) (I : Inv P Γ s m) {S : Runtime} {fs : List Stm
             simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.or_eq_true]
             exact h2.imp Nat.ble_eq_true_of_le Nat.ble_eq_true_of_le))
         simp only [amounts, List.mem_cons, List.not_mem_nil, or_false] at mv
-        rcases mv with rfl | rfl
+        rcases mv with rfl | rfl | rfl
+        · exact one _ (by decide) (by decide)
         · exact one _ (by decide) (by decide)
         · exact one _ (by decide) (by decide)
       exact ⟨pay.trans (same.trans vv).symm, by rw [same, vv]; rfl⟩

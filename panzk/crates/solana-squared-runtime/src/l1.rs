@@ -923,6 +923,11 @@ pub trait L1Rpc: Send + Sync {
         let _ = (key, most);
         Ok(vec![])
     }
+    /// Finalized, succeeded transactions that named `key` along with their block slot and observed SPL/Token-2022 reserve balance deltas.
+    /// Used only as an untrusted candidate source whose output is authenticated against finalized `VaultV3.inbox_chain`.
+    fn finalized_naming(&self, _key: &Pubkey, _most: usize) -> Result<Vec<FinalizedTx>, String> {
+        Ok(vec![])
+    }
     /// Send transactions that nothing waits for.
     fn submit_unwatched(&self, txs: &[VersionedTransaction]) {
         txs.iter().for_each(|tx| drop(self.submit(tx)));
@@ -941,6 +946,15 @@ pub enum Until {
     Block { ahead: usize, behind: usize },
     /// That each is confirmed.
     Confirmed,
+}
+
+/// Finalized transaction returned by [`L1Rpc::finalized_naming`], including any net SPL/Token-2022
+/// token balance increases (`post - pre`) observed in transaction metadata for static account indices.
+#[derive(Clone, Debug)]
+pub struct FinalizedTx {
+    pub slot: u64,
+    pub tx: VersionedTransaction,
+    pub token_deltas: BTreeMap<usize, u64>,
 }
 
 /// What came of several transactions.
@@ -981,6 +995,8 @@ pub struct VaultClient<R> {
     proven_by: Vec<u8>,
     /// Keys of proofs that are sealed, by the program and the digest. Held while one is written, so that it is written once.
     keys: Mutex<BTreeMap<(Address, [u8; 32]), Pubkey>>,
+    /// Durable archive of epoch key descriptors and consumed inbox records (authenticated against finalized L1 before use).
+    pub(crate) inbox_archive: Arc<clean::FinalizedInboxArchive>,
     /// The slab verifier's program, where L1 is shown the proofs about private notes.
     verifier: Option<Address>,
     /// The accounts in which this payer has such proofs checked, or had, each with its program; `None` before L1 was asked for those of an earlier process ([`Self::begins_with`]).
@@ -1031,7 +1047,15 @@ impl<R: L1Rpc> VaultClient<R> {
             sealer: manifest.sealer()?.map(Pubkey::new_from_array),
             proven_by: manifest.execution.keys()?.concat(),
             keys: Mutex::new(BTreeMap::new()),
+            inbox_archive: Arc::new(clean::FinalizedInboxArchive::default()),
         })
+    }
+
+    /// Attach a durable finalized inbox & epoch-key descriptor archive (for example loaded from certified batch
+    /// ZODA payloads, `After` checkpoints, or disk WAL) for replay across `close_consumed`.
+    pub fn with_inbox_archive(mut self, archive: Arc<clean::FinalizedInboxArchive>) -> Self {
+        self.inbox_archive = archive;
+        self
     }
 
     /// What the account has that pays for this client's transactions. `None`: it only observes.
@@ -2871,6 +2895,50 @@ impl L1Rpc for HttpRpc {
         let listed = self.call("getSignaturesForAddress", json!([key.to_string(), { "limit": most, "commitment": "confirmed" }]))?;
         let one = |s: &Value| self.transaction(&s["signature"]).map(|(tx, _)| tx);
         listed.as_array().ok_or("getSignaturesForAddress: not a list")?.iter().map(one).collect()
+    }
+
+    fn finalized_naming(&self, key: &Pubkey, most: usize) -> Result<Vec<FinalizedTx>, String> {
+        let listed = self.call("getSignaturesForAddress", json!([key.to_string(), { "limit": most, "commitment": "finalized" }]))?;
+        let mut out = Vec::new();
+        let config = json!({ "encoding": "base64", "commitment": "finalized", "maxSupportedTransactionVersion": 1 });
+        for s in listed.as_array().ok_or("getSignaturesForAddress: not a list")? {
+            if !s["err"].is_null() {
+                continue;
+            }
+            let t = self.call("getTransaction", json!([&s["signature"], &config]))?;
+            if t.is_null() || !t["meta"]["err"].is_null() {
+                continue;
+            }
+            let slot = t["slot"].as_u64().or_else(|| s["slot"].as_u64()).ok_or("getTransaction: no slot")?;
+            let bytes = t["transaction"][0].as_str().and_then(|b| BASE64.decode(b).ok()).ok_or("getTransaction: no transaction")?;
+            let mut pre: BTreeMap<usize, u64> = BTreeMap::new();
+            if let Some(arr) = t["meta"]["preTokenBalances"].as_array() {
+                for b in arr {
+                    if let (Some(idx), Some(amt)) = (
+                        b["accountIndex"].as_u64().and_then(|n| usize::try_from(n).ok()),
+                        b["uiTokenAmount"]["amount"].as_str().and_then(|a| a.parse::<u64>().ok()),
+                    ) {
+                        pre.insert(idx, amt);
+                    }
+                }
+            }
+            let mut token_deltas = BTreeMap::new();
+            if let Some(arr) = t["meta"]["postTokenBalances"].as_array() {
+                for b in arr {
+                    if let (Some(idx), Some(post)) = (
+                        b["accountIndex"].as_u64().and_then(|n| usize::try_from(n).ok()),
+                        b["uiTokenAmount"]["amount"].as_str().and_then(|a| a.parse::<u64>().ok()),
+                    ) {
+                        let before = pre.get(&idx).copied().unwrap_or(0);
+                        if post >= before {
+                            token_deltas.insert(idx, post - before);
+                        }
+                    }
+                }
+            }
+            out.push(FinalizedTx { slot, tx: decode_transaction(&bytes)?, token_deltas });
+        }
+        Ok(out)
     }
 
     fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {

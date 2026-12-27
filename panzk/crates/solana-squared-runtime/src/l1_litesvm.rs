@@ -46,6 +46,7 @@ struct Landed {
     /// The transaction, who it names, what the programs it called called in turn, and when it landed.
     tx: Vec<u8>,
     named: Vec<Pubkey>,
+    token_deltas: BTreeMap<usize, u64>,
     pre_balances: Vec<u64>,
     post_balances: Vec<u64>,
     inner: Value,
@@ -125,18 +126,39 @@ impl Svm {
         }
         let slot = self.slot();
         let (bytes, named) = (encode_transaction(&tx)?, tx.message.static_account_keys().to_vec());
+        const TOKEN_2022_ID: Pubkey = Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+        let token_amount = |svm: &LiteSVM, k: &Pubkey| -> Option<u64> {
+            let a = svm.get_account(k)?;
+            if (a.owner == TOKEN || a.owner == TOKEN_2022_ID) && a.data.len() >= 72 {
+                Some(u64::from_le_bytes(a.data[64..72].try_into().ok()?))
+            } else {
+                None
+            }
+        };
+        let pre_tokens: Vec<Option<u64>> = named.iter().map(|k| token_amount(&self.svm, k)).collect();
         let pre_balances: Vec<u64> = named.iter().map(|k| self.svm.get_account(k).map_or(0, |a| a.lamports)).collect();
         let (meta, err) = match self.svm.send_transaction(tx) {
             Ok(meta) => (meta, None),
             Err(e) => (e.meta, Some(format!("{:?}", e.err))),
         };
+        let mut token_deltas = BTreeMap::new();
+        if err.is_none() {
+            for (idx, (k, pre)) in named.iter().zip(pre_tokens.into_iter()).enumerate() {
+                if let Some(post) = token_amount(&self.svm, k) {
+                    let before = pre.unwrap_or(0);
+                    if post >= before {
+                        token_deltas.insert(idx, post - before);
+                    }
+                }
+            }
+        }
         let post_balances: Vec<u64> = named.iter().map(|k| self.svm.get_account(k).map_or(0, |a| a.lamports)).collect();
         // One that was turned away before it ran took no fee and may be sent again.
         if meta.signature == signature {
             let one = |i: &solana_message::compiled_instruction::CompiledInstruction| json!({ "programIdIndex": i.program_id_index, "accounts": i.accounts, "data": bs58::encode(&i.data).into_string() });
             let inner = meta.inner_instructions.iter().enumerate().filter(|(_, l)| !l.is_empty()).map(|(n, l)| json!({ "index": n, "instructions": l.iter().map(|i| one(&i.instruction)).collect::<Vec<_>>() })).collect();
             let at = self.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
-            self.remember(signature, Landed { slot, err: err.clone(), units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: bytes, named, pre_balances, post_balances, inner, at });
+            self.remember(signature, Landed { slot, err: err.clone(), units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: bytes, named, token_deltas, pre_balances, post_balances, inner, at });
         }
         err.map_or(Ok((signature, meta.compute_units_consumed)), Err)
     }
@@ -154,7 +176,7 @@ impl Svm {
         self.fresh_blockhash();
         let slot = self.slot();
         let meta = self.svm.airdrop(to, lamports).map_err(|e| format!("{:?}", e.err))?;
-        let landed = Landed { slot, err: None, units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: vec![], named: vec![], pre_balances: vec![], post_balances: vec![], inner: Value::Null, at: 0 };
+        let landed = Landed { slot, err: None, units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: vec![], named: vec![], token_deltas: BTreeMap::new(), pre_balances: vec![], post_balances: vec![], inner: Value::Null, at: 0 };
         self.remember(meta.signature, landed);
         Ok(meta.signature)
     }
@@ -395,6 +417,18 @@ impl L1Rpc for LiteSvmRpc {
     fn naming(&self, key: &Pubkey, most: usize) -> Result<Vec<VersionedTransaction>, String> {
         let l = self.lock()?;
         l.order.iter().rev().filter_map(|s| l.landed.get(s)).filter(|t| t.named.contains(key) && !t.tx.is_empty()).take(most).map(|t| decode_transaction(&t.tx)).collect()
+    }
+
+    fn finalized_naming(&self, key: &Pubkey, most: usize) -> Result<Vec<FinalizedTx>, String> {
+        let l = self.lock()?;
+        l.order
+            .iter()
+            .rev()
+            .filter_map(|s| l.landed.get(s))
+            .filter(|t| t.err.is_none() && t.named.contains(key) && !t.tx.is_empty())
+            .take(most)
+            .map(|t| Ok(FinalizedTx { slot: t.slot, tx: decode_transaction(&t.tx)?, token_deltas: t.token_deltas.clone() }))
+            .collect()
     }
 
     fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {

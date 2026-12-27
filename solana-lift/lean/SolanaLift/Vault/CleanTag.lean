@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.CleanDispatch
+import SolanaLift.Vault.CleanLife
 import SolanaLift.Vault.Inline
 
 /-! # The seven handlers preserve the opcode word
@@ -521,7 +521,7 @@ theorem init_checked : checked initVault (pointers 3) = true := by decide +kerne
 theorem enqueue_checked : checked enqueue (pointers 3) = true := by decide +kernel
 theorem settle_checked : checked settle (pointers 4) = true := by decide +kernel
 theorem claim_checked : checked claimExit (pointers 4) = true := by decide +kernel
-theorem close_checked : checked closeConsumedInbox (pointers 3) = true := by decide +kernel
+theorem close_checked : checked closeConsumedInbox (pointers 4) = true := by decide +kernel
 theorem reclaim_checked : checked reclaimUnconsumedInbox (pointers 3) = true := by decide +kernel
 theorem escape_checked : checked escapeFrozen (pointers 5) = true := by decide +kernel
 
@@ -534,6 +534,7 @@ theorem Dispatched.tag {S : Runtime} {g₀ g m : GuestMem} {op c D l : Nat} {A L
     (count : 3 ≤ c ∧ (op = opClaimExit → 4 ≤ c) ∧ (op = opSettle → 7 ≤ c) ∧
       (op = opEscapeFrozen → 6 ≤ c) ∧ (op = opEnqueue → 4 ≤ c)) :
     wd m tagAt = wd g tagAt := by
+  have counts := h.counts B
   have intro3 := Tag.start B count.1 (by decide)
   have done_ : Flat m ∧ Tag.Kept g m := by
     cases h with
@@ -544,7 +545,9 @@ theorem Dispatched.tag {S : Runtime} {g₀ g m : GuestMem} {op c D l : Nat} {A L
       exact checked_ok T (Tag.start B (j := 4) (by omega) (by decide)) settle_checked r
     | claimExit r =>
       exact checked_ok T (Tag.start B (count.2.1 rfl) (by decide)) claim_checked r
-    | closeConsumedInbox r => exact checked_ok T intro3 close_checked r
+    | closeConsumedInbox r =>
+      have : c = 4 := List.mem_singleton.mp counts
+      exact checked_ok T (Tag.start B (j := 4) (by omega) (by decide)) close_checked r
     | reclaimUnconsumedInbox r => exact checked_ok T intro3 reclaim_checked r
     | escapeFrozen r =>
       have := count.2.2.2.1 rfl

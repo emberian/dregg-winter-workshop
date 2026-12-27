@@ -55,6 +55,37 @@ pub enum Commands {
     /// Run one round of Flow epoch key generation or resharing with other operators.
     #[command(subcommand)]
     FlowCeremony(flow_ceremony::Action),
+    /// Seal a forced L1 kind-3 entry to the vault's current clock window (`seal_window_log2 in 1..=8`)
+    /// using `seal_l1_window_ticket` and enqueue it on Solana L1.
+    SealWindow {
+        /// Network manifest (`network.toml`) with Clean v3.1 `[custody]` settings.
+        #[arg(long)]
+        network: PathBuf,
+        /// Solana payer keypair JSON file funding the inbox PDA rent + `V3_FORCED_FEE`.
+        #[arg(long)]
+        payer: PathBuf,
+        /// JSON file holding the certified [`crate::l1::clean::EpochKeyDescriptor::Windowed`] pinned to `VaultV3.epoch_enc_key_hash`.
+        #[arg(long)]
+        descriptor: PathBuf,
+        /// JSON file holding the committee's window ticket columns (`[{"member", "slab_id", "ticket_j", "u_hex", "path_hex"}]`).
+        #[arg(long)]
+        columns: PathBuf,
+        /// Plaintext payload file to seal (e.g. signed `MempoolAction` JSON).
+        #[arg(long)]
+        plaintext: PathBuf,
+        /// Optional L2 recipient (32-byte hex; defaults to payer pubkey).
+        #[arg(long)]
+        recipient: Option<String>,
+        /// Optional lamport deposit amount alongside the sealed entry.
+        #[arg(long, default_value_t = 0)]
+        amount: u64,
+        /// Optional refund address (32-byte hex; defaults to payer pubkey).
+        #[arg(long)]
+        refund: Option<String>,
+        /// Optional Solana RPC URL override (defaults to `network.toml`'s `l1_rpc_url`).
+        #[arg(long)]
+        rpc_url: Option<String>,
+    },
     /// Quote or submit a claims escrow settlement. Pass one --receipt
     /// PUBKEY_HEX:SIGNATURE_HEX per account in quote order for submission.
     PolytopeSettle {
@@ -214,6 +245,12 @@ pub enum Commands {
         /// Optional Robinhood Chain (`4663`) JSON-RPC endpoint for `--demo-cohort`.
         #[arg(long)]
         robinhood_rpc_url: Option<String>,
+        /// Optional lamports a forced L1 inbox entry (`kind >= 1`) pays into its record for whoever closes it (`0..=2^32`).
+        #[arg(long, default_value_t = 0)]
+        forced_fee: u64,
+        /// Optional clock-window exponent (`0` = untimed legacy envelopes; `1..=8` = `Clock::slot >> seal_window_log2` window tickets).
+        #[arg(long, default_value_t = 0)]
+        seal_window_log2: u8,
         /// Where the anchors of the latest slots of Solana's mainnet are, 64 in a row or more, for `--demo-cohort`: its market on SOL is opened on them, and not without.
         #[arg(long)]
         solana_anchors_url: Option<String>,
@@ -578,6 +615,12 @@ pub enum LocalnetAction {
         /// Optional Robinhood Chain (`4663`) JSON-RPC endpoint for `--demo-cohort`.
         #[arg(long)]
         robinhood_rpc_url: Option<String>,
+        /// Optional lamports a forced L1 inbox entry (`kind >= 1`) pays into its record for whoever closes it (`0..=2^32`).
+        #[arg(long, default_value_t = 0)]
+        forced_fee: u64,
+        /// Optional clock-window exponent (`0` = untimed legacy envelopes; `1..=8` = `Clock::slot >> seal_window_log2` window tickets).
+        #[arg(long, default_value_t = 0)]
+        seal_window_log2: u8,
         /// Where the anchors of the latest slots of Solana's mainnet are, 64 in a row or more, for `--demo-cohort`: its market on SOL is opened on them, and not without.
         #[arg(long)]
         solana_anchors_url: Option<String>,
@@ -600,6 +643,7 @@ impl LocalnetAction {
         let LocalnetAction::Up {
             dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
             demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
+            forced_fee, seal_window_log2,
             no_agent,
         } = self
         else {
@@ -638,6 +682,8 @@ impl LocalnetAction {
             public_url,
             demo_cohort,
             relayer,
+            forced_fee,
+            seal_window_log2,
             ..named
         })
     }
@@ -732,6 +778,72 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
     match cli.command {
         Commands::Program(action) => action.run(),
         Commands::FlowCeremony(action) => action.run(),
+        Commands::SealWindow { network, payer, descriptor, columns, plaintext, recipient, amount, refund, rpc_url } => {
+            use crate::l1::clean::EpochKeyDescriptor;
+            use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketColumn;
+            #[derive(Deserialize)]
+            struct ColumnWire {
+                member: usize,
+                slab_id: u32,
+                ticket_j: u32,
+                u_hex: String,
+                path_hex: Vec<String>,
+            }
+            use solana_signer::Signer as _;
+            let mut m = NetworkManifest::load(&network)?;
+            if let Some(url) = rpc_url {
+                m.l1_rpc_url = url;
+            }
+            let payer_kp = crate::config::load_solana_keypair(&payer)?;
+            let client = SolanaRpcL1Client::from_manifest(&m, Some(&payer), None)?;
+            let desc: EpochKeyDescriptor = serde_json::from_slice(
+                &fs::read(&descriptor).map_err(|e| format!("read descriptor {}: {e}", descriptor.display()))?,
+            )
+            .map_err(|e| format!("parse descriptor: {e}"))?;
+            let raw_cols: Vec<ColumnWire> = serde_json::from_slice(
+                &fs::read(&columns).map_err(|e| format!("read columns {}: {e}", columns.display()))?,
+            )
+            .map_err(|e| format!("parse columns: {e}"))?;
+            let cols: Vec<SingleUseTicketColumn> = raw_cols
+                .into_iter()
+                .map(|c| {
+                    let u_bytes = hex::decode(c.u_hex.trim()).map_err(|e| format!("column u_hex: {e}"))?;
+                    let path = c
+                        .path_hex
+                        .iter()
+                        .map(|h| crate::config::decode_hex_exact::<32>("column path", h))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok::<_, String>(SingleUseTicketColumn {
+                        member: c.member,
+                        slab_id: c.slab_id,
+                        ticket_j: c.ticket_j,
+                        u_bytes,
+                        path,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let plain = fs::read(&plaintext).map_err(|e| format!("read plaintext {}: {e}", plaintext.display()))?;
+            let to = match recipient {
+                Some(h) => crate::config::decode_hex_exact::<32>("recipient", &h)?,
+                None => payer_kp.pubkey().to_bytes(),
+            };
+            let back = refund
+                .as_deref()
+                .map(|h| crate::config::decode_hex_exact::<32>("refund", h))
+                .transpose()?;
+            let seed = fresh_secret()?;
+            let (seq, window, payload) = client.seal_window_ticket_with_descriptor(&desc, &cols, to, amount, back, &plain, &seed, None)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "seq": seq,
+                    "window": window,
+                    "epoch": desc.epoch(),
+                    "payload_bytes": payload.len(),
+                })
+            );
+            Ok(())
+        }
         Commands::PolytopeSettle { at, escrow, quote, receipt, only, legacy } => {
             use crate::claims::{Act, LegacyPosition, Receipt};
             use crate::markets::{MarketAct, MarketQuote};
@@ -756,7 +868,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
@@ -820,6 +932,8 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 relays,
                 demo_cohort,
                 relayer,
+                forced_fee,
+                seal_window_log2,
                 ..KeygenOptions::new(out_dir)
             }, false, defer_flow)?;
             println!("vault     {}", made.manifest.vault_address_hex);
@@ -1173,6 +1287,10 @@ pub struct KeygenOptions {
     pub chains: crate::chains::ChainsConfig,
     /// Optional `[relayer]` configuration attached to the light-client node when chain markets are enabled.
     pub relayer: Option<crate::chain_relayer::RelayerConfig>,
+    /// Optional lamports a forced L1 inbox entry (`kind >= 1`) pays into its record (`0..=2^32`).
+    pub forced_fee: u64,
+    /// Optional clock-window exponent (`0` = untimed legacy envelopes; `1..=8` = window tickets).
+    pub seal_window_log2: u8,
     /// Enable `(t, N)` zero-depth-leak clamped price-only dark clearing on the flow pool.
     pub zero_leak_clearing: bool,
     /// Single-use dealer-split preprocessing slots stocked per threshold roster when `zero_leak_clearing == true`.
@@ -1232,6 +1350,8 @@ impl KeygenOptions {
             demo_cohort: false,
             chains: Default::default(),
             relayer: None,
+            forced_fee: 0,
+            seal_window_log2: 0,
             zero_leak_clearing: false,
             zero_leak_slots: 4,
         }
@@ -1867,6 +1987,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             escape_circuit,
             epoch_key_hash: pin("SOLANA_SQUARED_EPOCH_KEY_HASH")?,
             force_window: manifest.lease_slots.min(manifest.wind_slots / 2).max(1),
+            forced_fee: o.forced_fee,
+            seal_window_log2: o.seal_window_log2,
             crossing: if manifest.programs.is_empty() { None } else { Some(program("SOLANA_SQUARED_CROSSING_PROGRAM_ID", "crossing.key")?) },
             escape_verifier,
         };
@@ -2179,6 +2301,8 @@ pub struct LocalnetOptions {
     pub chains: crate::chains::ChainsConfig,
     /// Optional `[relayer]` config for the light-client node.
     pub relayer: Option<crate::chain_relayer::RelayerConfig>,
+    pub forced_fee: u64,
+    pub seal_window_log2: u8,
 }
 
 impl LocalnetOptions {
@@ -2216,6 +2340,8 @@ impl LocalnetOptions {
             demo_cohort: false,
             chains: Default::default(),
             relayer: None,
+            forced_fee: 0,
+            seal_window_log2: 0,
         }
     }
 }
@@ -2508,6 +2634,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             demo_cohort: o.demo_cohort,
             chains: o.chains.clone(),
             relayer: o.relayer.clone(),
+            forced_fee: o.forced_fee,
+            seal_window_log2: o.seal_window_log2,
             ..made
         })?;
     }

@@ -110,6 +110,8 @@ export async function verifiedWindow(wallet: Pick<Reader, "core">, n: Network, n
   wallet.core.call({ snapshot: { anchor: n.anchor, vault: n.vault, now: String(Math.floor(Date.now() / 1000)), window } });
   return s;
 }
+/** The account of a vault that settles by proofs, `VAULT_V3_LEN` of the wire. No other vault is so long. */
+export const CLEAN_VAULT_BYTES = 424;
 const SOL = "00".repeat(32);
 const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";

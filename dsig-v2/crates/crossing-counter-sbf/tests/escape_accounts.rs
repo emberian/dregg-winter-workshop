@@ -110,7 +110,7 @@ impl Net {
         n.svm.warp_to_slot(100);
         let ix = v::encode_init_vault_v3(
             &[0x77; 32], &[0xD0; 32], &[0xD1; 32], &v::settle_vk_hash_v3(&H, &[0xD0; 32], &[1; 32], vault.as_array()),
-            &v::escape_vk_hash_v3(&H, PROGRAM.as_array(), &pinned_name(&H, &pins()), vault.as_array()), &[0x55; 32], &[0xEE; 32], &root, 50, 100, WIND,
+            &v::escape_vk_hash_v3(&H, PROGRAM.as_array(), &pinned_name(&H, &pins()), vault.as_array()), &[0x55; 32], &[0xEE; 32], &root, 50, 100, WIND, 0, 0,
         );
         n.send(vec![], VAULT_PROGRAM, metas(&v::init_vault_v3_accounts(*me.as_array(), *vault.as_array(), [0; 32])), ix.to_vec(), &[]).unwrap();
         let entry = Address::find_program_address(&[v::INBOX_V3_SEED, vault.as_ref(), &0u64.to_le_bytes()], &VAULT_PROGRAM).0;

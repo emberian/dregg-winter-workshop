@@ -313,12 +313,15 @@ fn qax_128_unequal_stake_clean_settle_atomic_rotation() {
         } else {
             l.settle_receipt(at, &frame).unwrap();
         }
-        // The settlement has one signature, of its payer, and no Ed25519 instruction beside it.
+        // The settlement has one signature, of its payer, and no Ed25519 instruction beside it;
+        // it atomically bundles OP_CLOSE_CONSUMED_INBOX ([5]) for the consumed inbox record beside OP_SETTLE and ComputeBudget.
         let tx = l.rpc.naming(&l.vault(), 1).unwrap().pop().unwrap();
         assert_eq!(tx.signatures.len(), 1);
         assert!(!tx.message.static_account_keys().contains(&ED25519));
-        assert_eq!(tx.message.instructions().len(), 2);
+        assert_eq!(tx.message.instructions().len(), 3);
         assert_eq!(tx.message.instructions()[0].data, ix.data);
+        assert_eq!(tx.message.instructions()[1].data, [dsig_solana_wire::bridge_vault::OP_CLOSE_CONSUMED_INBOX]);
+        assert!(l.account(&l.record(INBOX, seq)).unwrap().is_none());
         l.close_receipt(at).unwrap();
         let after = l.head().unwrap();
         assert_eq!((after.batch, after.consumed, after.state), (seq + 1, seq + 1, frame.statement.post_root));

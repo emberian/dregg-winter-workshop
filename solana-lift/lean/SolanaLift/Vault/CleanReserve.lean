@@ -26,8 +26,9 @@ def Zero32At (g : GuestMem) (p : Nat) : Prop := ∀ j, j < 4 → wd g (p + 8 * j
 /-- Neither has changed. -/
 def Untouched (g m : GuestMem) (a : Nat) : Prop := reserveOf m a = reserveOf g a ∧ lamportsOf m a = lamportsOf g a
 
-/-- The places of the accounts that an instruction pays: the recipient and the opener of a claim, who has a record's rent and refund, and the recipient of an escape. -/
-def payees (op : Nat) : List Nat := if op = opClaimExit then [2, 3] else if op = opCloseConsumedInbox ∨ op = opReclaimUnconsumedInbox then [2] else if op = opEscapeFrozen then [4] else []
+/-- The places of the accounts that an instruction pays: the recipient and the opener of a claim, who has a record's rent and refund, who has the fee of a forced entry that was taken, and the recipient of an escape. -/
+def payees (op : Nat) : List Nat :=
+  if op = opClaimExit ∨ op = opCloseConsumedInbox then [2, 3] else if op = opReclaimUnconsumedInbox then [2] else if op = opEscapeFrozen then [4] else []
 
 /-- The place of the vault that the instruction is for. -/
 def vaultPlace (op : Nat) : Nat := if op = opClaimExit ∨ op = opCloseConsumedInbox ∨ op = opReclaimUnconsumedInbox then 0 else 1
@@ -86,8 +87,8 @@ theorem claim_others : ([4, 5, 8].all fun c => ends (pay c none [0] none_ [] [])
 theorem claim_books : ([4, 5, 8].all fun c => ends (pay c (some 0) [] (.ix cxAmount) [(isCall, true)] []) statements Clean.claimExit paid &&
     (ends (pay c (some 0) [] (.ix cxAmount) [(isCall, false), (exitSol, true)] []) statements Clean.claimExit paid &&
       ends (pay c (some 0) [] (.ix cxAmount) [(isCall, false), (exitSol, false)] []) statements Clean.claimExit (isQ .same .same))) = true := by decide +kernel
-theorem close_books : (ends (pay 3 none [] none_ [] []) statements Clean.closeConsumedInbox noLess && (ends (pay 3 none [2] none_ [] []) statements Clean.closeConsumedInbox (isQ .same .same) &&
-    ends (pay 3 (some 0) [] none_ [] []) statements Clean.closeConsumedInbox (isQ .same .same))) = true := by decide +kernel
+theorem close_books : (ends (pay 4 none [] none_ [] []) statements Clean.closeConsumedInbox noLess && (ends (pay 4 none [2, 3] none_ [] []) statements Clean.closeConsumedInbox (isQ .same .same) &&
+    ends (pay 4 (some 0) [] none_ [] []) statements Clean.closeConsumedInbox (isQ .same .same))) = true := by decide +kernel
 theorem reclaim_others : ([3, 7].all fun c => ends (pay c none [0] none_ [] []) statements Clean.reclaimUnconsumedInbox noLess && ends (pay c none [0, 2] none_ [] []) statements Clean.reclaimUnconsumedInbox (isQ .same .same)) = true := by
   decide +kernel
 theorem reclaim_books : ([3, 7].all fun c => ends (pay c (some 0) [] (.old 1 (aData + inAmount)) [(recordSol, true)] [(1, aData + inAmount)]) statements Clean.reclaimUnconsumedInbox (isQ .minus .minus) &&
@@ -304,15 +305,22 @@ theorem clean_vault_sol_reserve_accounting_sound (H : AccountScan.Calls S) (B : 
     simp only [Bool.and_eq_true] at bk
     refine ⟨fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun _ e => ?_, fun e => (by cases e), fun e => (by cases e), fun ne => ?_⟩
     · exact still r bk.2.2 (selfs (by decide) e) nobody (fun _ h => (by cases h)) ix_amt
-    · by_cases p : A i = A 2
+    · by_cases p : A i = A 2 ∨ A i = A 3
       · obtain ⟨s, q, h1, h2, -⟩ := go r bk.1 (fun _ q => (by cases q)) nobody (fun _ h => (by cases h)) ix_amt
         obtain ⟨e1, e2⟩ := of_decide_eq_true q
         rw [e1] at h1
         refine ⟨h1, ?_⟩
         rcases e2 with e2 | e2 <;> rw [e2] at h2
         · exact .inl h2
-        · exact .inr ⟨⟨2, List.mem_singleton_self _, p⟩, h2⟩
-      · have := still r bk.2.1 (fun _ q => (by cases q)) (fun j hj _ => by cases List.mem_singleton.1 hj; exact fun e => p e.symm) (fun _ h => (by cases h)) ix_amt
+        · refine .inr ⟨?_, h2⟩
+          rcases p with p | p
+          · exact ⟨2, by decide, p⟩
+          · exact ⟨3, by decide, p⟩
+      · have := still r bk.2.1 (fun _ q => (by cases q)) (fun j hj _ e => by
+            simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+            rcases hj with rfl | rfl
+            · exact p (.inl e.symm)
+            · exact p (.inr e.symm)) (fun _ h => (by cases h)) ix_amt
         exact ⟨this.1, .inl this.2⟩
   | reclaimUnconsumedInbox r =>
     have c1 : 1 < c := by simp only [accountCounts, opReclaimUnconsumedInbox, List.mem_cons, List.not_mem_nil, or_false] at hc; omega

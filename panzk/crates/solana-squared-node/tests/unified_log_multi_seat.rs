@@ -910,7 +910,7 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     l.rpc.give_dregg(m, &payer, 5000).unwrap();
     let init = l.head().unwrap();
     assert_eq!(init.epoch_key_hash, pk.key_hash());
-    assert_eq!(data(&l, vault).len(), 416);
+    assert_eq!(data(&l, vault).len(), v::VAULT_V3_LEN);
 
     // Encrypt before the first entry even exists. It will land at index 2.
     let plaintext = b"l1-censorship-free-order";
@@ -1041,9 +1041,11 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
         (1, 3, 4, frame.statement.l1_ref_slot)
     );
     assert!(l.close_consumed(3).is_err());
+    // Atomic SETTLE + OP_CLOSE_CONSUMED_INBOX already closed consumed inbox entries 0..3
+    // inside the SettleExternal transaction and refunded their rent.
     for i in 0..3 {
-        l.close_consumed(i).unwrap();
         assert!(l.inbox_record(i).is_err());
+        assert!(l.close_consumed(i).is_err());
     }
     let unchanged = l.settlement_frame([0x72; 32], &[], 3, None).unwrap();
     assert_eq!(unchanged.statement.consumed_inbox_chain, [0; 32]);

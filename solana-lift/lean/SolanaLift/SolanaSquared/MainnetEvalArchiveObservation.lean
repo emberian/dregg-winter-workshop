@@ -5,17 +5,17 @@ import SolanaLift.SolanaSquared.MainnetEvalSettledRuntime
 /-!
 # Reading the single native deposit of the approved-batch exercise
 
-`read` accepts a 2544-byte observation of the first batch at the inbox
+`read` accepts a 2568-byte observation of the first batch at the inbox
 tip. The six 32-byte names are program, vault, verifier, circuit, record
 and receipt. Compare them to independently supplied names. Next come the
 256 statement bytes and five account snapshots. Each holds owner (32),
 lamports (8, little endian), and the indicated data bytes. Only the first
 448 bytes of the receipt are included, even on a larger verifier account.
 
-* 448, 904, 1360: the vault before enqueue, before settle and after settle
-  (416 data bytes each).
-* 1816: record zero after enqueue (200 data bytes, no payload).
-* 2056: the verifier receipt before settlement (448 data bytes).
+* 448, 912, 1376: the vault before enqueue, before settle and after settle
+  (424 data bytes each).
+* 1840: record zero after enqueue (200 data bytes, no payload).
+* 2080: the verifier receipt before settlement (448 data bytes).
 
 This checks consistency of the bytes, including recomputing the link.
 It does not authenticate the observation, check a proof, establish the
@@ -62,8 +62,10 @@ def words (b : ByteArray) (o : Nat) :=
   (List.range 32).map fun i => (Svm.loadLE64 b (o + 8*i) 8).toNat
 
 def decode (b : ByteArray) : Batch :=
-  ⟨words b 192, account b 448 vaultV3Len, account b 904 vaultV3Len, account b 1360 vaultV3Len,
-    account b 1816 inboxHeaderLen, account b 2056 receiptMinLen⟩
+  ⟨words b 192, account b 448 vaultV3Len, account b (448 + 40 + vaultV3Len) vaultV3Len,
+    account b (448 + 2 * (40 + vaultV3Len)) vaultV3Len,
+    account b (448 + 3 * (40 + vaultV3Len)) inboxHeaderLen,
+    account b (448 + 3 * (40 + vaultV3Len) + 40 + inboxHeaderLen) receiptMinLen⟩
 
 def Batch.record (x : Batch) : Record :=
   let w := fun o => (Svm.loadLE64 x.entry.data o 8).toBitVec
@@ -129,7 +131,7 @@ private def amountsOK (x : Batch) :=
 /-- One exact format. Truncation and trailing data are both rejected
 before the first account read. -/
 def read (n : Names) (b : ByteArray) : Option Batch :=
-  if b.size = 2544 ∧ names b = n then
+  if b.size = 2568 ∧ names b = n then
     let x := decode b
     if headers n x && receiptOK n x && native x && inboxOK x && stateOK x && amountsOK x
     then some x else none
@@ -139,7 +141,7 @@ section
 variable {n : Names} {b : ByteArray} {x : Batch}
 
 private theorem tests (h : read n b = some x) :
-    b.size = 2544 ∧ names b = n ∧ decode b = x ∧ headers n x = true ∧ receiptOK n x = true ∧
+    b.size = 2568 ∧ names b = n ∧ decode b = x ∧ headers n x = true ∧ receiptOK n x = true ∧
       native x = true ∧ inboxOK x = true ∧ stateOK x = true ∧ amountsOK x = true := by
   unfold read at h
   split at h
@@ -157,7 +159,7 @@ private theorem tests (h : read n b = some x) :
 /-- A successful read ties the full statement to the receipt and the
 accounting to actual offsets, including a fresh one-element inbox link. -/
 theorem accepted (h : read n b = some x) :
-    b.size = 2544 ∧ names b = n ∧ decode b = x ∧
+    b.size = 2568 ∧ names b = n ∧ decode b = x ∧
     words x.receipt.data 136 = x.stmt ∧ x.stmt.length = 32 ∧
     (frameOf x.stmt).vault = n.vault ∧
     (frameOf x.stmt).pre = four x.old.data v3StateRoot ∧
@@ -190,7 +192,7 @@ theorem checkpoint (h : read n b = some x) {acct : Acc} (sx : Sound acct)
   obtain ⟨owner, len, magic⟩ := heads.1.1.1
   obtain ⟨paid, seq, cur, _⟩ := of_decide_eq_true tip
   obtain ⟨z, hz, lt⟩ := seen.len
-  have lenZ : z = 416 := UInt64.toNat_inj.mp (lt.trans len)
+  have lenZ : z = .ofNat vaultV3Len := UInt64.toNat_inj.mp (lt.trans len)
   obtain ⟨l, hl, val⟩ := seen.lamports
   refine ⟨⟨?_, hz.trans (congrArg some lenZ), ?_⟩, ?_, ?_, ?_⟩
   · rw [← owner]; exact (seen.own_iff _).mpr rfl
@@ -332,7 +334,7 @@ private def sample : ByteArray :=
   let vault (bal root batch total : Nat) (tip : ByteArray) (cursor reserve : Nat) :=
     block 1 ++ u64le bal ++ "SSQVAULT".toUTF8 ++ zeros 192 ++ block 11 ++ zeros 32 ++
     block (.ofNat root) ++ zeros 8 ++ u64le batch ++ u64le total ++ tip ++ u64le cursor ++
-    zeros 40 ++ u64le reserve ++ zeros 8
+    zeros 40 ++ u64le reserve ++ zeros 16
   expected ++ stmt ++ vault 5000000 9 0 0 (zeros 32) 0 0 ++
     vault 6500000 9 0 1 link 0 1500000 ++ vault 6500000 10 1 1 link 1 1500000 ++
     block 1 ++ u64le 5000000 ++ "SSQINBOX".toUTF8 ++ body ++ link ++
@@ -340,10 +342,10 @@ private def sample : ByteArray :=
 
 #guard (readPinned expected sample).isSome
 #guard (readPinned (expected.set! 0 9) sample).isNone
-#guard (readPinned expected (sample.extract 0 2543)).isNone
+#guard (readPinned expected (sample.extract 0 2567)).isNone
 #guard (readPinned expected (sample ++ zeros 8)).isNone
 -- Change a posted slot, the new cursor, a statement byte and the last guard byte.
-#guard [1872, 1752, 192, 2543].all fun i => (readPinned expected (sample.set! i 99)).isNone
+#guard [1896, 1768, 192, 2567].all fun i => (readPinned expected (sample.set! i 99)).isNone
 
 end Control
 

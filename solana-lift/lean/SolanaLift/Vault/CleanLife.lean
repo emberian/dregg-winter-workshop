@@ -41,7 +41,7 @@ def accountCounts : Nat → List Nat
   | 2 => [4, 8]
   | 3 => [7]
   | 4 => [4, 5, 8]
-  | 5 => [3]
+  | 5 => [4]
   | 6 => [3, 7]
   | 7 => [6, 10]
   | _ => []
@@ -53,7 +53,7 @@ theorem Dispatched.counts (h : Dispatched S g m op) (B : Began g₀ g c A L D l)
   | enqueue r => exact allowed_count B [4, 8] (by decide) (err := 200) r
   | settle r => exact allowed_count B [7] (by decide) (err := 300) r
   | claimExit r => exact allowed_count B [4, 5, 8] (by decide) (err := 400) r
-  | closeConsumedInbox r => exact allowed_count B [3] (by decide) (err := 500) r
+  | closeConsumedInbox r => exact allowed_count B [4] (by decide) (err := 500) r
   | reclaimUnconsumedInbox r => exact allowed_count B [3, 7] (by decide) (err := 600) r
   | escapeFrozen r => exact allowed_count B [6, 10] (by decide) (err := 700) r
 

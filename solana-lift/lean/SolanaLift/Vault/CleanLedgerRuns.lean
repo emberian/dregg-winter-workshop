@@ -7,7 +7,8 @@ import SolanaLift.Vault.OneRuntime
 
 A runtime that hashes everything to one digest, finds one address and answers no invocation. It is one that the theorems about a vault's accounts are of (`flat_calls`). On it `Clean.main` is run, by
 its own evaluator, from the bytes of an input: a settlement that takes two inbox entries, a claim of lamports whose recipient is also the outbox's opener, given twice, a refund out of a frozen vault, and the
-closing of a record that was taken. Of the vault in it are read, before and after: the first word of the state root, the batches, the consumed cursor, the reserve and the lamports.
+closing of a record that was taken, with the fee of a forced entry going to who closes it. Of the vault in it are read, before and after: the first word of the state root, the batches, the consumed cursor, the reserve and
+the lamports.
 -/
 
 namespace SolanaLift.Vault.Clean.Runs
@@ -112,13 +113,16 @@ def ran (as : List Given) (ix : List UInt8) (i : Nat) : Option (List UInt64 × L
 def b32 (x : UInt8) : List UInt8 := List.replicate 32 x
 def z (n : Nat) : List UInt8 := List.replicate n 0
 
-/-- A vault with the state root of ones, 9 batches, `reserve` lamports set aside, 4 entries taken of 6. -/
-def vaultData (reserve : UInt64) (frozen : UInt8) : List UInt8 :=
+/-- A vault with the state root of ones, 9 batches, `reserve` lamports set aside, 4 entries taken of 6, where a forced entry pays `fee`. -/
+def vaultWith (reserve : UInt64) (frozen : UInt8) (fee : UInt64) : List UInt8 :=
   leB 8 (word "SSQVAULT") ++ b32 11 ++ b32 12 ++ b32 13 ++ z 32 ++ b32 7 ++ b32 7 ++ b32 14 ++ z 32 ++ b32 1 ++ leB 8 0 ++ leB 8 9 ++ leB 8 6 ++ b32 15 ++ leB 8 4 ++ leB 8 100 ++ leB 8 100 ++ leB 8 50 ++ leB 8 60 ++
-    leB 8 1000000 ++ leB 8 reserve ++ [254, frozen] ++ z 6
-#guard (vaultData 0 0).length = 416
+    leB 8 1000000 ++ leB 8 reserve ++ [254, frozen] ++ z 6 ++ leB 8 fee
+def vaultData (reserve : UInt64) (frozen : UInt8) : List UInt8 := vaultWith reserve frozen 0
+#guard (vaultData 0 0).length = 424
 
 def vault (reserve lamports : UInt64) (frozen : UInt8) : Given := .acc false true (b32 21) pidB lamports (vaultData reserve frozen)
+/-- The same vault where a forced entry pays 7 lamports. -/
+def feeVault (reserve lamports : UInt64) (frozen : UInt8) : Given := .acc false true (b32 21) pidB lamports (vaultWith reserve frozen 7)
 def wallet (k : UInt8) : Given := .acc true true (b32 k) (z 32) 1000 []
 
 /-- A receipt that takes the two entries and moves the root to twos. -/
@@ -137,20 +141,35 @@ def claim (amount : UInt64) : List UInt8 := [4] ++ leB 8 8 ++ leB 8 0 ++ z 32 ++
 
 -- A claim of 1000 lamports, whose recipient is the opener too: the vault has 1000 less, and its reserve stays.
 #guard ran [vault 500 9000000 0, outbox, wallet 40, .again 2] (claim 1000) 0 = some ([0x0101010101010101, 9, 4, 500, 9000000], [0x0101010101010101, 9, 4, 500, 8999000])
--- The rent of 416 bytes is 3786240 here: a claim that would leave less than that and the reserve is refused.
-#guard ran [vault 500 3787740 0, outbox, wallet 40, .again 2] (claim 1000) 0 = some ([0x0101010101010101, 9, 4, 500, 3787740], [0x0101010101010101, 9, 4, 500, 3786740])
-#guard ran [vault 500 3787739 0, outbox, wallet 40, .again 2] (claim 1000) 0 = none
+-- The rent of 424 bytes is 3841920 here: a claim that would leave less than that and the reserve is refused.
+#guard ran [vault 500 3843420 0, outbox, wallet 40, .again 2] (claim 1000) 0 = some ([0x0101010101010101, 9, 4, 500, 3843420], [0x0101010101010101, 9, 4, 500, 3842420])
+#guard ran [vault 500 3843419 0, outbox, wallet 40, .again 2] (claim 1000) 0 = none
 -- A claim to the vault itself is refused.
 #guard ran [vault 500 9000000 0, outbox, .again 0, wallet 40] (claim 1000) 0 = none
 
-def record (seq amount : UInt64) : Given := .acc false true (b32 7) pidB 2000 (leB 8 (word "SSQINBOX") ++ leB 8 seq ++ leB 8 0 ++ z 32 ++ leB 8 amount ++ b32 41 ++ z 104)
+/-- A record of `kind` that holds 2000 lamports: its rent, and the fee where the entry is forced. -/
+def recordOf (seq amount : UInt64) (kind : UInt8) : Given :=
+  .acc false true (b32 7) pidB 2000 (leB 8 (word "SSQINBOX") ++ leB 8 seq ++ leB 8 0 ++ z 32 ++ leB 8 amount ++ b32 41 ++ z 32 ++ [kind] ++ z 71)
+def record (seq amount : UInt64) : Given := recordOf seq amount 0
+#guard match record 4 300 with | .acc _ _ _ _ _ d => d.length = 200 | _ => false
 
 -- A refund of 300 lamports out of a frozen vault: the reserve and the lamports are both 300 less.
 #guard ran [vault 500 9000000 1, record 4 300, wallet 41] [6] 0 = some ([0x0101010101010101, 9, 4, 500, 9000000], [0x0101010101010101, 9, 4, 200, 8999700])
 #guard ran [vault 500 9000000 1, record 4 501, wallet 41] [6] 0 = none
+-- A forced entry that no settlement took goes back whole: who is to have it back has the 300 lamports and all 2000 of the record, its fee among them.
+#guard ran [feeVault 500 9000000 1, recordOf 4 300 1, wallet 41] [6] 2 = some ([0, 0, 0, 0, 1000], [0, 0, 0, 0, 3300])
 -- The record of an entry that was taken goes to who is to have it back, and the vault stays.
-#guard ran [vault 500 9000000 0, record 3 300, wallet 41] [5] 0 = some ([0x0101010101010101, 9, 4, 500, 9000000], [0x0101010101010101, 9, 4, 500, 9000000])
-#guard ran [vault 500 9000000 0, record 4 300, wallet 41] [5] 0 = none
+#guard ran [vault 500 9000000 0, record 3 300, wallet 41, wallet 42] [5] 0 = some ([0x0101010101010101, 9, 4, 500, 9000000], [0x0101010101010101, 9, 4, 500, 9000000])
+#guard ran [vault 500 9000000 0, record 4 300, wallet 41, wallet 42] [5] 0 = none
+-- Of a forced entry that was taken, the fourth account has the fee of 7 lamports and who is to have the record back the other 1993; the vault stays.
+#guard ran [feeVault 500 9000000 0, recordOf 3 300 1, wallet 41, wallet 42] [5] 3 = some ([0, 0, 0, 0, 1000], [0, 0, 0, 0, 1007])
+#guard ran [feeVault 500 9000000 0, recordOf 3 300 1, wallet 41, wallet 42] [5] 2 = some ([0, 0, 0, 0, 1000], [0, 0, 0, 0, 2993])
+#guard ran [feeVault 500 9000000 0, recordOf 3 300 1, wallet 41, wallet 42] [5] 0 = some ([0x0101010101010101, 9, 4, 500, 9000000], [0x0101010101010101, 9, 4, 500, 9000000])
+-- A deposit pays no fee: the fourth account has nothing of its record.
+#guard ran [feeVault 500 9000000 0, record 3 300, wallet 41, wallet 42] [5] 3 = some ([0, 0, 0, 0, 1000], [0, 0, 0, 0, 1000])
+-- The fee does not go to the vault, and with three accounts nothing is closed.
+#guard ran [feeVault 500 9000000 0, recordOf 3 300 1, wallet 41, .again 0] [5] 0 = none
+#guard ran [feeVault 500 9000000 0, recordOf 3 300 1, wallet 41] [5] 0 = none
 
 #assert_std_axioms flat_calls
 

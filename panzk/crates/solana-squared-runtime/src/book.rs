@@ -1024,6 +1024,10 @@ pub struct DeskState {
     pub markets: Option<Markets>,
     /// The members' keys of the epochs after the first.
     pub seats: Seats,
+    /// Self-verifying epoch/window encryption key descriptors committed in certified batches and `After` checkpoints.
+    pub epoch_keys: BTreeMap<u64, crate::l1::clean::EpochKeyDescriptor>,
+    /// Consumed L1 inbox records persisted in certified batches and `After` checkpoints for replay across `close_consumed`.
+    pub consumed_inbox: BTreeMap<u64, crate::l1::clean::ConsumedInboxRecord>,
 }
 
 /// The committee's seats, as batches have changed them.
@@ -1827,7 +1831,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -2011,7 +2015,7 @@ impl DeskState {
             children, below, contracts, kernel_contracts,
             evm_accounts, evm_circuits, cells,
             window, pending_flow_clean, opened_notes, cleared,
-            markets, seats,
+            markets, seats, epoch_keys, consumed_inbox,
         } = self;
         if seq != &other.seq { return Err("seq"); }
         if inbox_chain != &other.inbox_chain { return Err("inbox_chain"); }
@@ -2088,6 +2092,8 @@ impl DeskState {
         if cleared != &other.cleared { return Err("cleared"); }
         if markets != &other.markets { return Err("markets"); }
         if !seats.same_as(&other.seats) { return Err("seats"); }
+        if epoch_keys != &other.epoch_keys { return Err("epoch_keys"); }
+        if consumed_inbox != &other.consumed_inbox { return Err("consumed_inbox"); }
         Ok(())
     }
 
@@ -2263,6 +2269,17 @@ impl DeskState {
                 w.u64(s.1);
             }
         }
+        if !self.epoch_keys.is_empty() || !self.consumed_inbox.is_empty() {
+            w.u32(u32::MAX - 2);
+            w.u32(self.epoch_keys.len() as u32);
+            for d in self.epoch_keys.values() {
+                w.bytes(&serde_json::to_vec(d).expect("epoch key descriptor is JSON"));
+            }
+            w.u32(self.consumed_inbox.len() as u32);
+            for rec in self.consumed_inbox.values() {
+                w.bytes(&serde_json::to_vec(rec).expect("consumed inbox record is JSON"));
+            }
+        }
         w.bytes(&self.names.to_bytes());
         w.bytes(&self.studio.to_bytes());
         w.opt(self.doors.as_ref(), |w, d| w.bytes(&d.to_bytes()));
@@ -2396,6 +2413,32 @@ impl DeskState {
                 (BTreeMap::new(), BTreeMap::new())
             };
             let seats = Seats { slot_windows, keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, without, used, steps, fault_bounds, stakes };
+            let (epoch_keys, consumed_inbox) = if r.0.starts_with(&(u32::MAX - 2).to_le_bytes()) {
+                r.u32()?;
+                let n_keys = r.u32()? as usize;
+                if n_keys > crate::l1::clean::MAX_PERSISTED_EPOCH_KEYS {
+                    return None;
+                }
+                let epoch_keys: BTreeMap<u64, crate::l1::clean::EpochKeyDescriptor> = (0..n_keys)
+                    .map(|_| {
+                        let d: crate::l1::clean::EpochKeyDescriptor = serde_json::from_slice(r.slice(MOST)?).ok()?;
+                        (d.vault() == env.instance && d.key_hash().is_ok()).then_some((d.epoch(), d))
+                    })
+                    .collect::<Option<_>>()?;
+                let n_recs = r.u32()? as usize;
+                if n_recs > crate::l1::clean::MAX_PERSISTED_CONSUMED_INBOX {
+                    return None;
+                }
+                let consumed_inbox: BTreeMap<u64, crate::l1::clean::ConsumedInboxRecord> = (0..n_recs)
+                    .map(|_| {
+                        let rec: crate::l1::clean::ConsumedInboxRecord = serde_json::from_slice(r.slice(MOST)?).ok()?;
+                        (rec.payload.len() <= dsig_solana_wire::bridge_vault::MAX_INBOX_V3_PAYLOAD).then_some((rec.seq, rec))
+                    })
+                    .collect::<Option<_>>()?;
+                (epoch_keys, consumed_inbox)
+            } else {
+                (BTreeMap::new(), BTreeMap::new())
+            };
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -2412,10 +2455,10 @@ impl DeskState {
             };
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
             let pool = (pool, proved_pool);
-            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, trades, seats, names, studio, doors, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
         };
-        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, names, studio, doors, markets };
+        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
             s.opened_notes = opened;
             let mut sh = Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?;
@@ -6112,6 +6155,23 @@ fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, 
     state.seats.take_steps(env, pre.seq, &public.step_keys);
     state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given, public.tickets_without.map(|w| (w, &public.silent_words[..])), &public.open_tickets);
     state.seats.take_window(public.slot_window.as_ref());
+    if let Some(desc) = &public.epoch_key_descriptor
+        && desc.vault() == env.instance
+        && desc.key_hash().is_ok()
+    {
+        state.epoch_keys.insert(desc.epoch(), desc.clone());
+        while state.epoch_keys.len() > crate::l1::clean::MAX_PERSISTED_EPOCH_KEYS {
+            state.epoch_keys.pop_first();
+        }
+    }
+    for rec in &public.consumed_inbox {
+        if rec.payload.len() <= dsig_solana_wire::bridge_vault::MAX_INBOX_V3_PAYLOAD {
+            state.consumed_inbox.insert(rec.seq, rec.clone());
+            while state.consumed_inbox.len() > crate::l1::clean::MAX_PERSISTED_CONSUMED_INBOX {
+                state.consumed_inbox.pop_first();
+            }
+        }
+    }
     state.made = if idle.orders.is_empty() {
         script.follows_public(&pre.made, h, flow, Some(public.with_items(&public.items)))
     } else {

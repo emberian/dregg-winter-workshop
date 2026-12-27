@@ -210,6 +210,8 @@ impl ProgHarness {
             50,
             100,
             WIND,
+            0,
+            0,
         );
         h.send_as(&h.payer.insecure_clone(), VAULT_PROGRAM, metas(&v::init_vault_v3_accounts(*me.as_array(), *vault.as_array(), [0; 32])), ix.to_vec(), &[]).unwrap();
 

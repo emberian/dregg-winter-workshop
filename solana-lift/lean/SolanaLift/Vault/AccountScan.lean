@@ -112,7 +112,7 @@ structure St where
   lam : Q := .same
   /-- The amount is zero. -/
   zero : Bool := false
-  /-- The amount is zero, or the lamports cover the rent of 416 bytes and the reserve. -/
+  /-- The amount is zero, or the lamports cover the vault rent and the reserve. -/
   covered : Bool := false
   deriving DecidableEq, Repr
 
@@ -239,7 +239,7 @@ def write (P : Asked) (s : St) (hw : List (Nat × Nat)) (aw : List Part) : Optio
   if inHeap_ hw && misses P s aw && spares s aw && lengthsStay aw then some (s.after P hw aw) else none
 
 /-- The words that say how much an instruction of the System program moves. -/
-def amounts : List E := [at_ cAmount, at_ cNeed]
+def amounts : List E := [at_ cAmount, at_ cNeed, at_ cForcedFee]
 
 /-- The amount in the instruction that is laid out. -/
 def paying : E := .ld .b8 (lit ixData) 4
@@ -263,8 +263,8 @@ def withPut (s' : St) (w : MemWidth) (j r : Nat) (h : Option HV) : St :=
   | none => s'
 
 def biggest : E := .lit 0xffffffffffffffff
-/-- What an account of 416 bytes needs. -/
-def rent416 : E := least (lit vaultV3Len)
+/-- Rent for the current vault layout. -/
+def vaultRent : E := least (lit vaultV3Len)
 
 /-- A write of the lamports or the reserve of the watched account, or of one that may be it. `x` is where the account begins. -/
 def special (P : Asked) (s : St) (j : Nat) (x : E) (o : Nat) (v : E) : Option St :=
@@ -281,7 +281,7 @@ def special (P : Asked) (s : St) (j : Nat) (x : E) (o : Nat) (v : E) : Option St
           let r : E := .ld .b8 x resAt
           some { s' with
             lam := .minus
-            covered := s.zero || (s.held.contains (⟨.le, .bin .add rent416 r, v⟩, true) && s.held.contains (⟨.le, rent416, .bin .sub biggest r⟩, true) &&
+            covered := s.zero || (s.held.contains (⟨.le, .bin .add vaultRent r, v⟩, true) && s.held.contains (⟨.le, vaultRent, .bin .sub biggest r⟩, true) &&
               decide (cellAt s.cells .b8 perByteAt = some .rent)) }
         else none
       | _ => none

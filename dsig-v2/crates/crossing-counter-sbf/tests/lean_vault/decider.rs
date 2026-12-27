@@ -73,7 +73,7 @@ fn decider_settles_batch_on_vault_node() {
     let escape = v::escape_vk_hash_v3(&H, node::ESCAPE_PROGRAM.as_array(), &[0xE1; 32], vault.as_array());
     let init = v::encode_init_vault_v3(
         &ns, DECIDER_PROGRAM.as_array(), node::TRAMPOLINE_PROGRAM.as_array(),
-        &pin, &escape, &committee, &[0xEE; 32], &pre, 50, 100, 300,
+        &pin, &escape, &committee, &[0xEE; 32], &pre, 50, 100, 300, 0, 0,
     );
     let accounts = v::init_vault_v3_accounts(me.to_bytes(), vault.to_bytes(), SYSTEM.to_bytes());
     send_lean(&mut b, PROGRAM, &[], metas(&accounts), init.to_vec(), &[]).unwrap();

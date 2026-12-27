@@ -21,7 +21,7 @@ set_option maxHeartbeats 3000000
 /-- The same vault header in a world, independent of guest addresses. -/
 structure Header (I : Dg) (x : Acc) : Prop where
   own : x.own I
-  len : x.hw aLen = some 416
+  len : x.hw aLen = some (.ofNat vaultV3Len)
   tag : x.w 0 = some (word "SSQVAULT")
 
 theorem Header.size {I : Dg} {x : Acc} (v : Header I x) : x.len = vaultV3Len := by
@@ -44,7 +44,7 @@ private theorem init_ok : ends (watch 3 true none [] none_) Clean.statements ini
 private theorem enqueue_ok : ([4, 8].all fun c => check c enqueue 1 (.ix 33) [] false) = true := by decide +kernel
 private theorem settle_ok : check 7 settle 1 (.old 2 (aData + 304)) [(2, aData + 304)] = true := by decide +kernel
 private theorem claim_ok : ([4, 5, 8].all fun c => check c claimExit 0 (.ix cxAmount)) = true := by decide +kernel
-private theorem close_ok : ends (watch 3 true none [] none_) Clean.statements closeConsumedInbox (fun _ => true) = true := by decide +kernel
+private theorem close_ok : ends (watch 4 true none [] none_) Clean.statements closeConsumedInbox (fun _ => true) = true := by decide +kernel
 private theorem reclaim_ok : ([3, 7].all fun c =>
     check c reclaimUnconsumedInbox 0 (.old 1 (aData + inAmount)) [(1, aData + inAmount)]) = true := by decide +kernel
 private theorem escape_ok : ([6, 10].all fun c =>

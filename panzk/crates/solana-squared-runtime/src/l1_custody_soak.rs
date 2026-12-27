@@ -259,6 +259,8 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let boot = || bootstrap_l1_with_verifier(m, vault_program::LEAN, keys, Some(&verifier)).unwrap();
     let l = boot();
     let initialized = l.head().unwrap();
+    // This lifecycle sends unprefixed L1EpochEnvelope bytes and refunds full record rent.
+    assert_eq!((initialized.forced_fee, initialized.seal_window_log2), (0, 0));
     assert_eq!((initialized.lag, initialized.force, initialized.wind), (5, 20, 120));
     let rent = l.balance(&vault).unwrap();
     let trader = |bank: &InMemoryLiteSvmL1| {
@@ -356,6 +358,14 @@ fn exchange_conviction_handover_halt_and_wind_out() {
         }
         let proof = l.prove_decider_settlement(&frame, &circuit, &witness).unwrap();
         let receipt = l.verify_external(&proof, vault::VERIFIED_RECEIPT_V3_MIN_LEN, false).unwrap();
+        let mut pending_rents = Vec::new();
+        for i in before.consumed..to {
+            let pda = l.record(INBOX, i);
+            let refund = l.inbox_record(i).unwrap().refund;
+            let rent = l.account(&pda).unwrap().unwrap().lamports;
+            let before_net = l.balance(&refund).unwrap() + l.rpc.fees_paid(&refund.into());
+            pending_rents.push((i, pda, refund, rent, before_net));
+        }
         if to == 5 {
             assert!(user.execute_action(&L1Action::SettlePending).unwrap() > 0);
         } else {
@@ -364,11 +374,22 @@ fn exchange_conviction_handover_halt_and_wind_out() {
         let settled = l.head().unwrap();
         assert!(l.settle_receipt(receipt, &frame).is_err());
         assert_eq!(l.head().unwrap(), settled);
-        refunded(&l, receipt.into(), l.payer().unwrap().pubkey(), || l.close_receipt(receipt));
-        for i in before.consumed..to {
-            let refund = l.inbox_record(i).unwrap().refund;
-            refunded(&l, l.record(INBOX, i), refund.into(), || l.close_consumed(i));
+        // `settle_receipt` / `SettlePending` atomically closed every consumed inbox record in the SETTLE tx.
+        // Verify atomic rent refunds BEFORE closing `receipt` (whose rent also refunds to `l.payer()`),
+        // accounting for any `Outbox` PDA rent funded by the settler in the same `OP_SETTLE` instruction.
+        let outbox_rent = l.account(&l.record(vault::OUTBOX_V3_SEED, before.batch)).unwrap().map_or(0, |a| a.lamports);
+        let settler = if to == 5 { user.payer().unwrap().pubkey().to_bytes() } else { l.payer().unwrap().pubkey().to_bytes() };
+        let mut expected_refund: BTreeMap<Address, (u64, u64)> = BTreeMap::new();
+        for (_, pda, refund, rent, before_net) in pending_rents {
+            assert!(l.account(&pda).unwrap().is_none(), "consumed inbox {pda} must close atomically with SETTLE");
+            expected_refund.entry(refund).and_modify(|e| e.1 += rent).or_insert((before_net, rent));
         }
+        for (refund, (before_net, total_rent)) in expected_refund {
+            let after_net = l.balance(&refund).unwrap() + l.rpc.fees_paid(&refund.into());
+            let spent_on_outbox = if refund == settler { outbox_rent } else { 0 };
+            assert_eq!(after_net + spent_on_outbox, before_net + total_rent, "atomic rent refund to {refund:?}");
+        }
+        refunded(&l, receipt.into(), l.payer().unwrap().pubkey(), || l.close_receipt(receipt));
         let after = l.head().unwrap();
         assert_eq!((after.batch, after.consumed, after.state), (before.batch + 1, to, post));
         assert_eq!(after.last_inbox_progress_slot, after.last_settle);
@@ -377,8 +398,20 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let payment = ExitLeaf { amount: out.paid[1], recipient: who, decimals: 0, mint: [0; 32], call_hash: [0; 32] };
     let goods = ExitLeaf { amount: out.paid[0], mint, decimals: u64::from(l.token(&mint).unwrap().decimals), ..payment };
     let exits = [payment, goods];
+    // Independent restart control (exact replay-control.diff). Same deterministic test seat and same epoch.
+    let (replayed_key, mut restart) = L1EpochPublicKey::deal(0, 17, &[7, 6, 5, 4, 3], &[0xa1; 32]).unwrap();
+    assert_eq!(replayed_key.key_hash(), pk.key_hash());
+    let expected = l.record_finalized_epoch(2, &mut restart[0]).unwrap();
     let after = settle(3, bytes(&out.after.commitment()), &exits, None);
     assert_eq!((after.epoch, after.epoch_key_hash), (0, pk.key_hash()));
+    assert!(l.account(&l.record(INBOX, 2)).unwrap().is_none());
+    let (_, mut fresh) = L1EpochPublicKey::deal(0, 17, &[7, 6, 5, 4, 3], &[0xa1; 32]).unwrap();
+    eprintln!("REPLAY epoch=0 seq=2 present before close, absent after, trying fresh seat");
+    assert_eq!(l.record_finalized_epoch(2, &mut fresh[0]).expect("replay across close_consumed"), expected);
+    // Cold-restart VaultClient (brand new client, empty RAM, sharing only L1 RPC) also replays across close_consumed!
+    let cold = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap();
+    let (_, mut cold_seat) = L1EpochPublicKey::deal(0, 17, &[7, 6, 5, 4, 3], &[0xa1; 32]).unwrap();
+    assert_eq!(cold.record_finalized_epoch(2, &mut cold_seat[0]).expect("cold restart replay across close_consumed"), expected);
     let had = l.balance(&who).unwrap();
     l.claim_exit(0, &exits, 0, None).unwrap();
     l.claim_exit(0, &exits, 1, Some(source)).unwrap();

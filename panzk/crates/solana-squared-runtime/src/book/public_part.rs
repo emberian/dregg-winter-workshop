@@ -79,6 +79,13 @@ pub struct PublicPart {
     /// carried in ZODA-published batch metadata for non-interactive subset-activating dealing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_board: Vec<String>,
+    /// Optional finalized epoch/window encryption key descriptor committed inside this batch's ZODA payload
+    /// and persisted into `DeskState` / `After` checkpoints (pinned against L1 `VaultV3.epoch_enc_key_hash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_key_descriptor: Option<crate::l1::clean::EpochKeyDescriptor>,
+    /// Optional consumed L1 inbox records committed inside this batch's ZODA payload for replay across `close_consumed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumed_inbox: Vec<crate::l1::clean::ConsumedInboxRecord>,
 }
 
 #[cfg(test)]
@@ -129,6 +136,10 @@ pub(crate) struct PublicView<'a, Items> {
     opened_ggm_hex: &'a [HexBytes],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     flow_board: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch_key_descriptor: Option<&'a crate::l1::clean::EpochKeyDescriptor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    consumed_inbox: &'a Vec<crate::l1::clean::ConsumedInboxRecord>,
 }
 
 impl<Items: Serialize> PublicView<'_, Items> {
@@ -151,6 +162,10 @@ impl<Items: Serialize> PublicView<'_, Items> {
         cap = cap.saturating_add(hex_slice(self.opened_ggm_hex));
         cap = cap.saturating_add(self.flow_board.iter().fold(0usize, |acc, s| acc.saturating_add(s.len().saturating_add(3))));
         cap = cap.saturating_add(self.silent_words.iter().fold(0usize, |acc, (_, s)| acc.saturating_add(s.len().saturating_add(16))));
+        if self.epoch_key_descriptor.is_some() {
+            cap = cap.saturating_add(512);
+        }
+        cap = cap.saturating_add(self.consumed_inbox.len().saturating_mul(256));
         cap
     }
 
@@ -261,11 +276,12 @@ impl PublicPart {
     pub(crate) fn with_items<Items>(&self, items: Items) -> PublicView<'_, Items> {
         let Self {
             slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, slot_window, step_keys, tickets_given, tickets_without, silent_words, tables, flow_items, open_tickets,
-            flow_shares_hex, flow_clearing_hex, flow_paid_hex, opened_ggm_hex, flow_board,
+            flow_shares_hex, flow_clearing_hex, flow_paid_hex, opened_ggm_hex, flow_board, epoch_key_descriptor, consumed_inbox,
         } = self;
         PublicView {
             slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys,
             tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_deref(), flow_paid_hex: flow_paid_hex.as_ref(), opened_ggm_hex, flow_board,
+            epoch_key_descriptor: epoch_key_descriptor.as_ref(), consumed_inbox,
         }
     }
 

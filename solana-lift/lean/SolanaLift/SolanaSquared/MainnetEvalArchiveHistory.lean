@@ -188,8 +188,8 @@ private theorem rent_positive {S : Runtime} {per : UInt64} (p : Priced S)
     · rw [one]; omega
     · rw [two, UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
       omega
-  change 0 < ((544 : UInt64) * per).toNat
-  rw [UInt64.toNat_mul, show (544 : UInt64).toNat = 544 from rfl, Nat.mod_eq_of_lt (by omega)]
+  change 0 < ((552 : UInt64) * per).toNat
+  rw [UInt64.toNat_mul, show (552 : UInt64).toNat = 552 from rfl, Nat.mod_eq_of_lt (by omega)]
   omega
 
 /-- Deposits and refunds move the reserve with the balance. A nonzero

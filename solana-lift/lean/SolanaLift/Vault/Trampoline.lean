@@ -8,7 +8,7 @@ import SolanaLift.Vault.Invoke
 `SolanaLift.Vault.Trampoline` executes call exits (`call_hash != [0; 32]`) outside `vault_node.so` so `vault_node.so`
 has zero self-CPI and zero arbitrary external program CPI:
 
-1. Checks that `acct 5` (`vault_program`) is distinct from `pid` (`trampoline.so`), owns `acct 0` (`vault`, `416` bytes),
+1. Checks that `acct 5` (`vault_program`) is distinct from `pid` (`trampoline.so`), owns `acct 0` (`vault`, `424` bytes),
    and pins `pid` at `vault.trampoline_program` (offset `104`), and that `acct 6` (`target_program`) is distinct from
    both `pid` and `acct 5` (no reentrancy into either).
 2. Verifies `mint == [0; 32]`, `decimals == 0`, `call_hash != [0; 32]`, and the `solana-squared.call/v1` framed preimage
@@ -190,7 +190,7 @@ def execute : Stm := .all [
   put vData (ixd + at_ vLen), put vLen (ixl - at_ vLen - sweeping * lit sweepBytes), must 875 (le (at_ vLen) (lit maxCallData)),
   must 876 (le (lit before) (at_ countAt)),
   must 876 (eq (at_ countAt) (count + lit before + sweeping * 7)),
-  -- Non-reentrancy & 416-byte Vault v3 binding: `acct 5` (`vault_node.so`) != `pid`, owns `vault`, and pins `pid` at `v3Trampoline` (offset 104);
+  -- Non-reentrancy & 424-byte Vault v3 binding: `acct 5` (`vault_node.so`) != `pid`, owns `vault`, and pins `pid` at `v3Trampoline` (offset 104);
   -- `acct 6` (`target_program`) != `pid` and != `acct 5`.
   differ 877 32 (acct 5) pid aKey 0,
   must 877 (eq (w8 vault aLen) (lit vaultV3Len)), must 877 (eq (w8 vault aData) (.lit (word "SSQVAULT"))),

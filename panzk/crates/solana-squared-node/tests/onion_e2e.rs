@@ -474,7 +474,7 @@ async fn a_pinned_wallet_checks_the_whole_finalized_window_through_two_seats() {
         assert_eq!(status, 200, "{reply}");
         let window = reply["ok"].take();
         let anchor = m.handoff().unwrap();
-        assert_eq!(verify_snapshot(&anchor, &window).unwrap(), (1, 416, 1));
+        assert_eq!(verify_snapshot(&anchor, &window).unwrap(), (1, dsig_solana_wire::bridge_vault::VAULT_V3_LEN, 1));
         assert_eq!(browser(&anchor, &window).unwrap(), 1);
         for field in ["vault_hex", "inbox", "records", "witness_hex"] {
             let mut bad = window.clone();

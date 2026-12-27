@@ -129,6 +129,24 @@ theorem claim_call_full_path_invokes_nobody {S : Runtime} (K : LaysOut S) {n d :
   have := invokes_only K (fun f hf b e => all_only claim_call_alone.1 f hf b e) claim_call_full_alone F i
   cases this
 
+theorem enqueue_has_sealed_gate : Clean.enqueueSealedGate (acct 1) ∈ Clean.enqueue.flat := by decide +kernel
+
+/-- **A sealed entry names the clock's window and the vault's epoch.** Where the gate of a sealed entry goes through,
+the first eight bytes of its payload are the slot, shifted by the vault's `seal_window_log2`, and the next eight are
+the vault's epoch. This check concerns only the prefix. -/
+theorem sealed_entry_names_the_clock {S : Runtime} {n d : Nat} {g m : GuestMem}
+    (r : (Clean.sealedGate (acct 1)).eval S Clean.statements (n + 1) d g = .ok m) :
+    (∃ w, (w8 ixd Clean.enqueueHeaderIxLen).val g = some w ∧
+      (E.bin .rsh (at_ Clean.cNow) (Clean.sealWindowLog2 (acct 1))).val g = some w) ∧
+    (∃ e, (w8 ixd (Clean.enqueueHeaderIxLen + 8)).val g = some e ∧ (Clean.vf (acct 1) Clean.v3Epoch).val g = some e) := by
+  unfold Clean.sealedGate at r
+  obtain ⟨m1, h1, r1⟩ := all_ok r
+  obtain ⟨-, rfl⟩ := must_ok h1
+  obtain ⟨m2, h2, r2⟩ := all_ok r1
+  obtain ⟨t2, rfl⟩ := must_ok h2
+  obtain ⟨t3, -⟩ := must_ok r2
+  exact ⟨eq_held t2, eq_held t3⟩
+
 theorem claim_call_has_gate : Clean.claimCallGate ∈ Clean.claimCallBranch.flat := by decide +kernel
 
 /-- **A call is recovered from a frozen vault alone.** A claim of a call exit with four accounts, which pays
@@ -1981,6 +1999,8 @@ theorem no_immediate_receipt_replay {preRoot postRoot vaultRoot : List UInt64}
 
 #assert_std_axioms
   call_recovery_needs_frozen
+  enqueue_has_sealed_gate
+  sealed_entry_names_the_clock
   clean_opcodes_eq
   stake_opcodes_eq
   clean_only_system_or_token_cpi

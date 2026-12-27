@@ -207,9 +207,10 @@ theorem Dispatched.final_writes {S : Runtime} {g₀ g m : GuestMem} {op c D l : 
   · intro closing
     have post : result m (A 1) Tail.closed := by
       rcases closing with rfl | rfl
-      · cases r with
+      · have four : c = 4 := List.mem_singleton.mp (r.counts B)
+        cases r with
         | closeConsumedInbox h =>
-          exact Tail.final_writes (j := 3) T B (by decide) count.1
+          exact Tail.final_writes (j := 4) T B (by decide) (by omega)
             (by decide) h Tail.closed (by decide +kernel) (by decide +kernel) (by decide) (by decide)
       · cases r with
         | reclaimUnconsumedInbox h =>

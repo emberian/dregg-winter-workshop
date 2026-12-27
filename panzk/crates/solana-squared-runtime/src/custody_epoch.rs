@@ -19,8 +19,8 @@ use panzk_zkvm::solana_squared::{
     flow_share_proof::FlowShareKeys,
     round_layer::{RoundBook, RoundKeys, RoundSetup},
     slot_encrypt::{
-        GgmTicketMaster, GgmTicketVerdict, Hash, L1_WINDOW_LOG2_DEFAULT, L1WindowEpoch, L1WindowSeatTree,
-        Release, SingleUseTicketColumn, TicketSlab, l1_entry_header, l1_window_of_slot, l1_window_slab_ticket,
+        GgmTicketMaster, GgmTicketVerdict, Hash, L1WindowEpoch, L1WindowSeatTree,
+        Release, SingleUseTicketColumn, TicketSlab, l1_entry_header, l1_window_slab_ticket,
         open_l1_window_ticket,
     },
 };
@@ -200,6 +200,12 @@ impl Epoch {
 
     pub fn number(&self) -> u64 {
         self.windows.keys().epoch
+    }
+
+    /// Build the self-verifying [`crate::l1::clean::EpochKeyDescriptor`] for this timed epoch, pinned
+    /// against `VaultV3.epoch_enc_key_hash` for persistence in certified batch ZODA payloads & `After` checkpoints.
+    pub fn key_descriptor(&self, vault: Hash, seal_window_log2: u8) -> Result<crate::l1::clean::EpochKeyDescriptor, String> {
+        crate::l1::clean::EpochKeyDescriptor::from_window_keys(vault, seal_window_log2, self.windows.keys())
     }
 
     fn shares(&self, other: &Epoch) -> bool {
@@ -406,10 +412,7 @@ impl Env {
         if self.instance != l1.vault_address || !c.active.matches(&h) || r.kind != Kind::EpochEnvelope {
             return Err("not an envelope of this finalized vault".into());
         }
-        let window = l1_window_of_slot(r.posted_slot, L1_WINDOW_LOG2_DEFAULT);
-        if window >= l1_window_of_slot(h.slot, L1_WINDOW_LOG2_DEFAULT) {
-            return Err("window is still open".into());
-        }
+        let window = h.closed_ticket_window(r.posted_slot)?;
         let epoch = r.payload.get(8..16).map(|e| u64::from_le_bytes(e.try_into().unwrap())).unwrap_or(u64::MAX);
         Ok((h, r, window, epoch))
     }

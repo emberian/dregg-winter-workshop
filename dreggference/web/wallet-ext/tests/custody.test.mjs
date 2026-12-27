@@ -6,7 +6,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { Core } from "../src/core.ts";
-import { CleanVault, nativeExitProof, submitOrEnqueue } from "../src/custody.ts";
+import { CLEAN_VAULT_BYTES, CleanVault, nativeExitProof, submitOrEnqueue } from "../src/custody.ts";
 import { Node, Solana, U64, Unanswered, actionJson, words } from "../src/node.ts";
 import { base58, hex, unhex } from "../src/wire.ts";
 import { readNetwork } from "../src/wallet.ts";
@@ -30,7 +30,7 @@ const seq = 2n ** 55n + 1n;
 const order = { kind: "fission_order", owner_key: words(hex(key(255))), signer_pubkey_hex: hex(key(5)), sell: false,
   amount: new U64(2n ** 57n + 5n), least: new U64(1), fee: new U64(5000), until: new U64(39), signature_hex: hex(bytes(64, 6)) };
 function state() {
-  const b = bytes(416);
+  const b = bytes(CLEAN_VAULT_BYTES);
   b.write("SSQVAULT"); b.set(key(1), 8); b.set(key(2), 40); b[408] = bump;
   b.set(hash(pk), 232); b.set(le(7), 296); b.set(le(seq), 312);
   return b;
@@ -123,6 +123,9 @@ for (const behavior of ["down", "refuse", "race"]) test("signed V1 fallback on "
   assert.equal(hex(env.subarray(8, 40)), hex(hash(pk)));
   assert.equal(env.includes(Buffer.from("fission_order")), false);
   if (behavior === "race") assert.deepEqual(sent[0].subarray(331, -64), env);
+  data[423] = 8;
+  await assert.rejects(new CleanVault(wallet, n).force(key(17)), /window/);
+  data[423] = 0;
   data[232] ^= 1;
   await assert.rejects(new CleanVault(wallet, n).force(key(17)), /epoch key/);
   assert.equal(sent.length, behavior === "race" ? 2 : 1);
@@ -217,6 +220,7 @@ test("SOL and token payouts sign only the pinned vault, outbox, refund or checke
     record.set(le(9),8); set(pda(Buffer.from("SSQINBOX"),vault,le(9))[0],record);
     await client.closeConsumedInbox(9n);
     assert.equal(sent.at(-1).op,5);
+    assert.equal(sent.at(-1).metas[3],account.publicKey);
     record.set(le(10),8); set(pda(Buffer.from("SSQINBOX"),vault,le(10))[0],record);
     await client.reclaimUnconsumedInbox(10n);
     assert.equal(sent.at(-1).op,6);

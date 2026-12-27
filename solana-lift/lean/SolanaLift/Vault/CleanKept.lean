@@ -20,7 +20,7 @@ set_option maxRecDepth 8000
 /-- The account whose header is at `a` is a vault of the program whose address is at `pid`: it has that owner, and the length and the name of a vault. -/
 structure IsVault (g : GuestMem) (pid a : Nat) : Prop where
   owner : ∀ j, j < 4 → ∃ x, wd g (a + (aOwner + 8 * j)) = some x ∧ wd g (pid + 8 * j) = some x
-  len : wd g (a + aLen) = some 416
+  len : wd g (a + aLen) = some (.ofNat vaultV3Len)
   name : wd g (a + aData) = some (word "SSQVAULT")
 
 /-- What lies before a word of the input that can be read can be read too. -/
@@ -46,7 +46,7 @@ def vault (c : Nat) (self : Option Nat) (no : List Nat) (amt : HV) (held : List 
   c := c
   self := self
   ours := true
-  known := [(aLen, 416), (aData, word "SSQVAULT")]
+  known := [(aLen, .ofNat vaultV3Len), (aData, word "SSQVAULT")]
   fixed := (aOwner, some 32) :: (aLen, some 16) :: if cursor then [(aData + v3StateRoot, some 32), (aData + v3BatchSeq, some 8), (aData + v3ConsumedSeq, some 8)] else []
   amt := amt
   no := no
@@ -161,7 +161,7 @@ theorem init_scan : ends (vault 3 none [] none_) statements Clean.initVault curs
 theorem enqueue_scan : ([4, 8].all fun c => ends (vault c none [1] none_) statements Clean.enqueue cursorClear && ends (vault c (some 1) [] (.ix 33)) statements Clean.enqueue cursorClear) = true := by decide +kernel
 theorem settle_scan : ends (vault 7 none [1] none_) statements Clean.settle cursorClear = true := by decide +kernel
 theorem claim_scan : ([4, 5, 8].all fun c => ends (vault c none [0] none_) statements Clean.claimExit cursorClear && ends (vault c (some 0) [] (.ix cxAmount)) statements Clean.claimExit cursorClear) = true := by decide +kernel
-theorem close_scan : ends (vault 3 none [] none_) statements Clean.closeConsumedInbox cursorClear = true := by decide +kernel
+theorem close_scan : ends (vault 4 none [] none_) statements Clean.closeConsumedInbox cursorClear = true := by decide +kernel
 theorem reclaim_scan : ([3, 7].all fun c => ends (vault c none [0] none_) statements Clean.reclaimUnconsumedInbox cursorClear &&
     ends (vault c (some 0) [] (.old 1 (aData + inAmount)) [] [(1, aData + inAmount)]) statements Clean.reclaimUnconsumedInbox cursorClear) = true := by decide +kernel
 theorem escape_scan : ([6, 10].all fun c => ends (vault c none [1] none_) statements Clean.escapeFrozen cursorClear &&
