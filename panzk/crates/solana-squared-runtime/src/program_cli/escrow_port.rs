@@ -4,37 +4,30 @@
 //! blinded openings nor the private withdrawal belong on this tape.
 
 use super::*;
-use dsig_slab::{LoadedSlabCircuit, mosaic_vk::MosaicVkArtifact, word_ops::ShiftOp};
+use dsig_slab::{LoadedSlabCircuit, mosaic_vk::MosaicVkArtifact};
 use panzk_zkvm::solana_squared::{
-    bounty_hunter::{Circuit, Form, Order, Row, run_ok},
+    bounty_hunter::{Circuit, Order, run_ok},
     step::{Keys, closing::ProgramCall},
 };
 use crate::wire::MempoolAction;
 
 pub(crate) const ASSET: u64 = 9;
 
-/// Use the four no-overflow rows and both sum definitions that the
-/// SlbcAdmits proof checks. The first fourteen public words belong to
-/// Place. Gains must be nonnegative, since a deposit has no debit authority.
+/// The circuit is Lean's `SlbcEscrow.Inbox.inbox`, as `agile-kat-emit --slbc-escrow` wrote it: the four
+/// no-overflow rows that the SlbcAdmits proof checks and two rows that keep each gain a credit, since a
+/// deposit has no debit authority. `SlbcEscrowPort.payment` is about these rows. The first fourteen
+/// public words belong to Place. Only the order of computing is made here, from the two sum definitions.
 fn program() -> (Vec<u8>, Vec<u8>) {
-    let mut c = Circuit::decode(include_bytes!("../../../panzk-zkvm/artifacts/slbc_escrow/ports.slbc")).unwrap();
+    let bytes = include_bytes!("../../../panzk-zkvm/artifacts/slbc_escrow/inbox.slbc");
+    let c = Circuit::decode(bytes).unwrap();
     let mut o = Order::decode(include_bytes!("../../../panzk-zkvm/artifacts/slbc_escrow/ports.slrn")).unwrap();
-    assert_eq!(c.public, [0, 1, 2, 3, 4, 5]);
-    assert_eq!((c.words, c.rows.len(), o.defs.len()), (6, 4, 2));
-    assert_eq!(o.inputs, [(0, 0), (1, 1), (2, 2), (3, 3)]);
-    for i in [2, 3] {
-        c.rows.push(Row([
-            Form { k: 0, terms: vec![(i, ShiftOp::Id)] },
-            Form { k: 1 << 63, terms: vec![] },
-            Form::default(),
-        ]));
-    }
-    c.words += 14;
+    assert_eq!((c.words, c.rows.len(), o.defs.len()), (20, 6, 2));
     // Place, two live port gains, two prior totals and two new totals.
-    c.public = (6..20).chain([2, 3, 0, 1, 4, 5]).collect();
+    assert_eq!(c.public, (6..20).chain([2, 3, 0, 1, 4, 5]).collect::<Vec<u32>>());
+    assert_eq!(o.inputs, [(0, 0), (1, 1), (2, 2), (3, 3)]);
     o.inputs = c.public[..18].iter().enumerate().map(|(i, &w)| (w, i as u32)).collect();
     assert!(run_ok(&c, &o));
-    (c.encode(), o.encode(&c))
+    (bytes.to_vec(), o.encode(&c))
 }
 
 #[test]

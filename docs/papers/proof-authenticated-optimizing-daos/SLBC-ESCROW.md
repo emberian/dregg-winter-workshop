@@ -1,13 +1,15 @@
 # A single floor proof for a fixed two-asset escrow
 
-This experiment starts after admission of the original wallet. A creator selects
-a sealed policy covering exactly the chain and tree layouts and their translator.
+This experiment starts after admission of the original wallet, under a sealed
+policy. Of the wallet's canonical change from the chain layout to the tree layout
+such a receiver takes one proof in the place of the Agile certificates: the terms
+that name the policy pin the two layouts, their translator and the migration.
 The old root may still be blinded. The finder needs no opening.
 
 The receiver reconstructs the new kernel's `SlbcAdmits` goal from its SLBC,
 SLRN, the public floor, the old row count and the finder. It requires a single
 closed hiding proof, then checks the fixed migration and the public equality
-substitution. Ordinary wallets still require the full set of Agile certificates.
+substitution. Every other deferral still requires the full set of Agile certificates.
 
 | Cost at deferral | General wallet | Fixed layout pair |
 |---|---:|---:|
@@ -18,8 +20,14 @@ substitution. Ordinary wallets still require the full set of Agile certificates.
 | Factory peak RSS in KiB | 16,291,528 | 5,302,588 |
 | One-minute load before and after | 35.50 to 27.07 | 42.25 to 39.47 |
 
-Each column is one loaded diagnostic with eight workers. The original factory
-also built genesis. The new policy checks a narrower statement. These figures
+Each column is one loaded diagnostic with eight workers, in the `measure`
+profile, and the two are of different machines and revisions: the general wallet
+on dregg-burst-7 at c9300c8dd, the fixed pair on dregg-burst-3 at 0f656b7ef with
+this change laid over it, before the zkLean book took `NatOpOk` (0bc8da70fe).
+After that book one run of the fixed pair on dregg-burst-3 (load 102.94 at its
+start) proved in 24.284978 s, with 933,972 bytes in the three fields and
+94.254 ms of ledger verification. The original factory
+also built genesis. The fixed pair is a narrower statement. These figures
 cannot establish a speedup for a common workload or a quiet-core result.
 The single certificate occupied 928,496 bytes. The rest of its evidence was
 the circuit, schedule and rewrite. Preparing the whole offer including the
@@ -59,8 +67,9 @@ case still measures the ten-proof run including genesis.
 
 The ledger checks the blinded exit and the sealed upgrade. The separate
 `slbc_escrow_inbox_settles_under_the_vault_proof` test exercises a public
-deposit only. It maps the same SLBC sums to two signed port gains and two
-prior totals, rejects debit gains, and carries the transaction through
+deposit only. Its circuit is Lean's `SlbcEscrow.Inbox.inbox`, emitted as
+`inbox.slbc`: the same SLBC sums over two signed port gains and two
+prior totals, and two rows that reject debit gains. The test carries the transaction through
 the Mosaic payment program and the recursive closing. It has no authority
 to release funds. The private wallet, sealed delivery and finder payment
 still require their own bound program before an L1 proof can settle them.
