@@ -527,6 +527,7 @@ import PanZk.Zkvm.Samasika.CertifiedRule
 import PanZk.Zkvm.Samasika.HeldChains
 import PanZk.Zkvm.Samasika.StakerProgram
 import PanZk.Zkvm.Samasika.EpochTables
+import PanZk.Zkvm.Samasika.TwoGearFastBft
 import PanZk.Zkvm.NodeLog
 import PanZk.Zkvm.NodeLogSigns
 import PanZk.Zkvm.QAxAnchorQuorum

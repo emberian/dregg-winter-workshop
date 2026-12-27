@@ -26,6 +26,19 @@ how old a fork is before two chains are compared by density (`long_range_is_old`
 The premises are inequalities between numbers. The error terms of the paper's theorem are another matter: its chain growth fails with chance about
 `exp(-(ε β f)² s / 256)`, which says something only from some `10^10` slots on (`paper_growth_exponent_small`). What a window of this size is worth is counted
 directly from the draws in `MarginNumbers`: `floor_two_thirds_delay4` and `floor_three_fifths_delay4` for a window, `final_*_delay4` for the slots until a block is final.
+
+## Maximal `f` at `ssqParams` and two-gear design notes
+
+1. **Largest `f` for `Theorem2Premises` with `ssqParams` (`s_CG = 147,456`, uniquely fixed by `window` and `shift`: `Theorem2Premises.sCG_eq`) and `designDelay = 4`:**
+   - At `α = 2/3`, half stake awake (`β = 1/2`): the largest unit fraction `1/d` is **`f = 1/23`** (`premises_two_thirds_half_awake_at_23`); every `f ≥ 1/22` fails for all `ε, ε_s, k, s_ECQ` (`two_thirds_half_awake_none_from_22`; the real root is `f ≈ 0.04530 ≈ 1/22.08`).
+   - At `α = 2/3`, all stake awake (`β = 1`): the largest unit fraction `1/d` is **`f = 1/20`** (`premises_two_thirds_all_awake_at_20`); every `f ≥ 1/19` fails for all `ε, ε_s, k, s_ECQ` (`two_thirds_all_awake_none_from_19`; real root `f ≈ 0.05115 ≈ 1/19.55`).
+   - Even with an arbitrarily large window (`∀ p`), `α = 2/3` fails `honest` for every `f ≥ 1/17` (`two_thirds_delay4_none_from_17`), and `α = 3/5` fails `honest` for every `f ≥ 1/27` (`three_fifths_delay4_none_from_27`) and fails `ssqParams` (`β = 1`) for every `f ≥ 1/37` (`three_fifths_all_awake_none_from_37`, while `f = 1/38` holds: `premises_three_fifths_all_awake_at_38`).
+2. **What rests on `Theorem2` when a quorum certifies within seconds vs during an outage:**
+   When `> 2/3` raw stake certifies blocks directly, finality and safety rest solely on `Finality` (`one_lock`, `conflict_convicts`, `certified_blocks_agree`), `Certify` (`conflict_costs_a_third`) and `SignsOnce`, not on `Theorem2Premises`. `Theorem2` / `CertifiedGrowth` is needed only while the quorum is away. Raising `f` from `1/40` to `1/23` or `1/20` sacrifices `3/5` honest tolerance at `designDelay = 4` and slashes delay headroom at `2/3` honest from `10` slots down to `5` or `4` slots (`delay_cost_of_higher_f`) while still leaving mean block waits at 16–20+ slots.
+3. **One Solana slot (`0.4 s`) per ledger slot (`4` slots = `1.6 s`):**
+   Colocated producers sharing one L1 view can keep `1.6 s`, but remote L1 polling (`REMOTE_L1` clock skew up to 7 L1 slots) plus slot-proof generation and propagation cannot reliably meet `designDelay = 4` at `0.4 s/slot` across distant producers without burning the headroom proved in `delay_tolerated`.
+4. **A faster block that touches none of `Theorem2Premises`:**
+   Two-Gear Consensus (`TwoGearFastBft`): Gear 1 runs an on-demand stake-weighted BFT leader schedule directly at the next locked height (producing `0` idle blocks when idle, sharing the same `SignsOnce` ballot log and `> 2/3` raw-stake certification rule, and never entering lottery fork choice), while Gear 2 preserves `f = 1/40`, `ssqParams`, `Theorem2Premises`, and `CertifiedGrowth` unchanged on outage fallback past `stall_slots`.
 -/
 
 namespace PanZk.Zkvm.Samasika
@@ -96,6 +109,161 @@ theorem half_never (p : Params) {alpha beta eps epsS : Rat} {delay k sCG sECQ : 
 /-- The exponent of the paper's chain growth error at `s_CG`, with three fifths honest: about a thousandth, so `exp` of it is no bound. -/
 theorem paper_growth_exponent_small :
     ((1 / 18 : Rat) * 1 * activeSlots) ^ 2 * 147456 / 256 < 1 / 500 := by
+  decide +kernel
+
+/-! ## Maximal `f` bounds at `ssqParams` -/
+
+/-- `window` and `shift` uniquely fix `sCG = p.fullDensity - p.subWindowSlots` (147,456 for `ssqParams`). -/
+theorem Theorem2Premises.sCG_eq {p : Params} {f alpha beta eps epsS : Rat} {delay k sCG sECQ : Nat}
+    (t : Theorem2Premises p f alpha beta eps epsS delay k sCG sECQ) :
+    sCG = p.fullDensity - p.subWindowSlots := by
+  have h1 := t.window
+  have h2 := t.shift
+  have hsum : ((sCG + p.subWindowSlots : Nat) : Rat) = (p.fullDensity : Rat) := by
+    push_cast
+    grind
+  have hnat : sCG + p.subWindowSlots = p.fullDensity := by exact_mod_cast hsum
+  omega
+
+private theorem rat_pow_le {x y : Rat} (hx : 0 ≤ x) (hxy : x ≤ y) : ∀ n : Nat, 0 ≤ x ^ n ∧ x ^ n ≤ y ^ n
+  | 0 => ⟨by rw [Rat.pow_zero]; decide +kernel, by rw [Rat.pow_zero, Rat.pow_zero]; decide +kernel⟩
+  | n + 1 => by
+    obtain ⟨h1, h2⟩ := rat_pow_le hx hxy n
+    have e1 := Rat.pow_succ x n
+    have e2 := Rat.pow_succ y n
+    have hxn : 0 ≤ x ^ n * x := by simpa using Rat.mul_le_mul_of_nonneg_right h1 hx
+    have b : x ^ n * x ≤ y ^ n * x := Rat.mul_le_mul_of_nonneg_right h2 hx
+    have c : y ^ n * x ≤ y ^ n * y := Rat.mul_le_mul_of_nonneg_left hxy (by grind)
+    exact ⟨by grind, by grind⟩
+
+private theorem rat_pow_odd_nonpos {x : Rat} (hx : x ≤ 0) : ∀ n : Nat, 0 ≤ x ^ (2 * n) ∧ x ^ (2 * n + 1) ≤ 0
+  | 0 => ⟨by rw [show 2 * 0 = 0 from rfl, Rat.pow_zero]; decide +kernel, by have := Rat.pow_succ x 0; simp only [Rat.pow_zero] at this; grind⟩
+  | n + 1 => by
+    obtain ⟨_, ho⟩ := rat_pow_odd_nonpos hx n
+    have e1 : x ^ (2 * (n + 1)) = x ^ (2 * n + 1) * x := Rat.pow_succ x (2 * n + 1)
+    have e2 : x ^ (2 * (n + 1) + 1) = x ^ (2 * (n + 1)) * x := Rat.pow_succ x (2 * (n + 1))
+    have hnx : 0 ≤ -x := by grind
+    have hno : 0 ≤ -x ^ (2 * n + 1) := by grind
+    have he' : 0 ≤ x ^ (2 * (n + 1)) := by
+      have h := Rat.mul_le_mul_of_nonneg_right hno hnx
+      grind
+    have ho' : x ^ (2 * (n + 1) + 1) ≤ 0 := by
+      have h := Rat.mul_le_mul_of_nonneg_left hx he'
+      grind
+    exact ⟨he', ho'⟩
+
+private theorem fail_above_cutoff {p : Params} {f alpha beta eps epsS : Rat} (cut : Rat) {k sCG sECQ : Nat}
+    (t : Theorem2Premises p f alpha beta eps epsS designDelay k sCG sECQ)
+    (ha : 0 ≤ alpha) (hf : cut ≤ f) (bad : alpha * (1 - cut) ^ 5 ≤ 1 / 2) : False := by
+  have h1 : (1 + eps) / 2 ≤ alpha * (1 - f) ^ 5 := t.honest
+  have h2 := t.advantage.1
+  by_cases hle : f ≤ 1
+  · have hp := (rat_pow_le (x := 1 - f) (y := 1 - cut) (by grind) (by grind) 5).2
+    have hm := Rat.mul_le_mul_of_nonneg_left hp ha
+    grind
+  · have hp := (rat_pow_odd_nonpos (x := 1 - f) (by grind) 2).2
+    have hm := Rat.mul_le_mul_of_nonneg_left hp ha
+    grind
+
+private theorem fail_interval {f alpha beta eps epsS : Rat} (lo hi : Rat) {k sCG sECQ : Nat}
+    (t : Theorem2Premises ssqParams f alpha beta eps epsS designDelay k sCG sECQ)
+    (ha : 0 ≤ alpha) (hb : 0 < beta) (hlo : 0 < lo) (hhi : hi ≤ 1) (h1 : lo ≤ f) (h2 : f ≤ hi)
+    (gap : hi * (2 * alpha * (1 - lo) ^ 5 - 1) * beta * 147456 < 48 * (designDelay : Rat)) : False := by
+  have hsCG : sCG = 147456 := t.sCG_eq
+  have heps : 0 < eps := t.advantage.1
+  have hpos : 0 < eps * beta * f := Rat.mul_pos (Rat.mul_pos heps hb) (by grind)
+  have hne : eps * beta * f ≠ 0 := by grind
+  have hg : 48 * (designDelay : Rat) / (eps * beta * f) ≤ 147456 := by
+    have := t.growth
+    rw [hsCG] at this
+    exact this
+  have hmul : (48 * (designDelay : Rat) / (eps * beta * f)) * (eps * beta * f) ≤ 147456 * (eps * beta * f) :=
+    Rat.mul_le_mul_of_nonneg_right hg (Rat.le_of_lt hpos)
+  rw [Rat.div_mul_cancel hne] at hmul
+  have hp : (1 - f) ^ 5 ≤ (1 - lo) ^ 5 := (rat_pow_le (x := 1 - f) (y := 1 - lo) (by grind) (by grind) 5).2
+  have hm : alpha * (1 - f) ^ 5 ≤ alpha * (1 - lo) ^ 5 := Rat.mul_le_mul_of_nonneg_left hp ha
+  have hon : (1 + eps) / 2 ≤ alpha * (1 - f) ^ 5 := t.honest
+  have he : eps ≤ 2 * alpha * (1 - lo) ^ 5 - 1 := by grind
+  have hef1 : eps * f ≤ (2 * alpha * (1 - lo) ^ 5 - 1) * f := Rat.mul_le_mul_of_nonneg_right he (by grind)
+  have hnonneg : 0 ≤ 2 * alpha * (1 - lo) ^ 5 - 1 := by grind
+  have hef2 : (2 * alpha * (1 - lo) ^ 5 - 1) * f ≤ (2 * alpha * (1 - lo) ^ 5 - 1) * hi :=
+    Rat.mul_le_mul_of_nonneg_left h2 hnonneg
+  have hef : eps * f ≤ hi * (2 * alpha * (1 - lo) ^ 5 - 1) := by grind
+  have hb147 : 0 < beta * 147456 := Rat.mul_pos hb (by decide +kernel)
+  have hscale : eps * f * (beta * 147456) ≤ hi * (2 * alpha * (1 - lo) ^ 5 - 1) * (beta * 147456) :=
+    Rat.mul_le_mul_of_nonneg_right hef (Rat.le_of_lt hb147)
+  grind
+
+/-- **Two thirds honest, half awake, `ssqParams`: `f = 1/23` is the largest unit fraction satisfying `Theorem2Premises`.** -/
+theorem premises_two_thirds_half_awake_at_23 :
+    Theorem2Premises ssqParams (1 / 23) (2 / 3) (1 / 2) (1 / 15) (1 / 9) designDelay 38466 147456 36864 := by
+  constructor <;> decide +kernel
+
+/-- **No `f ≥ 1/22` satisfies `Theorem2Premises` at `ssqParams` with two thirds honest and half the stake awake**,
+for any `ε, ε_s, k, s_CG, s_ECQ`. -/
+theorem two_thirds_half_awake_none_from_22 {f eps epsS : Rat} {k sCG sECQ : Nat} (hf : 1 / 22 ≤ f) :
+    ¬ Theorem2Premises ssqParams f (2 / 3) (1 / 2) eps epsS designDelay k sCG sECQ := by
+  intro t
+  by_cases h1 : f ≤ 91 / 2000
+  · exact fail_interval (1 / 22) (91 / 2000) t (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) hf h1 (by decide +kernel)
+  by_cases h2 : f ≤ 23 / 500
+  · exact fail_interval (91 / 2000) (23 / 500) t (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by grind) h2 (by decide +kernel)
+  by_cases h3 : f ≤ 6 / 125
+  · exact fail_interval (23 / 500) (6 / 125) t (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by grind) h3 (by decide +kernel)
+  by_cases h4 : f ≤ 1 / 17
+  · exact fail_interval (6 / 125) (1 / 17) t (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by grind) h4 (by decide +kernel)
+  exact fail_above_cutoff (1 / 17) t (by decide +kernel) (by grind) (by decide +kernel)
+
+/-- **Two thirds honest, all stake awake, `ssqParams`: `f = 1/20` is the largest unit fraction satisfying `Theorem2Premises`.** -/
+theorem premises_two_thirds_all_awake_at_20 :
+    Theorem2Premises ssqParams (1 / 20) (2 / 3) 1 (3 / 100) (1 / 9) designDelay 44236 147456 36864 := by
+  constructor <;> decide +kernel
+
+/-- **No `f ≥ 1/19` satisfies `Theorem2Premises` at `ssqParams` with two thirds honest and all stake awake.** -/
+theorem two_thirds_all_awake_none_from_19 {f eps epsS : Rat} {k sCG sECQ : Nat} (hf : 1 / 19 ≤ f) :
+    ¬ Theorem2Premises ssqParams f (2 / 3) 1 eps epsS designDelay k sCG sECQ := by
+  intro t
+  by_cases h1 : f ≤ 1 / 17
+  · exact fail_interval (1 / 19) (1 / 17) t (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) hf h1 (by decide +kernel)
+  exact fail_above_cutoff (1 / 17) t (by decide +kernel) (by grind) (by decide +kernel)
+
+/-- **Three fifths honest, all stake awake, `ssqParams`: `f = 1/38` is the largest unit fraction satisfying `Theorem2Premises`.** -/
+theorem premises_three_fifths_all_awake_at_38 :
+    Theorem2Premises ssqParams (1 / 38) (3 / 5) 1 (1 / 20) (1 / 9) designDelay 23283 147456 36864 := by
+  constructor <;> decide +kernel
+
+/-- **No `f ≥ 1/37` satisfies `Theorem2Premises` at `ssqParams` with three fifths honest and all stake awake.** -/
+theorem three_fifths_all_awake_none_from_37 {f eps epsS : Rat} {k sCG sECQ : Nat} (hf : 1 / 37 ≤ f) :
+    ¬ Theorem2Premises ssqParams f (3 / 5) 1 eps epsS designDelay k sCG sECQ := by
+  intro t
+  by_cases h1 : f ≤ 7 / 250
+  · exact fail_interval (1 / 37) (7 / 250) t (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) hf h1 (by decide +kernel)
+  by_cases h2 : f ≤ 3 / 100
+  · exact fail_interval (7 / 250) (3 / 100) t (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by grind) h2 (by decide +kernel)
+  by_cases h3 : f ≤ 1 / 27
+  · exact fail_interval (3 / 100) (1 / 27) t (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by grind) h3 (by decide +kernel)
+  exact fail_above_cutoff (1 / 27) t (by decide +kernel) (by grind) (by decide +kernel)
+
+/-- **Even with an arbitrarily large window**, `f ≥ 1/17` fails `honest` at `α = 2/3, delay = 4`, while `f = 1/18` still has `α (1 - f)^5 > 1/2`. -/
+theorem two_thirds_delay4_none_from_17 (p : Params) {f beta eps epsS : Rat} {k sCG sECQ : Nat} (hf : 1 / 17 ≤ f) :
+    ¬ Theorem2Premises p f (2 / 3) beta eps epsS designDelay k sCG sECQ :=
+  fun t => fail_above_cutoff (1 / 17) t (by decide +kernel) hf (by decide +kernel)
+
+/-- **Even with an arbitrarily large window**, `f ≥ 1/27` fails `honest` at `α = 3/5, delay = 4`. -/
+theorem three_fifths_delay4_none_from_27 (p : Params) {f beta eps epsS : Rat} {k sCG sECQ : Nat} (hf : 1 / 27 ≤ f) :
+    ¬ Theorem2Premises p f (3 / 5) beta eps epsS designDelay k sCG sECQ :=
+  fun t => fail_above_cutoff (1 / 27) t (by decide +kernel) hf (by decide +kernel)
+
+/-- **What a larger `f` costs in outage delay headroom.**
+At `f = 1/40`, `2/3` honest tolerates delay up to `10` slots and `3/5` up to `6` (`delay_tolerated`).
+Raising `f` to `1/23` drops `2/3` delay tolerance to `5` slots and breaks `3/5` at `designDelay = 4`;
+raising `f` to `1/20` leaves zero delay margin beyond `designDelay = 4` at `2/3` and fails at `delay = 3` for `3/5`. -/
+theorem delay_cost_of_higher_f :
+    (1 / 2 < (2 / 3 : Rat) * (1 - 1 / 23) ^ (5 + 1) ∧ ¬ 1 / 2 < (2 / 3 : Rat) * (1 - 1 / 23) ^ (6 + 1)) ∧
+    ¬ 1 / 2 < (3 / 5 : Rat) * (1 - 1 / 23) ^ (designDelay + 1) ∧
+    (1 / 2 < (2 / 3 : Rat) * (1 - 1 / 20) ^ (4 + 1) ∧ ¬ 1 / 2 < (2 / 3 : Rat) * (1 - 1 / 20) ^ (5 + 1)) ∧
+    ¬ 1 / 2 < (3 / 5 : Rat) * (1 - 1 / 20) ^ (3 + 1) ∧
+    1 / 2 < (2 / 3 : Rat) * (1 - 1 / 18) ^ (designDelay + 1) := by
   decide +kernel
 
 /-! ## What a third of an epoch is for -/
@@ -263,7 +431,11 @@ theorem Theorem2Premises.critical_fits {p : Params} {f alpha beta eps epsS : Rat
     grind
   exact_mod_cast this
 
-#assert_std_axioms premises_two_thirds premises_three_fifths delay_tolerated half_never paper_growth_exponent_small fork_draws_alike long_range_is_old
-  Theorem2Premises.critical_fits
+#assert_std_axioms premises_two_thirds premises_three_fifths delay_tolerated half_never paper_growth_exponent_small
+  Theorem2Premises.sCG_eq premises_two_thirds_half_awake_at_23 two_thirds_half_awake_none_from_22
+  premises_two_thirds_all_awake_at_20 two_thirds_all_awake_none_from_19
+  premises_three_fifths_all_awake_at_38 three_fifths_all_awake_none_from_37
+  two_thirds_delay4_none_from_17 three_fifths_delay4_none_from_27 delay_cost_of_higher_f
+  fork_draws_alike long_range_is_old Theorem2Premises.critical_fits
 
 end PanZk.Zkvm.Samasika
