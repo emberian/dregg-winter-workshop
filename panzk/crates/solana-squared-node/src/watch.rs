@@ -170,6 +170,8 @@ pub struct Vault {
     pub convicted: bool,
     pub supply: u64,
     pub frozen: bool,
+    /// The last slot in which nobody may freeze it, if it settles nothing more; none where nobody ever may.
+    pub freezes_after: Option<u64>,
 }
 
 impl From<&L1VaultSnapshot> for Vault {
@@ -188,6 +190,7 @@ impl From<&L1VaultSnapshot> for Vault {
             convicted: l.convicted,
             supply: l.dregg_supply,
             frozen: l.frozen,
+            freezes_after: l.freezes_after(),
         }
     }
 }
@@ -244,6 +247,8 @@ enum Kind {
     /// A disk that nodes write to will be full in days, or is nearly.
     DiskShort,
     DiskFull,
+    /// No batch for a whole lease, though nothing is owed: whoever makes one on a quiet network has failed, and in the end the vault can be frozen.
+    Idle,
     Whole,
     Ended,
 }
@@ -258,6 +263,7 @@ impl fmt::Display for Kind {
             Kind::PurseUrgent => f.write_str("a settler needs funds urgently"),
             Kind::DiskShort => f.write_str("a disk gets short"),
             Kind::DiskFull => f.write_str("a disk is nearly full"),
+            Kind::Idle => f.write_str("nobody makes a batch"),
             Kind::Whole => f.write_str("whole again"),
             Kind::Ended => f.write_str("the watch ended"),
         }
@@ -305,6 +311,7 @@ impl Until {
             Until::Never => "The watch itself is broken in part.".into(),
             Until::Settled(n) => format!("Batch {n} is late: somebody has a receipt for it, and Solana has not settled it."),
             Until::Taken(n) => format!("Entry {n} of the vault's queue, a deposit or a way out, waits for too long."),
+            Until::Moved(_) if kind == Kind::Idle => "No batch was made for a whole lease of the vault. Nobody came, and the maker, which has one made on a quiet network, did not either. Look at the maker: is it running, and what does its log say? If this goes on, anybody may freeze the vault for good.".into(),
             Until::Moved(_) => "The network stands: something waits, and Solana settles nothing.".into(),
             Until::Answers(n) => format!("{n} does not answer."),
             Until::Ready(n) if kind == Kind::NotReady => format!("{n} says that it cannot do its work."),
@@ -618,6 +625,8 @@ impl Watch {
 
     /// A look at the vault, whose answer came at `ms`.
     pub fn vault(&mut self, ms: u64, mut v: Vault) {
+        // The vault's own lease, and not what whoever watches asks for: that a quiet network makes no batch for some minutes is as it should be.
+        let idle = v.freezes_after.filter(|_| !v.frozen && !self.ended && v.slot > v.last_settled_slot.saturating_add(v.lease));
         let most = self.within.unwrap_or(u64::MAX);
         (v.lease, v.window) = (v.lease.min(most), v.window.min(most));
         if self.heard.is_none_or(|(slot, _)| v.slot > slot) {
@@ -672,6 +681,10 @@ impl Watch {
             n.up_slot.get_or_insert(v.slot);
         }
         self.owed(ms, &v);
+        if let Some(end) = idle {
+            let said = format!("Solana has settled no batch since slot {}, and it is slot {}. After slot {end} anybody may freeze the vault", v.last_settled_slot, v.slot);
+            self.trouble(ms, ms, Kind::Idle, "idle", Until::Moved((v.seq, v.inbox)), &said);
+        }
         self.first.get_or_insert_with(|| v.clone());
         self.l1 = Some(v);
     }

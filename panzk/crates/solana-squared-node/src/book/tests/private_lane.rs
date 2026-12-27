@@ -75,3 +75,35 @@ fn what_solana_cannot_be_shown_waits_and_exits_go_on() {
     assert!(a.results[2].is_ok(), "{:?}", a.results[2]);
     assert_eq!(a.exits, [Exit::pay(to, lamports)]);
 }
+
+/// A block of 35 days later: the private notes are as they were. Their epochs are of the ledger's slots, which are its batches, so time alone ends none and leaves a visitor nothing to end.
+#[test]
+fn quiet_weeks_end_no_epoch_of_the_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions { max_seqs: 16, max_rounds: 1, ticket_bits: 0, slot_len: 1, execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net")) };
+    let made = generate_cluster_configs(&options).unwrap();
+    let m = made.manifest;
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let (mut sequencer, member) = (env(1), env(2));
+    sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+    let state = DeskState::genesis(&member, &m).unwrap();
+    let mut t = Two::new(sequencer, member, state);
+    let pool = t.member.pool.clone().unwrap();
+    let begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+    t.batch(&begins, vec![], &[]);
+    let mut who: Vec<Trader> = (0..2).map(Trader::new).collect();
+    let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+    assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+
+    // At Devnet's 240 ms a slot.
+    let quiet = 35 * 86_400_000 / 240;
+    assert!(quiet > 6_000 * pool.shielded.epoch_slots);
+    t.state.tip.slot += quiet;
+    let until = t.state.ledger.slot + 3;
+    let worth = |side, tick| pool.ladder.collateral(side, tick).unwrap();
+    let orders = vec![who[0].offer(&t, false, worth(FlowSide::Buy, 75), 75, until).0, who[1].offer(&t, true, worth(FlowSide::Sell, 50), 50, until).0];
+    let a = t.batch(&[], orders, &[]);
+    assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["money"].is_string())), "{:?}", a.results);
+    assert!(a.after.tip.slot > quiet && (a.after.ledger.slot, a.after.notes.as_ref().unwrap().nullifiers().epoch()) == (3, 0));
+    assert!(Shown::of(&t.member, &a.tape.claims, &a.proofs).unwrap().unwrap().space < MOST_OF_CLAIMS);
+}

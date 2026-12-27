@@ -332,3 +332,23 @@ fn a_settler_without_the_rent_is_told_at_once() {
     update(&mut w, 14_000, None);
     assert!(w.troubles.iter().all(|x| x.over_ms.is_some()) && w.well());
 }
+
+/// A quiet network makes a batch within half of the lease (`seed-demo --keep`). When there was none for all of it a person is told, once, also where the watch asks for less than the lease; and nothing of it
+/// breaks a statement.
+#[test]
+fn a_lease_without_a_batch_is_told() {
+    let (mut w, mut t) = (Watch { within: Some(10), ..a_watch() }, teller("true", None));
+    let at = |slot, seq, last| super::super::Vault { freezes_after: Some(last + 900), ..vault(slot, seq, last) };
+    w.vault(100, at(1_000 + LEASE, 4, 1_000));
+    assert!(hears(&mut t, &mut w, 6_300).is_none());
+    w.vault(6_400, at(1_001 + LEASE, 4, 1_000));
+    has(&hears(&mut t, &mut w, 12_600).unwrap(), &["Look at the maker", "since slot 1000", "After slot 1900"]);
+    w.vault(13_000, at(1_002 + LEASE, 4, 1_000));
+    assert!(w.troubles.iter().filter(|x| x.kind == Kind::Idle).count() == 1 && w.broken().is_empty());
+    w.vault(14_000, at(1_010 + LEASE, 5, 1_005 + LEASE));
+    assert!(w.troubles.iter().all(|x| x.over_ms.is_some()));
+    // One that nobody can ever freeze has no such end.
+    let mut w = a_watch();
+    w.vault(100, vault(9_000, 4, 1_000));
+    assert!(w.troubles.is_empty());
+}

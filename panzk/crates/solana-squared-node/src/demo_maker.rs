@@ -8,6 +8,8 @@
 //!   for most who come buy.
 //! * **It collects.** What an order cleared at waits beside its escrow until its owner settles it (`crate::flow_claim`). The maker does that once its next order stands, so nobody waits for it.
 //! * **By the note.** An order is looked for by the escrow note that it makes, and its end by the change that it leaves, never by how many orders wait.
+//! * **It keeps the vault alive.** Where batches are made on demand a network without visitors makes none, and after the lease and the wind time anybody may freeze its vault for good. A resting order asks
+//!   for no batch. So when Solana has settled none for half of the lease, and nothing is on its way there, the maker has the shielded faucet pay it once.
 //! * **Once.** What is sent is written down before it is sent ([`Kept`]), and a maker that starts again waits for what the one before it sent. Two makers of one directory exclude each other.
 
 use std::fs::File;
@@ -18,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{SeedDemoArgs, Seeder, json_u64};
+use crate::l1::L1Adapter as _;
+use crate::watch::Vault;
 use panzk_zkvm::solana_squared::flow_curve::FlowSide;
 
 const DAY: u64 = 86_400;
@@ -130,6 +134,8 @@ pub(super) struct Kept {
     day: u64,
     pub(super) lamports: u64,
     pub(super) orders: u64,
+    /// The batch that it last had itself paid for so that there is one, by how many Solana had settled, and when, in Unix seconds.
+    pub(super) batch_asked: Option<(u64, u64)>,
 }
 
 impl Kept {
@@ -172,6 +178,12 @@ impl Kept {
         if self.day != now / DAY {
             (self.day, self.lamports, self.orders) = (now / DAY, 0, 0);
         }
+    }
+
+    /// Whether it is to have a batch made now. `unsettled`: how many batches are certified and wait for Solana, as the network says. Those, and whatever is in the vault's queue, are batches enough.
+    pub(super) fn wants_a_batch(&self, l1: &Vault, unsettled: Option<u64>, now: u64) -> bool {
+        let rests = unsettled == Some(0) && l1.waiting.is_empty() && !l1.frozen && l1.freezes_after.is_some();
+        rests && l1.slot.saturating_sub(l1.last_settled_slot) >= l1.lease / 2 && !self.batch_asked.is_some_and(|(seq, at)| seq == l1.seq && now.saturating_sub(at) < ON_ITS_WAY_S)
     }
 
     /// On which side the next order is, by how the last one ended.
@@ -229,6 +241,19 @@ impl Keeper<'_> {
         Ok(())
     }
 
+    /// Have a batch made, if there was none for half of the vault's lease.
+    fn keep_the_vault(&mut self, kept: &mut Kept, now: u64) -> Result<(), String> {
+        let l1 = Vault::from(&self.seeder.l1.observe_vault()?);
+        if !kept.wants_a_batch(&l1, self.seeder.ask("/status", None)?["certified_unsettled"].as_u64(), now) {
+            return Ok(());
+        }
+        kept.batch_asked = Some((l1.seq, now));
+        kept.save(&self.args.dir)?;
+        self.seeder.faucet_pays_maker(&self.args.dir)?;
+        self.say(format!("Solana had settled no batch for {} slots, and it asked for one: the vault's lease is {}", l1.slot.saturating_sub(l1.last_settled_slot), l1.lease));
+        Ok(())
+    }
+
     /// One look, and an order if there is none.
     fn turn(&mut self) -> Result<(), String> {
         let next = self.seeder.ask("/next", None)?;
@@ -240,6 +265,10 @@ impl Keeper<'_> {
         let state = self.seeder.ask("/state", None)?;
         let mut kept = Kept::load(dir)?;
         kept.on(now);
+        // Before anything that a bound or a missing token can stop, and it stops nothing of that.
+        if let Err(e) = self.keep_the_vault(&mut kept, now) {
+            self.say(format!("a batch that keeps the vault alive may be due, and it is tried again: {e}"));
+        }
         let stands = kept.order.as_ref().map(|o| o.stands(&state, slot, now)).transpose()?;
         match (stands, &mut kept.order) {
             (Some(Stands::Rests(all)), Some(o)) => {

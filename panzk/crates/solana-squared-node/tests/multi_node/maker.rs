@@ -178,3 +178,52 @@ fn a_network_without_private_orders_has_no_maker() {
     assert!(keeper.said().contains("there is nothing to keep: network advertises flow=null"), "{}", keeper.said());
     assert_eq!(kept(&n), Value::Null);
 }
+
+/// Five producers and no visitor for `SSQ_QUIET_DAYS` days of Devnet's slots (one, where nobody says more). Where batches are made on demand the maker has one made in time, over and over; the lottery makes
+/// its own. So the vault's lease never runs out, and then a visitor's private order is met. Without the maker the vault that waits for visitors can be frozen in the end, and is.
+fn quiet_days(two_gear: bool, slot_len: u64) {
+    let n = Net::with_lease(Some(216_000), |o| {
+        o.execution = L1ExecutionKind::in_room("open");
+        o.producers = vec![30, 25, 20, 15, 10];
+        (o.two_gear, o.slot_len, o.seats, o.provers, o.max_seqs, o.wind_slots) = (two_gear, slot_len, 16, 1, 1_024, 216_000);
+    }, |_| ());
+    let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
+    let w = visitor(&n, 0x51);
+    let keeper = Keeper::of(&n, "maker.log", 200, 0);
+    let first = stands(&n, "sell_tusd", "");
+    let days: u64 = std::env::var("SSQ_QUIET_DAYS").map_or(1, |d| d.parse().unwrap());
+    let (began, mut times) = (n.see(), 0);
+    while n.see().slot < began.slot + days * 360_000 {
+        let before = n.see();
+        // On the lottery no such gap comes of itself: half of a lease at once would look like one to the maker.
+        n.l1.warp_slots_rpc(before.lease_slots / if two_gear { 2 } else { 4 }).unwrap();
+        let after = until("Solana to settle a batch", || Some(n.see()).filter(|s| s.last_settled_slot > before.slot));
+        assert!(!after.frozen && after.last_settled_slot <= before.last_settled_slot + after.lease_slots, "{} and {}", before.last_settled_slot, after.last_settled_slot);
+        times += 1;
+        println!("{} slots, {times} times, {} batches settled", after.slot - began.slot, after.seq - began.seq);
+    }
+    assert_eq!(keeper.said().contains("Solana had settled no batch for"), two_gear);
+    let last = stands(&n, "sell_tusd", if kept(&n)["order"]["intent"] == first.as_str() { "" } else { &first });
+    let said = offers(&n, &network, &w, FlowSide::Buy, [2, 3]);
+    println!("after {days} quiet days: {said}");
+    stands(&n, "sell_tusd", &last);
+    assert_eq!(num(&state(&n)["cleared"]["filled"]), 2);
+    let (seq, _) = n.still();
+    drop(keeper);
+    if two_gear {
+        n.of.say(Word::Freeze);
+        let end = n.see().freezes_after().unwrap();
+        n.l1.warp_slots_rpc(end + 1 - n.see().slot).unwrap();
+        assert_eq!(until("the watchtower to freeze it", || Some(n.see()).filter(|s| s.frozen)).seq, seq);
+    }
+}
+
+#[test]
+fn quiet_days_on_the_lottery() {
+    quiet_days(false, 2);
+}
+
+#[test]
+fn quiet_days_on_the_clock_that_waits() {
+    quiet_days(true, 1);
+}

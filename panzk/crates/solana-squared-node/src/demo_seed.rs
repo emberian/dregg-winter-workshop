@@ -947,6 +947,22 @@ impl Seeder {
         Ok(all - kept.owed.len())
     }
 
+    /// The maker's private wallet, by its key in the network's directory.
+    fn maker_wallet(&self, dir: &Path) -> Result<([u8; 32], Wallet), String> {
+        let maker_seed = load_or_create_key(&dir.join("keys/demo-maker.key"))?;
+        let part = |label: &[u8]| -> [u8; 32] { digest50_framed(label, &[&maker_seed])[..32].try_into().expect("32 bytes") };
+        let sk = part(b"solana-squared.demo-maker-sk/v1");
+        Ok((sk, Wallet::from_seed(&part(b"solana-squared.demo-maker-wallet/v1"), &pool5_pk_prf(&sk))))
+    }
+
+    /// Have the shielded faucet pay the maker once. `/faucet` on a public front funds a public account, so this names the shielded one, on proof networks too.
+    fn faucet_pays_maker(&self, dir: &Path) -> Result<(), String> {
+        let (_, wallet) = self.maker_wallet(dir)?;
+        let to = wallet.address(&wallet.index(&1u64.to_le_bytes()));
+        let request = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(to.0) };
+        self.ask("/submit", Some(&serde_json::to_value(request).map_err(|e| e.to_string())?)).map(drop)
+    }
+
     /// Make an order of the maker's, prove it and send it. `want`: its side, or whichever the maker has a note for. `None`: what it needs is more than `limits` leave of the day.
     #[allow(clippy::too_many_arguments)]
     fn place(
@@ -983,16 +999,7 @@ impl Seeder {
             return Err("network Flow key or ladder differs from the manifest".into());
         }
 
-        // Deterministic shielded maker wallet
-        let maker_seed = load_or_create_key(&dir.join("keys/demo-maker.key"))?;
-        let sk: [u8; 32] = digest50_framed(b"solana-squared.demo-maker-sk/v1", &[&maker_seed])[..32]
-            .try_into()
-            .expect("32 bytes");
-        let wseed: [u8; 32] =
-            digest50_framed(b"solana-squared.demo-maker-wallet/v1", &[&maker_seed])[..32]
-                .try_into()
-                .expect("32 bytes");
-        let wallet = Wallet::from_seed(&wseed, &pool5_pk_prf(&sk));
+        let (sk, wallet) = self.maker_wallet(dir)?;
         let payee_at = |nonce: u64| -> Payee { wallet.address(&wallet.index(&nonce.to_le_bytes())) };
 
         let wallet_rec = |r: &NoteRecord| {
@@ -1101,10 +1108,7 @@ impl Seeder {
                 self.ask("/renew", Some(&body))?;
                 self.say(format_args!("maker: made a new note of one that was in a sum which paid nobody"));
             } else if sells {
-                // /faucet on a public front funds a public account. Address the
-                // shielded faucet explicitly, including on proof networks.
-                let request = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(payee_at(1).0) };
-                self.ask("/submit", Some(&serde_json::to_value(request).map_err(|e| e.to_string())?))?;
+                self.faucet_pays_maker(dir)?;
             } else {
                 let maker_acct = self.user(dir, "flow-maker")?;
                 let need = min_sol.checked_add(ACTION_FEE).ok_or("maker_lamports overflow")?;
