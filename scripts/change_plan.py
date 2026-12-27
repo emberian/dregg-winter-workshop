@@ -556,7 +556,7 @@ def plan(tree, base, paths):
             jobs.append(Job('lb', ('git', 'diff', '--check', base, tree.commit)))
         elif f.endswith('.py') or f == 'scripts/protocol-benchmarks':
             if f in ('scripts/check.py', 'scripts/change.py', 'scripts/change_plan.py', 'scripts/test_change.py',
-                     'scripts/registries.py', 'scripts/split_registries.py'):
+                     'scripts/landing.py', 'scripts/test_landing.py', 'scripts/registries.py', 'scripts/split_registries.py'):
                 scripts.add('scripts/test_change.test.mjs')
             elif f in ('scripts/integrator.py', 'scripts/test_integrator.py'):
                 jobs.append(Job('lb', ('python3', '-B', 'scripts/test_integrator.py', '-v')))

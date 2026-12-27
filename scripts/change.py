@@ -183,7 +183,7 @@ def redundant_excludes(before, now, edits):
         return False  # a deletion or replacement needs the usual three-way merge
 
 
-def candidate(tmp, parent, before, edits, message):
+def candidate(tmp, parent, before, edits, message, author=()):
     now = Tree(parent)
     entries = []
     for f, value in edits.items():
@@ -200,7 +200,7 @@ def candidate(tmp, parent, before, edits, message):
             entries.append(f'{mode} {blob}\t{f}\0')
     if not entries:
         raise ValueError('no changes to these files against main')
-    env = dict(os.environ, GIT_INDEX_FILE=str(tmp / 'index'))
+    env = dict(os.environ, GIT_INDEX_FILE=str(tmp / 'index'), **dict(author))
     git('read-tree', parent, env=env)
     git('update-index', '-z', '--index-info', data=''.join(entries).encode(), env=env)
     tree = git('write-tree', env=env).decode().strip()
@@ -344,6 +344,9 @@ def quick_limit(log):
                  re.search(r'^lb: END [1-9]\d*\s*\Z', log, re.M)))
 
 
+TOGETHER = 'landing-together'  # the lane of --together (landing.py): one workspace of the pool for all its rounds
+
+
 def workspace(lane):
     # lb accepts 2..80 characters. Keep existing lane assignments whenever possible.
     if 2 <= len(lane) <= 80:
@@ -352,17 +355,25 @@ def workspace(lane):
 
 
 # Executed inside the lane workspace by lb. Keep generated outputs and compiler
-# caches in place. Save source files by rename, preserving modes and mtimes.
+# caches in place. Save source files by rename, preserving modes. What is put back
+# gets the present time: with its old one Cargo would take the build of the candidate
+# for a build of this file, and answer the next call with it.
+#
+# With `stand`, for the workspace of --together alone, the candidate stays when the
+# call ends: a file that the next one has too keeps its time, and Cargo what it built
+# of it. Nothing is trusted of what stands there, each call compares it with its own tree.
 LAY = r"""
 from pathlib import Path
 import os, subprocess, sys, tarfile, shutil
 here, rev = Path(__file__).parent, sys.argv[1]
 old, log = here / 'old', here / 'changed'
+stand, stood = sys.argv[2:] == ['stand'], Path('.lb/stood')
 if rev == 'restore':
     for name in reversed(log.read_bytes().decode().split('\0')[:-1] if log.exists() else []):
         f, saved = Path(name), old / name
         if saved.exists():
             saved.replace(f)
+            os.utime(f)
         else:
             f.unlink(missing_ok=True)
     # Only this call's random upload directory, after all originals are back.
@@ -382,6 +393,8 @@ if rev != 'lean':
                    if not f.startswith('.lb/') and (f.endswith(('.rs', '.lean', '/Cargo.toml'))
                    or (f.startswith(('scripts/artifacts.d/', 'scripts/gates.d/')) and f.endswith('.tsv'))))
     tracked = paths('ls-tree', '-r', '--name-only', rev)
+    if stand and stood.exists():
+        changed.update(f for f in stood.read_text().split('\0')[:-1] if f not in tracked and Path(f).exists())
     # git diff sees files absent from the index as deleted, even if an
     # untracked file of the same name already exists in the workspace.
     keep = sorted(changed & tracked)
@@ -399,15 +412,20 @@ def lay(name, data=None, mode=0):
     if f.exists():
         if data is not None and f.read_bytes() == data and (f.stat().st_mode & 0o111) == (mode & 0o111):
             return
-        saved = old / f
-        saved.parent.mkdir(exist_ok=True, parents=True)
-        f.replace(saved)
-    with log.open('ab') as out:
+        if stand and data is None:
+            return f.unlink()
+        if not stand:
+            saved = old / f
+            saved.parent.mkdir(exist_ok=True, parents=True)
+            f.replace(saved)
+    with (stood if stand else log).open('ab') as out:
         out.write(name.encode() + b'\0')
     if data is not None:
         f.parent.mkdir(exist_ok=True, parents=True)
-        f.write_bytes(data)
-        f.chmod(0o755 if mode & 0o111 else 0o644)
+        new = here / 'new'
+        new.write_bytes(data)
+        new.chmod(0o755 if mode & 0o111 else 0o644)
+        new.replace(f)
 
 for name in changed - set(keep):
     lay(name)
@@ -494,7 +512,7 @@ def pool(tmp, parent, rev, jobs, lane, log):
         (overlay / 'lay.py').write_text(LAY)
         cmd += ['exec 9>.lb/change.lock', 'flock 9',
                 f"trap 'python3 {prefix}/lay.py restore || exit 2' EXIT",
-                f'python3 {prefix}/lay.py ' + ('lean' if lean_only else rev)]
+                f'python3 {prefix}/lay.py ' + ('lean' if lean_only else rev) + (' stand' if lane == TOGETHER else '')]
     cmd.append('echo change: candidate ready')
     quick, npm = True, set()
     emitting = any(j.args[0] == 'scripts/emit-all' for j in jobs)
@@ -890,6 +908,59 @@ def quick_look(rev, changed, logs):
     return proc.returncode == 1 and proc.stdout.rstrip().endswith('\nlook: this cannot compile')
 
 
+class Round:
+    """The checks of one landing over the candidates it makes. Once one is green,
+    the next is asked only what differs between the two."""
+    def __init__(self, lane, pooled=False):
+        self.lane, self.pooled = lane, pooled
+        self.selected, self.tree, self.verified, self.receipts = (), None, {}, {}
+
+    def jobs(self, tree, parent, changed, land=True):
+        selected, notes = plan(tree, parent, changed)
+        selected = ([pool_cargo(j) if j.engine == 'desk' else j for j in selected] if self.pooled
+                    else route(selected, self.lane, self.selected))
+        if self.tree:
+            jobs = retry_jobs(self.selected, selected, self.tree, tree, changed, self.receipts)
+            say(f'main advanced, reusing {len(selected) - len(jobs)} unchanged checks')
+        else:
+            jobs = selected.copy()
+            for note in notes:
+                say('  ' + note)
+        self.selected, self.tree = selected, tree
+        gate = Job('lb', ('scripts/check-artifacts', tree.commit))
+        if land and gate not in jobs:
+            jobs.append(gate)
+        for job in jobs:
+            say('  ' + str(job))
+        return jobs
+
+    def check(self, tmp, parent, tree, jobs, logs):
+        self.verified = {j: base for j, base in self.verified.items() if j in self.selected and j not in jobs}
+        status, reason = check(tmp, self.lane, parent, tree, jobs, logs, self.verified)
+        self.receipts = {} if status else cargo_receipts(jobs, logs)
+        return status, reason
+
+    def evidence(self, parent):
+        return land_evidence(self.selected, self.verified, parent)
+
+
+def push(rev, parent, logs):
+    """None once origin/main has the commit, else the tip that was there first."""
+    say(f'pushing {rev[:12]} to origin/main')
+    p = subprocess.run(['git', 'push', '--porcelain', 'origin', rev + ':refs/heads/main'],
+                       capture_output=True, text=True)
+    (logs / 'push.log').write_text(p.stdout + p.stderr)
+    if p.returncode == 0:
+        return None
+    say(f'push log {logs / "push.log"}')
+    tip = main_tip()
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', rev, tip]).returncode == 0:
+        return None
+    if tip == parent or not re.search('rejected|non-fast-forward|fetch first|cannot lock ref', p.stdout + p.stderr):
+        raise ValueError('push failed: ' + (p.stderr or p.stdout)[-450:])
+    return tip
+
+
 def execute(args):
     root = Path(git('rev-parse', '--show-toplevel').decode().strip())
     name = args.lane or os.getenv('SWARM_LANE') or os.getenv('LB_LANE')
@@ -948,26 +1019,12 @@ def execute(args):
         tmp = Path(scratch)
         msg = tmp / 'message'
         msg.write_text((args.message or 'Update ' + ', '.join(sorted(edits))[:120]) + '\n')
-        verified, previous, receipts = {}, (), {}
+        checks = Round(name)
         for attempt in range(12):
             tree, changed = candidate(tmp, parent, before, edits, msg)
             rev = tree.commit
             say(f'main {parent[:12]}, candidate {rev[:12]}\n' + '\n'.join('  ' + f for f in sorted(changed)))
-            selected, notes = plan(tree, parent, changed)
-            selected = route(selected, name, previous)
-            if attempt:
-                jobs = retry_jobs(previous, selected, old_tree, tree, changed, receipts)
-                say(f'main advanced, reusing {len(selected) - len(jobs)} unchanged checks')
-            else:
-                jobs = selected.copy()
-                for note in notes:
-                    say('  ' + note)
-            previous, old_tree = selected, tree
-            gate = Job('lb', ('scripts/check-artifacts', rev))
-            if args.land and gate not in jobs:
-                jobs.append(gate)
-            for job in jobs:
-                say('  ' + str(job))
+            jobs = checks.jobs(tree, parent, changed, args.land)
             if args.plan:
                 rust_base(tmp, parent, tree, rust_jobs(jobs))
                 return 2, 'plan only, no checks requested'
@@ -975,28 +1032,24 @@ def execute(args):
             logs.mkdir()
             if (not attempt or any(j.args[0] != 'scripts/check-artifacts' for j in jobs)) and quick_look(rev, changed, logs):
                 return 1, f'quick Rust diagnostic, see {logs / "look.log"}'
-            verified = {j: base for j, base in verified.items() if j in selected and j not in jobs}
-            status, reason = check(tmp, name, parent, tree, jobs, logs, verified)
+            if args.together and args.land and not attempt and any(j.engine == 'desk' or j.args[0] == 'cargo' for j in jobs):
+                import landing
+                held = {str(disk): read(disk) for disk in sources.values()}
+                if any(source(f) != value for f, value in inputs.items()):
+                    raise ValueError('an input changed during the check. Nothing pushed')
+                if answer := landing.join(name, parent, tree, changed, msg.read_text(), held):
+                    return answer
+            status, reason = checks.check(tmp, parent, tree, jobs, logs)
             if status or not args.land:
                 if status or 'Rust over verified' in reason:
                     return status, reason
                 return 0, f'checked {rev[:12]} on {parent[:12]}' + (' · ' + reason if reason else '')
-            receipts = cargo_receipts(jobs, logs)
-            evidence = land_evidence(selected, verified, parent)
+            evidence = checks.evidence(parent)
             if any(source(f) != value for f, value in inputs.items()):
                 raise ValueError('an input changed during the check. Nothing pushed')
-            say(f'pushing {rev[:12]} to origin/main')
-            push = subprocess.run(['git', 'push', '--porcelain', 'origin', rev + ':refs/heads/main'],
-                                  capture_output=True, text=True)
-            (logs / 'push.log').write_text(push.stdout + push.stderr)
-            if push.returncode == 0:
+            tip = push(rev, parent, logs)
+            if tip is None:
                 return 0, 'landed ' + rev + ' on origin/main' + (' · ' + evidence if evidence else '')
-            say(f'push log {logs / "push.log"}')
-            tip = main_tip()
-            if subprocess.run(['git', 'merge-base', '--is-ancestor', rev, tip]).returncode == 0:
-                return 0, 'landed ' + rev + ' on origin/main' + (' · ' + evidence if evidence else '')
-            if tip == parent or not re.search('rejected|non-fast-forward|fetch first|cannot lock ref', push.stdout + push.stderr):
-                raise ValueError('push failed: ' + (push.stderr or push.stdout)[-450:])
             before, parent = Tree(parent), tip
             # Reapply only the checked delta to the new parent, never read the shared index.
             edits = {f: tree.files.get(f) for f in changed}
@@ -1005,9 +1058,11 @@ def execute(args):
 
 def main(argv):
     p = argparse.ArgumentParser(prog='scripts/check.py change', description=__doc__,
-            usage='%(prog)s [land] [FILE...] [--plan] [--lane NAME] [--base REV] [--as COPY PATH] [-m MESSAGE]',
+            usage='%(prog)s [land] [FILE...] [--plan] [--together] [--lane NAME] [--base REV] [--as COPY PATH] [-m MESSAGE]',
             epilog='land checks and pushes named files on origin/main using a private index.')
     p.add_argument('--plan', action='store_true', help='list checks without running or pushing')
+    p.add_argument('--together', action='store_true', help='land with the other lanes that wait: one check and one push '
+                   'for all, a commit for each (only where the plan has a cargo job)')
     p.add_argument('--lane', help='bus name, defaults to the current lane')
     p.add_argument('--base', default='HEAD', help='revision the files were edited from')
     p.add_argument('--as', dest='copies', default=[], nargs=2, action='append', metavar=('COPY', 'PATH'))

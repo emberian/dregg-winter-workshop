@@ -695,7 +695,9 @@ class Candidate(unittest.TestCase):
         self.write(script, c.LAY)
         def invoke(arg):
             c.subprocess.run([c.sys.executable, str(script), arg], check=True)
+        os.utime(path, (1, 1))
         invoke(tree.commit)
+        built = Path(path).stat().st_mtime
         self.assertTrue(os.access(path, os.X_OK))
         self.assertEqual(Path(path).read_text(), 'new\n')
         self.assertEqual(Path('Cargo.lock').read_text(), 'base\n')
@@ -704,9 +706,39 @@ class Candidate(unittest.TestCase):
         self.assertEqual(Path('Cargo.lock').read_text(), 'locally regenerated\n')
         self.assertEqual(Path('other.rs').read_text(), 'unrelated\n')
         self.assertEqual(Path(path).read_text(), 'pre-existing\n')
+        self.assertGreaterEqual(Path(path).stat().st_mtime, built)
         self.assertFalse(os.access(path, os.X_OK))
         self.assertEqual(git('rev-parse', 'HEAD').decode().strip(), self.base)
         self.assertFalse(directory.exists())
+
+    def test_the_group_workspace_keeps_the_times_of_what_stands(self):
+        a, b, data, gone = 'a/lib.rs', 'b/lib.rs', 'a/data.bin', 'a/old.rs'
+        first, _ = self.make({a: 'one\n', b: 'one\n', data: 'first\n', gone: 'base\n'})
+        second, _ = self.make({a: 'one\n', b: 'two\n'})
+        for f in (a, b, data, gone):
+            Path(f).unlink()
+        self.write('.lb/x', '')
+
+        def invoke(rev, end=True):
+            script = self.scratch / 'upload' / 'lay.py'
+            self.write(script, c.LAY)
+            c.subprocess.run([c.sys.executable, str(script), rev, 'stand'], check=True)
+            if end:
+                c.subprocess.run([c.sys.executable, str(script), 'restore'], check=True)
+                self.assertFalse(script.parent.exists())
+        invoke(first.commit)
+        for f in (a, b, data, gone):
+            os.utime(f, (1, 1))
+        # A call that was stopped: no end, and a file half written.
+        invoke(first.commit, end=False)
+        self.assertEqual({Path(f).stat().st_mtime for f in (a, b, data, gone)}, {1})
+        self.write(b, 'tw')
+        os.utime(b, (1, 1))
+        invoke(second.commit)
+        self.assertEqual((Path(a).stat().st_mtime, Path(b).read_text()), (1, 'two\n'))
+        self.assertGreater(Path(b).stat().st_mtime, 1)
+        # Neither a removed source nor a file of the candidate before stays.
+        self.assertEqual([Path(f).exists() for f in (data, gone)], [False, False])
 
     def test_published_only_complete_ancestors(self):
         old, _ = self.make({'old': 'ok'})
