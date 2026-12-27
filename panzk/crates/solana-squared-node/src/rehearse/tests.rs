@@ -390,6 +390,19 @@ fn liars_are_as_many_as_the_protocol_bears() {
     }
 }
 
+/// The stake of whoever signed twice is gone and every other is what it was. One that is still there, and one of the honest that is gone or less, are each said.
+#[test]
+fn who_signed_twice_has_lost_its_stake_and_nobody_else() {
+    let of = |s: &[(u8, u64)]| s.iter().map(|(k, n)| ([*k; 32], *n)).collect::<BTreeMap<_, _>>();
+    let (began, twice) = (of(&[(1, 30), (2, 25), (3, 10)]), BTreeSet::from([[3; 32]]));
+    let says = |now: &[(u8, u64)]| run::lost(began.clone(), &of(now), &twice);
+    assert_eq!(says(&[(1, 30), (2, 25)]), Ok(vec![10]));
+    for now in [&[(1, 30), (2, 25), (3, 10)][..], &[(1, 30)], &[(1, 30), (2, 24)]] {
+        assert!(says(now).unwrap_err().contains("of the honest"), "{now:?}");
+    }
+    assert!(run::lost(of(&[(1, 30)]), &of(&[(1, 30)]), &twice).is_err());
+}
+
 /// What makes a node lie is in no build but one that says so.
 #[test]
 fn a_build_says_whether_its_nodes_can_lie() {

@@ -177,6 +177,12 @@ pub(super) struct Running<'a> {
     down: Mutex<BTreeSet<String>>,
 }
 
+/// What those who signed `twice` had when the network `began`, if L1 has the stakes of all others and no more `now`.
+pub(super) fn lost(mut began: BTreeMap<[u8; 32], u64>, now: &BTreeMap<[u8; 32], u64>, twice: &BTreeSet<[u8; 32]>) -> Result<Vec<u64>, String> {
+    let had = twice.iter().map(|k| began.remove(k).ok_or("a liar who never had a stake")).collect::<Result<Vec<_>, _>>()?;
+    if *now == began { Ok(had) } else { Err(format!("L1 has the stakes {now:?}, and those of the honest are {began:?}; who signed twice: {twice:?}")) }
+}
+
 impl Running<'_> {
     fn tell(&self, line: &str) -> Result<(), String> {
         let mut down = self.down.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,15 +262,9 @@ impl Running<'_> {
         Err(format!("nobody was met in the middle of a batch that L1 had not settled: {tries:?}"))
     }
 
-    /// The stakes that L1 has, by their keys, without those that are convicted.
-    fn stakes(&self) -> Result<BTreeMap<[u8; 32], u64>, String> {
+    /// Whoever signed two statements of one number has lost its stake, and nobody else has lost any, of what the network began with. A liar may lose its own before anybody uses the network.
+    fn liars_lost(&self) -> Result<Value, String> {
         use crate::l1::L1Adapter as _;
-        let l1 = crate::l1::SolanaRpcL1Client::from_manifest(&crate::config::NetworkManifest::load(&self.net.manifest)?, None, None)?;
-        Ok(l1.observe_vault()?.stakers.into_iter().map(|s| (s.key, s.bonded)).collect())
-    }
-
-    /// Whoever signed two statements of one number has lost its stake, and nobody else has lost any: what the liars had `before`, if there are such.
-    fn liars_lost(&self, before: &BTreeMap<[u8; 32], u64>) -> Result<Value, String> {
         let twice = self.p.liars.iter().flat_map(|l| &l.nodes).filter(|(_, lie)| *lie == TWICE).map(|(node, _)| {
             let name = if node == "sequencer" { "operator".into() } else { node.clone() };
             Ok(crate::config::load_ed25519_signing_key(self.p.out().join(format!("net/keys/{name}.key")))?.verifying_key().to_bytes())
@@ -272,12 +272,10 @@ impl Running<'_> {
         if twice.is_empty() {
             return Ok(Value::Null);
         }
-        let (mut honest, now) = (before.clone(), self.stakes()?);
-        let had: Vec<u64> = twice.iter().map(|k| honest.remove(k).ok_or("a liar without a stake at the beginning")).collect::<Result<_, _>>()?;
-        if now != honest {
-            return Err(format!("the stakes on L1 are not those of the honest alone. Before: {before:?}. Now: {now:?}. Who signed twice: {twice:?}"));
-        }
-        Ok(json!({ "signed_twice": twice.len(), "lost": had }))
+        let m = crate::config::NetworkManifest::load(&self.net.manifest)?;
+        let began = m.producers.iter().flat_map(|p| &p.list).map(|p| Ok((crate::config::decode_hex_exact::<32>("a producer's key", &p.ed25519_pubkey_hex)?, p.stake))).collect::<Result<BTreeMap<_, _>, String>>()?;
+        let now = crate::l1::SolanaRpcL1Client::from_manifest(&m, None, None)?.observe_vault()?.stakers.into_iter().map(|s| (s.key, s.bonded)).collect();
+        lost(began, &now, &twice).map(|had| json!({ "signed_twice": twice.len(), "lost": had }))
     }
 
     /// Do it, and undo it: what there is to say of it.
@@ -602,7 +600,6 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
             Ok(path)
         }).collect::<Result<Vec<_>, String>>()
     })?;
-    let stakes = if p.liars.is_some() { r.stakes()? } else { BTreeMap::new() };
     if p.liars.iter().flat_map(|l| l.nodes.values()).any(|l| l == TWICE) {
         r.tell("expect conviction")?;
     }
@@ -654,7 +651,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     });
     went?;
     let last = r.settled();
-    let liars = r.liars_lost(&stakes).map_err(|e| r.fails(e)).ok();
+    let liars = r.liars_lost().map_err(|e| r.fails(e)).ok();
     let end = if a.to_the_end { steps.step("the end of the network", || r.ends(&people)).map_err(|e| r.fails(e)).ok() } else { None };
     let (_, stopped) = (r.tell("stop"), watcher.verdict());
     if let Err(e) = stopped {
