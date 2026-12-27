@@ -677,12 +677,24 @@ def emit(opts, stage):
             except (ValueError, OSError, subprocess.SubprocessError) as e:
                 say(f"uncached {name}: {e}")
         prev = old.get("jobs", {}).get(name, {})
+        # Cargo incorporates the absolute path of dependencies outside an
+        # SBF crate's standalone workspace into their identities. A consumer
+        # can request the publisher's build, but its own rebuild is distinct.
+        origin = {}
+        if k and job["target"] == "cargo-build-sbf":
+            source_key = k
+            origin["sbf_root"] = prev.get("sbf_root", str(ROOT))
+            k = digest([source_key, origin])
         if k and prev.get("key") == k and valid_files(job, prev.get("files")) and all(
                 (ROOT / p).is_file() and not (ROOT / p).is_symlink() and sha(ROOT / p) == h
                 for p, h in prev["files"].items()):
             return "kept", prev, 0
         out = Path(tempfile.mkdtemp(dir=stage))
         files = lookup(job, k, out) if k else None
+        if files is None and origin and origin["sbf_root"] != str(ROOT):
+            origin["sbf_root"] = str(ROOT)
+            k = digest([source_key, origin])
+            files = lookup(job, k, out)
         verdict = "hit"
         if files is None:
             if name in opts.defer:
@@ -725,7 +737,7 @@ def emit(opts, stage):
         elif not opts.keep:
             shutil.rmtree(out)
         say(f"{verdict}   {name} ({time.monotonic()-started:.2f} s)")
-        return verdict, dict(key=k, files=files), changes
+        return verdict, dict(key=k, files=files, **origin), changes
 
     pending, running = dict(jobs), {}
     changed, kept, ran, hits = 0, 0, 0, 0

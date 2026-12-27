@@ -372,6 +372,39 @@ mod tests {
             self.assertEqual(run("+solana", "build"), "rustup +solana build")
             self.assertEqual(run("run", "--manifest-path", "a"), "rustup run --manifest-path a")
 
+    def test_sbf_rebuild_uses_the_local_root(self):
+        from emit_cache import read_record
+        name = "panzk/private-runtime-sbf"
+        crate = "panzk/crates/private-runtime-sbf"
+        dest = "panzk/crates/panzk-zkvm/artifacts/private_defi/private_runtime.so"
+        self.write(f"{crate}/Cargo.toml", '[package]\nname="private-runtime-sbf"\nversion="0.1.0"\n[workspace]\n')
+        self.write("scripts/artifacts.tsv",
+                   f'{name}\tcmd\t{crate}\tcargo-build-sbf\t--arch v3 -- --locked && cp '
+                   '"${CARGO_TARGET_DIR:-target}/deploy/private_runtime_sbf.so" '
+                   f'@OUT@/{dest}\t{dest}\t2\t-\n')
+        self.write("bin/cargo-build-sbf", '''#!/bin/sh
+if [ "$1" = --version ]; then echo stub; exit; fi
+mkdir -p "$CARGO_TARGET_DIR/deploy"
+printf %s "$PWD" > "$CARGO_TARGET_DIR/deploy/private_runtime_sbf.so"
+''').chmod(0o755)
+        self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
+        self.assertIn("1 ran", self.call(name))
+        receipt = "target/emit-all/inputs.json"
+        original = read_record(self.root / receipt)["jobs"][name]
+        with tempfile.TemporaryDirectory() as second:
+            self.root = shutil.copytree(self.root, Path(second) / "other")
+            (self.root / dest).unlink()
+            self.assertIn("1 restored", self.call(name))
+            self.assertEqual((self.root / dest).read_text(), f'{original["sbf_root"]}/{crate}')
+            (self.root / dest).unlink()
+            (Path(self.env["EMIT_STORE"]) / original["key"]).unlink()
+            self.assertIn("1 ran", self.call(name))
+            local = read_record(self.root / receipt)["jobs"][name]
+            self.assertNotEqual(local["key"], original["key"])
+            self.assertEqual(local["sbf_root"], str(self.root.resolve()))
+            self.assertEqual((self.root / dest).read_text(), str(self.root.resolve() / crate))
+            self.assertFalse((Path(self.env["EMIT_STORE"]) / original["key"]).exists())
+
     def test_sbf_uses_its_own_compiler_without_changing_other_jobs(self):
         self.write("bin/cargo-build-sbf", '#!/bin/sh\nprintf %s "$CARGO_BUILD_RUSTC" > "$1"\n').chmod(0o755)
         self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
