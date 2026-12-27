@@ -113,10 +113,13 @@ export function Markets(p: {
           </Show>
           <WayOut session={session} into="trade" />
         </section></Show>
+        <For each={kind === "claims" ? (x().bearerPartitions ?? []).filter(v => v.basisOf === address && v.proofMode === "l1_proof" &&
+          v.hall?.proofMode === "l1_proof" && x().venueProofs?.some(a => a.venue === "hall" && a.address === v.hall!.address && a.proofMode === "l1_proof")
+        ).map(v => v.hall!.address) : []}>{id => <PublicBid session={session} all={x()} id={id} ready={!!ready()} />}</For>
         <Show when={closed(x())}><p class="notice" role="status">
           <Show when={kind === "claims" && x().claims.some(c => c.of.address === address && c.dealer?.proofMode === "l1_proof")}
-            fallback={<>This network settles by proofs, and they don’t cover this market yet. You can look at it, but you can’t trade in it. <a href="#/markets/notes">Trade where you can</a></>}>
-            Choose Dealer to buy or sell public bearer claims. Private claims and orders in the hall are unavailable here.
+            fallback={<>The batch proof does not cover trades through this form. <a href="#/markets/notes">Trade where you can</a></>}>
+            Choose Dealer to buy or sell public bearer claims. Private claims and private orders are unavailable here.
           </Show>
         </p></Show>
         <MarketInstruments enabled={tools(x())} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
@@ -586,4 +589,28 @@ function Rest(p: { session: Session; ready: boolean; own: All["books"][number] |
       </Show>
       <p>{s.owed === "0" ? "Nobody has taken any of it." : `Paid for what was taken: ${s.ask ? sol(s.owed) : token(s.owed)}.`}</p><Go of={b} name="Take it out" quiet /></li>; }}</Rows></ul></Show>
   </div>;
+}
+
+/** The binary issuer and its public hall are separate registrations from the source market's notes. */
+function PublicBid(p: { session: Session; all: All; id: string; ready: boolean }) {
+  const v = () => p.all.bearerPartitions!.find(b => b.hall?.address === p.id)!;
+  const hall = () => v().hall!, [lots, size] = createSignal("1"), [price, limit] = createSignal(""), [mask, choose] = createSignal("1");
+  const open = () => !hall().cleared && hall().orders.length < hall().maxOrders && BigInt(p.all.slot) + 1n < BigInt(hall().closes);
+  const cost = () => {
+    return (units(price(), 9) ?? 0n) * (units(lots(), 0) ?? 0n);
+  };
+  const send = doing(() => p.session.act(l => l.hallBid(p.id, BigInt(mask()), units(lots(), 0) ?? 0n, units(price(), 9) ?? 0n)));
+  return <Panel title="Public partition hall">
+    <Facts of={[["Hall", base58(p.id)], ["Orders", hall().orders.length], ["Closes at slot", hall().closes], ["Expiry slot", v().deadline]]} />
+    <p>{v().trust}</p>
+    <Show when={open()} fallback={<p>This batch takes no more orders.</p>}>
+      <label>Claims to buy<select value={mask()} onChange={e => choose(e.currentTarget.value)}>
+        <option value="1">{v().legs[0]}</option><option value="2">{v().legs[1]}</option><option value="3">Both claims</option>
+      </select></label>
+      <Field name="Lots to bid" value={lots()} set={size} numeric />
+      <Field name="SOL per lot" value={price()} set={limit} numeric />
+      <p>Deposit {sol(cost())} plus a 0.000005 SOL fee. The order and account are public. The hall holds this deposit until clearing or expiry. Collecting the result requires a separate order.</p>
+      <Go of={send} name="Place public bid" busy="Placing bid…" disabled={!p.ready || cost() <= 0n} />
+    </Show>
+  </Panel>;
 }

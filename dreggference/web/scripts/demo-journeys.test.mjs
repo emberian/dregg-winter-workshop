@@ -48,13 +48,15 @@ before(async () => {
     const bin = env.SOLANA_SQUARED_BIN, program = env.SOLANA_SQUARED_SBF_SO;
     assert.ok(bin && program, "Name a network that runs (DEMO_SITE, DEMO_NODE), or the node and the vault program to start one (SOLANA_SQUARED_BIN, SOLANA_SQUARED_SBF_SO).");
     const dir = mkdtempSync(join(tmpdir(), "demo-journeys-"));
-    let base = spl ? 28400 : 23_000 + (process.pid % 250) * 96;
-    if (spl) assert.ok((await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean), "SPL localnet ports are in use");
+    const feeds = !spl && env.DEMO_BEARER_FEEDS;
+    let base = spl || feeds ? 28400 : 23_000 + (process.pid % 250) * 96;
+    if (spl || feeds) assert.ok((await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean), "Localnet ports are in use");
     while (!(await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean)) base = 23_000 + ((base - 23_000 + 96) % 28_000);
     let faucet;
     down = () => { faucet?.kill(); try { execFileSync(bin, ["localnet", "down", "--dir", join(dir, "net")], { stdio: "ignore", timeout: 60_000 }); } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } };
     const offers = env.DEMO_OFFERS ? ["--offers", resolve(env.DEMO_OFFERS)] : [];
     const mode = spl ? ["--bridge-mint", spl.address + ":6", "--no-pool", "--no-agent", "--relays", "0", "--max-seqs", "32"] : ["--slot-orders"];
+    if (feeds) mode.push("--bearer-feeds", resolve(feeds), "--no-agent", "--relays", "0", "--max-seqs", "64");
     execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--execution", "l1-proof", "--profile", env.DEMO_PROFILE ?? "one-sequencer", "--demo", ...mode, "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
       { env: localProofEnv(program), stdio: ["ignore", "inherit", "inherit"], timeout: 600_000 });
     NODE = readFileSync(join(dir, "net/network.toml"), "utf8").match(/^light_client_url = "(.*)"/m)[1].replace(/\/+$/, "");
@@ -747,10 +749,24 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   await v.end();
 });
 
+// Run just the bearer hall with DEMO_ONLY=hall and DEMO_BEARER_FEEDS pointing to the localnet feed specifications.
+test("hall: a public bid settles at the registered partition hall", { skip: !only?.includes("hall"), timeout: 4 * T }, async t => {
+  const manifest = await ask("/manifest");
+  assert.equal(manifest.execution.mode, "l1-zk-proof");
+  assert.match(manifest.execution.room, /^venues:(?!0{64}$)[0-9a-f]{64}$/);
+  assert.ok(net.oneTime && net.settledBy === "proof");
+  t.diagnostic(JSON.stringify({ site: SITE, vault: base58(net.vault), room: manifest.execution.room, chromium: browser.version() }));
+  await check("markets-check.mjs", "--node", NODE, "--site", SITE, "--only", "hall", ...pictures("--shots"));
+  const markets = await ask("/markets");
+  t.diagnostic(JSON.stringify({ batches: (await ask("/state")).batches, settled: (await ask("/status")).l1_seq, halls: markets.bearerPartitions.map(v => v.hall) }));
+});
+
 test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T, concurrency: 4 }, async t => {
   if (!net.markets) return t.skip("this network has no markets");
   const m = await ask("/markets");
   const venues = [m.clmm?.proofMode === "l1_proof" && "pool", m.books?.some(b => b.proofMode === "l1_proof") && "books",
+    m.bearerPartitions?.some(p => p.proofMode === "l1_proof" && p.hall?.proofMode === "l1_proof" &&
+      !p.hall.cleared && p.hall.orders.length < p.hall.maxOrders && BigInt(m.slot) + 1n < BigInt(p.hall.closes)) && "hall",
     m.claims?.some(c => c.dealer?.proofMode === "l1_proof") && "claims"].filter(Boolean);
   if (!venues.length) return t.skip("no proof-settled markets on this network");
   // One visitor for each venue, at once, as `markets-check.mjs` has them: a row for each.

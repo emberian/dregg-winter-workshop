@@ -89,6 +89,8 @@ choice! {
         Order { market: H32, asset: Num, sell: bool, amount: Num, least: Num, limit: Option<[Num; 2]> },
         /// Two receipt blocks for a personal book. The one-time leg binds the exact net moves.
         Listing { market: H32, asset: Num, slip: [Num; 8] },
+        /// Deposit cash for a binary public partition order. Each prior row has owner, order and credit.
+        HallBid { hall: H32, mask: Num, lots: Num, limit: Num, rows: Vec<[Num; 12]> },
         /// A sweep of a proof-settled price ladder (`DarkLadderSweep`), moving quote SOL and base tokens with `ladder`.
         Dealer { issuer: H32, number: Num, kind: Num, buy: bool, units: Num },
         Sweep { ladder: H32, asset: Num, buy: bool, tokens: Num },
@@ -314,6 +316,13 @@ impl Update {
                 }
                 (9, data)
             }
+            What::HallBid { hall, mask, lots, limit, rows } => {
+                let mut data = hall.0.to_vec();
+                for n in [mask, lots, limit].into_iter().chain(rows.iter().flatten()) {
+                    data.extend(n.0.to_le_bytes());
+                }
+                (15, data)
+            }
             What::Dealer { issuer, number, kind, buy, units } => (
                 13, [&issuer.0[..], &number.0.to_le_bytes(), &kind.0.to_le_bytes(), &[u8::from(*buy)], &units.0.to_le_bytes()].concat(),
             ),
@@ -355,6 +364,13 @@ impl Update {
                 }
             }
             What::Listing { .. } => return Err("Invalid order book receipt".into()),
+            What::HallBid { mask, lots, limit, rows, .. } => {
+                if !(1..=3).contains(&mask.0) || rows.len() >= 8 || self.lamports.0 == 0
+                    || lots.0.checked_mul(limit.0) != Some(self.lamports.0)
+                    || self.lamports.0.checked_add(self.fee.0).is_none_or(|n| n >= 1 << 62) {
+                    return Err("Invalid partition bid".into());
+                }
+            }
             What::Dealer { units, kind, .. } => {
                 if kind.0 >= 32 || units.0 == 0 || units.0 >= 1 << 62 || self.lamports.0 == 0 || self.lamports.0 >= 1 << 62
                     || self.fee.0 >= 1 << 62 || self.lamports.0 + self.fee.0 >= 1 << 62 {
@@ -383,7 +399,7 @@ impl Update {
     /// Everywhere else it changes the key first and draws which comes next, and where a leg begins under it. The ledger takes an order at the account's own nonce and beside no change of key, so
     /// an order's place cannot be drawn: it is signed when the change is done.
     fn places(&self, choice: u32, draw: u64, key: Option<u32>) -> Result<(Option<u64>, Option<u64>, u32), String> {
-        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. } | What::Dealer { .. }));
+        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. } | What::Dealer { .. } | What::HallBid { .. }));
         let of = now / GENERATION;
         // The choice that a nonce changes the key to, if it is for that.
         let chose = |n: u64| step::LEG_KEYS.checked_sub(place_of(n)).filter(|c| *c < u64::from(step::CHOICES)).map(|c| c as u32);
@@ -513,6 +529,13 @@ impl Update {
                 }
                 ("Swap on a proof-settled venue", e)
             }
+            What::HallBid { hall, mask, lots, limit, .. } => (
+                "Deposit a public bid",
+                vec![info("Partition hall", account(&solana_key(&hall.0), &me.public_key.0)),
+                    info("Claims", match mask.0 { 1 => "First", 2 => "Second", _ => "Both" }.to_string()),
+                    info("Lots", lots.0.to_string()), info("Limit per lot", sol(limit.0)),
+                    effect(Level::Pay, "Deposit", n), fee],
+            ),
             What::Dealer { issuer, kind, buy, units, .. } => (
                 if *buy { "Buy a bearer claim" } else { "Sell a bearer claim" },
                 vec![info("Issuer", account(&solana_key(&issuer.0), &me.public_key.0)),
@@ -590,9 +613,35 @@ impl Update {
         } else {
             None
         };
-        if matches!(&self.what, What::Listing { .. } | What::Order { .. } | What::Dealer { .. }) {
+        if matches!(&self.what, What::Listing { .. } | What::Order { .. } | What::Dealer { .. } | What::HallBid { .. }) {
             let mine = next.as_ref().unwrap_or(now);
             let (market, tx) = match &self.what {
+                What::HallBid { hall, mask, lots, limit, rows } => (*hall, if let Some(nonce) = plan_leg {
+                    // general::hall::plan: the cash bid names the ordered book *after* this deposit.
+                    // The payer signs the second leg, unlike an LP tick. No digest comes from the quote.
+                    let (home, at) = (short(&hall.0), short(&here));
+                    let order = [0, mask.0, lots.0, limit.0];
+                    let action = [0, rows.len() as u64, 0, 0];
+                    let mut root = [0; 4];
+                    let mut totals = [0u64; 4];
+                    for row in rows {
+                        for field in row.chunks_exact(4) {
+                            root = compress(&root, &[field[0].0, field[1].0, field[2].0, field[3].0]);
+                        }
+                        for i in 1..=2 {
+                            totals[i - 1] = totals[i - 1].checked_add(row[8 + i].0).ok_or("hall total overflow")?;
+                        }
+                    }
+                    for field in [at, order, [self.lamports.0, 0, 0, 0], totals] {
+                        root = compress(&root, &field);
+                    }
+                    let salt = chain(&[[0x48414c4c504159, 0, action[1], 0], home, at, order, action, root]);
+                    let tx = step::tx_of(&salt, &[], &[home, at]);
+                    let state = short(&self.commitment.0);
+                    let digest = chain(&[tx, at, state, [(-all) as u64, 0, 0, 0], state, mine.vk(), inst, [1, nonce, self.until.0, 0]]);
+                    push_sig(mine, here, nonce, &digest, None, &mut auth, &mut uses)?;
+                    tx
+                } else { [0; 4] }),
                 What::Dealer { issuer, number, kind, buy, units } => (*issuer, if let Some(nonce) = plan_leg {
                     // RightsTx::salt and ::names. Cell order is issue(holder, issuer).
                     use dsig_solana_wire::{ledger_run::home_of, wind_out::rights::cell_vk};
@@ -644,7 +693,7 @@ impl Update {
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::TokensOut { .. } | What::Dealer { .. } | What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::Sweep { .. } => None,
+            What::TokensOut { .. } | What::Dealer { .. } | What::HallBid { .. } | What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::Sweep { .. } => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -662,7 +711,7 @@ impl Update {
             What::ShieldReturn { .. } | What::Shield { .. } => (vec![own(-all)], vec![]),
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
             What::Sweep { buy, .. } => (vec![own(if *buy { -all } else { n - self.fee.0 as i64 })], vec![]),
-            What::Dealer { .. } | What::Order { .. } | What::Listing { .. } => unreachable!(),
+            What::Dealer { .. } | What::HallBid { .. } | What::Order { .. } | What::Listing { .. } => unreachable!(),
         };
         // The accounts of the transaction, the one that pays first.
         let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();

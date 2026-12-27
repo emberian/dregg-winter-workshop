@@ -248,7 +248,15 @@ export type HallResult = { seq: string; batch: string; prices: string[]; least: 
 export type PoolRange = { id: string; owner: string; house: boolean; lower: string; upper: string; liquidity: string; acts: string;
   is: { lamports: string; tokens: string }; due: { lamports: string; tokens: string }; owed: { lamports: string; tokens: string } };
 /** What there is to trade on beside the constant-product pool. */
+export type BearerPartition = VenueStatus & {
+  address: string; basisOf: string; name: string; legs: string[]; deadline: string; trust: string;
+  hall: (VenueStatus & {
+    address: string; closes: string; lot: string; cleared: boolean; maxOrders: number;
+    orders: { owner: string; sell: boolean; mask: number; lots: string; limit: string; cash: string; units: [string, string] }[];
+  }) | null;
+};
 export type Markets = {
+  bearerPartitions?: BearerPartition[];
   ownBookProofMode?: ProofMode;
   l1Proved?: boolean;
   venueProofs?: VenueSettlement[];

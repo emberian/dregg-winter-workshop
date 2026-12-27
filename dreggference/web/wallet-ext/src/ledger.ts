@@ -1688,7 +1688,7 @@ export class Ledger {
     n: Network,
     what: Record<string, unknown>,
     action: Record<string, unknown>,
-    opts: { lamports?: bigint; withSalt?: boolean } = {},
+    opts: { lamports?: bigint; withSalt?: boolean; bid?: boolean } = {},
   ): Promise<T> {
     const { here } = await this.#pinned();
     const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -1702,7 +1702,7 @@ export class Ledger {
           what,
           until, salt,
         },
-      }) as { auth: string[]; uses?: { nonce: string }[]; change: Change | null; until: string };
+      }) as { tx: string; auth: string[]; uses?: { nonce: string; digest: string }[]; change: Change | null; until: string };
       if (signed.change !== null) {
         const changeSlot = (await node.next()).slot;
         try {
@@ -1739,7 +1739,17 @@ export class Ledger {
         if (used === undefined) throw new Error("The wallet did not record the nonce it signed for this listing.");
         once = { once: new U64(used) };
       }
-      const act = {
+      const bid = opts.bid ? { ...action, owner_key: words(here), fee: new U64(FEE), until: new U64(signed.until) } : null;
+      if (bid) {
+        const q = await node.marketQuote<{ tx: string; holder: string; home: string; message_hex: string; nonce: string;
+          until: string; lamports: string; amount: string; rights: unknown[]; proofMode: string }>({ venue: "venue_order", order: bid });
+        const last = signed.uses?.at(-1);
+        if (!last || q.proofMode !== "l1_proof" || q.home !== action.address || q.holder !== here ||
+          q.tx !== signed.tx || q.nonce !== last.nonce || q.message_hex !== last.digest || q.until !== signed.until ||
+          BigInt(q.lamports) !== -(opts.lamports! + FEE) || q.amount !== "0" || q.rights.length !== 0)
+          throw new Error("The partition bid changed. Check the book and review it again.");
+      }
+      const act = bid ? { act: "venue_order", order: bid, signature_hex: signed.auth[0] } : {
         ...action, ...once, owner_key: words(here), signer_pubkey_hex: "",
         fee: new U64(FEE),
         ...(opts.withSalt ? { salt: words(salt) } : { until: new U64(signed.until) }),
@@ -1801,6 +1811,30 @@ export class Ledger {
       );
       const { asset } = await this.#markets(node), { seq } = await this.#at(node, n, before.slot);
       return { seq, moved: String(-net - FEE), detail: `${base > 0n ? "Got" : "Gave"} ${base > 0n ? base : -base} units of asset ${asset}.` };
+    });
+  }
+
+  /** The public hall is a separate account from both its issuer and the private note market. */
+  hallBid(hall: string, mask: bigint, lots: bigint, limit: bigint): Promise<Entry> {
+    return this.#do("Bid in a partition hall", async () => {
+      const { node, n } = await this.#pinned(), m = await this.#markets(node);
+      const listing = m.bearerPartitions?.find(p => p.hall?.address === hall), h = listing?.hall;
+      if (!h || !n.oneTime || !n.proved || listing?.proofMode !== "l1_proof" || h.proofMode !== "l1_proof" ||
+        !m.venueProofs?.some(v => v.venue === "hall" && v.address === hall && v.proofMode === "l1_proof"))
+        throw new Error("No proof-settled public hall at this address.");
+      const before = await node.state(), deposit = lots * limit;
+      if (h.cleared || BigInt(before.slot) + 1n >= BigInt(h.closes) || h.orders.length >= h.maxOrders)
+        throw new Error("This hall has no space for another bid.");
+      if (mask < 1n || mask > 3n || lots <= 0n || limit <= 0n || deposit + FEE >= 1n << 62n ||
+        BigInt((await this.#mine()).lamports) < deposit + FEE) throw new Error("Check the bid and available SOL.");
+      const rows = h.orders.map(o => [...words(o.owner).map(w => String(w.n)), o.sell ? "1" : "0",
+        String(o.mask), o.lots, o.limit, o.cash, ...o.units, "0"]);
+      const reply = await this.#signedVenue<{ address: string; proofMode: string }>(node, n, { hallBid: { hall, mask, lots, limit, rows } },
+        { address: hall, number: new U64(BigInt(rows.length)), action: { do: "bid", mask: new U64(mask), lots: new U64(lots), limit: new U64(limit) } },
+        { lamports: deposit, bid: true });
+      if (reply.address !== hall || reply.proofMode !== "l1_proof") throw new Unconfirmed("Check your bid before submitting another.");
+      const { seq } = await this.#at(node, n, before.slot);
+      return { seq, moved: String(-deposit - FEE), detail: "The public hall holds the deposit until clearing or expiry." };
     });
   }
 
