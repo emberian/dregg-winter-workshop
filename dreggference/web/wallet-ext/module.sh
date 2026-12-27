@@ -35,6 +35,7 @@ module() { # NAME TARGET FEATURES LINK CARGO_FEATURES EXPORTS
   wasm-metadce $features -f "$WORK/interface.json" "$CARGO_TARGET_DIR/$2/release/solana2_$CRATE.wasm" -o "$WORK/$1" > /dev/null
   local opt=-O3
   if [ "$CRATE" = prover ]; then opt=-O1; fi
+  if [ "$1" = names.threads.wasm ]; then opt=-O2; fi
   # shellcheck disable=SC2086
   wasm-opt $features "$opt" "$WORK/$1" -o "$OUT/$1"
   size="$(wc -c < "$OUT/$1" | tr -d ' ')"
