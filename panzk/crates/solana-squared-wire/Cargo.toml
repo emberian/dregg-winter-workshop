@@ -1,0 +1,15 @@
+[package]
+name = "solana-squared-wire"
+description = "SolanaSquared network binary codecs and consensus wire values"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+panzk-zkvm = { workspace = true, features = ["sbpf-loader"] }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+dsig-binfield = { workspace = true }
+pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
+pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
+serde = { workspace = true, features = ["rc"] }

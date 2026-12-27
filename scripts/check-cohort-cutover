@@ -50,7 +50,7 @@ FORM = "solana-squared-cohort/v1"
 PUBLIC = ROOT / "dreggference/web/ops/network/devnet.toml"
 DEVNET, DEVNET_GENESIS = "https://api.devnet.solana.com", "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 SIMULATOR = ("panzk-unimodular-clearing", "adversarial_cohort_sim")
-CHAINS_TEST = ("solana-squared-node", "chains::tests::markets_on_ethereum_and_solana_settle_by_what_is_shown_under_checkpoints")
+CHAINS_TEST = ("solana-squared-runtime", "chains::tests::markets_on_ethereum_and_solana_settle_by_what_is_shown_under_checkpoints")
 FRESH_FOR = datetime.timedelta(days=2)      # evidence is of a day's toolchain, machine and artifacts as well as of a commit
 HEX = {n: re.compile(f"[0-9a-f]{{{2 * n}}}") for n in (20, 32, 50)}
 
@@ -319,7 +319,7 @@ def simulator(o, seed, log):
 
 
 def chain_settlement(log):
-    """Verify cross-chain Ethereum + Solana zero-signer checkpoint settlement in `solana-squared-node`."""
+    """Verify cross-chain Ethereum + Solana zero-signer checkpoint settlement in `solana-squared-runtime`."""
     cmd = ["cargo", "test", "--locked", "-p", CHAINS_TEST[0], "--lib", CHAINS_TEST[1], "--", "--exact", "--nocapture"]
     run(cmd, log, 1800)
     return check_chain_settlement(Path(log).read_text(errors="replace"))

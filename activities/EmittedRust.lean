@@ -8,5 +8,5 @@ not hold: `activities/build.sh --write`. -/
 /-- What `activity emit...` prints. -/
 private def printed (s : String) : String := if s.endsWith "\n" then s else s ++ "\n"
 
-#guard printed Emit.settlementText == include_str "../panzk/crates/solana-squared-node/src/l1_settlement.rs"
+#guard printed Emit.settlementText == include_str "../panzk/crates/solana-squared-runtime/src/l1_settlement.rs"
 #guard printed Emit.moduleText == include_str "../dreggference/crates/dreggference-lease/src/program/generated.rs"

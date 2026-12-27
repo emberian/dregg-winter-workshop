@@ -15,7 +15,7 @@ use dsig_solana_wire::keccak::HostKeccak256;
 use crate::engine::operator::{Certificate, Step, certified, follow};
 use crate::json::{Bytes, Hex, Num};
 
-#[path = "../../../../../panzk/crates/solana-squared-node/src/l1_snapshot_proof.rs"]
+#[path = "../../../../../panzk/crates/solana-squared-runtime/src/l1_snapshot_proof.rs"]
 mod proof;
 
 record! {

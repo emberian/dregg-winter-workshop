@@ -25,6 +25,9 @@ name = "solana-squared-node"
 path = "src/bin/solana_squared_node.rs"
 
 [dependencies]
+solana-squared-web = { path = "../solana-squared-web", default-features = false }
+solana-squared-rehearsal = { path = "../solana-squared-rehearsal", default-features = false }
+solana-squared-runtime = { path = "../solana-squared-runtime", default-features = false }
 panzk-zkvm = { workspace = true, features = ["sbpf-loader"] }
 panzk-unimodular-clearing = { path = "../panzk-unimodular-clearing" }
 dsig-agg = { workspace = true }
@@ -88,6 +91,7 @@ litesvm = { version = "0.18.3", optional = true }
 lean-c-link = { path = "../../../dsig-v2/crates/lean-c-link" }
 
 [dev-dependencies]
+solana-squared-runtime = { path = "../solana-squared-runtime", default-features = false, features = ["node-tests"] }
 # Build the actual browser reader with its own dependencies in the multi-node journey.
 solana2-names = { path = "../../../dreggference/web/wallet-ext/names-wasm" }
 # The browser wallet reads what a node says (`tests/multi_node/wallet_reader.rs`).
@@ -100,17 +104,18 @@ panzk-zkvm = { workspace = true, features = ["deterministic-testing", "session-f
 blst = "0.3.16"
 
 [features]
-slot-receipts = ["panzk-zkvm/lean-native"]
+slot-receipts = ["solana-squared-rehearsal/slot-receipts", "solana-squared-web/slot-receipts", "solana-squared-runtime/slot-receipts", "panzk-zkvm/lean-native"]
 default = ["litesvm-backend"]
 litesvm-backend = [
+    "solana-squared-rehearsal/litesvm-backend", "solana-squared-web/litesvm-backend", "solana-squared-runtime/litesvm-backend",
     "dep:litesvm",
     "dep:solana-account",
     "dep:solana-clock",
     "panzk-zkvm/devnet",
 ]
-vulkan = ["panzk-zkvm/vulkan", "dsig-slab/vulkan", "dsig-lastproof?/vulkan"]
+vulkan = ["solana-squared-rehearsal/vulkan", "solana-squared-web/vulkan", "solana-squared-runtime/vulkan", "panzk-zkvm/vulkan", "dsig-slab/vulkan", "dsig-lastproof?/vulkan"]
 # Settling by a last proof (`l1::last_proof`), whose circuit the vault's key names: of a room's whole circuit it says that the batch's proof is good, of another's nothing.
 # Its vault program is built with the same feature, and the one that is deployed is not.
-last-proof = ["dep:dsig-lastproof"]
+last-proof = ["solana-squared-rehearsal/last-proof", "solana-squared-web/last-proof", "solana-squared-runtime/last-proof", "dep:dsig-lastproof"]
 # A node that lies, for a rehearsal with one (`liar`). No release is built with it, and a build that is says so in its version.
-liars = []
+liars = ["solana-squared-rehearsal/liars", "solana-squared-web/liars", "solana-squared-runtime/liars"]

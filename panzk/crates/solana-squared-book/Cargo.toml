@@ -1,0 +1,10 @@
+[package]
+name = "solana-squared-book"
+description = "SolanaSquared book data, sealed orders, note history and batch fees"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+panzk-zkvm = { workspace = true }

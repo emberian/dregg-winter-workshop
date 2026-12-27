@@ -59,7 +59,7 @@ The table counts the compact packet at each relay, excluding setup and TCP frami
 | Private read of 16 rows from 1,000 | 8 MiB | 8,460,572 | 256 | 551,936 |
 | Renewal fitting the first request size | 2 MiB | 2,116,124 | 64 | 137,984 |
 
-Add 1,308 bytes and 276 bytes per return cell to the padded request. These cover the forward header, the worker seal, the ticket block prefix, the page offset and the tickets. A larger spend moves to a larger request size. A paged archive carries up to 8,110,038 bytes per page. Count all pages, one filter call per mirror and the separate account check. Budget separately for connecting, polling and retries. See the [gateway](../../panzk/crates/solana-squared-node/src/onion_compact.rs) and [cell encoding](../../onion/crates/dregg-onion/src/wallet.rs).
+Add 1,308 bytes and 276 bytes per return cell to the padded request. These cover the forward header, the worker seal, the ticket block prefix, the page offset and the tickets. A larger spend moves to a larger request size. A paged archive carries up to 8,110,038 bytes per page. Count all pages, one filter call per mirror and the separate account check. Budget separately for connecting, polling and retries. See the [gateway](../../panzk/crates/solana-squared-runtime/src/onion_compact.rs) and [cell encoding](../../onion/crates/dregg-onion/src/wallet.rs).
 
 ### What happens when a row changes
 

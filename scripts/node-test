@@ -8,10 +8,12 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-scripts/node-test {solana-squared-node|dreggference-node} FILTER [cargo test arguments]
+scripts/node-test {solana-squared-node|solana-squared-runtime|solana-squared-rehearsal|solana-squared-web|solana-squared-book|solana-squared-prover-market|dreggference-node} FILTER [cargo test arguments]
 scripts/node-test PACKAGE --no-run [cargo test arguments]
 
 Runs cargo test --locked -p PACKAGE --lib with the remaining arguments.
+The node includes the runtime, rehearsal, web, book and prover libraries. An unambiguous
+module filter selects only its package.
 For repeated edits, reuse the same lb lane and package features. The first
 build writes incremental state under the lane's Cargo target directory.
 See docs/notes/node-test-cost.md for measurements and tradeoffs.
@@ -20,7 +22,7 @@ EOF
 
 case ${1-} in
     --help|-h) usage; exit 0 ;;
-    solana-squared-node|dreggference-node) package=$1; shift ;;
+    solana-squared-node|solana-squared-runtime|solana-squared-rehearsal|solana-squared-web|solana-squared-book|solana-squared-prover-market|dreggference-node) package=$1; shift ;;
     *) usage >&2; exit 2 ;;
 esac
 # A bare option such as --timings would otherwise run the entire suite.
@@ -30,6 +32,31 @@ case ${1-} in
 esac
 
 unset CARGO_INCREMENTAL
-exec cargo test --locked -p "$package" --lib \
-    --config profile.test.incremental=false \
-    --config "profile.test.package.$package.incremental=true" "$@"
+packages=("$package")
+if [[ "$package" == solana-squared-node ]]; then
+    # libtest treats filters as substrings. Reuse the planner's module walk
+    # to find overlaps in other packages, even on ignored tests. With
+    # additional arguments or an unknown filter retain all packages with tests.
+    packages+=(solana-squared-runtime solana-squared-rehearsal solana-squared-web solana-squared-book solana-squared-prover-market)
+    if [[ $# == 1 && "$1" != --no-run ]]; then
+        owners=$(python3 -B - "$1" "${packages[@]}" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import gate_census
+for package in sys.argv[2:]:
+    path = Path("panzk/crates") / package / "src/lib.rs"
+    tests = []
+    gate_census.walk(path, (), path.parent, tests, set())
+    if any(sys.argv[1] in name for name, _ in tests):
+        print(package, end=" ")
+PY
+)
+        if [[ -n "$owners" ]]; then read -r -a packages <<<"$owners"; fi
+    fi
+fi
+options=(--locked --lib --config profile.test.incremental=false)
+for p in "${packages[@]}"; do
+    options+=(-p "$p" --config "profile.test.package.$p.incremental=true")
+done
+exec cargo test "${options[@]}" "$@"

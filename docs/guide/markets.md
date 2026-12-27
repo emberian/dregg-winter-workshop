@@ -158,7 +158,7 @@ An act is posted to `/market` as `{"act": "claims", "of": {"do": …}}`. It answ
 | `polytope_settle` | Pays the net liability and releases the remaining cash, both or `only` one of them | The final market states and a receipt from each account credited in it |
 | `open` | Makes a new market on the pool's price. The first slot that it asks for has to be ahead | Nothing |
 
-The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-node/src/claims.rs`. A network has 64 markets at once. A finished market can give its place to another once only burned funds remain and all covers referencing it have settled. A market here looks at 64 batches at most.
+The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-runtime/src/claims.rs`. A network has 64 markets at once. A finished market can give its place to another once only burned funds remain and all covers referencing it have settled. A market here looks at 64 batches at most.
 
 ## What is seen
 

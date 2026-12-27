@@ -71,9 +71,9 @@ these proof sizes for full batches on `dregg-burst-5` on 27 December 2026 (UTC).
 | `venues` | for Solana | 283 KB | 283,432 |
 
 The `open` measurement comes from
-[`prove::tests::the_guide_has_the_size_of_the_proof_that_a_network_asks_for`](https://github.com/emberian/dregg-winter-workshop/blob/1f406d016131c10ed2b847fcb0ee0606b9d55013/panzk/crates/solana-squared-node/src/prove.rs#L469-L477)
+[`prove::tests::the_guide_has_the_size_of_the_proof_that_a_network_asks_for`](https://github.com/emberian/dregg-winter-workshop/blob/1f406d016131c10ed2b847fcb0ee0606b9d55013/panzk/crates/solana-squared-runtime/src/prove.rs#L469-L477)
 and `venues` from
-[`prove::tests::mosaic_venues_benchmark_preserves_bounced_entries`](https://github.com/emberian/dregg-winter-workshop/blob/1f406d016131c10ed2b847fcb0ee0606b9d55013/panzk/crates/solana-squared-node/src/prove.rs#L454-L466).
+[`prove::tests::mosaic_venues_benchmark_preserves_bounced_entries`](https://github.com/emberian/dregg-winter-workshop/blob/1f406d016131c10ed2b847fcb0ee0606b9d55013/panzk/crates/solana-squared-runtime/src/prove.rs#L454-L466).
 
 **Earlier measurements.** On 26 December 2026 the full `venues` proof at
 `everyday80` was 282,696 bytes. The timings and memory figures below are
@@ -144,7 +144,7 @@ A job holds the batch before it is published. The answers are not encrypted by t
 | `GET /v1/prover/lease?wait_ms=N&book=B` | A job, at once or within `N` ms, 25,000 at most. With `&start_seq=a&end_seq=b`, the job of the batches `a` to `b - 1` if there is one, otherwise one inside them, otherwise none. `B` is the digest of the prover's step book in hex. A prover whose program has another gets 409 and an error that names both: build the prover from the network's own commit. `{"ok": {"prover_id", "profile", "job"}}`, with `job` null when there is none |
 | `POST /v1/prover/submit` | The proof. `{"ok": "accepted"}`, or `{"error": …}` with what is wrong with it |
 
-Both are signed by the prover's key for one vault, method, target, body and time. The two clocks may be a minute apart. `solana-squared-node/src/prove.rs` has the bytes.
+Both are signed by the prover's key for one vault, method, target, body and time. The two clocks may be a minute apart. `solana-squared-runtime/src/prove.rs` has the bytes.
 
 ## Getting paid
 

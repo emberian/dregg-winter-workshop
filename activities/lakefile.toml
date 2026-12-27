@@ -26,7 +26,7 @@ roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection
 # The Rust files in their crates are what `activity` prints.
 [[input_file]]
 name = "settlementRust"
-path = "../panzk/crates/solana-squared-node/src/l1_settlement.rs"
+path = "../panzk/crates/solana-squared-runtime/src/l1_settlement.rs"
 text = true
 
 [[input_file]]

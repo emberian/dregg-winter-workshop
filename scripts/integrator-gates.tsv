@@ -50,10 +50,10 @@ naming	oblivious-naming	lib	-	tests::principals tests::naming_scoped_reader_side
 naming	oblivious-naming	lib	-	silent_preonboard::tests::	light	-	--nocapture
 naming	oblivious-naming	lib	-	toprf::v4::tests::	light	-	-
 naming	oblivious-naming	lib	-	toprf::tests:: public_locators_use_the_pinned_committee_for_lookup_and_opening	light	-	-
-naming	solana-squared-node	lib	-	metered_toprf_survives_a_seat_restart	light	-	-
-naming	solana-squared-node	lib	-	browser_scopes_register_and_replace_without_a_remote_signer only_the_current_owner_can_rotate_or_update_a_name expired_lock_returns_the_funded_note_to_the_sender_once	light	-	-
-naming	solana-squared-node	lib	-	global_lease_needs_a_blind_token_and_the_paid_l1_manifest web_locator_requires_a_proved_exchange_on_the_same_statement approved_slot_releases_once_and_graduation_is_atomic	heavy	GATE_GB=34	--test-threads=1
-naming	solana-squared-node	lib	-	a_shared_account_batch_requires_its_venues_proof browser_global_lease_credits_the_treasury_through_the_vault	heavy	GATE_GB=34	--test-threads=1
+naming	solana-squared-runtime	lib	-	metered_toprf_survives_a_seat_restart	light	-	-
+naming	solana-squared-runtime	lib	-	browser_scopes_register_and_replace_without_a_remote_signer only_the_current_owner_can_rotate_or_update_a_name expired_lock_returns_the_funded_note_to_the_sender_once	light	-	-
+naming	solana-squared-runtime	lib	-	global_lease_needs_a_blind_token_and_the_paid_l1_manifest web_locator_requires_a_proved_exchange_on_the_same_statement approved_slot_releases_once_and_graduation_is_atomic	heavy	GATE_GB=34	--test-threads=1
+naming	solana-squared-runtime	lib	-	a_shared_account_batch_requires_its_venues_proof browser_global_lease_credits_the_treasury_through_the_vault	heavy	GATE_GB=34	--test-threads=1
 naming	oblivious-naming	test:preonboarding_claim	-	preonboarding_claim_binds_the_billing_principal_and_reply_key	light	-	--exact
 naming	dreggference-sdk	test:capability_directory	-	only_a_current_named_solver_can_endorse_an_order	light	-	-
 naming	dreggference-sdk	test:delegated_watch	-	delegated_watch_rechecks_authority_and_earnings_before_scheduling	light	-	-
@@ -68,7 +68,7 @@ naming	panzk-zkvm	lib	-	closing::directory::tests::	heavy	GATE_GB=24	--test-thre
 naming	panzk-zkvm	lib	-	oblivious_directory_account::	light	-	-
 naming	panzk-zkvm	test:named_invoice_lifecycle	-	named_eth_and_base_invoices_open_only_the_recipients_notes	light	-	--exact
 naming	panzk-zkvm	lib	-	a_note_box_requires_its_committed_record	light	-	-
-naming	solana-squared-node	lib	-	land_note_preserves_recipient_discovery	light	-	-
+naming	solana-squared-runtime	lib	-	land_note_preserves_recipient_discovery	light	-	-
 onion-authmesh	dregg-onion	lib	-	wallet::tests::dual_mac_cells_reject_nonzero_padding	light	-	--exact
 onion-authmesh	dregg-onion	lib	-	hornet::	light	-	--test-threads=1
 onion-authmesh	dregg-onion	lib	-	stamps::	light	-	--test-threads=1
@@ -477,12 +477,12 @@ order-fill	dsig-solana-wire	lib	std	vault_order::	light	-	-
 order-fill	panzk-zkvm	test:solana_squared_e2e	-	an_order_is_filled_once_or_expires	light	-	--nocapture
 order-fill	panzk-zkvm	test:solana_squared_e2e	-	the_escrow_settles_by_the_records	heavy	EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow EVM_ORDER_GATE=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-gate	--ignored --nocapture
 return-sweep-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:interchain	-	reserve_intent_checks_both_strict_deadlines sweep_terms_are_part_of_the_exit_only read_sweep_checks_both_inbox_links paired_shield_binds_and_opens_both_payments	light	-	--exact
-order-fill	solana-squared-node	lib	-	crosschain_solver::admission::tests::stage_commits_to_the_exact_rebased_call	light	-	--exact
-order-fill	solana-squared-node	lib	-	crosschain_solver::admission::tests::forward_fill_checks_the_funded_timer	light	-	--exact
+order-fill	solana-squared-runtime	lib	-	crosschain_solver::admission::tests::stage_commits_to_the_exact_rebased_call	light	-	--exact
+order-fill	solana-squared-runtime	lib	-	crosschain_solver::admission::tests::forward_fill_checks_the_funded_timer	light	-	--exact
 order-fill	solana-squared-node	test:crosschain_solver	-	a_named_order_becomes_sol_and_pays_back_on_base	heavy	EVM_CROSSCHAIN_DEPLOY=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-crosschain-deploy GATE_GB=24	--ignored --exact --nocapture
 order-fill	solana-squared-node	test:crosschain_solver	-	a_named_token_order_becomes_sol_and_pays_back_on_base	heavy	EVM_CROSSCHAIN_DEPLOY=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-crosschain-deploy GATE_GB=24	--ignored --exact --nocapture
 order-fill	panzk-zkvm	lib	-	reverse_order::	light	-	-
-order-fill	solana-squared-node	lib	-	a_reverse_order_pays_by_its_receipt_or_goes_back	light	-	-
+order-fill	solana-squared-runtime	lib	-	a_reverse_order_pays_by_its_receipt_or_goes_back	light	-	-
 order-fill	dreggference-sdk	test:vault_order	-	an_order_is one_approval a_solver a_vaults the_program	light	-	-
 order-fill	panzk-zkvm	test:evm_crosschain	-	evm_crosschain	light	-	-
 order-fill	panzk-zkvm	test:evm_crosschain	-	a_mainnet_certificate_marks_its_bank_on_the_evm	light	ALPENGLOW_CERT=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/alpenglow-cert	--ignored --exact --nocapture
@@ -501,7 +501,7 @@ ssq17-pq-wallet	panzk-zkvm	test:solana_squared_pq_wallet	-	a_wallet	light	-	--no
 vinf7-withdrawal-gate	panzk-zkvm	test:solana_squared_erc8551_gate	-	a_clean a_drain a_gate	light	-	--nocapture
 vinf9-qwen-gate	panzk-zkvm	test:solana_squared_qwen24l_gate	-	a_	light	-	--nocapture
 ssq32-private-defi	panzk-zkvm	test:solana_squared_private_defi	-	many_owners a_batch_fills a_clearing_leaves a_private	light	-	--nocapture
-private-batch-swaps	solana-squared-node	lib	-	private_offers_cross a_member_makes	light	-	--nocapture
+private-batch-swaps	solana-squared-runtime	lib	-	private_offers_cross a_member_makes	light	-	--nocapture
 gpu3-width	dsig-vulkan	test:field_width_differential	-	at_192 at_320 at_both_fields	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 gpu3-width	dsig-vulkan	test:differential	-	dense_session_on_streams wiring_blocks weighted_zerocheck live_row_weight zerocheck_bit_sums device_rounds_have_the_host_transcript	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 gpu3-width	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_at_192_made_on_the_gpu_has_the_cpu_bytes	light	DSIG_VULKAN_REQUIRE_GPU=1 DSIG_REQUIRE_VULKAN=1	--ignored --nocapture --test-threads=1
@@ -544,45 +544,46 @@ ssq34-span	panzk-zkvm	test:solana_squared_e2e	-	span::l1_refuses	light	-	--nocap
 ssq34-treasury	panzk-zkvm	test:solana_squared_e2e	-	treasury::l1_admits	heavy	-	--nocapture
 webgpu	dsig-binfield	lib	-	pcs::code_device::tests	light	-	-
 ssq33-routed-spends	panzk-zkvm	lib	-	solana_squared::routed_nullifiers solana_squared::shielded_amm::tests	light	-	--nocapture
-ssq-doctor	solana-squared-node	lib	-	ops::doctor::tests	light	-	--nocapture
+ssq-doctor	solana-squared-runtime	lib	-	ops::doctor::tests	light	-	--nocapture
 ssq-doctor	solana-squared-node	test:doctor	-	doctor_checks_the_deployment	light	-	--nocapture
-ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests ops::tests keys::tests config::profile_tests health::tests net::tests prove::tests	light	-	--nocapture
-ssq-node	solana-squared-node	lib	-	core::stake_tests:: demo_seed::maker::tests:: follow::tests:: inputs::a_batch_that_opens watch::tell::tests::	light	-	--nocapture
+ssq-node	solana-squared-runtime	lib	-	l1::tests deploy::tests cli::tests ops::tests keys::tests config::profile_tests health::tests net::tests prove::tests	light	-	--nocapture
+ssq-node	solana-squared-runtime	lib	-	core::stake_tests:: demo_seed::maker::tests:: follow::tests:: inputs::a_batch_that_opens watch::tell::tests::	light	-	--nocapture
 ssq-node	solana-squared-node	test:multi_node_e2e	-	maker::	heavy	GATE_GB=16	--nocapture --test-threads=1
-ssq-node	solana-squared-node	lib	-	net::tests::success_envelopes_preserve_the_wire_values	light	-	--exact
+ssq-node	solana-squared-runtime	lib	-	net::tests::success_envelopes_preserve_the_wire_values	light	-	--exact
 ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes legacy_claims::treasury_upgrade a_dead_committee a_counter_crosses faults:: outside:: terms::	heavy	-	--nocapture --test-threads=1
-ssq-node	solana-squared-node	lib	-	book::tests core::sequencer:: core::bodies::tests core::committee::tests core::shelf::tests core::finals::tests core::producers::tests core::observer::tests wal::tests purse::tests terms::tests	light	-	--nocapture
+ssq-node	solana-squared-runtime	lib	-	book::tests core::sequencer:: core::bodies::tests core::committee::tests core::shelf::tests core::finals::tests core::producers::tests core::observer::tests wal::tests purse::tests terms::tests	light	-	--nocapture
 ssq-node	solana-squared-node	test:chaos_netsim	-	lock_across crash_and_wal prover_backlog a_member_that_missed one_broken_promise a_prover_holds no_claim_keeps the_provers_part a_proof_that_takes a_batch_s_two a_lamport_at_a_time an_empty_purse committees_hand_over	light	-	--nocapture
 ssq-node	solana-squared-node	test:samasika_consensus	-	five_producers a_second_block_on a_longer_chain two_blocks producers_that_crash whoever_was_away the_stake_certifies two_statements a_better_chain a_long_time the_chain_grows before_an_outage a_fork_without a_block_with_orders what_a_node_holds calls_for_blocks_that	light	-	--nocapture
-bounded-state	solana-squared-node	lib	-	again::tests core::states::tests	light	-	-
+bounded-state	solana-squared-runtime	lib	-	again::tests core::states::tests	light	-	-
 bounded-state	solana-squared-node	test:chaos_netsim	-	a_state_longer_than_any_message a_member_takes_the_state	light	-	--nocapture
 bounded-state	panzk-zkvm	lib	-	checked::tests	light	-	-
 bounded-state	panzk-zkvm	lib	-	solana_squared::atomic::book::atomic_trie_matches_partitioned_book	light	-	--exact
 bounded-state	panzk-zkvm	lib	-	checked::tests::deferred_jobs_run_once_in_first_seen_order	light	-	--exact
 bounded-state	panzk-zkvm	lib	-	solana_squared::step::exit_suffixes_match_the_original_digest_and_proving_tape	light	-	--exact
 bounded-state	panzk-zkvm	lib	-	solana_squared::step::calls_reuse_the_prefix_and_restore_it_on_late_refusal	light	-	--exact
-ssq-node-on-lean	solana-squared-node	lib	-	l1::slab::only_a_packet_refusal_retries_the_proof_at_legacy_size	light	-	--exact
-ssq-node-on-lean	solana-squared-node	lib	-	vault_program:: l1::clean:: l1::external::	light	-	--nocapture
-ssq-matrix	solana-squared-node	lib	-	l1::clean::quorum_tests::custody_soak::exchange_conviction_handover_halt_and_wind_out	heavy	GATE_GB=24	--ignored --exact --nocapture --test-threads=1
+ssq-node-on-lean	solana-squared-runtime	lib	-	l1::slab::only_a_packet_refusal_retries_the_proof_at_legacy_size	light	-	--exact
+ssq-node-on-lean	solana-squared-runtime	lib	-	vault_program:: l1::clean:: l1::external::	light	-	--nocapture
+ssq-matrix	solana-squared-runtime	lib	-	l1::clean::quorum_tests::custody_soak::exchange_conviction_handover_halt_and_wind_out	heavy	GATE_GB=24	--ignored --exact --nocapture --test-threads=1
 frozen-venue-rights	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::rights::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
-frozen-venue-rights-cli	solana-squared-node	lib	-	l1::way_out::right::tests::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
-ssq-custody-prover	solana-squared-node	lib	last-proof	core::custody::worker_uses_only_installed_approved_rooms_that_fit	light	-	--exact --nocapture
-ssq-custody-prover	solana-squared-node	lib	last-proof	book::tests::custody_refuses_a_leg_that_only_the_separate_claim_checker_takes	light	-	--exact --nocapture
-ssq-custody-prover	solana-squared-node	lib	last-proof	core::settlement_tests::custody::only_the_signed_batch_reaches_the_custody_book	heavy	-	--exact --nocapture
-ssq-custody-prover	solana-squared-node	lib	last-proof	core::settlement_tests::custody::the_prover_settles_one_approved_batch_by_its_checked_receipt	heavy	GATE_GB=40	--ignored --exact --nocapture
-ssq-custody-seats	solana-squared-node	lib	-	quorum_seat:: core::settlement_tests::	light	-	--nocapture
+frozen-venue-rights-cli	solana-squared-runtime	lib	-	l1::way_out::right::tests::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::custody::worker_uses_only_installed_approved_rooms_that_fit	light	-	--exact --nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	book::tests::custody_refuses_a_leg_that_only_the_separate_claim_checker_takes	light	-	--exact --nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::settlement_tests::custody::only_the_signed_batch_reaches_the_custody_book	heavy	-	--exact --nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::settlement_tests::custody::the_prover_settles_one_approved_batch_by_its_checked_receipt	heavy	GATE_GB=40	--ignored --exact --nocapture
+ssq-custody-seats	solana-squared-runtime	lib	-	quorum_seat:: core::settlement_tests::	light	-	--nocapture
 ssq-custody-seats	panzk-zkvm	lib	-	solana_squared::step::approval::	light	-	-
-settle-clean-restart	solana-squared-node	lib	last-proof	l1::external::decider::ssqbdec1_noncurrent_header_recovers_both_accounts	light	-	--exact --nocapture
+settle-clean-restart	solana-squared-runtime	lib	last-proof	l1::external::decider::ssqbdec1_noncurrent_header_recovers_both_accounts	light	-	--exact --nocapture
 ssq-node-on-lean	solana-squared-node	test:unified_log_multi_seat	-	multi_seat_swrr_anchor_qax_double_seal_and_signed_peer_auth direct_l1_unified_log_and_240_deposit_anti_dos_flood confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit	light	-	--nocapture
-explorer	solana-squared-node	lib	-	explorer:: l1::tests::a_proof_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one l1::tests::a_nested_run_item_gets_its_own_transaction	light	-	--nocapture
-fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	light	-	-
+explorer	solana-squared-runtime	lib	-	explorer:: l1::tests::a_proof_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one l1::tests::a_nested_run_item_gets_its_own_transaction	light	-	--nocapture
+fi-demo	solana-squared-runtime	lib	-	front::tests faucet::tests	light	-	-
+fi-demo	solana-squared-web	lib	-	front::tests confine::tests	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
 ssq-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec1	-	-	light	-	--nocapture
 ssq-wired-decider	dsig-solana-wire	lib	std	ssqbdec2::	light	-	-
 ssq-wired-decider	dsig-solana-wire	test:ssqbdec2	-	lean_	light	-	-
 ssq-wired-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec2	-	benchmark_wired_decider_vs_lastproof	heavy	-	--ignored --exact --nocapture
 ssq-wired-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec2	-	ssqbwir1_honest_settle_vault_node_and_negative_controls	light	-	--nocapture
-ssq-wired-decider	solana-squared-node	lib	-	vault_program::tests::four_row_demo_circuit_keys_are_refused_for_custody_vaults	light	-	-
+ssq-wired-decider	solana-squared-runtime	lib	-	vault_program::tests::four_row_demo_circuit_keys_are_refused_for_custody_vaults	light	-	-
 ssq-studio	panzk-zkvm	lib	-	solana_squared::collection::word_guest::tests::studio_words_match_the_registered_guests	heavy	GATE_GB=16	--exact --nocapture
 ssq-studio	panzk-zkvm	lib	-	solana_squared::step::closing::studio::tests::studio_checks_both_trees_and_the_guest_request	light	-	--exact --nocapture
 ssq-recursive	panzk-zkvm	lib	-	solana_squared::step::span::recursive::tests::dyadic_order_and_depth solana_squared::step::span::recursive::tests::three_shapes_five_batches solana_squared::step::span::recursive::tests::a_receipt_under_this_key_binds_no_ledger	light	-	--nocapture
@@ -613,8 +614,8 @@ last-proof	path:dsig-v2/crates/dsig-lastproof	test:on_solana	-	a_circuit_ tables
 last-proof-native	path:dsig-v2/crates/dsig-lastproof	test:native	native	native_	light	-	--nocapture
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_rows	-	the_rows_are a_changed_cell	light	-	--nocapture
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_check	-	the_form_is the_rounds_ the_reads_weight	light	-	--nocapture
-last-proof	solana-squared-node	lib	last-proof	l1::tests::by_last_proof::a_batch_settles l1::tests::by_last_proof::no_other_vault	light	SOLANA_SQUARED_SBF_LAST_PROOF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
-last-proof	solana-squared-node	lib	last-proof	l1::external::custody::a_custody_batch_settles_by_the_proof_of_its_own_run	heavy	GATE_GB=40	--ignored --nocapture
+last-proof	solana-squared-runtime	lib	last-proof	l1::tests::by_last_proof::a_batch_settles l1::tests::by_last_proof::no_other_vault	light	SOLANA_SQUARED_SBF_LAST_PROOF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
+last-proof	solana-squared-runtime	lib	last-proof	l1::external::custody::a_custody_batch_settles_by_the_proof_of_its_own_run	heavy	GATE_GB=40	--ignored --nocapture
 wallet-authority	wallet-authority	test:decode	-	-	light	-	-
 wallet-authority	wallet-authority	test:e2e_custody	-	-	light	-	--nocapture
 wallet-authority	wallet-authority	test:anonymous_recovery_boundary	-	anonymous_recovery_requires_fresh_releases_and_the_full_timelock	light	-	--exact
@@ -671,30 +672,30 @@ fast-gate	panzk-zkvm	test:sem_vm_ports	-	-	light	-	-
 fast-gate	panzk-zkvm	lib	-	sem_vm:: perm_chain layerless_spine::tests bushel_host::tests::grant_slices_merge_only_when_exactly_adjacent	light	-	-
 fast-gate	dsig-sidecar	test:lean_concrete_security	-	-	light	-	-
 samasika-keys	panzk-zkvm	lib	-	solana_squared::samasika_keys::	light	-	-
-samasika-keys	solana-squared-node	lib	-	keystore::	light	-	-
+samasika-keys	solana-squared-runtime	lib	-	keystore::	light	-	-
 samasika-finality	dsig-solana-wire	lib	std	finality::	light	-	-
 samasika-fork	solana-squared-node	test:samasika_consensus	-	an_old_outage	light	-	--nocapture
 k1-venues-replay	solana-squared-node	test:samasika_consensus	-	kept_storms_that_settle_by_proofs	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=16	--nocapture
 k1-venues-replay	solana-squared-node	test:samasika_consensus	-	settles_by_proofs_on_two_gears	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=16	--nocapture
 ssq-matrix	solana-squared-node	test:samasika_consensus	-	twenty_five_seats_recover_across_epochs	heavy	GATE_GB=16	--exact --nocapture --test-threads=1
-ssq-node	solana-squared-node	lib	-	finals:: slots::	light	-	-
-ssq-node	solana-squared-node	lib	-	book::tests::locked_tests::turn_sys_runs_a_public_ticket_trade_before_clearing	light	-	-
-ssq-node	solana-squared-node	lib	-	core::sequencer::tests::a_flight_reads_the_public_part_once	light	-	--exact
-ssq-node	solana-squared-node	lib	-	core::sequencer::apart::ticket_columns_open_each_envelope_once	light	-	--exact
-ssq-node	solana-squared-node	lib	-	book::tests::compact_commitment_uses_recorded_actions_without_reparsing	light	-	--exact
-ssq-node	solana-squared-node	lib	-	book::tests::account_blocks_are_read_before_the_tape_is_published	light	-	-
+ssq-node	solana-squared-runtime	lib	-	finals:: slots::	light	-	-
+ssq-node	solana-squared-runtime	lib	-	book::tests::locked_tests::turn_sys_runs_a_public_ticket_trade_before_clearing	light	-	-
+ssq-node	solana-squared-runtime	lib	-	core::sequencer::tests::a_flight_reads_the_public_part_once	light	-	--exact
+ssq-node	solana-squared-runtime	lib	-	core::sequencer::apart::ticket_columns_open_each_envelope_once	light	-	--exact
+ssq-node	solana-squared-runtime	lib	-	book::tests::compact_commitment_uses_recorded_actions_without_reparsing	light	-	--exact
+ssq-node	solana-squared-runtime	lib	-	book::tests::account_blocks_are_read_before_the_tape_is_published	light	-	-
 ssq-ports	solana-squared-node	test:layers	-	concurrent_localnets_reserve_disjoint_ports	light	-	--nocapture
 ssq-ports	solana-squared-node	test:multi_node_e2e	-	the_ports_of_a_network	light	-	--nocapture
-ssq-rehearse	solana-squared-node	lib	-	rehearse::	light	-	--nocapture
+ssq-rehearse	solana-squared-rehearsal	lib	-	rehearse::	light	-	--nocapture
 ssq-rehearse	solana-squared-node	test:multi_node_e2e	-	rehearsal::a_network_is_used_broken_and_ended	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
-ssq-cohort	solana-squared-node	lib	-	demo_seed::cohort::	light	-	--nocapture
+ssq-cohort	solana-squared-runtime	lib	-	demo_seed::cohort::	light	-	--nocapture
 ssq-cohort	solana-squared-node	test:multi_node_e2e	-	rehearsal::rich_cohort_settles_by_proof	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
 ssq-custody	solana-squared-node	test:multi_node_e2e	-	rehearsal::custody_opens_under_the_two_named_circuits	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
-watch	solana-squared-node	lib	-	watch::tests	light	-	-
+watch	solana-squared-runtime	lib	-	watch::tests	light	-	-
 ssq-resources	solana-squared-node	test:multi_node_e2e	-	resources::resource_smoke	heavy	-	--nocapture --test-threads=1
 watch	solana-squared-node	test:multi_node_e2e	-	watched::	heavy	-	--nocapture --test-threads=1
-chain-heads	solana-squared-node	lib	-	chain_relayer:: chains:: cohort_feeds::	light	-	-
-durable-voter	solana-squared-node	lib	-	durable:: voter:: handover::	light	-	-
+chain-heads	solana-squared-runtime	lib	-	chain_relayer:: chains:: cohort_feeds::	light	-	-
+durable-voter	solana-squared-runtime	lib	-	durable:: voter:: handover::	light	-	-
 atomic-step	panzk-zkvm	lib	-	solana_squared::atomic::	light	-	-
 last-proof	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::the_streams_are	light	-	--nocapture
 zolean-ratchet	panzk-zkvm	test:zklean_ratchet	-	a_cheaper_circuit the_way_back	heavy	-	--nocapture
@@ -726,37 +727,38 @@ slbc-upgrade	panzk-zkvm	lib	-	solana_squared::slbc_upgrade::tests::a_certificate
 slbc-upgrade	panzk-zkvm	lib	-	solana_squared::slbc_upgrade::tests::a_certificate_of_rows_swaps_a_kernel_that_does_something_else	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
 slbc-upgrade	solana-squared-node	test:kernel_floor_wire	-	a_kernel_under_a_floor_goes_over_the_wire	light	-	-
 bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::a_contract_pays_strangers	heavy	-	--nocapture --test-threads=1
-bounty-contract	solana-squared-node	lib	-	bounty::tests	light	-	-
+bounty-contract	solana-squared-runtime	lib	-	bounty::tests	light	-	-
 liftwhir	dsig-whir	lib	-	lift::	light	-	-
 liftwhir	dsig-whir	lib	-	plans::tests::lift_rows_build	light	-	-
 liftwhir	bonsai-model	lib	-	four_russians_sumcheck::whir::tests	light	-	-
 shared-rounds	dsig-slab	lib	-	pointer_link::	light	-	-
 shared-rounds	dsig-slab	lib	-	slab::releasing_the_logical_table_preserves_the_opening	light	-	-
 settle-fast	dsig-solana-wire	lib	std	semvm::pieces:: semvm::last_proof::	light	-	-
-settle-fast	solana-squared-node	lib	-	l1::http_tests::	light	-	-
+settle-fast	solana-squared-runtime	lib	-	l1::http_tests::	light	-	-
 basket-clearing	panzk-unimodular-clearing	lib	-	unimodular:: solver:: order:: account:: trie::	light	-	-
 basket-clearing	panzk-zkvm	test:solana_squared_basket_market	-	a_batch_of a_step_ledger	light	-	-
-names	solana-squared-node	lib	-	names::tests a_batch_that_registers_names	light	-	--nocapture
-key-generations	solana-squared-node	lib	-	holder::tests a_change_of_key_goes_with	light	-	--nocapture
+names	solana-squared-runtime	lib	-	names::tests a_batch_that_registers_names	light	-	--nocapture
+key-generations	solana-squared-runtime	lib	-	holder::tests a_change_of_key_goes_with	light	-	--nocapture
 key-generations	panzk-zkvm	lib	-	an_account_goes_on_past_its_one_time_keys a_change_of_key_is_always_left an_old_key_is_silent a_payment_is_signed_again_with_the_next_one_time_key a_holder_has_a_next	light	-	-
 payment-until	panzk-zkvm	lib	-	a_signature_names_the_last_slot_it_is_good_in	light	-	-
 names	solana-squared-node	test:multi_node_e2e	-	names::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
-studio	solana-squared-node	lib	-	a_batch_that_mints_pieces	light	-	--nocapture
+studio	solana-squared-runtime	lib	-	a_batch_that_mints_pieces	light	-	--nocapture
 studio	solana-squared-node	test:multi_node_e2e	-	studio::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 keyless-agent	panzk-zkvm	lib	-	solana_squared::agent::	light	-	--nocapture
 keyless-agent	solana-squared-node	test:samasika_consensus	-	agent::	light	-	--nocapture
-keyless-agent	solana-squared-node	lib	-	front::tests	light	-	-
+keyless-agent	solana-squared-runtime	lib	-	front::tests	light	-	-
+keyless-agent	solana-squared-web	lib	-	front::tests	light	-	-
 tracepack	dsig-binfield	lib	-	trace192::	light	-	-
 credentials	panzk-zkvm	test:standard_vc	-	-	light	-	--nocapture
 credentials	panzk-zkvm	test:solana_squared_credentials	-	-	light	-	--nocapture
-credentials	solana-squared-node	lib	-	credentials:: doors_tests::	light	-	--nocapture
+credentials	solana-squared-runtime	lib	-	credentials:: doors_tests::	light	-	--nocapture
 credentials	solana-squared-node	test:multi_node_e2e	-	credentials::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 fable-pool5-notes-out	dsig-solana-wire	lib	std	note_out::	light	-	-
 fable-pool5-notes-out	panzk-zkvm	lib	-	a_frozen_vault_reads_what_the_account_shows the_vault_tiles_epochs_as_the_account_does the_blocks_of_level_zero_hold_what_the_active_sets_hold	light	-	-
 fable-pool5-notes-out	panzk-zkvm	lib	-	a_note_is_proved_for_the_verifier_on_solana	heavy	-	--nocapture
 fable-pool5-notes-out	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	-	--nocapture
 astra-q3-frozen-rights	panzk-zkvm	test:solana_squared_e2e	-	frozen_step_bearer_redemption	heavy	-	--nocapture
-hiding-shielded	solana-squared-node	lib	-	wire::hiding_account_wire_keeps_the_clear_tag	light	-	--exact
+hiding-shielded	solana-squared-runtime	lib	-	wire::hiding_account_wire_keeps_the_clear_tag	light	-	--exact
 hiding-shielded	panzk-zkvm	lib	-	solana_squared::shielded_amm::hiding::tests::	light	-	--nocapture
 tachyon-routed	panzk-zkvm	lib	-	solana_squared::routed_nullifiers::hiding	light	-	--nocapture
 partition-exit	dsig-solana-wire	lib	std	frozen_prices_cover_the_last_of_sixty_four_legs	light	-	-
@@ -767,13 +769,13 @@ portfolio	panzk-zkvm	lib	-	solana_squared::portfolio::	light	-	-
 shielded-dispatch	panzk-zkvm	lib	-	solana_squared::shielded_dispatch::	light	-	--nocapture
 shielded-dispatch	dsig-dark-coord	lib	-	dark_dispatch::	light	-	-
 whir-receiver	dsig-whir	lib	-	lean_arena::tests	light	-	-
-child-ledgers	solana-squared-node	lib	-	below::tests:: ledger::tests::	light	-	-
-credentials	solana-squared-node	lib	-	doors::tests::	light	-	-
-child-ledgers	solana-squared-node	lib	-	child_tests:: layers::swaps::tests::	light	-	--nocapture
-atomic-vaults	solana-squared-node	lib	-	layers::swaps::proof_vaults::two_proof_vaults_one_arbiter	light	-	--exact
-return-sweep-node	solana-squared-node	lib	-	crosschain_solver::sweep::sponsor_can_only_fund_the_committed_sweep	light	-	--exact
-return-sweep-settlement	solana-squared-node	lib	-	book::tests::sweep::spend_sweep_change_and_recover_the_tokens_once book::tests::sweep::a_pool_without_tokens_opens_no_house_book book::tests::sweep::spend_both_registered_returns	light	-	--exact
-child-ledgers	solana-squared-node	lib	-	core::child_seeds_match_the_framed_tape_at_chunk_boundaries	light	-	-
+child-ledgers	solana-squared-runtime	lib	-	below::tests:: ledger::tests::	light	-	-
+credentials	solana-squared-runtime	lib	-	doors::tests::	light	-	-
+child-ledgers	solana-squared-runtime	lib	-	child_tests:: layers::swaps::tests::	light	-	--nocapture
+atomic-vaults	solana-squared-runtime	lib	-	layers::swaps::proof_vaults::two_proof_vaults_one_arbiter	light	-	--exact
+return-sweep-node	solana-squared-runtime	lib	-	crosschain_solver::sweep::sponsor_can_only_fund_the_committed_sweep	light	-	--exact
+return-sweep-settlement	solana-squared-runtime	lib	-	book::tests::sweep::spend_sweep_change_and_recover_the_tokens_once book::tests::sweep::a_pool_without_tokens_opens_no_house_book book::tests::sweep::spend_both_registered_returns	light	-	--exact
+child-ledgers	solana-squared-runtime	lib	-	core::child_seeds_match_the_framed_tape_at_chunk_boundaries	light	-	-
 child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow	--nocapture
 ssq-mirror-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:mirror	-	restore_and_reject_an_omitted_bit_or_insufficient_stake	light	-	--exact
 ssq-credential-wallet	panzk-zkvm	lib	-	uniform_blind_vc:: pool5_joinsplit_poi::	light	-	-
@@ -783,9 +785,10 @@ ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:trade	sp
 ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	-	light	-	--nocapture
 wallet-budgets	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	standard128_spend_budget	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --exact --nocapture --test-threads=1
 venue-conformance	panzk-zkvm	lib	-	solana_squared::blind_combinatorial::funded::tests::	light	-	-
-venue-conformance	solana-squared-node	lib	-	markets::venue_conformance::	light	-	--nocapture
-solana-markets	solana-squared-node	lib	-	markets:: front::tests	light	-	--nocapture
-solana-markets	solana-squared-node	lib	-	claims::	light	-	--nocapture
+venue-conformance	solana-squared-runtime	lib	-	markets::venue_conformance::	light	-	--nocapture
+solana-markets	solana-squared-runtime	lib	-	markets:: front::tests	light	-	--nocapture
+solana-markets	solana-squared-web	lib	-	front::tests	light	-	--nocapture
+solana-markets	solana-squared-runtime	lib	-	claims::	light	-	--nocapture
 solana-markets	panzk-zkvm	test:solana_squared_basket_market	-	a_step_ledger an_open_market	light	-	-
 solana-markets	panzk-unimodular-clearing	lib	-	account::	light	-	-
 passkey-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:passkey	-	-	light	-	-
@@ -795,20 +798,21 @@ solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	an_ord
 zerocheck-passes	dsig-slab	lib	-	word_ops::tests::rounds_made word_ops::tests::rows_made	light	-	-
 ssq-standing	solana-squared-node	test:samasika_consensus	-	standing::the_nodes_say	light	-	--nocapture
 ssq-follow	panzk-zkvm	lib	-	solana_squared::step::replay:: solana_squared::step::tree:: solana_squared::step::span::tests::exits_past	light	-	-
-ssq-seats	solana-squared-node	lib	-	seats::tests peers::tests terms::tests front::tests	light	-	--nocapture
+ssq-seats	solana-squared-runtime	lib	-	seats::tests peers::tests terms::tests front::tests	light	-	--nocapture
+ssq-seats	solana-squared-web	lib	-	front::tests	light	-	--nocapture
 ssq-seats	solana-squared-node	test:multi_node_e2e	-	seats::	heavy	-	--nocapture --test-threads=1
-ssq-follow	solana-squared-node	lib	-	note_history::	light	-	-
-ssq-follow-delta	solana-squared-node	lib	-	note_history::tests::verified_prefix_replays_only_the_delta_until_restart_or_failure	light	-	--exact
+ssq-follow	solana-squared-runtime	lib	-	note_history::	light	-	-
+ssq-follow-delta	solana-squared-runtime	lib	-	note_history::tests::verified_prefix_replays_only_the_delta_until_restart_or_failure	light	-	--exact
 ssq-follow	solana-squared-node	test:multi_node_e2e	-	follow::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 ssq-node	solana-squared-node	test:samasika_consensus	-	the_chain_goes_on_past	light	-	--nocapture
 ssq-node	solana-squared-node	test:samasika_consensus	-	away::	heavy	GATE_GB=8	--nocapture --test-threads=1
 ssq-node	solana-squared-node	test:samasika_consensus	-	breaks::	heavy	GATE_GB=8	--nocapture --test-threads=1
 scenarios	solana-squared-node	test:samasika_consensus	-	storm::hard_two_gear	heavy	HARD_SEEDS=0..8 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
 scenarios	solana-squared-node	test:samasika_consensus	-	storm::hard_lottery	heavy	HARD_SEEDS=0..8 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
-custody-epochs	solana-squared-node	lib	-	unified_three_epoch_custody_rotation	light	-	--nocapture --test-threads=1
+custody-epochs	solana-squared-runtime	lib	-	unified_three_epoch_custody_rotation	light	-	--nocapture --test-threads=1
 ssq-node	solana-squared-node	test:samasika_consensus	-	the_stakes_turn_while	light	-	--nocapture
 ssq-standing	solana-squared-node	test:multi_node_e2e	-	producers::one_command_starts	heavy	-	--nocapture --test-threads=1
-ssq-standing	solana-squared-node	lib	-	core::standing:: a_localnet_has_the_producers	light	-	-
+ssq-standing	solana-squared-runtime	lib	-	core::standing:: a_localnet_has_the_producers	light	-	-
 fold129	dsig-sheetpan	example:fold129	-	five_steps_fold_into_one_receipt	light	-	-
 census	dsig-solana-wire	lib	std	prover::hvzk_tests slbc::tests pcs::tests sealed::tests query_tests field::tests keccak::tests claim_run::tests vault_floor::tests	light	-	-
 census	dsig-solana-wire	test:evm_field_kats	-	-	light	-	-
@@ -816,7 +820,7 @@ census	solana-squared-node	test:samasika_consensus	-	what_a_node_holds_to calls_
 census	solana-squared-node	test:chaos_netsim	-	an_empty_purse_does_not	light	-	--nocapture
 flow-relay	solana-squared-node	test:onion_e2e	-	a_wallet_asks_a_sequencer_through_two_relays	light	-	--nocapture
 census	solana-squared-node	test:onion_e2e	-	a_gateway_listens_on_its_own_machine_only a_pinned_wallet_checks_the_whole_finalized_window_through_two_seats outside_member_checks_headers_and_streamed_bodies	light	-	--nocapture
-census	solana-squared-node	lib	-	onion::tests bounty::tests	light	-	--nocapture
+census	solana-squared-runtime	lib	-	onion::tests bounty::tests	light	-	--nocapture
 census	dreggference-sdk	test:svm_e2e	-	-	light	-	-
 census	dreggference-sdk	test:svm_spine_vault	-	-	light	-	-
 census	dreggference-wire	lib	-	spine_vault::tests tab_escrow::tests anon_pool::tests ed448_slash::tests scan_slash::tests pay_channel::tests interchain::tests	light	-	-
@@ -886,8 +890,8 @@ evm-contracts	tree:dreggference/evm,dreggference/crates/dreggference-sdk/artifac
 web-wallet	tree:dreggference/web/wallet-ext	node	-	'tests/*.test.mjs'	light	-	-
 census	dsig-piop	test:law1_ast_gate	-	-	light	-	-
 one-network	panzk-zkvm	lib	-	l1_follows_an_account proofs_for_l1 solana_squared::tree::	light	-	--nocapture
-one-network	solana-squared-node	lib	-	accounts_and_private_notes_settle_by_proofs	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
-one-network	solana-squared-node	lib	-	bootstrap::tests	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+one-network	solana-squared-runtime	lib	-	accounts_and_private_notes_settle_by_proofs	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+one-network	solana-squared-runtime	lib	-	bootstrap::tests	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 one-network	solana-squared-node	test:multi_node_e2e	-	one_network::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 names	path:dreggference/web/wallet-ext/names-wasm	test:desk	-	-	light	-	-
 names	path:dreggference/web/wallet-ext/names-wasm	test:v2	-	-	light	-	-
@@ -1102,9 +1106,9 @@ census	panzk-passkey	test:cdj_xorand	-	accepting_a_rejected_text_needs_a_false_t
 census	panzk-voleith	example:sealed_decision	-	equilibrium::	light	-	-
 census	panzk-zktls	lib	-	byte_class_gadgets_decide_every_byte_at_every_position word_record_limits_cover_header_and_circuit_boundaries	light	-	-
 webprover	dsig-solana-wire	lib	std	prover::code_tests prover::lanes prover::hashes	light	-	-
-ssq-execution	solana-squared-node	lib	-	sbpf_proved::	heavy	GATE_GB=32	--test-threads=1
+ssq-execution	solana-squared-runtime	lib	-	sbpf_proved::	heavy	GATE_GB=32	--test-threads=1
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::fold_plan_reserves_each_terminal_and_checks_exit_count	light	-	--nocapture
-ssq-node-on-lean	solana-squared-node	lib	-	l1_shown::resume_validates_the_suffix_and_skips_repeated_writes	light	-	--nocapture
+ssq-node-on-lean	solana-squared-runtime	lib	-	l1_shown::resume_validates_the_suffix_and_skips_repeated_writes	light	-	--nocapture
 ssq-node-on-lean	panzk-zkvm	lib	-	exit_tree_v3_every_path_matches_the_wire_proof legacy_payout_paths_encode_each_exit_at_its_own_index	light	-	--nocapture
 studio	panzk-zkvm	lib	-	solana_squared::collection::store::tests::	light	-	--nocapture
 bounty-contract	panzk-zkvm	lib	-	bounty_hunter_flat_upgrade_orders	light	-	--nocapture
@@ -1113,8 +1117,8 @@ bounty-contract	solana-squared-node	test:all_protocol_journeys	-	hunt_bounties_d
 ssq-journeys-directory	solana-squared-node	test:all_protocol_journeys	-	directory::multi_seat_directory_graduation_and_recovery directory::vault_node_multipart_registration_and_duplicate_receipt	heavy	GATE_GB=36	--nocapture --test-threads=1
 ssq-journeys-agent	solana-squared-node	test:all_protocol_journeys	-	keyless::two_assets_and_a_soonvar_in_one_episode	light	-	--nocapture
 ssq-note-sync	solana-squared-node	test:all_protocol_journeys	-	private_sync::certified_read_and_renew_over_three_relays	heavy	GATE_GB=36	--nocapture --test-threads=1 --exact
-ssq-note-sync	solana-squared-node	lib	-	onion::compact::tests::pages_cover_an_archive_but_never_repeat_a_spend	light	-	--exact
-ssq-note-sync	solana-squared-node	lib	-	onion::compact::tests::fresh_phone_recovers_and_sends_a_proved_renewal	heavy	GATE_GB=36	--nocapture --exact
+ssq-note-sync	solana-squared-runtime	lib	-	onion::compact::tests::pages_cover_an_archive_but_never_repeat_a_spend	light	-	--exact
+ssq-note-sync	solana-squared-runtime	lib	-	onion::compact::tests::fresh_phone_recovers_and_sends_a_proved_renewal	heavy	GATE_GB=36	--nocapture --exact
 ssq-journeys-cash	solana-squared-node	test:all_protocol_journeys	-	cash::shield_split_discover_and_exit_to_native_sol cash::leased_payment_funds_a_dark_flow_crossing	heavy	GATE_GB=36	--nocapture --test-threads=1
 wallet-reader	solana-squared-node	test:all_protocol_journeys	-	wallet_reader::	light	-	--nocapture --test-threads=1
 proof-notes-flow	solana-squared-node	test:all_protocol_journeys	-	proof_notes_flow::venues_room_l1_refuses_skipped_or_corrupted_proof	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --exact
@@ -1124,14 +1128,16 @@ ssq-journeys-finality	solana-squared-node	test:all_protocol_journeys	-	canonical
 pool5-consolidate-widths	panzk-zkvm	lib	-	all_widths_preserve_the_statement_and_reject_mutations	light	-	--nocapture
 evmlift	panzk-zkvm	lib	-	weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token	light	-	--nocapture
 evmlift	panzk-zkvm	lib	-	tokens_move_from_the_states_of_base_and_robinhood_chain a_token_moves_only_as_its_code_lets_it a_held_balance_does_not_move an_equity_is_received_with_a_credential	light	-	--nocapture
-evmlift	solana-squared-node	lib	-	dollars_a_shielded_note_and_usdc_on_base_move_in_one_transaction atomic_zksvm_zkevm_drgpool5	light	-	--nocapture
+evmlift	solana-squared-runtime	lib	-	dollars_a_shielded_note_and_usdc_on_base_move_in_one_transaction atomic_zksvm_zkevm_drgpool5	light	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::folds_fold solana_squared::step::fold::tests::a_folds_receiver_holds_one_proof	heavy	-	--nocapture
 ssq-fold	panzk-zkvm	test:solana_squared_e2e	-	root::a_fold_of_folds_settles	heavy	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::a_child_is_what_its_reader_knows solana_squared::step::fold::tests::the_room_holds_any_two_children	heavy	-	--nocapture
-ssq-roots	solana-squared-node	lib	-	core::roots:: till:: prover_market::	light	-	--nocapture
+ssq-roots	solana-squared-runtime	lib	-	core::roots::	light	-	--nocapture
+ssq-roots	solana-squared-prover-market	lib	-	core::roots:: prover_market::	light	-	--nocapture
+ssq-roots	solana-squared-node	lib	-	till::	light	-	--nocapture
 ssq-roots	solana-squared-node	lib	-	till::tests::competing_settlements_follow_confirmed_boundaries	light	-	--exact
-confidential-journey	solana-squared-node	lib	-	journey::tests::	light	-	-
+confidential-journey	solana-squared-runtime	lib	-	journey::tests::	light	-	-
 ssq-roots	solana-squared-node	test:multi_node_e2e	-	roots::	heavy	GATE_GB=28	--nocapture --test-threads=1
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::orders::tests::	light	-	-
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_markets_leg_closes_with_its_proof solana_squared::step::closing::tests::an_order_closes_with_the_market_that_filled_it solana_squared::step::closing::tests::a_proof_that_names_no_place_shows_no_leg_that_needs_one	light	-	--nocapture
@@ -1146,7 +1152,7 @@ private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocap
 closed-by-proofs	dsig-slab	lib	-	intmul::tests::a_mask_for_the_wider intmul::tests::the_transparent_shape	light	-	-
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::fission_child::	light	-	--nocapture
 lean-known-answers	dsig-piop	test:lean_known_answers	-	-	light	DSIG_KATS=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsig-kats LEAN_NUM_THREADS=6 GATE_GB=1	--ignored --nocapture
-night-web-docs	solana-squared-node	lib	-	markets::tests::the_guide_ the_server_speaks_solanas_json_rpc	light	-	-
+night-web-docs	solana-squared-runtime	lib	-	markets::tests::the_guide_ the_server_speaks_solanas_json_rpc	light	-	-
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_check_pays_who_carried_it a_hand_off_signs_every_field deposit_batch_settle_withdraw nothing_is_done_twice mempool::	light	-	--nocapture
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_hand_off_signs_every_field	light	-	--nocapture
 peer-replay	solana-squared-node	test:peer_replay	-	a_members_message_is_taken_once	light	-	--nocapture
@@ -1158,17 +1164,17 @@ flow-keeper	panzk-sequencing	lib	-	solana_squared::flow_keeper:: solana_squared:
 flow-admit-compact	panzk-zkvm	lib	-	solana_squared::flow_admit::tests::	light	DSIG_THREADS=1 RAYON_NUM_THREADS=1	--nocapture --test-threads=1
 flow-self-settle	panzk-zkvm	lib	-	solana_squared::flow_settle::tests::the_self_settle_witness_is_one_by_the_lean_check solana_squared::flow_settle::tests::a_self_settlement_is_proved_and_matches_keeper_payout	light	-	--nocapture
 partition-note-trace	panzk-zkvm	lib	-	partition_note_trace_and_recovery	light	-	--nocapture
-partition-command	solana-squared-node	lib	-	ops::partition_escape::tests::	light	-	--nocapture
+partition-command	solana-squared-runtime	lib	-	ops::partition_escape::tests::	light	-	--nocapture
 frozen-escape	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::a_notes_trace solana_squared::frozen_escape::tests::a_legs_trace solana_squared::frozen_escape::tests::the_vault_that_checks solana_squared::frozen_escape::tests::a_waiting_order_is_read solana_squared::shielded_amm::tests::a_waiting_escrow_is_shown_by_a_path	light	-	--nocapture
 frozen-escape-l1	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::notes_and_cleared_orders_leave_the_frozen_vault solana_squared::frozen_escape::tests::partition::partition_holders_leave_once	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
-flow-admit-node	solana-squared-node	lib	-	inputs::flow_admission	light	-	--nocapture
-flow-self-settle-node	solana-squared-node	lib	-	book::tests::keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end	light	-	--nocapture
-envelope-fee-node	solana-squared-node	lib	-	book::tests::envelope_fee_is_signed_debited_once_and_required_before_execution	light	-	--nocapture
-flow-reserve-node	solana-squared-node	lib	-	book::tests::a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve	light	-	--nocapture
+flow-admit-node	solana-squared-runtime	lib	-	inputs::flow_admission	light	-	--nocapture
+flow-self-settle-node	solana-squared-runtime	lib	-	book::tests::keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end	light	-	--nocapture
+envelope-fee-node	solana-squared-runtime	lib	-	book::tests::envelope_fee_is_signed_debited_once_and_required_before_execution	light	-	--nocapture
+flow-reserve-node	solana-squared-runtime	lib	-	book::tests::a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve	light	-	--nocapture
 flow-handover	panzk-sequencing	lib	-	solana_squared::flow_handover::	light	-	--nocapture
 blind-clearing	panzk-zkvm	test:blind_combinatorial	-	batcher_admits_a_funded_order_from_its_hiding_proof	heavy	GATE_GB=24 DSIG_THREADS=4 RAYON_NUM_THREADS=4	-
 blind-clearing	panzk-zkvm	test:blind_combinatorial	-	public_dealer_proof_binds_matrix_contribution_and_projection	heavy	GATE_GB=24 DSIG_THREADS=4 RAYON_NUM_THREADS=4	-
-sealed-inputs	solana-squared-node	lib	-	anchor::tests tickets::tests honest_cores::tests turn_sys_runs liveness::tests	light	-	--nocapture
+sealed-inputs	solana-squared-runtime	lib	-	anchor::tests tickets::tests honest_cores::tests turn_sys_runs liveness::tests	light	-	--nocapture
 sealed-inputs	solana-squared-node	test:chaos_netsim	-	sealed::	light	-	--nocapture
 flow-admission-retry	solana-squared-node	test:chaos_netsim	-	sealed::a_flow_vote_retries_after_a_missing_admission	heavy	-	--ignored --exact --nocapture
 l1-epoch-envelope	panzk-sequencing	lib	-	solana_squared::slot_encrypt::l1_epoch_envelope::tests::	light	-	--nocapture
@@ -1189,13 +1195,13 @@ wallet-book	panzk-zkvm	test:solana_squared_wallet_book	-	a_keysets_wallet a_guar
 wallet-book-slots	panzk-zkvm	lib	-	slot_memory_keeps_empty_space_out_of_the_commitment	light	-	-
 proof-settled-flow	solana-squared-node	test:chaos_netsim	-	proved_flow::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 mosaic-gbf2	dsig-binfield	lib	-	mosaic_gbf2::tests::	light	-	-
-demo-seeder	solana-squared-node	lib	-	demo_seed::tests::	light	-	--nocapture
+demo-seeder	solana-squared-runtime	lib	-	demo_seed::tests::	light	-	--nocapture
 mosaic-vk	dsig-slab	lib	-	mosaic_vk::tests::	light	-	-
 mosaic-vk	dsig-slab	test:surface_programs	-	surface_programs_register_ssqmosvk1	light	-	-
-epoch-rotation-handover	solana-squared-node	lib	-	terms::tests::a_committee_hands_over_to_one_of_other_numbers	light	-	-
+epoch-rotation-handover	solana-squared-runtime	lib	-	terms::tests::a_committee_hands_over_to_one_of_other_numbers	light	-	-
 unimodular-venues	panzk-unimodular-clearing	lib	-	scoring_dealer dark_ladder incidence no_starvation	light	-	-
 pool5-consolidate-2in	dreggference-wire	lib	std	pool5::tests::pool5_consolidate_d2_lean_wprg_parity_and_negative_teeth pool5_banked::tests::consolidate_banked_map_matches_slbc	light	-	--nocapture
-pool5-consolidate-2in	solana-squared-node	lib	-	book::tests::shielded_consolidate_merges_fragmented_notes_in_a_batch	light	-	--nocapture
+pool5-consolidate-2in	solana-squared-runtime	lib	-	book::tests::shielded_consolidate_merges_fragmented_notes_in_a_batch	light	-	--nocapture
 binpcs-tiles	dsig-vulkan	test:binpcs_differential	-	tiled_codes_have_the_bytes_of_one_buffer tiled_binpcs_and_uniform_plan tiled_prefix_binpcs tiled_forest_and_chain_openings tiled_opening_past_one_descriptor_pool	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 binpcs-tiles	dsig-vulkan	test:binpcs_differential	-	gpu_code_of_four_gibibytes_has_the_cpu_bytes	heavy	GATE_GB=14 DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1
 frozen-subasset-unwind	panzk-zkvm	lib	-	frozen_subasset_unwind::	light	-	-
@@ -1203,31 +1209,31 @@ autopoietic-venue	panzk-zkvm	lib	-	autopoietic_venue:: scoring_dealer_leg_checks
 census	panzk-unimodular-clearing	test:adversarial_cohort_sim	-	-	light	-	-
 scenarios	solana-squared-node	test:chaos_netsim	-	storm:: scenario::	light	-	--nocapture
 two-gear	solana-squared-node	test:multi_node_e2e	-	producers::five_producers_lock_flow_over_tcp	heavy	GATE_GB=32 DSIG_THREADS=2	--nocapture --exact --test-threads=1
-two-gear	solana-squared-node	lib	-	fast_candidate_needs_its_schedule_body_and_lock	light	-	-
+two-gear	solana-squared-runtime	lib	-	fast_candidate_needs_its_schedule_body_and_lock	light	-	-
 two-gear	solana-squared-node	test:samasika_consensus	-	fast_clock:: two_gear::	heavy	GATE_GB=30 DSIG_THREADS=2	--nocapture --test-threads=1
 scenarios	solana-squared-node	test:samasika_consensus	-	storm:: scenario::	heavy	CHAOS_THREADS=2 GATE_GB=6	--nocapture --test-threads=1
 ssq-matrix	solana-squared-node	test:chaos_netsim	-	storm::sweep	heavy	CHAOS_SEEDS=0..32 CHAOS_THREADS=3 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
 ssq-matrix	solana-squared-node	test:samasika_consensus	-	storm::sweep	heavy	CHAOS_SEEDS=0..16 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
 ssq-matrix	solana-squared-node	test:samasika_consensus	-	storm::sweep	heavy	CHAOS_SEEDS=16..32 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=36	--ignored --exact --nocapture --test-threads=1
-scenarios	solana-squared-node	lib	-	core::shelf::tests	light	-	-
+scenarios	solana-squared-runtime	lib	-	core::shelf::tests	light	-	-
 flow-share-proof	panzk-sequencing	lib	-	flow_share_proof::tests accountable_liveness::tests	light	-	-
 round-layer	panzk-sequencing	lib	-	solana_squared::round_layer::tests	light	-	-
-round-layer	solana-squared-node	lib	-	core::rounds:: a_precommit_release_is_once handover::tests	light	-	-
+round-layer	solana-squared-runtime	lib	-	core::rounds:: a_precommit_release_is_once handover::tests	light	-	-
 round-layer	solana-squared-node	test:chaos_netsim	-	round_one_precommits_open a_bare_precommit_is a_precommit_said_again	light	-	--nocapture
 round-layer	path:dreggference/web/wallet-ext/wallet-wasm	test:roster_walk	-	three_epochs_follow	light	-	-
 round-layer	solana-squared-node	test:chaos_netsim	-	a_committee_past_27_seats	light	-	--nocapture
 double-seal	solana-squared-node	test:watchtower_doubleseal_slash	-	-	light	-	--nocapture
-focil	solana-squared-node	lib	-	inclusion::tests	light	-	-
+focil	solana-squared-runtime	lib	-	inclusion::tests	light	-	-
 focil	solana-squared-node	test:chaos_netsim	-	what_a_member_lists_is_in_the_batch_that_it_names	light	-	--nocapture
-fee-market	solana-squared-node	lib	-	book::tests::binary_blind_payload_pays_for_trace_and_only_void_pays_for_keys	light	-	--exact
-fee-market	solana-squared-node	lib	-	book::tests::an_account_is_made_with_the_payment_into_it	light	-	--exact
+fee-market	solana-squared-runtime	lib	-	book::tests::binary_blind_payload_pays_for_trace_and_only_void_pays_for_keys	light	-	--exact
+fee-market	solana-squared-runtime	lib	-	book::tests::an_account_is_made_with_the_payment_into_it	light	-	--exact
 fee-market	solana-squared-node	lib	-	till::tests::four_way_fees_and_void_refunds_mature_once_with_the_dyadic_tree	light	-	--exact
 fee-market	solana-squared-node	lib	-	till::tests::a_settlement_cannot_silently_clip_credits	light	-	--exact
-fee-market	solana-squared-node	lib	-	l1::tests::four_way_settlement_and_void_reserves_pay_every_lamport_once	light	-	--exact
+fee-market	solana-squared-runtime	lib	-	l1::tests::four_way_settlement_and_void_reserves_pay_every_lamport_once	light	-	--exact
 fee-market	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	capped_approval_binds_the_budget_and_last_slot	light	-	--exact
 fee-market	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	node::vault_v3_spl_and_token2022_auto_reserve_and_fee_on_transfer_tooth	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact
-keyless-bounties	solana-squared-node	lib	-	bounty_hunter_service::tests sealed_kernel_bounty_upgrades_circuit_and_credits_finder_in_node_batch	light	-	--nocapture
-studio	solana-squared-node	lib	-	studio_desk::tests	light	-	--nocapture
+keyless-bounties	solana-squared-runtime	lib	-	bounty_hunter_service::tests sealed_kernel_bounty_upgrades_circuit_and_credits_finder_in_node_batch	light	-	--nocapture
+studio	solana-squared-runtime	lib	-	studio_desk::tests	light	-	--nocapture
 agile-packed	panzk-zkvm	lib	-	solana_squared::agile::tests::certified_packed_escrow_upgrade	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
 fable-q3-peer	panzk-zkvm	lib	-	solana_squared::polytope_margin::settlement:: solana_squared::polytope_margin::tests::settlement_uses	light	-	-
 solana-markets	solana-squared-node	test:multi_node_e2e	-	seeded_market_http_gauge_and_bounties legacy_claims::gauge_portfolio_and_basket_writes	heavy	-	--nocapture --test-threads=1
@@ -1235,64 +1241,64 @@ ssq-node	solana-squared-node	test:chaos_netsim	-	disk_is_full	light	-	--nocaptur
 ssq-node	solana-squared-node	test:samasika_consensus	-	a_producer_whose_disk_is_full	light	-	--nocapture
 q2-pass2	solana-squared-node	test:chaos_netsim	-	a_seat_that_proposes_stops_nothing	light	-	--nocapture
 q2-pass2	solana-squared-node	test:chaos_netsim	-	strangers_have_few_proofs_checked_at_once	light	-	--nocapture
-q2-pass2	solana-squared-node	lib	-	room_for_accounts_is_taken_for_so_many_calls	light	-	-
+q2-pass2	solana-squared-runtime	lib	-	room_for_accounts_is_taken_for_so_many_calls	light	-	-
 q2-pass2	solana-squared-node	test:chaos_netsim	-	a_seat_sends_no_member_after_batches_that_nobody_made	light	-	--nocapture
 ssq-ticket-lease	panzk-sequencing	lib	-	solana_squared::slot_encrypt::ticket_lease::	light	-	-
 ssq-ticket-lease-envelope	panzk-sequencing	lib	-	an_envelope_brings_its_tickets_owner	light	-	-
-ssq-ticket-lease-node	solana-squared-node	lib	-	a_front_that_gives_a_ticket_to_two_reads_neither a_committee_that_could_lease_a_ticket_twice parse_ticket_place_verifies hunt_bounties_takes_a_prize	light	-	-
+ssq-ticket-lease-node	solana-squared-runtime	lib	-	a_front_that_gives_a_ticket_to_two_reads_neither a_committee_that_could_lease_a_ticket_twice parse_ticket_place_verifies hunt_bounties_takes_a_prize	light	-	-
 ssq-ticket-lease-sim	solana-squared-node	test:chaos_netsim	-	sealed::	heavy	-	-
 venue-flow-crossing	panzk-zkvm	lib	-	autopoietic_venue::tests::a_batchs_residual fission::tests::a_batchs_residual_is_shown	light	-	-
-dark-ladder-flow	solana-squared-node	lib	-	book::tests::dark_ladder_flow_is_paid_once_and_l1_uses_the_pool	heavy	-	--nocapture
+dark-ladder-flow	solana-squared-runtime	lib	-	book::tests::dark_ladder_flow_is_paid_once_and_l1_uses_the_pool	heavy	-	--nocapture
 venues-private-orders	panzk-zkvm	lib	-	solana_squared::step::closed::mosaic::tests::attach_rejects_short_or_long_slot_lists_and_matches_none_placeholders	light	-	--exact --nocapture
-venues-private-orders	solana-squared-node	lib	-	core::sequencer::tests::producer_does_not_propose_a_batch_that_fails_member_replay book::tests::venues_replay::idle_only_private_orders_and_replay_guards	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
-k1-venues-replay	solana-squared-node	lib	-	book::tests::venues_replay::private_orders_beside_venue_trades_are_made_again_and_settle	heavy	GATE_GB=16 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--exact --nocapture
-settlers-purse	solana-squared-node	lib	-	private_lane:: a_demo_leaves_a_settler a_settler_without_the_rent_is_told_at_once	light	-	--nocapture
-venue-flow-crossing-node	solana-squared-node	lib	-	a_batchs_residual_crosses_with_a_self_funding_venue	heavy	-	-
-closed-by-proofs	solana-squared-node	lib	-	book::tests::proved_tests::	heavy	GATE_GB=26	--test-threads=1 --nocapture
-closed-by-proofs-vault	solana-squared-node	lib	-	book::tests::proved_vault::	heavy	GATE_GB=24 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+venues-private-orders	solana-squared-runtime	lib	-	core::sequencer::tests::producer_does_not_propose_a_batch_that_fails_member_replay book::tests::venues_replay::idle_only_private_orders_and_replay_guards	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
+k1-venues-replay	solana-squared-runtime	lib	-	book::tests::venues_replay::private_orders_beside_venue_trades_are_made_again_and_settle	heavy	GATE_GB=16 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--exact --nocapture
+settlers-purse	solana-squared-runtime	lib	-	private_lane:: a_demo_leaves_a_settler a_settler_without_the_rent_is_told_at_once	light	-	--nocapture
+venue-flow-crossing-node	solana-squared-runtime	lib	-	a_batchs_residual_crosses_with_a_self_funding_venue	heavy	-	-
+closed-by-proofs	solana-squared-runtime	lib	-	book::tests::proved_tests::	heavy	GATE_GB=26	--test-threads=1 --nocapture
+closed-by-proofs-vault	solana-squared-runtime	lib	-	book::tests::proved_vault::	heavy	GATE_GB=24 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 ssq-escape-accounts	path:dsig-v2/crates/crossing-counter-sbf	test:escape_accounts	-	-	light	-	--nocapture
-ssq-prop-ledger	solana-squared-node	lib	-	ledger_properties::	light	-	-
+ssq-prop-ledger	solana-squared-runtime	lib	-	ledger_properties::	light	-	-
 ssq-prop-fission	panzk-zkvm	lib	-	fission_properties::	light	-	-
-ssq-prop-forks	solana-squared-node	lib	-	samasika_properties::	light	-	-
-ssq-prop-log	solana-squared-node	lib	-	durable_properties::	light	-	-
+ssq-prop-forks	solana-squared-runtime	lib	-	samasika_properties::	light	-	-
+ssq-prop-log	solana-squared-runtime	lib	-	durable_properties::	light	-	-
 ssq-zoda-rows	panzk-zkvm	lib	-	solana_squared::batch::authenticated_stripes_survive_erasures	light	-	--exact
-ssq-zoda-serve	solana-squared-node	lib	-	da::tests::durable_stripes_and_meter	light	-	--exact
-ssq-zoda-escape	solana-squared-node	lib	-	l1::way_out::recovered::tests::frozen_note_from_surviving_zoda_stripes	heavy	GATE_GB=24	--ignored --exact --nocapture --test-threads=1
+ssq-zoda-serve	solana-squared-runtime	lib	-	da::tests::durable_stripes_and_meter	light	-	--exact
+ssq-zoda-escape	solana-squared-runtime	lib	-	l1::way_out::recovered::tests::frozen_note_from_surviving_zoda_stripes	heavy	GATE_GB=24	--ignored --exact --nocapture --test-threads=1
 ssq-zoda-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	custody::replay_a_frozen_account_from_authenticated_stripes	light	-	--exact
-ssq-way-out	solana-squared-node	lib	-	l1::way_out::tests:: ops::leaving::tests::	light	-	--nocapture
-ssq-locked-batches	solana-squared-node	lib	-	book::tests::locked_generated:: a_step_through_a_door what_comes_in_at_a_door a_sealed_payment_that_a_node a_batch_is_of_the_state a_blind_name_pays	light	SSQ_BOOK_CASES=150	--nocapture
+ssq-way-out	solana-squared-runtime	lib	-	l1::way_out::tests:: ops::leaving::tests::	light	-	--nocapture
+ssq-locked-batches	solana-squared-runtime	lib	-	book::tests::locked_generated:: a_step_through_a_door what_comes_in_at_a_door a_sealed_payment_that_a_node a_batch_is_of_the_state a_blind_name_pays	light	SSQ_BOOK_CASES=150	--nocapture
 zolean-ports	panzk-zkvm	lib	-	vk_registry::tests::standalone_and_single_shard_certificates_share_export_and_import_rules	light	-	--exact
 integrator	tree:scripts	node	-	test_integrator.test.mjs	light	-	-
 astra-emission-cache	tree:scripts	node	-	test_emit_cache.test.mjs	light	-	-
 protocol-benchmarks	panzk-zkvm	example:protocol_benchmarks	-	sample_returns_the_last_of_the_requested_calls	light	-	--exact
 proof-contracts	panzk-zkvm	lib	-	program_call_wire_framing_and_bounds custody_words_and_state_framing	light	-	-
-proof-contracts	solana-squared-node	lib	-	programs::tests::	light	-	-
-proof-contracts	solana-squared-node	lib	-	program_cli::signed_bundle_yields_a_verified_bound_program_call program_cli::weth9_registered_transition_checks_the_port_and_both_roots	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit GATE_GB=22	--ignored --nocapture --test-threads=1
-proof-contracts	solana-squared-node	lib	-	book::tests::across_tests::authored_program_moves_custody_under_the_vault_proof	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit GATE_GB=30	--ignored --exact --nocapture
-proof-contracts	solana-squared-node	lib	-	book::tests::across_tests::top_level_program_closes_by_proof	heavy	GATE_GB=30	--ignored --exact --nocapture
-proof-contracts	solana-squared-node	lib	-	below::tests::a_program_proof_settles_in_the_parent	heavy	-	--ignored --exact --nocapture
-proof-contracts	solana-squared-node	lib	-	book::tests::across_tests::sealed_kernel_bounty_upgrades_and_settles_by_l1_proof	light	-	--exact --nocapture
-ssq-front	solana-squared-node	lib	-	upstream::tests	light	-	-
+proof-contracts	solana-squared-runtime	lib	-	programs::tests::	light	-	-
+proof-contracts	solana-squared-runtime	lib	-	program_cli::signed_bundle_yields_a_verified_bound_program_call program_cli::weth9_registered_transition_checks_the_port_and_both_roots	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit GATE_GB=22	--ignored --nocapture --test-threads=1
+proof-contracts	solana-squared-runtime	lib	-	book::tests::across_tests::authored_program_moves_custody_under_the_vault_proof	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit GATE_GB=30	--ignored --exact --nocapture
+proof-contracts	solana-squared-runtime	lib	-	book::tests::across_tests::top_level_program_closes_by_proof	heavy	GATE_GB=30	--ignored --exact --nocapture
+proof-contracts	solana-squared-runtime	lib	-	below::tests::a_program_proof_settles_in_the_parent	heavy	-	--ignored --exact --nocapture
+proof-contracts	solana-squared-runtime	lib	-	book::tests::across_tests::sealed_kernel_bounty_upgrades_and_settles_by_l1_proof	light	-	--exact --nocapture
+ssq-front	solana-squared-runtime	lib	-	upstream::tests	light	-	-
 ssq-front	solana-squared-node	test:multi_node_e2e	-	front::	heavy	-	--nocapture --test-threads=2
-ssq-sweep	solana-squared-node	lib	-	sweep::tests::	light	-	--nocapture
-ssq-refill	solana-squared-node	lib	-	refill::tests::	light	-	--nocapture
-ssq-follow-waiting	solana-squared-node	lib	-	note_history::tests::waiting_orders_survive_follower_restart_and_disappear_on_collection	light	-	--exact
-ssq-frozen-flow-owner	solana-squared-node	lib	-	l1::notes::frozen_flow_opening_is_bound_to_the_account_owner_and_recipient	light	-	--exact
-ssq-idle	solana-squared-node	lib	-	bill::idle_purses_cover_a_busy_day_by_stake health::idle_purse_rate_tracks_recent_spending_and_resets_on_funding	light	-	--nocapture
+ssq-sweep	solana-squared-runtime	lib	-	sweep::tests::	light	-	--nocapture
+ssq-refill	solana-squared-runtime	lib	-	refill::tests::	light	-	--nocapture
+ssq-follow-waiting	solana-squared-runtime	lib	-	note_history::tests::waiting_orders_survive_follower_restart_and_disappear_on_collection	light	-	--exact
+ssq-frozen-flow-owner	solana-squared-runtime	lib	-	l1::notes::frozen_flow_opening_is_bound_to_the_account_owner_and_recipient	light	-	--exact
+ssq-idle	solana-squared-runtime	lib	-	bill::idle_purses_cover_a_busy_day_by_stake health::idle_purse_rate_tracks_recent_spending_and_resets_on_funding	light	-	--nocapture
 ssq-owner-slab	panzk-zkvm	lib	-	solana_squared::flow_settle::tests::an_owner_proves_the_two_notes_under_the_solana_key	light	-	--exact
 ssq-owner-claim-leg	panzk-zkvm	lib	-	solana_squared::shielded_amm::tests::l1_collects_one_waiting_escrow_and_preserves_the_rest	light	-	--exact
 ssq-owner-frozen-leg	panzk-zkvm	test:solana_squared_e2e	-	note_out_l1::waiting_order_leaves_a_frozen_proof_vault_once	heavy	-	--exact --nocapture
-rolling-slot-keys	solana-squared-node	lib	-	core::committee::slot_windows_test::slot_window_recovery_and_retention_boundaries	heavy	GATE_GB=16	--nocapture --test-threads=1
-rolling-slot-keys	solana-squared-node	lib	-	core::committee::slot_windows_test::continuous_orders_across_three_slot_window_boundaries	heavy	GATE_GB=28	--nocapture --test-threads=1
+rolling-slot-keys	solana-squared-runtime	lib	-	core::committee::slot_windows_test::slot_window_recovery_and_retention_boundaries	heavy	GATE_GB=16	--nocapture --test-threads=1
+rolling-slot-keys	solana-squared-runtime	lib	-	core::committee::slot_windows_test::continuous_orders_across_three_slot_window_boundaries	heavy	GATE_GB=28	--nocapture --test-threads=1
 rolling-slot-keys	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	a_sealed_basket_crosses_a_certified_partial_slot_window	light	-	--exact
 jorts-tick	dsig-agg	lib	-	jorts_tick::tests::	light	-	--nocapture
 step-payword-tick	dsig-agg	lib	-	step_payword_tick	light	-	--nocapture
 certcall-records	panzk-zkvm	test:witnessed_call_records	-	agent_fulfil_needs_the_origin_and_the_witnessed_answer	light	-	--nocapture
 wallet-authority	wallet-authority	test:belt_device	-	belt_device_freezes_after_checkpointed_quorum	light	-	-
 general-venues	panzk-zkvm	lib	-	venue_circuit::general::tests gauge_book_accrues_across_an_epoch_boundary	heavy	GATE_GB=22	--test-threads=1
-general-venue-grid	solana-squared-node	lib	-	forecast_and_loan_grids_cover_every_payout	light	-	-
-stake-custody	solana-squared-node	lib	-	ops::bond::tests::split_stake_cli	light	-	--nocapture
-step-payword-tick	solana-squared-node	lib	-	ops::hash_tick::	light	-	--nocapture
+general-venue-grid	solana-squared-runtime	lib	-	forecast_and_loan_grids_cover_every_payout	light	-	-
+stake-custody	solana-squared-runtime	lib	-	ops::bond::tests::split_stake_cli	light	-	--nocapture
+step-payword-tick	solana-squared-runtime	lib	-	ops::hash_tick::	light	-	--nocapture
 ssq-cpi	panzk-zkvm	lib	-	solana_squared::step::closing::cpi:: last_partial_value_tracks_the_aligned_export_boundary	light	-	--nocapture
 wallet-authority	wallet-authority	test:belt_device	-	charter_payment_uses_only_its_approving_device	light	-	-
 wallet-authority	panzk-zkvm	lib	-	wallet_authority_account::tests::wallet_authority_port	light	-	--nocapture
@@ -1307,13 +1313,13 @@ lattice-tibe	panzk-zkvm	test:lattice_tibe	-	key_committing_body pure_core_math d
 lattice-tibe	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	offline_lattice_tibe_sealer_job_matches_master_pk_and_rejects_wrong_pin	light	-	--exact --nocapture
 lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	continuous_1024_tibe_sealed_batches_one_seat_offline stake_weighted_seating_tibe_by_stake_zero_reg_files	light	-	--nocapture
 lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	proof_settled_multi_seat_tibe_on_l1	heavy	-	--exact --nocapture
-flow-over10-seats	solana-squared-node	lib	-	cli::tests::flow_ceremony_scales_over_10_seats_and_unequal_stake_seating	light	-	--exact --nocapture
+flow-over10-seats	solana-squared-runtime	lib	-	cli::tests::flow_ceremony_scales_over_10_seats_and_unequal_stake_seating	light	-	--exact --nocapture
 flow-subset-board	panzk-sequencing	lib	-	solana_squared::flow_handover::ceremony::	light	-	--nocapture
-flow-subset-board-node	solana-squared-node	lib	-	cli::tests::flow_public_board_subset_activation_over_gossip_and_zoda_tolerates_offline_seats	light	-	--exact --nocapture
+flow-subset-board-node	solana-squared-runtime	lib	-	cli::tests::flow_public_board_subset_activation_over_gossip_and_zoda_tolerates_offline_seats	light	-	--exact --nocapture
 dynamic-seats	path:dreggference/web/wallet-ext/wallet-wasm	test:roster_walk	-	stake_weighted_walk_grows_4_to_7_to_16_to_28_and_shrinks_7_to_5_with_passive_stake	light	-	--exact
 rvcfg-ports	panzk-zkvm	lib	-	solana_squared::step::span::recursive::mosaic::rv_cfg::tests::merkle_tree_and_leaf_tags_consistent	light	-	-
 flow-zero-leak	panzk-zkvm	test:flow_zero_leak	-	-	light	-	--nocapture
-flow-zero-leak-node	solana-squared-node	lib	-	book::tests::zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end core::sequencer::tests::zero_leak_voter_isolation_roster_rotation_and_wal_conflict_guard	light	-	--nocapture
+flow-zero-leak-node	solana-squared-runtime	lib	-	book::tests::zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end core::sequencer::tests::zero_leak_voter_isolation_roster_rotation_and_wal_conflict_guard	light	-	--nocapture
 certcall-quorum	panzk-zkvm	test:pqtlsn_quorum	-	-	light	-	--nocapture --test-threads=1
 ssq-kv	panzk-zkvm	lib	-	solana_squared::step::span::recursive::mosaic::kv::tests::	light	-	-
 ssq-kv-guard	panzk-zkvm	lib	-	solana_squared::step::span::recursive::mosaic::kv::tests::kv_guest_refused_by_ordinary_emitters	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit SSQ_RV_CFG_KEY=/tank/lanes/dww-integ-loop/src/rvlift/lean/.lake/build/bin/rv-cfg-key	--ignored --exact --nocapture

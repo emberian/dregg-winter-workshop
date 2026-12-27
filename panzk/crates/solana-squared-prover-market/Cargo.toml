@@ -1,0 +1,16 @@
+[package]
+name = "solana-squared-prover-market"
+description = "SolanaSquared proof scheduling, offers and credit allocation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+panzk-zkvm = { workspace = true }
+solana-squared-book = { workspace = true }
+
+[dev-dependencies]
+blake3 = { workspace = true }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+panzk-zkvm = { workspace = true, features = ["deterministic-testing", "session-fixtures"] }

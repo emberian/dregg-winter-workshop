@@ -153,7 +153,7 @@ A request may wait 300 seconds for its batch. If it runs out, the action can sti
 
 ### Actions
 
-The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `panzk/crates/solana-squared-node/src/wire.rs`. A **root** is four 64-bit words, as an array of four numbers.
+The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `panzk/crates/solana-squared-runtime/src/wire.rs`. A **root** is four 64-bit words, as an array of four numbers.
 
 | `kind` | Front | Fields |
 |---|---|---|
@@ -177,7 +177,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `sealed_gg_envelope` | yes | `envelope_wire_hex`: something that nobody reads before more than two thirds of the committee, or of the stake where there are many producers, have signed the inputs of the batch it is in, sealed with a ticket from `/ggm/ticket`. The envelope ends with the ticket's lease and the signature of the lease's owner on the envelope; one without them is refused, and no member gives a key or a vote for a batch that has one. A public payer may offer an [opening fee](trading.md#an-order-under-a-ticket) with `payer_pubkey_hex`, `fee` and `fee_signature_hex` together. Certification returns `{opened, ticket_j}` or the reason the contents failed |
 | `reserve_blind_ticket` | no | A ticket for an order that is sealed to one |
 | `settle_child` | at `/improve` | `child`, `message_hex`, `signatures_hex`: a message of this ledger that sends accounts down or takes them up; `arrivals`, `calls`: the data of those that go down, and the child's own messages; `batch_hex`: the proof. Anybody may send it |
-| `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-node/src/below.rs` says what each is |
+| `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-runtime/src/below.rs` says what each is |
 | `across_instances` | Mosaic with signed payments | A [public venue transaction](#public-venue-transactions) or, directly at a node, an exchange between ledgers |
 | `shielded_faucet`, `flow_curve_order`, `shielded_exit`, `shielded_renew`, `shielded_consolidate` | no | What `/faucet`, `/swap`, `/exit`, `/renew` and `/consolidate` make |
 | `bridge_mint` | no | `mint_hex`, `decimals`: register a mint of Solana, so that its tokens stay with accounts here ([Tokens of Solana](operating.md#tokens-of-solana)) |

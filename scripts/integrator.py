@@ -1038,7 +1038,7 @@ def resolve(src, commit, g):
 
 # The crates at the top of the workspace, large and changed by almost every commit. The test profile of Cargo.toml compiles
 # them with little optimisation; forge compiles them, and no others, incrementally.
-QUICK = ("panzk-zkvm", "panzk-sequencing", "dreggference-node", "dreggference-sdk", "solana-squared-node", "dreggference-lease", "dreggference-wire")
+QUICK = ("panzk-zkvm", "panzk-sequencing", "dreggference-node", "dreggference-sdk", "solana-squared-web", "solana-squared-book", "solana-squared-prover-market", "solana-squared-rehearsal", "solana-squared-runtime", "solana-squared-node", "dreggference-lease", "dreggference-wire")
 # Cargo compiles a crate with the features of what it is called for, so every call named every crate, and one lane's question about one library built
 # the tests of all sixty. This cargo has -Zfeature-unification: the features are the whole workspace's whatever is asked for. The compiler stays the
 # pinned one. (scripts/check.py does the same for the desk.)
@@ -2770,7 +2770,7 @@ def for_away(gid):
     """A slow gate that another machine can run: without the GPU and without data of hbox's /tank, of crates whose tests start no program but the
     workspace's own, which go there with the tree. Where the other machine is no larger than persvati, only what is of class heavy."""
     f = S["gates"][gid]["line"].split("\t")
-    return (f[1] in ("panzk-zkvm", "panzk-sequencing", "solana-squared-node", "dreggference-sdk", "dreggference-node") or f[1].startswith("dsig-")) and (f[5] == "heavy" or AWAY_GB > MEM_SUM) and "vulkan" not in f[3] \
+    return (f[1] in ("panzk-zkvm", "panzk-sequencing", "solana-squared-web", "solana-squared-book", "solana-squared-prover-market", "solana-squared-rehearsal", "solana-squared-runtime", "solana-squared-node", "dreggference-sdk", "dreggference-node") or f[1].startswith("dsig-")) and (f[5] == "heavy" or AWAY_GB > MEM_SUM) and "vulkan" not in f[3] \
         and not on_gpu(S["gates"][gid]["line"]) and "/tank/" not in f[6] and gid not in S["home"]
 
 

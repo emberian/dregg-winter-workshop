@@ -6,7 +6,7 @@ out="$PWD/build"
 mkdir -p "$out/program"
 src=../dreggference/crates/dreggference-lease/src
 target="$src/program/generated.rs"
-settlement=../panzk/crates/solana-squared-node/src/l1_settlement.rs
+settlement=../panzk/crates/solana-squared-runtime/src/l1_settlement.rs
 # Every activity module, its audits and the `activity` compiler, from this Lake project.
 lake build ActivityAudit activity
 bin=.lake/build/bin/activity

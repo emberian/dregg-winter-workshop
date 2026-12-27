@@ -9,7 +9,7 @@ use std::{fs, path::Path, process::Command};
 mod settlement {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../panzk/crates/solana-squared-node/src/l1_settlement.rs"
+        "/../../../panzk/crates/solana-squared-runtime/src/l1_settlement.rs"
     ));
 }
 

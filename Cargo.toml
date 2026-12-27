@@ -39,6 +39,12 @@ members = [
     "panzk/crates/panzk-sequencing",
     "panzk/crates/panzk-zkvm",
     "panzk/crates/private-runtime",
+    "panzk/crates/solana-squared-wire",
+    "panzk/crates/solana-squared-book",
+    "panzk/crates/solana-squared-prover-market",
+    "panzk/crates/solana-squared-runtime",
+    "panzk/crates/solana-squared-rehearsal",
+    "panzk/crates/solana-squared-web",
     "panzk/crates/solana-squared-node",
     "panzk/benchmarks/zklean_reproducible/wasm-bench",
 
@@ -166,6 +172,12 @@ panzk-zktls = { path = "panzk/crates/panzk-zktls" }
 panzk-sequencing = { path = "panzk/crates/panzk-sequencing" }
 panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
 private-runtime = { path = "panzk/crates/private-runtime" }
+solana-squared-wire = { path = "panzk/crates/solana-squared-wire" }
+solana-squared-book = { path = "panzk/crates/solana-squared-book" }
+solana-squared-prover-market = { path = "panzk/crates/solana-squared-prover-market" }
+solana-squared-runtime = { path = "panzk/crates/solana-squared-runtime" }
+solana-squared-rehearsal = { path = "panzk/crates/solana-squared-rehearsal" }
+solana-squared-web = { path = "panzk/crates/solana-squared-web" }
 solana-squared-node = { path = "panzk/crates/solana-squared-node" }
 
 bonsai-lora = { path = "hfhss/crates/bonsai-lora" }
@@ -278,6 +290,12 @@ panzk-sequencing.opt-level = 1
 panzk-zkvm.opt-level = 1
 dreggference-node.opt-level = 1
 dreggference-sdk.opt-level = 1
+solana-squared-wire.opt-level = 1
+solana-squared-book.opt-level = 1
+solana-squared-prover-market.opt-level = 1
+solana-squared-runtime.opt-level = 1
+solana-squared-rehearsal.opt-level = 1
+solana-squared-web.opt-level = 1
 solana-squared-node.opt-level = 1
 dreggference-lease.opt-level = 1
 dreggference-wire.opt-level = 1
@@ -296,6 +314,12 @@ panzk-sequencing.opt-level = 3
 panzk-zkvm.opt-level = 3
 dreggference-node.opt-level = 3
 dreggference-sdk.opt-level = 3
+solana-squared-wire.opt-level = 3
+solana-squared-book.opt-level = 3
+solana-squared-prover-market.opt-level = 3
+solana-squared-runtime.opt-level = 3
+solana-squared-rehearsal.opt-level = 3
+solana-squared-web.opt-level = 3
 solana-squared-node.opt-level = 3
 dreggference-lease.opt-level = 3
 dreggference-wire.opt-level = 3

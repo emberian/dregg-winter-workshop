@@ -105,7 +105,7 @@ Check `flow` in `/network` and the venue's proof mode before submitting. On a pr
 
 Use a matching node, wallet and prover build. The web wallet uses `submitFlowOrder` and, for a pending payout, `settleFlowOrder`. It derives the quote locally because `POST /quote` discloses the side and amount. The embedded wallet collects automatically on return. The extension user can select **Collect payout**. After collection check the input nullifier and both output commitments in the certified state, then follow `l1_seq` in `GET /status` through the payout batch.
 
-With the pool and Flow enabled, `solana-squared journey` sends two crossing orders. Its `build_flow_order` in `panzk/crates/solana-squared-node/src/journey.rs` constructs the spend and admission together. With [Commit-with-Vote](operating.md#when-the-inbox-falls-behind), voters commit to opening material for that exact batch. Quorum evidence allows the aggregate to open without another release round.
+With the pool and Flow enabled, `solana-squared journey` sends two crossing orders. Its `build_flow_order` in `panzk/crates/solana-squared-runtime/src/journey.rs` constructs the spend and admission together. With [Commit-with-Vote](operating.md#when-the-inbox-falls-behind), voters commit to opening material for that exact batch. Quorum evidence allows the aggregate to open without another release round.
 
 ## An order under a ticket
 
@@ -229,4 +229,4 @@ To check a client of your own without a network: with the key whose seed is 32 b
 | `gift(…, 7777, 3_000_000_000, 500_000_000, 0, 9)` | `e11dfc7956cdc3752705afafafa15c867869f115316dfca9b9b35623c3d8b35c000000000000000000000000000000000000` |
 | `order(…, d1d1…d1, 7777, False, 100_000_000, 22_000_000, 5_000, 29, 1)` | `736be77ddd2eb2e87ceb772b180c30d31e2bf6f7c6315725114cc3b835f32a1d03ff2021319bb406e3cd213a222507ece7d5` |
 
-The node's tests compute the same (`the_guide_s_client_signs_what_the_node_checks`). The wallet's Rust for these digests is `dreggference/web/wallet-ext/wallet-wasm/src/market.rs`, and the acts' type is `MarketAct` in `panzk/crates/solana-squared-node/src/markets.rs`, which another test reads the table above into.
+The node's tests compute the same (`the_guide_s_client_signs_what_the_node_checks`). The wallet's Rust for these digests is `dreggference/web/wallet-ext/wallet-wasm/src/market.rs`, and the acts' type is `MarketAct` in `panzk/crates/solana-squared-runtime/src/markets.rs`, which another test reads the table above into.

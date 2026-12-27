@@ -1,121 +1,51 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The nodes of a SolanaSquared network, and the program that makes and runs one.
-//!
-//! * [`core`]: a node of any role as a state machine without I/O; [`book`]: what a locked batch does to the ledger; [`again`]: a batch made again, and a state in parts; [`wal`]: the log it goes by after a restart;
-//! * [`net`]: its HTTP and WebSocket; [`wire`]: the encodings; [`onion`]: wallets' requests through two relays; [`slots`]: orders sealed to a slot; [`health`]: readiness and metrics;
-//! * [`inclusion`]: what the members have the sequencer take in;
-//! * [`names`]: the directory of handles in the ledger; [`names_desk`]: looking one up without saying which;
-//! * [`quorum_seat`]: the one-time keys of a committee whose word a proof carries to the vault;
-//! * [`terms`]: the committees of a vault one after another, [`handover`]: the end of a member's epoch, [`durable`]: records that no stop loses;
-//! * [`l1`]: the vault on Solana, over JSON-RPC or in this process; [`l1_proof`]: its check of a proof, here; [`prove`]: provers outside the network, and [`till`]: what they are paid;
-//! * [`vault_program`]: the program that the vault runs on, Lean's where that is enough;
-//! * [`purse`]: what the operator settles for nothing, and [`sweep`]: what its keys still have when a network is over, all of it to one address;
-//! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand; [`keys`]: which keys there are, and whether each is as it has to be;
-//! * [`markets`]: a pool with concentrated liquidity, order books, and a hall where orders on baskets of goods meet;
-//! * [`front`]: what strangers reach of a network, and the web app; [`faucet`]: test lamports for them;
-//! * [`chains`]: the chains beside its ledger that a network follows, [`chain_heads`]: what makes a block of one final, and [`chain_relayer`]: who brings that;
-//! * [`watch`]: what is true of a network for as long as it runs, held against what it shows;
-//! * [`follow`]: a light client for somebody outside, of whatever serves the network's batches;
-//! * [`explorer`]: an index of a network's batches and of all that L1 has of them, for the web app's explorer;
-//! * [`child`]: ledgers that settle in this one;
-//! * [`layers`]: a process on which a visitor tries what goes on between ledgers;
-//! * [`doors`]: what the ledger takes a credential for, once each: the faucet, a poll, and a gated pool; [`credentials`]: an issuer for tests;
-//! * [`rehearse`]: a network over several machines on a validator of its own, up and down by one command;
-//! * [`bootstrap`]: a vault opened on a real cluster; [`journey`]: what a user does, checked on a network that runs.
-
-pub mod again;
-pub mod agent;
-pub mod anchor;
-pub mod book;
-pub mod agile;
-pub mod bounty;
-pub mod bounty_hunter_service;
-pub mod bill;
-pub mod bootstrap;
-pub mod below;
-pub mod chain_heads;
-pub mod chain_relayer;
-pub mod chains;
-pub mod child;
-pub mod ledger;
-pub mod claims;
-pub mod cohort_feeds;
-pub mod cli;
-mod confine;
-pub mod config;
-pub mod core;
-pub mod credentials;
-pub mod crosschain_solver;
-pub mod demo_seed;
-pub mod flow_claim;
-pub mod deploy;
-pub mod doors;
-pub mod durable;
-pub mod da;
-pub mod explorer;
-pub mod faucet;
-pub mod follow;
-pub mod front;
-pub mod handover;
-pub mod health;
-pub mod holder;
-pub mod honest_cores;
-pub mod quorum_seat;
-pub mod inclusion;
-pub mod inputs;
-pub mod journey;
-pub mod keys;
-pub mod keystore;
-pub mod l1;
-mod l1_snapshot;
-pub mod l1_proof;
-pub mod l1_shown;
-pub mod names;
-pub mod note_history;
-pub mod names_desk;
-pub mod markets;
-pub mod layers;
-pub mod liveness;
-pub mod net;
-pub mod ops;
-pub mod onion;
-pub mod outcomes;
-pub mod peers;
-pub mod prove;
-pub mod program_cli;
-mod programs;
-pub mod prover_market;
-pub mod purse;
-#[cfg(feature = "liars")]
-pub mod liar;
-pub mod refill;
-pub mod rehearse;
-pub mod sbpf_proved;
-pub mod seats;
-pub mod slots;
-pub mod studio_desk;
-pub mod sweep;
-pub mod terms;
-pub mod tibe;
-pub mod tickets;
-pub mod till;
-mod upstream;
-pub mod vault_program;
-pub mod wal;
-pub mod watch;
-pub mod wire;
-
-/// Of which commit this program is, as whoever built it said (`SSQ_COMMIT`).
-pub const BUILD: &str = match (option_env!("SSQ_COMMIT"), cfg!(feature = "liars")) {
-    (_, true) => LIAR,
-    (Some(commit), _) => commit,
-    (None, _) => "a build that names no commit",
-};
-/// What a build says of itself whose node can lie. No commit is beside it, so nobody takes it for that commit's.
-pub(crate) const LIAR: &str = "a build with the feature `liars`, for rehearsals alone";
-
-#[cfg(test)]
-#[path = "../../seeded.rs"]
-mod seeded;
-#[cfg(test)]
-mod durable_properties;
+//! Node entry points, payment journal and public runtime modules.
+pub use solana_squared_runtime::*;
+pub use solana_squared_web::front;
+pub use solana_squared_rehearsal::rehearse;
+/// What the operator owes provers, producers, committee members and void payers on Solana.
+/// A batch's credits for the latter three are recorded by address. Like the
+/// provers' pay, they accrue only when the settlement frontier passes it.
+///
+/// A prover's key is an address on Solana, and that is where it is paid: no account of the ledger, and nobody to ask. Its pay is by the work of the proof ([`crate::prover_market::worth`]), at one price that the operator
+/// sets ([`crate::config::RoleConfig::prover_lamports`]).
+///
+/// **A proof earns when L1 has settled its batches by it**, and once: of two provers with one job the first to bring it. So what a settlement costs the operator is known from how many batches it has, before anybody
+/// proves ([`crate::prover_market::pool`]), and is shared out to the last lamport among those who made its proofs, whoever they are and however many. Who made what is on the disk until then: neither a restart nor a settlement
+/// that lands while this process is away loses it.
+///
+/// Where [`crate::config::RoleConfig::provers_share_fees`] says so, the part of a batch's fees that is for its proving is shared among them too ([`Event::Collected`]), and is in the same log before anybody has a job of it.
+///
+/// It is there as a log of what happened to the proofs, one frame for each thing ([`crate::durable::Log`]). A proof that is taken costs the disk its own frame of some
+/// seventy bytes, however many proofs wait, and it is durable before its prover is answered. When more than half of the log, and [`SPARE`] frames besides, is about
+/// proofs that are settled, the log is written anew with those that wait.
+///
+/// What is owed is paid from [`LEAST`] on, which opens an address that has nothing yet. A payment is a transaction that is written down
+/// before it is sent, and that same transaction is sent again until a block has it or none can: so whatever stops this process, nobody is paid twice, and nobody's pay is forgotten.
+/// A payment that L1 does not take is made for half as many the next time, and one to a single prover is left for the others' first: so no prover's account keeps the rest from their pay.
+pub mod till {
+    include!("till.rs");
+    #[cfg(all(test, feature = "litesvm-backend"))]
+    mod tests;
+}
+pub mod l1 {
+    pub use solana_squared_runtime::l1::*;
+    #[cfg(all(test, feature = "litesvm-backend"))]
+    pub(crate) mod tests {
+        use super::*;
+        use std::path::PathBuf;
+        use ed25519_dalek::SigningKey;
+        use crate::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
+        use crate::config::{L1ExecutionKind, NetworkManifest, load_ed25519_signing_key};
+        include!("../../solana-squared-runtime/src/vault_fixture.rs");
+    }
+}
+pub mod cli {
+    pub use solana_squared_runtime::cli::*;
+    include!("dispatch.rs");
+}
+pub mod net {
+    pub use solana_squared_runtime::net::*;
+    use crate::config::{NetworkManifest, RoleConfig};
+    include!("daemon.rs");
+}
