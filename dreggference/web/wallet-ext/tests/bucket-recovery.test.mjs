@@ -321,3 +321,19 @@ test("what the wallet says to an older state is no reason to read the whole hist
   }), /older state/);
   assert.deepEqual([fetched, mem.counts(), mem.snapshot()], [["8"], { rememberCalls: 0, replaceCalls: 0 }, initialCache]);
 });
+
+test("a verifier that has forgotten the account does not make the wallet take an older signed state", async () => {
+  // It holds one account at a time, so the wallet's other account takes its place. What is saved still has every spend.
+  await rememberBuckets("other", reply("7", "7", "8", [["nf1"], ["nf2"]]));
+  const before = await resumeBuckets("other", "0"), verify = loaded(["nf1"]);
+  // The older state fits all that is closed, so the verifier takes it. It is asked twice: the second answer is read against the first.
+  for (const cursor of ["0", "8"]) {
+    let read = false;
+    await assert.rejects(syncShieldedBuckets({
+      pool: "other", cursor, hasHoldings: true, fetchBuckets: async () => reply("7", "8", "8", [[]]),
+      verify: (r, b) => { read = true; return cursor === "0" ? verify(r, b) : verificationBuckets(r, b); },
+    }), /rolled back a recorded nullifier/);
+    assert.ok(read);
+    assert.deepEqual(await resumeBuckets("other", "0"), before);
+  }
+});
