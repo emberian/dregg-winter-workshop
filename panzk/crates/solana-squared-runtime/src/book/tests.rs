@@ -2799,23 +2799,26 @@ fn a_member_makes_the_sequencers_header_without_its_proofs() {
     let state = DeskState::genesis(&member, m).unwrap();
     let mut t = Two::new(sequencer, member, state);
     let pool = t.member.pool.clone().unwrap();
-    let (pool_address, usd) = (address_of(&pool.pool), pool.shielded.asset);
+    let proved = pool.proved.expect("the public order clears in the proved pool");
 
-    // A user's account, and the genesis lamports.
+    // The sealed fee payer has an Ed25519 key. The public order uses a one-time key.
     let user = SigningKey::from_bytes(&[0x61; 32]);
     let me = user.verifying_key().to_bytes();
     let (vk, plain) = (vk_of(&VkDesc::Signer(me)), PLAIN);
     let key = home_of(&vk, None, &plain, 0);
     let create = MempoolAction::CreateAccount { vk, commitment: plain, number: 0, signer_pubkey_hex: Some(hex::encode(me)) };
+    let keys = Keys::new([0x62; 32]);
+    let owner = home_of(&keys.vk(), None, &plain, 0);
+    let account = MempoolAction::CreateAccount { vk: keys.vk(), commitment: plain, number: 0, signer_pubkey_hex: None };
     let g = m.genesis_pool.as_ref().unwrap();
-    let first = t.batch(&[(pool.faucet, 1 << 44), (pool_address, g.pool_lamports)], vec![create.clone(), create], &[]);
+    let first = t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), g.pool_lamports), (address_of(&proved.at), g.proved.as_ref().unwrap().lamports)], vec![create.clone(), create, account], &[]);
     assert!(first.results[0].is_ok() && first.results[1].is_err(), "an account is made once");
 
     // The faucet pays two notes to a confidential trader.
     let mut trader = Trader::new(0x71);
     let mut seller = Trader::new(0x72);
     let pays = [&mut trader, &mut seller].map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) });
-    t.batch(&[(address_of(&key), 100 * SOL)], pays.into(), &[]);
+    t.batch(&[(address_of(&key), SOL), (address_of(&owner), 100 * SOL)], pays.into(), &[]);
     let owned_notes = trader.notes(&t, NATIVE);
     assert_eq!(owned_notes[0].note.amount, pool.pays[0]);
 
@@ -2824,21 +2827,25 @@ fn a_member_makes_the_sequencers_header_without_its_proofs() {
     let (flow_swap, flow_spend) = trader.offer(&t, false, SOL, 80, slot + 5);
     let sale = seller.offer(&t, true, 200_000_000, 50, slot + 5).0;
     let record = a_record;
-    let order = Order { pool: wide(&pool.pool), asset: usd, ask: Ask { sell: false, amount: 2 * SOL, least: 1 }, fee: 500, until: slot + 1 };
-    let trade = |signature: [u8; 64]| MempoolAction::FissionOrder {
-        owner_key: key,
-        signer_pubkey_hex: hex::encode(me),
-        sell: false,
-        amount: 2 * SOL,
-        least: 1,
-        fee: 500,
-        until: slot + 1,
-        signature_hex: hex::encode(signature),
+    let order = orders::Order { market: proved.at, asset: proved.key.asset, sell: false, amount: 2 * SOL, least: 1, fee: 500, last: slot + 1 };
+    let trade = |signer: &Keys| MempoolAction::FissionOrder {
+        owner_key: owner,
+        signer_pubkey_hex: String::new(),
+        sell: order.sell,
+        amount: order.amount,
+        least: order.least,
+        fee: order.fee,
+        until: order.last,
+        signature_hex: hex::encode(signer.sign(0, &order.said(&t.member.inst, &owner, 0)).unwrap().to_bytes()),
     };
-    let signature = user.sign(&order.signed_digest(&t.member.inst, &key, 1)).to_bytes();
+    let ask = Ask { sell: order.sell, amount: order.amount, least: order.least };
+    let (expected, paid) = fission::replay(&proved.key, first.after.proved_pool.as_ref().unwrap(), &[ask]).unwrap();
+    let forged = trade(&Keys::new([0x63; 32]));
+    let signed = trade(&keys);
+    let prices = Prices { byte: 1, bit: 1, margin: 1_000 };
     let sealed = |nonce, slot, inst: &Root| {
         let (ciphertext, bits) = (vec![0xEE; 300], transfer_bits(1, 1));
-        let lamports = blind_fee(&Prices { byte: 1, bit: 1, margin: 1_000 }, 300, bits, 7).unwrap();
+        let lamports = blind_fee(&prices, 300, bits, 7).unwrap();
         let fee = blind_fee_message(inst, key, &me, &plain, nonce, slot, &ciphertext, lamports);
         (SealedOrder { ticket: 0, payer: me, ciphertext, bits, tip: 7, fee_signature: user.sign(&fee).to_bytes(), fee, void: None, signature: [0; 64] }, lamports)
     };
@@ -2852,19 +2859,28 @@ fn a_member_makes_the_sequencers_header_without_its_proofs() {
         assert!(Draft::new(&mut t.sequencer, &t.state, &[]).unwrap().offer(&mut t.sequencer, long.into()).unwrap_err().contains("record"));
     }
     // One more swap of the same note, and an order with another's signature, are refused and change nothing.
-    // What holds nothing pays for its place. In a batch with a trade of the same account it does not, or the trade would be signed for another nonce and the pool would trade with nobody.
+    // A sealed order pays for its place unless the payer is already held for a trade.
     let garbage = |order| Unsealed { order, holds: None, void: false };
     let (first_one, fee) = sealed(0, slot, &inst);
+    let mut reserved = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+    reserved.hold(key).unwrap();
+    assert!(reserved.pay_blind(&mut t.sequencer, &prices, &first_one, false).unwrap_err().contains("already trades"));
+    // Without the reservation the very same fee is paid, and replaying it beside the order costs nothing.
+    let replay = sealed(0, slot, &inst).0;
     assert_eq!(t.batch(&[], vec![], &[garbage(first_one)]).ran, [false]);
     assert_eq!(t.state.ledger.get(&key).unwrap().as_vk().unwrap().nonce, 1);
-    let beside = sealed(1, slot + 1, &inst).0;
-    let a = t.batch(&[], vec![flow_swap.clone(), flow_swap.clone(), trade([1; 64]), trade(signature), sale], &[garbage(beside)]);
+    let a = t.batch(&[], vec![flow_swap.clone(), flow_swap.clone(), forged, signed, sale], &[garbage(replay)]);
     assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, false, true, true]);
     assert_eq!(a.ran, [false]);
-    let v = t.state.ledger.get(&key).unwrap().as_vk().unwrap().clone();
-    assert_eq!((v.nonce, v.commitment), (2, wide(&plain)), "the sealed fee leg (nonce 0) and the order's leg (nonce 1)");
-    assert_eq!(net(&v.port, NATIVE), i128::from(98 * SOL - 500 - fee));
-    assert!(net(&v.port, usd) > 0 && t.state.pool.unwrap() != first.after.pool.unwrap());
+    let payer = t.state.ledger.get(&key).unwrap().as_vk().unwrap().clone();
+    assert_eq!((payer.nonce, net(&payer.port, NATIVE)), (1, i128::from(SOL - fee)));
+    let v = t.state.ledger.get(&owner).unwrap().as_vk().unwrap().clone();
+    assert_eq!((v.nonce, v.commitment), (1, wide(&plain)));
+    assert_eq!(net(&v.port, NATIVE), i128::from(98 * SOL - order.fee));
+    assert!(paid[0] > 0);
+    assert_eq!(net(&v.port, proved.key.asset), i128::from(paid[0]));
+    assert_eq!(t.state.proved_pool, Some(expected));
+    assert_eq!(t.commitment(&proved.at), wide(&expected.commitment()));
     assert_eq!(t.commitment(&pool.notes), wide(&t.state.notes.as_ref().unwrap().commitment()));
 
     // Out of the shielded account: the change note of the flow-curve spend pays an L1 exit.
