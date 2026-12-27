@@ -61,7 +61,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 **An accepted proof that somebody was shown has a witness.** Where a verifier accepted a proof, there is a trace, an opening or a run that the statement is about. That holds of each proof system here, with its lookups, its Keccak and memory tables and its openings, at the proof in hand.
 
-*What stands behind it.* It is no implication: every succinct proof system has accepting proofs of false statements, and only makes them hard to find. What is proved bounds the coins on which a prover without a witness is accepted, layer by layer (`piop_zk_extract`, `verify_opening_sound`, `uniformZkVerify_sound_exists_sat`). Not proved is one theorem that composes these for the verifier of bytes. It would rest on `FIAT-SHAMIR` and `PROXIMITY-BOUNDS`.
+*What stands behind it.* A soundness theorem bounds how often a false statement passes. A verifier accepting one proof does not establish that its coins avoided the error set. For supported binary slabs, `UniformZkByteCount.perm_unsat_le` counts actual byte executions over permutations. `perm_parts_le` handles different proof families and charges uncovered runs. `UniformZkBankCount.perm_bank_le` also counts sparse bank exceptions. A deployment still needs bounds on challenge concentration and residual word errors, agreement with those families, binding of the terminal evaluations and soundness of the pooled opening checks. The descriptor extractor `piop_zk_extract` uses a different field.
 
 | Where it enters | What is taken there |
 |---|---|
@@ -76,11 +76,11 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `Dsig.Compiler.SlabCall.Linked` | the cross-table evaluation claims of dsig_slab::deferred, which give the link of a block into the coprocessor's table |
 | `Dsig.Compiler.SlabCall.LinkedAll` | the cross-table evaluation claims, block after block |
 | `Dsig.Compiler.SlabCall.MainAll` | each deferring step's rows and links, at its main proof |
-| `Dsig.Curves.Ed25519.Accepts` | the slab proof system, at the proof shown, gives a satisfying trace |
-| `Dsig.Curves.HashCircuit.Accepts` | the slab proof system, at the proof shown, gives a satisfying trace |
-| `Dsig.Infer.StepClaim.holds` | the inference proof system, at each step proof shown |
-| `Dsig.Piop.PointerLink.One.V.ClaimsHold` | the openings of the committed tables, at the proof shown |
-| `Dsig.Piop.Twist.Wide.V.WordsOk` | the openings of the committed word tables, at the proof shown |
+| `Dsig.Curves.Ed25519.Accepts` | a satisfying trace for the full curve circuit, including sum rows. UniformZkCurves.ed25519_rejected shows that ZKU1 refuses its multiplication rows |
+| `Dsig.Curves.HashCircuit.Accepts` | a satisfying trace for the hashing circuit. Even a single signature uses products that the ZKU1 byte verifier refuses (UniformZkCurves.hashCircuit_rejected) |
+| `Dsig.Infer.StepClaim.holds` | the inference proof binds every instruction and the reported outputs to the model. UniformZkStep identifies where an incorrect trace can fail |
+| `Dsig.Piop.PointerLink.One.V.ClaimsHold` | the three returned evaluations open the committed segments. pointer_share_le still charges layout failures, opening error and replay concentration |
+| `Dsig.Piop.Twist.Wide.V.WordsOk` | the word values match the committed lane tables. words_false_le covers direct lane openings and still needs the deployed batching reduction |
 | `PanZk.Bushel.AgentContinuation.CallTree.VerifierSound` | the private DSIG proof sound at the receipt a theorem holds (ea250797c) |
 | `PanZk.Bushel.PqSmartWallet.BatchProof.KnownAt` | knowledge soundness of the batch proof at the proof in hand |
 | `PanZk.Bushel.PqSmartWallet.DecodedBatchProof.KnownAt` | knowledge soundness of the decoded batch proof at the proof in hand |
@@ -93,7 +93,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `PanZk.Zkvm.SolanaSquared.Book.Honest` | shown stuck claims are true; of be.only C via honest_only (cdf96df3b) |
 | `PanZk.Zkvm.SolanaSquared.Book.Sound` | the proof system, for the step book's keys: that a check which finished has a run of the book; sound_of_runs gives Sound where the finished check is of a run (StepRan) |
 | `PanZk.Zkvm.SolanaSquared.Book.SpendSeen` | A finished digest check yields a trace on the requested exit tape with the account’s settled anchors, spent list and hash log. `spendSeen_of_checked_traces` derives the opening for amounts below 2^64. `payment_of_finished_trace` identifies the hash inputs to check if different exits share a digest. |
-| `RvLift.Arx.PortAccepted` | the prover's acceptance share on these host words exceeds the error share |
+| `RvLift.Arx.PortAccepted` | the interactive acceptance share for the host words exceeds the error share. invalid_port_share_le counts direct segment reads and still needs the deployed replay, placement and batching bounds |
 | `Solana.QAx.CallsEqsHold` | callsEqsHold_of_verifyCalls proves the equations for the merged Lean layout. Applying it to dsig_agg::wiring requires agreement with that Rust verifier, authentication of the PCS boundary evaluation and the Fiat-Shamir challenges. |
 | `Solana.QAx.CertTableSound` | certTableSound_of_verifyCalls still needs the roster and weight checks, KeccakRows, a true boundary opening and nonexceptional challenges for the certificate actually accepted. |
 | `Solana.QAx.KeccakRows` | Keccak-GKR at the shown committed table: keccakRows_or_gkr_bound bounds by gkrErr/\|S\| the coins on which verifyGkr accepts a table that is not KeccakRows with both boundary claims true; the opening behind those claims and Fiat-Shamir are outside; keccakRows_of_states is the table of a prover that ran the permutation |
@@ -121,12 +121,12 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 **Challenges that are read off a hash are as good as coins.** The error counted round by round over drawn coins carries over, by the stated bounds, to a prover that makes its own challenges with the permutation, also with quantum queries; and the coins of a proof that was shown did not fall in the counted set of bad ones.
 
-*What stands behind it.* The bounds of the sets of bad coins are theorems. The transform is stated as a bound (`RbrFiatShamir`, with the literature's envelopes for the random oracle and its quantum version), and nothing in the tree derives it for the duplex sponge.
+*What stands behind it.* For the classical duplex, `OpeningFs.Query.fs_unrecovered_bound` charges the round error and collision budget plus the fraction of false acceptances whose commitment or transcript locations are not recovered. It requires round-by-round soundness and bounds on calls and selected starts. The remaining work is to bound unmatched runs for the deployed transcript and polynomial commitment opening, relate the model to the measured verifier, and justify the quantum bounds in a quantum query model.
 
 | Where it enters | What is taken there |
 |---|---|
 | `Dreggference.Evm.P3SoundnessBudget.Reductions` | round-by-round to ROM/QROM reduction bounds for this transcript and hash width |
-| `Dsig.Spine.OpeningFs.RbrFiatShamir` | duplex Fiat-Shamir from round-by-round soundness, a stated bound |
+| `Dsig.Spine.OpeningFs.RbrFiatShamir` | the full duplex bound. fs_unrecovered_bound retains the probability of unmatched false acceptances under explicit call and round budgets |
 | `PanZk.Passkey.JointWhirP256.StaggeredTripleQromEnvelope` | the [CDHZ25] QROM envelope from RBR error, imported from the paper |
 | `PanZk.Zkvm.LineFold.Leak` | the bad event of a round; theorems take its negation on the tape |
 | `Solana.QAx.CallsEqsHold` | callsEqsHold_of_verifyCalls proves the equations for the merged Lean layout. Applying it to dsig_agg::wiring requires agreement with that Rust verifier, authentication of the PCS boundary evaluation and the Fiat-Shamir challenges. |

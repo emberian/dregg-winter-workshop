@@ -321,7 +321,7 @@
       "kind": "cryptography",
       "title": "An accepted proof that somebody was shown has a witness",
       "says": "Where a verifier accepted a proof, there is a trace, an opening or a run that the statement is about. That holds of each proof system here, with its lookups, its Keccak and memory tables and its openings, at the proof in hand.",
-      "behind": "It is no implication: every succinct proof system has accepting proofs of false statements, and only makes them hard to find. What is proved bounds the coins on which a prover without a witness is accepted, layer by layer (`piop_zk_extract`, `verify_opening_sound`, `uniformZkVerify_sound_exists_sat`). Not proved is one theorem that composes these for the verifier of bytes. It would rest on `FIAT-SHAMIR` and `PROXIMITY-BOUNDS`."
+      "behind": "A soundness theorem bounds how often a false statement passes. A verifier accepting one proof does not establish that its coins avoided the error set. For supported binary slabs, `UniformZkByteCount.perm_unsat_le` counts actual byte executions over permutations. `perm_parts_le` handles different proof families and charges uncovered runs. `UniformZkBankCount.perm_bank_le` also counts sparse bank exceptions. A deployment still needs bounds on challenge concentration and residual word errors, agreement with those families, binding of the terminal evaluations and soundness of the pooled opening checks. The descriptor extractor `piop_zk_extract` uses a different field."
     },
     "RECURSION-EXTRACTION": {
       "kind": "cryptography",
@@ -333,7 +333,7 @@
       "kind": "cryptography",
       "title": "Challenges that are read off a hash are as good as coins",
       "says": "The error counted round by round over drawn coins carries over, by the stated bounds, to a prover that makes its own challenges with the permutation, also with quantum queries; and the coins of a proof that was shown did not fall in the counted set of bad ones.",
-      "behind": "The bounds of the sets of bad coins are theorems. The transform is stated as a bound (`RbrFiatShamir`, with the literature's envelopes for the random oracle and its quantum version), and nothing in the tree derives it for the duplex sponge."
+      "behind": "For the classical duplex, `OpeningFs.Query.fs_unrecovered_bound` charges the round error and collision budget plus the fraction of false acceptances whose commitment or transcript locations are not recovered. It requires round-by-round soundness and bounds on calls and selected starts. The remaining work is to bound unmatched runs for the deployed transcript and polynomial commitment opening, relate the model to the measured verifier, and justify the quantum bounds in a quantum query model."
     },
     "SIGNATURE-UNFORGEABILITY": {
       "kind": "cryptography",

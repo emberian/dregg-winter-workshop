@@ -79,8 +79,8 @@ premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow	mea
 premise never established	Dsig.Crypto.Whir.GoodFold	run
 premise never established	Dsig.Crypto.ZkBitPcs.Spans	run: blinding_spans decides it at run time
 premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat	run: the circuit's rows and 320-bit sum rows on the trace
-premise never established	Dsig.Curves.Ed25519.Accepts	trust [PROOF-EXTRACTION]: the slab proof system, at the proof shown, gives a satisfying trace
-premise never established	Dsig.Curves.HashCircuit.Accepts	trust [PROOF-EXTRACTION]: the slab proof system, at the proof shown, gives a satisfying trace
+premise never established	Dsig.Curves.Ed25519.Accepts	trust [PROOF-EXTRACTION]: a satisfying trace for the full curve circuit, including sum rows. UniformZkCurves.ed25519_rejected shows that ZKU1 refuses its multiplication rows
+premise never established	Dsig.Curves.HashCircuit.Accepts	trust [PROOF-EXTRACTION]: a satisfying trace for the hashing circuit. Even a single signature uses products that the ZKU1 byte verifier refuses (UniformZkCurves.hashCircuit_rejected)
 premise never established	Dsig.DarkCoord.DarkFbaSound.FeasibleRat	run: box bounds and volume balance of a fill vector, decidable
 premise never established	Dsig.DarkCoord.Fba.BatchSpec	run: what an accepted auction tape certifies (FbaBatchSound.lean:1348 gives it)
 premise never established	Dsig.DarkCoord.Fba.FbaStmt.Canon	run: the loader's canonical-statement and width checks
@@ -112,7 +112,7 @@ premise never established	Dsig.Hypergraph.Weld.SeenOk	run: the checker's record 
 premise never established	Dsig.Infer.SingleHop.Params.NoWrap	size: the division identity's terms stay below p
 premise never established	Dsig.Infer.SingleHop.Rounds	meant: what a rounding is (relative error plus floor)
 premise never established	Dsig.Infer.SingleHop.Runs	meant: outputs a rounding schedule can produce
-premise never established	Dsig.Infer.StepClaim.holds	trust [PROOF-EXTRACTION]: the inference proof system, at each step proof shown
+premise never established	Dsig.Infer.StepClaim.holds	trust [PROOF-EXTRACTION]: the inference proof binds every instruction and the reported outputs to the model. UniformZkStep identifies where an incorrect trace can fail
 premise never established	Dsig.Infer.linked	run: the receiver checks each claim's position, token, draw and state against the last
 premise never established	Dsig.LastProof.Cols	run
 premise never established	Dsig.LastProof.IsChain	run: the sponge schedule the last proof's table lays, call after call
@@ -129,13 +129,13 @@ premise never established	Dsig.Piop.PointerLink.One.V.ChkP	run: the pointer batc
 premise never established	Dsig.Piop.PointerLink.One.V.ChkR	run: the row check of verify_in
 premise never established	Dsig.Piop.PointerLink.One.V.ChkS	run: the shared-value check of verify_in
 premise never established	Dsig.Piop.PointerLink.One.V.ChkT	run: the target batch check of verify_in
-premise never established	Dsig.Piop.PointerLink.One.V.ClaimsHold	trust [PROOF-EXTRACTION]: the openings of the committed tables, at the proof shown
+premise never established	Dsig.Piop.PointerLink.One.V.ClaimsHold	trust [PROOF-EXTRACTION]: the three returned evaluations open the committed segments. pointer_share_le still charges layout failures, opening error and replay concentration
 premise never established	Dsig.Piop.Router.DigitsRegular	run: challenge coordinates avoid roots of 1+x+x^2 (else a bounded bad event)
 premise never established	Dsig.Piop.Twist.Shared.SInst.TGood	meant: the good-table case of the soundness split; the other case is bounded
 premise never established	Dsig.Piop.Twist.Shared.SInst.TR	meant: the good-table case of the soundness split; the other case is bounded
 premise never established	Dsig.Piop.Twist.Shared.SInst.TU	meant: the good-table case of the soundness split; the other case is bounded
 premise never established	Dsig.Piop.Twist.Wide.V.OrthLOk	run: orthogonality values from public columns at the drawn points
-premise never established	Dsig.Piop.Twist.Wide.V.WordsOk	trust [PROOF-EXTRACTION]: the openings of the committed word tables, at the proof shown
+premise never established	Dsig.Piop.Twist.Wide.V.WordsOk	trust [PROOF-EXTRACTION]: the word values match the committed lane tables. words_false_le covers direct lane openings and still needs the deployed batching reduction
 premise never established	Dsig.Piop.Twist.Wide.WData.Good	meant: the good-table case of the soundness split; the other case is bounded
 premise never established	Dsig.Piop.ZkSound.SliceInvOk	meant: the inverse-column case of the soundness split; the other case is bounded
 premise never established	Dsig.Policy.StatefulGuardrail.Policy.WF	size: policy weights below 2^16 and cap below 2^40
@@ -162,7 +162,7 @@ premise never established	Dsig.Spine.FiatShamirChain.Strategy.Within	meant: a qu
 premise never established	Dsig.Spine.IntMulSound.Plan.FitsQ	size: plan sides below q, decidable for a concrete plan
 premise never established	Dsig.Spine.IntMulSound.Plan.LevelOK	run: the plan's public check, decidable for a concrete plan
 premise never established	Dsig.Spine.OpeningFs.FalseFor	meant: the false-statement case the soundness bound is about
-premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir	trust [FIAT-SHAMIR]: duplex Fiat-Shamir from round-by-round soundness, a stated bound
+premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir	trust [FIAT-SHAMIR]: the full duplex bound. fs_unrecovered_bound retains the probability of unmatched false acceptances under explicit call and round budgets
 premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk	run: each receipt checked against the chain as absorbed
 premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit	run: the nullifier falls strictly inside the gap leaf
 premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel	meant

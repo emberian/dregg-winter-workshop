@@ -1,2 +1,2 @@
-premise never established	RvLift.Arx.PortAccepted	trust [PROOF-EXTRACTION]: the prover's acceptance share on these host words exceeds the error share
+premise never established	RvLift.Arx.PortAccepted	trust [PROOF-EXTRACTION]: the interactive acceptance share for the host words exceeds the error share. invalid_port_share_le counts direct segment reads and still needs the deployed replay, placement and batching bounds
 premise never established	RvLift.Isa.Fetched	run: the machine fetches and decodes at an aligned pc
