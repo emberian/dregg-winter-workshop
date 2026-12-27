@@ -52,6 +52,8 @@ theorem step_region (H : Comp) :
   gread 10 budget hb
   gread 12 keeper hk
   gread 14 relay hr
+  gread 2 place hplace
+  bstep _here here
   gle time
   refine (widen_bwp (by vlt)).step ?_
   intro pair _ _ _ ⟨_,⟨_,_⟩,hwiden⟩
@@ -171,7 +173,7 @@ theorem step_region (H : Comp) :
   rw [clo,chi,product,hden] at compiler
   rw [klo,khi,product,hden] at keeping
   rw [rlo,rhi,product,hdef] at liquidity
-  refine ⟨time,?_,?_,?_,?_,hlp,⟨rfl,hs',hend,rfl⟩,?_,?_,?_,⟨hcut,covered,?_⟩,?_,hpot,?_,
+  refine ⟨time,by rw [← hplace]; exact here,?_,?_,?_,?_,hlp,⟨rfl,hs',hend,rfl⟩,?_,?_,?_,⟨hcut,covered,?_⟩,?_,hpot,?_,
     ⟨hfp,hip,hkp,hbp⟩,?_,?_,?_,hgain⟩
   · rw [← ht]; exact epoch
   · simp only [snapshotV,DW.v,decide_eq_true_eq] at hspent ⊢

@@ -317,7 +317,9 @@ pub fn gauge_book() -> &'static SemVmProgram {
 
 use super::super::autopoietic_venue::{AutopoieticVenue, Curve, VenueKey};
 
-/// A fixed-depth epoch between share changes. Clock and curve refer to
+/// A fixed-depth epoch between share changes. Each update must have the
+/// leg slot. A zero fee represents TickGauge, which does not advance the
+/// last batch clock. Clock and curve refer to
 /// the selected finality feed. The two external quotes are observations,
 /// never permission to pay a relayer or replace a kernel.
 pub fn gauge(key: &VenueKey, venue: &AutopoieticVenue, feed: usize, updates: &[(u64,u64)], place: Context) -> Result<Run,String> {

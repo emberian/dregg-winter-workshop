@@ -793,7 +793,13 @@ fn gauge_book_accrues_across_an_epoch_boundary() {
     let mut place = [1; 14];
     let slot = START + EPOCH + 200;
     place[5] = slot;
-    let steps = [(START + 200, 1_000_111), (slot, 0)];
+    // The final slot alone is insufficient. An invented earlier tick
+    // must not unlock a second epoch's allowance or keeper rebate.
+    for earlier in [[(START + 200, 0), (slot, 100)], [(START + 200, 1_000_111), (slot, 0)]] {
+        let wrong = super::super::venue_circuit::general::gauge(&w.key, &w.venue, 0, &earlier, place).unwrap();
+        assert!(wrong.execute().is_err());
+    }
+    let steps = [(slot, 1_000_111), (slot, 0)];
     let run = super::super::venue_circuit::general::gauge(&w.key, &w.venue, 0, &steps, place).unwrap();
     let e = run.execute().unwrap();
     assert_eq!(e.activation_counts, [1,2,1]);

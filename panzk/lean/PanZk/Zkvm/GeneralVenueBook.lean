@@ -166,6 +166,41 @@ end Ladder
 
 namespace Dealer
 
+/-- Unroll the same rounds as ScoringDealer.fracProductPrefix in order. -/
+def fracM (one fq : U) : Nat → SemM U
+  | 0 => pure one
+  | i+1 => do
+    let x ← fracM one fq i
+    let bit ← bit0W (← shrW fq (UInt8.ofNat (61-i)))
+    let y ← shr62 (← mulW x (← lit (ScoringDealer.table (i+1))))
+    muxW bit y x
+
+def downM (start n : U) : Nat → SemM U
+  | 0 => pure start
+  | i+1 => do
+    let x ← downM start n i
+    let bit ← bit0W (← shrW n (UInt8.ofNat i))
+    muxW bit (← shrW x (UInt8.ofNat (2^i))) x
+
+def normM (s : Wide) (one z : U) : Nat → SemM Wide
+  | 0 => pure (z,s.1)
+  | i+1 => do
+    let (n,x) ← normM s one z i
+    let j := i+1
+    let ok ← notW (← wideLt s (← mulW one (← lit (2^j))))
+    let v ← orW (← shrW s.1 (UInt8.ofNat j)) (← shlW s.2 (UInt8.ofNat (64-j)))
+    let x' ← muxW ok v x
+    return (← muxW ok (← lit j) n,x')
+
+def logM (z start : U) : Nat → SemM Wide
+  | 0 => pure (z,start)
+  | j+1 => do
+    let (frac,x) ← logM z start j
+    let y ← shr62 (← mulW x x)
+    let large ← bit0W (← shrW y 63)
+    let x' ← muxW large (← shrW y 1) y
+    return (← orW frac (← muxW large (← lit (2^(61-j))) z),x')
+
 /-- The fractional exponent and the integer quotient are advice. Check both
 Euclidean divisions before using a bit of either. -/
 def exp (b d n fq : U) : SemM U := do
@@ -175,14 +210,8 @@ def exp (b d n fq : U) : SemM U := do
   let r ← restM n b d unit b
   let num ← wideAdd (← mulW r one) (← widen (← b -w unit))
   checkDiv num b fq
-  let mut x := one
-  for i in [0:62] do
-    let bit ← bit0W (← shrW fq (UInt8.ofNat (61-i)))
-    let y ← shr62 (← mulW x (← lit (ScoringDealer.table (i+1))))
-    x ← muxW bit y x
-  for i in [0:6] do
-    let bit ← bit0W (← shrW n (UInt8.ofNat i))
-    x ← muxW bit (← shrW x (UInt8.ofNat (2^i))) x
+  let x ← fracM one fq 62
+  let x ← downM x n 6
   let clamp ← orW (← z === x) (← leW (← lit 62) n)
   muxW clamp unit x
 
@@ -192,21 +221,10 @@ truncating the high bits of the logarithm. -/
 def cost (b : U) (s : Wide) : SemM U := do
   let z ← lit 0
   let one ← lit (2^62)
-  let mut n := z
-  let mut x := s.1
-  for j in [1:10] do
-    let ok ← notW (← wideLt s (← mulW one (← lit (2^j))))
-    let v ← orW (← shrW s.1 (UInt8.ofNat j)) (← shlW s.2 (UInt8.ofNat (64-j)))
-    x ← muxW ok v x
-    n ← muxW ok (← lit j) n
+  let (n,x) ← normM s one z 9
   requireLeW one x
   requireLtW x (← lit (2^63))
-  let mut frac := z
-  for j in [0:62] do
-    let y ← shr62 (← mulW x x)
-    let large ← bit0W (← shrW y 63)
-    x ← muxW large (← shrW y 1) y
-    frac ← orW frac (← muxW large (← lit (2^(61-j))) z)
+  let (frac,_) ← logM z x 62
   let q ← plus frac (← lit ScoringDealer.logSlack)
   let ceil ← wideAdd (← mulW b q) (← widen (← lit (2^62-1)))
   let integer ← mulW b n
@@ -250,7 +268,10 @@ def leg : SemM U := do
   let row ← readD p
   let z ← lit 0
   let bias ← lit (2^62)
-  for x in row.wires do requireLtW x bias
+  requireLtW row.a bias
+  requireLtW row.b bias
+  requireLtW row.c bias
+  requireLtW row.d bias
   -- Both physical movements and the change in normalized coordinates.
   requireEqW (← row.a +w row.c) (← addW (← row.b +w row.d) a.d)
   let delta ← subW (← bias +w row.b) row.a
@@ -561,6 +582,9 @@ def step : SemM U := do
   let cum := dwAt 14
   let clocks := dwAt 18
   let slot := a.a
+  -- A leg cannot manufacture patronage in an earlier epoch. Every
+  -- update is priced at this transaction's ledger slot.
+  requireEqW slot (← atD 2).b
   requireLeW old.d slot
   checkDiv (← widen slot) t.b a.b
   let spent ← muxW (← a.b === old.a) old.b z

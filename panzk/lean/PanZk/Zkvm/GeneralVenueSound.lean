@@ -1132,6 +1132,7 @@ def result (H : Comp) (m : Heap) (terms : Dg) (i : Word) (s : Snapshot) (r : Wor
 venue. Both cumulative indices are whole double-width Q62 values. -/
 structure Event (m : Heap) (s u : Snapshot) (a rate : Dg) (spent room lp cut shares pot back : Word) : Prop where
   time : s.epoch.d.toNat ≤ a.a.toNat
+  current : a.a = (recAt m (w64 2)).b
   period : a.a.toNat / (recAt m (w64 8)).b.toNat = a.b.toNat
   used : spent = if a.b = s.epoch.a then s.epoch.b else 0#64
   budget : room.toNat = min ((recAt m (w64 10)).b - spent).toNat (s.epoch.c.toNat - (recAt m (w64 10)).a.toNat)
