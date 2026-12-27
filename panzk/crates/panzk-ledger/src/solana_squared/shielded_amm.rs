@@ -149,6 +149,10 @@ impl Default for Frontier {
 }
 
 impl Frontier {
+    pub(super) fn note_count(&self) -> u32 {
+        self.next
+    }
+
     fn digit(&self, level: usize) -> usize {
         (self.next >> (2 * level)) as usize & 3
     }
@@ -1636,6 +1640,14 @@ pub enum Op {
     Consolidate { consolidation: Box<Consolidation>, salt: Root },
 }
 
+/// Chosen by the verifier, never inferred from the prover's wire format.
+/// The ordinary account entry point always selects Account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpendReceiver {
+    Account(BinZkProfile),
+    Machine,
+}
+
 /// A leg of a shielded account.
 #[derive(Clone, Debug)]
 pub struct ShieldedLeg {
@@ -1686,8 +1698,21 @@ impl Op {
         scope: &Hash,
         st: &LegStatement,
         book: &Book,
-        profile: BinZkProfile,
+        receiver: SpendReceiver,
     ) -> Result<[i64; 2], String> {
+        let profile = match receiver {
+            SpendReceiver::Account(p) => p,
+            SpendReceiver::Machine => {
+                if key.on_l1() || !matches!(self, Op::Exit { .. } | Op::Pay { .. } | Op::Renew { .. }) {
+                    return Err("not a recursive Pool5 spend".into());
+                }
+                BinZkProfile::Common128
+            }
+        };
+        let check_spend = |spend: &Spend, asset: &Hash, out: u64, binding: &Hash| match receiver {
+            SpendReceiver::Account(p) => spend.check_of(scope, (asset, out), binding, p, key.on_l1()),
+            SpendReceiver::Machine => spend.check_machine(scope, (asset, out), binding),
+        };
         // A floor no swap can meet would keep every token the account takes in (`Order::moves` stays under `LIMIT`).
         if key.floor == 0 || key.floor >= LIMIT {
             return Err("a key whose floor no swap can meet".into());
@@ -1809,7 +1834,7 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                spend.check_for(scope, out, &exit_binding(scope, to, *lamports, *fee), profile, key.on_l1())?;
+                check_spend(spend, &[0; 32], out, &exit_binding(scope, to, *lamports, *fee))?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [-(out as i64), 0]
@@ -1828,7 +1853,7 @@ impl Op {
                 // and transaction happen to agree with a lamport payment.
                 let token = fission::moved(st, key.asset)? == [0, -(out as i64)];
                 let asset = note_asset(if token { key.asset } else { NATIVE });
-                spend.check_of(scope, (&asset, out), &pay_binding(scope, &short(&st.tx), out), profile, key.on_l1())?;
+                check_spend(spend, &asset, out, &pay_binding(scope, &short(&st.tx), out))?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 if token { [0, -(out as i64)] } else { [-(out as i64), 0] }
@@ -1840,7 +1865,7 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                spend.check_for(scope, 0, &renew_binding(scope), profile, key.on_l1())?;
+                check_spend(spend, &[0; 32], 0, &renew_binding(scope))?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [0, 0]
@@ -1874,18 +1899,23 @@ impl ShieldedLeg {
     /// Check the leg that `st` states in the ledger `inst`, but for its orders and deliveries, which `book` settles. The account's
     /// key is compared by the caller.
     pub(super) fn verify(&self, inst: &Root, st: &LegStatement, book: &Book, profile: BinZkProfile) -> Result<(), String> {
+        self.verified_view(inst, st, book, SpendReceiver::Account(profile)).map(drop)
+    }
+
+    /// Keep the checked post-state for the parallel reducer, without replaying the spend.
+    pub(super) fn verified_view(&self, inst: &Root, st: &LegStatement, book: &Book, receiver: SpendReceiver) -> Result<View, String> {
         let mut view = self.before.clone();
         if wide(&view.commitment()) != st.before {
             return Err("not the shielded account's state".into());
         }
-        let moved = self.op.apply(&self.key, &mut view, &self.routed, &scope(inst, &short(&st.key)), st, book, profile)?;
+        let moved = self.op.apply(&self.key, &mut view, &self.routed, &scope(inst, &short(&st.key)), st, book, receiver)?;
         if wide(&view.commitment()) != st.after {
             return Err("the shielded account's state after".into());
         }
         if fission::moved(st, self.key.asset)? != moved {
             return Err("the leg does not move what the notes do".into());
         }
-        Ok(())
+        Ok(view)
     }
 }
 

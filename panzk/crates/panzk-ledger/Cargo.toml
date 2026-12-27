@@ -56,6 +56,9 @@ zeroize = { workspace = true, optional = true }
 # Slot encryption (`solana_squared::slot_encrypt`): its SHAKE256 streams, the body of an order, and the logarithm
 # and sine of its noise as one software routine on every machine.
 sha3 = { workspace = true, optional = true }
+# One Keccak-f permutation per DRGQN5K node and bounded fork/join on the caller's Rayon pool.
+keccak = { version = "0.1.6", optional = true }
+rayon = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
 libm = { version = "0.2", optional = true }
 # Whose key signed a leg of an account with Ethereum's state (`solana_squared::evm_vk_account`).
@@ -161,6 +164,8 @@ full = [
     "dep:blake3",
     "dep:zeroize",
     "dep:sha3",
+    "dep:keccak",
+    "dep:rayon",
     "dep:chacha20poly1305",
     "dep:libm",
     "dep:k256",
@@ -200,3 +205,7 @@ session-fixtures = ["panzk-vm/session-fixtures", "full", "panzk-zktls/test-fixtu
 # The symmetric `MacKeyring` authenticator (`bushel_host::MacKeyring`), for tests and examples
 # ONLY: enabled by `[dev-dependencies]`, never by a deployment.
 test-keyring = ["panzk-vm/test-keyring", "full", "dregg-authmesh/test-keyring"]
+
+# What the tests read at run time, by paths that they join there: the build brings these before it runs them.
+[package.metadata.artifacts]
+run = ["panzk/verifier-orders", "panzk/solana-squared-l1", "panzk/solana-squared-root", "panzk/solana-squared-root-key", "panzk/private-defi-clear-l1"]

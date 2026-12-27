@@ -134,6 +134,7 @@ pub mod oob_capability_note;
 pub mod reverse_order;
 pub mod reverse_terms;
 pub mod oblivious_directory_account;
+pub mod parallel_pool5_tree;
 pub mod partition_hall;
 pub mod partition_key;
 pub mod partition_market;

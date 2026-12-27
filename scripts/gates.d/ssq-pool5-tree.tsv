@@ -1,0 +1,2 @@
+ssq-pool5-tree	panzk-ledger	lib	-	solana_squared::parallel_pool5_tree::tests::	light	-	-
+ssq-pool5-tree-proof	panzk-ledger	lib	-	solana_squared::parallel_pool5_tree::tests::two_registered_children_feed_one_custody_job	heavy	GATE_GB=24 RAYON_NUM_THREADS=2	--exact --ignored --test-threads=1
