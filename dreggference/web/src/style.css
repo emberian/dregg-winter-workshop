@@ -138,6 +138,14 @@ main { flex: 1; padding-block: 32px 48px; overflow-wrap: anywhere; }
 .deck-section > header { margin-bottom: 12px; }
 .deck-section > header a, .related a { text-decoration: none; font-size: 14px; font-weight: 550; }
 .deck-section > header a:hover, .related a:hover { text-decoration: underline; }
+.first-visit { margin: 16px 0; }
+.first-visit ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 0; margin: 0; padding: 0; list-style: none; counter-reset: visit; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.first-visit li { counter-increment: visit; border-inline-start: 1px solid var(--line); margin-inline-start: -1px; }
+.first-visit a { display: block; height: 100%; padding: 12px 14px 14px; color: inherit; text-decoration: none; }
+.first-visit a:hover { background: var(--well); } .first-visit a:focus-visible { outline-offset: -3px; }
+.first-visit b { display: block; font-size: 15px; font-weight: 620; } .first-visit b::before { content: counter(visit) ". "; color: var(--soft); font-weight: 500; }
+.first-visit span { display: block; margin-top: 4px; font-size: 13px; line-height: 1.4; color: var(--soft); }
+.first-visit li[data-is="next"] { box-shadow: inset 0 3px 0 var(--blue); } .first-visit li[data-is="done"] b::before { content: "✓ "; color: var(--blue); }
 .market-grid, .app-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .destination {
   display: grid;
@@ -920,3 +928,7 @@ select { max-width: 100%; min-width: 0; text-overflow: ellipsis; }
 .balance-lookup { grid-template-columns: minmax(0, 1fr); width: 100%; }
 .budget-track { background: var(--line); height: 6px; margin-bottom: 12px; }
 .field input[type=range] { width: 100%; }
+/* Only what a network has is in these two. The last cell takes the room of those that are not there. */
+.metric-strip { display: flex; flex-wrap: wrap; } .metric-strip > * { flex: 1 1 170px; }
+.app-grid { display: flex; flex-wrap: wrap; } .app-grid > * { flex: 1 1 300px; }
+@media (max-width: 600px) { .first-visit ol { grid-template-columns: 1fr; } .first-visit li + li { border-top: 1px solid var(--line); } .first-visit a { padding: 10px 14px; } .first-visit span { margin-top: 1px; } }

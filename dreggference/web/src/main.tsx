@@ -131,15 +131,15 @@ function NetworkStrip(p: { chain: Chain }) {
         note={vault()?.seq ? <>Settled {batch(vault()!.seq - 1)}</> : vault() ? "None settled" : "Settlement unavailable"} />
       <Metric label="Solana vault TVL" value={<a href="#/network/vault">{vault() ? <CompactSol value={vault()!.held_lamports} /> : "Unavailable"}</a>}
         note={vault()?.frozen ? <Badge kind="bad">Frozen</Badge> : vault()?.solvent === false ? <Badge kind="bad">Below obligations</Badge> : <a href="#/docs/about">{method()}</a>} />
-      <Metric label="Median settlement" value={<a href="#/network/batches">{median() == null ? "No timing" : lasts(median()!)}</a>}
-        note={<>{timed().length ? some(timed().length, "batch", "batches") : "No timed batches"}
-          <SparklineSvg values={timed().map(x => x.ms)} label={"Settlement time over the last " + timed().length + " timed batches, oldest first"} /></>} />
-      <Metric label="Active provers" value={<a href="#/network/provers">{work() ? count(provers()) : status()?.settled_by === "committee" ? "Not required" : "Unreported"}</a>}
-        note={longest() >= 0 ? "Oldest lease " + lasts(longest()) : work() ? some(work()!.length, "active job") : status()?.settled_by === "committee" ? "Signatures only" : "No job timings"} />
+      <Show when={median() != null}><Metric label="Median settlement" value={<a href="#/network/batches">{lasts(median()!)}</a>}
+        note={<>{some(timed().length, "batch", "batches")}
+          <SparklineSvg values={timed().map(x => x.ms)} label={"Settlement time over the last " + timed().length + " timed batches, oldest first"} /></>} /></Show>
+      <Show when={work() || status()?.settled_by === "committee"}><Metric label="Active provers" value={<a href="#/network/provers">{work() ? count(provers()) : status()?.settled_by === "committee" ? "Not required" : "Unreported"}</a>}
+        note={longest() >= 0 ? "Oldest lease " + lasts(longest()) : work() ? some(work()!.length, "active job") : status()?.settled_by === "committee" ? "Signatures only" : "No job timings"} /></Show>
       <Metric label="L1 inbox" value={<a href="#/network/moves">{vault() ? count(vault()!.deposits_waiting) + " waiting" : "Unavailable"}</a>}
         note={<>
           <Show when={slots() != null}>{slots() === 0 ? <Badge kind="wait">Inclusion due</Badge> : some(slots()!, "slot") + " left"}</Show>
-          <Show when={status()?.producers === null} fallback="FOCIL unavailable"><a href="#/apps/names">Committee inclusion (FOCIL)</a></Show>
+          <Show when={status()?.producers === null}><a href="#/apps/names">Committee inclusion (FOCIL)</a></Show>
         </>} />
     </MetricStrip>
     <nav class="network-links" aria-label="Network details">
@@ -186,28 +186,28 @@ function MarketDeck(p: { chain: Chain }) {
         note={markets() ? some(curves().length, "B-spline curve") : "B-spline payouts"}>
         <Show when={claims().length}><span class="market-sub">{count(claims().filter(c => !c.outcome).length)} unresolved</span></Show>
       </Destination>
-      <Destination mark="dealer" title="Scoring dealers" href={route("scoring-dealer")}
+      <Show when={!dir.read() || dealers().length}><Destination mark="dealer" title="Scoring dealers" href={route("scoring-dealer")}
         value={dealers().length ? <CompactSol value={dealers().reduce((n, d) => n + BigInt(d.cash), 0n)} /> : missing()}
         note={dealers().length ? "Cash across " + some(dealers().length, "dealer") : "Basket pricing"}>
         <Show when={dealers().length}><span class="market-sub">{count(dealers().reduce((n, d) => n + BigInt(d.trades), 0n))} trades</span></Show>
-      </Destination>
-      <Destination mark="ladder" title="DarkLadder" href={route("dark-ladder")}
+      </Destination></Show>
+      <Show when={!dir.read() || ladder()}><Destination mark="ladder" title="DarkLadder" href={route("dark-ladder")}
         value={ladder()?.backed ? count(BigInt(ladder()!.baseLots)) + " of " + count(ladder()!.totalLots) + " open lots" : ladder() ? "Backing unavailable" : missing()}
         note={ladder()?.backed ? sol(ladder()!.quoteLamports) + " in vault" : "Order depth"}>
         <Show when={ladder()?.backed && ladder()}>{l =>
           <DepthBar label="Open depth" value={BigInt(l().baseLots)} limit={BigInt(l().totalLots)} reading={l().totalLots ? decimal(BigInt(l().baseLots) * 1000n / BigInt(l().totalLots), 1) + "%" : "No lots"} />
         }</Show>
-      </Destination>
-      <Destination mark="lp" title="Autopoietic LP" href={route(ladder() ? "dark-ladder" : "clmm")}
+      </Destination></Show>
+      <Show when={!dir.read() || venues()?.length}><Destination mark="lp" title="Autopoietic LP" href={route(ladder() ? "dark-ladder" : "clmm")}
         value={venues()?.length ? decimal(venues()!.reduce((n, v) => n + BigInt(v.lockedDregg), 0n), 6) + " $DREGG" : markets() && !venues() ? "Unreported" : missing()}
         note={venues()?.length ? "Locked across " + some(venues()!.length, "venue") : "$DREGG liquidity rewards"}>
         <Show when={venues()?.length}><span class="market-sub">{count(venues()!.reduce((n, v) => n + BigInt(v.totalShares), 0n))} LP shares</span></Show>
-      </Destination>
-      <Destination mark="margin" title="Polytope margin" href={route("polytope-margin")}
+      </Destination></Show>
+      <Show when={!dir.read() || covers()?.length}><Destination mark="margin" title="Polytope margin" href={route("polytope-margin")}
         value={covers()?.length ? <CompactSol value={locked()} /> : markets() && !covers() ? "Unreported" : missing()}
         note={covers()?.length ? (covers()!.every(c => c.lockedLamports != null) ? "Locked in " : "Collateral in ") + some(covers()!.length, "open escrow") : "Portfolio collateral"}>
         <Show when={covers()?.length}><span class="market-sub">{sol(covers()!.reduce((n, c) => n + BigInt(c.savings), 0n))} saved</span></Show>
-      </Destination>
+      </Destination></Show>
     </div>
     <nav class="related" aria-label="Other markets">
       <For each={["pool", "proved", "clmm", "book", "hall"] as const}>{kind =>
@@ -266,19 +266,38 @@ function AppDeck(p: { chain: Chain }) {
         value={listing()?.names ? some(listing()!.names!.names, "name") : availability(chain.runs().names)}
         note="Oblivious name lookup" />
       </Show>
-      <Destination mark="credential" title="Zero-PII credentials" href="#/apps/credentials"
+      <Show when={chain.runs().credentials}><Destination mark="credential" title="Zero-PII credentials" href="#/apps/credentials"
         value={dir.issuer() ? count(dir.issuer()!.enrolled) + " enrolled" : !chain.runs().credentials ? "Device only" : dir.issuerLoading() ? "Loading…" : "Unavailable"}
-        note="Prove eligibility without personal details" />
+        note="Prove eligibility without personal details" /></Show>
       <Show when={chain.runs().studio}>
         <Destination mark="studio" title="Studio" href="#/apps/studio"
         value={listing()?.studio ? some(listing()!.studio!.pieces, "piece") : availability(chain.runs().studio)}
         note={directoryWrite(chain, "studio") ? "Browse or mint a piece" : "Browse pieces"} />
       </Show>
-      <Destination mark="chains" title="Interchain" href="#/network/chains"
+      <Show when={followed()?.length || dir.evm()?.accounts.length}><Destination mark="chains" title="Interchain" href="#/network/chains"
         value={followed() ? some(followed()!.length, "followed chain") : heads.loading ? "Loading…" : "Chains unavailable"}
-        note={dir.evm()?.accounts.length ? some(dir.evm()!.accounts.length, "EVM account") : "Inspect chain heads and finality"} />
+        note={dir.evm()?.accounts.length ? some(dir.evm()!.accounts.length, "EVM account") : "Inspect chain heads and finality"} /></Show>
     </div>
   </section>;
+}
+
+/** The first visit in six steps, in an order in which each has what the next needs. What the wallet did is in its own list, so a step that is done shows as done after a reload too. */
+function FirstVisit(p: Context) {
+  const { chain, session } = p, did = (...titles: string[]) => session.view()?.activity.some(e => e.status === "done" && titles.includes(e.title)) ?? false;
+  const swaps = () => directory(chain).all().find(t => t.kind === "notes");
+  const steps = createMemo(() => [
+    { name: "Open an account", href: "#/you", done: !!session.me() && session.view()?.account != null, says: "A key in this browser, and test SOL from the faucet." },
+    ...(chain.network()?.oneTime ? [{ name: "Deposit from Solana", href: "#/you/crossing", done: did("Added from Solana"), says: "SOL at your Solana address moves into the vault." }] : []),
+    ...(directoryWrite(chain, "directory") ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name"), says: "Others can pay you by it. Your order for it is sealed until its batch is fixed." }] : []),
+    { name: "Make a private note", href: "#/you/notes", done: did("Paid into the private balance"), says: "The deposit is public. What you do with the note is not." },
+    { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Collect a private swap"), says: "Everybody in a batch gets one price. Only the sum of the orders is opened." },
+    { name: "Withdraw to Solana", href: "#/you/pay", done: did("Sent to Solana", "Shielded exit"), says: "Solana pays once it has checked the proof of the batch." },
+  ]);
+  const next = () => steps().findIndex(x => !x.done);
+  return <Show when={chain.network()?.oneTime && chain.runs().notes}><section class="first-visit" aria-label="Six steps through the network">
+    <ol><For each={steps()}>{(x, i) => <li data-is={x.done ? "done" : i() === next() ? "next" : undefined}>
+      <a href={x.href}><b>{x.name}</b><span>{x.done ? "Done" : x.says}</span></a></li>}</For></ol>
+  </section></Show>;
 }
 
 function Overview(p: Context) {
@@ -299,6 +318,7 @@ function Overview(p: Context) {
         <a class="button" href="#/markets/notes">Trade dark markets</a>
       </nav>
     </div>
+    <FirstVisit chain={chain} session={session} />
     <NetworkStrip chain={chain} />
     <Incomplete chain={chain} />
     <MarketDeck chain={chain} />
@@ -530,13 +550,6 @@ function App() {
               <a href="#/markets/interchain">Interchain</a>
             </nav></Show>
           </div>
-          <Show when={place() === "markets" && !kind() && dir.read() && !dir.silent().includes("the markets")}>
-            <ul class="app-links">
-              <For each={(["dark-ladder", "scoring-dealer", "polytope-margin"] as const).filter(k => !dir.all().some(t => t.kind === k))}>
-                {k => <li><a href={"#/markets/" + k}>{KINDS[k].many}</a><span>Inactive on this network</span></li>}
-              </For>
-            </ul>
-          </Show>
           <Show when={place() === "apps"}><nav class="actions">
             <Show when={appEnabled(chain, "agents") || appEnabled(chain, "contracts")}><a href="#/apps/new">Create an app account</a></Show>
             <Show when={appEnabled(chain, "programCalls")}><a href="#/apps/programs">Deploy or call a program</a></Show>
