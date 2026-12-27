@@ -32,6 +32,9 @@ pub(crate) fn describe(env: &crate::book::Env, state: &DeskState, key: &Root, pr
     if let Some(e) = env.markets.as_ref().filter(|e| e.clmm == *key) {
         range_openings(proof, &markets.clmm, &e.clmm_key);
     }
+    if let Some(e) = env.markets.as_ref().filter(|e| e.hall == *key) {
+        basket_openings(proof, e, markets);
+    }
     if let Some(book) = markets.books.get(key) {
         for j in 0..fission_lob::SLOTS {
             if let Some(v) = maker(state, book, j) {
@@ -43,6 +46,9 @@ pub(crate) fn describe(env: &crate::book::Env, state: &DeskState, key: &Root, pr
 
 fn select(which: &str) -> Result<(u8, [u8; 32]), String> {
     let mut selector = [0; 32];
+    if let Some(value) = which.strip_prefix("basket:") {
+        return Ok((public_share::BASKET, decode_hex_exact("basket deposit", value)?));
+    }
     if let Some(value) = which.strip_prefix("range:") {
         let id = value.parse::<u64>().map_err(|_| "expected range:<id>")?;
         selector[..8].copy_from_slice(&id.to_le_bytes());
@@ -127,5 +133,24 @@ fn range_openings(proof: &mut Value, pool: &panzk_zkvm::solana_squared::fission_
         r.write(&mut body);
         body.extend(path.iter().rev().flatten());
         put(r, body);
+    }
+}
+
+fn basket_openings(proof: &mut Value, key: &crate::markets::MarketsEnv, markets: &crate::markets::Markets) {
+    use panzk_unimodular_clearing::account::Stage;
+    use panzk_unimodular_clearing::aside::Thing;
+    let market = &key.hall_key.market;
+    let roster = key.hall_key.roster.as_ref().map_or_else(Vec::new, |r| r.to_bytes().to_vec());
+    let state = markets.hall.committed();
+    for (name, e) in markets.hall.entries() {
+        if !matches!(e.stage, Stage::Filled(_) | Stage::Passed) {
+            continue;
+        }
+        let Some(amount) = e.quote_leave(market, 0).ok().and_then(|x| x.get(&NATIVE).copied()).filter(|n| *n > 0) else { continue };
+        let Some(path) = markets.hall.resolved_path(name) else { continue };
+        let mut entry = Vec::new();
+        e.write(&mut entry);
+        let body = public_share::basket_body(&market.id(), &roster, &state, &entry, &path);
+        proof["escape"]["shares"][format!("basket:{}", hex::encode(name))] = json!({"lamports": amount.to_string(), "body_hex": hex::encode(body)});
     }
 }

@@ -196,3 +196,41 @@ fn closed_range_aside_leaves_with_multi_leaf_trie_path() {
     leaves(&mut n, s2, &body2, other_root, &proof(&other[0], &e2, &path2), &bob);
     assert_eq!(n.lamports(&TO), HELD);
 }
+
+#[test]
+fn resolved_and_passed_deposits_pay_the_native_part() {
+    let owner = holder();
+    let other_owner = Keypair::new_from_array([35; 32]);
+    let market = [14; 32];
+    let key = short(digest50_framed(b"solana-squared.vk.basket-market/v1", &[&market, &[]]));
+    let name = [42; 32];
+    let peer = [99; 32];
+    let peer_entry = [other_owner.pubkey().to_bytes().to_vec(), vec![4; 56], le(&[7, 0, 1, 500_000, 1, 0])].concat();
+    for stage in [1u64, 2, 0, 3] {
+        let owed: &[u64] = if stage >= 2 { &[7, 4_000, 0, 1_500_000] } else { &[] };
+        let entry = [owner.pubkey().to_bytes().to_vec(), vec![3; 56], le(&[7, 0, 1, HELD, stage, (owed.len() / 2) as u64]), le(owed)].concat();
+        let (root_trie, root_down_path) = aside_pair(&name, &entry, &peer, &peer_entry);
+        let leaf_up_path: Vec<[u8; 32]> = root_down_path.iter().copied().rev().collect();
+        let state = [le(&[1, 11, 22]), root_trie.to_vec()].concat();
+        let cm = short(digest50_framed(b"solana-squared.basket-market/v1", &[&state]));
+        let mut record = keyed(key, 5, cm);
+        let mut n = Net::frozen(&[record]);
+        record[2][1] += 1;
+        let (other_root, other) = state_of(&[record]);
+        let proof = |o: &[u8], path: &[[u8; 32]]| [o.to_vec(), public::basket_body(&market, &[], &state, &entry, path)].concat();
+        let (vault, root) = (n.vault, n.root);
+        let body = proof(&n.opened[0], &leaf_up_path);
+        let share = Share { op: public::BASKET, holding: KEY, selector: name, to: TO.to_bytes(), amount: if stage == 2 { 1_500_000 } else { HELD } };
+        if stage == 0 || stage == 3 {
+            assert_eq!(issue(&mut n, vault, root, share, &body, &owner), Err(Some(1466)));
+            continue;
+        }
+        assert_eq!(issue(&mut n, vault, root, Share { selector: [4; 32], ..share }, &body, &owner), Err(Some(1464)));
+        let mut bad_path = leaf_up_path.clone();
+        bad_path[0][0] ^= 1;
+        let bad_body = proof(&n.opened[0], &bad_path);
+        assert_eq!(issue(&mut n, vault, root, share, &bad_body, &owner), Err(Some(1464)));
+        assert_eq!(issue(&mut n, vault, root, share, &body, &other_owner), Err(Some(1465)));
+        leaves(&mut n, share, &body, other_root, &proof(&other[0], &leaf_up_path), &owner);
+    }
+}

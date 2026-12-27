@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.FrozenMaker
 import PanZk.Zkvm.FrozenRange
+import PanZk.Zkvm.FrozenBasket
 import PanZk.Zkvm.ShieldedFlowFrozenExit
 import PanZk.Zkvm.FrozenPartition
 import PanZk.Zkvm.FrozenVenueRights
@@ -15,6 +16,7 @@ An account of the settled ledger is **one item, or a pot of items**, and its rec
 
 * the lamports at an address without data leave whole when the address signs (`Shows.itself`), or, where the address is of an account that nobody made, as that account would (`Shows.unmade`); under one id, for it is one account;
 * an account of a key leaves whole by its holder's signature (`Shows.whole`), or by a chain of updates of its circuit or of proofs under its key, of which the holder says which is the last (`Updates`, `Legs`);
+* a basket deposit pays its recorded owner the native part after resolution or being passed over (`Pays.basket`, `FrozenBasket.covered`). Incomplete and waiting entries stay.
 * a concentrated range pays its owner the lamports of a full burn and collection, including fees (`Pays.range`, `FrozenRange.all_covered`). A position put aside still pays its uncollected debt.
 * a maker takes the lamports of one order book slot, by the current signer of the ring account (`Pays.maker`, `FrozenMaker.covered`). Fees and tokens stay behind.
 * the account of a program that came down goes to its own address (`Pays.guest`);
@@ -210,6 +212,11 @@ inductive RightOwner (H : Comp) (Q : Asked) (N : Native M) (signed : Dg → Prop
 inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (root : Dg) : Item → Nat → Dg → Nat → Prop where
   | account (k x m a b c to : Dg) (n : Nat) (opens : Opens H Q root (slotOf k) [k, x, m, a, b, c]) (shows_ : Shows H Q N vault signed onTime [k, x, m, a, b, c] to n) (some_ : 0 < n) (fits : n ≤ lamportsOf [k, x, m, a, b, c]) :
       Pays H Q N vault signed onTime holds Q' d pots root (.account k) (slotOf k) to n
+  | basket (i m fl pt to market id : Dg) (roster waiting : List UInt8) (leaf : FrozenBasket.Leaf) (path : List Dg) (place : Nat)
+      (here : place = slotOf i)
+      (inst : Opens H Q root (slotOf i) [i, FrozenBasket.key market roster, m, fl, FrozenBasket.commitment waiting id leaf path, pt])
+      (keyed : Keyed m) (holder : holds (FrozenBasket.key market roster)) (some_ : 0 < leaf.out) (sig : signed leaf.owner) :
+      Pays H Q N vault signed onTime holds Q' d pots root (.share i id) place to leaf.out
   | range (i m fl cm pt to terms : Dg) (program : BitVec 384) (asset : Word) (pos : FrozenRange.Position) (place n : Nat)
       (here : place = slotOf i) (inst : Opens H Q root (slotOf i) [i, FrozenRange.key program terms asset, m, fl, cm, pt])
       (keyed : Keyed m) (holder : holds (FrozenRange.key program terms asset)) (due : FrozenRange.Due H pos cm n)
@@ -404,6 +411,8 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
       · obtain ⟨m', fl, pt, r', keyed, -⟩ := keyed_vk e.1 w
         exact (apart _ hw).shows keyed (by rw [← r', ← ew, q]; exact shows_)
       · rw [← q, lamportsOf_enc (good.accounts e he)] at fits; exact fits
+    | basket _ _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ =>
+      exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | range _ _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ _ =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | maker _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ _ _ =>

@@ -556,6 +556,11 @@ impl State {
         self.waiting.iter().chain(self.others.iter())
     }
 
+    /// The path authenticating a deposit outside the waiting list, from the leaf up.
+    pub fn resolved_path(&self, name: &Hash) -> Option<Vec<Hash>> {
+        self.others.path(name)
+    }
+
     /// The deposit with this name, if it is here.
     pub fn entry(&self, name: &Hash) -> Option<&Entry> {
         self.waiting.get(name).or_else(|| self.others.get(name).ok().flatten())
