@@ -10,7 +10,7 @@ Open [Optimization bounties](#/apps/optimize) with a funded one-time account on 
 
 For example, 150,001 lamports × 7 units × 4 passes releases 4,200,028 lamports per payment. Two payments require 8,400,056 lamports in principal. At 1,000 lamports per saved row, a reduction from 12 rows to 3 earns up to 9,000 lamports (0.000009 SOL). The finder receives the smaller of that reward and the pot. Only a successful improvement can draw from the pot. The owner can release principal only. Any unclaimed bounty stays locked permanently.
 
-Choose **Deploy and fund**. The first transaction opens the immutable floor with zero balance. The wallet authorizes the funding transaction separately. If you leave after opening, return to the empty account under **Payment floors** to finish funding. Check the current balance before retrying.
+Choose **Deploy and fund**. The first transaction opens the immutable floor with zero balance. The page's wallet then signs the funding, for the total that the form shows. The press of the button is the consent, and a wallet in an extension asks once more. If you leave after opening, return to the empty account under **Payment floors** to finish funding. Check the current balance before retrying.
 
 ## Run an independent finder
 

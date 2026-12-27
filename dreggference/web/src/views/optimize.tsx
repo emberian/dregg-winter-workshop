@@ -733,7 +733,7 @@ function PaymentDesk(p: Page) {
           ["Constraint rows", q().old + " → 3 if folded"], ["Total from wallet", sol(q().funding.principal + q().funding.bounty)],
         ]} />
       </>}</Show>
-      <p class="fine">The owner and rule are permanent. The wallet approves funding after the empty account opens. Only a successful upgrade can spend the bounty. Any unclaimed bounty stays locked permanently.</p>
+      <p class="fine">The owner and rule are permanent. This opens the empty account and then pays the total into it. Only a successful upgrade can spend the bounty. Any unclaimed bounty stays locked permanently.</p>
       <Show when={pending()}>{j => <p>Floor opened. <a href={"#/apps/optimize/" + j().address}>Inspect account</a></p>}</Show>
       <Go of={deploy} disabled={!preview()} name={pending() ? "Resume funding" : "Deploy and fund"} busy={pending() ? "Proving funding…" : "Opening floor…"} />
     </Panel>

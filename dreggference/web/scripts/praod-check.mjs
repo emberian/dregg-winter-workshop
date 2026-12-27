@@ -148,29 +148,27 @@ try {
     await page.evaluate(() => location.hash = "#/apps/optimize");
   }
   const button = name => page.getByRole("button", { name, exact: true });
-  async function approve(expected) {
-    if (recording) return;
-    const ok = button("Approve"), failed = page.locator("main .go [data-is=failed], main .go [data-is=unconfirmed]");
-    await ok.or(failed).first().waitFor();
-    if (await failed.count()) throw new Error(await failed.first().innerText());
-    const copy = await page.locator("dialog main").innerText();
-    assert(copy.includes(expected), copy);
-    await ok.click();
+  // The page's own wallet takes the press of its button for the consent, so the amount stands beside the button before it is pressed.
+  async function press(name, amount) {
+    assert((await page.locator("main").innerText()).includes(amount), name + ": the page does not say " + amount);
+    await button(name).click();
+  }
+  /** What `look` waits for, or what the page says went wrong, whichever comes first. */
+  async function came(look) {
+    const failed = page.locator("main .go [data-is=failed], main .go [data-is=unconfirmed]").first();
+    const wrong = failed.waitFor().then(async () => { throw new Error(await failed.innerText()); });
+    wrong.catch(() => {});
+    await Promise.race([look, wrong]);
   }
   await page.getByLabel("Lamports per unit").fill("150001");
   await page.getByLabel("Bounty escrow").fill("0.000010");
   assert(await button("Deploy and fund").isDisabled(), "excess pot");
   await page.getByLabel("Bounty escrow").fill("0.000009");
   await step("form filled", page);
-  await button("Deploy and fund").click();
-  if (!recording) await button("Approve").or(page.locator("main .go [data-is=failed], main .go [data-is=unconfirmed]")).first().waitFor();
-  await step("floor opened and funding proved, wallet asks", page);
-  await approve("0.008409056 SOL");
-  await page.waitForURL(/#\/apps\/optimize\/[a-f0-9]{64}$/).catch(async e => {
-    console.error(await page.locator("main").innerText()); throw e;
-  });
+  await press("Deploy and fund", "0.008409056 SOL");
+  await came(page.waitForURL(/#\/apps\/optimize\/[a-f0-9]{64}$/));
   const address = page.url().split("/").at(-1);
-  await step("funding in a batch", page);
+  await step("floor opened, funding proved and in a batch", page);
   if (recording) {
     assert.equal(actions[0].principal, 8_400_056);
     assert.equal(actions[0].bounty, 9000);
@@ -203,17 +201,14 @@ try {
   assert.match(improved.lastUpgrade.proofHash, /^[0-9a-f]{64}$/);
   assert.equal(improved.bounty, "0");
   assert.equal(improved.cost, "3");
-  await button("Release with active circuit").click();
-  await approve("0.004200028 SOL");
-  await page.getByText("0.004200028 SOL", { exact: true }).first().waitFor();
-  await page.locator(".go [data-is=done]").first().waitFor();
+  await press("Release with active circuit", "0.004200028 SOL");
+  await came(page.locator(".go [data-is=done]").first().waitFor());
   assert.equal((await now()).released, "4200028");
   await step("released with the finder's circuit", page);
   if (recording) await page.reload();
   await page.getByLabel("Use the original circuit").check();
-  await button("Release with original circuit").click();
-  await approve("0.004200028 SOL");
-  await page.waitForFunction(() => document.querySelector("button[disabled]") && [...document.querySelectorAll(".go button")].some(b => b.disabled && b.textContent === "Release with original circuit"));
+  await press("Release with original circuit", "0.004200028 SOL");
+  await came(page.waitForFunction(() => document.querySelector("button[disabled]") && [...document.querySelectorAll(".go button")].some(b => b.disabled && b.textContent === "Release with original circuit")));
   await step("released with the first circuit", page);
   const final = await now();
   assert.equal(final.released, "8400056");
