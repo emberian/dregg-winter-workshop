@@ -23,7 +23,7 @@ pub fn with(vault: &Address, program: &Address, elf: &[u8]) -> Ledger {
     let (code, ro, entry) = strict_elf(elf).unwrap();
     let key = dg(program.as_ref());
     let tail = [ro, &vec![0; ro.len().next_multiple_of(8) - ro.len()]].concat();
-    let head: Vec<u8> = [run::PROGRAM_MAGIC, key[0], key[1], key[2], key[3], 3, entry, code.len() as u64 / 8, ro.len() as u64].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let head: Vec<u8> = [run::PROGRAM_MAGIC, key[0], key[1], key[2], key[3], 3, entry, code.len() as u64 / 8, ro.len() as u64, run::TEXT_BASE].iter().flat_map(|w| w.to_le_bytes()).collect();
     let words = [&head[..], code, &tail].concat();
     let digest = [0x5e; 32];
     let sealed = [&b"WPRGVK01"[..], &[1; 32], &digest, &[1, 0, 0, 0], &(words.len() as u32 + 4).to_le_bytes(), &[0; 4], &[0xff; 4], &words].concat();

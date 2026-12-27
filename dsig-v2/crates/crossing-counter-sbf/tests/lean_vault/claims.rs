@@ -177,10 +177,10 @@ const INPUT: usize = 80_000;
 pub const ROOM: (usize, usize) = (3 * 4096, 1024);
 
 /// The words of a sealed program (`claim_run::Prog`).
-fn program_words(key: &[u8; 32], version: u64, entry: usize, code: &[u64], ro: &[u8]) -> Vec<u64> {
+fn program_words(key: &[u8; 32], version: u64, entry: usize, text_vaddr: u64, code: &[u64], ro: &[u8]) -> Vec<u64> {
     let mut w = vec![run::PROGRAM_MAGIC];
     w.extend(dg(key));
-    w.extend([version, entry as u64, code.len() as u64, ro.len() as u64]);
+    w.extend([version, entry as u64, code.len() as u64, ro.len() as u64, text_vaddr]);
     w.extend(code);
     w.extend(ro.chunks(8).map(|c| {
         let mut b = [0; 8];
@@ -191,8 +191,8 @@ fn program_words(key: &[u8; 32], version: u64, entry: usize, code: &[u64], ro: &
 }
 
 /// The account in which the program is sealed: `wire::VK_*`, and its words after four bytes.
-pub fn sealed_as(b: &mut Both, at: Address, key: &[u8; 32], version: u64, entry: usize, code: &[u64], ro: &[u8]) -> [u8; 32] {
-    let payload = [&[0xFF; 4][..], &bytes(&program_words(key, version, entry, code, ro))].concat();
+pub fn sealed_as(b: &mut Both, at: Address, key: &[u8; 32], version: u64, entry: usize, text_vaddr: u64, code: &[u64], ro: &[u8]) -> [u8; 32] {
+    let payload = [&[0xFF; 4][..], &bytes(&program_words(key, version, entry, text_vaddr, code, ro))].concat();
     let digest = dsig_solana_wire::keccak::Keccak256Oracle::keccak256(&H, &payload);
     let head = [&b"WPRGVK01"[..], b.payer.pubkey().as_ref(), &digest, &[1, 0, 0, 0], &(payload.len() as u32).to_le_bytes(), &(payload.len() as u32).to_le_bytes()].concat();
     b.put(at, PROGRAM, 50_000_000, [head, payload].concat());
@@ -202,15 +202,31 @@ pub fn record_of(sealed: &[u8; 32]) -> Address {
     at(&[run::RECORD_SEED, sealed])
 }
 pub fn ledger(version: u64, entry: usize, code: &[u64], ro: &[u8]) -> Ledger {
+    let mut ro_buf = ro.to_vec();
+    if version != 3 && ro_buf.len() < 8 * code.len() {
+        ro_buf.resize(8 * code.len(), 0);
+    }
+    ledger_at(version, entry, run::TEXT_BASE, code, &ro_buf)
+}
+pub fn ledger_at(version: u64, entry: usize, text_vaddr: u64, code: &[u64], ro: &[u8]) -> Ledger {
     let mut b = Both::new();
     let program = [88; 32];
-    let sealed = sealed_as(&mut b, SEALED, &program, version, entry, code, ro);
+    let sealed = sealed_as(&mut b, SEALED, &program, version, entry, text_vaddr, code, ro);
     let record = record_of(&sealed);
     let accounts = vec![by(b.payer.pubkey()), ro_(SEALED), rw(record), ro_(SYSTEM)];
-    // A few blocks a call, and once more after its end.
-    for units in [2 * 6_600u32, 6_600, 1_300_000, 1_300_000] {
+    // A few blocks a call, then full-budget calls until hashed, and once more after its end.
+    for units in [2 * 6_600u32, 6_600] {
         b.send(&[], accounts.clone(), [&[v::CLAIMS_PROGRAM][..], &units.to_le_bytes()].concat(), &[]).unwrap();
     }
+    for _ in 0..80 {
+        b.send(&[], accounts.clone(), [&[v::CLAIMS_PROGRAM][..], &1_300_000u32.to_le_bytes()].concat(), &[]).unwrap();
+        let rec = b.get(&record).data;
+        if u64::from_le_bytes(rec[134 * 8..135 * 8].try_into().unwrap()) == 1 {
+            break;
+        }
+    }
+    // Idempotent once done.
+    b.send(&[], accounts, [&[v::CLAIMS_PROGRAM][..], &1_300_000u32.to_le_bytes()].concat(), &[]).unwrap();
     b.put(CLAIMS, PROGRAM, 1_000_000_000, vec![0; space(ROOM.0, ROOM.1, DATA, INPUT)]);
     let rent = run::RENT;
     let d = [

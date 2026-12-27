@@ -150,13 +150,9 @@ impl ProgramEntry {
 }
 
 impl Chain {
-    /// Select v2 for every deployment after loading its ELF. Old wire
-    /// receivers name their deployments with v1. Changing this mode changes
-    /// the chain, message lifetime and step instance together.
-    pub fn with_sparse_programs(mut self) -> Self {
-        for (_, p) in &mut self.programs.deployed {
-            p.sparse_identity = true;
-        }
+    /// Retained as an idempotent helper: every deployed program now uses
+    /// `solana-squared.program/v2` unconditionally.
+    pub fn with_sparse_programs(self) -> Self {
         self
     }
 }
@@ -195,9 +191,7 @@ pub fn opening(chain: &Chain) -> Result<Opening, StepError> {
     let [(key, counter), (token, spl)] = chain.programs.deployed.as_slice() else {
         return Err(StepError::Shape("expected two sparse programs"));
     };
-    if !counter.sparse_identity
-        || !spl.sparse_identity
-        || counter.version() != SbpfVersion::V3
+    if counter.version() != SbpfVersion::V3
         || spl.version() != SbpfVersion::V0
         || *token != TOKEN
         || chain.programs.token != TOKEN

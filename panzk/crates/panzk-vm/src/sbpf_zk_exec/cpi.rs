@@ -889,7 +889,6 @@ pub struct Program {
     pub(crate) entry: usize,
     pub(crate) rodata: Vec<u8>,
     pub(crate) text_vaddr: u64,
-    pub sparse_identity: bool,
     image: OnceLock<Arc<super::SparseProgramImage>>,
 }
 
@@ -909,7 +908,6 @@ impl Program {
             entry,
             rodata,
             text_vaddr: super::SBPF_MM_RODATA_START,
-            sparse_identity: false,
             image: OnceLock::new(),
         }
     }

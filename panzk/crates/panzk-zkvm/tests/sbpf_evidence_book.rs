@@ -161,7 +161,7 @@ fn counter_and_token_runs(chain: &Chain) -> ([PostedRun; 2], Vec<Claim>, [u64; 4
 fn roots_and_ordered_runs() {
     let v1 = chain();
     let chain = v1.clone().with_sparse_programs();
-    assert_ne!(chain.digest(), v1.digest());
+    assert_eq!(chain.digest(), v1.digest());
     assert_eq!(
         chain.digest(),
         chain.clone().with_sparse_programs().digest()
@@ -214,7 +214,7 @@ fn roots_and_ordered_runs() {
     other = chain.clone();
     other.programs.deployed[0].1 = other.programs.deployed[1].1.clone();
     assert!(replay(&other, &msg, 0).is_err());
-    assert!(replay(&v1, &msg, 0).is_err());
+    assert!(replay(&v1, &msg, 0).is_ok());
 
     let ([a, b], claims, inst) = counter_and_token_runs(&chain);
     let cu = a.io().cu_used;

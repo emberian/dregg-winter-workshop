@@ -29,39 +29,160 @@ def vkWords := 88
 def sealedProgram (a : E) : Stm :=
   let w (i : Nat) : E := w8 (at_ pgAt) (8 * i)
   .all [
-    owned 840 a, must 841 (.mk .ge (w8 a aLen) (lit (vkWords + 72))), must 842 (eq (w8 a aData) (.lit vkTag)), must 842 (eq (w1 a (aData + vkPhase)) 1),
-    put pgAt (a + lit (aData + vkWords)), put pgN (w4 a (aData + vkTotal)), must 843 (le 76 (at_ pgN)), must 843 (le (at_ pgN + lit vkHeader) (w8 a aLen)),
-    -- How many words follow the head.
-    put pgRoN (.bin .rsh (at_ pgN - 4) 3 - 9),
+    owned 840 a, must 841 (.mk .ge (w8 a aLen) (lit (vkWords + 80))), must 842 (eq (w8 a aData) (.lit vkTag)), must 842 (eq (w1 a (aData + vkPhase)) 1),
+    put pgAt (a + lit (aData + vkWords)), put pgN (w4 a (aData + vkTotal)), must 843 (le 84 (at_ pgN)), must 843 (le (at_ pgN + lit vkHeader) (w8 a aLen)),
+    -- How many words follow the ten-word head.
+    put pgRoN (.bin .rsh (at_ pgN - 4) 3 - 10),
     must 844 (eq (w 0) (.lit programTag)), need 844 [eq (w 5) 0, eq (w 5) 1, eq (w 5) 3], must 844 (ne (w 7) 0), must 844 (le (w 7) (at_ pgRoN)), must 844 (lt (w 6) (w 7)),
     must 844 (le (w 8) (.lit 0xffffffff)), must 844 (eq (.bin .rsh (w 8 + 7) 3) (at_ pgRoN - w 7)),
-    put pgVer (w 5), put pgEntry (w 6), put pgN (w 7), put pgCode (at_ pgAt + 72), put pgRo (at_ pgCode + .bin .lsh (w 7) 3), put pgRoN (w 8)]
+    must 844 (le (.lit 0x100000000) (w 9)),
+    when (eq (w 5) 3) <| must 844 (eq (w 9) (.lit 0x100000000)),
+    .unless (eq (w 5) 3) <| .all [
+      must 844 (le (w 9 - .lit 0x100000000) (w 8)),
+      must 844 (le (.bin .lsh (w 7) 3) (w 8 - (w 9 - .lit 0x100000000)))],
+    put pgVer (w 5), put pgEntry (w 6), put pgN (w 7), put pgCode (at_ pgAt + 80), put pgRo (at_ pgCode + .bin .lsh (w 7) 3), put pgRoN (w 8), put pgText (w 9)]
 
-/-- The words of a record of a program, and of what is hashed: the front, the code, the length of the data and the data. -/
-def y0 := g + 7700
+/-- Heap workspace for streaming the `solana-squared.program/v2` Merkle trees (`Record::hash`), disjoint from `Notes.q0` (`g + 8400`). -/
+def y0 := g + 16000
 def yRec := y0
-def yFront := y0 + 8
-def yFrom := y0 + 128
-def yTo := y0 + 136
-def yTotal := y0 + 144
-def yLeft := y0 + 152
-def yRo := y0 + 160
-def yX := y0 + 168
-def yDiv := y0 + 176
-def frontLen := 105
+def yLeft := y0 + 8
+def yDiv := y0 + 16
+def yUsed := y0 + 24
+def yDepth := y0 + 32
+def yBuf := y0 + 40
+def yLen := y0 + 48
+def yX := y0 + 56
+def yOff := y0 + 64
+def yCopyN := y0 + 72
+def yK := y0 + 80
+def yW := y0 + 88
+def yDone := y0 + 96
+def yStackLen := y0 + 104
+def yShape := y0 + 112
+def yLeaf := y0 + 144
+def yState := y0 + 208
+def yPhase := yState + 0
+def yIdx := yState + 8
+def yLvl := yState + 16
+def yCarry := yState + 24
+def yFlags := yState + 32
+def yCur := yState + 40
+def yEmpty := yState + 72
+def yCodeRoot := yState + 104
+def yStack := yState + 136
+def yStepPhase := y0 + 1208
+def yStepCarry := y0 + 1216
+def ySpanBytes := 1224
 
-/-- The word at `x` is raised to the one at `y`, or lowered. -/
-def raise (x y : Nat) : Stm := .unless (.mk .ge (at_ x) (at_ y)) <| put x (at_ y)
-def lower (x y : Nat) : Stm := .unless (le (at_ x) (at_ y)) <| put x (at_ y)
-/-- Of the `n` bytes at `a` that begin at byte `start` of a message, those that are in this block: from `yX` to the end of the block, or of the bytes. -/
-def ofBlock (start a n : E) : Stm := .all [
-  put yX start, raise yX yFrom, put sLeft (start + n), lower sLeft yTo, raise sLeft yX, put sLeft (at_ sLeft - at_ yX), put sFrom (a + (at_ yX - start)), .call fAbsorb]
+/-- Move to the next tree (code -> ro -> final) once the current tree's root is at `src`. -/
+def finishTree (src : E) : Stm := .all [
+  when (lt (at_ yStepPhase) 2) <| .all [
+    copy 32 (lit yCodeRoot) src,
+    put yPhase 2, put yIdx 0, put yLvl 0, put yCarry 0, zero 32 (lit yCur), zero 32 (lit yEmpty)],
+  .unless (lt (at_ yStepPhase) 2) <| .all [
+    copy 32 (lit yCur) src,
+    put yPhase 4, put yIdx 0, put yLvl 0, put yCarry 0, zero 32 (lit yEmpty)]]
 
-/-- Hash a sealed program for so many units. Accounts: payer (signer), the sealed program, its record, System program. Data: the units. -/
+/-- Finish a leaf/merge write at `yIdx`: if all `yUsed` leaves were processed, either take the exact power-of-two root or enter tail padding. -/
+def leafAdvance : Stm :=
+  when (eq (at_ yIdx) (at_ yUsed)) <| .all [
+    put yX (.bin .lsh 1 (at_ yDepth)),
+    when (eq (at_ yUsed) (at_ yX)) <| .all [
+      must 858 (lt (at_ yDepth) 27),
+      finishTree (lit yStack + .bin .lsh (at_ yDepth) 5)],
+    when (ne (at_ yUsed) (at_ yX)) <| .all [
+      put yPhase (at_ yPhase + 1), put yLvl 0, put yCarry 0]]
+
+/-- One streaming permutation step of `CLAIMS_PROGRAM` (`Record::hash`), pure heap. -/
+def programLoop : Stm :=
+  .loop (.all [
+    put yStepPhase (at_ yPhase), put yStepCarry (at_ yCarry),
+    must 858 (le (at_ yStepPhase) 4),
+    when (eq (at_ yStepPhase) 4) <| .all [
+      when (lt (at_ yLeft) 2) <| put yLeft 0,
+      when (.mk .ge (at_ yLeft) 2) <| .all [
+        put yStackLen 4096,
+        when (ne (.bin .and (at_ yFlags) 1) 0) <| .all [
+          put yStackLen 65536,
+          when (eq (at_ pgVer) 0) <| put yStackLen 131072],
+        .st .b8 (lit yShape) 0 (at_ pgVer),
+        .st .b8 (lit yShape) 8 (at_ pgN),
+        .st .b8 (lit yShape) 16 (at_ pgEntry),
+        .st .b8 (lit yShape) 24 (at_ pgRoN),
+        framed "solana-squared.program/v2" [
+          (at_ pgAt + 8, 32), (lit yShape, 32), (lit yCodeRoot, 32), (lit yCur, 32), (lit yStackLen, 8), (lit pgText, 8)],
+        put yDone 1, put yLeft 0]],
+    when (lt (at_ yStepPhase) 4) <| .all [
+      put yLeft (at_ yLeft - 1),
+      put yBuf (at_ pgCode), put yLen (.bin .lsh (at_ pgN) 3),
+      .unless (lt (at_ yStepPhase) 2) <| .all [put yBuf (at_ pgRo), put yLen (at_ pgRoN)],
+      put yUsed 1, when (ne (at_ yLen) 0) <| put yUsed (.bin .rsh (at_ yLen + 63) 6),
+      put yDepth 0, put yK 1,
+      .unless (.mk .ge (at_ yK) (at_ yUsed)) <| .loop (.all [put yDepth (at_ yDepth + 1), put yK (.bin .lsh (at_ yK) 1)]) (lt (at_ yK) (at_ yUsed)),
+      when (eq (.bin .and (at_ yStepPhase) 1) 0) <| .all [
+        when (eq (at_ yStepCarry) 0) <| .all [
+          zero 64 (lit yLeaf), put yOff (.bin .lsh (at_ yIdx) 6),
+          when (lt (at_ yOff) (at_ yLen)) <| .all [
+            put yCopyN (at_ yLen - at_ yOff), when (lt 64 (at_ yCopyN)) <| put yCopyN 64,
+            put yCopyN (at_ yCopyN),
+            must 859 (le (at_ yCopyN) 64),
+            .sys Vault.sysMemcpy [lit yLeaf, at_ yBuf + at_ yOff, at_ yCopyN],
+            when (eq (at_ yStepPhase) 0) <| .all [
+              put yK 0, put yCopyN (.bin .rsh (at_ yCopyN) 3),
+              .unless (eq (at_ yCopyN) 0) <| .loop (.all [
+                put yW (at_ yFlags),
+                when (ne (.bin .and (at_ yW) 2) 0) <| put yFlags (.bin .and (at_ yFlags) (.lit 0xfffffffffffffffd)),
+                when (eq (.bin .and (at_ yW) 2) 0) <| .all [
+                  must 859 (lt (at_ yK) 8),
+                  put yX (w8 (lit yLeaf + .bin .lsh (at_ yK) 3)),
+                  put yW (.bin .and (at_ yX) 0xff),
+                  when (eq (at_ yW) 0x8d) <| put yFlags (.bin .or (at_ yFlags) 1),
+                  when (eq (at_ yW) 0x85) <| when (eq (.bin .and (.bin .rsh (at_ yX) 12) 15) 1) <| put yFlags (.bin .or (at_ yFlags) 1),
+                  when (eq (at_ yW) 0x18) <| put yFlags (.bin .or (at_ yFlags) 2)],
+                put yK (at_ yK + 1)]) (lt (at_ yK) (at_ yCopyN))]],
+          comp (lit yCur) (lit yLeaf) (lit yLeaf) 0 0 32,
+          put yLvl 0,
+          when (eq (.bin .and (at_ yIdx) 1) 1) <| put yCarry 1,
+          when (eq (.bin .and (at_ yIdx) 1) 0) <| .all [
+            copy 32 (lit yStack) (lit yCur),
+            put yIdx (at_ yIdx + 1),
+            leafAdvance]],
+        when (ne (at_ yStepCarry) 0) <| .all [
+          must 858 (lt (at_ yLvl) 27),
+          comp (lit yCur) (lit yStack + .bin .lsh (at_ yLvl) 5) (lit yCur),
+          put yLvl (at_ yLvl + 1),
+          put yW (.bin .and (.bin .rsh (at_ yIdx) (at_ yLvl)) 1),
+          when (eq (at_ yW) 1) <| put yCarry 1,
+          when (eq (at_ yW) 0) <| .all [
+            put yX (at_ yLvl),
+            must 858 (lt (at_ yX) 27),
+            copy 32 (lit yStack + .bin .lsh (at_ yX) 5) (lit yCur),
+            put yIdx (at_ yIdx + 1), put yCarry 0,
+            leafAdvance]]],
+      when (ne (.bin .and (at_ yStepPhase) 1) 0) <| .all [
+        when (eq (at_ yStepCarry) 0) <| .all [
+          zero 32 (lit yLeaf),
+          comp (lit yEmpty) (lit yLeaf) (lit yLeaf),
+          copy 32 (lit yCur) (lit yEmpty),
+          put yLvl 0, put yCarry 1],
+        when (eq (at_ yStepCarry) 1) <| .all [
+          put yW (.bin .and (.bin .rsh (at_ yUsed) (at_ yLvl)) 1),
+          when (eq (at_ yW) 1) <| .all [
+            must 858 (lt (at_ yLvl) 27),
+            comp (lit yCur) (lit yStack + .bin .lsh (at_ yLvl) 5) (lit yCur)],
+          when (eq (at_ yW) 0) <| comp (lit yCur) (lit yCur) (lit yEmpty),
+          put yLvl (at_ yLvl + 1),
+          put yW (at_ yLvl),
+          when (ne (at_ yW) (at_ yDepth)) <| put yCarry 2,
+          when (eq (at_ yW) (at_ yDepth)) <| finishTree (lit yCur)],
+        when (eq (at_ yStepCarry) 2) <| .all [
+          comp (lit yEmpty) (lit yEmpty) (lit yEmpty),
+          put yCarry 1]]]]) (ne (at_ yLeft) 0)
+
+/-- Hash a sealed program for so many units (`solana-squared.program/v2`). Accounts: payer (signer), the sealed program, its record, System program. Data: the units. -/
 def program : Stm :=
   let r := at_ yRec
   let s := acct 1
-  let code : E := .bin .lsh (at_ pgN) 3
   .all [
     must 850 (eq (at_ countAt) 4), must 851 (eq ixl 5), isSystem 852 (acct 3), sealedProgram s, put yRec (acct 2),
     put yX (keyDiff r pid aOwner 0),
@@ -70,17 +191,11 @@ def program : Stm :=
       .st .b8 r (hw 0) (.lit recordTag), copy 32 r s (hw rcSealed) (aData + vkDigest), copy 32 r (at_ pgAt) (hw rcKey) 8],
     owned 853 r, must 854 (eq (w8 r aLen) (lit recordLen)), must 855 (eq (w8 r (hw 0)) (.lit recordTag)), same 856 32 r s (hw rcSealed) (aData + vkDigest), same 857 32 r (at_ pgAt) (hw rcKey) 8,
     .unless (eq (w8 r (hw rcDone)) 1) <| .all [
-      -- The front: the label, the key, the version and the entry, and how long the code is, each after its length.
-      put yFront 25, putText (yFront + 8) "solana-squared.program/v1", .st .b8 (lit yFront) 33 32, copy 32 (lit yFront) (at_ pgAt) 41 8, .st .b8 (lit yFront) 73 16, .st .b8 (lit yFront) 81 (at_ pgVer),
-      .st .b8 (lit yFront) 89 (at_ pgEntry), .st .b8 (lit yFront) 97 code, put yRo (at_ pgRoN), put yTotal (lit (frontLen + 8) + code + at_ pgRoN),
-      copy 200 (lit lanes) r 0 (hw rcState), put yLeft (w4 ixd 1), put yDiv (lit prBlock), divOp .div yLeft yLeft yDiv, put yTo (w8 r (hw rcAt)),
-      .unless (eq (at_ yLeft) 0) <| .loop (.all [
-        put sPos 0, put yFrom (at_ yTo), put yTo (at_ yTo + 136), lower yTo yTotal,
-        ofBlock 0 (lit yFront) (lit frontLen), ofBlock (lit frontLen) (at_ pgCode) code, ofBlock (lit frontLen + code) (lit yRo) 8, ofBlock (lit (frontLen + 8) + code) (at_ pgRo) (at_ pgRoN),
-        put yLeft (at_ yLeft - 1),
-        .unless (eq (at_ yTo - at_ yFrom) 136) <| .all [
-          finish fPermute, zero 56 r (hw rcDigest), copy 50 r (lit lanes) (hw rcDigest), .st .b8 r (hw rcDone) 1, put yLeft 0]]) (ne (at_ yLeft) 0),
-      .st .b8 r (hw rcAt) (at_ yTo), .unless (eq (w8 r (hw rcDone)) 1) <| copy 200 r (lit lanes) (hw rcState)]]
+      .sys Vault.sysMemcpy [lit yState, r + lit (hw rcPhase), lit rcStateBytes],
+      put yDone 0, put yLeft (w4 ixd 1), put yDiv (lit prBlock), divOp .div yLeft yLeft yDiv,
+      .unless (eq (at_ yLeft) 0) programLoop,
+      .sys Vault.sysMemcpy [r + lit (hw rcPhase), lit yState, lit rcStateBytes],
+      when (eq (at_ yDone) 1) <| .all [zero 56 r (hw rcDigest), copy 50 r (lit lanes) (hw rcDigest), .st .b8 r (hw rcDone) 1]]]
 
 /-! ## A message goes on -/
 

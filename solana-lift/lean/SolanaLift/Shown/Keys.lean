@@ -80,14 +80,14 @@ def kProfile := g + 368
 def kPrograms := g + 384
 def kRecs := g + 592
 
-/-- A record of a hashed program (`claim_run::Record`), in words: tag, the digest it is sealed under, its key, the sponge, the bytes taken in, whether it is done, the digest. -/
+/-- A record of a hashed program (`claim_run::Record`), in words: tag, sealed digest, key, streaming Merkle state (`rcPhase..rcDone`), whether it is done, and the `solana-squared.program/v2` digest. -/
 def rcSealed := 1
 def rcKey := 5
-def rcState := 9
-def rcAt := 34
-def rcDone := 35
-def rcDigest := 36
-def recordLen := 8 * 43
+def rcPhase := 9
+def rcDone := 134
+def rcDigest := 135
+def rcStateBytes := 8 * (rcDone - rcPhase)
+def recordLen := 8 * 142
 
 /-- Program `i` of the ledger is the one of record `i`. -/
 def takeProgram (i : Nat) : Stm := .unless (le (at_ kRecs) (lit i)) <|

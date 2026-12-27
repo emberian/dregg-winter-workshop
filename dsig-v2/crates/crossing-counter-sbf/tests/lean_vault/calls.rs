@@ -148,7 +148,7 @@ fn the_ledger_says_whose_accounts_cross() {
     assert_eq!(b.send(&[], accounts.clone(), keys, &[]), Err(Some(783)));
     // Claims of another vault, a program under another seal, less rent; another program sealed, another version, entry, code and read-only data.
     let end = b.get(&SEALED).data.len() - 9;
-    for (k, at, check) in [(CLAIMS, 40, 782), (CLAIMS, 8 * 454, 789), (SEALED, 72, 787), (SEALED, 40, 789), (SEALED, 96, 788), (SEALED, 128, 792), (SEALED, 136, 799), (SEALED, 160, 802)] {
+    for (k, at, check) in [(CLAIMS, 40, 782), (CLAIMS, 8 * 454, 789), (SEALED, 72, 787), (SEALED, 40, 789), (SEALED, 96, 788), (SEALED, 128, 792), (SEALED, 136, 799), (SEALED, 160, 792), (SEALED, 168, 802)] {
         let whole = b.get(&k);
         let mut d = whole.data.clone();
         d[at] ^= 1;
