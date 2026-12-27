@@ -976,6 +976,11 @@ def work(v):
             return at, 0
     try:
         want = req["at"] and I.git("rev-parse", "-q", "--verify", f"{req['at']}^{{commit}}", ok=True).strip()
+        # Whoever lands a change asks about its parent seconds after that was pushed, and main comes to this machine by a feed.
+        until = time.time() + 90
+        while req["at"] and not want and time.time() < until:
+            time.sleep(3)
+            want = I.git("rev-parse", "-q", "--verify", f"{req['at']}^{{commit}}", ok=True).strip()
         if req["at"] and not want:
             raise RuntimeError(f"--at {req['at']}: not a commit of origin/main that this service has seen")
         if want and want != at:
