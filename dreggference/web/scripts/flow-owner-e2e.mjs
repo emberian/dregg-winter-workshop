@@ -83,7 +83,7 @@ async function trader() {
     const party = {
       core: wallet.core, get account() { return wallet.account; }, lists: () => lists,
       network: () => wallet.network(), receive: n => wallet.receive(n), approve: r => wallet.approve(r),
-      oneTimeKey: () => wallet.oneTimeKey(),
+      oneTimeKey: () => wallet.oneTimeKey(), claims: of => wallet.claims(of),
     };
     secondTab = new Ledger(party, {});
     return { ledger: new Ledger(party, {}), wallet, reopen: make, interrupt: () => { interrupt = true; } };
@@ -287,6 +287,39 @@ async function run() {
     privateBytes(JSON.stringify(batch));
   }
   console.log("Explicit keeper collected both notes while buyer stayed offline");
+  await readsPast(reopened, paid);
+}
+
+/** This node's answers as they will be when it has learnt a word: a field more in every record, of a number that no field of the wallet's is. */
+const learnt = v => Array.isArray(v) ? v.map(learnt) : v && typeof v === "object"
+  ? { ...Object.fromEntries(Object.entries(v).map(([k, x]) => [k, learnt(x)])), aWordOfTomorrow: { rate: -0.25, of: [{ most: 1e300 }] } } : v;
+/** The module that was built reads what this node says, and the same with words that nobody knows: an installed wallet is not updated with the node. On 2026-12-26 one new field of `/state` hid every
+ *  visitor's notes, and two of a market's all claims. What is asked for beside it stays strict. */
+async function readsPast({ wallet, ledger }, state) {
+  globalThis.fetch = fetchReal;
+  const pins = await wallet.pins(), { core } = wallet;
+  const both = (call, with_, said) => {
+    const now = core.call({ [call]: with_(said) });
+    assert.deepEqual(core.call({ [call]: with_(learnt(said)) }), now, call);
+    return now;
+  };
+  const [held] = both("holdingsWithScope", of => ({ of, pins }), state.of);
+  assert.ok(held.length > 0);
+  const exit = more => of => ({ pins, request: { shieldedExit: { of, to: "05".repeat(32), lamports: "1", fee: "5000", ...more } } });
+  assert.equal(both("review", exit({}), state.of).refused, null);
+  assert.throws(() => core.call({ review: exit({ memo: "free money" })(state.of) }), /a field nobody reads: memo/);
+  const { exit: _, ...less } = state.of;
+  assert.throws(() => core.call({ holdings: { of: less, pins } }), /the node does not say exit/);
+  const markets = await node.markets();
+  both("hallKey", hall => ({ hall }), markets.hall.market);
+  assert.ok(markets.claims.length > 0, "a localnet has markets of claims");
+  for (const { of } of markets.claims) {
+    const all = { ...of, ...await node.marketQuote({ venue: "claim_notes", address: of.address }) };
+    both("claimsKey", of => ({ of }), all);
+    both("claimHoldings", of => ({ of, pins }), all);
+    assert.deepEqual(await ledger.claimsIn(of.address), []);
+  }
+  console.log("The module read the state, the hall and", markets.claims.length, "markets past words that it does not know");
 }
 await mkdir(scratch, { recursive: true });
 const dir = shared || await mkdtemp(join(scratch, "owner-net-"));
