@@ -22,9 +22,14 @@ def say(line):
 
 
 def main_tip():
-    # FETCH_HEAD is shared with every other fetch in the checkout.
-    git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', 'main')
-    return git('rev-parse', '--verify', 'origin/main^{commit}').decode().strip()
+    # Neither FETCH_HEAD nor the tracking ref belongs to this caller. A concurrent
+    # fetch can even make Git fail while updating refs/remotes/origin/main.
+    line = git('ls-remote', '--exit-code', 'origin', 'refs/heads/main')
+    oid = line.decode().split()[0]
+    if subprocess.run(['git', 'cat-file', '-e', oid + '^{commit}'], stderr=subprocess.DEVNULL).returncode:
+        git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', 'main')
+        git('cat-file', '-e', oid + '^{commit}')
+    return oid
 
 
 def lane_files(name, root):
@@ -175,6 +180,8 @@ def result(rc, log, engine, tests=()):
     for i, line in enumerate(lines):
         if 'build failed' in line or 'could not compile' in line or line.startswith(('lb:', 'check:')):
             continue
+        if m := re.match(r'^(.*?): line (\d+): (.*syntax error.*)', line):
+            return 1, f'{m[1]}:{m[2]} {m[3]}'
         if ERR.search(line):
             excerpt = lines[max(0, i-2):i+10]
             loc = LOC.search('\n'.join(lines[i:i+10])) or LOC.search('\n'.join(excerpt))
@@ -216,10 +223,23 @@ def run(argv, engine, log, tests=()):
             if line.startswith('lb: lane '):
                 say(line.split(', base ')[0] + ' (preparing the candidate)')
             if line.startswith(('lb: every box', 'lb: exit ', 'check: ticket ', 'check: asked on ', 'change: run ',
-                                'check-artifacts ', 'test result:', 'check: green in', 'check: red in')):
+                                'check-artifacts ', 'test result:')):
                 say(line.rstrip()[:350])
     say(f'log {log}')
     return result(p.returncode, ''.join(lines), engine, tests)
+
+
+def expected(job):
+    """Exact names, including top-level tests and tests with an environment."""
+    a = job.args
+    if '--exact' not in a:
+        return ()
+    if a[0] == 'test':
+        return a[5 if a[3:4] == ('--features',) else 3:a.index('--')]
+    if a[:2] == ('cargo', 'test'):
+        start = a.index('--') + 1
+        return a[start:next(i for i in range(start, len(a)) if a[i].startswith('-'))]
+    return ()
 
 
 def pool(tmp, parent, rev, jobs, lane, log):
@@ -233,10 +253,17 @@ def pool(tmp, parent, rev, jobs, lane, log):
            f'git apply --cached --whitespace=nowarn {prefix}/delta',
            f'test "$(git hash-object -w -t commit --stdin < {prefix}/commit)" = {rev}',
            f'test "$(git write-tree)" = "$(git rev-parse {rev}^{{tree}})"',
-           f'git diff --binary --full-index --no-renames HEAD {rev} | git apply --allow-empty --whitespace=nowarn',
-           f'git diff --exit-code --stat {rev} --',
-           f'git update-ref --no-deref HEAD {rev}',
-           'echo change: candidate ready']
+           ]
+    gate_only = all(j.args[0] == 'scripts/check-artifacts' for j in jobs)
+    if gate_only:
+        # The gate reads its commit alone. Avoid rewriting the warm source tree
+        # and checking every file a second time after a fast-forward race.
+        cmd.append(f'git show {rev}:scripts/check-artifacts > {prefix}/checker')
+    else:
+        cmd += [f'git diff --binary --full-index --no-renames HEAD {rev} | git apply --allow-empty --whitespace=nowarn',
+                f'git diff --exit-code --stat {rev} --',
+                f'git update-ref --no-deref HEAD {rev}']
+    cmd.append('echo change: candidate ready')
     quick, npm = True, set()
     for job in jobs:
         if job.args[0] in ('cargo', 'scripts/emit-all') or (job.args[0] == 'lake' and len(job.args) > 4):
@@ -247,18 +274,36 @@ def pool(tmp, parent, rev, jobs, lane, log):
                 cmd.append(f'(cd {d} && if test -f package-lock.json; then npm ci --ignore-scripts --no-fund --no-audit; fi)')
                 npm.add(d)
         command = shlex.join((('env', *job.env) if job.env else ()) + job.args)
+        if gate_only:
+            command = f'python3 {prefix}/checker {rev}'
         cmd += ['echo ' + shlex.quote('change: run ' + str(job)), f'(cd {shlex.quote(job.cwd)} && {command})']
     overlay = tmp / 'overlay' / prefix
     overlay.mkdir(parents=True, exist_ok=True)
     for f in ('delta', 'commit'):
         (overlay / f).write_bytes((tmp / f).read_bytes())
     argv = ['lb', 'run', '--lane', workspace, '--overlay', str(tmp / 'overlay')]
-    tests = [name for j in jobs if j.args[:2] == ('cargo', 'test') and '--exact' in j.args
-             for name in j.args[j.args.index('--')+1:] if not name.startswith('-') and '::' in name]
+    tests = [name for j in jobs for name in expected(j)]
     answer = run(argv + (['--quick'] if quick else []) + ['--', '\n'.join(cmd)], 'lb', log, tests)
     # Only release a completed call. A lost connection can still have a live waiter.
-    if 'lb: exit ' in log.read_text():
-        subprocess.run(['lb', 'drop', '--lane', workspace], stdout=subprocess.DEVNULL)
+    transcript = log.read_text()
+    if answer[0] == 0:
+        if transcript.count('\nchange: run ') != len(jobs):
+            answer = 2, 'incomplete pool output'
+        if any(j.args[0] == 'scripts/check-artifacts' for j in jobs) and not re.search(
+                r'^check-artifacts ' + rev[:7] + r'[a-f0-9]*: .* 0 to fix$', transcript, re.M):
+            answer = 2, 'artifact verdict missing for ' + rev[:12]
+        if any(j.args[:2] == ('node', '--test') for j in jobs) and not re.search(
+                r'^(?:ℹ|#) pass [1-9]\d*$', transcript, re.M):
+            answer = 2, 'missing Node test count'
+    if re.search('^lb: exit ', transcript, re.M):
+        # lb may have prepared a second private copy for a spill. Only drop
+        # workspaces of this single, completed invocation.
+        hosts = set(re.findall(r'^lb: (?:lane [^ ]+ on |exit \d+ in \d+s \(on )([\w.-]+)', transcript, re.M))
+        if len(hosts) > 1:
+            for host in hosts:
+                subprocess.run(['lb', 'drop', '--lane', workspace, '--box', host], stdout=subprocess.DEVNULL)
+        else:
+            subprocess.run(['lb', 'drop', '--lane', workspace], stdout=subprocess.DEVNULL)
     return answer
 
 
@@ -271,8 +316,7 @@ def check(tmp, lane, parent, tree, jobs, logs):
     def desk():
         for i, job in enumerate(desk_jobs):
             args = list(job.args)
-            start = 5 if args[3:4] == ['--features'] else 3
-            tests = args[start:args.index('--')] if args[0] == 'test' and '--exact' in args else []
+            tests = expected(job)
             argv = [sys.executable, '-B', 'scripts/check.py', args[0], '--lane', lane, '--at', parent,
                     '--patch', str(tmp / 'delta'), *args[1:]]
             answer = run(argv, 'desk', logs / f'desk-{i}.log', tests)
@@ -332,7 +376,7 @@ def execute(args):
         tmp = Path(scratch)
         msg = tmp / 'message'
         msg.write_text((args.message or 'Update ' + ', '.join(sorted(edits))[:120]) + '\n')
-        for attempt in range(8):
+        for attempt in range(12):
             tree, changed = candidate(tmp, parent, before, edits, msg)
             rev = tree.commit
             say(f'main {parent[:12]}, candidate {rev[:12]}\n' + '\n'.join('  ' + f for f in sorted(changed)))
@@ -357,10 +401,13 @@ def execute(args):
                 return status, reason or f'checked {rev[:12]} on {parent[:12]}'
             if any(read(sources[f]) != value for f, value in inputs.items()):
                 raise ValueError('an input changed during the check. Nothing pushed')
+            say(f'pushing {rev[:12]} to origin/main')
             push = subprocess.run(['git', 'push', '--porcelain', 'origin', rev + ':refs/heads/main'],
                                   capture_output=True, text=True)
+            (logs / 'push.log').write_text(push.stdout + push.stderr)
             if push.returncode == 0:
                 return 0, 'landed ' + rev + ' on origin/main'
+            say(f'push log {logs / "push.log"}')
             tip = main_tip()
             if subprocess.run(['git', 'merge-base', '--is-ancestor', rev, tip]).returncode == 0:
                 return 0, 'landed ' + rev + ' on origin/main'
@@ -369,7 +416,7 @@ def execute(args):
             before, parent = Tree(parent), tip
             # Reapply only the checked delta to the new parent, never read the shared index.
             edits = {f: tree.files.get(f) for f in changed}
-        raise ValueError('main moved eight times. Last candidate ' + rev)
+        raise ValueError('main advanced on twelve pushes. Last candidate ' + rev)
 
 
 def main(argv):

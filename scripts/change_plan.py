@@ -205,10 +205,10 @@ def target_args(target):
     return ('--' + kind,) + ((name,) if name else ())
 
 
-def cargo_test(crate, target, features, env, args, names):
+def cargo_test(crate, target, features, env, args, names, exact=True):
     flags = ('--features', features) if features else ()
     opts = tuple(shlex.split(args))
-    if '--exact' not in opts:
+    if exact and '--exact' not in opts:
         opts += ('--exact',)
     if env:
         pkg = ('--manifest-path', crate[5:] + '/Cargo.toml') if crate.startswith('path:') else ('-p', crate)
@@ -266,6 +266,43 @@ def web(tree, files, gates):
             raise ValueError('no web gate for ' + f)
 
 
+def added(tree, base, path):
+    diff = git('diff', '--no-ext-diff', '--no-renames', '-U0', base, tree.commit, '--', path)
+    for line in diff.decode().splitlines():
+        if line.startswith('+') and not line.startswith(('+++ ', '+#', '+name\t')) and line[1:].strip():
+            yield tuple('' if x == '-' else x for x in line[1:].split('\t'))
+
+
+def added_gates(tree, base, jobs, scripts):
+    """A new row must exercise a test. Do not repeat a filter covered by an exact selection."""
+    for lane, crate, target, features, filters, grade, env, args in added(tree, base, GATES):
+        if crate.startswith('tree:'):
+            d = crate[5:].split(',')[0]
+            if target in ('node', 'browser'):
+                for pattern in shlex.split(filters):
+                    matches = [f for f in tree.files if f.startswith(d + '/') and Path(f[len(d)+1:]).match(pattern)]
+                    if not matches:
+                        raise ValueError(f'{lane} has no script matching {pattern}')
+                    scripts.update(matches)
+            elif target == 'tsc':
+                jobs.append(Job('lb', ('node', 'node_modules/typescript/bin/tsc', '--noEmit'), d, npm=True))
+            elif target == 'forge' and filters:
+                jobs.append(Job('lb', ('forge', 'test', '--match-contract', '^(' + '|'.join(filters.split()) + ')$'), d))
+            else:
+                raise ValueError(f'no narrow runner for {lane} {target}')
+            continue
+        if not filters or target == 'all':
+            raise ValueError(f'{lane} needs a focused target and filter')
+        names = set()
+        for j in jobs:
+            if j.args[:3] == ('test', crate, target) and '--exact' in j.args:
+                start = 5 if j.args[3:4] == ('--features',) else 3
+                names.update(j.args[start:j.args.index('--')])
+        remaining = [f for f in filters.split() if not any(n == f if '--exact' in args else f in n for n in names)]
+        if remaining:
+            jobs.append(cargo_test(crate, target, features, env, args, remaining, exact=False))
+
+
 def plan(tree, base, paths):
     jobs, notes, leans, crates, scripts = [], [], set(), defaultdict(set), set()
     meta = tree.texts([GATES, ARTS])
@@ -304,11 +341,25 @@ def plan(tree, base, paths):
         jobs.extend(lean(tree, leans, rows, notes))
     for d, files in crates.items():
         jobs.extend(rust(tree, base, d, files, gates, notes))
+    if GATES in paths:
+        added_gates(tree, base, jobs, scripts)
     if scripts:
         jobs.extend(web(tree, scripts, gates))
     # A freshly generated file must reach its consumer in the same workspace.
-    if any(j.args[0] == 'scripts/emit-all' for j in jobs):
-        jobs = [j for j in jobs if j.engine == 'lb'] + [pool_cargo(j) for j in jobs if j.engine == 'desk']
+    emit = {j.args[1] for j in jobs if j.args[0] == 'scripts/emit-all'}
+    if ARTS in paths:
+        emit.update(r[0] for r in added(tree, base, ARTS))
+    for name, kind, d, command, args, outputs, cap, after in rows:
+        if kind == 'cmd' and any(
+                (d in crates and f.startswith(d + '/src/')) or
+                (f.startswith('scripts/') and f in command + ' ' + args) or
+                ('/examples/' in f and '--example ' + Path(f).stem in command + ' ' + args)
+                for f in paths):
+            emit.add(name)
+    if emit:
+        notes.append('emitting ' + ', '.join(sorted(emit)) + ' before consumers')
+        jobs = [j for j in jobs if j.args[0] == 'lake'] + [Job('lb', ('scripts/emit-all', *sorted(emit)))] + [
+            pool_cargo(j) if j.engine == 'desk' else j for j in jobs if j.args[0] not in ('lake', 'scripts/emit-all')]
     return list(dict.fromkeys(jobs)), notes
 
 

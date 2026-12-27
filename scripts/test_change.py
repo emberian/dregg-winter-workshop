@@ -32,6 +32,19 @@ class Verdict(unittest.TestCase):
         self.assertEqual(c.result(0, log, 'desk', ['m::a'])[0], 0)
         self.assertEqual(c.result(0, log, 'desk', ['m::a', 'm::b'])[0], 2)
 
+    def test_bare_names_and_env_gates(self):
+        a = Job('lb', ('cargo', 'test', '--locked', '-p', 'pkg', '--lib', '--', 'top', 'm::two', '--exact'))
+        log = 'change: candidate ready\nchange: run cargo test\ntest m::two ... ok\nlb: END 0'
+        self.assertEqual(c.expected(a), ('top', 'm::two'))
+        self.assertEqual(c.result(0, log, 'lb', c.expected(a)), (2, 'missing passing test top'))
+        b = Job('desk', ('test', 'pkg', 'lib', 'top', '--', '--exact'))
+        self.assertEqual(c.expected(b), ('top',))
+
+    def test_shell_syntax_is_red(self):
+        rc, text = c.result(1, 'change: candidate ready\nrun.sh: line 2: syntax error near unexpected token\nlb: END 1', 'lb')
+        self.assertEqual(rc, 1)
+        self.assertIn('run.sh:2', text)
+
     def test_registry_neighbors(self):
         rows = b'a\nb\nc\n'.splitlines(True)
         self.assertEqual(c.registry(GATES, rows, [*rows, b'x\n'], [*rows, b'y\n']), b'a\nb\nc\ny\nx\n')
@@ -107,6 +120,7 @@ class Candidate(unittest.TestCase):
         def builder(tmp, name, parent, tree, jobs, logs):
             checked.append(tree.commit)
             self.assertIn(Job('lb', ('scripts/check-artifacts', tree.commit)), jobs)
+            self.assertEqual(len(jobs), 1)
             if len(checked) == 1:
                 git('push', '-q', 'origin', other.commit + ':refs/heads/main')
             return 0, ''
@@ -146,6 +160,20 @@ class Candidate(unittest.TestCase):
         tree, _ = self.make(files)
         jobs, _ = plan(tree, old.commit, {'a/src/tests.rs'})
         self.assertEqual(jobs, [Job('desk', ('test', 'pkg', 'lib', '--features', 'fancy', 'tests::one', '--', '--exact'))])
+
+    def test_new_gate_runs_the_registered_filter(self):
+        tree, _ = self.make({GATES: 'demo\tpkg\tlib\t-\tmy_test\tlight\t-\t--exact\n'})
+        jobs, _ = plan(tree, self.base, {GATES})
+        self.assertIn(Job('desk', ('test', 'pkg', 'lib', 'my_test', '--', '--exact')), jobs)
+
+    def test_new_emitter_precedes_consumer(self):
+        files = {ARTS: 'job\tcmd\t.\twrite\t-\tgen.bin\t1\t-\n',
+                 'a/Cargo.toml': '[package]\nname="pkg"',
+                 'a/src/lib.rs': 'pub fn answer() -> usize { 42 }'}
+        tree, _ = self.make(files)
+        jobs, _ = plan(tree, self.base, {ARTS, 'a/src/lib.rs'})
+        self.assertEqual(jobs[0].args, ('scripts/emit-all', 'job'))
+        self.assertIn(Job('lb', ('cargo', 'check', '--locked', '-p', 'pkg', '--lib')), jobs)
 
     def test_web_import(self):
         tree, _ = self.make({'web/a.ts': 'export const x = 1',
