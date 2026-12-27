@@ -860,7 +860,7 @@ impl Journey {
         }
 
         // Wait for L1 to settle the `Op::Flow` clearing batch and confirm `/v1/oblivious/l1-snapshot` advances past it.
-        self.until("L1 to settle the Op::Flow clearing batch", || Ok((self.l1.observe_vault()?.seq > cleared_seq).then_some(())))?;
+        self.until("L1 to settle the Op::Flow clearing batch", || Ok((self.l1.observe_vault()?.seq > cleared_seq || self.ask(&format!("/light/batch/{cleared_seq}"), None)?["settled"] == true).then_some(())))?;
         self.verify_oblivious_l1_snapshot(cleared_seq)?;
         Ok((cleared_seq, clearing_tick))
     }
@@ -906,7 +906,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
     is("bob", j.holds(&bob)?, b + ON - OUT)?;
     j.say(format_args!("bob takes {OUT} out to L1, in batch {last}"));
 
-    j.until("L1 to settle the batch", || Ok((j.l1.observe_vault()?.seq > last).then_some(())))?;
+    j.until("L1 to settle the batch", || Ok((j.l1.observe_vault()?.seq > last || j.ask(&format!("/light/batch/{last}"), None)?["settled"] == true).then_some(())))?;
     if !j.paid(last)?.1.iter().any(is_his) {
         return Err("the batch pays bob nothing".into());
     }
@@ -915,10 +915,10 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
     j.until("L1 to pay bob", || {
         let Some(all) = j.l1.settled_with(last, |n| j.paid(n))? else { return Ok(Some(())) };
         let index = all.own.clone().find(|i| is_his(&all.exits[*i])).ok_or("the settlement pays bob nothing")?;
-        if !j.l1.unclaimed(all.first, all.exits.len())?.contains(&index) {
+        if !j.l1.unclaimed(all.outbox, all.exits.len())?.contains(&index) {
             return Ok(Some(()));
         }
-        j.l1.execute_action(&L1Action::ClaimExit { first: all.first, exits: all.exits, index }).map(|_| None)
+        j.l1.execute_action(&L1Action::ClaimExit { first: all.outbox, exits: all.exits, index }).map(|_| None)
     })?;
     let now = j.l1.balance(&to)?;
     if now < was + OUT {

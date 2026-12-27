@@ -992,7 +992,7 @@ fn native_payout<'a>(lands_accounts: bool, exit: &Exit, accounts: &'a BTreeMap<[
 pub(crate) fn pay_exits<R: L1Rpc>(batch: &PreparedPayout<'_, R>, accounts: &BTreeMap<[u8; 32], Held>, lamports_only: bool) -> Result<(), String> {
     let (l1, all) = (batch.client(), batch.payout());
     let (first, exits) = (all.first, &all.exits);
-    let mut left = l1.unclaimed(first, exits.len())?;
+    let mut left = l1.unclaimed(all.outbox, exits.len())?;
     if lamports_only {
         left.retain(|i| matches!(exits[*i].kind, VALUE | BACK));
     }

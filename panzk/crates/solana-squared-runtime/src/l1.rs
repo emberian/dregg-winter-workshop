@@ -294,9 +294,13 @@ impl L1VaultSnapshot {
     }
 }
 
-/// Batches that L1 settled at once, and what all of them pay, in order.
+/// All exits paid by one settlement, in order. Custody records bind
+/// exits but omit header numbers. In that case first..=last is the
+/// range common to every matching placement of those exits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Payout {
+    /// Settlement record address index. Custody counts one per proof.
+    pub outbox: u64,
     pub first: u64,
     pub last: u64,
     pub exits: Vec<Exit>,
@@ -1633,8 +1637,110 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(account)
     }
 
-    /// The batches that L1 settled at once with batch `seq`, and what they all pay, while any of that is still to be claimed: L1 closes the record when it is not. `batch` gives a batch's header and
-    /// what it pays. The record is at the number of the first of them, and has the digest of the last one's header.
+    /// The custody vault counts proofs. Its live outboxes are indexed by
+    /// that counter, while headers count batches. Recover a payout only if
+    /// the ordered leaves reproduce an actual outbox of this vault.
+    fn custody_payout(
+        &self, seq: u64, mut batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>,
+    ) -> Result<Option<PreparedPayout<'_, R>>, String> {
+        const WIDTH: u64 = 1 << crate::quorum_seat::MOST_LEVEL;
+        let h = self.head()?;
+        if seq >= h.batch.saturating_mul(WIDTH) { return Err(format!("batch {seq} is not settled")); }
+        let mut seen = BTreeMap::new();
+        let mut get = |n| -> Result<(Header, Vec<Exit>), String> {
+            if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(n) {
+                let (header, exits) = batch(n)?;
+                if header.seq != n || header.instance != self.vault_address {
+                    return Err("a header of another batch or vault".into());
+                }
+                e.insert((header, exits));
+            }
+            Ok(seen[&n].clone())
+        };
+        let (asked, own) = get(seq)?;
+        let at_head = |b: &Header| b.post_state[..32] == h.state && b.inbox == h.consumed;
+        let last_header = if seq >= h.batch - 1 && at_head(&asked) { seq } else {
+            // The first h.batch headers must exist. With only singleton
+            // settlements this first probe identifies the exact record.
+            let mut n = h.batch - 1;
+            loop {
+                if at_head(&get(n)?.0) { break n; }
+                n += 1;
+                if n >= h.batch.saturating_mul(WIDTH) { return Err("vault state missing from the batch history".into()); }
+            }
+        };
+        if seq > last_header { return Err(format!("batch {seq} is not settled")); }
+        if own.is_empty() { return Ok(None); }
+        let extra = last_header + 1 - h.batch;
+        // A settlement covering seq is at most seq and at least floor(seq / WIDTH).
+        // Read the newest addresses first, stopping at the first matching tree.
+        let mut end = h.batch.min(seq + 1);
+        let floor = if seq == last_header { h.batch - 1 } else { (seq / WIDTH).max(seq.saturating_sub(extra)) };
+        while end > floor {
+            let start = end.saturating_sub(MOST_ACCOUNTS as u64).max(floor);
+            let keys: Vec<_> = (start..end).rev().map(|i| self.record(vault::OUTBOX_V3_SEED, i)).collect();
+            let records = self.rpc.accounts(&keys)?;
+            if records.len() != keys.len() { return Err("incomplete outbox response".into()); }
+            for (id, a) in (start..end).rev().zip(records) {
+                let Some(a) = a else { continue };
+                if a.owner != self.program_id { return Err("wrong outbox owner".into()); }
+                let r = vault::BatchOutboxV3::from_bytes(&a.data).ok_or("invalid outbox")?;
+                // A V3 outbox binds the leaves but no batch numbers. Check
+                // every possible placement of this record, including ones
+                // that do not contain the requested batch.
+                let mut found: Option<PreparedPayout<'_, R>> = None;
+                let mut other = false;
+                for level in 0..=crate::quorum_seat::MOST_LEVEL {
+                    let len = 1u64 << level;
+                    if len > extra + 1 { break; }
+                    let from = id;
+                    let to = id.saturating_mul(WIDTH).min(id + extra + 1 - len);
+                    for first in (from..=to).rev() {
+                        let last = first.checked_add(len - 1).ok_or("span overflow")?;
+                        let later = h.batch - id - 1;
+                        if last > last_header || !(later..=later.saturating_mul(WIDTH)).contains(&(last_header - last)) { continue }
+                        let mut all = Payout { first, last, outbox: id, own: 0..0, exits: vec![] };
+                        let mut prior: Option<Header> = None;
+                        for n in first..=last {
+                            let (b, exits) = get(n)?;
+                            if prior.is_some_and(|p| p.post_state != b.prev_state || p.epoch != b.epoch) { break }
+                            if n == seq { all.own = all.exits.len()..all.exits.len() + exits.len(); }
+                            all.exits.extend(exits);
+                            if all.exits.len() as u64 > r.exits_count { break }
+                            prior = Some(b);
+                        }
+                        if prior.is_none_or(|b| b.seq != last || id + 1 == h.batch && !at_head(&b))
+                            || all.exits.len() as u64 != r.exits_count { continue }
+                        let tree = clean::payout_tree(&self.vault_address, id, &all.exits)?;
+                        if tree.root() != r.exits_merkle_root { continue }
+                        if all.own.is_empty() {
+                            other = true;
+                        } else if let Some(p) = &mut found {
+                            // Empty neighbours can change the apparent range
+                            // without changing any claim. Keep only the common
+                            // headers. A different leaf index changes the bit.
+                            other |= p.all.own != all.own || p.all.exits != all.exits;
+                            p.all.first = p.all.first.max(first);
+                            p.all.last = p.all.last.min(last);
+                        } else {
+                            found = Some(PreparedPayout { client: self, all, tree: PayoutTree::Clean(tree) });
+                        }
+                    }
+                }
+                if found.is_some() {
+                    if other { return Err("ambiguous batch range for custody outbox".into()); }
+                    return Ok(found);
+                }
+                if extra == 0 || seq == last_header {
+                    return Err("exits do not match the outbox".into());
+                }
+            }
+            end = start;
+        }
+        Ok(None)
+    }
+
+    /// Return the ordered exits and claim record of the settlement covering the requested batch.
     pub fn settled_with(&self, seq: u64, batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>) -> Result<Option<Payout>, String> {
         Ok(self.settled_payout(seq, batch)?.map(|p| p.all))
     }
@@ -1643,13 +1749,7 @@ impl<R: L1Rpc> VaultClient<R> {
         &self, seq: u64, mut batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>,
     ) -> Result<Option<PreparedPayout<'_, R>>, String> {
         if self.clean.is_some() {
-            if seq >= self.head()?.batch { return Err(format!("batch {seq} is not settled")); }
-            let Some(record) = self.outbox(seq)? else { return Ok(None) };
-            let (_, exits) = batch(seq)?;
-            let tree = clean::payout_tree(&self.vault_address, seq, &exits)?;
-            if tree.root() != record.exits_merkle_root || exits.len() as u64 != record.exits_count { return Err("exits do not match the outbox".into()); }
-            let all = Payout { first: seq, last: seq, own: 0..exits.len(), exits };
-            return Ok(Some(PreparedPayout { client: self, all, tree: PayoutTree::Clean(tree) }));
+            return self.custody_payout(seq, batch);
         }
         let from = seq.saturating_sub(vault::MOST_AT_ONCE as u64 - 1);
         let records: Vec<Pubkey> = (from..=seq).rev().map(|n| self.record(vault::BATCH_SEED, n)).collect();
@@ -1661,7 +1761,7 @@ impl<R: L1Rpc> VaultClient<R> {
         }
         // No two have a batch in common, so it is the last of those at or before it, or none.
         let Some((first, record)) = (from..=seq).rev().zip(read).find_map(|(n, a)| Some((n, a.map(|a| a.data).filter(|r| r.len() == vault::BATCH_LEN)?))) else { return Ok(None) };
-        let mut all = Payout { first, last: first, exits: vec![], own: 0..0 };
+        let mut all = Payout { first, outbox: first, last: first, exits: vec![], own: 0..0 };
         for n in first..next.min(first + vault::MOST_AT_ONCE as u64) {
             let (header, exits) = batch(n)?;
             if n == seq {

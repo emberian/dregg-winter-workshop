@@ -633,3 +633,138 @@ fn exercise_decider(scenario: Scenario) {
     assert_eq!(funds(&l) + rent, before);
     assert_eq!(l.head().unwrap().reserve, 12_000_000 - SOL - CALL - ESCAPE);
 }
+
+/// Executable instance of the archive's claim history. Two independent
+/// batches return two deposits. The first claim leaves the other leaf
+/// claimable under the same outbox, without any inbox record to consult.
+/// Execute the custody book, then exercise the L1 receipt with the small
+/// decider circuit used in this module.
+#[test]
+fn archived_claim_after_two_batches_and_an_intervening_claim() {
+    use dsig_solana_wire::claim_run::dg;
+    use panzk_zkvm::solana_squared::step::{Batch, span::Span};
+    use panzk_zkvm::solana_squared::step::closed::{Closed, custody::{Custody, opening}};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = generate_cluster_configs(&KeygenOptions {
+        pool: false, custody: true, execution: L1ExecutionKind::in_room(format!("small:{}", hex::encode([7; 32]))),
+        max_rounds: 1, max_seqs: 4, ticket_bits: 0, tickets: 0, relays: Some(0),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = &mut made.manifest;
+    let circuit = circuit(2, 0);
+    let pin = circuit.key_id(sha256);
+    let p = m.custody.as_mut().unwrap();
+    (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = (pin, [0xe3; 32], [0x5e; 32]);
+    let verifier = vault_program::decider_of(None).unwrap().expect("emit solift/decider");
+    let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
+    let checkpoint = l.head().unwrap();
+    let payer = l.payer().unwrap().pubkey().to_bytes();
+    let mint = m.dregg_mint().unwrap();
+    let source = associated_token_address(&payer, &mint);
+    let tokens = || u64_at(&account(&l, source).data, 64).unwrap();
+    l.rpc.give_dregg(m, &payer, 5_000).unwrap();
+    let to = m.finder_pubkey().unwrap();
+    for amount in [1_200, 2_300] {
+        l.enqueue(Kind::Deposit, to, amount, None, &[], Some((mint, source))).unwrap();
+    }
+    assert_eq!(tokens(), 1_500);
+    let records = l.observe_vault().unwrap().pending_deposits.iter()
+        .map(|d| d.custody_record().unwrap()).collect::<Vec<_>>();
+    let names = opening(&l.vault_address, [0x21; 50]);
+    let returning = |mut b: Batch, i: usize| {
+        let r = &records[i];
+        b.tokens(dg(&to), r.amount, dg(&payer), dg(&mint), r.decimals).unwrap();
+        assert_eq!(b.exits().len(), 1);
+        b
+    };
+    let first = returning(Batch::new(names.instance(), &m.genesis_ledger().unwrap()), 0);
+    let second = returning(Batch::new(names.instance(), first.ledger()), 1);
+    let batches = [&first, &second].map(|b| (ledger_run::bytes(&b.ledger().root()), b.exits().iter().map(Exit::of).collect::<Vec<_>>()));
+    let mut span = Span::new(first);
+    span.push(second).unwrap();
+    let closed = Closed::new(span.into_whole(), names, &[]).unwrap();
+    let exits = records.iter().map(|r| ExitLeaf {
+        mint, amount: r.amount, decimals: r.decimals.into(), recipient: payer, call_hash: [0; 32],
+    }).collect::<Vec<_>>();
+    l.warp_slots(checkpoint.force + 1).unwrap();
+    let post = ledger_run::bytes(&closed.ledger().root());
+    let frame = l.settlement_frame(post, &exits, 2, None).unwrap();
+    let custody = Custody::new(closed, l.vault_address, records, checkpoint.tip, frame.statement.l1_ref_slot).unwrap();
+    assert_eq!(custody.statement(), frame.statement);
+    custody.run().unwrap();
+    let proof = l.prove_decider_settlement(&frame, &circuit, &witness(&frame.bytes())).unwrap();
+    let at = l.verify_external(&proof, DECIDER_STATE, false).unwrap();
+    receipt(&l, at, &proof, pin);
+    l.settle_receipt(at, &frame).unwrap();
+    let settled = l.head().unwrap();
+    assert_eq!((settled.state, settled.consumed, settled.batch), (post, 2, 1));
+    let root = frame.statement.exits_merkle_root;
+    assert_eq!(l.outbox(0).unwrap().unwrap().exits_merkle_root, root);
+    l.claim_exit(0, &exits, 1, Some(source)).unwrap();
+    let held = l.outbox(0).unwrap().unwrap();
+    assert_eq!(held.exits_merkle_root, root);
+    assert!(held.is_claimed(1) && !held.is_claimed(0));
+    assert_eq!(tokens(), 3_800);
+    let read = |n: u64| {
+        let mut header = Header::from_bytes(&[0; vault::HEADER_BYTES]);
+        header.instance = l.vault_address;
+        header.seq = n;
+        header.inbox = n + 1;
+        header.prev_state[..32].copy_from_slice(if n == 0 { &checkpoint.state } else { &batches[0].0 });
+        let (post, xs) = &batches[n as usize];
+        header.post_state[..32].copy_from_slice(post);
+        Ok((header, xs.clone()))
+    };
+    for seq in 0..2 {
+        let paid = l.settled_with(seq, read).unwrap().unwrap();
+        assert_eq!((paid.first, paid.last, paid.outbox), (0, 1, 0));
+        assert_eq!(paid.own, seq as usize..seq as usize + 1);
+        assert_eq!(l.unclaimed(paid.outbox, paid.exits.len()).unwrap(), [0]);
+    }
+    assert!(l.claim_exit(0, &exits, 1, Some(source)).is_err());
+    let mut reversed = exits.clone();
+    reversed.reverse();
+    assert!(l.claim_exit(0, &reversed, 0, Some(source)).is_err());
+    assert_eq!(tokens(), 3_800);
+    l.claim_exit(0, &exits, 0, Some(source)).unwrap();
+    assert_eq!(tokens(), 5_000);
+    assert!(l.outbox(0).unwrap().is_none());
+    assert!(l.claim_exit(0, &exits, 0, Some(source)).is_err());
+
+    // Separately simulate four headers in three settlements. The second
+    // outbox might pay batch 1 or batch 2, depending on whether the first
+    // or last settlement was a double. Equal exits cannot decide this.
+    let mut v = vault::VaultV3::from_bytes(&account(&l, l.vault_address).data).unwrap();
+    v.batch_seq = 3;
+    v.state_root = [4; 32];
+    let xs = &batches[0].1;
+    let record = vault::BatchOutboxV3 {
+        exits_merkle_root: clean::payout_tree(&l.vault_address, 1, xs).unwrap().root(),
+        exits_count: 1, claimed_count: 0, claimed_bitmap: [0; 256], ..held
+    };
+    l.rpc.put(&l.vault_address, &l.program_id, v.to_bytes().to_vec()).unwrap();
+    let key = l.record(vault::OUTBOX_V3_SEED, 1);
+    l.rpc.put(&key.to_bytes(), &l.program_id, record.to_bytes().to_vec()).unwrap();
+    let identical = |n: u64| {
+        let mut header = Header::from_bytes(&[0; vault::HEADER_BYTES]);
+        header.instance = l.vault_address;
+        header.seq = n;
+        header.inbox = v.consumed_seq;
+        header.prev_state[..32].fill(n as u8);
+        header.post_state[..32].fill(n as u8 + 1);
+        Ok((header, xs.clone()))
+    };
+    assert_eq!(l.settled_with(1, identical).unwrap_err(), "ambiguous batch range for custody outbox");
+
+    // If batch 2 is empty, outbox 1 may cover just batch 1 or both
+    // batches. Either way, the leaf and the claim bit for 1 are the same.
+    let empty_next = |n| {
+        let (header, exits) = identical(n)?;
+        Ok((header, if n == 1 { exits } else { vec![] }))
+    };
+    let payout = l.settled_with(1, empty_next).unwrap().unwrap();
+    assert_eq!((payout.outbox, payout.first, payout.last, payout.own), (1, 1, 1, 0..1));
+    assert_eq!(payout.exits, *xs);
+    assert!(l.settled_with(2, empty_next).unwrap().is_none());
+}

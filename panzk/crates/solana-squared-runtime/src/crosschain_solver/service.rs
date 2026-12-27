@@ -611,7 +611,7 @@ impl Solver {
             self.save(&id, "exit", json!(seq))?;
             seq
         };
-        if self.l1.observe_vault()?.seq <= seq {
+        if self.l1.observe_vault()?.seq <= seq && self.node.ask(&format!("/light/batch/{seq}"), None)?["settled"] != true {
             return waits(format!("waiting for exit batch {seq}"));
         }
         let paid = self.l1.settled_with(seq, |n| {
@@ -623,9 +623,9 @@ impl Solver {
             let matches = |&i: &usize| all.exits[i].recipient == to && all.exits[i].lamports() == lamports;
             let mut matching = all.own.clone().filter(matches).peekable();
             matching.peek().ok_or("batch does not contain the requested SOL exit")?;
-            let unclaimed = self.l1.unclaimed(all.first, all.exits.len())?;
+            let unclaimed = self.l1.unclaimed(all.outbox, all.exits.len())?;
             for index in matching.filter(|i| unclaimed.contains(i)) {
-                self.l1.execute_action(&L1Action::ClaimExit { first: all.first, exits: all.exits.clone(), index })?;
+                self.l1.execute_action(&L1Action::ClaimExit { first: all.outbox, exits: all.exits.clone(), index })?;
             }
         }
         Ok(Left { status: format!("SOL exit paid by batch {seq}"), paid: Some(seq) })
