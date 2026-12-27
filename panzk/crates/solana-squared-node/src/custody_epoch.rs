@@ -335,7 +335,7 @@ impl Env {
     /// whoever posts an entry for each settlement would keep the epoch open for good.
     pub fn custody_frame<R: L1Rpc>(&self, l1: &VaultClient<R>, batch: &Assembled) -> Result<Frame, String> {
         let c = self.custody.as_ref().ok_or("no active custody epoch")?;
-        let p = PublicPart::from_bytes(&batch.script.public)?;
+        let p = batch.settlement_public()?;
         self.check_custody_inputs(batch.header.seq, &p)?;
         let frame = batch.settlement_to_sign(l1)?;
         let (h, _) = l1.finalized_custody(None)?;

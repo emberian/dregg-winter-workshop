@@ -5202,6 +5202,12 @@ pub struct Assembled {
 }
 
 impl Assembled {
+    /// Slot, rotation, deposits and ticket selection survive both replay encodings.
+    /// Idle orders may be receipts here. Only `signed_inputs` gives the bytes to seal.
+    pub(crate) fn settlement_public(&self) -> Result<PublicPart, String> {
+        Ok(Idle::read(&self.script.public)?.0)
+    }
+
     fn signed_inputs(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
         match &self.original_inputs {
             Some(b) => Ok(std::borrow::Cow::Borrowed(b)),
@@ -5265,7 +5271,7 @@ impl Assembled {
         if h.instance != l1.vault_address {
             return Err("batch belongs to another vault".into());
         }
-        let (public, _) = Idle::read(&self.script.public)?;
+        let public = self.settlement_public()?;
         let post = *h.post_state.first_chunk::<32>().expect("state");
         let head = l1.head()?;
         match by {
@@ -7338,6 +7344,12 @@ mod tests {
         assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["met"] == json!(false) && r["waits"] == json!(false))), "{:?}", a.results);
         let (_, idle) = Idle::read(&a.script.public).unwrap();
         assert_eq!(idle.orders.values().map(|r| r.at).collect::<Vec<_>>(), [Some(0), Some(1)]);
+        let locked = PublicPart::from_bytes(&a.signed_inputs().unwrap()).unwrap();
+        let settlement = a.settlement_public().unwrap();
+        assert_eq!((settlement.slot, settlement.rotation, settlement.deposits, settlement.open_tickets),
+                   (locked.slot, locked.rotation, locked.deposits, locked.open_tickets));
+        assert_eq!(locked.flow_items, [0, 1]);
+        assert!(settlement.flow_items.is_empty());
         assert!(a.script.public.len() * 5 < a.signed_inputs().unwrap().len());
         assert!(t.state.cleared.is_none() && t.state.pool == before.pool && held(&t.state) == held(&before));
         assert_eq!(before.ledger.fees, t.state.ledger.fees, "an unspent order pays nothing");
