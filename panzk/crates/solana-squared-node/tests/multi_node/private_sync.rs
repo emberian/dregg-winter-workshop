@@ -18,25 +18,24 @@ impl Drop for Hops {
     }
 }
 
-fn provision(dir: &Path, m: &NetworkManifest) -> (Hops, OnionClient) {
-    let door = &m.relays.as_ref().unwrap().door;
-    let mut next = door.addr.clone();
+fn provision(dir: &Path, addr: &str, key: &str, base: u8, turns: u8) -> (Hops, OnionClient) {
+    let mut next = addr.to_owned();
     let mut hops = Hops(Vec::new());
     let credentials = dir.join("tickets");
     fs::create_dir(&credentials).unwrap();
-    let keys = [1u8,2,3].map(|i| public_hex(&WorkerKeypair::from_seed(&[i;32]).public));
+    let keys = [1u8,2,3].map(|i| public_hex(&WorkerKeypair::from_seed(&[base+i;32]).public));
     for i in (1..=3u8).rev() {
         let seed = dir.join(format!("relay-{i}.key"));
-        fs::write(&seed, [i;32]).unwrap();
-        let mint = PqStampMint::keygen_from_seed([20+i;32]);
+        fs::write(&seed, [base+i;32]).unwrap();
+        let mint = PqStampMint::keygen_from_seed([base+20+i;32]);
         let payments = dir.join(format!("allowances-{i}"));
         fs::create_dir(&payments).unwrap();
-        for turn in 0..3u8 {
+        for turn in 0..turns {
             let path = credentials.join(format!("{turn}"));
             fs::create_dir_all(&path).unwrap();
             let pass = mint.issue_epoch_pass(&StampMsg::random(7, i.into(), StampTier::ConveyorEpochPass)).unwrap();
             fs::write(path.join(format!("{i}.pass")), pass.to_bytes()).unwrap();
-            let n = turn*16+i;
+            let n = base+turn*16+i;
             let [tab,id,chain,secret] = [n,n+3,n+6,n+9].map(|x| [x;32]);
             let terms = RelayPayTerms::new(CellClass::Stamped512KiB,1,1).unwrap();
             let open = HopPayer::new([0;32],terms,tab,id,chain,1,secret).unwrap().open();
@@ -62,17 +61,61 @@ fn provision(dir: &Path, m: &NetworkManifest) -> (Hops, OnionClient) {
     fs::write(&config, format!("middle_key_hex={:?}\ncohort=7\ncredentials={:?}\n", keys[1], credentials)).unwrap();
     let route = OnionRoute {
         ingress_addr: next, ingress_key_hex: keys[0].clone(), egress_addr: String::new(), egress_key_hex: keys[2].clone(),
-        node_addr: door.addr.clone(), node_key_hex: door.key_hex.clone(),
+        node_addr: addr.to_owned(), node_key_hex: key.to_owned(),
     };
     (hops, OnionClient::with_compact_route(route, &config).unwrap())
 }
 
+/// A clean light node follows the ledger independently. It receives just one
+/// detection capability and has its own worker key and three paid stations.
+fn mirror(n: &Net, seq: u64, index: usize, epoch: u64, capability: &[u8]) -> Vec<u8> {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let base = 64 * (index as u8 + 1);
+    let seed = [base+4; 32];
+    let key = public_hex(&WorkerKeypair::from_seed(&seed).public);
+    let cap = dir.join("capability");
+    fs::write(&cap, [&epoch.to_le_bytes()[..], capability].concat()).unwrap();
+    let worker = dir.join("worker.key");
+    fs::write(&worker, seed).unwrap();
+    let free = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let (http, onion) = (free(), free());
+    let url = format!("http://{}/state", http.local_addr().unwrap());
+    let addr = onion.local_addr().unwrap().to_string();
+    let path = dir.join("mirror.toml");
+    RoleConfig {
+        bind_addr: http.local_addr().unwrap().to_string(),
+        wal_dir: dir.join("wal"),
+        onion_bind_addr: Some(addr.clone()),
+        onion_key_file: Some(worker),
+        relayer: None,
+        ..RoleConfig::load(n.of.dir.join("light-client.toml")).unwrap()
+    }.save(&path).unwrap();
+    drop((http, onion));
+    let mut node = Hops(vec![Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+        .env("SSQ_FMD_CAPABILITY", cap).args(["node", "--config"]).arg(path).spawn().unwrap()]);
+    until("mirror following the certified tip", || {
+        assert!(node.0[0].try_wait().unwrap().is_none(), "mirror stopped");
+        let state: Value = serde_json::from_reader(ureq::get(&url).call().ok()?.into_reader()).ok()?;
+        (num(&state["ok"]["batches"]) == seq).then_some(())
+    });
+    let (_stations, client) = provision(dir, &addr, &key, base, 2);
+    let filter = |m: usize| client.call(&OnionRequest {
+        post: false, target: format!("/sync/fmd/{m}/{epoch}"), body: vec![],
+    }).unwrap();
+    assert_ne!(filter((index+1)%3).0, 200, "one worker must never serve a second mirror");
+    let (status, bits) = filter(index);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bits));
+    bits
+}
+
 #[test]
 fn certified_read_and_renew_over_three_relays() {
-    let n = Net::up(L1ExecutionKind::in_room("open"));
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
     assert_eq!(n.status()["settled_by"], "proof");
     let dir = tempfile::tempdir().unwrap();
-    let (_hops, client) = provision(dir.path(), n.m());
+    let door = &n.m().relays.as_ref().unwrap().door;
+    let (_hops, client) = provision(dir.path(), &door.addr, &door.key_hex, 0, 4);
     let call = |path: &str, body: Vec<u8>| {
         let (status, data) = client.call(&OnionRequest { post: !body.is_empty(), target: path.into(), body }).unwrap();
         assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&data));
@@ -110,7 +153,8 @@ fn certified_read_and_renew_over_three_relays() {
         }
     });
     n.settled_root();
-    let state = n.get("/state");
+    let state: Value = serde_json::from_slice(&call("/state", vec![])).unwrap();
+    let state = &state["ok"];
     let of = &state["of"];
     let digest = |v: &Value| <[u8;32]>::try_from(unhex(v)).unwrap();
     let leaves: Vec<_> = of["leaves"].as_array().unwrap().iter().map(digest).collect();
@@ -119,6 +163,8 @@ fn certified_read_and_renew_over_three_relays() {
         sync::Entry::new(&digest(&v["commitment"]), num(&v["leafIndex"]), &unhex(&v["ciphertext"]),
             &unhex(&v["body"]).try_into().unwrap(), None).unwrap()
     }).collect::<Vec<_>>();
+    let replies: Vec<_> = secret().detection_keys().iter().enumerate()
+        .map(|(i, k)| mirror(&n, num(&state["batches"]), i, epoch, &k.to_bytes()[..])).collect();
     let root: Value = serde_json::from_slice(&call("/sync/root", vec![])).unwrap();
     let cert = &root["ok"];
     let pin = sync::snapshot(&vault, epoch, num(&state["batches"]), &leaves, &spent, &entries);
@@ -126,7 +172,6 @@ fn certified_read_and_renew_over_three_relays() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     assert_eq!(light::note_archive(&n.m().handoff().unwrap().to_bytes(), now, &unhex(&cert["certificate"]),
         |minute| sync::witness(&pin, minute)), Some(vault));
-    let replies: Vec<_> = secret().detection_keys().iter().map(|k| sync::pack(k, &sync::filter(k, pin, &entries))).collect();
     let selected = sync::candidates(&secret(), pin, &vault, epoch, &entries, &replies.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
     assert_eq!(selected.len(), 1);
     let rows: Vec<_> = entries.into_iter().map(|e| e.row).collect();
