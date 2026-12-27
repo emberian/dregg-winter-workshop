@@ -846,6 +846,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/venues/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_closing.digest
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_closing.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_contract.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_contract.digest
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/orders/header.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/wallet-authority/header.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/lob-personal/header.txt
@@ -1295,6 +1297,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/zklean_slbc_upgrade_proofs.export
 /panzk/crates/panzk-zkvm/artifacts/zklean_vaultfloor.zlface
 /panzk/crates/panzk-zkvm/artifacts/zklean_vaultfloor.zlnames
+/panzk/crates/panzk-zkvm/artifacts/zklean_ratchet_proofs.export
 /panzk/crates/panzk-zkvm/artifacts/zklean_vaultfloor_dead_weak.zlpub
 /panzk/crates/panzk-zkvm/artifacts/zklean_bounty_back_weak.zlpub
 /panzk/crates/panzk-zkvm/artifacts/zklean_bounty_back_weak.zlwit

@@ -1,9 +1,10 @@
 import PanZk.ZkLean.ExportFiles
 import PanZk.ZkLean.VaultFloorEnv
+import PanZk.ZkLean.RatchetFloorEnv
 import PanZk.ZkLean.ParetoRatchetFloor
 import PanZk.ZkLean.EnvGrounded
 
-/-! `zklean-vaultfloor-emit [--check] OUTDIR`: export the treasury floor's statements
+/-! `zklean-vaultfloor-emit [--check] OUTDIR`, `zklean-vaultfloor-emit [--check] --env FILE`: export the treasury floor's statements
 (`PanZk.ZkLean.VaultFloor`) through ZkLean. For each statement its witness tables (`ZLWIT` v1) and public
 words (`ZLPUB` v1), for each interface its public prefix (`ZLFACE` v1) and the ids of its constants
 (`ZLNAMES` v1):
@@ -19,6 +20,7 @@ words (`ZLPUB` v1), for each interface its public prefix (`ZLFACE` v1) and the i
   that pays 20 units in one;
 * `zklean_ratchet_regress_weak.*`: `WeakRatchets`, the statement without the costs, of the way back;
 * `zklean_ratchet{,_weak}.{zlface,zlnames}`;
+* `zklean_ratchet_proofs.export` (`lean4export` 0.1.4): `RatchetFloorEnv.env` and the proofs of `bounty_first` and `bounty_second`;
 * `zklean_bounty_*`, for the contract of `PanZk.ZkLean.ParetoBountyAccount` that pays 20 units of a million lamports: `genesis` (`VaultAdmits`),
   the circuit that does so in four rows is admitted for that floor; `first` and `second` (`Ratchets`), the same in two rows and in one;
   `back_weak` (`WeakRatchets`), from the one row to the four; `over` (`VaultAdmits`), the circuit that goes one lamport over, for the
@@ -26,7 +28,8 @@ words (`ZLPUB` v1), for each interface its public prefix (`ZLFACE` v1) and the i
 
 The interface of `VaultAdmits` is the environment `VaultFloorEnv.env`, about which `PanZk.ZkLean.VaultFloorConsistency` proves that a
 derivation of the statement makes it true, and each goal over it is `VaultFloorEnv.goalE` of the claim: both are compared before anything
-is written. Every interface lists its constants so that each is defined by earlier ones (`EnvGrounded.ordered`).
+is written. The interface of `Ratchets` is `RatchetFloorEnv.env` in the same way, and each goal over it `RatchetFloorEnv.goalE` of its circuits; with `--env FILE` the names, the values
+and `entries` of that module are written into `FILE`, which is that module, and nothing else is done. Every interface lists its constants so that each is defined by earlier ones (`EnvGrounded.ordered`).
 
 A unit is 1,000 lamports, where nothing else is said. Every constant of the namespaces `Proofs` is private. Before anything is written
 each statement is checked with `statementOk`, all statements over one interface must share its prefix and its
@@ -91,8 +94,8 @@ def natOf : Lean.Expr → Option Nat
   | _ => none
 
 open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc) in
-/-- The claim that a closed term is. -/
-partial def claimOf (e : Lean.Expr) : Option PanZk.ZkLean.VaultFloor.Claim :=
+/-- The circuit that a closed term is. -/
+partial def circuitOf (e : Lean.Expr) : Option CircuitDesc :=
   let wire := fun (e : Lean.Expr) => match e.getAppFn, e.getAppArgs with
     | .const ``Wire.inp _, #[] => some Wire.inp
     | .const ``Wire.out _, #[] => some Wire.out
@@ -108,9 +111,21 @@ partial def claimOf (e : Lean.Expr) : Option PanZk.ZkLean.VaultFloor.Claim :=
     | .const ``Gates.cons _, #[g, gs] => return Gates.cons (← gate g) (← gates gs)
     | _, _ => none
   match e.getAppArgs with
-  | #[f, vk] => match f.getAppArgs, vk.getAppArgs with
-    | #[u, c], #[rows, gs] => return .mk (.mk (← natOf u) (← natOf c)) (.mk (← natOf rows) (← gates gs))
-    | _, _ => none
+  | #[rows, gs] => return .mk (← natOf rows) (← gates gs)
+  | _ => none
+
+/-- The claim that a closed term is. -/
+def claimOf (e : Lean.Expr) : Option PanZk.ZkLean.VaultFloor.Claim :=
+  match e.getAppArgs with
+  | #[f, vk] => match f.getAppArgs with
+    | #[u, c] => return .mk (.mk (← natOf u) (← natOf c)) (← circuitOf vk)
+    | _ => none
+  | _ => none
+
+/-- A circuit and its successor, from a closed term. -/
+def stepOf (e : Lean.Expr) : Option PanZk.ZkLean.ParetoRatchetFloor.Step :=
+  match e.getAppArgs with
+  | #[old, new] => return .mk (← circuitOf old) (← circuitOf new)
   | _ => none
 
 /-- `rfl` at a numeral. -/
@@ -131,6 +146,7 @@ partial def mulE (a b : Nat) : Lean.Expr :=
 def run (args : List String) : IO UInt32 := do
   let check := args.contains "--check"
   let only := (args.dropWhile (· != "--only")).drop 1 |>.head?
+  let envFile := (args.dropWhile (· != "--env")).drop 1 |>.head?
   let out := (args.filter (fun a => !a.startsWith "--" && some a != only)).headD "."
   initSearchPath (← findSysroot)
   let lenv ← importModules #[{ module := ns }, { module := ratchet }] {} (trustLevel := 1024)
@@ -138,6 +154,11 @@ def run (args : List String) : IO UInt32 := do
   let privRatchet := privNames lenv [ns, refine, ratchet]
   let strong := ns ++ `VaultAdmits
   let weak := ns ++ `WeakVaultAdmits
+  let ratchets := ratchet ++ `Ratchets
+  if let some file := envFile then
+    let x ← ok "export the statement former" (exportTerm lenv (iface ratchets) privRatchet (.const ``True []) (.const ``True.intro []) fuel)
+    putEnvSource check file (← ok file (envSource x KernelPrelude.prelude "prelude"))
+    return 0
   -- The four statements for floors of `cap` units of `unit` lamports.
   let four := fun (unit cap amount share payments : Nat) => do
     let u := natE unit
@@ -164,7 +185,6 @@ def run (args : List String) : IO UInt32 := do
   let steps ← instanceOf lenv ratchet "steps_ratchets"
     #[natE unit, natE share, natE more, natE payments, natE once, rflAt payments, mulE share payments]
   let regress ← instanceOf lenv ratchet "regress_weak" #[natE unit, natE share, natE payments, natE once, mulE share payments]
-  let ratchets := ratchet ++ `Ratchets
   let ratchetsWeak := ratchet ++ `WeakRatchets
   if only.isNone || only == some "refusals" then
     let back ← instanceOf lenv ratchet "regress_weak" #[natE 1, natE 1, natE 2, natE 2, rflAt 2]
@@ -192,6 +212,9 @@ def run (args : List String) : IO UInt32 := do
     if former == strong then
       unless x.env == PanZk.ZkLean.VaultFloorEnv.env do throw (IO.userError s!"{stem}: the interface is not VaultFloorEnv.env")
       unless (claimOf goal.appArg!).map PanZk.ZkLean.VaultFloorEnv.goalE == some x.goal do throw (IO.userError s!"{stem}: the goal is not VaultFloorEnv.goalE of its claim")
+    if former == ratchets then
+      unless x.env == PanZk.ZkLean.RatchetFloorEnv.env do throw (IO.userError s!"{stem}: the interface is not RatchetFloorEnv.env")
+      unless (stepOf goal.appArg!).map PanZk.ZkLean.RatchetFloorEnv.goalE == some x.goal do throw (IO.userError s!"{stem}: the goal is not RatchetFloorEnv.goalE of its circuits")
     unless PanZk.ZkLean.EnvGrounded.ordered x.env.consts do throw (IO.userError s!"{stem}: a constant of the interface comes before one it is defined by")
     let f ← ok stem (proveFlat x.env fuel x.goal x.proof x.pubSpecs)
     unless statementOk f.shape x.env f.pubWords do throw (IO.userError s!"{stem}: statementOk refuses")
@@ -207,6 +230,12 @@ def run (args : List String) : IO UInt32 := do
         else if former == ratchets then "zklean_ratchet" else "zklean_ratchet_weak"
       put check s!"{out}/{name}.zlface" face.1.toUTF8
       put check s!"{out}/{name}.zlnames" face.2.toUTF8
+  -- Whoever finds an improvement proves it with their own name in the goal (Rust `named_goal`), from the proofs themselves.
+  if only.isNone then
+    let base ← ok "export the statement former" (exportTerm lenv (iface ratchets) privRatchet (.const ``True []) (.const ``True.intro []) fuel)
+    let text ← proofsExport lenv base privRatchet (ratchet ++ `Export) #[("bounty_first", first.1, first.2), ("bounty_second", second.1, second.2)]
+    put check s!"{out}/zklean_ratchet_proofs.export" text.toUTF8
+    IO.println s!"zklean_ratchet_proofs.export: {text.utf8ByteSize} bytes"
   return 0
 
 end VaultFloorEmit

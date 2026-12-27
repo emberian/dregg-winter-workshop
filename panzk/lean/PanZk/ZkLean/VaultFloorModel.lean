@@ -41,21 +41,23 @@ theorem struct_ctor {s k : Nat} {info : IndInfo} (hs : s = iFloorSpec ∨ s = iC
 /-! ## Projections -/
 
 /-- The constructor named `iMk` makes pairs. -/
-structure IsPair (M : SetModel.{w} N) {A B : Type} (T : Type) [Rep M A] [Rep M B] [Rep M T] [Pair A B T] (iMk : Nat) : Prop where
+structure IsPair (C : Vals M) {A B : Type} (T : Type) [Rep M A] [Rep M B] [Rep M T] [Pair A B T] (iMk : Nat) : Prop where
   d : D (M := M) T = M.nat
-  ctor : ∀ us, constVal M iMk us = lean M (Pair.pair : A → B → T)
+  ctor : ∀ us, C.const iMk us = lean M (Pair.pair : A → B → T)
 
-theorem isFloor : IsPair M FloorSpec iFloorSpecMk := ⟨rfl, fun _ => rfl⟩
-theorem isCircuit : IsPair M CircuitDesc iCircuitDescMk := ⟨rfl, fun _ => rfl⟩
-theorem isClaimPair : IsPair M Claim iClaimMk := ⟨rfl, fun _ => rfl⟩
+theorem isFloor : IsPair (val M) FloorSpec iFloorSpecMk := ⟨rfl, fun _ => rfl⟩
+theorem isCircuit : IsPair (val M) CircuitDesc iCircuitDescMk := ⟨rfl, fun _ => rfl⟩
+theorem isClaimPair : IsPair (val M) Claim iClaimMk := ⟨rfl, fun _ => rfl⟩
 
-theorem rd_pair {A B T : Type} [Rep M A] [Rep M B] [Rep M T] [Pair A B T] {iMk : Nat} (P : IsPair M T iMk) (us : List Level) :
-    Reads (val M) ℓ ρ [] (.const iMk us) (fun _ : PUnit => True) (fun _ => c (Pair.pair : A → B → T))
+variable {C : Vals M}
+
+theorem rd_pair {A B T : Type} [Rep M A] [Rep M B] [Rep M T] [Pair A B T] {iMk : Nat} (P : IsPair C T iMk) (us : List Level) :
+    Reads C ℓ ρ [] (.const iMk us) (fun _ : PUnit => True) (fun _ => c (Pair.pair : A → B → T))
       (fun _ => M.pi (D A) fun _ => M.pi (D B) fun _ => D T) := Reads.const (P.ctor _)
 
 /-- A term at a set of numbers takes no argument. -/
-theorem no_more {g : Expr} (h : ∀ y S, Den M (val M) ℓ ρ g σ y S → S = M.tr ∨ S = M.nat) (a : Expr) (as : List Expr) (y S : M.V)
-    (d : Den M (val M) ℓ ρ (Expr.mkApps (.app g a) as) σ y S) : S = M.tr := by
+theorem no_more {g : Expr} (h : ∀ y S, Den M C ℓ ρ g σ y S → S = M.tr ∨ S = M.nat) (a : Expr) (as : List Expr) (y S : M.V)
+    (d : Den M C ℓ ρ (Expr.mkApps (.app g a) as) σ y S) : S = M.tr := by
   refine spine_tr (f := .app g a) (fun y S d => ?_) as y S d
   rcases d with e | ⟨A, B, fv, av, hf, ef, _, ea, _, rfl⟩
   · exact e
@@ -64,9 +66,9 @@ theorem no_more {g : Expr} (h : ∀ y S, Den M (val M) ℓ ρ g σ y S → S = M
     · exact absurd e (M.pi_ne_nat _ _ _ ef)
 
 /-- A pair's constructor at a set of numbers has two arguments, and is the pair of what they denote. -/
-theorem pair_args {A B T : Type} [Rep M A] [Rep M B] [Rep M T] [Pair A B T] {iMk : Nat} (P : IsPair M T iMk)
-    {cus : List Level} {x : M.V} : ∀ {cargs : List Expr}, Den M (val M) ℓ ρ (Expr.mkApps (.const iMk cus) cargs) [] x M.nat → M.El x M.nat →
-      ∃ ea eb, cargs = [ea, eb] ∧ ∃ (a' : A) (b' : B), V (val M) ℓ ρ ea [] a' ∧ V (val M) ℓ ρ eb [] b' ∧ x = c (Pair.pair a' b' : T)
+theorem pair_args {A B T : Type} [Rep M A] [Rep M B] [Rep M T] [Pair A B T] {iMk : Nat} (P : IsPair C T iMk)
+    {cus : List Level} {x : M.V} : ∀ {cargs : List Expr}, Den M C ℓ ρ (Expr.mkApps (.const iMk cus) cargs) [] x M.nat → M.El x M.nat →
+      ∃ ea eb, cargs = [ea, eb] ∧ ∃ (a' : A) (b' : B), V C ℓ ρ ea [] a' ∧ V C ℓ ρ eb [] b' ∧ x = c (Pair.pair a' b' : T)
   | [], d, hx => by
     rcases rd_pair P cus _ _ d with e | ⟨_, _, _, e⟩
     · exact absurd e M.nat_ne_tr
@@ -89,8 +91,8 @@ theorem pair_args {A B T : Type} [Rep M A] [Rep M B] [Rep M T] [Pair A B T] {iMk
     · exact .inr (e.trans P.d)
 
 /-- A field of a pair, at the type of numbers. -/
-theorem proj_pair {s i : Nat} {x v : M.V} (hs : (val M).dom s = M.nat) (hf : field s i x = v) (hv : M.El v M.nat) (hx : M.El x M.nat) (e : Expr)
-    (d : Den M (val M) ℓ ρ e [] x M.nat) : Den M (val M) ℓ ρ (.proj s i e) [] v M.nat := .of ⟨x, hs ▸ d, hs ▸ hx, hf.symm, rfl, hv⟩
+theorem proj_pair {s i : Nat} {x v : M.V} (hs : C.dom s = M.nat) (hf : C.fld s i x = v) (ht : M.nat = C.fty s i) (hv : M.El v M.nat) (hx : M.El x M.nat) (e : Expr)
+    (d : Den M C ℓ ρ e [] x M.nat) : Den M C ℓ ρ (.proj s i e) [] v M.nat := .of ⟨x, hs ▸ d, hs ▸ hx, hf.symm, ht, hv⟩
 
 /-- The type of a field of `FloorSpec`, `CircuitDesc` or `Claim`. -/
 def fieldTy (s i : Nat) : Option Expr :=
@@ -178,7 +180,7 @@ noncomputable def vaultModel (M : SetModel.{w} N) (hN : 0 < N) : EnvModel M env 
       · obtain ⟨rfl, rfl, hF⟩ := proj_data hs us ps e i h
         have hd : (val M).dom s = M.nat := ite_eq_left hs
         obtain rfl : S = M.nat := ty_unique hS (by rcases hs with rfl | rfl | rfl <;> exact h_ty (h_const rfl M.nat_U))
-        exact ⟨_, M.nat, h_ty (den_field hF), el_field hF x, fun e' d' => proj_pair hd rfl (el_field hF x) hx e' d'⟩
+        exact ⟨_, M.nat, h_ty (den_field hF), el_field hF x, fun e' d' => proj_pair hd rfl rfl (el_field hF x) hx e' d'⟩
       · exact proj_logic logic_in hs h hS hx)
     (by
       rintro s info k i cus cargs f ℓ ρ v T hs hf d

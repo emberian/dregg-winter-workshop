@@ -87,6 +87,11 @@ root = "GeneralVenueEmit"
 name = "ssq-closing-emit"
 root = "SsqClosingEmit"
 
+# One move of a contract with a bounty: `lake exe ssq-contract-emit <panzk-zkvm/artifacts/sem_vm>`.
+[[lean_exe]]
+name = "ssq-contract-emit"
+root = "SsqContractEmit"
+
 # The verifier of a batch's transparent proof as straight-line programs, for the L1 program's key:
 # `lake exe ssq-l1-emit <panzk-zkvm/artifacts/sem_vm/solana_squared_l1/<room>>`.
 [[lean_exe]]

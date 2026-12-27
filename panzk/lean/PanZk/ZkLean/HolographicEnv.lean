@@ -321,7 +321,8 @@ def statementBlocks (H : Sponge64) (env₀ env₁ : Env) (entries : List EnvEntr
   envStatementBlocks H env₀ (tableDepth entries.length) entries (BitVec.ofNat 64 entries.length) ++ exprHashBlocks H env₁ goal ++
     zlSettledBlocks H er.lo er.w4 er.w5 (BitVec.ofNat 64 (tableDepth entries.length)) zeroAcc gh.lo gh.w4 gh.w5 mode
 
-private theorem receiver_scoped {H : Sponge64} {mem : Heap} {rec : SRec}
+/-- `receiver_sound` for a run whose hash queries are among `blocks`. -/
+theorem receiver_scoped {H : Sponge64} {mem : Heap} {rec : SRec}
     {blocks : List Block64} (hsem : BookSem zkLeanSemBook mem (ScopedSemSponge H (· ∈ blocks)) rec)
     (hentry : rec.region = 0#64) (hok : rec.status = 0#64) (env env₀ env₁ : Env) (entries : List EnvEntry) (hE : entriesOk env entries = true)
     (goal : Expr) (hb : exprBounded64 goal)
