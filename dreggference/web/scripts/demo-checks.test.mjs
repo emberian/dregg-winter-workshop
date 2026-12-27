@@ -9,7 +9,18 @@ import test from "node:test";
 import { nextReads } from "./market-responses.mjs";
 import { flowQuote, flowLimit } from "../src/flow-order.ts";
 import { units } from "../wallet-ext/src/wire.ts";
-import { DEMO_BUY_SOL, localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
+import { DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
+
+test("wallet approval matches the minimum and asset and note amounts retain base units", () => {
+  const review = "Submit a shielded flow order\nGives at most\n0.005 SOL, of a shielded note\nFor at least\n1038090 base units of asset 7 where it is filled whole";
+  const quote = "1.03809 tUSD 1% less";
+  assert.equal(reviewPrivateBuy(review, quote, "7"), 1_038_090n);
+  assert.throws(() => reviewPrivateBuy(review.replace("1038090", "1"), quote, "7"), /minimum differs/);
+  assert.throws(() => reviewPrivateBuy(review, quote, "8"), /different asset/);
+  const notes = ["0.01 SOL", "0.000000001 SOL", "1,000.000001 tUSD"];
+  assert.equal(noteTotal(notes, "SOL"), 10_000_001n);
+  assert.equal(noteTotal(notes, "tUSD"), 1_000_000_001n);
+});
 
 test("demo buyers can afford one lot at the initial proof pool price in both editors", () => {
   const ladder = { size: "4096", base: "284", step: "284" }, sol = 400_000_000_000n, usd = 90_000_000_000n;

@@ -5,7 +5,7 @@
 // --keep writes the recovery code to a file of a test network's, for `solana-squared escape --notes`.
 import assert from "node:assert/strict";
 import { flowProof } from "../src/lib/settlement.ts";
-import { DEMO_BUY_SOL, openDialogs, optionalLine, readyNode } from "./demo-checks.mjs";
+import { DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, openDialogs, optionalLine, readyNode } from "./demo-checks.mjs";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -47,7 +47,7 @@ async function person(who) {
   const has = (what, f) => until(`${who} to have ${what}`, async () => { await well(); return f(await notes()); });
   return { page, press, go, well, shot, notes, has };
 }
-const sum = (all, of) => all.filter(t => t.endsWith(of)).reduce((n, t) => n + Math.round(parseFloat(t.replace(/,/g, "")) * 1e6), 0);
+const sum = noteTotal;
 
 try {
   const ana = await person("ana");
@@ -59,7 +59,7 @@ try {
   step("ana has an account and its recovery code");
 
   await ana.go("notes"); await ana.press("Add SOL"); await ana.page.getByLabel("Amount").first().fill("0.015"); await ana.press("Add to your private balance");
-  await ana.has("a note of what she paid in", all => sum(all, "SOL") === 15_000);
+  await ana.has("a note of what she paid in", all => sum(all, "SOL") === 15_000_000n);
   await ana.shot("1-paid-in"); step("ana paid 0.015 SOL into a note, which her wallet found");
   assert.equal((await ask("/state")).of.recordsWhole, true, "the node has every payment");
 
@@ -67,13 +67,13 @@ try {
   const trade = ana.page.getByRole("region", { name: "Private order" });
   await trade.getByLabel("Give", { exact: true }).fill(DEMO_BUY_SOL);
   await until("a price", async () => { await ana.well(); return (await ana.page.getByText(/^1 SOL = /).count()) > 0; });
-  if ((await ask("/state")).of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
+  const minimumLine = await trade.locator("dt", { hasText: /^Minimum received$/ }).locator("xpath=following-sibling::dd[1]").innerText();
+  const { of } = await ask("/state");
+  if (of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
   await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
   const dialog = ana.page.locator("dialog main");
   await until("the wallet to show the order", async () => { await ana.well(); return dialog.isVisible(); });
-  const review = await dialog.innerText();
-  assert.match(review, /^Submit a shielded flow order/);
-  assert.match(review, /Gives at most\s+0\.005 SOL, of a shielded note/);
+  const minimum = reviewPrivateBuy(await dialog.innerText(), minimumLine, of.asset);
   await ana.press("Approve");
   await until("the private order receipt", async () => {
     await ana.well();
@@ -86,12 +86,12 @@ try {
     return sum(await ana.notes(), "tUSD") > 0 || await collect.isVisible();
   });
   if (await collect.isVisible()) await collect.click();
-  await ana.has("test dollars", all => sum(all, "tUSD") > 0);
+  await ana.has("the quoted minimum and SOL change", all => sum(all, "tUSD") >= minimum && sum(all, "SOL") >= 10_000_000n && sum(all, "SOL") < 15_000_000n);
   await ana.shot("2-swapped"); step(`ana swapped up to ${DEMO_BUY_SOL} SOL in private for ${(await ana.notes()).find(t => t.endsWith("tUSD"))}`);
 
   const to = base58(Buffer.from(generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x, "base64url")), before = sum(await ana.notes(), "SOL");
   await ana.press("Send to Solana"); await ana.page.getByLabel("Amount").first().fill("0.003"); await ana.page.getByLabel("To the Solana address").fill(to); await ana.page.locator(".card .go").getByRole("button", { name: "Send to Solana", exact: true }).click();
-  await ana.has("less", all => sum(all, "SOL") <= before - 3_000);
+  await ana.has("less", all => sum(all, "SOL") <= before - 3_000_000n);
   await until("Solana to pay the address", async () => { await ana.well(); return (await rpc("getBalance", to, { commitment: "confirmed" })).value === 3_000_000; });
   await ana.shot("3-sent"); step("an address on Solana has 0.003 SOL out of ana's notes, and nobody asked for it");
 

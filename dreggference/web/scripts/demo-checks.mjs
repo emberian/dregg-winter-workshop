@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Browser checks shared by the extension and the embedded wallet.
 import assert from "node:assert/strict";
+import { units } from "../wallet-ext/src/wire.ts";
 import { statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +10,28 @@ import { setTimeout as delay } from "node:timers/promises";
 // At localnet genesis a buy costs 4,725,760 lamports per lot. At this
 // budget, the 16/18 limit in the split editor still asks for just one lot.
 export const DEMO_BUY_SOL = "0.005";
+
+export function noteTotal(notes, unit) {
+  let total = 0n;
+  for (const line of notes) if (line.endsWith(" " + unit)) {
+    const n = units(line.slice(0, -unit.length).trim().replaceAll(",", ""), unit === "SOL" ? 9 : 6);
+    assert.notEqual(n, undefined, "unreadable note amount");
+    total += n;
+  }
+  return total;
+}
+
+export function reviewPrivateBuy(review, quote, asset) {
+  const line = /^([\d.]+)\s+tUSD\b/.exec(quote.replaceAll(",", ""));
+  const minimum = line && units(line[1], 6);
+  assert.ok(minimum > 0n, "missing quoted minimum payout");
+  assert.match(review, /^Submit a shielded flow order/);
+  assert.match(review, /Gives at most\s+0\.005 SOL, of a shielded note/);
+  const terms = /For at least\s+(\d+) base units of asset (\d+)\b/.exec(review);
+  assert.equal(terms?.[2], asset, "wallet is asking for a different asset");
+  assert.equal(terms[1], String(minimum), "wallet minimum differs from the quote");
+  return minimum;
+}
 
 // LiteSVM loads the vault and the private-note verifier as separate programs.
 // A packaged demo keeps them together. A source build gives each crate a

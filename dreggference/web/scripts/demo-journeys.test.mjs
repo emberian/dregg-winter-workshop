@@ -21,7 +21,7 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { base58 } from "../wallet-ext/src/wire.ts";
-import { DEMO_BUY_SOL, checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
@@ -585,15 +585,14 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   const balance = async () => {
     await v.noFailure();
     const notes = await page.locator("ul.notes > li:not([data-spent]) strong").allInnerTexts();
-    const total = unit => notes.filter(n => n.endsWith(unit)).reduce((a, n) => a + Math.round(parseFloat(n.replaceAll(",", "")) * 1e9), 0);
-    return { sol: total("SOL"), token: total("tUSD") };
+    return { sol: noteTotal(notes, "SOL"), token: noteTotal(notes, "tUSD") };
   };
   if (net.oneTime) {
     await page.getByRole("button", { name: "Add SOL", exact: true }).click();
     await page.getByLabel("Amount").first().fill("0.015");
     await page.getByRole("button", { name: "Add to your private balance" }).click();
   }
-  const had = await until("a private SOL note", async () => { const b = await balance(); return b.sol >= 15_000_000 && b; });
+  const had = await until("a private SOL note", async () => { const b = await balance(); return b.sol >= 15_000_000n && b; });
   await page.getByRole("link", { name: "Trade with private notes" }).click();
   const trade = v.panel("Private order");
   await trade.getByLabel("Give", { exact: true }).fill(DEMO_BUY_SOL);
@@ -602,12 +601,10 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   if (before.of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
   const owner = before.of.exit?.legs ? undefined : observeCollection(context, NODE, T);
   const minimumLine = await trade.locator("dt", { hasText: /^Minimum received$/ }).locator("xpath=following-sibling::dd[1]").innerText();
-  const minimum = Math.round(parseFloat(minimumLine.replaceAll(",", "")) * 1e9);
-  assert.ok(minimum > 0 && minimumLine.includes("tUSD"), "missing quoted minimum payout");
   await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
   const dialog = page.locator("dialog main");
-  await dialog.waitFor(batch);
-  assert.match(await dialog.innerText(), /Gives at most\s+0\.005 SOL, of a shielded note/);
+  await until("private order review", async () => { await v.noFailure(); return dialog.isVisible(); });
+  const minimum = reviewPrivateBuy(await dialog.innerText(), minimumLine, before.of.asset);
   await page.getByRole("button", { name: "Approve", exact: true }).click();
   await until("private order receipt", async () => { await v.noFailure(); return trade.locator(".outcome[data-is=done]").count(); });
   const response = await swap();
@@ -616,8 +613,10 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   await until("private payout or collection", async () => (await balance()).token > had.token || await collect.isVisible());
   if (await collect.isVisible()) await collect.click();
   await checkClearing(response, NODE, before, net.flow.epochKey, T, owner);
-  const has = await until("the wallet shows the private payout", async () => { const b = await balance(); return b.token > had.token && b.sol < had.sol && b; });
-  assert.ok(has.sol >= had.sol - 5_000_000, "the wallet paid more SOL than approved");
+  const has = await until("the wallet shows the private payout and SOL change", async () => {
+    const b = await balance();
+    return b.token > had.token && b.sol < had.sol && b.sol >= had.sol - 5_000_000n && b;
+  });
   assert.ok(has.token - had.token >= minimum, "the payout fell below the quoted minimum");
   await v.end();
 });
