@@ -178,6 +178,9 @@ private theorem checkPayment_noLook (n : Nat) (pub : Nat → Wire) (asset : UInt
     noLookM_bind (hpair 3) fun _ =>
     noLookM_bind (constW_noLook _) fun _ =>
     noLookM_bind (constW_noLook _) fun _ =>
+    noLookM_bind (constW_noLook _) fun _ =>
+    noLookM_bind (chainM_noLook _ _) fun _ =>
+    noLookM_bind (constW_noLook _) fun _ =>
     noLookM_bind (chainM_noLook _ _) fun _ =>
     noLookM_bind (hashD_noLook _ _) fun _ =>
     noLookM_bind (chainM_noLook _ _) fun _ =>
@@ -803,6 +806,15 @@ def PaymentOpening (H : Comp) (Q : Asked) (tx account vk before after : Dg)
   let keys := H salt Dg.zero :: account :: peer.toList
   ChainIn H Q Dg.zero blocks ∧ Q salt Dg.zero ∧ ChainIn H Q Dg.zero keys ∧ chain H keys = tx
 
+/-- A one- or two-leg payment opening whose salt key is derived in-circuit as
+`boundKey H names terms asset` from the circuit's pinned `SSQMOSVK1` terms and asset. -/
+def BoundPaymentOpening (H : Comp) (Q : Asked) (tx account names terms before after : Dg)
+    (nonce cash asset amount : Word) (peer : Option Dg) : Prop :=
+  let keyHead : Dg := ⟨23#64, asset, 0#64, 0#64⟩
+  let keyBlocks : List Dg := [names, terms] ++ List.replicate keyDepth ⟨19#64, 0#64, 0#64, 0#64⟩
+  ChainIn H Q keyHead keyBlocks ∧
+  PaymentOpening H Q tx account (chainFrom H keyHead keyBlocks) before after nonce cash asset amount peer
+
 private theorem bitvec_ofNat_uint64_toNat (a : UInt64) : BitVec.ofNat 64 a.toNat = a.toBitVec := by
   apply BitVec.eq_of_toNat_eq
   rw [BitVec.toNat_ofNat]
@@ -811,14 +823,14 @@ private theorem bitvec_ofNat_uint64_toNat (a : UInt64) : BitVec.ofNat 64 a.toNat
 private theorem checkPayment_bwp {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel}
     {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask} {numWords n : Nat} {es : ESt}
     (hs : IsComp H Q sponge) {pub : Nat → Wire} (asset : UInt64) {post : DW} {zero : Wire}
-    (hpub : ∀ off, (pub off).id < n) (hdw2 : DW.Lt (dwAt 2) n) (hpost : post.Lt n)
-    (hz : zero.id < n) (hzv : V zero.id = 0#64) :
+    (hpub : ∀ off, (pub off).id < n) (hdw2 : DW.Lt (dwAt 2) n) (hdw6 : DW.Lt (dwAt 6) n)
+    (hpost : post.Lt n) (hz : zero.id < n) (hzv : V zero.id = 0#64) :
     SemBWP mem sponge CallOk V g true n es (checkPayment numWords pub asset post zero)
       (fun _ n' _ => n ≤ n' ∧
-        ∃ vk peer, PaymentOpening H Q
+        ∃ names peer, BoundPaymentOpening H Q
           ⟨V (pub 0).id, V (pub 1).id, V (pub 2).id, V (pub 3).id⟩
           ⟨V (pub 6).id, V (pub 7).id, V (pub 8).id, V (pub 9).id⟩
-          vk (DW.v V (dwAt 2)) (post.v V)
+          names (DW.v V (dwAt 6)) (DW.v V (dwAt 2)) (post.v V)
           (V (pub 4).id) (V (pub 14).id) asset.toBitVec (V (pub 15).id) peer) := by
   unfold checkPayment
   have hpair : ∀ (i m : Nat) (es0 : ESt),
@@ -834,14 +846,35 @@ private theorem checkPayment_bwp {H : Comp} {Q : Asked} {mem : Heap} {sponge : S
   refine (hpair 1 n2 _).step fun r1 n4 _ l4 ⟨_, hk2, hk3⟩ => ?_
   refine (hpair 2 n4 _).step fun r2 n6 _ l6 ⟨_, hpr0, hpr1⟩ => ?_
   refine (hpair 3 n6 _).step fun r3 n8 _ l8 ⟨_, hpr2, hpr3⟩ => ?_
-  refine (SemBWP.of_semWP (wp_constW 0x3154524f50515353#64)).step fun tag n9 _ l9 ⟨_, htag, _, htagv⟩ => ?_
-  refine (SemBWP.of_semWP (wp_constW (BitVec.ofNat 64 asset.toNat))).step fun idW n10 _ l10 ⟨_, hidW, _, hidWv⟩ => ?_
+  refine (SemBWP.of_semWP (wp_constW (BitVec.ofNat 64 asset.toNat))).step fun idW n9 _ l9 ⟨_, hidW, _, hidWv⟩ => ?_
+  refine (SemBWP.of_semWP (wp_constW 23#64)).step fun headW n9a _ l9a ⟨_, hheadW, _, hheadWv⟩ => ?_
+  refine (SemBWP.of_semWP (wp_constW 19#64)).step fun tailW n9b _ l9b ⟨_, htailW, _, htailWv⟩ => ?_
+  have hn9b : n ≤ n9b := by omega
+  let namesW : DW := ⟨r0.1, r0.2, r1.1, r1.2⟩
+  let peerW : DW := ⟨r2.1, r2.2, r3.1, r3.2⟩
+  have hz9b : zero.id < n9b := Nat.lt_of_lt_of_le hz hn9b
+  have hid9b : idW.id < n9b := Nat.lt_of_lt_of_le hidW (by omega)
+  have hhead9b : headW.id < n9b := Nat.lt_of_lt_of_le hheadW (by omega)
+  have hkeyHead9b : DW.Lt ⟨headW, idW, zero, zero⟩ n9b := ⟨hhead9b, hid9b, hz9b, hz9b⟩
+  have hnames9b : namesW.Lt n9b :=
+    ⟨Nat.lt_of_lt_of_le hk0 (by omega), Nat.lt_of_lt_of_le hk1 (by omega),
+     Nat.lt_of_lt_of_le hk2 (by omega), Nat.lt_of_lt_of_le hk3 (by omega)⟩
+  have hkeyBlocks9b : ∀ y ∈ ([namesW, dwAt 6] ++ List.replicate keyDepth ⟨tailW, zero, zero, zero⟩ : List DW),
+      y.Lt n9b := by
+    intro y hy
+    rcases List.mem_append.mp hy with h | h
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+      rcases h with rfl | rfl
+      · exact hnames9b
+      · exact hdw6.mono hn9b
+    · obtain ⟨_, rfl⟩ := List.mem_replicate.mp h
+      exact ⟨htailW, hz9b, hz9b, hz9b⟩
+  refine (chainM_bwp hs _ hkeyHead9b hkeyBlocks9b).step fun vkW n9c _ l9c ⟨_, hvkLt, hvkV⟩ => ?_
+  refine (SemBWP.of_semWP (wp_constW 0x3154524f50515353#64)).step fun tag n10 _ l10 ⟨_, htag, _, htagv⟩ => ?_
   have hn10 : n ≤ n10 := by omega
   let empty : DW := ⟨zero, zero, zero, zero⟩
   let acct : DW := ⟨pub 6, pub 7, pub 8, pub 9⟩
   let tx : DW := ⟨pub 0, pub 1, pub 2, pub 3⟩
-  let vkW : DW := ⟨r0.1, r0.2, r1.1, r1.2⟩
-  let peerW : DW := ⟨r2.1, r2.2, r3.1, r3.2⟩
   have hz10 : zero.id < n10 := Nat.lt_of_lt_of_le hz hn10
   have hempty10 : empty.Lt n10 := ⟨hz10, hz10, hz10, hz10⟩
   have hacct10 : acct.Lt n10 :=
@@ -850,9 +883,7 @@ private theorem checkPayment_bwp {H : Comp} {Q : Asked} {mem : Heap} {sponge : S
   have htx10 : tx.Lt n10 :=
     ⟨Nat.lt_of_lt_of_le (hpub 0) hn10, Nat.lt_of_lt_of_le (hpub 1) hn10,
      Nat.lt_of_lt_of_le (hpub 2) hn10, Nat.lt_of_lt_of_le (hpub 3) hn10⟩
-  have hvk10 : vkW.Lt n10 :=
-    ⟨Nat.lt_of_lt_of_le hk0 (by omega), Nat.lt_of_lt_of_le hk1 (by omega),
-     Nat.lt_of_lt_of_le hk2 (by omega), Nat.lt_of_lt_of_le hk3 (by omega)⟩
+  have hvk10 : vkW.Lt n10 := hvkLt.mono l10
   have hpeer10 : peerW.Lt n10 :=
     ⟨Nat.lt_of_lt_of_le hpr0 (by omega), Nat.lt_of_lt_of_le hpr1 (by omega),
      Nat.lt_of_lt_of_le hpr2 (by omega), Nat.lt_of_lt_of_le hpr3 (by omega)⟩
@@ -861,13 +892,13 @@ private theorem checkPayment_bwp {H : Comp} {Q : Asked} {mem : Heap} {sponge : S
     intro y hy
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hy
     rcases hy with rfl | rfl | rfl | rfl | rfl | rfl
-    · exact ⟨Nat.lt_of_lt_of_le htag l10, hz10, hz10, hz10⟩
+    · exact ⟨htag, hz10, hz10, hz10⟩
     · exact hacct10
     · exact hvk10
     · exact hdw2.mono hn10
     · exact hpost.mono hn10
     · exact ⟨Nat.lt_of_lt_of_le (hpub 4) hn10, Nat.lt_of_lt_of_le (hpub 14) hn10,
-        hidW, Nat.lt_of_lt_of_le (hpub 15) hn10⟩
+        Nat.lt_of_lt_of_le hidW (by omega), Nat.lt_of_lt_of_le (hpub 15) hn10⟩
   refine (chainM_bwp hs _ hempty10 hblocks10).step fun salt n11 _ l11 ⟨_, hsaltLt, hsaltV⟩ => ?_
   refine (hashD_bwp hs hsaltLt (hempty10.mono l11)).step fun h0 n12 _ l12 ⟨_, hh0Lt, hh0V⟩ => ?_
   have hkeys12 : ∀ y ∈ ([h0, acct] : List DW), y.Lt n12 := by
@@ -882,9 +913,16 @@ private theorem checkPayment_bwp {H : Comp} {Q : Asked} {mem : Heap} {sponge : S
   refine (muxD_bwp heqLt (haloneLt.mono (by omega)) (hbothLt.mono l15)).step fun chosen n16 _ l16 ⟨_, hchLt, hchV⟩ => ?_
   refine (sameD_bwp (htx10.mono (by omega)) hchLt).weaken ?_
   intro _ n17 _ _ ⟨_, hsame⟩
-  refine ⟨by omega, vkW.v V, ?_⟩
   have hemptyV : empty.v V = Dg.zero := by simp [empty, DW.v, Dg.zero, hzv]
   have hidEq : V idW.id = asset.toBitVec := hidWv.trans (bitvec_ofNat_uint64_toNat asset)
+  obtain ⟨hvkEq, hvkChain⟩ := hvkV rfl
+  have hkeyHeadV : DW.v V ⟨headW, idW, zero, zero⟩ = ⟨23#64, asset.toBitVec, 0#64, 0#64⟩ := by
+    simp only [DW.v, hheadWv, hidEq, hzv]
+  have hkeyBlocksV : ([namesW, dwAt 6] ++ List.replicate keyDepth ⟨tailW, zero, zero, zero⟩ : List DW).map (DW.v V) =
+      [namesW.v V, DW.v V (dwAt 6)] ++ List.replicate keyDepth ⟨19#64, 0#64, 0#64, 0#64⟩ := by
+    simp only [List.map_append, List.map_cons, List.map_nil, List.map_replicate, DW.v, htailWv, hzv]
+  rw [hkeyHeadV, hkeyBlocksV] at hvkEq hvkChain
+  refine ⟨by omega, namesW.v V, ?_⟩
   obtain ⟨hsaltEq, hsaltChain⟩ := hsaltV rfl
   obtain ⟨hh0Eq, hh0Q⟩ := hh0V rfl
   obtain ⟨haloneEq, haloneChain⟩ := haloneV rfl
@@ -905,13 +943,16 @@ private theorem checkPayment_bwp {H : Comp} {Q : Asked} {mem : Heap} {sponge : S
   have htxEq : tx.v V = chosen.v V := hsame rfl
   rw [hchV, heqV, maskOf_getLsbD_zero] at htxEq
   by_cases hta : tx.v V = alone.v V
-  · refine ⟨none, hsaltChain, hh0Q, haloneChain, ?_⟩
-    exact haloneEq.symm.trans hta.symm
+  · refine ⟨none, hvkChain, ?_⟩
+    rw [← hvkEq]
+    exact ⟨hsaltChain, hh0Q, haloneChain, haloneEq.symm.trans hta.symm⟩
   · have hdec : decide (tx.v V = alone.v V) = false := decide_eq_false hta
     simp only [hdec, Bool.false_eq_true, ↓reduceIte] at htxEq
     let blks := paymentSaltBlocks (acct.v V) (vkW.v V) (DW.v V (dwAt 2)) (post.v V)
       (V (pub 4).id) (V (pub 14).id) asset.toBitVec (V (pub 15).id)
-    refine ⟨some (peerW.v V), hsaltChain, hh0Q, ?_, ?_⟩
+    refine ⟨some (peerW.v V), hvkChain, ?_⟩
+    rw [← hvkEq]
+    refine ⟨hsaltChain, hh0Q, ?_, ?_⟩
     · show ChainIn H Q Dg.zero ([H (chain H blks) Dg.zero, acct.v V] ++ [peerW.v V])
       rw [ChainIn.append]
       refine ⟨haloneChain, ?_, trivial⟩
@@ -952,7 +993,7 @@ def PaymentAccepted (H : Comp) (Q : Asked) (c : SlabCircuit) (states : Nat) (a :
     pre = mosaicStateRoot H preW ∧
     post = mosaicStateRoot H postW ∧
     outs = [0#64, cash, amount] ++ tx.words ++ [nonce, slot] ++ key.words ++ inst.words ∧
-    ∃ vk peer, PaymentOpening H Q tx key vk pre post nonce cash a.toBitVec amount peer
+    ∃ names peer, BoundPaymentOpening H Q tx key names terms pre post nonce cash a.toBitVec amount peer
 
 private def mosaicContracts (H : Comp) (Q : Asked) (c : SlabCircuit) (states : Nat)
     (asset : Option UInt64) (payment : Bool := false) :
@@ -1094,10 +1135,10 @@ private theorem entry_region {H : Comp} {Q : Asked} {sponge : SpongeRel} (hs : I
           (fun r _ _ => mosaicContracts H Q c states (some a) payment 0 mem a0 a1 cs (V r.id)) := by
       intro n14 es14 hn14 hnative
       have finishPack : ∀ {n15 : Nat} {es15 : ESt}, n14 ≤ n15 →
-          (payment = true → ∃ vk peer, PaymentOpening H Q
+          (payment = true → ∃ names peer, BoundPaymentOpening H Q
             ⟨V (pub 0).id, V (pub 1).id, V (pub 2).id, V (pub 3).id⟩
             ⟨V (pub 6).id, V (pub 7).id, V (pub 8).id, V (pub 9).id⟩
-            vk (DW.v V (dwAt 2)) (postD.v V)
+            names (DW.v V (dwAt 6)) (DW.v V (dwAt 2)) (postD.v V)
             (V (pub 4).id) (V (pub 14).id) a.toBitVec (V (pub 15).id) peer) →
           SemBWP mem sponge (ContractCallOk (mosaicContracts H Q c states (some a) payment) mem) V ⟨2 + 8⟩ true n15 es15
             (packOuts postD outWires zero)
@@ -1174,8 +1215,8 @@ private theorem entry_region {H : Comp} {Q : Asked} {sponge : SpongeRel} (hs : I
             by rw [hpreRoot, hpreMap],
             by rw [hrec, hpostV, hpostMap], houtsEq⟩
         | true =>
-          obtain ⟨vk, peer, hpo⟩ := hopen rfl
-          rw [hpre, ← hrec] at hpo
+          obtain ⟨names, peer, hpo⟩ := hopen rfl
+          rw [hpre, htrm, ← hrec] at hpo
           exact ⟨hterms, allPub.take argLen, (allPub.drop start).take states, (allPub.drop start).drop states,
             tx, key, inst, nonce, slot, cash, amount, val,
             by simp [allPub, argLen, start, boundContextWords]; omega,
@@ -1184,13 +1225,14 @@ private theorem entry_region {H : Comp} {Q : Asked} {sponge : SpongeRel} (hs : I
             hsmall0 rfl, hsmall1 rfl, hnative,
             by rw [hsplit]; exact hsat,
             by rw [hpreRoot, hpreMap],
-            by rw [hrec, hpostV, hpostMap], houtsEq, ⟨vk, peer, hpo⟩⟩
+            by rw [hrec, hpostV, hpostMap], houtsEq, ⟨names, peer, hpo⟩⟩
       cases payment with
       | false =>
         exact finishPack (Nat.le_refl _) (fun h => by cases h)
       | true =>
         refine (checkPayment_bwp hs a (fun off => Nat.lt_of_lt_of_le (hpub11 off) (by omega))
           ⟨show 2 < n14 by omega, show 3 < n14 by omega, show 4 < n14 by omega, show 5 < n14 by omega⟩
+          ⟨show 6 < n14 by omega, show 7 < n14 by omega, show 8 < n14 by omega, show 9 < n14 by omega⟩
           (hpostLt.mono (by omega)) (by omega) hzv).step ?_
         intro _ n15 _ _ ⟨hn15, hpo⟩
         exact finishPack hn15 (fun _ => hpo)

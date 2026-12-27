@@ -306,8 +306,8 @@ theorem opensPayment_of_book {H : Comp} {Q : Asked} {sponge : SpongeRel} (hs : I
       peer := by
   have hport : 2 * L.states + boundContextWords ≤ c.base.pubIoWords.length := by
     simp only [boundContextWords]; omega
-  obtain ⟨_, _, _, _, tx, key, _, nonce, _, cash, amount, _,
-    _, _, _, _, _, _, _, _, _, houts, vk, peer, hpo⟩ :=
+  obtain ⟨hterms, _, _, _, tx, key, _, nonce, _, cash, amount, _,
+    _, _, _, _, _, _, _, _, _, houts, names, peer, hpo⟩ :=
     mosaicPaymentBook_sound hs c.base L.states a hnoShout hport obl mem lanes
       hSat hExec hArena hHash hTable we hEntrySat hwe hRoot hEntryArena hEntryReg hOk
   simp only [stateEntryOuts, mosaicAbi, Option.isSome_some, ↓reduceIte,
@@ -336,7 +336,90 @@ theorem opensPayment_of_book {H : Comp} {Q : Asked} {sponge : SpongeRel} (hs : I
   have hcash : S (nameWords + (outsAt + 1)) = cash := (hSOuts 1 (by decide)).trans ho1
   have hamount : S (nameWords + (outsAt + 2)) = amount := (hSOuts 2 (by decide)).trans ho2
   rw [htx, hkey, hSPre, hSPost, hnonce, hcash, hamount]
-  exact ⟨vk, peer, hpo⟩
+  exact ⟨boundKey H names (dgAt ((stateEntryArgs (mosaicAbi (some a)) obl).map we) 0) a.toBitVec, peer, hpo.2⟩
+
+/-- A one- or two-leg payment whose salt key is derived in-circuit as
+`boundKey H names terms asset` (matching `SolanaSquaredMosaicLeg.checkPayment`). -/
+def OpensBoundPayment (H : Comp) (Q : Asked) (tx account names terms before after : Dg)
+    (nonce cash asset amount : Word) (peer : Option Dg) : Prop :=
+  ChainIn H Q (boundHead asset) (provenBlocks names terms) ∧
+  OpensPayment H Q tx account (boundKey H names terms asset) before after nonce cash asset amount peer
+
+/-- An accepted run of the emitted `--mosaic-payment-leg` book derives `vk`
+in-circuit from the circuit's own `terms c` and `a.toBitVec`. -/
+theorem opensBoundPayment_of_book {H : Comp} {Q : Asked} {sponge : SpongeRel} (hs : IsComp H Q sponge)
+    {c : SlabCall.Circuit} {L : Layout} (a : UInt64)
+    (hcalls : c.calls = []) (hnoShout : c.base.allShoutReads = [])
+    (hpub : c.base.pubIoWords.length = L.args + 2 * L.states) (hargs : 16 ≤ L.args)
+    (obl : Bool) (mem : Heap) (lanes : List (SemSrc × (Nat → BitVec 64)))
+    (hSat : ∀ l ∈ lanes, l.1 ∈ (mosaicBook c.base L.states (some a) true).srcs ∧
+      (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
+    (hExec : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).execPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
+    (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ addr, p.addr = some addr ∧ p.vals.map l.2 = [(mem (l.2 addr)).1, (mem (l.2 addr)).2])
+    (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2))
+    (hTable : ∀ l ∈ lanes, ∀ tp, Effect.tread tp ∈ (compile l.1).effects → (l.2 tp.en).getLsbD 0 = true →
+      ∃ j < tp.tbl.length, l.2 tp.key = BitVec.ofNat 64 j ∧ tp.vals.map l.2 = tp.tbl.getD j [])
+    (we : Nat → BitVec 64)
+    (hEntrySat : (stateEntryCircuit (mosaicAbi (some a)) obl).Sat we)
+    (hwe : we entryWEn = BitVec.allOnes 64)
+    (hRoot : ∃ m ∈ lanes, (stateEntryRecord (mosaicAbi (some a)) obl).map we = (compile m.1).record.map m.2)
+    (hEntryArena : ∀ p ∈ stateEntryArenaPorts (mosaicAbi (some a)) obl, (we p.en).getLsbD 0 = true →
+      ∃ addr, p.addr = some addr ∧ p.vals.map we = [(mem (we addr)).1, (mem (we addr)).2])
+    (hEntryReg : we entryWRegion = 0#64) (hOk : we entryWStatus = 0#64)
+    {S : Nat → Word}
+    (hSPre : dgS S (nameWords + preAt) = dgAt (entryPreRoots.map we) 0)
+    (hSPost : dgS S (nameWords + settledAt) = dgAt (entrySettledRoots.map we) 0)
+    (hSOuts : ∀ j, j < 17 → S (nameWords + (outsAt + j)) = we (sOut (mosaicAbi (some a)) obl j)) :
+    ∃ names peer, OpensBoundPayment H Q
+      (dgS S (nameWords + (outsAt + 3)))
+      (dgS S (nameWords + (outsAt + 9)))
+      names (terms c)
+      (dgS S (nameWords + preAt))
+      (dgS S (nameWords + settledAt))
+      (S (nameWords + (outsAt + 7)))
+      (S (nameWords + (outsAt + 1)))
+      a.toBitVec
+      (S (nameWords + (outsAt + 2)))
+      peer := by
+  have hport : 2 * L.states + boundContextWords ≤ c.base.pubIoWords.length := by
+    simp only [boundContextWords]; omega
+  obtain ⟨hterms, _, _, _, tx, key, _, nonce, _, cash, amount, _,
+    _, _, _, _, _, _, _, _, _, houts, names, peer, hpo⟩ :=
+    mosaicPaymentBook_sound hs c.base L.states a hnoShout hport obl mem lanes
+      hSat hExec hArena hHash hTable we hEntrySat hwe hRoot hEntryArena hEntryReg hOk
+  simp only [stateEntryOuts, mosaicAbi, Option.isSome_some, ↓reduceIte,
+    List.range, List.range.loop, List.map_cons, List.map_nil,
+    Dg.words, List.cons_append, List.nil_append, List.cons.injEq, and_true] at houts
+  obtain ⟨_, ho1, ho2, ho3, ho4, ho5, ho6, ho7, _, ho9, ho10, ho11, ho12, _, _, _, _⟩ := houts
+  have hdg : ∀ (off : Nat) (x : Dg),
+      S (nameWords + (outsAt + off)) = x.a →
+      S (nameWords + (outsAt + (off + 1))) = x.b →
+      S (nameWords + (outsAt + (off + 2))) = x.c →
+      S (nameWords + (outsAt + (off + 3))) = x.d →
+      dgS S (nameWords + (outsAt + off)) = x := by
+    intro off x h0 h1 h2 h3
+    unfold dgS
+    refine Dg.ext h0 ?_ ?_ ?_
+    · simpa [Nat.add_assoc] using h1
+    · simpa [Nat.add_assoc] using h2
+    · simpa [Nat.add_assoc] using h3
+  have htx : dgS S (nameWords + (outsAt + 3)) = tx :=
+    hdg 3 tx ((hSOuts 3 (by decide)).trans ho3) ((hSOuts 4 (by decide)).trans ho4)
+      ((hSOuts 5 (by decide)).trans ho5) ((hSOuts 6 (by decide)).trans ho6)
+  have hkey : dgS S (nameWords + (outsAt + 9)) = key :=
+    hdg 9 key ((hSOuts 9 (by decide)).trans ho9) ((hSOuts 10 (by decide)).trans ho10)
+      ((hSOuts 11 (by decide)).trans ho11) ((hSOuts 12 (by decide)).trans ho12)
+  have hnonce : S (nameWords + (outsAt + 7)) = nonce := (hSOuts 7 (by decide)).trans ho7
+  have hcash : S (nameWords + (outsAt + 1)) = cash := (hSOuts 1 (by decide)).trans ho1
+  have hamount : S (nameWords + (outsAt + 2)) = amount := (hSOuts 2 (by decide)).trans ho2
+  have htc : mosaicTerms c.base = terms c := by
+    cases c with | mk base calls =>
+    dsimp only at hcalls; subst hcalls; rfl
+  rw [hterms, htc] at hpo
+  rw [htx, hkey, hSPre, hSPost, hnonce, hcash, hamount]
+  exact ⟨names, peer, hpo⟩
 
 /-- A counterparty who signed this transaction cannot be given a different
 program transition, even if both transitions would satisfy the circuit.
@@ -359,6 +442,20 @@ theorem payment_opening_unique {H : Comp} {Q : Asked}
   have peers := (List.cons.inj heq.2).2
   have e := congrArg List.head? peers
   cases p <;> cases p' <;> exact e
+
+/-- No different circuit (`terms`) or asset can open a payment transaction
+signed for a bound program key unless the ledger hash collided. -/
+theorem payment_opening_binds_circuit {H : Comp} {Q : Asked}
+    (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q)
+    {tx k ns ts b a k' ns' ts' b' a' : Dg} {n l t m n' l' t' m' : Word} {p p' : Option Dg}
+    (signed : OpensBoundPayment H Q tx k ns ts b a n l t m p)
+    (opened : OpensBoundPayment H Q tx k' ns' ts' b' a' n' l' t' m' p') :
+    k = k' ∧ ns = ns' ∧ ts = ts' ∧ b = b' ∧ a = a' ∧ n = n' ∧ l = l' ∧ t = t' ∧ m = m' ∧ p = p' := by
+  obtain ⟨ek, ev, eb, ea, en, el, et, em, ep⟩ := payment_opening_unique nb signed.2 opened.2
+  have hblocks := PanZk.Zkvm.SolanaSquared.Closing.chainFrom_inj nb (by simp [provenBlocks]) signed.1 opened.1 ev
+  have h1 := List.cons.inj hblocks.2
+  have h2 := List.cons.inj h1.2
+  exact ⟨ek, h1.1, h2.1, eb, ea, en, el, et, em, ep⟩
 
 /-- Splicing a bound proof into another transaction contradicts `Where`. -/
 #tooth port_leg_wrong_tx_refused :
@@ -391,7 +488,7 @@ theorem payment_opening_unique {H : Comp} {Q : Asked}
   exact absurd (e₁.trans h0) (by decide)
 
 #assert_std_axioms rows_of_book program_leg portRows_of_book program_port_leg boundContext_length
-  opensPayment_of_book payment_opening_unique
+  opensPayment_of_book opensBoundPayment_of_book payment_opening_unique payment_opening_binds_circuit
   port_leg_wrong_tx_refused port_leg_wrong_nonce_refused port_leg_native_nonzero_amount_refused
 
 end SolanaLift.Surface.MosaicLeg

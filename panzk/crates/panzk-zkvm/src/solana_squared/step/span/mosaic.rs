@@ -144,14 +144,19 @@ impl Program {
         self.prove_with(slrn, public, seed, None)
     }
 
-    /// The payment book checks that the transaction opens to the two states,
-    /// signed amounts, nonce, key and optional counterparty. The extra digests
-    /// are advice. The public layout and the closing room are unchanged.
-    pub fn prove_payment(&self, slrn: &[u8], public: &[u64], seed: [u8; 32], vk: Root, peer: Option<Root>) -> Result<LastWireProof, StepError> {
+    /// The payment book derives `vk = boundKey(names, terms, asset)` inside the VM
+    /// from the supplied shape-names digest (`chain(&shapes)`), this circuit's pinned
+    /// `SSQMOSVK1` terms, and the port asset, then checks that `tx` opens to the two
+    /// states, signed amounts, nonce, derived key and optional counterparty.
+    pub fn prove_payment(&self, slrn: &[u8], public: &[u64], seed: [u8; 32], names: Root, peer: Option<Root>) -> Result<LastWireProof, StepError> {
         if self.ports.is_none() || self.book.name() != "ssq_mosaic_payment_v1" {
             return Err(StepError::Shape("expected --mosaic-payment-leg"));
         }
-        self.prove_with(slrn, public, seed, Some([vk, peer.unwrap_or_default()]))
+        self.prove_with(slrn, public, seed, Some([names, peer.unwrap_or_default()]))
+    }
+
+    pub fn terms(&self) -> Root {
+        self.terms
     }
 
     fn prove_with(&self, slrn: &[u8], public: &[u64], seed: [u8; 32], opening: Option<[Root; 2]>) -> Result<LastWireProof, StepError> {
@@ -218,7 +223,8 @@ impl Registration {
     /// A payment made in a child ledger has the same transaction binding
     /// as a top-level payment. Use this for `--mosaic-payment-leg` books.
     pub fn payment_leg(&self, peer: Option<Root>, slrn: &[u8], public: &[u64], seed: [u8; 32]) -> Result<ProvenLeg, StepError> {
-        let proof = self.program.prove_payment(slrn, public, seed, self.vk(), peer)?;
+        let names = crate::solana_squared::step::chain(&self.key.shapes);
+        let proof = self.program.prove_payment(slrn, public, seed, names, peer)?;
         Ok(ProvenLeg { key: self.key.clone(), shape: self.descriptor.clone(), proof })
     }
 

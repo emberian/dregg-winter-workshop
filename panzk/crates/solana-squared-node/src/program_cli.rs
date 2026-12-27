@@ -8,7 +8,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use panzk_zkvm::solana_squared::{evidence::VkDesc, step::{claims::{Claim, vk_of}, wide}};
 use panzk_zkvm::{
     sem_vm::SemVmProgram,
-    solana_squared::step::{Moves, Root, home_of, tx_of, closing::ProvenLeg, span::recursive::mosaic::{Program, commitment}},
+    solana_squared::step::{Moves, Root, chain, home_of, tx_of, closing::{ProvenKey, ProvenLeg}, span::recursive::mosaic::{Program, commitment}},
     verifier_machine::Descriptor,
 };
 use crate::{book::why, bounty::{At, Desk}, config::{NetworkManifest, load_secret_32}, programs::{Call, Deploy, EvmState, Signed, root, show}, wire::{AcrossLeg, AcrossProof}};
@@ -166,19 +166,6 @@ impl Input {
         if n == 0 || n > words.len().saturating_sub(if self.asset.is_some() { 16 } else { 0 }) / 2 {
             return Err("expected arguments, optional context and gains, then pre and post states".into());
         }
-        // Before registration we have no descriptor name. Record this
-        // shape with a sample transaction, then use the actual registered
-        // key and peer when proving a call. Neither changes the shape.
-        let sample = self.asset.map(|_| {
-            let start = words.len() - 2 * n - 16;
-            let c = &words[start..start + 14];
-            Context { vk: [0; 4], nonce: c[4], slot: c[5], account: c[6..10].try_into().unwrap(),
-                inst: c[10..14].try_into().unwrap(), payer: None }
-        });
-        let context = context.or(sample.as_ref());
-        if let Some(ctx) = context {
-            ctx.fill(&mut words, n, self.asset.ok_or("context requires a port book")?)?;
-        }
         let source = dir.path().join("call.slbc");
         fs::write(&source, &slbc).map_err(why)?;
         let mut c = Command::new(&self.emitter);
@@ -191,23 +178,47 @@ impl Input {
             None => Program::new(&slbc, &mosvk, n, vm),
             Some(a) => Program::with_ports(&slbc, &mosvk, n, a, vm),
         }.map_err(why)?;
+        // Record the verifier descriptor using a sample opening (empty shape list),
+        // then prove the live transaction with the derived descriptor's shape digest.
         let seed = crate::cli::fresh_secret()?;
-        let proof = match context {
+        let sample_proof = match self.asset {
             None => program.prove(&slrn, &words, seed),
-            Some(ctx) => program.prove_payment(&slrn, &words, seed, ctx.vk, ctx.payer),
+            Some(asset) => {
+                let mut sample_words = words.clone();
+                let start = sample_words.len() - 2 * n - 16;
+                let c = &sample_words[start..start + 14];
+                let sample_vk = ProvenKey { shapes: vec![], terms: program.terms(), asset }.bound_vk();
+                let sample_ctx = Context {
+                    vk: sample_vk, nonce: c[4], slot: c[5], account: c[6..10].try_into().unwrap(),
+                    inst: c[10..14].try_into().unwrap(), payer: None,
+                };
+                sample_ctx.fill(&mut sample_words, n, asset)?;
+                program.prove_payment(&slrn, &sample_words, seed, chain(&[]), None)
+            }
         }.map_err(why)?;
-        for (name, text) in proof.files().map_err(why)? {
+        for (name, text) in sample_proof.files().map_err(why)? {
             fs::write(dir.path().join(name), text).map_err(why)?;
         }
         self.emit(Command::new(&self.emitter).arg("--descriptor").arg(dir.path()))?;
         let shape = Descriptor::from_bytes(&read(&dir.path().join("verifier.desc"))?).map_err(why)?;
         let registered = program.register(shape.clone());
+        let leg = match context {
+            None => ProvenLeg { key: registered.key().clone(), proof: sample_proof, shape },
+            Some(ctx) => {
+                let asset = self.asset.ok_or("context requires a port book")?;
+                if ctx.vk != registered.vk() {
+                    return Err("another verifier than the account's".into());
+                }
+                ctx.fill(&mut words, n, asset)?;
+                registered.payment_leg(ctx.payer, &slrn, &words, crate::cli::fresh_secret()?)
+                    .map_err(why)?
+            }
+        };
         let state = words[words.len()-2*n..words.len()-n].to_vec();
         let evm = if let Some(path) = &self.evm_terms {
             if n != 9 { return Err("EVM state requires nine words".into()); }
             Some(EvmState { terms_hex: hex::encode(read(path)?), seq: state[4], root_hex: show(&state[5..].try_into().unwrap()) })
         } else { None };
-        let leg = ProvenLeg { key: registered.key().clone(), proof, shape };
         let d = Deploy {
             descriptor_hex: show(&leg.shape.digest()), mosvk_hex: hex::encode(mosvk), slbc_hex: hex::encode(slbc),
             vk_hex: show(&registered.vk()), commitment_hex: show(&commitment(&state)), account_hex: String::new(),
@@ -357,15 +368,39 @@ pub(crate) fn authored_call(dir: &std::path::Path, inst: Root, slot: u64, vault:
     let program = Program::with_ports(&read(&input.bundle.with_extension("slbc")).unwrap(),
         &read(&input.bundle.with_extension("mosvk")).unwrap(), 1, 17, book).unwrap();
     let order = read(&input.bundle.with_extension("slrn")).unwrap();
-    assert!(program.prove_payment(&order, &public, [9; 32], vk, Some([96; 4])).is_err());
+    let names = chain(&leg.key.shapes);
+    assert!(program.prove_payment(&order, &public, [9; 32], names, Some([96; 4])).is_err());
     assert!(program.prove_payment(&order, &public, [9; 32], [0; 4], Some(payer)).is_err());
+    // A second circuit with different SSQMOSVK1 terms (even satisfying the same
+    // state pair and payment) cannot open a transaction signed for `vk`, because
+    // checkPayment derives `vk = boundKey(names, terms, asset)` inside the VM.
+    let mut other_slbc = crate::programs::tests::circuit(18);
+    // Append a redundant identity row `(wire 14 & all-ones = wire 14)` so the
+    // transition relation is identical while SSQMOSVK1 changes.
+    other_slbc[16..20].copy_from_slice(&4u32.to_le_bytes());
+    for (c, w) in [(0u64, Some(14u32)), (u64::MAX, None), (0, Some(14))] {
+        other_slbc.extend(c.to_le_bytes());
+        other_slbc.extend(u32::from(w.is_some()).to_le_bytes());
+        if let Some(i) = w { other_slbc.extend(i.to_le_bytes()); other_slbc.extend([0, 0]); }
+    }
+    let other_circuit = LoadedSlabCircuit::from_slbc_bytes(&other_slbc).unwrap();
+    let other_mosvk = MosaicVkArtifact::from_circuit(&other_circuit).to_mosvk_bytes();
+    let other_src = dir.join("other.slbc");
+    let other_book_path = dir.join("other.semstate");
+    fs::write(&other_src, &other_slbc).unwrap();
+    input.emit(Command::new(&input.emitter).arg("--mosaic-payment-leg").arg(&other_src).arg("1").arg("17").arg(&other_book_path)).unwrap();
+    let other_vm = Box::leak(Box::new(SemVmProgram::from_lean_state_book_bytes(&read(&other_book_path).unwrap()).unwrap()));
+    let other_program = Program::with_ports(&other_slbc, &other_mosvk, 1, 17, other_vm).unwrap();
+    assert_ne!(other_program.terms(), program.terms());
+    assert!(other_program.prove_payment(&order, &public, [11; 32], names, Some(payer)).is_err());
+    assert!(other_program.prove_payment(&order, &public, [11; 32], vk, Some(payer)).is_err());
     // A second pair of states satisfies exactly the same SLBC, with the
     // same payment. Its witness must fail under the first transaction.
     let mut stale = public.clone();
     stale[16..].copy_from_slice(&[4, 5]);
     let w = circuit.run(&order, &stale[..17]).unwrap();
     circuit.check_witness(&stale, &w).unwrap();
-    assert!(program.prove_payment(&order, &stale, [10; 32], vk, Some(payer)).is_err());
+    assert!(program.prove_payment(&order, &stale, [10; 32], names, Some(payer)).is_err());
     assert_eq!(leg.key.bound_vk(), vk);
     let (before, post) = (commitment(&[2]), commitment(&[3]));
     let gains = Moves { lamports: -12, amount: 8, asset: 17 };

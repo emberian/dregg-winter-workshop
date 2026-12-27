@@ -151,23 +151,27 @@ def boundContextWords : Nat := 16
 
 /-- The signed transaction uses `tx_of(salt, [], [account, payer])`, or
 `[account]` alone. The payer signs its own leg, so the salt must bind
-the other leg. Read the two openings after the padded circuit witness.
-The account key in this preimage is what the payer named. The closing
-book independently checks the actual registered key and the transaction. -/
+the other leg. Read the descriptor-names digest and optional peer after
+the padded circuit witness, and derive `vk = boundKey(names, terms, asset)`
+in-circuit from the circuit's pinned `SSQMOSVK1` (`dwAt 6`) and `asset` so
+no other circuit or asset can satisfy a payment signed for this key. -/
 def checkPayment (n : Nat) (pub : Nat → Wire) (asset : UInt64) (post : DW) (zero : Wire) : SemM Unit := do
   let pair := fun (i : Nat) => do
     let p ← constW (BitVec.ofNat 64 (2 * ((n + 3) / 4) + i))
     consReadW p.toConsPtr
-  let (k0, k1) ← pair 0
-  let (k2, k3) ← pair 1
+  let (n0, n1) ← pair 0
+  let (n2, n3) ← pair 1
   let (p0, p1) ← pair 2
   let (p2, p3) ← pair 3
   let empty : DW := ⟨zero, zero, zero, zero⟩
   let acct : DW := ⟨pub 6, pub 7, pub 8, pub 9⟩
   let tx : DW := ⟨pub 0, pub 1, pub 2, pub 3⟩
-  let tag ← constW 0x3154524f50515353#64 -- SSQPORT1
   let id ← constW (BitVec.ofNat 64 asset.toNat)
-  let salt ← chainM empty [⟨tag, zero, zero, zero⟩, acct, ⟨k0, k1, k2, k3⟩, dwAt 2, post,
+  let head ← constW 23#64
+  let tail ← constW 19#64
+  let vk ← chainM ⟨head, id, zero, zero⟩ ([⟨n0, n1, n2, n3⟩, dwAt 6] ++ List.replicate keyDepth ⟨tail, zero, zero, zero⟩)
+  let tag ← constW 0x3154524f50515353#64 -- SSQPORT1
+  let salt ← chainM empty [⟨tag, zero, zero, zero⟩, acct, vk, dwAt 2, post,
     ⟨pub 4, pub 14, id, pub 15⟩]
   let alone ← chainM empty [← hashD salt empty, acct]
   let both ← hashD alone ⟨p0, p1, p2, p3⟩
