@@ -45,7 +45,7 @@ A network on this machine, from the repository's root:
     cargo build --release --locked -p solana-squared-node --bin solana-squared
     target/release/solana-squared localnet up --dir net --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 
-`VITE_SOLANA2_NODE` names another node at build time (`node` is the one beside the page, wherever the page is), and the page's Node view does so at run time. To hide who asks, give it the address of
+`VITE_SOLANA2_NODE` names the node at build time (`node` is the one beside the page, wherever the page is; `http://127.0.0.1:18902` is localnet), and production `npm run build` refuses to build without it so a hosted page cannot accidentally ship `127.0.0.1`. The page's Node view can also switch nodes at run time. To hide who asks, give it the address of
 `solana-squared onion-gateway`.
 
 The Node view says of which commit the page and its modules are. `scripts/commit.mjs` finds that out and names a commit only where all sources are the commit's and it is on the public main, so build a page for
@@ -62,7 +62,7 @@ absolute path of Playwright's `index.mjs` to run the Chromium shell checks too.
 To keep a build for use and check its offline navigation with Playwright installed,
 run the following after `npm run build:wasm`.
 
-    npm run build
+    VITE_SOLANA2_NODE=node npm run build
     node scripts/shell-check.mjs
 
 To check a live network with the local node binary, use this command.

@@ -16,8 +16,8 @@ const web = resolve(import.meta.dirname, "..");
 const root = resolve(web, "../..");
 const cache = resolve(process.env.CARGO_TARGET_DIR || join(root, "target"), "wallet-wasm");
 const env = { ...process.env, CARGO_TARGET_DIR: cache };
-function run(cmd, args, cwd = web) {
-  execFileSync(cmd, args, { cwd, env, stdio: "inherit" });
+function run(cmd, args, cwd = web, extra = {}) {
+  execFileSync(cmd, args, { cwd, env: { ...env, ...extra }, stdio: "inherit" });
 }
 
 // Only the Linux integrator opts into fetching toolchains. Keep them beside
@@ -129,7 +129,7 @@ function buildPage(stage, ...options) {
   });
   symlinkSync(join(web, "node_modules"), join(page, "node_modules"), "dir");
   run("npm", ["run", "build:wasm", "--", stage, ...options]);
-  run("npm", ["run", "build"], page);
+  run("npm", ["run", "build"], page, { VITE_SOLANA2_NODE: env.VITE_SOLANA2_NODE || "node" });
 }
 
 // Keep the real HTTP run independent of the full site build. Reuse the
