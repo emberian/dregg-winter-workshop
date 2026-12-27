@@ -273,6 +273,9 @@ fn restart_at_every_phase(
         assert!(e.contains("lost reply") && e.contains("pending rent"), "{e}");
     };
     let held = |key| l.account(&key).unwrap().unwrap().lamports;
+    let inbox_rent: u64 = (0..3)
+        .map(|seq| held(l.record(vault::INBOX_V3_SEED, seq)))
+        .sum();
 
     // A second payer was interrupted with *both* accounts funded. The
     // other payer's success must neither strand its rent nor be taken as its
@@ -317,8 +320,12 @@ fn restart_at_every_phase(
     assert_eq!(l.head().unwrap().batch, frame.batch);
     cut(vault, 3, true);
     assert_eq!(l.head().unwrap().batch, frame.batch + 1);
+    for seq in 0..3 {
+        assert!(l.account(&l.record(vault::INBOX_V3_SEED, seq)).unwrap().is_none());
+    }
     let out = l.record(vault::OUTBOX_V3_SEED, frame.batch);
-    assert_eq!(funds(l) + held(state) + held(out), before);
+    let after_settle = before + inbox_rent;
+    assert_eq!(funds(l) + held(state) + held(out), after_settle);
 
     // Submit the accepted instruction again, once with the checked receipt
     // still funded, once after cleanup. A fresh hash and signature exclude
@@ -341,16 +348,16 @@ fn restart_at_every_phase(
     // A confirmed advance and a live receipt coexist. Losing the refund
     // twice (first before, then after its effect) cannot trigger another pay.
     cut(verifier, 2, false);
-    assert_eq!(funds(l) + held(state) + held(out), before);
+    assert_eq!(funds(l) + held(state) + held(out), after_settle);
     cut(verifier, 2, true);
     assert!(l.account(&state).unwrap().is_none());
     reject_replay();
-    assert_eq!(funds(l) + held(out), before);
+    assert_eq!(funds(l) + held(out), after_settle);
     let e = l.verify_and_settle(frame, proof, DECIDER_STATE).unwrap_err();
     assert!(e.contains("unconfirmed") && e.contains("accounts cleared"), "{e}");
     assert!(l.account(&buffer).unwrap().is_none());
     assert!(l.account(&state).unwrap().is_none());
-    assert_eq!(calls(l, &l.program_id), [1, 2, 2, 2, 3]);
+    assert_eq!(calls(l, &l.program_id), [1, 2, 2, 2, 3, 5, 5, 5]);
     let e = rival.verify_and_settle(frame, proof, DECIDER_STATE).unwrap_err();
     assert!(e.contains("unconfirmed") && e.contains("accounts cleared"), "{e}");
     assert_eq!(funds(&rival), rival_before);
@@ -361,8 +368,8 @@ fn restart_at_every_phase(
         .filter(|&op| op < OP_STAGE_OPEN)
         .collect();
     assert_eq!(verify_ops, [1, 1, 3, 3, 3, 2, 2]);
-    assert_eq!(calls(l, &l.program_id), [1, 2, 2, 2, 3]);
-    assert_eq!(funds(l) + held(out), before);
+    assert_eq!(calls(l, &l.program_id), [1, 2, 2, 2, 3, 5, 5, 5]);
+    assert_eq!(funds(l) + held(out), after_settle);
 }
 
 fn noncurrent_header(l: &InMemoryLiteSvmL1, circuit: &Circuit) {
@@ -588,6 +595,9 @@ fn exercise_decider(scenario: Scenario) {
     reject_bad_proofs(&l, m, &frame, &proof);
 
     let before = funds(&l);
+    let inbox_rent: u64 = (0..3)
+        .map(|seq| account(&l, l.record(vault::INBOX_V3_SEED, seq).to_bytes()).lamports)
+        .sum();
     let (partial, checked) = l.crank_decider(&proof, false).unwrap();
     assert!(!checked);
     refused_settle(&l, partial, 307);
@@ -613,17 +623,20 @@ fn exercise_decider(scenario: Scenario) {
     assert_eq!(fresh.verify_and_settle(&frame, &proof, DECIDER_STATE).unwrap(), 0);
     four_cranks_and_close(&l, &p.decider, start, proof.len());
     assert!(l.account(&at.into()).unwrap().is_none());
+    for seq in 0..3 {
+        assert!(l.account(&l.record(vault::INBOX_V3_SEED, seq)).unwrap().is_none());
+    }
     let out = l
         .account(&l.record(vault::OUTBOX_V3_SEED, 0))
         .unwrap()
         .unwrap();
-    assert_eq!(funds(&l) + out.lamports, before);
+    assert_eq!(funds(&l) + out.lamports, before + inbox_rent);
     let head = l.head().unwrap();
     assert_eq!(
         (head.batch, head.consumed, head.state),
         (1, 3, frame.statement.post_root)
     );
-    assert_eq!(calls(&l, &l.program_id), [1, 2, 2, 2, 3]);
+    assert_eq!(calls(&l, &l.program_id), [1, 2, 2, 2, 3, 5, 5, 5]);
 
     let balance = l.balance(&recipient).unwrap();
     let previous = tokens(dest);
