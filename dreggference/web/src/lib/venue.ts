@@ -303,6 +303,95 @@ export function lpOrder(g: GaugeReply, opening: ReturnType<typeof liveOpening>, 
   return { order, baseLots, quote, fees, patronage, epoch };
 }
 
+function u32le(n: number) {
+  check(Number.isInteger(n) && n >= 0 && n <= 0xffffffff);
+  const bytes = new Uint8Array(4);
+  new DataView(bytes.buffer).setUint32(0, n, true);
+  return hex(bytes);
+}
+
+function blobHex(h: string) {
+  const clean = h.trim().toLowerCase();
+  check(clean.length % 2 === 0 && /^(?:[0-9a-f]{2})*$/.test(clean));
+  return u32le(clean.length / 2) + clean;
+}
+
+/** AutopoieticMove::TickGauge (tag 7): flush thin-LP patronage stream and advance epoch when due. */
+export function tickGaugeOrder(g: GaugeReply, opening: ReturnType<typeof liveOpening>): BearerOrder {
+  return {
+    home: g.venue.address,
+    slot: g.quoteSlot,
+    cash: 0n,
+    changes: [],
+    action: { do: "autopoietic_venue", leg_hex: opening.books + "07" },
+  };
+}
+
+/** AutopoieticMove::Endow (tag 0): add reward endowment to fund the thin-LP and finality-relayer streams. */
+export function endowOrder(g: GaugeReply, opening: ReturnType<typeof liveOpening>, amount: bigint): BearerOrder {
+  if (amount <= 0n || amount >= Q) throw new Error("Enter a positive endowment amount within the ledger limit.");
+  const reward = opening.key.reward;
+  return {
+    home: g.venue.address,
+    slot: g.quoteSlot,
+    cash: reward === 0n ? -amount : 0n,
+    ...(reward !== 0n && { token: { asset: String(reward), amount: -amount } }),
+    changes: [],
+    action: { do: "autopoietic_venue", leg_hex: opening.books + "00" + word(amount) },
+  };
+}
+
+/** AutopoieticMove::ClaimRelayerBounty (tag 5): submit finalized chain evidence (`Shown` bytes) to claim the staleness bounty. */
+export function relayerBountyOrder(
+  g: GaugeReply,
+  opening: ReturnType<typeof liveOpening>,
+  feed: number,
+  block: bigint,
+  shownHex: string,
+): BearerOrder {
+  const clean = shownHex.trim().toLowerCase();
+  if (!/^(?:[0-9a-f]{2})+$/.test(clean)) throw new Error("Enter valid hex bytes for the chain state opening (Shown).");
+  const rel = g.relayer;
+  if (!rel || rel.feed !== feed || BigInt(rel.block) !== block) {
+    throw new Error("Quote this feed tip first before building a relayer bounty claim.");
+  }
+  const pay = BigInt(rel.amount);
+  if (pay <= 0n) throw new Error("This feed tip currently pays zero relayer bounty.");
+  const reward = opening.key.reward;
+  return {
+    home: g.venue.address,
+    slot: g.quoteSlot,
+    cash: reward === 0n ? pay : 0n,
+    ...(reward !== 0n && { token: { asset: String(reward), amount: pay } }),
+    changes: [],
+    action: { do: "autopoietic_venue", leg_hex: opening.books + "05" + word(BigInt(feed)) + word(block) + clean },
+  };
+}
+
+/** AutopoieticMove::ClaimSupercompileUpgrade (tag 6) with `KernelPayout::Above` (`Act::VenuePrize`, permissionless L1 payout). */
+export function venuePrizeAction(
+  opening: ReturnType<typeof liveOpening>,
+  slbcHex: string,
+  slrnHex: string,
+  certificateHex: string,
+  finderHex: string,
+  saltHex: string,
+) {
+  const finder = finderHex.trim().toLowerCase(), salt = saltHex.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(finder)) throw new Error("Enter a 32-byte finder public key in hex.");
+  if (!/^[0-9a-f]{64}$/.test(salt)) throw new Error("Enter a 32-byte salt in hex.");
+  if (!slbcHex.trim() || !slrnHex.trim() || !certificateHex.trim()) {
+    throw new Error("Provide SLBC circuit bytes, SLRN schedule bytes, and upgrade certificate bytes.");
+  }
+  return {
+    act: "claims",
+    of: {
+      do: "venue_prize",
+      leg_hex: opening.books + "06" + blobHex(slbcHex) + blobHex(slrnHex) + blobHex(certificateHex) + finder + salt + "00",
+    },
+  };
+}
+
 export const actionFee = 5000n;
 export function bearerAction(order: BearerOrder, signer: string, salt: string, signature = "") {
   check(/^[a-f0-9]{64}$/.test(signer) && /^[a-f0-9]{64}$/.test(salt));

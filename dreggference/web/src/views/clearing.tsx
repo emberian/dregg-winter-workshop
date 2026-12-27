@@ -6,7 +6,7 @@ import { directory, KINDS, type Kind } from "../objects";
 import { venueTakesActs } from "../lib/settlement";
 import { Copy, Facts, Panel } from "../ui";
 import { Incomplete } from "./explorer/things";
-import { Cover, Dealer, Ladder, LiveGauge, Margin, Sweep } from "./market_instruments";
+import { Cover, Dealer, FeedPanel, Ladder, LiveGauge, Margin, Sweep } from "./market_instruments";
 
 export function Clearing(p: { chain: Chain; session: Session; kind: string; address?: string }) {
   const dir = directory(p.chain), all = () => dir.markets();
@@ -38,7 +38,7 @@ export function Clearing(p: { chain: Chain; session: Session; kind: string; addr
             </Panel>}
           </Show>
           <Show when={all() && p.kind === "polytope-margin"}><Margin desk={desk} /></Show>
-          <Show when={all() && p.kind === "dark-ladder"}><LiveGauge desk={desk} /></Show>
+          <Show when={all() && (p.kind === "dark-ladder" || p.kind === "autopoietic-venue")}><LiveGauge desk={desk} /><FeedPanel desk={desk} /></Show>
         </Show>
       </Show>
     </>}>
@@ -46,6 +46,10 @@ export function Clearing(p: { chain: Chain; session: Session; kind: string; addr
         <Match when={p.kind === "dark-ladder" && all()?.darkLadder}>
           <div class="columns"><Ladder desk={desk} /><Show when={ladderCanSweep()}><Sweep desk={desk} /></Show></div>
           <LiveGauge desk={desk} />
+        </Match>
+        <Match when={p.kind === "autopoietic-venue" && all()?.autopoieticVenues?.some(v => v.address === p.address)}>
+          <LiveGauge desk={desk} initialAddress={p.address} />
+          <FeedPanel desk={desk} />
         </Match>
         <Match when={all()?.claims.find(m => m.of.address === claim())}>{m => <Dealer desk={desk} market={m()} />}</Match>
         <Match when={all()?.polytopeCovers?.find(v => v.escrow === p.address)}>{c =>

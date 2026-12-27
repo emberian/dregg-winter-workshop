@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import test from "node:test";
 import assert from "node:assert/strict";
-import { settlementLabel, takesActs, venueProofMode, venueSettlement, venueTakesActs } from "../src/lib/settlement.ts";
+import { isCoverVerified, settlementLabel, takesActs, unprovedNotice, venueProofMode, venueSettlement, venueTakesActs } from "../src/lib/settlement.ts";
 
 test("settlement badges distinguish L1 proofs, circuit checks and unproved routes", () => {
   assert.equal(settlementLabel("l1_proof"), "Settled in L1 batch proof");
@@ -72,4 +72,26 @@ test("venueTakesActs resolves direct mode and venueProofs fallback without enabl
   assert.equal(venueTakesActs(true, "l1_proof", rows, addr, "darkLadder", false), false);
   assert.equal(venueTakesActs(true, undefined, [], addr, "darkLadder"), false);
   assert.equal(venueTakesActs(false, "circuit_checked", rows, other, "scoringDealer", false), true);
+});
+
+test("venueProofMode takes weaker mode on conflict, autopoietic-venue labels, and cover verification", () => {
+  const provedAddr = "aa".repeat(32), unprovedAddr = "bb".repeat(32);
+  const rows = [
+    { venue: "scoringDealer", address: provedAddr, proofMode: "l1_proof" },
+    { venue: "autopoieticVenue", address: unprovedAddr, proofMode: "unproved" },
+  ];
+  assert.equal(venueProofMode(undefined, rows, unprovedAddr, "scoringDealer"), undefined);
+  assert.equal(venueTakesActs(true, undefined, rows, unprovedAddr, "scoringDealer", true), false);
+  assert.equal(venueProofMode("l1_proof", rows, unprovedAddr, "autopoieticVenue"), "unproved");
+  assert.equal(venueTakesActs(true, "l1_proof", rows, unprovedAddr, "autopoieticVenue", true), false);
+  assert.equal(venueSettlement({ kind: "autopoietic-venue", of: { proofMode: "unproved", l1Proved: true } }), "Outside the L1 batch proof");
+  assert.equal(venueSettlement({ kind: "autopoietic-venue", of: { proofMode: "l1_proof", l1Proved: true } }), "Settled in L1 batch proof");
+  assert.equal(isCoverVerified("l1_proof", true), true);
+  assert.equal(isCoverVerified("circuit_checked", true), true);
+  assert.equal(isCoverVerified("circuit_checked", true, true), false, "circuit_checked is not verified on a proof network");
+  assert.equal(isCoverVerified("l1_proof", true, true), true);
+  assert.equal(isCoverVerified("unproved", true), false);
+  assert.equal(isCoverVerified("l1_proof", false), false);
+  assert.equal(isCoverVerified(undefined, true), false);
+  assert.match(unprovedNotice("trading on this venue"), /^Not yet proved on this network.*requires an L1 proof\.$/);
 });

@@ -2,7 +2,8 @@
 // What the wallet can still name after an answer was lost or a page was closed. A node and Solana are played. `node --test wallet-ext/tests/`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce, named, namedV2 } from "../src/ledger.ts";
+import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce, named, namedV2, venueMode } from "../src/ledger.ts";
+import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "../src/polytope.ts";
 import { Names } from "../src/names.ts";
 import { Node, Solana } from "../src/node.ts";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
@@ -1801,4 +1802,215 @@ test("Ledger.#do preserves the action error when recording failure in activity t
     throw new Error("The wallet worker has closed.");
   };
   await assert.rejects(ledger.swap(false, 5_000_000n, 1_000_000n), /The wallet worker has closed/);
+});
+
+test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview check, and H1a venueOrder", async () => {
+  const m1 = "a1".repeat(32), m2 = "a2".repeat(32), salt = "b1".repeat(32), certHex = "c1c2c3c4", posHex = "d1".repeat(32);
+  const venueAddr = "e1".repeat(32), otherVenue = "e2".repeat(32);
+  const mixedRows = [
+    { venue: "scoringDealer", address: m1, proofMode: "l1_proof" },
+    { venue: "autopoieticVenue", address: m2, proofMode: "unproved" },
+  ];
+  assert.equal(venueMode(undefined, mixedRows, m2, "scoringDealer"), undefined, "must not inherit l1_proof from another address");
+  assert.equal(venueMode("l1_proof", mixedRows, m2, "autopoieticVenue"), "unproved", "weaker row wins over stale direct l1_proof");
+
+  const escrow = polytopeEscrow({
+    owner: HERE, markets: [m1, m2], posted: 100_000n, separableCollateral: 200_000n,
+    bandsSets: 4n, certHex, positionHex: posHex,
+  });
+  const otherEscrow = "f9".repeat(32);
+  const certDigest = Buffer.from((await import("@noble/hashes/blake3.js")).blake3(Buffer.from(certHex, "hex"))).toString("hex");
+  const coverObj = {
+    owner: HERE, escrow: escrow.address, markets: [m1, m2], posted: "100000", lockedLamports: "100000",
+    separableCollateral: "200000", savings: "100000", bandsSets: "4", bands4Proven: true,
+    certDigest, positionHex: posHex, settled: false, needsOpening: false, paidAlone: null,
+    proofMode: "l1_proof", l1Proved: true,
+  };
+  let venueProofs = [
+    { venue: "claims", address: m1, proofMode: "l1_proof" },
+    { venue: "claims", address: m2, proofMode: "l1_proof" },
+    { venue: "polytopeMargin", address: escrow.address, proofMode: "l1_proof" },
+    { venue: "autopoieticVenue", address: venueAddr, proofMode: "l1_proof" },
+  ];
+  let coverMode = "l1_proof";
+  let settleReply = half => ({
+    escrow: escrow.address, slot: "10", txHex: "12".repeat(32),
+    liabilityOwed: "40000", excessCollateralRefund: "60000", extraLamportsReturned: "0",
+    notes: [], closes: !half,
+    accounts: [{ address: HERE, lamports: half ? "40000" : "100000", nonce: "1", messageHex: expectedMsg }],
+  });
+  const net = { batches: 3, exits: {}, state: { slot: "9", venueProofs } };
+  const { wallet, ledger } = played(net);
+  const baseFetch = globalThis.fetch;
+  const sent = [];
+  const expectedMsg = "ee".repeat(50);
+  const venueTx = "33".repeat(32), venueDigest = "44".repeat(32);
+  let settledBy = "proof";
+  const origNet = wallet.network.bind(wallet);
+  wallet.network = async () => ({ ...(await origNet()), settledBy, oneTime: settledBy === "proof" });
+  globalThis.fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (p === "/markets") {
+      return Response.json({
+        ok: {
+          slot: "9", asset: "1", house: h(32), feeParts: "10", gives: { lamports: "0", tokens: "0", to: [] },
+          venueProofs,
+          clmm: { address: h(32), reserves: { lamports: "1", tokens: "1" }, sqrtPrice: "1", liquidity: "1", tick: 0, ticks: [], ranges: [] },
+          books: [],
+          hall: { address: h(32), stores: [], market: { goods: [], level: "1", levels: 2, most: "1", start: "0", open: "1", clear: "1" }, batch: "0", closes: "1", quotes: [], waiting: [], ended: [], resolved: [] },
+          autopoieticVenues: [{
+            proofMode: venueProofs.find(v => v.address === venueAddr)?.proofMode ?? "unproved",
+            l1Proved: true, address: venueAddr, base: "7", lotSize: "1", quote: "0", reward: "7",
+            lockedReward: "100", dreggAsset: "7", lockedDregg: "100", totalShares: "10", lastSlot: "9",
+            feePerShareQ62: "0", rewardPerShareQ62: "0", reward_per_share_x64: "0",
+          }],
+          claims: [
+            { proofMode: "l1_proof", name: "M1", reads: "rule", sets: "0", now: null, watch: {}, notes: 0, outcome: { number: "1", pays: ["100000", "0"] }, of: { address: m1, shape: { ranges: { cuts: ["1"] } }, legs: ["No", "Yes"], q: "100000", opens: "1", deadline: "10", epochSlots: "1", rule: "", profile: "everyday80", hall: null }, hall: null },
+            { proofMode: "l1_proof", name: "M2", reads: "rule", sets: "0", now: null, watch: {}, notes: 0, outcome: { number: "0", pays: ["0", "100000"] }, of: { address: m2, shape: { ranges: { cuts: ["1"] } }, legs: ["No", "Yes"], q: "100000", opens: "1", deadline: "10", epochSlots: "1", rule: "", profile: "everyday80", hall: null }, hall: null },
+          ],
+          polytopeCovers: [{ ...coverObj, proofMode: coverMode }],
+        },
+      });
+    }
+    if (p === "/markets/quote") {
+      const q = JSON.parse(init.body);
+      if (q.venue === "polytope_settle") {
+        return Response.json({ ok: settleReply(q.only === "claim") });
+      }
+      if (q.venue === "venue_order") {
+        const isLock = q.order.action.do === "lock";
+        return Response.json({
+          ok: {
+            tx: venueTx, holder: HERE, home: q.order.address, message_hex: venueDigest,
+            nonce: "1", slot: "10", until: String(q.order.until),
+            keys: isLock ? [q.order.address, HERE] : [HERE, q.order.address],
+            lamports: "-5000", asset: "7", amount: "0",
+            rights: isLock ? [{ kind: String((1n << 62n) + 3n), asset: "42", balance: "0", change: String(q.order.action.shares) }] : [],
+            proofMode: "l1_proof",
+          },
+        });
+      }
+    }
+    if (p === "/market") {
+      sent.push(JSON.parse(init.body));
+      net.batches++;
+      net.state = { slot: String(Number(net.state.slot) + 1), venueProofs };
+      return Response.json({ ok: coverObj });
+    }
+    return baseFetch(url, init);
+  };
+  const signedReqs = [];
+  let digestReply = expectedMsg;
+  let venueTxReply = venueTx, venueDigestReply = venueDigest;
+  wallet.approve = async req => {
+    signedReqs.push(req);
+    if (req.update?.what?.venue) {
+      return { auth: ["cd".repeat(64)], tx: venueTxReply, uses: [{ nonce: "1", digest: venueDigestReply }], change: null, until: String(req.update.until) };
+    }
+    return { signature: "ab".repeat(64), signedDigest: digestReply };
+  };
+  const portfolio = { markets: [m1, m2], coef: [[1n, -1n], [-1n, 1n]], prompt: true, salt };
+  const marginQuote = { posted: "100000", separableCollateral: "200000", savings: "100000", certHex, positionHex: posHex, bandsSets: "4", bands4Proven: true, bandsProofHex: "ff".repeat(8) };
+
+  // Must-change #1: on ANY proof-enforcing Ledger, polytopeCover must be refused (with zero margin rows AND with another escrow's l1_proof row).
+  venueProofs = [
+    { venue: "claims", address: m1, proofMode: "l1_proof" },
+    { venue: "claims", address: m2, proofMode: "l1_proof" },
+  ];
+  await assert.rejects(ledger.polytopeCover(portfolio, marginQuote), /Refusing to submit to polytopeMargin/);
+  venueProofs = [
+    { venue: "claims", address: m1, proofMode: "l1_proof" },
+    { venue: "claims", address: m2, proofMode: "l1_proof" },
+    { venue: "polytopeMargin", address: otherEscrow, proofMode: "l1_proof" },
+  ];
+  await assert.rejects(ledger.polytopeCover(portfolio, marginQuote), /Refusing to submit to polytopeMargin/);
+  assert.equal(signedReqs.length, 0, "must never sign polytopeCover on a proof network");
+
+  // With explicit non-proof opt-in (committee fixture), polytopeCover still signs the verified leg.
+  const committeeLedger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }), { allowUnprovedVenues: true });
+  const funded = await committeeLedger.polytopeCover(portfolio, marginQuote);
+  assert.equal(funded.status, "done");
+  assert.deepEqual(signedReqs[0].leg.tx.step.keys, [HERE, escrow.address]);
+  assert.equal(signedReqs[0].leg.deltas[0].delta, -105_000n);
+  assert.equal(sent[0].act, "claims");
+  assert.equal(sent[0].of.do, "polytope_cover");
+  assert.equal(sent[0].of.bands_sets, 4);
+
+  // Proof-enforcing ledger for settlement & venueOrder checks.
+  venueProofs = [
+    { venue: "claims", address: m1, proofMode: "l1_proof" },
+    { venue: "claims", address: m2, proofMode: "l1_proof" },
+    { venue: "polytopeMargin", address: escrow.address, proofMode: "l1_proof" },
+    { venue: "autopoieticVenue", address: venueAddr, proofMode: "l1_proof" },
+  ];
+
+  const halfPreview = { liabilityOwed: "40000", excessCollateralRefund: "60000", extraLamportsReturned: "0", accounts: [{ address: HERE, lamports: "40000" }] };
+  const fullPreview = { liabilityOwed: "40000", excessCollateralRefund: "60000", extraLamportsReturned: "0", accounts: [{ address: HERE, lamports: "100000" }] };
+
+  const settledHalf = await ledger.polytopeSettle(escrow.address, halfPreview, "claim");
+  assert.equal(settledHalf.status, "done");
+  assert.equal(signedReqs[1].leg.tx.step.salt, polytopeHalfCommitment(escrow.commitment, 40_000n, 60_000n, "claim"));
+  assert.deepEqual(signedReqs[1].leg.tx.step.keys, [escrow.address, m1, m2, HERE]);
+  assert.equal(sent[1].of.do, "polytope_settle");
+  assert.equal(sent[1].of.only, "claim");
+
+  const settledFull = await ledger.polytopeSettle(escrow.address, fullPreview);
+  assert.equal(settledFull.status, "done");
+  assert.equal(signedReqs[2].leg.tx.step.salt, polytopeClosedCommitment(escrow.commitment, 40_000n, 60_000n, 0n));
+  assert.equal(sent[2].of.only, undefined);
+
+  // Must-change #2: refuse if fresh quote differs from preview or exceeds posted + extraReturned.
+  await assert.rejects(ledger.polytopeSettle(escrow.address, { ...halfPreview, liabilityOwed: "41000" }, "claim"), /changed since preview/);
+  await assert.rejects(ledger.polytopeSettle(escrow.address, { ...halfPreview, accounts: [{ address: HERE, lamports: "39999" }] }, "claim"), /changed since preview/);
+  const origSettleReply = settleReply;
+  settleReply = () => ({
+    escrow: escrow.address, slot: "10", txHex: "12".repeat(32),
+    liabilityOwed: "40000", excessCollateralRefund: "60000", extraLamportsReturned: "0",
+    notes: [], closes: true,
+    accounts: [{ address: HERE, lamports: "100001", nonce: "1", messageHex: expectedMsg }],
+  });
+  await assert.rejects(ledger.polytopeSettle(escrow.address, { ...fullPreview, accounts: [{ address: HERE, lamports: "100001" }] }), /exceed the escrow's posted collateral/);
+  settleReply = origSettleReply;
+
+  digestReply = "00".repeat(50);
+  await assert.rejects(ledger.polytopeSettle(escrow.address, halfPreview, "claim"), /digest changed/);
+  assert.equal(sent.length, 3);
+
+  digestReply = expectedMsg;
+  coverMode = "unproved";
+  venueProofs = [
+    { venue: "claims", address: m1, proofMode: "l1_proof" },
+    { venue: "claims", address: m2, proofMode: "l1_proof" },
+    { venue: "polytopeMargin", address: escrow.address, proofMode: "unproved" },
+    { venue: "autopoieticVenue", address: venueAddr, proofMode: "l1_proof" },
+  ];
+  const beforeReqs = signedReqs.length;
+  await assert.rejects(ledger.polytopeSettle(escrow.address, fullPreview), /Refusing to submit to polytopeMargin/);
+  assert.equal(signedReqs.length, beforeReqs);
+
+  // H1a venueOrder: Lock (with rights) & Tick (pair, empty rights) + digest mismatch + unproved address refusal.
+  const locked = await ledger.venueOrder("Locked LP shares", venueAddr, "autopoieticVenue", { do: "lock", shares: 2n, open_at: 1 });
+  assert.equal(locked.status, "done");
+  assert.equal(sent[3].act, "venue_order");
+  assert.equal(sent[3].order.address, venueAddr);
+  assert.equal(sent[3].order.action.do, "lock");
+  assert.equal(sent[3].order.action.shares, 2);
+  assert.equal(sent[3].order.action.open_at, 1);
+  assert.equal(sent[3].signature_hex, "cd".repeat(64));
+  assert.deepEqual(signedReqs.at(-1).update.what.venue.rights, [[(1n << 62n) + 3n, 2n]]);
+
+  const ticked = await ledger.venueOrder("Ticked gauge", venueAddr, "autopoieticVenue", { do: "tick" });
+  assert.equal(ticked.status, "done");
+  assert.equal(sent[4].act, "venue_order");
+  assert.equal(sent[4].order.action.do, "tick");
+  assert.deepEqual(signedReqs.at(-1).update.what.venue.rights, []);
+
+  // Refuse when wallet digest does not match quoted message_hex.
+  venueDigestReply = "99".repeat(32);
+  await assert.rejects(ledger.venueOrder("Bad digest", venueAddr, "autopoieticVenue", { do: "tick" }), /Wallet digest did not match/);
+  assert.equal(sent.length, 5);
+  venueDigestReply = venueDigest;
+
+  // Refuse unproved autopoieticVenue address even though venueAddr has l1_proof.
+  await assert.rejects(ledger.venueOrder("Unproved venue", otherVenue, "autopoieticVenue", { do: "tick" }), /Refusing to submit to autopoieticVenue/);
 });

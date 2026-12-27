@@ -5,11 +5,11 @@
 // All of it is the node's word. What an account holds is checked where it is shown.
 import { createMemo, createResource, createRoot, createSignal } from "solid-js";
 export { venueSettlement } from "./lib/settlement";
-import type { VenueStatus, DarkLadder, PolytopeCover, ScoringDealer, Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
+import type { VenueStatus, VenueSummary, DarkLadder, PolytopeCover, ScoringDealer, Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
 import { directoryProof, type DirectoryService } from "./lib/directory_proof";
 import { type Chain, type ProofTask, type ProofWork, type Status, type WindowOrder, asked } from "./chain";
 import type { NodeDesk } from "../wallet-ext/src/credentials";
-import { Reader, base58, said, count, short, sol, some, token } from "./format";
+import { Reader, base58, said, count, decimal, short, sol, some, token } from "./format";
 import type { RootBook } from "./lib/clearing";
 import type { EvmAccount, EvmView } from "./lib/kernel_evm";
 
@@ -44,6 +44,7 @@ export type Thing =
   | { kind: "store"; address: string; hall: string; good: { asset: string; name: string } }
   | { kind: "claims"; address: string; of: ClaimMarket }
   | { kind: "dark-ladder"; address: string; of: DarkLadder }
+  | { kind: "autopoietic-venue"; address: string; of: VenueSummary }
   | { kind: "scoring-dealer"; address: string; of: ScoringDealer; market: string; legs: string[] }
   | { kind: "polytope-margin"; address: string; of: PolytopeCover }
   | { kind: "evm"; address: string; of: EvmAccount }
@@ -68,6 +69,7 @@ export const KINDS: Record<Kind, { one: string; many: string; is: string; place:
   store: { one: "Store account", many: "Store accounts", is: "The bundle hall holds one of its goods in this account.", place: "network", guide: "trading" },
   claims: { one: "Claim market", many: "Claim markets", is: "The outcome determines how the cost of a set is divided among its claims.", place: "markets", guide: "trading" },
   "dark-ladder": { one: "DarkLadder", many: "DarkLadder", is: "Depth is grouped by price. A sweep moves the boundary between filled and open lots.", place: "markets", guide: "http-api/clearing-venues" },
+  "autopoietic-venue": { one: "Autopoietic venue", many: "Autopoietic venues", is: "This self-funding venue issues epoch LP shares and funds thin depth, finality relayers, circuit supercompilation, and batch keepers.", place: "markets", guide: "http-api/clearing-venues" },
   "scoring-dealer": { one: "Scoring dealer", many: "Scoring dealers", is: "The dealer prices a basket against its current inventory.", place: "markets", guide: "http-api/clearing-venues" },
   "polytope-margin": { one: "Polytope margin", many: "Polytope margin escrows", is: "One escrow covers a position across several claim markets.", place: "markets", guide: "http-api/clearing-venues" },
   evm: { one: "EVM account", many: "EVM accounts", is: "Each step changes a token state committed by an Ethereum state root.", place: "apps", guide: "http-api/evm-accounts" },
@@ -127,7 +129,7 @@ export function label(t: Thing): string {
 }
 /** What a thing is called where nothing else says which one it is: with its address, where there may be several of its name. */
 export function nameOf(t: Thing): string {
-  const several = t.kind === "devices" || t.kind === "treasury" || t.kind === "evm" || t.kind === "polytope-margin" || t.kind === "scoring-dealer" || t.kind === "kernel" || t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
+  const several = t.kind === "devices" || t.kind === "treasury" || t.kind === "evm" || t.kind === "polytope-margin" || t.kind === "scoring-dealer" || t.kind === "autopoietic-venue" || t.kind === "kernel" || t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
   return several ? (t.kind === "book" ? "Order book" : label(t)) + " " + short(base58(t.address), 5, 4) : label(t);
 }
 
@@ -146,6 +148,7 @@ export function standing(t: Thing): string {
     case "store": return "Asset " + t.good.asset;
     case "claims": return t.of.outcome ? "Ended" : t.of.hall ? `Open, ${some(t.of.hall.waiting.length, "order")} waiting` : "Awaiting outcome";
     case "dark-ladder": return t.of.backed ? some(t.of.totalLots, "lot") + ", " + t.of.baseLots + " open" : "Backing unavailable";
+    case "autopoietic-venue": return `${count(BigInt(t.of.totalShares))} LP shares, ${decimal(BigInt(t.of.lockedDregg), 6)} $DREGG locked`;
     case "scoring-dealer": return t.of.trades + " trades, " + sol(t.of.cash) + " cash";
     case "polytope-margin": return t.of.settled ? "Settled" : t.of.lockedLamports ? sol(t.of.lockedLamports) + " locked" : sol(t.of.posted) + " posted";
     case "evm": return "Chain " + t.of.chain + ", asset " + t.of.asset + ", step " + t.of.seq;
@@ -205,6 +208,7 @@ function make(chain: Chain) {
       things.push({ kind: "hall", address: markets.hall.address, of: markets.hall });
       markets.hall.market.goods.forEach((good, i) => { const at = markets.hall.stores[i]; if (at) things.push({ kind: "store", address: at, hall: markets.hall.address, good }); });
       if (markets.darkLadder) things.push({ kind: "dark-ladder", address: markets.darkLadder.address, of: markets.darkLadder });
+      for (const venue of markets.autopoieticVenues ?? []) things.push({ kind: "autopoietic-venue", address: venue.address, of: venue });
       for (const c of markets.claims) {
         things.push({ kind: "claims", address: c.of.address, of: c });
         if (c.dealer) things.push({ kind: "scoring-dealer", address: c.dealer.address, of: c.dealer, market: c.of.address, legs: c.of.legs });

@@ -17,24 +17,51 @@ export function takesActs(proved: boolean, mode: unknown): boolean {
   return !proved || mode === "l1_proof";
 }
 
-/** Resolve a venue's reported proof mode from its direct field or the node's `venueProofs` table. */
+const MODE_RANK: Record<ProofMode, number> = {
+  unproved: 0,
+  circuit_checked: 1,
+  l1_proof: 2,
+};
+
+function knownProofMode(mode: unknown): ProofMode | undefined {
+  return typeof mode === "string" && Object.hasOwn(MODE_RANK, mode) ? (mode as ProofMode) : undefined;
+}
+
+/** Resolve a venue's reported proof mode from its direct field and its own `(venue, address)` row in `venueProofs`.
+ *  When `address` is provided, never fall back to another account that happens to share the same venue name.
+ *  When both `direct` and the exact row are present, take the weaker mode so a stale field can never overstate verification. */
 export function venueProofMode(
   direct: unknown,
   venueProofs: readonly { venue: string; address: string; proofMode?: unknown }[] | undefined,
   address?: string,
   venue?: string,
 ): unknown {
-  if (direct !== undefined) return direct;
-  if (!venueProofs) return undefined;
-  if (address) {
-    const byAddr = venueProofs.find(v => v.address === address && (!venue || v.venue === venue));
-    return byAddr?.proofMode;
+  const row = venueProofs
+    ? address
+      ? venueProofs.find(v => v.address === address && (!venue || v.venue === venue))
+      : venue
+        ? venueProofs.find(v => v.venue === venue)
+        : undefined
+    : undefined;
+  const fromRow = row?.proofMode;
+  if (direct !== undefined && fromRow !== undefined) {
+    const a = knownProofMode(direct), b = knownProofMode(fromRow);
+    if (!a) return direct;
+    if (!b) return fromRow;
+    return MODE_RANK[a] <= MODE_RANK[b] ? a : b;
   }
-  if (venue) {
-    const byName = venueProofs.find(v => v.venue === venue);
-    if (byName?.proofMode !== undefined) return byName.proofMode;
-  }
-  return undefined;
+  return direct !== undefined ? direct : fromRow;
+}
+
+/** Whether a PolytopeMargin cover has verified collateral proof (`bands4`). On a proof-settled network, only `l1_proof` counts as verified; on non-proof networks, `circuit_checked` also counts. */
+export function isCoverVerified(mode: unknown, bands4Proven?: boolean, onProofNetwork = false): boolean {
+  if (bands4Proven !== true) return false;
+  return onProofNetwork ? mode === "l1_proof" : (mode === "l1_proof" || mode === "circuit_checked");
+}
+
+/** Standard notice when a venue is not yet proved on a proof-settled network. */
+export function unprovedNotice(what: string): string {
+  return `Not yet proved on this network — ${what} requires an L1 proof.`;
 }
 
 /** Whether a venue accepts writes on this network, checking both its direct mode and `venueProofs`. */
@@ -79,7 +106,7 @@ export function venueSettlement(t: Thing, l1Proved?: boolean): string | undefine
   switch (t.kind) {
     case "pool": case "proved": return settlementLabel(t.holds?.proofMode, l1Proved ?? t.holds?.l1Proved);
     case "notes": case "clmm": case "book": case "hall": case "claims":
-    case "dark-ladder": case "scoring-dealer": case "polytope-margin":
+    case "dark-ladder": case "scoring-dealer": case "polytope-margin": case "autopoietic-venue":
     case "contract": case "kernel": return settlementLabel(t.of.proofMode, l1Proved ?? (t.of as { l1Proved?: boolean }).l1Proved);
     default: return undefined;
   }

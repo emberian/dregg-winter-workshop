@@ -200,7 +200,7 @@ function MarketDeck(p: { chain: Chain }) {
           <DepthBar label="Open depth" value={BigInt(l().baseLots)} limit={BigInt(l().totalLots)} reading={l().totalLots ? decimal(BigInt(l().baseLots) * 1000n / BigInt(l().totalLots), 1) + "%" : "No lots"} />
         }</Show>
       </Destination></Show>
-      <Show when={!dir.read() || venues()?.length}><Destination mark="lp" title="Autopoietic LP" href={route(ladder() ? "dark-ladder" : "clmm")}
+      <Show when={!dir.read() || venues()?.length}><Destination mark="lp" title="Autopoietic LP" href={route("autopoietic-venue")}
         value={venues()?.length ? decimal(venues()!.reduce((n, v) => n + BigInt(v.lockedDregg), 0n), 6) + " $DREGG" : markets() && !venues() ? "Unreported" : missing()}
         note={venues()?.length ? "Locked across " + some(venues()!.length, "venue") : "$DREGG liquidity rewards"}>
         <Show when={venues()?.length}><span class="market-sub">{count(venues()!.reduce((n, v) => n + BigInt(v.totalShares), 0n))} LP shares</span></Show>
@@ -349,7 +349,7 @@ function Actions(p: Context & { item: Thing; at: string; floor?: string | null |
   const { chain, session, item } = p;
   switch (item.kind) {
     case "kernel": case "evm": return <KernelEvm chain={chain} floor={p.floor} kind={item.kind} address={item.address} />;
-    case "dark-ladder": case "scoring-dealer": case "polytope-margin":
+    case "dark-ladder": case "autopoietic-venue": case "scoring-dealer": case "polytope-margin":
       return <Clearing chain={chain} session={session} kind={item.kind} address={item.address} />;
     case "devices": return <DeviceWallet chain={chain} session={session} address={item.address} />;
     case "treasury": return <ObjectActions chain={chain} kind={item.kind} target={{ address: item.address, descriptor: item.of.descriptor, get available() { return p.available?.(); } }} />;
@@ -396,7 +396,7 @@ function App() {
     if (item) return { id, network, item };
     if (previous?.network !== network || previous.id !== id) return;
     const kind = previous.item.kind;
-    if (dir.silent().includes("the markets") && ["clmm", "book", "hall", "store", "claims", "dark-ladder", "scoring-dealer", "polytope-margin"].includes(kind) ||
+    if (dir.silent().includes("the markets") && ["clmm", "book", "hall", "store", "claims", "dark-ladder", "autopoietic-venue", "scoring-dealer", "polytope-margin"].includes(kind) ||
         dir.silent().includes("the ledgers inside") && kind === "child") return previous;
   });
   // Resolve generic account references to the same URL as the venue list.
@@ -516,7 +516,7 @@ function App() {
           <h1>No active pool on this network</h1><a href="#/markets">View markets</a>
         </Match>
         <Match when={place() === "markets" && !address() && (["root-book", "blind-combinatorial"].includes(kind()) ||
-          ["dark-ladder", "scoring-dealer", "polytope-margin"].includes(kind()) && dir.read() && !dir.all().some(t => t.kind === kind()))}>
+          ["dark-ladder", "autopoietic-venue", "scoring-dealer", "polytope-margin"].includes(kind()) && dir.read() && !dir.all().some(t => t.kind === kind()))}>
           <Clearing chain={chain} session={session} kind={kind()} />
         </Match>
         <Match when={place() === "apps" && ["evm", "kernel"].includes(kind()) && (address() === "new" ||

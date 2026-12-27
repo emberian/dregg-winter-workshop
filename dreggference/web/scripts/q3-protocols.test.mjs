@@ -8,7 +8,8 @@ import { exp2NegQ62, log2CeilQ62 } from "../src/quoting.ts";
 import { Q62, dealerGrid, densityQ62, quoteDealer, splineBasis } from "../src/lib/q3_protocols.ts";
 import { MarketClient, signingRequest } from "../src/lib/node.ts";
 import { invoiceNameKey, namedInvoice } from "../src/lib/named_invoice.ts";
-import { followedHeads, gaugeAt, venueSnapshot, recoveryStatement } from "../src/lib/venue.ts";
+import { followedHeads, gaugeAt, venueSnapshot, recoveryStatement, liveOpening, tickGaugeOrder, endowOrder, relayerBountyOrder, venuePrizeAction } from "../src/lib/venue.ts";
+import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "../wallet-ext/src/polytope.ts";
 import { read } from "../src/evm_onboarding.ts";
 
 const bytes = (v, n = 32) => Buffer.alloc(n, v);
@@ -275,4 +276,59 @@ test("Q62 dealer prices use all forecast and loan rows and admit 64 legs", () =>
   const wide = { ...terms, legs: Array(64).fill("leg"), shape: { ranges: { cuts: Array.from({length:63}, (_,i) => String(i+1)) } } };
   assert.equal(dealerGrid(wide).states[63][63], Q62);
   assert.throws(() => dealerGrid({ ...wide, legs: Array(65).fill("leg") }));
+});
+
+test("AutopoieticVenue dependency stream wire builders and unilateral PolytopeMargin settlement match runtime codecs", async () => {
+  const words64 = (...xs) => cat(...xs.map(le));
+  const key = cat(words64(5, 1, 0, 7), u32(1), words64(10, 12, 18), bytes(0, 1), words64(500, 125, 20, 100, 5, 20, 5),
+    u32(1), bytes(2, 1), le(8453), bytes(1, 52), words64(2, 10, 55, 2, 100), bytes(0, 210), le(1), bytes(0, 16));
+  const state = cat(words64(0, 0, 0, 0), bytes(0, 1), u32(1), le(2), bytes(0, 16), bytes(0, 16), le(10),
+    le(2n * Q62), le(0), le(Q62), le(0),
+    words64(20, 30, 60, 0, 3, 10, 3, 20, 12, 12),
+    u32(1), words64(100, 7), bytes(1), u32(0), u32(0), bytes(7, 1));
+  const g = { ...publicGauge(), opening: hex(cat(blob(key), state)), relayer: { feed: 0, block: "9007199254740993", amount: "15" } };
+  g.venue.base = "5"; g.venue.lotSize = "1"; g.venue.reward = "7";
+  const open = liveOpening(g);
+  const tick = tickGaugeOrder(g, open);
+  assert.equal(tick.cash, 0n);
+  assert.equal(tick.changes.length, 0);
+  assert.ok(String(tick.action.leg_hex).endsWith("07"));
+  const endow = endowOrder(g, open, 500n);
+  assert.equal(endow.cash, 0n);
+  assert.deepEqual(endow.token, { asset: "7", amount: -500n });
+  assert.ok(String(endow.action.leg_hex).endsWith("00" + hex(le(500))));
+  const rel = relayerBountyOrder(g, open, 0, 9007199254740993n, "deadbeef");
+  assert.deepEqual(rel.token, { asset: "7", amount: 15n });
+  assert.ok(String(rel.action.leg_hex).endsWith("05" + hex(le(0)) + hex(le(9007199254740993n)) + "deadbeef"));
+  const prize = venuePrizeAction(open, "aa", "bb", "cc", repeat(9), repeat(8));
+  assert.equal(prize.act, "claims");
+  assert.equal(prize.of.do, "venue_prize");
+  assert.ok(prize.of.leg_hex.endsWith(repeat(9) + repeat(8) + "00"));
+
+  // Deterministic PolytopeEscrow address & unilateral half vs full closed commitments.
+  const e1 = polytopeEscrow({
+    owner: repeat(1), markets: [repeat(2), repeat(3)], posted: 100n, separableCollateral: 150n,
+    bandsSets: 4n, certDigest: repeat(4), positionHex: repeat(5),
+  });
+  const e2 = polytopeEscrow({
+    owner: repeat(1), markets: [repeat(2), repeat(3)], posted: 100n, separableCollateral: 150n,
+    bandsSets: 4n, certDigest: repeat(4), positionHex: repeat(5),
+  });
+  assert.deepEqual(e1, e2);
+  assert.equal(e1.address.length, 64);
+  const halfClaim = polytopeHalfCommitment(e1.commitment, 40n, 60n, "claim");
+  const halfRefund = polytopeHalfCommitment(e1.commitment, 40n, 60n, "refund");
+  const closed = polytopeClosedCommitment(e1.commitment, 40n, 60n, 0n);
+  assert.notEqual(halfClaim, halfRefund);
+  assert.notEqual(halfClaim, closed);
+
+  // MarketClient passes `only` on unilateral settlement & `claim_hall` quote.
+  const log = [], node = new Node("https://localhost"), api = new MarketClient(node);
+  node.marketQuote = node.market = async act => { log.push(JSON.parse(actionJson(act))); };
+  await api.settlement(repeat(4), undefined, "claim");
+  await api.settle({ escrow: repeat(4), accounts: [{ lamports: "40" }] }, [{ publicKey: repeat(3), signature: repeat(7, 64) }], undefined, "claim");
+  await api.claimHall(repeat(2), [0, 1], false, 55n, 3n);
+  assert.equal(log[0].only, "claim");
+  assert.equal(log[1].of.only, "claim");
+  assert.deepEqual(log[2], { venue: "claim_hall", address: repeat(2), basket: [0, 1], sell: false, limit: 55, lots: 3 });
 });
