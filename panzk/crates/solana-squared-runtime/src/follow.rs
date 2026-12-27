@@ -56,6 +56,8 @@ const NOTED: u64 = 64;
 const SILENT: Duration = Duration::from_secs(180);
 /// Batches that are asked for at once while there are many to catch up with. A front lets one address have twenty looks a second.
 const AT_ONCE: u64 = 8;
+/// How long a server has for a batch that Solana has not settled. One that says nothing would hold up the others' for longer than the network takes to make several.
+const SOON: Duration = Duration::from_secs(5);
 /// The largest answer of a server.
 const MOST: u64 = 256 << 20;
 /// Batches after which the ledger is written down, so that a restart does not begin with the first.
@@ -191,6 +193,8 @@ impl At {
 struct Source {
     url: String,
     trouble: Option<String>,
+    /// It did not answer the last question for a batch.
+    silent: bool,
     /// How often it gave something that is not the network's: the one that did so least is asked first.
     lied: u64,
     /// Whether it gave a batch since the ledger here was last seen to be Solana's.
@@ -245,7 +249,7 @@ impl Follower {
         let (batches, marks) = (Records::open(&dir.join("batches")).map_err(disk)?, Records::open(&dir.join("state")).map_err(disk)?);
         let steps = marks.get(STEPS).ok().flatten().and_then(|b| crate::terms::read_steps(&b)).filter(|s| follow(&anchor, s).is_some()).unwrap_or_default();
         let at = At { next: 0, inbox_chain: [0; 32], trail: [0; 32], ledger: m.genesis_ledger()?, held: BTreeMap::new() };
-        let sources = urls.iter().map(|u| Source { url: u.trim_end_matches('/').into(), trouble: None, lied: 0, gave: false }).collect();
+        let sources = urls.iter().map(|u| Source { url: u.trim_end_matches('/').into(), trouble: None, silent: false, lied: 0, gave: false }).collect();
         // It goes by no step book, so the name of the ledger is the manifest's.
         let named: [u8; 32] = decode_hex_exact("step_instance_hex", &m.step_instance_hex)?;
         let pool = PoolEnv::of(&m)?.map(|p| (p, dsig_solana_wire::claim_run::dg(&named)));
@@ -328,6 +332,7 @@ impl Follower {
             self.batches.remove(&seq.to_string()).map_err(disk)?;
         }
         (self.agreed, self.marked) = (self.agreed.min(from), self.marked.min(from));
+        self.notes.forget_after(from);
         self.reload(from)
     }
 
@@ -598,7 +603,11 @@ enum Said {
 }
 
 fn get(agent: &ureq::Agent, url: &str) -> Result<Said, String> {
-    let (status, r) = match agent.get(url).call() {
+    ask(agent.get(url))
+}
+
+fn ask(question: ureq::Request) -> Result<Said, String> {
+    let (status, r) = match question.call() {
         Ok(r) => (200, r),
         // One that is asked too often says so with a status like this, and one with nothing to give with another.
         Err(ureq::Error::Status(s, _)) if s == 429 || s >= 500 => return Err(format!("HTTP {s}")),
@@ -635,18 +644,25 @@ impl Shared {
         }
     }
 
-    /// The servers, those first that gave nothing wrong; before all the one whose turn it is ([`Follower::lead`]).
+    /// The servers, those first that answer, and of these who gave the least that was wrong; before all the one whose turn it is ([`Follower::lead`]).
     fn order(&self) -> Vec<(usize, String)> {
         let f = self.lock();
-        let mut all: Vec<_> = f.sources.iter().enumerate().map(|(i, s)| (f.lead != Some(i), s.lied, i, s.url.clone())).collect();
+        let mut all: Vec<_> = f.sources.iter().enumerate().map(|(i, s)| (f.lead != Some(i), s.silent, s.lied, i, s.url.clone())).collect();
         all.sort();
-        all.into_iter().map(|(_, _, i, u)| (i, u)).collect()
+        all.into_iter().map(|(.., i, u)| (i, u)).collect()
     }
 
     /// Ask for batch `seq` and take it, or `had`, what the server of that place said already: whether it was had. `settled`: Solana has it, so a server that has none lacks something.
     fn one(&self, seq: u64, settled: bool, mut had: Option<(usize, Result<Said, String>)>) -> bool {
         for (i, url) in self.order() {
-            let said = had.take_if(|h| h.0 == i).map_or_else(|| get(&self.agent, &format!("{url}/light/batch/{seq}")), |h| h.1);
+            let said = had.take_if(|h| h.0 == i).map_or_else(
+                || {
+                    let question = self.agent.get(&format!("{url}/light/batch/{seq}"));
+                    ask(if settled { question } else { question.timeout(SOON) })
+                },
+                |h| h.1,
+            );
+            self.lock().sources[i].silent = said.is_err();
             let trouble = match said {
                 Ok(Said::Got(v)) => {
                     let taken = match Batch::of_json(&v) {
@@ -814,7 +830,7 @@ impl Shared {
             let mut f = self.lock();
             // Whoever is asked first gave them.
             if f.wrong.is_none()
-                && let Some(s) = f.sources.iter_mut().min_by_key(|s| s.lied)
+                && let Some(s) = f.sources.iter_mut().min_by_key(|s| (s.silent, s.lied))
             {
                 (s.lied, s.trouble) = (s.lied + 1, Some(e));
             }

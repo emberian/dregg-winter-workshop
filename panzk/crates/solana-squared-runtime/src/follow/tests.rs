@@ -321,35 +321,51 @@ fn private_notes_are_found_after_whichever_batch_the_vault_froze() {
     }).unwrap();
     let m = made.manifest;
     let keys: Vec<_> = (0..5).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
-    let mut env = Env::new(&m, None, dir.path()).unwrap();
-    env.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let pool = PoolEnv::of(&m).unwrap().unwrap();
     let (sk, view) = ([31; 32], [41; 32]);
     let wallet = Wallet::from_seed(&view, &dreggference_wire::pool5::pool5_pk_prf(&sk));
     let to = hex::encode(wallet.address(&wallet.index(&[1; 8])).0);
-    let mut state = DeskState::genesis(&env, &m).unwrap();
-    let mut batches = vec![];
-    // Whether the batch pays the owner a note of lamports.
+    // The batches at these slots, and whether each pays the owner a note of lamports.
+    let history = |of: &[(u64, bool)]| {
+        let mut env = Env::new(&m, None, dir.path()).unwrap();
+        env.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let (mut state, mut batches) = (DeskState::genesis(&env, &m).unwrap(), vec![]);
+        for (slot, pays) in of {
+            let items = if *pays {
+                let draft = Draft::new(&mut env, &state, &[]).unwrap();
+                vec![draft.item(&env, crate::wire::MempoolAction::ShieldedFaucet { payment_address_hex: to.clone() }, Some(hex::encode([*slot as u8; 32]))).unwrap()]
+            } else {
+                vec![]
+            };
+            // The first batch takes in what the pool and its faucet begin with.
+            let begins = if batches.is_empty() { m.genesis_pool.as_ref().unwrap().deposits().unwrap() } else { vec![] };
+            let deposits: Vec<_> = begins.into_iter().map(|(to, n)| hex::encode(Entry { of: panzk_zkvm::solana_squared::Deposit::value(n, to), brings: vec![] }.to_bytes())).collect();
+            let deposits = serde_json::from_value(json!(deposits)).unwrap();
+            let public = PublicPart { slot: *slot, inbox: state.ledger.inbox, deposits, prices: [1, 1, 1000], tables: env.tables_in(&items), items, ..PublicPart::default() };
+            let a = assemble(&mut env, &state, &public, &[], false).unwrap();
+            assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+            let cert = sign(&keys, &m.stakes(), &cert_message(&a.header.digest(&HostKeccak256)), &ALL);
+            batches.push(Batch { header: a.header, cert, data: a.data, availability: a.availability });
+            state = a.after;
+        }
+        batches
+    };
     let pays = [false, true, false, true, true, false];
-    for (i, pays) in pays.iter().enumerate() {
-        let items = if *pays {
-            let draft = Draft::new(&mut env, &state, &[]).unwrap();
-            vec![draft.item(&env, crate::wire::MempoolAction::ShieldedFaucet { payment_address_hex: to.clone() }, Some(hex::encode([i as u8; 32]))).unwrap()]
-        } else {
-            vec![]
-        };
-        // The first batch takes in what the pool and its faucet begin with.
-        let begins = if i == 0 { m.genesis_pool.as_ref().unwrap().deposits().unwrap() } else { vec![] };
-        let deposits: Vec<_> = begins.into_iter().map(|(to, n)| hex::encode(Entry { of: panzk_zkvm::solana_squared::Deposit::value(n, to), brings: vec![] }.to_bytes())).collect();
-        let deposits = serde_json::from_value(json!(deposits)).unwrap();
-        let public = PublicPart { slot: i as u64 + 1, inbox: state.ledger.inbox, deposits, prices: [1, 1, 1000], tables: env.tables_in(&items), items, ..PublicPart::default() };
-        let a = assemble(&mut env, &state, &public, &[], false).unwrap();
-        assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
-        let cert = sign(&keys, &m.stakes(), &cert_message(&a.header.digest(&HostKeccak256)), &ALL);
-        batches.push(Batch { header: a.header, cert, data: a.data, availability: a.availability });
-        state = a.after;
-    }
+    let batches = history(&(1..).zip(pays).collect::<Vec<_>>());
+    // Another that the same stake signed: it goes its own way after the third batch, and pays in others.
+    let other = history(&[(1, false), (2, true), (3, false), (7, true), (8, false), (9, true)]);
     let w = World { m, keys, batches, steps: vec![], dir };
+    let finds = |f: &Shared, last: usize| {
+        let f = f.lock();
+        // As `escape --notes` reads it.
+        let told: Told = serde_json::from_value(f.note_history([0; 3]).unwrap()).unwrap();
+        let commitment = f.at.ledger.get(&pool.notes).and_then(|a| a.as_vk()).and_then(|a| narrow(&a.commitment)).unwrap();
+        let (history, inst) = (History::of(&told).unwrap(), f.pool.as_ref().unwrap().1);
+        let account = history.account(&pool, inst, &commitment).unwrap();
+        let mine = history.unspent(&Keys::new(sk, &view), &account, pool.shielded.asset);
+        assert_eq!(mine.len(), pays[..last].iter().filter(|p| **p).count(), "after batch {last}");
+        assert!(mine.iter().all(|o| o.note.amount == pool.pays[0]));
+    };
     for last in 1..=pays.len() {
         let dir = tempfile::tempdir().unwrap();
         let open = |url: String| Shared { f: Mutex::new(Follower::open(dir.path(), w.m.clone(), &[url]).unwrap()), agent: ureq::Agent::new() };
@@ -365,15 +381,15 @@ fn private_notes_are_found_after_whichever_batch_the_vault_froze() {
         }
         let frozen = L1VaultSnapshot { frozen: true, ..w.vault(last, 0, 1) };
         assert_eq!(f.sees(&frozen), last as u64);
-        let f = f.lock();
-        // As `escape --notes` reads it.
-        let told: Told = serde_json::from_value(f.note_history([0; 3]).unwrap()).unwrap();
-        let commitment = f.at.ledger.get(&pool.notes).and_then(|a| a.as_vk()).and_then(|a| narrow(&a.commitment)).unwrap();
-        let (history, inst) = (History::of(&told).unwrap(), f.pool.as_ref().unwrap().1);
-        let account = history.account(&pool, inst, &commitment).unwrap();
-        let mine = history.unspent(&Keys::new(sk, &view), &account, pool.shielded.asset);
-        assert_eq!(mine.len(), pays[..last].iter().filter(|p| **p).count(), "after batch {last}");
-        assert!(mine.iter().all(|o| o.note.amount == pool.pays[0]));
+        finds(&f, last);
+    }
+    for last in 4..=pays.len() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Shared { f: Mutex::new(Follower::open(dir.path(), w.m.clone(), &[server(w.shows(&other, &[]))]).unwrap()), agent: ureq::Agent::new() };
+        assert_eq!(f.sees(&w.vault(2, 0, 1)), other.len() as u64);
+        f.lock().sources[0].url = server(w.honest());
+        assert_eq!(f.sees(&L1VaultSnapshot { frozen: true, ..w.vault(last, 0, 1) }), last as u64);
+        finds(&f, last);
     }
 }
 
@@ -390,4 +406,17 @@ fn a_follower_that_is_always_ahead_has_a_ledger_on_the_disk() {
     assert!((64..=66).contains(&written(&f)));
     assert_eq!(f.sees(&L1VaultSnapshot { frozen: true, ..w.vault(68, 0, 1) }), 68);
     assert_eq!(f.lock().at.ledger.commitment(), w.batches[67].header.post_state);
+}
+
+/// A server that takes every question and answers none does not stand before one that answers.
+#[test]
+fn a_silent_server_is_asked_last() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", silent.local_addr().unwrap());
+    let w = World::new(&[30, 25, 20, 15, 10]).with(&[1, 2, 3, 4], &ALL);
+    let f = w.follower(&[url, server(w.honest())]);
+    f.lock().l1 = Some((w.vault(2, 0, 2), Instant::now()));
+    f.catch_up().unwrap();
+    assert_eq!(f.lock().at.next, 4);
+    assert_eq!(f.order()[0].0, 1);
 }

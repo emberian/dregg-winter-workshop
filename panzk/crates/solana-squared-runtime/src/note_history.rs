@@ -366,6 +366,18 @@ impl Kept {
         result
     }
 
+    /// Let go of what came after the first `seq` batches: others are in their place. The payments stay, for one that is in no batch finds nothing.
+    pub(crate) fn forget_after(&mut self, seq: u64) {
+        if self.seq().is_none_or(|last| last <= seq) {
+            return;
+        }
+        self.points.retain(|p| p.seq <= seq);
+        let (leaves, spent) = self.points.back().map_or((0, 0), |p| (p.leaves, p.spent));
+        self.leaves.truncate(leaves);
+        self.spent.truncate(spent);
+        self.verified = None;
+    }
+
     /// The last of the batches up to `seq` after which the history is here.
     pub(crate) fn before(&self, seq: u64) -> Option<u64> {
         self.points.iter().rev().map(|p| p.seq).find(|s| *s <= seq)
