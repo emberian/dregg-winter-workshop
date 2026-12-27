@@ -635,7 +635,9 @@ def publish_emission(src, commit, directory, secs, failed=None, deferred=()):
                 p = ARTS / o
                 carry.update(str(f.relative_to(ARTS)) for f in (p.rglob("*") if o.endswith("/") else [p]) if f.is_file())
     carry -= paths
-    paths |= {lean_exe_path(*x) for x in gate_lean_exes(src, light=True)}
+    # An old binary may survive a failed build. Neither it nor an absent
+    # emitter belongs in the rsync list for this generation.
+    paths |= {lean_exe_path(*x) for x in gate_lean_exes(src, light=True)} - omitted
     paths.add(receipt)
     outputs = "".join(f"{p}\n" for p in sorted(paths))
     listing = "".join(f"{p}\n" for p in sorted(paths | carry))
@@ -709,17 +711,28 @@ def emit(commit):
         (LOOP / "emit-bin/cargo").chmod(0o755)
         env["PATH"] = f"{LOOP}/emit-bin:{os.environ['PATH']}"
     secs = 0
-    steps = [(src / proj, "lake build -q --log-level=error " + " ".join(names), f"build-{proj.replace('/', '_')}")
-             for proj, names in exes.items()]
-    for cwd, command, label in steps:
+    failed = {}
+    for proj, targets in exes.items():
+        label = f"build-{proj.replace('/', '_')}"
         doing("lean", f"{label} at {commit[:9]}")
         lg = d / f"{label}.log"
-        rc, s, _, _ = step("lean", label, command, lg, BUILD_MEM, 3 * 3600, cwd, env, "integ-lean", weight=400)
+        command = "lake build -q --log-level=error " + " ".join(targets)
+        rc, s, _, _ = step("lean", label, command, lg, BUILD_MEM, 3 * 3600, src / proj, env, "integ-lean", weight=400)
         secs += s
-        if rc:
-            raise RuntimeError(f"gate executable build failed at {commit[:9]} ({lg})")
-
-    failed = {}
+        for target in targets:
+            path = lean_exe_path(proj, target)
+            if (src / path).is_file():
+                if not rc:
+                    continue
+                # A project can build one gate and fail another. Check the
+                # surviving files with Lake before releasing any of them.
+                check = f"{label}-{target}"
+                status, elapsed, _, _ = step("lean", check, f"lake build -q --no-build {target}", d / f"{check}.log",
+                                              BUILD_MEM, 120, src / proj, env, "integ-lean", weight=400)
+                secs += elapsed
+                if not status:
+                    continue
+            failed[path] = {"log": str(lg), "commit": commit, "since": S["emit"].get(path, {}).get("since", commit)}
     names = {j["name"] for j in art_jobs(src)}
     for label in ("emit", "later"):
         # Only a cache miss on a long job goes to the second pass. Never copy
@@ -2234,6 +2247,7 @@ def batch_of(c, wide, asked, alone):
     drop_trees()
     checkout(src, c)
     arts = S["emitted"]["commit"] if S["emitted"] else None
+    unavailable = set((S["emitted"] or {}).get("failed", []))
     new = []
     if S["copied"] != rev():
         with stored(read=True):
@@ -2375,7 +2389,8 @@ def batch_of(c, wide, asked, alone):
         g["absent"] = [o for o in absent if under(o.rstrip("/"), g["closure"])][:9]
         # A crate whose tests run a Solana program that Lean writes has it in its own directory, and names it nowhere.
         g["waits"] = sorted(o for o in aged if o in named or o.endswith(".so") and under(o, [g["dir"]]) or g.get("cmd") and under(o.rstrip("/"), g["closure"]))
-        lack = [n for p, n in lean_exes(g["env"]) if LIGHT_PART and not (src / lean_exe_path(p, n)).is_file()]
+        lack = [n for p, n in lean_exes(g["env"])
+                if lean_exe_path(p, n) in unavailable or LIGHT_PART and not (src / lean_exe_path(p, n)).is_file()]
         if lack:
             record(g, {"status": "no-artifact-yet", "secs": 0, "peak": 0, "log": "", "note": f"the artifacts here, of {(arts or 'no commit')[:9]}, have no Lean program {', '.join(lack)}: the next emission of a commit with this gate brings it"}, c, bid, None, 0)
             continue

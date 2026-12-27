@@ -256,6 +256,37 @@ mod tests {
             self.assertEqual(state["emitted"]["failed"], ["x/first", "x/slow"])
             self.assertNotIn("verified", state["emitted"])
 
+    def test_gate_build_failure_keeps_independent_outputs(self):
+        import integrator as I
+        from unittest.mock import patch
+        self.write("scripts/artifacts.tsv", "x/ok\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n")
+        self.write("input", "independent")
+        root = self.root / "pub"
+        loop = root / "loop"
+        loop.mkdir(parents=True)
+        (root / "src").symlink_to(self.root, target_is_directory=True)
+        state = dict(emitted=None, emit={})
+        gates = [("lean", t) for t in ("good", "stale", "absent")]
+        good, stale, absent = [I.lean_exe_path(*pair) for pair in gates]
+        self.write(good, "current")
+        self.write(stale, "previous")
+        def step(who, label, cmd, lg, mem, limit, cwd, env, *args, **kw):
+            lg.parent.mkdir(exist_ok=True, parents=True)
+            if label.startswith("build-"):
+                return int("--no-build good" not in cmd), 1, None, None
+            return subprocess.call(["bash", "-c", cmd], cwd=cwd, env=self.env | env), 1, None, None
+        with patch.multiple(I, ROOT=root, LOOP=loop, LEAN=root, ARTS=root / "artifacts", S=state,
+                            BUILD_ENV={}, gate_lean_exes=lambda *a, **kw: gates, tree_gb=lambda *a: 0,
+                            uniting=lambda *a: False, doing=lambda *a: None, step=step):
+            I.emit("fixture")
+            marker = json.loads((loop / "emitted.json").read_bytes())
+            self.assertEqual(marker["failed"], sorted([stale, absent]))
+            self.assertNotIn("verified", marker)
+            self.assertEqual((I.ARTS / "reader/value").read_text(), "independent")
+            self.assertEqual((I.ARTS / good).read_text(), "current")
+            self.assertFalse((I.ARTS / stale).exists())
+            self.assertFalse((I.ARTS / absent).exists())
+
     def test_unknown_command_is_never_reused(self):
         self.write("scripts/artifacts.tsv", "custom/x\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n")
         for value in ["old", "new"]:
