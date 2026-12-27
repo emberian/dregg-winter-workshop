@@ -122,17 +122,19 @@ async function clearingChecks() {
     data["/markets"] = { slot: "1", asset: "1", books: [], clmm: { address: word(13), ranges: [], sqrtPrice: "18446744073709551616" },
       hall: { address: word(14), market: { goods: [] }, waiting: [], ended: [], resolved: [] },
       darkLadder: { address: word(4), asset: "1", lotSize: "10", cursor: 1, totalLots: 2, baseLots: "1", quoteLamports: "80",
-        backed: true, boundaryPrice: "80", lastClear: null, bins: [{ price: "80", filledLots: "1", openLots: "1", totalLots: "2" }] },
+        proofMode: "circuit_checked", backed: true, boundaryPrice: "80", lastClear: null, bins: [{ price: "80", filledLots: "1", openLots: "1", totalLots: "2" }] },
       rootBook: { venue: word(5), cash: word(6), assets: [word(7)], channels: 2, tiers: 4, queuedOrders: 1, indicative: true, lastClear: null },
-      claims: [{ name: "Weather", of: { address: word(15), q: "100", shape: { ranges: { cuts: ["10"] } }, legs: ["Cold", "Warm"] },
-        dealer: { address: word(8), cash: "12", b: "4", subsidy: "9", inventory: ["2","3"], pricesQ62: [], nurbsDensity: [],
+      claims: [{ name: "Weather", proofMode: "unproved", of: { address: word(15), q: "100", shape: { ranges: { cuts: ["10"] } }, legs: ["Cold", "Warm"] },
+        dealer: { address: word(8), proofMode: "circuit_checked", cash: "12", b: "4", subsidy: "9", inventory: ["2","3"], pricesQ62: [], nurbsDensity: [],
           trades: "1", feesCollected: "1", kappaBps: "2", kappaPrimeBps: "3" } }],
-      polytopeCovers: [{ escrow: word(16), owner: word(17), posted: "120", lockedLamports: "120", settled: false,
+      polytopeCovers: [{ escrow: word(16), owner: word(17), proofMode: "unproved", posted: "120", lockedLamports: "120", settled: false,
         markets: [word(15)], separableCollateral: "130", savings: "10", certDigest: word(18), bands4Proven: false, needsOpening: true }] };
     await page.reload();
     await go("markets/scoring-dealer", "Scoring dealer");
     await page.getByText("Cash / subsidy", { exact: true }).waitFor();
-    check("dealer opens its canonical account", page.url().includes("/scoring-dealer/") && await fit());
+    await page.getByText(/requires an L1 proof/).first().waitFor();
+    check("dealer opens its canonical account and withholds unproved writes", page.url().includes("/scoring-dealer/") &&
+      !await page.getByRole("button", { name: /^(Buy from the dealer|Sell to the dealer|Submit signed order)$/ }).count() && await fit());
     await go("markets/polytope-margin", "Polytope margin");
     await page.getByText("Originally posted", { exact: true }).waitFor();
     check("margin links its covered market", (await text(page, "main")).includes("Weather") && await fit());
@@ -141,6 +143,12 @@ async function clearingChecks() {
     check("an indicative queue offers no orders or clears", sent.length === 0 &&
       !await page.locator("main form, main input, main .go").count() && await fit());
     await go("markets/dark-ladder", "DarkLadder");
+    await page.getByText(/requires an L1 proof/).first().waitFor();
+    check("unproved darkLadder is readable and offers no write buttons",
+      !await page.getByRole("button", { name: /^(Post limit|Tap out|Tap out one|Exit all|Buy base|Sell base|Quote sweep|Buy these lots|Sell these lots|Submit signed action)$/ }).count() && await fit());
+    data["/markets"].darkLadder.proofMode = "l1_proof";
+    await page.reload();
+    await page.getByLabel(/Price per lot/).waitFor();
     const sign = async (act, index = 0) => {
       const panel = page.locator("section.panel").filter({has: page.getByRole("heading", { name: index ? "Sweep lots" : "Shielded Price Ladder" })});
       const approval = panel.locator("details").filter({ hasText: "Review and submit with an external signer" });

@@ -8,7 +8,7 @@
 // The rows: account, apps, private, credential, link, withdraw, name, agent, passkey, request, crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
-import { flowProof } from "../src/lib/settlement.ts";
+import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -544,8 +544,22 @@ row("pool: an order by hand to the public pool, at the price the page quoted or 
 });
 
 row("ladder: a lot bought from the price ladder at the price quoted, and sold back to it", async (t, visitor) => {
-  const ladder = async () => (await ask("/markets")).darkLadder, before = net.markets ? await ladder() : undefined;
+  const markets = async () => await ask("/markets"), m0 = net.markets ? await markets() : undefined;
+  const ladder = async () => (await markets()).darkLadder, before = m0?.darkLadder;
   if (!before?.backed || before.cursor >= before.totalLots) return t.skip("this network has no price ladder with an open lot");
+  if (!venueTakesActs(net.settledBy === "proof", before.proofMode, m0?.venueProofs, before.address, "darkLadder", before.l1Proved)) {
+    const v = await visitor("reader"), { page } = v;
+    await v.go("markets/dark-ladder/" + base58(before.address));
+    await page.getByText(/requires an L1 proof/).first().waitFor();
+    assert.equal(
+      await page.getByRole("button", { name: /^(Post limit|Tap out|Tap out one|Exit all|Buy base|Sell base|Quote sweep|Buy these lots|Sell these lots|Submit signed action)$/ }).count(),
+      0,
+      "darkLadder offers no unproved writes",
+    );
+    await v.end();
+    t.diagnostic("darkLadder is readable and offers no unproved writes");
+    return t.skip("no L1 proof for darkLadder");
+  }
   const v = await visitor("trader"), { page } = v, desk = v.panel("Sweep lots");
   await v.account(); await v.money();
   await v.go("markets/dark-ladder/" + base58(before.address));
@@ -561,8 +575,22 @@ row("ladder: a lot bought from the price ladder at the price quoted, and sold ba
 });
 
 row("liquidity: a share of a venue's liquidity bought with the page's wallet, and held by its account", async (t, visitor) => {
-  const venue = async () => (await ask("/markets")).autopoieticVenues?.[0], before = net.markets ? await venue() : undefined;
+  const markets = async () => await ask("/markets"), m0 = net.markets ? await markets() : undefined;
+  const venue = async () => (await markets()).autopoieticVenues?.[0], before = m0?.autopoieticVenues?.[0];
   if (!before) return t.skip("this network has no venue with shares of liquidity");
+  if (!venueTakesActs(net.settledBy === "proof", before.proofMode, m0?.venueProofs, before.address, "autopoieticVenue", before.l1Proved)) {
+    const v = await visitor("reader"), { page } = v;
+    await v.go(m0?.darkLadder ? "markets/dark-ladder/" + base58(m0.darkLadder.address) : "markets/dark-ladder");
+    await page.getByText(/Trading LP shares on this venue requires an L1 proof/).first().waitFor();
+    assert.equal(
+      await page.getByRole("button", { name: /^(Buy these shares|Exit these shares|Submit signed order)$/ }).count(),
+      0,
+      "liquidity shares offer no unproved writes",
+    );
+    await v.end();
+    t.diagnostic("liquidity is readable and offers no unproved writes");
+    return t.skip("no L1 proof for liquidity shares");
+  }
   const v = await visitor("provider"), { page } = v, desk = v.panel("$DREGG Liquidity & Dependency Gauges");
   await v.account(); await v.money();
   await page.getByRole("button", { name: "Liquidity & rewards", exact: true }).click();

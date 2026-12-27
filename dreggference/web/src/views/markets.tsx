@@ -5,7 +5,7 @@ import { type Chain, checker } from "../chain";
 import { TOKEN, base58, count, decimal, dial, ms, said, short, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
 import { matchingHallOrders, quoteClmmSwapLocal, quoteCombinatorialHallLocal, quoteOrderbookLocal } from "../quoting";
-import { takesActs } from "../lib/settlement";
+import { venueTakesActs } from "../lib/settlement";
 import type { Session } from "../session";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
@@ -63,12 +63,22 @@ export function Markets(p: {
   };
   // The node takes no order there, so no form is shown that would send one.
   const closed = (a: All) => {
-    const proved = chain.runs().proved;
+    const proved = chain.runs().proved || chain.status()?.settled_by === "proof";
+    const vp = a.venueProofs?.length ? a.venueProofs : chain.state()?.venueProofs;
     if (kind === "new") return proved;
-    if (kind === "hall") return !takesActs(proved, a.hall.proofMode);
-    return kind === "claims" && !takesActs(proved, a.claims.find(c => c.of.address === address)?.proofMode);
+    if (kind === "hall") return !venueTakesActs(proved, a.hall.proofMode, vp, a.hall.address, "hall", a.hall.l1Proved);
+    if (kind === "clmm") return !venueTakesActs(proved, a.clmm.proofMode, vp, a.clmm.address, "clmm", a.clmm.l1Proved);
+    if (kind === "book") {
+      const b = a.books.find(x => x.address === address);
+      return !venueTakesActs(proved, b?.proofMode, vp, b?.address ?? address, "orderbook", b?.l1Proved);
+    }
+    if (kind === "claims") {
+      const c = a.claims.find(x => x.of.address === address);
+      return !venueTakesActs(proved, c?.proofMode, vp, c?.of.address ?? address, "claims", c?.l1Proved);
+    }
+    return false;
   };
-  const tools = (a: All) => kind !== "new" && (!chain.runs().proved || [a.darkLadder, ...a.claims.map(c => c.dealer), ...a.polytopeCovers ?? []].some(v => v?.proofMode === "l1_proof"));
+  const tools = (a: All) => kind !== "new" && (!chain.runs().proved || [a.darkLadder, ...a.claims.map(c => c.dealer), ...a.polytopeCovers ?? [], ...a.autopoieticVenues ?? []].some(v => v?.proofMode === "l1_proof"));
   const ready = () => { const a = good(session.view()?.account); return a?.mine && !a.plain ? a : undefined; };
   const wallet = () => session.me()?.address;
   // A wallet that is set to another network has an address here and no ledger, which throws before there is a promise to catch.
@@ -118,13 +128,13 @@ export function Markets(p: {
             <HallView chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "clmm"}>
-            <PoolView chain={chain} session={session} of={x()} ready={!!ready()} at={at} />
+            <PoolView chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "claims" || kind === "new"}>
             <ClaimsView closed={closed(x())} refresh={() => void refetch()} chain={chain} session={session} of={x()} ready={!!ready()} address={kind === "new" ? null : address} at={at} />
           </Match>
           <Match when={kind === "book"}>
-            <Offers chain={chain} session={session} of={x()} ready={!!ready()} here={here()} at={at}
+            <Offers chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} here={here()} at={at}
               book={x().books.find(b => b.address === address)!} />
           </Match>
         </Switch>
@@ -376,7 +386,7 @@ function saved(o: HallResult["orders"][number], prices: readonly (string | bigin
 
 // --- The pool ---
 
-function PoolView(p: { chain: Chain; session: Session; of: All; ready: boolean; at: string }) {
+function PoolView(p: { chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; at: string }) {
   const pool = () => p.of.clmm, now = () => priceOf(pool().sqrtPrice);
   const ranges = createMemo(() => {
     const { ticks, tick } = pool();
@@ -391,11 +401,11 @@ function PoolView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
   const most = createMemo(() => shown().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n));
   return <div class="columns">
     <div class="stack">
-      <Panel title="Trade with the pool" note={pool().takersOnly ? "Orders are public and settled by L1 proof. Fixed liquidity (taker-only)." : "Orders and liquidity ranges are public."}>
+      <Show when={!p.closed}><Panel title="Trade with the pool" note={pool().takersOnly ? "Orders are public and settled by L1 proof. Fixed liquidity (taker-only)." : "Orders and liquidity ranges are public."}>
         <Show when={now() && BigInt(pool().liquidity)} fallback={<p class="empty">No liquidity at the current price. Add a range to enable trading here.</p>}>
           <Order chain={p.chain} session={p.session} ready={p.ready} all={p.of} book={null} mid={now()} feeParts={p.of.feeParts} />
         </Show>
-      </Panel>
+      </Panel></Show>
       <Panel title="Liquidity by price" note={<>The pool holds {sol(pool().reserves.lamports)} and {token(pool().reserves.tokens)} {pool().takersOnly ? "across fixed liquidity" : `across ${some(pool().ranges.length, "range")}`}. Prices are in SOL per {TOKEN}.</>}>
         <div class="scroll"><table><thead><tr><th>From</th><th>To</th><th>Relative liquidity</th></tr></thead>
           <tbody><For each={shown()}>{r => <tr data-here={r.here || undefined}>
@@ -405,11 +415,11 @@ function PoolView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
         </table></div>
       </Panel>
     </div>
-    <Show when={!pool().takersOnly} fallback={<div class="stack"><Panel title="Fixed liquidity"><p class="empty">This proof-settled pool settles taker orders against fixed liquidity and does not accept new ranges.</p></Panel></div>}>
+    <Show when={!p.closed}><Show when={!pool().takersOnly} fallback={<div class="stack"><Panel title="Fixed liquidity"><p class="empty">This proof-settled pool settles taker orders against fixed liquidity and does not accept new ranges.</p></Panel></div>}>
       <div class="stack">
         <Ranges at={p.at} chain={p.chain} session={p.session} of={p.of} ready={p.ready} />
       </div>
-    </Show>
+    </Show></Show>
   </div>;
 }
 
@@ -516,7 +526,7 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; bo
 
 // --- The books ---
 
-function Offers(p: { chain: Chain; session: Session; of: All; ready: boolean; here: string | undefined; book: All["books"][number]; at: string }) {
+function Offers(p: { chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; here: string | undefined; book: All["books"][number]; at: string }) {
   const book = () => p.book;
   const own = () => p.of.books.find(b => p.here !== undefined && b.makers[0] === p.here);
   // The house's book is for takers alone where proofs settle. Books of the accounts' own are another circuit, and the node says whether it has it.
@@ -532,7 +542,7 @@ function Offers(p: { chain: Chain; session: Session; of: All; ready: boolean; he
   };
   const url = () => "#/markets/book/" + base58(book().address);
   return <div class="columns">
-    <Panel title="Trade with this book" note="Orders are public. The best price fills first, then the oldest offer at that price.">
+    <Show when={!p.closed}><Panel title="Trade with this book" note="Orders are public. The best price fills first, then the oldest offer at that price.">
       <Show when={p.at}>
         <Show when={offer()} fallback={<p class="empty">This offer is unavailable. <a href={url()}>View all offers</a></p>}>
           {s => <p class="note">Selected offer {s().ask ? "sells" : "buys"} {token(s().qty)} at {sol(s().price)} each. Your order trades against the entire book.</p>}
@@ -543,8 +553,8 @@ function Offers(p: { chain: Chain; session: Session; of: All; ready: boolean; he
           <Order chain={p.chain} session={p.session} ready={p.ready} all={p.of} book={book().address} offer={offer()} mid={mid()} feeParts={p.of.feeParts} />
         </Show>
       </Show>
-    </Panel>
-    <Switch>
+    </Panel></Show>
+    <Show when={!p.closed}><Switch>
       <Match when={!posts()}><Panel title="Taker-only book"><p class="empty">This proof-settled order book settles taker orders only and does not accept resting maker offers.</p></Panel></Match>
       <Match when={!p.session.me()}><Panel title="Post offers"><p class="empty"><a href="#/you">Open your wallet</a> to post offers in your own book.</p></Panel></Match>
       <Match when={!p.here}><p class="empty">Your order book address is unavailable.</p></Match>
@@ -557,7 +567,7 @@ function Offers(p: { chain: Chain; session: Session; of: All; ready: boolean; he
           <Rest session={p.session} ready={p.ready} own={own()} mid={mid()} />
         </Panel>
       </Match>
-    </Switch>
+    </Switch></Show>
   </div>;
 }
 

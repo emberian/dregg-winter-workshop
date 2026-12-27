@@ -17,6 +17,40 @@ export function takesActs(proved: boolean, mode: unknown): boolean {
   return !proved || mode === "l1_proof";
 }
 
+/** Resolve a venue's reported proof mode from its direct field or the node's `venueProofs` table. */
+export function venueProofMode(
+  direct: unknown,
+  venueProofs: readonly { venue: string; address: string; proofMode?: unknown }[] | undefined,
+  address?: string,
+  venue?: string,
+): unknown {
+  if (direct !== undefined) return direct;
+  if (!venueProofs) return undefined;
+  if (address) {
+    const byAddr = venueProofs.find(v => v.address === address && (!venue || v.venue === venue));
+    if (byAddr?.proofMode !== undefined) return byAddr.proofMode;
+  }
+  if (venue) {
+    const byName = venueProofs.find(v => v.venue === venue);
+    if (byName?.proofMode !== undefined) return byName.proofMode;
+  }
+  return undefined;
+}
+
+/** Whether a venue accepts writes on this network, checking both its direct mode and `venueProofs`. */
+export function venueTakesActs(
+  proved: boolean,
+  direct: unknown,
+  venueProofs?: readonly { venue: string; address: string; proofMode?: unknown }[],
+  address?: string,
+  venue?: string,
+  l1Proved?: boolean,
+): boolean {
+  if (!proved) return true;
+  if (l1Proved === false) return false;
+  return takesActs(true, venueProofMode(direct, venueProofs, address, venue));
+}
+
 const labels = {
   l1_proof: "Settled in L1 batch proof",
   circuit_checked: "Verified by venue circuit",

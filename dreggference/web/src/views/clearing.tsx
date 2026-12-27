@@ -3,6 +3,7 @@ import { ErrorBoundary, Match, Show, Switch } from "solid-js";
 import type { Chain } from "../chain";
 import type { Session } from "../session";
 import { directory, KINDS, type Kind } from "../objects";
+import { venueTakesActs } from "../lib/settlement";
 import { Copy, Facts, Panel } from "../ui";
 import { Incomplete } from "./explorer/things";
 import { Cover, Dealer, Ladder, LiveGauge, Margin, Sweep } from "./market_instruments";
@@ -12,6 +13,11 @@ export function Clearing(p: { chain: Chain; session: Session; kind: string; addr
   const item = () => p.address ? dir.at(p.address) : undefined;
   const claim = () => { const t = item(); return t?.kind === "scoring-dealer" ? t.market : undefined; };
   const desk = { chain: p.chain, session: p.session, get all() { return all()!; }, get claim() { return claim(); }, refresh: dir.retry };
+  const proved = () => p.chain.runs().proved || p.chain.status()?.settled_by === "proof";
+  const ladderCanSweep = () => {
+    const a = all(), d = a?.darkLadder;
+    return !!d?.backed && venueTakesActs(proved(), d.proofMode, a?.venueProofs?.length ? a.venueProofs : p.chain.state()?.venueProofs, d.address, "darkLadder", d.l1Proved);
+  };
   const root = () => p.kind === "root-book" || p.kind === "blind-combinatorial";
   const cleared = () => {
     const book = all()?.rootBook, last = book?.lastClear;
@@ -38,7 +44,7 @@ export function Clearing(p: { chain: Chain; session: Session; kind: string; addr
     </>}>
       <Switch>
         <Match when={p.kind === "dark-ladder" && all()?.darkLadder}>
-          <div class="columns"><Ladder desk={desk} /><Show when={all()?.darkLadder?.backed}><Sweep desk={desk} /></Show></div>
+          <div class="columns"><Ladder desk={desk} /><Show when={ladderCanSweep()}><Sweep desk={desk} /></Show></div>
           <LiveGauge desk={desk} />
         </Match>
         <Match when={all()?.claims.find(m => m.of.address === claim())}>{m => <Dealer desk={desk} market={m()} />}</Match>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import test from "node:test";
 import assert from "node:assert/strict";
-import { settlementLabel, takesActs, venueSettlement } from "../src/lib/settlement.ts";
+import { settlementLabel, takesActs, venueProofMode, venueSettlement, venueTakesActs } from "../src/lib/settlement.ts";
 
 test("settlement badges distinguish L1 proofs, circuit checks and unproved routes", () => {
   assert.equal(settlementLabel("l1_proof"), "Settled in L1 batch proof");
@@ -52,4 +52,20 @@ test("a market whose trades no proof covers is not offered where proofs settle",
   for (const mode of ["unproved", "committee_checked", "circuit_checked", undefined]) assert.equal(takesActs(true, mode), false);
   assert.equal(takesActs(true, "l1_proof"), true);
   assert.equal(takesActs(false, "unproved"), true);
+});
+
+test("venueTakesActs resolves direct mode and venueProofs fallback without enabling unproved writes", () => {
+  const addr = "11".repeat(32), other = "22".repeat(32);
+  const rows = [
+    { venue: "darkLadder", address: addr, proofMode: "l1_proof" },
+    { venue: "scoringDealer", address: other, proofMode: "circuit_checked" },
+  ];
+  assert.equal(venueProofMode("circuit_checked", rows, addr, "darkLadder"), "circuit_checked");
+  assert.equal(venueProofMode(undefined, rows, addr, "darkLadder"), "l1_proof");
+  assert.equal(venueProofMode(undefined, rows, other, "scoringDealer"), "circuit_checked");
+  assert.equal(venueTakesActs(true, "circuit_checked", rows, addr, "darkLadder", true), false);
+  assert.equal(venueTakesActs(true, undefined, rows, addr, "darkLadder", true), true);
+  assert.equal(venueTakesActs(true, "l1_proof", rows, addr, "darkLadder", false), false);
+  assert.equal(venueTakesActs(true, undefined, [], addr, "darkLadder"), false);
+  assert.equal(venueTakesActs(false, "circuit_checked", rows, other, "scoringDealer", false), true);
 });

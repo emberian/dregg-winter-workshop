@@ -7,7 +7,7 @@ import { U64, actionJson, words } from "../../wallet-ext/src/node";
 import { address32, hex, unhex } from "../../wallet-ext/src/wire";
 import { checker, type Chain } from "../chain";
 import type { Session } from "../session";
-import { settlementLabel } from "../lib/settlement";
+import { settlementLabel, venueProofMode, venueTakesActs } from "../lib/settlement";
 import { base58, count, decimal, money, said, short, sol } from "../format";
 import { MarketClient, signingRequest, type MarketOrder, type Portfolio, type SettlementQuote } from "../lib/node";
 import { type DealerQuote, type Fill, Q62, dealerGrid, dealerHull, densityQ62, foundingSubsidy, prepareDealer, projectedPrices, splineBasis, uint } from "../lib/q3_protocols";
@@ -26,6 +26,10 @@ function attempt<T>(read: () => T) {
 }
 const percent = (v: bigint) => decimal(v * 100000n / Q62, 3) + "%";
 const amount = (n: bigint) => n < 0n ? "Receive " + sol(-n) : "Pay " + sol(n);
+const provedNetwork = (desk: Desk) => desk.chain.runs().proved || desk.chain.status()?.settled_by === "proof";
+const venueProofs = (desk: Desk) => desk.all.venueProofs?.length ? desk.all.venueProofs : desk.chain.state()?.venueProofs;
+const canActOn = (desk: Desk, direct: unknown, address?: string, venue?: string, l1Proved?: boolean) =>
+  venueTakesActs(provedNetwork(desk), direct, venueProofs(desk), address, venue, l1Proved);
 
 export function MarketInstruments(p: Desk & { enabled: boolean; children: JSX.Element }) {
   const [selected, setTab] = createSignal("trade");
@@ -44,7 +48,7 @@ export function MarketInstruments(p: Desk & { enabled: boolean; children: JSX.El
     <div hidden={tab() !== "trade"}>{p.children}</div>
     <ErrorBoundary fallback={<p class="notice">The node’s market data could not be read.</p>}>
       <Show when={tab() === "dealer" && market()}>{m => <Dealer desk={p} market={m()} />}</Show>
-      <Show when={tab() === "depth"}><div class="columns"><Ladder desk={p} /><Show when={p.all.darkLadder?.backed}><Sweep desk={p} /></Show></div></Show>
+      <Show when={tab() === "depth"}><div class="columns"><Ladder desk={p} /><Show when={p.all.darkLadder?.backed && canActOn(p, p.all.darkLadder.proofMode, p.all.darkLadder.address, "darkLadder", p.all.darkLadder.l1Proved)}><Sweep desk={p} /></Show></div></Show>
       <Show when={tab() === "liquidity"}><LiveGauge desk={p} /><FeedPanel desk={p} /></Show>
       <Show when={tab() === "margin"}><Margin desk={p} /></Show>
     </ErrorBoundary>
@@ -204,6 +208,7 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
   const [leg, select] = createSignal(0), [buy, setBuy] = createSignal(false);
   const [qty, setQty] = createSignal(""), [depth, setDepth] = createSignal("");
   const m = () => p.market, d = () => m().dealer;
+  const canSeed = () => canActOn(p.desk, m().proofMode, m().of.address, "claims", m().l1Proved);
   const grid = createMemo(() => dealerGrid(m().of, d()?.stateCount));
   const calc = createMemo(() => d() ? attempt(() => prepareDealer(d()!, grid().states)) : undefined);
   const seed = createMemo(() => attempt(() => {
@@ -233,14 +238,18 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
     <Outcome of={act.of} />
     <Show when={d()} fallback={<Show when={m().dealer === null && !m().outcome} fallback={<p class="empty">{m().dealer === undefined ? "This node does not publish dealer state." : "This market has settled."}</p>}>
       <p>No dealer has been funded here. The founding subsidy covers all {grid().states.length} outcomes, including failure.</p>
-      <Field name="Liquidity parameter b" value={depth()} set={setDepth} numeric unit="lamports" />
-      <Show when={depth() && bad(seed())}>{e => <p role="alert">{e()}</p>}</Show>
-      <Show when={good(seed())}>{s => <>
-        <Facts of={[["Founding deposit", sol(s().subsidy)], ["Dispersion / span", "12 / 18 bps"]]} />
-        <Sign desk={p.desk} order={s()} />
-      </>}</Show>
-    </Show>}>{dealer => <>
-      <p class="fine">{settlementLabel(dealer().proofMode)}</p>
+      <Show when={canSeed()} fallback={<p class="fine" role="status">Funding a dealer requires an L1 proof on this network.</p>}>
+        <Field name="Liquidity parameter b" value={depth()} set={setDepth} numeric unit="lamports" />
+        <Show when={depth() && bad(seed())}>{e => <p role="alert">{e()}</p>}</Show>
+        <Show when={good(seed())}>{s => <>
+          <Facts of={[["Founding deposit", sol(s().subsidy)], ["Dispersion / span", "12 / 18 bps"]]} />
+          <Sign desk={p.desk} order={s()} />
+        </>}</Show>
+      </Show>
+    </Show>}>{dealer => {
+      const canTrade = () => canActOn(p.desk, dealer().proofMode, dealer().address, "scoringDealer", dealer().l1Proved);
+      return <>
+      <p class="fine">{settlementLabel(dealer().proofMode, dealer().l1Proved)}</p>
       <Facts of={[["Dealer", <Copy text={base58(dealer().address)} what="dealer address" />],
         ["Cash / subsidy", sol(dealer().cash) + " / " + sol(dealer().subsidy)],
         ["Trades / fees", dealer().trades + " / " + sol(dealer().feesCollected)],
@@ -251,17 +260,19 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
       <Facts of={[["In inventory", dealer().inventory[leg()]], ["Projected weight", dealer().pricesQ62[leg()] !== undefined
         ? percent(BigInt(dealer().pricesQ62[leg()]!)) : "Unavailable"]]} />
       <Show when={!m().outcome} fallback={<p class="empty">This market has settled.</p>}>
-        <Choice name="Trade direction" of={[["sell", "Sell to dealer"], ["buy", "Buy from dealer"]]} value={buy() ? "buy" : "sell"} set={v => setBuy(v === "buy")} />
-        <Field name="Claim units" value={qty()} set={setQty} numeric />
-        <p class="fine">Selling requires bearer units in your signing account.</p>
-        <Show when={qty() && bad(preview())}>{e => <p role="status">{e()}</p>}</Show>
-        <Show when={good(preview())}>{q => <>
-          <Facts of={[["Dealer fee", sol(q().quote.fee)], ["Before network fee", amount(-q().order.cash)],
-            ["Inventory after", q().quote.inventoryAfter[leg()]]]} />
-          <Bearer desk={p.desk} by={act} order={q().order} name={buy() ? "Buy from the dealer" : "Sell to the dealer"} label="Sign elsewhere" />
-        </>}</Show>
+        <Show when={canTrade()} fallback={<p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p>}>
+          <Choice name="Trade direction" of={[["sell", "Sell to dealer"], ["buy", "Buy from dealer"]]} value={buy() ? "buy" : "sell"} set={v => setBuy(v === "buy")} />
+          <Field name="Claim units" value={qty()} set={setQty} numeric />
+          <p class="fine">Selling requires bearer units in your signing account.</p>
+          <Show when={qty() && bad(preview())}>{e => <p role="status">{e()}</p>}</Show>
+          <Show when={good(preview())}>{q => <>
+            <Facts of={[["Dealer fee", sol(q().quote.fee)], ["Before network fee", amount(-q().order.cash)],
+              ["Inventory after", q().quote.inventoryAfter[leg()]]]} />
+            <Bearer desk={p.desk} by={act} order={q().order} name={buy() ? "Buy from the dealer" : "Sell to the dealer"} label="Sign elsewhere" />
+          </>}</Show>
+        </Show>
       </Show>
-    </>}</Show>
+    </>; }}</Show>
   </Panel></Show></ErrorBoundary>;
 }
 
@@ -295,6 +306,7 @@ function basketOrder(market: ClaimMarket, slot: string, fill: Fill, net: bigint)
 function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
   const act = acts(p.desk);
   const m = () => p.market, d = () => m().dealer, names = () => m().of.legs;
+  const canTrade = () => { const dealer = d(); return !!dealer && canActOn(p.desk, dealer.proofMode, dealer.address, "scoringDealer", dealer.l1Proved); };
   const [strategy, setStrategy] = createSignal<Strategy | undefined>("Smooth Forecast");
   const [weights, setWeights] = createSignal(preset(names().length, "Smooth Forecast"));
   const [size, setSize] = createSignal(String(d()?.b ?? m().of.q));
@@ -388,7 +400,7 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
     move(Math.max(0, Math.min(last(), Math.round(((e.clientX - b.left) * 600 / b.width - 12) * last() / 576))));
   };
   return <Panel class="market-desk curve-desk" title="Continuous Payoff Curve" side={<small>Degree {p.grid.spline!.degree} B-spline</small>}>
-    <Show when={d()}>{dealer => <p class="fine">{settlementLabel(dealer().proofMode)}</p>}</Show>
+    <Show when={d()}>{dealer => <p class="fine">{settlementLabel(dealer().proofMode, dealer().l1Proved)}</p>}</Show>
     <div class="desk-split">
       <div>
         <div class="choice strategies" role="group" aria-label="Payoff strategy">
@@ -449,7 +461,9 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
             ? "Carathéodory hull verified at current prices (" + d()!.hullAtoms.length + " support points)."
             : "Current hull unverified. Density and basket orders paused."}</p>
           <p class="fine">Payouts model the basket at expiry. A dealer trade moves public bearer units, separate from private claim notes.</p>
-          <Show when={certified() && trade()}>{t => <Bearer desk={p.desk} by={act} order={t().order} name={side() === "buy" ? "Buy this basket" : "Sell this basket"} label="Sign elsewhere" />}</Show>
+          <Show when={canTrade()} fallback={<p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p>}>
+            <Show when={certified() && trade()}>{t => <Bearer desk={p.desk} by={act} order={t().order} name={side() === "buy" ? "Buy this basket" : "Sell this basket"} label="Sign elsewhere" />}</Show>
+          </Show>
           <Show when={m().outcome}><p>This market has settled. The chart shows hypothetical payoffs.</p></Show>
         </Show>
         <details><summary>Basket by leg</summary><Facts of={names().map((name, i) => [name, count(lots()[i]!)])} /></details>
@@ -486,19 +500,22 @@ export function Sweep(p: { desk: Desk }) {
     setQuote(undefined); p.desk.refresh();
     return "Done. " + told;
   });
+  const canAct = () => { const d = p.desk.all.darkLadder; return !!d && canActOn(p.desk, d.proofMode, d.address, "darkLadder", d.l1Proved); };
   return <Panel title="Sweep lots">
-    <Choice name="Sweep direction" of={[["buy", "Buy base"], ["sell", "Sell base"]]} value={buy() ? "buy" : "sell"}
-      set={v => { setBuy(v === "buy"); ask.clear(); trade.clear(); setQuote(undefined); }} />
-    <Field name="Lots to sweep" value={lots()} set={v => { setLots(v); ask.clear(); trade.clear(); setQuote(undefined); }} numeric />
-    <Go of={ask} name="Quote sweep" disabled={!lots() || p.desk.chain.link().is !== "up"} />
-    <Show when={quote()?.id === id() && quote()}>{q => <>
-      <Facts of={[[buy() ? "Maximum cost" : "Minimum payout", sol(buy() ? q().net : -q().net)], ["Cursor after", q().after]]} />
-      <Show when={account()} fallback={<p class="empty"><a href="#/you">Open your public account</a> to trade with it.</p>}>
-        <p class="fine">From your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
-      </Show>
-      <Sign desk={p.desk} order={{ kind: "dark_ladder_sweep", delta: q().delta, net: q().net }} />
-    </>}</Show>
-    <Show when={account()}><Go of={trade} name={buy() ? "Buy these lots" : "Sell these lots"} busy="Trading…" disabled={quote()?.id !== id()} /></Show>
+    <Show when={canAct()} fallback={<p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p>}>
+      <Choice name="Sweep direction" of={[["buy", "Buy base"], ["sell", "Sell base"]]} value={buy() ? "buy" : "sell"}
+        set={v => { setBuy(v === "buy"); ask.clear(); trade.clear(); setQuote(undefined); }} />
+      <Field name="Lots to sweep" value={lots()} set={v => { setLots(v); ask.clear(); trade.clear(); setQuote(undefined); }} numeric />
+      <Go of={ask} name="Quote sweep" disabled={!lots() || p.desk.chain.link().is !== "up"} />
+      <Show when={quote()?.id === id() && quote()}>{q => <>
+        <Facts of={[[buy() ? "Maximum cost" : "Minimum payout", sol(buy() ? q().net : -q().net)], ["Cursor after", q().after]]} />
+        <Show when={account()} fallback={<p class="empty"><a href="#/you">Open your public account</a> to trade with it.</p>}>
+          <p class="fine">From your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
+        </Show>
+        <Sign desk={p.desk} order={{ kind: "dark_ladder_sweep", delta: q().delta, net: q().net }} />
+      </>}</Show>
+      <Show when={account()}><Go of={trade} name={buy() ? "Buy these lots" : "Sell these lots"} busy="Trading…" disabled={quote()?.id !== id()} /></Show>
+    </Show>
   </Panel>;
 }
 
@@ -506,6 +523,7 @@ export function Ladder(p: { desk: Desk }) {
   const [mode, setMode] = createSignal<"post" | "one" | "all">("post");
   const [price, setPrice] = createSignal(""), [lots, setLots] = createSignal("1");
   const ladder = () => p.desk.all.darkLadder;
+  const canAct = () => { const d = ladder(); return !!d && canActOn(p.desk, d.proofMode, d.address, "darkLadder", d.l1Proved); };
   const preview = createMemo(() => attempt(() => {
     const d = ladder()!;
     if (mode() === "all") return { order: { kind: "dark_ladder_tap_out" as const, price: null }, note: "Withdraw every lot belonging to the signer." };
@@ -540,40 +558,47 @@ export function Ladder(p: { desk: Desk }) {
   };
   return <Panel class="market-desk" title="Shielded Price Ladder" side={<small>DarkLadder</small>}>
     <Show when={ladder()} fallback={<p class="empty">No ladder reported. <a href="#/network/node">Choose another node</a></p>}>{d => <>
-      <p class="fine">{settlementLabel(d().proofMode)}</p>
+      <p class="fine">{settlementLabel(d().proofMode, d().l1Proved)}</p>
       <div class="desk-line"><strong>Clearing cursor {d().cursor} / {d().totalLots}</strong><span>{fmt(d().lotSize)} base units per lot</span></div>
-      <Show when={d().bins.length} fallback={<p class="empty">No resting lots. Deposit the first bin below.</p>}>
+      <Show when={d().bins.length} fallback={<p class="empty">{canAct() ? "No resting lots. Deposit the first bin below." : "No resting lots."}</p>}>
         <div class="rungs" role="group" aria-label="Depth in lots">
-          <div class="rung headings"><span>Bid lots</span><span>Price (SOL)</span><span>Ask lots</span><span>LP</span></div>
+          <div class="rung headings"><span>Bid lots</span><span>Price (SOL)</span><span>Ask lots</span><span>{canAct() ? "LP" : ""}</span></div>
           <Rows each={depth().bins} by={b => b.price}>{b => {
             const boundary = () => d().cursor === b.end || (d().cursor > b.start && d().cursor < b.end) || (!d().cursor && !b.start);
+            const cells = () => <>
+              <span class="bid"><svg aria-hidden="true"><rect x={100 - width(b.filledLots) + "%"} width={width(b.filledLots) + "%"} height="100%" /></svg>{b.filledLots}</span>
+              <strong>{decimal(BigInt(b.price), 9)}<Show when={boundary()}><small>{!d().cursor ? "Cursor below" :
+                d().cursor === b.end ? "Cursor above" : "At cursor"}</small></Show></strong>
+              <span class="ask"><svg aria-hidden="true"><rect width={width(b.openLots) + "%"} height="100%" /></svg>{b.openLots}</span>
+            </>;
             return <div class="rung" classList={{ boundary: boundary() }}>
-              <button class="pick-rung" type="button" aria-pressed={price() === b.price && mode() === "post"}
-                  aria-label={"Post at " + sol(b.price) + ", " + b.filledLots + " bid lots, " + b.openLots + " ask lots"}
-                  disabled={!d().backed} onClick={() => pick(b.price, "post")}>
-                <span class="bid"><svg aria-hidden="true"><rect x={100 - width(b.filledLots) + "%"} width={width(b.filledLots) + "%"} height="100%" /></svg>{b.filledLots}</span>
-                <strong>{decimal(BigInt(b.price), 9)}<Show when={boundary()}><small>{!d().cursor ? "Cursor below" :
-                  d().cursor === b.end ? "Cursor above" : "At cursor"}</small></Show></strong>
-                <span class="ask"><svg aria-hidden="true"><rect width={width(b.openLots) + "%"} height="100%" /></svg>{b.openLots}</span>
-              </button>
-              <button type="button" class="tap" aria-pressed={mode() === "one" && price() === b.price} disabled={!d().backed}
-                aria-label={"Tap out one lot at " + sol(b.price)} onClick={() => pick(b.price, "one")}>Tap out</button>
+              <Show when={canAct()} fallback={<><div class="pick-rung">{cells()}</div><span /></>}>
+                <button class="pick-rung" type="button" aria-pressed={price() === b.price && mode() === "post"}
+                    aria-label={"Post at " + sol(b.price) + ", " + b.filledLots + " bid lots, " + b.openLots + " ask lots"}
+                    disabled={!d().backed} onClick={() => pick(b.price, "post")}>
+                  {cells()}
+                </button>
+                <button type="button" class="tap" aria-pressed={mode() === "one" && price() === b.price} disabled={!d().backed}
+                  aria-label={"Tap out one lot at " + sol(b.price)} onClick={() => pick(b.price, "one")}>Tap out</button>
+              </Show>
             </div>;
           }}</Rows>
         </div>
-        <p class="fine">Select a price to post a limit lot. Filled lots hold quote for bids. Open lots hold base for asks.</p>
+        <p class="fine">{canAct() ? "Select a price to post a limit lot. " : ""}Filled lots hold quote for bids. Open lots hold base for asks.</p>
       </Show>
-      <Show when={d().backed} fallback={<p role="alert">Insufficient backing. Actions paused.</p>}>
-        <Choice name="Liquidity action" of={[["post", "Post limit"], ["one", "Tap out one"], ["all", "Exit all"]]} value={mode()} set={setMode} />
-        <div class="pair">
-          <Show when={mode() !== "all"}><Field name="Price per lot" unit="lamports" value={price()} set={setPrice} numeric /></Show>
-          <Show when={mode() === "post"}><Field name="Lots" value={lots()} set={setLots} numeric /></Show>
-        </div>
-        <Show when={price() && bad(preview())}>{e => <p role="status">{e()}</p>}</Show>
-        <Show when={good(preview())}>{s => <><p>{s().note}</p>
-          <Show when={mode() !== "post"}><p class="fine">A withdrawal requires account and LP signatures. Only the owner can withdraw.</p></Show>
-          <Sign desk={p.desk} order={s().order} />
-        </>}</Show>
+      <Show when={canAct()} fallback={<p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p>}>
+        <Show when={d().backed} fallback={<p role="alert">Insufficient backing. Actions paused.</p>}>
+          <Choice name="Liquidity action" of={[["post", "Post limit"], ["one", "Tap out one"], ["all", "Exit all"]]} value={mode()} set={setMode} />
+          <div class="pair">
+            <Show when={mode() !== "all"}><Field name="Price per lot" unit="lamports" value={price()} set={setPrice} numeric /></Show>
+            <Show when={mode() === "post"}><Field name="Lots" value={lots()} set={setLots} numeric /></Show>
+          </div>
+          <Show when={price() && bad(preview())}>{e => <p role="status">{e()}</p>}</Show>
+          <Show when={good(preview())}>{s => <><p>{s().note}</p>
+            <Show when={mode() !== "post"}><p class="fine">A withdrawal requires account and LP signatures. Only the owner can withdraw.</p></Show>
+            <Sign desk={p.desk} order={s().order} />
+          </>}</Show>
+        </Show>
       </Show>
       <details><summary>Vault and last clear</summary>
         <Facts of={[["Vault", <Copy text={base58(d().address)} what="ladder address" />], ["Base asset", d().asset],
@@ -597,7 +622,7 @@ export function Cover(p: { desk: Desk; cover: PolytopeCover; expanded?: boolean 
   });
   return <details open={p.expanded}>
     <summary>{v().settled ? "Settled" : sol(v().lockedLamports ?? v().posted) + " locked"} across {v().markets.length} markets
-      <small class="under">{settlementLabel(v().proofMode)}</small>
+      <small class="under">{settlementLabel(v().proofMode, v().l1Proved)}</small>
     </summary>
     <Facts of={[["Escrow", <a href={"#/network/account/" + base58(v().escrow)}>{short(base58(v().escrow))}</a>],
       ["Owner", <Copy text={base58(v().owner)} what="cover owner" />], ["Originally posted", sol(v().posted)],
@@ -724,6 +749,15 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
     } catch (e) { return { id, error: said(e) }; }
   });
   const current = () => enabled() && ready() && answer()?.id === key() ? answer() : undefined;
+  const canLock = () => {
+    if (!provedNetwork(p.desk)) return true;
+    const covers = p.desk.all.polytopeCovers ?? [];
+    const coverMode = venueProofMode(covers[0]?.proofMode, venueProofs(p.desk), covers[0]?.escrow, "polytopeMargin");
+    if (coverMode !== undefined && coverMode !== "l1_proof") return false;
+    if (covers[0]?.l1Proved === false) return false;
+    const checked = active().length ? active().map(r => r.market) : markets();
+    return checked.length > 0 && checked.every(m => canActOn(p.desk, m.proofMode, m.of.address, "claims", m.l1Proved));
+  };
   return <Panel class="market-desk margin-desk" title="Cross-Market Portfolio Margin" side={<small>{active().length} of 8 markets</small>}>
     <Show when={!p.hideCovers && p.desk.all.polytopeCovers}>{covers =>
       <Rows each={covers()} by={v => v.escrow}>{v => <Cover desk={p.desk} cover={v} />}</Rows>
@@ -782,15 +816,17 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
               onClick={() => enable(!enabled())}>{enabled() ? "Pause live quotes" : "Calculate live margin"}</button>
             <Show when={answer.loading && enabled()}><p role="status">Calculating cover…</p></Show>
             <Show when={current()?.error}>{e => <p role="alert">{e()} <button type="button" class="text" onClick={() => void refetch()}>Retry quote</button></p>}</Show>
-            <details><summary>Lock collateral</summary>
-              <Field name="Funding and refund public key" value={payer()} set={setPayer} />
-              <Field name="Claimant public key" value={claimant()} set={setClaimant} help="Leave blank to use the same account. Both accounts must exist." />
-              <Show when={current()?.result}>{v => <Show when={v().portfolio.destinations}>
-                <p class="fine">SOL stays locked until every market resolves. Each credited account signs a receipt at settlement.</p>
-                <Facts of={[["Position", <Copy text={v().quote.positionHex} what="position commitment" />]]} />
-                <Sign desk={p.desk} order={{ kind: "polytope_cover", portfolio: v().portfolio, quote: v().quote }} />
-              </Show>}</Show>
-            </details>
+            <Show when={canLock()} fallback={<p class="fine" role="status">Locking portfolio collateral requires an L1 proof on this network.</p>}>
+              <details><summary>Lock collateral</summary>
+                <Field name="Funding and refund public key" value={payer()} set={setPayer} />
+                <Field name="Claimant public key" value={claimant()} set={setClaimant} help="Leave blank to use the same account. Both accounts must exist." />
+                <Show when={current()?.result}>{v => <Show when={v().portfolio.destinations}>
+                  <p class="fine">SOL stays locked until every market resolves. Each credited account signs a receipt at settlement.</p>
+                  <Facts of={[["Position", <Copy text={v().quote.positionHex} what="position commitment" />]]} />
+                  <Sign desk={p.desk} order={{ kind: "polytope_cover", portfolio: v().portfolio, quote: v().quote }} />
+                </Show>}</Show>
+              </details>
+            </Show>
           </div>
         </div>
       </div>
@@ -819,7 +855,7 @@ function Gauges(p: { g: GaugeReply }) {
   const best = createMemo(() => g().feeds.reduce<GaugeReply["feeds"][number] | undefined>((a, f) =>
     !a || BigInt(f.claimable ?? 0) > BigInt(a.claimable ?? 0) ? f : a, undefined));
   return <div>
-    <p class="fine">{settlementLabel(g().venue.proofMode)}</p>
+    <p class="fine">{settlementLabel(g().venue.proofMode, g().venue.l1Proved)}</p>
     <div class="desk-line"><strong>Epoch {fmt(g().epoch)}</strong><span>Next slot {fmt(g().quoteSlot)}</span></div>
     <Facts of={[["Locked $DREGG", fmt(g().venue.lockedDregg)], ["Reward asset", reward()],
       ["Available this epoch", fmt(g().room) + " / " + fmt(g().epochCap)]]} />
@@ -895,6 +931,7 @@ export function LiveGauge(p: { desk: Desk }) {
   });
   const asset = (id: string) => id === "0" ? "lamports" : id === gauge()?.venue.dreggAsset ? "$DREGG" : "asset " + id;
   const perShare = (s: string) => decimal(BigInt(s) * 1000000n / Q62, 6);
+  const canAct = () => { const g = gauge(); return !!g && canActOn(p.desk, g.venue.proofMode, g.venue.address, "autopoieticVenue", g.venue.l1Proved); };
   return <Panel class="market-desk lp-desk" title="$DREGG Liquidity & Dependency Gauges"
       side={<button type="button" class="text" disabled={live.loading} onClick={() => { p.desk.refresh(); void refetch(); }}>Refresh</button>}>
     <Show when={venues().length} fallback={<p class="empty">{p.desk.all.autopoieticVenues
@@ -913,6 +950,7 @@ export function LiveGauge(p: { desk: Desk }) {
         <div>
           <h3>Shielded LP shares</h3>
           <p class="fine">This venue issues bearer shares to your public account. The node sees the holder and the order.</p>
+          <Show when={!canAct()}><p class="fine" role="status">Trading LP shares on this venue requires an L1 proof on this network.</p></Show>
           <Choice name="Share action" of={[["deposit", "Deposit"], ["exit", "Exit shares"]]} value={mode()} set={setMode} />
           <Show when={mode() === "exit"} fallback={<>
             <p class="fine">Shares issued in epoch {g().epoch} unlock at slot {fmt((BigInt(g().epoch) + 1n) * BigInt(g().epochSlots))}.</p>
@@ -943,7 +981,9 @@ export function LiveGauge(p: { desk: Desk }) {
             <p class="desk-line"><strong>{mode() === "deposit" ? "You deposit" : "You receive"}</strong>
               <span>{sol(v().order.cash < 0n ? -v().order.cash : v().order.cash)}
                 <Show when={v().order.token}>{t => <> + {fmt(t().amount < 0n ? -t().amount : t().amount)} of {asset(t().asset)}</>}</Show></span></p>
-            <Bearer desk={p.desk} by={act} account={account} order={v().order} name={mode() === "exit" ? "Exit these shares" : "Buy these shares"} label="Sign elsewhere" />
+            <Show when={canAct()}>
+              <Bearer desk={p.desk} by={act} account={account} order={v().order} name={mode() === "exit" ? "Exit these shares" : "Buy these shares"} label="Sign elsewhere" />
+            </Show>
           </>}</Show>
           <h3>Accrued per share</h3>
           <Facts of={[["Fees (" + asset(g().venue.quote) + ")", perShare(g().venue.feePerShareQ62)],
