@@ -180,6 +180,36 @@ class Candidate(unittest.TestCase):
             c.candidate(self.scratch, expired.commit, old, {GATES: self.write(GATES, inserted)}, self.message)
         self.assertEqual(r.at('.', expired.commit, GATES), original + mine)
 
+    def test_old_artifact_and_middle_ignore_insert_cross_the_same_cutover(self):
+        import registries as r
+        from split_registries import split
+        def job(name):
+            return f'{name}\tcmd\t.\twrite\t-\tapp/{name}\t1\t-\n'
+        original = job('a') + job('b')
+        before, _ = self.make({ARTS: original, '.gitignore': '/app/a\n/app/b\n'})
+        moved = split(original, ARTS, '2099-01-01T00:00:00+00:00')
+        moved.update({'.gitignore': '# other rules\n', 'app/.gitignore': '/a\n/b\n'})
+        now, _ = c.candidate(self.scratch, before.commit, before,
+            {p: self.write(p, s) for p, s in moved.items()}, self.message)
+        edits = {ARTS: self.write(ARTS, job('a') + job('c') + job('b')),
+                 '.gitignore': self.write('.gitignore', '/app/a\n/app/c\n/app/b\n')}
+        tree, paths = c.candidate(self.scratch, now.commit, before, edits, self.message)
+        self.assertEqual(paths, {ARTS})
+        self.assertEqual(r.at('.', tree.commit, ARTS), original + job('c'))
+        jobs, _ = plan(tree, now.commit, paths)
+        self.assertIn(Job('lb', ('scripts/emit-all', 'c')), jobs)
+        root_job = job('c').replace('app/c', 'dist.tar')
+        edits[ARTS] = self.write(ARTS, original + root_job)
+        edits['.gitignore'] = self.write('.gitignore', '/app/a\n/dist.tar\n/app/b\n')
+        root, paths = c.candidate(self.scratch, now.commit, before, edits, self.message)
+        self.assertEqual(paths, {ARTS})
+        r.sync_ignores('.', r.at('.', root.commit, ARTS))
+        self.assertEqual(git('check-ignore', '--no-index', 'dist.tar'), b'dist.tar\n')
+        # A change outside these declarations keeps the ordinary merge rules.
+        edits['.gitignore'] = self.write('.gitignore', '/app/a\n/app/source\n/app/b\n')
+        with self.assertRaisesRegex(ValueError, 'both edits touch'):
+            c.candidate(self.scratch, now.commit, before, edits, self.message)
+
     def test_cutover_keeps_root_products_and_moves_only_anchored_rules(self):
         from split_registries import cutover, split
         gate = 'one\tpkg\tlib\t-\tfirst\tlight\t-\t-\n'

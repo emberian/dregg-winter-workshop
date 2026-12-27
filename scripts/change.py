@@ -114,7 +114,7 @@ def registry(path, old, ours, theirs):
             continue
         for i, j, _ in changes:
             if (a < j and i < b) or (a < i < b or i < a < j):
-                raise ValueError(f'{path}:{a+1} both edits touch the same rows')
+                raise ValueError(f'{path}:{a+1} both edits touch the same rows. Reapply your edits over main with --base and --as')
         for line in lines:
             if key(line) in added and added[key(line)] != line:
                 raise ValueError(f'{path}:{a+1} different definitions of the same row')
@@ -161,10 +161,35 @@ def legacy_edit(path, before, value, current):
     return current[0], git('hash-object', '-w', '--stdin', data=merged).decode().strip()
 
 
+def redundant_excludes(before, now, edits):
+    """An old --as copy may insert /output inside a block that moved to
+    another directory. Only drop additions supplied by this very job edit."""
+    ignore = '.gitignore'
+    if not all(edits.get(f) and before.files.get(f) for f in (ARTS, ignore)):
+        return False
+    if before.files[ignore] == now.files.get(ignore) or edits[ignore][0] != before.files[ignore][0]:
+        return False
+    if not now.texts([ARTS]).get(ARTS, '').startswith(registries.MARKER):
+        return False
+    original = before.texts([ARTS, ignore])
+    def more(path):
+        return registries.additions(original[path], git('cat-file', 'blob', edits[path][1]).decode())
+    try:
+        added = set(more(ignore).splitlines())
+        # emit-all supplies these in Git's info/exclude, including root products.
+        generated = {'/' + output for output in registries.outputs(more(ARTS))}
+        return bool(added) and added <= generated
+    except ValueError:
+        return False  # a deletion or replacement needs the usual three-way merge
+
+
 def candidate(tmp, parent, before, edits, message):
     now = Tree(parent)
     entries = []
     for f, value in edits.items():
+        if f == '.gitignore' and redundant_excludes(before, now, edits):
+            say('  .gitignore additions supplied by the new job outputs')
+            continue
         # The migration itself uses the ordinary merge. Later appends can
         # come from a pre-migration --base even on the last push retry.
         fn = legacy_edit if f in (GATES, ARTS) and any(
