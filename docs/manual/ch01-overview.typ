@@ -104,7 +104,7 @@ Consider the Devnet vault recorded in `docs/notes/solana-squared-devnet.md`. *Va
   (92pt, 1fr, 1fr),
   [*Standing*], [*What*], [*Where*],
   [Devnet, December 2026], [One-time hash keys, deposits and exits. Other Solana programs can ask the vault to check an account under its settled root.], [#link(<ch-dreggfi>)[Chapter 8], #link(<ch-operations>)[Chapter 22]],
-  [Separate local tests], [Producers drawn by stake, sealed orders, shielded offers against a public pool, accounts that cross into a child ledger and come home, a treasury that changes its circuit on a proof, agents that nobody has the key of.], [Chapters #link(<ch-zolean>)[7], #link(<ch-dreggfi>)[8], #link(<ch-custody>)[12], #link(<ch-poa>)[15]],
+  [Separate local tests], [Producers drawn by stake, sealed orders, shielded offers against a public pool, deposits to a child ledger and withdrawals back to its parent, a treasury that changes its circuit on a proof, agents that nobody has the key of.], [Chapters #link(<ch-zolean>)[7], #link(<ch-dreggfi>)[8], #link(<ch-custody>)[12], #link(<ch-poa>)[15]],
   [Lean results], [Runs of an emitted vault against its source, checks of the last proof under stated machine assumptions, agreement across ledgers given a safe arbiter and unanimity, and migrations between two example verifiers.], [Chapters #link(<ch-zolean>)[7], #link(<ch-dreggfi>)[8], #link(<ch-poa>)[15]],
   [Research], [Confidential and distributed inference, lattice payment channels and recursive payment histories.], [Chapters #link(<ch-interchain>)[10], #link(<ch-dreggference>)[13], #link(<ch-confidential-tensors>)[14], #link(<ch-recursion>)[18]],
 )

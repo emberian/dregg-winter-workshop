@@ -3,9 +3,9 @@
 
 = Confidential inference and distributed tensor computing <ch-confidential-tensors>
 
-The five prompt tokens `760 6511 314 9338 369` spell “The capital of France is”. In the funded encrypted example the buyer computes the prompt locally and chooses token `11751`. Only now does the worker enter the computation. The buyer feeds that token back into the model, delegates 96 matrix products and uses a local vocabulary head to select `13`. The two tokens decode to “ Paris.” The worker helped compute the period.
+The five prompt tokens `760 6511 314 9338 369` spell “The capital of France is”. In the funded encrypted example the buyer computes the prompt locally and chooses token `11751`. The buyer also runs a local control. For the outsourced continuation it feeds that token back into the model, delegates 96 matrix products and uses a local vocabulary head to select `13`. The two tokens decode to “ Paris.” The worker helped compute the period.
 
-The committees of several custodians in this chapter are research code. They run in tests on one machine, no network that we operate uses them, and where a name says `deployed` it means the parameters in the code.
+The committees of several custodians in this chapter are research code. The evidence here comes from local tests. Where a name says `deployed` it refers to parameters in the code. These tests establish no network deployment.
 
 The test prompt is public so that readers can reproduce the run. In the protocol the operator gets encrypted rows, public weights and parameters, message sizes, timing and signed authorizations bound to a channel. The buyer retains the prompt, embeddings, nonlinear operations, key/value and recurrent state, head and greedy selection. A shared machine in this demonstration provides no isolation from a compromised driver or another process with access to buyer memory.
 
@@ -21,7 +21,7 @@ The test prompt is public so that readers can reproduce the run. In the protocol
 
 == One private continuation on public weights
 
-The `private_purchase` SDK example funds a local depth-12 Pool5 lease. The `private_step` buyer and the C++ DPW1 operator use the same registered GGUF as @ch-dreggference. R1 means one packed row. This matters during decode because each new row depends on the last answer. `ChunkBuf` width 8 describes the local state configuration. It is a separate parameter.
+The `private_purchase` SDK example funds a local depth-12 Pool5 lease. The `private_step` buyer and C++ DPW1 operator use the GGUF of @ch-dreggference. The buyer checks the file pin and takes the weights directly for this run. R1 means one packed row. This matters during decode because each new row depends on the last answer. `ChunkBuf` width 8 describes the local state configuration. It is a separate parameter.
 
 === From a rotated row to a bounded integer product
 
@@ -62,7 +62,7 @@ Fix a wrong response independently of the probe. For any nonzero discrepancy coo
 #example-box([Forging against a known probe over $FF_(17)$])[
   Let the true answer row be $y = (5, 2, 9)$ and the client's probe $rho = (1, 3, 4)$, so the client expects $y dot rho = 5 + 6 + 36 = 47 equiv 13 mod 17$. A worker who has seen $rho$ wants to shift coordinate 0 by $+1$. It solves $Delta dot rho = 0$ with $Delta = (1, delta_1, 0)$. Then $1 + 3 delta_1 equiv 0$, so $delta_1 = -6 equiv 11$. It returns $y' = (6, 13, 9)$, and $y' dot rho = 6 + 39 + 36 = 81 equiv 13 mod 17$. The check passes.
 
-  Against a *secret* $rho$ the same forgery passes only if $rho_0 + 11 rho_1 equiv 0$, and for any value of $rho_0$ exactly one of the 17 values of $rho_1$ satisfies that. `direct_sound` in `StreamReinsPire.lean` states the general fact. If a response differs from the honest one at coordinate $i$ and the difference is cancellable, two probes that agree off coordinate $i$ and both pass must agree at $i$ as well, so exactly one value of $rho_i$ lets the forgery through.
+  Against a *secret* $rho$ the same forgery passes only if $rho_0 + 11 rho_1 equiv 0$, and for any value of $rho_0$ exactly one of the 17 values of $rho_1$ satisfies that. `direct_sound` in `StreamReinsPire.lean` states the general fact. If a response differs from the honest one at coordinate $i$ and the difference is cancellable, two probes that agree off coordinate $i$ and both pass must agree at $i$ as well, so at most one value passes. Existence here follows from division in the field.
 ]
 
 In `StreamReinsPire.lean`, `direct_complete` and `direct_sound` justify the equation and the single-coordinate argument. `reject_reads_zero` describes a gate that never consults the decryption secret on rejection. An implementation that decrypts first and then decides whether to pay or retry based on the plaintext can expose a secret-dependent reaction. The probe is itself secret verification material. It remains separate from the decryption key. A failed relation retires the offending sketch.
@@ -88,7 +88,7 @@ The phase equals $Delta(x W)_j + nu_j$ modulo $q$, with scan and key-switch nois
 
 The expensive setup is $H^top rho$. A dense $H$ for one projection would have $N$ rows of $8n$ field elements. The buyer only needs the action of its transpose on two vectors. If two stages send $kappa$ through matrices $L$ then $J$, testing the result against $rho$ requires $L^top(J^top rho)$. The verifier can run this calculation backwards once and retain a vector of key length.
 
-`private_step prepare-vulkan HELPER` starts `llama-dark-pouw-local-adjoint` on a trusted device controlled by the buyer. The CPU chooses the probes and prepares the integer weights, digests and bounds. The Vulkan kernel contracts the digit spectra with rotated probe coefficients. Rust combines both signs and all blocks modulo $q$, applies the transpose transform and writes 96 authenticated records. The roughly 1.54 GB of data moved by this helper traverses local pipes. Sending those probes to the outsourced operator would let it manufacture errors in the common kernel of the tests.
+`private_step prepare-vulkan HELPER` starts `llama-dark-pouw-local-adjoint` on a trusted device controlled by the buyer. The CPU chooses the probes and prepares the integer weights, digests and bounds. The Vulkan kernel contracts the digit spectra with rotated probe coefficients. Rust combines both signs and all blocks modulo $q$, applies the transpose transform and writes 96 authenticated records. The first helper protocol moved roughly 1.54 GB through local pipes. Sending those probes to the outsourced operator would let it manufacture errors in the common kernel of the tests.
 
 The default setup compares one complete matrix with CPU preparation. `--audit` checks every matrix on the *same* probes. A separate audit on the Radeon 890M matched all 96 masks and contractions before the pipelining optimization. An independent registration comparison also reproduced the bytes of all 96 memos. Fresh builds draw new probes. Cache file equality across such builds would be surprising.
 
@@ -127,15 +127,15 @@ A separate 46.01 s cold run on the Radeon 890M host included buyer replay and ex
 
 The worker's `[dpw-exec]` records distinguish input preparation, Horner packing and scanning on the returned answer. A device can prepare inputs while the CPU still runs Horner. These logs are observations from trusted local tests. Neither they nor a successful arithmetic comparison attest to a remote device. The reproducible controls are in `docs/notes/compute-adjoint.md`, `compute-hbox.md` and `compute-backends.md`.
 
-Each consecutive 24 checked projections earns two quote units. A worker may earn eight even if the buyer's local head subsequently fails. A later private replay checks the saved answer against the local model and an independent pin. It produces no public proof of the encrypted exchanges. @ch-purchase follows the evidence needed to collect an earned group after communication stops.
+Each group of 24 projections pays two quote units. In `private_purchase full` the worker can earn all eight before the local head runs. The managed buyer withholds the last two until it publishes the answer and pin. A later private replay checks the saved answer against the local model and an independent pin. It produces no public proof of the encrypted exchanges. @ch-purchase follows the evidence needed to collect an earned group after communication stops.
 
 == Obtaining a private probe without the weights
 
 The measured buyer already has the GGUF. A client without the matrix could instead obtain coded probe images through `fetch_raa_sketch_via_single_server_pir`. This addresses the storage needed to build a sketch. It leaves the local model operations and the provenance of those images as separate requirements.
 
-A seed defines a public Repeat-Accumulate-Accumulate code with repetition factor `r = 4`, two `TurboSHAKE256`-seeded permutations, and two prefix-sum accumulators over $FF_q$. The registrar applies it to fresh probes, commits all $M = 4 dot "packed_rows" dot n_"cols"$ coded probe images under a 32-byte Merkle root `raa_sketch_root`, and serves them over single-server ring-LWE PIR. The client privately retrieves $t$ secret indices in a single-use session. It checks each record's Merkle path against `raa_sketch_root` and combines the records with secret nonzero weights $alpha_s$. Because the sketch is linear, $sum_s alpha_s dot "record"_s$ is itself a valid probe image, and the server learns neither which records were fetched nor the $alpha_s$.
+A seed defines a public Repeat-Accumulate-Accumulate code with repetition factor `r = 4`, two `TurboSHAKE256`-seeded permutations, and two prefix-sum accumulators over $FF_q$. The database contains the probe images of the public code columns, $M = 4 dot "packed_rows" dot n_"cols"$ in all, under a 32-byte Merkle root `raa_sketch_root`. For each probe the client selects $t$ distinct secret indices and retrieves the records by single-server ring-LWE PIR, with a fresh session per batch. It checks each record's Merkle path against `raa_sketch_root` and combines the records with secret nonzero weights $alpha_s$. Because the sketch is linear, $sum_s alpha_s dot "record"_s$ is itself a valid probe image. The weights $alpha_s$ stay local.
 
-What binds `raa_sketch_root` to the weights the chain committed is a `RaaSketchAttestation` (domain `DRGRAA02`, FIPS 204 context `"dreggference/raa-sketch-pir/mldsa44/v1"`). The model's on-chain registrar signs, with `ML-DSA-44`, the tuple of program, model, registrar address, matrix index, dimensions, the matrix's W root, the packed layer digest, and `raa_sketch_root`. The verifier requires the identity's operator to equal `ModelRecord.registrar` and requires `verified == 1`. It requires that the SHA-256 of the presented public key match `OperatorNodeIdentity.mldsa44_pk_hash` at the client's slot, honoring the rotation window used for bond slashing. It requires the W root to match `ModelRecord.w_mat_root`, directly or by a `ModelManifest` path. In the recorded measurement signing took `2.66 ms`. The public key and signature together are `3,732 B`.
+What binds `raa_sketch_root` to the weights the chain committed is a `RaaSketchAttestation` (domain `DRGRAA02`, FIPS 204 context `"dreggference/raa-sketch-pir/mldsa44/v1"`). The model's on-chain registrar signs, with `ML-DSA-44`, the tuple of program, model, registrar address, matrix index, dimensions, the matrix's W root, the packed layer digest, and `raa_sketch_root`. The verifier requires the identity's operator to equal `ModelRecord.registrar` and requires `verified == 1`. It requires that the SHA-256 of the presented public key match `OperatorNodeIdentity.mldsa44_pk_hash` at the client's slot, honoring the rotation window used for bond slashing. It requires the W root to match `ModelRecord.w_mat_root`, directly or by a `ModelManifest` path. The Manual at `5831ffc19b` reports `2.66 ms` for signing. The public key and signature together are `3,732 B`.
 
 #figure(
   sequence-ladder(
@@ -149,7 +149,7 @@ What binds `raa_sketch_root` to the weights the chain committed is a `RaaSketchA
       ("msg", 0, 2, "fetch model record + registrar identity", "W root, ML-DSA-44 key pin, slot"),
       ("msg", 1, 0, "attestation (DRGRAA02)", "ML-DSA-44 over sketch root"),
       ("note", 0, "pin, rotation window, sig: 0.063 ms"),
-      ("msg", 0, 1, "PIR query: t secret indices", "single-use RLWE session"),
+      ("msg", 0, 1, "PIR batches for t indices", "one RLWE session per batch"),
       ("msg", 1, 0, "probe records + paths", "checked vs sketch root"),
       ("note", 0, "probe = sum of alpha_s * record_s"),
       ("msg", 0, 3, "masked rows B_in + ksk", "StreamReinsPIRe query"),
@@ -165,7 +165,7 @@ What binds `raa_sketch_root` to the weights the chain committed is a `RaaSketchA
   caption: [A possible thin-client exchange with a registrar-attested database. The probe is assembled from privately retrieved RAA-coded records whose root the registrar attests under a pinned `ML-DSA-44` key, with the choice of linear functional private under the PIR assumptions.],
 ) <fig-raa-pir>
 
-The registrar's signature binds the advertised roots and identities. Correct derivation of the database from the named weights still depends on the registrar. PIR hides the selected records under its encryption assumptions. The measured 0.063 ms covers the signature check alone.
+The registrar's signature binds the advertised roots and identities. Correct derivation of the database from the named weights still depends on the registrar. PIR hides the selected records under its encryption assumptions. The 0.063 ms reported at `ad3e2ef1bc` is for attestation verification. The timing test averages 200 calls including identity, pin, signature, layer and root checks for a single matrix.
 
 A separate `DRGTAB01` service can release PayWord ticks per checked query. `Dispute58` distinguishes a wrong scan $Y=B W$ from a wrong correction $b^*-Y^top=H kappa$. A challenge needs attributable evidence and the relevant matrix commitments. The signed fault in the grouped Pool5 experiment stopped further payments locally. It did not invoke a court or demonstrate a slash. The deployment and evidence requirements differ across the entry points in `docs/notes/inference-protocol-paths.md`.
 
@@ -177,7 +177,7 @@ A separate `DRGTAB01` service can release PayWord ticks per checked query. `Disp
   outputs: [An accepted root against which every PIR record's Merkle path is checked; a `SketchBank` MACed under the client's key.],
   law: [Operator equals registrar; pin matches at the slot; the W root is proven against `w_mat_root` directly or by manifest path; the signed message binds program, model, registrar, matrix, dimensions and both roots.],
   refusals: [Wrong program, model, layer, RAA root or W root; flipped signature byte; unpinned or swapped key; another registrar's signature or identity; `verified = 0`; a rotated-out key after its window.],
-  proof: [hfhss/lean/Hfhss/StreamReinsPire.lean (direct relation soundness, decryption-key-independent verdict, conditional reaction-oracle reduction) · StreamReinsPireGame.lean (two-key game)],
+  proof: [dreggference-node/src/sketch_pir.rs (attestation tests) · hfhss/lean/Hfhss/StreamReinsPire.lean (direct relation, decryption-key-independent verdict, conditional reaction-oracle reduction) · StreamReinsPireGame.lean (two-key game)],
 )
 
 == Distributing a product with Dragon’s Breath
@@ -188,7 +188,7 @@ Suppose a client wants $Y = X W$ where $X$ (the activations of a prompt) is priv
 
 Sending $X$ in the clear to a volunteer leaks the prompt to whoever runs the device. Hiding $X$ with a one-time mask $X + R$ works for one device, but the client must then compute $R W$ itself, which costs as much as the original product.
 
-Splitting the *inner* dimension $K$ instead, so that each device holds a slice of $W$'s rows and returns a partial sum, keeps device memory small but makes every device return a full-width answer. Measured at the `Ternary-Bonsai-2.5-27B` MLP shape ($K = 5120$, $N = 17408$), this inner-dimension mode needs 31 devices' worth of full results, a return wire of $31.0 times$ the clear result. Cutting along output columns instead needs $1.5 times$ (test `profile_reports_strip_and_inner_k`).
+Splitting the *inner* dimension $K$ instead, so that each device holds a slice of $W$'s rows and returns a partial sum, keeps device memory small but makes every device return a full-width answer. At the `Ternary-Bonsai-2.5-27B` MLP shape ($K = 5120$, $N = 17408$), `profile_reports_strip_and_inner_k` models a 16-way inner split with no errors at 31 full results. Its 32-strip column profile needs 48 answers allowing for eight errors, or $1.5 times$ the clear result in values.
 
 Waiting for every device makes the whole product as slow as the slowest phone, and a single device that returns garbage poisons the result undetectably.
 
@@ -198,7 +198,7 @@ Waiting for every device makes the whole product as slow as the slowest phone, a
 
 $X$ is cut into $k$ row blocks $X_1, ..., X_k$, and the client draws $T$ uniform mask blocks $R_1, ..., R_T$. Droplet $m$ is
 $ q_m = sum_j a_(m j) X_j + sum_(t) c_(m t) R_t + G e_m. $
-The data coefficients $a_m$ are systematic for $m < k$ and afterwards a robust-soliton LT draw, so the code is rateless: any identifier below $2^(31) - T - 1$ names a valid droplet, and the client can keep spraying until enough answers return. The mask coefficients form a Cauchy row, $c_(m t) = 1 / (beta_m - t)$ with $beta_m = T + 1 + m$. Any $T$ rows of a Cauchy matrix are linearly independent, so any $T$ droplets are jointly uniform whatever $X$ is. That is Shannon secrecy, with no computational assumption. The last term is a Dual-LPN mask: $G$ comes from a public Repeat-Accumulate-Accumulate code and $e_m$ is sparse noise. For coalitions that see more than $T$ droplets, protection beyond the ramp guarantee depends on the hardness of the resulting noisy problem.
+The data coefficients $a_m$ are systematic for $m < k$ and afterwards a robust-soliton LT draw, so the code is rateless: any integer $0 <= m <= p - T - 2$ names a valid droplet, and the client can keep spraying until enough answers return. The mask coefficients form a Cauchy row, $c_(m t) = 1 / (beta_m - t)$ with $beta_m = T + 1 + m$ and $0 <= t < T$. Any $T$ distinct rows of a Cauchy matrix are linearly independent, so any $T$ distinct droplets are jointly uniform whatever $X$ is. That is Shannon secrecy in the uniform-mask model. With noise enabled, the last term uses a public Repeat-Accumulate-Accumulate code $G$ and sparse noise $e_m$ for Dual-LPN masking. For coalitions that see more than $T$ droplets, protection beyond the ramp guarantee depends on the hardness of the resulting noisy problem.
 
 The device computes $q_m W$, one plain matrix product. The client never computes $R_t W$. Those products are simply further unknowns of the decoding system, which is why ignition needs $k + T$ independent droplets rather than $k$. Ignition subtracts the noise contribution $e_m^top H W$ using a precomputed hint $H W = G^top W$, peels the sparse LT rows with inactivation, and solves the dense remainder by Gaussian elimination.
 
@@ -212,17 +212,17 @@ The device computes $q_m W$, one plain matrix product. The client never computes
 
 #invariant-box(
   "Disjoint Cauchy ramp privacy",
-  [For the exact encoder in `spray.rs`, with mask row $(beta - alpha_t)^(-1)$, any $m <= T$ droplets at distinct $beta$ disjoint from the poles $alpha$ admit an explicit bijection on mask space $FF^T$ carrying every view of secret $x_1$ to a view of secret $x_2$. Separately, `t_collusion_privacy` proves the same for a polynomial ramp with scalar secret, and `nested_security` shows that adding a uniform ramp to any masked value keeps it uniform, with total-variation distance bounded by the mask's.],
+  [For the Cauchy part of `spray.rs`, with mask row $(beta - alpha_t)^(-1)$, any $m <= T$ droplets at distinct $beta$ disjoint from the poles $alpha$ admit an explicit bijection on mask space $FF^T$ carrying every view of secret $x_1$ to a view of secret $x_2$. Separately, `t_collusion_privacy` proves the same for a polynomial ramp with scalar secret, and `nested_security` shows that adding a uniform ramp to any masked value keeps it uniform, with total-variation distance bounded by the mask's.],
   src: "dragons-breath/lean/DragonsBreath/CauchyRampAndFloors.lean (cauchy_ramp_disjoint_t_privacy) · DropletSwarm.lean · PositiveCryptanalysis.lean",
 )
 
-The LPN floor is sized by an information-set-decoding cost model. At inner dimension 576 and code length 2304, the default `Everyday80` preset uses noise weight 73, which the README's Prange table credits with 80.9 bits post-quantum and 141.6 classical. `Standard128` uses weight 116, for 128.2 and 236.0 bits. Tests check that one weight lower misses the target at inner dimensions 576, 1536 and 4096. The repository is explicit about what this rests on. LPN hardness is an assumption, the model covers Prange only, and the RAA minimum distance (lightest word found: 2297, against a Gilbert–Varshamov floor of 1664) is a measured upper bound, not a proof.
+The LPN floor is sized by an information-set-decoding cost model. At inner dimension 576 and code length 2304, the default `Everyday80` preset uses noise weight 73, which the README's Prange table credits with 80.9 bits post-quantum and 141.6 classical. `Standard128` uses weight 116, for 128.2 and 236.0 bits. The preset test covers dimensions 576, 1536 and 4096 for `Everyday80` and 576 and 4096 for `Standard128`, checking that one weight lower misses a target. The repository is explicit about what this rests on. LPN hardness is an assumption, the model covers Prange only, and the RAA minimum distance (lightest word found: 2297, against a Gilbert–Varshamov floor of 1664) is a measured upper bound, not a proof.
 
 === Coding the output columns
 
 $W$ is cut along its output columns into $B$ strips $W_0, ..., W_(B-1)$. The device assigned task point $a$ holds one coded strip
 $ C_a = sum_(s=0)^(B-1) a^s W_s $
-and answers $q C_a$. For each output column, the answers across tasks are evaluations at the points $a$ of a polynomial of degree below $B$ whose coefficients are the wanted $q W_s$. Collecting $n >= B + 2 e$ answers lets Berlekamp–Massey decoding with erasure interpolation recover every $q W_s$ while correcting $e$ wrong answers. Missing answers from stragglers are erasures, which cost one point each instead of two. No column mask is needed, because $W$ is public and $q$ is already masked. On `SmolLM2-135M` the largest coded strip a device holds is 147,456 bytes.
+and answers $q C_a$. For each output column, the answers across tasks are evaluations at the points $a$ of a polynomial of degree below $B$ whose coefficients are the wanted $q W_s$. Collecting $n >= B + 2 e$ answers lets Berlekamp–Massey decoding with erasure interpolation recover every $q W_s$ while correcting $e$ wrong answers. Missing answers from stragglers are erasures, which cost one point each instead of two. No column mask is needed, because $W$ is public and $q$ is already masked. The recorded `SmolLM2-135M` run reports a maximum coded strip of 147,456 bytes.
 
 #example-box("Decoding past a liar")[
   Take $B = 2$ strips over $FF_7$, with true answers $q W_0 = 3$ and $q W_1 = 5$, so device $a$ should return $f(a) = 3 + 5 a$. Four devices at $a = 1, 2, 3, 4$ should send $1, 6, 4, 2$; device 3 lies and sends $0$. With $n = 4 = B + 2 e$ and $e = 1$, the decoder finds the unique line agreeing with at least three points: through $(1, 1)$ and $(2, 6)$ the slope is 5, giving $f(a) = 5 a + 3$, which also matches $(4, 2)$ since $23 equiv 2$. It reads $q W_0 = f(0) = 3$ and $q W_1 = 5$, and flags device 3 because $f(3) = 18 equiv 4 != 0$. Anyone holding $q$ and the public strip $C_3 = W_0 + 3 W_1$ can recompute $q C_3$ and confirm the accusation without trusting the client.
@@ -270,8 +270,8 @@ and answers $q C_a$. For each output column, the answers across tasks are evalua
     content((ix + 1.77, 2.4), box(width: 3.3cm, {
       set par(justify: false, leading: 0.42em)
       set text(size: 6.9pt)
-      [*1.* Per droplet row: RS decode with $n >= B + 2 e$; stragglers are erasures, liars are errors.\
-       *2.* SlashCert names the column and task: evidence for the court.\
+      [*1.* In the RS decoder, collect $n >= B + 2 e$ answers per row for up to $e$ errors.\
+       *2.* Check the accused entry against the strip before issuing a `SlashCert`.\
        *3.* Spark check $y r_p = q (W r_p)$ with secret probes.\
        *4.* Subtract $e^top H W$, peel LT rows, solve $X_j W$ and $R_t W$.]
     }))
@@ -280,18 +280,18 @@ and answers $q C_a$. For each output column, the answers across tasks are evalua
   }),
   kind: image,
   supplement: [Figure],
-  caption: [The two axes of `Dragon's Breath`. Rows carry privacy (Cauchy ramp, LT droplets, LPN noise); columns carry memory, bandwidth and fault tolerance (Reed–Solomon strip fountain). Each droplet goes to every strip task, and the client decodes each droplet's row of answers before checking and igniting.],
+  caption: [The two axes of `Dragon's Breath` in the Reed–Solomon decoding mode. Each row shows five task positions within the cluster for that droplet. With a positive ramp the engine assigns disjoint clusters, so the task points change from row to row. The client decodes each row before checking and igniting.],
 ) <fig-dragons-grid>
 
 === Checking a returned strip
 
-Before a decoded response reaches the peeler, the `Sieve` runs a spark check. It holds secret Freivalds probes $r_p$ and, for each issued droplet, the probe images $q_m (W r_p)$. A response $y$ passes if $y r_p = q_m (W r_p)$ for every probe, and a wrong response passes with probability about $p^(-"probes")$ against a device that does not know the probes. The `Sieve` never touches the ramp, the masks or the noise, so a failing response is discarded before any decoder state is read. The probes stay private even though the check needs no mask secrets. A second mode in `SprayEngine` derives fresh per-query Freivalds probes by Fiat–Shamir after the devices commit and uses a four-challenge cross-strip Lagrange check. `postcommit_freivalds_k_probe_exact_cheat_rate` proves that a wrong committed output survives $k$ post-commit probes with probability exactly $abs(FF)^(-k)$.
+Before a decoded response reaches the peeler, the `Sieve` runs a spark check. It holds secret Freivalds probes $r_p$ and, for each issued droplet, the probe images $q_m (W r_p)$. A response $y$ passes if $y r_p = q_m (W r_p)$ for every probe. The implementation draws secret combinations from a probe bank. The `Sieve` needs neither masks nor noise. It discards a failing row before the LT decoder sees it. The probes stay private even though the check needs no mask secrets. By default, before this check, `SprayEngine` filters signed strip answers with fresh post-commit Freivalds challenges and interpolates from $B$ verified answers with a four-point Lagrange check. The $abs(FF)^(-k)$ rate in `postcommit_freivalds_k_probe_exact_cheat_rate` concerns a fixed wrong vector and $k$ independent uniform probes.
 
-When decoding flags an entry that also fails `verify_against_strip` against the public strip, the client emits a `SlashCert` with fields `strips`, `max_errors`, `context`, `column`, `accused_task` and `responses`. Signed responses identify the signers. The decoding argument in `slash_cert_sound` requires the appropriate distance bound for its code. For the strip polynomial above that means $n >= B + 2e$ received evaluations with at most $e$ errors. The older `PTJ1` court is retired. This certificate by itself gives no penalty on the buyer's Pool5 lease.
+With public weights attached, the client issues a `SlashCert` only when `verify_against_strip` confirms a signed entry disagrees with the recomputed dot product. The certificate records `strips`, `max_errors`, `context`, `column`, `accused_task` and the signed `responses`. For the strip polynomial, `slash_cert_sound` needs $n >= B + 2 e$ distinct points and at most $e$ disagreements with each of the true and decoded polynomials. The older `PTJ1` court is retired. This certificate by itself gives no penalty on the buyer's Pool5 lease.
 
 #counterexample-box(
   "Where the guarantees stop",
-  [Three mechanized or tested failures bound the design. In a noiseless ramp, $k + T$ linearly independent observations determine $X$ and every ramp mask, which is why the engine refuses any assignment where an observer would read more than `ramp_t` droplets of one ramp. If the Freivalds challenge is known before devices commit, a single device forges with any $delta$ satisfying $chevron.l gamma, delta chevron.r = 0$ for the known challenge $gamma$. And with more colluding liars than the decoding radius, the decoder can miscorrect and blame *honest* devices (test `over_radius_miscorrection_blames_honest_workers`), so the blame guarantee holds only within $e$.],
+  [Three mechanized or tested failures bound the design. In a noiseless ramp, $k + T$ linearly independent observations determine $X$ and every ramp mask, which is why `weightless_ramp` checks that no declared observer would read more than `ramp_t` droplets of one ramp. If the Freivalds challenge is known before devices commit, a single device forges with any $delta$ satisfying $chevron.l gamma, delta chevron.r = 0$ for the known challenge $gamma$. And with more colluding liars than the decoding radius, the decoder can miscorrect and blame *honest* devices (test `over_radius_miscorrection_blames_honest_workers`), so the blame guarantee holds only within $e$.],
   src: "dragons-breath/lean/DragonsBreath/CauchyRampAndFloors.lean (broadcast and pre-commit refuters)",
 )
 
@@ -301,11 +301,11 @@ In `dragons-breath-condenser/tests/proved_projection.rs`, six local TCP workers 
 
 $ c^top y + e^top x = (A^top c + e)^top x. $
 
-The verifier checks the right side against the committed input. Before moving from `M31` to the proof field the bridge bounds each output by $sum_j abs(A_(i j)) max_t abs(X_(t j)) < 2^30$. Without that condition a perfectly valid field result could be lifted to the wrong integer. The test rejects a changed input, a different weight and even a fresh proof produced from an incorrect output. This `TestFast` example exposes the input publicly. It checks the aggregate product and leaves worker attribution, rescaling and further model operations outside the proof.
+The verifier checks the adjoint relation with the public input echo. Before moving from `M31` to the proof field the bridge bounds each output by $sum_j abs(A_(i j)) max_t abs(X_(t j)) < 2^30$. Without that condition a perfectly valid field result could be lifted to the wrong integer. The test rejects a changed input, a different weight and even a fresh proof produced from an incorrect output. This `TestFast` example exposes the input publicly. It checks the aggregate product and leaves worker attribution, rescaling and further model operations outside the proof.
 
 === What a larger fleet can run
 
-The condenser crate turns whole programs into sprayed contractions interleaved with barriers that rescale fixed-point accumulators (`RmsNorm`, `SiLU`, `GelU`, `Softmax`, `RoPE`, `Clip`, `SgdUpdate`), and a static bound check rejects any program whose accumulators could wrap modulo `M31`. The benchmark (`dragon_bench`, results in `dragons-breath/validation/results/dragons_breath_benchmarks.json`) simulates 48 devices with 25% stragglers and 10% Byzantine poisoners at `Everyday80`, `ramp_t = 2`:
+The condenser interleaves sprayed public-weight contractions with local operations including `RmsNorm`, `Silu`, `Gelu`, `Softmax`, `Rope`, `Clip` and `SgdUpdate`. It checks accumulator bounds from the declared ranges before rescaling. The `dragon_bench` record in `dragons-breath/validation/results/dragons_breath_benchmarks.json` used 48 simulated devices with 25% loss and 10% Byzantine faults at `Everyday80`, `ramp_t = 2`.
 
 #manual-table(
   (148pt, 1fr, 72pt),
@@ -316,25 +316,25 @@ The condenser crate turns whole programs into sprayed contractions interleaved w
   [Biometric batch search + dead-drop pickup], [8 of 8 identities matched; all pickups correct], [$2.13 times$],
 )
 
-The return-wire figure of $1.5 times$ is the modeled strip-mode profile at the 27B shape. Measured programs range from $2.1 times$ to $15.75 times$ (a small MLP), because small matrices amortize the code's redundancy poorly. Time is the real cost: on one thread with a simulated fleet, the sprayed `SmolLM2` run took about 170 s per prompt against about 0.35 s in the clear. The language model is also exactly as good as its quantization. Asked how many r's are in "strawberry", the quantized model answers "2", and the sprayed run reproduces that wrong answer exactly.
+The measured ratios divide signed reply bytes by the bytes of all clear $q_m W$ answers, summed over droplets. They range from $2.1 times$ to $15.75 times$ (a small MLP). The modeled $1.5 times$ at the 27B shape counts only the required strip values. Time is the real cost: on one thread with a simulated fleet, the sprayed `SmolLM2` run took about 170 s per prompt against about 0.35 s in the clear. The language model is also exactly as good as its quantization. Asked how many r's are in "strawberry", the quantized model answers "2", and the sprayed run reproduces that wrong answer exactly.
 
-Generation is where batching pays. A one-row query costs $T + 1$ droplets, while a batch of $K$ positions costs $K + T + 2$, so `speculative_sprayed_generate` drafts up to $K - 1$ tokens with a local n-gram drafter, sprays them as one causal batch, and keeps the longest agreeing prefix. The output is exactly greedy decoding. With 32 real worker processes (3 silent, 2 corrupting), one prompt took 6 sprayed rounds instead of 49 and caught 39,060 bad answers with no honest worker blamed; most of that gain came from batching the prompt. The same crate carries a `sparse_moe` combinator, which pads every expert to the same row count so workers see identical shapes. It also carries a `dead_drop` epoch board from which results are picked up by two-server DPF-XOR PIR or single-server `StreamReinsPIRe-PIR`, and a TEE triad that verifies AMD SEV-SNP, Intel TDX and AWS Nitro attestations and requires three distinct vendors before releasing a seed.
+Generation is where batching pays. A one-row query needs at least $T + 1$ independent droplets. For a batch the planner tries at most four row blocks and varies the spare droplets with fleet capacity. With the local n-gram drafter, `speculative_sprayed_generate` checks up to $K - 1$ drafts with the pending token in one causal batch and keeps the longest agreeing prefix. The target's greedy choice replaces the first disagreeing draft. The README records 6 sprayed rounds instead of 49 on one prompt with 32 local worker processes (3 silent, 2 corrupting). It reports 39,060 bad answers caught with no honest worker blamed. Most of the gain came from batching the prompt. The same crate carries a `sparse_moe` combinator, which pads every expert to the same row count so workers see identical shapes. It also carries a `dead_drop` epoch board from which results are picked up by two-server DPF-XOR PIR or single-server `StreamReinsPIRe-PIR`, and a TEE triad that checks AMD SEV-SNP, Intel TDX and AWS Nitro attestations before accepting three seed contributions.
 
 == A private adapter under one key
 
 === Separating the low-rank path
 
-Threshold protocols assume several independent operators who stay online through a session. For most users there is no such council: three untrusted machines run by strangers over a wide-area network are hard to find and slower still to coordinate. Fully homomorphic evaluation of a whole model on one server needs no council, but it is far too slow at current parameters. The cheaper observation is that, in a fine-tuned model, almost all the FLOPs belong to the public base weights and only a small low-rank adapter is private. The `hfhss` README puts the public share at 99.2% of FLOPs for rank-32 adapters on `PTQ1_0` bases. Encrypting only the adapter path shrinks the homomorphic work to $X A B$ with $A in ZZ^(K times r)$, $B in ZZ^(r times N)$ and $r = 32$.
+A threshold protocol needs enough independent operators online to make a quorum. Can one server evaluate a fine-tune without seeing it? In the example here almost all the FLOPs belong to the public base weights and only a small low-rank adapter is private. The `hfhss` README puts the public share at 99.2% of FLOPs for rank-32 adapters on `PTQ1_0` bases. Encrypting only the adapter path shrinks the homomorphic work to $X A B$ with $A in ZZ^(K times r)$, $B in ZZ^(r times N)$ and $r = 32$.
 
 === The $C_(127)^((7))$ tensor ring
 
 `c127_ctct_lora.rs` implements a Gentry–Lee style ciphertext-by-ciphertext matrix product in BGV over
 $ R = ZZ[X, W] \/ (X^n + 1, O_W), quad O_W = C_(127)^((7)), $
-where $O_W$ is the index-7 Gaussian-period subring of degree 18 inside the 127th cyclotomic field. With $n = 512$ the ring has dimension $N = 18 n = 9216$ (#link(<appC-cyclotomics>)[Appendix C] covers cyclotomic subrings). In the evaluation domain each element is 18 $W$-slots times a negacyclic NTT over $X$. A matrix operand is a vector of ciphertexts indexed by the contraction index, with the secret in the row variable for the left operand and in the column variable for the right. The tensor
+where $O_W$ is the degree-18 Gaussian-period subring fixed by a subgroup of order seven inside the 127th cyclotomic field. With $n = 512$ the ring has dimension $N = 18 n = 9216$ (#link(<appC-cyclotomics>)[Appendix C] covers cyclotomic subrings). In the evaluation domain each element is 18 $W$-slots times a negacyclic NTT over $X$. A matrix operand is a vector of ciphertexts indexed by the contraction index, with the secret in the row variable for the left operand and in the column variable for the right. The tensor
 $ (b_u + a_u s_X) ⊛ (b_v + a_v s_Z) = c_0 + c_1 s_X + c_2 s_Z + c_3 s_X s_Z, quad f ⊛ g = sum_k f_k (X) g_k (Z), $
-is, per RNS prime and slot, one $(2 n times K) dot (K times 2 n)$ modular GEMM. The heavy lifting is therefore ordinary matrix multiplication, which is what accelerators are built for.
+is, for a full tensor with contraction length $K$, one $(2 n times K) dot (K times 2 n)$ modular GEMM per RNS prime and slot. The heavy lifting is therefore ordinary matrix multiplication, which is what accelerators are built for.
 
-The LoRA layout splits $K$ into 18 slot blocks, one per $W$-slot. Stage 1 forms per-slot partials $X_l A_l$. Relinearization keeps only the first $r$ columns (`relinearize_extract`, bit-identical to relinearizing everything and then extracting), and a Galois trace over $W$, factored as $(1 + sigma^9)(1 + sigma^3 + sigma^6)(1 + sigma + sigma^2)$ for $sigma : zeta |-> zeta^3$, sums the slots and replicates $X A$ into every slot. Stage 2 multiplies by $"ct"(B)$ with a rank-$r$ contraction. A final switch moves the result to a 38-bit modulus $q_"out"$ (274,876,735,489), so the client downloads two components at 38 bits per coefficient.
+The LoRA layout splits $K$ into 18 slot blocks, one per $W$-slot. Stage 1 forms per-slot partials $X_l A_l$ with contraction length $ceil(K/18)$. `tensor_rank` reduces the GEMM output width to $n + r$. `relinearize_extract_rank` keeps the first $r$ columns, matching full relinearization followed by extraction bit for bit in the test. A Galois trace over $W$, factored as $(1 + sigma^9)(1 + sigma^3 + sigma^6)(1 + sigma + sigma^2)$ for $sigma : zeta |-> zeta^3$, sums the slots and replicates $X A$ into every slot. Stage 2 multiplies by $"ct"(B)$ with a rank-$r$ contraction. A final switch moves the result to a 38-bit modulus $q_"out"$ (274,876,735,489), so the client downloads two components at 38 bits per coefficient.
 
 #figure(
   diagram(
@@ -364,7 +364,7 @@ The LoRA layout splits $K$ into 18 slot blocks, one per $W$-slot. Stage 1 forms 
     node((1, 1), fill: rgb("#eef4fa"), inset: 5pt, corner-radius: 4pt, width: 100pt)[
       #set par(justify: false, leading: 0.42em)
       *Client decrypts*\
-      #text(size: 7pt)[two CRT primes give exact $X A B$ while $abs(X A B) < 2^(40.98)$; 44.8 MB down per prime]
+      #text(size: 7pt)[CRT recovers $X A B$ for $abs(X A B) < t_0 t_1 / 2$, 44.8 MB down per prime]
     ],
     node((0, 1), fill: rgb("#f3f7ee"), inset: 5pt, corner-radius: 4pt, width: 96pt)[
       #set par(justify: false, leading: 0.42em)
@@ -383,32 +383,32 @@ The LoRA layout splits $K$ into 18 slot blocks, one per $W$-slot. Stage 1 forms 
 ) <fig-c127-lora>
 
 #example-box("Why two plaintext primes")[
-  An INT8 product at $K = 5120$ and $r = 32$ can reach $2^(38.3)$ in magnitude, so the plaintext modulus must exceed about $2^(39.3)$. A single $t approx 2^(41)$ would push stage-2 noise near $2^(157)$, which needs $Q P approx 2^(216)$; at $N = 9216$ that modulus gives only 112.7 bits of security. Instead, two primes $t_0$ = 2,096,009 and $t_1$ = 2,091,437 are used, both congruent to 1 modulo 127 so that all 18 slots split. Each run keeps noise well inside $Q P = 2^(162)$, and CRT recombination is exact while $abs(X A B) < t_0 t_1 \/ 2 = 2^(40.98)$. The cost is running the pipeline twice.
+  An INT8 product at $K = 5120$ and $r = 32$ can reach about $2^(38.3)$ in magnitude, so the plaintext modulus must exceed about $2^(39.3)$. For a single $t approx 2^(41)$, `c127-ctct-private-lora.md` reports projected stage-2 noise near $2^(157)$, $Q P approx 2^(216)$ and a model estimate of 112.7 bits at $N = 9216$. The implementation uses $t_0$ = 2,096,009 and $t_1$ = 2,091,437, both congruent to 1 modulo 127 so that all 18 slots split. The stage-2 bound must fit below $Q / 2$. CRT recombination is exact while $abs(X A B) < t_0 t_1 / 2$, a limit just below $2^(41)$. The cost is running the pipeline twice.
 ]
 
-The parameters are $n = 512$, $log_2 Q = 108$, $log_2 Q P = 162$, a uniform ternary secret and $"CBD"(1)$ noise, with a core-SVP estimate of 167.6 bits classical and 152.1 quantum. `C127OutputSwitch.lean` checks the output switch: the algebra over any commutative ring (`switch_decrypts`, `delta_divisible`), and the whole worst-case noise chain in exact naturals at $q_"out"$ (`c127_out_fits_q_out`). A control shows that the largest such prime below the threshold, 256,951,699,457, does not fit.
+The parameters are $n = 512$, $log_2 Q approx 108$, $log_2 (Q P) approx 162$, a uniform ternary secret and $"CBD"(1)$ noise, with the note's core-SVP estimates of 167.6 bits classical and 152.1 quantum. In `C127OutputSwitch.lean`, `switch_decrypts` gives the algebra over a commutative ring and `delta_divisible` gives the integer identity. For the benchmark shape, `c127_out_fits_q_out` evaluates the stated bounds in exact naturals for both modes and both plaintext primes. The control at 256,951,699,457 fails the bound.
 
 === What it costs and what it promises
 
-On a 32-vCPU server at the shape $T = 512$, $K = N_"out" = 5120$, $r = 32$, all 2,621,440 outputs decrypt exactly. Server time is 3,045 and 3,082 ms per plaintext prime in the latest run. Over both primes the encrypted adapter took 7.1 s in the run analysed by the project note, against 185 ms for the *clear base projection* and 18 ms for the clear LoRA: about 38 times the base projection. The note's own verdict is that, as benchmarked, the scheme "is still not cheaper than running the base projection in the clear." Key-switching keys are 398 MB (or 218 MB in the Galois baby-step giant-step mode).
+On a 32-vCPU server at the shape $T = 512$, $K = N_"out" = 5120$, $r = 32$, all 2,621,440 outputs decrypt exactly. The `HybridR2` run in `c127_shape_sweep_epyc.json` took 3,045 and 3,082 ms of server time for the two primes. In the earlier `c127_ctct_lora.json` run the encrypted adapter took 7.1 s over both primes, against 185 ms for the *clear base projection* and 18 ms for the clear LoRA: about 38 times the base projection. Per prime, the key-switching keys are 398 MB (or 218 MB in the Galois baby-step giant-step mode).
 
-On a real model, an adapter on `layers.12.mlp.down_proj` of `Qwen3.5-0.8B` reproduced the reference greedy tokens 9 of 9 on each of two prompts, with zero exact-value mismatches, at about 2.4 s of server time per call on a 12-thread laptop. Two caveats belong next to that result. In the measured binary the base model runs at the *client*. The project's protocol note calls that variant pointless as a product, because a client that can run the base model can run the adapter too, and the server-side base projection under `ct × pt` encryption lives in separate code paths. And the threat model is one key holder with confidentiality only. The server can return anything at all, and the client must not let a decryption failure become a reaction oracle (#link(<ch-dreggference>)[Chapter 13] explains why).
+In `qwen35_private_lora_generate.json`, an adapter on `layers.12.mlp.down_proj` of `Qwen3.5-0.8B-Base` reproduced the reference greedy tokens 9 of 9 on each of two prompts, with zero exact-value mismatches, at about 2.4 s of server time per call on a 12-thread laptop. Two caveats belong next to that result. The recorded driver ran the base model at the *client*. The project's protocol note calls that variant pointless as a product, because a client that can run the base model can run the adapter too, and the server-side base projection under `ct × pt` encryption lives in separate code paths. And the threat model is one key holder with confidentiality only. The server can return anything at all, and the client must not let a decryption failure become a reaction oracle (see the pre-decryption check earlier in this chapter).
 
 #rationale("Where councils and enclaves fit")[
-  Two neighbouring constructions are easy to misfile under "single server". `TM-HSS`, the traced-axis matrix homomorphic secret sharing over the same $C_(127)^((7))$ ring, is a *three-custodian* scheme. Its contraction is plain integer matrix multiplication with no NTTs, and it works only when the secret sits on the second, traced axis (`traced_axis_hss_commutes`, with an explicit counterexample on the first axis in `TracedMatrixHss.lean`); its three-process timings are reported in notes without archived result files. Hardware enclaves enter through `tee-verify-core`, an offline verifier for SEV-SNP, TDX and Nitro attestations with no inference runtime of its own. Its consumer in `Dragon's Breath` requires quotes from three distinct vendors before releasing a seed, so that compromising any two vendors is not enough.
+  Two neighbouring constructions are easy to misfile under "single server". `TM-HSS`, traced-axis matrix homomorphic secret sharing over the same $C_(127)^((7))$ ring, uses *three custodians*. Its contraction is plain integer matrix multiplication without NTTs. `traced_axis_hss_commutes` in `TracedMatrixHss.lean` moves a secret on the traced axis through that contraction. A counterexample rules out the corresponding identity on the first axis. The notes report three-process timings without archived result files. Hardware enclaves enter through `tee-verify-core`, an offline verifier for SEV-SNP, TDX and Nitro attestations with no inference runtime of its own. The strict triad in `Dragon's Breath` checks three distinct vendors and consumes a session nonce before accepting the seed contributions. Secrecy of their XOR assumes at least one independent contribution remains secret.
 ]
 
 == Fully dark inference with three custodians
 
-When the weights themselves are proprietary, no party may see weights, prompt or activations. `HFHSS` runs such inference across three custodian processes holding additive authenticated shares, with at most one custodian actively malicious and security with abort. Linear layers are cheap on shares. Fixed-point arithmetic is what makes this hard: every product doubles the scale, so values must be *truncated* (divided by $2^s$ and rounded) while still secret.
+With proprietary weights the goal is to hide weights, prompt and activations from any one custodian. The `HFHSS` layer experiment uses three processes holding authenticated additive shares and targets security with abort against one actively malicious custodian. Fixed-point multiplication adds the operands' fractional bit counts, so restoring the scale calls for *truncation* (division by $2^s$ and rounding) while the values are still secret.
 
 === Truncation in one field, and why it costs ten kilobytes
 
-The textbook trick masks the secret $x$ with a random $r$, opens $hat(x) = x + r$, divides the public value, and subtracts $r / 2^s$ from the shares. For the opened $hat(x)$ to reveal nothing, $r$ must be much wider than $x$: about 70 bits wider for a $2^(-70)$ statistical distance. With 48-bit activations that means a 119-bit mask, which does not fit in the 61-bit field $p_(61) = 2^(61) - 2^(54) + 1$ without wrapping, and a wrapped sum no longer divides correctly. The deployed fallback therefore had a dealer hand out the mask bit by bit (`trunc_x`) and added a range check (`trunc_v`). That costs 9,976.4 bytes per element in six rounds, and in `trunc_x` a corrupt dealer can choose the rounding error through its mask.
+The textbook trick masks the secret $x$ with a random $r$, opens $hat(x) = x + r$, divides the public value, and subtracts $r / 2^s$ from the shares. To keep the distributions of $hat(x)$ for different inputs close, a uniform interval mask must be much wider than $x$. For $abs(x) < 2^(48)$ and distance below $2^(-70)$ this construction uses a 119-bit mask, which does not fit in the 61-bit field $p_(61) = 2^(61) - 2^(54) + 1$ without wrapping, and a wrapped sum no longer divides correctly. In the bit-dealt baseline a dealer handed out the mask bit by bit (`trunc_x`). Adding a range check (`trunc_v`) brought the cost to 9,976.4 bytes per element in six rounds. In `trunc_x` a corrupt dealer can bias rounding through its choice of mask.
 
 === Two planes, pair-seeded masks
 
-`trunc_rns` (`dark-nonlin/src/rns_trunc.rs`) keeps every value in *two* planes, modulo $p_(61)$ and modulo $m_(61) = 2^(61) - 1$, each with its own MAC key. Together they represent integers modulo $M = p_(61) m_(61) approx 2^(121.99)$, which is wide enough for 119-bit masks. Each *pair* of custodians shares a seed. For every element and call, pair $\{a, b\}$ expands a word $w in [0, 2^(119))$ and sets
+`Party::trunc_rns` in `dark-3pc-core/src/mpc/rnsgates.rs` uses the arithmetic of `dark-nonlin/src/rns_trunc.rs`. It keeps every value in *two* planes, modulo $p_(61)$ and modulo $m_(61) = 2^(61) - 1$, each with its own MAC key. Together they represent integers modulo $M = p_(61) m_(61) approx 2^(121.99)$, which is wide enough for 119-bit masks. Each *pair* of custodians shares a seed. For every element and call, pair $\{a, b\}$ expands a word $w in [0, 2^(119))$ and sets
 $ r_(a b) = w - 2^(s-1), quad q_(a b) = floor(w \/ 2^s), quad r_(a b) = 2^s q_(a b) + rho_(a b), quad rho_(a b) in [-2^(s-1), 2^(s-1)). $
 Both members compute the same values with no message, and no mask comes from a single dealer. Each custodian misses exactly one of the three pair masks, so it always faces at least one mask it does not know.
 
@@ -417,7 +417,7 @@ Both members compute the same values with no message, and no mask comes from a s
   for each pair (a,b) in {01, 12, 20}: derive w\_ab, r\_ab, q\_ab from seed\_ab   \/\/ no messages\
   [xhat] = [x] + [r\_01] + [r\_12] + [r\_20]                                   \/\/ local\
   dealer d hands its padded shares to the two evaluators\
-  evaluators open xhat in both planes (one round), MAC-check each plane\
+  evaluators open xhat in both planes (one round), record both MACs for the flush\
   xhat\_int = centered CRT lift in (-M/2, M/2\]         \/\/ exact: 2^vb + 3 \* 2^119 <= M/2\
   [y] = floor((xhat\_int + 2^(s-1)) / 2^s) - [q\_01] - [q\_12] - [q\_20]          \/\/ both planes
 ]
@@ -455,31 +455,31 @@ Both members compute the same values with no message, and no mask comes from a s
       set par(justify: false, leading: 0.45em)
       set text(size: 6.9pt)
       [*1.* Dealer deals DPF equality keys and eviction DCF keys as $(2, 3)$ replicated shares over $FF_(M_(61))$.\
-       *2.* VeriFSS three-moment checks plus degree-2 multiplication checks, batched in $"Ext"_3 M_(61)$, run *before* any opening.\
-       *3.* The abort decision is the same for every database and index; a nonzero error passes for at most one MAC key out of $M_(61)^2$.\
-       *4.* A conviction needs both evaluators' votes and the culprit's own WOTS+-signed edge commitment; otherwise the abort is unattributed.]
+       *2.* VeriFSS three-moment checks plus degree-2 multiplication checks, batched in $"Ext"_3 M_(61)$, precede the leaf and stash openings.\
+       *3.* For fixed errors the model's abort decision ignores the database and index. A nonzero value error passes for at most one MAC key.\
+       *4.* Edge disputes use WOTS+ signatures. The harness requires two independent votes for attribution.]
     }))
   }),
   kind: image,
   supplement: [Figure],
-  caption: [Left: two-plane truncation. Each custodian holds two of the three pair seeds, so every opened $hat(x)$ carries at least one mask it cannot remove. Right: the pre-open barrier of the actively secure distributed ORAM, which checks dealt keys before anything secret-dependent is revealed.],
+  caption: [In two-plane truncation (left) each custodian knows two of the three pair seeds. Each evaluator sees $hat(x)$ with one mask it cannot remove. The distributed ORAM harness (right) checks pending key relations before opening leaves or stash flags.],
 ) <fig-two-plane>
 
 #invariant-box(
   "Wrap-free, sound and private truncation",
-  [With $K = 119$ and $abs(x) < 2^(v b)$, the opened $hat(x)$ satisfies $-M < 2 hat(x) < M$ for every $v b <= 58$ (`wrap_free_deployed`); at $K = 120$ this fails (`wrap_free_fails_at_120`). Equal residues in both planes inside $(-M/2, M/2)$ force integer equality (`opening_determines`). The output satisfies $-2 dot 2^s < 2^s y - x < 2 dot 2^s$ (`trunc_sound`). One custodian's view of $hat(x)$ for inputs $x$, $x'$ has statistical distance below $2^(-70)$ at $v b <= 48$ (`opening_stat_dist_deployed`), and the bound is attained (`opening_stat_dist_attained`).],
+  [With $K = 119$, $1 <= s < K$ and $abs(x) < 2^(v b)$, the opened $hat(x)$ satisfies $-M < 2 hat(x) < M$ for every $v b <= 58$ (`wrap_free_deployed`); at $K = 120$, $v b = 48$ the sufficient inequality fails (`wrap_free_fails_at_120`). Equal residues in both planes inside $(-M/2, M/2)$ force integer equality (`opening_determines`). The output satisfies $-2 dot 2^s < 2^s y - x < 2 dot 2^s$ (`trunc_sound`). With one unknown uniform mask, the opening distributions for $x$, $x'$ have distance below $2^(-70)$ at $v b <= 48$ (`opening_stat_dist_deployed`). For $0$ and $2^(v b) - 1$, `opening_stat_dist_attained` gives distance $(2^(v b) - 1) / 2^K$.],
   src: "hfhss/lean/Hfhss/RnsTruncation.lean",
 )
 
-Truncation now costs 80.1 bytes per element in two rounds, against the ideal of ten 8-byte words (80 B). A product followed by truncation costs 320.2 bytes against 10,096.5, a $31.5 times$ cut. Nonlinear functions use the same pair-seeded opening. In the batched `spline_v2` gate, a DPF key is dealt for $alpha = -r' mod K$ with carry bits bound in both planes, and all checks collapse into one coin-combined zero test per call. That cuts a 256-entry quadratic spline from 5,408 to 2,560 bytes. The softmax subtracts a *public* constant in place of the row maximum, so its exponential table must cover every score. `MaxFreeSoftmax.lean` proves the scores stay in the table from Cauchy–Schwarz and RoPE norm bounds, assuming the RMSNorm output bound, which is itself not yet proved.
+The 1,000-element benchmark in `rns-truncation.md` measured 80.1 bytes per element in two rounds (opening and flush), against the ideal of ten 8-byte words (80 B). A product followed by truncation took 320.2 bytes against 10,096.5, a $31.5 times$ cut. Nonlinear functions use the same pair-seeded opening. In the batched `spline_v2` gate, a DPF key is dealt for $alpha = -r' mod K$ with carry bits bound in both planes, and random linear combinations batch the checks. The earlier single-test version cut a 256-entry quadratic spline from 5,408 to 2,560 bytes per element. The current gate checks both coordinates with separate calls to `batch_zero2`. In `dark_attention_3proc` the softmax subtracts a *public* constant in place of the row maximum. `score_in_table` in `MaxFreeSoftmax.lean` uses Cauchy–Schwarz to bound the shifted scores given bounds on the query and key norms, the RoPE coefficients and a sufficient table width. The norm bounds are inputs to this proof.
 
-On `Ternary-Bonsai-2.5-27B` layer 0 (Mode A, 48 tokens, eight reserved cores), moving from bit-dealt truncation to two planes with batched splines cut traffic $16.77 times$, from 96,313 MB to 5,742 MB. Rounds fell from 1,349 to 464 and wall-clock time from 497 s to 68 s ($7.27 times$), with output cosine 0.9999992 against an `f64` reference. That is one layer of 64. A plaintext CPU prefill of the same 48 tokens through the whole model takes 8.24 s.
+In the `4b96b1b` record for `Ternary-Bonsai-2.5-27B` layer 0 (Mode A, 48 tokens, eight reserved cores), moving from bit-dealt truncation to two planes with batched splines cut traffic $16.77 times$, from 96,313.3 MB to 5,742.5 MB. Summed stage rounds fell from 1,349 to 464 and wall-clock time from 497.0 s to 68.4 s ($7.27 times$), with output cosine 0.9999992 against an `f64` reference. That is one layer of 64. A separate plaintext CPU prefill of the same 48 tokens through the whole GGUF model took 8.24 s.
 
 === Larger committees and secret addresses
 
-`share-fountain` is a separate engine for $(t, N)$ committees. It uses packed Shamir sharing over $FF_(M_(61))$ with $l = 128$ secrets per share. Every opening runs a SCRAPE consistency test with Berlekamp–Welch fallback and blame, so bounded faults are corrected and need not cause aborts. Barriers implement one-hop SwiGLU and RMSNorm. A conveyor runs multi-token-prediction drafting at $T = 8$ while hiding how many drafts were accepted, and rolls Gated DeltaNet state back on rejection (#link(<appC-threshold-lwe>)[Appendix C] reviews threshold sharing).
+`share-fountain` is a separate engine for $(t, N)$ committees. Its Bonsai profile packs $l = 128$ secrets per Shamir sharing over $FF_(M_(61))$. `open_verified` runs a SCRAPE consistency test with Berlekamp–Welch fallback and blame within the correction radius. SwiGLU takes one opening with preprocessed correlations. RMSNorm takes several rounds. The conveyor models ticks of eight drafts with the accepted count in one-hot form. It includes a shared Gated DeltaNet rollback for the accepted prefix (#link(<appC-threshold-lwe>)[Appendix C] reviews threshold sharing).
 
-Some programs must read memory at a secret address: an embedding row selected by a secret token, or a private key-value table. `MaliciousTreeCluster` (`dark-ram/src/malicious_tree.rs`) is a three-custodian Circuit-ORAM. *It is a test harness: its three custodians are threads of one process*, and no service or other crate uses it. It works over $FF_(M_(61))$ with $(2, 3)$ replicated state authenticated under MAC keys in $"Ext"_2 M_(61)$. Direct-to-replicated DPF and DCF evaluation removes a reshare and cuts each tree traversal from four rounds to three. Identifiers are split into limbs of at most 16 bits, and buckets are zero-initialized lazily. The interesting part is *when* a corrupted key is caught. If an evaluator learns that a key was bad only by watching an opening fail, the failure can depend on the secret index, which is a selective-failure leak. The stage-1 barrier checks every dealt key with `VeriFSS` before any opening. `stage1_preopen_selective_failure_immunity_and_forgery_bound` proves that a nonzero error passes for at most one MAC key out of $M_(61)^2$. Its other half, that the abort is the same for every database and index, is of a model in which the errors are given beforehand and the check reads neither. That a corrupted custodian cannot make its errors depend on the secret in the protocol itself is argued here and not proved. Blame is non-hearsay: a `Stage1ConvictionEvidence` must carry the culprit's own WOTS+ signature (`w = 16`, 67 chains) on its edge commitments, and both evaluators must vote to convict. Anything less is recorded as `UnattributedAbort`. The ORAM path does not yet have a two-plane truncation; it refuses to run without the older bit-dealt mode.
+Some programs must read memory at a secret address: an embedding row selected by a secret token, or a private key-value table. `MaliciousTreeCluster` (`dark-ram/src/malicious_tree.rs`) is a three-custodian Circuit-ORAM. *The local harness runs three custodian threads in one process.* It works over $FF_(M_(61))$ with $(2, 3)$ replicated state authenticated under MAC keys in $"Ext"_2 M_(61)$. Direct-to-replicated DPF and DCF evaluation removes a reshare and cuts the ideal recursive traversal count from four rounds per tree to three. Identifiers are split into limbs of at most 16 bits, and buckets are zero-initialized lazily. The interesting part is *when* a corrupted key is caught. If an evaluator learns that a key was bad only by watching an opening fail, the failure can depend on the secret index, which is a selective-failure leak. The stage-1 barrier checks pending `VeriFSS` relations before opening a leaf or stash flag. `stage1_preopen_selective_failure_immunity_and_forgery_bound` proves that a fixed nonzero value error with a fixed tag error passes for at most one MAC key out of $M_(61)^2$. For the same errors and key the modeled abort decision is independent of the database and index. The theorem leaves open whether the protocol itself keeps a custodian's errors independent of the secret. In an edge dispute `Stage1ConvictionEvidence` carries the accused party's WOTS+ signature (`w = 16`, 67 chains) on its commitments. The harness requires two independent votes from other custodians for `IdentifiableAbort`. A unilateral accusation yields `UnattributedAbort`. The requirement to select bit-dealt truncation belongs to the separate `oram` strategy of `sarvam_moe_3proc`.
 
 == Proving statements about secret-shared witnesses
 
@@ -487,9 +487,9 @@ A committee that computed on shares often has to prove something about the resul
 
 === Adding linear commitments with coOuterLab71
 
-`coOuterLab71` (`dsig-lattice-pcs/src/co_outerlab71.rs`) works with the lattice PCS over $"Ring"_(71) = ZZ_(p_(61))[X] \/ Phi_(71)(X)$. Because $p_(61)$ has order 70 modulo 71, $Phi_(71)$ is irreducible and the ring is the field $FF_(p_(61)^(70))$ (#link(<appC-mlwe-msis>)[Appendix C] covers Ajtai commitments). An Ajtai commitment is linear, so $N$ principals ($2 <= N <= 256$, any threshold $1 <= t < N$, including dishonest majority) can each commit their share and add the commitments: $t_x = sum_i t_(x, i)$, with no hashing inside MPC. The output is one receipt under 64 KiB at `Standard128` that an ordinary single verifier checks; the tests assert that bound for live receipts up to 256 activations.
+`coOuterLab71` (`dsig-lattice-pcs/src/co_outerlab71.rs`) works with the lattice PCS over $"Ring"_(71) = ZZ_(p_(61))[X] \/ Phi_(71)(X)$. Because $p_(61)$ has order 70 modulo 71, $Phi_(71)$ is irreducible and the ring is the field $FF_(p_(61)^(70))$ (#link(<appC-mlwe-msis>)[Appendix C] covers Ajtai commitments). An Ajtai commitment is linear, so $N$ principals can commit their shares and add the commitments, $t_x = sum_i t_(x, i)$, without hashing inside MPC. The local prover takes all $N$ shares, with $2 <= N <= 256$ and corruption threshold $1 <= t < N$. A single verifier checks the receipt. A `Standard128` test checks sizes below 64 KiB for 64 Boolean activations at $(t,N) = (1,2), (2,3), (3,5)$ and 256 at $(2,3)$.
 
-The guardrails are where the design lives. Witness shares are additive over $"GF"(p_(61))$ and all but one of them uniform, so $N - 1$ seats learn nothing from theirs; each seat commits to the six base-$2^(11)$ digits of its share, which recompose modulo $p_(61)$. Each principal commits to its commitment share before any are summed, because the gadget inverse $G^(-1)$ is nonlinear and a rushing principal could otherwise choose its share after seeing the others'. A pre-opening gate checks a batched random linear relation over $"Ext"_5$ with pairwise IT-MACs, so a corrupt seat is identified before anything opens.
+Of the additive witness shares over $"GF"(p_(61))$, the first $N - 1$ are independent and uniform. Any $N - 1$ shares alone hide the witness. Each seat commits to six balanced base-$2^(11)$ digits per scalar, which recompose modulo $p_(61)$. Each principal commits to its commitment share before any are summed, because the gadget inverse $G^(-1)$ is nonlinear and a rushing principal could otherwise choose its share after seeing the others'. Before releasing commitments or sumcheck rounds, the parties open a masked batch check over $"Ext"_5$. A failed witness relation gives `InvalidWitness`. Tampering with authenticated openings can give `IdentifiableAbort` naming a seat.
 
 === The shifted-box leak
 
@@ -498,7 +498,7 @@ Lattice proofs reveal $z = y + c x$, where $y$ is a mask uniform on $[-M, M)$ an
 #example-box("Two leaks and one fix at M = 4, B = 1")[
   The mask $y$ is uniform on the eight integers $[-4, 4)$. With $delta = 0$, $z = y$ always lands in $[-4, 4)$: 8 of 8 coins accept, and $z = -4$ appears with mass $1 \/ 8$. With $delta = 1$, $z = y + 1$ ranges over $[-3, 5)$: only 7 of 8 coins accept, and $z = -4$ never appears. An observer therefore learns about $delta$ both from how often the prover retries and from which boundary values show up.
 
-  The tightened rule accepts only $z in [-(M - B), M - B) = [-3, 3)$. With $delta = 0$, the accepting $y$ are $[-3, 3)$: 6 of 8. With $delta = 1$, they are $[-4, 2)$: again 6 of 8. In both cases the accepted $z$ is uniform on the same six values. `shifted_box_trial_prhl_zero_loss` proves that the whole experiment, accept-or-retry included, has exactly zero pRHL loss for any $abs(delta_1), abs(delta_2) <= B$, and `shifted_box_conditioned_prhl_zero_loss` proves that accepted values are exactly uniform on the tightened box.
+  The tightened rule accepts only $z in [-(M - B), M - B) = [-3, 3)$. With $delta = 0$, the accepting $y$ are $[-3, 3)$: 6 of 8. With $delta = 1$, they are $[-4, 2)$: again 6 of 8. In both cases the accepted $z$ is uniform on the same six values. `shifted_box_trial_prhl_zero_loss` proves that the whole experiment, accept-or-retry included, has exactly zero pRHL loss for $abs(delta_1), abs(delta_2) <= B <= M$, and `shifted_box_conditioned_prhl_zero_loss` proves that accepted values are exactly uniform on the tightened box.
 ]
 
 #figure(
@@ -541,11 +541,11 @@ Lattice proofs reveal $z = y + c x$, where $y$ is a mask uniform on $[-M, M)$ an
   caption: [The shifted-box leak at $M = 4$, $B = 1$. With the window equal to the mask range, the acceptance count and the boundary value both depend on the witness-dependent shift; shrinking the window by $B$ makes the accepted distribution identical for every admissible shift.],
 ) <fig-shifted-box>
 
-In a committee the leak has more routes. Summing per-seat boxes produces an Irwin–Hall distribution that is not flat, and retrying after a clear opening leaks share signs. `coOuterLab71` therefore evaluates the tightened box check on shares and reveals only a one-bit accept before any coordinate of $z$ opens. The acceptance probability is $(2 A \/ 2 M_"box")^D$, independent of the witness.
+Summing independently drawn integer boxes gives a nonuniform distribution. `coOuterLab71` shares a single mask vector and checks the tightened message and blinder boxes together. A masked zero test decides acceptance before any coordinate of $z$ opens. For $D$ independent coordinates with common mask half-width $M_"box"$, acceptance half-width $A$ and fixed admissible shifts, the acceptance probability is $(A \/ M_"box")^D$. The two boxes can have different widths.
 
 === Range proofs by signed subset sums
 
-To show $abs(w) <= "max_abs"$ for a shared $w$, `coOuterLab71` commits to 32 Boolean bits $b_i$ and public weights $W_i$ with $sum_i W_i = 2 dot "max_abs"$, then checks booleanity and $w = sum_i b_i W_i - "max_abs"$ (`signed_subset_range_gate_sound`, for $"max_abs" <= 2^(30)$). The weights are $1, 2, 4, ...$ up to the largest power that fits, then a remainder, then zeros, so every subset sum from 0 to the span is reachable and nothing beyond it is. For $"max_abs" = 5$ the span is 10 and the weights are $(1, 2, 4, 3, 0, ...)$. Their subset sums are exactly ${0, ..., 10}$, so $w$ ranges over $[-5, 5]$.
+To show $abs(w) <= "max_abs"$ for a shared $w$, `coOuterLab71` commits to 32 bits $b_i$ and derives public weights $W_i$ with $sum_i W_i = 2 dot "max_abs"$. It checks booleanity and $w = sum_i b_i W_i - "max_abs"$. `signed_subset_range_gate_sound` gives the implication over integers for any number of bits. The code caps $"max_abs"$ at $2^(30)$. The weights are $1, 2, 4, ...$ up to the largest power that fits, then a remainder, then zeros, so every subset sum from 0 to the span is reachable and nothing beyond it is. For $"max_abs" = 5$ the span is 10 and the weights are $(1, 2, 4, 3, 0, ...)$. Their subset sums are exactly ${0, ..., 10}$, so $w$ ranges over $[-5, 5]$.
 
 === Sharing binary field elements with coZoda
 
@@ -562,20 +562,20 @@ Before releasing commitments, the provers check a random combination of the witn
   tag: "DRGBRTH1 / Sprayer / ColumnFountain / Grid2D",
   purpose: [Compute $Y = X W$ over `M31` with private $X$ and public $W$ on an unreliable crowd, exactly, with blame for wrong answers.],
   inputs: [Row blocks $X_j$, ramp size $T$ (`ramp_t`), preset `Everyday80` or `Standard128`, strip count $B$, error budget $e$, device clusters with `Ed448` keys.],
-  outputs: [Exact $Y$; `SlashCert` per convicted column; `DRGDRPL1` droplet evidence; return wire 2.1–15.75 times the clear result in measured programs.],
-  law: [Any $T$ droplets are jointly uniform; $n >= B + 2 e$ answers decode exactly; a flagged entry also fails the public-strip check; an observer never sees more than `ramp_t` droplets of one ramp.],
-  refusals: [Programs whose fixed-point accumulators could wrap; assignments that exceed `ramp_t` per observer; responses failing the spark check; accusations beyond the decoding radius are not guaranteed sound.],
-  proof: [dragons-breath/lean/DragonsBreath/{DropletSwarm, CauchyRampAndFloors, PositiveCryptanalysis, TwistedPauli}.lean (ramp privacy, unique decoding, post-commit Freivalds cheat rate, nested masking)],
+  outputs: [Decoded $Y$ and, with public strip checks, `SlashCert` evidence for wrong signed entries. `DRGDRPL1` tags the auxiliary evidence. Signed returns measured 2.1–15.75 times the clear droplet answers.],
+  law: [Uniform independent masks hide the input in any $T$ distinct droplets. The RS path corrects up to $e$ errors among $n >= B + 2 e$ distinct answers per droplet. Ignition needs $k + T$ independent droplets.],
+  refusals: [Programs whose fixed-point accumulators could wrap; `weightless_ramp` assignments that exceed `ramp_t` per declared observer; responses failing the spark check; accusations beyond the decoding radius are not guaranteed sound.],
+  proof: [dragons-breath/lean/DragonsBreath/{DropletSwarm, CauchyRampAndFloors, PositiveCryptanalysis}.lean (ramp privacy, unique decoding, post-commit Freivalds cheat rate, nested masking)],
 )
 
 #spec-card(
   "Private LoRA under C127 ct × ct",
   tag: "c127_ctct_lora / RelinMode::{HybridR2, GaloisBsgs}",
   purpose: [Evaluate $X A B$ for a private rank-$r$ adapter and private input on one untrusted server.],
-  inputs: [$"ct"(X)$ with $T <= 512$ rows; $"ct"(A)$, $"ct"(B)$; key-switching keys (398 MB or 218 MB); two plaintext primes.],
-  outputs: [Two ciphertext components modulo the 38-bit $q_"out"$ per prime; exact $X A B$ after CRT while $abs(X A B) < 2^(40.98)$.],
-  law: [`check_noise` asserts stage-2 noise below $Q / 2$ and output noise below $q_0 / 2$ on every call; the output switch fits $q_"out"$ in the worst case.],
-  refusals: [Malformed output wire (wrong length, coefficient at least $q_"out"$, nonzero padding). No integrity: a wrong server result is not detected.],
+  inputs: [$"ct"(X)$ with $T <= 512$ rows; $"ct"(A)$, $"ct"(B)$; key-switching keys (398 MB or 218 MB per prime) and two plaintext primes.],
+  outputs: [Two ciphertext components modulo the 38-bit $q_"out"$ per prime; exact $X A B$ after honest evaluation and CRT while $abs(X A B) < t_0 t_1 / 2$.],
+  law: [`lora_forward` calls `check_noise` to check bounds below $Q / 2$ at stage 2, $q_0 / 2$ before the switch and $q_"out" / 2$ afterward.],
+  refusals: [Malformed output wire (wrong length, coefficient at least $q_"out"$, nonzero padding). A well-formed wrong result can pass these checks.],
   proof: [hfhss/lean/Hfhss/C127OutputSwitch.lean (switch algebra, worst-case chain, smaller-prime control)],
 )
 
@@ -583,10 +583,10 @@ Before releasing commitments, the provers check a random combination of the witn
   "Two-plane truncation and actively secure DORAM",
   tag: "Party::trunc_rns / MaliciousTreeCluster",
   purpose: [Truncate authenticated three-party shares without wrap and with masks no single dealer controls; read memory at secret addresses with pre-open key verification.],
-  inputs: [Shares in $ZZ_(p_(61))$ and $ZZ_(m_(61))$ with per-plane MACs; pair seeds; shift $s$; value bound $v b <= 58$. For the ORAM: $(2, 3)$ replicated state, dealt DPF and DCF keys.],
-  outputs: [Truncated shares in both planes at 80.1 B per element; ORAM reads and evictions in three rounds per tree; `IdentifiableAbort` with `Stage1ConvictionEvidence`.],
-  law: [Wrap-free at $K = 119$; error below two output units; per-opening statistical distance below $2^(-70)$ at $v b <= 48$; abort decision independent of database and index.],
-  refusals: [MAC failure in either plane; a dealer whose two hand-overs differ; any dealt key failing `VeriFSS`; ORAM strategies without a two-plane gate refuse unless bit-dealt truncation is selected.],
+  inputs: [Shares in $ZZ_(p_(61))$ and $ZZ_(m_(61))$ with per-plane MACs; pair seeds; shift $1 <= s < 119$ and value bound $v b <= 58$. For the ORAM: $(2, 3)$ replicated state, dealt DPF and DCF keys.],
+  outputs: [Truncated shares in both planes (80.1 B per element in the benchmark). The ORAM model budgets three traversal rounds per tree. `IdentifiableAbort` names the culprit, stage and reason.],
+  law: [Wrap-free at $K = 119$; error below two output units; per-opening statistical distance below $2^(-70)$ at $v b <= 48$; in the ORAM model, the abort decision is independent of database and index for fixed errors and key.],
+  refusals: [MAC failure in either plane, dealer equivocation on opened values, failed `VeriFSS` checks and, separately, the `sarvam_moe_3proc` ORAM strategy without `--trunc-bits`.],
   proof: [hfhss/lean/Hfhss/{RnsTruncation, RnsSpline, MaxFreeSoftmax, MaliciousTreeDoram}.lean],
 )
 
@@ -597,6 +597,6 @@ Before releasing commitments, the provers check a random combination of the witn
   inputs: [$N$ seats with additive shares over $"GF"(p_(61))$ (`coOuterLab71`, $2 <= N <= 256$) or XOR shares in $"GF"(2^(64))$ (`coZoda`); public statement; anti-rushing commitments.],
   outputs: [A `coOuterLab71` receipt under 64 KiB at `Standard128` in the measured cases, or a collaborative `CoZodaProof` or `CoPrefixProof` with per-seat openings.],
   law: [For `coOuterLab71` the commitments add, the tightened box has zero pRHL loss and the signed subset-sum range gate is sound for $"max_abs" <= 2^(30)$. The binary verifiers check the public statement and the seat evidence.],
-  refusals: [Pre-opening gate failure (`InvalidWitnessRelation`), MAC failure with identified seat, constraints outside the data region in hiding mode.],
-  proof: [dsig-v2/lean/Dsig/Crypto/CoOuterLab71.lean (uniform shares, digit recomposition, shifted-box zero loss, range gate, pre-open check at $1 \/ p_(61)^5$). The binary protocols and their tests are in `dsig-binfield/src/cosnark_zoda.rs`.],
+  refusals: [Failed relation (`InvalidWitness` for `coOuterLab71`, `InvalidWitnessRelation` for the binary protocols), authenticated opening faults with identified seat, constraints outside the data region in hiding mode.],
+  proof: [dsig-v2/lean/Dsig/Crypto/CoOuterLab71.lean (uniform shares, digit recomposition, shifted-box zero loss, integer range gate, pre-open bound $1 \/ p_(61)^5$ for a fixed nonzero residual vector and nonzero multiplier). The binary protocols and their tests are in `dsig-binfield/src/cosnark_zoda.rs`.],
 )

@@ -2,12 +2,12 @@
 
 = Running the system and coming back <ch-operations>
 
-A wallet shows “paid”. Its owner closes the browser, deletes the local
+Suppose a wallet shows “paid”. Its owner closes the browser, deletes the local
 cache and comes back on a different computer. Give the new computer the
 owner's documented backup and access to the promised public services.
 Ask it to spend one unit.
 
-The experiment tests a chain of promises. A receipt may certify a valid
+This proposed test checks a chain of promises. A receipt may certify a valid
 payment. A consensus protocol can select its history. The wallet still
 needs to discover an output, recognize it, reconstruct an opening, get
 an up-to-date witness and find a path to submit a spend. The last
@@ -21,70 +21,74 @@ must have kept. The commands are in the
 
 Start a SolanaSquared network on one machine and open its web page
 (`dreggference/web`). The page loads without a wallet. Choose a batch
-in the Explorer. The browser has checked the committee's signatures on
-its header, and that every published byte is one the header commits to.
-Put a program between the page and its node that changes one byte of the
-data, and reload. The row turns into a refusal. Then stop the node.
+in the Explorer. The batch page checks the handovers from the network's
+anchor, a quorum's signatures on the header and the published bytes against
+its commitment. Change one byte of the returned data and reload. The batch
+page reports that it could not verify the batch. Then stop the node.
 Which part of the experiment was ever dependent on trusting it?
 
 #manual-table(
   (77pt, 1fr, 1fr),
   [*View*], [*What the browser checks itself*], [*What remains somebody's word*],
-  [Explorer], [A quorum of the pinned committee signed each header, and the data shown is the data committed to.], [That the committee checked a batch's claims before it signed.],
-  [An account], [It opens under the last certified header.], [That nothing is at an address where the node shows nothing.],
+  [Explorer], [The selected batch's signatures, by stake where specified, and its published data.], [The choice of anchor and the index. The site can change the anchor of its own node.],
+  [An account], [The opening under the certified header supplied with it.], [That this is the latest state, and that an unreported account is absent.],
   [Private balance], [Which notes are the wallet's. The spend is proved on the device.], [That the node's list of notes is complete.],
-  [Move SOL], [The exit is under the header's root, and Solana paid the claim.], [The answers of the Solana RPC.],
-  [Withdrawals that a model approves], [The receipt proves what the model said of these withdrawals.], [That the model's judgment is a good one.],
+  [Move SOL], [The exit against the batch record or, for Clean, its path under the outbox root.], [The source and freshness of the Solana account data.],
+  [Sample withdrawals], [A model receipt against the displayed case. This demo holds no funds.], [That the model's judgment is a good one.],
 )
 
 An interface should name the input, verifier and ledger for each action
 separately.
 
-== Six processes and what each may lose <sec-six-processes>
+== Six roles and what each may lose <sec-six-processes>
 
-A network is one program, `solana-squared`, started in several roles.
-What matters to an operator is what a role holds that nobody else has.
+`solana-squared` has five node roles and a separate `front` command.
+On a network with several producers, another can make the next batch.
+Here is what a single-sequencer network depends on.
 
 #manual-table(
   (70pt, 1fr, 1fr, 1fr),
   [*Role*], [*Holds*], [*If it stops*], [*If its disk is gone*],
-  [Sequencer], [The operator's key, the queue of what waits.], [No new batch. What is certified still settles.], [Needs its log, or it may promise twice and lose its bond.],
-  [Committee member], [A vote key, a seed of opening keys, a log.], [Nothing, while a quorum is there.], [Must not come back without its log. Hand over instead.],
-  [Prover], [A key that pays.], [Its job goes to another when the lease is over.], [Nothing.],
-  [Watchtower], [The promises that it was shown.], [A broken promise may go unpunished.], [Only the promises it had.],
-  [Light client], [Certified batches.], [Wallets see no news.], [Asks the members again, while there are any.],
-  [Front], [Nothing.], [Strangers cannot reach the network.], [Nothing.],
+  [Sequencer], [The operator's key, log and queue.], [No new batch. A prover can try to settle certified work. A vault that runs the items needs the operator.], [Without its log it may promise twice and risk its bond.],
+  [Committee member], [Vote and opening keys, seeds and log.], [Progress needs a quorum and enough opening shares.], [Do not restart the voter without its log. Give the seat to a new key.],
+  [Prover], [A fee payer for rescue, or an outside prover's key for jobs and earnings.], [Another can take a named prover's job at lease expiry. A stranger has no exclusive lease.], [Work can be redone. Recover the keys to any funds.],
+  [Watchtower], [Signed promises, evidence of faults and any payer key.], [A fault may go unreported.], [Evidence kept only here is lost. Recover the payer separately.],
+  [Light client], [Certified state and batch data.], [Wallets using it see no news.], [Asks for state and missing batches again, if peers still have them.],
+  [Front], [The web release and routes, no signing key.], [Its public routes go down.], [Restore the release and configuration.],
 )
 
-A voter's log is as precious as its key. What a node promises, votes or
-signs is durable before it is sent, so after a crash it gives the same
-answer. A member restored from yesterday's backup has forgotten today's
-votes. It can vote again differently, and two signatures for one number
-cost the stake.
+A voter's log is as precious as its key. The node logs a promise, ballot
+or header signature before sending it. Yesterday's backup forgets today's
+votes. A sequencer raises an alarm if one member votes for two batches
+in the same phase of the same round for one batch number. What costs
+stake depends on the program. The separate `stake.so` takes conflicting seals,
+while the vault that holds stakes itself also takes conflicting blocks or
+certified statements.
 
 #counterexample-box("Health that means nothing")[
-  `/health` answers while the process runs. A node whose Solana provider
-  went silent an hour ago is healthy by that test. `/ready` asks whether
-  the node can do its work: that Solana has answered lately, that the vault is
-  not frozen, that it holds what it owes, and for a light client that it has the
-  last settled state. Alert on the second.
+  `/health` can answer while Solana has been silent an hour. `/ready`
+  checks for a recent answer and a solvent vault, among other things.
+  A freeze still leaves work for light clients and watchtowers. A light
+  client also needs the last settled state and the notes of earlier batches.
+  Alert on `/ready` at the node.
 ]
 
 === Facing strangers
 
-Only one process has a public address. The front serves the web page
-and passes on a few named requests. It holds no key, gives up its files
-and all but its own ports before it listens, and answers 404 to whatever
-it was not told of. A fault in it shows an attacker what strangers may
-see anyway.
+In this arrangement the front serves the public page and passes on named
+requests. An unknown node route gets a 404. The front loads the files and
+binds its socket, then uses Landlock to restrict file access and outgoing
+TCP ports before serving. Without Landlock 4 it allows only a loopback
+listener with no proxy configured.
 
 A deposit of one lamport can ask the operator to settle a whole batch.
-The public vault measurement of 23 December 2026 put the fee for a batch at
-about 700,000 lamports on Devnet. The sequencer can limit how many
-batches it funds. Its purse starts with $b$ allowances and earns one
-every $e$ seconds, up to $b$. By time $t$ at most $b + floor(t/e)$ batches
-can draw on that purse (`SettlingPurse.spent_is_bounded`). A restart
-begins a new run with a full purse.
+On 23 December 2026 the median fee for the public Devnet vault's first
+158 batches settled by proof was 691,600 lamports (`monitoring.md`).
+The sequencer can limit how many batches it funds. Its purse starts with
+$b$ allowances and earns one every $e > 0$ seconds, up to $b$.
+By time $t$ at most $b + floor(t/e)$ batches can draw on that purse
+(`SettlingPurse.spent_is_bounded`). A restart begins a new run with
+a full purse.
 
 === How long the queue can take
 
@@ -99,16 +103,17 @@ enters batch 101. At 240 seconds per refill that takes 6 hours and
 
 The running sequencer's `due` checks the draft, slot advance, unsettled
 backlog, committee epoch, successor keys and time to gather requests.
-A batch that pays enough to the settler or whose oldest waiting L1
-entry has reached half the window bypasses the purse. So does a batch
-needed to keep a quiet vault alive. These exceptions leave the other
-readiness checks in place. The FIFO example gives no deadline for
+It bypasses the purse when the draft offers enough in native exits to
+the settler, the oldest waiting L1 entry has reached half the window,
+or a batch is needed to keep a quiet vault alive. These exceptions leave
+the other readiness checks in place. The FIFO example gives no deadline for
 certification or settlement.
 
 The window rule depends on the vault. In the `Boundary` model the first
 entry left behind must still be within its window at settlement. For
-a live vault with a valid inbox cursor that was below the pressure
-threshold, `the_other_half_is_time` permits a delay $d$ in slots when
+a reachable live port with a valid cursor, starting below the pressure
+threshold, `the_other_half_is_time` permits taking the next $m$ entries
+or all that remain, with no exits, after a delay $d$ in slots when
 $"half" + d <= m dot "gap" + "window"$. If successive batch starts
 advance by at least $m$ entries each, the batch numbered $k$ from zero
 can be under pressure only at or after slot
@@ -116,7 +121,8 @@ $k dot m dot "gap" + "half"$ (`pressed_are_bounded`).
 
 The seven-instruction Clean vault checks a reference slot instead.
 It must be at least the previous reference and at most the current
-slot. If entries remain, it must be *strictly before* the first
+slot. The consumed prefix can only grow, up to the inbox length.
+If entries remain, the reference must be *strictly before* the first
 remaining posting slot plus `lag_slots`. A batch that met these timing
 conditions when sealed still meets them after a proving delay with a
 growing inbox, given positive lag, new arrivals at or after sealing and
@@ -125,30 +131,31 @@ This preserves the timing check alone.
 
 === The keys run out
 
-A committee has opening keys for the batches of one epoch. On the public
-Devnet network the first epoch has 64 batches and each later one 16,384.
-The numbers are chosen when the vault is opened, and a short first epoch
-shows early that the change works.
+`stage-helius-devnet.sh` asks by default for 64 batches in the first
+epoch and 16,384 in each later one. These are key generation settings.
+A network of several producers keeps one ledger committee across those
+boundaries. Its custody vault can still rotate keys on that schedule
+(`shares` and `vault_shares` in `config.rs`).
 
-While an epoch runs, each member makes its opening keys for the next
-one from a new secret, and batches carry them to everybody. In the
-handover model a quorum signs the next roster. Given valid roster and
-epoch numbering, honest signing rules and distinct nonzero digests for
-different observed headers, each batch settles under its own roster
+In the single-sequencer handover, members make new keys from new
+secrets and batches carry the public keys. In the model a quorum signs
+the next entry. From epoch zero, given a reachable vault, sound rosters,
+honest signing rules and distinct nonzero digests for different observed
+headers, every settled batch has its own roster's quorum
 (`CommitteeHandover.settled_by_its_own_roster`). On a vault with
 `HANDOFF` the operator needs a quorum for that instruction.
-In Clean, rotation is an option in `OP_SETTLE`. The verified receipt
-commits to the new committee root and epoch key hash, which the vault
-checks before updating both and advancing the epoch.
+In Clean, only an `OP_SETTLE` naming the current committee can rotate.
+The vault checks the receipt's commitment to the new committee root and
+epoch key hash before updating both and advancing the epoch.
 
-The `epoch_ends` field in a node's `/status` gives the first batch number
-of the next epoch. If settlement stops, use the recovery rules for the
-selected vault in #link(<ch-dreggfi>)[Chapter 8].
+With a handover chain, `epoch_ends` in `/status` gives the first batch
+number of the next epoch. With several producers it is `null`.
+If settlement stops, use the recovery rules for the selected vault in #link(<ch-dreggfi>)[Chapter 8].
 
 == From a running process to a usable service
 
 Suppose a worker advertises a model and answers a status
-request. For a funded purchase there are at least five further checks.
+request. For a funded purchase, try five further checks.
 Can the worker open the registered model? Does the pool accept the
 verifier for this action? Is there a funded allowance for this worker?
 Can a claimant publish the evidence before the deadline? Can both
@@ -208,10 +215,9 @@ it. The acceptance rule at the destination must still exclude a second
 effect when two replacements act at once.
 
 For a timed lease, reserve time for recovery, publication and final
-acceptance. If a lease closes at slot $T$ and these steps have justified
-upper bounds $r$, $p$ and $f$ slots, stop serving early enough to leave
-more than $r+p+f$ slots before the first competing refund. Include the
-time to finish the last unit of work in that calculation. Averages give
+acceptance. If a refund can first win at slot $T$ and these steps have
+justified upper bounds $r$, $p$ and $f$ slots, finish the last unit of
+work strictly before $T - (r+p+f)$. Averages give
 a service estimate. They cannot supply the missing scheduling guarantee.
 In the race in #link(<ch-purchase>)[Chapter 21] even a valid saved
 voucher could lose to a refund.
@@ -224,9 +230,9 @@ market submits a list in preference order. The machine should return
 the first permitted provider, or refuse without consuming the grant.
 If the market may offer any singleton list, any two distinct policies
 give different answers for some permitted query. Exact retention
-therefore distinguishes $2^128$ possibilities. It costs at least 128
-bits across the surviving participants in this model. Once a provider
-has been selected, seven bits can identify it. Those seven bits say
+therefore distinguishes $2^128$ possibilities. A fixed-width encoding
+across the surviving participants needs at least 128 bits (`bits_required`).
+Once a provider has been selected, seven bits can identify it. Those seven bits say
 nothing about the authorization to make that choice.
 
 Divide the policy into halves $a$ and $b$. Give three stores $a$, $b$,
@@ -235,8 +241,8 @@ This is a useful availability construction when the surviving shares
 are correct and belong to the same version. The stores learn policy
 information. Two independent decoders could each exercise the same
 grant unless an ordering mechanism excludes the second attempt.
-`DelegatedChoice.lean` proves the retention bound and the reconstruction
-example under their stated premises.
+`docs/notes/DelegatedChoice.lean` proves the bound and the reconstruction
+rule (`Parity.any_two`, with the part kept at home empty here).
 
 There is a stronger condition when the reader must produce a witness.
 Let $k(s)$ be everything the recovering party can obtain after a history
@@ -267,27 +273,28 @@ the missing sibling.
 == A returning machine with two unfinished jobs
 
 The personal continuation experiment puts a funded interchain order
-beside an inference service. A signed parent index lets the owner find
+beside a metered service. A signed parent index lets the owner find
 both jobs. Each child retains the authority to act on its own funds.
 A holder with a narrow grant can finish a message selected before the
 interruption. The executor checks the grant, chosen object, current
-head, time and the holder's response to a fresh challenge. By that
-point the ledger has already decided the order. The holder cannot
+head, time and the holder's signature on a challenge bound to the mandate,
+funding, admission and selected draft. An exact retry gives the same
+result. By then the ledger has already decided the order. The holder cannot
 reprice it or redirect the payment.
 
-In the paid run, the solver received 5,000,000 test lamports in a
-local bank and transferred them onward. A separate local Osaka
-execution recorded a 100 wei note at position 5. The service used its
-own shielded pool, funded with ten units. Three ticks at two units
+In the paid run recorded on 15 December 2026 on persvati, the solver
+received 5,000,000 test lamports in LiteSVM and transferred them onward.
+A separate local Osaka execution recorded a 100 wei note at position 5.
+The service used its own shielded pool, funded with ten units. Three ticks at two units
 yielded a six-unit worker payment and four units for the payer.
 These amounts belong to three ledgers. Summing them would have no
 economic meaning.
 
 The harness saved the private state in two data shards and one parity
-shard, took one store away and started a reader with the surviving
-files, protected key, manifest digest and trusted pins. It moved the
-original private bodies out of reach. The reader reconstructed the
-bytes and rechecked the evidence.
+shard, took one store away and moved the original private bodies aside.
+It started a reader with the surviving files, protected key, manifest
+digest and trusted pins. It compared the restored bytes with the originals
+and rechecked the evidence in fresh processes.
 
 #manual-table(
   (1fr, 103pt, 113pt),
@@ -297,10 +304,10 @@ bytes and rechecked the evidence.
   [Service paid, acknowledgment lost], [331,000], [165,669],
 )
 
-The last row includes a 261,002-byte service proof. A reader who needs
-to recheck that proof must retrieve its body somewhere. The figures
-exclude the ledgers, trusted publications, pins and key custody. This
-experiment compares restoration costs for particular applications. It
+The figures include the service ledger and, in the last row, a
+261,002-byte service proof. They exclude bank state, trusted publications,
+pins and key custody. A reader who rechecks the proof needs its body.
+This experiment compares restoration costs for particular applications. It
 cannot establish a minimum backup size.
 
 #rationale("Read both outcomes")[
