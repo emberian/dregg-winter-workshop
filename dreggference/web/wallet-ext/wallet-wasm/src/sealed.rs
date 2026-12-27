@@ -65,6 +65,16 @@ record! {
 
 record! {
     #[derive(Clone, Debug)]
+    pub struct SealedQuote {
+        pub bytes: Num,
+        pub trace_bits: Num,
+        pub fee: Num,
+        pub reserve: Num,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
     pub struct SealedBasket {
         /// Its fee is zero: the sealed order pays. Where the order itself is paid from the first account, that has one update more by then.
         pub basket: Basket,
@@ -76,6 +86,10 @@ record! {
         pub prices: Rates,
         /// The trace bits that every such order asks for.
         pub bits: Num,
+        /// Includes the reserve for the batch opening keys.
+        pub max_fee: Option<Num>,
+        /// When using a producer quote, check it against the pinned setup.
+        pub quote: Option<SealedQuote>,
         /// The updates so far of the first account, which pays the fee.
         pub nonce: Num,
     }
@@ -120,7 +134,17 @@ impl SealedBasket {
         // What it is bound to, the count of its signatures, and itself.
         let len = mode_bytes + 32 + 1 + ticket::sealed_len(goods);
         let fees = sealed_fees(&p, setup.key_set_len(self.sealers.threshold as usize) as u64, len, self.bits.0, 0);
-        fees.filter(|f| f[1] < 1 << 62).ok_or("an amount".into())
+        let fees = fees.filter(|f| f[1] < 1 << 62).ok_or("an amount")?;
+        if self.bits.0 == 0 || self.max_fee.is_some_and(|cap| fees[1] > cap.0) {
+            return Err("missing trace budget or void fee exceeds the approved maximum".into());
+        }
+        if let Some(q) = &self.quote {
+            if q.bytes.0 != len as u64 + 256 || q.trace_bits.0 != self.bits.0 ||
+                q.fee.0 != fees[0] || q.reserve.0 != fees[1] - fees[0] || self.max_fee.map(|n| n.0) != Some(fees[1]) {
+                return Err("the fee quote disagrees with the sealed order".into());
+            }
+        }
+        Ok(fees)
     }
 
     fn setup(&self, s: &Sealers) -> Result<Setup, String> {
@@ -142,6 +166,9 @@ impl SealedBasket {
         let [fee, void] = self.fees(&setup, setup.ciphertext_overhead(Sealers::mode(seats.threshold)), m.goods.len())?;
         effects.extend([
             effect(Level::Pay, "Fee, filled or not", sol(fee)),
+            info("Trace bits", self.bits.0.to_string()),
+            info("Void reserve, released on opening", sol(void - fee)),
+            info("Maximum fee including reserve", sol(self.max_fee.map_or(void, |cap| cap.0))),
             info("Sealed to", format!("{} seats, of which {} together open it. They give out their keys when the batch is locked, and then no other order can come into it", seats.roots.len(), seats.threshold)),
             warn("Everybody sees", "that this account sends a sealed order, and what for once the batch is locked"),
             info("If it did not open", format!("it would cost {}, and nothing would be ordered", sol(void))),
@@ -150,6 +177,7 @@ impl SealedBasket {
         let shown = digest50(b"solana2-wallet.sealed-basket/v1", &[
             digests.as_flattened(), &self.lane.0, &self.anchor.0, &self.pair.to_le_bytes(), &seats.digest(), &[fee, void, self.bits.0, self.nonce.0].map(u64::to_le_bytes).concat(),
         ]);
+        let shown = self.max_fee.map_or(shown, |cap| digest50(b"solana2-wallet.capped-basket/v1", &[&shown, &cap.0.to_le_bytes()]));
         Ok((format!("{title}, sealed"), effects, shown))
     }
 

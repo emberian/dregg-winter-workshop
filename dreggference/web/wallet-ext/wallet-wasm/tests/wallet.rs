@@ -1297,6 +1297,26 @@ fn link(nonce: &str) -> Value {
 }
 
 #[test]
+fn capped_approval_binds_the_budget_and_last_slot() {
+    me();
+    let mut u = update(json!({ "leave": { "to": hex(&[5; 32]) } }));
+    u["update"]["maxFee"] = json!("7");
+    let shown = review(&u);
+    assert!(text_of(&shown).contains("Maximum fee"), "{shown}");
+    let signed = sign(&u, &shown["shown"]).unwrap();
+    assert_eq!(until_of(&signed["auth"][0]).1, 4);
+    u["update"]["maxFee"] = json!("8");
+    assert!(sign(&u, &shown["shown"]).is_err());
+    u["update"]["maxFee"] = json!("7");
+    u["update"]["until"] = json!("5");
+    assert!(sign(&u, &shown["shown"]).is_err());
+    u["update"]["until"] = json!("4");
+    u["update"]["maxFee"] = json!("6");
+    assert_ne!(review(&u)["refused"], Value::Null);
+    assert!(sign(&u, &shown["shown"]).is_err());
+}
+
+#[test]
 fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
     use solana2_wallet::engine::step::{sig_ok, tx_of, wide};
     let me = me();
@@ -1748,6 +1768,9 @@ fn a_sealed_order_is_read_by_the_seats_alone() {
         json!({ "sealedBasket": v })
     };
     let look = |v: &Value, pins: &Value| ask1("review", json!({ "request": v, "pins": pins })).unwrap();
+    let mut low = sealed(false, 0, 2);
+    low["sealedBasket"]["maxFee"] = json!("1");
+    assert_ne!(look(&low, &s.pins)["refused"], Value::Null);
     let mut made = vec![];
     for (sell, first, last) in [(false, 0, 2), (true, 0, 2), (true, 1, 1)] {
         let v = sealed(sell, first, last);
@@ -1766,6 +1789,23 @@ fn a_sealed_order_is_read_by_the_seats_alone() {
     let raw: Vec<u8> = order(&made[1].1).as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect();
     let (ticket, len) = (u32::from_le_bytes(raw[..4].try_into().unwrap()), u32::from_le_bytes(raw[36..40].try_into().unwrap()) as usize);
     let ciphertext = &raw[40..40 + len];
+    // Compare the quote to the size of the actual ciphertext and the
+    // opening threshold. A generous cap alone cannot repair a wrong quote.
+    let mut quoted = made[1].0.clone();
+    let bytes = len + 256;
+    let cost = 10 * bytes + 1;
+    let fee = cost + cost.div_ceil(10);
+    let reserve = 10 * s.setup.key_set_len(3);
+    quoted["sealedBasket"]["maxFee"] = json!((fee + reserve).to_string());
+    quoted["sealedBasket"]["quote"] = json!({ "bytes": bytes.to_string(), "traceBits": "4096", "fee": fee.to_string(), "reserve": reserve.to_string() });
+    assert_eq!(look(&quoted, &s.pins)["refused"], Value::Null);
+    for field in ["bytes", "traceBits", "fee", "reserve"] {
+        let mut wrong = quoted.clone();
+        wrong["sealedBasket"]["quote"][field] = json!("0");
+        assert!(look(&wrong, &s.pins)["refused"].is_string(), "{field}");
+    }
+    quoted["sealedBasket"]["maxFee"] = json!((fee + reserve + 1).to_string());
+    assert!(look(&quoted, &s.pins)["refused"].is_string());
     let lane = Lane { instance: LANE.0, epoch: 0, seq: LANE.1, round: 0 };
     let payer: [u8; 32] = raw[4..36].try_into().unwrap();
     assert_eq!((ticket, hex(&payer)), (slot_ticket(&lane, &[6; 50], &payer), text(&me["publicKey"])));

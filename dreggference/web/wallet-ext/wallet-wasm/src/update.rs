@@ -100,8 +100,10 @@ record! {
         lamports: Num,
         /// Of whoever pays.
         fee: Num,
+        /// Explicit user budget. Without one the exact approved fee is the cap.
+        max_fee: Option<Num>,
         what: What,
-        /// The last slot that its signatures are good in. The batches move on while the user reads: it is no part of what is shown.
+        /// The last slot that its signatures are good in. Bound at approval as well when max_fee is present.
         until: Num,
         salt: H32,
     }
@@ -250,7 +252,7 @@ impl Update {
         }
     }
 
-    /// What an approval is of: everything but the last slot and the salt.
+    /// What an approval is of: the capped quote includes its last slot. Uncapped requests keep the original approval format.
     pub fn shown(&self) -> Digest {
         let (kind, other) = match &self.what {
             What::Leave { to } => (0u8, to.0.to_vec()),
@@ -265,10 +267,18 @@ impl Update {
             What::Shield { account, order: Some(order) } => (7, [account.0, order.0].concat()),
         };
         let n = [self.nonce.0, self.lamports.0, self.fee.0].map(u64::to_le_bytes);
+        if let Some(cap) = self.max_fee {
+            return digest50(b"solana2-wallet.capped-update/v1", &[
+                n.as_flattened(), &self.commitment.0, &[kind], &other, &cap.0.to_le_bytes(), &self.until.0.to_le_bytes(),
+            ]);
+        }
         digest50(b"solana2-wallet.update/v1", &[n.as_flattened(), &self.commitment.0, &[kind], &other])
     }
 
     fn whole(&self) -> Result<i64, String> {
+        if self.max_fee.is_some_and(|cap| self.fee.0 > cap.0) {
+            return Err("fee exceeds the approved maximum".into());
+        }
         match &self.what {
             What::ShieldReturn { asset, tokens, .. } if asset.0 == 0 || tokens.0 == 0 || tokens.0 >= 1 << 62 || self.lamports.0 >= 1 << 62 =>
                 return Err("A token payment needs a non-native asset and a positive amount below the ledger limit.".into()),
@@ -354,6 +364,10 @@ impl Update {
             Some(at) => format!("the account's next key, to which one-time key {} of {GENERATION} signs it over. Its address stays", place_of(at) + 1),
             None => format!("one-time key {} of {GENERATION}", place_of(next.leg) + 1),
         }));
+        if let Some(cap) = self.max_fee {
+            effects.push(info("Maximum fee", sol(cap.0)));
+            effects.push(info("Last valid slot", self.until.0.to_string()));
+        }
         Ok((title, effects))
     }
 

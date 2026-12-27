@@ -43,14 +43,14 @@ impl Quote {
 pub fn quote(p: &Prices, u: &Usage, tip: u64) -> Option<Quote> {
     let data = u128::from(u.bytes) * u128::from(p.byte);
     let proving = up(u128::from(u.bits) * u128::from(p.bit), 1_000_000);
-    let margin = up((data + proving).checked_mul(p.margin.into())?, BPS);
+    let margin = up(data.checked_add(proving)?.checked_mul(p.margin.into())?, BPS);
     let q = Quote { data: data.try_into().ok()?, proving: proving.try_into().ok()?, margin: margin.try_into().ok()?, tip };
     q.total().map(|_| q)
 }
 
 /// Lamports that a sealed order pays: its bytes with those of its fees and signatures, the trace bits it asks for, a margin and the tip.
 pub fn sealed_fee(p: &Prices, ciphertext: usize, bits: u64, tip: u64) -> Option<u64> {
-    quote(p, &Usage { bytes: ciphertext as u64 + 256, bits }, tip)?.total()
+    quote(p, &Usage { bytes: (ciphertext as u64).checked_add(256)?, bits }, tip)?.total()
 }
 
 /// What an order under slot encryption pays when it opens, and when it does not: then the batch's key set of `key_set` bytes too.
