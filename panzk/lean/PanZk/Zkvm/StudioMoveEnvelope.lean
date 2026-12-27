@@ -535,6 +535,13 @@ private def requireConst (a : Nat) (c : BitVec 64) : EmitM Unit :=
 private def requireEq (a b : Nat) : EmitM Unit :=
   pushRow (SlabAndRow.eqLin (SlabLin.word a) (SlabLin.word b))
 
+/-- The transparent receiver factors word indices at seven bits. Keep
+the low coordinates the same for each copy of a template. Every spare
+word gets a scheduled zero equality, including the last copy's tail. -/
+private def zeroTail (first count : Nat) : List SlabAndRow :=
+  (List.range count).map fun i =>
+    SlabAndRow.eqLin (SlabLin.const 0#64) (SlabLin.word (first + i))
+
 /-- Emit `perInst.size` uniform instances of `buildTemplate` as one `UniformRowBlock` (`SLBC` v2).
 `shared` words are read with `stride = 0` (zero copies); `perInst[r]` words are wired into instance
 `r`'s local input slice via `requireEq`. Keeps `mulRows = []`, `shoutReads = []`, `calls = []` so
@@ -551,7 +558,7 @@ private def emitUniformBank
   let perLocal := (Array.range nPer).map (· + nShared)
   let (outLocal, tplSt) := (buildTemplate sharedLocal perLocal).run { nextWord := nShared + nPer }
   let nLocal := tplSt.nextWord - (nShared + nPer)
-  let stride := nPer + nLocal
+  let stride := (nPer + nLocal + 127) / 128 * 128
   let st ← get
   let base := st.nextWord
   set { st with nextWord := base + count * stride }
@@ -562,7 +569,7 @@ private def emitUniformBank
     count := count
     idxBase := 0
     refs := refs
-    templateAndRows := tplSt.andRows.toList
+    templateAndRows := tplSt.andRows.toList ++ zeroTail tplSt.nextWord (stride - nPer - nLocal)
     templateShoutReads := []
   }
   let blkIdx := (← get).blocks.size
@@ -610,43 +617,43 @@ private def defLsub16 (a b : Nat) : EmitM Nat := do
   pushRow (laddRow a b (BitVec.allOnes 64) lane16Ones dst)
   return dst
 
-/-- Emit a `count`-slot `Keccak-f[1600]` `UniformRowBlock` (`stride = 625`), returning
+/-- Emit a `count`-slot `Keccak-f[1600]` `UniformRowBlock` (`stride = 640`), returning
 `(blkIdx, slotIn, slotOut)` for slots `0..count`. Zero flat permutation rows! -/
 private def allocKeccakFBank (count : Nat) : EmitM (Nat × (Nat → Nat → Nat) × (Nat → Nat → Nat)) := do
   let st0 ← get
   let bankBase := st0.nextWord
   let blkIdx := st0.blocks.size
-  set { st0 with nextWord := bankBase + count * 625 }
+  set { st0 with nextWord := bankBase + count * 640 }
   let bankBlk : UniformRowBlock := {
     count := count
     idxBase := 0
-    refs := (List.range 625).map fun k => BlockRef.affine (bankBase + k) 625
-    templateAndRows := emitKeccakF 0
+    refs := (List.range 640).map fun k => BlockRef.affine (bankBase + k) 640
+    templateAndRows := emitKeccakF 0 ++ zeroTail 625 15
     templateShoutReads := []
   }
   modify fun s => { s with blocks := s.blocks.push bankBlk }
   return (blkIdx,
-          fun slot lane => bankBase + slot * 625 + lane,
-          fun slot lane => bankBase + slot * 625 + 600 + lane)
+          fun slot lane => bankBase + slot * 640 + lane,
+          fun slot lane => bankBase + slot * 640 + 600 + lane)
 
-/-- Emit a `count`-slot `TurboSHAKE12` `UniformRowBlock` (`stride = 325`), returning
+/-- Emit a `count`-slot `TurboSHAKE12` `UniformRowBlock` (`stride = 384`), returning
 `(blkIdx, bankBase, slotIn, slotOut)`. Zero flat permutation rows! -/
 private def allocTurbo12Bank (count : Nat) : EmitM (Nat × Nat × (Nat → Nat → Nat) × (Nat → Nat → Nat)) := do
   let st0 ← get
   let bankBase := st0.nextWord
   let blkIdx := st0.blocks.size
-  set { st0 with nextWord := bankBase + count * 325 }
+  set { st0 with nextWord := bankBase + count * 384 }
   let bankBlk : UniformRowBlock := {
     count := count
     idxBase := 0
-    refs := (List.range 325).map fun k => BlockRef.affine (bankBase + k) 325
-    templateAndRows := emitTurboShake12OneBlock 0
+    refs := (List.range 384).map fun k => BlockRef.affine (bankBase + k) 384
+    templateAndRows := emitTurboShake12OneBlock 0 ++ zeroTail 325 59
     templateShoutReads := []
   }
   modify fun s => { s with blocks := s.blocks.push bankBlk }
   return (blkIdx, bankBase,
-          fun slot lane => bankBase + slot * 325 + lane,
-          fun slot lane => bankBase + slot * 325 + 300 + lane)
+          fun slot lane => bankBase + slot * 384 + lane,
+          fun slot lane => bankBase + slot * 384 + 300 + lane)
 
 /-- Inline 24-round `Keccak-f[1600]` (`600` pure `SlabAndRow`s, used inside `UniformRowBlock` templates). -/
 private def defKeccakF (ins : Array Nat) : EmitM (Array Nat) := do
@@ -670,11 +677,11 @@ private def wireTurbo12OneBlock (blkIdx : Nat) (slotIn slotOut : Nat → Nat →
   for j in [0:25] do
     let rhs := if j < 17 then absorbLinAt pfx msgWords domain 135 j else SlabLin.zero
     pushRow (SlabAndRow.eqLin rhs (SlabLin.word (slotIn slot j)))
-  pushBlockRange blkIdx slot 1 325
+  pushBlockRange blkIdx slot 1 384
   return (Array.range 25).map (slotOut slot ·)
 
 /-- Wire a multi-block `TurboSHAKE256` 50-byte digest into `nBlocks` consecutive slots of a
-`TurboSHAKE12` `UniformRowBlock` (`stride = 325`), matching `PanZk.Keccak.TurboShake50Slab.allRows`
+`TurboSHAKE12` `UniformRowBlock` (`stride = 384`), matching `PanZk.Keccak.TurboShake50Slab.allRows`
 bit-for-bit with ZERO flat permutation rows! -/
 private def emitTurbo50MultiBank (pfx : List UInt8) (msgWords : List Nat) : EmitM (Array Nat) := do
   let len := pfx.length + 8 * msgWords.length
@@ -682,11 +689,11 @@ private def emitTurbo50MultiBank (pfx : List UInt8) (msgWords : List Nat) : Emit
   let last := 136 * (len / 136) + 135
   let (blkIdx, bankBase, slotIn, slotOut) ← allocTurbo12Bank nBlocks
   for k in [0:nBlocks] do
-    let prev : Option Nat := if k == 0 then none else some (bankBase + 325 * (k - 1))
+    let prev : Option Nat := if k == 0 then none else some (bankBase + 384 * (k - 1))
     for j in [0:25] do
       let rhs := PanZk.Keccak.TurboShake50Slab.startLin pfx [] msgWords last k prev j
       pushRow (SlabAndRow.eqLin (SlabLin.word (slotIn k j)) rhs)
-    pushBlockRange blkIdx k 1 325
+    pushBlockRange blkIdx k 1 384
   let outBase := nBlocks - 1
   let w6 ← defMaskW (slotOut outBase 6) 0xFFFF#64
   return #[slotOut outBase 0, slotOut outBase 1, slotOut outBase 2, slotOut outBase 3,
@@ -705,7 +712,7 @@ private def wireSha3_256_1584 (blkIdx : Nat) (slotIn slotOut : Nat → Nat → N
         requireEq (slotIn s j) x
       else
         requireEq (slotIn s j) st[j]!
-    pushBlockRange blkIdx s 1 625
+    pushBlockRange blkIdx s 1 640
     st := (Array.range 25).map (slotOut s ·)
   let finSlot := firstSlot + 11
   for j in [0:25] do
@@ -715,7 +722,7 @@ private def wireSha3_256_1584 (blkIdx : Nat) (slotIn slotOut : Nat → Nat → N
       else if j == 16 then defLin ((SlabLin.word st[16]!).xor (SlabLin.const 0x8000000000000000#64))
       else pure st[j]!
     requireEq (slotIn finSlot j) w
-  pushBlockRange blkIdx finSlot 1 625
+  pushBlockRange blkIdx finSlot 1 640
   return #[slotOut finSlot 0, slotOut finSlot 1, slotOut finSlot 2, slotOut finSlot 3]
 
 private def wireSha3_512_64 (blkIdx : Nat) (slotIn slotOut : Nat → Nat → Nat) (slot : Nat)
@@ -726,7 +733,7 @@ private def wireSha3_512_64 (blkIdx : Nat) (slotIn slotOut : Nat → Nat → Nat
   for i in [0:4] do requireEq (slotIn slot (4 + i)) hWords[i]!
   requireEq (slotIn slot 8) pad8
   for i in [9:25] do requireEq (slotIn slot i) zw
-  pushBlockRange blkIdx slot 1 625
+  pushBlockRange blkIdx slot 1 640
   return (#[slotOut slot 0, slotOut slot 1, slotOut slot 2, slotOut slot 3],
           #[slotOut slot 4, slotOut slot 5, slotOut slot 6, slotOut slot 7])
 
@@ -739,7 +746,7 @@ private def wireShake256OneBlock (blkIdx : Nat) (slotIn slotOut : Nat → Nat �
       requireEq (slotIn slot j) w
     else
       requireEq (slotIn slot j) zw
-  pushBlockRange blkIdx slot 1 625
+  pushBlockRange blkIdx slot 1 640
   return (Array.range 25).map (slotOut slot ·)
 
 /-- Wire all `16 × 5 = 80` `SHAKE128` matrix `A` permutations into `5` contiguous 16-wide
@@ -762,7 +769,7 @@ private def wireShake128Matrix16 (blkIdx : Nat) (slotIn slotOut : Nat → Nat �
     for k in [5:20] do requireEq (slotIn s k) zw
     requireEq (slotIn s 20) pad20
     for k in [21:25] do requireEq (slotIn s k) zw
-  pushBlockRange blkIdx firstSlot 16 625
+  pushBlockRange blkIdx firstSlot 16 640
   for idx in [0:16] do
     let s := firstSlot + idx
     let mut o := outs[idx]!
@@ -775,7 +782,7 @@ private def wireShake128Matrix16 (blkIdx : Nat) (slotIn slotOut : Nat → Nat �
     for idx in [0:16] do
       for k in [0:25] do
         requireEq (slotIn (curBase + idx) k) (slotOut (prevBase + idx) k)
-    pushBlockRange blkIdx curBase 16 625
+    pushBlockRange blkIdx curBase 16 640
     let take := if wave < 4 then 21 else 12
     for idx in [0:16] do
       let s := curBase + idx
@@ -893,8 +900,17 @@ private def mulConst12PairRaw (zeta : Nat) (w : Nat) : EmitM Nat := do
   | none => constWord 0#64
 
 /-- Multiply a 2-lane word `w = c0 | (c1 << 32)` by scalar constant `zeta < 3329` modulo `3329`. -/
-private def fqMulConst2 (zeta : Nat) (w : Nat) : EmitM Nat := do
+private def fqMulConst2 (zeta : Nat) (w : Nat) (lastLayer : Bool := false) : EmitM Nat := do
+  let base := (← get).nextWord
   let prod ← mulConst12PairRaw zeta w
+  -- A butterfly has 39 fixed reduction rows and 9 addition/subtraction
+  -- rows. The final scaling has no butterfly. Keep the varying shift-and-add
+  -- prefix, together with those fixed rows, a multiple of 64.
+  let n := (← get).nextWord - base + (if lastLayer then 39 else 48)
+  let spare := (64 - n % 64) % 64
+  let first := (← get).nextWord
+  let _ ← allocWords spare
+  for row in zeroTail first spare do pushRow row
   let p0 ← defMaskW prod 0xFFFFFFFF#64
   let p1 ← defLin (SlabLin.shift prod (.srl 32))
   let r0 ← barrettMod3329 p0
@@ -1190,6 +1206,7 @@ private def emitSampleCbd2Tag (rWords : Array Nat) (tag4 : Nat) : EmitM (Array N
   return poly
 
 private def emitNtt (pIn : Array Nat) : EmitM (Array Nat) := do
+  let _ ← constWord cQ2
   let mut p := pIn
   let mut k := 1
   for layer in [0:7] do
@@ -1207,6 +1224,7 @@ private def emitNtt (pIn : Array Nat) : EmitM (Array Nat) := do
   return p
 
 private def emitInvNtt (pIn : Array Nat) : EmitM (Array Nat) := do
+  let _ ← constWord cQ2
   let mut p := pIn
   let mut k := 127
   for layer in [0:7] do
@@ -1223,7 +1241,7 @@ private def emitInvNtt (pIn : Array Nat) : EmitM (Array Nat) := do
         p := p.set! (j + halfLen) (← fqMulConst2 zeta d)
       start := start + 2 * halfLen
   for j in [0:128] do
-    p := p.set! j (← fqMulConst2 3303 p[j]!)
+    p := p.set! j (← fqMulConst2 3303 p[j]! true)
   return p
 
 /-- Multiply 2-lane word `aPair = a0 | (a1 << 32)` by 12-bit scalar given its 12 broadcast masks
@@ -1528,7 +1546,7 @@ private def buildMintSealM : EmitM Unit := do
   let tagCnvs ← constWord (tagWord8 "ART/CNVS")
   let tagCiph ← constWord (tagWord8 "ART/CIPH")
 
-  -- Allocate ONE contiguous 61-slot `TurboSHAKE12` `UniformRowBlock` (`stride = 325`):
+  -- Allocate ONE contiguous 61-slot `TurboSHAKE12` `UniformRowBlock` (`stride = 384`):
   -- slot 0: `key_commit`
   -- slots 1..20: `cipher` XOF stream (20 permutations -> 340 stream words; first 336 XOR `plain`)
   -- slots 21..40: `art_commit(plain)` (337 absorbed words = 19 full blocks + 14-word final block)
@@ -1543,7 +1561,7 @@ private def buildMintSealM : EmitM Unit := do
     for i in [6:16] do requireEq (slotIn slot i) zw
     requireEq (slotIn slot 16) pad16
     for i in [17:25] do requireEq (slotIn slot i) zw
-    pushBlockRange bankBlkIdx slot 1 325
+    pushBlockRange bankBlkIdx slot 1 384
 
   -- 1. Slot 0: `content_digest = key_commit(key)`
   wireOneBlock 0 tagCkey
@@ -1554,7 +1572,7 @@ private def buildMintSealM : EmitM Unit := do
   for b in [1:20] do
     for lane in [0:25] do
       requireEq (slotIn (1 + b) lane) (slotOut b lane)
-    pushBlockRange bankBlkIdx (1 + b) 1 325
+    pushBlockRange bankBlkIdx (1 + b) 1 384
   let mut encrypted := Array.mkEmpty 336
   for i in [0:336] do
     let blk := i / 17
@@ -1567,7 +1585,7 @@ private def buildMintSealM : EmitM Unit := do
     requireEq (slotIn firstSlot 0) tagW
     for lane in [1:17] do requireEq (slotIn firstSlot lane) ws[lane - 1]!
     for lane in [17:25] do requireEq (slotIn firstSlot lane) zw
-    pushBlockRange bankBlkIdx firstSlot 1 325
+    pushBlockRange bankBlkIdx firstSlot 1 384
     -- Blocks 1..18 (18 full 17-word blocks: words `16 + 17*(b-1) .. 16 + 17*b`)
     for b in [1:19] do
       for lane in [0:17] do
@@ -1575,7 +1593,7 @@ private def buildMintSealM : EmitM Unit := do
         requireEq (slotIn (firstSlot + b) lane) x
       for lane in [17:25] do
         requireEq (slotIn (firstSlot + b) lane) (slotOut (firstSlot + b - 1) lane)
-      pushBlockRange bankBlkIdx (firstSlot + b) 1 325
+      pushBlockRange bankBlkIdx (firstSlot + b) 1 384
     -- Final block 19: `14` words `ws[322..336]` at lanes `0..14`, `0x4A` at lane `14`, `1<<63` at lane `16`
     for lane in [0:14] do
       let x ← defXorW (slotOut (firstSlot + 18) lane) ws[322 + lane]!
@@ -1587,7 +1605,7 @@ private def buildMintSealM : EmitM Unit := do
     requireEq (slotIn (firstSlot + 19) 16) l16
     for lane in [17:25] do
       requireEq (slotIn (firstSlot + 19) lane) (slotOut (firstSlot + 18) lane)
-    pushBlockRange bankBlkIdx (firstSlot + 19) 1 325
+    pushBlockRange bankBlkIdx (firstSlot + 19) 1 384
     digest50OfState ((Array.range 7).map (slotOut (firstSlot + 19) ·))
 
   -- 3. Slots 21..40: `art_digest = art_commit(plain)`
