@@ -13,8 +13,12 @@ use dsig_field::keccak::digest50_framed as digest50;
 use zeroize::Zeroizing;
 
 use crate::engine::Digest;
-use crate::engine::credentials::{self as engine, CredentialPolicy, Presenting, SetLists, claim_subject, UNLINKABLE_TRADE_SCOPE, scope_id, vote_subject};
-use crate::intent::{Effect, info, warn};
+use crate::engine::credentials::{
+    self as engine, CredentialPolicy, Presenting, SetLists, TAG_CRED_CLAIM, TAG_CRED_VOTE,
+    UNLINKABLE_TRADE_SCOPE, claim_subject, scope_id, vote_subject,
+};
+use crate::engine::step::chain;
+use crate::intent::{Effect, Pins, info, pinned, warn};
 use crate::json::{Bytes, Hex, Num, hex};
 use crate::solana::{base58, plain};
 use crate::spend::Profile;
@@ -103,6 +107,8 @@ record! {
         act: Act,
         credential: Credential,
         tree: Tree,
+        /// Dedicated L1-proved credential door account address (`SolanaSquaredCredentialLeg`).
+        bound_account: Option<Hex<32>>,
     }
 }
 
@@ -321,8 +327,20 @@ pub struct Showing {
     presenting: Presenting,
 }
 
+fn hash_words(b: &[u8; 32]) -> [u64; 4] {
+    std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")))
+}
+
+fn words_hash(w: &[u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, x) in w.iter().enumerate() {
+        out[8 * i..8 * i + 8].copy_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
 impl Present {
-    pub fn read(&self) -> Result<Showing, String> {
+    pub fn read(&self, pins: &Pins) -> Result<Showing, String> {
         let policy = self.policy.of()?;
         if policy.association.is_some() {
             return Err("the venue asks for a note too, which only a spend has".into());
@@ -331,10 +349,23 @@ impl Present {
         let (credential, among) = self.credential.at(&self.tree)?;
         let (kind, window, subject, once, does) = self.act.terms()?;
         let scope = scope_id(&policy.venue, kind, window);
+        let bound_binding = match self.bound_account {
+            Some(acct) => {
+                let inst = pinned(pins.instance, "instance")?.0;
+                let scope_w = hash_words(&scope);
+                let action_bind = match &self.act {
+                    Act::Vote { poll, choice, .. } => chain(&[[TAG_CRED_VOTE, poll.0, choice.0, 0], scope_w]),
+                    Act::Faucet { day, to } => chain(&[[TAG_CRED_CLAIM, day.0, 0, 0], hash_words(&to.0), scope_w]),
+                    Act::Once { .. } => return Err("bound credential proof only covers votes and faucet claims".into()),
+                };
+                Some(words_hash(&chain(&[hash_words(&inst), hash_words(&acct.0), action_bind])))
+            }
+            None => None,
+        };
         let mut effects = vec![info("Venue", hex(&policy.venue)), does];
         effects.extend(self.policy.effects(&self.credential, &credential.tag(&scope), &once, (self.tree.era.0, among)));
         effects.push(self.policy.profile.effect());
-        Ok(Showing { effects, presenting: Presenting { policy, credential, scope, subject, entropy: [0; 32] } })
+        Ok(Showing { effects, presenting: Presenting { policy, credential, scope, subject, entropy: [0; 32], bound_binding } })
     }
 }
 
@@ -342,7 +373,10 @@ impl Showing {
     /// The digest of the statement to be proved, and of the credential it is proved with.
     pub fn shown(&self) -> Digest {
         let p = &self.presenting;
-        digest50(b"solana2-wallet.present/v1", &[&p.policy.digest(), &p.scope, &p.subject, &p.credential.leaf(), &p.credential.attestation.cred_root])
+        match &p.bound_binding {
+            Some(bound) => digest50(b"solana2-wallet.present/v1", &[&p.policy.digest(), &p.scope, &p.subject, &p.credential.leaf(), &p.credential.attestation.cred_root, bound]),
+            None => digest50(b"solana2-wallet.present/v1", &[&p.policy.digest(), &p.scope, &p.subject, &p.credential.leaf(), &p.credential.attestation.cred_root]),
+        }
     }
 
     pub fn job(mut self, entropy: [u8; 32]) -> (Zeroizing<Vec<u8>>, Told) {

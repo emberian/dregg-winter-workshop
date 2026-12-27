@@ -1,18 +1,12 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredFold
+import PanZk.Zkvm.SolanaSquaredDirectoryLeg
 import PanZk.Zkvm.SolanaSquaredFoldSound
 
-/-!
-# `UniformBlindVC` Hiding-Child Lane-18 `SemBook` (`StateAbi ⟨4, 17⟩`, `boundKey` head 23)
-
-Consumes the registered `credential/verifier.desc` (`TransparentHiding` child of
-`UniformBlindVcCircuit`, 47 public words + 62-byte context `b"panzk-zkvm/uniform-blind-vc/v1" || binding`)
-directly via `TransparentMachine` (regions `0..8`), pins `credDesc`, `issuerPkDigest`, and `schemaId`
-in `terms` (`dwAt 6`), enforces `slot ≤ eff_expiry`, consumes `(scope, scope_tag)` in a 256-bit
-nullifier-tag SMT (`DirectoryFrame.insertM`), chains the verified statement into `history`, and
-returns all 17 bound outputs for `ClosingBook` lane 18 (`boundKey` head `23`).
--/
-
+/-! Two programs under one bound key. The only writer of issuer standing
+is a transaction with the issuer's ledger account as the second leg. The
+holder program verifies a hiding child against that standing and the
+venue's policy, consumes a tag, and updates the tally or the claims log.
+Both programs return zero gains and the entire lane-18 place. -/
 namespace PanZk.Zkvm.SolanaSquared.CredentialLeg
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemDsl
@@ -25,8 +19,14 @@ open PanZk.Zkvm.TransparentDuplex (realSponge)
 set_option autoImplicit false
 
 abbrev Wire := W .u64
+def tagCredDoor  : Word := 0x53535143444f5231#64  -- "SSQCDOR1"
+def tagCredWord  : Word := 0x5353514357524431#64  -- "SSQCWRD1"
+def tagCredVote  : Word := 0x53535143564f5431#64  -- "SSQCVOT1"
+def tagCredClaim : Word := 0x53535143434c4d31#64  -- "SSQCCLM1"
+def tagCredTally : Word := 0x53535143544c5931#64  -- "SSQCTLY1"
+def tagCredState : Word := 0x5353514353544131#64  -- "SSQCSTA1"
 
-def tagCredLeg : Word := 0x53535156434c4547#64  -- "SSQVCLEG"
+def wordEntryId : Nat := 0
 def entryId : Nat := 9
 
 /-- `"panzk-zkvm/uniform-blind-vc/v1"` (30 bytes) packed little-endian into 4 words (bytes 30..31 = 0). -/
@@ -50,94 +50,172 @@ def packContextM (binding : DW) : SemM (List Wire) := do
   let w7 ← shrW binding.d 16
   return [t0, t1, t2, w3, w4, w5, w6, w7]
 
-/-- Climb both 256-bit SMT trees on the same siblings, consuming one low bit per level. -/
-private def limbM (prior next : DW) (cursor : Wire) : List DW → SemM (DW × DW)
-  | [] => pure (prior, next)
-  | s :: rest => do
-    let side ← bit0W cursor
-    let a ← hashD (← muxD side s prior) (← muxD side prior s)
-    let b ← hashD (← muxD side s next) (← muxD side next s)
-    limbM a b (← shrW cursor 1) rest
+/-- Offsets below count *words*, twice the cell offsets in credential_door.rs.
+Both shapes start with tx, key, inst, nonce and slot. Words 24..59 open
+the six disclosed values, descriptor, issuer key, issuer account, poll
+scope, two capability roots and registry. The live root and day scope
+follow. The issuer and action tails differ. -/
+abbrev Header := Nat → Wire
 
-private def siblings (sibling : Nat → DW) (start : Nat) : List DW :=
-  (List.range 64).map (fun j => sibling (start + j))
+def block (x : Header) (i : Nat) : DW := ⟨x i, x (i+1), x (i+2), x (i+3)⟩
 
-/-- Consume an empty leaf at the full 256-bit index `hashD scope tag`. -/
-private def insertM (scope tag root z : DW) (sibling : Nat → DW) : SemM DW := do
-  requireW (← ~w (← eqDM scope z))
-  requireW (← ~w (← eqDM tag z))
-  let index ← hashD scope tag
-  requireW (← ~w (← eqDM index z))
-  let a ← limbM z index index.a (siblings sibling 0)
-  let b ← limbM a.1 a.2 index.b (siblings sibling 64)
-  let c ← limbM b.1 b.2 index.c (siblings sibling 128)
-  let d ← limbM c.1 c.2 index.d (siblings sibling 192)
-  sameD d.1 root
-  return d.2
-
-/-- Seventeen outputs of the bound account lane (`StateAbi ⟨4, 17⟩`), with both gains zero. -/
-private def resultM (post tx key inst : DW) (nonce slot zero : Wire) : SemM Wire := do
-  let root ← allocD post
-  let mut tail := zero
-  for x in ([zero, zero, zero] ++ tx.wires ++ [nonce, slot] ++ key.wires ++ inst.wires).reverse do
-    tail := (← consAllocW x tail).fromConsPtr
-  return (← consAllocW root.fromHashPtr tail).fromConsPtr
-
-/-- Heap layout (all `readD` offsets even):
-- cells `0..1`: `tx`, `2..3`: `account`, `4..5`: `inst`
-- cell `6`: `(nonce, slot)`, cell `7`: `(childBase, schemaId)`
-- cells `8..9`: `credDesc` (4-word `credential/verifier.desc` digest)
-- cells `10..11`: `issuerPkDigest` (pinned issuer key digest)
-- cells `12..13`: `history`, `14..15`: `tags`
-- cells `16..527`: `tagPath[256]` (256 DWs = 512 cells for `insertM`) -/
-def entryProg : SemM Wire := do
+def headerM (k : Nat) : SemM Header := do
   let zero ← constW 0#64
-  let z : DW := ⟨zero, zero, zero, zero⟩
-  let tx ← readD (← constW 0#64)
-  let account ← readD (← constW 2#64)
-  let inst ← readD (← constW 4#64)
-  let (nonce, slot) ← consReadW (← constW 6#64).toConsPtr
-  let (childBase, schemaId) ← consReadW (← constW 7#64).toConsPtr
-  let credDesc ← readD (← constW 8#64)
-  let issuerPk ← readD (← constW 10#64)
-  let history ← readD (← constW 12#64)
-  let tags ← readD (← constW 14#64)
-  -- 1. Pin terms (`dwAt 6`) and pre-state (`dwAt 2`)
-  requireW (← ~w (← eqDM credDesc z))
-  let terms ← chainM z [⟨← constW tagCredLeg, schemaId, zero, zero⟩, credDesc, issuerPk]
-  sameD terms (dwAt 6)
-  sameD (← hashD history tags) (dwAt 2)
-  -- 2. Verify `credential/verifier.desc` child via `TransparentMachine` region `0`
-  requireLtW zero childBase
-  let out ← childM childBase
-  sameD credDesc (← fourM (fun i => wordM out (0 + i)) 0)
-  -- Check pinned `issuer_pk_digest` (pub[4..8]), `schema_id` (pub[8]), and `slot ≤ eff_expiry` (pub[41])
-  sameD issuerPk (← fourM (fun i => wordM out (nameWords + i)) 4)
-  requireEqW schemaId (← wordM out (nameWords + 8))
-  let effExpiry ← wordM out (nameWords + 41)
-  requireLeW slot effExpiry
-  -- 3. Bind the 62-byte presentation context (`"panzk-zkvm/uniform-blind-vc/v1" || binding`)
-  let binding ← chainM z [inst, tx, account, ⟨nonce, slot, zero, zero⟩]
-  let ctxWords ← packContextM binding
-  for i in [0:8] do
-    requireEqW (ctxWords.getD i zero) (← wordM out (nameWords + 47 + i))
-  -- 4. Consume `(scope, scope_tag)` (pub[19..23], pub[23..27]) in the 256-bit tag SMT
-  let scope ← fourM (fun i => wordM out (nameWords + i)) 19
-  let scopeTag ← fourM (fun i => wordM out (nameWords + i)) 23
-  let mut pathArr : Array DW := #[]
-  for i in [0:256] do
-    pathArr := pathArr.push (← readD (← constW (BitVec.ofNat 64 (16 + 2 * i))))
-  let tags' ← insertM scope scopeTag tags z (fun i => pathArr[i]?.getD z)
-  -- 5. Chain all 47 public statement words into `history'` and commit `post = hashD history' tags'`
-  let mut stWords : Array Wire := #[]
-  for i in [0:47] do
-    stWords := stWords.push (← wordM out (nameWords + i))
-  let w := fun i => stWords[i]?.getD zero
-  let blocks := (List.range 12).map fun j => (⟨w (4 * j), w (4 * j + 1), w (4 * j + 2), w (4 * j + 3)⟩ : DW)
-  let fact ← chainM z blocks
-  let history' ← hashD history fact
-  let post ← hashD history' tags'
-  resultM post tx account inst nonce slot zero
+  let a := (← cellsM zero k).toArray
+  return fun i => a[i]?.getD zero
+
+def differentM (a b : DW) : SemM Unit := do
+  requireW (← ~w (← eqD a b))
+  pure ()
+
+def termsM (x : Header) (schema mask lo hi count poll : Wire) : SemM Unit := do
+  let zero ← constW 0#64
+  let z : DW := ⟨zero,zero,zero,zero⟩
+  differentM (block x 32) z
+  differentM (block x 36) z
+  differentM (block x 40) z
+  differentM (block x 44) z
+  requireLeW (← constW 2#64) count
+  requireLeW count (← constW 16#64)
+  requireLeW lo hi
+  let t ← chainM z [⟨← constW tagCredDoor, schema, mask, lo⟩, ⟨hi,count,poll,zero⟩,
+    block x 24, ⟨x 28,x 29,zero,zero⟩, block x 32, block x 36, block x 40,
+    block x 44, block x 48, block x 52, block x 56]
+  sameD t (dwAt 6)
+  pure ()
+
+def stateM (era count : Wire) (root scope tally claims tags : DW) : SemM DW := do
+  let zero ← constW 0#64
+  chainM ⟨zero,zero,zero,zero⟩ [⟨← constW tagCredState,era,count,zero⟩,
+    root,scope,tally,claims,tags]
+
+/-- Only standing may change. Same-era enrollments and revocations cannot
+reset the faucet window. Writes precede legs in tx_of, so putting the
+issuer *after* the door forces it to be a leg. Its ledger key must be a
+signature key at registration. The step verifies that signature and the
+issuer nonce. Commit both old and new issuer openings, leaving the door
+nonce and the counters out of the salt so intervening votes cannot
+invalidate a pending revocation. The book preserves all four other fields. -/
+def wordProg : SemM Wire := do
+  let x ← headerM 46
+  let zero ← constW 0#64
+  let z : DW := ⟨zero,zero,zero,zero⟩
+  termsM x (x 18) (x 19) (x 20) (x 21) (x 17) (x 22)
+  let pre ← stateM (x 14) (x 16) (block x 60) (block x 64) (block x 68) (block x 72) (block x 76)
+  sameD pre (dwAt 2)
+  requireLeW (x 14) (x 15)
+  differentM (block x 80) z
+  differentM (block x 84) z
+  differentM (block x 84) (block x 44)
+  let same ← eqW (x 14) (x 15)
+  sameD (block x 84) (← muxD same (block x 64) (block x 84))
+  let post ← stateM (x 15) (x 16) (block x 80) (block x 84) (block x 68) (block x 72) (block x 76)
+  let salt ← chainM z [⟨← constW tagCredWord,x 14,x 15,zero⟩,block x 4,
+    block x 60,block x 64,block x 80,block x 84]
+  sameD salt (block x 88)
+  let salted ← hashD salt z
+  let tx ← chainM z [salted, block x 4, block x 40]
+  sameD tx (block x 0)
+  DirectoryFrame.resultM post tx (block x 4) (block x 8) (x 12) (x 13) zero
+
+/-- Contiguous equality against the *returned* child stream. -/
+def expectM (p : Wire) (i : Nat) : List Wire → SemM Unit
+  | [] => pure ()
+  | a :: rest => do
+    requireEqW (← wordM p (nameWords + i)) a
+    expectM p (i+1) rest
+
+/-- Counters 0..15 count votes. Counter 16 counts claims. -/
+def bumpM (which : Wire) (i : Nat) (cur : Wire) : SemM Wire := do
+  let hit ← eqW which (← constW (BitVec.ofNat 64 i))
+  let next ← muxW hit (← addKW cur 1#64) cur
+  requireLeW cur next
+  return next
+
+def bumpFourM (which : Wire) (i : Nat) (d : DW) : SemM DW := do
+  return ⟨← bumpM which i d.a, ← bumpM which (i+1) d.b,
+    ← bumpM which (i+2) d.c, ← bumpM which (i+3) d.d⟩
+
+def tallyM (a b c d : DW) : SemM DW := do
+  let zero ← constW 0#64
+  chainM ⟨zero,zero,zero,zero⟩ [⟨← constW tagCredTally,zero,zero,zero⟩,a,b,c,d]
+
+def countM (x : Header) (which : Wire) : SemM DW := do
+  let a ← bumpFourM which 0 (block x 76)
+  let b ← bumpFourM which 4 (block x 80)
+  let c ← bumpFourM which 8 (block x 84)
+  let d ← bumpFourM which 12 (block x 88)
+  tallyM a b c d
+
+/-- Bind the choice/recipient before the tally/claims update. The wallet
+can prove before the batch has a slot. The scope and tag guard replay. -/
+def bindingM (x : Header) (vote : W .mask) : SemM DW := do
+  let zero ← constW 0#64
+  let z : DW := ⟨zero,zero,zero,zero⟩
+  let v ← chainM z [⟨← constW tagCredVote,x 19,x 92,zero⟩,block x 44]
+  let c ← chainM z [⟨← constW tagCredClaim,x 16,zero,zero⟩,block x 96,block x 64]
+  let action ← muxD vote v c
+  chainM z [block x 8,block x 4,action]
+
+/-- Return the only tag the caller can consume. In particular the prefix
+checks root, issuer, schema, epoch, mask, *all* six attributes and both
+range endpoints. Row 8 commits 4, [0,0,1,0,0,0], 18 and 150.
+The door capability is public and its registry is empty. Authorization
+is knowledge of the enrolled blind. This rule grants no delegated rights
+from leaf_holder [35..39] and does not authenticate a holder signature. -/
+def verifyM (x : Header) (scope cap binding : DW) : SemM DW := do
+  requireLtW (← constW 0#64) (x 14)
+  let out ← childM (x 14)
+  sameD (block x 32) (← fourM (fun i => wordM out (0 + i)) 0)
+  sameD (block x 60) (← fourM (fun i => wordM out (nameWords + i)) 0)
+  sameD (block x 36) (← fourM (fun i => wordM out (nameWords + i)) 4)
+  expectM out 8 [x 20,x 16,x 21,x 24,x 25,x 26,x 27,x 28,x 29,x 22,x 23]
+  sameD scope (← fourM (fun i => wordM out (nameWords + i)) 19)
+  sameD cap (← fourM (fun i => wordM out (nameWords + i)) 27)
+  sameD (block x 56) (← fourM (fun i => wordM out (nameWords + i)) 31)
+  requireLeW (x 13) (← wordM out (nameWords + 41))
+  expectM out 47 (← packContextM binding)
+  fourM (fun i => wordM out (nameWords + i)) 23
+
+def claimM (x : Header) (vote : W .mask) (tag : DW) : SemM DW := do
+  let zero ← constW 0#64
+  let entry ← chainM ⟨zero,zero,zero,zero⟩
+    [⟨← constW tagCredClaim,x 16,zero,zero⟩,block x 96,tag]
+  let updated ← hashD (block x 68) entry
+  muxD vote (block x 68) updated
+
+def entryProg : SemM Wire := do
+  let x ← headerM 562
+  let zero ← constW 0#64
+  let z : DW := ⟨zero,zero,zero,zero⟩
+  termsM x (x 20) (x 21) (x 22) (x 23) (x 18) (x 19)
+  let tally ← tallyM (block x 76) (block x 80) (block x 84) (block x 88)
+  let pre ← stateM (x 16) (x 17) (block x 60) (block x 64) tally (block x 68) (block x 72)
+  sameD pre (dwAt 2)
+  differentM (block x 60) z
+  -- kind 1 selects the poll and 2 the faucet. For a claim choice is zero.
+  let one ← constW 1#64
+  let vote ← eqW (x 15) one
+  requireEqW (x 15) (← muxW vote one (← constW 2#64))
+  requireLtW (x 92) (x 18)
+  let which ← muxW vote (x 92) (← constW 16#64)
+  let scope ← muxD vote (block x 44) (block x 64)
+  let cap ← muxD vote (block x 48) (block x 52)
+  differentM (← muxD vote scope (block x 96)) z
+  let binding ← bindingM x vote
+  let tag ← verifyM x scope cap binding
+  let tags ← DirectoryFrame.insertM scope tag (block x 72) z (fun i => block x (100 + 4*i))
+  let next ← countM x which
+  let claims ← claimM x vote tag
+  let count ← bumpM which 16 (x 17)
+  let post ← stateM (x 16) count (block x 60) (block x 64) next claims tags
+  DirectoryFrame.resultM post (block x 0) (block x 4) (block x 8) (x 12) (x 13) zero
+
+def wordBook : SemBook where
+  name := "credential_word"
+  hashKind := .turboShake12
+  rootMode := .arenaHashPtr
+  srcs := [SemM.regionC wordEntryId "credential_word_entry" 1 8 wordProg]
 
 def book : SemBook where
   name := "uniform_vc_leg"
@@ -158,13 +236,16 @@ theorem installed : IsMachine book := by
   have h := has_of book 10 (by decide) book_ids
   exact ⟨h 0 _ rfl, h 1 _ rfl, h 2 _ rfl, h 3 _ rfl, h 4 _ rfl, h 5 _ rfl, h 6 _ rfl, h 7 _ rfl, h 8 _ rfl⟩
 
-def emit (dest : String) : IO Unit := do
-  unless checkBookCosts book && checkUniqueRegionIds book && (chainedRegions book).isEmpty &&
-      book.srcs.any (fun src => src.regionId == entryId) &&
-      book.regions.all (fun r => decide (SemVmLinks.RegionWF book r)) do
-    throw (IO.userError "invalid uniform_vc_leg state book")
-  IO.FS.writeBinFile dest (encodeStateBook book abi)
+private def writeBook (b : SemBook) (entry : Nat) (dest : String) : IO Unit := do
+  unless checkBookCosts b && checkUniqueRegionIds b && (chainedRegions b).isEmpty &&
+      b.srcs.any (fun src => src.regionId == entry) &&
+      b.regions.all (fun r => decide (SemVmLinks.RegionWF b r)) do
+    throw (IO.userError s!"invalid {b.name} state book")
+  IO.FS.writeBinFile dest (encodeStateBook b abi)
 
-#assert_std_axioms packContextM entryProg book book_ids installed
+def emit (dest : String) := writeBook book entryId dest
+def emitWord (dest : String) := writeBook wordBook wordEntryId dest
+
+#assert_std_axioms packContextM entryProg wordProg wordBook book book_ids installed
 
 end PanZk.Zkvm.SolanaSquared.CredentialLeg

@@ -347,14 +347,20 @@ pub struct Book {
     moved: bool,
     /// The pieces minted and moved, without their proofs.
     pieces: Vec<Vec<u8>>,
-    /// What changed at the doors, and how many acts did it.
+    /// Every entry is published in execution order. Some update only
+    /// the separate bound account and need no directory seal.
     doors: Vec<crate::doors::Entry>,
+    publish_only: usize,
     acts: usize,
 }
 
 impl Book {
     pub fn is_empty(&self) -> bool {
-        !self.v2_expiry && self.v2_ops.is_empty() && !self.moved && self.letters.is_empty() && self.pieces.is_empty() && self.doors.is_empty()
+        !self.v2_expiry && self.v2_ops.is_empty() && !self.moved && self.letters.is_empty() && self.pieces.is_empty() && self.doors.len() == self.publish_only
+    }
+
+    pub fn has_published(&self) -> bool {
+        !self.is_empty() || !self.doors.is_empty()
     }
 
     fn room(&self) -> Result<(), String> {
@@ -398,6 +404,24 @@ impl Book {
         self.doors.push(e);
         self.acts += 1;
         Ok(told)
+    }
+
+    /// Record an already-validated door entry that also updates `names::account()` (e.g. gated-pool `bad` deposits).
+    pub(crate) fn push_door_entry(&mut self, e: crate::doors::Entry) -> Result<(), String> {
+        self.room()?;
+        self.doors.push(e);
+        self.acts += 1;
+        Ok(())
+    }
+
+    /// Record a bound L1-proved credential door entry for publication in `tape.far`
+    /// without mutating `names::account()` (so bound `directoryV2` coexists cleanly).
+    pub(crate) fn push_bound_door_entry(&mut self, e: crate::doors::Entry) -> Result<(), String> {
+        self.room()?;
+        self.doors.push(e);
+        self.publish_only += 1;
+        self.acts += 1;
+        Ok(())
     }
 
     /// Notes came to the shielded account at the places from `from` on.
@@ -534,7 +558,7 @@ impl Book {
 
     /// What of this goes into the batch's data: blocks of four words, of which the last ends in a mark and the number of words before the two.
     pub fn published(&self) -> Vec<Root> {
-        if self.is_empty() {
+        if !self.has_published() {
             return vec![];
         }
         let mut w = BinWriter::new();

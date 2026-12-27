@@ -1804,7 +1804,20 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         shown_to_l1: !o.custody,
         proved: None,
     };
-    let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key"))).transpose()?;
+    let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_keys(&keys_dir.join("issuer.key"))).transpose()?;
+    let has_cred_roots = {
+        let L1ExecutionKind::L1ZkProof { room, tree, .. } = &o.execution;
+        if room.contains(':') { tree.is_some() } else { crate::core::has_roots(crate::config::profile_named(PROFILE)?) }
+    };
+    let cred_pins = if issuer.is_some() && has_cred_roots {
+        Some((
+            hex::encode(crate::book::address_of(&crate::core::credential_descriptor()?.digest())),
+            hex::encode(crate::book::address_of(&crate::core::credential_word_descriptor()?.digest())),
+            hex::encode(crate::book::address_of(&crate::core::credential_leg_descriptor()?.digest())),
+        ))
+    } else {
+        None
+    };
     let (directory_toprf_key_commit_hex, directory_epoch, directory_lease, directory_receipt_roster_hex) = if o.directory {
         let dir_setup = deal_directory_committee(
             &keys_dir,
@@ -1888,7 +1901,18 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         bridged_mints: o.bridged_mints.clone(),
         genesis_markets: None,
         genesis_agent: None,
-        genesis_credentials: issuer.map(|issuer_pubkey_hex| crate::doors::DoorsConfig { issuer_pubkey_hex, gated_pool: o.gated_pool, region: 756, poll: Default::default() }),
+        genesis_credentials: issuer.as_ref().map(|(issuer_pubkey_hex, _, _)| crate::doors::DoorsConfig {
+            issuer_pubkey_hex: issuer_pubkey_hex.clone(),
+            gated_pool: o.gated_pool,
+            region: 756,
+            poll: Default::default(),
+            issuer_account_hex: None,
+            issuer_first_vk_hex: None,
+            issuer_vk_pop_hex: None,
+            cred_desc_hex: None,
+            word_shape_hex: None,
+            act_shape_hex: None,
+        }),
         directory_toprf_key_commit_hex,
         directory_epoch,
         directory_lease,
@@ -1902,6 +1926,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         two_gear: (o.two_gear && producers.is_some()).then(crate::config::TwoGear::default),
         producers,
     };
+    crate::doors::check_directory(&manifest, has_cred_roots)?;
     let chain = manifest.name_ledger()?;
     // L1 is shown what private notes and their pool do where it checks proofs. A vault can be frozen, and then an
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
@@ -1970,6 +1995,32 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         None => None,
     };
     let mut accounts = crate::names::genesis();
+    if let (Some((issuer_pubkey_hex, issuer_acct, issuer_first)), Some(cfg)) = (&issuer, manifest.genesis_credentials.as_mut()) {
+        if let Some((cred_desc_hex, word_shape_hex, act_shape_hex)) = &cred_pins {
+            let issuer_vk_mldsa = panzk_zkvm::tab::PqVerifierKey::mldsa44(
+                hex::decode(issuer_pubkey_hex).map_err(|e| format!("issuer pubkey hex: {e}"))?,
+            )
+            .map_err(|e| format!("issuer pubkey: {e:?}"))?;
+            let issuer_pk = panzk_zkvm::solana_squared::shielded_note::words(
+                &panzk_zkvm::uniform_blind_vc::issuer_pk_digest(&issuer_vk_mldsa),
+            );
+            let pop_digest = crate::doors::issuer_vk_pop_digest(issuer_acct, &issuer_pk, &chain.instance());
+            let pop_sig = issuer_first
+                .sign(crate::doors::ISSUER_POP_LEAF, &pop_digest)
+                .ok_or("issuer step key proof-of-possession failed")?;
+            cfg.issuer_account_hex = Some(hex::encode(crate::book::address_of(issuer_acct)));
+            cfg.issuer_first_vk_hex = Some(hex::encode(crate::book::address_of(&issuer_first.vk())));
+            cfg.issuer_vk_pop_hex = Some(hex::encode(pop_sig.to_bytes()));
+            cfg.cred_desc_hex = Some(cred_desc_hex.clone());
+            cfg.word_shape_hex = Some(word_shape_hex.clone());
+            cfg.act_shape_hex = Some(act_shape_hex.clone());
+        }
+        let doors_env = crate::doors::DoorsEnv::of(cfg, &chain.instance(), pool.as_ref().map(|p| dsig_solana_wire::claim_run::dg(&crate::config::decode_hex_exact::<32>("notes_address_hex", &p.notes_address_hex).unwrap())).as_ref())?;
+        if let Some(bound) = &doors_env.bound {
+            accounts.push((*issuer_acct, panzk_zkvm::solana_squared::step::account(&issuer_first.vk(), &crate::doors::ISSUER_FRESH)));
+            accounts.push(bound.genesis_account());
+        }
+    }
     if let Some(p) = &pool {
         accounts.extend(genesis_pool(p, markets.as_ref(), faucet, chain.instance())?);
     }

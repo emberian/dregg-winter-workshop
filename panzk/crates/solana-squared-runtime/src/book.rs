@@ -305,10 +305,14 @@ impl Env {
         env.proved = false;
         env.venues = false;
         env.room = None;
+        if let Some(d) = &mut env.doors {
+            d.bound = None;
+        }
         env
     }
 
     pub fn new(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
+        doors::check_directory(m, m.execution.takes_roots())?;
         let of = m.step_chain()?;
         let mut world = World::default();
         world.add_step(of);
@@ -364,7 +368,19 @@ impl Env {
             drawn: None,
             solana,
             doors: match &m.genesis_credentials {
-                Some(c) => Some(DoorsEnv::of(c, &of.instance(), pool.as_ref().map(|p| p.notes).as_ref())?),
+                Some(c) => {
+                    let doors_env = DoorsEnv::of(c, &of.instance(), pool.as_ref().map(|p| p.notes).as_ref())?;
+                    if let Some(b) = &doors_env.bound {
+                        let gen_ledger = m.genesis_ledger()?;
+                        let issuer_ok = gen_ledger.get(&b.issuer_acct).and_then(Account::as_vk).is_some_and(|v| {
+                            v.vk == wide(&b.issuer_first_vk) && v.commitment == wide(&doors::ISSUER_FRESH)
+                        });
+                        if !issuer_ok {
+                            return Err("genesis ledger issuer account does not match the pinned signature key".into());
+                        }
+                    }
+                    Some(doors_env)
+                }
                 None => None,
             },
             pool,
@@ -1861,13 +1877,23 @@ impl DeskState {
             return Err("the data of an account is not the ledger's".into());
         }
         let closed = match &env.doors {
-            Some(e) => Doors::new(e)?.digest(e),
+            Some(e) => Doors::new(e)?.names_digest(e),
             None => doors::NONE,
         };
         if self.names.v2.setup.as_ref().is_some_and(|s| s.authority != env.naming_authority)
             || self.names.v2.check_manifest_pins(&env.directory_pins).is_err()
             || self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.doors_digest(env), &closed, &env.inst, &self.ledger) {
             return Err("the directory of names, the studio or the doors are not the ledger's".into());
+        }
+        if let (Some(e), Some(d)) = (&env.doors, &self.doors)
+            && let Some(b) = &e.bound
+        {
+            let ok = self.ledger.get(&b.account).and_then(Account::as_vk).is_some_and(|v| {
+                v.vk == wide(&b.key.bound_vk()) && v.commitment == wide(&d.leg_commitment(b))
+            });
+            if !ok {
+                return Err("the bound credential door account is not the ledger's".into());
+            }
         }
         if env.solana.is_some() {
             for n in 0..child::MOST {
@@ -1961,7 +1987,7 @@ impl DeskState {
 
     /// What the directory's account has of the doors.
     pub(crate) fn doors_digest(&self, env: &Env) -> [u8; 32] {
-        self.doors.as_ref().zip(env.doors.as_ref()).map_or(doors::NONE, |(d, e)| d.digest(e))
+        self.doors.as_ref().zip(env.doors.as_ref()).map_or(doors::NONE, |(d, e)| d.names_digest(e))
     }
 
     /// The Solana account at `k`, where `ledger` is the one this state goes with: `None` where nothing is.
@@ -2072,7 +2098,8 @@ impl DeskState {
         }
         let same_doors = match (doors, &other.doors) {
             (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || self.doors_digest(env) == other.doors_digest(env),
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b)
+                || env.doors.as_ref().is_some_and(|e| a.digest(e) == b.digest(e)),
             _ => false,
         };
         if !same_doors { return Err("doors"); }
@@ -2762,6 +2789,12 @@ pub(crate) struct Work {
     /// leaving a `None` placeholder on `prove == false` (such as bound-proof dark ladder
     /// sweeps), keeping `Work::fits` and `finish_proofs` identical across both paths.
     recursive: bool,
+    /// Number of `requires_first()` program claims (e.g. bound credential actions) already
+    /// appended to `batch`, tracked identically on `prove == true` and `prove == false`.
+    first_programs: usize,
+    /// Execute each door transition where it appears. Keep its witness
+    /// at that claim index for the producer to prove after assembly.
+    pending_doors: Vec<(usize, Arc<doors::BoundDoorPrepared>)>,
 }
 
 /// With whom the grains cross that a batch's orders of the flow curve do not have of each other.
@@ -3002,7 +3035,7 @@ impl Work {
         let (pool, markets) = (records.pool.len(), records.markets.len());
         (self.state.svm, self.state.records) = (svm, records);
         let (history, book, unsigned) = (self.history.clone(), self.book.clone(), self.unsigned.clone());
-        let (proofs, gone, recursive) = (self.proofs.len(), self.gone.len(), self.recursive);
+        let (proofs, gone, recursive, first_programs, pending) = (self.proofs.len(), self.gone.len(), self.recursive, self.first_programs, self.pending_doors.len());
         let result = f(self);
         if result.is_err() {
             for (key, old) in self.svm_undo.drain(..).rev() {
@@ -3014,7 +3047,8 @@ impl Work {
             self.state.records.pool.truncate(pool);
             self.state.records.markets.truncate(markets);
             (state.svm, state.records) = (std::mem::take(&mut self.state.svm), std::mem::take(&mut self.state.records));
-            (self.state, self.history, self.book, self.unsigned, self.recursive) = (state, history, book, unsigned, recursive);
+            (self.state, self.history, self.book, self.unsigned, self.recursive, self.first_programs) = (state, history, book, unsigned, recursive, first_programs);
+            self.pending_doors.truncate(pending);
             self.proofs.truncate(proofs);
             self.gone.truncate(gone);
         } else {
@@ -3043,9 +3077,16 @@ impl Work {
     pub(crate) fn isolated<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let alone = Batch::new(*self.batch.instance(), self.batch.ledger());
         let batch = std::mem::replace(&mut self.batch, alone);
-        let (proofs, gone, unsigned, recursive) = (std::mem::take(&mut self.proofs), std::mem::take(&mut self.gone), self.unsigned.take(), std::mem::replace(&mut self.recursive, false));
+        let (proofs, gone, unsigned, recursive, first_programs, pending_doors) = (
+            std::mem::take(&mut self.proofs),
+            std::mem::take(&mut self.gone),
+            self.unsigned.take(),
+            std::mem::replace(&mut self.recursive, false),
+            std::mem::replace(&mut self.first_programs, 0),
+            std::mem::take(&mut self.pending_doors),
+        );
         let result = self.with_state(|w| Err::<(), _>(f(w))).unwrap_err();
-        (self.batch, self.proofs, self.gone, self.unsigned, self.recursive) = (batch, proofs, gone, unsigned, recursive);
+        (self.batch, self.proofs, self.gone, self.unsigned, self.recursive, self.first_programs, self.pending_doors) = (batch, proofs, gone, unsigned, recursive, first_programs, pending_doors);
         result
     }
 
@@ -3063,6 +3104,12 @@ impl Work {
             self.unsigned = self.not_signed(t);
         }
         self.batch.transaction(t).map_err(why)?;
+        for p in &proofs {
+            if let Some(Proof::Proven(call)) = p && call.requires_first() {
+                self.first_programs += 1;
+                self.recursive = true;
+            }
+        }
         self.proofs.extend(proofs);
         if self.proofs.len() != self.batch.claims().len() {
             return Err(format!("{} proof slots for {} claims", self.proofs.len(), self.batch.claims().len()));
@@ -3514,6 +3561,13 @@ impl Work {
                             if !env.proved || env.code_below().is_err() {
                                 return Err("the vault takes no program proofs".into());
                             }
+                            if env.doors.as_ref().and_then(|d| d.bound.as_ref()).is_some_and(|b| b.account == l.account) {
+                                return Err("credential door updates must go through /credentials".into());
+                            }
+                            let proof = l.proof()?;
+                            if let Proof::Proven(call) = &proof && call.requires_first() {
+                                return Err("credential action proofs must go through /credentials".into());
+                            }
                             if l.lamports != 0 || l.amount != 0 || *fee != 0 {
                                 let v = vk_account(self.batch.ledger(), &l.account)?;
                                 let moves = Moves { lamports: l.lamports, asset: l.asset, amount: l.amount };
@@ -3523,7 +3577,7 @@ impl Work {
                                     return Err("payment for another program transition".into());
                                 }
                             }
-                            proofs.push(l.proof()?);
+                            proofs.push(proof);
                             Auth::Claimed
                         }
                         AcrossProof::ShieldedPay(note_pays) => {
@@ -4111,10 +4165,75 @@ impl Work {
             }
             MempoolAction::Door { act } => {
                 let e = env.doors.as_ref().ok_or("this network has no credentials")?;
+                if env.proved && e.bound.is_some() {
+                    return self.apply_credential(env, act);
+                }
                 self.book.door(self.state.doors.as_mut().ok_or("this network has no credentials")?, e, act)
             }
             MempoolAction::ReserveBlindTicket { .. } | MempoolAction::SubmitBlindOrder { .. } => Err("not an action of the ledger".into()),
         }
+    }
+
+    /// Apply the word or presentation now, including in an opened ticket.
+    /// A later spend must see the issuer standing at its own position.
+    fn apply_credential(&mut self, env: &Env, act: &doors::DoorAct) -> Result<Value, String> {
+        if !env.proved || env.code_below().is_err() {
+            return Err("bound credential doors require a proof-settled network with recursive roots".into());
+        }
+        let e = env.doors.as_ref().ok_or("this network has no credentials")?;
+        let b = e.bound.as_ref().ok_or("this network has no bound credential door")?;
+        if !e.has_proved_credentials(self.batch.ledger()) {
+            return Err("credential door account is not bound to its pinned verifying key".into());
+        }
+        let acc = vk_account(self.batch.ledger(), &b.account)?;
+        let nonce = acc.nonce;
+        let slot = self.slot();
+        let cred_desc = crate::core::credential_descriptor()?;
+        let cur_doors = self.state.doors.as_ref().ok_or("this network has no credentials")?;
+        let mut next_doors = Doors::clone(cur_doors);
+        let (entry, told, prepared) = next_doors.act_bound(e, b, act, env.inst, nonce, slot, &cred_desc)?;
+        match &prepared {
+            doors::BoundDoorPrepared::Word(cand, auth) => {
+                if let (Some(next_vk_hex), Some(change_sig_hex)) = (&auth.next_vk_hex, &auth.change_sig_hex) {
+                    let next_vk = key_of(&decode_hex_exact::<32>("next_vk_hex", next_vk_hex)?);
+                    let change_sig = Signature::from_bytes(&unhex("change_sig_hex", change_sig_hex)?)
+                        .ok_or("malformed issuer step key rotation signature")?;
+                    self.batch.change_key(b.issuer_acct, next_vk, change_sig).map_err(why)?;
+                } else if auth.next_vk_hex.is_some() || auth.change_sig_hex.is_some() {
+                    return Err("incomplete issuer step key rotation fields".into());
+                }
+                let sig = Signature::from_bytes(&unhex("signature_hex", &auth.signature_hex)?)
+                    .ok_or("malformed issuer word step signature")?;
+                let legs = vec![
+                    StepLeg { key: b.account, commitment: cand.after.commitment(), moves: Moves::lamports(0), auth: Auth::Claimed },
+                    StepLeg { key: b.issuer_acct, commitment: doors::ISSUER_FRESH, moves: Moves::lamports(0), auth: Auth::SignedUntil(sig, auth.until) },
+                ];
+                self.run_shown(&Transaction { salt: cand.salt, legs, ..Transaction::default() }, vec![None])?;
+                self.run_check()?;
+            }
+            doors::BoundDoorPrepared::Act(cand, salt) => {
+                let legs = vec![
+                    StepLeg { key: b.account, commitment: cand.after.commitment(), moves: Moves::lamports(0), auth: Auth::Claimed },
+                ];
+                if self.first_programs != 0 {
+                    return Err(format!("{NO_ROOM} for more than one credential action in a batch: send it for the next batch"));
+                }
+                self.run_shown(&Transaction { salt: *salt, legs, ..Transaction::default() }, vec![None])?;
+                self.first_programs += 1;
+            }
+        }
+        self.mark_recursive();
+        let idx = self.batch.claims().len().checked_sub(1).ok_or("missing credential claim")?;
+        self.pending_doors.push((idx, Arc::new(prepared)));
+        let touches_pool_sets = e.pool.is_some()
+            && matches!(&entry, doors::Entry::Word(w) if !w.bad.is_empty());
+        if touches_pool_sets {
+            self.book.push_door_entry(entry)?;
+        } else {
+            self.book.push_bound_door_entry(entry)?;
+        }
+        self.state.doors = Some(Arc::new(next_doors));
+        Ok(told)
     }
 
     /// Trade `asked` with the pool of one-time keys, and what each is paid. The orders' legs are before the pool's, as the proof that takes them in has them ([`crate::core::inside`]).
@@ -4147,6 +4266,9 @@ impl Work {
     /// Whether one proof takes this batch, with what it leaves of its names at its end.
     fn fits(&mut self, env: &Env) -> Result<(), String> {
         env.checked(|| {
+            if self.first_programs > 1 {
+                return Err(format!("{NO_ROOM} for more than one credential action in a batch: send it for the next batch"));
+            }
             // Retain the measurement before the temporary seal. The next
             // action then extends this prefix even when names are present.
             if env.venues {
@@ -4165,7 +4287,8 @@ impl Work {
             }
             env.has_room(&mut self.batch, 0)?;
             if self.book.is_empty() {
-                return Ok(());
+                let extra = self.book.published().len();
+                return if extra == 0 || env.room.is_none() { Ok(()) } else { env.has_room(&mut self.batch, extra) };
             }
             let doors = self.state.doors_digest(env);
             // A preview always rolls back, including when the sealed batch fits.
@@ -4719,7 +4842,7 @@ impl Draft {
         }
         let opening_fees = batch.ledger().fees;
         let inbox = state.ledger.inbox;
-        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None, recursive: false };
+        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None, recursive: false, first_programs: 0, pending_doors: vec![] };
         let slot = w.slot();
         w.book.unfinished(&mut w.state.names, inbox);
         w.book.expire(&w.state.names, slot);
@@ -4958,7 +5081,6 @@ impl Draft {
             }
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { act: MarketAct::Order { .. } } if env.proved => self.order(env, &item.action, Some(self.results.len())).map(Step::Order),
             MempoolAction::FissionOrder { .. } => self.trade(env, &item.action, Some(self.results.len())).map(Step::Trade),
-            // They move nothing in the ledger until the batch ends.
             a @ (MempoolAction::Name { .. } | MempoolAction::NameLetter { .. } | MempoolAction::Piece { .. } | MempoolAction::Door { .. }) => {
                 let told = self.w.try_append(|w| {
                     let told = w.act(env, a, Beside::default())?;
@@ -5646,6 +5768,34 @@ impl Draft {
                 *slot = r;
             }
         }
+    }
+
+    /// Proof construction may be delayed. The state change and its
+    /// position in the transaction tape were fixed by apply_credential.
+    fn prove_doors(&mut self, env: &Env) -> Result<(), String> {
+        use panzk_zkvm::solana_squared::step::closing::{
+            ProgramCall, ProvenLeg, credential_door::{credential_act_program, credential_word_program},
+        };
+        if self.w.pending_doors.is_empty() { return Ok(()); }
+        let b = env.doors.as_ref().and_then(|e| e.bound.as_ref()).ok_or("no bound credential door")?;
+        for (idx, prepared) in std::mem::take(&mut self.w.pending_doors) {
+            let claim = self.w.batch.claims().get(idx).ok_or("missing credential claim")?;
+            let entropy = address_of(&claim.digest(&env.inst).ok_or("missing credential claim digest")?);
+            let (desc, expected, proof) = match prepared.as_ref() {
+                doors::BoundDoorPrepared::Word(cand, _) =>
+                    (crate::core::credential_word_descriptor()?, b.word_shape, cand.prove(credential_word_program(), entropy)),
+                doors::BoundDoorPrepared::Act(cand, _) =>
+                    (crate::core::credential_leg_descriptor()?, b.act_shape, cand.prove(credential_act_program(), entropy)),
+            };
+            if desc.digest() != expected {
+                return Err("unrecognized credential proof key".into());
+            }
+            let leg = ProvenLeg { key: b.key.clone(), shape: (*desc).clone(), proof: proof.map_err(why)? };
+            let call = ProgramCall::from_node_bytes(&leg.node_bytes().map_err(why)?)?;
+            call.check_node(&env.inst, claim)?;
+            self.w.set_proof(idx, Proof::Proven(Box::new(call)));
+        }
+        Ok(())
     }
 
     /// What the house does next in this batch, if anything.
@@ -6596,6 +6746,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     });
     d.trade_proved(env, prove);
     d.trade_ladders(env, prove);
+    if prove { d.prove_doors(env)?; }
     d.trade_venues(env, prove);
     let told = std::mem::take(&mut d.results);
     results
@@ -6606,12 +6757,15 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         .for_each(|((r, _), t)| *r = t);
 
     let (deposits, flow_paid, flow_owed) = (d.deposits, d.flow_paid, d.flow_owed);
-    let Work { history, mut batch, proofs, mut state, gone, book, recursive, .. } = d.w;
+    let Work { history, mut batch, proofs, mut state, gone, book, recursive, first_programs, .. } = d.w;
     let doors = state.doors_digest(env);
     book.seal(&mut state.names, &state.studio, &doors, &mut batch, pre.seq)?;
     let mut tape = batch.proving_tape();
     // The run is given them with the rest of its advice, and nothing in the tape points to them.
     let accounts = accounts_beside(&tape, &state.svm, &gone)?;
+    if first_programs > 1 {
+        return Err("at most one credential action proof per batch".into());
+    }
     // The recovery readers locate names and account images from the end.
     // Keep those trailers last. Recursive jobs use the ordinary step tape.
     let proofs = finish_proofs(prove, env.venues, recursive, &mut tape, proofs)?;
@@ -6637,6 +6791,9 @@ fn finish_proofs(prove: bool, venues: bool, recursive: bool, tape: &mut ProvingT
             .ok_or_else(|| "missing proof for a claim".to_string())?;
         if proofs.len() != tape.claims.len() {
             return Err(format!("{} proofs for {} claims", proofs.len(), tape.claims.len()));
+        }
+        if proofs.iter().filter(|p| matches!(p, Proof::Proven(c) if c.requires_first())).count() > 1 {
+            return Err("at most one credential action proof per batch".into());
         }
         // `Proof::ProvedPool` is the only `is_taken_in` variant that becomes `None` on
         // `prove == false` without setting `Work::recursive`; `core::inside` requires a

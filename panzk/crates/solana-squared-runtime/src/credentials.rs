@@ -18,18 +18,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
-use panzk_zkvm::solana_squared::credentials::{Admission, Issuer, Refused};
-use panzk_zkvm::solana_squared::step::Root;
+use dsig_solana_wire::ledger_run::{next_first, place_of};
+use panzk_zkvm::solana_squared::credentials::{Admission, Issuer, Refused, scope_id};
+use panzk_zkvm::solana_squared::shielded_note::words;
+use panzk_zkvm::solana_squared::step::claims::Claim as StepClaim;
+use panzk_zkvm::solana_squared::step::closing::credential_door;
+use panzk_zkvm::solana_squared::step::{self, CHOICES, Moves, Root, due};
 use panzk_zkvm::tab::PqVerifierKey;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::book::unhex;
+use crate::book::{address_of, unhex};
 use crate::claims;
 use crate::markets::MarketAct;
 use crate::config::{NetworkManifest, RoleConfig, decode_hex_exact, load_secret_32, write_secret_0600};
-use crate::doors::{Attributes, DoorAct, MOST_BAD, MOST_PEOPLE, SCHEMA, Told, Word};
+use crate::doors::{Attributes, DoorAct, ISSUER_FRESH, ISSUER_POP_LEAF, IssuerWordAuth, MOST_BAD, MOST_PEOPLE, SCHEMA, Told, ToldBound, Word, issuer_step_keys};
 use crate::net::Num;
 use crate::wire::MempoolAction;
 
@@ -117,9 +121,24 @@ impl Journal {
 
 // --- The issuer ---
 
+/// Persisted in-flight signed `credential_word` action for one one-time `issuer_nonce`.
+/// Retries at the same `issuer_nonce` reuse this exact signed action so a one-time leaf
+/// never signs two distinct digests even if enrollments arrive or slots advance mid-flight.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingWord {
+    issuer_nonce: u64,
+    door_era: u64,
+    door_cred_root: Hash,
+    door_faucet_scope: Hash,
+    word_hex: String,
+    issuer_auth: IssuerWordAuth,
+}
+
 /// The issuer as its node keeps it. `day` is the Unix day, which is the issuer's era.
 pub struct Office {
     issuer: Issuer,
+    /// Raw 32-byte issuer seed, used to sign on-ledger `issuer_acct` one-time legs for `credential_word`.
+    secret: [u8; 32],
     /// What each of its people gave of the blinding factor.
     holds: Vec<Hash>,
     /// The places of notes that the operator holds bad.
@@ -128,14 +147,34 @@ pub struct Office {
     /// The operator's commands, and how many of them were carried out.
     orders: PathBuf,
     done: usize,
+    /// Durable path holding the last unsigned-off bound word at the current `issuer_nonce`.
+    pending_path: PathBuf,
+    pending_word: Option<PendingWord>,
 }
 
 impl Office {
     pub fn open(c: &CredentialsConfig, day: u64) -> Result<Self, String> {
         std::fs::create_dir_all(&c.dir).map_err(|e| format!("{}: {e}", c.dir.display()))?;
         let (journal, entries) = Journal::open(&c.dir.join("journal"))?;
-        let issuer = Issuer::new(load_secret_32(&c.issuer_key_file)?, SCHEMA, day)?;
-        let mut o = Office { issuer, holds: vec![], bad: vec![], journal, orders: c.dir.join("operator"), done: 0 };
+        let secret = load_secret_32(&c.issuer_key_file)?;
+        let issuer = Issuer::new(secret, SCHEMA, day)?;
+        let pending_path = c.dir.join("pending-word.json");
+        let pending_word = match std::fs::read(&pending_path) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", pending_path.display()))?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", pending_path.display())),
+        };
+        let mut o = Office {
+            issuer,
+            secret,
+            holds: vec![],
+            bad: vec![],
+            journal,
+            orders: c.dir.join("operator"),
+            done: 0,
+            pending_path,
+            pending_word,
+        };
         for e in entries {
             match e {
                 Entry::Enrolled { attrs, hold } => {
@@ -203,6 +242,132 @@ impl Office {
         }
         let list = self.issuer.leaves();
         Word::next(&mut self.issuer, at, inst, &list, &self.bad)
+    }
+
+    /// Sign the co-signed `issuer_acct` one-time step leg for `credential_word` when `at.bound` is present.
+    pub fn sign_word_auth(&self, tb: &ToldBound, inst: &Root, new_era: u64, new_root: &Hash) -> Result<IssuerWordAuth, String> {
+        let new_faucet_scope = scope_id(&tb.faucet_venue, b"faucet", new_era);
+        let door_acct = words(&tb.door_account);
+        let issuer_acct = words(&tb.issuer_account);
+        let salt = credential_door::word_salt(
+            door_acct,
+            tb.door_era,
+            new_era,
+            words(&tb.door_cred_root),
+            words(&tb.door_faucet_scope),
+            words(new_root),
+            words(&new_faucet_scope),
+        );
+        let tx = credential_door::word_tx(door_acct, issuer_acct, salt);
+        let cur_vk = words(&tb.issuer_vk);
+        let now = (0..CHOICES)
+            .map(|c| issuer_step_keys(&self.secret, tb.issuer_nonce, c))
+            .find(|k| k.vk() == cur_vk)
+            .ok_or("issuer step account is not under a key of this issuer")?;
+        // Long validity window (far < 2^53 in `leg_how`) so a persisted pending Word
+        // cannot expire before landing across stalls or restarts; replay is prevented
+        // by `issuer_acct`'s one-time nonce advancing on commit.
+        let until = tb.slot.saturating_add(1_000_000);
+        let (signer, auth_nonce, next_vk_hex, change_sig_hex) = if due(tb.issuer_nonce) {
+            let next_nonce = next_first(tb.issuer_nonce).ok_or("issuer step account generation exhausted")?;
+            let next_key = issuer_step_keys(&self.secret, next_nonce, 0);
+            let next_vk = next_key.vk();
+            let change_sig = now
+                .changes(&issuer_acct, &next_vk, tb.issuer_nonce, inst)
+                .ok_or("issuer step account has no change of key left")?;
+            (
+                next_key,
+                next_nonce,
+                Some(hex::encode(address_of(&next_vk))),
+                Some(hex::encode(change_sig.to_bytes())),
+            )
+        } else {
+            (now, tb.issuer_nonce, None, None)
+        };
+        if place_of(auth_nonce) >= ISSUER_POP_LEAF {
+            return Err("issuer step account leaf reserved for genesis proof-of-possession".into());
+        }
+        let leg = StepClaim::Leg {
+            tx,
+            key: issuer_acct,
+            commitment: ISSUER_FRESH,
+            moves: Moves::lamports(0),
+            before: ISSUER_FRESH,
+            vk: signer.vk(),
+            nonce: auth_nonce,
+            slot: until,
+        };
+        let digest = leg.digest(inst).ok_or("issuer word leg digest")?;
+        let sig = signer.sign(auth_nonce, &digest).ok_or("issuer step account signature exhausted")?;
+        Ok(IssuerWordAuth { until, signature_hex: hex::encode(sig.to_bytes()), next_vk_hex, change_sig_hex })
+    }
+
+    fn save_pending(&mut self, pending: Option<PendingWord>) -> Result<(), String> {
+        match &pending {
+            Some(p) => {
+                let bytes = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+                let tmp = self.pending_path.with_extension("json.tmp");
+                let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)
+                    .map_err(|e| format!("{}: {e}", tmp.display()))?;
+                f.write_all(&bytes).and_then(|()| f.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                std::fs::rename(&tmp, &self.pending_path).map_err(|e| format!("{}: {e}", self.pending_path.display()))?;
+                if let Some(dir) = self.pending_path.parent() {
+                    let _ = File::open(dir).and_then(|d| d.sync_all());
+                }
+            }
+            None => match std::fs::remove_file(&self.pending_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", self.pending_path.display())),
+            },
+        }
+        self.pending_word = pending;
+        Ok(())
+    }
+
+    /// Build a complete `DoorAct::Word` (including `issuer_auth` on bound L1-proved doors).
+    /// On a bound door, retries at the same `issuer_nonce` reuse the persisted signed `Word`
+    /// so no one-time leaf ever signs two distinct digests.
+    pub fn next_act(&mut self, at: &Told, inst: &Root, day: u64) -> Result<Option<DoorAct>, String> {
+        if let Some(tb) = &at.bound {
+            if let Some(p) = self.pending_word.clone() {
+                if tb.issuer_nonce > p.issuer_nonce {
+                    self.save_pending(None)?;
+                } else if tb.issuer_nonce == p.issuer_nonce {
+                    if (p.door_era, p.door_cred_root, p.door_faucet_scope)
+                        == (tb.door_era, tb.door_cred_root, tb.door_faucet_scope)
+                    {
+                        return Ok(Some(DoorAct::Word {
+                            word_hex: p.word_hex,
+                            issuer_auth: Some(p.issuer_auth),
+                        }));
+                    }
+                    return Err("bound door state moved without advancing issuer_nonce; refusing to re-sign one-time leaf".into());
+                } else {
+                    return Err("ledger issuer_nonce is behind persisted pending word; refusing to re-sign one-time leaf".into());
+                }
+            }
+        }
+        let Some(w) = self.next(at, inst, day)? else {
+            return Ok(None);
+        };
+        let word_hex = hex::encode(w.to_bytes());
+        let issuer_auth = match &at.bound {
+            Some(tb) => {
+                let auth = self.sign_word_auth(tb, inst, w.era, &w.root)?;
+                self.save_pending(Some(PendingWord {
+                    issuer_nonce: tb.issuer_nonce,
+                    door_era: tb.door_era,
+                    door_cred_root: tb.door_cred_root,
+                    door_faucet_scope: tb.door_faucet_scope,
+                    word_hex: word_hex.clone(),
+                    issuer_auth: auth.clone(),
+                }))?;
+                Some(auth)
+            }
+            None => None,
+        };
+        Ok(Some(DoorAct::Word { word_hex, issuer_auth }))
     }
 }
 
@@ -317,8 +482,8 @@ impl Desk {
     /// What the issuer has to say to a ledger that has `at` of it.
     pub(crate) async fn next(&self, at: Told) -> Result<Option<MempoolAction>, String> {
         let inst = self.inst;
-        let w = self.with(move |o| o.next(&at, &inst, today())).await?;
-        Ok(w.map(|w| MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(w.to_bytes()) } }))
+        let act = self.with(move |o| o.next_act(&at, &inst, today())).await?;
+        Ok(act.map(|act| MempoolAction::Door { act }))
     }
 
     /// Whether there is a faucet for claims.
@@ -439,6 +604,14 @@ pub(crate) fn issuer_key(file: &Path) -> Result<String, String> {
     }
     let PqVerifierKey::MlDsa44 { public_key } = Issuer::new(load_secret_32(file)?, SCHEMA, 0)?.key() else { unreachable!("an issuer signs with ML-DSA-44") };
     Ok(hex::encode(public_key))
+}
+
+/// Both the issuer's ML-DSA-44 public key hex and its dedicated on-ledger step account `(account, first_keys)`.
+pub(crate) fn issuer_keys(file: &Path) -> Result<(String, Root, step::Keys), String> {
+    let pk_hex = issuer_key(file)?;
+    let secret = load_secret_32(file)?;
+    let (acct, first) = crate::doors::issuer_account(&secret);
+    Ok((pk_hex, acct, first))
 }
 
 pub fn run(cmd: CredentialsCmd) -> Result<(), String> {

@@ -4,8 +4,8 @@
 //!
 //! **Who checks.** A claim, a vote and an admission to the gated pool are actions of a batch, and whoever makes the batch again checks each of them by this state: every producer,
 //! every member of the committee and every node that follows. A batch that let somebody in whom the policy does not let in has another header than theirs, and gets no certificate.
-//! So a credential acts once in a scope whichever node it goes to, though the book of a day that is over is forgotten (Lean `CredentialLedger.tag_once_in_history`, `day_sybil_bound`). L1's proof does not speak of admissions: it says what
-//! [`crate::names`] says of the directory.
+//! So a credential acts once in a scope whichever node it goes to, though the book of a day that is over is forgotten (Lean `CredentialLedger.tag_once_in_history`, `day_sybil_bound`).
+//! On proof-settled networks with recursive roots, the credential door is a dedicated two-shape bound account (`credential_word` + `credential_leg`, `SSQREG01`) discharged through `ClosingBook` lane 18 (`ProofMode::L1Proof`), so L1's proof verifies every issuer update, poll vote, and faucet claim.
 //!
 //! **Where the root is.** The digest of all of it ([`Doors::digest`]) is in the state of the directory's account, beside the names and the studio, so a state that somebody hands on
 //! is checked against the ledger. Of the clean set only the places that are not clean are in it: the notes are the shielded account's.
@@ -21,21 +21,31 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
+use dsig_solana_wire::ledger_run::{GENERATION, ZERO, compress};
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
+use panzk_zkvm::solana_squared::Account;
 use panzk_zkvm::solana_squared::credentials::{
-    Admission, CredentialPolicy, Innocence, Issuer, MergeAdmission, ScopedActionBook, Sets, Standing, Venue, admit_merge, admit_spend, claim, claim_subject, no_grants, scope_id,
+    Admission, CredentialPolicy, Innocence, Issuer, MergeAdmission, Presentation, ScopedActionBook, Sets, Standing, Venue, admit_merge, admit_spend, claim, claim_machine, claim_subject, door, no_grants, scope_id,
     vote_subject,
 };
 use panzk_zkvm::solana_squared::evidence::OpenDoor;
 use panzk_zkvm::solana_squared::shielded_amm::{Consolidation, Spend};
-use panzk_zkvm::solana_squared::shielded_note;
-use panzk_zkvm::solana_squared::step::Root;
+use panzk_zkvm::solana_squared::shielded_note::{self, bytes, words};
+use panzk_zkvm::solana_squared::step::closing::credential_door::{
+    self, CredentialActCandidate, CredentialDoorMove, CredentialDoorState, CredentialDoorTerms,
+    CredentialWordCandidate, TAG_CRED_CLAIM, TAG_CRED_DOOR, credential_act_program,
+    credential_word_program,
+};
+use panzk_zkvm::solana_squared::step::closing::directory::TagSet;
+use panzk_zkvm::solana_squared::step::closing::{Place, ProvenKey};
+use panzk_zkvm::solana_squared::step::{self, Keys, Ledger, Root, chain, home_of, narrow, tx_of, wide};
 use panzk_zkvm::tab::{PqSignature, PqVerifierKey};
-use panzk_zkvm::uniform_blind_vc::{IssuerEraHeartbeat, IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, vc_era_heartbeat_digest, issuer_pk_digest};
+use panzk_zkvm::uniform_blind_vc::{IssuerEraHeartbeat, IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, UniformBlindVcCircuit, vc_era_heartbeat_digest, issuer_pk_digest};
+use panzk_zkvm::verifier_machine::Descriptor;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::book::unhex;
+use crate::book::{address_of, unhex};
 use crate::config::decode_hex_exact;
 use crate::wire::{BinReader, BinWriter};
 
@@ -59,6 +69,26 @@ const SIGNATURE: usize = 2_420;
 const WORD: &[u8] = b"solana-squared.issuer-word/v1";
 /// Bytes of an entry of a batch's data, at most ([`Doors::apply`]).
 pub const MOST_ENTRY: usize = 1 << 17;
+/// Initial (and constant) commitment of the issuer's dedicated on-ledger one-time-key account.
+pub const ISSUER_FRESH: Root = [u64::from_le_bytes(*b"ssqissur"), 0, 0, 0];
+const LEG_STATE_MAGIC: &[u8; 8] = b"DRGCLG02";
+
+/// Deterministic seed for the issuer's on-ledger step one-time-key tree, derived from `issuer.key`.
+pub fn issuer_step_seed(issuer_secret: &[u8; 32]) -> [u8; 32] {
+    short(b"solana-squared.issuer-step-key/v1", &[issuer_secret])
+}
+
+/// First key and ledger address of the issuer's dedicated on-ledger step account.
+pub fn issuer_account(issuer_secret: &[u8; 32]) -> (Root, Keys) {
+    let first = Keys::new(issuer_step_seed(issuer_secret));
+    let account = home_of(&first.vk(), None, &ISSUER_FRESH, 0);
+    (account, first)
+}
+
+/// Generation keys of `issuer_acct` at `nonce`.
+pub fn issuer_step_keys(issuer_secret: &[u8; 32], nonce: u64, choice: u32) -> Keys {
+    Keys::of_generation(issuer_step_seed(issuer_secret), nonce / GENERATION, choice)
+}
 
 /// `[genesis_credentials]` of a network's manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +104,80 @@ pub struct DoorsConfig {
     pub region: u64,
     #[serde(default)]
     pub poll: PollConfig,
+    /// Dedicated on-ledger one-time-key account of the issuer (co-signs `credential_word` moves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_account_hex: Option<String>,
+    /// Genesis one-time verifying key of `issuer_account_hex` (proven not a `ProvenKey` via `issuer_vk_pop_hex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_first_vk_hex: Option<String>,
+    /// Leaf-1006 one-time proof-of-possession signature under `issuer_first_vk_hex` over
+    /// `issuer_vk_pop_digest(issuer_acct, issuer_pk, inst)`, proving via Lean `provenKey_is_not_one`
+    /// that `issuer_acct` is under a genuine signature key and never a `ProvenKey` (strictly
+    /// between `CHANGE_FROM = 768` and `CHANGE_PLACES = 1007..=1022` / wind-out `LAST_KEY = 1023`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_vk_pop_hex: Option<String>,
+    /// Pinned 32-byte digest of `verifier/credential/verifier.desc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred_desc_hex: Option<String>,
+    /// Pinned 32-byte digest of `verifier/credential_word/verifier.desc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_shape_hex: Option<String>,
+    /// Pinned 32-byte digest of `verifier/credential_leg/verifier.desc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_shape_hex: Option<String>,
+}
+
+/// A pool's sanctions and clean-note set still change the doors field of
+/// the shared names account. A proof-bound directory fixes that field at
+/// genesis. The separate credential poll and faucet do not change it.
+pub(crate) fn check_directory(m: &crate::config::NetworkManifest, takes_roots: bool) -> Result<(), String> {
+    if takes_roots && m.genesis_credentials.as_ref().is_some_and(|c| c.gated_pool) {
+        let pins = crate::names::v2::ManifestPins::from_manifest(m)?;
+        if pins.toprf_key_commit.is_some() || pins.receipt_roster.is_some() || pins.lease.is_some() {
+            return Err("a gated pool cannot update the sanctions list of a proof-bound directory".into());
+        }
+    }
+    Ok(())
+}
+
+/// Maximum historical nullifier tags stored in a bound L1-proved credential door.
+/// Enforced identically on admission (`act_bound`), replay (`apply`), serialization (`to_bytes`),
+/// and deserialization (`from_bytes`) so a node can never write a state it cannot reload.
+pub const MAX_BOUND_TAGS: usize = 1 << 16;
+
+/// Leaf index used once off-ledger for proof-of-possession of `issuer_acct`'s genesis signature key
+/// (strictly above `CHANGE_FROM = 768` so `issuer_acct` rotates before ever reaching it, and
+/// strictly below `CHANGE_PLACES = 1007..=1022` and wind-out `LAST_KEY = 1023`).
+pub const ISSUER_POP_LEAF: u64 = 1006;
+
+/// Digest signed by `issuer_acct`'s genesis one-time key at leaf [`ISSUER_POP_LEAF`] to prove
+/// `issuer_acct` is under a signature key (not a `ProvenKey`) for `(issuer_pk, inst)`.
+pub fn issuer_vk_pop_digest(issuer_acct: &Root, issuer_pk: &Root, inst: &Root) -> Root {
+    chain(&[[credential_door::TAG_CRED_WORD, ISSUER_POP_LEAF, 0, 0], *issuer_acct, *issuer_pk, *inst])
+}
+
+/// Pinned two-shape lane-18 bound credential door configuration (`ClosingBook` lane 18).
+#[derive(Clone, Debug)]
+pub struct BoundCredentials {
+    pub terms: CredentialDoorTerms,
+    pub word_shape: Root,
+    pub act_shape: Root,
+    pub key: ProvenKey,
+    pub account: Root,
+    pub issuer_acct: Root,
+    pub issuer_first_vk: Root,
+    pub genesis_faucet_scope: Root,
+    pub initial_commitment: Root,
+}
+
+impl BoundCredentials {
+    pub fn initial_state(&self) -> CredentialDoorState {
+        CredentialDoorState::genesis(self.terms, self.genesis_faucet_scope)
+    }
+
+    pub fn genesis_account(&self) -> (Root, Account) {
+        (self.account, step::account(&self.key.bound_vk(), &self.initial_commitment))
+    }
 }
 
 fn default_region() -> u64 {
@@ -104,7 +208,9 @@ pub struct DoorsEnv {
     pub polls: Venue,
     /// The door before the shielded pool, and that account's scope.
     pub pool: Option<(Venue, Hash)>,
-    poll: PollConfig,
+    pub poll: PollConfig,
+    /// Pinned two-shape lane-18 bound credential door (`Some` on proof-settled networks with roots).
+    pub bound: Option<BoundCredentials>,
 }
 
 fn short(label: &[u8], parts: &[&[u8]]) -> Hash {
@@ -127,10 +233,10 @@ impl DoorsEnv {
         }
         let key = unhex("genesis_credentials.issuer_pubkey_hex", &c.issuer_pubkey_hex)?;
         let issuer = PqVerifierKey::mldsa44(key.clone()).map_err(|e| format!("genesis_credentials.issuer_pubkey_hex: {e:?}"))?;
-        let words: Vec<u8> = inst.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let words_bytes: Vec<u8> = inst.iter().flat_map(|w| w.to_le_bytes()).collect();
         let venue = |name: &[u8], must_show, shown, association| {
             Venue::from(CredentialPolicy {
-                venue: short(b"solana-squared.credential-venue/v1", &[&words, name]),
+                venue: short(b"solana-squared.credential-venue/v1", &[&words_bytes, name]),
                 issuer: issuer.clone(),
                 schema_id: SCHEMA,
                 must_show,
@@ -148,7 +254,86 @@ impl DoorsEnv {
         } else {
             None
         };
-        Ok(DoorsEnv { key, issuer, inst: words.try_into().expect("32 bytes"), faucet, polls, pool, poll: c.poll.clone() })
+        let bound = match (
+            c.issuer_account_hex.as_deref(),
+            c.issuer_first_vk_hex.as_deref(),
+            c.issuer_vk_pop_hex.as_deref(),
+            c.cred_desc_hex.as_deref(),
+            c.word_shape_hex.as_deref(),
+            c.act_shape_hex.as_deref(),
+        ) {
+            (Some(ia), Some(ifvk), Some(ipop), Some(cd), Some(ws), Some(as_)) => {
+                let issuer_acct = words(&decode_hex_exact::<32>("genesis_credentials.issuer_account_hex", ia)?);
+                let issuer_first_vk = words(&decode_hex_exact::<32>("genesis_credentials.issuer_first_vk_hex", ifvk)?);
+                let pop_sig = step::Signature::from_bytes(&unhex("genesis_credentials.issuer_vk_pop_hex", ipop)?)
+                    .ok_or("genesis_credentials.issuer_vk_pop_hex: malformed one-time signature")?;
+                let issuer_pk = words(&issuer_pk_digest(&issuer));
+                if home_of(&issuer_first_vk, None, &ISSUER_FRESH, 0) != issuer_acct {
+                    return Err("genesis_credentials.issuer_account_hex does not match issuer_first_vk_hex".into());
+                }
+                let pop_digest = issuer_vk_pop_digest(&issuer_acct, &issuer_pk, inst);
+                if pop_sig.nonce != ISSUER_POP_LEAF || !step::sig_ok(&issuer_first_vk, ISSUER_POP_LEAF, &pop_digest, &pop_sig) {
+                    return Err("genesis_credentials.issuer_vk_pop_hex: issuer account key is not a valid one-time signature key".into());
+                }
+                let cred_desc = words(&decode_hex_exact::<32>("genesis_credentials.cred_desc_hex", cd)?);
+                let word_shape = words(&decode_hex_exact::<32>("genesis_credentials.word_shape_hex", ws)?);
+                let act_shape = words(&decode_hex_exact::<32>("genesis_credentials.act_shape_hex", as_)?);
+                if cred_desc != crate::core::credential_descriptor()?.digest()
+                    || word_shape != crate::core::credential_word_descriptor()?.digest()
+                    || act_shape != crate::core::credential_leg_descriptor()?.digest()
+                {
+                    return Err("installed credential door verifier descriptors do not match network manifest".into());
+                }
+                panzk_zkvm::solana_squared::step::closing::ProgramCall::credential_registry(&[word_shape, act_shape])?;
+                let poll_scope = scope_id(&polls.policy.venue, b"poll", c.poll.id);
+                let genesis_faucet_scope = words(&scope_id(&faucet.policy.venue, b"faucet", 0));
+                let terms = CredentialDoorTerms {
+                    schema_id: SCHEMA,
+                    must_show: polls.policy.must_show,
+                    range_lo: polls.policy.range.0,
+                    range_hi: polls.policy.range.1,
+                    num_options: c.poll.options.len() as u64,
+                    poll_id: c.poll.id,
+                    shown: polls.policy.shown,
+                    cred_desc,
+                    issuer_pk,
+                    issuer_acct,
+                    poll_scope: words(&poll_scope),
+                    poll_cap_root: words(&door(&polls.policy.venue).cap.cap_id()),
+                    faucet_cap_root: words(&door(&faucet.policy.venue).cap.cap_id()),
+                    reg_root: words(&no_grants()),
+                };
+                if !terms.valid() {
+                    return Err("invalid bound credential door terms".into());
+                }
+                let key = terms.proven_key(word_shape, act_shape);
+                let initial_commitment = CredentialDoorState::genesis(terms, genesis_faucet_scope).commitment();
+                let account = home_of(&key.bound_vk(), None, &initial_commitment, 0);
+                Some(BoundCredentials {
+                    terms,
+                    word_shape,
+                    act_shape,
+                    key,
+                    account,
+                    issuer_acct,
+                    issuer_first_vk,
+                    genesis_faucet_scope,
+                    initial_commitment,
+                })
+            }
+            (None, None, None, None, None, None) => None,
+            _ => return Err("genesis_credentials must pin all six bound credential door fields or none".into()),
+        };
+        Ok(DoorsEnv { key, issuer, inst: words_bytes.try_into().expect("32 bytes"), faucet, polls, pool, poll: c.poll.clone(), bound })
+    }
+
+    pub fn has_proved_credentials(&self, ledger: &Ledger) -> bool {
+        self.bound.as_ref().is_some_and(|b| {
+            ledger
+                .get(&b.account)
+                .and_then(Account::as_vk)
+                .is_some_and(|a| a.vk == wide(&b.key.bound_vk()))
+        })
     }
 
     pub fn faucet_scope(&self, day: u64) -> Hash {
@@ -274,6 +459,20 @@ impl Word {
     }
 }
 
+/// Bound on-ledger door and issuer-account metadata for `Office` to co-sign `credential_word`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToldBound {
+    pub door_account: Hash,
+    pub door_era: u64,
+    pub door_cred_root: Hash,
+    pub door_faucet_scope: Hash,
+    pub faucet_venue: Hash,
+    pub issuer_account: Hash,
+    pub issuer_nonce: u64,
+    pub issuer_vk: Hash,
+    pub slot: u64,
+}
+
 /// Of the ledger's state, what the issuer goes on from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Told {
@@ -281,6 +480,20 @@ pub struct Told {
     pub era: u64,
     pub leaves: Vec<Hash>,
     pub bad: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<ToldBound>,
+}
+
+/// One-time step signature of `issuer_acct` co-signing `credential_word` (`[door_acct, issuer_acct]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuerWordAuth {
+    pub until: u64,
+    pub signature_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_vk_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_sig_hex: Option<String>,
 }
 
 // --- What somebody does at a door ---
@@ -289,8 +502,12 @@ pub struct Told {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "is", rename_all = "snake_case")]
 pub enum DoorAct {
-    /// [`Word::to_bytes`]
-    Word { word_hex: String },
+    /// [`Word::to_bytes`], with `issuer_auth` on bound L1-proved credential doors.
+    Word {
+        word_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer_auth: Option<IssuerWordAuth>,
+    },
     /// Have the faucet owe `to_hex` its payment of the day `window`.
     Claim { window: u64, to_hex: String, admission_hex: String },
     Vote { poll: u64, choice: u64, admission_hex: String },
@@ -362,7 +579,7 @@ struct Clean {
 }
 
 /// The doors between two batches.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Doors {
     words: u64,
     era: u64,
@@ -377,6 +594,25 @@ pub struct Doors {
     bad_list: Vec<u64>,
     unclean: BTreeSet<u64>,
     clean: Clean,
+    /// On-ledger bound `CredentialDoorState` mirror (`ClosingBook` lane 18).
+    leg_claims_count: u64,
+    leg_cred_root: Root,
+    leg_faucet_scope: Root,
+    leg_claims_root: Root,
+    leg_tags: TagSet,
+    leg_tag_keys: Vec<(Root, Root)>,
+}
+
+impl std::fmt::Debug for Doors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Doors")
+            .field("words", &self.words)
+            .field("era", &self.era)
+            .field("leaves_len", &self.leaves.len())
+            .field("votes", &self.votes)
+            .field("leg_claims_count", &self.leg_claims_count)
+            .finish()
+    }
 }
 
 impl Doors {
@@ -386,16 +622,61 @@ impl Doors {
         Ok(Doors {
             words: 0, era: 0, leaves: vec![], attested: vec![], lists: VecDeque::new(), book: ScopedActionBook::default(), votes: vec![0; env.poll.options.len()], claims: BTreeMap::new(), bad,
             bad_list: vec![], unclean: BTreeSet::new(), clean,
+            leg_claims_count: 0,
+            leg_cred_root: ZERO,
+            leg_faucet_scope: words(&env.faucet_scope(0)),
+            leg_claims_root: ZERO,
+            leg_tags: TagSet::default(),
+            leg_tag_keys: vec![],
         })
     }
 
-    /// The part of the directory's account that is of the doors.
+    pub fn door_state(&self, b: &BoundCredentials) -> CredentialDoorState {
+        let mut tally = [0u64; 16];
+        for (i, &v) in self.votes.iter().enumerate() {
+            tally[i] = v;
+        }
+        CredentialDoorState {
+            terms: b.terms,
+            era: self.era,
+            claims_count: self.leg_claims_count,
+            cred_root: self.leg_cred_root,
+            faucet_scope: self.leg_faucet_scope,
+            tally,
+            claims_root: self.leg_claims_root,
+            tags: self.leg_tags.clone(),
+        }
+    }
+
+    pub fn leg_commitment(&self, b: &BoundCredentials) -> Root {
+        self.door_state(b).commitment()
+    }
+
+    /// Full digest of all door state (used by `DeskState::same_as` and legacy non-bound doors).
     pub fn digest(&self, env: &DoorsEnv) -> Hash {
         let mut lists = BinWriter::new();
         self.write_lists(&mut lists);
         let mut acts = BinWriter::new();
         self.write_acts(&mut acts);
         short(b"solana-squared.doors/v1", &[&env.digest(), &lists.finish(), &self.book.digest(), &acts.finish()])
+    }
+
+    /// Digest committed inside `names::account()`. On a bound L1-proved credential door,
+    /// the door's state commits exclusively to its dedicated bound account (`b.account`),
+    /// leaving `names::account()` untouched so bound `directoryV2` coexists on the same network.
+    pub fn names_digest(&self, env: &DoorsEnv) -> Hash {
+        if env.bound.is_some() {
+            if env.pool.is_none() {
+                NONE
+            } else {
+                let mut w = BinWriter::new();
+                w.u64_slice(&self.bad_list);
+                w.u64_slice(&self.unclean.iter().copied().collect::<Vec<_>>());
+                short(b"solana-squared.doors-pool/v1", &[&env.digest(), &w.finish()])
+            }
+        } else {
+            self.digest(env)
+        }
     }
 
     fn write_lists(&self, w: &mut BinWriter) {
@@ -428,6 +709,19 @@ impl Doors {
         self.write_lists(&mut w);
         w.bytes(&self.book.to_bytes());
         self.write_acts(&mut w);
+        if self.leg_cred_root != ZERO || self.leg_claims_count != 0 || self.leg_claims_root != ZERO || !self.leg_tag_keys.is_empty() {
+            assert!(self.leg_tag_keys.len() <= MAX_BOUND_TAGS, "bound credential door exceeded MAX_BOUND_TAGS");
+            w.fixed(LEG_STATE_MAGIC);
+            w.u64(self.leg_claims_count);
+            w.fixed(&bytes(&self.leg_cred_root));
+            w.fixed(&bytes(&self.leg_faucet_scope));
+            w.fixed(&bytes(&self.leg_claims_root));
+            w.u32(self.leg_tag_keys.len() as u32);
+            for (scope, tag) in &self.leg_tag_keys {
+                w.fixed(&bytes(scope));
+                w.fixed(&bytes(tag));
+            }
+        }
         w.finish()
     }
 
@@ -450,7 +744,31 @@ impl Doors {
         }
         d.unclean = r.u64_vec(MOST / 8)?.into_iter().collect();
         if !r.is_empty() {
-            return None;
+            if r.fixed::<8>()? != *LEG_STATE_MAGIC {
+                return None;
+            }
+            d.leg_claims_count = r.u64()?;
+            d.leg_cred_root = words(&r.fixed()?);
+            d.leg_faucet_scope = words(&r.fixed()?);
+            d.leg_claims_root = words(&r.fixed()?);
+            let count = r.u32()? as usize;
+            if count > MAX_BOUND_TAGS {
+                return None;
+            }
+            let mut tags = TagSet::default();
+            let mut keys = Vec::with_capacity(count);
+            for _ in 0..count {
+                let scope = words(&r.fixed()?);
+                let tag = words(&r.fixed()?);
+                let (next, _) = tags.insert(scope, tag).ok()?;
+                tags = next;
+                keys.push((scope, tag));
+            }
+            d.leg_tags = tags;
+            d.leg_tag_keys = keys;
+            if !r.is_empty() {
+                return None;
+            }
         }
         if env.pool.is_some() {
             (0u64..).zip(notes).filter(|(i, _)| !d.unclean.contains(i)).for_each(|(i, cm)| d.clean.take(i, *cm));
@@ -459,7 +777,33 @@ impl Doors {
     }
 
     pub fn told(&self) -> Told {
-        Told { words: self.words, era: self.era, leaves: self.leaves.clone(), bad: self.bad_list.clone() }
+        Told { words: self.words, era: self.era, leaves: self.leaves.clone(), bad: self.bad_list.clone(), bound: None }
+    }
+
+    pub fn told_with(&self, env: &DoorsEnv, ledger: &Ledger) -> Told {
+        let mut t = self.told();
+        if let Some(b) = &env.bound
+            && let (Some(door_acc), Some(issuer_acc)) = (
+                ledger.get(&b.account).and_then(Account::as_vk),
+                ledger.get(&b.issuer_acct).and_then(Account::as_vk),
+            )
+            && door_acc.vk == wide(&b.key.bound_vk())
+            && let Some(issuer_vk) = narrow(&issuer_acc.vk)
+        {
+            let st = self.door_state(b);
+            t.bound = Some(ToldBound {
+                door_account: address_of(&b.account),
+                door_era: st.era,
+                door_cred_root: bytes(&st.cred_root),
+                door_faucet_scope: bytes(&st.faucet_scope),
+                faucet_venue: env.faucet.policy.venue,
+                issuer_account: address_of(&b.issuer_acct),
+                issuer_nonce: issuer_acc.nonce,
+                issuer_vk: address_of(&issuer_vk),
+                slot: ledger.slot,
+            });
+        }
+        t
     }
 
     // --- The rules ---
@@ -538,16 +882,45 @@ impl Doors {
                 if next.lists.len() > LISTS {
                     next.lists.pop_front();
                 }
+                if env.bound.is_some() {
+                    next.leg_cred_root = words(&w.root);
+                    next.leg_faucet_scope = words(&env.faucet_scope(w.era));
+                }
                 *self = next;
             }
             Entry::Claimed { window, to, tag } => {
-                self.book.act(&env.faucet_scope(*window), tag).map_err(|e| e.to_string())?;
+                if env.bound.is_some() && self.leg_tag_keys.len() >= MAX_BOUND_TAGS {
+                    return Err("the credential door has reached its tag capacity".into());
+                }
+                let scope = env.faucet_scope(*window);
+                self.book.act(&scope, tag).map_err(|e| e.to_string())?;
                 self.claims.insert(*tag, (*window, *to));
+                if env.bound.is_some() {
+                    let scope_w = words(&scope);
+                    let tag_w = words(tag);
+                    let (next_tags, _) = self.leg_tags.insert(scope_w, tag_w).map_err(|_| "This credential has already acted in this scope")?;
+                    self.leg_tags = next_tags;
+                    self.leg_tag_keys.push((scope_w, tag_w));
+                    self.leg_claims_count = self.leg_claims_count.checked_add(1).ok_or("claims counter overflow")?;
+                    let entry = chain(&[[TAG_CRED_CLAIM, *window, 0, 0], words(to), tag_w]);
+                    self.leg_claims_root = compress(&self.leg_claims_root, &entry);
+                }
             }
             Entry::Voted { choice, tag } => {
+                if env.bound.is_some() && self.leg_tag_keys.len() >= MAX_BOUND_TAGS {
+                    return Err("the credential door has reached its tag capacity".into());
+                }
                 let votes = usize::try_from(*choice).ok().and_then(|c| self.votes.get_mut(c)).ok_or("the poll has no such option")?;
-                self.book.act(&env.poll_scope(), tag).map_err(|e| e.to_string())?;
-                *votes += 1;
+                let scope = env.poll_scope();
+                self.book.act(&scope, tag).map_err(|e| e.to_string())?;
+                *votes = votes.checked_add(1).ok_or("vote tally overflow")?;
+                if env.bound.is_some() {
+                    let scope_w = words(&scope);
+                    let tag_w = words(tag);
+                    let (next_tags, _) = self.leg_tags.insert(scope_w, tag_w).map_err(|_| "This credential has already acted in this scope")?;
+                    self.leg_tags = next_tags;
+                    self.leg_tag_keys.push((scope_w, tag_w));
+                }
             }
             Entry::Unclean(at) => drop(self.unclean.insert(*at)),
         }
@@ -556,6 +929,9 @@ impl Doors {
 
     /// Do what somebody asks for, if its proof is good now: what changed, and what they are told.
     pub fn act(&mut self, env: &DoorsEnv, a: &DoorAct) -> Result<(Entry, Value), String> {
+        if env.bound.is_some() {
+            return Err("bound L1-proved credentials must discharge through the credential door leg".into());
+        }
         // The capability of a venue's door has no last slot, so no slot is asked for.
         let claims = |venue: &Venue, kind: &[u8], window: u64, subject: &Hash, admission: &str| {
             let a = Admission::from_bytes(&unhex("admission", admission)?).ok_or("not an admission")?;
@@ -564,8 +940,11 @@ impl Doors {
             claim(venue, &s, &mut self.book.clone(), kind, window, subject, &a).map(|a| a.tag).map_err(|e| e.to_string())
         };
         let (e, tag) = match a {
-            DoorAct::Word { word_hex } => (Entry::Word(Box::new(Word::from_bytes(&unhex("a word", word_hex)?).ok_or("not an issuer's word")?)), None),
+            DoorAct::Word { word_hex, .. } => (Entry::Word(Box::new(Word::from_bytes(&unhex("a word", word_hex)?).ok_or("not an issuer's word")?)), None),
             DoorAct::Claim { window, to_hex, admission_hex } => {
+                if self.leg_tag_keys.len() >= MAX_BOUND_TAGS {
+                    return Err("the credential door has reached its tag capacity".into());
+                }
                 if *window != self.era {
                     return Err("the claim is for another day than this".into());
                 }
@@ -574,6 +953,9 @@ impl Doors {
                 (Entry::Claimed { window: *window, to, tag }, Some(tag))
             }
             DoorAct::Vote { poll, choice, admission_hex } => {
+                if self.leg_tag_keys.len() >= MAX_BOUND_TAGS {
+                    return Err("the credential door has reached its tag capacity".into());
+                }
                 if *poll != env.poll.id {
                     return Err("this poll is not open".into());
                 }
@@ -591,6 +973,131 @@ impl Doors {
             _ => json!({ "era": dec(self.era) }),
         };
         Ok((e, told))
+    }
+
+    /// Prepared lane-18 bound credential door transition (`credential_word` or `credential_leg`).
+    pub fn act_bound(
+        &mut self,
+        env: &DoorsEnv,
+        b: &BoundCredentials,
+        a: &DoorAct,
+        inst: Root,
+        nonce: u64,
+        slot: u64,
+        cred_desc: &Descriptor,
+    ) -> Result<(Entry, Value, BoundDoorPrepared), String> {
+        let before_state = self.door_state(b);
+        match a {
+            DoorAct::Word { word_hex, issuer_auth } => {
+                let auth = issuer_auth.clone().ok_or("bound credential word requires issuer step co-signature")?;
+                let w = Word::from_bytes(&unhex("a word", word_hex)?).ok_or("not an issuer's word")?;
+                let cand = CredentialWordCandidate::prepare(
+                    &before_state,
+                    b.account,
+                    inst,
+                    nonce,
+                    slot,
+                    w.era,
+                    words(&w.root),
+                    words(&env.faucet_scope(w.era)),
+                )
+                .map_err(|e| format!("credential_word candidate: {e:?}"))?;
+                cand.execute(credential_word_program()).map_err(|e| format!("credential_word execute: {e:?}"))?;
+                let e = Entry::Word(Box::new(w));
+                self.apply(env, &e)?;
+                if self.leg_commitment(b) != cand.after.commitment() {
+                    return Err("credential_word post-state mismatch".into());
+                }
+                let told = json!({ "era": dec(self.era), "proofMode": "l1_proof" });
+                Ok((e, told, BoundDoorPrepared::Word(Box::new(cand), auth)))
+            }
+            DoorAct::Claim { window, to_hex, admission_hex } => {
+                if self.leg_tag_keys.len() >= MAX_BOUND_TAGS {
+                    return Err("the credential door has reached its tag capacity".into());
+                }
+                if *window != self.era {
+                    return Err("the claim is for another day than this".into());
+                }
+                let to = decode_hex_exact("to", to_hex)?;
+                let subject = claim_subject(b"faucet", *window, &to);
+                let scope = env.faucet_scope(*window);
+                let binding = credential_door::claim_binding(inst, b.account, *window, words(&to), words(&scope));
+                let a_dec = Admission::from_bytes(&unhex("admission", admission_hex)?).ok_or("not an admission")?;
+                let latest: Vec<IssuerEraHeartbeat> = self.heartbeats(env).into_iter().last().into_iter().collect();
+                let s = Standing { heartbeats: &latest, wheel: None, era: self.era, slot, sets: None };
+                let admitted = claim_machine(&env.faucet, &s, &mut self.book.clone(), b"faucet", *window, &subject, &bytes(&binding), &a_dec)
+                    .map_err(|e| e.to_string())?;
+                let Presentation::UniformBlindMachine(pres) = &a_dec.presentation else {
+                    return Err("bound credential doors require a Common128 machine presentation".into());
+                };
+                let salt = chain(&[[TAG_CRED_DOOR, nonce, 0, 0], binding]);
+                let tx = tx_of(&salt, &[], std::iter::once(b.account));
+                let place = Place { tx, nonce, slot, key: b.account, inst };
+                let circuit = UniformBlindVcCircuit::load().map_err(|e| format!("{e:?}"))?;
+                let cand = CredentialActCandidate::prepare(
+                    &before_state,
+                    place,
+                    CredentialDoorMove::Claim { to: words(&to) },
+                    &circuit,
+                    &pres.statement,
+                    &pres.proof,
+                    cred_desc,
+                )
+                .map_err(|e| format!("credential_leg claim candidate: {e:?}"))?;
+                cand.execute(credential_act_program()).map_err(|e| format!("credential_leg claim execute: {e:?}"))?;
+                let e = Entry::Claimed { window: *window, to, tag: admitted.tag };
+                self.apply(env, &e)?;
+                if self.leg_commitment(b) != cand.after.commitment() {
+                    return Err("credential_leg claim post-state mismatch".into());
+                }
+                let told = json!({ "tag": hex::encode(admitted.tag), "proofMode": "l1_proof" });
+                Ok((e, told, BoundDoorPrepared::Act(Box::new(cand), salt)))
+            }
+            DoorAct::Vote { poll, choice, admission_hex } => {
+                if self.leg_tag_keys.len() >= MAX_BOUND_TAGS {
+                    return Err("the credential door has reached its tag capacity".into());
+                }
+                if *poll != env.poll.id {
+                    return Err("this poll is not open".into());
+                }
+                if *choice >= self.votes.len() as u64 {
+                    return Err("the poll has no such option".into());
+                }
+                let subject = vote_subject(*poll, *choice);
+                let scope = env.poll_scope();
+                let binding = credential_door::vote_binding(inst, b.account, *poll, *choice, words(&scope));
+                let a_dec = Admission::from_bytes(&unhex("admission", admission_hex)?).ok_or("not an admission")?;
+                let latest: Vec<IssuerEraHeartbeat> = self.heartbeats(env).into_iter().last().into_iter().collect();
+                let s = Standing { heartbeats: &latest, wheel: None, era: self.era, slot, sets: None };
+                let admitted = claim_machine(&env.polls, &s, &mut self.book.clone(), b"poll", *poll, &subject, &bytes(&binding), &a_dec)
+                    .map_err(|e| e.to_string())?;
+                let Presentation::UniformBlindMachine(pres) = &a_dec.presentation else {
+                    return Err("bound credential doors require a Common128 machine presentation".into());
+                };
+                let salt = chain(&[[TAG_CRED_DOOR, nonce, 0, 0], binding]);
+                let tx = tx_of(&salt, &[], std::iter::once(b.account));
+                let place = Place { tx, nonce, slot, key: b.account, inst };
+                let circuit = UniformBlindVcCircuit::load().map_err(|e| format!("{e:?}"))?;
+                let cand = CredentialActCandidate::prepare(
+                    &before_state,
+                    place,
+                    CredentialDoorMove::Vote { choice: *choice },
+                    &circuit,
+                    &pres.statement,
+                    &pres.proof,
+                    cred_desc,
+                )
+                .map_err(|e| format!("credential_leg vote candidate: {e:?}"))?;
+                cand.execute(credential_act_program()).map_err(|e| format!("credential_leg vote execute: {e:?}"))?;
+                let e = Entry::Voted { choice: *choice, tag: admitted.tag };
+                self.apply(env, &e)?;
+                if self.leg_commitment(b) != cand.after.commitment() {
+                    return Err("credential_leg vote post-state mismatch".into());
+                }
+                let told = json!({ "tag": hex::encode(admitted.tag), "tally": self.votes, "proofMode": "l1_proof" });
+                Ok((e, told, BoundDoorPrepared::Act(Box::new(cand), salt)))
+            }
+        }
     }
 
     /// Whether what `spend` makes is clean: before a gated pool, with an admission. An admission that is no good is an error, and none is one for whoever `trades`.
@@ -634,6 +1141,17 @@ impl Doors {
     }
 
     // --- What everybody may see ---
+
+    /// `GET /credentials`, including the bound on-ledger credential door account when L1-proved.
+    pub fn describe_with(&self, env: &DoorsEnv, node_env: &crate::book::Env, ledger: &Ledger) -> Value {
+        let mut v = self.describe(env);
+        if crate::core::venue_modes::is_bound_credentials_account(node_env, ledger)
+            && let Some(b) = &env.bound
+        {
+            v["account"] = json!(hex::encode(address_of(&b.account)));
+        }
+        v
+    }
 
     /// `GET /credentials`, but for what the faucet pays.
     pub fn describe(&self, env: &DoorsEnv) -> Value {
@@ -693,6 +1211,12 @@ impl Clean {
     }
 }
 
+/// Prepared lane-18 proof candidate emitted by [`Doors::act_bound`].
+pub enum BoundDoorPrepared {
+    Word(Box<CredentialWordCandidate>, IssuerWordAuth),
+    Act(Box<CredentialActCandidate>, Root),
+}
+
 /// Of a ledger without doors, in the directory's account.
 pub const NONE: Hash = [0; 32];
 
@@ -712,7 +1236,18 @@ mod tests {
     fn sets_match_the_leaf_fold_at_carries_and_after_restore() {
         let (inst, address) = ([7; 4], [8; 4]);
         let PqVerifierKey::MlDsa44 { public_key } = Issuer::new([3; 32], SCHEMA, 0).unwrap().key() else { unreachable!() };
-        let config = DoorsConfig { issuer_pubkey_hex: hex::encode(public_key), gated_pool: true, region: 756, poll: PollConfig::default() };
+        let config = DoorsConfig {
+            issuer_pubkey_hex: hex::encode(public_key),
+            gated_pool: true,
+            region: 756,
+            poll: PollConfig::default(),
+            issuer_account_hex: None,
+            issuer_first_vk_hex: None,
+            issuer_vk_pop_hex: None,
+            cred_desc_hex: None,
+            word_shape_hex: None,
+            act_shape_hex: None,
+        };
         let env = DoorsEnv::of(&config, &inst, Some(&address)).unwrap();
         let mut doors = Doors::new(&env).unwrap();
         let key = ShieldedKey { asset: 1, pool: [1; 50], slack: [0; 2], floor: 1, epoch_slots: 10, out: None };

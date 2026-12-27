@@ -1628,12 +1628,26 @@ impl Server {
     }
 
     /// Have the ledger know what the issuer has to say, if it does not.
+    /// Loops until the issuer has nothing further to publish (so a retried pending word that
+    /// commits an earlier enrollment immediately yields a fresh word at `issuer_nonce + 1`).
     pub(crate) async fn issuer_speaks(&self, desk: &crate::credentials::Desk) -> Result<Value, String> {
         let _one = desk.speaks.lock().await;
+        let mut last = Value::Null;
+        for _ in 0..6 {
+            let at = serde_json::from_value(self.asks(RpcRequest::GetDoors { what: DoorsQuery::Issued }).await?).map_err(|e| e.to_string())?;
+            let Some(action) = desk.next(at).await? else {
+                return Ok(last);
+            };
+            match self.asks(RpcRequest::SubmitAction { action }).await {
+                Ok(v) => last = v,
+                Err(_) => continue,
+            }
+        }
+        // Final attempt surfaces the error if still unable to advance.
         let at = serde_json::from_value(self.asks(RpcRequest::GetDoors { what: DoorsQuery::Issued }).await?).map_err(|e| e.to_string())?;
         match desk.next(at).await? {
             Some(action) => self.asks(RpcRequest::SubmitAction { action }).await,
-            None => Ok(Value::Null),
+            None => Ok(last),
         }
     }
 

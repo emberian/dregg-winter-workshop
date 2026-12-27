@@ -1006,7 +1006,7 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
             Ok(Read { title: title.into(), effects, signs: Signs::Piece(p.clone(), p.shown(pins)) })
         }
         Request::Present(p) => {
-            let mut showing = p.read()?;
+            let mut showing = p.read(pins)?;
             Ok(Read { title: "Show something of a credential".into(), effects: std::mem::take(&mut showing.effects), signs: Signs::Present(Box::new(showing)) })
         }
         Request::Port(t) => {

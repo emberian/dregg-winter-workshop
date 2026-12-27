@@ -5,12 +5,14 @@
 //! limb of each three-word register. If that is still too large, SSQPRG03
 //! also omits empty bit planes in the prefix following the header. The
 //! original 32 header words are literal. The exact decoded length is bounded
-//! by the verifier room. No descriptor instructions run during decoding.
+//! by the verifier room. The credential action exceeds a half-room and
+//! carries only its stream words under SSQVC001. That decoder reconstructs
+//! registers exclusively from the installed credential descriptor.
 //! The receiver never loads the caller's VM code or interprets its descriptor as a
 //! host allocation plan. The same verifier reads the same relative block alone at
 //! admission and again inside the closing proof.
 //!
-//! For shared bound accounts, SSQREG01 prefixes an SSQPRG01, SSQPRG02, or SSQPRG03
+//! For shared bound accounts, SSQREG01 prefixes an SSQPRG01, SSQPRG02, SSQPRG03 or SSQVC001
 //! block with a count and the ordered descriptor names. The checked output selects a
 //! member. The ledger authenticates the whole list via bound_vk.
 //!
@@ -34,6 +36,7 @@ pub(crate) const VERIFIER_BOOK: &str = "verifier/verifier.sembook";
 const MAGIC: &[u8; 8] = b"SSQPRG01";
 const PACKED: &[u8; 8] = b"SSQPRG02";
 const PLANES: &[u8; 8] = b"SSQPRG03";
+const CREDENTIAL: &[u8; 8] = b"SSQVC001";
 const SHARED: &[u8; 8] = b"SSQREG01";
 const MAX_SHAPES: usize = 6; // seal, edit, scoped, trade, mint, move
 const OUTS_AT: usize = 19;
@@ -44,6 +47,8 @@ const BOUND_OUTS: usize = 17;
 pub struct ProgramCall {
     block: Arc<[u64]>,
     shapes: Arc<[Root]>,
+    // Set only by the installed two-shape credential decoder.
+    credential: bool,
     // Only immutable proof data is cached. Always check the actual claim and instance.
     verified: Arc<OnceLock<Result<(), String>>>,
 }
@@ -64,6 +69,17 @@ impl ProvenLeg {
             return Err(StepError::Shape("program registration"));
         }
         let block = self.shape.main_block(&self.proof.streams()?)?;
+        if block.len() > root_room().arena_words {
+            let desc = registered_action(shapes).map_err(|_| StepError::Shape("unregistered large program"))?;
+            if self.shape.words() != desc.words() {
+                return Err(StepError::Shape("credential action descriptor"));
+            }
+            let bytes = wrap(encode_action(&block), shapes);
+            if bytes.len() > ProgramCall::MAX_BYTES {
+                return Err(StepError::Shape("credential action too large"));
+            }
+            return Ok(bytes);
+        }
         let file = register_file_at(&block, block.len()).ok_or(StepError::Shape("program proof too large"))?;
         if block[file..].chunks_exact(4).any(|r| r[3] != 0) {
             return Err(StepError::Shape("program register padding"));
@@ -74,6 +90,91 @@ impl ProvenLeg {
         }
         Ok(bytes)
     }
+}
+
+// A credential proof travels between nodes, even when made by the batch
+// producer. Sending all the verifier's intermediate registers would exceed
+// MAX_BYTES. The local, installed descriptor fixes *all* lengths, offsets,
+// and computations. No part of the wire is interpreted as a descriptor.
+// Activation counts of the nine TransparentMachine regions. The digest
+// consumes 16 words per activation. Each segment occupies four cells,
+// with three (start, end) ranges of loads, gates and word checks.
+fn lanes(desc: &Descriptor) -> Option<[usize; 9]> {
+    let w = desc.words();
+    let span = |first: usize| usize::try_from(w.get(first+1)?.checked_sub(*w.get(first)?)?).ok();
+    let segments = span(6)?;
+    if segments == 0 || segments % 4 != 0 || w[7] > (w.len()/2) as u64 {
+        return None;
+    }
+    let mut n = [1, w.len()/16, span(2)?, span(11)?, segments/4, 0, 0, 0, 3];
+    for at in (w[6] as usize..w[7] as usize).step_by(4) {
+        for j in 0..3 {
+            n[5+j] = n[5+j].checked_add(span(2*at+2*j)?)?;
+        }
+    }
+    Some(n)
+}
+
+/// Reserve the companion proof before admitting an action. This closing
+/// consumes exactly one bound leg and leaves all its other claims for
+/// subsequent closings. Allow eight words per left claim plus the fixed
+/// header, names, leg record, terminal, alignment and output allocations.
+pub(super) fn action_fits(act: &Descriptor, companion: &Descriptor) -> bool {
+    let cap = super::room();
+    let (Some(a), Some(b)) = (lanes(act), lanes(companion)) else { return false };
+    let overhead = 8 * cap.activations[LEFT as usize] + 512;
+    a.iter().zip(b).zip(&cap.activations).all(|((&x, y), &max)| x <= max && y <= max-x)
+        && act.block_words().saturating_add(companion.block_words()).saturating_add(overhead) <= cap.arena_words
+}
+
+fn registered_action(shapes: &[Root]) -> Result<&'static Descriptor, String> {
+    use super::credential_door::{ACT_SHAPE, WORD_SHAPE};
+    if shapes.len() != 2 {
+        return Err("credential registry length".into());
+    }
+    static ACTION: OnceLock<Result<([Root; 2], Descriptor), String>> = OnceLock::new();
+    let (names, desc) = ACTION.get_or_init(|| {
+        let rooms = std::env::var_os("SSQ_L1_DIR").map(std::path::PathBuf::from).unwrap_or_else(||
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("artifacts/sem_vm/solana_squared_l1"));
+        let dir = rooms.parent().ok_or("missing verifier directory")?.join("verifier");
+        let word = descriptor(&dir, WORD_SHAPE)?;
+        let act = descriptor(&dir, ACT_SHAPE)?;
+        for name in ROOMS {
+            if !action_fits(&act, &descriptor(&dir, name)?) {
+                return Err(format!("credential proof does not fit beside {name}"));
+            }
+        }
+        Ok(([word.digest(), act.digest()], act))
+    }).as_ref().map_err(Clone::clone)?;
+    if shapes != names || desc.block_words() <= root_room().arena_words || desc.block_words() > super::room().arena_words {
+        return Err("unregistered credential proof".into());
+    }
+    Ok(desc)
+}
+
+// Words ABSORBED..COLUMNS contain the four streams in order. The
+// transposed columns, packs, outputs and registers are all derived.
+fn encode_action(block: &[u64]) -> Vec<u8> {
+    let mut out = CREDENTIAL.to_vec();
+    for w in &block[block[4] as usize..block[15] as usize] {
+        out.extend(w.to_le_bytes());
+    }
+    out
+}
+
+fn decode_action(raw: &[u8], shapes: &[Root]) -> Result<Arc<[u64]>, String> {
+    let desc = registered_action(shapes)?;
+    let [a, d, e, t, end] = [4, 5, 10, 13, 15].map(|i| desc.words()[i] as usize);
+    if !(a == desc.words().len() && a <= d && d <= e && e <= t && t <= end && end <= desc.block_words())
+        || raw.len() != (end - a) * 8
+    {
+        return Err("credential stream length".into());
+    }
+    let streams = [(a, d), (d, e), (e, t), (t, end)].map(|(first, last)| {
+        raw[8 * (first - a)..8 * (last - a)].chunks_exact(8)
+            .map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect()
+    });
+    desc.main_block(&streams).map(Into::into).map_err(|e| format!("credential verifier block: {e:?}"))
 }
 
 // Only fixed offsets FILE and STOP are consulted. Bound the expansion
@@ -174,6 +275,18 @@ fn encode(block: &[u64]) -> Vec<u8> {
 }
 
 impl ProgramCall {
+    /// Check the installed two-shape key and reserve room for either raw
+    /// batch. Call when admitting a credential venue from a manifest.
+    pub fn credential_registry(shapes: &[Root]) -> Result<(), String> {
+        registered_action(shapes).map(|_| ())
+    }
+
+    /// This program needs to close directly against the original batch.
+    /// The assembler must reserve that position before certifying the batch.
+    pub fn requires_first(&self) -> bool {
+        self.credential
+    }
+
     // Leave space in a 16 MiB hex request for the other legs and framing.
     const MAX_WORDS: usize = (1 << 20) - 8192;
     pub const MAX_BYTES: usize = 8 + 8 * Self::MAX_WORDS;
@@ -204,7 +317,10 @@ impl ProgramCall {
             return Err("program proof length".into());
         }
         let mut words = raw.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
-        let block: Arc<[u64]> = if tag == PACKED || tag == PLANES {
+        let credential = tag == CREDENTIAL;
+        let block: Arc<[u64]> = if credential {
+            decode_action(raw, &shapes)?
+        } else if tag == PACKED || tag == PLANES {
             let head: [u64; 32] = std::array::from_fn(|_| words.next().unwrap());
             let n = usize::try_from(head[17]).ok().and_then(|v| v.checked_mul(2)).ok_or("program proof length")?;
             let file = register_file(&head, n).ok_or("program register file bounds")?;
@@ -244,7 +360,7 @@ impl ProgramCall {
         if block[17] != (block.len() / 2) as u64 {
             return Err("program proof block length".into());
         }
-        let call = Self { block, shapes, verified: Default::default() };
+        let call = Self { block, shapes, credential, verified: Default::default() };
         let out = call.record()?;
         // 4 name words + 15 statement words + 4 terms + 17 outputs = 40 words.
         // This extent is already register aligned. The pinned descriptor
@@ -258,7 +374,7 @@ impl ProgramCall {
     }
 
     pub fn node_bytes(&self) -> Vec<u8> {
-        wrap(encode(&self.block), &self.shapes)
+        wrap(if self.credential { encode_action(&self.block) } else { encode(&self.block) }, &self.shapes)
     }
 
     /// The shapes named by the account's key (`ProvenKey::shapes`).
@@ -289,9 +405,10 @@ impl ProgramCall {
             let b = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             SemVmProgram::from_lean_book_bytes(&b).map_err(|e| format!("{}: {e:?}", file.display()))
         }).as_ref().map_err(Clone::clone)?;
-        // The verifier's nine regions cost one unit per activation. Reserve
-        // the other half of the verifier lanes for the batch or prior closing.
-        let room = root_room();
+        // Ordinary programs reserve half the lanes for the batch. Locally
+        // pinned actions have already been sized beside each raw room.
+        // The closing still checks the combined execution against room().
+        let room = if self.credential { super::room() } else { root_room() };
         let lanes = &room.activations[..9];
         let exec = vm.execute(0, 0, 0, lanes.iter().sum::<usize>() as u64, ZERO, self.block.to_vec())
             .map_err(|e| format!("program verifier: {e:?}"))?;

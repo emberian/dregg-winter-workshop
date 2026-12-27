@@ -459,6 +459,74 @@ impl UniformBlindVcCircuit {
             lease_expiry_era: policy.heartbeat.lease_expiry_era,
         })
     }
+
+    /// Verify a [`UniformBlindVcMachinePresentation`] (`Common128` `CanopyPaths`) against a
+    /// positive issuer era-lease heartbeat, optional Wheel-0 emergency revocation wheel, and
+    /// 32-byte machine context `binding`.
+    pub fn verify_machine_with_era_lease(
+        &self,
+        pres: &UniformBlindVcMachinePresentation,
+        policy: &EraLeaseVerificationPolicy<'_>,
+        binding: &[u8; 32],
+    ) -> Result<VerifiedEraLeaseStatement, UniformBlindVcError> {
+        policy
+            .heartbeat
+            .verify(policy.expected_issuer_vk, policy.pinned_heartbeat_digest)?;
+
+        if policy.current_era < policy.heartbeat.era {
+            return Err(UniformBlindVcError::LeaseNotYetActive {
+                current_era: policy.current_era,
+                lease_era: policy.heartbeat.era,
+            });
+        }
+        if policy.current_era > policy.heartbeat.lease_expiry_era
+            || policy.current_era != policy.heartbeat.era
+        {
+            return Err(UniformBlindVcError::LeaseExpired {
+                current_era: policy.current_era,
+                lease_expiry_era: policy.heartbeat.lease_expiry_era,
+            });
+        }
+
+        if let Some(wheel) = policy.emergency_wheel {
+            if wheel.current_era() != policy.current_era {
+                return Err(UniformBlindVcError::RevocationWheelEraMismatch {
+                    wheel_era: wheel.current_era(),
+                    current_era: policy.current_era,
+                });
+            }
+            if wheel.is_revoked_in_current_era(&pres.statement.leaf_holder)
+                || wheel.is_revoked_in_current_era(&pres.statement.cap_root_digest)
+                || (pres.statement.scope_tag != [0u8; 32]
+                    && wheel.is_revoked_in_current_era(&pres.statement.scope_tag))
+            {
+                return Err(UniformBlindVcError::EmergencyRevoked { era: policy.current_era });
+            }
+        }
+
+        let statement = self.verify_machine_at_context(
+            pres,
+            &VerificationPolicy {
+                expected_issuer_vk: policy.expected_issuer_vk,
+                freshness: IssuerFreshnessPolicy::ExactCredRoot {
+                    expected_cred_root: policy.heartbeat.cred_root,
+                    min_issuer_epoch: policy.heartbeat.era,
+                },
+                expected_cap_root_digest: policy.expected_cap_root_digest,
+                expected_reg_root: &policy.heartbeat.reg_root,
+                current_slot: policy.current_slot,
+                context: policy.context,
+                expected_profile: BinZkProfile::Common128,
+            },
+            binding,
+        )?;
+
+        Ok(VerifiedEraLeaseStatement {
+            statement,
+            heartbeat_digest: policy.heartbeat.heartbeat_digest,
+            lease_expiry_era: policy.heartbeat.lease_expiry_era,
+        })
+    }
 }
 
 #[cfg(test)]

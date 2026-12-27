@@ -2239,11 +2239,11 @@ impl Common {
             return if *what == DoorsQuery::All { Ok(Value::Null) } else { Err("this network has no credentials".into()) };
         };
         match what {
-            DoorsQuery::All => Ok(d.describe(e)),
+            DoorsQuery::All => Ok(d.describe_with(e, &self.env, &s.ledger)),
             DoorsQuery::Tree => d.tree(),
             DoorsQuery::Sets => d.sets(e, s.notes.as_ref().ok_or("no pool of this network asks for an admission")?.note_root()),
             DoorsQuery::Claim { tag_hex } => d.claimed(&crate::config::decode_hex_exact("a tag", tag_hex)?),
-            DoorsQuery::Issued => serde_json::to_value(d.told()).map_err(|e| e.to_string()),
+            DoorsQuery::Issued => serde_json::to_value(d.told_with(e, &s.ledger)).map_err(|e| e.to_string()),
         }
     }
 
@@ -3177,7 +3177,7 @@ pub(crate) fn check_venue_root(tape: &ProvingTape, span: &fold::Child) {
 }
 
 /// The root's program.
-fn root_book() -> Result<&'static fold::FoldBook, String> {
+pub(crate) fn root_book() -> Result<&'static fold::FoldBook, String> {
     static READ: Mutex<Option<&'static fold::FoldBook>> = Mutex::new(None);
     let mut read = READ.lock().map_err(why)?;
     if let Some(b) = *read {
@@ -3249,6 +3249,42 @@ pub(crate) fn ladder_descriptor() -> Result<Arc<Descriptor>, String> {
     Ok(read.insert(Arc::new(closing::descriptor(
         &sem_vm_dir()?.join("verifier"),
         panzk_zkvm::solana_squared::venue_circuit::general::LADDER_SHAPE,
+    )?)).clone())
+}
+
+pub(crate) fn credential_descriptor() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read {
+        return Ok(d.clone());
+    }
+    Ok(read.insert(Arc::new(closing::descriptor(
+        &sem_vm_dir()?.join("verifier"),
+        closing::credential_door::CRED_CHILD_SHAPE,
+    )?)).clone())
+}
+
+pub(crate) fn credential_word_descriptor() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read {
+        return Ok(d.clone());
+    }
+    Ok(read.insert(Arc::new(closing::descriptor(
+        &sem_vm_dir()?.join("verifier"),
+        closing::credential_door::WORD_SHAPE,
+    )?)).clone())
+}
+
+pub(crate) fn credential_leg_descriptor() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read {
+        return Ok(d.clone());
+    }
+    Ok(read.insert(Arc::new(closing::descriptor(
+        &sem_vm_dir()?.join("verifier"),
+        closing::credential_door::ACT_SHAPE,
     )?)).clone())
 }
 
@@ -3333,12 +3369,17 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
         }
     }
     if !payments.is_empty() { return Err("root payments without a clearing".into()); }
-    if orders.is_empty() { Ok(all) } else { Err("orders that no pool's leg follows".into()) }
+    if !orders.is_empty() { return Err("orders that no pool's leg follows".into()); }
+    let first_count = all.iter().filter(|x| matches!(x, Inside::Program(_, by) if by.requires_first())).count();
+    if first_count > 1 {
+        return Err("at most one credential action proof may close per batch".into());
+    }
+    Ok(all)
 }
 
-/// Prove a batch for a fold or for the ledger above. `shown` has what shows those of its claims that the proof takes in ([`inside`]), by their places. A pool's leg goes in first, with those of
-/// its orders, in a closing of their own over the batch's proof as it was made; then the legs of ledgers inside in their order, as many per closing as fit together. The other claims keep
-/// their places relative to each other.
+/// Prove a batch for a fold or for the ledger above. `shown` has what shows those of its claims that the proof takes in ([`inside`]), by their places. A single `requires_first()` program
+/// (e.g. a credential action) closes first against the raw batch proof so the combined execution fits `closing::room()`; then a pool's leg goes in with those of its orders, then remaining
+/// programs in their order, then the legs of ledgers inside as many per closing as fit together. The other claims keep their places relative to each other.
 pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof)], gpu: bool) -> Result<fold::Child, String> {
     let inside = inside(shown)?;
     let claim = |at: usize| tape.claims.get(at).ok_or("no such claim");
@@ -3380,6 +3421,20 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     let mut left: Vec<usize> = (0..tape.claims.len()).collect();
     let below: Vec<(usize, &ChildLeg)> = inside.iter().filter_map(|x| if let Inside::Below(at, leg) = x { Some((*at, *leg)) } else { None }).collect();
     let mut program_seed = below.len() + 1 + 2 * traded.len();
+    // Close the single `requires_first()` program (e.g. credential action `SSQVC001`) directly
+    // against the raw `small`/`open` batch proof before any traded orders or other programs run.
+    for item in &inside {
+        let Inside::Program(at, by) = item else { continue };
+        if !by.requires_first() {
+            continue;
+        }
+        let place = left.binary_search(at).map_err(|_| "missing program claim")?;
+        let mut closes = vec![Closes::Left; left.len()];
+        closes[place] = Closes::Transmitted(claim(*at)?, by);
+        span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
+        program_seed += 1;
+        left.remove(place);
+    }
     for (n, (first, count, authorizations, last, tx, leg)) in traded.into_iter().enumerate() {
         let places = first..=first + count;
         // The proof of the orders says where their claims are among those that the span still has.
@@ -3395,10 +3450,13 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
         span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(below.len() + 1 + 2 * n)))?.map_err(why)?;
         left.retain(|i| !places.contains(i));
     }
-    // Each closing consumes one program. Retain the relative order of all
+    // Each closing consumes one remaining program. Retain the relative order of all
     // remaining claims, including those that L1 is shown separately.
     for item in &inside {
         let Inside::Program(at, by) = item else { continue };
+        if by.requires_first() {
+            continue;
+        }
         let place = left.binary_search(at).map_err(|_| "missing program claim")?;
         let mut closes = vec![Closes::Left; left.len()];
         closes[place] = Closes::Transmitted(claim(*at)?, by);
@@ -3479,6 +3537,22 @@ pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
             && decode_hex_exact::<32>("shape_hex", &p.shape_hex)? != crate::book::address_of(&proved_pool_shape()?.digest())
         {
             return Err("this program proves a pool's orders in another shape than the network's pool names: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
+        }
+        if let Some(c) = manifest.genesis_credentials.as_ref()
+            && let (Some(cd), Some(ws), Some(as_)) = (c.cred_desc_hex.as_deref(), c.word_shape_hex.as_deref(), c.act_shape_hex.as_deref())
+        {
+            let cd = decode_hex_exact::<32>("cred_desc_hex", cd)?;
+            let ws = decode_hex_exact::<32>("word_shape_hex", ws)?;
+            let as_ = decode_hex_exact::<32>("act_shape_hex", as_)?;
+            let word = credential_word_descriptor()?.digest();
+            let act = credential_leg_descriptor()?.digest();
+            if cd != crate::book::address_of(&credential_descriptor()?.digest())
+                || ws != crate::book::address_of(&word)
+                || as_ != crate::book::address_of(&act)
+            {
+                return Err("this build's credential door descriptors do not match the network's manifest".into());
+            }
+            closing::ProgramCall::credential_registry(&[word, act])?;
         }
     }
     Ok(())

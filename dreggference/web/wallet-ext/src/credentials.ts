@@ -22,7 +22,7 @@ export type Sets = { depth: number; clean: [string, string][]; bad: string[] };
 
 /** The same from a node (`GET /credentials`, `/credentials/tree`, `/credentials/sets`). */
 export type NodePolicy = { venue: string; schema: string; must_show: string; shown: string[]; range: [string, string]; association: number | null; profile: string };
-export type NodeDesk = { issuer: string; schema: string; era: string; enrolled: number; venues: { faucet: NodePolicy; poll: NodePolicy; pool: NodePolicy | null };
+export type NodeDesk = { account?: string; issuer: string; schema: string; era: string; enrolled: number; venues: { faucet: NodePolicy; poll: NodePolicy; pool: NodePolicy | null };
   faucet: { window: string; lamports: string | null; acted: number }; poll: { id: string; question: string; options: string[]; tally: number[]; acted: number } };
 export type NodeTree = { era: string; leaves: string[]; attestation: { issuer_epoch: string; cred_root: string; signature: string } };
 export type NodeSets = Sets & { clean_root: string; bad_gap_root: string; scope: string; anchor: string };
@@ -44,8 +44,10 @@ export function demoAttributes(a: DemoAttributes): string[] {
 /** Who holds credentials: the wallet itself, or a page of ours that asks it through its Wallet Standard features. */
 export interface Holder {
   /** Have the user approve what is shown, and the device prove it. */
-  present(request: { policy: Policy; act: Act }): Promise<Presented>;
+  present(request: { policy: Policy; act: Act; boundAccount?: string }): Promise<Presented>;
 }
+
+const STALE_CREDENTIAL_LIST = /renewed its list|CredRootMismatch|Stale/i;
 
 /** The doors of a node's network where a credential acts once. Each answers what the node said, beside what was handed in. */
 export class Doors {
@@ -55,18 +57,38 @@ export class Doors {
 
   look(): Promise<NodeDesk> { return this.node.credentials(); }
 
-  /** Have the faucet pay the account at `to`, in hex: once a day for each credential, whatever the address. */
-  async claim(to: string): Promise<{ handed: Presented; tag: string; paid: Record<string, unknown> }> {
-    const { issuer, venues, faucet } = await this.look();
-    const handed = await this.holder.present({ policy: policyOf(issuer, venues.faucet), act: { faucet: { day: faucet.window, to } } });
-    return { handed, ...await this.node.claimOnce({ kind: "faucet", window: faucet.window, to, admission: handed.admission }) };
+  // A new enrollment can invalidate the path between proving and submission.
+  // The holder fetches a fresh tree on each presentation. Keep what the user
+  // chose fixed, even if /credentials now advertises another door or day.
+  async #submit<T extends object>(request: Parameters<Holder["present"]>[0], send: (admission: string) => Promise<T>): Promise<T & { handed: Presented }> {
+    for (let attempt = 0; ; attempt++) {
+      const handed = await this.holder.present(request);
+      try {
+        return { ...await send(handed.admission), handed };
+      } catch (e) {
+        if (attempt >= 2 || !STALE_CREDENTIAL_LIST.test(e instanceof Error ? e.message : String(e))) throw e;
+      }
+    }
   }
 
-  /** Vote for the option with this number, from zero: once for each credential. */
-  async vote(choice: number): Promise<{ handed: Presented; tag: string; tally: number[] }> {
-    const { issuer, venues, poll } = await this.look(), option = poll.options[choice];
+  /** Have the faucet pay the account at `to`, in hex, once a day for each credential. */
+  async claim(to: string, shown?: NodeDesk): Promise<{ handed: Presented; tag: string; paid: Record<string, unknown> }> {
+    const { account, issuer, venues, faucet } = shown ?? await this.look();
+    const day = faucet.window;
+    return this.#submit(
+      { policy: policyOf(issuer, venues.faucet), act: { faucet: { day, to } }, ...(account ? { boundAccount: account } : {}) },
+      admission => this.node.claimOnce({ kind: "faucet", window: day, to, admission }),
+    );
+  }
+
+  /** Vote for the option with this number, from zero, once for each credential. */
+  async vote(choice: number, shown?: NodeDesk): Promise<{ handed: Presented; tag: string; tally: number[] }> {
+    const { account, issuer, venues, poll } = shown ?? await this.look();
+    const { id, question } = poll, option = poll.options[choice];
     if (option === undefined) throw new Error("The poll has no such option.");
-    const handed = await this.holder.present({ policy: policyOf(issuer, venues.poll), act: { vote: { poll: poll.id, choice: String(choice), question: poll.question, option } } });
-    return { handed, ...await this.node.vote({ poll: poll.id, choice, admission: handed.admission }) };
+    return this.#submit(
+      { policy: policyOf(issuer, venues.poll), act: { vote: { poll: id, choice: String(choice), question, option } }, ...(account ? { boundAccount: account } : {}) },
+      admission => this.node.vote({ poll: id, choice, admission }),
+    );
   }
 }

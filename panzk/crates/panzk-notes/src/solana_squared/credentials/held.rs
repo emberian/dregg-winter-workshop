@@ -66,6 +66,10 @@ pub fn claim_subject(kind: &[u8], window: u64, to: &Hash) -> Hash {
     short(&digest50(b"solana-squared.credential-claim/v1", &[kind, &window.to_le_bytes(), to]))
 }
 
+/// Domain tags for bound `SolanaSquaredCredentialLeg` (`CredentialDoor`) action bindings.
+pub const TAG_CRED_VOTE: u64 = 0x5353_5143_564f_5431;  // "SSQCVOT1"
+pub const TAG_CRED_CLAIM: u64 = 0x5353_5143_434c_4d31; // "SSQCCLM1"
+
 /// What the proof of a vote is for: the poll, and the option that is chosen, by its place.
 pub fn vote_subject(poll: u64, choice: u64) -> Hash {
     short(&digest50(b"solana-squared.credential-vote/v1", &[&poll.to_le_bytes(), &choice.to_le_bytes()]))
@@ -120,7 +124,7 @@ pub struct SetLists {
 
 // --- What a holder's prover is given ---
 
-/// Make a presentation (`present`) without a port.
+/// Make a presentation (`present` or `present_machine`) without a port.
 #[derive(Clone, Debug)]
 pub struct Presenting {
     pub policy: CredentialPolicy,
@@ -129,6 +133,9 @@ pub struct Presenting {
     pub subject: Hash,
     /// The proof's randomness.
     pub entropy: Hash,
+    /// When `Some`, prove under `Common128` (`CanopyPaths`, `BinExt192`) bound to
+    /// `UniformBlindVcCircuit::machine_context(&binding)` for L1-proved `ClosingBook` lane 18.
+    pub bound_binding: Option<Hash>,
 }
 
 /// Prove a spend and what a gated venue asks with it (`admission_for_spend`). The randomness of all is the spend's seed.
@@ -291,18 +298,34 @@ fn get_job(r: &mut WireReader<'_>) -> Result<Job, WireError> {
 
 impl Presenting {
     pub const TAG: &'static [u8; 8] = b"SSQPRES1";
+    pub const MACHINE_TAG: &'static [u8; 8] = b"SSQPRSM1";
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut w = writer(Self::TAG, ROOM);
+        let tag = if self.bound_binding.is_some() { Self::MACHINE_TAG } else { Self::TAG };
+        let mut w = writer(tag, ROOM);
         put_policy(&mut w, &self.policy);
         put_credential(&mut w, &self.credential);
         [self.scope, self.subject, self.entropy].iter().for_each(|h| w.raw(h));
+        if let Some(binding) = &self.bound_binding {
+            w.raw(binding);
+        }
         Zeroizing::new(w.finish())
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, WireError> {
-        let mut r = reader(Self::TAG, b)?;
-        let p = Presenting { policy: get_policy(&mut r)?, credential: get_credential(&mut r)?, scope: r.arr()?, subject: r.arr()?, entropy: r.arr()? };
+        let (machine, mut r) = if let Ok(r) = reader(Self::MACHINE_TAG, b) {
+            (true, r)
+        } else {
+            (false, reader(Self::TAG, b)?)
+        };
+        let p = Presenting {
+            policy: get_policy(&mut r)?,
+            credential: get_credential(&mut r)?,
+            scope: r.arr()?,
+            subject: r.arr()?,
+            entropy: r.arr()?,
+            bound_binding: if machine { Some(r.arr()?) } else { None },
+        };
         r.end().map(|()| p)
     }
 }

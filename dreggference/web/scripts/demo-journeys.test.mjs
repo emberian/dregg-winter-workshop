@@ -209,7 +209,12 @@ row("account: a stranger opens an account in the page", async (t, visitor) => {
 });
 
 async function supports(venue) {
-  return directoryProof(await ask("/state"), (await ask("/names")).key_hex, venue);
+  const state = await ask("/state");
+  if (venue === "credentials") {
+    const cred = await ask("/credentials").catch(() => null);
+    return Boolean(cred?.account && directoryProof(state, cred.account, "credentials"));
+  }
+  return directoryProof(state, (await ask("/names")).key_hex, venue);
 }
 
 row("treasury: open through the public gateway and wait for L1", async (t, visitor) => {
@@ -293,8 +298,12 @@ row("apps: creation links and directory actions agree with this proof network", 
 });
 
 row("credential: a test credential, a vote that is counted, and a claim that is paid", async (t, visitor) => {
-  if (!net.credentials) return t.skip("this network has no issuer of credentials");
-  if (!await supports("credentials")) return t.skip("no L1 proof for credential changes");
+  const must = only?.includes("credential");
+  if (!net.credentials && !must) return t.skip("this network has no issuer of credentials");
+  assert.equal(net.credentials, true, "this network has no issuer of credentials");
+  const credProved = await supports("credentials");
+  if (!credProved && !must) return t.skip("no L1 proof for credential changes");
+  assert.equal(credProved, true, "no L1 proof for credential changes");
   const v = await visitor("holder"), { page, panel } = v;
   await v.account();
   await v.go("apps/credentials");
@@ -307,10 +316,14 @@ row("credential: a test credential, a vote that is counted, and a claim that is 
   await v.said(poll.locator("li").first(), "Vote for this", /^Counted\./);
   await panel("What left this device").getByText("Hidden, proved within 18 to 150").waitFor();
   const now = (await ask("/credentials")).poll;
-  assert.notDeepEqual(now, before, "the node counted the vote");
-  if ((await ask("/credentials")).faucet?.lamports != null) {
+  assert.equal(Number(now.tally[0]), Number(before.tally[0]) + 1, "the node counted the vote for option 0");
+  const beforeFaucet = (await ask("/credentials")).faucet;
+  if (must) assert.ok(beforeFaucet?.lamports != null, "DEMO_ONLY=credential requires a live credential faucet");
+  if (beforeFaucet?.lamports != null) {
     await mine.getByRole("button", { name: "The faucet", exact: true }).click();
     await v.said(panel("The faucet, once a day for each credential"), "Claim for my account", /^The faucet pays /);
+    const afterFaucet = (await ask("/credentials")).faucet;
+    assert.ok(Number(afterFaucet.acted) > Number(beforeFaucet.acted), "the node counted the credential faucet claim");
   }
   // The node may fail to say how the issuer stands, for as long as it takes in a batch. What came of the visitor's act stays on the page.
   const last = page.locator("main .outcome[data-is=done]").last(), told = await last.innerText();

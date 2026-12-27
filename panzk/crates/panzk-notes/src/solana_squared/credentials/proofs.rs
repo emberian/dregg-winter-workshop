@@ -25,7 +25,7 @@ use crate::bushel_host::digest50;
 use crate::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree, PoiMode, Pool5PoiPublic, Pool5PoiWitness, prove_poi_uniform, verify_poi_uniform};
 use crate::tab::TabSigner;
 use crate::uniform_blind_vc::{
-    UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcPresentation, UniformBlindVcWitness, UniformBusLink, UniformCapRecord, UniformCapRegistry,
+    UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcMachinePresentation, UniformBlindVcPresentation, UniformBlindVcWitness, UniformBusLink, UniformCapRecord, UniformCapRegistry,
     issuer_pk_digest,
 };
 
@@ -78,8 +78,11 @@ pub struct StandardShown {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Presentation {
-    /// Of an issuer that keeps a tree (`UniformBlindVcCircuit`).
+    /// Of an issuer that keeps a tree (`UniformBlindVcCircuit`, `Standard128` / `Everyday80`).
     UniformBlind(UniformBlindVcPresentation),
+    /// Of an issuer that keeps a tree, proved under `Common128` (`CanopyPaths`, `BinExt192`) for
+    /// `TransparentMachine` / `ClosingBook` lane-18 verification (`verifier/credential/verifier.desc`).
+    UniformBlindMachine(UniformBlindVcMachinePresentation),
     /// Of an SD-JWT signed with ES256 (RFC 9901).
     StandardSdJwt(StandardShown),
     /// Of an ISO/IEC 18013-5 mobile document.
@@ -94,6 +97,7 @@ impl Presentation {
     pub fn outputs(&self) -> (Hash, Hash) {
         match self {
             Presentation::UniformBlind(p) => (p.statement.scope_tag, p.statement.bus_port_commit),
+            Presentation::UniformBlindMachine(p) => (p.statement.scope_tag, p.statement.bus_port_commit),
             Presentation::StandardSdJwt(p) | Presentation::StandardMdl(p) | Presentation::DovetailMlDsa65(p) => {
                 (p.scope_tag, p.bus_port_commit)
             }
@@ -102,6 +106,10 @@ impl Presentation {
 
     pub fn uniform_blind(&self) -> Option<&UniformBlindVcPresentation> {
         if let Presentation::UniformBlind(p) = self { Some(p) } else { None }
+    }
+
+    pub fn uniform_blind_machine(&self) -> Option<&UniformBlindVcMachinePresentation> {
+        if let Presentation::UniformBlindMachine(p) = self { Some(p) } else { None }
     }
 }
 
@@ -332,6 +340,36 @@ impl Innocence {
     }
 }
 
+/// Make a recursive `Common128` (`CanopyPaths`, `BinExt192`) presentation of `c` bound to `binding`
+/// for `TransparentMachine` (`verifier/credential/verifier.desc`) / `ClosingBook` lane-18 verification.
+pub fn present_machine(
+    policy: &CredentialPolicy, c: &Credential, scope: &Hash, subject: &Hash, binding: &Hash, port: Option<[u8; 32]>, seed: [u8; 32],
+) -> Result<UniformBlindVcMachinePresentation, String> {
+    let mut door = door(&policy.venue);
+    let wit = UniformBlindVcWitness {
+        schema_id: c.schema_id,
+        issuer_epoch: c.attestation.issuer_epoch,
+        issuer_pk_digest: issuer_pk_digest(&c.attestation.issuer_vk),
+        attrs: c.attrs,
+        holder_blind: c.blind,
+        cred_leaf_idx: c.slot,
+        cred_path: c.path.clone(),
+        cred_root: c.attestation.cred_root,
+        disclose_mask: policy.must_show,
+        range_lo: policy.range.0,
+        range_hi: policy.range.1,
+        scope: (*scope != UNLINKABLE_TRADE_SCOPE).then_some(*scope),
+        root_cap: door.cap,
+        cap_hops: Vec::new(),
+        bus_link: port.map(|bus_salt| UniformBusLink { bus_schema: PORT_SCHEMA, bus_salt }),
+    };
+    let circuit = UniformBlindVcCircuit::load().map_err(|e| format!("{e:?}"))?;
+    circuit.present_machine(&wit, &door.registry, c.attestation.clone(), &mut door.signer, &context(policy, scope, subject), binding, seed).map_err(|e| match e {
+        UniformBlindVcError::RangeViolated => "This credential does not have what the venue asks of its first attribute.".to_string(),
+        e => format!("The credential was not presented: {e:?}"),
+    })
+}
+
 /// Make a presentation of `c` at a venue under `policy`, for `subject` in `scope`. It shows what the policy asks to see and proves
 /// the policy's own bounds. With `port`, it carries a port another proof can name.
 pub fn present(policy: &CredentialPolicy, c: &Credential, scope: &Hash, subject: &Hash, port: Option<[u8; 32]>, seed: [u8; 32]) -> Result<UniformBlindVcPresentation, String> {
@@ -500,6 +538,11 @@ impl Presentation {
                 put_blob(out, &p.to_wire_bytes().map_err(|e| format!("{e:?}"))?);
                 (0, None)
             }
+            Presentation::UniformBlindMachine(p) => {
+                out.push(0);
+                put_blob(out, &p.to_wire_bytes().map_err(|e| format!("{e:?}"))?);
+                (0, None)
+            }
             Presentation::StandardSdJwt(p) => (1, Some(p)),
             Presentation::StandardMdl(p) => (2, Some(p)),
             Presentation::DovetailMlDsa65(p) => (3, Some(p)),
@@ -518,7 +561,14 @@ impl Presentation {
             (shown.proof.len() <= STANDARD).then_some(shown)
         };
         Some(match take(b, 1)? {
-            [0] => Presentation::UniformBlind(UniformBlindVcPresentation::from_wire_bytes(take_blob(b)?).ok()?),
+            [0] => {
+                let blob = take_blob(b)?;
+                if blob.len() >= 5 && &blob[..4] == b"UVP1" && blob[4] == BinZkProfile::Common128.id() {
+                    Presentation::UniformBlindMachine(UniformBlindVcMachinePresentation::from_wire_bytes(blob).ok()?)
+                } else {
+                    Presentation::UniformBlind(UniformBlindVcPresentation::from_wire_bytes(blob).ok()?)
+                }
+            }
             [1] => Presentation::StandardSdJwt(standard(b)?),
             [2] => Presentation::StandardMdl(standard(b)?),
             [3] => Presentation::DovetailMlDsa65(standard(b)?),

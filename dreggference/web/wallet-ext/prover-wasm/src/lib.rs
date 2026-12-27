@@ -163,7 +163,7 @@ mod checked {
 #[cfg(feature = "spends")]
 use credentials::{
     Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presentation, Presenting, Sets, admission_for_spend,
-    UNLINKABLE_TRADE_SCOPE, present, trees,
+    UNLINKABLE_TRADE_SCOPE, present, present_machine, trees,
 };
 #[cfg(feature = "spends")]
 use credentials::{context, door, no_grants};
@@ -225,7 +225,7 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         #[cfg(feature = "credentials")]
         Some(vc_job::SCOPED) => vc_job::answer(&job[8..], false),
         #[cfg(feature = "spends")]
-        Some(Presenting::TAG) => prove_presentation(Presenting::from_bytes(job).map_err(bad)?),
+        Some(Presenting::TAG | Presenting::MACHINE_TAG) => prove_presentation(Presenting::from_bytes(job).map_err(bad)?),
         #[cfg(feature = "spends")]
         Some(GatedSpend::TAG) => prove_gated(GatedSpend::from_bytes(job).map_err(bad)?),
         #[cfg(feature = "spends")]
@@ -567,8 +567,28 @@ fn checked(a: &Admission, policy: &CredentialPolicy, scope: &Hash, subject: &Has
 
 #[cfg(feature = "spends")]
 fn prove_presentation(mut p: Presenting) -> Result<Vec<u8>, String> {
-    let made = present(&p.policy, &p.credential, &p.scope, &p.subject, None, p.entropy);
-    let answer = made.and_then(|presentation| checked(&Admission { presentation: Presentation::UniformBlind(presentation), innocence: None }, &p.policy, &p.scope, &p.subject));
+    let answer = if let Some(binding) = p.bound_binding {
+        let made = present_machine(&p.policy, &p.credential, &p.scope, &p.subject, &binding, None, p.entropy);
+        made.and_then(|presentation| {
+            let att = &presentation.issuer_attestation;
+            let asked = VerificationPolicy {
+                expected_issuer_vk: &p.policy.issuer,
+                freshness: IssuerFreshnessPolicy::ExactCredRoot { expected_cred_root: att.cred_root, min_issuer_epoch: att.issuer_epoch },
+                expected_cap_root_digest: &door(&p.policy.venue).cap.cap_id(),
+                expected_reg_root: &no_grants(),
+                current_slot: 0,
+                context: &context(&p.policy, &p.scope, &p.subject),
+                expected_profile: dsig_binfield::BinZkProfile::Common128,
+            };
+            let circuit = UniformBlindVcCircuit::load().map_err(|e| format!("{e:?}"))?;
+            circuit.verify_machine_at_context(&presentation, &asked, &binding)
+                .map_err(|e| format!("The credential's proof does not hold: {e:?}"))?;
+            Admission { presentation: Presentation::UniformBlindMachine(presentation), innocence: None }.to_bytes()
+        })
+    } else {
+        let made = present(&p.policy, &p.credential, &p.scope, &p.subject, None, p.entropy);
+        made.and_then(|presentation| checked(&Admission { presentation: Presentation::UniformBlind(presentation), innocence: None }, &p.policy, &p.scope, &p.subject))
+    };
     p.entropy.zeroize();
     forget(&mut p.credential);
     answer

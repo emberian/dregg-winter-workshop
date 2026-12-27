@@ -235,3 +235,64 @@ test("a settlement asks for the public list, ignores supplied evidence and check
     bytes[i] ^= 1;
   }
 });
+
+test("Doors forwards boundAccount and retries once when concurrent enrollment renews the list", async () => {
+  const { Doors } = await import("../src/credentials.ts");
+  const acct = "cd".repeat(32);
+  let looks = 0, votes = 0;
+  const seen = [];
+  const node = {
+    async credentials() {
+      looks++;
+      return {
+        account: acct, issuer: ISSUER, schema: "7", era: "40", enrolled: looks,
+        venues: { faucet: asked, poll: asked, pool: null },
+        faucet: { window: "40", lamports: "1000", acted: 0 },
+        poll: { id: "1", question: "Q?", options: ["A", "B"], tally: [0, 0], acted: 0 },
+      };
+    },
+    async vote(body) {
+      votes++;
+      if (votes === 1) throw new Error("The issuer has renewed its list since this proof was made. Make it again.");
+      return { tag: "ee".repeat(32), tally: [1, 0], proofMode: "l1_proof" };
+    },
+  };
+  const holder = {
+    async present(req) {
+      seen.push(req);
+      return { admission: "aa", tag: "ee".repeat(32), scope: "bb".repeat(32), subject: "cc".repeat(32) };
+    },
+  };
+  const r = await new Doors(node, holder).vote(0);
+  assert.deepEqual(r.tally, [1, 0]);
+  assert.equal(looks, 1);
+  assert.equal(votes, 2);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].boundAccount, acct);
+  assert.equal(seen[1].boundAccount, acct);
+});
+
+test("A stale tree cannot change the displayed faucet, scope or recipient on retry", async () => {
+  const { Doors } = await import("../src/credentials.ts");
+  const account = "cd".repeat(32), to = "a1".repeat(32);
+  const desk = { account, issuer: ISSUER, venues: { faucet: asked }, faucet: { window: "40" } };
+  const sent = [];
+  const node = {
+    async credentials() { assert.fail("a retry must keep the displayed door"); },
+    async claimOnce(body) {
+      sent.push(body);
+      if (sent.length === 1) throw new Error("The issuer has renewed its list.");
+      return { tag: "ee".repeat(32), paid: {} };
+    },
+  };
+  const holder = {
+    async present(request) {
+      assert.equal(request.boundAccount, account);
+      assert.deepEqual(request.policy, policyOf(ISSUER, asked));
+      assert.deepEqual(request.act, { faucet: { day: "40", to } });
+      return { admission: sent.length === 0 ? "aa" : "bb" };
+    },
+  };
+  await new Doors(node, holder).claim(to, desk);
+  assert.deepEqual(sent, ["aa", "bb"].map(admission => ({ kind: "faucet", window: "40", to, admission })));
+});
