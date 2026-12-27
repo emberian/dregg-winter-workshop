@@ -284,9 +284,9 @@ fn what_has_ended_starts_again_beside_what_runs() {
 /// provers and with the sequencer, whose last batch is certified and never reached L1. The vault ends in the state before that batch, and everything goes
 /// home by the operator's program and one light client, which was restarted when nobody was left to tell it anything.
 #[test]
-fn a_committee_that_shrinks_stops_and_its_users_leave() {
+fn a_committee_that_shrinks_stops_and_its_users_leave_only_with_registered_evidence() {
     let mut wire = None;
-    let c = Counting::made(|o| o.pool = false, |made| wire = Some(Wire::before_the_sequencer(made)));
+    let Some(c) = Counting::made(false, |made| wire = Some(Wire::before_the_sequencer(made))) else { return };
     let (n, wire, hers) = (&c.n, wire.unwrap(), c.hers);
     let counter = Keypair::new_from_array([0xC1; 32]);
     let (k, bob) = (counter.pubkey(), user(61));

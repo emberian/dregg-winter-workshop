@@ -914,24 +914,37 @@ struct Counting {
 const HAS: u64 = 5_000_000;
 
 impl Counting {
-    fn up(change: impl FnOnce(&mut KeygenOptions)) -> Self {
-        Self::made(change, |_| ())
+    fn up(pool: bool) -> Option<Self> {
+        Self::made(pool, |_| ())
     }
 
-    fn made(change: impl FnOnce(&mut KeygenOptions), after: impl FnOnce(&GeneratedCluster)) -> Self {
-        let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"));
-        let elf = elf.expect("scripts/emit-all panzk/crossing-counter-sbf");
+    /// Exercise the actual program against the keys of a fresh proof network. Until the tree
+    /// includes guest evidence, even a correctly pinned deployment must fail before startup.
+    fn made(pool: bool, after: impl FnOnce(&GeneratedCluster)) -> Option<Self> {
+        let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"))
+            .expect("scripts/emit-all panzk/crossing-counter-sbf");
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = KeygenOptions { pool, program_id: Some([97; 32]), ..KeygenOptions::new(dir.path().join("base")) };
+        let base = generate_cluster_configs(&options).unwrap();
+        assert_eq!(base.manifest.cipherclerk_network_json().unwrap()["settledBy"], "proof");
+        options.out_dir = dir.path().join("guest");
+        options.execution = base.manifest.execution;
+        options.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
+        if let Err(reason) = generate_cluster_configs(&options) {
+            assert_eq!(reason, "the proof vault needs its registered sBPF evidence key");
+            assert!(!options.out_dir.join("network.toml").exists());
+            println!("Counter deployment refused before startup: {reason}");
+            return None;
+        }
         let n = Net::made(|o| {
-            // Guest execution still needs the legacy vault (config::chain_of).
-            o.execution = legacy_claims::EXECUTION;
-            // The program names the bridge on Solana, so the bridge is there.
-            o.program_id = Some([97; 32]);
-            o.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
-            change(o);
+            o.pool = pool;
+            o.program_id = options.program_id;
+            o.programs = options.programs;
+            o.execution = options.execution;
         }, after);
         let (alice, holder) = (user(60), Keypair::new_from_array([60; 32]));
         n.l1.airdrop_rpc(&addr(&alice), 1_000_000_000).unwrap();
-        Counting { chain: n.m().solana_chain().unwrap().unwrap(), hers: addr(&alice), alice, holder, n }
+        Some(Counting { chain: n.m().solana_chain().unwrap().unwrap(), hers: addr(&alice), alice, holder, n })
     }
 
     fn counted(&self, n: u64) -> Vec<u8> {
@@ -1012,8 +1025,8 @@ impl Counting {
 /// queue, and comes home with the count, where the program counts on. One member of the committee at a
 /// time is away meanwhile.
 #[test]
-fn a_counter_crosses_and_comes_home() {
-    let c = Counting::up(|_| ());
+fn a_counter_crosses_and_comes_home_only_with_registered_evidence() {
+    let Some(c) = Counting::up(true) else { return };
     let (n, hers, alice) = (&c.n, c.hers, &c.alice);
     let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
     assert_eq!(text(&network["solana"]), hex::encode(c.chain.digest()));
@@ -1209,8 +1222,8 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
 /// opened it said that it may end. A counter comes home as it last was below, by what the light client has of it, and counts on; one that no batch
 /// took in comes home as it left; a wallet has its lamports. What is left in the vault is its rent and the fees that messages paid.
 #[test]
-fn a_dead_committee_sends_the_accounts_home() {
-    let c = Counting::up(|o| o.pool = false);
+fn a_dead_committee_sends_the_accounts_home_only_with_registered_evidence() {
+    let Some(c) = Counting::up(false) else { return };
     let (n, hers) = (&c.n, c.hers);
     let rent = n.see().rent_exempt_minimum;
     let [below, late] = [0xC1, 0xC2].map(|b| Keypair::new_from_array([b; 32]));
