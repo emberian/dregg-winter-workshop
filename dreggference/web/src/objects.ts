@@ -216,7 +216,7 @@ function make(chain: Chain) {
         address: c.address,
         of: {
           proofMode: c.proofMode ?? "l1_proof", l1Proved: c.l1Proved ?? true,
-          address: c.address, owner: c.owner, unit: "0", count: "0", reward: c.reward,
+          address: c.address, owner: c.owner, unit: c.treasury?.unit ?? "0", count: c.treasury ? String(BigInt(c.treasury.share) * BigInt(c.treasury.rows)) : "0", reward: c.reward,
           genesis: c.first, circuit: c.circuit, rows: c.rows, cost: c.cost, steps: c.steps, reads: c.reads,
           released: c.released, principal: c.principal, bounty: c.bounty,
         },

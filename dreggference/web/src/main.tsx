@@ -252,7 +252,7 @@ function AppDeck(p: { chain: Chain }) {
     <header><h2>Apps and infrastructure</h2><a href="#/apps">All apps →</a></header>
     <div class="app-grid">
       <Show when={appEnabled(chain, "contracts")}>
-        <Destination mark="bounty" title="PrAOD bounties" href={bounties().length === 1 ? objectHref(bounties()[0]!) : bounties().length ? "#/apps" : "#/apps/contract/new"}
+        <Destination mark="bounty" title="PrAOD bounties" href={bounties().length === 1 ? objectHref(bounties()[0]!) : bounties().length ? "#/apps" : chain.runs().provenTreasuries ? "#/apps/treasury/new" : "#/apps/contract/new"}
         value={bounties().length ? sol(bounties().reduce((n, t) => n + BigInt(t.of.bounty), 0n)) + " left" : dir.read() ? "No open bounties" : "Loading…"}
         note={costs() ? "Supercompiler, " + costs() : "Reduce circuit rows or kernel weight"} />
       </Show>
@@ -334,7 +334,9 @@ function Actions(p: Context & { item: Thing; at: string; floor?: string | null |
       const principal = () => { const now = current(); return now?.kind === "contract" ? now.of.principal : "0"; };
       return <>
         <Show when={appEnabled(chain, item.kind === "agent" ? "agents" : "contracts")}>
-          <nav class="actions"><a href={"#/apps/" + item.kind + "/new"}>{item.kind === "agent" ? "Create an agent" : item.kind === "identity" ? "Create a replaceable verifier" : "Create a circuit bounty"}</a></nav>
+          <Show when={item.kind === "agent" || !chain.runs().provenContracts} fallback={<a href="#/apps/treasury/new">Create a treasury</a>}>
+            <nav class="actions"><a href={"#/apps/" + item.kind + "/new"}>{item.kind === "agent" ? "Create an agent" : item.kind === "identity" ? "Create a replaceable verifier" : "Create a circuit bounty"}</a></nav>
+          </Show>
           <Show when={item.kind === "contract"}><ObjectActions chain={chain} kind="contract" target={{ address: item.address, available: principal() }} /></Show>
           {item.kind === "agent" ? <Agents chain={chain} session={session} at={item.address} embedded /> : <Optimize chain={chain} floor={p.floor} session={session} at={item.address} embedded />}
         </Show>
@@ -540,9 +542,11 @@ function App() {
             <Show when={appEnabled(chain, "programCalls")}><a href="#/apps/programs">Deploy or call a program</a></Show>
             <a href="#/apps/ledgers">Child ledgers</a>
             <Show when={appEnabled(chain, "contracts")}>
-              <a href="#/apps/treasury/open">Open treasury</a>
+              <Show when={chain.runs().provenTreasuries} fallback={<a href="#/apps/treasury/open">Open treasury</a>}>
+                <a href="#/apps/treasury/new">Create a treasury</a>
+              </Show>
               <a href="#/apps/across/new">Transfer across instances</a>
-              <a href="#/apps/kernel/new">Create kernel bounty</a>
+              <Show when={chain.runs().contracts}><a href="#/apps/kernel/new">Create kernel bounty</a></Show>
             </Show>
           </nav></Show>
           <Show when={place() === "apps"}><ul class="app-links"><AppLinks chain={chain} /></ul></Show>

@@ -244,6 +244,42 @@ async function supports(venue) {
   return directoryProof(await ask("/state"), (await ask("/names")).key_hex, venue);
 }
 
+row("treasury: open through the public gateway and wait for L1", async (t, visitor) => {
+  if (!net.provenTreasuries && !only?.includes("treasury")) return t.skip("no treasury verifier pins");
+  assert.equal(net.settledBy, "proof");
+  assert.equal(net.provenContracts, true);
+  assert.equal(net.provenTreasuries, true);
+  const v = await visitor("owner"), { page } = v;
+  await v.account();
+  const owner = await page.locator("a.account-link").first().getAttribute("title");
+  assert.ok(owner);
+  await v.go("apps/treasury/new");
+  const form = page.locator('[data-action="treasury_open"]');
+  await form.getByLabel(/Owner account/).fill(owner);
+  await form.getByLabel(/Treasury number/).fill("18446744073709551615");
+  await form.getByRole("button", { name: "Review request" }).click();
+  await form.getByText(/Exactly 0.02 SOL per payment/).waitFor();
+  assert.equal(await form.getByText(/direct node/).count(), 0);
+  const sent = page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname.endsWith("/node/submit"));
+  await form.getByRole("button", { name: "Send to node" }).click();
+  const response = await sent;
+  assert.equal(response.ok(), true);
+  assert.match(response.request().postData(), /"number":18446744073709551615/);
+  const wire = JSON.parse(response.request().postData());
+  assert.equal(wire.kind, "treasury_open");
+  await form.getByText(/queued this request for batch/).waitFor();
+  const opened = await until("the node publishes the treasury", async () =>
+    (await ask("/state")).provenContracts?.find(c => c.owner === wire.owner && c.number === "18446744073709551615"));
+  assert.equal(opened.treasury.cap, "20000000");
+  assert.equal(opened.l1Proved, true);
+  assert.equal(opened.proofMode, "l1_proof");
+  assert.equal(opened.principal, "0");
+  assert.equal(opened.bounty, "0");
+  await waitForSettlement(NODE, (await ask("/state")).batches, T);
+  t.diagnostic("Treasury " + opened.address + " settled through the public front");
+  await v.end();
+});
+
 row("apps: creation links and directory actions agree with this proof network", async (t, visitor) => {
   const v = await visitor("reader"), { page } = v;
   await v.go("apps");
@@ -251,15 +287,17 @@ row("apps: creation links and directory actions agree with this proof network", 
   const link = async (path, enabled) => {
     assert.equal(await page.locator('main a[href="#/apps/' + path + '"]').count() > 0, !!enabled, path);
   };
-  await link("new", net.contracts || net.agents);
+  const proofApps = net.provenContracts || net.provenTreasuries;
+  await link("new", proofApps || net.contracts || net.agents);
   await link("programs", net.programCalls);
   await link("kernel/new", net.contracts);
-  await link("across/new", net.contracts);
-  await link("treasury/open", net.contracts);
+  await link("across/new", proofApps || net.contracts);
+  await link("treasury/open", !net.provenTreasuries && (proofApps || net.contracts));
+  await link("treasury/new", net.provenTreasuries);
   await v.go("apps/new");
   await page.locator('header.top .network[data-link="up"]').waitFor();
-  await page.getByRole("heading", { name: net.contracts || net.agents ? /Create an app account/ : /App accounts are unavailable/ }).waitFor();
-  for (const kind of ["contract", "identity", "treasury", "agent"]) await link(kind + "/new", kind === "agent" ? net.agents : net.contracts);
+  await page.getByRole("heading", { name: proofApps || net.contracts || net.agents ? /Create an app account/ : /App accounts are unavailable/ }).waitFor();
+  for (const kind of ["contract", "identity", "treasury", "agent"]) await link(kind + "/new", kind === "agent" ? net.agents : kind === "treasury" ? net.provenTreasuries || net.contracts : !net.provenContracts && net.contracts);
   for (const [part, supported, reason, action] of [
     ["names", "directory", /Registration requires a proof/, /^Take it$/],
     ["credentials", "credentials", /require a credential proof/, /Get a test credential|Vote for this|Claim for my account/],

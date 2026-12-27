@@ -2,11 +2,12 @@
 // MempoolAction (wire.rs), below::Settle and front.rs. The node checks proof
 // contents and signatures. Keep all 64 bits through review, download and POST.
 import { U64, actionJson, words } from "../../wallet-ext/src/node.ts";
+import { contractPair } from "./contract_pair.ts";
 import { address32 } from "../../wallet-ext/src/wire.ts";
 
 export const titles = {
   agent_create: "Create an agent", agile_create: "Create a replaceable verifier", bounty_create: "Create a circuit bounty",
-  bounty_pay: "Release principal", treasury_create: "Create a treasury", treasury_pay: "Pay from treasury",
+  bounty_pay: "Release principal", treasury_open: "Create a treasury", treasury_create: "Create a treasury", treasury_pay: "Pay from treasury",
   treasury_upgrade: "Upgrade treasury", across_instances: "Transfer across instances",
   settle_child: "Settle a child batch", settle_below: "Settle a nested ledger", private_l3_settle: "Settle a private ledger",
 } as const;
@@ -227,6 +228,14 @@ function fields(kind: Action, d: Draft, target?: Target): Row {
       if (wires_hex && wires_hex.length > 2 << 20) fail("Circuit wires exceed 1 MiB.");
       return { address_hex: at(), to_hex: address(d.to_hex, "Recipient"), lamports, wires_hex, signature_hex: bytes(d.signature_hex, "Owner signature", 64) };
     }
+    case "treasury_open": {
+      const unit = positive(d.unit), share = positive(d.share), rows = positive(d.rows);
+      const flexible = d.flexible === "yes";
+      if (rows.n > 64n || (flexible && rows.n !== 1n)) fail("Use one flexible row or up to 64 exact rows.");
+      if (unit.n * share.n * rows.n >= 1n << 62n) fail("The payment cap must be below 2⁶² lamports.");
+      return { owner: address(d.owner, "Owner account"), unit, share, rows, flexible,
+        reward: integer(d.reward, "Reward per row"), number: integer(d.number, "Treasury number") };
+    }
     case "treasury_create": return { owner_pubkey_hex: bytes(d.owner_pubkey_hex, "Owner key", 32), floor_hex: bytes(d.floor_hex, "Floor", 50), ...admission() };
     case "treasury_pay": {
       const payouts = array(d.payouts, "Payouts").map(p => {
@@ -284,7 +293,10 @@ function fields(kind: Action, d: Draft, target?: Target): Row {
 export function prepare(kind: Action, draft: Draft, target?: Target) {
   const payload = fields(kind, draft, target);
   const body = actionJson({ kind, ...payload });
-  if (body.length > 16 << 20) fail("The request exceeds the node’s 16 MiB limit.");
-  const path: "/improve" | "/submit" = ["agile_create", "settle_child", "settle_below"].includes(kind) ? "/improve" : "/submit";
-  return { kind, path, body, direct: path === "/submit" && (kind !== "agent_create" || !!payload.brain || body.length > 2 << 20) };
+  const length = new TextEncoder().encode(body).length;
+  if (length > 16 << 20) fail("The request exceeds the node’s 16 MiB limit.");
+  const contract = kind === "across_instances" && contractPair(payload);
+  const path: "/improve" | "/submit" = contract || ["agile_create", "settle_child", "settle_below"].includes(kind) ? "/improve" : "/submit";
+  const forwarded = kind === "treasury_open" || (kind === "agent_create" && !payload.brain);
+  return { kind, path, body, direct: path === "/submit" && (!forwarded || length > 2 << 20) };
 }

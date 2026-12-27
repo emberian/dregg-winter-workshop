@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { actionJson, type Node } from "../../wallet-ext/src/node";
+import { contractPair } from "./contract_pair";
 import { postWire } from "./kernel_evm";
 import type { Chain } from "../chain";
 import type { Action } from "./protocol_actions";
@@ -12,13 +13,18 @@ export function directNode(chain: Chain): boolean {
 }
 
 export function appEnabled(chain: Chain, feature: "agents" | "contracts" | "programCalls"): boolean {
-  return !!chain.network() && chain.runs().proved && chain.status()?.settled_by === "proof" && chain.runs()[feature];
+  return !!chain.network() && chain.runs().proved && chain.status()?.settled_by === "proof" &&
+    (chain.runs()[feature] || (feature === "contracts" && (chain.runs().provenContracts || chain.runs().provenTreasuries)));
 }
 
 export function available(chain: Chain, action: Action): boolean {
   if (!chain.network() || !chain.runs().proved || chain.status()?.settled_by !== "proof") return false;
   if (action === "agent_create") return chain.runs().agents;
   if (action === "settle_child") return !!chain.network()?.solana;
+  if (action === "treasury_open") return chain.runs().provenTreasuries;
+  if (action === "across_instances") return appEnabled(chain, "contracts");
+  if (chain.runs().provenTreasuries && action.startsWith("treasury_")) return false;
+  if (chain.runs().provenContracts && (action.startsWith("bounty_") || action === "agile_create")) return false;
   return chain.runs().contracts;
 }
 
@@ -33,8 +39,11 @@ export function blocked(chain: Chain, req: Wire) {
   if ("act" in req) return chain.runs().markets ? "" : "This network does not run markets.";
   if (!appEnabled(chain, "contracts")) return "This network does not settle contract actions by proof.";
   if (directNode(chain)) return "";
-  if (dispatchPath(req) === "/submit") return "Kernel actions require a direct node. The public gateway does not forward them.";
-  if (actionJson(req).length > 2 << 20) return "This request exceeds the public gateway’s 2 MiB limit.";
+  const open = req.kind === "treasury_open" && chain.runs().provenTreasuries;
+  const across = req.kind === "across_instances" && chain.runs().provenContracts && contractPair(req);
+  if (dispatchPath(req) === "/submit" && !open && !across) return "This gateway does not forward this action.";
+  const limit = open ? 2 : 16;
+  if (new TextEncoder().encode(actionJson(req)).length > limit << 20) return `This request exceeds the public gateway’s ${limit} MiB limit.`;
   return "";
 }
 
@@ -45,5 +54,6 @@ export async function dispatch(node: Node, req: Wire): Promise<unknown> {
     const { kind, ...body } = req;
     return postWire(node, path, body);
   }
+  if (req.kind === "across_instances" && contractPair(req)) return node.reviewed("/improve", actionJson(req));
   return node.submit(req);
 }

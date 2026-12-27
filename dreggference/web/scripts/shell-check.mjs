@@ -37,7 +37,7 @@ let failed = 0, checks = 0;
 const check = (name, ok, detail = "") => { checks++; if (!ok) failed++; console.log(`${ok ? "ok  " : "FAIL"} ${name}${!ok && detail ? ": " + detail : ""}`); };
 const browser = await chromium.launch();
 const errors = [];
-async function open(path, scheme = "light", viewport = { width: 1320, height: 900 }, node) {
+async function open(path, scheme = "light", viewport = { width: 1320, height: 900 }, node, gateway = false) {
   const context = await browser.newContext({ viewport, colorScheme: scheme });
   const page = await context.newPage();
   page.on("console", m => { if (m.type() === "error") errors.push(`${path}: console: ${m.text()}`); });
@@ -46,7 +46,7 @@ async function open(path, scheme = "light", viewport = { width: 1320, height: 90
   // The signed kernel and ledger fixtures target a direct node. The public
   // /node mount deliberately does not carry those actions. Every request
   // to this other origin is still answered by the recording above.
-  if (node) await page.addInitScript(() => localStorage.setItem("solana2/node", "http://127.0.0.1:18902"));
+  if (node && !gateway) await page.addInitScript(() => localStorage.setItem("solana2/node", "http://127.0.0.1:18902"));
   page.setDefaultTimeout(6000);
   await page.goto(origin + path);
   await page.waitForSelector("header.top nav a");
@@ -440,6 +440,19 @@ try {
     await provenPage.getByText(/Settled in L1 batch proof/).first().waitFor();
     check("proven contract page shows L1 proof settlement", await provenPage.locator("main").innerText().then(t => t.includes("Settled in L1 batch proof")));
     await provenPage.context().close();
+    Object.assign(data["/network"], { contracts: false, provenContracts: true, provenTreasuries: true });
+    const treasury = await open("/#/apps/treasury/new", "light", { width: 390, height: 820 }, capture, true);
+    const form = treasury.locator('[data-action="treasury_open"]');
+    await form.getByLabel(/Owner account/).fill(hex);
+    await form.getByLabel(/Treasury number/).fill("18446744073709551615");
+    await form.getByRole("button", { name: "Review request" }).click();
+    check("public treasury review states the cap", await form.getByText(/Exactly 0.02 SOL per payment/).isVisible() &&
+      !await form.getByText(/direct node/).count() && await treasury.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await send(form);
+    const [route, wire] = calls.at(-1);
+    check("public treasury sends all 64 bits", route === "/submit" && JSON.parse(wire).kind === "treasury_open" &&
+      wire.includes('"number":18446744073709551615'));
+    await treasury.context().close();
   }
 
   // The page's policy refuses a style attribute, and a view that no check opens reports none. A static `style` ends up in the markup of a compiled template.

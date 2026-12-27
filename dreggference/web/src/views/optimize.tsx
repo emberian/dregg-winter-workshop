@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { BoundContract } from "./treasury";
 // Read the selected account's actual terms. The node judges the circuit before the wallet can offer it.
 import { For, Match, Show, Switch, createMemo, createResource, createSignal } from "solid-js";
 import type { Contract, Evolving, Judged } from "../../wallet-ext/src/node";
@@ -496,15 +497,9 @@ export function Optimize(p: Page & { at: string; embedded?: boolean }) {
     }>
       <Show when={p.at} keyed fallback={<a href="#/apps">View apps</a>}>
         {address => <Switch fallback={<p class="empty" role="status">No bounty account at this address. <a href="#/apps">View apps</a></p>}>
-          <Match when={p.chain.state()?.contracts?.find(c => c.address === address) ?? (() => {
-            const pc = p.chain.state()?.provenContracts?.find(c => c.address === address);
-            return pc ? {
-              proofMode: pc.proofMode ?? "l1_proof", l1Proved: pc.l1Proved ?? true,
-              address: pc.address, owner: pc.owner, unit: "0", count: "0", reward: pc.reward,
-              genesis: pc.first, circuit: pc.circuit, rows: pc.rows, cost: pc.cost, steps: pc.steps, reads: pc.reads,
-              released: pc.released, principal: pc.principal, bounty: pc.bounty,
-            } : undefined;
-          })()}>{c =>
+          <Match when={p.chain.state()?.provenContracts?.find(c => c.address === address)}>{c =>
+            <BoundContract account={c()} />}</Match>
+          <Match when={p.chain.state()?.contracts?.find(c => c.address === address)}>{c =>
             <ContractView chain={p.chain} session={p.session} contract={c()} floor={p.floor} />}</Match>
           <Match when={p.chain.state()?.cells?.find(c => c.address === address)}>{c =>
             <Verifiers chain={p.chain} session={p.session} cell={c()} />}</Match>

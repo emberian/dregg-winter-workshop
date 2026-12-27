@@ -128,7 +128,9 @@ export type Cleared = VenueStatus & { seq: string; sell: boolean; amount: string
 export type Contract = VenueStatus & { address: string; owner: string; unit: string; count: string; reward: string; genesis: string; circuit: string;
   rows: string; cost: string; steps: string; reads: string; released: string; principal: string; bounty: string };
 /** A contract with a bounty whose every move discharges on ClosingBook lane 18 (`step::contract`). */
-export type ProvenContract = VenueStatus & { address: string; owner: string; shapes: string[]; reward: string; number: string;
+export type ProvenContract = VenueStatus & {
+  treasury?: { cap: string; flexible: boolean; unit: string; share: string; rows: string } | null;
+  address: string; owner: string; shapes: string[]; reward: string; number: string;
   statement: { root: string[]; depth: string }; first: string; circuit: string;
   rows: string; cost: string; steps: string; reads: string; released: string; principal: string; bounty: string;
   nonce: string; lamports: string; opening?: string; improvementCheck?: string };

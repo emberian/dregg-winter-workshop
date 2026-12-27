@@ -28,6 +28,13 @@ const inputs: Record<Action, readonly Input[]> = {
     ["signature_hex", "Owner signature", "hex", "Sign the payment with the contract owner’s Ed25519 key."],
     ["wires_hex", "Circuit wires (optional)", "hex", "Leave blank for the node to compute them."],
   ],
+  treasury_open: [
+    ["owner", "Owner account", "address", "The Solana² account that signs for and receives payments."],
+    ["unit", "Lamports per unit", "number"], ["share", "Units per row", "number"],
+    ["rows", "Initial rows", "number", "Choose 1 to 64 rows. Partial payments require one row."],
+    ["reward", "Reward per row saved", "number", "Paid to the finder from the separate bounty, in lamports."],
+    ["number", "Treasury number", "number", "Use another number to open a second treasury with the same rules."],
+  ],
   treasury_create: [["owner_pubkey_hex", "Owner public key", "hex", "32-byte Ed25519 public key."], ["floor_hex", "Floor digest", "hex", "50 bytes identifying the minimum policy."], ...admission],
   treasury_pay: [["vault_proof_wire_hex", "Signed vault proof", "hex", "Include the owner’s signature and circuit proof for these payments in order."],
     ["wires", "Circuit wires", "words"]],
@@ -142,6 +149,11 @@ function Review(p: { chain: Chain; request: Request; draft: Draft; available: st
   }
   return <section class="form" aria-label="Review request">
     <p class="fine">POST {path} on {network?.name ?? "a node you choose"} ({size(body.length)}). The node checks proofs and signatures.</p>
+    <Show when={kind === "treasury_open"}>
+      <strong>{p.draft.flexible === "yes" ? "Up to " : "Exactly "}{sol(BigInt(p.draft.unit!) * BigInt(p.draft.share!) * BigInt(p.draft.rows!))} per payment</strong>
+      <p>Owner account <code>{p.draft.owner}</code></p>
+      <p>The owner and payment rule are permanent. Anyone who proves a cheaper equivalent circuit earns {p.draft.reward} lamports per row saved, up to the remaining bounty.</p>
+    </Show>
     <Show when={payments.length}>
       <strong>Release {sol(payments.reduce((n, [, amount]) => n + BigInt(amount), 0n))} on Solana</strong>
       <For each={payments}>{([to, amount]) => <p class="fine">{sol(amount)} to <code>{to}</code></p>}</For>
@@ -169,6 +181,7 @@ function Review(p: { chain: Chain; request: Request; draft: Draft; available: st
 export function ActionForm(p: { chain: Chain; kind: Action; target?: Target; initial?: Draft }) {
   const { kind } = p;
   const defaults = Object.fromEntries(inputs[kind].map(([k, , type]) => [k, type === "json" ? "[]" : k === "fee" && kind === "settle_below" ? "200000" : type === "number" ? "0" : ""]));
+  if (kind === "treasury_open") Object.assign(defaults, { unit: "1000000", share: "5", rows: "4", reward: "100" });
   const [draft, setDraft] = createSignal<Draft>({ ...defaults, ...p.initial });
   const [request, setRequest] = createSignal<Request>(), [error, setError] = createSignal("");
   const set = (key: string, value: string) => { setError(""); setDraft(d => ({ ...d, [key]: value })); };
@@ -185,6 +198,12 @@ export function ActionForm(p: { chain: Chain; kind: Action; target?: Target; ini
     <Show when={kind === "treasury_upgrade"}><p class="note">The current floor remains in force. The new owner can authorize payments and future upgrades.</p></Show>
     <Show when={kind === "settle_below"}><p class="fine">Enter lists as JSON. Use addresses or four little-endian words for roots. Quote long decimal integers to preserve every digit.</p></Show>
     <div class="form" hidden={!!request()} inert={!!request()}>
+      <Show when={kind === "treasury_open"}>
+        <label><input type="checkbox" checked={draft().flexible === "yes"} onChange={e => {
+          set("flexible", e.currentTarget.checked ? "yes" : "no");
+          if (e.currentTarget.checked) set("rows", "1");
+        }} /> Allow partial payments up to the cap</label>
+      </Show>
       <For each={inputs[kind]}>{f => <Show when={f[0] !== "child" || !p.initial?.child} fallback={<p class="fine">Child {draft().child}</p>}>
         <Edit field={f} draft={draft()} set={set} />
       </Show>}</For>
@@ -202,11 +221,13 @@ export function ActionForm(p: { chain: Chain; kind: Action; target?: Target; ini
 
 const create = { agent: "agent_create", identity: "agile_create", contract: "bounty_create", treasury: "treasury_create", across: "across_instances" } as const;
 export function NewApp(p: { chain: Chain; kind: string }) {
-  const action = () => Object.hasOwn(create, p.kind) ? create[p.kind as keyof typeof create] : undefined;
+  const choices = () => ({ ...create, treasury: p.chain.runs().provenTreasuries ? "treasury_open" as const : create.treasury });
+  const action = () => Object.hasOwn(create, p.kind) ? choices()[p.kind as keyof typeof create] : undefined;
   const descriptions = {
     agent_create: "Set spending limits and an initial mind.",
     agile_create: "Choose an account’s rules and initial verifier.",
     bounty_create: "Reward a cheaper circuit under the same rules.",
+    treasury_open: "Set a permanent payment rule and pay finders for cheaper verifiers.",
     treasury_create: "Require owner approval and a permanent spending policy.",
     across_instances: "",
   };
@@ -215,7 +236,7 @@ export function NewApp(p: { chain: Chain; kind: string }) {
       <Show when={action() && p.kind !== "across"}><a href="#/apps/new">New account</a></Show>
     </nav>
     <h1>{action() ? titles[action()!] : "Create an app account"}</h1>
-    <Show when={action()} keyed fallback={<ul class="rows-plain"><For each={Object.entries(create).filter(([k, a]) => k !== "across" && available(p.chain, a))}>{([k, a]) =>
+    <Show when={action()} keyed fallback={<ul class="rows-plain"><For each={Object.entries(choices()).filter(([k, a]) => k !== "across" && available(p.chain, a))}>{([k, a]) =>
       <li><a href={"#/apps/" + k + "/new"}>{titles[a]}</a><p class="fine">{descriptions[a]}</p></li>
     }</For></ul>}>{kind => <Panel title="Prepare request" note="Use the public bytes from your program or prover. Never paste a private key.">
       <ActionForm chain={p.chain} kind={kind} />
