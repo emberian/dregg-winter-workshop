@@ -1317,6 +1317,12 @@ impl Reader<'_> {
 impl LoadedSlabCircuit {
     /// Decode, validate (`SlabCircuit.WF`) and lower Lean `encodeSlabCircuitSlbc` output.
     pub fn from_slbc_bytes(bytes: &[u8]) -> Result<Self, SlabCircuitError> {
+        Self::from_slbc_vec(bytes.to_vec())
+    }
+
+    /// [`Self::from_slbc_bytes`] of bytes the circuit keeps ([`Self::source_bytes`]).
+    pub fn from_slbc_vec(source: Vec<u8>) -> Result<Self, SlabCircuitError> {
+        let bytes = &source[..];
         let mut r = Reader { bytes, pos: 0 };
         if &r.take::<4>()? != SLBC_MAGIC {
             return Err(SlabCircuitError::Malformed("magic or version"));
@@ -1420,11 +1426,15 @@ impl LoadedSlabCircuit {
             return Err(SlabCircuitError::Unsupported("unrolled circuit has 2^32 or more terms"));
         }
 
+        // The flat rows and the projections of the sides below ([`Self::slot`]) are most of a large circuit.
+        let sides = || mul_rows.iter().flatten().chain(reads.iter().flat_map(|rd| core::iter::once(&rd.addr).chain(&rd.vals)));
+        let and_terms: usize = and_rows.iter().flatten().map(|lin| lin.terms.len()).sum();
+        let system = WordSystem::with_capacity(num_words, n_and + sides().count(), and_terms + sides().map(lin_cost).sum::<usize>());
         let mut c = Self {
             num_words,
             pub_io_words,
             and_rows: 0,
-            system: WordSystem::new(num_words),
+            system,
             projections: Vec::new(),
             mul_slots: Vec::new(),
             sum_rows,
@@ -1440,7 +1450,7 @@ impl LoadedSlabCircuit {
             calls: Vec::new(),
             call_index: Vec::new(),
             digest50: [0; DIGEST_BYTES],
-            source: bytes.to_vec(),
+            source: Vec::new(),
             keys: ReceiverKeys::default(),
         };
         // Keep v2 block AND templates compact inside `WordSystem` (zero unrolling of block AND rows).
@@ -1452,8 +1462,8 @@ impl LoadedSlabCircuit {
             });
             c.raw_to_system_block.push(index);
         }
-        for [a, b, lin_c] in &and_rows {
-            c.system.push_lin(a, b, lin_c);
+        for [a, b, lin_c] in and_rows {
+            c.system.push_lin(&a, &b, &lin_c);
         }
         c.and_rows = c.system.num_rows();
         for lins in mul_rows {
@@ -1473,6 +1483,7 @@ impl LoadedSlabCircuit {
         }
         c.system.validate().map_err(SlabCircuitError::WordOps)?;
         turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
+        c.source = source;
         Ok(c)
     }
 

@@ -206,7 +206,7 @@ fn specialize(st: &AdmitStatement, eqs: &[Equation; 6]) -> Result<LoadedSlabCirc
         }
     }
     debug_assert!(offsets.next().is_none());
-    LoadedSlabCircuit::from_slbc_bytes(&raw).map_err(|e| format!("flow admission template: {e:?}"))
+    LoadedSlabCircuit::from_slbc_vec(raw).map_err(|e| format!("flow admission template: {e:?}"))
 }
 
 /// Zero-knowledge ciphertext-to-escrow admission proof (`[digest (32 B) || fee commitment (32 B) || proof_bytes]`).

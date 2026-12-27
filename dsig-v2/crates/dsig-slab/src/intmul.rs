@@ -1631,27 +1631,24 @@ impl<E: MulField> IntMulCo<E> {
 /// unchanged (Dsig.Spine.Char2SplitEqSvo.rounds). The gather still needs
 /// each original word weight, recovered after theta in `project_runs`.
 fn packed_runs<E: MulField>(coefs: &[Vec<E>], operands: &[Vec<Vec<u64>>]) -> (Vec<E>, Vec<E>) {
-    let mut columns: Vec<(Vec<u64>, Vec<E>)> = (0..64).map(|_| (Vec::new(), Vec::new())).collect();
+    // Each word with its coefficients where they lie: a copy by lanes would be as large as `coefs`.
+    let mut tiles: Vec<(&[E], u64)> = Vec::with_capacity(operands.iter().map(Vec::len).sum());
     for (run, words) in coefs.iter().zip(operands) {
         debug_assert_eq!(run.len().div_ceil(64), words.len());
-        for (chunk, word) in run.chunks(64).zip(words) {
+        tiles.extend(run.chunks(64).zip(words).map(|(chunk, word)| {
             debug_assert_eq!(word.len(), 1);
-            for ((bits, weights), &x) in columns.iter_mut().zip(chunk) {
-                bits.push(word[0]);
-                weights.push(x);
-            }
-        }
+            (chunk, word[0])
+        }));
     }
     let mut unit = vec![E::ZERO; 64 * 64];
     for i in 0..64 {
         unit[65 * i] = E::ONE;
     }
     let gamma = par::map_range(64, 1, |i| {
-        let (bits, weights) = &columns[i];
         dsig_binfield::poly::bit_column_sums(
-            bits.len(),
-            |at, dst| dst.copy_from_slice(&weights[at..at + dst.len()]),
-            |j| bits[j],
+            tiles.len(),
+            |at, dst| dst.iter_mut().zip(&tiles[at..]).for_each(|(x, (chunk, _))| *x = chunk.get(i).copied().unwrap_or(E::ZERO)),
+            |j| tiles[j].1,
         )
     });
     (unit, gamma.into_flattened())

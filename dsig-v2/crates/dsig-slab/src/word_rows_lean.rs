@@ -191,14 +191,16 @@ pub(crate) fn receive_raw<A: Algebra<E>, E: MulField>(arena: &mut RecvArena<'_, 
 fn push_table(out: &mut Vec<u64>, consts: &[[u64; 3]], row_offs: &[u32], terms: &[crate::word_ops::PackedWordTerm], ops: &[u32]) -> u64 {
     let a = out.len();
     let n = consts.len();
+    let offs: &[u32] = if row_offs.is_empty() { &[0] } else { &row_offs[..3 * n + 1] };
+    let used = offs[offs.len() - 1] as usize;
+    // All of a flat circuit's words, 40 MB for a flow order's.
+    out.reserve_exact(4 + 3 * n + offs.len() + 2 * used);
     out.extend([n as u64, 0, 0, 0]);
     out[a + 1] = out.len() as u64;
     out.extend(consts.iter().flatten().copied());
     out[a + 2] = out.len() as u64;
-    let offs: &[u32] = if row_offs.is_empty() { &[0] } else { &row_offs[..3 * n + 1] };
     out.extend(offs.iter().map(|&o| o as u64));
     out[a + 3] = out.len() as u64;
-    let used = offs[offs.len() - 1] as usize;
     for t in &terms[..used] {
         let o = ops.binary_search(&t.op).expect("every shift is listed");
         out.extend([t.word_idx as u64, o as u64]);
@@ -294,7 +296,9 @@ pub(crate) fn words_lin(prod: &WordSystem, lin: &WordSystem, lanes: usize) -> Ve
     let mut out = words(prod, lanes);
     if !lin.consts.is_empty() {
         let b = out.len();
-        out.extend(words(lin, 0));
+        let lin = words(lin, 0);
+        out.reserve_exact(lin.len());
+        out.extend(lin);
         out[8] = b as u64;
     }
     out
