@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Shown.EscapeRights
 import SolanaLift.Shown.EscapeItemBase
 
 /-!
@@ -27,6 +28,8 @@ Any other account is one item, all of it, and the account of notes is none of th
 **An account of a ledger below** leaves too (`below`), by what its kind asks above, for the ledger that it is in. Its lamports are of one account of the vault's ledger, whose key is shown to be of a ledger inside it, so that account is no
 item itself. The vault does not count what it pays out of one account. This program is the one that writes its receipts, so it counts them (`counted`): what there are receipts for of a holding account is never more than it has.
 
+**Bearer rights** (Rights.handler) leave by a signature for the whole cell or by the proof of a note. The program counts the holder’s and the issuer’s units beside the issuer’s lamports.
+
 What else has a record is refused: a program's account that was made in the ledger, whose address says nothing of whose it is; a token account; and an account under any other key, which holds for others.
 
 The proof of what is private is a slab proof that the verifier's program checks, as it does every spend. What is public is opened here: the state root to the account's record, its key, the notes' state, and then
@@ -46,6 +49,7 @@ set_option autoImplicit false
 /-! ## The program -/
 
 def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems, items), (opCertify, certify), (opAccount, account_), (opStep, step), (opBelow, below),
+  (Rights.op, Rights.handler),
   (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut)]
 
 /-- Those that are not the vault's: the entry and these. They call functions of the vault's by the numbers these have there. -/
