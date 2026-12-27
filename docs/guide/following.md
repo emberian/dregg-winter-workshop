@@ -109,6 +109,21 @@ solana-squared escape --manifest network.toml --payer-key solana.json \
 
 A wallet that a passkey opens has no recovery code, and no command takes its account out yet.
 
+### Leaving a claims market
+
+For a custody vault that pins the partition instruction in `escape_item.so` and a deployed note verifier, give the market address and the recovery code of the wallet that received the notes.
+
+```sh
+solana-squared escape --manifest network.toml --payer-key solana.json \
+  --partition --address "$MARKET" --to "$RECIPIENT" --recovery-code code.txt
+```
+
+Run once per market. The command asks the manifest's light client for the account and the market's public history. Use `--from URL` to choose another server that has both at the frozen root and serves `/markets/quote` for `claim_notes`. If it has only some payment records, you may need another server to find every note. Keep the recovery code local. The command opens the wallet's records and makes a proof for each unspent note with a positive payout.
+
+Each leg pays its price at the recorded outcome times the units in the note. If the market failed or froze before resolution, each set splits evenly. For example, a two-leg set worth 101 lamports pays 50 for the first leg and 51 for the second. An order still held in the market's hall needs its own settlement and cannot leave as a note.
+
+The payment reveals the leg, units, nullifier, amount and recipient. The same nullifier can be paid only once. If interrupted, repeat with the same recipient. The command skips payments already made, and a replacement receipt uses the same share of the market's balance.
+
 What a settled batch paid out and nobody claimed: `solana-squared claim --seq <batch> --from <a follower>`. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone).
 
 **Proved.** Whoever kept a page of the last settled state has a run that pays them, without anybody's help and whatever others took out before (`holder_leaves_with_a_page`). That somebody has the batches up to the last one is not a theorem. It is why you would run this.
