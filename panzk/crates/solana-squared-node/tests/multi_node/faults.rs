@@ -206,7 +206,8 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
     for how in [Fault::Unanswered, Fault::Unsent] {
         for nth in 1.. {
             let before = n.see();
-            let funds = purse();
+            let prior = held();
+            let funds = n.l1.balance(&payer).unwrap() + prior;
             let told = wire.cut(nth, how);
             n.l1.deposit(1_000 + u64::from(nth), &solana_key(&addr(&alice)), None).unwrap();
             total += 1_000 + u64::from(nth);
@@ -233,8 +234,21 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
             assert_eq!(after.vault_lamports, before.vault_lamports + 1_000 + u64::from(nth));
             // When SETTLE landed before the crash, Tidy may already have refunded the check.
             // Charge only the deposit and transaction fees, whether the next proof reuses it or reopens it.
-            let escrow = held();
-            assert!(escrow == rent || (settled && escrow == 0), "{how:?} {nth}: {escrow} held after recovery");
+            let escrow = if let Some(account) = n.l1.rpc.accounts(&[check]).unwrap().pop().flatten() {
+                assert_eq!(account.owner, n.m().program_id().unwrap());
+                let bytes = account.data.len();
+                assert!(account.lamports >= n.l1.rpc.rent_exempt_minimum(bytes).unwrap());
+                if account.lamports != prior {
+                    // A reopened check funds the current proof plus one growth step after rounding.
+                    use dsig_solana_wire::wire::MAX_RESIZE_STEP;
+                    let paid = bytes.next_multiple_of(MAX_RESIZE_STEP) + MAX_RESIZE_STEP;
+                    assert_eq!(account.lamports, n.l1.rpc.rent_exempt_minimum(paid).unwrap(), "{how:?} {nth}: rent for {bytes} bytes");
+                }
+                account.lamports
+            } else {
+                assert!(settled, "{how:?} {nth}: the restarted check was not retained");
+                0
+            };
             let returned = n.l1.balance(&payer).unwrap() + escrow;
             let fees = funds.checked_sub(returned + 1_000 + u64::from(nth)).expect("no credit from a restart");
             assert!(fees <= calm + rent / 4, "{how:?} {nth}: {fees} in fees, {escrow} still held");
