@@ -13,7 +13,8 @@ Cells 8,10,12 describe the batch, issuer and lot. Cells 14,16 and 18,20
 hold the old and new headers and order-list roots. Action 22 is kind,
 index, price 0 and price 1. 24,26,28 are the participant, order and
 credit. 30 through 37 hold the changed cells for SignedRights. Rows
-start at 38 and contain participant, order, credit and proposed fill. -/
+start at 38 and contain participant, order, credit and proposed fill.
+On append, 38 and 40 open the old row hash and both physical totals. -/
 
 namespace PanZk.Zkvm.GeneralVenueBook.Hall
 open SemVmRegionsEmit SemDsl SemVmState SolanaSquared.Book
@@ -114,7 +115,16 @@ def deposit : SemM U := do
   let credit ← atD 28
   sameD credit ⟨cash,x,y,z⟩
   requireEqW (← atD 18).c (← plus (← atD 14).c cash)
-  sameD (← atD 20) (← chainM (← atD 16) [← atD 24,o,credit])
+  let rows ← atD 38
+  let totals ← atD 40
+  requireEqW totals.c z
+  requireEqW totals.d z
+  sameD (← atD 16) (← hashD rows totals)
+  let u ← plus totals.a x
+  let v ← plus totals.b y
+  amountM u
+  amountM v
+  sameD (← atD 20) (← chainM rows [← atD 24,o,credit,⟨u,v,z,z⟩])
   next 4 z z []
 
 /-- Verify each order's demand at the two common prices. The newly
@@ -162,8 +172,13 @@ def scan : SemM U := do
   let j ← plus i (← lit 1)
   let more ← j <w (← atD 14).b
   withGuard (← notW more) (do
-    sameD old (← atD 16)
-    sameD now (← atD 20)
+    amountM x
+    amountM y
+    sameD (← hashD old ⟨x,y,z,z⟩) (← atD 16)
+    let paid ← atD 28
+    let xx ← sub x (← muxW clear z paid.b)
+    let yy ← sub y (← muxW clear z paid.c)
+    sameD (← hashD now ⟨xx,yy,z,z⟩) (← atD 20)
     requireEqW m (← atD 14).c
     requireEqW m r
     requireEqW x u
@@ -196,7 +211,7 @@ def pay : SemM U := do
     let x ← orW (← xorW who.a last.a) (← xorW who.b last.b)
     let y ← orW (← xorW who.c last.c) (← xorW who.d last.d)
     requireW (← neZeroW (← orW x y))
-    let salt ← chainM zero [⟨← lit 0x48414c4c504159,a.a,a.b,z⟩,home,who,o]
+    let salt ← chainM zero [⟨← lit 0x48414c4c504159,a.a,a.b,z⟩,home,who,o,a,← atD 20]
     sameD (← atD 0) (← chainM zero [← hashD salt zero,home,who]))
   withGuard rights (do
     let mut our := zero
@@ -208,7 +223,7 @@ def pay : SemM U := do
       let yes ← neZeroW n
       our ← muxD yes (← chainM our [issuer,⟨leg,amount,z,z⟩]) our
       their ← muxD yes (← chainM their [issuer,⟨leg,← z -w amount,z,z⟩]) their
-    let number ← muxW take (← lit (2^63)) o.d
+    let number ← muxW take (← (← lit (2^63)) +w a.b) o.d
     let salt ← chainM zero [⟨← lit 26,number,z,z⟩,home,our,who,their]
     let tx ← chainM zero [← hashD salt zero,home,who,← atD 30,← atD 32]
     let both ← andW (← neZeroW c.b) (← neZeroW c.c)

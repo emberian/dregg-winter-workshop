@@ -67,9 +67,12 @@ def anchor : SemM U := do
     distinct w u
     let first ← muxD (← a.d === (← lit 2)) v u
     let second ← muxD (← a.d === z) v w
-    distinct first f
-    distinct second f
-    notRights second
+    distinct u f
+    distinct v f
+    distinct w f
+    notRights u
+    notRights v
+    notRights w
     let salt ← chainM zero [⟨← lit anchorTag,a.b,a.c,a.d⟩,f,terms]
     sameD (← atD 0) (← chainM zero [← hashD salt zero,f,first,second]))
   withGuard (← a.a === one) (do
