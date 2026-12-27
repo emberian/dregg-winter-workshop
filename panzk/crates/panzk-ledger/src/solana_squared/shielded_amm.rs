@@ -5013,10 +5013,11 @@ mod tests {
         let mut full = s0.clone();
         full.archival.as_mut().unwrap().archive = global_nullifiers::GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, 1u64 << 16);
         {
+            let root = full.archive().root();
             let v = Arc::make_mut(&mut full.view);
             v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
                 &(16u64).to_le_bytes()[..],
-                &full.archive().root(),
+                &root,
                 &(1u64 << 16).to_le_bytes(),
             ].concat()).unwrap();
         }
@@ -5114,10 +5115,11 @@ mod tests {
             let mut held_old = s0.clone();
             held_old.archival.as_mut().unwrap().archive = global_nullifiers::GlobalArchive::from_count_for_test(depth, NULLIFIER_MAX_DEPTH, count);
             {
+                let root = held_old.archive().root();
                 let v = Arc::make_mut(&mut held_old.view);
                 v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
                     &(depth as u64).to_le_bytes()[..],
-                    &held_old.archive().root(),
+                    &root,
                     &count.to_le_bytes(),
                 ].concat()).unwrap();
             }
@@ -5216,10 +5218,11 @@ mod tests {
         let mut at_boundary = live0.clone();
         at_boundary.archival.as_mut().unwrap().archive = global_nullifiers::GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, 65_536);
         {
+            let root = at_boundary.archive().root();
             let v = Arc::make_mut(&mut at_boundary.view);
             v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
                 &16u64.to_le_bytes()[..],
-                &at_boundary.archive().root(),
+                &root,
                 &65_536u64.to_le_bytes(),
             ].concat()).unwrap();
         }

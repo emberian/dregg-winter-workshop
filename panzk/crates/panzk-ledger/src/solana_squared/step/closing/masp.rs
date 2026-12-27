@@ -500,7 +500,7 @@ pub fn stage_masp(archive: &GlobalArchive, spend: &Spend) -> Result<(GlobalArchi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solana_squared::step::{Auth, Batch, Keys, Ledger, OwingPort, StepLeg, StepRightsBook, account};
+    use crate::solana_squared::step::{Auth, Batch, Keys, Ledger, OwingPort, StepLeg, StepRightsBook, account, short};
 
     #[test]
     fn masp_terms_and_marked_bound_key_disjoint_from_legacy_pool5() {
@@ -607,8 +607,8 @@ mod tests {
             rtx.append(&mut batch).expect("RightsTx appends cleanly with MASP marked bound_vk");
             assert_eq!(batch.claims.len(), rtx.names().len());
             ledger = batch.ledger;
-            assert_eq!(ledger.get(&cell_masp.key()).unwrap().as_vk().unwrap().commitment[0], out);
-            assert_eq!(ledger.get(&cell_bob.key()).unwrap().as_vk().unwrap().commitment[0], out);
+            assert_eq!(short(&ledger.get(&cell_masp.key()).unwrap().as_vk().unwrap().commitment)[0], out);
+            assert_eq!(short(&ledger.get(&cell_bob.key()).unwrap().as_vk().unwrap().commitment)[0], out);
         }
     }
 }

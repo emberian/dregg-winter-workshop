@@ -17,17 +17,17 @@ use crate::solana_squared::evidence::{Chain, Form, Proof, Stripped, Verifier, Vk
 use crate::solana_squared::fission::{Pool, PoolKey, Rate as PoolRate, Terms as PoolTerms};
 use crate::solana_squared::frozen_escape::{self, Item as EscapeKind};
 use crate::solana_squared::frozen_subasset_unwind::FrozenSubAssetUnwind;
-use crate::solana_squared::global_nullifiers::{GlobalArchive, GlobalBatchRebaser, GlobalVerifier};
+use crate::solana_squared::global_nullifiers::{GlobalArchive, GlobalVerifier};
 use crate::solana_squared::scoring_dealer::derive_drg_right_sub_asset;
 use crate::solana_squared::step::{l1_asset, tx_of, wide};
-use crate::solana_squared::{Account, Action, Asset, Delta, Exec, Key, Leg, NATIVE, Rules, State, VkAccount, net};
+use crate::solana_squared::{Account, Action, Asset, Backend as _, Delta, Exec, Key, Leg, NATIVE, Rules, State, VkAccount, net};
 use ed25519_dalek::Signer as _;
 use dreggference_wire::pool5::DrgPool5Note;
 use dreggference_wire::pool5_banked::{BankedCircuit, verify_banked_sbf};
 use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::ledger_run::{Crossing, ZERO, chain_from, token_kind};
-use dsig_solana_wire::note_out::{self, NoteOut, Refused as NoteOutRefused};
+use dsig_solana_wire::note_out::{NoteOut, Refused as NoteOutRefused};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::places::{EMPTY, digit, lone, place};
 use dsig_solana_wire::prover::verify_solana_slab_host;
@@ -976,9 +976,10 @@ fn verifier_only_stateless_validator_matches_archival_at_1b_scale_under_16kb_ram
     let mut arch_boundary = archival_cur.clone();
     arch_boundary.archival.as_mut().unwrap().archive = GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, 65_535);
     {
+        let root = arch_boundary.archive().root();
         let v = Arc::make_mut(&mut arch_boundary.view);
         v.nullifiers = GlobalVerifier::from_bytes(
-            &[&16u64.to_le_bytes()[..], &arch_boundary.archive().root(), &65_535u64.to_le_bytes()].concat(),
+            &[&16u64.to_le_bytes()[..], &root, &65_535u64.to_le_bytes()].concat(),
         )
         .unwrap();
     }
