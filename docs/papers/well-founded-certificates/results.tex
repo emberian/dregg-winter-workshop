@@ -44,7 +44,7 @@ pass the three tests. Truth values are accepted with some ranks if and only if t
 The checker over lists of rules has the same two properties, without the bounds on $m$ and $L$, and makes $2n+m+L$ loop iterations
 when $0<n<2^{32}$ and both arrays have length $n$, and none otherwise.
 \leanpart{\lean{checkSingleFlat\_iff\_wf}, \lean{checkSingleFlat\_exact}, \lean{checkSingle\_exact}, \lean{checkSingleProfile\_eq}.}
-\rpart{Scope.} Every input, malformed ones included. The iteration count is that of the scan over lists. The time bound of Section~\ref{sec:solver} is an argument on paper.
+\rpart{Scope.} Every input, malformed ones included. The iteration count is that of the scan over lists. It is a count of loop iterations and not of machine time.
 \end{res}
 
 \begin{res}[rank generation]\label{res:ranks}
@@ -86,7 +86,7 @@ table. For well-formed $(P, D)$ the rules built from a table are the facts of $D
 the hash table agrees with the reference lookup in a balanced search tree on every table, and the compiled construction of the
 active program returns the same program as the reference definition.
 \leanpart{\lean{mem\_matchPos\_iff}, \lean{mem\_instances\_iff}, \lean{numberRows\_lookup}, \lean{plan\_eq}, \lean{activeProgram\_indexed}.}
-\rpart{Scope.} Equality of results, with the order and multiplicity of the rules. The expected cost of hashing is an argument on paper.
+\rpart{Scope.} Equality of results, with the order and multiplicity of the rules. The number of hash probes is not part of the statement.
 \end{res}
 
 \begin{res}[presented operators]\label{res:alternating}

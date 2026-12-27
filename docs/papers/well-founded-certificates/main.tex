@@ -130,7 +130,7 @@ The contributions are the following.
 \item \emph{Exactness.} An interpretation passes the tests with some rank if and only if it is the well-founded
   model. There are programs for which the tests admit only one rank, and that rank uses all $n$ values
   (Section~\ref{sec:single}).
-\item \emph{A certifying solver and a linear-time checker.} The solver derives ranks from its own evaluation order and
+\item \emph{A certifying solver and a single-scan checker.} The solver derives ranks from its own evaluation order and
   returns only answers that the checker has accepted. The checker is one scan of flat arrays (Section~\ref{sec:solver}).
 \item \emph{Safe Datalog with negation.} The certificate is a finite table of facts with values and ranks. An accepted
   table determines the well-founded model over every domain $\{0,\dots,N-1\}$ that contains the constants of program, database and table, and a certifying solver
@@ -193,8 +193,7 @@ Both rules for the guard $a_0$ need $a_0$, so the guard is false and the rules $
 still count as dependencies: every atom depends on $a_0$, and $a_0$ depends on every atom through $a_{n-1}$
 (Figure~\ref{fig:spine}). The program is therefore a single strongly connected component. Its true atoms are those of
 odd index, of which $k$ rounds find the ones of index at most $2k$, and the alternating fixpoint takes exactly
-$\lfloor n/2 \rfloor + 1$ rounds (Result~\ref{res:rounds}). Since each round reads every rule, evaluating it round by round costs
-$\Theta(n^2)$ steps.
+$\lfloor n/2 \rfloor + 1$ rounds (Result~\ref{res:rounds}). Each round reads all $2n$ rules, so an evaluation round by round reads a number of rules that is quadratic in $n$.
 
 \begin{figure}[t]
 \centering
@@ -317,7 +316,7 @@ $i + 1 < n$, every atom is true, and test~(1) forces $r(a_0) < r(a_1) < \dots < 
 the only certificate has $r(a_i) = i$ (Result~\ref{res:strict}). The guarded chain~\eqref{eq:guarded} has the same unique
 rank, although it is a single component (Result~\ref{res:rounds}).
 
-\section{Certifying Solver and Linear-Time Checker}\label{sec:solver}
+\section{Certifying Solver and Single-Scan Checker}\label{sec:solver}
 
 A solver can propose ranks as it computes a model. We store programs and ranks as arrays of 32-bit words and truth values as bytes, and require
 $0<n<2^{32}$, $m<2^{32}$ and $L<2^{32}$.
@@ -368,8 +367,8 @@ refuses an invalid truth value, a rank that is not below $n$, a true atom withou
 
 The scan visits each rule and each literal occurrence once. For the formulation over lists of rules, which needs a single mark per atom, we prove an exact count of
 $2n + m + L$ loop iterations: one for each mark initialized, each rule, each literal and each atom of the final pass
-(Result~\ref{res:checker}). This is $33$ for program~\eqref{eq:example}. With constant-time word operations, array access and
-in-place updates, the time is $O(n+m+L)$, whatever the number of rounds that a solver needed.
+(Result~\ref{res:checker}). This is $33$ for program~\eqref{eq:example}. The count is linear in the size of the program and does not depend on the number of rounds that a solver needed. It is what we call linear time, in the
+cost model in which an iteration, with its array accesses and in-place updates, is one step.
 
 \section{Safe Datalog with Negation}\label{sec:datalog}
 
@@ -452,8 +451,8 @@ head is not in the table is refused at this point, so that~(a) needs no separate
 is hashed by relation and by relation and first column, and row numbers are found in a third hash table that is filled in row
 order. A body of the form $R(u,v), Q(v,w)$ with distinct variables runs as a single loop with one bucket probe per
 row of $R$. The definitions that the proofs refer to use a balanced search tree and general joins. The compiled code is proved to return the same
-list of active rules, with the same order and multiplicity (Result~\ref{res:joins}). Count a comparison or a hash of a constant as one step, which is accurate for constants of machine-word size. Hash probes then have expected constant cost. For a fixed program the expected time is therefore linear
-in the size of $D$ and $A$ and the number of partial matches that the joins visit in the given literal order.
+list of active rules, with the same order and multiplicity (Result~\ref{res:joins}). The work of a check thus consists of passes over $D$ and $A$, one visit for each partial match of a join in the given literal order, a hash probe for each lookup, and the scans of the active rules. No
+part of it enumerates the domain. Section~\ref{sec:cost} measures it.
 
 \para{Solving.} The certifying solver starts from the deduplicated database and adds the heads of all joins until nothing
 changes. This takes at most as many steps as there are facts over the constants of $P$ and $D$, and yields the least closed table. It then builds
@@ -514,7 +513,7 @@ These are the conditions for the game, with \emph{rejected} for \emph{won} and \
 from an argument to its attackers, one certificate serves both readings (Figure~\ref{fig:arena}).
 
 \para{One checker for both.} The graph is stored in CSR form, with the successors or the attackers of each vertex in one row. The scan
-reads each row once and keeps the Booleans that the three conditions ask for. The rows of an accepted input together hold exactly the stored edges, so the time is linear in vertices and edges, and no rule is built. Labels are accepted with some ranks if
+reads each row once and keeps the Booleans that the three conditions ask for. The rows of an accepted input together hold exactly the stored edges, so each edge is visited once, and no rule is built. Labels are accepted with some ranks if
 and only if they are those of the game, or of the grounded semantics (Result~\ref{res:graphs}).
 
 \para{Certificates for one position.} The labels above cover the whole graph. Thapa certifies the draw of a single
