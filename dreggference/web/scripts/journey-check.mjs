@@ -191,6 +191,8 @@ async function withNothing() {
   await ben.shot("3-asks");
 
   await Promise.all([funded, forEva]);
+  // Each context has its own connection pool, all from the same address.
+  await dora.page.context().close();
   const cleo = await person("cleo", request, cleos);
   await cleo.page.getByRole("heading", { level: 1, name: /^Pay 0\.002 SOL to/ }).waitFor();
   await cleo.press("Connect Stand-in"); await cleo.shot("1-is-asked");
@@ -199,6 +201,7 @@ async function withNothing() {
   await cleo.shot("2-paid");
   await until("ben to have it", async () => { await ben.page.mouse.click(5, 5); return await ben.holds() === "0.007"; }, PATIENCE);
   step("cleo, who has no account here, paid ben's request from her Solana wallet");
+  await Promise.all([cleo.page.context().close(), ben.page.context().close()]);
   for (const [at, says] of [[link, /^This link is empty$/], [SITE + "/#/take/12", /^This link is incomplete$/], [SITE + "/#/ask/" + "1".repeat(32), /^This account cannot receive a deposit on /]]) {
     const p = await person("late", at); await p.page.getByRole("heading", { level: 1, name: says }).waitFor(); await p.page.context().close();
   }
@@ -222,10 +225,24 @@ async function withAPasskey(dora) {
   step(`eva has it in an account of her passkey, after one press and ${((Date.now() - from) / 1000).toFixed(1)} s`);
   const kept = await eva.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault"));
   assert.deepEqual(Object.keys(JSON.parse(kept)), ["v", "kdf", "passkey"], "her browser keeps no key");
-  await eva.page.getByRole("link", { name: "Open your account" }).click(); await eva.holding("0.002");
+  await eva.page.getByRole("link", { name: "Open your account" }).click();
+  // If navigation opened a fresh document, its worker has no unlocked key.
+  // Reopen the saved account with the same authenticator. Never create a second one.
+  const reopen = eva.page.getByRole("region", { name: "Reopen your account", exact: true });
+  const balance = eva.page.locator("p.balance").first();
+  await reopen.or(balance).first().waitFor();
+  if (await reopen.isVisible()) {
+    step("eva is asked to reopen the account after following the link");
+    await eva.press("Open my account", reopen);
+  }
+  await eva.holding("0.002");
+  const saved = () => eva.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault"));
+  assert.equal(await saved(), kept, "the same passkey registration after following the link");
+  step("eva sees the payment in her account");
   const received = BigInt((await eva.did("Received by link")).seq);
   await eva.page.goto(payments); await eva.page.reload(); await eva.page.getByRole("heading", { level: 1, name: "Welcome back" }).waitFor(); await eva.shot("3-comes-back");
   await eva.press("Open your account"); await eva.press("Open my account"); await eva.holding("0.002");
+  assert.equal(await saved(), kept, "the same passkey registration after reloading");
   await eva.page.goto(SITE + "/#/you/keys"); await eva.page.getByText(/There is no recovery code/).waitFor(); await eva.shot("4-settings");
   await eva.press("Sign out of this browser"); await eva.press("Sign out");
   await eva.page.getByText(/No wallet is open/).waitFor(); await eva.page.goto(payments);
@@ -238,6 +255,7 @@ async function withAPasskey(dora) {
   const { execution } = await ask("/manifest");
   await Promise.all([received, sent].map(seq => waitForProof(node, seq, execution, PATIENCE)));
   step(`the passkey wallet received in batch ${received} and spent in batch ${sent}, both settled by proof`);
+  await eva.page.context().close();
 }
 
 try {
