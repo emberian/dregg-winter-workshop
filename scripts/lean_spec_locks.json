@@ -620,6 +620,10 @@
     "SolanaLift.Vault.AccountScan.Calls": {
       "file": "solana-lift/lean/SolanaLift/Vault/AccountScanSound.lean",
       "why": "trust [SOLANA-RUNTIME]: a token program's TransferChecked and GetAccountDataSize, and return data, write only where they are told; the audit counts it as concluded, by run_calls, which is about a model of a runtime"
+    },
+    "Solana.QAx.CallsEqsHold": {
+      "file": "panzk/lean/Solana/QAxWiring.lean",
+      "why": "trust [PROOF-EXTRACTION, FIAT-SHAMIR]: callsEqsHold_of_verifyCalls proves the equations for the merged Lean layout. Applying it to dsig_agg::wiring requires agreement with that Rust verifier, authentication of the PCS boundary evaluation and the Fiat-Shamir challenges."
     }
   },
   "axiom_roots": [

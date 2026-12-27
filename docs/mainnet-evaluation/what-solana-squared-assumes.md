@@ -95,7 +95,8 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `PanZk.Zkvm.SolanaSquared.Book.Sound` | the proof system, for the step book's keys: that a check which finished has a run of the book; sound_of_runs gives Sound where the finished check is of a run (StepRan) |
 | `PanZk.Zkvm.SolanaSquared.Book.SpendSeen` | A finished digest check yields a trace on the requested exit tape with the account’s settled anchors, spent list and hash log. `spendSeen_of_checked_traces` derives the opening for amounts below 2^64. `payment_of_finished_trace` identifies the hash inputs to check if different exits share a digest. |
 | `RvLift.Arx.PortAccepted` | the prover's acceptance share on these host words exceeds the error share |
-| `Solana.QAx.CertTableSound` | of the shown receipt r, its table's rows and equations; QAxGkr.keccakRows_or_gkr_bound bounds the rows by the Keccak-GKR's error, over coins and given the boundary claims |
+| `Solana.QAx.CallsEqsHold` | callsEqsHold_of_verifyCalls proves the equations for the merged Lean layout. Applying it to dsig_agg::wiring requires agreement with that Rust verifier, authentication of the PCS boundary evaluation and the Fiat-Shamir challenges. |
+| `Solana.QAx.CertTableSound` | certTableSound_of_verifyCalls still needs the roster and weight checks, KeccakRows, a true boundary opening and nonexceptional challenges for the certificate actually accepted. |
 | `Solana.QAx.KeccakRows` | Keccak-GKR at the shown committed table: keccakRows_or_gkr_bound bounds by gkrErr/\|S\| the coins on which verifyGkr accepts a table that is not KeccakRows with both boundary claims true; the opening behind those claims and Fiat-Shamir are outside; keccakRows_of_states is the table of a prover that ran the permutation |
 | `Solana.SlotReceipt.BatchReceived` | the shown Ed25519 batch proof's statement on these signatures |
 | `SolanaLift.SolanaSquared.Whole.Broke` | four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run |
@@ -129,6 +130,8 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `Dsig.Spine.OpeningFs.RbrFiatShamir` | duplex Fiat-Shamir from round-by-round soundness, a stated bound |
 | `PanZk.Passkey.JointWhirP256.StaggeredTripleQromEnvelope` | the [CDHZ25] QROM envelope from RBR error, imported from the paper |
 | `PanZk.Zkvm.LineFold.Leak` | the bad event of a round; theorems take its negation on the tape |
+| `Solana.QAx.CallsEqsHold` | callsEqsHold_of_verifyCalls proves the equations for the merged Lean layout. Applying it to dsig_agg::wiring requires agreement with that Rust verifier, authentication of the PCS boundary evaluation and the Fiat-Shamir challenges. |
+| `Solana.QAx.CertTableSound` | certTableSound_of_verifyCalls still needs the roster and weight checks, KeccakRows, a true boundary opening and nonexceptional challenges for the certificate actually accepted. |
 | `SolanaLift.SolanaSquared.Whole.Broke` | four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run |
 
 ### SIGNATURE-UNFORGEABILITY
