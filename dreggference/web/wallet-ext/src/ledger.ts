@@ -848,7 +848,7 @@ export class Ledger {
     const salt = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what])))));
     let choice = 0, now = at;
     type Payment = { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } };
-    const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, what, until: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; until: string; tx: string; paid?: Payment | null; returned?: [string, Payment][] | null };
+    const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, maxFee: fee, what, until: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; until: string; tx: string; paid?: Payment | null; returned?: [string, Payment][] | null };
     let signed = await sign();
     const leave = what.leave as { to: string } | undefined, stays = words(PLAIN);
     // Of an agent's move the network makes the agent's part itself, and this account's is the other.
@@ -1365,9 +1365,13 @@ export class Ledger {
         if (!("lane_hex" in k) || BigInt(k.slot) + 1n !== window(BigInt(k.slot)).closes) continue;
         const [paid, nonces] = await Promise.all([this.#nonce("0"), Promise.all(goods.map(a => this.#nonce(a)))]), { batch } = window(BigInt(k.slot));
         const basket = { ...of, batch, limit, lots, sell, first, last, salt, fee: 0n, nonces: sell ? nonces.slice(first, last + 1) : [String(BigInt(paid) + 1n)], slot: String(k.slot) };
+        if (k.hall_bytes == null || k.hall_bits == null) throw new Error("Missing sealed basket dimensions.");
+        const quote = await node.feeQuote(k.hall_bytes, k.hall_bits, true);
         const { byte, bit, margin } = k.prices;
+        if (BigInt(quote.batch) !== BigInt(next.seq) || byte !== quote.prices.byte || bit !== quote.prices.bit || margin !== quote.prices.margin) continue;
         const s = await this.wallet.approve({ sealedBasket: { basket, sealers: k.sealers, lane: k.lane_hex, anchor: k.anchor_hex, pair: k.pair, columns: k.columns.map(c => ({ member: c.member, key: c.key_hex, path: c.path_hex })),
-          prices: { byte: String(byte), bit: String(bit), margin: String(margin) }, bits: String(k.hall_bits), nonce: paid } }) as { lane: string; order: string; deposit: string };
+          prices: { byte: String(byte), bit: String(bit), margin: String(margin) }, bits: String(k.hall_bits), maxFee: quote.max_fee,
+          quote: { bytes: quote.bytes, traceBits: quote.trace_bits, fee: quote.fee, reserve: quote.void_reserve }, nonce: paid } }) as { lane: string; order: string; deposit: string };
         try { await node.submit({ kind: "submit_blind_order", lane_hex: s.lane, order_wire_hex: s.order }); } catch (e) {
           // Never silently re-seal after exclusion or a missed round: under single-use GGM tickets an excluded ticket stays sealed,
           // while a lane-bound blind order must not be re-submitted automatically without explicit user approval.

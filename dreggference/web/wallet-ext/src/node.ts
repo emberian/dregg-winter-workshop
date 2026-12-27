@@ -157,8 +157,14 @@ export type Markets = {
     ended: { deposit: string; batch: string; owner: string; takes: { asset: string; amount: string }[] }[]; resolved: HallResult[];
   };
 };
-/** The seats' keys for one batch, whose slot is `slot`, and what an order sealed with them pays by. `hall_bits` is what every order of the hall asks for. */
-export type SlotKeys = { lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
+export type FeeQuote = {
+  batch: string; bytes: string; trace_bits: string; fee: string; max_fee: string; void_reserve: string;
+  prices: { byte: number; bit: number; margin: number };
+  focil: { samples: number; p25: string | null; p50: string | null; p90: string | null; rate_unit: string };
+  desk: { answer: "Promised" | "Sequenced"; risk: string; headroom: string };
+};
+/** All sealed baskets use the same public byte and trace budgets. */
+export type SlotKeys = { hall_bytes: number | null; lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
   sealers: { seed: string; roots: string[]; threshold: number }; prices: { byte: number; bit: number; margin: number } };
 /** Newer nodes include these views in /markets. The decimal strings can exceed 53 bits. */
 export type VenueSummary = VenueStatus & {
@@ -299,6 +305,10 @@ export class Node {
   chains(): Promise<{ followed_hex: string } | null> { return this.#ask("/chains"); }
   /** What an order would come to now, if nobody else came. */
   marketQuote<T>(of: Record<string, unknown>): Promise<T> { return this.#ask("/markets/quote", actionJson(of), LOOK); }
+  /** The current price schedule and a nonbinding quote. Byte counts exclude the sealed fee envelope. */
+  feeQuote(bytes: number, bits: number, sealed: boolean): Promise<FeeQuote> {
+    return this.#ask(`/fees/quote?bytes=${bytes}&trace_bits=${bits}&sealed=${sealed}`);
+  }
   /** One public snapshot for the positions view. Older nodes only know claim_notes. */
   async standings(addresses: string[]): Promise<(MarketStanding | null)[]> {
     if (!addresses.length) return [];

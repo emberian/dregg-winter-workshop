@@ -573,7 +573,15 @@ export class Wallet {
       request = { ...request, settleFlowOrder: { ...order, pending } };
     }
     const update = request.update as Record<string, unknown> | undefined;
-    if (update) await this.#knows(update);
+    if (update) {
+      await this.#knows(update);
+      // A capped approval binds its last slot. Honor an earlier caller
+      // deadline and never move it while the approval dialog is open.
+      update.maxFee ??= update.fee;
+      const last = BigInt(await this.#slot()) + SIGNED_FOR;
+      const requested = BigInt(String(update.until ?? 0));
+      update.until = String(requested === 0n || last < requested ? last : requested);
+    }
     const review = this.core.call<Review>({ review: { request, pins } });
     // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.
     const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece";
@@ -591,8 +599,16 @@ export class Wallet {
       const network = what?.shield || what?.shieldReturn ? await this.network() : undefined;
       const detection = network?.syncMirrors && network.vault === pins.vault ? await this.#plan(network) : undefined;
       const authorize = () => this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } });
-      // Its last slot is counted from now. The batches moved on while the user read.
-      if (update) update.until = String(BigInt(await this.#slot()) + SIGNED_FOR);
+      if (update && BigInt(await this.#slot()) > BigInt(String(update.until))) throw new Error("This fee approval has expired. Review the payment again.");
+      if (kind === "sealedBasket") {
+        const order = request.sealedBasket as { lane: string; anchor: string; pair: number };
+        const n = await this.network();
+        if (!n) throw new Error("No network is pinned.");
+        const live = await new Node(n.sequencer).slotKeys();
+        if (live.lane_hex !== order.lane || live.anchor_hex !== order.anchor || live.pair !== order.pair) {
+          throw new Error("The approved round ended. Review a new order before sealing.");
+        }
+      }
       const signed = update ? await this.#write(() => alone(async () => {
         const all = await this.#knows(update), signed = authorize();
         await this.#keepUses(all, signed.uses as Use[]);
