@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Select narrow checks from the proposed Git tree. Never inspect a neighbour's checkout."""
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath as Path
 import io
 import os
@@ -14,6 +14,9 @@ import gate_census as census
 
 GATES = 'scripts/integrator-gates.tsv'
 ARTS = 'scripts/artifacts.tsv'
+# lb-rustc enables incremental test builds for these packages. Source paths
+# and test names always come from the proposed manifests and module trees.
+INCREMENTAL = {'panzk-zkvm', 'solana-squared-node', 'dreggference-node', 'dreggference-sdk'}
 
 
 def git(*args, data=None, env=None):
@@ -53,6 +56,7 @@ class Job:
     cwd: str = '.'
     env: tuple = ()
     npm: bool = False
+    omitted: tuple = ()
     sources: frozenset = field(default_factory=frozenset, compare=False, repr=False)
 
     def __str__(self):
@@ -98,7 +102,14 @@ def lean(tree, files, rows, notes):
             targets[d].add('+' + mod)
     if not targets:
         raise ValueError('no surviving Lean module or importer to check')
-    for d, mods in sorted(targets.items()):
+    # Finish the edited modules first. Lake otherwise keeps building unrelated
+    # dependencies of clients long after finding an error in the edit.
+    direct = {'+' + name for name in names}
+    phases = [(d, mods & direct) for d, mods in sorted(targets.items())]
+    phases += [(d, mods - direct) for d, mods in sorted(targets.items())]
+    for d, mods in phases:
+        if not mods:
+            continue
         deps, todo = set(), [m[1:] for m in mods]
         while todo:
             for path in paths[todo.pop()] - deps:
@@ -113,24 +124,7 @@ def lean(tree, files, rows, notes):
             yield Job('lb', ('scripts/emit-all', name))
 
 
-def touched_tests(text, hunks):
-    """Functions whose bodies intersect an added or removed line."""
-    hits = set()
-    for m in re.finditer(r'(?m)^[ \t]*(?:pub )?(?:async )?fn\s+(\w+)\b[^;{]*\{', text):
-        start = text.count('\n', 0, m.start()) + 1
-        if not any(end >= start for _, end in hunks):
-            continue
-        i, depth = m.end(), 1
-        while depth and (t := census.TOKEN.search(text, i)):
-            i = census.block_end(text, t.start()) if t['block'] else t.end()
-            depth += int(bool(t['open'])) - int(bool(t['close']))
-        end = text.count('\n', 0, i) + 1
-        if any(start <= b and a <= end for a, b in hunks):
-            hits.add(m[1])
-    return hits
-
-
-def rust(tree, base, directory, files, gates, notes):
+def rust(tree, directory, files, gates, notes):
     manifest = directory + '/Cargo.toml'
     src = tree.texts(f for f in tree.files if f.startswith(directory + '/') and
                      (f == manifest or f.endswith('.rs')))
@@ -150,9 +144,10 @@ def rust(tree, base, directory, files, gates, notes):
     if directory + '/' + library in src:
         roots['lib'] = library
     for kind, folder in [('bin', 'src/bin'), ('test', 'tests'), ('example', 'examples')]:
-        if kind == 'bin' and directory + '/src/main.rs' in src:
+        auto = cfg['package'].get('auto' + kind + 's', True)
+        if auto and kind == 'bin' and directory + '/src/main.rs' in src:
             roots['bin:' + package] = 'src/main.rs'
-        for f in src:
+        for f in src if auto else ():
             rel = f[len(directory)+1:]
             m = re.fullmatch(folder + r'/([^/]+?)(?:/main)?\.rs', rel)
             if m:
@@ -163,7 +158,7 @@ def rust(tree, base, directory, files, gates, notes):
                 roots[kind + ':' + item['name']] = item['path']
     wanted = {f for f in files if f in src and f.endswith('.rs') and not f.endswith('/build.rs')}
     checked, seen_files = set(), set()
-    groups = defaultdict(set)
+    groups, omitted = defaultdict(set), defaultdict(set)
     for target, root in roots.items():
         if target != 'lib' and not any(f == directory + '/' + root or
                 f.startswith(directory + '/' + str(Path(root).parent) + '/') for f in wanted):
@@ -171,42 +166,57 @@ def rust(tree, base, directory, files, gates, notes):
         tests, seen = [], set()
         path = File(directory) / root
         census.walk(path, (), path.parent, tests, seen)
+        local = set()
         for file, prefix in seen:
             f = os.path.normpath(file)
             if f not in wanted:
                 continue
             seen_files.add(f)
-            diff = git('diff', '--no-ext-diff', '-U0', base, tree.commit, '--', f).decode(errors='replace')
-            hunks = [(int(n), int(n) + max(0, int(c or '1') - 1))
-                     for n, c in re.findall(r'^@@ .*?\+(\d+)(?:,(\d+))? @@', diff, re.M)]
-            hits = touched_tests(src[f], hunks)
-            local = [(name, ignored) for name, ignored in tests if name.split('::')[:len(prefix)] == list(prefix)
-                     and '$' not in name and (prefix or name.split('::')[-1] in hits or '::' not in name)]
-            direct = [(n, i) for n, i in local if n.split('::')[-1] in hits]
-            # For a helper pick one close, runnable test. Prefer a light registered gate.
-            choices = []
-            for name, ignored in direct or local:
-                matches = [g for g in gates if g[1] == crate and g[2] in (target, 'all')
-                           and census.matches([(name, ignored)], g[4], g[7])]
-                gate = min(matches, key=lambda g: (g[5] != 'light', bool(g[6]), len(g[4])), default=None)
-                if ignored and not gate:
-                    continue
-                choices.append((not gate or gate[5] != 'light', name, gate))
-            if not choices:
-                checked.add(target)
-            for _, name, gate in sorted(choices)[:len(direct) or 1]:
-                features, env, args = (gate[3], gate[6], gate[7]) if gate else ('', '', '')
-                notes.append(f'{name} ({gate[0] if gate else "unregistered"})')
+            checked.add(target)
+            if prefix:
+                local.update(t for t in tests if t[0].startswith('::'.join(prefix) + '::'))
+            else:
+                # A root edit covers inline tests there, never all the crate's submodules.
+                class Root(File):
+                    def is_file(self):
+                        return os.path.normpath(self) == f
+                inline = []
+                census.walk(Root(f), (), Root(f).parent, inline, set())
+                local.update(inline)
+        relevant = [g for g in gates if g[1] == crate and g[2] in (target, 'all')]
+        for name, ignored in sorted(local):
+            if '$' in name:
+                continue
+            matches = [g for g in relevant if census.matches([(name, ignored)], g[4], g[7])]
+            heavy = next((g for g in relevant if g[5] == 'heavy' and
+                          census.matches([(name, ignored)], g[4], g[7] + ' --include-ignored')), None)
+            if heavy:
+                notes.append(f'omit {name} (heavy {heavy[0]})')
+                omitted[target].add(name)
+                continue
+            # Project each matching gate onto this module. Several registered
+            # filters can cover the same name. Only distinct configurations
+            # need separate invocations, and --skip was applied by matches().
+            configs = set()
+            for gate in matches:
+                opts = shlex.split(gate[7])
+                args = tuple(x for i, x in enumerate(opts) if x not in ('--exact', '--skip', '--nocapture')
+                             and not (i and opts[i - 1] == '--skip'))
+                configs.add((gate[3], gate[6], args))
+            for features, env, args in configs or [('', '', ('--include-ignored',) if ignored else ())]:
                 groups[target, features, env, args].add(name)
+            notes.append(name + ' (' + (', '.join(sorted({g[0] for g in matches})) or 'unregistered') + ')')
     if missing := wanted - seen_files:
         raise ValueError('no Cargo target reaches ' + ', '.join(sorted(missing)))
     for (target, features, env, args), names in sorted(groups.items()):
-        yield cargo_test(crate, target, features, env, args, sorted(names))
+        job = cargo_test(crate, target, features, env, shlex.join(args), sorted(names))
+        yield replace(job, omitted=tuple(sorted(omitted[target])))
         checked.discard(target)
     if files - wanted:
         checked.add('lib' if 'lib' in roots else next(iter(roots)))
     for t in sorted(checked):
-        yield Job('desk', ('cargo', crate, *target_args(t)))
+        job = Job('desk', ('cargo', crate, *target_args(t)), omitted=tuple(sorted(omitted[t])))
+        yield job
 
 
 def target_args(target):
@@ -300,6 +310,8 @@ def added_gates(tree, base, jobs, scripts):
             else:
                 raise ValueError(f'no narrow runner for {lane} {target}')
             continue
+        if grade == 'heavy':
+            continue
         if not filters or target == 'all':
             raise ValueError(f'{lane} needs a focused target and filter')
         names = set()
@@ -307,6 +319,11 @@ def added_gates(tree, base, jobs, scripts):
             if j.args[:3] == ('test', crate, target) and '--exact' in j.args:
                 start = 5 if j.args[3:4] == ('--features',) else 3
                 names.update(j.args[start:j.args.index('--')])
+            elif j.args[:2] == ('cargo', 'test') and '--exact' in j.args:
+                prefix = pool_cargo(cargo_test(crate, target, features, '', '', [])).args
+                cut = prefix.index('--') + 1
+                if j.args[:cut] == prefix[:cut]:
+                    names.update(n for n in j.args[cut:] if not n.startswith('-'))
         remaining = [f for f in filters.split() if not any(n == f if '--exact' in args else f in n for n in names)]
         if remaining:
             jobs.append(cargo_test(crate, target, features, env, args, remaining, exact=False))
@@ -349,7 +366,7 @@ def plan(tree, base, paths):
     if leans:
         jobs.extend(lean(tree, leans, rows, notes))
     for d, files in crates.items():
-        jobs.extend(rust(tree, base, d, files, gates, notes))
+        jobs.extend(rust(tree, d, files, gates, notes))
     if GATES in paths:
         added_gates(tree, base, jobs, scripts)
     if scripts:
@@ -376,12 +393,18 @@ def pool_cargo(job):
     action, crate, *args = job.args
     pkg = ('--manifest-path', crate[5:] + '/Cargo.toml') if crate.startswith('path:') else ('-p', crate)
     if action == 'cargo':
-        return Job('lb', ('cargo', 'check', '--locked', *pkg, *args))
+        return Job('lb', ('cargo', 'check', '--locked', *pkg, *args), omitted=job.omitted)
     target = args.pop(0)
     flags = args[:2] if args[:1] == ['--features'] else []
     sep = args.index('--')
     return Job('lb', ('cargo', 'test', '--locked', *pkg, *target_args(target), *flags, '--',
-                      *args[len(flags):sep], *args[sep+1:]))
+                      *args[len(flags):sep], *args[sep+1:]), omitted=job.omitted)
+
+
+def cargo_package(job):
+    a = job.args
+    return a[1] if job.engine == 'desk' else (a[4] if a[3] == '-p' else 'path:' + str(Path(a[4]).parent))
+
 
 def cargo_roots(tree, crate):
     """Local dependencies, including workspace aliases and test/build dependencies."""
@@ -427,8 +450,7 @@ def retry_jobs(previous, selected, old, tree):
         if job.args[0] == 'scripts/emit-all':
             return True  # the emission cache decides which jobs have changed
         if job.engine == 'desk' or job.args[0] == 'cargo':
-            a = job.args
-            crate = a[1] if job.engine == 'desk' else (a[4] if a[3] == '-p' else 'path:' + str(Path(a[4]).parent))
+            crate = cargo_package(job)
             if crate not in roots:
                 roots[crate] = cargo_roots(tree, crate)
             return emitting or not roots[crate] or any(

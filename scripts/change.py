@@ -16,7 +16,7 @@ import tempfile
 import time
 import tomllib
 
-from change_plan import ARTS, GATES, Job, Tree, git, plan, retry_jobs, pool_cargo, cargo_roots
+from change_plan import ARTS, GATES, Job, Tree, git, plan, retry_jobs, cargo_package, cargo_roots, pool_cargo, INCREMENTAL
 
 
 def say(line):
@@ -34,15 +34,19 @@ def main_tip():
     return oid
 
 
+def session_lane(bus):
+    session = os.getenv('CODEX_THREAD_ID') or os.getenv('CLAUDE_SESSION_ID')
+    names = [a['name'] for a in bus['agents'] if not a.get('ended_at') and session
+             and (a.get('session') or '').split(':')[-1] == session]
+    return names[0] if len(names) == 1 else None
+
+
 def lane_files(name, root):
     bus = json.loads(subprocess.check_output(['cv', 'bus', 'overview', '--channel', 'dww', '--json']))
     if not name:
-        session = os.getenv('CODEX_THREAD_ID') or os.getenv('CLAUDE_SESSION_ID')
-        names = [a['name'] for a in bus['agents'] if not a.get('ended_at') and session
-                 and (a.get('session') or '').split(':')[-1] == session]
-        if len(names) != 1:
+        name = session_lane(bus)
+        if not name:
             raise ValueError('cannot identify your lane. Give --lane NAME or name the files')
-        name = names[0]
     paths = []
     for lock in bus['leases']:
         if lock['holder']['name'] == name and lock['holder']['channel'] == 'dww':
@@ -161,7 +165,8 @@ def result(rc, log, engine, tests=()):
     # Failed generation may include diagnostics from a dependency. The selected
     # Cargo check itself has not run and those diagnostics are not its verdict.
     if rc and (blocked := next((l for l in reversed(lines) if 'emission unavailable' in l.lower()), None)):
-        return 2, blocked
+        failures = [l for l in lines if l.startswith('emit-all: FAIL ')]
+        return 2, blocked + (' · ' + failures[0] if failures else '')
     # A completed Lean diagnostic remains actionable when the quick limit
     # expired later, during a sibling build.
     if not desk and rc in (124, 137) and end == f'lb: END {rc}' and 'change: candidate ready' in lines:
@@ -210,6 +215,7 @@ def result(rc, log, engine, tests=()):
 
 def run(argv, engine, log, tests=()):
     lines, queued = [], False
+    say(f'log {log}')
     with log.open('w') as out, subprocess.Popen(argv, text=True, errors='replace', env=dict(os.environ, DWW_PINNED_CHANGE='1'),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
         for line in p.stdout:
@@ -234,10 +240,9 @@ def run(argv, engine, log, tests=()):
                     queued = True
             if line.startswith('lb: lane '):
                 say(line.split(', base ')[0] + ' (preparing the candidate)')
-            if line.startswith(('lb: every box', 'lb: exit ', 'check: ticket ', 'check: asked on ', 'change: run ',
+            if line.startswith(('lb: every box', 'lb: another call', 'lb: exit ', 'check: ticket ', 'check: asked on ', 'change: run ',
                                 'check-artifacts ', 'test result:')):
                 say(line.rstrip()[:350])
-    say(f'log {log}')
     return result(p.returncode, ''.join(lines), engine, tests)
 
 
@@ -348,8 +353,8 @@ def lean_overlay(overlay, parent, rev, jobs):
     paths = set().union(*(j.sources for j in jobs))
     paths.update(f for f in tree.files if Path(f).name in
                  ('lakefile.toml', 'lakefile.lean', 'lean-toolchain', 'lake-manifest.json'))
-    paths.update(git('diff', '--name-only', '--no-renames', '-z', parent, rev).decode().split('\0'))
-    paths.discard('')
+    paths.update(f for f in git('diff', '--name-only', '--no-renames', '-z', parent, rev).decode().split('\0')
+                 if f.endswith('.lean'))
     (overlay / 'paths').write_text('\n'.join(sorted(paths)))
     (overlay / 'gone').write_text('\n'.join(sorted(paths - tree.files.keys())))
     git('--literal-pathspecs', 'archive', '--format=tar.gz', '-o', str(overlay / 'src'), rev, '--',
@@ -359,7 +364,8 @@ def lean_overlay(overlay, parent, rev, jobs):
 def pool(tmp, parent, rev, jobs, lane, log):
     # Only the upload is ephemeral. lb keeps the lane's compiler state and box.
     prefix = '.lb/change-' + secrets.token_hex(8)
-    overlay = tmp / 'overlay' / prefix
+    payload = tmp / prefix
+    overlay = payload / prefix
     overlay.mkdir(parents=True, exist_ok=True)
     cmd = ['set -eo pipefail', 'echo change: preparing',
            'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"']
@@ -400,13 +406,14 @@ def pool(tmp, parent, rev, jobs, lane, log):
         cmd += ['echo ' + shlex.quote('change: run ' + str(job)), f'(cd {shlex.quote(job.cwd)} && {command})']
     for f in ('delta', 'commit'):
         (overlay / f).write_bytes((tmp / f).read_bytes())
-    argv = ['lb', 'run', '--lane', workspace(lane), '--overlay', str(tmp / 'overlay')]
+    argv = ['lb', 'run', '--lane', workspace(lane), '--overlay', str(payload)]
     tests = [name for j in jobs for name in expected(j)]
     answer = run(argv + (['--quick'] if quick else []) + ['--', '\n'.join(cmd)], 'lb', log, tests)
     transcript = log.read_text()
     if quick and any(j.args[0] == 'lake' for j in jobs) and quick_limit(transcript):
         say('lb: Lean exceeded the quick limit, continuing in the ordinary queue')
         log.rename(log.with_suffix('.quick.log'))
+        say(f'quick log {log.with_suffix(".quick.log")}')
         answer = run(argv + ['--', '\n'.join(cmd)], 'lb', log, tests)
         transcript = log.read_text()
     if answer[0] == 0:
@@ -460,20 +467,40 @@ def outputs(rev):
             for path in row[5].split()}
 
 
-def cargo_package(job):
-    a = job.args
-    return a[1] if job.engine == 'desk' else (a[4] if a[3] == '-p' else 'path:' + str(Path(a[4]).parent))
+def warm(lane):
+    """Read lb's own incrementality marker. No slot or new workspace for a probe."""
+    try:
+        lane = workspace(lane)
+        where = subprocess.check_output(['lb', 'where', '--path', '--lane', lane],
+                                        timeout=5, text=True, stderr=subprocess.DEVNULL).strip()
+        host, _, root = where.partition(':')
+        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*', host) or root != '/srv/ws/dww/lanes/' + lane:
+            return False
+        return not subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4', host,
+                                   'test -d ' + shlex.quote(root + '/target/lb-incremental')],
+                                  timeout=6, capture_output=True).returncode
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
-def route(jobs):
-    incremental = {'panzk-zkvm', 'solana-squared-node', 'dreggference-node', 'dreggference-sdk'}
-    return [pool_cargo(j) if j.engine == 'desk' and j.args[1] in incremental else j for j in jobs]
+def route(jobs, lane):
+    candidates = {j for j in jobs if j.engine == 'desk' and j.args[1] in INCREMENTAL}
+    if not candidates:
+        return jobs
+    if os.getenv('LB_STICKY') == '1':
+        say('Rust: LB_STICKY requested the lane workspace')
+    elif not warm(lane):
+        say('Rust: no warm incremental workspace found, using the desk')
+        return jobs
+    else:
+        say('Rust: using the incremental workspace of ' + workspace(lane))
+    return [pool_cargo(j) if j in candidates else j for j in jobs]
 
 
 def rust_base(tmp, parent, tree, jobs):
     """Backport the exact delta, never the main-based file contents. Only a
     check can use this commit. The registry gate and push keep their own tree."""
-    if not jobs or not all(j.engine == 'desk' or j.args[0] == 'cargo' for j in jobs):
+    if not jobs or ARTS not in tree.files:
         return None, ''
     base = published(parent)
     if not base or base == parent:
@@ -507,7 +534,8 @@ def rust_base(tmp, parent, tree, jobs):
                   env=env).decode().strip()
         applied = Tree(rev)
         checks, _ = plan(applied, base, files)
-        if any(job not in route(checks) for job in jobs):
+        available = set(checks) | {pool_cargo(j) for j in checks if j.engine == 'desk'}
+        if any(job not in available for job in jobs):
             raise ValueError('test targets changed')
     except ValueError as exc:
         say(f'Rust needs newer sources ({str(exc)[:160]}), requesting keyed emission for {pending}')
@@ -518,19 +546,37 @@ def rust_base(tmp, parent, tree, jobs):
     return (base, applied, note), pending
 
 
+def rust_jobs(jobs):
+    # When this change itself affects an emitter, consumers must run with
+    # the new bytes in the very same workspace.
+    if any(j.args[0] == 'scripts/emit-all' for j in jobs):
+        return []
+    return [j for j in jobs if j.engine == 'desk' or j.args[0] == 'cargo']
+
+
 def check(tmp, lane, parent, tree, jobs, logs):
-    gates = [j for j in jobs if j.args[0] == 'scripts/check-artifacts']
-    builds = [j for j in jobs if j not in gates]
+    # Give Lean a quick slot even in mixed changes. Never spend an ordinary
+    # build on the remaining checks after a real Lean error.
+    leans = [j for j in jobs if j.args[0] == 'lake']
+    if leans and len(leans) < len(jobs):
+        lean_dir = logs / 'lean'
+        lean_dir.mkdir()
+        status, reason = run_jobs(tmp, lane, parent, tree, leans, lean_dir)
+        if status:
+            return status, reason
+        jobs = [j for j in jobs if j not in leans]
+    builds = rust_jobs(jobs)
     fallback, pending = rust_base(tmp, parent, tree, builds)
-    if fallback or (gates and builds and all(j.args[0] == 'lake' for j in builds)):
-        base, applied, note = fallback or (parent, tree, '')
+    if fallback:
+        base, applied, note = fallback
         status, reason = run_jobs(tmp, lane, base, applied, builds, logs)
-        if not status and gates:
-            gate_dir = logs / 'main'
-            gate_dir.mkdir()
-            status, gate_reason = run_jobs(tmp, lane, parent, tree, gates, gate_dir)
+        rest = [j for j in jobs if j not in builds]
+        if not status and rest:
+            main_dir = logs / 'main'
+            main_dir.mkdir()
+            status, main_reason = run_jobs(tmp, lane, parent, tree, rest, main_dir)
             if status:
-                reason = gate_reason
+                reason = main_reason
         return status, ' · '.join(x for x in (reason, note) if x)
     status, reason = run_jobs(tmp, lane, parent, tree, jobs, logs)
     if status == 2 and pending and ('emission' in reason or 'generated' in reason or "couldn't read" in reason):
@@ -585,7 +631,7 @@ def run_jobs(tmp, lane, parent, tree, jobs, logs):
     if pool_jobs:
         parts = (logs / 'lb.log').read_text().split('\nchange: run ')[1:]
         reports.extend(zip(pool_jobs, parts))
-    coverage = test_count(jobs, reports) if hasattr(Job, 'omitted') else ''
+    coverage = test_count(jobs, reports)
     return status, ' · '.join(x for x in (reason, coverage) if x)
 
 
@@ -610,6 +656,12 @@ def execute(args):
     paths = args.files
     if not paths and not args.copies:
         name, paths = lane_files(name, root)
+    if not name:
+        try:
+            name = session_lane(json.loads(subprocess.check_output(
+                ['cv', 'bus', 'overview', '--channel', 'dww', '--json'], timeout=3, stderr=subprocess.DEVNULL)))
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            pass
     if not name:
         session = os.getenv('CODEX_THREAD_ID') or os.getenv('CLAUDE_SESSION_ID') or str(os.getppid())
         name = 'change-' + hashlib.sha256(session.encode()).hexdigest()[:16]
@@ -654,7 +706,7 @@ def execute(args):
             rev = tree.commit
             say(f'main {parent[:12]}, candidate {rev[:12]}\n' + '\n'.join('  ' + f for f in sorted(changed)))
             selected, notes = plan(tree, parent, changed)
-            selected = route(selected)
+            selected = route(selected, name)
             if attempt:
                 jobs = retry_jobs(previous, selected, old_tree, tree)
                 say(f'main advanced, reusing {len(selected) - len(jobs)} unchanged checks')
@@ -669,7 +721,7 @@ def execute(args):
             for job in jobs:
                 say('  ' + str(job))
             if args.plan:
-                rust_base(tmp, parent, tree, [j for j in jobs if j != gate])
+                rust_base(tmp, parent, tree, rust_jobs(jobs))
                 return 2, 'plan only, no checks requested'
             logs = home / ('change-log-' + rev[:12] + '-' + secrets.token_hex(3))
             logs.mkdir()

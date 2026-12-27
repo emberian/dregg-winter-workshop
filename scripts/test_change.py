@@ -199,7 +199,7 @@ class Candidate(unittest.TestCase):
                  ARTS: 'out\tlean\tp\tgen\t-\tout.bin\t1\t-\n'}
         tree, _ = self.make(files)
         jobs, _ = plan(tree, self.base, {'p/M.lean'})
-        self.assertIn(Job('lb', ('lake', '--log-level=error', 'build', '+Client', '+M'), 'p'), jobs)
+        self.assertEqual([job.args[3:] for job in jobs if job.args[0] == 'lake'], [('+M',), ('+Client',)])
         self.assertIn(Job('lb', ('scripts/emit-all', 'out')), jobs)
 
     def test_rust_exact_test_from_external_module(self):
@@ -211,7 +211,126 @@ class Candidate(unittest.TestCase):
         files['a/src/tests.rs'] = files['a/src/tests.rs'].replace('1,1', '2,2')
         tree, _ = self.make(files)
         jobs, _ = plan(tree, old.commit, {'a/src/tests.rs'})
-        self.assertEqual(jobs, [Job('desk', ('test', 'pkg', 'lib', '--features', 'fancy', 'tests::one', '--', '--exact'))])
+        self.assertEqual(jobs, [Job('desk', ('test', 'pkg', 'lib', '--features', 'fancy', 'tests::one', 'tests::two', '--', '--exact'))])
+
+    def test_rust_heavy_and_nested_module_after_move(self):
+        files = {'fresh/Cargo.toml': '[package]\nname="solana-squared-node"\n[lib]\npath="src/entry.rs"',
+                 'fresh/src/entry.rs': '#[path="moved.rs"] mod newname; mod outside;',
+                 'fresh/src/moved.rs': 'mod sub { #[test] fn a() {} #[test] fn b() {} #[test] fn slow() {} }',
+                 'fresh/src/outside.rs': '#[test] fn neighbor() {}',
+                 GATES: 'narrow\tsolana-squared-node\tlib\t-\tnewname:: outside::\tlight\t-\t--nocapture\n'
+                        'also\tsolana-squared-node\tlib\t-\tnewname::sub::b\tlight\t-\t--exact\n'
+                        'big\tsolana-squared-node\tlib\t-\tnewname::sub::slow\theavy\t-\t--exact\n'}
+        old, _ = self.make(files)
+        files['fresh/src/moved.rs'] += '\n// no test edited\n'
+        tree, _ = self.make(files)
+        jobs, notes = plan(tree, old.commit, {'fresh/src/moved.rs'})
+        self.assertEqual(len(jobs), 1)
+        with patch.object(c, 'warm', return_value=False):
+            self.assertEqual(c.route(jobs, 'cold')[0].engine, 'desk')
+        with patch.object(c, 'warm', return_value=True):
+            jobs = c.route(jobs, 'warm')
+        job = jobs[0]
+        self.assertEqual(job.engine, 'lb')
+        self.assertEqual(c.expected(job), ('newname::sub::a', 'newname::sub::b'))
+        self.assertEqual(job.omitted, ('newname::sub::slow',))
+        self.assertTrue(any('slow (heavy big)' in n for n in notes))
+        log = 'test newname::sub::a ... ok\ntest newname::sub::b ... FAILED\n'
+        self.assertEqual(c.test_count(jobs, [(job, log)]), '2/3 Rust module tests ran')
+        self.assertEqual(c.test_count(jobs, []), '0/3 Rust module tests ran')
+
+    def test_verified_backport_and_landing_gate(self):
+        code = 'pkg/src/payment.rs'
+        inputs = {'pkg/Cargo.toml': '[package]\nname="pkg"\n[package.metadata.artifacts]\nrun=["outside"]',
+                  'pkg/src/lib.rs': 'mod payment;', code: '#[test] fn balance() {}\n',
+                  ARTS: '# initial\n'}
+        verified, _ = self.make(inputs)
+        newer = inputs | {ARTS: 'outside\tlean\tlean\tgen\t-\tother/data.bin\t4\t-\n', 'other.rs': 'new'}
+        parent, _ = self.make(newer)
+        edited = newer | {code: inputs[code] + '// edit\n'}
+        tree, _ = self.make(edited)
+        jobs, _ = plan(tree, parent.commit, {code})
+        gate = Job('lb', ('scripts/check-artifacts', tree.commit))
+        history = []
+        def run(tmp, lane, base, applied, selected, logs):
+            history.append((base, applied, selected))
+            return 0, '1/1 Rust module tests ran' if selected == jobs else ''
+        with patch.object(c, 'published', return_value=verified.commit), patch.object(c, 'run_jobs', run):
+            rc, reason = c.check(self.scratch, 'name', parent.commit, tree, jobs + [gate], self.scratch)
+        self.assertEqual(rc, 0)
+        self.assertIn('1/1 Rust', reason)
+        self.assertIn(verified.commit[:12], reason)
+        self.assertIn('commits behind main', reason)
+        self.assertEqual(history[0][0], verified.commit)
+        self.assertNotIn('other.rs', history[0][1].files)
+        self.assertEqual(history[0][1].texts([code])[code], edited[code])
+        self.assertEqual(history[1], (parent.commit, tree, [gate]))
+
+    def test_newer_module_needs_emission(self):
+        base, _ = self.make({ARTS: '# no jobs\n'})
+        files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': 'mod x;',
+                 'a/src/x.rs': '#[test] fn a() {}\n', ARTS: 'job\tlean\tp\tgen\t-\ta/new.bin\t4\t-\n'}
+        parent, _ = self.make(files)
+        tree, _ = self.make(files | {'a/src/x.rs': files['a/src/x.rs'] + '// edit\n'})
+        jobs, _ = plan(tree, parent.commit, {'a/src/x.rs'})
+        with patch.object(c, 'published', return_value=base.commit):
+            self.assertEqual(c.rust_base(self.scratch, parent.commit, tree, jobs), (None, 'job'))
+
+    def test_quick_limit_and_stable_workspace(self):
+        self.assertTrue(c.quick_limit('lb: exit 124 in 180s\nlb: END 124\n'))
+        self.assertFalse(c.quick_limit('lb: exit 124 in 180s\n'))
+        self.assertFalse(c.quick_limit('error: M.lean:1:3: failed\nlb: END 1\n'))
+        self.assertEqual(c.workspace('warm-lane'), 'warm-lane')
+        self.assertLessEqual(len(c.workspace('long' * 26)), 80)
+
+    def test_workspace_restores_modes_dirty_lock_and_untracked_inputs(self):
+        path = 'a/run.rs'
+        base, _ = self.make({'Cargo.lock': 'base\n', path: 'base\n'})
+        new = self.write(path, 'new\n')
+        tree, _ = c.candidate(self.scratch, base.commit, base, {path: ('100755', new[1])}, self.message)
+        self.write('Cargo.lock', 'locally regenerated\n')
+        self.write(path, 'pre-existing\n')
+        self.write('other.rs', 'unrelated\n')
+        directory = self.scratch / 'upload'
+        script = directory / 'lay.py'
+        self.write(script, c.LAY)
+        def invoke(arg):
+            c.subprocess.run([c.sys.executable, str(script), arg], check=True)
+        invoke(tree.commit)
+        self.assertTrue(os.access(path, os.X_OK))
+        self.assertEqual(Path(path).read_text(), 'new\n')
+        self.assertEqual(Path('Cargo.lock').read_text(), 'base\n')
+        self.assertFalse(Path('other.rs').exists())
+        invoke('restore')
+        self.assertEqual(Path('Cargo.lock').read_text(), 'locally regenerated\n')
+        self.assertEqual(Path('other.rs').read_text(), 'unrelated\n')
+        self.assertEqual(Path(path).read_text(), 'pre-existing\n')
+        self.assertFalse(os.access(path, os.X_OK))
+        self.assertEqual(git('rev-parse', 'HEAD').decode().strip(), self.base)
+        self.assertFalse(directory.exists())
+
+    def test_published_only_complete_ancestors(self):
+        old, _ = self.make({'old': 'ok'})
+        tree, _ = self.make({'tip': 'hi'}, old.commit)
+        records = [{'commit': self.base, 'verified': '1' * 64},
+                   {'commit': tree.commit, 'deferred': ['job'], 'verified': '2' * 64},
+                   {'commit': old.commit, 'verified': '3' * 64},
+                   {'commit': tree.commit}]
+        with patch.object(c.subprocess, 'check_output', return_value='\n'.join(map(c.json.dumps, records))):
+            self.assertEqual(c.published(tree.commit), old.commit)
+
+    def test_limit_after_real_lean_diagnostic(self):
+        log = 'change: candidate ready\nerror: M.lean:2:1: type mismatch\nlb: END 124\n'
+        self.assertFalse(c.quick_limit(log))
+        self.assertEqual(c.result(124, log, 'lb')[0], 1)
+        self.assertEqual(c.result(124, 'change: candidate ready\nlb: END 124\n', 'lb')[0], 2)
+
+    def test_only_inline_tests_on_crate_root_edit(self):
+        tree, _ = self.make({'x/Cargo.toml': '[package]\nname="pkg"',
+                            'x/src/lib.rs': 'mod y; mod t { #[test] fn here() {} }',
+                            'x/src/y.rs': '#[test] fn there() {}'})
+        jobs, _ = plan(tree, self.base, {'x/src/lib.rs'})
+        self.assertEqual([c.expected(j) for j in jobs], [('t::here',)])
 
     def test_new_gate_runs_the_registered_filter(self):
         tree, _ = self.make({GATES: 'demo\tpkg\tlib\t-\tmy_test\tlight\t-\t--exact\n'})
