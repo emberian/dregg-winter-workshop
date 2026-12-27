@@ -12,7 +12,6 @@ use panzk_zkvm::solana_squared::autopoietic_venue::{
 use panzk_zkvm::solana_squared::bounty::KernelTerms;
 use panzk_zkvm::solana_squared::market_rule::Feed;
 use panzk_zkvm::solana_squared::evidence::PolytopeEscrow;
-use panzk_zkvm::solana_squared::fission_clmm::ranges::Ranged;
 use panzk_zkvm::solana_squared::polytope_margin::{Book, Terms, settlement::{Cover, Destination, Position}};
 use panzk_zkvm::solana_squared::step::StepRightsBook;
 use panzk_zkvm::solana_squared::VkAccount;
@@ -24,7 +23,7 @@ pub(crate) fn venue(e: &MarketsEnv) -> Result<AutopoieticLeg, String> {
         kappa_bps: 120, kappa_prime_bps: 80, dealer: None, compile_bps: 1_500, keeper_bps: 500,
         reserve_floor: 1_000_000, epoch_cap: 500_000, epoch_slots: 2, liquidity: DepthCurve { target: 128, per_slot: 100 },
         feeds: vec![WatchedFeed {
-            feed: Feed::Ledger { inst: Feed::HERE, key: e.clmm, block: 4, way: Ranged::SPOT.to_vec() },
+            feed: Feed::Ledger { inst: Feed::HERE, key: e.clmm, block: 4, way: crate::outcomes::spot_path(e.proof_shapes.is_some()) },
             curve: Curve { grace: 1, per_slot: 20, cap: 20_000 }, slots_per_block: 1, from_block: 0,
         }],
         keeper: Curve { grace: 0, per_slot: 1, cap: 10 },

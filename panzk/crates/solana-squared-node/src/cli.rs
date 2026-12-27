@@ -1622,20 +1622,40 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         let of = |n: u64| n / PROVED_PART;
         p.proved = Some(ProvedPoolConfig { address_hex: hex::encode(PROVED_POOL), shape_hex: hex::encode(crate::book::address_of(&shape)), lamports: of(p.pool_lamports), tokens: of(p.pool_tokens) });
     }
-    // A rich rehearsal also commits the opening books where they can only be quoted.
-    let markets = match pool.as_ref().filter(|_| rich || !proved) {
+    // The concentrated pool and house book close their own taker proofs
+    // alongside one-time orders on networks whose vault accepts roots.
+    let shapes = pool.as_ref().is_some_and(|p| p.proved.is_some() && p.pool_tokens != 0).then(crate::core::proved_venue_shapes).transpose()?;
+    let markets = match pool.as_ref().filter(|p| rich || p.proved.is_some() || !proved) {
         // A bridged pool starts without inventory. There is no opening
         // price for a house book, and no token reserves to seed it with.
         Some(p) if p.pool_tokens == 0 && (rich || o.demo_cohort) => return Err("demo markets need an opening token reserve".into()),
         Some(p) if p.pool_tokens == 0 => None,
-        Some(p) if rich => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house, anchors.as_ref())?.rich(&mint)?),
+        Some(p) if rich || o.demo_cohort => {
+            let demo = MarketsConfig::demo_with_spot(p.usd_asset, [p.pool_lamports, p.pool_tokens], house, anchors.as_ref(), shapes)?;
+            Some(if rich { demo.rich(&mint)? } else { demo })
+        }
         None if rich => return Err("a rich rehearsal requires the pool".into()),
-        Some(p) if o.demo_cohort => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house, anchors.as_ref())?),
-        Some(p) => Some(MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)),
+        Some(p) => Some(MarketsConfig {
+            proof_shapes: shapes, ..MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)
+        }),
         None => None,
     };
     let markets = match markets {
         Some(mut m) => {
+            // A proof vault cannot spend the house and gift accounts' Ed25519
+            // signatures. Only the explicit rehearsal seeds those balances.
+            if m.proof_shapes.is_some() && !rich {
+                m.house_lamports = 0;
+                m.gift_lamports = 0;
+                m.house_tokens = 0;
+                m.gift_tokens = 0;
+                m.house_goods = 0;
+                // Subsidies also enter through the vault. The dealer's
+                // bearer transitions require a distinct settlement proof.
+                for claim in &mut m.claims {
+                    claim.dealer = None;
+                }
+            }
             m.chains.ethereum.extend(o.chains.ethereum.iter().cloned());
             m.chains.solana.extend(o.chains.solana.iter().cloned());
             m.chains.rollups.extend(&o.chains.rollups);

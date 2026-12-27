@@ -62,7 +62,9 @@ use panzk_zkvm::solana_squared::evm_vk_account::{self, EvmAccountLeg, EvmProof, 
 use panzk_zkvm::solana_squared::evidence::OpenDoor;
 use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Exit, Proof, StepChain, StepProof, VkDesc, World, ledger_accounts, message_accounts};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
-use panzk_zkvm::solana_squared::fission_child::{self, ProvedPool};
+use panzk_zkvm::solana_squared::fission_child;
+#[cfg(test)]
+use panzk_zkvm::solana_squared::fission_child::ProvedPool;
 #[cfg(test)]
 use panzk_zkvm::solana_squared::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS};
 use panzk_zkvm::solana_squared::flow_curve::{
@@ -136,8 +138,8 @@ const MOST_EVM_CIRCUITS: usize = 16;
 const MOST_EVM_SLCL: usize = 64 << 20;
 /// Why an order of the first pool by an Ed25519 key, or one of another venue, is refused where L1 checks proofs. The legs of their accounts are shown by proofs that neither L1's program nor the proof of a batch
 /// reads, so a batch with one would never settle, nor any after it.
-const UNSIGNED: &str = "on a network that settles by proofs an order is signed with the one-time key of its account: leave signer_pubkey_hex empty, and name the account of provedPool";
-const UNREAD: &str = "this venue's account is under a key whose proofs nobody can show L1, by themselves or in the proof of a batch: trade with the pool that /state has as provedPool";
+const UNSIGNED: &str = "sign the order with the one-time key of the account and leave signer_pubkey_hex empty";
+const UNREAD: &str = "the batch proof cannot settle this action. Use provedPool or a taker venue marked l1_proof";
 const NO_PROVED_POOL: &str = "this network settles by proofs and has no pool whose orders the proof of a batch takes in: its pool takes the orders of private notes alone, and there are no other markets";
 /// Why a vault that L1 runs the batches of refuses an action that leaves a claim.
 pub const CLAIMLESS: &str = "L1 runs this vault's batches itself, and nobody would show it what this action leaves to be shown";
@@ -412,6 +414,12 @@ impl Env {
         world.chains.extend(solana.iter().map(|c| (c.digest(), c.clone())));
         let pool = PoolEnv::of(m)?;
         world.market = pool.as_ref().and_then(|p| p.proved).map(|p| p.shape);
+        world.venue_shapes = m.genesis_markets.as_ref().and_then(|m| m.proof_shapes);
+        if let Some(shapes) = world.venue_shapes {
+            if world.market.is_none_or(|cpmm| shapes.contains(&cpmm)) || shapes != crate::core::proved_venue_shapes()? {
+                return Err("unrecognized concentrated pool or order book proof keys".into());
+            }
+        }
         if world.market.is_some() && !m.execution.takes_roots() {
             return Err("a pool whose orders the proof of a batch takes in, on a network whose vault takes no such proof".into());
         }
@@ -532,6 +540,14 @@ impl Env {
         match a {
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.claimless && !self.proved => Err(CLAIMLESS.into()),
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.proved && self.pool.as_ref().is_none_or(|p| p.proved.is_none()) => Err(NO_PROVED_POOL.into()),
+            MempoolAction::Market { act: MarketAct::Order { venue, signer_pubkey_hex, limit, .. } }
+                if self.proved && self.markets.as_ref().and_then(|e| e.proved_market(venue)).is_some() => {
+                if limit.is_some() { return Err("the signed order proof supports a minimum payout but no price limit".into()); }
+                if !signer_pubkey_hex.is_empty() { return Err(UNSIGNED.into()); }
+                Ok(())
+            }
+            MempoolAction::Market { act: MarketAct::Quote { .. } | MarketAct::MintRange { .. } | MarketAct::BurnRange { .. } | MarketAct::CollectRange { .. } }
+                if self.proved => Err("the batch proof covers takers only. Maker and range changes cannot settle here".into()),
             MempoolAction::Market { .. } if self.proved => Err(UNREAD.into()),
             MempoolAction::FissionOrder { signer_pubkey_hex, .. } if self.proved && !signer_pubkey_hex.trim().is_empty() => Err(UNSIGNED.into()),
             _ => Ok(()),
@@ -1906,8 +1922,18 @@ impl DeskState {
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
             let doors = r.opt(|r| Doors::from_bytes(env.doors.as_ref()?, r.slice(MOST)?, leaves).map(Arc::new))?;
+            // The optional funded clearing ends the markets encoding. Bound
+            // that reader before it can consume the proved pool's four words
+            // as a clearing when the two kinds of accounts coexist.
+            let proved_pool = if env.pool.as_ref().is_some_and(|p| p.proved.is_some()) {
+                let (prefix, trailer) = r.0.split_at_checked(r.0.len().checked_sub(4 * 8)?)?;
+                r.0 = prefix;
+                Some(a_pool(&mut BinReader::new(trailer))?)
+            } else {
+                None
+            };
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
-            let pool = (pool, if r.is_empty() { None } else { Some(a_pool(&mut r)?) });
+            let pool = (pool, proved_pool);
             r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, trades, seats, names, studio, doors, markets))
         };
         let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, names, studio, doors, markets) = read().ok_or("not a state")?;
@@ -3652,15 +3678,11 @@ impl Work {
 
     /// Trade `asked` with the pool of one-time keys, and what each is paid. The orders' legs are before the pool's, as the proof that takes them in has them ([`crate::core::inside`]).
     fn trade_proved(&mut self, env: &Env, asked: &[Asked], prove: bool) -> Result<Vec<u64>, String> {
-        let (p, pool) = env.pool.as_ref().and_then(|p| p.proved.as_ref()).zip(self.state.proved_pool).ok_or(NO_PROVED_POOL)?;
+        let market = asked.first().ok_or("no orders")?.order.order.market;
+        if asked.iter().any(|a| a.order.order.market != market) { return Err("orders for different markets".into()); }
         let asks: Vec<Ask> = asked.iter().map(|a| Ask { sell: a.order.order.sell, amount: a.order.order.amount, least: a.order.order.least }).collect();
-        let (o, shown) = if prove {
-            let seed = env.seed(b"proved pool", &[&self.state.ledger.commitment(), &self.state.seq.to_le_bytes()]);
-            let (o, l) = ProvedPool::prove(&p.key, p.shape, &pool, &asks, seed).map_err(why)?;
-            (o, Some(Proof::ProvedPool(Box::new(l))))
-        } else {
-            (fission::run(&p.key, &pool, &asks).map_err(why)?.0, None)
-        };
+        let o = self.fill_proved(env, market, &asks, prove)?;
+        if o.paid.len() != asked.len() { return Err("missing order payouts".into()); }
         let (mut legs, mut proofs, mut fee) = (Vec::new(), Vec::new(), 0u64);
         for (a, paid) in asked.iter().zip(&o.paid) {
             let commitment = narrow(&vk_account(self.batch.ledger(), &a.order.key)?.commitment).ok_or("a commitment")?;
@@ -3669,9 +3691,8 @@ impl Work {
             fee = fee.checked_add(f.order.fee).ok_or("an amount")?;
             proofs.push(Some(Proof::Ordered(Box::new(f))));
         }
-        legs.push(StepLeg { key: p.at, commitment: o.after.commitment(), moves: Moves { lamports: o.gained[0], asset: p.key.asset, amount: o.gained[1] }, auth: Auth::Claimed });
-        proofs.push(shown);
-        self.state.proved_pool = Some(o.after);
+        legs.push(StepLeg { key: market, commitment: o.commitment, moves: o.moves, auth: Auth::Claimed });
+        proofs.push(o.proof.map(|l| Proof::ProvedPool(Box::new(l))));
         self.run_shown(&Transaction { salt: [self.state.seq, PROVED_SALT, 0, 0], legs, fee, ..Transaction::default() }, proofs)?;
         self.fits(env)?;
         Ok(o.paid)
@@ -4528,7 +4549,7 @@ impl Draft {
                 }
                 Ok(Step::GgEnvelope(pkt))
             }
-            MempoolAction::FissionOrder { .. } if env.proved => self.order(env, &item.action, Some(self.results.len())).map(Step::Order),
+            MempoolAction::FissionOrder { .. } | MempoolAction::Market { act: MarketAct::Order { .. } } if env.proved => self.order(env, &item.action, Some(self.results.len())).map(Step::Order),
             MempoolAction::FissionOrder { .. } => self.trade(env, &item.action, Some(self.results.len())).map(Step::Trade),
             // They move nothing in the ledger until the batch ends.
             a @ (MempoolAction::Name { .. } | MempoolAction::NameLetter { .. } | MempoolAction::Piece { .. } | MempoolAction::Door { .. }) => {
@@ -4764,14 +4785,20 @@ impl Draft {
 
     /// An order that a one-time key signed, for the pool whose orders the proof of a batch takes in.
     fn order(&self, env: &Env, a: &MempoolAction, item: Option<usize>) -> Result<Asked, String> {
-        let MempoolAction::FissionOrder { owner_key, sell, amount, least, fee, until, signature_hex, .. } = a else {
-            return Err("not an order".into());
+        let p = env.pool.as_ref().and_then(|p| p.proved.as_ref()).ok_or(NO_PROVED_POOL)?;
+        let (market, asset, owner_key, sell, amount, least, fee, until, signature_hex) = match a {
+            MempoolAction::FissionOrder { owner_key, sell, amount, least, fee, until, signature_hex, .. } =>
+                (p.at, p.key.asset, owner_key, sell, amount, least, fee, until, signature_hex),
+            MempoolAction::Market { act: MarketAct::Order { venue, owner_key, sell, amount, least, limit: None, fee, until, signature_hex, .. } } => {
+                let e = env.markets.as_ref().filter(|e| e.proved_market(venue).is_some()).ok_or(UNREAD)?;
+                (*venue, e.asset, owner_key, sell, amount, least, fee, until, signature_hex)
+            }
+            _ => return Err("not a signed order".into()),
         };
-        let (p, pool) = env.pool.as_ref().and_then(|p| p.proved.as_ref()).zip(self.w.state.proved_pool.as_ref()).ok_or(NO_PROVED_POOL)?;
         let (l, signature) = (self.ledger(), Signature::from_bytes(&unhex("signature_hex", signature_hex)?).ok_or("not a one-time signature")?);
         let v = vk_account(l, owner_key)?;
         let (vk, commitment) = narrow(&v.vk).zip(narrow(&v.commitment)).ok_or("an account that the ledger does not keep so")?;
-        let order = orders::Order { market: p.at, asset: p.key.asset, sell: *sell, amount: *amount, least: *least, fee: *fee, last: *until };
+        let order = orders::Order { market, asset, sell: *sell, amount: *amount, least: *least, fee: *fee, last: *until };
         if l.slot > *until {
             return Err("an order past its last slot".into());
         }
@@ -4783,13 +4810,13 @@ impl Draft {
             return Err("this batch has all the orders it can: send it for the next".into());
         }
         // After the orders that this batch has already: the pool takes them in their order, all or none.
-        let asks: Vec<Ask> = self.orders.iter().map(|a| &a.order.order).chain([&order.order]).map(|o| Ask { sell: o.sell, amount: o.amount, least: o.least }).collect();
-        fission::replay(&p.key, pool, &asks).ok_or("an order the pool has no lane for")?;
+        let asks: Vec<Ask> = self.orders.iter().map(|a| &a.order.order).filter(|o| o.market == market).chain([&order.order]).map(|o| Ask { sell: o.sell, amount: o.amount, least: o.least }).collect();
+        self.w.can_fill(env, market, &asks)?;
         let needs = if *sell { [*fee, *amount] } else { [amount.checked_add(*fee).ok_or("an amount")?, 0] };
-        if order.order.moves(0).is_none() || net(&v.port, NATIVE) < i128::from(needs[0]) || net(&v.port, p.key.asset) < i128::from(needs[1]) {
+        if order.order.moves(0).is_none() || net(&v.port, NATIVE) < i128::from(needs[0]) || net(&v.port, asset) < i128::from(needs[1]) {
             return Err("more than the account has".into());
         }
-        has_room_for(v, p.key.asset)?;
+        has_room_for(v, asset)?;
         Ok(Asked { item, order })
     }
 
@@ -5156,17 +5183,19 @@ impl Draft {
 
     /// The trades of one-time keys with their pool, a transaction. What fails here is nobody else's.
     fn trade_proved(&mut self, env: &Env, prove: bool) {
-        let asked = std::mem::take(&mut self.orders);
-        if asked.is_empty() {
-            return;
+        let mut by = BTreeMap::<Root, Vec<Asked>>::new();
+        for a in std::mem::take(&mut self.orders) {
+            by.entry(a.order.order.market).or_default().push(a);
         }
-        let r = self.w.try_append(|w| w.trade_proved(env, &asked, prove));
-        for (i, a) in asked.iter().enumerate() {
-            if let Some(slot) = a.item.and_then(|at| self.results.get_mut(at)) {
-                *slot = match &r {
-                    Ok(paid) => Ok(json!({ "paid": dec(paid[i]) })),
-                    Err(e) => Err(format!("the pool did not trade: {e}")),
-                };
+        for asked in by.into_values() {
+            let r = self.w.try_append(|w| w.trade_proved(env, &asked, prove));
+            for (i, a) in asked.iter().enumerate() {
+                if let Some(slot) = a.item.and_then(|at| self.results.get_mut(at)) {
+                    *slot = match &r {
+                        Ok(paid) => Ok(json!({ "paid": dec(paid[i]), "proofMode": "l1_proof" })),
+                        Err(e) => Err(format!("the pool did not trade: {e}")),
+                    };
+                }
             }
         }
     }
@@ -5340,7 +5369,7 @@ impl Draft {
         match &a {
             // The seats sum the orders of the inputs that they sealed, and what an envelope holds is in none of those.
             MempoolAction::FlowCurveOrder { .. } => Err("an order of the flow curve in an envelope: it is encrypted as it is, so send it by itself".into()),
-            MempoolAction::FissionOrder { .. } if env.proved => {
+            MempoolAction::FissionOrder { .. } | MempoolAction::Market { act: MarketAct::Order { .. } } if env.proved => {
                 let o = self.order(env, &a, None)?;
                 self.held.insert(o.order.key);
                 self.orders.push(o);
@@ -7536,7 +7565,7 @@ mod tests {
         use crate::markets::holding;
         use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticVenue, Route};
         let dir = tempfile::tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { execution: L1ExecutionKind::CommitteeFastPath, max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
         let m = &made.manifest;
         let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
@@ -7629,7 +7658,7 @@ mod tests {
         use panzk_zkvm::solana_squared::flow_curve::FlowSide;
         for on_l1 in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let mut made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+            let mut made = generate_cluster_configs(&KeygenOptions { execution: L1ExecutionKind::CommitteeFastPath, max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
             let m = &mut made.manifest;
             // Give the same market an account whose legs L1 follows, including its ledger key.
             if on_l1 {
@@ -7771,7 +7800,7 @@ mod tests {
     fn a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve() {
         use panzk_zkvm::solana_squared::flow_curve::FlowSide;
         let dir = tempfile::tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { execution: L1ExecutionKind::CommitteeFastPath, max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
         let m = &made.manifest;
         let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));

@@ -14,6 +14,7 @@ use panzk_zkvm::solana_squared::canonical_markets::{
     BASE, Canonical, ETHEREUM, OwnPool, ROBINHOOD, SOLANA, Times,
     base_weth_usdc, circuit_cost, collar, eth_density, eth_touches, robinhood_equity, rolling_loan, stake_given_lending,
 };
+#[cfg(test)]
 use panzk_zkvm::solana_squared::fission_clmm::ranges::Ranged;
 use panzk_zkvm::solana_squared::market_evidence::{Seen, Shown, Slots, number};
 use panzk_zkvm::solana_squared::market_rule::{Feed, Rule, Window};
@@ -189,13 +190,17 @@ pub fn demo_window(anchors: &Slots) -> Result<Window, String> {
 /// The last needs three pools of Solana at once, so it is opened on the last [`DEMO_SLOTS`] slots of `anchors` and not at all without them. Those slots are over, and whoever reads Solana knows its
 /// pools' prices then.
 pub fn demo_cohort_markets(clmm: Root, price: [u64; 2], equity: Option<([u8; 20], [u8; 32])>, anchors: Option<&Slots>) -> Result<(ChainsConfig, Vec<ClaimsConfig>), String> {
+    cohort_with_spot(clmm, price, equity, anchors, false)
+}
+
+pub(crate) fn cohort_with_spot(clmm: Root, price: [u64; 2], equity: Option<([u8; 20], [u8; 32])>, anchors: Option<&Slots>, fixed: bool) -> Result<(ChainsConfig, Vec<ClaimsConfig>), String> {
     let chains = demo_chains(anchors);
     let pins = Pins::of(&chains)?;
     let sol_usd = ((1_000_000_000u128 * u128::from(price[1])) / u128::from(price[0].max(1))) as u64;
     let sol_usd = sol_usd.max(10_000_000);
     let eth_usd = 2_500_000_000u64;
     let hood_usd = 48_000_000u64;
-    let own = OwnPool { key: clmm, way: Ranged::SPOT.to_vec() };
+    let own = OwnPool { key: clmm, way: crate::outcomes::spot_path(fixed) };
     let ethereum = Window { start: 26_720_000, every: 1, count: 64 };
     // The markets on Ethereum alone ask nothing of Solana's times.
     let t = Times { ethereum, solana: ethereum, ledger: Window { start: 50, every: 1, count: 8 }, opens: 20, deadline: 100_000 };

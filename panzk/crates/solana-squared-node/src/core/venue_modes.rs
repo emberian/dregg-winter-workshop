@@ -77,6 +77,14 @@ impl ProofMode {
         if env.proved { L1Proof } else { CircuitChecked }
     }
 
+    pub(crate) fn fission(env: &Env, state: &DeskState, at: &panzk_zkvm::solana_squared::step::Root) -> Self {
+        if env.proved && env.markets.as_ref().is_some_and(|e| e.has_proved_key(&state.ledger, at)) {
+            L1Proof
+        } else {
+            CircuitChecked
+        }
+    }
+
     // Every sweep and flow clearing runs the ladder circuit on each block of four lots (`DarkLadderLeg::step`).
     // A Mosaic-keyed ladder account on a `venues`-room proof vault discharges in L1 proof.
     pub(crate) const LADDER: Self = CircuitChecked;
@@ -178,9 +186,9 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
         add("kernelBounty", address_of(k), ProofMode::kernel_bounty(env, &state.ledger, k));
     }
     if let Some((e, m)) = env.markets.as_ref().zip(state.markets.as_ref()) {
-        add("clmm", address_of(&e.clmm), CircuitChecked);
+        add("clmm", address_of(&e.clmm), ProofMode::fission(env, state, &e.clmm));
         for k in m.books.keys() {
-            add("orderbook", address_of(k), CircuitChecked);
+            add("orderbook", address_of(k), ProofMode::fission(env, state, k));
         }
         add("hall", address_of(&e.hall), CommitteeChecked);
         add("darkLadder", address_of(&e.dark_ladder), ProofMode::ladder(env, &state.ledger, &e.dark_ladder));

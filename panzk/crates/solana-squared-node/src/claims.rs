@@ -275,9 +275,9 @@ impl ClaimsConfig {
         let (basis, rule) = match (&self.given, &self.shape) {
             (None, s) if let Some(r) = &self.rule_hex => (s.basis(), outcomes::own(&unhex("rule_hex", r)?, &self.watch, pins)?),
             (Some(_), _) if self.rule_hex.is_some() => return Err("a rule has its condition in it".into()),
-            (None, s) => (s.basis(), outcomes::rule(self.reads, &self.watch, None, pool)?),
+            (None, s) => (s.basis(), outcomes::pool_rule(self.reads, &self.watch, None, pool, pins.fixed_clmm)?),
             // The rule gives a cell already, and the basis pays the leg of its number.
-            (Some(g), Shape::Ranges { cuts }) => (Basis::Ranges { cuts: (1..=cuts.len() as u64 + 1).collect() }, outcomes::rule(self.reads, &self.watch, Some((g, cuts)), pool)?),
+            (Some(g), Shape::Ranges { cuts }) => (Basis::Ranges { cuts: (1..=cuts.len() as u64 + 1).collect() }, outcomes::pool_rule(self.reads, &self.watch, Some((g, cuts)), pool, pins.fixed_clmm)?),
             (Some(_), _) => return Err("a market on condition has ranges".into()),
         };
         let (first, last) = self.asks();

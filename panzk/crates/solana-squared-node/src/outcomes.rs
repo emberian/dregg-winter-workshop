@@ -91,7 +91,7 @@ impl Watch {
     }
 
     /// The path of the price `reads` of the pool at `pool`, in the ledger that the market is in.
-    fn path(&self, reads: Reads, pool: Root) -> Path {
+    fn path(&self, reads: Reads, pool: Root, fixed: bool) -> Path {
         let stat = match self.asks {
             Asks::Last => Stat::Last,
             Asks::Mean => Stat::Mean,
@@ -100,17 +100,25 @@ impl Watch {
             Asks::Touches { up, level } => Stat::Touches { up, level },
             Asks::Within { lo, hi } => Stat::Within { lo, hi },
         };
-        let feed = Feed::Ledger { inst: Feed::HERE, key: pool, block: 4, way: Ranged::SPOT.to_vec() };
+        let feed = Feed::Ledger { inst: Feed::HERE, key: pool, block: 4, way: spot_path(fixed) };
         Path { feed, read: reads.read(), window: Window { start: self.from, every: self.every, count: self.count }, stat }
     }
 }
 
 /// The rule of a market on the price `reads` of the pool at `pool`: what `watch` asks of it, among `cuts` on condition of `given` if there is one.
 pub fn rule(reads: Reads, watch: &Watch, given: Option<(&Given, &[u64])>, pool: Root) -> Result<Rule, String> {
-    let own = Rule::Path(watch.path(reads, pool));
+    pool_rule(reads, watch, given, pool, false)
+}
+
+pub(crate) fn spot_path(fixed: bool) -> Vec<bool> {
+    if fixed { panzk_zkvm::solana_squared::fission_clmm::ClmmPool::SPOT.to_vec() } else { Ranged::SPOT.to_vec() }
+}
+
+pub(crate) fn pool_rule(reads: Reads, watch: &Watch, given: Option<(&Given, &[u64])>, pool: Root, fixed: bool) -> Result<Rule, String> {
+    let own = Rule::Path(watch.path(reads, pool, fixed));
     let rule = match given {
         None => own,
-        Some((g, cuts)) => Rule::Given { a: Box::new(Rule::Path(g.watch.path(reads, pool))), cuts: g.cuts.clone(), row: g.row, b: Box::new(own), then: cuts.to_vec() },
+        Some((g, cuts)) => Rule::Given { a: Box::new(Rule::Path(g.watch.path(reads, pool, fixed))), cuts: g.cuts.clone(), row: g.row, b: Box::new(own), then: cuts.to_vec() },
     };
     let samples: u32 = rule.paths().iter().map(|p| p.window.count.min(MOST_SAMPLES + 1)).sum();
     if rule.sound() && samples <= MOST_SAMPLES { Ok(rule) } else { Err(format!("not a question about the pool's price, or one of over {MOST_SAMPLES} samples")) }

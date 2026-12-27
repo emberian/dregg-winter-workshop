@@ -14,12 +14,13 @@ An order goes to the one place that it names. Nothing compares the places for yo
 
 ## Where L1 checks proofs
 
-A network whose `/network` says `"settledBy": "proof"` has none of the places above for a public account: Solana takes nobody's word for an order's leg, and their proofs are ones that it cannot be shown. Where such a network settles [many batches by one proof](provers.md#when-more-batches-come-than-solana-takes-one-by-one), it begins with a plain pool of its own for public accounts, which `GET /state` shows as `provedPool` with its account, its fee and its reserves. The prover of a batch takes the proof of that pool's orders into the proof of the batch, so Solana checks one proof and is shown nothing of the orders. A network whose `/state` has no `provedPool` takes the orders of private notes alone.
+Look for `provedPool` on `GET /state` and `proofMode: "l1_proof"` on the concentrated pool and house book at `GET /markets`. The batch prover combines the venue proof with a proof of the signed orders. Solana checks the resulting [batch proof](provers.md#when-more-batches-come-than-solana-takes-one-by-one).
 
-- **Whose orders it takes.** Those of accounts under one-time keys. Send `fission_order` with `signer_pubkey_hex` empty, and in `signature_hex` the one-time signature, for the account's present number, of `orders::Order::said` in `panzk/crates/panzk-zkvm/src/solana_squared/step/orders.rs`. The order names the pool's account.
+- **Whose orders it takes.** Use an account under a one-time key. Sign `orders::Order::said` in `panzk/crates/panzk-zkvm/src/solana_squared/step/orders.rs` for the account's current nonce, naming the chosen market. Leave `signer_pubkey_hex` empty and put the encoded signature in `signature_hex`. Send `fission_order` to `/submit` for the plain pool. For the concentrated pool or the house book, send `order` to `/market` with the corresponding `venue` and omit `limit`.
 - **How it is filled.** At the pool's price, in the next batch, or not at all where that is less than your `least`. The `fee` is paid either way, and the account's number is used up either way. The answer has `paid`, which is `"0"` for an order that was not filled.
 - **How many.** Eight in a batch. The ninth is told to come with the next.
-- **What is refused.** An order that an Ed25519 key signed, and all that `/market` takes: the concentrated pool, the books, the hall and the markets of claims have proofs that a batch's proof does not read. A batch with one of them would never settle.
+- **Batch limits.** All takers on the same venue share one proof. The concentrated pool has eight steps and the order book has sixteen. Each crossed tick or consumed level uses a step and each order needs a final step. If the next order would exceed the limit, the node refuses it before spending its nonce. A smaller order may fit, or you can try again in the next batch.
+- **What is refused.** On venues marked `takersOnly`, the proof covers the signed minimum payout. It cannot authorize an Ed25519 order, a separate price limit, a maker operation or a range change. Genesis liquidity in those accounts cannot be withdrawn. The hall and claims also require separate settlement proofs.
 
 ## Who is on the other side
 

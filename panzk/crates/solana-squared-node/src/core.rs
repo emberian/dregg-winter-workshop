@@ -60,7 +60,7 @@ use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
 use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Registration, Weights};
 use panzk_zkvm::solana_squared::evidence::Proof;
-use panzk_zkvm::solana_squared::fission_child::ProvedPool;
+use panzk_zkvm::solana_squared::fission_child::{self, ProvedPool};
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, signed_by};
 use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
 use panzk_zkvm::solana_squared::shielded_amm::Hash;
@@ -2840,6 +2840,34 @@ pub(crate) fn proved_pool_shape() -> Result<Arc<Descriptor>, String> {
     Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), closing::MARKET)?)).clone())
 }
 
+/// The descriptor order is shared with the receiver's World::venue_shapes.
+fn venue_descriptors() -> Result<[Arc<Descriptor>; 2], String> {
+    static READ: Mutex<Option<[Arc<Descriptor>; 2]>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read { return Ok(d.clone()); }
+    let dir = sem_vm_dir()?.join("verifier");
+    let load = |name| closing::descriptor(&dir, name).map(Arc::new);
+    Ok(read.insert([load(fission_child::CLMM)?, load(fission_child::ORDERBOOK)?]).clone())
+}
+
+pub(crate) fn proved_venue_shapes() -> Result<[Root; 2], String> {
+    let shapes = venue_descriptors()?.map(|d| d.digest());
+    if shapes[0] == shapes[1] { return Err("duplicate venue shapes".into()); }
+    Ok(shapes)
+}
+
+fn proven_market(pool: &ProvedPool, claim: &Claim) -> Result<closing::ProvenLeg, String> {
+    let cpmm = proved_pool_shape()?;
+    if pool.shape == cpmm.digest() { return pool.proven(&cpmm, claim); }
+    let [clmm, book] = venue_descriptors()?;
+    for (name, shape) in [(fission_child::CLMM, clmm), (fission_child::ORDERBOOK, book)] {
+        if shape.digest() == pool.shape {
+            return pool.proven_venue(name, &shape, claim);
+        }
+    }
+    Err("an unregistered market proof shape".into())
+}
+
 /// Whether the proof of a batch takes in what shows a claim, and leaves L1 nothing of it.
 pub(crate) fn is_taken_in(p: &Proof) -> bool {
     matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_))
@@ -2885,22 +2913,27 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
 /// its orders, in a closing of their own over the batch's proof as it was made; then the legs of ledgers inside in their order, as many per closing as fit together. The other claims keep
 /// their places relative to each other.
 pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof)], gpu: bool) -> Result<fold::Child, String> {
+    let inside = inside(shown)?;
+    let claim = |at: usize| tape.claims.get(at).ok_or("no such claim");
+    // Reject missing or invalid market children before proving any part of the span.
+    let mut traded = Vec::new();
+    for entry in &inside {
+        if let Inside::Traded { first, orders, pool } = entry {
+            let last = claim(*first + orders.len())?;
+            let Claim::Leg { tx, .. } = last else { return Err("a claim that is no pool's leg".into()) };
+            traded.push((*first, orders, last, tx, proven_market(pool, last)?));
+        }
+    }
     let seed = child_seeds(wire::encode_proving_tape(tape));
     let mut span = on_device(gpu, || tape.prove_child(room, seed(0)))?.map_err(why)?;
-    let inside = inside(shown)?;
     if inside.is_empty() {
         return Ok(span);
     }
     let keys = tree_keys()?;
     let mut left: Vec<usize> = (0..tape.claims.len()).collect();
-    let claim = |at: usize| tape.claims.get(at).ok_or("no such claim");
     let below: Vec<(usize, &ChildLeg)> = inside.iter().filter_map(|x| if let Inside::Below(at, leg) = x { Some((*at, *leg)) } else { None }).collect();
-    let traded = inside.iter().filter_map(|x| if let Inside::Traded { first, orders, pool } = x { Some((*first, orders, *pool)) } else { None });
-    for (n, (first, orders, pool)) in traded.enumerate() {
+    for (n, (first, orders, last, tx, leg)) in traded.into_iter().enumerate() {
         let places = first..=first + orders.len();
-        let last = claim(*places.end())?;
-        let Claim::Leg { tx, .. } = last else { return Err("a claim that is no pool's leg".into()) };
-        let leg = pool.proven(&*proved_pool_shape()?, last)?;
         // The proof of the orders says where their claims are among those that the span still has.
         let before = left.iter().take_while(|i| **i < first).map(|i| claim(*i)?.digest(&tape.inst).ok_or("a claim without a digest")).collect::<Result<Vec<_>, _>>()?;
         let proof = on_device(gpu, || signed_orders::prove(&tape.inst, tx, &chain(&before), orders, seed(below.len() + 2 + 2 * n)))?.map_err(why)?;
@@ -2969,6 +3002,11 @@ pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
         folding().map_err(|e| format!("this machine cannot fold the proofs of batches that wait, for which it needs {} beside {}: {e}", fold::files().iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", "), rooms_dir().display()))?;
         if manifest.execution.tree()? != Some(tree_keys()?.digest()) {
             return Err("this program folds under other keys than the network's: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
+        }
+        if let Some(pins) = manifest.genesis_markets.as_ref().and_then(|m| m.proof_shapes)
+            && pins != proved_venue_shapes()?
+        {
+            return Err("this build cannot prove the network's concentrated pool and order book".into());
         }
         if let Some(p) = manifest.genesis_pool.as_ref().and_then(|p| p.proved.as_ref())
             && decode_hex_exact::<32>("shape_hex", &p.shape_hex)? != crate::book::address_of(&proved_pool_shape()?.digest())

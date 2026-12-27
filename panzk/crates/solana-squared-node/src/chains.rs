@@ -111,6 +111,8 @@ pub fn anchor_digest(anchor: &[u8]) -> [u8; 32] {
 /// The same, read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pins {
+    /// The local price feed opens the pool directly on fixed-liquidity accounts.
+    pub(crate) fixed_clmm: bool,
     ethereum: BTreeMap<u64, BTreeSet<[u8; 32]>>,
     solana: BTreeMap<[u8; 32], BTreeMap<u64, [u8; 32]>>,
     light: BTreeMap<u64, Trust>,

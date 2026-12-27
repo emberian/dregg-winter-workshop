@@ -24,6 +24,7 @@ pub(crate) mod cohort;
 pub mod gauge;
 pub mod funded;
 pub mod ranges;
+mod proved;
 use crate::core::venue_modes::{self, ProofMode};
 #[cfg(test)]
 mod gauge_tests;
@@ -110,6 +111,9 @@ fn default_dark_ladder_lot_size() -> u64 {
 /// Where the venues are, and what they began with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketsConfig {
+    /// ClosingBook descriptors in concentrated pool, house book order.
+    #[serde(default, with = "proved::shapes", skip_serializing_if = "Option::is_none")]
+    pub proof_shapes: Option<[Root; 2]>,
     /// Only a disposable rich rehearsal locks test tokens for a founding LP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cohort_mint_hex: Option<String>,
@@ -154,6 +158,7 @@ impl MarketsConfig {
     pub fn standard(asset: u64, price: [u64; 2], house: [u8; 32]) -> Self {
         let at = |n: u8| hex::encode([n; 32]);
         MarketsConfig {
+            proof_shapes: None,
             cohort_mint_hex: None,
             clmm_address_hex: at(0xd1),
             book_address_hex: at(0xd2),
@@ -185,7 +190,12 @@ impl MarketsConfig {
     ///
     /// The market on SOL is among them where `anchors` has slots of Solana's mainnet for it.
     pub fn demo_cohort(asset: u64, price: [u64; 2], house: [u8; 32], anchors: Option<&Slots>) -> Result<Self, String> {
+        Self::demo_with_spot(asset, price, house, anchors, None)
+    }
+
+    pub(crate) fn demo_with_spot(asset: u64, price: [u64; 2], house: [u8; 32], anchors: Option<&Slots>, shapes: Option<[Root; 2]>) -> Result<Self, String> {
         let mut cfg = Self::standard(asset, price, house);
+        cfg.proof_shapes = shapes;
         cfg.gift_lamports = 10_000_000_000_000;
         cfg.gift_tokens = 1 << 50;
         let clmm = key_of(&decode_hex_exact("clmm_address_hex", &cfg.clmm_address_hex)?);
@@ -197,7 +207,7 @@ impl MarketsConfig {
             )),
             _ => return Err("set both SSQ_ROBINHOOD_EQUITY_ORACLE and SSQ_ROBINHOOD_EQUITY_SLOT to enable the HOOD market".into()),
         };
-        let (chains, canonical) = crate::cohort_feeds::demo_cohort_markets(clmm, price, equity, anchors)?;
+        let (chains, canonical) = crate::cohort_feeds::cohort_with_spot(clmm, price, equity, anchors, shapes.is_some())?;
         cfg.chains = chains;
         cfg.claims.extend(canonical);
         Ok(cfg)
@@ -207,13 +217,16 @@ impl MarketsConfig {
     pub fn deposits(&self) -> Result<Vec<([u8; 32], u64)>, String> {
         let house = decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?;
         let clmm = key_of(&decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?);
-        let pins = Pins::of(&self.chains)?;
+        let pins = self.pins()?;
         let mut out = vec![
             (decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?, self.clmm()?.holds()[0]),
             (decode_hex_exact("book_address_hex", &self.book_address_hex)?, self.book().reserves.lamports),
-            (address_of(&holding(&house, 0)), self.house_lamports),
-            (address_of(&holding(&house, GIFTS)), self.gift_lamports),
         ];
+        for (number, cash) in [(0, self.house_lamports), (GIFTS, self.gift_lamports)] {
+            if cash != 0 {
+                out.push((address_of(&holding(&house, number)), cash));
+            }
+        }
         out.extend(claims::deposits(clmm, &pins, &self.claims)?);
         if let Some(g) = self.cohort()? {
             out.extend(g.cash);
@@ -234,9 +247,22 @@ impl MarketsConfig {
         DarkLadderVault::new(book, 0).map_err(|e| format!("genesis dark ladder: {e:?}"))
     }
 
+    fn pins(&self) -> Result<Pins, String> {
+        let mut pins = Pins::of(&self.chains)?;
+        pins.fixed_clmm = self.proof_shapes.is_some();
+        Ok(pins)
+    }
+
     /// The house's ranges about the first price.
     fn clmm(&self) -> Result<Ranged, String> {
-        ranges::first(self.price, decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?)
+        let mut s = ranges::first(self.price, decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?)?;
+        if self.proof_shapes.is_some() {
+            // Fixed liquidity. The pool proof has no owner positions.
+            s.ranges.clear();
+            s.next = 0;
+            s.grown.fill(0);
+        }
+        Ok(s)
     }
 
     /// Four quotes of the house on each side.
@@ -260,14 +286,15 @@ impl MarketsConfig {
     pub fn accounts(&self) -> Result<Vec<(Root, Account)>, String> {
         let e = MarketsEnv::of(self)?;
         let m = Markets::genesis(&e, self)?;
-        let account = |desc: &VkDesc, commitment: Root, asset: u64, n: u64| {
-            Account::Vk(VkAccount { vk: wide(&vk_of(desc)), floor: None, commitment: wide(&commitment), port: vec![(NATIVE, 0), (asset, i128::from(n))], nonce: 0 })
+        let opened = |vk: Root, commitment: Root, asset: u64, n: u64| {
+            Account::Vk(VkAccount { vk: wide(&vk), floor: None, commitment: wide(&commitment), port: vec![(NATIVE, 0), (asset, i128::from(n))], nonce: 0 })
         };
+        let account = |desc: &VkDesc, commitment, asset, n| opened(vk_of(desc), commitment, asset, n);
         let (book, house) = (&m.books[&e.book], VkDesc::Signer(e.house));
         let hall = short(&basket::commitment(&m.hall));
         let mut all = vec![
-            (e.clmm, account(&VkDesc::FissionedClmm(e.clmm_key), m.clmm.commitment(), self.asset, m.clmm.holds()[1])),
-            (e.book, account(&VkDesc::FissionedOrderbook(book.key.clone()), book.book.commitment(), self.asset, book.book.reserves.tokens)),
+            (e.clmm, opened(e.venue_vk(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key)), e.clmm_root(&m.clmm), self.asset, m.clmm.holds()[1])),
+            (e.book, opened(e.venue_vk(&e.book, &VkDesc::FissionedOrderbook(book.key.clone())), book.book.commitment(), self.asset, book.book.reserves.tokens)),
             (
                 e.dark_ladder,
                 account(
@@ -299,6 +326,7 @@ pub fn holding(owner: &[u8; 32], number: u64) -> Root {
 /// What does not change of the venues.
 #[derive(Clone, Debug)]
 pub struct MarketsEnv {
+    pub proof_shapes: Option<[Root; 2]>,
     pub clmm_key: ClmmKey,
     pub clmm: Root,
     pub book: Root,
@@ -358,6 +386,7 @@ impl MarketsEnv {
         let hall = at("hall_address_hex", &c.hall_address_hex)?;
         let root_book = default_root_book(&hall, &c.goods)?;
         Ok(MarketsEnv {
+            proof_shapes: c.proof_shapes,
             clmm_key: ClmmKey { terms, asset: c.asset },
             clmm: at("clmm_address_hex", &c.clmm_address_hex)?,
             book: at("book_address_hex", &c.book_address_hex)?,
@@ -370,7 +399,7 @@ impl MarketsEnv {
             house: decode_hex_exact("house_pubkey_hex", &c.house_pubkey_hex)?,
             inst: [0; 4],
             gifts: c.gift_lamports,
-            chains: Pins::of(&c.chains)?,
+            chains: c.pins()?,
             dark_ladder_key: DarkLadderKey { asset: c.asset, lot_size: c.dark_ladder_lot_size.max(1), number: 0 },
             dark_ladder: at("dark_ladder_address_hex", &c.dark_ladder_address_hex)?,
             root_book,
@@ -503,8 +532,11 @@ impl Markets {
     /// The venues are the ledger's.
     pub fn holds(&self, e: &MarketsEnv, l: &Ledger) -> Result<(), String> {
         let is = |k: &Root, desc: &VkDesc, commitment: Root| {
-            l.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk_of(desc)) && v.commitment == wide(&commitment))
+            l.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&e.venue_vk(k, desc)) && v.commitment == wide(&commitment))
         };
+        if e.proof_shapes.is_some() && !self.fixed_openings(e) {
+            return Err("positions outside the fixed venue proof".into());
+        }
         let books = self.books.iter().all(|(k, b)| is(k, &VkDesc::FissionedOrderbook(b.key.clone()), b.book.commitment()));
         let hall = is(&e.hall, &VkDesc::BasketMarket(Box::new(e.hall_key.clone())), short(&basket::commitment(&self.hall)));
         let ladder = self.dark_ladder.is_backed()
@@ -513,7 +545,7 @@ impl Markets {
         let waits = self.hall.entries().filter(|(_, x)| x.stage == basket::Stage::Waiting);
         let opened = waits.clone().count() == self.opened.len()
             && waits.into_iter().all(|(n, x)| self.opened.get(n).is_some_and(|t| e.market().backs(&x.deposit, t).is_ok()));
-        if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), self.clmm.commitment()) && books && hall && ladder && opened && claims::holds(&self.claims, l)
+        if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), e.clmm_root(&self.clmm)) && books && hall && ladder && opened && claims::holds(&self.claims, l)
             && self.polytope_covers.iter().all(|c| c.backed(l))
             && self.venues.iter().all(|(home, leg)| gauge::backed(l, home, leg))
         {
@@ -1992,7 +2024,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         .iter()
         .map(|(k, b)| {
             let slots = b.book.slots.iter().map(|s| json!({ "maker": s.maker, "ask": s.ask, "price": dec(s.price), "qty": dec(s.qty), "owed": dec(s.owed), "seq": dec(s.seq) }));
-            json!({ "proofMode": ProofMode::CircuitChecked, "l1Proved": env.proved, "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
+            json!({ "proofMode": ProofMode::fission(env, state, k), "takersOnly": e.proved_market(k).is_some(), "l1Proved": env.proved, "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
         })
         .collect();
     let (next, gives) = (state.ledger.slot + 1, e.gives(&state.ledger).unwrap_or_default());
@@ -2011,7 +2043,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         "slot": dec(state.ledger.slot), "asset": dec(e.asset), "house": hex::encode(e.house), "feeParts": dec(e.terms.fee.parts),
         "gives": { "lamports": dec(gives[0]), "tokens": dec(gives[1]), "to": m.funded.iter().map(|k| at(k)).collect::<Vec<_>>() },
         "clmm": {
-            "proofMode": ProofMode::CircuitChecked,
+            "proofMode": ProofMode::fission(env, state, &e.clmm), "takersOnly": e.proof_shapes.is_some(),
             "l1Proved": env.proved,
             "address": at(&e.clmm), "reserves": pool(&m.clmm.pool.reserves), "sqrtPrice": m.clmm.pool.sqrt_price.to_string(), "liquidity": dec(m.clmm.pool.liquidity), "tick": m.clmm.pool.tick,
             "ticks": m.clmm.pool.ticks.iter().map(|t| json!({ "sqrtPrice": t.sqrt_price.to_string(), "net": t.net.to_string() })).collect::<Vec<_>>(),
@@ -2138,10 +2170,17 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
     let unserved = "the venue does not serve this amount";
     match q {
         MarketQuote::Clmm { sell, amount } => {
-            let (after, paid) = m.clmm.replay(&e.clmm_key, &[ask(*sell, amount)?.into()]).ok_or(unserved)?;
+            let orders = [ask(*sell, amount)?.into()];
+            let (after, paid) = if e.proof_shapes.is_some() {
+                panzk_zkvm::solana_squared::fission_clmm::replay(&e.clmm_key, &m.clmm.pool, &orders)
+            } else {
+                m.clmm.replay(&e.clmm_key, &orders).map(|(pool, paid)| (pool.pool, paid))
+            }.ok_or(unserved)?;
             let paid = *paid.first().filter(|n| **n != 0).ok_or(unserved)?;
-            Ok(json!({ "pays": dec(paid), "sqrtPrice": after.pool.sqrt_price.to_string(), "crosses": after.pool.tick.abs_diff(m.clmm.pool.tick) }))
+            Ok(json!({ "pays": dec(paid), "sqrtPrice": after.sqrt_price.to_string(), "crosses": after.tick.abs_diff(m.clmm.pool.tick) }))
         }
+        MarketQuote::Range { .. } | MarketQuote::OwnBook { .. } if e.proof_shapes.is_some() =>
+            Err("only taker orders can settle under this proof".into()),
         MarketQuote::Range { lower, upper, lamports, tokens, slack } => ranges::quote(&m.clmm, lower, upper, [lamports, tokens], *slack),
         MarketQuote::OwnBook { maker } => {
             let (at, ..) = own_book(e, &state.ledger, &key_of(&decode_hex_exact("an account", maker)?));
