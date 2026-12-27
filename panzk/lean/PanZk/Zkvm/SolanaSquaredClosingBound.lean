@@ -54,7 +54,8 @@ theorem bound_leg (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Pr
     exact ⟨x, y, q, e.imp id (Or.imp id fun e => ⟨_, e⟩)⟩
   classical
   obtain ⟨tx', key', com', d0', a', d1', before', v, nonce', slot', ev, es, ⟨ps, path, _, _, o⟩ | ⟨S, l', terms', name, e, hc, _⟩ |
-    ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | ⟨S, l', terms', name, e, hc, hl', m, says, g, w⟩⟩ := of_decide_eq_true h
+    ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | ⟨S, l', terms', name, e, hc, hl', m, says, g, w⟩ |
+    ⟨o, _, _, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩⟩ := of_decide_eq_true h
   · exact .inl (one (wide_inj ev ▸ o))
   · exact absurd ((wide_inj ev).trans e) (boundKey_is_no_program nb hk hc)
   · obtain ⟨s, path, o'⟩ := good.signed
@@ -70,6 +71,8 @@ theorem bound_leg (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Pr
     obtain rfl := wide_inj c
     obtain rfl : d0 = d0' := by injection (List.cons.inj ds).1
     exact .inr ⟨name, m, S, d1', says, g, ds, w⟩
+  · obtain ⟨_, _, paid⟩ := good.signed
+    exact .inl (one ((wide_inj ev).trans e ▸ paid))
 
 #assert_std_axioms boundKey_inj boundKey_is_no_program boundKey_is_not_one bound_leg
 
