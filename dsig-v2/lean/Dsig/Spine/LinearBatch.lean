@@ -1,7 +1,7 @@
 /-
 # `Dsig.Spine.LinearBatch` — linear claims with any weight, reduced to one point
 
-The slab's one table-wide linear reduction (design: `~/.dww-xbus/fuse/design.md`). A coprocessor
+The slab's one table-wide linear reduction. A coprocessor
 ends in *linear claims* `⟨m, w⟩ = Σ_x m(x) w(x) = v` on the committed table `m`, `w` a weight on
 the cube whose extension its receiver can evaluate at a point. The claim batch
 (`crates/dsig-slab/src/claim_batch.rs`) combines them with coefficients drawn after every claim is
