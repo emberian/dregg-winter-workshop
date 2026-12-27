@@ -1261,3 +1261,4 @@ ssq-cpi	panzk-zkvm	lib	-	solana_squared::step::closing::cpi:: last_partial_value
 wallet-authority	wallet-authority	test:belt_device	-	charter_payment_uses_only_its_approving_device	light	-	-
 wallet-authority	panzk-zkvm	lib	-	wallet_authority_account::tests::wallet_authority_port	light	-	--nocapture
 wallet-authority	panzk-zkvm	lib	-	wallet_authority_account::tests::wallet_authority_last_wire	heavy	-	--nocapture
+check-change	tree:scripts	node	-	test_change.test.mjs	light	-	-

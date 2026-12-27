@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Does it check against origin/main? One desk that answers for sixty lanes and two machines.
 
+  scripts/check.py change [land] [FILE...]             check named files or your locked edits, optionally push (change -h)
+
+Engine commands:
   scripts/check.py lean <file.lean>...                  each file elaborated, what it imports built first
   scripts/check.py cargo <crate> [cargo check args...]  `cargo check -p <crate>` (--lib unless you name targets)
   scripts/check.py test <crate> [lib|test:<n>|bin:<n>] <filters...>     the tests those filters match
@@ -2066,6 +2069,8 @@ def ask(argv):
     lost = send(req, buf.getvalue())
     if isinstance(lost, int):
         return lost or say()
+    if os.environ.get("DWW_PINNED_CHANGE") == "1":
+        raise SystemExit("check: builder lacks generated inputs: " + ", ".join(sorted(lost)[:5]))
     found = [f for f in lost if (root / f).is_file()]
     if len(found) < len(lost):
         print(f"check: neither main's tree nor this checkout has {', '.join(sorted(set(lost) - set(found))[:5])}: scripts/emit-all writes it")
@@ -2331,6 +2336,9 @@ def setup():
 
 if __name__ == "__main__":
     cmd, more = sys.argv[1] if len(sys.argv) > 1 else "--help", sys.argv[2:]
+    if cmd == "change":
+        import change
+        sys.exit(change.main(more))
     if cmd in ("show", "log", "critical"):
         at_ = next((h for h, t in THERE.items() if cmd == "show" and more and more[0].startswith(t.get("here", {}).get("letter", "L"))), None)
         rc = tell(at_, "_show", *more, stderr=subprocess.DEVNULL) if at_ else 1

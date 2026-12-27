@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Focused regressions for check.py change. No network, compiler or shared index."""
+from pathlib import Path
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import change as c
+from change_plan import GATES, ARTS, Job, Tree, git, plan
+
+
+class Verdict(unittest.TestCase):
+    def test_truncated_or_infra_is_no_answer(self):
+        for rc, text in [(0, 'test t ... ok'), (1, 'check: oom in 10 s\ncheck: END red exit 1'),
+                         (1, 'no test ran: missing\ncheck: END red exit 1'),
+                         (101, 'error: could not compile a\nsignal: 9, SIGKILL\ncheck: END red exit 101'),
+                         (0, 'check: green in 1 s\ncheck: END green exit 0')]:
+            self.assertEqual(c.result(rc, text, 'desk', ['m::works'])[0], 2)
+
+    def test_real_failure_has_location(self):
+        log = 'warning: old\n  --> stale.rs:1:1\nerror[E0308]: mismatch\n --> src/lib.rs:17:9\ncheck: END red exit 101'
+        rc, text = c.result(101, log, 'desk')
+        self.assertEqual(rc, 1)
+        self.assertIn('src/lib.rs:17', text)
+        rc, text = c.result(1, 'change: candidate ready\nerror: Mod.lean:13:4: unknown name\nlb: END 1', 'lb')
+        self.assertEqual(rc, 1)
+        self.assertIn('Mod.lean:13', text)
+
+    def test_each_test_has_to_pass(self):
+        log = 'test m::a ... ok\ncheck: END green exit 0'
+        self.assertEqual(c.result(0, log, 'desk', ['m::a'])[0], 0)
+        self.assertEqual(c.result(0, log, 'desk', ['m::a', 'm::b'])[0], 2)
+
+    def test_registry_neighbors(self):
+        rows = b'a\nb\nc\n'.splitlines(True)
+        self.assertEqual(c.registry(GATES, rows, [*rows, b'x\n'], [*rows, b'y\n']), b'a\nb\nc\ny\nx\n')
+        self.assertEqual(c.registry(GATES, rows, [b'x\n', *rows[1:]], [rows[0], b'y\n', rows[2]]), b'x\ny\nc\n')
+        with self.assertRaises(ValueError):
+            c.registry(GATES, rows, [b'x\n'], [b'y\n'])
+        with self.assertRaises(ValueError):
+            c.registry(ARTS, [], [b'x\tfirst\n'], [b'x\tsecond\n'])
+
+
+class Candidate(unittest.TestCase):
+    def setUp(self):
+        root = Path.cwd()
+        tmp = tempfile.TemporaryDirectory(dir=root)
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, root)
+        os.chdir(tmp.name)
+        env = patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ('GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE'):
+            os.environ.pop(key, None)
+        git('init', '-q', '-b', 'main')
+        git('config', 'user.name', 'Local fixture')
+        git('config', 'user.email', 'fixture@example.invalid')
+        self.scratch = Path.cwd() / 'scratch'
+        self.scratch.mkdir()
+        self.message = self.scratch / 'message'
+        self.message.write_text('example\n')
+        self.write('README.md', 'base\n')
+        self.write(GATES, '# unchanged\n')
+        git('add', '--', 'README.md', GATES)
+        git('commit', '-qm', 'base')
+        self.base = git('rev-parse', 'HEAD').decode().strip()
+
+    def write(self, path, s):
+        f = Path(path)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(s)
+        return c.read(f)
+
+    def make(self, files, parent=None):
+        return c.candidate(self.scratch, parent or self.base, Tree(self.base),
+                           {f: self.write(f, s) for f, s in files.items()}, self.message)
+
+    def test_private_index_and_conflict(self):
+        self.write('neighbor', 'someone else')
+        git('add', '--', 'neighbor')
+        old = git('write-tree')
+        main, _ = self.make({'other': 'keep', GATES: '# unchanged\n# other\n'})
+        tree, changed = self.make({GATES: '# unchanged\n# mine\n'}, main.commit)
+        self.assertEqual(changed, {GATES})
+        self.assertEqual(tree.texts([GATES])[GATES], '# unchanged\n# other\n# mine\n')
+        self.assertIn('other', tree.files)
+        self.assertNotIn('neighbor', tree.files)
+        self.assertEqual(old, git('write-tree'))
+        with self.assertRaises(ValueError):
+            self.make({'other': 'mine'}, main.commit)
+
+    def test_racing_push_merges_disjoint_rows(self):
+        # A real local bare origin moves after the client has checked its candidate.
+        remote = self.scratch / 'origin'
+        git('init', '-q', '--bare', str(remote))
+        git('remote', 'add', 'origin', str(remote))
+        git('push', '-q', 'origin', 'main')
+        other, _ = self.make({GATES: '# unchanged\n# theirs\n'})
+        self.write(GATES, '# unchanged\n# mine\n')
+        self.write('neighbor', 'unrelated')
+        git('add', '--', 'neighbor')
+        staged = git('write-tree')
+        checked = []
+
+        def builder(tmp, name, parent, tree, jobs, logs):
+            checked.append(tree.commit)
+            self.assertIn(Job('lb', ('scripts/check-artifacts', tree.commit)), jobs)
+            if len(checked) == 1:
+                git('push', '-q', 'origin', other.commit + ':refs/heads/main')
+            return 0, ''
+
+        with patch.object(c, 'check', builder), patch.object(Path, 'home', return_value=self.scratch):
+            self.assertEqual(c.main(['land', '--lane', 'fixture', GATES, '-m', 'register']), 0)
+        self.assertEqual(len(checked), 2)
+        self.assertEqual(git('rev-parse', 'origin/main').decode().strip(), checked[1])
+        self.assertEqual(git('show', 'origin/main:' + GATES), b'# unchanged\n# theirs\n# mine\n')
+        self.assertEqual(git('write-tree'), staged)
+        self.assertEqual(git('rev-parse', 'HEAD').decode().strip(), self.base)
+
+    def test_lane_defaults_exclude_neighbors(self):
+        def lock(name, file):
+            return dict(resource='file:mac:' + str(Path.cwd() / file), holder=dict(channel='dww', name=name))
+        data = dict(leases=[lock('me', 'one'), lock('peer', 'other'), lock('me', '../elsewhere')])
+        with patch.object(c.subprocess, 'check_output', return_value=c.json.dumps(data)):
+            self.assertEqual(c.lane_files('me', Path.cwd()), ('me', [str(Path.cwd() / 'one')]))
+
+    def test_lean_importer_and_emitter(self):
+        files = {'p/lakefile.toml': 'name="p"\n[[lean_exe]]\nname="gen"\nroot="M"',
+                 'p/M.lean': 'def n := 1', 'p/Client.lean': 'public import M\n', 'p/Other.lean': 'import Client',
+                 'docs/lakefile.toml': 'name="docs"\n[[lean_lib]]\nname="Shared"\nsrcDir="../p"',
+                 ARTS: 'out\tlean\tp\tgen\t-\tout.bin\t1\t-\n'}
+        tree, _ = self.make(files)
+        jobs, _ = plan(tree, self.base, {'p/M.lean'})
+        self.assertIn(Job('lb', ('lake', '--log-level=error', 'build', '+Client', '+M'), 'p'), jobs)
+        self.assertIn(Job('lb', ('scripts/emit-all', 'out')), jobs)
+
+    def test_rust_exact_test_from_external_module(self):
+        files = {'a/Cargo.toml': '[package]\nname="pkg"',
+                 'a/src/lib.rs': '#[cfg(test)] mod tests;',
+                 'a/src/tests.rs': '#[test]\nfn one() { assert_eq!(1,1); }\n#[test]\nfn two() {}',
+                 GATES: 'demo\tpkg\tlib\tfancy\ttests::\tlight\t-\t-\n'}
+        old, _ = self.make(files)
+        files['a/src/tests.rs'] = files['a/src/tests.rs'].replace('1,1', '2,2')
+        tree, _ = self.make(files)
+        jobs, _ = plan(tree, old.commit, {'a/src/tests.rs'})
+        self.assertEqual(jobs, [Job('desk', ('test', 'pkg', 'lib', '--features', 'fancy', 'tests::one', '--', '--exact'))])
+
+    def test_web_import(self):
+        tree, _ = self.make({'web/a.ts': 'export const x = 1',
+                             'web/run.test.mjs': 'import {x} from "./a.ts"',
+                             GATES: 'web\ttree:web\tnode\t-\trun.test.mjs\tlight\t-\t-\n'})
+        self.assertEqual(plan(tree, self.base, {'web/a.ts'})[0],
+                         [Job('lb', ('node', '--test', 'run.test.mjs'), 'web')])
+
+
+if __name__ == '__main__':
+    unittest.main()

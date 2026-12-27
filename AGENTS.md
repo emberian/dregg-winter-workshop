@@ -5,7 +5,7 @@ Playground at `/play/node`. What it is and how to run a node, a prover or a prog
 The constructions: the [Manual](docs/manual/dregg-manual.pdf).
 
 * What is red on `main`, and since when: `~/.dww-xbus/integrator/verdict.txt`.
-* Does my change check: `scripts/check.py` (section "Builds").
+* Use [Builds](#builds) to check and land a change with `scripts/check.py change land`.
 * Who works on what: `cv bus overview --channel dww`, and `cv bus inbox` there. Lock a shared file (`cv bus lock file:<path> --why "..."`) before you edit it.
 * What lanes left open and what they ask ember: `~/.dww-xbus/root/open.md`.
 * What has landed since you last looked: `git log origin/main`. A note with a date in its name is a record of that day.
@@ -116,73 +116,45 @@ perspective. Check the last review after a restart or context change.
 Coordinate larger reviews to avoid duplicate passes. Small tasks, idle
 windows, and review-only work need no timers or nested rounds of reviewers.
 
-# Builds: quick check here, everything else in the integrator's batches
+# Builds
 
-A commit does not wait for a test run. Commit and push a piece when its Lean file checks and its crate
-type-checks; the batch integrator (`scripts/integrator.py`, `cv bus` peer `integrator` in channel `dww`) takes the newest
-`origin/main`, emits the artifacts whose emitters changed, builds every registered test once (at the commit those
-artifacts are of; which machine has the light, the heavy and the GPU ones is in ~/swarm/MACHINES.md), runs those whose executable or data changed, builds
-the Lean projects that changed and checks the whole workspace once an hour, then starts again.
-A red on `main` is fixed forward by whoever can.
+From the repository root, join the workshop and lock each shared file before editing it.
+Read it again under the lock. Use your own lane name and paths.
 
-* Register your narrow tests in `scripts/integrator-gates.tsv`, one line each, under
-  `cv bus lock file:scripts/integrator-gates.tsv --why "register gate"`. Class `heavy` (over 8 GB or 90 seconds) runs in a
-  slower loop beside the batches; a light test that passes those limits is moved there by itself. Each filter has to
-  name a test that runs, or the line is not green. A crate of `tree:<dir>` with the target `node`, `forge` or `tsc` is for
-  tests that are not cargo's. `scripts/gate_census.py [<crate>]` names the tests on main that no line reaches.
-* For one run, ask `integrator` on `cv bus` (`--channel dww`): `cv bus ask integrator "test <crate> [lib|all|test:<name>|bin:<name>] <filters...>"`.
-  It runs in the next batch, on `origin/main`, and the answer names the commit and the log.
-* The verdict is `~/.dww-xbus/integrator/verdict.txt`: the last batch of each machine and where its time
-  went, then what is not green by cause (an error value or a failing line shared by many tests is one
-  cause), since which commit, with a log's machine and path; `verdict-detail.txt` has every gate with its
-  seconds and memory. Read it; do not wait on it. When a crate's library does not compile, the batch takes
-  the files its errors name (then the crate's directory) from the last commit in which it did, and the
-  verdict names each substitution.
-* **Does my change check against main?** Trace it through its callers first, write the whole step, then ask once,
-  from the Mac:
+```sh
+export CLUSTERVISION_HOME="$HOME/.clustervision" SWARM_LANE=my-lane
+cv bus join "$SWARM_LANE" "what I am changing" --channel dww
+cv bus lock file:README.md --ttl 30m --why "clarify setup"
+# Read, edit, then choose one invocation
+# scripts/check.py change README.md     # check only
+scripts/check.py change land README.md -m "Clarify setup"
+cv bus release file:README.md
+```
 
-      scripts/check.py lean <file.lean>... [--with <other file you changed>]...
-      scripts/check.py cargo <crate> --with <file or directory you changed>...
-      scripts/check.py test <crate> [lib|test:<name>|bin:<name>] <filters...> --with <path>... [-- --nocapture]
-      scripts/check.py run '<command>' --with <path>...
+**Use `land` for a finished change.** It checks and pushes in one call. Omit `land` to check only.
+List all your files, or omit them to use your changed files under current bus locks.
+`--plan` previews paths and checks without running them. A named file includes every edit in it.
+For a shared file with other hunks, start a clean copy from a known revision in
+`~/claude-tmp/$SWARM_LANE/`, edit that copy, then use `--base REV --as COPY PATH` in place of PATH.
+Keep all scratch there. Never stash, reset, stage the whole checkout or create a worktree.
 
-  It is one desk for all lanes. What the integration cycle has already built or run on this code is answered from
-  that, a question about main itself from the next build or by the integrator, a question somebody else is
-  asking from their run, tests and checks of one crate by several lanes from one build; the rest runs in turn over a
-  warm tree of `origin/main` in a view of its own, on hbox or on a second machine, short ones first. Ask `cargo <crate>`
-  and `test <crate> <filters>` rather than a script around cargo: a script can only wait for a long place. You get a ticket, your place and an estimate; `--later` returns at once and answers on the bus. The last
-  line names the verdict and the commit. **Every log is kept: `scripts/check.py show <ticket>`; do not run again to
-  read again.** A lane that asks the same thing over and over goes last. `--help` has the rest (`--as` for your
-  version of a file that also holds another lane's edits, `--patch`, `--at <rev>`, `--mem`). An artifact you emitted
-  is a path like any other (`--with`); one main lacks is taken from this checkout.
-* **A new helper in a Lean library that others are writing in:** `scripts/check_lean_names.py origin/main --with <your files>` says in seconds whether another module
-  declares the name. Two that do are green alone, and nothing can import both.
-* On the Mac: `cargo check --locked -j4 -p <crate> --lib`, and one single-file `lake env lean -M 8000` at
-  a time, when this checkout compiles. Nothing heavier.
-* A `cargo test` binary's time includes debug assertions; `--profile measure` leaves them out.
-* Timings: single-core work on persvati's isolated bench cores (`bench-mode exec`,
-  ~/swarm/MACHINES.md), with deterministic counts (`perf stat -e instructions:u,cycles:u`, rows,
-  bytes, field products) beside any multi-threaded wall time. A build that needs a tree of
-  its own goes through `~/.local/bin/swarm-slot` on the machine (~/swarm/RULES.md).
+The command puts your edits over fetched main in a private index. It selects Lean modules and
+direct importers, Rust targets and focused tests, web gates and emitter jobs. Read the selected
+checks. A docs-only change gets a whitespace check. Builds and tests run remotely.
+Wait once, even when the queue is long. Read the printed log path to see the output again.
 
-# Whole-tree verdict
+* **Green (0)** means the listed checks passed. With `land`, it also checked the artifact registry
+  and pushed the printed commit. Main can advance during the run. Independent rows of
+  `scripts/integrator-gates.tsv`, `scripts/artifacts.tsv` and `.gitignore` merge on retry.
+  Only the artifact check repeats on a push retry. The shared checkout and index stay as they were. Verify with `git show <commit>`.
+* **Red (1)** gives a diagnostic. Read the log before fixing it.
+* **No answer (2)** gives the blocker. Report it with the log on `dww`. A conflict needs a clean copy.
 
-Whether the committed tree builds as a whole, every Lean project included, is
-answered on hbox by one command from the Mac:
+Register narrow tests under lock in `scripts/integrator-gates.tsv` alongside the code.
+Commit emitters and pins, leave generated files ignored. The integrator covers the full tree.
+Read `~/.dww-xbus/integrator/verdict.txt` for failures on main. Use `cv bus say all "READY <commit> <checks>"` or `cv bus say all "blocked <reason> <log>"` on `dww`.
 
-    scripts/hbox_verdict.sh [--with <path>]... [--wait] [selector ...]
-    scripts/hbox_verdict.sh --show [<run>]
-
-It exports the committed tree (HEAD; `--with` lays uncommitted files over it),
-syncs it into one warm tree on hbox, and builds there under `swarm-build`, one
-step at a time: `lake build` of every Lean project plus every `lean_lib` and
-`lean_exe` it declares, `cargo check --locked --workspace --all-targets`, the
-standalone workspaces, the wasm crates of the web app, each crate that has a
-`vulkan` feature with it on (`cargo:vulkan`), then `scripts/fast_gate.sh`. Selectors narrow it: `lean`, `lean:<dir>`, `cargo`,
-`gate`, or the paths you changed (each Lean project that holds or requires
-them, and cargo when they are Rust). `--show` prints one line per step:
-green, red, oom or timeout, wall seconds, peak memory. Logs are under
-`/tank/lanes/dww-integ/logs/<run>/` on hbox. One verdict runs at a time.
+# Lake targets
 
 Every Lean file belongs to a Lake project. Outside of every target are four, each for a reason: the readers of
 `consensus/research/epoch` (`Schedule`, `Quorum`, `Captured`) compile against a Solana client in another repository, and
@@ -196,11 +168,9 @@ oleans with `LEAN_PATH`.
 Books, circuits, descriptors, vectors and wasm packages that a program in this repository
 writes are not in Git. `scripts/artifacts.tsv` lists each one with the program that writes it;
 `scripts/emit-all` builds those programs (`lake build <exe>`, cargo) and writes every artifact to
-the path its consumers read. A fresh clone runs `scripts/emit-all` once before any cargo build
-(on hbox or persvati: `EMIT_WRAP='env SWARM_MEM_MAX={cap}G swarm-build' scripts/emit-all`);
+the path its consumers read. A fresh builder runs `scripts/emit-all` before its first Cargo build.
 `scripts/emit-all <job|family>` refreshes some, and `scripts/emit-all --check` reports which
-files on disk differ from what the sources emit. `scripts/hbox_verdict.sh` runs it as its `emit`
-step before the cargo steps. A tree exported from HEAD (`git archive`, a hand-made copy for a
+files on disk differ from what the sources emit. A tree exported from HEAD (`git archive`, a hand-made copy for a
 remote box) holds none of them: run `scripts/emit-all` in it, or `scripts/emit-all --stage <dir>`
 to copy this checkout's as they are on disk.
 
@@ -211,7 +181,7 @@ to copy this checkout's as they are on disk.
   children) is emitted too: the jobs `panzk/recorded-{shapes,children,rooms}` prove one statement of each shape in Rust and
   write it, and the emitters come after it. A change of the proof format or of a book needs no recording.
 * `scripts/check-artifacts [<rev>]` (two seconds, reads the commit alone) says whether every generated file
-  a commit reads is declared, ignored and written by something. Run it on a commit before you push it.
+  a commit reads is declared, ignored and written by something. `change land` runs this on the candidate before pushing.
 * A new artifact gets a line in `scripts/artifacts.tsv` and an exact entry in the emit-all
   blocks of `.gitignore` (`cv bus lock file:<path> --why "new artifact"` for both).
 * Captured data no program here can regenerate (chain captures, browser-made proofs, recorded
