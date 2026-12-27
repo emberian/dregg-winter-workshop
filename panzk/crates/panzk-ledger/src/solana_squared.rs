@@ -80,6 +80,7 @@ pub mod agent;
 pub mod agile;
 pub mod atomic;
 pub mod autopoietic_venue;
+pub mod autopoietic_dark_cover;
 pub mod basket_market;
 pub mod batch;
 pub mod blind_combinatorial;

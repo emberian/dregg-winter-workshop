@@ -629,6 +629,7 @@ import PanZk.Zkvm.SolanaSquaredCredentialLeg
 import PanZk.Zkvm.WalletAuthorityBookSound
 
 import PanZk.Pool.CompactDarkOrder
+import PanZk.Pool.OwlAgileComposablePrivacy
 import PanZk.Zkvm.SolanaSquaredKvLegSound
 import PanZk.ZkLean.HolographicRatchet
 import PanZk.Zkvm.SolanaSquaredContractSound
