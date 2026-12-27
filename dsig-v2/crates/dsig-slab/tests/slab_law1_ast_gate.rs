@@ -538,12 +538,12 @@ const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-slab/src/deferred.rs", 2),
     ("dsig-v2/crates/dsig-slab/src/slab_circuit.rs", 2),
     ("hfhss/spikes/fhe_native/xorand_ddlgn/src/main.rs", 1),
+    ("panzk/crates/panzk-ledger/src/solana_squared/canonical_markets/fixtures.rs", 1),
+    ("panzk/crates/panzk-vm/src/sem_vm.rs", 2),
     ("panzk/crates/panzk-voleith/examples/scale.rs", 1),
     ("panzk/crates/panzk-voleith/examples/sha256_spine.rs", 1),
     ("panzk/crates/panzk-xorand/examples/sha256.rs", 2),
     ("panzk/crates/panzk-xorand/src/blake3.rs", 1),
-    ("panzk/crates/panzk-vm/src/sem_vm.rs", 2),
-    ("panzk/crates/panzk-ledger/src/solana_squared/canonical_markets/fixtures.rs", 1),
     ("panzk/research/bank/src/proof.rs", 1),
 ];
 
@@ -668,7 +668,8 @@ fn the_transparent_rule_bites_on_code_and_not_on_the_hiding_prover() {
 // ------------------------------------------------------------------------------------------------
 
 /// Non-test files permitted to invoke `include!(...)`: tables and constants that Lean or a build
-/// script writes, and in `faest/lease.rs` two pinned upstream modules,
+/// script writes, in `faest/lease.rs` two pinned upstream modules, and in the crates split from
+/// `panzk-zkvm` and the node source files of this tree, which are scanned where they stand,
 /// ratcheted `<= max_allowed`; any `include!(...)` referencing `tests` or `notes` is banned
 /// unconditionally everywhere.
 const INCLUDE_MACRO_MAX_ALLOWLIST: &[(&str, usize)] = &[
@@ -680,6 +681,12 @@ const INCLUDE_MACRO_MAX_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-solana-wire/src/lib.rs", 1),
     ("dsig-v2/crates/dsig-solana-wire/src/samasika.rs", 1),
     ("dsig-v2/crates/dsig-solana-wire/src/slab.rs", 1),
+    ("panzk/crates/panzk-ledger/src/lib.rs", 1),
+    ("panzk/crates/panzk-ledger/src/solana_squared/bounty_hunter_tests.rs", 1),
+    ("panzk/crates/solana-squared-node/src/lib.rs", 4),
+    ("panzk/crates/solana-squared-rehearsal/src/rehearse/mod.rs", 1),
+    ("panzk/crates/solana-squared-runtime/src/l1_tests.rs", 1),
+    ("panzk/crates/solana-squared-web/src/front.rs", 1),
 ];
 
 const GATED_IDENTIFIERS: &[&str] = &[
