@@ -924,9 +924,10 @@ impl Swap {
         let seats = key.num_seats();
         let weight: u128 = key.seat_weights.iter().map(|&w| u128::from(w)).sum();
         let committee = pins.anchor.map(|a| crate::light::anchor(&a.0)).transpose()?;
-        if u128::from(key.threshold_weight) * 3 <= weight * 2 || (keeperless && seats < 2)
+        // Of a network whose members vote for stake as many open as every quorum has and no third of it does (`slot_encrypt::opens`), which is always more than half of them.
+        if u128::from(key.threshold_weight) * 2 <= weight || (keeperless && seats < 2)
             || committee.is_some_and(|c| seats < c.committee_size as usize) {
-            return Err("The flow key does not cover the committee with a supermajority.".into());
+            return Err("The flow key does not cover the committee, or half of it could open an order.".into());
         }
         let picked = self.of.pick(keys, &scope, give, amount, self.avoid.as_deref().unwrap_or(&[]), sets_of(&self.gate)?)?;
         let total = picked.total()?;

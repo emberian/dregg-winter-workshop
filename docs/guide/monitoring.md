@@ -59,6 +59,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `vault_operator_convicted`, `equivocation_seen` | 1 |
 | `faults_open` | above zero for more than some minutes: the watchtower holds two signatures of one staker, and Solana has not taken the stake for them. See `last_refusal` and the watchtower's purse |
 | `tickets_left` | near zero: the members have not registered their next slab, and soon no envelope can be sealed |
+| `envelopes_held_back` | above zero for more than a minute: members that would open an envelope do not answer, so it is in no batch. After a minute its sender is told |
 | `flow_reserve_lamports`, `flow_reserve_tokens` | they fall over days. Private orders' crossings fill and draw on them |
 | `till_owed_lamports` | it grows while `payer_lamports` is high: payments to provers fail |
 | `till_unsettled_proofs`, `till_log_frames` | the first grows with `batches_unsettled`. The second is cut when more than half of it is about settled proofs, and grows without end only if that fails |

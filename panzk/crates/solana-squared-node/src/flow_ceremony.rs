@@ -12,7 +12,8 @@ use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::{
     flow_curve::{FlowKeyDeal, FlowSeatSecret},
     flow_handover::ceremony::{Fault, MAX_FRAME, MAX_SEATS, Member, Operator, Plan, Public},
-    operator::{heads_are_a_third, roster_root},
+    operator::roster_root,
+    slot_encrypt::opens,
 };
 
 use crate::config::{NetworkManifest, decode_hex_exact, load_ed25519_signing_key, write_private};
@@ -23,14 +24,15 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 fn fault(e: Fault) -> String { format!("flow ceremony {e:?}") }
 fn io(e: std::io::Error) -> String { format!("flow ceremony I/O {e}") }
 
-/// A seat is one of equal parts. Where the members vote for stake, a key is for a network where as many of them as open a sum have more than a third of it.
-pub(super) fn spread(stakes: &[u64]) -> bool {
-    stakes.is_empty() || heads_are_a_third(stakes, FlowKeyDeal::default_supermajority_threshold(stakes.len()))
+/// How many of the `n` members open a sum of orders, each with one share: more than two thirds of them, or, where they vote for `stakes`, as many as every quorum of the stake has. `None`: with
+/// these stakes no number of equal shares opens for every quorum and for no third.
+pub(super) fn threshold(n: usize, stakes: &[u64]) -> Option<usize> {
+    if stakes.is_empty() { Some(FlowKeyDeal::default_supermajority_threshold(n)) } else { opens(n, 0, stakes) }
 }
 
 pub(super) fn validate(n: usize, stakes: &[u64], pool: bool) -> Result<(), String> {
-    if !spread(stakes) {
-        return Err("producers with a third of the stake or less would open the sums of private orders: spread the stake".into());
+    if threshold(n, stakes).is_none() {
+        return Err(super::uneven(stakes, "private orders", "--no-pool"));
     }
     if !pool || !(1..=MAX_SEATS).contains(&n) {
         return Err(format!("flow requires a public pool and 1 to {MAX_SEATS} members"));
@@ -53,7 +55,7 @@ fn public_keys(p: &Public) -> (String, String) {
 }
 
 /// Convenience for localnet, whose founder already makes and keeps every committee identity.
-pub(super) fn local(instance: Hash, members: &[(SigningKey, Hash)], keys: &Path, batches: u64,
+pub(super) fn local(instance: Hash, stakes: &[u64], members: &[(SigningKey, Hash)], keys: &Path, batches: u64,
     fresh: impl Fn(&str) -> Result<Hash, String>) -> Result<Option<(String, String)>, String> {
     let n = members.len();
     if n > MAX_SEATS { return Ok(None); }
@@ -65,7 +67,7 @@ pub(super) fn local(instance: Hash, members: &[(SigningKey, Hash)], keys: &Path,
     }).collect::<Result<Vec<_>, _>>()?;
     let slots = window(batches)?;
     let plan = Plan::new(instance, fresh("flow attempt")?, 0, slots,
-        FlowKeyDeal::default_supermajority_threshold(n), roster, None).map_err(fault)?;
+        threshold(n, stakes).ok_or("no threshold for these stakes")?, roster, None).map_err(fault)?;
     let (public, pending) = std::thread::scope(|scope| {
         let plan = &plan;
         let work = ops.iter().enumerate().map(|(i, op)| {
@@ -166,9 +168,10 @@ impl Action {
                     if out.exists() { return Err(format!("choose a new output directory, {} exists", out.display())); }
                     Role::New(seat as u16, Operator::new(identity, super::fresh_secret()?))
                 };
+                let threshold = threshold(ids.len(), &manifest.stakes()).ok_or("no threshold for these stakes")?;
                 let session = Session {
                     instance: manifest.vault_address()?, ids, attempt: *blake3::hash(attempt.as_bytes()).as_bytes(),
-                    first, slots: window(batches)?,
+                    first, slots: window(batches)?, threshold,
                     previous: parent.as_ref().map(|p| (p, quorum)),
                 };
                 if let Some((public, seat)) = session.join(relay, role)? {
@@ -214,6 +217,7 @@ struct Session<'a> {
     attempt: Hash,
     first: u64,
     slots: u32,
+    threshold: usize,
     previous: Option<(&'a Public, Vec<u16>)>,
 }
 
@@ -232,7 +236,7 @@ impl Session<'_> {
             Member::verify(id, &read(&mut stream, 2048)?).map_err(fault)
         }).collect::<Result<Vec<_>, String>>()?;
         let plan = Plan::new(self.instance, self.attempt, self.first, self.slots,
-            FlowKeyDeal::default_supermajority_threshold(n), roster, self.previous.clone()).map_err(fault)?;
+            self.threshold, roster, self.previous.clone()).map_err(fault)?;
         match role {
             Role::Old(secret) => {
                 send(&mut stream, &plan.reshare(&secret, super::fresh_secret()?).map_err(fault)?)?;

@@ -3217,14 +3217,11 @@ mod stake_tests {
     #[test]
     fn five_small_producers_show_a_wallet_nothing_and_a_late_node_no_state() {
         let tmp = tempfile::tempdir().unwrap();
-        let o = KeygenOptions { producers: vec![70, 5, 5, 5, 5, 5, 5], seats: 20, max_seqs: 2, ..KeygenOptions::new(tmp.path().join("net")) };
+        let o = KeygenOptions { producers: vec![70, 5, 5, 5, 5, 5, 5], seats: 20, max_seqs: 2, pool: false, tickets: 0, ..KeygenOptions::new(tmp.path().join("net")) };
         let made = generate_cluster_configs(&o).unwrap();
         let m = &made.manifest;
         let (entry, ledger) = (m.handoff().unwrap(), m.genesis_ledger().unwrap());
         assert_eq!((entry.committee_size, entry.quorum), (7, 5));
-        // What is dealt a part each is not for such stakes: five of the seven would open it.
-        assert!(m.ticket_slab.is_none() && m.genesis_pool.as_ref().unwrap().flow_epoch_key_hex.is_none());
-
         let keys: Vec<_> = (0..7).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
         let sign = |message: &[u8], who: &[u32]| Certificate {
             members: m.member_pubkeys().unwrap(), stakes: m.stakes(), signatures: who.iter().map(|i| (*i, keys[*i as usize].sign(message).to_bytes())).collect(),
@@ -3233,9 +3230,11 @@ mod stake_tests {
         let (zoda, coded) = publish(data).unwrap();
         let header = Header { instance: entry.instance, seq: 40, post_state: ledger.commitment(), zoda, ..Header::from_bytes(&[0; HEADER_BYTES]) };
         let availability = Availability::open(&header, data, &coded).unwrap();
+        // An account that the ledger has: of one that it has not nothing is shown, whoever signed.
+        let account = *ledger.accounts().next().expect("an account").0;
         let shown = |who: &[u32]| {
             let cert = sign(&cert_message(&digest_of(&header)), who);
-            Headed { walk: &[], header: &header, cert: &cert, availability: &availability }.account(&entry, &ledger, None, &panzk_zkvm::solana_squared::step::claims::key_of(&[0xb0; 32])).map(|_| ())
+            Headed { walk: &[], header: &header, cert: &cert, availability: &availability }.account(&entry, &ledger, None, &account).map(|_| ())
         };
         let (small, large) = ([2, 3, 4, 5, 6], [0]);
         assert!(shown(&small).is_err());

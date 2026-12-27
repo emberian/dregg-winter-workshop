@@ -581,7 +581,7 @@ mod tests {
         let seats: Vec<SigningKey> = (0..4).map(|i| crate::config::load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
         assert_eq!(manifest.member_pubkeys().unwrap(), seats.iter().map(|k| k.verifying_key().to_bytes()).collect::<Vec<_>>());
         let secrets = [[1; 32], [2; 32], [3; 32], [4; 32]];
-        let cfg = keygen(&roster, &secrets, [0x99; 32], 8).unwrap();
+        let cfg = keygen(&roster, &[], &secrets, [0x99; 32], 8).unwrap();
         let slab = cfg.slab().unwrap();
         let pin = slab.digest();
         let network_json = json!({ "tickets": hex::encode(pin) });

@@ -376,7 +376,7 @@ fn whoever_wins_the_slot_its_lock_opens_what_its_batch_has_sealed() {
     let start = Instant::now();
     let mut s = Sim::staked(&PUBLIC, 96, None, 16);
     let step = |what: &str, s: &Sim| println!("{:>6.1?} {:>7} ms: {what}; batch {}, {} on L1", start.elapsed(), s.now, s.blocks().len(), s.settled());
-    assert_eq!((s.manifest.ticket_slab.as_ref().unwrap().tickets, s.manifest.ticket_slab.as_ref().unwrap().threshold), (256, 4));
+    assert_eq!((s.manifest.ticket_slab.as_ref().unwrap().tickets, s.manifest.ticket_slab.as_ref().unwrap().threshold), (256, 3));
     let p = PeerId::Producer;
     s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && s.agree());
 

@@ -134,7 +134,7 @@ impl Plan {
         let keys = EpochKeys {
             committee: Quorum::each(steps, 3).unwrap(),
             members,
-            slab: tickets::slab_after(&first.slab, &roster, e.into(), roots),
+            slab: tickets::slab_after(&first.slab, &roster, &[], e.into(), roots),
             rounds,
             flow: flow.new_epoch_key,
             checks,

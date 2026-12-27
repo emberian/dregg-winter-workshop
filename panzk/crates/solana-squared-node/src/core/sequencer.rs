@@ -878,6 +878,8 @@ pub(super) struct Sequencer {
     opens: (u64, u64),
     /// The envelopes that wait for a member's key without which nothing opens them, by their tickets: since when, and when it was last asked for.
     lacks: BTreeMap<Ticket, (u64, u64)>,
+    /// When each member last said anything here.
+    heard: BTreeMap<u32, u64>,
     /// The orders of the flow curve that wait, with what pays them, as the log has them.
     taken: BTreeMap<[u8; 32], MempoolAction>,
     /// The orders that were in the sum of a locked batch, by their escrow notes, and the tickets of such a batch's envelopes: none of them is opened again. The log has both.
@@ -1138,6 +1140,7 @@ impl Sequencer {
             replacement: None,
             opens: (0, 0),
             lacks: BTreeMap::new(),
+            heard: BTreeMap::new(),
             taken,
             stock: Stock::after(c.tickets.as_deref(), place, &replay.ggm_used),
             opened_tickets: replay.ggm_ticket_releases.values().flat_map(|r| r.1.iter().copied()).collect(),
@@ -1241,6 +1244,8 @@ impl Sequencer {
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
             "settlements_signed": self.behind.iter().filter(|(_, q)| q.settles.is_some()).map(|(seq, q)| json!({ "seq": seq, "members": q.words.len(), "enough": self.approval(c, *seq).is_some() })).collect::<Vec<_>>(),
             // Single-use tickets that this node can still give in the epoch that runs, of the slabs that the members have registered.
+            // Envelopes that are in no batch yet, since a member's key of the ticket is not here or too few of the members that would open it answer.
+            "envelopes_held_back": self.lacks.len(),
             "tickets_left": c.tickets.as_ref().map(|t| self.stock.left(t, c.env.shares.epoch_of(next))),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
             "unprovable": json!({ "count": self.unprovable, "held_back": self.held_back.as_ref().map(|u| json!({ "seq": u.seq, "entry": u.entry, "for_ms": c.now_ms.saturating_sub(u.since_ms), "why": u.why })) }),
@@ -2234,25 +2239,42 @@ impl Sequencer {
         out
     }
 
-    /// Whether `a` is an envelope that nothing opens yet, since a member's key of its ticket is not here. It is in no batch before: one that is locked without that key holds up every batch after it.
-    /// What asks for the key, or what its sender is told when it does not come.
+    /// The seats that `e` is sealed to and that have said nothing here for a while, where those that are left are too few to open it. None where it is sealed to every member: then whoever locks a
+    /// batch opens it ([`tickets::opens`]). An envelope of a slab that is without a seat may be locked with that seat's vote, and by others than those that open it.
+    fn silent_openers(&self, c: &Common, e: &SingleUseTicketEnvelope) -> Vec<u32> {
+        let Some((s, seats)) = c.tickets.as_ref().and_then(|t| t.slab_of(e.slab_id).zip(t.sealed_to(e))) else { return vec![] };
+        let all = seats.len();
+        let answers = |i: &u32| self.heard.get(i).is_some_and(|at| c.now_ms <= at + 2 * c.retry_ms() + c.round_ms);
+        let silent: Vec<u32> = seats.into_iter().map(|i| i as u32).filter(|i| !answers(i)).collect();
+        if all == s.roots.len() || all - silent.len() >= s.threshold as usize { vec![] } else { silent }
+    }
+
+    /// Whether `a` is an envelope that nothing opens yet, since a member's key of its ticket is not here, or since too few of those that it is sealed to answer. It is in no batch before: one that is
+    /// locked and that nobody opens holds up every batch after it. What asks for the key, or what its sender is told when it does not come.
     fn lacks_keys(&mut self, c: &Common, a: &MempoolAction) -> Option<Result<Effects, String>> {
         let (t, e) = c.tickets.as_ref().zip(envelope_of(a))?;
         let of = ticket_of(&e);
-        if !t.names(&e, c.env.shares.epoch_of(self.head.seq)) || self.opened_tickets.contains(&of) || self.has_keys_for(c, &e) {
+        let silent = self.silent_openers(c, &e);
+        if !t.names(&e, c.env.shares.epoch_of(self.head.seq)) || self.opened_tickets.contains(&of) || self.has_keys_for(c, &e) && silent.is_empty() {
             self.lacks.remove(&of);
             return None;
         }
         let at = self.lacks.entry(of).or_insert((c.now_ms, 0));
         if c.now_ms.saturating_sub(at.0) >= MOST_ASKED_MS {
             self.lacks.remove(&of);
+            if !silent.is_empty() {
+                return Some(Err(format!("the envelope under ticket {} is sealed to members of whom too few answer, {silent:?} among them, and nobody could open it. It is in no batch: send it again when they are back", of.1)));
+            }
             return Some(Err(format!("a member did not send its key of ticket {}, without which nothing opens it. It is in no batch: send it again", of.1)));
         }
         if at.1 != 0 && c.now_ms.saturating_sub(at.1) < c.retry_ms() {
             return Some(Ok(vec![]));
         }
         at.1 = c.now_ms.max(1);
-        Some(Ok(self.ask_opening(c, of)))
+        let mut asks = self.ask_opening(c, of);
+        // Whoever answers this is there.
+        asks.extend(silent.iter().map(|m| send(PeerId::Committee(*m), WireMsg::FetchTicketColumn { slab: of.0, ticket: of.1, of: None })));
+        Some(Ok(asks))
     }
 
     fn keep_column(&mut self, at: Ticket, k: SingleUseTicketColumn) -> bool {
@@ -4181,6 +4203,9 @@ impl Sequencer {
     }
 
     pub(super) fn on_msg(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
+        if let PeerId::Committee(member) = from {
+            self.heard.insert(member, c.now_ms);
+        }
         match msg {
             WireMsg::CastVote { vote_wire_hex } => self.on_vote(c, wal, from, &vote_wire_hex),
             WireMsg::TicketReleaseReply { member, seq, release_wire_hex, slot_key_hex, signature_hex, flow_share_hex, flow_proof_hex, tickets_hex, seal_vote_hex, .. } => {

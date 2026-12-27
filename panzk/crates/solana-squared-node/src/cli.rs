@@ -15,7 +15,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::Committee;
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::fission::{Pool, PoolKey, Rate, Terms};
-use panzk_zkvm::solana_squared::operator::{heads_are_a_third, roster_root};
+use panzk_zkvm::solana_squared::operator::roster_root;
 use panzk_zkvm::solana_squared::shielded_amm::{Shielded, ShieldedKey};
 use panzk_zkvm::solana_squared::slot_encrypt::ggm_envelope::{MOST_TICKETS, slab_holds};
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
@@ -1343,6 +1343,11 @@ pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<Generate
     generate_with_flow(o, rich, false)
 }
 
+/// Why a network of producers with these stakes has no `what`.
+fn uneven(stakes: &[u64], what: &str, without: &str) -> String {
+    format!("with the stakes {stakes:?} no number of equal shares, one a producer, opens {what} for every two thirds of the stake that lock a batch and for no third of it. Spread the stake, or make the network without them ({without})")
+}
+
 fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result<GeneratedCluster, String> {
     // Where there are many producers they are the committee, and vote for their stake. The numbers of the roster are for wallets, who count its members.
     let (n, f) = if o.producers.is_empty() { (o.committee_size, o.fault_bound) } else { (o.producers.len() as u32, (o.producers.len() as u32 - 1) / 3) };
@@ -1383,6 +1388,9 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     let has_pool = o.pool && o.execution != L1ExecutionKind::StepLedgerRun;
     // An entry names what each member's vote weighs, so a wallet that pins it counts stake as consensus and L1 do.
     let stakes = o.producers.iter().map(|s| s.checked_mul(MIN_BOND)).collect::<Option<Vec<_>>>().ok_or("a stake that is too large")?;
+    if has_pool && flow_ceremony::threshold(n as usize, &stakes).is_none() {
+        return Err(uneven(&o.producers, "private orders", "--no-pool"));
+    }
     if defer_flow {
         flow_ceremony::validate(n as usize, &stakes, has_pool)?;
         flow_ceremony::window(o.first_epoch.unwrap_or(o.max_seqs))?;
@@ -1482,10 +1490,11 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         })?,
     };
     // Quorum input sealing (`AnchorSeal`) binds batch inputs under > 2/3 stake before any GGM ticket or FlowCurve batch share opens, on both single-sequencer and multi-seat networks.
-    // Tickets and the flow key are dealt in equal parts, one a member. Where the members vote for stake, both are for a network where so many of them as could lease a ticket twice, or open a
-    // batch's orders, have more than a third of it.
-    let equal = |k: u32| stakes.is_empty() || heads_are_a_third(&stakes, k as usize);
-    let ticket_slab = (o.tickets != 0 && equal(n.saturating_sub(2 * f)) && crate::tickets::takes(&roster)).then(|| crate::tickets::keygen(&roster, &secrets, fresh("tickets")?, o.tickets)).transpose()?;
+    // Tickets and the flow key are dealt in equal parts, one a member. Where the members vote for stake, so many parts open that whoever locks a batch opens what is in it, and no third does.
+    if o.tickets != 0 && n >= 4 && !stakes.is_empty() && !crate::tickets::takes(&roster, &stakes) {
+        return Err(uneven(&o.producers, "envelopes", "--tickets 0"));
+    }
+    let ticket_slab = (o.tickets != 0 && crate::tickets::takes(&roster, &stakes)).then(|| crate::tickets::keygen(&roster, &stakes, &secrets, fresh("tickets")?, o.tickets)).transpose()?;
     let slot_keys = takes.then(|| crate::slots::keygen(&roster, &seating, &secrets, fresh("slot keys")?, &dir.join("slot-keys"))).transpose()?;
 
     let url = |port: u16| format!("http://127.0.0.1:{port}");
@@ -1501,8 +1510,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     let list = (0..).zip(&stakes).map(entry).collect::<Result<Vec<_>, _>>()?;
     let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh("the first epoch's seed")?), list });
     let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
-    let flow = if has_pool && !defer_flow && flow_ceremony::spread(&stakes) {
-        flow_ceremony::local(vault, &members, &keys_dir, o.first_epoch.unwrap_or(o.max_seqs), fresh)?
+    let flow = if has_pool && !defer_flow {
+        flow_ceremony::local(vault, &stakes, &members, &keys_dir, o.first_epoch.unwrap_or(o.max_seqs), fresh)?
     } else {
         None
     };

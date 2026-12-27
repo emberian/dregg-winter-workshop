@@ -46,7 +46,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{
     D, FullRelease, GGM_RANK, Hash, Poly, Release, Setup, Vector, adaptive,
     dirfree::check_release_within,
-    ticket_lease::{Owned, Signed, TicketLease, TicketName},
+    ticket_lease::{LeasedBy, Owned, Signed, TicketLease, TicketName},
     field::interpolate,
     read, vectors,
     wire::{append_packed, compress, decompress, pack, unpack},
@@ -1223,9 +1223,9 @@ impl SingleUseTicketEnvelope {
         self
     }
 
-    /// Whether it is the envelope that the owner of its ticket sealed, in the network of `vault` whose seats `members` have: `quorum` of them signed that the ticket is the owner's
-    /// ([`super::quorum_of`]), and the owner signed these bytes. Nothing else is opened under a ticket.
-    pub fn is_owned(&self, vault: Hash, members: &[Hash], quorum: usize, signed: Signed<'_>) -> bool {
+    /// Whether it is the envelope that the owner of its ticket sealed, in the network of `vault` whose seats `members` have: enough of them by `quorum` signed that the ticket is the owner's,
+    /// and the owner signed these bytes. Nothing else is opened under a ticket.
+    pub fn is_owned<'a>(&self, vault: Hash, members: &[Hash], quorum: impl Into<LeasedBy<'a>>, signed: Signed<'_>) -> bool {
         self.owned.as_ref().is_some_and(|o| o.is_of(&self.name(vault), &self.bare_bytes(), members, quorum, signed))
     }
 

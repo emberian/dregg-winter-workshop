@@ -840,10 +840,21 @@ fn flow_ceremony_over_tcp_installs_one_seat_and_reshares_with_a_dealer_absent() 
     }
 }
 
-/// Seats of the flow key are equal parts. Five of seven producers open a sum, so no key is made, by keygen or by the ceremony, where five of them have a quarter of the stake.
+/// As many members open a sum as every quorum of the stake has, and no third of the stake opens one. Where no number does both, no key is made, by keygen or by the ceremony, and it says so.
 #[test]
-fn small_producers_get_no_flow_key_that_they_alone_could_open() {
-    for (stakes, spread) in [(&[70, 5, 5, 5, 5, 5, 5][..], false), (&[40, 25, 20, 10, 5], true), (&[30, 25, 25, 20], true), (&[], true)] {
-        assert_eq!((flow_ceremony::spread(stakes), flow_ceremony::validate(stakes.len().max(4), stakes, true).is_ok()), (spread, spread), "{stakes:?}");
+fn whoever_locks_by_stake_opens_the_sums_and_no_third_does() {
+    use panzk_zkvm::solana_squared::flow_curve::FlowEpochKey;
+    for (stakes, opens) in [(&[70, 5, 5, 5, 5, 5, 5][..], None), (&[60, 10, 10, 10, 10], None), (&[30, 25, 20, 15, 10], Some(3)), (&[40, 25, 20, 10, 5], Some(3)), (&[30, 25, 25, 20], Some(3)), (&[], Some(3))] {
+        let n = stakes.len().max(4);
+        assert_eq!((flow_ceremony::threshold(n, stakes), flow_ceremony::validate(n, stakes, true).is_ok()), (opens, opens.is_some()), "{stakes:?}");
     }
+    let tmp = tempfile::tempdir().unwrap();
+    let of = |name: &str, producers: &[u64], pool, tickets| KeygenOptions { producers: producers.to_vec(), seats: 20, pool, tickets, ..small(tmp.path().join(name)) };
+    let made = generate_cluster_configs(&of("public", &[30, 25, 20, 15, 10], true, 256)).unwrap().manifest;
+    let key = FlowEpochKey::from_bytes(&hex::decode(made.genesis_pool.unwrap().flow_epoch_key_hex.unwrap()).unwrap()).unwrap();
+    assert_eq!((key.threshold_weight, key.num_seats(), made.ticket_slab.unwrap().threshold), (3, 5, 3));
+    let whale = [60, 10, 10, 10, 10];
+    assert!(generate_cluster_configs(&of("pool", &whale, true, 0)).unwrap_err().contains("private orders"));
+    assert!(generate_cluster_configs(&of("tickets", &whale, false, 256)).unwrap_err().contains("envelopes"));
+    assert!(generate_cluster_configs(&of("neither", &whale, false, 0)).is_ok());
 }

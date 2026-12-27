@@ -25,6 +25,10 @@ share, whether it signed or not, and `t` goes up to `n - f`.
    and are proved from them. The lock is any predicate there, for it is counted by stake and the shares by seats:
    `by_stake_opens_iff_locked` is a table of stakes, its lock (`Samasika.Finality.Locked`) and `Finality.seats`.
    `tooth_no_threshold_for_signers_by_stake`: stakes 34, 33, 17, 16 in ten seats have no threshold if signers alone give.
+   `dealt_opens_iff_locked`: any deal in which no third of the stake has the threshold, and all but any third have it.
+   For the public network's stakes one share each is such a deal and three open (`one_share_each_opens_iff_locked`);
+   with four it stops while a quarter of the stake is away (`tooth_four_of_the_public_stakes_stop_it`). A lease of a
+   ticket is then by stake (`one_owner_by_stake`), for three signatures are not enough.
 5. **Sums** (`sum_opened_was_locked`, `locked_batches_have_one_set`, `order_in_one_opened_sum`). What opens is the sum
    of one batch's orders at one venue. An order is in at most one opened sum, over all numbers.
 6. **Notes** (`note_in_one_opened_sum`, `exchanged_orders_open_alike`, `opened_order_is_not_alone`). A sum that pays
@@ -58,7 +62,7 @@ open PanZk.Zkvm.FractalSolanaSquared (cnt cnt_split cnt_congr exists_of_cnt_pos)
 open PanZk.Zkvm.SlotEncryption (cnt_mono cnt_eq_filter)
 open PanZk.Zkvm.BlindSequencing
 open PanZk.Zkvm.Samasika.Finality (weight weight_mono weight_split weight_disjoint weight_congr weight_le_all seats
-  third_of_stake_third_of_seats Table)
+  third_of_stake_third_of_seats Table weight_cons weight_nil weight_and_or)
 
 /-! ## 1. By weights -/
 
@@ -358,6 +362,73 @@ opens alone for `k ≤ 3`; for `k > 3`, members 0 and 1 lock a batch, member 1 g
 theorem weights_3311_open : OpensBy (fun i => [3, 3, 1, 1].getD i 0) [0, 1, 2, 3] 5 (fun _ _ i => !(i == 1)) 0 0 ∧
     ¬ OpensBy (fun i => [3, 3, 1, 1].getD i 0) [0, 1, 2, 3] 5 (fun _ _ i => i == 1) 0 0 :=
   ⟨honest_shares_open_by (corrupt := fun i => i == 1) (F := 3) (by decide) (by decide) fun i _ hc => by simp [hc], by decide⟩
+
+/-- **Shares dealt in any way.** The lock is more than two thirds of the stake, and `w i` are the shares of member `i`.
+Where no third of the stake has `k` shares, and all but any third of it have, a ticket opens exactly when it is locked. -/
+theorem dealt_opens_iff_locked {T : Table Nat} {off : Nat → Bool} {V : Finality.Votes Nat Nat} {w : Nat → Nat} {k : Nat}
+    {holds : Nat → Nat → Nat → Bool} {S : Shares} {ρ j : Nat} {shown : Nat → Nat → Prop}
+    (dealt : ∀ D, T.Third D → weight w T.voters D < k ∧ k + weight w T.voters D ≤ weight w T.voters (fun _ => true))
+    (ho : T.Third off) (hS : ReleaseRuleOf off (fun v => ∃ r, Finality.Locked T V r v) holds S)
+    (duty : ReleaseDutyOf T.voters off shown holds S)
+    (learns : ∀ r v, Finality.Locked T V r v → ∀ i, i ∈ T.voters → off i = false → shown i v) :
+    OpensBy w T.voters k S ρ j ↔ ∃ v, (∃ r, Finality.Locked T V r v) ∧ holds v ρ j = true :=
+  sealed_opens_iff_locked_by hS duty (fun v ⟨r, hv⟩ => learns r v hv) (F := weight w T.voters off) (Nat.le_refl _)
+    (dealt off ho).1 (dealt off ho).2
+
+/-- Stakes 30, 25, 20, 15 and 10 of 100: those of the public network. -/
+def publicStakes : Table Nat := ⟨[0, 1, 2, 3, 4], fun i => [30, 25, 20, 15, 10].getD i 0, 100, by decide, by decide⟩
+
+/-- **One share each, and three open**: a third of these stakes is two members at the most, and the others are three. -/
+theorem public_stakes_three_open (D : Nat → Bool) (h : publicStakes.Third D) :
+    weight (fun _ => 1) publicStakes.voters D < 3 ∧
+      3 + weight (fun _ => 1) publicStakes.voters D ≤ weight (fun _ => 1) publicStakes.voters (fun _ => true) := by
+  simp only [Table.Third, Table.signed, publicStakes, weight_cons, weight_nil] at h ⊢
+  revert h
+  generalize D 0 = a, D 1 = b, D 2 = c, D 3 = d, D 4 = e
+  revert a b c d e
+  decide
+
+/-- **On the public network a ticket opens exactly when it is locked**, with one share a member and three to open. -/
+theorem one_share_each_opens_iff_locked {off : Nat → Bool} {V : Finality.Votes Nat Nat}
+    {holds : Nat → Nat → Nat → Bool} {S : Shares} {ρ j : Nat} {shown : Nat → Nat → Prop} (ho : publicStakes.Third off)
+    (hS : ReleaseRuleOf off (fun v => ∃ r, Finality.Locked publicStakes V r v) holds S)
+    (duty : ReleaseDutyOf publicStakes.voters off shown holds S)
+    (learns : ∀ r v, Finality.Locked publicStakes V r v → ∀ i, i ∈ publicStakes.voters → off i = false → shown i v) :
+    OpensBy (fun _ => 1) publicStakes.voters 3 S ρ j ↔ ∃ v, (∃ r, Finality.Locked publicStakes V r v) ∧ holds v ρ j = true :=
+  dealt_opens_iff_locked public_stakes_three_open ho hS duty learns
+
+/-- **With four to open it stops.** Members 3 and 4 have a quarter of the stake. Without them the others lock a batch,
+and are three. -/
+#tooth tooth_four_of_the_public_stakes_stop_it :
+    publicStakes.Third (fun i => decide (3 ≤ i)) ∧ publicStakes.Quorum (fun i => decide (i < 3)) ∧
+      ¬ OpensBy (fun _ => 1) publicStakes.voters 4 (fun _ _ i => decide (i < 3)) 0 0 := by
+  exact ⟨by decide, by decide, by decide⟩
+
+/-- **A ticket has one owner by stake.** `L j o i`: member `i` signed that ticket `j` is owner `o`'s. A member on the
+rules signs one owner a ticket, at most a third of the stake is off them, and more than two thirds signed for each. -/
+theorem one_owner_by_stake {T : Table Nat} {off : Nat → Bool} {L : Nat → Nat → Nat → Bool} {j o o' : Nat}
+    (once : ∀ i, i ∈ T.voters → off i = false → ∀ j o o', L j o i = true → L j o' i = true → o = o')
+    (ho : T.Third off) (h : T.Quorum (L j o)) (h' : T.Quorum (L j o')) : o = o' := by
+  refine Classical.byContradiction fun ne => ?_
+  have both := weight_and_or T.stake T.voters (L j o) (L j o')
+  have all := weight_le_all T.stake T.voters (fun i => L j o i || L j o' i)
+  have part := weight_mono T.stake (l := T.voters) (a := fun i => L j o i && L j o' i) (b := off) fun i hi s => by
+    simp only [Bool.and_eq_true] at s
+    cases c : off i with
+    | true => rfl
+    | false => exact absurd (once i hi c j o o' s.1 s.2) ne
+  have total := T.total_ge
+  unfold Table.Quorum Table.signed at h h'
+  unfold Table.Third Table.signed at ho
+  omega
+
+/-- **Three members, who open, are not enough for a lease.** Members 3 and 4 have a quarter of the stake and sign for two
+owners, and members 0 and 1 for one each: either owner has three signatures. -/
+#tooth tooth_three_of_the_public_stakes_lease_twice :
+    publicStakes.Third (fun i => decide (3 ≤ i)) ∧
+      3 ≤ weight (fun _ => 1) publicStakes.voters (fun i => decide (3 ≤ i) || i == 0) ∧
+      3 ≤ weight (fun _ => 1) publicStakes.voters (fun i => decide (3 ≤ i) || i == 1) := by
+  exact ⟨by decide, by decide, by decide⟩
 
 end Stake
 
@@ -793,7 +864,8 @@ would show in one of the two sums, so everybody reads it: it is what the two hav
   honest_shares_open shown_lock_opens sealed_opens_iff_locked opened_was_locked_at_quorum excluded_order_stays_sealed_at_quorum
   early_read_takes early_read_takes_a_quorum lock_without_honest_takes early_read_is_enough silence_stops_opening
   silence_stops_lock quorum_silence_stops_both fault_silence_stops_neither by_stake_opens_iff_locked four_stakes_thresholds
-  tooth_no_threshold_for_signers_by_stake weights_3311_open sum_opened_was_locked locked_batches_have_one_set
+  tooth_no_threshold_for_signers_by_stake weights_3311_open dealt_opens_iff_locked one_share_each_opens_iff_locked
+  public_stakes_three_open tooth_four_of_the_public_stakes_stop_it one_owner_by_stake tooth_three_of_the_public_stakes_lease_twice sum_opened_was_locked locked_batches_have_one_set
   locked_was_prevoted locked_order_is_in_no_later_batch order_in_one_opened_sum oneRound_follows cnt_first calm_lock
   calm_opens calm_ruled calm_duty calm_premises calmChain_checked calmChain_premises premises_4_1_3 premises_7_2_5
   tooth_signers_alone_do_not_open tooth_two_faults_lock_and_open_two_batches tooth_an_unspent_order_is_read_by_difference

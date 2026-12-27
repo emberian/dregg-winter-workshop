@@ -292,6 +292,8 @@ pub struct Env {
     pub(crate) custody: Option<crate::handover::custody::Custody>,
     pub roster: Handoff,
     pub members: Vec<[u8; 32]>,
+    /// What each of them has at stake by the first entry, where they vote for that. Empty: a vote each.
+    pub stakes: Vec<u64>,
     pub ticket_bits: u8,
     /// How many tickets that are used once a slab has ([`crate::tickets`]): zero where the network has none.
     pub slab_tickets: u32,
@@ -424,6 +426,7 @@ impl Env {
             custody: None,
             roster: m.handoff()?,
             members: m.member_pubkeys()?,
+            stakes: m.stakes(),
             ticket_bits: m.ticket_bits,
             slab_tickets: m.ticket_slab.as_ref().map_or(0, |s| s.tickets),
             shares: m.shares(),
@@ -1188,7 +1191,7 @@ impl Seats {
 
     /// The slabs after the manifest's that are made, each of the members that registered it and without those that batches dropped since. `first`: the manifest's.
     pub fn later(&self, env: &Env, first: &TicketSlab) -> Vec<Later> {
-        let one = |(id, s): (&u32, &Arc<Slab>)| Later::of(first, &self.roster(env, s.epoch), self.members(env, s.epoch), *id, &s.words).without(self.without_of(*id));
+        let one = |(id, s): (&u32, &Arc<Slab>)| Later::of(first, &self.roster(env, s.epoch), Self::stakes(env, s.epoch), self.members(env, s.epoch), *id, &s.words).without(self.without_of(*id));
         self.slabs.iter().filter(|s| s.1.made).map(one).collect()
     }
 
@@ -1209,18 +1212,24 @@ impl Seats {
     }
 
     /// Whether the batch `seq` takes its maker's word that it has no key of `seat` for the ticket `ticket` of `slab`: tickets of the slab are given, it is of the batch's epoch, the seat is
-    /// one that its tickets are sealed to, and as many are left as open an envelope. What it says of the seat is for the members to check before they vote
+    /// one that its tickets are sealed to, and those that are left open an envelope ([`tickets::suffice`]). What it says of the seat is for the members to check before they vote
     /// (`core::committee`, `may_take`): the state takes what a quorum locked.
     pub fn drops(&self, env: &Env, seq: u64, (slab, ticket, seat): (u32, u32, u32)) -> bool {
         let now = env.shares.epoch_of(seq);
         let of_now = if slab == tickets::SLAB { env.roster.epoch == now } else { self.slabs.get(&slab).is_some_and(|s| s.epoch == now) };
         let seats = self.seats_of(env, slab);
-        env.slab_tickets != 0 && of_now && self.is_made(slab) && ticket < env.slab_tickets && seats.contains(&seat) && seats.len() > Self::opens(env)
+        env.slab_tickets != 0 && of_now && self.is_made(slab) && ticket < env.slab_tickets && seats.contains(&seat) && Self::suffice(env, now, seats.into_iter().filter(|i| *i != seat))
     }
 
-    /// How many members open an envelope: no slab is made of fewer.
-    fn opens(env: &Env) -> usize {
-        (env.roster.committee_size - env.roster.fault_bound) as usize
+    /// The stakes that the entry of `epoch` names: the first entry's alone does.
+    fn stakes(env: &Env, epoch: u64) -> &[u64] {
+        if epoch == env.roster.epoch { &env.stakes } else { &[] }
+    }
+
+    /// Whether the seats `seats` open an envelope of a slab of `epoch`: no slab is made of fewer, and none goes on with fewer.
+    fn suffice(env: &Env, epoch: u64, seats: impl Iterator<Item = u32>) -> bool {
+        let stakes = Self::stakes(env, epoch);
+        tickets::opens(&env.roster, stakes).is_some_and(|n| tickets::suffice(n, stakes, seats))
     }
 
     /// Whether the newest slab of `epoch` was made without `member`, who may begin another: its own key is in none of that slab's envelopes, and every member of that slab may be needed to open
@@ -1281,12 +1290,12 @@ impl Seats {
             return false;
         }
         let roster = self.roster(env, k.epoch);
-        tickets::takes(&roster) && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&roster, holder))
+        tickets::takes(&roster, Self::stakes(env, k.epoch)) && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&roster, holder))
     }
 
     /// Whether a slab of `epoch` has the words of as many members as open an envelope and is not made: batches make it, with or without the others (Lean `quorum_slab_activation_survives_f_absent_seats`).
     pub fn waits(&self, env: &Env, epoch: u64) -> bool {
-        self.slabs.values().any(|s| s.epoch == epoch && !s.made && s.words.len() >= Self::opens(env))
+        self.slabs.values().any(|s| s.epoch == epoch && !s.made && Self::suffice(env, epoch, s.words.keys().copied()))
     }
 
     /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over. A slab is made when every member has
@@ -1301,9 +1310,9 @@ impl Seats {
                 self.made = self.made.max(k.slab + 1);
             }
         }
-        let (all, opens, begins) = (env.members.len(), Self::opens(env), env.shares.epoch_of(seq + 1));
+        let (all, begins) = (env.members.len(), env.shares.epoch_of(seq + 1));
         let changes = |s: &Slab| {
-            let enough = s.enough.or_else(|| (s.words.len() >= opens).then_some(seq));
+            let enough = s.enough.or_else(|| Self::suffice(env, s.epoch, s.words.keys().copied()).then_some(seq));
             let made = s.words.len() == all || enough.is_some_and(|at| s.epoch <= begins && seq >= at.saturating_add(GRACE));
             (!s.made && (made || enough != s.enough)).then_some((enough, made))
         };

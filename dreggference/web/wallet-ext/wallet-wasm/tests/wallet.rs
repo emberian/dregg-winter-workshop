@@ -900,7 +900,7 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     weak.threshold_weight = 1;
     let mut weak_pins = pins();
     weak_pins["flow"]["epochKey"] = json!(hex(&weak.to_bytes()));
-    assert!(ask1("review", json!({ "request": request, "pins": weak_pins })).unwrap()["refused"].as_str().unwrap().contains("supermajority"));
+    assert!(ask1("review", json!({ "request": request, "pins": weak_pins })).unwrap()["refused"].as_str().unwrap().contains("half of it could open"));
     // Default mode is keeperless zero-disclosure: no plaintext terms disclosed to the sequencer.
     let r = review(&request);
     assert_eq!(r["refused"], Value::Null, "{r}");

@@ -5,7 +5,7 @@
 //! the sender's with them. Here a ticket has an owner before any key of it is given:
 //!
 //! * whoever asks for a ticket names a key, the owner. Each member signs [`TicketName::lease_word`] for one owner a ticket, and writes that down before the signature leaves;
-//! * as many signatures as [`quorum_of`] says are a [`TicketLease`]. Two leases of one ticket share a member that signed once, so a ticket has one owner (Lean `one_owner`);
+//! * as many signatures as [`quorum_of`] says are a [`TicketLease`], or those of more than two thirds of the stake where the members vote for it ([`LeasedBy`]). Two leases of one ticket share a member that signed once, so a ticket has one owner (Lean `one_owner`);
 //! * the sender checks the lease to its own key before it seals ([`TicketLease::holds`]), and signs the one envelope it seals ([`TicketName::envelope_word`]). Lease and signature go with the
 //!   envelope ([`Owned`]);
 //! * a member seals no inputs, and gives no key of a ticket, for an envelope without them ([`Owned::is_of`]). So the keys of a ticket leave for its owner's envelope alone (Lean
@@ -25,6 +25,66 @@ pub const MOST_SIGNERS: usize = 4_096;
 /// a ticket would have two owners: such a committee gives no tickets.
 pub fn quorum_of(members: usize, faults: usize) -> Option<usize> {
     (faults.checked_mul(3)? < members).then(|| members - faults)
+}
+
+/// How many of the members open what is sealed to all of them, each with one share, in a committee of `members` with at most `faults` corrupt: all but those. Where they vote for the
+/// stakes `stakes`, a batch is locked by more than two thirds of the stake, and has to open by those who locked it, however few they are: the most members that every such quorum has,
+/// if no third of the stake has as many (Lean `LockOpens.one_share_each_opens_iff_locked`). `None`: no number of equal shares does both.
+pub fn opens(members: usize, faults: usize, stakes: &[u64]) -> Option<usize> {
+    if stakes.is_empty() {
+        return quorum_of(members, faults);
+    }
+    let mut least = stakes.to_vec();
+    least.sort_unstable();
+    let total: u128 = least.iter().map(|s| u128::from(*s)).sum();
+    // The most members with less than a third between them, whom a quorum may be without, and with a third at the most, who may be corrupt.
+    let (mut sum, mut away, mut corrupt) = (0, 0, 0);
+    for s in &least {
+        sum += 3 * u128::from(*s);
+        away += usize::from(sum < total);
+        corrupt += usize::from(sum <= total);
+    }
+    (stakes.len() == members && members - away > corrupt).then(|| members - away)
+}
+
+/// Whose signatures are a lease: so many members, or those with more than two thirds of these stakes, which are in the members' order. As many as open an envelope are not enough where they
+/// vote for stake: of stakes 30, 25, 20, 15 and 10 three members open, and the last two with one of the others twice would lease a ticket to two keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeasedBy<'a> {
+    Heads(usize),
+    Stake(&'a [u64]),
+}
+
+impl From<usize> for LeasedBy<'_> {
+    fn from(heads: usize) -> Self {
+        LeasedBy::Heads(heads)
+    }
+}
+
+/// Whether what is sealed to the seats `seats` alone, each named once, can be leased and opened by these, where `threshold` open: they are as many, and a quorum of the stake where the members
+/// vote for `stakes`.
+pub fn suffice(threshold: usize, stakes: &[u64], seats: impl Iterator<Item = u32>) -> bool {
+    let seats: Vec<u32> = seats.collect();
+    seats.len() >= threshold && LeasedBy::of(threshold, stakes).enough(stakes.len(), seats.into_iter())
+}
+
+impl<'a> LeasedBy<'a> {
+    /// In a committee where `threshold` open an envelope: as many, or a quorum of the stake where they vote for `stakes`.
+    pub fn of(threshold: usize, stakes: &'a [u64]) -> Self {
+        if stakes.is_empty() { LeasedBy::Heads(threshold) } else { LeasedBy::Stake(stakes) }
+    }
+
+    /// Whether the seats `seats`, each named once, of `members` are enough.
+    pub fn enough(self, members: usize, seats: impl Iterator<Item = u32>) -> bool {
+        match self {
+            LeasedBy::Heads(n) => n > 0 && seats.count() >= n,
+            LeasedBy::Stake(of) => {
+                let sum = |s: &mut dyn Iterator<Item = u64>| s.map(u128::from).sum::<u128>();
+                let signed = sum(&mut seats.map(|i| of.get(i as usize).copied().unwrap_or(0)));
+                of.len() == members && 3 * signed > 2 * sum(&mut of.iter().copied())
+            }
+        }
+    }
 }
 
 /// A ticket of one network: the vault, the epoch of its slab, the slab, and its place there.
@@ -65,11 +125,10 @@ pub struct TicketLease {
 }
 
 impl TicketLease {
-    /// Whether it leases `ticket` to its owner in the committee whose seats `members` have: `quorum` of them signed, each once, and every signature that is here is its seat's.
-    pub fn holds(&self, ticket: &TicketName, members: &[Hash], quorum: usize, signed: Signed<'_>) -> bool {
+    /// Whether it leases `ticket` to its owner in the committee whose seats `members` have: enough of them signed by `quorum`, each once, and every signature that is here is its seat's.
+    pub fn holds<'a>(&self, ticket: &TicketName, members: &[Hash], quorum: impl Into<LeasedBy<'a>>, signed: Signed<'_>) -> bool {
         let word = ticket.lease_word(&self.owner);
-        quorum > 0
-            && self.signatures.len() >= quorum
+        quorum.into().enough(members.len(), self.signatures.iter().map(|s| s.0))
             && self.signatures.windows(2).all(|w| w[0].0 < w[1].0)
             && self.signatures.iter().all(|(seat, s)| members.get(*seat as usize).is_some_and(|k| signed(k, &word, s)))
     }
@@ -117,7 +176,7 @@ pub struct Owned {
 
 impl Owned {
     /// Whether `envelope`, sealed under `ticket`, is the one that the ticket's owner sealed: the lease holds, and its owner signed these bytes.
-    pub fn is_of(&self, ticket: &TicketName, envelope: &[u8], members: &[Hash], quorum: usize, signed: Signed<'_>) -> bool {
+    pub fn is_of<'a>(&self, ticket: &TicketName, envelope: &[u8], members: &[Hash], quorum: impl Into<LeasedBy<'a>>, signed: Signed<'_>) -> bool {
         self.lease.holds(ticket, members, quorum, signed) && signed(&self.lease.owner, &ticket.envelope_word(envelope), &self.signature)
     }
 
@@ -214,6 +273,44 @@ mod tests {
                 assert_eq!(two, quorum.is_none() && q > 0, "{n} members, {f} corrupt");
             }
         }
+    }
+
+    /// Stakes of the public network and others. Every quorum of the stake has as many members as open, no third of it has, and with one fewer or one more that is not so: by all their sets. Where nothing is
+    /// given, no number does both.
+    #[test]
+    fn whoever_locks_by_stake_opens_and_no_third_does() {
+        let all: [(&[u64], Option<usize>); 8] = [
+            (&[30, 25, 20, 15, 10], Some(3)), (&[400, 250, 200, 100, 50], Some(3)), (&[30, 25, 25, 20], Some(3)), (&[1; 7], Some(5)), (&[310, 210, 140, 120, 90, 70, 60], Some(4)),
+            (&[60, 10, 10, 10, 10], None), (&[70, 5, 5, 5, 5, 5, 5], None), (&[1], Some(1)),
+        ];
+        for (stakes, want) in all {
+            let (n, total) = (stakes.len(), stakes.iter().sum::<u64>());
+            let sets = || (0u32..1 << n).map(|s| (s.count_ones() as usize, (0..n).filter(|i| s >> i & 1 == 1).map(|i| stakes[i]).sum::<u64>()));
+            let does = |k: usize| sets().all(|(heads, stake)| (3 * stake <= 2 * total || heads >= k) && (3 * stake > total || heads < k));
+            assert_eq!(opens(n, (n - 1) / 3, stakes), want, "{stakes:?}");
+            assert_eq!((1..=n).rev().find(|k| does(*k)), want, "{stakes:?}");
+        }
+        assert_eq!((opens(4, 1, &[]), opens(4, 2, &[]), opens(3, 0, &[1; 4])), (Some(3), None, None));
+    }
+
+    /// Lean `one_owner_by_stake`: however a third of the stake signs for both owners and the others are divided, one lease holds at the most. By the number of members that open there are two.
+    #[test]
+    fn a_ticket_has_one_owner_by_stake() {
+        let (stakes, m) = ([30u64, 25, 20, 15, 10], roster(5));
+        let of = |set: u32| (0..5).filter(|i| set >> i & 1 == 1).collect::<Vec<u32>>();
+        let (mut held, mut by_heads) = (0, 0);
+        for corrupt in (0u32..32).filter(|c| 3 * of(*c).iter().map(|i| stakes[*i as usize]).sum::<u64>() <= 100) {
+            for one in (0u32..32).filter(|a| a & corrupt == 0) {
+                let (a, b) = (lease(&TICKET, [0xaa; 32], &m, &of(corrupt | one)), lease(&TICKET, [0xbb; 32], &m, &of(31 & !one)));
+                let holds = |by: LeasedBy| [&a, &b].map(|l| l.holds(&TICKET, &m, by, &signed));
+                let by_stake = holds(LeasedBy::Stake(&stakes));
+                assert!(by_stake != [true; 2], "{corrupt:b} {one:b}");
+                held += usize::from(by_stake[0]);
+                by_heads += usize::from(holds(LeasedBy::Heads(3)) == [true; 2]);
+            }
+        }
+        assert!(held > 0 && by_heads > 0);
+        assert!(!lease(&TICKET, [0xaa; 32], &m, &[0, 1, 2, 3, 4]).holds(&TICKET, &m, LeasedBy::Stake(&stakes[..4]), &signed), "stakes of another roster");
     }
 
     /// The owner's word is on one envelope: another's bytes under the ticket, another key's word, and a lease to another key are refused.

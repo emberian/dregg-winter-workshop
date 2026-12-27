@@ -42,14 +42,6 @@ pub fn roster_root(members: &[Address], stakes: &[u64]) -> [u8; 32] {
     HostKeccak256.keccak256(&b)
 }
 
-/// Whether no third of `stakes` has `k` members, so that `k` of them may stand for more than a third. What is dealt to members in equal parts asks this first where they vote for stake.
-pub fn heads_are_a_third(stakes: &[u64], k: usize) -> bool {
-    let mut least = stakes.to_vec();
-    least.sort_unstable();
-    let sum = |s: &[u64]| s.iter().map(|s| u128::from(*s)).sum::<u128>();
-    (1..=least.len()).contains(&k) && 3 * sum(&least[..k]) > sum(&least)
-}
-
 /// A quorum of `roster` signed `message`: counted under the roster's own numbers (Lean `Certified`), or by more than two thirds of the stake where the roster is one of stakes
 /// (Lean `Finality.Table.Quorum`).
 pub fn certified(roster: &Handoff, message: &[u8], cert: &Certificate) -> bool {
@@ -187,12 +179,5 @@ mod tests {
         // A sum that does not fit is nobody's quorum.
         let much = [u64::MAX, u64::MAX, 0, 0, 0, 0, 0];
         assert!(!certified(&entry(&much), b"a header", &signed(&much, &[0, 1, 2])));
-    }
-
-    #[test]
-    fn equal_parts_are_for_stakes_that_are_spread() {
-        assert!(!heads_are_a_third(&STAKES, 5) && heads_are_a_third(&STAKES, 7));
-        assert!(heads_are_a_third(&[40, 25, 20, 10, 5], 3) && !heads_are_a_third(&[40, 25, 20, 10, 5], 2));
-        assert!(heads_are_a_third(&[1; 4], 2) && !heads_are_a_third(&[1; 3], 1) && !heads_are_a_third(&[1; 3], 0) && !heads_are_a_third(&[1; 3], 4));
     }
 }

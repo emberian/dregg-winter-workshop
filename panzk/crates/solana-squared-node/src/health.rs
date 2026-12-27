@@ -299,6 +299,7 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("batches_unprovable_total", true, "Drafts that could not be proved, and were made again without what spoiled them", "/unprovable/count"),
     ("queue_entry_held_back", false, "Entry of L1's queue with which no batch can be proved; absent when there is none", "/unprovable/held_back/entry"),
     ("tickets_left", false, "Single-use tickets that this node can still give in the epoch that runs", "/tickets_left"),
+    ("envelopes_held_back", false, "Envelopes in no batch yet, since too few of the members that would open them answer or a key of theirs is not here", "/envelopes_held_back"),
     ("till_unsettled_proofs", false, "Proofs of provers outside that are taken and whose batches L1 has not settled, with the batches whose fees wait to be shared", "/till/unsettled_proofs"),
     ("till_log_frames", false, "Frames in the log of what provers outside have made", "/till/log_frames"),
     ("till_owed_lamports", false, "Lamports earned by provers outside and not paid yet", "/till/owed_lamports"),

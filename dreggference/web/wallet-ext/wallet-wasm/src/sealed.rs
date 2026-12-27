@@ -20,7 +20,7 @@ use crate::engine::sealed_order::{Lane, Payload, SealedOrder, slot_ticket};
 use crate::engine::slot_encrypt::dirfree::SilentColumn;
 use crate::engine::slot_encrypt::seal::{Place, Sealers, seal};
 use crate::engine::slot_encrypt::{
-    CombinatorialLeg, EPOCH_SLOTS, NO_TICKET_KEYS, PreFetchedTicket, SealedPayload, Setup, SingleUseTicketColumn, TicketLease, TicketName, TicketSlab, quorum_of, seal_single_use_ticket,
+    CombinatorialLeg, EPOCH_SLOTS, LeasedBy, NO_TICKET_KEYS, PreFetchedTicket, SealedPayload, Setup, SingleUseTicketColumn, TicketLease, TicketName, TicketSlab, opens, suffice, seal_single_use_ticket,
     verify_all_ticket_columns,
 };
 use crate::engine::step;
@@ -418,10 +418,11 @@ impl Holds {
     }
 }
 
-/// Whether `roster` names `members`, with `stakes` where it names those too.
-fn is_roster(members: &[[u8; 32]], stakes: &Option<Vec<Num>>, roster: &Handoff) -> bool {
+/// The stakes `stakes` where `roster` names `members` with them, or none where it names the members alone, and how many of them open what is sealed to all.
+fn opened_by(members: &[[u8; 32]], stakes: &Option<Vec<Num>>, roster: &Handoff) -> Option<(Vec<u64>, usize)> {
     let stakes: Vec<u64> = stakes.iter().flatten().map(|s| s.0).collect();
-    (stakes.is_empty() || stakes.len() == members.len()) && roster_root(members, &stakes) == roster.members_root
+    let n = opens(roster.committee_size as usize, roster.fault_bound as usize, &stakes)?;
+    ((stakes.is_empty() || stakes.len() == members.len()) && roster_root(members, &stakes) == roster.members_root).then_some((stakes, n))
 }
 
 /// What a member signs of its keys of a slab after the first, for the roster of the slab's epoch (`solana-squared-node`, `tickets::SlabKeys`). What closed the epoch before is not known when the keys are made.
@@ -442,12 +443,12 @@ impl By {
     fn shows(&self, slab: &TicketSlab, anchor: &[u8; ANCHOR_BYTES]) -> bool {
         let Ok(roster) = leads_to(anchor, &self.handoffs.0) else { return false };
         let (first, members) = (self.first.of(), self.members.iter().map(|m| m.0).collect::<Vec<_>>());
-        let (n, opens) = (roster.committee_size as usize, roster.committee_size - roster.fault_bound);
+        let n = roster.committee_size as usize;
+        let Some((stakes, opens)) = opened_by(&members, &self.stakes, &roster) else { return false };
         slab.slab_id != first.slab_id
-            && (slab.seed, slab.tickets, slab.epoch, slab.threshold) == (first.seed, first.tickets, roster.epoch, opens)
+            && (slab.seed, slab.tickets, slab.epoch, slab.threshold) == (first.seed, first.tickets, roster.epoch, opens as u32)
             && [slab.roots.len(), members.len(), self.signatures.len()] == [n; 3]
-            && is_roster(&members, &self.stakes, &roster)
-            && slab.seats().count() >= opens as usize
+            && suffice(opens, &stakes, slab.seats().map(|i| i as u32))
             && (0..).zip(&members).zip(&slab.roots).zip(&self.signatures).all(|(((i, m), root), s)| *root == NO_TICKET_KEYS || signed_by(m, &slab_word(&roster, slab.slab_id, i, slab.tickets, root), &s.0))
     }
 }
@@ -469,18 +470,18 @@ impl Envelope {
         Ok(slab)
     }
 
-    /// The ticket as the seats name it, and their word that it is the key's that it was asked for under: as many seats of the committee of the slab's epoch as open an envelope
-    /// signed that, each once. The committee is the one that the hand-overs lead to from the pinned one, by its own numbers.
+    /// The ticket as the seats name it, and their word that it is the key's that it was asked for under: as many seats of the committee of the slab's epoch as open an envelope, or
+    /// a quorum of its stake, signed that, each once. The committee is the one that the hand-overs lead to from the pinned one, by its own numbers.
     fn leased(&self, pins: &Pins, slab: &TicketSlab) -> Result<([u8; 32], TicketLease), String> {
         let untold = "the node does not show that this ticket is given to this wallet alone: whoever gave it could read what is sealed under it. Nothing was sent";
         let (l, roster) = (&self.lease, leads_to(&pinned(pins.anchor, "committee's entry")?.0, &self.lease.handoffs.0).map_err(|_| untold)?);
         let members: Vec<[u8; 32]> = l.members.iter().map(|m| m.0).collect();
-        let quorum = quorum_of(roster.committee_size as usize, roster.fault_bound as usize).filter(|q| *q == slab.threshold as usize);
+        let quorum = opened_by(&members, &l.stakes, &roster).filter(|q| q.1 == slab.threshold as usize);
         let lease = TicketLease { owner: l.owner.0, signatures: l.signatures.iter().map(|g| (g.member, g.signature.0)).collect() };
         let name = TicketName { vault: roster.instance, epoch: slab.epoch, slab_id: slab.slab_id, ticket_j: self.ticket };
-        let of_the_slab = roster.epoch == slab.epoch && members.len() == roster.committee_size as usize && is_roster(&members, &l.stakes, &roster);
+        let of_the_slab = roster.epoch == slab.epoch && members.len() == roster.committee_size as usize;
         match quorum {
-            Some(q) if of_the_slab && lease.holds(&name, &members, q, &signed_by) => Ok((roster.instance, lease)),
+            Some((stakes, q)) if of_the_slab && lease.holds(&name, &members, LeasedBy::of(q, &stakes), &signed_by) => Ok((roster.instance, lease)),
             _ => Err(untold.into()),
         }
     }

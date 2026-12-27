@@ -76,6 +76,8 @@ pub enum Kind {
     Producers,
     /// Seven seats with unequal stakes, of which none has a third.
     Seats,
+    /// (Kept scenarios alone.) Five producers with the stakes of the public network: the first three are a quorum of the stake, and three of five heads.
+    Public,
 }
 
 impl Kind {
@@ -83,7 +85,7 @@ impl Kind {
         match self {
             Kind::Four | Kind::HandsOver | Kind::Purse => 4,
             Kind::Seven | Kind::SevenHandOver => 7,
-            Kind::Producers | Kind::Seats => self.stakes().len() as u32,
+            Kind::Producers | Kind::Seats | Kind::Public => self.stakes().len() as u32,
         }
     }
 
@@ -102,6 +104,7 @@ impl Kind {
         match self {
             Kind::Producers => &[400, 250, 200, 100, 50],
             Kind::Seats => &[310, 210, 140, 120, 90, 70, 60],
+            Kind::Public => &[30, 25, 20, 15, 10],
             _ => &[],
         }
     }
@@ -135,8 +138,10 @@ pub enum Step {
     Trade { user: u64, sell: bool },
     /// Reserve a ticket, get its keys, and seal an order to it: as far as the network lets one.
     Blind(u64),
-    /// A payment in an envelope under a ticket that opens once.
+    /// A payment in an envelope under a ticket that opens once: the one that the user has, or one that it asks for now.
     Envelope(u64),
+    /// (Kept scenarios of producers alone.) A user takes a ticket for the envelope that it seals later.
+    Ticket(u64),
     /// An order of the flow curve from private notes, which is in no batch but by a sum of two or more. It is good for `lasts` of the ledger's slots; 0: for longer than any scenario.
     Order {
         user: u64,
@@ -149,7 +154,8 @@ pub enum Step {
     Deposit { user: u64, lamports: u64 },
     /// All of these at once, `after` milliseconds from now, for `ms`.
     Down { who: Vec<PeerId>, torn: bool, after: u64, ms: u64 },
-    /// A prover stops for good at the next job that it is given, which it takes with it, and nobody starts it again, also when the storm is over.
+    /// A prover stops for good at the next job that it is given, which it takes with it, and nobody starts it again, also when the storm is over. Among producers, in kept scenarios alone: any node,
+    /// and now.
     Gone(PeerId),
     /// One, the next time that it is about to send what the moment `at` is named for. `silent`: it signed that and it is lost.
     /// `with`: who goes down in the same instant, before anything of that has arrived anywhere.
@@ -930,11 +936,12 @@ pub fn asked(family: Family) -> Vec<Scenario> {
 fn every_kind_of_step_is_drawn() {
     // Keep the expected draws and the exhaustive match together. A new Step must say which networks draw it.
     macro_rules! coverage {
-        ($($both:ident),+; $($committee:ident),+) => {
+        ($($both:ident),+; $($committee:ident),+; $($kept:ident),+) => {
             fn kind(step: &Step) -> &'static str {
                 match step {
                     $(Step::$both { .. } => stringify!($both),)+
                     $(Step::$committee { .. } => stringify!($committee),)+
+                    $(Step::$kept { .. } => stringify!($kept),)+
                 }
             }
             fn counts(family: Family) -> BTreeMap<&'static str, usize> {
@@ -946,7 +953,7 @@ fn every_kind_of_step_is_drawn() {
             }
         };
     }
-    coverage!(Pay, Stale, Again, Trade, Blind, Envelope, Order, Rush, Deposit, Down, Wall, Slow, Net, L1, Behind, Keeps, Reads; Gone, Dies, Rival);
+    coverage!(Pay, Stale, Again, Trade, Blind, Envelope, Order, Rush, Deposit, Down, Wall, Slow, Net, L1, Behind, Keeps, Reads; Gone, Dies, Rival; Ticket);
 
     for family in [Family::Committee, Family::Producers] {
         let all: Vec<Scenario> = (0..2_000).map(|n| Scenario::draw(n, family)).collect();
