@@ -12,6 +12,7 @@ mod locked_generated;
 mod locked_tests;
 mod private_lane;
 mod proved_tests;
+mod proved_vault;
 mod sweep;
 mod venues_replay;
 mod work_parity;

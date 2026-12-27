@@ -57,12 +57,23 @@ pub(crate) fn settle_first(
 
 /// The vault's first batches, one after another, under one key. A vault with a pool begins with the first ones' deposits.
 pub(crate) fn settle_all(
-    dir: tempfile::TempDir, keys: PathBuf, manifest: NetworkManifest, [vk_words, book_words]: [Vec<u64>; 2], batches: Vec<(&crate::book::Assembled, Vec<u64>, Option<Shown>)>,
+    dir: tempfile::TempDir, keys: PathBuf, manifest: NetworkManifest, key: [Vec<u64>; 2], batches: Vec<(&crate::book::Assembled, Vec<u64>, Option<Shown>)>,
+) {
+    let items = batches.into_iter().map(|(a, proof, shown)| (key.clone(), a, proof, shown)).collect();
+    settle_batches(dir, keys, manifest, items, false);
+}
+
+/// Settle a sequence of proved batches on the real LiteSVM vault program, verifying on-chain
+/// refusal of an omitted proof (`InvalidInstructionData`) and, when `check_corrupt` is true,
+/// on-chain verifier refusal (`Custom(...)`) of a single-word-corrupted proof under the same
+/// `keep: true` staging mode before accepting the real proof.
+pub(crate) fn settle_batches(
+    dir: tempfile::TempDir, keys: PathBuf, manifest: NetworkManifest, batches: Vec<([Vec<u64>; 2], &crate::book::Assembled, Vec<u64>, Option<Shown>)>, check_corrupt: bool,
 ) {
     let committee = (0..4).map(|i| load_ed25519_signing_key(keys.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     let n = Net { _dir: dir, keys, manifest, committee };
     let l = n.open();
-    for (a, proof_words, shown) in batches {
+    for ([vk_words, book_words], a, proof_words, shown) in batches {
         let there = l.observe_vault().unwrap().pending_deposits.len();
         for d in a.deposits.iter().skip(there) {
             l.deposit(d.amount, &d.to, None).unwrap();
@@ -70,11 +81,26 @@ pub(crate) fn settle_all(
         let before = l.observe_vault().unwrap();
         assert_eq!(before.state, a.header.prev_state);
         // The identical certificate without the proof cannot advance the vault.
-        assert!(l.execute_action(&settle(&a.header, n.certify(&a.header, &[0, 1, 2]))).is_err());
+        refused(l.execute_action(&settle(&a.header, n.certify(&a.header, &[0, 1, 2]))), "InvalidInstructionData");
         assert_eq!(l.observe_vault().unwrap().state, before.state);
+        if check_corrupt {
+            // Corrupted proof words (identical action + `keep: true`, differing in one word alone)
+            // must be refused on-chain by the sBPF verifier (`Custom(...)`), not a client precheck.
+            assert!(!proof_words.is_empty(), "proved batch must carry non-empty proof words");
+            let mut damaged = proof_words.clone();
+            let mid = damaged.len() / 2;
+            damaged[mid] ^= 1;
+            let bad = L1Action::SettleTrustlessProof {
+                header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![],
+                vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words: damaged, deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
+                shown: shown.clone(), keep: true,
+            };
+            refused(l.execute_action(&bad), "Custom(");
+            assert_eq!(l.observe_vault().unwrap().state, before.state);
+        }
         let action = L1Action::SettleTrustlessProof {
             header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![],
-            vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words, deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
+            vk_words, book_words, proof_words, deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
             shown, keep: true,
         };
         l.execute_action(&action).unwrap();
