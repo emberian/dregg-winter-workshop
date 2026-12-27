@@ -439,7 +439,10 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
 export function Sweep(p: { desk: Desk }) {
   const [lots, setLots] = createSignal(""), [buy, setBuy] = createSignal(true);
   const [quote, setQuote] = createSignal<{ id: string; delta: bigint; net: bigint; after: number }>();
-  const id = () => JSON.stringify([p.desk.chain.url(), p.desk.all.slot, p.desk.all.darkLadder?.address, buy(), lots()]);
+  // A quote is of the ladder as it stands: where its cursor is and what its bins hold. A batch that left both as they were leaves the quote good, and on a busy network one
+  // comes every few seconds. What is signed has the cost or the payout of the quote for its bound.
+  const stands = () => { const d = p.desk.all.darkLadder; return d && [d.address, d.cursor, d.bins]; };
+  const id = () => JSON.stringify([p.desk.chain.url(), stands(), buy(), lots()]);
   const ask = doing(async () => {
     setQuote(undefined);
     const key = id(), d = p.desk.all.darkLadder, n = uint(lots(), 4096n);

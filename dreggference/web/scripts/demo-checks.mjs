@@ -29,7 +29,7 @@ export function refusals(page) {
 }
 /** What a node may refuse of what the page sent, and the wallet then does again by itself: a signature is for one batch and one state of the account, and others may close that
  *  batch first; one address may be sending too much at once; a node may be a batch behind in what it shows. */
-export const doneAgain = refusal => /\/market 400: .*(signature|closed|a nullifier's insertion)|\/(submit|improve) 400: .*(signature|not the lane of batch|locked without it: seal it for the next)| 429: .*sending too much at once| 400: .*does not have the state of this ledger yet: ask again/.test(refusal);
+export const doneAgain = refusal => /\/market 400: .*(signature|closed|a nullifier's insertion)|\/(submit|improve) 400: .*(signature|not the lane of batch|locked without it: seal it for the next)| 429: .*sending too much at once| 400: .*does not have the state of this ledger yet: ask again|\/next 503: .*the sequencer does not say which batch is next|\/slot-keys 400: .*ask again when it is locked/.test(refusal);
 
 /** For `addInitScript`: the wallet in the page asks in a dialog under a closed shadow root, which a script has to read and answer as the visitor does. */
 export function openDialogs() {
