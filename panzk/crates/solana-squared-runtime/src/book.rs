@@ -4489,9 +4489,6 @@ impl Work {
                 }
             }
             MempoolAction::Door { act } => {
-                if env.bound_names.is_some() {
-                    return Err("Credential door mutations require lane-18 bound proofs on bound-key L1ZkProof directories".into());
-                }
                 let e = env.doors.as_ref().ok_or("this network has no credentials")?;
                 if env.proved && e.bound.is_some() {
                     return self.apply_credential(env, act);

@@ -816,84 +816,75 @@ fn bound_door_tag_capacity_round_trip_and_refusal() {
     assert_eq!(reloaded.digest(env), d.digest(env));
 }
 
-/// Opus R2 control:
-/// With BOTH `directory: true` AND `credentials: true` on one proof-settled network,
-/// bound credential `Word`, `Vote`, and `Claim` transitions leave `names::account()`
-/// completely untouched (`nonce == 0`, genesis commitment unchanged), and a name
-/// registration on `names::account()` coexists cleanly with credential actions on the
-/// same network.
+/// One network with the directory under its bound key and with an issuer. Somebody is enrolled, and one batch has the lease of `@alice` and a vote. Both are proved and one closing takes
+/// both in. What a credential does leaves the directory's account as it is, and what the directory does leaves the doors' as it is.
 #[test]
-fn bound_door_coexists_with_directory_without_touching_names_account() {
-    use dsig_realcrypto::mlkem_diversified::Wallet;
-    use dsig_slab::micro_voleith::MicroVoleithProfile;
-    use oblivious_naming::job::Job;
-    use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
+fn one_batch_has_a_name_and_a_vote_and_one_closing_takes_both() {
+    use super::directory_l1_proof::{configure, paid_registration};
 
     let dir = tempfile::tempdir().unwrap();
     let options = KeygenOptions {
-        max_seqs: 1,
-        max_rounds: 1,
-        ticket_bits: 0,
-        pool: false,
-        credentials: true,
-        directory: true,
-        gated_pool: false,
-        ..KeygenOptions::new(dir.path().join("net"))
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1, relays: Some(0), pool: false, credentials: true, directory: true,
+        execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net"))
     };
     let made = generate_cluster_configs(&options).unwrap();
-    let sequencer = Env::new(&made.manifest, None, &dir.path().join("1")).unwrap();
-    let member = Env::new(&made.manifest, None, &dir.path().join("2")).unwrap();
+    let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
+    let (sequencer, member) = (env(1), env(2));
+    assert!(member.bound_names.is_some() && member.doors.as_ref().unwrap().bound.is_some());
     let state = DeskState::genesis(&member, &made.manifest).unwrap();
     let config = crate::config::RoleConfig::load(&made.sequencer).unwrap().credentials.unwrap();
     let doors_config = made.manifest.genesis_credentials.clone().unwrap();
     let vault = made.manifest.vault_address().unwrap();
     let mut n = Network { t: Two::new(sequencer, member, state), office: Office::open(&config, TODAY).unwrap(), config, doors_config, vault, _dir: dir };
+    let door = n.t.member.doors.as_ref().unwrap().bound.as_ref().unwrap().account;
+    let held = |n: &Network, at: &Root| { let v = n.t.state.ledger.get(at).unwrap().as_vk().unwrap(); (v.nonce, v.commitment) };
 
-    // The vote/claim account coexists with a pinned directory. The
-    // optional pool would still have to mutate the directory's sanctions.
-    let mut gated = made.manifest.clone();
-    gated.genesis_credentials.as_mut().unwrap().gated_pool = true;
-    assert!(crate::doors::check_directory(&gated, true).is_err());
-    assert!(matches!(Env::new(&gated, None, &n._dir.path().join("gated")),
-        Err(e) if e.contains("gated pool")));
+    let payer_keys = Keys::new([0x31; 32]);
+    let payer = home_of(&payer_keys.vk(), None, &PLAIN, 0);
+    let create = MempoolAction::CreateAccount { vk: payer_keys.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None };
+    let (setup, setup_op) = configure(&n.t, &made.keys_dir);
+    let before = held(&n, &door);
+    let a = n.t.batch(&[(address_of(&payer), 10_000_000)], vec![create, setup_op], &[]);
+    assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+    assert_eq!(held(&n, &door), before, "the directory moved the doors");
 
-    let names_before = {
-        let v = n.t.state.ledger.get(&crate::names::account()).unwrap().as_vk().unwrap();
-        (v.nonce, v.commitment, n.t.state.doors_digest(&n.t.member))
-    };
-    assert_eq!(names_before.2, crate::doors::NONE);
-
-    // Run bound credential Word + enroll + Word + Vote + Claim and verify names::account() never moves.
-    assert!(n.word(TODAY));
+    let names = held(&n, &names::account());
     assert_eq!(n.office.enroll(ALICE.0, vc_hold(&ALICE.1)), Ok(0));
     assert!(n.word(TODAY));
+    assert_eq!(held(&n, &names::account()), names, "the issuer's word moved the directory");
+
     let alice = n.held(0, ALICE);
-    assert_eq!(n.acts(vec![n.vote(&alice, 0, 31)])[0].as_ref().unwrap()["tally"], json!([1, 0]));
-    assert_eq!(n.acts(vec![n.claim(&alice, TODAY, [0x77; 32], 32)])[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+    let vote = MempoolAction::Door { act: n.vote(&alice, 0, 31) };
+    let (key, name) = paid_registration(&n.t, &made.keys_dir, &setup, "alice", &payer_keys, payer);
+    let a = n.t.batch(&[], vec![name, vote], &[]);
+    assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+    assert_eq!(a.results[1].as_ref().unwrap()["tally"], json!([1, 0]));
+    assert_eq!(n.t.state.names.v2.machine.entry(&key).unwrap().seq, 1);
+    assert_eq!((a.exits.len(), a.exits[0].amount), (1, setup.lease.as_ref().unwrap().lamports));
+    // The vote's program is read against the batch as it was made, whatever comes before it.
+    let firsts = |a: &Assembled| a.proofs.iter().filter(|p| matches!(p, Proof::Proven(c) if c.requires_first())).count();
+    assert_eq!(firsts(&a), 1);
+    let shown: Vec<(usize, &Proof)> = crate::core::taken_in(&a.proofs).collect();
+    assert_eq!(shown.len(), a.batch.claims().iter().filter(|c| matches!(c, Claim::Leg { key, .. } if *key == door || *key == names::account())).count());
+    let span = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &shown, false).unwrap();
+    span.holds().unwrap();
+    assert!(span.claims.is_empty(), "a claim is left for a member's word");
 
-    let names_after_cred = {
-        let v = n.t.state.ledger.get(&crate::names::account()).unwrap().as_vk().unwrap();
-        (v.nonce, v.commitment, n.t.state.doors_digest(&n.t.member))
-    };
-    assert_eq!(names_after_cred, names_before, "bound credential door actions must not touch names::account()");
+    // Without the vote's proof there is a claim over, so no root is made of it.
+    let less: Vec<(usize, &Proof)> = shown.iter().copied().filter(|(_, p)| !matches!(p, Proof::Proven(c) if c.requires_first())).collect();
+    assert_eq!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &less, false).unwrap().claims.len(), 1);
+    let again = DeskState::from_bytes(&n.t.member, &n.t.state.to_bytes()).unwrap();
+    assert_eq!(again.ledger.root(), n.t.state.ledger.root());
+}
 
-    // Register a name on the same network alongside the bound credential door.
-    let wallet = Wallet::from_seed(&[2; 32], &[2; 32]);
-    let job = Job {
-        secret: [2; 32],
-        random: [66; 32],
-        scope: crate::names::Names::scope(&n.t.member.inst),
-        guardians: [0; 32],
-        replaces: None,
-        account: [2; 32],
-        solana: [2; 32],
-        payment: wallet.address(&wallet.index(&[0; 8])).0,
-        name: "alice".into(),
-    };
-    let tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Qrom128)).unwrap();
-    let res = n.t.batch(&[], vec![MempoolAction::Name { tx_hex: hex::encode(tx.to_bytes()) }], &[]).results;
-    assert!(res[0].is_ok(), "name registration alongside bound credential door failed: {res:?}");
-    assert_eq!(n.t.state.doors_digest(&n.t.member), crate::doors::NONE);
+/// A network whose pool asks for a credential still writes its sanctions into the directory's account, so it has no directory under proof.
+#[test]
+fn a_gated_pool_and_a_directory_under_proof_are_refused_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { credentials: true, directory: true, relays: Some(0), ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let mut gated = made.manifest.clone();
+    gated.genesis_credentials.as_mut().unwrap().gated_pool = true;
+    assert!(matches!(Env::new(&gated, None, &dir.path().join("gated")), Err(e) if e.contains("gated pool")));
 }
 
 /// A `two_step_native` port-fixture program (`Proof::Proven`, ClosingBook lane 18) paid atomically

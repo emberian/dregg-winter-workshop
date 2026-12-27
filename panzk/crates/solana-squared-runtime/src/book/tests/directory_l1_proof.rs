@@ -148,6 +148,34 @@ fn evaluate_global_handle(
     (keys.name_key, *keys.k_enc, token)
 }
 
+/// The authority's setup of a network that keygen dealt a directory, as an operation of a batch.
+pub(super) fn configure(t: &Two, keys_dir: &Path) -> (Setup, MempoolAction) {
+    let setup: Setup = serde_json::from_slice(&std::fs::read(keys_dir.join("directory/setup.json")).unwrap()).unwrap();
+    let authority = load_ed25519_signing_key(keys_dir.join("authority.key")).unwrap();
+    let signature = hex::encode(authority.sign(&setup.message(&Names::scope(&t.member.inst))).to_bytes());
+    (setup.clone(), item(Op::Configure { signature, setup }))
+}
+
+/// The registration of `handle`, whose lease the ledger's account `payer` pays, and the key of its entry.
+pub(super) fn paid_registration(t: &Two, keys_dir: &Path, setup: &Setup, handle: &str, payer_keys: &Keys, payer: Root) -> ([u8; 50], MempoolAction) {
+    let scope = Names::scope(&t.member.inst);
+    let params = setup.committee().unwrap().unwrap();
+    let lease = setup.lease.as_ref().unwrap();
+    let (key, k_enc, token) = evaluate_global_handle(keys_dir, &params, handle, 1);
+    let owner = owner_key(7);
+    let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
+    let slot = t.state.ledger.slot + 1;
+    let raw = seal_living_record(&k_enc, &scope, &key, 2, 0, slot + 500, &record, [1; 24]).unwrap();
+    let stmt = v2::locator_message(&scope, params.key_commit(), &raw).unwrap();
+    let op = Op::Register {
+        signature: hex::encode(mldsa_sign(&owner, &registration_message(&scope, &raw, None), v2::OWNER_CONTEXT)),
+        attestation: Some(hex::encode(token.authorize(&stmt).unwrap())),
+        lease_payment: Some(sign_lease_payment(t, payer_keys, payer, &stmt, key_of(&lease.treasury), lease.lamports, [0x88; 32], slot + 10)),
+        record: hex::encode(&raw),
+    };
+    (key, item(op))
+}
+
 /// Prove a recursive lane-18 batch via `ProverJob::Child` + `ProverJob::Root` (0 residual claims).
 fn prove_recursive_root(
     m: &NetworkManifest,
@@ -1002,8 +1030,8 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
 /// - `R1`: finished L1 inbox uploads (unpaid mode-0 AND paid mode-2) return `Outcome::Refused`
 ///   before touching `names.v2.machine`, keep the bound batch provable, and allow subsequent
 ///   payments to succeed cleanly;
-/// - `R2`: bound directory refuses `--credentials` / `--gated-pool` / `genesis_credentials` at
-///   keygen & load, and refuses `MempoolAction::Piece` and `MempoolAction::Door` by name;
+/// - `R2`: keygen refuses `--gated-pool` beside a bound directory, and a network without an issuer
+///   refuses `MempoolAction::Door`;
 /// - `R3`: a seal BEFORE `Op::Configure`, followed by `Op::Configure`, round-trips cleanly
 ///   through `DeskState::to_bytes` -> `DeskState::from_bytes` with identical `batch_seq`,
 ///   `bound_v2_chain`, and `Frame::commitment()`.
@@ -1014,28 +1042,17 @@ fn bound_directory_r1_r2_r3_invariants() {
 
     let dir = tempfile::tempdir().unwrap();
 
-    // R2 (keygen): --directory cannot be combined with --credentials or --gated-pool on L1ZkProof.
+    // R2 (keygen): the sanctions of a gated pool still change the directory's account.
     assert!(
         generate_cluster_configs(&KeygenOptions {
             directory: true,
             credentials: true,
-            pool: false,
-            relays: Some(0),
-            ..KeygenOptions::new(dir.path().join("r2-creds"))
-        })
-        .unwrap_err()
-        .contains("cannot yet be combined")
-    );
-    assert!(
-        generate_cluster_configs(&KeygenOptions {
-            directory: true,
             gated_pool: true,
-            pool: false,
             relays: Some(0),
             ..KeygenOptions::new(dir.path().join("r2-gated"))
         })
         .unwrap_err()
-        .contains("cannot yet be combined")
+        .contains("gated pool")
     );
 
     let made = generate_cluster_configs(&KeygenOptions {
@@ -1051,21 +1068,6 @@ fn bound_directory_r1_r2_r3_invariants() {
     })
     .unwrap();
     let m = made.manifest;
-
-    // R2 (BoundDirectoryEnv::load): refuse manifest with genesis_credentials + bound directory.
-    let mut m_creds = m.clone();
-    m_creds.genesis_credentials = Some(crate::doors::DoorsConfig {
-        issuer_pubkey_hex: hex::encode([0x11; 32]),
-        gated_pool: false,
-        region: 756,
-        poll: Default::default(),
-    });
-    assert!(
-        BoundDirectoryEnv::load(&m_creds, m.step_chain().unwrap().instance())
-            .err()
-            .expect("expected genesis_credentials refusal")
-            .contains("genesis_credentials")
-    );
 
     let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
     let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
@@ -1258,17 +1260,17 @@ fn bound_directory_r1_r2_r3_invariants() {
     assert!(a_pay.results[0].is_ok(), "{:?}", a_pay.results);
     assert!(OnL1::of(&t.member, a_pay.batch.claims(), &a_pay.proofs).unwrap().is_none());
 
-    // R2 (runtime actions): A piece without its proof and Door are refused by name on bound directory!
+    // R2 (runtime actions): a piece without its proof is refused by name, and so is a word where nobody issues credentials.
     let bad_acts = t.batch(
         &[],
         vec![
             MempoolAction::Piece { given_hex: "00".into(), word_proof_hex: None },
             MempoolAction::Door {
-                act: DoorAct::Word { word_hex: "00".into() },
+                act: DoorAct::Word { word_hex: "00".into(), issuer_auth: None },
             },
         ],
         &[],
     );
     assert!(bad_acts.results[0].as_ref().unwrap_err().contains("Studio piece"));
-    assert!(bad_acts.results[1].as_ref().unwrap_err().contains("Credential door"));
+    assert!(bad_acts.results[1].as_ref().unwrap_err().contains("no credentials"));
 }

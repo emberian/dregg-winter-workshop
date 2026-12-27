@@ -58,7 +58,7 @@ async function throughProxy() {
 }
 try {
   localnet("up", "--program", program, "--slot-orders",
-    "--slot-len", "1", "--provers", "1", "--base-port", String(base), ...(options.includes("--markets") ? ["--demo-cohort"] : []), ...(options.includes("--directory") ? ["--directory"] : ["--credentials"]));
+    "--slot-len", "1", "--provers", "1", "--base-port", String(base), ...(options.includes("--markets") ? ["--demo-cohort"] : []), "--credentials", ...(options.includes("--directory") ? ["--directory"] : []));
   if (options.includes("--faulty-l1")) await throughProxy();
   // The credentials issuer pays a separate, once-a-day claim when present. The payment
   // and private-note journeys start with the public demo grant of 0.02 SOL.

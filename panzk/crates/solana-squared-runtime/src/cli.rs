@@ -681,7 +681,7 @@ impl LocalnetAction {
             slot_len: slot_len.unwrap_or(named.slot_len),
             max_seqs: max_seqs.unwrap_or(named.max_seqs),
             pool: !no_pool,
-            credentials: credentials || (demo_cohort && !directory && !demo),
+            credentials: credentials || demo || demo_cohort,
             gated_pool,
             layers,
             name,
@@ -1851,18 +1851,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             }
         }
     };
-    if (o.directory || o.directory_toprf_key_commit.is_some() || o.directory_lease.is_some() || o.directory_receipt_roster.is_some())
-        && (o.credentials || o.gated_pool)
-        && will_take_roots
-    {
-        return Err("bound directory (--directory) cannot yet be combined with --credentials or --gated-pool until lane-18 CredentialGateChild doors land".into());
-    }
-    let issuer = (o.credentials || (o.demo_cohort && !o.directory)).then(|| crate::credentials::issuer_keys(&keys_dir.join("issuer.key"))).transpose()?;
-    let has_cred_roots = {
-        let L1ExecutionKind::L1ZkProof { room, tree, .. } = &o.execution;
-        if room.contains(':') { tree.is_some() } else { crate::core::has_roots(crate::config::profile_named(PROFILE)?) }
-    };
-    let cred_pins = if issuer.is_some() && has_cred_roots {
+    let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_keys(&keys_dir.join("issuer.key"))).transpose()?;
+    let cred_pins = if issuer.is_some() && will_take_roots {
         Some((
             hex::encode(crate::book::address_of(&crate::core::credential_descriptor()?.digest())),
             hex::encode(crate::book::address_of(&crate::core::credential_word_descriptor()?.digest())),
@@ -1980,7 +1970,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         two_gear: (o.two_gear && producers.is_some()).then(crate::config::TwoGear::default),
         producers,
     };
-    crate::doors::check_directory(&manifest, has_cred_roots)?;
+    crate::doors::check_directory(&manifest, will_take_roots)?;
     let chain = manifest.name_ledger()?;
     // L1 is shown what private notes and their pool do where it checks proofs. A vault can be frozen, and then an
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
@@ -2843,6 +2833,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             trampoline_program_id: o.trampoline_program_id,
             relays: o.relays,
             layers: o.layers.is_some(),
+            credentials: o.credentials || o.demo_cohort,
             gated_pool: o.gated_pool,
             explorer: o.producers.len() <= WITH_EXPLORER,
             producers: o.producers.clone(),

@@ -119,11 +119,6 @@ impl BoundDirectoryEnv {
     }
 
     pub fn load(m: &NetworkManifest, inst: Root) -> Result<Self, String> {
-        // R2: refuse unproved credentials (including gated pools) alongside a bound directory
-        // until lane-18 CredentialGateChild updates Frame.doors in lockstep.
-        if m.genesis_credentials.is_some() {
-            return Err("bound directory cannot be combined with genesis_credentials until lane-18 CredentialGateChild doors land".into());
-        }
         let descs = BoundDescriptors::load()?;
         let toprf_key_commit: [u8; 50] = match &m.directory_toprf_key_commit_hex {
             Some(h) if !h.trim().is_empty() => decode_hex_exact("directory_toprf_key_commit_hex", h)?,
