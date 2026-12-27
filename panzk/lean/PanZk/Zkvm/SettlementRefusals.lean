@@ -13,10 +13,10 @@ namespace PanZk.Zkvm.ObliviousDirectoryAccount
 for a disposition, even if that receipt matches every field of this request. -/
 #tooth tooth_old_receipt_cannot_settle : ∀ (v : Verifier) (item : ForcedRegItem)
     (payload : List UInt8) (s t : DirState),
-    t.entries.length ≤ s.entries.length → t.refusalReceipts.length ≤ s.refusalReceipts.length →
+    t.spentNullifiers.length ≤ s.spentNullifiers.length → t.refusalReceipts.length ≤ s.refusalReceipts.length →
     ¬ ForcedDisposition v item payload s t := by
-  rintro v item payload s t entries receipts ⟨_, _, registered | refused⟩
-  · rw [registered.2.1, List.length_cons] at entries
+  rintro v item payload s t spent receipts ⟨_, _, registered | refused⟩
+  · rw [registered.2.2, List.length_cons] at spent
     omega
   · obtain ⟨_, _, added⟩ := refused
     rw [added, List.length_cons] at receipts

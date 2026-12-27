@@ -2298,6 +2298,14 @@ impl Common {
             "studio_hex": hex::encode(s.studio.state().commitment()), "doors_hex": hex::encode(s.doors_digest(&self.env)),
         });
         v["v2"] = s.names.v2_metadata(whole)?;
+        if let Some(b) = self.env.bound_names.as_ref().filter(|b| {
+            s.ledger
+                .get(&key)
+                .and_then(panzk_zkvm::solana_squared::Account::as_vk)
+                .is_some_and(|a| a.vk == wide(&b.key.bound_vk()))
+        }) {
+            v["boundFrame"] = b.frame_json(&s.names, &s.studio);
+        }
         if whole {
             v["whole_hex"] = Value::String(hex::encode(s.names.dir.published()));
         }
@@ -2329,6 +2337,14 @@ impl Common {
             "account": self.kept_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "names_hex": hex::encode(s.names.digest()),
             "studio_hex": hex::encode(at.commitment()), "doors_hex": hex::encode(s.doors_digest(&self.env)), "pieces": at.count, "room": crate::names::STUDIO, "profile": self.manifest.profile.to_ascii_lowercase(),
         });
+        if let Some(b) = self.env.bound_names.as_ref().filter(|b| {
+            s.ledger
+                .get(&key)
+                .and_then(panzk_zkvm::solana_squared::Account::as_vk)
+                .is_some_and(|a| a.vk == wide(&b.key.bound_vk()))
+        }) {
+            v["boundFrame"] = b.frame_json(&s.names, &s.studio);
+        }
         if whole {
             v["whole_hex"] = Value::String(hex::encode(s.studio.to_bytes()));
         }
@@ -3294,6 +3310,10 @@ pub fn has_roots(profile: BinZkProfile) -> bool {
 
 fn sem_vm_dir() -> Result<std::path::PathBuf, String> {
     Ok(rooms_dir().parent().ok_or("no directory of the programs")?.to_path_buf())
+}
+
+pub(crate) fn verifier_dir() -> Result<std::path::PathBuf, String> {
+    Ok(sem_vm_dir()?.join("verifier"))
 }
 
 /// The keys of folds and closings.

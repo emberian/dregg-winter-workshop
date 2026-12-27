@@ -1,0 +1,2 @@
+directory-l1-proof	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::bound_directory_r1_r2_r3_invariants	heavy	GATE_GB=24	--test-threads=1
+directory-l1-proof	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::bound_directory_direct_paid_lease_settles_on_l1_proof_vault book::tests::directory_l1_proof::bound_directory_f2_f4_f6_and_p4_exit_cap	heavy	GATE_GB=36	--test-threads=1

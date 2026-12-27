@@ -112,9 +112,9 @@ pub(super) fn salt(reads: &[u64], nonce: u64) -> Root {
     h(reads[16..20].try_into().unwrap(), [TAG, nonce, reads[0], reads[2]])
 }
 
-fn registration_reads(r: &Registration, d: &Directory, w: &mut [u64; 20]) {
+fn registration_reads(r: &Registration, d: &Directory, grace_slots: u64, w: &mut [u64; 20]) {
     w[4] = u64::from(r.name_key != [0; 50] && r.name_key != [0xff; 50]);
-    w[5] = u64::from(d.entry(&r.name_key).is_some());
+    w[5] = u64::from(d.is_taken_for_registration(&r.name_key, r.mode, grace_slots));
     w[6] = u64::from(d.has_spent(&r.fee_nullifier));
     w[7] = u64::from(r.mode == Mode::GlobalHandle);
     w[8] = r.lease_expiry;
@@ -132,31 +132,63 @@ impl Edit {
         w[14] = before.len() as u64;
         w[15] = after.len() as u64;
         let home = judge.home();
-        let (branch, statement, evidence): (usize, _, &[u8]) = match action {
-            Action::Register(r, payload) => {
-                registration_reads(r, before, &mut w);
+        let grace = judge.grace_slots();
+        let (branch, statement, ev_commit): (usize, _, [u8; 32]) = match action {
+            Action::Register(r, _, _) => {
+                registration_reads(r, before, grace, &mut w);
                 w[3] = 1;
-                w[10] = 1;
-                (w[7] as usize, r.statement(&home, before.top()), payload)
+                if let Some(old) = before.entry_raw(&r.name_key) {
+                    // Post-grace in-place replacement of a lapsed global handle (branch 13).
+                    w[9] = old.seq;
+                    w[10] = old.seq + 1;
+                    (13, r.statement(&home, before.top()), [0u8; 32])
+                } else {
+                    w[9] = 0;
+                    w[10] = 1;
+                    (w[7] as usize, r.statement(&home, before.top()), [0u8; 32])
+                }
             }
-            Action::EnqueueForced(f) => {
+            Action::EnqueueForced(f, _, _) => {
                 w[0] = 1;
+                w[3] = 1;
+                w[4] = 1;
+                w[7] = u64::from(f.of.mode == Mode::GlobalHandle);
+                w[8] = f.of.lease_expiry;
                 w[13] = f.enqueued_slot;
-                (11, f.of.statement(&home, before.top()), &f.payload_digest)
+                (11, f.of.statement(&home, before.top()), f.payload_digest)
             }
-            Action::DrainForced(payload) => {
+            Action::DrainForced(_) => {
                 let f = before.queue().next().ok_or("empty directory queue")?;
-                registration_reads(&f.of, before, &mut w);
+                registration_reads(&f.of, before, grace, &mut w);
                 w[0] = 2;
                 w[3] = u64::from(!matches!(&receipt, Some(r) if r.reason == Refusal::Proof));
-                w[10] = u64::from(receipt.is_none());
                 w[12] = receipt.as_ref().map_or(0, |r| r.reason as u64 + 1);
                 w[13] = f.enqueued_slot;
-                let branch = if w[12] == 0 { 2 + w[7] } else { 3 + w[12] };
-                (branch as usize, f.of.statement(&home, before.top()), payload)
+                let branch = if w[12] == 0 {
+                    if let Some(old) = before.entry_raw(&f.of.name_key) {
+                        // Post-grace in-place replacement via forced drain (branch 14).
+                        w[9] = old.seq;
+                        w[10] = old.seq + 1;
+                        14
+                    } else {
+                        w[9] = 0;
+                        w[10] = 1;
+                        (2 + w[7]) as usize
+                    }
+                } else {
+                    w[10] = 0;
+                    // For FeeSpent / LeaseOver on a lapsed global handle, expose old.seq in w[9].
+                    w[9] = if w[5] == 0 {
+                        before.entry_raw(&f.of.name_key).map_or(0, |old| old.seq)
+                    } else {
+                        0
+                    };
+                    (3 + w[12]) as usize
+                };
+                (branch, f.of.statement(&home, before.top()), f.payload_digest)
             }
-            Action::Update(u, signature) => {
-                let old = before.entry(&u.name_key).ok_or("missing prior directory entry")?;
+            Action::Update(u, _, _) => {
+                let old = before.entry_raw(&u.name_key).ok_or("missing prior directory entry")?;
                 w[0] = 3;
                 w[3] = 1;
                 w[5] = 1;
@@ -164,22 +196,22 @@ impl Edit {
                 w[8] = u.lease_expiry;
                 w[9] = old.seq;
                 w[10] = u.seq;
-                (9 + w[7] as usize, u.digest(&home), signature)
+                (9 + w[7] as usize, u.digest(&home), old.owner_pin)
             }
             Action::AdvanceClock(slot) => {
                 w[0] = 4;
                 w[13] = before.last_clock();
-                (12, digest50_framed(b"DRGDIR/CLOCK/v1", &[&slot.to_le_bytes()]), &[])
+                (12, digest50_framed(b"DRGDIR/CLOCK/v1", &[&slot.to_le_bytes()]), [0u8; 32])
             }
             Action::SealBatch(_) => return Err("use the directory seal lane".into()),
         };
-        let fact = digest50_framed(b"DRGDIR/EDIT/v1", &[&home, &[w[0] as u8], &statement, evidence]);
+        let fact = digest50_framed(b"DRGDIR/EDIT/v1", &[&home, &[w[0] as u8], &statement, &ev_commit]);
         w[16..20].copy_from_slice(&short(&fact));
         Ok(Self { reads: w, selector: branch, after, receipt })
     }
 
-    fn inputs(&self, before: &Directory) -> [u64; 133] {
-        let mut words = [0; 133];
+    fn inputs(&self, before: &Directory) -> [u64; 135] {
+        let mut words = [0; 135];
         words[..20].copy_from_slice(&self.reads);
         for (base, d) in [(20, before), (70, &self.after)] {
             let mut opening = d.preimage();
@@ -232,23 +264,38 @@ impl Replay {
         expected.extend(short(&before.commitment()));
         expected.extend(short(&after.commitment()));
         let inserted = match action {
-            Action::Register(r, _) => Some(r.name_key),
-            Action::DrainForced(_) if receipt.is_none() => Some(before.queue().next().ok_or("empty directory queue")?.of.name_key),
+            Action::Register(r, _, _) => Some(r.name_key),
+            Action::DrainForced(_) if receipt.is_none() => {
+                Some(before.queue().next().ok_or("empty directory queue")?.of.name_key)
+            }
             _ => None,
         };
         let prior = if let Some(key) = inserted {
-            let (last, prefix) = after.live_entries().split_last().ok_or("empty registration")?;
-            if prefix != before.live_entries() || last.name_key != key {
-                return Err("registration did not append the requested key".into());
+            if let Some(idx) = before.slot_of(&key) {
+                // Post-grace in-place replacement: gap tree and live entry count stay fixed.
+                if after.len() != before.len()
+                    || after.gap_root() != before.gap_root()
+                    || after.live_entries().get((idx - 1) as usize).map(|e| e.name_key) != Some(key)
+                {
+                    return Err("in-place replacement did not update the lapsed slot".into());
+                }
+                None
+            } else {
+                let (last, prefix) = after.live_entries().split_last().ok_or("empty registration")?;
+                if prefix != before.live_entries() || last.name_key != key {
+                    return Err("registration did not append the requested key".into());
+                }
+                Some(Box::new(before.preimage()))
             }
-            Some(Box::new(before.preimage()))
-        } else { None };
+        } else {
+            None
+        };
         Ok(Self { venue, expected, after, receipt, prior, witness })
     }
 
     /// The public observation vector and the emitted order's witness,
     /// for the composite state program. This alone never authorizes an edit.
-    pub(in crate::solana_squared::step) fn opening(&self) -> Result<(Venue, &[u64]), String> {
+    pub fn opening(&self) -> Result<(Venue, &[u64]), String> {
         self.venue.registration().check(&self.expected, &self.witness)?;
         Ok((self.venue, &self.expected))
     }
@@ -330,7 +377,6 @@ mod tests {
     use super::super::{Closed, Ledger, Opening};
     use crate::solana_squared::oblivious_directory_account::{Forced, Mode, Registration, FORCE_WINDOW};
 
-
     struct Registrar;
     impl Judge for Registrar {
         fn home(&self) -> [u8; 50] { [42; 50] }
@@ -376,11 +422,13 @@ mod tests {
     fn directory_seals_bind_the_drained_state_and_the_ledger_slot() {
         let mut d = Directory::genesis([11; 50], FORCE_WINDOW);
         d.epoch = 27;
-        let item = Registration { name_key: [9; 50], mode: Mode::ScopedPublic, owner_pin: [17; 32],
-            ciphertext_digest: [1; 32], blob_digest: [2; 32], lease_expiry: 0, fee_nullifier: [12; 32] };
+        let item = Registration {
+            name_key: [9; 50], mode: Mode::ScopedPublic, owner_pin: [17; 32],
+            ciphertext_digest: [1; 32], blob_digest: [2; 32], lease_expiry: 0, fee_nullifier: [12; 32],
+        };
         let payload = b"registered".to_vec();
         let forced = Forced { enqueued_slot: 0, of: item, payload_digest: Forced::digest(&payload) };
-        d.step(&Registrar, &Action::EnqueueForced(forced)).unwrap();
+        d.step(&Registrar, &Action::EnqueueForced(forced, payload.clone(), false)).unwrap();
         assert!(seal(&d, &Registrar, 1).is_err());
         d.step(&Registrar, &Action::DrainForced(payload)).unwrap();
         assert_eq!(d.len(), 1);
@@ -423,6 +471,8 @@ mod tests {
             let mode = match payload[0] { 1 => Mode::ScopedPublic, 2 => Mode::GlobalHandle, _ => return None };
             Some((mode, payload[1..51].try_into().ok()?))
         }
+        fn max_lease_term(&self) -> u64 { 100 }
+        fn grace_slots(&self) -> u64 { 2 }
     }
 
     fn certificate(r: &Registration, d: &Directory) -> Vec<u8> {
@@ -432,18 +482,22 @@ mod tests {
     fn first(mode: Mode) -> Registration {
         use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed};
         let pk = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[4; 32]).0;
-        Registration { name_key: [37; 50], mode, owner_pin: oblivious_naming::principal_pin(&pk),
-            ciphertext_digest: [0x33; 32], blob_digest: [0x44; 32], lease_expiry: 3, fee_nullifier: [0x55; 32] }
+        Registration {
+            name_key: [37; 50], mode, owner_pin: oblivious_naming::principal_pin(&pk),
+            ciphertext_digest: [0x33; 32], blob_digest: [0x44; 32], lease_expiry: 3, fee_nullifier: [0x55; 32],
+        }
     }
 
-    fn update(r: &Registration) -> Action {
+    fn update_with(r: &Registration, seq: u64, lease_expiry: u64, paid: bool) -> Action {
         use crate::solana_squared::oblivious_directory_account::{Update, UPDATE_CONTEXT};
         use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
         let (mut pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[4; 32]);
-        let u = Update { name_key: r.name_key, seq: 2, owner_pin: [91; 32],
-            ciphertext_digest: [11; 32], blob_digest: [12; 32], lease_expiry: 4 };
+        let u = Update {
+            name_key: r.name_key, seq, owner_pin: oblivious_naming::principal_pin(&pk),
+            ciphertext_digest: [11; 32], blob_digest: [12; 32], lease_expiry,
+        };
         pk.extend(ml_dsa_sign_deterministic(&sk, &u.digest(&Issuer.home()), UPDATE_CONTEXT).unwrap());
-        Action::Update(u, pk)
+        Action::Update(u, pk, paid)
     }
 
     fn checked(d: &mut Directory, action: &Action) -> usize {
@@ -456,8 +510,10 @@ mod tests {
         use crate::solana_squared::step::closing::directory::{Binding, Candidate, Frame, Pins};
         let pins = Pins { authority: [3; 4], edit: [4; 4], gate: [5; 4], studio: [6; 4] };
         let at = Binding { instance: [1; 4], account: [2; 4], nonce: 7, slot: edit.after.slot(), tx: [8; 4] };
-        let frame = |state: &Directory, meta| Frame { directory: h(short(&state.commitment()), meta),
-            studio: [9; 4], doors: [10; 4], config: pins.config() };
+        let frame = |state: &Directory, meta| Frame {
+            directory: h(short(&state.commitment()), meta),
+            studio: [9; 4], doors: [10; 4], config: pins.config(),
+        };
         let meta = [[11; 4], [12; 4]];
         let before = frame(d, meta[0]);
         let mut replay = Replay::new(d, &Issuer, action).unwrap();
@@ -481,56 +537,85 @@ mod tests {
 
     #[test]
     fn every_directory_branch_runs_and_rechecks_its_result() {
-        let mut hit = [false; 13];
+        let mut hit = [false; 15];
         for mode in [Mode::ScopedPublic, Mode::GlobalHandle] {
             let mut d = Directory::genesis([10; 50], FORCE_WINDOW);
             let r = first(mode);
+            let paid = mode == Mode::GlobalHandle;
             let payload = certificate(&r, &d);
             let mut direct = d.clone();
-            hit[checked(&mut direct, &Action::Register(r.clone(), payload.clone()))] = true;
-            let enqueue = |r: Registration, payload: &[u8]| Action::EnqueueForced(Forced {
-                enqueued_slot: 0, of: r, payload_digest: Forced::digest(payload),
-            });
-            hit[checked(&mut d, &enqueue(r.clone(), &payload))] = true;
+            hit[checked(&mut direct, &Action::Register(r.clone(), payload.clone(), paid))] = true;
+            let enqueue = |r: Registration, payload: &[u8], slot: u64| Action::EnqueueForced(
+                Forced { enqueued_slot: slot, of: r.clone(), payload_digest: Forced::digest(payload) },
+                payload.to_vec(),
+                r.mode == Mode::GlobalHandle,
+            );
+            hit[checked(&mut d, &enqueue(r.clone(), &payload, 0))] = true;
             hit[checked(&mut d, &Action::DrainForced(payload.clone()))] = true;
             assert_eq!(d, direct);
-            let mut bad = update(&r);
-            let Action::Update(_, sig) = &mut bad else { unreachable!() };
+            let mut bad = update_with(&r, 2, 4, paid);
+            let Action::Update(_, sig, _) = &mut bad else { unreachable!() };
             sig[0] ^= 1;
             assert!(Edit::checked(&d, &bad, &Issuer).is_err());
-            hit[checked(&mut d, &update(&r))] = true;
-            let mut wrong_seq = Edit::checked(&direct, &update(&r), &Issuer).unwrap().inputs(&direct);
+            hit[checked(&mut d, &update_with(&r, 2, 4, paid))] = true;
+            let mut wrong_seq = Edit::checked(&direct, &update_with(&r, 2, 4, paid), &Issuer).unwrap().inputs(&direct);
             wrong_seq[10] = 3;
             assert!(Venue::DirectoryEdit.registration().prepare(&wrong_seq, 0, [ZERO; 3]).is_err());
             assert_eq!(d.entry(&r.name_key).unwrap().seq, 2);
-            for reason in 1..=5 {
+
+            // F1: forged proof and out-of-domain key are refused at enqueue time.
+            assert!(Edit::checked(&d, &enqueue(r.clone(), &[], 0), &Issuer).is_err());
+            let ood = Registration { name_key: [0; 50], ..r.clone() };
+            let ood_bytes = certificate(&ood, &d);
+            assert!(Edit::checked(&d, &enqueue(ood, &ood_bytes, 0), &Issuer).is_err());
+
+            // Reachable refusals: 3 (KeyTaken), 4 (FeeSpent), 5 (LeaseOver after clock tick).
+            for reason in [3usize, 4] {
                 let mut other = r.clone();
-                match reason {
-                    1 => {}
-                    2 => other.name_key = [0; 50],
-                    3 => {} // both key and fee already taken: the key wins
-                    4 => other.name_key = [39; 50],
-                    _ => {
-                        other.name_key = [41; 50];
-                        other.fee_nullifier = [44; 32];
-                        other.mode = Mode::GlobalHandle;
-                        other.lease_expiry = 0;
-                    }
-                }
-                let bytes = if reason == 1 { vec![] } else { certificate(&other, &d) };
-                checked(&mut d, &enqueue(other, &bytes));
+                if reason == 4 { other.name_key = [39; 50]; }
+                let bytes = certificate(&other, &d);
+                checked(&mut d, &enqueue(other, &bytes, 0));
                 assert!(Edit::checked(&d, &Action::AdvanceClock(FORCE_WINDOW), &Issuer).is_err());
                 assert!(Edit::checked(&d, &Action::DrainForced(vec![9]), &Issuer).is_err());
                 let branch = checked(&mut d, &Action::DrainForced(bytes));
                 assert_eq!(branch, 3 + reason);
                 hit[branch] = true;
             }
-            hit[checked(&mut d, &Action::AdvanceClock(3))] = true;
-            assert!(d.entry(&r.name_key).is_some());
-            checked(&mut d, &Action::AdvanceClock(4));
-            assert_eq!(d.entry(&r.name_key).is_none(), mode == Mode::GlobalHandle);
+            if mode == Mode::GlobalHandle {
+                // Enqueue at slot 0 with lease_expiry = 2, then tick to slot 2 so DrainForced hits LeaseOver (branch 8).
+                let expiring = Registration {
+                    name_key: [41; 50], fee_nullifier: [44; 32], mode: Mode::GlobalHandle, lease_expiry: 2, ..r.clone()
+                };
+                let exp_bytes = certificate(&expiring, &d);
+                checked(&mut d, &enqueue(expiring, &exp_bytes, 0));
+                hit[checked(&mut d, &Action::AdvanceClock(2))] = true;
+                let branch = checked(&mut d, &Action::DrainForced(exp_bytes));
+                assert_eq!(branch, 8);
+                hit[branch] = true;
+                // Advance past lease (4) + grace (2) = 6 to slot 7, testing in-place replacement branches 13 & 14!
+                checked(&mut d, &Action::AdvanceClock(7));
+                assert!(d.entry(&r.name_key).is_none());
+                let repl = Registration { fee_nullifier: [61; 32], lease_expiry: 20, ..r.clone() };
+                let repl_bytes = certificate(&repl, &d);
+                let mut d_direct_repl = d.clone();
+                let b13 = checked(&mut d_direct_repl, &Action::Register(repl.clone(), repl_bytes.clone(), true));
+                assert_eq!(b13, 13);
+                hit[b13] = true;
+                checked(&mut d, &enqueue(repl, &repl_bytes, 7));
+                let b14 = checked(&mut d, &Action::DrainForced(repl_bytes));
+                assert_eq!(b14, 14);
+                hit[b14] = true;
+                assert_eq!(d, d_direct_repl);
+                assert_eq!(d.entry(&r.name_key).unwrap().seq, 3);
+            } else {
+                hit[checked(&mut d, &Action::AdvanceClock(4))] = true;
+                assert!(d.entry(&r.name_key).is_some());
+            }
         }
-        assert!(hit.into_iter().all(|ran| ran));
+        // Branches 4 and 5 (Proof / KeyOutOfDomain at drain) are blocked at enqueue by F1; all 13 reachable branches ran.
+        for b in [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14] {
+            assert!(hit[b], "branch {b} did not run");
+        }
     }
 
     #[test]
@@ -543,14 +628,14 @@ mod tests {
         let mut batch = Batch::new(opening.instance(), &genesis);
         let mut rng = XofRng::from_seed([44; 32]);
         let r = first(Mode::GlobalHandle);
-        let register = Action::Register(r.clone(), certificate(&r, &d));
+        let register = Action::Register(r.clone(), certificate(&r, &d), true);
         let original = d.clone();
         let (a, _) = edit_in(&mut batch, key, &mut d, &Issuer, &register, &mut rng).unwrap();
         let registered = d.clone();
-        let rotate = update(&r);
+        let rotate = update_with(&r, 2, 4, true);
         let (b, _) = edit_in(&mut batch, key, &mut d, &Issuer, &rotate, &mut rng).unwrap();
         let c = seal_in(&mut batch, key, &mut d, &Issuer, &mut rng).unwrap();
-        let closed = Closed::of(batch, opening, &[a,b,c]).unwrap();
+        let closed = Closed::of(batch, opening, &[a, b, c]).unwrap();
         let edits = [
             super::Opening { before: &original, action: &register, nonce: 0 },
             super::Opening { before: &registered, action: &rotate, nonce: 1 },
@@ -560,8 +645,6 @@ mod tests {
         assert_ne!(expected, ZERO);
         assert_eq!(closed.run_directory(&checks).unwrap().statement.outs[1..5], expected);
         assert!(closed.run().is_err());
-        // The custody book takes the base closed arena with an additional
-        // inbox opening. It cannot settle edits that require a receiver.
         let custody = super::super::custody::Custody::new(closed.clone(), vault, vec![], [0; 32], 0).unwrap();
         assert!(custody.run().is_err());
         assert!(closed.run_directory(&Checks { openings: &edits[..1], ..checks }).is_err());
@@ -585,12 +668,16 @@ mod tests {
         let r = first(Mode::GlobalHandle);
         let other = Registration { name_key: [38; 50], fee_nullifier: [0xac; 32], ..r.clone() };
         let payload = certificate(&other, &d);
-        let enqueue = Action::EnqueueForced(Forced { enqueued_slot: 0, of: other, payload_digest: Forced::digest(&payload) });
+        let enqueue = Action::EnqueueForced(
+            Forced { enqueued_slot: 0, of: other, payload_digest: Forced::digest(&payload) },
+            payload.clone(),
+            true,
+        );
         let actions = [
-            Action::Register(r.clone(), certificate(&r, &d)),
+            Action::Register(r.clone(), certificate(&r, &d), true),
             enqueue.clone(), Action::DrainForced(payload.clone()),
             enqueue, Action::DrainForced(payload),
-            update(&r), Action::AdvanceClock(4),
+            update_with(&r, 2, 4, true), Action::AdvanceClock(4),
         ];
         let mut rng = XofRng::from_seed([2; 32]);
         let mut shown = Vec::new();
@@ -605,7 +692,7 @@ mod tests {
             assert_eq!(receipt.map(|r| r.reason), (i == 4).then_some(Refusal::KeyTaken));
             shown.push(claim);
         }
-        assert!(d.is_empty() && d.queue().next().is_none());
+        assert!(d.entry(&r.name_key).is_none() && d.queue().next().is_none());
         shown.push(seal_in(&mut batch, key, &mut d, &Issuer, &mut rng).unwrap());
         assert_eq!((d.batch_seq(), d.slot()), (1, 4));
         let closed = Closed::of(batch, opening, &shown).unwrap();

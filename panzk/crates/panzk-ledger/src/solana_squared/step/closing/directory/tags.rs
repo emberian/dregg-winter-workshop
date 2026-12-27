@@ -63,6 +63,25 @@ impl Node {
             if bit(key, level) == 0 { (h(new, path[level]), [child, other.clone()]) } else { (h(path[level], new), [other.clone(), child]) };
         Ok(Self { key: self.key, height: level + 1, digest, fork: Some(Arc::new(pair)) })
     }
+
+    fn path_of(&self, key: Root, path: &mut [Root; 256]) -> bool {
+        match split(self.key, key) {
+            None => true,
+            Some(top) if top >= self.height => {
+                path[top] = self.at(top);
+                false
+            }
+            Some(_) => {
+                let level = self.height - 1;
+                let Some(children) = self.fork.as_ref() else {
+                    return false;
+                };
+                let side = bit(key, level);
+                path[level] = children[side ^ 1].at(level);
+                children[side].path_of(key, path)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -78,12 +97,28 @@ impl TagSet {
         if scope == ZERO || tag == ZERO || key == ZERO {
             return Err(StepError::Refused);
         }
+        self.insert_key(key)
+    }
+
+    /// Insert a raw 256-bit key (used for revocation sets keyed by `scope_tag`).
+    pub fn insert_key(&self, key: Root) -> Result<(Self, Box<[Root; 256]>), StepError> {
+        if key == ZERO {
+            return Err(StepError::Refused);
+        }
         let mut path = Box::new(std::array::from_fn(|i| empty()[i]));
         let next = match &self.0 {
             Some(node) => node.add(key, &mut path)?,
             None => Node::leaf(key),
         };
         Ok((Self(Some(next)), path))
+    }
+
+    /// Return `(present, siblings)` for `key` in this 256-level sparse Merkle tree.
+    /// When `present == false`, climbing from `ZERO` with `siblings` reproduces `self.root()`.
+    pub fn path_of(&self, key: Root) -> (bool, Box<[Root; 256]>) {
+        let mut path = Box::new(std::array::from_fn(|i| empty()[i]));
+        let present = self.0.as_ref().is_some_and(|node| node.path_of(key, &mut path));
+        (present, path)
     }
 }
 

@@ -59,10 +59,193 @@ pub(super) struct BeginInput {
     random: String,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BoundFrameInput {
+    directory: String,
+    meta: String,
+    studio: String,
+    doors: String,
+    config: String,
+    authority: String,
+    dir_authority: String,
+    cred_shape: String,
+    edit_pin: String,
+    gate_pin: String,
+    studio_pin: String,
+    mail_root: String,
+    v2_chain: String,
+    live_count: String,
+    next_free: String,
+    meta_slot: String,
+    mail_count: String,
+    grace_slots: String,
+}
+
+type Root = [u64; 4];
+const ZERO_ROOT: Root = [0; 4];
+
+fn words32(b: &[u8; 32]) -> Root {
+    std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
+}
+
+fn compress(a: &Root, b: &Root) -> Root {
+    let mut s = [0u64; 25];
+    s[..4].copy_from_slice(a);
+    s[4..8].copy_from_slice(b);
+    s[8] = 0x1F;
+    s[16] = 1 << 63;
+    dsig_field::keccak::keccak_p12(&mut s);
+    [s[0], s[1], s[2], s[3]]
+}
+
+fn chain_roots(l: &[Root]) -> Root {
+    l.iter().fold(ZERO_ROOT, |x, y| compress(&x, y))
+}
+
+fn commit_d50(d: &[u8; 50]) -> Root {
+    let w = dsig_field::keccak::digest50_to_words(d);
+    compress(&[w[0], w[1], w[2], w[3]], &[w[4], w[5], w[6], 0])
+}
+
+fn roster_commitment(p: &ToprfPublicParams, blob: &[u8]) -> Option<Root> {
+    const VECTOR_BYTES: usize = 8 * 12 * 256;
+    const PK_LEN: usize = dreggference_wire::mldsa44::MLDSA44_PK_LEN;
+    let threshold = p.threshold();
+    let n = usize::from(p.total_seats());
+    if !p.certifies() || threshold < 2 || usize::from(threshold) > n || n > 10 {
+        return None;
+    }
+    let offset = 20usize
+        .checked_add(VECTOR_BYTES)?
+        .checked_add(p.subsets().checked_mul(2 + VECTOR_BYTES)?)?;
+    let receipt = blob.get(offset..)?;
+    if receipt.len() != n.checked_mul(PK_LEN)? {
+        return None;
+    }
+    let mut blocks = [ZERO_ROOT; 11];
+    blocks[0] = [u64::from(threshold), n as u64, 0, 0];
+    for (slot, pk) in blocks[1..].iter_mut().zip(receipt.chunks_exact(PK_LEN)) {
+        let mut dig = [0u8; 32];
+        dsig_field::keccak::turboshake256(pk, 0x1f, &mut dig);
+        *slot = words32(&dig);
+    }
+    Some(chain_roots(&blocks))
+}
+
+impl BoundFrameInput {
+    fn root(what: &str, h: &str) -> Result<Root, String> {
+        Ok(words32(&bytes::<32>(what, h)?))
+    }
+
+    pub(super) fn verify_frame(&self, state: &[u8; 32]) -> Result<(), String> {
+        let directory = Self::root("directory", &self.directory)?;
+        let studio = Self::root("studio", &self.studio)?;
+        let doors = Self::root("doors", &self.doors)?;
+        let config = Self::root("config", &self.config)?;
+        let authority = Self::root("authority", &self.authority)?;
+        let dir_authority = Self::root("dirAuthority", &self.dir_authority)?;
+        let cred_shape = Self::root("credShape", &self.cred_shape)?;
+        let edit_pin = Self::root("editPin", &self.edit_pin)?;
+        let gate_pin = Self::root("gatePin", &self.gate_pin)?;
+        let studio_pin = Self::root("studioPin", &self.studio_pin)?;
+        let live_count: u64 = self.live_count.parse().map_err(|_| BAD)?;
+        let next_free: u64 = self.next_free.parse().map_err(|_| BAD)?;
+        let _: u64 = self.meta_slot.parse().map_err(|_| BAD)?;
+        let _: u64 = self.mail_count.parse().map_err(|_| BAD)?;
+        let _: u64 = self.grace_slots.parse().map_err(|_| BAD)?;
+        let _ = Self::root("meta", &self.meta)?;
+        let _ = Self::root("mailRoot", &self.mail_root)?;
+        let _ = Self::root("v2Chain", &self.v2_chain)?;
+        if next_free != live_count.checked_add(1).ok_or(BAD)?
+            || chain_roots(&[dir_authority, cred_shape]) != authority
+            || chain_roots(&[authority, edit_pin, gate_pin, studio_pin]) != config
+            || chain_roots(&[directory, studio, doors, config]) != words32(state)
+        {
+            return Err(BAD.into());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_terms(
+        &self,
+        state: &[u8; 32],
+        scope: &[u8; 32],
+        pre: &[u8],
+        top: &[u8; 50],
+        treasury: &[u8; 32],
+        price: u64,
+        max_term: u64,
+        params: &ToprfPublicParams,
+        params_blob: &[u8],
+    ) -> Result<(u64, [u8; 50]), String> {
+        self.verify_frame(state)?;
+        if pre.len() != 397 || !pre.starts_with(b"DRGDIR/STATE/v3") || pre[313..331] != [0u8; 18] {
+            return Err(BAD.into());
+        }
+        let gap_root: [u8; 50] = pre[15..65].try_into().unwrap();
+        let rec_root: [u8; 50] = pre[65..115].try_into().unwrap();
+        let nf_root = words32(&pre[281..313].try_into().unwrap());
+        let pre_slot = u64::from_le_bytes(pre[381..389].try_into().unwrap());
+        let live_count: u64 = self.live_count.parse().map_err(|_| BAD)?;
+        let next_free: u64 = self.next_free.parse().map_err(|_| BAD)?;
+        let meta_slot: u64 = self.meta_slot.parse().map_err(|_| BAD)?;
+        let mail_count: u64 = self.mail_count.parse().map_err(|_| BAD)?;
+        let grace_slots: u64 = self.grace_slots.parse().map_err(|_| BAD)?;
+        if pre_slot != meta_slot {
+            return Err(BAD.into());
+        }
+        let g = dsig_field::keccak::digest50_to_words(&gap_root);
+        let r = dsig_field::keccak::digest50_to_words(&rec_root);
+        let mail_root = Self::root("mailRoot", &self.mail_root)?;
+        let v2_chain = Self::root("v2Chain", &self.v2_chain)?;
+        let meta_commit = chain_roots(&[
+            [g[0], g[1], g[2], g[3]],
+            [g[4], g[5], g[6], next_free],
+            [r[0], r[1], r[2], r[3]],
+            [r[4], r[5], r[6], live_count],
+            nf_root,
+            [meta_slot, mail_count, 0, 0],
+            mail_root,
+            v2_chain,
+        ]);
+        if meta_commit != Self::root("meta", &self.meta)? {
+            return Err(BAD.into());
+        }
+        let dir_commit = dir_hash(&[pre]);
+        let dir_short = words32(&dir_commit[..32].try_into().unwrap());
+        if compress(&dir_short, &meta_commit) != Self::root("directory", &self.directory)? {
+            return Err(BAD.into());
+        }
+        let home = crate::bushel_host::digest50(b"solana-squared.directory-home/v3", &[scope]);
+        let roster = roster_commitment(params, params_blob).ok_or(BAD)?;
+        let expected_dir_auth = chain_roots(&[
+            commit_d50(top),
+            commit_d50(&home),
+            words32(treasury),
+            [price, max_term, grace_slots, 0],
+            roster,
+        ]);
+        if expected_dir_auth != Self::root("dirAuthority", &self.dir_authority)? {
+            return Err(BAD.into());
+        }
+        Ok((grace_slots, dir_commit))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(super) enum Call {
-    Terms { instance: String, letters_chain: String, v2: Value },
+    Terms {
+        instance: String,
+        letters_chain: String,
+        v2: Value,
+        #[serde(default)]
+        bound_frame: Option<BoundFrameInput>,
+        #[serde(default)]
+        state: Option<String>,
+    },
     Ticket { random: String, seats: Vec<u16> },
     Begin(BeginInput),
     Issue { random: String },
@@ -114,10 +297,22 @@ enum Step {
     Asked(Ready, Asked),
 }
 
+#[derive(Clone, Debug)]
+struct BoundPin {
+    scope: [u8; 32],
+    state: [u8; 32],
+    /// Certified `dir_hash(&preimage)` verified by `Call::Terms` against `Frame::commitment() == state`.
+    dir_commit: Option<[u8; 50]>,
+}
+
 #[derive(Default)]
 pub(super) struct Reader {
     step: Option<Box<Step>>,
     records: Option<Records>,
+    bound: Option<BoundPin>,
+    /// N1: highest certified `preimage` slot seen per directory scope on bound networks;
+    /// kept across `Cancel` and new `Root` calls so a dishonest node cannot roll back to an older certified owner.
+    bound_slots: std::collections::BTreeMap<[u8; 32], u64>,
 }
 
 fn status(step: &str, blob: Vec<u8>) -> Answer {
@@ -125,11 +320,32 @@ fn status(step: &str, blob: Vec<u8>) -> Answer {
 }
 
 impl Reader {
+    pub(super) fn set_bound(&mut self, scope: [u8; 32], state: [u8; 32]) {
+        let keep = self
+            .bound
+            .as_ref()
+            .filter(|b| b.scope == scope && b.state == state)
+            .and_then(|b| b.dir_commit);
+        self.bound = Some(BoundPin { scope, state, dir_commit: keep });
+    }
+
+    pub(super) fn clear_bound(&mut self) {
+        self.bound = None;
+    }
+
     pub(super) fn call(&mut self, call: Call, blob: &[u8]) -> Result<Answer, String> {
-        let mut turn = std::mem::take(self);
+        let mut turn = Self {
+            step: self.step.take(),
+            records: self.records.take(),
+            bound: self.bound.clone(),
+            bound_slots: self.bound_slots.clone(),
+        };
         let result = turn.advance(call, blob)?;
+        self.bound = turn.bound;
+        self.bound_slots = turn.bound_slots;
         if turn.step.is_some() {
-            *self = turn;
+            self.step = turn.step;
+            self.records = turn.records;
         }
         Ok(result)
     }
@@ -137,13 +353,17 @@ impl Reader {
     fn advance(&mut self, call: Call, blob: &[u8]) -> Result<Answer, String> {
         match call {
             Call::Cancel => {
-                *self = Self::default();
+                self.step = None;
+                self.records = None;
                 Ok(status("closed", vec![]))
             }
-            Call::Terms { instance, letters_chain, v2 } => {
-                // letters_chain has already been opened against the certified
-                // account via Desk::Root. Never read fees from mirror JSON.
+            Call::Terms { instance, letters_chain, v2, bound_frame, state } => {
+                // letters_chain (or bound_frame -> Frame::commitment()) has already been
+                // opened against the certified account via Desk::Root. Never read fees from mirror JSON.
                 let scope = ledger::scope(&bytes("instance",&instance)?);
+                if self.bound.is_some() && bound_frame.is_none() {
+                    return Err(BAD.into());
+                }
                 let field = |s: &str| hex::decode(v2[s].as_str().ok_or(BAD)?).map_err(|_| BAD);
                 let take = |s: &str| -> Result<[u8;32], &str> { field(s)?.try_into().map_err(|_|BAD) };
                 let root = oblivious_naming::DirectoryRoot::from_bytes(&field("root")?).ok_or(BAD)?;
@@ -155,10 +375,32 @@ impl Reader {
                     || ledger::directory_binding(&scope,&take("mail")?,&take("chain")?,&dir_hash(&[&pre]),
                         &take("snapshot")?,&root,Some(&terms)) != bytes::<32>("letters",&letters_chain)? { return Err(BAD.into()); }
                 let p = ToprfPublicParams::from_pinned_bytes(blob,&top).filter(|p| p.certifies()).ok_or(BAD)?;
-                let num = |i:usize| u64::from_le_bytes(terms[i..i+8].try_into().unwrap()).to_string();
+                let num_u64 = |i:usize| u64::from_le_bytes(terms[i..i+8].try_into().unwrap());
+                let treasury: [u8; 32] = terms[17..49].try_into().unwrap();
+                let price = num_u64(49);
+                let max_term = num_u64(57);
+                let is_bound = bound_frame.is_some();
+                let grace_slots = if let Some(bf) = bound_frame {
+                    let st = bytes::<32>("state", state.as_deref().ok_or(BAD)?)?;
+                    if let Some(existing) = &self.bound {
+                        if existing.scope != scope || existing.state != st {
+                            return Err(BAD.into());
+                        }
+                    }
+                    let pre_slot = u64::from_le_bytes(pre[381..389].try_into().unwrap());
+                    if num_u64(8) != pre_slot { return Err(BAD.into()); }
+                    let (grace, dir_commit) = bf.verify_terms(&st, &scope, &pre, &top, &treasury, price, max_term, &p, blob)?;
+                    if self.bound_slots.get(&scope).is_some_and(|&high| pre_slot < high) {
+                        return Err("The node shows an older directory of names than it did before.".into());
+                    }
+                    self.bound_slots.insert(scope, pre_slot);
+                    self.bound = Some(BoundPin { scope, state: st, dir_commit: Some(dir_commit) });
+                    grace
+                } else { 0 };
                 Ok((json!({"committee":hex::encode(top),"threshold":p.threshold(),"total":p.total_seats(),
-                    "slot":num(8),"nextSlot":num(0),"web":terms[16]==1,"treasury":hex::encode(&terms[17..49]),
-                    "lamports":num(49),"slots":num(57)}),vec![]))
+                    "slot":num_u64(8).to_string(),"nextSlot":num_u64(0).to_string(),"web":terms[16]==1,
+                    "treasury":hex::encode(treasury),"lamports":price.to_string(),"slots":max_term.to_string(),
+                    "graceSlots":grace_slots.to_string(),"bound":is_bound}),vec![]))
             }
             Call::Ticket { random, seats } => {
                 let seed = Zeroizing::new(bytes("owner randomness",&Zeroizing::new(random))?);
@@ -168,7 +410,7 @@ impl Reader {
             }
             Call::Begin(BeginInput { locator, instance, route, pin, committee, token, grant, random }) => {
                 let holder = self.step.take();
-                *self = Self::default();
+                self.records = None;
                 let scope = ledger::scope(&bytes("instance", &instance)?);
                 let mut loc = locator.parse()?;
                 let mode = loc.mode_tag();
@@ -180,7 +422,16 @@ impl Reader {
                     if committee.is_some() {
                         return Err(BAD.into());
                     }
-                    self.records = Some(Records::read(blob, &bytes("snapshot", &pin)?, &scope).ok_or(BAD)?);
+                    let recs = Records::read(blob, &bytes("snapshot", &pin)?, &scope).ok_or(BAD)?;
+                    if let Some(bound) = &self.bound {
+                        // W1(a): on a bound network, require verified Call::Terms and tie the
+                        // snapshot's directory preimage directly to the L1-certified Frame commitment.
+                        let certified = bound.dir_commit.filter(|_| bound.scope == scope).ok_or(BAD)?;
+                        if !recs.matches_account(&certified) {
+                            return Err(BAD.into());
+                        }
+                    }
+                    self.records = Some(recs);
                 } else if committee.is_none() && !blob.is_empty() {
                     return Err(BAD.into());
                 }
@@ -338,9 +589,14 @@ impl Ready {
         let rec = h.open_living(blob, &self.key, &t.scope).map_err(|_| BAD)?;
         let slots: Vec<_> = rec.slots.iter().map(|s| s.route_key()).collect();
         let endpoint = t.route.as_deref().map(|route| select(&rec, route)).transpose()?;
+        let voucher = |scheme: u8| rec.slots.iter().find_map(|s| match s {
+            RoutedCapSlot::ExternalChainVoucher { chain_id: 501, scheme_tag, external_addr, .. } if *scheme_tag == scheme => Some(hex::encode(external_addr)),
+            _ => None,
+        });
         Ok((
             json!({ "step": "opened", "pinned": pinned, "principal": hex::encode(rec.principal_pin),
             "sequence": rec.record_seq.to_string(), "expiry": h.lease_expiry.to_string(),
+            "solana": voucher(1), "account": voucher(2),
             "routes": slots, "endpoint": endpoint }),
             vec![],
         ))
@@ -374,6 +630,7 @@ fn select(rec: &LivingPrincipalRecord, route: &str) -> Result<Value, String> {
 /// Keeps ML-DSA-44 key generation and signing inside `names-wasm` with zero bytes added to `wallet-wasm`.
 pub(super) const REGISTER_JOB_TAG: &[u8; 8] = b"DRGNV2J1";
 const OWNER_CONTEXT: &[u8] = b"solana-squared.directory-owner/v3";
+const SPUB_REGISTER_CONTEXT: &[u8] = b"DRGNAME/SPUB/REGISTER/v3";
 const UPDATE_CONTEXT: &[u8] = b"DRGDIR/UPDATE/v3";
 
 #[derive(Deserialize)]
@@ -505,11 +762,28 @@ fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String>
             crate::bushel_host::digest50(b"solana-squared.fmd-detect-tag/v1", &[&job.scope, &job.payment])[..32]
                 .try_into()
                 .expect("32 bytes");
+        let mut slots = vec![RoutedCapSlot::ShieldedPay { mlkem1024_ek_digest, fmd_detect_tag, pool_home }];
+        if job.solana != [0u8; 32] {
+            slots.push(RoutedCapSlot::ExternalChainVoucher {
+                chain_id: 501,
+                scheme_tag: 1,
+                external_addr: job.solana,
+                vk_digest: [0u8; 32],
+            });
+        }
+        if job.account != [0u8; 32] {
+            slots.push(RoutedCapSlot::ExternalChainVoucher {
+                chain_id: 501,
+                scheme_tag: 2,
+                external_addr: job.account,
+                vk_digest: [0u8; 32],
+            });
+        }
         let living = LivingPrincipalRecord {
             record_seq,
             principal_pin: pin,
             edge_label: None,
-            slots: vec![RoutedCapSlot::ShieldedPay { mlkem1024_ek_digest, fmd_detect_tag, pool_home }],
+            slots,
         };
         let sealed = seal_living_record(&enc_key, &job.scope, &name_key, mode_tag, slot, expiry, &living, nonce)
             .map_err(|_| "Failed to seal living directory record.")?;
@@ -524,26 +798,30 @@ fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String>
                 .try_into()
                 .expect("32 bytes");
 
-        let locator_msg = match meta.toprf_key_commit.as_deref().filter(|_| mode_tag >= 2) {
-                Some(top_hex) => {
-                    let top = bytes::<50>("toprfKeyCommit", top_hex)?;
-                    Some(dir_hash(&[
-                        b"DRGDIR/REGISTER/v3",
-                        &home,
-                        &top,
-                        &name_key,
-                        &[mode_tag],
-                        &pin,
-                        &ct_digest,
-                        &hdr.blob_digest,
-                        &expiry.to_le_bytes(),
-                        &fee_nf,
-                    ]))
-                }
-                None => None,
-            };
-        let (ctx, msg) = if record_seq == 1 {
-            (OWNER_CONTEXT, reg_msg)
+        let top = match meta.toprf_key_commit.as_deref() {
+            Some(top_hex) => bytes::<50>("toprfKeyCommit", top_hex)?,
+            None => [0u8; 50],
+        };
+        let reg_statement = dir_hash(&[
+            b"DRGDIR/REGISTER/v3",
+            &home,
+            &top,
+            &name_key,
+            &[mode_tag],
+            &pin,
+            &ct_digest,
+            &hdr.blob_digest,
+            &expiry.to_le_bytes(),
+            &fee_nf,
+        ]);
+        let locator_msg = (mode_tag >= 2 && meta.toprf_key_commit.is_some()).then_some(reg_statement);
+        let (ctx, msg, statement) = if record_seq == 1 {
+            if mode_tag == 1 {
+                // NotarylessJudge Mode 1 (ScopedPublic): owner signs Registration::statement under SPUB_REGISTER_CONTEXT.
+                (SPUB_REGISTER_CONTEXT, reg_statement, reg_statement)
+            } else {
+                (OWNER_CONTEXT, reg_msg, reg_statement)
+            }
         } else {
             let upd_msg = dir_hash(&[
                 UPDATE_CONTEXT,
@@ -555,7 +833,7 @@ fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String>
                 &hdr.blob_digest,
                 &expiry.to_le_bytes(),
             ]);
-            (UPDATE_CONTEXT, upd_msg)
+            (UPDATE_CONTEXT, upd_msg, upd_msg)
         };
 
         let sig = dsig_mldsa::ml_dsa_sign_deterministic(&sk, &msg, ctx)
@@ -567,21 +845,31 @@ fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String>
         wire_sig.extend_from_slice(&pk);
         wire_sig.extend_from_slice(&sig);
         if let Some(scope) = opening {
-            wire_sig.extend_from_slice(&scope.prove(&msg));
+            // NotarylessJudge Mode 0 (ScopedSecret) verifies scope opening on Registration::statement under SSEC_REGISTER_CONTEXT.
+            wire_sig.extend_from_slice(&scope.prove(&reg_statement));
         }
 
         let evaluation = evaluated.as_ref().and_then(|r| r.evaluation.as_ref());
-        let lease = if let Some(token) = evaluation.and_then(|e| e.global.as_ref()).filter(|_| record_seq == 1) {
+        let attestation = if let Some(token) = evaluation.and_then(|e| e.global.as_ref()).filter(|_| record_seq == 1) {
+            Some(hex::encode(token.authorize(&locator_msg.ok_or(BAD)?).map_err(|_| BAD)?))
+        } else {
+            None
+        };
+        let lease = if let Some(att) = attestation.as_deref() {
             // Match the tagged struct field order of names::v2::Op.
             #[derive(serde::Serialize)]
-            struct Register {
+            struct Register<'a> {
                 op: &'static str,
                 record: String,
                 signature: String,
-                attestation: String,
+                attestation: &'a str,
             }
-            let op = Register { op: "register", record: hex::encode(&sealed), signature: hex::encode(&wire_sig),
-                attestation: hex::encode(token.authorize(&locator_msg.ok_or(BAD)?).map_err(|_| BAD)?) };
+            let op = Register {
+                op: "register",
+                record: hex::encode(&sealed),
+                signature: hex::encode(&wire_sig),
+                attestation: att,
+            };
             let mut raw = b"DRGNAM02".to_vec();
             raw.extend(serde_json::to_vec(&op).map_err(|_| BAD)?);
             let (id, parts) = oblivious_naming::forced::lease_upload(&raw).ok_or(BAD)?;
@@ -589,6 +877,8 @@ fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String>
         } else { None };
         serde_json::to_vec(&json!({
             "leaseUpload": lease,
+            "attestation": attestation,
+            "statement": hex::encode(statement),
             "webTag": evaluation.and_then(|e| e.web_tag).map(hex::encode),
             "record": hex::encode(&sealed),
             "signature": hex::encode(&wire_sig),

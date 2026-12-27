@@ -99,17 +99,19 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::fission_lob::personal;
     use super::super::venue_circuit::general::{DEALER_SHAPE, LADDER_SHAPE};
     use super::closing::credential_door::{ACT_SHAPE, CRED_CHILD_SHAPE, WORD_SHAPE};
+    use super::closing::directory::BOUND_SHAPE_NAMES;
     SHAPES.iter().chain(&ROOMS).chain(&[
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
-        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, WALLET_AUTHORITY,
+        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move",
         super::contract::PLAIN, super::contract::BETTER,
-    ])
+    ]).chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain(super::super::bounty::port::BOOKS.iter().flat_map(|name| {
             let dir = std::path::Path::new("kernel_bounty");
             [dir.join(format!("{name}.semstate")), dir.join(name).join("verifier.desc")]
         }))
-        .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
+        .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()])
+        .collect()
 }
 
 /// Those that [`Keys::read`] takes where they are there, of the directory of all programs `dir`. The digest of its keys, which a network's manifest names, is of them too:

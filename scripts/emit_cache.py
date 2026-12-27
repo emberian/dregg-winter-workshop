@@ -256,7 +256,7 @@ COMMANDS = {
     "panzk/recorded-lob-personal": "b8fd124cf40508dd3553ec72",
     "panzk/recorded-venue-feeds": "06bb92ca5653b8687ee3f394",
     "panzk/recorded-general-venues": "7f94f7159408e7531d94b9d2",
-    "panzk/verifier-directory": "8c6664e977e8235f7466e5cd",
+    "panzk/verifier-directory": "a511bc25ff9741f7f7957778",
     "panzk/verifier-lob-personal": "bd80fd228795507bec9b6013",
     "panzk/verifier-venue-feeds": "ceb13d308ff910a45b02f9b0",
     "panzk/verifier-general-venues": "a1a6fee63ca710f3e1ea2647",

@@ -1163,12 +1163,12 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
   assert.equal(entry.seq, "2");
   assert.equal(approvedReq.name.v2.slot, "7");
   assert.equal(approvedReq.name.v2.expiry, "900");
-  assert.equal(approvedReq.name.v2.toprfKeyCommit, undefined);
+  assert.equal(approvedReq.name.v2.toprfKeyCommit, "55".repeat(50));
   assert.deepEqual(submitted, { op: "register", record: "deadbeef", signature: "cafebabe", attestation: null });
   assert.match(entry.detail, /@1{64}\/alice/);
   submitted = null;
   await assert.rejects(ledger.takeName("alice", { mode: "scoped_secret", salt: "42".repeat(32), proof: "aa" }), /own proof/);
-  await assert.rejects(ledger.takeName("alice", { mode: "global_handle" }), /paid L1/);
+  await assert.rejects(ledger.takeName("alice", { mode: "global_handle" }), /blind committee evaluation/);
   assert.equal(submitted, null);
   await ledger.takeName("alice", { mode: "web_attested", recordSeq: 2n, proveWeb: async (challenge, record) => {
     assert.equal(challenge, "33".repeat(32));
@@ -1857,4 +1857,156 @@ test("a confirmed SOL deposit without verified credit retains its signature and 
   await assert.rejects(ledger.deposit(1n, { publicKey: ME, sign: async tx => tx }), /Solana confirmed/);
   const [last] = await ledger.activity();
   assert.deepEqual([sends, last.signature, last.status], [1, "deposited", "unconfirmed"]);
+});
+
+
+test("takeName v2 global_handle pays directly from Solana² L2 balance via What::DirectoryLease without window.solana", async () => {
+  const dirKey = "ab".repeat(32), treasury = "47".repeat(32), committee = "55".repeat(50), statement = "ef".repeat(50), ownerPin = "11".repeat(32);
+  const net = {
+    batches: 2,
+    state: { venueProofs: [{ venue: "directoryV2", address: dirKey, proofMode: "l1_proof" }] },
+  };
+  const { wallet, store } = played(net);
+  let balance = "9000000", quoteLamports = "1000000", submitError = null, changeObj = null, isBound = true;
+  let foundResult = { name: "alice", account: HERE, solana: ME, owner: ownerPin, changes: "1", petname: null, warning: null };
+  const updateCalls = [], submitted = [], offered = [];
+  wallet.network = async () => ({ ...network, oneTime: true, proved: true });
+  wallet.directoryQuote = async () => ({
+    committee, total: 3, threshold: 2, nextSlot: "7", slot: "9",
+    web: false, treasury, lamports: quoteLamports, slots: "1000", graceSlots: "24", bound: isBound,
+  });
+  const baseCall = wallet.core.call;
+  wallet.core.call = r => r.verifyAccount ? { mine: true, held: null, plain: false, nonce: "3", commitment: h(50), under: h(32), lamports: balance } : baseCall(r);
+  const hash = (tag, ...data) => Buffer.from(turboshake256(Buffer.concat([Buffer.from(tag), ...data]), { D: 31, dkLen: 32 }));
+  const header = Buffer.alloc(340);
+  header[0] = 1; header[1] = 2; header.writeBigUInt64LE(7n, 4); header.writeBigUInt64LE(1n, 62); header.writeBigUInt64LE(1009n, 70);
+  header.fill(0x11, 78, 110);
+  const record = header.toString("hex"), signature = "02", attestation = "aa".repeat(16);
+  const body = Buffer.from("DRGNAM02" + JSON.stringify({ op: "register", record, signature, attestation })), idx = Buffer.of(0, 0);
+  const manifest = Buffer.concat([Buffer.from("DRGNFRM2"), hash("DRGNAME/UPLOAD-PART/v1", idx, body)]);
+  const id = hash("DRGNAME/UPLOAD/v1", manifest);
+  const part = Buffer.concat([Buffer.from("DRGNFRP1"), id, idx, body]);
+  const leaseUpload = { id: id.toString("hex"), parts: [manifest.toString("hex"), part.toString("hex")] };
+  wallet.approveEvaluatedName = async (request, ev) => {
+    assert.equal(ev.committee, committee);
+    assert.equal(request.name.v2.expiry, "1009");
+    assert.equal(request.name.v2.toprfKeyCommit, committee);
+    return {
+      v2: {
+        record, signature, attestation, statement, leaseUpload,
+        nameKey: "00".repeat(50), principalPin: ownerPin,
+      },
+    };
+  };
+  wallet.approve = async req => {
+    assert.ok(req.update, "direct lease must approve an update request");
+    updateCalls.push(req.update);
+    return {
+      from: HERE,
+      auth: ["bb".repeat(32)],
+      change: changeObj,
+      until: "73",
+      tx: "cc".repeat(32),
+    };
+  };
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (p === "/names/v2") {
+      return Response.json({
+        ok: {
+          account: null, key_hex: dirKey, root_hex: "", letters_chain_hex: "", letters: "0", names: 0, private: false, studio_hex: "", doors_hex: "",
+          ...(isBound ? { boundFrame: { directory: "01".repeat(32), meta: "02".repeat(32), studio: "03".repeat(32), doors: "04".repeat(32), config: "05".repeat(32), authority: "06".repeat(32), dirAuthority: "07".repeat(32), credShape: "08".repeat(32), editPin: "09".repeat(32), gatePin: "0a".repeat(32), studioPin: "0b".repeat(32), mailRoot: "00".repeat(32), v2Chain: "0c".repeat(32), liveCount: "0", nextFree: "1", metaSlot: "9", mailCount: "0", graceSlots: "24" } } : {}),
+          v2: {
+            scope: "44".repeat(32), nextSlot: "7",
+            lease: { treasury: Array(32).fill(0x47), lamports: "1000000", slots: "1000", graceSlots: "24" },
+            toprfKeyCommit: committee, dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32),
+          },
+        },
+      });
+    }
+    if (p === "/names/v2/submit") {
+      const parsed = JSON.parse(init.body);
+      submitted.push(parsed);
+      if (submitError) return submitError();
+      net.batches++;
+      return Response.json({ ok: { seq: net.batches - 1, promised: true } });
+    }
+    return baseFetch(url, init);
+  };
+
+  const ledger = new Ledger(wallet, { find: async () => foundResult });
+  const evaluation = { automatic: true, committee };
+
+  // 1. Happy path: signs What::DirectoryLease with fee=0, submits atomic lease_payment, verifies resolved.owner === principalPin, remembers @alice.
+  const entry = await ledger.takeName("alice", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) });
+  assert.equal(entry.status, "done");
+  assert.equal(entry.moved, "-1000000");
+  assert.equal(entry.detail, "Registered @alice.");
+  assert.equal(updateCalls.length, 1);
+  assert.equal(updateCalls[0].lamports, 1_000_000n);
+  assert.equal(updateCalls[0].fee, 0n);
+  assert.equal(updateCalls[0].maxFee, 0n);
+  assert.deepEqual(updateCalls[0].what, { directoryLease: { directory: dirKey, treasury, statement } });
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].op, "register");
+  assert.equal(submitted[0].attestation, attestation);
+  assert.equal(submitted[0].lease_payment.payer, HERE);
+  assert.equal(submitted[0].lease_payment.pay_salt_seed, updateCalls[0].salt);
+  assert.deepEqual(submitted[0].lease_payment.auth, ["bb".repeat(32)]);
+  assert.equal(submitted[0].lease_payment.change, undefined);
+  assert.equal(submitted[0].lease_payment.until, 73);
+  assert.deepEqual(store.get("names"), ["alice"]);
+  assert.equal(offered.length, 0);
+
+  // 2. Key rollover: forwards change: { next, auth } inside lease_payment.
+  changeObj = { account: HERE, next: "dd".repeat(32), auth: "ee".repeat(32) };
+  await ledger.takeName("bob", { mode: "global_handle", evaluation });
+  assert.deepEqual(submitted.at(-1).lease_payment.change, { next: "dd".repeat(32), auth: "ee".repeat(32) });
+  changeObj = null;
+
+  // 3. P1 refusal (KeyTaken): rejects cleanly, never remembers handle, does NOT offer L1 inbox.
+  submitError = () => Response.json({ error: "registration refused: KeyTaken" }, { status: 400 });
+  await assert.rejects(ledger.takeName("taken", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) }), /KeyTaken/);
+  assert.ok(!store.get("names").includes("taken"));
+  assert.equal(offered.length, 0);
+
+  // 4. W2 on bound network: L1 opts.lease is refused, and unanswered direct submit NEVER calls offerInbox!
+  await assert.rejects(
+    ledger.takeName("l1lease", { mode: "global_handle", evaluation, lease: { payer: { publicKey: ME, sign: async t => t }, treasury, lamports: 1_000_000n, slots: 1000n, save: async () => {} } }),
+    /inbox lease uploads are disabled/,
+  );
+  submitError = () => Response.json({ error: "sequencer overloaded" }, { status: 503 });
+  await assert.rejects(
+    ledger.takeName("carol", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) }),
+    /Look the name up first; if it is not yours, send again/,
+  );
+  assert.equal(offered.length, 0, "bound network must never offer L1 inbox fallback for leases");
+
+  // 4b. Non-bound legacy directory still offers validated leaseUpload on 503.
+  isBound = false;
+  await assert.rejects(ledger.takeName("carol", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) }));
+  assert.equal(offered.length, 1);
+  assert.equal(offered[0].id, leaseUpload.id);
+  isBound = true;
+  submitError = null;
+
+  // 5. W4 controls: missing/failed lookup returns "sent, not yet seen in the directory" without remembering; different owner throws!
+  foundResult = null;
+  const unseen = await ledger.takeName("unseen", { mode: "global_handle", evaluation });
+  assert.match(unseen.detail, /sent, not yet seen in the directory/);
+  assert.ok(!store.get("names").includes("unseen"));
+  foundResult = { name: "stolen", account: HERE, solana: ME, owner: "99".repeat(32), changes: "1", petname: null, warning: null };
+  await assert.rejects(ledger.takeName("stolen", { mode: "global_handle", evaluation }), /Somebody else took @stolen first/);
+  assert.ok(!store.get("names").includes("stolen"));
+  foundResult = { name: "alice", account: HERE, solana: ME, owner: ownerPin, changes: "1", petname: null, warning: null };
+
+  // 6. Pre-flight controls: insufficient balance refuses before TOPRF; mismatched certified quote refuses before signing.
+  balance = "500000";
+  const beforeUpdates = updateCalls.length;
+  await assert.rejects(ledger.takeName("broke", { mode: "global_handle", evaluation }), /at least 1000000 lamports/);
+  assert.equal(updateCalls.length, beforeUpdates);
+  balance = "9000000";
+  quoteLamports = "2000000";
+  await assert.rejects(ledger.takeName("drift", { mode: "global_handle", evaluation }), /certified directory terms changed/);
 });

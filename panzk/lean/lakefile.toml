@@ -428,3 +428,8 @@ roots = ["RvLift.Isa.Machine", "RvLift.Isa.Instr", "RvLift.Isa.Decode",
 [[lean_exe]]
 name = "ssq-relay-emit"
 root = "SsqRelayEmit"
+
+# Pinned directory edit and credential gate child books (`lake exe directory-child-emit <panzk-zkvm/artifacts/polytope_margin>`).
+[[lean_exe]]
+name = "directory-child-emit"
+root = "DirectoryChildEmit"

@@ -11,7 +11,7 @@ use oblivious_naming::{DirectoryRoot, remote::compact::CompactServer};
 use oblivious_naming::silent_preonboard::*;
 use oblivious_naming::toprf::ToprfPublicParams;
 use oblivious_naming::vpir::*;
-use panzk_zkvm::solana_squared::oblivious_directory_account as od;
+use panzk_zkvm::solana_squared::oblivious_directory_account::{self as od, Judge as _};
 use panzk_zkvm::solana_squared::note_box::NoteBox;
 use pqtr_sched::{PublishedKey, Tag};
 use serde::{Serialize, Deserialize};
@@ -19,7 +19,14 @@ use serde_json::{Value, json};
 use crate::wire::{PaidNote, ShieldedRecordWire};
 use crate::config::decode_hex_exact;
 
+use panzk_zkvm::solana_squared::step::closed::directory::Replay;
+use panzk_zkvm::solana_squared::step::closing::directory::DirectoryMeta;
+
 pub const MAGIC: &[u8; 8] = b"DRGNAM02";
+/// Minimum non-free global handle lease price on proof-settled (`L1ZkProof`) networks:
+/// Solana's 0-byte account rent-exempt minimum (`890,880` lamports) so L1 treasury exits
+/// are always claimable even into a fresh treasury account (`P4` / `D1`).
+pub const MIN_DIRECTORY_LEASE_LAMPORTS: u64 = 890_880;
 pub type Hash = [u8; 32];
 pub type Digest = [u8; 50];
 
@@ -390,11 +397,38 @@ impl Approval {
     }
 }
 
+/// Optional atomic one-time key rollover paired with a direct L2 [`LeasePayment`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseKeyChange {
+    pub next: String,
+    pub auth: String,
+}
+
+/// Atomic 2-leg `[payer, directory]` + 1-exit `StepBook` payment accompanying a direct
+/// `POST /names/v2/submit` global-handle registration (`F3` / `F6(b)`) or paid renewal (`F6(a)`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeasePayment {
+    pub payer: String,
+    pub pay_salt_seed: String,
+    pub auth: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<LeaseKeyChange>,
+    pub until: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Configure { setup: Setup, signature: String },
-    Register { record: String, signature: String, attestation: Option<String> },
+    Register {
+        record: String,
+        signature: String,
+        attestation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_payment: Option<LeasePayment>,
+    },
     Lock { lock: Lock, signature: String },
     Approve { claim: Approval },
     /// Supply the original discovery record. No destination or amount is chosen here.
@@ -486,6 +520,8 @@ struct Checked<'a> {
     top: Digest,
     registration: od::Registration,
     payload: &'a [u8],
+    max_lease_term: u64,
+    grace_slots: u64,
 }
 
 impl od::Judge for Checked<'_> {
@@ -495,11 +531,13 @@ impl od::Judge for Checked<'_> {
         (top == &self.top && *statement == r.statement(&self.home, top) && payload == self.payload)
             .then_some((r.mode, r.name_key))
     }
+    fn max_lease_term(&self) -> u64 { self.max_lease_term }
+    fn grace_slots(&self) -> u64 { self.grace_slots }
 }
 
-struct Clock;
+struct Clock(Digest);
 impl od::Judge for Clock {
-    fn home(&self) -> Digest { [0; 50] }
+    fn home(&self) -> Digest { self.0 }
     fn certified_key(&self, _: &Digest, _: &Digest, _: &[u8]) -> Option<(od::Mode, Digest)> { None }
 }
 
@@ -543,7 +581,7 @@ impl Pins {
 /// one. The bound keeps one registration from using up the numbers.
 pub const AHEAD: u64 = 1 << 32;
 
-/// How an operation came: in a batch, in a batch and through the account's queue as every first registration goes, or by L1's queue.
+/// How an operation came: in a batch, in a batch and through the account's queue as every first registration goes, by L1's queue, or directly with an atomic L2 lease payment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Came {
@@ -551,16 +589,36 @@ pub(crate) enum Came {
     Queued = 1,
     L1 = 3,
     Paid = 4,
+    DirectPaid = 5,
 }
 
 impl Came {
     fn forced(self) -> bool {
-        self != Came::Batch
+        matches!(self, Came::Queued | Came::L1 | Came::Paid)
+    }
+
+    fn paid(self) -> bool {
+        matches!(self, Came::Paid | Came::DirectPaid)
     }
 
     fn read(b: u8) -> Option<Self> {
-        [Came::Batch, Came::Queued, Came::L1, Came::Paid].into_iter().find(|c| *c as u8 == b)
+        [Came::Batch, Came::Queued, Came::L1, Came::Paid, Came::DirectPaid]
+            .into_iter()
+            .find(|c| *c as u8 == b)
     }
+}
+
+/// One executed `DirectoryEdit` transition captured for bound-key lane-18 proving.
+pub(crate) struct RecordedEdit {
+    pub before_dir: od::Directory,
+    pub after_dir: od::Directory,
+    pub before_meta: DirectoryMeta,
+    pub after_meta: DirectoryMeta,
+    pub replay: Replay,
+    pub action: od::Action,
+    /// Statement bound into `lease_paid_tx` on paid global registrations (`F3`/`F6(b)`)
+    /// or paid grace renewals (`F6(a)`).
+    pub paid_stmt: Option<Digest>,
 }
 
 #[derive(Clone)]
@@ -574,6 +632,8 @@ pub struct State {
     board: PreOnboardIncarnationBoard,
     log: Vec<(u64, Came, Arc<[u8]>)>,
     chain: Hash,
+    pub(crate) bound_v2_chain: Root,
+    pub(crate) bound_meta_slot: u64,
     pins: OnceLock<Result<(Hash, DirectoryRoot, bool), String>>,
     roster: OnceLock<Result<(u64, Option<Hash>), String>>,
     closed: Closed,
@@ -583,7 +643,7 @@ pub struct State {
 /// kept beside the state it closes. A copy of a state starts without one: it
 /// is copied to be changed.
 #[derive(Default)]
-struct Closed(std::sync::Mutex<Option<(u64, Arc<State>)>>);
+struct Closed(std::sync::Mutex<Option<(u64, bool, Arc<State>)>>);
 
 impl Clone for Closed {
     fn clone(&self) -> Self { Self::default() }
@@ -593,7 +653,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             setup: None, machine: od::Directory::genesis([0; 50], od::FORCE_WINDOW), records: vec![], next_slot: 0, locks: BTreeMap::new(),
-            approvals: BTreeMap::new(), board: Default::default(), log: vec![], chain: [0; 32], pins: OnceLock::new(), roster: OnceLock::new(), closed: Closed::default(),
+            approvals: BTreeMap::new(), board: Default::default(), log: vec![], chain: [0; 32], bound_v2_chain: step::ZERO, bound_meta_slot: 0, pins: OnceLock::new(), roster: OnceLock::new(), closed: Closed::default(),
         }
     }
 }
@@ -628,10 +688,43 @@ impl State {
     /// Includes the previous chain, slot, ingress and exact operation bytes.
     pub(crate) fn action_root(&self) -> Root { key_of(&self.chain) }
 
+    /// Canonical bound-account `DirectoryMeta` matching `DirectoryEditChild.lean`.
+    /// Note: `SealBatch` advances `machine.slot()` without mutating `DirectoryMeta`
+    /// (`metadata[0] == metadata[1]`), so `meta_slot` tracks `bound_meta_slot` (updated
+    /// on every `DirectoryEdit`, preserved across `SealBatch` per B1).
+    pub(crate) fn bound_meta(&self) -> DirectoryMeta {
+        let mut m = DirectoryMeta::of_directory(&self.machine, 0, step::ZERO, self.bound_v2_chain);
+        m.meta_slot = self.bound_meta_slot;
+        m
+    }
+
+    /// Reconstruct the pinned certifying TOPRF receipt-key roster from `self.setup`.
+    pub(crate) fn receipt_roster(&self) -> Result<od::ReceiptRoster, String> {
+        let Some(setup) = self.setup.as_ref() else {
+            return Ok(od::ReceiptRoster::EMPTY);
+        };
+        let Some(params) = setup.committee()? else {
+            return Ok(od::ReceiptRoster::EMPTY);
+        };
+        if !params.certifies() {
+            return Ok(od::ReceiptRoster::EMPTY);
+        }
+        od::ReceiptRoster::from_params(&params)
+            .ok_or_else(|| "invalid certifying TOPRF receipt roster".into())
+    }
+
     /// Proposer, member, script replay and snapshot restoration all use
     /// this path. Only a checked candidate becomes the live machine.
-    fn step(&mut self, judge: &impl od::Judge, action: &od::Action) -> Result<Option<od::Receipt>, String> {
-        let replay = panzk_zkvm::solana_squared::step::closed::directory::Replay::new(&self.machine, judge, action)?;
+    fn step_recorded(
+        &mut self,
+        judge: &impl od::Judge,
+        action: &od::Action,
+        paid_stmt: Option<Digest>,
+        edits: &mut Vec<RecordedEdit>,
+    ) -> Result<Option<od::Receipt>, String> {
+        let before_dir = self.machine.clone();
+        let before_meta = self.bound_meta();
+        let replay = Replay::new(&self.machine, judge, action)?;
         #[cfg(test)]
         let replay = {
             let mut replay = replay;
@@ -643,108 +736,333 @@ impl State {
             }
             replay
         };
-        let (after, receipt) = replay.verify()?;
-        self.machine = after;
-        Ok(receipt)
+        let is_seal = matches!(action, od::Action::SealBatch(_));
+        if !is_seal {
+            let edit_dg: Option<Root> = {
+                let (_, opening) = replay.opening()?;
+                (opening.len() == 28).then(|| opening[16..20].try_into().unwrap())
+            };
+            let mut next_dir = before_dir.clone();
+            let receipt = next_dir.step(judge, action).map_err(err)?;
+            if let Some(dg) = edit_dg {
+                self.bound_v2_chain = step::h(self.bound_v2_chain, dg);
+            }
+            self.machine = next_dir;
+            self.bound_meta_slot = self.machine.slot();
+            let after_meta = self.bound_meta();
+            edits.push(RecordedEdit {
+                before_dir,
+                after_dir: self.machine.clone(),
+                before_meta,
+                after_meta,
+                replay,
+                action: action.clone(),
+                paid_stmt,
+            });
+            Ok(receipt)
+        } else {
+            let (after, receipt) = replay.verify()?;
+            self.machine = after;
+            Ok(receipt)
+        }
+    }
+
+    fn step(&mut self, judge: &impl od::Judge, action: &od::Action) -> Result<Option<od::Receipt>, String> {
+        let mut ignored = Vec::new();
+        self.step_recorded(judge, action, None, &mut ignored)
     }
 
     pub fn expires(&self, slot: u64) -> bool {
-        self.records.iter().any(|b| header(b).is_ok_and(|h| h.mode_tag == 2 && h.lease_expiry <= slot))
+        let prev = self.machine.slot();
+        self.records.iter().any(|b| header(b).is_ok_and(|h| h.mode_tag == 2 && prev < h.lease_expiry && h.lease_expiry <= slot))
     }
 
-    fn advance(&mut self, slot: u64) -> Result<(), String> {
+    fn advance_recorded(&mut self, scope: &Hash, slot: u64, edits: &mut Vec<RecordedEdit>) -> Result<(), String> {
         self.board.advance_clock(slot).map_err(err)?;
         // A second action or seal at this slot has no new expiry to process.
         if self.machine.slot() == slot { return Ok(()); }
-        self.step(&Clock, &od::Action::AdvanceClock(slot))?;
-        self.records.retain(|b| header(b).is_ok_and(|h| self.machine.entry(&h.name_key).is_some()));
+        self.step_recorded(&Clock(home(scope)), &od::Action::AdvanceClock(slot), None, edits)?;
         Ok(())
     }
 
-    fn register(&mut self, scope: &Hash, payload: &[u8], came: Came, record: &str, sig: &str,
-                claim: Option<&Approval>, attest: Option<&str>) -> Result<(), String> {
+    fn advance(&mut self, scope: &Hash, slot: u64) -> Result<(), String> {
+        let mut ignored = Vec::new();
+        self.advance_recorded(scope, slot, &mut ignored)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        scope: &Hash,
+        payload: &[u8],
+        came: Came,
+        record: &str,
+        sig: &str,
+        claim: Option<&Approval>,
+        attest: Option<&str>,
+        bound_mode: bool,
+        edits: &mut Vec<RecordedEdit>,
+    ) -> Result<(), String> {
         let forced = came.forced();
+        let paid = came.paid();
         let raw = hex::decode(record).map_err(err)?;
         let h = header(&raw)?;
-        let at = if h.record_seq == 1 { self.records.len() } else {
-            self.records.iter().position(|b| header(b).is_ok_and(|r| r.name_key == h.name_key)).ok_or("no such registration")?
-        };
-        let slot = if h.record_seq == 1 { self.next_slot } else { header(&self.records[at])?.slot_idx };
-        // What L1 ordered was sealed before the names of the batches since: it may be ahead of the next slot, and the slots in between stay empty.
-        let ahead = matches!(came, Came::L1 | Came::Paid) && h.record_seq == 1 && h.slot_idx.checked_sub(slot).is_some_and(|n| n <= AHEAD);
-        // A duplicate ordered by L1 still earns a committed refusal receipt,
-        // even if another upload has already occupied its proposed slot.
-        let occupied = forced && self.machine.entry(&h.name_key).is_some();
-        if h.slot_idx != slot && !ahead && !occupied { return Err("seal for the current registration slot".into()); }
         let setup = self.setup.as_ref().ok_or("no directory setup")?;
         if h.mode_tag >= 2 && setup.params.is_empty() { return Err("missing TOPRF committee".into()); }
         let top = bytes(&setup.toprf_key_commit)?;
         let r = registration(scope, &raw, claim.map(|c| &c.nf))?;
-        if h.record_seq == 1 {
+        if bound_mode && r.mode == od::Mode::WebAttested {
+            return Err("WebAttested (mode 3) registrations are refused on L1ZkProof directories".into());
+        }
+        let max_lease_term = setup.lease.as_ref().map_or(0, |l| l.slots);
+        let grace_slots = setup.lease.as_ref().map_or(0, |l| l.grace_slots);
+        let existing_pos = self.records.iter().position(|b| header(b).is_ok_and(|x| x.name_key == h.name_key));
+        let old_entry = self.machine.entry_raw(&r.name_key).cloned();
+        let is_replacement = claim.is_none()
+            && r.mode == od::Mode::GlobalHandle
+            && h.record_seq > 1
+            && attest.is_some()
+            && old_entry.as_ref().is_some_and(|old| {
+                old.seq.checked_add(1) == Some(h.record_seq)
+                    && self.machine.is_lapsed_global(old, grace_slots)
+            });
+        let is_registration = h.record_seq == 1 || is_replacement;
+
+        let at = if h.record_seq == 1 {
+            self.records.len()
+        } else {
+            existing_pos.ok_or("no such registration")?
+        };
+        let slot = if h.record_seq == 1 {
+            self.next_slot
+        } else {
+            header(&self.records[at])?.slot_idx
+        };
+        // What L1 ordered was sealed before the names of the batches since: it may be ahead of the next slot, and the slots in between stay empty.
+        let ahead = matches!(came, Came::L1 | Came::Paid)
+            && h.record_seq == 1
+            && h.slot_idx.checked_sub(slot).is_some_and(|n| n <= AHEAD);
+        // A duplicate ordered by L1 still earns a committed refusal receipt,
+        // even if another upload has already occupied its proposed slot.
+        let occupied = forced && self.machine.entry_raw(&h.name_key).is_some();
+        if h.slot_idx != slot && !ahead && !occupied {
+            return Err("seal for the current registration slot".into());
+        }
+
+        let dir_home = home(scope);
+        let lease_policy = setup.lease.as_ref().map_or(od::LeasePolicy::DISABLED, |l| od::LeasePolicy {
+            treasury: key_of(&l.treasury),
+            price: l.lamports,
+            max_term: l.slots,
+            grace_slots: l.grace_slots,
+        });
+        let roster = self.receipt_roster()?;
+        let notaryless = od::NotarylessJudge::with_lease_and_roster(dir_home, lease_policy, roster);
+
+        if is_registration {
             use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
             let message = registration_message(scope, &raw, claim.map(|c| &c.nf));
-            let (owner, opening) = sig.split_at_checked(2 * (MLDSA44_PK_LEN + MLDSA44_SIG_LEN))
-                .ok_or("short principal signature")?;
-            owner_signed(&r.owner_pin, &message, owner)?;
-            if h.mode_tag < 2 {
-                if !oblivious_naming::living::ScopeOpening::verify(h.mode_tag, &r.owner_pin, &r.name_key,
-                    &message, &hex::decode(opening).map_err(err)?) {
-                    return Err("the scope does not authorize this name".into());
+            let stmt = r.statement(&dir_home, &top);
+            let mut notaryless_payload: Option<Vec<u8>> = None;
+
+            if let Some(c) = claim {
+                let (owner, opening) = sig
+                    .split_at_checked(2 * (MLDSA44_PK_LEN + MLDSA44_SIG_LEN))
+                    .ok_or("short principal signature")?;
+                owner_signed(&r.owner_pin, &message, owner)?;
+                if !opening.is_empty() {
+                    return Err("unexpected scoped opening".into());
                 }
-            } else if !opening.is_empty() {
-                return Err("unexpected scoped opening".into());
+                if h.mode_tag != 3 || h.name_key != bytes(&c.name_key)? || h.owner_principal_commit != c.principal || h.record_seq != 1 {
+                    return Err("not the approved name and owner".into());
+                }
+            } else {
+                match r.mode {
+                    od::Mode::ScopedSecret => {
+                        if attest.is_some() { return Err("unexpected locator attestation".into()); }
+                        if paid { return Err("only global handles take a lease payment".into()); }
+                        let (owner, opening) = sig
+                            .split_at_checked(2 * (MLDSA44_PK_LEN + MLDSA44_SIG_LEN))
+                            .ok_or("short principal signature")?;
+                        owner_signed(&r.owner_pin, &message, owner)?;
+                        let opening_bytes = hex::decode(opening).map_err(err)?;
+                        if opening_bytes.len() == MLDSA44_PK_LEN + MLDSA44_SIG_LEN {
+                            let (ssec_pk, ssec_sig) = opening_bytes.split_at(MLDSA44_PK_LEN);
+                            let cand = od::NotarylessJudge::encode_scoped_secret(ssec_pk, ssec_sig);
+                            if notaryless.certifies(&top, &r, &cand) {
+                                notaryless_payload = Some(cand);
+                            }
+                        }
+                        if notaryless_payload.is_none() {
+                            if bound_mode {
+                                return Err("scoped secret registration failed NotarylessJudge over Registration::statement".into());
+                            }
+                            if !oblivious_naming::living::ScopeOpening::verify(0, &r.owner_pin, &r.name_key, &message, &opening_bytes) {
+                                return Err("the scope does not authorize this name".into());
+                            }
+                        }
+                    }
+                    od::Mode::ScopedPublic => {
+                        if attest.is_some() { return Err("unexpected locator attestation".into()); }
+                        if paid { return Err("only global handles take a lease payment".into()); }
+                        let raw_sig = hex::decode(sig).map_err(err)?;
+                        if raw_sig.len() == MLDSA44_PK_LEN + MLDSA44_SIG_LEN + 50 {
+                            let (pk, rest) = raw_sig.split_at(MLDSA44_PK_LEN);
+                            let (spub_sig, path_slice) = rest.split_at(MLDSA44_SIG_LEN);
+                            let path: Digest = path_slice.try_into().unwrap();
+                            let cand = od::NotarylessJudge::encode_scoped_public(pk, spub_sig, &path);
+                            if oblivious_naming::principal_pin(pk) == r.owner_pin
+                                && notaryless.certifies(&top, &r, &cand)
+                            {
+                                notaryless_payload = Some(cand);
+                            }
+                        }
+                        if notaryless_payload.is_none() {
+                            if bound_mode {
+                                return Err("scoped public registration failed NotarylessJudge over Registration::statement".into());
+                            }
+                            let (owner, opening) = sig
+                                .split_at_checked(2 * (MLDSA44_PK_LEN + MLDSA44_SIG_LEN))
+                                .ok_or("short principal signature")?;
+                            owner_signed(&r.owner_pin, &message, owner)?;
+                            if !oblivious_naming::living::ScopeOpening::verify(
+                                1,
+                                &r.owner_pin,
+                                &r.name_key,
+                                &message,
+                                &hex::decode(opening).map_err(err)?,
+                            ) {
+                                return Err("the scope does not authorize this name".into());
+                            }
+                        }
+                    }
+                    od::Mode::GlobalHandle => {
+                        let (owner, opening) = sig
+                            .split_at_checked(2 * (MLDSA44_PK_LEN + MLDSA44_SIG_LEN))
+                            .ok_or("short principal signature")?;
+                        owner_signed(&r.owner_pin, &message, owner)?;
+                        if !opening.is_empty() {
+                            return Err("unexpected scoped opening".into());
+                        }
+                        let fee = setup.lease.as_ref().ok_or("global leases disabled")?;
+                        if !paid || h.lease_expiry <= self.machine.slot()
+                            || h.lease_expiry - self.machine.slot() > fee.slots
+                        {
+                            return Err("global lease requires a paid lease payment and a bounded term".into());
+                        }
+                        let token = hex::decode(attest.ok_or("missing blind evaluation token")?).map_err(err)?;
+                        let params = setup.committee()?.ok_or("no issuance committee")?;
+                        if !oblivious_naming::toprf::GlobalToken::verify(&params, &r.name_key, &stmt, &token) {
+                            return Err("invalid global lease token".into());
+                        }
+                        let cand = od::NotarylessJudge::encode_global_handle(&token);
+                        if !notaryless.certifies(&top, &r, &cand) {
+                            return Err("global handle failed NotarylessJudge DRGCER04 verification".into());
+                        }
+                        notaryless_payload = Some(cand);
+                    }
+                    od::Mode::WebAttested => {
+                        let (owner, opening) = sig
+                            .split_at_checked(2 * (MLDSA44_PK_LEN + MLDSA44_SIG_LEN))
+                            .ok_or("short principal signature")?;
+                        owner_signed(&r.owner_pin, &message, owner)?;
+                        if !opening.is_empty() {
+                            return Err("unexpected scoped opening".into());
+                        }
+                        let proof: WebProof = serde_json::from_str(attest.ok_or("missing web proof")?).map_err(err)?;
+                        proof.verify(setup, &r.name_key, &stmt)?;
+                    }
+                }
             }
-        }
-        if let Some(c) = claim {
-            if h.mode_tag != 3 || h.name_key != bytes(&c.name_key)? || h.owner_principal_commit != c.principal || h.record_seq != 1 {
-                return Err("not the approved name and owner".into());
-            }
-        } else if r.mode == od::Mode::WebAttested {
-            let msg = r.statement(&home(scope), &top);
-            let proof: WebProof = serde_json::from_str(attest.ok_or("missing web proof")?).map_err(err)?;
-            proof.verify(setup, &r.name_key, &msg)?;
-        } else if r.mode == od::Mode::GlobalHandle && h.record_seq == 1 {
-            let fee = setup.lease.as_ref().ok_or("global leases disabled")?;
-            if came != Came::Paid || h.lease_expiry <= self.machine.slot()
-                || h.lease_expiry - self.machine.slot() > fee.slots {
-                return Err("global lease requires a paid L1 manifest and a bounded term".into());
-            }
-            let token = hex::decode(attest.ok_or("missing blind evaluation token")?).map_err(err)?;
-            let params = setup.committee()?.ok_or("no issuance committee")?;
-            if !oblivious_naming::toprf::GlobalToken::verify(&params, &r.name_key, &r.statement(&home(scope), &top), &token) {
-                return Err("invalid global lease token".into());
-            }
-        } else if attest.is_some() {
-            return Err("unexpected locator attestation".into());
-        }
-        let judge = Checked { home: home(scope), top, registration: r.clone(), payload };
-        if forced {
-            if h.record_seq != 1 { return Err("only a registration can be forced".into()); }
-            let f = od::Forced { enqueued_slot: self.machine.slot(), of: r, payload_digest: od::Forced::digest(payload) };
-            self.step(&judge, &od::Action::EnqueueForced(f))?;
-            if self.step(&judge, &od::Action::DrainForced(payload.to_vec()))?.is_some() {
+
+            let paid_stmt = (paid && r.mode == od::Mode::GlobalHandle).then_some(stmt);
+            let check_receipt = |this: &mut Self, edits: &mut Vec<RecordedEdit>| -> Result<bool, String> {
+                if let Some(nl_bytes) = notaryless_payload {
+                    if forced {
+                        let f = od::Forced { enqueued_slot: this.machine.slot(), of: r.clone(), payload_digest: od::Forced::digest(&nl_bytes) };
+                        this.step_recorded(&notaryless, &od::Action::EnqueueForced(f, nl_bytes.clone(), paid), paid_stmt, edits)?;
+                        if this.step_recorded(&notaryless, &od::Action::DrainForced(nl_bytes), None, edits)?.is_some() {
+                            return Ok(true);
+                        }
+                    } else {
+                        this.step_recorded(&notaryless, &od::Action::Register(r.clone(), nl_bytes, paid), paid_stmt, edits)?;
+                    }
+                } else {
+                    let judge = Checked { home: dir_home, top, registration: r.clone(), payload, max_lease_term, grace_slots };
+                    if forced {
+                        let f = od::Forced { enqueued_slot: this.machine.slot(), of: r.clone(), payload_digest: od::Forced::digest(payload) };
+                        this.step_recorded(&judge, &od::Action::EnqueueForced(f, payload.to_vec(), paid), paid_stmt, edits)?;
+                        if this.step_recorded(&judge, &od::Action::DrainForced(payload.to_vec()), None, edits)?.is_some() {
+                            return Ok(true);
+                        }
+                    } else {
+                        this.step_recorded(&judge, &od::Action::Register(r.clone(), payload.to_vec(), paid), paid_stmt, edits)?;
+                    }
+                }
+                Ok(false)
+            };
+
+            if check_receipt(self, edits)? {
                 // Keep the refusal in the account and replay log. It does
                 // not consume a record slot or publish a living row.
                 return Ok(());
             }
-            if occupied { return Err("inconsistent directory key index".into()); }
-        } else if h.record_seq == 1 {
-            self.step(&judge, &od::Action::Register(r, payload.to_vec()))?;
-        } else {
-            let old = self.machine.entry(&r.name_key).ok_or("unknown living record")?;
-            if old.mode == od::Mode::GlobalHandle && r.lease_expiry != old.lease_expiry {
-                return Err("an owner update cannot change a paid lease".into());
+            if is_replacement {
+                self.records[at] = raw;
+            } else {
+                if occupied && !self.machine.is_lapsed_global(old_entry.as_ref().unwrap(), grace_slots) {
+                    return Err("inconsistent directory key index".into());
+                }
+                if let Some(pos) = existing_pos {
+                    self.records[pos] = raw;
+                } else {
+                    self.next_slot = h.slot_idx.checked_add(1).ok_or("no more record slots")?;
+                    self.records.push(raw);
+                }
             }
-            if old.mode != r.mode { return Err("cannot change the name mode".into()); }
-            // The account checks the signer against the stored pin before installing the signed replacement.
-            self.step(&judge, &od::Action::Update(update(scope, &raw)?, hex::decode(sig).map_err(err)?))?;
+            return Ok(());
         }
-        if h.record_seq == 1 {
-            self.next_slot = h.slot_idx.checked_add(1).ok_or("no more record slots")?;
-            self.records.push(raw);
-        } else {
-            self.records[at] = raw;
+
+        // Update or F6(a) paid grace renewal (`h.record_seq > 1` and not a post-grace replacement).
+        if forced {
+            return Err("only a registration can be forced".into());
         }
+        if r.mode == od::Mode::WebAttested {
+            let msg = r.statement(&dir_home, &top);
+            let proof: WebProof = serde_json::from_str(attest.ok_or("missing web proof")?).map_err(err)?;
+            proof.verify(setup, &r.name_key, &msg)?;
+        } else if attest.is_some() {
+            return Err("name is still active or within its grace window and cannot be replaced yet".into());
+        }
+        let old = old_entry.ok_or("unknown living record")?;
+        if old.mode != r.mode {
+            return Err("cannot change the name mode".into());
+        }
+        if old.mode == od::Mode::GlobalHandle {
+            if paid {
+                let fee = setup.lease.as_ref().ok_or("global leases disabled")?;
+                if self.machine.slot() > old.lease_expiry.saturating_add(grace_slots)
+                    || r.lease_expiry <= self.machine.slot()
+                    || r.lease_expiry > self.machine.slot().saturating_add(fee.slots)
+                {
+                    return Err("global renewal requires an active or in-grace handle and a bounded term".into());
+                }
+            } else {
+                if old.lease_expiry <= self.machine.slot() {
+                    return Err("cannot update an expired global handle without a paid renewal".into());
+                }
+                if r.lease_expiry != old.lease_expiry {
+                    return Err("an owner update cannot change a paid lease".into());
+                }
+            }
+        } else if paid {
+            return Err("only global handles take a lease payment".into());
+        }
+        let upd = update(scope, &raw)?;
+        let paid_stmt = paid.then(|| upd.digest(&dir_home));
+        // The account checks the signer against the stored pin before installing the signed replacement.
+        self.step_recorded(&notaryless, &od::Action::Update(upd, hex::decode(sig).map_err(err)?, paid), paid_stmt, edits)?;
+        self.records[at] = raw;
         Ok(())
     }
 
@@ -752,11 +1070,26 @@ impl State {
     /// submits the returned payout in the very same draft.
     pub(crate) fn apply(&mut self, scope: &Hash, authority: &Hash, slot: u64, payload: &[u8], came: Came)
         -> Result<Option<(Lock, ShieldedRecordWire)>, String> {
+        let mut ignored = Vec::new();
+        self.apply_recorded(scope, authority, slot, payload, came, false, &mut ignored)
+    }
+
+    /// Execute on a private copy and record every `DirectoryEdit` step for bound-key proving.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_recorded(
+        &mut self,
+        scope: &Hash,
+        authority: &Hash,
+        slot: u64,
+        payload: &[u8],
+        came: Came,
+        bound_mode: bool,
+        edits: &mut Vec<RecordedEdit>,
+    ) -> Result<Option<(Lock, ShieldedRecordWire)>, String> {
         let forced = came.forced();
         let op = Op::decode(payload)?;
         if op.encode() != payload { return Err("non-canonical directory operation".into()); }
         if forced && !matches!(op, Op::Register { .. }) { return Err("not a registration".into()); }
-        self.advance(slot)?;
         let mut payout = None;
         match op {
             Op::Configure { setup, signature } => {
@@ -770,6 +1103,12 @@ impl State {
                         || committee.as_ref().is_none_or(|p| !p.certifies()) {
                         return Err("a global lease requires a treasury, positive fee, term and threshold TOPRF receipt keys".into());
                     }
+                    if bound_mode && lease.lamports < MIN_DIRECTORY_LEASE_LAMPORTS {
+                        return Err(format!(
+                            "global lease price ({}) must be at least {MIN_DIRECTORY_LEASE_LAMPORTS} lamports on L1ZkProof",
+                            lease.lamports
+                        ));
+                    }
                 }
                 let epoch = committee.map_or(0, |p| p.epoch());
                 if setup.schedules.len() > 128 || setup.threshold > setup.schedules.len()
@@ -781,15 +1120,35 @@ impl State {
                         return Err("bad release seat".into());
                     }
                 }
-                self.machine = od::Directory::genesis(bytes(&setup.toprf_key_commit)?, od::FORCE_WINDOW);
-                self.machine.epoch = epoch;
-                self.advance(slot)?;
+                let top = bytes(&setup.toprf_key_commit)?;
+                if self.machine.toprf_key() != &top || self.machine.epoch != epoch {
+                    if bound_mode {
+                        return Err("directory setup TOPRF commitment or epoch differs from genesis bound directory".into());
+                    }
+                    self.machine = od::Directory::genesis(top, od::FORCE_WINDOW);
+                    self.machine.epoch = epoch;
+                    self.bound_v2_chain = step::ZERO;
+                    self.bound_meta_slot = 0;
+                }
                 self.setup = Some(setup);
                 self.roster.take();
+                if !bound_mode {
+                    self.advance_recorded(scope, slot, edits)?;
+                }
             }
-            Op::Register { record, signature, attestation } =>
-                self.register(scope, payload, came, &record, &signature, None, attestation.as_deref())?,
+            Op::Register { record, signature, attestation, lease_payment } => {
+                self.advance_recorded(scope, slot, edits)?;
+                let effective_came = match (came, lease_payment.is_some()) {
+                    (Came::Batch | Came::Queued, true) => Came::DirectPaid,
+                    (c, _) => c,
+                };
+                self.register(scope, payload, effective_came, &record, &signature, None, attestation.as_deref(), bound_mode, edits)?;
+            }
             Op::Lock { lock, signature } => {
+                if bound_mode {
+                    return Err("WebAttested pre-onboarding locks are not supported on L1ZkProof directories".into());
+                }
+                self.advance_recorded(scope, slot, edits)?;
                 let setup = self.setup.as_ref().ok_or("missing schedule")?;
                 let anchor = lock.anchor()?;
                 signed(&lock.gate, &lock.message(scope), &signature)?;
@@ -803,6 +1162,10 @@ impl State {
                 self.locks.insert(anchor.slot_tag, lock);
             }
             Op::Refund { tag, discovery } => {
+                if bound_mode {
+                    return Err("WebAttested pre-onboarding refunds are not supported on L1ZkProof directories".into());
+                }
+                self.advance_recorded(scope, slot, edits)?;
                 let tag = Tag::decode(&bytes::<41>(&tag)?).map_err(err)?;
                 let lock = self.locks.remove(&tag).ok_or("no pending escrow")?;
                 let credit = self.board.refund_expired(tag).map_err(err)?;
@@ -815,17 +1178,25 @@ impl State {
                 payout = Some((lock, discovery));
             }
             Op::Approve { claim } => {
+                if bound_mode {
+                    return Err("WebAttested pre-onboarding approvals are not supported on L1ZkProof directories".into());
+                }
+                self.advance_recorded(scope, slot, edits)?;
                 let verifier = claim.verifier(scope, self.setup.as_ref().ok_or("no directory setup")?)?;
                 self.board.approve_claim(claim.request()?, &verifier).map_err(err)?;
                 self.approvals.insert(claim.nf, claim);
             }
             Op::Graduate { nf, record, signature, gate_sig, discovery } => {
+                if bound_mode {
+                    return Err("WebAttested graduations are not supported on L1ZkProof directories".into());
+                }
+                self.advance_recorded(scope, slot, edits)?;
                 let c = self.approvals.remove(&nf).ok_or("not approved or already swept")?;
                 let req = c.request()?;
                 let lock = self.locks.remove(&req.slot_tag).ok_or("no escrow")?;
                 let msg = registration_message(scope, &hex::decode(&record).map_err(err)?, Some(&nf));
                 signed(&lock.gate, &digest50_framed(b"solana-squared.graduate/v2", &[&msg, &lock.message(scope)]), &gate_sig)?;
-                self.register(scope, payload, Came::Batch, &record, &signature, Some(&c), None)?;
+                self.register(scope, payload, Came::Batch, &record, &signature, Some(&c), None, bound_mode, edits)?;
                 self.board.mark_swept(&nf).map_err(err)?;
                 payout = Some((lock, discovery));
             }
@@ -840,9 +1211,20 @@ impl State {
         self.pins.take();
     }
 
-    fn close(&mut self, slot: u64) -> Result<(), String> {
-        self.advance(slot)?;
-        self.step(&Clock, &od::Action::SealBatch(slot))?;
+    fn close(&mut self, scope: &Hash, slot: u64) -> Result<(), String> {
+        self.advance(scope, slot)?;
+        self.step(&Clock(home(scope)), &od::Action::SealBatch(slot))?;
+        self.append(slot, Came::Batch, &[]);
+        Ok(())
+    }
+
+    /// Close a batch on a bound-key (`L1ZkProof`) directory: `Action::SealBatch(slot)`
+    /// natively advances `machine.slot()` to `slot` without emitting an extra `AdvanceClock`
+    /// `DirectoryEdit` (and without requiring seat roster keys before `Op::Configure`),
+    /// leaving `bound_meta_slot` and `bound_v2_chain` unchanged (`metadata[0] == metadata[1]`).
+    fn close_bound(&mut self, scope: &Hash, slot: u64) -> Result<(), String> {
+        self.board.advance_clock(slot).map_err(err)?;
+        self.step(&Clock(home(scope)), &od::Action::SealBatch(slot))?;
         self.append(slot, Came::Batch, &[]);
         Ok(())
     }
@@ -851,15 +1233,29 @@ impl State {
     /// once for a state and a slot: by the act that produced the state, then
     /// read by every later act's trial seal and installed by the batch's own.
     pub(crate) fn closed(&self, scope: &Hash, slot: u64) -> Result<Arc<State>, String> {
+        self.closed_for(scope, slot, false)
+    }
+
+    pub(crate) fn closed_bound(&self, scope: &Hash, slot: u64) -> Result<Arc<State>, String> {
+        self.closed_for(scope, slot, true)
+    }
+
+    fn closed_for(&self, scope: &Hash, slot: u64, bound_mode: bool) -> Result<Arc<State>, String> {
         let mut kept = self.closed.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, state)) = kept.as_ref().filter(|(at, _)| *at == slot) {
+        if let Some((_, _, state)) = kept.as_ref().filter(|(at, bm, _)| *at == slot && *bm == bound_mode) {
             return Ok(state.clone());
         }
         let mut next = self.clone();
-        next.close(slot)?;
-        next.pins(scope)?;
+        if bound_mode {
+            next.close_bound(scope, slot)?;
+        } else {
+            next.close(scope, slot)?;
+        }
+        if next.setup.is_some() {
+            next.pins(scope)?;
+        }
         let next = Arc::new(next);
-        *kept = Some((slot, next.clone()));
+        *kept = Some((slot, bound_mode, next.clone()));
         Ok(next)
     }
 
@@ -901,7 +1297,10 @@ impl State {
             "epoch": self.machine.epoch, "batchSeq": self.machine.batch_seq(), "queueHead": hex::encode(self.machine.queue_head()),
             "terms": self.terms(certified).map(hex::encode),
             "lease": self.setup.as_ref().and_then(|s| s.lease.as_ref()).map(|l| json!({
-                "treasury": l.treasury, "lamports": l.lamports.to_string(), "slots": l.slots.to_string()
+                "treasury": l.treasury,
+                "lamports": l.lamports.to_string(),
+                "slots": l.slots.to_string(),
+                "graceSlots": l.grace_slots.to_string(),
             })),
             "toprfKeyCommit": self.setup.as_ref().map(|s| &s.toprf_key_commit),
             "gapBytes": COMPACT_GAP_ITEM_BYTES, "headerBytes": COMPACT_RECORD_ROW_BYTES,
@@ -933,24 +1332,39 @@ impl State {
     }
 
     pub(super) fn read(scope: &Hash, r: &mut BinReader<'_>) -> Option<Self> {
+        Self::read_for(scope, r, None)
+    }
+
+    pub(super) fn read_for(scope: &Hash, r: &mut BinReader<'_>, initial: Option<od::Directory>) -> Option<Self> {
+        let bound_mode = initial.is_some();
         let mut state = Self::default();
+        if let Some(dir) = initial {
+            state.machine = dir;
+        }
         if r.is_empty() { return Some(state); }
         if r.fixed::<8>()? != *MAGIC { return None; }
+        let mut ignored = Vec::new();
         while !r.is_empty() {
             let (slot, came, payload) = (r.u64()?, Came::read(r.u8()?)?, r.slice(MAX_TX_BYTES)?);
             if payload.is_empty() {
                 if came.forced() { return None; }
-                state.close(slot).ok()?;
+                if bound_mode {
+                    state.close_bound(scope, slot).ok()?;
+                } else {
+                    state.close(scope, slot).ok()?;
+                }
             } else {
                 let authority = match Op::decode(payload).ok()? {
                     Op::Configure { setup, .. } => setup.authority,
                     _ => state.setup.as_ref()?.authority,
                 };
-                state.apply(scope, &authority, slot, payload, came).ok()?;
+                state.apply_recorded(scope, &authority, slot, payload, came, bound_mode, &mut ignored).ok()?;
             }
         }
         if !state.log.last()?.2.is_empty() { return None; }
-        state.pins(scope).ok()?;
+        if state.setup.is_some() {
+            state.pins(scope).ok()?;
+        }
         Some(state)
     }
 }
@@ -984,15 +1398,49 @@ impl Book {
 
     pub(crate) fn v2(&mut self, names: &mut Arc<Names>, authority: &Hash, slot: u64, payload: &[u8], ingress: Option<Came>)
         -> Result<Option<(Lock, ShieldedRecordWire)>, String> {
+        let mut ignored = Vec::new();
+        self.v2_recorded(names, authority, slot, payload, ingress, false, &mut ignored)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn v2_recorded(
+        &mut self,
+        names: &mut Arc<Names>,
+        authority: &Hash,
+        slot: u64,
+        payload: &[u8],
+        ingress: Option<Came>,
+        bound_mode: bool,
+        edits: &mut Vec<RecordedEdit>,
+    ) -> Result<Option<(Lock, ShieldedRecordWire)>, String> {
         let inbox = ingress.is_some();
         if !inbox { self.room()?; }
-        // FOCIL and ordinary first registrations follow the same FIFO
-        // transition as completed uploads, including its refusal semantics.
-        let first = matches!(Op::decode(payload)?, Op::Register { ref record, .. }
-            if header(&hex::decode(record).map_err(err)?)?.record_seq == 1);
-        let came = ingress.unwrap_or(if first { Came::Queued } else { Came::Batch });
+        let decoded = Op::decode(payload)?;
+        let came = if let Some(c) = ingress {
+            c
+        } else if bound_mode {
+            match &decoded {
+                Op::Register { lease_payment: Some(_), .. } => Came::DirectPaid,
+                _ => Came::Batch,
+            }
+        } else {
+            match &decoded {
+                Op::Register { lease_payment: Some(_), .. } => Came::DirectPaid,
+                Op::Register { record, .. }
+                    if header(&hex::decode(record).map_err(err)?)?.record_seq == 1 => Came::Queued,
+                _ => Came::Batch,
+            }
+        };
         let mut next = (*names.v2).clone();
-        let output = next.apply(&names.dir.directory_scope(), authority, slot, payload, came)?;
+        let output = next.apply_recorded(
+            &names.dir.directory_scope(),
+            authority,
+            slot,
+            payload,
+            came,
+            bound_mode,
+            edits,
+        )?;
         if !inbox && next.machine.receipts().len() != names.v2.machine.receipts().len() {
             return Err("registration refused".into());
         }
@@ -1000,7 +1448,11 @@ impl Book {
         // the pinned tables cannot hold is refused here, with the act that
         // brings it, whether it registers or updates.
         let next = Arc::new(next);
-        next.closed(&names.dir.directory_scope(), slot)?;
+        if bound_mode {
+            next.closed_bound(&names.dir.directory_scope(), slot)?;
+        } else {
+            next.closed(&names.dir.directory_scope(), slot)?;
+        }
         Arc::make_mut(names).v2 = next;
         self.v2_ops.push(payload.to_vec());
         self.acts += 1;

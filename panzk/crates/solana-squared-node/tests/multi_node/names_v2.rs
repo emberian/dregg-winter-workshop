@@ -358,6 +358,7 @@ fn multi_seat_directory_graduation_and_recovery_require_web_registration() {
             directory::OWNER_CONTEXT,
         ),
         attestation: Some(serde_json::to_string(&evidence).unwrap()),
+        lease_payment: None,
     };
     // The seats can issue a token without the batch having room for a
     // web transcript. Check the first submission against an idle ledger.
@@ -755,6 +756,7 @@ fn vault_node_multipart_registration_and_duplicate_receipt() {
         record: hex::encode(&raw),
         signature: owner_sig(&owner, &message, directory::OWNER_CONTEXT) + &hex::encode(scope_proof.prove(&message)),
         attestation: None,
+        lease_payment: None,
     };
     let (id, mut parts) = upload(&register.encode()).unwrap();
     assert!(parts.len() > 2);
@@ -902,8 +904,15 @@ fn localnet_directory_flag_serves_priced_quote_evaluates_toprf_and_registers_pai
     assert!(!names_view["v2"].is_null(), "GET /names must expose non-null v2");
     assert_eq!(names_view["v2"]["lease"]["lamports"], json!(DIRECTORY_LEASE_LAMPORTS.to_string()));
     assert_eq!(names_view["v2"]["lease"]["slots"], json!(DIRECTORY_LEASE_SLOTS.to_string()));
+    assert!(names_view["v2"]["lease"]["graceSlots"].is_string(), "lease must expose graceSlots: {names_view}");
     assert_eq!(names_view["v2"]["lease"]["treasury"], json!(treasury.to_vec()));
     assert_eq!(names_view["v2"]["epoch"], json!(DIRECTORY_EPOCH));
+    assert!(
+        names_view["boundFrame"]["dirAuthority"].is_string()
+            && names_view["boundFrame"]["directory"].is_string()
+            && names_view["boundFrame"]["meta"].is_string(),
+        "GET /names on bound L1ZkProof directory must expose boundFrame: {names_view}"
+    );
 
     let state_view = ask("GET", &format!("{front}/state"), None).unwrap();
     let dir_addr = hex::encode(address_of(&solana_squared_node::names::account()));
@@ -915,12 +924,17 @@ fn localnet_directory_flag_serves_priced_quote_evaluates_toprf_and_registers_pai
         .expect("venueProofs must include directoryV2");
     assert_eq!(dir_row["address"], json!(dir_addr));
     assert_eq!(dir_row["l1Proved"], json!(true));
-    assert!(
-        matches!(dir_row["proofMode"].as_str(), Some("unproved" | "l1_proof")),
-        "unexpected directoryV2 proofMode: {dir_row}"
+    assert_eq!(
+        dir_row["proofMode"],
+        json!("l1_proof"),
+        "bound L1ZkProof directory must report directoryV2 proofMode=l1_proof: {dir_row}"
     );
 
     let params_view = ask("GET", &format!("{front}/names/v2/params"), None).unwrap();
+    assert!(
+        params_view["boundFrame"]["dirAuthority"].is_string(),
+        "GET /names/v2/params on bound L1ZkProof directory must expose boundFrame: {params_view}"
+    );
     let params_bytes = unhex(&params_view["params"]);
     let pin_hex = params_view["v2"]["toprfKeyCommit"].as_str().unwrap().to_string();
     let pin = unhex(&params_view["v2"]["toprfKeyCommit"]);

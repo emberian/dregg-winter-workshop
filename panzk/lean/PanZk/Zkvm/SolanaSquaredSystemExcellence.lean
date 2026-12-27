@@ -711,7 +711,7 @@ inductive Program where
   | dark (ticket : Ticket) (book : Dsig.DarkCoord.Book) (ties : Nat → Nat)
       (price : Dsig.DarkCoord.RatPrice) (read : Dg → Dsig.DarkCoord.Allocation) (row : Nat)
   | directory (verifier : Verifier) (read : Dg → DirState) (item : ForcedRegItem)
-      (acts : List DirectoryAction)
+      (enqPayload : List UInt8) (enqPaid : Bool := false) (acts : List DirectoryAction)
   | margin {Ω : Type} (book : TradingBook Ω) (purchase : Purchase Ω)
   | bounty (offer : Offer)
 
@@ -729,8 +729,8 @@ def Checks (payer : Dg) (i : Nat) (pre post : Dg) (d : Deposit) : Program → Pr
   | .dark ticket book ties price read row =>
     ticket.Valid payer ∧ row < book.orders ∧
     checkNoStarveKktCert book ties price (read post) = true
-  | .directory verifier read item acts =>
-    DirInv (read pre) ∧ directorySteps verifier (read pre) (.enqueueForced item :: acts) = some (read post) ∧
+  | .directory verifier read item enqPayload enqPaid acts =>
+    DirInv (read pre) ∧ directorySteps verifier (read pre) (.enqueueForced item enqPayload enqPaid :: acts) = some (read post) ∧
     item.enqueuedSlot + (read pre).forceWindow.toNat ≤ (read post).currentSlot.toNat
   | .margin book p => book.order d = some p ∧ book.Checked pre post i d p
   | .bounty offer => offer.Checks pre post d.amount
@@ -747,7 +747,7 @@ def Result (payer : Dg) (i : Nat) (pre post : Dg) (d : Deposit) : Program → Pr
     (∃ version, t.locked version ∧ t.holds version t.index t.envelope = true) ∧
     (quote b p.num j < (p.denom : Int) * b.limit j → (read post).lots j = b.capacity j) ∧
     ∀ other, feasible b other = true → surplus b other ≤ surplus b (read post)
-  | .directory verifier read item acts =>
+  | .directory verifier read item _ _ acts =>
     ∃ before after payload a b, acts = before ++ .drainForced payload :: after ∧
       directoryStep verifier a (.drainForced payload) = some b ∧ directorySteps verifier b after = some (read post) ∧
       item.enqueuedSlot ≤ a.currentSlot.toNat ∧ a.currentSlot.toNat < item.enqueuedSlot + (read pre).forceWindow.toNat ∧
@@ -768,7 +768,7 @@ theorem result {payer i pre post d p} (h : Checks payer i pre post d p) : Result
       TicketLease.opened_holds_the_owners_envelope sign faults quorum release honest opened leased signed,
       strictly_in_the_money_never_starved _ _ _ _ ok row inside,
       NoStarvationClearing.no_starve_maximizes_surplus _ _ _ _ ok⟩
-  | directory verifier read item acts =>
+  | directory verifier read item _ _ acts =>
     obtain ⟨inv, run, due⟩ := h
     exact enqueued_registration_is_answered acts inv run due
   | margin book p => exact ⟨h.1, h.2.covered⟩
@@ -1302,11 +1302,15 @@ theorem dark_checked : dark.Checks Dg.zero 0 (tag 70) (tag 66) dep ∧
   exact ⟨ok, Program.result ok, by kernel_decide⟩
 
 def directoryVerifier : Verifier :=
-  ⟨0#400, fun _ _ => some 7#400, fun _ _ _ => some (.scopedPublic, 7#400),
-    fun _ => 1#256, fun _ _ _ => false, by
+  { home := 0#400
+    deriveKey := fun _ _ => some 7#400
+    certifiedKey := fun _ _ _ => some (.scopedPublic, 7#400)
+    pinOf := fun _ => 1#256
+    verifyUpdate := fun _ _ _ => false
+    sound := by
       intro top stmt proof mode key eq
       cases eq
-      exact ⟨.scopedPublic 1#256 [], rfl, rfl⟩⟩
+      exact ⟨.scopedPublic 1#256 [], rfl, rfl⟩ }
 def request : ForcedRegItem :=
   { enqueuedSlot := 0, nameKey := 7#400, mode := .scopedPublic, ownerPin := 1#256,
     aeadCtDigest := 2#256, blobDigest := 3#256, leaseExpiry := 0, feeNullifier := 4#256,
@@ -1320,17 +1324,32 @@ def drained : DirState := { insertValidatedRegistration queued request.nameKey r
 def dirEnd : DirState :=
   { drained with currentSlot := 16#64, batchSeq := drained.batchSeq + 1#64 }
 def registration : Program :=
-  .directory directoryVerifier (fun r => if r = tag 70 then genesis else dirEnd) request tailActions
+  .directory directoryVerifier (fun r => if r = tag 70 then genesis else dirEnd) request [] false tailActions
 
 theorem registered :
     registration.Checks Dg.zero 0 (tag 70) (tag 66) dep ∧
     registration.Result Dg.zero 0 (tag 70) (tag 66) dep ∧
     dirEnd.currentSlot = 16#64 ∧ dirEnd.entries.length = 1 ∧ dirEnd.forcedQueue = [] := by
   have opened : forcedPayloadDigest [] = request.payloadDigest := rfl
-  have run : directorySteps directoryVerifier genesis (.enqueueForced request :: tailActions) =
+  have run : directorySteps directoryVerifier genesis (.enqueueForced request [] false :: tailActions) =
       some dirEnd := by
-    have enq : directoryStep directoryVerifier genesis (.enqueueForced request) =
-        some { genesis with forcedQueue := [request] } := rfl
+    have hCert : certified directoryVerifier (request.statement genesis) [] = true := by
+      simp [certified, ForcedRegItem.statement, directoryVerifier, request]
+    have hDom : 0 < request.nameKey.toNat ∧ request.nameKey.toNat < maxKey400 := by
+      simp [request, maxKey400]
+    have enq : directoryStep directoryVerifier genesis (.enqueueForced request [] false) =
+        some { genesis with forcedQueue := [request] } := by
+      dsimp only [directoryStep]
+      have hEq : (request.enqueuedSlot == genesis.currentSlot.toNat) = true := rfl
+      have hLe : decide (request.leaseExpiry < 2 ^ 64) = true := rfl
+      have hPay : decide (forcedPayloadDigest [] = request.payloadDigest) = true := decide_eq_true opened
+      have hD : decide (0 < request.nameKey.toNat ∧ request.nameKey.toNat < maxKey400) = true := decide_eq_true hDom
+      have hM : (!(request.mode == .globalHandle) ||
+          (false && decide (0 < directoryVerifier.maxLeaseTerm ∧
+            genesis.currentSlot.toNat < request.leaseExpiry ∧
+            request.leaseExpiry ≤ genesis.currentSlot.toNat + directoryVerifier.maxLeaseTerm))) = true := rfl
+      rw [hEq, hLe, hPay, hCert, hD, hM]
+      rfl
     have take : directoryStep directoryVerifier queued (.drainForced []) = some drained := by
       have q : queued.forcedQueue = [request] := rfl
       simp only [directoryStep, q]

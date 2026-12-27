@@ -10,8 +10,9 @@ free slot, authenticating the intermediate tree too.
 
 Every 400-bit node carries its final 16 bits in word `g` with upper 48
 bits zero (`Canonical`). Without that check, `a.g ^^^ (b.a <<< 16)` lets
-an untrusted left sibling forge a different right child with no hash
-collision (`tooth_noncanonical_sibling_forges_pair`).
+an untrusted left sibling (or gap lower bound `lo` at tag 26) forge a
+different right child with no hash collision (`tooth_noncanonical_sibling_forges_pair`,
+`tooth_noncanonical_gap_lo_forges_hi`).
 -/
 namespace PanZk.Zkvm.SolanaSquared.DirectoryIndex
 
@@ -21,6 +22,7 @@ open PanZk.Zkvm.SolanaSquared.Book
 open PanZk.Zkvm.SolanaSquared.DirectoryFrame (Wire)
 
 set_option autoImplicit false
+set_option exponentiation.threshold 512
 
 /-- A 400-bit digest represented as seven 64-bit limbs is canonical iff
 the high 48 bits of the seventh word are zero (`x.g < 2^16`). -/
@@ -44,6 +46,63 @@ theorem canonical_and_ffff (w : Word) : (w &&& 0xffff#64).toNat < 2 ^ 16 := by
     exact Nat.and_le_right
   have hmax : (0xffff#64 : Word).toNat = 65535 := rfl
   omega
+
+/-- Little-endian unsigned integer value of a list of 64-bit limbs (LSB first). -/
+def limbsNat : List Word → Nat
+  | [] => 0
+  | w :: ws => w.toNat + 2 ^ 64 * limbsNat ws
+
+/-- Limbs of a 400-bit digest in little-endian order (`a` least significant, `g` most significant). -/
+def d50Limbs (x : D50) : List Word := [x.a, x.b, x.c, x.d, x.e, x.f, x.g]
+
+/-- Unsigned integer value of a 400-bit digest (matching `dsig_field::keccak::cmp_digest50`). -/
+def d50ToNat (x : D50) : Nat := limbsNat (d50Limbs x)
+
+/-- Minimum sentinel key `0` (`KEY_MIN`). -/
+def d50Zero : D50 := ⟨0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64⟩
+
+/-- Maximum sentinel key `2^400 - 1` (`KEY_MAX`). -/
+def d50Max400 : D50 :=
+  ⟨0xffffffffffffffff#64, 0xffffffffffffffff#64, 0xffffffffffffffff#64,
+   0xffffffffffffffff#64, 0xffffffffffffffff#64, 0xffffffffffffffff#64, 0xffff#64⟩
+
+theorem d50Zero_canonical : Canonical d50Zero := by
+  unfold Canonical d50Zero; decide
+
+theorem d50Max400_canonical : Canonical d50Max400 := by
+  unfold Canonical d50Max400; decide
+
+theorem d50Zero_toNat : d50ToNat d50Zero = 0 := by
+  unfold d50ToNat d50Limbs limbsNat d50Zero; decide
+
+theorem d50Max400_toNat : d50ToNat d50Max400 = 2 ^ 400 - 1 := by
+  unfold d50ToNat d50Limbs limbsNat d50Max400
+  decide
+
+theorem d50ToNat_lt_of_canonical {x : D50} (hx : Canonical x) : d50ToNat x < 2 ^ 400 := by
+  simp only [d50ToNat, d50Limbs, limbsNat]
+  have ha := x.a.isLt; have hb := x.b.isLt; have hc := x.c.isLt
+  have hd := x.d.isLt; have he := x.e.isLt; have hf := x.f.isLt
+  have hg : x.g.toNat < 2 ^ 16 := hx
+  omega
+
+theorem limbsNat_inj : ∀ {xs ys : List Word}, xs.length = ys.length → limbsNat xs = limbsNat ys → xs = ys
+  | [], [], _, _ => rfl
+  | x :: xs, y :: ys, hlen, hval => by
+    simp only [limbsNat] at hval
+    have hx := x.isLt; have hy := y.isLt
+    have hxy : x.toNat = y.toNat := by omega
+    have hrest : limbsNat xs = limbsNat ys := by omega
+    have hweq : x = y := BitVec.eq_of_toNat_eq hxy
+    have hreq : xs = ys := limbsNat_inj (by simpa using hlen) hrest
+    rw [hweq, hreq]
+
+theorem d50ToNat_inj {x y : D50} (h : d50ToNat x = d50ToNat y) : x = y := by
+  have hl := limbsNat_inj (xs := d50Limbs x) (ys := d50Limbs y) rfl h
+  cases x; cases y
+  simp only [d50Limbs, List.cons.injEq, and_true] at hl
+  rcases hl with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  rfl
 
 private theorem getLsbD_shl_lo (x : Word) {k i : Nat} (h : i < k) : (x <<< k).getLsbD i = false := by
   rw [BitVec.getLsbD_shiftLeft]; simp [h]
@@ -149,6 +208,9 @@ structure Node where
 def Node.val (V : Nat → Word) (x : Node) : D50 :=
   ⟨V x.lo.a.id,V x.lo.b.id,V x.lo.c.id,V x.lo.d.id,V x.e.id,V x.f.id,V x.g.id⟩
 
+def Node.wires (x : Node) : List Wire :=
+  [x.lo.a, x.lo.b, x.lo.c, x.lo.d, x.e, x.f, x.g]
+
 structure Node.Lt (x : Node) (n : Nat) : Prop where
   lo : x.lo.Lt n
   e : x.e.id < n
@@ -157,6 +219,18 @@ structure Node.Lt (x : Node) (n : Nat) : Prop where
 
 theorem Node.Lt.mono {x : Node} {m n : Nat} (h : x.Lt n) (l : n ≤ m) : x.Lt m :=
   ⟨h.lo.mono l, Nat.lt_of_lt_of_le h.e l, Nat.lt_of_lt_of_le h.f l, Nat.lt_of_lt_of_le h.g l⟩
+
+theorem Node.Lt.wires {x : Node} {n : Nat} (h : x.Lt n) : ∀ w ∈ x.wires, w.id < n := by
+  intro w hw
+  simp only [Node.wires, List.mem_cons, List.not_mem_nil, or_false] at hw
+  rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact h.lo.a
+  · exact h.lo.b
+  · exact h.lo.c
+  · exact h.lo.d
+  · exact h.e
+  · exact h.f
+  · exact h.g
 
 /-- The 25-word Keccak-p[1600,12] input state for `pair tag a b`. -/
 def pairInput (tag : Word) (a b : D50) : List Word :=
@@ -258,10 +332,36 @@ theorem tooth_noncanonical_sibling_forges_pair (P : Permutation) (tag : Word)
   · simp only [pair, pairInput, spill]
     rw [bv_forge_mid s.g node.a x, bv_forge_hi node.a x hx0]
 
+/-- **Gap-leaf forgery tooth**: at `DOMAIN_LEAF = 26`, omitting `Canonical` on `lo`
+forges a different upper bound `hi'` with identical gap leaf hash and zero hash collision. -/
+theorem tooth_noncanonical_gap_lo_forges_hi (P : Permutation) (lo hi : D50) :
+    let lo' : D50 := ⟨lo.a, lo.b, lo.c, lo.d, lo.e, lo.f, lo.g ^^^ (1#64 <<< 16)⟩
+    let hi' : D50 := ⟨hi.a ^^^ 1#64, hi.b, hi.c, hi.d, hi.e, hi.f, hi.g⟩
+    hi' ≠ hi ∧ pair P 26 lo' hi' = pair P 26 lo hi :=
+  tooth_noncanonical_sibling_forges_pair P 26 lo hi 1#64 (by decide) (by decide)
+
 /-- Enforce `Canonical` (`g < 2^16`) on a witness node before any hashing. -/
 def checkCanonicalM (x : Node) : SemM Unit := do
   let z ← constW 0#64
   requireEqW (← shrW x.g 16) z
+
+/-- Require two 400-bit nodes to agree on all seven limbs. -/
+def sameNodeM (a b : Node) : SemM Unit := do
+  sameD a.lo b.lo
+  requireEqW a.e b.e
+  requireEqW a.f b.f
+  requireEqW a.g b.g
+
+/-- Constant zero 400-bit node (`KEY_MIN = 0`). -/
+def zeroNodeM : SemM Node := do
+  let z ← constW 0#64
+  return ⟨⟨z, z, z, z⟩, z, z, z⟩
+
+/-- Constant max 400-bit node (`KEY_MAX = 2^400 - 1`). -/
+def max400NodeM : SemM Node := do
+  let ff ← constW 0xffffffffffffffff#64
+  let top ← constW 0xffff#64
+  return ⟨⟨ff, ff, ff, ff⟩, ff, ff, top⟩
 
 def pairM (tag : Word) (a b : Node) : SemM Node := do
   let z ← constW 0#64
@@ -280,6 +380,13 @@ def pairM (tag : Word) (a b : Node) : SemM Node := do
   let mask ← constW 0xffff#64
   let top ← andW (get 6) mask
   return ⟨⟨get 0,get 1,get 2,get 3⟩,get 4,get 5,top⟩
+
+/-- Hash a Sorted-Gap leaf `(lo, hi)` at `DOMAIN_LEAF = 26`, enforcing `Canonical`
+on both `lo` and `hi` before packing into `pairInput`. -/
+def gapM (lo hi : Node) : SemM Node := do
+  checkCanonicalM lo
+  checkCanonicalM hi
+  pairM 26 lo hi
 
 def selectM (c : W .mask) (a b : Node) : SemM Node := do
   return ⟨← muxD c a.lo b.lo, ← muxW c a.e b.e, ← muxW c a.f b.f, ← muxW c a.g b.g⟩
@@ -304,6 +411,49 @@ def pathM : List Node → Wire → Node → SemM Node
     let p ← pairM 27 l r
     pathM rest (← shrW i 1) p
 
+/-- Fold strict less-than from LSB to MSB across equal-length limb lists. -/
+def ltLimbsFoldM (prev : W .mask) : List Wire → List Wire → SemM (W .mask)
+  | [], [] => pure prev
+  | x :: xs, y :: ys => do
+    let lt ← ltW x y
+    let eq ← eqW x y
+    let carry ← andW eq prev
+    let next ← orW lt carry
+    ltLimbsFoldM next xs ys
+  | _, _ => falseW
+
+/-- Require strict unsigned 400-bit ordering `a.toNat < b.toNat`. -/
+def lt50M (a b : Node) : SemM Unit := do
+  let init ← falseW
+  let ok ← ltLimbsFoldM init a.wires b.wires
+  requireW ok
+
+/-- Full two-step Sorted-Gap insertion matching `SortedGapTree::apply_batch(&[key])`:
+checks canonical `lo`, `hi`, `key`, open-domain bounds `0 < key < 2^400 - 1`,
+containment `lo < key < hi`, `gapIdx < nextFree`, in-place split `(lo, hi) -> (lo, key)`
+at `gapIdx`, and append `(0, 0) -> (key, hi)` at `nextFree`, authenticating both the
+pre-root and the intermediate root over canonical Merkle siblings. -/
+def insertGapM (preRoot : Node) (gapIdx nextFree : Wire) (lo hi key : Node)
+    (gapPath freePath : List Node) : SemM Node := do
+  checkCanonicalM key
+  let zNode ← zeroNodeM
+  let mNode ← max400NodeM
+  lt50M zNode key
+  lt50M key mNode
+  lt50M lo key
+  lt50M key hi
+  requireLtW gapIdx nextFree
+  let oldLeaf ← gapM lo hi
+  let leftLeaf ← gapM lo key
+  let emptyLeaf ← gapM zNode zNode
+  let rightLeaf ← gapM key hi
+  let oldRoot ← pathM gapPath gapIdx oldLeaf
+  sameNodeM oldRoot preRoot
+  let midRoot ← pathM gapPath gapIdx leftLeaf
+  let midCheck ← pathM freePath nextFree emptyLeaf
+  sameNodeM midCheck midRoot
+  pathM freePath nextFree rightLeaf
+
 section
 variable {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
   {g : W .mask} {n : Nat} {es : ESt} {P : Permutation}
@@ -323,6 +473,42 @@ theorem checkCanonicalM_bwp {x : Node} (hx : x.Lt n) :
   intro _ m _ _ ⟨_, _, heq⟩
   refine ⟨by omega, (canonical_iff_shr16 (x.val V)).mpr ?_⟩
   simpa [Node.val, hhi, hz] using heq rfl
+
+theorem sameNodeM_bwp {a b : Node} (ha : a.Lt n) (hb : b.Lt n) :
+    SemBWP mem sponge C V g true n es (sameNodeM a b) (fun _ m _ =>
+      n ≤ m ∧ a.val V = b.val V) := by
+  obtain ⟨alo, ae, af, ag⟩ := ha
+  obtain ⟨blo, be, bf, bg⟩ := hb
+  unfold sameNodeM
+  refine (sameD_bwp alo blo).step ?_
+  intro _ _ _ _ ⟨_, hlo⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ _ _ _ ⟨_, _, he⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
+  intro _ _ _ _ ⟨_, _, hf⟩
+  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).weaken ?_
+  intro _ _ _ _ ⟨_, _, hg⟩
+  have hd := hlo rfl
+  simp only [DW.v, Dg.mk.injEq] at hd
+  refine ⟨by omega, ?_⟩
+  simp only [Node.val, hd.1, hd.2.1, hd.2.2.1, hd.2.2.2, he rfl, hf rfl, hg rfl]
+
+theorem zeroNodeM_bwp :
+    SemBWP mem sponge C V g true n es zeroNodeM (fun o m _ =>
+      n ≤ m ∧ o.Lt m ∧ o.val V = d50Zero) := by
+  unfold zeroNodeM
+  bstep z hz
+  refine .pure fun _ _ _ => ⟨by omega, ⟨⟨by dsimp; omega, by dsimp; omega, by dsimp; omega, by dsimp; omega⟩, by dsimp; omega, by dsimp; omega, by dsimp; omega⟩, ?_⟩
+  simp [Node.val, d50Zero, hz]
+
+theorem max400NodeM_bwp :
+    SemBWP mem sponge C V g true n es max400NodeM (fun o m _ =>
+      n ≤ m ∧ o.Lt m ∧ o.val V = d50Max400) := by
+  unfold max400NodeM
+  bstep ff hff
+  bstep top htop
+  refine .pure fun _ _ _ => ⟨by omega, ⟨⟨by dsimp; omega, by dsimp; omega, by dsimp; omega, by dsimp; omega⟩, by dsimp; omega, by dsimp; omega, by dsimp; omega⟩, ?_⟩
+  simp [Node.val, d50Max400, hff, htop]
 
 set_option maxHeartbeats 2000000 in
 theorem pairM_bwp (hp : IsPerm P sponge) (tag : Word) {a b : Node}
@@ -365,6 +551,19 @@ theorem pairM_bwp (hp : IsPerm P sponge) (tag : Word) {a b : Node}
     rfl
   · simp only [Node.val, htop, hmask]
     exact canonical_and_ffff _
+
+theorem gapM_bwp (hp : IsPerm P sponge) {lo hi : Node} (hlo : lo.Lt n) (hhi : hi.Lt n) :
+    SemBWP mem sponge C V g true n es (gapM lo hi) (fun o m _ =>
+      n ≤ m ∧ o.Lt m ∧ Canonical (lo.val V) ∧ Canonical (hi.val V) ∧
+      o.val V = pair P 26 (lo.val V) (hi.val V) ∧ Canonical (o.val V)) := by
+  unfold gapM
+  refine (checkCanonicalM_bwp hlo).step ?_
+  intro _ _ _ _ ⟨_, hclo⟩
+  refine (checkCanonicalM_bwp (hhi.mono (by omega))).step ?_
+  intro _ _ _ _ ⟨_, hchi⟩
+  refine (pairM_bwp hp 26 (hlo.mono (by omega)) (hhi.mono (by omega))).weaken ?_
+  intro o _ _ _ ⟨_, bo, eo, hco⟩
+  exact ⟨by omega, bo, hclo, hchi, eo, hco⟩
 
 theorem selectM_bwp {c : W .mask} {a b : Node} (hc : c.id < n)
     (ha : a.Lt n) (hb : b.Lt n) :
@@ -433,8 +632,176 @@ theorem pathM_bwp (hp : IsPerm P sponge) (l : List Node)
     · rw [eo, ep, ha, hb, hj, List.map_cons, path]
       rfl
 
+private theorem maskOf_and (a b : Bool) : (maskOf a &&& maskOf b) = maskOf (a && b) := by
+  cases a <;> cases b <;> decide
+
+private theorem maskOf_or (a b : Bool) : (maskOf a ||| maskOf b) = maskOf (a || b) := by
+  cases a <;> cases b <;> decide
+
+theorem ltLimbsFoldM_bwp (xs ys : List Wire) {prev : W .mask} {p : Bool}
+    (hlen : xs.length = ys.length) (hprev : prev.id < n) (hpv : V prev.id = maskOf p)
+    (hxs : ∀ w ∈ xs, w.id < n) (hys : ∀ w ∈ ys, w.id < n) :
+    SemBWP mem sponge C V g true n es (ltLimbsFoldM prev xs ys) (fun o m _ =>
+      n ≤ m ∧ o.id < m ∧
+      V o.id = maskOf (decide (limbsNat (xs.map (fun w => V w.id)) < limbsNat (ys.map (fun w => V w.id)) ∨
+        (limbsNat (xs.map (fun w => V w.id)) = limbsNat (ys.map (fun w => V w.id)) ∧ p = true)))) := by
+  induction xs generalizing ys prev p n es with
+  | nil =>
+    cases ys with
+    | nil =>
+      unfold ltLimbsFoldM
+      refine .pure fun _ _ _ => ⟨Nat.le_refl n, hprev, ?_⟩
+      cases p <;> simp [limbsNat, hpv]
+    | cons _ _ => cases hlen
+  | cons x xs ih =>
+    cases ys with
+    | nil => cases hlen
+    | cons y ys =>
+      obtain ⟨hx, hxs'⟩ := List.forall_mem_cons.mp hxs
+      obtain ⟨hy, hys'⟩ := List.forall_mem_cons.mp hys
+      unfold ltLimbsFoldM
+      refine (SemBWP.of_semWP (wp_ltW hx hy)).step ?_
+      intro lt _ _ _ ⟨_, hlt, _, hvlt⟩
+      refine (SemBWP.of_semWP (wp_eqW (by omega) (by omega))).step ?_
+      intro eq _ _ _ ⟨_, heq, _, hveq⟩
+      refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+      intro carry _ _ _ ⟨_, hcar, _, hvcar⟩
+      refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+      intro next _ _ _ ⟨_, hnext, _, hvnext⟩
+      let p' := decide ((V x.id).toNat < (V y.id).toNat) || (decide (V x.id = V y.id) && p)
+      have hvn : V next.id = maskOf p' := by
+        rw [hvnext, hvlt, hvcar, hveq, hpv, maskOf_and, maskOf_or]
+      refine (ih ys (by simpa using hlen) hnext hvn
+        (fun w hw => Nat.lt_of_lt_of_le (hxs' w hw) (by omega))
+        (fun w hw => Nat.lt_of_lt_of_le (hys' w hw) (by omega))).weaken ?_
+      intro o _ _ _ ⟨_, ho, hvo⟩
+      refine ⟨by omega, ho, ?_⟩
+      rw [hvo]
+      congr 1
+      have hxb := (V x.id).isLt
+      have hyb := (V y.id).isLt
+      have hiff :
+          (limbsNat (xs.map (fun w => V w.id)) < limbsNat (ys.map (fun w => V w.id)) ∨
+            limbsNat (xs.map (fun w => V w.id)) = limbsNat (ys.map (fun w => V w.id)) ∧ p' = true) ↔
+          (limbsNat ((x :: xs).map (fun w => V w.id)) < limbsNat ((y :: ys).map (fun w => V w.id)) ∨
+            limbsNat ((x :: xs).map (fun w => V w.id)) = limbsNat ((y :: ys).map (fun w => V w.id)) ∧ p = true) := by
+        simp only [List.map_cons, limbsNat, p', Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+        constructor
+        · rintro (h | ⟨h, hxy | ⟨hxy, hp⟩⟩)
+          · exact Or.inl (by omega)
+          · exact Or.inl (by omega)
+          · have hnat := congrArg BitVec.toNat hxy
+            exact Or.inr ⟨by omega, hp⟩
+        · rintro (h | ⟨h, hp⟩)
+          · by_cases hlt' : limbsNat (xs.map (fun w => V w.id)) < limbsNat (ys.map (fun w => V w.id))
+            · exact Or.inl hlt'
+            · refine Or.inr ⟨by omega, Or.inl (by omega)⟩
+          · refine Or.inr ⟨by omega, Or.inr ⟨BitVec.eq_of_toNat_eq (by omega), hp⟩⟩
+      exact decide_eq_decide.mpr hiff
+
+theorem lt50M_bwp {a b : Node} (ha : a.Lt n) (hb : b.Lt n) :
+    SemBWP mem sponge C V g true n es (lt50M a b) (fun _ m _ =>
+      n ≤ m ∧ d50ToNat (a.val V) < d50ToNat (b.val V)) := by
+  unfold lt50M
+  refine (SemBWP.of_semWP wp_falseW).step ?_
+  intro init _ _ _ ⟨_, hinit, _, hvinit⟩
+  refine (ltLimbsFoldM_bwp a.wires b.wires (p := false) rfl hinit hvinit
+    (fun w hw => Nat.lt_of_lt_of_le (ha.wires w hw) (by omega))
+    (fun w hw => Nat.lt_of_lt_of_le (hb.wires w hw) (by omega))).step ?_
+  intro ok _ _ _ ⟨_, hok, hvok⟩
+  refine (SemBWP.of_semWP (wp_requireW hok)).weaken ?_
+  intro _ _ _ _ ⟨_, _, hreq⟩
+  have ht := hreq rfl
+  rw [hvok, maskOf_getLsbD_zero] at ht
+  have hdisj := of_decide_eq_true ht
+  simp only [Node.wires, List.map_cons, List.map_nil, Bool.false_eq_true, and_false, or_false] at hdisj
+  exact ⟨by omega, hdisj⟩
+
+set_option maxHeartbeats 2000000 in
+theorem insertGapM_bwp (hp : IsPerm P sponge) {preRoot : Node} {gapIdx nextFree : Wire}
+    {lo hi key : Node} {gapPath freePath : List Node}
+    (hpre : preRoot.Lt n) (hgIdx : gapIdx.id < n) (hnf : nextFree.id < n)
+    (hlo : lo.Lt n) (hhi : hi.Lt n) (hkey : key.Lt n)
+    (hgp : ∀ u ∈ gapPath, u.Lt n) (hfp : ∀ u ∈ freePath, u.Lt n) :
+    SemBWP mem sponge C V g true n es (insertGapM preRoot gapIdx nextFree lo hi key gapPath freePath)
+      (fun o m _ =>
+        n ≤ m ∧ o.Lt m ∧
+        Canonical (lo.val V) ∧ Canonical (hi.val V) ∧ Canonical (key.val V) ∧ Canonical (o.val V) ∧
+        0 < d50ToNat (key.val V) ∧ d50ToNat (key.val V) < 2 ^ 400 - 1 ∧
+        d50ToNat (lo.val V) < d50ToNat (key.val V) ∧ d50ToNat (key.val V) < d50ToNat (hi.val V) ∧
+        (V gapIdx.id).toNat < (V nextFree.id).toNat ∧
+        (V gapIdx.id).toNat < 2 ^ gapPath.length ∧ (V nextFree.id).toNat < 2 ^ freePath.length ∧
+        (∀ u ∈ gapPath, Canonical (u.val V)) ∧ (∀ u ∈ freePath, Canonical (u.val V)) ∧
+        path P (gapPath.map (Node.val V)) (V gapIdx.id) (pair P 26 (lo.val V) (hi.val V)) = preRoot.val V ∧
+        let mid := path P (gapPath.map (Node.val V)) (V gapIdx.id) (pair P 26 (lo.val V) (key.val V))
+        path P (freePath.map (Node.val V)) (V nextFree.id) (pair P 26 d50Zero d50Zero) = mid ∧
+        o.val V = path P (freePath.map (Node.val V)) (V nextFree.id) (pair P 26 (key.val V) (hi.val V))) := by
+  unfold insertGapM
+  refine (checkCanonicalM_bwp hkey).step ?_
+  intro _ _ _ _ ⟨_, hckey⟩
+  refine zeroNodeM_bwp.step ?_
+  intro zNode _ _ _ ⟨_, hzNode, hvz⟩
+  refine max400NodeM_bwp.step ?_
+  intro mNode _ _ _ ⟨_, hmNode, hvm⟩
+  refine (lt50M_bwp (hzNode.mono (by omega)) (hkey.mono (by omega))).step ?_
+  intro _ _ _ _ ⟨_, hgt0⟩
+  refine (lt50M_bwp (hkey.mono (by omega)) (hmNode.mono (by omega))).step ?_
+  intro _ _ _ _ ⟨_, hltMax⟩
+  refine (lt50M_bwp (hlo.mono (by omega)) (hkey.mono (by omega))).step ?_
+  intro _ _ _ _ ⟨_, hloKey⟩
+  refine (lt50M_bwp (hkey.mono (by omega)) (hhi.mono (by omega))).step ?_
+  intro _ _ _ _ ⟨_, hkeyHi⟩
+  refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
+  intro _ _ _ _ ⟨_, _, hidxLt⟩
+  refine (gapM_bwp hp (hlo.mono (by omega)) (hhi.mono (by omega))).step ?_
+  intro oldLeaf _ _ _ ⟨_, bold, hclo, hchi, hvold, _⟩
+  refine (gapM_bwp hp (hlo.mono (by omega)) (hkey.mono (by omega))).step ?_
+  intro leftLeaf _ _ _ ⟨_, bleft, _, _, hvleft, _⟩
+  refine (gapM_bwp hp (hzNode.mono (by omega)) (hzNode.mono (by omega))).step ?_
+  intro emptyLeaf _ _ _ ⟨_, bempty, _, _, hvempty, _⟩
+  refine (gapM_bwp hp (hkey.mono (by omega)) (hhi.mono (by omega))).step ?_
+  intro rightLeaf _ _ _ ⟨_, bright, _, _, hvright, hcr⟩
+  refine (pathM_bwp hp gapPath (by omega) (bold.mono (by omega)) (fun u hu => (hgp u hu).mono (by omega))).step ?_
+  intro oldRoot _ _ _ ⟨_, boldR, hgapBound, hgpCan, hvoldR⟩
+  refine (sameNodeM_bwp boldR (hpre.mono (by omega))).step ?_
+  intro _ _ _ _ ⟨_, heqPre⟩
+  refine (pathM_bwp hp gapPath (by omega) (bleft.mono (by omega)) (fun u hu => (hgp u hu).mono (by omega))).step ?_
+  intro midRoot _ _ _ ⟨_, bmidR, _, _, hvmidR⟩
+  refine (pathM_bwp hp freePath (by omega) (bempty.mono (by omega)) (fun u hu => (hfp u hu).mono (by omega))).step ?_
+  intro midCheck _ _ _ ⟨_, bmidC, hfreeBound, hfpCan, hvmidC⟩
+  refine (sameNodeM_bwp bmidC (bmidR.mono (by omega))).step ?_
+  intro _ _ _ _ ⟨_, heqMid⟩
+  refine (pathM_bwp hp freePath (by omega) (bright.mono (by omega)) (fun u hu => (hfp u hu).mono (by omega))).weaken ?_
+  intro o _ _ _ ⟨_, bo, _, _, hvo⟩
+  have hco : Canonical (o.val V) := by
+    rw [hvo]
+    clear hvo
+    induction freePath generalizing rightLeaf with
+    | nil => simpa [path] using hcr
+    | cons s rest ih =>
+      simp only [List.map_cons, path]
+      have hstep : ∀ (acc : D50), Canonical acc →
+          ∀ (ls : List D50) (idx : Word), Canonical (path P ls idx acc) := by
+        intro acc hacc ls
+        induction ls generalizing acc with
+        | nil => intro idx; exact hacc
+        | cons t ts ihs => intro idx; exact ihs _ (pair_canonical P 27 _ _) _
+      exact hstep _ (pair_canonical P 27 _ _) _ _
+  rw [hvz, d50Zero_toNat] at hgt0
+  rw [hvm, d50Max400_toNat] at hltMax
+  rw [hvold] at hvoldR
+  rw [hvleft] at hvmidR
+  rw [hvempty, hvz] at hvmidC
+  rw [hvright] at hvo
+  refine ⟨by omega, bo, hclo, hchi, hckey, hco, hgt0, hltMax, hloKey, hkeyHi, hidxLt rfl,
+    hgapBound, hfreeBound, hgpCan, hfpCan, hvoldR.symm.trans heqPre,
+    hvmidC.symm.trans (heqMid.trans hvmidR), hvo⟩
+
 end
 
-#assert_std_axioms canonical_iff_shr16 pair_canonical pairInput_inj tooth_noncanonical_sibling_forges_pair checkCanonicalM_bwp pairM_bwp selectM_bwp pathM_bwp
+#assert_std_axioms canonical_iff_shr16 d50ToNat_lt_of_canonical d50ToNat_inj pair_canonical
+  pairInput_inj tooth_noncanonical_sibling_forges_pair tooth_noncanonical_gap_lo_forges_hi
+  checkCanonicalM_bwp sameNodeM_bwp zeroNodeM_bwp max400NodeM_bwp
+  pairM_bwp gapM_bwp selectM_bwp pathM_bwp ltLimbsFoldM_bwp lt50M_bwp insertGapM_bwp
 
 end PanZk.Zkvm.SolanaSquared.DirectoryIndex

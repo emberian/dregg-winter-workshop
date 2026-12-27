@@ -2954,3 +2954,111 @@ fn an_older_state_of_the_notes_is_not_taken_after_a_newer_one() {
     // The epochs that a batch says are as many as it has.
     assert!(sync(&later, u64::MAX, &[&[]]).unwrap_err().contains("Invalid epoch range"));
 }
+
+#[test]
+fn directory_lease_matches_receivers_lease_paid_tx_and_handles_rollover_and_controls() {
+    use dsig_field::keccak::digest50_to_words;
+    use dsig_solana_wire::ledger_run::{ZERO, compress};
+    use solana2_wallet::engine::step::{chain, sig_ok, wide};
+
+    me();
+    let mine = un(&one_time());
+    let here_hex = ask1("accountAt", json!({ "key": hex(&mine) })).unwrap();
+    let here_bytes = un(&here_hex);
+    let word = |v: &[u8]| short(&[v, &[0; 18]].concat());
+    let payer_key = word(&here_bytes);
+    let dir_bytes = [0x42u8; 32];
+    let treasury_bytes = [0x77u8; 32];
+    let dir_key = word(&dir_bytes);
+    let treasury_key = word(&treasury_bytes);
+    let stmt: [u8; 50] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+    let pay_salt_seed_bytes = [0x9au8; 32];
+    let pay_salt_seed = word(&pay_salt_seed_bytes);
+    let price = 1_000_000u64;
+    let inst = word(&[10u8; 32]);
+    let state = [1u64, 0, 0, 0];
+
+    // Exact `receivers.rs::lease_paid_tx` formula (verified independently of `step::tx_of`).
+    let w = digest50_to_words(&stmt);
+    let commit_stmt = compress(&[w[0], w[1], w[2], w[3]], &[w[4], w[5], w[6], 0]);
+    let pay_salt = compress(&commit_stmt, &pay_salt_seed);
+    let exit_owed = compress(&treasury_key, &compress(&ZERO, &compress(&[8, price, 0, 0], &ZERO)));
+    let expected_tx = compress(&compress(&compress(&ZERO, &compress(&pay_salt, &exit_owed)), &payer_key), &dir_key);
+
+    let make = |nonce: u64, signed_nonces: Vec<String>, lamports: u64, fee: u64, dir: &[u8; 32], tr: &[u8; 32], st: &[u8; 50]| {
+        json!({
+            "update": {
+                "nonce": nonce.to_string(),
+                "commitment": hex(&[&[1][..], &[0; 49]].concat()),
+                "lamports": lamports.to_string(),
+                "fee": fee.to_string(),
+                "maxFee": fee.to_string(),
+                "what": {
+                    "directoryLease": {
+                        "directory": hex(dir),
+                        "treasury": hex(tr),
+                        "statement": hex(st),
+                    }
+                },
+                "until": "68",
+                "salt": hex(&pay_salt_seed_bytes),
+                "signed": signed_nonces,
+            }
+        })
+    };
+
+    // 1. Direct payment without key rollover: bit-for-bit `tx == lease_paid_tx` and verified leg sig.
+    let req = make(3, vec!["0".into(), "1".into(), "2".into()], price, 0, &dir_bytes, &treasury_bytes, &stmt);
+    let rev = review(&req);
+    assert_eq!(rev["refused"], Value::Null, "{rev}");
+    assert!(text_of(&rev).contains("permanently links"), "{rev}");
+    let s = sign(&req, &rev["shown"]).unwrap();
+    assert_eq!(s["change"], Value::Null);
+    assert_eq!(s["from"], here_hex);
+    assert_eq!(s["to"], Value::Null);
+    assert_eq!(s["until"], "68");
+    assert_eq!(un(&s["tx"]), wide(&expected_tx)[..32]);
+    let (sig, until) = until_of(&s["auth"][0]);
+    assert_eq!(until, 68);
+    let leg_nonce: u64 = s["uses"][0]["nonce"].as_str().unwrap().parse().unwrap();
+    let expected_digest = chain(&[expected_tx, payer_key, state, [(-(price as i64)) as u64, 0, 0, 0], state, word(&mine), inst, [1, leg_nonce, 68, 0]]);
+    assert_eq!(un(&s["uses"][0]["digest"]), wide(&expected_digest)[..32]);
+    assert!(sig_ok(&word(&mine), leg_nonce, &expected_digest, &sig));
+
+    // 2. Approval binding: altering statement, treasury, or directory invalidates `shown`.
+    let mut bad_stmt = stmt;
+    bad_stmt[49] ^= 1;
+    assert!(sign(&make(3, vec!["0".into(), "1".into(), "2".into()], price, 0, &dir_bytes, &treasury_bytes, &bad_stmt), &rev["shown"]).is_err());
+    let mut bad_tr = treasury_bytes;
+    bad_tr[0] ^= 1;
+    assert!(sign(&make(3, vec!["0".into(), "1".into(), "2".into()], price, 0, &dir_bytes, &bad_tr, &stmt), &rev["shown"]).is_err());
+
+    // 3. Key rollover at generation threshold (> 3/4 of 1024): emits `change` AND signs leg under `change.next`.
+    let roll_nonce = 800u64;
+    let roll_req = make(roll_nonce, (0..roll_nonce).map(|n| n.to_string()).collect(), price, 0, &dir_bytes, &treasury_bytes, &stmt);
+    let roll_rev = review(&roll_req);
+    assert_eq!(roll_rev["refused"], Value::Null, "{roll_rev}");
+    let roll_s = sign(&roll_req, &roll_rev["shown"]).unwrap();
+    assert!(roll_s["change"].is_object(), "expected key rollover change: {roll_s}");
+    assert_eq!(un(&roll_s["tx"]), wide(&expected_tx)[..32]);
+    let next_vk = word(&un(&roll_s["change"]["next"]));
+    let (roll_sig, roll_until) = until_of(&roll_s["auth"][0]);
+    assert_eq!(roll_until, 68);
+    let roll_leg_nonce: u64 = roll_s["uses"][1]["nonce"].as_str().unwrap().parse().unwrap();
+    let roll_digest = chain(&[expected_tx, payer_key, state, [(-(price as i64)) as u64, 0, 0, 0], state, next_vk, inst, [1, roll_leg_nonce, 68, 0]]);
+    assert!(sig_ok(&next_vk, roll_leg_nonce, &roll_digest, &roll_sig));
+
+    // 4. Negative controls: nonzero fee, zero amount, >= 2^62 amount, zero treasury/directory, self-pay.
+    for bad in [
+        make(3, vec!["0".into(), "1".into(), "2".into()], price, 5_000, &dir_bytes, &treasury_bytes, &stmt),
+        make(3, vec!["0".into(), "1".into(), "2".into()], 0, 0, &dir_bytes, &treasury_bytes, &stmt),
+        make(3, vec!["0".into(), "1".into(), "2".into()], 1 << 62, 0, &dir_bytes, &treasury_bytes, &stmt),
+        make(3, vec!["0".into(), "1".into(), "2".into()], price, 0, &dir_bytes, &[0; 32], &stmt),
+        make(3, vec!["0".into(), "1".into(), "2".into()], price, 0, &[0; 32], &treasury_bytes, &stmt),
+    ] {
+        assert!(review(&bad)["refused"].is_string(), "expected refusal for {bad}");
+    }
+    let self_pay = make(3, vec!["0".into(), "1".into(), "2".into()], price, 0, here_bytes.as_slice().try_into().unwrap(), &treasury_bytes, &stmt);
+    let self_rev = review(&self_pay);
+    assert!(sign(&self_pay, &self_rev["shown"]).is_err(), "payer == directory must fail");
+}

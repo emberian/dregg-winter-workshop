@@ -86,7 +86,7 @@ fn location(id: u8) -> oblivious_naming::living::ScopeOpening {
 fn scoped(scope: &Hash, owner: &Owner, id: u8, raw: &[u8]) -> Op {
     let msg = registration_message(scope, raw, None);
     let signature = owner_sig(owner, &msg, names::v2::OWNER_CONTEXT) + &hex::encode(location(id).prove(&msg));
-    Op::Register { record: hex::encode(raw), signature, attestation: None }
+    Op::Register { record: hex::encode(raw), signature, attestation: None, lease_payment: None }
 }
 
 fn register(scope: &Hash, owner: &Owner, id: u8, slots: Vec<RoutedCapSlot>) -> Op {
@@ -97,7 +97,7 @@ fn register(scope: &Hash, owner: &Owner, id: u8, slots: Vec<RoutedCapSlot>) -> O
 
 fn signed_update(scope: &Hash, signer: &Owner, raw: &[u8]) -> Op {
     let msg = names::v2::update(scope, raw).unwrap().digest(&names::v2::home(scope));
-    Op::Register { record: hex::encode(raw), signature: owner_sig(signer, &msg, od::UPDATE_CONTEXT), attestation: None }
+    Op::Register { record: hex::encode(raw), signature: owner_sig(signer, &msg, od::UPDATE_CONTEXT), attestation: None, lease_payment: None }
 }
 
 fn profile(msg: &Digest) -> names::v2::WebProof {
@@ -124,7 +124,7 @@ fn web_locator_requires_a_proved_exchange_on_the_same_statement() {
     let evidence = profile(&msg);
     let op = |proof| Op::Register { record: hex::encode(&raw),
         signature: owner_sig(&owner, &registration_message(&scope, &raw, None), names::v2::OWNER_CONTEXT),
-        attestation: Some(proof) };
+        attestation: Some(proof), lease_payment: None };
     let proof = serde_json::to_string(&evidence).unwrap();
     let old_vote = sig(&SigningKey::from_bytes(&[83; 32]), &msg);
     let mut changed = evidence.clone();
@@ -412,7 +412,7 @@ fn browser(scope: Hash, secret: bool, seq: u64, slot: u64) -> (Digest, Op) {
     assert!(value["locatorMessage"].is_null());
     let field = |key: &str| value[key].as_str().unwrap().to_owned();
     (names::v2::bytes(&field("nameKey")).unwrap(), Op::Register {
-        record: field("record"), signature: field("signature"), attestation: None,
+        record: field("record"), signature: field("signature"), attestation: None, lease_payment: None,
     })
 }
 
@@ -509,7 +509,7 @@ fn global_lease_needs_a_blind_token_and_the_paid_l1_manifest() {
     assert!(!GlobalToken::verify(p, &keys.name_key, &[0; 50], &token));
     let op = Op::Register { record: hex::encode(&first),
         signature: owner_sig(&owner, &registration_message(&scope, &first, None), names::v2::OWNER_CONTEXT),
-        attestation: Some(hex::encode(token)) };
+        attestation: Some(hex::encode(token)), lease_payment: None };
     assert!(t.batch(&[], vec![item(op.clone())], &[]).results[0].is_err());
     let (id, parts) = oblivious_naming::forced::lease_upload(&op.encode()).unwrap();
     let entry = |brings: Vec<u8>, amount, to| {

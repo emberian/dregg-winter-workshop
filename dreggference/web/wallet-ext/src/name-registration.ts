@@ -9,7 +9,7 @@ import type { Network } from "./wallet.ts";
 
 export type DirectoryQuote = {
   committee: string; total: number; threshold: number; nextSlot: string; slot: string;
-  web: boolean; treasury: string; lamports: string; slots: string;
+  web: boolean; treasury: string; lamports: string; slots: string; graceSlots?: string; bound?: boolean;
 };
 
 const endpoint = "/names/v2/blind-eval";
@@ -25,12 +25,14 @@ export async function directoryTerms(core: Core, desk: Desk, net: Network) {
   const shown = core.call<{ commitment: string | null }>({ verifyAccount: {
     anchor: net.anchor, account: { address: view.key_hex, opening, held: null },
   } }, unhex(account.package_hex));
-  const lettersChain = view.letters_chain_hex, instance = net.instance;
+  const lettersChain = view.letters_chain_hex, instance = net.instance, state = shown.commitment?.slice(0,64) ?? "";
   desk.call({ root: { account: view.key_hex, instance, lettersChain, letters: String(view.letters),
-    root: view.root_hex, studio: view.studio_hex, doors: view.doors_hex, state: shown.commitment?.slice(0,64) ?? "" } });
+    root: view.root_hex, studio: view.studio_hex, doors: view.doors_hex, state,
+    ...(view.boundFrame ? { boundFrame: view.boundFrame } : {}) } });
   if (typeof view.params !== "string" || view.params.length > 16 << 20) throw new Error("Invalid committee parameters.");
   const params = unhex(view.params);
-  const { ok: quote } = desk.call<DirectoryQuote>({ v2: { terms: { instance, lettersChain, v2: view.v2 } } }, params);
+  const { ok: quote } = desk.call<DirectoryQuote>({ v2: { terms: { instance, lettersChain, v2: view.v2,
+    ...(view.boundFrame ? { boundFrame: view.boundFrame, state } : {}) } } }, params);
   if (view.seats.length !== quote.total || view.seats.some((s,i) => s.id !== i || s.path !== endpoint))
     throw new Error("Invalid directory seat routes.");
   return { node, params, quote: { ...quote, web: quote.web && view.profileProver === true } };
