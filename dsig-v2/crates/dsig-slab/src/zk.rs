@@ -296,6 +296,9 @@ fn select_uniform_plan(
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
     let min_bits = layout.committed_vars().max(16);
     let place = |plan: UniformPlan| {
+        if (1u64 << plan.pad_bits).saturating_sub(plan.params.queries as u64) < slot_words as u64 {
+            return None;
+        }
         let bv = plan.params.bit_vars;
         let bank_words = cop_slots.checked_add(2 * bv)?.checked_mul(slot_words)?;
         // The pieces start on a fresh row after the bank: a claim batch's pads then meet claim
@@ -1214,7 +1217,7 @@ impl<E: MulField> ZkSlabProver<E> {
                 }
                 wipe_words_ct(as_words_mut(&mut made));
                 drop((held, made));
-                u.plan.open_bound_encoded(&u.bound, state, &eval_claim, word_claim.as_ref(), wire, t).map_err(|e| match e {
+                u.plan.open_hidden_batch_encoded(&u.bound, state, &eval_claim[0], word_claim.as_ref(), wire, t).map_err(|e| match e {
                     UniformError::GeneralPosition => ZkSlabError::GeneralPosition,
                     UniformError::InfeasibleShape => ZkSlabError::Pcs(BinPcsError::Size),
                     UniformError::Pcs(p) => ZkSlabError::Pcs(p),
@@ -1844,6 +1847,25 @@ mod tests {
         sv.run_hidden(&co, &wp, &mut tv).unwrap();
         sv.run_hidden(&wiring, &wrp, &mut tv).unwrap();
         sv.finish_uniform(&opening, &mut tv).unwrap();
+
+        // `PlanChoice::Pinned` with `pad_null < E::WORDS` must be refused before commit:
+        // canonical `Common128` (`q = 29, pad_bits = 5, pad_null = 3`) fits `BinExt192` (`E::WORDS = 3`)
+        // but is refused at `BinExt` (`E::WORDS = 5`).
+        let cop_slots = cop_mask_slots(&shapes);
+        let narrow_common = pcs::BinPcsParams::new_with_schedule(19, 8, vec![6, 1], 6, BinTarget::Common128, 20).unwrap();
+        assert_eq!(
+            resolve_uniform_plan_at::<BinExt>(&layout, cop_slots, BinTarget::Common128, &PlanChoice::Pinned(narrow_common.clone())),
+            Err(ZkSlabError::TableSize)
+        );
+        assert!(
+            resolve_uniform_plan_at::<dsig_binfield::BinExt192>(&layout, cop_slots, BinTarget::Common128, &PlanChoice::Pinned(narrow_common)).is_ok()
+        );
+        // Canonical `18/Classical128/pow=20` (`q = 60, pad_bits = 6, pad_null = 4 < 5`) is refused at `Classical128`.
+        let short_c128 = pcs::BinPcsParams::new_with_schedule(18, 6, vec![5], 7, BinTarget::Classical128, 20).unwrap();
+        assert_eq!(
+            resolve_uniform_plan_at::<BinExt>(&layout, cop_slots, BinTarget::Classical128, &PlanChoice::Pinned(short_c128)),
+            Err(ZkSlabError::TableSize)
+        );
     }
 
     /// Fixed-coin algebraic opening HVZK bijection (matching Lean's fixed-coin `UniformWholeSystem`):
@@ -2164,6 +2186,7 @@ mod tests {
         if let UniformBackend::RowLab = backend {
             assert!(q_1.iter().any(|&x| x != BinExt::ZERO), "fixture must exercise joint batch correction");
         }
+        assert_eq!(q_1[2 * (6 + plan.pad_bits)], BinExt::ZERO, "the first active c0 still uses disjoint blocks");
         let active_idx: Vec<usize> = (2 * (6 + plan.pad_bits)..batch_slots).collect();
         let n_bits = 320 * active_idx.len();
         let pack_bits = |v: &[BinExt]| -> Vec<u64> {

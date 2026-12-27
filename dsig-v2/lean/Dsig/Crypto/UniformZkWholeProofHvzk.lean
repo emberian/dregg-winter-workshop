@@ -21,15 +21,15 @@ The proof system here is a `UniformWholeSystem`: any additive maps for the opene
 coupling and the sum-checks, any Boolean tests, with the rank conditions H1 to H4 as hypotheses. No
 theorem here or elsewhere says that the messages of the prover that runs are such a system's, or that
 H1 to H3 hold of its layout: the prover checks the ranks at run time
-(`UniformPlan::general_position`), and only H4's count is proved of the shipped rows (item 3). So
+(`UniformPlan::general_position`), and the per-row pad count (item 3) alone does not imply H4. So
 "whole proof" is the whole of this model's view.
 
-1. **Joint Whole-Proof View & `pad_null ≥ 5` Coupling Masking (`WholeUniformView`,
+1. **Joint Whole-Proof View & Coupling Masking (`WholeUniformView`,
    `pad_null_lifts_to_opening_kernel`, `padKernelReachesCoupling_of_rightInv`,
    `whole_masked_ker_of_four`):**
-   Models `(openedStage0Pads, claimCouplingExt5, sumcheckRoundPolys, foldChallengeFibers)` and
-   composes `OpeningMask.maskedKer_of_three` (H1 + H2 + `ker W`-H3) with H4 (`padNullDim ≥ 5`
-   lifted pad-kernel shifts spanning all 5 `GF(2^64)` limbs of `BinExt = GF(2^64)^5`).
+   Models `(openedStage0Pads, claimCoupling, sumcheckRoundPolys, foldChallengeFibers)` and
+   composes `OpeningMask.maskedKer_of_three` (H1 + H2 + `ker W`-H3) with H4 (lifted kernel
+   shifts spanning the specified `m` coupling coordinates).
 2. **Involutive Affine Bijection & Zero Retry Leakage (`uniform_whole_proof_two_witness_bijection`,
    `uniform_whole_proof_prhl_zero_dist`, `uniform_whole_proof_zero_retry_leakage`):**
    Constructs an involutive affine bijection `φ_{w0, w1}` on `(u_rows, pad_randomness)` preserving
@@ -137,9 +137,8 @@ def FLinear {I K : Type} (V : (I → F) → K → F) : Prop :=
   Additive V ∧ ∀ (c : F) (x : I → F), V (smul c x) = smul c (V x)
 
 /-- An observation that reads `m` entries of the table, at positions `pos o`, with weights `M o`:
-the form of each observation map of the whole proof. An opened fiber value, a limb of the claim
-coupling and a coefficient of a sum-check round polynomial are each a fixed weighted sum of
-committed entries, the weights being functions of the verifier's coins and the layout. -/
+the weights are functions of the coins and layout. Use the scalar field of the read.
+For the claim batch on packed words the scaled columns give a binary read. -/
 def readMap {I K : Type} (m : Nat) (pos : K → Fin m → I) (M : K → Fin m → F) :
     (I → F) → K → F :=
   fun t o => rsum m (fun k => M o k * t (pos o k))
@@ -184,27 +183,30 @@ theorem fLinear_linComb {Idx K : Type} {V : (Idx → F) → K → F} (hV : FLine
     rw [hsplit, hV.1, hV.2, ih (fun k => coeffs k.castSucc) (fun k => basis k.castSucc)]
     funext o; rfl
 
+variable {m : Nat}
+
 /-- Joint four-component whole-proof view emitted by `UniformPlan` (`ZKU1`) on non-abort:
-`(openedStage0Pads, claimCouplingExt5, sumcheckRoundPolys, foldChallengeFibers)`. -/
-structure WholeUniformView (F KF KL KS : Type) where
+`(openedStage0Pads, claimCoupling, sumcheckRoundPolys, foldChallengeFibers)`. -/
+structure WholeUniformView (F KF KL KS : Type) (m : Nat := 5) where
   openedStage0Pads : KF → F
-  claimCouplingExt5 : Fin 5 → F
+  claimCoupling : Fin m → F
   sumcheckRoundPolys : KL → F
   foldChallengeFibers : KS → F
 
 /-- Evaluate the four-component whole-proof view on a committed table `t : Idx → F`. -/
 def wholeViewOfTable {Idx KF KL KS : Type}
-    (Fib : (Idx → F) → KF → F) (Coup : (Idx → F) → Fin 5 → F)
+    (Fib : (Idx → F) → KF → F) (Coup : (Idx → F) → Fin m → F)
     (LR : (Idx → F) → KL → F) (S : (Idx → F) → KS → F)
-    (t : Idx → F) : WholeUniformView F KF KL KS :=
+    (t : Idx → F) : WholeUniformView F KF KL KS m :=
   ⟨Fib t, Coup t, LR t, S t⟩
 
 /-- **H4 (`PadKernelReachesCoupling`):** uniform-supported shifts in `ker(Fib) ∩ ker(S) ∩ ker(LR)`
-span all 5 `GF(2^64)` limbs of the `BinExt` claim-batch coupling. -/
+span all `m` coordinates of the coupling. This is a sufficient condition for masking.
+For dependent messages it is stronger than reaching all residuals. -/
 def PadKernelReachesCoupling {Idx KF KS KL : Type} (unif : Idx → Bool)
     (Fib : (Idx → F) → KF → F) (S : (Idx → F) → KS → F) (LR : (Idx → F) → KL → F)
-    (Coup : (Idx → F) → Fin 5 → F) : Prop :=
-  ∀ target : Fin 5 → F,
+    (Coup : (Idx → F) → Fin m → F) : Prop :=
+  ∀ target : Fin m → F,
     ∃ κ, Supp unif κ ∧ Fib κ = zero ∧ S κ = zero ∧ LR κ = zero ∧ Coup κ = target
 
 /-- **Pad-block kernel lift (`pad_null_lifts_to_opening_kernel`):**
@@ -232,24 +234,23 @@ theorem pad_null_lifts_to_opening_kernel {Idx KF KS KL KW : Type}
   · rw [hS (add p e) z, heS, hzS, add_zero_zero]
   · rw [hWu.of_row.map_add_supp hW (add p e) z hzSupp, hpeW]
 
-/-- **Constructive Rank-5 Discharge of H4 (`padKernelReachesCoupling_of_rightInv`):**
-When `padNullDim ≥ 5` lifted opening-kernel shifts `κ` have a `padNullDim × 5` right-inverse `R`
-under `F`-linear `Coup` (`Coup(κ) * R = I_5`), `PadKernelReachesCoupling` holds on all of `F^5`. -/
+/-- A right inverse on the `m` coupling coordinates gives a supported correction
+for every target. The number of columns can include lifts from many rows. -/
 theorem padKernelReachesCoupling_of_rightInv {Idx KF KS KL : Type}
     {unif : Idx → Bool}
     {Fib : (Idx → F) → KF → F} {S : (Idx → F) → KS → F}
-    {LR : (Idx → F) → KL → F} {Coup : (Idx → F) → Fin 5 → F}
+    {LR : (Idx → F) → KL → F} {Coup : (Idx → F) → Fin m → F}
     (hFib : FLinear Fib) (hS : FLinear S) (hLR : FLinear LR) (hCoup : FLinear Coup)
-    (padNullDim : Nat) (_hDim : 5 ≤ padNullDim)
+    (padNullDim : Nat)
     (κ : Fin padNullDim → Idx → F)
     (hκSupp : ∀ k, Supp unif (κ k)) (hκFib : ∀ k, Fib (κ k) = zero)
     (hκS : ∀ k, S (κ k) = zero) (hκLR : ∀ k, LR (κ k) = zero)
-    (R : Fin padNullDim → Fin 5 → F)
-    (hRightInv : ∀ l m : Fin 5,
+    (R : Fin padNullDim → Fin m → F)
+    (hRightInv : ∀ l m : Fin m,
       rsum padNullDim (fun k => Coup (κ k) l * R k m) = if l = m then 1 else 0) :
     PadKernelReachesCoupling unif Fib S LR Coup := by
   intro target
-  let coeffs : Fin padNullDim → F := fun k => rsum 5 (fun m => R k m * target m)
+  let coeffs : Fin padNullDim → F := fun k => rsum m (fun m => R k m * target m)
   refine ⟨linComb padNullDim coeffs κ, supp_linComb unif padNullDim coeffs κ hκSupp, ?_, ?_, ?_, ?_⟩
   · rw [fLinear_linComb hFib]; funext o
     rw [rsum_congr (g := fun _ => (0 : F)), rsum_zero]; · rfl
@@ -262,12 +263,12 @@ theorem padKernelReachesCoupling_of_rightInv {Idx KF KS KL : Type}
     · intro k; rw [hκLR k]; simp only [zero]; grind
   · rw [fLinear_linComb hCoup]; funext l
     have h1 : rsum padNullDim (fun k => coeffs k * Coup (κ k) l) =
-        rsum padNullDim (fun k => rsum 5 (fun m => (Coup (κ k) l * R k m) * target m)) := by
+        rsum padNullDim (fun k => rsum m (fun m => (Coup (κ k) l * R k m) * target m)) := by
       apply rsum_congr; intro k; dsimp only [coeffs]; rw [← rsum_mul_right]
       apply rsum_congr; intro m; grind
     rw [h1, rsum_comm]
-    have h2 : rsum 5 (fun m => rsum padNullDim (fun k => (Coup (κ k) l * R k m) * target m)) =
-        rsum 5 (fun m => if m = l then target l else 0) := by
+    have h2 : rsum m (fun m => rsum padNullDim (fun k => (Coup (κ k) l * R k m) * target m)) =
+        rsum m (fun m => if m = l then target l else 0) := by
       apply rsum_congr; intro m; rw [rsum_mul_right, hRightInv l m]
       by_cases hml : m = l
       · subst hml; simp; grind
@@ -277,7 +278,7 @@ theorem padKernelReachesCoupling_of_rightInv {Idx KF KS KL : Type}
 /-- Whole-proof `ker W` masking: every caller-data difference `d ∈ ker W` admits a uniform shift
 `u` cancelling all four whole-proof observations `(Fib, Coup, LR, S)`. -/
 def WholeMaskedKer {Idx KF KS KL KW : Type} (unif : Idx → Bool)
-    (Fib : (Idx → F) → KF → F) (Coup : (Idx → F) → Fin 5 → F)
+    (Fib : (Idx → F) → KF → F) (Coup : (Idx → F) → Fin m → F)
     (LR : (Idx → F) → KL → F) (S : (Idx → F) → KS → F)
     (W : (Idx → F) → KW → F) : Prop :=
   ∀ d, Off unif d → W d = zero →
@@ -288,7 +289,7 @@ def WholeMaskedKer {Idx KF KS KL KW : Type} (unif : Idx → Bool)
 Composes `OpeningMask.maskedKer_of_three` (H1 + H2 + `ker W`-H3) with H4 (`PadKernelReachesCoupling`). -/
 theorem whole_masked_ker_of_four (h2 : (2 : F) = 0) {Idx KF KS KL KW : Type}
     {pad row : Idx → Bool}
-    {Fib : (Idx → F) → KF → F} {Coup : (Idx → F) → Fin 5 → F}
+    {Fib : (Idx → F) → KF → F} {Coup : (Idx → F) → Fin m → F}
     {LR : (Idx → F) → KL → F} {S : (Idx → F) → KS → F} {W : (Idx → F) → KW → F}
     (hFib : Additive Fib) (hCoup : Additive Coup) (hLR : Additive LR) (hS : Additive S)
     (hW : Additive W) (hWu : VanishesOn (uniform pad row) W)
@@ -376,12 +377,12 @@ structure PublicStatement (Shape PubIo : Type) where
   pubIo : PubIo
 
 /-- Whole-proof `UniformPlan` (`ZKU1`) system at fixed public verifier coins. -/
-structure UniformWholeSystem (F Idx KF KL KS KW Shape PubIo Witness Coins : Type) [CommRing F] where
+structure UniformWholeSystem (F Idx KF KL KS KW Shape PubIo Witness Coins : Type) [CommRing F] (m : Nat := 5) where
   pad : Idx → Bool
   row : Idx → Bool
   disj : DisjointPadRow pad row
   Fib : (Idx → F) → KF → F
-  Coup : (Idx → F) → Fin 5 → F
+  Coup : (Idx → F) → Fin m → F
   LR : (Idx → F) → KL → F
   S : (Idx → F) → KS → F
   W : (Idx → F) → KW → F
@@ -397,37 +398,37 @@ structure UniformWholeSystem (F Idx KF KL KS KW Shape PubIo Witness Coins : Type
     ∀ stmt w0 w1, validWitness stmt w0 → validWitness stmt w1 →
       W (dataOfWitness w0) = W (dataOfWitness w1)
   generalPositionCheck : PublicStatement Shape PubIo → Coins → Bool
-  viewGate : WholeUniformView F KF KL KS → Bool
+  viewGate : WholeUniformView F KF KL KS m → Bool
 
 namespace UniformWholeSystem
 
 variable {Idx KF KL KS KW Shape PubIo Witness Coins : Type}
 
-def wholeView (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins)
-    (w : Witness) (r : MaskTape F Idx sys.pad sys.row) : WholeUniformView F KF KL KS :=
+def wholeView (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins m)
+    (w : Witness) (r : MaskTape F Idx sys.pad sys.row) : WholeUniformView F KF KL KS m :=
   wholeViewOfTable sys.Fib sys.Coup sys.LR sys.S (MaskTape.assemble (sys.dataOfWitness w) r)
 
-def nonAbort (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins)
+def nonAbort (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins m)
     (stmt : PublicStatement Shape PubIo) (coins : Coins)
     (w : Witness) (r : MaskTape F Idx sys.pad sys.row) : Bool :=
   sys.generalPositionCheck stmt coins && sys.viewGate (sys.wholeView w r)
 
-def proverOut (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins)
+def proverOut (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins m)
     (stmt : PublicStatement Shape PubIo) (coins : Coins)
-    (w : Witness) (r : MaskTape F Idx sys.pad sys.row) : Option (WholeUniformView F KF KL KS) :=
+    (w : Witness) (r : MaskTape F Idx sys.pad sys.row) : Option (WholeUniformView F KF KL KS m) :=
   if sys.nonAbort stmt coins w r then some (sys.wholeView w r) else none
 
 end UniformWholeSystem
 
 /-- **Whole-Proof Two-Witness Affine Bijection Equivariance
 (`uniform_whole_proof_two_witness_bijection`):**
-Under H1 + H2 (`J = 16` full rank) + `ker W`-H3 + H4 (`padNullDim ≥ 5` coupling span), for any
+Under H1 + H2 (`J = 16` full rank) + `ker W`-H3 + H4 (span of the `m` coupling coordinates), for any
 valid witnesses `w0, w1` satisfying `(circuitShape, pubIo)`, there exists an explicit involutive
 affine bijection `φ` on `(u_rows, pad_randomness)` preserving both `nonAbort` (zero retry/timing
 leakage) and `WholeUniformView` identically. -/
 theorem uniform_whole_proof_two_witness_bijection (h2 : (2 : F) = 0)
     {Idx KF KL KS KW Shape PubIo Witness Coins : Type}
-    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins)
+    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins m)
     (hpads : PadsReachFibers sys.pad sys.row sys.Fib)
     (hrows : RowsReachStage sys.row sys.Fib sys.S)
     (hearly : KernelReachesEarlyKer sys.row sys.Fib sys.S sys.LR sys.W)
@@ -492,17 +493,17 @@ structure TapeCodec (F Idx : Type) [CommRing F] (pad row : Idx → Bool) (tapeSi
   decode_encode : ∀ r : MaskTape F Idx pad row, decode (encode r) = r
 
 def wholeProverDist {Idx KF KL KS KW Shape PubIo Witness Coins : Type} {tapeSize : Nat}
-    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins)
+    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins m)
     (codec : TapeCodec F Idx sys.pad sys.row tapeSize)
     (stmt : PublicStatement Shape PubIo) (coins : Coins) (w : Witness) :
-    Dist tapeSize (Option (WholeUniformView F KF KL KS)) :=
+    Dist tapeSize (Option (WholeUniformView F KF KL KS m)) :=
   fun i => sys.proverOut stmt coins w (codec.decode i)
 
 /-- **Whole-Proof `pRHL` Statistical Zero-Knowledge Theorem (`uniform_whole_proof_prhl_zero_dist`):**
 Yields exact `0` `pRHL` total-variation distance across `(nonAbort, WholeUniformView)`. -/
 theorem uniform_whole_proof_prhl_zero_dist (h2 : (2 : F) = 0)
     {Idx KF KL KS KW Shape PubIo Witness Coins : Type} {tapeSize : Nat}
-    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins)
+    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins m)
     (codec : TapeCodec F Idx sys.pad sys.row tapeSize)
     (hpads : PadsReachFibers sys.pad sys.row sys.Fib)
     (hrows : RowsReachStage sys.row sys.Fib sys.S)
@@ -516,7 +517,7 @@ theorem uniform_whole_proof_prhl_zero_dist (h2 : (2 : F) = 0)
     PrhlCoupling tapeSize tapeSize
       (wholeProverDist sys codec stmt coins w0)
       (wholeProverDist sys codec stmt coins w1) Eq 0 ∧
-    ∀ D : Option (WholeUniformView F KF KL KS) → Bool,
+    ∀ D : Option (WholeUniformView F KF KL KS m) → Bool,
       natAbsDiff
         ((wholeProverDist sys codec stmt coins w0).mass D)
         ((wholeProverDist sys codec stmt coins w1).mass D) = 0 := by
@@ -538,7 +539,7 @@ theorem uniform_whole_proof_prhl_zero_dist (h2 : (2 : F) = 0)
 /-- **Zero Witness-Dependent Retry-Count / Timing Leakage Corollary.** -/
 theorem uniform_whole_proof_zero_retry_leakage (h2 : (2 : F) = 0)
     {Idx KF KL KS KW Shape PubIo Witness Coins : Type} {tapeSize : Nat}
-    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins)
+    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins m)
     (codec : TapeCodec F Idx sys.pad sys.row tapeSize)
     (hpads : PadsReachFibers sys.pad sys.row sys.Fib)
     (hrows : RowsReachStage sys.row sys.Fib sys.S)
@@ -563,8 +564,8 @@ def shippedHidingRows : List Dsig.ConcreteSecurity.BinPcsPlan.Row :=
     ++ (commonHidingChainRows ++ commonHidingOffchainRows) ++ (smallTableRows ++ paymentRows ++ microRows)
 
 /-- **`pad_null ≥ 5` at every hiding row.** At `q` queries a data row's pad block has
-`2^(padBits q)` words, and at least five of them are beyond the opened fibers: the count that a claim
-coupling in `GF(2^64)^5` asks for (`PadKernelReachesCoupling`). The rows are the tables that the
+`2^(padBits q)` words, and at least five of them are beyond the opened fibers. This bounds the supply
+of columns per row, independently of their image under the coupling. The rows are the tables that the
 Rust plans are written from, so a row whose query count leaves fewer is refused here. -/
 theorem shippedHidingRows_pad_null_ge_five :
     shippedHidingRows.all (fun r =>

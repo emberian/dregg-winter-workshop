@@ -860,6 +860,10 @@ impl UniformPlan {
         {
             return Err(BinPcsError::Size);
         }
+        let min_pad_null = self.params.target.field_bits() / 64;
+        if (1u64 << self.pad_bits).saturating_sub(self.params.queries as u64) < min_pad_null {
+            return Err(BinPcsError::Size);
+        }
         if self.check_shape(1, self.params.queries).is_none() {
             return Err(BinPcsError::Size);
         }
@@ -920,6 +924,103 @@ impl UniformPlan {
             reduced::reduce(&self.params, &mut proof, &coins)?;
         }
         Ok(proof)
+    }
+
+    /// An inside-proof opening after a hidden claim batch at its *table-order*
+    /// point. The slab reserves whole rows for its bank and the last `J` rows
+    /// are a single aligned block. For this layout it suffices to be able to
+    /// set each bank row's folded bit value independently while fixing `F`
+    /// (`UniformBankRow.bankRow_h4_of_pad_rank`). `S` and `LR` are then repaired
+    /// in the last `J` rows, and the final evaluation fixes that block's
+    /// aggregate when its top selector is nonzero (`bankRow_all_rounds_zero`).
+    ///
+    /// The raw `c0`/`c2` pairs are dependent. In particular, the first `c0`
+    /// after the pad block still multiplies values from the same block.
+    /// A rank test on every bit of every pair would always refuse.
+    pub fn open_hidden_batch_encoded<E: ChallengeField>(
+        &self,
+        bound: &BoundStatement,
+        state: &BinProverState,
+        claim: &(Vec<E>, E),
+        words: Option<&WordClaim<E>>,
+        wire: FiberWire,
+        t: &mut BinTranscript,
+    ) -> Result<BinPcsProof<E>, UniformError> {
+        self.validate()?;
+        if !self.uniform_rows.is_power_of_two()
+            || self.pad_bits != (self.params.queries + 2).next_power_of_two().trailing_zeros() as usize
+            || (1u64 << self.pad_bits).saturating_sub(self.params.queries as u64) < E::WORDS as u64
+        {
+            return Err(UniformError::InfeasibleShape);
+        }
+        let mut trial = t.clone();
+        let (mut proof, coins) = self.open_inner(Some(bound), state, core::slice::from_ref(claim), words, &mut trial)?;
+        let top = 6 + self.row_bits() + self.uniform_rows.trailing_zeros() as usize;
+        if claim.0[top..].contains(&E::ZERO) || self.pad_row_rank(&claim.0, &coins.queries) != E::BITS {
+            return Err(UniformError::GeneralPosition);
+        }
+        if wire == FiberWire::Reduced {
+            reduced::reduce(&self.params, &mut proof, &coins)?;
+        }
+        *t = trial;
+        Ok(proof)
+    }
+
+    /// Rank over `GF(2)` of the folded bit value on one row's pad kernel.
+    /// Every bank row uses this same matrix. The fiber rows are the first
+    /// `pad_len` entries of `UniformShiftSolver`'s `fiber_eqs` up to a nonzero
+    /// row factor. Dropping that factor preserves the kernel. No witness word
+    /// enters, and the space used is independent of the table height.
+    fn pad_row_rank<E: ChallengeField>(&self, point: &[E], queries: &[usize]) -> usize {
+        let s = self.pad_bits;
+        // The high word variables of a pad block are all zero, so the
+        // common factor is `prod(1 + r)`. It must be invertible.
+        if point[6 + s..6 + self.row_bits()].contains(&E::ONE) {
+            return 0;
+        }
+        let len = 1usize << s;
+        let subs = self.params.subspaces(self.params.word_vars + 1);
+        let mut mat = FlatMatrix::zeros(queries.len(), len);
+        for (i, &o) in queries.iter().enumerate() {
+            let row = mat.row_mut(i);
+            row[0] = GF2_64::ONE;
+            for t in 0..s {
+                let y = subs.point(self.f0() + t, o >> t);
+                for j in 0..1usize << t {
+                    let hi = row[j] * y;
+                    row[j + (1 << t)] = hi;
+                    row[j] ^= hi;
+                }
+            }
+        }
+        let mut basis = vec![E::ZERO; E::BITS];
+        let mut rank = 0;
+        let mut scaled = vec![0u64; len];
+        for k in null_space_flat(mat, len) {
+            for bit in 0..64 {
+                let scale = GF2_64(1u64 << bit);
+                for (dst, &x) in scaled.iter_mut().zip(&k) {
+                    *dst = (x * scale).0;
+                }
+                // Scale BEFORE the bit evaluation. The read is binary
+                // linear and need not be homogeneous over `GF(2^64)`.
+                let mut v = crate::poly::mle_eval_bits(&scaled, &point[..6 + s]);
+                while let Some(p) = v.words().iter().enumerate().find_map(|(i, w)| {
+                    (w.0 != 0).then(|| i * 64 + w.0.trailing_zeros() as usize)
+                }) {
+                    if basis[p] == E::ZERO {
+                        basis[p] = v;
+                        rank += 1;
+                        if rank == E::BITS {
+                            return rank;
+                        }
+                        break;
+                    }
+                    v ^= basis[p];
+                }
+            }
+        }
+        rank
     }
 
     /// [`Self::open_bound`], also returning the drawn [`OpeningCoins<E>`].
@@ -2070,6 +2171,51 @@ mod tests {
         let mut tp = BinTranscript::new(b"bound-uniform");
         let bound_p = bind_hdr(&mut tp, &comm_a);
         let (proof_a, coins) = plan.open_bound_with_coins(&bound_p, &state_a, &claims, Some(&words), &mut tp).expect("general position");
+        // Check the hidden-batch bank-row pad rank on top of `general_position`.
+        // A Boolean pad point reads a single bit and cannot span the extension;
+        // zero high-word or top-row selectors must also be refused.
+        if plan.uniform_rows.is_power_of_two() && (1usize << plan.pad_bits) - plan.params.queries > E::WORDS {
+            let got = plan.pad_row_rank(&z, &coins.queries);
+            eprintln!("bank row rank: n={} q={} pad={} pivots={got}/{}", z.len(), coins.queries.len(), plan.pad_bits, E::BITS);
+            assert_eq!(got, E::BITS);
+            let mut boolean = z.clone();
+            boolean[..6 + plan.pad_bits].fill(E::ZERO);
+            assert!(plan.pad_row_rank(&boolean, &coins.queries) <= 1);
+            let mut zero_factor = z.clone();
+            zero_factor[6 + plan.pad_bits] = E::ONE;
+            assert_eq!(plan.pad_row_rank(&zero_factor, &coins.queries), 0);
+
+            // Top-row selector zero refuses `open_hidden_batch_encoded` without
+            // mutating the transcript while ordinary `open_bound` still accepts.
+            let top = 6 + plan.row_bits() + plan.uniform_rows.trailing_zeros() as usize;
+            let mut zero_top = z.clone();
+            zero_top[top] = E::ZERO;
+            let top_claim = (zero_top.clone(), crate::poly::mle_eval_bits(&full_a, &zero_top));
+            let mut t_top = BinTranscript::new(b"bound-uniform");
+            let hdr_top = bind_hdr(&mut t_top, &comm_a);
+            let mut before_top = t_top.clone();
+            let err_top = plan.open_hidden_batch_encoded(&hdr_top, &state_a, &top_claim, Some(&words), FiberWire::Full, &mut t_top);
+            assert!(matches!(err_top, Err(UniformError::GeneralPosition)));
+            assert_eq!(t_top.challenge_ext(), before_top.challenge_ext());
+
+            // The six lane coordinates do not enter the two PCS ranks.
+            // Set only those to zero on a short row, leaving fewer than
+            // `E::BITS` possible inputs to the binary read.
+            if (1usize << plan.pad_bits) < E::BITS {
+                let mut lane = z.clone();
+                lane[..6].fill(E::ZERO);
+                let low = (lane.clone(), crate::poly::mle_eval_bits(&full_a, &lane));
+                let mut fresh = BinTranscript::new(b"bound-uniform");
+                let hdr = bind_hdr(&mut fresh, &comm_a);
+                let mut ordinary = fresh.clone();
+                plan.open_bound(&hdr, &state_a, core::slice::from_ref(&low), Some(&words), &mut ordinary)
+                    .expect("the ordinary opening still works");
+                let mut before = fresh.clone();
+                let err = plan.open_hidden_batch_encoded(&hdr, &state_a, &low, Some(&words), FiberWire::Full, &mut fresh);
+                assert!(matches!(err, Err(UniformError::GeneralPosition)));
+                assert_eq!(fresh.challenge_ext(), before.challenge_ext());
+            }
+        }
         let mut tv = BinTranscript::new(b"bound-uniform");
         let bound_v = bind_hdr(&mut tv, &comm_a);
         plan.verify_bound(&bound_v, &comm_a, &claims, Some(&words), &proof_a, &mut tv).unwrap();
@@ -2158,9 +2304,87 @@ mod tests {
         }
 
         let (comm_a, state_a, claims, proof_a, bound_v) = opening_and_shift_solver_at::<BinExt>(&plan);
-        // At GF(2^192) the same shape under a target whose rows are certified at that width.
+        // At GF(2^192) exercise both `Common128` and `Everyday80` hiding rows.
         let params = BinPcsParams::new_with_schedule(19, 4, vec![5], 8, BinTarget::Common128, 8).unwrap();
         opening_and_shift_solver_at::<BinExt192>(&UniformPlan::from_params(params, MIN_UNIFORM_ROWS_128).unwrap());
+        let e80_row = crate::pcs_plan::hiding_plans(19, BinTarget::Everyday80, crate::pcs_plan::Destination::Offchain)
+            .next()
+            .expect("Everyday80 hiding row at bv=19");
+        let e80_plan = UniformPlan::from_params(BinPcsParams::from_row(e80_row).unwrap(), MIN_UNIFORM_ROWS_128).unwrap();
+        opening_and_shift_solver_at::<BinExt192>(&e80_plan);
+
+        // `pad_null < target.field_bits() / 64` guard prevents `PlanChoice::Pinned`
+        // from silently under-masking (canonical `18/Classical128/pow=20` has `queries = 60`,
+        // `pad_bits = 6`, `pad_null = 4 < 5`).
+        let short_null_params = BinPcsParams::new_with_schedule(18, 6, vec![5], 7, BinTarget::Classical128, 20).unwrap();
+        assert_eq!(short_null_params.canonical().unwrap(), short_null_params);
+        let short_pad_bits = (short_null_params.queries + 2).next_power_of_two().trailing_zeros() as usize;
+        assert!((1usize << short_pad_bits) - short_null_params.queries < BinExt::WORDS);
+        let short_plan = UniformPlan {
+            params: short_null_params.clone(),
+            uniform_rows: MIN_UNIFORM_ROWS_128,
+            pad_bits: short_pad_bits,
+        };
+        assert_eq!(short_plan.validate(), Err(BinPcsError::Size));
+        assert_eq!(UniformPlan::from_params(short_null_params, MIN_UNIFORM_ROWS_128), Err(BinPcsError::Size));
+
+        // Canonical `Common128` row (`lastWireRows0`: `bv = 19, rate = 1/256, folds = [6, 1],
+        // final = 6, pow = 20 -> queries = 29, pad_bits = 5, pad_null = 3 == BinExt192::WORDS`)
+        // is valid for `BinExt192` (`192` bits) yet rejected by `open_hidden_batch_encoded::<BinExt>`
+        // (`E::WORDS = 5 > 3`) with `InfeasibleShape`.
+        let narrow_common = BinPcsParams::new_with_schedule(19, 8, vec![6, 1], 6, BinTarget::Common128, 20).unwrap();
+        assert_eq!(narrow_common.queries, 29);
+        let narrow_plan = UniformPlan::from_params(narrow_common.clone(), MIN_UNIFORM_ROWS_128).unwrap();
+        assert_eq!((1usize << narrow_plan.pad_bits) - narrow_plan.params.queries, BinExt192::WORDS);
+        {
+            let n_words = 1usize << narrow_plan.params.word_vars;
+            let data = vec![0u64; n_words];
+            let mut u_seed = SplitMix64::new(0x9999);
+            let (comm_n, state_n) = narrow_plan.commit(&data, || u_seed.next_u64());
+            let mut tn = BinTranscript::new(b"narrow-common");
+            let bound_n = BoundStatement::new(&narrow_plan.params, &comm_n);
+            let dummy = (vec![BinExt::ONE; narrow_plan.params.bit_vars], BinExt::ZERO);
+            assert_eq!(
+                narrow_plan.open_hidden_batch_encoded(&bound_n, &state_n, &dummy, None, FiberWire::Full, &mut tn),
+                Err(UniformError::InfeasibleShape)
+            );
+        }
+        // A non-canonical `pad_null = 2 < 3` on a 192-bit target is refused by `validate`.
+        let mut too_narrow = narrow_plan.clone();
+        too_narrow.params.queries = 30;
+        assert!(too_narrow.validate().is_err());
+
+        // Tight `(18, 6)` `Classical128` (`queries = 59`, `pad_null = 5 == BinExt::WORDS`):
+        // honest openings succeed cleanly through `GeneralPosition` retry when `pad_row_rank == 320`.
+        let p18 = UniformPlan::for_slab_128(18, BinTarget::Classical128).unwrap();
+        assert_eq!((1usize << p18.pad_bits) - p18.params.queries, BinExt::WORDS);
+        let n18 = 1usize << p18.params.word_vars;
+        let data18 = vec![0u64; n18];
+        let mut rng18 = SplitMix64::new(0x1806_5905);
+        let mut ok18 = false;
+        for attempt in 0..64u64 {
+            let mut u_seed = SplitMix64::new(0x1806_0000 + attempt);
+            let (comm18, state18) = p18.commit(&data18, || u_seed.next_u64());
+            let mut u_seed2 = SplitMix64::new(0x1806_0000 + attempt);
+            let full18: Vec<u64> = (0..n18).map(|i| if p18.is_uniform(i) { u_seed2.next_u64() } else { 0 }).collect();
+            let z18: Vec<BinExt> = (0..p18.params.bit_vars).map(|_| rand_ext(&mut rng18)).collect();
+            let claim18 = (z18.clone(), crate::poly::mle_eval_bits(&full18, &z18));
+            let mut tp18 = BinTranscript::new(b"tight-18-6");
+            tp18.absorb_digest(b"root", &comm18.root);
+            let bound18 = BoundStatement::new(&p18.params, &comm18);
+            match p18.open_hidden_batch_encoded(&bound18, &state18, &claim18, None, FiberWire::Full, &mut tp18) {
+                Ok(proof18) => {
+                    let mut tv18 = BinTranscript::new(b"tight-18-6");
+                    tv18.absorb_digest(b"root", &comm18.root);
+                    p18.verify_bound(&bound18, &comm18, core::slice::from_ref(&claim18), None, &proof18, &mut tv18).unwrap();
+                    ok18 = true;
+                    break;
+                }
+                Err(UniformError::GeneralPosition) => continue,
+                Err(e) => panic!("unexpected error on tight (18, 6): {e:?}"),
+            }
+        }
+        assert!(ok18, "tight (18, 6) opening must succeed cleanly via GeneralPosition retry");
 
         // H-08 negative regression: malformed `UniformPlan` fields (`uniform_rows < 16`,
         // `uniform_rows > rows()`, `pad_bits >= 64`) MUST be rejected without panicking in

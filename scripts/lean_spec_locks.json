@@ -216,7 +216,7 @@
       "package": "dsig-v2/lean",
       "known": "scripts/lean_known_findings/dsig.tsv",
       "unread": 0,
-      "max_to_prove": 1,
+      "max_to_prove": 0,
       "max_vacuous": 0,
       "max_trust": 18,
       "max_cited": 0,

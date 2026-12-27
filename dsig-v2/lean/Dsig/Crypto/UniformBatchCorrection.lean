@@ -10,9 +10,10 @@ In dsig-slab/src/zk.rs, compare_whole_views applies each of the 64 binary
 basis scalars to each pad shift **before** evaluating the batch. This file
 uses the honest sum-check of the expanded product weights (ClaimBatch)
 and the table-order words (OpeningShipped). Its matrix is over GF(2).
-A single solution corrects the specified residual. For a general
-sufficient test, remove the final c0 fixed by the endpoints before
-counting pivots. Neither the opening pencil nor PadRows.five_pivots
+A single solution corrects the specified residual. Block separation makes
+the first active c0 zero for every shift, and fixed endpoints determine
+the final c0, so dropping both dependent constants leaves an independent
+projected coupling. Neither the opening pencil nor PadRows.five_pivots
 supplies that test. -/
 
 namespace Dsig.Crypto.UniformZkWholeProofHvzk.Batch
@@ -193,6 +194,85 @@ theorem combine_support (unif : Nat × Nat → Bool) (κ : Nat → Table) (a : N
       grind
     · exact prev i hi
 
+/-- One GF(2^64) word for each of the five limbs of each active c0/c2.
+The packed bits of a word are not scalars in the extension-field sum-check. -/
+def active (x : Table) (i : Fin (5 * slots B.plan)) : GF2_64 :=
+  coeff (clear B x (first B.plan + i.val / 5)).val (i.val % 5)
+
+theorem active_additive : OpeningMask.Additive (active B) := by
+  intro x y
+  funext i
+  unfold active
+  rw [clear_add]
+  exact coeff_padd _ _ _
+
+/-- Read the bits of the selected active limbs on binary column coefficients.
+The index function selects whole words, preserving the bit order inside a word. -/
+def selectedMatrix (κ : Nat → Table) (pick : Nat → Nat) (i : Nat) :=
+  matrix B κ (64 * pick (i / 64) + i % 64)
+
+def binaryRead (κ : Nat → Table) (d m : Nat) (pick : Nat → Nat) :
+    (Nat → GF2) → Fin (64 * m) → GF2 :=
+  readMap d (fun _ j => j.val) (fun i j => selectedMatrix B κ pick i.val j.val)
+
+theorem binaryRead_linear (κ : Nat → Table) (d m : Nat) (pick : Nat → Nat) :
+    FLinear (binaryRead B κ d m pick) :=
+  fLinear_readMap _ _ _
+
+theorem binaryRead_eq (κ : Nat → Table) (d m : Nat) (pick : Nat → Nat)
+    (a : Nat → GF2) (i : Fin (64 * m)) :
+    binaryRead B κ d m pick a i =
+      packed B (clear B (combine κ a d)) (64 * pick (i.val / 64) + i.val % 64) := by
+  rw [packed_combine]
+  exact coupling_rsum_nat (fun j => selectedMatrix B κ pick i.val j * a j) d
+
+/-- A pivot per selected bit gives H4 on those words. This also applies to
+all active limbs with the identity selection, but that particular test is
+infeasible for block-separated shifts (see first_active_zero). -/
+theorem selected_h4_of_pivots {KF KS KL : Type} (κ : Nat → Table) (d m : Nat)
+    (pick : Nat → Nat) (inside : ∀ i, i < m → pick i < 5 * slots B.plan)
+    (unif : Nat × Nat → Bool)
+    {Fib : Table → KF → GF2_64} {S : Table → KS → GF2_64} {LR : Table → KL → GF2_64}
+    (hf : FLinear Fib) (hs : FLinear S) (hl : FLinear LR)
+    (quiet : ∀ j, j < d → Supp unif (κ (j / 64)) ∧ Fib (κ (j / 64)) = OpeningMask.zero ∧
+      S (κ (j / 64)) = OpeningMask.zero ∧ LR (κ (j / 64)) = OpeningMask.zero)
+    (pivot : (RowRank.eliminate (64 * m) d (selectedMatrix B κ pick)).2.length = 64 * m) :
+    PadKernelReachesCoupling unif Fib S LR
+      (fun x (i : Fin m) => active B x ⟨pick i.val, inside i.val i.isLt⟩) := by
+  intro target
+  let y (i : Fin (64 * m)) := GF2.ofBool
+    ((target ⟨i.val / 64, by omega⟩).val.testBit (i.val % 64))
+  obtain ⟨a, ha⟩ := coupling_solve (by decide : (2 : GF2) = 0) _ _ _ pivot y
+  let b (j : Nat) : GF2 := if h : j < d then a ⟨j, h⟩ else 0
+  refine ⟨combine κ b d, combine_support _ κ b d (fun j hj => (quiet j hj).1),
+    combine_quiet hf κ b d (fun j hj => (quiet j hj).2.1),
+    combine_quiet hs κ b d (fun j hj => (quiet j hj).2.2.1),
+    combine_quiet hl κ b d (fun j hj => (quiet j hj).2.2.2), ?_⟩
+  have read (i : Fin (64 * m)) : binaryRead B κ d m pick b i = y i := by
+    refine Eq.trans ?_ (ha i)
+    apply rsum_congr
+    intro j
+    simp only [b, dite_eq_left j.isLt, Fin.eta]
+  funext i
+  apply GF2_64.ext
+  apply Nat.eq_of_testBit_eq
+  intro t
+  by_cases ht : t < 64
+  · let r : Fin (64 * m) := ⟨64 * i.val + t, by omega⟩
+    have h := read r
+    rw [binaryRead_eq] at h
+    have hd : r.val / 64 = i.val := by unfold r; simp only; omega
+    have hm : r.val % 64 = t := by unfold r; simp only; omega
+    simp only [y, packed, extBit, hd, hm, Fin.eta, GF2.ofBool_inj] at h
+    rw [show (64 * pick i.val + t) / 320 = pick i.val / 5 by omega,
+      show (64 * pick i.val + t) % 320 / 64 = pick i.val % 5 by omega,
+      show (64 * pick i.val + t) % 320 % 64 = t by omega] at h
+    exact h
+  · have hp := Nat.pow_le_pow_right (by decide : 0 < 2) (show 64 ≤ t by omega)
+    have z (w : GF2_64) : w.val.testBit t = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le w.isLt hp)
+    rw [z, z]
+
 /-- A distinct sufficient test for *every* residual. General position
 in pcs_uniform.rs does not perform this elimination. -/
 theorem checks_of_full_rank (κ : Nat → Table) (d : Nat)
@@ -295,6 +375,56 @@ theorem low_zero (x : Table) (fit : 6 + PadRows.width B.plan ≤ B.plan.bitVars)
   · rcases h j hj with a | a
     · exact (congrArg (mul · _) (pair_blank rs j w hw a).2).trans (zero_mul _)
     · exact (congrArg (mul _ ·) (pair_blank rs j w hw a).2).trans (mul_zero _)
+
+/-- At the block boundary c0 still multiplies two folds of the *same*
+block. Only the slope term mixes neighbouring blocks. This holds at all
+coins, including after a redraw. -/
+theorem first_active_zero (x : Table) (fit : 6 + PadRows.width B.plan < B.plan.bitVars)
+    (sep : separate B x = true) : clear B x (first B.plan) = zero := by
+  let w := 6 + PadRows.width B.plan
+  let rs := B.point.toList.take w
+  have len : rs.length = w := by
+    simp [rs, List.length_take, Nat.min_eq_left (show w ≤ B.plan.bitVars from Nat.le_of_lt fit)]
+  have blank (f : Nat → BinExt320) (j : Nat) (h : zeroBlock f w j = true) :
+      foldAll f rs j = zero := by
+    apply fold_blank
+    rw [len]
+    exact fun i hi => of_decide_eq_true (List.all_eq_true.mp h i (List.mem_range.mpr hi))
+  change clear B x (2*w) = _
+  simp only [clear, show 2*w/2 = w by omega, show 2*w%2 = 0 by omega,
+    ↓reduceIte, honestPoly, List.getD_eq_getElem?_getD, List.getElem?_cons_zero, Option.getD_some]
+  refine sumTo_eq_zero _ fun j hj => ?_
+  change j < 2^(B.plan.bitVars - rs.length - 1) at hj
+  rw [len] at hj
+  have h2 : 2*j < 2^(B.plan.bitVars - w) := by
+    change w < B.plan.bitVars at fit
+    rw [show B.plan.bitVars - w = (B.plan.bitVars - w - 1) + 1 by omega, Nat.pow_succ]
+    omega
+  rcases Bool.or_eq_true_iff.mp (List.all_eq_true.mp sep _ (List.mem_range.mpr h2)) with h | h
+  · exact (congrArg (mul · _) (blank _ _ h)).trans (zero_mul _)
+  · exact (congrArg (mul _ ·) (blank _ _ h)).trans (mul_zero _)
+
+/-- The proposed all-rows test cannot pass when each scaled shift is
+separated from the weights. A single zero row suffices. -/
+theorem separated_rank_ne (κ : Nat → Table) (d : Nat)
+    (fit : 6 + PadRows.width B.plan < B.plan.bitVars)
+    (sep : ∀ j, j < d → separate B (scaled κ j) = true) :
+    (RowRank.eliminate (320 * slots B.plan) d (matrix B κ)).2.length ≠ 320 * slots B.plan := by
+  intro piv
+  have pos : 0 < 320 * slots B.plan := by unfold slots first; omega
+  obtain ⟨R, hR⟩ := coupling_right_inverse (by decide : (2 : GF2) = 0) _ _ _ piv
+  let i : Fin (320 * slots B.plan) := ⟨0, pos⟩
+  have e := hR i i
+  rw [ite_eq_left rfl, rsum_congr (g := fun _ => (0 : GF2)), rsum_zero] at e
+  · exact (by decide : (0 : GF2) ≠ 1) e
+  · intro j
+    have z : matrix B κ i.val j.val = 0 := by
+      simp only [matrix, packed, i]
+      rw [show (0 : Nat) / 320 = 0 by decide, show (0 : Nat) % 320 = 0 by decide, Nat.add_zero,
+        first_active_zero B _ fit (sep _ j.isLt), extBit_zero]
+      rfl
+    rw [z]
+    grind
 
 /-- The second bank is the first XOR the batch evaluated on the initial
 explained difference. This is delta_b_batch in compare_whole_views. -/
@@ -495,6 +625,119 @@ theorem projected_rounds (κ : Nat → Table) (d : Nat) (x y initial : Table)
     rw [List.take_of_length_le (by simp), honestSum_final _ _ _ _ (by simp), eval, mul_zero]
   exact sent_of_zero B x y' initial p i (h sep (separated_start B z (Nat.le_of_lt fit) sep) finish i hi)
 
+/-- Skip both the first active c0 (zero under block separation, `first_active_zero`)
+and the penultimate slot (last c0, determined by the two endpoints, `recover_last`),
+indexing the remaining `5 * (slots p - 2)` active `GF2_64` words. -/
+def skipFirstAndLastWord (p : Row) (w : Nat) : Nat :=
+  let s := w / 5
+  let l := w % 5
+  let s' := if s + 1 < slots p - 2 then s + 1 else s + 2
+  5 * s' + l
+
+private theorem skipFirstAndLastWord_lt {p : Row} (fit : 6 + PadRows.width p + 1 < p.bitVars)
+    (w : Nat) (hw : w < 5 * (slots p - 2)) :
+    skipFirstAndLastWord p w < 5 * slots p := by
+  have hs : 4 ≤ slots p := by unfold slots first; omega
+  unfold skipFirstAndLastWord
+  dsimp only
+  split <;> omega
+
+/-- The reduced projected solve skips both dependent constants (`first` and the last `c0`),
+requiring `320 * (slots - 2)` binary pivots while still matching every round message. -/
+def reducedProjectedCheck (κ : Nat → Table) (a : Nat → GF2) (d : Nat) (x : Table) : Bool :=
+  (List.range (64 * (5 * (slots B.plan - 2)))).all fun i =>
+    let k := 64 * skipFirstAndLastWord B.plan (i / 64) + i % 64
+    decide (psum d (fun j => selectedMatrix B κ (skipFirstAndLastWord B.plan) i j * a j) =
+      packed B (clear B x) k)
+
+theorem reducedProjected_h4_of_pivots {KF KS KL : Type} (κ : Nat → Table) (d : Nat)
+    (fit : 6 + PadRows.width B.plan + 1 < B.plan.bitVars)
+    (unif : Nat × Nat → Bool)
+    {Fib : Table → KF → GF2_64} {S : Table → KS → GF2_64} {LR : Table → KL → GF2_64}
+    (hf : FLinear Fib) (hs : FLinear S) (hl : FLinear LR)
+    (quiet : ∀ j, j < d → Supp unif (κ (j / 64)) ∧ Fib (κ (j / 64)) = OpeningMask.zero ∧
+      S (κ (j / 64)) = OpeningMask.zero ∧ LR (κ (j / 64)) = OpeningMask.zero)
+    (pivot : (RowRank.eliminate (64 * (5 * (slots B.plan - 2))) d
+      (selectedMatrix B κ (skipFirstAndLastWord B.plan))).2.length =
+      64 * (5 * (slots B.plan - 2))) :
+    PadKernelReachesCoupling unif Fib S LR
+      (fun x (i : Fin (5 * (slots B.plan - 2))) =>
+        active B x ⟨skipFirstAndLastWord B.plan i.val,
+          skipFirstAndLastWord_lt fit i.val i.isLt⟩) :=
+  selected_h4_of_pivots B κ d (5 * (slots B.plan - 2)) (skipFirstAndLastWord B.plan)
+    (skipFirstAndLastWord_lt fit) unif hf hs hl quiet pivot
+
+theorem reducedProjected_rounds (κ : Nat → Table) (d : Nat) (x y initial : Table)
+    (p : Nat → BinExt320) (fit : 6 + PadRows.width B.plan + 1 < B.plan.bitVars)
+    (rank : (RowRank.eliminate (64 * (5 * (slots B.plan - 2))) d
+      (selectedMatrix B κ (skipFirstAndLastWord B.plan))).2.length =
+      64 * (5 * (slots B.plan - 2))) :
+    ∃ a : Nat → GF2,
+      reducedProjectedCheck B κ a d (OpeningMask.add (OpeningMask.add x y) initial) = true ∧
+      let y' := OpeningMask.add y (combine κ a d)
+      let z := OpeningMask.add (OpeningMask.add x y') initial
+      separate B z = true →
+        Dsig.Piop.Twist.mle (tableBits B.plan z) B.point.toList = zero →
+        ∀ i, i < 2 * B.plan.bitVars → sent B x p i = sent B y' (rebank B p initial) i := by
+  let x0 := OpeningMask.add (OpeningMask.add x y) initial
+  have two : (2 : GF2) = 0 := by decide
+  obtain ⟨a, _, solve⟩ := RowRank.solvable_of_eliminate two _ _ _ rank
+    (fun i => packed B (clear B x0) (64 * skipFirstAndLastWord B.plan (i / 64) + i % 64))
+  refine ⟨a, List.all_eq_true.mpr (fun i hi => decide_eq_true (solve i (List.mem_range.mp hi))), ?_⟩
+  intro y' z sep eval i hi
+  have eqz : OpeningMask.add x0 (combine κ a d) = z := by
+    funext j
+    simp only [OpeningMask.add, z, y', x0]
+    grind
+  have finish : stateAt B z B.plan.bitVars = zero := by
+    unfold stateAt
+    rw [List.take_of_length_le (by simp), honestSum_final _ _ _ _ (by simp), eval, mul_zero]
+  have allz : ∀ i, i < 2 * B.plan.bitVars → clear B z i = zero := by
+    refine recover_last B z (separated_start B z (by omega) sep) finish ?_
+    intro j hj ne
+    by_cases lo : j < first B.plan
+    · exact low_zero B z (by omega) sep j lo
+    · by_cases fst : j = first B.plan
+      · rw [fst]; exact first_active_zero B z (by omega) sep
+      · obtain ⟨s, rfl⟩ := Nat.exists_eq_add_of_le (Nat.le_of_not_lt lo)
+        have hslots : 4 ≤ slots B.plan := by unfold slots first; omega
+        have hs0 : 0 < s := by omega
+        have hs_lt : s < slots B.plan := by unfold slots; omega
+        have hs_ne : s + 2 ≠ slots B.plan := by unfold slots; omega
+        have same : clear B (combine κ a d) (first B.plan + s) = clear B x0 (first B.plan + s) := by
+          apply extBit_inj
+          intro k hk
+          change k < 320 at hk
+          let l := k / 64
+          let b := k % 64
+          let s_idx := if s < slots B.plan - 2 then s - 1 else s - 2
+          let w := 5 * s_idx + l
+          let row := 64 * w + b
+          have hw_lt : w < 5 * (slots B.plan - 2) := by
+            dsimp only [w, s_idx, l]
+            split <;> omega
+          have hrow_lt : row < 64 * (5 * (slots B.plan - 2)) := by dsimp only [row, b]; omega
+          have hpick : skipFirstAndLastWord B.plan (row / 64) = 5 * s + l := by
+            have hrw : row / 64 = w := by dsimp only [row, b]; omega
+            rw [hrw]
+            unfold skipFirstAndLastWord
+            have hwd : w / 5 = s_idx := by dsimp only [w, l]; omega
+            have hwm : w % 5 = l := by dsimp only [w, l]; omega
+            rw [hwd, hwm]
+            dsimp only [s_idx]
+            split <;> split <;> omega
+          have eq := solve row hrow_lt
+          dsimp only [selectedMatrix] at eq
+          rw [hpick, show row % 64 = b by dsimp only [row, b]; omega, ← packed_combine] at eq
+          unfold packed at eq
+          rw [show (64 * (5 * s + l) + b) / 320 = s by dsimp only [l, b]; omega,
+            show (64 * (5 * s + l) + b) % 320 = k by dsimp only [l, b]; omega] at eq
+          exact GF2.ofBool_inj.mp eq
+        rw [← eqz, clear_add, same, twice]
+  exact sent_of_zero B x y' initial p i (allz i hi)
+
 #assert_std_axioms active_size clear_add packed_combine corrects combine_quiet combine_support
-  checks_of_full_rank low_zero all_rounds recover_last separated_start projected_correction projected_rounds
+  checks_of_full_rank low_zero all_rounds active_additive binaryRead_linear binaryRead_eq
+  selected_h4_of_pivots first_active_zero separated_rank_ne recover_last separated_start
+  projected_correction projected_rounds reducedProjected_h4_of_pivots reducedProjected_rounds
 end Dsig.Crypto.UniformZkWholeProofHvzk.Batch
