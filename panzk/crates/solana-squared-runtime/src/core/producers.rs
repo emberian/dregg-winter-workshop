@@ -59,8 +59,8 @@ use crate::wire::{BinReader, BinWriter, decode_blind_cert, encode_blind_cert};
 
 /// Blocks that keep their proofs, for whoever comes late. L1 has settled what is before them, and a node that lacks those begins at one of these.
 const PROVED: u64 = super::KEPT as u64;
-/// Bytes of blocks that whoever asks for the chain may be sent before it can take them ([`Chain::show`]).
-const ANSWER: usize = 1 << 19;
+/// Bytes of blocks that whoever asks for the chain may be sent before it can take them ([`Chain::show`]): many that have no proof, and none that has one.
+const ANSWER: usize = 1 << 16;
 /// Slots of L1's by which this node's sight of its clock may be behind that of the producer who won a slot: a node looks every [`crate::net::REMOTE_L1`], and an answer may take as long again. On a validator
 /// the sights of two nodes were up to seven apart. It is in L1's slots and not in the ledger's, of which one may be shorter than the time between two looks.
 const BEHIND: u64 = 2 * crate::net::REMOTE_L1.as_millis() as u64 / 400;

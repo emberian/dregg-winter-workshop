@@ -59,3 +59,27 @@ fn two_gone_for_long_in_turn_are_a_quorum_with_the_rest() {
     s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
     s.until("a batch by the vote of who was away", 600_000, |s| s.settled() > n);
 }
+
+/// Host 0 misses forty batches, fewer than anybody keeps, and reads four megabytes a second. Each of them comes by itself, with its proof: it has them all within ten seconds, and not among the proofs of the
+/// blocks after it, again with each.
+#[test]
+fn forty_batches_are_made_up_on_a_slow_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions { two_gear: true, ..options(&[30, 25, 20, 15, 10], 160, 16, dir.path()) };
+    let mut s = Sim::configured(dir, o, None);
+    s.fixed_link_ms = Some(20);
+    s.until("a batch", 60_000, |s| s.settled() >= 1);
+    s.nodes.insert(PeerId::Producer(0), None);
+    let locked = |s: &Sim| s.producer(1).chain().unwrap().locked();
+    let from = locked(&s);
+    while locked(&s) < from + 40 {
+        let n = locked(&s);
+        s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+        s.until("one more batch", 400_000, |s| locked(s) > n);
+    }
+    s.until("L1 has all of it", 120_000, |s| s.settled() >= locked(s));
+    s.run(5_000);
+    s.weather.takes(&super::scenario::Step::Reads(4_000));
+    s.up(PeerId::Producer(0));
+    s.until("the state after them", 10_000, |s| s.producer(0).head().unwrap().seq == locked(s));
+}
