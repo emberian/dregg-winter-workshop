@@ -20,14 +20,15 @@ $O(1)$-RAM stateless `GlobalNullifiers.VState` validator.
 
 ## Main Theorems
 
-* **Domain-separated external asset classes (`externalAsset_injective`, `externalSource_disjoint_or_collide`):**
-  Unconditional pairwise disjointness across the 4 asset classes (`Native = 0`,
-  `BridgedSolana` top-16 `0x351D`, `BridgedErc20` top-16 `0x4552`, `DrgRight` bit-63 `1`),
-  plus hash-backed full-width separation within each class (covering equal low-64-bit addresses).
+* **Domain-separated external asset classes (`externalAsset_injective`):**
+  The encoding of the 4 asset classes (`Native = 0`, `BridgedSolana` top-16 `0x351D`,
+  `BridgedErc20` top-16 `0x4552`, `DrgRight` bit-63 `1`) into `AssetId` is injective. That two
+  mints or two ERC-20 contracts get different 48-bit identifiers is not stated here.
 * **Full 4-word (`32`-byte) canonical boundary (`noteAsset_injective`, `assetOfNote_noteAsset`):**
   Every MASP conservation theorem quantifies over ALL 4-word `w : List Word` (both canonical
-  `noteAsset a` and noncanonical `w`), and `masp_noncanonical_locked_zero` proves noncanonical
-  notes can never enter via `Op::Shield` or exit via canonical `Op::Pay`/`Op::Exit`.
+  `noteAsset a` and noncanonical `w`); `masp_every_asset_solvent_and_noncanonical_zero` keeps the
+  port and the live total of every noncanonical `w` at zero from a start where the port is zero,
+  and `tooth_noncanonical_note_exit_refused` refuses its exit by canonical `Op::Pay`/`Op::Exit`.
 * **Multi-asset `Op::Shield` (`shield_is_masp_act`):** arbitrary mix of canonical assets in one tx
   balances its `DeltaVec` across ALL 4-word `w`.
 * **Private `Op::Renew` (`transfer_is_masp_act`) & multi-asset `Op::Pay`/`Op::Exit` (`pay_is_masp_act`):**
@@ -38,20 +39,19 @@ $O(1)$-RAM stateless `GlobalNullifiers.VState` validator.
   `a ≠ b : AssetId`** (not restricted to `native`), producing a verified `MaspLeg` (`Act` +
   `DeltaVec`) with `Act.Even` over ALL 4-word `w` and zero rest outside `{noteAsset a, noteAsset b}`.
 * **Full-width multi-asset port conservation (`masp_multi_asset_port_conservation`,
-  `masp_every_asset_solvent`):** over any finite trace of mixed MASP legs, either a `Break`
+  `masp_every_asset_solvent_and_noncanonical_zero`):** over any finite trace of mixed MASP legs, either a `Break`
   occurred or EVERY 4-word asset `w` satisfies exact port-surplus conservation (and every canonical
   `AssetId` remains 100% solvent with zero cross-asset inflation).
 * **Proof-backed frozen-vault multi-asset escape (`frozen_masp_escape_conserves_from_proofs`):**
   consumes REAL `(pool5SpendCircuit d).Sat` (`NoteOut::open_masp` / `DRGRIGHT` burn) AND REAL
   `(FrozenEscape.noteCircuit d).Sat` (`EscapeBridged` `escape_token_note`) — NO assumed value or
   asset equalities — proving per-asset conservation across ALL 4-word `w`.
-* **Stateless $O(1)$-RAM validator bridge (`masp_stateless_batch_sound`, `masp_stateless_batch_complete`):**
-  connects `GlobalNullifiers.VState` (`stepBatch`) to multi-asset MASP batches across same-gap
-  spends and automatic depth doublings.
+* **Stateless $O(1)$-RAM validator (`masp_stateless_batch_sound`, `masp_stateless_batch_complete`):**
+  `GlobalNullifiers.stepBatch_sound_or_collision` with the distinctness of the history, and
+  `stepBatch_complete`, as they are; the statements name no asset.
 * **Non-vacuity refusal teeth (`#tooth`):**
   - `tooth_dummy_a_real_b_spend_refused` (real input `assetB` + dummy cannot exit `assetA`);
   - `tooth_noncanonical_note_exit_refused` (noncanonical note cannot satisfy canonical `payWords`);
-  - `tooth_masp_swap_wrong_asset_intent_refused` (intent of `assetC ∉ {a, b}` cannot clear in `(a, b)` swap);
   - `tooth_frozen_cross_asset_replay_refused` (nullifier spent on `assetA` frozen exit cannot replay on `assetB`);
   - `tooth_masp_unbalanced_shield_refused` & `tooth_masp_double_spend_refused`.
 -/

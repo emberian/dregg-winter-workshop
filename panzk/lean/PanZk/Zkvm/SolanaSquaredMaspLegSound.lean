@@ -17,12 +17,16 @@ Proves:
 3. `txChain_region`: **full `SemBWP` contract proof** for region `11`
    (`txChainProg`), showing every accepted `txChain` call recovers the exact non-empty account
    chain `tx = chainFrom H acc0 names` ending at `SignedRights.rightsHome H`.
-4. `masp_rightPay_conserves_across_rights_tx`: composes `RightPay`'s verified debit `-amt0`
-   inside `RightsTx` with `SignedRights.runs_zero`, establishing multi-asset zero-sum
-   conservation across arbitrarily many distinct `(home, kind)` bearer assets on ONE unified
-   MASP account with zero modifications to `ClosingBook` or `Step`.
+4. `masp_rightPay_conserves_across_rights_tx`: in rows whose changes of every right sum to zero
+   (`SignedRights.runs_zero`), if the rows of one owner change the right `(home, kind)` by
+   `-amt0`, the rows of the other owners change it by `+amt0`. That the MASP account's rows are
+   that debit is a premise of the theorem.
 5. Three `#tooth` negative refutations (`tooth_masp_boundKey_disjoint_from_nonzero_asset`,
    `tooth_txChain_rejects_wrong_rightsHome_tail`, `tooth_rightPay_zero_sum_prevents_inflation`).
+
+Not here: what an accepted run of the whole book says. Regions `9` (`masp_entry`) and `10`
+(`masp_path`) have no contract in this module, and `rightsHomeM_bwp` and `rightsSaltLoop_bwp`
+are rules for fragments of region `9` that no theorem here uses yet.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.MaspLeg
