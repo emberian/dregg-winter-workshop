@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Pool.RootFlowAdmission
 import PanZk.Pool.FlowKeeperSettle
+import PanZk.Pool.FlowCharged
 import PanZk.Pool.FlowSelfSettle
 import PanZk.Pool.FlowOrderAdmissionCompact
 import PanZk.Pool.FrozenEscape
@@ -107,6 +108,10 @@ def main (args : List String) : IO UInt32 := do
     let some (key, kept) := PanZk.Pool.SwapClear.clearKey n | throw (IO.userError "the clearing's linear words do not eliminate")
     IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
     emit s!"swap-clear {n}" out key
+  | ["charged-settle", out, words] =>
+    let some (key, kept) := PanZk.Pool.FlowKeeperSettle.chargedKey | throw (IO.userError "the charged settlement does not eliminate")
+    IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    emit "charged flow settlement" out key
   | ["settle", n, out, words] =>
     let some n := n.toNat? | throw (IO.userError "expected a number of orders")
     let some (key, kept) := PanZk.Pool.FlowKeeperSettle.settleKey n | throw (IO.userError "the settlement's linear words do not eliminate")
@@ -143,4 +148,4 @@ def main (args : List String) : IO UInt32 := do
     for n in PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.sizes do
       let _ ← emit s!"split {n}" s!"{dir}/split_{n}.slbc" (PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.splitCircuit n)
     return 0
-  | _ => throw (IO.userError "usage: private-defi-emit root-admission OUT.slbc | flow-dealer OUT.slbc | combinatorial ORDERS GOODS OUT.slbc OUT.slrn | clear N OUT KEPT | settle N OUT KEPT | self-settle OUT KEPT | escape-note OUT KEPT | escape-leg OUT KEPT | flow-order-admit-compact OUT OFFSETS | dispatch DIR | split DIR")
+  | _ => throw (IO.userError "usage: private-defi-emit root-admission OUT.slbc | flow-dealer OUT.slbc | combinatorial ORDERS GOODS OUT.slbc OUT.slrn | clear N OUT KEPT | settle N OUT KEPT | charged-settle OUT KEPT | self-settle OUT KEPT | escape-note OUT KEPT | escape-leg OUT KEPT | flow-order-admit-compact OUT OFFSETS | dispatch DIR | split DIR")
