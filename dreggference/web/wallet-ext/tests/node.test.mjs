@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Node, NotTaken, RetryTicket, U64, Unconfirmed, actionJson, baseUrl, unconfirmed, words } from "../src/node.ts";
 import { backupOf } from "../src/vault.ts";
+import { partsOf } from "../src/parts.ts";
 import { Wallet, networkOf, readNetwork } from "../src/wallet.ts";
 import { address32, base58, eitherWay, units } from "../src/wire.ts";
 
@@ -40,6 +41,13 @@ test("a pin has the ledger's programs, or was made before there were any", () =>
   // A network of one-time keys has private notes only where its pin says so.
   assert.deepEqual([{}, { notes: true }].map(x => readNetwork({ ...old, oneTime: true, ...x })).map(n => [n.oneTime, n.notes]), [[true, false], [true, true]]);
   for (const bad of [{ programs: [h(32)] }, { solana: h(50), programs: [h(31)] }, { solana: h(32) }, { solana: h(50), programs: {} }, { oneTime: "yes" }, { sealers: h(50) }, { sealers: true }, { tickets: h(50) }]) assert.throws(() => readNetwork({ ...old, ...bad }));
+});
+
+test("the toolbar's page shows private notes on a network of one-time keys that has them, and no order that it refuses", () => {
+  const has = n => [...partsOf(n)].sort().join(" ");
+  assert.equal(has({ oneTime: true, notes: true }), "claims exit faucet give grab links notes swap");
+  assert.equal(has({ oneTime: true, notes: false }), "faucet give grab links");
+  assert.equal(has({ oneTime: false, notes: true }), "claims exit faucet notes order swap");
 });
 
 test("a node may say more of its network than the wallet knows, and may not leave out what the wallet would guess", () => {

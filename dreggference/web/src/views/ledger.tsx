@@ -157,7 +157,7 @@ export function Search(p: { chain: Chain; at: string }) {
     }
     if (!/^\d+$/.test(q) && !/^[0-9A-Za-z]{32,}$/.test(q)) {
       const contains = (n: string) => n.toLowerCase().includes(q.toLowerCase());
-      const destinations = places.filter(x => contains(x.text) || (x.keywords && contains(x.keywords)));
+      const destinations = places.filter(x => (contains(x.text) || (x.keywords && contains(x.keywords))) && !(x.href === "#/markets/new" && p.chain.runs().proved));
       if (!destinations.length && !dir.read() && p.chain.link().is !== "down" && (dir.loading() || !p.chain.state())) {
         await new Promise<void>(resolve => { wake = resolve; });
         if (revision !== start) return;

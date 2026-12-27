@@ -135,6 +135,8 @@ export function Lenses(p: { children: JSX.Element; verify: JSX.Element; wire: JS
 export function PrivacyShutter(p: {
   yourTitle?: string;
   wireTitle?: string;
+  /** With whom, where what is sent has the terms themselves. */
+  shared?: string | undefined;
   yourFacts: readonly Fact[];
   wireFacts: readonly Fact[];
   wireHexPreview?: string;
@@ -144,7 +146,7 @@ export function PrivacyShutter(p: {
       <div class="shutter-pane" data-side="yours">
         <div class="lens-head">
           <strong>{p.yourTitle ?? "Your Private View (Device Only)"}</strong>
-          <Badge kind="browser">Zero-Leak Local</Badge>
+          <Badge kind="browser">{p.shared ?? "On this device"}</Badge>
         </div>
         <Facts of={p.yourFacts} />
       </div>

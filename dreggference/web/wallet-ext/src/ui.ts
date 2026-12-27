@@ -101,7 +101,7 @@ function unlock(root: HTMLElement, d: { origin?: string; passkey?: Sealed["passk
 }
 
 function network(root: HTMLElement, d: { diff: { field: string; from: string | null; to: string }[]; anchor: Record<string, unknown> }, line: Line) {
-  const committee = el("p", "quiet", `Committee: ${d.anchor.quorum} of ${d.anchor.committeeSize} sign, in epoch ${d.anchor.epoch}`);
+  const committee = el("p", "quiet", `Who signs its batches, in epoch ${d.anchor.epoch}: ${d.anchor.quorum} of ${d.anchor.committeeSize} members, or where they vote by stake, those with more than two thirds of it`);
   // The first one changes nothing: what it is comes before the bytes that the wallet will hold it to.
   if (d.diff.every(x => x.from === null)) {
     const plain = ["name", "sequencer", "rpc", "vault", "programs", "sealers"], called: Record<string, string> = { name: "Network", sequencer: "Its node", rpc: "Solana, by", vault: "Vault on Solana", programs: "Programs it runs", sealers: "Who opens sealed orders" };

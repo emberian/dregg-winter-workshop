@@ -170,7 +170,7 @@ const fission = "Use kind = fission_order with owner_key, signer_pubkey_hex, sel
 const REQUESTS: Record<Thing["kind"], Request> = {
   pool: ["/submit", fission, "http-api/actions", "pool-order"],
   proved: ["/state", "Read the one-time-key pool under provedPool if the node advertises it. Public pool orders require a signer.", "http-api/actions"],
-  notes: ["/swap", "Send venueId, until, spend, flowCiphertext, flowAdmit, epochKey, payout and any change or admission. For owner collection omit keeperCap and later submit the proof and both notes to /flow-settle. Sharing keeperCap reveals your terms.", "trading/a-private-order", "flow-order"],
+  notes: ["/swap", "Send venueId, until, spend, flowCiphertext, flowAdmit, epochKey, payout and any change or admission. Where of.exit.legs in GET /state is true, keeperCap is required, and every producer reads your side, size and limit. Elsewhere omit it for owner collection and later submit the proof and both notes to /flow-settle. Sharing keeperCap reveals your terms.", "trading/a-private-order", "flow-order"],
   clmm: ["/market", order + " For liquidity, use mint_range, burn_range or collect_range instead.", "trading/a-whole-trade", "order"],
   book: ["/market", order + " To post or remove an offer use act = quote with book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until and signature_hex.", "trading/the-acts", "order"],
   hall: ["/market", "For a public order use act = basket with signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee and signatures. Slot sealing uses POST /submit with kind = submit_blind_order, lane_hex and order_wire_hex.", "trading/the-acts", "basket"],

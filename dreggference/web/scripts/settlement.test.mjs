@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import test from "node:test";
 import assert from "node:assert/strict";
-import { settlementLabel, venueSettlement } from "../src/lib/settlement.ts";
+import { settlementLabel, takesActs, venueSettlement } from "../src/lib/settlement.ts";
 
 test("settlement badges distinguish L1, circuit and committee, and retire indicative_only", () => {
   assert.equal(settlementLabel("l1_proof"), "Settled in L1 batch proof");
@@ -46,4 +46,10 @@ test("missing and unknown fields never imply verification", () => {
   for (const proofMode of [undefined, null, false, "proof", "indicative_only", "__proto__", "constructor", ["l1_proof"]]) {
     assert.equal(venueSettlement({ kind: "polytope-margin", of: { proofMode, bands4Proven: true } }), "Settlement mode not reported by node");
   }
+});
+
+test("a market whose trades no proof covers is not offered where proofs settle", () => {
+  for (const mode of ["committee_checked", "circuit_checked", undefined]) assert.equal(takesActs(true, mode), false);
+  assert.equal(takesActs(true, "l1_proof"), true);
+  assert.equal(takesActs(false, "committee_checked"), true);
 });

@@ -23,13 +23,13 @@ function Alone(p: { chain: Chain; v: At & { read: true } }) {
         <dt>Settle a batch</dt><dd>Anyone with the batch and its {v().settles_by === "proof" ? "signatures and proof" : "signatures"} can submit it.</dd>
         <dt>Freeze the vault</dt>
         <dd><Show when={v().freezes_slot !== null} fallback="This vault has no freeze deadline.">
-          <Show when={v().freezes_slot! > now()} fallback={<b data-tone="bad">The freeze deadline has passed.</b>}>
+          <Show when={v().freezes_slot! >= now()} fallback={<b data-tone="bad">The freeze deadline has passed.</b>}>
             Anyone can freeze the vault in <strong>{apart(now(), v().freezes_slot!, v().slot_ms)}</strong>{wait() !== undefined && <> on {day(Date.now() + wait()!)}</>} if no further batch settles.
           </Show>
         </Show></dd>
       </Show>
       <dt>Recover SOL after a freeze</dt>
-      <dd>Use <code>solana-squared escape</code> with evidence from the last settled state. For a bare Solana balance, sign with the address’s own <code>--signer-key</code>. For a wallet account, use its recovery code. The web wallet cannot submit a withdrawal.</dd>
+      <dd>Use <code>solana-squared escape</code> with evidence from the last settled state. For a bare Solana balance, sign with the address’s own <code>--signer-key</code>. For a wallet account or private notes, use the recovery code. There is no way out yet for an account that a passkey made, or for a payment link that nobody had claimed by the last settled batch. This page can’t submit a withdrawal.</dd>
     </dl>
   </Panel>;
 }
@@ -105,7 +105,7 @@ export function Participants(p: { chain: Chain }) {
           <tbody><For each={c().members}>{(m, i) => <tr><td data-name="Member">{i() + 1}</td><td data-name="Key"><Copy text={base58(m.key)} what="the member's key" head={8} tail={6} /></td><td class="n" data-name={"Signed in last " + count(c().counted)}>{count(m.signed)}</td></tr>}</For></tbody></table>
         <p class="fine">Epoch {count(c().epoch)}. Only the first {c().quorum} signatures count toward each batch. Members rotate keys at each handover.</p></Panel>}</Show>
       </div>
-      <Panel title="Stake" note="The operator's stake is lost if it signs two different batches for one place."><Facts of={[["Staked", stake(v().staked)], ["Minimum", stake(v().min_bond)]]} />
+      <Panel title="Stake" note="Whoever signs two blocks for one slot, or two different finality statements with the same number, loses the stake that is still at risk."><Facts of={[["Staked", stake(v().staked)], ["Minimum", stake(v().min_bond)]]} />
         <For each={v().stakers}>{x => <Facts of={[["Staker", <Above chain={chain} of={x.key} />], ["Bonded", stake(x.bonded) + (x.convicted ? ", convicted" : "")], ...(x.unbonding !== "0" ? [["Leaving", stake(x.unbonding)]] : [])] as Fact[]} />}</For></Panel>
     </div>}</Show>
     <p class="fine"><a href="#/network/vault">View vault on Solana</a></p>

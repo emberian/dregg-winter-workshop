@@ -198,6 +198,8 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
   const [receipts, setReceipts] = createSignal<string[]>([]);
   const [paused, setPaused] = createSignal(false);
   const [keeper, setKeeper] = createSignal(false);
+  // Where Solana follows every leg of the notes, an order names what pays it, and each producer has that.
+  const told = () => (p.chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs === true;
   const submitFlow = doing(async () => {
     const useKeeper = keeper();
     const network = p.chain.network(), tranches = flowTranches(), sell = sellTokens();
@@ -402,7 +404,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
                   ["Pool5Spend NTT muls", "26 over R_q = Z_q[X]/(X^256 + 1) (rank 25, 122-bit 2-prime CRT)"],
                   ["FlowOrderCiphertext", `${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B (FLOWORD1: 8 B magic + 64 B cm/venue + 84,800 B u + 3,328 B w)`],
                   ["(SLBC, SLRN) rows", "mulRows: 4,864 · andRows: 2,048 · shoutLookups: 1,024"],
-                  ["Threshold privacy", `> 2/3 validator stake required; ${FLOW_PARTIAL_SHARE_BYTES.toLocaleString("en-US")} B FlowBatchShare::d_share partial dec/validator`],
+                  ["Opening the sum", `takes a threshold of the network’s shares of the Flow key; ${FLOW_PARTIAL_SHARE_BYTES.toLocaleString("en-US")} B FlowBatchShare::d_share partial dec/validator`],
                 ]}
               />
             </Panel>
@@ -412,14 +414,14 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
 
       <Tool title="Private order API">
         <PrivacyShutter
-          yourTitle="Your order" wireTitle="What leaves your wallet"
+          yourTitle="Your order" wireTitle="What leaves your wallet" shared={told() ? "Shared with producers" : keeper() ? "Shared with the keeper" : undefined}
           yourFacts={[
             ["Escrow", "the shielded note you fund the order with"],
             ["Private step ticks", stepsPct().map((v, i) => `${flowPrices()[i]}:${v}%`).join(" · ")],
             ["Total", sellTokens() ? token(total()) : sol(total())],
           ]}
           wireFacts={[
-            ["Settlement", keeper() ? "The keeper reads each order’s side, size and limit" : "The wallet keeps the opening and proves the payout"],
+            ["Settlement", told() ? (keeper() ? "Every producer reads each order’s side, size and limit" : "This network takes no order without its terms") : keeper() ? "The keeper reads each order’s side, size and limit" : "The wallet keeps the opening and proves the payout"],
             [
               "FlowOrderCiphertext",
               `${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B each (FLOWORD1: 84,800 B u + 3,328 B w + 72 B hdr) × ${flowTranches().length} tranche${flowTranches().length === 1 ? "" : "s"} + Pool5Spend proof`,

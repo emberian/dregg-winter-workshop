@@ -693,6 +693,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
   await assert.rejects(blocked.ledger.sweep(1n, 10n), /Refusing to submit to darkLadder/);
   await assert.rejects(blocked.ledger.basket(false, [0, 0], 1n, 1n), /Refusing to submit to hall/);
   await assert.rejects(blocked.ledger.fund(contractAddr, 100n, 50n), /Refusing to submit to bounty/);
+  await assert.rejects(blocked.ledger.openClaims({ q: 1n, watch: { every: 1n, count: 1, asks: {} } }, 3n, () => {}), /do not cover markets of claims yet/);
   assert.equal(blocked.approvals(), 0, "refused venues must never reach wallet.approve");
   for (const mode of ["circuit_checked", undefined]) {
     const beside = setup(true, { pool: mode, clmm: mode, book: mode, ladder: mode, hall: mode, contract: mode });

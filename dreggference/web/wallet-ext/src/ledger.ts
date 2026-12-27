@@ -84,6 +84,8 @@ export type Overview = {
   network: { name: string; node: string };
   batch: Or<{ seq: string; postState: string; signers: number; soundnessBits: number; bytes: number } | null>;
   notes: Holding[]; asset: string | null; pool: NodeState["pool"];
+  /** Whether a private order has to name its terms, which every producer then reads. */
+  told: boolean;
   /** The wallet's account in the ledger: `null` when the node says there is none. */
   account: Or<Shown | null>;
   solana: Or<{ balance: string; settled: string }>;
@@ -466,7 +468,7 @@ export class Ledger {
       return [{ id: a.id, seed, lamports, taken: now === 0n, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
     }))).flat();
     const { names, letters } = await failing(this.#letters(node)).then(l => "error" in l ? { names: [], letters: [] } : l);
-    return { names, letters, network: { name: n.name, node: node.url }, batch, notes, asset: s.of?.asset ?? null, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
+    return { names, letters, network: { name: n.name, node: node.url }, batch, notes, asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
   }
 
   /** Include cleared escrows even after their inputs are spent or their order has expired. */
@@ -1218,7 +1220,7 @@ export class Ledger {
         const now = await this.#account(to);
         if (now && BigInt(now.lamports) >= BigInt(before?.lamports ?? 0) + lamports) return { seq: now.seq, moved: String(lamports), signature, detail: "" };
       }
-      return { signature, detail: `Solana has the ${lamports} lamports, and no batch has taken them in yet. They are safe there and will arrive.` };
+      return { signature, detail: `Solana has the ${lamports} lamports, and no batch has taken them in yet. The next batch should. If the network stops for good first, anybody can send them back to who paid, with \`solana-squared reclaim\`.` };
     });
   }
 
@@ -1693,7 +1695,10 @@ export class Ledger {
   /** Open a market of claims on the pool's price. Its first slot is `ahead` of the next batch, and `at` is told its address. Nobody signs for it, and it costs nothing. */
   openClaims(of: ClaimsToOpen, ahead: bigint, at: (address: string) => void): Promise<Entry> {
     return this.#do("Market opened", async () => {
-      const { node, n } = await this.#pinned(), before = await node.state();
+      const { node, n } = await this.#pinned();
+      // The node takes no act on a market there but a trade that its proof covers, and opening one is none.
+      if (n.proved === true && !this.#options.allowUnprovedVenues) throw new Error("This network settles by proofs, and they do not cover markets of claims yet, so none can be opened.");
+      const before = await node.state();
       const { address_hex } = await this.#venue<{ address_hex: string }>(node, async () => {
         const from = BigInt((await node.next()).slot) + ahead, { every, count, asks } = of.watch;
         const watch = { from: new U64(from), every: new U64(every), count, ...asks };

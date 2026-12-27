@@ -44,9 +44,7 @@ export function Finality(p: { of: Producers }) {
   ];
   return <Panel title="Finality" note="A batch becomes final once producers holding more than two thirds of the stake sign it.">
     <Facts of={facts()} />
-    <h3>Committee inclusion (FOCIL)</h3>
-    <p class="fine">Compare your listing’s first eligible batch with the newest batch above. Even a final batch can omit a request that became invalid.</p>
-    <p><a href="#/apps/names">Open Names</a> and choose Inclusion to request a listing or check the registered account.</p>
+    <p class="fine">You can’t force a payment into a batch. If yours is left out, send it again.</p>
   </Panel>;
 }
 

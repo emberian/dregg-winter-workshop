@@ -5,6 +5,7 @@ import { type Chain, checker } from "../chain";
 import { TOKEN, base58, count, decimal, dial, ms, said, short, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
 import { matchingHallOrders, quoteClmmSwapLocal, quoteCombinatorialHallLocal, quoteOrderbookLocal } from "../quoting";
+import { takesActs } from "../lib/settlement";
 import type { Session } from "../session";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
@@ -60,6 +61,14 @@ export function Markets(p: {
       default: return false;
     }
   };
+  // The node takes no order there, so no form is shown that would send one.
+  const closed = (a: All) => {
+    const proved = chain.runs().proved;
+    if (kind === "new") return proved;
+    if (kind === "hall") return !takesActs(proved, a.hall.proofMode);
+    return kind === "claims" && !takesActs(proved, a.claims.find(c => c.of.address === address)?.proofMode);
+  };
+  const tools = (a: All) => kind !== "new" && (!chain.runs().proved || [a.darkLadder, ...a.claims.map(c => c.dealer), ...a.polytopeCovers ?? []].some(v => v?.proofMode === "l1_proof"));
   const ready = () => { const a = good(session.view()?.account); return a?.mine && !a.plain ? a : undefined; };
   const wallet = () => session.me()?.address;
   // A wallet that is set to another network has an address here and no ledger, which throws before there is a promise to catch.
@@ -102,16 +111,17 @@ export function Markets(p: {
           <Show when={hasGift(x()) && !funded() && !key.loading && !session.elsewhere()}><Go of={gift} name="Get test money" busy="Getting test funds…" quiet /></Show>
           <WayOut session={session} into="trade" />
         </section></Show>
-        <MarketInstruments enabled={kind !== "new"} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
+        <Show when={closed(x())}><p class="notice" role="status">This network settles by proofs, and they don’t cover this market yet. You can look at it, but you can’t trade in it. <a href="#/markets/notes">Trade where you can</a></p></Show>
+        <MarketInstruments enabled={tools(x())} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
         <Switch>
           <Match when={kind === "hall"}>
-            <HallView chain={chain} session={session} of={x()} ready={!!ready()} at={at} />
+            <HallView chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "clmm"}>
             <PoolView chain={chain} session={session} of={x()} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "claims" || kind === "new"}>
-            <ClaimsView refresh={() => void refetch()} chain={chain} session={session} of={x()} ready={!!ready()} address={kind === "new" ? null : address} at={at} />
+            <ClaimsView closed={closed(x())} refresh={() => void refetch()} chain={chain} session={session} of={x()} ready={!!ready()} address={kind === "new" ? null : address} at={at} />
           </Match>
           <Match when={kind === "book"}>
             <Offers chain={chain} session={session} of={x()} ready={!!ready()} here={here()} at={at}
@@ -128,7 +138,7 @@ export function Markets(p: {
 
 // --- The hall ---
 
-function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; at: string }) {
+function HallView(p: { chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; at: string }) {
   const hall = () => p.of.hall, goods = () => hall().market.goods, level = () => BigInt(hall().market.level);
   const initial = `0-${goods().length - 1}`;
   const [sell, setSell] = createSignal(false), [what, setWhat] = createSignal(initial), [lots, setLots] = createSignal("2"), [limit, setLimit] = createSignal("0.075");
@@ -208,7 +218,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
         </Show>
       </Panel>
     </Show>
-    <Panel title="Place an order" note="Buy or sell goods together. Each good clears at one price across all bundles in the batch.">
+    <Show when={!p.closed}><Panel title="Place an order" note="Buy or sell goods together. Each good clears at one price across all bundles in the batch.">
       <div class="form">
         <Choice name="Side" of={[["buy", "Buy"], ["sell", "Sell"]]} value={sell() ? "sell" : "buy"} set={v => setSell(v === "sell")} />
         <Choice name="Goods to trade" of={runs().map(r => [r.join("-"), bundle(hall(), r)] as const)} value={what()} set={setWhat} />
@@ -280,9 +290,9 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
         </p></Show>
         <Show when={p.ready || (pays() && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name={shut() ? "Place slot-encrypted order" : "Place public order"} disabled={!many() || !levels() || unavailable()} busy={closed() ? "Waiting for the batch to close…" : pays() ? "Proving on this device…" : "Placing your order…"} /></Show>
       </div>
-    </Panel>
+    </Panel></Show>
     <div class="stack">
-      <Show when={mine().length}><Panel title="Collect from this hall">
+      <Show when={!p.closed && mine().length}><Panel title="Collect from this hall">
         <ul class="log"><For each={mine()}>{d => <li><strong>{d.takes.map(t => t.asset === "0" ? sol(t.amount) : `${t.amount} ${goods().find(g => g.asset === t.asset)?.name ?? t.asset}`).join(", ") || "Nothing"}</strong><span>batch {d.batch}</span></li>}</For></ul>
         <Go of={take} name="Collect all" />
       </Panel></Show>
@@ -301,7 +311,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
       </Panel>
     </div>
     <Panel title="Clearing results" class="full">
-      <Show when={hall().resolved.length} fallback={<p class="empty">No batch of the hall has been cleared yet. Place the first order.</p>}>
+      <Show when={hall().resolved.length} fallback={<p class="empty">No batch of the hall has been cleared yet.</p>}>
         <For each={hall().resolved}>{(r, i) => <Outcome hall={hall()} of={r} open={p.at ? p.at === "batch/" + r.batch || p.at === r.batch : i() === 0} me={p.session.me()?.publicKey} />}</For>
       </Show>
     </Panel>

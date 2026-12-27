@@ -8,7 +8,7 @@ import { base58, count, decimal, lasts, short, sol, some, token } from "./format
 import { THEMES, type ThemePref, proverPhase, setTheme, theme } from "./lens";
 import { type Session, createSession } from "./session";
 import { type Home, live } from "./explorer";
-import { KINDS, PLACES, type Kind, type Thing, chainHeads, directory, doors, families, kinds, label, objectHref, recordLink, usableReserves } from "./objects";
+import { KINDS, PLACES, type Kind, type Thing, chainHeads, directory, directoryWrite, doors, families, kinds, label, objectHref, recordLink, usableReserves } from "./objects";
 import { medianMs, settlementSeries } from "./views/explorer/pace";
 import { Badge, DepthBar, Metric, MetricStrip, Outcome, SparklineSvg, bad, doing } from "./ui";
 import { Names } from "./views/names";
@@ -272,7 +272,7 @@ function AppDeck(p: { chain: Chain }) {
       <Show when={chain.runs().studio}>
         <Destination mark="studio" title="Studio" href="#/apps/studio"
         value={listing()?.studio ? some(listing()!.studio!.pieces, "piece") : availability(chain.runs().studio)}
-        note="Browse or mint a piece" />
+        note={directoryWrite(chain, "studio") ? "Browse or mint a piece" : "Browse pieces"} />
       </Show>
       <Destination mark="chains" title="Interchain" href="#/network/chains"
         value={followed() ? some(followed()!.length, "followed chain") : heads.loading ? "Loading…" : "Chains unavailable"}
@@ -295,7 +295,7 @@ function Overview(p: Context) {
       <div class="lookup"><Search chain={chain} at="/" /></div>
       <nav class="start-here" aria-label="Quick actions">
         <a class="button primary" href="#/you">{session.me() ? "Your holdings" : session.passkeys() === "no" ? "Open wallet" : "Open passkey wallet"}</a>
-        <a class="button" href="#/markets/interchain/bridge">Private bridge</a>
+        <Show when={import.meta.env.VITE_BRIDGE_ROUTES}><a class="button" href="#/markets/interchain/bridge">Private bridge</a></Show>
         <a class="button" href="#/markets/notes">Trade dark markets</a>
       </nav>
     </div>
@@ -451,7 +451,7 @@ function App() {
       <Show when={chain.link().is === "down" && chain.state()}><p class="banner" role="status">The network does not answer at the moment. This page keeps trying, and shows what it read last.</p></Show>
       <Show when={session.elsewhere()}>{name => <p class="banner" role="alert">Your wallet is set to {name()}, and this page reads {chain.network()?.name}. Open the wallet, choose “Another node”, and enter {chain.url()}.</p>}</Show>
       <Show when={chain.restarted()}><div class="banner news" role="status">{chain.network()?.name} has a new vault since you were here. What you had under the old one, balances, names and pieces, is not on it. Your wallet is still in this browser. <button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>
-      <Show when={chain.status()?.vault?.frozen}><p class="banner" role="alert">This vault is closed for good, because no batch settled for too long. Nothing more can be sent here. {chain.network()?.oneTime ? <>Your account still has what the last settled batch says, but this wallet cannot take it out to Solana yet. Keep your wallet or its recovery code.</> : <>An account under a Solana or Ed25519 key can leave for Solana as the last settled batch has it, with the command <code>solana-squared escape</code>.</>} <a href="#/docs/architecture">What leaves, and how</a></p></Show>
+      <Show when={chain.status()?.vault?.frozen}><p class="banner" role="alert">This vault is closed for good, because no batch settled for too long. Nothing more can be sent here. Only SOL can still leave, by a command. Your account and private notes need your recovery code and the last settled records. SOL at a Solana address needs that address’s own key. Settled withdrawals, and deposits that no batch took, need no key of yours. An account that a passkey made has no way out yet. <a href="#/docs/architecture">What leaves, and how</a></p></Show>
       <Switch fallback={unavailable()}>
         <Match when={place() === "docs"}><Suspense fallback={<div role="status"><h1>Documentation</h1><p>Loading the guide…</p></div>}>
           <Docs at={at()} chain={chain} session={session} />
@@ -522,7 +522,7 @@ function App() {
         <Match when={catalog() && (!at() || registered() && !address())}>
           <div class="section-head"><h1>{place() === "apps" ? "Apps" : "Markets"}</h1>
             <Show when={place() === "markets"}><nav class="actions">
-              <Show when={chain.runs().markets}><a href="#/markets/new">Open a claim market</a></Show>
+              <Show when={chain.runs().markets && !chain.runs().proved}><a href="#/markets/new">Open a claim market</a></Show>
               <a href="#/network/chains">Followed chains</a>
               <a href="#/network/sealed">Sealed orders</a>
               <a href="#/markets/interchain">Interchain</a>

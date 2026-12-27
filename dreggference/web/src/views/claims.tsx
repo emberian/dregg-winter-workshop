@@ -41,9 +41,9 @@ function asks(m: ClaimMarket, w: ClaimWatch): string {
     : `${{ last: "Last price", mean: "Average price", least: "Lowest price", most: "Highest price" }[a.of]} ${when}`;
 }
 
-export function ClaimsView(p: { refresh: () => void; chain: Chain; session: Session; of: Markets; ready: boolean; address: string | null; at: string }) {
+export function ClaimsView(p: { closed: boolean; refresh: () => void; chain: Chain; session: Session; of: Markets; ready: boolean; address: string | null; at: string }) {
   const select = (address: string) => { location.hash = "#/markets/claims/" + base58(address); };
-  if (p.address === null) return <Open session={p.session} of={p.of} opened={select} />;
+  if (p.address === null) return p.closed ? <></> : <Open session={p.session} of={p.of} opened={select} />;
   const market = () => p.of.claims.find(c => c.of.address === p.address);
   const leg = () => {
     const match = /^(?:(?:leg|claim)\/)?(\d+)$/.exec(p.at);
@@ -55,10 +55,10 @@ export function ClaimsView(p: { refresh: () => void; chain: Chain; session: Sess
     {m => <Show when={!p.at || leg() !== undefined} fallback={
       <p class="empty">This leg is unavailable. <a href={"#/markets/claims/" + base58(m().of.address)}>View all legs</a></p>
     }>
-      <Show when={"curve" in m().of.shape}>
+      <Show when={"curve" in m().of.shape && !p.closed}>
         <Dealer desk={{ chain: p.chain, session: p.session, get all() { return p.of; }, get claim() { return m().of.address; }, refresh: p.refresh }} market={m()} />
       </Show>
-      <One chain={p.chain} session={p.session} of={m()} ready={p.ready} slot={BigInt(p.of.slot)} leg={leg()} />
+      <One closed={p.closed} chain={p.chain} session={p.session} of={m()} ready={p.ready} slot={BigInt(p.of.slot)} leg={leg()} />
     </Show>}
   </Show>;
 }
@@ -131,7 +131,7 @@ function Open(p: { session: Session; of: Markets; opened: (address: string) => v
   </div>;
 }
 
-function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolean; slot: bigint; leg: number | undefined }) {
+function One(p: { closed: boolean; chain: Chain; session: Session; of: ClaimMarket; ready: boolean; slot: bigint; leg: number | undefined }) {
   const m = () => p.of, address = () => m().of.address, over = () => m().outcome !== null;
   /** Batches until the last one that it looks at. One is made when somebody sends something, and not by the clock. */
   const left = () => { const last = [m().watch, ...(m().watch.given ? [m().watch.given!.watch] : [])].reduce((a, w) => BigInt(w.until) > a ? BigInt(w.until) : a, 0n) - p.slot; return last > 0n ? last : 0n; };
@@ -218,8 +218,8 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
       </Panel>
     </div>
     <div class="stack">
-      <Show when={m().of.hall && m().hall}><Trade leg={p.leg} chain={p.chain} session={p.session} of={m()} ready={p.ready} over={over()} done={() => void refetch()} /></Show>
-      <Show when={!over()}><Panel title="Make sets" note="Each set gives you one claim on every leg. Return a complete set for its original price, even after settlement.">
+      <Show when={!p.closed && m().of.hall && m().hall}><Trade leg={p.leg} chain={p.chain} session={p.session} of={m()} ready={p.ready} over={over()} done={() => void refetch()} /></Show>
+      <Show when={!p.closed && !over()}><Panel title="Make sets" note="Each set gives you one claim on every leg. Return a complete set for its original price, even after settlement.">
         <div class="form">
           <Field name="Number of sets" value={sets()} set={setSets} numeric />
           <Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={from()} set={setFrom} />
@@ -232,9 +232,9 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
         <Show when={p.session.me()} fallback={<p class="empty"><a href="#/you">Open your wallet</a> to see your claims.</p>}>
           <Show when={!bad(held())} fallback={<p class="outcome" data-is="failed" role="alert">{bad(held())} <button type="button" class="text" disabled={mine.loading} onClick={() => void refetch()}>Try again</button></p>}>
             <Show when={legs().some(l => l.notes.length && (p.leg === undefined || p.leg === l.leg))} fallback={<p class="empty">{mine.loading ? "Looking through the notes…" : "No matching claims in this wallet."}</p>}>
-              <ul class="log"><Rows each={legs().filter(l => l.notes.length && (p.leg === undefined || p.leg === l.leg))} by={l => String(l.leg)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading || giveBack.state().is === "busy"} done={() => void refetch()} />}</Rows></ul>
-              <Show when={!over()}><p class="fine">The ledger ends the market {left() === 0n ? "with one of the next batches" : `after ${some(Number(left()), "more batch", "more batches")}`}. Then you can redeem them here.</p></Show>
-              <Show when={whole() > 0n}><div class="form"><Field name={`Give sets back, up to ${count(whole())}`} value={back()} set={setBack} numeric /><Go of={giveBack} name={`Give back for ${sol(m().of.q)} each`} busy="Proving on this device…" disabled={mine.loading} quiet /></div></Show>
+              <ul class="log"><Rows each={legs().filter(l => l.notes.length && (p.leg === undefined || p.leg === l.leg))} by={l => String(l.leg)}>{l => <Leg closed={p.closed} session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading || giveBack.state().is === "busy"} done={() => void refetch()} />}</Rows></ul>
+              <Show when={!p.closed && !over()}><p class="fine">The ledger ends the market {left() === 0n ? "with one of the next batches" : `after ${some(Number(left()), "more batch", "more batches")}`}. Then you can redeem them here.</p></Show>
+              <Show when={!p.closed && whole() > 0n}><div class="form"><Field name={`Give sets back, up to ${count(whole())}`} value={back()} set={setBack} numeric /><Go of={giveBack} name={`Give back for ${sol(m().of.q)} each`} busy="Proving on this device…" disabled={mine.loading} quiet /></div></Show>
             </Show>
           </Show>
         </Show>
@@ -334,7 +334,7 @@ function Ended(p: { session: Session; of: ClaimMarket; end: ClaimsEnded; done: (
 }
 
 /** What the wallet has of one leg, and what can be done with it. A payment is of one note. */
-function Leg(p: { session: Session; of: ClaimMarket; leg: number; name: string; has: bigint; most: bigint; reading: boolean; done: () => void }) {
+function Leg(p: { closed: boolean; session: Session; of: ClaimMarket; leg: number; name: string; has: bigint; most: bigint; reading: boolean; done: () => void }) {
   const each = () => p.of.outcome ? BigInt(p.of.outcome.pays[p.leg] ?? "0") : undefined;
   const [to, setTo] = createSignal(""), [amount, setAmount] = createSignal("1");
   const redeem = doing(async () => { const said = await p.session.act(l => l.claimPaid(p.of.of.address, p.leg, p.most, p.of.outcome!.number)); p.done(); return said; });
@@ -346,7 +346,7 @@ function Leg(p: { session: Session; of: ClaimMarket; leg: number; name: string; 
   });
   return <li><strong>{count(p.has)} of {p.name}</strong>
     <Show when={each() !== undefined}><span>{each() ? `worth ${sol(p.has * each()!)}` : "paid nothing"}</span>
-      <Show when={each()}><Go of={redeem} name={`Redeem ${count(p.most)}`} busy="Proving on this device…" disabled={p.reading} /><p class="fine">Redeeming pays your account, so everybody sees that it held {count(p.most)} of {p.name}.</p></Show></Show>
-    <details><summary>Send claims</summary><div class="form"><Field name="How many" value={amount()} set={setAmount} numeric /><Field name="Payment address" value={to()} set={setTo} area />
-      <Go of={pay} name="Send claims" disabled={p.reading} busy="Proving on this device…" quiet /><p class="fine">The ledger shows neither which leg it was, how many, nor to whom.</p></div></details></li>;
+      <Show when={!p.closed && each()}><Go of={redeem} name={`Redeem ${count(p.most)}`} busy="Proving on this device…" disabled={p.reading} /><p class="fine">Redeeming pays your account, so everybody sees that it held {count(p.most)} of {p.name}.</p></Show></Show>
+    <Show when={!p.closed}><details><summary>Send claims</summary><div class="form"><Field name="How many" value={amount()} set={setAmount} numeric /><Field name="Payment address" value={to()} set={setTo} area />
+      <Go of={pay} name="Send claims" disabled={p.reading} busy="Proving on this device…" quiet /><p class="fine">The ledger shows neither which leg it was, how many, nor to whom.</p></div></details></Show></li>;
 }

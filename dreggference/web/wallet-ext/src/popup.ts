@@ -7,6 +7,7 @@ import type { Account } from "./core.ts";
 import { type Credential, DEMO_SCHEMA } from "./credentials.ts";
 import type { Permissions } from "./gate.ts";
 import type { Crossing, Entry, Overview } from "./ledger.ts";
+import { partsOf } from "./parts.ts";
 import { button, draw, el, field, setup } from "./ui.ts";
 import type { Sealed } from "./vault.ts";
 import type { Network, Recovered } from "./wallet.ts";
@@ -77,7 +78,7 @@ function copies(text: string): HTMLButtonElement {
 }
 
 function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: () => Promise<void> } {
-  const solanaToo = n.solana !== null, links = el("div", "exits");
+  const solanaToo = n.solana !== null, has = partsOf(n), links = el("div", "exits");
   const facts = el("dl", "facts"), notes = el("ul", "notes"), exits = el("div", "exits"), list = el("ul", "activity"), problem = el("p", "danger");
   const claims = el("div", "exits");
   let last: Overview | undefined;
@@ -100,11 +101,12 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
         : row("Public account", sol(a.lamports) + (a.tokens === "0" ? "" : " and " + of(a.asset, a.tokens)) + ", as batch " + a.seq + " has it"),
       ..."error" in solana ? row("Solana", solana.error, "danger") : row("On Solana", sol(solana.balance) + "; the vault has settled " + solana.settled + " batches"),
       ...pool ? row("Pool", sol(pool.lamports) + " and " + of(o.asset ?? "?", pool.tokens)) : []);
+    disclosure.textContent = o.told ? shared : kept;
     const live = o.notes.filter(n => !n.spent);
-    notes.replaceChildren(...live.length ? live.map(n => el("li", "", el("strong", "", of(n.asset, n.amount)), el("code", "", " note " + n.leafIndex))) : [el("li", "quiet", "No shielded notes of yours.")]);
+    notes.replaceChildren(...live.length ? live.map(n => el("li", "", el("strong", "", of(n.asset, n.amount)), el("code", "", " note " + n.leafIndex))) : [el("li", "quiet", "No private notes of yours.")]);
     exits.replaceChildren(...o.exits.map(x => el("div", "exit", el("span", "", `${sol(x.lamports)}, batch ${x.seq}: ` + (x.claimed ? "claimed on Solana" : x.settled ? "settled on Solana" : "not settled yet")),
       ...x.settled && !x.claimed ? [button("Claim", "", async () => { try { await send({ do: "claim", id: x.id }); } catch (e) { problem.textContent = said(e); } await refresh(); })] : [])));
-    links.replaceChildren(...o.links.filter(l => !l.taken).map(l => el("div", "exit", el("span", "", `${sol(l.lamports)} in a link that nobody has opened`), copies(site(n) + l.seed + (site(n) && "/" + n.vault.slice(0, 8))),
+    links.replaceChildren(...o.links.filter(l => !l.taken).map(l => el("div", "exit", el("span", "", `${sol(l.lamports)} in a link that is not claimed yet`), copies(site(n) + l.seed + (site(n) && "/" + n.vault.slice(0, 8))),
       button("Take it back", "", async () => { try { await send({ do: "take", seed: l.seed }); } catch (e) { problem.textContent = said(e); } await refresh(); }))));
     const ready = o.waiting.filter(w => w.cleared);
     const ids = ready.map(w => w.id).join(",");
@@ -115,7 +117,7 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
     }
     list.replaceChildren(...o.activity.slice(0, 8).map(e => el("li", e.status, el("strong", "", e.title), el("span", "quiet", (e.status === "working" ? " under way" : e.status === "failed" ? " not done" : " done") + (e.seq === undefined ? "" : ", batch " + e.seq)), el("p", "", e.detail))));
     const none = a === null, plain = !!a && "held" in a && (a.plain || a.held !== null);
-    for (const [e, on] of [[opening, none], [deposit, !none || solanaToo], [order, !none && !plain], [withdraw, !none], [give, !none && n.oneTime], [grab, n.oneTime]] as const) e.hidden = !on;
+    for (const [e, on] of [[opening, none], [deposit, !none || solanaToo], [order, !none && !plain && has.has("order")], [withdraw, !none], [give, !none]] as const) e.hidden = !on;
     for (const e of [faucet, swap, order]) if (!pool) e.hidden = true;
     if (n.oneTime) faucet.hidden = none;
   };
@@ -126,11 +128,13 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
   const put = text("SOL", "depositAmount"), take = text("SOL", "withdrawAmount");
   const amount = (i: HTMLInputElement, sell: boolean) => units(i.value, sell ? 0 : 9);
   const keeper = field("Let a keeper collect for me", "checkbox", "useKeeper");
-  const disclosure = el("p", "quiet", "By default, return to this wallet after clearing to collect both notes. A keeper can collect while you are away and reads your side, size and limit. The batch sum is public either way.");
+  const kept = "By default, return to this wallet after clearing to collect both notes. A keeper can collect while you are away and reads your side, size and limit. The batch sum is public either way.";
+  const shared = "This network takes no private order without its terms: every producer reads your side, size and limit. Tick the box to agree. The batch that clears the order pays you.";
+  const disclosure = el("p", "quiet", kept);
   const trade = (what: "swap" | "order", i: HTMLInputElement, sell: () => boolean) => async () => { const n = amount(i, sell()); return { do: what, sell: sell(), amount: n, useKeeper: what === "swap" && keeper[1].checked, least: await least(sell(), n, what === "swap") }; };
   const faucet = act(n.oneTime ? "Test SOL, once for each account" : "Test notes", [], n.oneTime ? "Get test SOL" : "Get test notes", async () => ({ do: "faucet" }), refresh);
-  const swap = act("Swap a shielded note", [[way, gives[1]], gives, keeper, [disclosure, keeper[1]]], "Swap", trade("swap", gives[1], sells), refresh);
-  const exit = act("Take a shielded note out", [out, to], "Exit to Solana", async () => ({ do: "exit", address: to[1].value, amount: units(out[1].value, 9) }), refresh);
+  const swap = act("Swap a private note", [[way, gives[1]], gives, keeper, [disclosure, keeper[1]]], "Swap", trade("swap", gives[1], sells), refresh);
+  const exit = act("Take a private note out", [out, to], "Exit to Solana", async () => ({ do: "exit", address: to[1].value, amount: units(out[1].value, 9) }), refresh);
   const opening = act("Open a public account", [], "Open the account", async () => ({ do: "open" }), refresh);
   const deposit = act("Bring SOL from Solana", [put, ...solanaToo ? [[el("p", "quiet", "With no public account open, this makes a Solana account at your address there, for messages to the network's programs. The address has room for one of the two."), put[1]] as [HTMLElement, HTMLInputElement]] : []], "Deposit", async () => ({ do: "deposit", amount: units(put[1].value, 9) }), refresh);
   const order = act("Order in the open", [[way2, giveOpen[1]], giveOpen], "Order", trade("order", giveOpen[1], sells2), refresh);
@@ -152,8 +156,11 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
     } catch (e) { found.replaceChildren(...row("Not found out", said(e), "danger")); }
   })), found);
   const timer = setInterval(() => { if (!root.contains(facts)) clearInterval(timer); else if (last && document.visibilityState === "visible") void refresh(); }, 4000);
-  return { refresh, panel: el("div", "ledger", facts, problem, ...n.oneTime ? [faucet, give, grab, links, exits] : [el("h2", "", "Shielded notes"), notes, exits, claims, el("details", "", el("summary", "", "Shielded: receive, swap, exit"), faucet, swap, exit)],
-    el("details", "", el("summary", "", n.oneTime ? "Open an account, add SOL, withdraw" : "In the open: deposit, order, withdraw"), opening, deposit, order, withdraw), el("details", "", el("summary", "", "Accounts that cross"), crossing), el("h2", "", "Activity"), list) };
+  return { refresh, panel: el("div", "ledger", facts, problem, ...n.oneTime ? [faucet, give, grab, links] : [],
+    ...has.has("notes") ? [el("h2", "", "Private notes"), notes, claims] : [], exits,
+    ...has.has("notes") ? [el("details", "", el("summary", "", n.oneTime ? "Private notes: swap, send to Solana" : "Private notes: receive, swap, send to Solana"), ...n.oneTime ? [] : [faucet], swap, exit)] : [],
+    el("details", "", el("summary", "", has.has("order") ? "In the open: deposit, order, withdraw" : "Open an account, add SOL, withdraw"),
+      el("p", "quiet", "If this network stops for good, SOL in your account and private notes can leave only by a command and with the wallet's recovery code. SOL at a Solana address needs that address's own key. A payment link that nobody has claimed can't leave."), opening, deposit, order, withdraw), el("details", "", el("summary", "", "Accounts that cross"), crossing), el("h2", "", "Activity"), list) };
 }
 
 /** What the wallet keeps of each credential. Here it is shown to its holder, whole but for the blinding factor. */

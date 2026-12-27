@@ -65,6 +65,7 @@ function IfItStops(p: { session: Session }) {
   };
   return <Show when={kept.state === "ready" && kept()}>{w => <Panel title="If the network stops" note="If the vault freezes after a prolonged outage, claiming your balance on Solana requires a record of your account at the last settled batch.">
     <Facts of={[["Kept up to batch", Number(w().kept[0]!.seq).toLocaleString("en")], ["Your account then", sol(BigInt(w().kept[0]!.lamports))]]} />
+    <p class="fine">This file has your public account and none of your private notes. To take notes out you need your recovery code and <a href="#/docs/following">a follower</a> that kept the network’s history.</p>
     <p class="fine">This file expires when the next batch settles. For a current copy, run <a href="#/docs/following">a follower</a>.</p>
     <p class="fine">{passkey() ? "Passkey accounts have no recovery code. The withdrawal command cannot recover them yet." : "Keep this file and your wallet recovery code."}</p>
     <div class="actions"><button type="button" onClick={save}>Save account record</button><a href="#/docs/following/leave-with-what-you-kept">Withdrawal instructions</a></div></Panel>}</Show>;
@@ -236,7 +237,8 @@ export function GuardianReview(p: { session?: Session }) {
     if (value.length !== 240) throw new Error("PQTR16 public word width != 15. Enter 120 bytes in hex.");
     show(pqtr16(unhex(value)));
   });
-  return <Panel title="Recovery with friends" note="Friends approve a change of devices privately. The chain checks one proof for the whole group.">
+  return <Panel title="Recovery with friends (not available yet)" note="Friends would approve a change of devices privately, and the chain would check one proof for the whole group.">
+    <p class="notice">No account made on this site can use this. If your wallet has a recovery code, save it. You can try out a choice of friends here, and it changes nothing.</p>
     <p>On chain, the proof reveals 0 guardian identities and 0 per-guardian nullifiers. The verifier reconstructs 15 public words.</p>
     <Show when={p.session?.me() && p.session} fallback={<p class="fine"><a href="#/you">Open a wallet</a> to choose friends by handle or petname.</p>}>
       {session => <Friends session={session()} />}

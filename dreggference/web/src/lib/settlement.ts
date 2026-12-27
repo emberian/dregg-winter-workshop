@@ -12,6 +12,11 @@ export function flowProof(state: Pick<NodeState, "of" | "venueProofs" | "l1Prove
   return (of.proofMode ?? rows?.[0]?.proofMode) === "l1_proof";
 }
 
+/** Whether an act on a venue can settle on this network. Where proofs settle, the node takes none that its proof does not cover (`Env::trades_here`). */
+export function takesActs(proved: boolean, mode: unknown): boolean {
+  return !proved || mode === "l1_proof";
+}
+
 const labels = {
   l1_proof: "Settled in L1 batch proof",
   circuit_checked: "Verified by venue circuit",

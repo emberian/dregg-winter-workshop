@@ -71,14 +71,14 @@ export function About(p: { chain: Chain }) {
         <h2>What you still trust</h2>
         <ul>
           <li><strong>Inclusion.</strong> Whoever makes a batch can omit your payment. While other batches keep settling, you can’t force a withdrawal.<Show when={chain.producers()}> If a third of the stake stops voting, finality stops too. <a href="#/docs/consensus">How producers vote</a></Show></li>
-          <li><strong>Control of the vault.</strong> Whoever holds the upgrade key can replace the program and its rules. On public Devnet one operator controls this key, the sequencer and all four committee keys.</li>
+          <li><strong>Control of the vault.</strong> Whoever holds the upgrade key can replace the program and its rules. On public Devnet one operator holds this key and the keys of every node that makes or signs batches, however many there are.</li>
           <li><strong>Your wallet.</strong> You rely on your device and whoever serves the wallet code. There has been no independent audit.</li>
         </ul>
 
         <h2>Limits and recovery</h2>
         <details class="chapter">
           <summary>What can other people see?</summary>
-          <p>A batch proof hides nothing. Public balances, amounts and addresses are visible.<Show when={chain.runs().notes}> A private note hides its owner. Pool deposits and withdrawals remain visible, and you can’t hide the terms of a private order from the operator.</Show> <a href="#/docs/privacy">Privacy by action</a></p>
+          <p>A batch proof hides nothing. Public balances, amounts and addresses are visible.<Show when={chain.runs().notes}> A private note hides its owner. Pool deposits and withdrawals remain visible, and the operator can read the terms of a private order.</Show> <a href="#/docs/privacy">Privacy by action</a></p>
         </details>
         <details class="chapter">
           <summary>What if batches stop settling?</summary>
@@ -87,7 +87,7 @@ export function About(p: { chain: Chain }) {
         </details>
         <details class="chapter">
           <summary>What has been proved in Lean?</summary>
-          <p>Lean proofs cover the batch program’s relation to the ledger rules and conservation of assets. No single theorem connects an accepted proof all the way to a run of the program. The web wallet and the deployed Rust vault on public Devnet are outside those proofs. <a href="#/docs/architecture/what-is-proved">Theorems and assumptions</a></p>
+          <p>Lean proofs cover the batch program’s relation to the ledger rules and conservation of assets. The vault program on public Devnet is written in Rust, and no theorem is about it. No single theorem connects an accepted proof all the way to a run of the program. The web wallet and the nodes are outside those proofs too. <a href="#/docs/architecture/what-is-proved">Theorems and assumptions</a></p>
           <p>The <a href="#/docs/monitoring/what-it-costs">Devnet measurements</a> put a batch at {"about 60 million"} compute units. An experimental verifier checked a second proof of verification in 2.53 million units for 28 actions on a test machine. The deployed program has no instruction for this <a href="#/docs/architecture/the-last-proof">last proof</a>.</p>
         </details>
       </article>

@@ -181,7 +181,7 @@ function Waits(p: { session: Session }) {
 function Outside(p: { chain: Chain; session: Session }) {
   const of = () => p.chain.state()!.of!;
   return <><ul class="notes"><For each={p.session.view()!.notes}>{n => <li><strong>Payment {n.leafIndex}</strong><details><summary>Commitment</summary><Copy text={n.commitment} what="the note commitment" /></details></li>}</For></ul>
-    <p class="fine">Everybody has {some(of().records.length, "payment")}, with the amount and the owner sealed, and {some(of().spent.length, "mark")} of spent notes. A mark does not say which payment it is of, so nobody can tell from it that one of yours is spent. What the faucet pays in is different: that it paid, and how much, is public.</p></>;
+    <p class="fine">Everybody has {some(of().records.length, "payment")} and {some(of().spent.length, "mark")} of spent notes. Payments between notes hide the amount and the owner, and a mark does not say which payment was spent. When SOL goes in, everybody sees from which public account and how much. When it leaves for Solana, everybody sees to whom and how much.</p></>;
 }
 
 /** What a clearing took, in words: the pool's fee of what crossed with it, the proposer's, and what the venue's reserve gained or gave. */
