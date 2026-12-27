@@ -20,7 +20,7 @@
 //     node dreggference/web/scripts/demo-flow-e2e.mjs --localnet --bin <path/to/solana-squared> [--dist DIR]
 import assert from "node:assert/strict";
 import { directoryProof } from "../src/lib/directory_proof.ts";
-import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode, waitForSettlement } from "./demo-checks.mjs";
+import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -215,7 +215,7 @@ try {
     ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
     localnetUp = true;
     execFileSync(BIN, ["localnet", "up", "--dir", localnetDir, "--execution", "l1-proof", "--program", PROGRAM], {
-      encoding: "utf8",
+      env: localProofEnv(PROGRAM), encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 240_000,
     });

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const { getJson, readyNode } = await import(pathToFileURL(resolve("scripts/demo-checks.mjs")));
+const { getJson, readyNode, localProofEnv } = await import(pathToFileURL(resolve("scripts/demo-checks.mjs")));
 const { SOLANA_SQUARED_BIN: bin, SOLANA_SQUARED_SBF_SO: program, SOURCE_COMMIT: commit } = process.env;
 assert.ok(bin && program && commit && process.argv[2]);
 assert.equal(execFileSync(bin, ["--version"], { encoding: "utf8" }).trim(), "solana-squared " + commit);
@@ -25,7 +25,7 @@ for (let n = 0; !(await Promise.all(Array.from({ length: 96 }, (_, i) => free(ba
 }
 const url = offset => "http://127.0.0.1:" + (base + offset);
 const dir = mkdtempSync(join(tmpdir(), "journeys-")), net = join(dir, "net");
-const localnet = (action, ...args) => execFileSync(bin, ["localnet", action, "--dir", net, ...args], { stdio: "inherit", timeout: 600_000 });
+const localnet = (action, ...args) => execFileSync(bin, ["localnet", action, "--dir", net, ...args], { env: action === "up" ? localProofEnv(program) : process.env, stdio: "inherit", timeout: 600_000 });
 const children = [];
 function service(name, args) {
   const child = spawn(bin, args, { stdio: ["ignore", "inherit", "inherit"] });

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { locks } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
-import { getJson, readyNode } from "./demo-checks.mjs";
+import { getJson, readyNode, localProofEnv } from "./demo-checks.mjs";
 import { Core } from "../wallet-ext/src/core.ts";
 import { Ledger } from "../wallet-ext/src/ledger.ts";
 import { Node } from "../wallet-ext/src/node.ts";
@@ -323,7 +323,7 @@ async function readsPast({ wallet, ledger }, state) {
 }
 await mkdir(scratch, { recursive: true });
 const dir = shared || await mkdtemp(join(scratch, "owner-net-"));
-const network = (action, ...args) => execFileSync(bin, ["localnet", action, "--dir", dir, ...args], { timeout: 300000, stdio: "inherit" });
+const network = (action, ...args) => execFileSync(bin, ["localnet", action, "--dir", dir, ...args], { env: action === "up" ? localProofEnv() : process.env, timeout: 300000, stdio: "inherit" });
 try {
   if (!shared) network("up", "--execution", "l1-proof", "--base-port", String(base), "--relays", "0", "--max-seqs", "128");
   await readyNode("", url, 420_000, true);

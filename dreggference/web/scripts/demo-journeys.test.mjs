@@ -3,6 +3,7 @@
 // page does not show what came of it, or where it says something on the console. What the page says is held against what the node and Solana's RPC say to this script.
 //   against a network that runs:   DEMO_SITE=http://127.0.0.1:4392 DEMO_NODE=http://127.0.0.1:18902 node --test scripts/demo-journeys.test.mjs
 //   starting one (`localnet up --demo`): SOLANA_SQUARED_BIN=<solana-squared> SOLANA_SQUARED_SBF_SO=<vault program> [DIST=dist] node --test scripts/demo-journeys.test.mjs
+// Put dsig_solana_sbf.so beside the vault or set DSIG_SOLANA_SBF_SO to the private-note verifier.
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
 // The rows: account, apps, private, credential, link, withdraw, name, agent, passkey, request, crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
@@ -19,7 +20,7 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { base58 } from "../wallet-ext/src/wire.ts";
-import { checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
+import { checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
@@ -51,7 +52,7 @@ before(async () => {
     down = () => { faucet?.kill(); try { execFileSync(bin, ["localnet", "down", "--dir", join(dir, "net")], { stdio: "ignore", timeout: 60_000 }); } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } };
     const offers = env.DEMO_OFFERS ? ["--offers", resolve(env.DEMO_OFFERS)] : [];
     execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--execution", "l1-proof", "--profile", env.DEMO_PROFILE ?? "one-sequencer", "--demo", "--slot-orders", "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
-      { stdio: ["ignore", "inherit", "inherit"], timeout: 600_000 });
+      { env: localProofEnv(program), stdio: ["ignore", "inherit", "inherit"], timeout: 600_000 });
     NODE = readFileSync(join(dir, "net/network.toml"), "utf8").match(/^light_client_url = "(.*)"/m)[1].replace(/\/+$/, "");
     // Keep the public opening grant separate from the credential issuer's daily claim.
     const port = base + 87;

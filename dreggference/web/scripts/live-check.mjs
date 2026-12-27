@@ -5,7 +5,7 @@
 //   npm run build:wasm && npm run build
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/live-check.mjs --bin SOLANA_SQUARED [--program VAULT_SO] [--dist DIR] [--shots DIR]
 // The binary is `cargo build -p solana-squared-node --bin solana-squared`, and the program `cargo build-sbf` in dsig-v2/crates/solana-squared-sbf.
-import { checkClearing, observeCollection, observeSwap, openDialogs, optionalLine, readyNode, waitForSettlement } from "./demo-checks.mjs";
+import { checkClearing, observeCollection, observeSwap, openDialogs, optionalLine, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -29,7 +29,7 @@ const shared = process.env.DEMO_NET_DIR;
 const tmp = await mkdtemp(join(tmpdir(), "solana2-app-")), net = shared || join(tmp, "net");
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
 
-const run = (...args) => execFileSync(BIN, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
+const run = (...args) => execFileSync(BIN, args, { env: args[1] === "up" ? localProofEnv(PROGRAM) : process.env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
 const free = p => new Promise(r => { const s = tcp(); s.once("error", () => r(false)); s.listen(p, "127.0.0.1", () => s.close(() => r(true))); });
 async function ports(n) {
   for (let base = 21_000 + process.pid % 320 * n; ; base = 21_000 + (base - 21_000 + n) % (320 * n)) if ((await Promise.all(Array.from({ length: n }, (_, i) => free(base + i)))).every(Boolean)) return base;

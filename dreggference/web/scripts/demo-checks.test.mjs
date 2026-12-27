@@ -2,9 +2,12 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { nextReads } from "./market-responses.mjs";
-import { checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
+import { localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
 
 const input = "aa".repeat(32), escrow = "bb".repeat(32);
 const receipt = { money: "cc".repeat(32), goods: "dd".repeat(32) };
@@ -131,4 +134,15 @@ test("a collection that began before the order cannot supply its receipt", async
   context.emit("request", request(2));
   assert.deepEqual(await collect(), { seq: 2 });
   assert.equal(context.listenerCount("request"), 0);
+});
+
+test("local proof launch uses the bundled verifier and respects an explicit pin", t => {
+  const dir = mkdtempSync(join(tmpdir(), "demo-programs-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const vault = join(dir, "solana_squared_sbf.so"), verifier = join(dir, "dsig_solana_sbf.so"), pinned = join(dir, "other.so");
+  writeFileSync(verifier, "verifier");
+  assert.deepEqual(localProofEnv(vault, { FLAG: "one" }), { FLAG: "one", DSIG_SOLANA_SBF_SO: verifier });
+  assert.throws(() => localProofEnv(vault, { DSIG_SOLANA_SBF_SO: pinned }), /DSIG_SOLANA_SBF_SO/);
+  writeFileSync(pinned, "selected");
+  assert.equal(localProofEnv(vault, { DSIG_SOLANA_SBF_SO: pinned }).DSIG_SOLANA_SBF_SO, pinned);
 });

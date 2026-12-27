@@ -17,7 +17,7 @@
 //     [--gated-pool] [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
 import { directoryProof } from "../src/lib/directory_proof.ts";
-import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
+import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -118,7 +118,7 @@ try {
     if (GATED_POOL) upArgs.push("--credentials", "--gated-pool");
     if (PROGRAM) upArgs.push("--program", PROGRAM);
     localnetUp = true;
-    const started = execFileSync(BIN, upArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], timeout: 360_000 });
+    const started = execFileSync(BIN, upArgs, { env: localProofEnv(PROGRAM), encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], timeout: 360_000 });
     const report = started.split("\n").find(line => line.startsWith("demo-seed "));
     if (!report) throw new Error("localnet up did not complete demo seeding; check the node diagnostics above");
     const seed = JSON.parse(report.slice("demo-seed".length));

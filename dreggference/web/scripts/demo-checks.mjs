@@ -1,7 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Browser checks shared by the extension and the embedded wallet.
 import assert from "node:assert/strict";
+import { statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+
+// LiteSVM loads the vault and the private-note verifier as separate programs.
+// A packaged demo keeps them together. A source build gives each crate a
+// deploy directory. An explicitly pinned verifier must never be substituted.
+export function localProofEnv(program = process.env.SOLANA_SQUARED_SBF_SO, env = process.env) {
+  const named = env.DSIG_SOLANA_SBF_SO;
+  const candidates = named ? [resolve(named)] : [
+    ...(program ? [resolve(dirname(program), "dsig_solana_sbf.so")] : []),
+    fileURLToPath(new URL("../../../dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so", import.meta.url)),
+  ];
+  for (const file of candidates) {
+    const st = statSync(file, { throwIfNoEntry: false });
+    if (st?.isFile() && st.size > 0) return { ...env, DSIG_SOLANA_SBF_SO: file };
+  }
+  if (named) throw new Error("DSIG_SOLANA_SBF_SO does not name a nonempty program: " + named);
+  // A custody manifest may not need an additional program. Let the node
+  // decide from its actual manifest.
+  return env;
+}
 
 export async function getJson(url, init) {
   const r = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15_000), ...init });
