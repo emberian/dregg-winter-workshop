@@ -2,6 +2,7 @@
 // Read an agent’s limits, write a public letter, run an episode and collect payments.
 import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
 import { type Agent, type AgentAct, type AgentLetter, U64 } from "../../wallet-ext/src/node";
+import { agentProof } from "../lib/agent_proof";
 import type { Chain } from "../chain";
 import { base58, count, decimal, money, short, size, sol, some, units } from "../format";
 import type { Session } from "../session";
@@ -227,7 +228,7 @@ function EpisodeLog(p: { episode: NonNullable<Agent["last"]>; pool: string | und
   return <>
     <ol>
       <li>{e().woke ? "Scheduled wake-up" : "Inbox closed"} with {some(e().letters.length, "letter")}.</li>
-      <li>The next block supplied the draw. {e().proof_bytes ? "The node reports a " + size(e().proof_bytes) + " proof." : "No separate proof was reported."}</li>
+      <li>The episode used the draw for the slot after the inbox closed. {e().proof_bytes ? "The node reports a " + size(e().proof_bytes) + " proof." : "No separate proof was reported."}</li>
       <li>Terms applied. {count(e().done.length)} accepted, {count(e().refused.length)} blocked.</li>
     </ol>
     <For each={[true, false]}>{approved =>
@@ -248,6 +249,12 @@ function EpisodeLog(p: { episode: NonNullable<Agent["last"]>; pool: string | und
 
 function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
   const { chain, session, address } = p, a = () => p.a;
+  const proved = () => chain.status()?.settled_by === "proof" && agentProof(chain.state(), address);
+  const settled = () => {
+    const count = chain.state()?.batches, vault = chain.status()?.vault;
+    if (!count || !vault || !Number.isSafeInteger(vault.seq) || BigInt(count) === 0n) return;
+    return BigInt(vault.seq) >= BigInt(count);
+  };
   const capacity = () => Math.min(TEXT, Math.max(0, a().words - 2) * 8);
   const [asks, setAsks] = createSignal("0.001"), [text, setText] = createSignal(EXAMPLES[0]![2].slice(0, capacity()));
   const bytes = () => new TextEncoder().encode(text()).length;
@@ -307,7 +314,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
     if (c && a().next === "pass") return <><p>The deadline passed without a proof. End this episode so the agent can read new letters.</p><Go of={pass} name="End the episode" busy="Sending…" /></>;
     if (c) return <>
       <p class="note">{some(c.letters.length, "letter")} in this episode. {c.woke ? "The agent woke on its own. " : ""}
-        {a().next === "crank" ? "The block draw is in. Run the episode to earn its reward." : "Waiting for the next block to supply the random draw."}</p>
+        {a().next === "crank" ? "The draw is ready. Run the episode to earn its reward." : "Waiting for the draw for the next slot."}</p>
       <Show when={c.letters.length}><Letters of={c.letters} me={mine()} /></Show>
       <Go of={crank} name={`Run the episode for ${sol(c.reward)}`} busy={a().mind.is === "brain" ? "Waiting for the producer’s proof…" : "Sending…"} disabled={a().next !== "crank"} />
     </>;
@@ -320,6 +327,14 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
   };
   return <>
     <Locked session={session} />
+    <Show when={proved()}>
+      <p class="note" data-agent-settlement="l1_proof">
+        Solana checks this agent’s moves in the batch proof.{" "}
+        {settled() === true ? "The vault has settled the state shown here." :
+          settled() === false ? "The latest state is waiting for settlement." : "Settlement height is unavailable."}{" "}
+        <a href={chain.url() + "/light/agent/" + address} target="_blank" rel="noopener">View account proof</a>
+      </p>
+    </Show>
     <div class="columns">
       <Panel title="Write a letter" note="Request SOL in a public letter. Everyone can see your address and request. You pay the letter fee even if the agent declines.">
         <form class="form" onInput={send.clear} onSubmit={e => { e.preventDefault(); void send.start(); }}>

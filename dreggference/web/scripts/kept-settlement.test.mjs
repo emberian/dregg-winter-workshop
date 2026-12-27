@@ -44,3 +44,17 @@ test("a wallet receipt checks the exact batch under the span key", async t => {
   assert.deepEqual(seen, ["/node/status", "/node/explore/batch/7"]);
   await assert.rejects(waitForProof("/node", 8n, execution, 5_000));
 });
+
+test("agent settlement requires one policy for that account on a proof vault", async () => {
+  const { agentProof } = await import("../src/lib/agent_proof.ts");
+  const row = { venue: "agent", address: key, proofMode: "l1_proof", l1Proved: true };
+  const has = (...venueProofs) => agentProof({ l1Proved: true, venueProofs }, key);
+  assert.equal(has(row), true);
+  assert.equal(has(), false);
+  assert.equal(has(row, row), false);
+  assert.equal(has({ ...row, address: root }), false);
+  assert.equal(has({ ...row, venue: "bounty" }), false);
+  assert.equal(has({ ...row, proofMode: "committee_checked" }), false);
+  assert.equal(has({ ...row, l1Proved: false }), false);
+  assert.equal(agentProof({ venueProofs: [row] }, key), false);
+});
