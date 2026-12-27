@@ -406,9 +406,12 @@ theorem OrderTerms.wellFunded_of_check {l : Ladder} {o : OrderTerms}
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   exact ⟨h.1.1.1.1.1, h.1.1.1.1.2, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
 
-/-- Clearing price & ration bounds consistent with `l : Ladder`. -/
+/-- Clearing price & ration bounds consistent with `l : Ladder` (strictly positive price and
+size, matching Rust `FlowClear::well_formed` and rejecting degenerate zero-price ladders). -/
 structure LadderPriced (l : Ladder) (c : Clear) : Prop where
   tickLt : c.tick.toNat < 128
+  pricePos : 0 < c.price.toNat
+  sizePos : 0 < c.size.toNat
   priceEq : c.price.toNat = ladderPrice l c.tick.toNat
   sizeEq : c.size = l.size
   kBuyLe : c.kBuy.toNat ≤ grains
@@ -416,6 +419,8 @@ structure LadderPriced (l : Ladder) (c : Clear) : Prop where
 
 def checkLadderPriced (l : Ladder) (c : Clear) : Bool :=
   decide (c.tick.toNat < 128) &&
+  decide (0 < c.price.toNat) &&
+  decide (0 < c.size.toNat) &&
   decide (c.price.toNat = ladderPrice l c.tick.toNat) &&
   (c.size == l.size) &&
   decide (c.kBuy.toNat ≤ grains) &&
@@ -425,7 +430,7 @@ theorem ladderPriced_of_check {l : Ladder} {c : Clear}
     (h : checkLadderPriced l c = true) : LadderPriced l c := by
   unfold checkLadderPriced at h
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
-  exact ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
+  exact ⟨h.1.1.1.1.1.1, h.1.1.1.1.1.2, h.1.1.1.1.2, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
 
 /-- Deterministic post-lock share verification verdict for a submitted `CompactDarkOrder`. -/
 inductive OrderStatus where
@@ -1237,6 +1242,18 @@ rejected by `BatchConservation.canonicalBorder` and `checkBatchConservation`. -/
   refine ⟨fun hbc => ?_, by decide⟩
   rcases hbc.canonicalBorder with h | h <;> exact absurd h (by decide)
 
+/-- **Adversarial Refutation 6**: A degenerate zero-price or zero-size ladder (which would allow
+moving border goods for `0` money) is unconditionally rejected by `LadderPriced` and
+`checkBatchConservation`. -/
+#tooth tooth_corrupt_zero_price_ladder_rejected :
+    let zeroLadder : Ladder := ⟨0#64, 0#64, 10#64, 1000#64⟩
+    let zeroClear : Clear := ⟨0#64, 0#64, 10#64, 0#64, 0#64⟩
+    ¬ LadderPriced zeroLadder zeroClear ∧
+    checkBatchConservation market zeroLadder zeroClear ⟨0#64, 0#64⟩ 500 0 0 [] = false := by
+  refine ⟨fun hp => ?_, by decide⟩
+  have := hp.pricePos
+  simp at this
+
 end Example
 
 end PanZk.Pool.CompactDarkOrder
@@ -1274,3 +1291,4 @@ end PanZk.Pool.CompactDarkOrder
   PanZk.Pool.CompactDarkOrder.Example.tooth_corrupt_inflation_rejected
   PanZk.Pool.CompactDarkOrder.Example.tooth_corrupt_duplicate_escrow_rejected
   PanZk.Pool.CompactDarkOrder.Example.tooth_corrupt_malleable_border_rejected
+  PanZk.Pool.CompactDarkOrder.Example.tooth_corrupt_zero_price_ladder_rejected
