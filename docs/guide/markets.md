@@ -102,6 +102,16 @@ solana-squared polytope-settle --network network.toml --escrow "$ESCROW" --only 
 
 For a self-held account cover without explicit destinations (including older deposits), `needsOpening` is true. To open it, pass `--legacy position.json` with the original `salt`, `coef` and `prompt` for both commands. The HTTP equivalent is the `legacy` field. Older note deposits without a committed refund address cannot identify the wallet entitled to the refund.
 
+## Dealer quotes and settlement
+
+A dealer has one inventory balance per claim leg and one payout row per state used for pricing. The two counts can differ. A binary market normally has two balances and three rows because failure has its own payout. Check `inventory`, `stateCount`, `subsidy` and `potential` on the dealer under `GET /claims`. A complete set changes the cash backing by one set and leaves the dispersion fee unchanged.
+
+New dealers take 2 to 64 legs. Knot curves use the market's settlement grid, up to 256 prices. A forecast with at most 511 integer price points uses all of them. For loans, the dealer advances directly to each price where a lender's integer payout changes. If the complete grid would exceed 511 price rows, the dealer uses the categorical envelope, one row paying each leg in full. Each of these grids also includes failure. Existing dealers retain their original rows.
+
+Read `proofMode` on the specific venue before submitting an order. `circuit_checked` means the node runs the checks locally. A proof-settled vault needs `l1_proof` for that operation. An account created with an older key keeps that key even when the node has the new books.
+
+A bound ladder sweep changes the cursor and both reserves while keeping every resting lot in place. Posting a lot and tapping one out are separate operations. The LP epoch book accounts for fee and reward growth between changes of depth. A quote for a relay or a compiler improvement by itself authorizes no payment.
+
 ## Liquidity rewards and feed tips
 
 A committee network with markets publishes the same views under `/node` and a Playground mount such as `/play/node`. Each mount reads its own ledger. `GET /markets` lists the Q62 spline samples in `claims[].dealer.nurbsDensity`, reversible depth in `darkLadder.bins`, cash escrows in `polytopeCovers` and public venue summaries in `autopoieticVenues`. An empty venue list means none have opened. A missing list means the node predates the gauge API.
