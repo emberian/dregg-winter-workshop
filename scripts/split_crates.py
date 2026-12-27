@@ -1504,6 +1504,8 @@ use dsig_field::duplex::DUPLEX_RATE;""",
 
 # Guide links and executable source references travel with the source.
 NODE_PINS = [
+    "activities/EmittedRust.lean",
+    "activities/lakefile.toml",
     "activities/CheckRust.rs",
     "activities/build.sh",
     "dreggference/web/wallet-ext/wallet-wasm/src/light.rs",
@@ -1549,6 +1551,8 @@ def links(which):
             write(p, new)
     # Some focused checks are called outside the integrator TSV.
     if which == "vm-orders":
+        path = Path("dsig-v2/notes/wire/apply_patch.py")
+        write(path, path.read_text().replace("panzk-zkvm/src/sem_vm", "panzk-vm/src/sem_vm"))
         edit(Path("activities/res-bushel/run"), "-p panzk-zkvm --lib", "-p panzk-vm --lib")
         edit(
             Path("scripts/fast_gate.sh"),
@@ -1639,6 +1643,7 @@ exec cargo test "${options[@]}" "$@"
 
 
 TOOLS_PINS = [
+    "dsig-v2/notes/wire/apply_patch.py",
     "activities/res-bushel/run",
     "scripts/fast_gate.sh",
     "scripts/check-rvcfg-kv",
@@ -2456,7 +2461,11 @@ LPINS = [
         "wallet-wasm/src/frozen_reader.rs",
         "wallet-wasm/src/interchain.rs",
     ]
-] + ["dsig-v2/crates/dsig-slab/tests/slab_law1_ast_gate.rs", "scripts/lean_spec_locks.json"]
+] + [
+    "panzk/crates/panzk-unimodular-clearing/tests/adversarial_cohort_sim.rs",
+    "dsig-v2/crates/dsig-slab/tests/slab_law1_ast_gate.rs",
+    "scripts/lean_spec_locks.json",
+]
 
 
 def ledger():
@@ -2508,9 +2517,7 @@ pub use panzk_ledger::*;
     )
     for path in LPINS:
         f = Path(path)
-        write(
-            f, f.read_text().replace("panzk/crates/panzk-zkvm/src/", "panzk/crates/panzk-ledger/src/")
-        )
+        write(f, f.read_text().replace("panzk-zkvm/src/", "panzk-ledger/src/"))
     gates(Z, original, [L, Z])
     f = Path("scripts/integrator.py")
     s = f.read_text()
