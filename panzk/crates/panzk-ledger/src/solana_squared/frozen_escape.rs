@@ -275,7 +275,7 @@ impl Shielded {
             return Err("bridged token escape requires a nonzero mint".into());
         }
         let asset = super::step::l1_asset(&words(mint), decimals);
-        if self.key.asset != asset || owned.note.asset_id != note_asset(asset) {
+        if (!self.key.is_masp() && self.key.asset != asset) || owned.note.asset_id != note_asset(asset) {
             return Err("the note or shielded account does not match this bridged mint and decimals".into());
         }
         let cm = owned.note.commitment();

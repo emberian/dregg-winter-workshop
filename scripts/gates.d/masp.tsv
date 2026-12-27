@@ -1,3 +1,5 @@
 masp-stateless	panzk-notes	lib	-	solana_squared::global_nullifiers::tests::	light	-	--nocapture
 masp-stateless	dsig-solana-wire	lib	std	note_out::tests::open_masp_authenticates_ports_isolates_native_takes_and_blocks_legacy_reinterpretation	light	-	--exact
 masp-stateless	path:dreggference/web/wallet-ext/wallet-wasm	test:masp	-	wallet_discovers_consolidates_renews_and_pays_four_assets_in_unified_masp	light	-	--nocapture
+masp-stateless	panzk-ledger	lib	-	solana_squared::shielded_amm::masp_stateless_tests:: solana_squared::step::closing::masp::tests::	light	DSIG_THREADS=8	--nocapture
+masp-stateless	solana-squared-runtime	lib	-	stateless_validator::tests::	light	-	--nocapture

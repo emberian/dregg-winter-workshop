@@ -81,16 +81,16 @@ use super::flow_curve::FlowSide;
 use super::flow_keeper::{CLEARING_FEE, FlowClear, KeeperFillCap, clearing_fee};
 pub use super::flow_settle::l1_flow_key;
 use super::flow_settle::{self, SelfTerms, Settled, Terms};
-use super::global_nullifiers::{self, GlobalArchive, GlobalSpend, GlobalVerifier, Refusal};
-use super::shielded_note::{NEAR, NULLIFIER_MAX_DEPTH, NULLIFIER_START_DEPTH, SPREAD, TERMS_TAG, consolidate_binding, exit_binding, exit_notes, flow_order_binding_of, flow_self_settle_binding, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, renew_notes_from_total, swap_binding};
+use super::global_nullifiers::{self, GlobalArchive, GlobalBatchRebaser, GlobalSpend, GlobalVerifier, Refusal};
+use super::shielded_note::{NEAR, NULLIFIER_MAX_DEPTH, NULLIFIER_START_DEPTH, SPREAD, TERMS_TAG, asset_of_note, consolidate_binding, exit_binding, exit_notes, exit_notes_of, flow_order_binding_of, flow_self_settle_binding, flow_settle_binding, intent_notes, intent_notes_for, masp_exit_binding, pay_binding, renew_binding, renew_notes, renew_notes_from_total, swap_binding};
 pub use super::shielded_note::{
-    CIRCUITS, CLEAR_KEY_SBF, CONSOLIDATE_CIRCUIT, ConsolidateInput, ConsolidateJob, Consolidating, FLOW_KEY_SBF, Hash, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, SecondInput, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
+    CIRCUITS, CLEAR_KEY_SBF, CONSOLIDATE_CIRCUIT, ConsolidateInput, ConsolidateJob, Consolidating, FLOW_KEY_SBF, Hash, MASP_ASSET, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, SecondInput, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
 };
 pub use super::shielded_consolidate::{Consolidation, consolidate_circuit};
 pub use super::shielded_spend::{Proven, Spend, l1_spend_key, spend_circuit, tier};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
 use super::tape::Tape;
-use super::{Delta, Digest, LegStatement, NATIVE};
+use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 
 pub use panzk_notes::solana_squared::note_keys::SLOTS;
@@ -158,7 +158,7 @@ impl Frontier {
     }
 
     /// How many notes, and the full nodes left of the next one.
-    fn shape(&self) -> (u32, Vec<u8>) {
+    pub(super) fn shape(&self) -> (u32, Vec<u8>) {
         (self.next, (0..POOL5_QUAD_DEPTH).flat_map(|l| self.left[l][..self.digit(l)].concat()).collect())
     }
 
@@ -245,7 +245,7 @@ impl View {
         super::shielded_note::pending_growing(&self.flow_pending_base(), &self.pending_leaves())
     }
 
-    fn pending_leaves(&self) -> Vec<Digest> {
+    pub(super) fn pending_leaves(&self) -> Vec<Digest> {
         self.pending.iter().map(|(cm, clear)| super::shielded_note::pending_leaf(cm, &clear.to_bytes())).collect()
     }
 
@@ -425,14 +425,19 @@ impl Clearing {
     }
 }
 
-/// What a shielded account moves when its order `ask` was paid `paid`.
-fn moves(key: &ShieldedKey, ask: &Ask, paid: u64, fee: u64) -> Option<[i64; 2]> {
-    if paid == 0 {
+/// What a shielded account moves when its order `ask` for `(NATIVE, asset)` on `pool` was paid `paid`.
+fn moves_for(key: &ShieldedKey, pool: Key, asset: Asset, ask: &Ask, paid: u64, fee: u64) -> Option<[i64; 2]> {
+    if paid == 0 || asset == NATIVE {
         return None;
     }
-    let m = Order { pool: key.pool, asset: key.asset, ask: *ask, fee, until: 0 }.moves(paid)?;
+    let m = Order { pool, asset, ask: *ask, fee, until: 0 }.moves(paid)?;
     // Lamports and tokens go opposite ways, or there is no rate.
     (m.iter().all(|n| n.unsigned_abs() >= key.floor.max(1)) && (m[0] > 0) != (m[1] > 0)).then_some(m)
+}
+
+/// What a shielded account moves when its order `ask` was paid `paid`.
+fn moves(key: &ShieldedKey, ask: &Ask, paid: u64, fee: u64) -> Option<[i64; 2]> {
+    moves_for(key, key.pool, key.asset, ask, paid, fee)
 }
 
 const PARTS: u128 = 10_000;
@@ -719,13 +724,63 @@ pub fn clear_on(key: &ShieldedKey, venue: PublicVenue<'_>, offers: &[Offer], fee
     least.into_iter().find_map(|t| Some(done(t, of.at(&t)?)))
 }
 
-/// The public words of a clearing (Lean `publics`): what the account moves, the rate, and the notes.
-fn clear_words(key: &ShieldedKey, m: [i64; 2], rate: &Rate, back: &Hash, slots: &[(Hash, Hash)]) -> Vec<u64> {
+/// Clear `offers` in a Unified MASP against `venue` for `(NATIVE, asset)` at `pool_key`.
+pub fn clear_masp_on(key: &ShieldedKey, asset: Asset, pool_key: Key, venue: PublicVenue<'_>, offers: &[Offer], fee: u64) -> Option<Clearing> {
+    if !key.is_masp() || asset == NATIVE {
+        return None;
+    }
+    let pair_key = ShieldedKey { asset, pool: pool_key, ..*key };
+    clear_on(&pair_key, venue, offers, fee)
+}
+
+/// Clear `offers` inside a Unified MASP purely peer-to-peer at uniform `rate` across ANY distinct pair
+/// `pair = [a, b]` (e.g., Bridged SPL USDC <-> Token-2022 / ERC-20 / `DRGRIGHT/v1`), with zero external
+/// pool order (`m = [0, 0]`).
+pub fn clear_masp_p2p(key: &ShieldedKey, pair: [Asset; 2], offers: &[Offer], rate: Rate) -> Option<Clearing> {
+    if !key.is_masp()
+        || pair[0] == pair[1]
+        || offers.is_empty()
+        || offers.len() > key.slots()
+        || offers.iter().any(|o| o.amount == 0 || o.amount >= LIMIT)
+        || rate.iter().any(|&w| w == 0 || w >= RATE_LIMIT)
+        || u128::from(rate[1]) * u128::from(rate[2]) > u128::from(rate[0]) * u128::from(rate[3])
+    {
+        return None;
+    }
+    let of = Batch { offers, slack: key.slack };
+    let takes = of.met(&rate)?;
+    let r = of.rests([0, 0], &rate, &takes)?;
+    if !r.iter().zip(key.slack).all(|(x, s)| (0..=i128::from(s)).contains(x)) {
+        return None;
+    }
+    let fills: Vec<Fill> = (0..takes.len())
+        .filter(|&i| takes[i] != 0)
+        .map(|at| Some(Fill { at, take: takes[at], paid: offers[at].pays(&rate, takes[at])? }))
+        .collect::<Option<_>>()?;
+    if fills.is_empty() {
+        return None;
+    }
+    let left = offers[fills[0].at].amount - fills[0].take;
+    let passed = (0..offers.len()).filter(|i| fills.iter().all(|f| f.at != *i)).collect();
+    Some(Clearing {
+        ask: Ask { sell: false, amount: 0, least: 0 },
+        paid: 0,
+        fee: 0,
+        rate,
+        fills,
+        passed,
+        left,
+        rest: r.map(|n| n as u64),
+    })
+}
+
+/// The public words of a clearing for an arbitrary pair `pair = [a, b]` (Lean `publics`).
+fn clear_words_pair(key: &ShieldedKey, pair: [Asset; 2], m: [i64; 2], rate: &Rate, back: &Hash, slots: &[(Hash, Hash)]) -> Vec<u64> {
     let [a, b] = m;
     let side = |d: i64, slack: u64| [d.max(0) as u64, d.min(0).unsigned_abs(), slack];
     let mut p = Vec::with_capacity(23 + 8 * key.slots());
-    p.extend(words(&note_asset(NATIVE)));
-    p.extend(words(&note_asset(key.asset)));
+    p.extend(words(&note_asset(pair[0])));
+    p.extend(words(&note_asset(pair[1])));
     p.extend(rate);
     p.extend(side(a, key.slack[0]));
     p.extend(side(b, key.slack[1]));
@@ -739,17 +794,21 @@ fn clear_words(key: &ShieldedKey, m: [i64; 2], rate: &Rate, back: &Hash, slots: 
     p
 }
 
-/// The witness of a clearing: the words Lean `clearM` allocates, but for those [`kept_words`] leaves out. `slots` has the offers in the order of
-/// the slots, each with what is taken of it, `0` when it is passed over.
-fn clear_witness(key: &ShieldedKey, m: [i64; 2], rate: &Rate, slots: &[(Offer, u64)], public: &[u64]) -> Option<Vec<u64>> {
+/// The public words of a clearing (Lean `publics`): what the account moves, the rate, and the notes.
+fn clear_words(key: &ShieldedKey, m: [i64; 2], rate: &Rate, back: &Hash, slots: &[(Hash, Hash)]) -> Vec<u64> {
+    clear_words_pair(key, [NATIVE, key.asset], m, rate, back, slots)
+}
+
+/// The witness of a clearing for an arbitrary distinct asset pair `pair = [a, b]`.
+fn clear_witness_pair(key: &ShieldedKey, pair: [Asset; 2], m: [i64; 2], rate: &Rate, slots: &[(Offer, u64)], public: &[u64]) -> Option<Vec<u64>> {
     let mask = |b: bool| if b { u64::MAX } else { 0 };
     let mut t = Tape(public.to_vec());
-    let (a, b) = (words(&note_asset(NATIVE)), words(&note_asset(key.asset)));
+    let (a, b) = (words(&note_asset(pair[0])), words(&note_asset(pair[1])));
     let [ra, rb, rc, rd] = *rate;
     let (zero, none) = (t.word(0), t.words([0; 4]));
     t.nonzero(ra);
     t.nonzero(rd);
-    // Gave lamports, gave tokens, got lamports, got tokens.
+    // Gave asset_a, gave asset_b, got asset_a, got asset_b.
     let mut sums = [zero; 4];
     for i in 0..key.slots() {
         let (o, take) = slots.get(i).copied().unwrap_or((Offer { sell: false, amount: 0, least: 0, owner: [0; 32], salt_in: [0; 24], salt_out: [0; 24] }, 0));
@@ -799,6 +858,12 @@ fn clear_witness(key: &ShieldedKey, m: [i64; 2], rate: &Rate, slots: &[(Offer, u
         t.at_most(rest, slack);
     }
     Some(kept_words(&t.0, key.on_l1()))
+}
+
+/// The witness of a clearing: the words Lean `clearM` allocates, but for those [`kept_words`] leaves out. `slots` has the offers in the order of
+/// the slots, each with what is taken of it, `0` when it is passed over.
+fn clear_witness(key: &ShieldedKey, m: [i64; 2], rate: &Rate, slots: &[(Offer, u64)], public: &[u64]) -> Option<Vec<u64>> {
+    clear_witness_pair(key, [NATIVE, key.asset], m, rate, slots, public)
 }
 
 // --- Legs ---
@@ -1620,19 +1685,58 @@ impl FlowBatch {
     }
 }
 
+/// A cross-asset batch swap inside a Unified MASP across ANY distinct pair `pair = [a, b]`:
+/// either routed against a public pool (`venue = Some(pool_key)` with `pair[0] == NATIVE`), or
+/// pure internal peer-to-peer crossing (`venue = None`, zero net flow out of the pool) across any
+/// two assets (e.g., bridged SPL USDC <-> Token-2022 / ERC-20 / `DRGRIGHT/v1`).
+#[derive(Clone, Debug)]
+pub struct MaspSwap {
+    pub pair: [Asset; 2],
+    pub venue: Option<Key>,
+    pub swap: Swap,
+}
+
+/// Canonical per-asset net deltas (dropping zero sums), checking signed overflow and `LIMIT`.
+fn canonical_deltas(deltas: &[Delta]) -> Result<BTreeMap<Asset, i64>, String> {
+    let mut map: BTreeMap<Asset, i64> = BTreeMap::new();
+    for d in deltas {
+        let cur = map.get(&d.asset).copied().unwrap_or(0);
+        let next = cur.checked_add(d.delta).filter(|v| v.unsigned_abs() < LIMIT).ok_or("an amount")?;
+        if next == 0 {
+            map.remove(&d.asset);
+        } else {
+            map.insert(d.asset, next);
+        }
+    }
+    Ok(map)
+}
+
+fn deltas_from_pair(pair: [Asset; 2], moved: [i64; 2]) -> Vec<Delta> {
+    let mut out = Vec::new();
+    if moved[0] != 0 {
+        out.push(Delta { asset: pair[0], delta: moved[0] });
+    }
+    if moved[1] != 0 && pair[1] != pair[0] {
+        out.push(Delta { asset: pair[1], delta: moved[1] });
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub enum Op {
     /// Notes in the clear, paid for by the transaction's other accounts.
     Shield { notes: Vec<DrgPool5Note>, nonce: u64, opening: Opening },
     Swap(Box<Swap>),
+    /// Cross-asset swap across ANY distinct pair `[a, b]` inside a Unified MASP account.
+    MaspSwap(Box<MaspSwap>),
     /// Every order of a flow curve that cleared (`orders` paid in-block, `waiting` recorded in `View::pending`).
     Flow(Box<FlowBatch>),
     /// Owner self-settlement of one cleared keeperless flow escrow (`PanZk.Pool.FlowSelfSettle`).
     FlowSelfSettle(Box<FlowSelfSettle>),
     /// Lamports to an address above, and a fee.
     Exit { spend: Box<Spend>, to: Root, lamports: u64, fee: u64, salt: Root },
-    /// Lamports to other accounts of the ledger, in the transaction that `opening` opens with `salt`. What of `out` they do not take is the fee: whoever
-    /// makes the salt has it name the amounts, as that of a deposit in a market of baskets does. Or tokens that go up out of the ledger (`step::Batch::tokens`), whose exits `opening` has.
+    /// Payment of `out` units of any allowed asset (`NATIVE`, `key.asset`, or in MASP mode ANY
+    /// canonical ledger asset) to other accounts of the ledger or bridged token exits (`Crossing::is_token`).
     Pay { spend: Box<Spend>, out: u64, salt: Root, opening: Opening },
     /// A note into others of this account. Nothing moves.
     Renew { spend: Box<Spend>, salt: Root },
@@ -1664,6 +1768,7 @@ impl Op {
         match self {
             Op::Shield { notes, .. } => (vec![], notes.iter().map(DrgPool5Note::commitment).collect()),
             Op::Swap(s) => (s.intents.iter().flat_map(|x| x.nullifiers).collect(), s.made()),
+            Op::MaspSwap(ms) => (ms.swap.intents.iter().flat_map(|x| x.nullifiers).collect(), ms.swap.made()),
             Op::Flow(f) => (f.nullifiers(), f.made(key)),
             Op::FlowSelfSettle(s) => (vec![], s.notes.to_vec()),
             Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
@@ -1688,7 +1793,7 @@ impl Op {
         Ok(())
     }
 
-    /// Carry it out on `view`, with its proofs checked: what the account moves.
+    /// Carry it out on `view`, with its proofs checked: exact per-asset `DeltaVec` moved by the account.
     #[allow(clippy::too_many_arguments)]
     fn apply(
         &self,
@@ -1699,7 +1804,7 @@ impl Op {
         st: &LegStatement,
         book: &Book,
         receiver: SpendReceiver,
-    ) -> Result<[i64; 2], String> {
+    ) -> Result<Vec<Delta>, String> {
         let profile = match receiver {
             SpendReceiver::Account(p) => p,
             SpendReceiver::Machine => {
@@ -1717,24 +1822,46 @@ impl Op {
         if key.floor == 0 || key.floor >= LIMIT {
             return Err("a key whose floor no swap can meet".into());
         }
-        let moved = match self {
+        let moved: Vec<Delta> = match self {
             Op::Shield { notes, nonce, opening } => {
                 if !opening.opens(&st.tx, &shield_salt(notes, *nonce)) {
                     return Err("notes the transaction does not name".into());
                 }
-                let mut sum = [0i64; 2];
-                for n in notes {
-                    let i = [NATIVE, key.asset].iter().position(|a| note_asset(*a) == n.asset_id).ok_or("a note of another asset")?;
-                    if !n.is_standard() {
-                        return Err("a note with a tag".into());
+                if key.is_masp() {
+                    let mut sums: BTreeMap<Asset, i64> = BTreeMap::new();
+                    for n in notes {
+                        if !n.is_standard() {
+                            return Err("a note with a tag".into());
+                        }
+                        let asset = asset_of_note(&n.asset_id).ok_or("a note with a non-canonical asset id")?;
+                        let amt = i64::try_from(n.amount).ok().filter(|&a| (a as u64) < LIMIT).ok_or("an amount")?;
+                        let cur = sums.get(&asset).copied().unwrap_or(0);
+                        let next = cur.checked_add(amt).filter(|&a| (a as u64) < LIMIT).ok_or("an amount")?;
+                        if next != 0 {
+                            sums.insert(asset, next);
+                        }
                     }
-                    sum[i] = i64::try_from(n.amount).ok().and_then(|a| sum[i].checked_add(a)).ok_or("an amount")?;
+                    view.spend(&[], routed)?;
+                    view.add(notes.iter().map(DrgPool5Note::commitment))?;
+                    sums.into_iter().map(|(asset, delta)| Delta { asset, delta }).collect()
+                } else {
+                    let mut sum = [0i64; 2];
+                    for n in notes {
+                        let i = [NATIVE, key.asset].iter().position(|a| note_asset(*a) == n.asset_id).ok_or("a note of another asset")?;
+                        if !n.is_standard() {
+                            return Err("a note with a tag".into());
+                        }
+                        sum[i] = i64::try_from(n.amount).ok().and_then(|a| sum[i].checked_add(a)).ok_or("an amount")?;
+                    }
+                    view.spend(&[], routed)?;
+                    view.add(notes.iter().map(DrgPool5Note::commitment))?;
+                    deltas_from_pair([NATIVE, key.asset], sum)
                 }
-                view.spend(&[], routed)?;
-                view.add(notes.iter().map(DrgPool5Note::commitment))?;
-                sum
             }
             Op::Swap(s) => {
+                if key.is_masp() {
+                    return Err("use Op::MaspSwap for a unified multi-asset shielded pool".into());
+                }
                 let n = s.intents.len();
                 if n == 0 || n + s.passed.len() > key.slots() || s.payouts.len() != n || s.until.len() != n {
                     return Err("a swap of too many intents, or without a payout and a last slot for each".into());
@@ -1781,9 +1908,88 @@ impl Op {
                 view.spend(&nfs, routed)?;
                 view.add(s.made())?;
                 book.order(st.tx, key.pool, key.asset, &s.ask, s.paid);
-                m
+                deltas_from_pair([NATIVE, key.asset], m)
+            }
+            Op::MaspSwap(ms) => {
+                if !key.is_masp() {
+                    return Err("Op::MaspSwap requires a unified MASP key".into());
+                }
+                let pair = ms.pair;
+                if pair[0] == pair[1] {
+                    return Err("a MASP swap requires two distinct assets".into());
+                }
+                let s = &ms.swap;
+                let n = s.intents.len();
+                if n == 0 || n + s.passed.len() > key.slots() || s.payouts.len() != n || s.until.len() != n {
+                    return Err("a swap of too many intents, or without a payout and a last slot for each".into());
+                }
+                if s.until.iter().any(|u| st.slot > *u) {
+                    return Err("intents past their last slot".into());
+                }
+                let m = match ms.venue {
+                    Some(venue_pool) => {
+                        if pair[0] != NATIVE {
+                            return Err("public-venue MASP swap must pair NATIVE with the pool asset".into());
+                        }
+                        let m = moves_for(key, venue_pool, pair[1], &s.ask, s.paid, s.fee).ok_or("a swap that moves nothing")?;
+                        if !priced(m, &s.rate) {
+                            return Err("a rate that is not the account's own trade's".into());
+                        }
+                        m
+                    }
+                    None => {
+                        if s.ask.amount != 0 || s.paid != 0 || s.fee != 0 {
+                            return Err("an internal P2P MASP swap cannot emit a public pool order".into());
+                        }
+                        if s.rate.iter().any(|&w| w == 0 || w >= RATE_LIMIT)
+                            || u128::from(s.rate[1]) * u128::from(s.rate[2]) > u128::from(s.rate[0]) * u128::from(s.rate[3])
+                        {
+                            return Err("invalid clearing rate for internal MASP swap".into());
+                        }
+                        [0, 0]
+                    }
+                };
+                if s.passed.contains(&[0; 32]) {
+                    return Err("no intent, passed over".into());
+                }
+                if s.intents.iter().any(|x| !view.anchors.contains(&x.anchor)) {
+                    return Err("a spend under a root the account does not keep".into());
+                }
+                let filled = s.intents.iter().map(|x| x.made[0]).zip(s.payouts.iter().copied());
+                let slots: Vec<_> = filled.chain(s.passed.iter().map(|x| (*x, [0; 32]))).collect();
+                let public = clear_words_pair(key, pair, m, &s.rate, &s.back, &slots);
+                let digest = key.digest();
+                let spends = || s.intents.iter().zip(&s.until).map(|(x, until)| (x, swap_binding(scope, &digest, *until)));
+                let clearing = || {
+                    match (&s.proof, key.on_l1()) {
+                        (Proven::Here(p), false) => checked::slab(clear_circuit(), &public, &st.digest(), profile, p),
+                        (p @ Proven::OnL1(_), true) => p.check_l1(l1_clear_key(), &public, profile),
+                        _ => Err("a proof in another form than the account's key asks for".into()),
+                    }
+                    .map_err(|e| format!("the clearing: {e}"))
+                };
+                if checked::is_deferring() {
+                    clearing()?;
+                    spends().try_for_each(|(x, b)| x.check_for(scope, 0, &b, profile, key.on_l1()))?;
+                } else {
+                    std::thread::scope(|sc| {
+                        let spends: Vec<_> = spends().map(|(x, b)| sc.spawn(move || x.check_for(scope, 0, &b, profile, key.on_l1()))).collect();
+                        clearing()?;
+                        spends.into_iter().try_for_each(|h| h.join().map_err(|_| "a spend's verifier".to_string())?)
+                    })?;
+                }
+                let nfs: Vec<Hash> = s.intents.iter().flat_map(|x| x.nullifiers).collect();
+                view.spend(&nfs, routed)?;
+                view.add(s.made())?;
+                if let Some(venue_pool) = ms.venue {
+                    book.order(st.tx, venue_pool, pair[1], &s.ask, s.paid);
+                }
+                deltas_from_pair(pair, m)
             }
             Op::Flow(f) => {
+                if key.is_masp() {
+                    return Err("flow-curve legs require a paired market key".into());
+                }
                 if key.on_l1() && (!f.waiting.is_empty() || f.orders.len() > on_l1::MAX_FLOW_ORDERS) {
                     return Err("more flow orders than L1 takes in one leg, or deferred self-settle on L1".into());
                 }
@@ -1812,7 +2018,7 @@ impl Op {
                         book.crossing(st.tx, key.pool, key.asset, &ask, paid);
                     }
                 }
-                m
+                deltas_from_pair([NATIVE, key.asset], m)
             }
             Op::FlowSelfSettle(s) => {
                 if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, &s.salt) {
@@ -1823,7 +2029,7 @@ impl Op {
                 terms.check_for(&[s.escrow_cm, s.notes[0], s.notes[1]], &flow_self_settle_binding(scope), profile, &s.proof, key.on_l1())?;
                 view.spend(&[], routed)?;
                 view.add(s.notes)?;
-                [0, 0]
+                vec![]
             }
             Op::Exit { spend, to, lamports, fee, salt } => {
                 let only = Opening { exits: vec![Crossing::value(*to, *lamports)], keys: vec![short(&st.key)] };
@@ -1837,7 +2043,7 @@ impl Op {
                 check_spend(spend, &[0; 32], out, &exit_binding(scope, to, *lamports, *fee))?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
-                [-(out as i64), 0]
+                vec![Delta { asset: NATIVE, delta: -(out as i64) }]
             }
             Op::Pay { spend, out, salt, opening } => {
                 // The owner signs the whole transaction (`pay_binding`), so its exits are the owner's too.
@@ -1848,15 +2054,32 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                // The same opening binds a payment in the pool's other asset.
-                // Verify the public asset in the spend, even when the quantity
-                // and transaction happen to agree with a lamport payment.
-                let token = fission::moved(st, key.asset)? == [0, -(out as i64)];
-                let asset = note_asset(if token { key.asset } else { NATIVE });
-                check_spend(spend, &asset, out, &pay_binding(scope, &short(&st.tx), out))?;
-                view.spend(&spend.nullifiers, routed)?;
-                view.add(spend.made)?;
-                if token { [0, -(out as i64)] } else { [-(out as i64), 0] }
+                if key.is_masp() {
+                    let net_map = canonical_deltas(&st.deltas)?;
+                    if net_map.len() != 1 {
+                        return Err("a MASP payment must debit exactly one asset".into());
+                    }
+                    let (&pay_asset, &delta) = net_map.iter().next().expect("one asset");
+                    if delta != -(out as i64) {
+                        return Err("a MASP payment delta must equal -out".into());
+                    }
+                    let asset = note_asset(pay_asset);
+                    check_spend(spend, &asset, out, &pay_binding(scope, &short(&st.tx), out))?;
+                    view.spend(&spend.nullifiers, routed)?;
+                    view.add(spend.made)?;
+                    vec![Delta { asset: pay_asset, delta: -(out as i64) }]
+                } else {
+                    // The same opening binds a payment in the pool's other asset.
+                    // Verify the public asset in the spend, even when the quantity
+                    // and transaction happen to agree with a lamport payment.
+                    let token = fission::moved(st, key.asset)? == [0, -(out as i64)];
+                    let pay_asset = if token { key.asset } else { NATIVE };
+                    let asset = note_asset(pay_asset);
+                    check_spend(spend, &asset, out, &pay_binding(scope, &short(&st.tx), out))?;
+                    view.spend(&spend.nullifiers, routed)?;
+                    view.add(spend.made)?;
+                    vec![Delta { asset: pay_asset, delta: -(out as i64) }]
+                }
             }
             Op::Renew { spend, salt } => {
                 if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, salt) {
@@ -1868,7 +2091,7 @@ impl Op {
                 check_spend(spend, &[0; 32], 0, &renew_binding(scope))?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
-                [0, 0]
+                vec![]
             }
             Op::Consolidate { consolidation, salt } => {
                 if key.on_l1() {
@@ -1887,7 +2110,7 @@ impl Op {
                 consolidation.check(scope, &consolidate_binding(scope), profile)?;
                 view.spend(&nfs, routed)?;
                 view.add([consolidation.out_cm])?;
-                [0, 0]
+                vec![]
             }
         };
         view.close();
@@ -1898,7 +2121,7 @@ impl Op {
 impl ShieldedLeg {
     /// Check the leg that `st` states in the ledger `inst`, but for its orders and deliveries, which `book` settles. The account's
     /// key is compared by the caller.
-    pub(super) fn verify(&self, inst: &Root, st: &LegStatement, book: &Book, profile: BinZkProfile) -> Result<(), String> {
+    pub fn verify(&self, inst: &Root, st: &LegStatement, book: &Book, profile: BinZkProfile) -> Result<(), String> {
         self.verified_view(inst, st, book, SpendReceiver::Account(profile)).map(drop)
     }
 
@@ -1912,8 +2135,24 @@ impl ShieldedLeg {
         if wide(&view.commitment()) != st.after {
             return Err("the shielded account's state after".into());
         }
-        if fission::moved(st, self.key.asset)? != moved {
-            return Err("the leg does not move what the notes do".into());
+        if self.key.is_masp() {
+            if canonical_deltas(&st.deltas)? != canonical_deltas(&moved)? {
+                return Err("the leg does not move what the notes do".into());
+            }
+        } else {
+            let mut want = [0i64; 2];
+            for d in &moved {
+                if d.asset == NATIVE {
+                    want[0] = want[0].checked_add(d.delta).ok_or("an amount")?;
+                } else if d.asset == self.key.asset {
+                    want[1] = want[1].checked_add(d.delta).ok_or("an amount")?;
+                } else if d.delta != 0 {
+                    return Err("a leg of an asset the pool does not have".into());
+                }
+            }
+            if fission::moved(st, self.key.asset)? != want {
+                return Err("the leg does not move what the notes do".into());
+            }
         }
         Ok(view)
     }
@@ -2085,6 +2324,9 @@ impl ShieldedLeg {
                 let words = spend.words_of(&scope, (&asset, *out), &pay_binding(&scope, &short(&st.tx), *out));
                 proofs.push(slab(&spend.proof, SPEND_KEY_SBF, &words)?);
             }
+            Op::MaspSwap(_) => {
+                return Err("a MASP swap, which L1 claim_run does not follow".into());
+            }
             Op::Consolidate { .. } => {
                 return Err("a consolidation, which L1 does not follow".into());
             }
@@ -2198,18 +2440,106 @@ impl NotePositions {
     }
 }
 
-/// A shielded account as its operator holds it. Every note's commitment is public, so anyone can.
+/// Optional archival trees retained by sequencers, archival witness mirrors, and wallets,
+/// and omitted entirely by $O(1)$-RAM stateless [`Shielded::new_verifier_only`] consensus validators.
+#[derive(Clone, Debug)]
+struct ShieldedArchive {
+    tree: SparsePool5Tree,
+    /// The first position for each commitment. The tree retains every occurrence.
+    first: NotePositions,
+    /// Single global dynamic-depth sorted-gap nullifier tree.
+    archive: GlobalArchive,
+}
+
+/// Detached archival witness provider kept outside consensus validators so validators can run in
+/// pure `VerifierOnly` (`< 16 KB` RAM forever) while sequencers/mirrors supply `GlobalSpend`
+/// witnesses and frozen-vault openings.
+#[derive(Clone, Debug)]
+pub struct DetachedArchive {
+    tree: SparsePool5Tree,
+    first: NotePositions,
+    archive: GlobalArchive,
+}
+
+impl DetachedArchive {
+    pub fn new() -> Self {
+        Self {
+            tree: SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth"),
+            first: NotePositions::new(),
+            archive: GlobalArchive::new(),
+        }
+    }
+
+    pub fn from_global_archive(archive: GlobalArchive) -> Self {
+        Self {
+            tree: SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth"),
+            first: NotePositions::new(),
+            archive,
+        }
+    }
+
+    pub fn archive(&self) -> &GlobalArchive {
+        &self.archive
+    }
+
+    pub fn record_notes(&mut self, cms: &[Hash]) -> Result<(), String> {
+        for &cm in cms {
+            let (at, _) = self.tree.insert(cm).ok_or("a note the tree does not take")?;
+            self.first.record(cm, at, 0);
+        }
+        Ok(())
+    }
+
+    pub fn find(&self, cm: &Hash) -> Option<u32> {
+        self.first.get(cm, 0)
+    }
+
+    pub fn opening(&self, at: u32) -> Option<(Vec<QuadStep>, Hash)> {
+        self.tree.opening(at)
+    }
+
+    /// Provision a pre-state [`GlobalSpend`] witness against the current root without mutating `self`
+    /// (simulating an independent spender or mirror proving against the pre-batch root).
+    pub fn provision_pre_state(&self, nf: &Hash) -> Result<Routed, String> {
+        let mut copy = self.archive.clone();
+        copy.insert(nf).map_err(|e| format!("a nullifier's insertion: {e:?}"))
+    }
+
+    /// Provision sequential [`GlobalSpend`] witnesses for `nfs` in batch order and advance `self`.
+    pub fn provision_batch(&mut self, nfs: &[Hash]) -> Result<Vec<Routed>, String> {
+        self.archive.provision_batch(nfs).map_err(|e| format!("a nullifier's insertion: {e:?}"))
+    }
+
+    /// Follow a committed leg's nullifiers and output commitments in this detached archive.
+    pub fn follow_op(&mut self, key: &ShieldedKey, op: &Op) -> Result<Vec<Routed>, String> {
+        let (nfs, cms) = op.changes(key);
+        let routed = self.provision_batch(&nfs)?;
+        self.record_notes(&cms)?;
+        Ok(routed)
+    }
+
+    /// Produce frozen-vault unspent openings for `nfs` against `view`.
+    pub fn show_unspent(&self, view: &View, nfs: &[Hash]) -> Result<Vec<Vec<u8>>, String> {
+        view.show_unspent(&self.archive, nfs)
+    }
+}
+
+impl Default for DetachedArchive {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A shielded account as an operator (archival) or consensus validator (`VerifierOnly`, `< 16 KB`
+/// constant RAM forever) holds it.
 #[derive(Clone, Debug)]
 pub struct Shielded {
     pub key: ShieldedKey,
     inst: Root,
     address: Root,
-    tree: SparsePool5Tree,
-    /// The first position for each commitment. The tree retains every occurrence.
-    first: NotePositions,
+    /// `Some(..)` on full archival / sequencer nodes; `None` on $O(1)$-RAM stateless `VerifierOnly` validators.
+    archival: Option<ShieldedArchive>,
     view: Arc<View>,
-    /// Single global dynamic-depth sorted-gap nullifier tree.
-    archive: GlobalArchive,
     /// Non-committed epoch range metadata for grouping `/pool/buckets` pages in oblivious sync.
     first_epoch: u64,
     cur_epoch: u64,
@@ -2219,7 +2549,11 @@ pub struct Shielded {
 pub struct Made {
     pub leg: ShieldedLeg,
     pub after: Shielded,
+    /// Legacy 2-asset movement `[NATIVE, key.asset]` (for MASP accounts, `moved[0]` holds `NATIVE`
+    /// delta and `deltas` carries the full per-asset `DeltaVec`).
     pub moved: [i64; 2],
+    /// Complete per-asset balance deltas (`DeltaVec`) across all touched assets.
+    pub deltas: Vec<Delta>,
 }
 
 /// What an owner hands to whoever clears: the proof, and what it asks.
@@ -2231,13 +2565,82 @@ pub struct Intent {
 }
 
 impl Shielded {
-    /// The account made at `slot`.
+    /// The account made at `slot` (full archival mode).
     pub fn new(key: ShieldedKey, inst: Root, address: Root, slot: u64) -> Self {
         let born = key.epoch(slot);
         let mut view = View::new();
         view.close();
         let tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth");
-        Shielded { key, inst, address, tree, first: NotePositions::new(), view: Arc::new(view), archive: GlobalArchive::new(), first_epoch: born, cur_epoch: born }
+        Shielded {
+            key,
+            inst,
+            address,
+            archival: Some(ShieldedArchive { tree, first: NotePositions::new(), archive: GlobalArchive::new() }),
+            view: Arc::new(view),
+            first_epoch: born,
+            cur_epoch: born,
+        }
+    }
+
+    /// A genesis account in pure **$O(1)$-RAM `VerifierOnly` mode** (0 archived leaves, 0 archived
+    /// nullifiers, `< 16 KB` RAM forever: `66 B` `GlobalVerifier` + `256`-anchor ring + `Frontier`).
+    pub fn new_verifier_only(key: ShieldedKey, inst: Root, address: Root, slot: u64) -> Self {
+        let born = key.epoch(slot);
+        let mut view = View::new();
+        view.close();
+        Self::verifier_only(key, inst, address, view, born, born)
+    }
+
+    /// Construct a `VerifierOnly` stateless account directly from an authenticated [`View`].
+    pub fn verifier_only(key: ShieldedKey, inst: Root, address: Root, view: View, first_epoch: u64, cur_epoch: u64) -> Self {
+        Shielded { key, inst, address, archival: None, view: Arc::new(view), first_epoch, cur_epoch }
+    }
+
+    /// Drop all archival note/nullifier trees, returning an $O(1)$-RAM `VerifierOnly` snapshot
+    /// with the exact same [`View`] and [`Self::commitment`].
+    pub fn into_verifier_only(&self) -> Self {
+        Shielded {
+            key: self.key,
+            inst: self.inst,
+            address: self.address,
+            archival: None,
+            view: Arc::clone(&self.view),
+            first_epoch: self.first_epoch,
+            cur_epoch: self.cur_epoch,
+        }
+    }
+
+    /// Whether this account runs in $O(1)$-RAM stateless `VerifierOnly` mode (zero archival trees).
+    pub fn is_verifier_only(&self) -> bool {
+        self.archival.is_none()
+    }
+
+    /// The compact consensus [`View`] (`Frontier` + `<= 256` anchors + `66 B` `GlobalVerifier`).
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    /// Number of historical note commitments held in archival RAM (`0` in `VerifierOnly` mode).
+    pub fn archived_note_count(&self) -> usize {
+        self.archival.as_ref().map_or(0, |a| a.tree.len() as usize)
+    }
+
+    /// Number of historical spent nullifiers held in archival RAM (`0` in `VerifierOnly` mode).
+    pub fn archived_nullifier_count(&self) -> u64 {
+        self.archival.as_ref().map_or(0, |a| a.archive.next().saturating_sub(1))
+    }
+
+    /// Estimated RAM footprint (bytes) of this `Shielded` handle's consensus/archival state.
+    /// In `VerifierOnly` mode (with empty `pending`), stays strictly `< 16,384 B` forever even at
+    /// `10^9` notes and `10^9` nullifiers.
+    pub fn estimated_ram_bytes(&self) -> usize {
+        let view_heap = self.view.anchors.capacity() * core::mem::size_of::<Hash>()
+            + self.view.pending.len() * (core::mem::size_of::<Hash>() + core::mem::size_of::<FlowClear>() + 32);
+        let base = core::mem::size_of::<Self>() + core::mem::size_of::<View>() + view_heap;
+        match &self.archival {
+            None => base,
+            Some(a) => base + a.archive.leaf_bytes() + (a.tree.len() as usize) * 64,
+        }
     }
 
     /// The current note root from the append frontier, including the empty tree.
@@ -2278,12 +2681,13 @@ impl Shielded {
         self.add_notes(leaves)?;
         let view = Arc::make_mut(&mut self.view);
         view.anchors = anchors;
+        let archive = &mut self.archival.as_mut().ok_or("extend_history requires an archival shielded account")?.archive;
         for (nf, at) in spent {
             if *at < self.cur_epoch {
                 return Err("nullifier history epochs must be non-decreasing".into());
             }
             self.cur_epoch = *at;
-            let s = self.archive.insert(nf).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            let s = archive.insert(nf).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
             view.spend(&[*nf], &[s])?;
         }
         if epoch < self.cur_epoch {
@@ -2318,9 +2722,14 @@ impl Shielded {
         Arc::make_mut(&mut self.view).reserve = reserve;
     }
 
-    /// The global nullifier archive tree.
+    /// The global nullifier archive tree (panics if called on a `VerifierOnly` account; prefer [`Self::archive_opt`]).
     pub fn archive(&self) -> &GlobalArchive {
-        &self.archive
+        &self.archival.as_ref().expect("archival shielded account").archive
+    }
+
+    /// The global nullifier archive tree if this account holds archival state (`None` in `VerifierOnly` mode).
+    pub fn archive_opt(&self) -> Option<&GlobalArchive> {
+        self.archival.as_ref().map(|a| &a.archive)
     }
 
     /// The state as [`View::shown`] shows it.
@@ -2356,39 +2765,43 @@ impl Shielded {
         scope(&self.inst, &self.address)
     }
 
-    /// Notes made so far.
+    /// Notes made so far (read from the `Frontier`, works identically in `VerifierOnly` and `Archival` modes).
     pub fn notes(&self) -> u32 {
-        self.tree.len()
+        self.view.notes.next
     }
 
-    /// Where the note with this commitment is.
+    /// Where the note with this commitment is (`None` in `VerifierOnly` mode).
     pub fn find(&self, cm: &Hash) -> Option<u32> {
-        self.first.get(cm, 0)
+        self.archival.as_ref()?.first.get(cm, 0)
     }
 
     fn add_notes(&mut self, cms: &[Hash]) -> Result<(), String> {
         Arc::make_mut(&mut self.view).add(cms.iter().copied())?;
-        for &cm in cms {
-            let (at, _) = self.tree.insert(cm).ok_or("a note the tree does not take")?;
-            self.first.record(cm, at, 0);
+        if let Some(a) = &mut self.archival {
+            for &cm in cms {
+                let (at, _) = a.tree.insert(cm).ok_or("a note the tree does not take")?;
+                a.first.record(cm, at, 0);
+            }
+            debug_assert_eq!(a.tree.root(), self.view.notes.root());
         }
-        debug_assert_eq!(self.tree.root(), self.view.notes.root());
         Ok(())
     }
 
-    /// Prove that `owned`, a note of this account, becomes `made` and `out` lamports.
+    /// Prove that `owned`, a note of this account, becomes `made` and `out` units of `owned`'s asset.
     fn spend(&self, owned: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
-        let at = self.find(&owned.note.commitment()).ok_or("no such note")?;
-        Spending::new(self.scope(), binding, owned, at, &self.tree, made, out).ok_or("no such note")?.prove_for(profile, seed, self.key.on_l1())
+        let a = self.archival.as_ref().ok_or("proving a spend requires archival note tree")?;
+        let at = a.first.get(&owned.note.commitment(), 0).ok_or("no such note")?;
+        Spending::new(self.scope(), binding, owned, at, &a.tree, made, out).ok_or("no such note")?.prove_for(profile, seed, self.key.on_l1())
     }
 
-    /// Prove that `first` and `second`, two distinct notes of this account, become `made` and `out` lamports.
+    /// Prove that `first` and `second`, two distinct notes of this account, become `made` and `out` units.
     #[allow(clippy::too_many_arguments)]
     fn spend_two(&self, first: &Owned, second: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
-        let at1 = self.find(&first.note.commitment()).ok_or("no such note")?;
-        let at2 = self.find(&second.note.commitment()).ok_or("no such second note")?;
-        Spending::new(self.scope(), binding, first, at1, &self.tree, made, out)
-            .and_then(|s| s.with_second(second, at2, &self.tree))
+        let a = self.archival.as_ref().ok_or("proving a spend requires archival note tree")?;
+        let at1 = a.first.get(&first.note.commitment(), 0).ok_or("no such note")?;
+        let at2 = a.first.get(&second.note.commitment(), 0).ok_or("no such second note")?;
+        Spending::new(self.scope(), binding, first, at1, &a.tree, made, out)
+            .and_then(|s| s.with_second(second, at2, &a.tree))
             .ok_or("invalid two-input spend")?
             .prove_for(profile, seed, self.key.on_l1())
     }
@@ -2406,6 +2819,26 @@ impl Shielded {
         Ok(Intent { offer, until, spend })
     }
 
+    /// The owner's part of a Unified MASP swap across ANY distinct asset pair `pair = [a, b]`.
+    pub fn masp_intend(
+        &self,
+        pair: [Asset; 2],
+        owned: &Owned,
+        offer: Offer,
+        change_salt: [u8; 24],
+        until: u64,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Intent, String> {
+        if !self.key.is_masp() || pair[0] == pair[1] {
+            return Err("masp_intend requires a unified MASP account and two distinct assets".into());
+        }
+        let made = intent_notes_for(pair, owned, &offer, (owned.note.owner_root, change_salt))
+            .ok_or("more than the note has, or another asset")?;
+        let spend = self.spend(owned, made, 0, swap_binding(&self.scope(), &self.key.digest(), until), profile, seed)?;
+        Ok(Intent { offer, until, spend })
+    }
+
     /// Update the non-committed epoch cursor for `/pool/buckets` pagination.
     fn advance(&mut self, slot: u64) -> Result<(), String> {
         self.cur_epoch = self.cur_epoch.max(self.key.epoch(slot));
@@ -2417,7 +2850,7 @@ impl Shielded {
         let mut next = self.clone();
         next.advance(slot)?;
         let view = Arc::make_mut(&mut next.view);
-        let archive = &mut next.archive;
+        let archive = &mut next.archival.as_mut().ok_or("staging nullifier witnesses requires an archival shielded account or detached witness provider")?.archive;
         let mut out = Vec::with_capacity(nfs.len());
         for nf in nfs {
             if !archive.is_unspent(nf) {
@@ -2435,18 +2868,86 @@ impl Shielded {
         self.stage(nfs, slot).map(|(_, routed)| routed)
     }
 
-    /// Follow a leg the ledger took at `slot`: what every operator does with a leg it reads.
+    /// Follow a leg the ledger took at `slot`: works identically in $O(1)$-RAM `VerifierOnly` mode
+    /// (zero archival trees) and in full `Archival` mode.
     pub fn follow(&self, op: &Op, routed: &[Routed], slot: u64) -> Result<Shielded, String> {
         let (nfs, cms) = op.changes(&self.key);
         let mut next = self.clone();
         next.advance(slot)?;
         Arc::make_mut(&mut next.view).spend(&nfs, routed)?;
-        for r in routed {
-            next.archive.insert(&r.nk).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+        if let Some(a) = &mut next.archival {
+            for r in routed {
+                a.archive.insert(&r.nk).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            }
         }
         let mut after = next.finish(&cms)?;
         op.apply_pending(&self.key, Arc::make_mut(&mut after.view))?;
         Ok(after)
+    }
+
+    /// Verify a complete [`ShieldedLeg`] against `st` (checking ZK proofs, anchor membership,
+    /// `GlobalVerifier` witnesses, `before`/`after` commitments, and exact per-asset `DeltaVec`
+    /// conservation) and advance `self` — works in pure $O(1)$-RAM `VerifierOnly` mode with ZERO
+    /// archived leaves or nullifiers in RAM!
+    pub fn verify_and_follow(
+        &self,
+        leg: &ShieldedLeg,
+        st: &LegStatement,
+        book: &Book,
+        profile: BinZkProfile,
+    ) -> Result<Shielded, String> {
+        if leg.key != self.key || leg.before.commitment() != self.view.commitment() {
+            return Err("leg key or pre-state view does not match validator state".into());
+        }
+        leg.verify(&self.inst, st, book, profile)?;
+        let after = self.follow(&leg.op, &leg.routed, st.slot)?;
+        if wide(&after.commitment()) != st.after {
+            return Err("post-follow commitment mismatch".into());
+        }
+        Ok(after)
+    }
+
+    /// Rebase a batch of concurrent `(Op, pre_state_routed)` pairs (whose `GlobalSpend` witnesses
+    /// were independently supplied against THIS validator's pre-batch root by spenders or archival
+    /// mirrors) using [`GlobalBatchRebaser::rebase_batch`] (`GlobalNullifiers.stepBatch`, ZERO
+    /// `GlobalArchive`!) and apply every op sequentially in deterministic batch order.
+    pub fn follow_rebased_batch(
+        &self,
+        ops: &[(Op, Vec<Routed>)],
+        slot: u64,
+    ) -> Result<(Shielded, Vec<ShieldedLeg>), String> {
+        let mut all_pre: Vec<Routed> = Vec::new();
+        let mut counts: Vec<usize> = Vec::with_capacity(ops.len());
+        for (op, pre_routed) in ops {
+            let (nfs, _) = op.changes(&self.key);
+            if nfs.len() != pre_routed.len() || nfs.iter().zip(pre_routed).any(|(nf, r)| r.nk != *nf) {
+                return Err("pre-state witness count or nullifier mismatch".into());
+            }
+            counts.push(pre_routed.len());
+            all_pre.extend(pre_routed.iter().cloned());
+        }
+        let rebased = GlobalBatchRebaser::rebase_batch(&self.view.nullifiers, &all_pre)
+            .map_err(|e| format!("batch witness rebase refused: {e:?}"))?;
+        let mut cur = self.clone();
+        let mut legs = Vec::with_capacity(ops.len());
+        let mut offset = 0usize;
+        for ((op, _), count) in ops.iter().zip(counts) {
+            let slice = rebased[offset..offset + count].to_vec();
+            offset += count;
+            let before = (*cur.view).clone();
+            let next = cur.follow(op, &slice, slot)?;
+            legs.push(ShieldedLeg { key: self.key, before, op: op.clone(), routed: slice });
+            cur = next;
+        }
+        Ok((cur, legs))
+    }
+
+    /// Build a [`Made`] leg using externally provisioned sequential `GlobalSpend` witnesses
+    /// (works in pure `VerifierOnly` mode with ZERO `GlobalArchive`!).
+    pub fn make_with_witnesses(&self, op: Op, deltas: Vec<Delta>, routed: Vec<Routed>, slot: u64) -> Result<Made, String> {
+        let after = self.follow(&op, &routed, slot)?;
+        let moved = self.pair_moved(&deltas);
+        Ok(Made { after, leg: ShieldedLeg { key: self.key, before: (*self.view).clone(), op, routed }, moved, deltas })
     }
 
     fn finish(mut self, cms: &[Hash]) -> Result<Self, String> {
@@ -2455,16 +2956,57 @@ impl Shielded {
         Ok(self)
     }
 
-    fn made(&self, op: Op, moved: [i64; 2], slot: u64) -> Result<Made, String> {
+    fn pair_moved(&self, deltas: &[Delta]) -> [i64; 2] {
+        let mut m = [0i64; 2];
+        for d in deltas {
+            if d.asset == NATIVE {
+                m[0] = m[0].saturating_add(d.delta);
+            } else if !self.key.is_masp() && d.asset == self.key.asset {
+                m[1] = m[1].saturating_add(d.delta);
+            }
+        }
+        m
+    }
+
+    fn made_deltas(&self, op: Op, deltas: Vec<Delta>, slot: u64) -> Result<Made, String> {
         let (nfs, cms) = op.changes(&self.key);
         let (next, routed) = self.stage(&nfs, slot)?;
         let mut after = next.finish(&cms)?;
         op.apply_pending(&self.key, Arc::make_mut(&mut after.view))?;
-        Ok(Made { after, leg: ShieldedLeg { key: self.key, before: (*self.view).clone(), op, routed }, moved })
+        let moved = self.pair_moved(&deltas);
+        Ok(Made { after, leg: ShieldedLeg { key: self.key, before: (*self.view).clone(), op, routed }, moved, deltas })
+    }
+
+    fn made(&self, op: Op, moved: [i64; 2], slot: u64) -> Result<Made, String> {
+        let deltas = deltas_from_pair([NATIVE, self.key.asset], moved);
+        let (nfs, cms) = op.changes(&self.key);
+        let (next, routed) = self.stage(&nfs, slot)?;
+        let mut after = next.finish(&cms)?;
+        op.apply_pending(&self.key, Arc::make_mut(&mut after.view))?;
+        Ok(Made { after, leg: ShieldedLeg { key: self.key, before: (*self.view).clone(), op, routed }, moved, deltas })
     }
 
     /// Make `notes` in the transaction that `opening` opens with the salt [`shield_salt`], at `slot`.
+    /// For Unified MASP accounts (`self.key.is_masp()`), shields ANY number of distinct canonical
+    /// assets in one transaction and records the exact multi-asset [`Made::deltas`] (`DeltaVec`).
     pub fn shield(&self, notes: Vec<DrgPool5Note>, nonce: u64, opening: Opening, slot: u64) -> Result<Made, String> {
+        if self.key.is_masp() {
+            let mut sums: BTreeMap<Asset, i64> = BTreeMap::new();
+            for n in &notes {
+                if !n.is_standard() {
+                    return Err("a note with a tag".into());
+                }
+                let asset = asset_of_note(&n.asset_id).ok_or("a note with a non-canonical asset id")?;
+                let amt = i64::try_from(n.amount).ok().filter(|&a| (a as u64) < LIMIT).ok_or("an amount")?;
+                let cur = sums.get(&asset).copied().unwrap_or(0);
+                let next = cur.checked_add(amt).filter(|&a| (a as u64) < LIMIT).ok_or("an amount")?;
+                if next != 0 {
+                    sums.insert(asset, next);
+                }
+            }
+            let deltas: Vec<Delta> = sums.into_iter().map(|(asset, delta)| Delta { asset, delta }).collect();
+            return self.made_deltas(Op::Shield { notes, nonce, opening }, deltas, slot);
+        }
         let sum = |a| notes.iter().filter(|n| n.asset_id == note_asset(a)).map(|n| n.amount as i64).sum::<i64>();
         let moved = [sum(NATIVE), sum(self.key.asset)];
         self.made(Op::Shield { notes, nonce, opening }, moved, slot)
@@ -2526,6 +3068,87 @@ impl Shielded {
             after: wide(after),
             deltas: vec![Delta { asset: NATIVE, delta: moved[0] }, Delta { asset: self.key.asset, delta: moved[1] }],
         })
+    }
+
+    /// Build a [`LegStatement`] with an arbitrary multi-asset `DeltaVec` (for Unified MASP legs).
+    pub fn statement_deltas(&self, l: &Ledger, tx: &Root, after: &Root, deltas: Vec<Delta>) -> Option<LegStatement> {
+        let v = l.get(&self.address)?.as_vk()?;
+        Some(LegStatement {
+            tx: wide(tx),
+            key: wide(&self.address),
+            nonce: v.nonce,
+            slot: l.slot,
+            before: v.commitment,
+            after: wide(after),
+            deltas,
+        })
+    }
+
+    /// Build a [`LegStatement`] directly from explicit `(tx, nonce, slot, after, deltas)` without a step `Ledger`
+    /// (for multi-asset `State::apply` / `Form::Kernel` and stateless validator tests).
+    pub fn masp_statement(&self, tx: &Root, nonce: u64, slot: u64, after: &Root, deltas: Vec<Delta>) -> LegStatement {
+        LegStatement {
+            tx: wide(tx),
+            key: wide(&self.address),
+            nonce,
+            slot,
+            before: wide(&self.commitment()),
+            after: wide(after),
+            deltas,
+        }
+    }
+
+    /// Prove a Unified MASP cross-asset swap across ANY distinct pair `pair = [a, b]`:
+    /// with `venue = Some(pool_key)` when clearing residual flow against a public venue (`pair[0] == NATIVE`),
+    /// or `venue = None` for pure internal P2P crossing (`m = [0, 0]`) between arbitrary assets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn masp_swap(
+        &self,
+        pair: [Asset; 2],
+        venue: Option<Key>,
+        st: &LegStatement,
+        intents: Vec<Intent>,
+        c: &Clearing,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Made, String> {
+        if !self.key.is_masp() || pair[0] == pair[1] {
+            return Err("masp_swap requires a unified MASP key and two distinct assets".into());
+        }
+        let m = match venue {
+            Some(pool_key) => {
+                if pair[0] != NATIVE {
+                    return Err("public-venue MASP swap must pair NATIVE with the pool asset".into());
+                }
+                moves_for(&self.key, pool_key, pair[1], &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?
+            }
+            None => [0, 0],
+        };
+        if c.fills.is_empty() || intents.len() > self.key.slots() || c.fills.len() + c.passed.len() != intents.len() || c.fills.iter().any(|f| f.at >= intents.len()) {
+            return Err("a clearing of other intents".into());
+        }
+        let payouts: Vec<Hash> = c.fills.iter().map(|f| intents[f.at].offer.payout_for(pair, f.paid).commitment()).collect();
+        let back = intents[c.fills[0].at].offer.back_for(pair, c.left).commitment();
+        let passed: Vec<Hash> = c.passed.iter().map(|i| intents[*i].spend.made[0]).collect();
+        let filled = c.fills.iter().map(|f| intents[f.at].spend.made[0]).zip(payouts.iter().copied());
+        let slots: Vec<_> = filled.chain(passed.iter().map(|x| (*x, [0; 32]))).collect();
+        let public = clear_words_pair(&self.key, pair, m, &c.rate, &back, &slots);
+        let offers: Vec<(Offer, u64)> = c.fills.iter().map(|f| (f.at, f.take)).chain(c.passed.iter().map(|i| (*i, 0))).map(|(i, n)| (intents[i].offer, n)).collect();
+        let w = clear_witness_pair(&self.key, pair, m, &c.rate, &offers, &public).ok_or("offers this clearing does not pay")?;
+        let mut rng = XofRng::bound(seed, b"solana-squared/masp-swap-clear/v1", &[&st.digest()], &[&w]);
+        let proof = if self.key.on_l1() {
+            let w = zeroize::Zeroizing::new(extend_slbc_witness(L1_CLEAR, &w).map_err(|e| format!("the clearing: {e:?}"))?);
+            let placed: Vec<(u16, u64)> = (0..).zip(public.iter().copied()).collect();
+            let entropy = bytes(&std::array::from_fn(|_| rng.next_u64()));
+            Proven::OnL1(prove_solana_slab_batch_for_sbf(l1_clear_key().0, &[&w], &[&placed], tier(profile), &entropy).proof_bytes)
+        } else {
+            let p = prove_slab_circuit(clear_circuit(), &public, &w, &st.digest(), profile, Destination::Offchain, &mut rng);
+            Proven::Here(p.map_err(|e| format!("the clearing: {e:?}"))?)
+        };
+        let (spends, until) = c.fills.iter().map(|f| (intents[f.at].spend.clone(), intents[f.at].until)).unzip();
+        let swap = Swap { ask: c.ask, paid: c.paid, fee: c.fee, rate: c.rate, intents: spends, until, payouts, back, passed, proof };
+        let deltas = deltas_from_pair(pair, m);
+        self.made_deltas(Op::MaspSwap(Box::new(MaspSwap { pair, venue, swap })), deltas, st.slot)
     }
 
     /// Prove a swap of `intents` cleared as `c`, for the leg `st`.
@@ -2608,11 +3231,12 @@ impl Shielded {
         if self.key.on_l1() {
             return Err("L1 shielded legs do not yet support 8-to-1 consolidation".into());
         }
+        let a = self.archival.as_ref().ok_or("proving a consolidation requires archival note tree")?;
         let pairs: Vec<(&Owned, u32)> = owned_notes
             .iter()
-            .map(|&o| self.find(&o.note.commitment()).map(|at| (o, at)).ok_or("no such note"))
+            .map(|&o| a.first.get(&o.note.commitment(), 0).map(|at| (o, at)).ok_or("no such note"))
             .collect::<Result<_, _>>()?;
-        let c = Consolidating::new(self.scope(), consolidate_binding(&self.scope()), &pairs, &self.tree, out_guard, out_salt)
+        let c = Consolidating::new(self.scope(), consolidate_binding(&self.scope()), &pairs, &a.tree, out_guard, out_salt)
             .ok_or("invalid consolidation inputs")?;
         let consolidation = c.prove(profile, seed)?;
         self.consolidated(consolidation, salt, slot)
@@ -2665,6 +3289,26 @@ impl Shielded {
         self.made(Op::Pay { spend: Box::new(spend), out, salt, opening }, [0, -(out as i64)], slot)
     }
 
+    /// Release `out` units of ANY allowed `asset` (SOL, bridged SPL / Token-2022 / ERC-20, or
+    /// `DRGRIGHT/v1`) from this account in `Op::Pay`.
+    pub fn paid_asset(&self, asset: Asset, spend: Spend, out: u64, salt: Root, opening: Opening, slot: u64) -> Result<Made, String> {
+        if out == 0 || out >= LIMIT || !self.key.allows_asset(asset) {
+            return Err("invalid asset payment".into());
+        }
+        self.made_deltas(Op::Pay { spend: Box::new(spend), out, salt, opening }, vec![Delta { asset, delta: -(out as i64) }], slot)
+    }
+
+    /// Prove a payment of `out` units of ANY canonical asset held by `owned` (SOL, bridged SPL /
+    /// Token-2022 / ERC-20, or `DRGRIGHT/v1`) in transaction `tx` and keep any change.
+    pub fn pay_asset(&self, owned: &Owned, out: u64, tx: &Root, change_salt: [u8; 24], profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
+        let asset = asset_of_note(&owned.note.asset_id).ok_or("non-canonical note asset")?;
+        if !self.key.allows_asset(asset) || out == 0 || out >= LIMIT {
+            return Err("invalid asset payment".into());
+        }
+        let made = exit_notes_of(owned, out, (owned.note.owner_root, change_salt)).ok_or("more than the note has")?;
+        self.spend(owned, made, out, pay_binding(&self.scope(), tx, out), profile, seed)
+    }
+
     /// Prove a payment in this account's bearer asset and keep any change.
     pub fn pay_right(&self, owned: &Owned, out: u64, tx: &Root, change_salt: [u8; 24], profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
         let asset = note_asset(self.key.asset);
@@ -2704,10 +3348,11 @@ impl Shielded {
         self.view.pending_shown(cm).map(|(clear, path)| (clear, vec![self.view.shown(), path]))
     }
 
-    /// Where a note of the account is in its tree, the path to it, and the root.
+    /// Where a note of the account is in its tree, the path to it, and the root (`None` in `VerifierOnly` mode).
     pub(super) fn placed_note(&self, cm: &Hash) -> Option<(u32, Vec<dreggference_wire::pool_spend::QuadStep>, Hash)> {
-        let at = self.find(cm)?;
-        self.tree.opening(at).map(|(path, root)| (at, path, root))
+        let a = self.archival.as_ref()?;
+        let at = a.first.get(cm, 0)?;
+        a.tree.opening(at).map(|(path, root)| (at, path, root))
     }
 
     /// The key as a frozen vault reads it: what its digest is of (`dsig_solana_wire::note_out::KEY`).
@@ -2724,15 +3369,39 @@ impl Shielded {
 
     /// [`Self::shown_unspent`] of as many nullifiers as whoever reads it asks for: a vault beside its verifier takes one note at a time (`super::frozen_escape`).
     pub fn shown_unspent_of(&self, nfs: &[Hash]) -> Result<Vec<Vec<u8>>, String> {
-        self.view.show_unspent(&self.archive, nfs)
+        let a = self.archival.as_ref().ok_or("shown_unspent requires archival GlobalArchive or DetachedArchive::show_unspent")?;
+        self.view.show_unspent(&a.archive, nfs)
     }
 
     /// What `owned`, a note of lamports of this account, leaves a frozen vault by: a spend of all of it that has `to`, an address on
     /// Solana, paid `out` lamports. What is left of the note goes into notes under `change_salt` that no tree takes.
     pub fn leaving(&self, owned: &Owned, to: &Hash, out: u64, change_salt: [u8; 24]) -> Result<Spending, String> {
+        let a = self.archival.as_ref().ok_or("leaving requires archival note tree")?;
         let made = exit_notes(owned, out, (owned.note.owner_root, change_salt)).filter(|_| out != 0 && out < LIMIT).ok_or("more than the note has, or no lamports")?;
-        let at = self.find(&owned.note.commitment()).ok_or("no such note")?;
-        Spending::new(self.scope(), exit_binding(&self.scope(), &words(to), out, 0), owned, at, &self.tree, made, out).ok_or("no such note".into())
+        let at = a.first.get(&owned.note.commitment(), 0).ok_or("no such note")?;
+        Spending::new(self.scope(), exit_binding(&self.scope(), &words(to), out, 0), owned, at, &a.tree, made, out).ok_or("no such note".into())
+    }
+
+    /// What `owned`, a note of ANY allowed asset of a Unified MASP account, leaves a frozen vault by
+    /// (for [`dsig_solana_wire::note_out::NoteOut::open_masp`]).
+    pub fn leaving_masp_asset(&self, vault: &Hash, owned: &Owned, to: &Hash, out: u64, change_salt: [u8; 24]) -> Result<Spending, String> {
+        let a = self.archival.as_ref().ok_or("leaving requires archival note tree")?;
+        let asset = asset_of_note(&owned.note.asset_id).ok_or("non-canonical note asset")?;
+        if !self.key.allows_asset(asset) || out == 0 || out >= LIMIT {
+            return Err("more than the note has, or disallowed asset".into());
+        }
+        let made = exit_notes_of(owned, out, (owned.note.owner_root, change_salt)).ok_or("more than the note has")?;
+        let at = a.first.get(&owned.note.commitment(), 0).ok_or("no such note")?;
+        let sc = self.scope();
+        let bind = masp_exit_binding(vault, &sc, to, asset, out);
+        Spending::new(sc, bind, owned, at, &a.tree, made, out).ok_or("no such note".into())
+    }
+
+    /// Prove [`Self::leaving_masp_asset`] for the verifier named in the account's key, at the key's tier.
+    pub fn leave_masp_asset(&self, vault: &Hash, owned: &Owned, to: &Hash, out: u64, change_salt: [u8; 24], seed: [u8; 32]) -> Result<Leaving, String> {
+        let way = self.key.out.ok_or("a key that names no verifier: no note leaves by a proof")?;
+        let tier = SolanaSecurityTier::from_tag(way.tier).ok_or("a key without a tier")?;
+        Leaving::prove(&self.leaving_masp_asset(vault, owned, to, out, change_salt)?, to, tier, seed)
     }
 
     /// Prove [`Self::leaving`] for the verifier of the account's key, at the key's tier.
@@ -2750,6 +3419,10 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
         Op::Swap(s) => {
             m.insert("spends", s.intents.iter().map(|x| x.proof.byte_len()).sum());
             m.insert("clearing", s.proof.byte_len());
+        }
+        Op::MaspSwap(ms) => {
+            m.insert("spends", ms.swap.intents.iter().map(|x| x.proof.byte_len()).sum());
+            m.insert("clearing", ms.swap.proof.byte_len());
         }
         Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => {
             m.insert("spends", spend.proof.byte_len());
@@ -2770,6 +3443,10 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
 }
 
 #[cfg(test)]
+#[path = "masp_stateless_tests.rs"]
+mod masp_stateless_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use super::super::Asset;
@@ -2785,9 +3462,9 @@ mod tests {
         let replay = before.follow(&made.leg.op, &made.leg.routed, slot).unwrap();
         assert_eq!(replay.commitment(), made.after.commitment());
         assert_eq!(replay.view.to_bytes(), made.after.view.to_bytes());
-        assert_eq!(replay.tree.root(), made.after.tree.root());
+        assert_eq!(replay.note_root(), made.after.note_root());
         assert_eq!(replay.notes(), made.after.notes());
-        assert_eq!(replay.first, made.after.first);
+        assert_eq!(replay.archival.as_ref().unwrap().first, made.after.archival.as_ref().unwrap().first);
     }
 
     /// The numbers of Lean `FlowReserve`'s examples: what a reserve adds, and what a crossing leaves of it.
@@ -3041,23 +3718,23 @@ mod tests {
         leaves[30] = cm(2);
         leaves[255] = cm(2);
         let s = account().finish(&leaves).unwrap();
-        let before = (s.view.to_bytes(), s.commitment(), s.tree.root(), s.anchors().to_vec());
-        let opening = s.tree.opening(256).unwrap();
+        let before = (s.view.to_bytes(), s.commitment(), s.note_root(), s.anchors().to_vec());
+        let opening = s.archival.as_ref().unwrap().tree.opening(256).unwrap();
         let sibling = s.clone();
         assert!(Arc::ptr_eq(&s.view, &sibling.view));
-        let (NotePositions::Branch(left), NotePositions::Branch(right)) = (&s.first, &sibling.first) else { panic!("the bucket should split") };
+        let (NotePositions::Branch(left), NotePositions::Branch(right)) = (&s.archival.as_ref().unwrap().first, &sibling.archival.as_ref().unwrap().first) else { panic!("the bucket should split") };
         assert!(Arc::ptr_eq(left, right));
 
         let fork = sibling.finish(&[cm(257), cm(2)]).unwrap();
-        assert_eq!(fork.tree.opening_at(256, 257), Some(opening.clone()));
+        assert_eq!(fork.archival.as_ref().unwrap().tree.opening_at(256, 257), Some(opening.clone()));
         assert_eq!(fork.find(&cm(257)), Some(257));
         assert!(s.clone().finish(&[cm(258), [0; 32]]).is_err());
         let other = s.clone().finish(&[cm(259)]).unwrap();
-        assert_eq!(other.tree.opening_at(256, 257), Some(opening.clone()));
+        assert_eq!(other.archival.as_ref().unwrap().tree.opening_at(256, 257), Some(opening.clone()));
         assert_eq!(other.find(&cm(259)), Some(257));
         assert_ne!(fork.note_root(), other.note_root());
-        assert_eq!(s.tree.opening(256), Some(opening));
-        assert_eq!((s.view.to_bytes(), s.commitment(), s.tree.root(), s.anchors().to_vec()), before);
+        assert_eq!(s.archival.as_ref().unwrap().tree.opening(256), Some(opening));
+        assert_eq!((s.view.to_bytes(), s.commitment(), s.note_root(), s.anchors().to_vec()), before);
         for branch in [&s, &fork, &other] {
             for (at, key) in leaves.iter().enumerate() {
                 assert_eq!(branch.find(key), Some(if *key == cm(2) { 2 } else { at as u32 }));
@@ -3093,7 +3770,7 @@ mod tests {
             assert_eq!(restored.find(&cm), expected);
         }
         for i in 0..leaves.len() as u32 {
-            assert_eq!(restored.tree.opening(i), after.tree.opening(i));
+            assert_eq!(restored.archival.as_ref().unwrap().tree.opening(i), after.archival.as_ref().unwrap().tree.opening(i));
         }
     }
 
@@ -4300,12 +4977,12 @@ mod tests {
         // 3. Real depth 16 -> 17 auto-doubling at next == 65,536 on L1 claims + NoteOut,
         //    plus planted defect check: wrongly growing via hash_node(root, root) is refused on L1!
         let mut full = s0.clone();
-        full.archive = global_nullifiers::GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, 1u64 << 16);
+        full.archival.as_mut().unwrap().archive = global_nullifiers::GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, 1u64 << 16);
         {
             let v = Arc::make_mut(&mut full.view);
             v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
                 &(16u64).to_le_bytes()[..],
-                &full.archive.root(),
+                &full.archive().root(),
                 &(1u64 << 16).to_le_bytes(),
             ].concat()).unwrap();
         }
@@ -4321,7 +4998,7 @@ mod tests {
         // Planted defect on L1 claim_run::shielded: replace pre-state with a wrongly-grown
         // (depth=17, root=hash_node(pre_root, pre_root), next=65536) and verify L1 refuses the honest witness!
         let mut bad_full = full.clone();
-        let wrong_root = dsig_field::keccak::hash_node(&full.archive.root(), &full.archive.root());
+        let wrong_root = dsig_field::keccak::hash_node(&full.archive().root(), &full.archive().root());
         {
             let v = Arc::make_mut(&mut bad_full.view);
             v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
@@ -4401,12 +5078,12 @@ mod tests {
         ] {
             let t_build = std::time::Instant::now();
             let mut held_old = s0.clone();
-            held_old.archive = global_nullifiers::GlobalArchive::from_count_for_test(depth, NULLIFIER_MAX_DEPTH, count);
+            held_old.archival.as_mut().unwrap().archive = global_nullifiers::GlobalArchive::from_count_for_test(depth, NULLIFIER_MAX_DEPTH, count);
             {
                 let v = Arc::make_mut(&mut held_old.view);
                 v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
                     &(depth as u64).to_le_bytes()[..],
-                    &held_old.archive.root(),
+                    &held_old.archive().root(),
                     &count.to_le_bytes(),
                 ].concat()).unwrap();
             }
@@ -4498,17 +5175,17 @@ mod tests {
         assert_eq!(replayed3.epoch(), 400_050);
         assert_eq!(replayed3.nullifiers().next(), 5);
         let fresh = [0xEF; 32];
-        let open = replayed3.archive.open(&fresh).unwrap();
+        let open = replayed3.archive().open(&fresh).unwrap();
         live3.nullifiers().accept_opened(&fresh, &open).unwrap();
 
         // 3. Growth across the 2^16 boundary via extend_history.
         let mut at_boundary = live0.clone();
-        at_boundary.archive = global_nullifiers::GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, 65_536);
+        at_boundary.archival.as_mut().unwrap().archive = global_nullifiers::GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, 65_536);
         {
             let v = Arc::make_mut(&mut at_boundary.view);
             v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
                 &16u64.to_le_bytes()[..],
-                &at_boundary.archive.root(),
+                &at_boundary.archive().root(),
                 &65_536u64.to_le_bytes(),
             ].concat()).unwrap();
         }
@@ -4523,7 +5200,7 @@ mod tests {
         assert_eq!(grown.nullifiers().depth(), 17);
         assert_eq!(grown.nullifiers().next(), 65_538);
         assert_eq!(grown.epoch(), 25);
-        let open17 = grown.archive.open(&fresh).unwrap();
+        let open17 = grown.archive().open(&fresh).unwrap();
         assert_eq!(open17.siblings.len(), 17);
         grown.nullifiers().accept_opened(&fresh, &open17).unwrap();
 
