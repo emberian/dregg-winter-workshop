@@ -880,10 +880,17 @@ fn demo_cohort_cluster_seeds_live_markets_checkpoints_gifts_and_relayer() {
     // Where the anchors are named and not there, or too few, nothing is made.
     for (slots, why) in [(None, "no slots.anchors there"), (Some(63), "fewer anchors")] {
         let o = options(&relayer(Some(serve(slots))));
-        assert!(crate::cli::generate_network(&o, true).unwrap_err().contains(why));
-        assert!(!o.out_dir.exists());
+        for rich in [false, true] {
+            assert!(crate::cli::generate_network(&o, rich).unwrap_err().contains(why));
+            assert!(!o.out_dir.exists());
+        }
     }
     let relayer = relayer(Some(serve(Some(64))));
+    // As `keygen --demo-cohort` and `localnet up --demo-cohort` make it. A light client whose relayer reads a chain that the network does not follow would not start.
+    let own = crate::cli::generate_network(&KeygenOptions { out_dir: dir.path().join("own-net"), ..options(&relayer) }, false).unwrap();
+    let opened = MarketsEnv::of(own.manifest.genesis_markets.as_ref().unwrap()).unwrap();
+    RoleConfig::load(&own.light_client).unwrap().relayer.unwrap().check(&opened.chains).unwrap();
+    assert!(own.manifest.genesis_markets.as_ref().unwrap().claims.iter().any(|c| c.name.contains("SOL")));
     let made = crate::cli::generate_network(&options(&relayer), true).unwrap();
 
     let m = &made.manifest;

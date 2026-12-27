@@ -217,10 +217,6 @@ pub enum Commands {
         /// Have the shielded pool take a trade only from an adult of one region whose note is clean.
         #[arg(long, requires = "credentials")]
         gated_pool: bool,
-        /// Begin with an agent that nobody has the key of, which gives grants of SOL and of test tokens to whoever writes to it, with so many lamports of its own. Whoever starts the
-        /// network deposits them. This requires the demo cohort.
-        #[arg(long, default_value_t = 0)]
-        agent_lamports: u64,
         /// Single-use GGM envelope tickets per slab (a power of two up to 65536, or `0` to disable).
         #[arg(long, default_value_t = TICKETS)]
         tickets: u32,
@@ -554,7 +550,7 @@ pub enum LocalnetAction {
         /// As `keygen`'s: slots of L1, which are 0.4 seconds here, in one of the ledger's.
         #[arg(long)]
         slot_len: Option<u64>,
-        /// As `keygen`'s: batches until the network ends.
+        /// As `keygen`'s: batches of an epoch.
         #[arg(long)]
         max_seqs: Option<u64>,
         /// As `keygen`'s: begin without a public pool, a shielded account and a faucet.
@@ -645,7 +641,7 @@ impl LocalnetAction {
             dir, committee_size, fault_bound, provers, base_port, program, gpu, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
             directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
             forced_fee, seal_window_log2,
-            no_agent,
+            no_agent: _,
         } = self
         else {
             return None;
@@ -676,7 +672,6 @@ impl LocalnetAction {
             pool: !no_pool,
             credentials: credentials || demo || demo_cohort,
             gated_pool,
-            agent_lamports: if no_agent || on_cluster { 0 } else { crate::agent::DESK_LAMPORTS },
             layers,
             name,
             public_url,
@@ -719,7 +714,7 @@ pub enum Profile {
 impl Profile {
     /// `o` as this network has it. Of the four stakes any one may be away: the others are more than two thirds. A slot of the ledger is one of L1's, so
     /// a block can be locked each slot. During an outage a lottery block has four slots to reach its peers. Five seats leave each producer one key to sealed orders,
-    /// and three of the four open them. The seats have keys for 256 batches with such orders, and none is taken after those.
+    /// and three of the four open them.
     fn of(self, o: LocalnetOptions) -> LocalnetOptions {
         match self {
             Profile::OneSequencer => o,
@@ -862,7 +857,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution = L1ExecutionKind::in_room(ROOM);
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
@@ -915,7 +910,6 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 credentials: credentials || demo_cohort,
                 credentials_faucet,
                 gated_pool,
-                agent_lamports,
                 lease_slots: lease_slots.unwrap_or(lease),
                 unbond_slots: unbond_slots.unwrap_or(unbond),
                 slot_len,
@@ -1599,7 +1593,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     }
     let ports = Ports::new(o.base_port, n, o.provers)?;
     // What the relayer will bring of Solana is what the network is made to follow.
-    let demo = has_pool && rich;
+    let demo = has_pool && (rich || o.demo_cohort);
     let anchors = o.relayer.as_ref().filter(|_| demo).and_then(|r| r.solana.first()).map(|s| crate::chain_relayer::anchors(&s.anchors_url)).transpose()?;
     anchors.as_ref().map(crate::cohort_feeds::demo_window).transpose()?;
     if demo && anchors.is_none() {
@@ -2413,8 +2407,6 @@ pub struct LocalnetOptions {
     pub layers: Option<PathBuf>,
     pub credentials: bool,
     pub gated_pool: bool,
-    /// As [`KeygenOptions`] has it, in a network that can have an agent.
-    pub agent_lamports: u64,
     pub name: Option<String>,
     pub public_url: Option<String>,
     /// `solana_squared_sbf.so`; when it is not named `$SOLANA_SQUARED_SBF_SO`, and without that what [`crate::vault_program`] has.
@@ -2463,7 +2455,6 @@ impl LocalnetOptions {
             layers: None,
             credentials: k.credentials,
             gated_pool: k.gated_pool,
-            agent_lamports: k.agent_lamports,
             name: None,
             public_url: None,
             program: None,
@@ -2755,8 +2746,6 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             layers: o.layers.is_some(),
             credentials: o.credentials || o.demo_cohort,
             gated_pool: o.gated_pool,
-            // A localnet does not fund native agent moves outside its proof.
-            agent_lamports: 0,
             explorer: o.producers.len() <= WITH_EXPLORER,
             producers: o.producers.clone(),
             two_gear: true,
