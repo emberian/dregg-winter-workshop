@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Tooth
-import Dreggference.Finality.EthStep
+import Dreggference.Finality.EthBls
 import Jaune.Basic
 import PanZk.Zkvm.CycleBlocks
 
@@ -58,6 +58,17 @@ def msgOf (x : List (BitVec 64)) : Word := wordOf (fun i => x.getD i 0) (at_ 16)
 /-- The aggregate claim of a step's published words. -/
 def Claimed (agg : Aggregate) (x : List (BitVec 64)) : Prop :=
   Claim agg (signerOf x) (bitsOfPub x) (msgOf x)
+
+/-- Read the certificate inputs from the retained words. The epoch and
+certificate must open the same table. The signature width comes from
+the receipt field, independently of either proof. -/
+theorem claimed_of_receive (hE : Dsig.Bls12381.EndoG1) {x : List (BitVec 64)}
+    {cm : Committee} {sig : Vector UInt8 96} {table : Nat → Nat → Dsig.Bls12381.Fp}
+    (root : cm.root sha = signerOf x)
+    (epoch : Dsig.Sidecar.Bls.EpochReceived (EthBls.keysOf cm) table)
+    (cert : Dsig.Sidecar.Bls.CertReceived table (EthBls.bitList (bitsOfPub x))
+      (msgOf x).toList sig.toList) : Claimed bls x :=
+  EthBls.claim_of_receive hE root (by simp : sig.toList.length = 96) epoch cert
 
 /-- All three published fields of this entry describe this particular signed update. -/
 def Publishes (n : Network) (p : Update × Committee) (q : Entry) : Prop :=
@@ -328,6 +339,41 @@ theorem decided {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
       Receipt agg n (wordOf wb rootG) (bootstrapOf wb) ps (store f.state)) :=
   ⟨checked_request res ok s0 want len pinned,
     fun exec => receipt_of_executed hdom he0 h hPs br bi hs0 exec claims⟩
+
+/-- The same decided receipt for BLS, from the sidecars received on
+each retained entry. The cycle failure and digest alternatives are
+unchanged. The subgroup theorem and sidecar proof soundness remain at
+their respective boundaries. -/
+theorem decided_bls (hE : Dsig.Bls12381.EndoG1) {n : Network} {dom : Word} {e0 : Nat}
+    (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0 : 32 * e0 + 1 < 2 ^ 64)
+    {c : Circuit} (h : stepBlocked dom e0 = some c) {Ps : List PBlock}
+    (hPs : ∀ b ∈ c.base.blocks, ∃ P ∈ Ps, ∃ k s0, pblockOf k s0 b = some P)
+    {hf : List (BitVec 64) → List (BitVec 64)}
+    (res : Residual (Registered c Ps hf) (fun _ _ _ _ => False) L H G k play e)
+    (ok : Decision k e a f κ count coins)
+    {wb : Nat → BitVec 64} (br : ∀ r ∈ bootRows, r.Sat wb) (bi : ∀ x ∈ bootInsts, ShaSat wb x)
+    {s0 : List (BitVec 64)} (hs0 : s0 = (List.range 34).map fun j => wb (sOut + j))
+    (want : List Entry) (len : want.length = PanZk.Zkvm.CycleCounter.value count)
+    (pinned : rolling H (L s0) want = f.digest)
+    (sidecars : ∀ q ∈ want, ∃ (cm : Committee) (sig : Vector UInt8 96)
+      (table : Nat → Nat → Dsig.Bls12381.Fp), cm.root sha = signerOf q.pub ∧
+        Dsig.Sidecar.Bls.EpochReceived (EthBls.keysOf cm) table ∧
+        Dsig.Sidecar.Bls.CertReceived table (EthBls.bitList (bitsOfPub q.pub))
+          (msgOf q.pub).toList sig.toList) :
+    (((∃ s es, e.start a s ∧ es.length = want.length ∧ Executed (Registered c Ps hf) s es f.state ∧
+        rolling H (L s) es = f.digest) ∧
+      ∀ s es, es.length = want.length → rolling H (L s) es = f.digest →
+        (s = s0 ∧ es = want) ∨ Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0)) ∨
+      Failure e (Registered c Ps hf) (fun _ _ _ _ => False) L H G k play κ count coins) ∧
+    (Executed (Registered c Ps hf) s0 want f.state → ∃ ps, ps.length = want.length ∧
+      Jaune.List.Forall₂ (Publishes n) ps want.reverse ∧
+      Receipt bls n (wordOf wb rootG) (bootstrapOf wb) ps (store f.state)) := by
+  apply decided (agg := bls) hdom he0 h hPs res ok br bi hs0 want len pinned
+  intro q hq
+  obtain ⟨cm, sig, table, root, epoch, cert⟩ := sidecars q hq
+  exact claimed_of_receive hE (sig := sig) root epoch cert
+
+#assert_std_axioms claimed_of_receive decided_bls
 
 #assert_std_axioms publishes_snoc wordOf_congr2 getD_window stateOf_congr shaBase_gt
 #assert_std_axioms stateOf_window stepBlocked_shape registered_step chain_of_executed

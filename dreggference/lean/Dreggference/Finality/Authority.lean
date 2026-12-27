@@ -105,6 +105,91 @@ def authority (p : Profile) : Authority :=
 
 variable {p q : Profile} {a b : Head} {id lane : Nat} {v : Vote}
 
+/-! Checks on the decoded witnesses. A profile supplies bytes and primitive
+operations. Its numeric indices are untrusted, including the roster index
+used to select signing keys. -/
+
+def checkKeys (p : Profile) (id : Nat) : Bool :=
+  number ((p.roster id).root p.hash) == id &&
+    (List.finRange 512).all fun i => p.keyValid ((p.roster id).keys i)
+
+theorem enrolled_of_check (ok : checkKeys p id = true) : EnrolledKeys p id := by
+  simp only [checkKeys, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at ok
+  exact ⟨ok.1, fun i => ok.2 i (List.mem_finRange i)⟩
+
+def checkCurrent (p : Profile) (a : Head) (id : Nat) : Bool :=
+  let h := p.bootstrap a
+  a.lane == p.lane && number (h.beacon.root p.hash) == a.beacon &&
+    h.beacon.slot.toNat == a.slot && h.check p.hash &&
+    checkKeys p id &&
+    branch p.hash ((p.roster id).root p.hash) (p.currentPath a) current h.beacon.state
+
+theorem current_of_check (ok : checkCurrent p a id = true) : Current p a id := by
+  simp only [checkCurrent, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨⟨scope, root⟩, slot⟩, header⟩, keys⟩, path⟩ := ok
+  exact ⟨scope, root, slot, header, enrolled_of_check keys, path⟩
+
+def checkNext (p : Profile) (v : Vote) (id : Nat) : Bool :=
+  checkKeys p id && branch p.hash ((p.roster id).root p.hash) (p.packet v).nextPath
+    nextCommittee (p.packet v).attested.beacon.state
+
+theorem next_of_check (ok : checkNext p v id = true) : Next p v id := by
+  unfold checkNext at ok
+  obtain ⟨keys, path⟩ := Bool.and_eq_true_iff.mp ok
+  exact ⟨enrolled_of_check keys, path⟩
+
+/-- Use the selector's output for both the count and the aggregate.
+The backend verifies the signing root computed from this packet. -/
+def checkSignature (p : Profile) (lane id : Nat) (v : Vote) : Bool :=
+  let u := p.packet v
+  let root := u.attested.beacon.root p.hash
+  (Quorum.select? (Array.ofFn (p.roster id).keys) u.bitmap).any fun ks =>
+    lane == p.lane && decide (v.signature < 2^64) && number root == v.root &&
+      checkKeys p id && ks.length == v.count &&
+      p.verify ks (message p.hash p.version p.genesis root) u.signature
+
+/-- Keep the selector abstract while transporting its array indices
+back to the roster. No expansion of the 512 positions is needed. -/
+private theorem selected_keys {α : Type} {keys : Quorum.Committee α}
+    {wire : ByteArray} {ks : List α}
+    (ok : Quorum.select? (Array.ofFn keys) wire = some ks) :
+    ∃ hw : wire.size = 64, Quorum.quorum (Quorum.unpack wire hw) = true ∧
+      ks = Quorum.participants keys (Quorum.unpack wire hw) := by
+  obtain ⟨hk, hw, threshold, same⟩ := Quorum.select_exact.mp ok
+  have roster : Quorum.roster (Array.ofFn keys) hk = keys := by
+    funext i
+    simp [Quorum.roster]
+  rw [roster] at same
+  exact ⟨hw, (Quorum.quorum_iff _).mpr threshold, same⟩
+
+theorem signed_of_check (ok : checkSignature p lane id v = true) : Signed p lane id v := by
+  simp only [checkSignature, Option.any_eq_true, Bool.and_eq_true, beq_iff_eq,
+    decide_eq_true_eq] at ok
+  obtain ⟨ks, selected, checks⟩ := ok
+  obtain ⟨⟨⟨⟨⟨scope, bound⟩, root⟩, keys⟩, count⟩, signature⟩ := checks
+  obtain ⟨hw, threshold, same⟩ := selected_keys selected
+  rw [same, Quorum.participants_length] at count
+  rw [same] at signature
+  exact ⟨scope, bound, root, enrolled_of_check keys, hw, count, threshold, signature⟩
+
+/-- Read the public fields back from the same two headers whose paths
+are checked. In particular the block is the finalized execution hash. -/
+def checkFinality (p : Profile) (v : Vote) : Bool :=
+  let u := p.packet v
+  u.attested.beacon.slot.toNat == v.attested &&
+    number (u.attested.beacon.root p.hash) == v.root &&
+    u.finalized.beacon.slot.toNat == v.finalized &&
+    number (u.finalized.beacon.root p.hash) == v.beacon &&
+    number u.finalized.execution.blockHash == v.block &&
+    checkFinalized p.hash u.attested.beacon u.finalized u.finalityPath
+
+theorem opens_of_check (att : (p.packet v).attested.check p.hash = true)
+    (ok : checkFinality p v = true) : Opens p v := by
+  simp only [checkFinality, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨⟨slot, root⟩, fin⟩, beacon⟩, block⟩, proof⟩ := ok
+  obtain ⟨header, path⟩ := checked_of_finalized proof
+  exact ⟨slot, root, fin, beacon, block, att, header, path⟩
+
 theorem Current.genesis (h : Current p a id) :
     HeadBytes.scope a = p.scope ∧ HeadBytes.genesisRoot a = number p.genesis :=
   HeadBytes.scope_roundtrip h.lane p.fits (HeadBytes.read_bound (by simp))

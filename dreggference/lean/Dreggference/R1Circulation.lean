@@ -170,7 +170,7 @@ first winning claim is the only transfer on the channel, whatever claims
 follow, and it pays for an independent purchase on the ledger. -/
 theorem circulate {base tick : Nat} {earlier : List Event} {W : Type} [DecidableEq W]
     (terms : b.order.capacity = capacity base)
-    (groups : ∀ k, k < tick → accepted b k)
+    (releasesOk : checkReleases b tick = true)
     (cut : base + tick = 4 → ordered (.earned :: earlier) = true)
     (pos : 0 < tick) {hash : W → W} {word root : W}
     (voucher : TabEscrow.iter hash tick word = root) (now : Nat) (rest : List (Attempt W))
@@ -199,6 +199,7 @@ theorem circulate {base tick : Nat} {earlier : List Event} {W : Type} [Decidable
       amount + (tick * 2 - amount) + (capacity base - tick) * 2 = c.amount ∧
       0 < tick * 2 - amount ∧
       ∀ op u, step final op = .ok u → c.nf ∉ op.burn ∧ earned.2 ∉ op.burn := by
+  have groups : ∀ k, k < tick → accepted b k := fun _ => accepted_of_check b releasesOk
   obtain ⟨paid, releases, checks, delivery⟩ := earned_split b terms groups cut pos voucher now rest
   have bound := ((prefix_of_groups b terms groups cut).bounds pos).1
   have split := (schedule pos bound).2.2.1

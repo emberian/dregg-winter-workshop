@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Finality.HeadBytes
+import Dreggference.Finality.Program
 
 /-!
 Replay a trace of the native checkpoint writer, which is removed (see `HeadBytes`). Each publication records two complete
@@ -178,6 +179,48 @@ theorem replay_authenticated {w : Nat} {auth : Authority} {f : Bool} {a z : Head
   refine ⟨p.extend cert (.refl a),lane,seen,?_⟩
   rw [eq,readAdapter_encode true fit]
   simp [scope,layout,lane]
+
+/-- Derive the replay payloads from admissions, advancing the bootstrap
+anchor after each publication. The byte trace supplies no certificate. -/
+def certify (p : Fulu.Profile) (a : Head) : List Program.Input → Option (List Tip)
+  | [] => some []
+  | i :: rest => do
+    let v ← Program.admit p a i
+    let ts ← certify p (a.install v) rest
+    return payload v :: ts
+
+theorem certified_of_admissions {p : Fulu.Profile} {a : Head} {xs : List Program.Input}
+    {ts : List Tip} (ok : certify p a xs = some ts) : Certified (Fulu.authority p) a ts := by
+  induction xs generalizing a ts with
+  | nil =>
+    simp only [certify, Option.some.injEq] at ok
+    subst ts
+    exact True.intro
+  | cons i rest ih =>
+    simp only [certify, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
+      Option.some.injEq] at ok
+    obtain ⟨v, adm, tail, more, rfl⟩ := ok
+    rw [Certified, payload_install]
+    exact ⟨(Program.admit_sound adm).2, ih more⟩
+
+/-- Require a nonempty publication trace and replay exactly the tips
+obtained by the light client against the same anchor. -/
+def replayChecked (p : Fulu.Profile) (f : Bool) (a : Head) (xs : List Program.Input)
+    (raw : Bytes) : Option Head :=
+  match certify p a xs with
+  | some (t :: ts) => replay p.clock.window f a (t :: ts) raw
+  | _ => none
+
+theorem checked_chain {p : Fulu.Profile} {f : Bool} {a z : Head} {xs : List Program.Input}
+    {raw : Bytes} (ok : replayChecked p f a xs raw = some z) :
+    Chain (Fulu.authority p) a z ∧ z.lane = a.lane ∧ z.observed = a.observed ∧
+    readAdapter (raw.drop (raw.length - 212)) = some (scope a,z.block) := by
+  unfold replayChecked at ok
+  split at ok
+  · next t ts cert => exact replay_authenticated ok (by simp) (certified_of_admissions cert)
+  · contradiction
+
+#assert_std_axioms certified_of_admissions checked_chain
 
 private def load (path : System.FilePath) : IO Bytes := do
   let data ← IO.FS.readBinFile path

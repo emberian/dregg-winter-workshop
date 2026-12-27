@@ -107,6 +107,27 @@ theorem sound_given_attribution (prior : decode w.prior = some (f,a))
     ⟨block,obs,record,(Receipt.verify_sound valid).2⟩,
     ⟨by simpa only [zero,Nat.zero_add] using cash, reserve,stage,prep,effects⟩,future⟩
 
+/-- Recheck the observation bits against the profile at the actual prior
+account before running the payment. The prior is read from the witness,
+not a caller-supplied head for checking the committee. -/
+def runChecked (p : Fulu.Profile) (w : Witness) : Option Result := do
+  let (_, prior) ← decode w.prior
+  if Program.checkInput p prior w.update then run p.clock w else none
+
+theorem checked_payment (prior : decode w.prior = some (f,a))
+    (trust : Fulu.Attribution registry p) (projectionOK : Fulu.Projection registry p)
+    (enrolled : Fork.Enrolled registry a)
+    (success : runChecked p w = some r) :
+    Step (Fulu.authority p) a r.reader.head ∧ Fork.Enrolled registry r.reader.head ∧
+    FromReceipt w r ∧ FundedEffect r ∧ Irrevocable r := by
+  simp only [runChecked, prior, Option.bind_eq_bind, Option.bind_some] at success
+  split at success
+  · next checked =>
+    exact sound_given_attribution prior (Program.linked_of_check checked) trust projectionOK enrolled success
+  · contradiction
+
+#assert_std_axioms checked_payment
+
 end Dreggference.Finality.Linked
 
 #assert_std_axioms Dreggference.Finality.Linked.sound_given_attribution

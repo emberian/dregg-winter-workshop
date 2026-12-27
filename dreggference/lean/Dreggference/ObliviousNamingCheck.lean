@@ -60,6 +60,29 @@ theorem obliviousName_check_iff (pub : List (BitVec 64)) (w : Nat → BitVec 64)
   check_encode_iff_sat_of_size _ pub w obliviousName_format.1
     (by rw [obliviousNameCircuit_shape.2.1]; exact fun _ h => nomatch h) obliviousName_format.2 hpub
 
+open Dsig.Compiler.SlabDsl
+
+/-- Recover the actual padded witness from the emitted circuit check,
+without assuming any syntax or padding facts about its input. -/
+theorem padded_of_check {pub : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hpub : pub.length < 2 ^ 32)
+    (ok : check (M ⟨toL obliviousNameSlbc, w, pub⟩) (UInt64.ofNat (toL obliviousNameSlbc).length)
+        (UInt64.ofNat pub.length) = true) :
+    let h := (obliviousNameBody.run SlabSt.empty).1
+    IsCanonicalPadded64 (h.privNameWords.vals w) (h.privNameLen.val w).toNat := by
+  have sat := (obliviousName_check_iff pub w hpub).mp ok
+  exact (SlabM.run_sound (obliviousNameBody_pubSound w) sat).2.1
+
+theorem canonical_of_check {pub : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hpub : pub.length < 2 ^ 32)
+    (ok : check (M ⟨toL obliviousNameSlbc, w, pub⟩) (UInt64.ofNat (toL obliviousNameSlbc).length)
+        (UInt64.ofNat pub.length) = true) :
+    let h := (obliviousNameBody.run SlabSt.empty).1
+    IsCanonicalName (extractNameBytes (h.privNameWords.vals w) (h.privNameLen.val w).toNat) :=
+  extractNameBytes_canonical (padded_of_check hpub ok)
+
+#assert_std_axioms padded_of_check canonical_of_check
+
 #assert_std_axioms obliviousName_check_iff
 
 end Dreggference.ObliviousNamingCheck

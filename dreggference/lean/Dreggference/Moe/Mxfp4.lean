@@ -71,6 +71,67 @@ theorem weight_bound (b : Block) (ok : b.Ok) (i : Fin 32) : (b.weight i).natAbs 
   rw [Block.weight, Int.natAbs_mul, Int.natAbs_pow]
   exact Nat.mul_le_mul (twice_bound _) (Nat.pow_le_pow_right (by decide) (by have := ok.2; omega))
 
+/-- The checked subtraction and shift limit of the projection decoder. -/
+def Block.unitShift (b : Block) : Option Nat :=
+  if b.scale.toNat < bias then none
+  else
+    let s := b.scale.toNat - bias
+    if s ≤ maxShift then some s else none
+
+theorem ok_of_unitShift {b : Block} {s : Nat} (h : b.unitShift = some s) :
+    b.Ok ∧ s = b.scale.toNat - bias := by
+  simp only [Block.unitShift] at h
+  split at h
+  · contradiction
+  split at h
+  · exact ⟨⟨by omega, by omega⟩, (Option.some.inj h).symm⟩
+  · contradiction
+
+/-- `dsig_projection::mxfp4` also accepts a signed-zero block in a
+different unit, with shift zero. Even then 255 is rejected. -/
+def Block.decodeShift (b : Block) : Option Nat :=
+  match b.unitShift with
+  | some s => some s
+  | none =>
+    if b.scale != 255 && (List.finRange 16).all (fun i => (b.payload[i] &&& 0x77) == 0)
+    then some 0 else none
+
+private theorem zero_byte : ∀ v : UInt8, v &&& 0x77 = 0 →
+    twice ⟨v.toNat % 16, Nat.mod_lt _ (by decide)⟩ = 0 ∧
+    twice ⟨v.toNat / 16 % 16, Nat.mod_lt _ (by decide)⟩ = 0 := by decide
+
+/-- Exact scaled value and range of the integer the decoder uses, in
+both branches. A zero payload does not imply that its raw scale fits. -/
+theorem decoded_weight {b : Block} {s : Nat} (h : b.decodeShift = some s) (i : Fin 32) :
+    let z := twice (b.code i) * 2 ^ s
+    z * 2 ^ bias = twice (b.code i) * 2 ^ b.scale.toNat ∧ z.natAbs ≤ 12 * 2 ^ maxShift := by
+  unfold Block.decodeShift at h
+  cases shift : b.unitShift with
+  | some t =>
+    rw [shift] at h
+    cases h
+    obtain ⟨valid, eq⟩ := ok_of_unitShift shift
+    rw [eq]
+    exact ⟨weight_value b valid i, weight_bound b valid i⟩
+  | none =>
+    simp only [shift] at h
+    split at h
+    · next check =>
+      have bytes := (Bool.and_eq_true_iff.mp check).2
+      let j : Fin 16 := ⟨i.val / 2, by omega⟩
+      have zero := zero_byte b.payload[j]
+        (beq_iff_eq.mp (List.all_eq_true.mp bytes j (List.mem_finRange j)))
+      have elem : twice (b.code i) = 0 := by
+        by_cases even : i.val % 2 = 0
+        · simp only [Block.code, even, ↓reduceIte]
+          exact zero.1
+        · simp only [Block.code, even, ↓reduceIte]
+          exact zero.2
+      simp [elem]
+    · contradiction
+
+#assert_std_axioms ok_of_unitShift decoded_weight
+
 def dot (l : List (Int × Int)) : Int := (l.map fun p => p.1 * p.2).sum
 
 theorem dot_bound (X W : Nat) : ∀ l : List (Int × Int), (∀ p ∈ l, p.1.natAbs ≤ X ∧ p.2.natAbs ≤ W) →

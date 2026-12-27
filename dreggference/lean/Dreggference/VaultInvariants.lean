@@ -445,6 +445,53 @@ theorem withdrawal_after_court_window (p : BondParams) (s : BondState) (issued :
   have := hW.2.2.2
   omega
 
+/-- Read the timing and stake fields of the wire bond at the current
+slot. Total paid is tracked separately by the history. -/
+def OperatorBond.atSlot (b : OperatorBond) (slot : UInt64) (paid : Nat) : BondState :=
+  ⟨slot.toNat, b.bondedAmount.toNat, b.unbondingAmount.toNat, b.unbondRequestedSlot.toNat,
+    b.unbondReadySlot.toNat, b.withdrawLockedUntilSlot.toNat, b.activeDisputes.toNat, paid⟩
+
+theorem withdrawable_of_wire {b : OperatorBond} {slot : UInt64} (paid : Nat)
+    (ok : mayWithdrawBond b slot = true) : (b.atSlot slot paid).Withdrawable := by
+  simp only [mayWithdrawBond, Bool.and_eq_true, bne_iff_ne, beq_iff_eq, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨amount, _⟩, disputes⟩, ready⟩, unlock⟩ := ok
+  have positive : 0 < b.unbondingAmount.toNat :=
+    Nat.pos_of_ne_zero fun h => amount (UInt64.toNat_inj.mp h)
+  exact ⟨positive, congrArg UInt32.toNat disputes, UInt64.le_iff_toNat_le.mp ready,
+    UInt64.le_iff_toNat_le.mp unlock⟩
+
+/-- Link the deployed guard to the history's delay theorem and the
+actual increase in withdrawn stake. -/
+theorem wire_withdrawal (p : BondParams) (hDelay : p.window + p.court + p.safety ≤ p.delay)
+    (s₀ : BondState) (h₀ : s₀.unbonding = 0) (run : List BondAction)
+    {b : OperatorBond} {slot : UInt64} {paid : Nat}
+    (read : runBond p s₀ run = b.atSlot slot paid) (ok : mayWithdrawBond b slot = true)
+    {issued opened verdict : Nat} (hIssued : issued ≤ b.unbondRequestedSlot.toNat)
+    (hOpened : opened ≤ issued + p.window) (hVerdict : verdict ≤ opened + p.court) :
+    verdict + p.safety ≤ slot.toNat ∧
+    (stepBond p (runBond p s₀ run) .withdraw).withdrawn = paid + b.unbondingAmount.toNat := by
+  have hw := withdrawable_of_wire paid ok
+  have late := withdrawal_after_every_verdict p hDelay s₀ h₀ run (by rw [read]; exact hw)
+    (by rw [read]; exact hIssued) hOpened hVerdict
+  rw [read] at late ⊢
+  rw [stepBond, ite_eq_left hw]
+  exact ⟨late, rfl⟩
+
+/-- A withdrawal that actually paid after a timely dispute also respects
+the full court window, even if the dispute closed early. -/
+theorem paid_after_court_window (p : BondParams) (s : BondState) (issued : Nat)
+    (timely : s.slot ≤ issued + p.window) (run : List BondAction)
+    (paid : let t := runBond p (stepBond p s (.openDispute issued)) run
+            t.withdrawn < (stepBond p t .withdraw).withdrawn) :
+    s.slot + p.court ≤ (runBond p (stepBond p s (.openDispute issued)) run).slot := by
+  apply withdrawal_after_court_window p s issued timely run
+  let t := runBond p (stepBond p s (.openDispute issued)) run
+  change t.withdrawn < (stepBond p t .withdraw).withdrawn at paid
+  rw [stepBond] at paid
+  split at paid
+  · assumption
+  · exact False.elim (Nat.lt_irrefl _ paid)
+
 /-- A delay no longer than the window is too short: the operator withdraws everything and a dispute
 of a receipt issued at the request is still accepted, over an empty bond. -/
 theorem short_delay_empties_bond (p : BondParams) (hShort : p.delay ≤ p.window)

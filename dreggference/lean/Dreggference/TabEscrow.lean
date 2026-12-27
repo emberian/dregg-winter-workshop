@@ -728,6 +728,55 @@ theorem honest_claim_lands_in_window {D : Type} [DecidableEq D] (H : D → D)
     · exact (claim_sound hsound.escrow hc).1.paidIsSettled
   · simp at hlive
 
+/-- Replay a window against the worker's latest voucher. The SDK
+derives earlier checkpoints by hashing from that voucher, without the
+payer's seed. Include all finalize attempts, even rejected ones. -/
+def checkWindow {D : Type} [DecidableEq D] (H : D → D) (tick : Nat) (word : D)
+    (bound : Nat) (actions : List (Action D)) : Bool :=
+  actions.all fun
+    | .claim k p => decide (k ≤ tick) && decide (p = iter H (tick - k) word)
+    | .finalize now => decide (now < bound)
+    | .initiate _ => true
+
+/-- If the voucher is the payer's, every checkpoint verified against
+it is the payer's too. A check against just the public root could not
+give this equality for an arbitrary step function. -/
+theorem action_of_window {D : Type} [DecidableEq D] {H : D → D} {seed : D}
+    {maxTicks bound tick : Nat} {actions : List (Action D)} {a : Action D}
+    (inRange : tick ≤ maxTicks)
+    (ok : checkWindow H tick (tickPreimage H seed maxTicks tick) bound actions = true)
+    (mem : a ∈ actions) :
+    Action.FinalizesBefore bound a ∧ Action.ClaimsOnChain H seed maxTicks a := by
+  unfold checkWindow at ok
+  have pass := List.all_eq_true.mp ok a mem
+  cases a with
+  | claim k p =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at pass
+    obtain ⟨le, word⟩ := pass
+    refine ⟨trivial, ?_⟩
+    change p = iter H (maxTicks - k) seed
+    rw [word, tickPreimage, ← iter_add, show tick - k + (maxTicks - tick) = maxTicks - k by omega]
+  | finalize now => exact ⟨show now < bound from of_decide_eq_true pass, trivial⟩
+  | initiate now => exact ⟨trivial, trivial⟩
+
+/-- An audited window is still live and a later in-cap voucher pays the
+exact cumulative amount. No restriction on the order of instructions. -/
+theorem checked_claim_lands {D : Type} [DecidableEq D] (H : D → D)
+    (stepCap minGrace : Nat) (seed : D) (t : OpenTerms D)
+    (root : t.payRoot = iter H t.maxTicks seed) (actions : List (Action D))
+    (tick : Nat)
+    (checked : checkWindow H tick (tickPreimage H seed t.maxTicks tick)
+      (t.expirySlot + t.claimGraceSlots + 1 + minGrace) actions = true)
+    (later : (run H stepCap minGrace (fresh t) actions).escrow.settledTick < tick)
+    (inRange : tick ≤ t.maxTicks)
+    (gap : tick - (run H stepCap minGrace (fresh t) actions).escrow.settledTick ≤ stepCap) :
+    ∃ e', step H stepCap minGrace (run H stepCap minGrace (fresh t) actions)
+          (.claim tick (tickPreimage H seed t.maxTicks tick)) = ⟨e', none⟩ ∧
+      e'.settledTick = tick ∧ e'.paid = tick * t.unitPrice :=
+  honest_claim_lands_in_window H stepCap minGrace seed t root actions
+    (fun _ mem => (action_of_window inRange checked mem).1)
+    (fun _ mem => (action_of_window inRange checked mem).2) tick later inRange gap
+
 /-! ## 6. Forgery reduction -/
 
 /-- Walk two chains that agree after `n` steps and return the first pair of values with equal

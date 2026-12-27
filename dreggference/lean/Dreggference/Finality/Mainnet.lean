@@ -21,11 +21,9 @@ def clock : Clock := ⟨16384, 411392 * 32⟩
 def version : UInt64 := 6
 
 def checkedHeader (j : Json) : Check (Ssz.Header × Ssz.Payload) := do
-  let h ← header j
-  let e ← payload (← field j "execution")
-  let p ← words (← field j "execution_branch")
-  ensure (Ssz.branch Ssz.sha (e.root Ssz.sha) p 25 h.body) "execution SSZ branch"
-  pure (h,e)
+  let h ← lightHeader j
+  ensure (h.check Ssz.sha) "execution SSZ branch"
+  pure (h.beacon,h.execution)
 
 def committee (d : Json) (name : String) (index : Nat) (state : Ssz.Word) : Check Ssz.Committee := do
   let roster ← LightJson.committee (← field d name)
@@ -47,16 +45,15 @@ def project (wrapper : Json) (rotate : Bool) (keys : Ssz.Committee)
   let fork := (← text (← field wrapper "version")) == "fulu"
   let d ← field wrapper "data"
   let aj ← field d "attested_header"
-  let a ← header aj
-  let ae ← payload (← field aj "execution")
-  let attested := Ssz.branch Ssz.sha (ae.root Ssz.sha) (← words (← field aj "execution_branch")) 25 a.body
-  let fj ← field d "finalized_header"
-  let f ← header fj
-  let e ← payload (← field fj "execution")
+  let att ← lightHeader aj
+  let a := att.beacon
+  let attested := att.check Ssz.sha
+  let fin ← lightHeader (← field d "finalized_header")
+  let f := fin.beacon
+  let e := fin.execution
   let p ← words (← field d "finality_branch")
-  let paths := Ssz.fromHeaders Ssz.sha a f e p (← words (← field fj "execution_branch"))
   let root := a.root Ssz.sha
-  let finality := Ssz.checkExecution Ssz.sha root e.blockHash paths
+  let finality := Ssz.checkFinalized Ssz.sha a fin p
   let next ← if rotate then
       some <$> committee d "next_sync_committee" 87 a.state
     else pure none

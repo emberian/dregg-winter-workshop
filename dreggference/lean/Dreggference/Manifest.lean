@@ -142,6 +142,47 @@ def manifestValid {D : Type} (profile : SecurityProfile)
   courtWidth profile.courtTile profile.maxCourtWidth o.entry.dimK ∧
   merkleFold nodeHash (leafHash o.entry) o.entry.matrixIdx o.path = root
 
+/-- Exponent of the next power of two. The wire implementation uses
+`next_power_of_two().trailing_zeros()` on the admitted range (at most
+512 matrices for both deployed profiles). -/
+def expectedManifestDepth (n : Nat) : Nat :=
+  if n ≤ 1 then 0 else (n - 1).log2 + 1
+
+theorem expected_depth_valid {n : Nat} (multi : 1 < n) :
+    manifestDepthValid n (expectedManifestDepth n) := by
+  obtain ⟨lo, hi⟩ := (Nat.log2_eq_iff (by omega : n - 1 ≠ 0)).mp rfl
+  rw [expectedManifestDepth, ite_eq_right (by omega)]
+  exact ⟨multi, by omega, by rw [Nat.add_sub_cancel]; omega⟩
+
+/-- The multi-matrix court path. Return the reconstructed root only
+after the index, depth and `dispute58_width` checks. -/
+def courtManifestRoot {D : Type} (profile : SecurityProfile)
+    (leafHash : ManifestEntry D → D) (nodeHash : D → D → D)
+    (n : Nat) (o : ManifestOpening D) : Option D :=
+  let k := o.entry.dimK
+  if 1 < n ∧ n ≤ profile.maxManifestMatrices ∧ o.entry.matrixIdx < n ∧
+      o.path.length = expectedManifestDepth n ∧ o.path.length ≤ profile.maxManifestDepth ∧
+      0 < k ∧ k % profile.courtTile = 0 ∧ k ≤ profile.maxCourtWidth then
+    some (merkleFold nodeHash (leafHash o.entry) o.entry.matrixIdx o.path)
+  else none
+
+theorem courtManifestRoot_exact {D : Type} {profile : SecurityProfile}
+    {leafHash : ManifestEntry D → D} {nodeHash : D → D → D}
+    {n : Nat} {root : D} {o : ManifestOpening D} :
+    courtManifestRoot profile leafHash nodeHash n o = some root ↔
+      manifestValid profile leafHash nodeHash n root o := by
+  simp only [courtManifestRoot]
+  constructor
+  · intro ok
+    split at ok
+    · next checks =>
+      obtain ⟨multi, limit, idx, depth, cap, width⟩ := checks
+      exact ⟨multi, limit, idx, depth.symm ▸ expected_depth_valid multi, cap, width, Option.some.inj ok⟩
+    · contradiction
+  · rintro ⟨multi, limit, idx, depth, cap, width, rootEq⟩
+    rw [ite_eq_left ⟨multi, limit, idx, manifestDepthValid_unique depth (expected_depth_valid multi),
+      cap, width⟩, rootEq]
+
 /-- Explicit witness returned by the constructive collision extractor (never a bare existential). -/
 inductive CollisionWitness (D : Type) where
   | leaf (e₁ e₂ : ManifestEntry D)
@@ -319,8 +360,8 @@ theorem deployed_accumulator_never_overflows (K : Nat)
 theorem everyday80_manifest_sound {D : Type} [DecidableEq D]
     (leafHash : ManifestEntry D → D) (nodeHash : D → D → D)
     (numLayers : Nat) (root : D) (o₁ o₂ : ManifestOpening D)
-    (h₁ : manifestValid everyday80Profile leafHash nodeHash numLayers root o₁)
-    (h₂ : manifestValid everyday80Profile leafHash nodeHash numLayers root o₂)
+    (h₁ : courtManifestRoot everyday80Profile leafHash nodeHash numLayers o₁ = some root)
+    (h₂ : courtManifestRoot everyday80Profile leafHash nodeHash numLayers o₂ = some root)
     (hSameIdx : o₁.entry.matrixIdx = o₂.entry.matrixIdx)
     (hDiff : o₁.entry ≠ o₂.entry) :
     (match extractManifestCollision leafHash nodeHash o₁ o₂ with
@@ -329,21 +370,21 @@ theorem everyday80_manifest_sound {D : Type} [DecidableEq D]
     (∀ terms : List Nat, terms.length = o₁.entry.dimK →
       (∀ t ∈ terms, t ≤ rowBound * weightBound) → terms.sum < accumulatorLimit) ∧
     (401 ≤ everyday80Profile.maxManifestMatrices ∧ manifestDepthValid 401 9) := by
+  have h₁ := courtManifestRoot_exact.mp h₁
+  have h₂ := courtManifestRoot_exact.mp h₂
   refine ⟨manifest_binding_extractor_sound everyday80Profile leafHash nodeHash numLayers root o₁ o₂ h₁ h₂ hSameIdx hDiff, ?_, ?_⟩
   · intro terms count each
     exact manifest_opening_fits_accumulator everyday80Profile deployed_widest_fits
       leafHash nodeHash numLayers root o₁ h₁ terms count each
-  · unfold everyday80Profile manifestDepthValid
-    dsimp only
-    omega
+  · exact ⟨by decide, expected_depth_valid (by decide : 1 < 401)⟩
 
 /-- Deployed `Standard128` manifest: binding soundness, `i64` accumulator safety of the opened
     width, and room for a `401`-matrix model at the full depth of `9` siblings. -/
 theorem standard128_manifest_sound {D : Type} [DecidableEq D]
     (leafHash : ManifestEntry D → D) (nodeHash : D → D → D)
     (numLayers : Nat) (root : D) (o₁ o₂ : ManifestOpening D)
-    (h₁ : manifestValid standard128Profile leafHash nodeHash numLayers root o₁)
-    (h₂ : manifestValid standard128Profile leafHash nodeHash numLayers root o₂)
+    (h₁ : courtManifestRoot standard128Profile leafHash nodeHash numLayers o₁ = some root)
+    (h₂ : courtManifestRoot standard128Profile leafHash nodeHash numLayers o₂ = some root)
     (hSameIdx : o₁.entry.matrixIdx = o₂.entry.matrixIdx)
     (hDiff : o₁.entry ≠ o₂.entry) :
     (match extractManifestCollision leafHash nodeHash o₁ o₂ with
@@ -352,12 +393,12 @@ theorem standard128_manifest_sound {D : Type} [DecidableEq D]
     (∀ terms : List Nat, terms.length = o₁.entry.dimK →
       (∀ t ∈ terms, t ≤ rowBound * weightBound) → terms.sum < accumulatorLimit) ∧
     (401 ≤ standard128Profile.maxManifestMatrices ∧ manifestDepthValid 401 9) := by
+  have h₁ := courtManifestRoot_exact.mp h₁
+  have h₂ := courtManifestRoot_exact.mp h₂
   refine ⟨manifest_binding_extractor_sound standard128Profile leafHash nodeHash numLayers root o₁ o₂ h₁ h₂ hSameIdx hDiff, ?_, ?_⟩
   · intro terms count each
     exact manifest_opening_fits_accumulator standard128Profile deployed_widest_fits
       leafHash nodeHash numLayers root o₁ h₁ terms count each
-  · unfold standard128Profile manifestDepthValid
-    dsimp only
-    omega
+  · exact ⟨by decide, expected_depth_valid (by decide : 1 < 401)⟩
 
 end Dreggference.Manifest

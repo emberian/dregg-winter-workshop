@@ -217,15 +217,25 @@ where shr (j : Fin 4) : SlabShiftOp := if j.val = 0 then .id else .srl (UInt8.of
 /-- The lanes of the word are the bits `f`. -/
 def Bits (w : Nat → BitVec 64) (x : WWord) (f : Nat → Bool) : Prop := ∀ i < 16, nib (x.val w) i = bit (f i)
 
-theorem planeW_sound (w : Nat → BitVec 64) (x : WWord) (j : Fin 4) :
-    SlabSound w (planeW x j) (fun p => Bits w p fun i => (nib (x.val w) i).getLsbD j.val) := by
-  refine (andW_sound w _ _).weaken fun p hp i hi => ?_
+/-- Read one bit plane from the actual shifted AND constraint. -/
+theorem bits_of_plane_row (w : Nat → BitVec 64) (x p : WWord) (j : Fin 4)
+    (row : (SlabAndRow.mk (x.shift (planeW.shr j)) (.const ones) p.lin).Sat w) :
+    Bits w p (fun i => (nib (x.val w) i).getLsbD j.val) := by
+  have hp := (PanZk.Keccak.Keccak256Slab.andRow_sat_iff w _ _ _).mp row
+  rw [WWord.eval_lin] at hp
+  intro i hi
   have e : (planeW.shr j).eval (x.val w) = x.val w >>> j.val := by
     obtain ⟨j, hj⟩ := j
     have : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
     rcases this with rfl | rfl | rfl | rfl <;> simp [planeW.shr, SlabShiftOp.eval]
   rw [hp, WWord.eval_shift, eval_const, e]
   exact nib_plane _ _ _ j.isLt hi
+
+theorem planeW_sound (w : Nat → BitVec 64) (x : WWord) (j : Fin 4) :
+    SlabSound w (planeW x j) (fun p => Bits w p fun i => (nib (x.val w) i).getLsbD j.val) :=
+  (defW_sound w (fun p => ⟨x.shift (planeW.shr j), .const ones, p.lin⟩)).weaken
+    (Q := fun p => Bits w p fun i => (nib (x.val w) i).getLsbD j.val)
+    (fun p row => bits_of_plane_row w x p j row)
 
 theorem bitsAnd_sound (w : Nat → BitVec 64) (a b : WWord) (f g : Nat → Bool) (ha : Bits w a f) (hb : Bits w b g) :
     SlabSound w (andW a.lin b.lin) (fun p => Bits w p fun i => f i && g i) := by

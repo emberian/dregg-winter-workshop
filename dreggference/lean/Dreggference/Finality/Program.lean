@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Finality.Scalar
+import Dreggference.Finality.Authority
 import Dreggference.Finality.HeadBytes
 import Dreggference.Finality.Settlement
 import Dreggference.Finality.Fork
@@ -59,8 +60,8 @@ aggregate verified for the selected committee (`auth.signed`), and the
 Fulu, attested and finality bits together mean the update's branches
 open (`auth.opens`). The native receiver discharges this for each
 observation with blst and the SSZ checks of consensus/src/bin/eth_replay;
-Lean proves only what follows from the bits. No premise requires a
-verifier to accept a particular vote. -/
+the pure profile path below rechecks the observations using the profile's
+key decoder, hash and signature verifier. -/
 def Faithful (auth : Authority) (lane c : Nat) (r : Report) : Prop :=
   (r.facts.bls → auth.signed lane c r.vote) ∧
   (r.facts.fulu → r.facts.attested → r.facts.finality → auth.opens r.vote)
@@ -75,13 +76,65 @@ def Linked (auth : Authority) (a : Head) (i : Input) : Prop :=
 
 variable {auth : Authority} {a h : Head} {r : Report} {c p j : Nat} {i : Input} {v : Vote}
 
+/-- Recompute the three cryptographic observations from the decoded packet.
+A failed observation may be reported faithfully too. Only a successful
+scalar decision will use it to authorize publication. -/
+def checkReport (profile : Fulu.Profile) (lane id : Nat) (r : Report) : Bool :=
+  (Fulu.checkSignature profile lane id r.vote == r.facts.bls) &&
+  ((profile.packet r.vote).attested.check profile.hash == r.facts.attested) &&
+  (Fulu.checkFinality profile r.vote == r.facts.finality)
+
+theorem faithful_of_check {profile : Fulu.Profile} {lane : Nat}
+    (ok : checkReport profile lane c r = true) :
+    Faithful (Fulu.authority profile) lane c r := by
+  simp only [checkReport, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨sig, att⟩, fin⟩ := ok
+  exact ⟨fun h => Fulu.signed_of_check (sig.trans h),
+    fun _ ha hf => Fulu.opens_of_check (att.trans ha) (fin.trans hf)⟩
+
+/-- The bootstrap belongs to the prior head. In a rotation only the
+handoff's attested state can authorize the final report's committee.
+The wrapper's fork and final-only shape are parsed by the transport. -/
+def checkInput (profile : Fulu.Profile) (a : Head) (i : Input) : Bool :=
+  Fulu.checkCurrent profile a i.current &&
+    match i.route with
+    | .same r => checkReport profile a.lane i.current r
+    | .cross r d t =>
+      checkReport profile a.lane i.current r &&
+      (Fulu.checkNext profile r.vote d == r.facts.shape) &&
+      checkReport profile a.lane d t
+
+theorem linked_of_check {profile : Fulu.Profile} (ok : checkInput profile a i = true) :
+    Linked (Fulu.authority profile) a i := by
+  unfold checkInput at ok
+  obtain ⟨current, route⟩ := Bool.and_eq_true_iff.mp ok
+  refine ⟨Fulu.current_of_check current, ?_⟩
+  cases e : i.route with
+  | same r =>
+    rw [e] at route
+    exact faithful_of_check route
+  | cross r d t =>
+    rw [e] at route
+    simp only [Bool.and_eq_true, beq_iff_eq] at route
+    obtain ⟨⟨first, rotates⟩, last⟩ := route
+    exact ⟨faithful_of_check first, fun h => Fulu.next_of_check (rotates.trans h),
+      faithful_of_check last⟩
+
+/-- Order and the complete mask are consequences of the scalar decision
+alone, before interpreting the observations. -/
+theorem pass_ordered {k : Clock} (ok : pass k a p j r = true) :
+    Ordered k a p (a.slot / 8192 + if j = 2 then 1 else 0) r.vote ∧
+    r.facts.mask.toNat = 31 := by
+  simp only [pass, beq_iff_eq, Scalar.decideNat_eq_zero_iff] at ok
+  obtain ⟨⟨x,y⟩,⟨s,t,f,d⟩,⟨_,m,n,l⟩,⟨q,w⟩,u,g⟩ := ok
+  exact ⟨⟨x, by omega,d,f,t,s,m,n,l,q,w,u⟩,g⟩
+
 theorem pass_sound (e : Faithful auth a.lane c r) (ok : pass auth.clock a p j r) :
     Ordered auth.clock a p (a.slot / 8192 + if j = 2 then 1 else 0) r.vote ∧
     auth.signed a.lane c r.vote ∧ auth.opens r.vote ∧ r.facts.shape := by
-  simp only [pass, beq_iff_eq, Scalar.decideNat_eq_zero_iff] at ok
-  obtain ⟨⟨x,y⟩,⟨s,t,f,d⟩,⟨_,m,n,l⟩,⟨q,w⟩,u,g⟩ := ok
-  obtain ⟨fork,fin,att,bls,shape⟩ := (complete _).mp g
-  exact ⟨⟨x, by omega,d,f,t,s,m,n,l,q,w,u⟩,e.1 bls,e.2 fork att fin,shape⟩
+  obtain ⟨order, mask⟩ := pass_ordered ok
+  obtain ⟨fork,fin,att,bls,shape⟩ := (complete _).mp mask
+  exact ⟨order,e.1 bls,e.2 fork att fin,shape⟩
 
 theorem abi (k : Clock) (a : Head) (p j : Nat) (r : Report)
     (bounds : k.window < 2^64 ∧ k.fork < 2^64 ∧ a.slot < 2^64 ∧ a.observed < 2^64 ∧ p < 2^64 ∧ j < 2^8 ∧
@@ -118,6 +171,17 @@ theorem accepted (link : Linked auth a i) (ok : evaluate auth.clock a i = some v
       cases ok
       exact ⟨rfl, .rotate link.1 o1 s1 x1 (link.2.2.1 next) o2 s2 x2⟩
     · contradiction
+
+/-- A complete admission decision on the decoded profile and reports. -/
+def admit (profile : Fulu.Profile) (a : Head) (i : Input) : Option Vote :=
+  if checkInput profile a i then evaluate profile.clock a i else none
+
+theorem admit_sound {profile : Fulu.Profile} (ok : admit profile a i = some v) :
+    v = i.route.last ∧ Step (Fulu.authority profile) a (a.install v) := by
+  unfold admit at ok
+  split at ok
+  · next checked => exact accepted (linked_of_check checked) ok
+  · contradiction
 
 variable {raw expected out : Bytes} {tagged : Bool}
 
@@ -181,6 +245,9 @@ end Dreggference.Finality.Program
 
 #assert_std_axioms
   Dreggference.Finality.Program.complete
+  Dreggference.Finality.Program.faithful_of_check
+  Dreggference.Finality.Program.linked_of_check
+  Dreggference.Finality.Program.admit_sound
   Dreggference.Finality.Program.pass_sound
   Dreggference.Finality.Program.abi
   Dreggference.Finality.Program.accepted

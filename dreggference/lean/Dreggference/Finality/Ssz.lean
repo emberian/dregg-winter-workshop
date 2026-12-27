@@ -799,6 +799,21 @@ structure LightHeader where
 def LightHeader.checked (h : LightHeader) (H : Hash) :=
   branch H (h.execution.root H) h.path Ssz.execution h.beacon.body = true
 
+/-- Execution commitment of one decoded header, also used on the bootstrap. -/
+def LightHeader.check (h : LightHeader) (H : Hash) : Bool :=
+  branch H (h.execution.root H) h.path Ssz.execution h.beacon.body
+
+/-- The finalized payload and the finality field are authenticated together.
+The other three branches in the execution path come from the header fields. -/
+def checkFinalized (H : Hash) (att : Header) (fin : LightHeader) (path : List Word) : Bool :=
+  checkExecution H (att.root H) fin.execution.blockHash
+    (fromHeaders H att fin.beacon fin.execution path fin.path)
+
+theorem checked_of_finalized {hash : Hash} {att : Header} {fin : LightHeader} {path : List Word}
+    (ok : checkFinalized hash att fin path = true) :
+    fin.checked hash ∧ branch hash (fin.beacon.root hash) path finality att.state = true :=
+  ((fromHeaders_exact hash att fin.beacon fin.execution path fin.path).mp ok).symm
+
 /-- The blocks a checked light-client header hashes up to its body root: the execution payload
 header's branch in the body, and the branch of its state root in the payload header. -/
 def LightHeader.blocks (h : LightHeader) : List (List UInt8) :=

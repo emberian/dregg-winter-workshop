@@ -792,6 +792,37 @@ theorem part_lanes {x : BitVec 64} {f : Nat → Bool} (h : Lanes x f) (p : BitVe
   · rw [ite_eq_right (by decide), BitVec.and_zero, ite_eq_right (by decide)]; decide
   · rw [ite_eq_left rfl, ite_eq_left rfl]; congr 2; exact BitVec.and_allOnes
 
+/-- `private::Circuit::public` packs sixteen consecutive features,
+low nibble first, by replicating each bit four times. -/
+def packFeatures (f : Nat → Bool) : BitVec 64 :=
+  (BitVec.ofBoolListLE ((List.range 64).map fun j => f (j / 4))).cast (by simp)
+
+theorem lanes_of_features (f : Nat → Bool) : Lanes (packFeatures f) f := by
+  intro i hi
+  apply BitVec.eq_of_getLsbD_eq
+  intro k hk
+  have pos : 4 * i + k < 64 := by omega
+  have bitAt : (packFeatures f).getLsbD (4 * i + k) = f i := by
+    rw [packFeatures, BitVec.getLsbD_cast, BitVec.getLsbD_ofBoolListLE]
+    simp [List.getD, pos, show (4 * i + k) / 4 = i by omega]
+  rw [nib, BitVec.getLsbD_extractLsb', decide_eq_true hk, Bool.true_and, bitAt]
+  exact (by decide : ∀ b : Bool, ∀ j < 4, b = (if b then 15#4 else 0#4).getLsbD j)
+    (f i) k hk
+
+/-- A block run on the public encoding sums exactly the selected
+elements of the two private code words before scaling. -/
+theorem blockDotW_features (w : Nat → BitVec 64) (m : Wires) (o n k : Nat)
+    (x0 x1 : WWord) (f g : Nat → Bool)
+    (lo : x0.val w = packFeatures f) (hi : x1.val w = packFeatures g) :
+    SlabSound w (blockDotW m o n k x0 x1) (fun y =>
+      y.val w = BitVec.ofInt 64 (2 ^ shift (held w m) o n k *
+        (total (fun i => if f i then twice (codeOf (nib (codes (held w m) o k 0) i)) else 0) 16 0 +
+         total (fun i => if g i then twice (codeOf (nib (codes (held w m) o k 1) i)) else 0) 16 0))) := by
+  refine (blockDotW_sound w m o n k x0 x1).weaken fun y eq => ?_
+  rw [eq, blockDot, lo, hi, part_lanes (lanes_of_features f), part_lanes (lanes_of_features g)]
+
+#assert_std_axioms lanes_of_features blockDotW_features
+
 #assert_std_axioms circuit_sound same_weights best_spec part_lanes
 
 end Dreggference.Moe.Private

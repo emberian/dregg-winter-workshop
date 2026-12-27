@@ -38,6 +38,32 @@ def accepted (k : Nat) : Prop :=
   authorize (b.host k) b.order k (k+1) (b.rows k) (b.winner k) b.terminal =
     some (b.release k)
 
+/-- Replay the selected groups in cursor order. Compare every field of
+the recorded release with what the host authorized for that group. -/
+def checkReleases (tick : Nat) : Bool :=
+  (List.range tick).all fun k =>
+    match authorize (b.host k) b.order k (k+1) (b.rows k) (b.winner k) b.terminal with
+    | none => false
+    | some r => r.leaf == (b.release k).leaf && r.tick == (b.release k).tick &&
+        r.increment == (b.release k).increment
+
+theorem accepted_of_check {tick k : Nat} (ok : checkReleases b tick = true) (lt : k < tick) :
+    accepted b k := by
+  unfold checkReleases at ok
+  have pass := List.all_eq_true.mp ok k (List.mem_range.mpr lt)
+  unfold accepted
+  split at pass
+  · contradiction
+  next r eq =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at pass
+    rw [eq]
+    exact congrArg some (by
+      have ext : ∀ x y : Release Nat, x.leaf = y.leaf → x.tick = y.tick →
+          x.increment = y.increment → x = y := by
+        rintro ⟨_, _, _⟩ ⟨_, _, _⟩ rfl rfl rfl
+        rfl
+      exact ext _ _ pass.1.1 pass.1.2 pass.2)
+
 /-- Evidence at an absolute matrix index, including its position in the
 actual selected image and both commitment folds. -/
 def Checked (worker leaf matrix : Nat) : Prop :=
