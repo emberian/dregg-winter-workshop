@@ -66,6 +66,20 @@ impl Tape {
         Some(q)
     }
 
+    /// `Dsig.Compiler.SlabMulWords.rowM` of `x * y`: the factors, a zero, and for each bit of `y` its mask, `x` shifted under the mask and the sum so far.
+    pub fn product_words(&mut self, x: u64, y: u64) -> Option<u64> {
+        x.checked_mul(y)?;
+        self.words([x, y, 0]);
+        let mut sum = 0;
+        for i in 0..64 {
+            let mask = ((y >> i) & 1).wrapping_neg();
+            let term = mask & (x << i);
+            sum += term;
+            self.words([mask, term, sum]);
+        }
+        Some(sum)
+    }
+
     /// `Dealer.subNoUnderflowW`: `a - b` with no underflow (`b <= a`).
     pub fn sub_no_underflow(&mut self, a: u64, b: u64) -> Option<u64> {
         let diff = a.checked_sub(b)?;
