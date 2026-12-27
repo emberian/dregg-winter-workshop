@@ -122,8 +122,6 @@ pub struct Programs {
     pub programs: Vec<u8>,
     /// The rows of the circuits those run over. The rooms of one book share them: L1 holds them once.
     pub book: Vec<u64>,
-    /// The words of the header that verifier was written for ([`L1Proof::streams`]).
-    pub header: Vec<u64>,
 }
 
 impl Programs {
@@ -133,12 +131,7 @@ impl Programs {
             let path = rooms.join(name).join("verifier.vops");
             std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))
         };
-        let path = rooms.join(name).join("header.txt");
-        let header = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // A line is a place and the word there, in hex.
-        let word = |l: &str| l.split_once(" 0x").and_then(|(_, w)| u64::from_str_radix(w, 16).ok()).ok_or_else(|| format!("{}: {l}", path.display()));
-        let header = header.lines().filter(|l| !l.starts_with('#')).map(word).collect::<Result<_, _>>()?;
-        Ok(Self { programs: of(name)?, book: key::book(&of(Self::whole(name))?)?, header })
+        Ok(Self { programs: of(name)?, book: key::book(&of(Self::whole(name))?)? })
     }
 
     /// The room of the book of `name` that has every circuit any of the book's rooms has.
@@ -153,7 +146,7 @@ impl Programs {
 
     /// The files that [`Self::read`] reads for the room `name`, in the directory of all rooms.
     pub fn files(name: &str) -> Vec<String> {
-        let mut all = vec![format!("{name}/header.txt"), format!("{name}/verifier.vops"), format!("{}/verifier.vops", Self::whole(name))];
+        let mut all = vec![format!("{name}/verifier.vops"), format!("{}/verifier.vops", Self::whole(name))];
         all.dedup();
         all
     }
@@ -332,8 +325,6 @@ impl L1Proof {
 
     /// The native verifier's check of the proof.
     pub fn verify(&self) -> Result<(), SemVmError> {
-        #[cfg(test)]
-        tests::VERIFICATIONS.set(tests::VERIFICATIONS.get() + 1);
         self.program.verify(&self.statement, &self.proof, &self.policy())
     }
 
@@ -359,44 +350,14 @@ impl L1Proof {
     pub fn words(&self) -> Result<Vec<u64>, SemVmError> {
         let (t, laid) = self.absorbed()?;
         let mut words = Vec::new();
-        self.append_words(&t, laid, &mut words);
-        Ok(words)
-    }
-
-    fn append_words(&self, t: &[ChainEvent], laid: core::ops::Range<usize>, out: &mut Vec<u64>) {
         let all = t.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None });
-        out.extend(all.enumerate().filter(|(i, _)| !laid.contains(i)).map(|w| w.1));
+        words.extend(all.enumerate().filter(|(i, _)| !laid.contains(i)).map(|w| w.1));
         for o in &self.proof.opening.pcs.openings {
-            out.extend(o.base_fibers.iter().map(|x| x.0));
-            out.extend(o.ext_fibers.iter().flat_map(|x: &BinExt192| x.words().iter().map(|l| l.0)));
-            out.extend(o.siblings.iter().flat_map(|d| d[..32].chunks_exact(8)).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))));
+            words.extend(o.base_fibers.iter().map(|x| x.0));
+            words.extend(o.ext_fibers.iter().flat_map(|x: &BinExt192| x.words().iter().map(|l| l.0)));
+            words.extend(o.siblings.iter().flat_map(|d| d[..32].chunks_exact(8)).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))));
         }
-    }
-
-    /// The three streams of words that the programs of its room's verifier read (`dsig_solana_wire::semvm::key::streams`), which the last proof's rows are over.
-    /// The check L1 runs is run here, for what its transcript draws.
-    pub fn streams(&self, programs: &Programs) -> Result<[Vec<u64>; 3], SemVmError> {
-        use dsig_solana_wire::keccak::HostKeccak256;
-        use dsig_solana_wire::semvm::machine::{self, CHECK_MAGIC, PROGRAM, c, k};
-        const UNITS: u64 = 1_300_000;
-        let refused = |e: machine::Refused| SemVmError::Opening(format!("L1's check: {e:?}"));
-        let (t, laid) = self.absorbed()?;
-        let events = events(&t);
-        let key = self.key_from(programs, &t, &events)?;
-        let state = machine::state_words(&key).ok_or_else(|| SemVmError::Opening("no key".into()))?;
-        let mut check = vec![0; state];
-        self.append_words(&t, laid, &mut check);
-        let words = (check.len() - state) as u64;
-        (check[c::MAGIC], check[c::PHASE], check[c::PROOF]) = (CHECK_MAGIC, PROGRAM, words);
-        // What is drawn is kept until the runs are done.
-        while check[c::PHASE] == PROGRAM {
-            machine::crank(&HostKeccak256, &key, &programs.book, &mut check, UNITS, words).map_err(refused)?;
-        }
-        let word = |i: usize| key[i] as usize;
-        let drawn = &check[c::LEN..c::LEN + word(k::DRAWS)];
-        // The streams are of the transcript, which absorbs what L1 lays where a proof has nothing.
-        let absorbed: Vec<u64> = t.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
-        key::streams(&programs.programs, &programs.header, &events, word(k::HEADER), &absorbed, drawn).map_err(SemVmError::Opening)
+        Ok(words)
     }
 
     /// Whether the opening is a row that Lean proves of its target (`Dsig.ConcreteSecurity.ShapedRows`), and not a shape that a survey sized.
