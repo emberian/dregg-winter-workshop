@@ -16,7 +16,7 @@ At the commit in [Scope](README.md). "Held by" is a lane of the workshop. When a
 | Two seals of one batch number, for different inputs, raise no alarm and cost nothing | private traders | given out |
 | A follower has no ledgers inside a network | whoever has money in one | given out |
 | The key maker is compared with Lean's verifier on two samples of words, and by no theorem | everybody | open |
-| A program built without `scripts/build-programs.sh` cannot be compared with its source ([why](build.md)) | whoever wants to check what is on Solana | the script is here. Whether a network was deployed from it is for its operator to say |
+| A program built without `scripts/build-programs.sh` can be compared with its source only at the path that it was built at ([why](build.md)) | whoever wants to check what is on Solana | the script is here. For `devnet-1` the path is told, and two rebuilds gave its bytes |
 | 80 bits | everybody | chosen for cost |
 | A producer's one key signs, votes for ever and withdraws the stake | producers | open. The first voting seed is never erased where there are many producers |
 | The page is served by who runs the network | every visitor | nothing checks what a browser was given |

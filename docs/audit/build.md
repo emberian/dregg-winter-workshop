@@ -19,9 +19,28 @@ At the commit in Scope, on rented Debian 13 servers of one kind. The whole run t
 | `dsig_solana_sbf.so` | `53c8b46d30709a2fd94663b1be459131cee6f3371b4d840b9fa2e2280a957ede` |
 | `trampoline.so` | `22b03e86808080e2068d9c053508e8a4efe71ca07aed4996c6c55bf6bced9601` |
 
-* **The two Rust programs are the same bytes only when they are built by `scripts/build-programs.sh`.** Five builds by it were alike: two machines, two directories and homes on each, and once more from the whole of `clean-build.sh`. Built with `cargo build-sbf` where the checkout lies, one commit gave two programs in two directories, for Cargo hashes the absolute path of the libraries beside them. The script builds at `/mnt/repo`, whatever the directory. **A program that was deployed from any other build cannot be compared with its source.** `solana_squared_sbf.so` and `dsig_solana_sbf.so` of networks before this script are of that kind.
+* **The two Rust programs are the same bytes only when they are built by `scripts/build-programs.sh`.** Five builds by it were alike: two machines, two directories and homes on each, and once more from the whole of `clean-build.sh`. Built with `cargo build-sbf` where the checkout lies, one commit gave two programs in two directories, for Cargo hashes the absolute path of the libraries beside them. The script builds at `/mnt/repo`, whatever the directory. **A program from any other build can be compared with its source only by who knows the path that it was built at.** So a network has to say it: [the release `devnet-1`](#the-release-devnet-1) does here.
 * **Emitted files**: of 1,240, 1,222 are the same bytes as in the build that networks are made from, 22 commits later and on another machine: `trampoline.so` and all seven of the room `venues` among them. The other 18 are of the closings, the root, a margin and a partition book, an export and `private_runtime.so`. We take the first ones for changes of those 22 commits and have not followed each. `private_runtime.so` is a Rust program built where the checkout lies; this network does not use it.
 * **The node** was built once, so of its digest nothing is shown.
+
+## The release devnet-1
+
+Its bundle was built before `scripts/build-programs.sh`, with the checkout at `/w/dww` and `HOME=/root`, by Rust 1.99.1 and `cargo-build-sbf` 4.0.0 with platform tools 1.53. The commit is `dde947f87582d64dd56754d378d9e67a0047b755`, on the branch `release/devnet-1` of the public repository. A rebuild of it from GitHub gave these bytes. Two rebuilds of `53d7f4f185` on two other machines, which differs from it in the node alone, gave the same, and they are those of the bundle that was built from that commit:
+
+| File | SHA-256 |
+|---|---|
+| `solana_squared_sbf.so` | `d595dfc6f2232f1672ecd754d025e6a5dced2a0ea13331a9dd1e271144f7e8bf` |
+| `dsig_solana_sbf.so` | `2cc0460dd9b4fd0438f13fa969e28f936f013c90481de7e20be0a2bf65b49ced` |
+
+```sh
+# as root on Linux x86-64, with the tools above
+git clone https://github.com/emberian/dregg-winter-workshop /w/dww && cd /w/dww
+git checkout dde947f87582d64dd56754d378d9e67a0047b755
+for c in solana-squared-sbf dsig-solana-sbf; do (cd dsig-v2/crates/$c && cargo build-sbf --arch v3 -- --locked); done
+sha256sum dsig-v2/crates/{solana-squared-sbf,dsig-solana-sbf}/target/deploy/*.so
+```
+
+We have not tried it with another `HOME`. That these files are what is deployed is for step 1 below to show, once a network is up.
 
 ## A network against the source
 
