@@ -2200,7 +2200,7 @@ pub fn quote_dealer(env: &Env, ledger: &Ledger, m: &Markets, address: &str, rece
     }))
 }
 
-/// Solve a cross-market [`PolytopeMarginCert`] across live claims markets, optionally proving `bands4.slbc`.
+/// Solve a cross-market [`PolytopeMarginCert`] across live claims markets, optionally proving the full system and any compatible four-band commitment.
 pub fn quote_portfolio_margin(
     env: &Env,
     m: &Markets,
@@ -2222,13 +2222,24 @@ pub fn quote_portfolio_margin(
         })
         .collect::<Result<_, _>>()?;
     let binding = portfolio::bands_binding(markets, &salt);
-    let position = position(env, salt, coef, prompt, destinations)?.digest();
+    let opening = position(env, salt, coef, prompt, destinations)?;
+    let position = opening.digest();
     if prove_bands {
+        use panzk_zkvm::solana_squared::venue_circuit::general::quote;
         let mut rng = XofRng::from_seed(env.seed(b"polytope-bands4", &[&binding]));
         let plan = portfolio::prove_coef_polytope_cover(&terms, coef, prompt, &binding, env.profile(), &mut rng)?;
         let CoverProof::Polytope { posted, cert, bands_proof } = plan.proof else { unreachable!() };
         let cert_hex = hex::encode(cert.to_bytes());
+        let named: Vec<_> = markets.iter().copied().zip(terms).collect();
+        let run = quote::statement(&env.inst, &named, &opening, posted, &cert)?;
+        let proof = quote::prove(&run, env.seed(b"polytope-margin-system", &[&binding,&address_of(&position)]))?;
         Ok(json!({
+            "marginProof": {
+                "instance": hex::encode(address_of(&env.inst)),
+                "facets": cert.weights.len(),
+                "thresholds": cert.lits.len(),
+                "proofHex": hex::encode(proof),
+            },
             "posted": dec(posted),
             "separableCollateral": dec(plan.separable_collateral),
             "savings": dec(plan.separable_collateral.saturating_sub(posted)),

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import "./clearing.css";
+import { download } from "./protocol_actions";
 import { ErrorBoundary, For, type JSX, Show, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { ClaimMarket, Markets, PolytopeCover } from "../../wallet-ext/src/node";
 import { U64, actionJson, words } from "../../wallet-ext/src/node";
@@ -714,6 +715,8 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
         prompt: prompt(), salt: fresh(), ...(refund && { destinations: { claimant: { account: to }, refund: { account: refund } } }) };
       const separate = standalone();
       const quote = await new MarketClient(p.desk.chain.node()).margin(portfolio, bands());
+      if (bands() && (!quote.marginProof?.proofHex || !Number.isSafeInteger(quote.marginProof.facets) || quote.marginProof.facets < 1))
+        throw new Error("The node did not return the requested margin proof.");
       const posted = uint(quote.posted);
       if (uint(quote.separableCollateral) !== separate || uint(quote.savings) !== (posted < separate ? separate - posted : 0n))
         throw new Error("The margin totals do not match this portfolio.");
@@ -758,6 +761,12 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
           <Show when={current()?.result}>{v => <>
             <div class="desk-line"><span>Portfolio cover</span><strong>{sol(v().quote.posted)}</strong></div>
             <div class="desk-line dealer-payout"><span>Saved</span><strong>{sol(v().quote.savings)}</strong></div>
+            <Show when={v().quote.marginProof}>{proof => <>
+              <p class="fine">Collateral quote for {proof().facets} inequalities and {proof().thresholds} thresholds. This proof does not confirm a deposit.</p>
+              <button type="button" class="text" onClick={() => download("margin-quote.json", JSON.stringify({
+                portfolio: v().portfolio, quote: v().quote,
+              }, (_, n) => typeof n === "bigint" ? String(n) : n, 2))}>Download quote and proof</button>
+            </>}</Show>
             <Show when={standalone() > 0n}>
               <svg class="saving" width="100%" height="10" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true">
                 <rect width="100%" height="10" fill="var(--good)" />
@@ -767,7 +776,7 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
           </>}</Show>
           <div class="form">
             <label><input type="checkbox" checked={prompt()} onChange={e => setPrompt(e.currentTarget.checked)} /> Cover prompt payments</label>
-            <label><input type="checkbox" checked={bands()} onChange={e => setBands(e.currentTarget.checked)} /> Request a four-band proof</label>
+            <label><input type="checkbox" checked={bands()} onChange={e => setBands(e.currentTarget.checked)} /> Include a proof of the collateral calculation</label>
             <p class="fine">Live quotes send the selected positions and any account keys to the node after each edit.</p>
             <button type="button" classList={{ primary: !enabled() }} disabled={!ready() && !enabled()}
               onClick={() => enable(!enabled())}>{enabled() ? "Pause live quotes" : "Calculate live margin"}</button>

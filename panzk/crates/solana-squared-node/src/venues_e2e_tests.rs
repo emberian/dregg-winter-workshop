@@ -397,6 +397,32 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     assert_eq!((posted, separable, savings), (expected, 4 * q_val, expected_savings));
     assert_eq!(quoted["bands4Proven"], json!(true));
     let cert_hex = quoted["certHex"].as_str().unwrap().to_string();
+    // Check the full linear system against the visible live markets, then
+    // change only the amount, the portfolio order, or one proof byte.
+    {
+        use panzk_zkvm::solana_squared::{
+            polytope_margin::{Terms, PolytopeMarginCert, settlement::Position},
+            venue_circuit::general::quote as margin_quote,
+        };
+        let position = Position { salt, coef: coef.clone(), prompt: false, destinations: None };
+        let cert = PolytopeMarginCert::from_bytes(&hex::decode(&cert_hex).unwrap()).unwrap();
+        let mut named: Vec<_> = mkts.iter().map(|at| {
+            let h = &n.state.markets.as_ref().unwrap().claims[at];
+            (*at,Terms::of(&h.market.key).unwrap())
+        }).collect();
+        let proof = &quoted["marginProof"];
+        assert_eq!(proof["facets"], json!(cert.weights.len()));
+        let mut bytes = hex::decode(proof["proofHex"].as_str().unwrap()).unwrap();
+        let verify = |at: &[_], amount, b: &[u8]| margin_quote::verify(&n.member.inst, at, &position, amount, &cert, b);
+        verify(&named, posted, &bytes).unwrap();
+        assert!(verify(&named, posted - 1, &bytes).is_err());
+        assert!(verify(&named, posted + 1, &bytes).is_err());
+        named.swap(0,1);
+        assert!(verify(&named, posted, &bytes).is_err());
+        named.swap(0,1);
+        bytes[0] ^= 1;
+        assert!(verify(&named, posted, &bytes).is_err());
+    }
     let bands_proof_hex = quoted["bandsProofHex"].as_str().unwrap().to_string();
     let bands_sets: u64 = quoted["bandsSets"].as_str().unwrap().parse().unwrap();
     assert_eq!(bands_sets, 1);

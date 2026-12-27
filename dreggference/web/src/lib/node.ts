@@ -15,6 +15,7 @@ export type SettlementQuote = {
 type Receipt = { publicKey: string; signature: string };
 export type MarginQuote = Pick<PolytopeCover, "posted" | "separableCollateral" | "savings" | "bandsSets" | "bands4Proven"> & {
   unit: string; certHex: string; bindingHex: string; positionHex: string; bandsProofHex: string | null;
+  marginProof?: { instance: string; facets: number; thresholds: number; proofHex: string };
 };
 type TradeResult = Pick<DealerQuote, "dealer" | "debit" | "fee" | "netLamportsIntoDealer"> & {
   inventory: string[]; potential: string; view: ScoringDealer;

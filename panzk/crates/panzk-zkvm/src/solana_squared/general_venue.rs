@@ -18,6 +18,9 @@ use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, State
 /// tx, nonce, slot, account, instance. These words are compared by the closing.
 pub type Context = [u64; 14];
 
+#[path = "margin_quote.rs"]
+pub mod quote;
+
 fn load(bytes: &[u8], nouts: usize) -> SemVmProgram {
     let program = SemVmProgram::from_lean_state_book_bytes(bytes).expect("general venue state book");
     assert_eq!(program.state_abi(), Some(StateAbi { nargs: 4, nouts }));
