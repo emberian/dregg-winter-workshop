@@ -124,6 +124,34 @@ fn bad(e: GgmEnvelopeError) -> String {
     format!("tickets: {e:?}")
 }
 
+/// Whether the seats `seats` alone open an envelope of the committee `r` whoever of them lies: at the most those that may, or stakers with a third of the stake between them where the members vote for
+/// `stakes`. An envelope that is locked and that nobody can open ends the chain, so a seat is dropped only where this holds of the others (Lean `SilentSeat.without_the_last_three_open`). Of stakes 30, 25, 20, 15 and
+/// 10 that is the last alone, and of equal members none.
+pub fn bears(r: &Handoff, stakes: &[u64], seats: &[u32]) -> bool {
+    let liars = if stakes.is_empty() {
+        r.fault_bound as usize
+    } else {
+        let mut of: Vec<u128> = seats.iter().map(|i| stakes.get(*i as usize).copied().unwrap_or(0).into()).collect();
+        of.sort_unstable();
+        let total: u128 = stakes.iter().map(|s| u128::from(*s)).sum();
+        // The most that a third of the stake can be: the smallest first.
+        of.iter().scan(0, |sum, s| { *sum += 3 * s; Some(*sum) }).take_while(|sum| *sum <= total).count()
+    };
+    opens(r, stakes).is_some_and(|n| seats.len() >= n as usize + liars)
+}
+
+/// What a member signs when the seat `seat` has not sent it its key of the ticket `at`, for as long as [`SILENT_MS`] and however often it asked. It is of the instance and the epoch, so it says nothing of
+/// another network's seat or of whoever has that seat later.
+pub fn silent_word(instance: &[u8; 32], epoch: u64, at: Ticket, seat: u32) -> [u8; 32] {
+    let mut b = instance.to_vec();
+    b.extend(epoch.to_le_bytes());
+    [at.0, at.1, seat].iter().for_each(|n| b.extend(n.to_le_bytes()));
+    blake3::derive_key("solana-squared-node: a seat sends no key of a ticket, v1", &b)
+}
+
+/// For so long a member asks a seat for its key of a ticket before it signs that the seat sends none. A node is started again in less. Whoever waits for the ticket waits a minute at the most.
+pub const SILENT_MS: u64 = 20_000;
+
 /// Whether a committee can have tickets: an envelope is sealed to four at the least, and two or more open it.
 pub fn takes(r: &Handoff, stakes: &[u64]) -> bool {
     r.committee_size >= 4 && opens(r, stakes).is_some_and(|n| n >= 2)
@@ -1101,6 +1129,27 @@ mod tests {
 
     fn opening(t: &Tickets, keys: &mut [Keys], by: std::ops::Range<usize>, at: Ticket) -> Opening {
         Opening { columns: columns(t, keys, at), releases: keys[by].iter_mut().flat_map(|k| k.give(t, &[at]).unwrap()).collect() }
+    }
+
+    /// Against every set of liars with a third of the stake or less, for every slab that is left: `bears` says of just those that open whoever lies.
+    #[test]
+    fn a_slab_bears_what_every_third_of_it_leaves_open() {
+        let sets = |n: usize| 0u32..1 << n;
+        let of = |set: u32| (0..32u32).filter(move |i| set >> i & 1 == 1);
+        for stakes in [vec![30, 25, 20, 15, 10], vec![400, 250, 200, 100, 50], vec![310, 210, 140, 120, 90, 70, 60], vec![1; 4], vec![1; 7], vec![5, 5, 5, 5, 1]] {
+            let (n, total) = (stakes.len(), stakes.iter().sum::<u64>());
+            let r = Handoff { committee_size: n as u32, fault_bound: (n as u32 - 1) / 3, ..entry(1, &seats(1)) };
+            let weighs = |set: u32| of(set).map(|i| stakes[i as usize]).sum::<u64>();
+            let Some(open) = opens(&r, &stakes) else { continue };
+            for left in sets(n) {
+                let worst = sets(n).filter(|l| 3 * weighs(*l) <= total).map(|l| of(left & !l).count()).min().unwrap();
+                assert_eq!(bears(&r, &stakes, &of(left).collect::<Vec<_>>()), worst >= open as usize, "{stakes:?}: {:?}", of(left).collect::<Vec<_>>());
+            }
+        }
+        let public = |left: &[u32]| bears(&Handoff { committee_size: 5, fault_bound: 1, ..entry(1, &seats(1)) }, &[30, 25, 20, 15, 10], left);
+        assert!(public(&[0, 1, 2, 3]) && !public(&[0, 1, 2, 4]));
+        // Four with a vote each: three open, and one of the three that are left may lie.
+        assert!(!bears(&entry(1, &seats(1)), &[], &[0, 1, 2]) && bears(&entry(1, &seats(1)), &[], &[0, 1, 2, 3]));
     }
 
     /// A ticket's keys are given out once, also by a member that has forgotten all but its log, and those of another ticket open nothing.

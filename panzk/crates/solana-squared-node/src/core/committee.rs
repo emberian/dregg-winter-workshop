@@ -79,8 +79,7 @@ struct ActiveTibeExtraction {
 }
 
 pub(super) struct Seat {
-    /// The keys of other seats that this member asks for, by ticket and seat ([`Self::asks_for`]): a maker of batches asked it, or said in a batch that it has none. By what is here a
-    /// member votes for a batch that drops a seat, or does not ([`Self::is_silent`]).
+    /// The keys of other seats that this member asks for, by ticket and seat ([`Self::asks_for`]), since a maker of batches asked it for them.
     asked: BTreeMap<(tickets::Ticket, u32), Asked>,
     /// Its place in the roster, and its keys by epoch: of this one and the next, as far as they are made.
     index: u32,
@@ -676,7 +675,17 @@ impl Seat {
         if a.since_ms == 0 {
             a.since_ms = a.last_ms;
         }
-        vec![send(PeerId::Committee(seat), WireMsg::FetchTicketColumn { slab: at.0, ticket: at.1, of: None })]
+        let mut out = vec![send(PeerId::Committee(seat), WireMsg::FetchTicketColumn { slab: at.0, ticket: at.1, of: None })];
+        // It asked for long enough. Its word of that stays true, whatever the seat does later ([`tickets::silent_word`]).
+        if c.now_ms >= a.since_ms + tickets::SILENT_MS
+            && let Some(epoch) = c.tickets.as_ref().and_then(|t| t.name(at)).map(|n| n.epoch)
+        {
+            let signature_hex = hex::encode(self.key.sign(&tickets::silent_word(&c.env.instance, epoch, at, seat)).to_bytes());
+            let m = WireMsg::SeatSilent { slab: at.0, ticket: at.1, seat, member: self.index, signature_hex };
+            // To all that make batches: whoever makes the next one brings it.
+            out.push(Self::to_makers(c, m));
+        }
+        out
     }
 
     /// A seat's key of a ticket came, which this member asked for: whoever asked this member is given it.
@@ -690,24 +699,6 @@ impl Seat {
         let out = a.by.iter().map(|p| send(*p, tickets::column_msg(&k))).collect();
         a.key = Some(k);
         Ok(out)
-    }
-
-    /// Whether this member takes a batch whose maker says that it has no key of `seat` for the ticket `at` (Lean `only_a_silent_seat_is_dropped`): the seat is another's, this member
-    /// asked it for that key a retry ago or longer, and has none. Where it has not asked, it does from now on, and takes the batch that comes after: so a maker's word alone drops nobody,
-    /// and a seat that answers the members is dropped by no batch (`a_seat_that_answers_is_not_dropped`).
-    fn is_silent(&mut self, c: &Common, at: tickets::Ticket, seat: u32) -> Result<(), String> {
-        if seat == self.index {
-            return Err("this member has its keys of that ticket, and gives them to whoever asks".into());
-        }
-        match self.asked.get(&(at, seat)) {
-            Some(a) if a.key.is_some() => Err(format!("member {seat} gave this member its key of ticket {} of slab {}", at.1, at.0)),
-            Some(a) if a.since_ms != 0 && c.now_ms >= a.since_ms + c.retry_ms() => Ok(()),
-            Some(_) => Err(format!("this member asked member {seat} for its key of ticket {} a moment ago", at.1)),
-            None => {
-                self.asked.entry((at, seat)).or_default();
-                Err(format!("this member has not asked member {seat} for its key of ticket {} yet", at.1))
-            }
-        }
     }
 
     /// Ask again for the keys that it was asked for and has not, and forget what is old.
@@ -1157,10 +1148,6 @@ impl Seat {
             if c.tickets.as_ref().is_some_and(|t| t.sealed_to(e).is_some_and(|seats| seats.contains(&(self.index as usize)))) {
                 self.tickets.as_ref().ok_or("this member has no tickets")?.column(at)?;
             }
-        }
-        // The maker says that a seat sends it no key, and the slab's further tickets are to be without that seat: this member has asked the seat itself, and was not answered either.
-        if let Some((slab, ticket, seat)) = p.tickets_without {
-            self.is_silent(c, (slab, ticket), seat)?;
         }
         if of.sum.is_some() && self.flow.is_none() {
             return Err("this member has no share of the key that the orders are encrypted to".into());

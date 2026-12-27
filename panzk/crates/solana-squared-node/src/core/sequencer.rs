@@ -141,10 +141,6 @@ const MOST_ASKED_MS: u64 = 60_000;
 const HEIRS_ROUNDS: u64 = 20;
 /// Tickets whose keys are kept, at most: 13 kB each at four members.
 const MOST_COLUMNS: usize = 1_024;
-/// Whether a maker writes into its batch that a seat sends no key of a ticket. The members judge that when they vote, by what they know then, and a seat that was away for some seconds has answered them by
-/// that time. They refuse such a batch for good, and where there are many producers all of them have built on it by then: a restart of all nodes, with one member up three seconds after the others, stopped the
-/// network so. Until the word brings with it who else was not answered, whoever waits for a ticket waits until the seat is back.
-const SAYS_SILENT: bool = false;
 /// The members' keys of so many tickets are here before anybody asks for one.
 const AHEAD: usize = 32;
 /// L1's deposits a batch takes, at most.
@@ -959,7 +955,10 @@ pub(super) struct Sequencer {
     /// The members' signatures that a ticket which was asked for is its asker's, as they come. With as many as open an envelope the ticket is answered.
     leases: BTreeMap<Ticket, TicketLease>,
     /// A seat that has not sent its key of a ticket that somebody waits for, and since when the members are asked for it too ([`Self::finds_silent`]).
-    silent: Option<(Ticket, u32, u64)>,
+    silent: Option<(Ticket, u32)>,
+    /// By the ticket and the seat, the members that the seat did not answer, each with its signature of that ([`tickets::silent_word`]), and when the last of those came: a member sends its word again for as
+    /// long as it is not answered.
+    silent_words: BTreeMap<(Ticket, u32), (u64, BTreeMap<u32, [u8; 64]>)>,
     /// Requests that may have run where this node does not see it, and why it does not. One that it takes into a draft has not, by the state that the draft is of.
     unsure: BTreeMap<u64, String>,
     /// What the faucet's key and the house's signed here since the other producers were told last.
@@ -1222,6 +1221,7 @@ impl Sequencer {
             ticket_asks: vec![],
             leases: BTreeMap::new(),
             silent: None,
+            silent_words: BTreeMap::new(),
         })
     }
 
@@ -2334,7 +2334,7 @@ impl Sequencer {
         match (found, self.silent) {
             (Some((at, seat)), Some(s)) if (s.0, s.1) == (at, seat) => vec![],
             (Some((at, seat)), _) => {
-                self.silent = Some((at, seat, c.now_ms));
+                self.silent = Some((at, seat));
                 vec![to_all(BroadcastTarget::AllCommittee, WireMsg::FetchTicketColumn { slab: at.0, ticket: at.1, of: Some(seat) })]
             }
             (None, _) => {
@@ -2344,14 +2344,38 @@ impl Sequencer {
         }
     }
 
-    /// What the next batch says of a seat that sends no key ([`PublicPart::tickets_without`]): the members were asked for it three retries ago or longer, nobody had it, and the state
-    /// takes the word. The slab's further tickets are then sealed to the other seats, and whoever waits is given one.
-    ///
-    /// No maker says it now ([`SAYS_SILENT`]).
-    fn says_silent(&self, c: &Common) -> Option<(u32, u32, u32)> {
-        let (at, seat, since) = self.silent.filter(|_| SAYS_SILENT)?;
-        let word = (at.0, at.1, seat);
-        (c.now_ms.saturating_sub(since) >= 3 * c.retry_ms() && self.lacks_of(c, at).contains(&(seat as usize)) && self.head.seats.drops(&c.env, self.head.seq, word)).then_some(word)
+    /// What the next batch says of a seat that sends no key ([`PublicPart::tickets_without`]), and the words that show it: as many members were asked for the key, and asked that seat in vain for
+    /// [`tickets::SILENT_MS`], as the state takes. The slab's further tickets are then sealed to the other seats, and whoever waits is given one.
+    fn says_silent(&self, c: &Common) -> Option<((u32, u32, u32), Vec<(u32, String)>)> {
+        let s = &self.head.seats;
+        self.silent_words.iter().find_map(|(((slab, ticket), seat), (last, by))| {
+            let word = (*slab, *ticket, *seat);
+            let good = c.now_ms < last + 4 * c.round_ms && s.are_enough(&c.env, *slab, by.keys().copied()) && s.can_drop(&c.env, self.head.seq, word);
+            good.then(|| (word, by.iter().map(|(i, s)| (*i, hex::encode(s))).collect()))
+        })
+    }
+
+    /// A member's word that a seat has not sent it the key of a ticket that somebody waits for, here or at another producer.
+    fn on_silent(&mut self, c: &Common, from: PeerId, at: Ticket, seat: u32, member: u32, signature: &str) -> Result<Effects, String> {
+        const MOST: usize = 64;
+        if from != PeerId::Committee(member) {
+            return Err("a member's word of a silent seat from somebody else".into());
+        }
+        // A seat that no batch can drop any more, or that the others would not bear to lose: there is nothing to say.
+        if !self.head.seats.can_drop(&c.env, self.head.seq, (at.0, at.1, seat)) {
+            return Ok(vec![]);
+        }
+        let signature: [u8; 64] = decode_hex_exact("a member's word of a silent seat", signature)?;
+        if !self.head.seats.is_silent_word(&c.env, (at.0, at.1, seat), member, &signature) {
+            return Err("not the member's word that the seat is silent".into());
+        }
+        self.silent_words.retain(|_, w| c.now_ms < w.0 + 4 * c.round_ms);
+        if self.silent_words.len() < MOST || self.silent_words.contains_key(&(at, seat)) {
+            let w = self.silent_words.entry((at, seat)).or_default();
+            w.0 = c.now_ms;
+            w.1.insert(member, signature);
+        }
+        Ok(vec![])
     }
 
     /// Ask the members that the tickets of the slab are sealed to for their word that `at` is the key `owner`'s, those that have not given it.
@@ -2595,6 +2619,7 @@ impl Sequencer {
     fn public(&self, c: &Common, by: Option<u64>, items: usize, entries: usize) -> Result<PublicPart, String> {
         let items = self.draft.as_ref().ok_or("no draft")?.items()[..items].to_vec();
         let deposits = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|x| x.index >= self.head.ledger.inbox).take(entries);
+        let (tickets_without, silent_words) = self.says_silent(c).unzip();
         Ok(PublicPart {
             slot: by.or_else(|| Self::slot(c)).ok_or("the ledger has not begun")?,
             inbox: self.head.ledger.inbox,
@@ -2609,7 +2634,8 @@ impl Sequencer {
             slot_window: self.slot_plan(c),
             slabs: c.slabs_for(&self.head).map(|k| hex::encode(k.to_bytes())).collect(),
             tickets_given: c.tickets.as_ref().and_then(|t| self.stock.given(t, c.env.shares.epoch_of(self.head.seq))).filter(|g| g.1 > self.head.seats.given_of(g.0)),
-            tickets_without: self.says_silent(c),
+            tickets_without,
+            silent_words: silent_words.unwrap_or_default(),
             ..PublicPart::default()
         })
     }
@@ -4603,6 +4629,7 @@ impl Sequencer {
             WireMsg::FlowPaidIs { seq, batch_root_hex, paid_hex } if matches!(from, PeerId::Producer(_)) => self.hear_paid(c, wal, seq, &batch_root_hex, paid_hex),
             WireMsg::FetchTicketColumn { slab, ticket, .. } => Ok(self.columns.get(&(slab, ticket)).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
             WireMsg::TicketColumn { slab, ticket, column_hex } => self.on_column(c, wal, from, (slab, ticket), &unhex("a ticket's key", &column_hex)?),
+            WireMsg::SeatSilent { slab, ticket, seat, member, signature_hex } => self.on_silent(c, from, (slab, ticket), seat, member, &signature_hex),
             WireMsg::TicketLeased { slab, ticket, member, owner_hex, signature_hex } => self.on_leased(c, from, (slab, ticket), member, &owner_hex, &signature_hex),
             WireMsg::TibePrep { member, pool, package_hex } => self.on_tibe_prep(c, from, member, pool, &package_hex),
             WireMsg::TibeOmegaReply { seq, pool, omega_wire_hex } => self.on_tibe_omega(c, from, seq, pool, &omega_wire_hex),

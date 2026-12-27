@@ -861,6 +861,16 @@ fn two_gear_retained_producers() {
     scenario::drive::<Storm<true>>(Family::Producers, scenario::kept(Family::Producers));
 }
 
+/// On the public network's stakes the member with the least cannot reach anybody from the start, and another gives false keys. The first who asks for a ticket waits until the others have signed that the
+/// member is silent. From then on tickets are sealed to the four that are left, of whom three open an envelope without the liar.
+#[test]
+fn envelopes_go_on_without_the_last_member() {
+    let away: Scenario = serde_json::from_str(include_str!("the_last_is_away.json")).unwrap();
+    let told = scenario::drive::<Storm>(Family::Producers, vec![away]);
+    // A payment is signed for one slot of the ledger, and a block that comes between takes that of one of them.
+    assert!(told["envelopes"] == 4 && told["envelopes that ran"] >= 2, "{told:?}");
+}
+
 /// Scenarios that nobody has seen: others for every change of the code. One that fails goes into `../netsim/kept.tsv` with what mends it.
 #[test]
 fn some_that_nobody_has_seen() {

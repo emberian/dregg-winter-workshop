@@ -857,7 +857,7 @@ fn first_without(s: &Sim) -> Value {
 
 /// A member goes away inside an epoch. The sequencer has the members' keys of its next 32 tickets, and those are given. Whoever asks for one more waits for the member, and is told so after a minute;
 /// `/status` says for whom from the first moment. All that needs no ticket goes on. What was sealed before is opened by the three that are there, and when the member is back tickets are given again,
-/// sealed to all four. No batch says that the member is silent: the members would refuse it once the member has answered them, and nothing would be locked after it.
+/// sealed to all four. Of four members none is dropped: three open an envelope, and one of the three that would be left may lie ([`solana_squared_node::tickets::bears`]).
 #[test]
 fn a_member_that_goes_away_inside_an_epoch_keeps_tickets_waiting_and_nothing_else() {
     let c = cluster_with((4, 1), |o| o.tickets = 256, |_| ());
@@ -901,11 +901,10 @@ fn a_member_that_answers_the_others_is_not_dropped() {
     assert!(gave.len() >= 3 && paid, "{gave:?}");
 }
 
-/// What a batch's maker says of a member's keys is not believed: a member votes for a batch that drops another only when it has asked that one itself and was not answered. A batch that
-/// drops a member that is up gets no vote, at the first try or later, and the one that it would drop votes for no such batch. One that drops a member that is away gets the others'
-/// votes, once they have asked.
+/// What a batch's maker says of a member's keys alone drops nobody, and stops nothing: the members vote for the batch as for any other, since its word is nothing without theirs
+/// ([`solana_squared_node::book::PublicPart::silent_words`]).
 #[test]
-fn a_makers_word_drops_no_member_that_is_up() {
+fn a_makers_word_alone_drops_nobody_and_stops_nothing() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 67, 0, None);
     s.until("a first batch", 30_000, |s| s.open().is_some());
@@ -915,17 +914,8 @@ fn a_makers_word_drops_no_member_that_is_up() {
     let slot = s.slot() + 4;
     s.down(SEQ, false);
     let (before, _) = s.last_lock();
-    let seq = before.lane.seq + 1;
-    let without = |slot: u64, seat: u32| PublicPart { slot, tickets_without: Some((tickets::SLAB, 200, seat)), ..PublicPart::default() };
-    // Member 1 is up. Nobody has asked it yet, and then all have its key.
-    assert_eq!(s.prevotes(&before, seq, &without(slot, 1), true), 0, "a member was dropped by a maker's word alone");
-    s.run(3_000);
-    assert_eq!(s.prevotes(&before, seq, &without(slot + 1, 1), true), 0, "a member that answers was dropped");
-    // Member 2 is away. The others ask it, are not answered, and then vote: it is one that its slab can do without.
-    s.down(PeerId::Committee(2), false);
-    assert_eq!(s.prevotes(&before, seq, &without(slot + 2, 2), true), 0, "a member was dropped before anybody asked it");
-    s.run(3_000);
-    assert_eq!(s.prevotes(&before, seq, &without(slot + 3, 2), true), 3);
+    let says = PublicPart { slot, tickets_without: Some((tickets::SLAB, 200, 1)), silent_words: vec![(0, hex::encode([7; 64])), (2, String::new()), (9, hex::encode([7; 64]))], ..PublicPart::default() };
+    assert_eq!(s.prevotes(&before, before.lane.seq + 1, &says, true), 4);
 }
 
 /// Epochs of twelve batches after a first of three: the members register the first slab of an epoch from the fifth batch of the one before.

@@ -41,14 +41,15 @@ Five things are stated, for a committee of any numbers.
 5. **A slab's further tickets go on without a seat that is silent** (`only_a_silent_seat_is_dropped`,
    `a_seat_that_answers_is_not_dropped`, `an_envelope_of_the_current_seats_opens`). Whoever seals needs a public key of
    every seat that the envelope is for, so a seat that sends none would stop every ticket. A batch may drop such a seat
-   from the slab's further tickets. The members vote for that batch only when they asked the seat themselves and were
-   not answered: then the dropped seats are among the `f` that fail, an envelope for the seats that are left is opened
+   from the slab's further tickets, with the signed words of members that asked the seat themselves and were not
+   answered (`SilentSeat`, by stake). Here `voted` are those members: then the dropped seats are among the `f` that
+   fail, an envelope for the seats that are left is opened
    by the `n - f` that are up, and nobody drops a seat that answers.
    `tooth_a_makers_bare_word_thins_a_slab_to_the_corrupt` is the same without the members' check.
 
 Rust: `solana-squared-node`, `tickets` (`SlabKeys`, `Later`, `Stock`, `Keys::forget`, `Tickets::seats`,
-`Tickets::sealed_to`), `book::Seats` (`wanted`, `take_slabs`, `drops`) and, for the members' check of section 5,
-`core::committee` (`Seat::is_silent`, asked of in `may_take`).
+`Tickets::sealed_to`), `book::Seats` (`wanted`, `take_slabs`, `drops`), and for the words of section 5
+`tickets::silent_word`, which a member signs in `core::committee` (`Seat::asks_for`).
 -/
 
 namespace PanZk.Zkvm.EpochKeyReplenishment
@@ -654,7 +655,7 @@ theorem cnt_none : ∀ (n : Nat) (s : Nat → Bool), (∀ i, i < n → s i = fal
 
 /-- **Only a seat that is silent is dropped.** A batch that drops a seat is locked by `n - f` voters, of whom `f` at
 the most are corrupt, `3 f + 1 ≤ n`. A voter that is not corrupt votes for it only when it lacks the key that the maker
-says it lacks: it has asked the seat itself, and waited (Rust `Seat::is_silent`). Then `f + 1` honest voters were
+says it lacks: it has asked the seat itself, and waited (Rust `Seat::asks_for`). Then `f + 1` honest voters were
 not answered. -/
 theorem only_a_silent_seat_is_dropped {n f : Nat} (size : 3 * f + 1 ≤ n) (corrupt voted lacks : Nat → Bool)
     (few : cnt n corrupt ≤ f) (locked : n - f ≤ cnt n voted)

@@ -1528,14 +1528,39 @@ impl Seats {
         all.into_iter().filter(|i| self.without.get(&slab).is_none_or(|d| !d.contains(i))).collect()
     }
 
-    /// Whether the batch `seq` takes its maker's word that it has no key of `seat` for the ticket `ticket` of `slab`: tickets of the slab are given, it is of the batch's epoch, the seat is
-    /// one that its tickets are sealed to, and those that are left open an envelope ([`tickets::suffice`]). What it says of the seat is for the members to check before they vote
-    /// (`core::committee`, `may_take`): the state takes what a quorum locked.
-    pub fn drops(&self, env: &Env, seq: u64, (slab, ticket, seat): (u32, u32, u32)) -> bool {
+    /// Whether a batch `seq` can drop `seat` from `slab`, by its word for the ticket `ticket`: tickets of the slab are given, it is of the batch's epoch, the seat is one that its tickets are sealed to, and
+    /// those that are left can lease a ticket and open an envelope, whoever of them lies ([`tickets::bears`]).
+    pub fn can_drop(&self, env: &Env, seq: u64, (slab, ticket, seat): (u32, u32, u32)) -> bool {
         let now = env.shares.epoch_of(seq);
-        let of_now = if slab == tickets::SLAB { env.roster.epoch == now } else { self.slabs.get(&slab).is_some_and(|s| s.epoch == now) };
-        let seats = self.seats_of(env, slab);
-        env.slab_tickets != 0 && of_now && self.is_made(slab) && ticket < env.slab_tickets && seats.contains(&seat) && self.suffice_for(env, now, seats.into_iter().filter(|i| *i != seat))
+        let mut left = self.seats_of(env, slab);
+        let sealed_to = left.contains(&seat);
+        left.retain(|i| *i != seat);
+        env.slab_tickets != 0 && self.epoch_of_slab(env, slab) == Some(now) && self.is_made(slab) && ticket < env.slab_tickets && sealed_to
+            && tickets::bears(&self.roster(env, now), &self.stakes_of(env, now).0, &left) && self.suffice_for(env, now, left.into_iter())
+    }
+
+    /// Whether the batch `seq` drops the seat of `word`: it can, and members with more than two thirds of the stake, or as many as open an envelope where they have a vote each, signed that the seat did
+    /// not answer them. A seat that answers is dropped by no maker, whoever helps it (Lean `SilentSeat.a_seat_that_answers_has_no_good_claim`), and no vote hangs on what a member knows of the seat by then.
+    pub fn drops(&self, env: &Env, seq: u64, word: (u32, u32, u32), by: &[(u32, String)]) -> bool {
+        by.len() <= MAX_MEMBERS && self.can_drop(env, seq, word) && {
+            let good: BTreeSet<u32> = by.iter().filter(|(i, s)| hex::decode(s).ok().and_then(|s| s.try_into().ok()).is_some_and(|s| self.is_silent_word(env, word, *i, &s))).map(|x| x.0).collect();
+            self.are_enough(env, word.0, good.into_iter())
+        }
+    }
+
+    /// Whether the words of the members `by` are enough to drop a seat from `slab`.
+    pub fn are_enough(&self, env: &Env, slab: u32, by: impl Iterator<Item = u32>) -> bool {
+        self.epoch_of_slab(env, slab).is_some_and(|e| self.suffice_for(env, e, by))
+    }
+
+    /// Whether `signature` is the member's that has the seat `member` in the slab's epoch, of its word that the seat of `word` did not answer it. A seat says nothing of itself.
+    pub fn is_silent_word(&self, env: &Env, (slab, ticket, seat): (u32, u32, u32), member: u32, signature: &[u8; 64]) -> bool {
+        let Some(epoch) = self.epoch_of_slab(env, slab).filter(|_| member != seat) else { return false };
+        self.members(env, epoch).get(member as usize).is_some_and(|k| signed_by(k, &tickets::silent_word(&env.instance, epoch, (slab, ticket), seat), signature))
+    }
+
+    fn epoch_of_slab(&self, env: &Env, slab: u32) -> Option<u64> {
+        if slab == tickets::SLAB { Some(env.roster.epoch) } else { self.slabs.get(&slab).map(|s| s.epoch) }
     }
 
     /// Whether the seats `seats` open an envelope of a slab of `epoch`: no slab is made of fewer, and none goes on with fewer.
@@ -1615,7 +1640,7 @@ impl Seats {
     /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over. A slab is made when every member has
     /// registered it. One that as many have as open an envelope is made without the others when its epoch runs or begins with the next batch, [`GRACE`] batches after the last of those words at
     /// the earliest: nobody who is away keeps the others from sealing, and whoever is up has had the time.
-    pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[String], given: Option<(u32, u32)>, without: Option<(u32, u32, u32)>) {
+    pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[String], given: Option<(u32, u32)>, without: Option<((u32, u32, u32), &[(u32, String)])>) {
         for w in words.iter().take(2 * MAX_MEMBERS) {
             let Some((b, k)) = hex::decode(w).ok().and_then(|b| SlabKeys::from_bytes(&b).map(|k| (b, k))) else { continue };
             if self.takes_slab(env, seq, &k) {
@@ -1649,8 +1674,8 @@ impl Seats {
             let had = self.given.entry(slab).or_default();
             *had = (*had).max(n.min(env.slab_tickets));
         }
-        // Its word of a seat whose keys it does not have: the slab's further tickets are without that seat.
-        if let Some(w) = without.filter(|w| self.drops(env, seq, *w)) {
+        // A seat that did not answer a quorum: the slab's further tickets are without it.
+        if let Some((w, _)) = without.filter(|(w, by)| self.drops(env, seq, *w, by)) {
             self.without.entry(w.0).or_default().insert(w.2);
         }
         // Those of the epoch before stay, as the members' keys do.
@@ -2469,10 +2494,13 @@ pub struct PublicPart {
     /// The slab that the maker of this batch gives tickets of, and how far it has come in it: by this the members make the next one in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tickets_given: Option<(u32, u32)>,
-    /// A seat whose key of a ticket the maker of this batch does not have, though it asked for it: the slab, the ticket and the seat. The slab's further tickets are sealed without that seat
-    /// ([`Seats::drops`]). A member votes for the batch only if it is not that seat, asked it for the key itself, and was not given it either: so no maker drops a seat that answers.
+    /// A seat that sends no key of a ticket: the slab, the ticket and the seat. The slab's further tickets are sealed without that seat, if `silent_words` are enough ([`Seats::drops`]; Lean `SilentSeat.Good`).
+    /// Everybody who reads the batch finds the same of that, whatever the seat did since. Without enough words it says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tickets_without: Option<(u32, u32, u32)>,
+    /// The members that this seat did not answer, each with its signature of that ([`tickets::silent_word`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent_words: Vec<(u32, String)>,
     /// The tables of stakes that its actions write in the instance's book, each with its epoch (`Weights` in hex). Who votes for the batch compares them with L1 first: once
     /// it is locked everybody takes them from here, or two nodes that see L1 at two moments would make two batches of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2525,6 +2553,8 @@ pub(crate) struct PublicView<'a, Items> {
     tickets_given: Option<(u32, u32)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tickets_without: Option<(u32, u32, u32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    silent_words: &'a Vec<(u32, String)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tables: &'a Vec<(u64, String)>,
     #[serde(skip_serializing_if = "<[u32]>::is_empty")]
@@ -2610,12 +2640,12 @@ impl PublicPart {
 
     pub(crate) fn with_items<Items>(&self, items: Items) -> PublicView<'_, Items> {
         let Self {
-            slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, slot_window, step_keys, tickets_given, tickets_without, tables, flow_items, open_tickets,
+            slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, slot_window, step_keys, tickets_given, tickets_without, silent_words, tables, flow_items, open_tickets,
             flow_shares_hex, flow_paid_hex, opened_ggm_hex,
         } = self;
         PublicView {
             slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys,
-            tickets_given: *tickets_given, tickets_without: *tickets_without, tables, flow_items, open_tickets, flow_shares_hex, flow_paid_hex: flow_paid_hex.as_deref(), opened_ggm_hex,
+            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_paid_hex: flow_paid_hex.as_deref(), opened_ggm_hex,
         }
     }
 
@@ -6146,7 +6176,7 @@ fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, 
     state.seats.give(env, pre.seq, &public.seats);
     state.seats.take(env, pre.seq, &public.keys);
     state.seats.take_steps(env, pre.seq, &public.step_keys);
-    state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given, public.tickets_without);
+    state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given, public.tickets_without.map(|w| (w, &public.silent_words[..])));
     state.seats.take_window(public.slot_window.as_ref());
     state.made = if idle.orders.is_empty() {
         script.follows_public(&pre.made, h, flow, Some(public.with_items(&public.items)))
@@ -8496,6 +8526,32 @@ mod tests {
         }).unwrap();
         assert!(!made.manifest.genesis_pool.as_ref().unwrap().shown_to_l1);
         made
+    }
+
+    /// The last of the public network's members is dropped from a slab by the signed words of members with more than two thirds of the stake that it did not answer them, and by nothing less: not by its own
+    /// word, nor by words of another ticket, of another seat, of another network, or that somebody else signed. A member that the others would not bear to lose is dropped by no words at all.
+    #[test]
+    fn a_seat_is_dropped_by_the_words_of_a_quorum_and_by_nothing_less() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, producers: vec![30, 25, 20, 15, 10], ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let env = Env::new(&made.manifest, None, &dir.path().join("env")).unwrap();
+        let s = DeskState::genesis(&env, &made.manifest).unwrap().seats;
+        let keys: Vec<SigningKey> = (0..5).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+        let (word, epoch) = ((tickets::SLAB, 7, 4), env.roster.epoch);
+        let says = |by: usize, of: (u32, u32, u32), instance: &[u8; 32]| hex::encode(keys[by].sign(&tickets::silent_word(instance, epoch, (of.0, of.1), of.2)).to_bytes());
+        let of = |who: &[usize], w| who.iter().map(|i| (*i as u32, says(*i, w, &env.instance))).collect::<Vec<_>>();
+        let drops = |by: &[(u32, String)]| s.drops(&env, 0, word, by);
+        assert!(drops(&of(&[0, 1, 2], word)) && drops(&of(&[0, 1, 3], word)) && drops(&of(&[0, 1, 2, 3], word)));
+        // 65, and 60 of 100.
+        assert!(!drops(&of(&[0, 2, 3], word)) && !drops(&of(&[1, 2, 3], word)) && !drops(&[]));
+        assert!(!drops(&of(&[0, 1, 4], word)), "a seat's word of itself");
+        assert!(!drops(&of(&[0, 1, 2], (tickets::SLAB, 8, 4))) && !drops(&of(&[0, 1, 2], (tickets::SLAB, 7, 3))));
+        let two = of(&[0, 1], word);
+        let and = |x: (u32, String)| [two.clone(), vec![x]].concat();
+        assert!(!drops(&and((2, says(2, word, &[9; 32])))) && !drops(&and((2, says(3, word, &env.instance)))) && !drops(&and(two[1].clone())));
+        // The one with 15: two of the others may lie, and then two are left where three open.
+        let fourth = (tickets::SLAB, 7, 3);
+        assert!(!s.drops(&env, 0, fourth, &of(&[0, 1, 2, 4], fourth)));
     }
 
     /// **Nobody is read by the difference of two sums.** Alice and Bob trade at the pool's own price, their sum is opened and nobody is paid. Both offer the same note again, unchanged, and Carol comes in.

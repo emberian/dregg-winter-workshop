@@ -3502,6 +3502,14 @@ pub enum WireMsg {
         ticket: u32,
         owner_hex: String,
     },
+    /// A member's word that the seat `seat` has not sent it its key of the ticket ([`crate::tickets::silent_word`]), for a maker of batches that asked it for that key.
+    SeatSilent {
+        slab: u32,
+        ticket: u32,
+        seat: u32,
+        member: u32,
+        signature_hex: String,
+    },
     /// The member's signature of that ([`panzk_zkvm::solana_squared::slot_encrypt::TicketName::lease_word`]).
     TicketLeased {
         #[serde(default)]
