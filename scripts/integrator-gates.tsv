@@ -1283,3 +1283,4 @@ lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	continuous_1024_tibe_se
 lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	proof_settled_multi_seat_tibe_on_l1	heavy	-	--exact --nocapture
 flow-over10-seats	solana-squared-node	lib	-	cli::tests::flow_ceremony_scales_over_10_seats_and_unequal_stake_seating	light	-	--exact --nocapture
 dynamic-seats	path:dreggference/web/wallet-ext/wallet-wasm	test:roster_walk	-	stake_weighted_walk_grows_4_to_7_to_16_to_28_and_shrinks_7_to_5_with_passive_stake	light	-	--exact
+rvcfg-ports	panzk-zkvm	lib	-	solana_squared::step::span::recursive::mosaic::rv_cfg::tests::merkle_tree_and_leaf_tags_consistent	light	-	-

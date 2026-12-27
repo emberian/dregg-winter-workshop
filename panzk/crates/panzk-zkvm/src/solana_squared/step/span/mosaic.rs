@@ -16,6 +16,9 @@
 //!
 //! Like other transparent children, the call is visible to the maker of the span.
 
+#[path = "rv_cfg.rs"]
+pub mod rv_cfg;
+
 use crate::sem_vm::{SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
 use crate::solana_squared::step::{
     FUEL, LIMIT, Moves, Root, StepError, chain_from,
