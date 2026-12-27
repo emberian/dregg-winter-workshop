@@ -109,6 +109,8 @@ VK_CACHE_DIR="${DSIG_VULKAN_CACHE_DIR:-}"
 VK_DRIVER_FILES_VAL="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/radeon_icd.x86_64.json}"
 PROVER_THREADS="${DSIG_THREADS:-6}"
 RAYON_THREADS="${RAYON_NUM_THREADS:-6}"
+# The front copies answers of up to 7 MB on a thread for each processor. glibc gives each thread 64 MB of its own to keep, which on 48 threads is more than the unit's 2 GB.
+FRONT_ENV="MALLOC_ARENA_MAX=4"
 NODE_MEMORY_MAX="${SSQ_NODE_MEMORY_MAX:-8G}"
 PROVER_MEMORY_MAX="${SSQ_PROVER_MEMORY_MAX:-16G}"
 
@@ -1113,7 +1115,7 @@ cmd_stage() {
       --bind-addr "$STAGE_EXPLORER_ADDR"
 
   run_cmd systemd-run --user -q --unit=ssqnew-front \
-    -p "MemoryMax=2G" -p "UMask=0077" -p "NoNewPrivileges=true" \
+    -p "Environment=$FRONT_ENV" -p "MemoryMax=2G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "StandardOutput=append:$NET_DIR/logs/front.log" \
     -p "StandardError=append:$NET_DIR/logs/front.log" \
     "$BIN" front --config "$NET_DIR/front-stage.toml"
@@ -1324,6 +1326,7 @@ StartLimitIntervalSec=0
 Type=exec
 EOF
   if [[ "$env" == 1 ]]; then printf 'EnvironmentFile=%s/net-fi/node.env\n' "$DEPLOY_DIR"; fi
+  if [[ "$name" == front ]]; then printf 'Environment=%s\n' "$FRONT_ENV"; fi
   cat <<EOF
 ExecStart=${DEPLOY_DIR}/bin/current/solana-squared $*
 Restart=always
