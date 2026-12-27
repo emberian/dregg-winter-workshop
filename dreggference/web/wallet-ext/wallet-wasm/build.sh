@@ -27,9 +27,14 @@ trap 'rm -rf "$WORK"' EXIT
 for e in memory ssq_alloc ssq_free ssq_open ssq_open_prf ssq_lock ssq_call ssq_job; do printf '{"name":"%s","export":"%s","root":true}\n' "$e" "$e"; done | paste -sd, - | sed 's/.*/[&]/' > "$WORK/interface.json"
 # shellcheck disable=SC2086
 wasm-metadce $FEATURES -f "$WORK/interface.json" "$LINKED" -o "$WORK/wallet.wasm" > /dev/null
-# -O1 retains repeated instruction sequences that pack better under Brotli.
+# Run -O1 twice to clean up after dead code removal. Skipping simplify-locals
+# preserves more repeated instruction sequences for Brotli.
 # shellcheck disable=SC2086
-wasm-opt $FEATURES --zero-filled-memory --memory-packing -O1 --simplify-globals-optimizing --dae-optimizing "$WORK/wallet.wasm" -o "$OUT/wallet.wasm"
+wasm-opt $FEATURES --zero-filled-memory --memory-packing --skip-pass=simplify-locals -O1 -O1 --simplify-globals-optimizing --dae-optimizing "$WORK/wallet.wasm" -o "$WORK/optimized.wasm"
+# Sort by the temporary names, letting Binaryen update all function references.
+node order-functions.mjs "$WORK/optimized.wasm" "$WORK/named.wasm"
+# shellcheck disable=SC2086
+wasm-opt $FEATURES --reorder-functions-by-name --strip-debug "$WORK/named.wasm" -o "$OUT/wallet.wasm"
 SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
 # Use the same window and length hint as scripts/pack.mjs. The production
 # build also checks the actual .br payload and its decompressed contents.
