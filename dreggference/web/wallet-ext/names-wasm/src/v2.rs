@@ -203,7 +203,8 @@ impl BoundFrameInput {
         let meta_slot: u64 = self.meta_slot.parse().map_err(|_| BAD)?;
         let mail_count: u64 = self.mail_count.parse().map_err(|_| BAD)?;
         let grace_slots: u64 = self.grace_slots.parse().map_err(|_| BAD)?;
-        if pre_slot != meta_slot {
+        // The slot of the last edit: the clock of the directory goes on in batches that change no record.
+        if meta_slot > pre_slot {
             return Err(BAD.into());
         }
         let g = dsig_field::keccak::digest50_to_words(&gap_root);

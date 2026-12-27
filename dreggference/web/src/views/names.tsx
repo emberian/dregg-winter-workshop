@@ -71,24 +71,32 @@ export function YourName(p: { chain: Chain; session: Session }) {
   const [challenge, setChallenge] = createSignal(""), [progress, setProgress] = createSignal("");
   const [saved, setSaved] = createSignal<Recovery[]>([]);
   const [alternative, setAlternative] = createSignal<{ upload: Upload; vault: string }>();
-  let active = true, resume: ((ok: boolean) => void) | undefined;
-  onCleanup(() => { active = false; resume?.(false); });
+  let active = true, resume: ((ok: boolean) => void) | undefined, again: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => { active = false; clearTimeout(again); resume?.(false); });
+  // A node that has just taken a batch, or is busy, says to ask again: so this asks until it has the terms.
   const [price, { refetch }] = createResource(
     () => session.me() && p.chain.network() ? session.me()!.address + "/" + p.chain.network()!.vault + "/" + p.chain.network()!.instance : undefined,
-    async () => {
-      setSaved([]); setAlternative(undefined);
+    async (_, { refetching }) => {
+      clearTimeout(again);
+      if (!refetching) { setSaved([]); setAlternative(undefined); }
+      let quotes = false;
       try {
         const l = session.ledger(), wallet = l.wallet;
         const history = await wallet.lists().get("name-registrations");
         if (active && session.ledger() === l && Array.isArray(history)) setSaved(history);
         if (!wallet.directoryQuote) throw new Error("Open the embedded wallet to register a lease.");
+        quotes = true;
         return await wallet.directoryQuote();
-      } catch (e) { return { error: said(e) }; }
+      } catch (e) {
+        if (active && quotes) again = setTimeout(() => void refetch(), 3000);
+        return { error: said(e) };
+      }
     });
   const quote = (): DirectoryQuote | undefined => {
     const q = price();
     return q && !("error" in q) ? q : undefined;
   };
+  const unread = () => { const q = price(); return q && "error" in q ? q.error : undefined; };
   const mode = () => registrationKind(name()), bare = () => mode() === "global_handle";
   const label = () => (bare() ? "@" + name().trim().replace(/^@/,"") : name().trim());
   const ready = () => bare() ? !!quote() && quote()!.lamports !== "0" : mode() !== "web_attested" || !!quote()?.web;
@@ -199,7 +207,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
         <Match when={mode() === "scoped_secret"}><p>Your wallet saves a private link. Anyone with the link can read the record. No global lease fee.</p></Match>
         <Match when={mode() === "web_attested" && ready()}><p>Publish a challenge on your profile to verify it. Your handle, site and profile response can become public. No global lease fee.</p></Match>
         <Match when={price.loading}><p>Checking the directory…</p></Match>
-        <Match when={!ready()}><p class="fine">{bare() ? "Paid leases" : "Verified profiles"} are unavailable on this connection.</p>
+        <Match when={!ready()}><p class="fine">{bare() ? "Paid leases" : "Verified profiles"} are unavailable on this connection.{unread() ? ` ${unread()}` : ""}</p>
           <button type="button" onClick={() => void refetch()}>Check again</button></Match>
       </Switch>
       <Show when={challenge()} keyed>{text => <>

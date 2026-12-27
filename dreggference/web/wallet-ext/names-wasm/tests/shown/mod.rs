@@ -118,12 +118,18 @@ impl Network {
         hex::decode(serde_json::from_slice::<Value>(&signed).unwrap()["record"].as_str().unwrap()).unwrap()
     }
 
-    /// The directory of `records`, `slots` after the first.
+    /// The directory of `records`, `slots` after the last of them came.
     pub fn shows(&self, records: &[Vec<u8>], slots: u64) -> Shown {
+        self.shows_edited(records, slots, 0)
+    }
+
+    /// The same, by an account that dates the last edit `ahead` slots after it.
+    pub fn shows_edited(&self, records: &[Vec<u8>], slots: u64, ahead: u64) -> Shown {
         let scope = ledger::scope(&INSTANCE);
         let first = RecordServer::new(scope, EPOCH, Some(&self.setup.public), records).unwrap().descriptor;
         let mut pre: [u8; 397] = first[8 + DirectoryRoot::BYTES..][..397].try_into().unwrap();
-        let slot = u64::from_le_bytes(pre[381..389].try_into().unwrap()) + slots;
+        let edited = u64::from_le_bytes(pre[381..389].try_into().unwrap());
+        let (slot, edited) = (edited + slots, edited + ahead);
         pre[381..389].copy_from_slice(&slot.to_le_bytes());
         let server = RecordServer::from_account(scope, &pre, Some(&self.setup.public), records).unwrap();
         let pin = sha256(&server.descriptor);
@@ -132,7 +138,7 @@ impl Network {
         let ([g0, mut g1], [r0, mut r1]) = (wide(&pre[15..65].try_into().unwrap()), wide(&pre[65..115].try_into().unwrap()));
         (g1[3], r1[3]) = (next, count);
         let (mail, log) = ([0; 4], [0x31, 0x32, 0x33, 0x34]);
-        let meta = chain(&[g0, g1, r0, r1, words(&pre[281..313]), [slot, 0, 0, 0], mail, log]);
+        let meta = chain(&[g0, g1, r0, r1, words(&pre[281..313]), [edited, 0, 0, 0], mail, log]);
         let directory = compress(&words(&hash::<50>(&pre)[..32]), &meta);
         // The roster: who signs what the seats answer.
         let pk = dreggference_wire::mldsa44::MLDSA44_PK_LEN;
@@ -154,7 +160,7 @@ impl Network {
         let frame = json!({
             "directory": h(directory), "meta": h(meta), "studio": hex::encode(&studio[..32]), "doors": hex::encode(doors), "config": h(config),
             "authority": h(authority), "dirAuthority": h(dir_authority), "credShape": h(shape), "editPin": h(edit), "gatePin": h(gate), "studioPin": h(studio_pin),
-            "mailRoot": h(mail), "v2Chain": h(log), "liveCount": count.to_string(), "nextFree": next.to_string(), "metaSlot": slot.to_string(), "mailCount": "0",
+            "mailRoot": h(mail), "v2Chain": h(log), "liveCount": count.to_string(), "nextFree": next.to_string(), "metaSlot": edited.to_string(), "mailCount": "0",
             "treasury": hex::encode(treasury), "lamports": price.to_string(), "slots": most.to_string(), "graceSlots": grace.to_string(), "roster": h(chain(&roster)),
         });
         let said = json!({

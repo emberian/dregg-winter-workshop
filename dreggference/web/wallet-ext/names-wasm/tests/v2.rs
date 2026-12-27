@@ -472,6 +472,10 @@ fn a_snapshot_is_of_the_directory_that_the_account_commits_to() {
     assert!(call(&mut d, json!("finish"), &reply).is_err());
 
     // A later state, and then the one of before, which had a good certificate too.
+    let ahead = n.shows_edited(&[alice.clone()], 5, 6);
+    call(&mut d, json!("cancel"), &[]).unwrap();
+    d.call(&serde_json::to_vec(&json!({ "root": ahead.root })).unwrap(), &[]).unwrap();
+    assert!(call(&mut d, json!({ "terms": ahead.terms }), &n.params).is_err(), "an edit after the directory's own slot");
     let late = n.shows(&[alice], 5);
     n.takes(&mut d, &late);
     assert!(begins(&mut d, &s.pin, snapshot).is_err(), "the snapshot of before");
