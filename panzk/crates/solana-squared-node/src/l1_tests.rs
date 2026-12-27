@@ -285,7 +285,8 @@ fn a_proof_vault_over_http() {
     l.deposit(3_000_000, &solana_key(&B), Some([7; 32])).unwrap();
     let s = l.observe_vault().unwrap();
     let seen: Vec<_> = s.pending_deposits.iter().map(|d| (d.index, d.amount, d.to_entry().unwrap().of.to, d.back_pubkey)).collect();
-    assert_eq!(seen, [(0, 5_000_000, solana_key(&A), A), (1, 3_000_000, solana_key(&B), [7; 32])]);
+    let me = l.payer().unwrap().pubkey().to_bytes();
+    assert_eq!(seen, [(0, 5_000_000, solana_key(&A), me), (1, 3_000_000, solana_key(&B), [7; 32])]);
     assert_eq!(s.vault_lamports, s.rent_exempt_minimum + 8_000_000);
 
     // Three exits: one of less than an account's rent, to an account that is not there; and one for whoever settles the batch.
@@ -503,6 +504,27 @@ fn a_stake_leaves_a_frozen_vault() {
     ops::has_room(&l, &[0xD1; 32], small).unwrap();
     l.execute_action(&back).unwrap();
     assert_eq!(l.balance(&[0xD1; 32]).unwrap(), least + small);
+}
+
+/// A deposit that names nobody to have it back, and that no batch took before the vault froze, goes back to who paid, and not to the account it was for: that one may be under one-time keys, and then nobody
+/// signs for its address on Solana.
+#[test]
+fn a_deposit_that_no_batch_took_goes_back_to_who_paid() {
+    let n = net();
+    let l = n.open();
+    let me = l.payer().unwrap().pubkey().to_bytes();
+    l.deposit(5_000_000, &solana_key(&A), None).unwrap();
+    l.warp_slots(n.manifest.lease_slots + n.manifest.wind_slots + 1).unwrap();
+    l.execute_action(&L1Action::WindOut).unwrap();
+
+    let (had, held) = (l.balance(&me).unwrap(), l.observe_vault().unwrap().vault_lamports);
+    refused(l.execute_action(&L1Action::ReclaimDeposit { index: 0, recipient: A }), STATE);
+    l.execute_action(&L1Action::ReclaimDeposit { index: 0, recipient: me }).unwrap();
+    let s = l.observe_vault().unwrap();
+    assert_eq!((held - s.vault_lamports, s.reclaimed, s.pending_deposits.len()), (5_000_000, 5_000_000, 0));
+    assert_eq!(l.balance(&A).unwrap(), 0);
+    // The record's rent is the payer's too, and more than the calls cost.
+    assert!(l.balance(&me).unwrap() > had + 5_000_000);
 }
 
 /// What a client that is not ours may ask, and what it is told.
