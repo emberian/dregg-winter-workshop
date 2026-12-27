@@ -71,6 +71,7 @@ use oblivious_naming::DirectoryRoot;
 
 #[path = "peer_frame.rs"]
 mod frame;
+pub use frame::Receiver;
 #[path = "flow_collection.rs"]
 mod flow_collection;
 

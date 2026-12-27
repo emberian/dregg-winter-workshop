@@ -406,7 +406,7 @@ impl Sim {
         }
         for _ in 0..1 + u64::from(self.below(100) < self.twice) {
             let reaches = self.now + 1 + self.weather.slowness(to) + self.below(self.delay.unwrap_or(20 + 4 * self.lost));
-            let when = self.weather.read(to, reaches, body.len());
+            let when = self.weather.read((from, to), reaches, &msg, body.len());
             self.at(when, Event::Packet { from, to, msg: msg.clone() });
         }
     }

@@ -547,6 +547,8 @@ pub struct Weather {
     /// Bytes that a node reads in a millisecond (0: any number), and until when each is at what it was sent before.
     reads: u64,
     busy: BTreeMap<PeerId, u64>,
+    /// The orders that each has, which nobody sends it again.
+    has: BTreeMap<PeerId, solana_squared_node::net::Receiver>,
 }
 
 /// What becomes of one transaction.
@@ -578,11 +580,12 @@ impl Weather {
         self.slow.iter().filter(|s| s.2 > self.now && s.0.contains(&p)).map(|s| s.1).max().unwrap_or(0)
     }
 
-    /// When `to` has read a message of `bytes` that reaches it at `at`: after all that it was sent before. A node that starts again reads nothing of before ([`Weather::starts`]).
-    pub fn read(&mut self, to: PeerId, at: u64, bytes: usize) -> u64 {
+    /// When `to` has read the message `msg` of `from`, of `bytes` as JSON, that reaches it at `at`: as the daemons send it, and after all that it was sent before. A node that starts again reads nothing of before ([`Weather::starts`]).
+    pub fn read(&mut self, (from, to): (PeerId, PeerId), at: u64, msg: &WireMsg, bytes: usize) -> u64 {
         if self.reads == 0 {
             return at;
         }
+        let bytes = self.has.entry(to).or_default().is_sent(from, msg).unwrap_or(bytes);
         let done = at.max(self.busy.get(&to).copied().unwrap_or(0)) + bytes as u64 / self.reads;
         self.busy.insert(to, done);
         done
@@ -592,6 +595,7 @@ impl Weather {
     pub fn starts(&mut self, p: PeerId, now: u64) {
         self.born.insert(p, now);
         self.busy.remove(&p);
+        self.has.remove(&p);
     }
 
     /// The longest that somebody takes for a message of `bytes`.
@@ -609,15 +613,11 @@ impl Weather {
         self.slow.iter().filter(|s| s.2 > self.now).map(|s| s.1).max().unwrap_or(0)
     }
 
-    /// Nothing is in anybody's way from now on. The clocks stay as they are, and so does who is slow for good.
+    /// Nothing is in anybody's way from now on. The clocks stay as they are, and so does who is slow for good and how much a node reads in a second.
     pub fn clears(&mut self) {
         self.slow.retain(|s| s.2 >= ALWAYS);
         self.walls.clear();
         self.keeps.clear();
-        // Batches with private orders are megabytes, and are sent again before a node that takes four in a second has read the first: such a network need not go on (`docs/guide/consensus.md`, a block
-        // reaches everybody within four slots).
-        self.reads = 0;
-        self.busy.clear();
         self.behind.clear();
         (self.lost, self.unanswered, self.late) = (0, 0, 0);
     }

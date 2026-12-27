@@ -47,6 +47,24 @@ impl Cache {
     }
 }
 
+/// What a node has of the orders that others send by their digest, for whoever reckons how much it is sent: a simulator, which passes messages on as they are.
+#[derive(Default)]
+pub struct Receiver(Cache);
+
+impl Receiver {
+    /// The bytes that `msg` of `from` is to this node: its frame, and those of its orders that are not here. `None`: it goes as JSON.
+    pub fn is_sent(&mut self, from: PeerId, msg: &WireMsg) -> Option<usize> {
+        if !hot(msg) {
+            return None;
+        }
+        let first = encode(Some(from), vec![msg.clone()], Include::References).ok()?;
+        let Read::Missing(ids) = decode(&first, Some(from), &mut self.0)? else { return Some(first.len()) };
+        let whole = encode(Some(from), vec![msg.clone()], Include::Missing(&ids)).ok()?;
+        decode(&whole, Some(from), &mut self.0)?;
+        Some(first.len() + whole.len())
+    }
+}
+
 /// Serialize exactly the action that Draft publishes. The capability stays
 /// on the producer path and is never passed to a seat.
 pub(super) fn public_order(action: &mut MempoolAction) -> Option<Bytes> {

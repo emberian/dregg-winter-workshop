@@ -537,7 +537,7 @@ impl Sim {
         }
         for _ in 0..1 + u64::from(self.rng.percent(self.faults.double)) {
             let reaches = self.now + 1 + self.weather.slowness(to) + self.rng.below(self.faults.delay);
-            let when = self.weather.read(to, reaches, body.len());
+            let when = self.weather.read((from, to), reaches, &msg, body.len());
             self.at(when, Event::Packet { from, to, msg: msg.clone() });
         }
     }
