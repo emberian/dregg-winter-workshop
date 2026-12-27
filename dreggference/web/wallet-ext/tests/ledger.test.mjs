@@ -827,6 +827,50 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     await assert.rejects(ledger.trade(null, false, 100n, 50n), /Submission unconfirmed\..*up to slot \d+/);
     assert.equal(calls, 2, "restored wallet rotates key first, then approves order at the new nonce");
   }
+
+  // Two restored-wallet key rotations after TAKEN collisions on the first rotation do not exhaust
+  // the rotation budget, and `choice` resets to 0 once a key change lands.
+  {
+    const net = { batches: 2, state: { slot: "9" } };
+    const { wallet } = played(net);
+    wallet.network = async () => ({ ...network, proved: true, oneTime: true });
+    const choices = [];
+    let submitCalls = 0, landedChanges = 0;
+    wallet.approve = async req => {
+      choices.push(req.update.choice);
+      if (landedChanges < 2) {
+        return { auth: [], change: { account: h(32), next: "bb".repeat(32), auth: "cc".repeat(16) }, until: String(req.update.until) };
+      }
+      return { auth: ["ee".repeat(16)], change: null, until: String(req.update.until) };
+    };
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/markets") {
+        const m = baseMarkets({ pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
+        m.clmm.takersOnly = true;
+        return Response.json({ ok: m });
+      }
+      if (p === "/submit") {
+        submitCalls++;
+        if (submitCalls <= 2) return Response.json({ error: "another has the place of this key" }, { status: 400 });
+        landedChanges++;
+        net.batches++;
+        net.state.slot = String(Number(net.state.slot) + 1);
+        return Response.json({ ok: { seq: net.batches - 1, promised: true } });
+      }
+      if (p === "/market") {
+        net.batches++;
+        net.state.slot = String(Number(net.state.slot) + 1);
+        return Response.json({ ok: { paid: "123", proofMode: "l1_proof" } });
+      }
+      return baseFetch(url, init);
+    };
+    const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
+    const entry = await ledger.trade(null, false, 100n, 50n);
+    assert.equal(entry.detail, "Filled: 123 units of asset 1.");
+    assert.deepEqual(choices, ["0", "1", "2", "0", "0"], "TAKEN advances choice 0->1->2, then resets to 0 after each landed rotation");
+  }
 });
 
 test("takeName with v2 options gates directoryV2 proofMode and submits signed Op::Register to /names/v2/submit", async () => {

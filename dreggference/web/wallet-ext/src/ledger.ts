@@ -1358,8 +1358,8 @@ export class Ledger {
   async #tradeOneTime(node: Node, n: Network, venue: string, asset: string, sell: boolean, amount: bigint, least: bigint): Promise<{ paid: string; filled?: boolean; proof?: VenueProof }> {
     const { here } = await this.#pinned();
     const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
-    let choice = 0;
-    for (let tries = 1; ; tries++) {
+    let choice = 0, rotations = 0, retries = 0;
+    for (;;) {
       const a = await this.#mine(), until = BigInt((await node.next()).slot) + GOOD_FOR;
       const signed = await this.wallet.approve({
         update: {
@@ -1376,11 +1376,13 @@ export class Ledger {
           await this.#until(node, n, BigInt(seq));
         } catch (e) {
           if (TAKEN.test(said(e)) && ++choice < CHOICES) continue;
-          if (full(e) && tries < 4) { await this.#after(node, changeSlot); continue; }
+          if (full(e) && ++retries < 4) { await this.#after(node, changeSlot); continue; }
           throw e;
         }
+        choice = 0;
+        retries = 0;
         if (!signed.auth.length) {
-          if (tries < 4) continue;
+          if (++rotations < 4) continue;
           throw new Error("Could not sign the order after rotating the account key.");
         }
       }
