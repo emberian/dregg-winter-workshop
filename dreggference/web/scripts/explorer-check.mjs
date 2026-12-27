@@ -28,7 +28,11 @@ async function visit(name, viewport) {
     await box.press("Enter");
   };
 
-  const home = await read(""), settled = home.newest.find(b => b.settled && b.did.exits && b.did.payments) ?? home.newest.find(b => b.settled), b = await read("/batch/" + settled.seq);
+  // One in which somebody took lamports out: that transaction names an account. Those that clear private orders name none, and count as payments too.
+  const home = await read("");
+  let settled;
+  for (let rows = home.newest; !settled && rows.length; rows = rows.at(-1).seq > 0 ? (await read("/batches/" + rows.at(-1).seq)).batches : []) settled = rows.find(b => b.settled && b.did.exits);
+  const b = await read("/batch/" + (settled ?? home.newest.find(b => b.settled)).seq);
   await go("network/batches", "Batches");
   await page.locator(".batches tbody tr").first().waitFor();
   assert.ok(await page.locator(".batches tbody tr").count() >= home.newest.length);
