@@ -273,6 +273,43 @@ theorem Fine.item {s : L2State} (good : GoodLedger s.accounts) {l : List Paid} (
     · exact ⟨e, here, place⟩
     · exact h.there q m
 
+/-- **A payment out of an account that holds for others**: its record is under the root, it is of a key that nobody opens as its own (`holds`), and it has the lamports beside those of the shares before (`Room`). Whose the share is, and by what it
+is shown, is each kind's to say: whatever is paid out of such an account, for whatever reason, keeps `Fine`. -/
+theorem Fine.share (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.accounts) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) (r : root = rootOf H s) (hp : ∀ P ∈ pots, P.In H Q N holds Q' d s) {l : List Paid}
+    (f : Fine holds Q' d pots s l) {p : Paid} {i x m fl cm pt : Dg} (here : p.place = slotOf i) (inst : Opens H Q root (slotOf i) [i, x, m, fl, cm, pt]) (keyed : Keyed m) (holder : holds x) (own : ∀ k, inPot k p = none) (room : Room H Q root l p) :
+    Fine holds Q' d pots s (p :: l) := by
+  obtain ⟨e, he, ps, eq⟩ := opens_state nb good within asked (r ▸ inst)
+  have at_ : slot e.1 = p.place := ps.trans here.symm
+  obtain ⟨w, ew, hw⟩ : ∃ w, e.2 = .vk w ∧ nar w.vk = x := by
+    rcases e with ⟨j, a⟩
+    have tagged {y : Dg} (t : y.a = 1#64 ∨ y.a = 2#64 ∨ y.a = 3#64) : ¬ Keyed y := by rintro (u | u) <;> rw [u] at t <;> exact absurd t (by decide)
+    cases a with
+    | svm l t y => cases t with
+      | none => simp only [enc, List.cons.injEq] at eq; rw [← eq.2.2.1] at keyed; exact absurd keyed (tagged (.inl rfl))
+      | some t => obtain ⟨_, _⟩ := t; simp only [enc, List.cons.injEq] at eq; rw [← eq.2.2.1] at keyed; exact absurd keyed (tagged (.inr (.inl rfl)))
+    | mint l a n y => simp only [enc, List.cons.injEq] at eq; rw [← eq.2.2.1] at keyed; exact absurd keyed (tagged (.inr (.inr rfl)))
+    | vk w => simp only [enc, List.cons.injEq] at eq; exact ⟨w, rfl, eq.2.1⟩
+  have fit : out (places l) p.place + p.n ≤ lam e.2 := by
+    have t := room _ (by rw [here]; exact inst)
+    rw [← eq, lamportsOf_enc (good.accounts e he)] at t; exact t
+  refine ⟨fun P m => ?_, fun g hg no => ?_, fun q m => ?_⟩
+  · rw [gone_elsewhere (fun e' => ?_) (own _)]
+    · exact f.cover P m
+    · obtain ⟨g, hg, kg, w', ew', -, -, no⟩ := (hp P m).there
+      obtain rfl := one_at_place good.slots hg he (by rw [at_]; exact (by simp only [slot, kg] : slot g.1 = slotOf P.key).trans e'.symm)
+      rw [ew] at ew'; cases ew'
+      exact no (hw ▸ holder)
+  · by_cases same : slot e.1 = slot g.1
+    · obtain rfl := one_at_place good.slots he hg same
+      refine .inr (.inr ⟨⟨w, ew, hw ▸ holder⟩, ?_⟩)
+      simp only [places, List.map_cons, out, at_, ite_true] at fit ⊢; omega
+    · have o : out (places (p :: l)) (slot g.1) = out (places l) (slot g.1) := by simp only [places, List.map_cons, out, ← at_, same, ite_false, Nat.zero_add]
+      rw [o]
+      exact (f.others g hg no).imp id (Or.imp (fun z => ⟨List.mem_cons_of_mem _ z.1, z.2⟩) id)
+  · rcases List.mem_cons.1 m with rfl | m
+    · exact ⟨e, he, at_⟩
+    · exact f.there q m
+
 theorem one_pot : ∀ {pots : List Pot}, (pots.map (·.key)).Nodup → ∀ {P R : Pot}, P ∈ pots → R ∈ pots → P.key = R.key → P = R
   | X :: l, k, P, R, hP, hR, e => by
     simp only [List.map_cons, List.nodup_cons] at k
@@ -320,38 +357,7 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
       · have t := lamportsOf_enc (k := e.1) (good.accounts e he)
         rw [q] at t; simp only [lamportsOf, true_or, ite_true] at t; show l'.toNat ≤ _; omega
     | share i x m fl cm pt nm st k _ us q R _ here _ inst keyed holder nested opens shows_ some_ fits =>
-      replace here : place = slotOf i := here
-      obtain ⟨e, he, ps, eq⟩ := opens_state nb good within asked (r ▸ inst)
-      have at_ : slot e.1 = place := ps.trans here.symm
-      obtain ⟨w, ew, hw⟩ : ∃ w, e.2 = .vk w ∧ nar w.vk = x := by
-        rcases e with ⟨j, a⟩
-        have tagged {y : Dg} (t : y.a = 1#64 ∨ y.a = 2#64 ∨ y.a = 3#64) : ¬ Keyed y := by rintro (u | u) <;> rw [u] at t <;> exact absurd t (by decide)
-        cases a with
-        | svm l t y => cases t with
-          | none => simp only [enc, List.cons.injEq] at eq; rw [← eq.2.2.1] at keyed; exact absurd keyed (tagged (.inl rfl))
-          | some t => obtain ⟨_, _⟩ := t; simp only [enc, List.cons.injEq] at eq; rw [← eq.2.2.1] at keyed; exact absurd keyed (tagged (.inr (.inl rfl)))
-        | mint l a n y => simp only [enc, List.cons.injEq] at eq; rw [← eq.2.2.1] at keyed; exact absurd keyed (tagged (.inr (.inr rfl)))
-        | vk w => simp only [enc, List.cons.injEq] at eq; exact ⟨w, rfl, eq.2.1⟩
-      have fit : out (places l) place + n ≤ lam e.2 := by
-        have t := room trivial _ (by show Opens H Q root place _; rw [here]; exact inst)
-        rw [← eq, lamportsOf_enc (good.accounts e he)] at t; exact t
-      refine .inl ⟨fun P m => ?_, fun g hg no => ?_, fun q m => ?_⟩
-      · rw [gone_elsewhere (fun e' => ?_) rfl]
-        · exact f.cover P m
-        · obtain ⟨g, hg, kg, w', ew', -, -, no⟩ := (hp P m).there
-          obtain rfl := one_at_place good.slots hg he (by rw [at_]; exact (by simp only [slot, kg] : slot g.1 = slotOf P.key).trans e'.symm)
-          rw [ew] at ew'; cases ew'
-          exact no (hw ▸ holder)
-      · by_cases same : slot e.1 = slot g.1
-        · obtain rfl := one_at_place good.slots he hg same
-          refine .inr (.inr ⟨⟨w, ew, hw ▸ holder⟩, ?_⟩)
-          simp only [places, List.map_cons, out, at_, ite_true] at fit ⊢; omega
-        · have o : out (places (⟨.share nm k, place, to, n⟩ :: l)) (slot g.1) = out (places l) (slot g.1) := by simp only [places, List.map_cons, out, ← at_, same, ite_false, Nat.zero_add]
-          rw [o]
-          exact (f.others g hg no).imp id (Or.imp (fun z => ⟨List.mem_cons_of_mem _ z.1, z.2⟩) id)
-      · rcases List.mem_cons.1 m with rfl | m
-        · exact ⟨e, he, at_⟩
-        · exact f.there q m
+      exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | pot P mP i _ here _ _ pays some_ =>
       replace here : place = slotOf P.key := here
       obtain ⟨L, st⟩ := f.cover P mP
