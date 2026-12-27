@@ -23,7 +23,8 @@ const bin = resolve(process.argv[2] ?? "../../target/debug/solana-squared");
 const modules = process.argv[3] ?? "src/wasm";
 const scratch = process.env.FLOW_TEST_DIR ?? tmpdir();
 const shared = process.env.DEMO_NET_DIR;
-const base = Number(shared ? process.env.DEMO_BASE : process.env.FLOW_BASE_PORT ?? 22000 + (process.pid % 350) * 100);
+// Under 32768, from where Linux takes the ports of outgoing connections (as scripts/browser-network.mjs): a localnet of 96 ports ends below it.
+const base = Number(shared ? process.env.DEMO_BASE : process.env.FLOW_BASE_PORT ?? 22000 + (process.pid % 107) * 100);
 const url = "http://127.0.0.1:" + (base + 2), node = new Node(url);
 const bytes = await readFile(join(modules, "wallet.wasm"));
 const load = () => readFile(join(modules, "prover.wasm"));
