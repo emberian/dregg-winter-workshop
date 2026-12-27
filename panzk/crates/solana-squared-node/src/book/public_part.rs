@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use super::*;
+
+/// What a batch does in public. Its bytes are under the blind batch's `public` digest, which the committee locks.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PublicPart {
+    /// The slot of the ledger that the batch is the block of.
+    pub slot: u64,
+    /// The number of the first entry it takes from L1's queue.
+    #[serde(default)]
+    pub inbox: u64,
+    /// L1's next entries, each [`Entry::to_bytes`] in hex.
+    pub deposits: Vec<String>,
+    pub items: Vec<PublicItem>,
+    /// Prices of a byte, a bit and the margin, by which blind orders pay.
+    pub prices: [u64; 3],
+    /// The committee root and epoch key hash that the vault holds from the next batch on, in the batch that closes an epoch.
+    /// They are part of the inputs, so the committee that hands over seals them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<crate::l1::clean::Rotation>,
+    /// Members' keys of the epoch that comes, and of this one from who was late: [`encode_registration`](crate::wire::encode_registration) in hex.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    /// Seats that go to somebody else: [`Gift`] in hex.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<String>,
+    /// Members' words of their keys of the slabs of tickets that are to be next ([`SlabKeys`] in hex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slabs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_window: Option<crate::slots::windows::Plan>,
+    /// Members' words of their one-time keys for the vault's next epoch ([`NextKey`] in hex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_keys: Vec<String>,
+    /// The slab that the maker of this batch gives tickets of, and how far it has come in it: by this the members make the next one in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tickets_given: Option<(u32, u32)>,
+    /// A seat that sends no key of a ticket: the slab, the ticket and the seat. The slab's further tickets are sealed without that seat, if `silent_words` are enough ([`Seats::drops`]; Lean `SilentSeat.Good`).
+    /// Everybody who reads the batch finds the same of that, whatever the seat did since. Without enough words it says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tickets_without: Option<(u32, u32, u32)>,
+    /// The members that this seat did not answer, each with its signature of that ([`tickets::silent_word`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent_words: Vec<(u32, String)>,
+    /// The tables of stakes that its actions write in the instance's book, each with its epoch (`Weights` in hex). Who votes for the batch compares them with L1 first: once
+    /// it is locked everybody takes them from here, or two nodes that see L1 at two moments would make two batches of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<(u64, String)>,
+    /// The items that are orders of the flow curve and are summed, ascending: two or more, or none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_items: Vec<u32>,
+    /// The tickets whose off-chain envelopes are opened, each as one number ([`tickets::number`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_tickets: Vec<u64>,
+    /// The members' shares of the sum of those orders (`FlowBatchShare::to_bytes` in hex), given once the batch with all that is above was locked ([`Self::inputs`], [`Self::locked`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_shares_hex: Vec<String>,
+    /// Quorum-certified zero-depth-leak clamped price-only clearing (`ZeroLeakClearingCert::to_bytes` in hex), replacing `flow_shares_hex` in dark clearing mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_clearing_hex: Option<String>,
+    /// How the orders of the flow curve that clear in this batch are paid ([`FlowPaid::to_bytes`] in hex): two notes each, and the proof. Who makes the batch makes it, from the orders'
+    /// capabilities; everybody else checks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_paid_hex: Option<String>,
+    /// What the envelopes of those tickets hold (`SealedPayload::to_bytes` in hex), in their order; nothing for one that holds nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened_ggm_hex: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PUBLIC_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Same field order and omissions as PublicPart, borrowing the actions
+/// kept by a lock, the replay script, or the commitment to that script.
+#[derive(Serialize)]
+pub(crate) struct PublicView<'a, Items> {
+    slot: u64,
+    inbox: u64,
+    deposits: &'a [String],
+    items: Items,
+    prices: [u64; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotation: Option<crate::l1::clean::Rotation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    keys: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    seats: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    slabs: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot_window: &'a Option<crate::slots::windows::Plan>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    step_keys: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tickets_given: Option<(u32, u32)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tickets_without: Option<(u32, u32, u32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    silent_words: &'a Vec<(u32, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tables: &'a Vec<(u64, String)>,
+    #[serde(skip_serializing_if = "<[u32]>::is_empty")]
+    pub(super) flow_items: &'a [u32],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    open_tickets: &'a Vec<u64>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    pub(crate) flow_shares_hex: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) flow_clearing_hex: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) flow_paid_hex: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    opened_ggm_hex: &'a [String],
+}
+
+impl<Items: Serialize> PublicView<'_, Items> {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a public part is JSON")
+    }
+}
+
+impl PublicPart {
+    /// A successor is named only in the last batch of an epoch. Asked before a seat seals inputs, when a batch is made of them and when its script runs again.
+    pub(crate) fn check_rotation(&self, env: &Env, seq: u64) -> Result<(), String> {
+        let shares = env.seated.as_ref().map_or(&env.shares, |s| &s.shares);
+        if let Some(next) = self.rotation {
+            let following = seq.checked_add(1).ok_or("batch number exhausted")?;
+            if next.committee == [0; 32] || shares.epoch_of(seq) == shares.epoch_of(following) {
+                return Err("a committee rotation requires an epoch-closing batch and a nonzero successor".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a public part is JSON")
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
+        #[cfg(test)]
+        PUBLIC_READS.set(PUBLIC_READS.get() + 1);
+        serde_json::from_slice(b).map_err(|e| format!("a public part: {e}"))
+    }
+
+    pub fn digest(bytes: &[u8]) -> Digest {
+        digest50_framed(b"solana-squared.public-part/v1", &[bytes])
+    }
+
+    /// The digest that a batch names of the public part `bytes`: of its inputs, which the committee locks. What the lock opens of them comes after, and is beside them ([`crate::inputs`]).
+    pub fn locked(bytes: &[u8]) -> Result<Digest, String> {
+        let p = Self::from_bytes(bytes)?;
+        Ok(Self::digest(&p.locked_bytes(bytes)))
+    }
+
+    /// Preserve the original bytes until something opens. Afterwards the lock
+    /// names the canonical projection without the openings.
+    pub(crate) fn locked_bytes<'a>(&self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if self.opens() || self.flow_paid_hex.is_some() { self.inputs().into() } else { bytes.into() }
+    }
+
+    /// The orders that it sums, by their escrow notes.
+    pub fn summed(&self) -> Vec<Hash> {
+        self.flow_items.iter().filter_map(|i| intent_of(&self.items.get(*i as usize)?.action)).collect()
+    }
+
+    /// Whether it has something sealed, which the batch's lock opens.
+    pub fn sealed(&self) -> bool {
+        !self.flow_items.is_empty() || !self.open_tickets.is_empty()
+    }
+
+    /// Whether it opens something of its inputs.
+    pub fn opens(&self) -> bool {
+        !self.flow_shares_hex.is_empty() || self.flow_clearing_hex.is_some() || !self.opened_ggm_hex.is_empty()
+    }
+
+    /// All that the batch takes in, without what was opened of it and what follows from that: the bytes that the committee locks ([`crate::inputs`]).
+    pub fn inputs(&self) -> Vec<u8> {
+        let mut view = self.with_items(&self.items);
+        view.flow_shares_hex = &[];
+        view.flow_clearing_hex = None;
+        view.flow_paid_hex = None;
+        view.opened_ggm_hex = &[];
+        view.to_bytes()
+    }
+
+    pub(crate) fn with_items<Items>(&self, items: Items) -> PublicView<'_, Items> {
+        let Self {
+            slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, slot_window, step_keys, tickets_given, tickets_without, silent_words, tables, flow_items, open_tickets,
+            flow_shares_hex, flow_clearing_hex, flow_paid_hex, opened_ggm_hex,
+        } = self;
+        PublicView {
+            slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys,
+            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_deref(), flow_paid_hex: flow_paid_hex.as_deref(), opened_ggm_hex,
+        }
+    }
+
+    /// Only off-chain items can spend the roster's single-use tickets.
+    pub fn envelopes(&self) -> Result<Vec<SingleUseTicketEnvelope>, String> {
+        Ok(self.items.iter().filter_map(|i| envelope_of(&i.action)).collect())
+    }
+
+    pub fn entries(&self) -> Result<Vec<Entry>, String> {
+        self.deposits.iter().map(|d| Entry::from_bytes(&unhex("an entry", d)?).ok_or("an entry cut short".into())).collect()
+    }
+
+    pub fn tables(&self) -> Result<BTreeMap<u64, Weights>, String> {
+        self.tables.iter().map(|(e, t)| Ok((*e, Weights::from_bytes(&unhex("a table of stakes", t)?).ok_or("not a table of stakes")?))).collect()
+    }
+
+    pub(super) fn prices(&self) -> Prices {
+        let [byte, bit, margin] = self.prices;
+        Prices { byte, bit, margin }
+    }
+}
