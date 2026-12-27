@@ -854,6 +854,125 @@ fn litesvm_a_kept_vk_is_closed_by_nobody() {
     assert_eq!(after.data[VK_DIGEST..VK_PHASE], digest);
 }
 
+/// Seven banks of one row, `w[3r] & w[3r + 1] = w[3r + 2]`, and a flat one: a key whose check takes several calls.
+fn build_banked_slbc() -> (Vec<u8>, Vec<u64>) {
+    let and = || [SlbcLin::word(0), SlbcLin::word(1), SlbcLin::word(2)];
+    let bank = |b: u32| SlbcBlock { count: 2, idx_base: 0, refs: (0..3).map(|k| BlockRef::Affine { off: 6 * b + k, stride: 3 }).collect(), and_rows: vec![and()], reads: vec![] };
+    let c = SlbcBuilder { num_words: 42, pub_words: vec![2, 41], and_rows: vec![and()], blocks: (0..7).map(bank).collect(), ..Default::default() };
+    let w = (0..14u64).flat_map(|r| [r * 77 + 13, r * 31 + 7, (r * 77 + 13) & (r * 31 + 7)]).collect();
+    (c.encode(), w)
+}
+
+/// A key is slimmed when it is sealed and not before, by who sealed it, and once; one that is kept stays as it is whatever is asked of it.
+#[test]
+fn litesvm_a_key_is_slimmed_once_after_its_freeze_and_not_when_it_is_kept() {
+    let mut h = SvmHarness::new();
+    h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
+    let (slbc, w) = build_banked_slbc();
+    let payload = prove_slbc_for_sbf(&slbc, &[&w], &[3; 32]).unwrap().vk_payload;
+    let mut n = 0u32;
+    let mut call = |h: &mut SvmHarness, at: Address, data: Vec<u8>| {
+        n += 1;
+        let accounts = if data[0] == OP_INIT_VK { vec![h.signer(), rw(at), ro(SYSTEM)] } else { vec![h.signer(), rw(at)] };
+        h.send_with_cu(accounts, data, Some(1_400_000 - n)).0
+    };
+    let address = |h: &SvmHarness, salt: u8| Address::find_program_address(&[VK_SEED, h.writer.pubkey().as_ref(), &[salt; 32]], &PROGRAM).0;
+    let init = |salt: u8| [&[OP_INIT_VK][..], &[salt; 32], &(payload.len() as u32).to_le_bytes()].concat();
+    let sealed = |h: &mut SvmHarness, call: &mut dyn FnMut(&mut SvmHarness, Address, Vec<u8>) -> TransactionResult, salt: u8| {
+        let at = address(h, salt);
+        call(h, at, init(salt)).unwrap();
+        for (i, piece) in payload.chunks(MAX_CHUNK).enumerate() {
+            call(h, at, [&[OP_WRITE_VK][..], &((i * MAX_CHUNK) as u32).to_le_bytes(), piece].concat()).unwrap();
+        }
+        let mut phases = vec![];
+        loop {
+            let before = h.svm.get_account(&at).unwrap();
+            if before.data[VK_PHASE] == PHASE_FROZEN {
+                break;
+            }
+            phases.push(before.data[VK_PHASE]);
+            for op in [OP_SLIM_VK, OP_KEEP_VK] {
+                call(h, at, vec![op]).unwrap_err();
+            }
+            assert_eq!(h.svm.get_account(&at).unwrap(), before);
+            call(h, at, vec![OP_FREEZE_VK]).unwrap();
+        }
+        phases.dedup();
+        assert!(phases.len() > 1, "a key that is checked in one call: {phases:?}");
+        at
+    };
+    let stays = |h: &mut SvmHarness, call: &mut dyn FnMut(&mut SvmHarness, Address, Vec<u8>) -> TransactionResult, at: Address, all: Vec<Vec<u8>>| {
+        let before = h.svm.get_account(&at).unwrap();
+        for data in all {
+            let op = data[0];
+            assert!(call(h, at, data).is_err(), "instruction {op}");
+            assert_eq!(h.svm.get_account(&at).unwrap(), before, "instruction {op}");
+        }
+    };
+    let others = |salt: u8| vec![init(salt), [&[OP_WRITE_VK][..], &[0; 8]].concat(), [&[OP_WRITE_VK][..], &u32::MAX.to_le_bytes()].concat(), vec![OP_FREEZE_VK], vec![OP_CLOSE_STAGE], vec![OP_SHRINK_VERIFIED], vec![OP_FINALIZE_EPHEMERAL_CLOSE], [&[OP_WRITE_STAGE][..], &[0; 8]].concat()];
+
+    // Slimmed: nothing makes it whole again, and a second time takes nothing.
+    let a = sealed(&mut h, &mut call, 0xD1);
+    let whole = h.svm.get_account(&a).unwrap();
+    call(&mut h, a, vec![OP_SLIM_VK]).unwrap();
+    let slim = h.svm.get_account(&a).unwrap();
+    assert!(slim.data.len() < whole.data.len());
+    assert_eq!(slim.data[VK_WRITER..VK_TOTAL_LEN], whole.data[VK_WRITER..VK_TOTAL_LEN]);
+    stays(&mut h, &mut call, a, others(0xD1));
+    call(&mut h, a, vec![OP_SLIM_VK]).unwrap();
+    assert_eq!(h.svm.get_account(&a).unwrap(), slim);
+
+    // Kept: no instruction of the program changes it, also not one that could before.
+    for (salt, slim_first) in [(0xD1, true), (0xD2, false)] {
+        let at = if slim_first { a } else { sealed(&mut h, &mut call, salt) };
+        call(&mut h, at, vec![OP_KEEP_VK]).unwrap();
+        stays(&mut h, &mut call, at, [others(salt), vec![vec![OP_SLIM_VK], vec![OP_KEEP_VK], vec![OP_CLOSE_VK]]].concat());
+    }
+
+    // A circuit of the other format has no source to take out.
+    let (wprg, digest, _, _) = build_zklean_word_shout_circuit();
+    let (b, _, _) = h.upload_vk([0xD3; 32], &wprg);
+    stays(&mut h, &mut call, b, vec![vec![OP_SLIM_VK]]);
+    assert_eq!(h.svm.get_account(&b).unwrap().data[VK_DIGEST..VK_PHASE], digest);
+}
+
+/// The source of a key goes between two calls of a check, and the check ends as one under the whole key does, call by call.
+#[test]
+fn litesvm_a_key_is_slimmed_while_a_proof_is_checked() {
+    let mut h = SvmHarness::new();
+    h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
+    let (slbc, w) = build_slbc_v2_instance(false, 0xBEEF);
+    let out = prove_slbc_for_sbf(&slbc, &[&w], &[0x44; 32]).unwrap();
+    let p = &out.proved;
+    let (whole, _, _) = h.upload_vk([0xE1; 32], &out.vk_payload);
+    let (slim, _, _) = h.upload_vk([0xE2; 32], &out.vk_payload);
+    let stages = [(whole, 0xE3), (slim, 0xE4)].map(|(vk, salt)| {
+        let (at, _, _) = h.upload_stage_raw(vk, [salt; 32], p.statements_root, 1, p.security_tier, &p.proof_bytes);
+        h.freeze_stage(vk, at).unwrap();
+        at
+    });
+    for i in 0.. {
+        assert!(i < 200);
+        let [x, y] = stages.map(|at| h.svm.get_account(&at).unwrap().data);
+        assert!(x[STAGE_TIER..] == y[STAGE_TIER..], "call {i}");
+        if x[STAGE_PHASE] == PHASE_VERIFIED {
+            assert!(i > 3, "a check that was over before the source went");
+            break;
+        }
+        if i == 3 {
+            h.send_with_cu(vec![h.signer(), rw(slim)], vec![OP_SLIM_VK], None).0.unwrap();
+            assert!(h.svm.get_account(&slim).unwrap().data.len() < h.svm.get_account(&whole).unwrap().data.len());
+        }
+        for (vk, at) in [whole, slim].into_iter().zip(stages) {
+            h.send_with_cu(vec![ro(vk), rw(at)], vec![OP_VERIFY_CRANK, 1], Some(1_400_000)).0.unwrap();
+        }
+    }
+    for at in stages {
+        let meta = h.finalize_ephemeral_close(at).unwrap();
+        assert_receipt(&meta, p.vk_digest, p.statements_root, 1, TIER_EVERYDAY80, p.proof_bytes.len());
+    }
+}
+
 /// The program answers none of SolanaSquared's opcodes, nor seals its keys: that is another program.
 #[test]
 fn litesvm_solana_squared_is_another_program() {

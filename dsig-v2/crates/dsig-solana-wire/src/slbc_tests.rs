@@ -533,6 +533,49 @@ mod host {
         assert_eq!(crate::slbc::drop_source(&mut [0; 64]), None);
     }
 
+    /// Every step of a check leaves the same stage whether its key has the source or not, for each form of circuit and both versions. So a source that goes between any two steps changes nothing.
+    #[test]
+    fn a_check_goes_on_without_the_source_from_any_step() {
+        let (tailed, wv) = mixed_circuit(0x77);
+        let mut fixed = tailed.clone();
+        fixed.mul_rows.clear();
+        let (banks, wb) = shared_template_circuit(0x5A5);
+        let flat = Slbc { num_words: 3, pub_words: vec![2, 0], and_rows: vec![[word(0), word(1), word(2)]], ..Default::default() };
+        let mul = Slbc { num_words: 4, pub_words: vec![2, 3], mul_rows: vec![[word(0), word(1), word(2), word(3)]], ..Default::default() };
+        let (_, other) = mixed_circuit(0x9191);
+        let forms: [(&str, &Slbc, Vec<&[u64]>); 6] = [
+            ("tailed", &tailed, vec![&wv]),
+            ("fixed", &fixed, vec![&wv]),
+            ("two statements", &fixed, vec![&wv, &other]),
+            ("banks", &banks, vec![&wb]),
+            ("version 1", &flat, vec![&[6, 3, 2]]),
+            ("version 1, products", &mul, vec![&[7, 9, 63, 0]]),
+        ];
+        for (name, c, w) in forms {
+            let out = prove_slbc_for_sbf(&c.encode(), &w, &[7; 32]).expect(name);
+            let mut slim = out.vk_payload.clone();
+            let n = crate::slbc::drop_source(&mut slim).unwrap();
+            assert!(n < slim.len(), "{name}: nothing to drop");
+            slim.truncate(n);
+            let (a, b) = (VkView::from_frozen(&out.vk_payload).unwrap(), VkView::from_frozen(&slim).unwrap());
+            for layout in [0, COMPACT_SHARED, COMPACT_SHARED_ROOMY] {
+                assert_eq!(slab_tail_len(&a, out.proved.security_tier, layout), slab_tail_len(&b, out.proved.security_tier, layout), "{name}");
+            }
+            let (mut x, mut y) = (host_stage(&a, &out.proved), host_stage(&b, &out.proved));
+            let mut steps = 0;
+            loop {
+                let done = verify_crank_step(&HostKeccak256, &a, &mut x, DEFAULT_ROW_CHUNK).expect(name);
+                assert_eq!(verify_crank_step(&HostKeccak256, &b, &mut y, DEFAULT_ROW_CHUNK), Ok(done), "{name}, step {steps}");
+                assert!(x == y, "{name}, step {steps}");
+                steps += 1;
+                if done {
+                    break;
+                }
+                assert!(steps < 20_000);
+            }
+        }
+    }
+
     #[test]
     fn slbc_mixed_v2_lowering_unrolls_to_satisfied_rows() {
         let (c, wv) = mixed_circuit(0x77);
