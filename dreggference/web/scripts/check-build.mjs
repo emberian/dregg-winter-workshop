@@ -205,7 +205,8 @@ if (process.argv[2] === "--stage") {
       if (stem in packedBudget) {
         const limit = packedBudget[stem];
         console.log(`${file}: ${packed.length} bytes under Brotli (limit ${limit})`);
-        assert.ok(packed.length <= limit, `${file}: ${packed.length} packed bytes exceeds ${limit}`);
+        const fits = stem === "art" || stem === "art.threads" ? packed.length < limit : packed.length <= limit;
+        assert.ok(fits, `${file}: ${packed.length} packed bytes outside budget`);
       }
       const module = new WebAssembly.Module(bytes);
       const exports = new Set(WebAssembly.Module.exports(module).map(e => e.name));

@@ -43,7 +43,7 @@ module() { # NAME TARGET FEATURES LINK CARGO_FEATURES EXPORTS
   # What a browser fetches (`scripts/pack.mjs`). Building dsig-slab for size takes a tenth off it, and a quarter more time a proof.
   packed="$(node -e 'const z = require("node:zlib"), { constants: c } = z; console.log(z.brotliCompressSync(require("node:fs").readFileSync(process.argv[1]), { params: { [c.BROTLI_PARAM_LGWIN]: 24 } }).length)' "$OUT/$1")"
   if [ "$CRATE" = art ]; then
-    [ "$packed" -le 1400000 ] || { echo "$1 exceeds 1,400,000 bytes under Brotli ($packed)" >&2; exit 1; }
+    [ "$packed" -lt 1400000 ] || { echo "$1 must be below 1,400,000 bytes under Brotli ($packed)" >&2; exit 1; }
   else
     [ "$packed" -lt 1600000 ] || { echo "$1 is $packed bytes under Brotli, over 1,600,000" >&2; exit 1; }
   fi

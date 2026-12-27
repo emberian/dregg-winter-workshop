@@ -114,6 +114,9 @@
 //! and `13 dst block instance row` (a flat or template row with `dst` under `<< 1` on both sides, the one-row
 //! adder of `dst`; Lean `sumDefines` / `sum_unique`), `14 q r hi lo d` (`q` and `r` are quotient and remainder of
 //! `2^64 hi + lo` by `d`, both `0` unless `hi < d`: the advice of Lean `Dsig.Compiler.SlabDivWide.rows`).
+//! Kind `15 block first count stride steps (op dst row)*` runs the given template steps
+//! in order for each instance `first + k`, with destination `dst + k * stride`. Each step
+//! is a block definition (3, 4, 10 or 13). A loop counts as one definition on the wire.
 //! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
 //! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
 //!
@@ -1814,6 +1817,55 @@ impl LoadedSlabCircuit {
                             calls.iter().for_each(|&i| written.remove_all(&b.instances[i].1));
                         }
                         _ => return Err(out_of_range),
+                    }
+                }
+                15 => {
+                    // Compact uniform-block loop: `15 block first_inst count stride n_steps (op_kind base_dst row)*`.
+                    // Equivalent to running each `(op_kind, base_dst + k * stride, block, first_inst + k, row)`
+                    // for `k in 0..count` in order, eliminating O(count) flat SLRN repetition.
+                    let (block, first_inst, count, stride, n_steps) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    let blk = run_block(block)?;
+                    if count == 0 || n_steps == 0 || n_steps > blk.template_rows()
+                        || first_inst.checked_add(count).is_none_or(|end| end > blk.count)
+                        || count.checked_mul(n_steps).is_none_or(|defs| defs > self.num_words)
+                    {
+                        return Err(SlabCircuitError::Malformed("run uniform loop out of range"));
+                    }
+                    let remaining = r.bytes.len().saturating_sub(r.pos);
+                    if n_steps.checked_mul(12).is_none_or(|need| need > remaining) {
+                        return Err(SlabCircuitError::Malformed("truncated"));
+                    }
+                    let max_off = (count - 1).checked_mul(stride).ok_or(SlabCircuitError::Malformed("run uniform loop stride overflow"))?;
+                    let mut steps = Vec::with_capacity(n_steps);
+                    for _ in 0..n_steps {
+                        let (op, base_dst, row) = (r.u32()?, r.u32()?, r.u32()?);
+                        if !matches!(op, 3 | 4 | 10 | 13)
+                            || row >= blk.template_rows()
+                            || base_dst.checked_add(max_off).is_none_or(|end| end >= self.num_words)
+                        {
+                            return Err(SlabCircuitError::Malformed("run uniform loop step out of range"));
+                        }
+                        steps.push((op, base_dst, row));
+                    }
+                    for k in 0..count {
+                        let instance = first_inst + k;
+                        let off = k * stride;
+                        for &(op, base_dst, row) in &steps {
+                            let dst = base_dst + off;
+                            w[dst] = 0;
+                            let [a, b, c] = blk.eval_instance_row(instance, row, &w);
+                            w[dst] = match op {
+                                3 => (a & b) ^ c,
+                                4 => {
+                                    let (x, y) = (a ^ c, b ^ c);
+                                    let sum = x.wrapping_add(y).wrapping_add(c & 1);
+                                    (x & y) | ((x ^ y) & !sum)
+                                }
+                                10 => lane_add_from_row(a, b, c),
+                                13 => sum_from_row(a, b, c),
+                                _ => unreachable!(),
+                            };
+                        }
                     }
                 }
                 _ => return Err(SlabCircuitError::Malformed("run definition kind")),
@@ -6007,9 +6059,39 @@ mod tests {
         for (blk, row) in [(3, 0), (4, 2), (10, 9), (13, 12)] {
             let actual = c.run(&step(&[blk, 1, 1, 0, 0]), &expected).unwrap();
             assert_eq!(actual, flat.run(&step(&[row, 1, 0]), &expected).unwrap());
+            let compact = step(&[15, 1, 0, 1, 0, 1, blk, 1, 0]);
+            assert_eq!(actual, c.run(&compact, &expected).unwrap());
         }
         let masked = c.run(&step(&[8, 1, 16, 1, 0, 0, 0]), &expected).unwrap();
         assert_eq!(masked, flat.run(&step(&[7, 1, 16, 0, 0]), &expected).unwrap());
+
+        // Compact uniform-block loop (kind 15) must match the 4 flat block defs bit-for-bit
+        // and refuse zero count, out-of-range instances, stride overflow, and invalid step ops.
+        let mut looped = b"SLRN".to_vec();
+        looped.extend(u32s(&[1, 12]));
+        for i in (0..8).step_by(2).chain(8..16) {
+            looped.extend(u32s(&[i, i]));
+        }
+        looped.extend(u32s(&[3, 15, 1, 0, 4, 2, 1, 3, 1, 0, 0, 16, 0, 11, 17, 0]));
+        let w_loop = c.run(&looped, &expected).unwrap();
+        assert_eq!(w_loop, expected);
+        c.check_witness(&io, &w_loop).unwrap();
+        for bad in [
+            vec![15, 1, 0, 0, 2, 1, 3, 1, 0],        // count == 0
+            vec![15, 1, 0, 4, 2, 0],                 // n_steps == 0
+            vec![15, 1, 0, 4, 2, u32::MAX],          // attacker-sized n_steps with no payload (must not OOM!)
+            vec![15, 1, 0, 4, 2, 1, 3, 1],           // truncated step
+            vec![15, 1, 1, 4, 2, 1, 3, 1, 0],        // first_inst + count > blk.count
+            vec![15, 1, 0, 4, u32::MAX, 1, 3, 1, 0], // stride overflow
+            vec![15, 1, 0, 4, 10, 1, 3, 1, 0],       // base_dst + 3*10 >= num_words
+            vec![15, 1, 0, 4, 2, 1, 99, 1, 0],       // invalid step opcode
+            vec![15, 1, 0, 4, 2, 1, 3, 1, 1],        // row >= template_rows
+        ] {
+            let mut b = b"SLRN".to_vec();
+            b.extend(u32s(&[1, 1, 0, 0, 1]));
+            b.extend(u32s(&bad));
+            assert!(c.run(&b, &expected).is_err(), "expected malformed kind=15 rejection for {bad:?}");
+        }
     }
 
     #[test]

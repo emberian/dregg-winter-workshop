@@ -115,6 +115,8 @@ def lower (key : Key) (ts : Array (Dsig.Compiler.Arx.Prog 64 × Nat)) :
   let programs := ts.map fun (p,_) => ((Dsig.Compiler.Arx.encode p).data.toList, p)
   let mut blocks := #[]
   let mut defs : Array Def := #[]
+  let mut loops := ByteArray.empty
+  let mut loopCount := 0
   let mut next := base.numWords
   -- Align the low seven bits of the local words with the local rows
   -- on large circuits. No row references a padding word. The order
@@ -142,6 +144,15 @@ def lower (key : Key) (ts : Array (Dsig.Compiler.Arx.Prog 64 × Nat)) :
       let index := blocks.size
       blocks := blocks.push ({count := f.count, idxBase := 0, refs := args ++ localRefs,
                               templateAndRows := rows} : UniformRowBlock)
+      -- Each family has a common schedule. Encode its first instance
+      -- and the exact destination stride, including alignment padding.
+      -- The kernel checker below still sees every expanded definition.
+      if f.count > 0 && width > 0 then
+        loops := [15, index, 0, f.count, stride, width].foldl pushU32LE loops
+        for j in [0:width] do
+          let op := if lane.carry[j]?.getD false then 4 else 3
+          loops := [op, first+j, j].foldl pushU32LE loops
+        loopCount := loopCount + 1
       for i in [0:f.count] do
         for j in [0:width] do
           let dst := first + i*stride + j
@@ -153,6 +164,12 @@ def lower (key : Key) (ts : Array (Dsig.Compiler.Arx.Prog 64 × Nat)) :
   let inputs := (List.range base.numWords) ++ padding.toList
   let order := defs.toList
   unless circuit.runOkFast (fun _ => none) inputs order do throw "invalid word-only witness order"
-  return (c, encodeRun circuit ((List.range base.numWords).map fun i => (i,i)) order)
+  let ports := (List.range base.numWords).map fun i => (i,i)
+  -- Keep the ordinary order for small guests, including gen_art_move.
+  if align == 1 then return (c, encodeRun circuit ports order)
+  unless next < 2^32 && blocks.size < 2^32 do throw "word guest exceeds SLRN v1"
+  let mut hdr := pushU32LE (pushU32LE (ByteArray.mk #[0x53, 0x4C, 0x52, 0x4E]) 1) ports.length
+  for (dst, src) in ports do hdr := pushU32LE (pushU32LE hdr dst) src
+  return (c, pushU32LE hdr loopCount ++ loops)
 
 end RvLift.Arx.WordRows
