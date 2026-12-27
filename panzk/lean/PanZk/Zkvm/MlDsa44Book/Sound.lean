@@ -282,7 +282,7 @@ theorem ballC_to_sampleInBall44 {mem : Heap} {o₀ o₁ ret : Word} {ctilde : Li
     signsFn
     (by rw [hcs0, h217]; exact hsigns)
   dsimp only at hres'
-  rw [← hdrop, hzeroPoly, h217] at hres'
+  rw [← hdrop, hzeroPoly, h217, sibStepOf_49] at hres'
   have hfold := foldl_sibStep_eq_sibStep44 (byteBit (shake256 ctilde (136 * 2)))
     ((shake256 ctilde (136 * 2)).drop 8) ⟨217, tab fun _ => 0⟩ (Nat.le_refl 217)
   refine ⟨hres'.2.1, ?_⟩
