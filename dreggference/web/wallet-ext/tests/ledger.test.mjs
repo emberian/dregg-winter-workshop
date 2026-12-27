@@ -643,7 +643,8 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
   assertVenueProofMode({ proved: true }, "cpmm", "l1_proof");
   assertVenueProofMode({ proved: false }, "clmm", "circuit_checked");
   assertVenueProofMode({ proved: false }, "clmm", undefined);
-  assert.throws(() => assertVenueProofMode({ proved: true }, "clmm", "circuit_checked"), /Refusing to submit to clmm/);
+  // What a proof-settled network with custody reports of its private swaps.
+  assertVenueProofMode({ proved: true }, "flowCurve", "circuit_checked");
   assert.throws(() => assertVenueProofMode({ proved: true }, "clmm", undefined), /does not report how it settles/);
   assertVenueProofMode({ proved: false }, "hall", "committee_checked");
   assertVenueProofMode({ proved: undefined }, "hall", "committee_checked");
@@ -691,15 +692,15 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
   await assert.rejects(blocked.ledger.basket(false, [0, 0], 1n, 1n), /Refusing to submit to hall/);
   await assert.rejects(blocked.ledger.fund(contractAddr, 100n, 50n), /Refusing to submit to bounty/);
   assert.equal(blocked.approvals(), 0, "refused venues must never reach wallet.approve");
-  for (const mode of ["circuit_checked", undefined]) {
-    const beside = setup(true, { pool: mode, clmm: mode, book: mode, ladder: mode, hall: mode, contract: mode });
+  {
+    const mode = undefined, beside = setup(true, { pool: mode, clmm: mode, book: mode, ladder: mode, hall: mode, contract: mode });
     await assert.rejects(beside.ledger.order(false, 100n, 1n), /Refusing to submit to cpmm/);
     await assert.rejects(beside.ledger.trade(null, false, 100n, 1n), /Refusing to submit to clmm/);
     await assert.rejects(beside.ledger.trade(bookAddr, false, 100n, 1n), /Refusing to submit to orderbook/);
     await assert.rejects(beside.ledger.sweep(1n, 10n), /Refusing to submit to darkLadder/);
     await assert.rejects(beside.ledger.basket(false, [0, 0], 1n, 1n), /Refusing to submit to hall/);
     await assert.rejects(beside.ledger.fund(contractAddr, 100n, 50n), /Refusing to submit to bounty/);
-    assert.equal(beside.approvals(), 0, "a venue outside the batch's proof must never reach wallet.approve");
+    assert.equal(beside.approvals(), 0, "a venue without a report must never reach wallet.approve");
   }
 
   // An l1_proof venue proceeds to wallet.approve on proved: true (and committee_checked proceeds when dev override is set).

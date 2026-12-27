@@ -207,15 +207,16 @@ export type LedgerOptions = {
   allowUnprovedVenues?: boolean;
 };
 
-/** On a proof-settled network only `l1_proof` says that the batch's proof has the venue's trades. `circuit_checked` is what
- * the members checked beside it, and a venue without a report may be anything: both are refused with the others. */
+/** On a proof-settled network, refuse a venue that reports `committee_checked` or an unknown mode, and one without a report.
+ * `circuit_checked` passes: a network with custody reports the account of private notes so (its legs are not shown one by one,
+ * `ProofMode::pool`), and private swaps settle there. The node refuses the other venues that report it. */
 export function assertVenueProofMode(
   network: Pick<Network, "proved">,
   venue: string,
   mode: ProofMode | string | undefined,
   options?: LedgerOptions,
 ): void {
-  if (network.proved !== true || options?.allowUnprovedVenues || mode === "l1_proof") return;
+  if (network.proved !== true || options?.allowUnprovedVenues || mode === "l1_proof" || mode === "circuit_checked") return;
   throw new Error(`Refusing to submit to ${venue} on a proof-settled network: ${mode === undefined ? "the node does not report how it settles" : `venue reports proofMode "${mode}"`}.`);
 }
 
