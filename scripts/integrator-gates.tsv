@@ -1369,3 +1369,5 @@ cosnark-zoda-rss	dsig-binfield	lib	-	cosnark_zoda::rss_driver::tests::	light	-	-
 aurora-dealerless-48-orders	panzk-zkvm	test:aurora_dealerless_48_orders	-	aurora_dwwn_proved_bytes_accepted_by_flow_zero_leak_on_48_orders three_parties_clear_48_orders_dealerless_reserve_and_whale_blindness malicious_party_in_dealerless_trio_is_caught_before_and_during_clearing	light	-	--nocapture
 frozen-tokens	dsig-solana-wire	lib	std	escape_item::bridged::tests::	light	-	-
 frozen-tokens	solana-squared-runtime	lib	-	l1::way_out::bridged_tests::	light	-	--nocapture
+ssq-program-escape	solana-squared-runtime	lib	-	l1::way_out::program::tests::escape_program_modes_sol_spl_and_crash_recovery ops::program_escape::tests::program_escape_cli_parses_modes_and_rejects_conflicts ops::program_escape::tests::validate_bridged_enforces_l1_asset_class	light	-	--exact --nocapture
+ssq-frozen-five	solana-squared-node	test:multi_node_e2e	-	frozen_five::	heavy	GATE_GB=80 DSIG_PIN=0 RAYON_NUM_THREADS=4	--nocapture --test-threads=1

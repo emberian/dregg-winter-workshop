@@ -81,6 +81,8 @@ mod credentials;
 mod faults;
 #[path = "multi_node/follow.rs"]
 mod follow;
+#[path = "multi_node/frozen_five.rs"]
+mod frozen_five;
 #[path = "multi_node/front.rs"]
 mod front;
 #[path = "multi_node/maker.rs"]
