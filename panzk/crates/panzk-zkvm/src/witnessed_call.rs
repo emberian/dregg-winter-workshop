@@ -32,6 +32,7 @@ use crate::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmP
 use crate::witnessed_response::{JsonReveal, JsonRevealSpec, PathSeg, ResponseReveal, Revealed, json_escape, value_commitment};
 
 pub mod run;
+pub mod notarized;
 
 /// The book (Lean `PanZk.WitnessedCall.RecordBook.recordBook`, `panzk-zkvm-emit
 /// witnessed-call-artifacts`).

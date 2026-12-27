@@ -997,6 +997,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/vp_t13.qpplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/vp_t13.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call.sembook
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/notarized_call.sembook
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/pqtlsn_quorum.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_records.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_run_example/call0.layout
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_run_example/call0.private

@@ -1297,3 +1297,4 @@ dynamic-seats	path:dreggference/web/wallet-ext/wallet-wasm	test:roster_walk	-	st
 rvcfg-ports	panzk-zkvm	lib	-	solana_squared::step::span::recursive::mosaic::rv_cfg::tests::merkle_tree_and_leaf_tags_consistent	light	-	-
 flow-zero-leak	panzk-zkvm	test:flow_zero_leak	-	-	light	-	--nocapture
 flow-zero-leak-node	solana-squared-node	lib	-	book::tests::zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end core::sequencer::tests::zero_leak_voter_isolation_roster_rotation_and_wal_conflict_guard	light	-	--nocapture
+certcall-quorum	panzk-zkvm	test:pqtlsn_quorum	-	-	light	-	--nocapture --test-threads=1

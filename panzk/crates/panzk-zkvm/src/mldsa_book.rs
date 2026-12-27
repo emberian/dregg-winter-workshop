@@ -3,6 +3,8 @@
 //!
 //! The regions write nothing: they check that each array is what FIPS 204 makes of the ones before it. So every word here is advice, and a wrong one stops the run.
 
+pub mod quorum;
+
 use dsig_field::keccak::keccak_f;
 use dsig_realcrypto::mldsa65::{self, GAMMA2, K, KeccakSite, L, N, Q};
 use crate::solana_squared::{pq_wallet::WALLET_CTX, step::wide};
@@ -53,6 +55,8 @@ pub fn roots() -> [u64; 256] {
 struct Laid<'a> {
     w: Vec<u64>,
     roots: &'a [u64; 256],
+    poly: usize,
+    out: usize,
 }
 
 impl Laid<'_> {
@@ -69,13 +73,13 @@ impl Laid<'_> {
                 (0..17).for_each(|j| st[j] ^= self.w[2 * cell + 17 * i + j]);
             }
             keccak_f(&mut st);
-            self.words(OUT + out + SQUEEZED * i, st[..21].iter().copied());
+            self.words(self.out + out + SQUEEZED * i, st[..21].iter().copied());
         }
     }
 
-    /// The polynomial `t` of the eighteen and its transform, layer by layer (Lean `nttProg`).
+    /// The polynomial `t` and its transform, layer by layer (Lean `nttProg`).
     fn transform(&mut self, t: usize, a: impl Fn(usize) -> u64) {
-        let base = POLY + LAYERS * t;
+        let base = self.poly + LAYERS * t;
         for i in 0..128 {
             self.words(base + i, [a(i), a(i + 128)]);
         }
@@ -116,7 +120,7 @@ pub fn lay(pk: &[u8], d: &[u64; 4], sig: &[u8], roots: &[u64; 256]) -> Option<Ve
         return None;
     }
     let key = &s.pk;
-    let mut a = Laid { w: vec![0; 2 * SIG_CELLS], roots };
+    let mut a = Laid { w: vec![0; 2 * SIG_CELLS], roots, poly: POLY, out: OUT };
 
     // The key's hash, whose first words are the device's name.
     a.words(0, le(pk).chain([0x1F]));

@@ -10,6 +10,8 @@ what one region finds true of an array is true for the next.
 An array of words is two words a cell. A polynomial's cell `i < 128` has the coefficients `i` and `i + 128`, which are what the first layer of the transform combines, and every layer after it when the
 coefficients are laid with their numbers turned one bit further: layer `l` has at the place `rotl l j` what FIPS 204 has at `j`. So all layers are the same lanes (`nttProg`), and the last is in order again.
 
+The optional shape arguments default to the wallet’s ML-DSA-65 parameters. The pqtlsn book specializes the same lanes for ML-DSA-87.
+
 Coefficients are reduced as far as the next product needs and no further: `redW` leaves less than `2 ^ 24 + 2 ^ 14`, and eight layers less than `2 ^ 28`.
 
 | Region | A lane |
@@ -297,14 +299,14 @@ def nttProg : SemM (W .u64) := do
   loopW cNtt more p' o' [z, i', h'] zero
 
 /-- `4`: `arg1` polynomials left, whose nine layers are one after another from `arg0`. The first five of the eighteen are `z`'s. Carried: the roots. -/
-def nttsProg : SemM (W .u64) := do
+def nttsProg (nonZ : Word := 13#64) : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
   let z ← carryInW 0
   let zero ← constW 0#64
   let one ← constW 1#64
-  let c13 ← constW 13#64
-  let ofZ ← c13 <w n
+  let others ← constW nonZ
+  let ofZ ← others <w n
   let r32 ← constW 32#64
   let kr ← constW cRange
   let _ ← withGuard ofZ (callW kr p r32)
@@ -317,13 +319,13 @@ def nttsProg : SemM (W .u64) := do
   loopW cNtts more p' n' [z] zero
 
 /-- `5`: `arg1` times eight coefficients from `arg0` on, each `q + z` with `|z| < gamma1 - beta`. -/
-def rangeProg : SemM (W .u64) := do
+def rangeProg (minZ : Word := 7856326#64) (spanZ : Word := 1048183#64) : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
   let zero ← constW 0#64
   let one ← constW 1#64
-  let least ← constW 7856326#64
-  let room ← constW 1048183#64
+  let least ← constW minZ
+  let room ← constW spanZ
   let c ← cellsW p 0 4
   rangeL least room c
   let p' ← addKW p 4#64
@@ -414,7 +416,7 @@ def fieldProg : SemM (W .u64) := do
   loopW cField more p' n' (x ++ y) zero
 
 /-- `9`: the polynomial of `A` at `arg1`, from the stream that is squeezed to `arg0`. Carried: `rho`, the row, the column, and how many are left. -/
-def expandProg : SemM (W .u64) := do
+def expandProg (ell : Word := 5#64) : SemM (W .u64) := do
   let o ← arg0W
   let a ← arg1W
   let r ← carryInW 4
@@ -433,8 +435,8 @@ def expandProg : SemM (W .u64) := do
   let kb ← constW cBlock
   let _ ← callW kb o six [a, zero]
   let s₁ ← s +w one
-  let five ← constW 5#64
-  let wrap ← s₁ === five
+  let width ← constW ell
+  let wrap ← s₁ === width
   let s' ← muxW wrap zero s₁
   let r₁ ← r +w one
   let r' ← muxW wrap r₁ r
@@ -667,7 +669,7 @@ def hintProg : SemM (W .u64) := do
 /-- `15`: a product of a row's equation, `a_0 z_0 + ... + a_4 z_4 = c t + w` modulo `q`, all transformed: of one coefficient after another, the first word of a cell and then the second, six products each. `arg0`: the cell in the
 row's part of the matrix, whose polynomials are 128 cells apart; `arg1` cells are left. Carried: the cell of `z_0`, with the others and the challenge after it, 1152 cells apart; that of the row's `t1`, with its `w` 6912 after
 it; which product; which word; and the sum so far. -/
-def multProg : SemM (W .u64) := do
+def multProg (ell : Word := 5#64) (wOffset : Word := 6912#64) : SemM (W .u64) := do
   let a ← arg0W
   let n ← arg1W
   let z ← carryInW 0
@@ -677,8 +679,8 @@ def multProg : SemM (W .u64) := do
   let acc ← carryInW 4
   let zero ← constW 0#64
   let one ← constW 1#64
-  let five ← constW 5#64
-  let last ← j === five
+  let width ← constW ell
+  let last ← j === width
   let j₇ ← shlW j 7
   let j₁₀ ← shlW j 10
   let k ← j₇ ^w j₁₀
@@ -697,7 +699,7 @@ def multProg : SemM (W .u64) := do
   let u ← muxW last e y
   let sum ← acc +w u
   withGuard last (do
-    let b ← addKW t 6912#64
+    let b ← addKW t wOffset
     let r ← consReadW b.toConsPtr
     let w ← muxW half r.2 r.1
     let g ← addKW sum 268173344#64
@@ -723,7 +725,7 @@ def multProg : SemM (W .u64) := do
 
 /-- `14`: a row, of `arg1` that are left. `arg0` is where its `t1` is in the key. Carried: its `t1` to be transformed, with its `w` after it; its hints; its `w1` by halves; its `w1` where it is hashed; its row of `A`; the
 transforms of `z`; and the hints so far, whose number is returned. -/
-def rowProg : SemM (W .u64) := do
+def rowProg (wOffset : Word := 6912#64) (rowStride : Word := 640#64) : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
   let t ← carryInW 0
@@ -740,7 +742,7 @@ def rowProg : SemM (W .u64) := do
   let _ ← callW ku p t [zero, four]
   let m ← constW 128#64
   let kh ← constW cHint
-  let wa ← addKW t 6912#64
+  let wa ← addKW t wOffset
   let c' ← callW kh wa m [h, g, zero, zero, c, zero]
   let x ← cellsW g 0 8
   let y ← cellsW w 0 8
@@ -754,7 +756,7 @@ def rowProg : SemM (W .u64) := do
   let h' ← addKW h 128#64
   let g' ← addKW g 8#64
   let w' ← addKW w 8#64
-  let a' ← addKW a 640#64
+  let a' ← addKW a rowStride
   let n' ← n -w one
   let more ← neZeroW n'
   loopW cRow more p' n' [t', h', g', w', a', z, c'] c'

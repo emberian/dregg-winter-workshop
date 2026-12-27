@@ -1,3 +1,4 @@
+import PanZk.WitnessedCall.Notarized
 import PanZk.WitnessedCall.RequestRegions
 import PanZk.WitnessedCall.ValueCommit
 
@@ -14,6 +15,8 @@ def main (args : List String) : IO UInt32 := do
     PanZk.WitnessedCall.Text.emitStrCheckBook outDir
     PanZk.WitnessedCall.Text.emitRequestBook outDir
     PanZk.WitnessedCall.Text.emitCommitBook outDir
+    PanZk.WitnessedCall.Quorum.emit outDir
+    PanZk.WitnessedCall.Notarized.emit outDir
     pure 0
   | _ =>
     IO.eprintln "usage: witnessed-call-emit OUT_DIR"
