@@ -32,6 +32,8 @@ pub mod slab;
 pub mod slbc;
 #[cfg(feature = "std")]
 pub mod ssqbdec1;
+#[cfg(feature = "std")]
+pub mod ssqbdec2;
 pub mod transcript;
 pub mod vault_floor;
 pub mod vault_order;

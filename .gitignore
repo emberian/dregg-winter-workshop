@@ -1447,6 +1447,7 @@ dreggference/web/public/*.wasm
 /dreggference/crates/voice-cell-rs/artifacts/voice_cell_rs.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so
+/dsig-v2/crates/crossing-counter-sbf/artifacts/wired_decider.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_parity.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_note_out.so

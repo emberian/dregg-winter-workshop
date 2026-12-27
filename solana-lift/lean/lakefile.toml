@@ -118,6 +118,10 @@ root = "SolanaLiftTower"
 name = "solana-lift-decider"
 root = "SolanaLiftDecider"
 
+[[lean_exe]]
+name = "solana-lift-wired-decider"
+root = "SolanaLiftWiredDecider"
+
 # The vault's program (SolanaLift.Vault) on the accounts of dsig_solana_wire::bridge_vault, as sBPF: opening, deposits, settlement on a
 # last proof, exits, the end, orders, the sealed queue and accounts that cross: `solana-lift-vault-handlers OUT.so`. SolanaLift.Vault.Emitted says what it accepts.
 [[lean_exe]]

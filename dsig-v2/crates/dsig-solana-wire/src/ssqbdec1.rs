@@ -19,8 +19,70 @@ pub const HEADER: usize = ALGEBRA + CRANKS * 32;
 const QUERY: usize = 2960;
 pub const PAYLOAD: usize = HEADER + QUERIES * QUERY;
 pub const PROOF_PREFIX: usize = 64;
+/// 8-byte domain tag `"SSQBMOS2"` of the forgeable 4-row (`gateVars = 2`) `SSQBDEC1` key schedule.
+pub const FOUR_ROW_DOMAIN_TAG: [u8; 8] = *b"SSQBMOS2";
+/// 12-byte sBPF `lddw` encoding fragment of `0x32534F4D42515353` (`"SSQB"` ++ 4 zero bytes ++ `"MOS2"`).
+pub const FOUR_ROW_LDDW_MARKER: [u8; 12] = [
+    b'S', b'S', b'Q', b'B', 0, 0, 0, 0, b'M', b'O', b'S', b'2',
+];
 const Z: E = E::ZERO;
 const U: E = E::ONE;
+
+/// Returns `true` iff `bytes` has the exact wire length and 4x256 `MOSDESC1` dense header
+/// of a 4-row (`gateVars = 2`) `SSQBDEC1` payload.
+pub fn is_four_row_payload(bytes: &[u8]) -> bool {
+    bytes.len() == PAYLOAD && bytes[256..336] == descriptor()
+}
+
+/// Returns `true` iff an sBPF executable contains the 4-row `SSQBMOS2` (`gateVars = 2`) domain
+/// constant in either `.rodata` or an sBPF `lddw` instruction immediate.
+pub fn elf_has_four_row_domain(so: &[u8]) -> bool {
+    so.windows(FOUR_ROW_DOMAIN_TAG.len())
+        .any(|w| w == FOUR_ROW_DOMAIN_TAG)
+        || so
+            .windows(FOUR_ROW_LDDW_MARKER.len())
+            .any(|w| w == FOUR_ROW_LDDW_MARKER)
+}
+
+/// Derive the 32-byte `decider_key_id` of Lean's 4-row `frameFixtureCircuit`
+/// (`SolanaLift/Decider/Sound.lean`), which admits a trivial witness for every 256-byte frame
+/// and must never authorize a live custody vault.
+pub fn frame_fixture_key_id(hash: Sha256) -> Digest {
+    let mut m = [[Z; 256]; 4];
+    for idx in 0..256usize {
+        let g = idx % 4;
+        let u = idx / 4;
+        m[0][idx] = if g == 0 {
+            if u == 0 {
+                U
+            } else if u % 2 == 1 {
+                E([(u / 2 + 1) as u64, 1, 0])
+            } else {
+                Z
+            }
+        } else if u == 2 * (2 * g + 1) || u == 2 * (4 * g) + 1 {
+            U
+        } else {
+            Z
+        };
+        m[1][idx] = if g == 0 {
+            if u == 2 { U } else { Z }
+        } else if u == 2 * (2 * g + 2) {
+            U
+        } else {
+            Z
+        };
+        m[2][idx] = if g == 0 {
+            if u == 4 { U } else { Z }
+        } else if u == 2 * (2 * g + 3) {
+            U
+        } else {
+            Z
+        };
+        m[3][idx] = if u == 0 { U } else { Z };
+    }
+    Circuit(m).key_id(hash)
+}
 
 /// A, B, C, D, with the gate in the low two bits of the column-major index.
 /// A(z) B(z) + C(z) + sum(D) = 0 on every row.
