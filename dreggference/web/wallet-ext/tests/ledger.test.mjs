@@ -308,6 +308,20 @@ test("where another device went first in this batch, the next one is waited for,
   assert.deepEqual([e.status, net.sent.length, nonces, net.accounts.get(ANA).lamports], ["done", 4, [3n, 3n, 3n, 4n], 1e9 - 7 - 1000]);
 });
 
+test("where the other device's batch is over already and nobody makes another, the payment goes on by itself", { timeout: 20_000 }, async () => {
+  const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA);
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+  // The refusals come just after the batch, and the node shows the account a moment later. No batch comes but by a payment.
+  net.takes = (_, times) => {
+    if (net.signed.nonce === 4n) return { seq: done(net.signed, 1000) };
+    if (times === 1) make(["97".repeat(32)]);
+    if (times === 3) setTimeout(() => net.accounts.set(ANA, { nonce: 4, lamports: 1e9 - 7 }), 1500);
+    return { refuses: USED };
+  };
+  const e = await ana.ledger.give(1000n);
+  assert.deepEqual([e.status, net.sent.length, net.accounts.get(ANA).lamports], ["done", 4, 1e9 - 7 - 1000]);
+});
+
 test("two that drew the same next key are told apart by the next choice, in the same batch", async () => {
   const { net, wallet, done } = network1(), ana = wallet("ana", ANA), was = net.batches.length;
   net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });

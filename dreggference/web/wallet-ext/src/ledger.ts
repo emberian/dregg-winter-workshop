@@ -586,6 +586,15 @@ export class Ledger {
     }
   }
 
+  /** Until the account is shown as another device left it (`moved`), or the batch `slot` is over. The first alone is not enough where that device's batch is still open, nor the second where it is over
+   *  already: a network that makes batches on demand makes none while everybody waits. */
+  async #goesOn<T>(node: Node, slot: string | undefined, moved: () => Promise<T | undefined>): Promise<{ a: T | undefined; went: boolean }> {
+    for (const end = Date.now() + PATIENCE; ;) {
+      const next = await failing(node.next()), over = slot !== undefined && "slot" in next && next.slot !== slot, a = await moved();
+      if (a !== undefined || over) return { a, went: true };
+      if (Date.now() > end) return { a, went: false };
+    }
+  }
   /** Until `node` makes another batch than the one of slot `slot`: the slot of that. */
   async #after(node: Node, slot: string): Promise<string> {
     for (const end = Date.now() + 60_000; ; await wait(500)) {
@@ -1147,10 +1156,8 @@ export class Ledger {
         if (e instanceof Unanswered) asked = true;
         if (TAKEN.test(text)) {
           if (++choice < DRAWS) { await resign(); continue; }
-          let went = false;
-          while (!went && slot !== undefined && ++passed <= AGAIN) went = await this.#after(node, slot).then(() => true, () => false);
+          const { a, went } = ++passed > AGAIN ? { a: undefined, went: false } : await this.#goesOn(node, slot, moved);
           // By this transaction, or by another device's. The batches up to that state are looked through before it is signed again.
-          const a = await moved();
           if (a) await this.#until(node, n, BigInt(a.seq));
           const at = await look();
           if (at !== undefined) return at;
@@ -1529,7 +1536,10 @@ export class Ledger {
         } catch (e) {
           if (TAKEN.test(said(e))) {
             if (++choice < DRAWS) continue;
-            if (++retries < 4) { await this.#after(node, changeSlot).catch(() => undefined); choice = 0; continue; }
+            if (++retries < 4) {
+              await this.#goesOn(node, changeSlot, async () => { await wait(1_200); const b = await this.#mine(); return b.nonce !== a.nonce || b.under !== a.under ? b : undefined; });
+              choice = 0; continue;
+            }
             throw e instanceof Unanswered ? e : new Error(ELSEWHERE + " Nothing was done here. Try again in a moment.");
           }
           if (full(e) && ++retries < 4) { await this.#after(node, changeSlot); continue; }
