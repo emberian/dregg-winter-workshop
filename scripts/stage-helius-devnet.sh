@@ -374,7 +374,7 @@ UNITS="$HOME/.config/systemd/user"
 RUNTIME_UNITS="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user"
 BACKUP="$DEPLOY_DIR/swap-$REV.was"
 DONE="$NET_DIR/.done"
-if [[ "$EXECUTE" == 1 && "$SUBCMD" != back ]]; then
+if [[ "$EXECUTE" == 1 && "$SUBCMD" != back && "$SUBCMD" != refill && "$SUBCMD" != status ]]; then
   [[ ! -L "$NET_DIR" ]] && python3 -I -c 'import os, sys
 sys.exit(os.path.realpath(sys.argv[1]) == os.path.realpath(sys.argv[2]))' "$NET_DIR" "$DEPLOY_DIR/net-fi" || die "refusing to stage over an active or linked network"
 fi

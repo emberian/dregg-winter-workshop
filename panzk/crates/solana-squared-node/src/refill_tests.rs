@@ -107,7 +107,7 @@ fn it_fills_what_bootstrap_filled_and_stops_at_the_limit() {
     // The day's limit is less than the prover lacks to work: it is left as it is.
     l.airdrop(&funder.pubkey().to_bytes(), 200 * SOL).unwrap();
     let e = does(&o(SOL)).1.unwrap_err();
-    assert!(e.contains("today's limit"), "{e}");
+    assert!(e.contains("today's limit") && e.contains("raise it, or pay by hand"), "{e}");
     assert_eq!(purse("prover 0").has, 0);
 
     // Whoever only looks pays nothing.
@@ -128,7 +128,7 @@ fn it_fills_what_bootstrap_filled_and_stops_at_the_limit() {
     let most = Ledger::open(&tmp.path().join("ledger"), now()).unwrap().paid as u64;
     assert!(most >= paid);
     let e = does(&o(most)).1.unwrap_err();
-    assert!(e.contains("today's limit") && purse("prover 0").has == 0, "{e}");
+    assert!(e.contains("today's limit") && !e.contains("raise it") && purse("prover 0").has == 0, "{e}");
     does(&o(most + lacks + FEE)).1.unwrap();
     assert_eq!(purse("prover 0").has, lacks);
 }

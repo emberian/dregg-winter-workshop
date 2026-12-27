@@ -175,6 +175,16 @@ impl Ledger {
         self.file.write_all(format!("{} {what}\n", now()).as_bytes()).and_then(|()| self.file.sync_all()).map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
+    fn pays(&mut self, lamports: u64, to: &Pubkey) -> Result<(), String> {
+        self.paid += i128::from(lamports);
+        self.line(format_args!("paid {lamports} {to}"))
+    }
+
+    fn has_back(&mut self, lamports: u64, to: &Pubkey) -> Result<(), String> {
+        self.paid -= i128::from(lamports);
+        self.line(format_args!("back {lamports} {to}"))
+    }
+
     fn left(&self, a_day: u64) -> u64 {
         u64::try_from((i128::from(a_day) - self.paid.max(0)).max(0)).unwrap_or(0)
     }
@@ -225,12 +235,12 @@ fn refill<R: L1Rpc>(rpc: &Arc<R>, m: &NetworkManifest, o: &Options, say: &mut dy
         if n == 0 || !o.execute {
             continue;
         }
-        ledger.line(format_args!("paid {} {}", n + FEE, s.to))?;
+        ledger.pays(n + FEE, &s.to)?;
         let sent = rpc.latest_blockhash().map_err(Unlanded::Expired).and_then(|b| rpc.submit(&signed_tx(&[transfer(&funder.pubkey(), &s.to, n)], &[&funder], UNITS, b).map_err(Unlanded::Refused)?));
         match sent {
             Ok(_) => s.has += n,
             Err(Unlanded::Refused(e) | Unlanded::Expired(e)) => {
-                ledger.line(format_args!("back {} {}", n + FEE, s.to))?;
+                ledger.has_back(n + FEE, &s.to)?;
                 failed.push(format!("{} was not paid: {e}", s.name));
             }
             Err(Unlanded::Unanswered(e)) => failed.push(format!("{} may have been paid, or may yet be, and it counts for the day: {e}", s.name)),
@@ -252,7 +262,10 @@ fn refill<R: L1Rpc>(rpc: &Arc<R>, m: &NetworkManifest, o: &Options, say: &mut dy
     } else if lacks > funds {
         format!("{} of {} settlers have less than {WORKS} hours of fees or no rent to lend, and the funder is short: it can give {} SOL and {} are lacking.", stopped.len(), all.len(), sol(funds), sol(lacks))
     } else {
-        format!("{} of {} settlers have less than {WORKS} hours of fees or no rent to lend, and today's limit of {} SOL is used.", stopped.len(), all.len(), sol(o.most_lamports_a_day))
+        // A limit may also be less than what the first of them needs, and then waiting for tomorrow does not help.
+        let (least, left) = (stopped.iter().map(|s| s.works() - s.has).min().unwrap_or(0), ledger.left(o.most_lamports_a_day));
+        let never = if least + FEE > o.most_lamports_a_day { " That is more than a whole day's limit: raise it, or pay by hand." } else { "" };
+        format!("{} of {} settlers have less than {WORKS} hours of fees or no rent to lend. The least that one of them needs is {} SOL, and {} are left of today's limit.{never}", stopped.len(), all.len(), sol(least), sol(left))
     };
     let mut text = format!("{} is in trouble. {why}\n", m.name);
     text += &format!("In detail: the funder is {}. ", funder.pubkey());
