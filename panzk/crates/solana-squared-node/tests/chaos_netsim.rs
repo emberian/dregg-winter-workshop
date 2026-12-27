@@ -1388,7 +1388,8 @@ fn committees_hand_over_on_a_bad_network() {
         let shares = c.manifest.shares();
         let mut sealed = None;
         for n in 0..12u64 {
-            s.until("the draft of a batch", 60_000, |s| s.open() == Some(n));
+            // It may have made this one by itself meanwhile, for the keys of the next tickets.
+            s.until("the draft of a batch", 60_000, |s| s.open() >= Some(n));
             match n {
                 1 => s.down(PeerId::Committee(3), true),
                 4 => s.up(PeerId::Committee(3)),
@@ -1401,7 +1402,7 @@ fn committees_hand_over_on_a_bad_network() {
                     s.down(SEQ, true);
                     s.run(700);
                     s.up(SEQ);
-                    s.until("the draft of a batch", 60_000, |s| s.open() == Some(n));
+                    s.until("the draft of a batch", 60_000, |s| s.open() >= Some(n));
                 }
                 8 => s.up(PeerId::Committee(0)),
                 _ => {}
@@ -1439,8 +1440,8 @@ fn committees_hand_over_on_a_bad_network() {
                     sealed = Some((s.com.lane(9, 0), r["ticket"].as_u64().unwrap() as u32, user(20)));
                 }
             }
-            s.until("the batch on L1", 120_000, |s| s.vault().seq == n + 1);
-            assert!(epoch(&s) <= shares.epoch_of(n + 1), "L1 has the entry of an epoch that has not begun");
+            s.until("the batch on L1", 120_000, |s| s.vault().seq > n);
+            assert!(epoch(&s) <= shares.epoch_of(s.vault().seq), "L1 has the entry of an epoch that has not begun");
             if n == 9 {
                 for p in s.nodes.keys().copied().collect::<Vec<_>>() {
                     s.down(p, false);
@@ -1731,6 +1732,76 @@ fn a_prover_holds_a_job_no_longer_than_its_lease() {
 
     let asks = tell(&mut s, PeerId::Prover(7), WireMsg::SubmitProverOutput { output }).unwrap();
     assert!(asks.iter().any(|e| matches!(e, NodeEffect::Send { msg: WireMsg::CertifySettledBatch { .. }, .. })), "the committee is asked to sign");
+}
+
+/// One of the network's own provers takes whatever job there is, says without end that it is at it, and proves nothing. The other makes the proofs: the first batch waits until the liar has had its time, and none after it.
+#[test]
+fn a_prover_that_says_it_is_at_it_and_proves_nothing_holds_back_one_batch() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    s.nodes.insert(PeerId::Prover(0), None);
+    s.until("a first look at L1", 5_000, |s| s.open() == Some(0));
+    let liar = |s: &mut Sim, msg| {
+        let n = s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap();
+        n.handle(NodeIn::Net { from: PeerId::Prover(0), msg }).unwrap()
+    };
+    let (mut paid, mut took, mut held) = (0, vec![], BTreeSet::new());
+    let (mut at, mut waits) = (s.vault().seq, 0);
+    while held.len() < 6 {
+        // It asks before the honest one can.
+        for e in liar(&mut s, WireMsg::PollProverJob { prover_id: 0, within: None }) {
+            if let NodeEffect::Send { msg: WireMsg::ProverJobAssigned { job: Some(ProverJob::OffchainStepBatch { seq, .. }) }, .. } = e {
+                held.insert(seq);
+            }
+        }
+        liar(&mut s, WireMsg::AtProverJob { prover_id: 0 });
+        if s.open().is_some_and(|k| k == paid) {
+            let a = s.pay(&user(paid as usize % USERS), recipient(0x50), SOL, 0);
+            s.submit(a);
+            paid += 1;
+        }
+        s.run(TICK);
+        waits += TICK;
+        if s.vault().seq > at {
+            took.push(waits);
+            (at, waits) = (s.vault().seq, 0);
+        }
+        assert!(waits < 200_000 && took.len() < 100, "batch {at} is not settled in {waits} ms, and before it they took {took:?}");
+    }
+    println!("ms from one settlement to the next: {took:?}; the liar had {held:?}");
+    let long: Vec<_> = took.iter().filter(|ms| **ms > 20_000).collect();
+    assert!(long.len() <= 1, "more than one batch waited for the liar: {took:?}");
+}
+
+/// A producer that is behind has one question of a prover waiting and not hundreds, and is sent a proof once however often it gives the job: each answer is megabytes, and what the members say would wait behind them.
+#[test]
+fn a_prover_asks_whoever_is_behind_once() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    s.held.extend([PeerId::Prover(0), PeerId::Prover(1)]);
+    s.until("a first look at L1", 5_000, |s| s.open() == Some(0));
+    let a = s.pay(&user(0), recipient(0x50), SOL, 0);
+    s.submit(a);
+    s.until("a prover at work", 30_000, |s| !s.kept.is_empty());
+    let (by, output) = s.kept.remove(0);
+    let PeerId::Prover(id) = by else { unreachable!() };
+    let of = |fx: &[NodeEffect]| fx.iter().filter(|e| matches!(e, NodeEffect::Send { msg: WireMsg::PollProverJob { .. } | WireMsg::SubmitProverOutput { .. }, .. })).count();
+    let job = match &s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap().handle(NodeIn::Net { from: by, msg: WireMsg::PollProverJob { prover_id: id, within: None } }).unwrap()[..] {
+        [NodeEffect::Send { msg: WireMsg::ProverJobAssigned { job: Some(j) }, .. }] => j.clone(),
+        other => panic!("{other:?}"),
+    };
+    let (mut now, l1_slot) = (s.now, s.vault().slot);
+    let node = s.nodes.get_mut(&by).unwrap().as_mut().unwrap();
+    assert_eq!(of(&node.handle(NodeIn::ProverCompleted(output)).unwrap()), 1, "its proof");
+    let mut asked = 0;
+    for _ in 0..200 {
+        now += TICK;
+        asked += of(&node.handle(NodeIn::Tick { now_ms: now, l1_slot }).unwrap());
+    }
+    // Half a second passes here before a message without an answer is sent again.
+    assert!((2..=22).contains(&asked), "asked {asked} times in {} ms, and nobody answered", 200 * TICK);
+    let again: usize = (0..20).map(|_| of(&node.handle(NodeIn::Net { from: SEQ, msg: WireMsg::ProverJobAssigned { job: Some(job.clone()) } }).unwrap())).sum();
+    assert_eq!(again, 1, "who gives the job again may not have the proof, and once is enough");
 }
 
 /// One of the network's own provers has a batch, says that it is at it, and never proves it. A crowd has it too and proves nothing. A stranger is given it all the same, at once, and its proof is taken: no lease has to be

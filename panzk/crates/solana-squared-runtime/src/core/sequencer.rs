@@ -722,23 +722,55 @@ struct Lease {
 ///
 /// **A stranger** ([`is_stranger`]) may be at any job, beside whoever else is, and also beside one of the network's own that is gone. What it is given is drawn ([`prover_market::draw`]) and depends on no other
 /// stranger's claims: keys cost nothing, so whoever claims under many of them would otherwise send the honest ones elsewhere. Or it says itself which batches it wants to prove.
+///
+/// **One of the network's own that keeps a job** and does not bring its proof has it to itself for so long and no longer ([`Lent::frees`]), whatever it says. From then on it is at it beside whoever else is, and so it is with
+/// what it is given next, until it has made good for the time it took ([`Owes`]).
 #[derive(Default)]
 struct Lent {
     /// Set and cleared within one assignment, preserving the planner's task order.
     wanted: bool,
     own: Option<Lease>,
-    /// Those that are at it, the last [`KNOWN`] of them.
-    strangers: Vec<Lease>,
+    /// Those that are at it and keep nobody from it, the last [`KNOWN`] of them: strangers, and the network's own that owe.
+    beside: Vec<Lease>,
     passed: BTreeMap<u32, u64>,
 }
 
-/// Strangers at one job who are remembered. Whoever is not may bring its proof all the same.
+/// Those beside at one job who are remembered. Whoever is not may bring its proof all the same.
 const KNOWN: usize = 64;
+/// For how many leases one of the network's own has a job to itself, though it says that it is still at it. A machine that is busy may take longer than a lease; a second one that makes the same proof after so many costs
+/// less than a batch that nobody settles.
+const LEASES_ALONE: u64 = 4;
+/// A prover that kept a job from the others brings one proof in time for each so many milliseconds before it has a job to itself again.
+const OWES_ONE_FOR: u64 = 2_000;
+
+/// How many proofs each of the network's own provers owes for the time that it kept jobs. Without it, one that says "still at it" and proves nothing holds back batch after batch, each for as long as the first.
+#[derive(Default)]
+struct Owes(BTreeMap<u32, u64>);
+
+impl Owes {
+    fn kept(&mut self, id: u32, ms: u64) {
+        let n = self.0.entry(id).or_default();
+        *n = n.saturating_add(ms.div_ceil(OWES_ONE_FOR).max(1));
+    }
+
+    fn brought(&mut self, id: u32) {
+        if let Some(n) = self.0.get_mut(&id) {
+            *n -= 1;
+            if *n == 0 {
+                self.0.remove(&id);
+            }
+        }
+    }
+
+    fn owes(&self, id: u32) -> bool {
+        self.0.contains_key(&id)
+    }
+}
 
 impl Lent {
     /// The lease of `id`. One that lost what it had asks again, and its lease goes on as it was.
     fn of(&self, id: u32) -> Option<Lease> {
-        self.own.iter().chain(&self.strangers).find(|t| t.to == id).copied()
+        self.own.iter().chain(&self.beside).find(|t| t.to == id).copied()
     }
 
     fn has(&self, id: u32) -> bool {
@@ -747,16 +779,32 @@ impl Lent {
 
     /// Whether somebody works at it.
     fn is_lent(&self) -> bool {
-        self.own.is_some() || !self.strangers.is_empty()
+        self.own.is_some() || !self.beside.is_empty()
     }
 
-    /// Take it from whoever let the lease run out.
-    fn expire(&mut self, now: u64, lease: u64) {
-        if let Some(t) = self.own.take_if(|t| t.until <= now) {
+    /// Take it from whoever let the lease run out. That one of the network's own did, and for how long it had it.
+    fn expire(&mut self, now: u64, lease: u64) -> Option<(u32, u64)> {
+        let out = self.own.take_if(|t| t.until <= now);
+        if let Some(t) = &out {
             self.passed.insert(t.to, t.until + lease);
         }
-        self.strangers.retain(|t| t.until > now);
+        self.beside.retain(|t| t.until > now);
         self.passed.retain(|_, until| *until > now);
+        out.map(|t| (t.to, now.saturating_sub(t.since)))
+    }
+
+    /// Let the others at it, when one of the network's own has had it to itself for `alone`. That one may go on, beside them, for the rest of its lease.
+    fn frees(&mut self, now: u64, alone: u64) -> Option<(u32, u64)> {
+        let t = self.own.take_if(|t| now.saturating_sub(t.since) >= alone)?;
+        self.joins(t);
+        Some((t.to, now.saturating_sub(t.since)))
+    }
+
+    fn joins(&mut self, t: Lease) {
+        if self.beside.len() >= KNOWN {
+            self.beside.remove(0);
+        }
+        self.beside.push(t);
     }
 
     /// Whether `id`, one of the network's own, may have it.
@@ -764,25 +812,23 @@ impl Lent {
         self.own.is_none() && !self.passed.contains_key(&id)
     }
 
-    fn lend(&mut self, id: u32, since: u64, until: u64) {
+    /// Give it to `id`: to itself, or `beside` whoever else is at it.
+    fn lend(&mut self, id: u32, since: u64, until: u64, beside: bool) {
         if self.has(id) {
             return;
         }
         let lease = Lease { to: id, until, since };
-        if !is_stranger(id) {
+        if beside {
+            self.joins(lease);
+        } else {
             self.own = Some(lease);
-            return;
         }
-        if self.strangers.len() >= KNOWN {
-            self.strangers.remove(0);
-        }
-        self.strangers.push(lease);
     }
 
     /// What `by` sent is not the job's proof. One of the network's own is passed over until then; of a stranger that would say nothing, who has another key.
     fn passes(&mut self, by: u32, until: u64) {
         self.own = self.own.filter(|t| t.to != by);
-        self.strangers.retain(|t| t.to != by);
+        self.beside.retain(|t| t.to != by);
         if !is_stranger(by) {
             self.passed.insert(by, until);
         }
@@ -931,6 +977,7 @@ pub(super) struct Sequencer {
     /// The jobs that provers have, and when each prover last asked.
     lent: BTreeMap<Task, Lent>,
     provers: BTreeMap<u32, u64>,
+    owes: Owes,
     /// What was to be proved when a prover asked last, the most urgent first.
     wanted: Vec<Task>,
     /// The first batch that L1 had not settled when the till was told last.
@@ -1233,6 +1280,7 @@ impl Sequencer {
             roots: (c.env.proved && !c.manifest.execution.custody_room()).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
             provers: BTreeMap::new(),
+            owes: Owes::default(),
             wanted: vec![],
             paid_to: None,
             sent: None,
@@ -1417,7 +1465,7 @@ impl Sequencer {
             },
             "prices": { "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin },
             "proving": self.lent.iter().filter(|l| l.1.is_lent()).map(|(t, l)| {
-                let by: Vec<Lease> = l.own.iter().chain(&l.strangers).copied().collect();
+                let by: Vec<Lease> = l.own.iter().chain(&l.beside).copied().collect();
                 json!({ "what": t.name(), "first": t.first(), "last": t.last(), "provers": by.iter().map(|b| b.to).collect::<Vec<_>>(), "for_ms": by.iter().map(|b| c.now_ms.saturating_sub(b.since)).max() })
             }).collect::<Vec<_>>(),
             "to_prove": self.wanted.iter().map(|t| json!({ "what": t.name(), "first": t.first(), "last": t.last() })).collect::<Vec<_>>(),
@@ -4216,7 +4264,7 @@ impl Sequencer {
             }
         }
         // A stranger counts while it has a job: anybody can ask under any number of keys.
-        let strangers = self.lent.values().filter(|l| !l.strangers.is_empty()).count();
+        let strangers = self.lent.values().filter(|l| l.beside.iter().any(|t| is_stranger(t.to))).count();
         let provers = (self.provers.values().filter(|t| now.saturating_sub(**t) < 2 * lease_ms(c)).count() + strangers) as u64;
         let ahead: u64 = self.lent.iter().filter(|l| l.1.is_lent()).map(|l| l.0).chain(all.iter().filter(|t| !self.lent.contains_key(t))).map(|t| r.pace.of(t)).sum();
         let busy: Vec<Task> = self.lent.iter().filter(|l| l.1.is_lent()).map(|l| *l.0).collect();
@@ -4273,6 +4321,7 @@ impl Sequencer {
         let asks = self.gather(c)?;
         let tasks = self.tasks(c)?;
         let lease = self.leases(c);
+        let custody = c.manifest.execution.custody_room();
         if !self.lent.is_empty() {
             // Mark through the existing index once, without scanning the task list for each lease.
             for task in &tasks {
@@ -4280,11 +4329,17 @@ impl Sequencer {
                     l.wanted = true;
                 }
             }
+            let owes = &mut self.owes;
             self.lent.retain(|t, l| {
                 if !std::mem::take(&mut l.wanted) {
                     return false;
                 }
-                l.expire(now, lease(t));
+                // Who proves for a custody vault settles as well, and two would both pay for that. Its lease ends when it says nothing more, and by nothing else.
+                let settles = custody && matches!(t, Task::Alone(_) | Task::Span { .. });
+                let kept = l.expire(now, lease(t)).or_else(|| if settles { None } else { l.frees(now, LEASES_ALONE * lease(t)) });
+                if let Some((id, ms)) = kept {
+                    owes.kept(id, ms);
+                }
                 true
             });
         }
@@ -4344,7 +4399,10 @@ impl Sequencer {
             }
             _ => self.job_of(c, &t),
         };
-        self.lent.entry(t).or_default().lend(id, now, now + lease(&t));
+        // Who settles what it proves is never one of two.
+        let settles = custody && matches!(t, Task::Alone(_) | Task::Span { .. });
+        let beside = is_stranger(id) || self.owes.owes(id) && !settles;
+        self.lent.entry(t).or_default().lend(id, now, now + lease(&t), beside);
         out.push(send(from, WireMsg::ProverJobAssigned { job }));
         Ok(out)
     }
@@ -4369,6 +4427,9 @@ impl Sequencer {
     /// The proof of `t` is here and good. What it took one of the network's own counts for the next; a stranger may have kept it for as long as it liked.
     fn proved(&mut self, c: &Common, t: &Task, by: u32) -> NodeEffect {
         let since = self.lent.remove(t).and_then(|l| l.of(by)).filter(|_| !is_stranger(by)).map(|l| l.since);
+        if since.is_some_and(|at| c.now_ms.saturating_sub(at) < self.leases(c)(t)) {
+            self.owes.brought(by);
+        }
         if let (Some(r), Some(since)) = (&mut self.roots, since) {
             r.pace.proved(t, c.now_ms.saturating_sub(since));
         }
@@ -5536,21 +5597,21 @@ mod tests {
                 let mut l = Lent::default();
                 // One person with so many keys: each is given the job and lets the lease run out, or sends what is no proof, over and over.
                 for s in 0..strangers {
-                    l.lend(STRANGE + s, 0, 100);
+                    l.lend(STRANGE + s, 0, 100, true);
                     if spoil {
                         l.passes(STRANGE + s, 100);
                     }
                 }
                 let honest = STRANGE + strangers;
-                assert!(l.strangers.len() <= KNOWN && l.passed.is_empty());
-                l.lend(honest, 5, 105);
-                l.lend(honest, 50, 505);
+                assert!(l.beside.len() <= KNOWN && l.passed.is_empty());
+                l.lend(honest, 5, 105, true);
+                l.lend(honest, 50, 505, true);
                 assert!(l.of(honest).is_some_and(|t| t.until == 105), "asking again makes no lease longer");
                 assert!(l.free_for(own) && l.free_for(named));
-                l.lend(own, 0, 100);
+                l.lend(own, 0, 100, false);
                 assert!(l.has(own) && !l.free_for(named), "one of the network's own has it, and no other of those starts beside it");
                 // One of the network's own that lets its lease run out is passed over for a while.
-                l.expire(100, 100);
+                assert_eq!(l.expire(100, 100), Some((own, 100)));
                 assert!(!l.free_for(own) && l.free_for(named));
                 l.expire(200, 100);
                 assert!(l.free_for(own) && !l.is_lent());
@@ -5655,7 +5716,7 @@ mod tests {
         let (t, was) = (Task::Root { first: 0, last: 1 }, pace(s));
         let keeps = |s: &mut Sequencer, c: &mut Common, by: u32| {
             let lease = s.leases(c)(&t);
-            s.lent.entry(t).or_default().lend(by, c.now_ms, c.now_ms + lease);
+            s.lent.entry(t).or_default().lend(by, c.now_ms, c.now_ms + lease, is_stranger(by));
             c.now_ms += lease - 1;
             s.proved(c, &t, by);
         };

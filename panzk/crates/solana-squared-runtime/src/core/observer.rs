@@ -43,9 +43,12 @@ pub(super) struct Worker {
     busy: Option<(u64, u64)>,
     /// When it last said to who gave it the job that it is at it.
     said_ms: u64,
-    /// The last result, for a sequencer that did not get it.
+    /// The last result, for a sequencer that did not get it, and when each was sent it last.
     done: Option<(u64, WireMsg)>,
+    sent: BTreeMap<PeerId, u64>,
     asked_ms: Option<u64>,
+    /// Whom it asked and has no answer of yet, and when.
+    open: BTreeMap<PeerId, u64>,
     /// How often it asked: where there are many producers, it asks one after another.
     asked: u64,
     /// Whose job it is on.
@@ -76,7 +79,7 @@ impl Worker {
     }
 
     pub(super) fn new(id: u32) -> Self {
-        Worker { id, busy: None, said_ms: 0, done: None, asked_ms: None, asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
+        Worker { id, busy: None, said_ms: 0, done: None, sent: BTreeMap::new(), asked_ms: None, open: BTreeMap::new(), asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
     }
 
     pub(super) fn status(&self) -> Value {
@@ -95,9 +98,14 @@ impl Worker {
             out.push(send(self.of, WireMsg::AtProverJob { prover_id: self.id }));
         }
         if !submitting && self.busy.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
-            self.asked_ms = Some(c.now_ms);
-            self.asked += 1;
-            out.push(send(c.maker(self.asked), WireMsg::PollProverJob { prover_id: self.id, within: None }));
+            // One question at a time for each. Who is behind reads them all at once, and would answer each with the same job of megabytes.
+            self.open.retain(|_, at| c.now_ms.saturating_sub(*at) < c.retry_ms());
+            let turns = self.asked + 1..=self.asked + c.makers()?.len().max(1) as u64;
+            if let Some(turn) = turns.into_iter().find(|n| !self.open.contains_key(&c.maker(*n))) {
+                (self.asked_ms, self.asked) = (Some(c.now_ms), turn);
+                self.open.insert(c.maker(turn), c.now_ms);
+                out.push(send(c.maker(turn), WireMsg::PollProverJob { prover_id: self.id, within: None }));
+            }
         }
         Ok(out)
     }
@@ -220,6 +228,7 @@ impl Worker {
         }
         let msg = WireMsg::SubmitProverOutput { output: o };
         self.done = Some((id, msg.clone()));
+        self.sent = BTreeMap::from([(self.of, c.now_ms)]);
         self.asked_ms = None;
         Ok(vec![send(self.of, msg)])
     }
@@ -233,11 +242,15 @@ impl Worker {
 
     pub(super) fn on_msg(&mut self, c: &mut Common, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
         match msg {
-            WireMsg::ProverJobAssigned { job: None } => Ok(vec![]),
+            WireMsg::ProverJobAssigned { job: None } => {
+                self.open.remove(&from);
+                Ok(vec![])
+            }
             WireMsg::ProverJobAssigned { job: Some(job) } => {
                 if !matches!(from, PeerId::Sequencer | PeerId::Producer(_)) {
                     return Err("jobs are the sequencer's to give".into());
                 }
+                self.open.remove(&from);
                 #[cfg(feature = "last-proof")]
                 if let ProverJob::Custody { seq, verifier, circuit, .. } = &job {
                     super::custody::current(c, &super::custody::frame(&job)?, *verifier, *circuit)?;
@@ -247,6 +260,11 @@ impl Worker {
                 }
                 let id = job.id() & !OWN_JOB;
                 if let Some((_, msg)) = self.done.as_ref().filter(|d| d.0 == id) {
+                    // It may be on its way there: a proof is megabytes, and is not sent once for every time that the job is given.
+                    if self.sent.get(&from).is_some_and(|at| c.now_ms.saturating_sub(*at) < c.round_ms) {
+                        return Ok(vec![]);
+                    }
+                    self.sent.insert(from, c.now_ms);
                     return Ok(vec![send(from, msg.clone())]);
                 }
                 if self.busy.is_some() {
