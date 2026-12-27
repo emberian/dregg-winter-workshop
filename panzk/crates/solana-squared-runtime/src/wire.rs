@@ -2684,6 +2684,16 @@ pub enum WireMsg {
     ProverJobAssigned {
         job: Option<ProverJob>,
     },
+    /// A producer has the proof by which L1 settles the batches `first` to `last` at once, and settles them when L1 has come to the first. The other producers leave them to it for a while
+    /// ([`crate::core`], `settlers`).
+    Settles {
+        first: u64,
+        last: u64,
+    },
+    /// A producer has settled, and L1 waits for the batch `next` now. Whoever settles that one looks there at once. It goes by what it sees there and not by this.
+    Settled {
+        next: u64,
+    },
     /// Prover Worker delivers a finished `BatchZk` or `L1Proof` back to Sequencer.
     SubmitProverOutput {
         output: ProverOutput,

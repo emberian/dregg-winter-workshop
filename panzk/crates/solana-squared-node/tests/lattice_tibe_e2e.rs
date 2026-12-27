@@ -768,7 +768,7 @@ fn proof_settled_multi_seat_tibe_on_l1() {
                             jobs.run();
                             queue.push_back((to, NodeIn::Checked { id }));
                         }
-                        NodeEffect::WsBroadcast(_) | NodeEffect::Proofs(_) | NodeEffect::ProveSlot(_) | NodeEffect::Sitting(_) => {}
+                        NodeEffect::WsBroadcast(_) | NodeEffect::Proofs(_) | NodeEffect::ProveSlot(_) | NodeEffect::LookAtL1 | NodeEffect::Sitting(_) => {}
                     }
                 }
             }

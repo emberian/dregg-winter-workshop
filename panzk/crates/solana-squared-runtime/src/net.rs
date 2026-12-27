@@ -27,7 +27,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -139,6 +139,7 @@ struct Effects {
     ws: broadcast::Sender<WsEvent>,
     alarms: Arc<Alarms>,
     l1: std_mpsc::Sender<L1Action>,
+    look: Arc<AtomicBool>,
     prover: std_mpsc::Sender<ProverJob>,
     slots: std_mpsc::Sender<Box<Making>>,
     /// A member's keys of an epoch, and those of a slab of tickets.
@@ -404,6 +405,7 @@ impl Effects {
                 NodeEffect::ProveSlot(making) => {
                     let _ = self.slots.send(making);
                 }
+                NodeEffect::LookAtL1 => self.look.store(true, Ordering::Relaxed),
                 NodeEffect::MakeKeys(job) => {
                     let _ = self.keys[usize::from(job.slab.is_some())].send(job);
                 }
@@ -633,7 +635,7 @@ fn l1_loop(
                     }
                 }
             }
-            if done.recv_timeout(every) == Err(std_mpsc::RecvTimeoutError::Disconnected) {
+            if !watch.rests(every, &done) {
                 return;
             }
         }
@@ -2634,6 +2636,8 @@ pub async fn start_daemon(
     let (core_cfg, core_manifest, core_ws, core_alarms) = (cfg.clone(), manifest.clone(), ws.clone(), alarms.clone());
     let queues: Arc<Mutex<HashMap<PeerId, Queue>>> = Arc::default();
     let core_queues = queues.clone();
+    let look = Arc::new(AtomicBool::new(false));
+    let core_look = look.clone();
     let (go_tx, go) = std_mpsc::channel::<Opens>();
     let known: Known = Arc::default();
     {
@@ -2675,6 +2679,7 @@ pub async fn start_daemon(
             ws: core_ws,
             alarms: core_alarms,
             l1: l1_tx,
+            look: core_look,
             producers: core_manifest.producers.as_ref().map_or(0, |p| p.list.len() as u32),
             prover: prover_tx,
             slots: slots_tx,
@@ -2704,7 +2709,7 @@ pub async fn start_daemon(
     // L1. The client may block, and is made, used and dropped on its own thread.
     let (l1_cfg, l1_manifest, l1_core, l1_slot, l1_ws, l1_alarms) = (cfg.clone(), manifest.clone(), core_tx.clone(), slot.clone(), ws.clone(), alarms.clone());
     let looks = if crate::l1::is_local(&crate::l1::rpc_url(&manifest)) { every } else { every.max(REMOTE_L1) };
-    let l1_watch = Arc::new(L1Watch::new(looks));
+    let l1_watch = Arc::new(L1Watch::new(looks, look));
     let watching = l1_watch.clone();
     let (made_tx, made) = oneshot::channel();
     thread("ssq-l1", &ended_tx, move || {

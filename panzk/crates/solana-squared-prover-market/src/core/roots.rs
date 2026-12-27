@@ -276,6 +276,13 @@ impl Roots {
         self.roots.retain(|r| r.part.first >= next);
     }
 
+    /// Whoever else has a proof for the batches of a root that is to be made here settles them: `others` says it of the first and the last. What was folded for it is kept, for they may not.
+    pub fn yields(&mut self, others: impl Fn(u64, u64) -> bool) {
+        for r in self.roots.extract_if(.., |r| r.words.is_none() && others(r.part.first, r.part.last)) {
+            self.parts.insert(r.part.first, r.part);
+        }
+    }
+
     /// Put back those of the proofs under `p` whose batches are all to be kept.
     fn apart(&mut self, p: Part, keep: impl Fn(u64) -> bool + Copy) {
         if (p.first..=p.last).all(keep) {

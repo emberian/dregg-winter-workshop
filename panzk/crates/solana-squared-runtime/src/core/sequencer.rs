@@ -47,6 +47,8 @@ use super::roots::{self, Halves, Roots, Task};
 
 #[path = "idle.rs"]
 mod idle;
+#[path = "settlers.rs"]
+mod settlers;
 use super::{
     Body, Digest, opening_of,     BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
@@ -988,6 +990,7 @@ pub(super) struct Sequencer {
     #[cfg(feature = "last-proof")]
     span_limit: Option<(u64, u64)>,
     idle: idle::Idle,
+    settlers: settlers::Settlers,
     /// The jobs that provers have, and when each prover last asked.
     lent: BTreeMap<Task, Lent>,
     provers: BTreeMap<u32, u64>,
@@ -1287,6 +1290,7 @@ impl Sequencer {
             flight: None,
             behind: BTreeMap::new(),
             idle: idle::Idle::new(place),
+            settlers: settlers::Settlers::new(place),
             #[cfg(feature = "last-proof")]
             custody_prefix: (0, [0; 32]),
             #[cfg(feature = "last-proof")]
@@ -4307,10 +4311,15 @@ impl Sequencer {
         let settles = self.roots.as_ref().map_or(0, |r| r.pace.settles);
         // A refusal leaves the first batch on L1's frontier. Deposits may now be overdue,
         // so reach must be able to join it to the batches that finish taking them in.
-        match self.sent.filter(|s| s.first == next && s.refused == 0) {
+        let mut at = match self.sent.filter(|s| s.first == next && s.refused == 0) {
             Some(s) => roots::L1 { next: s.last + 1, busy_ms: settles.saturating_sub(c.now_ms.saturating_sub(s.since_ms)) },
             None => roots::L1 { next, busy_ms: 0 },
+        };
+        // And past those that others have said they settle.
+        while let Some(last) = self.settlers.past(at.next) {
+            at = roots::L1 { next: last + 1, busy_ms: at.busy_ms + settles };
         }
+        at
     }
 
     /// Select once per vault prefix, after the previous proof lands. Keep
@@ -4359,8 +4368,17 @@ impl Sequencer {
             .map(|(member, msg)| send(PeerId::Committee(member), msg)).collect())
     }
 
-    /// What is to be proved, the first of it first: the committee signs nothing before its proof, so those come before what is for L1.
+    /// What is to be proved here, without what is for the settlement of batches that others have said they settle.
     fn tasks(&mut self, c: &Common) -> Result<Vec<Task>, String> {
+        let mut all = self.all_tasks(c)?;
+        if !c.manifest.execution.custody_room() {
+            all.retain(|t| matches!(t, Task::Committee(_)) || !self.settlers.have(t.first(), t.last()));
+        }
+        Ok(all)
+    }
+
+    /// What is to be proved, the first of it first: the committee signs nothing before its proof, so those come before what is for L1.
+    fn all_tasks(&mut self, c: &Common) -> Result<Vec<Task>, String> {
         let (now, at) = (c.now_ms, self.at_l1(c));
         let mine = |q: &Sequenced| q.until_ms.is_none_or(|t| t <= now);
         let mut all: Vec<Task> = self.behind.iter().filter(|(_, q)| q.settled.is_none() && q.cert.is_none() && mine(q)).map(|b| Task::Committee(*b.0)).collect();
@@ -4380,6 +4398,7 @@ impl Sequencer {
             return Ok(all);
         }
         let Some(r) = &mut self.roots else { return Ok(all) };
+        r.yields(|first, last| self.settlers.have(first, last));
         // Where one proof takes several batches, a batch is for a root only where that does not do.
         let direct = idle::Idle::direct(c, r.most()) > 1;
         if direct {
@@ -4882,6 +4901,11 @@ impl Sequencer {
             out.push(alert("root_refused", format!("L1 did not take the batches {first} to {} by one proof: they settle one by one", s.last)));
             return Ok(out);
         }
+        out.extend(self.says_what_it_settles(c, first));
+        // What it has begun it goes on with, whoever says that it settles it too.
+        if again.is_none() && self.is_left(c, first) {
+            return Ok(out);
+        }
         let Some((action, last, proof)) = self.next_settlement(c, first)? else { return Ok(out) };
         let now = c.now_ms;
         self.sent = Some(again.filter(|s| s.last == last).map_or(Sent { first, last, since_ms: now, at_ms: now, refused: 0 }, |s| Sent { at_ms: now, ..s }));
@@ -4890,6 +4914,38 @@ impl Sequencer {
         }
         out.push(NodeEffect::SubmitL1(action));
         Ok(out)
+    }
+
+    /// Tell the other producers of each settlement from the batch `next` on that this one has the proof of, once.
+    fn says_what_it_settles(&mut self, c: &Common, next: u64) -> Effects {
+        if self.turn.is_none() || c.manifest.execution.custody_room() {
+            return vec![];
+        }
+        let certified = |seq: u64| self.behind.get(&seq).and_then(|q| q.cert.as_ref()).is_some();
+        let mut has = vec![];
+        let mut seq = next;
+        while let Some(q) = self.behind.get(&seq) {
+            let span = self.idle.at(seq).filter(|s| s.words.is_some()).map(|s| s.last);
+            let last = span.or_else(|| self.roots.as_ref()?.ready(seq).map(|r| r.last)).or_else(|| q.l1_proof.as_ref().map(|_| seq));
+            // Not before it may begin itself: the others' time runs from the word on.
+            let may = q.until_ms.is_none_or(|t| t <= c.now_ms);
+            has.extend(last.filter(|l| may && certified(*l)).map(|l| (seq, l)));
+            seq = last.unwrap_or(seq) + 1;
+        }
+        has.into_iter().filter(|(first, last)| self.settlers.says(*first, *last)).map(|(first, last)| to_all(BroadcastTarget::AllProducers, WireMsg::Settles { first, last })).collect()
+    }
+
+    /// Whether the settlement that L1 waits for is left to another producer, which has said that it has the proof.
+    fn is_left(&mut self, c: &Common, first: u64) -> bool {
+        // The time of a word runs here alone, so also for a batch whose maker is not known here: nobody has it proved as long as the word stands.
+        let maker = c.chain.as_ref().and_then(|k| k.position(&k.block(first)?.producer)).unwrap_or(0);
+        let long = self.is_long(first, first);
+        self.settlers.leaves(first, maker as u32, long, c.now_ms).is_some()
+    }
+
+    /// Whether L1 is shown proofs about private notes with those batches.
+    fn is_long(&self, first: u64, last: u64) -> bool {
+        self.behind.range(first..=last).any(|(_, q)| q.a.proofs.iter().any(|p| !matches!(p, Proof::Signed { .. })))
     }
 
     /// The action, last batch and exact prover task chosen for this settlement. `None` while something is still to be made. Anybody may settle a batch: its maker does, and the other
@@ -5002,14 +5058,21 @@ impl Sequencer {
     /// Let go of the batches L1 has settled: their promises are kept, and the log need not go behind them.
     fn settled(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some((next, trail)) = c.l1.as_ref().map(|l| (l.seq, l.trail)) else { return Ok(vec![]) };
+        let mine = self.sent.is_some_and(|s| s.first < next && s.last + 1 == next);
         if let Some(r) = &mut self.roots {
             if let Some(s) = self.sent.take_if(|s| s.first < next).filter(|s| s.last + 1 == next) {
-                r.pace.settled(c.now_ms.saturating_sub(s.since_ms));
+                let (ms, long) = (c.now_ms.saturating_sub(s.since_ms), self.behind.range(s.first..=s.last).any(|(_, q)| q.a.proofs.iter().any(|p| !matches!(p, Proof::Signed { .. }))));
+                r.pace.settled(ms);
+                self.settlers.took(long, ms);
             }
             self.idle.settled(next);
             r.settled(next);
         }
+        self.settlers.settled(next);
         let mut out = vec![];
+        if mine && self.turn.is_some() {
+            out.push(to_all(BroadcastTarget::AllProducers, WireMsg::Settled { next }));
+        }
         while let Some((&seq, q)) = self.behind.first_key_value().filter(|b| *b.0 < next) {
             if seq + 1 == next && trail != q.a.header.leaves(&HostKeccak256) {
                 return Err(format!("L1 settled another batch at {seq}"));
@@ -5172,6 +5235,17 @@ impl Sequencer {
                 }
                 self.take(c)
             }
+            WireMsg::Settles { first, last } => match from {
+                PeerId::Producer(by) if self.turn.is_some() => {
+                    self.settlers.hear(by, first, last);
+                    Ok(vec![])
+                }
+                _ => Err("a word about settling from somebody who makes no batches".into()),
+            },
+            WireMsg::Settled { next } => match from {
+                PeerId::Producer(by) if self.turn.is_some() => Ok(self.settlers.looks(by, next).then_some(NodeEffect::LookAtL1).into_iter().collect()),
+                _ => Err("a word about settling from somebody who makes no batches".into()),
+            },
             WireMsg::FetchOpened { seq } => Ok(self.opened.get(&seq).map(|m| send(from, m.clone())).into_iter().collect()),
             WireMsg::InclusionList { list_hex, actions } => self.hear_list(c, &list_hex, actions),
             WireMsg::FetchFlowPaid { seq, batch_root_hex } if matches!(from, PeerId::Producer(_)) => self.say_paid(from, seq, &batch_root_hex),

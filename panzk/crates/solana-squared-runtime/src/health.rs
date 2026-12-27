@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -103,11 +104,30 @@ pub struct L1Watch {
     /// Silence for longer than this is a failure.
     patience: Duration,
     seen: Mutex<Seen>,
+    /// Somebody wants it to look now ([`crate::core::NodeEffect::LookAtL1`]).
+    look: Arc<AtomicBool>,
 }
 
+/// How often it asks whether somebody wants it to look.
+const HEEDS: Duration = Duration::from_millis(20);
+
 impl L1Watch {
-    pub fn new(poll: Duration) -> Self {
-        L1Watch { begun: Instant::now(), patience: (20 * poll).max(LEAST_PATIENCE), seen: Mutex::default() }
+    pub fn new(poll: Duration, look: Arc<AtomicBool>) -> Self {
+        L1Watch { begun: Instant::now(), patience: (20 * poll).max(LEAST_PATIENCE), seen: Mutex::default(), look }
+    }
+
+    /// Wait until `every` is over, or something `done` on L1, or somebody wants it to look. `false`: nothing is done there any more.
+    pub fn rests(&self, every: Duration, done: &std::sync::mpsc::Receiver<()>) -> bool {
+        let end = Instant::now() + every;
+        while !self.look.swap(false, Ordering::Relaxed) {
+            let left = end.saturating_duration_since(Instant::now());
+            match done.recv_timeout(left.min(HEEDS)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if left > HEEDS => {}
+                _ => break,
+            }
+        }
+        true
     }
 
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
@@ -380,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_node_is_ready_when_it_can_do_its_work() {
-        let watch = |patience| L1Watch { begun: Instant::now(), patience, seen: Mutex::default() };
+        let watch = |patience| L1Watch { begun: Instant::now(), patience, seen: Mutex::default(), look: Arc::default() };
         let (l1, strict) = (watch(Duration::from_secs(60)), watch(Duration::ZERO));
         let status = |frozen: bool, shows: bool, solvent: bool| {
             json!({ "vault": { "seq": 4, "frozen": frozen, "solvent": solvent, "held_lamports": "1", "owed_lamports": "2" }, "shows_settled": shows, "certified_seq": 3 })

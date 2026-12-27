@@ -1,0 +1,2 @@
+one-settler	solana-squared-node	test:samasika_consensus	-	settlers::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=16	--nocapture --test-threads=2
+one-settler	solana-squared-runtime	lib	-	core::sequencer::settlers::	light	-	--nocapture

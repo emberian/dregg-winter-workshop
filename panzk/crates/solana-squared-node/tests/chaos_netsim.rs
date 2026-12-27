@@ -686,6 +686,7 @@ impl Sim {
                     let when = self.now + 1 + self.rng.below(300);
                     self.at(when, Event::Checked(p, id, jobs));
                 }
+                NodeEffect::LookAtL1 => panic!("{p:?} is one sequencer, and nobody settles before it"),
                 NodeEffect::ProveSlot(m) => panic!("{p:?} is one sequencer, and draws no slot: {m:?}"),
                 NodeEffect::SubmitL1(a) if matches!(p, PeerId::Watchtower(_)) && name(p, &a).starts_with("slash") && !self.lost.is_empty() => {
                     self.acts.push((p, name(p, &a), Err("lost".into())));

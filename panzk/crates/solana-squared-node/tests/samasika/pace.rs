@@ -14,7 +14,7 @@ fn proof_ms(job: &ProverJob) -> u64 {
         _ => 4_000,
     }
 }
-const SETTLES_MS: u64 = 8_000;
+pub(super) const SETTLES_MS: u64 = 8_000;
 
 /// L1 and the provers at their own speed.
 #[derive(Default)]
@@ -28,6 +28,10 @@ pub(super) struct Pace {
     pub begun: Vec<(PeerId, u64, u64, u64)>,
     /// Until when L1 takes nothing.
     pub away_until: u64,
+    /// Producers that say that they settle, and whose settlements come to nothing.
+    pub never: BTreeSet<PeerId>,
+    /// Producers that know nothing of the word: none reaches them, and they give none.
+    pub old: BTreeSet<PeerId>,
 }
 
 impl Pace {
@@ -54,8 +58,8 @@ impl Pace {
     }
 
     /// Whether what `p` was at comes to an end on L1.
-    pub fn ends(&mut self, p: PeerId, a: &L1Action) -> bool {
-        !matches!(a, L1Action::SettleTrustlessProof { .. }) || self.at.remove(&p).is_some()
+    pub fn ends(&mut self, p: PeerId, a: &L1Action, up: bool) -> bool {
+        !matches!(a, L1Action::SettleTrustlessProof { .. }) || self.at.remove(&p).is_some() && up && !self.never.contains(&p)
     }
 }
 
@@ -70,6 +74,8 @@ pub(super) struct Ran {
     /// How long batches waited from when they were locked, in the mean and at the most.
     pub mean_ms: u64,
     pub most_ms: u64,
+    /// From the end of each settlement on L1 to the beginning of the next, of those that waited already.
+    pub idle_ms: Vec<u64>,
 }
 
 /// `batches` one after another, each `every_ms`, with something that happens on the way.
@@ -100,7 +106,9 @@ pub(super) fn run(name: &str, batches: u64, every_ms: u64, mut on_the_way: impl 
     let pace = s.pace.take().unwrap();
     // What ended on L1 is one settlement for all the batches that came to be settled at the same moment.
     let needed = settled.iter().collect::<BTreeSet<_>>().len();
-    let r = Ran { batches: settled.len() as u64, needed, begun: pace.begun.len(), proofs: pace.proofs, mean_ms: waits.iter().sum::<u64>() / waits.len() as u64, most_ms: *waits.iter().max().unwrap(), took_ms: s.now - began };
+    let idle_ms = (1..settled.len()).filter(|i| settled[*i] > settled[*i - 1] && locked[*i] + 8_000 < settled[*i - 1])
+        .filter_map(|i| Some(pace.begun.iter().find(|b| b.1 == first + i as u64)?.3.saturating_sub(settled[i - 1]))).collect();
+    let r = Ran { idle_ms, batches: settled.len() as u64, needed, begun: pace.begun.len(), proofs: pace.proofs, mean_ms: waits.iter().sum::<u64>() / waits.len() as u64, most_ms: *waits.iter().max().unwrap(), took_ms: s.now - began };
     println!("{name}: {} batches in {} settlements, {} begun ({:.2} times), {} proofs; all settled after {} ms; a batch waited {} ms, {} at the most; {:?}", r.batches, r.needed, r.begun, r.begun as f64 / r.needed as f64, r.proofs, r.took_ms, r.mean_ms, r.most_ms,
         pace.begun.iter().map(|b| (match b.0 { PeerId::Producer(i) => i.to_string(), p => format!("{p:?}") }, b.1, b.2, b.3.saturating_sub(began) / 100)).collect::<Vec<_>>());
     r

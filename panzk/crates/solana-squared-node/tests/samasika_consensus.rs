@@ -52,6 +52,8 @@ mod private;
 mod pace;
 #[path = "samasika/company.rs"]
 mod company;
+#[path = "samasika/settlers.rs"]
+mod settlers;
 #[path = "samasika/standing.rs"]
 mod standing;
 mod trader;
@@ -437,6 +439,9 @@ impl Sim {
         if self.no_strips == Some(to) && matches!(msg, WireMsg::PublishDaStrip { .. }) {
             return;
         }
+        if matches!(msg, WireMsg::Settles { .. }) && self.pace.as_ref().is_some_and(|x| x.old.contains(&from) || x.old.contains(&to)) {
+            return;
+        }
         if self.silent.contains(&from) {
             return self.letters.push((from, to, msg));
         }
@@ -563,6 +568,10 @@ impl Sim {
                 let (ms, output) = if let Some(x) = &mut self.pace { x.proves(&job, make) } else { (200, make()) };
                 self.at(self.now + ms, Event::Give(p, NodeIn::ProverCompleted(output)));
             }
+            NodeEffect::LookAtL1 => {
+                let l1 = self.seen(p);
+                self.at(self.now + 50, Event::Give(p, NodeIn::L1Observed(l1)));
+            }
             NodeEffect::ProveSlot(m) => {
                 let t = Instant::now();
                 let proof = m.prove();
@@ -655,7 +664,8 @@ impl Sim {
                     Event::Up(p) if self.nodes[&p].is_none() => self.up(p),
                     Event::Up(_) => {}
                     Event::Lands(p, a, answered) => {
-                        if self.pace.as_mut().is_none_or(|x| x.ends(p, &a)) {
+                        let up = self.nodes[&p].is_some();
+                        if self.pace.as_mut().is_none_or(|x| x.ends(p, &a, up)) {
                             self.lands(p, &a, answered);
                         }
                     }

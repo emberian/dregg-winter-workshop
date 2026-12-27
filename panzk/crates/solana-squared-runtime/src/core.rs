@@ -275,6 +275,8 @@ pub enum NodeEffect {
     RunProverJob(ProverJob),
     /// Prove a slot this node won, in this process: it has the producer's secret. [`NodeIn::SlotProved`] answers it.
     ProveSlot(Box<Making>),
+    /// Look at L1 now and not at the next time: this node settles next, and whoever settled last says that it has.
+    LookAtL1,
     /// Make this member's keys of an epoch, in this process and beside this state machine. [`NodeIn::KeysMade`] answers it.
     MakeKeys(Box<KeyJob>),
     /// The members' nodes are these from now on, as far as they are not the manifest's.
