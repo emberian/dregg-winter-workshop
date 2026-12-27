@@ -2162,7 +2162,9 @@ def provers():
                 )
                 + "\n"
             )
-            deps += 'panzk-zkvm = { workspace = true, features = ["deterministic-testing", "session-fixtures"] }\n'
+            # Replays on older nodes keep that revision's development features.
+            dev = manifest(R).read_text().split("[dev-dependencies]", 1)[1].split("[features]", 1)[0]
+            deps += next(l for l in dev.splitlines() if l.startswith("panzk-zkvm = ")) + "\n"
         write(manifest(pkg), header + "\n[dependencies]\n" + deps)
         edit(manifest(R), "[dependencies]\n", f"[dependencies]\n{pkg} = {{ workspace = true }}\n")
         lockfile(R, pkg)
