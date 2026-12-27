@@ -11,7 +11,7 @@ positive premise. With a database $D$ of facts and a domain $\{0,\dots,N-1\}$ it
 
 The tie in test~(2) makes this possible. Grant every negated premise and close $D$ under the remaining positive clauses. A fact that is not derived even then has in each instance a positive premise that is not derived either. All these facts are false together, at rank $0$, and need not be listed.
 
-A \emph{table certificate} for $(P,D)$ is a strictly sorted list $A$ of facts with a truth value and a rank for each such that
+Number the relations, and order facts lexicographically, first by relation and then by their arguments from left to right. A \emph{table certificate} for $(P,D)$ is a list $A$ of facts, strictly sorted in this order, with a truth value and a rank for each such that
 \begin{enumerate}[label=(\alph*),leftmargin=2.1em]
 \item $A$ contains $D$ and is closed: if a substitution maps all positive premises of a clause into $A$, the head is in $A$;
 \item the values and ranks are a single-rank certificate for the program that consists of the facts of $D$, as rules without premises, and of the clause instances of (a), without their negated premises outside $A$.
@@ -29,18 +29,21 @@ Nothing in the certificate mentions $N$, so one table serves all sufficiently la
 \subsection{Search in Place of Indexing}
 
 For ground programs every premise is a number, and the checker reads its rank in one step. Here premises are facts that have to be found, and the instances of condition~(a) are
-the results of joins. A hash table finds a fact in constant expected time but gives no such bound in the worst case. The table is sorted, so binary search does.
+the results of joins. A hash table finds a fact in constant expected time but gives no such bound in the worst case. The table is sorted, so binary search does. In the lexicographic order, moreover, the facts of one relation that agree in their first arguments are adjacent.
 
 To join the premises of a clause with $A$, take the first premise, find by two binary searches the contiguous range of rows that match its relation and those leading arguments that are already known. Test the other arguments on each row of the range, and continue from each match with the next premise. This handles any number of premises, cyclic
-joins included. Each resulting instance is translated to row numbers by one search per fact, and the ground scan of Section~\ref{sec:wfs} finishes the check.
+joins included. Each resulting instance is translated to row numbers by one search for its head and one for each premise. A negated premise that is not found is then left out, as condition~(b) says, and the ground scan of Section~\ref{sec:wfs} finishes the check.
 
 \begin{thm}[loglinear bound]\label{thm:loglinear}
-Let the clauses number $c$, let $J$ be the number of rows that the joins inspect, matching or not, let $\ell = \lfloor \log_2 \max(1,|A|) \rfloor$, and let the resulting ground program have $m$ rules and $L$ premises. The checker takes at most
+Let $c$ be the number of clauses, $J$ the number of rows that the joins inspect, matching or not, and $\ell = \lfloor \log_2 \max(1,|A|) \rfloor$. Let $m$ be the number of facts of $D$ and clause instances of condition~(a) together, and $L$ the number of premises of these instances, positive and
+negated, where every occurrence counts, also of a negated premise outside $A$. Not counting the tests that clauses are safe and that clauses, $D$ and $A$ respect the arities, the checker takes at most
 \[ 2\,(c + |D| + |A| + J + m + L)\,(\ell + 3) \]
 comparisons and visits, for every input, accepted or not.
 \end{thm}
 
-Variables thus add a logarithmic factor for each inspected row to the linear check of ground rules. The number $J$ depends on the order of the premises, and it can exceed the number of results when a partial match has no continuation.
+A negated premise outside $A$ counts because only a search shows that it is absent. In the example $c = 1$, $J = 8$ and $m = L = 16$, and two of the 16 premises are the absent $\neg\rel{win}(f)$. An input that fails those tests, or whose table is not sorted, is refused before any join.
+
+Variables thus add a logarithmic factor to the linear check of ground rules, and the inspected rows to its size. The number $J$ depends on the order of the premises, and it can exceed the number of results when a partial match has no continuation.
 
 \subsection{Leaving out Blocked Facts}
 

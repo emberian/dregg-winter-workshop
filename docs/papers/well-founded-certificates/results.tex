@@ -91,7 +91,7 @@ For a finite graph with natural numbers as costs, ranks that pass the test of Se
 \begin{res}[table certificates]\label{res:table}
 Theorem~\ref{thm:table} and the bound of Theorem~\ref{thm:loglinear} hold. A join returns exactly the substitutions that map all premises into the table. Starting from a given partial substitution, it takes at most $2(\ell + 1) + J'\,(2\ell + 3)$ comparisons for $J'$ inspected rows and $\ell$ as in Theorem~\ref{thm:loglinear}. A certifying solver answers for every well-formed program and database, with the least closed table, and every answer is the well-founded model.
 \leanpart{\lean{checkTableLoglinear\_iff}, \lean{checkTableLoglinear\_steps\_le}, \lean{mem\_joinSortedCounted\_iff}, \lean{solver\_sound}.}
-\rpart{Scope.} Safe clauses without function symbols. Comparisons are of facts and prefixes of facts. The bound is in the rows inspected, not in the size of the result.
+\rpart{Scope.} Safe clauses without function symbols. Comparisons are of facts and prefixes of facts, and the tests of safety and arities are not counted. The bound is in the rows inspected, not in the size of the result.
 \end{res}
 
 \begin{res}[guarded tables]\label{res:guarded}

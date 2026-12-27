@@ -1,6 +1,6 @@
 \section{Conclusion}\label{sec:conclusion}
 
-A nested fixpoint needs one number per state to be checked. At arbitrary depth the priorities, read in rank order, supply the nesting, and a stack recovers it together with a term that builds the system. At depth two, the case of programs with negation, a tie of false atoms is the only circular support, and one scan
+A nested fixpoint needs one rank per state to be checked. At arbitrary depth the priorities, read in rank order, supply the nesting, and a stack recovers it together with a term that builds the system. At depth two, the case of programs with negation, a tie of false atoms is the only circular support, and one scan
 decides all three truth values.
 
 The certificates cover whole models and not single queries. The verified solvers are references for completeness and not fast programs. The guarded tables of Section~\ref{sec:datalog} have a verified definition but no verified general checker. Whether ties can replace the stack at some depth above two, for a third truth value beside the two winners, is open.

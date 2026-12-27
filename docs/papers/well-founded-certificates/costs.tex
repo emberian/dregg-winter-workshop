@@ -13,7 +13,7 @@ Input & $n$ & $m$ & depth & integers & solve & check & ratio \\
 \end{table*}
 
 \para{Setting.} The measured programs are the Lean definitions of the checkers, compiled to native code by Lean~4.37.1. They ran on one core of an \NProcessor{} processor to which the process was pinned. The machine has \NThreads{} hardware threads and was shared: its one-minute load was between \NLoadLow{} and
-\NLoadHigh{} during the run. Each entry is the median of nine batches of at least 8\,ms, taken in turn over the methods. Appendix~\ref{app:measure} gives all medians with their ranges. Solving times are those of solvers written for this comparison, and
+\NLoadHigh{} during the run. Each entry is the median of nine batches, taken in turn over the methods. The number of repetitions in a batch, from 1 to 5,000, is calibrated by a single call to a target of 8\,ms, so a batch can be shorter than that, and for slow methods it is longer. Appendix~\ref{app:measure} gives all medians with their ranges. Solving times are those of solvers written for this comparison, and
 only those for normal programs and for Datalog are verified (Results~\ref{res:normal} and~\ref{res:table}). The ratios describe these solvers and not the best known ones.
 
 \begin{figure*}[t]

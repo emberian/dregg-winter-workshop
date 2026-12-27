@@ -51,7 +51,7 @@ insertions and removals. The checker is one pass over the vertices, one over the
   decides true, false and undefined atoms by one certificate. This simpler test covers rules with weighted
   thresholds, which can be exponentially smaller than rules without them (Section~\ref{sec:wfs}).
 \item \emph{Rules with variables.} For safe Datalog with negation the certificate is a sorted table of facts. The check
-  finds rule instances by binary search, with a proved bound that is loglinear in the rows it inspects, and tables can
+  finds rule instances by binary search, with a proved bound that is loglinear in the table, the rows it inspects and the instances it finds, and tables can
   leave out facts that a negated premise already excludes (Section~\ref{sec:datalog}).
 \item \emph{Constraint systems.} The checks for games and for ground normal programs compile to systems of word constraints of linear size (Section~\ref{sec:circuit}).
 \end{itemize}
