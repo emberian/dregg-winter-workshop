@@ -5,6 +5,7 @@ import PanZk.ZkLean.EnvExport
 import PanZk.ZkLean.EnvGrounded
 import PanZk.ZkLean.HolographicVault
 import PanZk.ZkLean.ParetoRatchetFloor
+import PanZk.ZkLean.SlbcUpgradeFloor
 import PanZk.ZkLean.UpgradeFloor
 import PanZk.ZkLean.VkRefinement
 import PanZk.ZkLean.WordRatchetFloor
@@ -133,6 +134,7 @@ def vault : Name := `PanZk.ZkLean.VaultFloor
 def ratchet : Name := `PanZk.ZkLean.ParetoRatchetFloor
 def agile : Name := `PanZk.ZkLean.AgileVerifier
 def words : Name := `PanZk.ZkLean.WordRatchetFloor
+def slbc : Name := `PanZk.ZkLean.SlbcUpgradeFloor
 
 def codeE (acts : List String) : Lean.Expr :=
   Lean.mkAppN (.const (upgrade ++ `Code.mk) []) (acts.map fun a => .const (upgrade ++ `Act ++ a.toName) []).toArray
@@ -179,6 +181,7 @@ def interfaces (lenv : Environment) : IO (List Interface) := do
   let steps ← statementOf lenv (ratchet ++ `Proofs.steps_ratchets) [numE 1000, numE 5, numE 2, numE 4, numE 20]
   let regress ← statementOf lenv (ratchet ++ `Proofs.regress_weak) [numE 1000, numE 5, numE 4, numE 20]
   let lots ← statementOf lenv (words ++ `Proofs.two_lots) []
+  let feeless ← statementOf lenv (slbc ++ `Proofs.feeless) [bitsE (PanZk.ZkLean.VaultFloor.bitsOf 5000000), natE 9]
   let none : Lean.Expr := .const (agile ++ `Lbls.nil) []
   let direct ← statementOf lenv (agile ++ `Proofs.direct_admitted) [none]
   let moved ← statementOf lenv (agile ++ `Proofs.migrate_a_b) []
@@ -193,6 +196,7 @@ def interfaces (lenv : Environment) : IO (List Interface) := do
     { stem := "ratchet", iface := vaultKernel ++ [ratchet ++ `Ratchets], goals := [("steps", steps)] },
     { stem := "ratchet_weak", iface := vaultKernel ++ [ratchet ++ `WeakRatchets], goals := [("regress", regress)] },
     { stem := "word_ratchet", iface := vaultKernel ++ [words ++ `WordRatchets], goals := [("two_lots", lots)] },
+    { stem := "slbc_upgrade", iface := vaultKernel ++ [slbc ++ `SlbcAdmits], goals := [("feeless", feeless)] },
     -- One environment for the five statement formers of `zklean-agile-emit`.
     { stem := "agile", iface := [``Eq, ``rfl, ``congrArg, ``And, ``Exists, ``True, ``Nat, vault ++ `num] ++
         [`AdmitsVerifier, `CagedVerifier, `Refines, `Migrates, `ParetoEquiv].map (agile ++ ·),
@@ -220,7 +224,7 @@ def main (args : List String) : IO UInt32 := do
   let check := args.contains "--check"
   let out := (args.filter (· != "--check")).headD "."
   initSearchPath (← findSysroot)
-  let lenv ← importModules #[{ module := upgrade }, { module := refine }, { module := vault }, { module := ratchet }, { module := agile }, { module := words }] {} (trustLevel := 1024)
+  let lenv ← importModules #[{ module := upgrade }, { module := refine }, { module := vault }, { module := ratchet }, { module := agile }, { module := words }, { module := slbc }] {} (trustLevel := 1024)
   let mut genesis := #["ZLGENESIS 1"]
   let mut vectors := #["ZLVECTORS 1"]
   for (ctors, e) in samples do

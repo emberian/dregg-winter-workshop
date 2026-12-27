@@ -220,6 +220,12 @@ root = "ZkLeanVaultFloorEmit"
 name = "zklean-word-ratchet-emit"
 root = "ZkLeanWordRatchetEmit"
 
+# The statement about a circuit of words that keeps a floor for less, PanZk.ZkLean.SlbcUpgradeFloor (crates/panzk-zkvm/artifacts):
+# `lake exe zklean-slbc-upgrade-emit OUTDIR`.
+[[lean_exe]]
+name = "zklean-slbc-upgrade-emit"
+root = "ZkLeanSlbcUpgradeEmit"
+
 # The environment roots and goal hashes that receivers of .zolean proofs pin (PanZk.ZkLean.HolographicEnv), and the environments
 # themselves for other kernels: `scripts/zolean-genesis.sh OUTDIR` runs it and con-ron and nanoda on what it writes.
 [[lean_exe]]

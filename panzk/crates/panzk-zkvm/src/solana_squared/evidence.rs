@@ -87,6 +87,7 @@ use super::certified::Weights;
 use super::collection::{CollectionKey, CollectionLeg};
 use super::agile::{self, AgileLeg, First, Statements};
 use super::bounty::{BountyLeg, KernelLeg, KernelTerms, Ratchets, Terms};
+use super::slbc_upgrade::{FloorLeg, FloorTerms};
 use super::dark_ladder::{DarkLadderKey, DarkLadderLeg};
 use super::evm_vk_account::{self, EvmAccountLeg};
 use super::fission::{self, Filled, Limited, PoolKey, PoolLeg};
@@ -359,6 +360,8 @@ pub enum VkDesc {
     Bounty(Terms),
     /// A contract that pays whoever supercompiles its `(SLBC, SLRN)` 64-bit word kernel.
     KernelBounty(KernelTerms),
+    /// A contract whose kernel may be replaced by one that keeps its floor for less.
+    KernelFloor(Box<FloorTerms>),
     /// A keyless Q62 hull-projected `ScoringDealer` quoting for a claims market.
     ScoringDealer(DealerKey),
     /// A keyless reversible min-plus tap-out `DarkLadder` liquidity vault.
@@ -407,6 +410,7 @@ impl VkDesc {
             VkDesc::Book => atomic::book::key_digest(),
             VkDesc::Bounty(terms) => terms.digest(),
             VkDesc::KernelBounty(terms) => terms.digest(),
+            VkDesc::KernelFloor(terms) => terms.digest(),
             VkDesc::ScoringDealer(key) => key.digest(),
             VkDesc::DarkLadder(key) => key.digest(),
             VkDesc::AutopoieticVenue(key) => key.digest(),
@@ -449,6 +453,7 @@ impl VkDesc {
             | VkDesc::Child(_)
             | VkDesc::Bounty(_)
             | VkDesc::KernelBounty(_)
+            | VkDesc::KernelFloor(_)
             | VkDesc::ScoringDealer(_)
             | VkDesc::DarkLadder(_)
             | VkDesc::AutopoieticVenue(_)
@@ -606,6 +611,8 @@ pub enum Proof {
     Bounty(Box<BountyLeg>),
     /// A move of a `(SLBC, SLRN)` supercompiler kernel bounty contract.
     KernelBounty(Box<KernelLeg>),
+    /// A move of a [`VkDesc::KernelFloor`].
+    KernelFloor(Box<FloorLeg>),
     /// A keyless Q62 hull-projected `ScoringDealer` transition.
     ScoringDealer(Box<ScoringDealerLeg>),
     /// The single credit of a cross-market collateral account.
@@ -1976,6 +1983,10 @@ impl<'a> Verifier<'a> {
             let same = self.name(&terms.digest()) == *vk && self.name(&terms.floor_digest()) == *floor;
             return if same && terms.fits() { Ok(()) } else { Err("not the terms of a kernel bounty".into()) };
         }
+        if let VkDesc::KernelFloor(terms) = desc {
+            let same = self.name(&terms.digest()) == *vk && self.name(&terms.floor_digest()) == *floor;
+            return if same && terms.kernel.fits() { Ok(()) } else { Err("not the terms of a kernel under a floor".into()) };
+        }
         if let VkDesc::Bounty(terms) = desc {
             return self.check_first(floor, vk, terms, admission.as_ref());
         }
@@ -2099,6 +2110,9 @@ impl Backend<Proof> for Verifier<'_> {
                 })
             }
             Proof::KernelBounty(p) if self.name(&p.terms.digest()) == *vk => {
+                self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st, &self.usage(vk, st)))
+            }
+            Proof::KernelFloor(p) if self.name(&p.terms().digest()) == *vk => {
                 self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st, &self.usage(vk, st)))
             }
             Proof::PolytopeCover(p) if self.name(&p.bearer_vk()) == *vk => p.check_bearer(st, matches!(self.form, Form::Step(_))),

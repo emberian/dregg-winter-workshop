@@ -705,6 +705,9 @@ structured	dsig-catena	test:device_memory	-	-	light	DSIGC_BIN=/tank/lanes/dww-in
 bounty-contract	panzk-zkvm	lib	-	solana_squared::bounty::	light	-	-
 word-ratchet	panzk-zkvm	lib	-	solana_squared::word_ratchet::	light	-	-
 word-ratchet	panzk-zkvm	lib	-	solana_squared::word_ratchet::tests::a_bounty_pays_the_finder_that_a_kernel_certificate_names	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
+slbc-upgrade	panzk-zkvm	lib	-	solana_squared::slbc_upgrade::	light	-	-
+slbc-upgrade	panzk-zkvm	lib	-	solana_squared::slbc_upgrade::tests::a_certificate_swaps_the_kernel_of_an_account_and_pays_its_finder	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
+slbc-upgrade	solana-squared-node	test:kernel_floor_wire	-	a_kernel_under_a_floor_goes_over_the_wire	light	-	-
 bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::a_contract_pays_strangers	heavy	-	--nocapture --test-threads=1
 bounty-contract	solana-squared-node	lib	-	bounty::tests	light	-	-
 liftwhir	dsig-whir	lib	-	lift::	light	-	-

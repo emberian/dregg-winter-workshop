@@ -1041,6 +1041,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/zolean/zolean_genesis_ratchet_weak.ndjson
 /panzk/crates/panzk-zkvm/artifacts/zolean/zolean_genesis_agile.export
 /panzk/crates/panzk-zkvm/artifacts/zolean/zolean_genesis_agile.ndjson
+/panzk/crates/panzk-zkvm/artifacts/zolean/zolean_genesis_slbc_upgrade.export
+/panzk/crates/panzk-zkvm/artifacts/zolean/zolean_genesis_slbc_upgrade.ndjson
 /panzk/crates/panzk-zkvm/artifacts/zolean/reflective_tactics.sembook
 /panzk/crates/panzk-zkvm/artifacts/eqsat_cfg/branch_inline.sembook
 /panzk/crates/panzk-zkvm/artifacts/eqsat_cfg/branch_outlined.sembook
@@ -1252,6 +1254,11 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/zklean_upgrade_weak.zlwit
 /panzk/crates/panzk-zkvm/artifacts/zklean_upgrade.zlpub
 /panzk/crates/panzk-zkvm/artifacts/zklean_upgrade.zlwit
+/panzk/crates/panzk-zkvm/artifacts/slbc_upgrade_charged.slbc
+/panzk/crates/panzk-zkvm/artifacts/slbc_upgrade_feeless.slbc
+/panzk/crates/panzk-zkvm/artifacts/zklean_slbc_upgrade.zlface
+/panzk/crates/panzk-zkvm/artifacts/zklean_slbc_upgrade.zlnames
+/panzk/crates/panzk-zkvm/artifacts/zklean_slbc_upgrade_proofs.export
 /panzk/crates/panzk-zkvm/artifacts/zklean_vaultfloor.zlface
 /panzk/crates/panzk-zkvm/artifacts/zklean_vaultfloor.zlnames
 /panzk/crates/panzk-zkvm/artifacts/zklean_vaultfloor_dead_weak.zlpub

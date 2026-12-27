@@ -295,6 +295,8 @@ import PanZk.ZkLean.KernelConsistencyBook
 import PanZk.ZkLean.RawConv
 import PanZk.ZkLean.SlabEmit
 import PanZk.ZkLean.SlabWitness
+import PanZk.ZkLean.SlbcUpgrade
+import PanZk.ZkLean.SlbcUpgradeFloor
 import PanZk.ZkLean.LeanExport
 import PanZk.ZkLean.ExportFiles
 import PanZk.ZkLean.LeanProver

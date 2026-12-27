@@ -26,6 +26,7 @@ pub fn read_header(bytes: &[u8]) -> Result<Header, String> {
 }
 use panzk_zkvm::sem_vm::SemVmZkProof;
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
+use panzk_zkvm::solana_squared::slbc_upgrade::{self, FloorLeg, FloorTerms, Ident};
 use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
 use panzk_zkvm::solana_squared::atomic::panel::PanelLeg;
 use panzk_zkvm::solana_squared::atomic::{BookLeg, LaneLeg};
@@ -1035,6 +1036,72 @@ pub fn read_kernel_contract(r: &mut BinReader<'_>) -> Option<bounty::KernelContr
     Some(bounty::KernelContract { slbc: r.vec(MOST_KERNEL)?, slrn: r.vec(MOST_KERNEL)?, principal: r.u64()?, bounty: r.u64()? })
 }
 
+fn write_kernel_leg(w: &mut BinWriter, l: &bounty::KernelLeg) {
+    write_kernel_bounty_terms(w, &l.terms);
+    write_kernel_contract(w, &l.before);
+    match &l.action {
+        bounty::KernelMove::Fund { principal, bounty } => {
+            w.u8(0);
+            w.u64(*principal);
+            w.u64(*bounty);
+        }
+        bounty::KernelMove::Pay { lamports } => {
+            w.u8(1);
+            w.u64(*lamports);
+        }
+        bounty::KernelMove::Improve { slbc, slrn, certificate, finder } => {
+            w.u8(2);
+            w.bytes(slbc);
+            w.bytes(slrn);
+            w.bytes(certificate);
+            w.fixed(finder);
+        }
+        bounty::KernelMove::Refund { lamports } => {
+            w.u8(3);
+            w.u64(*lamports);
+        }
+    }
+    w.root(&l.salt);
+    match l.payout {
+        bounty::KernelPayout::Above => w.u8(0),
+        bounty::KernelPayout::Here(to) => {
+            w.u8(1);
+            w.root(&to);
+        }
+    }
+    w.opt(l.signature.as_ref(), |w, s| w.fixed(s));
+}
+
+fn read_kernel_leg(r: &mut BinReader<'_>) -> Option<bounty::KernelLeg> {
+    Some(bounty::KernelLeg {
+        terms: read_kernel_bounty_terms(r)?,
+        before: read_kernel_contract(r)?,
+        action: match r.u8()? {
+            0 => bounty::KernelMove::Fund { principal: r.u64()?, bounty: r.u64()? },
+            1 => bounty::KernelMove::Pay { lamports: r.u64()? },
+            2 => bounty::KernelMove::Improve {
+                slbc: r.vec(MOST_KERNEL)?,
+                slrn: r.vec(MOST_KERNEL)?,
+                certificate: r.vec(MOST_KERNEL)?,
+                finder: r.fixed()?,
+            },
+            3 => bounty::KernelMove::Refund { lamports: r.u64()? },
+            _ => return None,
+        },
+        salt: r.root()?,
+        payout: match r.u8()? {
+            0 => bounty::KernelPayout::Above,
+            1 => bounty::KernelPayout::Here(r.root()?),
+            _ => return None,
+        },
+        signature: r.opt(|r| r.fixed::<64>())?,
+    })
+}
+
+fn read_ident(r: &mut BinReader<'_>) -> Option<Ident> {
+    Ident::from_bytes(r.slice(slbc_upgrade::MOST_IDENT)?)
+}
+
 pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
     match d {
         VkDesc::Signer(pk) => {
@@ -1096,6 +1163,11 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.u8(24);
             write_kernel_bounty_terms(w, t);
         }
+        VkDesc::KernelFloor(t) => {
+            w.u8(35);
+            write_kernel_bounty_terms(w, &t.kernel);
+            w.bytes(&t.ident.to_bytes());
+        }
         VkDesc::ScoringDealer(k) => {
             w.u8(26);
             w.bytes(&k.to_bytes());
@@ -1155,6 +1227,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         30 => VkDesc::NoteBox,
         34 => VkDesc::ReverseOrder,
         24 => VkDesc::KernelBounty(read_kernel_bounty_terms(r)?),
+        35 => VkDesc::KernelFloor(Box::new(FloorTerms { kernel: read_kernel_bounty_terms(r)?, ident: read_ident(r)? })),
         25 => VkDesc::EvmAccount(Box::new(evm_vk_account::Terms::from_bytes(r.slice(512)?)?)),
         26 => VkDesc::ScoringDealer(DealerKey::from_bytes(r.slice(256)?)?),
         27 => VkDesc::DarkLadder(DarkLadderKey::from_bytes(&r.fixed::<24>()?)?),
@@ -1584,39 +1657,12 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         }
         Proof::KernelBounty(l) => {
             w.u8(24);
-            write_kernel_bounty_terms(w, &l.terms);
-            write_kernel_contract(w, &l.before);
-            match &l.action {
-                bounty::KernelMove::Fund { principal, bounty } => {
-                    w.u8(0);
-                    w.u64(*principal);
-                    w.u64(*bounty);
-                }
-                bounty::KernelMove::Pay { lamports } => {
-                    w.u8(1);
-                    w.u64(*lamports);
-                }
-                bounty::KernelMove::Improve { slbc, slrn, certificate, finder } => {
-                    w.u8(2);
-                    w.bytes(slbc);
-                    w.bytes(slrn);
-                    w.bytes(certificate);
-                    w.fixed(finder);
-                }
-                bounty::KernelMove::Refund { lamports } => {
-                    w.u8(3);
-                    w.u64(*lamports);
-                }
-            }
-            w.root(&l.salt);
-            match l.payout {
-                bounty::KernelPayout::Above => w.u8(0),
-                bounty::KernelPayout::Here(to) => {
-                    w.u8(1);
-                    w.root(&to);
-                }
-            }
-            w.opt(l.signature.as_ref(), |w, s| w.fixed(s));
+            write_kernel_leg(w, l);
+        }
+        Proof::KernelFloor(l) => {
+            w.u8(35);
+            w.bytes(&l.ident.to_bytes());
+            write_kernel_leg(w, &l.leg);
         }
         Proof::EvmAccount(l) => {
             w.u8(25);
@@ -2261,29 +2307,8 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         60 => Proof::WalletAuthority(r.vec(16 << 20)?),
         28 => Proof::WalletBook(Box::new(read_wallet_leg(r)?)),
         25 => Proof::EvmAccount(Box::new(evm_vk_account::EvmAccountLeg::from_bytes(r.slice(32 << 20)?)?)),
-        24 => Proof::KernelBounty(Box::new(bounty::KernelLeg {
-            terms: read_kernel_bounty_terms(r)?,
-            before: read_kernel_contract(r)?,
-            action: match r.u8()? {
-                0 => bounty::KernelMove::Fund { principal: r.u64()?, bounty: r.u64()? },
-                1 => bounty::KernelMove::Pay { lamports: r.u64()? },
-                2 => bounty::KernelMove::Improve {
-                    slbc: r.vec(MOST_KERNEL)?,
-                    slrn: r.vec(MOST_KERNEL)?,
-                    certificate: r.vec(MOST_KERNEL)?,
-                    finder: r.fixed()?,
-                },
-                3 => bounty::KernelMove::Refund { lamports: r.u64()? },
-                _ => return None,
-            },
-            salt: r.root()?,
-            payout: match r.u8()? {
-                0 => bounty::KernelPayout::Above,
-                1 => bounty::KernelPayout::Here(r.root()?),
-                _ => return None,
-            },
-            signature: r.opt(|r| r.fixed::<64>())?,
-        })),
+        24 => Proof::KernelBounty(Box::new(read_kernel_leg(r)?)),
+        35 => Proof::KernelFloor(Box::new(FloorLeg { ident: read_ident(r)?, leg: read_kernel_leg(r)? })),
         30 => Proof::NoteBox(NoteBox::from_bytes(&r.fixed()?)),
         34 => Proof::ReverseOrder(Box::new(ReverseLeg::from_bytes(r.slice(1 << 20)?)?)),
         9 => Proof::Bounty(Box::new(bounty::BountyLeg {
