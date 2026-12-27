@@ -3,27 +3,27 @@
 
 = Foundations of sumcheck, proximity testing, and lookup IOPs <app-iops-proximity>
 
-A verifier can check a sum over a million entries with twenty rounds and one evaluation at a random point. Where does the answer at that last point come from? What does the verifier learn along the way? This appendix follows the sum through polynomial commitments, memory lookups and transcript challenges. We use small fields for the arithmetic and the browser payment of #link(<ch-browser>)[Chapter 19] for a concrete example of what a proof can reveal.
+A verifier can check a sum over $2^(20)$ entries with twenty rounds and one evaluation at a random point. Where does the answer at that last point come from? What does the verifier learn along the way? This appendix follows the sum through polynomial commitments, memory lookups and transcript challenges. We use small fields for the arithmetic and the earlier browser payment of #link(<ch-browser>)[Chapter 19] for a concrete example of what a proof can reveal.
 
 == Multilinear extensions and the sumcheck protocol <appB-sumcheck>
 
-Suppose a prover holds a table of $N = 2^m$ field elements $f : {0, 1}^m -> FF$—for example, the values of a circuit witness column or a `rwTwistPage` memory array. To check algebraic relations over $f$ without reading all $2^m$ entries, we lift $f$ from the Boolean hypercube ${0, 1}^m$ to a polynomial over the entire space $FF^m$.
+Suppose a prover holds a table of $N = 2^m$ field elements $f : {0, 1}^m -> FF$—for example, the values of a circuit witness column or a `RwTwistPage` memory array. To check algebraic relations over $f$ without reading all $2^m$ entries, we lift $f$ from the Boolean hypercube ${0, 1}^m$ to a polynomial over the entire space $FF^m$.
 
 A polynomial is *multilinear* if its individual degree in every variable $X_i$ is at most `1` (no $X_i^2$ terms, though cross-terms such as $X_1 X_2$ are allowed). Every function $f : {0, 1}^m -> FF$ has a *unique* multilinear extension (MLE) $tilde(f) in FF[X_1, ..., X_m]$ given by Lagrange interpolation over the hypercube:
 $ tilde(f)(X_1, ..., X_m) = sum_(w in {0, 1}^m) f(w) dot tilde("eq")(X, w), quad "where" quad tilde("eq")(X, w) = product_(i=1)^m (w_i X_i + (1 - w_i)(1 - X_i)). $
-Check that $tilde("eq")(w, w) = 1$ and $tilde("eq")(x, w) = 0$ for every other Boolean point $x in {0, 1}^m$, so $tilde(f)(x) = f(x)$ on every corner of the cube. Why does lifting to $FF^m$ give cryptographic power? By the *Schwartz–Zippel lemma*, two distinct polynomials of total degree at most $d$ over a finite field $FF$ can agree on at most a $d / abs(FF)$ fraction of points in $FF^m$. If $abs(FF) >= 2^(320)$ and $d <= 10^6$, checking equality at *one* random point $bold(r) in FF^m$ catches a forged polynomial with failure probability below $2^(-300)$.
+Check that $tilde("eq")(w, w) = 1$ and $tilde("eq")(x, w) = 0$ for every other Boolean point $x in {0, 1}^m$, so $tilde(f)(x) = f(x)$ on every corner of the cube. Why does lifting to $FF^m$ give cryptographic power? By the *Schwartz–Zippel lemma*, two distinct polynomials of total degree at most $d$ over a finite field $FF$ can agree on at most a $d / abs(FF)$ fraction of points in $FF^m$. If $abs(FF) >= 2^(320)$ and $d <= 10^6$, two such distinct polynomials fixed before *one* uniform draw $bold(r) in FF^m$ agree there with probability below $2^(-300)$.
 
 === The sumcheck protocol (`LFKN92`)
 
-Nearly every constraint in a modern zkVM—dot products, matrix multiplications, gate checks $a(x) b(x) - c(x) = 0$, and grand products—reduces to verifying a hypercube sum
+Dot products, matrix multiplication and gate checks such as $a(x) b(x) - c(x) = 0$ can all be reduced to verifying a hypercube sum
 $ H = sum_(x_1 in {0, 1}) sum_(x_2 in {0, 1}) ... sum_(x_m in {0, 1}) f(x_1, ..., x_m) $
-where $f$ is an $m$-variate polynomial of individual degree at most $d$ in each variable. Evaluating this sum directly costs $2^m$ operations for the verifier. The *Sumcheck protocol* (`[LFKN92]`) replaces all $2^m$ evaluations with $m$ tiny interactive rounds plus *one* final query to $f(r_1, ..., r_m)$:
+where $f$ is an $m$-variate polynomial of individual degree at most $d$ in each variable. Direct summation uses $2^m$ evaluations of $f$. The *Sumcheck protocol* (`[LFKN92]`) replaces all $2^m$ evaluations with $m$ tiny interactive rounds plus *one* final query to $f(r_1, ..., r_m)$:
 
 In round $i$ (holding previously chosen verifier challenges $r_1, ..., r_(i-1)$), the prover sums out the remaining variables $x_(i+1), ..., x_m$ and sends the univariate polynomial of degree $<= d$:
 $ g_i (X_i) = sum_(x_(i+1), ..., x_m in {0, 1}) f(r_1, ..., r_(i-1), X_i, x_(i+1), ..., x_m). $
-The verifier checks two lightweight conditions: $"deg"(g_i) <= d$, and $g_i (0) + g_i (1)$ equals the previous round's claimed target ($H$ in round 1, or $g_(i-1) (r_(i-1))$ in round $i > 1$). The verifier then samples a fresh uniform challenge $r_i <- FF$ and sends it to the prover. After round $m$, the verifier makes a single oracle query to $f(r_1, ..., r_m)$ (answered later by a polynomial commitment scheme) and checks $g_m (r_m) == f(r_1, ..., r_m)$.
+The verifier checks two lightweight conditions: $"deg"(g_i) <= d$, and $g_i (0) + g_i (1)$ equals the previous round's claimed target ($H$ in round 1, or $g_(i-1) (r_(i-1))$ in round $i > 1$). The verifier then samples a fresh uniform challenge $r_i <- FF$ and sends it to the prover. After round $m$, the verifier makes a single oracle query for $f(r_1, ..., r_m)$ (answered later by a polynomial commitment scheme) and checks $g_m (r_m) == f(r_1, ..., r_m)$.
 
-By induction and Schwartz–Zippel, if the prover's initial claim $H^*$ is false, then $g_1^* (X_1)$ must differ from the true $g_1 (X_1)$ (otherwise $g_1^* (0) + g_1^* (1) = H != H^*$), so $g_1^* (r_1) = g_1 (r_1)$ happens with probability at most $d / abs(FF)$. Repeating across all $m$ rounds bounds total soundness error by $m d / abs(FF)$.
+By induction and Schwartz–Zippel, if the initial claim $H^*$ is false and passes the first consistency check, then $g_1^* (X_1)$ must differ from the true $g_1 (X_1)$ (otherwise $g_1^* (0) + g_1^* (1) = H != H^*$), so $g_1^* (r_1) = g_1 (r_1)$ happens with probability at most $d / abs(FF)$. Repeating across all $m$ rounds bounds total soundness error by $m d / abs(FF)$.
 
 #example-box([Complete pen-and-paper 2-variable sumcheck over $FF_(17)$])[
   Work over the prime field $FF_(17)$ (arithmetic modulo `17`) with the multilinear polynomial
@@ -43,7 +43,7 @@ By induction and Schwartz–Zippel, if the prover's initial claim $H^*$ is false
      $ f(4, 7) = 3(4) + 5(4)(7) + 6(7) = 12 + 140 + 42 = 194 = 11 dot 17 + 7 equiv 7 mod 17. $
      Both sides equal `7`, so the verifier accepts!
 
-  *What if a cheating prover claims $H^* = 7$ instead of $6$?* To pass round 1's consistency check $g_1^* (0) + g_1^* (1) = 7$, the cheater must alter $g_1$, say sending $g_1^* (X_1) = 12 X_1 + 6$ ($g_1^* (0) + g_1^* (1) = 6 + 18 equiv 7$). When the verifier chooses $r_1 = 4$, the cheater's target becomes $g_1^* (4) = 54 equiv 3 mod 17$, whereas the true sum at $x_1 = 4$ is $16 mod 17$! The two degree-1 lines $12 X_1 + 6$ and $11 X_1 + 6$ cross at only one point ($X_1 = 0$), so the cheater had just a $1/17$ chance of dodging the trap; now stuck claiming a false sum `3` for round 2, the cheater will fail the final oracle check unless it hits a second $1/17$ fluke.
+  *What if a cheating prover claims $H^* = 7$ instead of $6$?* To pass round 1's consistency check $g_1^* (0) + g_1^* (1) = 7$, the cheater must alter $g_1$, say sending $g_1^* (X_1) = 12 X_1 + 6$ ($g_1^* (0) + g_1^* (1) = 6 + 18 equiv 7$). When the verifier chooses $r_1 = 4$, the cheater's target becomes $g_1^* (4) = 54 equiv 3 mod 17$, whereas the true sum at $x_1 = 4$ is $16 mod 17$! The two degree-1 lines $12 X_1 + 6$ and $11 X_1 + 6$ cross at only one point ($X_1 = 0$), so the first draw had a $1/17$ chance of hiding the change. With the false target `3` for round 2, the chance of passing the final oracle check is at most $1/17$.
 ]
 
 #figure(
@@ -81,7 +81,7 @@ In a binary extension tower such as $FF_(2^(64)) subset FF_(2^(320))$ (`dsig-bin
 
 Instead, binary-field polynomial commitments (`BinPcs`, `[LCH14]`, `[DP24]`) replace multiplicative cosets with *$FF_2$-linear additive subspaces* $V subset FF_(2^k)$ of size $2^ell$. Pick a non-zero subspace element $c in V$ and form the quadratic linearized polynomial
 $ q(X) = X^2 + c X = X(X + c). $
-The identity $(x + y)^2 = x^2 + y^2$ in characteristic two makes $q$ additive. We have $q(x + y) = q(x) + q(y)$, and $q(x) = q(x + c)$ maps every pair `{x, x + c}` onto the same point in a half-sized subspace $V' = q(V)$ of dimension $ell - 1$! Iterating this 2-to-1 additive folding gives an $O(N log N)$ *additive FFT* (Lin–Chung–Han) and lets `BaseFold` / `BinPcs` fold multilinear claims directly over binary towers using XOR and carryless multiplication.
+The identity $(x + y)^2 = x^2 + y^2$ in characteristic two makes $q$ additive. We have $q(x + y) = q(x) + q(y)$, and $q(x) = q(x + c)$ maps every pair `{x, x + c}` onto the same point in a half-sized subspace $V' = q(V)$ of dimension $ell - 1$! Using these pairs with the Lin–Chung–Han polynomial basis gives an $O(N log N)$ *additive FFT* and lets `BaseFold` / `BinPcs` fold multilinear claims directly over binary towers using XOR and carryless multiplication.
 
 #example-box("2-to-1 additive subspace folding over GF(16)")[
   Work in $FF_(2^4) = FF_2 [alpha] slash (alpha^4 + alpha + 1)$ (`16` elements, multiplicative group order `15`, which is odd and has zero powers of 2). Represent elements as 4-bit nibbles `b3 b2 b1 b0` for $b_3 alpha^3 + b_2 alpha^2 + b_1 alpha + b_0$. Choose the 4-element $FF_2$-subspace $V = {0, 1, alpha, alpha + 1}$ (`{0000, 0001, 0010, 0011}`) and folding element $c = 1$, giving $q(X) = X^2 + X$:
@@ -138,7 +138,7 @@ The radius alone gives no detection probability for a complete proof. Against *o
     let boxes = (
       (0.1, 3.4, rgb("#eaf0f6"), rgb("#1f4e78"), [Initial Codeword], [Domain $L_0$, rate $rho_0$\ Merkle commit]),
       (4.2, 7.6, rgb("#f3faf4"), rgb("#2f6b3c"), [Sumcheck + Fold], [Fold $k$ variables\ and query $f_1$]),
-      (8.4, 11.8, rgb("#fdf8f2"), rgb("#7a4b1e"), [Tighter Code $L_1$], [Rate $rho_1 = rho_0 / 2$\ fewer Merkle queries]),
+      (8.4, 11.8, rgb("#fdf8f2"), rgb("#7a4b1e"), [Tighter Code $L_1$], [Rate $rho_1 = rho_0 / 2$\ new Merkle root]),
       (12.6, 15.7, rgb("#f6f2fa"), rgb("#4a2d70"), [Final Poly], [Send coeffs directly;\ check final sum]),
     )
     for (idx, b) in boxes.enumerate() {
@@ -164,15 +164,15 @@ The radius alone gives no detection probability for a complete proof. Against *o
 
 == Lookup IOPs: LogUp-GKR versus Twist and Shout <appB-lookups>
 
-Non-algebraic operations—bitwise shifts, 16-bit `SiLU` / `Softmax` activations, or random-access memory reads—cost dozens of arithmetic constraints if expressed as bit decompositions. *Lookup arguments* replace bit decomposition with a single table-membership check: given a public table $t = (t_1, ..., t_T)$ and a witness vector $w = (w_1, ..., w_M)$, prove that every $w_j$ appears somewhere in $t$.
+A circuit can implement a bitwise shift or a quantized `SiLU` activation by looking up an input and output together. A *lookup argument* checks many such accesses at once. For example, given a public table $t = (t_1, ..., t_T)$ and a witness vector $w = (w_1, ..., w_M)$, prove that every $w_j$ appears somewhere in $t$.
 
 === LogUp fractional sums and GKR tree reduction
 
 Suppose each table entry $t_i$ is accessed $m_i$ times across the witness $w$. As multisets, $w$ equals the table $t$ with multiplicities $m$ if and only if their characteristic polynomials coincide:
 $ product_(i=1)^T (X - t_i)^(m_i) = product_(j=1)^M (X - w_j). $
-Checking grand products directly inside a circuit requires committing to running partial-product columns. Ulrich Haböck (`[Hab22]`) took the *logarithmic derivative* ($(d / (d X)) ln P(X) = (P'(X)) / P(X)$) of both sides and evaluated at a random verifier challenge $alpha <- FF$:
+One way to check grand products inside a circuit commits to columns of running partial products. Ulrich Haböck (`[Hab22]`) took the *logarithmic derivative* ($(d / (d X)) ln P(X) = (P'(X)) / P(X)$) of both sides and evaluated at a random verifier challenge $alpha <- FF$:
 $ sum_(i=1)^T m_i / (alpha - t_i) = sum_(j=1)^M 1 / (alpha - w_j). $
-Papini and Haböck (`[PH23]`) represent a fraction by its numerator and denominator. A binary *GKR* circuit combines two pairs using $(p_1 / q_1) + (p_2 / q_2) = (p_1 q_2 + p_2 q_1) / (q_1 q_2)$. A tree of these additions reduces the lookup check to a sequence of small sumchecks without committing to a column of inverses. Chapter 13 uses this `LogUp-GKR` construction for nonlinear operations.
+Papini and Haböck (`[PH23]`) represent a fraction by its numerator and denominator. A binary *GKR* circuit combines two pairs using $(p_1 / q_1) + (p_2 / q_2) = (p_1 q_2 + p_2 q_1) / (q_1 q_2)$. A tree of these additions reduces the lookup check to a sequence of small sumchecks without committing to a column of inverses. In `dsig-piop/src/logup.rs` the prover uses this `LogUp-GKR` construction for bus terms and the verifier returns claims about the leaves.
 
 There are two qualifications to the fraction check. The protocol must handle a challenge that hits a pole. Also, a multiplicity enters the sum as a field element. In characteristic two, two identical queries contribute zero, even in an extension field with hundreds of bits. The bare identity loses that count. Using it to establish membership requires an appropriate characteristic or extra machinery to distinguish repeated occurrences.
 
@@ -191,9 +191,9 @@ There are two qualifications to the fraction check. The protocol must handle a c
 
 === Twist and Shout: one-hot addressing without memory hashing
 
-LogUp excels when table entries are dense or unsorted, yet when checking RAM inside a zkVM (`rwTwistPage` and `!roShoutPage` in Chapter 2), hashing every memory access into a Merkle tree costs hundreds of constraints per load/store. *Shout* (read-only memory) and *Twist* (read-write memory) by Setty and Thaler (`[ST25]`) avoid Merkle hashing per memory op by committing to sparse *one-hot address indicator vectors*:
+For the memory pages of Chapter 2 (`RwTwistPage` and `RoShoutPage`), a Merkle path per read or write would mean repeated hashing. *Shout* (read-only memory) and *Twist* (read-write memory) by Setty and Thaler (`[ST25]`) avoid Merkle hashing per memory op by committing to sparse *one-hot address indicator vectors*.
 
-For each memory access $j$ to address $a_j in [0, K)$, the prover commits to a length-$K$ Boolean vector $bold("ra")_j$ containing a single `1` at index $a_j$ and `0` everywhere else (factored into $d$-dimensional tensor chunks of size $K^(1/d)$ so commitment cost stays tiny). For a read-only table `Val` (*Shout*), the value read at step $j$ is simply the inner product
+For each memory access $j$ to address $a_j in [0, K)$, a length-$K$ Boolean vector $bold("ra")_j$ has a single `1` at index $a_j$ and `0` everywhere else. For $K = B^d$ the prover can commit to $d$ digit indicators of length $B$ whose tensor product gives this vector. A binary digit takes just one bit. For a read-only table `Val` (*Shout*), the value read at step $j$ is simply the inner product
 $ "rv"(j) = sum_(k=0)^(K-1) "ra"(k, j) dot "Val"(k), $
 which can be checked across many accesses by sumcheck. For read-write RAM (*Twist*), each write records the increment $Delta_j = v_"new" - v_"old"$ at its address. Before step $j$ the value is
 $ "Val"(k, j) = "Val"_"initial"(k) + sum_(j' < j) "wa"(k, j') dot Delta_(j'). $
@@ -207,9 +207,9 @@ The *Fiat–Shamir transform* derives each public challenge by hashing the trans
 
 === What opening a salted row reveals <appB-salted>
 
-In the browser payment profile `DWWP3S03`, the prover builds a table containing shares $(X xor S, S)$ of the logical witness. It commits before sampling the gate points. In the prover (`dreggference-p3/src/p3_native.rs` at revision `818992368`), the initial state hashes the program identifier, public statement and first root under tag 4. Each call to `draw` hashes the previous state and the serialized message under tag 5, then decodes a field element. Even an empty message advances the state. After 22 gate rounds and 23 wiring rounds the opening must match the original root and the point derived from those rounds.
+The retired browser prover (`dreggference-p3/src/p3_native.rs` at revision `818992368`) built a table of shares $(X xor S, S)$ of the logical witness. In its `DWWP3S03` profile, commitment precedes sampling the gate points. The initial state hashes the program identifier, public statement and first root under tag 4. Each call to `draw` hashes the previous state and the serialized message under tag 5, then decodes a field element. Even an empty message advances the state. After 22 gate rounds and 23 wiring rounds the opening must match the original root and the point derived from those rounds.
 
-Two other tags derive *private* seeds from 32 bytes of fresh entropy. Tag 6 supplies the mask stream and tag 7 supplies the salt stream. The leaf hash uses the eight bytes `DWWP3S03`, byte 0, the row and 64 salt bytes. A parent uses the same prefix, byte 1 and two 32-byte child digests. Reopening one position uses the same salt. The proof carries opened rows, their salts and authentication data.
+Two other tags derive *private* seeds from 32 bytes of fresh entropy, the statement and the witness words. Tag 6 supplies the mask stream and tag 7 supplies the salt stream. The leaf hash uses the eight bytes `DWWP3S03`, byte 0, the row and 64 salt bytes. A parent uses the same prefix, byte 1 and two 32-byte child digests. Reopening one position uses the same salt. The proof carries opened rows, their salts and authentication data.
 
 #example-box("A hidden neighbor and a visible equation")[
   Suppose a two-leaf tree opens its left leaf. The authentication path gives the verifier the digest of the right leaf. If the right row has two possible values and the hash is deterministic over that row alone, the verifier can hash both guesses. A fresh undisclosed salt adds a secret input to this test.
@@ -217,23 +217,23 @@ Two other tags derive *private* seeds from 32 bytes of fresh entropy. Tag 6 supp
   Now let the two rows contain $X xor S$ and $S$. Opening *both* reveals $X$ by a single XOR, even with perfect leaf hiding. The same problem occurs if two linear measurements reveal their sum. A privacy argument has to account for the joint distribution of the answers.
 ]
 
-The algebraic proof in `Dreggference/Evm/P3Privacy.lean` fixes a complete list of challenges and queries, called a tape. Its `Maps` structure asks for two ways to choose masks. One reproduces all the opening measurements $H$. The other can set the free wiring observations $W$ arbitrarily while leaving $H$ unchanged. Combining them lets the prover match both sets of observations at once. With the reversible gate transformation, this gives a permutation of the uniform coins and hence equal multiplicities of observed views.
+Fix a complete list of challenges and queries, called a tape. For this tape `Maps` in `Dreggference/Evm/P3Privacy.lean` asks for two ways to choose masks. One reproduces all the opening measurements $H$. The other can set the free wiring observations $W$ arbitrarily while leaving $H$ unchanged. Combining them lets the prover match both sets of observations at once. With the reversible gate transformation, this gives a permutation of the uniform coins and hence equal multiplicities of observed views.
 
-How does this help if the challenges themselves depend on the messages? In the ideal experiment of `Dreggference/Evm/P3Hiding.lean`, replace each distinct leaf digest with an independent random label and build the parent hashes as usual. Fix the labels, public input and observation policy for both witnesses. For each candidate tape, keep a view only when replay produces that tape and the common disclosure policy releases the packet. Applying the same filter to equal multisets preserves equality. Concatenate the surviving lists and regroup by coins. The premise `Implements` requires each coin choice to contribute exactly the packet the implementation releases, or no packet on refusal.
+How does this help if the challenges themselves depend on the messages? In the experiment of `docs/notes/p3-salted-simulation.md`, give each committed position its own independent random label and hash the parents as usual. Fix the labels, salts, hash functions, public input and observation policy for both witnesses. For each candidate tape, keep a view only when replay produces that tape and the common disclosure policy releases the packet. Applying the same filter to equal multisets preserves equality. Concatenate the surviving lists and regroup by coins. The premise `Implements` requires each coin choice to contribute exactly the packet the implementation releases, or no packet on refusal.
 
-The theorem `released` equates the released packets of one linked prover with those of a sampler that enumerates tapes and reads the public fibers only. `screened` follows for two witnesses, with equal totals for a single generic refusal. The theorem `retries` extends this to deterministic observations of an ordered list of independent attempts, including the index of the first success. The browser harness can retry a local disclosure refusal up to twice. Distinct failure messages, time, the concrete seed expansion, and the correspondence between the actual packet and the abstract observations still require separate arguments. The lemma `untilHit` compares two classical oracle interactions as long as the observer never queries a hidden input. Bounding that event requires a probabilistic argument. The sampler in `released` reads no witness but enumerates tapes, so an efficient witness-free packet simulator remains open.
+In `Dreggference/Evm/P3Hiding.lean`, `released` equates packet multiplicities over a complete, duplicate-free list of coins with those of a sampler that enumerates tapes using the public fibers and coins. `screened` follows for two witnesses, with equal totals for a single generic refusal. The theorem `retries` extends this to deterministic observations of an ordered list of independent attempts, including the index of the first success. The S03 browser harness retried a local disclosure refusal up to twice. Distinct failure messages, time, the concrete seed expansion, and the correspondence between the actual packet and the abstract observations still require separate arguments. The lemma `untilHit` gives equal outcomes for two classical oracles that agree outside a hidden set, provided the observer avoids that set in the first run. Bounding the chance of a hit takes a separate argument. An efficient witness-free packet simulator remains open.
 
 === Reading a quantum security budget
 
 As a budgeting exercise, suppose a quantum random oracle analysis charges terms proportional to $Q^2 epsilon_"RBR"$ and $Q^3 / 2^sigma$, where $Q$ counts queries, $epsilon_"RBR"$ is a round-by-round error and $sigma$ is a digest length in bits. At $Q = 2^(64)$, keeping each displayed term individually below or equal to $2^(-128)$ with unit coefficients requires $epsilon_"RBR" <= 2^(-256)$ and $sigma >= 320$. Adding the terms, allowing for constants and composing many proofs all consume further margin.
 
-For example, a union bound over at most $2^(20)$ nodes spends up to 20 extra bits of per-node error budget (#link(<ch-recursion>)[Chapter 18]). The `Qrom148` profile in Chapter 6 and the browser's `Poly192` challenges and 32-byte Keccak digests belong to different parameter sets. Each needs its own argument. The calculation above is conditional on the displayed loss terms.
+For example, a union bound over at most $2^(20)$ nodes spends up to 20 extra bits of per-node error budget (#link(<ch-recursion>)[Chapter 18]). The `Qrom148` profile in Chapter 6 and the earlier browser prover’s `Poly192` challenges and 32-byte Keccak digests belong to different parameter sets. Each needs its own argument. The calculation above is conditional on the displayed loss terms.
 
 === VOLE and QuickSilver authentication
 
-A *vector oblivious linear evaluation* (VOLE) correlation lets a prover hold $(x,M_x)$ and a verifier hold a local key $K_x$ and secret $Delta$, with
+A *vector oblivious linear evaluation* (VOLE) correlation lets a prover hold $(x,M_x)$ and a verifier hold a local key $K_x$ and secret $Delta$, with the sign of $Delta$ chosen so that
 $ M_x = K_x + Delta x. $
-Using the same $Delta$ for a batch makes linear combinations local. For example, adding authenticated values gives $M_x + M_y = (K_x + K_y) + Delta (x+y)$. For a multiplication gate $z = x y$, express the verifier's keys using the prover's tags and expand
+In the binary field used by Chapter 24, addition and subtraction coincide. Using the same $Delta$ for a batch makes linear combinations local. For example, adding authenticated values gives $M_x + M_y = (K_x + K_y) + Delta (x+y)$. For a multiplication gate $z = x y$, express the verifier's keys using the prover's tags and expand
 $ K_x K_y + Delta K_z = M_x M_y + Delta (M_z - x M_y - y M_x) + Delta^2 (x y - z). $
 The prover can compute both coefficients of the linear part with its own inputs. The verifier can compute the left side with its keys. This division of knowledge is the point of the check. QuickSilver combines many gate checks and blinds the transmitted coefficients. Generating the correlations and protecting the masks are separate parts of the protocol.
 
@@ -253,8 +253,8 @@ The prover can compute both coefficients of the linear part with its own inputs.
   [Sumcheck], [Gate and wiring rounds], [Bind the terminal point and value to the original table (Chapter 19).],
   [Additive FFT], [`BinPcs`], [Pair $x$ with $x+c$ in a binary subspace (Chapter 6).],
   [WHIR], [Weight openings], [Connect successive encoded words and their evaluation claims (Chapter 13).],
-  [LogUp-GKR], [Lookup tables], [Check multiplicities and denominator conditions (Chapter 13).],
-  [Twist and Shout], [`rwTwistPage`], [Link one-hot addresses, initial contents and write increments (Chapters 2 and 6).],
+  [LogUp-GKR], [`dsig-piop` bus terms], [Check the leaf claims, a nonzero denominator and a zero total numerator.],
+  [Twist and Shout], [`RwTwistPage` and `RoShoutPage`], [Link one-hot addresses to values and account for writes on mutable pages (Chapter 2).],
   [Fiat–Shamir], [Recursive receipts], [Reconstruct transcript order and budget error across the accepted history (Chapter 18).],
-  [VOLE], [`StreamingVole`], [Authenticate the arithmetic of each certified frame (Chapter 24).],
+  [VOLE], [`StreamingVoleSession`], [Authenticate the arithmetic of each certified frame (Chapter 24).],
 )
