@@ -1,6 +1,16 @@
 //! Carry-Free Malicious Post-Quantum `(t, N)` Collaborative Proving (`coZodaBinPcs`) over
 //! Additive Binary Witness Shares (`GF(2^64) subset GF(2^320)`).
 //!
+//! # Current Execution Status (Honest Boundary)
+//!
+//! The `t <= N - 1` zero-knowledge and active-security properties below are **properties of the
+//! protocol**, not yet of this single-process implementation: as currently wired, all `N` seats
+//! run inside one process, `PairwiseMacNetwork::beaver_triple` and `beaver_triple_gf64` sum all
+//! seats' shares in memory to form `c = a * b`, pairwise IT-MAC tags/keys are created in one
+//! address space, and there is no network transport yet. Multi-process execution over an
+//! authenticated host mesh with dealerless correlated randomness is tracked separately; until
+//! that lands, do not treat an in-process call to this module as providing multi-host secrecy.
+//!
 //! # Architecture & Security Properties
 //!
 //! Given `N >= 2` mutually distrustful prover seats holding carry-free additive binary witness
