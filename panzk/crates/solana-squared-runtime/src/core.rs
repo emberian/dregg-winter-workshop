@@ -3806,7 +3806,7 @@ pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) 
     }
     #[cfg(feature = "last-proof")]
     if manifest.execution.custody_room() {
-        return custody::check_prover(manifest, gpu);
+        return custody::check_prover(manifest, role, gpu);
     }
     let key = if role == RoleKind::Sequencer { vault_key(manifest)? } else { l1_key(manifest, crate::l1::room_name(room))? };
     is_key_of(room, &key[0])?;

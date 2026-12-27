@@ -19,6 +19,7 @@ use panzk_zkvm::solana_squared::step::closed::Closed;
 
 use super::{Common, NetworkManifest, ProverJob, ProverOutput, why};
 use crate::book::Assembled;
+use crate::config::RoleKind;
 use crate::l1::L1DepositWire;
 use crate::l1::clean::Frame;
 use crate::l1::last_proof::LastProver;
@@ -118,13 +119,14 @@ fn prover(plans: &Path, dir: &Path, (verifier, circuit): Pair, gpu: bool) -> Res
     of_circuit(p.with(verifier, gpu)?, circuit)
 }
 
-/// That this node has the network's custody circuit, and the device it is set to prove on. The key is made to know its name and let go:
-/// a sequencer asks this too, and proves nothing.
-pub(super) fn check_prover(m: &NetworkManifest, gpu: bool) -> Result<(), String> {
+/// That this node has the network's custody circuit, and the device it is set to prove on. A prover keeps the key it makes for this,
+/// and its first batch is proved under it. A sequencer makes it to know its name and lets it go: it proves nothing.
+pub(super) fn check_prover(m: &NetworkManifest, role: RoleKind, gpu: bool) -> Result<(), String> {
     let p = m.proof_programs().ok_or("no custody vault")?;
     p.validate_batch_keys()?;
-    let dir = artifacts();
-    of_circuit(made(&dir, &dir, p.decider, gpu)?, p.batch_circuit)?.device_opens()
+    let (dir, pair) = (artifacts(), (p.decider, p.batch_circuit));
+    let ours = if role == RoleKind::Prover { prover(&dir, &dir, pair, gpu)? } else { of_circuit(made(&dir, &dir, pair.0, gpu)?, pair.1)? };
+    ours.device_opens()
 }
 
 /// Use the ledger's own tape relocation and continuity checks.
