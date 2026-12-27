@@ -152,12 +152,12 @@ impl Default for Limits {
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 17] = [
-    "agile_move", "change_key", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "name_v2", "piece",
+const KINDS: [&str; 18] = [
+    "agile_move", "change_key", "create_account", "transfer_or_exit", "tokens_out", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "name_v2", "piece",
     "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
 ];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 30] = [
+const NOT_HERE: [(&str, &str); 32] = [
     ("evm_account_create", "create the account at /evm/create"),
     ("evm_account_step", "advance the account at /evm/step"),
     ("land_note", "send the invoice to a node of the network"),
@@ -173,6 +173,9 @@ const NOT_HERE: [(&str, &str); 30] = [
     ("shielded_renew", "a renewal of notes goes to /renew"),
     ("shielded_consolidate", "a consolidation of notes goes to /consolidate"),
     ("shielded_exit", "an exit of a note goes to /exit"),
+    ("shielded_tokens_out", "this front does not pass it on: it goes to a node of the network"),
+    // Nobody signs or pays for it, and the registry keeps it for good.
+    ("bridge_mint", "send the mint to a node of the network"),
     ("market", "what a market takes goes to /market"),
     ("bounty_improve", "an improvement goes to /improve"),
     ("agile_create", "an account with a verifier goes to /improve"),
@@ -1586,6 +1589,8 @@ mod tests {
         // Anybody may bring an account home out of a child, by a batch with its proof.
         assert!(acts("/improve", br#"{"kind":"settle_child"}"#).is_ok() && acts("/submit", br#"{"kind":"settle_child"}"#).is_err());
         assert!(acts("/improve", br#"{"kind":"agile_create"}"#).is_ok() && acts("/verifier/check", b"{}").is_ok() && acts("/submit", br#"{"kind":"agile_create"}"#).is_err());
+        assert!(acts("/submit", br#"{"kind":"tokens_out","amount":1}"#).is_ok() && acts("/submit", br#"{"kind":"change_key","then":{"kind":"tokens_out"}}"#).is_ok());
+        assert!(acts("/submit", br#"{"kind":"bridge_mint"}"#).is_err() && acts("/submit", br#"{"kind":"shielded_tokens_out"}"#).is_err());
         assert!(acts("/improve", br#"{"kind":"transfer_or_exit"}"#).is_err() && acts("/submit", br#"{"kind":"bounty_improve"}"#).is_err());
         // A change of key brings what it brings, and no more than that may go by itself.
         assert!(acts("/submit", br#"{"kind":"change_key"}"#).is_ok() && acts("/submit", br#"{"kind":"change_key","then":{"kind":"transfer_or_exit"}}"#).is_ok());
