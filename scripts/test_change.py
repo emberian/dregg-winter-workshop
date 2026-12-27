@@ -989,6 +989,12 @@ class Candidate(unittest.TestCase):
         self.assertEqual(plan(tree, self.base, {'web/a.ts'})[0],
                          [Job('lb', ('node', '--test', 'run.test.mjs'), 'web')])
 
+    def test_web_stylesheet_is_left_to_the_build(self):
+        tree, _ = self.make({'dreggference/web/tsconfig.json': '{}', 'dreggference/web/a.css': 'p { color: red }'})
+        jobs, notes = plan(tree, self.base, {'dreggference/web/a.css'})[:2]
+        self.assertEqual(jobs, [])
+        self.assertTrue(any('dreggference/web/a.css' in n for n in notes), notes)
+
 
 if __name__ == '__main__':
     unittest.main()
