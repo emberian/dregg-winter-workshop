@@ -1713,6 +1713,61 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
         }
     }
 
+    // Proof-settled DarkLadder sweeps (`What::Sweep`) sign the exact two-leg step transaction
+    // (`keys: [here, ladder]`) with `Signature::to_bytes_until(until)` for both buys and sells.
+    for (i, buy, lamports, tokens, owner_lamports, owner_tokens) in [
+        (6u64, true, 4_222_221u64, 1_000_000u64, -(4_222_221i64 + 5_000), 1_000_000i64),
+        (7u64, false, 4_222_221u64, 1_000_000u64, 4_222_221i64 - 5_000, -1_000_000i64),
+        (8u64, false, 1_000u64, 500u64, 1_000i64 - 5_000, -500i64),
+    ] {
+        let mut req = make(i, json!([(i - 1).to_string()]), None, false, 1, 1, 55);
+        req["update"]["lamports"] = json!(lamports.to_string());
+        req["update"]["what"] = json!({
+            "sweep": { "ladder": hex(&market), "asset": "7", "buy": buy, "tokens": tokens.to_string() }
+        });
+        let r = review(&req);
+        assert!(r["refused"].is_null(), "{r}");
+        assert_eq!(r["title"], if buy { "Buy from the price ladder" } else { "Sell to the price ladder" });
+        let signed = sign(&req, &r["shown"]).unwrap();
+        assert!(signed["change"].is_null());
+        let raw = un(&signed["auth"][0]);
+        assert_eq!(raw.len(), Signature::BYTES + 8, "sweep signature must encode to_bytes_until");
+        let sig = Signature::from_bytes(&raw[..Signature::BYTES]).unwrap();
+        let until_bytes = u64::from_le_bytes(raw[Signature::BYTES..].try_into().unwrap());
+        assert_eq!(until_bytes, 55);
+        let salt = word(&[3; 32]);
+        let tx = solana2_wallet::engine::step::tx_of(&salt, &[], &[here_root, word(&market)]);
+        let com = [1, 0, 0, 0];
+        let digest = chain(&[tx, here_root, com, [owner_lamports as u64, 7, owner_tokens as u64, 0], com, word(&mine), inst, [1, i, 55, 0]]);
+        assert!(sig_ok(&word(&mine), i, &digest, &sig));
+        assert_eq!(un(&signed["tx"]), wide(&tx)[..32]);
+
+        // Mutating any approved sweep parameter invalidates `shown`.
+        let mut flip_side = req.clone();
+        flip_side["update"]["what"]["sweep"]["buy"] = json!(!buy);
+        assert!(sign(&flip_side, &r["shown"]).is_err());
+        let mut bad_tokens = req.clone();
+        bad_tokens["update"]["what"]["sweep"]["tokens"] = json!((tokens + 1).to_string());
+        assert!(sign(&bad_tokens, &r["shown"]).is_err());
+        let mut bad_lamports = req.clone();
+        bad_lamports["update"]["lamports"] = json!((lamports + 1).to_string());
+        assert!(sign(&bad_lamports, &r["shown"]).is_err());
+    }
+    // Invalid sweep parameters (native asset, zero tokens, zero lamports, buy overflow) are refused before signing.
+    for (asset, buy, lamports, tokens) in [
+        ("0", true, 1000u64, 100u64),
+        ("7", true, 1000u64, 0u64),
+        ("7", false, 0u64, 100u64),
+        ("7", true, (1u64 << 62) - 1000, 100u64),
+    ] {
+        let mut bad = make(0, json!([]), None, false, 1, 1, 55);
+        bad["update"]["lamports"] = json!(lamports.to_string());
+        bad["update"]["what"] = json!({
+            "sweep": { "ladder": hex(&market), "asset": asset, "buy": buy, "tokens": tokens.to_string() }
+        });
+        assert_ne!(review(&bad)["refused"], Value::Null);
+    }
+
     // Invalid parameters are refused before signing.
     let mut bad_lamports = make(0, json!([]), None, false, 100, 1, 10);
     bad_lamports["update"]["lamports"] = json!("1");

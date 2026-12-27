@@ -85,6 +85,8 @@ choice! {
         Order { market: H32, asset: Num, sell: bool, amount: Num, least: Num, limit: Option<[Num; 2]> },
         /// Two receipt blocks for a personal book. The one-time leg binds the exact net moves.
         Listing { market: H32, asset: Num, slip: [Num; 8] },
+        /// A sweep of a proof-settled price ladder (`DarkLadderSweep`), moving quote SOL and base tokens with `ladder`.
+        Sweep { ladder: H32, asset: Num, buy: bool, tokens: Num },
     }
 }
 
@@ -299,6 +301,10 @@ impl Update {
                 }
                 (9, data)
             }
+            What::Sweep { ladder, asset, buy, tokens } => (
+                11,
+                [&ladder.0[..], &asset.0.to_le_bytes(), &[u8::from(*buy)], &tokens.0.to_le_bytes()].concat(),
+            ),
         };
         let n = [self.nonce.0, self.lamports.0, self.fee.0].map(u64::to_le_bytes);
         if let Some(cap) = self.max_fee {
@@ -326,6 +332,14 @@ impl Update {
                 }
             }
             What::Listing { .. } => return Err("Invalid order book receipt".into()),
+            What::Sweep { asset, buy, tokens, .. } => {
+                if asset.0 == 0 || tokens.0 == 0 || tokens.0 >= 1 << 62 || self.lamports.0 == 0 || self.lamports.0 >= 1 << 62 || self.fee.0 >= 1 << 62 {
+                    return Err("A ladder sweep needs a non-native asset, positive amounts, and amounts below the ledger limit.".into());
+                }
+                if *buy && self.lamports.0 + self.fee.0 >= 1 << 62 {
+                    return Err("not an amount".into());
+                }
+            }
             _ if self.lamports.0 == 0 => return Err("not an amount".into()),
             _ => {}
         }
@@ -460,6 +474,22 @@ impl Update {
                 }
                 ("Swap on a proof-settled venue", e)
             }
+            What::Sweep { ladder, asset, buy, tokens } => {
+                let (title, pay, get) = if *buy {
+                    ("Buy from the price ladder", n, of_asset(asset.0, tokens.0))
+                } else {
+                    ("Sell to the price ladder", of_asset(asset.0, tokens.0), n)
+                };
+                (
+                    title,
+                    vec![
+                        info("Venue", account(&solana_key(&ladder.0), &me.public_key.0)),
+                        effect(Level::Pay, "Pays", pay),
+                        effect(Level::Receive, "Receives", get),
+                        fee,
+                    ],
+                )
+            }
             What::Agent { agent, deed } => {
                 if self.fee.0 != 0 {
                     return Err("an agent's move has no fee of its own".into());
@@ -566,7 +596,7 @@ impl Update {
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } => None,
+            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::Sweep { .. } => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -582,6 +612,7 @@ impl Update {
             What::Earn { .. } => (vec![own(n)], vec![]),
             What::ShieldReturn { .. } | What::Shield { .. } => (vec![own(-all)], vec![]),
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
+            What::Sweep { buy, .. } => (vec![own(if *buy { -all } else { n - self.fee.0 as i64 })], vec![]),
             What::Order { .. } | What::Listing { .. } => unreachable!(),
         };
         // The accounts of the transaction, the one that pays first.
@@ -592,6 +623,10 @@ impl Update {
             What::Fund { contract } => keys.push(short(&contract.0)),
             What::Earn { contract } => keys.insert(0, short(&contract.0)),
             What::Agent { agent, deed } => keys.insert(usize::from(deed.pays()), short(&agent.0)),
+            What::Sweep { ladder, asset, buy, tokens } => {
+                keys.push(short(&ladder.0));
+                token_moves = (asset.0, if *buy { tokens.0 } else { (-(tokens.0 as i64)) as u64 });
+            }
             // The note is a function of the request, so the same payment tried again is of the same note.
             What::ShieldReturn { account, asset, tokens } => {
                 let count = if plan_change.is_some() { step::next_first(self.nonce.0).ok_or("an account that has counted to its end")? } else { self.nonce.0 };

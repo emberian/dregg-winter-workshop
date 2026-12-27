@@ -986,6 +986,137 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     assert.equal(entry.detail, "Filled: 123 units of asset 1.");
     assert.deepEqual(choices, ["0", "1", "2", "0", "0"], "TAKEN advances choice 0->1->2, then resets to 0 after each landed rotation");
   }
+
+  // Proof-settled DarkLadder sweeps (`oneTime: true`) sign via `update.what.sweep` with empty
+  // `signer_pubkey_hex`, supporting buy, rotated buy, sell, and pre-approval balance/quote checks.
+  for (const scenario of [
+    { name: "buy direct", lots: 1n, net: 4_222_221n, baseOut: "1", lotSize: "1000000", withChange: false, wantDetail: "Got 1000000 units of asset 1." },
+    { name: "buy with key rotation", lots: 2n, net: 8_444_442n, baseOut: "2", lotSize: "1000000", withChange: true, wantDetail: "Got 2000000 units of asset 1." },
+    { name: "sell direct", lots: -1n, net: -4_222_221n, baseOut: "-1", lotSize: "1000000", withChange: false, wantDetail: "Gave 1000000 units of asset 1." },
+  ]) {
+    const net = { batches: 2, state: { slot: "9" } };
+    const { wallet } = played(net);
+    const prevCall = wallet.core.call;
+    wallet.core.call = r => r.verifyAccount
+      ? { mine: true, held: null, plain: false, nonce: "1", commitment: h(50), lamports: "9000000", asset: "1", tokens: "1000000" }
+      : prevCall(r);
+    wallet.network = async () => ({ ...network, proved: true, oneTime: true });
+    const submitted = [], approved = [];
+    wallet.approve = async req => {
+      approved.push(req);
+      return {
+        auth: ["ab".repeat(32)],
+        change: scenario.withChange ? { account: h(32), next: "bb".repeat(32), auth: "cc".repeat(16) } : null,
+        until: String(req.update.until),
+      };
+    };
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/markets") {
+        const m = baseMarkets({ pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
+        m.darkLadder.lotSize = scenario.lotSize;
+        return Response.json({ ok: m });
+      }
+      if (p === "/markets/quote") {
+        const q = JSON.parse(init.body);
+        assert.equal(q.venue, "dark_ladder");
+        assert.equal(q.delta_lots, Number(scenario.lots));
+        return Response.json({
+          ok: {
+            cursorBefore: 0, cursorAfter: Number(scenario.lots),
+            netBaseOut: scenario.baseOut, netQuoteIntoVault: String(scenario.net),
+            certValid: true, proofMode: "l1_proof",
+            current: { address: ladderAddr, backed: true },
+          },
+        });
+      }
+      if (p === "/submit") {
+        submitted.push({ path: p, body: JSON.parse(init.body) });
+        net.batches++;
+        net.state.slot = String(Number(net.state.slot) + 1);
+        return Response.json({ ok: { seq: net.batches - 1, promised: true } });
+      }
+      if (p === "/market") {
+        submitted.push({ path: p, body: JSON.parse(init.body) });
+        net.batches++;
+        net.state.slot = String(Number(net.state.slot) + 1);
+        return Response.json({ ok: { cursorBefore: 0, cursorAfter: Number(scenario.lots), netBaseOut: scenario.baseOut, netQuoteIntoVault: String(scenario.net), certValid: true, proofMode: "l1_proof" } });
+      }
+      return baseFetch(url, init);
+    };
+    try {
+      const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
+      const entry = await ledger.sweep(scenario.lots, scenario.net);
+      assert.equal(entry.detail, scenario.wantDetail, scenario.name);
+      assert.equal(approved.length, 1, scenario.name);
+      const u = approved[0].update;
+      const buy = scenario.lots > 0n;
+      assert.equal(u.lamports, buy ? scenario.net : -scenario.net, scenario.name);
+      assert.deepEqual(u.what, {
+        sweep: {
+          ladder: ladderAddr,
+          asset: "1",
+          buy,
+          tokens: BigInt(Math.abs(Number(scenario.baseOut))) * BigInt(scenario.lotSize),
+        },
+      }, scenario.name);
+      const marketCall = scenario.withChange ? submitted[1] : submitted[0];
+      if (scenario.withChange) {
+        assert.equal(submitted.length, 2, scenario.name);
+        assert.equal(submitted[0].path, "/submit");
+        assert.equal(submitted[0].body.kind, "change_key");
+        assert.equal(submitted[0].body.then, null);
+      } else {
+        assert.equal(submitted.length, 1, scenario.name);
+      }
+      assert.equal(marketCall.path, "/market");
+      assert.equal(marketCall.body.act, "dark_ladder_sweep");
+      assert.equal(marketCall.body.signer_pubkey_hex, "");
+      assert.equal(marketCall.body.delta_lots, Number(scenario.lots));
+      assert.equal(marketCall.body.max_quote, buy ? Number(scenario.net) : null);
+      assert.equal(marketCall.body.min_quote, buy ? null : Number(-scenario.net));
+      assert.equal("until" in marketCall.body, false, "dark_ladder_sweep carries salt and auth_until, not an until field");
+      assert.equal(marketCall.body.signature_hex, "ab".repeat(32));
+    } finally { globalThis.fetch = baseFetch; }
+  }
+
+  // Moved ladder quote and insufficient balance fail before wallet.approve on one-time sweep.
+  {
+    const net = { batches: 2, state: { slot: "9" } };
+    const { wallet } = played(net);
+    wallet.network = async () => ({ ...network, proved: true, oneTime: true });
+    let approvals = 0;
+    wallet.approve = async () => { approvals++; throw new Error("must not approve"); };
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/markets") {
+        const m = baseMarkets({ pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
+        m.darkLadder.lotSize = "1000000";
+        return Response.json({ ok: m });
+      }
+      if (p === "/markets/quote") {
+        const q = JSON.parse(init.body);
+        return Response.json({
+          ok: {
+            cursorBefore: 0, cursorAfter: q.delta_lots,
+            netBaseOut: String(q.delta_lots), netQuoteIntoVault: q.delta_lots > 0 ? "9000000" : "-100",
+            certValid: true, proofMode: "l1_proof",
+            current: { address: ladderAddr, backed: true },
+          },
+        });
+      }
+      return baseFetch(url, init);
+    };
+    try {
+      const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
+      await assert.rejects(ledger.sweep(1n, 8_000_000n), /Quote it again/);
+      await assert.rejects(ledger.sweep(1n, 9_000_000n), /not enough SOL/);
+      await assert.rejects(ledger.sweep(-1n, -100n), /not enough of the token/);
+      assert.equal(approvals, 0);
+    } finally { globalThis.fetch = baseFetch; }
+  }
 });
 
 test("takeName with v2 options gates directoryV2 proofMode and submits signed Op::Register to /names/v2/submit", async () => {

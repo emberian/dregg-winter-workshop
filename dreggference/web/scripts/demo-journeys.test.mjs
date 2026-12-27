@@ -563,6 +563,13 @@ row("ladder: a lot bought from the price ladder at the price quoted, and sold ba
   const v = await visitor("trader"), { page } = v, desk = v.panel("Sweep lots");
   await v.account(); await v.money();
   await v.go("markets/dark-ladder/" + base58(before.address));
+  if (net.settledBy === "proof") {
+    assert.equal(
+      await page.getByRole("button", { name: /^(Post limit|Tap out|Tap out one|Exit all|Submit signed action)$/ }).count(),
+      0,
+      "proved darkLadder offers sweeps only and no unproved post/tap-out buttons",
+    );
+  }
   for (const [way, act, says, to] of [["Buy base", "Buy these lots", /^Done\. Got /, before.cursor + 1], ["Sell base", "Sell these lots", /^Done\. Gave /, before.cursor]]) {
     await desk.getByRole("button", { name: way, exact: true }).click();
     await desk.getByLabel("Lots to sweep").fill("1");

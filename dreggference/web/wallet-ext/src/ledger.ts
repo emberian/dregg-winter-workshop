@@ -1514,7 +1514,13 @@ export class Ledger {
     return this.#signedVenue(node, n, what, order);
   }
 
-  async #signedVenue<T>(node: Node, n: Network, what: Record<string, unknown>, action: Record<string, unknown>): Promise<T> {
+  async #signedVenue<T>(
+    node: Node,
+    n: Network,
+    what: Record<string, unknown>,
+    action: Record<string, unknown>,
+    opts: { lamports?: bigint; withSalt?: boolean } = {},
+  ): Promise<T> {
     const { here } = await this.#pinned();
     const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
     let choice = 0, rotations = 0, retries = 0;
@@ -1523,7 +1529,7 @@ export class Ledger {
       const signed = await this.wallet.approve({
         update: {
           nonce: a.nonce, commitment: a.commitment, key: a.under, choice: String(choice),
-          lamports: 0n, fee: FEE, maxFee: FEE,
+          lamports: opts.lamports ?? 0n, fee: FEE, maxFee: FEE,
           what,
           until, salt,
         },
@@ -1554,7 +1560,9 @@ export class Ledger {
       }
       const act = {
         ...action, owner_key: words(here), signer_pubkey_hex: "",
-        fee: new U64(FEE), until: new U64(signed.until), signature_hex: signed.auth[0],
+        fee: new U64(FEE),
+        ...(opts.withSalt ? { salt: words(salt) } : { until: new U64(signed.until) }),
+        signature_hex: signed.auth[0],
       };
       for (let sends = 1; ; sends++) {
         const slot = await this.#due(node);
@@ -1581,22 +1589,47 @@ export class Ledger {
       const { node, n, me, here } = await this.#pinned(), before = await node.state();
       const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
       let base = 0n;
-      await this.#venue(node, async () => {
-        const a = await this.#mine(), m = await this.#markets(node), d = m.darkLadder, { slot } = await node.next();
+      const prepare = async () => {
+        const a = await this.#mine(), m = await this.#markets(node), d = m.darkLadder;
         if (d) this.#requireProofVenue(n, "darkLadder", venueMode(d.proofMode, m.venueProofs, d.address, "darkLadder"));
         const q = await node.marketQuote<LadderClear & { current: DarkLadder }>({ venue: "dark_ladder", delta_lots: new U64(lots) });
         if (!d?.backed || q.current.address !== d.address || !q.certValid) throw new Error("This network has no price ladder that can trade.");
         // The signature is over these very amounts, so a ladder that moved since is not traded with.
         if (BigInt(q.netQuoteIntoVault) !== net) throw new Error("Somebody traded with the ladder first. Quote it again.");
         const cash = -net - FEE, tokens = BigInt(q.netBaseOut) * BigInt(d.lotSize);
+        if (lots === 0n || net === 0n || tokens === 0n || (lots > 0n) !== (net > 0n) || (lots > 0n) !== (tokens > 0n)) {
+          throw new Error("The ladder quote does not match this sweep.");
+        }
         if (BigInt(a.lamports) + cash < 0n) throw new Error("Your public account has not enough SOL for this.");
         if ((a.asset === d.asset ? BigInt(a.tokens) : 0n) + tokens < 0n) throw new Error("Your public account has not enough of the token for this.");
-        const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: a.nonce, slot, state: { same: a.commitment },
-          deltas: [{ asset: "0", delta: cash }, { asset: d.asset, delta: tokens }], tx: { step: { salt, exits: [], keys: [here, d.address] } } } });
+        return { a, d, cash, tokens };
+      };
+      if (n.oneTime) {
+        const { d, tokens } = await prepare();
+        const buy = lots > 0n;
         base = tokens;
-        return { act: "dark_ladder_sweep", owner_key: words(here), signer_pubkey_hex: me, delta_lots: new U64(lots), max_quote: new U64(net > 0n ? net : 0n), min_quote: new U64(net < 0n ? -net : 0n),
-          salt: words(salt), fee: new U64(FEE), signature_hex: signed.signature };
-      }, async () => (await this.#mine()).nonce);
+        await this.#signedVenue(
+          node,
+          n,
+          { sweep: { ladder: d.address, asset: d.asset, buy, tokens: buy ? tokens : -tokens } },
+          {
+            act: "dark_ladder_sweep",
+            delta_lots: new U64(lots),
+            max_quote: buy ? new U64(net) : null,
+            min_quote: buy ? null : new U64(-net),
+          },
+          { lamports: buy ? net : -net, withSalt: true },
+        );
+      } else {
+        await this.#venue(node, async () => {
+          const { a, d, cash, tokens } = await prepare(), { slot } = await node.next();
+          const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: a.nonce, slot, state: { same: a.commitment },
+            deltas: [{ asset: "0", delta: cash }, { asset: d.asset, delta: tokens }], tx: { step: { salt, exits: [], keys: [here, d.address] } } } });
+          base = tokens;
+          return { act: "dark_ladder_sweep", owner_key: words(here), signer_pubkey_hex: me, delta_lots: new U64(lots), max_quote: new U64(net > 0n ? net : 0n), min_quote: new U64(net < 0n ? -net : 0n),
+            salt: words(salt), fee: new U64(FEE), signature_hex: signed.signature };
+        }, async () => (await this.#mine()).nonce);
+      }
       const { asset } = await this.#markets(node), { seq } = await this.#at(node, n, before.slot);
       return { seq, moved: String(-net - FEE), detail: `${base > 0n ? "Got" : "Gave"} ${base > 0n ? base : -base} units of asset ${asset}.` };
     });

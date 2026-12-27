@@ -148,6 +148,21 @@ async function clearingChecks() {
       !await page.getByRole("button", { name: /^(Post limit|Tap out|Tap out one|Exit all|Buy base|Sell base|Quote sweep|Buy these lots|Sell these lots|Submit signed action)$/ }).count() && await fit());
     data["/markets"].darkLadder.proofMode = "l1_proof";
     await page.reload();
+    await page.getByText(/covers sweeps only/).first().waitFor();
+    check("proved darkLadder offers sweeps and withholds post/tap-out buttons",
+      await button("Quote sweep").isVisible() &&
+      !await page.getByRole("button", { name: /^(Post limit|Tap out|Tap out one|Exit all|Submit signed action)$/ }).count() && await fit());
+    await button("Sell base").click();
+    await page.getByLabel("Lots to sweep").fill("1");
+    await button("Quote sweep").click();
+    await page.getByText("Minimum payout", { exact: true }).waitFor();
+    check("proved darkLadder quotes sweeps without Ed25519 external signer",
+      !await page.getByRole("button", { name: "Submit signed action", exact: true }).count() && await fit());
+    const prevNetwork = data["/network"], prevStatus = data["/status"];
+    data["/network"] = { ...prevNetwork, settledBy: "committee", l1Proved: false };
+    delete data["/network"].l1Proofs;
+    data["/status"] = { ...prevStatus, settled_by: "committee" };
+    await page.reload();
     await page.getByLabel(/Price per lot/).waitFor();
     const sign = async (act, index = 0) => {
       const panel = page.locator("section.panel").filter({has: page.getByRole("heading", { name: index ? "Sweep lots" : "Shielded Price Ladder" })});
@@ -177,6 +192,9 @@ async function clearingChecks() {
     await button("Quote sweep").click();
     const sweep = await sign("dark_ladder_sweep", 1);
     check("sell sweep binds the quoted floor", sweep.delta_lots === -1 && sweep.min_quote === 80 && await fit());
+    data["/network"] = prevNetwork;
+    data["/status"] = prevStatus;
+    await page.reload();
 
     await go("apps/kernel", "Kernel bounty");
     await fill({ from: word(255), from_new_commitment: word(11), salt: word(10), auth_hex: "01", bounty: "80" });

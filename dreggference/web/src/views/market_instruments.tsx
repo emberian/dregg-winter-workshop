@@ -512,7 +512,9 @@ export function Sweep(p: { desk: Desk }) {
         <Show when={account()} fallback={<p class="empty"><a href="#/you">Open your public account</a> to trade with it.</p>}>
           <p class="fine">From your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
         </Show>
-        <Sign desk={p.desk} order={{ kind: "dark_ladder_sweep", delta: q().delta, net: q().net }} />
+        <Show when={!provedNetwork(p.desk)}>
+          <Sign desk={p.desk} order={{ kind: "dark_ladder_sweep", delta: q().delta, net: q().net }} />
+        </Show>
       </>}</Show>
       <Show when={account()}><Go of={trade} name={buy() ? "Buy these lots" : "Sell these lots"} busy="Trading…" disabled={quote()?.id !== id()} /></Show>
     </Show>
@@ -523,7 +525,8 @@ export function Ladder(p: { desk: Desk }) {
   const [mode, setMode] = createSignal<"post" | "one" | "all">("post");
   const [price, setPrice] = createSignal(""), [lots, setLots] = createSignal("1");
   const ladder = () => p.desk.all.darkLadder;
-  const canAct = () => { const d = ladder(); return !!d && canActOn(p.desk, d.proofMode, d.address, "darkLadder", d.l1Proved); };
+  const canSweep = () => { const d = ladder(); return !!d && canActOn(p.desk, d.proofMode, d.address, "darkLadder", d.l1Proved); };
+  const canPost = () => !provedNetwork(p.desk) && canSweep();
   const preview = createMemo(() => attempt(() => {
     const d = ladder()!;
     if (mode() === "all") return { order: { kind: "dark_ladder_tap_out" as const, price: null }, note: "Withdraw every lot belonging to the signer." };
@@ -560,9 +563,9 @@ export function Ladder(p: { desk: Desk }) {
     <Show when={ladder()} fallback={<p class="empty">No ladder reported. <a href="#/network/node">Choose another node</a></p>}>{d => <>
       <p class="fine">{settlementLabel(d().proofMode, d().l1Proved)}</p>
       <div class="desk-line"><strong>Clearing cursor {d().cursor} / {d().totalLots}</strong><span>{fmt(d().lotSize)} base units per lot</span></div>
-      <Show when={d().bins.length} fallback={<p class="empty">{canAct() ? "No resting lots. Deposit the first bin below." : "No resting lots."}</p>}>
+      <Show when={d().bins.length} fallback={<p class="empty">{canPost() ? "No resting lots. Deposit the first bin below." : "No resting lots."}</p>}>
         <div class="rungs" role="group" aria-label="Depth in lots">
-          <div class="rung headings"><span>Bid lots</span><span>Price (SOL)</span><span>Ask lots</span><span>{canAct() ? "LP" : ""}</span></div>
+          <div class="rung headings"><span>Bid lots</span><span>Price (SOL)</span><span>Ask lots</span><span>{canPost() ? "LP" : ""}</span></div>
           <Rows each={depth().bins} by={b => b.price}>{b => {
             const boundary = () => d().cursor === b.end || (d().cursor > b.start && d().cursor < b.end) || (!d().cursor && !b.start);
             const cells = () => <>
@@ -572,7 +575,7 @@ export function Ladder(p: { desk: Desk }) {
               <span class="ask"><svg aria-hidden="true"><rect width={width(b.openLots) + "%"} height="100%" /></svg>{b.openLots}</span>
             </>;
             return <div class="rung" classList={{ boundary: boundary() }}>
-              <Show when={canAct()} fallback={<><div class="pick-rung">{cells()}</div><span /></>}>
+              <Show when={canPost()} fallback={<><div class="pick-rung">{cells()}</div><span /></>}>
                 <button class="pick-rung" type="button" aria-pressed={price() === b.price && mode() === "post"}
                     aria-label={"Post at " + sol(b.price) + ", " + b.filledLots + " bid lots, " + b.openLots + " ask lots"}
                     disabled={!d().backed} onClick={() => pick(b.price, "post")}>
@@ -584,9 +587,9 @@ export function Ladder(p: { desk: Desk }) {
             </div>;
           }}</Rows>
         </div>
-        <p class="fine">{canAct() ? "Select a price to post a limit lot. " : ""}Filled lots hold quote for bids. Open lots hold base for asks.</p>
+        <p class="fine">{canPost() ? "Select a price to post a limit lot. " : ""}Filled lots hold quote for bids. Open lots hold base for asks.</p>
       </Show>
-      <Show when={canAct()} fallback={<p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p>}>
+      <Show when={canPost()} fallback={<p class="fine" role="status">{canSweep() ? "The L1 batch proof covers sweeps only. Posting and tapping out are not available on this network." : "Trading on this venue requires an L1 proof on this network."}</p>}>
         <Show when={d().backed} fallback={<p role="alert">Insufficient backing. Actions paused.</p>}>
           <Choice name="Liquidity action" of={[["post", "Post limit"], ["one", "Tap out one"], ["all", "Exit all"]]} value={mode()} set={setMode} />
           <div class="pair">
