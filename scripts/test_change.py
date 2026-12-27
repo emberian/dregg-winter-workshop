@@ -600,6 +600,19 @@ class Candidate(unittest.TestCase):
         self.assertEqual(plan(tree, self.base, {'scripts/lean_spec_locks.json'})[0],
                          [Job('lb', ('python3', '-B', 'scripts/check_lean_spec_lock.py'))])
 
+    def test_a_fixture_is_checked_by_the_rust_that_includes_it(self):
+        fixture = 'dreggference/web/ext/fixtures/words.txt'
+        files = {fixture: 'a\n', 'c/Cargo.toml': '[package]\nname = "c"\n', 'c/src/lib.rs': '',
+                 'c/tests/reads.rs': 'const W: &str = include_str!("../../dreggference/web/ext/fixtures/words.txt");\n#[test]\nfn reads() {}\n',
+                 'c/tests/other.rs': '// words.txt is of another test\n#[test]\nfn other() {}\n'}
+        tree, _ = self.make(files)
+        ran = [' '.join(j.args) for j in plan(tree, self.base, {fixture})[0]]
+        self.assertTrue(any('reads' in a for a in ran), ran)
+        self.assertFalse(any('other' in a for a in ran), ran)
+        with self.assertRaisesRegex(ValueError, 'no web gate'):
+            tree, _ = self.make({fixture: 'a\n'})
+            plan(tree, self.base, {fixture})
+
     def test_manual_typ_is_docs_and_checks_manual_sources(self):
         files = {'docs/manual/ch02.typ': 'a\n', 'docs/papers/p/draft.typ': 'b\n'}
         tree, _ = self.make(files)

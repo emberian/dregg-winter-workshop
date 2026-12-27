@@ -47,6 +47,13 @@ class Tree:
             stream.read(1)
         return out
 
+    def includers(self, path):
+        """The Rust sources that compile in the file at `path` by `include_str!` or `include_bytes!`."""
+        named = subprocess.run(['git', 'grep', '-l', '-F', Path(path).name, self.commit, '--', '*.rs'], capture_output=True, text=True).stdout
+        near = {l.split(':', 1)[1] for l in named.splitlines()} & self.files.keys()
+        return sorted(f for f, text in self.texts(near).items() if any(
+            os.path.normpath(str(Path(f).parent / x)) == path for x in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+)"', text)))
+
 
 @dataclass(frozen=True)
 class Job:
@@ -469,6 +476,10 @@ def plan(tree, base, paths):
             crates[d].add(f)
         elif f.endswith('.sh'):
             jobs.append(Job('lb', ('bash', '-n', f)))
+        elif f.startswith('dreggference/web/') and f.endswith('.txt') and (readers := tree.includers(f)):
+            # The Rust tests that hold these words in them say whether they are right.
+            for r in readers:
+                crates[next(str(p) for p in Path(r).parents if str(p / 'Cargo.toml') in tree.files)].add(r)
         elif f.endswith(('.js', '.mjs', '.ts', '.tsx')) or f.startswith('dreggference/web/') and not f.endswith('.md'):
             scripts.add(f)
         elif f in (GATES, ARTS, '.gitignore', 'scripts/check-artifacts'):
