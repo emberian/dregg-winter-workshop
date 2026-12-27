@@ -481,6 +481,37 @@ const script = (name, lacks, run) => test(name, { skip: !runs(name.split(":")[0]
 const served = async at => (await fetch(SITE + at + "/node/network").then(r => r.json()).catch(() => undefined))?.ok;
 const oneTime = async () => !net.oneTime ? "the accounts of this network have an ordinary key" : (await served(""))?.vault !== net.vault && "the site does not have this network at /node";
 
+row("private: SOL swapped for the token out of private notes, and what came of it is in the wallet's private balance", async (t, visitor) => {
+  if (!net.notes || !net.flow) return t.skip("this network has no private orders");
+  const v = await visitor("trader"), { page } = v;
+  await v.account();
+  await v.go("you/notes");
+  const show = page.getByRole("button", { name: /^Show my notes|^Show private balance/ }).first(), balance = async () => {
+    if (await show.isVisible()) await show.click();
+    const no = page.locator("main .outcome[data-is=failed]");
+    if (await no.count()) throw new Error("the private balance: " + await no.first().innerText());
+    const m = (await page.locator("main").innerText()).replaceAll(",", "").match(/([\d.]+)\s*SOL\s*(?:\+\s*)?([\d.]+)\s*tUSD/);
+    return m && { sol: Number(m[1]), token: Number(m[2]) };
+  };
+  const had = await until("the private balance is shown", balance), before = await ask("/state");
+  await page.locator('main a[href^="#/markets/notes/"]').first().click();
+  await page.getByLabel("Give").first().fill("1");
+  await page.locator("main .go button", { hasText: /^Swap$/ }).click();
+  // The wallet shows the terms in a dialog of its own, and sends nothing before they are approved.
+  const approve = page.getByRole("button", { name: "Approve", exact: true }), failed = page.locator("main .outcome[data-is=failed]");
+  await approve.or(failed).first().waitFor(batch);
+  if (await approve.isVisible()) { assert.match(await page.locator("dialog main").innerText(), /1 SOL, of a shielded note/); await approve.click(); }
+  await until("a note of the wallet's is spent, and new ones are there", async () => {
+    if (await failed.count()) throw new Error("the swap: " + await failed.first().innerText());
+    const now = await ask("/state");
+    return now.of.spent.length > before.of.spent.length && now.of.leaves.length > before.of.leaves.length;
+  });
+  await v.go("you/notes");
+  const has = await until("the private balance has what was bought", async () => { const b = await balance(); return b && b.token > had.token && b; });
+  assert.ok(has.sol >= had.sol - 1.001 && has.sol <= had.sol && has.token - had.token > 100, `paid at most 1 SOL and got its worth: ${JSON.stringify({ had, has })}`);
+  await v.end();
+});
+
 test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T }, async t => {
   if (!net.markets) return t.skip("this network has no markets");
   // One visitor for each venue, at once, as `markets-check.mjs` has them: a row for each.
