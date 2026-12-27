@@ -2100,6 +2100,107 @@ def emitWfsSlabCircuit (P : NormalProgram) : SlabCircuit :=
 def encodeWfsSlabCircuitSlbc (P : NormalProgram) : ByteArray :=
   encodeSlabCircuitSlbc (emitWfsSlabCircuit P)
 
+/-! Exact costs of the three-column WFS emitter. The lookup table
+here uses an even address width, unlike the dual and single emitters. -/
+private def Grows (s t : SlabBuild) (words rows reads : Nat) : Prop :=
+  t.nextWord = s.nextWord + words ∧ t.revAndRows.length = s.revAndRows.length + rows ∧
+  t.revShoutReads.length = s.revShoutReads.length + reads
+
+private theorem wfsAtomSize (n k : Nat) (s : SlabBuild) :
+    Grows s (emitWfsAtoms n k s) (4*k) (9*k) (2*k) := by
+  induction k with
+  | zero => exact ⟨rfl,rfl,rfl⟩
+  | succ k ih =>
+    rw [emitWfsAtoms]
+    obtain ⟨a,b,c⟩ := ih
+    simp only [Grows, pushAnd, pushShout, emitMaskConst, emitBit0ToMask, List.length_cons]
+    omega
+
+private theorem wfsPosSize (n h : Nat) (xs : List AtomId) (a b c d : Nat) (s : SlabBuild) :
+    Grows s (emitWfsPosFold n h xs a b c d s).2.2.2.2 (20*xs.length) (20*xs.length) 0 := by
+  induction xs generalizing a b c d s with
+  | nil => exact ⟨rfl,rfl,rfl⟩
+  | cons x xs ih =>
+    rw [emitWfsPosFold]
+    simp only [Grows] at ih ⊢
+    rw [(ih _ _ _ _ _).1, (ih _ _ _ _ _).2.1, (ih _ _ _ _ _).2.2]
+    simp only [pushAnd, emitAnd, emitOr, emitNotBit, emitLexLt64, emitLtu64,
+      emitEq64, emitLeq64, List.length_cons]
+    refine ⟨?_,?_,True.intro⟩ <;> omega
+
+private theorem wfsNegSize (n h : Nat) (xs : List AtomId) (a b c d : Nat) (s : SlabBuild) :
+    Grows s (emitWfsNegFold n h xs a b c d s).2.2.2.2 (10*xs.length) (10*xs.length) 0 := by
+  induction xs generalizing a b c d s with
+  | nil => exact ⟨rfl,rfl,rfl⟩
+  | cons x xs ih =>
+    rw [emitWfsNegFold]
+    simp only [Grows] at ih ⊢
+    rw [(ih _ _ _ _ _).1, (ih _ _ _ _ _).2.1, (ih _ _ _ _ _).2.2]
+    simp only [pushAnd, emitAnd, emitOr, emitAndNot1, emitLtu64, emitLeq64,
+      List.length_cons]
+    refine ⟨?_,?_,True.intro⟩ <;> omega
+
+private theorem wfsRuleSize (n off z o : Nat) (rs : List NormalRule) (i : Nat) (s : SlabBuild) :
+    let cost := 20*(rs.map fun r => r.pos.length).sum + 10*(rs.map fun r => r.neg.length).sum
+    Grows s (emitWfsRules n off z o rs i s) cost (cost+3*rs.length) 0 := by
+  induction rs generalizing i s with
+  | nil => exact ⟨rfl,rfl,rfl⟩
+  | cons r rs ih =>
+    rw [emitWfsRules]
+    dsimp only
+    have hp := wfsPosSize n r.concl.toNat r.pos o o o z s
+    generalize emitWfsPosFold n r.concl.toNat r.pos o o o z s = p at hp ⊢
+    have hn := wfsNegSize n r.concl.toNat r.neg p.1 p.2.1 p.2.2.1 p.2.2.2.1 p.2.2.2.2
+    generalize emitWfsNegFold _ _ _ _ _ _ _ _ = q at hn ⊢
+    simp only [Grows, List.length_cons, List.map_cons, List.sum_cons] at hp hn ih ⊢
+    obtain ⟨hw,hr,hs⟩ := ih (i+1) (pushAnd (SlabAndRow.eqLin (SlabLin.word (off+i))
+      ((SlabLin.const (BitVec.ofNat 64 r.concl.toNat)).xor
+        ((SlabLin.shift q.2.1 (.sll 32)).xor (SlabLin.shift q.2.2.1 (.sll 33)))))
+      (pushAnd (assertOrBitsRow (2*r.concl.toNat+1) q.2.2.2.1)
+      (pushAnd (assertImpliesBitRow q.1 (2*r.concl.toNat)) q.2.2.2.2)))
+    rw [hw,hr,hs]
+    simp only [pushAnd,List.length_cons]
+    omega
+
+private theorem wfsPadSize (off m k : Nat) (s : SlabBuild) :
+    Grows s (emitArenaZeroPad off m k s) 0 k 0 := by
+  induction k with
+  | zero => exact ⟨rfl,rfl,rfl⟩
+  | succ k ih =>
+    rw [emitArenaZeroPad]
+    obtain ⟨a,b,c⟩ := ih
+    simp only [Grows, pushAnd, List.length_cons]
+    omega
+
+theorem emitWfsTripleRankCircuit_size (P : NormalProgram) :
+    let c := emitWfsSlabCircuit P
+    let m := P.rules.length
+    let arena := 2 ^ evenLog2AtLeast2 m
+    let lits := 20*(P.rules.map fun r => r.pos.length).sum + 10*(P.rules.map fun r => r.neg.length).sum
+    c.numWords = 13*P.numAtoms + arena + 2 + lits ∧
+    c.allAndRows.length = 9*P.numAtoms + 2 + lits + 3*m + (arena-m) ∧ c.mulRows = [] ∧
+    c.allShoutReads.length = 2*P.numAtoms ∧ c.pubIoWords.length = 2*P.numAtoms := by
+  let n := P.numAtoms
+  let m := P.rules.length
+  let size := 2 ^ evenLog2AtLeast2 m
+  let s : SlabBuild := ⟨9*n+size,[],[]⟩
+  let a := emitWfsAtoms n n s
+  let z := emitConst 0#64 a
+  let o := emitConst 1#64 z.2
+  let r := emitWfsRules n (9*n) z.1 o.1 P.rules 0 o.2
+  let b := emitArenaZeroPad (9*n) m (size-m) r
+  have ha : Grows s a (4*n) (9*n) (2*n) := wfsAtomSize n n s
+  have hz : Grows a o.2 2 2 0 := ⟨rfl,rfl,rfl⟩
+  have hr := wfsRuleSize n (9*n) z.1 o.1 P.rules 0 o.2
+  have hb : Grows r b 0 (size-m) 0 := wfsPadSize _ _ _ _
+  let l := 20*(P.rules.map fun r => r.pos.length).sum + 10*(P.rules.map fun r => r.neg.length).sum
+  change Grows o.2 r l (l+3*m) 0 at hr
+  change b.nextWord = 13*n + size + 2 + l ∧ ([] ++ b.revAndRows.reverse).length =
+    9*n + 2 + l + 3*m + (size-m) ∧ ([] : List SlabMul64Row) = [] ∧
+    ([] ++ b.revShoutReads.reverse).length = 2*n ∧ (List.range (2*n)).length = 2*n
+  simp only [Grows, s, List.length_nil, List.nil_append, List.length_reverse, List.length_range] at ha hz hr hb ⊢
+  refine ⟨?_,?_,True.intro,?_,True.intro⟩ <;> omega
+
 /-! ### WFS Sub-Builder Proofs -/
 
 private theorem emitWfsAtoms_spec (n arenaLogK : Nat) :

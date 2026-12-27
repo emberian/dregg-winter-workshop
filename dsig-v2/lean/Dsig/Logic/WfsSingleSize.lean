@@ -182,11 +182,11 @@ private theorem afterPadding_size (P : GroundProgram) :
   exact ⟨by omega, by omega⟩
 
 /-- Words, public words, AND constraints and lookups of the emitted system. -/
-theorem emitWfsSingleRankCircuit_size (P : GroundProgram) :
-    let c := emitWfsSingleRankCircuit P
+theorem emitWfsDualRankCircuit_size (P : GroundProgram) :
+    let c := emitWfsDualRankCircuit P
     c.numWords = 10 * P.numAtoms + ruleArenaLen P + 2 * P.rules.length +
       7 * positiveLiterals P + 5 * negativeLiterals P ∧
-    c.allAndRows.length = 11 * P.numAtoms + 6 * P.rules.length + 11 * positiveLiterals P +
+    c.allAndRows.length = 9 * P.numAtoms + 6 * P.rules.length + 11 * positiveLiterals P +
       8 * negativeLiterals P + (ruleArenaLen P - P.rules.length) ∧
     c.mulRows = [] ∧ c.allShoutReads.length = 2 * P.numAtoms ∧
     c.pubIoWords.length = 2 * P.numAtoms := by
@@ -206,6 +206,22 @@ theorem emitWfsSingleRankCircuit_size (P : GroundProgram) :
   have lookups : (emitWfsDualRankCircuit P).allShoutReads.length = 2 * P.numAtoms := by
     change (((atomUniformBlock P).unrollReads ++ []) ++ []).length = _
     rw [List.append_nil, List.append_nil, reads]
+  refine ⟨hw, ?_, rfl, lookups, ?_⟩
+  · rw [rows,hc]; omega
+  · change (wfsPubIoWords P).length = _
+    unfold wfsPubIoWords
+    rw [length_flatMap_const _ _ 2 (fun _ => rfl),List.length_range]
+
+/-- Words, public words, AND constraints and lookups of the emitted system. -/
+theorem emitWfsSingleRankCircuit_size (P : GroundProgram) :
+    let c := emitWfsSingleRankCircuit P
+    c.numWords = 10 * P.numAtoms + ruleArenaLen P + 2 * P.rules.length +
+      7 * positiveLiterals P + 5 * negativeLiterals P ∧
+    c.allAndRows.length = 11 * P.numAtoms + 6 * P.rules.length + 11 * positiveLiterals P +
+      8 * negativeLiterals P + (ruleArenaLen P - P.rules.length) ∧
+    c.mulRows = [] ∧ c.allShoutReads.length = 2 * P.numAtoms ∧
+    c.pubIoWords.length = 2 * P.numAtoms := by
+  obtain ⟨hw, rows, _, lookups, publicSize⟩ := emitWfsDualRankCircuit_size P
   refine ⟨hw, ?_, rfl, ?_, ?_⟩
   · change ([] ++ ((emitWfsDualRankCircuit P).allAndRows.map (rewireAnd P) ++
       (List.range P.numAtoms).flatMap (boundRows P))).length = _
@@ -214,10 +230,9 @@ theorem emitWfsSingleRankCircuit_size (P : GroundProgram) :
     omega
   · change ([] ++ (emitWfsDualRankCircuit P).allShoutReads.map (rewireRead P)).length = _
     rw [List.nil_append, List.length_map, lookups]
-  · change ((wfsPubIoWords P).map (redirect P)).length = _
-    unfold wfsPubIoWords
-    rw [List.length_map, length_flatMap_const _ _ 2 (fun _ => rfl), List.length_range]
+  · change ((emitWfsDualRankCircuit P).pubIoWords.map (redirect P)).length = _
+    rw [List.length_map,publicSize]
 
-#assert_std_axioms ruleArenaLen_least emitWfsSingleRankCircuit_size
+#assert_std_axioms emitWfsDualRankCircuit_size ruleArenaLen_least emitWfsSingleRankCircuit_size
 
 end Dsig.Logic.WfsSingleRank
