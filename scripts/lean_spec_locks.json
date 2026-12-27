@@ -218,7 +218,7 @@
       "unread": 0,
       "max_to_prove": 1,
       "max_vacuous": 0,
-      "max_trust": 17,
+      "max_trust": 18,
       "max_cited": 0,
       "args": [
         "Dsig.+"
@@ -620,10 +620,6 @@
     "SolanaLift.Vault.AccountScan.Calls": {
       "file": "solana-lift/lean/SolanaLift/Vault/AccountScanSound.lean",
       "why": "trust [SOLANA-RUNTIME]: a token program's TransferChecked and GetAccountDataSize, and return data, write only where they are told; the audit counts it as concluded, by run_calls, which is about a model of a runtime"
-    },
-    "Dsig.Crypto.PqMultiKeyFmd.DecisionRingLwe": {
-      "file": "dsig-v2/lean/Dsig/Crypto/PqMultiKeyFmd.lean",
-      "why": "trust [LATTICE-HIDING]: decision Ring-LWE for the row of one mirror, a bound for the given tapes and test (coalition_key_isolation asks it at two keys); the audit counts it as concluded, by decisionRingLwe_of_draws, whose coupling holds of the real experiment only at a loss that says nothing"
     }
   },
   "axiom_roots": [

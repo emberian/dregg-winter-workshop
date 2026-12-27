@@ -2,10 +2,11 @@
 import Dsig.Crypto.PqMultiKeyFmd
 
 /-!
-# Checking posted flags and lifting finite couplings to the mirror games
+# Checking posted flags and composing the mirror games
 
 A sender check compares every transmitted word against the authenticated
-inputs. The probability lemmas give sufficient finite sampling conditions.
+inputs. Isolation assumes quantitative decision Ring-LWE at each hybrid.
+The remaining probability lemmas give sufficient finite sampling conditions.
 The caller supplies the couplings, including their exceptional tape counts.
 No computational hardness bound or coupling for a particular KDF is claimed.
 -/
@@ -62,35 +63,63 @@ theorem prfExpand_of_draws {loss : Nat}
   rintro d e ⟨keys, pay, send⟩
   rw [keys, pay, send]
 
-/-- Pair the challenge rows before constructing the observer's flag: the public key of one
-draw with the key of another whose row of mirror m is replaced by that draw's uniform words.
-The keys of the other mirrors agree. No agreement on the key of mirror m is required. -/
-theorem decisionRingLwe_of_draws (master : Draw n M → Master n M) {loss : Nat}
-    (coupled : PrhlTriple T tapes tapes (fun d e =>
-      wireKey (publicKey suite.matrix (master d)) =
-        wireKey (withRow (publicKey suite.matrix (master e)) m e.uniformShare) ∧
-      (∀ j, j ≠ m → (master d).dk j = (master e).dk j) ∧
-      d.payment = e.payment ∧ d.sender = e.sender) loss) :
-    DecisionRingLwe suite tapes J m D master loss := by
-  intro hidden
-  apply prhl_triple_distinguisher_bound coupled
-    (fun d => D (observe suite J (master d)
-      (wireKey (publicKey suite.matrix (master d))) d.payment d.sender))
-    (fun e => D (observe suite J (master e)
-      (wireKey (withRow (publicKey suite.matrix (master e)) m e.uniformShare)) e.payment e.sender))
-  rintro d e ⟨rows, secret, pay, send⟩
-  have keys : observe suite J (master d)
-        (wireKey (withRow (publicKey suite.matrix (master e)) m e.uniformShare)) e.payment e.sender =
-      observe suite J (master e)
-        (wireKey (withRow (publicKey suite.matrix (master e)) m e.uniformShare)) e.payment e.sender := by
-    apply observe_keys
-    intro j hj
-    have hm : j ≠ m := by
-      intro h
-      rw [h, hidden] at hj
-      exact absurd hj (by decide)
-    exact secret j hm
-  rw [rows, pay, send, keys]
+/-- Replace the indicated rows, from right to left. The experiment supplies
+one fresh draw per mirror. Only the fresh key and error fields are used.
+All challenge distributions and auxiliary information are part of the
+hypotheses below, including any correlations between these draws. -/
+def replaceRows (fresh : Fin M → Draw n M → Draw n M) :
+    List (Fin M) → Draw n M → Master n M
+  | [], d => d.independent
+  | i :: rest, d => replaceKey (replaceRows fresh rest d) i (fresh i d)
+
+/-- A uniform challenge at the changed row erases the difference pointwise,
+even when each mirror has its own replacement coins. -/
+theorem uniformRow_replaceRows (fresh : Fin M → Draw n M → Draw n M)
+    (rest : List (Fin M)) (hidden : J m = false) :
+    uniformRow suite tapes J m (replaceRows fresh (m :: rest)) =
+      uniformRow suite tapes J m (replaceRows fresh rest) := by
+  funext t
+  simp only [uniformRow, replaceRows, withRow_replaceKey]
+  apply observe_keys
+  intro j hj
+  have h : j ≠ m := by
+    intro eq
+    rw [eq, hidden] at hj
+    contradiction
+  simp only [replaceKey, h, ↓reduceIte]
+
+/-- From the real derived directory to the independent directory with all
+listed hidden rows refreshed. Charge expansion once, then exactly the two
+decision advantages at each actual adjacent pair of hybrids. All losses
+count accepting tapes out of T. The budget must beat the trivial bound.
+No pairing of public keys or assumption of independence between tests. -/
+theorem coalition_rows_isolation (fresh : Fin M → Draw n M → Draw n M)
+    (a b : Fin M → Nat) (ms : List (Fin M)) {p : Nat}
+    (expand : ExpandPseudorandom suite tapes g (viewTest suite J D) p)
+    (hidden : ∀ i ∈ ms, J i = false)
+    (rows : ∀ (pre : List (Fin M)) i rest, ms = pre ++ i :: rest →
+      DecisionRingLwe suite tapes J i D (replaceRows fresh rest) (a i) ∧
+      DecisionRingLwe suite tapes J i D (replaceRows fresh (i :: rest)) (b i))
+    (budget : p + (ms.map fun i => a i + b i).sum < T) :
+    natAbsDiff ((transcript suite tapes J (derived suite g)).mass D)
+      ((transcript suite tapes J (replaceRows fresh ms)).mass D) ≤
+      p + (ms.map fun i => a i + b i).sum := by
+  induction ms with
+  | nil =>
+    simpa only [List.map_nil, List.sum_nil, Nat.add_zero, show replaceRows fresh [] =
+      Draw.independent from funext (fun _ => rfl)] using
+      (show natAbsDiff _ _ ≤ p from prfExpand_of_expand suite tapes g J D expand)
+  | cons i rest ih =>
+    simp only [List.map_cons, List.sum_cons] at budget ⊢
+    have hi := hidden i (by simp)
+    obtain ⟨left, right⟩ := rows [] i rest rfl
+    have l := left hi
+    have r := right hi
+    rw [uniformRow_replaceRows suite tapes J i fresh rest hi] at r
+    have prior := ih (fun j hj => hidden j (by simp [hj]))
+      (fun pre j tail eq => rows (i :: pre) j tail (by rw [eq]; rfl)) (by omega)
+    unfold natAbsDiff at l r prior ⊢
+    omega
 
 /-- A joint pairing with a uniform 32-bit word bounds every event on the
 foreign residual. The count is on the product space, including all q words. -/
@@ -138,6 +167,6 @@ theorem ditherUniform_of_offsets
   rw [sample]
 
 #assert_std_axioms checkPosted_iff changed_mirror_word_refused prfExpand_of_draws
-  decisionRingLwe_of_draws ringLweResidual_of_pairing ditherUniform_of_offsets
+  uniformRow_replaceRows coalition_rows_isolation ringLweResidual_of_pairing ditherUniform_of_offsets
 
 end Dsig.Crypto.PqMultiKeyFmd

@@ -153,7 +153,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 | Where it enters | What is taken there |
 |---|---|
-| `Dsig.Crypto.PqMultiKeyFmd.DecisionRingLwe` | decision Ring-LWE for the row of one mirror, a bound for the given tapes and test (coalition_key_isolation asks it at two keys); the audit counts it as concluded, by decisionRingLwe_of_draws, whose coupling holds of the real experiment only at a loss that says nothing |
+| `Dsig.Crypto.PqMultiKeyFmd.DecisionRingLwe` | decision Ring-LWE for a hidden mirror's public row, measured in accepting tapes for the given test. coalition_key_isolation and coalition_rows_isolation require both adjacent keys at each replacement. |
 | `Dsig.Crypto.PqMultiKeyFmd.ExpandPseudorandom` | the PRF assumption on the key derivation from the root, a bound for the given tapes and one test that also sees the payment, sender seed and a fresh key (coalition_key_isolation asks it at two tests; PrfExpand and PrfExpandOthers are those instances) |
 | `Dsig.Crypto.PqMultiKeyFmd.FlagHidden` | to the coalition a flag is a uniform tag conditioned on its mirrors accepting, a bound for the given tapes and test (header and outside shares pseudorandom; not derived from a lattice problem) |
 
