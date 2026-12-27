@@ -1074,6 +1074,76 @@ theorem csr_wf (rs : List Row) : (csr rs).WF := by
     simpa [trim] using (List.mem_filter.mp hv).2⟩
 #assert_std_axioms csr_wf
 
+private theorem offsets_get (ts : List Row) (j v : Nat) (h : v < ts.length) :
+    ((offsets ts j)[v]?).getD 0 = j + (flatten (ts.take v)).length ∧
+    ((offsets ts j)[v + 1]?).getD 0 = j + (flatten (ts.take v)).length + ts[v].dst.length := by
+  induction ts generalizing j v with
+  | nil => simp at h
+  | cons r rs ih =>
+    cases v with
+    | zero =>
+      simp only [offsets, List.getElem?_cons_zero, List.getElem?_cons_succ, List.take_zero,
+        flatten, List.flatMap_nil, List.length_nil, Nat.add_zero, Option.getD_some,
+        List.getElem_cons_zero]
+      exact ⟨trivial, by rw [(offsets_spec rs (j + r.dst.length)).2.1]; rfl⟩
+    | succ v =>
+      obtain ⟨a, b⟩ := ih (j + r.dst.length) v (by simpa using h)
+      simp only [offsets, List.getElem?_cons_succ, List.take_succ_cons, flatten,
+        List.flatMap_cons, List.length_append, List.getElem_cons_succ] at a b ⊢
+      exact ⟨by omega, by omega⟩
+
+private theorem flatten_split (ts : List Row) (v : Nat) (h : v < ts.length) :
+    flatten ts = flatten (ts.take v) ++ ts[v].dst ++ flatten (ts.drop (v + 1)) := by
+  induction ts generalizing v with
+  | nil => simp at h
+  | cons r rs ih =>
+    cases v with
+    | zero => simp [flatten]
+    | succ v =>
+      have hih := ih v (by simpa using h)
+      simp only [flatten] at hih
+      simp only [flatten, List.flatMap_cons, List.take_succ_cons, List.drop_succ_cons,
+        List.getElem_cons_succ, hih, List.append_assoc]
+
+theorem csr_numVerts (rs : List Row) : (csr rs).numVerts = rs.length := by
+  simp [csr, trim]
+
+theorem csr_own (rs : List Row) {v : Nat} (h : v < rs.length) :
+    (csr rs).own v = rs[v].player := by
+  simp [csr, trim, ParityGame.own, h]
+
+theorem csr_pr (rs : List Row) {v : Nat} (h : v < rs.length) :
+    (csr rs).pr v = rs[v].prio := by
+  simp [csr, trim, ParityGame.pr, val, h]
+
+theorem csr_adj (rs : List Row) {v : Nat} (h : v < rs.length) :
+    (csr rs).adj v = rs[v].dst.filter (· < rs.length) := by
+  have ht : v < (trim rs).length := by simpa [trim] using h
+  obtain ⟨ho0, ho1⟩ := offsets_get (trim rs) 0 v ht
+  simp only [Nat.zero_add] at ho0 ho1
+  have hsub : ((offsets (trim rs) 0)[v + 1]?).getD 0 - ((offsets (trim rs) 0)[v]?).getD 0 =
+      (trim rs)[v].dst.length := by omega
+  have hrow : (trim rs)[v].dst = rs[v].dst.filter (· < rs.length) := by
+    simp [trim]
+  unfold ParityGame.adj ParityGame.edges ParityGame.off
+  simp only [csr, val, List.getElem?_toArray]
+  rw [hsub, ho0]
+  have hsp := flatten_split (trim rs) v ht
+  apply List.ext_getElem
+  · simp [hrow]
+  · intro i hi₁ hi₂
+    have hi : i < (trim rs)[v].dst.length := by simpa using hi₁
+    simp only [List.getElem_map, List.getElem_range', Nat.one_mul, val, List.getElem?_toArray, hsp]
+    have hlt : (flatten ((trim rs).take v)).length + i <
+        (flatten ((trim rs).take v) ++ (trim rs)[v].dst ++ flatten ((trim rs).drop (v + 1))).length := by
+      simp; omega
+    rw [List.getElem?_eq_getElem hlt, Option.getD_some,
+      List.getElem_append_left (by simp; omega),
+      List.getElem_append_right (Nat.le_add_right _ _)]
+    simp [hrow]
+
+#assert_std_axioms csr_numVerts csr_own csr_pr csr_adj
+
 private theorem summand {α β : Type} {x : α} {l : List α} (f : α → List β) (e : x ∈ l) :
     (f x).length ≤ (l.flatMap f).length := by
   induction l with
