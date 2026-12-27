@@ -59,12 +59,12 @@ theorem sha256FeedSlices_succ (cfg : AgaveConfig) (descs : ByteArray) (dOff k id
       let slen := readU64LE descs (dOff + idx * 16 + 8)
       let scost : UInt64 := if slen / 2 ≥ 10 then slen / 2 else 10
       match consumeCu st scost with
-      | none => .error (ExitCode.outOfCompute, { st with cu := -1 })
+      | none => .error (ExitCode.syscallAbort, { st with cu := 0 })
       | some stNext =>
         if slen == 0 then sha256FeedSlices cfg descs dOff k (idx + 1) stNext sha
         else
           match resolveReadSlice cfg stNext.mem sptr slen with
-          | none => .error (ExitCode.accessViolation, stNext)
+          | none => .error (ExitCode.syscallAbort, stNext)
           | some (sbuf, soff) =>
             sha256FeedSlices cfg descs dOff k (idx + 1) stNext (sha256UpdateSlice sha sbuf soff slen.toNat) := rfl
 

@@ -79,8 +79,11 @@ theorem bpfExecute_of_tape (invoke : Invoker) (env : ExecEnv) {elf : ByteArray}
     (hcfg : SbpfZkExec.CfgRel cfg rc.prog) (hprog : ProgOk cfg code rc.prog)
     (budget : cfg.budget.toNat + heapCost env.heapSize = cu) {j : Sbpf.VmState}
     (hj : j = MainnetBench.scenarioVm rc.image rc.prog sr.buffer (Int64.ofInt (cfg.budget.toNat : Int))
-      (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
-        sr.instrDataAddr else 0)))
+        (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
+          sr.instrDataAddr else 0)) ∨
+      j = Refine.fullRoVm rc sr.buffer (Int64.ofInt (cfg.budget.toNat : Int))
+        (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
+          sr.instrDataAddr else 0)))
     (hmem : MemLayout cfg j.mem) (hpc : j.pc < 2 ^ 64) (hsys : SysRel cfg (guestRo j.mem) base tsys)
     {L : Memory}
     (hbase : BaseRel L t.stackHeight (rc.loaded.toProgram env.features) tsys
@@ -94,16 +97,24 @@ theorem bpfExecute_of_tape (invoke : Invoker) (env : ExecEnv) {elf : ByteArray}
     bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
       returned env.features sr.preLens instr cfg env'.txn s' := by
   have hbud := hb.ok.budget
-  have start := Refine.start_rel rc cfg.budget.toNat hbud env.heapSize heap
-    (by unfold Svm.heapMax at heapMax; omega) (wholeInput sr.buffer) sr.buffer rfl rfl rfl
-    (Nat.le_refl _) small (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
-        sr.instrDataAddr else 0)) t.resizeDelta
-  rw [← hj] at start
+  have start : Refine.StateRel (rc.loaded.toProgram env.features) j
+      ((rc.loaded.toProgram env.features).initState cfg.budget.toNat
+        { rodata := rc.loaded.image.extract 0 rc.loaded.rodataSz, stack := Svm.Bytes.zeros Svm.stackMax,
+          heap := Svm.Bytes.zeros env.heapSize, input := #[wholeInput sr.buffer], resizeDelta := t.resizeDelta }
+        (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
+          sr.instrDataAddr else 0))) := by
+    rcases hj with rfl | rfl
+    · exact Refine.start_rel rc cfg.budget.toNat hbud env.heapSize heap
+        (by unfold Svm.heapMax at heapMax; omega) (wholeInput sr.buffer) sr.buffer rfl rfl rfl
+        (Nat.le_refl _) small _ t.resizeDelta
+    · exact Refine.start_rel_fullRo rc cfg.budget.toNat hbud env.heapSize heap
+        (by unfold Svm.heapMax at heapMax; omega) (wholeInput sr.buffer) sr.buffer rfl rfl rfl
+        (Nat.le_refl _) small _ t.resizeDelta
   have w0 : StRel cfg (guestRo j.mem) (initSt cfg.gaps j) j := by
-    refine SbpfZkExec.initSt_rel hb.ok hmem (by rw [hj]; rfl) hpc ?_ (by rw [hj]; rfl)
-    rw [hj]
-    show (Int64.ofInt _).toInt = _
-    rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by omega) (by simp [Int64.size]; omega)]
+    refine SbpfZkExec.initSt_rel hb.ok hmem (by rcases hj with rfl | rfl <;> rfl) hpc ?_ (by rcases hj with rfl | rfl <;> rfl)
+    rcases hj with rfl | rfl <;> (
+      show (Int64.ofInt _).toInt = _
+      rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by omega) (by simp [Int64.size]; omega)])
   obtain ⟨S', j', hrun, h1, h2, h3⟩ := runRec_refines hb hcfg hprog rc.progRel hvas hsys hbase w0 start
     (env := entryCtx env t instr sr) rfl hans rfl hL hjoin run
   -- The run's end, in the runtime's terms.

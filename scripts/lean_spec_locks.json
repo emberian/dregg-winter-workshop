@@ -624,7 +624,7 @@
     },
     "PanZk.Zkvm.SolanaSquared.Closing.Joined": {
       "file": "panzk/lean/PanZk/Zkvm/SolanaSquaredClosingSound.lean",
-      "why": "trust [RECURSION-EXTRACTION]: For each registered execution descriptor at slot 6 or 7, every accepted verifier output opens to 1\u201364 ordered `Claim::Evidence` discharges satisfying `EvidenceBatch` (authorization, deployed image, fee and every account write). `ClosingBook` region 20 checks the key slot and both ends of the claim chain, and `tree_runs` / `closed_span_settles` / `tree_custody_writes` carry `Joined` across arbitrary fold and closing trees. A raw execution proof alone cannot supply this premise."
+      "why": "trust [RECURSION-EXTRACTION]: For each registered execution descriptor at slot 6 or 7, every accepted verifier output opens to 1\u201364 ordered `Claim::Evidence` discharges satisfying `EvidenceBatch` (authorization, deployed image, fee and every account write). `ClosingBook` region 20 checks the key slot and both ends of the claim chain, and `tree_runs` / `closed_span_settles` / `tree_custody_writes` carry `Joined` across arbitrary fold and closing trees. `SolanaLift.SolanaSquared.SbpfEvidence.sbpfEvidenceBook_joined` gives it for a fixed deployment of the two programs (`Deployed`) when each of those proofs has a run of the evidence book behind it (`BookSays`), up to a named hash collision. That run is the extraction. That the program images are the ELFs' is `certifyRuntime`, which runs compiled."
     },
     "SolanaLift.SolanaSquared.CustodySbpf.Joined": {
       "file": "solana-lift/lean/SolanaLift/SolanaSquaredCustodySbpf.lean",

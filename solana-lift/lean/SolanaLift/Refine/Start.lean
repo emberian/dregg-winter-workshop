@@ -154,4 +154,51 @@ theorem start_rel {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificat
           by rw [hz]; exact hheap', fun i _ => by rw [zeroByteArray_get, zeros_get]⟩
       exact hw _ hheap
 
+/-- The runtime's read-only region `l.image.extract 0 l.rodataSz` at `roBase img` is trivially
+a `Window` of itself at offset `0`. -/
+theorem fullRodata_window {img : Sbpf.LoadedElf} {l : Svm.Elf.Loaded} (h : rodataB img l = true) :
+    Window { vaddr := UInt64.ofNat (roBase img), data := l.image.extract 0 l.rodataSz, writable := false }
+      (if img.version.lowerRodataVaddr then 0 else 0x100000000) 0 (l.image.extract 0 l.rodataSz) := by
+  simp only [rodataB, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range,
+    beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨_, _⟩, h3⟩, h4⟩, _⟩ := h
+  have hsz : (l.image.extract 0 l.rodataSz).size = l.rodataSz := by
+    simp [ByteArray.size_extract]; omega
+  refine ⟨?_, by simp [hsz], by rw [hsz]; exact h4, fun _ _ => by simp⟩
+  dsimp only; unfold roBase
+  cases img.version.lowerRodataVaddr <;> decide
+
+/-- Trjitt's scenario state with the runtime's full read-only image (`rc.loaded.image.extract 0 rc.loaded.rodataSz`)
+mapped at `roBase rc.image` (`0` for v3, `0x100000000` for v0 — matching `Svm.Elf.load` and `optimize_rodata = false`). -/
+def fullRoVm {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificate f elf)
+    (b : ByteArray) (cu : Int64) (r2 : UInt64 := 0) : Sbpf.VmState :=
+  let vm := MainnetBench.scenarioVm rc.image rc.prog b cu r2
+  { vm with mem := { vm.mem with
+      rodata := { vaddr := UInt64.ofNat (roBase rc.image),
+                  data := rc.loaded.image.extract 0 rc.loaded.rodataSz,
+                  writable := false } } }
+
+/-- **The runtime's initial state is also related to `fullRoVm`** (identical registers, stack,
+heap, and input to `start_rel`, with the full un-trimmed read-only image `[0..rodataSz)` at `roBase`). -/
+theorem start_rel_fullRo {f : Svm.FeatureSet} {elf : ByteArray} (rc : RuntimeCertificate f elf)
+    (cu : Nat) (hcu : cu < 2 ^ 63) (heapSize : Nat) (hheap : 32768 ≤ heapSize)
+    (hheap' : heapSize ≤ 2 ^ 32) (r : Svm.InputRegion) (b : ByteArray) (hv0 : r.vaddrOffset = 0)
+    (hdata : r.data = b) (hwr : r.writable = true) (hres : b.size ≤ r.addressSpaceReserved)
+    (hb : b.size < 2 ^ 32) (r2 : UInt64) (resize : Int) :
+    StateRel (rc.loaded.toProgram f)
+      (fullRoVm rc b (Int64.ofInt cu) r2)
+      ((rc.loaded.toProgram f).initState cu
+        { rodata := rc.loaded.image.extract 0 rc.loaded.rodataSz, stack := Svm.Bytes.zeros Svm.stackMax,
+          heap := Svm.Bytes.zeros heapSize, input := #[r], resizeDelta := resize } r2) := by
+  have base := start_rel rc cu hcu heapSize hheap hheap' r b hv0 hdata hwr hres hb r2 resize
+  have hpv : rc.prog.version = rc.image.version := (Decompile.decoded_config _ rc.verified).1.version
+  have hsv : (rc.loaded.toProgram f).version = version rc.image.version := by rw [rc.progRel.version, hpv]
+  have hlow : (rc.loaded.toProgram f).memCfg.lowerRodata = rc.image.version.lowerRodataVaddr := by
+    simp only [Svm.Program.memCfg, hsv, lowerRodata_version]
+  exact { base with
+    mem := { base.mem with
+      rodata := by
+        simp only [fullRoVm, Svm.Program.initState, hlow]
+        exact ⟨0, fullRodata_window rc.rodata⟩ } }
+
 end SolanaLift.Refine

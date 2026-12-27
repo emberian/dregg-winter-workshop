@@ -214,11 +214,11 @@ theorem sha256FeedSlices_succ (tcfg : Sbpf.AgaveConfig) (descs : ByteArray) (dOf
       let p := Sbpf.readU64LE descs (dOff + idx * 16)
       let n := Sbpf.readU64LE descs (dOff + idx * 16 + 8)
       match SvmSyscalls.consumeCu st (if n / 2 ≥ 10 then n / 2 else 10) with
-      | none => .error (.outOfCompute, { st with cu := -1 })
+      | none => .error (.syscallAbort, { st with cu := 0 })
       | some st1 =>
         if n == 0 then sha256FeedSlices tcfg descs dOff k (idx + 1) st1 sha
         else match SvmSyscalls.resolveReadSlice tcfg st1.mem p n with
-          | none => .error (.accessViolation, st1)
+          | none => .error (.syscallAbort, st1)
           | some (buf, off) => sha256FeedSlices tcfg descs dOff k (idx + 1) st1
               (SvmSyscalls.sha256UpdateSlice sha buf off n.toNat) := rfl
 

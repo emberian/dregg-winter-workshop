@@ -340,6 +340,26 @@ theorem does_div64 (n d : Nat) : Does (div64 n d) fun _ p _ w =>
   · rintro s p s' w _ _ ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, h⟩
     exact h
 
-#assert_std_axioms does_lit does_gate does_add does_sub does_ltWire does_isZero does_selectWire does_mask does_mul64 does_div64
+/-! ## From the circuit -/
+
+/-- Wires that satisfy the circuit of a block satisfy the rows that the emitter's steps added. -/
+theorem holds_of_sat {s : Builder} {w : Wires} (h : (circuit s).Sat [] w) : Holds s w := by
+  obtain ⟨_, _, rows, muls, _⟩ := h
+  exact ⟨fun r hr => rows r (List.mem_append_right _ (List.mem_append_right _ (List.mem_reverse.2 hr))), fun r hr => muls r (List.mem_reverse.2 hr)⟩
+
+/-- With wire 0 set, the circuit's first three rows make the lane an enabled one. -/
+theorem on_of_sat {s : Builder} {w : Wires} (h : (circuit s).Sat [] w) (one : w 0 = 1#64) : On w := by
+  obtain ⟨_, _, rows, _⟩ := h
+  have zero : w 20 = 0#64 := by
+    have := (eqLin_sat_iff w _ _).1 (rows (.eqLin (.word 20) .zero) (List.mem_append_right _ (List.mem_append_left _ (by simp))))
+    simpa only [eval_word, eval_zero] using this
+  have sum := carryEq_sum ((addCarryRow_sat_iff w 0 19 20).1
+    (rows (addCarryRow 0 19 20) (List.mem_append_right _ (List.mem_append_left _ (by simp)))))
+  refine ⟨one, ?_, zero⟩
+  rw [zero, one] at sum
+  have : w 19 = 0#64 - 1#64 := by rw [sum, BitVec.add_comm, BitVec.add_sub_cancel]
+  rw [this]; decide
+
+#assert_std_axioms holds_of_sat on_of_sat does_lit does_gate does_add does_sub does_ltWire does_isZero does_selectWire does_mask does_mul64 does_div64
 
 end SolanaLift.TrjittBatch.Emit

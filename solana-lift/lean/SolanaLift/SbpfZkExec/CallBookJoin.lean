@@ -130,9 +130,12 @@ structure StatesRun (env : ExecEnv) (free : Nat) {elf : ByteArray} (rc : Runtime
   entry : ∃ (sc : SbpfWordSem.SysCfg) (c : SvmSyscalls.SyscallCfg) (j : Sbpf.VmState) (L : Memory),
     SysCfgRel sc c ∧ c.vm = rc.prog.cfg ∧ c.checkAligned = true ∧ c.stackHeight = t.stackHeight ∧
     c.inputHostBase % 4 = 0 ∧
-    j = MainnetBench.scenarioVm rc.image rc.prog sr.buffer (Int64.ofInt (budget.toNat : Int))
-      (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
-        sr.instrDataAddr else 0)) ∧
+    (j = MainnetBench.scenarioVm rc.image rc.prog sr.buffer (Int64.ofInt (budget.toNat : Int))
+        (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
+          sr.instrDataAddr else 0)) ∨
+      j = Refine.fullRoVm rc sr.buffer (Int64.ofInt (budget.toNat : Int))
+        (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
+          sr.instrDataAddr else 0))) ∧
     MemLayout (st.cfg budget) j.mem ∧ j.pc < 2 ^ 64 ∧ st.RoIs (guestRo j.mem) ∧
     st.Starts (guestBytes st.gaps j.mem) (initSt st.gaps j) ∧
     (∀ w ∈ st.dict, HasWord st.inputLen (guestBytes st.gaps j.mem) w.addr w.before) ∧
@@ -179,8 +182,9 @@ theorem StatesRun.invoking (r : StatesRun env free rc t instr cu sr st budget ta
             cfgRel := r.cfgRel, callees := r.callees
             run := ⟨st.codeWord, sc, c, j, L, fuel, r.prog, hsc, hvm, hal, hheight, hhost, hj, hmem, hpc, hL, hjoin, hrun⟩ }
   · unfold entryBytes
-    rw [← hj]
-    exact h3
+    rcases hj with rfl | rfl
+    · exact h3
+    · exact h3
 
 /-- **A proved statement is `Svm.bpfExecute`**, for an instruction whose invocations are joined and whose
 callees are discharged: the runtime's outcome is the one the statement's end state gives. -/
