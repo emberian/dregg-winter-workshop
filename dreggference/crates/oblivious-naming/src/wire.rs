@@ -137,7 +137,6 @@ struct Parts {
     window: u64,
     nullifiers: Vec<[u8; 32]>,
     forced: Vec<ForcedInclusionItem>,
-    uploads: Vec<forced::Upload>,
 }
 
 impl ObliviousDirectory {
@@ -169,8 +168,6 @@ impl ObliviousDirectory {
             out.extend((tx.len() as u32).to_le_bytes());
             out.extend(tx);
         }
-        out.extend((self.uploads.len() as u32).to_le_bytes());
-        self.uploads.iter().for_each(|u| u.write(&mut out));
         Some(out)
     }
 
@@ -190,11 +187,10 @@ impl ObliviousDirectory {
                 Some(ForcedInclusionItem { enqueued_slot, deadline_slot, tx: ZeroRevealTx::from_bytes(r.part(MAX_TX_BYTES)?)? })
             })
             .collect::<Option<_>>()?;
-        let uploads = (0..r.u32()?).map(|_| forced::Upload::read(&mut r)).collect::<Option<_>>()?;
         if !r.0.is_empty() {
             return None;
         }
-        Self::again(scope, depth, epoch, slot, entries, Parts { window, nullifiers, forced, uploads })
+        Self::again(scope, depth, epoch, slot, entries, Parts { window, nullifiers, forced })
     }
 
     fn again(scope: [u8; 32], depth: usize, epoch: u64, slot: u64, entries: Vec<SealedDirectoryEntry>, p: Parts) -> Option<Self> {
@@ -212,15 +208,7 @@ impl ObliviousDirectory {
         (d.epoch, d.current_slot) = (epoch, slot);
         d.spent_fee_nullifiers = p.nullifiers.into_iter().collect();
         d.forced_box = p.forced.into();
-        d.uploads = p.uploads;
         Some(d)
-    }
-
-    /// The root and every entry: what a reader who takes the whole directory gets, and what anybody makes a mirror of their own from.
-    pub fn published(&self) -> Vec<u8> {
-        let mut out = self.directory_root().to_bytes();
-        self.write_entries(&mut out);
-        out
     }
 }
 
@@ -229,49 +217,4 @@ fn read_entries(r: &mut Reader<'_>) -> Option<Vec<SealedDirectoryEntry>> {
     // Bounded by the bytes there are, before anything is allocated.
     let b = r.take(n.checked_mul(SEALED_ENTRY_WIRE_BYTES)?)?;
     b.chunks_exact(SEALED_ENTRY_WIRE_BYTES).map(|e| SealedDirectoryEntry::from_bytes(e).ok()).collect()
-}
-
-/// A whole directory in a reader's hands. Looking up a name in it tells nobody anything.
-pub struct WholeDirectory {
-    root: DirectoryRoot,
-    dir: ObliviousDirectory,
-}
-
-impl WholeDirectory {
-    /// Read [`ObliviousDirectory::published`], and check it all against `root`, which the reader has from elsewhere.
-    pub fn read(b: &[u8], root: &DirectoryRoot) -> Result<Self, NamingError> {
-        let lies = || NamingError::LyingMirror("not the directory of this root".into());
-        let mut r = Reader(b);
-        if DirectoryRoot::from_bytes(r.take(DirectoryRoot::BYTES).ok_or_else(lies)?) != Some(*root) {
-            return Err(lies());
-        }
-        let entries = read_entries(&mut r).filter(|_| r.0.is_empty()).ok_or_else(lies)?;
-        let parts = Parts { window: 1, nullifiers: vec![], forced: vec![], uploads: vec![] };
-        let dir = ObliviousDirectory::again(root.directory_scope, root.depth, root.epoch, root.current_slot, entries, parts).ok_or_else(lies)?;
-        if dir.gap_tree.state_digest() != root.gap_state_digest || dir.record_tree.root() != root.record_root {
-            return Err(lies());
-        }
-        Ok(Self { root: *root, dir })
-    }
-
-    /// The directory, to serve it to others.
-    pub fn directory(&self) -> &ObliviousDirectory {
-        &self.dir
-    }
-
-    /// The name's record, or the gap that shows there is none.
-    pub fn lookup(&self, name: &str) -> Result<ObliviousLookupResult, NamingError> {
-        let key = derive_name_key(name)?;
-        let tree = &self.dir.gap_tree;
-        let at = |slot_idx: u64| BucketGapItem { slot_idx, leaf: tree.leaf(slot_idx), gap_merkle_path: tree.merkle_path(slot_idx) };
-        if let Some(&slot) = self.dir.slot_by_name_key.get(&key) {
-            return verify_and_open_record_row(&record_row(&self.dir, slot), &self.root, name, &key, at(slot)).map(ObliviousLookupResult::Found);
-        }
-        let holds = |l: &GapLeaf| cmp_digest50(&l.lo, &key) == Ordering::Less && cmp_digest50(&key, &l.hi) == Ordering::Less;
-        let slot = tree.live_leaves().iter().position(holds).ok_or(NamingError::PirDecodeFailed("a tree without the key's gap"))? as u64;
-        let item = at(slot);
-        let proof = GapNonExistenceProof { name_key: key, slot_idx: slot, gap_leaf: item.leaf, gap_merkle_path: item.gap_merkle_path };
-        verify_non_existence_proof(&proof, &self.root)?;
-        Ok(ObliviousLookupResult::NotFound(proof))
-    }
 }

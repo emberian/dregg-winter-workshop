@@ -13,7 +13,7 @@ import { took } from "./explorer/batches";
 import { Keys, Unsaved } from "./keys";
 import { DeviceWallets } from "./devices";
 import { Seen, askFor, linkTo, onDevnet } from "./links";
-import { People, To, Waits, Who, addressed } from "./names";
+import { People, To, Who, addressed } from "./names";
 import { type Directory, RECORDS, type Thing, directory, nameOf, objectHref } from "../objects";
 import { Discovery } from "./cash";
 import { TransportBadge, TransportNote } from "./transport";
@@ -465,9 +465,11 @@ function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> })
   </>;
 }
 
-/** An amount that the account has with its fee. */
-function amountOf(session: Session, text: string): bigint {
-  const n = units(text, 9), has = BigInt(good(session.view()?.account)?.lamports ?? 0);
+/** SOL in the wallet's private notes. */
+const privateSol = (session: Session) => (session.view()?.notes ?? []).filter(h => !h.spent && h.asset === "0").reduce((n, h) => n + BigInt(h.amount), 0n);
+/** An amount that the account has with its fee, and what is `beside` it. */
+function amountOf(session: Session, text: string, beside = 0n): bigint {
+  const n = units(text, 9), has = BigInt(good(session.view()?.account)?.lamports ?? 0) + beside;
   if (!n) throw new Error("Enter an amount of SOL above zero.");
   if (n + FEE > has) throw new Error(has > FEE ? `You can send up to ${sol(has - FEE)}. The fee is ${sol(FEE)}.` : "Your balance is too small. Add SOL first.");
   return n;
@@ -488,11 +490,11 @@ function Send(p: { chain: Chain; session: Session; gate: Gate }) {
   };
   const find = doing(look);
   const pay = doing(async () => {
-    const who = found(), n = amountOf(p.session, amount());
+    const who = found(), n = amountOf(p.session, amount(), privateSol(p.session));
     if (!who) return;
     await p.session.act(x => x.pay(who, n));
     setAmount(""); write("");
-    return `Sent. It waits for @${who.name} to take it.`;
+    return `Paid @${who.name} privately.`;
   });
   const go = doing(async () => {
     const n = amountOf(p.session, amount()), before = new Set(p.session.view()?.links.map(l => l.id));
@@ -621,10 +623,9 @@ function Waiting(p: { chain: Chain; session: Session }) {
   const [all, setAll] = createSignal(false);
   onCleanup(p.session.watchLinks(() => all() ? "all" : SHOWN_LINKS));
   if (p.session.view()?.links.some(l => !l.taken)) void p.session.refreshLinks();
-  const exits = () => p.session.view()?.exits.filter(x => !x.claimed) ?? [], links = () => p.session.view()?.links.filter(l => !l.taken) ?? [], letters = () => p.session.view()?.letters ?? [];
+  const exits = () => p.session.view()?.exits.filter(x => !x.claimed) ?? [], links = () => p.session.view()?.links.filter(l => !l.taken) ?? [];
   const shown = () => all() ? links() : links().slice(0, SHOWN_LINKS);
-  return <Show when={exits().length + links().length + letters().length}><Panel title="In progress"><ul class="rows">
-    <Rows each={letters()} by={l => l.number}>{l => <Waits session={p.session} of={l} />}</Rows>
+  return <Show when={exits().length + links().length}><Panel title="In progress"><ul class="rows">
     <Rows each={exits()} by={x => x.id}>{x => {
       const at = () => p.chain.settles(Number(x.seq)), claim = doing(async () => { await p.session.act(l => l.claim(x.id, p.session.solana.outside())); });
       return <li><strong>{x.token ? decimal(BigInt(x.token.amount), x.token.decimals) + " SPL · " + short(base58(x.token.mint)) : sol(x.lamports)}</strong><div><span>To {short(base58(x.to), 4, 4)} on Solana</span>
@@ -633,9 +634,9 @@ function Waiting(p: { chain: Chain; session: Session }) {
         <Show when={x.settled && p.session.overdue(x.id)}><Go of={claim} name="Pay it out" busy="Waiting for Solana…" quiet /></Show></li>;
     }}</Rows>
     <Rows each={shown()} by={x => x.id}>{x => {
-      const back = doing(async () => { await p.session.act(l => l.take(x.seed)); }), tell = doing(async () => { await p.session.act(l => l.tell(x.id)); });
-      return <li><strong>{sol(x.lamports)}{x.tokens && " + " + money(x.tokens[0], x.tokens[1])}</strong><div><Show when={x.name} fallback={<><span>Unclaimed link</span><small>Anyone with the link can claim it</small></>}>{n => <><span>{x.untold ? "Paid" : "Sent"} to @{n()}</span><small>{x.untold ? "They were not told, so they cannot take it yet" : "Not taken yet"}</small></>}</Show></div>
-        <div class="actions"><Show when={!x.name}><CopyButton text={linkTo(p.chain, x.seed)} name="Copy the link" /></Show><Show when={x.untold}><Go of={tell} name="Tell them" busy="Telling them, a few seconds…" /></Show><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
+      const back = doing(async () => { await p.session.act(l => l.take(x.seed)); });
+      return <li><strong>{sol(x.lamports)}{x.tokens && " + " + money(x.tokens[0], x.tokens[1])}</strong><div><span>Unclaimed link</span><small>Anyone with the link can claim it</small></div>
+        <div class="actions"><CopyButton text={linkTo(p.chain, x.seed)} name="Copy the link" /><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
     }}</Rows>
   </ul><Show when={links().length > SHOWN_LINKS && !all()}><p class="fine"><button type="button" class="text" onClick={() => { setAll(true); void p.session.refreshLinks(); }}>Show all {some(links().length, "open link", "open links")}</button></p></Show></Panel></Show>;
 }

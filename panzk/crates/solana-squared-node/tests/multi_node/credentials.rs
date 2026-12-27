@@ -65,7 +65,7 @@ impl<'a> Holder<'a> {
 
 #[test]
 fn a_credential_is_paid_and_votes_once_whichever_process_is_away() {
-    let n = Net::made(|o| (o.credentials, o.gated_pool) = (true, true), |_| ());
+    let n = Net::made(|o| o.credentials = true, |_| ());
     let (alice, bob) = (user(80), user(81));
     [&alice, &bob].into_iter().for_each(|k| n.open_account(k));
     let [at_alice, at_bob] = [&alice, &bob].map(|k| address_of(&account_of(k)));
@@ -91,9 +91,5 @@ fn a_credential_is_paid_and_votes_once_whichever_process_is_away() {
     assert_eq!(b.vote(0, 8), Err(ACTED.into()));
     let c = Holder::enrolled(&n, [25, 40, 1, 0, 1, 4], [7, 8, 9]);
     assert_eq!((c.slot, c.vote(0, 9).unwrap()["tally"].clone()), (2, json!([1, 1])));
-
-    // The door before the pool is the ledger's, so it is there for whoever goes past the page.
-    let sets = a.told("/credentials/sets");
-    assert_eq!((&sets["clean"], &sets["bad"], &sets["depth"]), (&json!([]), &json!([]), &json!(6)));
     assert_eq!(http("GET", &format!("{}/credentials/journal", n.gateway), &[], None).0, 404);
 }

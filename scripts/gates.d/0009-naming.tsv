@@ -1,13 +1,10 @@
 naming	oblivious-naming	lib	-	remote::notes::tests::altered_matrix_rejected_before_any_key_read	light	-	--exact
-naming	oblivious-naming	lib	-	tests::principals tests::naming_scoped_reader_sidecar_authentication tests::four_pki_modes_and_unified_address_resolver tests::a_name_is_looked_up_over_bytes_alone tests::one_step_zero_reveal mail::tests persistence::tests forced::tests	light	-	--nocapture
+naming	oblivious-naming	lib	-	tests::principals tests::naming_scoped_reader_sidecar_authentication tests::four_pki_modes_and_unified_address_resolver tests::a_transaction_and_a_directory_are_their_bytes tests::one_step_zero_reveal persistence::tests forced::tests	light	-	--nocapture
 naming	oblivious-naming	lib	-	silent_preonboard::tests::	light	-	--nocapture
 naming	oblivious-naming	lib	-	toprf::v4::tests::	light	-	-
 naming	oblivious-naming	lib	-	toprf::tests:: public_locators_use_the_pinned_committee_for_lookup_and_opening	light	-	-
 naming	solana-squared-runtime	lib	-	metered_toprf_survives_a_seat_restart	light	-	-
-naming	solana-squared-runtime	lib	-	browser_scopes_register_and_replace_without_a_remote_signer only_the_current_owner_can_rotate_or_update_a_name expired_lock_returns_the_funded_note_to_the_sender_once	light	-	-
-naming	solana-squared-runtime	lib	-	global_lease_needs_a_blind_token_and_the_paid_l1_manifest web_locator_requires_a_proved_exchange_on_the_same_statement approved_slot_releases_once_and_graduation_is_atomic	heavy	GATE_GB=34	--test-threads=1
-naming	solana-squared-runtime	lib	-	book::tests::naming::shared_vault::a_shared_account_batch_requires_its_venues_proof	heavy	GATE_GB=80 DSIG_PIN=0 DSIG_THREADS=4 RAYON_NUM_THREADS=4 MALLOC_ARENA_MAX=2	--test-threads=1 --nocapture --exact
-naming	solana-squared-runtime	lib	-	browser_global_lease_credits_the_treasury_through_the_vault	heavy	GATE_GB=34	--test-threads=1
+naming	solana-squared-runtime	lib	-	book::tests::naming::	light	-	-
 naming	oblivious-naming	test:preonboarding_claim	-	preonboarding_claim_binds_the_billing_principal_and_reply_key	light	-	--exact
 naming	dreggference-sdk	test:capability_directory	-	only_a_current_named_solver_can_endorse_an_order	light	-	-
 naming	dreggference-sdk	test:delegated_watch	-	delegated_watch_rechecks_authority_and_earnings_before_scheduling	light	-	-

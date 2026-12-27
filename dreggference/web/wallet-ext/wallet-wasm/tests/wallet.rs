@@ -18,7 +18,7 @@ use solana2_wallet::sealed::slab_word;
 use solana2_wallet::engine::shielded_note::{Offer, back_salt, seal_paid, swap_binding, told_paid};
 use solana2_prover::flow_curve::{FlowEpochKey, FlowOrderCiphertext, FlowSide};
 use solana2_prover::flow_keeper::{FlowClear, FlowLadder, GRAINS, KeeperFillCap};
-use solana2_wallet::engine::shielded_note::{CIRCUITS, FlowOrderCrowd, Job, flow_order_binding, flow_order_binding_with, note_asset, renew_binding, scope};
+use solana2_wallet::engine::shielded_note::{CIRCUITS, FlowOrderCrowd, Job, NoteRecord, flow_order_binding, flow_order_binding_with, note_asset, renew_binding, scope};
 use solana2_wallet::engine::sealed_order::{Lane, Payload, slot_ticket};
 use solana2_wallet::engine::slot_encrypt::seal::{ABSENT, Sealers, batch_id, window_word};
 use solana2_wallet::engine::slot_encrypt::{
@@ -1184,13 +1184,52 @@ fn an_offer_is_taken_back_by_its_owner_alone() {
     let x = &job.spending;
     assert_eq!((x.binding, x.out, x.owned.note.amount), (renew_binding(&x.scope), 0, 3_000_000_000));
     assert_eq!(x.made.map(|n| n.amount), [3_000_000_000, 0, 0]);
-    assert_eq!(s["change"]["commitment"], json!(hex(&x.made[0].commitment())));
+    assert_eq!([&s["payout"], &s["change"]].map(|r| r["commitment"].clone()), [0, 1].map(|i| json!(hex(&x.made[i].commitment()))));
     // Once the note is spent there is nothing to take back, and nobody else has it.
     let mut spent = renew.clone();
     spent["shieldedRenew"]["of"]["spent"] = json!([offered["nullifier"]]);
     assert!(review(&spent)["refused"].as_str().unwrap().contains("filled, or taken back before"));
     open(&mut [8; 32]);
     assert!(review(&renew)["refused"].as_str().unwrap().contains("no unspent note"));
+}
+
+/// A payment to a name is a renewal whose first note is the payee's: they find it with the record alone, the payer has the rest back, and what everybody sees names neither.
+#[test]
+fn a_private_payment_is_the_payees_note_and_the_payers_change() {
+    use dsig_realcrypto::mlkem_diversified::Wallet;
+    me();
+    let mut of = shielded();
+    of["exit"] = Value::Null;
+    let sk = [0x51; 32];
+    let alice = Wallet::from_seed(&[0x52; 32], &dreggference_wire::pool5::pool5_pk_prf(&sk));
+    let to = alice.address(&alice.index(&[1; 8]));
+    let request = |lamports: &str| json!({ "shieldedPay": { "of": of, "to": hex(&to.0), "name": "alice", "lamports": lamports } });
+    let pay = request("2500000000");
+    let r = review(&pay);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    assert!(text_of(&r).contains("Pays: 2.5 SOL") && text_of(&r).contains("@alice") && text_of(&r).contains("a note of 3 SOL"), "{}", text_of(&r));
+    let s = sign(&pay, &r["shown"]).unwrap();
+    let job = Job::from_bytes(&take_job().expect("a job")).unwrap();
+    let x = &job.spending;
+    assert_eq!((x.binding, x.out), (renew_binding(&x.scope), 0), "everybody sees a renewal");
+    assert_eq!(x.made.map(|n| n.amount), [2_500_000_000, 500_000_000, 0]);
+    let record = |v: &Value| NoteRecord {
+        cm: un(&v["commitment"]).try_into().unwrap(),
+        kem: Box::new(un(&v["ciphertext"]).try_into().unwrap()),
+        body: un(&v["body"]).try_into().unwrap(),
+    };
+    let paid = record(&s["payout"]).open(&alice, &sk).expect("hers");
+    assert_eq!(paid.note, x.made[0]);
+    assert!(record(&s["change"]).open(&alice, &sk).is_none(), "the change is the payer's");
+    assert_eq!(s["change"]["commitment"], json!(hex(&x.made[1].commitment())));
+    // Another amount is another note, and what was approved for one is good for no other.
+    let more = request("2500000001");
+    assert!(sign(&more, &r["shown"]).is_err());
+    for (at, v, why) in [("lamports", json!("0"), "a payment of nothing"), ("to", json!("01"), "Not a payment address"), ("name", json!("Alice"), "a name has 3 to 63"), ("lamports", json!("90000000000"), "no unspent note")] {
+        let mut bad = pay.clone();
+        bad["shieldedPay"][at] = v;
+        assert!(review(&bad)["refused"].as_str().unwrap().contains(why), "{at}: {}", review(&bad));
+    }
 }
 
 #[test]
@@ -1353,7 +1392,7 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
         assert_eq!(hex(&proved.nullifiers[1]), nf1);
         proved.check_for(&job.spending.scope, 0, &job.spending.binding, job.profile, true).unwrap();
         cur["leaves"].as_array_mut().unwrap().extend(proved.made.iter().map(|cm| json!(hex(cm))));
-        cur["records"].as_array_mut().unwrap().push(rs["change"].clone());
+        cur["records"].as_array_mut().unwrap().push(rs["payout"].clone());
         cur["spent"].as_array_mut().unwrap().extend([json!(nf0), json!(nf1)]);
     }
     let final_held = ask1("holdings", json!({ "of": cur, "pins": pins() })).unwrap();
@@ -2820,18 +2859,18 @@ fn what_a_node_leaves_out_is_named() {
 }
 
 #[test]
-fn v2_name_approval_widens_scoped_paths_and_web_handles_without_relaxing_v1() {
+fn a_name_is_read_by_the_rules_of_whoever_vouches_for_it() {
     let me = me();
     let pins = pins();
     let req = |name: Value| json!({ "name": name });
-    let base = |n: &str| json!({ "name": n, "replaces": Value::Null, "account": me["publicKey"] });
-    // Legacy v1 bare handles stay strictly 3..=63 [a-z0-9-].
+    let base = |n: &str| json!({ "name": n, "replaces": Value::Null, "account": me["publicKey"], "mode": "global_handle" });
+    // A name that everybody knows somebody by is 3..=63 of [a-z0-9-].
     for bad in ["ab", "org/pay", "alice.bsky.social", "ember.software", "ember_arlynx", "-alice", "alice-"] {
         let r = ask1("review", json!({ "request": req(base(bad)), "pins": pins })).unwrap();
-        assert!(r["refused"].is_string(), "v1 should refuse {bad}: {r}");
+        assert!(r["refused"].is_string(), "a handle should refuse {bad}: {r}");
     }
-    let v1_alice = ask1("review", json!({ "request": req(base("alice")), "pins": pins })).unwrap();
-    assert_eq!(v1_alice["refused"], Value::Null);
+    let handle = ask1("review", json!({ "request": req(base("alice")), "pins": pins })).unwrap();
+    assert_eq!(handle["refused"], Value::Null);
     // Scoped paths accept multi-segment SDSI routes and short segments, and reject malformed slashes.
     for path in ["org/pay", "org/agent", "a", "team/treasury/v2"] {
         for mode in ["scoped_public", "scoped_secret"] {
@@ -2869,12 +2908,12 @@ fn v2_name_approval_widens_scoped_paths_and_web_handles_without_relaxing_v1() {
         if let Some(o) = origin { n["origin"] = json!(o); }
         assert!(ask1("review", json!({ "request": req(n), "pins": pins })).unwrap()["refused"].is_string(), "web should refuse ({handle}, {origin:?})");
     }
-    // Mode separation: an approval for v2 scoped_public/global_handle cannot reuse v1's shown digest, and origin is forbidden outside web_attested.
+    // What was approved for one mode is good for no other, and an origin is of web handles alone.
     let mut scoped_alice = base("alice");
     scoped_alice["mode"] = json!("scoped_public");
-    let v2_alice = ask1("review", json!({ "request": req(scoped_alice.clone()), "pins": pins })).unwrap();
-    assert_ne!(v1_alice["shown"], v2_alice["shown"]);
-    assert!(sign(&req(scoped_alice.clone()), &v1_alice["shown"]).is_err());
+    let scoped = ask1("review", json!({ "request": req(scoped_alice.clone()), "pins": pins })).unwrap();
+    assert_ne!(handle["shown"], scoped["shown"]);
+    assert!(sign(&req(scoped_alice.clone()), &handle["shown"]).is_err());
     scoped_alice["origin"] = json!("github.com");
     assert!(ask1("review", json!({ "request": req(scoped_alice), "pins": pins })).unwrap()["refused"].is_string());
 }

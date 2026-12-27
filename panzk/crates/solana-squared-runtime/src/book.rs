@@ -184,7 +184,8 @@ pub use pool_env::{PoolEnv, ProvedPoolEnv};
 pub struct Env {
     naming_authority: [u8; 32],
     directory_pins: names::v2::ManifestPins,
-    pub bound_names: Option<names::bound::BoundDirectoryEnv>,
+    /// The key of the directory's account, and what its changes are proved with.
+    pub bound_names: names::bound::BoundDirectoryEnv,
     pub of: StepChain,
     pub inst: Root,
     /// The vault's address, its first committee, whose numbers every later one has, its members, and which batches each has. Who has the seats later is in the state ([`Seats`]).
@@ -319,13 +320,17 @@ impl Env {
         if let Some(d) = &mut env.doors {
             d.bound = None;
         }
-        env.bound_names = None;
         env.world.agents.shape = None;
         env
     }
 
     pub fn new(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
-        doors::check_directory(m, m.execution.takes_roots())?;
+        doors::no_gated_pool(m)?;
+        Self::made(m, floors, dir)
+    }
+
+    /// [`Self::new`] of any manifest: the tests of the pool's door have one of a network that has it.
+    pub(crate) fn made(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
         let of = m.step_chain()?;
         let mut world = World::default();
         world.add_step(of);
@@ -375,15 +380,10 @@ impl Env {
         }
         let has = |p: &Path| p.join(STATEMENTS[0]).is_file();
         let floors = floors.filter(|p| has(p)).map(Path::to_path_buf).or_else(|| std::env::var_os("SSQ_FLOOR_DIR").map(PathBuf::from));
-        let bound_names = if names::bound::BoundDirectoryEnv::should_bind(m) {
-            Some(names::bound::BoundDirectoryEnv::load(m, of.instance())?)
-        } else {
-            None
-        };
         Ok(Env {
             naming_authority: m.authority_pubkey()?,
             directory_pins: names::v2::ManifestPins::from_manifest(m)?,
-            bound_names,
+            bound_names: names::bound::BoundDirectoryEnv::load(m, of.instance())?,
             inst: of.instance(),
             of,
             instance: m.vault_address()?,
@@ -1968,7 +1968,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new_for(&env.inst, env.bound_names.as_ref())?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -1989,13 +1989,9 @@ impl DeskState {
         if !with_data.eq(sorted(&self.svm)) {
             return Err("the data of an account is not the ledger's".into());
         }
-        let closed = match &env.doors {
-            Some(e) => Doors::new(e)?.names_digest(e),
-            None => doors::NONE,
-        };
         if self.names.v2.setup.as_ref().is_some_and(|s| s.authority != env.naming_authority)
             || self.names.v2.check_manifest_pins(&env.directory_pins).is_err()
-            || self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.doors_digest(env), &closed, &env.inst, &self.ledger, env.bound_names.as_ref()) {
+            || self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.ledger, &env.bound_names) {
             return Err("the directory of names, the studio or the doors are not the ledger's".into());
         }
         if let (Some(e), Some(d)) = (&env.doors, &self.doors)
@@ -2104,11 +2100,6 @@ impl DeskState {
         }
     }
 
-    /// What the directory's account has of the doors.
-    pub(crate) fn doors_digest(&self, env: &Env) -> [u8; 32] {
-        self.doors.as_ref().zip(env.doors.as_ref()).map_or(doors::NONE, |(d, e)| d.names_digest(e))
-    }
-
     /// The Solana account at `k`, where `ledger` is the one this state goes with: `None` where nothing is.
     fn image(&self, ledger: &Ledger, k: &[u8; 32]) -> Result<Option<AccountInfoSnapshot>, String> {
         let of = |lamports, owner, data| Some(AccountInfoSnapshot { pubkey: *k, lamports, owner, executable: false, data });
@@ -2206,7 +2197,7 @@ impl DeskState {
         }
         if svm != &other.svm { return Err("svm"); }
         if !(Arc::ptr_eq(names, &other.names)
-            || (names.digest() == other.names.digest() && names.mail() == other.names.mail()))
+            || (names.uploads == other.names.uploads && names.v2.machine.commitment() == other.names.v2.machine.commitment()))
         {
             return Err("names");
         }
@@ -2602,7 +2593,7 @@ impl DeskState {
             } else {
                 (BTreeMap::new(), BTreeMap::new())
             };
-            let names = Arc::new(Names::from_bytes_for(&env.inst, r.slice(MOST)?, env.bound_names.as_ref())?);
+            let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?, &env.bound_names)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
             let doors = r.opt(|r| Doors::from_bytes(env.doors.as_ref()?, r.slice(MOST)?, leaves).map(Arc::new))?;
@@ -3400,8 +3391,10 @@ impl Work {
                 // Even a zero-value forced message consumes one inbox position.
                 self.batch.deposit_back(to, d.amount, back).map_err(why)?;
                 if is_forced(brings) {
-                    let slot = self.slot();
-                    self.book.ordered(&mut self.state.names, brings, index, slot, env.of.profile, (to, d.amount), env.bound_names.is_some());
+                    if let Some((id, op)) = names::Book::ordered(&mut self.state.names, brings, index) {
+                        let what = self.ordered_name(env, &op)?;
+                        self.book.answer(id, what);
+                    }
                 }
             }
             _ if !brings.is_empty() => return Err("lamports that bring something".into()),
@@ -3488,9 +3481,8 @@ impl Work {
     }
 
     /// Run one action. `prove` is whether the proposer's own proofs are wanted.
-    fn land(&mut self, env: &Env, note: &PaidNote, fee: u64, record: &Option<ShieldedRecordWire>, memo: Hash, salt: Root,
-            escrow: Option<(&names::v2::Lock, Root)>) -> Result<Value, String> {
-        let (mut b, n) = note_box(env, note, fee, memo)?;
+    fn land(&mut self, env: &Env, note: &PaidNote, fee: u64, record: &Option<ShieldedRecordWire>, memo: Hash, salt: Root) -> Result<Value, String> {
+        let (b, n) = note_box(env, note, fee, memo)?;
         let discovery = if let Some(r) = record {
             // Swap metadata switches the wallet to a different opener and is outside memo_digest.
             if !r.sized() || (b.memo != [0; 32] && r.sealed_hex.is_some()) {
@@ -3506,13 +3498,6 @@ impl Work {
         };
         if !b.accepts_record(discovery.as_ref()) {
             return Err("missing or incorrect invoice memo".into());
-        }
-        if let Some((lock, _)) = escrow {
-            let invoice = lock.invoice(&self.state.names.dir.directory_scope(), b.notes)?;
-            if b.memo != lock.memo || b != (NoteBox { memo: lock.memo, ..invoice }) {
-                return Err("the payout differs from the locked note".into());
-            }
-            b = invoice;
         }
         let (at, takes) = (b.address(), b.takes().filter(|n| (*n as u64) < LIMIT).ok_or("an amount")?);
         let there = self.batch.ledger().get(&at);
@@ -3535,14 +3520,6 @@ impl Work {
         let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(vec![n], nonce, Opening { exits: vec![], keys }, self.slot())?;
         let legs = vec![leg(at, b.commitment(), -takes, (NATIVE, 0), Auth::Claimed), leg(b.notes, m.after.commitment(), m.moved[0], (NATIVE, 0), Auth::Claimed)];
         let tx = Transaction { salt, legs, fee, ..Transaction::default() };
-        if let Some((_, prior)) = escrow {
-            let pool = vk_account(self.batch.ledger(), &b.notes)?;
-            let before = narrow(&pool.commitment).ok_or("invalid pool commitment")?;
-            if before != m.leg.before.commitment() {
-                return Err("payout from another pool state".into());
-            }
-            self.book.bind_payout(prior, &self.state.names.v2, &b, nonce, pool.nonce, before, m.after.commitment(), &tx)?;
-        }
         self.notes_made(env, m.after, [b.note], record.iter().cloned().collect(), true);
         self.run(&tx, vec![Proof::NoteBox(b), Proof::Shielded(Box::new(m.leg))])?;
         Ok(json!({ "commitment": hex::encode(b.note) }))
@@ -3629,35 +3606,9 @@ impl Work {
         }
     }
 
-    fn onboard(&mut self, env: &Env, payload: &[u8]) -> Result<Value, String> {
-        use names::v2::Op;
-        let scope = self.state.names.dir.directory_scope();
-        let notes = env.pool.as_ref().ok_or("no shielded pool")?.notes;
-        match Op::decode(payload)? {
-            Op::Lock { lock, .. } => {
-                let b = lock.invoice(&scope, notes)?;
-                let amount = b.takes().filter(|n| (*n as u64) < LIMIT).ok_or("invalid note amount")?;
-                if self.batch.ledger().get(&b.address()).map_or(0, |a| net(&a.holds(), NATIVE)) < i128::from(amount) {
-                    return Err("unfunded pre-onboarding invoice".into());
-                }
-            }
-            Op::Approve { .. } | Op::Graduate { .. } | Op::Refund { .. } => {}
-            _ => return Err("expected an onboarding action".into()),
-        }
-        let slot = self.slot();
-        let prior = self.state.names.v2.action_root();
-        let Some((lock, discovery)) = self.book.v2(&mut self.state.names, &env.naming_authority, slot, payload, None)? else {
-            return Ok(Value::Null);
-        };
-        let at = lock.invoice(&scope, notes)?.address();
-        let nonce = self.batch.ledger().get(&at).and_then(Account::as_vk).map_or(0, |a| a.nonce);
-        let salt = amm::shield_salt(&[lock.note.note()?], nonce);
-        self.land(env, &lock.note, 0, &Some(discovery), lock.memo, salt, Some((&lock, prior)))
-    }
-
     fn act(&mut self, env: &Env, action: &MempoolAction, beside: Beside) -> Result<Value, String> {
         let none = Ok(Value::Null);
-        // Everybody has that account's keys: its state is a batch's to make, and nobody's to sign for.
+        // That account takes proofs of the directory's own program, and no leg that an action names.
         if touches(env, action).iter().any(is_names) {
             return Err("the directory's account is nobody's to move".into());
         }
@@ -3688,7 +3639,7 @@ impl Work {
                 let key = self.batch.create(*vk, None, *commitment, *number).map_err(why)?;
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
-            MempoolAction::LandNote { note, fee, record, memo, salt } => self.land(env, note, *fee, record, *memo, *salt, None),
+            MempoolAction::LandNote { note, fee, record, memo, salt } => self.land(env, note, *fee, record, *memo, *salt),
             MempoolAction::ReverseOrderFund { terms_hex, salt, pays, fee } => self.reverse_fund(env, reverse_terms(terms_hex)?, *salt, pays, *fee),
             MempoolAction::ReverseOrderSettle { leg_hex, refund, record } => self.reverse_settle(env, reverse_leg(leg_hex)?, refund.as_ref(), record.as_ref()),
             MempoolAction::TransferOrExit { .. } => self.transfer(env, action).map(|()| Value::Null),
@@ -3858,18 +3809,19 @@ impl Work {
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "escrow_cm": hex::encode(escrow_cm), "money": hex::encode(money_cm), "goods": hex::encode(goods_cm) }))
             }
-            MempoolAction::ShieldedRenew { kept, admission_hex, .. } => {
+            MempoolAction::ShieldedRenew { kept, rest, admission_hex, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let spend = *beside.spend.ok_or("not a spend")?;
                 let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
                 recorded(Some(kept), &spend.made[0])?;
+                recorded(Some(rest), &spend.made[1])?;
                 fresh(env, self, notes, &spend, 0, &renew_binding(&notes.scope()))?;
                 let clean = self.passes(env, &spend, admission_hex.as_deref(), false)?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, RENEW_SALT, 0, 0];
                 let (made, nfs) = (spend.made, spend.nullifiers);
                 let m = notes.renewed(spend, salt, self.slot())?;
                 let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
-                self.notes_made(env, m.after, made, vec![kept.clone()], clean);
+                self.notes_made(env, m.after, made, vec![kept.clone(), rest.clone()], clean);
                 self.spent(&p.shielded, nfs);
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(made[0]) }))
@@ -4437,24 +4389,8 @@ impl Work {
             MempoolAction::SealedGgEnvelope { .. } => Err("single-use GGM envelopes open in phase 3".into()),
             MempoolAction::Name { tx_hex } => {
                 let payload = unhex("a name's transaction", tx_hex)?;
-                if payload.starts_with(names::v2::MAGIC) {
-                    self.apply_v2_name(env, &payload)?;
-                } else {
-                    if env.bound_names.is_some() {
-                        return Err("legacy v1 name transactions are disabled on bound-key L1ZkProof directories".into());
-                    }
-                    self.book.name(&mut self.state.names, &payload, env.of.profile)?;
-                }
+                self.apply_v2_name(env, &payload, false)?;
                 Ok(Value::Null)
-            }
-            MempoolAction::NameV2 { tx_hex } => {
-                if env.bound_names.is_some() {
-                    return Err("WebAttested onboarding actions are not supported on bound-key L1ZkProof directories".into());
-                }
-                let mut next = self.clone();
-                let result = next.onboard(env, &unhex("an onboarding action", tx_hex)?)?;
-                *self = next;
-                Ok(result)
             }
             MempoolAction::WalletAuthority { turn_hex } => custody::run(self, env, unhex("wallet turn", turn_hex)?),
             MempoolAction::PortTurn { account, commitment, nonce, debit, fee, payee, salt, proof_hex } => {
@@ -4467,39 +4403,27 @@ impl Work {
                 let legs = vec![leg(*account, *commitment, -signed(*debit)?, (NATIVE, 0), Auth::ClaimedFor(*nonce))];
                 self.run(&Transaction { salt: *salt, legs, exits, fee: *fee, ..Transaction::default() }, vec![shown]).map(|()| Value::Null)
             }
-            MempoolAction::NameLetter { envelope_hex } => {
-                if env.bound_names.is_some() {
-                    return Err("unproved legacy name letters are disabled on bound-key L1ZkProof directories".into());
-                }
-                let number = self.book.letter(&mut self.state.names, &unhex("a letter", envelope_hex)?)?;
-                Ok(json!({ "letter": number.to_string() }))
-            }
             MempoolAction::Piece { given_hex, word_proof_hex } => {
                 let raw = unhex("a piece", given_hex)?;
-                if let Some(sb) = env.bound_names.as_ref() {
-                    if self.book.pending_studio.len() >= names::MOST_PIECES {
-                        return Err("this batch has all the pieces it can: no room left for it in this one, send it for the next".into());
-                    }
-                    let (number, body, pending) = names::studio_bound::prepare_studio(
-                        sb,
-                        &env.inst,
-                        &self.state.names,
-                        &mut self.state.studio,
-                        &raw,
-                        word_proof_hex.as_deref(),
-                        env.of.profile,
-                        &mut self.batch,
-                        self.state.seq,
-                    )?;
-                    self.proofs.push(None);
-                    self.mark_recursive();
-                    self.book.record_studio(body, pending);
-                    self.run_check()?;
-                    Ok(json!({ "piece": number.to_string() }))
-                } else {
-                    let number = self.book.piece(&mut self.state.studio, &env.inst, &raw, env.of.profile)?;
-                    Ok(json!({ "piece": number.to_string() }))
+                if self.book.pending_studio.len() >= names::MOST_PIECES {
+                    return Err("this batch has all the pieces it can: no room left for it in this one, send it for the next".into());
                 }
+                let (number, body, pending) = names::studio_bound::prepare_studio(
+                    &env.bound_names,
+                    &env.inst,
+                    &self.state.names,
+                    &mut self.state.studio,
+                    &raw,
+                    word_proof_hex.as_deref(),
+                    env.of.profile,
+                    &mut self.batch,
+                    self.state.seq,
+                )?;
+                self.proofs.push(None);
+                self.mark_recursive();
+                self.book.record_studio(body, pending);
+                self.run_check()?;
+                Ok(json!({ "piece": number.to_string() }))
             }
             MempoolAction::Door { act } => {
                 let e = env.doors.as_ref().ok_or("this network has no credentials")?;
@@ -4563,26 +4487,49 @@ impl Work {
         self.mark_recursive();
         let idx = self.batch.claims().len().checked_sub(1).ok_or("missing credential claim")?;
         self.pending_doors.push((idx, Arc::new(prepared)));
-        let touches_pool_sets = e.pool.is_some()
-            && matches!(&entry, doors::Entry::Word(w) if !w.bad.is_empty());
-        if touches_pool_sets {
-            self.book.push_door_entry(entry)?;
-        } else {
-            self.book.push_bound_door_entry(entry)?;
-        }
+        self.book.push_door_entry(entry)?;
         self.state.doors = Some(Arc::new(next_doors));
         Ok(told)
     }
 
-    /// Admit a v2 directory operation (`Op::Configure` or `Op::Register` with optional direct
-    /// L2 atomic 2-leg `lease_payment`). Enforces `P1`–`P4` and executes `DirectoryEditChild` VM
-    /// validation on bound-key `L1ZkProof` networks.
-    fn apply_v2_name(&mut self, env: &Env, payload: &[u8]) -> Result<(), String> {
-        use names::v2::{LeasePayment, Op, RecordedEdit};
-        use panzk_zkvm::solana_squared::step::closing::directory::{
-            EditWitness, lease_paid_tx, lease_pay_salt,
-        };
+    /// Run the registration of an upload that L1 ordered, on a directory under proof, and say what came of it. It runs whole or not at all, and one that is good for nothing
+    /// stops no batch. A lease is paid by the transaction that registers the name, so a name that is not registered has cost its payer nothing.
+    ///
+    /// **A batch without room is no refusal.** Whoever makes the batch says how many entries it takes in, and could crowd a name out by the ones before it: so that is an error of the
+    /// batch, which is then made of fewer entries. An upload that has no room in a batch where nothing is before it never has.
+    fn ordered_name(&mut self, env: &Env, op: &[u8]) -> Result<names::Outcome, String> {
+        use panzk_zkvm::solana_squared::oblivious_directory_account::Refusal;
+        let most = dsig_solana_wire::bridge_vault::MAX_EXITS.min(dsig_solana_wire::bridge_vault::MAX_EXITS_V3);
+        let alone = self.batch.claims().is_empty() && self.batch.exits().len() < most;
+        let full = std::cell::Cell::new(self.batch.exits().len() >= most);
+        let refusals = self.state.names.v2.machine.receipts().len();
+        let ran = self.try_append(|w| {
+            w.apply_v2_name(env, op, true)?;
+            w.fits(env).inspect_err(|_| full.set(true))
+        });
+        match ran {
+            Ok(()) => Ok(match self.state.names.v2.machine.receipts().get(refusals).map(|r| r.reason) {
+                None => names::Outcome::Done,
+                Some(Refusal::KeyTaken) => names::Outcome::Taken,
+                Some(Refusal::FeeSpent) => names::Outcome::FeeSpent,
+                Some(_) => names::Outcome::Refused,
+            }),
+            Err(why) if full.get() && !alone => Err(format!("{NO_ROOM} for a name that L1 ordered: take in fewer of its entries ({why})")),
+            // A lease that runs as a direct registration has no receipt where the name is somebody's.
+            Err(_) if self.state.names.v2.has(op) => Ok(names::Outcome::Taken),
+            Err(_) => Ok(names::Outcome::Refused),
+        }
+    }
 
+    /// Set the directory up, register a name, change its record, or renew its lease. Each change is a claim of the batch, which the directory's program has run on here and the proposer proves
+    /// at the end of the batch. A lease is paid in the transaction that registers the name. `ordered` is whether L1's queue brought it.
+    fn apply_v2_name(&mut self, env: &Env, payload: &[u8], ordered: bool) -> Result<(), String> {
+        use names::v2::{LeasePayment, Op};
+        use panzk_zkvm::solana_squared::step::closing::directory::{EditWitness, lease_paid_tx, lease_pay_salt};
+
+        if env.code_below().is_err() {
+            return Err("the vault takes no program proofs".into());
+        }
         let op = Op::decode(payload)?;
         let lease_payment: Option<LeasePayment> = match op {
             Op::Configure { ref setup, .. } => {
@@ -4590,7 +4537,6 @@ impl Work {
                 None
             }
             Op::Register { lease_payment, .. } => lease_payment,
-            _ => return Err("onboarding needs a ledger action".into()),
         };
 
         // P4: enforce batch L1 exit cap before admitting another paid lease.
@@ -4605,28 +4551,9 @@ impl Work {
         }
 
         let slot = self.slot();
-        let Some(bound) = env.bound_names.as_ref() else {
-            if lease_payment.is_some() {
-                return Err("direct L2 lease_payment requires a bound-key L1ZkProof directory".into());
-            }
-            self.book
-                .v2(&mut self.state.names, &env.naming_authority, slot, payload, None)?;
-            return Ok(());
-        };
-
-        // P1 (Option 3): apply State::apply_recorded BEFORE committing any 2-leg payment tx
-        // so rejected direct submissions (KeyTaken, bad cert, expired, etc.) charge 0 lamports.
-        let mut edits: Vec<RecordedEdit> = Vec::new();
-        self.book.v2_recorded(
-            &mut self.state.names,
-            &env.naming_authority,
-            slot,
-            payload,
-            None,
-            true,
-            &mut edits,
-        )?;
-
+        let bound = &env.bound_names;
+        // The directory first: what it refuses has charged nobody.
+        let edits = self.book.v2(&mut self.state.names, &env.naming_authority, slot, payload, ordered)?;
         let roster = self.state.names.v2.receipt_roster()?;
         let paid_edit_count = edits.iter().filter(|e| e.paid_stmt.is_some()).count();
         match (&lease_payment, paid_edit_count) {
@@ -4824,10 +4751,10 @@ impl Work {
                 }
                 let direct = shown.iter().flatten().any(|p| matches!(p, Proof::Mosaic(_)));
                 // Safe across `prove == true`/`false`: `Proof::ProvedPool` requires a sibling
-                // `Some(Proof::Ordered(_))`, and deferred `Proof::Proven` sweeps / bound directory
-                // edits set `self.recursive` (or non-empty `self.book` on bound-key networks).
+                // `Some(Proof::Ordered(_))`, deferred `Proof::Proven` sweeps set `self.recursive`,
+                // and the directory's claims are the book's.
                 let recursive = self.recursive
-                    || (env.bound_names.is_some() && !self.book.is_empty())
+                    || self.book.moves()
                     || shown.iter().flatten().any(|p| crate::core::is_taken_in(p));
                 if (direct && recursive) || (!recursive && !mosaic::fits(&shown)) {
                     return Err(format!("{NO_ROOM} for this combination of claims: send it for the next batch"));
@@ -4838,10 +4765,9 @@ impl Work {
                 let extra = self.book.published().len();
                 return if extra == 0 || env.room.is_none() { Ok(()) } else { env.has_room(&mut self.batch, extra) };
             }
-            let doors = self.state.doors_digest(env);
             // A preview always rolls back, including when the sealed batch fits.
             self.batch.try_append(|batch| {
-                let sealed = self.book.preview_seal(&self.state.names, &self.state.studio, &doors, batch, env.bound_names.as_ref(), self.state.seq);
+                let sealed = self.book.preview_seal(&self.state.names, &self.state.studio, batch, &env.bound_names, self.state.seq);
                 Err(sealed.and_then(|()| {
                     if env.room.is_none() { Ok(()) } else { env.has_room(batch, self.book.published().len()) }
                 }))
@@ -5194,7 +5120,8 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
         MempoolAction::Shield { records, .. } => records.iter().collect(),
         MempoolAction::LandNote { record, .. } | MempoolAction::ReverseOrderSettle { record, .. } => record.iter().collect(),
         MempoolAction::ReverseOrderFund { pays, .. } => pays.change.iter().collect(),
-        MempoolAction::ShieldedRenew { kept, .. } | MempoolAction::ShieldedConsolidate { kept, .. } => vec![kept],
+        MempoolAction::ShieldedRenew { kept, rest, .. } => vec![kept, rest],
+        MempoolAction::ShieldedConsolidate { kept, .. } => vec![kept],
         MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } => n.change.iter().collect(),
         MempoolAction::EvmAccountStep { pool_spend: Some(ps), .. } => ps.change.iter().collect(),
         MempoolAction::AcrossInstances { legs, .. } => legs
@@ -5315,7 +5242,6 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::WalletAuthority { turn_hex } => custody::address(&env.inst, turn_hex).into_iter().collect(),
         MempoolAction::Name { tx_hex } => unhex("", tx_hex)
             .ok()
-            .filter(|b| b.starts_with(names::v2::MAGIC))
             .and_then(|b| names::v2::Op::decode(&b).ok())
             .and_then(|op| match op {
                 names::v2::Op::Register { lease_payment: Some(lp), .. } => address(&lp.payer),
@@ -5324,7 +5250,6 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
             .into_iter()
             .collect(),
         MempoolAction::PortTurn { account, .. } => vec![*account],
-        MempoolAction::NameV2 { .. } => env.pool.iter().map(|p| p.notes).collect(),
         MempoolAction::ReverseOrderFund { terms_hex, .. } => reverse_terms(terms_hex).map(|t| t.address()).into_iter().collect(),
         MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map(|l| l.terms.address()).into_iter().collect(),
         MempoolAction::LandNote { note, fee, memo, .. } => note_box(env, note, *fee, *memo).map(|(b, _)| b.address()).into_iter().collect(),
@@ -5667,7 +5592,7 @@ impl Draft {
             }
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { act: MarketAct::Order { .. } } if env.proved => self.order(env, &item.action, Some(self.results.len())).map(Step::Order),
             MempoolAction::FissionOrder { .. } => self.trade(env, &item.action, Some(self.results.len())).map(Step::Trade),
-            a @ (MempoolAction::Name { .. } | MempoolAction::NameLetter { .. } | MempoolAction::Piece { .. } | MempoolAction::Door { .. }) => {
+            a @ (MempoolAction::Name { .. } | MempoolAction::Piece { .. } | MempoolAction::Door { .. }) => {
                 let told = self.w.try_append(|w| {
                     let told = w.act(env, a, Beside::default())?;
                     w.fits(env)?;
@@ -7447,15 +7372,13 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         }
     }
     let Work { history, mut batch, mut proofs, mut state, gone, book, mut recursive, first_programs, .. } = d.w;
-    let doors = state.doors_digest(env);
-    book.seal_with_bound(
+    book.seal(
         &mut state.names,
         &state.studio,
-        &doors,
         &mut batch,
         &mut proofs,
         &mut recursive,
-        env.bound_names.as_ref(),
+        &env.bound_names,
         pre.seq,
         prove,
         env.seed(b"bound-names", &[&pre.seq.to_le_bytes()]),

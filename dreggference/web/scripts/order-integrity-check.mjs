@@ -437,7 +437,7 @@ try {
     const { appEnabled } = await import("/src/lib/action_outcome.ts");
     const address = "cd".repeat(32), dirPolicy = { venue: "directoryV2", address, proofMode: "l1_proof" };
     check("the directory proof matches the requested service and address", directoryProof({ venueProofs: [dirPolicy] }, address, "directoryV2") &&
-      !["directory", "studio", "credentials"].some(service => directoryProof({ venueProofs: [dirPolicy] }, address, service)) &&
+      !["studio", "credentials"].some(service => directoryProof({ venueProofs: [dirPolicy] }, address, service)) &&
       !directoryProof({ venueProofs: [dirPolicy] }, "ab".repeat(32), "directoryV2") &&
       !directoryProof({ venueProofs: [dirPolicy, dirPolicy] }, address, "directoryV2") &&
       !directoryProof({ venueProofs: [{ ...dirPolicy, proofMode: "committee_checked" }] }, address, "directoryV2"));

@@ -25,11 +25,10 @@ export type Operation =
   | { kind: "contacts" }
   | { kind: "save"; label: string; reviewed: Reviewed }
   | { kind: "remove"; owner: string }
-  | { kind: "lookup"; text: string }
-  | { kind: "seal"; payment: string; seed: string };
+  | { kind: "lookup"; text: string };
 /** `seen` is the witness that the Cipherclerk worker holds in memory. It outlives a naming worker. */
 export type Request = { op: Operation; storage?: StorageInput; seen?: string };
-export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] } | { kind: "sealed"; envelope: string }; migrated?: boolean; witness?: string };
+export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] }; migrated?: boolean; witness?: string };
 export type Custody = { key: CryptoKey; scope: string };
 
 const damaged = "Saved contacts could not be opened. Check the wallet and network before looking anyone up.";
@@ -111,7 +110,7 @@ async function restore(custody: Custody, input: StorageInput): Promise<Saved | u
 }
 
 type Read = (name: string) => Promise<(Found & { edge_label?: string | null }) | null | undefined>;
-type Desk = Pick<Names, "open" | "pin" | "pins" | "unpin" | "seal" | "looks" | "names">;
+type Desk = Pick<Names, "open" | "pin" | "pins" | "unpin" | "looks" | "names">;
 const allowed = (label: string) => { try { return checkPetname(label) === label; } catch { return false; } };
 const refused = (source: PhishingShadowRefusal["source"]): PhishingShadowRefusal =>
   ({ kind: "PhishingShadowRefusal", source, match: "principal" });
@@ -138,10 +137,6 @@ export class NamingBook {
 
   async handle({ op, storage, seen }: Request): Promise<Response> {
     const { desk, custody } = this;
-    if (op.kind === "seal") {
-      try { return { result: { kind: "sealed", envelope: await desk.seal(op.payment, op.seed) } }; }
-      catch { throw new Error("Could not seal the payment."); }
-    }
     if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup" && op.kind !== "v2")) throw new Error("Open your wallet first.");
     let saved: Saved | undefined, pins: Pin[], prior: string | undefined, root: Root | undefined;
     let imports: string[] = [], witness: Anchor | undefined;
@@ -234,7 +229,7 @@ export class NamingBook {
       if (edge_label != null && !allowed(edge_label)) return finish(refused("EdgeName"));
       const conflict = shadow(pins, "DirectoryName", name, owner) || (edge_label && shadow(pins, "EdgeName", edge_label, owner));
       if (conflict) return finish(conflict);
-      // Only a verified record can populate the cache. A v1 record carries no edge.
+      // Only a verified record can populate the cache.
       const index = edges.findIndex(e => e.name === name), old = edges[index];
       if (old && (old.principal_pin !== owner || !/^\d{1,20}$/.test(old.changes) || !/^\d{1,20}$/.test(changes) ||
           BigInt(old.changes) > BigInt(changes) ||

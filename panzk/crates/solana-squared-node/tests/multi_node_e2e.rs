@@ -89,8 +89,6 @@ mod frozen_browser;
 mod front;
 #[path = "multi_node/maker.rs"]
 mod maker;
-#[path = "multi_node/names.rs"]
-mod names;
 #[path = "multi_node/outside.rs"]
 mod outside;
 #[path = "multi_node/producers.rs"]

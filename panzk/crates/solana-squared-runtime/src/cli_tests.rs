@@ -514,12 +514,11 @@ fn demo_flags_and_credentials_faucet_wire_cleanly() {
         ticket_bits: 1,
         credentials: true,
         credentials_faucet: Some("http://127.0.0.1:18890".into()),
-        gated_pool: true,
         ..KeygenOptions::new(dir.path().join("net"))
     })
     .unwrap();
     let gc = made.manifest.genesis_credentials.as_ref().expect("genesis_credentials enabled");
-    assert!(gc.gated_pool && !gc.issuer_pubkey_hex.is_empty());
+    assert!(!gc.issuer_pubkey_hex.is_empty());
     let seq_cfg = RoleConfig::load(&made.sequencer).unwrap();
     assert_eq!(
         seq_cfg.credentials.as_ref().and_then(|c| c.faucet.as_deref()),
@@ -529,7 +528,7 @@ fn demo_flags_and_credentials_faucet_wire_cleanly() {
     let cli = Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net", "--demo"]).unwrap();
     let Commands::Localnet { action } = cli.command else { panic!("expected localnet") };
     let opts = action.options().unwrap();
-    assert!(!opts.credentials && opts.pool && opts.directory);
+    assert!(!opts.credentials && opts.pool);
 
     let seed_cli = Cli::try_parse_from([
         "solana-squared",
@@ -1637,25 +1636,14 @@ fn the_page_is_tested_on_a_network_that_a_node_tells_of() {
 }
 
 #[test]
-fn directory_flag_parses_and_deals_certifying_seats_gateway_and_priced_lease() {
+fn every_network_has_a_directory_with_certifying_seats_a_gateway_and_a_priced_lease() {
     use oblivious_naming::toprf::ToprfSeat;
-    let parse_up = |extra: &[&str]| {
-        let cli = Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net"].iter().chain(extra)).unwrap();
-        let Commands::Localnet { action } = cli.command else { panic!("expected localnet") };
-        action.options().unwrap()
-    };
-    assert!(!parse_up(&[]).directory);
-    assert!(!parse_up(&["--demo-cohort"]).directory);
-    assert!(parse_up(&["--directory"]).directory);
-    let both = parse_up(&["--directory", "--demo-cohort"]);
-    assert!(both.directory && both.demo_cohort);
-    let kg = Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "net", "--directory"]).unwrap();
-    assert!(matches!(kg.command, Commands::Keygen { directory: true, .. }));
+    // No flag says whether a network has one.
+    assert!(Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net", "--directory"]).is_err());
 
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("net");
     let made = generate_cluster_configs(&KeygenOptions {
-        directory: true,
         pool: false,
         max_seqs: 2,
         max_rounds: 1,
@@ -1772,8 +1760,8 @@ fn directory_flag_parses_and_deals_certifying_seats_gateway_and_priced_lease() {
     // Matching setup accepted.
     try_configure(&mut env, setup.clone()).unwrap();
 
-    let too_small = generate_cluster_configs(&KeygenOptions {
-        directory: true,
+    // One member shares a key with nobody. The directory is there, for names that ask no committee.
+    let alone = generate_cluster_configs(&KeygenOptions {
         committee_size: 1,
         fault_bound: 0,
         pool: false,
@@ -1783,8 +1771,21 @@ fn directory_flag_parses_and_deals_certifying_seats_gateway_and_priced_lease() {
         tickets: 0,
         relays: Some(0),
         ..KeygenOptions::new(tmp.path().join("one-seat"))
-    });
-    assert!(too_small.unwrap_err().contains("between 2 and"));
+    })
+    .unwrap()
+    .manifest;
+    assert!(alone.directory_toprf_key_commit_hex.is_none() && alone.directory_lease.is_none());
+    let env = crate::book::Env::new(&alone, None, &tmp.path().join("env-alone")).unwrap();
+    crate::book::DeskState::genesis(&env, &alone).unwrap();
+}
+
+/// A seat has a share for every set of others that could be missing, so a large network deals to its first members, and what it deals always goes into one transaction.
+#[test]
+fn a_large_committee_deals_directory_seats_that_a_transaction_has_room_for() {
+    assert_eq!([(0, 0), (1, 0), (2, 0), (3, 0), (4, 1), (7, 2), (28, 9)].map(|(n, f)| directory_seats(n, f)),
+        [None, None, Some((2, 2)), Some((3, 3)), Some((4, 3)), Some((6, 5)), Some((6, 5))]);
+    let made = oblivious_naming::toprf::ToprfCommitteeSetup::deal_deterministic(1, 5, 6, &[7; 32]).unwrap();
+    assert!(2 * made.public.to_bytes().len() < oblivious_naming::MAX_TX_BYTES);
 }
 
 #[test]

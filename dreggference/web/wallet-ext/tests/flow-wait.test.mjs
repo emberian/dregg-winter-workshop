@@ -124,7 +124,7 @@ async function flowHarness(t, opts = {}) {
         };
       }
       if (req.shieldedRenew) {
-        return { spend: h(64, "e1"), change: { commitment: h(32, "e2") } };
+        return { spend: h(64, "e1"), payout: { commitment: h(32, "e2") }, change: { commitment: h(32, "e3") } };
       }
       throw new Error("unexpected approve: " + JSON.stringify(req));
     },
@@ -134,8 +134,6 @@ async function flowHarness(t, opts = {}) {
     holdsKey: async () => true,
     madeOneTime: async () => {},
     receive: async () => h(32, "f2"),
-    readsLetters: () => false,
-    letters: async () => [],
     pieces: async () => [],
   };
   const ledger = new Ledger(party, new Names(async () => { throw new Error("no names"); }));
@@ -207,4 +205,5 @@ test("waiting private order counts non-public vs standing maker, never falls bac
   await ledger.decideWaitingFlow(freshWait.id);
   assert.equal(posted.length, 1);
   assert.equal(posted[0].path, "/renew");
+  assert.deepEqual([posted[0].body.kept, posted[0].body.rest], [{ commitment: h(32, "e2") }, { commitment: h(32, "e3") }]);
 });

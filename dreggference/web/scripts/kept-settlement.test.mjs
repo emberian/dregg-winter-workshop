@@ -5,9 +5,9 @@ import { checkChange, checkSettlement, waitForProof } from "./kept-settlement.mj
 
 const key = "a".repeat(64), room = "b".repeat(64), root = "c".repeat(64);
 const execution = { room: "venues:" + room, root };
-const before = { key_hex: key, account: null, v2: null, doors_hex: key, studio_hex: key };
+const before = { key_hex: key, account: null, v2: null, boundFrame: { doors: key, studio: key } };
 const after = { key_hex: key, account: { key_hex: key, commitment_hex: root, seq: "7" },
-  v2: { count: 1, dirStateCommit: room }, doors_hex: root, studio_hex: room };
+  v2: { count: 1, dirStateCommit: room }, boundFrame: { doors: root, studio: room } };
 for (const venue of ["directoryV2", "studio", "credentials"]) {
   test(venue + " requires its own update and proof at the shared address", () => {
     const row = { venue, address: key, proofMode: "l1_proof" };

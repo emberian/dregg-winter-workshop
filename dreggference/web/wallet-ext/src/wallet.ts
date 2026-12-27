@@ -225,7 +225,6 @@ export type PageRequest =
   | { method: "scanNotes"; records: readonly Record<string, unknown>[]; scope: string }
   | { method: "syncedNotes"; of: ShieldedAccount; sync?: Resume }
   | { method: "claims"; of: Record<string, unknown> }
-  | { method: "letters"; letters: readonly { number: string; envelope: string }[] }
   | { method: "pieces"; pieces: readonly SeenPiece[] }
   | { method: "requestDisclosure"; about: DisclosureRequest }
   | { method: "credentials" }
@@ -259,7 +258,7 @@ type SignedFor = Record<string, Record<string, string>>;
 /** One page of a site at a time: they share what is stored, and each of them could sign for the same nonce. */
 const alone = <T>(f: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("solana2-one-time-keys", f) as Promise<T> : f();
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", flowReceipt: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", shieldedConsolidate: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", flowReceipt: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", shieldedPay: "spendNotes", shieldedConsolidate: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
   claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes", claimsOrder: "spendNotes", claimsTake: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
@@ -554,11 +553,6 @@ export class Wallet {
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
         return this.claims(r.of);
-      // What is in a link goes to whoever has it, so a site is told of them as it is of notes.
-      case "letters":
-        await this.#allow(origin, "viewNotes");
-        await this.#unlocked(origin);
-        return this.letters(r.letters);
       case "pieces":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
@@ -1165,11 +1159,6 @@ export class Wallet {
     }
     await this.store.set("signed", all);
   }
-
-  /** The wallet asks itself for nothing. */
-  readsLetters(): boolean { return true; }
-  /** The payment links among `letters` that are for this wallet. */
-  async letters(letters: readonly { number: string; envelope: string }[]): Promise<{ number: string; seed: string }[]> { return this.core.call({ letters: { letters } }); }
 
   /** The pieces of the studio among `pieces` that this wallet holds. */
   async pieces(pieces: readonly SeenPiece[]): Promise<Mine[]> { return this.core.call({ pieces: { pieces: pieces.map(({ number, record, envelope }) => ({ number, record, envelope })) } }); }

@@ -785,9 +785,9 @@ impl Journey {
             let gives_up = bought.is_some() != sold.is_some() && alone.get_or_insert_with(Instant::now).elapsed() >= ALONE;
             for (who, (at, owned), asset, wants) in [(&mut *buyer, &buy_owned, NATIVE, bought.is_none()), (&mut seller, &sell_owned, pool_env.amm.asset, sold.is_none())] {
                 if wants && (gives_up || crate::flow_claim::was_in_a_sum(&state, &scope, owned, *at)) {
-                    let (spending, record) = crate::flow_claim::renewal(&scope, (owned, *at), asset, &tree, &who.next_payee())?;
+                    let (spending, [record, rest]) = crate::flow_claim::renewal(&scope, (owned, *at), asset, &tree, &who.next_payee())?;
                     let spend = spending.prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1()).map_err(|e| format!("a renewal: {e:?}"))?;
-                    self.ask("/renew", Some(&json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_record_json(&record) })))?;
+                    self.ask("/renew", Some(&json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_record_json(&record), "rest": wallet_record_json(&rest) })))?;
                     if asset == NATIVE {
                         buyer_note_cm = record.cm;
                     }

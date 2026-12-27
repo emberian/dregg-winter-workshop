@@ -6,10 +6,7 @@ import { LENGTH } from "../../wallet-ext/src/tape.ts";
 import { Reader, hex, unhex } from "../../wallet-ext/src/wire.ts";
 
 const EMPTY = "9fa6220aaa4d0d8dcea93ff9a95d22d25a51df1043a463297fe1c0f7c4b32561";
-const ENTRY = 8 + 50 + 32 + 32 + 8 + 8 + 24 + 32 + 2048;
-const LETTER = 1568 + 16 + 64;
-const outcomes = ["Registered or updated", "Incomplete at expiry", "Malformed upload", "Proof refused",
-  "Already taken", "Owner mismatch or missing name", "Stale record", "Fee spent", "Refused"];
+const outcomes = ["Registered or updated", "Incomplete at expiry", "Already taken", "Fee spent", "Refused"];
 
 export function registrations(data: string) {
   data = data.toLowerCase();
@@ -35,12 +32,15 @@ export function registrations(data: string) {
   if (gone || changed.size) end -= Number(word(end - 1)) + 1;
   const results: { id: string; status: string }[] = [];
   if (end < t) throw new Error("Invalid batch account size");
-  if (end < t + 2 || word(end - 2) !== 0x327269642d717373n) return results; // ssq-dir2
+  if (end < t + 2 || word(end - 2) !== 0x337269642d717373n) return results; // ssq-dir3
   const from = end - 2 - Number(word(end - 1));
   if (from < t) throw new Error("Invalid directory size");
   const r = new Reader(data.slice(from * 16, (end - 2) * 16));
-  r.take(r.u32() * ENTRY);
-  r.take(r.u32() * LETTER);
+  for (let n = r.u32(); n; n--) {
+    const id = r.hex(32), status = outcomes[r.u8()];
+    if (!status) throw new Error("Unknown forced registration outcome");
+    results.push({ id, status });
+  }
   const skipList = (limit: number) => {
     for (let n = r.u32(); n; n--) {
       const length = r.u32();
@@ -48,17 +48,9 @@ export function registrations(data: string) {
       r.take(length);
     }
   };
+  skipList(1 << 20); // operations of names
   skipList(1 << 13); // pieces
   skipList(1 << 17); // door changes
-  for (let n = r.u32(); n; n--) {
-    const id = r.hex(32), status = outcomes[r.u8()];
-    if (!status) throw new Error("Unknown forced registration outcome");
-    results.push({ id, status });
-  }
-  if (r.left >= 8 && data.slice(from * 16 + r.at * 2, from * 16 + r.at * 2 + 16) === "4452474e414d3032") {
-    r.take(8); // DRGNAM02
-    skipList(1 << 20); // v2 transactions
-  }
   if (r.left >= 32 || r.take(r.left).some(Boolean)) throw new Error("Unexpected bytes after directory outcomes");
   return results;
 }

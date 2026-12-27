@@ -4,7 +4,7 @@
 
 use panzk_zkvm::solana_squared::collection::{Book, CollectionKey, Given, Handover, KINDS, NewPiece, STUDIO, Secret, art};
 use solana_squared_node::book::names_of;
-use solana_squared_node::names;
+use solana_squared_node::names::{self, studio_bound};
 
 use super::*;
 
@@ -59,7 +59,8 @@ fn seen(n: &Net) -> Book {
     let record = dsig_solana_wire::wind_out::account(&checked.post_state.0, checked.inbox.0, &mut r).unwrap();
     assert!(r.0.is_empty());
     assert_eq!(record[0], key_of(&unhex(&v["key_hex"]).try_into().unwrap()));
-    let of = oblivious_naming::ledger::state(&unhex(&v["names_hex"]).try_into().unwrap(), &book.state().commitment(), &unhex(&v["doors_hex"]).try_into().unwrap());
+    let part = |k: &str| unhex(&v["boundFrame"][k]).try_into().unwrap();
+    let of = oblivious_naming::ledger::state(&part("directory"), &book.state().commitment(), &part("doors"), &part("config"));
     assert_eq!(record[4], key_of(&of));
     book
 }
@@ -71,30 +72,37 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
     let (artist, friend) = (Holder::new(3), Holder::new(4));
     let secret = |k: u64| Secret { seed: [k, 0x5EED, 0x5EED_0000 + k, 7], settings: 0x47 };
     let made = |k: u64, shown: bool, r: u8| NewPiece::make(&key, &account, k as u8 - 1, &secret(k), shown, &artist.address(r), profile, &[r; 32], [r ^ 0x40; 32]).unwrap();
-    let piece = |g: &Given| MempoolAction::Piece { given_hex: hex::encode(g.to_bytes()), word_proof_hex: None };
-    assert_eq!(ask("GET", &format!("{}/studio", n.gateway), None).unwrap()["account"], Value::Null);
+    // What a batch's proof takes of a mint: the drawing's word proof, which says what the program's proof says.
+    let minted = |k: u64, shown: bool, r: u8| {
+        let p = made(k, shown, r);
+        let word = studio_bound::drawing_guest(p.kind).unwrap().mint(&key, &account, &p, &secret(k), [r ^ 0x2a; 32]).unwrap().to_wire_bytes();
+        (Given::New(Box::new(p)), word)
+    };
+    let piece = |(g, word): &(Given, Vec<u8>)| MempoolAction::Piece { given_hex: hex::encode(g.to_bytes()), word_proof_hex: Some(hex::encode(word)) };
 
     assert!(seen(&n).records.is_empty());
 
     // Neither knows of the other.
-    let given = [made(1, false, 11), made(2, true, 12)].map(|p| Given::New(Box::new(p)));
+    let given = [minted(1, false, 11), minted(2, true, 12)];
     let seeds: Vec<Vec<u8>> = [1, 2].map(|k| secret(k).seed.iter().flat_map(|w| w.to_le_bytes()).collect()).into();
     for g in &given {
         let seq = n.act(|_| piece(g));
         let data = n.served(1, seq).data;
-        assert_eq!(names_of(&data).unwrap().pieces, [g.body()], "whoever has the batch's data has the piece");
-        assert!(seeds.iter().all(|s| ![&data, &g.to_bytes()].iter().any(|b| b.windows(16).any(|w| w == &s[..16]))));
+        assert_eq!(names_of(&data).unwrap().pieces, [g.0.body()], "whoever has the batch's data has the piece");
+        assert!(seeds.iter().all(|s| ![&data, &g.0.to_bytes(), &g.1].iter().any(|b| b.windows(16).any(|w| w == &s[..16]))));
     }
-    assert!(n.refused("the same seed and settings again", |_| piece(&Given::New(Box::new(made(1, true, 13))))).contains("the process has a piece"));
+    assert!(n.refused("the same seed and settings again", |_| piece(&minted(1, true, 13))).contains("the process has a piece"));
     // A new piece whose proof was changed, and one that says another picture's digest than its proof.
-    let new = Given::New(Box::new(made(3, true, 14))).to_bytes();
+    let (new, word) = minted(3, true, 14);
+    let new = new.to_bytes();
+    assert!(n.refused("a piece without the proof that a batch takes", |_| MempoolAction::Piece { given_hex: hex::encode(&new), word_proof_hex: None }).contains("word_proof_hex"));
     let bent = |at: usize| {
         let mut b = new.clone();
         b[at] ^= 1;
-        MempoolAction::Piece { given_hex: hex::encode(b), word_proof_hex: None }
+        MempoolAction::Piece { given_hex: hex::encode(b), word_proof_hex: Some(hex::encode(&word)) }
     };
     assert!(n.refused("a changed proof", |_| bent(new.len() - 200)).contains("the program's proof"));
-    assert!(n.refused("another trait commitment", |_| bent(2 + 2 * 50)).contains("the program's proof"));
+    n.refused("another trait commitment", |_| bent(2 + 2 * 50));
 
     // A stranger has the gateway's address and the committee.
     let book = seen(&n);
@@ -108,7 +116,11 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
     // The artist gives the encrypted one to a friend, who sees it.
     let held = book.envelopes[0].open(&artist.wallet, &artist.pk, &book.records[0]).unwrap();
     assert!(book.envelopes[0].open(&friend.wallet, &friend.pk, &book.records[0]).is_none());
-    let give = |to: &Payee, r: u8| Given::On(Box::new(Handover::make(&key, &account, &[0; 50], 0, &book.records[0], &held, &artist.sk, to, profile, &[r; 32], [r; 32]).unwrap()));
+    let give = |to: &Payee, r: u8| {
+        let h = Handover::make(&key, &account, &[0; 50], 0, &book.records[0], &held, &artist.sk, to, profile, &[r; 32], [r; 32]).unwrap();
+        let word = studio_bound::move_word_guest().unwrap().handover(&key, &account, &h, &held, &artist.sk, [r ^ 0x2a; 32]).unwrap().proof.to_wire_bytes();
+        (Given::On(Box::new(h)), word)
+    };
     n.act(|_| piece(&give(&friend.address(1), 21)));
     let now = seen(&n);
     let theirs = now.envelopes[0].open(&friend.wallet, &friend.pk, &now.records[0]).unwrap();

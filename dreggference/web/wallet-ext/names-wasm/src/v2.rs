@@ -80,6 +80,17 @@ pub(super) struct BoundFrameInput {
     meta_slot: String,
     mail_count: String,
     grace_slots: String,
+    treasury: String,
+    lamports: String,
+    slots: String,
+}
+
+/// What a lease costs, as the account's key has it.
+struct Terms {
+    treasury: [u8; 32],
+    price: u64,
+    max_term: u64,
+    grace_slots: u64,
 }
 
 type Root = [u64; 4];
@@ -167,20 +178,19 @@ impl BoundFrameInput {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn verify_terms(
         &self,
         state: &[u8; 32],
         scope: &[u8; 32],
         pre: &[u8],
         top: &[u8; 50],
-        treasury: &[u8; 32],
-        price: u64,
-        max_term: u64,
         params: &ToprfPublicParams,
         params_blob: &[u8],
-    ) -> Result<(u64, [u8; 50]), String> {
+    ) -> Result<(Terms, [u8; 50]), String> {
         self.verify_frame(state)?;
+        let treasury = bytes::<32>("treasury", &self.treasury)?;
+        let price: u64 = self.lamports.parse().map_err(|_| BAD)?;
+        let max_term: u64 = self.slots.parse().map_err(|_| BAD)?;
         if pre.len() != 397 || !pre.starts_with(b"DRGDIR/STATE/v3") || pre[313..331] != [0u8; 18] {
             return Err(BAD.into());
         }
@@ -223,29 +233,22 @@ impl BoundFrameInput {
         let expected_dir_auth = chain_roots(&[
             commit_d50(top),
             commit_d50(&home),
-            words32(treasury),
+            words32(&treasury),
             [price, max_term, grace_slots, 0],
             roster,
         ]);
         if expected_dir_auth != Self::root("dirAuthority", &self.dir_authority)? {
             return Err(BAD.into());
         }
-        Ok((grace_slots, dir_commit))
+        Ok((Terms { treasury, price, max_term, grace_slots }, dir_commit))
     }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(super) enum Call {
-    Terms {
-        instance: String,
-        letters_chain: String,
-        v2: Value,
-        #[serde(default)]
-        bound_frame: Option<BoundFrameInput>,
-        #[serde(default)]
-        state: Option<String>,
-    },
+    /// Take the committee, the blob, and what a lease costs. `v2` is what the node says of the directory, and `bound_frame` opens the state that [`super::Call::Root`] took.
+    Terms { v2: Value, bound_frame: BoundFrameInput },
     Ticket { random: String, seats: Vec<u16> },
     Begin(BeginInput),
     Issue { random: String },
@@ -297,6 +300,16 @@ enum Step {
     Asked(Ready, Asked),
 }
 
+/// A handle that a look-up came to the end of.
+pub(super) struct Seen {
+    pub name_key: [u8; 50],
+    pub handle: String,
+    /// Whose it is, and the number of their record. `None`: nobody has it.
+    pub owner: Option<([u8; 32], u64)>,
+    /// The slot of the directory that says so.
+    pub slot: u64,
+}
+
 #[derive(Clone, Debug)]
 struct BoundPin {
     scope: [u8; 32],
@@ -310,6 +323,7 @@ pub(super) struct Reader {
     step: Option<Box<Step>>,
     records: Option<Records>,
     bound: Option<BoundPin>,
+    pub(super) seen: Option<Seen>,
     /// N1: highest certified `preimage` slot seen per directory scope on bound networks;
     /// kept across `Cancel` and new `Root` calls so a dishonest node cannot roll back to an older certified owner.
     bound_slots: std::collections::BTreeMap<[u8; 32], u64>,
@@ -329,20 +343,18 @@ impl Reader {
         self.bound = Some(BoundPin { scope, state, dir_commit: keep });
     }
 
-    pub(super) fn clear_bound(&mut self) {
-        self.bound = None;
-    }
-
     pub(super) fn call(&mut self, call: Call, blob: &[u8]) -> Result<Answer, String> {
         let mut turn = Self {
             step: self.step.take(),
             records: self.records.take(),
             bound: self.bound.clone(),
             bound_slots: self.bound_slots.clone(),
+            seen: None,
         };
         let result = turn.advance(call, blob)?;
         self.bound = turn.bound;
         self.bound_slots = turn.bound_slots;
+        self.seen = turn.seen;
         if turn.step.is_some() {
             self.step = turn.step;
             self.records = turn.records;
@@ -357,50 +369,27 @@ impl Reader {
                 self.records = None;
                 Ok(status("closed", vec![]))
             }
-            Call::Terms { instance, letters_chain, v2, bound_frame, state } => {
-                // letters_chain (or bound_frame -> Frame::commitment()) has already been
-                // opened against the certified account via Desk::Root. Never read fees from mirror JSON.
-                let scope = ledger::scope(&bytes("instance",&instance)?);
-                if self.bound.is_some() && bound_frame.is_none() {
-                    return Err(BAD.into());
-                }
+            Call::Terms { v2, bound_frame } => {
+                // Every term here is one that the account commits to. Never read fees from mirror JSON.
+                let Some(BoundPin { scope, state, .. }) = self.bound.clone() else { return Err(ORDER.into()) };
                 let field = |s: &str| hex::decode(v2[s].as_str().ok_or(BAD)?).map_err(|_| BAD);
-                let take = |s: &str| -> Result<[u8;32], &str> { field(s)?.try_into().map_err(|_|BAD) };
-                let root = oblivious_naming::DirectoryRoot::from_bytes(&field("root")?).ok_or(BAD)?;
                 let pre = field("preimage")?;
-                let terms = field("terms")?;
-                let top = bytes("committee",v2["toprfKeyCommit"].as_str().ok_or(BAD)?)?;
-                if pre.len()!=397 || !pre.starts_with(b"DRGDIR/STATE/v3") || pre[215..265] != top
-                    || take("scope")? != scope || root.directory_scope != scope || terms.len()!=65
-                    || ledger::directory_binding(&scope,&take("mail")?,&take("chain")?,&dir_hash(&[&pre]),
-                        &take("snapshot")?,&root,Some(&terms)) != bytes::<32>("letters",&letters_chain)? { return Err(BAD.into()); }
-                let p = ToprfPublicParams::from_pinned_bytes(blob,&top).filter(|p| p.certifies()).ok_or(BAD)?;
-                let num_u64 = |i:usize| u64::from_le_bytes(terms[i..i+8].try_into().unwrap());
-                let treasury: [u8; 32] = terms[17..49].try_into().unwrap();
-                let price = num_u64(49);
-                let max_term = num_u64(57);
-                let is_bound = bound_frame.is_some();
-                let grace_slots = if let Some(bf) = bound_frame {
-                    let st = bytes::<32>("state", state.as_deref().ok_or(BAD)?)?;
-                    if let Some(existing) = &self.bound {
-                        if existing.scope != scope || existing.state != st {
-                            return Err(BAD.into());
-                        }
-                    }
-                    let pre_slot = u64::from_le_bytes(pre[381..389].try_into().unwrap());
-                    if num_u64(8) != pre_slot { return Err(BAD.into()); }
-                    let (grace, dir_commit) = bf.verify_terms(&st, &scope, &pre, &top, &treasury, price, max_term, &p, blob)?;
-                    if self.bound_slots.get(&scope).is_some_and(|&high| pre_slot < high) {
-                        return Err("The node shows an older directory of names than it did before.".into());
-                    }
-                    self.bound_slots.insert(scope, pre_slot);
-                    self.bound = Some(BoundPin { scope, state: st, dir_commit: Some(dir_commit) });
-                    grace
-                } else { 0 };
-                Ok((json!({"committee":hex::encode(top),"threshold":p.threshold(),"total":p.total_seats(),
-                    "slot":num_u64(8).to_string(),"nextSlot":num_u64(0).to_string(),"web":terms[16]==1,
-                    "treasury":hex::encode(treasury),"lamports":price.to_string(),"slots":max_term.to_string(),
-                    "graceSlots":grace_slots.to_string(),"bound":is_bound}),vec![]))
+                let top = bytes("committee", v2["toprfKeyCommit"].as_str().ok_or(BAD)?)?;
+                if pre.len() != 397 || pre[215..265] != top || field("scope")? != scope { return Err(BAD.into()); }
+                let p = ToprfPublicParams::from_pinned_bytes(blob, &top).filter(|p| p.certifies()).ok_or(BAD)?;
+                let number = |v: &Value| v.as_str().map_or_else(|| v.as_u64(), |s| s.parse().ok()).ok_or(BAD);
+                let (terms, dir_commit) = bound_frame.verify_terms(&state, &scope, &pre, &top, &p, blob)?;
+                let slot = u64::from_le_bytes(pre[381..389].try_into().unwrap());
+                if self.bound_slots.get(&scope).is_some_and(|&high| slot < high) {
+                    return Err("The node shows an older directory of names than it did before.".into());
+                }
+                self.bound_slots.insert(scope, slot);
+                self.bound = Some(BoundPin { scope, state, dir_commit: Some(dir_commit) });
+                Ok((json!({
+                    "committee": hex::encode(top), "threshold": p.threshold(), "total": p.total_seats(),
+                    "slot": slot.to_string(), "nextSlot": number(&v2["nextSlot"])?.to_string(), "web": v2["web"] == true,
+                    "treasury": hex::encode(terms.treasury), "lamports": terms.price.to_string(), "slots": terms.max_term.to_string(), "graceSlots": terms.grace_slots.to_string(),
+                }), vec![]))
             }
             Call::Ticket { random, seats } => {
                 let seed = Zeroizing::new(bytes("owner randomness",&Zeroizing::new(random))?);
@@ -423,13 +412,10 @@ impl Reader {
                         return Err(BAD.into());
                     }
                     let recs = Records::read(blob, &bytes("snapshot", &pin)?, &scope).ok_or(BAD)?;
-                    if let Some(bound) = &self.bound {
-                        // W1(a): on a bound network, require verified Call::Terms and tie the
-                        // snapshot's directory preimage directly to the L1-certified Frame commitment.
-                        let certified = bound.dir_commit.filter(|_| bound.scope == scope).ok_or(BAD)?;
-                        if !recs.matches_account(&certified) {
-                            return Err(BAD.into());
-                        }
+                    // The records are of the directory that the account commits to, which `Call::Terms` has opened.
+                    let certified = self.bound.as_ref().filter(|b| b.scope == scope).and_then(|b| b.dir_commit).ok_or(BAD)?;
+                    if !recs.matches_account(&certified) {
+                        return Err(BAD.into());
                     }
                     self.records = Some(recs);
                 } else if committee.is_none() && !blob.is_empty() {
@@ -533,10 +519,19 @@ impl Reader {
             }
             Call::Finish => {
                 let Step::Asked(ready, query) = *self.step.take().ok_or(ORDER)? else { return Err(ORDER.into()) };
-                match query.finish(blob).map_err(|_| BAD)? {
-                    None => Ok(status("absent", vec![])),
-                    Some(row) => ready.open(&row, true),
-                }
+                let slot = self.bound_slots.get(&ready.target.scope).copied().unwrap_or(0);
+                let handle = ready.evaluation.as_ref().filter(|_| ready.target.mode == 2).map(|e| e.handle.to_string());
+                let name_key = ready.name_key;
+                let row = query.finish(blob).map_err(|_| BAD)?;
+                let (answer, owner) = match row {
+                    None => (status("absent", vec![]), None),
+                    Some(row) => {
+                        let (v, owner) = ready.open(&row, true)?;
+                        ((v, vec![]), Some(owner))
+                    }
+                };
+                self.seen = handle.map(|handle| Seen { name_key, handle, owner, slot });
+                Ok(answer)
             }
             Call::Register => {
                 let Step::Ready(ready) = *self.step.take().ok_or(ORDER)? else { return Err(ORDER.into()) };
@@ -572,14 +567,15 @@ impl Reader {
                 if self.records.is_some() {
                     return Err(ORDER.into());
                 }
-                ready.open(blob, false)
+                Ok((ready.open(blob, false)?.0, vec![]))
             }
         }
     }
 }
 
 impl Ready {
-    fn open(self, b: &[u8], pinned: bool) -> Result<Answer, String> {
+    /// What the record says, whose it is, and its number.
+    fn open(self, b: &[u8], pinned: bool) -> Result<(Value, ([u8; 32], u64)), String> {
         let (row, blob) = b.split_at_checked(COMPACT_RECORD_ROW_BYTES).ok_or(BAD)?;
         let h = CompactRecordHeaderRow::from_bytes(row).map_err(|_| BAD)?;
         let t = self.target;
@@ -598,12 +594,19 @@ impl Ready {
             RoutedCapSlot::ExternalChainVoucher { chain_id: 501, scheme_tag, external_addr, .. } if *scheme_tag == scheme => Some(hex::encode(external_addr)),
             _ => None,
         });
+        let payment = rec.slots.iter().find_map(|s| match s {
+            RoutedCapSlot::ShieldedPay { address, .. } => Some(hex::encode(address.0)),
+            _ => None,
+        });
         Ok((
             json!({ "step": "opened", "pinned": pinned, "principal": hex::encode(rec.principal_pin),
             "sequence": rec.record_seq.to_string(), "expiry": h.lease_expiry.to_string(),
             "solana": voucher(1), "account": voucher(2),
+            "payment": payment,
+            // What somebody calls themselves is said only of a record that the directory has.
+            "edgeLabel": rec.edge_label.as_ref().filter(|_| pinned),
             "routes": slots, "endpoint": endpoint }),
-            vec![],
+            (rec.principal_pin, rec.record_seq),
         ))
     }
 }
@@ -616,8 +619,8 @@ fn select(rec: &LivingPrincipalRecord, route: &str) -> Result<Value, String> {
     let slot = rec.find_slot(&key).ok_or("This record has no such route.")?;
     use RoutedCapSlot::*;
     Ok(match slot {
-        ShieldedPay { mlkem1024_ek_digest, fmd_detect_tag, pool_home } => json!({
-            "keyDigest": hex::encode(mlkem1024_ek_digest), "detectionTag": hex::encode(fmd_detect_tag), "pool": hex::encode(pool_home) }),
+        ShieldedPay { address, fmd_detect_tag, pool_home } => json!({
+            "address": hex::encode(address.0), "detectionTag": hex::encode(fmd_detect_tag), "pool": hex::encode(pool_home) }),
         WalletAuthority { charter_home, charter_digest } => json!({
             "charter": hex::encode(charter_home), "digest": hex::encode(charter_digest) }),
         ExternalChainVoucher { chain_id, scheme_tag, external_addr, vk_digest } => json!({
@@ -762,12 +765,8 @@ fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String>
                 .expect("24 bytes"),
         };
 
-        let mlkem1024_ek_digest = dsig_realcrypto::sha256::sha256(&job.payment);
-        let fmd_detect_tag: [u8; 32] =
-            crate::bushel_host::digest50(b"solana-squared.fmd-detect-tag/v1", &[&job.scope, &job.payment])[..32]
-                .try_into()
-                .expect("32 bytes");
-        let mut slots = vec![RoutedCapSlot::ShieldedPay { mlkem1024_ek_digest, fmd_detect_tag, pool_home }];
+        // The wallet gives no detection key to a mirror, so there is none to name.
+        let mut slots = vec![RoutedCapSlot::ShieldedPay { address: Box::new(oblivious_naming::PaymentAddress(job.payment)), fmd_detect_tag: [0; 32], pool_home }];
         if job.solana != [0u8; 32] {
             slots.push(RoutedCapSlot::ExternalChainVoucher {
                 chain_id: 501,
@@ -860,28 +859,7 @@ fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String>
         } else {
             None
         };
-        let lease = if let Some(att) = attestation.as_deref() {
-            // Match the tagged struct field order of names::v2::Op.
-            #[derive(serde::Serialize)]
-            struct Register<'a> {
-                op: &'static str,
-                record: String,
-                signature: String,
-                attestation: &'a str,
-            }
-            let op = Register {
-                op: "register",
-                record: hex::encode(&sealed),
-                signature: hex::encode(&wire_sig),
-                attestation: att,
-            };
-            let mut raw = b"DRGNAM02".to_vec();
-            raw.extend(serde_json::to_vec(&op).map_err(|_| BAD)?);
-            let (id, parts) = oblivious_naming::forced::lease_upload(&raw).ok_or(BAD)?;
-            Some(json!({ "id": hex::encode(id), "parts": parts.iter().map(hex::encode).collect::<Vec<_>>() }))
-        } else { None };
         serde_json::to_vec(&json!({
-            "leaseUpload": lease,
             "attestation": attestation,
             "statement": hex::encode(statement),
             "webTag": evaluation.and_then(|e| e.web_tag).map(hex::encode),

@@ -144,7 +144,7 @@ function State(p: { chain: Chain; of: Thing }) {
         }</Show>
         <Show when={a.dues.length}><Table head={["Recipient", ["Amount", "n"], "How"]} rows={a.dues.map(d => [<Who of={d.to} />, sol(d.lamports), WAYS[d.way] ?? d.way])} /></Show></>;
     }
-    case "directory": return <Readings of={[...(t.names ? [["Names taken", count(t.names.names)], ["Sealed payment links", count(BigInt(t.names.letters))]] as Fact[] : []),
+    case "directory": return <Readings of={[...(t.names ? [["Names taken", count(t.names.v2?.count ?? 0)]] as Fact[] : []),
       ...(t.studio ? [["Pieces minted", t.studio.room === undefined ? count(t.studio.pieces) : `${count(t.studio.pieces)} of ${count(t.studio.room)}`]] as Fact[] : [])]} />;
     case "devices": {
       const p = t.of.terms;

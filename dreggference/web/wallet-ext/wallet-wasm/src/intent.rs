@@ -451,6 +451,7 @@ choice! {
         ShieldedExit(Box<spend::Exit>),
         ReverseOrder(Box<crate::outbound::Reverse>),
         ShieldedRenew(Box<spend::Renew>),
+        ShieldedPay(Box<spend::Pay>),
         ShieldedConsolidate(Box<spend::Consolidate>),
         Update(Box<Update>),
         Name(Box<Name>),
@@ -991,6 +992,7 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::ShieldedExit(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ReverseOrder(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedRenew(x) => x.plan(pins, me, notes).map(of_plan),
+        Request::ShieldedPay(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedConsolidate(x) => x.plan(pins, me, notes).map(|mut p| Read {
             title: p.title.into(),
             effects: std::mem::take(&mut p.effects),

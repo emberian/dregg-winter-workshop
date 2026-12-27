@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Handles of a Solana² ledger, in a browser.
 //!
-//! * [`prove`] makes a registration of the job that `wallet.wasm` leaves when its user has approved a name. The job has the name's secret, so it gets an instance of its own.
-//! * [`Desk`] looks names up, by the whole directory or by private queries, against the state of the directory's account, which `wallet.wasm` has checked under a
-//!   certified header. A fresh private note reader takes a single epoch detection seed in a zeroized binary job.
+//! * [`prove`] signs the record of the job that `wallet.wasm` leaves when its user has approved a name. The job has the name's secret, so it gets an instance of its own.
+//! * [`Desk`] looks names up by private queries, against the state of the directory's account, which `wallet.wasm` has checked under a certified header, and keeps what the user calls people.
+//!   A fresh private note reader takes a single epoch detection seed in a zeroized binary job.
 //!
 //! The module imports four calls of a GPU, which take numbers and give numbers (`dreggference/web/webgpu-prover`): what it is given it can send nowhere. A request is JSON beside one blob of bytes, and so is an answer.
 
@@ -29,14 +29,9 @@ use mirror_engine::{Asset, Digest, Key, NATIVE, step};
 #[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/shielded_note.rs"]
 pub mod shielded_note;
 
-use dsig_binfield::BinZkProfile;
-use oblivious_naming::job::Job;
 use oblivious_naming::ledger;
-use oblivious_naming::remote::{Halfway, Pending, Reader, Tables};
-use oblivious_naming::{
-    DirectoryRoot, NamingError, ObliviousLookupResult, PetnameBook, PetnameError, ResolvedNameRecord, WholeDirectory, ZeroRevealProofBackend, ZeroRevealTx, mail,
-};
-use serde::{Deserialize, Serialize};
+use oblivious_naming::{NamingError, PetnameBook, PetnameError};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[cfg(target_arch = "wasm32")]
@@ -50,17 +45,9 @@ fn no_randomness(_: &mut [u8]) -> Result<(), getrandom_02::Error> {
     Err(getrandom_02::Error::UNSUPPORTED)
 }
 
-/// The transaction of `job`, checked as a member of the committee checks it: `ZeroRevealTx::to_bytes`,
-/// or a signed directory v2 registration/update JSON payload when `job` begins with [`v2::REGISTER_JOB_TAG`].
+/// The signed record of `job` ([`v2::REGISTER_JOB_TAG`]).
 pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
-    if let Some(body) = job.strip_prefix(v2::REGISTER_JOB_TAG) {
-        return v2::prove_register(body);
-    }
-    let job = Job::from_bytes(job).ok_or("Not a name to register.")?;
-    let by = ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128);
-    let tx = ZeroRevealTx::of_job(&job, by).map_err(|e| format!("The name was not proved: {}.", said(&e)))?;
-    oblivious_naming::verify_zero_reveal_action(&tx.statement, &tx.proof, &[by]).map_err(|_| "The proof does not check. Nothing was sent.")?;
-    Ok(tx.to_bytes())
+    v2::prove_register(job.strip_prefix(v2::REGISTER_JOB_TAG).ok_or("Not a name to register.")?)
 }
 
 /// What went wrong, for whoever typed the name.
@@ -96,28 +83,8 @@ enum Call {
     Mirror(Value),
     NoteRead { pin: String, random: String, width: usize, picks: [usize; oblivious_naming::remote::notes::READS] },
     NoteFinish,
-    /// Take the directory's root: `state` is the state of the ledger's account `account`, as the caller has checked it under a header, and beside the root it is of the letters'
-    /// chain and number, of the studio's commitment and of the digest of the doors that take a credential.
+    /// Take the state of the directory's account, as the caller has checked it under a header, with what the node says that it commits to.
     Root(DirectoryRootInput),
-    /// Take all of the directory in: the blob.
-    Whole,
-    /// Look a name up in it.
-    Find { name: String },
-    /// Take the tables in for private queries: the blob.
-    Tables,
-    /// Make keys for them, of 32 random bytes; the answer's blob goes to `/names/key`.
-    Keys { random: String },
-    /// Begin a look-up; the answer's blob is the first query.
-    Ask { name: String },
-    /// The first reply is the blob, and the answer's the second query.
-    Record,
-    /// The second reply is the blob.
-    Finish,
-    /// Whether the keys are good for another look-up, and whether it is only that they made all they may.
-    Good,
-    Spent,
-    /// Seal a payment link to a payment address.
-    Seal { to: String, seed: String, random: String },
     // --- The book ---
     /// Read the book: the blob, empty for a new one, and its digest.
     Book { digest: Option<String> },
@@ -129,99 +96,49 @@ enum Call {
     Pins,
 }
 
-/// Node-supplied directory root pointers verified against the certified ledger account.
-/// Unknown future node fields (such as `proofMode` or extra metadata) are ignored, while
-/// every required field remains strictly checked.
+/// What the node says of a field is ignored where this does not name it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DirectoryRootInput {
-    root: String,
-    letters_chain: String,
-    letters: String,
-    studio: String,
-    doors: String,
     account: String,
     state: String,
     instance: String,
-    #[serde(default)]
-    bound_frame: Option<v2::BoundFrameInput>,
-}
-
-/// What a name says.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Found {
-    name: String,
-    /// The account on the ledger, the address on Solana, and the payment address.
-    account: Option<String>,
-    solana: Option<String>,
-    payment: Option<String>,
-    owner: String,
-    changes: String,
-    /// What the user calls them, and what is wrong with the pin if anything is.
-    petname: Option<String>,
-    warning: Option<String>,
+    bound_frame: v2::BoundFrameInput,
 }
 
 fn bytes<const N: usize>(what: &str, h: &str) -> Result<[u8; N], String> {
     hex::decode(h).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| format!("{what} is not {N} bytes in hex"))
 }
 
-enum Asking {
-    First(Pending),
-    Second(Halfway),
-}
-
 #[derive(Default)]
 pub struct Desk {
     v2: v2::Reader,
     notes: Option<oblivious_naming::remote::notes::NoteRead>,
-    root: Option<DirectoryRoot>,
-    whole: Option<WholeDirectory>,
-    tables: Option<Tables>,
-    reader: Option<Reader>,
-    asking: Option<Asking>,
-    found: Option<ResolvedNameRecord>,
+    /// The handle that was looked up last, and who has it.
+    found: Option<v2::Seen>,
     book: PetnameBook,
 }
 
 type Answer = (Value, Vec<u8>);
 
 impl Desk {
-    fn here(&self) -> Result<&DirectoryRoot, String> {
-        self.root.as_ref().ok_or_else(|| "There is no directory yet.".into())
-    }
-
-    fn told(&mut self, r: Result<ObliviousLookupResult, NamingError>) -> Result<Answer, String> {
+    /// What a look-up has found, with what the user calls them.
+    fn told(&mut self, mut v: Value, seen: v2::Seen) -> Result<Value, String> {
         self.found = None;
-        match r {
+        let Some((owner, seq)) = seen.owner else {
             // No name ever leaves the directory.
-            Ok(ObliviousLookupResult::NotFound(gap)) => match self.book.entries().find(|p| p.pinned_name_key == gap.name_key) {
+            return match self.book.entries().find(|p| p.pinned_name_key == seen.name_key) {
                 Some(p) => Err(format!("You saved this name as “{}”, and the node shows a directory without it.", p.display_petname)),
-                None => Ok((Value::Null, vec![])),
-            },
-            Ok(ObliviousLookupResult::Found(r)) => {
-                let epoch = self.here()?.epoch;
-                let (petname, warning) = match self.book.verify_resolved_and_advance(&r.canonical_name, &r, epoch) {
-                    Ok(p) => (p.map(|p| p.display_petname.clone()), None),
-                    Err(e) => (None, Some(said_of_pin(&e))),
-                };
-                let e = r.record.solana2;
-                let found = Found {
-                    name: r.canonical_name.clone(),
-                    account: e.map(|e| hex::encode(e.account)),
-                    solana: e.map(|e| hex::encode(e.solana)),
-                    payment: r.record.payment_address().map(|a| hex::encode(a.0)),
-                    owner: hex::encode(r.owner_auth_root),
-                    changes: r.record.record_seq.to_string(),
-                    petname,
-                    warning,
-                };
-                self.found = Some(r);
-                Ok((json!(found), vec![]))
-            }
-            Err(e) => Err(said(&e)),
-        }
+                None => Ok(v),
+            };
+        };
+        let (petname, warning) = match self.book.verify_and_advance(&seen.name_key, &owner, seq, seen.slot) {
+            Ok(p) => (p.map(|p| p.display_petname.clone()), None),
+            Err(e) => (None, Some(said_of_pin(&e))),
+        };
+        (v["petname"], v["warning"]) = (json!(petname), json!(warning));
+        self.found = Some(seen);
+        Ok(v)
     }
 
     fn pins(&self) -> Result<Answer, String> {
@@ -250,82 +167,21 @@ impl Desk {
                 let read = self.notes.take().ok_or("No private read is pending.")?;
                 Ok((Value::Null, read.finish(blob).map_err(|e| said(&e))?.concat()))
             }
-            Call::V2(call) => self.v2.call(call, blob),
-            Call::Root(DirectoryRootInput { root, letters_chain, letters, studio, doors, account, state, instance, bound_frame }) => {
+            Call::V2(call) => {
+                let (v, b) = self.v2.call(call, blob)?;
+                Ok((match self.v2.seen.take() {
+                    Some(seen) => self.told(v, seen)?,
+                    None => v,
+                }, b))
+            }
+            Call::Root(DirectoryRootInput { account, state, instance, bound_frame }) => {
                 let lies = "The node's directory of names is not the ledger's.";
-                let scope = ledger::scope(&bytes("the instance", &instance)?);
-                if bytes::<32>("the account", &account)? != ledger::ACCOUNT {
+                let state = bytes::<32>("the state", &state)?;
+                if bytes::<32>("the account", &account)? != ledger::ACCOUNT || bound_frame.verify_frame(&state).is_err() {
                     return Err(lies.into());
                 }
-                let state_bytes = bytes::<32>("the state", &state)?;
-                if let Some(bf) = bound_frame {
-                    bf.verify_frame(&state_bytes).map_err(|_| lies)?;
-                    // W1(b): on a bound network `root` / `letters_chain` are not in the account's
-                    // commitment; clear any legacy root so `/names/whole` and v1 PIR cannot run.
-                    (self.root, self.whole, self.tables, self.asking) = (None, None, None, None);
-                    self.v2.set_bound(scope, state_bytes);
-                    return Ok((json!({ "epoch": "0", "root": hex::encode(state_bytes), "bound": true, "whole": false, "tables": false }), vec![]));
-                }
-                self.v2.clear_bound();
-                let r = hex::decode(root).ok().and_then(|b| DirectoryRoot::from_bytes(&b)).filter(|r| r.depth == ledger::DEPTH).ok_or(lies)?;
-                if r.directory_scope != scope {
-                    return Err("The directory is another ledger's.".into());
-                }
-                let sent = letters.parse::<u64>().map_err(|_| lies)?;
-                let names = ledger::names(&r, &bytes("the letters' chain", &letters_chain)?, sent);
-                let of = ledger::state(&names, &bytes("the studio's commitment", &studio)?, &bytes("the doors' digest", &doors)?);
-                if state_bytes != of {
-                    return Err(lies.into());
-                }
-                // A header that was certified long ago is certified still.
-                if self.root.is_some_and(|was| was.directory_scope == r.directory_scope && was.epoch > r.epoch) {
-                    return Err("The node shows an older directory of names than it did before.".into());
-                }
-                if self.root != Some(r) {
-                    (self.root, self.whole, self.tables, self.asking) = (Some(r), None, None, None);
-                }
-                Ok((json!({ "epoch": r.epoch.to_string(), "root": hex::encode(r.root_digest), "whole": self.whole.is_some(), "tables": self.tables.is_some() }), vec![]))
-            }
-            Call::Whole => {
-                self.whole = Some(WholeDirectory::read(blob, self.here()?).map_err(|e| said(&e))?);
+                self.v2.set_bound(ledger::scope(&bytes("the instance", &instance)?), state);
                 none
-            }
-            Call::Find { name } => {
-                let r = self.whole.as_ref().ok_or("There is no directory yet.")?.lookup(&name);
-                self.told(r)
-            }
-            Call::Tables => {
-                self.tables = Some(Tables::from_bytes(blob, self.here()?).map_err(|e| said(&e))?);
-                none
-            }
-            Call::Keys { random } => {
-                let r = Reader::new(&self.here()?.directory_scope, &bytes("the randomness", &random)?).map_err(|e| said(&e))?;
-                let key = r.key();
-                self.reader = Some(r);
-                Ok((Value::Null, key))
-            }
-            Call::Good => Ok((json!(self.reader.as_ref().is_some_and(Reader::is_good)), vec![])),
-            Call::Spent => Ok((json!(self.reader.as_ref().is_some_and(Reader::is_spent)), vec![])),
-            Call::Ask { name } => {
-                let (Some(r), Some(t)) = (self.reader.as_mut(), self.tables.as_ref()) else { return Err("There are no tables yet.".into()) };
-                let (q, p) = r.begin(t, &name).map_err(|e| said(&e))?;
-                self.asking = Some(Asking::First(p));
-                Ok((Value::Null, q))
-            }
-            Call::Record => {
-                let (Some(r), Some(t), Some(Asking::First(p))) = (self.reader.as_mut(), self.tables.as_ref(), self.asking.take()) else { return Err("Nothing was asked.".into()) };
-                let (q, h) = r.record(t, p, blob).map_err(|e| said(&e))?;
-                self.asking = Some(Asking::Second(h));
-                Ok((Value::Null, q))
-            }
-            Call::Finish => {
-                let (Some(r), Some(t), Some(Asking::Second(h))) = (self.reader.as_mut(), self.tables.as_ref(), self.asking.take()) else { return Err("Nothing was asked.".into()) };
-                let found = r.finish(t, h, blob);
-                self.told(found)
-            }
-            Call::Seal { to, seed, random } => {
-                let to = oblivious_naming::PaymentAddress(hex::decode(to).ok().and_then(|b| b.try_into().ok()).ok_or("Not a payment address.")?);
-                Ok((Value::Null, mail::seal(&to, &bytes("the seed", &seed)?, &bytes("the randomness", &random)?)?))
             }
             Call::Book { digest } => {
                 self.book = match digest {
@@ -336,7 +192,8 @@ impl Desk {
             }
             Call::Pin { petname } => {
                 let r = self.found.as_ref().ok_or("Look the name up first.")?;
-                self.book.pin_from_resolved(&petname, r).map_err(|e| said_of_pin(&e))?;
+                let (owner, seq) = r.owner.ok_or("Look the name up first.")?;
+                self.book.pin_petname(&petname, owner, r.name_key, Some(r.handle.clone()), seq).map_err(|e| said_of_pin(&e))?;
                 self.pins()
             }
             Call::Repin { petname } => {
@@ -345,7 +202,8 @@ impl Desk {
                 if !same {
                     return Err("You saved another name under that.".into());
                 }
-                self.book.confirm_owner_rotation(&petname, r.owner_auth_root, r.record.record_seq).map_err(|e| said_of_pin(&e))?;
+                let (owner, seq) = r.owner.ok_or("Look the name up first.")?;
+                self.book.confirm_owner_rotation(&petname, owner, seq).map_err(|e| said_of_pin(&e))?;
                 self.pins()
             }
             Call::Unpin { petname } => {

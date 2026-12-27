@@ -335,6 +335,12 @@ solana-squared refill --dir <net> --funder-key <its key> --producer-hours 18 --m
 
 The purse controls which fees the operator volunteers to pay. Monitor the oldest queued entry and the [reference and force windows](#when-the-inbox-falls-behind) independently.
 
+## The directory of names
+
+`keygen` makes it with the network. The key that names are looked up under is dealt in shares to the first members, in `keys/directory/`, and `keys/directory-setup.json` has the directory's terms, signed by the network's authority. The first producer (`directory_setup` in its TOML file) puts them on the ledger when it starts, and names can be registered once that batch is certified. Leases are paid to `keys/directory-treasury.key`.
+
+The light client asks the members for their shares at the loopback addresses in `keys/directory/gateway/names-v2/seats.json`, with the network's `auth_token`. A member that serves an address outside of its machine starts and answers no look-up, and `deploy-systemd` takes no share to a host. So on several machines a global name (`@name`) can be neither registered nor looked up yet. Scoped names need no committee and work there.
+
 ## Follow other chains
 
 A market can read a price in the state of Ethereum, of Base, of Robinhood Chain or of Solana. The network follows those that `network.toml` names. It is the same for every node and is there from the beginning:
@@ -448,7 +454,7 @@ all_sockets = 500
 * **When a node is away.** The front looks at `node` and at each of `others` twice a second. While `node` does not answer, is not ready, or shows fewer batches than a visitor was already shown, the next one in the list is asked. So any one of them may stop or be restarted, and the site goes on. Without `others` the site is away whenever `node` is.
   * An action that found nobody goes to the next. One that a node had and did not answer goes to the next, byte for byte, only if the ledger takes it once: a payment, a change of key, a shield, a new account, a sealed envelope, an exit, a renewal or a merge of notes, a private order without a keeper's opening, and its collection. If that one refuses it, or if it is anything else, its sender hears [`it may have run`](http-api.md#act) and never that it was refused.
   * **What the others see.** They get what visitors ask and send as `node` does, and like it no visitor's address. Name only nodes that you would name as `node`. A quote, an order with its opening for a keeper, private look-ups of names, and what the issuer of credentials does go to `node` alone, which gives the order and its opening to every producer where there are many, and wait until it is back. A wallet checks what the others say as it checks what `node` says.
-  * A producer keeps the last 64 batches, and no letters to names or proofs of studio pieces. While every light client is away, older batches and those are not to be had.
+  * A producer keeps the last 64 batches, and no proofs of studio pieces. While every light client is away, older batches and those are not to be had.
   * The light client finds the producers in `network.toml` and does the same with them. That needs no setting.
   * Provers outside and members who are not the operator still come by `sequencer` alone.
 * **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes `others`, a `faucet`, a `solana`, a `follower`, a `web_root` and `[also.limits]` of its own. Its page is at `/<a word>/` and its node at `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. A wallet signs what the nodes of its own commit take: a network whose nodes are of another commit than the first one's has the web app of that commit in its `web_root`. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: the shielded token faucet is distinct from the service that funds a public account.

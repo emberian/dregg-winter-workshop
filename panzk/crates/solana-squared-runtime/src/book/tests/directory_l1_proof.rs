@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Cut 3 runtime proof-settlement tests for `directoryV2` under `L1ZkProof`:
-//! - Direct L2 atomic 2-leg `lease_payment` (`F2`/`F3`/`F4`/`F6` + `P1`–`P4`);
-//! - `Book::seal_with_bound` -> `DirectoryEditChild` -> `ClosingBook` lane 18 (`Proof::Proven`);
-//! - Zero use of `names::seed()` on bound-key `L1ZkProof` networks;
-//! - `venue_modes::venue_proofs` reporting `directoryV2: "l1_proof"` strictly when bound-keyed;
-//! - Real `LiteSVM` Solana L1 proof-vault settlement + damaged-proof (`Custom(...)`) refusal +
-//!   L1 treasury exit claim.
+//! The directory on a network as it runs: what changes it is proved, taken into the closing proof of its batch, and settles on Solana's vault, with the lease paid out to the treasury.
 
 use super::*;
 use crate::cli::{DIRECTORY_LEASE_LAMPORTS, DIRECTORY_LEASE_SLOTS};
@@ -29,6 +23,9 @@ use panzk_zkvm::solana_squared::step::closing::directory::{
     DirectoryMeta, EditWitness, lease_paid_tx, lease_pay_salt,
 };
 use panzk_zkvm::solana_squared::step::{self, Keys, home_of};
+
+/// Names that Solana's inbox ordered.
+mod forced;
 
 type Owner = ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>;
 
@@ -168,7 +165,7 @@ pub(super) fn paid_registration(t: &Two, keys_dir: &Path, setup: &Setup, handle:
     let raw = seal_living_record(&k_enc, &scope, &key, 2, 0, slot + 500, &record, [1; 24]).unwrap();
     let stmt = v2::locator_message(&scope, params.key_commit(), &raw).unwrap();
     let op = Op::Register {
-        signature: hex::encode(mldsa_sign(&owner, &registration_message(&scope, &raw, None), v2::OWNER_CONTEXT)),
+        signature: hex::encode(mldsa_sign(&owner, &registration_message(&scope, &raw), v2::OWNER_CONTEXT)),
         attestation: Some(hex::encode(token.authorize(&stmt).unwrap())),
         lease_payment: Some(sign_lease_payment(t, payer_keys, payer, &stmt, key_of(&lease.treasury), lease.lamports, [0x88; 32], slot + 10)),
         record: hex::encode(&raw),
@@ -222,10 +219,10 @@ fn prove_recursive_root(
 }
 
 /// Full Cut 3 runtime + LiteSVM L1 proof-vault E2E:
-/// 1. `--directory` cluster starts with `names::account()` keyed by `boundKey` (not `names::seed()`).
+/// 1. The network begins with the directory's account under the key that takes proofs alone.
 /// 2. `Op::Configure` proves and settles under `ClosingBook` lane 18; `directoryV2` reports `"l1_proof"`.
 /// 3. Planted controls: Mode 3 refused, P3 wrong treasury refused, P4 rent floor & exit cap enforced,
-///    P2 `-price` on `dir_key` refused, legacy v1 `Name`/`NameLetter` refused.
+///    P2 `-price` on `dir_key` refused.
 /// 4. Direct L2 paid `@alice` registration (`POST /names/v2/submit` + `lease_payment`) proves through
 ///    `DirectoryEditChild` -> `ClosingBook` lane 18 -> `ProverJob::Root` -> real `LiteSVM` L1 vault
 ///    (checking omitted proof + single-bit-flipped proof refusal AND claiming the `1,000,000`-lamport
@@ -237,7 +234,6 @@ fn prove_recursive_root(
 fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     let dir = tempfile::tempdir().unwrap();
     let options = KeygenOptions {
-        directory: true,
         pool: false,
         max_seqs: 8,
         max_rounds: 1,
@@ -267,26 +263,12 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
 
     let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
     let (sequencer, member) = (env(1), env(2));
-    assert!(sequencer.proved && sequencer.bound_names.is_some());
+    assert!(sequencer.proved);
     let state = DeskState::genesis(&member, &m).unwrap();
     let mut t = Two::new(sequencer, member, state);
 
-    // Verify names::account() is keyed with boundKey, NOT legacy names::seed()!
-    let bound = t.member.bound_names.as_ref().unwrap();
     let dir_acc = t.state.ledger.get(&names::account()).unwrap().as_vk().unwrap();
-    assert_eq!(dir_acc.vk, wide(&bound.key.bound_vk()));
-    let legacy_vk = names::genesis()[0].1.as_vk().unwrap().vk;
-    assert_ne!(dir_acc.vk, legacy_vk, "bound L1ZkProof network must not use names::seed() VK");
-
-    // Legacy v1 NameLetter and unproved v1 Name transactions must be refused on bound L1ZkProof.
-    let bad_legacy = t.batch(
-        &[],
-        vec![MempoolAction::NameLetter {
-            envelope_hex: hex::encode([0u8; oblivious_naming::mail::ENVELOPE_BYTES]),
-        }],
-        &[],
-    );
-    assert!(bad_legacy.results[0].is_err());
+    assert_eq!(dir_acc.vk, wide(&t.member.bound_names.key.bound_vk()));
 
     // Verify pre-Op::Configure genesis snapshot round-trips cleanly on bound-key networks.
     let pre_restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
@@ -333,20 +315,13 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     all_shown(&mut t.member, a0.batch.claims(), &a0.proofs, None).unwrap();
 
     // venue_modes must report directoryV2 == "l1_proof" strictly when bound-keyed,
-    // and "unproved" when bound_names is absent.
     let modes = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
     let dir_row = modes.iter().find(|r| r["venue"] == "directoryV2").unwrap();
     assert_eq!(dir_row["proofMode"], "l1_proof");
     assert_eq!(dir_row["l1Proved"], true);
-    let mut unkeyed_env = Env::local_steps(&m, &dir.path().join("unkeyed"));
-    unkeyed_env.proved = true;
-    assert!(unkeyed_env.bound_names.is_none());
-    let unkeyed_modes = crate::core::venue_modes::venue_proofs(&unkeyed_env, &t.state);
-    let unkeyed_row = unkeyed_modes.iter().find(|r| r["venue"] == "directoryV2").unwrap();
-    assert_eq!(unkeyed_row["proofMode"], "unproved");
 
     // Verify metadata exposes graceSlots and boundFrame matches on-ledger commitment.
-    let meta_json = t.state.names.v2_metadata(false).unwrap();
+    let meta_json = t.state.names.view(&t.member.bound_names, &t.state.studio, false).unwrap()["v2"].take();
     assert_eq!(
         meta_json["lease"]["graceSlots"],
         json!(lease_cfg.grace_slots.to_string())
@@ -354,13 +329,11 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     let frame_json = t
         .member
         .bound_names
-        .as_ref()
-        .unwrap()
         .frame_json(&t.state.names, &t.state.studio);
     assert_eq!(frame_json["graceSlots"], json!(lease_cfg.grace_slots.to_string()));
     assert_eq!(
         t.state.ledger.get(&names::account()).unwrap().as_vk().unwrap().commitment,
-        wide(&t.member.bound_names.as_ref().unwrap().frame(&t.state.names, &t.state.studio).commitment())
+        wide(&t.member.bound_names.frame(&t.state.names, &t.state.studio).commitment())
     );
 
     // Prove Batch 0 through real ClosingBook lane 18 -> Root prover.
@@ -393,7 +366,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     let alice_attest = alice_token.authorize(&alice_stmt).unwrap();
     let alice_sig = hex::encode(mldsa_sign(
         &alice_owner,
-        &registration_message(&scope, &alice_raw, None),
+        &registration_message(&scope, &alice_raw),
         v2::OWNER_CONTEXT,
     ));
 
@@ -403,7 +376,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         record: hex::encode(&web_raw),
         signature: hex::encode(mldsa_sign(
             &alice_owner,
-            &registration_message(&scope, &web_raw, None),
+            &registration_message(&scope, &web_raw),
             v2::OWNER_CONTEXT,
         )),
         attestation: Some("{}".into()),
@@ -414,7 +387,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         bad_web.results[0]
             .as_ref()
             .unwrap_err()
-            .contains("WebAttested (mode 3)"),
+            .contains(names::NOT_BUILT),
         "{:?}",
         bad_web.results[0]
     );
@@ -447,7 +420,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     // Planted control (P2): a 2-leg tx debiting -price from dir_key and 0 from payer_key
     // produces the identical lease_paid_tx digest and MUST be refused by prepare_edit!
     {
-        let bound_env = t.member.bound_names.as_ref().unwrap();
+        let bound_env = &t.member.bound_names;
         let before_dir = t.state.names.v2.machine.clone();
         let before_meta = t.state.names.v2.bound_meta();
         let before_frame = bound_env.frame_for(&before_dir, &before_meta, &t.state.studio);
@@ -484,7 +457,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
             lease_expiry: expiry,
             fee_nullifier: dsig_field::keccak::digest50_framed(
                 b"solana-squared.name-use/v2",
-                &[&registration_message(&scope, &alice_raw, None)],
+                &[&registration_message(&scope, &alice_raw)],
             )[..32]
                 .try_into()
                 .unwrap(),
@@ -652,7 +625,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         record: hex::encode(&dup_raw),
         signature: hex::encode(mldsa_sign(
             &bob_owner,
-            &registration_message(&scope, &dup_raw, None),
+            &registration_message(&scope, &dup_raw),
             v2::OWNER_CONTEXT,
         )),
         attestation: Some(hex::encode(&dup_attest)),
@@ -694,7 +667,6 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
         grace_slots: 2,
     };
     let options = KeygenOptions {
-        directory: true,
         directory_lease: Some(lease.clone()),
         pool: false,
         max_seqs: 16,
@@ -775,7 +747,7 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
     let ssec_stmt = v2::locator_message(&scope, &top, &ssec_raw).unwrap();
     let mut ssec_sig = mldsa_sign(
         &owner,
-        &registration_message(&scope, &ssec_raw, None),
+        &registration_message(&scope, &ssec_raw),
         v2::OWNER_CONTEXT,
     );
     ssec_sig.extend_from_slice(&ssec_open.prove(&ssec_stmt));
@@ -807,7 +779,7 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
         record: hex::encode(&bob_raw1),
         signature: hex::encode(mldsa_sign(
             &bob_owner,
-            &registration_message(&scope, &bob_raw1, None),
+            &registration_message(&scope, &bob_raw1),
             v2::OWNER_CONTEXT,
         )),
         attestation: Some(hex::encode(bob_tok.authorize(&bob_stmt1).unwrap())),
@@ -849,7 +821,7 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
         record: hex::encode(&repl_early_raw),
         signature: hex::encode(mldsa_sign(
             &thief,
-            &registration_message(&scope, &repl_early_raw, None),
+            &registration_message(&scope, &repl_early_raw),
             v2::OWNER_CONTEXT,
         )),
         attestation: Some(hex::encode(bob_tok.authorize(&repl_early_stmt).unwrap())),
@@ -877,7 +849,7 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
         record: hex::encode(&repl_raw),
         signature: hex::encode(mldsa_sign(
             &thief,
-            &registration_message(&scope, &repl_raw, None),
+            &registration_message(&scope, &repl_raw),
             v2::OWNER_CONTEXT,
         )),
         attestation: Some(hex::encode(bob_tok.authorize(&repl_stmt).unwrap())),
@@ -1007,7 +979,7 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
             record: hex::encode(&carol_raw),
             signature: hex::encode(mldsa_sign(
                 &carol_owner,
-                &registration_message(&scope, &carol_raw, None),
+                &registration_message(&scope, &carol_raw),
                 v2::OWNER_CONTEXT,
             )),
             attestation: Some(hex::encode(carol_tok.authorize(&carol_stmt).unwrap())),
@@ -1023,44 +995,23 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
             )),
         };
         let err = w
-            .apply_v2_name(&t.sequencer, &op_carol.encode())
+            .apply_v2_name(&t.sequencer, &op_carol.encode(), false)
             .unwrap_err();
         assert!(err.contains("batch L1 exit cap"), "expected P4 exit cap error, got: {err}");
         assert!(w.state.names.v2.machine.entry(&carol_key).is_none());
     }
 }
 
-/// Regression tests for `opus-q3-neon-reader-6` Cut 3 findings `R1`, `R2`, and `R3`:
-/// - `R1`: finished L1 inbox uploads (unpaid mode-0 AND paid mode-2) return `Outcome::Refused`
-///   before touching `names.v2.machine`, keep the bound batch provable, and allow subsequent
-///   payments to succeed cleanly;
-/// - `R2`: keygen refuses `--gated-pool` beside a bound directory, and a network without an issuer
-///   refuses `MempoolAction::Door`;
-/// - `R3`: a seal BEFORE `Op::Configure`, followed by `Op::Configure`, round-trips cleanly
-///   through `DeskState::to_bytes` -> `DeskState::from_bytes` with identical `batch_seq`,
-///   `bound_v2_chain`, and `Frame::commitment()`.
+/// * The first parts of an upload come before the directory is set up. They move no account, ask for no proof, and a node that restarts then goes on from the same.
+/// * The part that makes the upload whole has its name registered by claims of that batch, and payments after it settle as they did.
+/// * A piece without its proof is refused by name, and so is a word where nobody issues credentials.
 #[test]
-fn bound_directory_r1_r2_r3_invariants() {
-    use crate::doors::DoorAct;
-    use oblivious_naming::forced::{lease_upload, upload};
+fn an_upload_that_begins_before_the_setup_registers_a_name_when_it_is_whole() {
+    use oblivious_naming::forced::upload;
 
     let dir = tempfile::tempdir().unwrap();
 
-    // R2 (keygen): the sanctions of a gated pool still change the directory's account.
-    assert!(
-        generate_cluster_configs(&KeygenOptions {
-            directory: true,
-            credentials: true,
-            gated_pool: true,
-            relays: Some(0),
-            ..KeygenOptions::new(dir.path().join("r2-gated"))
-        })
-        .unwrap_err()
-        .contains("gated pool")
-    );
-
     let made = generate_cluster_configs(&KeygenOptions {
-        directory: true,
         pool: false,
         max_seqs: 16,
         max_rounds: 1,
@@ -1082,7 +1033,6 @@ fn bound_directory_r1_r2_r3_invariants() {
             .unwrap();
     let params = setup.committee().unwrap().unwrap();
     let top = *params.key_commit();
-    let lease_cfg = setup.lease.as_ref().unwrap().clone();
 
     let inbox_entry = |brings: Vec<u8>, amount: u64, to: [u8; 32]| -> Entry {
         let what = dsig_solana_wire::claim_run::dg(
@@ -1101,9 +1051,6 @@ fn bound_directory_r1_r2_r3_invariants() {
         }
     };
 
-    // R3: Trigger a seal BEFORE Op::Configure via a 1st inbox upload part (sets `moved = true`),
-    // verify pre-Configure restart round-trip, then run Op::Configure and verify post-Configure
-    // restart round-trip preserves batch_seq, bound_v2_chain, and Frame::commitment()!
     let owner = owner_key(31);
     let pin = owner_pin(&owner);
     let ssec_loc = NameLocator::ScopedSecret {
@@ -1122,7 +1069,7 @@ fn bound_directory_r1_r2_r3_invariants() {
     let ssec_stmt = v2::locator_message(&scope, &top, &ssec_raw).unwrap();
     let mut ssec_sig = mldsa_sign(
         &owner,
-        &registration_message(&scope, &ssec_raw, None),
+        &registration_message(&scope, &ssec_raw),
         v2::OWNER_CONTEXT,
     );
     ssec_sig.extend_from_slice(&ssec_open.prove(&ssec_stmt));
@@ -1135,87 +1082,39 @@ fn bound_directory_r1_r2_r3_invariants() {
     let (id_m0, parts_m0) = upload(&mode0_op.encode()).unwrap();
     assert!(parts_m0.len() >= 2);
 
-    // Batch 0 (before Configure): first part arrives -> seals bound directory at batch_seq == 1!
+    let untouched = t.commitment(&names::account());
     let pre_cfg = t.take(vec![inbox_entry(parts_m0[0].clone(), 0, [8; 32])], vec![], &[]);
-    assert!(OnL1::of(&t.member, pre_cfg.batch.claims(), &pre_cfg.proofs).unwrap().is_none());
-    all_shown(&mut t.member, pre_cfg.batch.claims(), &pre_cfg.proofs, None).unwrap();
-    assert_eq!(t.state.names.v2.machine.batch_seq(), 1);
-    assert!(t.state.names.v2.setup.is_none());
+    assert!(pre_cfg.batch.claims().is_empty());
+    assert_eq!((t.commitment(&names::account()), t.state.names.uploads.len()), (untouched, 1));
     let pre_snap = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
-    assert_eq!(pre_snap.names.v2.machine.batch_seq(), 1);
+    assert_eq!(pre_snap.names.uploads, t.state.names.uploads);
     assert_eq!(pre_snap.names.v2.bound_v2_chain, t.state.names.v2.bound_v2_chain);
 
-    // Batch 1: Op::Configure after the pre-Configure seal -> batch_seq advances to 2, and restart matches!
     let configure = Op::Configure {
         signature: hex::encode(authority.sign(&setup.message(&scope)).to_bytes()),
         setup: setup.clone(),
     };
     let cfg_batch = t.batch(&[], vec![item(configure)], &[]);
     assert!(cfg_batch.results[0].is_ok(), "{:?}", cfg_batch.results);
-    assert_eq!(t.state.names.v2.machine.batch_seq(), 2);
+    assert_eq!(t.state.names.v2.machine.batch_seq(), 1);
     let post_snap = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
-    assert_eq!(post_snap.names.v2.machine.batch_seq(), 2);
+    assert_eq!(post_snap.names.v2.machine.batch_seq(), 1);
     assert_eq!(post_snap.names.v2.bound_v2_chain, t.state.names.v2.bound_v2_chain);
     assert_eq!(
         post_snap.ledger.get(&names::account()).unwrap().as_vk().unwrap().commitment,
         t.state.ledger.get(&names::account()).unwrap().as_vk().unwrap().commitment
     );
 
-    // R1 (mode 0 finished inbox upload): complete remaining parts -> Outcome::Refused,
-    // machine untouched, batch provable!
+    // The remaining parts make the upload whole, and its name is registered by claims of the batch.
     let rest_m0: Vec<Entry> = parts_m0[1..]
         .iter()
         .map(|p| inbox_entry(p.clone(), 0, [8; 32]))
         .collect();
     let r1_m0 = t.take(rest_m0, vec![], &[]);
-    assert_eq!(names_of(&r1_m0.data).unwrap().ordered, [(id_m0, names::Outcome::Refused)]);
-    assert_eq!(t.state.names.v2.machine.len(), 0);
-    assert!(t.state.names.v2.records.is_empty());
+    assert_eq!(names_of(&r1_m0.data).unwrap().ordered, [(id_m0, names::Outcome::Done)]);
+    assert_eq!(t.state.names.v2.machine.entry(&ssec_key).unwrap().seq, 1);
     assert!(OnL1::of(&t.member, r1_m0.batch.claims(), &r1_m0.proofs).unwrap().is_none());
     all_shown(&mut t.member, r1_m0.batch.claims(), &r1_m0.proofs, None).unwrap();
-
-    // R1 (paid mode 2 finished inbox upload): complete lease_upload -> Outcome::Refused,
-    // machine untouched, batch provable!
-    let (r1_key, r1_enc, r1_tok) = evaluate_global_handle(&made.keys_dir, &params, "inboxpay", 7);
-    let r1_raw = seal_living_record(
-        &r1_enc,
-        &scope,
-        &r1_key,
-        2,
-        0,
-        t.state.ledger.slot + 100,
-        &rec1,
-        [32; 24],
-    )
-    .unwrap();
-    let r1_stmt = v2::locator_message(&scope, &top, &r1_raw).unwrap();
-    let mode2_op = Op::Register {
-        record: hex::encode(&r1_raw),
-        signature: hex::encode(mldsa_sign(
-            &owner,
-            &registration_message(&scope, &r1_raw, None),
-            v2::OWNER_CONTEXT,
-        )),
-        attestation: Some(hex::encode(r1_tok.authorize(&r1_stmt).unwrap())),
-        lease_payment: None,
-    };
-    let (id_m2, parts_m2) = lease_upload(&mode2_op.encode()).unwrap();
-    let m2_entries: Vec<Entry> = parts_m2
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if i == 0 {
-                inbox_entry(p.clone(), lease_cfg.lamports, lease_cfg.treasury)
-            } else {
-                inbox_entry(p.clone(), 0, [8; 32])
-            }
-        })
-        .collect();
-    let r1_m2 = t.take(m2_entries, vec![], &[]);
-    assert_eq!(names_of(&r1_m2.data).unwrap().ordered, [(id_m2, names::Outcome::Refused)]);
-    assert_eq!(t.state.names.v2.machine.len(), 0);
-    assert!(OnL1::of(&t.member, r1_m2.batch.claims(), &r1_m2.proofs).unwrap().is_none());
-    all_shown(&mut t.member, r1_m2.batch.claims(), &r1_m2.proofs, None).unwrap();
 
     // Subsequent batch with a normal payment succeeds cleanly and is provable!
     let alice_keys = Keys::new([0x51; 32]);
@@ -1264,13 +1163,13 @@ fn bound_directory_r1_r2_r3_invariants() {
     assert!(a_pay.results[0].is_ok(), "{:?}", a_pay.results);
     assert!(OnL1::of(&t.member, a_pay.batch.claims(), &a_pay.proofs).unwrap().is_none());
 
-    // R2 (runtime actions): a piece without its proof is refused by name, and so is a word where nobody issues credentials.
+    // A piece without its proof is refused by name, and so is a word where nobody issues credentials.
     let bad_acts = t.batch(
         &[],
         vec![
             MempoolAction::Piece { given_hex: "00".into(), word_proof_hex: None },
             MempoolAction::Door {
-                act: DoorAct::Word { word_hex: "00".into(), issuer_auth: None },
+                act: crate::doors::DoorAct::Word { word_hex: "00".into(), issuer_auth: None },
             },
         ],
         &[],

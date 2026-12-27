@@ -10,18 +10,7 @@ pub async fn spawn_daemon_with_release_seat(
     cfg: RoleConfig, manifest: NetworkManifest,
     seat: Option<oblivious_naming::silent_preonboard::SilentPreOnboardSeat>,
 ) -> Result<Daemon, String> {
-    let enabled = std::env::var("SSQ_NAMES_V2").as_deref() == Ok("enabled");
-    start_daemon(crate::till::open_payments, cfg, manifest, seat, enabled).await
-}
-
-/// Explicit opt-in for an embedded responder. Enforces the same provisioning
-/// and loopback restrictions as SSQ_NAMES_V2=enabled without mutating the
-/// process environment shared with other daemons.
-pub async fn spawn_daemon_with_local_names(
-    cfg: RoleConfig, manifest: NetworkManifest,
-    seat: Option<oblivious_naming::silent_preonboard::SilentPreOnboardSeat>,
-) -> Result<Daemon, String> {
-    start_daemon(crate::till::open_payments, cfg, manifest, seat, true).await
+    start_daemon(crate::till::open_payments, cfg, manifest, seat).await
 }
 
 /// Run a node until interrupt or termination.

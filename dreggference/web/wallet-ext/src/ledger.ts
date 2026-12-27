@@ -5,9 +5,9 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { flowQuote } from "../../src/flow-order.ts";
-import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type PolytopeCover, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NameV2Op, type NodeNamesV2, type NodeState, NotTaken, type PolytopeCover, type ProofMode, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
-import { CLEAN_VAULT_BYTES, CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, valueExitProof } from "./custody.ts";
+import { CLEAN_VAULT_BYTES, CleanVault, registrationUpload, verifiedWindow, type Upload, type Enqueued, valueExitProof } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
@@ -137,13 +137,9 @@ export type Outbound = {
 };
 /** What a final block of the chain shows of an order that nobody paid: its header, and the nodes of `eth_getProof` for the contract and for the receipt's slot, from the root down. */
 export type Unpaid = { header: string; account: readonly string[]; storage: readonly string[] };
-/** A payment that somebody left for a name of this wallet. How much it is, and whether its sender has it back, shows when it is taken: whoever asks a node about
- *  its account tells the node whose it is. */
-export type Letter = { number: string; seed: string };
 /** An offer that no batch has filled yet. Its note is not spent. `over`: no batch fills it any more. */
 export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean; cleared?: boolean; unknown?: boolean; /** Its sum was opened and paid nobody: the note is in no other, and has to be taken back before it is offered again. */ opened?: boolean; /** Owner's wait ran out without clearing; ask wait on / trade now / take back (never fall back silently). */ waited?: boolean; waitUntilMs?: number; tradeNow?: boolean; windowTotal?: number; windowNonPublic?: number; windowPublicMaker?: number };
-/** `untold`: it is paid to a name, and whoever has the name was not told, so that they cannot take it. */
-export type Payment = { tokens?: LinkTokens; id: string; seed: string; lamports: string; taken: boolean; name?: string; untold?: boolean };
+export type Payment = { tokens?: LinkTokens; id: string; seed: string; lamports: string; taken: boolean };
 /** `ofNote`: a note paid it. Whoever then asks Solana for the payment signs for it there, beside the address that is paid. */
 export type Exit = { token?: TokenExit; id: string; seq: string; to: string; lamports: string; settled: boolean; claimed: boolean; ofNote: boolean };
 type Or<T> = T | { error: string };
@@ -159,8 +155,8 @@ export type Overview = {
   account: Or<Shown | null>;
   solana: Or<{ balance: string; settled: string }>;
   exits: Exit[]; links: Payment[]; waiting: Waiting[]; activity: Entry[];
-  /** The names that this wallet took, and the payments that wait for them. */
-  names: string[]; letters: Letter[];
+  /** The names that this wallet took. */
+  names: string[];
 };
 export type TokenSource = { amount: bigint; ata: string; program: string };
 export type Crossing = { where: string; solana: { owner: string; lamports: string; bytes: number } | null; shell: { phase: string; owner: string; number: string } | null; ledger: Shown | null };
@@ -331,13 +327,12 @@ export interface Party {
   madeOneTime(): Promise<void>;
   /** A payment address of the wallet. */
   receive(nonce: bigint): Promise<string>;
-  /** The payment links among `letters` that are for this wallet. */
-  letters(letters: readonly { number: string; envelope: string }[]): Promise<readonly { number: string; seed: string }[]>;
-  /** Whether `letters` answers without a question to the user. */
-  readsLetters(): boolean;
   /** The studio's pieces among these that are the wallet's. */
   pieces(pieces: readonly SeenPiece[]): Promise<readonly Mine[]>;
 }
+
+/** Whether an operation may be in no batch: the node did not take it, or did not say. */
+const untaken = (e: unknown) => e instanceof NotTaken || e instanceof Unanswered || e instanceof Unconfirmed;
 
 const queued = (entry: Enqueued): Partial<Entry> => ({
   ...entry, status: "unconfirmed", detail: `Solana confirmed inbox entry ${entry.inboxSeq}. Its execution on Solana² is still unconfirmed.`,
@@ -402,12 +397,11 @@ export class Ledger {
   /** What this instance is at. An entry of an earlier one that still says so was cut short. */
   readonly #working = new Set<string>();
   #writes: Promise<unknown> = Promise.resolve();
-  readonly #names: Names | Pick<Names, "find" | "seal">;
+  readonly #names: Names | Pick<Names, "find">;
   readonly #options: LedgerOptions;
-  #named: Promise<boolean> | undefined;
   /** The lists while something is under way: what became of it is noted also when the wallet is locked meanwhile. */
   #held: Store | undefined;
-  constructor(wallet: Party, names: Names | Pick<Names, "find" | "seal">, options: LedgerOptions = {}) {
+  constructor(wallet: Party, names: Names | Pick<Names, "find">, options: LedgerOptions = {}) {
     this.wallet = wallet; this.#names = names; this.#options = options;
   }
   get #lists(): Store { return this.#held ?? this.wallet.lists(); }
@@ -559,7 +553,6 @@ export class Ledger {
       }
     }
     const linksPromise = this.#links(activity, options?.checkLinks ?? SHOWN_LINKS);
-    const lettersPromise = failing(this.#letters(node)).then(l => "error" in l ? { names: [], letters: [] } : l);
     const l1 = await l1Promise;
     const exitsPromise = Promise.all(activity.filter(a => a.exit && a.seq).map(async (a): Promise<Exit> => {
       const settled = !("error" in l1) && BigInt(l1.settled) > BigInt(a.seq!);
@@ -570,8 +563,8 @@ export class Ledger {
       if (claimed && !a.exit!.claimed) { a.exit = { ...a.exit!, claimed }; await this.#note(a.id, { exit: a.exit }); }
       return { id: a.id, seq: a.seq!, ...(a.exit!.token && { token: a.exit!.token }), to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed, ofNote: a.exit!.ofNote === true };
     }));
-    const [exits, links, { names, letters }] = await Promise.all([exitsPromise, linksPromise, lettersPromise]);
-    return { names, letters, network: { name: n.name, node: node.url }, batch, notes, ...(recordsWhole === undefined ? {} : { recordsWhole }), asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
+    const [exits, links, names] = await Promise.all([exitsPromise, linksPromise, this.#lists.get("names").then(l => (l ?? []) as string[])]);
+    return { names, network: { name: n.name, node: node.url }, batch, notes, ...(recordsWhole === undefined ? {} : { recordsWhole }), asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
   }
 
   async #links(activity: Entry[], mode: LinkCheck): Promise<Payment[]> {
@@ -580,16 +573,16 @@ export class Ledger {
     let checkedOpen = 0;
     return (await Promise.all(activity.filter(a => a.link && a.status !== "working").map(async (a): Promise<Payment[]> => {
       const { seed, lamports, taken } = a.link!;
-      if (taken) return [{ id: a.id, seed, lamports, taken: true, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
+      if (taken) return [{ id: a.id, seed, lamports, taken: true }];
       if (a.status === "failed" && a.seq === undefined && mode !== "all" && !(wanted && wanted.has(a.id))) return [];
       const check = mode === "all" || (wanted ? wanted.has(a.id) : checkedOpen++ < cap);
       if (!check) {
-        return [{ id: a.id, seed, lamports, ...(a.link!.tokens && { tokens: a.link!.tokens }), taken: false, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
+        return [{ id: a.id, seed, lamports, ...(a.link!.tokens && { tokens: a.link!.tokens }), taken: false }];
       }
       const now = await stillIn(a.link!, s => this.payment(s));
       if (now === null) return [];
       if (now === 0n) await this.#note(a.id, { link: { ...a.link!, taken: true } });
-      return [{ id: a.id, seed, lamports, ...(a.link!.tokens && { tokens: a.link!.tokens }), taken: now === 0n, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
+      return [{ id: a.id, seed, lamports, ...(a.link!.tokens && { tokens: a.link!.tokens }), taken: now === 0n }];
     }))).flat();
   }
 
@@ -959,7 +952,7 @@ export class Ledger {
       if (!offer) throw new Error("There is no such offer.");
       const gate = shown ? await this.#gate(node) : undefined;
       const p = await this.#withNotes(of, () => this.wallet.approve({ shieldedRenew: { of, nullifier: offer.nullifier, gate } }));
-      await node.desk("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
+      await node.desk("/renew", { spend: p.spend, kept: p.payout, rest: p.change, admission: p.admission });
       const s = await this.#shielded(node, n);
       return { seq: this.#checked(n, s)!.seq, detail: `Your note of ${offer.amount} ${offer.sell ? "units of asset " + of.asset : "lamports"} or more is a new note, and no batch can fill the offer.` };
     });
@@ -1035,9 +1028,9 @@ export class Ledger {
       if (said(e).includes(NEED_TWO_NOTES)) return null;
       throw e;
     }
-    const receipt = await node.desk<{ commitment?: string }>("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
+    const receipt = await node.desk<{ commitment?: string }>("/renew", { spend: p.spend, kept: p.payout, rest: p.change, admission: p.admission });
     const nf = typeof p.nullifier === "string" ? p.nullifier : undefined;
-    const cm = typeof receipt?.commitment === "string" ? receipt.commitment : (p.change as { commitment?: string } | undefined)?.commitment;
+    const cm = typeof receipt?.commitment === "string" ? receipt.commitment : (p.payout as { commitment?: string } | undefined)?.commitment;
     return this.#afterRenew(node, n, nf, cm);
   }
 
@@ -1089,29 +1082,35 @@ export class Ledger {
     return s;
   }
 
+  /** Have the wallet approve a spend of `needed` lamports of its notes, and merge notes first where no two of them have as much. `gate` is what a merge shows at a venue that asks for
+   *  credentials; with `null` it is asked for when a merge needs it. */
+  async #outOfNotes(
+    id: string, node: Node, n: Network, s0: NodeState & { of: NonNullable<NodeState["of"]> }, needed: bigint, gate: Policy | undefined | null,
+    request: (of: NonNullable<NodeState["of"]>, avoid: string[]) => Record<string, unknown>,
+  ): Promise<{ s: NodeState & { of: NonNullable<NodeState["of"]> }; p: Record<string, unknown> }> {
+    const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
+    let s = await this.#ensureCoverable(id, node, n, s0, "0", needed, avoid);
+    for (let retry = 0; ; retry++) {
+      try { return { s, p: await this.#withNotes(s.of, () => this.wallet.approve(request(s.of, avoid))) }; }
+      catch (e) {
+        if (avoid.length === 0 || retry >= 32 || !/merge notes (?:two at a time )?first/i.test(said(e))) throw e;
+        if (gate === null) gate = await this.#gate(node);
+        const next = await this.#mergeOne(id, node, n, s, "0", avoid, gate, `Merging notes (${retry + 1}) before sending…`);
+        if (!next) throw e;
+        s = next;
+      }
+    }
+  }
+
   /** Lamports of a note to an address on L1, without a word on whose they were. With `shown` what is left of the note stays clean at a venue that asks for
    *  credentials, and the node sees the credential's tag beside the address. */
   exit(to: string, lamports: bigint, shown = false): Promise<Entry> {
     return this.#do("Shielded exit", async id => {
       const { node, n, solana } = await this.#pinned(), at = address32(to);
       await this.#opens(solana, lamports);
-      const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
-      let s = await this.#ensureCoverable(id, node, n, await this.#shielded(node, n), "0", lamports + FEE, avoid);
       const gate = shown ? await this.#gate(node) : undefined;
-      let mergeGate: Policy | undefined | null = shown ? gate : null;
-      let p!: Record<string, unknown>;
-      for (let retry = 0; ; retry++) {
-        try {
-          p = await this.#withNotes(s.of, () => this.wallet.approve({ shieldedExit: { of: s.of, to: at, lamports, fee: FEE, gate } }));
-          break;
-        } catch (e) {
-          if (avoid.length === 0 || retry >= 32 || !/merge notes (?:two at a time )?first/i.test(said(e))) throw e;
-          if (mergeGate === null) mergeGate = await this.#gate(node);
-          const next = await this.#mergeOne(id, node, n, s, "0", avoid, mergeGate, `Merging notes (${retry + 1}) before sending…`);
-          if (!next) throw e;
-          s = next;
-        }
-      }
+      const { s, p } = await this.#outOfNotes(id, node, n, await this.#shielded(node, n), lamports + FEE, shown ? gate : null,
+        of => ({ shieldedExit: { of, to: at, lamports, fee: FEE, gate } }));
       const { batches } = s;
       return this.#leaves(id, node, n, at, lamports, async () => {
         await node.desk("/exit", { to: at, lamports, fee: FEE, spend: p.spend, change: p.change, admission: p.admission });
@@ -1637,7 +1636,6 @@ export class Ledger {
       const { node, n } = await this.#pinned(), { address } = this.wallet.core.call<{ address: string }>({ link: { vault: n.vault, seed } });
       const from = await this.#account(address), at = await this.here(), there = async () => { const a = await this.#account(at); return a && !a.plain ? a : null; };
       if (!from || from.lamports === "0" || from.nonce === null || from.commitment === null) {
-        await this.#ended(seed);
         throw new Error("Nothing is in this link. Somebody has taken it, or it was never paid.");
       }
       if (!await there()) {
@@ -1648,7 +1646,6 @@ export class Ledger {
       if (from.tokens !== "0" && recipient.tokens !== "0" && from.asset !== recipient.asset)
         throw new Error("Move the other token out of your account before taking this payment.");
       const seq = await this.#update(recipient, BigInt(from.lamports), 0n, { take: { link: { seed, nonce: from.nonce, commitment: from.commitment, ...(from.tokens !== "0" && { tokens: [from.asset, from.tokens] }) } } });
-      await this.#ended(seed);
       return { seq: String(seq), moved: from.lamports, detail: "" };
     });
   }
@@ -2628,75 +2625,22 @@ export class Ledger {
   save(petname: string, again = false): Promise<Pin[]> { return this.#keep(this.#book.pin(petname, again)); }
   forget(petname: string): Promise<Pin[]> { return this.#keep(this.#book.unpin(petname)); }
 
-  /** Take a name for the wallet's account. Pass `v2` options to register or update a directory v2
-   *  living record with ML-DSA-44 owner signing inside `names-wasm`.
-   *  A first global lease needs a paid L1 upload. Other records go to `POST /names/v2/submit`. */
-  takeName(text: string, v2?: TakeNameV2Options): Promise<Entry> {
-    if (v2) return this.#takeNameV2(text, v2);
-    const name = named(text);
-    return this.#do("Took a name", async id => {
-      const { node, n } = await this.#pinned(), address = await this.here();
-      await this.#note(id, { name });
-      await this.#mine();
-      const had = await this.find(name);
-      // Taken by this wallet in another browser, or here when the page closed too soon.
-      if (had?.account === address) { await this.#remember(name); return { title: "Found a name", detail: "It is this wallet's already." }; }
-      if (had) throw new Error(`Somebody has @${name} already.`);
-      let seq: number | undefined;
-      for (let tries = 1; ; tries++) {
-        const { spend } = await this.wallet.approve({ name: { name, account: address, replaces: null } });
-        try {
-          // The proof does not say which name it takes, but whoever sees it before the batch is made could test a guess and be first.
-          if (n.tickets) {
-            // Sealed envelopes are desk actions. Their answer is an opening,
-            // not a preconfirmation with a batch number (book::assemble).
-            const { envelope } = await this.wallet.approve({ submitSealedEnvelope: { holds: { name: { transaction: spend } } } });
-            const reply: unknown = await node.submit({ kind: "sealed_gg_envelope", envelope_wire_hex: envelope });
-            if (!reply || typeof reply !== "object" || !("opened" in reply) || reply.opened !== true ||
-                !("ticket_j" in reply) || typeof reply.ticket_j !== "number" || !Number.isSafeInteger(reply.ticket_j) || reply.ticket_j < 0)
-              throw new Unconfirmed("The node did not confirm the ticket opening.");
-          } else {
-            ({ seq } = await this.#handIn(node, { kind: "name", tx_hex: spend }));
-            await this.#until(node, n, BigInt(seq));
-          }
-          break;
-        } catch (e) {
-          // Before getting another ticket, reconcile the name. An uncertain
-          // submission never authorizes another envelope.
-          const now = await failing(this.find(name));
-          if (now && "account" in now && now.account === address) break;
-          // Another name went into the ledger while this one was proved, and the proof was of the names before it.
-          // Preserve uncertainty across worker/extension boundaries where Unconfirmed arrives as plain Error text.
-          if (now || tries === 3 || e instanceof Unanswered || unconfirmed(e) || (!(e instanceof RetryTicket) && !/Refused/.test(said(e)))) throw e;
-        }
-      }
-      const now = await this.#appears(() => this.find(name)).catch(e => { throw new Unconfirmed(said(e)); });
-      if (now?.account !== address) throw new Error(now ? `Somebody else took @${name} first.` : "The batch went without the name. Try again.");
-      await this.#remember(name);
-      return { ...(seq === undefined ? {} : { seq: String(seq) }), detail: "" };
-    });
-  }
-
-  #takeNameV2(text: string, opts: TakeNameV2Options): Promise<Entry> {
+  /** Register a name for the wallet's account, or change its record. The owner signs it with ML-DSA-44 inside `names-wasm`, and a global handle's lease is paid by the same transaction. */
+  takeName(text: string, opts: TakeNameV2Options): Promise<Entry> {
     const parsed = namedV2(text, opts), name = parsed.name;
     return this.#do("Directory registration", async id => {
-      const { node, n, me } = await this.#pinned(), address = await this.here();
+      const { node, n } = await this.#pinned(), address = await this.here();
       const mode = opts.mode ?? "scoped_public";
       if (mode !== "scoped_secret") await this.#note(id, { name });
       const [info, s0] = await Promise.all([node.namesV2(), node.state()]);
       this.#checked(n, s0);
       if (!info.v2) throw new Error("This network has no directory v2 setup.");
       this.#requireProofVenue("directoryV2", venueMode(undefined, s0.venueProofs, info.key_hex, "directoryV2"));
-      const bound = !!info.boundFrame;
       const recordSeq = opts.recordSeq !== undefined ? BigInt(opts.recordSeq) : 1n;
       if (recordSeq < 1n) throw new Error("Directory v2 record sequence must be at least 1.");
       const global = mode === "global_handle" && recordSeq === 1n;
-      const lease = opts.lease && { ...opts.lease };
-      if (bound && lease) throw new Error("This network pays directory leases directly from your Solana² account; Solana inbox lease uploads are disabled.");
-      const directL2 = global && !lease;
       const evaluation = opts.evaluation && parsed.origin && !opts.evaluation.origin ? { ...opts.evaluation, origin: parsed.origin } : opts.evaluation;
       if (global && !evaluation) throw new Error("Global handles require a blind committee evaluation.");
-      if (lease && !global) throw new Error("Only a new global lease requires a payment.");
       if (evaluation && (opts.nameKey || opts.encKey || !["global_handle", "web_attested"].includes(mode) ||
           evaluation.committee !== info.v2.toprfKeyCommit || !this.wallet.approveEvaluatedName))
         throw new Error("This wallet or committee cannot perform the requested evaluation.");
@@ -2715,20 +2659,18 @@ export class Ledger {
       const checkQuote = async () => {
         if (!evaluation || !("automatic" in evaluation)) return undefined;
         const q = await this.wallet.directoryQuote?.();
-        if (!q || q.committee !== evaluation.committee || (lease && (lease.lamports !== BigInt(q.lamports) ||
-            lease.slots !== BigInt(q.slots) || lease.treasury !== q.treasury)))
+        if (!q || q.committee !== evaluation.committee)
           throw new Error("The certified directory terms changed. Review the lease again.");
         return q;
       };
       const quote = await checkQuote();
-      const directLease = directL2 ? parseLease(info.v2.lease) : undefined;
+      const directLease = global ? parseLease(info.v2.lease) : undefined;
       if (directLease && quote && (directLease.treasury !== quote.treasury || directLease.lamports !== BigInt(quote.lamports) || directLease.slots !== BigInt(quote.slots)))
         throw new Error("The certified directory terms changed. Review the lease again.");
       const now = BigInt(quote?.slot ?? s0.slot);
-      const leaseSlots = lease?.slots ?? directLease?.slots;
-      const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : now + (leaseSlots ?? 10_000n);
+      const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : now + (directLease?.slots ?? 10_000n);
       const validateLease = (terms: NodeNamesV2["lease"], slot: bigint) => {
-        const expected = lease ?? directLease;
+        const expected = directLease;
         if (!expected) return;
         const parsedTerms = parseLease(terms);
         if (parsedTerms.treasury !== expected.treasury || parsedTerms.lamports !== expected.lamports ||
@@ -2757,33 +2699,8 @@ export class Ledger {
       const approved = evaluation ? await this.wallet.approveEvaluatedName!(request, evaluation) : await this.wallet.approve(request);
       const signed = approved.v2 as { record: string; signature: string; principalPin: string; nameKey: string;
         attestation?: string | null; statement?: string | null;
-        webChallenge?: string | null; webTag?: string | null; leaseUpload?: LeaseUpload | null } | undefined;
+        webChallenge?: string | null; webTag?: string | null } | undefined;
       if (!signed?.record || !signed?.signature) throw new Error("Directory v2 owner signing produced no record.");
-      if (lease) {
-        if (!signed.leaseUpload) throw new Error("The signed lease upload is missing.");
-        checkLeaseOperation(signed.leaseUpload, signed, BigInt(String(meta.slot)), expiry);
-        await lease.save(structuredClone(signed.leaseUpload));
-        const receipt = await new CleanVault(this.wallet, n).enqueueLease(signed.leaseUpload, lease, lease.payer, {
-          ...(lease.beforeFirst ? { beforeFirst: lease.beforeFirst } : {}),
-          ...(lease.confirmed ? { confirmed: lease.confirmed } : {}),
-          assertCurrent: () => {
-            lease.assertCurrent?.();
-            if (this.wallet.account?.publicKey !== me) throw new Error("The approving wallet changed.");
-          },
-          refresh: async () => {
-            const [latest, head] = await Promise.all([node.namesV2(), node.state()]);
-            this.#checked(n, head);
-            this.#requireProofVenue("directoryV2", venueMode(undefined, head.venueProofs, latest.key_hex, "directoryV2"));
-            if (!latest.v2 || latest.key_hex !== info.key_hex || latest.v2.scope !== info.v2?.scope ||
-                latest.v2.toprfKeyCommit !== info.v2?.toprfKeyCommit || BigInt(latest.v2.nextSlot) > BigInt(String(meta.slot)))
-              throw new Error("The directory or registration slot changed. Review a fresh lease.");
-            const current = await checkQuote();
-            if (current && BigInt(current.nextSlot) > BigInt(String(meta.slot))) throw new Error("The directory slot changed.");
-            validateLease(latest.v2.lease, BigInt(current?.slot ?? head.slot));
-          },
-        });
-        return queued(receipt);
-      }
       if (directLease) {
         if (!signed.attestation || !/^[0-9a-f]+$/.test(signed.attestation)) throw new Error("The global handle attestation is missing.");
         if (!signed.statement || !/^[0-9a-f]{100}$/.test(signed.statement)) throw new Error("The directory statement for lease payment is missing.");
@@ -2816,28 +2733,16 @@ export class Ledger {
             ...(paid.change ? { change: { next: paid.change.next, auth: paid.change.auth } } : {}),
             until: new U64(paid.until),
           };
+          const op: NameV2Op = { op: "register", record: signed.record, signature: signed.signature, attestation: signed.attestation, lease_payment };
           try {
-            ({ seq } = await node.submitNameV2({
-              op: "register",
-              record: signed.record,
-              signature: signed.signature,
-              attestation: signed.attestation,
-              lease_payment,
-            }));
+            ({ seq } = await node.submitNameV2(op));
             break;
           } catch (error) {
             if (paid.change !== null && TAKEN.test(said(error)) && ++choice < 3) continue;
-            if (bound) {
-              // W2: on a bound network L1 forced-inbox lease uploads are refused (R1); never offer inbox fallback.
-              if (error instanceof Unanswered || error instanceof Unconfirmed) {
-                throw new Unconfirmed("The node did not confirm this registration. Look the name up first; if it is not yours, send again (your payment nonce lets it run once).");
-              }
-              if (error instanceof NotTaken) {
-                throw new Error("The node was busy and did not take this registration. Look the name up first; if it is not yours, send again.");
-              }
-            } else if (opts.offerInbox && signed.leaseUpload && (error instanceof NotTaken || error instanceof Unanswered || error instanceof Unconfirmed)) {
-              checkLeaseOperation(signed.leaseUpload, signed, BigInt(String(meta.slot)), expiry);
-              opts.offerInbox(signed.leaseUpload);
+            // The payment counts on the payer's account, so the operation runs once, whether the node has it or the inbox brings it.
+            if (untaken(error)) {
+              opts.offerInbox?.(registrationUpload(actionJson(op)));
+              throw new Unconfirmed("The node did not confirm this registration. Look the name up first; if it is not yours, send again (your payment nonce lets it run once).");
             }
             throw error;
           }
@@ -2867,13 +2772,11 @@ export class Ledger {
       if (mode === "scoped_public" || mode === "scoped_secret") {
         if (attestation !== null) throw new Error("A scoped name uses only the wallet’s own proof.");
       }
+      const op: NameV2Op = { op: "register", record: signed.record, signature: signed.signature, attestation };
       let seq: number;
-      try {
-        ({ seq } = await node.submitNameV2({ op: "register", record: signed.record, signature: signed.signature, attestation }));
-      } catch (error) {
-        if (!bound && recordSeq === 1n && opts.offerInbox && (error instanceof NotTaken || error instanceof Unanswered || error instanceof Unconfirmed)) {
-          opts.offerInbox(registrationUpload(signed.record,signed.signature,attestation));
-        }
+      try { ({ seq } = await node.submitNameV2(op)); }
+      catch (error) {
+        if (recordSeq === 1n && untaken(error)) opts.offerInbox?.(registrationUpload(actionJson(op)));
         throw error;
       }
       await this.#until(node, n, BigInt(seq));
@@ -2893,61 +2796,33 @@ export class Ledger {
     }
   }
 
-  /** Pay whoever has a name, who was looked up and shown to the user as `to`. They need not be there: the payment waits for them, and until they take it the wallet can take it back. */
+  /** Pay whoever has a name, who was looked up and shown to the user as `to`, a private note at the address in their record. It is theirs when its batch settles, and they find it among their
+   *  notes. Who paid whom and how much, nobody else sees. What the private balance lacks is moved there from the public account first, and everybody sees that amount go in. */
   pay(to: Found, lamports: bigint): Promise<Entry> {
     return this.#do(`Sent to @${to.name}`, async id => {
+      if (lamports <= 0n) throw new Error("Enter an amount.");
       // As they are now: the user may have looked some time ago.
       const now = await this.find(to.name);
       if (!now || now.owner !== to.owner || now.payment !== to.payment || !now.payment) throw new Error(`@${to.name} has changed since you looked. Look again before you pay.`);
       if (now.warning) throw new Error(now.warning);
+      const payment = now.payment;
       await this.#note(id, { name: to.name, owner: to.owner });
-      const { seed } = await this.#given(id, lamports);
-      return { seq: await this.#tell(now.payment, seed), moved: String(-(lamports + FEE)), detail: "" };
+      const { node, n } = await this.#pinned();
+      const has = async (s: NodeState & { of: NonNullable<NodeState["of"]> }) =>
+        (await this.#withNotes(s.of, () => this.wallet.holdings(s.of))).filter(h => !h.spent && h.asset === "0").reduce((sum, h) => sum + BigInt(h.amount), 0n);
+      let s = await this.#shielded(node, n);
+      const lacks = lamports - await has(s);
+      if (lacks > 0n) {
+        await this.#note(id, { detail: "Moving SOL into your private balance first…" });
+        await this.#update(await this.#mine(), lacks, FEE, { shield: { account: s.of.account } });
+        await this.#appears(async () => { s = await this.#shielded(node, n); return await has(s) >= lamports ? true : null; });
+      }
+      const gate = await this.#gate(node);
+      const { p } = await this.#outOfNotes(id, node, n, s, lamports, gate, (of, avoid) => ({ shieldedPay: { of, to: payment, name: to.name, lamports, avoid, gate } }));
+      await node.desk("/renew", { spend: p.spend, kept: p.payout, rest: p.change, admission: p.admission });
+      const after = await this.#afterRenew(node, n, p.nullifier as string, (p.payout as { commitment: string }).commitment);
+      return { seq: this.#checked(n, after)!.seq, ...(lacks > 0n ? { moved: String(-(lacks + FEE)) } : {}), detail: "A private payment. Only the two of you can read it." };
     });
-  }
-
-  /** The letter that a payment to a name is taken by. */
-  async #tell(payment: string, seed: string): Promise<string> {
-    const { node } = await this.#pinned();
-    return String((await this.#handIn(node, { kind: "name_letter", envelope_hex: await this.#names.seal(payment, seed) })).seq);
-  }
-
-  /** Send the letter of payment `id`, which was made and whose letter did not go out: to nobody but the owner that the name had then. */
-  async tell(id: string): Promise<Entry> {
-    const a = (await this.activity()).find(e => e.id === id);
-    if (!a?.link || !a.name || a.status === "done") throw new Error("There is no such payment that waits for its letter.");
-    const { name, owner, link } = a;
-    return this.#do(`Told @${name} of a payment`, async () => {
-      const now = await this.find(name);
-      if (!owner || now?.owner !== owner || now.warning || !now.payment) throw new Error(`@${name} has changed since you paid. Take the payment back, and look again.`);
-      const seq = await this.#tell(now.payment, link.seed);
-      await this.#note(id, { status: "done", detail: "" });
-      return { seq, detail: "" };
-    });
-  }
-
-  /** The wallet's names, and the payments that wait for them. Every letter is read, and only the wallet can tell which are its own: the node is asked nothing that
-   *  another reader would not ask. */
-  async #letters(node: Node): Promise<{ names: string[]; letters: Letter[] }> {
-    const names = (await this.#lists.get("names") ?? []) as string[];
-    // A wallet that came by its recovery code knows of no name, and its letters are there all the same.
-    if (!names.length && !(this.wallet.readsLetters() && await this.#keepsNames(node))) return { names, letters: [] };
-    const seen = await this.#seenLetters();
-    const all = await node.letters(BigInt(seen.next)), next = all.length ? String(BigInt(all[all.length - 1]!.number) + 1n) : seen.next;
-    const mine = all.length ? await this.wallet.letters(all.map(l => ({ number: l.number, envelope: l.envelope_hex }))) : [];
-    if (!all.length) return { names, letters: seen.open };
-    // One may have been taken while the wallet read the others.
-    const open = [...new Map([...(await this.#seenLetters()).open, ...mine].map(({ number, seed }) => [number, { number, seed }])).values()];
-    await this.#lists.set("letters", { next, open });
-    return { names, letters: open };
-  }
-  /** Whether this network has names. */
-  #keepsNames(node: Node): Promise<boolean> { return this.#named ??= node.network().then(n => n.names === true).catch(e => { this.#named = undefined; throw e; }); }
-  async #seenLetters(): Promise<{ next: string; open: Letter[] }> { return (await this.#lists.get("letters") ?? { next: "0", open: [] }) as { next: string; open: Letter[] }; }
-  /** The payment of `seed` is taken, or its sender has it back. */
-  async #ended(seed: string): Promise<void> {
-    const seen = await this.#seenLetters();
-    if (seen.open.some(l => l.seed === seed)) await this.#lists.set("letters", { ...seen, open: seen.open.filter(l => l.seed !== seed) });
   }
 
   // --- The studio's pieces ---
@@ -3080,9 +2955,8 @@ export type TakeNameV2Options = {
   evaluation?: BlindEvaluation;
   /** Explicit fee approval for initial global registration. Save the public
    * packets before posting so an interrupted upload can be reconciled. */
-  lease?: LeaseTerms & { payer: Payer; assertCurrent?(): void; save(upload: LeaseUpload): Promise<void>;
-    beforeFirst?(inboxSeq: string): Promise<void>; confirmed?(next: number, entry: Enqueued): Promise<void> };
-  offerInbox?(upload: LeaseUpload): void;
+  /** The signed operation did not get an answer: it can go in by Solana's inbox. */
+  offerInbox?(upload: Upload): void;
   /** Evidence for a non-scoped registration. Scoped records carry their own opening. */
   proof?: string;
   /** Publish this challenge on the profile and prove the resulting HTTPS GET. */

@@ -63,22 +63,22 @@ Look up `account` in `GET /credentials`. In `GET /state`, find the `venueProofs`
 
 The two programs are `credential_word` and `credential_leg`. Their entry theorems are `word_sound`, `act_sound` and `verified_action` in `PanZk.Zkvm.SolanaSquaredCredentialLegSound`. The ledger step checks the issuer account signature. The proof of membership uses the holder's secret and the door's public capability.
 
-Committee members still check admission to a gated pool. The committee signs whole snapshots, including the list of leaves and the lookup from claim tags to recipients. The proof commits to the list root and the claims log root. A reader using those lookups relies on the snapshot or can replay the published entries.
+No network has a door before its shielded pool yet: `gated_pool` in a manifest is refused, because no proof of a batch says whom such a door let in. The committee signs whole snapshots, including the list of leaves and the lookup from claim tags to recipients. The proof commits to the list root and the claims log root. A reader using those lookups relies on the snapshot or can replay the published entries.
 
 ## Run a network with credentials
 
 On your machine, with an issuer that enrols whoever asks under whatever they say, a faucet that pays each credential once a day, and a poll:
 
 ```sh
-solana-squared localnet up --dir net --credentials               # add --gated-pool for a door before the shielded pool
+solana-squared localnet up --dir net --credentials
 ```
 
 `GET /credentials` then says what the doors ask, and the web app has a Credentials page in its menu. It works the same with many producers (`--profile samasika`).
 
-For a network that others join, `solana-squared keygen --credentials [--gated-pool]` writes the same files:
+For a network that others join, `solana-squared keygen --credentials` writes the same files:
 
-* `[genesis_credentials]` in `network.toml`, which every node reads: the issuer's public key, `gated_pool`, `region` (whose adults may trade behind the door) and `[genesis_credentials.poll]`. A network has it from its beginning. A node with another table makes other batches than the rest.
-* `[credentials]` in the TOML file of the first node that makes batches: `issuer_key_file`, `dir` for the issuer's journal, and `faucet`, the URL of the process that pays claims. Start that one as in [A faucet](operating.md#a-faucet), at that address. Without `faucet` no claim is paid, and the poll and the pool work.
+* `[genesis_credentials]` in `network.toml`, which every node reads: the issuer's public key and `[genesis_credentials.poll]`. A network has it from its beginning. A node with another table makes other batches than the rest.
+* `[credentials]` in the TOML file of the first node that makes batches: `issuer_key_file`, `dir` for the issuer's journal, and `faucet`, the URL of the process that pays claims. Start that one as in [A faucet](operating.md#a-faucet), at that address. Without `faucet` no claim is paid, and the poll works.
 
 To put your own issuer in, make its key with `solana-squared credentials issuer-key --file issuer.key`. It prints what `issuer_pubkey_hex` is.
 
@@ -92,11 +92,9 @@ The issuer signs an update for the next batch. Once a revocation takes effect, t
 Know these limits:
 
 * The issuer's list has room for 1,024 people for as long as `dir` is kept. A revoked one keeps the place.
-* The clean set has room for 4,096 notes, and the owner of a later one cannot trade behind the door.
 * The issuer's day is the scope of a claim. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
 * A batch takes up to sixteen names, claims and votes together. A proof-bound door takes at most one vote or faucet claim in that batch. Its proof needs the first closing of the original batch.
 * A proof-bound door retains 65,536 spent tags across all scopes. At that limit it refuses further votes and claims. A new day does not free space.
-* A gated pool needs to change the shared sanctions list. It cannot run alongside a proof-bound directory. The poll and faucet can.
 * An exit or a renewal needs no admission. The notes that it makes without one are not clean, and cannot be traded there.
 * A merge of up to eight notes needs none either, and the note it makes without one is not clean. With an admission that shows every merged note in the clean set and outside the bad one, two notes to a proof, the note it makes is clean (Lean `gated_merge_innocent`). The wallet merges only clean notes when it shows its credential.
 

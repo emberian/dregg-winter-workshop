@@ -1,1 +1,1 @@
-names	solana-squared-runtime	lib	-	names::tests a_batch_that_registers_names	light	-	--nocapture
+names	solana-squared-runtime	lib	-	names::tests names_desk::v2::tests	light	-	--nocapture

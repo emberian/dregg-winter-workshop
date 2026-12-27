@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // One file exchange at a time per directory worker. The page gets only a
-// blinded request, a PIR query, a sealed record, or the selected public fields.
+// blinded request, a sealed record, or the selected public fields.
 import type { NamesDesk, Pin } from "../../wallet-ext/src/names.ts";
 import { hex } from "../../wallet-ext/src/wire.ts";
 import { parseNameLocator, shadow } from "./zooko_resolver.ts";
 
 export type Start = {
-  action: "begin"; text: string; goal: "snapshot" | "open" | "seal";
+  action: "begin"; text: string; goal: "open" | "seal";
   pin: string; token: string; descriptor: Uint8Array;
   chain: string; scheme: string;
 };
@@ -15,9 +15,9 @@ export type Exchange = Start | { action: "reply" | "open"; id: string; bytes: Ui
   | { action: "cancel"; id: string };
 export type Opened = {
   step: "opened"; principal: string; sequence: string; expiry: string;
-  routes: string[]; endpoint: Record<string, string> | null; pinned: boolean;
+  routes: string[]; endpoint: Record<string, string> | null;
 };
-type Result = Opened | { step: "closed" | "absent" | "ready" | "sealed" | "blind" | "query" };
+type Result = Opened | { step: "closed" | "ready" | "sealed" | "blind" };
 export type ExchangeResult = { kind: "v2"; id: string; data: Result; bytes: Uint8Array };
 
 const random = (n = 32) => hex(crypto.getRandomValues(new Uint8Array(n)));
@@ -71,28 +71,25 @@ export class LivingReader {
         const { locator, handle, ...route } = target(input);
         turn = { id: random(16), goal: input.goal, step: "ready", handle };
         const committee = locator.kind === "GlobalHandle" || locator.kind === "WebAttested";
-        const pin = input.goal === "snapshot" ? { pin: input.pin } : committee ? { committee: input.pin } : {};
-        answer = await run({ begin: { instance: this.instance, locator, ...route, ...pin,
-          ...(committee ? { token: input.token } : {}), random: random() } }, input.descriptor);
+        answer = await run({ begin: { instance: this.instance, locator, ...route,
+          ...(committee ? { committee: input.pin, token: input.token } : {}), random: random() } }, input.descriptor);
       } else {
         turn = prior!;
         if (input.action === "cancel") answer = await run("cancel");
         else if (input.action === "reply" && turn.step === "blind") answer = await run("unblind", input.bytes);
-        else if (input.action === "reply" && turn.step === "query") answer = await run("finish", input.bytes);
         else if (input.action === "open" && turn.goal === "open" && turn.step === "ready") answer = await run("open", input.bytes);
         else if (input.action === "seal" && turn.goal === "seal" && turn.step === "ready") {
           try { answer = await run({ seal: { slot: input.slot, expiry: input.expiry, nonce: random(24) } }, input.bytes); }
           finally { input.bytes.fill(0); }
         } else throw new Error();
       }
-      if (answer.ok.step === "ready" && turn.goal === "snapshot") answer = await run({ ask: { random: random() } });
       const data = answer.ok;
       if (data.step === "opened" && turn.handle) {
         // Handles and private labels can both appear in the contact list.
         // A lookalike can veto an endpoint but can never select one.
         if (shadow(pins, "DirectoryName", turn.handle, data.principal)) throw new Error();
       }
-      if (data.step === "ready" || data.step === "blind" || data.step === "query")
+      if (data.step === "ready" || data.step === "blind")
         this.turn = { ...turn, step: data.step };
       return { kind: "v2", id: turn.id, data, bytes: answer.blob };
     } catch {

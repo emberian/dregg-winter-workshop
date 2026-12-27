@@ -8,8 +8,7 @@
 // `relays` (plus unified `/play/node` parity when served by `solana-squared front`),
 // installs the unpacked Cipherclerk Chrome extension in Chromium, opens `<FlowCurveInstrument />`
 // on Markets, shapes the interactive curve, proves & submits a real confidential
-// `FlowCurveOrder` swap (`POST /swap`), and, where registration is proved, submits a single-use GGM sealed envelope
-// (`GET /ggm/ticket` -> `submitSealedEnvelope` -> `POST /submit` `sealed_gg_envelope`).
+// `FlowCurveOrder` swap (`POST /swap`), and, where registration is proved, registers a name of the wallet's own (`POST /names/v2/submit`).
 //
 // Usage:
 //   NODE_PATH=~/tools/playwright/node_modules STAGE_URL=http://127.0.0.1:18847 \
@@ -52,7 +51,7 @@ const arg = name => {
 
 const LOCALNET = hasFlag("--localnet");
 const ALLOW_NO_RELAYS = hasFlag("--allow-no-relays");
-const SKIP_ENVELOPE = hasFlag("--skip-sealed-envelope");
+const SKIP_NAME = hasFlag("--skip-name");
 const BIN = arg("--bin") ?? process.env.SOLANA_SQUARED_BIN;
 const PROGRAM = arg("--program") ?? process.env.SOLANA_SQUARED_SBF_SO ?? process.env.VAULT_NODE_SO ?? join(repoRoot, "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so");
 const DIST = arg("--dist") ?? join(webRoot, "dist");
@@ -377,13 +376,9 @@ try {
   const page = await context.newPage();
   attachErrorListeners("app", page);
 
-  const wireObserved = { sealedEnvelopeBodies: [], ticketRequests: 0 };
+  const registrations = [];
   context.on("request", req => {
-    if (req.method() === "GET" && req.url().split("?")[0] === nodeUrl + "/ggm/ticket") wireObserved.ticketRequests++;
-    if (req.method() === "POST" && req.url() === nodeUrl + "/submit") {
-      const body = req.postDataJSON();
-      if (body?.kind === "sealed_gg_envelope") wireObserved.sealedEnvelopeBodies.push(body);
-    }
+    if (req.method() === "POST" && req.url() === nodeUrl + "/names/v2/submit") registrations.push(req.postDataJSON());
   });
 
   await page.goto(`${stageUrl}/#/`);
@@ -503,41 +498,35 @@ try {
   if (SHOTS) await page.screenshot({ path: join(SHOTS, "02-after-flow-swap.png"), fullPage: true });
   step(`confidential FlowCurveOrder proved in browser & accepted in ${((Date.now() - swapStart) / 1000).toFixed(1)} s: ${swapOutcomeText.replace(/\s+/g, " ").trim()}`);
 
-  // --- Phase 4C: Drive real single-use GGM sealed envelope (`sealed_gg_envelope`) via @name registration ---
-  const canRegister = !SKIP_ENVELOPE && net.names && directoryProof(await fetchJson(nodeUrl + "/state"), (await fetchJson(nodeUrl + "/names")).key_hex, "directory");
+  // --- Phase 4C: register a path of the wallet's own key, which a wallet that is no part of the page can ---
+  const canRegister = !SKIP_NAME && net.names && directoryProof(await fetchJson(nodeUrl + "/state"), (await fetchJson(nodeUrl + "/names")).key_hex, "directoryV2");
   if (canRegister) {
-    const demoHandle = `flowdemo${Date.now().toString(36).slice(-6)}`;
+    const path = `demo/${Date.now().toString(36)}`, start = Date.now();
     await page.goto(`${stageUrl}/#/apps/names`);
-    const takePanel = page.getByRole("region", { name: /Take a name|Your name/ });
-    await takePanel.waitFor();
-    await takePanel.getByLabel(/Name|Another name/).fill(demoHandle);
-    const takeBtn = takePanel.getByRole("button", { name: "Take it", exact: true });
-    const envStart = Date.now();
-
+    const panel = page.getByRole("region", { name: /Take a name|Your name/ });
+    await panel.waitFor();
+    await panel.getByLabel(/Name|Another name/).fill(path);
+    const register = panel.getByRole("button", { name: "Register " + path, exact: true });
     await approveAllWhile((async () => {
-      const result = await runAction(takeBtn, TIMEOUT_MS);
-      assert.equal(result.is, "done", "sealed name failed: " + result.text);
+      const result = await runAction(register, TIMEOUT_MS);
+      assert.equal(result.is, "done", "registration failed: " + result.text);
     })(), /Take a name/i);
-
-    assert.ok(wireObserved.ticketRequests > 0, "expected browser/wallet to fetch GET /ggm/ticket for single-use GGM envelope");
-    assert.ok(
-      wireObserved.sealedEnvelopeBodies.some(b => b.kind === "sealed_gg_envelope" && typeof b.envelope_wire_hex === "string" && b.envelope_wire_hex.length > 64),
-      "expected POST /submit with kind='sealed_gg_envelope' and non-empty envelope_wire_hex",
-    );
-    await takePanel.getByText(`@${demoHandle}`).waitFor();
+    assert.equal(registrations.length, 1);
+    assert.equal(registrations[0].op, "register");
+    assert.ok(!JSON.stringify(registrations[0]).includes(path), "the node is told the name");
     await waitForSettlement(nodeUrl, (await fetchJson(nodeUrl + "/state")).batches, TIMEOUT_MS);
-    if (SHOTS) await page.screenshot({ path: join(SHOTS, "03-sealed-envelope-name.png"), fullPage: true });
-    step(`single-use GGM sealed_gg_envelope submitted & settled (@${demoHandle}) in ${((Date.now() - envStart) / 1000).toFixed(1)} s`);
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, "03-name.png"), fullPage: true });
+    step(`${path} registered & settled in ${((Date.now() - start) / 1000).toFixed(1)} s`);
   }
 
-  if (!SKIP_ENVELOPE && !canRegister) {
+  if (!SKIP_NAME && !canRegister) {
     await page.goto(stageUrl + "/#/apps/names");
     await page.getByText(/Registration requires a proof|Names are unavailable/).first().waitFor();
-    assert.equal(await page.getByRole("button", { name: "Take it", exact: true }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: /^Register / }).count(), 0);
     step("no proof for name registration on this network, verified read-only directory");
   }
   assert.deepEqual(consoleErrors, [], `unexpected browser/extension console errors:\n${consoleErrors.join("\n")}`);
-  console.log("Flow order settled on L1", { envelope: !!canRegister, onionGateway: Boolean(onionUrl) });
+  console.log("Flow order settled on L1", { name: !!canRegister, onionGateway: Boolean(onionUrl) });
 } catch (err) {
   for (const [idx, p] of openHandles.flatMap(c => c.pages()).entries()) {
     const url = p.url();

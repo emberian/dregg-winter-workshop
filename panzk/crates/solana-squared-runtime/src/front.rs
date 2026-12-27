@@ -230,10 +230,8 @@ pub const EXIT_HEADER: &str = "x-solana2-exit";
 pub const EXIT_MAGIC: &[u8] = crate::exit_file::MAGIC;
 /// Concurrent upstream fetches of `/exit.ssq` allowed at once.
 pub const EXIT_FETCHES: usize = 4;
-/// A reader's key for private look-ups of names, which the node works on for seconds.
-const KEY: &str = "/names/key";
 /// A turn of a wallet's port with its proof ([`crate::book::port::Call`]), and the proof of one that its devices signed, which the node works on
-/// for seconds as it does on a reader's key.
+/// for seconds.
 const PORT: &str = "/custody/port";
 const PROVE: &str = "/custody/port/prove";
 /// An Agile move submits both the admission and its equivalence or migration proof in hex.
@@ -280,14 +278,13 @@ pub fn looks(path: &str) -> bool {
     if crate::net::note_sync::public(path, false) { return true; }
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/exit.ssq" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/v2/snapshot" | crate::net::blind_names::PARAMS | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/exit.ssq" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/v2/snapshot" | crate::net::blind_names::PARAMS | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
         || tail("/light/account/").or_else(|| tail("/programs/")).or_else(|| tail("/light/agent/")).is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/agents/brain/").is_some_and(|k| k.len() == 100 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/agents/beacon/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
-        || tail("/names/letters/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || tail("/ledger/").is_some_and(|p| p.split('/').count() <= dsig_solana_wire::wind_out::MAX_WAY && p.split('/').all(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit())))
         || tail("/child/").is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
         || tail("/layers/trips/").or(tail("/layers/swaps/")).is_some_and(named)
@@ -328,7 +325,7 @@ pub fn takes(path: &str) -> bool {
     if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
     if is_v2_ask(path) { return true; }
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -410,12 +407,11 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
     match path {
         "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
-        // Signed records and on-boarding actions only. No seat RPC or
-        // network setup through the browser's directory route.
+        // Signed records only. No seat RPC or network setup through the browser's directory route.
         "/names/v2/submit" => {
             use crate::names::v2::Op;
             match serde_json::from_slice::<Op>(body) {
-                Ok(op @ (Op::Register { .. } | Op::Lock { .. } | Op::Approve { .. } | Op::Graduate { .. }))
+                Ok(op @ Op::Register { .. })
                     if op.encode().len() <= oblivious_naming::MAX_TX_BYTES => Ok(()),
                 _ => Err("expected a directory action"),
             }
@@ -539,10 +535,8 @@ pub fn post_limit(path: &str) -> usize {
     match path {
         "/improve" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT => MOST_IMPROVEMENT,
         _ if improves(path) => BODY_SHARE,
-        KEY => crate::names_desk::MOST_KEY,
         p if crate::net::note_sync::public(p, true) => crate::names_desk::MOST_ASK,
         p if is_v2_ask(p) => crate::names_desk::MOST_ASK,
-        "/names/ask" => crate::names_desk::MOST_ASK,
         "/names/v2/submit" => oblivious_naming::MAX_TX_BYTES,
         _ => MOST,
     }
@@ -557,9 +551,8 @@ pub fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Resu
         p if p.starts_with("/layers/swaps") => What::Look,
         p if crate::net::note_sync::public(p, true) => What::Query,
         p if is_v2_ask(p) => What::Query,
-        "/names/ask" | crate::net::blind_names::EVAL | crate::net::blind_names::PROFILE => What::Query,
+        crate::net::blind_names::EVAL | crate::net::blind_names::PROFILE => What::Query,
         crate::net::blind_names::TICKET => What::Ticket,
-        KEY => What::Key,
         PROVE => What::Prove,
         // An issuer for tests enrolls whoever asks, so that is what an address is let do a few times. A claim is a credential's, once a day from anywhere.
         "/credentials/enroll" => What::Faucet,
@@ -574,7 +567,7 @@ pub fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Resu
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute"));
     };
     // What is not taken here uses up nobody's share.
-    if let Err(why) = if matches!(what, What::Look | What::Solana | What::Key | What::Prove | What::Query | What::Ticket) { Ok(()) } else { acts(path, body) } {
+    if let Err(why) = if matches!(what, What::Look | What::Solana | What::Prove | What::Query | What::Ticket) { Ok(()) } else { acts(path, body) } {
         return Err(refuse(StatusCode::BAD_REQUEST, why));
     }
     Ok((what, seat))
@@ -660,7 +653,6 @@ pub enum What {
     SolanaDay,
     Act,
     Faucet,
-    Key,
     /// The proof of a turn of a wallet's port.
     Prove,
     Query,
@@ -672,7 +664,7 @@ pub enum What {
 const SPAN: fn(What) -> Duration = |w| match w {
     What::Look | What::Peer => Duration::from_secs(10),
     What::Solana => Duration::from_secs(10),
-    What::Act | What::Key | What::Prove | What::Query | What::Proof | What::Ticket => Duration::from_secs(600),
+    What::Act | What::Prove | What::Query | What::Proof | What::Ticket => Duration::from_secs(600),
     What::Faucet | What::SolanaDay => Duration::from_secs(86_400),
 };
 
@@ -721,13 +713,12 @@ impl Known {
             What::Peer => (l.peers, "too many messages from your address: wait some seconds"),
             What::Proof => (l.proofs, "too many proofs from your address: wait some minutes"),
             What::Query => (l.queries, "too many look-ups from your address: wait some minutes"),
-            What::Key => (l.keys, "too many keys for private look-ups from your address: wait some minutes"),
             What::Prove => (l.keys, "too many proofs of a wallet's turns asked from your address: wait some minutes"),
             What::Faucet => (l.faucet, "too many requests to the faucet from your address: come back tomorrow"),
         };
         let mut all = match what {
             What::Look | What::Solana | What::SolanaDay | What::Proof | What::Peer => None,
-            What::Key | What::Prove => Some((&mut self.all_keys, l.all_keys)),
+            What::Prove => Some((&mut self.all_keys, l.all_keys)),
             What::Query => Some((&mut self.all_queries, l.all_queries)),
             What::Ticket => Some((&mut self.all_tickets, l.all_actions)),
             What::Act | What::Faucet => Some((&mut self.all, l.all_actions)),
@@ -1137,10 +1128,10 @@ follower = "http://127.0.0.1:18994"
                   &format!("/names/v2/ask/{k}/opening"), &format!("/names/v2/ask/{k}/register")] {
             assert!(!looks(p) && !takes(p), "{p}");
         }
-        for p in ["/network", "/manifest", "/state", "/bounties", "/pool/buckets", "/status", "/next", "/faucet", "/names", "/names/whole", "/names/tables", "/names/letters/0", "/studio", "/studio/whole", &format!("/studio/proof/{}", "ab".repeat(50)), "/child/0", "/layers", "/layers/trips/0123456789abcdef", "/light/batch/0", &format!("/light/account/{k}")] {
+        for p in ["/network", "/manifest", "/state", "/bounties", "/pool/buckets", "/status", "/next", "/faucet", "/names", "/studio", "/studio/whole", &format!("/studio/proof/{}", "ab".repeat(50)), "/child/0", "/layers", "/layers/trips/0123456789abcdef", "/light/batch/0", &format!("/light/account/{k}")] {
             assert!(looks(p), "{p}");
         }
-        for p in ["/bounties/", "/bounties/fund", "/child/", "/child/00", "/layers/", "/layers/trips/", "/layers/trips/zz", "/peer", "/rpc", "/names/", "/names/key", "/names/letters/x", "/studio/", "/studio/proof/", "/studio/proof/../names", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
+        for p in ["/bounties/", "/bounties/fund", "/child/", "/child/00", "/layers/", "/layers/trips/", "/layers/trips/zz", "/peer", "/rpc", "/names/", "/names/key", "/names/ask", "/names/whole", "/names/letters/0", "/studio/", "/studio/proof/", "/studio/proof/../names", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
             assert!(!looks(p), "{p}");
         }
         // Two epochs, and nothing a wallet could say of itself.
@@ -1189,7 +1180,7 @@ follower = "http://127.0.0.1:18994"
             assert!(!looks(p) && acts(p, b"{}").is_err(), "{p}");
         }
         // What the rules name has a way through, and what they do not has none.
-        for p in ["/submit", "/swap", "/swap/keeper", "/flow-settle", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana", "/names/key", "/names/ask"] {
+        for p in ["/submit", "/swap", "/swap/keeper", "/flow-settle", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana"] {
             assert!(takes(p), "{p}");
         }
         for p in ["/rpc", "/peer", "/v1/prover/submit", "/improve/", "/watchtower/preconf", "/pool/buckets"] {

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Bound-key lane-18 proof environment and state sealing for the shared
-//! directory, studio, and credential-doors account on `L1ZkProof` networks.
+//! The key of the directory's account, and the proofs of what a batch does to it. The key takes six shapes of proof and no signature: `directory_seal` closes a batch, `directory_edit`
+//! checks a change with a proof of the program that ran it (`directory_edit_child`), and the others are of the doors and of the studio.
 //!
-//! The deployment supplies the six registered account programs, both child
-//! receivers and five hiding guest descriptors. They are loaded once and
-//! cached for this process. No descriptor comes from a client proof.
+//! The verifiers are read once from the deployed directory. None of them ever comes from a client's proof.
 
 use std::sync::{Arc, Mutex};
 
@@ -30,7 +28,7 @@ use panzk_zkvm::solana_squared::evidence::Proof;
 use crate::config::{NetworkManifest, decode_hex_exact};
 use crate::core::installed;
 
-/// Process-wide immutable verifier descriptors for the 6-shape shared bound account.
+/// The verifiers of the account's six shapes, and of the proofs that those check in turn.
 pub(crate) struct BoundDescriptors {
     pub shapes: [Descriptor; BOUND_SHAPE_NAMES.len()],
     pub edit_desc: Descriptor,
@@ -100,32 +98,11 @@ pub struct BoundDirectoryEnv {
 }
 
 impl BoundDirectoryEnv {
-    /// True when `NetworkManifest` carries any pinned directory configuration
-    /// (`toprf_key_commit`, `lease`, or `receipt_roster`).
-    pub fn has_directory_pins(m: &NetworkManifest) -> bool {
-        m.directory_toprf_key_commit_hex
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || m.directory_lease.is_some()
-            || m.directory_receipt_roster_hex
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-    }
-
-    /// True when the manifest pins a proof-settled directory on a vault that accepts
-    /// recursive lane-18 roots (`program_calls()`).
-    pub fn should_bind(m: &NetworkManifest) -> bool {
-        m.execution.program_calls() && Self::has_directory_pins(m)
-    }
-
     pub fn load(m: &NetworkManifest, inst: Root) -> Result<Self, String> {
-        let descs = BoundDescriptors::load()?;
         let toprf_key_commit: [u8; 50] = match &m.directory_toprf_key_commit_hex {
             Some(h) if !h.trim().is_empty() => decode_hex_exact("directory_toprf_key_commit_hex", h)?,
             _ => [0u8; 50],
         };
-        let scope = super::Names::scope(&inst);
-        let home = super::v2::home(&scope);
         let lease = match &m.directory_lease {
             Some(l) => {
                 if l.treasury == [0; 32]
@@ -133,7 +110,7 @@ impl BoundDirectoryEnv {
                     || l.slots == 0
                 {
                     return Err(format!(
-                        "bound directory lease requires a non-zero treasury, price >= {} lamports (L1 exit rent floor), and positive term slots",
+                        "a directory lease requires a non-zero treasury, price >= {} lamports (L1 exit rent floor), and positive term slots",
                         super::v2::MIN_DIRECTORY_LEASE_LAMPORTS
                     ));
                 }
@@ -152,6 +129,12 @@ impl BoundDirectoryEnv {
             }
             _ => od::ReceiptRoster::EMPTY.commitment(),
         };
+        Self::of(inst, toprf_key_commit, m.directory_epoch, lease, roster_digest)
+    }
+
+    fn of(inst: Root, toprf_key_commit: [u8; 50], directory_epoch: u64, lease: od::LeasePolicy, roster_digest: Root) -> Result<Self, String> {
+        let descs = BoundDescriptors::load()?;
+        let home = super::v2::home(&super::Names::scope(&inst));
         let dir_authority =
             dir_authority_with_roster_digest(&toprf_key_commit, &home, lease, roster_digest);
         let pins = Pins {
@@ -173,7 +156,7 @@ impl BoundDirectoryEnv {
             dir_authority,
             home,
             toprf_key_commit,
-            directory_epoch: m.directory_epoch,
+            directory_epoch,
             lease,
             roster_digest,
         })
@@ -245,8 +228,27 @@ impl BoundDirectoryEnv {
             "metaSlot": meta.meta_slot.to_string(),
             "mailCount": meta.mail_count.to_string(),
             "graceSlots": self.lease.grace_slots.to_string(),
+            "treasury": hex32(&self.lease.treasury),
+            "lamports": self.lease.price.to_string(),
+            "slots": self.lease.max_term.to_string(),
+            "roster": hex32(&self.roster_digest),
         })
     }
+}
+
+/// Check what [`BoundDirectoryEnv::frame_json`] says against `state`, the commitment of the directory's account: `directory` is the digest of the directory's state, and `committee` the
+/// commitment of its TOPRF committee.
+pub(crate) fn opened(v: &Value, scope: &[u8; 32], directory: &[u8; 50], committee: &[u8; 50], state: &[u8; 50]) -> Result<(), String> {
+    let root = |k: &str| -> Result<Root, String> { Ok(key_of(&decode_hex_exact::<32>(k, v[k].as_str().ok_or_else(|| format!("missing {k}"))?)?)) };
+    let number = |k: &str| -> Result<u64, String> { v[k].as_str().and_then(|n| n.parse().ok()).ok_or_else(|| format!("missing {k}")) };
+    let lease = od::LeasePolicy { treasury: root("treasury")?, price: number("lamports")?, max_term: number("slots")?, grace_slots: number("graceSlots")? };
+    let of = dir_authority_with_roster_digest(committee, &super::v2::home(scope), lease, root("roster")?);
+    let pins = Pins { authority: authority_root(of, root("credShape")?), edit: root("editPin")?, gate: root("gatePin")?, studio: root("studioPin")? };
+    let frame = Frame { directory: step::h(short(directory), root("meta")?), studio: root("studio")?, doors: root("doors")?, config: pins.config() };
+    if wide(&frame.commitment()) != *state {
+        return Err("another directory than the settled account's".into());
+    }
+    Ok(())
 }
 
 /// One `DirectoryEdit` transition already appended to the batch's `StepBook` tape
@@ -417,7 +419,7 @@ pub(crate) fn prove_pending_edit(
 
 /// Append the closing `DirectorySeal` (`Action::SealBatch(slot)`, shape 0) transition to
 /// `batch` and (when `prove == true`) attach its `Proof::Proven(ProgramCall)` for
-/// ClosingBook lane 18. Never falls back to `names::seed()`.
+/// lane 18 of the closing book.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_directory_seal(
     env: &BoundDirectoryEnv,
@@ -482,4 +484,10 @@ pub(crate) fn append_directory_seal(
         proofs.push(None);
     }
     Ok(())
+}
+
+/// The directory of a network that has no committee of its own, for tests of what needs no manifest.
+#[cfg(test)]
+pub(crate) fn test_env(inst: Root) -> BoundDirectoryEnv {
+    BoundDirectoryEnv::of(inst, [0; 50], 0, od::LeasePolicy::DISABLED, od::ReceiptRoster::EMPTY.commitment()).unwrap()
 }

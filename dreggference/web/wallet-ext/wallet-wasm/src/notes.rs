@@ -254,11 +254,6 @@ impl NoteKeys {
         Some(NoteRecord { kem: Box::new(*kem), body: r.body.0, cm: r.commitment.0 })
     }
 
-    /// The seed of a payment link that is sealed to an address of this wallet.
-    pub fn opens(&self, envelope: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
-        crate::naming::mail::open(&self.view, envelope)
-    }
-
     /// What this wallet has of the piece `of` of a collection, if it holds it.
     pub fn holds(&self, envelope: &held::Envelope, of: &held::Record) -> Option<held::Held> {
         envelope.open(&self.view, &pool5_pk_prf(&self.spend), of)

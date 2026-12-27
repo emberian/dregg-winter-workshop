@@ -1986,7 +1986,7 @@ pub(crate) mod tests {
             edge_label: None,
             slots: if rich {
                 vec![RoutedCapSlot::ShieldedPay {
-                    mlkem1024_ek_digest: [1; 32],
+                    address: Box::new(crate::PaymentAddress([1; dsig_realcrypto::mlkem_diversified::ADDRESS_BYTES])),
                     fmd_detect_tag: [5; 32],
                     pool_home: [8; 32],
                 }]

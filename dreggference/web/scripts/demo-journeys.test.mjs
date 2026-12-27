@@ -316,7 +316,7 @@ row("apps: creation links and directory actions agree with this proof network", 
   await page.getByRole("heading", { name: proofApps || net.contracts || net.agents ? /Create an app account/ : /App accounts are unavailable/ }).waitFor();
   for (const kind of ["contract", "identity", "treasury", "agent"]) await link(kind + "/new", kind === "agent" ? net.agents : kind === "treasury" ? net.provenTreasuries || net.contracts : !net.provenContracts && net.contracts);
   for (const [part, supported, reason, action] of [
-    ["names", ["directoryV2", "directory"], /Registration requires a proof/, /^Take it$|^Register /],
+    ["names", ["directoryV2"], /Registration requires a proof/, /^Register /],
     ["credentials", ["credentials"], /require a credential proof/, /Get a test credential|Vote for this|Claim for my account/],
     ["studio", ["studio"], /Minting and transfers require a Studio proof/, /Mint it|Open wallet and mint/],
   ]) {
@@ -412,8 +412,7 @@ row("name: a name is taken, and somebody with no wallet finds its account by it"
     if (forced) assert.fail("this network has no names");
     return t.skip("this network has no names");
   }
-  const v2 = await supports("directoryV2"), v1 = !v2 && await supports("directory");
-  if (!v2 && !v1) {
+  if (!await supports("directoryV2")) {
     if (forced) assert.fail("no L1 proof for wallet name registration (expected directoryV2 l1_proof)");
     return t.skip("no L1 proof for wallet name registration");
   }
@@ -422,26 +421,22 @@ row("name: a name is taken, and somebody with no wallet finds its account by it"
   await a.go("apps/names");
   const own = a.panel("Take a name"), field = at => at.locator("input:not([type=checkbox])").first();
   await field(own).fill(name);
-  if (v2) {
-    const names = await ask("/names"), state = await ask("/state");
-    assert.ok(names.v2, "directoryV2 l1_proof requires live v2 directory setup");
-    const policy = state.venueProofs?.find(p => p.venue === "directoryV2" && p.address === names.key_hex);
-    assert.equal(policy?.proofMode, "l1_proof", "directoryV2 must settle under l1_proof");
-    const settled = await watchChange(NODE, "directoryV2", T);
-    const register = own.getByRole("button", { name: "Register @" + name, exact: true });
-    await until("the page can register @" + name, () => register.isEnabled());
-    const out = await register.locator("xpath=..").locator(".outcome").elementHandle();
-    await register.click();
-    const result = await until("owner: Register @" + name, async () => {
-      const now = await out.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim(), here: e.isConnected }));
-      if (["done", "failed"].includes(now.is)) return now;
-      if (!now.here) throw new Error(`owner: Register @${name}: the page dropped the form before it said what came of it`);
-    });
-    assert.equal(result.is, "done", `owner: Register @${name}: ${result.text}`);
-    await settled();
-  } else {
-    await a.said(own, "Take it", /^It is yours\.$/);
-  }
+  const names = await ask("/names"), state = await ask("/state");
+  assert.ok(names.v2, "directoryV2 l1_proof requires live v2 directory setup");
+  const policy = state.venueProofs?.find(p => p.venue === "directoryV2" && p.address === names.key_hex);
+  assert.equal(policy?.proofMode, "l1_proof", "directoryV2 must settle under l1_proof");
+  const settled = await watchChange(NODE, "directoryV2", T);
+  const register = own.getByRole("button", { name: "Register @" + name, exact: true });
+  await until("the page can register @" + name, () => register.isEnabled());
+  const out = await register.locator("xpath=..").locator(".outcome").elementHandle();
+  await register.click();
+  const result = await until("owner: Register @" + name, async () => {
+    const now = await out.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim(), here: e.isConnected }));
+    if (["done", "failed"].includes(now.is)) return now;
+    if (!now.here) throw new Error(`owner: Register @${name}: the page dropped the form before it said what came of it`);
+  });
+  assert.equal(result.is, "done", `owner: Register @${name}: ${result.text}`);
+  await settled();
   await c.go("apps/names");
   await field(c.panel("Look somebody up")).fill("@" + name);
   await c.page.getByRole("button", { name: "Look it up", exact: true }).click();

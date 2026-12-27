@@ -127,15 +127,10 @@ pub struct DoorsConfig {
     pub act_shape_hex: Option<String>,
 }
 
-/// A pool's sanctions and clean-note set still change the doors field of
-/// the shared names account. A proof-bound directory fixes that field at
-/// genesis. The separate credential poll and faucet do not change it.
-pub(crate) fn check_directory(m: &crate::config::NetworkManifest, takes_roots: bool) -> Result<(), String> {
-    if takes_roots && m.genesis_credentials.as_ref().is_some_and(|c| c.gated_pool) {
-        let pins = crate::names::v2::ManifestPins::from_manifest(m)?;
-        if pins.toprf_key_commit.is_some() || pins.receipt_roster.is_some() || pins.lease.is_some() {
-            return Err("a gated pool cannot update the sanctions list of a proof-bound directory".into());
-        }
+/// The door before the shielded pool: its sanctions and its set of clean notes are what the nodes keep, and no proof of a batch says them, so no network has it.
+pub(crate) fn no_gated_pool(m: &crate::config::NetworkManifest) -> Result<(), String> {
+    if m.genesis_credentials.as_ref().is_some_and(|c| c.gated_pool) {
+        return Err(format!("genesis_credentials.gated_pool {}", crate::names::NOT_BUILT));
     }
     Ok(())
 }
@@ -659,24 +654,6 @@ impl Doors {
         let mut acts = BinWriter::new();
         self.write_acts(&mut acts);
         short(b"solana-squared.doors/v1", &[&env.digest(), &lists.finish(), &self.book.digest(), &acts.finish()])
-    }
-
-    /// Digest committed inside `names::account()`. On a bound L1-proved credential door,
-    /// the door's state commits exclusively to its dedicated bound account (`b.account`),
-    /// leaving `names::account()` untouched so bound `directoryV2` coexists on the same network.
-    pub fn names_digest(&self, env: &DoorsEnv) -> Hash {
-        if env.bound.is_some() {
-            if env.pool.is_none() {
-                NONE
-            } else {
-                let mut w = BinWriter::new();
-                w.u64_slice(&self.bad_list);
-                w.u64_slice(&self.unclean.iter().copied().collect::<Vec<_>>());
-                short(b"solana-squared.doors-pool/v1", &[&env.digest(), &w.finish()])
-            }
-        } else {
-            self.digest(env)
-        }
     }
 
     fn write_lists(&self, w: &mut BinWriter) {

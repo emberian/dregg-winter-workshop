@@ -1108,9 +1108,6 @@ pub struct RoleConfig {
     /// fees there, and requests that come together share one.
     #[serde(default = "default_gather_ms")]
     pub gather_ms: u64,
-    /// How many names a directory has from which on a light client has its readers ask privately; by default, where that takes them fewer bytes than all of it.
-    #[serde(default)]
-    pub private_names_from: Option<usize>,
     #[serde(default)]
     pub auth_token: Option<String>,
     /// This node is not the operator's: it goes by the network's public manifest, signs what it sends with the key of its seat, and takes what is signed ([`crate::peers`]). It has no `auth_token`.
@@ -1151,6 +1148,9 @@ pub struct RoleConfig {
     /// a gateway directory (`light-client` / `sequencer`) holds `seats.json`, `params.bin`, `committee.pin` and `rate.key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_dir: Option<PathBuf>,
+    /// Of one node that makes batches: the setup of the network's directory, signed by its authority, which the node puts on the ledger where it is not there yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_setup: Option<PathBuf>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -1195,7 +1195,6 @@ impl RoleConfig {
             poll_interval_ms: default_poll_ms(),
             round_timeout_ms: default_round_timeout_ms(),
             gather_ms: default_gather_ms(),
-            private_names_from: None,
             auth_token: None,
             outside: false,
             prover_keys: vec![],
@@ -1210,6 +1209,7 @@ impl RoleConfig {
             credentials: None,
             relayer: None,
             directory_dir: None,
+            directory_setup: None,
         }
     }
 

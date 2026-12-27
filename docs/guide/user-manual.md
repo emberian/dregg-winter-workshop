@@ -199,7 +199,7 @@ A venue can have a door: only adults of one region, say, and only notes that are
 - The issuer of a blinded credential cannot compute your tags. The issuer of an SD-JWT or a driving licence can.
 - An SD-JWT is as strong as P-256, whatever the proof is. The network's own credential is under ML-DSA-44.
 - Solana does not check the door. It takes the committee's word that somebody was let in.
-- The one door that a node opens is before its shielded pool, with `--credentials --gated-pool`. No public network has it.
+- No node has a door before its shielded pool yet.
 
 [Credentials](credentials.md) says how to run and how to pass one.
 

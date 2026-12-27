@@ -7,7 +7,6 @@ import { MessageChannel, Worker } from "node:worker_threads";
 import { once } from "node:events";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { openText, sealText, storeKey } from "../wallet-ext/src/vault.ts";
-import { Names } from "../wallet-ext/src/names.ts";
 import { checkPetname, asciiSkeleton, uts39AsciiSkeleton, parseNameLocator as parse, resolveZooko, shadow } from "../src/lib/zooko_resolver.ts";
 import { NamingBook } from "../src/lib/naming_book.ts";
 import { contactRoots, forgetContacts, storedTurn } from "../src/lib/naming_storage.ts";
@@ -416,29 +415,12 @@ test("Preview never queries the owner for unknown slots or sends the rendezvous 
   assert.equal((await r.lookup("@robert/sol", null)).result.of.payment, null);
 });
 
-test("The private lookup keeps both binary PIR rounds in Names and checks the pinned account", async () => {
-  const calls = [], ok = (ok, byte = 1) => ({ ok, blob: Uint8Array.of(byte) });
-  const names = new Names(async () => ({ call(request) {
-    if (request.root) return ok({ root: "root" });
-    if (request.ask) { assert.equal(request.ask.name, "alice"); return ok(null, 3); }
-    if (request === "record") return ok(null, 4);
-    if (request === "finish") return ok(null);
-    return ok(true);
-  } }));
-  const node = { names: async () => ({ account: { escape: { self: {} }, package_hex: "00" }, names: 1, private: true }),
-    octets: async (path, body) => { calls.push([path, [...(body ?? [])]]); return Uint8Array.of(2); } };
-  const core = { call: req => { assert.equal(req.verifyAccount.anchor, "pin"); return { commitment: alice }; } };
-  assert.equal(await names.find("alice", core, node, { anchor: "pin" }), null);
-  assert.deepEqual(calls, [["/names/tables", []], ["/names/key", [1]], ["/names/ask", [2, 0, 3]], ["/names/ask", [2, 1, 4]]]);
-});
-
 test("Failed or superseded turns cannot export labels, replay a save or overwrite another tab", async () => {
   const c = await custody(), bad = async () => { throw new Error(pin.petname); };
   const safe = e => !e.message.includes(pin.petname);
   let first = true;
-  const worker = new NamingBook({ open: async () => ({ pins: [] }), seal: bad, pins: async () => { if (!first) return bad(); first = false; return { book }; }, pin: async () => ({ pins: [pin] }) },
+  const worker = new NamingBook({ open: async () => ({ pins: [] }), pins: async () => { if (!first) return bad(); first = false; return { book }; }, pin: async () => ({ pins: [pin] }) },
     async () => ({ name: "alice", owner: alice, changes: "1", warning: null, petname: null }), c, undefined, roots());
-  await assert.rejects(worker.handle({ op: { kind: "seal", payment: "", seed: "" } }), safe);
   const reviewed = (await worker.handle({ op: { kind: "lookup", text: "@alice" }, storage: empty })).result.of;
   const save = () => worker.handle({ op: { kind: "save", reviewed, label: pin.petname }, storage: empty });
   await assert.rejects(save(), safe);
@@ -508,19 +490,25 @@ if (existsSync(wasm)) test("The naming worker migrates and removes a real names.
   assert.deepEqual((await call({ kind: "contacts" }, { ...empty, previous })).result.contacts, []);
 });
 
-if (existsSync(wasm)) test("A transferred registration job produces a checked zero-reveal transaction", { timeout: 90_000 }, async t => {
+if (existsSync(wasm)) test("A transferred registration job comes back as the owner's signed record, and is wiped", { timeout: 90_000 }, async t => {
   const { ml_kem1024 } = await import("@noble/post-quantum/ml-kem.js");
   const { publicKey } = ml_kem1024.keygen(new Uint8Array(64).fill(6));
   const port = await namingWorker(t, { stopped: "names-test" });
   // DRGNJOB1 in oblivious-naming/src/job.rs. All keys here are disposable test inputs.
-  const job = new Uint8Array(Buffer.concat([Buffer.from("DRGNJOB1"), Buffer.alloc(32, 1), Buffer.alloc(32, 2),
+  const meta = Buffer.from(JSON.stringify({ slot: "3", expiry: "500", mode: "scoped_public" })), length = Buffer.alloc(4);
+  length.writeUInt32LE(meta.length);
+  const job = new Uint8Array(Buffer.concat([Buffer.from("DRGNV2J1"), length, meta, Buffer.from("DRGNJOB1"), Buffer.alloc(32, 1), Buffer.alloc(32, 2),
     Buffer.alloc(32, 3), Buffer.alloc(40), Buffer.alloc(32, 4), Buffer.alloc(32, 5), Buffer.alloc(16),
     publicKey, Buffer.from("alice")]));
   port.postMessage({ id: 1, method: "prove", args: [job] }, [job.buffer]);
   assert.equal(job.byteLength, 0);
   const [frame] = await once(port, "message");
   assert.equal(frame.error, undefined);
-  assert.equal(new TextDecoder().decode(frame.value.made.subarray(0, 8)), "DRGNTX01");
+  const made = JSON.parse(new TextDecoder().decode(frame.value.made)), record = Buffer.from(made.record, "hex");
+  // The header of the record: a public path of this owner, at the slot and until the expiry that were asked for, under the key that the answer names.
+  assert.deepEqual([record[1], record.readBigUInt64LE(4), record.subarray(12, 62).toString("hex"), record.readBigUInt64LE(62), record.readBigUInt64LE(70), record.subarray(78, 110).toString("hex")],
+    [1, 3n, made.nameKey, 1n, 500n, made.principalPin]);
+  assert.ok(!JSON.stringify(made).includes("01".repeat(32)), "the owner's secret is not in it");
   assert.equal(frame.value.ran.threads, 1);
 });
 
@@ -529,21 +517,22 @@ test("The v2 worker keeps its blind state, uses exact voucher selectors and reje
   const calls = [];
   const reader = new LivingReader(async () => ({ call({ v2 }, blob) {
     calls.push(v2);
-    const step = v2 === "cancel" ? "closed" : v2.begin ? "blind" : v2 === "unblind" ? "ready" : v2.ask ? "query" : "opened";
-    if (v2 === "finish") assert.deepEqual([...blob], [4]);
+    const step = v2 === "cancel" ? "closed" : v2.begin ? "blind" : v2 === "unblind" ? "ready" : "opened";
+    if (v2 === "unblind" || v2 === "open") assert.deepEqual([...blob], [4]);
     return { ok: { step, principal: alice }, blob: Uint8Array.of(5) };
   } }), alice);
   const open = await reader.exchange({ action: "begin", text: "@alice/sol", chain: "501", scheme: "2",
-    pin: bob, token: "00", goal: "snapshot", descriptor: Uint8Array.of(1) }, []);
+    pin: "cc".repeat(50), token: "00", goal: "open", descriptor: Uint8Array.of(1) }, []);
   assert.equal(open.data.step, "blind");
   assert.equal(calls[1].begin.route, "chain:501:2");
   assert.deepEqual(calls[1].begin.locator, { kind: "GlobalHandle", handle: "alice" });
   assert.equal(calls[1].begin.random.length, 64);
+  // A record is opened under a committee, and never in a directory that the ledger did not show.
+  assert.deepEqual([calls[1].begin.committee, "pin" in calls[1].begin], ["cc".repeat(50), false]);
   const reply = { action: "reply", id: open.id, bytes: Uint8Array.of(4) };
   await assert.rejects(reader.exchange({ ...reply, id: "other" }, []));
-  assert.equal((await reader.exchange(reply, [])).data.step, "query");
-  assert.notEqual(calls[1].begin.random, calls[3].ask.random);
-  assert.equal((await reader.exchange(reply, [])).data.step, "opened");
+  assert.equal((await reader.exchange(reply, [])).data.step, "ready");
+  assert.equal((await reader.exchange({ ...reply, action: "open" }, [])).data.step, "opened");
   await assert.rejects(reader.exchange(reply, []));
 });
 
@@ -578,7 +567,7 @@ if (existsSync(wasm)) test("A secret record seals and opens in names.wasm withou
   const begin = { action: "begin", text: "secret:" + alice + "/private", pin: "", token: "", descriptor: new Uint8Array() };
   const start = await send({ ...begin, goal: "seal" });
   assert.equal(start.data.step, "ready");
-  const record = Buffer.concat([Buffer.from("DRGLPR02"), Buffer.from([1,0,0,0,0,0,0,0]), Buffer.alloc(32, 9),
+  const record = Buffer.concat([Buffer.from("DRGLPR03"), Buffer.from([1,0,0,0,0,0,0,0]), Buffer.alloc(32, 9),
     Buffer.from([5]), Buffer.from("Molly"), Buffer.from([0,0])]);
   const sealed = await send({ action: "seal", id: start.id, slot: "0", expiry: "99", bytes: new Uint8Array(record) });
   assert.equal(sealed.bytes.length, 340);

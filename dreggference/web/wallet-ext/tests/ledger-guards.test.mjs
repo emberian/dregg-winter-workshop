@@ -164,8 +164,6 @@ function harness(t, opts = {}) {
     claims: async () => [],
     oneTimeKey: async () => h(32),
     madeOneTime: async () => {},
-    readsLetters: () => false,
-    letters: async () => [],
   };
   const ledger = new Ledger(party, new Names(async () => { throw new Error("no names"); }));
   return { net, make, ledger };

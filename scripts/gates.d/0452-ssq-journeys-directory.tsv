@@ -1,1 +1,1 @@
-ssq-journeys-directory	solana-squared-node	test:all_protocol_journeys	-	directory::multi_seat_directory_graduation_and_recovery directory::vault_node_multipart_registration_and_duplicate_receipt	heavy	GATE_GB=36	--nocapture --test-threads=1
+ssq-journeys-directory	solana-squared-node	test:all_protocol_journeys	-	names::a_stranger_takes_a_name_and_is_paid_a_private_note_by_it	heavy	GATE_GB=36	--nocapture --test-threads=1

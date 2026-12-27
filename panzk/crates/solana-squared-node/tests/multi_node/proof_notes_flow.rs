@@ -553,12 +553,13 @@ fn venues_room_multi_producer_private_notes_unbalanced_flow_and_wallet_reader() 
     let inst_scope = amm::scope(&n.inst, &env.notes);
     let profile = n.m().bin_profile();
     let (renewed_note, renewed_rec) = amm::pay_to(&buyer.payee(5), usd, buyer_goods.1.note.amount, &[0x81; 32]).unwrap();
-    let renew_made = renew_notes(&buyer_goods.1, buyer_goods.1.note.amount, (renewed_note.owner_root, renewed_note.salt), (renewed_note.owner_root, [0x82; 24])).unwrap();
+    let (none, rest) = amm::pay_to(&buyer.payee(5), usd, 0, &[0x82; 32]).unwrap();
+    let renew_made = renew_notes(&buyer_goods.1, buyer_goods.1.note.amount, (renewed_note.owner_root, renewed_note.salt), (none.owner_root, none.salt)).unwrap();
     let renew_spend = Spending::new(inst_scope, renew_binding(&inst_scope), &buyer_goods.1, buyer_goods.0, &tree_after, renew_made, 0)
         .unwrap()
         .prove_for(profile, [0x83; 32], env.shielded.on_l1())
         .unwrap();
-    n.post("/renew", &json!({ "spend": hex::encode(renew_spend.to_bytes()), "kept": record(&renewed_rec) })).unwrap();
+    n.post("/renew", &json!({ "spend": hex::encode(renew_spend.to_bytes()), "kept": record(&renewed_rec), "rest": record(&rest) })).unwrap();
     let renew_batches = num(&n.get("/state")["batches"]);
     let s_renewed = wait_settled(&n, renew_batches);
     let (buyer_after_renew, tree_exit) = buyer.find(&s_renewed);

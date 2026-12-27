@@ -390,6 +390,11 @@ fn ticket_receipts_and_json_lengths_match_the_wire_oracles() {
     }
 }
 
+/// The accounts that every ledger of the network `m` begins with, for a test that gives it more.
+fn every_ledger(m: &crate::config::NetworkManifest) -> Vec<(Root, Account)> {
+    names::genesis(&names::bound::BoundDirectoryEnv::load(m, m.step_chain().unwrap().instance()).unwrap())
+}
+
 /// The sequencer, which proves, and a member, which has neither the faucet's key nor the proofs, make the same header of a batch; its
 /// data says what it took in and paid; and its state reads back.
 struct Two {
@@ -569,6 +574,26 @@ impl Two {
         assert!(self.member.with_tables(&read, |env| stripped(&env.world, &env.of, a.batch.claims(), &proofs)).unwrap().is_empty());
         self.state = a.after.clone();
         self.records.extend(a.after.records.pool.clone());
+        a
+    }
+
+    /// A batch as its member makes it, who runs the programs of its claims and has nobody's proofs yet.
+    fn unproved(&mut self, entries: Vec<Entry>, actions: Vec<MempoolAction>) -> Assembled {
+        let public = PublicPart {
+            slot: self.state.tip.slot + 1,
+            inbox: self.state.ledger.inbox,
+            deposits: entries.iter().map(|e| e.to_bytes().into()).collect(),
+            prices: [1, 1, 1_000],
+            items: actions.into_iter().map(Into::into).collect(),
+            ..PublicPart::default()
+        };
+        let mut pass = || checked::deferring(|| assemble(&mut self.member, &self.state, &public, &[], false));
+        let a = pass().or_else(|jobs| {
+            jobs.into_iter().for_each(checked::Job::run);
+            pass()
+        });
+        let a = a.expect("the first pass comes to every proof").unwrap();
+        self.state = a.after.clone();
         a
     }
 
@@ -901,7 +926,7 @@ fn a_change_of_key_goes_with_what_it_signs() {
     let slot = t.state.ledger.slot + 1;
     let bad = [change(&first, &next, 1, Some(leaves(&next, 1_024, slot, 8_001))), change(&first, &next, 1, Some(leaves(&first, 1, slot, 10)))];
     // And one with something that waits for the batch's end.
-    let waits = change(&first, &next, 1, Some(MempoolAction::NameLetter { envelope_hex: String::new() }));
+    let waits = change(&first, &next, 1, Some(MempoolAction::Name { tx_hex: String::new() }));
     let a = t.batch(&[], bad.into_iter().chain([waits]).collect(), &[]);
     assert!(a.results.iter().all(Result::is_err), "{:?}", a.results);
     assert_eq!(has(&t), (first.vk(), 1, 8_000));
@@ -957,264 +982,6 @@ fn a_payment_into_a_note_is_taken_after_a_lost_signature() {
     assert!(a.results[0].is_ok(), "{:?}", a.results);
     assert!(account(&t).nonce > 1_024 && net(&account(&t).port, NATIVE) == i128::from(SOL - 2_018));
     assert_eq!(net(&t.state.ledger.get(&pool).unwrap().holds(), NATIVE), 2_000);
-}
-
-/// Names on a vault whose batches Solana checks by proof: a batch that registers some leaves nothing to be shown, its proof has room, a member that makes it again gets
-/// the same root, and a ledger with another directory beside it does not read.
-#[test]
-fn a_batch_that_registers_names_leaves_their_root_and_no_claim() {
-    use oblivious_naming::job::Job;
-    use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
-    let dir = tempfile::tempdir().unwrap();
-    let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
-    let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
-    let m = generate_cluster_configs(&options).unwrap().manifest;
-    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
-    let (sequencer, member) = (env(1), env(2));
-    let state = DeskState::genesis(&member, &m).unwrap();
-    let mut t = Two::new(sequencer, member, state);
-    assert!(t.member.claimless);
-    let scope = t.state.names.dir.directory_scope();
-    use dsig_slab::micro_voleith::MicroVoleithProfile::{Fast128, Qrom128};
-    let by = |tier, name: &str, n: u8, replaces: Option<u64>| {
-        let job = Job { secret: [n; 32], random: [n ^ 0x40; 32], scope, guardians: [0; 32], replaces, account: [n; 32], solana: [n; 32], payment: payment(n), name: name.into() };
-        let tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(tier)).unwrap();
-        MempoolAction::Name { tx_hex: hex::encode(tx.to_bytes()) }
-    };
-    let name = |name: &str, n: u8, replaces: Option<u64>| by(Qrom128, name, n, replaces);
-    let before = t.state.names.clone();
-    // Deposits to addresses that begin like the directory's account, before anybody has a name, do not take its place.
-    let like = |n: u8| {
-        let mut a = [0; 32];
-        a[..4].copy_from_slice(&crate::book::address_of(&names::account())[..4]);
-        a[31] = n;
-        a
-    };
-    t.batch(&[(like(1), 1), (like(2), 1)], vec![], &[]);
-    let funded = |t: &Two| {
-        for n in [1, 2] {
-            let held = t.state.ledger.get(&key_of(&like(n))).unwrap().holds();
-            assert_eq!(net(&held, NATIVE), 1);
-        }
-    };
-    funded(&t);
-    let a = t.batch(&[], vec![name("alice", 1, None), name("alice", 2, None), name("bob", 2, None), by(Fast128, "carol", 3, None)], &[]);
-    assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true, false], "a name is one owner's, and its proof is as strong as the network's");
-    assert!(a.results[3].as_ref().unwrap_err().contains("Fast128"));
-    assert!(a.batch.claims().is_empty());
-    let entries = names_of(&a.data).unwrap().entries;
-    assert_eq!(entries.len(), 2);
-    funded(&t);
-    let key = names::account();
-    assert_eq!(t.commitment(&key), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
-    // A batch without names keeps the root, and the next with some moves it again.
-    let kept = t.commitment(&key);
-    t.batch(&[([9; 32], 7_000)], vec![], &[]);
-    assert_eq!(t.commitment(&key), kept);
-    t.batch(&[], vec![name("alice", 1, Some(0))], &[]);
-    assert_ne!(t.commitment(&key), kept);
-    let mut other = t.state.clone();
-    other.names = before;
-    assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
-}
-
-/// A name that no sequencer takes in goes by L1's queue. It is there before any action of the batch that takes in its last part, so nobody who sees it come has the name first, and a member
-/// that has the state between the two batches goes on from it.
-#[test]
-fn a_name_by_l1s_queue_comes_before_the_batchs_own() {
-    use oblivious_naming::forced::upload;
-    use oblivious_naming::job::Job;
-    use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
-    let dir = tempfile::tempdir().unwrap();
-    let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
-    let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
-    let m = generate_cluster_configs(&options).unwrap().manifest;
-    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
-    let (sequencer, member) = (env(1), env(2));
-    let state = DeskState::genesis(&member, &m).unwrap();
-    let mut t = Two::new(sequencer, member, state);
-    let scope = t.state.names.dir.directory_scope();
-    let tx = |n: u8| {
-        let job = Job { secret: [n; 32], random: [n ^ 0x40; 32], scope, guardians: [0; 32], replaces: None, account: [n; 32], solana: [n; 32], payment: payment(n), name: "alice".into() };
-        ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128)).unwrap()
-    };
-    let (alice, eve) = (tx(1), tx(2));
-    let (id, parts) = upload(&alice.to_bytes()).unwrap();
-    let entries: Vec<Entry> = parts.into_iter().map(|brings| {
-        let what = dsig_solana_wire::claim_run::dg(&HostKeccak256.keccak256_slices(&[b"SSQPLD01", &brings]));
-        Entry { of: Deposit { asset: NATIVE, amount: 0, to: solana_key(&[8; 32]), kind: KIND_SEAL, back: [8; 32], what }, brings }
-    }).collect();
-    let (last, before) = entries.split_last().unwrap();
-    let first = t.state.ledger.inbox;
-    // As many at once as a sequencer finds room for in a batch's proof.
-    let (mut rest, mut batches) = (before, 0);
-    while !rest.is_empty() {
-        let mut n = rest.len();
-        while let Err(e) = Draft::new(&mut t.sequencer, &t.state, &rest[..n]) {
-            println!("{n} entries: {e}");
-            n = n.checked_sub(1).filter(|n| *n > 0).expect("a batch takes in one");
-        }
-        let at = t.state.ledger.inbox;
-        let a = t.take(rest[..n].to_vec(), vec![], &[]);
-        assert_eq!(t.state.ledger.inbox, at + n as u64);
-        assert!(names_of(&a.data).unwrap().ordered.is_empty());
-        println!("a batch took {n}");
-        (rest, batches) = (&rest[n..], batches + 1);
-        t.state = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
-    }
-    println!("{batches} batches before the one with the last part");
-    let theirs = MempoolAction::Name { tx_hex: hex::encode(eve.to_bytes()) };
-    let a = t.take(vec![last.clone()], vec![theirs], &[]);
-    assert!(a.results[0].as_ref().unwrap_err().contains("NameAlreadyRegistered"), "{:?}", a.results);
-    let told = names_of(&a.data).unwrap();
-    assert_eq!(told.ordered, [(id, names::Outcome::Done)]);
-    assert_eq!(told.entries.iter().map(|e| e.owner_auth_root).collect::<Vec<_>>(), [alice.statement.new_owner_auth_root]);
-    assert_eq!(t.state.ledger.inbox, first + entries.len() as u64);
-    assert!(a.script.epoch_openings.iter().all(Option::is_none));
-    assert_eq!(t.commitment(&names::account()), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
-}
-
-/// The same through the vault's own program, the one that Lean compiles and a proof network deploys: each entry is a transaction to it, and what the batches take in is read from the
-/// accounts that it wrote. Others' entries are among the parts, and the parts are not in their order. The batch with the last part registers the name before the sequencer's own for
-/// the same handle, says so in its data, and the first batch is the next prefix of the vault's queue as the vault has it.
-#[cfg(feature = "litesvm-backend")]
-#[test]
-fn a_name_through_the_vaults_program_comes_before_the_sequencers() {
-    use crate::l1::L1Adapter as _;
-    use crate::l1::clean::Kind;
-    use oblivious_naming::forced::{PAYLOAD, upload};
-    use oblivious_naming::job::Job;
-    use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
-    let dir = tempfile::tempdir().unwrap();
-    let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
-    // Keep the whole upload in the first custody epoch, even when it takes several batches.
-    let options = KeygenOptions { max_rounds: 1, ticket_bits: 0, pool: false, custody: true, execution, ..KeygenOptions::new(dir.path().join("net")) };
-    let mut made = generate_cluster_configs(&options).unwrap();
-    // The vault asks for two circuits with two names. No batch is settled here, so the names are of none.
-    let p = made.manifest.custody.as_mut().unwrap();
-    (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = ([0x77; 32], [0xE3; 32], [0x5E; 32]);
-    let m = &made.manifest;
-    let so = crate::vault_program::of(m, None).unwrap();
-    assert!(*so == *crate::vault_program::LEAN, "a proof network's vault is Lean's program");
-    let checker = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so")).unwrap();
-    let l = crate::cli::bootstrap_l1_with_verifier(m, &so, &made.keys_dir, Some(&checker)).unwrap();
-
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
-    let (sequencer, member) = (env(1), env(2));
-    let state = DeskState::genesis(&member, m).unwrap();
-    let mut t = Two::new(sequencer, member, state);
-    let scope = t.state.names.dir.directory_scope();
-    let tx = |n: u8| {
-        let job = Job { secret: [n; 32], random: [n ^ 0x40; 32], scope, guardians: [0; 32], replaces: None, account: [n; 32], solana: [n; 32], payment: payment(n), name: "alice".into() };
-        ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128)).unwrap()
-    };
-    let (alice, eve) = (tx(1), tx(2));
-    let (id, mut parts) = upload(&alice.to_bytes()).unwrap();
-    assert!(parts.len() > 40 && parts.iter().all(|p| p.len() <= PAYLOAD));
-    // The manifest, then the parts from the last to the first, so that the one with the statement comes last of all.
-    parts[1..].reverse();
-    let first = l.head().unwrap().total;
-    assert_eq!((first, t.state.ledger.inbox), (0, 0));
-    let sends = |payload: &[u8]| l.enqueue(Kind::EpochEnvelope, [8; 32], 0, None, payload, None).unwrap();
-    for (i, part) in parts.iter().enumerate() {
-        sends(part);
-        match i {
-            // Somebody's deposit, a part that is not what the manifest says, and a manifest of nothing.
-            3 => drop(l.deposit(1_000, &solana_key(&[9; 32]), None).unwrap()),
-            7 => {
-                let mut spoilt = parts[5].clone();
-                *spoilt.last_mut().unwrap() ^= 1;
-                drop(sends(&spoilt));
-            }
-            11 => drop(sends(&[&b"DRGNFRM1"[..], &[0x5A; 32]].concat())),
-            _ => {}
-        }
-    }
-    let sent = parts.len() as u64 + 3;
-    // What the program wrote: the vault's count, and an account an entry with the bytes that were sent.
-    let on_l1 = l.observe_vault().unwrap();
-    assert_eq!((l.head().unwrap().total, on_l1.pending_deposits.len() as u64), (sent, sent));
-    let entries: Vec<Entry> = on_l1.pending_deposits.iter().map(|d| d.to_entry().unwrap()).collect();
-    assert_eq!(entries.iter().filter(|e| e.of.kind == KIND_SEAL).map(|e| e.brings.clone()).filter(|b| parts.contains(b)).collect::<Vec<_>>(), parts);
-    assert!(entries.iter().all(|e| e.of.kind != KIND_SEAL || e.epoch_digest().is_some()));
-
-    let (last, before) = entries.split_last().unwrap();
-    let (mut rest, mut batches) = (before, 0);
-    while !rest.is_empty() {
-        let mut n = rest.len();
-        while let Err(e) = Draft::new(&mut t.sequencer, &t.state, &rest[..n]) {
-            println!("{n} entries: {e}");
-            n = n.checked_sub(1).filter(|n| *n > 0).expect("a batch takes in one");
-        }
-        let at = t.state.ledger.inbox;
-        let a = t.take(rest[..n].to_vec(), vec![], &[]);
-        assert_eq!((a.inbox, t.state.ledger.inbox), (at, at + n as u64));
-        assert!(names_of(&a.data).unwrap().ordered.is_empty());
-        // Every entry that the batch took is the vault's record at that place.
-        for (seq, d) in (at..).zip(&a.deposits) {
-            assert!(l.inbox_record(seq).unwrap().wire().to_entry().unwrap().of == *d, "entry {seq}");
-        }
-        if batches == 0 {
-            // The vault has settled nothing, so this batch is the one that it takes next, and its statement names the prefix that the vault's chain has there.
-            let f = a.root_public_frame(&l, None).unwrap();
-            assert_eq!((f.statement.consumed_to, f.statement.consumed_inbox_chain), (n as u64, l.inbox_record(n as u64 - 1).unwrap().chain));
-        }
-        println!("a batch took {n}");
-        (rest, batches) = (&rest[n..], batches + 1);
-        t.state = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
-    }
-    assert_eq!((t.state.names.dir.uploads(), t.state.names.dir.registered_count()), (2, 0), "the name's upload and the manifest of nothing wait");
-
-    let theirs = MempoolAction::Name { tx_hex: hex::encode(eve.to_bytes()) };
-    let a = t.take(vec![last.clone()], vec![theirs], &[]);
-    assert!(a.results[0].as_ref().unwrap_err().contains("NameAlreadyRegistered"), "{:?}", a.results);
-    // The batch's data is what its header commits to, and it says what came of the upload.
-    assert_eq!(publish(&a.data).unwrap().0, a.header.zoda);
-    let told = names_of(&a.data).unwrap();
-    assert_eq!(told.ordered, [(id, names::Outcome::Done)]);
-    assert_eq!(told.entries.iter().map(|e| e.owner_auth_root).collect::<Vec<_>>(), [alice.statement.new_owner_auth_root]);
-    assert_eq!((t.state.ledger.inbox, a.header.inbox), (sent, sent));
-    assert_eq!((t.state.names.dir.uploads(), t.state.names.dir.registered_count()), (1, 1));
-    assert_eq!(t.commitment(&names::account()), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
-}
-
-/// Pieces of the studio on a vault whose batches Solana checks by proof: they leave no claim, a batch's proof has room for as many as one takes, with a name beside
-/// them, and the root of both is in the one account.
-#[test]
-fn a_batch_that_mints_pieces_has_room_in_its_proof_and_leaves_no_claim() {
-    use oblivious_naming::job::Job;
-    use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
-    use panzk_zkvm::solana_squared::collection::{CollectionKey, Given, NewPiece, STUDIO, Secret};
-    let dir = tempfile::tempdir().unwrap();
-    let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
-    let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
-    let m = generate_cluster_configs(&options).unwrap().manifest;
-    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
-    let (sequencer, member) = (env(1), env(2));
-    let state = DeskState::genesis(&member, &m).unwrap();
-    let mut t = Two::new(sequencer, member, state);
-    assert!(t.member.claimless);
-    let (key, of, profile) = (CollectionKey::new(STUDIO), names::studio_of(&t.member.inst), t.member.of.profile);
-    let mint = |k: u8| {
-        let to = dsig_realcrypto::mlkem_diversified::Address(payment(k));
-        let p = NewPiece::make(&key, &of, k % 3, &Secret { seed: [k.into(), 2, 3, 4], settings: 0x68 }, k % 2 == 0, &to, profile, &[k; 32], [k ^ 0x55; 32]).unwrap();
-        MempoolAction::Piece { given_hex: hex::encode(Given::New(Box::new(p)).to_bytes()), word_proof_hex: None }
-    };
-    let job = Job { secret: [1; 32], random: [2; 32], scope: t.state.names.dir.directory_scope(), guardians: [0; 32], replaces: None, account: [1; 32], solana: [1; 32], payment: payment(1), name: "alice".into() };
-    let name = MempoolAction::Name { tx_hex: hex::encode(ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(dsig_slab::micro_voleith::MicroVoleithProfile::Qrom128)).unwrap().to_bytes()) };
-    let all: Vec<_> = (0..=names::MOST_PIECES as u8).map(mint).chain([name]).collect();
-    let a = t.batch(&[], all, &[]);
-    // The last mint is one too many for a batch, and goes with the next.
-    assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, true, true, true, false, true], "{:?}", a.results);
-    assert!(a.batch.claims().is_empty());
-    let told = names_of(&a.data).unwrap();
-    assert_eq!((told.pieces.len(), told.entries.len(), t.state.studio.records.len()), (names::MOST_PIECES, 1, names::MOST_PIECES));
-    let at = names::account();
-    assert_eq!(t.commitment(&at), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
-    // A ledger with another studio beside it does not read.
-    let mut other = t.state.clone();
-    other.studio = Arc::new(names::studio());
-    assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
 }
 
 fn payment(n: u8) -> [u8; ADDRESS_BYTES] {
@@ -1328,7 +1095,7 @@ fn account_blocks_are_read_before_the_tape_is_published() {
     assert_eq!(tape.published(), bytes);
     assert_eq!(accounts_of(&bytes).unwrap(), [(address, account)]);
     assert_eq!(flows_of(&bytes).unwrap(), (tape.deposits, vec![]));
-    assert!(names_of(&bytes).unwrap().entries.is_empty());
+    assert!(names_of(&bytes).unwrap().v2_ops.is_empty());
 }
 
 #[test]
@@ -1554,7 +1321,7 @@ impl Trader {
         let notes = t.state.notes.as_ref().unwrap();
         let made = notes.renew(owned, owned.note.amount, (note.owner_root, note.salt), (note.owner_root, [m; 24]), [0; 4], t.state.tip.slot + 1, t.member.profile(), [m; 32]);
         let amm::Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
-        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), admission_hex: None }
+        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), rest: a_record(&spend.made[1]), admission_hex: None }
     }
 }
 
@@ -2166,9 +1933,9 @@ fn an_order_offered_again_unchanged_reads_nobody_elses() {
         let at = t.state.leaves.iter().position(|l| *l == owned.note.commitment()).unwrap() as u32;
         assert!(crate::flow_claim::was_in_a_sum(&shown, &scope, &owned, at));
         let asset = [NATIVE, pool.shielded.asset][i];
-        let (spending, kept) = crate::flow_claim::renewal(&scope, (&owned, at), asset, &tree, &to).unwrap();
+        let (spending, [kept, rest]) = crate::flow_claim::renewal(&scope, (&owned, at), asset, &tree, &to).unwrap();
         let spend = spending.prove_for(t.member.profile(), [7 + i as u8; 32], pool.shielded.on_l1()).unwrap();
-        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), admission_hex: None }
+        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), rest: wired(&rest), admission_hex: None }
     }).collect();
     assert!(t.batch(&[], back, &[]).results.iter().all(Result::is_ok));
     assert!(t.state.opened_notes.is_empty());
@@ -4827,6 +4594,7 @@ fn two_input_renew_merges_fragmented_notes_in_a_batch() {
         let action = MempoolAction::ShieldedRenew {
             spend_wire_hex: hex::encode(spend.to_bytes()),
             kept: wired(&kept),
+            rest: a_record(&spend.made[1]),
             admission_hex: None,
         };
         let batch = t.batch(&[], vec![action.clone()], &[]);

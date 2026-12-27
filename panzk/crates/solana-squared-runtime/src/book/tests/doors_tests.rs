@@ -46,12 +46,14 @@ impl Network {
             Exercise::Proof { gated_pool } => (gated_pool, gated_pool),
             Exercise::NativeEvm { pool } => (pool, false),
         };
-        let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool, credentials: true, gated_pool, ..KeygenOptions::new(dir.path().join("net")) };
-        let made = generate_cluster_configs(&options).unwrap();
+        let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool, credentials: true, ..KeygenOptions::new(dir.path().join("net")) };
+        let mut made = generate_cluster_configs(&options).unwrap();
+        // `keygen` makes no network with a door before its pool, and no node runs one.
+        made.manifest.genesis_credentials.as_mut().unwrap().gated_pool = gated_pool;
         let env = |n: u8| {
             let at = dir.path().join(n.to_string());
             match case {
-                Exercise::Proof { .. } => Env::new(&made.manifest, None, &at).unwrap(),
+                Exercise::Proof { .. } => Env::made(&made.manifest, None, &at).unwrap(),
                 Exercise::NativeEvm { .. } => Env::local_steps(&made.manifest, &at),
             }
         };
@@ -522,7 +524,7 @@ fn merge_two(n: &Network, who: &mut Trader, first: &Owned, second: &Owned, seed:
     let proved = spending.prove_for(n.t.member.profile(), spend_seed, on_l1).unwrap();
     assert_ne!(proved.nullifiers[0], [0; 32]);
     assert_ne!(proved.nullifiers[1], [0; 32]);
-    (MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(proved.to_bytes()), kept: wired(&kept), admission_hex: None }, spending, spend_seed)
+    (MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(proved.to_bytes()), kept: wired(&kept), rest: a_record(&proved.made[1]), admission_hex: None }, spending, spend_seed)
 }
 
 /// On an L1 proof-settled gated pool, cascading 2-in `Op::Renew` merges preserve clean-set membership
@@ -629,7 +631,7 @@ fn doors_require_standard128_and_reject_everyday80_presentations() {
 fn bound_door_enforces_issuer_sig_key_survives_interleaved_votes_and_recovers_concurrent_enroll() {
     let dir = tempfile::tempdir().unwrap();
     let options = KeygenOptions {
-        max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, credentials: true, gated_pool: false,
+        max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, credentials: true,
         ..KeygenOptions::new(dir.path().join("net"))
     };
     let made = generate_cluster_configs(&options).unwrap();
@@ -824,13 +826,13 @@ fn one_batch_has_a_name_and_a_vote_and_one_closing_takes_both() {
 
     let dir = tempfile::tempdir().unwrap();
     let options = KeygenOptions {
-        max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1, relays: Some(0), pool: false, credentials: true, directory: true,
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1, relays: Some(0), pool: false, credentials: true,
         execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net"))
     };
     let made = generate_cluster_configs(&options).unwrap();
     let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
     let (sequencer, member) = (env(1), env(2));
-    assert!(member.bound_names.is_some() && member.doors.as_ref().unwrap().bound.is_some());
+    assert!(member.doors.as_ref().unwrap().bound.is_some());
     let state = DeskState::genesis(&member, &made.manifest).unwrap();
     let config = crate::config::RoleConfig::load(&made.sequencer).unwrap().credentials.unwrap();
     let doors_config = made.manifest.genesis_credentials.clone().unwrap();
@@ -877,14 +879,13 @@ fn one_batch_has_a_name_and_a_vote_and_one_closing_takes_both() {
     assert_eq!(again.ledger.root(), n.t.state.ledger.root());
 }
 
-/// A network whose pool asks for a credential still writes its sanctions into the directory's account, so it has no directory under proof.
+/// No proof of a batch says who may trade in a pool behind a door, so no node runs a network that has one.
 #[test]
-fn a_gated_pool_and_a_directory_under_proof_are_refused_together() {
+fn a_network_with_a_door_before_its_pool_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { credentials: true, directory: true, relays: Some(0), ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
-    let mut gated = made.manifest.clone();
-    gated.genesis_credentials.as_mut().unwrap().gated_pool = true;
-    assert!(matches!(Env::new(&gated, None, &dir.path().join("gated")), Err(e) if e.contains("gated pool")));
+    let mut m = generate_cluster_configs(&KeygenOptions { credentials: true, relays: Some(0), ..KeygenOptions::new(dir.path().join("net")) }).unwrap().manifest;
+    m.genesis_credentials.as_mut().unwrap().gated_pool = true;
+    assert!(matches!(Env::new(&m, None, &dir.path().join("gated")), Err(e) if e.contains("gated_pool") && e.contains(names::NOT_BUILT)));
 }
 
 /// A `two_step_native` port-fixture program (`Proof::Proven`, ClosingBook lane 18) paid atomically

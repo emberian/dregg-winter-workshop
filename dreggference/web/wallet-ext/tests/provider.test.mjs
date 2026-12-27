@@ -15,7 +15,7 @@ const ANSWERS = {
   claimsSplit: PROOFS, claimsMerge: PROOFS, claimsRedeem: PROOFS, claimsPay: PROOFS, claimsOrder: PROOFS, claimsTake: PROOFS,
   sealedBasket: { lane: h(50), order: h(200), deposit: h(32) },
   submitSealedEnvelope: { envelope: h(90) },
-  submitFlowOrder: { spend: h(9), nullifier: h(32), settled: { waits: true, until: "9", met: false } }, shieldedRenew: spend, shieldedExit: { ...spend, admission: h(4) }, shieldedBasket: spend,
+  submitFlowOrder: { spend: h(9), nullifier: h(32), settled: { waits: true, until: "9", met: false } }, shieldedRenew: spend, shieldedPay: { ...spend, payout: record }, shieldedExit: { ...spend, admission: h(4) }, shieldedBasket: spend,
   update: { auth: [h(70), h(71)], from: h(32), to: null, until: "9", tx: h(32), paid: { amount: "1", owner: h(32), salt: h(32), record }, change: { root: h(32) } },
   name: { spend: h(3) }, piece: { spend: h(3) },
 };

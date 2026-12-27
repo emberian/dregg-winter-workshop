@@ -53,14 +53,15 @@ pub fn was_in_a_sum(state: &Value, scope: &[u8; 32], owned: &amm::Owned, at: u32
     state["openedNotes"].as_array().is_some_and(|all| all.iter().any(|n| n.as_str() == Some(&nf)))
 }
 
-/// What makes a new note of `owned`, which is of `asset`, to its owner's own address `to`: the spend, which a pool that asks for credentials takes one with, the record of the new note, and the note's commitment.
-pub fn renewal(scope: &[u8; 32], (owned, at): (&amm::Owned, u32), asset: u64, tree: &SparsePool5Tree, to: &Payee) -> Result<(Spending, amm::NoteRecord), String> {
+/// What makes a new note of `owned`, which is of `asset`, to its owner's own address `to`: the spend, which a pool that asks for credentials takes one with, and the records of the new note and
+/// of the rest, which is nothing.
+pub fn renewal(scope: &[u8; 32], (owned, at): (&amm::Owned, u32), asset: u64, tree: &SparsePool5Tree, to: &Payee) -> Result<(Spending, [amm::NoteRecord; 2]), String> {
     let (note, record) = amm::pay_to(to, asset, owned.note.amount, &fresh_secret()?)?;
-    let rest = fresh_secret()?[..24].try_into().expect("24 bytes");
-    let made = renew_notes(owned, owned.note.amount, (note.owner_root, note.salt), (note.owner_root, rest)).ok_or("a note that cannot be renewed")?;
-    if made[0].commitment() != record.cm {
+    let (rest, nothing) = amm::pay_to(to, asset, 0, &fresh_secret()?)?;
+    let made = renew_notes(owned, owned.note.amount, (note.owner_root, note.salt), (rest.owner_root, rest.salt)).ok_or("a note that cannot be renewed")?;
+    if made[0].commitment() != record.cm || made[1].commitment() != nothing.cm {
         return Err("the renewed note is not the one that its record is of".into());
     }
     let spending = Spending::new(*scope, renew_binding(scope), owned, at, tree, made, 0).ok_or("the note is not where the state has it")?;
-    Ok((spending, record))
+    Ok((spending, [record, nothing]))
 }

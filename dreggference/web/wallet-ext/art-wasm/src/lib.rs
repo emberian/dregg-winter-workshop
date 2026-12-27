@@ -10,7 +10,6 @@
 //! The module's only imports are four functions of the browser's GPU (`dreggference/web/webgpu-prover`), which take numbers and give numbers, so it has no way to
 //! send what it is given anywhere. Without a GPU it does not call them. A request is JSON beside one blob of bytes, and so is an answer.
 
-use dsig_field::keccak::{RC12, round as keccak_round};
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address};
 use dsig_slab::slab_circuit::SlabCircuitProof;
 use serde::{Deserialize, Serialize};
@@ -95,28 +94,6 @@ pub const HANDOVER_WORDS_MAGIC: &[u8; 8] = b"SSQMVW01";
 /// `DRGAJBW1 || u32_le(move_job_len) || move_job_bytes || framed_move_word_circuit_blob`.
 pub const BOUND_MOVE_JOB_MAGIC: &[u8; 8] = b"DRGAJBW1";
 
-/// Exact `HashSpongeKind::TurboShake12::hash64` compression matching `panzk_ledger::solana_squared::step::h`.
-fn ts12_h(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let mut st = [0u64; 25];
-    st[..4].copy_from_slice(&a);
-    st[4..8].copy_from_slice(&b);
-    st[8] = 0x1F;
-    st[16] = 1u64 << 63;
-    for rc in RC12 {
-        keccak_round(&mut st, rc);
-    }
-    [st[0], st[1], st[2], st[3]]
-}
-
-/// Exact `panzk_ledger::solana_squared::step::chain`.
-fn ts12_chain(blocks: &[[u64; 4]]) -> [u64; 4] {
-    blocks.iter().fold([0u64; 4], |acc, &b| ts12_h(acc, b))
-}
-
-fn short_digest50(d: &Digest) -> [u64; 4] {
-    std::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap()))
-}
-
 // The randomness comes with each request. The crates below link a source for provers this module does not call.
 #[cfg(target_arch = "wasm32")]
 getrandom_02::register_custom_getrandom!(no_randomness);
@@ -166,7 +143,7 @@ enum Call {
     Check { at: At },
     /// Fresh worker check: pinned public drawing word-circuit pair followed by the full `SSQMVW01` mint frame.
     CheckMint { at: At, kind: u8, program_bytes: usize },
-    /// Take the studio: the blob, `names` and `doors` being the names' and the doors' parts of the state `state` of the account `account`.
+    /// Take the studio: the blob, of the collection that `bound_frame` opens the state `state` of the account `account` to.
     Studio(StudioState),
     /// The picture of piece `number`, for whoever has the key it is encrypted under, or without one where it was shown.
     Picture { number: u64, content_key: Option<String> },
@@ -204,12 +181,9 @@ struct BoundFrameInput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StudioState {
-    names: String,
-    doors: String,
     account: String,
     state: String,
-    #[serde(default)]
-    bound_frame: Option<BoundFrameInput>,
+    bound_frame: BoundFrameInput,
 }
 
 /// The ledger, by its instance, and the level of its proofs: 0 for 80 bits, 1 for 128.
@@ -431,7 +405,7 @@ impl Desk {
                 };
                 checked.map(|()| (Value::Null, vec![])).map_err(|e| format!("The proof does not check: {e}."))
             }
-            Call::Studio(StudioState { names, doors, account, state, bound_frame }) => {
+            Call::Studio(StudioState { account, state, bound_frame: bf }) => {
                 let lies = "The node's studio is not the ledger's.";
                 let b = Book::from_bytes(blob).ok_or(lies)?;
                 if b.key != studio() {
@@ -441,20 +415,11 @@ impl Desk {
                     return Err(lies.into());
                 }
                 let state_bytes = bytes::<32>("the state", &state)?;
-                if let Some(bf) = bound_frame {
-                    let studio_short = short_digest50(&b.state().commitment());
-                    let bf_dir = words4(&bytes::<32>("boundFrame.directory", &bf.directory)?);
-                    let bf_studio = words4(&bytes::<32>("boundFrame.studio", &bf.studio)?);
-                    let bf_doors = words4(&bytes::<32>("boundFrame.doors", &bf.doors)?);
-                    let bf_config = words4(&bytes::<32>("boundFrame.config", &bf.config)?);
-                    if bf_studio != studio_short || ts12_chain(&[bf_dir, studio_short, bf_doors, bf_config]) != words4(&state_bytes) {
-                        return Err(lies.into());
-                    }
-                } else {
-                    let of = kept::state(&bytes("the names' state", &names)?, &b.state().commitment(), &bytes("the doors' state", &doors)?);
-                    if state_bytes != of {
-                        return Err(lies.into());
-                    }
+                let root = |what: &str, h: &str| bytes::<32>(what, h);
+                let (directory, studio, doors, config) = (root("boundFrame.directory", &bf.directory)?, root("boundFrame.studio", &bf.studio)?, root("boundFrame.doors", &bf.doors)?, root("boundFrame.config", &bf.config)?);
+                let own = b.state().commitment();
+                if studio[..] != own[..32] || kept::state(&directory, &own, &doors, &config) != state_bytes {
+                    return Err(lies.into());
                 }
                 let piece = |(i, (r, e)): (usize, (&collection::Record, &collection::Envelope))| {
                     let (mut record, mut envelope) = (vec![], vec![]);
@@ -621,13 +586,19 @@ mod tests {
         // The page asks for the seed in hex and the module gives none of it back.
         assert!(!mint.windows(32).any(|w| w == [9; 32]) && !told.to_string().contains(&hex::encode([9; 32])));
 
-        let (account, names, doors) = (kept::studio(&[5; 32]), [6; 32], [8; 32]);
+        let (account, directory, doors, config) = (kept::studio(&[5; 32]), [6; 32], [8; 32], [7; 32]);
         let mut book = Book::new(studio());
         let leg = book.place(Given::from_bytes(&mint).unwrap()).unwrap();
         book.take(&account, &[0; 50], &leg, collection::level(0).unwrap()).unwrap();
-        let state = |b: &Book| hex::encode(kept::state(&names, &b.state().commitment(), &doors));
-        let show = |b: &Book| json!({ "studio": { "names": hex::encode(names), "doors": hex::encode(doors), "account": hex::encode(kept::ACCOUNT), "state": state(b) } });
-        assert!(d.call(json!({ "studio": { "names": hex::encode(names), "doors": hex::encode(doors), "account": hex::encode([7; 32]), "state": state(&book) } }).to_string().as_bytes(), &book.to_bytes()).is_err());
+        let frame = |b: &Book| json!({ "directory": hex::encode(directory), "studio": hex::encode(&b.state().commitment()[..32]), "doors": hex::encode(doors), "config": hex::encode(config) });
+        let state = |b: &Book| hex::encode(kept::state(&directory, &b.state().commitment(), &doors, &config));
+        let show = |b: &Book| json!({ "studio": { "boundFrame": frame(b), "account": hex::encode(kept::ACCOUNT), "state": state(b) } });
+        // Another account, and a part of the state that is not the account's.
+        for (at, v) in [("/studio/account", [7; 32]), ("/studio/state", [5; 32]), ("/studio/boundFrame/directory", [5; 32]), ("/studio/boundFrame/studio", [5; 32]), ("/studio/boundFrame/doors", [5; 32]), ("/studio/boundFrame/config", [5; 32])] {
+            let mut other = show(&book);
+            *other.pointer_mut(at).unwrap() = json!(hex::encode(v));
+            assert!(d.call(other.to_string().as_bytes(), &book.to_bytes()).unwrap_err().contains("is not the ledger's"), "{at}");
+        }
         assert!(d.call(show(&Book::new(studio())).to_string().as_bytes(), &book.to_bytes()).is_err());
         let all = ask(&mut d, show(&book), &book.to_bytes()).0;
         assert_eq!((all.as_array().unwrap().len(), &all[0]["process"]), (1, &told["process"]));
@@ -709,48 +680,6 @@ mod tests {
     }
 
     #[test]
-    fn bound_frame_verifies_studio_and_rejects_any_tampering() {
-        let mut d = Desk::default();
-        let book = Book::new(studio());
-        let studio_short = short_digest50(&book.state().commitment());
-        let dir = [11u64, 22, 33, 44];
-        let doors = [55u64, 66, 77, 88];
-        let config = [99u64, 100, 101, 102];
-        let frame_commit = ts12_chain(&[dir, studio_short, doors, config]);
-        let req = |dir_w: [u64; 4], st_w: [u64; 4], dr_w: [u64; 4], cfg_w: [u64; 4], acct: [u8; 32], state_w: [u64; 4]| {
-            json!({
-                "studio": {
-                    "names": hex::encode([0u8; 32]),
-                    "doors": hex::encode([0u8; 32]),
-                    "account": hex::encode(acct),
-                    "state": hex::encode(bytes4(&state_w)),
-                    "boundFrame": {
-                        "directory": hex::encode(bytes4(&dir_w)),
-                        "studio": hex::encode(bytes4(&st_w)),
-                        "doors": hex::encode(bytes4(&dr_w)),
-                        "config": hex::encode(bytes4(&cfg_w)),
-                        "meta": hex::encode([7u8; 32]),
-                        "graceSlots": "0",
-                    }
-                }
-            })
-        };
-        let all = ask(&mut d, req(dir, studio_short, doors, config, kept::ACCOUNT, frame_commit), &book.to_bytes()).0;
-        assert_eq!(all.as_array().unwrap().len(), 0);
-        // Any 1-bit tamper in directory, studio, doors, config, account, or state must be rejected.
-        for bad in [
-            req([dir[0] ^ 1, dir[1], dir[2], dir[3]], studio_short, doors, config, kept::ACCOUNT, frame_commit),
-            req(dir, [studio_short[0] ^ 1, studio_short[1], studio_short[2], studio_short[3]], doors, config, kept::ACCOUNT, frame_commit),
-            req(dir, studio_short, [doors[0] ^ 1, doors[1], doors[2], doors[3]], config, kept::ACCOUNT, frame_commit),
-            req(dir, studio_short, doors, [config[0] ^ 1, config[1], config[2], config[3]], kept::ACCOUNT, frame_commit),
-            req(dir, studio_short, doors, config, [0x42; 32], frame_commit),
-            req(dir, studio_short, doors, config, kept::ACCOUNT, [frame_commit[0] ^ 1, frame_commit[1], frame_commit[2], frame_commit[3]]),
-        ] {
-            assert!(d.call(bad.to_string().as_bytes(), &book.to_bytes()).is_err(), "tampered boundFrame accepted: {bad}");
-        }
-    }
-
-    #[test]
     fn bound_mint_authenticates_pinned_word_guest_and_refuses_tampering() {
         let framed = |name: &str| {
             let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../panzk/crates/panzk-zkvm/artifacts/rvlift_art"))
@@ -824,12 +753,11 @@ mod tests {
     #[test]
     fn node_records_ignore_unknown_fields_while_commands_stay_strict() {
         let mut d = Desk::default();
-        let (names, doors) = ([6; 32], [8; 32]);
+        let (directory, doors, config) = ([6; 32], [8; 32], [7; 32]);
         let book = Book::new(studio());
-        let state = hex::encode(kept::state(&names, &book.state().commitment(), &doors));
+        let state = hex::encode(kept::state(&directory, &book.state().commitment(), &doors, &config));
         let base_studio = json!({
-            "names": hex::encode(names),
-            "doors": hex::encode(doors),
+            "boundFrame": { "directory": hex::encode(directory), "studio": hex::encode(&book.state().commitment()[..32]), "doors": hex::encode(doors), "config": hex::encode(config) },
             "account": hex::encode(kept::ACCOUNT),
             "state": state,
         });
@@ -843,7 +771,7 @@ mod tests {
         assert_eq!(ask(&mut d, json!({ "studio": extended }), &book.to_bytes()).0, expected);
 
         // Missing or wrong-typed required fields on `studio` still fail.
-        for missing in ["names", "doors", "account", "state"] {
+        for missing in ["boundFrame", "account", "state"] {
             let mut bad = base_studio.clone();
             bad.as_object_mut().unwrap().remove(missing);
             assert!(d.call(json!({ "studio": bad }).to_string().as_bytes(), &book.to_bytes()).is_err(), "missing {missing}");

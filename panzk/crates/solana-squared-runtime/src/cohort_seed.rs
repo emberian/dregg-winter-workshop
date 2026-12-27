@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A disposable rehearsal has one operator and three independent TOPRF shares.
-//! Persist all three before publishing their commitment. After an interruption
-//! the same operator can resume without another funding or setup transaction.
+//! A disposable rehearsal has one operator, with the directory's shares that
+//! `keygen` dealt. After an interruption the same operator can resume without
+//! another funding or setup transaction.
 use super::*;
-use crate::config::{load_ed25519_signing_key, write_private};
+use crate::config::load_ed25519_signing_key;
 use crate::names::{Names, v2::{Op, Pins, Setup, bytes}};
 use ed25519_dalek::Signer;
-use oblivious_naming::{DirectoryRoot, ledger, toprf::{RateIssuer, ToprfCommitteeSetup, ToprfSeat}};
+use oblivious_naming::{ledger, toprf::{RateIssuer, ToprfSeat}};
 use panzk_zkvm::solana_squared::{autopoietic_venue::AutopoieticLeg, step::settle::Opening};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
 
@@ -24,48 +24,20 @@ fn error(e: impl std::fmt::Display) -> String { e.to_string() }
 
 fn setup(keys: &Path, authority: [u8; 32]) -> Result<Setup, String> {
     let dir = keys.join("directory");
-    if !dir.exists() {
-        let tmp = tempfile::Builder::new().prefix(".directory-").tempdir_in(keys).map_err(error)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).map_err(error)?;
-        }
-        let committee = ToprfCommitteeSetup::deal_deterministic(1, 2, 3, &fresh_secret()?).map_err(|e| format!("TOPRF: {e:?}"))?;
-        let rate = fresh_secret()?;
-        write_secret_0600(tmp.path().join("rate.key"), &rate)?;
-        let config = json!({"issuer":RateIssuer::new(rate).issuer_pin(), "quorum":[0,1,2]}).to_string();
-        let params = committee.public.to_bytes();
-        let pin = *committee.public.key_commit();
-        for (i, seat) in committee.seats.iter().enumerate() {
-            let at = tmp.path().join(i.to_string()).join("names-v2");
-            write_private(&at.join("seat.bin"), seat.export_private().as_slice())?;
-            write_private(&at.join("params.bin"), &params)?;
-            write_private(&at.join("committee.pin"), &pin)?;
-            write_private(&at.join("rate.json"), config.as_bytes())?;
-            write_private(&at.join("spent.bin"), &[])?;
-        }
-        let setup = Setup {
-            authority,
-            params: hex::encode(params), toprf_key_commit: hex::encode(pin),
-            web: None, lease: None, threshold: 0, schedules: vec![],
-        };
-        write_private(&tmp.path().join("setup.json"), &serde_json::to_vec(&setup).map_err(error)?)?;
-        fs::rename(tmp.path(), &dir).map_err(error)?;
-    }
     let s: Setup = serde_json::from_slice(&fs::read(dir.join("setup.json")).map_err(error)?).map_err(error)?;
     let params = s.committee()?.ok_or("no TOPRF pins")?;
     if s.authority != authority {
         return Err("directory belongs to another authority".into());
     }
     let issuer = RateIssuer::new(load_secret_32(dir.join("rate.key"))?).issuer_pin();
-    for i in 0..3 {
+    let seats: Vec<u16> = (0..params.total_seats()).collect();
+    for &i in &seats {
         let at = dir.join(i.to_string()).join("names-v2");
         let mut secret = fs::read(at.join("seat.bin")).map_err(error)?;
         let seat = ToprfSeat::from_private(&params, &secret);
         secret.fill(0);
         let rate: Value = serde_json::from_slice(&fs::read(at.join("rate.json")).map_err(error)?).map_err(error)?;
-        if seat.is_none_or(|seat| seat.seat_id() != i) || rate["issuer"] != json!(issuer) || rate["quorum"] != json!([0,1,2])
+        if seat.is_none_or(|seat| seat.seat_id() != i) || rate["issuer"] != json!(issuer) || rate["quorum"] != json!(seats)
             || fs::read(at.join("committee.pin")).map_err(error)? != *params.key_commit()
             || fs::read(at.join("params.bin")).map_err(error)? != params.to_bytes()
             || !at.join("spent.bin").is_file() {
@@ -92,13 +64,8 @@ fn opened(v: &Value, key: &Root, state: &[u8; 50]) -> Result<Account, String> {
 }
 
 fn directory(v: &Value, scope: &[u8; 32], pin: &[u8; 50], state: &[u8; 50]) -> Result<(), String> {
-    let root = DirectoryRoot::from_bytes(&unhex("root", field(v, "root_hex")?)?).ok_or("bad directory root")?;
-    let chain = bytes(field(v, "letters_chain_hex")?)?;
-    let digest = ledger::names(&root, &chain, json_u64(&v["letters"])?);
-    let expected = ledger::state(&digest, &bytes(field(v, "studio_hex")?)?, &bytes(field(v, "doors_hex")?)?);
     let a = opened(&v["account"], &key_of(&ledger::ACCOUNT), state)?;
-    if root.directory_scope != *scope || a.as_vk().ok_or("no directory account")?.commitment[..32] != expected
-        || Pins::read(&v["v2"], scope, &chain)?.committee != *pin {
+    if Pins::read(v, scope, &a.as_vk().ok_or("no directory account")?.commitment)?.committee != *pin {
         return Err("the settled directory differs from the published committee".into());
     }
     Ok(())

@@ -218,6 +218,12 @@ impl Remote {
             keys.insert(format!("{READ}/{name}"));
             *f = at.join(READ).join(name);
         }
+        if config.directory_setup.is_some() {
+            keys.insert(format!("{READ}/{}", crate::cli::DIRECTORY_SETUP));
+            config.directory_setup = Some(at.join(READ).join(crate::cli::DIRECTORY_SETUP));
+        }
+        // A share of the directory's key answers nobody on another machine yet, and stays where the keys were made.
+        config.directory_dir = None;
         let writes = config.writes(network).iter().map(|d| d.to_string_lossy().into_owned()).collect();
         let optional = files.beside.iter().flat_map(|b| b.split(',')).map(|f| format!("{key_dir}/{f}")).collect();
         Ok(Remote { dir, config, keys, optional, first, writes })

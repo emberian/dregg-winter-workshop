@@ -14,7 +14,7 @@
 // Self-contained localnet mode (boots `solana-squared localnet up --demo` + `vite preview`):
 //   NODE_PATH=~/tools/playwright/node_modules node dreggference/web/scripts/stranger-journey-e2e.mjs \
 //     --localnet --bin target/release/solana-squared [--profile samasika] \
-//     [--gated-pool] [--program VAULT_SO] [--dist DIR] [--shots DIR]
+//     [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
 import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
@@ -49,7 +49,6 @@ const arg = name => {
 };
 
 const LOCALNET = hasFlag("--localnet");
-const GATED_POOL = hasFlag("--gated-pool");
 const REQUIRE_CREDENTIALS = hasFlag("--require-credentials");
 const REQUIRE_AGENT = hasFlag("--require-agent");
 const REQUIRE_FLOW = hasFlag("--require-flow");
@@ -114,7 +113,6 @@ try {
       "--profile", PROFILE,
       "--demo",
     ];
-    if (GATED_POOL) upArgs.push("--credentials", "--gated-pool");
     if (PROGRAM) upArgs.push("--program", PROGRAM);
     localnetUp = true;
     const started = execFileSync(BIN, upArgs, { env: localProofEnv(PROGRAM), encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], timeout: 360_000 });

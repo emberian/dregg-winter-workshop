@@ -214,18 +214,12 @@ pub enum Commands {
         /// Explicit URL of the faucet process that pays credential claims (`[credentials] faucet` in `sequencer.toml`).
         #[arg(long, requires = "credentials")]
         credentials_faucet: Option<String>,
-        /// Have the shielded pool take a trade only from an adult of one region whose note is clean.
-        #[arg(long, requires = "credentials")]
-        gated_pool: bool,
         /// Single-use GGM envelope tickets per slab (a power of two up to 65536, or `0` to disable).
         #[arg(long, default_value_t = TICKETS)]
         tickets: u32,
         /// Seat-vouched `dregg-onion` HORNET relays (`0` or `2`). Defaults to `2` whenever the committee has at least three seats.
         #[arg(long)]
         relays: Option<u8>,
-        /// Deal certifying v2 TOPRF directory seats (`127.0.0.1` loopback seat routes in `seats.json`, single-machine only), attach the blind gateway to `light-client`, and pin a `1,000,000`-lamport lease (`directory-treasury.key`).
-        #[arg(long)]
-        directory: bool,
         /// Seed markets for ETH/USD, SOL/USD and Base WETH/USDC with chain checkpoints, credentials and gifts.
         /// For HOOD/USD also set SSQ_ROBINHOOD_EQUITY_ORACLE and SSQ_ROBINHOOD_EQUITY_SLOT to the contract and storage slot in hex.
         #[arg(long)]
@@ -591,10 +585,7 @@ pub enum LocalnetAction {
         /// As `keygen`'s: an issuer of credentials for tests, with the faucet that pays claims.
         #[arg(long, conflicts_with = "on_cluster")]
         credentials: bool,
-        /// As `keygen`'s.
-        #[arg(long, requires = "credentials")]
-        gated_pool: bool,
-        /// Turnkey demo mode: enables the priced v2 TOPRF directory (`--directory`) and runs `seed-demo` (funded SovereignAgent and resting FlowCurve counterparty liquidity) right after startup.
+        /// Turnkey demo mode: runs `seed-demo` (funded SovereignAgent and resting FlowCurve counterparty liquidity) right after startup.
         #[arg(long, conflicts_with = "on_cluster")]
         demo: bool,
         /// What a new network calls itself, as `keygen` has it.
@@ -603,9 +594,6 @@ pub enum LocalnetAction {
         /// As `keygen`'s: where wallets reach it from outside.
         #[arg(long)]
         public_url: Option<String>,
-        /// Deal certifying v2 TOPRF directory seats (single-machine `127.0.0.1` routes), start committee members with their shares and `light-client` with the blind gateway, and settle `Op::Configure` with a `1,000,000`-lamport lease to `keys/directory-treasury.key`.
-        #[arg(long, conflicts_with = "on_cluster")]
-        directory: bool,
         /// Seed markets, credentials and gifts, and start the bounty hunter. Configure RPC URLs to start the chain relayer.
         /// For HOOD/USD also set SSQ_ROBINHOOD_EQUITY_ORACLE and SSQ_ROBINHOOD_EQUITY_SLOT to the contract and storage slot in hex.
         #[arg(long)]
@@ -648,8 +636,8 @@ impl LocalnetAction {
     /// What `up` starts.
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
-            dir, committee_size, fault_bound, provers, base_port, program, gpu, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
-            directory, bridged_mints, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
+            dir, committee_size, fault_bound, provers, base_port, program, gpu, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, demo,
+            bridged_mints, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
             forced_fee, seal_window_log2,
             no_agent,
         } = self
@@ -683,11 +671,9 @@ impl LocalnetAction {
             pool: !no_pool,
             agent_lamports: if no_agent || on_cluster { 0 } else { crate::agent::DESK_LAMPORTS },
             credentials: credentials || demo || demo_cohort,
-            gated_pool,
             layers,
             name,
             public_url,
-            directory: directory || demo,
             demo_dealer: demo,
             demo_cohort,
             relayer,
@@ -703,13 +689,15 @@ impl LocalnetAction {
 pub const ROOM: &str = panzk_zkvm::solana_squared::step::closed::mosaic::ROOM;
 /// The profile of a network's proofs.
 const PROFILE: &str = "everyday80";
-/// Default TOPRF committee epoch for `--directory`.
+/// The signed setup of a network's directory, among its keys.
+pub(crate) const DIRECTORY_SETUP: &str = "directory-setup.json";
+/// Default TOPRF committee epoch of a network's directory.
 pub const DIRECTORY_EPOCH: u64 = 1;
-/// Default global-handle lease fee in lamports for `--directory` (0.001 SOL, above Solana's 890,880-lamport 0-byte rent-exempt minimum so a fresh treasury account can receive its first exit).
+/// Default global-handle lease fee in lamports of a network's directory (0.001 SOL, above Solana's 890,880-lamport 0-byte rent-exempt minimum so a fresh treasury account can receive its first exit).
 pub const DIRECTORY_LEASE_LAMPORTS: u64 = 1_000_000;
-/// Default global-handle lease term in ledger slots for `--directory`.
+/// Default global-handle lease term in ledger slots of a network's directory.
 pub const DIRECTORY_LEASE_SLOTS: u64 = 100_000;
-/// Default post-expiry lease grace window in ledger slots for `--directory`.
+/// Default post-expiry lease grace window in ledger slots of a network's directory.
 pub const DIRECTORY_LEASE_GRACE_SLOTS: u64 = 0;
 
 /// The networks that `localnet up` knows by name.
@@ -875,7 +863,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution = L1ExecutionKind::in_room(ROOM);
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
@@ -915,7 +903,6 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 public_url,
                 credentials: credentials || demo_cohort,
                 credentials_faucet,
-                gated_pool,
                 lease_slots: lease_slots.unwrap_or(lease),
                 unbond_slots: unbond_slots.unwrap_or(unbond),
                 slot_len,
@@ -924,7 +911,6 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 name: name.unwrap_or_else(|| NAME.into()),
                 tickets,
                 relays,
-                directory,
                 demo_cohort,
                 relayer,
                 forced_fee,
@@ -1304,7 +1290,6 @@ pub struct KeygenOptions {
     pub credentials: bool,
     /// Optional explicit URL for `[credentials] faucet` in `sequencer.toml` (defaults to the local faucet port).
     pub credentials_faucet: Option<String>,
-    pub gated_pool: bool,
     /// Lamports of the agent that the network begins with ([`crate::agent::GenesisAgentConfig::proved`]); zero for a network without one.
     pub agent_lamports: u64,
     /// Levels of the trees of agents' beacon ([`crate::beacon::DEPTH`], or [`crate::beacon::SHORT`] in tests).
@@ -1315,17 +1300,8 @@ pub struct KeygenOptions {
     pub drawn: Option<[u8; 32]>,
     /// Seat-vouched `dregg-onion` relays: `None` defaults to `2` when `n >= 3`, `Some(0)` disables relays, `Some(2)` requires `n >= 3`.
     pub relays: Option<u8>,
-    /// Deal certifying v2 TOPRF directory seats (`keys/directory/{0..N-1}/names-v2`), blind gateway (`keys/directory/gateway/names-v2`),
-    /// dedicated treasury (`keys/directory-treasury.key`), and pin the TOPRF commitment, epoch, and priced lease in `NetworkManifest`.
-    pub directory: bool,
-    /// Optional explicit 50-byte TOPRF committee commitment pinned in `NetworkManifest` (`None` when omitted, populated automatically by `directory: true`).
-    pub directory_toprf_key_commit: Option<[u8; 50]>,
-    /// Optional explicit directory epoch pinned in `NetworkManifest` (`0` by default; `DIRECTORY_EPOCH` when `directory: true`).
-    pub directory_epoch: u64,
-    /// Optional explicit global-handle lease policy pinned in `NetworkManifest` and `keys/directory/setup.json` (`directory: true` defaults to `DIRECTORY_LEASE_LAMPORTS` / `DIRECTORY_LEASE_SLOTS` / `DIRECTORY_LEASE_GRACE_SLOTS` to `keys/directory-treasury.key`).
+    /// What a global handle's lease costs, for how long and to whom; `None` is [`DIRECTORY_LEASE_LAMPORTS`] for [`DIRECTORY_LEASE_SLOTS`] to `keys/directory-treasury.key`.
     pub directory_lease: Option<crate::names::v2::Lease>,
-    /// Optional explicit 32-byte certifying TOPRF receipt-key roster digest pinned in `NetworkManifest`.
-    pub directory_receipt_roster: Option<[u8; 32]>,
     /// Rich deployable demo cohort seeding: live zero-signer canonical markets across Ethereum 1, Solana, Base 8453,
     /// and Robinhood Chain 4663 wired to checkpoints, credentials faucet, and generous gift reserves.
     pub demo_cohort: bool,
@@ -1392,17 +1368,12 @@ impl KeygenOptions {
             explorer: false,
             credentials: false,
             credentials_faucet: None,
-            gated_pool: false,
             agent_lamports: 0,
             beacon_depth: crate::beacon::SHORT,
             tickets: 256,
             relays: None,
             drawn: None,
-            directory: false,
-            directory_toprf_key_commit: None,
-            directory_epoch: 0,
             directory_lease: None,
-            directory_receipt_roster: None,
             demo_cohort: false,
             demo_dealer: false,
             chains: Default::default(),
@@ -1564,7 +1535,7 @@ pub(crate) fn local_market_steps(o: &KeygenOptions, shown: bool) -> GeneratedClu
     pool.epoch_slots = 16;
     let pubkey = |name| crate::config::load_ed25519_signing_key(made.keys_dir.join(name)).unwrap().verifying_key().to_bytes();
     let markets = MarketsConfig::standard(pool.usd_asset, [pool.pool_lamports, pool.pool_tokens], pubkey("house.key"));
-    let mut accounts = crate::names::genesis();
+    let mut accounts = crate::names::genesis(&crate::names::bound::BoundDirectoryEnv::load(m, instance).unwrap());
     accounts.extend(genesis_pool(&pool, Some(&markets), pubkey("faucet.key"), instance).unwrap());
     let ledger = Ledger::genesis(accounts, &[panzk_zkvm::solana_squared::note_box::note_box_vk()]).unwrap();
     m.genesis_ledger_hex = hex::encode(ledger.to_snapshot_bytes());
@@ -1867,33 +1838,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     } else {
         None
     };
-    let (directory_toprf_key_commit_hex, directory_epoch, directory_lease, directory_receipt_roster_hex) = if o.directory {
-        let dir_setup = deal_directory_committee(
-            &keys_dir,
-            authority,
-            n,
-            f,
-            &ports,
-            o.directory_epoch,
-            o.directory_lease.clone(),
-            &fresh,
-            &secret,
-            &public,
-        )?;
-        (
-            Some(dir_setup.toprf_key_commit),
-            dir_setup.epoch,
-            Some(dir_setup.lease),
-            Some(hex::encode(dir_setup.receipt_roster)),
-        )
-    } else {
-        (
-            o.directory_toprf_key_commit.map(hex::encode),
-            o.directory_epoch,
-            o.directory_lease.clone(),
-            o.directory_receipt_roster.map(hex::encode),
-        )
-    };
+    let directory = deal_directory_committee(&keys_dir, authority, n, f, &ports, o.directory_lease.clone(), &fresh, &secret, &public)?;
     let mut manifest = NetworkManifest {
         name: o.name.clone(),
         program_id_hex: hex::encode(program_id),
@@ -1955,7 +1900,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         agent_shape_hex: String::new(),
         genesis_credentials: issuer.as_ref().map(|(issuer_pubkey_hex, _, _)| crate::doors::DoorsConfig {
             issuer_pubkey_hex: issuer_pubkey_hex.clone(),
-            gated_pool: o.gated_pool,
+            gated_pool: false,
             region: 756,
             poll: Default::default(),
             issuer_account_hex: None,
@@ -1965,10 +1910,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             word_shape_hex: None,
             act_shape_hex: None,
         }),
-        directory_toprf_key_commit_hex,
-        directory_epoch,
-        directory_lease,
-        directory_receipt_roster_hex,
+        directory_toprf_key_commit_hex: directory.as_ref().map(|d| d.toprf_key_commit.clone()),
+        directory_epoch: directory.as_ref().map_or(0, |_| DIRECTORY_EPOCH),
+        directory_lease: directory.as_ref().map(|d| d.lease.clone()),
+        directory_receipt_roster_hex: directory.as_ref().map(|d| hex::encode(d.receipt_roster)),
         genesis_ledger_hex: String::new(),
         programs: o.programs.clone(),
         slot_keys,
@@ -1978,7 +1923,6 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         two_gear: (o.two_gear && producers.is_some()).then(crate::config::TwoGear::default),
         producers,
     };
-    crate::doors::check_directory(&manifest, will_take_roots)?;
     let chain = manifest.name_ledger()?;
     // L1 is shown what private notes and their pool do where it checks proofs. A vault can be frozen, and then an
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
@@ -2051,12 +1995,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         None if !o.chains.is_empty() => return Err("a network without markets follows no chain".into()),
         None => None,
     };
-    let mut accounts = if will_take_roots && crate::names::bound::BoundDirectoryEnv::has_directory_pins(&manifest) {
-        let bound_env = crate::names::bound::BoundDirectoryEnv::load(&manifest, chain.instance())?;
-        crate::names::bound_genesis(&bound_env)
-    } else {
-        crate::names::genesis()
-    };
+    let mut accounts = crate::names::genesis(&crate::names::bound::BoundDirectoryEnv::load(&manifest, chain.instance())?);
     if let (Some((issuer_pubkey_hex, issuer_acct, issuer_first)), Some(cfg)) = (&issuer, manifest.genesis_credentials.as_mut()) {
         if let Some((cred_desc_hex, word_shape_hex, act_shape_hex)) = &cred_pins {
             let issuer_vk_mldsa = panzk_zkvm::tab::PqVerifierKey::mldsa44(
@@ -2245,6 +2184,16 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         crate::onion::OnionRoute::of(&manifest)?;
     }
 
+    // The first producer puts it on the ledger ([`RoleConfig::directory_setup`]).
+    if directory.is_some() {
+        let raw = fs::read(keys_dir.join("directory/setup.json")).map_err(|e| format!("the directory's setup: {e}"))?;
+        let setup: crate::names::v2::Setup = serde_json::from_slice(&raw).map_err(|e| format!("the directory's setup: {e}"))?;
+        let scope = crate::names::Names::scope(&manifest.step_chain()?.instance());
+        let signature = hex::encode(crate::config::load_ed25519_signing_key(keys_dir.join("authority.key"))?.sign(&setup.message(&scope)).to_bytes());
+        let op = crate::names::v2::Op::Configure { setup, signature };
+        write_private(&keys_dir.join(DIRECTORY_SETUP), &serde_json::to_vec(&op).map_err(|e| e.to_string())?)?;
+    }
+
     let me = std::env::var("USER").unwrap_or_else(|_| "solana-squared".into());
     let mut specs = Vec::new();
     let mut configs = BTreeMap::new();
@@ -2279,11 +2228,12 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
                 config.relayer = Some(relayer.clone());
             }
         }
-        if o.directory {
+        if let Some(d) = &directory {
             match role {
-                RoleKind::Committee => {
+                RoleKind::Committee if index < d.seats => {
                     config.directory_dir = Some(keys_dir.join("directory").join(index.to_string()).join("names-v2"));
                 }
+                RoleKind::Sequencer if index == 0 && manifest.execution.program_calls() => config.directory_setup = Some(keys_dir.join(DIRECTORY_SETUP)),
                 RoleKind::LightClient => {
                     config.directory_dir = Some(keys_dir.join("directory").join("gateway").join("names-v2"));
                 }
@@ -2518,17 +2468,13 @@ pub struct LocalnetOptions {
     /// The counter's program: the ledger runs it, and [`crate::layers`] shows it going from layer to layer.
     pub layers: Option<PathBuf>,
     pub credentials: bool,
-    pub gated_pool: bool,
     pub name: Option<String>,
     pub public_url: Option<String>,
     /// The vault program; when `None`, `$SOLANA_SQUARED_SBF_SO` on a per-leg vault, or Lean's `vault_node.so` on a custody vault (ignoring `$SOLANA_SQUARED_SBF_SO`, which names the Rust per-leg vault).
     pub program: Option<PathBuf>,
     /// The `solana-squared` binary; `$SOLANA_SQUARED_BIN`, or the one running, when it is not named.
     pub binary: Option<PathBuf>,
-    /// Provision a certifying v2 TOPRF directory committee (`keys/directory/`), start committee seats with their shares,
-    /// expose the blind gateway on light-client and sequencer, and submit `Op::Configure` with an active priced lease.
-    pub directory: bool,
-    /// Optional explicit global-handle lease policy override when `directory == true`.
+    /// As [`KeygenOptions`] has it.
     pub directory_lease: Option<crate::names::v2::Lease>,
     /// Turnkey demo cohort mode: rich cross-chain canonical markets, credentials faucet, and live companion workers (`hunt-bounties`, `chain_relayer`).
     pub demo_cohort: bool,
@@ -2572,12 +2518,10 @@ impl LocalnetOptions {
             on_cluster: false,
             layers: None,
             credentials: k.credentials,
-            gated_pool: k.gated_pool,
             name: None,
             public_url: None,
             program: None,
             binary: None,
-            directory: false,
             directory_lease: None,
             demo_cohort: false,
             demo_dealer: false,
@@ -2873,7 +2817,6 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             layers: o.layers.is_some(),
             bridged_mints: o.bridged_mints.clone(),
             credentials: o.credentials || o.demo_cohort,
-            gated_pool: o.gated_pool,
             // An agent's moves are shown by proofs in a root (`SovereignBook`).
             agent_lamports: o.agent_lamports,
             beacon_depth: crate::beacon::DEPTH,
@@ -2889,7 +2832,6 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             max_seqs: o.max_seqs,
             pool: o.pool,
             tickets: TICKETS,
-            directory: o.directory,
             directory_lease: o.directory_lease.clone(),
             demo_cohort: o.demo_cohort,
             demo_dealer: o.demo_dealer,
@@ -3036,14 +2978,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         last.into_iter().try_for_each(|p| net.spawn(p))?;
         // The network is good without the explorer, which reads all there is before it answers.
         net.wait_healthy(&net.processes.iter().map(|p| p.name.as_str()).filter(|n| *n != EXPLORER).collect::<Vec<_>>())?;
-        if net.manifest.directory_lease.is_some() {
-            let directory_setup = net.dir.join("keys/directory/setup.json");
-            if !directory_setup.is_file() {
-                return Err(format!("manifest pins directory_lease but {} is missing", directory_setup.display()));
-            }
-            configure_directory(&net, &directory_setup, provers, o.on_cluster)?;
-        } else if o.directory {
-            return Err(format!("{} was generated without --directory (manifest has no directory_lease)", net.dir.display()));
+        if net.manifest.directory_toprf_key_commit_hex.is_some() && net.manifest.execution.program_calls() {
+            await_directory(&net, &net.dir.join("keys/directory/setup.json"), provers, o.on_cluster)?;
         }
         Ok(())
     })();
@@ -3058,8 +2994,9 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
 }
 
 struct DealtDirectory {
+    /// Members that have a seat, the first ones.
+    seats: u32,
     toprf_key_commit: String,
-    epoch: u64,
     lease: crate::names::v2::Lease,
     receipt_roster: [u8; 32],
 }
@@ -3095,6 +3032,19 @@ pub fn directory_receipt_roster(params: &oblivious_naming::toprf::ToprfPublicPar
     Some(wide(&root)[..32].try_into().expect("32 bytes"))
 }
 
+/// The largest TOPRF committee of the first of `n` members, `f` of whom may fail, whose setup a transaction has room for: its seats, and how many answer a look-up. A seat has a share for every
+/// set of `threshold - 1` others, so the setup grows with those. `None` where there are not two members to share a key.
+fn directory_seats(n: u32, f: u32) -> Option<(u32, u16)> {
+    const VECTOR: u64 = 2 + 12 * 256 * 8;
+    let sets = |n: u64, k: u64| (0..k).fold(1u64, |c, i| c * (n - i) / (i + 1));
+    (2..=n.min(oblivious_naming::toprf::TOPRF_MAX_SEATS as u32)).rev().find_map(|seats| {
+        let threshold = seats.saturating_sub(f.min((seats - 1) / 3)).max(2);
+        // Twice, as the setup has it in hex; and room for all else in it.
+        (2 * (sets(seats.into(), u64::from(threshold) - 1) + 2) * VECTOR + (64 << 10) < oblivious_naming::MAX_TX_BYTES as u64).then_some((seats, threshold as u16))
+    })
+}
+
+/// The committee that a look-up asks blind, its setup, and the lease that it certifies. A network of fewer than two members has none: its directory takes scoped names alone.
 #[allow(clippy::too_many_arguments)]
 fn deal_directory_committee(
     keys_dir: &Path,
@@ -3102,19 +3052,14 @@ fn deal_directory_committee(
     committee_size: u32,
     fault_bound: u32,
     ports: &Ports,
-    explicit_epoch: u64,
     explicit_lease: Option<crate::names::v2::Lease>,
     fresh: &impl Fn(&str) -> Result<[u8; 32], String>,
     secret: &impl Fn(&str) -> Result<[u8; 32], String>,
     public: &impl Fn(&[u8; 32]) -> [u8; 32],
-) -> Result<DealtDirectory, String> {
-    use oblivious_naming::toprf::{RateIssuer, TOPRF_MAX_SEATS, ToprfCommitteeSetup};
-    if committee_size < 2 || (committee_size as usize) > TOPRF_MAX_SEATS {
-        return Err(format!("--directory requires between 2 and {TOPRF_MAX_SEATS} committee members (got {committee_size})"));
-    }
-    let threshold = committee_size.saturating_sub(fault_bound).max(2).min(committee_size) as u16;
-    let total_seats = committee_size as u16;
-    let epoch = if explicit_epoch != 0 { explicit_epoch } else { DIRECTORY_EPOCH };
+) -> Result<Option<DealtDirectory>, String> {
+    use oblivious_naming::toprf::{RateIssuer, ToprfCommitteeSetup};
+    let Some((seats, threshold)) = directory_seats(committee_size, fault_bound) else { return Ok(None) };
+    let (total_seats, epoch) = (seats as u16, DIRECTORY_EPOCH);
     let lease = match explicit_lease {
         Some(lease) => lease,
         None => crate::names::v2::Lease {
@@ -3129,7 +3074,7 @@ fn deal_directory_committee(
         || lease.slots == 0
     {
         return Err(format!(
-            "--directory lease requires a non-zero treasury, fee >= {} lamports (L1 exit rent floor), and positive term slots",
+            "a directory's lease requires a non-zero treasury, fee >= {} lamports (L1 exit rent floor), and positive term slots",
             crate::names::v2::MIN_DIRECTORY_LEASE_LAMPORTS
         ));
     }
@@ -3183,7 +3128,7 @@ fn deal_directory_committee(
         write_private(&at.join("rate.json"), rate_json.as_bytes())?;
         write_private(&at.join("spent.bin"), &[])?;
     }
-    let routes: Vec<String> = (0..committee_size)
+    let routes: Vec<String> = (0..seats)
         .map(|i| format!("http://127.0.0.1:{}", ports.of(RoleKind::Committee, i)))
         .collect();
     let gw = tmp.path().join("gateway").join("names-v2");
@@ -3194,10 +3139,10 @@ fn deal_directory_committee(
     write_private(&tmp.path().join("setup.json"), &serde_json::to_vec(&setup).map_err(|e| e.to_string())?)?;
     let dest = keys_dir.join("directory");
     fs::rename(tmp.path(), &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(DealtDirectory { toprf_key_commit, epoch, lease, receipt_roster })
+    Ok(Some(DealtDirectory { seats, toprf_key_commit, lease, receipt_roster }))
 }
 
-fn configure_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_cluster: bool) -> Result<(), String> {
+fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_cluster: bool) -> Result<(), String> {
     let raw = fs::read(setup_path).map_err(|e| format!("{}: {e}", setup_path.display()))?;
     let setup: crate::names::v2::Setup = serde_json::from_slice(&raw)
         .map_err(|e| format!("{}: {e}", setup_path.display()))?;
@@ -3215,15 +3160,6 @@ fn configure_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on
         return Err("directory setup TOPRF committee does not certify receipts".into());
     }
     crate::names::v2::ManifestPins::from_manifest(&net.manifest)?.check(&setup)?;
-    if provers == 0 && !on_cluster {
-        return Err("--directory on a localnet requires at least one prover (--provers 1) to settle Op::Configure".into());
-    }
-    let authority = crate::config::load_ed25519_signing_key(net.dir.join("keys/authority.key"))?;
-    let scope = crate::names::Names::scope(&net.manifest.step_chain()?.instance());
-    let signature = hex::encode(authority.sign(&setup.message(&scope)).to_bytes());
-    let op = crate::names::v2::Op::Configure { setup: setup.clone(), signature };
-    let body = serde_json::to_value(&op).map_err(|e| e.to_string())?;
-    let submit_agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
     let poll_agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
     let timeout = Duration::from_secs(360);
     let begun = Instant::now();
@@ -3233,7 +3169,7 @@ fn configure_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on
                 continue;
             }
             if net.pid(&p.name).and_then(command_line).is_none() {
-                return Err(format!("{} ended while configuring directory:\n{}", p.name, log_tail(&net.dir, &p.name)));
+                return Err(format!("{} ended while the directory was set up:\n{}", p.name, log_tail(&net.dir, &p.name)));
             }
         }
         Ok(())
@@ -3267,73 +3203,20 @@ fn configure_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on
             .or_else(|| v["ok"]["next_seq"].as_u64().map(|n| n.saturating_sub(1)))
             .unwrap_or(0)
     };
-    let mut submitted = v2_ready_at(seq_url)?;
-    let mut configure_seq: u64 = if submitted { seq_tip() } else { 0 };
-    while !submitted {
-        check_alive()?;
-        if begun.elapsed() > timeout {
-            return Err(format!("timed out submitting directory Op::Configure to {seq_url}:\n{}", log_tail(&net.dir, "sequencer")));
-        }
-        match submit_agent.post(&format!("{seq_url}/names/v2/submit")).send_json(body.clone()) {
-            Ok(resp) => {
-                let text = resp.into_string().unwrap_or_default();
-                let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-                if let Some(err) = v["error"].as_str() {
-                    if err.contains("repeated setup") || v2_ready_at(seq_url)? {
-                        configure_seq = seq_tip();
-                        submitted = true;
-                    } else if err.contains("must match")
-                        || err.contains("differs from manifest pin")
-                        || err.contains("non-canonical")
-                        || err.contains("invalid")
-                        || err.contains("global lease requires")
-                    {
-                        return Err(format!("sequencer refused directory Op::Configure: {err}"));
-                    } else {
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                } else {
-                    configure_seq = v["ok"]["seq"].as_u64().unwrap_or_else(seq_tip);
-                    submitted = true;
-                }
-            }
-            Err(ureq::Error::Status(status, resp)) => {
-                let text = resp.into_string().unwrap_or_default();
-                if text.contains("repeated setup") || v2_ready_at(seq_url)? {
-                    configure_seq = seq_tip();
-                    submitted = true;
-                } else if status == 400
-                    && (text.contains("must match")
-                        || text.contains("differs from manifest pin")
-                        || text.contains("non-canonical")
-                        || text.contains("invalid")
-                        || text.contains("global lease requires"))
-                {
-                    return Err(format!("sequencer refused directory Op::Configure (HTTP {status}): {text}"));
-                } else {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-            Err(_) => {
-                if v2_ready_at(seq_url)? {
-                    configure_seq = seq_tip();
-                    submitted = true;
-                } else {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            }
-        }
-    }
-
     let lc_url = net.manifest.light_client_url.trim_end_matches('/');
-    let settled_on_l1 = || -> bool {
+    // The batch that has it is one of those until here. Without provers nothing settles, and whoever starts such a network knows it.
+    let mut configured = None;
+    let settled_on_l1 = |configure_seq: u64| -> bool {
         let Ok(resp) = poll_agent.get(&format!("{seq_url}/status")).call() else { return false };
         let Ok(v) = resp.into_json::<serde_json::Value>() else { return false };
         v["ok"]["l1_seq"].as_u64().is_some_and(|s| s > configure_seq)
     };
     loop {
         check_alive()?;
-        let mut all_ready = settled_on_l1() && v2_ready_at(lc_url)? && params_ready_at(lc_url);
+        if configured.is_none() && v2_ready_at(seq_url)? {
+            configured = Some(seq_tip());
+        }
+        let mut all_ready = configured.is_some_and(|seq| (provers == 0 && !on_cluster) || settled_on_l1(seq)) && v2_ready_at(lc_url)? && params_ready_at(lc_url);
         if all_ready {
             for m in &net.manifest.members {
                 if !v2_ready_at(m.endpoint.trim_end_matches('/'))? {
@@ -3347,7 +3230,7 @@ fn configure_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on
         }
         if begun.elapsed() > timeout {
             return Err(format!(
-                "timed out waiting for directory v2 Op::Configure (batch {configure_seq}) to settle on L1 and replicate to light-client and committee seats:\n--- sequencer ---\n{}\n--- light-client ---\n{}",
+                "timed out waiting for the directory's setup (by batch {configured:?}) to settle on L1 and replicate to light-client and committee seats:\n--- sequencer ---\n{}\n--- light-client ---\n{}",
                 log_tail(&net.dir, "sequencer"),
                 log_tail(&net.dir, "light-client"),
             ));

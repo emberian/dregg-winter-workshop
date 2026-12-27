@@ -110,21 +110,21 @@ test("PQTR16 receives exactly two padded digests and the lane, without a guardia
   }
 });
 
-function directoryBatch(outcome = 0, tail = []) {
-  const body = join(u32(1), Buffer.alloc(2242), u32(1), Buffer.alloc(1648), u32(1), frame([1]), u32(0, 1), id(6), [outcome], tail);
+/** What `names::Book::published` writes: what came of the uploads, the operations, the pieces, and what changed at the doors. */
+function directoryBatch(outcome = 0, operations = join(u32(1), frame([1, 2, 3])), tail = join(u32(1), frame([1]), u32(0))) {
+  const body = join(u32(1), id(6), [outcome], operations, tail);
   const aligned = join(body, Buffer.alloc((32 - (body.length + 16) % 32) % 32));
-  return hex(join(Buffer.alloc(160), le(3), Buffer.alloc(24), aligned, "ssq-dir2", le(aligned.length / 8)));
+  return hex(join(Buffer.alloc(160), le(3), Buffer.alloc(24), aligned, "ssq-dir3", le(aligned.length / 8)));
 }
 
 test("L1 inbox outcomes come from the checked directory trailer before optional account bytes", () => {
   const data = directoryBatch();
   assert.deepEqual(registrations(data), [{ id: hex(id(6)), status: "Registered or updated" }]);
-  const v2 = directoryBatch(0, join("DRGNAM02", u32(1), frame([1, 2, 3])));
-  assert.deepEqual(registrations(v2.toUpperCase()), registrations(data));
-  assert.throws(() => registrations(directoryBatch(0, join("DRGNAM02", u32(1, (1 << 20) + 1)))), /Oversized/);
-  assert.match(registrations(directoryBatch(1))[0].status, /expiry/);
-  assert.match(registrations(directoryBatch(3))[0].status, /Proof/);
-  assert.throws(() => registrations(directoryBatch(9)), /Unknown/);
+  assert.deepEqual(registrations(data.toUpperCase()), registrations(data));
+  assert.throws(() => registrations(directoryBatch(0, u32(1, (1 << 20) + 1))), /Oversized/);
+  assert.throws(() => registrations(directoryBatch(0, u32(0), join(u32(0, 0), Buffer.alloc(31), [1]))), /Unexpected bytes/);
+  assert.deepEqual([1, 2, 3, 4].map(n => registrations(directoryBatch(n))[0].status), ["Incomplete at expiry", "Already taken", "Fee spent", "Refused"]);
+  assert.throws(() => registrations(directoryBatch(5)), /Unknown/);
   const account = join(le(13), Buffer.alloc(19 * 8)); // an account that came from Solana
   const withAccount = data.slice(0, 320) + hex(account) + data.slice(320) + hex(join(Buffer.alloc(24), le(3)));
   assert.deepEqual(registrations(withAccount), registrations(data));

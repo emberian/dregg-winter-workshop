@@ -57,7 +57,7 @@ use crate::core::{BroadcastTarget, Checks, Making, NodeCore, NodeEffect, NodeIn,
 use crate::health::{Alarms, L1Watch, metrics, unready};
 use crate::l1_snapshot::L1Desk;
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
-use crate::names_desk::{Desk, No, private};
+use crate::names_desk::No;
 use crate::rehearse_config::Part;
 use crate::studio_desk::{Proofs, is_process};
 use crate::{front, peers, upstream};
@@ -67,7 +67,6 @@ use crate::seats::{Holder, Sitting};
 use crate::terms::KeyJob;
 use crate::credentials::admitted;
 use crate::wire::{DoorsQuery, MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
-use oblivious_naming::DirectoryRoot;
 
 #[path = "peer_frame.rs"]
 mod frame;
@@ -1041,6 +1040,7 @@ struct ExitRequest {
 struct RenewRequest {
     spend: String,
     kept: WalletRecord,
+    rest: WalletRecord,
 }
 
 #[derive(Deserialize)]
@@ -1129,7 +1129,7 @@ fn flow_self_settle_action(r: FlowSelfSettleRequest) -> MempoolAction {
 }
 
 fn renew_action(r: RenewRequest) -> MempoolAction {
-    MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.into(), admission_hex: None }
+    MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.into(), rest: r.rest.into(), admission_hex: None }
 }
 
 fn consolidate_action(r: ConsolidateRequest) -> MempoolAction {
@@ -1222,12 +1222,9 @@ pub(crate) struct Server {
     /// What provers outside have earned, where the node pays them.
     earned: Option<Box<dyn Fn() -> Value + Send + Sync>>,
     stop: watch::Receiver<bool>,
-    names: Arc<Desk>,
     v2_mirror: Arc<crate::names_desk::v2::PublicMirror>,
     local_names: Option<Arc<crate::names_desk::v2::Local>>,
     blind_gateway: Option<Arc<blind_names::Gateway>>,
-    /// [`RoleConfig::private_names_from`].
-    private_from: Option<usize>,
     proofs: Arc<Proofs>,
     studio: watch::Receiver<Arc<panzk_zkvm::solana_squared::collection::Book>>,
     credentials: Option<Arc<crate::credentials::Desk>>,
@@ -1659,6 +1656,15 @@ impl Server {
         }
     }
 
+    /// Whether the ledger has the directory's setup. Where it has not, hand it in.
+    async fn sets_up_the_directory(&self, op: &crate::names::v2::Op) -> Result<bool, String> {
+        if !self.asks(RpcRequest::GetNames { whole: false }).await?["v2"].is_null() {
+            return Ok(true);
+        }
+        let action = MempoolAction::Name { tx_hex: hex::encode(op.encode()) };
+        self.asks(RpcRequest::SubmitAction { action }).await.map(|_| false)
+    }
+
     /// Enroll somebody. The answer is there when the ledger has them.
     async fn enroll(&self, desk: &crate::credentials::Desk, body: Vec<u8>) -> Result<Value, String> {
         let slot = desk.enroll(body).await?;
@@ -1730,15 +1736,11 @@ impl Server {
 
     // --- Names ([`crate::names_desk`]) ---
 
-    /// The directory as the last certified batch left it. With `whole`, its bytes too.
-    async fn directory(&self, whole: bool) -> Result<(Value, DirectoryRoot), Reply> {
-        let failed = |e: &str| refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
+    /// The directory as the last certified batch left it. With `whole`, its records too.
+    async fn directory(&self, whole: bool) -> Result<Value, Reply> {
         match self.ask(RpcRequest::GetNames { whole }).await? {
-            RpcResponse::Ok(v) => {
-                let root = v["root_hex"].as_str().and_then(|h| DirectoryRoot::from_bytes(&hex::decode(h).ok()?)).ok_or_else(|| failed("no root"))?;
-                Ok((v, root))
-            }
-            RpcResponse::Err(e) => Err(failed(&e)),
+            RpcResponse::Ok(v) => Ok(v),
+            RpcResponse::Err(e) => Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, &e)),
         }
     }
 
@@ -1752,8 +1754,8 @@ impl Server {
         }
         let full = matches!(path.split('/').next(), Some("release" | "blame" | "escrow" | "approval"));
         let mirror = matches!(path.split('/').next(), Some("snapshot" | "tables" | "ask" | "query"));
-        let mut value = self.directory(full).await?.0;
-        if mirror && !local.cached(&value["v2"]) { value = self.directory(true).await?.0; }
+        let mut value = self.directory(full).await?;
+        if mirror && !local.cached(&value["v2"]) { value = self.directory(true).await?; }
         local.check_view(&value).map_err(|e| refuse(StatusCode::CONFLICT, &e))?;
         if path.is_empty() { return Ok(answer(RpcResponse::Ok(value))); }
         let path = path.to_owned();
@@ -1768,12 +1770,12 @@ impl Server {
 
     /// Public certified `DRGACT05` descriptor for `GET /names/v2/snapshot`.
     async fn v2_snapshot(&self) -> Result<Reply, Reply> {
-        let mut value = self.directory(false).await?.0;
+        let mut value = self.directory(false).await?;
         if value["v2"].is_null() {
             return Err(refuse(StatusCode::NOT_FOUND, "no v2 directory on this network"));
         }
         if !self.v2_mirror.cached_snapshot(&value["v2"]) {
-            value = self.directory(true).await?.0;
+            value = self.directory(true).await?;
             if value["v2"].is_null() {
                 return Err(refuse(StatusCode::NOT_FOUND, "no v2 directory on this network"));
             }
@@ -1787,12 +1789,12 @@ impl Server {
 
     /// Stateless single-shot 3-table vPIR query for `POST /names/v2/ask/<64-hex-snapshot>`.
     async fn v2_ask(&self, digest: &str, body: Vec<u8>) -> Result<Reply, Reply> {
-        let mut value = self.directory(false).await?.0;
+        let mut value = self.directory(false).await?;
         if value["v2"].is_null() {
             return Err(refuse(StatusCode::NOT_FOUND, "no v2 directory on this network"));
         }
         if !self.v2_mirror.cached_mirror(&value["v2"]) {
-            value = self.directory(true).await?.0;
+            value = self.directory(true).await?;
             if value["v2"].is_null() {
                 return Err(refuse(StatusCode::NOT_FOUND, "no v2 directory on this network"));
             }
@@ -1819,33 +1821,6 @@ impl Server {
                 }
             }
             r => Err(answer(r)),
-        }
-    }
-
-    async fn names(&self, path: &str) -> Result<Reply, Reply> {
-        let failed = |e: String| refuse(StatusCode::INTERNAL_SERVER_ERROR, &e);
-        let whole = |v: &Value| v["whole_hex"].as_str().and_then(|h| hex::decode(h).ok()).ok_or_else(|| "no directory".to_string());
-        match path {
-            "" => {
-                let (mut v, _) = self.directory(false).await?;
-                v["private"] = json!(private(v["names"].as_u64().unwrap_or(0) as usize, self.private_from));
-                Ok(answer(RpcResponse::Ok(v)))
-            }
-            "/whole" => whole(&self.directory(true).await?.0).map(octets).map_err(failed),
-            "/tables" => {
-                let (_, root) = self.directory(false).await?;
-                if let Some(b) = self.names.made(&root) {
-                    return Ok(octets(b));
-                }
-                // The directory may have moved on since: its tables are of the root that comes with it.
-                let (v, root) = self.directory(true).await?;
-                let desk = self.names.clone();
-                aside(move || desk.tables(&root, || whole(&v))).await?.map(octets).map_err(failed)
-            }
-            _ => match path.strip_prefix("/letters/").and_then(|n| n.parse().ok()) {
-                Some(from) => Ok(self.asked(RpcRequest::GetLetters { from }).await),
-                None => Err(refuse(StatusCode::NOT_FOUND, "no such thing here")),
-            },
         }
     }
 
@@ -1929,18 +1904,6 @@ impl Server {
         }
     }
 
-    /// A reader's key, or a query of one that has left its key.
-    async fn read_names(&self, path: &str, body: Vec<u8>) -> Reply {
-        let (desk, key) = (self.names.clone(), path == "/names/key");
-        let r = aside(move || if key { desk.key(&body).map(|id| id.to_vec()) } else { desk.ask(&body) }).await;
-        match r {
-            Ok(Ok(b)) => octets(b),
-            Ok(Err(No::Again)) => refuse(StatusCode::CONFLICT, "the directory has changed: ask for its tables again"),
-            Ok(Err(No::Bad(e))) => refuse(StatusCode::BAD_REQUEST, &e),
-            Err(r) => r,
-        }
-    }
-
     /// An agent, with its account as [`RpcRequest::GetAccountLightProof`] has it: whoever asks can check that the commitment there is of this agent and no other.
     async fn agent(&self, address: &str) -> Reply {
         let account_key = match root_of_hex(address) {
@@ -1971,7 +1934,7 @@ impl Server {
         // /names already includes the public v2 metadata and its account
         // proof. A provisioned seat additionally checks the pinned view.
         if method == Method::GET && path == "/names/v2" && self.local_names.is_none() {
-            return self.names("").await.unwrap_or_else(|r| r);
+            return self.asked(RpcRequest::GetNames { whole: false }).await;
         }
         if method == Method::GET && path == "/names/v2/snapshot" && self.local_names.is_none() {
             return self.v2_snapshot().await.unwrap_or_else(|r| r);
@@ -1987,12 +1950,7 @@ impl Server {
                 return self.act(path, body, |b| {
                     use crate::names::v2::Op;
                     let op: Op = parse(b)?;
-                    let tx_hex = hex::encode(op.encode());
-                    Ok(if matches!(op, Op::Register { .. } | Op::Configure { .. }) {
-                        MempoolAction::Name { tx_hex }
-                    } else {
-                        MempoolAction::NameV2 { tx_hex }
-                    })
+                    Ok(MempoolAction::Name { tx_hex: hex::encode(op.encode()) })
                 }).await;
             }
             return self.names_v2(method, sub, body, permit).await.unwrap_or_else(|r| r);
@@ -2064,13 +2022,11 @@ impl Server {
                     Err(_) => bad("a batch's number".into()),
                 };
             }
-            if let Some(of) = path.strip_prefix("/names").filter(|p| p.is_empty() || p.starts_with('/')) {
-                return self.names(of).await.unwrap_or_else(|r| r);
-            }
             if let Some(of) = path.strip_prefix("/studio").filter(|p| p.is_empty() || p.starts_with('/')) {
                 return self.studio(of).await;
             }
             return match path {
+                "/names" => self.asked(RpcRequest::GetNames { whole: false }).await,
                 "/health" if self.core.is_closed() => refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping"),
                 "/health" => answer(RpcResponse::Ok(json!({ "status": "ready", "role": self.role.as_str() }))),
                 "/ready" => self.ready().await,
@@ -2160,7 +2116,6 @@ impl Server {
                     Err(r) => r,
                 }
             }
-            "/names/key" | "/names/ask" => self.read_names(path, body).await,
             "/quote" => match parse::<QuoteRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::QuoteAmm { sell: r.sell, amount: r.amount.0 }).await,
                 Err(e) => bad(e),
@@ -2593,7 +2548,7 @@ include!("../../solana-squared-node/src/daemon.rs");
 pub async fn start_daemon(
     open: OpenPayments,
     cfg: RoleConfig, manifest: NetworkManifest,
-    seat: Option<oblivious_naming::silent_preonboard::SilentPreOnboardSeat>, enabled: bool,
+    seat: Option<oblivious_naming::silent_preonboard::SilentPreOnboardSeat>,
 ) -> Result<Daemon, String> {
     let role = cfg.role;
     // Before anybody can reach it: that this program makes the network's ledger, and the proofs that its vault takes.
@@ -2619,11 +2574,12 @@ pub async fn start_daemon(
     if cfg.directory_dir.is_some() && !has_v2_seat && !has_v2_gateway {
         return Err(format!("configured directory_dir {} has neither seat.bin nor seats.json", names_v2_dir.display()));
     }
-    let seat_enabled = enabled || (cfg.directory_dir.is_some() && has_v2_seat);
-    let local_names = if seat_enabled {
-        if !addr.ip().is_loopback() || cfg.auth_token.as_deref().is_none_or(|s| s.trim().is_empty()) || cfg.outside {
-            return Err("experimental names require an authenticated loopback test node".into());
-        }
+    // A share of the directory's key answers its own machine and whoever has the network's token, and nobody else yet.
+    let among_peers = addr.ip().is_loopback() && !cfg.outside && cfg.auth_token.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if has_v2_seat && !among_peers {
+        eprintln!("[names] this node's share of the directory's key answers no look-up: the node serves an address outside of this machine, or has no auth_token");
+    }
+    let local_names = if has_v2_seat && among_peers {
         let scope = crate::names::Names::scope(&manifest.step_chain()?.instance());
         Some(Arc::new(crate::names_desk::v2::Local::provisioned(&names_v2_dir, scope, seat)?))
     } else {
@@ -2890,6 +2846,10 @@ pub async fn start_daemon(
     }
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
+    let directory_setup = match &cfg.directory_setup {
+        Some(f) if makes => Some(crate::names::v2::Op::from_file(f)?),
+        _ => None,
+    };
     let shown = Bytes::from(serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?);
     let collection = if matches!(role, RoleKind::LightClient | RoleKind::Sequencer) {
         flow_collection::Collection::open(&manifest, &cfg.wal_dir)?
@@ -2897,7 +2857,7 @@ pub async fn start_daemon(
         None
     };
     let blind_gateway = blind_names::Gateway::load_dir(&names_v2_dir)?.map(Arc::new);
-    let server = Arc::new(Server { blind_gateway, program_calls: manifest.execution.program_calls(), inst: manifest.step_chain()?.instance(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), v2_mirror: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let server = Arc::new(Server { blind_gateway, program_calls: manifest.execution.program_calls(), inst: manifest.step_chain()?.instance(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), v2_mirror: Arc::default(), local_names, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some(collection) = server.collection.clone() {
         tasks.spawn(collection.run(server.clone()));
     }
@@ -2905,6 +2865,27 @@ pub async fn start_daemon(
         let epoch = manifest.genesis_pool.as_ref().and_then(|pool| pool.flow_epoch_key_hex.as_ref())
             .map(|key| key.to_ascii_lowercase());
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), epoch, stopping.clone()));
+    }
+    if let Some(op) = directory_setup {
+        let (server, mut stopping) = (server.clone(), stopping.clone());
+        tasks.spawn(async move {
+            let mut said = String::new();
+            while !*stopping.borrow() {
+                match server.sets_up_the_directory(&op).await {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(e) if e == said => {}
+                    Err(e) => {
+                        eprintln!("the directory's setup is not in the ledger yet: {e}");
+                        said = e;
+                    }
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    () = set(&mut stopping) => {}
+                }
+            }
+        });
     }
     if let Some(desk) = issuer {
         let (server, mut stopping) = (server.clone(), stopping.clone());
@@ -2966,8 +2947,7 @@ async fn stop_signal() -> Result<(), String> {
 /// can be started again.
 pub async fn run_with_payments(open: OpenPayments, role_cfg: RoleConfig, manifest: NetworkManifest) -> Result<(), String> {
     let role = role_cfg.role.as_str();
-    let enabled = std::env::var("SSQ_NAMES_V2").as_deref() == Ok("enabled");
-    let mut node = start_daemon(open, role_cfg, manifest, None, enabled).await?;
+    let mut node = start_daemon(open, role_cfg, manifest, None).await?;
     eprintln!("[{role}] serving http://{}", node.addr);
     if let Some(at) = node.onion_addr {
         eprintln!("[{role}] serving relays at {at}");

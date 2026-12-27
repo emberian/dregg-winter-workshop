@@ -254,6 +254,23 @@ record! {
 }
 
 record! {
+    /// Pay somebody a private note: a renewal whose first note is theirs. Nobody but the two sees who pays whom, or how much; everybody sees that some notes were renewed.
+    #[derive(Clone, Debug)]
+    pub struct Pay {
+        of: Shielded,
+        /// The payee's payment address, as the record of a name has it under `/pay`.
+        to: Bytes,
+        /// The name that the page looked it up by.
+        name: Option<String>,
+        lamports: Num,
+        /// Nullifiers of notes that wait in an offer, which are spent last.
+        avoid: Option<Vec<Hex<32>>>,
+        /// With it both notes are as clean at the venue as the spent ones.
+        gate: Option<Gate>,
+    }
+}
+
+record! {
     #[derive(Clone, Debug)]
     pub struct Exit {
         of: Shielded,
@@ -816,7 +833,12 @@ impl<'a> Fresh<'a> {
 
     /// The owner and the salt of the change, and its record. There is one also when nothing is left: everybody sees which notes have a record.
     fn change(&self, asset: u64, left: u64) -> Result<(([u8; 32], [u8; 24]), Option<Record>), String> {
-        let (note, record) = pay_to(&self.address(b"change"), asset, left, &self.bytes(b"change"))?;
+        self.paid(b"change", asset, left)
+    }
+
+    /// The same of a note of the wallet for `what`.
+    fn paid(&self, what: &[u8], asset: u64, amount: u64) -> Result<(([u8; 32], [u8; 24]), Option<Record>), String> {
+        let (note, record) = pay_to(&self.address(what), asset, amount, &self.bytes(what))?;
         Ok(((note.owner_root, note.salt), Some(record.into())))
     }
 }
@@ -1241,7 +1263,7 @@ impl Renew {
         }
         let fresh = Fresh::for_pick(keys, &picked, &binding, &[]);
         let (keep, kept) = fresh.change(asset, has)?;
-        let rest = (keep.0, fresh.bytes(b"rest")[..24].try_into().expect("24 bytes"));
+        let (rest, nothing) = fresh.paid(b"rest", asset, 0)?;
         let made = renew_notes_from_total(picked.first.owned.note.asset_id, has, has, keep, rest).ok_or("more than the note has")?;
         let tree = self.of.tree().ok_or("the account's notes are no tree")?;
         let spending = picked.spending(at, binding, &tree, made, 0)?;
@@ -1268,8 +1290,8 @@ impl Renew {
             venue_id: None,
             until: None,
             crowd: None,
-            payout: None,
-            change: kept,
+            payout: kept,
+            change: nothing,
             nullifier: Hex(picked.first.nullifier),
             second_nullifier: picked.second_nullifier(),
             root: Hex(spending.root),
@@ -1285,6 +1307,55 @@ impl Renew {
             gate,
             flow: None,
         })
+    }
+}
+
+impl Pay {
+    pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
+        let out = Some(self.lamports.0).filter(|n| *n != 0 && *n < LIMIT).ok_or("a payment of nothing, or of more than a ledger holds")?;
+        if let Some(name) = &self.name {
+            crate::naming::handle(name)?;
+        }
+        let payee = address(&self.to.0)?;
+        let at = self.of.scope(pins)?;
+        let binding = renew_binding(&at);
+        let avoid = self.avoid.as_deref().unwrap_or(&[]);
+        let picked = self.of.pick(keys, &at, 0, out, avoid, sets_of(&self.gate)?)?;
+        let total = picked.total()?;
+        // The amount and the payee are in what the notes are drawn from: another payment from the same note is of other notes.
+        let to = digest50(b"solana2-wallet/pay/v1", &[&self.to.0, &out.to_le_bytes()]);
+        let fresh = Fresh::for_pick(keys, &picked, &binding, &to);
+        let (paid, record) = pay_to(&payee, 0, out, &fresh.bytes(b"payout")).map_err(|_| "the payee has no payment address")?;
+        let (rest, change) = fresh.change(0, total - out)?;
+        let made = renew_notes_from_total(picked.first.owned.note.asset_id, total, out, (paid.owner_root, paid.salt), rest).ok_or("more than the note has")?;
+        let tree = self.of.tree().ok_or("the account's notes are no tree")?;
+        let spending = picked.spending(at, binding, &tree, made, 0)?;
+        let mut effects = vec![
+            effect(Level::Pay, "Pays", sol(out)),
+            danger("Paid to somebody else", format!("the payment address {}", hex(&digest50(b"solana2-wallet/address/v1", &[&self.to.0])[..16]))),
+        ];
+        effects.extend(self.name.as_ref().map(|n| info("Looked up as", format!("@{n}"))));
+        effects.extend([
+            spends(0, &picked, out),
+            info("Fee", "none"),
+            info("Everybody sees", "that notes were renewed. Not who paid, whom, or how much"),
+        ]);
+        let gate = gated(&self.gate, &mut effects)?;
+        effects.extend(self.of.about(&me.public_key.0));
+        let public = Public {
+            offer: None,
+            flow_ciphertext: None, clearing_fee: None,
+            keeper_cap: None,
+            venue_id: None,
+            until: None,
+            crowd: None,
+            payout: Some(record.into()),
+            change,
+            nullifier: Hex(picked.first.nullifier),
+            second_nullifier: picked.second_nullifier(),
+            root: Hex(spending.root), locked: None,
+        };
+        Ok(Plan { title: "Pay somebody privately", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
     }
 }
 

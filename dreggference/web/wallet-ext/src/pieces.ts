@@ -124,7 +124,7 @@ export class Pieces {
           this.#seen.set(n.instance, { seq, state, count: at.pieces });
           return this.#whole.all;
         }
-        const bytes = await node.octets("/studio/whole"), request = { studio: { names: at.names_hex, doors: at.doors_hex, account: at.key_hex, state, ...(at.boundFrame ? { boundFrame: at.boundFrame } : {}) } };
+        const bytes = await node.octets("/studio/whole"), request = { studio: { boundFrame: at.boundFrame, account: at.key_hex, state } };
         const all = (await this.run.ask<Piece[]>({ request, blob: bytes })).ok;
         if (all.length !== at.pieces) throw new Error("The piece count changed while reading the collection.");
         fresh();

@@ -237,8 +237,6 @@ choice! {
         Pay { address: json::Bytes, note: notes::Payment, random: Hex<32> },
         /// The record of the note of `lamports` that this wallet makes for the order with this nullifier. Nothing is signed by it, and an order from another chain names its commitment.
         OrderNote { order: Hex<32>, lamports: json::Num },
-        /// The payment links among `letters` that are sealed to this wallet.
-        Letters { letters: Vec<naming::Letter> },
         /// The generative pieces among `pieces` that this wallet holds.
         Pieces { pieces: Vec<pieces::Seen> },
         /// What an issuer is given of a blinding factor that this device made. It takes no wallet.
@@ -354,7 +352,6 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Holdings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
         Call::Pay { address, note, random } => out(notes::pay(&address.0, &note, &random.0)?),
         Call::OrderNote { order, lamports } => with_keys(|k| out(notes::Record::from(update::order_note(k.notes(), &order, lamports.0)?.1))),
-        Call::Letters { letters } => with_keys(|k| out(naming::open(k, &letters))),
         Call::Pieces { pieces } => with_keys(|k| out(pieces::held(k.notes(), &pieces))),
         Call::Hold { blind } => out(Hex(credentials::Credential::hold(&blind.0))),
         Call::Standing { credential, tree } => out(credential.standing(&tree)?),

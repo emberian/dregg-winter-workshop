@@ -682,14 +682,13 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 | `GET /light/account/<key>` | An account with its opening, the header's evidence, and what `ESCAPE` takes for it if the vault is wound out; for a Solana account that came down, its program, data and number too |
 | `GET /pool/buckets?from=&to=` | The shielded account's nullifiers by epoch, with its proof. A wallet makes its own openings from them (`global_nullifiers::GlobalSync`) |
 | `POST /watchtower/preconf` (at a watchtower) | Takes a promise that somebody holds |
-| `GET /names`, `/names/whole`, `/names/tables`, `/names/letters/<from>`, `POST /names/key`, `/names/ask` | The directory of handles: its root with the ledger's account whose state has it; all of it, or private queries of two rows, which of the two by its size alone; the sealed payment links |
+| `GET /names`, `/names/v2`, `/names/v2/snapshot`, `POST /names/v2/submit`, `/names/v2/blind-eval`, `/names/v2/ask/<commitment>` | The directory of handles: the ledger's account that commits to it, with the frame that opens it; its records, or private queries of them; an operation of a name's owner |
 | `GET /studio`, `/studio/whole`, `/studio/proof/<process>` | The studio's generative pieces, whose root is in the same account's state; and the proof of a mint that went through this node |
 | `GET /ws` | Promises, locks, certificates and settlements as they happen |
 
-**What the committee keeps beside the ledger.** A directory of handles and the studio's collection of generative pieces are no part of the ledger's program. One account, whose
-keys everybody can compute and which no action may touch, has the digest of both as its state (`names.rs`, `oblivious_naming::kept`). A member that makes a batch again applies each
-registration and each mint by the same rules, their proofs checked, and signs only a batch that leaves the same state. So a wrong root needs a quorum of the committee. L1's proof says that the
-account's state is what the batch made it, and not what the state is of. A mint shows that a RISC-V program (`rvlift/guests`, one of three that draw) drew the picture from some private seed and
+**The directory of handles and the studio's pieces.** One account of every ledger, from genesis on, commits to both (`names.rs`, `names/bound.rs`). Its key takes proofs alone, of six
+shapes that the key pins: an edit of the directory with or without a payment, its seal at the end of a batch, and a mint or a handover of a piece. Each change is a claim of the batch and the closing
+book takes its proof in, so L1 settles no batch whose directory or studio is another. A mint shows that a RISC-V program (`rvlift/guests`, one of three that draw) drew the picture from some private seed and
 settings; a wallet's browser makes the proof and can check anybody's (`dreggference/web/wallet-ext/art-wasm`). Each piece takes 5 KB of every state, and a studio takes 512.
 
 **On several machines**, `solana-squared keygen` writes the keys and a `cluster.toml`. Fill in its hosts, and

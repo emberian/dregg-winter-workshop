@@ -83,7 +83,7 @@ export class NamingClient {
 
   private async call(op: Operation) {
     const session = this.session;
-    if (!session || op.kind === "seal") return (await this.send({ op })).result;
+    if (!session) return (await this.send({ op })).result;
     const turn = () => storedTurn(localStorage, session.prefix, () => !this.closed && session.still(), storage => this.send({ op, storage }));
     if (!navigator.locks) throw new Error("This browser cannot safely coordinate contact updates across tabs.");
     return navigator.locks.request("solana2/naming", turn);
@@ -108,7 +108,7 @@ export class NamingClient {
 
   async resolve(text: string): Promise<Lookup> {
     const answer = await this.call({ kind: "lookup", text });
-    if (answer.kind === "contacts" || answer.kind === "sealed" || answer.kind === "v2") throw new Error("Unexpected lookup response.");
+    if (answer.kind === "contacts" || answer.kind === "v2") throw new Error("Unexpected lookup response.");
     return answer;
   }
 
@@ -121,9 +121,4 @@ export class NamingClient {
 
   // Ledger rechecks the exact canonical handle before submitting a payment or registration.
   find(name: string) { return this.person("@" + name); }
-  async seal(payment: string, seed: string) {
-    const answer = await this.call({ kind: "seal", payment, seed });
-    if (answer.kind !== "sealed") throw new Error("Could not seal the payment.");
-    return answer.envelope;
-  }
 }

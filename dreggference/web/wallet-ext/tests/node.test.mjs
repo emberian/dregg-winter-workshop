@@ -429,22 +429,23 @@ test("a failed seat requires a fresh owner, grant, blind and quorum on the same 
   assert.deepEqual(rounds,[[0,1],[1,1],[1,2],[2,2],[1,9],[2,9]]);
 });
 
-test("directoryTerms forwards boundFrame to Call::Root and Call::Terms and submitNameV2 serializes lease_payment", async t => {
+test("the terms of the directory are opened from the account's own state, and a registration carries its payment as the node reads it", async t => {
   const { directoryTerms } = await import("../src/name-registration.ts");
   const committee = "55".repeat(50), state = "ab".repeat(32);
   const boundFrame = {
     directory: "01".repeat(32), meta: "02".repeat(32), studio: "03".repeat(32), doors: "04".repeat(32),
     config: "05".repeat(32), authority: "06".repeat(32), dirAuthority: "07".repeat(32), credShape: "08".repeat(32),
     editPin: "09".repeat(32), gatePin: "0a".repeat(32), studioPin: "0b".repeat(32), mailRoot: "00".repeat(32),
-    v2Chain: "0c".repeat(32), liveCount: "0", nextFree: "1", metaSlot: "12", mailCount: "0", graceSlots: "24",
-  };
+    v2Chain: "0c".repeat(32), liveCount: "0", nextFree: "1", metaSlot: "12", mailCount: "0",
+    treasury: "47".repeat(32), lamports: "1000000", slots: "1000", graceSlots: "24", roster: "0d".repeat(32),
+  }, v2 = { scope: "55".repeat(32) };
   const calls = [];
   const core = { call: r => { assert.ok(r.verifyAccount); return { commitment: state + "00".repeat(18) }; } };
   const desk = { call: (req, blob) => {
     calls.push({ req, blobLen: blob?.length ?? 0 });
-    if (req.root) return { ok: { epoch: "1" }, blob: new Uint8Array() };
+    if (req.root) return { ok: null, blob: new Uint8Array() };
     return {
-      ok: { committee, total: 3, threshold: 2, nextSlot: "0", slot: "12", web: false, treasury: "47".repeat(32), lamports: "1000000", slots: "1000", graceSlots: "24", bound: true },
+      ok: { committee, total: 3, threshold: 2, nextSlot: "0", slot: "12", web: false, treasury: "47".repeat(32), lamports: "1000000", slots: "1000", graceSlots: "24" },
       blob: new Uint8Array(),
     };
   } };
@@ -455,10 +456,8 @@ test("directoryTerms forwards boundFrame to Call::Root and Call::Terms and submi
       return Response.json({
         ok: {
           account: { package_hex: "00", owner_hex: null, data_hex: null, number: null, escape: { self: "00" } },
-          key_hex: "aa".repeat(32), root_hex: "11".repeat(32), letters_chain_hex: "22".repeat(32),
-          letters: "0", names: 0, private: false, studio_hex: "33".repeat(32), doors_hex: "44".repeat(32),
-          v2: { scope: "55".repeat(32) },
-          boundFrame,
+          key_hex: "aa".repeat(32),
+          v2, boundFrame,
           profileProver: false,
           params: "deadbeef",
           seats: [{ id: 0, path: "/names/v2/blind-eval" }, { id: 1, path: "/names/v2/blind-eval" }, { id: 2, path: "/names/v2/blind-eval" }],
@@ -473,10 +472,11 @@ test("directoryTerms forwards boundFrame to Call::Root and Call::Terms and submi
   });
   const res = await directoryTerms(core, desk, { sequencer: "https://node.example", anchor: "11".repeat(156), instance: "99".repeat(32) });
   assert.equal(res.quote.graceSlots, "24");
-  assert.equal(res.quote.bound, true);
-  assert.deepEqual(calls[0].req.root.boundFrame, boundFrame);
-  assert.deepEqual(calls[1].req.v2.terms.boundFrame, boundFrame);
-  assert.equal(calls[1].req.v2.terms.state, state);
+  // The state is what the wallet's module read under the header, and none that the node says.
+  assert.deepEqual(calls, [
+    { req: { root: { account: "aa".repeat(32), instance: "99".repeat(32), state, boundFrame } }, blobLen: 0 },
+    { req: { v2: { terms: { v2, boundFrame } } }, blobLen: 4 },
+  ]);
 
   const node = new Node("https://node.example");
   await node.submitNameV2({

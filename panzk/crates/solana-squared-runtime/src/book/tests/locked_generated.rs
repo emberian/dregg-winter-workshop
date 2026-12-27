@@ -66,8 +66,7 @@ struct Street {
     /// Whoever pays for the blind orders, and does nothing else in the open.
     payers: [User; 2],
     boxed: DrgPool5Note,
-    /// Names that two want, and one that nobody else does; an agent, and a contract that pays for a cheaper kernel.
-    names: Vec<MempoolAction>,
+    /// An agent, and a contract that pays for a cheaper kernel.
     agent: Root,
     contract: Root,
     /// What only this network has, for the batch after its state.
@@ -144,14 +143,6 @@ impl Street {
             self.goes(vec![], vec![one]);
         }
         self.who.extend(once);
-        self.names = [("alice", 1u8), ("alice", 2), ("bob", 3)].map(|(name, n)| {
-            use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx, job::Job};
-            let job = Job {
-                secret: [n; 32], random: [n ^ 0x40; 32], scope: self.state.names.dir.directory_scope(), guardians: [0; 32], replaces: None, account: [n; 32], solana: [n; 32], payment: payment(n), name: name.into(),
-            };
-            let tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(dsig_slab::micro_voleith::MicroVoleithProfile::Qrom128)).unwrap();
-            MempoolAction::Name { tx_hex: hex::encode(tx.to_bytes()) }
-        }).to_vec();
     }
 
     /// An agent and a contract, where the members vouch for what they do.
@@ -335,7 +326,8 @@ impl Street {
                 note: PaidNote { asset: NATIVE, amount: self.boxed.amount, owner_hex: hex::encode(self.boxed.owner_root), salt_hex: hex::encode(self.boxed.salt) },
             },
             15 => MempoolAction::Market { act: MarketAct::Call {} },
-            16 => self.names[r.below(3) as usize].clone(),
+            // A name that says nothing: the batch goes on without it.
+            16 => MempoolAction::Name { tx_hex: hex::encode(r.next().to_le_bytes()) },
             17 => if r.below(2) == 0 { Self::makes_agent(r.below(2)) } else { Self::makes_contract(r.below(2)) },
             // A letter to the agent, which has room for two.
             18 => {
@@ -590,7 +582,7 @@ fn what_goes_through_one_by_one_goes_through_together() {
     let boxed = DrgPool5Note::standard([0; 32], 40_000, [0x21; 32], [0x43; 24]);
     let payers = [0x63, 0x64].map(|k| User(SigningKey::from_bytes(&[k; 32])));
     let Net { sequencer, member, state, .. } = n;
-    let mut s = Street { sequencer, member, state, who: vec![Who::Key(a), Who::Key(b)], payers, boxed, names: vec![], agent: [0; 4], contract: [0; 4], more: vec![], _net: None };
+    let mut s = Street { sequencer, member, state, who: vec![Who::Key(a), Who::Key(b)], payers, boxed, agent: [0; 4], contract: [0; 4], more: vec![], _net: None };
     let pool = Street::pay(s.state.pool.unwrap().lamports, &s.member.pool.as_ref().unwrap().pool);
     s.people(vec![pool]);
     s.desk();
@@ -609,7 +601,7 @@ fn what_l1_can_be_shown_one_by_one_it_can_be_shown_together() {
     let boxed = DrgPool5Note::standard([0; 32], 40_000, [0x21; 32], [0x43; 24]);
     let payers = [0x63, 0x64].map(|k| User(SigningKey::from_bytes(&[k; 32])));
     let begins = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| Entry { of: Deposit::value(*n, *k), brings: vec![] }).collect();
-    let mut s = Street { sequencer, member, state, who: vec![], payers, boxed, names: vec![], agent: [0; 4], contract: [0; 4], more: vec![], _net: Some(dir) };
+    let mut s = Street { sequencer, member, state, who: vec![], payers, boxed, agent: [0; 4], contract: [0; 4], more: vec![], _net: Some(dir) };
     assert!(s.member.proved && s.member.room.is_some());
     s.people(begins);
     search(&mut s, 40);
@@ -619,7 +611,7 @@ fn what_l1_can_be_shown_one_by_one_it_can_be_shown_together() {
 pub(super) fn at_the_doors(sequencer: Env, member: Env, state: DeskState, more: impl FnOnce(&Root, &DeskState) -> Vec<MempoolAction>) {
     let boxed = DrgPool5Note::standard([0; 32], 40_000, [0x21; 32], [0x43; 24]);
     let payers = [0x63, 0x64].map(|k| User(SigningKey::from_bytes(&[k; 32])));
-    let mut s = Street { sequencer, member, state, who: vec![], payers, boxed, names: vec![], agent: [0; 4], contract: [0; 4], more: vec![], _net: None };
+    let mut s = Street { sequencer, member, state, who: vec![], payers, boxed, agent: [0; 4], contract: [0; 4], more: vec![], _net: None };
     s.people(vec![]);
     s.more = more(&s.member.inst, &s.state);
     search(&mut s, 40);

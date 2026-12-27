@@ -23,15 +23,11 @@
 //!
 //! # Wire protocol
 //!
-//! Start a new directory for the v3 setup and lookup domains. A legacy
-//! setup and its signed history cannot be relabelled or replayed. Keep
-//! the old snapshot available until owners register on the new directory.
-//!
 //! Scoped registrations carry the opening after the owner signature and
-//! omit attestation. For a global lease upload the parts returned by
-//! oblivious_naming::forced::lease_upload in the L1 queue. Deposit the
-//! configured native fee to the treasury with the manifest. The proof is
-//! the hex GlobalToken authorization of the registration statement.
+//! omit attestation. A global lease has the hex GlobalToken authorization of
+//! the registration statement as its attestation, and is paid from an account
+//! of this ledger by the `lease_payment` in the operation. The same operation
+//! goes in by L1's queue in the parts of oblivious_naming::forced::upload.
 //!
 //! For a web operation publish the lowercase hex challenge in the public
 //! profile. For github.com use bio and for bsky.network use description.
@@ -55,12 +51,11 @@
 //! This last method reveals the lookup key to the mirror.
 //!
 //! * POST a [`crate::names::v2::Op`] as JSON to `/names/v2/submit`.
-//!   Sign the setup using the manifest authority. A sender must fund
-//!   [`crate::names::v2::Lock::invoice`] before submitting a lock.
-//! * Authenticate the account opening returned by GET `/names/v2` using
-//!   the same light-client checks as v1. Only then pass its authenticated
-//!   letters chain to [`crate::names::v2::Pins::read`]. Independently pin
-//!   the descriptor from GET `/names/v2/snapshot` before any queries.
+//!   Sign the setup using the manifest authority.
+//! * Check the account that GET `/names` returns under a certified header.
+//!   Only then open the directory against it ([`crate::names::v2::Pins::read`]).
+//!   The snapshot of GET `/names/v2/snapshot` is of that directory where its
+//!   state is the one in the account.
 //! * Both clients send one binary request for the gap, header and padded
 //!   sidecar tables to POST `/names/v2/ask/<snapshot>`. The native aliases
 //!   are `tables` and `query/<snapshot>`. The client consumes the pending
@@ -376,12 +371,11 @@ impl Local {
         Ok(local)
     }
 
-    /// GetNames reads a single certified view. Bind the descriptor, account
-    /// preimage and committee to the letters chain in that same view.
+    /// GetNames reads a single certified view: the directory's state and committee have to be the ones that the account in it commits to.
     pub(crate) fn check_view(&self, view: &Value) -> Result<(), String> {
         let Some((scope, pin)) = self.provision else { return Ok(()) };
         if view["account"].is_null() { return Err("missing directory opening".into()); }
-        let pins = crate::names::v2::Pins::read(&view["v2"], &scope, &field(view, "letters_chain_hex")?)?;
+        let pins = crate::names::v2::Pins::read(view, &scope, &field(&view["account"], "commitment_hex")?)?;
         if pins.committee != pin { return Err("another directory committee".into()); }
         Ok(())
     }
@@ -540,8 +534,9 @@ mod tests {
         let sig = hex::encode(auth_sk.sign(&setup.message(&scope)).to_bytes());
         let cfg = crate::names::v2::Op::Configure { setup, signature: sig }.encode();
 
-        let mut state = crate::names::v2::State::default();
-        state.apply(&scope, &authority, 1, &cfg, crate::names::v2::Came::Batch).unwrap();
+        let genesis = panzk_zkvm::solana_squared::oblivious_directory_account::Directory::genesis([0; 50], panzk_zkvm::solana_squared::oblivious_directory_account::FORCE_WINDOW);
+        let mut state = crate::names::v2::State::genesis(genesis);
+        state.apply(&scope, &authority, 1, &cfg, crate::names::v2::Came::Batch, &mut vec![]).unwrap();
 
         let owner_sk = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(&ml_dsa::Seed::from([0x22u8; 32]));
         let owner_pk = owner_sk.verifying_key().encode();
@@ -558,7 +553,7 @@ mod tests {
             ],
         };
         let sealed = seal_living_record(&enc_key, &scope, &name_key, loc.mode_tag(), 0, 500, &living, [0x33u8; 24]).unwrap();
-        let msg = crate::names::v2::registration_message(&scope, &sealed, None);
+        let msg = crate::names::v2::registration_message(&scope, &sealed);
         let mldsa_sig = owner_sk.sign_deterministic(&msg, crate::names::v2::OWNER_CONTEXT).unwrap().encode();
         let mut wire_sig = Vec::new();
         wire_sig.extend_from_slice(&owner_pk);
@@ -572,9 +567,9 @@ mod tests {
         }))
         .unwrap()
         .encode();
-        state.apply(&scope, &authority, 1, &reg, crate::names::v2::Came::Queued).unwrap();
+        state.apply(&scope, &authority, 1, &reg, crate::names::v2::Came::Batch, &mut vec![]).unwrap();
 
-        let v2_meta = state.metadata(&scope, &[0u8; 32], true).unwrap();
+        let v2_meta = state.metadata(&scope, true).unwrap();
         let snap_hex = v2_meta["snapshot"].as_str().unwrap().to_owned();
         let mirror = PublicMirror::default();
         assert!(!mirror.cached_snapshot(&v2_meta));
@@ -582,7 +577,7 @@ mod tests {
         assert_eq!(hex::encode(sha256(&desc)), snap_hex);
         assert!(mirror.cached_snapshot(&v2_meta));
         // Second call hits the cache even without `records`/`setup` (metadata(false)).
-        let light_meta = state.metadata(&scope, &[0u8; 32], false).unwrap();
+        let light_meta = state.metadata(&scope, false).unwrap();
         assert_eq!(mirror.snapshot(&light_meta).unwrap(), desc);
 
         // Stateless 3-table vPIR query resolves the sealed living record.

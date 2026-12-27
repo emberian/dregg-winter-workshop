@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Names on a ledger, for whoever looks one up (`names-wasm`). The module gets the directory's root from an account that the wallet's module has checked under a
-// certified header, and every answer of the node is checked against it. What the node learns is that somebody looked, and not for whom: either this reads the
-// whole directory, or it asks for two rows under a key of its own, and which of the two goes by the directory's size alone.
+// Names on a ledger, for whoever looks one up (`names-wasm`). The module gets the state of the directory's account, which the wallet's module has checked under a certified header, and every
+// answer of the node is checked against it. What the node learns is that somebody looked, and not for whom: the committee evaluates a blinded name, and the query is of one size for all.
 import type { Core } from "./core.ts";
 import type { Answer } from "./module.ts";
 export interface NamesDesk {
@@ -19,12 +18,11 @@ export type Book = { digest: string; snapshot: string };
 
 const random = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 const V2_EVAL = "/names/v2/blind-eval";
-const ZERO_COMMITTEE = "00".repeat(50);
 
 type V2Terms = { committee: string; total: number; threshold: number };
 type V2Opened =
   | { step: "absent" }
-  | { step: "opened"; pinned: boolean; principal: string; sequence: string; account?: string | null; solana?: string | null; payment?: string | null; edgeLabel?: string | null };
+  | { step: "opened"; pinned: boolean; principal: string; sequence: string; account?: string | null; solana?: string | null; payment?: string | null; edgeLabel?: string | null; petname?: string | null; warning?: string | null };
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource)));
@@ -54,10 +52,6 @@ export type Look = { what: string; up: number; down: number };
 export class Names {
   readonly #load: () => Promise<NamesDesk>;
   #module: Promise<NamesDesk> | undefined;
-  /** What this reader's key goes by at the node, for the root it was left under. */
-  #reader: { root: string; id: Uint8Array } | undefined;
-  /** The node has given this reader a row that does not check. It is asked nothing more in private: what it sees of a reader who comes back would tell it of the name. */
-  #wary = false;
   #turn: Promise<unknown> = Promise.resolve();
   /** All that the node was asked for the last look-up, and how many names the directory has. */
   looks: Look[] = [];
@@ -72,25 +66,16 @@ export class Names {
     return got;
   }
 
-  /** Verify a certified `/names` or `/names/v2/params` account opening against the pinned ledger anchor. */
-  async #verifyAccountRoot(m: NamesDesk, core: Core, at: NodeNames, n: Network): Promise<{ root: string; state: string; at: NodeNames } | null> {
+  /** Check the state of the directory's account against the pinned anchor, and what it opens to. False where the node says that no batch is certified yet. */
+  async #verifyAccountRoot(m: NamesDesk, core: Core, at: NodeNames, n: Network): Promise<boolean> {
     const a = at.account;
-    if (a === null) return null;
+    if (a === null) return false;
     const opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
     if (!opening) throw new Error("The node does not open the directory's account.");
     const shown = core.call<{ commitment: string | null }>({ verifyAccount: { anchor: n.anchor, account: { address: at.key_hex, opening, held: null } } }, unhex(a.package_hex));
     const state = shown.commitment?.slice(0, 64) ?? "";
-    const boundFrame = (at as { boundFrame?: unknown }).boundFrame;
-    const { root } = (await m.call<{ root: string }>({ root: { root: at.root_hex, lettersChain: at.letters_chain_hex, letters: String(at.letters), studio: at.studio_hex, doors: at.doors_hex, account: at.key_hex, state, instance: n.instance, ...(boundFrame !== undefined ? { boundFrame } : {}) } })).ok;
-    return { root, state, at };
-  }
-
-  /** The directory as the last certified batch left it: `null` where the node says that nobody has a name yet, which nothing proves. */
-  async #root(m: NamesDesk, core: Core, node: Node, n: Network): Promise<{ root: string; at: NodeNames } | null> {
-    const at = await node.names();
-    this.looks.push({ what: "GET /names", up: 0, down: JSON.stringify(at).length });
-    this.names = at.v2?.count ? Number(at.v2.count) : at.names;
-    return this.#verifyAccountRoot(m, core, at, n);
+    await m.call({ root: { account: at.key_hex, state, instance: n.instance, boundFrame: at.boundFrame } });
+    return true;
   }
 
   /** Look `name` up. `null`: nobody has it, as the gap between its neighbours shows. `undefined`: the node says that no name was registered yet. One look-up at a time. */
@@ -101,58 +86,30 @@ export class Names {
   }
   async #find(name: string, core: Core, node: Node, n: Network): Promise<Found | null | undefined> {
     const m = await this.#names();
-    this.looks = [];
     // The directory may change between two answers. Then all begins again.
     for (let tries = 1; ; tries++) {
-      try {
-        const now = await this.#root(m, core, node, n);
-        if (!now) return undefined;
-        const hasBoundFrame = (now.at as { boundFrame?: unknown }).boundFrame !== undefined;
-        if (hasBoundFrame) {
-          // On a bound-key directory account, legacy v1 `root_hex` is NOT committed in
-          // `Frame::commitment()`. Never trust node-reported `v2.count` or `names`, and
-          // never fall back to `/names/whole` or `/names/ask`.
-          return await this.#findV2(m, core, node, n, name, true);
-        }
-        const v2 = now.at.v2;
-        if (v2 && v2.toprfKeyCommit && v2.toprfKeyCommit !== ZERO_COMMITTEE) {
-          const v2Count = Number(v2.count ?? 0);
-          if (v2Count > 0) {
-            const foundV2 = await this.#findV2(m, core, node, n, name, false);
-            if (foundV2 || now.at.names === 0) return foundV2;
-          } else if (now.at.names === 0) {
-            return undefined;
-          }
-        }
-        if (!now.at.private || this.#wary) {
-          await m.call("whole", await this.#octets(node, "/names/whole"));
-          return (await m.call<Found | null>({ find: { name } })).ok;
-        }
-        return await this.#ask(m, node, now.root, name);
-      } catch (e) {
-        // The node may only have let go of this reader's key, or the v2 snapshot moved.
-        this.#reader = undefined;
-        if (tries === 3 || !(e instanceof Changed || this.#wary)) throw e;
-      }
+      this.looks = [];
+      try { return await this.#ask(m, core, node, n, name); }
+      catch (e) { if (tries === 3 || !(e instanceof Changed)) throw e; }
     }
   }
 
-  /** Trustless directory v2 lookup: authenticate `/names/v2/params` against the certified account opening,
+  /** Authenticate `/names/v2/params` against the certified account opening,
    *  verify `/names/v2/snapshot` (`DRGACT05`) against the pinned SHA-256 and certified account commitment,
    *  run a 1-round blind TOPRF evaluation across `threshold` seats, and execute a stateless 3-table vPIR
    *  query at `POST /names/v2/ask/<snapshot>`. */
-  async #findV2(m: NamesDesk, core: Core, node: Node, n: Network, name: string, requireBound: boolean): Promise<Found | null> {
+  async #ask(m: NamesDesk, core: Core, node: Node, n: Network, name: string): Promise<Found | null | undefined> {
+    const at = await node.names();
+    this.looks.push({ what: "GET /names", up: 0, down: JSON.stringify(at).length });
+    // Nothing proves that a directory is not set up. Nobody has a name in one that is not.
+    if (!at.account || !at.v2) return undefined;
     const view = await node.nameParams();
     this.looks.push({ what: "GET /names/v2/params", up: 0, down: JSON.stringify(view).length });
-    if (!view.account || !view.v2) throw new Error("This network has no certified directory.");
-    const boundFrame = (view as { boundFrame?: unknown }).boundFrame;
-    if (requireBound && boundFrame === undefined) throw new Error("Missing certified bound directory frame.");
-    const verified = await this.#verifyAccountRoot(m, core, view, n);
-    if (!verified) throw new Error("This network has no certified directory.");
+    if (!await this.#verifyAccountRoot(m, core, view, n) || !view.v2) throw new Error("This network has no certified directory.");
     if (typeof view.params !== "string" || view.params.length > 16 << 20) throw new Error("Invalid committee parameters.");
     const params = unhex(view.params);
     const verifyTerms = async () => (await m.call<V2Terms>(
-      { v2: { terms: { instance: n.instance, lettersChain: view.letters_chain_hex, v2: view.v2, ...(boundFrame !== undefined ? { boundFrame, state: verified.state } : {}) } } },
+      { v2: { terms: { v2: view.v2, boundFrame: view.boundFrame } } },
       params,
     )).ok;
     const quote = await verifyTerms();
@@ -215,29 +172,14 @@ export class Names {
         payment: opened.payment ?? null,
         owner: opened.principal,
         changes: opened.sequence,
-        petname: null,
-        warning: null,
+        petname: opened.petname ?? null,
+        warning: opened.warning ?? null,
         ...(opened.edgeLabel != null ? { edge_label: opened.edgeLabel } : {}),
       };
     } finally {
       try { await m.call({ v2: "cancel" }); } catch { /* ignore cleanup failure */ }
     }
   }
-
-  async #ask(m: NamesDesk, node: Node, root: string, name: string): Promise<Found | null> {
-    if (this.#reader?.root !== root || !(await m.call<boolean>("good")).ok) {
-      await m.call("tables", await this.#octets(node, "/names/tables"));
-      const { blob: key } = await m.call({ keys: { random: random() } });
-      this.#reader = { root, id: await this.#octets(node, "/names/key", key) };
-    }
-    const id = this.#reader.id, row = (table: number, q: Uint8Array) => this.#octets(node, "/names/ask", joined(id, Uint8Array.of(table), q));
-    const first = (await m.call({ ask: { name } })).blob, second = (await m.call("record", await row(0, first))).blob;
-    const last = await row(1, second);
-    try { return (await m.call<Found | null>("finish", last)).ok; } finally { this.#wary = !(await m.call<boolean>("good")).ok && !(await m.call<boolean>("spent")).ok; }
-  }
-
-  /** A payment link, sealed to whoever `payment` is an address of. */
-  async seal(payment: string, seed: string): Promise<string> { return hex((await (await this.#names()).call({ seal: { to: payment, seed, random: random() } })).blob); }
 
   // --- What the user calls people ---
 
@@ -251,11 +193,4 @@ export class Names {
   unpin(petname: string) { return this.#book({ unpin: { petname } }); }
   /** The book as it is: a look-up moves what the user has seen of a name forward. */
   pins() { return this.#book("pins"); }
-}
-
-function joined(...parts: Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
 }

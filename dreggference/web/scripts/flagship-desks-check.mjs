@@ -716,7 +716,7 @@ async function runE2e() {
           },
           holdings: async () => [], claims: async () => [], oneTimeKey: async () => "11".repeat(32),
           holdsKey: async () => true, madeOneTime: async () => {}, receive: async () => "",
-          letters: async () => [], readsLetters: () => false, pieces: async () => [],
+          pieces: async () => [],
         };
         const ledger = new Ledger(party, new Names(async () => { throw new Error("no names"); }));
         const node = new Node(apiOrigin);

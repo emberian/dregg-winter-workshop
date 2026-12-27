@@ -9,8 +9,8 @@ const digest = /^(?!0{64}$)[0-9a-f]{64}$/;
 function changed(venue, before, after) {
   if (venue === "directoryV2") return after.v2?.count > (before.v2?.count ?? 0)
     && !!after.v2.dirStateCommit && after.v2.dirStateCommit !== before.v2?.dirStateCommit;
-  const field = { studio: "studio_hex", studioMove: "studio_hex", credentials: "doors_hex" }[venue];
-  return !!field && !!after[field] && after[field] !== before[field];
+  const field = { studio: "studio", studioMove: "studio", credentials: "doors" }[venue];
+  return !!field && !!after.boundFrame?.[field] && after.boundFrame[field] !== before.boundFrame?.[field];
 }
 
 export function checkChange(venue, before, after, rows) {

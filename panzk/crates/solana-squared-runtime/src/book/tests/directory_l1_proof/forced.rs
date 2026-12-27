@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A name that Solana's inbox ordered: it is registered by claims of the batch that takes its last part in, a lease is paid from the payer's own account, and nothing that is sent there stops
+//! a batch or costs anybody a lamport for a name that they did not get.
+
+use super::*;
+use oblivious_naming::forced::upload;
+
+/// What one lease leaves in the payer's account.
+const FUNDS: u64 = 10_000_000;
+
+struct Forced {
+    t: Two,
+    scope: Hash,
+    top: [u8; 50],
+    lease: Lease,
+    params: ToprfPublicParams,
+    keys_dir: std::path::PathBuf,
+    payer: Keys,
+    from: Root,
+    _dir: tempfile::TempDir,
+}
+
+impl Forced {
+    /// A network with its directory set up, and one account of `FUNDS` lamports that pays.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            pool: false,
+            max_seqs: 32,
+            max_rounds: 1,
+            ticket_bits: 0,
+            slot_len: 1,
+            relays: Some(0),
+            execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+            ..KeygenOptions::new(dir.path().join("net"))
+        })
+        .unwrap();
+        let m = made.manifest;
+        let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+        let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
+        let scope = Names::scope(&t.member.inst);
+        let authority = load_ed25519_signing_key(made.keys_dir.join("authority.key")).unwrap();
+        let setup: Setup = serde_json::from_slice(&std::fs::read(made.keys_dir.join("directory/setup.json")).unwrap()).unwrap();
+        let params = setup.committee().unwrap().unwrap();
+        let (top, lease) = (*params.key_commit(), setup.lease.clone().unwrap());
+        let payer = Keys::new([0x41; 32]);
+        let from = home_of(&payer.vk(), None, &PLAIN, 0);
+        let create = MempoolAction::CreateAccount { vk: payer.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None };
+        let configure = Op::Configure { signature: hex::encode(authority.sign(&setup.message(&scope)).to_bytes()), setup };
+        let a = t.batch(&[(address_of(&from), FUNDS)], vec![create, item(configure)], &[]);
+        assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+        Forced { t, scope, top, lease, params, keys_dir: made.keys_dir, payer, from, _dir: dir }
+    }
+
+    fn record(owner: &Owner) -> LivingPrincipalRecord {
+        LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(owner), edge_label: None, slots: vec![] }
+    }
+
+    /// `path` under `owner`, which costs nothing, sealed for the record slot `at`.
+    fn scoped(&self, owner: &Owner, path: &str, at: u64) -> (Digest50, Op) {
+        let locator = NameLocator::ScopedPublic { owner_root: owner_pin(owner), path: path.into() };
+        let (key, enc) = locator.derive_zero_committee_keys().unwrap();
+        let raw = seal_living_record(&enc, &self.scope, &key, 1, at, 0, &Self::record(owner), [11; 24]).unwrap();
+        let stmt = v2::locator_message(&self.scope, &self.top, &raw).unwrap();
+        let mut signature = mldsa_sign(owner, &stmt, od::SPUB_REGISTER_CONTEXT);
+        signature.extend(locator.scope_opening().unwrap().prove(&stmt));
+        (key, Op::Register { record: hex::encode(raw), signature: hex::encode(signature), attestation: None, lease_payment: None })
+    }
+
+    /// `@handle` for `owner`, with the payer's signature for its lease.
+    fn global(&self, owner: &Owner, handle: &str, at: u64, seed: u8) -> (Digest50, Op) {
+        let (key, enc, token) = evaluate_global_handle(&self.keys_dir, &self.params, handle, seed);
+        let slot = self.t.state.ledger.slot;
+        let raw = seal_living_record(&enc, &self.scope, &key, 2, at, slot + 100, &Self::record(owner), [seed; 24]).unwrap();
+        let stmt = v2::locator_message(&self.scope, &self.top, &raw).unwrap();
+        let paid = sign_lease_payment(&self.t, &self.payer, self.from, &stmt, key_of(&self.lease.treasury), self.lease.lamports, [seed; 32], slot + 50);
+        let op = Op::Register {
+            signature: hex::encode(mldsa_sign(owner, &registration_message(&self.scope, &raw), v2::OWNER_CONTEXT)),
+            record: hex::encode(raw),
+            attestation: Some(hex::encode(token.authorize(&stmt).unwrap())),
+            lease_payment: Some(paid),
+        };
+        (key, op)
+    }
+
+    fn lamports(&self) -> i128 {
+        net(&self.t.state.ledger.get(&self.from).unwrap().holds(), NATIVE)
+    }
+
+    /// Take these entries in, and have a member and Solana's reader check every claim of the batch.
+    fn take(&mut self, entries: Vec<Entry>) -> (Vec<([u8; 32], names::Outcome)>, Assembled) {
+        let a = self.t.take(entries, vec![], &[]);
+        assert!(OnL1::of(&self.t.member, a.batch.claims(), &a.proofs).unwrap().is_none());
+        all_shown(&mut self.t.member, a.batch.claims(), &a.proofs, None).unwrap();
+        let again = DeskState::from_bytes(&self.t.member, &self.t.state.to_bytes()).unwrap();
+        assert_eq!(again.to_bytes(), self.t.state.to_bytes());
+        (names_of(&a.data).unwrap().ordered, a)
+    }
+}
+
+type Digest50 = [u8; 50];
+
+/// An upload as entries of Solana's inbox, none of which brings a lamport.
+fn posted(op: &Op) -> ([u8; 32], Vec<Entry>) {
+    let (id, parts) = upload(&op.encode()).unwrap();
+    let entry = |brings: Vec<u8>| {
+        let what = dsig_solana_wire::claim_run::dg(&HostKeccak256.keccak256_slices(&[b"SSQPLD01", &brings]));
+        Entry { of: Deposit { asset: NATIVE, amount: 0, to: solana_key(&[8; 32]), kind: KIND_SEAL, back: [8; 32], what }, brings }
+    };
+    (id, parts.into_iter().map(entry).collect())
+}
+
+/// A free name and a leased one, sent to Solana's inbox and to no node, are registered. The lease goes from the payer's account to the treasury in the batch that registers the name.
+#[test]
+fn a_name_that_solanas_inbox_ordered_is_registered_under_proof() {
+    let mut f = Forced::new();
+    let owner = owner_key(11);
+    let (free, op) = f.scoped(&owner, "pay", 0);
+    let (id, entries) = posted(&op);
+    let (ordered, a) = f.take(entries);
+    assert_eq!(ordered, [(id, names::Outcome::Done)]);
+    assert_eq!(f.t.state.names.v2.machine.entry(&free).unwrap().owner_pin, owner_pin(&owner));
+    assert!(a.exits.is_empty());
+
+    // Its owner signed for a later record slot than the next one, not knowing who comes first.
+    let (leased, op) = f.global(&owner, "alice", 5, 1);
+    let (id, entries) = posted(&op);
+    let (ordered, a) = f.take(entries);
+    assert_eq!(ordered, [(id, names::Outcome::Done)]);
+    assert_eq!(f.t.state.names.v2.machine.entry(&leased).unwrap().owner_pin, owner_pin(&owner));
+    assert_eq!(f.lamports(), i128::from(FUNDS - f.lease.lamports));
+    assert_eq!(a.exits.iter().map(|x| (x.recipient, x.amount)).collect::<Vec<_>>(), [(f.lease.treasury, f.lease.lamports)]);
+}
+
+/// What is taken, damaged or unpaid registers nothing, costs nothing, and the names behind it in the same batch are registered.
+#[test]
+fn an_upload_that_registers_no_name_costs_nothing_and_stops_nothing() {
+    let mut f = Forced::new();
+    let (first, second) = (owner_key(11), owner_key(12));
+    let (key, op) = f.global(&first, "alice", 0, 1);
+    let (_, entries) = posted(&op);
+    f.take(entries);
+    let (had, nonce) = (f.lamports(), f.t.state.ledger.get(&f.from).unwrap().as_vk().unwrap().nonce);
+
+    // Somebody else's name; a signature with one bit changed; a lease that nobody signed for; and a free name after them.
+    let (_, taken) = f.global(&second, "alice", 1, 2);
+    let (_, bad) = f.scoped(&second, "bad", 1);
+    let Op::Register { record, signature, attestation, .. } = bad else { unreachable!() };
+    let mut signature = hex::decode(signature).unwrap();
+    signature[2_000] ^= 1;
+    let bad = Op::Register { record, signature: hex::encode(signature), attestation, lease_payment: None };
+    let (_, unpaid) = f.global(&second, "bob", 1, 3);
+    let Op::Register { record, signature, attestation, .. } = unpaid else { unreachable!() };
+    let unpaid = Op::Register { record, signature, attestation, lease_payment: None };
+    let (good_key, good) = f.scoped(&second, "good", 1);
+    let sent: Vec<_> = [&taken, &bad, &unpaid, &good].map(posted).into();
+    let ids: Vec<_> = sent.iter().map(|s| s.0).collect();
+    let (ordered, a) = f.take(sent.into_iter().flat_map(|s| s.1).collect());
+    use names::Outcome::{Done, Refused, Taken};
+    assert_eq!(ordered, ids.into_iter().zip([Taken, Refused, Refused, Done]).collect::<Vec<_>>());
+    assert!(a.exits.is_empty());
+    assert_eq!((f.lamports(), f.t.state.ledger.get(&f.from).unwrap().as_vk().unwrap().nonce), (had, nonce));
+    let machine = &f.t.state.names.v2.machine;
+    assert_eq!(machine.entry(&key).unwrap().owner_pin, owner_pin(&first));
+    assert_eq!(machine.entry(&good_key).unwrap().owner_pin, owner_pin(&second));
+    assert_eq!(machine.len(), 2);
+
+    // A free name that is somebody's is refused with a receipt in the directory, which is a claim too.
+    let (again_key, again) = f.scoped(&second, "good", 2);
+    assert_eq!(again_key, good_key);
+    let (id, entries) = posted(&again);
+    assert_eq!(f.take(entries).0, [(id, Taken)]);
+    assert_eq!(f.t.state.names.v2.machine.receipts().len(), 1);
+}
+
+/// Whoever makes a batch cannot have a name refused by filling the batch before it: such a batch is none, and one of fewer entries registers the name.
+#[test]
+fn a_crowded_batch_is_no_refusal() {
+    let mut f = Forced::new();
+    let sent: Vec<_> = (0..12).map(|i| posted(&f.scoped(&owner_key(20 + i), "pay", u64::from(i)).1)).collect();
+    let entries: Vec<Entry> = sent.iter().flat_map(|s| s.1.clone()).collect();
+    let (mut took, mut batches) = (0, 0);
+    while took < entries.len() {
+        let rest = &entries[took..];
+        // How many fit a batch, by halves, as the sequencer finds it.
+        let (mut n, mut over) = (0, rest.len() + 1);
+        while over - n > 1 {
+            let mid = n + (over - n) / 2;
+            match Draft::new(&mut f.t.sequencer, &f.t.state, &rest[..mid]) {
+                Ok(_) => n = mid,
+                Err(e) => { println!("{mid} of {} entries: {e}", rest.len()); over = mid; }
+            }
+        }
+        assert_ne!(n, 0, "no batch takes the next entry");
+        batches += 1;
+        let (ordered, _) = f.take(rest[..n].to_vec());
+        assert!(ordered.iter().all(|o| o.1 == names::Outcome::Done), "{ordered:?}");
+        took += n;
+    }
+    assert_eq!(f.t.state.names.v2.machine.len(), 12);
+    assert!(batches > 1, "the batch was not crowded");
+}

@@ -1127,7 +1127,7 @@ fn private_ledger(queue: bool) {
     use crate::book::{Assembled, DeskState, Env, PublicPart, assemble};
     use crate::l1_proof::{Claimed, Takes, Words, check};
     use crate::l1_shown::Shown;
-    use crate::wire::{MempoolAction, PaidNote, ProverJob, ProverOutput, ShieldedRecordWire, encode_proving_tape};
+    use crate::wire::{MempoolAction, PaidNote, ProverJob, ProverOutput, encode_proving_tape};
     use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Owned};
     use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes};
     use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
@@ -1308,7 +1308,7 @@ fn private_ledger(queue: bool) {
                 );
                 let amm::Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
                 assert_eq!(spend.made[1], note(change, salts[1]).commitment());
-                MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: crate::book::a_record(&spend.made[0]), admission_hex: None }
+                MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: crate::book::a_record(&spend.made[0]), rest: crate::book::a_record(&spend.made[1]), admission_hex: None }
             })
             .collect()
     };

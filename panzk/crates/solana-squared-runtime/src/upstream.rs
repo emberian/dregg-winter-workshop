@@ -111,7 +111,7 @@ pub(crate) fn error_of(b: &[u8]) -> Option<String> {
 
 /// Whether nodes differ in how much they keep of what is under `path`: a producer has the last batches, and a light client all of them, the letters and the proofs of pieces.
 fn kept_by_some(path: &str) -> bool {
-    ["/light/batch/", "/names/letters/", "/studio/proof/"].iter().any(|p| path.starts_with(p))
+    ["/light/batch/", "/studio/proof/"].iter().any(|p| path.starts_with(p))
 }
 
 fn number(v: &Value) -> Option<u64> {

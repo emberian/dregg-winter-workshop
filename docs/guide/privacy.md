@@ -89,11 +89,15 @@ The old signature-only networks also supported sealed bundle hall orders. The fo
 * A sealed order is paid from the open account. A private note pays for an unsealed one.
 * The page shows no estimate for one, since the node that answered would read the order.
 
-## Handles
+## Names
 
-A handle is registered under `name_key`, a digest of the name, by one proof that the hidden name is well formed (`ObliviousNaming.obliviousNameCircuit_sound`). No later step shows the name.
+The directory has a name under an index that a committee evaluates blind: the browser sends the seats a blinded name and gets shares of the index back, and fewer seats than the threshold together cannot compute it. A batch shows the index, the encrypted record, its owner's key and, for a leased name, the account that paid. It does not show the name. Paying a lease from an account that people know ties that account to the name for whoever looks the name up.
 
-A global handle can still be guessed: the key is a public function of the name, so anybody can test a list of guesses (`globalHandle_dictionary_test`). A scoped name has a salt that prevents this. A client can look a name up by taking the whole directory, or by private information retrieval, so the directory does not learn which name was asked for. That second way hides the name under an assumption: that samples of ring LWE look random. No theorem here has it. The web app does the first while the directory is small and the second after that; its Names page lists each request it made. The node still learns that somebody at your address looked, and when. A node that gives wrong rows for some names and watches who comes back could learn whether it was one of those, so the app asks such a node nothing more in private.
+A global name can still be guessed, one ticket for each guess. The front gives out [so many an address and so many in all](http-api.md#testing-the-v2-directory-and-custody). A scoped name has a salt that prevents this.
+
+A look-up asks for its rows by private information retrieval, in one query of the same size for a name that is there and one that is not. That hides the name under an assumption: that samples of ring LWE look random. No theorem here has it. The app's Names page lists each request it made. The node learns that somebody at your address looked, and when.
+
+**A payment to a name is a private note.** Everybody sees that some notes were renewed, and not who paid, whom, or how much. Three things are left to see. A payer whose private balance is too small first moves the difference in from the open account, and everybody sees that amount and that account just before. The node that takes the payment sees an address on the network that sent it. And a payer and a payee know of each other's payment: the payee has the amount, and not the payer's name.
 
 ## Credentials
 

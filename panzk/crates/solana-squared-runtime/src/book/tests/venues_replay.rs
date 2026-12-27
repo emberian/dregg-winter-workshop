@@ -401,7 +401,7 @@ fn replays_catches_off_ledger_side_state_and_finish_proofs_guards() {
     );
     let orig_names = a.after.names.clone();
     check_caught(&mut a, &mut env, &pre, &public, every, "names",
-        |s| { s.names = Arc::new(Names::new(&[9, 9, 9, 9]).unwrap()); },
+        |s| { s.names = Arc::new(Names::new(&[9, 9, 9, 9], &names::bound::test_env([9, 9, 9, 9]))); },
         |s| { s.names = orig_names; },
     );
     assert!(a.after.markets.is_some(), "fixture must include markets");
@@ -466,7 +466,7 @@ fn replays_catches_off_ledger_side_state_and_finish_proofs_guards() {
 
 /// Measure `Assembled::replays` on 1,000- and 10,000-account ledgers (both non-checkpoint
 /// `EVERY` and checkpoint `every = 1`), and with 10,000 SVM program accounts + a batch
-/// that touches `names` (`NameLetter`), reporting timings for both paths.
+/// that sets the directory up, reporting timings for both paths.
 #[test]
 fn replays_cost_on_1k_and_10k_accounts_stays_bounded() {
     let dir = tempfile::tempdir().unwrap();
@@ -539,11 +539,12 @@ fn replays_cost_on_1k_and_10k_accounts_stays_bounded() {
         pre_side.svm.insert(addr, Held { owner: [0x22; 32], data: vec![7u8; 64], mark: i });
     }
     let side_bytes = pre_side.to_bytes().len();
+    let setup: names::v2::Setup = serde_json::from_slice(&std::fs::read(made.keys_dir.join("directory/setup.json")).unwrap()).unwrap();
+    let authority = load_ed25519_signing_key(made.keys_dir.join("authority.key")).unwrap();
+    let configure = names::v2::Op::Configure { signature: hex::encode(authority.sign(&setup.message(pre_side.names.here())).to_bytes()), setup };
     let pub_side = PublicPart {
         slot: 1,
-        items: vec![PublicItem::from(MempoolAction::NameLetter {
-            envelope_hex: hex::encode([0x11u8; oblivious_naming::mail::ENVELOPE_BYTES]),
-        })],
+        items: vec![PublicItem::from(MempoolAction::Name { tx_hex: hex::encode(configure.encode()) })],
         ..PublicPart::default()
     };
     let a_side = assemble(&mut env_side, &pre_side, &pub_side, &[], true).unwrap();

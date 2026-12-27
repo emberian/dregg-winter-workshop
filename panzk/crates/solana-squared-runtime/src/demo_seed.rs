@@ -1098,10 +1098,10 @@ impl Seeder {
                 }
                 let scope = panzk_zkvm::solana_squared::shielded_note::scope(&self.m.step_chain()?.instance(), &pool_env.notes);
                 let asset = if sells { usd_asset } else { NATIVE };
-                let (spending, record) = crate::flow_claim::renewal(&scope, (&owned, at as u32), asset, &tree, &payee_at(4))?;
+                let (spending, [record, rest]) = crate::flow_claim::renewal(&scope, (&owned, at as u32), asset, &tree, &payee_at(4))?;
                 let seed = fresh_secret()?;
                 let spend = spending.prove_for(self.m.bin_profile(), seed, pool_env.shielded.on_l1()).map_err(|e| format!("a renewal: {e:?}"))?;
-                let mut body = json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_rec(&record) });
+                let mut body = json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_rec(&record), "rest": wallet_rec(&rest) });
                 if self.m.genesis_credentials.as_ref().is_some_and(|c| c.gated_pool) {
                     let h = holder.ok_or("gated_pool enabled but no enrolled demo credential available for maker admission")?;
                     body["admission"] = Value::String(self.build_pool_admission(h, &spending, seed)?);

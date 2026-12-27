@@ -56,7 +56,7 @@ const pinsOf = ({ bridge, vault, chain, instance, solana, programs, sealers }: N
 /** The ledger as anybody reads it. */
 function reader(core: Core, network: Network): Ledger {
   const nobody = async () => { throw new Error("Connect the wallet first."); };
-  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, claims: nobody, oneTimeKey: nobody, holdsKey: nobody, madeOneTime: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, new NamingClient(network));
+  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, claims: nobody, oneTimeKey: nobody, holdsKey: nobody, madeOneTime: nobody, receive: nobody, pieces: nobody }, new NamingClient(network));
 }
 
 /** Where this page keeps what a wallet did on a network: the network's vault, and the wallet's address. The seeds of its links are in it. */
@@ -109,7 +109,6 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
       return wallet.features["solanasquared:oneTime"].holds(account, unhex(key), nonce);
     },
     madeOneTime: async () => { const account = wallet.accounts[0]; if (account) await wallet.features["solanasquared:oneTime"].made(account); },
-    letters: letters => wallet.features["solanasquared:names"].letters(letters), readsLetters: () => ours || shows(),
     pieces: async pieces => wallet.features["solanasquared:pieces"].held(pieces),
     receive: async nonce => hex((await wallet.features["solanasquared:receive"].address(nonce)).address),
   };
@@ -224,7 +223,7 @@ export function createSession(chain: Chain) {
       const m = LISTS.exec(k);
       if (m?.[2] !== of.address) continue;
       const name = k.slice(m[0].length);
-      if (["activity", "letters", "link", "names", "way-out"].includes(name)) await local.pageLists(m[0], still).get(name);
+      if (["activity", "link", "names", "way-out"].includes(name)) await local.pageLists(m[0], still).get(name);
     }
     // Every lookup opens the current sealed book. Migrate old storage even if nobody searches.
     if (!still()) return false;
@@ -553,8 +552,7 @@ export function createSession(chain: Chain) {
         await again();
       }
     },
-    /** Links and payments to names that nobody has taken, on the other networks of this site: signing out takes the only way to get them back. A payment whose letter did not go out is
-     *  one too, though the list has it as failed: the node there says what is in each. */
+    /** Links that nobody has taken, on the other networks of this site: signing out takes the only way to get them back. The node there says what is in each. */
     async openElsewhere(): Promise<{ name: string; count: number; lamports: bigint }[]> {
       const lists = listsOf, here = chain.network()?.vault;
       return !lists ? [] : (await Promise.all(chain.networks().filter(n => n.vault !== here).map(async n => {

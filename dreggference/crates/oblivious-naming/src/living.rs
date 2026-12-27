@@ -36,7 +36,7 @@ const PUBLIC_PATH: &[u8] = b"DRGNAME/SPUB/PATH/v3";
 const PUBLIC_KEY: &[u8] = b"DRGNAME/SPUB/KEY/v3";
 const SPUB_AEAD_V2_TAG: &[u8] = b"DRGNAME/SPUB/AEAD/v2";
 
-const LIVING_WIRE_MAGIC: &[u8; 8] = b"DRGLPR02";
+const LIVING_WIRE_MAGIC: &[u8; 8] = b"DRGLPR03";
 const LIVING_AEAD_AD_TAG: &[u8] = b"DRGLPR/AEAD-AD/v2";
 const LIVING_AEAD_KS_TAG: &[u8] = b"DRGLPR/AEAD-KS/v2";
 const LIVING_AEAD_MAC_TAG: &[u8] = b"DRGLPR/AEAD-MAC/v2";
@@ -327,9 +327,10 @@ impl NameLocator {
 /// Typed routed capability slots inside a [`LivingPrincipalRecord`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoutedCapSlot {
-    /// `/pay`: `DRGDISC2` `ML-KEM-1024` stealth key digest + split-key FMD / `ObliviousSync` tag -> `DRGPOOL5`.
+    /// `/pay`: the address that a payer makes a private note to, whole, so that nobody is asked for it by the name's holder: a digest would send the payer to a server
+    /// with it. `fmd_detect_tag` is of the detection key that the holder gave the mirrors that sort notes for them, zeros where there is none; `pool_home` is the account of the notes.
     ShieldedPay {
-        mlkem1024_ek_digest: [u8; 32],
+        address: Box<crate::PaymentAddress>,
         fmd_detect_tag: [u8; 32],
         pool_home: [u8; 32],
     },
@@ -413,12 +414,12 @@ impl RoutedCapSlot {
         self.validate()?;
         match self {
             Self::ShieldedPay {
-                mlkem1024_ek_digest,
+                address,
                 fmd_detect_tag,
                 pool_home,
             } => {
                 out.push(Self::TAG_SHIELDED_PAY);
-                out.extend_from_slice(mlkem1024_ek_digest);
+                out.extend_from_slice(&address.0);
                 out.extend_from_slice(fmd_detect_tag);
                 out.extend_from_slice(pool_home);
             }
@@ -489,11 +490,11 @@ impl RoutedCapSlot {
         let tag = take(pos, 1)?[0];
         let slot = match tag {
             Self::TAG_SHIELDED_PAY => {
-                let mlkem1024_ek_digest = take(pos, 32)?.try_into().unwrap();
+                let address = Box::new(crate::PaymentAddress(take(pos, dsig_realcrypto::mlkem_diversified::ADDRESS_BYTES)?.try_into().unwrap()));
                 let fmd_detect_tag = take(pos, 32)?.try_into().unwrap();
                 let pool_home = take(pos, 32)?.try_into().unwrap();
                 Self::ShieldedPay {
-                    mlkem1024_ek_digest,
+                    address,
                     fmd_detect_tag,
                     pool_home,
                 }
@@ -619,7 +620,7 @@ impl LivingPrincipalRecord {
         })
     }
 
-    /// Canonical deterministic binary serialization (`DRGLPR02`).
+    /// Canonical deterministic binary serialization (`DRGLPR03`).
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, NamingError> {
         self.validate()?;
         let mut out = Vec::with_capacity(64 + self.slots.len() * 96);
@@ -647,7 +648,7 @@ impl LivingPrincipalRecord {
         Ok(out)
     }
 
-    /// Decode from canonical `DRGLPR02` binary bytes, rejecting any trailing bytes or duplicates.
+    /// Decode from canonical `DRGLPR03` binary bytes, rejecting any trailing bytes or duplicates.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, NamingError> {
         if bytes.len() < 8 + 8 + 32 + 1 + 2 || bytes.len() > MAX_LIVING_RECORD_BYTES {
             return Err(NamingError::MalformedRecord(
@@ -1380,7 +1381,7 @@ mod tests {
             edge_label: edge.map(str::to_string),
             slots: vec![
                 RoutedCapSlot::ShieldedPay {
-                    mlkem1024_ek_digest: [0x11; 32],
+                    address: Box::new(crate::PaymentAddress([0x11; dsig_realcrypto::mlkem_diversified::ADDRESS_BYTES])),
                     fmd_detect_tag: [0x22; 32],
                     pool_home: [0x33; 32],
                 },
@@ -1520,7 +1521,7 @@ mod tests {
 
     fn pay_to(byte: u8) -> RoutedCapSlot {
         RoutedCapSlot::ShieldedPay {
-            mlkem1024_ek_digest: [byte; 32],
+            address: Box::new(crate::PaymentAddress([byte; dsig_realcrypto::mlkem_diversified::ADDRESS_BYTES])),
             fmd_detect_tag: [byte; 32],
             pool_home: [byte; 32],
         }
@@ -1694,7 +1695,7 @@ mod tests {
             edge_label: None,
             slots: vec![
                 RoutedCapSlot::ShieldedPay {
-                    mlkem1024_ek_digest: [0xAA; 32],
+                    address: Box::new(crate::PaymentAddress([0xAA; dsig_realcrypto::mlkem_diversified::ADDRESS_BYTES])),
                     fmd_detect_tag: [0xBB; 32],
                     pool_home: [0xCC; 32],
                 },

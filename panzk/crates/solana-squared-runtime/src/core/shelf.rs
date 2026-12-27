@@ -27,7 +27,6 @@ pub(super) struct Shelf {
     dir: PathBuf,
     /// There is no script of a batch before this one.
     scripts: Cell<u64>,
-    pub(super) mail: std::cell::RefCell<crate::names::LetterIndex>,
 }
 
 impl Strip {
@@ -68,7 +67,7 @@ impl Shelf {
     pub(super) fn open(dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let scripts = Cell::new(numbers(&dir, "script").first().copied().unwrap_or(0));
-        Ok(Shelf { dir, scripts, mail: Default::default() })
+        Ok(Shelf { dir, scripts })
     }
 
     fn path(&self, seq: u64, kind: &str) -> PathBuf {

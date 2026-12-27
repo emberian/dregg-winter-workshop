@@ -158,7 +158,7 @@ export function standing(t: Thing): string {
     case "contract": return `${sol(t.of.bounty)} remaining, ${count(BigInt(t.of.cost))} rows`;
     case "identity": return t.of.store === "opened" ? "Its state is public" : "Its state is committed";
     case "agent": return `${some(Number(t.of.episodes), "episode")}, ${some(t.of.inbox.length, "letter")} waiting`;
-    case "directory": return [t.names && some(t.names.names, "name"), t.studio && some(t.studio.pieces, "piece")].filter(Boolean).join(", ");
+    case "directory": return [t.names && some(t.names.v2?.count ?? 0, "name"), t.studio && some(t.studio.pieces, "piece")].filter(Boolean).join(", ");
     case "child": return `${some(Number(t.of.batches), "batch", "batches")}, ${some(t.of.accounts, "account")}`;
   }
 }

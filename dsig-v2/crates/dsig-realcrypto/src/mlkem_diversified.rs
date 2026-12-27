@@ -75,7 +75,7 @@ fn mask_of(m: &[u8; 32]) -> [u8; INDEX_BYTES] {
 }
 
 /// A payment address `d || t_hat_d || rho_d`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Address(pub [u8; ADDRESS_BYTES]);
 
 impl Address {

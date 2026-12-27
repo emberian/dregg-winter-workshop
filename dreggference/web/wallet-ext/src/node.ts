@@ -431,7 +431,8 @@ export type BoundFrame = {
   directory: string; meta: string; studio: string; doors: string; config: string;
   authority: string; dirAuthority: string; credShape: string; editPin: string; gatePin: string; studioPin: string;
   mailRoot: string; v2Chain: string;
-  liveCount: string; nextFree: string; metaSlot: string; mailCount: string; graceSlots: string;
+  liveCount: string; nextFree: string; metaSlot: string; mailCount: string;
+  treasury: string; lamports: string; slots: string; graceSlots: string; roster: string;
 };
 /** Optional atomic one-time key rollover bundled with a direct Solana² L2 directory lease payment. */
 export type LeaseKeyChange = { next: string; auth: string };
@@ -445,14 +446,13 @@ export type LeasePayment = {
 };
 /** Public directory v2 metadata exposed on `GET /names` and `GET /names/v2` when configured. */
 export type NodeNamesV2 = {
-  lease?: { treasury: (number | string)[]; lamports: string | number; slots: string | number; graceSlots?: string | number; grace_slots?: string | number } | null;
+  web?: boolean; lease?: { treasury: (number | string)[]; lamports: string | number; slots: string | number; graceSlots?: string | number; grace_slots?: string | number } | null;
   scope: string; nextSlot: string; toprfKeyCommit: string; dirStateCommit: string; snapshot: string; count?: number };
-/** The directory of names after the last certified batch: its root, and the account whose state that is (`solana_squared_node::names`). */
-export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string; doors_hex: string; v2?: NodeNamesV2 | null; boundFrame?: BoundFrame | null };
+/** The directory of names after the last certified batch, and the account that commits to it, which `boundFrame` opens. `v2` is null until the network's directory is set up. */
+export type NodeNames = { account: NodeAccount | null; key_hex: string; v2: NodeNamesV2 | null; boundFrame: BoundFrame };
 export type NameV2Op = { op: "register"; record: string; signature: string; attestation: string | null; lease_payment?: LeasePayment };
 /** The studio of generative pieces, whose root is in the same account's state. */
-export type NodeStudio = { account: NodeAccount | null; key_hex: string; names_hex: string; studio_hex: string; doors_hex: string; pieces: number; room?: number; profile: string; boundFrame?: BoundFrame | null };
-export type NodeLetter = { number: string; envelope_hex: string };
+export type NodeStudio = { account: NodeAccount | null; key_hex: string; boundFrame: BoundFrame; studio_hex: string; pieces: number; room?: number; profile: string };
 /** The node has another directory by now than the one it was asked of. */
 export class Changed extends Error {}
 
@@ -589,8 +589,6 @@ export class Node {
   }
   namesV2(): Promise<NodeNames> { return this.#ask("/names/v2"); }
   submitNameV2(op: NameV2Op): Promise<Receipt> { return this.#ask("/names/v2/submit", actionJson(op)); }
-  /** The letters that the node keeps, from number `from` on. */
-  letters(from: bigint): Promise<NodeLetter[]> { return this.#ask("/names/letters/" + from); }
   /** Bytes of the directory, or the node's answer to bytes. */
   async octets(path: string, body?: Uint8Array): Promise<Uint8Array> {
     let r: Response;

@@ -641,7 +641,7 @@ fn change_key_refuses_account_with_upgrade_floor() {
     //    BEFORE calling `batch.change_key` or inspecting `then`.
     let floored_then = make_change(
         floored_key,
-        Some(MempoolAction::NameLetter { envelope_hex: String::new() }),
+        Some(MempoolAction::Name { tx_hex: String::new() }),
     );
     let mut draft = Draft::new(&mut env, &state, &[]).unwrap();
     let err_then = draft

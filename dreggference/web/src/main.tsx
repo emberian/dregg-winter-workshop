@@ -141,7 +141,6 @@ function NetworkStrip(p: { chain: Chain }) {
       <Metric label="L1 inbox" value={<a href="#/network/moves">{vault() ? count(vault()!.deposits_waiting) + " waiting" : "Unavailable"}</a>}
         note={<>
           <Show when={slots() != null}>{slots() === 0 ? <Badge kind="wait">Inclusion due</Badge> : some(slots()!, "slot") + " left"}</Show>
-          <Show when={status()?.producers === null}><a href="#/apps/names">Committee inclusion (FOCIL)</a></Show>
         </>} />
     </MetricStrip>
     <nav class="network-links" aria-label="Network details">
@@ -265,7 +264,7 @@ function AppDeck(p: { chain: Chain }) {
       </Show>
       <Show when={chain.runs().names}>
         <Destination mark="names" title="@Handle directory" href="#/apps/names"
-        value={listing()?.names ? some(listing()!.names!.names, "name") : availability(chain.runs().names)}
+        value={listing()?.names ? some(listing()!.names!.v2?.count ?? 0, "name") : availability(chain.runs().names)}
         note="Oblivious name lookup" />
       </Show>
       <Show when={chain.runs().credentials}><Destination mark="credential" title="Zero-PII credentials" href="#/apps/credentials"
@@ -290,7 +289,7 @@ function FirstVisit(p: Context) {
   const steps = createMemo(() => [
     { name: "Open an account", href: "#/you", done: !!session.me() && session.view()?.account != null, says: "A key in this browser, and test SOL from the faucet." },
     { name: "Deposit from Solana", href: "#/you/crossing", done: did("Added from Solana"), says: "SOL at your Solana address moves into the vault." },
-    ...(directoryWrite(chain, "directoryV2") || directoryWrite(chain, "directory") ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name", "Directory registration"), says: "Others can pay you by it. Your order for it is sealed until its batch is fixed." }] : []),
+    ...(directoryWrite(chain, "directoryV2") ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name", "Directory registration"), says: "Others can pay you privately by it. The batch does not say which name you took." }] : []),
     { name: "Make a private note", href: "#/you/notes", done: did("Paid into the private balance"), says: "The deposit is public. What you do with the note is not." },
     { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Collect a private swap"), says: swapPrivacySummary((chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs) },
     { name: "Withdraw to Solana", href: "#/you/pay", done: did("Sent to Solana", "Shielded exit"), says: "Solana pays once it has checked the proof of the batch." },
@@ -333,7 +332,7 @@ function AppLinks(p: { chain: Chain }) {
   const issuer = directory(p.chain).issuer;
   const records = () => directory(p.chain).all().find(t => t.kind === "directory");
   return <>
-    <Show when={p.chain.runs().names}><li><a href="#/apps/names">Names</a><span>{records()?.names?.names ?? "–"}</span></li></Show>
+    <Show when={p.chain.runs().names}><li><a href="#/apps/names">Names</a><span>{records()?.names?.v2?.count ?? "–"}</span></li></Show>
     <Show when={p.chain.runs().studio}><li><a href="#/apps/studio">Studio</a><span>{records()?.studio?.pieces ?? "–"} pieces</span></li></Show>
     <li><a href="#/apps/credentials">Credentials</a><span>{p.chain.runs().credentials ? "Issuer and venues" : "Device only"}</span></li>
     <Show when={issuer()}>{d => <For each={doors.filter(id => d().venues[id])}>{id => {

@@ -205,7 +205,7 @@ fn resolve_discovery(
     use oblivious_naming::{
         living::{LivingPrincipalRecord, NameLocator, RoutedCapSlot, ZookoNameResolver},
         toprf::{RateIssuer, RateTokenAdmission, ToprfCommitteeSetup},
-        vpir::{COMPACT_RECORD_ROW_BYTES, CapabilityBlobStore, CompactRecordHeaderRow, seal_living_record},
+        vpir::{COMPACT_RECORD_ROW_BYTES, CompactRecordHeaderRow, seal_living_record},
     };
 
     let locator = NameLocator::GlobalHandle { handle: "alice".into() };
@@ -218,13 +218,12 @@ fn resolve_discovery(
         locator.derive_keys_with_toprf(&committee.public, &quorum, &mut admission, ticket, &[seed + 2; 32]).unwrap()
     };
     let (name, write_key) = derive([0, 1], 71);
-    let mut store = CapabilityBlobStore::new();
     let living = LivingPrincipalRecord {
         record_seq: 1,
         principal_pin: pin,
         edge_label: None,
         slots: vec![RoutedCapSlot::ShieldedPay {
-            mlkem1024_ek_digest: store.put(entry.ek_1024.to_vec()),
+            address: Box::new(oblivious_naming::PaymentAddress([&[0; 16][..], &entry.ek_1024].concat().try_into().unwrap())),
             fmd_detect_tag: published.fmd_detect_tag(),
             pool_home: bytes(&NOTES),
         }],
@@ -242,11 +241,11 @@ fn resolve_discovery(
     resolver.register_directory_record("@alice", row.owner_principal_commit, opened).unwrap();
     let endpoint = resolver.resolve_hierarchical_slot("@alice/pay", 0).unwrap();
     assert_eq!(endpoint.leaf_principal, pin);
-    let RoutedCapSlot::ShieldedPay { mlkem1024_ek_digest, fmd_detect_tag, pool_home } = endpoint.slot else {
+    let RoutedCapSlot::ShieldedPay { address, fmd_detect_tag, pool_home } = endpoint.slot else {
         panic!("expected a shielded payment route");
     };
     assert_eq!(pool_home, bytes(&NOTES));
-    assert_eq!(store.get_verified(&mlkem1024_ek_digest).unwrap(), entry.ek_1024);
+    assert_eq!(address.0[16..], entry.ek_1024);
     MultiKeyFmdPublicKey::from_bytes(&published.to_bytes(), &fmd_detect_tag).unwrap()
 }
 

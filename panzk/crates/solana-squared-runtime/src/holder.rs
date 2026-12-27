@@ -309,7 +309,7 @@ mod tests {
         assert!((1_024..1_024 + 257).contains(&turn.nonce) && nonce(&after, &h) == turn.nonce + 1);
         // Whoever has the file and the record has the keys, whichever choice it was.
         assert_eq!(h.keys(after.get(&h.account).unwrap().as_vk().unwrap()).unwrap().vk(), turn.vk());
-        assert!(matches!(turn.then(MempoolAction::NameLetter { envelope_hex: String::new() }), MempoolAction::ChangeKey { then: Some(a), .. } if matches!(*a, MempoolAction::NameLetter { .. })));
+        assert!(matches!(turn.then(MempoolAction::Name { tx_hex: String::new() }), MempoolAction::ChangeKey { then: Some(a), .. } if matches!(*a, MempoolAction::Name { .. })));
         assert_ne!(Holder::new([9; 32], &[8; 4]).first, h.first, "other keys in each network");
     }
 

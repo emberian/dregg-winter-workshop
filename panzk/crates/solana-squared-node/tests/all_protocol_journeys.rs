@@ -47,8 +47,8 @@ mod engine {
 
 include!("multi_node/network.rs");
 
-#[path = "multi_node/names_v2.rs"]
-mod directory;
+#[path = "multi_node/names.rs"]
+mod names;
 
 /// The CLI starts with a network manifest and a payout address. It has no
 /// local copy of the program, the committee keys, or the sponsor's key.

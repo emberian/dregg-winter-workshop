@@ -63,8 +63,10 @@ const STEPS = {
   async "Take a name"() {
     const name = "visit" + Date.now().toString(36), form = page.getByRole("region", { name: "Take a name", exact: true });
     await form.locator("input:not([type=checkbox])").first().fill(name);
-    await form.getByRole("button", { name: "Take it", exact: true }).click();
-    await until("the name is the visitor's", async () => (await main.innerText()).includes("It is yours."));
+    const register = form.getByRole("button", { name: "Register @" + name, exact: true });
+    await until("the page can register @" + name, () => register.isEnabled());
+    await register.click();
+    await until("the name is the visitor's", () => page.getByRole("region", { name: "Your name", exact: true }).getByText("@" + name, { exact: true }).isVisible());
     return "@" + name;
   },
   async "Make a private note"() {

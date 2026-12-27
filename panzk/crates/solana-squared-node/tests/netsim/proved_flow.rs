@@ -131,9 +131,10 @@ impl ProofTrader {
         let usd = node.env().pool.as_ref().unwrap().shielded.asset;
         let (notes, asset) = (node.head().unwrap().notes.as_ref().unwrap(), if owned.note.asset_id == amm::note_asset(NATIVE) { NATIVE } else { usd });
         let (note, kept) = amm::pay_to(&to, asset, owned.note.amount, &[m; 32]).unwrap();
-        let made = notes.renew(owned, owned.note.amount, (note.owner_root, note.salt), (note.owner_root, [m; 24]), [0; 4], s.slot(), node.env().profile(), [m; 32]);
+        let (none, rest) = amm::pay_to(&to, asset, 0, &[!m; 32]).unwrap();
+        let made = notes.renew(owned, owned.note.amount, (note.owner_root, note.salt), (none.owner_root, none.salt), [0; 4], s.slot(), node.env().profile(), [m; 32]);
         let Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
-        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), admission_hex: None }
+        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), rest: wired(&rest), admission_hex: None }
     }
 }
 

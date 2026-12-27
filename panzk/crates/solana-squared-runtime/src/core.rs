@@ -2297,34 +2297,11 @@ impl Common {
         Ok(proof)
     }
 
-    /// What shows the root of all that is kept, in the directory's account at `key`: null until something is ([`crate::names::untouched`]).
-    fn kept_proof(&self, key: &Root) -> Result<Value, String> {
-        let untouched = self.view().is_some_and(|v| crate::names::untouched(&v.state.ledger));
-        if untouched { Ok(Value::Null) } else { self.account_proof(key) }
-    }
-
-    /// The directory of names that the last certified batch left, with what shows its root. The account is null until something is kept.
+    /// The directory of names that the last certified batch left, and the account that commits to it, as [`crate::names::v2::Pins::read`] takes them.
     fn names(&self, whole: bool) -> Result<Value, String> {
         let s = self.state();
-        let key = crate::names::account();
-        let (chain, sent) = s.names.mail();
-        let mut v = json!({
-            "account": self.kept_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "root_hex": hex::encode(s.names.dir.directory_root().to_bytes()),
-            "letters_chain_hex": hex::encode(chain), "letters": sent.to_string(), "names": s.names.dir.registered_count(),
-            "studio_hex": hex::encode(s.studio.state().commitment()), "doors_hex": hex::encode(s.doors_digest(&self.env)),
-        });
-        v["v2"] = s.names.v2_metadata(whole)?;
-        if let Some(b) = self.env.bound_names.as_ref().filter(|b| {
-            s.ledger
-                .get(&key)
-                .and_then(panzk_zkvm::solana_squared::Account::as_vk)
-                .is_some_and(|a| a.vk == wide(&b.key.bound_vk()))
-        }) {
-            v["boundFrame"] = b.frame_json(&s.names, &s.studio);
-        }
-        if whole {
-            v["whole_hex"] = Value::String(hex::encode(s.names.dir.published()));
-        }
+        let mut v = s.names.view(&self.env.bound_names, &s.studio, whole)?;
+        v["account"] = self.account_proof(&crate::names::account())?;
         Ok(v)
     }
 
@@ -2350,34 +2327,13 @@ impl Common {
         let key = crate::names::account();
         let at = s.studio.state();
         let mut v = json!({
-            "account": self.kept_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "names_hex": hex::encode(s.names.digest()),
-            "studio_hex": hex::encode(at.commitment()), "doors_hex": hex::encode(s.doors_digest(&self.env)), "pieces": at.count, "room": crate::names::STUDIO, "profile": self.manifest.profile.to_ascii_lowercase(),
+            "account": self.account_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "boundFrame": self.env.bound_names.frame_json(&s.names, &s.studio),
+            "studio_hex": hex::encode(at.commitment()), "pieces": at.count, "room": crate::names::STUDIO, "profile": self.manifest.profile.to_ascii_lowercase(),
         });
-        if let Some(b) = self.env.bound_names.as_ref().filter(|b| {
-            s.ledger
-                .get(&key)
-                .and_then(panzk_zkvm::solana_squared::Account::as_vk)
-                .is_some_and(|a| a.vk == wide(&b.key.bound_vk()))
-        }) {
-            v["boundFrame"] = b.frame_json(&s.names, &s.studio);
-        }
         if whole {
             v["whole_hex"] = Value::String(hex::encode(s.studio.to_bytes()));
         }
         Ok(v)
-    }
-
-    fn letters(&self, from: u64) -> Result<Value, String> {
-        let state = self.state();
-        let shelf = self.shelf.as_ref().ok_or("ask a light client or member for archived letters")?;
-        let page = shelf.mail.borrow_mut().page(state.seq, state.names.mail().1, from, |seq| {
-            let batch = shelf.get(seq).ok_or_else(|| format!("no archived batch {seq} here"))?;
-            self.check_strip(&batch)?;
-            Ok(crate::book::names_of(&batch.data).ok_or("unreadable directory data")?.letters)
-        })?;
-        Ok(Value::Array(page.into_iter().map(|l| json!({
-            "number": l.number.to_string(), "envelope_hex": hex::encode(l.envelope)
-        })).collect()))
     }
 
     /// The nullifiers of the shielded account by epoch, from epoch `from` to `to` or to the account's own where that comes first. All that is asked
@@ -3018,7 +2974,7 @@ impl NodeCore {
         let of_state = matches!(req, RpcRequest::GetDeskState | RpcRequest::GetDeskStateSince { .. } | RpcRequest::GetNoteHistory { .. } | RpcRequest::QuoteAmm { .. } | RpcRequest::GetMarkets
             | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetEvmAccounts | RpcRequest::GetProgram { .. }
             | RpcRequest::QuoteMarket { .. } | RpcRequest::GetAccountLightProof { .. } | RpcRequest::GetChild { .. } | RpcRequest::GetLedger { .. } | RpcRequest::GetNames { .. }
-            | RpcRequest::GetLetters { .. } | RpcRequest::GetStudio { .. } | RpcRequest::GetDoors { .. } | RpcRequest::GetPoolBuckets { .. } | RpcRequest::JudgeVerifier { .. }
+            | RpcRequest::GetStudio { .. } | RpcRequest::GetDoors { .. } | RpcRequest::GetPoolBuckets { .. } | RpcRequest::JudgeVerifier { .. }
             | RpcRequest::JudgeImprovement { .. });
         if let Some(why) = c.lacks_state().filter(|_| of_state) {
             return Ok(vec![NodeEffect::RpcReply { req_id, resp: RpcResponse::Err(why) }]);
@@ -3055,7 +3011,6 @@ impl NodeCore {
                 _ => c.batch(seq),
             },
             RpcRequest::GetNames { whole } => c.names(whole),
-            RpcRequest::GetLetters { from } => c.letters(from),
             RpcRequest::GetStudio { whole } => c.studio(whole),
             RpcRequest::GetDoors { what } => c.doors(&what),
             RpcRequest::GetCertifiedAccount { number, account_key } => c.certified_account(number, &account_key),

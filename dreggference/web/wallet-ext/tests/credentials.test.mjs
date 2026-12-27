@@ -54,7 +54,7 @@ test("what a wallet did is stored sealed, with the seeds of its links", async ()
   await wallet.lists().set("activity", list);
   shut();
   assert.deepEqual(await wallet.lists().get("activity"), list);
-  assert.equal(await wallet.lists().get("letters"), undefined);
+  assert.equal(await wallet.lists().get("names"), undefined);
   // What an older page left in the clear is sealed when it is first read.
   kept.set("activity", list);
   assert.deepEqual(await wallet.lists().get("activity"), list);
@@ -109,6 +109,10 @@ test("a site has a credential kept and shown, and never reads it", async () => {
   assert.deepEqual([taken.spend, taken.admission], ["0909", "07"]);
   const { gate } = seen.calls.findLast(c => c.authorize).authorize.request.shieldedRenew;
   assert.deepEqual([gate.credential.attrs, gate.sets], [attrs, { depth: 6, clean: [["1", "02"]], bad: ["3"] }]);
+  // A private payment to somebody is asked and shown in the same way.
+  const paid = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedPay: { to: "0a", lamports: "5", gate: { ...policyOf(ISSUER, asked), association: 6 } } } });
+  const pays = seen.calls.findLast(c => c.authorize).authorize.request.shieldedPay;
+  assert.deepEqual([paid.spend, paid.admission, pays.to, pays.lamports, pays.gate.credential.attrs], ["0909", "07", "0a", "5", attrs]);
   const plain = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedRenew: {} } });
   assert.deepEqual([plain.spend.length, "admission" in plain], [22, false]);
 });

@@ -165,7 +165,7 @@ fn mosaic_venues_settle_in_one_node_proof() {
     let orders = [dealer, ladder, margin, bounty];
     let mut at = orders.each_ref().map(|v| home_of(&v.vk(), None, &v.before(), 0));
     at[3] = bounty_at;
-    let mut accounts = crate::names::genesis();
+    let mut accounts = crate::names::genesis(&names::bound::BoundDirectoryEnv::load(&m, m.step_chain().unwrap().instance()).unwrap());
     for (k, vk) in payers.into_iter().zip(keys) { accounts.push((k, account(&vk, &PLAIN))); }
     accounts.push((wallet, account(&holder.vk(), &PLAIN)));
     for (i, v) in orders.iter().enumerate() {
@@ -390,7 +390,7 @@ fn settle_rewrite(old_slbc: Vec<u8>, old_slrn: Vec<u8>, up: panzk_zkvm::solana_s
     let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
     let room = room.clone();
 
-    let mut accounts = crate::names::genesis();
+    let mut accounts = crate::names::genesis(&names::bound::BoundDirectoryEnv::load(&m, m.step_chain().unwrap().instance()).unwrap());
     accounts.push((finder_acc, account(&finder_vk, &[0; 4])));
     let mut bounty_account = account(&bounty.vk(), &bounty.before());
     let Account::Vk(held) = &mut bounty_account else { unreachable!() };
@@ -554,7 +554,7 @@ fn authored_program_moves_custody_under_the_vault_proof() {
     let mut m = generated.manifest;
     let owner = Keys::new([77; 32]);
     let payer = home_of(&owner.vk(), None, &PLAIN, 0);
-    let mut accounts = crate::names::genesis();
+    let mut accounts = crate::names::genesis(&names::bound::BoundDirectoryEnv::load(&m, m.step_chain().unwrap().instance()).unwrap());
     let mut user = account(&owner.vk(), &PLAIN);
     let Account::Vk(v) = &mut user else { unreachable!() };
     v.port = vec![(NATIVE, 0), (17, 11)];
@@ -586,7 +586,7 @@ fn slbc_escrow_inbox_settles_under_the_vault_proof() {
     let mut m = generated.manifest;
     let owner = Keys::new([77; 32]);
     let payer = home_of(&owner.vk(), None, &PLAIN, 0);
-    let mut accounts = crate::names::genesis();
+    let mut accounts = every_ledger(&m);
     let mut user = account(&owner.vk(), &PLAIN);
     let Account::Vk(v) = &mut user else { unreachable!() };
     v.port = vec![(NATIVE, 0), (ASSET, 11)];
@@ -897,7 +897,7 @@ fn a_contract_is_paid_improved_and_drawn_on_under_the_vault_proof() {
     assert_eq!(named["provenTreasuries"], json!(true));
     let (owner, finder) = (Keys::new([77; 32]), Keys::new([78; 32]));
     let [mine, theirs] = [&owner, &finder].map(|k| home_of(&k.vk(), None, &PLAIN, 0));
-    let mut accounts = crate::names::genesis();
+    let mut accounts = every_ledger(&m);
     accounts.extend([(mine, account(&owner.vk(), &PLAIN)), (theirs, account(&finder.vk(), &PLAIN))]);
     m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
     let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
@@ -1125,7 +1125,7 @@ fn praod_live_floor() {
     let mut m = generated.manifest;
     let (owner, hunter) = (Keys::new([31; 32]), Keys::new([34; 32]));
     let [mine, finder] = [&owner, &hunter].map(|k| home_of(&k.vk(), None, &PLAIN, 0));
-    let mut accounts = crate::names::genesis();
+    let mut accounts = every_ledger(&m);
     accounts.extend([(mine, account(&owner.vk(), &PLAIN)), (finder, account(&hunter.vk(), &PLAIN))]);
     m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
     let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();

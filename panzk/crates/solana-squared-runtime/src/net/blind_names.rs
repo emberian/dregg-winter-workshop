@@ -95,7 +95,7 @@ impl Server {
         let bad = || refuse(StatusCode::BAD_REQUEST, "invalid directory request");
         let busy = || refuse(StatusCode::TOO_MANY_REQUESTS, "directory seat busy");
         let missing = || refuse(StatusCode::NOT_FOUND, "no such directory service");
-        let view = self.directory(false).await?.0;
+        let view = self.directory(false).await?;
         let pin = crate::names::v2::bytes::<50>(view["v2"]["toprfKeyCommit"].as_str().ok_or_else(missing)?)
             .map_err(|_| missing())?;
         if path != PARAMS

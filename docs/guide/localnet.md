@@ -72,9 +72,8 @@ That starts thirteen processes:
 | `--layers` | none | The counter example requires guest program support |
 | `--no-agent` | off | Skip agent seeding. The default proof network starts without an agent |
 | `--name`, `--public-url` | | What the network calls itself, and where wallets reach it from outside |
-| `--credentials`, `--gated-pool` | off | [Credentials](credentials.md) for tests: an issuer, a poll and a faucet; and the shielded pool takes a trade only from whoever has one |
+| `--credentials` | off | [Credentials](credentials.md) for tests: an issuer, a poll and a faucet |
 | `--demo` | off | Enable test credentials and run `solana-squared seed-demo` to fund a resting private order |
-| `--directory` | off | Single-machine (`127.0.0.1`) proof-settled (`l1_proof`) v2 TOPRF directory: deals certifying seats (`keys/directory/`), binds the directory account with lane-18 proofs (`DirectoryEditChild` -> `ClosingBook`), starts committee members with their shares and the blind gateway on `light-client`, and settles `Op::Configure` with a `1,000,000`-lamport lease to `keys/directory-treasury.key`. Register bare `@name` directly from a funded Solana² account (`POST /names/v2/submit`, charging nothing if the name is already taken); names cannot be forced through Solana's inbox on a bound directory yet, and any lease deposit sent to Solana's inbox goes to the treasury without registering a name. `--credentials` goes with it; `--gated-pool` does not |
 | `--demo-cohort` | off | Request demo markets. Check `genesis_markets` in the manifest for the openings available on this network |
 | `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url` | none | Endpoints for the demo cohort's chain relayer. |
 | `--forced-fee`, `--seal-window-log2` | `0`, `0` | Optional lamports a forced L1 inbox entry pays to whoever closes its consumed record, and an exponent `n` (`1..=8`) with which the vault takes a sealed entry only in the window of `2^n` slots that it names |

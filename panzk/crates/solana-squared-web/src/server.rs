@@ -286,7 +286,7 @@ impl Front {
             return passed(*status, b.clone());
         }
         // The tables of names take seconds to make after each change.
-        let (status, b) = self.ask(Method::GET, path, Bytes::new(), if path == "/names/tables" { ACT } else { LOOK }).await;
+        let (status, b) = self.ask(Method::GET, path, Bytes::new(), LOOK).await;
         *at = Some((Instant::now(), status, b.clone()));
         passed(status, b)
     }

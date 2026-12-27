@@ -8,17 +8,17 @@ use solana_squared_node::note_history::{History, Told};
 use solana_squared_node::tickets::given;
 use solana_squared_node::wire::{PaidNote, ShieldedRecordWire};
 
-fn wallet(i: u8) -> Notes {
+pub(super) fn wallet(i: u8) -> Notes {
     let sk = [i; 32];
     Notes { sk, wallet: Wallet::from_seed(&[i ^ 0x80; 32], &pool5_pk_prf(&sk)) }
 }
 
-fn wire(r: &NoteRecord) -> ShieldedRecordWire {
+pub(super) fn wire(r: &NoteRecord) -> ShieldedRecordWire {
     ShieldedRecordWire { commitment_hex: hex::encode(r.cm), leaf_index: 0,
         ciphertext_hex: hex::encode(&r.kem[..]), body_hex: hex::encode(r.body), sealed_hex: None }
 }
 
-fn shield(n: &Net, env: &PoolEnv, payer: &SigningKey, note: DrgPool5Note, rec: &NoteRecord, fee: u64) {
+pub(super) fn shield(n: &Net, env: &PoolEnv, payer: &SigningKey, note: DrgPool5Note, rec: &NoteRecord, fee: u64) {
     let from = account_of(payer);
     let amount = note.amount;
     n.act(|slot| {
@@ -32,7 +32,7 @@ fn shield(n: &Net, env: &PoolEnv, payer: &SigningKey, note: DrgPool5Note, rec: &
     });
 }
 
-fn checked(n: &Net, pool: &PoolEnv) -> Value {
+pub(super) fn checked(n: &Net, pool: &PoolEnv) -> Value {
     n.settled_root();
     let state = n.get("/state");
     let told: Told = serde_json::from_value(n.get("/light/notes")).unwrap();
@@ -115,11 +115,11 @@ fn shield_split_discover_and_exit_to_native_sol() {
     let (to, kept) = amm::pay_to(&bob.payee(2), NATIVE, 40_000_000, &[12; 32]).unwrap();
     let bob_keys = MultiKeyFmdSecret::from_seed(&[22; 32], &SHIELDED_PAY_GAMMAS).unwrap();
     let second = hint(&env, epoch, &bob_keys.public_key(), &to, &kept);
-    let (change, _) = amm::pay_to(&alice.payee(3), NATIVE, 60_000_000, &[13; 32]).unwrap();
+    let (change, rest) = amm::pay_to(&alice.payee(3), NATIVE, 60_000_000, &[13; 32]).unwrap();
     let made = renew_notes(&a[0].1, to.amount, (to.owner_root, to.salt), (change.owner_root, change.salt)).unwrap();
     let split = Spending::new(scope, renew_binding(&scope), &a[0].1, a[0].0, &tree, made, 0).unwrap()
         .prove_for(n.m().bin_profile(), [14; 32], env.shielded.on_l1()).unwrap();
-    let body = json!({"spend":hex::encode(split.to_bytes()),"kept":record(&kept)});
+    let body = json!({"spend":hex::encode(split.to_bytes()),"kept":record(&kept),"rest":record(&rest)});
     assert_eq!(n.post("/renew", &body).unwrap()["commitment"], hex::encode(to.commitment()));
     let state = checked(&n, &env);
     assert_eq!(n.shown(&env.notes).lamports, start + amount);

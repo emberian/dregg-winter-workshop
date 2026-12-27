@@ -9,9 +9,12 @@
 //! **What that hides.** The name of a [`NamingScopeMode::GlobalHandle`] is in no transaction, but its key is a public function of it: whoever guesses a name can
 //! test the guess, and read its record. Only a [`NamingScopeMode::ScopedSecret`] has a salt that keeps a dictionary from working.
 //!
-//! **Looking up.** A name is there, or the gap between two neighbours shows that it is not; either opens under the directory's root. A reader takes the whole directory
-//! ([`WholeDirectory`]) or asks by private information retrieval: its bucket of gaps, and then a slot of the record table, the dummy slot where
-//! there is nothing to read ([`remote`] over a network, [`EpochPirMirror`] in one process).
+//! **Looking up.** A name is there, or the gap between two neighbours shows that it is not; either opens under the directory's root. A reader asks by private information retrieval:
+//! of an [`ObliviousDirectory`] in one process ([`EpochPirMirror`]), its bucket of gaps and then a slot of the record table, the dummy slot where there is nothing to read; of a
+//! ledger's directory over a network ([`remote::active`]), the gap, the header and the sealed record in one round.
+//!
+//! **A ledger's directory.** A Solana² ledger keeps records of principals ([`living`]) under keys that a committee evaluates blindly ([`toprf`]), in the tables of [`vpir`]. Its account
+//! and its scope are in [`ledger`] and [`kept`], what the wallet hands to the prover of a name is a [`job`], and [`forced`] reads the registrations that L1's queue brings.
 //!
 //! **Pins.** A [`PetnameBook`] keeps what a person calls somebody, with the owner and key it was when they said so. It refuses a petname that looks like another,
 //! and says when a name has come to another owner.
@@ -1032,7 +1035,7 @@ const PAYMENT_INDEX_BYTES: usize = PAYMENT_ADDRESS_BYTES - MLKEM1024_EK_BYTES;
 const SOLANA2_BYTES: usize = 1 + 32 + 32 + PAYMENT_INDEX_BYTES;
 
 impl NamingRecord {
-    /// The diversified ML-KEM-1024 address that notes to this name are paid to, and that payment links are sealed to.
+    /// The diversified ML-KEM-1024 address that notes to this name are paid to.
     pub fn payment_address(&self) -> Option<PaymentAddress> {
         let mut a = [0; PAYMENT_ADDRESS_BYTES];
         a[..PAYMENT_INDEX_BYTES].copy_from_slice(&self.solana2?.payment_index);
@@ -2230,8 +2233,6 @@ pub struct ObliviousDirectory {
     /// One-shot Authmesh discharges consumed by scoped-name operations.
     name_discharges: ConsumedDischarges,
     forced_box: VecDeque<ForcedInclusionItem>,
-    /// What L1 ordered and is not whole yet, by its manifests' order.
-    uploads: Vec<forced::Upload>,
     force_inclusion_window: u64,
     current_slot: u64,
     epoch: u64,
@@ -2258,7 +2259,6 @@ impl ObliviousDirectory {
             spent_fee_nullifiers: BTreeSet::new(),
             name_discharges: ConsumedDischarges::default(),
             forced_box: VecDeque::new(),
-            uploads: Vec::new(),
             force_inclusion_window: force_inclusion_window.max(1),
             current_slot: 0,
             epoch: 0,
@@ -2325,7 +2325,7 @@ impl ObliviousDirectory {
                 &item.deadline_slot.to_le_bytes(),
             ]);
         }
-        self.uploads.iter().fold(acc, |acc, u| u.link(&acc))
+        acc
     }
 
     /// Compute the current authenticated [`DirectoryRoot`].
@@ -2707,14 +2707,7 @@ impl ObliviousDirectory {
     /// Post a self-verifying [`ZeroRevealTx`] directly into the bounded L1 forced-inclusion box
     /// (`MAX_FORCED_BOX_LEN`, & `H5`).
     pub fn enqueue_forced(&mut self, tx: ZeroRevealTx) -> Result<u64, NamingError> {
-        self.enqueue_forced_at(tx, self.current_slot)
-    }
-
-    /// The same in a slot of the ledger's. The directory's own is that of its last change, and an entry that waited from there could be overdue as it comes.
-    pub fn enqueue_forced_at(&mut self, tx: ZeroRevealTx, slot: u64) -> Result<u64, NamingError> {
-        if slot < self.current_slot {
-            return Err(NamingError::SlotRegression { current_slot: self.current_slot, attempted_slot: slot });
-        }
+        let slot = self.current_slot;
         if self.forced_box.len() >= MAX_FORCED_BOX_LEN {
             return Err(NamingError::ForcedBoxFull);
         }
@@ -3797,7 +3790,6 @@ pub mod job;
 pub mod kept;
 pub mod ledger;
 pub mod living;
-pub mod mail;
 mod persistence;
 pub mod remote;
 #[cfg(feature = "silent-preonboard")]
@@ -3805,7 +3797,7 @@ pub mod silent_preonboard;
 pub mod toprf;
 pub mod vpir;
 mod wire;
-pub use wire::{WholeDirectory, MAX_TX_BYTES};
+pub use wire::MAX_TX_BYTES;
 pub use persistence::{PetnameSnapshotError, PETNAME_SNAPSHOT_MAX_BYTES};
 
 /// One locally pinned petname binding in [`PetnameBook`].
@@ -4003,22 +3995,34 @@ impl PetnameBook {
         if *expected_key != resolved.name_key {
             return Err(PetnameError::NameKeyMismatch);
         }
-        let Some(skel) = self.skeleton_by_name_key.get(&resolved.name_key).cloned() else {
+        self.verify_and_advance(expected_key, &resolved.owner_auth_root, resolved.record.record_seq, verified_epoch)
+    }
+
+    /// The pin of the name `name_key`, of which a directory of `verified_epoch` shows the owner and the number of the record: refused where the owner is another than was pinned, or the
+    /// record or the directory is older than one that was seen.
+    pub fn verify_and_advance(
+        &mut self,
+        name_key: &Digest50,
+        owner: &[u8; 32],
+        record_seq: u64,
+        verified_epoch: u64,
+    ) -> Result<Option<&PetnameEntry>, PetnameError> {
+        let Some(skel) = self.skeleton_by_name_key.get(name_key).cloned() else {
             return Ok(None);
         };
         let pinned = self.by_skeleton.get_mut(&skel).unwrap();
-        if !ct_eq_32(&pinned.owner_auth_root, &resolved.owner_auth_root) {
+        if !ct_eq_32(&pinned.owner_auth_root, owner) {
             return Err(PetnameError::PinnedOwnerMismatch {
                 petname: pinned.display_petname.clone(),
                 expected_owner: pinned.owner_auth_root,
-                resolved_owner: resolved.owner_auth_root,
+                resolved_owner: *owner,
             });
         }
-        if resolved.record.record_seq < pinned.min_record_seq {
+        if record_seq < pinned.min_record_seq {
             return Err(PetnameError::RecordSequenceRollback {
                 petname: pinned.display_petname.clone(),
                 min_seq: pinned.min_record_seq,
-                got_seq: resolved.record.record_seq,
+                got_seq: record_seq,
             });
         }
         if verified_epoch < pinned.last_verified_epoch {
@@ -4028,7 +4032,7 @@ impl PetnameBook {
                 got_epoch: verified_epoch,
             });
         }
-        pinned.min_record_seq = pinned.min_record_seq.max(resolved.record.record_seq);
+        pinned.min_record_seq = pinned.min_record_seq.max(record_seq);
         pinned.last_verified_epoch = pinned.last_verified_epoch.max(verified_epoch);
         Ok(Some(&self.by_skeleton[&skel]))
     }
@@ -4058,8 +4062,10 @@ impl PetnameBook {
         self.skeleton_by_owner
             .insert(new_owner_auth_root, skel.clone());
         let entry = self.by_skeleton.get_mut(&skel).unwrap();
+        // The records of another owner are counted from their own first one.
+        let seen = if new_owner_auth_root == old_owner { entry.min_record_seq } else { 0 };
         entry.owner_auth_root = new_owner_auth_root;
-        entry.min_record_seq = entry.min_record_seq.max(new_record_seq);
+        entry.min_record_seq = seen.max(new_record_seq);
         Ok(&self.by_skeleton[&skel])
     }
 }
@@ -4873,10 +4879,9 @@ mod tests {
         assert!(book.verify_resolved("alice", &swapped).is_ok());
     }
 
-    /// Register `alice`, with her addresses on a Solana² ledger, and look her up as somebody who has the root and gets only bytes.
+    /// A transaction and a directory come back from their bytes, and from no others.
     #[test]
-    fn a_name_is_looked_up_over_bytes_alone() {
-        use std::time::Instant;
+    fn a_transaction_and_a_directory_are_their_bytes() {
         let scope = tshake32(&[b"TEST/REMOTE/v1"]);
         let (alice_c, alice_g, alice_owner) = test_custody(41);
         let wallet = dsig_realcrypto::mlkem_diversified::Wallet::from_seed(&[3; 32], &alice_c.pk_prf());
@@ -4902,65 +4907,10 @@ mod tests {
         // So is a directory, with what waits in it.
         let kept = dir.to_bytes().unwrap();
         let again = ObliviousDirectory::from_bytes(&kept).unwrap();
-        assert_eq!((again.directory_root(), again.to_bytes().unwrap()), (dir.directory_root(), kept));
-        // What waits is in the root, and not in what readers are given.
+        assert_eq!((again.directory_root(), again.to_bytes().unwrap()), (dir.directory_root(), kept.clone()));
+        assert!(ObliviousDirectory::from_bytes(&kept[..kept.len() - 1]).is_none());
         let root = dir.finalize_epoch(9).unwrap();
         assert_eq!(DirectoryRoot::from_bytes(&root.to_bytes()), Some(root));
-
-        // All of it at once.
-        let published = dir.published();
-        let whole = WholeDirectory::read(&published, &root).unwrap();
-        let ObliviousLookupResult::Found(found) = whole.lookup("alice").unwrap() else { panic!("alice is there") };
-        assert_eq!((found.record.solana2, found.owner_auth_root), (Some(ends), alice_owner));
-        assert!(matches!(whole.lookup("nobody").unwrap(), ObliviousLookupResult::NotFound(_)));
-        let mut other = published.clone();
-        *other.last_mut().unwrap() ^= 1;
-        assert!(WholeDirectory::read(&other, &root).is_err(), "a record that is not under the root");
-
-        // And by private queries.
-        let t = Instant::now();
-        let server = remote::Server::new(whole.directory(), &root).unwrap();
-        let compiled = t.elapsed();
-        let described = server.describe();
-        let tables = remote::Tables::from_bytes(&described, &root).unwrap();
-        let t = Instant::now();
-        let mut reader = remote::Reader::new(&scope, &[0x77; 32]).unwrap();
-        let (made, key) = (t.elapsed(), reader.key());
-        assert_eq!(key.len(), remote::KEY_BYTES);
-        let t = Instant::now();
-        let staged = server.stage(&remote::ReaderKey::from_bytes(&key).unwrap()).unwrap();
-        let stage = t.elapsed();
-        let mut lengths = vec![];
-        for (name, there) in [("alice", true), ("nobody", false)] {
-            let t = Instant::now();
-            let (q, p) = reader.begin(&tables, name).unwrap();
-            let a = server.answer(&staged, 0, &q).unwrap();
-            let (q2, h) = reader.record(&tables, p, &a).unwrap();
-            let a2 = server.answer(&staged, 1, &q2).unwrap();
-            let r = reader.finish(&tables, h, &a2).unwrap();
-            assert_eq!(matches!(&r, ObliviousLookupResult::Found(r) if r.record == record), there, "{name}");
-            if let ObliviousLookupResult::NotFound(gap) = &r {
-                verify_non_existence_proof(gap, &root).unwrap();
-            }
-            lengths.push([q.len(), a.len(), q2.len(), a2.len()]);
-            eprintln!("lookup of {name}: {:?} in {:?}", lengths.last().unwrap(), t.elapsed());
-        }
-        assert_eq!(lengths[0], lengths[1], "a name that is there and one that is not look the same");
-        eprintln!("tx {} B, whole {} B, tables {} B compiled in {compiled:?}, key {} B made in {made:?}, staged in {stage:?}", wire.len(), published.len(), described.len(), key.len());
-
-        // After a reply that does not check there is still a second query, and then no other lookup with these keys.
-        let (q, p) = reader.begin(&tables, "alice").unwrap();
-        let mut a = server.answer(&staged, 0, &q).unwrap();
-        a.iter_mut().take(4096).for_each(|b| *b ^= 0x55);
-        *a.last_mut().unwrap() = 0;
-        if let Ok((q2, h)) = reader.record(&tables, p, &a) {
-            assert_eq!(q2.len(), lengths[0][2]);
-            let a2 = server.answer(&staged, 1, &q2).unwrap();
-            assert!(reader.finish(&tables, h, &a2).is_err());
-        } else {
-            panic!("the second query is made whatever came of the first");
-        }
-        assert!(!reader.is_good() && reader.begin(&tables, "alice").is_err());
     }
 
     #[test]

@@ -5,9 +5,9 @@ import { test } from "node:test";
 import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce, named, namedV2, venueMode } from "../src/ledger.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "../src/polytope.ts";
 import { Names } from "../src/names.ts";
+import { registrationUpload } from "../src/custody.ts";
 import { Pieces } from "../src/pieces.ts";
 import { Node, Solana } from "../src/node.ts";
-import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { base58 as address58 } from "../src/wire.ts";
 
 const h = n => "11".repeat(n), ME = "22".repeat(32), HERE = "33".repeat(32), PAID = "05".repeat(32);
@@ -27,7 +27,7 @@ function played(net, list = []) {
     throw new Error("not played: " + JSON.stringify(r).slice(0, 200));
   } };
   const wallet = { core, account: { address: base58, publicKey: ME }, network: async () => network, pins: async () => ({}), lists: () => ({ get: async k => structuredClone(store.get(k)), set: async (k, v) => { store.set(k, structuredClone(v)); } }),
-    approve: async () => ({ signature: "aa" }), holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32), readsLetters: () => false, letters: async () => [] };
+    approve: async () => ({ signature: "aa" }), holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32) };
   globalThis.fetch = async (url, init) => {
     const { pathname, port } = new URL(url), say = ok => new Response(JSON.stringify({ ok }));
     if (port === "1") {
@@ -143,7 +143,7 @@ function network1(vault = h(32)) {
         const tx = Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(name + kind + u.salt))).toString("hex");
         net.signed = { tx, from, to, nonce: BigInt(u.nonce) }; net.signings = (net.signings ?? 0) + 1;
         return { auth: ["aa" + net.signings], change: null, from, to, tx, until: String(net.batches.length + 1 + (net.lasts ?? 64)), paid: null }; },
-      holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32), madeOneTime: async () => { made = true; }, readsLetters: () => false, letters: async () => [] };
+      holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32), madeOneTime: async () => { made = true; } };
     // The played module says of a batch what the node said it was.
     const ledger = new Ledger(party, new Names(async () => { throw new Error("no names"); })), fetched = globalThis.fetch;
     globalThis.fetch = async (url, init) => { const m = /batch\/(\d+)$/.exec(String(url)); if (m) reads.push(m[1]); return fetched(url, init); };
@@ -556,52 +556,6 @@ test("a closed page preserves uncertainty and a failed read alone is not a submi
   assert.equal((await ledger.activity())[0].status, "failed");
 });
 
-test("name tickets are reapproved only after definite nonexecution and a fresh lookup", async () => {
-  for (const message of ["Nothing in it ran: seal it to another ticket", "It is in no batch: send it again", "it may have run: Refused"]) {
-    const { wallet } = played({ batches: 2 });
-    wallet.network = async () => ({ ...network, oneTime: true, tickets: h(32) });
-    let requests = 0, approved = 0, looks = 0;
-    wallet.approve = async r => {
-      if (r.name) return { spend: "ab" };
-      assert.deepEqual(r.submitSealedEnvelope, { holds: { name: { transaction: "ab" } } });
-      assert.equal(looks, approved + 1);
-      return { envelope: "ab".repeat(++approved) };
-    };
-    const ledger = new Ledger(wallet, { find: async () => { looks++; return requests === 2 ? { account: HERE } : null; } });
-    const read = globalThis.fetch;
-    globalThis.fetch = async (url, init) => {
-      if (!url.endsWith("/submit")) return read(url, init);
-      assert.deepEqual(JSON.parse(init.body), { kind: "sealed_gg_envelope", envelope_wire_hex: "ab".repeat(approved) });
-      return ++requests === 1 ? Response.json({ error: message }) : Response.json({ ok: { opened: true, ticket_j: 9 } });
-    };
-    if (message.startsWith("it may")) {
-      await assert.rejects(ledger.takeName("alice"), /unconfirmed/);
-      assert.equal((await ledger.activity())[0].status, "unconfirmed");
-      assert.equal(requests, 1);
-    } else {
-      const entry = await ledger.takeName("alice");
-      assert.equal(entry.status, "done");
-      assert.equal(entry.seq, undefined);
-      assert.equal(requests, 2);
-    }
-  }
-  // A serialized Unconfirmed error across an extension/worker boundary must never trigger a silent ticket retry even if it contains "Refused".
-  {
-    const { wallet } = played({ batches: 2 });
-    wallet.network = async () => ({ ...network, oneTime: true, tickets: h(32) });
-    let approves = 0;
-    wallet.approve = async r => {
-      if (r.name) return { spend: "ab" };
-      approves++;
-      throw new Error("Submission unconfirmed. Check the account or batch history before trying again. Refused");
-    };
-    const ledger = new Ledger(wallet, { find: async () => null });
-    await assert.rejects(ledger.takeName("alice"), /Submission unconfirmed/);
-    assert.equal(approves, 1);
-    assert.equal((await ledger.activity())[0].status, "unconfirmed");
-  }
-});
-
 // What a front or a light client says of an action that a node had before it went away (`lost` in solana-squared-node/src/upstream.rs), and where the next node was given the same bytes and refuses them.
 const WENT = "it may have run: a node had it, and it went away before it answered. Look at the account before it is signed again.", THEN = " Here it is refused: claim 0: the key's signature";
 
@@ -635,19 +589,6 @@ test("what is signed for one batch is signed again at its first nonce when a fro
   const [paid, missed, silent] = [await run(WENT + THEN, true), await run(WENT + THEN, false), await run(WENT, true)];
   assert.deepEqual([paid.ran, missed.ran, silent.ran], [[7], [7], [7]]);
   assert.ok(paid.got instanceof Unanswered && silent.got instanceof Unanswered && missed.got === "done");
-});
-
-test("a name in a sealed envelope whose answer was lost is sealed to no second ticket", async () => {
-  for (const [status, body] of [[502, { error: WENT }], [400, { error: WENT + " Here it is refused: Refused" }], [502, {}], [504, { error: "no answer yet: the request may still be carried out" }]]) {
-    const { wallet } = played({ batches: 2 });
-    wallet.network = async () => ({ ...network, oneTime: true, tickets: h(32) });
-    let sealed = 0, sent = 0;
-    wallet.approve = async r => r.name ? { spend: "ab" } : { envelope: "ab".repeat(++sealed) };
-    const ledger = new Ledger(wallet, { find: async () => null }), read = globalThis.fetch;
-    globalThis.fetch = async (url, init) => url.endsWith("/submit") ? (sent++, Response.json(body, { status })) : read(url, init);
-    await assert.rejects(ledger.takeName("alice"));
-    assert.deepEqual([sealed, sent, (await ledger.activity())[0].status], [1, 1, "unconfirmed"], JSON.stringify(body));
-  }
 });
 
 test("an act on a venue with rights is sent only where the wallet signed what the node reads", async () => {
@@ -1143,9 +1084,20 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
   }
 });
 
-test("takeName with v2 options gates directoryV2 proofMode and submits signed Op::Register to /names/v2/submit", async () => {
+const FRAME = Object.fromEntries(["directory", "meta", "studio", "doors", "config", "authority", "dirAuthority", "credShape", "editPin", "gatePin", "studioPin", "mailRoot", "v2Chain", "roster"].map((k, i) => [k, (i + 1).toString(16).padStart(2, "0").repeat(32)]));
+/** What a node says of the directory at `key`, whose lease costs `lamports`. */
+const directoryAt = (key, lamports, toprfKeyCommit = "55".repeat(50)) => ({
+  account: null, key_hex: key,
+  boundFrame: { ...FRAME, liveCount: "0", nextFree: "1", metaSlot: "9", mailCount: "0", treasury: "47".repeat(32), lamports, slots: "1000", graceSlots: "24" },
+  v2: { scope: "44".repeat(32), nextSlot: "7", toprfKeyCommit, dirStateCommit: "66".repeat(50), snapshot: "77".repeat(32),
+    lease: { treasury: Array(32).fill(0x47), lamports, slots: "1000", graceSlots: "24" } },
+});
+/** The operation that an upload is of, put together again from its parts. */
+const uploaded = u => Buffer.concat(u.parts.slice(1).map(p => Buffer.from(p, "hex").subarray(42))).toString();
+
+test("takeName asks for the proof of the directory and submits the signed registration", async () => {
   const dirKey = "ab".repeat(32);
-  let submitted = null, approvedReq = null, mode = "unproved", fee = "101";
+  let submitted = null, approvedReq = null, mode = "unproved";
   const net = {
     batches: 2,
     state: { venueProofs: [{ venue: "directoryV2", address: dirKey, proofMode: mode }] },
@@ -1166,15 +1118,7 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
       net.state.venueProofs[0].proofMode = mode;
       return baseFetch(url, init);
     }
-    if (p === "/names/v2") {
-      return Response.json({
-        ok: {
-          account: null, key_hex: dirKey, root_hex: "", letters_chain_hex: "", letters: "0", names: 0, private: false, studio_hex: "", doors_hex: "",
-          v2: { scope: "44".repeat(32), nextSlot: "7",
-            lease: { treasury: Array(32).fill(71), lamports: fee, slots: "1000" }, toprfKeyCommit: "55".repeat(50), dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32) },
-        },
-      });
-    }
+    if (p === "/names/v2") return Response.json({ ok: directoryAt(dirKey, "101") });
     if (p === "/names/v2/submit") {
       submitted = JSON.parse(init.body);
       net.batches = 3;
@@ -1209,185 +1153,104 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
   assert.equal(submitted.attestation, "profile proof");
   assert.equal(approvedReq.name.v2.toprfKeyCommit, "55".repeat(50));
 
-  // Global registration never POSTs the signed record to the sequencer.
-  // Play the WASM boundary, wallet review and Solana RPC. The Rust vault
-  // test consumes a real blind evaluation and independently reads each PDA.
-  submitted = null;
-  const hash = (tag, ...data) => Buffer.from(turboshake256(Buffer.concat([Buffer.from(tag), ...data]), { D: 31, dkLen: 32 }));
-  const header = Buffer.alloc(340);
-  header[0]=1; header[1]=2; header.writeBigUInt64LE(7n,4); header.writeBigUInt64LE(1n,62); header.writeBigUInt64LE(1009n,70);
-  const record = header.toString("hex"), signature = "02";
-  const body = Buffer.from("DRGNAM02"+JSON.stringify({op:"register",record,signature,attestation:"aa"})), idx = Buffer.of(0, 0);
-  const manifest = Buffer.concat([Buffer.from("DRGNFRM2"), hash("DRGNAME/UPLOAD-PART/v1", idx, body)]);
-  const id = hash("DRGNAME/UPLOAD/v1", manifest);
-  const part = Buffer.concat([Buffer.from("DRGNFRP1"), id, idx, body]);
-  const packet = { id: id.toString("hex"), parts: [manifest.toString("hex"), part.toString("hex")] };
-  const evaluation = { committee: "55".repeat(50) };
-  const paid = [], vault = "77".repeat(32), treasury = "47".repeat(32);
-  let saved, reviews = 0, swapped = false;
+  // A scoped name that nobody answered for can go in by Solana's inbox, as it was signed. A change of a record is not offered, nor what the node refuses.
+  const offered = [], opts = { mode: "scoped_public", offerInbox: u => offered.push(u) };
+  for (const [status, error, more, count] of [[503, "busy", {}, 1], [503, "busy", { recordSeq: 2n }, 0], [400, "registration refused: KeyTaken", {}, 0]]) {
+    offered.length = 0;
+    const answers = globalThis.fetch;
+    globalThis.fetch = async (url, init) => url.endsWith("/names/v2/submit") ? (submitted = init.body, Response.json({ error }, { status })) : answers(url, init);
+    await assert.rejects(ledger.takeName("alice", { ...opts, ...more }));
+    globalThis.fetch = answers;
+    assert.deepEqual(offered.map(uploaded), Array(count).fill("DRGNAM02" + submitted));
+  }
+});
+
+test("a registration goes through Solana's inbox in its parts, for fees and rent alone, and a cut one goes on where it was", async () => {
+  const vault = "77".repeat(32), other = "47".repeat(32), upload = registrationUpload(JSON.stringify({ op: "register", record: "ab".repeat(1400), signature: "02", attestation: null }));
+  assert.equal(upload.parts.length, 3);
+  const { wallet, ledger } = played({ batches: 2 });
   wallet.network = async () => ({ ...network, vault, proved: true });
-  wallet.approveEvaluatedName = async (request, ev) => {
-    ++reviews;
-    assert.equal(ev, evaluation);
-    assert.equal(request.name.v2.expiry, "1009");
-    assert.equal(request.name.v2.toprfKeyCommit, ev.committee);
-    return { v2: { record: swapped ? "01" : record, signature, leaseUpload: packet, nameKey:"00".repeat(50), principalPin:"00".repeat(32) } };
-  };
-  const read = wallet.core.call;
-  wallet.core.call = r => r.vaultV3 ? { inboxSeq: String(paid.length), inbox: paid.length ? "88".repeat(32) : "99".repeat(32) } : read(r);
-  const payer = { publicKey: ME, sign: async tx => {
-    assert.deepEqual(saved, packet);
-    return tx.slice(0, -128) + "ab".repeat(64);
-  } };
-  const lease = { payer, treasury, lamports: 101n, slots: 1000n, save: async value => { saved = value; } };
-  const opts = { mode: "global_handle", evaluation, lease };
-  await assert.rejects(ledger.takeName("alice", { ...opts, lease: { ...lease, lamports: 100n } }), /approved lease/);
-  assert.equal(reviews, 0);
-  swapped = true;
-  await assert.rejects(ledger.takeName("alice", opts), /approved registration/);
-  assert.equal(saved,undefined);
-  swapped = false;
+  const played1 = wallet.core.call, inboxAt = n => (0x90 + n).toString(16).repeat(32), sent = [];
+  wallet.core.call = r => r.vaultV3 ? { inboxSeq: String(sent.length), inbox: inboxAt(Number(r.vaultV3.seq ?? sent.length)) } : played1(r);
+  const payer = { publicKey: ME, sign: async tx => tx.slice(0, -128) + "ab".repeat(64) }, going = { assertCurrent() {} };
   const original = { account: Solana.prototype.account, blockhash: Solana.prototype.blockhash, send: Solana.prototype.send };
   try {
     Solana.prototype.account = async () => ({ owner: address58(network.bridge), data: new Uint8Array(1) });
     Solana.prototype.blockhash = async () => base58;
     Solana.prototype.send = async tx => {
-      const b = Buffer.from(tx);
-      assert.deepEqual([...b.subarray(0, 4)], [129, 1, 0, 2]);
-      assert.equal(b[210], 4);
-      assert.deepEqual([...b.subarray(214, 218)], [0, 1, 2, 3]);
-      const data = b.subarray(218, -64);
-      assert.equal(data.length, b.readUInt16LE(212));
-      assert.equal(data[0], 2);
-      assert.equal(data.readUInt32LE(105), 3);
+      const b = Buffer.from(tx), data = b.subarray(218, -64);
+      assert.deepEqual([[...b.subarray(0, 4)], b[210], [...b.subarray(214, 218)]], [[129, 1, 0, 2], 4, [0, 1, 2, 3]]);
+      assert.deepEqual([data.length, data[0], data.readUInt32LE(105)], [b.readUInt16LE(212), 2, 3]);
+      // No lamports go in, and the rent comes back to whoever paid it.
+      assert.equal(data.readBigUInt64LE(33), 0n);
       assert.equal(data.subarray(41, 73).toString("hex"), ME);
-      assert.equal(data.subarray(73, 105).toString("hex"), treasury);
-      assert.equal(data.subarray(113).toString("hex"), packet.parts[paid.length]);
-      paid.push(data.readBigUInt64LE(33));
+      assert.equal(data.subarray(113).toString("hex"), upload.parts[sent.length]);
+      sent.push(data);
       return "confirmed";
     };
-    let active = true;
-    const duringSignature = change => ledger.takeName("alice", { ...opts, lease: {
-      ...lease, assertCurrent() { if (!active) throw new Error("page closed"); },
-      payer: { ...payer, async sign(tx) { change(this); return payer.sign(tx); } },
-    } });
-    await assert.rejects(duringSignature(() => { active = false; }), /page closed/);
-    active = true;
-    await assert.rejects(duringSignature(p => { p.publicKey = treasury; }), /Changed vault or payer/);
-    await assert.rejects(duringSignature(() => { net.state.slot = "1009"; }), /approved lease/);
-    delete net.state.slot;
-    await assert.rejects(duringSignature(() => { fee = "102"; }), /approved lease/);
-    fee = "101";
-    const initialNetwork = wallet.network;
-    await assert.rejects(duringSignature(() => {
-      wallet.network = async () => ({ ...network, vault: treasury, proved: true });
-    }), /Changed vault or payer/);
-    wallet.network = initialNetwork;
-    assert.deepEqual(paid, []);
-    const global = await ledger.takeName("alice", opts);
-    assert.equal(global.status, "unconfirmed");
-    assert.equal(global.inboxSeq, "1");
-    assert.deepEqual(paid, [101n, 0n]);
-    assert.equal(submitted, null);
-    paid.length = 0;
-    let batches = 0, alter = true;
-    const grouped = { ...payer, signAll: async txs => {
-      ++batches;
-      const all = await Promise.all(txs.map(payer.sign));
-      if (alter) all[1] = "00" + all[1].slice(2);
-      return all;
-    }};
-    const automatic = { ...opts, lease: { ...lease, payer: grouped } };
-    await assert.rejects(ledger.takeName("alice",automatic), /signed lease transaction changed/);
-    assert.deepEqual(paid, []);
+    const custody = await ledger.custody();
+    // What changes while the payer signs stops it before anything is sent.
+    let open = true;
+    const during = change => custody.enqueueRegistration(upload, { ...payer, async sign(tx) { change(this); return payer.sign(tx); } }, { assertCurrent() { if (!open) throw new Error("page closed"); } });
+    await assert.rejects(during(() => { open = false; }), /page closed/);
+    open = true;
+    await assert.rejects(during(p => { p.publicKey = other; }), /Changed vault or payer/);
+    const pinned = wallet.network;
+    await assert.rejects(during(() => { wallet.network = async () => ({ ...network, vault: other, proved: true }); }), /Changed vault or payer/);
+    wallet.network = pinned;
+    // A payer that signs all at once, and changes one.
+    let alter = true;
+    const grouped = { ...payer, signAll: async txs => { const all = await Promise.all(txs.map(payer.sign)); if (alter) all[1] = "00" + all[1].slice(2); return all; } };
+    await assert.rejects(custody.enqueueRegistration(upload, grouped, going), /signed upload changed/);
+    assert.equal(sent.length, 0);
     alter = false;
-    await ledger.takeName("alice", automatic);
-    assert.deepEqual(paid,[101n,0n]);
-    assert.equal(batches,2);
-    const resume = await ledger.custody();
-    const progress = [];
-    await assert.rejects(resume.resumeLease(packet,0,treasury,payer,() => {},() => {}), /No lease data/);
-    paid.length = 1;
-    await resume.resumeLease(packet,1,treasury,payer,() => {},async (next,entry) => progress.push([next,entry.inboxSeq]));
-    assert.deepEqual(progress,[[2,"1"]]);
-    assert.deepEqual(paid,[101n,0n]);
-    // N1 control: navigating away or switching payer during Solana.send of part 0
-    // still records next=1 via confirmed(), stops part 1, and resumes with 0 extra fee.
-    paid.length = 0;
-    let mounted = true, recordedNext = 0, recordedStart;
-    const savedSend = Solana.prototype.send;
-    Solana.prototype.send = async tx => {
-      const sig = await savedSend(tx);
-      if (paid.length === 1) mounted = false;
-      return sig;
-    };
-    await assert.rejects(ledger.takeName("alice", { ...opts, lease: {
-      ...lease,
-      assertCurrent() { if (!mounted) throw new Error("page closed"); },
-      async beforeFirst(seq) { recordedStart = seq; },
-      async confirmed(next) { recordedNext = next; },
-    } }), /Reconcile upload/);
-    Solana.prototype.send = savedSend;
-    assert.equal(recordedStart, "0");
-    assert.equal(recordedNext, 1);
-    assert.deepEqual(paid, [101n]);
-    mounted = true;
-    await resume.resumeLease(packet, recordedNext, treasury, payer, () => {}, async next => { recordedNext = next; });
-    assert.equal(recordedNext, 2);
-    assert.deepEqual(paid, [101n, 0n]);
-    // N1 control: CleanVault.leaseProgress recovers next=0/1/2 from SSQINBOX accounts,
-    // including older paid leases (> 64 entries behind head) via saved startSeq.
-    const inboxRec = payloadHex => Buffer.concat([Buffer.from("SSQINBOX"), Buffer.alloc(192), Buffer.from(payloadHex, "hex")]);
-    const origCall = wallet.core.call;
-    let inboxCount = 0n, consumedCount = 0n;
-    const inboxData = new Map();
-    wallet.core.call = (r, d) => {
-      if (r.vaultV3) {
-        const s = r.vaultV3.seq ?? inboxCount;
-        const k = s === 0n ? "99".repeat(32) : s === 1n ? "88".repeat(32) : s === 2n ? "77".repeat(32) : "66".repeat(32);
-        return { inboxSeq: String(inboxCount), consumedSeq: String(consumedCount), inbox: k };
-      }
-      return origCall(r, d);
-    };
-    Solana.prototype.account = async addr => {
-      if (addr === address58(vault)) return { owner: address58(network.bridge), data: new Uint8Array(1) };
-      if (inboxData.has(addr)) return { owner: address58(network.bridge), data: inboxData.get(addr) };
-      return null;
-    };
-    assert.deepEqual(await resume.leaseProgress(packet), { next: 0 });
-    inboxCount = 1n;
-    inboxData.set(address58("99".repeat(32)), inboxRec(packet.parts[0]));
-    assert.deepEqual(await resume.leaseProgress(packet), { next: 1, manifestSeq: "0" });
-    // After 70+ (500) foreign inbox entries past the manifest, fallback scan misses it,
-    // while saved startSeq=0n finds it directly; foreign payload is absent; missing unconsumed is uncertain.
-    inboxCount = 500n;
-    inboxData.set(address58("77".repeat(32)), inboxRec("00".repeat(40)));
-    assert.deepEqual(await resume.leaseProgress(packet), { next: 0 });
-    assert.deepEqual(await resume.leaseProgress(packet, 0n), { next: 1, manifestSeq: "0" });
-    assert.deepEqual(await resume.leaseProgress(packet, 2n), { next: 0, absent: true });
-    assert.deepEqual(await resume.leaseProgress(packet, 3n), { next: 0 });
-    assert.deepEqual(await resume.leaseProgress(packet, 500n), { next: 0 });
-    // O1 control: consumed inbox entry 0 closed by sweep (account absent, consumedSeq=1)
-    // is reported as consumed (not absent) so the user is never invited to pay twice.
-    inboxData.delete(address58("99".repeat(32)));
-    consumedCount = 1n;
-    const closed = await resume.leaseProgress(packet, 0n);
-    assert.deepEqual(closed, { next: 1, manifestSeq: "0", consumed: true });
-    assert.ok(!closed.absent);
-    consumedCount = 0n;
-    inboxData.set(address58("99".repeat(32)), inboxRec(packet.parts[0]));
-    inboxCount = 2n;
-    inboxData.set(address58("88".repeat(32)), inboxRec(packet.parts[1]));
-    assert.deepEqual(await resume.leaseProgress(packet, 0n), { next: 2, manifestSeq: "0" });
-    wallet.core.call = origCall;
-    Solana.prototype.account = async () => ({ owner: address58(network.bridge), data: new Uint8Array(1) });
-    packet.parts[1] += "00";
-    await assert.rejects(ledger.takeName("alice", opts), /Invalid directory lease upload/);
-    assert.equal(paid.length, 2);
+    assert.equal((await custody.enqueueRegistration(upload, grouped, going)).inboxSeq, "2");
+    assert.equal(sent.length, 3);
+
+    // The page closes when the first part is there. Where it was is told, and the others go in later.
+    sent.length = 0;
+    const send = Solana.prototype.send, told = [];
+    Solana.prototype.send = async tx => { const s = await send(tx); open = false; return s; };
+    await assert.rejects(custody.enqueueRegistration(upload, payer, { assertCurrent() { if (!open) throw new Error("page closed"); },
+      async beforeFirst(seq) { told.push("from " + seq); }, async confirmed(next) { told.push(next); } }), /Reconcile upload/);
+    Solana.prototype.send = send;
+    assert.deepEqual([told, sent.length], [["from 0", 1], 1]);
+    await assert.rejects(custody.resumeUpload(upload, 0, payer, () => {}, async () => {}), /No part is left/);
+    await custody.resumeUpload(upload, 1, payer, () => {}, async (next, entry) => { told.push([next, entry.inboxSeq]); });
+    assert.deepEqual([told.slice(2), sent.length], [[[2, "1"], [3, "2"]], 3]);
+
+    // How far an upload is, by what is in the inbox.
+    const entry = payload => Buffer.concat([Buffer.from("SSQINBOX"), Buffer.alloc(192), Buffer.from(payload, "hex")]), there = new Map();
+    let count = 0, taken = 0;
+    wallet.core.call = r => r.vaultV3 ? { inboxSeq: String(count), consumedSeq: String(taken), inbox: inboxAt(Math.min(Number(r.vaultV3.seq ?? count), 9)) } : played1(r);
+    Solana.prototype.account = async a => a === address58(vault) ? { owner: address58(network.bridge), data: new Uint8Array(1) } : there.has(a) ? { owner: address58(network.bridge), data: there.get(a) } : null;
+    const put = (n, payload) => there.set(address58(inboxAt(n)), entry(payload)), at = from => custody.uploadProgress(upload, from);
+    assert.deepEqual(await at(), { next: 0 });
+    count = 1; put(0, upload.parts[0]);
+    assert.deepEqual(await at(), { next: 1, manifestSeq: "0" });
+    // Behind five hundred entries of others only the place that was kept finds it.
+    count = 500; put(2, "00".repeat(40));
+    assert.deepEqual([await at(), await at(0n), await at(2n), await at(3n), await at(500n)], [{ next: 0 }, { next: 1, manifestSeq: "0" }, { next: 0, absent: true }, { next: 0 }, { next: 0 }]);
+    // An entry that a batch took in is closed, and is not one that never came.
+    there.delete(address58(inboxAt(0))); taken = 1;
+    assert.deepEqual(await at(0n), { next: 1, manifestSeq: "0", consumed: true });
+    taken = 0; put(0, upload.parts[0]); put(1, upload.parts[1]); put(2, upload.parts[2]);
+    assert.deepEqual(await at(0n), { next: 3, manifestSeq: "0" });
+
+    // An upload that is not what it goes by is not signed for.
+    let signed = 0;
+    const counting = { ...payer, sign: async tx => { signed++; return payer.sign(tx); } };
+    for (const parts of [upload.parts.with(1, upload.parts[1] + "00"), [upload.parts[0], upload.parts[2], upload.parts[1]], upload.parts.slice(0, 2)])
+      await assert.rejects(custody.enqueueRegistration({ id: upload.id, parts }, counting, going), /Invalid directory upload/);
+    await assert.rejects(custody.enqueueRegistration({ ...upload, id: "00".repeat(32) }, counting, going), /Invalid directory upload/);
+    // Nor one whose parts all agree on a name that is not of its manifest.
+    const lie = "00".repeat(32);
+    await assert.rejects(custody.enqueueRegistration({ id: lie, parts: upload.parts.map(p => p.replace(upload.id, lie)) }, counting, going), /Invalid directory upload/);
+    assert.equal(signed, 0);
   } finally { Object.assign(Solana.prototype, original); }
 });
 
-test("takeName v2 accepts multi-segment SDSI paths and dotted/prefixed web handles while v1 stays strict", async () => {
+test("takeName reads scoped paths and web handles by their own rules, and a bare handle by the strictest", async () => {
   assert.throws(() => named("org/pay"), /3 to 63/);
   assert.throws(() => named("alice.bsky.social"), /3 to 63/);
   assert.deepEqual(namedV2("@org/pay", { mode: "scoped_public" }), { name: "org/pay" });
@@ -1425,15 +1288,7 @@ test("takeName v2 accepts multi-segment SDSI paths and dotted/prefixed web handl
   const baseFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     const p = new URL(url).pathname;
-    if (p === "/names/v2") {
-      return Response.json({
-        ok: {
-          account: null, key_hex: dirKey, root_hex: "", letters_chain_hex: "", letters: "0", names: 0, private: false, studio_hex: "", doors_hex: "",
-          v2: { scope: "44".repeat(32), nextSlot: "7",
-            lease: { treasury: Array(32).fill(71), lamports: "101", slots: "1000" }, toprfKeyCommit: "55".repeat(50), dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32) },
-        },
-      });
-    }
+    if (p === "/names/v2") return Response.json({ ok: directoryAt(dirKey, "101") });
     if (p === "/names/v2/submit") {
       net.batches++;
       return Response.json({ ok: { seq: net.batches - 1, promised: true } });
@@ -1441,7 +1296,7 @@ test("takeName v2 accepts multi-segment SDSI paths and dotted/prefixed web handl
     return baseFetch(url, init);
   };
   const ledger = new Ledger(wallet, { find: async () => null });
-  await assert.rejects(async () => ledger.takeName("@org/pay"), /3 to 63/);
+  await assert.rejects(async () => ledger.takeName("@org/pay", { mode: "global_handle" }), /3 to 63/);
   const scoped = await ledger.takeName("@org/pay", { mode: "scoped_public" });
   assert.match(scoped.detail, /@1{64}\/org\/pay/);
   await ledger.takeName("@org/agent", { mode: "scoped_secret", salt: "42".repeat(32) });
@@ -1536,7 +1391,7 @@ test("mergeNotes preserves gated cleanliness, waits past cached /state, stops cl
         ...holdings.filter(x => !x.spent),
         { commitment: cm, leafIndex: String(10 + seqCounter), asset: n0.asset, amount: String(BigInt(n0.amount) + BigInt(n1.amount)), spent: false },
       ];
-      return { spend: nf, nullifier: nf, change: { commitment: cm }, admission: req.shieldedRenew.gate ? "ad" : undefined };
+      return { spend: nf, nullifier: nf, payout: { commitment: cm }, change: { commitment: "0a".repeat(32) }, admission: req.shieldedRenew.gate ? "ad" : undefined };
     }
     if (req.shieldedExit) {
       const avail = holdings.filter(x => !x.spent && x.asset === "0" && !req.shieldedExit.avoid?.includes(x.nullifier)).sort((a, b) => (BigInt(a.amount) < BigInt(b.amount) ? 1 : -1));
@@ -1566,6 +1421,7 @@ test("mergeNotes preserves gated cleanliness, waits past cached /state, stops cl
   const merged = await ledger.mergeNotes("0", 1);
   assert.equal(merged.status, "done");
   assert.equal(renews.length, 1);
+  assert.deepEqual([renews[0].kept.commitment, renews[0].rest.commitment], ["f1".repeat(32), "0a".repeat(32)], "the merged note, and a second record as every renewal has");
   assert.equal(renews[0].admission, "ad", "gated merge must carry credential admission so merged note stays clean");
   assert.ok(approved[0].shieldedRenew.gate, "shieldedRenew must request gate on gated pool");
   assert.deepEqual(approved[0].shieldedRenew.avoid, ["ee".repeat(32)]);
@@ -1890,42 +1746,35 @@ test("a confirmed SOL deposit without verified credit retains its signature and 
   assert.deepEqual([sends, last.signature, last.status], [1, "deposited", "unconfirmed"]);
 });
 
-
-
-test("takeName v2 global_handle pays directly from Solana² L2 balance via What::DirectoryLease without window.solana", async () => {
+test("a handle is leased from the Solana² balance, in the transaction that registers it", async () => {
   const dirKey = "ab".repeat(32), treasury = "47".repeat(32), committee = "55".repeat(50), statement = "ef".repeat(50), ownerPin = "11".repeat(32);
   const net = {
     batches: 2,
     state: { venueProofs: [{ venue: "directoryV2", address: dirKey, proofMode: "l1_proof" }] },
   };
   const { wallet, store } = played(net);
-  let balance = "9000000", quoteLamports = "1000000", submitError = null, changeObj = null, isBound = true;
+  let balance = "9000000", quoteLamports = "1000000", submitError = null, changeObj = null;
   let foundResult = { name: "alice", account: HERE, solana: ME, owner: ownerPin, changes: "1", petname: null, warning: null };
   const updateCalls = [], submitted = [], offered = [];
+  let last;
   wallet.network = async () => ({ ...network, oneTime: true, proved: true });
   wallet.directoryQuote = async () => ({
     committee, total: 3, threshold: 2, nextSlot: "7", slot: "9",
-    web: false, treasury, lamports: quoteLamports, slots: "1000", graceSlots: "24", bound: isBound,
+    web: false, treasury, lamports: quoteLamports, slots: "1000", graceSlots: "24",
   });
   const baseCall = wallet.core.call;
   wallet.core.call = r => r.verifyAccount ? { mine: true, held: null, plain: false, nonce: "3", commitment: h(50), under: h(32), lamports: balance } : baseCall(r);
-  const hash = (tag, ...data) => Buffer.from(turboshake256(Buffer.concat([Buffer.from(tag), ...data]), { D: 31, dkLen: 32 }));
   const header = Buffer.alloc(340);
   header[0] = 1; header[1] = 2; header.writeBigUInt64LE(7n, 4); header.writeBigUInt64LE(1n, 62); header.writeBigUInt64LE(1009n, 70);
   header.fill(0x11, 78, 110);
   const record = header.toString("hex"), signature = "02", attestation = "aa".repeat(16);
-  const body = Buffer.from("DRGNAM02" + JSON.stringify({ op: "register", record, signature, attestation })), idx = Buffer.of(0, 0);
-  const manifest = Buffer.concat([Buffer.from("DRGNFRM2"), hash("DRGNAME/UPLOAD-PART/v1", idx, body)]);
-  const id = hash("DRGNAME/UPLOAD/v1", manifest);
-  const part = Buffer.concat([Buffer.from("DRGNFRP1"), id, idx, body]);
-  const leaseUpload = { id: id.toString("hex"), parts: [manifest.toString("hex"), part.toString("hex")] };
   wallet.approveEvaluatedName = async (request, ev) => {
     assert.equal(ev.committee, committee);
     assert.equal(request.name.v2.expiry, "1009");
     assert.equal(request.name.v2.toprfKeyCommit, committee);
     return {
       v2: {
-        record, signature, attestation, statement, leaseUpload,
+        record, signature, attestation, statement,
         nameKey: "00".repeat(50), principalPin: ownerPin,
       },
     };
@@ -1944,22 +1793,10 @@ test("takeName v2 global_handle pays directly from Solana² L2 balance via What:
   const baseFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     const p = new URL(url).pathname;
-    if (p === "/names/v2") {
-      return Response.json({
-        ok: {
-          account: null, key_hex: dirKey, root_hex: "", letters_chain_hex: "", letters: "0", names: 0, private: false, studio_hex: "", doors_hex: "",
-          ...(isBound ? { boundFrame: { directory: "01".repeat(32), meta: "02".repeat(32), studio: "03".repeat(32), doors: "04".repeat(32), config: "05".repeat(32), authority: "06".repeat(32), dirAuthority: "07".repeat(32), credShape: "08".repeat(32), editPin: "09".repeat(32), gatePin: "0a".repeat(32), studioPin: "0b".repeat(32), mailRoot: "00".repeat(32), v2Chain: "0c".repeat(32), liveCount: "0", nextFree: "1", metaSlot: "9", mailCount: "0", graceSlots: "24" } } : {}),
-          v2: {
-            scope: "44".repeat(32), nextSlot: "7",
-            lease: { treasury: Array(32).fill(0x47), lamports: "1000000", slots: "1000", graceSlots: "24" },
-            toprfKeyCommit: committee, dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32),
-          },
-        },
-      });
-    }
+    if (p === "/names/v2") return Response.json({ ok: directoryAt(dirKey, "1000000", committee) });
     if (p === "/names/v2/submit") {
       const parsed = JSON.parse(init.body);
-      submitted.push(parsed);
+      submitted.push(parsed); last = init.body;
       if (submitError) return submitError();
       net.batches++;
       return Response.json({ ok: { seq: net.batches - 1, promised: true } });
@@ -1997,30 +1834,22 @@ test("takeName v2 global_handle pays directly from Solana² L2 balance via What:
   assert.deepEqual(submitted.at(-1).lease_payment.change, { next: "dd".repeat(32), auth: "ee".repeat(32) });
   changeObj = null;
 
-  // 3. P1 refusal (KeyTaken): rejects cleanly, never remembers handle, does NOT offer L1 inbox.
+  // 3. P1 refusal (KeyTaken): rejects cleanly, never remembers handle, and offers no other way.
   submitError = () => Response.json({ error: "registration refused: KeyTaken" }, { status: 400 });
   await assert.rejects(ledger.takeName("taken", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) }), /KeyTaken/);
   assert.ok(!store.get("names").includes("taken"));
   assert.equal(offered.length, 0);
 
-  // 4. W2 on bound network: L1 opts.lease is refused, and unanswered direct submit NEVER calls offerInbox!
-  await assert.rejects(
-    ledger.takeName("l1lease", { mode: "global_handle", evaluation, lease: { payer: { publicKey: ME, sign: async t => t }, treasury, lamports: 1_000_000n, slots: 1000n, save: async () => {} } }),
-    /inbox lease uploads are disabled/,
-  );
-  submitError = () => Response.json({ error: "sequencer overloaded" }, { status: 503 });
-  await assert.rejects(
-    ledger.takeName("carol", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) }),
-    /Look the name up first; if it is not yours, send again/,
-  );
-  assert.equal(offered.length, 0, "bound network must never offer L1 inbox fallback for leases");
-
-  // 4b. Non-bound legacy directory still offers validated leaseUpload on 503.
-  isBound = false;
-  await assert.rejects(ledger.takeName("carol", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) }));
-  assert.equal(offered.length, 1);
-  assert.equal(offered[0].id, leaseUpload.id);
-  isBound = true;
+  // 4. Not taken, or not answered: the same signed operation, with its payment in it, is offered for Solana's inbox, and the user is told to look first.
+  for (const lost of [() => Response.json({ error: "sequencer overloaded" }, { status: 503 }), () => { throw new TypeError("fetch failed"); }]) {
+    submitError = lost; offered.length = 0;
+    const before = submitted.length;
+    await assert.rejects(ledger.takeName("carol", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) }), /Look the name up first; if it is not yours, send again/);
+    assert.equal(submitted.length, before + 1, "it is not sent again by itself");
+    assert.deepEqual(offered.map(uploaded), ["DRGNAM02" + last]);
+    assert.equal(JSON.parse(last).lease_payment.payer, HERE);
+    assert.equal((await ledger.activity()).at(0).status, "unconfirmed");
+  }
   submitError = null;
 
   // 5. W4 controls: missing/failed lookup returns "sent, not yet seen in the directory" without remembering; different owner throws!
@@ -2041,6 +1870,70 @@ test("takeName v2 global_handle pays directly from Solana² L2 balance via What:
   balance = "9000000";
   quoteLamports = "2000000";
   await assert.rejects(ledger.takeName("drift", { mode: "global_handle", evaluation }), /certified directory terms changed/);
+});
+
+test("a payment to a name is a private note: the payee's record is kept and the payer's change is the rest", async () => {
+  const PAYMENT = "a7".repeat(1584), OWNER = "11".repeat(32), POOL = h(32), alice = { name: "alice", account: HERE, solana: ME, payment: PAYMENT, owner: OWNER, changes: "1", petname: null, warning: null };
+  /** A payer with one private note of each of `sol` and a public account, who finds `now` under the name. */
+  const setting = (sol, now = alice) => {
+    const { net, wallet, make, done } = network1(), { party, store } = wallet("ana", ANA), did = [], sent = [];
+    const note = (cm, amount) => ({ commitment: cm.repeat(32), leafIndex: "0", asset: "0", amount: String(amount), spent: false }), notes = sol.map((n, i) => note("d" + i, n));
+    const leaves = notes.map(x => x.commitment), spent = [];
+    net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+    net.state = { of: { account: POOL, asset: "7", leaves, spent, records: [] } };
+    party.holdings = async () => structuredClone(notes);
+    const signs = party.approve;
+    party.approve = async req => {
+      const [kind, x] = Object.entries(req)[0];
+      did.push([kind, x]);
+      if (kind === "update") return { ...await signs(req), paid: { amount: String(x.lamports), owner: h(32), salt: h(24), record: { commitment: "50".repeat(32), ciphertext: "00", body: "00" } } };
+      assert.equal(kind, "shieldedPay");
+      return { spend: "ab", nullifier: "e1".repeat(32), payout: { commitment: "b1".repeat(32) }, change: { commitment: "b2".repeat(32) } };
+    };
+    net.takes = a => {
+      sent.push([a.kind, a]);
+      const amount = Number(a.notes[0].amount);
+      notes.push(note("50", amount)); leaves.push("50".repeat(32));
+      return { seq: done(net.signed, amount) };
+    };
+    const node = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (!url.endsWith("/renew")) return node(url, init);
+      const body = JSON.parse(init.body);
+      sent.push(["renew", body]); make([]);
+      spent.push("e1".repeat(32)); leaves.push(body.kept.commitment, body.rest.commitment);
+      return Response.json({ ok: {} });
+    };
+    return { ledger: new Ledger(party, { find: async () => structuredClone(now) }), did, sent, store };
+  };
+
+  // Enough private notes: one spend, and nothing of the public account moves.
+  let s = setting([3_000_000]);
+  const e = await s.ledger.pay(alice, 2_000_000n);
+  assert.deepEqual([e.status, e.title, e.moved], ["done", "Sent to @alice", undefined]);
+  assert.deepEqual(s.did.map(([k]) => k), ["shieldedPay"]);
+  const asked = s.did[0][1];
+  assert.deepEqual([asked.to, asked.name, asked.lamports, asked.avoid, asked.of.account], [PAYMENT, "alice", 2_000_000n, [], POOL]);
+  assert.deepEqual(s.sent, [["renew", { spend: "ab", kept: { commitment: "b1".repeat(32) }, rest: { commitment: "b2".repeat(32) } }]]);
+  assert.ok(!JSON.stringify(s.sent).includes(PAYMENT) && !JSON.stringify(s.sent).includes("alice"), "the node is not told whom");
+
+  // What the private balance lacks goes in first, and no more than that.
+  s = setting([500_000]);
+  const more = await s.ledger.pay(alice, 2_000_000n);
+  assert.deepEqual(s.did.map(([k, x]) => [k, String(x.lamports)]), [["update", "1500000"], ["shieldedPay", "2000000"]]);
+  assert.deepEqual(s.did[0][1].what, { shield: { account: POOL } });
+  assert.deepEqual(s.sent.map(([k]) => k), ["shield", "renew"]);
+  assert.equal(more.moved, String(-(1_500_000n + BigInt(s.did[0][1].fee))));
+
+  // Whoever has the name now is not who was shown, or is paid elsewhere, or not at all: nothing is approved, and nothing is sent.
+  for (const now of [{ ...alice, owner: "99".repeat(32) }, { ...alice, payment: "a8".repeat(1584) }, { ...alice, payment: null }, null, { ...alice, warning: "This name has another owner." }]) {
+    s = setting([3_000_000], now);
+    await assert.rejects(s.ledger.pay(alice, 2_000_000n), now?.warning ? /another owner/ : /has changed since you looked/);
+    assert.deepEqual([s.did, s.sent], [[], []]);
+  }
+  s = setting([3_000_000]);
+  await assert.rejects(s.ledger.pay(alice, 0n), /Enter an amount/);
+  assert.deepEqual(s.did, []);
 });
 
 test("overview and checkLinks ask for open links without waiting for a slow Solana RPC", async () => {

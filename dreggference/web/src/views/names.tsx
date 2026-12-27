@@ -4,9 +4,9 @@ import { For, type JSX, Match, Show, Switch, createResource, createSignal, onCle
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { concat, hex, unhex } from "../../wallet-ext/src/wire";
-import { Node, behindRelays } from "../../wallet-ext/src/node";
-import { type Letter, namedV2 } from "../../wallet-ext/src/ledger";
-import type { Enqueued, LeaseUpload } from "../../wallet-ext/src/custody";
+import { Node } from "../../wallet-ext/src/node";
+import { namedV2 } from "../../wallet-ext/src/ledger";
+import type { Enqueued, Upload } from "../../wallet-ext/src/custody";
 import type { DirectoryQuote } from "../../wallet-ext/src/name-registration";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, units } from "../format";
@@ -55,7 +55,7 @@ export function Who(p: { session: Session; of: Somebody; changed: () => void; de
   </div>;
 }
 
-type Recovery = { vault: string; secret?: string; upload?: LeaseUpload; startSeq?: string; next?: number; last?: Enqueued; payer?: string; fee?: string; treasury?: string };
+type Recovery = { vault: string; secret?: string; upload?: Upload; startSeq?: string; next?: number; last?: Enqueued; payer?: string };
 
 function registrationKind(text: string) {
   const value = text.trim().toLowerCase();
@@ -70,7 +70,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
   const { session } = p, [name, setName] = createSignal(""), names = () => session.view()?.names ?? [];
   const [challenge, setChallenge] = createSignal(""), [progress, setProgress] = createSignal("");
   const [saved, setSaved] = createSignal<Recovery[]>([]);
-  const [alternative, setAlternative] = createSignal<{ upload: LeaseUpload; vault: string; lease?: { treasury: string; lamports: bigint; slots: bigint } }>();
+  const [alternative, setAlternative] = createSignal<{ upload: Upload; vault: string }>();
   let active = true, resume: ((ok: boolean) => void) | undefined;
   onCleanup(() => { active = false; resume?.(false); });
   const [price, { refetch }] = createResource(
@@ -92,7 +92,6 @@ export function YourName(p: { chain: Chain; session: Session }) {
   const mode = () => registrationKind(name()), bare = () => mode() === "global_handle";
   const label = () => (bare() ? "@" + name().trim().replace(/^@/,"") : name().trim());
   const ready = () => bare() ? !!quote() && quote()!.lamports !== "0" : mode() !== "web_attested" || !!quote()?.web;
-  const isBound = () => quote()?.bound === true;
   const persist = async (target: ReturnType<Session["ledger"]>, record: Recovery, guard?: () => void) => {
     guard?.();
     const store = target.wallet.lists();
@@ -117,68 +116,44 @@ export function YourName(p: { chain: Chain; session: Session }) {
     };
     const custody = await l.custody();
     current();
-    if (packet?.upload && packet.next && packet.treasury && packet.vault === n.vault && packet.payer === payer.publicKey) {
-      await custody.resumeLease(packet.upload,packet.next,packet.treasury,payer,current,(next,last) => persist(l,{...packet,next,last}));
-    } else if (packet?.upload && !packet.next && packet.treasury && packet.vault === n.vault && packet.payer === payer.publicKey) {
-      const found = await custody.leaseProgress(packet.upload, packet.startSeq !== undefined ? BigInt(packet.startSeq) : undefined);
-      if (found.consumed) {
-        const next = Math.max(1, found.next);
+    if (packet?.upload && packet.vault === n.vault && packet.payer === payer.publicKey) {
+      let next = packet.next;
+      if (!next) {
+        const found = await custody.uploadProgress(packet.upload, packet.startSeq !== undefined ? BigInt(packet.startSeq) : undefined);
+        if (found.next === 0 && !found.consumed) throw new Error("The first part of this upload is not in the inbox. Look the name up, then register again.");
+        next = Math.max(1, found.next);
         await persist(l, { ...packet, next, ...(found.manifestSeq ? { last: { inbox: "", inboxSeq: found.manifestSeq, signature: "" } } : {}) });
-        return "Entry " + packet.startSeq + " was taken in by a settled batch, and its record is closed. It may be your lease. Look the name up; do not pay again. If data parts are still missing, resume below (closed parts are not visible; resending sends data parts only and costs fees and rent only).";
+        if (next >= packet.upload.parts.length) return "All parts are in the Solana inbox. The batch that takes the last one in says what came of it.";
       }
-      if (found.next === 0) throw new Error(packet.startSeq !== undefined
-        ? (found.outsideWindow ? "Inbox entry " + packet.startSeq + " is older than the 35-entry relay window."
-          : found.absent ? "Manifest did not land at inbox entry " + packet.startSeq + "."
-          : "Inbox entry " + packet.startSeq + " is not confirmed yet. Check again before paying twice.")
-        : "Manifest not among the last 64 entries. Check again before paying twice.");
-      const updated: Recovery = {
-        ...packet,
-        next: found.next,
-        ...(found.manifestSeq ? { last: { inbox: "", inboxSeq: found.manifestSeq, signature: "" } } : {}),
-      };
-      await persist(l,updated);
-      if (found.next >= packet.upload.parts.length) return "All parts are already in the Solana inbox. Directory execution is still unconfirmed.";
-      await custody.resumeLease(packet.upload,found.next,packet.treasury,payer,current,(next,last) => persist(l,{...updated,next,last}));
+      await custody.resumeUpload(packet.upload, next, payer, current, (next, last) => persist(l, { ...packet, next, last }));
     } else if (!packet && offer?.vault === n.vault) {
-      if (offer.lease) {
-        let pending: Recovery = { vault: n.vault, payer: payer.publicKey, treasury: offer.lease.treasury, fee: String(offer.lease.lamports), upload: offer.upload };
-        await persist(l, pending, current);
-        await custody.enqueueLease(offer.upload, offer.lease, payer, {
-          assertCurrent: current,
-          refresh: async () => {},
-          beforeFirst(inboxSeq) { pending = { ...pending, startSeq: inboxSeq }; return persist(l, pending, current); },
-          confirmed(next, last) { return persist(l, { ...pending, next, last }); },
-        });
-      } else {
-        await custody.enqueueRegistration(offer.upload, payer, current);
-      }
+      let pending: Recovery = { vault: n.vault, payer: payer.publicKey, upload: offer.upload };
+      await persist(l, pending, current);
+      await custody.enqueueRegistration(offer.upload, payer, {
+        assertCurrent: current,
+        beforeFirst(inboxSeq) { pending = { ...pending, startSeq: inboxSeq }; return persist(l, pending, current); },
+        confirmed(next, last) { return persist(l, { ...pending, next, last }); },
+      });
       setAlternative(undefined);
     } else throw new Error("Use the original network and payer.");
     return "Sent to the Solana inbox. Directory execution is still unconfirmed.";
   });
   const run = doing(async () => {
-    const raw = name().trim(), kind = mode(), q = quote(), bound = q?.bound === true;
+    const raw = name().trim(), kind = mode(), q = quote();
     const l = session.ledger(), net = p.chain.network();
     if (!net || !raw) throw new Error("Enter a name first.");
     const current = () => {
       if (!active || net !== p.chain.network() || session.ledger() !== l)
         throw new Error("The network or wallet changed.");
     };
-    const offerInbox = bound ? undefined : (upload: LeaseUpload) => {
-      current();
-      setAlternative({
-        upload,
-        vault: net.vault,
-        ...(kind === "global_handle" && q ? { lease: { treasury: q.treasury, lamports: BigInt(q.lamports), slots: BigInt(q.slots) } } : {}),
-      });
-    };
+    const offerInbox = (upload: Upload) => { current(); setAlternative({ upload, vault: net.vault }); };
     setAlternative(undefined);
     try {
-      if (kind === "scoped_public") return await session.act(x => x.takeName(raw, { mode: kind, ...(offerInbox ? { offerInbox } : {}) }));
+      if (kind === "scoped_public") return await session.act(x => x.takeName(raw, { mode: kind, offerInbox }));
       if (kind === "scoped_secret") {
         const path = namedV2(raw.slice(7),{mode:kind}).name, salt = hex(crypto.getRandomValues(new Uint8Array(32)));
         await persist(l,{ vault: net.vault, secret: "secret:" + salt + "/" + path },current);
-        return await session.act(x => x.takeName(path, { mode: kind, salt, ...(offerInbox ? { offerInbox } : {}) }));
+        return await session.act(x => x.takeName(path, { mode: kind, salt, offerInbox }));
       }
       if (!q) throw new Error("No verified registration terms are available.");
       const { name: handle, origin } = namedV2(raw,{mode:kind});
@@ -187,7 +162,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
       if (kind === "web_attested") {
         if (!origin || !q.web) throw new Error("This network cannot verify that profile.");
         return await session.act(x => x.takeName(handle, {
-          mode: kind, evaluation, ...(offerInbox ? { offerInbox } : {}),
+          mode: kind, evaluation, offerInbox,
           async proveWeb(text,_record,tag) {
             current();
             if (!tag) throw new Error("Missing profile tag.");
@@ -201,34 +176,24 @@ export function YourName(p: { chain: Chain; session: Session }) {
           },
         }));
       }
-      const entry = await session.act(x => x.takeName(handle, { mode: kind, evaluation, ...(offerInbox ? { offerInbox } : {}) }));
+      const entry = await session.act(x => x.takeName(handle, { mode: kind, evaluation, offerInbox }));
       setName("");
       return entry;
     } finally { resume = undefined; setChallenge(""); setProgress(""); }
   });
-  const legacy = doing(async () => {
-    const loc = parseNameLocator(label());
-    if (loc.kind !== "GlobalHandle") throw new Error("Choose a bare payment name.");
-    await session.act(x => x.takeName(loc.handle));
-    setName(""); return "It is yours.";
-  });
-  const busy = () => run.state().is === "busy" || legacy.state().is === "busy" || inbox.state().is === "busy";
+  const busy = () => run.state().is === "busy" || inbox.state().is === "busy";
   return <Panel title={names().length ? "Your name" : "Take a name"} note="Register a name for this wallet.">
-    <Show when={names().length}><ul class="rows"><For each={names()}>{n => <li><strong>@{n}</strong><div><small>Pays into this account</small></div></li>}</For></ul></Show>
+    <Show when={names().length}><ul class="rows"><For each={names()}>{n => <li><strong>@{n}</strong><div><small>Private payments to it are notes of this wallet</small></div></li>}</For></ul></Show>
     <div class="form">
       <fieldset disabled={busy()}>
-        <Field name={names().length ? "Another name" : "Name"} value={name()} set={v => { setName(v); run.clear(); legacy.clear(); inbox.clear(); setAlternative(undefined); }}
+        <Field name={names().length ? "Another name" : "Name"} value={name()} set={v => { setName(v); run.clear(); inbox.clear(); setAlternative(undefined); }}
           placeholder="@alice" help="Try @alice, @org/pay, secret:inbox, github:alice, alice.bsky.social or your domain." />
       </fieldset>
       <Switch>
         <Match when={bare() && ready()}>
-          <p><strong>{sol(quote()!.lamports)}</strong> for up to {count(BigInt(quote()!.slots))} ledger slots{BigInt(quote()!.graceSlots ?? "0") > 0n ? ` (plus ${count(BigInt(quote()!.graceSlots ?? "0"))} grace slots to renew)` : ""}. Paid directly from your Solana² account balance.</p>
+          <p><strong>{sol(quote()!.lamports)}</strong> for up to {count(BigInt(quote()!.slots))} ledger slots{BigInt(quote()!.graceSlots) > 0n ? ` (plus ${count(BigInt(quote()!.graceSlots))} grace slots to renew)` : ""}. Paid directly from your Solana² account balance.</p>
           <p class="fine">Paying this global handle lease from your public Solana² account permanently links that public account to {name().trim() ? label() : "@name"} in the batch.</p>
-          <Show when={isBound()} fallback={
-            <p class="fine">Direct Solana² registration charges nothing if somebody else took {name().trim() ? label() : "the name"} first. If you instead use the optional Solana L1 forced-inbox fallback, that transaction pays on enqueue even if another registration arrives first.</p>
-          }>
-            <p class="fine">Direct Solana² registration charges nothing if somebody else took {name().trim() ? label() : "the name"} first. If a submission goes unanswered, look the name up first and send again if it is not yours; your payment nonce lets it run once.</p>
-          </Show>
+          <p class="fine">Registration charges nothing if somebody else took {name().trim() ? label() : "the name"} first. If a submission goes unanswered, look the name up first and send again if it is not yours; your payment nonce lets it run once.</p>
         </Match>
         <Match when={mode() === "scoped_public"}><p>This path belongs to your wallet’s public key. Share the full owner path after registration. No global lease fee.</p></Match>
         <Match when={mode() === "scoped_secret"}><p>Your wallet saves a private link. Anyone with the link can read the record. No global lease fee.</p></Match>
@@ -245,36 +210,32 @@ export function YourName(p: { chain: Chain; session: Session }) {
       </>}</Show>
       <Go of={run} name={mode() === "scoped_secret" ? "Create private link" : "Register " + (name().trim() ? label() : "a name")}
         disabled={!name().trim() || !ready() || busy()} busy={progress() || "Registering…"} />
-      <Show when={!isBound() && alternative()}>
-        <p>{alternative()!.lease ? "The node did not confirm this registration. Check the directory and your Solana² balance first. The optional Solana L1 forced-inbox fallback pays the lease on enqueue even if your registration already ran or another arrives first, plus Solana fees and inbox rent." : "The node did not confirm this registration. Sending the signed record through Solana costs transaction fees and inbox rent."}</p>
+      <Show when={alternative()}>
+        <p>The node did not confirm this registration. Look the name up first. The same signed registration can go through Solana's inbox: that costs Solana fees and refundable rent, and it runs once, whichever way it arrives.</p>
         <button type="button" disabled={busy()} onClick={() => { setResuming(undefined); void inbox.start(); }}>Use the Solana inbox</button>
       </Show>
       <Outcome of={inbox} />
-      <Show when={bare() && !ready() && directoryWrite(p.chain, "directory")}>
-        <div class="fine">A separate payment name is available in the original address book. It does not reserve a directory lease.</div>
-        <Go of={legacy} name="Take it" disabled={busy()} busy="Waiting for a batch…" quiet />
-      </Show>
     </div>
     <Show when={saved().length}>
-      <details><summary>Saved links and lease recovery</summary>
-        <p class="fine">Saved before submission. Check the directory and inbox before using a link or retrying a payment.</p>
+      <details><summary>Saved links and uploads</summary>
+        <p class="fine">Saved before submission. Look a name up before you send it again.</p>
         <For each={saved()}>{packet => <div>
           <Show when={packet.secret}>{text => <Copy text={text()} what="private link" />}</Show>
           <Show when={packet.upload}>{upload => <>
             <Copy text={upload().id} what="inbox upload ID" />
             <Show when={packet.next && packet.next < upload().parts.length}>
-              <p>{packet.next} of {upload().parts.length} transactions confirmed here. Resuming sends only data parts and costs fees and rent.</p>
-              <button type="button" disabled={busy()} onClick={() => { setResuming(packet); void inbox.start(); }}>Resume without paying the lease again</button>
+              <p>{packet.next} of {upload().parts.length} transactions confirmed here. Resuming sends the others, for fees and rent.</p>
+              <button type="button" disabled={busy()} onClick={() => { setResuming(packet); void inbox.start(); }}>Resume</button>
             </Show>
-            <Show when={!packet.next && packet.treasury}>
-              <p>Payment confirmation was not recorded here. Check the Solana inbox before paying again.</p>
+            <Show when={!packet.next}>
+              <p>No part is known to have arrived.</p>
               <button type="button" disabled={busy()} onClick={() => { setResuming(packet); void inbox.start(); }}>Check inbox and resume</button>
             </Show>
             <Show when={packet.last}>{e => <p>Last confirmed inbox entry {e().inboxSeq}</p>}</Show>
             <button type="button" onClick={() => {
               const a = document.createElement("a");
               a.href = URL.createObjectURL(new Blob([JSON.stringify({vault:packet.vault,...upload()})],{type:"application/json"}));
-              a.download = "lease-" + upload().id + ".json"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href),10000);
+              a.download = "registration-" + upload().id + ".json"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href),10000);
             }}>Export recovery packet</button>
           </>}</Show>
         </div>}</For>
@@ -298,12 +259,6 @@ export function People(p: { session: Session; pick: (name: string) => void; pay?
       const drop = doing(async () => { mutate(await p.session.forget(x.owner)); bumpContacts(n => n + 1); });
       return <li><strong>{x.name ? "@" + x.name : "No handle"}</strong><div class="actions"><button type="button" disabled={!x.name} onClick={() => p.pick(x.name ?? "")}>{p.pay ?? "Pay"}</button><Go of={drop} name="Remove" quiet /></div></li>;
     }}</For></ul></div></Show>;
-}
-
-/** A payment that waits for a name of this wallet. */
-export function Waits(p: { session: Session; of: Letter }) {
-  const take = doing(async () => { await p.session.act(l => l.take(p.of.seed)); });
-  return <li><strong>A payment</strong><div><span>Sent to your name</span><small>You see how much when you take it. Asking the node before would tell it that this payment is yours. The sender can take it back until then.</small></div><Go of={take} name="Take it" busy="Claiming payment…" /></li>;
 }
 
 /** What `@name` stands for, or an address as it was typed. */
@@ -355,10 +310,8 @@ export function To(p: { session: Session; of: Addressed; name: string; placehold
 
 /** What the node was asked for the last look-up. Nothing in it is of the name. */
 function Seen(p: { of: Extract<Lookup, { kind: "Lookup" }> }) {
-  const alone = () => p.of.looks.some(l => l.what === "GET /names/whole");
   return <div class="answer"><h3>Lookup requests</h3>
-    <p class="fine">{alone() ? `Your browser searched all ${count(p.of.names)} ${p.of.names === 1 ? "name" : "names"} locally.`
-      : p.of.looks.some(l => l.what === "POST /names/ask" || l.what.startsWith("POST /names/v2/ask/")) ? "Your browser sent encrypted queries of the same size for every name."
+    <p class="fine">{p.of.looks.some(l => l.what.startsWith("POST /names/v2/ask/")) ? "Your browser sent encrypted queries of the same size for every name."
       : "The node reported an empty directory."} <a href="#/docs/privacy">What the node can see</a></p>
     <details><summary>Request sizes</summary><table class="stacks"><thead><tr><th scope="col">Request</th><th scope="col">Sent</th><th scope="col">Received</th></tr></thead>
       <tbody><For each={p.of.looks}>{l => <tr><td class="mono" data-name="Request">{l.what}</td><td class="n" data-name="Sent">{size(l.up)}</td><td class="n" data-name="Received">{size(l.down)}</td></tr>}</For></tbody></table></details>
@@ -398,10 +351,10 @@ function Answer(p: { result: Lookup; session: Session; again: () => void; handle
   }
 }
 
-/** Binary exchanges work with a pinned snapshot or a record from a contact.
- * Nothing is uploaded here. A committee and a record mirror each answer a file. */
+/** Files work with a record from a contact. Nothing is uploaded here: a committee answers a file. A directory is read
+ * under the ledger's own state alone, which is what a look-up does. */
 function LivingExchange(p: { session: Session; mode: Mode; text: string; clearSecret: () => void }) {
-  const [goal, setGoal] = createSignal<Start["goal"]>(p.mode === "secret" ? "open" : "snapshot");
+  const [goal, setGoal] = createSignal<Start["goal"]>("open");
   const [pin, setPin] = createSignal(""), [ticket, setTicket] = createSignal("");
   const [chain, setChain] = createSignal(""), [scheme, setScheme] = createSignal("");
   const [slot, setSlot] = createSignal("0"), [expiry, setExpiry] = createSignal("");
@@ -433,12 +386,12 @@ function LivingExchange(p: { session: Session; mode: Mode; text: string; clearSe
       const mode = loc.kind === "WebAttested" ? "web" : loc.kind === "ScopedPublic" ? "slot" :
         loc.kind === "ScopedSecret" ? "secret" : loc.kind === "GlobalHandle" ? "handle" : undefined;
       if (mode !== p.mode) throw new Error("Enter a name in the selected format.");
-      const need = committee(), snapshot = goal() === "snapshot";
-      if ((snapshot || need) && !new RegExp("^[a-f0-9]{" + (snapshot ? 64 : 100) + "}$", "i").test(pin()))
+      const need = committee();
+      if (need && !/^[a-f0-9]{100}$/i.test(pin()))
         throw new Error("Enter the pin you obtained separately.");
       if (need && !/^(5254303300[\da-f]{2788}|5254303301[\da-f]{10236})$/i.test(ticket())) throw new Error("Enter a private v3 PayWord or signed ticket in hex.");
       request = { action: "begin", text, goal: goal(), pin: pin(), token: ticket(), chain: chain(), scheme: scheme(),
-        descriptor: snapshot || need ? await file(64 << 20) : new Uint8Array() };
+        descriptor: need ? await file(64 << 20) : new Uint8Array() };
     } else if (step() === "ready" && goal() === "seal") {
       request = { action: "seal", id: current.id, bytes: await file(16 << 10), slot: slot(), expiry: expiry() };
     } else {
@@ -466,26 +419,21 @@ function LivingExchange(p: { session: Session; mode: Mode; text: string; clearSe
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
-  const next = () => step() === "blind" ? "Committee replies" : step() === "query" ? "Mirror reply"
-    : step() === "ready" ? goal() === "seal" ? "Living record (DRGLPR02)" : "Sealed record"
-    : goal() === "snapshot" ? "Directory snapshot" : committee() ? "Committee parameters" : "";
+  const next = () => step() === "blind" ? "Committee replies"
+    : step() === "ready" ? goal() === "seal" ? "Living record (DRGLPR03)" : "Sealed record"
+    : committee() ? "Committee parameters" : "";
   const opened = () => { const data = answer()?.data; return data?.step === "opened" ? data : undefined; };
   return <div class="stack">
-    <p class="fine">A pinned snapshot checks three tables together for the gap, header and sealed record. The mirror sees no lookup label.</p>
     <p class="note"><strong>Local v2 test only.</strong> Use sample records and test tickets. Keep real secrets, payments and recovery details out of these files.</p>
     <Show when={!answer()}>
       <label class="field"><span>Record action</span>
         <select value={goal()} onChange={e => { reset(); setPin(""); setGoal(e.currentTarget.value as Start["goal"]); }}>
-          <option value="snapshot">Query a pinned snapshot</option>
           <option value="open">Open a sealed record</option>
           <option value="seal">Seal a record</option>
         </select>
       </label>
-      <Show when={goal() === "snapshot" || committee()}>
-        <Field name={goal() === "snapshot" ? "Snapshot SHA-256" : "Committee commitment"} value={pin()} set={setPin}
-          help="Use a trusted pin obtained separately from the file." />
-      </Show>
       <Show when={committee()}>
+        <Field name="Committee commitment" value={pin()} set={setPin} help="Use a trusted pin obtained separately from the file." />
         <label class="field"><span>Single-use rate ticket</span><span class="box"><input type="password" autocomplete="off" value={ticket()} onInput={e => setTicket(e.currentTarget.value)} /></span></label>
       </Show>
       <Show when={voucher()}>
@@ -498,25 +446,23 @@ function LivingExchange(p: { session: Session; mode: Mode; text: string; clearSe
       <Field name="Lease expiry epoch" value={expiry()} set={setExpiry} numeric />
     </Show>
     <Show when={answer()?.bytes.length}>
-      <button type="button" onClick={download}>Download {step() === "sealed" ? "sealed record" : step() === "blind" ? "blind request for the test committee" : "vPIR query for the test mirror"}</button>
+      <button type="button" onClick={download}>Download {step() === "sealed" ? "sealed record" : "blind request for the test committee"}</button>
     </Show>
     <Show when={step() === "blind"}><p class="fine">The blind request includes a signature from your single-use ticket. Use it only with your test committee. Keep this tab open until its replies arrive.</p></Show>
-    <Show when={step() === "query"}><p class="fine">One reply for gap, header and blob. A failed probe retires this query.</p></Show>
-    <Show when={step() === "absent"}><p>No matching record in this snapshot.</p></Show>
     <Show when={opened()} keyed>{r => <>
-      <p>{r.pinned ? "Checked against the pinned snapshot." : "The record opened. Its owner and freshness have no ledger confirmation."}</p>
+      <p>The record opened. Its owner and freshness have no ledger confirmation.</p>
       <details><summary>Record details</summary><Facts of={[
         ["Principal", <Copy text={r.principal} what="the principal" />],
         ["Sequence", r.sequence], ["Lease ends", r.expiry], ["Routes", r.routes.join(", ") || "None"],
         ...Object.entries(r.endpoint ?? {}).map(([key, value]): Fact => [key, <Copy text={value} what={key} />]),
       ]} /></details>
     </>}</Show>
-    <Show when={!answer() || step() === "ready" || step() === "blind" || step() === "query"}>
+    <Show when={!answer() || step() === "ready" || step() === "blind"}>
       <Show when={next()} keyed>{name => <label class="field"><span>{name}</span><input type="file" ref={picker} disabled={run.state().is === "busy"} /></label>}</Show>
       <Go of={run} name={!answer() ? "Start local test" : step() === "ready" ? goal() === "seal" ? "Seal record" : "Open record" : "Check reply"} busy="Checking…" />
     </Show>
     <Show when={answer()}><button type="button" class="text" onClick={reset}>Start over</button></Show>
-    <p class="fine">The worker processes these files locally. No request is sent automatically. A snapshot needs a mirror reply. Handles and web identities also need committee replies.</p>
+    <p class="fine">The worker processes these files locally. No request is sent automatically. Handles and web identities need committee replies.</p>
   </div>;
 }
 
@@ -560,11 +506,11 @@ function reviewGift(input: string, instance: string, host: string, handle: strin
   return JSON.stringify({ op: "lock", lock: body, signature: op.signature });
 }
 
-// These two RPCs are absent from Node.desk. An unanswered submission is
-// deliberately not retried. A listing or proposed batch is not finality.
-async function submitOnce(url: string, path: "/names/v2/submit" | "/focil", body: string) {
+// This RPC is absent from Node.desk. An unanswered submission is
+// deliberately not retried. A proposed batch is not finality.
+async function submitOnce(url: string, body: string) {
   const unknown = "No clear receipt. Check the directory or batch before submitting again.";
-  const r = await fetch(url + path, { method: "POST", body, headers: { "content-type": "application/json" },
+  const r = await fetch(url + "/names/v2/submit", { method: "POST", body, headers: { "content-type": "application/json" },
     cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: AbortSignal.timeout(300_000) })
     .catch(() => { throw new Error(unknown); });
   const v = await r.json().catch(() => undefined);
@@ -607,7 +553,7 @@ function WebGift(p: { chain: Chain; session: Session }) {
     const checked = body();
     const current = () => active && checked === body() && checked?.instance === p.chain.network()?.instance && checked?.url === p.chain.url();
     if (!checked || !current() || sent() !== undefined) throw new Error("Check the signed gift on this network first.");
-    const receipt = await submitOnce(checked.url, "/names/v2/submit", checked.lock);
+    const receipt = await submitOnce(checked.url, checked.lock);
     if (!current()) return;
     if (!Number.isSafeInteger(receipt.seq) || Number(receipt.seq) < 0) throw new Error("No batch number returned. Check the lock before retrying.");
     setSent(Number(receipt.seq)); setBody(undefined);
@@ -660,141 +606,6 @@ function WebRecord(p: { session: Session }) {
     <Show when={text()} keyed>{v => <LivingExchange session={p.session} mode="web" text={v} clearSecret={() => {}} />}</Show></>;
 }
 
-// oblivious_naming::forced::upload. The directory expects raw entries,
-// not a sealed l1_window_ticket envelope. CleanVault.force cannot carry them.
-function directoryUpload(spend: string) {
-  const width = 2560 - 42, bytes = unhex(spend);
-  if (!bytes.length || bytes.length > 64 * width) throw new Error("This proof exceeds the vault’s 64-part limit. Use a committee member.");
-  const parts = Array.from({ length: Math.ceil(bytes.length / width) }, (_, i) => bytes.subarray(i * width, (i + 1) * width));
-  const index = (i: number) => Uint8Array.of(i, 0);
-  const manifest = concat([utf8("DRGNFRM1"), ...parts.map((b, i) => turbo(32, utf8("DRGNAME/UPLOAD-PART/v1"), index(i), b))]);
-  const id = turbo(32, utf8("DRGNAME/UPLOAD/v1"), manifest);
-  return { id: hex(id), entries: [hex(manifest), ...parts.map((b, i) => hex(concat([utf8("DRGNFRP1"), id, index(i), b])))] };
-}
-
-type Listing = { digest: string; batch: string; slot: string };
-function Inclusion(p: { chain: Chain; session: Session }) {
-  const [via, setVia] = createSignal<"member" | "vault">("member");
-  const [name, setName] = createSignal(""), [member, setMember] = createSignal("");
-  const [listing, setListing] = createSignal<Listing>(), [upload, setUpload] = createSignal<ReturnType<typeof directoryUpload>>();
-  const [confirmed, setConfirmed] = createSignal(false);
-  const [pending, setPending] = createSignal(false);
-  const [target, setTarget] = createSignal<{ handle: string; account: string; vault: string; instance: string; spend: string }>();
-  const onNetwork = (t: NonNullable<ReturnType<typeof target>>) => active && t === target() &&
-    t.vault === p.chain.network()?.vault && t.instance === p.chain.network()?.instance;
-  let active = true;
-  onCleanup(() => { active = false; });
-  const submit = doing(async () => {
-    const loc = parseNameLocator("@" + name().trim().replace(/^@/, ""));
-    if (loc.kind !== "GlobalHandle") throw new Error("Enter one public handle.");
-    const handle = loc.handle, ledger = p.session.ledger(), network = p.chain.network();
-    if (!network || p.session.elsewhere() || p.session.waits()) throw new Error("Open your wallet on this network first.");
-    const memberURL = member().trim() || p.chain.url();
-    const current = () => active && network === p.chain.network() && ledger === p.session.ledger() && !p.session.waits();
-    let url = p.chain.url();
-    if (via() === "member" && memberURL !== url) {
-      if (await behindRelays(url)) throw new Error("Choose the committee member through your relay first.");
-      const remote = new Node(memberURL);
-      if (/[?#]/.test(remote.url)) throw new Error("Use the member’s base URL.");
-      const info = await remote.network();
-      if (info.vault !== network.vault || info.anchor !== network.anchor || info.instance !== network.instance)
-        throw new Error("The committee endpoint belongs to another network.");
-      url = remote.url;
-    }
-    const account = await ledger.here();
-    const had = await p.session.find("@" + handle);
-    if (had) throw new Error(had.account === account ? "This handle already pays your wallet." : "That handle is taken.");
-    if (!current()) return;
-    const { spend } = await ledger.wallet.approve({ name: { name: handle, account, replaces: null } });
-    if (!current()) return;
-    if (typeof spend !== "string" || !spend || spend.length % 2 || /[^0-9a-f]/.test(spend)) throw new Error("The wallet returned no registration proof.");
-    const t = { handle, account, instance: network.instance, vault: network.vault, spend };
-    if (via() === "vault") {
-      setUpload(directoryUpload(spend)); setTarget(t);
-      return;
-    }
-    setTarget(t);
-    const receipt = await submitOnce(url, "/focil", JSON.stringify({ kind: "name", tx_hex: spend }));
-    if (!onNetwork(t)) return;
-    const { listed, from_batch, from_slot } = receipt;
-    if (typeof listed !== "string" || !/^[a-f0-9]{64}$/.test(listed) ||
-        typeof from_batch !== "string" || !/^\d{1,20}$/.test(from_batch) ||
-        typeof from_slot !== "string" || !/^\d{1,20}$/.test(from_slot))
-      throw new Error("No readable listing. Check the handle before submitting again.");
-    setListing({ digest: listed, batch: from_batch, slot: from_slot });
-  });
-  const check = doing(async () => {
-    const t = target();
-    if (!t || !onNetwork(t)) return;
-    setPending(false);
-    const f = await p.session.find("@" + t.handle);
-    if (!onNetwork(t)) return;
-    if (!f) { setPending(true); return; }
-    if (f.warning || f.account !== t.account) throw new Error("The registered account differs from the intended account.");
-    setConfirmed(true);
-    return "The directory confirms @" + t.handle + " pays this wallet. Enter it in Directory to remember it here.";
-  });
-  const fallback = doing(async () => {
-    const t = target();
-    if (!t || !onNetwork(t) || confirmed() || !pending()) return;
-    setUpload(directoryUpload(t.spend));
-  });
-  const busy = () => submit.state().is === "busy" || check.state().is === "busy";
-  const reset = () => {
-    if (busy()) return;
-    setTarget(undefined); setListing(undefined); setUpload(undefined); setConfirmed(false); setPending(false); submit.clear(); check.clear(); fallback.clear();
-  };
-  const download = () => {
-    const t = target();
-    if (!t || !onNetwork(t) || !upload() || confirmed()) return;
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([JSON.stringify({ vault: t.vault, ...upload() })], { type: "application/json" }));
-    a.download = "directory-inbox.json"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-  };
-  return <div class="columns">
-    <Panel title="Register outside the sequencer">
-      <fieldset class="balance-lookup" disabled={busy() || !!target()}>
-        <Tabs name="Registration path" of={[["member", "Committee (FOCIL)"], ["vault", "Solana vault"]]} value={via()} set={x => { reset(); setVia(x); }} />
-        <Field name="New handle" value={name()} set={v => { reset(); setName(v); }} placeholder="@alice" />
-        <Show when={via() === "member"} fallback={
-          <p class="fine">Prepare a manifest and the ordered parts for OP_ENQUEUE. This wallet only submits sealed actions. Use a vault client that accepts raw directory entries to publish the file.</p>
-        }>
-          <Field name="Committee member URL" value={member()} set={v => { reset(); setMember(v); }} placeholder={p.chain.url()}
-            help="Leave blank to try this node. Only a committee member can list a registration." />
-          <p class="fine">The member can test guesses about your handle. Its listing asks producers to include the request while valid. Keep this page open to check the result.</p>
-        </Show>
-      </fieldset>
-      <Show when={good(p.session.view()?.account)} fallback={<a href="#/you">Open your account</a>}>
-        <Show when={!target()} fallback={<Outcome of={submit} />}>
-          <Go of={submit} name={via() === "member" ? "Request inclusion" : "Prepare vault registration"} busy="Preparing proof…" disabled={!name().trim()} />
-        </Show>
-      </Show>
-      <Show when={listing()}>{x => <>
-        <h3>Listed by the member</h3>
-        <Facts of={[["First eligible batch", x().batch], ["Starting slot", x().slot],
-          ["Latest certified batch", String(p.chain.status()?.certified_seq ?? "Unknown")]]} />
-        <details><summary>Listing receipt</summary><Copy text={x().digest} what="listed action digest" /></details>
-      </>}</Show>
-      <Show when={!confirmed() && upload()}>{u => <>
-        <p>One manifest and {count(u().entries.length - 1)} {u().entries.length === 2 ? "part" : "parts"} ready. Nothing queued yet on Solana.</p>
-        <button type="button" onClick={download}>Save vault upload</button>
-        <details><summary>Track this upload</summary><Copy text={u().id} what="upload ID" /></details>
-      </>}</Show>
-      <Show when={target()}><Go of={check} name="Check registration" disabled={busy() || confirmed()} quiet />
-        <Show when={pending()}>
-          <p role="status">No registration found yet. Check after another batch.</p>
-          <Show when={!upload() && !listing() && submit.state().is === "failed"}>
-            <p class="fine">The member may still include this proof. You can prepare the same proof for a vault client without submitting again. Verify the handle before any upload.</p>
-            <Go of={fallback} name="Prepare the same proof for the vault" quiet />
-          </Show>
-        </Show>
-        <button type="button" class="text" disabled={busy()} onClick={reset}>Start over</button>
-      </Show>
-    </Panel>
-    <DirectoryProofs chain={p.chain} upload={upload()?.id} />
-  </div>;
-}
-
 const journeys = [["handle", "Directory"], ["web", "Web gifts"], ["slot", "Routes"], ["inclusion", "Inclusion"]] as const;
 type Journey = typeof journeys[number][0];
 
@@ -806,9 +617,7 @@ function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
     <Show when={directoryWrite(p.chain, "directoryV2")} fallback={<Show when={tab() === "web"}><p role="status">Web gifts require a proof for the directory on this network.</p></Show>}>
       <div class="found" hidden={tab() !== "web"}><WebGift chain={p.chain} session={p.session} /></div>
     </Show>
-    <Show when={directoryWrite(p.chain, "directory")} fallback={<Show when={tab() === "inclusion"}><DirectoryProofs chain={p.chain} /></Show>}>
-      <div class="found" hidden={tab() !== "inclusion"}><Inclusion chain={p.chain} session={p.session} /></div>
-    </Show>
+    <Show when={tab() === "inclusion"}><DirectoryProofs chain={p.chain} /></Show>
     <Show when={tab() === "handle" || tab() === "slot"}>
       <Show when={tab()} keyed>{mode => <Search chain={p.chain} session={p.session} initial={initial()} routes={mode === "slot"} />}</Show>
     </Show>
@@ -849,7 +658,7 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
   const set = (m: Mode) => { setMode(m); setFiles(false); edit(""); };
   return <div class="columns found">
     <Panel title={p.routes ? "Routed services" : "Look somebody up"}>
-      <Show when={p.routes} fallback={<p class="fine">The node sees when you look. To check the answer yourself, use a snapshot of the directory.</p>}>
+      <Show when={p.routes} fallback={<p class="fine">The node sees when you look, and not for whom. This browser checks the answer against the certified ledger.</p>}>
         <Tabs name="Route type" of={[["slot", "Public service"], ["secret", "Private rendezvous"]]} value={mode()} set={set} />
       </Show>
       <form class="form" onSubmit={e => { e.preventDefault(); if (!files()) void go.start(); }}>
@@ -862,10 +671,10 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
         <Show when={p.routes && mode() === "slot"}>
           <div class="actions"><For each={["pay", "evm", "agent", "guard", "sol", "custody"]}>{slot =>
             <button type="button" onClick={() => route(slot)}>/{slot}</button>}</For></div>
-          <p class="fine">Payments and Solana addresses can use the current directory. Other services need a signed record or pinned snapshot.</p>
+          <p class="fine">Payments and Solana addresses can use the current directory. Other services need a signed record.</p>
         </Show>
         <Show when={mode() !== "secret"}>
-          <label class="check"><input type="checkbox" checked={useFiles()} onChange={e => { setFiles(e.currentTarget.checked); edit(text()); }} /> Use a verified snapshot or record file</label>
+          <label class="check"><input type="checkbox" checked={useFiles()} onChange={e => { setFiles(e.currentTarget.checked); edit(text()); }} /> Use a sealed record file</label>
         </Show>
         <Show when={!files()}><Go of={go} name="Look it up" busy="Checking…" disabled={!text().trim()} /></Show>
       </form>
@@ -883,13 +692,10 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
           </Show>
         </Panel>
       }>
-        <Show when={directoryWrite(p.chain, "directoryV2") || directoryWrite(p.chain, "directory")} fallback={<p class="empty" role="status">You can look up names. Registration requires a proof for the directory on this network.</p>}>
+        <Show when={directoryWrite(p.chain, "directoryV2")} fallback={<p class="empty" role="status">You can look up names. Registration requires a proof for the directory on this network.</p>}>
           <Show when={good(session.view()?.account)} fallback={<Panel title="Register a handle"><p>Give people a name they can pay. Anyone who guesses it can find both public accounts.</p><a href="#/you">Open your account</a></Panel>}>
             <YourName chain={p.chain} session={session} />
           </Show>
-          <Show when={session.view()?.letters.length}><Panel title="Payments to your names">
-            <ul class="rows"><For each={session.view()?.letters}>{letter => <Waits session={session} of={letter} />}</For></ul>
-          </Panel></Show>
         </Show>
       </Show>
     </div>
@@ -898,7 +704,7 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
 
 /** An upload ID is a local filter. A name or a private ticket never enters
  * the request. chain.batch checks the certificate and published data. */
-export function DirectoryProofs(p: { chain: Chain; upload?: string | undefined }) {
+export function DirectoryProofs(p: { chain: Chain }) {
   const [seq, setSeq] = createSignal(""), [id, setId] = createSignal("");
   const [checked, setChecked] = createSignal<{ seq: number; url: string; anchor: string | undefined; receipts: ReturnType<typeof registrations> }>();
   const result = () => {
@@ -932,7 +738,6 @@ export function DirectoryProofs(p: { chain: Chain; upload?: string | undefined }
         <div class="form">
           <Field name="Batch number" value={seq()} set={v => { setSeq(v); setChecked(); query.clear(); }}
             placeholder="Latest batch" numeric />
-          <Show when={p.upload}><button type="button" onClick={() => setId(p.upload!)}>Use my prepared upload ID</button></Show>
           <details><summary>{id() ? "Filtering by upload ID" : "Filter by upload ID"}</summary>
             <Field name="Upload ID (optional, local only)" value={id()} set={setId} />
           </details>

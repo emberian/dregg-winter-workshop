@@ -216,14 +216,11 @@ fn a_batch_is_of_the_state_and_not_of_what_a_node_remembers() {
 /// A blind order pays for the trace bits of what it holds, a payload of its own kind as an action.
 #[test]
 fn a_blind_name_pays_for_its_trace() {
-    use oblivious_naming::job::Job;
-    use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
     let mut s = Sealed::new(None, 1);
-    let job = Job {
-        secret: [1; 32], random: [2; 32], scope: s.t.state.names.dir.directory_scope(), guardians: [0; 32], replaces: None, account: [1; 32], solana: [1; 32], payment: payment(1), name: "alice".into(),
-    };
-    let tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(dsig_slab::micro_voleith::MicroVoleithProfile::Qrom128)).unwrap();
-    let claim = SealedPayload::ObliviousHandleClaim { handle_commitment: [0; 32], owner_root: [0; 32], lease_epochs: 1, claim_witness: tx.to_bytes() };
+    // The setup that the network's authority signs is the shortest operation there is, and this network takes it once.
+    let setup = names::v2::Setup { lease: None, authority: [0; 32], web: None, toprf_key_commit: String::new(), params: String::new(), threshold: 0, schedules: vec![] };
+    let op = names::v2::Op::Configure { setup, signature: hex::encode([0; 64]) };
+    let claim = SealedPayload::ObliviousHandleClaim { handle_commitment: [0; 32], owner_root: [0; 32], lease_epochs: 1, claim_witness: op.encode() };
     let public = s.public(vec![]);
     for (bits, runs) in [(0, false), (transfer_bits(1, 0) - 1, false), (transfer_bits(1, 0), true)] {
         let (ciphertext, payer) = (vec![0xAB; 320], s.pk());

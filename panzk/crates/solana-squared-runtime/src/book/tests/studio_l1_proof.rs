@@ -22,12 +22,10 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
     let dir = tempfile::tempdir().unwrap();
     let options = KeygenOptions {
         execution: L1ExecutionKind::in_room(crate::cli::ROOM),
-        directory: true,
         relays: Some(0),
         slot_len: 1,
         pool: false,
         credentials: false,
-        gated_pool: false,
         max_seqs: 8,
         max_rounds: 1,
         ticket_bits: 0,
@@ -55,7 +53,7 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
     let initial_studio = names::studio();
     let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
     let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
-    assert!(t.member.proved && t.member.venues && t.member.bound_names.is_some());
+    assert!(t.member.proved && t.member.venues);
 
     // 1. Honesty check: BOTH `studio` and `studioMove` report `l1_proof` on `names::account()`
     //    only because all 3 drawing guests + move + studio_mint_bound + studio_move_bound are pinned.

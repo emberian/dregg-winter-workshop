@@ -1497,10 +1497,8 @@ pub enum MempoolAction {
         until: u64,
         signature_hex: String,
     },
-    /// Register a handle or change what it says: `oblivious_naming::ZeroRevealTx::to_bytes`. Nothing in it says which handle.
+    /// Register a name or change what it says ([`crate::names::v2::Op::encode`]). Nothing in it says which name.
     Name { tx_hex: String },
-    /// Leave a sealed payment link for the holder of a payment address (`oblivious_naming::mail`).
-    NameLetter { envelope_hex: String },
     /// Something at a door that takes a credential: a claim, a vote, or the issuer's word.
     Door { act: crate::doors::DoorAct },
     /// Mint a generative piece in the ledger's studio, or hand one on: `collection::Given::to_bytes`.
@@ -1654,10 +1652,12 @@ pub enum MempoolAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_hex: Option<String>,
     },
-    /// Spend a shielded note into a new one of the account, all of it: `kept` is its record, and every renewal has that one. It takes back an intent of the note.
+    /// Spend one or two shielded notes into two new ones of the account, of which nobody sees the amounts or the owners: `kept` and `rest` are their records, and every renewal has both,
+    /// so that one that pays somebody is like one that merges notes or takes back an intent.
     ShieldedRenew {
         spend_wire_hex: String,
         kept: ShieldedRecordWire,
+        rest: ShieldedRecordWire,
         /// With it the new note is clean before a gated pool.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_hex: Option<String>,
@@ -1897,8 +1897,6 @@ pub enum MempoolAction {
         /// Of the message's signers, in its order.
         signatures_hex: Vec<String>,
     },
-    /// Certified directory operations with a ledger leg (onboarding).
-    NameV2 { tx_hex: String },
     /// Native wallet leg. Public evidence contains no guardian openings.
     WalletAuthority { turn_hex: String },
     /// One leg of an account under a program's bound key that pays an address on L1, as a turn of a wallet's native port does
@@ -3084,8 +3082,6 @@ pub enum RpcRequest {
     /// `GET /names`: the directory's root and letters' chain, with the account whose state they are, shown as by [`RpcRequest::GetAccountLightProof`].
     /// With `whole`, the directory too.
     GetNames { whole: bool },
-    /// `GET /names/letters/<from>`: the letters that are kept, from that number on.
-    GetLetters { from: u64 },
     /// `GET /studio`: the studio's commitment, with the account whose state it is in. With `whole`, its pieces too.
     GetStudio { whole: bool },
     /// `GET /credentials`: what the doors of this ledger ask ([`crate::doors`]); null where it has none. Or the issuer's list, the association sets, whom the faucet owes for a tag,

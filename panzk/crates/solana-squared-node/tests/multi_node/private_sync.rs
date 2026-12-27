@@ -318,10 +318,11 @@ fn certified_read_and_renew_over_three_relays() {
     for cm in leaves { tree.insert(cm).unwrap(); }
     let scope = amm::scope(&n.inst, &env.notes);
     let (next, kept) = amm::pay_to(&to, NATIVE, amount, &[35;32]).unwrap();
-    let made = renew_notes(&owned, amount, (next.owner_root, next.salt), (next.owner_root, [73;24])).unwrap();
+    let (none, rest) = amm::pay_to(&to, NATIVE, 0, &[!35; 32]).unwrap();
+    let made = renew_notes(&owned, amount, (next.owner_root, next.salt), (none.owner_root, none.salt)).unwrap();
     let proof = Spending::new(scope, renew_binding(&scope), &owned, at, &tree, made, 0).unwrap()
         .prove_for(n.m().bin_profile(), [36;32], env.shielded.on_l1()).unwrap();
-    let request = json!({"spend": hex::encode(proof.to_bytes()), "kept":record_json(&kept)});
+    let request = json!({"spend": hex::encode(proof.to_bytes()), "kept":record_json(&kept), "rest":record_json(&rest)});
     let before = n.settled_root();
     let reply: Value = serde_json::from_slice(&call("/renew", serde_json::to_vec(&request).unwrap())).unwrap();
     assert_eq!(reply["ok"]["commitment"], hex::encode(next.commitment()));
@@ -561,10 +562,11 @@ fn proof_settled_cohort_syncs_and_spends_via_split_key_fmd_vpir_and_two_hop_onio
     let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
     for leaf in leaves { tree.insert(leaf).unwrap(); }
     let (next, kept) = amm::pay_to(&to, NATIVE, amount, &[45; 32]).unwrap();
-    let made = renew_notes(&owned, amount, (next.owner_root, next.salt), (next.owner_root, [74; 24])).unwrap();
+    let (none, rest) = amm::pay_to(&to, NATIVE, 0, &[!45; 32]).unwrap();
+    let made = renew_notes(&owned, amount, (next.owner_root, next.salt), (none.owner_root, none.salt)).unwrap();
     let proof = Spending::new(scope, renew_binding(&scope), &owned, at, &tree, made, 0).unwrap()
         .prove_for(n.m().bin_profile(), [46; 32], env.shielded.on_l1()).unwrap();
-    let request = json!({"spend": hex::encode(proof.to_bytes()), "kept": record_json(&kept)});
+    let request = json!({"spend": hex::encode(proof.to_bytes()), "kept": record_json(&kept), "rest": record_json(&rest)});
     let before = n.settled_root();
     let renew_resp: Value = serde_json::from_slice(&call("/renew", serde_json::to_vec(&request).unwrap())).unwrap();
     assert_eq!(renew_resp["ok"]["commitment"], hex::encode(next.commitment()));

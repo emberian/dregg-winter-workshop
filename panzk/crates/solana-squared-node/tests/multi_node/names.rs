@@ -1,55 +1,53 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Alice takes a name, and Bob, who has nothing but the network's address and its committee, finds her by it and pays her. The reader is the browser's own module
-//! (`dreggference/web/wallet-ext/names-wasm`), and its root comes from an account that [`Net::shown`] has checked under a certified header.
-
-use oblivious_naming::job::Job;
-use oblivious_naming::mail;
-use solana_squared_node::book::names_of;
-use solana_squared_node::names::Published;
-
+//! Alice takes a name on a network as `localnet up` makes it, and Bob, who has nothing of hers but the name, pays her a private note. Both go through the network's public front, and what they
+//! hold the front's answers against is the browser's own module (`dreggference/web/wallet-ext/names-wasm`) and an account that [`Net::shown`] has checked under a certified header.
+use super::cash::{checked, shield, wallet, wire};
 use super::*;
+use panzk_zkvm::solana_squared::shielded_note::{renew_binding, renew_notes};
+use panzk_zkvm::solana_squared::step::closing::directory::lease_pay_salt;
+use panzk_zkvm::solana_squared::step::{Batch, Keys, Ledger};
+use solana_squared_node::cli::{DIRECTORY_LEASE_LAMPORTS, DIRECTORY_LEASE_SLOTS};
+use solana_squared_node::config::load_secret_32;
+use solana_squared_node::names::v2::Pins;
+use std::fs;
+use std::process::{Child, Command, Stdio};
 
-use solana2_names as reader;
-use reader::Desk;
+const PLAIN: Root = [1, 0, 0, 0];
 
-/// Alice's wallet, as far as a name goes.
-struct Named {
-    secret: [u8; 32],
-    account: [u8; 32],
-    payment: Wallet,
+struct FrontProc {
+    child: Child,
+    node_url: String,
 }
-
-impl Named {
-    fn new(n: u8, account: [u8; 32]) -> Self {
-        Named { secret: [n; 32], account, payment: Wallet::from_seed(&[n ^ 0x55; 32], &[n; 32]) }
-    }
-
-    fn job(&self, n: &Net, name: &str, replaces: Option<u64>, random: u8) -> Vec<u8> {
-        let instance = wide(&n.inst)[..32].try_into().unwrap();
-        let payment = self.payment.address(&self.payment.index(&[1; 8])).0;
-        let scope = oblivious_naming::ledger::scope(&instance);
-        Job { secret: self.secret, random: [random; 32], scope, guardians: [0; 32], replaces, account: self.account, solana: [0x50; 32], payment, name: name.into() }.to_bytes()
-    }
-
-    fn takes(&self, n: &Net, name: &str, replaces: Option<u64>, random: u8) -> MempoolAction {
-        MempoolAction::Name { tx_hex: hex::encode(reader::prove(&self.job(n, name, replaces, random)).unwrap()) }
+impl Drop for FrontProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-/// A stranger's look-ups, and the bytes of each request that says anything of a name.
-struct Stranger {
-    desk: Desk,
+
+/// A browser at the front: its module, and the bytes of every request that it sent.
+struct Browser<'a> {
+    n: &'a Net,
+    front: String,
+    desk: solana2_names::Desk,
     sent: Vec<(String, Vec<u8>)>,
+    /// What every random value of it comes from.
+    drawn: u8,
 }
 
-impl Stranger {
-    fn call(&mut self, request: Value, blob: &[u8]) -> Result<(Value, Vec<u8>), String> {
-        self.desk.call(request.to_string().as_bytes(), blob)
+impl Browser<'_> {
+    fn call(&mut self, request: Value, blob: &[u8]) -> (Value, Vec<u8>) {
+        self.desk.call(request.to_string().as_bytes(), blob).unwrap()
     }
 
-    /// Bytes from the node, or its answer to bytes.
-    fn node(&mut self, n: &Net, path: &str, body: Option<Vec<u8>>) -> Vec<u8> {
-        let (status, r) = http(if body.is_some() { "POST" } else { "GET" }, &format!("{}{path}", n.gateway), &[], body.as_deref());
+    fn random(&mut self) -> String {
+        self.drawn += 1;
+        hex::encode([self.drawn; 32])
+    }
+
+    fn node(&mut self, path: &str, body: Option<Vec<u8>>) -> Vec<u8> {
+        let (status, r) = http(if body.is_some() { "POST" } else { "GET" }, &format!("{}{path}", self.front), &[], body.as_deref());
         let mut out = Vec::new();
         r.into_reader().read_to_end(&mut out).unwrap();
         assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&out));
@@ -57,39 +55,66 @@ impl Stranger {
         out
     }
 
-    /// Take the root, from the account that has it: whether the node would be asked privately.
-    fn root(&mut self, n: &Net) -> bool {
-        let v = ask("GET", &format!("{}/names", n.gateway), None).unwrap();
-        let key = key_of(&unhex(&v["key_hex"]).try_into().unwrap());
-        let state = n.shown(&key).account.as_vk().unwrap().commitment;
-        let root = json!({ "root": { "root": v["root_hex"], "lettersChain": v["letters_chain_hex"], "letters": v["letters"], "studio": v["studio_hex"], "doors": v["doors_hex"], "account": v["key_hex"],
-            "state": hex::encode(&state[..32]), "instance": hex_of(&n.inst) } });
-        self.call(root.clone(), &[]).unwrap();
-        // Another account's state is not taken, nor another root for this one.
+    /// The committee and the lease of the directory as it is now, checked against the account.
+    fn terms(&mut self) -> (Value, Vec<u8>, Value) {
+        let view = ask("GET", &format!("{}/names/v2/params", self.front), None).unwrap();
+        let state = self.n.shown(&key_of(&unhex(&view["key_hex"]).try_into().unwrap())).account.as_vk().unwrap().commitment;
+        let scope = solana_squared_node::names::Names::scope(&self.n.inst);
+        Pins::read(&view, &scope, &state).unwrap();
+        let root = json!({ "root": { "account": view["key_hex"], "state": hex::encode(&state[..32]), "instance": hex_of(&self.n.inst), "boundFrame": view["boundFrame"] } });
+        self.call(root.clone(), &[]);
+        // Another account's state is not taken, nor another lease than the account's.
         let mut lie = root.clone();
         lie["root"]["account"] = json!(hex::encode([7; 32]));
-        assert!(Desk::default().call(lie.to_string().as_bytes(), &[]).is_err());
-        let mut lie = root;
-        lie["root"]["letters"] = json!("77");
-        assert!(Desk::default().call(lie.to_string().as_bytes(), &[]).is_err());
-        v["private"].as_bool().unwrap()
+        assert!(solana2_names::Desk::default().call(lie.to_string().as_bytes(), &[]).is_err());
+        let params = unhex(&view["params"]);
+        let mut cheap = view["boundFrame"].clone();
+        cheap["lamports"] = json!("1");
+        let terms = |frame: &Value| json!({ "v2": { "terms": { "v2": view["v2"], "boundFrame": frame } } });
+        assert!(self.desk.call(terms(&cheap).to_string().as_bytes(), &params).is_err());
+        let (quote, _) = self.call(terms(&view["boundFrame"]), &params);
+        (quote, params, view)
     }
 
-    fn find(&mut self, n: &Net, name: &str) -> Value {
-        if !self.root(n) {
-            let whole = self.node(n, "/names/whole", None);
-            self.call(json!("whole"), &whole).unwrap();
-            return self.call(json!({ "find": { "name": name } }), &[]).unwrap().0;
+    /// What the committee makes of a handle that it does not see. With `register`, its receipts for it too.
+    fn evaluate(&mut self, handle: &str, quote: &Value, params: &[u8], snapshot: Option<(&str, &[u8])>) {
+        let pin = unhex(&quote["committee"]);
+        let seats: Vec<u8> = (0..quote["threshold"].as_u64().unwrap() as u8).collect();
+        let mask = seats.iter().fold(0u16, |m, i| m | 1 << i).to_le_bytes();
+        let random = self.random();
+        let (_, owner) = self.call(json!({ "v2": { "ticket": { "random": random, "seats": seats } } }), &[]);
+        let grant = self.node("/names/v2/ticket", Some([&pin[..], &mask, &owner].concat()));
+        let mut begin = json!({ "instance": hex_of(&self.n.inst), "locator": { "kind": "GlobalHandle", "handle": handle }, "random": self.random(), "grant": hex::encode(grant) });
+        let blob = match snapshot {
+            Some((digest, bytes)) => { begin["pin"] = json!(digest); bytes }
+            None => { begin["committee"] = quote["committee"].clone(); params }
+        };
+        let (_, blind) = self.call(json!({ "v2": { "begin": begin } }), blob);
+        let mut round = |b: &mut Self, body: &[u8]| -> Vec<u8> {
+            seats.iter().flat_map(|id| b.node("/names/v2/blind-eval", Some([&pin[..], &[*id, 0], body].concat()))).collect()
+        };
+        let shares = round(self, &blind);
+        if snapshot.is_some() {
+            assert_eq!(self.call(json!({ "v2": "unblind" }), &shares).0["step"], "ready");
+        } else {
+            let random = self.random();
+            let (step, issue) = self.call(json!({ "v2": { "issue": { "random": random } } }), &shares);
+            assert_eq!(step["step"], "certify");
+            let receipts = round(self, &issue);
+            assert_eq!(self.call(json!({ "v2": "certified" }), &receipts).0["step"], "ready");
         }
-        let tables = self.node(n, "/names/tables", None);
-        self.call(json!("tables"), &tables).unwrap();
-        let (_, key) = self.call(json!({ "keys": { "random": hex::encode([self.sent.len() as u8; 32]) } }), &[]).unwrap();
-        let id = self.node(n, "/names/key", Some(key));
-        let (_, first) = self.call(json!({ "ask": { "name": name } }), &[]).unwrap();
-        let reply = self.node(n, "/names/ask", Some([&id[..], &[0], &first].concat()));
-        let (_, second) = self.call(json!("record"), &reply).unwrap();
-        let reply = self.node(n, "/names/ask", Some([&id[..], &[1], &second].concat()));
-        self.call(json!("finish"), &reply).unwrap().0
+    }
+
+    /// Whoever has `@handle`: what their record says, with nothing sent that says which handle.
+    fn find(&mut self, handle: &str) -> Value {
+        let (quote, params, view) = self.terms();
+        let pin = text(&view["v2"]["snapshot"]).to_owned();
+        let snapshot = self.node("/names/v2/snapshot", None);
+        self.evaluate(handle, &quote, &params, Some((&pin, &snapshot)));
+        let random = self.random();
+        let (_, query) = self.call(json!({ "v2": { "ask": { "random": random } } }), &[]);
+        let reply = self.node(&format!("/names/v2/ask/{pin}"), Some(query));
+        self.call(json!({ "v2": "finish" }), &reply).0
     }
 }
 
@@ -98,102 +123,138 @@ fn seen(sent: &[(String, Vec<u8>)]) -> Vec<(String, usize)> {
     sent.iter().map(|(p, b)| (p.clone(), b.len())).collect()
 }
 
-/// `private` is whether the look-ups are private queries, or the whole directory.
-fn found_and_paid(private: bool) {
-    let n = Net::made(
-        |o| o.pool = false,
-        |made| {
-            let c = RoleConfig::load(&made.light_client).unwrap();
-            RoleConfig { private_names_from: Some(if private { 0 } else { u32::MAX as usize }), ..c }.save(&made.light_client).unwrap();
-        },
-    );
-    let (alice, bob) = (user(70), user(71));
-    [&alice, &bob].into_iter().for_each(|k| n.open_account(k));
-    let [at_alice, at_bob] = [&alice, &bob].map(|k| address_of(&account_of(k)));
-    n.deposit(&at_bob, 9_000_000);
-    let here = Named::new(3, at_alice);
-
-    // --- Taking it ---
-    let seq = n.act(|_| here.takes(&n, "alice", None, 1));
-    let Published { entries, letters, .. } = names_of(&n.served(1, seq).data).unwrap();
-    assert_eq!((entries.len(), entries[0].record_seq, letters.len()), (1, 0, 0), "whoever has the batch's data has the entry");
-    assert!(!entries[0].to_bytes().windows(5).any(|w| w == b"alice"));
-    let eve = Named::new(4, at_bob);
-    assert!(n.refused("a name that somebody has", |_| eve.takes(&n, "alice", None, 2)).contains("NameAlreadyRegistered"));
-    assert!(n.refused("a change by somebody else", |_| eve.takes(&n, "alice", Some(0), 3)).contains("OwnerAuthMismatch"));
-    let broken = here.takes(&n, "alicia", None, 4);
-    n.refused("a proof of something else", |_| {
-        let MempoolAction::Name { tx_hex } = &broken else { unreachable!() };
-        let mut b = hex::decode(tx_hex).unwrap();
-        let at = b.len() - 100;
-        b[at] ^= 1;
-        MempoolAction::Name { tx_hex: hex::encode(b) }
+#[test]
+fn a_stranger_takes_a_name_and_is_paid_a_private_note_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let net_dir = dir.path().join("net");
+    let options = LocalnetOptions {
+        provers: 1, relays: Some(0), base_port: free_ports(), max_seqs: 32, program: Some(vault_program()),
+        binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()), ..LocalnetOptions::new(&net_dir)
+    };
+    let net = Net::of(std::thread::scope(|s| s.spawn(|| localnet_up(&options)).join().unwrap()).unwrap(), dir);
+    // Put a real `front` proxy in front of light-client (same topology as `scripts/browser-network.mjs`).
+    let front_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(front_dir.path().join("web")).unwrap();
+    fs::write(front_dir.path().join("web/index.html"), "<!doctype html>").unwrap();
+    let front_bind = format!("127.0.0.1:{}", free_ports());
+    let front_toml = front_dir.path().join("front.toml");
+    fs::write(
+        &front_toml,
+        format!(
+            "bind_addr = {front_bind:?}\nweb_root = {:?}\nnode = {:?}\nothers = [{:?}]\nsequencer = {:?}\n\
+             [limits]\nlooks = 100000\nactions = 100000\nall_actions = 100000\nqueries = 100000\nall_queries = 100000\n",
+            front_dir.path().join("web"),
+            net.gateway,
+            net.sequencer,
+            net.sequencer,
+        ),
+    )
+    .unwrap();
+    let front_proc = FrontProc {
+        child: Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+            .args(["front", "--config"])
+            .arg(&front_toml)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+        node_url: format!("http://{front_bind}/node"),
+    };
+    until("front proxy health", || {
+        ureq::get(&format!("{}/health", front_proc.node_url)).call().ok().map(drop)
     });
-    // The account that has the root is nobody's, though everybody knows its keys.
-    let root_of = key_of(&oblivious_naming::ledger::ACCOUNT);
-    n.refused("a payment into the directory's account", |slot| {
-        let MempoolAction::TransferOrExit { salt, from, from_new_commitment, to_new_commitment, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex, .. } =
-            n.transfer([1, 2, 3, 4], &bob, To::Account(&alice), 5, None, slot)
-        else { unreachable!() };
-        MempoolAction::TransferOrExit { salt, from, from_new_commitment, to: Some(root_of), to_new_commitment, to_new_vk: None, exit_recipient_hex: None, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex }
-    });
+    let front = &front_proc.node_url;
 
-    // --- Finding her ---
-    let mut stranger = Stranger { desk: Desk::default(), sent: vec![] };
-    let v = stranger.find(&n, "alice");
-    assert_eq!((text(&v["account"]), text(&v["name"])), (&hex::encode(at_alice)[..], "alice"));
-    let one = stranger.sent.len();
-    assert_eq!(stranger.find(&n, "nobody"), Value::Null, "the gap between two names shows that this one is not there");
-    let (first, second) = stranger.sent.split_at(one);
+    let front = front_proc.node_url.clone();
+    let env = PoolEnv::of(net.m()).unwrap().unwrap();
+    let row = ask("GET", &format!("{front}/state"), None).unwrap()["venueProofs"].as_array().unwrap().iter().find(|r| r["venue"] == "directoryV2").unwrap().clone();
+    assert_eq!((&row["proofMode"], &row["address"]), (&json!("l1_proof"), &json!(hex::encode(address_of(&solana_squared_node::names::account())))));
+
+    // --- Alice takes @alice, from an account that nobody has seen before ---
+    let treasury = SigningKey::from_bytes(&load_secret_32(net.of.dir.join("keys/directory-treasury.key")).unwrap()).verifying_key().to_bytes();
+    let alice = wallet(14);
+    let payer = Keys::new([0x31; 32]);
+    let from = home_of(&payer.vk(), None, &PLAIN, 0);
+    net.act(|_| MempoolAction::CreateAccount { vk: payer.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None });
+    net.deposit(&address_of(&from), 5_000_000);
+    let mut hers = Browser { n: &net, front: front.clone(), desk: Default::default(), sent: vec![], drawn: 0 };
+    let (quote, params, _) = hers.terms();
+    assert_eq!([&quote["lamports"], &quote["slots"], &quote["treasury"]], [&json!(DIRECTORY_LEASE_LAMPORTS.to_string()), &json!(DIRECTORY_LEASE_SLOTS.to_string()), &json!(hex::encode(treasury))]);
+    hers.evaluate("alice", &quote, &params, None);
+    let job = oblivious_naming::job::Job {
+        secret: [0x44; 32], random: [0x55; 32], scope: solana_squared_node::names::Names::scope(&net.inst), guardians: [0; 32], replaces: None,
+        account: address_of(&from), solana: [0; 32], payment: alice.payee(1).0, name: "alice".into(),
+    };
+    let slot = num(&quote["slot"]);
+    let meta = json!({ "slot": quote["nextSlot"], "expiry": (slot + 500).to_string(), "mode": "global_handle", "toprfKeyCommit": quote["committee"] }).to_string();
+    let body = [b"DRGNV2J1".as_slice(), &(meta.len() as u32).to_le_bytes(), meta.as_bytes(), &job.to_bytes()].concat();
+    let (_, signed) = hers.call(json!({ "v2": "register" }), &body);
+    let signed: Value = serde_json::from_slice(&signed).unwrap();
+    // The lease: a leg of her account beside the directory's, and an exit to the treasury, under one transaction that names the registration.
+    let stmt: [u8; 50] = unhex(&signed["statement"]).try_into().unwrap();
+    let (seed, until, price) = ([0x77; 32], num(&net.get("/next")["slot"]) + 40, DIRECTORY_LEASE_LAMPORTS);
+    let directory = solana_squared_node::names::account();
+    let tx = tx_of(&lease_pay_salt(&stmt, key_of(&seed)), &[Crossing::value(key_of(&treasury), price)], [from, directory].into_iter());
+    let held = net.shown(&from);
+    let ledger = Ledger::genesis(vec![(from, held.account.clone())], &[]).unwrap();
+    let digest = Batch::new(net.inst, &ledger).leg_digest_until(&tx, &from, &PLAIN, &Moves::lamports(-(price as i64)), held.nonce, until).unwrap();
+    let auth = payer.sign(held.nonce, &digest).unwrap().to_bytes_until(until);
+    let op = json!({ "op": "register", "record": signed["record"], "signature": signed["signature"], "attestation": signed["attestation"],
+        "lease_payment": { "payer": hex::encode(address_of(&from)), "pay_salt_seed": hex::encode(seed), "auth": [hex::encode(auth)], "until": until } });
+    let was = net.balances(&[treasury]);
+    let receipt = ask("POST", &format!("{front}/names/v2/submit"), Some(&op)).unwrap();
+    let batch = num(&receipt["seq"]);
+    until_settled(&net, batch);
+    assert_eq!(net.shown(&from).lamports, 5_000_000 - price);
+    net.paid_out(batch, &[(treasury, price)], &was);
+
+    // --- Bob has the name, and finds her by it ---
+    let mut his = Browser { n: &net, front: front.clone(), desk: Default::default(), sent: vec![], drawn: 100 };
+    let found = his.find("alice");
+    assert_eq!((text(&found["step"]), &found["account"], &found["payment"]), ("opened", &json!(hex::encode(address_of(&from))), &json!(hex::encode(alice.payee(1).0))));
+    let one = his.sent.len();
+    assert_eq!(his.find("nobody")["step"], "absent");
+    let (first, second) = his.sent.split_at(one);
     assert_eq!(seen(first), seen(second), "the node sees the same of a name that is there and of one that is not");
-    let keys = [b"alice".to_vec(), oblivious_naming::derive_name_key("alice").unwrap().to_vec()];
-    assert!(stranger.sent.iter().all(|(_, b)| keys.iter().all(|k| !b.windows(k.len()).any(|w| w == &k[..]))));
-    let v = stranger.find(&n, "alice");
+    assert!(his.sent.iter().all(|(_, b)| !b.windows(5).any(|w| w == b"alice")));
+    // He saves her, and the next look says who she is to him.
+    his.find("alice");
+    his.call(json!({ "pin": { "petname": "Alice K" } }), &[]);
+    assert_eq!(his.find("alice")["petname"], "Alice K");
 
-    // --- What Bob calls her ---
-    stranger.call(json!({ "pin": { "petname": "Alice K" } }), &[]).unwrap();
-    assert_eq!(stranger.find(&n, "alice")["petname"], "Alice K");
+    // --- And pays her out of his private balance ---
+    let bob = wallet(15);
+    let purse = user(51);
+    let public = account_of(&purse);
+    net.open_account(&purse);
+    net.deposit(&address_of(&public), 200_000_000);
+    let (note, record) = amm::pay_to(&bob.payee(1), NATIVE, 100_000_000, &[11; 32]).unwrap();
+    shield(&net, &env, &purse, note, &record, 5_000);
+    let (mine, tree) = bob.find(&checked(&net, &env));
+    let (at, owned) = mine.iter().find(|(_, o)| o.note == note).unwrap();
+    let to = Payee(unhex(&found["payment"]).try_into().unwrap());
+    let (paid, kept) = amm::pay_to(&to, NATIVE, 40_000_000, &[12; 32]).unwrap();
+    let (left, rest) = amm::pay_to(&bob.payee(2), NATIVE, 60_000_000, &[13; 32]).unwrap();
+    let scope = amm::scope(&net.inst, &env.notes);
+    let made = renew_notes(owned, paid.amount, (paid.owner_root, paid.salt), (left.owner_root, left.salt)).unwrap();
+    let spend = Spending::new(scope, renew_binding(&scope), owned, *at, &tree, made, 0).unwrap().prove_for(net.m().bin_profile(), [14; 32], env.shielded.on_l1()).unwrap();
+    let record = |r: &NoteRecord| { let w = wire(r); json!({ "commitment": w.commitment_hex, "leafIndex": "0", "ciphertext": w.ciphertext_hex, "body": w.body_hex, "sealed": null }) };
+    // Without the record of what is left, everybody would see that somebody was paid.
+    let bare = json!({ "spend": hex::encode(spend.to_bytes()), "kept": record(&kept), "rest": record(&kept) });
+    assert!(net.post("/renew", &bare).unwrap_err().contains("without its record"));
+    net.post("/renew", &json!({ "spend": hex::encode(spend.to_bytes()), "kept": record(&kept), "rest": record(&rest) })).unwrap();
 
-    // --- Paying her ---
-    let (seed, lamports) = ([0x5E; 32], 1_000_000u64);
-    let (link, slot_salt) = (Keys::new(seed), n.salt());
-    let to = home_of(&link.vk(), None, &COMMITMENT, 0);
-    n.act(|slot| {
-        let from = account_of(&bob);
-        let tx = tx_of(&slot_salt, &[], [from, to].into_iter());
-        let s = n.shown(&from);
-        let paid = n.leg(&tx, &from, &s, &vk_of(&VkDesc::Signer(addr(&bob))), &COMMITMENT, Moves::lamports(-(lamports as i64)), s.nonce, slot);
-        let got = Claim::Leg { tx, key: to, commitment: COMMITMENT, moves: Moves::lamports(lamports as i64), before: COMMITMENT, vk: link.vk(), nonce: 0, slot }.digest(&n.inst).unwrap();
-        MempoolAction::TransferOrExit {
-            salt: slot_salt, from, from_new_commitment: COMMITMENT, to: Some(to), to_new_commitment: Some(COMMITMENT), to_new_vk: Some(link.vk()), exit_recipient_hex: None,
-            lamports, asset: NATIVE, token_amount: 0, fee: 0,
-            auth_hex: [hex::encode(bob.sign(&wide(&paid)).to_bytes()), hex::encode(link.sign(0, &got).unwrap().to_bytes())].join(","),
-            signer_pubkey_hex: Some(format!("{},", hex::encode(addr(&bob)))),
-        }
-    });
-    let (_, envelope) = stranger.call(json!({ "seal": { "to": v["payment"], "seed": hex::encode(seed), "random": hex::encode([9; 32]) } }), &[]).unwrap();
-    let seq = n.act(|_| MempoolAction::NameLetter { envelope_hex: hex::encode(&envelope) });
-    assert_eq!(names_of(&n.served(1, seq).data).unwrap().letters, [envelope]);
-    // She reads every letter, and one opens.
-    let letters = ask("GET", &format!("{}/names/letters/0", n.gateway), None).unwrap();
-    let opened: Vec<_> = letters.as_array().unwrap().iter().filter_map(|l| mail::open(&here.payment, &unhex(&l["envelope_hex"]))).collect();
-    assert_eq!(opened.iter().map(|s| **s).collect::<Vec<_>>(), [seed]);
-    assert!(letters.as_array().unwrap().iter().all(|l| mail::open(&eve.payment, &unhex(&l["envelope_hex"])).is_none()));
-    assert_eq!(n.shown(&to).lamports, lamports, "what the seed opens is there for her to take");
-
-    // --- And the name goes on ---
-    let elsewhere = Named { account: [0x77; 32], ..Named::new(3, at_alice) };
-    n.act(|_| elsewhere.takes(&n, "alice", Some(0), 5));
-    let v = stranger.find(&n, "alice");
-    assert_eq!((text(&v["account"]), text(&v["changes"]), &v["warning"]), (&hex::encode([0x77; 32])[..], "1", &Value::Null));
+    // She looks at her notes as she always does, and it is there: nothing to take, and nothing that he can take back.
+    let state = checked(&net, &env);
+    let (hers, _) = alice.find(&state);
+    assert_eq!(hers.iter().map(|(_, o)| o.note).collect::<Vec<_>>(), [paid]);
+    let said = state.to_string();
+    for of_her in [hex::encode(paid.owner_root), hex::encode(alice.payee(1).0)] {
+        assert!(!said.contains(&of_her), "the ledger does not say who was paid");
+    }
+    drop(front_proc);
 }
 
-#[test]
-fn a_name_is_found_and_paid_by_the_whole_directory() {
-    found_and_paid(false);
-}
-
-#[test]
-fn a_name_is_found_and_paid_by_private_queries() {
-    found_and_paid(true);
+/// Wait until Solana has settled the batch `seq`.
+fn until_settled(n: &Net, seq: u64) {
+    until("the registration to settle", || (n.see().seq > seq).then_some(()));
 }
