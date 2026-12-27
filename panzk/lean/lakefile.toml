@@ -78,6 +78,10 @@ root = "SsqFoldEmit"
 name = "wallet-book-emit"
 root = "WalletBookEmit"
 
+[[lean_exe]]
+name = "general-venue-emit"
+root = "GeneralVenueEmit"
+
 # A batch and the proofs of its claims as one proof: `lake exe ssq-closing-emit <panzk-zkvm/artifacts/sem_vm>`.
 [[lean_exe]]
 name = "ssq-closing-emit"
