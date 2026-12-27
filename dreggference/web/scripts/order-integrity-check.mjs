@@ -386,7 +386,7 @@ try {
     location.hash = "#/markets/pool";
     connect(state2);
     await import("/src/main.tsx");
-    await wait(() => root.innerText.includes("No active pool"), "empty pool");
+    await wait(() => root.innerText.includes("This pool takes no public orders"), "the page of the pool");
     check("singleton opens account and suppresses empty quotes", location.hash === "#/markets/pool/" + base58(a) &&
       !el(".quote,.sum output,.viz-svg") && root.textContent.includes("settles_with_claims") && root.textContent.includes("flow-order.json") && !root.textContent.includes("fission_order"));
     location.hash = "#/network/sealed";
