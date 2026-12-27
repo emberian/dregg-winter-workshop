@@ -2,7 +2,7 @@
 import PanZk.Zkvm.TransparentMachineChild
 import PanZk.Zkvm.TransparentHidingOpening
 import PanZk.Zkvm.SolanaSquaredMosaicLeg
-import PanZk.Zkvm.SolanaSquaredRvCfgLeg
+import PanZk.Zkvm.SolanaSquaredKvLeg
 import PanZk.Zkvm.CpiJoin
 import PanZk.Zkvm.LastProofHashing
 import PanZk.Zkvm.SemVmLinkChecks
@@ -89,6 +89,11 @@ def main (args : List String) : IO Unit :=
     let some a := asset.toNat? | throw (IO.userError "expected an asset id")
     unless a < 2^64 do throw (IO.userError "asset id out of range")
     SolanaSquared.MosaicLeg.emit source n dest (some a.toUInt64) true
+  | ["--rvcfg-kv-leg", keyPath, mosvkPath, slots, asset, dest] => do
+    let some n := slots.toNat? | throw (IO.userError "expected an opening count")
+    let some a := asset.toNat? | throw (IO.userError "expected an asset id")
+    unless a < 2^64 do throw (IO.userError "asset id out of range")
+    SolanaSquared.KvLeg.emit keyPath mosvkPath n a.toUInt64 dest
   | ["--rvcfg-leg", keyPath, mosvkPath, states, dest] => do
     let some n := states.toNat? | throw (IO.userError "expected a state word count")
     SolanaSquared.RvCfgLeg.emit keyPath mosvkPath n dest
