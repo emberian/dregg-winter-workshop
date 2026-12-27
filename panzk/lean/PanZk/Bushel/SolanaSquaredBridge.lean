@@ -204,6 +204,26 @@ theorem inside_of_exact {v : Vault} (good : GoodVk w) {over : AssetId → Int} {
 abbrev exitStatement (H : Comp) (vault : Dg) (k : SolanaSquared.Key) (to before com : Dg) (d0 nonce slot' : Word) : LegStatement :=
   legSt (exitTx H vault (nar k) to) (nar k) com d0 0#64 0#64 before nonce slot'
 
+/-- Compute what the exit releases from the session in hand. A holder
+constructing a proof already has this session. Soundness of the verifier
+is needed when interpreting someone else's move in `frozen_kept`. -/
+theorem exit_of_session {v : Vault} {m n : Nat} {y : B.State}
+    (at_ : Inside K v k w m y) {to com : Dg} {d0 nonce slot' : Word} (moves : d0.toInt = -(n : Int))
+    {x : Session B} (says : K.Says (exitStatement H vault k to (stand v.went (slot k) (nar w.commitment)) com d0 nonce slot') x) :
+    (wide com = K.H (K.count x, K.last x) ∧ B.Inv K.p (K.last x) ∧ K.held (K.last x) native = K.held y native - n) ∨
+      SolanaSquaredInterop.Broken K.H [(m, y), (x.n, x.s)] := by
+  refine (same_or_broken (Q := [(m, y), (x.n, x.s)]) (by simp) (by simp) (at_.commitment.symm.trans says.before)).imp_left fun eq => ?_
+  obtain ⟨-, es⟩ := Prod.mk.inj eq
+  obtain ⟨inv, books⟩ := SolanaSquaredInterop.journal_books K x.calls x.n x.s (es ▸ at_.inv)
+  refine ⟨says.after, inv, ?_⟩
+  have d := says.deltas native
+  have b := books native
+  have e : DeltaVec.net (exitStatement H vault k to (stand v.went (slot k) (nar w.commitment)) com d0 nonce slot').deltas native = d0.toInt := by
+    simp [exitStatement, legSt, deltasOf, DeltaVec.net]
+  rw [e, moves, Host.entries] at d
+  rw [Host.last, b, ← d, ← es]
+  omega
+
 /-- **A leg out of a frozen vault is a session of the class**: what it releases is what the object's state gives up, and where it goes on from is a state the class
 allows. -/
 theorem exit_is_a_session (good : GoodVk w) (hosted : Hosted (l1Backend H Q N vault) K open_ w.vk) {v : Vault} {m n : Nat} {y : B.State}
@@ -217,17 +237,7 @@ theorem exit_is_a_session (good : GoodVk w) (hosted : Hosted (l1Backend H Q N va
   have says := hosted _ _ ok
   intro x
   change K.Says _ x at says
-  refine (same_or_broken (Q := [(m, y), (x.n, x.s)]) (by simp) (by simp) (at_.commitment.symm.trans says.before)).imp_left fun eq => ?_
-  obtain ⟨-, es⟩ := Prod.mk.inj eq
-  obtain ⟨inv, books⟩ := SolanaSquaredInterop.journal_books K x.calls x.n x.s (es ▸ at_.inv)
-  refine ⟨says.after, inv, ?_⟩
-  have d := says.deltas native
-  have b := books native
-  have e : DeltaVec.net (exitStatement H vault k to (stand v.went (slot k) (nar w.commitment)) com d0 nonce slot').deltas native = d0.toInt := by
-    simp [exitStatement, legSt, deltasOf, DeltaVec.net]
-  rw [e, moves, Host.entries] at d
-  rw [Host.last, b, ← d, ← es]
-  omega
+  exact exit_of_session at_ moves says
 
 /-- Whoever has the state can prove any session of the class that is a leg out of this vault. -/
 def Proves (N : Native M) (H : Comp) (vault : Dg) (K : Host B) (k : SolanaSquared.Key) (w : VkAccount) : Prop :=
@@ -238,9 +248,9 @@ def Proves (N : Native M) (H : Comp) (vault : Dg) (K : Host B) (k : SolanaSquare
 releases `n` lamports to `to`. The vault pays them on its proof, whatever it paid before to whomever, and the object is inside at the session's last state. So its
 holder goes on by the class's rules, call by call, until those leave nothing more to take. Or two of the two states named have one commitment.
 
-`who` is the prover's completeness for the class, `hosted` the key's soundness. `when` and `at_` are the clock: a leg is made for a slot no older than a proof may be. -/
+`who` is the prover's completeness for the class. `when` and `at_` are the clock: a leg is made for a slot no older than a proof may be. -/
 theorem bushel_never_locked (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) (u : Under H Q v s)
-    (here : (k, .vk w) ∈ s.accounts) (unshown : ∀ e ∈ v.shown, e.1 ≠ slot k) (hosted : Hosted (l1Backend H Q N vault) K open_ w.vk) (who : Proves N H vault K k w)
+    (here : (k, .vk w) ∈ s.accounts) (unshown : ∀ e ∈ v.shown, e.1 ≠ slot k) (who : Proves N H vault K k w)
     {m n : Nat} {y : B.State} (in_ : Inside K v k w m y) {now t : Nat} (when : v.settledAt ≤ t ∧ t ≤ now ∧ now ≤ t + proofAge)
     {to com : Dg} {d0 slot' : Word} (at_ : slot'.toNat = s.slot + (t - v.settledAt)) (moves : d0.toInt = -(n : Int)) {x : Session B}
     (says : K.Says (exitStatement H vault k to (stand v.went (slot k) (nar w.commitment)) com d0 (w64 w.nonce + w64 (legs v.went (slot k))) slot') x)
@@ -248,9 +258,8 @@ theorem bushel_never_locked (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N 
     (∃ v' m' y', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧ Inside K v' k w m' y' ∧
         K.held y' native = K.held y native - n) ∨
       ∃ z, SolanaSquaredInterop.Broken K.H [(m, y), z] := by
-  have good : GoodVk w := by have g := u.good.ledger.accounts _ here; cases g; assumption
   have shown := who _ _ _ _ _ _ x says
-  rcases exit_is_a_session good hosted in_ moves shown with ⟨com', inv, held⟩ | b
+  rcases exit_of_session in_ moves says with ⟨com', inv, held⟩ | b
   · have fits : out v.escaped (slot k) + n ≤ lam (.vk w) := by
       have := in_.backed
       have := nonneg _ inv
@@ -380,6 +389,7 @@ end PanZk.Bushel.SolanaSquaredBridge
 #assert_std_axioms
   PanZk.Bushel.SolanaSquaredBridge.bushel_step_preserves_solanasquared_conservation
   PanZk.Bushel.SolanaSquaredBridge.bushel_upgrade_preserves_floor_and_balance
+  PanZk.Bushel.SolanaSquaredBridge.exit_of_session
   PanZk.Bushel.SolanaSquaredBridge.exit_is_a_session
   PanZk.Bushel.SolanaSquaredBridge.bushel_never_locked
   PanZk.Bushel.SolanaSquaredBridge.frozen_kept
