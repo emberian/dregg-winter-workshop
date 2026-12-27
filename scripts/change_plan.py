@@ -142,7 +142,9 @@ def lean(tree, files, rows, notes):
     for name, kind, d, target, args, outputs, cap, after in rows:
         written = [root for (proj, exe), root in emitters.items() if proj == d and (target == exe if kind == 'lean'
                    else re.search(r'(?<![\w-])' + re.escape(exe) + r'(?![\w-])', target))]
-        if any(root in names or '+' + root in targets.get(d, ()) for root in written):
+        # A local root (often Main) shadows homonyms in other projects. The
+        # project-qualified targets already include edits and direct importers.
+        if any('+' + root in targets.get(d, ()) or (root in names and (d, root) not in local) for root in written):
             notes.append(f'{name} writes {len(outputs.split())} outputs')
             yield Job('lb', ('scripts/emit-all', name))
         elif any(reaches(d, root) for root in written):

@@ -334,6 +334,16 @@ class Candidate(unittest.TestCase):
         self.assertEqual([job.args[3:] for job in jobs if job.args[0] == 'lake'], [('+M',), ('+Client',)])
         self.assertIn(Job('lb', ('scripts/emit-all', 'out')), jobs)
 
+    def test_local_main_shadows_other_projects_emitter(self):
+        files = {'p/lakefile.toml': 'name="p"\n[[lean_exe]]\nname="first"',
+                 'q/lakefile.toml': 'name="q"\n[[lean_exe]]\nname="second"',
+                 'p/Main.lean': 'def n := 1', 'q/Main.lean': 'def n := 2',
+                 ARTS: 'one\tlean\tp\tfirst\t-\tone.bin\t1\t-\ntwo\tlean\tq\tsecond\t-\ttwo.bin\t1\t-\n'}
+        tree, _ = self.make(files)
+        for project, output in [('p', 'one'), ('q', 'two')]:
+            jobs, _ = plan(tree, self.base, {project + '/Main.lean'})
+            self.assertEqual([j.args for j in jobs if j.args[0] == 'scripts/emit-all'], [('scripts/emit-all', output)])
+
     def test_emitter_that_imports_the_edit(self):
         files = {'p/lakefile.toml': 'name="p"\n[[lean_exe]]\nname="near"\nroot="Near"\n[[lean_exe]]\nname="far"\nroot="Far"',
                  'p/M.lean': 'def n := 1', 'p/Near.lean': 'import M', 'p/Mid.lean': 'import M', 'p/Far.lean': 'import Mid',
