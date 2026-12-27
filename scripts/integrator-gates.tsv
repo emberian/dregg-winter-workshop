@@ -552,6 +552,8 @@ bounded-state	panzk-zkvm	lib	-	solana_squared::step::exit_suffixes_match_the_ori
 bounded-state	panzk-zkvm	lib	-	solana_squared::step::calls_reuse_the_prefix_and_restore_it_on_late_refusal	light	-	--exact
 ssq-node-on-lean	solana-squared-node	lib	-	vault_program:: l1::clean:: l1::external::	light	-	--nocapture
 ssq-matrix	solana-squared-node	lib	-	l1::clean::quorum_tests::custody_soak::exchange_conviction_handover_halt_and_wind_out	heavy	GATE_GB=24	--ignored --exact --nocapture --test-threads=1
+frozen-venue-rights	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::rights::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+frozen-venue-rights-cli	solana-squared-node	lib	-	l1::way_out::right::tests::	light	-	--nocapture
 ssq-custody-seats	solana-squared-node	lib	-	quorum_seat:: core::settlement_tests::	light	-	--nocapture
 ssq-custody-seats	panzk-zkvm	lib	-	solana_squared::step::approval::	light	-	-
 settle-clean-restart	solana-squared-node	lib	last-proof	l1::external::decider::ssqbdec1_noncurrent_header_recovers_both_accounts	light	-	--exact --nocapture
