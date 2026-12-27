@@ -3020,7 +3020,7 @@ impl Work {
                     return Err("unfunded pre-onboarding invoice".into());
                 }
             }
-            Op::Approve { .. } | Op::Graduate { .. } => {}
+            Op::Approve { .. } | Op::Graduate { .. } | Op::Refund { .. } => {}
             _ => return Err("expected an onboarding action".into()),
         }
         let slot = self.slot();

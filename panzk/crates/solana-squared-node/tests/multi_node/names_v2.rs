@@ -341,6 +341,7 @@ fn multi_seat_directory_graduation_and_recovery() {
         published,
         note: gift.note,
         memo: gift.memo,
+        expires_at: None,
     };
     assert_eq!(lock.anchor().unwrap().ct_da_digest, anchor.ct_da_digest);
     let invoice = lock

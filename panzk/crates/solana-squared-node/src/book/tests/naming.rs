@@ -316,6 +316,24 @@ fn a_long_sidecar_takes_its_own_room_and_a_batch_closes_once() {
     let local = Local::new(dir.path(), None);
     let descriptor = local.serve(&meta, "tables", &[]).unwrap();
     let path = format!("query/{}", hex::encode(pins.descriptor));
+    let preimage = t.state.names.v2.machine.preimage();
+    let light = ShortReader::new(&preimage, &pins.directory, &pins.root).unwrap();
+    let records = compact::read(&descriptor, &pins.descriptor, &pins.root, &pins.directory).unwrap();
+    let (key, mut client) = records.session(&[11; 32]).unwrap();
+    let id = local.serve(&meta, &format!("{path}/register"), &key).unwrap();
+    let stream = format!("{path}/{}", hex::encode(id));
+    for (index, (key, expected)) in [(first, Some(&long)), (second, Some(&raw)), ([18; 50], None)].into_iter().enumerate() {
+        let proof = local.serve(&meta, &format!("{path}/opening"), &key).unwrap();
+        assert_eq!(light.verify(&key, &proof).unwrap(), expected.map(Vec::as_slice));
+        let (body, pending) = client.ask(&key).unwrap();
+        assert!(body.len() < oblivious_naming::remote::KEY_BYTES);
+        let route = format!("{stream}/{index}");
+        let reply = local.serve(&meta, &route, &body).unwrap();
+        assert!(local.serve(&meta, &route, &body).is_err());
+        let (row, next) = pending.finish_next(&reply).unwrap();
+        assert_eq!(row.as_ref(), expected);
+        client = next;
+    }
     let mut sizes = None;
     for (key, expected) in [(first, Some(&long)), (second, Some(&raw)), ([18; 50], None)] {
         let records = compact::read(&descriptor, &pins.descriptor, &pins.root, &pins.directory).unwrap();
@@ -354,6 +372,15 @@ fn metered_toprf_survives_a_seat_restart() {
 
 #[test]
 fn approved_slot_releases_once_and_graduation_is_atomic() {
+    settle_gift(false);
+}
+
+#[test]
+fn expired_lock_returns_the_funded_note_to_the_sender_once() {
+    settle_gift(true);
+}
+
+fn settle_gift(refund: bool) {
     use dsig_realcrypto::mlkem1024::MlKem1024DecapsKey;
     use pqtr_sched::{Tag, Slot, Kind};
     let dir = tempfile::tempdir().unwrap();
@@ -377,13 +404,37 @@ fn approved_slot_releases_once_and_graduation_is_atomic() {
     let lock = Lock {
         gate: pk(&gate), incarnation: 0, tag: hex::encode(tag.encode()), policy: hex::encode(policy.claim_policy_commit()),
         ciphertext: hex::encode(&ciphertext), seed_commit: anchor.drgpool5_note_cm, published: vec![published_bytes],
-        note: gift.note, memo: gift.memo,
+        note: gift.note, memo: gift.memo, expires_at: Some(t.state.tip.slot + 5),
     };
     assert_eq!(lock.anchor().unwrap().ct_da_digest, anchor.ct_da_digest);
     let b = lock.invoice(&scope, t.member.pool.as_ref().unwrap().notes).unwrap();
+    let mut perpetual = lock.clone();
+    perpetual.expires_at = None;
+    assert_ne!(perpetual.invoice(&scope, b.notes).unwrap().address(), b.address());
+    assert!(!serde_json::to_string(&perpetual).unwrap().contains("expires_at"));
     let place = item(Op::Lock { signature: sig(&gate, &lock.message(&scope)), lock: lock.clone() });
     assert!(t.batch(&[], vec![place.clone()], &[]).results[0].is_err());
     t.batch(&[(address_of(&b.address()), SOL)], vec![place], &[]).results[0].as_ref().unwrap();
+    let return_note = |discovery| item(Op::Refund { tag: lock.tag.clone(), discovery });
+    if refund {
+        let sender = Trader { sk: gift.spend, wallet: gift.wallet, nonce: 1, last: None, binding: [0; 32] };
+        let original = return_note(gift.discovery.clone());
+        assert_eq!(lock.refund_terms().unwrap().unwrap().sender, note.owner_root);
+        assert!(t.batch(&[], vec![original.clone()], &[]).results[0].is_err());
+        assert!(t.batch(&[], vec![original.clone()], &[]).results[0].is_err());
+        assert_eq!(t.state.tip.slot + 1, lock.expires_at.unwrap());
+        assert!(t.records.is_empty());
+        assert!(t.state.names.v2.locks.contains_key(&tag));
+        let other = names::v2::Gift::derive(&scope, &[99; 32], SOL).unwrap();
+        let attempts = t.batch(&[], vec![return_note(other.discovery), original.clone()], &[]).results;
+        assert!(attempts[0].is_err());
+        attempts[1].as_ref().unwrap();
+        assert!(!t.state.names.v2.locks.contains_key(&tag));
+        assert_eq!(sender.notes(&t, NATIVE)[0].note, note);
+        assert!(t.batch(&[], vec![original], &[]).results[0].is_err());
+        assert_eq!(t.records.len(), 1);
+        return;
+    }
     let claimant = principal(25);
     let dk = MlKem1024DecapsKey::keygen_from_seed(&[18; 32], &[39; 32]);
     let req = ModeEClaimRequest::build(lock.gate, 0, &anchor, &policy, *dk.encapsulation_key(), owner_pin(&claimant)).unwrap();
@@ -409,6 +460,9 @@ fn approved_slot_releases_once_and_graduation_is_atomic() {
     let results = t.batch(&[], vec![approve.clone(), approve], &[]).results;
     results[0].as_ref().unwrap();
     assert!(results[1].is_err());
+    assert_eq!(t.state.tip.slot + 1, lock.expires_at.unwrap());
+    assert!(t.batch(&[], vec![return_note(gift.discovery.clone())], &[]).results[0].is_err());
+    assert!(t.state.names.v2.approvals.contains_key(&nf));
     let meta = t.state.names.v2_metadata(true).unwrap();
     let escrow_path = format!("escrow/{}", lock.tag);
     let approval_path = format!("approval/{}", hex::encode(nf));

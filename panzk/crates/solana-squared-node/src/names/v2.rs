@@ -125,6 +125,10 @@ pub struct Lock {
     pub published: Vec<String>,
     pub note: PaidNote,
     pub memo: Hash,
+    /// First refundable ledger slot. Omitted on original perpetual invoices.
+    /// The gate signature and the funded address both bind these terms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 /// Wallet-side derivation only. Use a fresh 32-byte seed for each gift.
@@ -160,6 +164,14 @@ impl Gift {
 }
 
 impl Lock {
+    /// A gift's depositor keeps the seed until approval or refund. Before
+    /// approval only the depositor has the fixed note's discovery and spend
+    /// keys. Its owner root is the sender address on the release board.
+    pub fn refund_terms(&self) -> Result<Option<RefundTerms>, String> {
+        let Some(expires_at) = self.expires_at else { return Ok(None) };
+        Ok(Some(RefundTerms { sender: self.note.note()?.owner_root, expires_at }))
+    }
+
     pub fn anchor(&self) -> Result<SilentPreOnboardAnchor, String> {
         let ct = hex::decode(&self.ciphertext).map_err(err)?;
         if ct.is_empty() { return Err("no encrypted seed".into()); }
@@ -237,6 +249,8 @@ pub enum Op {
     Register { record: String, signature: String, attestation: Option<String> },
     Lock { lock: Lock, signature: String },
     Approve { claim: Approval },
+    /// Supply the original discovery record. No destination or amount is chosen here.
+    Refund { tag: String, discovery: ShieldedRecordWire },
     Graduate { nf: Hash, record: String, signature: String, gate_sig: String, discovery: ShieldedRecordWire },
 }
 
@@ -464,6 +478,7 @@ impl State {
     }
 
     fn advance(&mut self, slot: u64) -> Result<(), String> {
+        self.board.advance_clock(slot).map_err(err)?;
         // A second action or seal at this slot has no new expiry to process.
         if self.machine.slot() == slot { return Ok(()); }
         self.step(&Clock, &od::Action::AdvanceClock(slot))?;
@@ -580,10 +595,20 @@ impl State {
                 }).collect::<Result<_, String>>()?;
                 SilentPreOnboardEscrow::new(anchor.slot_tag, setup.threshold, anchor.claim_policy_commit, seats).map_err(err)?;
                 if self.locks.contains_key(&anchor.slot_tag) { return Err("duplicate escrow".into()); }
-                // The underlying NoteBox pays one fixed note. It has no sender
-                // refund leg, so it must remain claimable without a deadline.
-                self.board.lock_escrow(lock.gate, lock.incarnation, anchor, None).map_err(err)?;
+                self.board.lock_escrow(lock.gate, lock.incarnation, anchor, lock.refund_terms()?).map_err(err)?;
                 self.locks.insert(anchor.slot_tag, lock);
+            }
+            Op::Refund { tag, discovery } => {
+                let tag = Tag::decode(&bytes::<41>(&tag)?).map_err(err)?;
+                let lock = self.locks.remove(&tag).ok_or("no pending escrow")?;
+                let credit = self.board.refund_expired(tag).map_err(err)?;
+                let note = lock.note.note()?;
+                if credit.sender != note.owner_root || credit.value != note.amount || credit.note_cm != lock.seed_commit {
+                    return Err("refund disagrees with the funded gift".into());
+                }
+                // Draft::onboard uses the original box, memo and amount. A failed
+                // payout discards this draft, including the board consumption.
+                payout = Some((lock, discovery));
             }
             Op::Approve { claim } => {
                 let verifier = claim.verifier(scope, self.setup.as_ref().ok_or("no notary")?)?;

@@ -23,6 +23,15 @@
 //!
 //! # Wire protocol
 //!
+//! A sender choosing expires_at keeps the gift seed. From that slot the
+//! sender can submit Refund with the tag and original discovery record if
+//! no approval was issued. Old invoices without a deadline remain valid.
+//! POST ask/<snapshot>/register once with the evaluation key, then
+//! ask/<snapshot>/<hex reader id>/<ordinal> with selections only, in
+//! order starting at zero. A new snapshot requires a new registration.
+//! POST ask/<snapshot>/opening with a raw key for a public Merkle answer.
+//! This last method reveals the lookup key to the mirror.
+//!
 //! * POST a [`crate::names::v2::Op`] as JSON to `/names/v2/submit`.
 //!   Sign the setup using the manifest authority. A sender must fund
 //!   [`crate::names::v2::Lock::invoice`] before submitting a lock.
@@ -67,6 +76,8 @@ use crate::names::v2::{Approval, Hash, Lock, Setup, bytes, err};
 struct Mirror {
     pins: Hash,
     native: CompactServer,
+    openings: oblivious_naming::vpir::Openings,
+    readers: std::collections::VecDeque<([u8; 16], oblivious_naming::remote::active::Registered)>,
 }
 
 impl Mirror {
@@ -81,7 +92,32 @@ impl Mirror {
         let native = CompactServer::from_snapshot(&data, setup.committee()?.as_ref()).map_err(err)?;
         let pins = sha256(&native.descriptor);
         if pins != snapshot(v)? { return Err("mirror disagrees with the certified snapshot".into()); }
-        Ok(Self { pins, native })
+        let openings = data.into_openings().map_err(err)?;
+        Ok(Self { pins, native, openings, readers: Default::default() })
+    }
+
+    fn answer(&mut self, suffix: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        let (digest, route) = suffix.split_once('/').map_or((suffix, None), |(d, r)| (d, Some(r)));
+        if bytes::<32>(digest)? != self.pins { return Err("stale snapshot".into()); }
+        match route {
+            None => self.native.answer(body).map_err(err),
+            Some("opening") => self.openings.answer(body.try_into().map_err(|_| "expected a lookup key")?).map_err(err),
+            Some("register") => {
+                let id = super::id_of(&self.pins, body);
+                if self.readers.iter().any(|(old, _)| *old == id) { return Err("key already registered".into()); }
+                let reader = self.native.register(body).map_err(err)?;
+                if self.readers.len() == super::READERS { self.readers.pop_front(); }
+                self.readers.push_back((id, reader));
+                Ok(id.to_vec())
+            }
+            Some(route) => {
+                let (id, ordinal) = route.split_once('/').ok_or("missing query number")?;
+                let id = bytes::<16>(id)?;
+                let (_, reader) = self.readers.iter_mut().find(|(old, _)| *old == id).ok_or("unknown reader")?;
+                if ordinal != reader.ordinal().to_string() { return Err("out of order query".into()); }
+                reader.answer(body).map_err(err)
+            }
+        }
     }
 }
 
@@ -273,7 +309,7 @@ impl Local {
         let escrow = locks.into_iter().find(|l| bytes::<41>(&l.tag).ok() == Some(req.slot_tag.encode()))
             .ok_or("missing certified escrow")?;
         let mut board = PreOnboardIncarnationBoard::default();
-        board.lock_escrow(escrow.gate, escrow.incarnation, escrow.anchor()?, None).map_err(err)?;
+        board.lock_escrow(escrow.gate, escrow.incarnation, escrow.anchor()?, escrow.refund_terms()?).map_err(err)?;
         board.approve_claim(req, &verifier).map_err(err)?;
         let cert = board.approved_certificate(&nf, body).map_err(err)?;
         let mut guard = lock(&self.release);
@@ -340,14 +376,13 @@ impl Local {
             let setup = serde_json::from_value(v["setup"].clone()).map_err(err)?;
             *guard = Some(Mirror::build(v, &setup)?);
         }
-        let m = guard.as_ref().unwrap();
+        let m = guard.as_mut().unwrap();
         match path {
             "snapshot" | "tables" => Ok(m.native.descriptor.clone()),
             _ => {
                 let (kind, digest) = path.split_once('/').ok_or("missing digest")?;
-                let pin: Hash = bytes(digest)?;
                 match kind {
-                    "ask" | "query" if pin == pins => m.native.answer(body).map_err(err),
+                    "ask" | "query" => m.answer(digest, body),
                     _ => Err("unknown or stale snapshot".into()),
                 }
             }
