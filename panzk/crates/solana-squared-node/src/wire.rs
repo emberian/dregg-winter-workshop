@@ -3564,6 +3564,9 @@ pub enum ProverJob {
         seq: u64,
         circuit: [u8; 32],
         verifier: [u8; 32],
+        // Supplied exclusively by this worker's checked manifest after receipt.
+        #[serde(skip)]
+        local_verifiers: Vec<([u8; 32], [u8; 32])>,
         rotation: Option<crate::l1::clean::Rotation>,
         #[serde(with = "packed_bytes")]
         statement: Vec<u8>,

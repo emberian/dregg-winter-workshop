@@ -113,9 +113,8 @@ impl Worker {
             if let Some((_, action)) = self.proved.as_ref().filter(|(seq, _)| *seq == l1.seq && !l1.frozen)
                 && self.rescue.is_none_or(|(_, t)| c.now_ms.saturating_sub(t) >= 4 * c.retry_ms())
             {
-                let L1Action::SettleExternal { frame, .. } = action else { return Err("expected a custody receipt".into()) };
-                let p = c.manifest.proof_programs().ok_or("no custody vault")?;
-                if let Err(e) = super::custody::current(c, frame, p.decider, p.batch_circuit) {
+                let L1Action::SettleExternal { frame, pair: Some((program, name)), .. } = action else { return Err("expected a custody receipt".into()) };
+                if let Err(e) = super::custody::current(c, frame, *program, *name) {
                     self.proved = None;
                     return Err(e);
                 }
@@ -195,7 +194,7 @@ impl Worker {
                 return Ok(vec![]);
             }
             super::custody::current(c, &frame, proof.program, proof.circuit)?;
-            let action = L1Action::SettleExternal { frame, proof: proof.bytes, state_size: proof.state };
+            let action = L1Action::SettleExternal { frame, proof: proof.bytes, state_size: proof.state, pair: Some((proof.program, proof.circuit)) };
             self.proved = Some((frame.batch, action.clone()));
             self.rescue = Some((frame.batch, c.now_ms));
             return Ok(vec![NodeEffect::SubmitL1(action)]);
@@ -255,6 +254,8 @@ impl Worker {
                 if self.busy.is_some() {
                     return Ok(vec![]);
                 }
+                #[cfg(feature = "last-proof")]
+                let job = super::custody::local_job(&c.manifest, job)?;
                 (self.busy, self.said_ms, self.of) = (Some((id, c.now_ms)), c.now_ms, from);
                 Ok(vec![NodeEffect::RunProverJob(job)])
             }

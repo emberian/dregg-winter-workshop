@@ -29,6 +29,10 @@ pub struct Programs {
     pub stake: Address,
     pub decider: Address,
     pub batch_circuit: Address,
+    /// Additional (verifier program, circuit name) pairs, in commitment order.
+    /// The primary pair is always first. Absence preserves the original singleton wire format.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_verifiers: Vec<vault::SettleKeyV3>,
     pub escape_circuit: Address,
     pub epoch_key_hash: Address,
     pub force_window: u64,
@@ -54,11 +58,34 @@ impl Programs {
     pub fn verifier(&self, escape: bool) -> Address {
         self.escape_verifier.filter(|_| escape).unwrap_or(self.decider)
     }
-    fn pin(&self, vault: &Address, escape: bool) -> Address {
+    pub(crate) fn batch_keys(&self) -> impl Iterator<Item = vault::SettleKeyV3> + '_ {
+        std::iter::once((self.decider, self.batch_circuit)).chain(self.batch_verifiers.iter().copied())
+    }
+
+    pub(crate) fn validate_batch_keys(&self) -> Result<(), String> {
+        if self.batch_verifiers.len() >= vault::MAX_SETTLE_KEYS_V3 {
+            return Err("a custody vault accepts at most eight batch verifiers".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (program, circuit) in self.batch_keys() {
+            if program == [0; 32] || circuit == [0; 32] || circuit == self.escape_circuit || !seen.insert((program, circuit)) {
+                return Err("zero, duplicate or escape key in the batch verifier set".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn batch_pin(&self, vault: &Address, pair: vault::SettleKeyV3) -> Result<vault::SettlePinV3, String> {
+        self.validate_batch_keys()?;
+        vault::SettlePinV3::new(&HostKeccak256, vault, &self.batch_keys().collect::<Vec<_>>(), pair)
+            .ok_or_else(|| "unapproved batch verifier or circuit".into())
+    }
+
+    fn pin(&self, vault: &Address, escape: bool) -> Result<Address, String> {
         if escape {
-            vault::escape_vk_hash_v3(&HostKeccak256, &self.verifier(true), &self.escape_circuit, vault)
+            Ok(vault::escape_vk_hash_v3(&HostKeccak256, &self.verifier(true), &self.escape_circuit, vault))
         } else {
-            vault::settle_vk_hash_v3(&HostKeccak256, &self.decider, &self.batch_circuit, vault)
+            Ok(self.batch_pin(vault, (self.decider, self.batch_circuit))?.root)
         }
     }
 }
@@ -490,6 +517,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let tramp = self.trampoline_program_id.ok_or("missing trampoline program")?;
         let ids: Vec<Address> = [self.program_id, tramp, p.stake, p.decider].into_iter().chain(p.escape_verifier).chain(p.crossing).collect();
         if ids.iter().enumerate().any(|(i, k)| *k == [0; 32] || ids[..i].contains(k))
+            || p.batch_verifiers.iter().any(|(program, _)| *program != p.decider && ids.contains(program))
             || p.batch_circuit == [0; 32]
             || p.escape_circuit == [0; 32]
             || p.batch_circuit == p.escape_circuit
@@ -503,8 +531,8 @@ impl<R: L1Rpc> VaultClient<R> {
                 &m.namespace()?,
                 &p.decider,
                 &tramp,
-                &p.pin(&self.vault_address, false),
-                &p.pin(&self.vault_address, true),
+                &p.pin(&self.vault_address, false)?,
+                &p.pin(&self.vault_address, true)?,
                 &m.roster_or_qax_root()?,
                 &p.epoch_key_hash,
                 genesis.first_chunk().expect("state"),
@@ -564,8 +592,8 @@ impl<R: L1Rpc> VaultClient<R> {
             || vault_address(&self.program_id, &v.authority, &v.namespace) != self.vault_address
             || v.decider_program != p.decider
             || Some(v.trampoline_program) != self.trampoline_program_id
-            || v.vk_hash != p.pin(&self.vault_address, false)
-            || v.escape_vk_hash != p.pin(&self.vault_address, true)
+            || v.vk_hash != p.pin(&self.vault_address, false)?
+            || v.escape_vk_hash != p.pin(&self.vault_address, true)?
         {
             return Err("custody account does not match manifest or pinned circuits".into());
         }
@@ -734,23 +762,39 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok((chain, next))
     }
 
-    fn receipt(&self, at: Address, escape: bool, head: &Head) -> Result<Vec<u8>, String> {
+    fn batch_receipts(&self) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        let p = &self.settings()?.programs;
+        p.validate_batch_keys()?;
+        let mut programs = std::collections::BTreeSet::new();
+        let mut found = Vec::new();
+        for (program, _) in p.batch_keys() {
+            if programs.insert(program) {
+                let rows = self.rpc.receipts(&program.into(), &self.vault_address)?;
+                found.extend(rows.into_iter().filter(|(_, a)| a.owner == program && a.data.len() >= 448
+                    && p.batch_keys().any(|(owner, name)| owner == program && a.data[8..40] == name)));
+            }
+        }
+        Ok(found)
+    }
+
+    fn receipt(&self, at: Address, escape: bool, head: &Head) -> Result<L1Account, String> {
         let p = &self.settings()?.programs;
         let a = self
             .account(&at.into())?
-            .filter(|a| a.owner == p.verifier(escape) && a.data.len() >= 448)
-            .ok_or("missing verifier receipt or wrong owner")?;
-        let d = a.data;
-        let circuit = if escape { p.escape_circuit } else { p.batch_circuit };
-        if u64_at(&d, 0)? != 2
-            || d[8..40] != circuit
+            .filter(|a| a.data.len() >= 448)
+            .ok_or("missing or short verifier receipt")?;
+        let d = &a.data;
+        let pair = (a.owner, bytes_at(d, 8)?);
+        let approved = if escape { pair == (p.verifier(true), p.escape_circuit) } else { p.batch_keys().any(|k| k == pair) };
+        if u64_at(d, 0)? != 2
+            || !approved
             || d[136..168] != self.vault_address
             || d[168..200] != head.state
             || d[392..448] != [0; 56]
         {
             return Err("receipt not checked for this circuit, vault and state".into());
         }
-        Ok(d)
+        Ok(a)
     }
 
     pub fn settle_receipt(&self, receipt: Address, frame: &Frame) -> Result<u64, String> {
@@ -761,7 +805,9 @@ impl<R: L1Rpc> VaultClient<R> {
     fn settlement_ix(&self, receipt: Address, frame: &Frame) -> Result<Instruction, String> {
         let payer = self.payer()?;
         let h = self.head()?;
-        let d = self.receipt(receipt, false, &h)?;
+        let checked = self.receipt(receipt, false, &h)?;
+        let d = &checked.data;
+        let pin = self.settings()?.programs.batch_pin(&self.vault_address, (checked.owner, bytes_at(d, 8)?))?;
         let f = &frame.statement;
         let to = f.consumed_to;
         if h.frozen
@@ -804,7 +850,7 @@ impl<R: L1Rpc> VaultClient<R> {
             boundary.to_bytes(),
             next.to_bytes(),
         ));
-        let data = vault::encode_settle_v3(frame.rotation.map(|r| (r.committee, r.epoch_key_hash)));
+        let data = pin.encode(frame.rotation.map(|r| (r.committee, r.epoch_key_hash)));
         Ok(self.ix(accounts, data))
     }
 
@@ -884,7 +930,7 @@ impl<R: L1Rpc> VaultClient<R> {
     pub fn escape_frozen(&self, receipt: Address, destination: Option<Address>) -> Result<u64, String> {
         let payer = self.payer()?;
         let h = self.head()?;
-        let d = self.receipt(receipt, true, &h)?;
+        let d = self.receipt(receipt, true, &h)?.data;
         if !h.can_wind_out() || d[312..392] != [0; 80] {
             return Err("escape requires a frozen vault and an escape receipt".into());
         }
@@ -1384,13 +1430,12 @@ impl<R: L1Rpc> VaultClient<R> {
         if !h.can_self_propose() {
             return Ok(0);
         }
-        let p = &self.settings()?.programs;
-        let records = self.rpc.receipts(&p.decider.into(), &self.vault_address)?;
+        let records = self.batch_receipts()?;
         let mut candidates: Vec<_> = records
             .into_iter()
             .filter_map(|(key, a)| {
                 let d = &a.data;
-                if a.owner != p.decider || d.len() < 448 || d[8..40] != p.batch_circuit || u64_at(d, 0).ok()? != 2 || d[392..448] != [0; 56]
+                if u64_at(d, 0).ok()? != 2 || d[392..448] != [0; 56]
                 {
                     return None;
                 }
@@ -1431,12 +1476,11 @@ impl<R: L1Rpc> VaultClient<R> {
     /// A proof may have been checked by another node. Submit its exact slot,
     /// after matching every other public word against our batch.
     pub(super) fn settle_prepared(&self, frame: &Frame) -> Result<u64, String> {
-        let p = &self.settings()?.programs;
-        let receipts = self.rpc.receipts(&p.decider.into(), &self.vault_address)?;
+        let receipts = self.batch_receipts()?;
         let head = self.head()?;
         for (key, a) in receipts {
             let d = &a.data;
-            if a.owner != p.decider || d.len() < 448 || d[8..40] != p.batch_circuit || u64_at(d, 0)? != 2 || d[392..448] != [0; 56] {
+            if u64_at(d, 0)? != 2 || d[392..448] != [0; 56] {
                 continue;
             }
             let mut expected = *frame;

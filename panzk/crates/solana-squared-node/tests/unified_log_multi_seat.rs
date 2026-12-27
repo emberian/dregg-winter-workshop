@@ -1029,6 +1029,7 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     );
     let proof = prove(&frame);
     l.execute_action(&L1Action::SettleExternal {
+        pair: None,
         frame,
         proof,
         state_size: size,
@@ -1085,6 +1086,7 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     let mut stalled = unchanged;
     stalled.statement.l1_ref_slot = head.last_ref;
     l.execute_action(&L1Action::SettleExternal {
+        pair: None,
         frame: stalled,
         proof: prove(&stalled),
         state_size: size,

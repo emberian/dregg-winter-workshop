@@ -428,7 +428,7 @@ mod custody {
         b.carry(worker, effects);
         assert_eq!(b.submissions.len(), 1);
         let action = b.submissions.pop().unwrap();
-        let L1Action::SettleExternal { frame, proof, state_size } = &action else { panic!("expected the verifier upload") };
+        let L1Action::SettleExternal { frame, proof, state_size, pair } = &action else { panic!("expected the verifier upload") };
         assert_eq!(*frame, expected);
         let before = b.l1.head().unwrap();
         assert!(!before.can_self_propose());
@@ -457,8 +457,9 @@ mod custody {
         let effects = b.nodes.get_mut(&worker).unwrap().handle(NodeIn::Tick { now_ms, l1_slot: before.slot }).unwrap();
         assert!(!effects.iter().any(|e| matches!(e, NodeEffect::RunProverJob(_) | NodeEffect::Send { msg: WireMsg::PollProverJob { .. }, .. })));
         b.carry(worker, effects);
-        let [retry @ L1Action::SettleExternal { frame: again, proof: bytes, state_size: size }] = b.submissions.as_slice() else { panic!("expected one retry") };
-        assert_eq!((again, bytes, size), (frame, proof, state_size));
+        let [retry @ L1Action::SettleExternal { frame: again, proof: bytes, state_size: size, pair: retried }] = b.submissions.as_slice() else { panic!("expected one retry") };
+        assert_eq!((again, bytes, size, retried), (frame, proof, state_size, pair));
+        assert_eq!(*pair, Some((receipt.owner, circuit)));
         let units = b.l1.execute_action(retry).unwrap();
         let after = b.l1.head().unwrap();
         assert_eq!((after.batch, after.state, after.consumed), (before.batch + 1, expected.statement.post_root, 1));

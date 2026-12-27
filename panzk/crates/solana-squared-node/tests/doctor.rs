@@ -132,7 +132,7 @@ fn doctor_checks_the_deployment_and_reports_independent_failures_together() {
 
     // A custody vault stores two circuit pins, not the legacy execution field.
     let p = Programs {
-        stake: [10; 32], decider: [11; 32], batch_circuit: [12; 32], escape_circuit: [13; 32],
+        stake: [10; 32], decider: [11; 32], batch_verifiers: Vec::new(), batch_circuit: [12; 32], escape_circuit: [13; 32],
         epoch_key_hash: [14; 32], force_window: 2, crossing: None, escape_verifier: None,
     };
     let addr = m.vault_address().unwrap();

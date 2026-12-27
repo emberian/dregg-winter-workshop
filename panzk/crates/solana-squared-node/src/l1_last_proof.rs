@@ -8,6 +8,11 @@
 //! This is behind the feature `last-proof`, here and in the vault's program. What an accepted last proof says depends on its circuit, which the
 //! vault's key names; that module has it.
 
+use panzk_zkvm::sem_vm::SemTileCounts;
+use panzk_zkvm::solana_squared::step::{
+    closed::{custody::{Custody, custody_book}, custody_room},
+    last_wire::{LastOpening, LastWireProof},
+};
 use dsig_lastproof::circuit::Circuit;
 use dsig_lastproof::prover::Plan;
 use dsig_lastproof::wired;
@@ -96,6 +101,37 @@ impl LastProver {
         };
         let bytes = [wired::statement_bytes(&statement), proof].concat();
         Ok(LastProof { program: self.program, circuit: self.key.name, state: self.state, bytes })
+    }
+}
+
+impl clean::Programs {
+    /// Execute once and pad only to a registered, locally installed prover's room.
+    /// Each local key comes from the plan and rows, never from the batch sender.
+    /// A span has its own book and enters via its verified receipt.
+    pub fn prove_custody(
+        &self,
+        batch: &Custody,
+        provers: &[(custody_room::Room, &LastProver)],
+        entropy: [u8; 32],
+    ) -> Result<LastProof, String> {
+        self.validate_batch_keys()?;
+        let available: Vec<_> = provers.iter().copied().filter(|(_, prover)| {
+            self.batch_keys().any(|k| k == (prover.program, prover.key.name))
+        }).collect();
+        let rooms: Vec<_> = available.iter().map(|(room, _)| *room).collect();
+        let run = batch.run().map_err(|e| format!("custody run: {e:?}"))?;
+        let i = custody_room::select(&SemTileCounts::of(&run), &rooms)
+            .map_err(|e| format!("custody room sizing: {e:?}"))?.ok_or("no registered custody prover fits this batch")?;
+        let (room, prover) = available[i];
+        let counts = room.counts().map_err(|e| format!("custody room: {e:?}"))?;
+        let wire = LastWireProof::of(custody_book(), run, LastOpening::ROOM, &counts, entropy)
+            .map_err(|e| format!("custody wire: {e:?}"))?;
+        let streams = wire.streams().map_err(|e| format!("custody streams: {e:?}"))?;
+        let result = prover.prove(&streams)?;
+        if !result.bytes.starts_with(&batch.statement().to_bytes()) {
+            return Err("custody proof says a different statement".into());
+        }
+        Ok(result)
     }
 }
 
@@ -257,4 +293,68 @@ impl<R: L1Rpc> Settling<'_, R> {
         taken.extend(self.closed(p, &at, &Held { proof: Some(vec![]), state: Some(vec![]), check: None })?);
         self.sent_all(&[Call::new(taken, CALL_UNITS)], false)
     }
+}
+
+/// Run once per process for peak RSS. The same signed one-payment fixture is used
+/// for every room. Include staging and the receipt refund in the transport totals.
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[test]
+#[ignore = "requires CUSTODY_ROOM and CUSTODY_DIR with the emitted rows and verifier"]
+fn one_payment_in_a_custody_room() {
+    use crate::cli::{KeygenOptions, generate_cluster_configs};
+    use std::time::Instant;
+
+    let name = std::env::var("CUSTODY_ROOM").unwrap();
+    let dir = std::path::PathBuf::from(std::env::var_os("CUSTODY_DIR").unwrap());
+    let (_, room) = custody_room::ROOMS.into_iter().find(|(n, _)| *n == name).unwrap();
+    let batch = custody_room::MICRO.full().unwrap();
+    // A private shape directory has the emitter's raw name. Installation adds an underscore.
+    let installed = dir.join("last_proof.rows");
+    let rows = std::fs::read(if installed.exists() { installed } else { dir.join("lastproof.rows") }).unwrap();
+    let k = Circuit::read(&rows).unwrap().k;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts");
+    let plan = std::fs::read_to_string(base.join(format!("wired-{k}.plan"))).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        custody: true, pool: false, max_rounds: 1, max_seqs: 2, ticket_bits: 0, tickets: 0, relays: Some(0),
+        // This is the ledger's room, independent of the custody circuit bound below.
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        ..KeygenOptions::new(tmp.path().join("net"))
+    }).unwrap();
+    let mut m = made.manifest;
+    let p = m.custody.as_mut().unwrap();
+    let program = [0xb5; 32];
+    let clock = Instant::now();
+    let prover = LastProver::new(&plan, &rows, program).unwrap();
+    room.counts().unwrap(); // Charge calibration to setup, once per installed shape.
+    let setup = clock.elapsed();
+    (p.batch_circuit, p.escape_circuit) = ([0xa1; 32], [0xe3; 32]);
+    p.batch_verifiers = vec![(program, prover.key.name)];
+    let clock = Instant::now();
+    let proof = p.prove_custody(&batch, &[(room, &prover)], [5; 32]).unwrap();
+    eprintln!("room={name} k={k} setup={setup:?} proving={:?} bytes_with_statement={} state={}",
+        clock.elapsed(), proof.bytes.len(), proof.state);
+    assert_eq!((proof.program, proof.circuit), (program, prover.key.name));
+    assert_eq!(proof.bytes[..256], batch.statement().to_bytes());
+    drop(prover);
+
+    let rpc = Arc::new(LiteSvmRpc::new(&program, &std::fs::read(dir.join("last_proof.so")).unwrap()).unwrap());
+    let payer = Arc::new(load_solana_keypair(made.keys_dir.join("payer.key")).unwrap());
+    rpc.airdrop(&payer.pubkey().to_bytes(), 5_000_000_000).unwrap();
+    let mut client = VaultClient::new(rpc, &m, Some(payer), None).unwrap();
+    // The fixture's vault, fixed across processes. Exercise the verifier up to
+    // its checked receipt, without initializing or advancing a different vault.
+    client.vault_address = batch.statement().instance_id;
+    assert!(client.verify_batch_with(&proof.bytes, proof.state, (program, [0xa1; 32])).unwrap_err().contains("unapproved"));
+    let receipt = client.verify_batch_with(&proof.bytes, proof.state, (proof.program, proof.circuit)).unwrap();
+    let account = client.account(&receipt.into()).unwrap().unwrap();
+    assert_eq!(account.owner, program);
+    assert_eq!(account.data[8..40], proof.circuit);
+    assert_eq!(account.data[136..448], proof.bytes[..312]);
+    client.close_receipt(receipt).unwrap();
+    let spent = client.rpc.spent(&program);
+    let units: u64 = spent.iter().map(|tx| tx.units).sum();
+    let bytes: usize = spent.iter().map(|tx| tx.bytes).sum();
+    let calls: Vec<_> = spent.iter().flat_map(|tx| tx.ops.iter()).filter(|(op, _)| *op < 250).collect();
+    eprintln!("room={name} transactions={} wire_bytes={bytes} cu={units} calls={calls:?}", spent.len());
 }

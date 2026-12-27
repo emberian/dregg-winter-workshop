@@ -36,6 +36,10 @@ fn next(env: &mut Env, l: &InMemoryLiteSvmL1, pre: &DeskState, slot: u64, bend: 
 
 /// A vault beside a verifier, with nothing in its queue.
 fn opened() -> (tempfile::TempDir, crate::cli::GeneratedCluster, InMemoryLiteSvmL1) {
+    opened_with(Vec::new())
+}
+
+fn opened_with(keys: Vec<vault::SettleKeyV3>) -> (tempfile::TempDir, crate::cli::GeneratedCluster, InMemoryLiteSvmL1) {
     let dir = tempfile::tempdir().unwrap();
     let mut made = generate_cluster_configs(&KeygenOptions {
         pool: false,
@@ -52,6 +56,7 @@ fn opened() -> (tempfile::TempDir, crate::cli::GeneratedCluster, InMemoryLiteSvm
     .unwrap();
     let p = made.manifest.custody.as_mut().unwrap();
     (p.batch_circuit, p.escape_circuit) = ([1; 32], [2; 32]);
+    p.batch_verifiers = keys;
     // Nothing here calls the verifier, whose account has only to be a program's.
     let l = bootstrap_l1_with_verifier(&made.manifest, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
     (dir, made, l)
@@ -229,4 +234,101 @@ fn who_may_replace_a_program_is_said_or_is_not_known() {
         l.replaced_by(&b.id.into()).unwrap_or_else(|e| panic!("{}: {e}", b.so));
     }
     assert!(l.replaced_by(&WHO.into()).unwrap_err().contains("no program"));
+}
+
+/// Place receipts directly so refusals here are those of the emitted custody program.
+#[test]
+fn settlement_requires_an_approved_pair_and_its_path() {
+    let keys: Vec<_> = (1..8).map(|i| ([40 + i; 32], [60 + i; 32])).collect();
+    let (_dir, made, l) = opened_with(keys.clone());
+    let p = made.manifest.custody.as_ref().unwrap();
+    let payer = l.payer().unwrap().pubkey().to_bytes();
+    for (i, (owner, name)) in p.batch_keys().enumerate() {
+        let receipt = [0x90 + i as u8; 32];
+        let rotation = (i == 7).then_some(Rotation { committee: [99; 32], epoch_key_hash: [77; 32] });
+        let frame = l.frame_to_sign(&l.head().unwrap(), [0x40 + i as u8; 32], &[], 0, rotation).unwrap();
+        let place = |receipt: Address, program: Address, circuit: Address| {
+            l.rpc.put(&receipt, &program, frame.statement.to_verified_receipt(&circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
+        };
+        place(receipt, owner, name);
+        let ix = l.settlement_ix(receipt, &frame).unwrap();
+        let at = if rotation.is_some() { 65 } else { 1 };
+        assert_eq!(ix.data.len(), at + 104);
+        assert_eq!(ix.data[at..at + 8], (i as u64).to_le_bytes());
+        if i == 1 || i == 7 {
+            for (offset, mask, code) in [(0, 8, 339), (0, 1, 309), (8, 1, 309), (40, 1, 309), (103, 1, 309)] {
+                let mut bad = ix.clone();
+                bad.data[at + offset] ^= mask;
+                super::qax_tests::refused(&l, bad, code);
+            }
+            let mut short = ix.clone();
+            short.data.pop();
+            super::qax_tests::refused(&l, short, 301);
+            for (j, (program, circuit)) in [(owner, p.batch_circuit), (p.decider, name), (p.verifier(true), p.escape_circuit)].into_iter().enumerate() {
+                // Distinct accounts keep each refusal a fresh signed transaction.
+                let wrong = [0xb0 + (i * 3 + j) as u8; 32];
+                place(wrong, program, circuit);
+                assert!(l.settlement_ix(wrong, &frame).is_err());
+                let mut bad = ix.clone();
+                bad.accounts[2].pubkey = wrong.into();
+                super::qax_tests::refused(&l, bad, 309);
+            }
+        }
+        let units = l.settle_receipt(receipt, &frame).unwrap();
+        assert!(units < 1_400_000);
+        assert_eq!(l.head().unwrap().batch, i as u64 + 1);
+        eprintln!("approved pair {i}, {} bytes, {units} CU", ix.data.len());
+    }
+    assert_eq!(l.head().unwrap().committee, [99; 32]);
+}
+
+/// A sample circuit exercises verifier ownership and routing. The custody benchmark
+/// checks a real custody proof separately.
+#[test]
+fn secondary_verifier_stages_settles_and_refunds() {
+    use dsig_lastproof::{circuit::sample, prover::Plan, wired};
+    use panzk_zkvm::solana_squared::solana_key;
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts");
+    let plan = std::fs::read_to_string(base.join("wired-9.plan")).unwrap();
+    let size = plan.lines().nth(2).unwrap().split_whitespace().nth(3).unwrap().parse().unwrap();
+    let (circuit, mut streams) = sample(9, 400);
+    let key = wired::Key::new(Plan::read(&plan).unwrap(), circuit).unwrap();
+    let program = [0xb5; 32];
+    let pair = (program, key.name);
+    let (_dir, made, l) = opened_with(vec![pair]);
+    l.rpc.add_program(&program, &std::fs::read(base.join("wired-9.so")).unwrap()).unwrap();
+    let head = l.head().unwrap();
+    let frame = l.settlement_frame([0x51; 32], &[], head.consumed, None).unwrap();
+    let mut words = [0u64; 39];
+    words[..32].copy_from_slice(&frame.statement.to_words());
+    for (&at, word) in key.circuit.statement.iter().zip(words) {
+        streams[0][at as usize] = word;
+    }
+    let (table, statement) = key.circuit.fill(&streams).unwrap();
+    assert_eq!(statement, words);
+    let bytes = [wired::statement_bytes(&statement), wired::prove(&key, &table, &statement)].concat();
+    let primary = made.manifest.custody.unwrap();
+    let bad = l.verify_batch_with(&bytes, size, (primary.decider, key.name)).unwrap_err();
+    assert!(bad.contains("unapproved"), "{bad}");
+    let receipt = l.verify_batch_with(&bytes, size, pair).unwrap();
+    let checked = l.account(&receipt.into()).unwrap().unwrap();
+    assert_eq!(checked.owner, program);
+    assert_eq!(&checked.data[8..40], &key.name);
+    let header = Header {
+        instance: l.vault_address, seq: head.batch, epoch: head.epoch,
+        prev_state: solana_key(&head.state), post_state: solana_key(&frame.statement.post_root),
+        inbox: head.consumed, inbox_chain: head.tip,
+        exits_root: panzk_zkvm::solana_squared::batch::exit_tree(&l.vault_address, head.batch, &[]).0,
+        exits_total: 0, zoda: [0; 144], tip: Tip::GENESIS, trail: [0; 32],
+    };
+    #[cfg(feature = "last-proof")]
+    {
+        let proof = LastProof { program, circuit: key.name, state: size, bytes };
+        let work = Work::Last(settling::LastCheck { proof: &proof, flows: [&[], &[]] });
+        l.settle(&header, &Warrant::Stake { block: [0; 32] }, work, false).unwrap();
+    }
+    #[cfg(not(feature = "last-proof"))]
+    l.settle_clean_header(&header, &[], Some((&bytes, size, pair))).unwrap();
+    assert_eq!(l.head().unwrap().state, frame.statement.post_root);
+    assert!(l.account(&receipt.into()).unwrap().is_none());
 }

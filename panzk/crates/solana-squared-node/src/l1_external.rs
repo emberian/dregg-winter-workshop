@@ -175,7 +175,7 @@ impl<R: L1Rpc> VaultClient<R> {
         if bytes.len() != ssqbdec1::PAYLOAD {
             return Err("wrong SSQBDEC1 proof length".into());
         }
-        self.drive_external(bytes, DECIDER_STATE, escape, ExternalAction::Crank)
+        self.drive_external(bytes, DECIDER_STATE, escape, ExternalAction::Crank, None)
             .map(|p| (p.receipt, p.checked))
     }
 
@@ -189,7 +189,15 @@ impl<R: L1Rpc> VaultClient<R> {
         state_size: usize,
         escape: bool,
     ) -> Result<Address, String> {
-        self.drive_external(bytes, state_size, escape, ExternalAction::Verify)
+        self.drive_external(bytes, state_size, escape, ExternalAction::Verify, None)
+            .map(|p| p.receipt)
+    }
+
+    /// Verify a batch using the exact program and circuit selected by the prover.
+    pub fn verify_batch_with(
+        &self, bytes: &[u8], state_size: usize, pair: vault::SettleKeyV3,
+    ) -> Result<Address, String> {
+        self.drive_external(bytes, state_size, false, ExternalAction::Verify, Some(pair))
             .map(|p| p.receipt)
     }
 
@@ -199,14 +207,21 @@ impl<R: L1Rpc> VaultClient<R> {
         state_size: usize,
         escape: bool,
         action: ExternalAction<'_>,
+        pair: Option<vault::SettleKeyV3>,
     ) -> Result<Progress, String> {
         let p = &self.settings()?.programs;
-        let circuit = if escape {
-            p.escape_circuit
-        } else {
-            p.batch_circuit
+        let (program, circuit) = match pair {
+            Some(key) => {
+                p.validate_batch_keys()?;
+                if escape || !p.batch_keys().any(|candidate| candidate == key) {
+                    return Err("unapproved batch verifier or circuit".into());
+                }
+                key
+            }
+            None if escape => (p.verifier(true), p.escape_circuit),
+            None => (p.decider, p.batch_circuit),
         };
-        let verifier = Pubkey::new_from_array(p.verifier(escape));
+        let verifier = Pubkey::new_from_array(program);
         let payer = self.payer()?;
         let me = payer.pubkey();
         let decider = state_size == DECIDER_STATE && bytes.len() == ssqbdec1::PAYLOAD;
@@ -349,7 +364,7 @@ impl<R: L1Rpc> VaultClient<R> {
             let Some(d) = header(state, verifier.to_bytes(), 136)? else {
                 return Ok(false);
             };
-            if d.len() != 136 || d[40..72] != buffer.to_bytes() || d[72..104] != digest || d[104..136] != me.to_bytes() {
+            if d.len() != 136 || d[8..40] != circuit || d[40..72] != buffer.to_bytes() || d[72..104] != digest || d[104..136] != me.to_bytes() {
                 return Err("cannot refund another proof's verifier account".into());
             }
             self.close_receipt_of(receipt, verifier)?;
@@ -489,7 +504,13 @@ impl<R: L1Rpc> VaultClient<R> {
     }
 
     pub fn close_receipt(&self, receipt: Address) -> Result<u64, String> {
-        self.close_receipt_of(receipt, self.settings()?.programs.decider.into())
+        let p = &self.settings()?.programs;
+        let a = self.account(&receipt.into())?.ok_or("missing receipt")?;
+        let pair = (a.owner, bytes_at(&a.data, 8)?);
+        if !p.batch_keys().any(|key| key == pair) && pair != (p.verifier(true), p.escape_circuit) {
+            return Err("unapproved receipt owner or circuit".into());
+        }
+        self.close_receipt_of(receipt, a.owner.into())
     }
 
     fn close_receipt_of(&self, receipt: Address, verifier: Pubkey) -> Result<u64, String> {
@@ -511,7 +532,7 @@ impl<R: L1Rpc> VaultClient<R> {
         bytes: &[u8],
         state_size: usize,
     ) -> Result<u64, String> {
-        self.verify_and_settle_at(frame, bytes, state_size, None)
+        self.verify_and_settle_at(frame, bytes, state_size, None, None)
     }
 
     // A caller reconstructing a noncurrent statement from an old header
@@ -522,11 +543,12 @@ impl<R: L1Rpc> VaultClient<R> {
         bytes: &[u8],
         state_size: usize,
         observed: Option<clean::Head>,
+        pair: Option<vault::SettleKeyV3>,
     ) -> Result<u64, String> {
         if !bytes.starts_with(&frame.bytes()) {
             return Err("the proof names a different public statement".into());
         }
-        self.drive_external(bytes, state_size, false, ExternalAction::Settle(frame, observed))
+        self.drive_external(bytes, state_size, false, ExternalAction::Settle(frame, observed), pair)
             .map(|p| p.settlement_units)
     }
 }

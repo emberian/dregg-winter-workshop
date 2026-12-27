@@ -386,8 +386,8 @@ load 50 and 33 GB; the 39 s of one quiet core above are of nearly the same circu
 The vault of seven instructions (`SolanaLift.Vault.Clean`) takes a batch on the account that a last proof's program leaves, and reads 32 words of it
 in an order of its own (`SettleStatementV3`). `ssq-lastproof-emit <dir> custody` writes the rows of a circuit with those public words
 (`LastProofSteps.Shown.custody`), for a proof of the custody book (`SolanaSquaredBook/SettleV3Program`): the closed step book with an entry that
-walks the vault's inbox records, the exits and the committee, and returns the vault's words. There is one room
-(`step/custody_room.rs`), because a vault keeps the name of one circuit.
+walks the vault's inbox records, the exits and the committee, and returns the vault's words. The standard emitter uses the full room from
+`step/custody_room.rs`. The figures below describe the original single-key deployment.
 
 ```sh
 scripts/emit-all solift/last-proof-custody
@@ -600,3 +600,52 @@ program list.
    The runs' transcript is the largest part of the hashing (1,646 of `large`'s 1,774 calls), so a shorter transcript is rows twice.
 5. **The prover.** At `2^28` cells the plan in the tree is 26 s of one core, half of it the first code, and near what the processor can do (`prover-ceiling.md`). The dial below applies: the rates `2^-2`, `2^-4` took 47% of the time
    of the plan's at 41% more units on the run.
+
+
+### One vault with several custody circuits
+
+Each entry pairs the program that owns the receipt with the circuit name at byte 8. The leaf remains
+`Keccak256("SSQVVK01" || program || circuit || vault)`. A singleton stores that leaf. For two through eight
+distinct pairs, put the primary pair first and repeat the final leaf to fill eight positions. Each parent is
+`Keccak256("SSQVKS03" || left || right)`. The vault stores the root in the existing `v3VkHash` field. The escape pin is separate.
+
+The singleton uses the original 1-byte or 65-byte settlement instruction. With a set, append the leaf index
+as a little-endian 64-bit word and three 32-byte siblings, starting at the leaf. At each level a set bit
+places the running digest on the right. The rotation, if present, retains its offsets. `Clean.settled_vk` relates
+the receipt bytes and the stored pin. `Clean.approved_member` gives membership or two distinct inputs with
+equal digests, one in the pinned tree and one reachable from the receipt.
+
+For a private measurement directory, first emit the normal prerequisites and plans with `scripts/emit-all solift/last-proof-custody`.
+From the repository root, in a build workspace, run the following for each shape. `custody` is the existing full room.
+
+```sh
+root="$PWD/.lb/room-comparison"
+(cd panzk/lean && lake build ssq-lastproof-emit)
+(cd solana-lift/lean && lake build solana-lift-last-proof)
+for shape in micro small custody; do
+    cargo run --locked --profile test -p panzk-zkvm --example record_shapes -- "$root" "$shape"
+    dir="$root/sem_vm/last_proof/$shape"
+    panzk/lean/.lake/build/bin/ssq-lastproof-emit "$dir" custody
+    solana-lift/lean/.lake/build/bin/solana-lift-last-proof network "$dir/lastproof.rows" "$dir"
+    CUSTODY_ROOM="${shape/custody/large}" CUSTODY_DIR="$dir" cargo test --locked -p solana-squared-node \
+        --features last-proof --lib one_payment_in_a_custody_room -- --ignored --nocapture
+done
+```
+
+For a worker, install each optional shape’s `lastproof.rows` as `$LAST_PROOF_ROOM/<shape>/last_proof.rows` and copy the matching `last_proof.name` beside it. Deploy the matching `last_proof.so` under the configured verifier address. The full room keeps its original files at the root of `LAST_PROOF_ROOM`. The worker checks its own manifest after decoding an assignment and again before submitting or retrying it.
+
+The test uses the same signed native deposit, two-leg transaction and exit in every room. It times key setup
+and calibration separately. The transport totals cover staging, verification and refund of the checked receipt.
+The vault settlement itself is measured by `settlement_requires_an_approved_pair_and_its_path`.
+
+On the five-seat, four-signature custody book, `ssq-lastproof-emit` produced the following sizes for the three rooms. The inner proof is the input to the last proof. It does not go on the wire as-is.
+
+| Room | Program rows | Hash rows | Total including padding and overhead | k | Inner proof bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| micro | 126,827 | 82,836 | 210,878 | 18 | 175,073 |
+| small | 130,028 | 85,642 | 216,929 | 18 | 183,625 |
+| large | 152,814 | 96,816 | 251,341 | 18 | 208,241 |
+
+All three still use the same size outer table. The VM already omits inactive regions when it builds the trace shape. With this opening and book, even the hashing rows alone put the smallest run above the `k = 15` target.
+
+The eight-pair LiteSVM test used 1,444–1,446 CU to settle an unrotated checked receipt and 1,658 CU with rotation. This covers the vault instruction alone. Altering the index, a sibling, the owner or the circuit caused rejection.

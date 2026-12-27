@@ -284,7 +284,7 @@ impl<R: L1Rpc> VaultClient<R> {
         &self,
         h: &Header,
         exits: &[Crossing],
-        proof: Option<(&[u8], usize)>,
+        proof: Option<(&[u8], usize, vault::SettleKeyV3)>,
     ) -> Result<u64, String> {
         let head = self.head()?;
         if h.instance != self.vault_address {
@@ -297,7 +297,7 @@ impl<R: L1Rpc> VaultClient<R> {
             // the prefix. Even a future proof may have been staged already.
             // Refund only that exact proof, requiring restaging if it becomes
             // current later. Never turn this failed read into a new payment.
-            if let Some((bytes, size)) = proof {
+            if let Some((bytes, size, pair)) = proof {
                 let statement = vault::SettleStatementV3::from_bytes(bytes.first_chunk().ok_or("short proof")?)
                     .ok_or("invalid proof statement")?;
                 if statement.instance_id == h.instance && statement.pre_root == h.prev_state[..32]
@@ -307,7 +307,7 @@ impl<R: L1Rpc> VaultClient<R> {
                     && statement.exits_merkle_root == clean::root(&h.instance, &leaves)?
                 {
                     let old = clean::Frame { batch: h.seq, statement, rotation: None };
-                    return self.verify_and_settle_at(&old, bytes, size, Some(head));
+                    return self.verify_and_settle_at(&old, bytes, size, Some(head), Some(pair));
                 }
             }
             return Err("batch does not follow the proof vault".into());
@@ -316,13 +316,13 @@ impl<R: L1Rpc> VaultClient<R> {
         if frame.batch != h.seq || frame.statement.pre_root != h.prev_state[..32] {
             return Err("proof vault advanced while preparing settlement".into());
         }
-        if let Some((proof, size)) = proof {
+        if let Some((proof, size, pair)) = proof {
             let mut prepared = frame;
             // This reference was chosen before proving. Later entries may
             // change the live boundary but never the proof's statement.
             prepared.statement.l1_ref_slot = u64_at(proof, 248)?;
             prepared.statement.proved_committee_root = bytes_at(proof, 176)?;
-            return self.verify_and_settle(&prepared, proof, size);
+            return self.verify_and_settle_at(&prepared, proof, size, None, Some(pair));
         }
         // A step proof and a last proof have different transcripts. Only a
         // verified receipt can settle the former on a custody program.
@@ -334,9 +334,9 @@ impl<R: L1Rpc> VaultClient<R> {
     pub(super) fn settle(&self, h: &Header, cert: &Warrant, work: Work<'_>, keep: bool) -> Result<u64, String> {
         if self.clean.is_some() {
             let (exits, proof) = match work {
-                Work::Check(c) if c.between.is_empty() => (c.flows[1], None::<(&[u8], usize)>),
+                Work::Check(c) if c.between.is_empty() => (c.flows[1], None::<(&[u8], usize, vault::SettleKeyV3)>),
                 #[cfg(feature = "last-proof")]
-                Work::Last(c) => (c.flows[1], Some((c.proof.bytes.as_slice(), c.proof.state))),
+                Work::Last(c) => (c.flows[1], Some((c.proof.bytes.as_slice(), c.proof.state, (c.proof.program, c.proof.circuit)))),
                 _ => return Err("a proof vault requires one verified batch".into()),
             };
             return self.settle_clean_header(h, exits, proof);

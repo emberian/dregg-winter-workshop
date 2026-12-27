@@ -1780,12 +1780,23 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             stake: program("SOLANA_SQUARED_STAKE_PROGRAM_ID", "stake.key")?,
             decider: program("SOLANA_SQUARED_DECIDER_PROGRAM_ID", "decider.key")?,
             batch_circuit,
+            batch_verifiers: match std::env::var("SOLANA_SQUARED_BATCH_VERIFIERS") {
+                Err(std::env::VarError::NotPresent) => Vec::new(),
+                Err(e) => return Err(format!("SOLANA_SQUARED_BATCH_VERIFIERS: {e}")),
+                Ok(list) if list.trim().is_empty() => Vec::new(),
+                Ok(list) => list.split(',').map(|entry| {
+                    let (key, name) = entry.trim().split_once(':').ok_or("expected program:circuit in SOLANA_SQUARED_BATCH_VERIFIERS")?;
+                    let program = Pubkey::try_from(key).map_err(|e| format!("batch verifier: {e}"))?;
+                    Ok((program.to_bytes(), crate::config::decode_hex_exact("batch circuit", name)?))
+                }).collect::<Result<Vec<_>, String>>()?,
+            },
             escape_circuit,
             epoch_key_hash: pin("SOLANA_SQUARED_EPOCH_KEY_HASH")?,
             force_window: manifest.lease_slots.min(manifest.wind_slots / 2).max(1),
             crossing: if manifest.programs.is_empty() { None } else { Some(program("SOLANA_SQUARED_CROSSING_PROGRAM_ID", "crossing.key")?) },
             escape_verifier,
         };
+        if !programs.batch_verifiers.is_empty() { programs.validate_batch_keys()?; }
         manifest.bond_account_hex = hex::encode(programs.bonds(&vault, &mint).to_bytes());
         manifest.custody = Some(programs);
         // The vault holds the committee as the key of several that the batch's program reads its word by.

@@ -2900,7 +2900,7 @@ mod tests {
         let cert = || Warrant::Stake { block: key };
         let actions = [
             SettlePending,
-            SettleExternal { frame, proof: vec![], state_size: 0 },
+            SettleExternal { frame, proof: vec![], state_size: 0, pair: None },
             SettleReceipt { frame, receipt: key },
             EscapeFrozen { receipt: key, destination: None },
             AnchorMicroBatch { seal, signers: vec![] },

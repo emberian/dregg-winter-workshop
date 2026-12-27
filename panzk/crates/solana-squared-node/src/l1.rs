@@ -448,7 +448,7 @@ pub enum L1Action {
     SettlePending,
     /// An external proof already includes its public frame, including any
     /// permissionless inbox advance. No committee warrant is required here.
-    SettleExternal { frame: clean::Frame, proof: Vec<u8>, state_size: usize },
+    SettleExternal { frame: clean::Frame, proof: Vec<u8>, state_size: usize, pair: Option<vault::SettleKeyV3> },
     SettleReceipt { frame: clean::Frame, receipt: Address },
     EscapeFrozen { receipt: Address, destination: Option<Address> },
     /// Append an Alpenglow `< 150 ms` micro-batch `ANCHOR (41)` `(inputs_root, zoda_da_root)` to the unified `fall`-free log
@@ -2235,7 +2235,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         }
         match action {
             L1Action::SettlePending => Ok(0),
-            L1Action::SettleExternal { frame, proof, state_size } => self.verify_and_settle(frame, proof, *state_size),
+            L1Action::SettleExternal { frame, proof, state_size, pair } => self.verify_and_settle_at(frame, proof, *state_size, None, *pair),
             L1Action::SettleReceipt { frame, receipt } => self.settle_receipt(*receipt, frame),
             L1Action::EscapeFrozen { receipt, destination } => self.escape_frozen(*receipt, *destination),
             L1Action::AnchorMicroBatch { seal, signers } => {

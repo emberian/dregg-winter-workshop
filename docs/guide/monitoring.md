@@ -189,7 +189,13 @@ Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
 
 The row of the public vault is the median of its first 158 batches (`BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK`). The most were 196 transactions, 59.4 million units, 1,001,600 lamports and 26 seconds. What each batch cost is in the [Explorer](https://solsqrd.dregg.pro/#/ledger) and at `GET /explore/batches/<number>`.
 
-A batch costs the same for one payment as for a full room. `gather_ms` has more payments share one.
+Within a fixed proof room, one payment pays for the same padding as a full batch. Increasing `gather_ms` lets more payments share that cost.
+
+A custody vault can pin up to eight verifier and circuit pairs when it opens. The original pair is first. Set `SOLANA_SQUARED_BATCH_VERIFIERS` at key generation to append comma-separated pairs of a base58 program address and a 32-byte hex circuit name, separated by `:`. Keep that order in every copy of the manifest. Changing the list later changes the pin. Existing single-key vaults keep their original pin and instruction format.
+
+A node with matching prover plans and rows can choose the smallest installed room that covers the run. `micro` allows a tick, one native deposit, one transaction with two legs and one exit. `small` allows two transactions. The full room also handles bridged tokens and committee actions. The prover checks region counts, arena size and hash operations, so counting payments alone can underestimate the room needed. A span has its own verifier and must be registered separately.
+
+The prover reads the full circuit from `LAST_PROOF_ROOM`, which defaults to the LastProof artifacts directory. Put each optional room’s `last_proof.name` and `last_proof.rows` in its own `micro/` or `small/` subdirectory. Keep the `wired-<k>.plan` files in the parent directory. An absent name skips the tier. If the chosen rows give a different name, the prover stops before it submits the proof. See [the room comparison](../notes/last-proof.md#one-vault-with-several-custody-circuits) for the emission commands.
 
 ## A node went down
 

@@ -173,7 +173,7 @@ pub(crate) fn check_network_verifier(so: &[u8]) -> Result<(), String> {
 pub fn circuits_named(m: &NetworkManifest) -> Result<(), String> {
     let Some(p) = &m.custody else { return Ok(()) };
     if p.batch_circuit != [0; 32] && p.escape_circuit != [0; 32] && p.batch_circuit != p.escape_circuit {
-        return Ok(());
+        return p.validate_batch_keys();
     }
     Err("network.toml names no circuit for the vault's batches or for the way out of a frozen vault, or one for both, and such a vault is not opened: make the network's keys with \
          SOLANA_SQUARED_BATCH_CIRCUIT set to the name, 32 bytes in hex, that its verifier writes into a batch's receipt, and SOLANA_SQUARED_ESCAPE_CIRCUIT to another where the same program writes those of the way out"
@@ -346,7 +346,7 @@ mod tests {
     fn a_proof_network_names_two_circuits() {
         let committee = manifest(|_| {});
         circuits_named(&committee).unwrap();
-        let unnamed = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [0; 32], escape_circuit: [0; 32], epoch_key_hash: [0; 32], force_window: 1, crossing: None, escape_verifier: None };
+        let unnamed = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_verifiers: Vec::new(), batch_circuit: [0; 32], escape_circuit: [0; 32], epoch_key_hash: [0; 32], force_window: 1, crossing: None, escape_verifier: None };
         let mut m = NetworkManifest { custody: Some(unnamed), ..committee.clone() };
         let set = |m: &mut NetworkManifest, batch: u8, escape: u8| {
             let p = m.custody.as_mut().expect("a proof network has its custody programs");
@@ -365,7 +365,7 @@ mod tests {
     fn a_proof_vault_has_its_programs_beside_it() {
         let committee = manifest(|_| {});
         assert!(beside(&committee).unwrap().is_empty());
-        let programs = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, crossing: None, escape_verifier: None };
+        let programs = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_verifiers: Vec::new(), batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, crossing: None, escape_verifier: None };
         let of = |p: &crate::l1::clean::Programs| NetworkManifest { execution: L1ExecutionKind::in_room("open"), custody: Some(p.clone()), ..committee.clone() };
         let ids = |m: &NetworkManifest| beside(m).unwrap().iter().map(|b| (b.so, b.id)).collect::<Vec<_>>();
         let tramp = committee.trampoline_program_id().unwrap().unwrap();
@@ -415,7 +415,7 @@ mod tests {
         let (seats_open, seats_with_spl) = (staked(&proofs_open), staked(&proofs_small_with_spl));
         let with_pool = NetworkManifest { execution: L1ExecutionKind::in_room("small"), ..manifest(|o| o.pool = true) };
         assert!(with_pool.genesis_pool.is_some());
-        let custody = |crossing| crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, crossing, escape_verifier: None };
+        let custody = |crossing| crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_verifiers: Vec::new(), batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, crossing, escape_verifier: None };
         let by_a_verifier = |m: &NetworkManifest, crossing| NetworkManifest { custody: Some(custody(crossing)), ..m.clone() };
         let crossing = [x::MOVER, x::TAKE, x::SEAL, x::LAND, x::BACK, x::ESCAPE, x::RECLAIM, x::SEND_TOKEN, x::FETCH_TOKEN];
         // A vault beside a verifier is asked for its seven instructions, whatever else the network has, and is Lean's.

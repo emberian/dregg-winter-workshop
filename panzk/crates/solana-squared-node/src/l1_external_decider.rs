@@ -384,7 +384,7 @@ fn noncurrent_header(l: &InMemoryLiteSvmL1, circuit: &Circuit) {
                 l.settle(h, &Warrant::Stake { block: [0; 32] }, work, false)
             }
             #[cfg(not(feature = "last-proof"))]
-            l.settle_clean_header(h, &crossings, Some((&bytes, DECIDER_STATE)))
+            l.settle_clean_header(h, &crossings, Some((&bytes, DECIDER_STATE, (verifier.to_bytes(), l.settings().unwrap().programs.batch_circuit))))
         };
 
         // The wrong header must not close a different proof's accounts.
