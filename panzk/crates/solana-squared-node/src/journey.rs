@@ -585,10 +585,6 @@ impl Journey {
         let mut named = None;
         let (ticket, envelope_body) = self.until("single-use GGM envelope to open and execute", || {
             let (_, slot) = self.certified()?;
-            // The answer to the last one was lost, and it was opened.
-            if asked.is_some() && self.holds(bob)? == bob_before + GGM_PAY {
-                return Ok(asked.take());
-            }
             // The ticket is asked for under a key that is made for it alone, and is that key's by the word of as many members as open an envelope: the manifest pins the first slab, and
             // a later one is that of the committee which the hand-overs lead to. Without that word nothing is sealed, since whoever gave the ticket could have given it to another too.
             let owner = SigningKey::from_bytes(&fresh_secret()?);
@@ -599,6 +595,11 @@ impl Journey {
             let salt = [0x6767, u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes")), 0, 0];
             // The envelope is opened in a batch after the one that takes it: the payment inside is good until then and past it.
             let inner = self.pays(salt, alice, Some(bob), GGM_PAY, slot + GOOD_FOR)?;
+            // The answer to the last one was lost, and it was opened. It is asked after the signing, and what is certified only grows: where bob had nothing of it by then, this one is signed at
+            // the nonce of the last, and at the most one of the two runs. Asked before, both could: the last was opened while the ticket came.
+            if asked.is_some() && self.holds(bob)? == bob_before + GGM_PAY {
+                return Ok(asked.take());
+            }
             let plain = serde_json::to_vec(&inner).map_err(|e| e.to_string())?;
             let env = given.seal(None, &plain, &fresh_secret()?, |word| owner.sign(word).to_bytes())?;
             let action = MempoolAction::SealedGgEnvelope {
