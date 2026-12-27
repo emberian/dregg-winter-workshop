@@ -11,9 +11,12 @@ opcount = ["dsig-field/opcount", "dsig-binfield/opcount"]
 # The Vulkan prover of dsig-slab (`dsig_slab::gpu`), for the GPU run of tests/qax_certificate_bench.rs.
 vulkan = ["dsig-slab/vulkan"]
 
-[dependencies]
+# Keep the node's tick verifiers out of the wallet and other browser builds.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 dregg-belt.workspace = true
 dsig-solana-wire = { path = "../dsig-solana-wire" }
+
+[dependencies]
 dsig-field = { path = "../dsig-field" }
 dsig-binfield = { path = "../dsig-binfield" }
 dsig-piop = { path = "../dsig-piop" }

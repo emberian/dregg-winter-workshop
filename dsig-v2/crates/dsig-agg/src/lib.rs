@@ -27,12 +27,14 @@
 pub mod batch;
 pub mod envelope;
 pub mod guardrail_envelope;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod jorts_tick;
 pub mod leanxmss;
 pub mod qax;
 pub mod qrom_agg;
 pub mod quasi;
 pub mod sphincs;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod step_tick;
 mod stages;
 pub mod symphony_tick;
