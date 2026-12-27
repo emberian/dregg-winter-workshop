@@ -23,6 +23,7 @@ for (const venue of ["directoryV2", "studio", "credentials"]) {
 test("the proof must be present, cover the opening and use a manifest key", () => {
   const proof = { first: 6, seq: 8, by: "proof", proof_bytes: 123, key_digest: root };
   const check = settled => checkSettlement(7n, execution, { seq: 7, settled });
+  assert.throws(() => checkSettlement(7n, { root }, { seq: 7, settled: proof }), /missing sealed venues key/);
   check(proof);
   check({ ...proof, first: 7, seq: 7, key_digest: room });
   assert.throws(() => check(null));

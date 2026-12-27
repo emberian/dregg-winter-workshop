@@ -6,6 +6,13 @@ import { getJson, waitForSettlement } from "./demo-checks.mjs";
 
 const digest = /^(?!0{64}$)[0-9a-f]{64}$/;
 
+function changed(venue, before, after) {
+  if (venue === "directoryV2") return after.v2?.count > (before.v2?.count ?? 0)
+    && !!after.v2.dirStateCommit && after.v2.dirStateCommit !== before.v2?.dirStateCommit;
+  const field = { studio: "studio_hex", credentials: "doors_hex" }[venue];
+  return !!field && !!after[field] && after[field] !== before[field];
+}
+
 export function checkChange(venue, before, after, rows) {
   const key = after.key_hex;
   assert.match(key, digest);
@@ -15,13 +22,7 @@ export function checkChange(venue, before, after, rows) {
   assert.notEqual(after.account.commitment_hex, before.account?.commitment_hex, "the shared account did not change");
   const seq = BigInt(after.account.seq);
   assert.ok(seq > BigInt(before.account?.seq ?? -1), "stale certified batch");
-  if (venue === "directoryV2") {
-    assert.ok(after.v2 && after.v2.count > (before.v2?.count ?? 0), "taking a name did not register a v2 record");
-    assert.notEqual(after.v2.dirStateCommit, before.v2?.dirStateCommit, "unchanged v2 directory");
-  } else {
-    const field = { studio: "studio_hex", credentials: "doors_hex" }[venue];
-    assert.ok(field && after[field] && after[field] !== before[field], "no change of " + venue);
-  }
+  assert.ok(changed(venue, before, after), "no change of " + venue);
   const matching = rows.filter(row => row.venue === venue && row.address === key);
   assert.equal(matching.length, 1, "expected one proof policy for " + venue + " at " + key);
   assert.equal(matching[0].proofMode, "l1_proof", venue + " still requires off-chain checks");
@@ -29,6 +30,7 @@ export function checkChange(venue, before, after, rows) {
 }
 
 export function checkSettlement(seq, execution, batch) {
+  assert.match(execution?.room ?? "", /^venues:(?!0{64}$)[0-9a-f]{64}$/, "missing sealed venues key");
   assert.equal(BigInt(batch.seq), seq);
   const s = batch.settled;
   assert.equal(s?.by, "proof", "the explorer has no proof settlement for batch " + seq);
@@ -43,11 +45,16 @@ export function checkSettlement(seq, execution, batch) {
 export async function watchChange(url, venue, timeout = 300_000) {
   const [before, manifest] = await Promise.all(["/names", "/manifest"].map(p => getJson(url + p)));
   return async () => {
-    const after = await getJson(url + "/names");
-    const seq = checkChange(venue, before, after, (await getJson(url + "/state")).venueProofs ?? []);
-    await waitForSettlement(url, seq + 1n, timeout);
-    // The explorer reads transactions separately from the vault follower.
     const end = Date.now() + timeout;
+    const openingEnd = Math.min(end, Date.now() + 15_000);
+    let after = await getJson(url + "/names");
+    while (!changed(venue, before, after) && Date.now() < openingEnd) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      after = await getJson(url + "/names");
+    }
+    const seq = checkChange(venue, before, after, (await getJson(url + "/state")).venueProofs ?? []);
+    await waitForSettlement(url, seq + 1n, end - Date.now());
+    // The explorer reads transactions separately from the vault follower.
     for (;;) {
       const batch = await getJson(url + "/explore/batch/" + seq);
       if (batch.settled || Date.now() >= end) {
