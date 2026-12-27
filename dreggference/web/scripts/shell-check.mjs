@@ -140,7 +140,8 @@ async function clearingChecks() {
       await panel.getByText("Enter signatures for this request").click();
       await panel.getByLabel(/Account signature/).fill("01".repeat(64));
       if (act === "dark_ladder_tap_out") await panel.getByLabel(/Liquidity owner/).fill("02".repeat(64));
-      const response = page.waitForResponse(r => new URL(r.url()).pathname === "/market");
+      const response = page.waitForResponse(r => r.request().method() === "POST"
+        && ["/market", "/node/market"].includes(new URL(r.url()).pathname));
       await panel.getByText("Submit signed action").click();
       await response;
       const result = sent.at(-1);
