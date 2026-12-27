@@ -27,7 +27,7 @@ The shared terms have a 376-byte packed representation. The intent ID hashes the
 #rationale("Why a callback needs its own identity")[
   The 48 bytes at zero-based offsets 296 through 343 can carry a request port. To bind the original Powercall, commit the independent choices first. Allocate the callback, compute all 48 port bytes with the port itself excluded from the input, then derive the completed intent, accounts and approval. Feeding the derived account back into that calculation creates a cycle.
 
-  In the old reverse capture (`reverse_origin.py` at `884506d5e5`), the fixture built the field from deployment data and part of the invoice pin. Changing the last nonce byte changes the intent and outcome address while leaving all 48 bytes the same. Matching this field alone cannot identify the original invocation. The forward demonstration bound a real request port. #link(<ch-compiler>)[Chapter 17] follows the request across representations.
+  In the old reverse capture (#link("https://github.com/emberian/dregg-winter-workshop/blob/884506d5e56be08089d8a98cb375561d30f7d623/dreggference/scripts/reverse_origin.py")[`reverse_origin.py`] at revision `884506d5e5`), the fixture built the field from deployment data and part of the invoice pin. Changing the last nonce byte changes the intent and outcome address while leaving all 48 bytes the same. Matching this field alone cannot identify the original invocation. The forward demonstration bound a real request port. #link(<ch-compiler>)[Chapter 17] follows the request across representations.
 ]
 
 == Buying ETH with SOL <ch10-forward>
@@ -145,7 +145,7 @@ The member gate `vouch` counts positions in the deployed list whose holders have
 
 A first version of this order ran on private chains in the week of 15 December 2026. It deposited into a pool of private notes whose checker and vault have since been retired, and an adapter contract in Solidity connected it to the EVM vault. For a refund, the adapter asked the vault, waited through a challenge period and then needed a separate collection call.
 
-In the Agave run (`solana-agave-wallet.md` at `884506d5e5`), Chrome recovered a 13.7-million-lamport deposit on a fresh page with the same virtual authenticator. After a 2.7-million fee the wallet withdrew 11 million and signed a one-million-lamport onward transfer. The local adapter paid the solver before Chrome made its withdrawal proof. A paid solver and a recipient able to exit are two independently testable outcomes.
+In the Agave run (#link("https://github.com/emberian/dregg-winter-workshop/blob/884506d5e56be08089d8a98cb375561d30f7d623/docs/notes/solana-agave-wallet.md")[`solana-agave-wallet.md`] at revision `884506d5e5`), Chrome recovered a 13.7-million-lamport deposit on a fresh page with the same virtual authenticator. After a 2.7-million fee the wallet withdrew 11 million and signed a one-million-lamport onward transfer. The local adapter paid the solver before Chrome made its withdrawal proof. A paid solver and a recipient able to exit are two independently testable outcomes.
 
 A trusted local publisher read the bank and submitted the root to the EVM. The separate `BankGate` replay put a contract in that role for three historical orders on a new private chain. It restricted validation to one enrolled genesis validator, a fixed deployment profile and a checked set of account changes.
 

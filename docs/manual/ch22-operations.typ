@@ -82,8 +82,9 @@ TCP ports before serving. Without Landlock 4 it allows only a loopback
 listener with no proxy configured.
 
 A deposit of one lamport can ask the operator to settle a whole batch.
-On 23 December 2026 the median fee for the public Devnet vault's first
-158 batches settled by proof was 691,600 lamports (`monitoring.md`).
+For the public vault’s first 158 batches settled by proof, the median fee
+was about 692,000 lamports on Devnet. The 23 December 2026 measurement
+in `monitoring.md` gives 691,600.
 The sequencer can limit how many batches it funds. Its purse starts with
 $b$ allowances and earns one every $e > 0$ seconds, up to $b$.
 By time $t$ at most $b + floor(t/e)$ batches can draw on that purse
