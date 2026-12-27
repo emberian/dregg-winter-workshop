@@ -26,19 +26,18 @@ def ClearBit (b : SlotBank) (program outbox : Pubkey) (i : Nat) : Prop :=
 it was, including absence of any inbox entry just provisionally created. -/
 theorem failed_sweep {b next : SlotBank} {tx : Txn} {o : TxnOutcome}
     (ran : executeTxn b.toBank tx = .ok o) (committed : b.commit tx o = .ok next)
-    (failed : o.error.isNone = false) {program spl outbox : Pubkey} {i : Nat}
-    (vaultProgram : program ≠ Pubkey.systemProgram) (tokenProgram : spl ≠ Pubkey.systemProgram)
-    (available : ClearBit b program outbox i) :
-    ClearBit next program outbox i ∧
+    (failed : o.error.isNone = false) {program spl : Pubkey}
+    (vaultProgram : program ≠ Pubkey.systemProgram) (tokenProgram : spl ≠ Pubkey.systemProgram) :
+    (∀ outbox i, ClearBit next program outbox i ↔ ClearBit b program outbox i) ∧
     next.programAccounts program = b.programAccounts program ∧
     next.programAccounts spl = b.programAccounts spl := by
   have same : ∀ p, p ≠ Pubkey.systemProgram → next.programAccounts p = b.programAccounts p := by
     intro p owned
     rw [SlotBank.commit_ok_programAccounts committed, b.failed_txn_preserves_program tx p ran owned failed]
   refine ⟨?_, same program vaultProgram, same spl tokenProgram⟩
+  intro outbox i
   unfold ClearBit
   rw [same program vaultProgram]
-  exact available
 
 #assert_std_axioms failed_sweep
 
