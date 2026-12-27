@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Lock and open real batches. Drive the key workers, delivery order,
 //! clock and state checkpoints here, without a prover or an L1 clock.
+//! Select rolling slot keys explicitly. Lattice TIBE has no registration windows.
 use super::*;
 use crate::cli::{KeygenOptions, generate_cluster_configs};
 use crate::core::{NodeCore, NodeIn, Role};
@@ -131,7 +132,7 @@ fn prepare(nodes: &mut [NodeCore], producer: &mut NodeCore, pair: u32) {
 fn continuous_orders_across_three_slot_window_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions {
-        drawn: Some([53; 32]), max_seqs: 800, max_rounds: 2, slot_orders: true, tickets: 0, ticket_bits: 1, relays: Some(0), pool: false,
+        drawn: Some([53; 32]), max_seqs: 800, max_rounds: 2, slot_orders: true, no_lattice_tibe: true, tickets: 0, ticket_bits: 1, relays: Some(0), pool: false,
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();
     let open = |file: &Path| NodeCore::open(&RoleConfig::load(file).unwrap(), &made.manifest).unwrap();
@@ -234,7 +235,7 @@ fn continuous_orders_across_three_slot_window_boundaries() {
 fn slot_window_recovery_and_retention_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions {
-        drawn: Some([57; 32]), max_seqs: 32, max_rounds: 2, slot_orders: true, tickets: 0, ticket_bits: 1, relays: Some(0), pool: false,
+        drawn: Some([57; 32]), max_seqs: 32, max_rounds: 2, slot_orders: true, no_lattice_tibe: true, tickets: 0, ticket_bits: 1, relays: Some(0), pool: false,
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();
     let open = |file: &Path| NodeCore::open(&RoleConfig::load(file).unwrap(), &made.manifest).unwrap();

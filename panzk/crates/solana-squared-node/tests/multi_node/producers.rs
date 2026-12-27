@@ -7,7 +7,9 @@ use std::process::Command;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use solana_squared_node::l1::decode_transaction;
-use solana_squared_node::slots::{Asks, Payer, SlotSender};
+use solana_squared_node::slots::{Asks, Payer};
+use solana_squared_node::tibe::TibeSender;
+use solana_squared_node::wire::read_lane;
 
 use super::*;
 
@@ -142,8 +144,9 @@ fn one_command_starts_four_producers() {
     assert!(n.m().two_gear.is_some());
     assert!(of["blocks"].as_array().unwrap().iter().all(|b| b["gear"] == "scheduled" && b["fast_view"].is_u64() && b["slot_proof_checked"] == false && b["producer"].as_u64() < Some(4)));
 
-    // Sealed to the round that is open, with the keys that the light client passes on, each checked against the manifest.
-    let sender = SlotSender::new(n.m()).unwrap();
+    // The default network publishes one master key. The light client gives
+    // the sender the lane and anchor of the open round, without key columns.
+    let sender = TibeSender::new(n.m()).unwrap();
     let home = addr(&user(70));
     n.l1.airdrop_rpc(&home, RENT).unwrap();
     let prices = RoleConfig::load(n.of.dir.join("sequencer.toml")).unwrap().prices.as_prices();
@@ -156,7 +159,11 @@ fn one_command_starts_four_producers() {
         let hidden = n.transfer(n.salt(), &alice, To::Above(home), 2_000_000, Some(me.nonce + 1), slot);
         let by = Payer { key: &alice, account: a, commitment: COMMITMENT, nonce: me.nonce, slot };
         let asks = Asks { bits: transfer_bits(1, 1), tip: 0, prices };
-        let sealed = sender.seal(&columns, &addr(&alice), &blind_payload(&hidden)).unwrap();
+        assert_eq!(columns["mode"], "lattice_tibe");
+        let lane = read_lane(&mut BinReader::new(&unhex(&columns["lane_hex"]))).unwrap();
+        let anchor = unhex(&columns["anchor_hex"]).try_into().unwrap();
+        let tape = solana_squared_node::cli::fresh_secret().unwrap();
+        let sealed = sender.seal_offline(lane, &anchor, &addr(&alice), &blind_payload(&hidden), tape).unwrap();
         let (lane, o) = (sealed.0, sender.order(&n.inst, &by, &asks, sealed).unwrap());
         let mut w = BinWriter::new();
         write_sealed_order(&mut w, &o);
@@ -172,6 +179,7 @@ fn one_command_starts_four_producers() {
     let listed = seen(&n)["sealed"]["batches"].as_array().unwrap().iter().find(|x| x["seq"] == seq).cloned().unwrap();
     assert_eq!((&listed["locked"], &listed["opened"]), (&json!(1), &json!(1)));
     until("the batch to settle", || (n.see().seq > seq).then_some(()));
+    assert_eq!(ask("GET", &format!("{}/network", n.gateway), None).unwrap()["settledBy"], "proof");
     println!("{:.1?}: it is on L1", begun.elapsed());
 }
 
