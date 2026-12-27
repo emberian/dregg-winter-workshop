@@ -1262,7 +1262,7 @@ fn octets_bytes(b: Bytes) -> Reply {
     r
 }
 
-fn octets(b: Vec<u8>) -> Reply {
+pub(crate) fn octets(b: Vec<u8>) -> Reply {
     octets_bytes(Bytes::from(b))
 }
 

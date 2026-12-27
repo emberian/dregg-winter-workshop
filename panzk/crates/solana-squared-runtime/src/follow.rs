@@ -15,6 +15,8 @@
 //! or another follower can ask it in the network's place, when the network is gone too. It goes by no step book: it follows a network whose ledger another version of this
 //! program makes.
 //!
+//! A wallet can keep the last settled ledger and its notes while the network runs (`GET /exit.ssq`). If nothing else settles, this is the same file the follower writes on freeze.
+//!
 //! What a server can still do is give nothing. Then `/ready` and the log say which batch Solana has settled that nobody here gives, and another `--url` helps.
 
 use std::collections::BTreeMap;
@@ -244,6 +246,7 @@ struct Follower {
     wrong: Option<String>,
 }
 
+const EXIT: &str = "/exit.ssq";
 const STEPS: &str = "steps";
 const LEDGER: &str = "ledger";
 const NOTES: &str = "notes";
@@ -421,21 +424,25 @@ impl Follower {
         self.batches.get(&seq.to_string()).ok().flatten().and_then(|b| Batch::from_bytes(&b)).filter(|b| b.header.seq == seq)
     }
 
-    /// Have the ledger before batch `to`, or before the first that is not on the disk or is no good there, which is removed.
-    fn reload(&mut self, to: u64) -> Result<(), String> {
-        self.due = self.due.take().filter(|d| d.0 <= to);
+    /// A read-only starting point for replay, shared by a restart and a download behind the certified tip.
+    fn checkpoint(&self, to: u64) -> Result<At, String> {
         let marked = self.marks.get(LEDGER).ok().flatten().and_then(|b| At::from_bytes(&b)).filter(|a| a.next <= to);
         // The root in the file of the last batch before it: a ledger that is not of the batches here begins again.
         let marked = marked.filter(|a| a.next.checked_sub(1).and_then(|n| self.kept(n)).is_some_and(|b| b.header.post_state == a.ledger.commitment() && b.header.inbox_chain == a.inbox_chain && b.header.leaves(&HostKeccak256) == a.trail));
-        let begin = |m: &NetworkManifest| Ok::<_, String>(At { next: 0, inbox_chain: [0; 32], trail: [0; 32], ledger: m.genesis_ledger()?, held: BTreeMap::new() });
-        self.at = match marked {
+        match marked {
+            Some(a) => Ok(a),
+            None => Ok(At { next: 0, inbox_chain: [0; 32], trail: [0; 32], ledger: self.m.genesis_ledger()?, held: BTreeMap::new() }),
+        }
+    }
+
+    /// Have the ledger before batch `to`, or before the first that is not on the disk or is no good there, which is removed.
+    fn reload(&mut self, to: u64) -> Result<(), String> {
+        self.due = self.due.take().filter(|d| d.0 <= to);
+        self.at = self.checkpoint(to)?;
+        if self.at.next > 0 {
             // Only a ledger that Solana's vault had is written there.
-            Some(a) => {
-                (self.marked, self.agreed) = (a.next, self.agreed.max(a.next));
-                a
-            }
-            None => begin(&self.m)?,
-        };
+            (self.marked, self.agreed) = (self.at.next, self.agreed.max(self.at.next));
+        }
         while self.at.next < to {
             let Some(b) = self.kept(self.at.next) else { break };
             if let Err(e) = self.at.go_on(&b) {
@@ -578,13 +585,47 @@ impl Follower {
         Err(format!("the batches from {from} on that were given here do not lead to the state that Solana settled before batch {n}, though the committee signed them: they are thrown away"))
     }
 
+    /// A certified tail may have arrived before settlement. Replay to the agreed boundary
+    /// without rewinding the serving ledger or publishing any later, unsettled state.
+    fn exit_bytes(&self) -> Option<Vec<u8>> {
+        let (l1, _) = self.l1.as_ref()?;
+        let n = l1.seq;
+        if n > self.at.next || self.agreed != n {
+            return None;
+        }
+        let mut past;
+        let ledger = if n == self.at.next {
+            &self.at.ledger
+        } else {
+            past = self.checkpoint(n).ok()?;
+            while past.next < n {
+                past.go_on(&self.kept(past.next)?).ok()?;
+            }
+            &past.ledger
+        };
+        if ledger.commitment()[..] != l1.state[..] {
+            return None;
+        }
+        let notes = if let Some((pool, inst)) = &self.pool {
+            let told = match self.notes.told(n, [0; 3]) {
+                Some(t) => t,
+                // The history keeps a bounded number of points. Older ones are still in the batches.
+                None if n < self.at.next => self.notes_through(n, pool, *inst).ok()?,
+                None => return None,
+            };
+            let commitment = narrow(&ledger.get(&pool.notes)?.as_vk()?.commitment)?;
+            crate::note_history::History::of(&told).ok()?.account(pool, *inst, &commitment).ok()?;
+            Some(told)
+        } else {
+            None
+        };
+        Some(crate::exit_file::bytes(n, ledger, notes.as_ref()))
+    }
+
     /// Write down the end of the frozen network that this ledger is of, for those who leave when no follower answers either. Without the notes' history it waits: a server may still tell it.
     fn end(&mut self) -> Result<(), String> {
-        let notes = self.notes.told(self.at.next, [0; 3]);
-        if self.pool.is_some() && notes.is_none() {
-            return Ok(());
-        }
-        crate::exit_file::keep(&self.dir, &crate::exit_file::bytes(self.at.next, &self.at.ledger, notes.as_ref())).map_err(disk)?;
+        let Some(bytes) = self.exit_bytes() else { return Ok(()) };
+        crate::exit_file::keep(&self.dir, &bytes).map_err(disk)?;
         self.ended = true;
         eprintln!("whoever has {} and Solana leaves with everything, without a node: hand it to anybody", self.dir.join(crate::exit_file::NAME).display());
         Ok(())
@@ -648,22 +689,27 @@ impl Follower {
         self.take_notes(told, false, (seq + 1).is_multiple_of(16)).map(drop)
     }
 
-    /// The notes' history after the last batch here, of a vault that is frozen: from the last point before it on, or from the beginning, by what the batches on the disk published. It is good when it makes the
-    /// account that the ledger has.
-    fn notes_back(&mut self) -> Result<(), String> {
-        let Some((pool, inst)) = &self.pool else { return Ok(()) };
-        let from = self.notes.before(self.at.next);
+    /// Fill in a missing point from what the batches published, starting at the closest earlier
+    /// point. The caller checks the resulting history against the ledger at `to`.
+    fn notes_through(&self, to: u64, pool: &PoolEnv, inst: Root) -> Result<Told, String> {
+        let from = self.notes.before(to);
         let mut all = match from {
             Some(seq) => self.notes.told(seq, [0; 3]).ok_or("the history before it is gone")?,
-            None => Told::first(0, &Shielded::new(pool.shielded, *inst, pool.notes, 0)),
+            None => Told::first(0, &Shielded::new(pool.shielded, inst, pool.notes, 0)),
         };
-        for seq in from.unwrap_or(0)..self.at.next {
+        for seq in from.unwrap_or(0)..to {
             let b = self.kept(seq).ok_or_else(|| format!("batch {seq} is not on this follower's disk"))?;
             if let Some(next) = crate::da::recovery::notes_in(seq, &b.data).ok_or_else(|| format!("batch {seq} published no account of its notes that reads"))? {
                 all.then(next);
             }
         }
-        all.seq = self.at.next;
+        all.seq = to;
+        Ok(all)
+    }
+
+    fn notes_back(&mut self) -> Result<(), String> {
+        let Some((pool, inst)) = &self.pool else { return Ok(()) };
+        let all = self.notes_through(self.at.next, pool, *inst)?;
         self.take_notes(all, true, true).map(drop)
     }
 
@@ -1092,17 +1138,25 @@ impl Shared {
         if req.method() != Method::GET || !asked(&path) {
             return refuse(StatusCode::NOT_FOUND, "a follower answers what a light client is asked of batches and accounts, and nothing else");
         }
-        match tokio::task::spawn_blocking(move || self.answer(&path, query.as_deref())).await {
-            Ok(Ok(v)) => reply(StatusCode::OK, json!({ "ok": v }).to_string().into_bytes(), true),
-            Ok(Err((s, why))) => refuse(s, &why),
-            Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "it broke off"),
-        }
+        tokio::task::spawn_blocking(move || {
+            if path == EXIT {
+                let f = self.lock();
+                if f.behind().is_none() && let Some(bytes) = f.exit_bytes() {
+                    return crate::net::octets(bytes);
+                }
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, "waiting for the ledger and notes at Solana's last settlement");
+            }
+            match self.answer(&path, query.as_deref()) {
+                Ok(v) => reply(StatusCode::OK, json!({ "ok": v }).to_string().into_bytes(), true),
+                Err((s, why)) => refuse(s, &why),
+            }
+        }).await.unwrap_or_else(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "it broke off"))
     }
 }
 
-/// Whether `GET <path>` is a question that a follower answers. Each is one of the network's own light client, with the same answer.
+/// Whether `GET <path>` is a question that a follower answers. In addition to its light-client answers, a follower serves the settled state as one file.
 pub fn asked(path: &str) -> bool {
-    matches!(path, "/status" | "/ready" | "/manifest" | "/network" | "/light/notes")
+    matches!(path, EXIT | "/status" | "/ready" | "/manifest" | "/network" | "/light/notes")
         || path.strip_prefix("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || path.strip_prefix("/light/account/").is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || path.strip_prefix("/ledger/").is_some_and(|p| {

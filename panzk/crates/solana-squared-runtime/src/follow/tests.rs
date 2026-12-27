@@ -310,6 +310,70 @@ fn a_follower_of_producers_goes_beyond_solana_by_the_stake_alone() {
     assert_eq!(f.lock().at.ledger.commitment(), w.batches[2].header.post_state);
 }
 
+/// A wallet can fetch the very file the follower would leave if nothing else settled.
+/// Neither a certified tail, an old answer from Solana, nor missing notes may be offered as that file.
+fn live_exit_file(w: &World, n: usize, lost_history: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let follower = Follower::open(dir.path(), w.m.clone(), &[server(w.honest())]).unwrap();
+    let f = Arc::new(Shared { f: Mutex::new(follower), agent: ureq::Agent::new() });
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let url = format!("http://{}/exit.ssq", listener.local_addr().unwrap());
+    let answering = f.clone();
+    rt.spawn(crate::front::listen(listener, 4, move |_, req| answering.clone().serve(req)));
+    let get = || ureq::get(&url).timeout(Duration::from_secs(10)).call();
+    let unavailable = || assert_eq!(get().unwrap_err().into_response().unwrap().status(), 503);
+    unavailable(); // Solana has not answered yet.
+    let vault = w.vault(n, 0, 1);
+    let tip = w.batches.len() as u64;
+    assert_eq!(f.sees(&vault), tip);
+    f.lock().l1.as_mut().unwrap().1 -= SILENT;
+    unavailable();
+    f.lock().l1 = Some((vault.clone(), Instant::now()));
+    f.lock().l1.as_mut().unwrap().0.state[0] ^= 1;
+    unavailable(); // Same sequence, different state.
+    f.lock().l1 = Some((vault.clone(), Instant::now()));
+    if lost_history {
+        // The settled point has dropped out of the history. It must come from the kept batches.
+        assert!(tip > n as u64);
+        f.lock().notes = Kept::default();
+    } else if tip == n as u64 {
+        let notes = std::mem::take(&mut f.lock().notes);
+        unavailable();
+        // A structurally valid checkpoint with a different first leaf
+        // cannot authenticate against the settled notes account.
+        let mut wrong = notes.to_bytes();
+        let original = notes.told(tip, [0; 3]).unwrap();
+        assert_eq!(hex::encode(&wrong[4..36]), original.leaves[0]);
+        wrong[4] ^= 1;
+        let altered = Kept::from_bytes(&wrong).unwrap();
+        assert_ne!(altered.told(tip, [0; 3]).unwrap().leaves, original.leaves);
+        f.lock().notes = altered;
+        unavailable();
+        f.lock().notes = notes;
+    }
+
+    let r = get().unwrap();
+    assert_eq!(r.header("content-type"), Some("application/octet-stream"));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(r.header("access-control-allow-origin"), Some("*"));
+    let mut bytes = Vec::new();
+    r.into_reader().read_to_end(&mut bytes).unwrap();
+    let path = f.lock().dir.join(crate::exit_file::NAME);
+    assert!(!path.exists());
+    assert!(bytes.starts_with(crate::exit_file::MAGIC));
+    let word = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+    assert_eq!(word(8), n as u64);
+    let end = 24 + word(16) as usize;
+    assert_eq!(Ledger::from_snapshot_bytes(&bytes[24..end]).unwrap().commitment()[..], vault.state[..]);
+    let told: Told = serde_json::from_slice(&bytes[end + 8..]).unwrap();
+    assert_eq!(told.seq, n as u64);
+    assert!(!told.leaves.is_empty());
+    assert_eq!(f.lock().at.next, tip, "a download must not rewind the certified ledger");
+    assert_eq!(f.sees(&L1VaultSnapshot { frozen: true, ..vault }), n as u64);
+    assert_eq!(bytes, std::fs::read(path).unwrap());
+}
+
 /// The servers give batches and never the history of the private notes, as when each question for it came too late. The follower makes the history after every batch of what the batches published, so
 /// whoever has notes finds them, unspent and opened to the ledger that the vault froze in, whichever batch that was the state after.
 #[test]
@@ -359,6 +423,9 @@ fn private_notes_are_found_after_whichever_batch_the_vault_froze() {
     // Another that the same stake signed: it goes its own way after the third batch, and pays in others.
     let other = history(&[(1, false), (2, true), (3, false), (7, true), (8, false), (9, true)]);
     let w = World { m, keys, batches, steps: vec![], dir };
+    for (settled, lost_history) in [(2, false), (2, true), (6, false)] {
+        live_exit_file(&w, settled, lost_history);
+    }
     let finds = |f: &Shared, last: usize| {
         let f = f.lock();
         // As `escape --notes` reads it.
