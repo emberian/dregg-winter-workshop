@@ -46,7 +46,7 @@ use crate::zolean::{
     ZoleanDeclKind, ZoleanEnvEntry, ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep,
     ZoleanLevelKind, ZoleanWitness, build_modus_ponens_linker_witness, encode_expr_node,
     encode_level_node, expr_hash_to_digest48, swar128_is_never_zero, swar128_is_zero, swar128_leq,
-    ts12,
+    inst_body_hash,
 };
 
 #[path = "zolean_elab.rs"]
@@ -2846,16 +2846,7 @@ impl HolographicExportEnv {
                 let raw_ty_hash = if num_us == 0 {
                     ty_h
                 } else {
-                    ts12([
-                        ulst_hash[0],
-                        ulst_hash[1],
-                        ulst_hash[2],
-                        ulst_hash[3],
-                        ty_h[0],
-                        ty_h[1],
-                        ty_h[2],
-                        ty_h[3],
-                    ])
+                    inst_body_hash(ulst_hash, ty_h)
                 };
                 let ei_ty = entries.len();
                 entries.push(ZoleanEnvEntry::DeclTyping {
@@ -2881,16 +2872,7 @@ impl HolographicExportEnv {
                     let raw_val_hash = if num_us == 0 {
                         val_h
                     } else {
-                        ts12([
-                            ulst_hash[0],
-                            ulst_hash[1],
-                            ulst_hash[2],
-                            ulst_hash[3],
-                            val_h[0],
-                            val_h[1],
-                            val_h[2],
-                            val_h[3],
-                        ])
+                        inst_body_hash(ulst_hash, val_h)
                     };
                     let ei_d = entries.len();
                     entries.push(ZoleanEnvEntry::DeclDelta {
@@ -2921,16 +2903,7 @@ impl HolographicExportEnv {
                         let raw_rhs_hash = if num_us == 0 {
                             rhs_h
                         } else {
-                            ts12([
-                                ulst_hash[0],
-                                ulst_hash[1],
-                                ulst_hash[2],
-                                ulst_hash[3],
-                                rhs_h[0],
-                                rhs_h[1],
-                                rhs_h[2],
-                                rhs_h[3],
-                            ])
+                            inst_body_hash(ulst_hash, rhs_h)
                         };
                         let n_ctor_args = ri.num_params + rule.num_fields;
                         let ei_r = entries.len();
@@ -3424,16 +3397,7 @@ impl HolographicExportEnv {
                 let raw_ty_hash = if num_us == 0 {
                     ty_h
                 } else {
-                    ts12([
-                        ulst_hash[0],
-                        ulst_hash[1],
-                        ulst_hash[2],
-                        ulst_hash[3],
-                        ty_h[0],
-                        ty_h[1],
-                        ty_h[2],
-                        ty_h[3],
-                    ])
+                    inst_body_hash(ulst_hash, ty_h)
                 };
                 for dk in ALL_DECL_KINDS {
                     let cand = ZoleanEnvEntry::DeclTyping {
@@ -3464,16 +3428,7 @@ impl HolographicExportEnv {
                     let raw_val_hash = if num_us == 0 {
                         val_h
                     } else {
-                        ts12([
-                            ulst_hash[0],
-                            ulst_hash[1],
-                            ulst_hash[2],
-                            ulst_hash[3],
-                            val_h[0],
-                            val_h[1],
-                            val_h[2],
-                            val_h[3],
-                        ])
+                        inst_body_hash(ulst_hash, val_h)
                     };
                     let cand = ZoleanEnvEntry::DeclDelta {
                         const_id: cid,
@@ -3506,16 +3461,7 @@ impl HolographicExportEnv {
                         let raw_rhs_hash = if num_us == 0 {
                             rhs_h
                         } else {
-                            ts12([
-                                ulst_hash[0],
-                                ulst_hash[1],
-                                ulst_hash[2],
-                                ulst_hash[3],
-                                rhs_h[0],
-                                rhs_h[1],
-                                rhs_h[2],
-                                rhs_h[3],
-                            ])
+                            inst_body_hash(ulst_hash, rhs_h)
                         };
                         let n_ctor_args = ri.num_params + rule.num_fields;
                         let cand = ZoleanEnvEntry::RecRuleSchema {
@@ -8998,16 +8944,7 @@ fn compile_custom_inductive_inner(
     let ind_raw_hash = if ind_num_lparams == 0 {
         ind_ty_h
     } else {
-        ts12([
-            ind_ulst_h[0],
-            ind_ulst_h[1],
-            ind_ulst_h[2],
-            ind_ulst_h[3],
-            ind_ty_h[0],
-            ind_ty_h[1],
-            ind_ty_h[2],
-            ind_ty_h[3],
-        ])
+        inst_body_hash(ind_ulst_h, ind_ty_h)
     };
     let tmp_ind_leaf = ZoleanEnvEntry::DeclTyping {
         const_id: ind_id,
@@ -9183,7 +9120,7 @@ fn compile_custom_inductive_inner(
             ct_h
         } else {
             let ul_h = tmp_comp.arena.levels[ind_ulst as usize].hash256;
-            ts12([ul_h[0], ul_h[1], ul_h[2], ul_h[3], ct_h[0], ct_h[1], ct_h[2], ct_h[3]])
+            inst_body_hash(ul_h, ct_h)
         };
         delta_entries.push(ZoleanEnvEntry::DeclTyping {
             const_id: ctor_id,
@@ -9428,7 +9365,7 @@ fn compile_custom_inductive_inner(
         let rec_raw_hash = if rec_num_us == 0 {
             rt_h
         } else {
-            ts12([ul_h[0], ul_h[1], ul_h[2], ul_h[3], rt_h[0], rt_h[1], rt_h[2], rt_h[3]])
+            inst_body_hash(ul_h, rt_h)
         };
         delta_entries.push(ZoleanEnvEntry::DeclTyping {
             const_id: rec_id,
@@ -9449,7 +9386,7 @@ fn compile_custom_inductive_inner(
             let raw_rhs_hash = if rec_num_us == 0 {
                 rh
             } else {
-                ts12([ul_h[0], ul_h[1], ul_h[2], ul_h[3], rh[0], rh[1], rh[2], rh[3]])
+                inst_body_hash(ul_h, rh)
             };
             let n_ctor_args = (num_params + ctor_wits[r].fields.len()) as u16;
             delta_entries.push(ZoleanEnvEntry::RecRuleSchema {

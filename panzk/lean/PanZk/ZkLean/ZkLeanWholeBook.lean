@@ -7,12 +7,10 @@ import PanZk.ZkLean.ZkLeanFacts
 header carries the root of an environment tree and the hash of a goal, gives a closed term of the goal
 in the typing judgment over that environment, `Prop`, `Type` and `Type 1` being the only sorts it types
 (`LowTyped`), and settles the root of that environment, goal and
-mode; or it exhibits one of three events among the blocks that the run and the statement hash:
+mode; or it exhibits one of two events among the blocks that the run and the statement hash:
 
 * two of them collide;
-* one of them hashes to zero, the leaf of an empty Merkle slot;
-* one of them hashes to the first two words of an expression node's block (`NodeWordPreimageAmong`,
-  96 bits), which would let an uninstantiated body pass for a pair of a level list and a body.
+* one of them hashes to zero, the leaf of an empty Merkle slot.
 
 The statement is an environment and a goal behind two hashes. `EnvStatement` says that the header's root
 commits a tree of entries that hold of `env` (`EnvEntry.Holds`): a constant's type, a definition's
@@ -51,9 +49,9 @@ set_option maxRecDepth 8192
 def envRootBlock (d : Nat) (count : BitVec 64) (root : Hash256) : Block64 :=
   (domEnvRoot, BitVec.ofNat 64 d, count, root.1, root.2.1, root.2.2.1, root.2.2.2, 0#64)
 
-/-- The three events that an accepting run of a false statement would exhibit among `Q`. -/
+/-- The two events that an accepting run of a false statement would exhibit among `Q`. -/
 def HashEvent (H : Sponge64) (Q : Block64 → Prop) : Prop :=
-  CollisionAmong H Q ∨ ZeroPreimageAmong H Q ∨ NodeWordPreimageAmong H Q
+  CollisionAmong H Q ∨ ZeroPreimageAmong H Q
 
 /-- The environment a header is stated for: a tree over entries that hold of `env`, whose root, depth and
 count the first four words `er` of the header commit to. `P` holds of every block hashed on the way
@@ -104,11 +102,11 @@ theorem envStatement_built (H : Sponge64) (env₀ : Env) {env : Env} {d : Nat} (
 section Assembly
 variable {H : Sponge64} {Q : Block64 → Prop} {env : Env} {entries : List EnvEntry} {mem : Heap}
 
-/-- **An accepted root gives `RunFacts`**, unless one of the three events occurred. -/
+/-- **An accepted root gives `RunFacts`**, unless one of the two events occurred. -/
 theorem runFacts_of_root {d : Nat} {tree : MerkleTree H d} {count : BitVec 64} {hdr mode ret : BitVec 64}
     (hE : EnvStatement H Q env tree entries count (readHash4 mem hdr))
     (hR : RootSpec H Q (Ran H Q mem) mem hdr mode ret)
-    (hInj : SpongeInjOn H Q) (hZ : ¬ ZeroPreimageAmong H Q) (hN : ¬ NodeWordPreimageAmong H Q) :
+    (hInj : SpongeInjOn H Q) (hZ : ¬ ZeroPreimageAmong H Q) :
     RunFacts H Q env entries mem (hdrBundle mem hdr) ∧ NatOk env mem (hdrBundle mem hdr) ∧
       (mem (hdrBundle mem hdr + 10#64)).1 &&& 0xFF#64 = BitVec.ofNat 64 d := by
   have hd64 : d < 2 ^ 64 := Nat.lt_trans hE.depth (by decide)
@@ -123,7 +121,7 @@ theorem runFacts_of_root {d : Nat} {tree : MerkleTree H d} {count : BitVec 64} {
     rcases envLeaf_entry hInj hE.commits hE.treeBlocks (fun en he => (hE.ok en he).2) hdn hroot (fun _ _ _ hc => ran_open hc) hx with h | h
     · exact absurd h hZ
     · exact h
-  refine ⟨⟨hInj, hN, hZ, lvlTable_ok hR.lvls, exprTable_ok hR.exprs, hE.ok, hLeaf⟩, fun hnz => ?_, hdw⟩
+  refine ⟨⟨hInj, hZ, lvlTable_ok hR.lvls, exprTable_ok hR.exprs, hE.ok, hLeaf⟩, fun hnz => ?_, hdw⟩
   obtain ⟨en, hmem, hb⟩ := hLeaf _ (hR.nat hnz)
   have hok := (hE.ok en hmem).1
   cases en with
@@ -200,11 +198,9 @@ theorem zkLeanSemBook_regions_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
   rcases collisionAmong_or_injOn H Q with hC | hInj
   · exact Or.inl (Or.inl hC)
   by_cases hZ : ZeroPreimageAmong H Q
-  · exact Or.inl (Or.inr (Or.inl hZ))
-  by_cases hN : NodeWordPreimageAmong H Q
-  · exact Or.inl (Or.inr (Or.inr hN))
+  · exact Or.inl (Or.inr hZ)
   refine Or.inr ?_
-  obtain ⟨F, hNat, hdw⟩ := runFacts_of_root (hEnv.mono fun _ h => Or.inr h) hR hInj hZ hN
+  obtain ⟨F, hNat, hdw⟩ := runFacts_of_root (hEnv.mono fun _ h => Or.inr h) hR hInj hZ
   obtain ⟨pf, goal, hhash, ht⟩ := goal_of_root F hNat hR hClosed
   have hge := hhash.inj hInj (hGoal.mono fun _ h => Or.inr h)
   refine ⟨⟨pf, hge ▸ ht⟩, ?_⟩
@@ -246,11 +242,9 @@ theorem zkLeanSemBook_reflect_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
   rcases collisionAmong_or_injOn H Q with hC | hInj
   · exact Or.inl (Or.inl hC)
   by_cases hZ : ZeroPreimageAmong H Q
-  · exact Or.inl (Or.inr (Or.inl hZ))
-  by_cases hN : NodeWordPreimageAmong H Q
-  · exact Or.inl (Or.inr (Or.inr hN))
+  · exact Or.inl (Or.inr hZ)
   refine Or.inr ?_
-  obtain ⟨F, hNat, _⟩ := runFacts_of_root (hEnv.mono fun _ h => Or.inr h) hR hInj hZ hN
+  obtain ⟨F, hNat, _⟩ := runFacts_of_root (hEnv.mono fun _ h => Or.inr h) hR hInj hZ
   obtain ⟨pf, goal, hhash, ht⟩ := goal_of_root F hNat hR hClosed
   obtain ⟨args, h1, h2, h3, _⟩ :=
     reflect_sound hInj F.envLeaf F.lvls F.exprs (fun _ _ _ hc => ran_openEntry hc) ⟨goal, hhash⟩ hS
@@ -259,7 +253,7 @@ theorem zkLeanSemBook_reflect_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
 /-- **Whole-book soundness at `R_15` for a goal the receiver names by digests.** The receiver has entries that are true of
 `env`, a constant `former` and one digest for each argument. It computes the environment root from the entries and the goal
 hash from the constant and the digests, and finds both in the certificate's header. An accepted closed run then gives closed
-constructor normal forms `a₁ … aₙ` of `env` with these digests and a closed term of `former a₁ … aₙ`, or one of the three
+constructor normal forms `a₁ … aₙ` of `env` with these digests and a closed term of `former a₁ … aₙ`, or one of the two
 events among the blocks of the run and of that computation. The receiver has no argument in hand, and the reflection header
 is not in the statement: the run's own is one for this goal, or it is one of the events. -/
 theorem zkLeanSemBook_reflect_built_sound (H : Sponge64) (mem : Heap) (rec : SRec)
@@ -294,7 +288,7 @@ theorem zkLeanSemBook_reflect_built_sound (H : Sponge64) (mem : Heap) (rec : SRe
 
 /-- **Whole-book soundness for a statement the receiver builds.** The receiver has entries that are true of `env` and a
 goal, computes the environment root and the goal hash from them, and finds both in the header. An accepted closed run then
-gives a closed term of the goal over `env`, or one of the three events among the blocks of the run and of that
+gives a closed term of the goal over `env`, or one of the two events among the blocks of the run and of that
 computation. `env₀` and `env₁` decide the constructor bits of the hashed summary words, and nothing is asked of them. -/
 theorem zkLeanSemBook_built_env_sound (H : Sponge64) (mem : Heap) (rec : SRec)
     (hsem : BookSem zkLeanSemBook mem (SemSponge H) rec) (hentry : rec.region = 0#64) (hok : rec.status = 0#64)

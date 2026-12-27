@@ -97,7 +97,8 @@ fn ty_const(at: usize, c: u32, ty: u32, decl_kind: ZoleanDeclKind, env_idx: usiz
 
 /// The hash of an instantiated declaration type `h` under the universe list `ulst`.
 fn inst_hash(ulst: [u64; 4], h: [u64; 4]) -> [u64; 4] {
-    ts12([ulst[0], ulst[1], ulst[2], ulst[3], h[0], h[1], h[2], h[3]])
+    let [a, b, c, d] = ts12([ulst[0], ulst[1], ulst[2], ulst[3], h[0], h[1], h[2], h[3]]);
+    ts12([0x5A4C_494E_5354_4231, 0, 0, 0, a, b, c, d])
 }
 
 /// The Lean module holding the book digests as literals. Lean refuses to build it unless each
@@ -2580,23 +2581,26 @@ fn citation_at_an_equivalent_universe_list_is_for_typings_only() {
     };
     let shape = witness(Vec::new());
     let cl = shape.certify_levels().unwrap();
-    let raw_hash = inst_hash(cl[4].hash, shape.certify_exprs(&cl).unwrap()[0].expr_hash);
-    let env = HolographicEnv::build(vec![
-        ZoleanEnvEntry::DeclTyping { const_id: 70, num_us: 1, decl_kind: ZoleanDeclKind::Defn, raw_hash },
-        ZoleanEnvEntry::DeclDelta { const_id: 70, num_us: 1, raw_hash },
-        ZoleanEnvEntry::RecRuleSchema {
-            rec_id: 70,
-            ctor_id: 71,
-            num_us: 1,
-            n_before_major: 1,
-            n_ctor_args: 0,
-            n_keep_pre: 1,
-            n_drop_params: 0,
-            raw_rhs_hash: raw_hash,
-        },
-    ]);
-    // The citation `sub` of `c` with right side `Prop`, beside the goal `⊢ Prop : Type`.
-    let run = |sub: u8, equivalent: bool| {
+    let body = shape.certify_exprs(&cl).unwrap()[0].expr_hash;
+    let tagged = inst_hash(cl[4].hash, body);
+    assert_eq!(tagged, inst_body_hash(cl[4].hash, body));
+    let legacy = merkle_pair(cl[4].hash, body);
+    let run = |sub: u8, equivalent: bool, raw_hash| {
+        let env = HolographicEnv::build(vec![
+            ZoleanEnvEntry::DeclTyping { const_id: 70, num_us: 1, decl_kind: ZoleanDeclKind::Defn, raw_hash },
+            ZoleanEnvEntry::DeclDelta { const_id: 70, num_us: 1, raw_hash },
+            ZoleanEnvEntry::RecRuleSchema {
+                rec_id: 70,
+                ctor_id: 71,
+                num_us: 1,
+                n_before_major: 1,
+                n_ctor_args: 0,
+                n_keep_pre: 1,
+                n_drop_params: 0,
+                raw_rhs_hash: raw_hash,
+            },
+        ]);
+        // The citation `sub` of `c` with right side `Prop`, beside the goal `⊢ Prop : Type`.
         let decl_kind = if sub == 2 { ZoleanDeclKind::Rec } else { ZoleanDeclKind::Defn };
         let env_idx = usize::from(sub);
         let (a, rule) = if equivalent {
@@ -2611,12 +2615,17 @@ fn citation_at_an_equivalent_universe_list_is_for_typings_only() {
         witness(vec![ty_sort(0, 1, 0, 1), cite]).execute(&env).map(|_| ())
     };
     for sub in 0..3 {
-        assert_eq!(run(sub, false), Ok(()), "R_8 sub {sub} at the environment's own list");
+        assert_eq!(run(sub, false, tagged), Ok(()), "R_8 sub {sub} at the environment's own list");
+        assert_eq!(
+            run(sub, false, legacy),
+            Err(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
+            "R_8 sub {sub} must require the outer tag even with a matching Merkle leaf"
+        );
     }
-    assert_eq!(run(0, true), Ok(()), "a typing at an equivalent list");
+    assert_eq!(run(0, true, tagged), Ok(()), "a typing at an equivalent list");
     for sub in [1, 2] {
         assert_eq!(
-            run(sub, true),
+            run(sub, true, tagged),
             Err(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
             "R_8 sub {sub} must refuse an equivalent list"
         );

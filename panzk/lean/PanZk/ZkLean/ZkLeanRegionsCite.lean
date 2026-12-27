@@ -50,7 +50,7 @@ to it. -/
 def CiteBody (ul el eb : BitVec 64) (rh : Hash256) : Prop :=
   ((mem (adv + 2#64)).2 = 0#64 ∧ recVal mem el = 0#64 ∧ rh = entHash mem eb) ∨
   ((mem (adv + 2#64)).2 = 0#64 ∧ recVal mem el ≠ 0#64 ∧
-    Q (hashPairBlock (entHash mem el) (entHash mem eb)) ∧ rh = hashPair H (entHash mem el) (entHash mem eb)) ∨
+    InstQueries H Q (entHash mem el) (entHash mem eb) ∧ rh = instBodyHash H (entHash mem el) (entHash mem eb)) ∨
   ((mem (adv + 2#64)).2 ≠ 0#64 ∧ (mem adv).1 >>> 16 = 0#64 ∧
     ∃ p ps, PremAt mem CallOk adv b (mem (adv + 2#64)).2 p ∧ IsOp (readHash4 mem p) 3#64 0#64 ∧
       factC (readHash4 mem p) = ul ∧ factB (readHash4 mem p) = factB (rowFact mem adv) ∧
@@ -139,16 +139,21 @@ local macro "cite_common" : tactic => `(tactic|
         exact ⟨_, Or.inr ⟨hz, rfl, hn7 hz, v114, ⟨_, _, he8 hz⟩⟩, ⟨_, _, he10⟩⟩
     · by_cases hp : (mem (adv + 2#64)).2 = 0#64
       · by_cases hn : (mem v118).1 >>> 16 = 0#64
-        · zl_fire [hp, hn] at hn20
+        · zl_fire [hp, hn] at hn22
           exact Or.inl ⟨hp, hn, (hash256_of_words (u := entHash mem v131) (v := readHash4 mem (mem (adv + 4#64 ^^^ 1#64)).1)
-            hn20.1 hn20.2.1 hn20.2.2.1 hn20.2.2.2).symm⟩
-        · zl_fire [hp, hn] at hn20 he18
+            hn22.1 hn22.2.1 hn22.2.2.1 hn22.2.2.2).symm⟩
+        · zl_fire [hp, hn] at hn22 he18 he20
           obtain ⟨hq, hh⟩ := pair_block (a := entHash mem v118) (b := entHash mem v131) he18
-          exact Or.inr (Or.inl ⟨hp, hn, hq, (hash256_of_words (u := (v163, v164, v165, v166))
-            (v := readHash4 mem (mem (adv + 4#64 ^^^ 1#64)).1) hn20.1 hn20.2.1 hn20.2.2.1 hn20.2.2.2).symm.trans hh⟩)
-      · zl_fire [hp] at hn14 he21 hn23 hn24 hn25 hn26 hn27 he28 hn30
-        exact Or.inr (Or.inr ⟨hp, hn14, v180, v213, ⟨_, _, he21⟩, ⟨hn23, hn24, hn25⟩, hn26, hn27, ⟨_, _, he28⟩,
-          hash256_of_words hn30.1 hn30.2.1 hn30.2.2.1 hn30.2.2.2⟩)))
+          have ht : Q (instBodyBlock (hashPair H (entHash mem v118) (entHash mem v131))) ∧
+              (v168, v169, v170, v171) = instBodyHash H (entHash mem v118) (entHash mem v131) := by
+            unfold instBodyHash
+            rw [← hh]
+            exact he20
+          exact Or.inr (Or.inl ⟨hp, hn, ⟨hq, ht.1⟩, (hash256_of_words (u := (v168, v169, v170, v171))
+            (v := readHash4 mem (mem (adv + 4#64 ^^^ 1#64)).1) hn22.1 hn22.2.1 hn22.2.2.1 hn22.2.2.2).symm.trans ht.2⟩)
+      · zl_fire [hp] at hn14 he23 hn25 hn26 hn27 hn28 hn29 he30 hn32
+        exact Or.inr (Or.inr ⟨hp, hn14, v185, v218, ⟨_, _, he23⟩, ⟨hn25, hn26, hn27⟩, hn28, hn29, ⟨_, _, he30⟩,
+          hash256_of_words hn32.1 hn32.2.1 hn32.2.2.1 hn32.2.2.2⟩)))
 
 /-- **`R_8` returns the row's claim, and one of its eight rows holds.** -/
 theorem zlCheckCiteAndCtxSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
@@ -172,22 +177,22 @@ theorem zlCheckCiteAndCtxSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
     subst h
     zl_fire [true_and] at *
   · cite_common
-    exact .typing _ _ _ _ hn2 hn3 hCommon ⟨he36.1, v260, v269, (mem (adv + 4#64)).1, (mem (adv + 4#64)).2, v270,
-      (readHash4_of_alloc he38.1 he38.2).trans he36.2, readHash4_of_alloc he40.1 he40.2, ⟨_, _, he42⟩⟩
+    exact .typing _ _ _ _ hn2 hn3 hCommon ⟨he38.1, v265, v274, (mem (adv + 4#64)).1, (mem (adv + 4#64)).2, v275,
+      (readHash4_of_alloc he40.1 he40.2).trans he38.2, readHash4_of_alloc he42.1 he42.2, ⟨_, _, he44⟩⟩
   · cite_common
-    exact .delta _ _ _ _ hn2 hn15 hn3 hCommon ⟨he36.1, v260, v269, (mem (adv + 4#64)).1, (mem (adv + 4#64)).2, v270,
-      (readHash4_of_alloc he38.1 he38.2).trans he36.2, readHash4_of_alloc he40.1 he40.2, ⟨_, _, he42⟩⟩
+    exact .delta _ _ _ _ hn2 hn15 hn3 hCommon ⟨he38.1, v265, v274, (mem (adv + 4#64)).1, (mem (adv + 4#64)).2, v275,
+      (readHash4_of_alloc he40.1 he40.2).trans he38.2, readHash4_of_alloc he42.1 he42.2, ⟨_, _, he44⟩⟩
   · cite_common
-    exact .schema _ _ _ v229 _ (v243, v244, v245, v246) hn2 hn15 hCommon ⟨_, _, he31⟩ hn33 he34.1 he34.2
-      ⟨he36.1, v260, v269, (mem (adv + 4#64)).1, (mem (adv + 4#64)).2, v270,
-        (readHash4_of_alloc he38.1 he38.2).trans he36.2, readHash4_of_alloc he40.1 he40.2, ⟨_, _, he42⟩⟩
-  · exact .imported v88 v131 _ (mem (adv + 4#64)).1 hn44 hn45 ⟨_, _, he4⟩ hn46 hn47 ⟨_, _, he12⟩
-      ⟨he48.1, v297, v302, (mem (adv + 4#64)).1, (mem (adv + 4#64)).2, v303,
-        (readHash4_of_alloc he50.1 he50.2).trans he48.2, readHash4_of_alloc he52.1 he52.2, ⟨_, _, he54⟩⟩
-  · exact .ctxNil hn56 hn57 hn58
-  · exact .ctxDecl v316 hn61 hn62 ⟨_, _, he59⟩ hn63 hn64 hn65 hn66 hn67
-  · exact .memHere v316 hn68 ⟨_, _, he59⟩ hn69 hn70 hn71 hn72 hn73 hn74 hn75
-  · exact .memThere v316 v408 hn76 ⟨_, _, he59⟩ hn77 hn78 hn79 hn80 ⟨_, _, he81⟩ hn83 hn84 hn85 hn86
+    exact .schema _ _ _ v234 _ (v248, v249, v250, v251) hn2 hn15 hCommon ⟨_, _, he33⟩ hn35 he36.1 he36.2
+      ⟨he38.1, v265, v274, (mem (adv + 4#64)).1, (mem (adv + 4#64)).2, v275,
+        (readHash4_of_alloc he40.1 he40.2).trans he38.2, readHash4_of_alloc he42.1 he42.2, ⟨_, _, he44⟩⟩
+  · exact .imported v88 v131 _ (mem (adv + 4#64)).1 hn46 hn47 ⟨_, _, he4⟩ hn48 hn49 ⟨_, _, he12⟩
+      ⟨he50.1, v302, v307, (mem (adv + 4#64)).1, (mem (adv + 4#64)).2, v308,
+        (readHash4_of_alloc he52.1 he52.2).trans he50.2, readHash4_of_alloc he54.1 he54.2, ⟨_, _, he56⟩⟩
+  · exact .ctxNil hn58 hn59 hn60
+  · exact .ctxDecl v321 hn63 hn64 ⟨_, _, he61⟩ hn65 hn66 hn67 hn68 hn69
+  · exact .memHere v321 hn70 ⟨_, _, he61⟩ hn71 hn72 hn73 hn74 hn75 hn76 hn77
+  · exact .memThere v321 v413 hn78 ⟨_, _, he61⟩ hn79 hn80 hn81 hn82 ⟨_, _, he83⟩ hn85 hn86 hn87 hn88
 
 end PanZk.ZkLean.SemVmBookSound
 

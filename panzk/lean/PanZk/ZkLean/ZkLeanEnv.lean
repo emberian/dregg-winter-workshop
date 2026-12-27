@@ -18,9 +18,8 @@ one in the tree.
 
 A declaration's body is committed in one of two ways (`EnvBody`): instantiated at a closed list of
 universe levels, whose hash is paired with the body's, or uninstantiated with only its arity. The
-region tells them apart by nothing but the hash, so confusing one for the other would need a hash
-of the run whose first word is the tag `domExprNode` of an expression node and whose second is a
-summary word: `NodeWordPreimageAmong`, an event on 96 bits of one output.
+instantiated case with nonempty levels uses a second compression with a fixed domain word.
+The two blocks are both in the query set. Its outer block can never be an expression node.
 -/
 
 namespace PanZk.ZkLean.SemVmBookSound
@@ -35,14 +34,10 @@ open PanZk.ZkLean.SemVmBook
 set_option autoImplicit false
 set_option maxRecDepth 8192
 
-/-! ## Two events on the run's hashes besides a collision -/
+/-! ## Empty Merkle slots -/
 
 /-- A block of `Q` hashes to zero, the leaf of an empty Merkle slot. -/
 def ZeroPreimageAmong (H : Sponge64) (Q : Block64 → Prop) : Prop := ∃ x, Q x ∧ H x = zeroHash256
-
-/-- A block of `Q` hashes to the first two words of an expression node's block. -/
-def NodeWordPreimageAmong (H : Sponge64) (Q : Block64 → Prop) : Prop :=
-  ∃ x, Q x ∧ (H x).1 = domExprNode ∧ (H x).2.1.toNat < 2 ^ 32
 
 /-! ## Instantiation at no levels, and level lists -/
 
@@ -190,7 +185,7 @@ def EnvBody.arity : EnvBody → Nat
 /-- The hash a leaf carries for the body. -/
 def EnvBody.commit (H : Sponge64) : EnvBody → Hash256
   | .inst [] h => h
-  | .inst (u :: us) h => hashPair H (lvlListHash H (u :: us)) h
+  | .inst (u :: us) h => instBodyHash H (lvlListHash H (u :: us)) h
   | .raw _ h => h
 
 /-- The body commits the expression `e` over universe parameters `lps`, with all its hashed blocks
@@ -199,7 +194,7 @@ def EnvBody.Ok (H : Sponge64) (P : Block64 → Prop) (lps : List Nat) (e : Expr)
   bd.arity = lps.length ∧ bd.arity < 256 ∧
   match bd with
   | .inst us h => LvlsHashed H P us (lvlListHash H us) ∧ HashOf H P (e.instLevels lps us) h ∧
-      (us ≠ [] → P (hashPairBlock (lvlListHash H us) h))
+      (us ≠ [] → InstQueries H P (lvlListHash H us) h)
   | .raw _ h => HashOf H P e h
 
 /-- The word `numUs | declKind << 8` of a leaf. -/
@@ -278,7 +273,7 @@ theorem EnvBody.Ok.mono {H : Sponge64} {P P' : Block64 → Prop} (hs : ∀ x, P 
   obtain ⟨h1, h2, h3⟩ := h
   refine ⟨h1, h2, ?_⟩
   cases bd with
-  | inst us h => exact ⟨h3.1.mono hs, h3.2.1.mono hs, fun hne => hs _ (h3.2.2 hne)⟩
+  | inst us h => exact ⟨h3.1.mono hs, h3.2.1.mono hs, fun hne => ⟨hs _ (h3.2.2 hne).1, hs _ (h3.2.2 hne).2⟩⟩
   | raw n h => exact HashOf.mono hs h3
 
 theorem EnvEntry.Ok.mono {H : Sponge64} {P P' : Block64 → Prop} (hs : ∀ x, P x → P' x) {env : Env} {en : EnvEntry}
@@ -302,31 +297,32 @@ universe list and `eb` the cited expression. -/
 inductive CitedBody (H : Sponge64) (Q : Block64 → Prop) (us : List Level) (eb : Expr) (rh : Hash256) : Prop where
   | mono (nil : us = []) (hash : HashOf H Q eb rh)
   | closed (ne : us ≠ []) (hl hb : Hash256) (lvls : LvlsHashed H Q us hl) (hash : HashOf H Q eb hb)
-      (pair : Q (hashPairBlock hl hb)) (eq : rh = hashPair H hl hb)
+      (pair : InstQueries H Q hl hb) (eq : rh = instBodyHash H hl hb)
   | poly (src : Expr) (hash : HashOf H Q src rh) (inst : ∀ ps vs, src.instLevels ps vs = eb)
 
-theorem lvlListHash_top (H : Sponge64) (us : List Level) :
-    ∃ x ∈ lvlListHashBlocks H us, H x = lvlListHash H us := by
-  cases us with
-  | nil => exact ⟨_, List.mem_singleton_self _, rfl⟩
-  | cons u us => exact ⟨_, List.mem_cons_self, rfl⟩
+/-- The two outer blocks are disjoint for every input, including a digest
+whose first two words look exactly like an expression header. -/
+theorem instBody_separate (p : Hash256) (w a b c d e f : BitVec 64) :
+    (domExprNode, w, a, b, c, d, e, f) ≠ instBodyBlock p :=
+  fun h => (by decide : domExprNode ≠ InductiveKernelCheck.domInstBodyBv) (congrArg Prod.fst h)
 
-/-- An expression's hash is a pair hash of a level list only through a `NodeWordPreimageAmong`. -/
-theorem node_ne_pair {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) {e : Expr} {us : List Level}
-    {h hb : Hash256} (he : HashOf H Q e h) (hus : ∀ x ∈ lvlListHashBlocks H us, Q x)
-    (hp : Q (hashPairBlock (lvlListHash H us) hb)) (heq : h = hashPair H (lvlListHash H us) hb) :
-    NodeWordPreimageAmong H Q := by
-  obtain ⟨w, w2, w3, w4, w5, w6, w7, ht, hq, hh⟩ := he.node
-  obtain ⟨x, hx, hxe⟩ := lvlListHash_top H us
-  obtain ⟨a0, a1, _⟩ := block64_eq (hH _ _ hq hp (hh.symm.trans heq))
-  dsimp only [hashPairBlock] at a0 a1
-  exact ⟨x, hus x hx, by rw [hxe]; exact a0.symm, by rw [hxe, ← a1]; exact ht.2⟩
+theorem node_ne_pair {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) {e : Expr}
+    {h l b : Hash256} (he : HashOf H Q e h) (hp : InstQueries H Q l b) :
+    h ≠ instBodyHash H l b := by
+  obtain ⟨w, w2, w3, w4, w5, w6, w7, _, hq, hh⟩ := he.node
+  exact fun eq => instBody_separate _ _ _ _ _ _ _ _ (hH _ _ hq hp.2 (hh.symm.trans eq))
+
+theorem instBody_inj {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q)
+    {l b l' b' : Hash256} (hp : InstQueries H Q l b) (hp' : InstQueries H Q l' b')
+    (he : instBodyHash H l b = instBodyHash H l' b') : l = l' ∧ b = b' := by
+  have e := hH _ _ hp.2 hp'.2 he
+  exact hH.hashPair_inj hp.1 hp'.1 (congrArg (fun x : Block64 => x.2.2.2.2) e)
 
 /-- **A cited body is the committed declaration's, at the authenticated levels.** -/
 theorem citedBody_sound {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) {lps : List Nat}
     {e eb : Expr} {bd : EnvBody} {us : List Level} {rh : Hash256} (hbd : bd.Ok H Q lps e)
     (hc : CitedBody H Q us eb rh) (hn : us.length = bd.arity) (hrh : rh = bd.commit H) :
-    NodeWordPreimageAmong H Q ∨ (us.length = lps.length ∧ eb = e.instLevels lps us) := by
+    us.length = lps.length ∧ eb = e.instLevels lps us := by
   obtain ⟨har, _, hb⟩ := hbd
   have hlen : us.length = lps.length := hn.trans har
   cases bd with
@@ -341,25 +337,25 @@ theorem citedBody_sound {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn 
       change rh = h at hrh
       subst hrh
       cases hc with
-      | mono _ hash => exact Or.inr ⟨rfl, hash.inj hH hhash⟩
+      | mono _ hash => exact ⟨rfl, hash.inj hH hhash⟩
       | closed ne => exact absurd rfl ne
       | poly src hash inst =>
         have := hash.inj hH hhash
         rw [instLevels_nil] at this
         subst this
-        exact Or.inr ⟨rfl, (inst [] []).symm⟩
+        exact ⟨rfl, (inst [] []).symm⟩
     | cons v vs =>
       have hQp := hpair (by simp)
-      change rh = hashPair H (lvlListHash H (v :: vs)) h at hrh
+      change rh = instBodyHash H (lvlListHash H (v :: vs)) h at hrh
       cases hc with
       | mono nil _ => rw [nil] at hn; exact absurd hn (by simp [EnvBody.arity])
       | closed ne hl hb' lvls hash pair eq =>
-        obtain ⟨e1, e2⟩ := hH.hashPair_inj pair hQp (eq.symm.trans hrh)
+        obtain ⟨e1, e2⟩ := instBody_inj hH pair hQp (eq.symm.trans hrh)
         have hus : us = v :: vs := lvlListHash_inj_on hH lvls.2.1 hvs.2.1 lvls.2.2 hvs.2.2 (lvls.1.symm.trans e1)
         subst hus
         rw [e2] at hash
-        exact Or.inr ⟨hlen, hash.inj hH hhash⟩
-      | poly src hash inst => exact Or.inl (node_ne_pair hH hash hvs.2.1 hQp hrh)
+        exact ⟨hlen, hash.inj hH hhash⟩
+      | poly src hash inst => exact (node_ne_pair hH hash hQp hrh).elim
   | raw n h =>
     change rh = h at hrh
     subst hrh
@@ -368,14 +364,13 @@ theorem citedBody_sound {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn 
       subst nil
       have hlps : lps = [] := List.eq_nil_of_length_eq_zero hlen.symm
       subst hlps
-      exact Or.inr ⟨rfl, (hash.inj hH hb).trans (instLevels_nil e).symm⟩
+      exact ⟨rfl, (hash.inj hH hb).trans (instLevels_nil e).symm⟩
     | closed ne hl hb' lvls hash pair eq =>
-      rw [lvls.1] at pair eq
-      exact Or.inl (node_ne_pair hH hb lvls.2.1 pair eq)
+      exact (node_ne_pair hH hb pair eq).elim
     | poly src hash inst =>
       have := hash.inj hH hb
       subst this
-      exact Or.inr ⟨hlen, (inst lps us).symm⟩
+      exact ⟨hlen, (inst lps us).symm⟩
 
 /-! ## From an opened leaf to an entry -/
 
@@ -405,9 +400,20 @@ def EnvBody.canon (H : Sponge64) (env₀ : Env) (lps : List Nat) (e : Expr) : En
 
 /-- The blocks hashed in committing the body. -/
 def EnvBody.blocks (H : Sponge64) (env₀ : Env) (lps : List Nat) (e : Expr) : EnvBody → List Block64
-  | .inst us _ => hashPairBlock (lvlListHash H us) (exprHash H env₀ (e.instLevels lps us)) ::
-      (lvlListHashBlocks H us ++ exprHashBlocks H env₀ (e.instLevels lps us))
+  | .inst us _ =>
+      let l := lvlListHash H us
+      let b := exprHash H env₀ (e.instLevels lps us)
+      (if us.isEmpty then [] else [hashPairBlock l b, instBodyBlock (hashPair H l b)]) ++
+        (lvlListHashBlocks H us ++ exprHashBlocks H env₀ (e.instLevels lps us))
   | .raw _ _ => exprHashBlocks H env₀ e
+
+/-- Both compressions occur in the receiver's log for every nonempty
+instantiation, regardless of the placeholder in the published entry. -/
+theorem EnvBody.inst_queries (H : Sponge64) (env₀ : Env) (lps : List Nat) (e : Expr)
+    (u : Level) (us : List Level) (h : Hash256) :
+    InstQueries H (· ∈ (EnvBody.inst (u :: us) h).blocks H env₀ lps e)
+      (lvlListHash H (u :: us)) (exprHash H env₀ (e.instLevels lps (u :: us))) :=
+  ⟨List.mem_cons_self, List.mem_cons_of_mem _ List.mem_cons_self⟩
 
 /-- The body has the declaration's arity, and the numbers in what it commits fit in words. -/
 def EnvBody.Fits (lps : List Nat) (e : Expr) (bd : EnvBody) : Prop :=
@@ -421,9 +427,12 @@ theorem EnvBody.canon_ok (H : Sponge64) (env₀ : Env) {lps : List Nat} {e : Exp
   cases bd with
   | inst us h₀ =>
     obtain ⟨h1, h2, h3, h4⟩ := h
-    exact ⟨h1, h2, ⟨rfl, fun x hx => List.mem_cons_of_mem _ (List.mem_append_left _ hx), h3⟩,
-      hashOf_exprHash H _ env₀ _ h4 fun x hx => List.mem_cons_of_mem _ (List.mem_append_right _ hx),
-      fun _ => List.mem_cons_self⟩
+    refine ⟨h1, h2, ⟨rfl, fun x hx => List.mem_append_right _ (List.mem_append_left _ hx), h3⟩,
+      hashOf_exprHash H _ env₀ _ h4 fun x hx => List.mem_append_right _ (List.mem_append_right _ hx), ?_⟩
+    intro ne
+    cases us with
+    | nil => exact absurd rfl ne
+    | cons u us => exact EnvBody.inst_queries H env₀ lps e u us h₀
   | raw n h₀ => exact ⟨h.1, h.2.1, hashOf_exprHash H _ env₀ _ h.2.2 fun _ hx => hx⟩
 
 /-- The entry with canonical hashes. -/
@@ -591,6 +600,9 @@ end PanZk.ZkLean.SemVmBookSound
 
 #assert_std_axioms
   PanZk.ZkLean.SemVmBookSound.lvlListEq_step
+  PanZk.ZkLean.SemVmBookSound.EnvBody.inst_queries
+  PanZk.ZkLean.SemVmBookSound.instBody_separate
+  PanZk.ZkLean.SemVmBookSound.instBody_inj
   PanZk.ZkLean.SemVmBookSound.citedBody_sound
   PanZk.ZkLean.SemVmBookSound.buildEnvTree_commits
   PanZk.ZkLean.SemVmBookSound.EnvEntry.canon_ok

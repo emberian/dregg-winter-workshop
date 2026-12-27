@@ -213,7 +213,7 @@ def queries (H : Sponge64) (env₀ : Env) (entries : List EnvEntry) (s : Shard) 
 
 private theorem discharge {env₀ : Env} {entries : List EnvEntry} (s : Shard)
     (closed : KernelData.AllShut env.consts) (inj : SpongeInjOn H Q)
-    (nz : ¬ ZeroPreimageAmong H Q) (nn : ¬ NodeWordPreimageAmong H Q)
+    (nz : ¬ ZeroPreimageAmong H Q)
     (check : checkPorts old s.ports = true) (prev : ∀ c ∈ old, Backed H Q env c)
     (entriesOk' : entriesOk env entries = true) (goal : KernelData.shut s.goal = true)
     (bounded : exprBounded64 s.goal) (q : ∀ x ∈ queries H env₀ entries s, Q x)
@@ -229,7 +229,7 @@ private theorem discharge {env₀ : Env} {entries : List EnvEntry} (s : Shard)
     (P' := Q) fun _ h => q _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ h)))
   rw [show envStatementRoot H env₀ (tableDepth entries.length) entries (BitVec.ofNat 64 entries.length) =
     readHash4 s.mem s.record.arg0 from pins.1.1.symm] at he
-  obtain ⟨facts,natOk,_⟩ := runFacts_of_root he run inj nz nn
+  obtain ⟨facts,natOk,_⟩ := runFacts_of_root he run inj nz
   have gh : HashOf H Q s.goal (readHash4 s.mem (s.record.arg0 + 4#64)) := by
     rw [show readHash4 s.mem (s.record.arg0 + 4#64) = exprHash H env₀ s.goal from pins.2.2.1]
     exact hashOf_exprHash H Q env₀ _ bounded fun _ h =>
@@ -339,13 +339,11 @@ theorem sharded_receiver_sound {H : Sponge64} (env env₀ : Env) (entries : List
   rcases collisionAmong_or_injOn H Q with col | inj
   · exact .inl (.inl col)
   by_cases nz : ZeroPreimageAmong H Q
-  · exact .inl (.inr (.inl nz))
-  by_cases nn : NodeWordPreimageAmong H Q
-  · exact .inl (.inr (.inr nn))
+  · exact .inl (.inr nz)
   refine .inr (chain (H := H) (Q := Q) prior last ?_ (by simp) link)
   intro s hs known check prev
   obtain ⟨reg,_,_,ok,bound,shut,pin⟩ := verified s hs
-  exact discharge s closed inj nz nn check prev checked shut bound
+  exact discharge s closed inj nz check prev checked shut bound
     (fun x hx => .inr (List.mem_flatMap.mpr ⟨s,hs,hx⟩)) (root_of_scoped (sem s hs) reg ok stmt) pin
 
 

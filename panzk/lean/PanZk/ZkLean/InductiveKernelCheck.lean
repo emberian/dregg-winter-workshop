@@ -68,6 +68,7 @@ def customIndConstIdBaseBv : BitVec 64 := 0x0001000000000000#64
 /-- Domain tags matching `PanZk.ZkLean.SemVmBook` bit-for-bit. -/
 def domEnvRootBv    : BitVec 64 := 0x5A4C454E56525431#64 -- "ZLENVRT1"
 def domEnvLeafBv    : BitVec 64 := 0x5A4C454E564C4631#64 -- "ZLENVLF1"
+def domInstBodyBv   : BitVec 64 := 0x5A4C494E53544231#64 -- "ZLINSTB1"
 def domZoleanPreBv  : BitVec 64 := 0x5A4F4C4E50524531#64 -- "ZOLNPRE1"
 def domZoleanGoalBv : BitVec 64 := 0x5A4F4C4E474F414C#64 -- "ZOLNGOAL"
 def emptyCtxBv      : BitVec 64 := 0xFFFFFFFF#64
@@ -2955,6 +2956,12 @@ set_option maxHeartbeats 800000
 private def h8 (c w0 w1 w2 w3 w4 w5 w6 w7 : Nat) : SP (Nat × Nat × Nat × Nat) :=
   SP.hash64 c [w0, w1, w2, w3, w4, w5, w6, w7]
 
+/-- Nonempty level arguments and the body fill one block. Wrap its entire digest
+in a tagged block, shared by the declaration and citation regions. -/
+def hashInstBody (c z l0 l1 l2 l3 b0 b1 b2 b3 : Nat) : SP (Nat × Nat × Nat × Nat) := do
+  let (a, b, d, e) ← h8 c l0 l1 l2 l3 b0 b1 b2 b3
+  h8 c (← SP.const domInstBodyBv) z z z a b d e
+
 private def reqMask (ok : Nat) : SP Unit := do
   SP.trapIf (← SP.not ok)
 
@@ -3650,7 +3657,7 @@ def zlIndCheckRecInstSrc : SemSrc := SP.region 21 "ind_check_rec_inst" 1 do
   reqEqWhen ph0 (← SP.and (← SP.shr mRT 8) one) z
   let (rt0, rt1, rt2, rt3) ← SP.hashRead ph0 (← SP.addK eRT 2#64)
   let hasUs0 ← SP.and ph0 (← SP.neZero recNumUs)
-  let (pr0, pr1, pr2, pr3) ← h8 hasUs0 ul0 ul1 ul2 ul3 rt0 rt1 rt2 rt3
+  let (pr0, pr1, pr2, pr3) ← hashInstBody hasUs0 z ul0 ul1 ul2 ul3 rt0 rt1 rt2 rt3
   let rr0 ← SP.mux hasUs0 pr0 rt0
   let rr1 ← SP.mux hasUs0 pr1 rt1
   let rr2 ← SP.mux hasUs0 pr2 rt2
@@ -3710,7 +3717,7 @@ def zlIndCheckRecInstSrc : SemSrc := SP.region 21 "ind_check_rec_inst" 1 do
   let lRecPtr2 ← SP.call p2Step openEntId (← SP.or recUlstIdx lvlFlag) bundlePtr
   let (ul2_0, ul2_1, ul2_2, ul2_3) ← SP.hashRead p2Step (← SP.addK lRecPtr2 2#64)
   let hasUs2 ← SP.and p2Step (← SP.neZero recNumUs)
-  let (pr2_0, pr2_1, pr2_2, pr2_3) ← h8 hasUs2 ul2_0 ul2_1 ul2_2 ul2_3 rh0 rh1 rh2 rh3
+  let (pr2_0, pr2_1, pr2_2, pr2_3) ← hashInstBody hasUs2 z ul2_0 ul2_1 ul2_2 ul2_3 rh0 rh1 rh2 rh3
   let rrh0 ← SP.mux hasUs2 pr2_0 rh0
   let rrh1 ← SP.mux hasUs2 pr2_1 rh1
   let rrh2 ← SP.mux hasUs2 pr2_2 rh2
@@ -3908,7 +3915,7 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
     (← SP.or indUlstCL (← SP.const 0x100000000#64)) clBundle
   let ulCL ← SP.hashRead (← SP.and clStep (← SP.neZero clNumUs)) (← SP.addK lIndCL 2#64)
   let hasUsCL ← SP.and clStep (← SP.neZero clNumUs)
-  let pCT ← h8 hasUsCL ulCL.1 ulCL.2.1 ulCL.2.2.1 ulCL.2.2.2 ctH.1 ctH.2.1 ctH.2.2.1 ctH.2.2.2
+  let pCT ← hashInstBody hasUsCL z ulCL.1 ulCL.2.1 ulCL.2.2.1 ulCL.2.2.2 ctH.1 ctH.2.1 ctH.2.2.1 ctH.2.2.2
   let rct0 ← SP.mux hasUsCL pCT.1 ctH.1
   let rct1 ← SP.mux hasUsCL pCT.2.1 ctH.2.1
   let rct2 ← SP.mux hasUsCL pCT.2.2.1 ctH.2.2.1
@@ -4002,7 +4009,7 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   reqEqWhen (← SP.and isEntry (← SP.neZero indNumLParams)) (← SP.and (← SP.shr lIndM.1 8) one) z
   let ulInd ← SP.hashRead (← SP.and isEntry (← SP.neZero indNumLParams)) (← SP.addK lIndPtr 2#64)
   let hasIndUs ← SP.and isEntry (← SP.neZero indNumLParams)
-  let pInd ← h8 hasIndUs ulInd.1 ulInd.2.1 ulInd.2.2.1 ulInd.2.2.2 indH.1 indH.2.1 indH.2.2.1 indH.2.2.2
+  let pInd ← hashInstBody hasIndUs z ulInd.1 ulInd.2.1 ulInd.2.2.1 ulInd.2.2.2 indH.1 indH.2.1 indH.2.2.1 indH.2.2.2
   let ri0 ← SP.mux hasIndUs pInd.1 indH.1
   let ri1 ← SP.mux hasIndUs pInd.2.1 indH.2.1
   let ri2 ← SP.mux hasIndUs pInd.2.2.1 indH.2.2.1

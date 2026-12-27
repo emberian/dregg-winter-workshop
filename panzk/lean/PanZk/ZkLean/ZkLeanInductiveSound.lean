@@ -1052,26 +1052,26 @@ theorem zlCustomIndRootSrc_eval_sound
       ⟨_, _, _, _, ‹CallOk ⟨18#64, _, _, _, _, _, 0#64, []⟩›⟩,
       ⟨_, _, _, ‹CallOk ⟨13#64, _, _, _, _, _, 0#64, []⟩›, by sop_close, by sop_close, by sop_close⟩,
       ⟨_, _, _, ‹CallOk ⟨17#64, _, _, _, _, _, 0#64, []⟩›, by sop_close, by sop_close⟩,
-      ⟨_, _, v604, _, hf55, ?_⟩,
+      ⟨_, _, v614, _, hf56, ?_⟩,
       ⟨_, _, _, ‹CallOk ⟨0#64, _, 2#64, _, _, _, 0#64, []⟩›⟩, ?_⟩
     · intro hSm0
-      have hExp := hSm0.symm.trans hf56
+      have hExp := hSm0.symm.trans hf57
       by_cases h1 : ((mem ((mem (hdrPtr + 10#64)).1 + 2#64)).1 &&& 0x3F#64) ≠ 0#64
       · exact Or.inl h1
       · by_cases h2 : ((mem ((mem (hdrPtr + 10#64)).1 ^^^ 1#64)).1 >>> 56) = 0#64
         · exact Or.inr (Or.inl h2)
-        · by_cases h3 : ((mem ((mem (hdrPtr + 10#64)).1 ^^^ 1#64)).1 >>> 56) = 1#64 ∧ v604 ≠ 0#64
+        · by_cases h3 : ((mem ((mem (hdrPtr + 10#64)).1 ^^^ 1#64)).1 >>> 56) = 1#64 ∧ v614 ≠ 0#64
           · exact Or.inr (Or.inr h3)
           · exfalso
             have h1' : ((mem ((mem (hdrPtr + 10#64)).1 + 2#64)).1 &&& 63#64) = 0#64 :=
               Classical.byContradiction h1
             by_cases h3a : ((mem ((mem (hdrPtr + 10#64)).1 ^^^ 1#64)).1 >>> 56) = 1#64
-            · have h3b : v604 = 0#64 := Classical.byContradiction fun hne => h3 ⟨h3a, hne⟩
+            · have h3b : v614 = 0#64 := Classical.byContradiction fun hne => h3 ⟨h3a, hne⟩
               simp [h1', h2, h3a, h3b] at hExp
             · simp [h1', h2, h3a] at hExp
-    · rcases hf17 with ⟨h0, h1, h2, h3⟩
-      rw [h0, h1, h2, h3] at hf16
-      exact ⟨_, hf16, rfl, rfl, rfl, rfl⟩
+    · rcases hf18 with ⟨h0, h1, h2, h3⟩
+      rw [h0, h1, h2, h3] at hf17
+      exact ⟨_, hf17, rfl, rfl, rfl, rfl⟩
 
 /-- **In-Circuit Negative Tooth (`tooth_r23_low_indId_or_bad_recId_traps`):**
 At top-level entry (`modeArg = 0#64`), `R_23: zlCustomIndRootSrc` provably traps whenever

@@ -334,9 +334,7 @@ private theorem receiver_scoped {H : Sponge64} {mem : Heap} {rec : SRec}
   rcases collisionAmong_or_injOn H _ with hC | hH
   · exact Or.inl (Or.inl hC)
   by_cases hZ : ZeroPreimageAmong H fun x => x ∈ blocks ∨ x ∈ statementBlocks H env₀ env₁ entries goal rec.arg1
-  · exact Or.inl (Or.inr (Or.inl hZ))
-  by_cases hN : NodeWordPreimageAmong H fun x => x ∈ blocks ∨ x ∈ statementBlocks H env₀ env₁ entries goal rec.arg1
-  · exact Or.inl (Or.inr (Or.inr hN))
+  · exact Or.inl (Or.inr hZ)
   refine Or.inr ?_
   obtain ⟨acc, _, hport, hsettled, hsQ⟩ := hR.settledAcc
   have pins := settled_inj hH hsQ (fun x hx => Or.inr (List.mem_append_right _ hx))
@@ -363,7 +361,7 @@ private theorem receiver_scoped {H : Sponge64} {mem : Heap} {rec : SRec}
     fun x hx => Or.inr (List.mem_append_left _ (List.mem_append_left _ hx))
   rw [show envStatementRoot H env₀ (tableDepth entries.length) entries (BitVec.ofNat 64 entries.length) = readHash4 mem rec.arg0 from
     pins.1.1.symm] at hEnv
-  obtain ⟨F, hNat, _⟩ := runFacts_of_root hEnv hR hH hZ hN
+  obtain ⟨F, hNat, _⟩ := runFacts_of_root hEnv hR hH hZ
   obtain ⟨pf, g, hh, ht⟩ := goal_of_root F hNat hR hClosed
   rw [show readHash4 mem (rec.arg0 + 4#64) = exprHash H env₁ goal from pins.2.2.1] at hh
   exact ⟨pf, (hashOf_goal_iff hH hb (fun x hx => Or.inr (List.mem_append_left _ (List.mem_append_right _ hx))) g).mp hh ▸ ht⟩
@@ -385,21 +383,20 @@ theorem receiver_sound {H : Sponge64} {mem : Heap} {rec : SRec} (hsem : BookSem 
 
 set_option synthInstance.maxSize 512 in
 /-- A receiver with the query log can check a single digest-indexed record for
-both the run and its statement. Check the reserved output forms at the same time. -/
+both the run and its statement. Zero is reserved for empty slots. -/
 def blockLogChecks (H : Sponge64) (record : Hash256 → Option Block64) (blocks : List Block64) : Bool :=
   blocks.all fun x =>
     let h := H x
     decide (record h = some x) &&
-      (decide (h ≠ zeroHash256) && decide (¬ (h.1 = domExprNode ∧ h.2.1.toNat < 2 ^ 32)))
+      decide (h ≠ zeroHash256)
 
 theorem blockLogChecks_sound {H : Sponge64} {record : Hash256 → Option Block64} {run stmt : List Block64}
     (h : blockLogChecks H record (run ++ stmt) = true) :
     ¬ HashEvent H (fun x => x ∈ run ∨ x ∈ stmt) := by
   simp only [blockLogChecks, List.all_eq_true, List.mem_append, Bool.and_eq_true, decide_eq_true_eq] at h
-  rintro (⟨x, y, hx, hy, ne, eq⟩ | ⟨x, hx, zero⟩ | ⟨x, hx, tag⟩)
+  rintro (⟨x, y, hx, hy, ne, eq⟩ | ⟨x, hx, zero⟩)
   · exact ne (Option.some.inj ((h x hx).1.symm.trans ((congrArg record eq).trans (h y hy).1)))
-  · exact (h x hx).2.1 zero
-  · exact (h x hx).2.2 tag
+  · exact (h x hx).2 zero
 
 /-- With the run scoped to the supplied blocks and the combined record checked,
 the settled root gives an inhabitant with no remaining hash alternative. -/
@@ -425,7 +422,7 @@ theorem blockLogChecks_examples :
     blockLogChecks H record [x, y, x] = true ∧
       blockLogChecks H (fun _ => some x) [x, y] = false ∧
       blockLogChecks (fun _ => zeroHash256) (fun _ => some x) [x] = false ∧
-      blockLogChecks (fun _ => (domExprNode, 1#64, 0#64, 0#64)) (fun _ => some x) [x] = false := by decide
+      blockLogChecks (fun _ => (domExprNode, 1#64, 0#64, 0#64)) (fun _ => some x) [x] = true := by decide
 
 end PanZk.ZkLean.HolographicEnv
 

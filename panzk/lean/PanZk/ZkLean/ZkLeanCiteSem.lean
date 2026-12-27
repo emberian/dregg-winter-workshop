@@ -4,7 +4,7 @@ import PanZk.ZkLean.ZkLeanContext
 /-!
 # `PanZk.ZkLean.ZkLeanCiteSem`: what the citation rows of `R_8` say of the environment
 
-`RunFacts` collects what an accepted root and the absence of the three hash events give: the two
+`RunFacts` collects what an accepted root and the absence of the two hash events give: the two
 certified tables, and that every leaf the run opened is a true entry of the environment. Over it, the
 type a `CiteTyping` row claims is the type of the constant in the calculus, a `CiteDelta` row is the
 unfolding of a definition at the constant's own levels, and a `CiteRecSchema` row is a rule of the
@@ -28,7 +28,6 @@ set_option maxRecDepth 8192
 /-- What the assembly knows of a run over the bundle `b`. -/
 structure RunFacts (H : Sponge64) (Q : Block64 → Prop) (env : Env) (entries : List EnvEntry) (mem : Heap) (b : BitVec 64) : Prop where
   inj : SpongeInjOn H Q
-  noNode : ¬ NodeWordPreimageAmong H Q
   noZero : ¬ ZeroPreimageAmong H Q
   lvls : LvlTableOk H Q mem b
   exprs : ExprTableOk H Q (EnvLeaf H Q (Ran H Q mem) mem b) mem b
@@ -179,13 +178,12 @@ theorem citeTyping_sem (F : RunFacts H Q env entries mem b) {adv ea el eb : BitV
     obtain ⟨hc64, hfind, hbd, _⟩ := hok
     have har := declLeaf_inj hbd.2.1 h.few hm
     have hcn : (mem ea).2.toNat = c := by rw [← hcid, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hc64]
-    rcases citedBody_sound F.inj hbd hbody (hlen.trans har)
-      (hash256_of_words h0 h1 h2 h3).symm with hbad | ⟨hl, he⟩
-    · exact absurd hbad F.noNode
-    · rw [hc, he, hcn]
-      have ht : LowTyped ⟨env, []⟩ Γ (.const c us) (ci.type.instLevels ci.lparams us) :=
-        .const hfind hl (paramsIn_of_closed hcl)
-      exact .ofDefEq (.constLevels (equivList_symm hr.1) (paramsIn_of_closed (hr.2 hcl)) ht)
+    obtain ⟨hl, he⟩ := citedBody_sound F.inj hbd hbody (hlen.trans har)
+      (hash256_of_words h0 h1 h2 h3).symm
+    rw [hc, he, hcn]
+    have ht : LowTyped ⟨env, []⟩ Γ (.const c us) (ci.type.instLevels ci.lparams us) :=
+      .const hfind hl (paramsIn_of_closed hcl)
+    exact .ofDefEq (.constLevels (equivList_symm hr.1) (paramsIn_of_closed (hr.2 hcl)) ht)
   | pad => simp [EnvEntry.block] at hb
   | delta => simp only [EnvEntry.block, Option.some.injEq, Prod.mk.injEq] at hb; exact absurd hb.2.1 (by decide)
   | schema => simp only [EnvEntry.block, Option.some.injEq, Prod.mk.injEq] at hb; exact absurd hb.2.1 (by decide)
@@ -213,10 +211,9 @@ theorem citeDelta_sem (F : RunFacts H Q env entries mem b) {adv ea el eb : BitVe
     obtain ⟨hc64, hfind, hbd⟩ := hok
     have har := declLeaf_inj hbd.2.1 h.few hm
     have hcn : (mem ea).2.toNat = c := by rw [← hcid, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hc64]
-    rcases citedBody_sound F.inj hbd hbody (hlen.trans har)
-      (hash256_of_words h0 h1 h2 h3).symm with hbad | ⟨hl, he⟩
-    · exact absurd hbad F.noNode
-    · exact ⟨c, us, lps, v, by rw [hc, hcn], hfind, hl, he⟩
+    obtain ⟨hl, he⟩ := citedBody_sound F.inj hbd hbody (hlen.trans har)
+      (hash256_of_words h0 h1 h2 h3).symm
+    exact ⟨c, us, lps, v, by rw [hc, hcn], hfind, hl, he⟩
   | pad => simp [EnvEntry.block] at hb
   | typing => simp only [EnvEntry.block, Option.some.injEq, Prod.mk.injEq] at hb; exact absurd hb.2.1 (by decide)
   | schema => simp only [EnvEntry.block, Option.some.injEq, Prod.mk.injEq] at hb; exact absurd hb.2.1 (by decide)
@@ -265,12 +262,11 @@ theorem citeSchema_sem (F : RunFacts H Q env entries mem b) {adv ea el eb ec : B
     have har : (recVal mem el).toNat = bd.arity := by rw [← e3, arity_toNat hbd.2.1]
     have hrn : (mem ea).2.toNat = r := by rw [← hcid, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hr64]
     have hkn : (mem ec).2.toNat = kn := by rw [← hkid, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk64]
-    rcases citedBody_sound F.inj hbd hbody (hlen.trans har)
-      (hash256_of_words e4 e5 e6 e7).symm with hbad | ⟨hl, he⟩
-    · exact absurd hbad F.noNode
-    · have e0' : w = (rowFact mem adv).2.2.2 := e0
-      rw [← e0']
-      exact ⟨r, kn, us, _, lps, ri, rule, by rw [hc, hrn], by rw [hcc, hkn], hfind, hrule, hl, w1, w2, w3, w4, he⟩
+    obtain ⟨hl, he⟩ := citedBody_sound F.inj hbd hbody (hlen.trans har)
+      (hash256_of_words e4 e5 e6 e7).symm
+    have e0' : w = (rowFact mem adv).2.2.2 := e0
+    rw [← e0']
+    exact ⟨r, kn, us, _, lps, ri, rule, by rw [hc, hrn], by rw [hcc, hkn], hfind, hrule, hl, w1, w2, w3, w4, he⟩
   | pad => simp [EnvEntry.block] at hb
   | typing => simp only [EnvEntry.block, Option.some.injEq, Prod.mk.injEq] at hb; exact absurd hb.2.1 (by decide)
   | delta => simp only [EnvEntry.block, Option.some.injEq, Prod.mk.injEq] at hb; exact absurd hb.2.1 (by decide)

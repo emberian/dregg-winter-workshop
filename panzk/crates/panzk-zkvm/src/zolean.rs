@@ -53,6 +53,7 @@ pub const DOM_ZOLEAN_GOAL: u64 = 0x5A4F_4C4E_474F_414C; // "ZOLNGOAL"
 pub const DOM_ENV_ROOT: u64 = 0x5A4C_454E_5652_5431; // "ZLENVRT1"
 pub const DOM_ENV_LEAF: u64 = 0x5A4C_454E_564C_4631; // "ZLENVLF1"
 pub const DOM_LVL_NODE: u64 = 0x5A4C_4C56_4C4E_4431; // "ZLLVLND1"
+pub const DOM_INST_BODY: u64 = 0x5A4C_494E_5354_4231; // "ZLINSTB1"
 pub const DOM_EXPR_NODE: u64 = 0x5A4C_4558_504E_4431; // "ZLEXPND1"
 pub const DOM_HOL_ROOT: u64 = 0x5A48_4F4C_524F_4F54; // "ZHOLROOT"
 pub const DOM_HOL_LEAF: u64 = 0x5A48_4F4C_4C45_4146; // "ZHOLLEAF"
@@ -175,6 +176,13 @@ type MerkleDigest = [u64; 4];
 
 fn merkle_pair(l: MerkleDigest, r: MerkleDigest) -> MerkleDigest {
     ts12([l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]])
+}
+
+/// Matches Lean's `instBodyHash`. The two full digests fill the inner block.
+/// Only a nonempty, pre-instantiated level list takes this path.
+pub(crate) fn inst_body_hash(levels: MerkleDigest, body: MerkleDigest) -> MerkleDigest {
+    let [a, b, c, d] = merkle_pair(levels, body);
+    ts12([DOM_INST_BODY, 0, 0, 0, a, b, c, d])
 }
 
 // Height zero is the literal zero leaf of buildEnvTree. At each subsequent height
@@ -504,7 +512,7 @@ impl StdAxiomKind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ZoleanEnvEntry {
     /// Constant typing entry (`entryKind = 0`). For pre-instantiated closed universe lists (`num_us > 0`),
-    /// `raw_hash = ts12(lvl_list_hash || type_expr_hash)`; for monomorphic (`num_us == 0`) or
+    /// `raw_hash = inst_body_hash(lvl_list_hash, type_expr_hash)`; for monomorphic (`num_us == 0`) or
     /// polymorphic `LInst`, `raw_hash = type_expr_hash`.
     DeclTyping {
         const_id: u64,
@@ -973,16 +981,7 @@ impl HolographicEnv {
             let raw_hash = if num_us == 0 {
                 bh
             } else {
-                ts12([
-                    cl_a.hash[0],
-                    cl_a.hash[1],
-                    cl_a.hash[2],
-                    cl_a.hash[3],
-                    bh[0],
-                    bh[1],
-                    bh[2],
-                    bh[3],
-                ])
+                inst_body_hash(cl_a.hash, bh)
             };
             let const_id = ce_a.d1;
             let entry = match cls {
@@ -3317,16 +3316,7 @@ impl ZoleanWitness {
                     let raw_hash = if num_us == 0 {
                         bh
                     } else {
-                        ts12([
-                            cl_a.hash[0],
-                            cl_a.hash[1],
-                            cl_a.hash[2],
-                            cl_a.hash[3],
-                            bh[0],
-                            bh[1],
-                            bh[2],
-                            bh[3],
-                        ])
+                        inst_body_hash(cl_a.hash, bh)
                     };
                     let const_id = ce_a.d1;
                     let (sub, decl_kind, n3_or_cut, f3_lo, f3_hi) = match cls {

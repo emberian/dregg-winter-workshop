@@ -149,6 +149,17 @@ def importFVarBase : BitVec 64 := 0x80000000#64
 def hashPair (H : Sponge64) (a b : Hash256) : Hash256 :=
   H (a.1, a.2.1, a.2.2.1, a.2.2.2, b.1, b.2.1, b.2.2.1, b.2.2.2)
 
+/-- Domain separation for pre-instantiated declaration bodies. Both input
+digests are retained in full by the inner compression. -/
+def instBodyBlock (p : Hash256) : Block64 :=
+  (InductiveKernelCheck.domInstBodyBv, 0#64, 0#64, 0#64, p.1, p.2.1, p.2.2.1, p.2.2.2)
+
+def instBodyHash (H : Sponge64) (l b : Hash256) : Hash256 :=
+  H (instBodyBlock (hashPair H l b))
+
+def InstQueries (H : Sponge64) (Q : Block64 → Prop) (l b : Hash256) : Prop :=
+  Q (hashPairBlock l b) ∧ Q (instBodyBlock (hashPair H l b))
+
 theorem block64_eq {a b : Block64} (h : a = b) :
     a.1 = b.1 ∧ a.2.1 = b.2.1 ∧ a.2.2.1 = b.2.2.1 ∧ a.2.2.2.1 = b.2.2.2.1 ∧
     a.2.2.2.2.1 = b.2.2.2.2.1 ∧ a.2.2.2.2.2.1 = b.2.2.2.2.2.1 ∧
@@ -1497,7 +1508,7 @@ def zlCheckCiteAndCtxSrc : SemSrc := SP.region 8 "check_cite_and_ctx" 1 do
   requireEqWhen isCite lHasParam z
   requireLtWhen isCite numUs (← SP.const 256#64)
   let dirHasUs ← SP.and directCite (← SP.neZero numUs)
-  let (ib0, ib1, ib2, ib3) ← hash8 dirHasUs la0 la1 la2 la3 bh0 bh1 bh2 bh3
+  let (ib0, ib1, ib2, ib3) ← InductiveKernelCheck.hashInstBody dirHasUs z la0 la1 la2 la3 bh0 bh1 bh2 bh3
   let expRh0 ← SP.mux dirHasUs ib0 bh0
   let expRh1 ← SP.mux dirHasUs ib1 bh1
   let expRh2 ← SP.mux dirHasUs ib2 bh2
