@@ -6,7 +6,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/credentials-check.mjs --node http://127.0.0.1:18902 [--dist DIR] [--shots DIR] [--bad COMMAND]
 // --bad is a command that marks the note at the place in $PLACE bad, as `solana-squared credentials mark-bad` does.
 import assert from "node:assert/strict";
-import { doneAgain, optionalLine, refusals } from "./demo-checks.mjs";
+import { doneAgain, openDialogs, optionalLine, refusals } from "./demo-checks.mjs";
 import { execSync } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -27,6 +27,7 @@ const desk = await ask("/credentials"), server = await preview({ root, configFil
 const SITE = "http://127.0.0.1:" + server.httpServer.address().port, browser = await chromium.launch();
 try {
   const context = await browser.newContext({ viewport: { width: 1200, height: 1100 } }), page = await context.newPage(), errors = [], sent = [];
+  await page.addInitScript(openDialogs);
   context.setDefaultTimeout(120_000);
   await context.addInitScript(n => localStorage.setItem("solana2/node", n), NODE);
   page.on("pageerror", e => errors.push(String(e)));
@@ -37,10 +38,25 @@ try {
   const press = (name, at = page) => at.getByRole("button", { name, exact: true }).click(), panel = name => page.getByRole("region", { name });
   const shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
   const text = l => l.innerText();
-  const outcome = async (at, name) => {
+  const outcome = async (at, name, review) => {
     const from = Date.now();
     await at.getByRole("button", { name, exact: true }).click();
     const go = at.locator(".go", { hasText: name }).first(), said = go.locator(".outcome[data-is=done], .outcome[data-is=failed]");
+    if (review) {
+      const dialog = page.locator("dialog main");
+      await dialog.or(said).first().waitFor();
+      if (await dialog.isVisible()) {
+        const terms = await text(dialog);
+        if (review === "refuse") {
+          assert.match(terms, /in its bad one/);
+          await press("Close", dialog);
+        } else {
+          assert.match(terms, /^Submit a shielded flow order/);
+          assert.match(terms, /Gives at most\s+0\.1 SOL, of a shielded note/);
+          await press("Approve", dialog);
+        }
+      } else assert.equal(await said.getAttribute("data-is"), "failed", "a trade must be reviewed");
+    }
     await said.waitFor();
     return { is: await said.getAttribute("data-is"), text: await text(said), ms: Date.now() - from };
   };
@@ -134,7 +150,7 @@ try {
     assert.equal(got.is, "done", got.text);
     await page.goto(SITE + "/#/apps/credentials");
     await press("The gated pool", own);
-    const pool = panel("The gated pool"), traded = await outcome(pool, "Trade a private note");
+    const pool = panel("The gated pool"), traded = await outcome(pool, "Trade a private note", "approve");
     assert.equal(traded.is, "done", traded.text);
     const swap = last("/swap");
     assert(swap.admission.length > ballot.admission.length, "with the note's proofs");
@@ -143,12 +159,14 @@ try {
     const leaves = (await ask("/credentials/sets")).clean.map(c => c[1]), old = leaves.filter(l => swap.admission.includes(l) || swap.spend.slice(384).includes(l));
     assert.deepEqual(old, [], "no note of the ledger is named");
     await left.getByText("756 (ISO 3166-1)").waitFor();
+    if (!await left.locator("details[open]").count()) await left.locator("summary").click();
+    await left.getByText(`The parts add up to ${(swap.admission.length / 2).toLocaleString("en-US")} bytes`).waitFor();
     await shot("6-traded");
     step(`a private note traded behind the door, from the press to the answer in ${traded.ms} ms with an admission of ${swap.admission.length / 2} bytes: ` + traded.text.slice(0, 120));
     if (bad) {
       const all = (await ask("/credentials/sets")).clean;
       for (const [place] of all) execSync(bad, { env: { ...process.env, PLACE: place }, stdio: "inherit" });
-      const count = sent.filter(r => r.path === "/swap").length, none = await outcome(pool, "Trade a private note");
+      const count = sent.filter(r => r.path === "/swap").length, none = await outcome(pool, "Trade a private note", "refuse");
       assert.equal(none.is, "failed"); assert.match(none.text, /in its bad one/);
       assert.equal(sent.filter(r => r.path === "/swap").length, count, "nothing was sent");
       step("with every note marked bad the wallet proves nothing: " + none.text);

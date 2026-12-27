@@ -469,7 +469,11 @@ export class Wallet {
     const current = (await this.network())?.flow;
     if (!current) throw new Error("No pinned flow market.");
     const node = new Node(current.keeper);
-    const receipt = (settled: unknown) => ({ spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, clearingFee: order.clearingFee ?? "0", settled });
+    const receipt = (settled: unknown) => ({
+      spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, clearingFee: order.clearingFee ?? "0", settled,
+      // The embedded wallet displays the admission it sent. Other sites get only the receipt.
+      ...(this.own && typeof order.body.admission === "string" ? { admission: order.body.admission } : {}),
+    });
     if (recovering) {
       const state = await node.state();
       const escrowCm = order.spend.slice(192, 256);
