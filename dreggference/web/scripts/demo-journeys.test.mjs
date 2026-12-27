@@ -32,6 +32,7 @@ const until = async (what, f, within = T) => { for (const end = Date.now() + wit
 let SITE = env.DEMO_SITE?.replace(/\/+$/, ""), NODE = env.DEMO_NODE?.replace(/\/+$/, ""), browser, net, server, down;
 /** What the node says. While it takes in the batch that L1 has just settled it says to ask again, and a look that got no answer is made again as the page makes it. */
 const ask = async (path, at = NODE) => { for (let asks = 1; ; asks++) { let v; try { v = await (await fetch(at + path, { cache: "no-store" })).json(); } catch (e) { if (asks === 20) throw e; await sleep(500); continue; } if (!v.error) return v.ok; if (asks === 20 || !/ask again/.test(v.error)) throw new Error(path + ": " + v.error); await sleep(500); } };
+const sol = n => `${n / 1_000_000_000n}.${String(n % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "") + " SOL";
 const lamportsOnSolana = async address => (await (await fetch(net.rpc, { method: "POST", headers: { "content-type": "application/json" },
   body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [address, { commitment: "confirmed" }] }) })).json()).result.value;
 
@@ -158,7 +159,9 @@ async function visitor(t, who, all, { key } = {}) {
     const line = page.locator(".toasts li, .toast").filter({ hasText: title }).filter({ hasText: /Settled|Done|Arrived/ });
     return await line.count() ? (await line.first().innerText()).replace(/\s+/g, " ") : undefined;
   });
-  /** An account of the visitor's own, from one press. The network's faucet pays it two private notes. */
+  const balance = page.locator("p.balance").first();
+  const holds = async n => await balance.innerText({ timeout: 1_000 }).catch(() => "") === sol(n);
+  /** A one-time account receives public SOL, an ordinary account receives two notes. */
   const account = async () => {
     const began = Date.now();
     await go("you");
@@ -167,12 +170,18 @@ async function visitor(t, who, all, { key } = {}) {
     // The act is in the list from its beginning. The account is there when its address is.
     await page.locator("dt", { hasText: /^Public account$/ }).waitFor(batch);
     const opened = Date.now() - began;
-    if (net.notes) await page.getByText("Two notes were paid to a new address of this wallet.").waitFor(batch);
+    const initial = net.oneTime ? BigInt((await ask("/faucet")).lamports) : 0n;
+    if (net.oneTime) {
+      assert.ok(initial > 0n, "the public faucet offers SOL");
+      await until(who + " receives " + sol(initial), () => holds(initial));
+    } else if (net.notes) await page.getByText("Two notes were paid to a new address of this wallet.").waitFor(batch);
     assert.ok(await page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault") !== null), "the wallet is kept in this browser");
-    t.diagnostic(`${who}: the account was there ${(opened / 1000).toFixed(1)} s after the press${net.notes ? `, the faucet's notes ${((Date.now() - began) / 1000).toFixed(1)} s after it` : ""}`);
+    t.diagnostic(`${who}: the account was there ${(opened / 1000).toFixed(1)} s after the press${net.notes ? `, the faucet paid ${((Date.now() - began) / 1000).toFixed(1)} s after it` : ""}`);
+    return initial;
   };
   /** Public test money, from one press on a venue's page: 3 SOL and 500 of the token. */
   const money = async () => {
+    if (net.oneTime) return; // account() already checked the public grant
     await go("markets");
     await page.locator('.object-list a[href^="#/markets/clmm/"]').first().click();
     await panel("Your account").getByRole("button", { name: "Get test money" }).click();
@@ -194,7 +203,7 @@ async function visitor(t, who, all, { key } = {}) {
   };
   /** Something the visitor pressed did not work: the row says what the page says. */
   const noFailure = async () => { const bad = page.locator("main .outcome[data-is=failed]:not(:empty)"); if (await bad.count()) throw new Error(`${who}: ${await bad.first().innerText()}`); };
-  const v = { noFailure, who, page, context, panel, go, said, settled, account, money, addresses, end, refused };
+  const v = { holds, noFailure, who, page, context, panel, go, said, settled, account, money, addresses, end, refused };
   all.push(v);
   return v;
 }
@@ -239,7 +248,8 @@ row("link: SOL sent by a link, taken by a browser that has nothing, seen on its 
   const a = await visitor("sender"), b = await visitor("receiver");
   await a.account(); await a.money();
   await a.go("you/pay");
-  await a.page.getByLabel("Amount").first().fill("0.25");
+  const amount = net.oneTime ? "0.005" : "0.25";
+  await a.page.getByLabel("Amount").first().fill(amount);
   await a.page.getByRole("button", { name: "Make the link", exact: true }).click();
   await a.page.getByText("Your link is ready").waitFor(batch);
   await a.page.getByRole("button", { name: "Copy the link", exact: true }).first().click();
@@ -248,12 +258,12 @@ row("link: SOL sent by a link, taken by a browser that has nothing, seen on its 
   // Every title that the page shows while the link is looked up and taken.
   await b.page.addInitScript(() => { window.__titles = []; new MutationObserver(() => { const h = document.querySelector("main h1")?.textContent; if (h && window.__titles.at(-1) !== h) window.__titles.push(h); }).observe(document, { subtree: true, childList: true, characterData: true }); });
   await b.page.goto(SITE + "/" + link.slice(link.indexOf("#")));
-  await b.page.getByRole("heading", { level: 1, name: "Somebody sent you 0.25 SOL" }).waitFor();
-  await b.page.getByRole("button", { name: "Take 0.25 SOL", exact: true }).click();
-  await b.page.getByRole("heading", { level: 1, name: "You received 0.25 SOL" }).waitFor(batch);
+  await b.page.getByRole("heading", { level: 1, name: `Somebody sent you ${amount} SOL` }).waitFor();
+  await b.page.getByRole("button", { name: `Take ${amount} SOL`, exact: true }).click();
+  await b.page.getByRole("heading", { level: 1, name: `You received ${amount} SOL` }).waitFor(batch);
   assert.deepEqual((await b.page.evaluate(() => window.__titles)).filter(h => /empty|Nothing|cannot/.test(h)), [], "a link that holds SOL is never called empty on the way");
   const { solana } = await b.addresses();
-  if (net.oneTime) await b.page.locator("p.balance", { hasText: /^0\.25 SOL$/ }).waitFor();
+  if (net.oneTime) await until("receiver holds the link amount", () => b.holds(5_000_000n));
   else {
     // Where public accounts have an ordinary key, a link is taken into the wallet's second account. Its balance is on the accounts page, with the way out.
     const had = await lamportsOnSolana(solana);
@@ -272,10 +282,11 @@ row("withdraw: SOL from the public account to an address on Solana", async (t, v
   const { solana } = await v.addresses(), had = await lamportsOnSolana(solana);
   await v.go("you/pay");
   await page.getByRole("button", { name: "Withdraw", exact: true }).first().click();
-  await page.getByLabel("Amount").first().fill("0.1");
+  const amount = net.oneTime ? 10_000_000n : 100_000_000n;
+  await page.getByLabel("Amount").first().fill(net.oneTime ? "0.01" : "0.1");
   await page.getByLabel("Solana address").first().fill(solana);
   await page.locator("main .go button", { hasText: "Withdraw" }).first().click();
-  await until("Solana has what was withdrawn", async () => await lamportsOnSolana(solana) - had === 100_000_000);
+  await until("Solana has what was withdrawn", async () => BigInt(await lamportsOnSolana(solana) - had) === amount);
   await v.settled("Sent to Solana");
   await v.end();
 });
@@ -381,7 +392,7 @@ row("request: one visitor asks for SOL by a link, another pays it from a Solana 
   const key = solanaKey();
   await airdrop(key.address, 1_000_000_000);
   const a = await visitor("asker"), b = await visitor("payer", { key });
-  await a.account();
+  const initial = await a.account();
   await a.go("you/pay");
   await a.page.getByRole("button", { name: "Request", exact: true }).first().click();
   await a.page.getByLabel("Amount, if you want to set one").fill("0.02");
@@ -395,13 +406,13 @@ row("request: one visitor asks for SOL by a link, another pays it from a Solana 
   await b.page.getByRole("button", { name: "Pay 0.02 SOL", exact: true }).click();
   await b.page.getByRole("heading", { level: 1, name: "You paid 0.02 SOL" }).waitFor(batch);
   await a.go("you");
-  await a.page.locator("p.balance", { hasText: /^0\.02 SOL$/ }).waitFor(batch);
+  await until("asker received the requested amount", () => a.holds(initial + 20_000_000n));
   await a.end(); await b.end();
 });
 
 row("crossing: SOL of the wallet's own address on Solana moved in, and moved back out", async (t, visitor) => {
   const v = await visitor("mover"), { page } = v;
-  await v.account();
+  const initial = await v.account();
   const { solana } = await v.addresses();
   await airdrop(solana, 1_000_000_000);
   await v.go("you/crossing");
@@ -409,12 +420,12 @@ row("crossing: SOL of the wallet's own address on Solana moved in, and moved bac
   const moves = page.locator("main .moves");
   await moves.getByRole("button", { name: "Deposit to Solana²", exact: true }).click();
   const here = v.panel("On Solana²").locator("p.amount");
-  await until("the deposit is in the account", async () => { await v.noFailure(); return /^0\.3 SOL$/.test(await here.innerText().catch(() => "")); });
+  await until("the deposit is in the account", async () => { await v.noFailure(); return await here.innerText().catch(() => "") === sol(initial + 300_000_000n); });
   const had = await lamportsOnSolana(solana);
   await page.getByLabel("Amount").first().fill("0.1");
   await moves.getByRole("button", { name: "Withdraw to Solana", exact: true }).click();
   await until("Solana has what was moved back", async () => { await v.noFailure(); return await lamportsOnSolana(solana) - had >= 100_000_000; });
-  await until("the account has the rest", async () => /^0\.199995 SOL$/.test(await here.innerText()));
+  await until("the account has the rest", async () => await here.innerText() === sol(initial + 199_995_000n));
   await v.end();
 });
 

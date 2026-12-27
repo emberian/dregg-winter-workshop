@@ -154,8 +154,20 @@ try {
   async function swaps(u, give, pay, asks) {
     await u.page.locator('main a[href^="#/markets/notes/"]').first().click();
     await u.panel("Private order").waitFor();
-    const seed = JSON.parse(run("seed-demo", "--dir", net, "--payer-key", join(net, "keys/payer.key"), "--no-agent"));
-    assert(seed.flow_maker.maker_side === "sell_tusd" && seed.flow_maker.window_len > 0, "need a resting tUSD seller");
+    if (shared) {
+      // The runner already keeps a maker. Match its own escrow to a live
+      // order instead of asking a second seeder to acquire the same lock.
+      await until("a resting tUSD seller", async () => {
+        const text = await readFile(join(net, "demo-maker.json"), "utf8").catch(e => { if (e.code !== "ENOENT") throw e; });
+        const order = text && JSON.parse(text).order;
+        if (!order || order.over || order.side !== "sell_tusd") return false;
+        const state = await ask("/state");
+        return BigInt(order.until) >= BigInt(state.slot) && state.window.some(o => o.intent === order.intent && o.shut == null);
+      });
+    } else {
+      const seed = JSON.parse(run("seed-demo", "--dir", net, "--payer-key", join(net, "keys/payer.key"), "--no-agent"));
+      assert(seed.flow_maker.maker_side === "sell_tusd" && seed.flow_maker.window_len > 0, "need a resting tUSD seller");
+    }
     await u.panel("Private order").getByLabel("Give").fill(give);
     if (pay) { await u.press("Send proceeds to another wallet"); await u.page.getByLabel("Pay the result to").fill(pay); }
     await u.panel("Private order").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();

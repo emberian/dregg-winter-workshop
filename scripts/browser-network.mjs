@@ -36,11 +36,15 @@ function service(name, args) {
 try {
   localnet("up", "--program", program, "--execution", "l1-proof", "--credentials", "--slot-orders",
     "--slot-len", "1", "--provers", "1", "--base-port", String(base));
+  // The credentials issuer pays a separate, once-a-day claim. The payment
+  // and private-note journeys start with the public demo grant of 0.02 SOL.
+  service("faucet", ["faucet", "--network", join(net, "network.toml"), "--key-file", join(net, "keys/credential-faucet.key"),
+    "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + (base + 87), "--here", "20000000", "--above", "0", "--daily", "100"]);
   const config = join(dir, "front.toml");
   writeFileSync(config, `bind_addr = "127.0.0.1:${base + 90}"
 web_root = ${JSON.stringify(resolve("dist"))}
 node = "${url(2)}"
-faucet = "${url(75)}"
+faucet = "${url(87)}"
 explorer = "${url(8)}"
 sequencer = "${url(1)}"
 limits = { looks = 3000, actions = 200, all_actions = 300, faucet = 80, sockets = 60, keys = 40, all_keys = 80, queries = 600, all_queries = 900, solana = 400 }
@@ -50,6 +54,7 @@ limits = { looks = 3000, actions = 200, all_actions = 300, faucet = 80, sockets 
   await readyNode(site, node, 420_000, true);
   const status = await getJson(node + "/status"), network = await getJson(node + "/network");
   assert.equal(status.build, commit);
+  assert.equal(BigInt((await getJson(node + "/faucet")).lamports), 20_000_000n);
   assert.equal((await getJson(node + "/manifest")).execution.mode, "l1-zk-proof");
   console.log("Browser network", JSON.stringify({ commit, site, base, vault: network.vault, settledBy: network.settledBy, l1: status.l1_seq }));
   service("maker", ["seed-demo", "--dir", net, "--payer-key", join(net, "keys/payer.key"), "--keep"]);
