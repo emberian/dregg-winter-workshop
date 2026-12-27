@@ -371,6 +371,15 @@ fn a_node_is_killed_amid_each_part_of_a_batch() {
     }
 }
 
+/// Who voted twice is read from the logs of those who make batches as they say it, and from no other alarm.
+#[test]
+fn who_voted_twice_is_named_by_the_logs() {
+    let said = "[sequencer] ALARM committee_double_vote: member 4 voted for two batches at 7, round 90\n\
+                [sequencer] ALARM committee_double_vote: member 1 voted for two batches at 8, round 95\n\
+                [sequencer] ALARM committee_bad_release: member 2 released what does not open the batch\n";
+    assert_eq!(run::named(said), [1, 4].into());
+}
+
 /// A plan with a liar in a place where it cannot lie, or with more of them than the protocol bears, would say of the network what is not so.
 #[test]
 fn liars_are_as_many_as_the_protocol_bears() {
@@ -381,6 +390,7 @@ fn liars_are_as_many_as_the_protocol_bears() {
     for (nodes, why) in [
         ("committee-2 = \"silent\", committee-3 = \"bends\"", "more than the protocol bears"),
         ("committee-3 = \"two-statements\"", "a producer's"),
+        ("sequencer = \"two-votes\"", "a member's"),
         ("sequencer = \"silent\"", "a member's"),
         ("committee-9 = \"silent\"", "runs on a machine"),
         ("committee-3 = \"votes\"", "votes"),

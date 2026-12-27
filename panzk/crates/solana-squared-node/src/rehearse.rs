@@ -209,12 +209,14 @@ fn max_seqs() -> u64 {
 pub struct Liars {
     /// `solana-squared` built with the feature `liars`, which no release has.
     pub program: PathBuf,
-    /// The lie of each: `silent` or `bends` of a member, `two-statements` of a producer.
+    /// The lie of each: `silent`, `bends` or `two-votes` of a member, `two-statements` of a producer.
     pub nodes: BTreeMap<String, String>,
 }
 
 /// The lie by which a staker loses its stake.
 pub(crate) const TWICE: &str = "two-statements";
+/// The lie for which whoever makes batches names a member.
+pub(crate) const VOTES: &str = "two-votes";
 
 /// The validator, and the programs that are deployed to it. Without `tools` it is `l1-server`, the embedded L1 of a localnet, whose slots pass when they are told to.
 #[derive(Clone, Debug, Deserialize)]
@@ -374,12 +376,12 @@ impl Plan {
         if let Some(l) = &self.liars {
             for (node, lie) in &l.nodes {
                 let can = match lie.as_str() {
-                    "silent" | "bends" => node.starts_with("committee-"),
+                    "silent" | "bends" | VOTES => node.starts_with("committee-"),
                     TWICE => node == "sequencer" || node.starts_with("producer-"),
                     _ => false,
                 };
                 if !can || self.on(node).is_none() {
-                    return Err(format!("liars: {node} = {lie:?}: `silent` and `bends` are a member's, `{TWICE}` a producer's, and the node runs on a machine"));
+                    return Err(format!("liars: {node} = {lie:?}: `silent`, `bends` and `{VOTES}` are a member's, `{TWICE}` a producer's, and the node runs on a machine"));
                 }
             }
             let (members, wrong) = (self.of("committee-"), l.nodes.keys().filter(|n| n.starts_with("committee-")).count() as u32);

@@ -278,6 +278,18 @@ impl Running<'_> {
         lost(began, &now, &twice).map(|had| json!({ "signed_twice": twice.len(), "lost": had }))
     }
 
+    /// Whoever voted for two batches in a round was named for it by one that makes batches, and nobody else was.
+    fn votes_named(&self) -> Result<(), String> {
+        let member = |n: &String| n.strip_prefix("committee-").and_then(|i| i.parse().ok());
+        let liars: BTreeSet<u32> = self.p.liars.iter().flat_map(|l| &l.nodes).filter(|(_, lie)| *lie == VOTES).filter_map(|(n, _)| member(n)).collect();
+        let mut said = String::new();
+        for m in &self.p.machines {
+            said += &m.sh(&format!("cd '{}' && cat sequencer/log producer-*/log 2> /dev/null | grep -a 'ALARM committee_double_vote' | sort -u; true", self.p.root(m)))?;
+        }
+        let named = named(&said);
+        if named == liars { Ok(()) } else { Err(format!("voted for two batches in a round: {liars:?}; named for it: {named:?}")) }
+    }
+
     /// Do it, and undo it: what there is to say of it.
     fn breaks(&self, f: &Fault) -> Result<Value, String> {
         let begun = self.settled().ok();
@@ -430,6 +442,11 @@ impl Drop for OnTheWay<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// The members that these lines of logs name for two votes in a round.
+pub(super) fn named(said: &str) -> BTreeSet<u32> {
+    said.lines().filter_map(|l| l.split_once("ALARM committee_double_vote: member ")?.1.split(' ').next()?.parse().ok()).collect()
 }
 
 /// What a journey said last, which is what it did. A step that it left out without being told to is one that this network does not give people, and nobody else would say so.
@@ -652,6 +669,9 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     went?;
     let last = r.settled();
     let liars = r.liars_lost().map_err(|e| r.fails(e)).ok();
+    if let Err(e) = r.votes_named() {
+        r.fails(e);
+    }
     let end = if a.to_the_end { steps.step("the end of the network", || r.ends(&people)).map_err(|e| r.fails(e)).ok() } else { None };
     let (_, stopped) = (r.tell("stop"), watcher.verdict());
     if let Err(e) = stopped {

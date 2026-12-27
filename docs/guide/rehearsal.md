@@ -170,6 +170,7 @@ nodes = { committee-4 = "silent", producer-4 = "two-statements" }
 |---|---|---|
 | `silent` | a member's | It votes, and gives nothing after that: no share, no key of anything sealed, no signature of a header |
 | `bends` | a member's | It signs shares and keys that are wrong |
+| `two-votes` | a member's | It signs a vote for another batch beside each of its own, and says that one first. Somebody who makes batches has to name it for that (`committee_double_vote`), and nobody else |
 | `two-statements` | a producer's | It signs another statement for each number, and sends that one to half of the others. In the end its stake has to be gone from L1, and nobody else's |
 
 `program` is this one built with the feature `liars` (`cargo build --release -p solana-squared-node --features liars`). No release has the feature, and a build that has it says so in place of its commit; `rehearse` takes no other for a liar's, and everybody else runs the program that you give the command to. More lying members than the network bears are refused. Where that many lie the network needs everybody else, so give such a run `--calm`: a fault that takes an honest member away stops it, and rightly.

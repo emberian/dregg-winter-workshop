@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use dsig_solana_wire::{finality::certified, keccak::HostKeccak256};
 use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_squared::blind_seq::Ballot;
 
 use crate::core::Signed;
 use crate::wire::{PeerId, WireMsg};
@@ -21,6 +22,8 @@ pub enum Lie {
     Bends,
     /// A staker signs another statement for each number it signs, and sends that one to half of the others.
     TwoStatements,
+    /// A member votes for another batch too in each round, and says that vote first.
+    TwoVotes,
 }
 
 /// The lie of this process. A word that is none ends it: a rehearsal with an honest node in a liar's place would show nothing.
@@ -32,6 +35,7 @@ pub fn of_this_process() -> Option<Lie> {
             "silent" => Lie::Silent,
             "bends" => Lie::Bends,
             "two-statements" => Lie::TwoStatements,
+            "two-votes" => Lie::TwoVotes,
             other => panic!("{LIES}={other}: no such lie"),
         };
         eprintln!("this node lies: {word}");
@@ -52,6 +56,15 @@ pub fn bent(lie: Option<Lie>, given: Option<Vec<u8>>) -> Option<Vec<u8>> {
             b.get_mut(at).into_iter().for_each(|x| *x ^= 4);
         }
         b
+    })
+}
+
+/// What a member votes for beside `b`, in the same round and phase.
+pub fn rival(lie: Option<Lie>, b: &Ballot) -> Option<Ballot> {
+    (lie == Some(Lie::TwoVotes)).then(|| {
+        let mut other = *b;
+        other.batch[0] ^= 1;
+        other
     })
 }
 

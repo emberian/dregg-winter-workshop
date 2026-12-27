@@ -841,6 +841,11 @@ impl Seat {
         }
         let member = own(&mut self.members, b.lane.epoch)?;
         let vote = member.sign(&[b]).pop().ok_or("a vote")?;
+        // What a member that lies says before it says that. Its own log has nothing of it.
+        #[cfg(feature = "liars")]
+        let rival = crate::liar::rival(crate::liar::of_this_process(), &b).and_then(|o| member.sign(&[o]).pop()).map(|v| encode_vote(&v));
+        #[cfg(not(feature = "liars"))]
+        let rival: Option<Vec<u8>> = None;
         let vote_wire = encode_vote(&vote);
         let stand = member.stand(seq).ok_or("a stand")?;
         let r = WalRecord::CommitteeBallot { seq, round: b.lane.round, phase: b.phase, batch_root: b.batch, stand, vote_wire: vote_wire.clone() };
@@ -854,7 +859,7 @@ impl Seat {
             wal.compact(&self.all_said()).map_err(|e| e.to_string())?;
             self.ballots = 0;
         }
-        Ok(to.iter().map(|to| send(*to, Self::vote_msg(&vote_wire))).collect())
+        Ok(rival.iter().chain([&vote_wire]).flat_map(|v| to.iter().map(|to| send(*to, Self::vote_msg(v)))).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
