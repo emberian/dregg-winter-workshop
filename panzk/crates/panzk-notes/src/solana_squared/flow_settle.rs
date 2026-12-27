@@ -82,6 +82,23 @@ pub fn l1_self_key() -> (&'static [u8], [u8; 32]) {
     (&k.0, k.1)
 }
 
+/// `PanZk.Pool.FlowSelfSettle.selfWordKey`: the same circuit in word rows alone, for the verifier that runs as a program.
+pub fn self_circuit() -> &'static LoadedSlabCircuit {
+    &self_word_key().circuit
+}
+
+fn self_word_key() -> &'static Key {
+    static K: OnceLock<Key> = OnceLock::new();
+    K.get_or_init(|| {
+        let kept = include_bytes!("../../../panzk-zkvm/artifacts/private_defi/flow_self_settle_words.kept");
+        Key {
+            circuit: LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../../panzk-zkvm/artifacts/private_defi/flow_self_settle_words.slbc"))
+                .expect("the self-settlement in word rows loads"),
+            kept: kept.as_chunks::<4>().0.iter().map(|k| u32::from_le_bytes(*k) as usize).collect(),
+        }
+    })
+}
+
 fn self_key() -> &'static Key {
     static K: OnceLock<Key> = OnceLock::new();
     K.get_or_init(|| {
@@ -127,6 +144,43 @@ impl SelfTerms {
     pub fn check(&self, settled: &Settled, binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
         let public = self.public_words(settled).ok_or("no self-settlement")?;
         checked::slab(&self_key().circuit, &public, binding, profile, proof).map_err(|e| format!("the self-settlement: {e}"))
+    }
+
+    /// Verify a recursive machine proof (`Proven::Machine`) of `PanZk.Pool.FlowSelfSettle.selfKey`
+    /// for `ClosingBook` lane 18 (`Pool5FlowCollect`).
+    pub fn check_machine(&self, settled: &Settled, binding: &[u8], proof: &Proven) -> Result<(), String> {
+        let Proven::Machine(p) = proof else {
+            return Err("expected a recursive self-settlement".into());
+        };
+        let public = self.public_words(settled).ok_or("no self-settlement")?;
+        dsig_slab::slab_circuit::machine::record(self_circuit(), &public, binding, p)
+            .map(|_| ())
+            .map_err(|e| format!("recursive self-settlement: {e:?}"))
+    }
+
+    /// Prove keeperless owner self-settlement for `cap` in recursive machine form (`Proven::Machine`),
+    /// ready for `ClosingBook` lane 18 (`Pool5FlowCollect`).
+    pub fn prove_machine(
+        &self,
+        cap: &KeeperFillCap,
+        binding: &[u8],
+        seed: [u8; 32],
+    ) -> Result<(Settled, [[u8; 24]; 2], Proven), String> {
+        if cap.venue_id != self.venue {
+            return Err("the escrow belongs to another venue".into());
+        }
+        let paid = cap.mint(&self.clear, &self.money, &self.goods).ok_or("an escrow that does not cover its order")?;
+        let settled: Settled = [cap.escrow(&self.money, &self.goods).commitment(), paid.money.commitment(), paid.goods.commitment()];
+        let public = self.public_words(&settled).ok_or("no self-settlement")?;
+        let w = self.word_witness(cap, &paid, &public).ok_or("order that these clearing terms do not settle")?;
+        let key = self_word_key();
+        let w = Zeroizing::new(key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>());
+        let mut rng = XofRng::bound(seed, b"solana-squared/recursive-flow-self-settle/v1", &[binding], &[&w]);
+        let proof = dsig_slab::slab_circuit::machine::prove(&key.circuit, &public, &w, binding, &mut rng)
+            .map(Proven::Machine)
+            .map_err(|e| format!("the recursive self-settlement: {e:?}"))?;
+        let amounts = [seal_flow_amount(&paid.money)?, seal_flow_amount(&paid.goods)?];
+        Ok((settled, amounts, proof))
     }
 
     /// The account selects the proof format. The Solana statement has
@@ -183,6 +237,20 @@ impl SelfTerms {
         };
         let amounts = [seal_flow_amount(&paid.money)?, seal_flow_amount(&paid.goods)?];
         Ok((settled, amounts, proof))
+    }
+
+    /// The words of Lean `SlabMulWords.expand selfCircuit`: those of `selfM`, then those of its three products in the order of their rows.
+    fn word_witness(&self, cap: &KeeperFillCap, paid: &KeeperMint, public: &[u64]) -> Option<Zeroizing<Vec<u64>>> {
+        const PRODUCT: usize = 3 + 3 * 64;
+        let base = self.witness(cap, paid, public)?;
+        let c = &self.clear;
+        let (gives, gets) = if cap.spec.side == FlowSide::Sell { (c.size, c.price) } else { (c.price, c.size) };
+        let mut t = Tape(Vec::with_capacity(base.len() + 3 * PRODUCT));
+        t.0.extend_from_slice(&base);
+        let fill = t.product_words(cap.spec.lot_qty, c.share(cap.spec.side, cap.spec.limit_tick))?;
+        t.product_words(fill, gives)?;
+        t.product_words(fill, gets)?;
+        Some(Zeroizing::new(t.0))
     }
 
     /// The words that Lean `FlowSelfSettle.selfM` allocates: 29 public words, then private `(into, out)`, then `bodyM`.
@@ -625,6 +693,34 @@ mod tests {
             bad_w[21] ^= 1;
             assert!(!key.circuit.lean_check(&bad_pub, &bad_w));
         }
+    }
+
+    /// The tape of the key in word rows, by the compiled Lean check: whole, half, no fill, and a seller. And with the notes of a dearer clearing than the public one it is none.
+    #[test]
+    fn the_self_settle_word_witness_is_one_by_the_lean_check() {
+        let (terms, caps) = batch();
+        let st = SelfTerms { venue: terms.venue, money: terms.money, goods: terms.goods, clear: terms.clear };
+        let dear = SelfTerms { clear: FlowClear { price: st.clear.price + 1, ..st.clear }, ..st };
+        let key = self_word_key();
+        let mut refused = 0;
+        for c in &caps {
+            // The settlement at `st`'s public clearing, with the notes that the clearing `of` pays.
+            let words = |of: &SelfTerms| {
+                let paid = c.mint(&of.clear, &st.money, &st.goods).unwrap();
+                let settled = [c.escrow(&st.money, &st.goods).commitment(), paid.money.commitment(), paid.goods.commitment()];
+                let public = st.public_words(&settled).unwrap();
+                let full = st.word_witness(c, &paid, &public).unwrap();
+                (public, key.kept.iter().map(|k| full[*k]).collect::<Vec<u64>>())
+            };
+            let (public, w) = words(&st);
+            assert!(key.circuit.lean_check(&public, &w));
+            // An order that got nothing has the same notes at either price.
+            let (public, w) = words(&dear);
+            let filled = c.fill(&st.clear).unwrap().0 != 0;
+            assert_eq!(key.circuit.lean_check(&public, &w), !filled);
+            refused += usize::from(filled);
+        }
+        assert_eq!(refused, 3);
     }
 
     #[test]

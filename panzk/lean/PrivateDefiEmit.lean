@@ -18,6 +18,8 @@ import PanZk.Zkvm.SolanaSquaredFold
 `clearCircuit N` it is (`u32`, little-endian).
 `private-defi-emit settle N OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowKeeperSettle.settleKey N` and `settleCircuit N`.
 `private-defi-emit self-settle OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowSelfSettle.selfKey` and `selfCircuit`.
+`private-defi-emit self-settle-words OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowSelfSettle.selfWordKey` and `SlabMulWords.expand selfCircuit`,
+which has no multiplication rows.
 `private-defi-emit escape-note OUT.slbc OUT.kept`, `escape-leg OUT.slbc OUT.kept`: what leaves a frozen vault, the same of `PanZk.Pool.FrozenEscape.noteKey` and `legKey`.
 `private-defi-emit flow-order-admit-compact OUT.slbc OUT.kept`: the packed SLBC4 template
 and offsets of the verifier's weights (u32 LE) of `FlowOrderAdmission.Compact`.
@@ -121,6 +123,11 @@ def main (args : List String) : IO UInt32 := do
     let some (key, kept) := PanZk.Pool.FlowSelfSettle.selfKey | throw (IO.userError "the self-settlement's linear words do not eliminate")
     IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
     emit "flow-self-settle" out key
+  | ["self-settle-words", out, words] =>
+    let some (key, kept) := PanZk.Pool.FlowSelfSettle.selfWordKey | throw (IO.userError "the self-settlement has no form in word rows")
+    unless key.mulRows.isEmpty do throw (IO.userError "a multiplication row is left")
+    IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    emit "flow-self-settle words" out key
   | ["escape-note", out, words] =>
     let some (key, kept) := PanZk.Pool.FrozenEscape.noteKey | throw (IO.userError "the linear words of a note's way out do not eliminate")
     IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
