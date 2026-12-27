@@ -355,6 +355,7 @@ theorem keyM_bwp {n : Nat} {es : ESt} {p j first cnt : W .u64} {keys : DW} (hp :
     (hn : cnt.id < n) (hk : keys.Lt n) :
     SemBWP mem sponge CallOk V g true n es (keyM p j first cnt keys) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
       (V j.id).toNat < (V cnt.id).toNat ∧
+      (V j.id).toNat < 6 ∧
       dgS (heapStream mem (V p.id)) 0 = recAt mem (V first.id + (V j.id + V j.id)) ∧
       (V j.id ≠ BitVec.ofNat 64 ordersKey ∧ V j.id ≠ BitVec.ofNat 64 rightsKey) ∧
       ((V j.id).toNat < ordersKey → dgS (heapStream mem (V p.id)) (nameWords + keysAt) = keys.v V) ∧
@@ -396,7 +397,8 @@ theorem keyM_bwp {n : Nat} {es : ESt} {p j first cnt : W .u64} {keys : DW} (hp :
     rw [e6, e5, maskOf_not_eq, maskOf_getLsbD_zero, e8, e10] at e7
     have e7 : ¬ (V j.id >>> (1 : UInt8).toNat = 1#64) := by simpa using e7
     exact ⟨fun e => e7 (by rw [e]; decide), fun e => e7 (by rw [e]; decide)⟩
-  refine ⟨by omega, by omega, h1, ?_, batch, fun hz => ?_, ?_⟩
+  have hspan : (V j.id).toNat < 6 := by rw [hpast] at hroom; exact hroom
+  refine ⟨by omega, by omega, h1, hspan, ?_, batch, fun hz => ?_, ?_⟩
   · rw [← Nat.zero_add 0, ← h5, h6, h4, h3, h2]
   · rw [← h8, ← h9]
     simp only [DW.v, e1, e2, e3, e4, hbit, hz, decide_true, ite_true]
@@ -514,6 +516,7 @@ structure KidChecked (CallOk : SRec → Prop) (mem : Heap) (inst keys : Dg) (fir
   low : (kidBase mem i).toNat < 2 ^ 32
   call : ∃ f f', CallOk ⟨0#64, 0#64, kidBase mem i, f, kidOut mem i, f', 0#64, []⟩
   number : (kidKey mem i).toNat < cnt.toNat
+  span : (kidKey mem i).toNat < 6
   name : dgS (kidStream mem i) 0 = recAt mem (first + (kidKey mem i + kidKey mem i))
   batch : kidKey mem i ≠ BitVec.ofNat 64 ordersKey ∧ kidKey mem i ≠ BitVec.ofNat 64 rightsKey
   same : (kidKey mem i).toNat < ordersKey → dgS (kidStream mem i) (nameWords + keysAt) = keys
@@ -570,7 +573,7 @@ theorem kidM_bwp {n : Nat} {es : ESt} {s : Sofar}
   refine SemBWP.step (childM_bwp (by omega)) ?_
   intro p _ _ _ ⟨_, _, ev, lt, call, hp⟩
   refine SemBWP.step (keyM_bwp (by omega) (by omega) (by omega) (by omega) (by dlt)) ?_
-  intro q _ _ _ ⟨_, _, num, nam, bat, own, hq⟩
+  intro q _ _ _ ⟨_, _, num, spn, nam, bat, own, hq⟩
   refine SemBWP.step (statementM_bwp (by omega) (by omega)) ?_
   intro st _ _ _ ⟨_, ⟨l1, l2, l3, l4, l5, l6, l7⟩, sat⟩
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
@@ -600,7 +603,7 @@ theorem kidM_bwp {n : Nat} {es : ESt} {s : Sofar}
   have hT : heapStream mem (V q.id) = kidTail mem i := by rw [hq, hP, hkey]; rfl
   rw [hS, hT] at sat
   rw [hbase] at ev lt call
-  rw [hkey] at num
+  rw [hkey] at num spn
   rw [hS, hkey] at nam own
   rw [hkey] at bat
   obtain ⟨⟨k1, k2, k3⟩, q1⟩ := items_of_chained (hch _ call1 rfl rfl) (z1.trans zv) c1 d1 o1
@@ -609,7 +612,7 @@ theorem kidM_bwp {n : Nat} {es : ESt} {s : Sofar}
   rw [bv] at e3
   have hb' : (BitVec.ofNat 64 actsBound).toNat = actsBound := by first | decide | rfl
   rw [hb', sat.acts] at e3
-  refine ⟨by omega, ⟨by dlt, by olt, by dlt, by dlt, by dlt⟩, ⟨ev, lt, call, num, nam, bat, own, ?_, e3⟩, ?_, ?_, ?_, ?_, sat.post, ?_⟩
+  refine ⟨by omega, ⟨by dlt, by olt, by dlt, by dlt, by dlt⟩, ⟨ev, lt, call, num, spn, nam, bat, own, ?_, e3⟩, ?_, ?_, ?_, ?_, sat.post, ?_⟩
   · rw [← sat.inst]; exact e2
   · show dgS (kidStream mem i) (nameWords + preAt) = _
     rw [← sat.pre]; exact e1
@@ -945,10 +948,17 @@ theorem BookRuns.is_run (hs : IsComp H Q sponge) (nb : ¬ Book.Broken H Q) {inst
     IsRun H Q inst pre post outs :=
   folded_is_run nb (t.folded hs)
 
+/-- Execution descriptors (slots 6 and 7) never satisfy `KidChecked`. -/
+theorem kid_exec_slots_rejected {C : SRec → Prop} {mem : Heap} {inst keys : Dg} {first cnt : Word} {i : Nat}
+    (h : KidChecked C mem inst keys first cnt i) :
+    kidKey mem i ≠ 6#64 ∧ kidKey mem i ≠ 7#64 :=
+  ⟨fun e => by have hs := h.span; rw [e] at hs; exact absurd hs (by decide),
+   fun e => by have hs := h.span; rw [e] at hs; exact absurd hs (by decide)⟩
+
 end Regions
 
 #assert_std_axioms kids_linked fold_is_run folded_is_run chain_region childM_bwp keyM_bwp keysM_bwp itemsM_bwp statementM_bwp
   items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run foldBook_is foldBook_run called_proof kid_proof
-  isRun_of_semantics BookRuns.folded BookRuns.is_run
+  isRun_of_semantics BookRuns.folded BookRuns.is_run kid_exec_slots_rejected
 
 end PanZk.Zkvm.SolanaSquared.Fold

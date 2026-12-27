@@ -229,6 +229,7 @@ structure SpanChecked (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Hea
   low : base.toNat < 2 ^ 32
   call : ∃ f f', CallOk ⟨0#64, 0#64, base, f, (mem (base + 4#64)).2, f', 0#64, []⟩
   name : l[j.toNat]? = some (dgS (outOf mem base) 0)
+  span : j.toNat < 6
   batch : j ≠ BitVec.ofNat 64 ordersKey ∧ j ≠ BitVec.ofNat 64 rightsKey
   same : j.toNat < ordersKey → dgS (outOf mem base) (nameWords + keysAt) = keys
 
@@ -1020,7 +1021,7 @@ theorem spanM_bwp {n : Nat} {es : ESt} {p : W .u64} {keys z : DW} (hp : p.id < n
   refine SemBWP.step (childM_bwp (by wlt)) ?_
   intro o _ _ _ ⟨_, _, ev, lt, call, ho⟩
   refine SemBWP.step (keyM_bwp (by omega) (by wlt) (by wlt) (by wlt) (by dlt)) ?_
-  intro q' _ _ _ ⟨_, _, num, nam, bat, own, hq⟩
+  intro q' _ _ _ ⟨_, _, num, spn, nam, bat, own, hq⟩
   refine (statementM_bwp (by omega) (by omega)).weaken ?_
   intro st _ _ _ ⟨_, lts, sat⟩
   obtain ⟨c1, c2, _⟩ := hw
@@ -1028,7 +1029,7 @@ theorem spanM_bwp {n : Nat} {es : ESt} {p : W .u64} {keys z : DW} (hp : p.id < n
   have hT : heapStream mem (V q'.id) = tailOf mem (V b.1.id) (V b.2.id) := by rw [hq, ho]; rfl
   rw [hS] at nam own sat
   rw [hT] at sat
-  refine ⟨by omega, lts, _, V b.1.id, V b.2.id, ⟨c1, c2, ev, lt, ?_, ?_, bat, own⟩, sat⟩
+  refine ⟨by omega, lts, _, V b.1.id, V b.2.id, ⟨c1, c2, ev, lt, ?_, ?_, spn, bat, own⟩, sat⟩
   · obtain ⟨f₁, f₂, c⟩ := call
     exact ⟨f₁, f₂, c.1⟩
   · rw [nam, twice]
@@ -1290,7 +1291,7 @@ theorem closingProg_bwp {book : SemBook} {mem : Heap} {V : Nat → Word} {es : E
   refine SemBWP.step (childM_bwp (by omega)) ?_
   intro p _ _ _ ⟨_, _, ev, lt, call, hp⟩
   refine SemBWP.step (keyM_bwp (by omega) (by omega) (by omega) (by omega) (by dlt)) ?_
-  intro q _ _ _ ⟨_, _, num, nam, bat, own, hq⟩
+  intro q _ _ _ ⟨_, _, num, spn, nam, bat, own, hq⟩
   refine SemBWP.step (statementM_bwp (by omega) (by omega)) ?_
   intro st _ _ _ ⟨_, ⟨l1, l2, l3, l4, l5, l6, l7⟩, sat⟩
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
@@ -1316,6 +1317,7 @@ theorem closingProg_bwp {book : SemBook} {mem : Heap} {V : Nat → Word} {es : E
   rw [hS, hT] at sat
   rw [hbase] at ev lt call
   rw [hkey, hcount] at num
+  rw [hkey] at spn
   rw [hS, hkey, hfirst] at nam
   rw [hkey] at bat
   rw [hS, hkey] at own
@@ -1338,7 +1340,7 @@ theorem closingProg_bwp {book : SemBook} {mem : Heap} {V : Nat → Word} {es : E
   bstep s1 e1'
   bstep s0 e0
   bstep ret er
-  refine .pure fun _ _ _ => ⟨left.v V, ⟨kk1, kk2⟩, ⟨ev, lt, ?_, num, nam, bat, own, sat.inst.symm.trans e2, e3⟩, sat.pre.symm.trans e1, ?_, ?_, ?_⟩
+  refine .pure fun _ _ _ => ⟨left.v V, ⟨kk1, kk2⟩, ⟨ev, lt, ?_, num, spn, nam, bat, own, sat.inst.symm.trans e2, e3⟩, sat.pre.symm.trans e1, ?_, ?_, ?_⟩
   · obtain ⟨f₁, f₂, c⟩ := call
     exact ⟨f₁, f₂, c.1⟩
   · rw [zv, sat.claims] at walk
