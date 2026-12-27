@@ -1342,3 +1342,4 @@ ssq-kv-guard	panzk-ledger	lib	-	solana_squared::step::span::recursive::mosaic::k
 autopoietic-book	panzk-ledger	lib	-	venue_circuit::general::autopoietic::tests::	heavy	GATE_GB=30	--test-threads=1
 partition-feed	panzk-ledger	lib	-	venue_circuit::general::partition_feed::tests::	heavy	GATE_GB=30	--test-threads=1
 partition-hall	panzk-ledger	lib	-	venue_circuit::general::hall::tests::	heavy	GATE_GB=30	--test-threads=1
+wire-guards	dsig-solana-wire	test:wire_guards	-	crossing_find_refuses_mismatched_child_instance_and_accepts_matching_child claim_run_begin_refuses_duplicate_account_keys_in_message samasika_tip_block_refuses_same_and_earlier_slots	light	-	-
