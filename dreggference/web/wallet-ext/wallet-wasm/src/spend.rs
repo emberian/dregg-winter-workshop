@@ -460,7 +460,9 @@ pub struct SelfSettlePlan {
     pub title: &'static str,
     pub effects: Vec<Effect>,
     pub public: SelfSettlePublic,
-    profile: BinZkProfile,
+    // SSQSELF1 uses the high bit of the profile index for a proof
+    // checked on Solana. Approve exactly the byte sent to the worker.
+    profile_idx: u8,
     scope: [u8; 32],
     money: [u8; 32],
     goods: [u8; 32],
@@ -478,14 +480,13 @@ impl SelfSettlePlan {
                 &self.public.money_record.commitment.0,
                 &self.public.goods_record.commitment.0,
                 &self.clear.to_bytes(),
-                &[self.profile as u8],
+                &[self.profile_idx],
             ],
         )
     }
 
     pub fn job(self, seed: [u8; 32]) -> Option<(Zeroizing<Vec<u8>>, SelfSettlePublic)> {
-        let profile_idx = PROFILES.iter().position(|p| *p == self.profile)? as u8;
-        let bytes = self.cap.self_settle_job(profile_idx, &seed, &self.scope, &self.money, &self.goods, &self.clear);
+        let bytes = self.cap.self_settle_job(self.profile_idx, &seed, &self.scope, &self.money, &self.goods, &self.clear);
         Some((bytes, self.public))
     }
 }
@@ -1019,9 +1020,6 @@ impl Swap {
 
 impl SelfSettle {
     pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<SelfSettlePlan, String> {
-        if self.of.key().on_l1() {
-            return Err("This vault requires keeper settlement.".into());
-        }
         let order = FlowOrder::new(pins, &self.of, self.sell, self.amount.0, self.least.0, self.until.0, self.to.as_ref())?;
         let FlowOrder { scope, intent, ladder, .. } = order;
         let mut of_parts: Vec<&[u8]> = vec![&self.nullifier.0[..], &intent[..], &scope[..]];
@@ -1059,7 +1057,7 @@ impl SelfSettle {
             title: "Self-settle a cleared shielded flow order",
             effects,
             public,
-            profile: self.of.profile.of(),
+            profile_idx: self.of.profile as u8 | ((self.of.exit.as_ref().is_some_and(|e| e.legs) as u8) << 7),
             scope,
             money: money_asset,
             goods: goods_asset,
