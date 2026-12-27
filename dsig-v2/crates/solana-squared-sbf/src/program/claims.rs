@@ -162,6 +162,28 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             let c = check.try_borrow()?;
             claim_run::proven_leg(opened(payer, owned, &mut d)?.0, data, super::semvm::words(&c)?).map_err(refused)
         }
+        // Data: what `claim_run::step_child` reads. Accounts: payer (signer), vault, claims, child_check, optional child_claims.
+        (CLAIMS_STEP, [payer, vault, claims, child_check, child_claims @ ..]) if child_claims.len() <= 1 => {
+            if !child_check.owned_by(id) || child_claims.iter().any(|c| !c.owned_by(id)) {
+                return Err(STATE);
+            }
+            let v = super::bridge::vault_of(id, vault)?;
+            let v_exec: &[u8; 32] = v[V_EXECUTION..V_EXECUTION + 32].try_into().expect("32 bytes");
+            let owned = claims.owned_by(id);
+            let mut d = claims.try_borrow_mut()?;
+            let (h, m) = opened(payer, owned, &mut d)?;
+            if claim_run::bytes(&h.vault) != vault.address().as_array() {
+                return Err(STATE);
+            }
+            let cc = child_check.try_borrow()?;
+            let c_words = super::semvm::words(&cc)?;
+            let c_borrow = child_claims.first().map(|a| a.try_borrow()).transpose()?;
+            let c_head = match &c_borrow {
+                Some(b) => Some(claim_run::head(b).ok_or(STATE)?),
+                None => None,
+            };
+            claim_run::step_child(h, m, &crate::keccak::SolKeccak256, v_exec, data, c_words, c_head).map_err(refused)
+        }
         // Data: what `claim_run::shielded::{begin, pool}` read, or the compute units to spend. Accounts: payer (signer), claims.
         (CLAIMS_NOTES | CLAIMS_NOTES_GO | CLAIMS_POOL, [payer, claims]) => {
             let owned = claims.owned_by(id);

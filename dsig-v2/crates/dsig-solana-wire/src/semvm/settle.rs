@@ -77,6 +77,23 @@ pub fn batch(w: &mut [u64]) -> Option<&mut Batch> {
     Some(unsafe { &mut *w.as_mut_ptr().cast() })
 }
 
+/// Read-only view of a check's batch statement (available once `CHECK_CRANK` reaches `DONE`).
+pub fn batch_ref(w: &[u64]) -> Option<&Batch> {
+    let w = w.get(c::LEN..c::LEN + STATEMENT_WORDS + WORDS)?;
+    // SAFETY: `repr(C)` of words and arrays of words alone, of this many.
+    Some(unsafe { &*w.as_ptr().cast() })
+}
+
+impl Batch {
+    pub fn deposits_digest(&self) -> Dg {
+        self.deposits
+    }
+
+    pub fn exits_digest(&self) -> Dg {
+        self.exits
+    }
+}
+
 pub fn digest(x: &Dg) -> Digest {
     let mut d = [0; 32];
     d.copy_from_slice(bytes(x));

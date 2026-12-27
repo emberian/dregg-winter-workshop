@@ -18,7 +18,9 @@
 //! it ([`Settling::claims`]), as the first part of the same work: it goes on from what is shown there, and is closed with the check.
 
 use dsig_solana_wire::bridge_vault::members_root;
+use dsig_solana_wire::claim_run;
 use dsig_solana_wire::samasika::slot_at;
+use panzk_zkvm::solana_squared::evidence::World;
 
 use super::*;
 use crate::rehearse_config::Part;
@@ -376,6 +378,20 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok((at, seed))
     }
 
+    /// Deterministic seed account for a child batch proof check (`CLAIMS_STEP`).
+    pub(super) fn child_check_address(&self, idx: usize) -> Result<(Pubkey, String), String> {
+        let seed = format!("{}-s{idx}", hex::encode(&self.vault_address[..13]));
+        let at = Pubkey::create_with_seed(&self.payer()?.pubkey(), &seed, &self.program()).map_err(|e| format!("the address of child check: {e:?}"))?;
+        Ok((at, seed))
+    }
+
+    /// Deterministic seed account for a child batch's nested claims account (`CLAIMS_STEP`).
+    pub(super) fn child_claims_address(&self, idx: usize) -> Result<(Pubkey, String), String> {
+        let seed = format!("{}-k{idx}", hex::encode(&self.vault_address[..13]));
+        let at = Pubkey::create_with_seed(&self.payer()?.pubkey(), &seed, &self.program()).map_err(|e| format!("the address of child claims: {e:?}"))?;
+        Ok((at, seed))
+    }
+
     /// Make an account of `space` bytes, with the rent of `paid`, at an address that `seed` gives the payer. Not by `create_account_with_seed`, which refuses an address that somebody has sent a
     /// lamport.
     fn made_at(&self, at: Pubkey, seed: &str, space: usize, paid: usize) -> Result<Vec<Instruction>, String> {
@@ -383,6 +399,45 @@ impl<R: L1Rpc> VaultClient<R> {
         let (me, program) = (self.payer()?.pubkey(), self.program());
         let missing = self.rpc.rent_exempt_minimum(paid)?.saturating_sub(self.balance(&at.to_bytes())?);
         Ok(vec![transfer(&me, &at, missing), allocate_with_seed(&at, &me, seed, space as u64, &program), assign_with_seed(&at, &me, seed, &program)])
+    }
+
+    /// Let the accounts of the programs that the ledger of `m` runs cross to the vault (`crossing::MOVER`). That it runs them, with the code that they have on L1, L1 reads in an account of claims that is
+    /// opened for the vault and has no claim yet: the vault names the ledger that such an account computes. Begun again, it goes on with the programs that have no record.
+    pub(super) fn let_cross(&self, m: &NetworkManifest) -> Result<u64, String> {
+        use panzk_zkvm::solana_squared::step::l1_claims::{Script, opening};
+        let Some(chain) = m.solana_chain()? else { return Ok(0) };
+        let programs: Vec<Pubkey> = chain.programs.deployed.iter().map(|p| Pubkey::new_from_array(p.0)).collect();
+        let records: Vec<Pubkey> = programs.iter().map(|p| self.pda(&[crossing::MOVER_SEED, &self.vault_address, p.as_ref()])).collect();
+        let there = self.rpc.accounts(&records)?;
+        let lacks: Vec<usize> = (0..records.len()).filter(|i| there[*i].as_ref().is_none_or(|a| a.owner != self.program_id)).collect();
+        if lacks.is_empty() {
+            return Ok(0);
+        }
+        let (of, sealed, payer) = (m.step_chain()?, self.seal_programs_cached(false)?, self.payer()?);
+        let mut world = World::default();
+        world.chains.insert(chain.digest(), chain);
+        let space = (claim_run::HEAD + claim_run::MESSAGE).next_multiple_of(8);
+        let opening = opening(&world, &of, &Script { shows: vec![], stack: 0, heap: 0, space })?;
+
+        let (claims, seed) = self.claims_address()?;
+        let close = self.ix(vec![signer(payer), rw(claims)], vec![vault::CLAIMS_CLOSE]);
+        let mut units = 0;
+        if self.account(&claims)?.is_some_and(|a| a.owner == self.program_id) {
+            units += self.send(std::slice::from_ref(&close), &[payer], CALL_UNITS)?;
+        }
+        let mut open = self.made_at(claims, &seed, space, space)?;
+        let accounts = [signer(payer), ro(self.vault()), rw(claims)].into_iter().chain(sealed.iter().map(|s| ro(s.1))).collect();
+        open.push(self.ix(accounts, [&[vault::CLAIMS_OPEN][..], &opening].concat()));
+        units += self.send(&open, &[payer], CALL_UNITS).map_err(|e| format!("what the ledger runs, for L1: {e}"))?;
+        let named = [&[crossing::MOVER][..], m.execution.keys()?.as_flattened()].concat();
+        for i in lacks {
+            let program = programs[i];
+            let loader = self.account(&program)?.ok_or_else(|| format!("no program at {program} on this L1"))?.owner;
+            let code = Pubkey::find_program_address(&[program.as_ref()], &Pubkey::new_from_array(loader)).0;
+            let accounts = vec![signer(payer), ro(self.vault()), ro(claims), ro(sealed[i].0), ro(program), ro(code), rw(records[i]), ro(SYSTEM)];
+            units += self.send(&[self.ix(accounts, named.clone())], &[payer], HEAVY_UNITS).map_err(|e| format!("the accounts of {program} do not cross: {e}"))?;
+        }
+        Ok(units + self.send(&[close], &[payer], CALL_UNITS)?)
     }
 
     /// Where the accounts of a settlement's work are that this payer has, and what closes each.
@@ -671,9 +726,42 @@ impl<R: L1Rpc> Settling<'_, R> {
         if shown.checks.is_empty() {
             return Ok(false);
         }
+        let room_key = if shown.steps.is_empty() { None } else { Some(crate::core::room_key(self.l1.profile, &self.l1.room_name)?) };
+        let ctx = l1_shown::ReplayCtx {
+            progs: &self.l1.programs,
+            vault_exec: self.l1.execution_digest,
+            step_key: room_key.as_ref().map(|[k, b]| (k.as_slice(), b.as_slice())),
+        };
         let held = self.now(&self.l1.claims_address()?.0, shown.space)?;
-        let read = held.map(|h| shown.resume(&self.by.pubkey().to_bytes(), &self.h.instance, Some(&h))).transpose()?.flatten().map_or(0, |(_, spent)| spent);
+        let read = held.map(|h| shown.resume_with(&self.by.pubkey().to_bytes(), &self.h.instance, Some(&h), &ctx)).transpose()?.flatten().map_or(0, |(_, spent, _)| spent);
         Ok(read < shown.checks.len())
+    }
+
+    /// Upload and crank a transparent child batch proof into its deterministic check account until `DONE`.
+    fn prove_child_check(&mut self, idx: usize, vk_words: &[u64], book_words: &[u64], proof_words: &[u64]) -> Result<Option<Pubkey>, String> {
+        let (l1, payer) = (self.l1, self.l1.payer()?);
+        let (at, seed) = l1.child_check_address(idx)?;
+        let c = Check { between: &[], vk_words, book_words, proof_words, flows: [&[], &[]], shown: None };
+        if let Some(held) = self.now(&at, HEAD)? {
+            let head = words(&held);
+            if c.holds(&head)? {
+                if head[machine::c::PHASE] >= machine::DONE {
+                    return Ok(Some(at));
+                }
+            } else if !self.sent_all(&[Call::new(vec![l1.ix(vec![signer(payer), rw(at)], vec![vault::CHECK_CLOSE])], CALL_UNITS)], true)? {
+                return Ok(None);
+            }
+        }
+        if self.now(&at, HEAD)?.is_none() {
+            let open = l1.check_opened(&c, at, &seed, false)?;
+            if !self.sent_all(&[Call::new(open, CALL_UNITS)], false)? {
+                return Ok(None);
+            }
+        }
+        if !self.check_at(c, at, false)? {
+            return Ok(None);
+        }
+        Ok(Some(at))
     }
 
     /// Show L1 what `shown` has, for the ledger that `who` stands for, in the account at `at`, which `seed` gives the payer.
@@ -681,9 +769,17 @@ impl<R: L1Rpc> Settling<'_, R> {
         let (l1, payer) = (self.l1, self.l1.payer()?);
         let (key, space) = (payer.pubkey().to_bytes(), shown.space);
         let ours = vec![signer(payer), rw(at)];
+        let sealed_progs = if shown.has_solana() { l1.seal_programs_cached(self.keep)? } else { Vec::new() };
+        let room_key = if shown.steps.is_empty() { None } else { Some(crate::core::room_key(l1.profile, &l1.room_name)?) };
+        let ctx = l1_shown::ReplayCtx {
+            progs: &l1.programs,
+            vault_exec: l1.execution_digest,
+            step_key: room_key.as_ref().map(|[k, b]| (k.as_slice(), b.as_slice())),
+        };
+        let wants = if shown.has_solana() { shown.wants_with(&key, who, &ctx)? } else { vec![None; shown.calls.len()] };
         let resumed = {
             let held = self.now(&at, space)?;
-            let resumed = shown.resume(&key, who, held.as_deref())?;
+            let resumed = shown.resume_with(&key, who, held.as_deref(), &ctx)?;
             if held.is_some() && resumed.is_none()
                 && !self.sent_all(&[Call::new(vec![l1.ix(ours.clone(), vec![vault::CLAIMS_CLOSE])], CALL_UNITS)], true)?
             {
@@ -691,8 +787,9 @@ impl<R: L1Rpc> Settling<'_, R> {
             }
             resumed
         };
-        let mut done = resumed.map(|(n, _)| n);
-        let mut spent = resumed.map_or(0, |(_, spent)| spent);
+        let mut done = resumed.map(|(n, _, _)| n);
+        let mut spent = resumed.map_or(0, |(_, spent, _)| spent);
+        let mut step_spent = resumed.map_or(0, |(_, _, s)| s);
         self.close(&shown.checks[..spent]);
         // The accounts of the proofs that are checked, of the first of all on.
         let mut stages: Vec<Pubkey> = shown.checks[..spent].iter().map(|c| self.l1.stage(c)).collect::<Result<_, _>>()?;
@@ -708,7 +805,11 @@ impl<R: L1Rpc> Settling<'_, R> {
                 let (from, mut all) = (n, vec![]);
                 if done.is_none() {
                     all = l1.made_at(at, seed, space, space)?;
-                    all.push(l1.ix(vec![signer(payer), ro(Pubkey::new_from_array(*who)), rw(at)], [&[vault::CLAIMS_OPEN][..], &shown.opening].concat()));
+                    let mut open_accts = vec![signer(payer), ro(Pubkey::new_from_array(*who)), rw(at)];
+                    if shown.has_solana() {
+                        open_accts.extend(sealed_progs.iter().map(|(_, rec)| ro(*rec)));
+                    }
+                    all.push(l1.ix(open_accts, [&[vault::CLAIMS_OPEN][..], &shown.opening].concat()));
                 }
                 let (first, mut units) = (all.len(), 100_000);
                 while let Some(call) = shown.calls.get(n).filter(|c| kind.is_none() || any(c) == kind) {
@@ -728,11 +829,43 @@ impl<R: L1Rpc> Settling<'_, R> {
                         }
                         accounts.push(ro(stages[which]));
                         reads = self.unchecked(std::slice::from_ref(check))?;
+                    } else if data[0] == vault::CLAIMS_STEP {
+                        if !read.is_empty() || n > from || done.is_none() {
+                            break;
+                        }
+                        let which = step_spent;
+                        let step = shown.steps.get(which).ok_or("a child proof that nobody gave")?;
+                        let child_claims_at = if let Some(child_shown) = &step.child {
+                            let (c_at, c_seed) = l1.child_claims_address(which)?;
+                            if !self.show(child_shown, who, c_at, &c_seed)? {
+                                return Ok(false);
+                            }
+                            Some(c_at)
+                        } else {
+                            None
+                        };
+                        let [vk_w, book_w] = room_key.as_ref().ok_or("missing room key for child step")?;
+                        let Some(child_check_at) = self.prove_child_check(which, vk_w, book_w, &step.proof)? else {
+                            return Ok(false);
+                        };
+                        accounts = vec![signer(payer), ro(Pubkey::new_from_array(*who)), rw(at), ro(child_check_at)];
+                        reads.push(l1.ix(vec![signer(payer), rw(child_check_at)], vec![vault::CHECK_CLOSE]));
+                        if let Some(c_at) = child_claims_at {
+                            accounts.push(ro(c_at));
+                            reads.push(l1.ix(vec![signer(payer), rw(c_at)], vec![vault::CLAIMS_CLOSE]));
+                        }
+                    } else if data[0] == vault::CLAIMS_GO {
+                        if let Some(pidx) = wants[n] {
+                            let (sealed_acct, _) = sealed_progs.get(pidx).ok_or("missing sealed program account")?;
+                            accounts.push(ro(*sealed_acct));
+                        }
                     }
                     if !call.signed.is_empty() {
                         // The signatures are the instruction before it.
                         data[1] = all.len() as u8;
                         more.push(ed25519_ix(&call.signed)?);
+                        accounts.push(ro(SYSVAR_INSTRUCTIONS));
+                    } else if data[0] == vault::CLAIMS_BEGIN {
                         accounts.push(ro(SYSVAR_INSTRUCTIONS));
                     }
                     more.push(l1.ix(accounts, data));
@@ -746,7 +879,11 @@ impl<R: L1Rpc> Settling<'_, R> {
                     // Charge a proof only after its call fits. A truncated call
                     // is retried in the next transaction at the same index.
                     spent += usize::from(call.data[0] == vault::CLAIMS_SPENT);
+                    step_spent += usize::from(call.data[0] == vault::CLAIMS_STEP);
                     read.extend(reads);
+                    if call.data[0] == vault::CLAIMS_STEP {
+                        break;
+                    }
                 }
                 if all.len() == first && done.is_some() {
                     return self.no(format!("claim {n} is longer than a transaction"));
@@ -767,7 +904,7 @@ impl<R: L1Rpc> Settling<'_, R> {
             if !self.sent_all(&txs, false)? {
                 // One of an earlier attempt landed after all: the next goes on from what is there.
                 let there = self.now(&at, space)?;
-                let before = done.map(|d| shown.after(&key, who, d)).transpose()?;
+                let before = done.map(|d| shown.after_with(&key, who, d, &ctx)).transpose()?;
                 if there.as_deref() != before.as_deref().map(l1_shown::bytes) {
                     return Err(format!("the claims of batch {} moved on under this attempt: {}", self.h.seq, self.refused.join("; ")));
                 }

@@ -3815,6 +3815,21 @@ fn prove_room(tape: &ProvingTape, name: &str, profile: BinZkProfile, counts: &Se
     Ok(proof)
 }
 
+/// Prove a child ledger batch as a transparent L1 proof in the manifest's registered proof room
+/// so the parent vault verifies it directly under `keys[0]` via `CLAIMS_STEP`.
+pub(crate) fn prove_child_l1(m: &NetworkManifest, batch: &Batch, seed: [u8; 32]) -> Result<Vec<u64>, String> {
+    let L1ExecutionKind::L1ZkProof { room: room_name, .. } = &m.execution;
+    let name = crate::l1::room_name(room_name);
+    let counts = room(name)?;
+    let mut tape = batch.proving_tape();
+    if name == mosaic::ROOM {
+        let kept = vec![None; tape.claims.len()];
+        mosaic::attach(&mut tape, &kept)?;
+    }
+    let p = prove_room(&tape, name, m.bin_profile(), &counts, seed)?;
+    p.words().map_err(why)
+}
+
 /// Do a proving job, on this thread. The daemon's worker and the tests both call it.
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
     match job {

@@ -435,7 +435,14 @@ pub(crate) fn deployed_chain(id: [u8; 50], profile: BinZkProfile, programs: &[Pr
         let program = crate::sbpf_proved::load(&elf).map_err(|e| format!("program {}: {e}", p.address_hex))?;
         deployed.push((address, program));
     }
-    let programs = Programs { deployed, token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: RENT };
+    // Solana's rent ceiling (6,960 lamports/byte, 1.0x threshold, 50% burn) covers legacy 3,480*2,
+    // mainnet 5,080*1 (LiteSVM with_mainnet_features), and devnet 2,575*1 so `crossing::MOVER`'s
+    // `Head::covers(&rent)` check passes on every Solana cluster while keeping program-free
+    // custody chains byte-identical.
+    const CROSSING_RENT: panzk_zkvm::sbpf_zk_exec::cpi::Rent =
+        [0x30, 0x1B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F, 50];
+    let rent = if deployed.is_empty() { RENT } else { CROSSING_RENT };
+    let programs = Programs { deployed, token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent };
     Ok(Some(Chain { id, assets: Default::default(), bridged: Default::default(), programs, profile }))
 }
 

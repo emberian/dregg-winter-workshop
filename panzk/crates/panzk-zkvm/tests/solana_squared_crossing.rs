@@ -215,7 +215,7 @@ impl Parent<'_> {
         let (key, mut legs, mut shown) = (at(&INNER), vec![], vec![]);
         if let Some((batch, claims, lamports)) = leg {
             legs.push(StepLeg { key, commitment: batch.post, moves: Moves::lamports(lamports), auth: Auth::Claimed });
-            shown.push(Proof::Step(Box::new(StepProof { chain: self.n.below.code(&self.n.world).unwrap(), message: m.clone(), called: vec![key], batch, claims })));
+            shown.push(Proof::Step(Box::new(StepProof { chain: self.n.below.code(&self.n.world).unwrap(), message: m.clone(), called: vec![key], batch, claims, l1_proof: None })));
         }
         let before = message_accounts(&m)?.iter().filter_map(|k| self.images.get(k).cloned()).collect();
         let aside = Aside { marks: self.marks.clone(), brought: brought.iter().cloned().collect() };

@@ -66,6 +66,15 @@ pub enum Show {
     Notes { verifier: Address, begin: Vec<u8>, leg: Box<OnL1> },
     /// A leg under a book's key (`CLAIMS_PROVED`): the book's sealed key digest, the leg's statement digest (`claim_run::proven_leg`), and the 176-byte payload.
     Proved { book: Address, statement: Root, data: Vec<u8> },
+    /// A leg of a child ledger settled by a transparent L1 batch proof (`CLAIMS_STEP`) and optional child claims script.
+    Step {
+        message: Vec<u8>,
+        /// Payload of `CLAIMS_STEP` before trailing `vault_keys`.
+        data: Vec<u8>,
+        proof: Vec<u64>,
+        child_opening: Option<Vec<u8>>,
+        child_script: Option<Box<Script>>,
+    },
 }
 
 /// The wires of treasuries' updates, by their claims' places.
@@ -93,6 +102,15 @@ pub fn programs(chain: &Chain) -> Vec<Vec<u64>> {
 
 /// The data that opens an account of claims for the ledger `of`.
 pub fn opening(world: &World, of: &StepChain, s: &Script) -> Result<Vec<u8>, String> {
+    opening_with(world, of, s, false)
+}
+
+/// The data that opens a child ledger's account of claims (carrying its explicit 50-byte `of.id`).
+pub fn opening_child(world: &World, of: &StepChain, s: &Script) -> Result<Vec<u8>, String> {
+    opening_with(world, of, s, true)
+}
+
+fn opening_with(world: &World, of: &StepChain, s: &Script, child: bool) -> Result<Vec<u8>, String> {
     let mut d = [(s.stack as u32).to_le_bytes(), (s.heap as u32).to_le_bytes()].concat();
     d.extend(step_book().book_digest());
     match &of.solana {
@@ -101,7 +119,12 @@ pub fn opening(world: &World, of: &StepChain, s: &Script) -> Result<Vec<u8>, Str
             let c = world.chains.get(c).ok_or("a Solana configuration this world does not know")?;
             let assets: Vec<u8> = c.assets.iter().flat_map(|(k, a)| [&k[..], &a.to_le_bytes()].concat()).collect();
             let bridged: Vec<u8> = c.bridged.iter().flat_map(|a| a.to_le_bytes()).collect();
-            d.push(1);
+            if child {
+                d.push(2);
+                d.extend(of.id);
+            } else {
+                d.push(1);
+            }
             for l in [assets, bridged] {
                 d.extend((l.len() as u32).to_le_bytes());
                 d.extend(l);
@@ -167,6 +190,17 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
             }
             EvItem::Exit(_) | EvItem::Sent(..) | EvItem::Posted => {}
         }
+    }
+    if !p.aside.brought.is_empty() {
+        accounts.extend((p.aside.brought.len() as u32).to_le_bytes());
+        for (k, (owner, data)) in &p.aside.brought {
+            accounts.push(0);
+            accounts.extend(k);
+            accounts.extend(owner);
+            accounts.extend((data.len() as u32).to_le_bytes());
+            accounts.extend(data);
+        }
+        accounts.resize(accounts.len().next_multiple_of(8), 0);
     }
     // The longest input of an instruction, its accounts at their longest.
     let ran = chain.programs.deployed.iter().any(|d| keys.contains(&d.0));
@@ -260,6 +294,45 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof],
                 Show::Proved { book, statement, data }
             }
             (Claim::Leg { .. }, Proof::Child(_)) => return Err(no("a ledger inside this one, which the batch's own proof shows".into())),
+            (Claim::Leg { key, nonce, slot, .. }, Proof::Step(p)) => {
+                let Some(l1_proof) = &p.l1_proof else {
+                    return Err(no("a child batch without an L1 proof".into()));
+                };
+                if p.called != [*key] {
+                    return Err(no("a child settlement must name only the child account".into()));
+                }
+                let parent_chain = of.solana.as_ref().and_then(|c| world.chains.get(c)).ok_or_else(|| no("a ledger that runs no Solana programs".into()))?;
+                let child_id = of.child_id(&wide(key));
+                let child_chain = Chain { id: child_id, ..parent_chain.clone() };
+                let child_of = StepChain { id: child_id, profile: child_chain.profile, solana: Some(child_chain.digest()), floors: None };
+                let (child_opening, child_script) = if p.batch.claims.is_empty() {
+                    (None, None)
+                } else {
+                    let mut cw = World::default();
+                    cw.add(child_chain);
+                    let cs = script(&cw, &child_of, &p.batch.claims, &p.claims.proofs, &Default::default()).map_err(no)?;
+                    let co = opening_child(&cw, &child_of, &cs).map_err(no)?;
+                    (Some(co), Some(Box::new(cs)))
+                };
+                let [assets, bridged, programs, token, profile, rent] = parent_chain.parts();
+                let long = |b: &[u8]| [&(b.len() as u32).to_le_bytes()[..], b].concat();
+                let msg_len = u16::try_from(p.message.len()).map_err(|_| no("a parent message too long for L1".into()))?;
+                let data = [
+                    &words(&[*key])[..],
+                    &msg_len.to_le_bytes(),
+                    &nonce.to_le_bytes(),
+                    &slot.to_le_bytes(),
+                    step_book().book_digest(),
+                    &long(&assets),
+                    &long(&bridged),
+                    &long(&programs),
+                    &token,
+                    &profile,
+                    &rent,
+                ]
+                .concat();
+                Show::Step { message: p.message.clone(), data, proof: l1_proof.clone(), child_opening, child_script }
+            }
             (Claim::Consent { key, next, nonce, .. }, Proof::Signed { desc, signature }) => {
                 let (kind, pk, of) = holder(desc).map_err(no)?;
                 let data = [&[kind][..], &pk, &words(&[*key, *next]), &nonce.to_le_bytes(), &of].concat();
@@ -318,7 +391,7 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
         for (i, show) in s.shows.iter().enumerate() {
             let signed: &[Signed] = match show {
                 Show::Call { signed, .. } | Show::Transaction { signed, .. } => signed,
-                Show::Admitted { .. } | Show::Stuck(_) | Show::Notes { .. } | Show::Proved { .. } => &[],
+                Show::Admitted { .. } | Show::Stuck(_) | Show::Notes { .. } | Show::Proved { .. } | Show::Step { .. } => &[],
             };
             let by = |k: &Address, m: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == m && super::super::operator::signed_by(k, m, &s.1));
             let r = match show {
@@ -345,6 +418,7 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
                             }
                         }
                     }),
+                Show::Step { .. } => Err(l1::Refused::State),
             };
             r.map_err(|e| format!("claim {i}: {e:?}"))?;
         }

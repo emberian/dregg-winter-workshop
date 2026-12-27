@@ -237,6 +237,10 @@ pub struct Env {
     slot_ms: u64,
     /// The vault pins the venue book, which checks the four public relations.
     pub(crate) venues: bool,
+    /// Proof-key digests pinned by this vault (`m.execution.keys().concat()`), execution name, and room name.
+    pub(crate) vault_keys: Vec<u8>,
+    pub(crate) execution_digest: [u8; 32],
+    pub(crate) l1_room: String,
     /// Signs the faucet's payments ([`Draft::item`]).
     pub faucet: Option<SigningKey>,
     /// What this node was given to pay orders of the flow curve by, each by its escrow note. They are the orders in the clear: nothing that leaves the node has one.
@@ -412,6 +416,12 @@ impl Env {
             below: m.execution.tree()?.map(|tree| Code { tree }),
             key_set: 0,
             venues: matches!(&m.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == mosaic::ROOM),
+            vault_keys: m.execution.keys()?.concat(),
+            execution_digest: crate::l1::execution_name(m)?,
+            l1_room: {
+                let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
+                crate::l1::room_name(room).to_owned()
+            },
             room: match &m.execution {
                 L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == mosaic::ROOM => Some(mosaic::step_room().map_err(why)?),
                 L1ExecutionKind::L1ZkProof { room, .. } => Some(crate::core::room(crate::l1::room_name(room))?),
@@ -3787,7 +3797,9 @@ impl Work {
                 self.run(&t, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "lamports": dec(*lamports), "seq": dec(self.state.seq) }))
             }
-            MempoolAction::SettleChild { child, above, arrivals, calls, batch_hex } => self.settle_child(env, *child, above, arrivals, calls, batch_hex).map(|()| Value::Null),
+            MempoolAction::SettleChild { child, above, arrivals, calls, batch_hex, l1_proof_hex } => {
+                self.settle_child(env, *child, above, arrivals, calls, batch_hex, l1_proof_hex.as_deref()).map(|()| Value::Null)
+            }
             MempoolAction::SettleBelow(s) => self.settle_below(env, s),
             MempoolAction::TreasuryCreate { owner_pubkey_hex, floor_hex, circuit_code_hex, statement_words, zolean_cert_hex } => {
                 let desc = VkDesc::Vault {
@@ -4585,11 +4597,21 @@ impl Work {
     }
 
     /// Settle a batch of the child `n`. Its messages are done here too, so this ledger's nodes have its state whoever made the batch.
-    fn settle_child(&mut self, env: &Env, n: u32, above: &SignedMessage, arrivals: &[[String; 2]], calls: &[SignedMessage], batch_hex: &str) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    fn settle_child(&mut self, env: &Env, n: u32, above: &SignedMessage, arrivals: &[[String; 2]], calls: &[SignedMessage], batch_hex: &str, l1_proof_hex: Option<&str>) -> Result<(), String> {
         let (c, (message, signatures)) = (env.child(n)?, above.read()?);
         let raw = unhex("a child's batch", batch_hex)?;
         let mut r = BinReader::new(&raw);
         let batch = read_batch_zk(&mut r).filter(|_| r.is_empty()).ok_or("not a child's batch")?;
+        let l1_proof = l1_proof_hex
+            .map(|h| -> Result<Vec<u64>, String> {
+                let bytes = unhex("a child's L1 proof", h)?;
+                if bytes.len() % 8 != 0 {
+                    return Err("a child's L1 proof is not whole words".into());
+                }
+                Ok(bytes.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))).collect())
+            })
+            .transpose()?;
         let arrivals = arrivals.iter().map(|[o, d]| Ok((decode_hex_exact("a program", o)?, unhex("an account's data", d)?))).collect::<Result<Vec<Brought>, String>>()?;
         let kept = self.state.children.get(&n).cloned().unwrap_or_default();
         if narrow(&vk_account(self.batch.ledger(), &c.key)?.commitment) != Some(kept.ledger.root()) {
@@ -4601,7 +4623,7 @@ impl Work {
         }
         let gained = i64::try_from(next.gained).map_err(|_| "an amount")?;
         let leg = leg(c.key, batch.post, gained, (NATIVE, 0), Auth::Claimed);
-        let shown = StepProof { chain: c.code, message: message.clone(), called: vec![c.key], batch, claims: child::bundle(next.proofs) };
+        let shown = StepProof { chain: c.code, message: message.clone(), called: vec![c.key], batch, claims: child::bundle(next.proofs), l1_proof };
         self.message_with(env, &message, signatures, None, Some((leg, Proof::Step(Box::new(shown)), next.gone)), |b, t| b.transaction(t))?;
         self.state.children.insert(n, next.after);
         Ok(())

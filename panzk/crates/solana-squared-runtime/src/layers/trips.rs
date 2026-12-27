@@ -137,11 +137,20 @@ impl Desk {
             }
         };
         let (messages, begun) = (calls.len() + last.is_some() as usize, Instant::now());
+        let l1_proof_words = crate::core::prove_child_l1(&self.m, &next.batch, crate::cli::fresh_secret()?)?;
+        let l1_proof_hex = Some(hex::encode(dsig_solana_wire::semvm::machine::bytes(&l1_proof_words)));
         let (z, after) = prove(&self.child, next, crate::cli::fresh_secret()?)?;
         let (proved, batch_hex) = (begun.elapsed(), batch_hex(&z));
         let bytes = batch_hex.len() as u64 / 2;
         let arrivals = arrivals.iter().map(|(o, d)| [hex::encode(o), hex::encode(d)]).collect();
-        let seq = self.submit(&MempoolAction::SettleChild { child: 0, above, arrivals, calls: calls.into_iter().chain(last).collect(), batch_hex })?;
+        let seq = self.submit(&MempoolAction::SettleChild {
+            child: 0,
+            above,
+            arrivals,
+            calls: calls.into_iter().chain(last).collect(),
+            batch_hex,
+            l1_proof_hex,
+        })?;
         self.until("the child's batch", || Ok((self.below()?.ledger.root() == after.ledger.root()).then_some(())))?;
         Ok(json!({ "seq": dec(seq), "messages": messages, "dropped": dec(dropped), "proved_ms": dec(proved.as_millis() as u64), "proof_bytes": dec(bytes) }))
     }

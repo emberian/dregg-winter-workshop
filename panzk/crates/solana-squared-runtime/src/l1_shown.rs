@@ -13,24 +13,28 @@
 //! A leg of a ledger inside this one ([`crate::below`]) is none of them, nor is that of a pool whose key names the shape of its proofs, with the legs of its orders
 //! ([`crate::book::ProvedPoolEnv`]): the proof that L1 is given has taken in the proofs that show them ([`crate::core::inside`]).
 
-use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_LEG, CLAIMS_NOTES, CLAIMS_NOTES_GO, CLAIMS_POOL, CLAIMS_SPENT, CLAIMS_STUCK, CLAIMS_WRITE};
-use dsig_solana_wire::claim_run::{self, Head, Refused, shielded, stuck};
+use dsig_solana_wire::bridge_vault::{
+    CLAIMS_BEGIN, CLAIMS_CONSENT, CLAIMS_GO, CLAIMS_LEG, CLAIMS_NOTES, CLAIMS_NOTES_GO, CLAIMS_POOL, CLAIMS_SPENT, CLAIMS_STEP, CLAIMS_STUCK, CLAIMS_WRITE,
+};
+use dsig_solana_wire::claim_run::{self, Head, Prog, RECORD, Refused, Tx, shielded, stuck};
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::prover::ProvedSlab;
 use dsig_solana_wire::semvm::machine;
+use panzk_zkvm::sbpf_zk_exec::cpi::{derive_address, on_curve};
 use panzk_zkvm::solana_squared::evidence::{Address, Proof, StepChain};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::shielded_amm::checked_stage;
 use panzk_zkvm::solana_squared::step::claims::Claim;
-use panzk_zkvm::solana_squared::step::l1_claims::{Script, Show, Signed, opening, script};
+use panzk_zkvm::solana_squared::step::l1_claims::{Script, Show, Signed, opening, programs, script};
 use serde::{Deserialize, Serialize};
 
 use crate::book::Env;
 use std::fmt;
 
-/// Bytes written in one call, and the compute units of one that carries a leg on.
+/// Bytes written in one call, and the compute units of one that carries a leg or transaction on.
 const PIECE: usize = 3_400;
 const LEG_UNITS: u32 = 1_300_000;
+const GO_UNITS: u32 = 1_200_000;
 
 /// Bytes that the account of a batch's claims has at the most. Whoever settles lends its rent ([`crate::l1::MOST_LENT`]), and a batch that asked for more would stop the network for want of it. The
 /// account holds the longest leg of private notes: some 16 to 30 kB for each nullifier that the leg records, more as the network gets older, and 50 bytes for each that anybody recorded in the last two
@@ -58,6 +62,27 @@ pub struct SlabCheck {
     pub proof: ProvedSlab,
 }
 
+/// A transparent child batch proof (`CLAIMS_STEP`) and its optional nested child claims script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepCheck {
+    pub proof: Vec<u64>,
+    pub child: Option<Box<Shown>>,
+}
+
+/// Context needed to replay Solana transactions (`CLAIMS_GO`) and child settlements (`CLAIMS_STEP`) locally.
+#[derive(Clone, Copy)]
+pub struct ReplayCtx<'a> {
+    pub progs: &'a [Vec<u64>],
+    pub vault_exec: [u8; 32],
+    pub step_key: Option<(&'a [u64], &'a [u64])>,
+}
+
+impl ReplayCtx<'_> {
+    pub fn empty() -> Self {
+        Self { progs: &[], vault_exec: [0; 32], step_key: None }
+    }
+}
+
 /// The data of `CLAIMS_OPEN` and the calls after it, in the claims' order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
@@ -67,6 +92,8 @@ pub struct Shown {
     pub calls: Vec<Call>,
     /// By the order of the calls that take them.
     pub checks: Vec<SlabCheck>,
+    /// Child batch proofs in the order of `CLAIMS_STEP` calls.
+    pub steps: Vec<StepCheck>,
 }
 
 /// The peer wire is one hex string. Encode the borrowed fields into the serializer
@@ -119,6 +146,12 @@ enum Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Binary(b) | Self::Hex(b) => b.is_empty(),
+        }
+    }
+
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let (b, count) = match self {
             Self::Binary(b) => (b, n),
@@ -224,8 +257,30 @@ impl Shown {
 
     /// Of the script `s` for the ledger `of`, which `who` stands for.
     fn made(env: &Env, of: &StepChain, who: &Address, s: &Script) -> Result<(Self, usize), String> {
-        let (mut calls, mut checks, mut over) = (Vec::new(), Vec::new(), 0);
+        let open_data = opening(&env.world, of, s)?;
+        let (shown, over) = Self::made_with_opening(env, who, open_data, s)?;
+        if !shown.steps.is_empty() || shown.has_solana() {
+            let progs = env.solana.as_ref().map(programs).unwrap_or_default();
+            let room_key = if shown.steps.is_empty() { None } else { Some(crate::core::room_key(env.profile(), &env.l1_room)?) };
+            let ctx = ReplayCtx {
+                progs: &progs,
+                vault_exec: env.execution_digest,
+                step_key: room_key.as_ref().map(|[k, b]| (k.as_slice(), b.as_slice())),
+            };
+            shown.replay_with(&[0; 32], who, shown.calls.len(), &ctx, |_, _, _, _, _| {})?;
+        }
+        Ok((shown, over))
+    }
+
+    fn made_with_opening(env: &Env, who: &Address, open_data: Vec<u8>, s: &Script) -> Result<(Self, usize), String> {
+        let (mut calls, mut checks, mut steps, mut over) = (Vec::new(), Vec::new(), Vec::new(), 0);
         let plain = |data| Call { data, signed: vec![] };
+        let progs = env.solana.as_ref().map(programs).unwrap_or_default();
+        let records = hash_records(&progs)?;
+        let parsed_progs: Vec<Prog<'_>> = progs
+            .iter()
+            .map(|w| Prog::read(w).ok_or_else(|| "a program L1 does not run".to_string()))
+            .collect::<Result<_, _>>()?;
         for (i, show) in s.shows.iter().enumerate() {
             match show {
                 Show::Stuck(p) if p.message.is_empty() && p.accounts.is_empty() && p.paths.is_empty() => calls.push(plain([&[CLAIMS_STUCK][..], &p.data].concat())),
@@ -246,61 +301,171 @@ impl Shown {
                     // How many it takes is seen by carrying it out.
                     let mut w = vec![0u64; s.space / 8];
                     let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
-                    claim_run::open(h, m, &[0; 32], who, &opening(&env.world, of, s)?, 0, |_| None).map_err(|e| format!("the opening of the claims: {e:?}"))?;
+                    let rec_n = if matches!(open_data.get(56), Some(&1 | &2)) { records.len() } else { 0 };
+                    claim_run::open(h, m, &[0; 32], who, &open_data, rec_n, |j| records.get(j).copied()).map_err(|e| format!("the opening of the claims: {e:?}"))?;
                     let n = leg.run(h, m, at, begin, verifier, u64::from(LEG_UNITS)).map_err(|e| format!("claim {i}: {e:?}"))?;
                     calls.extend((0..n).map(|_| plain([&[CLAIMS_NOTES_GO][..], &LEG_UNITS.to_le_bytes()].concat())));
+                }
+                Show::Transaction { message, accounts, begin, signed, ordered } => {
+                    let at = claim_run::data_at(s.stack, s.heap);
+                    for (k, piece) in message.chunks(PIECE).enumerate() {
+                        calls.push(plain([&[CLAIMS_WRITE][..], &((k * PIECE) as u32).to_le_bytes(), piece].concat()));
+                    }
+                    for (k, piece) in accounts.chunks(PIECE).enumerate() {
+                        calls.push(plain([&[CLAIMS_WRITE][..], &((at + k * PIECE) as u32).to_le_bytes(), piece].concat()));
+                    }
+                    if *ordered {
+                        calls.push(plain([&[CLAIMS_BEGIN, 255][..], begin].concat()));
+                    } else {
+                        calls.push(Call { data: [&[CLAIMS_BEGIN, 0][..], begin].concat(), signed: signed.clone() });
+                    }
+                    // Count the exact `CLAIMS_GO` cranks needed to execute the transaction on L1.
+                    let mut w = vec![0u64; s.space / 8];
+                    let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
+                    claim_run::open(h, m, &[0; 32], who, &open_data, records.len(), |j| records.get(j).copied())
+                        .map_err(|e| format!("the opening of the claims: {e:?}"))?;
+                    claim_run::write(h, m, 0, message).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    claim_run::write(h, m, at, accounts).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    let by = |k: &Address, msg: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == msg && signed_by(k, msg, &s.1));
+                    claim_run::begin(h, m, begin, (!*ordered).then_some(by)).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    for _ in 0..256 {
+                        let mut tx = Tx::of(
+                            h,
+                            m,
+                            |seeds, program| derive_address(&seeds.iter().map(|s| s.to_vec()).collect::<Vec<_>>(), program),
+                            on_curve,
+                        );
+                        let prog = tx.wants().map(|j| &parsed_progs[j]);
+                        calls.push(plain([&[CLAIMS_GO][..], &GO_UNITS.to_le_bytes()].concat()));
+                        if tx.go(prog, u64::from(GO_UNITS)).map_err(|e| format!("claim {i}: {e:?}"))? {
+                            break;
+                        }
+                    }
+                    if h.phase != claim_run::IDLE {
+                        return Err(format!("claim {i}: transaction exceeded L1 crank bound"));
+                    }
+                }
+                Show::Step { message, data, proof, child_opening, child_script } => {
+                    for (k, piece) in message.chunks(PIECE).enumerate() {
+                        calls.push(plain([&[CLAIMS_WRITE][..], &((k * PIECE) as u32).to_le_bytes(), piece].concat()));
+                    }
+                    let child = match (child_opening, child_script) {
+                        (Some(co), Some(cs)) => Some(Box::new(Self::made_with_opening(env, who, co.clone(), cs)?.0)),
+                        _ => None,
+                    };
+                    let mut full = Vec::with_capacity(1 + data.len() + 4 + env.vault_keys.len());
+                    full.push(CLAIMS_STEP);
+                    full.extend_from_slice(data);
+                    full.extend_from_slice(&(env.vault_keys.len() as u32).to_le_bytes());
+                    full.extend_from_slice(&env.vault_keys);
+                    calls.push(plain(full));
+                    steps.push(StepCheck { proof: proof.clone(), child });
                 }
                 _ => return Err(format!("claim {i}: one that L1 is not shown here")),
             }
         }
-        Ok((Shown { space: s.space, opening: opening(&env.world, of, s)?, calls, checks }, over))
+        Ok((Shown { space: s.space, opening: open_data, calls, checks, steps }, over))
+    }
+
+    /// Whether `opening` configures Solana program execution (`solana_flag == 1` or `2`).
+    pub(crate) fn has_solana(&self) -> bool {
+        matches!(self.opening.get(56), Some(&1 | &2))
     }
 
     /// The account of `payer` for `vault` after the opening and after each call, by the program's own code. A signature has to be good. That the proofs of `checks` are is
     /// the verifier's program's to say, and is taken here.
     pub fn states(&self, payer: &Address, vault: &Address) -> Result<Vec<Vec<u64>>, String> {
         let mut all = Vec::new();
-        self.replay(payer, vault, self.calls.len(), |_, _, w| all.push(w.to_vec()))?;
+        self.replay_with(payer, vault, self.calls.len(), &ReplayCtx::empty(), |_, _, _, _, w| all.push(w.to_vec()))?;
         Ok(all)
     }
 
     /// Validate the complete script before sending anything. Repeated writes may
     /// leave identical bytes, so resume after the *last* match, with its proof count.
     pub(crate) fn resume(&self, payer: &Address, vault: &Address, held: Option<&[u8]>) -> Result<Option<(usize, usize)>, String> {
+        Ok(self.resume_with(payer, vault, held, &ReplayCtx::empty())?.map(|(n, spent, _)| (n, spent)))
+    }
+
+    pub(crate) fn resume_with(
+        &self,
+        payer: &Address,
+        vault: &Address,
+        held: Option<&[u8]>,
+        ctx: &ReplayCtx<'_>,
+    ) -> Result<Option<(usize, usize, usize)>, String> {
         let mut at = None;
-        self.replay(payer, vault, self.calls.len(), |n, spent, w| {
+        self.replay_with(payer, vault, self.calls.len(), ctx, |n, spent, step_spent, _, w| {
             if held.is_some_and(|b| b == bytes(w)) {
-                at = Some((n, spent));
+                at = Some((n, spent, step_spent));
             }
         })?;
         Ok(at)
     }
 
-    /// Only a failed submission needs the exact account before its transaction.
-    pub(crate) fn after(&self, payer: &Address, vault: &Address, n: usize) -> Result<Vec<u64>, String> {
-        self.replay(payer, vault, n, |_, _, _| {})
+    /// Return the optional deployed-program index needed by each call (`Some(i)` for `CLAIMS_GO` running program `i`).
+    pub(crate) fn wants_with(&self, payer: &Address, vault: &Address, ctx: &ReplayCtx<'_>) -> Result<Vec<Option<usize>>, String> {
+        let mut out = vec![None; self.calls.len()];
+        self.replay_with(payer, vault, self.calls.len(), ctx, |n, _, _, want, _| {
+            if n > 0 {
+                out[n - 1] = want;
+            }
+        })?;
+        Ok(out)
     }
 
-    fn replay(&self, payer: &Address, vault: &Address, n: usize, mut see: impl FnMut(usize, usize, &[u64])) -> Result<Vec<u64>, String> {
+    /// Only a failed submission needs the exact account before its transaction.
+    pub(crate) fn after(&self, payer: &Address, vault: &Address, n: usize) -> Result<Vec<u64>, String> {
+        self.after_with(payer, vault, n, &ReplayCtx::empty())
+    }
+
+    pub(crate) fn after_with(&self, payer: &Address, vault: &Address, n: usize, ctx: &ReplayCtx<'_>) -> Result<Vec<u64>, String> {
+        self.replay_with(payer, vault, n, ctx, |_, _, _, _, _| {})
+    }
+
+    fn replay_with(
+        &self,
+        payer: &Address,
+        vault: &Address,
+        n: usize,
+        ctx: &ReplayCtx<'_>,
+        mut see: impl FnMut(usize, usize, usize, Option<usize>, &[u64]),
+    ) -> Result<Vec<u64>, String> {
+        let records = if self.has_solana() { hash_records(ctx.progs)? } else { Vec::new() };
+        let parsed_progs: Vec<Prog<'_>> = if self.has_solana() {
+            ctx.progs
+                .iter()
+                .map(|w| Prog::read(w).ok_or_else(|| "a program L1 does not run".to_string()))
+                .collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
         let mut w = vec![0u64; self.space / 8];
         {
             let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
-            claim_run::open(h, m, payer, vault, &self.opening, 0, |_| None).map_err(|e| format!("the opening of the claims: {e:?}"))?;
+            claim_run::open(h, m, payer, vault, &self.opening, records.len(), |i| records.get(i).copied())
+                .map_err(|e| format!("the opening of the claims: {e:?}"))?;
         }
-        see(0, 0, &w);
+        see(0, 0, 0, None, &w);
         let mut checks = self.checks.iter();
+        let mut steps = self.steps.iter();
         for (i, call) in self.calls.get(..n).ok_or("more calls than the script has")?.iter().enumerate() {
             let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
-            let next = matches!(call.data.first(), Some(&CLAIMS_SPENT)).then(|| checks.next()).flatten();
-            run(h, m, call, next).map_err(|e| format!("call {i} of the claims: {e:?}"))?;
-            see(i + 1, self.checks.len() - checks.len(), &w);
+            let next_slab = matches!(call.data.first(), Some(&CLAIMS_SPENT)).then(|| checks.next()).flatten();
+            let next_step = matches!(call.data.first(), Some(&CLAIMS_STEP)).then(|| steps.next()).flatten();
+            let want = run(h, m, call, next_slab, next_step, vault, &parsed_progs, ctx)
+                .map_err(|e| format!("call {i} of the claims: {e:?}"))?;
+            see(i + 1, self.checks.len() - checks.len(), self.steps.len() - steps.len(), want, &w);
         }
         Ok(w)
     }
 
     /// The account when all is shown, for whoever checks as L1 does and pays for nothing.
     pub fn whole(&self, vault: &Address) -> Result<Vec<u64>, String> {
-        self.after(&[0; 32], vault, self.calls.len())
+        self.whole_with(vault, &ReplayCtx::empty())
+    }
+
+    pub fn whole_with(&self, vault: &Address, ctx: &ReplayCtx<'_>) -> Result<Vec<u64>, String> {
+        self.after_with(&[0; 32], vault, self.calls.len(), ctx)
     }
 
     fn write(&self, mut out: impl FnMut(&[u8]) -> fmt::Result) -> fmt::Result {
@@ -328,6 +493,23 @@ impl Shown {
             out(&[p.security_tier])?;
             field(&mut out, &p.proof_bytes)?;
         }
+        if !self.steps.is_empty() {
+            out(&(self.steps.len() as u32).to_le_bytes())?;
+            for StepCheck { proof, child } in &self.steps {
+                out(&(proof.len() as u32).to_le_bytes())?;
+                for w in proof {
+                    out(&w.to_le_bytes())?;
+                }
+                match child {
+                    None => out(&[0])?,
+                    Some(c) => {
+                        out(&[1])?;
+                        let child_bytes = c.to_bytes();
+                        field(&mut out, &child_bytes)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -344,7 +526,7 @@ impl Shown {
     fn read(mut r: Fields<'_>) -> Option<Self> {
         const MOST: usize = 1 << 16;
         let (space, opening) = (usize::try_from(u64::from_le_bytes(r.fixed()?)).ok()?, r.vec(MOST)?);
-        let mut s = Shown { space: Some(space).filter(|n| n % 8 == 0 && *n <= 10 << 20)?, opening, calls: vec![], checks: vec![] };
+        let mut s = Shown { space: Some(space).filter(|n| n % 8 == 0 && *n <= 10 << 20)?, opening, calls: vec![], checks: vec![], steps: vec![] };
         for _ in 0..r.u32()? {
             let mut c = Call { data: r.vec(MOST)?, signed: vec![] };
             for _ in 0..r.u32()? {
@@ -356,26 +538,131 @@ impl Shown {
             let (verifier, vk_digest, statements_root, security_tier) = (r.fixed()?, r.fixed()?, r.fixed()?, r.fixed::<1>()?[0]);
             s.checks.push(SlabCheck { verifier, proof: ProvedSlab { proof_bytes: r.vec(4 << 20)?, vk_digest, statements_root, batch_count: 1, security_tier } });
         }
-        matches!(r, Fields::Binary([]) | Fields::Hex([])).then_some(s)
+        if !r.is_empty() {
+            let count = r.u32()?;
+            if count == 0 || count > 16 {
+                return None;
+            }
+            for _ in 0..count {
+                let nwords = r.u32()? as usize;
+                if nwords > 1 << 20 {
+                    return None;
+                }
+                let mut proof = Vec::with_capacity(nwords);
+                for _ in 0..nwords {
+                    proof.push(u64::from_le_bytes(r.fixed()?));
+                }
+                let has_child = r.fixed::<1>()?[0];
+                let child = match has_child {
+                    0 => None,
+                    1 => {
+                        let cb = r.vec(4 << 20)?;
+                        Some(Box::new(Self::read(Fields::Binary(&cb))?))
+                    }
+                    _ => return None,
+                };
+                s.steps.push(StepCheck { proof, child });
+            }
+        }
+        r.is_empty().then_some(s)
     }
 }
 
+fn hash_records(progs: &[Vec<u64>]) -> Result<Vec<([u64; 4], [u64; 4], [u8; 50])>, String> {
+    progs
+        .iter()
+        .map(|w| {
+            let p = Prog::read(w).ok_or("a program L1 does not run")?;
+            let digest = crate::l1::sealed_key_digest(w);
+            let mut b = vec![0u64; RECORD / 8];
+            let r = claim_run::record_mut(slice(&mut b)).expect("a record's size");
+            r.begin(claim_run::dg(&digest), &p);
+            r.hash(&p, u64::MAX).map_err(|e| format!("a program: {e:?}"))?;
+            Ok(r.hashed().expect("hashed"))
+        })
+        .collect()
+}
+
+fn crank_check(key: &[u64], book: &[u64], proof: &[u64]) -> Result<Vec<u64>, Refused> {
+    let h = HostKeccak256;
+    let state = machine::state_words(key).ok_or(Refused::Shape)?;
+    let named = crate::l1::sealed_key_digest(key);
+    let mut check = vec![0u64; state + proof.len()];
+    (check[machine::c::PHASE], check[machine::c::PROOF], check[machine::c::ABSORBED], check[machine::c::MAGIC]) =
+        (machine::PROGRAM, proof.len() as u64, key[machine::k::ABSORBED], machine::CHECK_MAGIC);
+    check[machine::c::KEY..machine::c::PHASE].copy_from_slice(&claim_run::dg(&named));
+    check[state..].copy_from_slice(proof);
+    let mut done = false;
+    for _ in 0..1024 {
+        done = machine::crank(&h, key, book, &mut check, 1 << 32, proof.len() as u64).map_err(|_| Refused::Signature)?;
+        if done {
+            break;
+        }
+    }
+    if done && check[machine::c::PHASE] == machine::DONE { Ok(check) } else { Err(Refused::Signature) }
+}
+
 /// Make `call` as the program does, with the finished check `beside` of the proof that it takes.
-fn run(h: &mut Head, m: &mut [u8], call: &Call, beside: Option<&SlabCheck>) -> Result<(), Refused> {
+/// Returns the optional deployed-program index wanted by a `CLAIMS_GO` call.
+#[allow(clippy::too_many_arguments)]
+fn run(
+    h: &mut Head,
+    m: &mut [u8],
+    call: &Call,
+    beside: Option<&SlabCheck>,
+    step: Option<&StepCheck>,
+    vault: &Address,
+    progs: &[Prog<'_>],
+    ctx: &ReplayCtx<'_>,
+) -> Result<Option<usize>, Refused> {
     let (op, data) = call.data.split_first().ok_or(Refused::Shape)?;
     let by = |k: &Address, m: &[u8]| call.signed.iter().any(|s| s.0 == *k && s.2 == m && signed_by(k, m, &s.1));
     let word = |b: &[u8]| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?));
     match *op {
-        CLAIMS_STUCK => stuck::stuck(h, m, data),
-        CLAIMS_WRITE => claim_run::write(h, m, word(data).ok_or(Refused::Shape)? as usize, &data[4..]),
-        CLAIMS_LEG => claim_run::leg(h, data.get(1..).ok_or(Refused::Shape)?, by),
-        CLAIMS_CONSENT => claim_run::consent(h, data.get(1..).ok_or(Refused::Shape)?, by),
-        CLAIMS_NOTES => shielded::begin(h, m, data),
-        CLAIMS_NOTES_GO => shielded::go(h, m, u64::from(word(data).ok_or(Refused::Shape)?)).map(|_| ()),
-        CLAIMS_POOL => shielded::pool(h, data),
+        CLAIMS_STUCK => stuck::stuck(h, m, data).map(|()| None),
+        CLAIMS_WRITE => claim_run::write(h, m, word(data).ok_or(Refused::Shape)? as usize, &data[4..]).map(|()| None),
+        CLAIMS_LEG => claim_run::leg(h, data.get(1..).ok_or(Refused::Shape)?, by).map(|()| None),
+        CLAIMS_CONSENT => claim_run::consent(h, data.get(1..).ok_or(Refused::Shape)?, by).map(|()| None),
+        CLAIMS_BEGIN => {
+            let (&idx, rest) = data.split_first().ok_or(Refused::Shape)?;
+            claim_run::begin(h, m, rest, (idx != 255).then_some(by)).map(|()| None)
+        }
+        CLAIMS_GO => {
+            let budget = u64::from(word(data).ok_or(Refused::Shape)?);
+            let mut tx = Tx::of(
+                h,
+                m,
+                |seeds, program| derive_address(&seeds.iter().map(|s| s.to_vec()).collect::<Vec<_>>(), program),
+                on_curve,
+            );
+            let want = tx.wants();
+            let prog = match want {
+                Some(i) => Some(progs.get(i).ok_or(Refused::Chain)?),
+                None => None,
+            };
+            tx.go(prog, budget).map(|_| want)
+        }
+        CLAIMS_STEP => {
+            let s = step.ok_or(Refused::Signature)?;
+            let (vk, book) = ctx.step_key.ok_or(Refused::Chain)?;
+            let child_check = crank_check(vk, book, &s.proof)?;
+            let child_words = s
+                .child
+                .as_ref()
+                .map(|c| c.whole_with(vault, ctx).map_err(|_| Refused::Signature))
+                .transpose()?;
+            let child_head = child_words
+                .as_deref()
+                .map(|w| claim_run::head(machine::bytes(w)).ok_or(Refused::Shape))
+                .transpose()?;
+            claim_run::step_child(h, m, &HostKeccak256, &ctx.vault_exec, data, &child_check, child_head).map(|()| None)
+        }
+        CLAIMS_NOTES => shielded::begin(h, m, data).map(|()| None),
+        CLAIMS_NOTES_GO => shielded::go(h, m, u64::from(word(data).ok_or(Refused::Shape)?)).map(|_| None),
+        CLAIMS_POOL => shielded::pool(h, data).map(|()| None),
         CLAIMS_SPENT => {
             let c = beside.ok_or(Refused::Signature)?;
-            shielded::spent(h, m, &HostKeccak256, &c.verifier, &checked_stage(&c.proof), *data.first().ok_or(Refused::Shape)?)
+            shielded::spent(h, m, &HostKeccak256, &c.verifier, &checked_stage(&c.proof), *data.first().ok_or(Refused::Shape)?).map(|()| None)
         }
         _ => Err(Refused::Shape),
     }
@@ -385,11 +672,12 @@ fn run(h: &mut Head, m: &mut [u8], call: &Call, beside: Option<&SlabCheck>) -> R
 pub fn units(call: &Call) -> u32 {
     match call.data[0] {
         CLAIMS_NOTES_GO => LEG_UNITS + 40_000,
-        CLAIMS_STUCK => 440_000,
+        CLAIMS_GO => GO_UNITS + 40_000,
+        CLAIMS_STUCK | CLAIMS_STEP => 440_000,
         CLAIMS_WRITE => 12_000,
         CLAIMS_POOL => 120_000,
         // Digests of a key, a statement of some 90 words, and the op read again.
-        _ => 200_000,
+        _ => 250_000,
     }
 }
 
@@ -406,6 +694,7 @@ fn resume_validates_the_suffix_and_skips_repeated_writes() {
         opening: vec![0; 8 + 48 + 2], // zero stack and heap, book digest, no Solana or treasuries
         calls: vec![write(4), write(4), write(5), write(6)],
         checks: vec![],
+        steps: vec![],
     };
     let (payer, vault) = ([0; 32], [7; 32]);
     // Exercise the streaming peer and shelf readers with the same wire and
