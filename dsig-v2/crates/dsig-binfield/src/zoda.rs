@@ -500,6 +500,11 @@ impl ZodaProverState {
         (self.tree_x.open(rows), self.tree_y.open(cols), self.tree_z.open(rows))
     }
 
+    /// A single addressed X opening, leaf to root, using the tree built at publication.
+    pub fn x_path(&self, row: usize) -> Option<Vec<BinDigest>> {
+        (row < self.plan.encoded_rows()).then(|| self.tree_x.open(&[row]))
+    }
+
     #[inline]
     pub fn x_row(&self, row: usize) -> &[GF2_64] {
         let nc = self.plan.cols();

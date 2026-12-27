@@ -19,6 +19,10 @@
 //! the header and the published bytes' digest, which must be the evaluation of the bytes it received
 //! ([`Availability::binds`]): the committed matrix is that one, without encoding it again.
 
+#[path = "stripes.rs"]
+pub mod stripes;
+pub use stripes::reconstruct_escape_from_zoda_stripes;
+
 use dsig_solana_wire::claim_run::dg;
 use dsig_solana_wire::ledger_run::{Crossing, bytes};
 use std::collections::{BTreeMap, BTreeSet};
@@ -912,4 +916,41 @@ impl Proposer<'_> {
     pub fn abandon(self) {
         *self.node = self.start;
     }
+}
+
+#[test]
+fn authenticated_stripes_survive_erasures() {
+    use stripes::*;
+    let data: Vec<_> = (0..2051).map(|i| (i * 17) as u8).collect();
+    let (zoda, state) = publish(&data).unwrap();
+    let (k, n) = (state.plan().rows(), state.plan().encoded_rows());
+    for weights in [vec![1, 1, 1, 1, 1], vec![30, 1, 2, 8, 4, 5], vec![1, 33, 1, 34, 32]] {
+        let mut primary = vec![];
+        let mut assigned_rows = vec![];
+        for seat in 0..weights.len() {
+            let (p, s) = assigned(n, &weights, seat).unwrap();
+            primary.extend(p.clone());
+            let rows: Vec<_> = p.chain(s).collect();
+            assert!(keeps(&zoda, &pack(&state, rows.iter().copied()).unwrap(), &weights, seat));
+            assigned_rows.push(rows);
+        }
+        assert_eq!(primary, (0..n).collect::<Vec<_>>());
+        for mask in 0..1usize << weights.len() {
+            let inside = |i: &usize| mask & (1usize << *i) != 0;
+            if 3 * (0..weights.len()).filter(inside).map(|i| weights[i]).sum::<u64>() > weights.iter().sum::<u64>() {
+                let seen: BTreeSet<_> = (0..weights.len()).filter(inside).flat_map(|i| &assigned_rows[i]).collect();
+                assert!(seen.len() > k);
+            }
+        }
+    }
+    let mut bad = pack(&state, 0..1).unwrap();
+    bad[13] ^= 1;
+    let enough = pack(&state, (0..k).map(|i| i * 3)).unwrap();
+    let few = pack(&state, (1..k).map(|i| i * 3)).unwrap();
+    let recover = |x: &Vec<u8>| reconstruct_escape_from_zoda_stripes(&zoda, [bad.as_slice(), &few, &few, x]);
+    assert_eq!(recover(&few), Err(RecoveryError::InsufficientStripes { have: k - 1, need: k }));
+    assert_eq!(recover(&enough), Ok(data));
+    let mut corrupt = enough;
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert_eq!(reconstruct_escape_from_zoda_stripes(&zoda, [corrupt.as_slice()]), Err(RecoveryError::InsufficientStripes { have: k - 1, need: k }));
 }
