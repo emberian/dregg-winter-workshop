@@ -37,9 +37,9 @@ receipt (`Move.fulfil`), is paid, and the answer is a letter to the agent, from 
 
 Each call has a number of its own (`Ask`): the episode that asked for it and the place among that episode's acts. No agent has two calls of one number (`Good.apart`). A receipt is of one number (`Answer`), so it
 pays once (`receipt_pays_once`), however often the agent asks for the same request, and it asks nothing of the order in which calls are answered (`fulfil_iff`, `fulfil_commutes_out_of_order`).
-**What carries the number** is the notary's signature. The statement that the seats sign has 32 bytes, `context`, which whoever makes the call fixes before the session's keys are there. For an agent's call they are the
-Keccak-256 of the agent's account, the number, the request's digest and the account of the keeper who is to be paid (`SovereignCall.askContext`). `SovereignCall.reads` is a `Host.answers` that takes
-no other statement, and `SovereignCall.a_session_pays_once` says it of the session, whatever is wrapped around it.
+The keeper and service agree on a 32-byte context before the request. It binds the agent, offer number, request digest and keeper (`SovereignCall.askContext`).
+The service signs this context and the request and response roots of its own TLS session. The host checks that signature and a WitnessedCall proof over the same roots.
+`SovereignCall.readOrigin` models these two checks as parameters of the receiver. `SovereignCall.origin_pays_once` covers a second proof for the same context.
 
 **What is assumed.** `Host.beacon` is a function: the chain has one block after another. A producer knows whether it won a slot before others do, and may keep a block to itself, so whoever has a part of the stake can
 pass over some draws at the price of the block. That a receiver runs `step` is `FloorSound` for `agentFloor`, as for any key.
