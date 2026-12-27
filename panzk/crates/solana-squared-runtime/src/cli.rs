@@ -686,6 +686,8 @@ impl LocalnetAction {
             layers,
             name,
             public_url,
+            directory: directory || demo,
+            demo_dealer: demo,
             demo_cohort,
             relayer,
             forced_fee,
