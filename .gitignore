@@ -1153,6 +1153,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/private_defi/split_12.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/split_3.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/split_32.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/split_64.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/split_6.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_16.kept
 /panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_16.slbc

@@ -48,6 +48,10 @@ fn partition_basis_uses_the_committed_outcome_and_key() {
     price(4, &[], 101, [1, 0], 0, 101);
     price(4, &[], 101, [0, 0], 0, 50);
     price(4, &[], 101, [2, 0], 1, 51);
+    // Highest leg and the larger knot buffer in the emitted escape program.
+    let knots = [1u64, 1, 0].into_iter().chain(0..=63).chain([63]).collect::<Vec<_>>();
+    price(5, &knots, 101, [1, 63], 63, 101);
+    price(0, &(1..=63).collect::<Vec<_>>(), 101, [2, 0], 63, 2);
     // The middle quadratic bump has 3/4 of the mass, also with a >64-bit denominator.
     price(3, &[4, 10, 2], 1000, [1, 25], 3, 750);
     price(3, &[4, 10_000_000_000, 2], 1000, [1, 25_000_000_000], 3, 750);

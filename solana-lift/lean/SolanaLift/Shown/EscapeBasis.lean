@@ -17,7 +17,7 @@ open SolanaLift.Shown.Notes (product uHi uLo limit)
 set_option autoImplicit false
 
 def pay := own + 14000
-def legs := pay + 256
+def legs := pay + 512
 def scale := legs + 8
 private def kind := legs + 16
 private def terms := legs + 24
@@ -38,7 +38,8 @@ private def den := legs + 136
 private def total := legs + 152
 private def sum := legs + 168
 private def weights := legs + 184
-private def bit := own + 15500
+-- The weight array ends at own + 15784. Division scratch ends below own + 16000.
+private def bit := own + 15800
 private def lo := bit + 8
 private def hi := bit + 16
 private def dl := bit + 24
@@ -135,7 +136,7 @@ private def knots : Stm :=
     .unless (le (knot d) x) (put value (knot d)), .unless (le x (knot size)) (put value (knot size)),
     put value (x - .bin .mod (x - knot d) (term 0)), put cell d,
     each i size (.unless (lt x (knot k)) <| .unless (eq (knot k) (knot (k + 1))) (put cell k)),
-    fillZero (lit weights) (lit (36 * 16)), .st .b8 (w (at_ cell)) 0 q62,
+    fillZero (lit weights) (lit (68 * 16)), .st .b8 (w (at_ cell)) 0 q62,
     each j d (each i (size + d - p - 1) (.all [
       put acc 0, put num (x - knot k),
       .unless (lt x (knot k)) (add (knot k) (knot (k + p + 1)) (w8 (w k))),
@@ -182,19 +183,19 @@ def prices (key len valid x : E) : Stm :=
   let n := at_ count
   .all [
     must 1384 (le 17 len), put kind (w1 key), put count (w8 key 1), put terms (key + 9),
-    must 1384 (le n 39), must 1384 (le (17 + n * 8) len), must 1384 (le t 5),
+    must 1384 (le n 71), must 1384 (le (17 + n * 8) len), must 1384 (le t 5),
     put scale (term n), must 1384 (ne (at_ scale) 0), must 1384 (lt (at_ scale) limit),
     put value x, put legs (n + 1),
     .unless (ne t 2) (put legs n),
     .unless (ne t 3) <| .all [
       must 1384 (eq n 3), put cells (term 0), put width (term 1), put degree (term 2),
-      must 1384 (ne (at_ width) 0), must 1384 (ne (at_ cells) 0), must 1384 (le (at_ cells) 32),
+      must 1384 (ne (at_ width) 0), must 1384 (ne (at_ cells) 0), must 1384 (le (at_ cells) 64),
       must 1384 (le (at_ degree) 4), put legs (at_ cells + at_ degree)],
     .unless (ne t 4) <| .all [must 1384 (eq n 0), put legs 2],
     .unless (ne t 5) <| .all [
       must 1384 (le 5 n), must 1384 (ne (term 0) 0), put degree (term 1),
       must 1384 (le (at_ degree) 3), put legs (n - 3 - at_ degree)],
-    must 1384 (le 2 (at_ legs)), must 1384 (le (at_ legs) 32), fillZero (lit pay) 256,
+    must 1384 (le 2 (at_ legs)), must 1384 (le (at_ legs) 64), fillZero (lit pay) 512,
     .ite (eq valid 0) (cumulative valid) <| .ite (eq t 3) spline <| .ite (eq t 5) knots (cumulative valid)]
 
 end SolanaLift.Shown.EscapeBasis

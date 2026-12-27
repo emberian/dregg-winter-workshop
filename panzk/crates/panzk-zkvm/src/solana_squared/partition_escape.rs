@@ -3,7 +3,7 @@
 //! Lean checks its asset and units in FrozenEscape.noteKey, and its value
 //! and the holding account in SolanaLift.Shown.EscapePartition.
 
-use super::{Market, Outcome, SPLITS, leg_asset};
+use super::{Market, Outcome, leg_asset, split_pins};
 use super::super::frozen_escape::{EscapeItem, Item, Pins, prove_note};
 use super::super::shielded_note::{CIRCUITS, Hash, Owned, bytes, hash32};
 use super::super::step::LIMIT;
@@ -61,7 +61,7 @@ impl Market {
         let item = EscapeItem { item: Item::Note { root, nullifier }, to: *to, amount, proof };
         let opening = partition::opening(
             record, &bytes(&self.state.view.commitment()), &self.state.numbers().try_into().expect("three words"),
-            &CIRCUITS[0], &SPLITS, &self.key.to_bytes(), &self.state.hall.as_ref().map_or_else(Vec::new, |h| h.committed()),
+            &CIRCUITS[0], &split_pins(self.key.basis.legs()), &self.key.to_bytes(), &self.state.hall.as_ref().map_or_else(Vec::new, |h| h.committed()),
         );
         Ok(ClaimExit { item, leg, units: owned.note.amount, opening, items })
     }

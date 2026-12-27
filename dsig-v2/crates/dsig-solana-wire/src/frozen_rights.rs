@@ -295,7 +295,7 @@ fn dealer(rec: &Record, kind: u64, units: u64, debt: u64, state: &[u8], inbox: u
     }
     let mut inv = Reader(&raw[40..]);
     let count = inv.u32()? as usize;
-    if !(2..=32).contains(&count) || kind >= count as u64 || inv.0.len() != count * 8 {
+    if !(2..=64).contains(&count) || kind >= count as u64 || inv.0.len() != count * 8 {
         return Err(Refused::Shape);
     }
     let market = account(state, inbox, r)?;
@@ -306,7 +306,7 @@ fn dealer(rec: &Record, kind: u64, units: u64, debt: u64, state: &[u8], inbox: u
         market[4] != short(&hash(b"solana-squared.partition/v2", &[view, numbers, hall])) {
         return Err(Refused::Account);
     }
-    let mut prices = [0; 32];
+    let mut prices = [0; 64];
     let scale = payouts(key, numbers, &mut prices[..count])?;
     // Normalization subtracts the same number of complete sets at every
     // leg. Recover it from the checked debt and inventory at this leg.
@@ -326,11 +326,28 @@ fn dealer(rec: &Record, kind: u64, units: u64, debt: u64, state: &[u8], inbox: u
 fn payouts(key: &[u8], numbers: &[u8], p: &mut [u64]) -> Res<u64> {
     let mut k = Reader(key);
     let (basis, n) = (k.u8()?, k.u64()?);
-    if n > 39 { return Err(Refused::Shape); }
+    if n > 71 { return Err(Refused::Shape); }
     let n = n as usize;
     let args = k.take(n * 8)?;
     let (q, legs, x) = (k.u64()?, p.len(), word(numbers, 2));
     if q == 0 || q >= LIMIT { return Err(Refused::Amount); }
+    // EscapeBasis.prices derives the number of legs from the key even
+    // when a missing outcome pays equal parts. Inventory cannot choose it.
+    let valid_shape = match basis {
+        0 | 1 => n + 1 == legs,
+        2 => n == legs,
+        3 if n == 3 => {
+            let (cells, width, degree) = (word(args, 0), word(args, 1), word(args, 2));
+            (1..=64).contains(&cells) && width != 0 && degree <= 4 && cells + degree == legs as u64
+        }
+        4 => legs == 2 && n == 0,
+        5 if n >= 5 => {
+            let degree = word(args, 1);
+            word(args, 0) != 0 && degree <= 3 && n == legs + 3 + degree as usize
+        }
+        _ => false,
+    };
+    if !(2..=64).contains(&legs) || !valid_shape { return Err(Refused::Shape); }
     match word(numbers, 1) {
         0 | 2 => {
             for (i, end) in p.iter_mut().enumerate() {
@@ -339,8 +356,7 @@ fn payouts(key: &[u8], numbers: &[u8], p: &mut [u64]) -> Res<u64> {
         }
         1 => match basis {
             0 if n + 1 == legs => {
-                p[(0..n).filter(|i| word(args, *i) <= x).count()] = q;
-                return Ok(q);
+                for i in 0..n { p[i] = if x < word(args, i) { q } else { 0 }; }
             }
             4 if legs == 2 && n == 0 => {
                 p[usize::from(x != 0)] = q;
@@ -402,7 +418,7 @@ fn knots(p: &mut [u64], args: &[u8], x: u64, q: u64) -> Res<()> {
     let x = x.clamp(lo, hi);
     let x = x - (x - lo) % step;
     let span = (d..l).rev().find(|&i| k(i) < k(i+1) && k(i) <= x).ok_or(Refused::Shape)?;
-    let mut w = [0u64; 35];
+    let mut w = [0u64; 67];
     w[span] = LIMIT;
     let frac = |v, a, b| if b == 0 { Ok(0) } else { part(v, a, b) };
     for j in 1..=d {
@@ -428,6 +444,33 @@ mod tests {
     use crate::note_out::Burn;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn frozen_prices_cover_the_last_of_sixty_four_legs() {
+        // A linear spline clamped at both ends. The last span needs
+        // both the larger key and a weight beyond the old scratch area.
+        let words = [1u64, 1, 0].into_iter().chain(0..=63).chain([63]).collect::<Vec<_>>();
+        let mut key = vec![5];
+        key.extend((words.len() as u64).to_le_bytes());
+        key.extend(words.into_iter().flat_map(u64::to_le_bytes));
+        key.extend(101u64.to_le_bytes());
+        let numbers = [1u64, 1, 63].into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+        let mut prices = [0; 64];
+        assert_eq!(payouts(&key, &numbers, &mut prices).unwrap(), 101);
+        assert_eq!(prices[63], 101);
+        assert_eq!(prices[..63], [0; 63]);
+        assert!(payouts(&key, &numbers, &mut prices[..63]).is_err());
+        let failure = [1u64, 2, 0].into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+        assert!(payouts(&key, &failure, &mut prices[..63]).is_err());
+        assert_eq!(payouts(&key, &failure, &mut prices).unwrap(), 101);
+        assert_eq!((prices.iter().sum::<u64>(), prices[63]), (101, 2));
+        key[0] = 6;
+        assert!(payouts(&key, &failure, &mut prices).is_err());
+
+        let mut ranges = vec![0];
+        ranges.extend([2u64, 90, 10, 101].into_iter().flat_map(u64::to_le_bytes));
+        assert!(payouts(&ranges, &numbers, &mut prices[..3]).is_err());
+    }
 
     const PK: Key = [7; 32];
     const ALICE: Dg = [1, 21, 22, 23];

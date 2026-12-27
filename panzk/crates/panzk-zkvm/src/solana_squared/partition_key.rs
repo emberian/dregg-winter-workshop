@@ -20,12 +20,12 @@ use crate::bushel_host::digest50;
 use zeroize::Zeroizing;
 
 /// Legs a market may have.
-pub const MAX_LEGS: usize = 32;
+pub const MAX_LEGS: usize = 64;
 /// The most a spline's degree may be.
 pub const MAX_DEGREE: u32 = 4;
 /// Lean `Split.sizes`: the places of each circuit of a split.
-pub const SIZES: [usize; 4] = [3, 6, 12, 32];
-/// The digests of those circuits, for who holds none. A test of [`super::partition_market`] holds them against the circuits.
+pub const SIZES: [usize; 5] = [3, 6, 12, 32, 64];
+/// The original four digests for keys of up to 32 legs. A test of [`super::partition_market`] holds them against the circuits.
 pub const SPLITS: [Digest; 4] = [
     [
         0x8a, 0x9f, 0xcd, 0xc0, 0x69, 0x08, 0xb0, 0x59, 0xce, 0x63, 0x40, 0xe0, 0xaa, 0xc3, 0xd0, 0x24, 0xe8,
@@ -48,6 +48,24 @@ pub const SPLITS: [Digest; 4] = [
         0xd8, 0x85, 0x22, 0x6b, 0xee, 0x40, 0x6a, 0xf5, 0x26, 0xc2, 0xa5, 0x90, 0xab, 0x37, 0xfb, 0x05,
     ],
 ];
+
+/// The fifth split circuit. Keep the four digest slots of the v4 key and
+/// SSQCLAM1. A wide market can still issue a smaller split on a Hall fill,
+/// so the last slot commits to both of the largest circuits.
+pub const SPLIT64: Digest = [
+    0x12, 0x5b, 0x2e, 0xa7, 0x68, 0xc5, 0x41, 0xce, 0x67, 0x87, 0xa2, 0xd6, 0xb6, 0xb2, 0xc8, 0x36, 0xcd,
+    0xfb, 0x90, 0x96, 0xb3, 0x81, 0xd9, 0x7d, 0x3c, 0xab, 0x4d, 0x38, 0xd4, 0xf3, 0xf9, 0x8a, 0xd4, 0xe8,
+    0xbe, 0x9d, 0xbc, 0x19, 0xdb, 0x5d, 0xeb, 0xa4, 0x45, 0xc5, 0x83, 0x50, 0x6c, 0x89, 0xad, 0xb7,
+];
+
+pub fn split_pins(legs: usize) -> [Digest; 4] {
+    let mut pins = SPLITS;
+    if legs > 32 {
+        pins[3] = digest50(b"solana-squared.partition-wide-splits/v1", &[&SPLITS[3], &SPLIT64]);
+    }
+    pins
+}
+
 /// Numbers that a market over knots tells apart.
 pub const MOST_NUMBERS: u64 = 256;
 /// Amounts are below this.
@@ -279,7 +297,7 @@ pub struct MarketKey {
 
 impl MarketKey {
     pub fn digest(&self) -> Digest {
-        digest50(b"solana-squared.vk.partition/v4", &[&CIRCUITS[0], SPLITS.as_flattened(), &self.to_bytes()])
+        digest50(b"solana-squared.vk.partition/v4", &[&CIRCUITS[0], split_pins(self.basis.legs()).as_flattened(), &self.to_bytes()])
     }
 
     fn hall_bytes(&self) -> Vec<u8> {
@@ -465,12 +483,16 @@ impl ClaimJob {
         b.extend(Self::TAG);
         b.push(PROFILES.iter().position(|p| *p == self.profile)? as u8);
         b.extend(self.seed);
-        b.extend(SPLITS.as_flattened());
-        b.push(self.split.as_ref().map_or(0, |s| s.notes.len() as u8));
+        let legs = self.split.as_ref().map_or(0, |s| s.notes.len());
+        if self.split.as_ref().is_some_and(|s| !(1..=MAX_LEGS).contains(&legs) || s.of.len() != legs) {
+            return None;
+        }
+        b.extend(split_pins(legs).as_flattened());
+        b.push(legs as u8);
         if let Some(s) = &self.split {
             b.extend(s.scope);
             for ((leg, amount), n) in s.of.iter().zip(&s.notes) {
-                b.push(*leg as u8);
+                b.push(u8::try_from(*leg).ok()?);
                 b.extend(amount.to_le_bytes());
                 b.extend(n.preimage());
             }
@@ -488,12 +510,11 @@ impl ClaimJob {
         let mut b = b.strip_prefix(Self::TAG)?;
         let b = &mut b;
         let (profile, seed) = (*PROFILES.get(usize::from(take::<1>(b)?[0]))?, take(b)?);
-        for known in &SPLITS {
-            if take::<50>(b)? != *known {
-                return None;
-            }
-        }
+        let pins = take::<200>(b)?;
         let legs = usize::from(take::<1>(b)?[0]);
+        if legs > MAX_LEGS || pins.as_slice() != split_pins(legs).as_flattened() {
+            return None;
+        }
         let split = if legs == 0 {
             None
         } else {

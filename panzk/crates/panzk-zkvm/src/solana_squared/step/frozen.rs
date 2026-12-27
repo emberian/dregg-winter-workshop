@@ -8,7 +8,7 @@ use crate::solana_squared::{
     autopoietic_venue::{AutopoieticLeg, AutopoieticMove, AutopoieticVenue, VenueKey, kernel_digest},
     dark_ladder::{DarkLadderKey, DarkLadderVault, write_ladder_vault},
     evidence::PolytopeEscrow,
-    partition_key::{MarketKey, Outcome, SPLITS},
+    partition_key::{MarketKey, Outcome, split_pins},
     partition_market::State,
     scoring_dealer::{DealerKey, ScoringDealerState, write_dealer_state},
     shielded_amm::{CIRCUITS, Hash, Leaving, Owned, Shielded, Spending, note_asset},
@@ -67,7 +67,7 @@ impl Valuation<'_> {
                 blob(b, &state)?;
                 b.extend(ledger.opening(&k.market).ok_or("missing market")?);
                 b.extend(CIRCUITS[0]);
-                b.extend(SPLITS.as_flattened());
+                b.extend(split_pins(mk.basis.legs()).as_flattened());
                 blob(b, &mk.to_bytes())?;
                 b.extend(bytes(&m.view.commitment()));
                 b.extend(m.sets.to_le_bytes());

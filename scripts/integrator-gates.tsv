@@ -739,6 +739,7 @@ astra-q3-frozen-rights	panzk-zkvm	test:solana_squared_e2e	-	frozen_step_bearer_r
 hiding-shielded	solana-squared-node	lib	-	wire::hiding_account_wire_keeps_the_clear_tag	light	-	--exact
 hiding-shielded	panzk-zkvm	lib	-	solana_squared::shielded_amm::hiding::tests::	light	-	--nocapture
 tachyon-routed	panzk-zkvm	lib	-	solana_squared::routed_nullifiers::hiding	light	-	--nocapture
+partition-exit	dsig-solana-wire	lib	std	frozen_prices_cover_the_last_of_sixty_four_legs	light	-	-
 partition-market	panzk-zkvm	lib	-	solana_squared::partition_market::	light	-	-
 market-evidence	panzk-zkvm	lib	-	solana_squared::market_evidence::	light	-	--nocapture
 market-evidence	panzk-zkvm	test:partial_slot_zk	-	markets_come_to_what_solana_and_their_ledger_say	light	-	--exact --nocapture

@@ -397,14 +397,14 @@ fn with_none(l: &mut MarketLeg) {
 /// The digests that a wallet has, which holds no circuit.
 #[test]
 fn the_key_names_the_circuits() {
-    let splits = split_circuits().each_ref().map(|c| *c.digest50());
-    assert!(CIRCUITS[0] == *spend_circuit().digest50() && splits == SPLITS, "{splits:?}");
+    let splits = split_circuits().map(|c| *c.digest50());
+    assert!(CIRCUITS[0] == *spend_circuit().digest50() && splits[..4] == SPLITS && splits[4] == SPLIT64, "{splits:?}");
 }
 
-/// Markets of 2, 5, 7 and 32 legs, one for each circuit: every holder finds its own leg and nobody else's, and what is published has no owner and no salt in it.
+/// Markets of 2, 5, 7, 32 and 64 legs, one for each circuit: every holder finds its own leg and nobody else's, and what is published has no owner and no salt in it.
 #[test]
 fn a_split_says_whose_its_notes_are_to_their_owners_alone() {
-    for (legs, circuit) in [2usize, 5, 7, 32].into_iter().zip(SIZES) {
+    for (legs, circuit) in [2usize, 5, 7, 32, 64].into_iter().zip(SIZES) {
         let key = MarketKey { basis: Basis::Ranges { cuts: (1..legs as u64).collect() }, ..loan() };
         let mut m = Market::new(key, &INST, &short(&at()), 0);
         let (a, tx, mine) = split(&m, 9, 2);
@@ -422,5 +422,42 @@ fn a_split_says_whose_its_notes_are_to_their_owners_alone() {
         }
         assert_eq!(finds(legs, notes).len(), 0);
         assert_eq!(go(&mut m, a, tx, 5), 900);
+    }
+}
+
+#[test]
+fn wide_split_wallet_and_key_pins_agree_at_the_boundary() {
+    use crate::bushel_host::digest50;
+    use crate::solana_squared::partition_split::{check, evenly};
+
+    for legs in [32usize, 33, 64] {
+        let key = MarketKey { basis: Basis::Ranges { cuts: (1..legs as u64).collect() }, ..loan() };
+        let legacy = digest50(b"solana-squared.vk.partition/v4", &[&CIRCUITS[0], SPLITS.as_flattened(), &key.to_bytes()]);
+        assert_eq!(key.digest() == legacy, legs <= 32);
+        let m = Market::new(key, &INST, &short(&at()), 0);
+        let split = m.splitting(4, address, &[5; 32]).unwrap();
+        let job = ClaimJob { profile: P, seed: [7; 32], split: Some(split), spends: vec![] };
+        let mut bytes = job.to_bytes().unwrap();
+        let start = ClaimJob::TAG.len() + 1 + 32;
+        let end = start + 200;
+        assert_eq!(&bytes[start..end], split_pins(legs).as_flattened());
+        let read = ClaimJob::from_bytes(&bytes).unwrap();
+        assert_eq!(&*read.to_bytes().unwrap(), &*bytes);
+        assert!(ClaimJob::from_bytes(&bytes[..end - 1]).is_none());
+        bytes[end - 1] ^= 1;
+        assert!(ClaimJob::from_bytes(&bytes).is_none());
+        if legs == 33 {
+            bytes[start..end].copy_from_slice(SPLITS.as_flattened());
+            assert!(ClaimJob::from_bytes(&bytes).is_none());
+            let split = read.split.unwrap();
+            let proof = split.prove(P, read.seed).unwrap();
+            let mut cms: Vec<_> = split.notes.iter().map(|n| n.commitment()).collect();
+            let of = evenly(legs, 4);
+            check(&split.scope, &of, &cms, &proof, P).unwrap();
+            cms[32][0] ^= 1;
+            assert!(check(&split.scope, &of, &cms, &proof, P).is_err());
+            cms.pop();
+            assert!(check(&split.scope, &of, &cms, &proof, P).is_err());
+        }
     }
 }

@@ -214,7 +214,7 @@ def dealer : Stm :=
     take a 114, blob b c, must 1620 (le 44 (at_ c)),
     checkKey "solana-squared.vk.scoring-dealer/v1" [(at_ a, 64), (at_ a + 64, 50)],
     checkState "solana-squared.scoring-dealer.state/v1" [(raw, at_ c), (at_ a + 64, 50)],
-    must 1620 (le 2 count), must 1620 (le count 32), must 1620 (lt kind count), must 1620 (eq (at_ c) (44 + count * 8)),
+    must 1620 (le 2 count), must 1620 (le count 64), must 1620 (lt kind count), must 1620 (eq (at_ c) (44 + count * 8)),
     stateRoot, .call Crossing.fAccount, same 1621 32 rec_ (at_ a), must 1621 (eq (w8 rec_ 64) 5),
     take d 250, blob e f, take z 56, blob i j,
     framed "solana-squared.vk.partition/v4" [(at_ d, 50), (at_ d + 50, 200), (key, at_ f)], same 1622 32 (lit lanes) rec_ 0 32,

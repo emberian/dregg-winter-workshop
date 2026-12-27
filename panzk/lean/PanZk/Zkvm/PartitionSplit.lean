@@ -85,7 +85,7 @@ def splitM (N : Nat) : SlabM (Pub N) := do
 def splitCircuit (N : Nat) : SlabCircuit := SlabM.build (splitM N)
 
 /-- The sizes that are emitted. -/
-def sizes : List Nat := [3, 6, 12, 32]
+def sizes : List Nat := [3, 6, 12, 32, 64]
 
 /-! ## What it means -/
 

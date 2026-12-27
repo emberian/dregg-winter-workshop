@@ -21,21 +21,24 @@ use super::partition_key::{SIZES, Splitting, leg_asset};
 use super::shielded_note::{Hash, words};
 use crate::bushel_host::digest50;
 
-/// Lean `Split.splitCircuit` of each of [`SIZES`].
-pub fn split_circuits() -> &'static [LoadedSlabCircuit; 4] {
-    static C: OnceLock<[LoadedSlabCircuit; 4]> = OnceLock::new();
-    C.get_or_init(|| {
-        let all: [&[u8]; 4] = [
-            include_bytes!("../../artifacts/private_defi/split_3.slbc"),
-            include_bytes!("../../artifacts/private_defi/split_6.slbc"),
-            include_bytes!("../../artifacts/private_defi/split_12.slbc"),
-            include_bytes!("../../artifacts/private_defi/split_32.slbc"),
-        ];
-        all.map(|b| LoadedSlabCircuit::from_slbc_bytes(b).expect("a split's circuit loads"))
-    })
+/// Load only the size this split needs, including in the wallet.
+fn split_circuit(at: usize) -> &'static LoadedSlabCircuit {
+    static CIRCUITS: [OnceLock<LoadedSlabCircuit>; SIZES.len()] = [const { OnceLock::new() }; SIZES.len()];
+    const BYTES: [&[u8]; SIZES.len()] = [
+        include_bytes!("../../artifacts/private_defi/split_3.slbc"),
+        include_bytes!("../../artifacts/private_defi/split_6.slbc"),
+        include_bytes!("../../artifacts/private_defi/split_12.slbc"),
+        include_bytes!("../../artifacts/private_defi/split_32.slbc"),
+        include_bytes!("../../artifacts/private_defi/split_64.slbc"),
+    ];
+    CIRCUITS[at].get_or_init(|| LoadedSlabCircuit::from_slbc_bytes(BYTES[at]).expect("a split's circuit loads"))
 }
 
-/// What a place past the legs has: a note of nothing that everybody knows.
+/// Lean `Split.splitCircuit` of each of [`SIZES`].
+pub fn split_circuits() -> [&'static LoadedSlabCircuit; SIZES.len()] {
+    std::array::from_fn(split_circuit)
+}
+
 fn filler() -> DrgPool5Note {
     DrgPool5Note::standard([0; 32], 0, [0; 32], [0; 24])
 }
@@ -62,7 +65,7 @@ fn statement(scope: &Hash, of: &[Of], cms: &[Hash]) -> Option<(&'static LoadedSl
     let assets = (0..n).flat_map(|i| words(&of.get(i).map_or([0; 32], |x| leg_asset(scope, x.0))));
     let amounts = (0..n).map(|i| of.get(i).map_or(0, |x| x.1));
     let cms = (0..n).flat_map(|i| words(cms.get(i).unwrap_or(&none)));
-    Some((&split_circuits()[at], n, assets.chain(amounts).chain(cms).collect()))
+    Some((split_circuit(at), n, assets.chain(amounts).chain(cms).collect()))
 }
 
 /// Check that `cms` are of notes `of` these legs of the market at `scope`, in order (Lean `accepted_notes`, `accepted_split`).
