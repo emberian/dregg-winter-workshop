@@ -4,8 +4,8 @@
 
 The buyer asks Bonsai to continue the phrase “The capital of France is”.
 Local prefill supplies “Paris”. A worker begins the encrypted computation
-for the next token. After 53 correct answers the connection breaks. The
-buyer has no finished continuation to save. Can the worker still collect?
+for the next token. After 53 checked answers the trial cuts the connection. The
+buyer has no completed remote run to save. Can the worker still collect?
 
 The worker withdrew four units. The order priced each group of 24 matrix
 projections at two units. The buyer had checked two complete groups, and the
@@ -15,8 +15,8 @@ only six of the eight units the job would normally pay. The difference lies
 in which records reached the worker.
 
 We will follow the money, the answer and the evidence each party can use after
-the other leaves. The examples run actual verifiers against a local ledger with
-fixture keys, clock and reserves. One host orders the spends. All balances below
+the other leaves. The recorded purchases used the verifiers with
+fixture keys, clocks and reserves. One local host ordered the spends. All balances below
 are in the auction's quote asset.
 
 == Spend the change from a partial fill
@@ -43,23 +43,24 @@ unspent funds. The budget limits what can be locked. The wallet must use the
 amount recovered from the auction as the starting balance.
 
 #example-box("One registered step")[
-  In `verified_purchase`, a buyer requests one step, permits four ticks at
-  three each and sets a limit of 20. The wallet locks 12 and receives 128
-  change. After one tick the worker takes three and the buyer recovers nine,
-  ending with 137. A second order exhausted a one-tick channel priced at 11
+  In the `verified_purchase` run a buyer requested one step, permitted four
+  ticks at three each and set a limit of 20. The wallet locked 12 and received
+  128 change. After one tick the worker took three and the buyer recovered
+  nine, ending with 137. A second order exhausted a one-tick channel priced at 11
   under a limit of 13. Its single output went to the worker. The buyer
   already held all 129 remaining units.
 ]
 
 == Decide what a tick buys
 
-Both buyers load the registered 429,183,456-byte Ternary-Bonsai-2-2B
-`PTQ1_0` file. To compare offers, also fix the input state, arithmetic,
-selection rule, evidence and point of payment.
+Both buyers load the same 429,183,456-byte Ternary-Bonsai-2-2B
+`PTQ1_0` file. The registered runs here predate the change to the weight
+commitments. See @ch-dreggference for the two pins to check together.
+To compare offers, also fix the input state, arithmetic, selection rule, evidence and point of payment.
 
-*One whole-model pass.* The worker in `verified_purchase` sees the prompt.
-It returns a proof response covering the ordered 96 trunk projections and
-the vocabulary projection. The buyer independently checks the pass and
+*One whole-model pass.* In the `stapled` profile of `verified_purchase`
+the worker sees the prompt. It returns a proof response covering the
+ordered 96 trunk projections and the vocabulary projection. The buyer independently checks the pass and
 sampled selection before issuing one tick. A later verifier with the saved
 response, authentic model and plan commitments, inputs and sampling context
 can replay the check described in #link(<ch-dreggference>)[Chapter 13].
@@ -79,17 +80,17 @@ offers no prompt secrecy.
 *Six layers of encrypted work.* The SDK's `private_purchase` drives the
 `private_step` buyer. Prompt IDs `760 6511 314 9338 369` yield token
 `11751` locally. For the next pass, the buyer sends one encrypted row
-for each of four fused matrices in each of 24 layers. It keeps embeddings,
+for each of four projections in each of 24 layers. It keeps embeddings,
 nonlinearities, recurrent state, the vocabulary head and greedy selection.
 The final local selection yields token `13`. Only the 96 trunk projections
-of that second pass go to the worker.
+of that second pass go to the worker. The harness also runs a local
+continuation as a reference and compares tokens and transcript.
 
 Each signed query authorization names the funded leaf. The extra tab fee is
 zero. Both the encrypted computation and Pool5 settlement use the
 `Everyday80` profile here. The buyer verifies the receipt and checks the
 answer against private sketches derived from its weights before decryption.
-The worker sees public
-weights, request shapes and timing. The benchmark prompt itself is public.
+The worker sees public weights, request shapes and timing. The benchmark prompt itself is public.
 The division of trust in #link(<ch-confidential-tensors>)[Chapter 14] matters
 even during setup. The buyer must keep its probes and decryption state
 private. A third party given the signed receipt and the later settlement
@@ -99,9 +100,9 @@ proof still lacks the secrets needed to repeat the buyer's checks.
 
 Let $n$ count consecutive accepted projections. An honest buyer may issue
 tick $i$ only after answer $24 i$. It saves the 108-byte `DTIK0001` frame
-in its outbox before sending. The worker mailbox checks the scope, terms,
+in its outbox before sending. The worker mailbox checks scope, terms,
 preimage and sequence, then synchronizes the new frame to storage. An exact
-duplicate gets another acknowledgement. A stale frame cannot overwrite a
+repeat of the latest frame gets another acknowledgement. A stale frame cannot overwrite a
 newer one. The operator publishes the funded leaf and saved tick as a
 permit for the next group.
 
@@ -132,7 +133,7 @@ already holds everything it needs.
     )
   },
   kind: table,
-  caption: [Independent runs of the same order. The first closes by timeout.
+  caption: [Separate trials on the same terms. The first closes by timeout.
     The others settle the worker's saved tick. Buyer totals include 130
     already returned at funding.],
 ) <tab-purchase-cuts>
@@ -141,8 +142,10 @@ The corrupted answer carried a valid worker signature. A flipped bit
 failed the private check with zero decryption-key reads for that answer.
 The buyer retired the affected sketch and later rebuilt it with fresh
 probes. The five good answers beyond 48 earned no partial tick.
-The buyer releases tick four before running its own head. Failure there
-cannot retract an already delivered voucher.
+In `full` the buyer releases tick four before running its own head. A
+failure there cannot retract that voucher. In the managed purchase below,
+the buyer runs the head and saves the result and its pin before releasing
+the last tick.
 
 Withholding the first voucher stops further service. Withholding the last
 one leaves no further request to refuse. Under one supervisor with one
@@ -164,13 +167,13 @@ This recovery point requires a complete paid group and a surviving supervisor.
 
 The registered client can also lose its controller. Consider a crash after
 Lair resolves a callback and before the buyer issues a voucher. The
-`cold_registered_2b` test saved 1,740 bytes of controller and client data
-at resolution. The worker separately retained a 26,050,627-byte proof
+`cold_registered_2b` run in `docs/notes/controller-restart.md` saved 1,740
+bytes of controller and client data at resolution. The worker separately retained a 26,050,627-byte proof
 response. The small record identifies the decision. If the only copy of
 the pending proof disappears, that digest cannot supply the missing bytes.
 
 A fresh controller replays the admissions and confirmed callbacks in order
-at the original era, preserving call IDs. Only then does it advance to the
+at their recorded eras, preserving call IDs. Only then does it advance to the
 fresh bank slot. The client checks the policy and token history, rechecks
 the pending response and issues the first voucher. A second interruption
 after worker acceptance leaves the next process to reconcile that exact
@@ -203,11 +206,12 @@ The worker needs no prompt, model or payer seed. The settlement rules
 in #link(<ch-pool5>)[Chapter 23] also give the payer a competing timeout
 spend of the entire reservation.
 
-Let $t$ be the current slot and $E$ the first expired slot. A provider
-quoting $d$ slots per tick from readiness slot $r$ must fit $k$ ticks
+Let $t$ be the current slot and $E$ the first expired slot. For a first
+lease, a provider quoting $d$ slots per tick from readiness slot $r$ must fit $k$ ticks
 within $max(t, r) + k d < E$. Starting at 498 with one slot per tick
-and expiry at 500 leaves room for a single tick. Leave additional time
-for collection when choosing the deadline.
+and expiry at 500 leaves room for a single tick. The signed reservation
+must also fit from the last allowed activation slot and respect any preceding
+lease's finish. Leave time for collection when choosing the deadline.
 The fixture rejects a payer refund at 499 and accepts it at 500.
 At $t >= E$ new service stops. A positive worker claim remains valid
 until the channel is spent. Both branches consume the same nullifier,
@@ -247,7 +251,7 @@ response and last durable payment belong to a particular job. A worker
 that restored the model and lost those records might generate the same
 answer a second time and still be unable to collect.
 
-In the local Unix service experiment, one operator loaded the registered
+In the 15 December Unix service experiment, one operator loaded the registered
 model once and restored 23,547,272 bytes of checked preprocessing. Two
 separate buyers each selected a price of three under a ceiling of five.
 The first lost its response after the worker had saved it. Both
@@ -262,8 +266,8 @@ eventually verified a token. The operator exited before withdrawal.
 
 The two 140-unit starting balances belonged to separate test ledgers.
 One operator served one connection at a time. The result demonstrates
-reuse across jobs. Concurrent spending against a common ledger would
-require a further test.
+reuse across jobs. These balances tell us nothing about concurrent
+spending against a common ledger.
 
 In a different run the operator process itself disappeared. Its
 successor authenticated again, retrieved the saved 20,133,872-byte
@@ -272,16 +276,16 @@ taken 475,488 ms on a shared host. The 32 ms excludes restart, model
 checks, handshake, buyer verification and settlement. The buyer still
 checked the answer before paying. This registered route exposes the
 prompt to the operator. See `docs/notes/market-resident.md` for the
-process and ledger assumptions and `scripts/check-resident-market` for
-the two-buyer exercise.
+earlier process and ledger assumptions. The current two-buyer script,
+`scripts/check-resident-market`, uses a shared ledger.
 
 == Measure and repeat the purchase
 
 Prepare the private sketches before funding if possible. On a Radeon
 RX 6750 XT host, moving the contractions to a buyer-controlled GPU and
 overlapping CPU preparation reduced setup from 367.84 to 26.18 seconds
-and then to 13.97 seconds with the second helper protocol,
-excluding model load. A separate full audit on a Radeon 890M matched
+(the run recorded at `8a983b0178`) and then to 13.97 seconds with the
+second helper protocol. These times exclude model load. A separate full audit on a Radeon 890M matched
 the CPU on all 96 sets of masks and contractions. The helper sees secret
 probes and must run inside the buyer's trust boundary.
 
@@ -289,29 +293,32 @@ The first pipelined RX 6750 XT run in `docs/notes/compute-adjoint.md`
 took 43.40 seconds from an empty cache through private answer replay
 and worker withdrawal. Encrypted decode occupied 3.63 seconds. The
 second protocol took 29.46 seconds through withdrawal and recovery.
-The local vault fell from 250 to 242. Earlier warm trials on that host
+The local vault fell from 250 to 242. Earlier warm trials there (`docs/notes/compute-hbox.md`)
 measured 3.30–3.33 seconds for decode and 9.02–9.23 seconds through
-collection. The two registered whole-model purchases took 271 and 275
+collection. The two registered runs in `docs/notes/market-native.md` took 271 and 275
 seconds with warm rows, from funding through acknowledgement, excluding
 withdrawal. These local observations cover different work. The fixture
 clock cannot establish that a live lease will last long enough.
 
-For a local interruption and replay, follow `docs/notes/compute-log.md`
-to set up the warm examples and Vulkan worker. Set `PRIVATE_BUYER` to
-the buyer executable, `DPW_LIVE_WORKER_BIN` to the worker and
-`DREGG_BONSAI_2B_GGUF` to the registered model. Use an existing private
+For a local interruption and replay, follow the fault suite in
+`docs/notes/native-r1.md`. Use absolute paths. Set `PRIVATE_BUYER` to
+`private_step` built with `fault-injection`, `DPW_LIVE_WORKER_BIN` to
+the Vulkan worker and `DREGG_BONSAI_2B_GGUF` to the registered model. Use an existing private
 directory for `PRIVATE_SKETCH_DIR`, and set `PRIVATE_PURCHASE` and
 `EARNED_EXIT` to the two SDK examples. From the repository root run
 
 ```sh
-swarm-build cargo test --locked -j2 -p dreggference-node --test native_r1 -- \
-  --ignored --exact native_r1_partial_first_group native_r1_terminal
+swarm-build cargo test --locked --profile dev -j2 -p dreggference-node \
+  --test native_r1 -- --ignored --test-threads=1 --exact \
+  native_r1_partial_first_group native_r1_terminal
 ```
 
-The first cuts the order at projection 23 and refunds the unpaid group
-without a saved result. The second completes a purchase yielding
-`[11751, 13]`. A fresh buyer uses its 144-byte record, separately
-retained digest and model to replay the answer without the worker. This
+The first cuts the order at projection 23. The returning buyer recovers
+all ten reserved units at timeout. The second interrupts before tick four,
+recovers that tick and checks the saved result exists, the tokens are
+`[11751, 13]` and the vault holds 242. Separately, `private_step verify`
+uses a 144-byte record, its independently retained digest, the prompt and
+model to replay the answer without the worker. This
 replays the numerical answer. To repeat the private protocol checks a
 buyer would also need its original probes and decryption state. The
 `private_step` test
