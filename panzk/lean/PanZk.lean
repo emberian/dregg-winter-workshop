@@ -612,3 +612,4 @@ import PanZk.Zkvm.TransparentHidingWireSpec
 import PanZk.Zkvm.WalletAuthorityBookSound
 
 import PanZk.Pool.CompactDarkOrder
+import PanZk.Zkvm.SolanaSquaredKvLegSound

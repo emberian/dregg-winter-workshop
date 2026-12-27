@@ -80,18 +80,18 @@ so another caller cannot overwrite an occupied slot by treating it as absent. -/
 
 #assert_std_axioms path_of_climb update tooth_kv_other_caller tooth_kv_nonempty_not_zero
 
-private def equal (a b : DW) : SemM (W .mask) := do
+def equal (a b : DW) : SemM (W .mask) := do
   let ab ← (← eqW a.a b.a) &&w (← eqW a.b b.b)
   let cd ← (← eqW a.c b.c) &&w (← eqW a.d b.d)
   ab &&w cd
 
-private def leaf (domain value z : DW) : SemM DW := do
+def leaf (domain value z : DW) : SemM DW := do
   muxD (← equal z value) z (← hashD domain value)
 
 /-- The manifest is at an even cell. It holds (count, index), padding, a
 unique salt, then up to three (caller, account, action hash) triples. The
 unselected actions are opaque here. Their own bound legs check them. -/
-private def checkTx (manifest : Wire) (tx caller account action z : DW) : SemM Unit := do
+def checkTx (manifest : Wire) (tx caller account action z : DW) : SemM Unit := do
   let (count, index) ← consReadW manifest.toConsPtr
   requireLtW index count
   requireLtW count (← constW 4#64)
@@ -122,7 +122,7 @@ private def checkTx (manifest : Wire) (tx caller account action z : DW) : SemM U
     name ← muxD active (← chainM name [who, acct]) name
   sameD tx name
 
-private def check (slots : Nat) (asset : UInt64) : RvCfgLeg.StateCheck := fun ptr len input output => do
+def check (slots : Nat) (asset : UInt64) : RvCfgLeg.StateCheck := fun ptr len input output => do
   let zero ← constW 0#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   let n := 5 * slots

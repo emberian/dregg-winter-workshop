@@ -778,7 +778,7 @@ private def constD (d : Dg) : SemM DW := do
   pure ⟨← constW d.a, ← constW d.b, ← constW d.c, ← constW d.d⟩
 
 /-- Read `count` consecutive 64-bit words starting at cell `basePtr` (2 words per cell). -/
-private def readWords (basePtr : Wire) (count : Nat) : SemM (List Wire) := do
+def readWords (basePtr : Wire) (count : Nat) : SemM (List Wire) := do
   let mut out : Array Wire := #[]
   for i in [0:(count + 1) / 2] do
     let p ← addKW basePtr (BitVec.ofNat 64 i)
@@ -843,7 +843,7 @@ theorem readSibling_bwp {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Pro
 
 #assert_std_axioms readSibling_bwp
 
-private def merkleProg : SemM Wire := do
+def merkleProg : SemM Wire := do
   let proofPtr ← arg0W
   let depth ← arg1W
   let cur : DW := dwAt 2
@@ -1149,7 +1149,7 @@ private def frameLoopProg : SemM Wire := do
 root against the advice and returns the new root. All frame and I/O checks stay shared. -/
 abbrev StateCheck := Wire → Wire → List Wire → List Wire → SemM DW
 
-private def entryProg (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
+def entryProg (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
     (check : Option StateCheck) : SemM Wire := do
   let zero ← constW 0#64
   let one ← constW 1#64
