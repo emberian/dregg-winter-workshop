@@ -90,6 +90,9 @@ pub struct FrontConfig {
     /// Who keeps the index of the explorer ([`crate::explorer`]), where the node does not pass `/explore` on to it itself.
     #[serde(default)]
     pub explorer: Option<String>,
+    /// A follower serving the live recovery file at `/exit.ssq`.
+    #[serde(default)]
+    pub follower: Option<String>,
     /// The sequencer, for provers outside: they sign for themselves, and it says who may ([`crate::config::NetworkManifest::any_prover`]).
     #[serde(default)]
     pub sequencer: Option<String>,
@@ -128,6 +131,9 @@ pub struct Also {
     /// Who keeps the index of the explorer ([`crate::explorer`]), where the node does not pass `/explore` on to it itself.
     #[serde(default)]
     pub explorer: Option<String>,
+    /// A follower serving the live recovery file at `/exit.ssq`.
+    #[serde(default)]
+    pub follower: Option<String>,
     /// The sequencer, for provers outside.
     #[serde(default)]
     pub sequencer: Option<String>,
@@ -217,6 +223,12 @@ const NOT_HERE: [(&str, &str); 32] = [
 pub const MOST: usize = 2 << 20;
 /// A ticket that is used once. Each asker has one of its own, and each that is given is gone, so it is counted as an action is.
 pub const TICKET: &str = "/ggm/ticket";
+/// Response header added to `GET /status` when the front has a configured follower serving `/exit.ssq`.
+pub const EXIT_HEADER: &str = "x-solana2-exit";
+/// Leading bytes expected of a valid `/exit.ssq` snapshot from the follower.
+pub const EXIT_MAGIC: &[u8] = crate::exit_file::MAGIC;
+/// Concurrent upstream fetches of `/exit.ssq` allowed at once.
+pub const EXIT_FETCHES: usize = 4;
 /// A reader's key for private look-ups of names, which the node works on for seconds.
 const KEY: &str = "/names/key";
 /// A turn of a wallet's port with its proof ([`crate::book::port::Call`]), and the proof of one that its devices signed, which the node works on
@@ -263,7 +275,7 @@ pub fn looks(path: &str) -> bool {
     if crate::net::note_sync::public(path, false) { return true; }
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | crate::net::blind_names::PARAMS | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/exit.ssq" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | crate::net::blind_names::PARAMS | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
@@ -918,6 +930,33 @@ mod tests {
     }
 
     #[test]
+    fn exit_file_route_is_read_only_and_config_accepts_follower() {
+        assert!(looks("/exit.ssq") && !takes("/exit.ssq") && !shows("/exit.ssq"));
+        for bad in ["/exit.ssq/", "/exit.ssq/extra", "/node/exit.ssq"] {
+            assert!(!looks(bad) && !takes(bad), "{bad}");
+        }
+        let plain: FrontConfig = toml::from_str(r#"
+bind_addr = "127.0.0.1:47931"
+web_root = "/tmp/web"
+node = "http://127.0.0.1:8080"
+"#).unwrap();
+        assert_eq!(plain.follower, None);
+        let with_follower: FrontConfig = toml::from_str(r#"
+bind_addr = "127.0.0.1:47931"
+web_root = "/tmp/web"
+node = "http://127.0.0.1:8080"
+follower = "http://127.0.0.1:18993"
+
+[[also]]
+at = "/play"
+node = "http://127.0.0.1:8081"
+follower = "http://127.0.0.1:18994"
+"#).unwrap();
+        assert_eq!(with_follower.follower.as_deref(), Some("http://127.0.0.1:18993"));
+        assert_eq!(with_follower.also[0].follower.as_deref(), Some("http://127.0.0.1:18994"));
+    }
+
+    #[test]
     fn relay_shares_by_egress_and_holds_improvement_permits() {
         let limits = RelayLimits::default();
         let a = "192.0.2.1".parse().unwrap();
@@ -1196,7 +1235,7 @@ mod tests {
             async move { passed(status, b.into()) }
         }));
         let front = async |faucet: &str| {
-            let a = Also { at: String::new(), web_root: None, node: "http://127.0.0.1:9".into(), others: vec![], faucet: Some(faucet.into()), solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+            let a = Also { at: String::new(), web_root: None, node: "http://127.0.0.1:9".into(), others: vec![], faucet: Some(faucet.into()), solana: None, explorer: None, follower: None, sequencer: None, limits: Limits::default() };
             let (running, stop) = watch::channel(false);
             let front = Arc::new(Front::new(&a, &[ours], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
             let site = Arc::new(Site { apps: vec![], networks: vec![(String::new(), front)], origin: None });
@@ -1246,7 +1285,7 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let ours = IpAddr::from([127, 0, 0, 1]);
         // Nobody listens there: a request that is let through is answered with 502.
-        let a = Also { at: String::new(), web_root: None, node: "http://127.0.0.1:9".into(), others: vec![], faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+        let a = Also { at: String::new(), web_root: None, node: "http://127.0.0.1:9".into(), others: vec![], faucet: None, solana: None, explorer: None, follower: None, sequencer: None, limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let front = Arc::new(Front::new(&a, &[ours], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
         let site = Arc::new(Site { apps: vec![], networks: vec![(String::new(), front.clone())], origin: None });
@@ -1305,7 +1344,7 @@ mod tests {
             let n = given.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move { passed(StatusCode::OK, n.to_string().into()) }
         }));
-        let a = Also { at: String::new(), web_root: None, node: format!("http://{at}"), others: vec![], faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+        let a = Also { at: String::new(), web_root: None, node: format!("http://{at}"), others: vec![], faucet: None, solana: None, explorer: None, follower: None, sequencer: None, limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let front = Front::new(&a, &[], reqwest::Client::builder().no_proxy().build().unwrap(), stop);
         let both = async |path: &str| {

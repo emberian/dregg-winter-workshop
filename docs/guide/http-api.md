@@ -16,10 +16,11 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /manifest` | yes | The network's manifest: the vault, the committee with its registrations, the genesis ledger. Every command with `--manifest` or `--network` takes the front's address in place of a file, and `solana-squared manifest --manifest https://<host>/node --out network.toml` keeps a copy |
 | `GET /networks` | the front itself, without `/node` | The networks of the site: `[{at, network}]`, where `network` is the answer of `GET /network` there |
 | `GET /state` | yes | The last batch's header with its certificate and a sample of its data. With a pool also the notes' account, the pool, the offers that wait (`window`: `{intent, until}`, and `shut` with the reason where no batch pays that offer any more) and the last clearing |
-| `GET /status` | yes | How the node stands: [fields](#status) |
+| `GET /status` | yes | How the node stands: [fields](#status). When the front configures `follower`, it adds `X-Solana2-Exit: 1` (exposed via `Access-Control-Expose-Headers`) |
 | `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An Ed25519 key or a program signs for that slot alone, so ask right before. A one-time key signs for the last slot that its signature is good in, some slots after this one ([`auth_hex`](#one-time-signatures)) |
 | `GET /health` | yes | The process runs |
 | `GET /light/notes?leaves=<n>&spent=<n>&records=<n>` | yes | The public history of the account of private notes, without that much of each list: with it an owner takes a note out of [a frozen vault](monitoring.md#the-end-of-a-vault) |
+| `GET /exit.ssq` | yes | The last settled ledger and private-note history as one binary file (`SSQEND01`, `application/octet-stream`, up to 32 MiB) from the configured follower; `503` while catching up or busy, `502` if unreachable, unexpected or too large, `404` when the front configures no `follower` |
 | `GET /light/batch/<number>` | yes | One batch with all of its published data |
 | `GET /explore` | yes | The index of the [explorer](operating.md#an-explorer): the newest 50 batches, each with what it did and how it settled, and totals. 404 where nobody keeps one |
 | `GET /explore/batches/<number>`, `/explore/batch/<number>` | yes | The 50 batches before that one; and one batch with every transaction on Solana that wrote, checked and settled its proof, the deposits it took in and the payouts of its withdrawals |

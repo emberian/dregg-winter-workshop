@@ -74,7 +74,7 @@ mod tests {
             let target = req.uri().path_and_query().unwrap();
             reply(StatusCode::OK, format!("{} {target}", req.method()).into_bytes(), false)
         }));
-        let a = Also { at: String::new(), web_root: None, node: to.clone(), others: vec![], faucet: None, solana: None, explorer: None, sequencer: Some(to), limits: Limits::default() };
+        let a = Also { at: String::new(), web_root: None, node: to.clone(), others: vec![], faucet: None, solana: None, explorer: None, follower: None, sequencer: Some(to), limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
         let mounts = ["", "/play", "/nodewest", "/nodes"];
@@ -227,7 +227,7 @@ mod tests {
             "<!doctype html><html><head><meta property=\"og:title\" content=\"Old\"><title>Solana²</title><link rel=\"icon\" href=\"./solana2.svg\"><link rel=\"stylesheet\" href=\"./assets/main.css\"></head><body><div id=\"app\"></div><script type=\"module\" src=\"./assets/main.js\"></script></body></html>",
         )
         .unwrap();
-        let a = Also { at: String::new(), web_root: None, node: format!("http://{node_addr}"), others: vec![], faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+        let a = Also { at: String::new(), web_root: None, node: format!("http://{node_addr}"), others: vec![], faucet: None, solana: None, explorer: None, follower: None, sequencer: None, limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let front = Arc::new(Front::new(&a, &[], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
         let site = Arc::new(Site { apps: vec![(String::new(), Arc::new(site(dir.path()).unwrap()))], networks: vec![(String::new(), front.clone())], origin: None });
@@ -282,5 +282,267 @@ mod tests {
         let html = page(get(placed, "/studio/0".into()).await.2);
         assert!(html.contains(&format!("property=\"og:image\" content=\"https://solana2.example/studio/{}.png\"", shown.content_id)));
         assert!(html.contains(&format!("property=\"og:url\" content=\"https://solana2.example/studio/{}\"", shown.content_id)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exit_file_proxies_follower_binary_errors_offline_and_signals_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        #[derive(Clone)]
+        enum Mode {
+            CatchingUp,
+            Ready(Bytes),
+            BadMagic,
+            Html,
+            NoContentType,
+            Redirect(String),
+        }
+        let ours = IpAddr::from([127, 0, 0, 1]);
+        let node_exit_hits = Arc::new(AtomicUsize::new(0));
+        let node_metrics_hits = Arc::new(AtomicUsize::new(0));
+        let node = TcpListener::bind((ours, 0)).await.unwrap();
+        let node_port = node.local_addr().unwrap().port();
+        let node_url = format!("http://127.0.0.1:{node_port}");
+        let (eh, mh) = (node_exit_hits.clone(), node_metrics_hits.clone());
+        tokio::spawn(listen(node, 16, move |_, req| {
+            let (eh, mh) = (eh.clone(), mh.clone());
+            async move {
+                match req.uri().path() {
+                    "/status" => passed(StatusCode::OK, Bytes::from_static(br#"{"ok":{"role":"light"}}"#)),
+                    "/exit.ssq" => {
+                        eh.fetch_add(1, Ordering::SeqCst);
+                        refuse(StatusCode::NOT_FOUND, "not here")
+                    }
+                    "/metrics" => {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        passed(StatusCode::OK, Bytes::from_static(b"secret_metrics 1\n"))
+                    }
+                    _ => refuse(StatusCode::NOT_FOUND, "not here"),
+                }
+            }
+        }));
+
+        let mode = Arc::new(Mutex::new(Mode::CatchingUp));
+        let (gate_tx, gate_rx) = watch::channel(true);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let follower = TcpListener::bind((ours, 0)).await.unwrap();
+        let follower_port = follower.local_addr().unwrap().port();
+        let follower_url = format!("http://127.0.0.1:{follower_port}");
+        let (mode_srv, inf_srv, max_srv) = (mode.clone(), in_flight.clone(), max_in_flight.clone());
+        let follower_task = tokio::spawn(listen(follower, 16, move |_, req| {
+            let (m, mut rx, inf, max) = (
+                mode_srv.lock().unwrap().clone(),
+                gate_rx.clone(),
+                inf_srv.clone(),
+                max_srv.clone(),
+            );
+            async move {
+                if req.uri().path() != "/exit.ssq" {
+                    return refuse(StatusCode::NOT_FOUND, "not here");
+                }
+                let now = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                max.fetch_max(now, Ordering::SeqCst);
+                let _ = rx.wait_for(|&open| open).await;
+                inf.fetch_sub(1, Ordering::SeqCst);
+                let mut r = match m {
+                    Mode::CatchingUp => refuse(StatusCode::SERVICE_UNAVAILABLE, "waiting for batch 7"),
+                    Mode::Ready(body) => {
+                        let mut r = reply(StatusCode::OK, Vec::new(), true);
+                        *r.body_mut() = Full::new(body);
+                        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+                        r
+                    }
+                    Mode::BadMagic => {
+                        let mut r = reply(StatusCode::OK, b"NOTMAGIC".to_vec(), true);
+                        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+                        r
+                    }
+                    Mode::Html => {
+                        let mut r = reply(StatusCode::OK, b"<html><script>alert(1)</script></html>".to_vec(), true);
+                        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+                        r
+                    }
+                    Mode::NoContentType => {
+                        let mut r = reply(StatusCode::OK, b"SSQEND01".to_vec(), true);
+                        r.headers_mut().remove(header::CONTENT_TYPE);
+                        r
+                    }
+                    Mode::Redirect(to) => {
+                        let mut r = reply(StatusCode::FOUND, Vec::new(), true);
+                        r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&to).unwrap());
+                        r
+                    }
+                };
+                // Close after each response so stopping the follower deterministically breaks the next TCP connect.
+                r.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+                r
+            }
+        }));
+
+        // Raw upstream listener for oversize checks: both Content-Length > MOST_ANSWER and chunked overrun.
+        let oversize_chunked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let oversize_listener = TcpListener::bind((ours, 0)).await.unwrap();
+        let oversize_port = oversize_listener.local_addr().unwrap().port();
+        let oversize_url = format!("http://127.0.0.1:{oversize_port}");
+        let oc = oversize_chunked.clone();
+        tokio::spawn(async move {
+            let one_mb = vec![b'x'; 1 << 20];
+            while let Ok((mut s, _)) = oversize_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = s.read(&mut req_buf).await;
+                if oc.load(Ordering::SeqCst) {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+                    let chunk_hdr = format!("{:x}\r\n", one_mb.len());
+                    for _ in 0..=(MOST_ANSWER >> 20) {
+                        if s.write_all(chunk_hdr.as_bytes()).await.is_err()
+                            || s.write_all(&one_mb).await.is_err()
+                            || s.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = s.write_all(b"0\r\n\r\n").await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        MOST_ANSWER + 1
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                }
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let (_running, stop) = watch::channel(false);
+        let with_follower = Also {
+            at: String::new(),
+            web_root: None,
+            node: node_url.clone(),
+            others: vec![],
+            faucet: None,
+            solana: None,
+            explorer: None,
+            follower: Some(follower_url.clone()),
+            sequencer: None,
+            limits: Limits::default(),
+        };
+        let mounted = Also { at: "/play".into(), ..with_follower.clone() };
+        let tight = Also { at: "/tight".into(), limits: Limits { looks: 1, ..Limits::default() }, ..with_follower.clone() };
+        let plain = Also { at: "/plain".into(), follower: None, ..with_follower.clone() };
+        let big = Also { at: "/big".into(), follower: Some(oversize_url), ..with_follower.clone() };
+
+        // Landlock port derivation includes every configured follower's port.
+        let ports = landlock_ports(&[with_follower.clone(), mounted.clone(), tight.clone(), plain.clone(), big.clone()]).unwrap();
+        assert!(ports.contains(&node_port) && ports.contains(&follower_port) && ports.contains(&oversize_port), "{ports:?}");
+
+        let networks = vec![
+            (String::new(), Arc::new(Front::new(&with_follower, &[], http.clone(), stop.clone()))),
+            ("/play".into(), Arc::new(Front::new(&mounted, &[], http.clone(), stop.clone()))),
+            ("/tight".into(), Arc::new(Front::new(&tight, &[], http.clone(), stop.clone()))),
+            ("/plain".into(), Arc::new(Front::new(&plain, &[], http.clone(), stop.clone()))),
+            ("/big".into(), Arc::new(Front::new(&big, &[], http.clone(), stop))),
+        ];
+        let site = Arc::new(Site { apps: vec![], networks, origin: None });
+        let listener = TcpListener::bind((ours, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(listen(listener, 32, move |from, req| site.clone().serve(from, req)));
+
+        // `/status` advertises `X-Solana2-Exit: 1` (exposed to cross-origin browsers) on both root and placed mounts with a follower, and omits it without one.
+        for path in ["/node/status", "/play/node/status"] {
+            let r = http.get(format!("http://{addr}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            assert_eq!(r.headers().get(EXIT_HEADER).and_then(|v| v.to_str().ok()), Some("1"), "{path}");
+            assert_eq!(r.headers().get(header::ACCESS_CONTROL_EXPOSE_HEADERS).and_then(|v| v.to_str().ok()), Some("X-Solana2-Exit"), "{path}");
+        }
+        let r = http.get(format!("http://{addr}/plain/node/status")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(r.headers().get(EXIT_HEADER).is_none());
+        assert!(r.headers().get(header::ACCESS_CONTROL_EXPOSE_HEADERS).is_none());
+
+        // Without a configured follower, `/exit.ssq` answers 404 directly without calling `node`.
+        assert_eq!(http.get(format!("http://{addr}/plain/node/exit.ssq")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(node_exit_hits.load(Ordering::SeqCst), 0);
+
+        // 503 JSON while the follower is catching up.
+        let r = http.get(format!("http://{addr}/node/exit.ssq")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/json"));
+        assert_eq!(r.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert_eq!(r.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()), Some("nosniff"));
+        assert_eq!(r.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()), Some("*"));
+        let err_body = r.text().await.unwrap();
+        assert!(err_body.contains("waiting for batch 7"), "{err_body}");
+
+        // 200 raw binary once ready (including non-UTF-8 bytes), on both root and placed mount, sandboxed and uncached.
+        let snapshot = Bytes::from_static(b"SSQEND01\x00\xff\x01\x02payload");
+        *mode.lock().unwrap() = Mode::Ready(snapshot.clone());
+        for path in ["/node/exit.ssq", "/play/node/exit.ssq"] {
+            let r = http.get(format!("http://{addr}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            assert_eq!(r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/octet-stream"), "{path}");
+            assert_eq!(r.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-store"), "{path}");
+            assert_eq!(r.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()), Some("nosniff"), "{path}");
+            assert_eq!(r.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()), Some("sandbox"), "{path}");
+            assert_eq!(r.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()), Some("*"), "{path}");
+            assert_eq!(r.bytes().await.unwrap(), snapshot, "{path}");
+        }
+
+        // Back-to-back requests past `limits.looks = 1` are rate-limited with 429.
+        assert_eq!(http.get(format!("http://{addr}/tight/node/exit.ssq")).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(http.get(format!("http://{addr}/tight/node/exit.ssq")).send().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Concurrent burst > EXIT_FETCHES queues cleanly (never > EXIT_FETCHES upstream at once) and all callers succeed.
+        max_in_flight.store(0, Ordering::SeqCst);
+        let _ = gate_tx.send(false);
+        let burst: Vec<_> = (0..EXIT_FETCHES + 2)
+            .map(|_| {
+                let c = http.clone();
+                let u = format!("http://{addr}/node/exit.ssq");
+                tokio::spawn(async move { c.get(u).send().await.unwrap().status() })
+            })
+            .collect();
+        while in_flight.load(Ordering::SeqCst) < EXIT_FETCHES {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), EXIT_FETCHES);
+        let _ = gate_tx.send(true);
+        for task in burst {
+            assert_eq!(task.await.unwrap(), StatusCode::OK);
+        }
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), EXIT_FETCHES);
+
+        // Non-binary HTML, wrong magic, missing Content-Type, and 302 redirects are all refused as 502 JSON (no XSS, no SSRF).
+        for bad in [Mode::BadMagic, Mode::Html, Mode::NoContentType, Mode::Redirect(format!("{node_url}/metrics"))] {
+            *mode.lock().unwrap() = bad;
+            let r = http.get(format!("http://{addr}/node/exit.ssq")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/json"));
+        }
+        assert_eq!(node_metrics_hits.load(Ordering::SeqCst), 0, "redirects from follower must never be followed");
+
+        // Oversize responses are refused by Content-Length and by chunked overrun with a clear message.
+        for chunked in [false, true] {
+            oversize_chunked.store(chunked, Ordering::SeqCst);
+            let r = http.get(format!("http://{addr}/big/node/exit.ssq")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "chunked={chunked}");
+            let body = r.text().await.unwrap();
+            assert!(body.contains("too large"), "chunked={chunked}: {body}");
+        }
+
+        // Write method refused.
+        assert_eq!(http.post(format!("http://{addr}/node/exit.ssq")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        // Stopping the follower immediately produces 502 JSON: the front never caches a stale snapshot.
+        *mode.lock().unwrap() = Mode::Ready(snapshot);
+        assert_eq!(http.get(format!("http://{addr}/node/exit.ssq")).send().await.unwrap().status(), StatusCode::OK);
+        follower_task.abort();
+        let _ = follower_task.await;
+        let r = http.get(format!("http://{addr}/node/exit.ssq")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/json"));
+        assert!(r.text().await.unwrap().contains(NOBODY));
     }
 }

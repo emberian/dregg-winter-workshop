@@ -398,6 +398,7 @@ node = "http://127.0.0.1:<port of the light client>"
 others = ["http://127.0.0.1:<port of the sequencer>"]       # asked while `node` is away: every producer, and other light clients
 faucet = "http://127.0.0.1:<port of the faucet>"
 explorer = "http://127.0.0.1:<port of the explorer>"
+follower = "http://127.0.0.1:<port of the follower>"        # optional: serves `/exit.ssq` for frozen-vault recovery
 sequencer = "http://127.0.0.1:<port of the sequencer>"     # for provers outside
 behind = ["<address of the proxy that ends TLS, as the front sees it>"]
 
@@ -418,14 +419,14 @@ all_sockets = 500
 ```
 
 * **Name your proxy in `behind`, and nothing else.** The front takes the last address in `X-Forwarded-For`, and only from a connection of an address listed there. Without it every visitor shares the proxy's limits. An IPv6 visitor is counted by its /64, and the actions and payments of a whole /48 are those of four visitors.
-* `node`, `others`, `faucet`, `explorer` and `sequencer` need an IP address and a port. A confined process can look up no name.
+* `node`, `others`, `faucet`, `explorer`, `follower` and `sequencer` need an IP address and a port. A confined process can look up no name.
 * **When a node is away.** The front looks at `node` and at each of `others` twice a second. While `node` does not answer, is not ready, or shows fewer batches than a visitor was already shown, the next one in the list is asked. So any one of them may stop or be restarted, and the site goes on. Without `others` the site is away whenever `node` is.
   * An action that found nobody goes to the next. One that a node had and did not answer goes to the next, byte for byte, only if the ledger takes it once: a payment, a change of key, a shield, a new account, a sealed envelope, an exit, a renewal or a merge of notes, a private order without a keeper's opening, and its collection. If that one refuses it, or if it is anything else, its sender hears [`it may have run`](http-api.md#act) and never that it was refused.
   * **What the others see.** They get what visitors ask and send as `node` does, and like it no visitor's address. Name only nodes that you would name as `node`. A quote, an order with its opening for a keeper, private look-ups of names, and what the issuer of credentials does go to `node` alone, which gives the order and its opening to every producer where there are many, and wait until it is back. A wallet checks what the others say as it checks what `node` says.
   * A producer keeps the last 64 batches, and no letters to names or proofs of studio pieces. While every light client is away, older batches and those are not to be had.
   * The light client finds the producers in `network.toml` and does the same with them. That needs no setting.
   * Provers outside and members who are not the operator still come by `sequencer` alone.
-* **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes `others`, a `faucet`, a `solana`, a `web_root` and `[also.limits]` of its own. Its page is at `/<a word>/` and its node at `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. A wallet signs what the nodes of its own commit take: a network whose nodes are of another commit than the first one's has the web app of that commit in its `web_root`. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: the shielded token faucet is distinct from the service that funds a public account.
+* **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes `others`, a `faucet`, a `solana`, a `follower`, a `web_root` and `[also.limits]` of its own. Its page is at `/<a word>/` and its node at `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. A wallet signs what the nodes of its own commit take: a network whose nodes are of another commit than the first one's has the web app of that commit in its `web_root`. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: the shielded token faucet is distinct from the service that funds a public account.
 * The web app is read once, at the start. A new build is a new directory and a restart.
 * **The proxy before it** ends TLS, passes WebSockets and says who asks. Allow more than 16 MiB for request bodies so that an Agile verifier change can carry both certificates through `/improve`. For Caddy, use a limit of 18 MB.
 

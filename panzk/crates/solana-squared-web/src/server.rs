@@ -86,14 +86,18 @@ struct Front {
     faucet: Option<String>,
     solana: Option<String>,
     explorer: Option<String>,
+    follower: Option<String>,
     sequencer: Option<String>,
     behind: Vec<IpAddr>,
     limits: Limits,
     http: reqwest::Client,
+    /// Client with redirects disabled for `/exit.ssq` so a follower cannot redirect to internal ports.
+    exit_http: reqwest::Client,
     known: Mutex<Known>,
     kept: Mutex<HashMap<String, (Instant, Kept)>>,
     studio_pngs: Mutex<HashMap<String, Bytes>>,
     improving: Arc<Semaphore>,
+    exit_fetches: Arc<Semaphore>,
     events: broadcast::Sender<WsEvent>,
     stop: watch::Receiver<bool>,
 }
@@ -142,14 +146,22 @@ impl Front {
             faucet: a.faucet.clone(),
             solana: a.solana.clone(),
             explorer: a.explorer.clone(),
+            follower: a.follower.clone(),
             sequencer: a.sequencer.clone(),
             behind: behind.to_vec(),
             limits: a.limits,
             http,
+            exit_http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("exit http client"),
             known: Mutex::default(),
             kept: Mutex::default(),
             studio_pngs: Mutex::default(),
             improving: Arc::new(Semaphore::new(IMPROVEMENTS)),
+            exit_fetches: Arc::new(Semaphore::new(EXIT_FETCHES)),
             events: broadcast::channel(256).0,
             stop,
         }
@@ -187,6 +199,68 @@ impl Front {
         // For `/swap`, `elsewhere` already verified `!opened(&body)`; avoid reparsing multi-MB proofs.
         let same = body.clone();
         self.nodes.act(path, body, wait, || path == "/swap" || runs_once(path, &same)).await
+    }
+
+    /// Forward the live recovery file (`SSQEND01`, `application/octet-stream`) directly from the configured follower without JSON wrapping or stale caching.
+    async fn exit_file(&self) -> Reply {
+        let Some(at) = &self.follower else {
+            return refuse(StatusCode::NOT_FOUND, "no follower is configured here");
+        };
+        let Ok(Ok(_permit)) = tokio::time::timeout(LOOK, self.exit_fetches.acquire()).await else {
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "too many recovery downloads at once");
+        };
+        let mut r = match self.exit_http.get(format!("{at}/exit.ssq")).timeout(LOOK).send().await {
+            Ok(r) => r,
+            Err(e) if e.is_connect() => return refuse(StatusCode::BAD_GATEWAY, NOBODY),
+            Err(_) => return refuse(StatusCode::BAD_GATEWAY, "the follower does not answer"),
+        };
+        let status = r.status();
+        let octet = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| {
+            ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/octet-stream")
+        });
+        if status == StatusCode::OK && octet {
+            if r.content_length().is_some_and(|n| n > MOST_ANSWER as u64) {
+                return refuse(StatusCode::BAD_GATEWAY, "the follower's exit file is too large");
+            }
+            let mut out = Vec::with_capacity(r.content_length().map_or(0, |n| (n as usize).min(1 << 20)));
+            loop {
+                match r.chunk().await {
+                    Ok(Some(c)) if c.len() <= MOST_ANSWER.saturating_sub(out.len()) => out.extend_from_slice(&c),
+                    Ok(Some(_)) => return refuse(StatusCode::BAD_GATEWAY, "the follower's exit file is too large"),
+                    Ok(None) => break,
+                    Err(_) => return refuse(StatusCode::BAD_GATEWAY, "the follower's answer broke off"),
+                }
+            }
+            if !out.starts_with(EXIT_MAGIC) {
+                let mut res = refuse(StatusCode::BAD_GATEWAY, "the follower sent an unexpected answer");
+                res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+                return res;
+            }
+            let mut res = reply(StatusCode::OK, out, true);
+            res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
+            return res;
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            let mut err_buf = Vec::new();
+            while let Ok(Some(c)) = r.chunk().await {
+                if c.len() > 8_192usize.saturating_sub(err_buf.len()) {
+                    break;
+                }
+                err_buf.extend_from_slice(&c);
+            }
+            let why = serde_json::from_slice::<serde_json::Value>(&err_buf)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+                .filter(|s| !s.is_empty() && s.len() <= 512);
+            let mut res = refuse(StatusCode::SERVICE_UNAVAILABLE, why.as_deref().unwrap_or("the follower is catching up"));
+            res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            return res;
+        }
+        let mut res = refuse(StatusCode::BAD_GATEWAY, "the follower sent an unexpected answer");
+        res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        res
     }
 
     /// A look, asked of the node once for all who want it within [`FRESH`].
@@ -336,9 +410,20 @@ impl Front {
                 Ok(()) => self.listen(who, &mut req),
                 Err(r) => r,
             },
+            Method::GET if path == "/exit.ssq" => match self.admit(who, What::Look) {
+                Ok(()) => self.exit_file().await,
+                Err(r) => r,
+            },
             Method::GET if looks(path) => match self.admit(who, if path == TICKET { What::Ticket } else { What::Look }) {
                 Ok(()) => match asked_for(path, req.uri().query()) {
-                    Some(of) => self.look(&of).await,
+                    Some(of) => {
+                        let mut r = self.look(&of).await;
+                        if path == "/status" && self.follower.is_some() {
+                            r.headers_mut().insert(HeaderName::from_static(EXIT_HEADER), HeaderValue::from_static("1"));
+                            r.headers_mut().insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("X-Solana2-Exit"));
+                        }
+                        r
+                    }
                     None if path == TICKET => refuse(StatusCode::BAD_REQUEST, "owner=<32 bytes in hex>: a ticket is given to a key that its sender made for it alone"),
                     None => refuse(StatusCode::BAD_REQUEST, "from=<epoch>&to=<epoch>"),
                 },
@@ -547,11 +632,11 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         let u = u.trim_end_matches('/').to_string();
         if u.starts_with("http://") { Ok(u) } else { Err(format!("{u}: a node on this machine or its private network, as http://<host>:<port>")) }
     };
-    let mut also = vec![Also { at: String::new(), web_root: None, node: c.node, others: c.others, faucet: c.faucet, solana: c.solana, explorer: c.explorer, sequencer: c.sequencer, limits: c.limits }];
+    let mut also = vec![Also { at: String::new(), web_root: None, node: c.node, others: c.others, faucet: c.faucet, solana: c.solana, explorer: c.explorer, follower: c.follower, sequencer: c.sequencer, limits: c.limits }];
     also.extend(c.also);
     for (n, a) in also.iter_mut().enumerate() {
         a.node = plain(&a.node)?;
-        for u in a.others.iter_mut().chain(&mut a.faucet).chain(&mut a.solana).chain(&mut a.explorer).chain(&mut a.sequencer) {
+        for u in a.others.iter_mut().chain(&mut a.faucet).chain(&mut a.solana).chain(&mut a.explorer).chain(&mut a.follower).chain(&mut a.sequencer) {
             *u = plain(u)?;
         }
         let name = a.at.strip_prefix('/').unwrap_or("");
@@ -562,7 +647,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     if also.iter().enumerate().any(|(n, a)| also[..n].iter().any(|b| b.at == a.at)) {
         return Err("two networks at one place".into());
     }
-    let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.others).chain(&a.faucet).chain(&a.solana).chain(&a.explorer).chain(&a.sequencer)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
+    let ports = landlock_ports(&also)?;
     let confines = crate::confine::confines();
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
@@ -582,7 +667,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         eprintln!("not confined, for this system has no Landlock 4 (Linux 6.7): it serves this machine alone");
     }
     eprintln!("serving {} files and {} at http://{}", apps.iter().map(|(_, a)| a.len()).sum::<usize>(), also.iter().map(|a| a.node.as_str()).collect::<Vec<_>>().join(" and "), c.bind_addr);
-    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
+    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
     let sockets: usize = also.iter().map(|a| 2 * a.limits.all_sockets).sum();
     let networks = also.into_iter().map(|a| {
         let front = Front::new(&a, &c.behind, http.clone(), stop.clone());
@@ -601,6 +686,14 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         listen_to_each(listener, ROOM + sockets, each, move |from, req| site.clone().serve(from, req)).await;
         Ok(())
     })
+}
+
+/// Every TCP port that the confined front may connect to.
+fn landlock_ports(also: &[Also]) -> Result<Vec<u16>, String> {
+    also.iter()
+        .flat_map(|a| std::iter::once(&a.node).chain(&a.others).chain(&a.faucet).chain(&a.solana).chain(&a.explorer).chain(&a.follower).chain(&a.sequencer))
+        .map(|u| at(u).map(|a| a.port()))
+        .collect()
 }
 
 /// The address in a URL of the configuration: numbers, since a confined process can look up no name.
