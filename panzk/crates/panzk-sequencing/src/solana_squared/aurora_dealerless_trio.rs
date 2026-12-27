@@ -22,10 +22,19 @@
 //!     `[0, Q1)` (`TV = 0`, zero modular wraparound).
 //!   - Final additive shares stored in `ZeroLeakSeatPrep` are zero-sum re-randomized from
 //!     independent pairwise streams so no party learns any other party's additive share.
+//! - **Point-to-point reshares**: a Round-1 or Round-2 reshare from party `p` completes party
+//!   `p + 1`'s RSS views and must reach `p + 1` alone. Party `p - 1` already holds the two other
+//!   components of every value reshared, so a copy reaching it reveals `Δ`, both `α` keys and every
+//!   triple. [`TrioMsg::recipient_view`] says what each party may receive; [`DealerlessTrioParty::step`]
+//!   refuses a reshare addressed to someone else.
+//! - **Fresh challenge coins**: each party's coin is drawn from the operating system per run, so
+//!   a run restarted with the same seeds and slot does not repeat challenges a cheating party saw in
+//!   the aborted run. The emitted stock does not depend on the coins.
 
 #![forbid(unsafe_code)]
 
 use dsig_field::keccak::TurboShake256;
+use dsig_field::rng::XofRng;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::flow_curve::{FLOW_TICKS, FlowError, Q1, add_mod, mul_mod, sub_mod};
@@ -651,6 +660,27 @@ pub enum TrioMsg {
     RangeMacReveal { from_pos: u8, sigma: u128 },
 }
 
+impl TrioMsg {
+    /// What party `to` may receive of this message. Round-1 reshares go to their addressee only;
+    /// a Round-2 message goes whole to its addressee and to everyone else as its coin commitment
+    /// alone; every later message is a broadcast.
+    pub fn recipient_view(&self, to: usize) -> Option<TrioMsg> {
+        match self {
+            TrioMsg::Round1(r) => (usize::from(r.to_pos) == to).then(|| self.clone()),
+            TrioMsg::Round2(r) if usize::from(r.to_pos) == to => Some(self.clone()),
+            TrioMsg::Round2(r) => Some(TrioMsg::Round2(TrioRound2Msg {
+                from_pos: r.from_pos,
+                to_pos: r.to_pos,
+                dabit_p2: Vec::new(),
+                dabit_mx1: Vec::new(),
+                mr2_q1: [0; 2],
+                coin_commit: r.coin_commit,
+            })),
+            _ => Some(self.clone()),
+        }
+    }
+}
+
 /// Output of one step of [`DealerlessTrioParty::step`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrioStep {
@@ -938,6 +968,7 @@ impl DealerlessTrioParty {
         cfg: DealerlessTrioConfig,
     ) -> Result<Self, FlowError> {
         if !(roster[0] < roster[1] && roster[1] < roster[2])
+            || seed_right == seed_left
             || cfg.n_and_p1 > MAX_PHASE1_AND_GATES * 2
             || cfg.n_and_p2 > MAX_PHASE2_AND_GATES * 2
         {
@@ -1152,8 +1183,7 @@ impl DealerlessTrioParty {
 
     /// Round 2: absorb Round-1 reshare from `(pos + 2) % 3`, compute daBit Step-2 reshare
     /// `P_{2, d} = X_{1, d} · B_{2, d}` + `M_{X1, d}` (`p → p+1`), and commit to this party's
-    /// private coin contribution `H(coin_p)` (unbiased because `seed_right` and `seed_left` are
-    /// each missing from one peer).
+    /// coin `H(coin_p)`, drawn fresh from the operating system for this run.
     pub fn round2_dabit_lift_and_commit(
         &mut self,
         r1_from_prev: &TrioRound1Msg,
@@ -1232,15 +1262,19 @@ impl DealerlessTrioParty {
             self.mr2_q1_rl[k] = (mr, 0);
         }
 
-        // Private coin derived from BOTH local seeds (unknown to every single peer!).
+        // A coin derived from the seeds alone would repeat on a run restarted with the same seeds
+        // and slot, handing a cheating party (who saw it revealed in the aborted run) every
+        // challenge before it commits its reshares; it then passes the sacrifice with corrupted
+        // triples (a subset of `ψ^i` summing to zero exists once there are more than 256 triples).
+        let mut fresh = Zeroizing::new([0u8; 32]);
+        XofRng::from_os().map_err(|_| FlowError::InvalidParameters)?.fill(&mut *fresh);
         let coin = hash_bytes(
-            b"ssq/aurora-trio/coin/v1",
+            b"ssq/aurora-trio/coin/v2",
             &[
                 &[self.pos as u8],
                 &self.seat.to_le_bytes(),
                 &self.cfg.slot_idx.to_le_bytes(),
-                &*self.seed_right,
-                &*self.seed_left,
+                &*fresh,
             ],
         );
         *self.own_coin = coin;
@@ -1690,13 +1724,22 @@ impl DealerlessTrioParty {
             }
             PartyPhase::AwaitRound1 => {
                 let prev = (self.pos + 2) % 3;
-                let msg = incoming
-                    .iter()
-                    .find_map(|m| match m {
-                        TrioMsg::Round1(r) if usize::from(r.from_pos) == prev => Some(r),
-                        _ => None,
-                    })
-                    .ok_or(FlowError::MalformedWireBytes)?;
+                let mut msg = None;
+                for m in incoming {
+                    match m {
+                        // Every Round-1 message is a reshare: one addressed elsewhere means the
+                        // transport broke confidentiality, so stop rather than go on.
+                        TrioMsg::Round1(r)
+                            if usize::from(r.to_pos) == self.pos
+                                && usize::from(r.from_pos) == prev
+                                && msg.is_none() =>
+                        {
+                            msg = Some(r);
+                        }
+                        _ => return Err(FlowError::MalformedWireBytes),
+                    }
+                }
+                let msg = msg.ok_or(FlowError::MalformedWireBytes)?;
                 self.phase = PartyPhase::AwaitRound1;
                 Ok(TrioStep::Send(TrioMsg::Round2(self.round2_dabit_lift_and_commit(msg)?)))
             }
@@ -1706,16 +1749,25 @@ impl DealerlessTrioParty {
                 let mut commits = [[0u8; 32]; 3];
                 let mut seen = [false; 3];
                 for m in incoming {
-                    if let TrioMsg::Round2(r) = m {
-                        let fp = usize::from(r.from_pos);
-                        if fp >= 3 || seen[fp] {
+                    let TrioMsg::Round2(r) = m else {
+                        return Err(FlowError::MalformedWireBytes);
+                    };
+                    let fp = usize::from(r.from_pos);
+                    if fp >= 3 || seen[fp] {
+                        return Err(FlowError::MalformedWireBytes);
+                    }
+                    let carries_reshare =
+                        !r.dabit_p2.is_empty() || !r.dabit_mx1.is_empty() || r.mr2_q1 != [0; 2];
+                    if usize::from(r.to_pos) != self.pos && carries_reshare {
+                        return Err(FlowError::MalformedWireBytes);
+                    }
+                    seen[fp] = true;
+                    commits[fp] = r.coin_commit;
+                    if fp == prev {
+                        if usize::from(r.to_pos) != self.pos {
                             return Err(FlowError::MalformedWireBytes);
                         }
-                        seen[fp] = true;
-                        commits[fp] = r.coin_commit;
-                        if fp == prev {
-                            prev_msg = Some(r);
-                        }
+                        prev_msg = Some(r);
                     }
                 }
                 if !seen.iter().all(|&s| s) {
@@ -1729,13 +1781,14 @@ impl DealerlessTrioParty {
             PartyPhase::AwaitRound3 => {
                 let mut msgs: [Option<TrioRound3Msg>; 3] = [None, None, None];
                 for m in incoming {
-                    if let TrioMsg::Round3(r) = m {
-                        let fp = usize::from(r.from_pos);
-                        if fp >= 3 || msgs[fp].is_some() {
-                            return Err(FlowError::MalformedWireBytes);
-                        }
-                        msgs[fp] = Some(r.clone());
+                    let TrioMsg::Round3(r) = m else {
+                        return Err(FlowError::MalformedWireBytes);
+                    };
+                    let fp = usize::from(r.from_pos);
+                    if fp >= 3 || msgs[fp].is_some() {
+                        return Err(FlowError::MalformedWireBytes);
                     }
+                    msgs[fp] = Some(r.clone());
                 }
                 let arr = [
                     msgs[0].take().ok_or(FlowError::MalformedWireBytes)?,
@@ -1750,13 +1803,14 @@ impl DealerlessTrioParty {
             PartyPhase::AwaitRound4 => {
                 let mut msgs: [Option<TrioRound4Msg>; 3] = [None, None, None];
                 for m in incoming {
-                    if let TrioMsg::Round4(r) = m {
-                        let fp = usize::from(r.from_pos);
-                        if fp >= 3 || msgs[fp].is_some() {
-                            return Err(FlowError::MalformedWireBytes);
-                        }
-                        msgs[fp] = Some(r.clone());
+                    let TrioMsg::Round4(r) = m else {
+                        return Err(FlowError::MalformedWireBytes);
+                    };
+                    let fp = usize::from(r.from_pos);
+                    if fp >= 3 || msgs[fp].is_some() {
+                        return Err(FlowError::MalformedWireBytes);
                     }
+                    msgs[fp] = Some(r.clone());
                 }
                 let arr = [
                     msgs[0].take().ok_or(FlowError::MalformedWireBytes)?,
@@ -1771,13 +1825,14 @@ impl DealerlessTrioParty {
             PartyPhase::AwaitRound5 => {
                 let mut msgs: [Option<TrioRound5Msg>; 3] = [None, None, None];
                 for m in incoming {
-                    if let TrioMsg::Round5(r) = m {
-                        let fp = usize::from(r.from_pos);
-                        if fp >= 3 || msgs[fp].is_some() {
-                            return Err(FlowError::MalformedWireBytes);
-                        }
-                        msgs[fp] = Some(r.clone());
+                    let TrioMsg::Round5(r) = m else {
+                        return Err(FlowError::MalformedWireBytes);
+                    };
+                    let fp = usize::from(r.from_pos);
+                    if fp >= 3 || msgs[fp].is_some() {
+                        return Err(FlowError::MalformedWireBytes);
                     }
+                    msgs[fp] = Some(r.clone());
                 }
                 let arr = [
                     msgs[0].take().ok_or(FlowError::MalformedWireBytes)?,
@@ -1978,8 +2033,9 @@ impl DealerlessTrioParty {
 }
 
 /// Drive three already-initialized isolated [`DealerlessTrioParty`] instances through all rounds,
-/// relaying only public protocol messages and returning each seat's `ZLSTK001` wire bytes.
-/// Accepts NO seeds — only the three independent party state machines!
+/// delivering each party only its [`TrioMsg::recipient_view`] of every message (reshares
+/// point-to-point, everything else broadcast), and return each seat's `ZLSTK001` wire bytes.
+/// Accepts no seeds, only the three party state machines.
 pub fn run_dealerless_trio_protocol(
     parties: &mut [DealerlessTrioParty; 3],
 ) -> Result<[Vec<u8>; 3], FlowError> {
@@ -1988,7 +2044,9 @@ pub fn run_dealerless_trio_protocol(
         let mut next_msgs = Vec::with_capacity(3);
         let mut finished: [Option<Vec<u8>>; 3] = [None, None, None];
         for (idx, p) in parties.iter_mut().enumerate() {
-            match p.step(&incoming)? {
+            let to = p.pos();
+            let inbox: Vec<TrioMsg> = incoming.iter().filter_map(|m| m.recipient_view(to)).collect();
+            match p.step(&inbox)? {
                 TrioStep::Send(m) => next_msgs.push(m),
                 TrioStep::Finished(bytes) => finished[idx] = Some(bytes),
             }
@@ -2120,5 +2178,112 @@ mod tests {
                 if c { delta } else { 0 }
             );
         }
+    }
+
+    fn small_parties(cfg: DealerlessTrioConfig) -> [DealerlessTrioParty; 3] {
+        let roster = [0u16, 1, 2];
+        [
+            DealerlessTrioParty::new_with_config(0, roster, [0x11; 32], [0x33; 32], cfg).unwrap(),
+            DealerlessTrioParty::new_with_config(1, roster, [0x22; 32], [0x11; 32], cfg).unwrap(),
+            DealerlessTrioParty::new_with_config(2, roster, [0x33; 32], [0x22; 32], cfg).unwrap(),
+        ]
+    }
+
+    /// One routed round: each party gets its `recipient_view` of the previous round's messages.
+    fn routed_round(parties: &mut [DealerlessTrioParty; 3], incoming: &[TrioMsg]) -> Vec<TrioMsg> {
+        parties
+            .iter_mut()
+            .map(|p| {
+                let to = p.pos();
+                let inbox: Vec<TrioMsg> = incoming.iter().filter_map(|m| m.recipient_view(to)).collect();
+                match p.step(&inbox).unwrap() {
+                    TrioStep::Send(m) => m,
+                    TrioStep::Finished(_) => panic!("finished early"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn round1_reshares_reveal_every_triple_so_each_reaches_one_party_only() {
+        let cfg = DealerlessTrioConfig::custom(0, false, 16, 16);
+        let roster = [0u16, 1, 2];
+        let mut runners = small_parties(cfg);
+        let raw = run_dealerless_trio_protocol(&mut runners).unwrap();
+        let mut stocks: Vec<ZeroLeakSeatStock> =
+            raw.iter().map(|b| ZeroLeakSeatStock::from_bytes(b).unwrap()).collect();
+        let p0 = stocks[0].take_slot(&roster, 0).unwrap();
+        let p1 = stocks[1].take_slot(&roster, 0).unwrap();
+        let p2 = stocks[2].take_slot(&roster, 0).unwrap();
+
+        let mut parties = small_parties(cfg);
+        let r1 = routed_round(&mut parties, &[]);
+        let TrioMsg::Round1(m0) = &r1[0] else { panic!() };
+        let TrioMsg::Round1(m1) = &r1[1] else { panic!() };
+        let TrioMsg::Round1(m2) = &r1[2] else { panic!() };
+        // All three Round-1 reshares together give `c` and `Δ · a` of every triple outright.
+        for i in 0..16 {
+            let bit = |m: &TrioRound1Msg| (m.beaver_c_bits[i / 8] >> (i % 8)) & 1 == 1;
+            let c = p0.phase1_triples[i].c.share ^ p1.phase1_triples[i].c.share ^ p2.phase1_triples[i].c.share;
+            assert_eq!(bit(m0) ^ bit(m1) ^ bit(m2), c);
+            let ma = p0.phase1_triples[i].a.mac ^ p1.phase1_triples[i].a.mac ^ p2.phase1_triples[i].a.mac;
+            assert_eq!(m0.beaver_ma[i] ^ m1.beaver_ma[i] ^ m2.beaver_ma[i], ma);
+        }
+        // So the routing hands each party its left neighbour's reshare and nothing else ...
+        for to in 0..3 {
+            let inbox: Vec<TrioMsg> = r1.iter().filter_map(|m| m.recipient_view(to)).collect();
+            assert_eq!(inbox.len(), 1);
+            let TrioMsg::Round1(r) = &inbox[0] else { panic!() };
+            assert_eq!((usize::from(r.from_pos), usize::from(r.to_pos)), ((to + 2) % 3, to));
+        }
+        // ... and a party handed another pair's reshare refuses to go on.
+        assert_eq!(parties[0].step(&r1).unwrap_err(), FlowError::MalformedWireBytes);
+    }
+
+    #[test]
+    fn round2_reshare_addressed_elsewhere_and_duplicate_round1_are_refused() {
+        let cfg = DealerlessTrioConfig::custom(0, false, 16, 16);
+        let mut parties = small_parties(cfg);
+        let r1 = routed_round(&mut parties, &[]);
+        let inbox1: Vec<TrioMsg> = r1.iter().filter_map(|m| m.recipient_view(1)).collect();
+        let doubled = [inbox1[0].clone(), inbox1[0].clone()];
+        assert_eq!(parties[1].step(&doubled).unwrap_err(), FlowError::MalformedWireBytes);
+
+        let mut parties = small_parties(cfg);
+        let r1 = routed_round(&mut parties, &[]);
+        let r2 = routed_round(&mut parties, &r1);
+        // Party 0 handed party 1's full Round-2 message (a reshare for party 2) refuses it.
+        let mut inbox0: Vec<TrioMsg> = r2.iter().filter_map(|m| m.recipient_view(0)).collect();
+        inbox0[1] = r2[1].clone();
+        assert_eq!(parties[0].step(&inbox0).unwrap_err(), FlowError::MalformedWireBytes);
+    }
+
+    #[test]
+    fn a_restarted_run_draws_fresh_coins_and_emits_the_same_stock() {
+        let cfg = DealerlessTrioConfig::custom(0, false, 16, 16);
+        let mut first = small_parties(cfg);
+        let mut second = small_parties(cfg);
+        let a1 = routed_round(&mut first, &[]);
+        let b1 = routed_round(&mut second, &[]);
+        assert_eq!(a1, b1, "reshares are a function of the seeds");
+        let a2 = routed_round(&mut first, &a1);
+        let b2 = routed_round(&mut second, &b1);
+        for p in 0..3 {
+            let (TrioMsg::Round2(x), TrioMsg::Round2(y)) = (&a2[p], &b2[p]) else { panic!() };
+            assert_eq!(x.dabit_p2, y.dabit_p2);
+            assert_ne!(x.coin_commit, y.coin_commit, "party {p} reused its challenge coin");
+        }
+        let s1 = run_dealerless_trio_protocol(&mut small_parties(cfg)).unwrap();
+        let s2 = run_dealerless_trio_protocol(&mut small_parties(cfg)).unwrap();
+        assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn a_party_whose_two_pairwise_seeds_coincide_is_refused() {
+        let cfg = DealerlessTrioConfig::custom(0, false, 16, 16);
+        assert_eq!(
+            DealerlessTrioParty::new_with_config(0, [0, 1, 2], [0x44; 32], [0x44; 32], cfg).unwrap_err(),
+            FlowError::InvalidParameters
+        );
     }
 }
