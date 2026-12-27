@@ -1085,6 +1085,8 @@ blind-clearing	panzk-zkvm	test:blind_combinatorial	-	packed_book_clears_across_s
 blind-clearing	panzk-zkvm	test:blind_combinatorial	-	emitted_circuit_enforces_two_rational_bundles_and_their_note_outputs	heavy	-	-
 flow-keeper	panzk-zkvm	lib	-	solana_squared::flow_keeper:: solana_squared::flow_settle:: solana_squared::flow_curve::	light	-	--nocapture
 flow-admit	panzk-zkvm	lib	-	solana_squared::flow_admit:: solana_squared::flow_settle::tests::the_self_settle_witness_is_one_by_the_lean_check solana_squared::flow_settle::tests::a_self_settlement_is_proved_and_matches_keeper_payout	light	-	--nocapture
+partition-note-trace	panzk-zkvm	lib	-	partition_note_trace_and_recovery	light	-	--nocapture
+partition-command	solana-squared-node	lib	-	ops::partition_escape::tests::	light	-	--nocapture
 frozen-escape	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::a_notes_trace solana_squared::frozen_escape::tests::a_legs_trace solana_squared::frozen_escape::tests::the_vault_that_checks solana_squared::frozen_escape::tests::a_waiting_order_is_read solana_squared::shielded_amm::tests::a_waiting_escrow_is_shown_by_a_path	light	-	--nocapture
 frozen-escape-l1	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::notes_and_cleared_orders_leave_the_frozen_vault	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 flow-self-settle-node	solana-squared-node	lib	-	book::tests::keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end	light	-	--nocapture
