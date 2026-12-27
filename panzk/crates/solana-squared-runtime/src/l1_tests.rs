@@ -62,7 +62,7 @@ pub(crate) fn settle_batches(
     for ([vk_words, book_words], a, proof_words, shown) in batches {
         let there = l.observe_vault().unwrap().pending_deposits.len();
         for d in a.deposits.iter().skip(there) {
-            l.deposit(d.amount, &d.to, None).unwrap();
+            l.deposit(d.amount, &d.to, Some(d.back)).unwrap();
         }
         let before = l.observe_vault().unwrap();
         assert_eq!(before.state, a.header.prev_state);
