@@ -729,6 +729,11 @@ pub fn write_claim(w: &mut BinWriter, c: &Claim) {
                         w.fixed(&x.to_bytes());
                     }
                     EvItem::Posted => w.u8(3),
+                    EvItem::Sent(x, asset) => {
+                        w.u8(4);
+                        w.fixed(&x.to_bytes());
+                        w.u64(*asset);
+                    }
                 }
             }
         }
@@ -790,6 +795,7 @@ pub fn read_claim(r: &mut BinReader<'_>) -> Option<Claim> {
                     },
                     2 => EvItem::Exit(Crossing::from_bytes(&r.fixed()?)),
                     3 => EvItem::Posted,
+                    4 => EvItem::Sent(Crossing::from_bytes(&r.fixed()?), r.u64()?),
                     _ => return None,
                 });
             }
@@ -1416,15 +1422,11 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                     w.root(salt);
                 }
                 ShieldedOp::Pay { spend, out, salt, opening } => {
-                    if !opening.exits.is_empty() {
-                        return Err("a payment inside the ledger that leaves it".into());
-                    }
                     w.u8(5);
                     w.bytes(&spend.to_bytes());
                     w.u64(*out);
                     w.root(salt);
-                    w.u32(opening.keys.len() as u32);
-                    opening.keys.iter().for_each(|k| w.root(k));
+                    write_tx_opening(w, opening);
                 }
                 ShieldedOp::Renew { spend, salt } => {
                     w.u8(4);
@@ -2155,11 +2157,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                     fee: r.u64()?,
                     salt: r.root()?,
                 },
-                5 => {
-                    let (spend, out, salt, n) = (Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), r.u64()?, r.root()?, r.u32()?);
-                    let keys = (0..n).map(|_| r.root()).collect::<Option<_>>()?;
-                    ShieldedOp::Pay { spend, out, salt, opening: TxOpening { exits: vec![], keys } }
-                }
+                5 => ShieldedOp::Pay { spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), out: r.u64()?, salt: r.root()?, opening: read_tx_opening(r)? },
                 6 => ShieldedOp::Flow(Box::new(FlowBatch::from_bytes(r.slice(64 << 20)?)?)),
                 7 => ShieldedOp::FlowSelfSettle(Box::new(FlowSelfSettle::from_bytes(r.slice(16 << 20)?)?)),
                 4 => ShieldedOp::Renew { spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), salt: r.root()? },
@@ -2630,6 +2628,36 @@ pub enum MempoolAction {
         to_hex: String,
         lamports: u64,
         fee: u64,
+        spend_wire_hex: String,
+        change: Option<ShieldedRecordWire>,
+        /// With it the change is clean before a gated pool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission_hex: Option<String>,
+    },
+    /// Register a mint of L1, so that its tokens stay with the accounts of this ledger (`step::Batch::register_bridge`). Anybody may, and nobody signs: it says nothing but what the mint's address and its
+    /// decimals are, and L1 names both with every deposit.
+    BridgeMint { mint_hex: String, decimals: u8 },
+    /// Tokens of a registered mint leave an account for L1, which pays them to `to_hex` from the mint's reserve.
+    TokensOut {
+        salt: Root,
+        from: Root,
+        from_new_commitment: Root,
+        mint_hex: String,
+        decimals: u8,
+        amount: u64,
+        to_hex: String,
+        fee: u64,
+        auth_hex: String,
+        #[serde(default)]
+        signer_pubkey_hex: Option<String>,
+    },
+    /// The same out of a note of the shielded account, whose asset the mint's is. The spend pays the transaction of `salt` and this one exit (`Shielded::pay_right`).
+    ShieldedTokensOut {
+        salt: Root,
+        mint_hex: String,
+        decimals: u8,
+        amount: u64,
+        to_hex: String,
         spend_wire_hex: String,
         change: Option<ShieldedRecordWire>,
         /// With it the change is clean before a gated pool.

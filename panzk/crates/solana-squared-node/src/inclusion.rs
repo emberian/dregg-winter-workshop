@@ -41,7 +41,7 @@ pub(crate) fn lamport_fee(action: &MempoolAction) -> u64 {
     use crate::claims::Act;
     use MempoolAction::*;
     match action.does() {
-        SealedGgEnvelope { fee, .. } | TransferOrExit { fee, .. } | AcrossInstances { fee, .. } | FissionOrder { fee, .. }
+        SealedGgEnvelope { fee, .. } | TransferOrExit { fee, .. } | TokensOut { fee, .. } | AcrossInstances { fee, .. } | FissionOrder { fee, .. }
         | Shield { fee, .. } | LandNote { fee, .. } | ShieldedExit { fee, .. } | AgileMove { fee, .. }
         | ReverseOrderFund { fee, .. } | BountyFund { fee, .. } | KernelBountyFund { fee, .. } | EvmAccountStep { fee, .. } => *fee,
         SettleBelow(s) => s.fee,

@@ -181,7 +181,7 @@ impl L1DepositWire {
         })
     }
 
-    /// Tokens are an entry of tokens whatever they came with: nothing of it runs, and they go back whole (`Batch::tokens_back`).
+    /// Tokens are an entry of tokens whatever they came with: nothing of it runs (`Batch::tokens`).
     pub fn to_entry(&self) -> Result<Entry, String> {
         let brings = hex::decode(&self.brings_hex).map_err(|e| format!("what an entry brings: {e}"))?;
         let of = Deposit {

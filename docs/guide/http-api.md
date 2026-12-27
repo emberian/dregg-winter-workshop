@@ -179,6 +179,9 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `private_l3_settle` | no | A batch of a private child ledger. No command sends this |
 | `across_instances` | Mosaic with signed payments | A [public venue transaction](#public-venue-transactions) or, directly at a node, an exchange between ledgers |
 | `shielded_faucet`, `flow_curve_order`, `shielded_exit`, `shielded_renew`, `shielded_consolidate` | no | What `/faucet`, `/swap`, `/exit`, `/renew` and `/consolidate` make |
+| `bridge_mint` | no | `mint_hex`, `decimals`: register a mint of Solana, so that its tokens stay with accounts here ([Tokens of Solana](operating.md#tokens-of-solana)) |
+| `tokens_out` | yes | `mint_hex`, `decimals`, `amount`, `to_hex`: tokens of a registered mint leave an account for an address on Solana |
+| `shielded_tokens_out` | no | The same out of a private note: `salt`, `spend_wire_hex`, `change`. A network with the custody vault refuses it ([why](operating.md#tokens-of-solana)) |
 | `flow_self_settle` | yes | `escrow_cm_hex`, `money_record`, `goods_record`, `proof_hex`: the owner of a cleared flow-curve order takes its escrow out by itself, as the two notes it pays |
 | `wallet_authority` | no | `turn_hex`: a turn of a wallet under guardians. This front does not pass it on |
 

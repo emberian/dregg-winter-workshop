@@ -208,7 +208,7 @@ fn a_batch_has_room_in_its_proof() {
     let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, execution: ExecutionArg::L1Proof.into(), ..KeygenOptions::new(dir.path().join("net")) };
     let m = generate_cluster_configs(&options).unwrap().manifest;
     let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { panic!("{:?}", m.execution) };
-    let digest = room.strip_prefix("open:").unwrap();
+    let digest = room.strip_prefix(&format!("{ROOM}:")).unwrap();
     let words: Vec<u64> = fs::read(dir.path().join("net").join(KEY_FILES[0])).unwrap().chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
     assert_eq!(hex::encode(sealed_key_digest(&words)), digest);
 

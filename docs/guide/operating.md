@@ -24,7 +24,7 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 | Opcode | Instruction | Effect |
 |---|---|---|
 | 1 | `INIT_VAULT` | Pin the initial state, committee, encryption key digest, trampoline, external verifier, batch and escape circuit digests and time windows |
-| 2 | `ENQUEUE` | Append an inbox record for a deposit, forced request, Flow order or epoch-key envelope. An action can carry zero funds. The ledger credits SOL alone: the batch that comes to a deposit of an SPL Token or Token-2022 mint sends all of it back to the record's refund address as an exit, whatever else the record asks for |
+| 2 | `ENQUEUE` | Append an inbox record for a deposit, forced request, Flow order or epoch-key envelope. An action can carry zero funds. A deposit of an SPL Token or Token-2022 mint is added to the recipient's account where [the mint is registered](#tokens-of-solana) and the account has room for it. Otherwise the batch that comes to it sends all of it back to the record's refund address as an exit. Nothing else that such a record asks for is done |
 | 3 | `SETTLE` | Consume a verified batch receipt, advance the state and inbox prefix and commit the exit root in one transaction. No loop pays all recipients here |
 | 4 | `CLAIM_EXIT` | Pull one exit with its leaf and 11 Merkle siblings. The outbox bitmap prevents a second claim. SOL goes to the recorded recipient. SPL Token and Token-2022 use `TransferChecked` with an exact reserve balance change |
 | 5 | `CLOSE_CONSUMED_INBOX` | Close a consumed record and return its rent |
@@ -36,6 +36,18 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 **`trampoline.so` handles call exits.** Its instruction 81 first calls the vault to mark the Merkle claim and fund the caller. It then invokes the specified target using a scoped caller PDA. The target receives no vault signing authority. Only SOL may accompany a call.
 
 **`last_proof.so` is the external decider.** The vault accepts receipts owned by its pinned *decider_program* for the appropriate batch or escape circuit. Proof verification can precede the one settlement transaction. A sample verifier or a program with a different circuit key cannot serve as this deployment's decider.
+
+
+### Tokens of Solana
+
+A mint is registered with its decimals. The manifest can list mints from the start (`bridged_mints`, each with `mint_hex` and `decimals`), and anybody can register another later with the act `bridge_mint`.
+
+* **In.** A deposit of a registered mint goes to the balance of the recipient's account. The account must have held SOL before, and it can hold one asset beside SOL. A deposit that does not fit goes back whole.
+* **Here.** The tokens move like any asset of the ledger.
+* **Out.** `tokens_out` pays them from an account. Solana pays each exit from the vault's reserve of that mint.
+* **In private notes.** The network's private pool can be of the mint, and `shielded_tokens_out` pays from a note. This works only where the committee's signatures settle the batches. The custody vault's proof has no check of a note's spend yet, so a network with that vault refuses private notes, of SOL too.
+
+No program of the ledger can issue such an asset, so no more tokens can leave than came in. A mint's own rules still hold on Solana: the issuer of a mint with a freeze authority or a permanent delegate can stop or take what the reserve has. The circuits for a frozen vault's `ESCAPE_FROZEN` cover SOL only so far: tokens that are still in accounts or notes when a vault freezes stay in the reserve until there is one for them.
 
 ## When the inbox falls behind
 

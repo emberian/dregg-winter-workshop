@@ -31,7 +31,7 @@ What the machines in the middle can do to you depends on [how the vault settles]
 
 **Forced inclusion has limits.** Anyone can pay to queue a supported request and, after the [force window](operating.md#when-the-inbox-falls-behind), propose a proved batch that advances the queue. That still takes the data and a valid proof. Posting a request does not guarantee a fill or enable an unsigned withdrawal. The upgrade authorities of the programs can change their rules.
 
-**Proved**, of the rules: no asset is made or lost but by what crosses (`solanaSquared_zero_inflation`), an account changes by its own key, a change of key that it agreed to, or a deposit (`vkAccount_needs_its_key`), and a queue entry is taken in or returned (`taken_or_returned`). [Architecture and trust](architecture.md) has the rest, and what is not proved.
+**Proved**, of the rules: no asset is made or lost but by what crosses (`supply_gains`), an account changes by its own key, a change of key that it agreed to, or a deposit (`vkAccount_needs_its_key`), and a queue entry is taken in or returned (`taken_or_returned`). [Architecture and trust](architecture.md) has the rest, and what is not proved.
 
 ## Choose your way
 

@@ -125,7 +125,7 @@ test("L1 inbox outcomes come from the checked directory trailer before optional 
   assert.match(registrations(directoryBatch(1))[0].status, /expiry/);
   assert.match(registrations(directoryBatch(3))[0].status, /Proof/);
   assert.throws(() => registrations(directoryBatch(9)), /Unknown/);
-  const account = join(le(18), Buffer.alloc(19 * 8));
+  const account = join(le(13), Buffer.alloc(19 * 8)); // an account that came from Solana
   const withAccount = data.slice(0, 320) + hex(account) + data.slice(320) + hex(join(Buffer.alloc(24), le(3)));
   assert.deepEqual(registrations(withAccount), registrations(data));
   assert.throws(() => registrations(data.slice(0, -16) + "ff".repeat(8)), /directory size/);

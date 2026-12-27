@@ -378,6 +378,7 @@ pub(crate) fn with_admission(a: &mut MempoolAction, admission: String) {
         MempoolAction::FlowCurveOrder { admission_hex, .. }
         | MempoolAction::ShieldedRenew { admission_hex, .. }
         | MempoolAction::ShieldedExit { admission_hex, .. }
+        | MempoolAction::ShieldedTokensOut { admission_hex, .. }
         | MempoolAction::ShieldedConsolidate { admission_hex, .. } => {
             *admission_hex = Some(admission);
         }

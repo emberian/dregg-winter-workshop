@@ -85,7 +85,7 @@ fn a_custody_batch_settles_by_the_proof_of_its_own_run() {
     let names = opening(&v, [0x21; 50]);
     let mut b = Batch::new(names.instance(), &ledger);
     b.deposit_back(dg(&recipient), LAMPORTS, dg(&records[0].refund_to)).unwrap();
-    b.tokens_back(dg(&recipient), TOKENS, dg(&records[1].refund_to), dg(&mint), records[1].decimals).unwrap();
+    b.tokens(dg(&recipient), TOKENS, dg(&records[1].refund_to), dg(&mint), records[1].decimals).unwrap();
     let closed = Closed::new(b, names, &[]).unwrap();
     let post = ledger_run::bytes(&closed.ledger().root());
     let head = l.head().unwrap();

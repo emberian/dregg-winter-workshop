@@ -40,7 +40,8 @@ A third mode, `step-ledger-run`, has Solana run the batch's items itself. It nee
 | Statement | Lean | Of what |
 |---|---|---|
 | An accepted run of the batch program is a run of the ledger's rules between the two roots | `SolanaSquaredBook/Sound.settles`, `settles_with_claims` | the emitted program |
-| No asset is made or lost but by what crosses | `SolanaSquaredL2.solanaSquared_zero_inflation` | the ledger's rules |
+| No asset is made or lost but by what crosses | `PrivateL3Svm.supply_gains`; for what the vault's balances count, `SolanaSquaredL2.solanaSquared_zero_inflation` | the ledger's rules |
+| No more tokens of a Solana mint leave than came | `SolanaSquaredBook/Reserve.tokens_covered` | batches of the emitted program |
 | An account changes by its own key, a consented change of key, or a deposit | `SolanaSquaredL2.vkAccount_needs_its_key` | the ledger's rules |
 | Every run by anybody is a run of a ledger that has nothing but balances | `SolanaSquaredIdeal` (`every_run_is_ideal`) | the ledger's rules |
 | An entry sent on Solana is taken in or can be had back, by a slot known when it is sent | `SolanaSquaredBook/Boundary.taken_or_returned` | the vault's model |

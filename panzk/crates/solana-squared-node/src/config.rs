@@ -110,6 +110,29 @@ pub struct MemberManifestEntry {
     pub step_key_hex: String,
 }
 
+/// A mint of L1 that the ledger registers (`step::Batch::register_bridge`): its address, and its decimals, which are the mint's own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgedMint {
+    pub mint_hex: String,
+    pub decimals: u8,
+}
+
+impl BridgedMint {
+    pub fn of(mint: &[u8; 32], decimals: u8) -> Self {
+        BridgedMint { mint_hex: hex::encode(mint), decimals }
+    }
+
+    /// Its address as the ledger has it.
+    pub fn root(&self) -> Result<panzk_zkvm::solana_squared::step::Root, String> {
+        Ok(dsig_solana_wire::claim_run::dg(&decode_hex_exact::<32>("bridged_mints", &self.mint_hex)?))
+    }
+
+    /// The id of its asset.
+    pub fn asset(&self) -> Result<u64, String> {
+        Ok(panzk_zkvm::solana_squared::step::l1_asset(&self.root()?, self.decimals))
+    }
+}
+
 /// Genesis parameters for the public `ProofFission` pool, `ShieldedAmm` (`DRGPOOL5`) account, and devnet faucet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisPoolConfig {
@@ -138,7 +161,8 @@ pub struct GenesisPoolConfig {
     /// Where the slab verifier program is on L1, and the least tier of the proof it checks for a note that leaves the vault once it is frozen: 1 or 2.
     pub exit_verifier_hex: String,
     pub exit_tier: u8,
-    /// That program checks every spend and clearing, and L1 is shown each leg of the shielded account: where the vault settles by proofs.
+    /// That program checks every spend and clearing, and L1 is shown each leg of the shielded account: where the vault settles by proofs and is no custody vault, which reads nothing but its
+    /// statement.
     #[serde(default)]
     pub shown_to_l1: bool,
     /// The pool of public accounts, where L1 takes one proof of many: [`ProvedPoolConfig`].
@@ -289,6 +313,9 @@ pub struct NetworkManifest {
     pub members: Vec<MemberManifestEntry>,
     #[serde(default)]
     pub genesis_pool: Option<GenesisPoolConfig>,
+    /// The mints of L1 whose tokens have a balance here from the first batch on. Anybody may register another later ([`crate::wire::MempoolAction::BridgeMint`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bridged_mints: Vec<BridgedMint>,
     /// The concentrated pool, the first order book and the hall of baskets. `None`: the network began without them.
     #[serde(default)]
     pub genesis_markets: Option<crate::markets::MarketsConfig>,

@@ -24,6 +24,8 @@ export type Item =
   | { is: "deposit"; to: string; lamports: bigint; made: boolean }
   | { is: "returned"; lamports: bigint }
   | { is: "tokens"; to: string; back: string; mint: string; amount: bigint; decimals: number }
+  | { is: "brought"; to: string; mint: string; amount: bigint; decimals: number }
+  | { is: "sent"; to: string; mint: string; amount: bigint; decimals: number }
   | { is: "arrival"; account: string; lamports: bigint }
   | { is: "call"; from: string; lamports: bigint }
   | { is: "account"; account: string; was: Holds; now: Holds }
@@ -102,6 +104,12 @@ export function steps(data: string, at: (key: string) => string): Step[] {
     if (nonce >= 1n << 64n) throw new Error("The account nonce exceeds 64 bits.");
     return nonce;
   };
+  /** The decimals beside the kind of a token. */
+  const decimals = (i: number) => {
+    const n = Number(w(i) >> 8n);
+    if (n > 255) throw new Error("The token has more than 255 decimals.");
+    return n;
+  };
   let open: Step | undefined;
   const put = (item: Item) => { if (open) open.items.push(item); else out.push({ digest: null, items: [item] }); };
   // Past the header's cells.
@@ -123,12 +131,9 @@ export function steps(data: string, at: (key: string) => string): Step[] {
       case 14: put({ is: "created", account: w(i + 14) === 0n && w(i + 15) === 0n && root(i + 8) === PLAIN ? at(root(i)) : null, key: root(i), floor: w(i + 14) ? named(i + 4) : null }); break;
       case 16: out.push(open = { digest: root(i + 24), items: [{ is: "call", from: root(i), lamports: w(i + 12) }] }); break;
       case 17: put({ is: "returned", lamports: w(i + 12) }); break;
-      case 18: {
-        const decimals = Number(w(i + 13) >> 8n);
-        if (decimals > 255) throw new Error("The token has more than 255 decimals.");
-        put({ is: "tokens", to: root(i), back: root(i + 4), mint: root(i + 8), amount: w(i + 12), decimals });
-        break;
-      }
+      case 18: put({ is: "tokens", to: root(i), back: root(i + 24), mint: root(i + 28), amount: w(i + 32), decimals: decimals(i + 33) }); break;
+      case 19: put({ is: "brought", to: root(i), mint: root(i + 28), amount: w(i + 32), decimals: decimals(i + 33) }); break;
+      case 20: put({ is: "sent", to: root(i), mint: root(i + 8), amount: w(i + 12), decimals: decimals(i + 13) }); break;
     }
     t = i + length;
   }

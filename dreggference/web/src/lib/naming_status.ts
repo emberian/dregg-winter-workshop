@@ -28,7 +28,7 @@ export function registrations(data: string) {
       if (now === EMPTY) changed.delete(root(i));
       else if (now !== root(i + 4)) changed.add(root(i));
     }
-    if (tag === 18) changed.add(root(i));
+    if (tag === 13) changed.add(root(i));
     if (tag === 9 && word(i + 13) === 2n) gone = true;
     t = i + length;
   }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Tokens in the queue of a vault that settles by proofs, from the deposit to the claim, on the emitted program and the token programs. The ledger bridges lamports alone: whoever sends it a
-//! mint has it back in the batch that comes to the entry, and the entries behind it are taken in.
+//! Tokens in the queue of a vault that settles by proofs, from the deposit to the claim, on the emitted program and the token programs. The mints here are not registered: whoever sends one
+//! has it back in the batch that comes to the entry, and the entries behind it are taken in.
 //! What the verifier leaves is laid here, so the statement is the batch's and no proof is made.
 
 use super::*;
@@ -19,7 +19,7 @@ const NEIGHBOUR: Address = {
     a
 };
 
-fn holding(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
+pub(super) fn holding(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
     let mut d = [&mint[..], owner, &amount.to_le_bytes(), &[0; 93]].concat();
     d[108] = 1;
     d

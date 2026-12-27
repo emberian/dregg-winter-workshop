@@ -1118,6 +1118,10 @@ pub struct KeygenOptions {
     /// Lamports of the pool and of the faucet as it begins.
     pub pool_lamports: u64,
     pub faucet_lamports: u64,
+    /// The mints of L1 that are registered from the beginning.
+    pub bridged_mints: Vec<crate::config::BridgedMint>,
+    /// The shielded account and the pool are of the first of those and lamports. They begin without any of it: tokens of L1 come from L1.
+    pub pool_of_bridged: bool,
     /// Whether the members register keys of slot encryption, by which orders are sealed with no ticket reserved. A vault whose batches L1 runs
     /// itself takes no sealed order, and a committee where one honest member could open them has none. Many producers need them: nobody could give a
     /// ticket there.
@@ -1183,6 +1187,8 @@ impl KeygenOptions {
             pool: true,
             pool_lamports: POOL_LAMPORTS,
             faucet_lamports: FAUCET_LAMPORTS,
+            bridged_mints: vec![],
+            pool_of_bridged: false,
             slot_orders: false,
             producers: vec![],
             public_url: None,
@@ -1515,18 +1521,19 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     } else {
         None
     };
+    let of_l1 = if o.pool_of_bridged { Some(o.bridged_mints.first().ok_or("a pool of a bridged mint without one")?.asset()?) } else { None };
     let pool = GenesisPoolConfig {
         flow_epoch_key_hex: flow.as_ref().map(|f| f.0.clone()),
         flow_share_keys_hex: flow.map(|f| f.1),
         pool_address_hex: hex::encode(POOL),
         notes_address_hex: hex::encode(NOTES),
         faucet_pubkey_hex: hex::encode(faucet),
-        usd_asset: USD,
+        usd_asset: of_l1.unwrap_or(USD),
         pool_fee_parts: 30,
         pool_lamports: o.pool_lamports,
-        pool_tokens: (u128::from(o.pool_lamports) * u128::from(POOL_TOKENS) / u128::from(POOL_LAMPORTS)) as u64,
+        pool_tokens: if of_l1.is_some() { 0 } else { (u128::from(o.pool_lamports) * u128::from(POOL_TOKENS) / u128::from(POOL_LAMPORTS)) as u64 },
         faucet_lamports: if o.demo_cohort { o.faucet_lamports.max(FAUCET_LAMPORTS) } else { o.faucet_lamports },
-        faucet_tokens: FAUCET_TOKENS,
+        faucet_tokens: if of_l1.is_some() { 0 } else { FAUCET_TOKENS },
         shielded_slack: [1 << 12; 2],
         shielded_floor: 200_000,
         // L1 ends each epoch itself in a vault that settles by proofs, however long nobody spent: so they are longer there.
@@ -1534,6 +1541,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         exit_verifier_hex: hex::encode(exit_verifier),
         exit_tier: 1,
         // A vault beside its verifier takes one receipt for a batch and follows no leg: only the vault that checks proofs itself is shown each.
+        // Its proof leaves no claim and has no lane for a spend of private notes, so the node refuses them (`Env::shows`).
         shown_to_l1: proved && !o.custody,
         proved: None,
     };
@@ -1591,6 +1599,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             })
             .collect(),
         genesis_pool: None,
+        bridged_mints: o.bridged_mints.clone(),
         genesis_markets: None,
         genesis_agent: None,
         genesis_credentials: issuer.map(|issuer_pubkey_hex| crate::doors::DoorsConfig { issuer_pubkey_hex, gated_pool: o.gated_pool, region: 756, poll: Default::default() }),
@@ -1614,7 +1623,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         p.proved = Some(ProvedPoolConfig { address_hex: hex::encode(PROVED_POOL), shape_hex: hex::encode(crate::book::address_of(&shape)), lamports: of(p.pool_lamports), tokens: of(p.pool_tokens) });
     }
     // A rich rehearsal also commits the opening books where they can only be quoted.
-    let markets = match pool.as_ref().filter(|p| rich || !p.shown_to_l1) {
+    let markets = match pool.as_ref().filter(|_| rich || !proved) {
         // A bridged pool starts without inventory. There is no opening
         // price for a house book, and no token reserves to seed it with.
         Some(p) if p.pool_tokens == 0 && (rich || o.demo_cohort) => return Err("demo markets need an opening token reserve".into()),
@@ -1654,7 +1663,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         accounts.extend(g.accounts);
         registry.extend(g.registry);
     }
-    let genesis = Ledger::genesis(accounts, &registry).map_err(|e| format!("the genesis ledger: {e:?}"))?;
+    let bridged = o.bridged_mints.iter().map(|m| Ok((m.root()?, m.decimals))).collect::<Result<Vec<_>, String>>()?;
+    let genesis = Ledger::genesis_of(accounts, &registry, &[], &bridged).map_err(|e| format!("the genesis ledger: {e:?}"))?;
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
     manifest.genesis_pool = pool;
     manifest.genesis_markets = markets;

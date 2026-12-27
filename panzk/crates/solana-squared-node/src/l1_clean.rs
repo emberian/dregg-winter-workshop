@@ -85,8 +85,8 @@ pub struct Record {
 
 impl Record {
     pub fn wire(self) -> L1DepositWire {
-        use panzk_zkvm::solana_squared::{solana_key, step::asset_of};
-        let asset = if self.mint == [0; 32] { NATIVE } else { asset_of(&dsig_solana_wire::claim_run::dg(&self.mint)) };
+        use panzk_zkvm::solana_squared::{solana_key, step::l1_asset};
+        let asset = if self.mint == [0; 32] { NATIVE } else { l1_asset(&dsig_solana_wire::claim_run::dg(&self.mint), self.decimals) };
         let kind = match self.kind {
             Kind::Deposit | Kind::Public | Kind::FlowOrder => ledger_run::VALUE,
             Kind::EpochEnvelope => vault::KIND_SEAL,
@@ -136,7 +136,7 @@ impl Record {
 
 /// The custody leaf of each exit, in order. The ledger debited lamports for every one of them, whatever came along,
 /// so every one has a leaf: a batch with an exit that had none could never settle, and no batch after it.
-/// Tokens leave from their mint's reserve, and those are the ones an entry of the same batch brought (Lean `tokens_go_back`).
+/// Tokens leave from their mint's reserve, and no more of them than came (Lean `Reserve.tokens_covered`).
 /// A call keeps its preimage's digest. An entry given back and an account that leaves are paid as lamports.
 pub fn leaves(exits: &[Exit]) -> Result<Vec<ExitLeaf>, String> {
     Ok(exits
@@ -1638,6 +1638,10 @@ mod tests {
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_clean_tokens.rs"]
 mod token_entries;
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "l1_clean_bridged.rs"]
+mod bridged;
 
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_clean_qax_tests.rs"]

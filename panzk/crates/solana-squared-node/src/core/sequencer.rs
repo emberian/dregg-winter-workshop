@@ -160,6 +160,8 @@ fn desks(a: &MempoolAction) -> bool {
             | MempoolAction::FlowSelfSettle { .. }
             | MempoolAction::SealedGgEnvelope { .. }
             | MempoolAction::ShieldedExit { .. }
+            | MempoolAction::BridgeMint { .. }
+            | MempoolAction::ShieldedTokensOut { .. }
             | MempoolAction::ShieldedRenew { .. }
             | MempoolAction::ShieldedConsolidate { .. }
             | MempoolAction::Market { .. }

@@ -91,7 +91,7 @@ use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
 use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, AutopoieticMove};
 use panzk_zkvm::solana_squared::step::closed::mosaic;
-use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, narrow, short, sig_ok, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, l1_asset, narrow, short, sig_ok, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, FloorRegistry};
 use panzk_zkvm::solana_squared::{Account, Deposit, Digest, NATIVE, net, solana_key};
 use panzk_zkvm::vk_refine::CircuitDesc;
@@ -2024,7 +2024,7 @@ impl Beside {
     fn read(action: &MempoolAction) -> Result<Self, String> {
         let mut b = Self::default();
         match action {
-            MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } => {
+            MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedTokensOut { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } => {
                 b.spend = Some(Box::new(Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?));
             }
             MempoolAction::ShieldedConsolidate { consolidation_wire_hex: x, .. } => {
@@ -2471,7 +2471,7 @@ pub fn intent_of(a: &MempoolAction) -> Option<Hash> {
 
 /// The nullifiers of a spend of shielded notes.
 pub fn spends(a: &MempoolAction) -> Option<[Hash; 2]> {
-    let (MempoolAction::FlowCurveOrder { spend_wire_hex: x, .. } | MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. }
+    let (MempoolAction::FlowCurveOrder { spend_wire_hex: x, .. } | MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedTokensOut { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. }
     | MempoolAction::ReverseOrderFund { pays: markets::NotePays { spend_wire_hex: x, .. }, .. }) = a
     else {
         return None;
@@ -2786,11 +2786,11 @@ impl Work {
     fn take_in(&mut self, env: &mut Env, index: u64, e: &Entry) -> Result<(), String> {
         let (d, brings) = (&e.of, &e.brings);
         let (to, back) = (narrow(&d.to).ok_or("a deposit to no key")?, key_of(&d.back));
-        // The ledger keeps no asset of L1 but lamports. Tokens go back whole, whoever they are for and whatever they came with, so nobody's deposit of a mint holds up the queue. That an
-        // entry is one of tokens is said by its kind, and the kind by the mint's 32 bytes ([`crate::l1::L1DepositWire::to_entry`]).
+        // Tokens stay with the account of a key that has room for them, where their mint is registered, and go back whole anywhere else, whatever they came with: the ledger says which, and
+        // nobody's deposit of a mint holds up the queue. That an entry is one of tokens is said by its kind, and the kind by the mint's 32 bytes ([`crate::l1::L1DepositWire::to_entry`]).
         if is_token(d.kind) {
             let decimals = u8::try_from(d.kind >> 8).map_err(|_| "tokens of more than 255 decimals")?;
-            return self.batch.tokens_back(to, d.amount, back, d.what, decimals).map_err(why);
+            return self.batch.tokens(to, d.amount, back, d.what, decimals).map(drop).map_err(why);
         }
         if d.asset != NATIVE {
             return Err("an entry of an asset that this ledger does not have".into());
@@ -3185,6 +3185,38 @@ impl Work {
                 self.spent(&p.shielded, nfs);
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(out_cm) }))
+            }
+            MempoolAction::BridgeMint { mint_hex, decimals } => {
+                let mint = key_of(&decode_hex_exact("mint_hex", mint_hex)?);
+                self.batch.register_bridge(mint, *decimals).map_err(why)?;
+                Ok(json!({ "asset": dec(l1_asset(&mint, *decimals)) }))
+            }
+            MempoolAction::TokensOut { salt, from, from_new_commitment, mint_hex, decimals, amount, to_hex, fee, auth_hex, signer_pubkey_hex } => {
+                let (exit, asset) = tokens_up(mint_hex, *decimals, *amount, to_hex)?;
+                let (auth, shown) = authority(auth_hex, signer_pubkey_hex.as_deref())?;
+                let legs = vec![leg(*from, *from_new_commitment, -signed(*fee)?, (asset, -signed(*amount)?), auth)];
+                self.run(&Transaction { salt: *salt, legs, exits: vec![exit], fee: *fee, writes: vec![] }, shown.into_iter().collect())?;
+                none
+            }
+            MempoolAction::ShieldedTokensOut { salt, mint_hex, decimals, amount, to_hex, change, admission_hex, .. } => {
+                let p = env.pool.as_ref().ok_or("no shielded account")?;
+                let (exit, asset) = tokens_up(mint_hex, *decimals, *amount, to_hex)?;
+                if asset != p.shielded.asset {
+                    return Err("the shielded account has no notes of this mint".into());
+                }
+                let spend = *beside.spend.ok_or("not a spend")?;
+                let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
+                recorded(change.as_ref(), &spend.made[0])?;
+                let tx = tx_of(salt, &[exit], std::iter::once(p.notes));
+                fresh_of(env, self, notes, &spend, (asset, *amount), &panzk_zkvm::solana_squared::shielded_note::pay_binding(&notes.scope(), &tx, *amount))?;
+                let clean = self.passes(env, &spend, admission_hex.as_deref(), false)?;
+                let (made, nfs) = (spend.made, spend.nullifiers);
+                let m = notes.paid_right(spend, *amount, *salt, Opening { exits: vec![exit], keys: vec![p.notes] }, self.slot())?;
+                let legs = vec![leg(p.notes, m.after.commitment(), m.moved[0], (asset, m.moved[1]), Auth::Claimed)];
+                self.notes_made(env, m.after, made, change.iter().cloned().collect(), clean);
+                self.spent(&p.shielded, nfs);
+                self.run(&Transaction { salt: *salt, legs, exits: vec![exit], ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
+                Ok(json!({ "commitments": made.map(hex::encode) }))
             }
             MempoolAction::ShieldedExit { to_hex, lamports, fee, change, admission_hex, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
@@ -4053,7 +4085,7 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
     match a {
         MempoolAction::FlowCurveOrder { payout, change, .. } => std::iter::once(payout).chain(change).collect(),
         MempoolAction::FlowSelfSettle { money_record, goods_record, .. } => vec![money_record, goods_record],
-        MempoolAction::ShieldedExit { change, .. } => change.iter().collect(),
+        MempoolAction::ShieldedExit { change, .. } | MempoolAction::ShieldedTokensOut { change, .. } => change.iter().collect(),
         MempoolAction::Shield { records, .. } => records.iter().collect(),
         MempoolAction::LandNote { record, .. } | MempoolAction::ReverseOrderSettle { record, .. } => record.iter().collect(),
         MempoolAction::ReverseOrderFund { pays, .. } => pays.change.iter().collect(),
@@ -4090,13 +4122,27 @@ pub(crate) fn a_record(cm: &Hash) -> ShieldedRecordWire {
 
 /// The spend is of notes that are there and not spent, and its proof is of it.
 pub(crate) fn fresh(env: &Env, w: &Work, notes: &Shielded, spend: &Spend, out: u64, binding: &Hash) -> Result<(), String> {
+    fresh_of(env, w, notes, spend, (NATIVE, out), binding)
+}
+
+/// Tokens of the mint for an address of L1, as a transaction pays them, and the id of their asset. Whether the mint is registered the ledger says.
+fn tokens_up(mint_hex: &str, decimals: u8, amount: u64, to_hex: &str) -> Result<(Crossing, u64), String> {
+    let mint = key_of(&decode_hex_exact("mint_hex", mint_hex)?);
+    if amount == 0 {
+        return Err("an exit of no tokens".into());
+    }
+    Ok((Crossing::token_back(key_of(&decode_hex_exact("to_hex", to_hex)?), amount, decimals, mint), l1_asset(&mint, decimals)))
+}
+
+/// The same of a spend that pays `out` of the asset.
+fn fresh_of(env: &Env, w: &Work, notes: &Shielded, spend: &Spend, (asset, out): (u64, u64), binding: &Hash) -> Result<(), String> {
     if spend.nullifiers.iter().any(|n| w.is_spent(n)) {
         return Err("a note spent before".into());
     }
     if !notes.anchors().contains(&spend.anchor) {
         return Err("a spend under a root the account does not keep".into());
     }
-    env.checked(|| spend.check_for(&notes.scope(), out, binding, env.profile(), notes.key.on_l1()).map_err(|_| "the proof is not of this spend".into()))
+    env.checked(|| spend.check_of(&notes.scope(), (&amm::note_asset(asset), out), binding, env.profile(), notes.key.on_l1()).map_err(|_| "the proof is not of this spend".into()))
 }
 
 /// The `8-to-1` consolidation is of 2..=8 fresh unspent notes under a kept anchor, and its proof verifies.
@@ -4148,7 +4194,7 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::FissionOrder { owner_key, .. } => vec![*owner_key],
         MempoolAction::Market { act } => markets::touches(env, act),
         MempoolAction::ShieldedFaucet { .. } => env.pool.iter().map(|p| key_of(&p.faucet)).collect(),
-        MempoolAction::Shield { from, .. } => vec![*from],
+        MempoolAction::Shield { from, .. } | MempoolAction::TokensOut { from, .. } => vec![*from],
         MempoolAction::WalletAuthority { turn_hex } => custody::address(&env.inst, turn_hex).into_iter().collect(),
         MempoolAction::NameV2 { .. } => env.pool.iter().map(|p| p.notes).collect(),
         MempoolAction::ReverseOrderFund { terms_hex, .. } => reverse_terms(terms_hex).map(|t| t.address()).into_iter().collect(),
@@ -4316,6 +4362,8 @@ impl Draft {
             MempoolAction::FlowCurveOrder { .. } => 0,
             MempoolAction::SealedGgEnvelope { fee, .. } => *fee,
             MempoolAction::ShieldedExit { lamports, fee, .. } => lamports.saturating_add(*fee),
+            MempoolAction::TokensOut { amount, fee, .. } => self.worth(*amount).saturating_add(*fee),
+            MempoolAction::ShieldedTokensOut { amount, .. } => self.worth(*amount),
             MempoolAction::Shield { notes, fee, .. } => notes.iter().fold(*fee, |s, n| s.saturating_add(if n.asset == NATIVE { n.amount } else { self.worth(n.amount) })),
             MempoolAction::LandNote { note, fee, .. } => note.amount.saturating_add(*fee),
             MempoolAction::ReverseOrderFund { terms_hex, fee, .. } => reverse_terms(terms_hex).map_or(0, |t| t.lamports.saturating_add(*fee)),
@@ -6039,9 +6087,17 @@ fn told_items(words: &[u64]) -> Option<(Told, &[u64])> {
                 16
             }
             18 => {
-                let (back, mint, x) = (root(w, 4)?, root(w, 8)?, entry(0, 12, *w.get(13)?, [0; 4])?);
+                let (back, mint, x) = (root(w, 24)?, root(w, 28)?, entry(0, 32, *w.get(33)?, [0; 4])?);
                 exits.push(Exit::of(&Crossing { to: back, data: mint, ..x }));
                 deposits.push(Crossing { data: carried(&back, &mint), ..x });
+                44
+            }
+            19 => {
+                deposits.push(entry(0, 32, *w.get(33)?, carried(&root(w, 24)?, &root(w, 28)?))?);
+                36
+            }
+            20 => {
+                exits.push(Exit::of(&entry(0, 12, *w.get(13)?, root(w, 8)?)?));
                 16
             }
             14 => 20,

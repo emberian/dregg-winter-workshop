@@ -225,7 +225,7 @@ fn custody_inbox_kinds_reach_the_prover_as_value_or_tokens() {
             };
             let (to, back) = (key_of(&r.recipient), key_of(&r.refund));
             if token {
-                expected.tokens_back(to, r.amount, back, key_of(&r.mint), r.decimals).unwrap();
+                expected.tokens(to, r.amount, back, key_of(&r.mint), r.decimals).unwrap();
             } else {
                 expected.deposit_back(to, r.amount, back).unwrap();
             }

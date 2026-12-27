@@ -23,8 +23,12 @@ pub enum Item {
     Deposit { to: Name, lamports: String, made: bool },
     /// One that could not be taken in.
     Returned { lamports: String },
-    /// Tokens that came down for `to`. The ledger keeps none, so all of them go back, to `back`.
+    /// Tokens that came down for `to`, where they could not stay: all of them go back, to `back`.
     Tokens { to: Name, back: Name, mint: Name, amount: String, decimals: u8 },
+    /// Tokens that came down and are in the balance of `to`.
+    Brought { to: Name, mint: Name, amount: String, decimals: u8 },
+    /// Tokens that a transaction sends up, where L1 pays them from the mint's reserve.
+    Sent { to: Name, mint: Name, amount: String, decimals: u8 },
     /// A Solana account that came down.
     Arrival { account: Name, lamports: String },
     /// A message that somebody put into L1's queue.
@@ -46,7 +50,8 @@ impl Item {
         match self {
             Item::Deposit { to: a, .. } | Item::Arrival { account: a, .. } | Item::Call { from: a, .. } | Item::Account { account: a, .. } | Item::Leg { account: a, .. } | Item::Upgrade { account: a, .. } => Some(a),
             Item::Created { account, .. } => account.as_deref(),
-            Item::Exit { .. } | Item::Returned { .. } | Item::Tokens { .. } | Item::Fee { .. } => None,
+            Item::Brought { to, .. } => Some(to),
+            Item::Exit { .. } | Item::Returned { .. } | Item::Tokens { .. } | Item::Sent { .. } | Item::Fee { .. } => None,
         }
     }
 
@@ -56,6 +61,7 @@ impl Item {
             Item::Exit { to, lamports } => Some((Some(to), lamports)),
             Item::Returned { lamports } => Some((None, lamports)),
             Item::Tokens { back, .. } => Some((Some(back), "0")),
+            Item::Sent { to, .. } => Some((Some(to), "0")),
             _ => None,
         }
     }
@@ -121,9 +127,11 @@ pub fn steps(data: &[u8]) -> Option<Vec<Step>> {
             }
             17 => (Some(Item::Returned { lamports: n(12)? }), 16),
             18 => {
-                let (amount, decimals) = (n(12)?, u8::try_from(w(13)? >> 8).ok()?);
-                (Some(Item::Tokens { to: root(0)?, back: root(4)?, mint: root(8)?, amount, decimals }), 16)
+                let (amount, decimals) = (n(32)?, u8::try_from(w(33)? >> 8).ok()?);
+                (Some(Item::Tokens { to: root(0)?, back: root(24)?, mint: root(28)?, amount, decimals }), 44)
             }
+            19 => (Some(Item::Brought { to: root(0)?, mint: root(28)?, amount: n(32)?, decimals: u8::try_from(w(33)? >> 8).ok()? }), 36),
+            20 => (Some(Item::Sent { to: root(0)?, mint: root(8)?, amount: n(12)?, decimals: u8::try_from(w(13)? >> 8).ok()? }), 16),
             _ => return None,
         };
         if let Some(item) = item {
@@ -162,18 +170,22 @@ mod tests {
         put(&mut t, 9, 16, &[(0, 8), (12, 295)]);
         put(&mut t, 10, 4, &[(0, 5)]);
         put(&mut t, 17, 16, &[(12, 11)]);
-        put(&mut t, 18, 16, &[(0, 1), (4, 2), (8, 3), (12, 40), (13, 5 | 6 << 8)]);
+        put(&mut t, 18, 44, &[(0, 1), (24, 2), (28, 3), (32, 40), (33, 5 | 6 << 8)]);
+        put(&mut t, 19, 36, &[(0, 1), (24, 2), (28, 3), (32, 50), (33, 5 | 6 << 8)]);
+        put(&mut t, 20, 16, &[(0, 2), (8, 3), (12, 60), (13, 5 | 6 << 8)]);
         put(&mut t, 11, 36, &[(0, 7), (9, 7), (31, 1)]);
         put(&mut t, 3, 0, &[]);
         let s = steps(&bytes(&t)).unwrap();
         let name = |n: u8| format!("{n:02x}{}", "0".repeat(62));
-        assert_eq!(s.len(), 5);
+        assert_eq!(s.len(), 7);
         assert_eq!(s[0].items, [Item::Deposit { to: name(7), lamports: "500".into(), made: true }]);
         assert_eq!((&s[1].digest, s[1].items.len()), (&Some(name(9)), 3));
         assert!(matches!(&s[1].items[0], Item::Leg { lamports, signed: true, floor: None, nonce, .. } if lamports == "-300" && nonce == "6"));
         assert_eq!(s[3].items, [Item::Tokens { to: name(1), back: name(2), mint: name(3), amount: "40".into(), decimals: 6 }]);
         assert_eq!(s[3].items[0].pays(), Some((Some(name(2).as_str()), "0")));
-        assert!(matches!(&s[4].items[0], Item::Upgrade { nonce, .. } if nonce == "7"));
+        assert_eq!(s[4].items, [Item::Brought { to: name(1), mint: name(3), amount: "50".into(), decimals: 6 }]);
+        assert_eq!(s[5].items, [Item::Sent { to: name(2), mint: name(3), amount: "60".into(), decimals: 6 }]);
+        assert!(matches!(&s[6].items[0], Item::Upgrade { nonce, .. } if nonce == "7"));
         assert_eq!(s[1].items[1].pays(), Some((Some(name(8).as_str()), "295")));
         assert_eq!((&s[2].digest, s[2].items[0].pays()), (&None, Some((None, "11"))));
         // Cut anywhere, or with a kind that is not known, it is no batch's.
