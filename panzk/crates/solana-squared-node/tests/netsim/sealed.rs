@@ -13,7 +13,7 @@ use solana_squared_node::slots::{Given, encode_opens};
 use solana_squared_node::tickets;
 use solana_squared_node::wire::ShieldedRecordWire;
 
-use super::trader::{Trader, asks_ticket, envelope, settles, usd};
+use super::trader::{Trader, asks_ticket, envelope, met, pays_at_once, settles, usd};
 use super::*;
 
 impl Sim {
@@ -75,7 +75,7 @@ fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
     let (sell, sell_cap) = seller.offer_with(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50, FlowOrderCrowd::TradeNow);
     let second = s.submit(sell.clone());
     let sold = s.told(second).unwrap();
-    assert!(sold["pendingSelfSettle"] == true, "{sold}");
+    assert!(met(s.sequencer().unwrap(), &sold), "{sold}");
     let cleared = s.sequencer().unwrap().head().unwrap().cleared.clone().expect("a clearing");
     assert_eq!((cleared.filled, cleared.flow_curve.as_ref().unwrap().order_count), (2, 2));
     assert!(cleared.flow_curve.unwrap().matched_lots > 0);
@@ -91,9 +91,12 @@ fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
         assert!(!s.audit.words.iter().any(|w| w.contains(&hex::encode(cap.to_bytes()))));
     }
 
-    // Each settles its own order by what the batch cleared at, and spends its two notes as any other.
+    // The batch paid each, or each settles its own order by what the batch cleared at; and spends its two notes as any other.
     let had = [buyer.notes.len(), seller.notes.len()];
-    for (order, cap) in [(&buy, &buy_cap), (&sell, &sell_cap)] {
+    let waits = !pays_at_once(s.sequencer().unwrap());
+    buyer.look(s.sequencer().unwrap(), s.last_notes());
+    seller.look(s.sequencer().unwrap(), s.last_notes());
+    for (order, cap) in [(&buy, &buy_cap), (&sell, &sell_cap)].into_iter().filter(|_| waits) {
         let settles = settles(s.sequencer().unwrap(), order, cap);
         let id = s.submit(settles);
         s.told(id).unwrap();
@@ -261,7 +264,7 @@ fn what_is_locked_waits_for_the_members_and_is_opened_when_they_answer() {
 
     s.cuts.clear();
     let [sold, opened] = ids.map(|id| s.told(id).unwrap());
-    assert!(sold["pendingSelfSettle"] == true && opened["opened"] == true, "{sold} {opened}");
+    assert!(met(s.sequencer().unwrap(), &sold) && opened["opened"] == true, "{sold} {opened}");
     assert_eq!(s.account(&alice).nonce, before.nonce + 1);
     let cleared = s.sequencer().unwrap().head().unwrap().cleared.clone().expect("a clearing");
     assert_eq!((cleared.seq, cleared.filled), (seq, 2));
@@ -286,7 +289,7 @@ fn a_member_that_votes_and_gives_nothing_holds_up_nothing() {
     let ids = [s.submit(sell), s.submit(sealed)];
     let since = s.now;
     let [sold, opened] = ids.map(|id| s.told(id).unwrap());
-    assert!(sold["pendingSelfSettle"] == true && opened["opened"] == true, "{sold} {opened}");
+    assert!(met(s.sequencer().unwrap(), &sold) && opened["opened"] == true, "{sold} {opened}");
     assert!(s.audit.votes.iter().any(|v| v.signed.member == 0 && v.ballot.lane.seq == seq), "it voted");
     assert!(s.now - since < 10_000, "{} ms", s.now - since);
 }

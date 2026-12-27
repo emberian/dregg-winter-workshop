@@ -695,8 +695,13 @@ impl Sim {
     }
 
     fn body(&self, seq: u64) -> solana_squared_node::core::Body {
+        self.body_there(seq).expect("somebody has the batch")
+    }
+
+    /// The same, or `None` when all have let go of it, as they do once L1 has settled it.
+    fn body_there(&self, seq: u64) -> Option<solana_squared_node::core::Body> {
         let root = self.blocks()[seq as usize].batch;
-        self.live().find_map(|(_, n)| n.body(&root)).expect("somebody has the batch").into_owned()
+        self.live().find_map(|(_, n)| n.body(&root)).map(|b| b.into_owned())
     }
 
     fn settled(&self) -> u64 {

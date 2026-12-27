@@ -48,6 +48,16 @@ fn wired(r: &NoteRecord) -> ShieldedRecordWire {
     ShieldedRecordWire { commitment_hex: hex::encode(r.cm), leaf_index: 0, ciphertext_hex: hex::encode(&r.kem[..]), body_hex: hex::encode(r.body), sealed_hex: None }
 }
 
+/// Whether the batch that clears an order pays it as well. Where Solana is not shown what private notes do, the escrow waits for its owner ([`settles`]).
+pub fn pays_at_once(n: &NodeCore) -> bool {
+    n.env().pool.as_ref().unwrap().shielded.on_l1()
+}
+
+/// Whether the owner of an order heard `told` for one that was cleared.
+pub fn met(n: &NodeCore, told: &Value) -> bool {
+    if pays_at_once(n) { told["money"].is_string() && told["goods"].is_string() } else { told["pendingSelfSettle"] == true }
+}
+
 /// What the owner of `order`, which `cap` opens, sends once a batch cleared it: the proof of its two notes at the clearing that the state has beside its escrow.
 pub fn settles(n: &NodeCore, order: &MempoolAction, cap: &KeeperFillCap) -> MempoolAction {
     let MempoolAction::FlowCurveOrder { payout, .. } = order else { panic!("an order") };

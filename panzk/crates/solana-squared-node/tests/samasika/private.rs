@@ -9,7 +9,7 @@ use serde_json::json;
 use solana_squared_node::book::PublicPart;
 use solana_squared_node::note_history::Told;
 
-use super::trader::{Trader, asks_ticket, envelope, settles, usd};
+use super::trader::{Trader, asks_ticket, envelope, met, pays_at_once, settles, usd};
 use super::*;
 
 /// The stakes of the public network, in least bonds.
@@ -343,10 +343,12 @@ fn an_order_that_waits_outlives_a_restart_of_all_and_whoever_made_its_batch() {
         let (buy, cap, _) = buyer.offer_of_with(s.producer(0), FlowSide::Buy, &note, SOL, 80, 1_000, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
         let id = s.act(p(1), buy.clone());
         bought = Some((buy, cap));
+        let has = |s: &Sim, n: u64| s.body_there(n).is_some_and(|b| PublicPart::from_bytes(&b.public).unwrap().items.iter().any(|i| matches!(i.action, MempoolAction::FlowCurveOrder { .. })));
+        let of = |s: &Sim| (from..s.blocks().len() as u64).find(|n| has(s, *n));
+        s.until("the batch that has the order, before L1 has it", 60_000, |s| of(s).is_some());
+        maker = s.maker(of(&s).unwrap());
         assert_eq!(s.told(id).unwrap()["waits"], true);
         s.until("one state", 60_000, Sim::agree);
-        let has = |n: &u64| PublicPart::from_bytes(&s.body(*n).public).unwrap().items.iter().any(|i| matches!(i.action, MempoolAction::FlowCurveOrder { .. }));
-        maker = s.maker((from..s.blocks().len() as u64).find(has).expect("the batch that has the order"));
         if maker != 0 {
             break;
         }
@@ -371,7 +373,8 @@ fn an_order_that_waits_outlives_a_restart_of_all_and_whoever_made_its_batch() {
     s.act(p(to), sell.clone());
     s.until("both have cleared", 240_000, |s| s.producer(0).head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
     s.until("one state", 60_000, Sim::agree);
-    for (order, cap) in [bought.unwrap(), (sell, cap)] {
+    let waits_for_its_owner = !pays_at_once(s.producer(0));
+    for (order, cap) in [bought.unwrap(), (sell, cap)].into_iter().filter(|_| waits_for_its_owner) {
         let id = s.act(p(0), settles(s.producer(0), &order, &cap));
         s.told(id).unwrap();
         s.until("one state", 60_000, Sim::agree);
@@ -447,7 +450,7 @@ fn whoever_wins_the_slot_its_lock_opens_what_its_batch_has_sealed() {
         made = vec![(buy, buy_cap), (sell, sell_cap)];
         match s.told(second) {
             Ok(sold) => {
-                assert!(sold["pendingSelfSettle"] == true, "{sold}");
+                assert!(met(s.producer(0), &sold), "{sold}");
                 cleared = true;
             }
             // Nothing is opened for a block that loses its number to another: an order that was in such a block is shut to nobody, and no owner is told that it was opened.
@@ -464,9 +467,10 @@ fn whoever_wins_the_slot_its_lock_opens_what_its_batch_has_sealed() {
         }
     }
     assert!(cleared, "two private orders never met");
-    // Each owner settles its own, by whichever producer: nobody else can.
+    // Where the batch did not pay them each owner settles its own, by whichever producer: nobody else can.
     s.until("one state", 60_000, Sim::agree);
-    for (order, cap) in &made {
+    let waits_for_its_owner = !pays_at_once(s.producer(0));
+    for (order, cap) in made.iter().filter(|_| waits_for_its_owner) {
         let settles = settles(s.producer(0), order, cap);
         let id = s.act(p(2), settles);
         s.told(id).unwrap();
