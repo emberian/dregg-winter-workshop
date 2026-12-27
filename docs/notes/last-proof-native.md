@@ -4,7 +4,7 @@ The scalar lowering of the full custody room needs **224,965,288 rows**. B1 acce
 
 ## Reproduce the measurement
 
-Run on a build host with the generated artifacts. The room uses the fixed-seed full batch in `custody_room::ROOM`. Pick a fresh directory for each run. The streams and the permutation boundaries contain private witness data.
+Run on a build host with the generated artifacts. From `595f62987c` onward, `SolanaLift.Decider.WiredRows` emits the row templates that the native compiler reads. Run `scripts/emit-all solift/wired-rows` if the workspace predates that change. The room uses the fixed-seed full batch in `custody_room::ROOM`. Pick a fresh directory for each run. The streams and the permutation boundaries contain private witness data.
 
 ```sh
 set -euo pipefail
@@ -22,7 +22,7 @@ For sizing alone, give the native example just `dsig-v2/crates/dsig-lastproof/ar
 
 ## Measured shape
 
-On 2026-12-27 the regenerated rows matched the custody artifact with SHA-256 `fc72393e4ef133a029bd901e62d821246bc659e73f38dcbb2bdc30d0d6696c58`. Shapes change with the book and opening policy.
+The timing and memory numbers below use the compiler in `d9f5cad4aa`, before row construction moved to the Lean templates. On 2026-12-27 the regenerated rows matched the custody artifact with SHA-256 `fc72393e4ef133a029bd901e62d821246bc659e73f38dcbb2bdc30d0d6696c58`. Shapes change with the book and opening policy.
 
 | Source | Count |
 | --- | ---: |
