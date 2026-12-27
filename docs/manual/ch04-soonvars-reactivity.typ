@@ -145,9 +145,9 @@ original header and enforce the constraints named by its book.
 
 === Resolving or breaking an entry
 
-The table checks a proposed scalar against the current interval. Depending
-on the registered constraints, it also makes the following checks against
-the supplied witness.
+The table requires every dependency to have resolved and checks the proposed
+scalar against the current interval. The registered constraints determine
+what else it checks in the witness and in its own records.
 
 #manual-table(
   (126pt, 144pt, 1fr),
@@ -157,7 +157,7 @@ the supplied witness.
   [`LightconeWindow`], [Ancestor port and inclusive era range.], [Obtain a trusted clock and identify the correct ancestor.],
   [`StapledPool5Bounty`], [Expected Pool5 port commitment.], [Validate and settle the authorized value turn.],
   [`VeiledRabePolicy`], [Expected policy digest.], [Enforce access to the encrypted payload.],
-  [`CrossSoonRace`], [A sum uses distinct other peers already resolved in this table. Without a sum, the entry joins a race.], [Select the peers and required sum, or have each competitor declare the same race group.],
+  [`CrossSoonRace`], [Add this scalar to the values of distinct other peers already resolved here. Without a sum, the entry joins a race.], [Select the peers and required sum, or have each competitor declare the same race group.],
   [`ConfluentLattice`], [Membership in the initial interval as well as the narrowed bound.], [Relate the scalar to the result being proved.],
 )
 
@@ -167,7 +167,7 @@ the supplied witness.
   purpose: [Settle one pending identifier after matching the original header, checking the live membrane stack, era and constraints, and staging the result port.],
   inputs: [Header, membranes, current registry and era, scalar, four output words, optional capability, resolution witness and a caller-supplied staging function.],
   outputs: [The table saves the result, records the settled ID and breaks pending race peers. Failure propagates to their pending dependents.],
-  refusals: [A broken or settled entry, header mismatch, stripped membrane, expired window, violated constraint or staging error prevents commitment.],
+  refusals: [A broken or settled entry, unresolved dependency, header mismatch, stripped membrane, era outside the window, violated constraint or staging error prevents commitment.],
   law: [The staging function receives the header and output words. It must enforce the required proof and port relationship. An error leaves the table unchanged. External effects of that function need their own recovery rules.],
 )
 
@@ -226,9 +226,10 @@ lamport larger fails the reserved slot check.
 `plan` checks the destination evidence against the configured checkpoint
 authority, scope and exact order. It predicts the terminal reservation
 account. The bank adapter has to read the actual outcome and acknowledge
-that account under the same admission. The origin program pays the solver
-named by the verified fill or refunds the maker on verified absence. A
-local callback deadline supplies neither form of evidence.
+that account under the same admission. In this exercise the origin program
+pays the solver named by the verified fill or refunds the maker on verified
+absence after the order expires. A local callback deadline supplies
+neither form of evidence.
 
 The Lair resolves the active wait with a result binding the original
 admission, intent, checkpoint, terminal bytes, destination root and active
@@ -275,11 +276,11 @@ owner's and controller's consent to the exact descriptor.
 #block(breakable: false)[
 #manual-table(
   (84pt, 1fr),
-  [*Stage*], [*What the Bushel host checks or changes*],
-  [Suspend], [Authenticate the form at the current boundary. Capture the grant identity for a bounded action. Other forms may remain pending.],
+  [*Stage*], [*An owner-signed kernel call on the Bushel host*],
+  [Suspend], [Authenticate the form at the current boundary. For a bounded action, capture the grant identity if the slot is occupied. Other forms may remain pending.],
   [Park], [Verify the answer under this form and its registered kernel. Keep the proof even if its handler is unavailable. A different parked reply is refused.],
-  [Restore], [Authenticate the checkpoint under local policy, rebuild supported registrations and check retained evidence again. Preserve the difference between an open and a blinded view of the same root.],
-  [Deliver], [Require a live, unfrozen pending form and any reserved handler. Check the owner's tag over form, output and proposed action. Recheck evidence and any membrane proof, grant identity, authority and cumulative debit.],
+  [Restore], [Check the checkpoint against a trusted head, rebuild supported registrations and check retained evidence again. Preserve the difference between an open and a blinded view of the same root.],
+  [Deliver], [Require a live, unfrozen pending form and any reserved handler. Check the owner's tag over form, output and proposed action. Recheck the kernel proof. An action also needs its membrane proof, the captured grant, current authority and room for the cumulative debit.],
   [Commit], [Apply the designated write to live memory, retaining compatible sibling writes. Consume this form and record the result. Refuse a conflicting change to the result cell.],
 )
 ]
@@ -301,7 +302,7 @@ relevant predecessor.
 === Replaying a paid controller
 
 The recorded buyer in `paid_service/client/recorded.rs` follows another
-recovery rule. Start with the approved lease, sealed history and latest
+recovery rule. Start with the approved lease, authenticated history and latest
 independent pin. Reconstruct the original calls at their historical eras,
 checking the policy and request commitments. Only then advance the portal
 to the fresh bank observation, reattach the handles and compare the job
@@ -311,8 +312,9 @@ original portal and Soonvar state available for a corrected retry.
 
 In the lost-acknowledgement test a worker saves its proof, the controller
 confirms the callback and the buyer stops before paying. The worker must
-still supply the matching proof on restart. After the buyer pays, a
-second interruption loses the acknowledgement. Reopening both journals
+still supply the matching proof on restart. After the buyer issues a
+payment frame and the worker accepts it, a second interruption loses the
+acknowledgement. Reopening both journals
 and comparing the exact payment frame reconciles that tick. Redelivery
 advances zero additional ticks. #link(<ch-purchase>)[Chapter 21] follows
 the buyer and worker through collection.
@@ -328,10 +330,11 @@ bitmap. The caller supplies a filter and handler.
 at or below the cursor or already marked. Although the bitmap can represent
 gaps, the cursor requires increasing delivery. Filtering an event out still
 advances the cursor. A successful handler advances it and increments the
-fire count. Both leave the subscription active.
+fire count up to its maximum. Both leave the subscription active.
 
 A handler error leaves that trigger's cursor unchanged. `publish_and_react`
 has already appended the event, and earlier subscribers may have run.
-Retry the original event for the affected subscriber. If a handler can
-move value, bind the effect to an independently consumed right. A cursor
+Retry that event for the failed and skipped subscribers before delivering
+later events. If a handler can move value, bind the effect to an
+independently consumed right. A cursor
 alone cannot tell Bob whether the treasury paid before a crash.
