@@ -1253,8 +1253,10 @@ include hValid hPubLen hRows hMuls hShouts hN hclLen hnocoll in
 omit [Permutation] in
 /-- The joint count for any one query relation at each statement transcript.
 The affine bound must hold of this relation, including when it pools reads
-from executions under different permutations. -/
-theorem unsat_with_query
+from executions under different permutations. Keep the committed tables
+and their folds fixed in the outer union bound. Recompute their sum-check
+data against the specific batch in the inner count. -/
+theorem unsat_with_reweight
     (query : Zku1StmtCoin → QueryRelation)
     (hquery : ∀ cs η α, CWYZ26_AffineBaseFoldSound bin320 u.row.shape
       (query cs η α) (members.map BinPcsMember.trueFinal) traceCollision)
@@ -1263,8 +1265,10 @@ theorem unsat_with_query
     (hCapacity : ∀ cs, (claimsOf cs).length + wordCount (wcOf cs) ≤ Row.maxClaims)
     (hBinding : Zku1MemberBinding u c P pubIo claimsOf pubIoEval
       andTermEval mulTermEval shoutTermEval wcOf members)
+    (reweight : Zku1StmtCoin → BinPcsMember bin320 → BinPcsMember bin320)
     (hMembers : ∀ cs, ∀ m ∈ members,
-      m.Honest u.row.shape (claimsOf cs) (wcOf cs) (finalEvalOf u.row.finalVars) (wEval cs))
+      (reweight cs m).wTable = m.wTable ∧ (reweight cs m).trueFinal = m.trueFinal ∧
+      (reweight cs m).Honest u.row.shape (claimsOf cs) (wcOf cs) (finalEvalOf u.row.finalVars) (wEval cs))
     (hUnsat : ∀ m ∈ members, ¬ c.Sat pubIo (extractUniformWitness u P m.wTable)) :
     let AllZku1 := zku1CoinSpace u.row N rowVars mulVars shoutVars
     let acc := AllZku1.filter (verifyWithQuery u query claimsOf pfOf andP mulP shoutP pubIoEval
@@ -1484,12 +1488,29 @@ theorem unsat_with_query
         have hall : badStmtAll cs = true := List.any_eq_true.mpr ⟨m, hm, hbm⟩
         rw [hgood] at hall
         exact absurd hall (by decide)
+      let localMembers := members.map (reweight cs)
+      have finals : localMembers.map BinPcsMember.trueFinal = members.map BinPcsMember.trueFinal := by
+        unfold localMembers
+        rw [List.map_map]
+        exact List.map_congr_left fun m hm => (hMembers cs m hm).2.1
+      have honest : ∀ m ∈ localMembers, m.Honest u.row.shape (claimsOf cs) (wcOf cs)
+          (finalEvalOf u.row.finalVars) (wEval cs) := by
+        intro localM inside
+        obtain ⟨m, hm, rfl⟩ := List.mem_map.mp inside
+        exact (hMembers cs m hm).2.2
+      have notTrue : ∀ m ∈ localMembers,
+          (∃ cl ∈ claimsOf cs, ¬ cl.Holds (committedBitTable m.wTable)) ∨
+          ∃ wc ∈ wcOf cs, wc.2 ≠ wordTrue m.wTable wc.1 := by
+        intro localM inside
+        obtain ⟨m, hm, rfl⟩ := List.mem_map.mp inside
+        rw [(hMembers cs m hm).1]
+        exact hfalseClaims m hm
       have hopen := hValid.1 bin320 hValid.2.2.2.2.2 N hN (claimsOf cs) (wcOf cs)
         (hCapacity cs) (hclLen cs) (laneEvalsOf (pfOf cs))
         (ringPOf u.row (claimsOf cs) ((wcOf cs).map Prod.snd) (pfOf cs))
         (finalOf (pfOf cs)) (finalEvalOf u.row.finalVars) (wEval cs)
         (query cs)
-        traceCollision members (hMembers cs) (hquery cs) hfalseClaims hnocoll
+        traceCollision localMembers honest (by rw [finals]; exact hquery cs) notTrue hnocoll
       have hsub : (AllOpen.filter fun cOpen =>
             verifyWithQuery u query claimsOf pfOf andP mulP shoutP pubIoEval
               andTermEval mulTermEval shoutTermEval wcOf wEval (cs, cOpen)).length ≤
@@ -1527,6 +1548,33 @@ theorem unsat_with_query
   unfold zku1SoundnessBound
   exact zku1_ofDiv_le _ _ _ _ _ _ _ _ (length_coinPairs AllStmt AllOpen) hAllPos
     (Nat.two_pow_pos 320) hTwo hB1Q
+
+include hValid hPubLen hRows hMuls hShouts hN hclLen hnocoll in
+omit [Permutation] in
+/-- The joint count for any one query relation at each statement transcript.
+The affine bound must hold of this relation, including when it pools reads
+from executions under different permutations. -/
+theorem unsat_with_query
+    (query : Zku1StmtCoin → QueryRelation)
+    (hquery : ∀ cs η α, CWYZ26_AffineBaseFoldSound bin320 u.row.shape
+      (query cs η α) (members.map BinPcsMember.trueFinal) traceCollision)
+    (wcOf : Zku1StmtCoin → Option (WordClaimOn E))
+    (wEval : Zku1StmtCoin → E → E → List E → E)
+    (hCapacity : ∀ cs, (claimsOf cs).length + wordCount (wcOf cs) ≤ Row.maxClaims)
+    (hBinding : Zku1MemberBinding u c P pubIo claimsOf pubIoEval
+      andTermEval mulTermEval shoutTermEval wcOf members)
+    (hMembers : ∀ cs, ∀ m ∈ members,
+      m.Honest u.row.shape (claimsOf cs) (wcOf cs) (finalEvalOf u.row.finalVars) (wEval cs))
+    (hUnsat : ∀ m ∈ members, ¬ c.Sat pubIo (extractUniformWitness u P m.wTable)) :
+    let AllZku1 := zku1CoinSpace u.row N rowVars mulVars shoutVars
+    let acc := AllZku1.filter (verifyWithQuery u query claimsOf pfOf andP mulP shoutP pubIoEval
+      andTermEval mulTermEval shoutTermEval wcOf wEval)
+    Frac.ofDiv acc.length AllZku1.length ≤
+      zku1SoundnessBound u.row members.length pubIo.length rowVars mulVars shoutVars := by
+  exact unsat_with_reweight u hValid c P pubIo hPubLen rowVars hRows mulVars hMuls shoutVars hShouts
+    N hN claimsOf pfOf andP mulP shoutP pubIoEval andTermEval mulTermEval shoutTermEval hclLen
+    traceCollision hnocoll members query hquery wcOf wEval hCapacity hBinding
+    (fun _ m => m) (fun cs m hm => ⟨rfl, rfl, hMembers cs m hm⟩) hUnsat
 
 include hValid hPubLen hRows hMuls hShouts hN hclLen hnocoll hbf in
 /-- **Composed `ZKU1` unsoundness bound (`uniformZkVerify_unsat_prob_le_words`):**
@@ -1947,7 +1995,7 @@ theorem tooth_zku1ClaimBinding_witness (codeTable₀ : Nat → GF2_64) :
   mulDefectTab_zero_iff mulRow_zerocheck_sumcheck_sound
   shoutReadDefectList_zero_iff shoutRead_zerocheck_sumcheck_sound
   zku1ClaimBinding_of_witnessBitClaims
-  unsat_with_query uniformZkVerify_unsat_prob_le_words uniformZkVerify_unsat_prob_le uniformZkVerify_sound_extracts_sat
+  unsat_with_reweight unsat_with_query uniformZkVerify_unsat_prob_le_words uniformZkVerify_unsat_prob_le uniformZkVerify_sound_extracts_sat
   uniformZkVerify_sound_exists_sat verify_ok_implies_binPcsPowAccepts
   toothHonestW_sat tooth_forged_pubio_or_broken_and_row_rejected
   toothFullCircuit_wf toothFullHonestW_sat tooth_broken_mul_or_shout_rejected

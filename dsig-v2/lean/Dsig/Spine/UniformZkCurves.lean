@@ -60,7 +60,7 @@ theorem unsupported [Permutation] (c : SlabCircuit) (hm : c.mulRows ≠ [])
     verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proof = .error .unsupportedCircuit := by
   have h : circuitSupportedBool c = false := by
     simp [circuitSupportedBool, List.isEmpty_eq_false_iff.mpr hm]
-  rw [verifyUniformSlabZkWith, h]; rfl
+  rw [verifyUniformSlabZkWith, prepareUniformSlabZk, h]; rfl
 
 theorem ed25519_rejected [Permutation] (n : Nat) (pubIo : Array UInt64)
     (dest : Destination) (proof : ByteArray) :

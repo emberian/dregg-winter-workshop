@@ -563,10 +563,9 @@ def profileMismatchBool (req : Option BinZkProfile) (prof : BinZkProfile) : Bool
   | none => false
   | some rp => rp != prof
 
-/-- Full executable verifier returning either a structured refusal reason or the verified
-transcript/PCS witness; `dest` is the destination the protocol fixes on both sides (Rust
-`prove_slab_circuit*` / `verify_slab_circuit*` at `PlanChoice::Table(dest)`). -/
-def verifyUniformSlabZkWith [Permutation] (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray)
+/-- Replay through the handoff to the opening. The record contains inputs
+to the PCS verifier. Success here alone does not certify the opening. -/
+def prepareUniformSlabZk [Permutation] (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray)
     (reqProfile : Option BinZkProfile) (dest : Destination) (proofBytes : ByteArray) :
     Except Zku1Err Zku1Verified :=
   if !circuitSupportedBool c then .error .unsupportedCircuit else
@@ -597,9 +596,39 @@ def verifyUniformSlabZkWith [Permutation] (c : SlabCircuit) (pubIo : Array UInt6
             segVars layoutBitVars rowVars wordSlots copSlots rl wiring with
         | .error e => .error e
         | .ok (rBatch, codeClaim, codeWc, tPcs, replay) =>
-          match verifyBoundWithWords plan.row wire.opening.root [codeClaim] codeWc wire.opening.pcs tPcs with
-          | .error e => .error (.pcs e)
-          | .ok () => .ok ⟨wire, prof, plan, reserved, rBatch, codeClaim, codeWc, tPcs, replay⟩
+          .ok ⟨wire, prof, plan, reserved, rBatch, codeClaim, codeWc, tPcs, replay⟩
+
+/-- Full executable verifier returning either a structured refusal reason or the verified
+transcript/PCS witness; `dest` is the destination the protocol fixes on both sides (Rust
+`prove_slab_circuit*` / `verify_slab_circuit*` at `PlanChoice::Table(dest)`). -/
+def verifyUniformSlabZkWith [Permutation] (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray)
+    (reqProfile : Option BinZkProfile) (dest : Destination) (proofBytes : ByteArray) :
+    Except Zku1Err Zku1Verified :=
+  match prepareUniformSlabZk c pubIo context reqProfile dest proofBytes with
+  | .error e => .error e
+  | .ok v =>
+    match verifyBoundWithWords v.plan.row v.wire.opening.root [v.codeClaim]
+        v.codeWordClaim v.wire.opening.pcs v.tPcs with
+    | .error e => .error (.pcs e)
+    | .ok () => .ok v
+
+theorem verified_iff_prepared [Permutation] {c : SlabCircuit} {pubIo : Array UInt64}
+    {ctx : ByteArray} {req : Option BinZkProfile} {dest : Destination} {bs : ByteArray}
+    {v : Zku1Verified} :
+    verifyUniformSlabZkWith c pubIo ctx req dest bs = .ok v ↔
+    prepareUniformSlabZk c pubIo ctx req dest bs = .ok v ∧
+    verifyBoundWithWords v.plan.row v.wire.opening.root [v.codeClaim]
+      v.codeWordClaim v.wire.opening.pcs v.tPcs = .ok () := by
+  constructor
+  · intro h
+    unfold verifyUniformSlabZkWith at h
+    split at h; · cases h
+    split at h; · cases h
+    cases h
+    exact ⟨by assumption, by assumption⟩
+  · rintro ⟨pre, pcs⟩
+    rw [verifyUniformSlabZkWith, pre]
+    simp only [pcs]
 
 /-- **Executable byte-level hiding `ZKU1` `SlabCircuit` verifier (`verifyUniformSlabZkBytes`).** -/
 def verifyUniformSlabZkBytes [Permutation] (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination)
@@ -726,10 +755,10 @@ theorem placePlan_popcount {segVars layoutBitVars copSlots bv : Nat} {u : Unifor
     popcountNat (bankIndexMask rp) ≤ 22 := by
   obtain ⟨rp', _, hif⟩ := Option.bind_eq_some_iff.mp h
   by_cases hc : popcountNat (bankIndexMask rp') ≤ 22
-  · rw [ite_cond_eq_true _ _ (eq_true hc), Option.some_inj] at hif
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true hc), Option.some_inj] at hif
     subst hif
     exact hc
-  · rw [ite_cond_eq_false _ _ (eq_false hc)] at hif
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false hc)] at hif
     cases hif
 
 theorem resolveUniformPlanGo_valid (dest : Destination) (segVars layoutBitVars copSlots : Nat)
@@ -913,8 +942,8 @@ theorem verifyUniformSlabZkBytes_accept_iff [Permutation] (c : SlabCircuit) (pub
     | error e => rw [hRes] at hAcc; cases hAcc
     | ok v =>
       refine ⟨v, rfl, ?_⟩
-      have hW := hRes
-      unfold verifyUniformSlabZkWith at hW
+      obtain ⟨hW, hPcs⟩ := verified_iff_prepared.mp hRes
+      unfold prepareUniformSlabZk at hW
       split at hW; · cases hW
       split at hW; · cases hW
       split at hW; · cases hW
@@ -928,8 +957,6 @@ theorem verifyUniformSlabZkBytes_accept_iff [Permutation] (c : SlabCircuit) (pub
       rename_i plan reserved hPlan
       split at hW; · cases hW
       rename_i rBatch codeClaim codeWc tPcs replay hCop
-      split at hW; · cases hW
-      rename_i hPcs
       injection hW with hvEq
       subst hvEq
       have hRoot := decodeSlabProofWire_root_len _ wire hDec
@@ -954,7 +981,8 @@ theorem verifyUniformSlabZkWith_pubIoLen [Permutation] (c : SlabCircuit) (pubIo 
     (ctx : ByteArray) (req : Option BinZkProfile) (dest : Destination) (proofBytes : ByteArray)
     (v : Zku1Verified) (h : verifyUniformSlabZkWith c pubIo ctx req dest proofBytes = .ok v) :
     (pubIoToBitVecs pubIo).length = c.pubIoWords.length := by
-  unfold verifyUniformSlabZkWith at h
+  replace h := (verified_iff_prepared.mp h).1
+  unfold prepareUniformSlabZk at h
   split at h; · cases h
   split at h; · cases h
   split at h
@@ -1274,7 +1302,8 @@ theorem verifyUniformSlabZkWith_folded [Permutation] {c : SlabCircuit} {pubIo : 
     : Folded v.replay v.plan v.reserved v.codeWordClaim v.tPcs ∧
       (∀ bank, BankHolds bank v.replay.queries → ReplayChecks v.wire v.replay (circuitRowVars c) bank) ∧
       c.mulRows = [] ∧ c.allShoutReads = [] := by
-  unfold verifyUniformSlabZkWith at h
+  replace h := (verified_iff_prepared.mp h).1
+  unfold prepareUniformSlabZk at h
   split at h; · cases h
   rename_i hs
   have supp : circuitSupportedBool c = true := by simpa using hs
@@ -1295,7 +1324,6 @@ theorem verifyUniformSlabZkWith_folded [Permutation] {c : SlabCircuit} {pubIo : 
   split at h; · cases h
   split at h; · cases h
   rename_i rBatch codeClaim codeWc tPcs r hCop
-  split at h; · cases h
   cases h
   obtain ⟨folded, check⟩ := coprocessor_equations hCop
   exact ⟨folded, check, hm, noReads⟩
@@ -1445,7 +1473,7 @@ private theorem frac_lt_of_certified {α : Type} (space : List α) (good accept 
     have empty : (space.filter good).length = 0 := by omega
     rw [empty, Nat.zero_mul] at many
     exact Nat.not_lt_zero _ many
-  rw [Dsig.ConcreteSecurity.Frac.ofDiv, dif_pos pos, Dsig.ConcreteSecurity.Frac.lt_def]
+  rw [Dsig.ConcreteSecurity.Frac.ofDiv, dite_eq_left pos, Dsig.ConcreteSecurity.Frac.lt_def]
   exact Nat.lt_of_lt_of_le many (Nat.mul_le_mul_right ε.den
     (Dsig.Piop.Twist.length_filter_mono space good accept ok))
 
@@ -1624,12 +1652,11 @@ theorem tooth_bad_zku1_magic_rejected (c : SlabCircuit) (pubIo : Array UInt64) (
     decodeZku1Opening badOpenBytes = none ∧
     verifyUniformSlabZkBytes c pubIo dest badProofBytes = false := by
   refine ⟨decodeZku1Opening_bad_tag badOpenBytes hBadZku1, ?_⟩
-  unfold verifyUniformSlabZkBytes verifyUniformSlabZkWith
-  split; · rfl
-  split; · rfl
-  split; · rfl
-  rw [decodeSlabProofWire_bad_slp_tag _ hBadSlp]
-  rfl
+  apply Bool.eq_false_iff.mpr
+  intro accepted
+  obtain ⟨v, _, decoded, _⟩ := (verifyUniformSlabZkBytes_accept_iff _ _ _ _).mp accepted
+  rw [decodeSlabProofWire_bad_slp_tag _ hBadSlp] at decoded
+  cases decoded
 
 /-- **Tooth 2 (`tooth_tampered_sumcheck_claim_rejected`):**
 (a) tampering the claimed opening value `v ↦ v + 1` on any accepted single-claim opening triggers
@@ -1711,7 +1738,7 @@ theorem tooth_weak_toy_queries3_rejected_by_deployable :
     (⟨shippedRow20Q, 1, 16, 8⟩ : UniformPlanConfig).planDeployableValid = true := by
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
 
-#assert_std_axioms UniformPlanConfig.planShapeValid_iff UniformPlanConfig.planValid_iff
+#assert_std_axioms verified_iff_prepared UniformPlanConfig.planShapeValid_iff UniformPlanConfig.planValid_iff
   UniformPlanConfig.planDeployableValid_iff UniformPlanConfig.planDeployableValid_implies_specValid
   mkPlanFromRow_valid uniformPlanForSlab128_valid uniformPlanCandidates_valid placePlan_popcount resolveUniformPlan_valid verifyBoundWithWords_none_eq_verifyBound
   verifyBoundWithWords_none_eq_binPcsVerify verifyBoundWithWords_accept_iff
