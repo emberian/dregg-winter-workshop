@@ -45,7 +45,8 @@ State lives in scripts/lean_spec_locks.json:
   ``module_declaration: "pending"`` only while a restored module awaits its crate-root wiring lane;
   that explicit marker degrades the check to file existence/non-emptiness for that one file.
 * ``axiom_roots``: Lean packages and root modules for ``--axioms`` (``X.+`` is every module under ``X``,
-  for a library without a module that imports the rest). That mode needs built
+  for a library without a module that imports the rest). A public root with a matching statement
+  glob also checks that entire library, including modules outside the public imports. That mode needs built
   ``.olean`` files, so it is separate from ``--check``; it runs
   ``scripts/lean_axiom_gate/AxiomGate.lean`` and fails if any theorem under the root depends on an
   axiom outside ``propext``, ``Classical.choice``, ``Quot.sound``.
@@ -934,6 +935,20 @@ def run_axioms(state: dict, only: list[str]) -> list[str]:
             mods = [".".join(f.relative_to(pkg).with_suffix("").parts) for f in files]
             if not mods:
                 errors.append(f"axioms: {r['package']} has no module under {top}")
+                continue
+        elif any(e["package"] == r["package"] and r["module"] + ".+" in e["args"]
+                 for e in state.get("statement_roots", [])):
+            # Use the same import set as the statement gate. Compiled module
+            # metadata identifies programs whose main declarations conflict.
+            glob = r["module"] + ".+"
+            proc = subprocess.run([lake_bin, "exe", "olean-audit", "--library-imports", glob],
+                                  cwd=pkg, capture_output=True, text=True)
+            try:
+                mods = json.loads(proc.stdout.strip().splitlines()[-1])
+                if proc.returncode or not isinstance(mods, list) or r["module"] not in mods:
+                    raise ValueError("the public root must still be checked")
+            except (ValueError, IndexError) as e:
+                errors.append(f"axioms: cannot generate imports for {glob}: {e}: {proc.stderr[-500:]}")
                 continue
         cmd = [lake_bin, "env", "lean", *LEAN_MEM_CAP, "--run", str(AXIOM_GATE), ",".join(mods), *r.get("prefixes", [])]
         proc = subprocess.run(cmd, cwd=pkg, capture_output=True, text=True)

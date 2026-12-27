@@ -5,6 +5,7 @@ import OleanAudit.Paths
 
     lake exe olean-audit [flags] <root module>...
     lake exe olean-audit --self-test
+    lake exe olean-audit --library-imports M.+
     lake exe olean-audit --paths MODULES ROOTS DEST
 
 The paths mode takes one module or theorem per line, checks the roots' axioms,
@@ -142,7 +143,8 @@ def modulesUnder (m : Name) (search : List System.FilePath) : IO (Array Name) :=
   -- from one compiled root, so two distinct trees must not silently shadow.
   let mut sources := []
   for dir in ("." : System.FilePath) :: (← getSrcSearchPath) do
-    if ← (Lean.modToFilePath dir m "").isDir then
+    let hasModule ← (Lean.modToFilePath dir m "lean").pathExists
+    if hasModule || (← (Lean.modToFilePath dir m "").isDir) then
       let path ← IO.FS.realPath dir
       unless sources.contains path do sources := path :: sources
   if sources.length > 1 then
@@ -151,9 +153,8 @@ def modulesUnder (m : Name) (search : List System.FilePath) : IO (Array Name) :=
   let dirs := if sources.isEmpty then search else sources
   for dir in dirs do
     let base := Lean.modToFilePath dir m ""
-    unless ← base.isDir do continue
     let mut out := if ← (Lean.modToFilePath dir m ext).pathExists then #[m] else #[]
-    let mut todo := [(base, m)]
+    let mut todo := if ← base.isDir then [(base, m)] else []
     while let (d, n) :: rest := todo do
       todo := rest
       for e in ← d.readDir do
@@ -162,35 +163,6 @@ def modulesUnder (m : Name) (search : List System.FilePath) : IO (Array Name) :=
           out := out.push (n.str (e.fileName.dropEnd (ext.length + 1)).toString)
     unless out.isEmpty do return out.qsort Name.lt
   throw <| IO.userError s!"no modules for {m}.+ in the project or on the search path"
-
-unsafe def selfTest : IO UInt32 := do
-  -- In dsig, hide all compiled directories: both independent sources must still be
-  -- discovered. In a dependent project, exercise the compiled fallback instead.
-  let localProbe ← (Lean.modToFilePath "." `AuditProbe "").isDir
-  let search ← if localProbe then pure [] else searchPathRef.get
-  let roots ← modulesUnder `AuditProbe search
-  unless roots.contains `AuditProbe.Clean && roots.contains `AuditProbe.Slop do
-    IO.eprintln s!"[FAIL] incomplete AuditProbe.+ source list: {roots}"
-    return 1
-  let opts : Shape.Opts := { strictTelescopes := true, refute := true, coverage := true, jobs := 4 }
-  let slop ← audit #[`AuditProbe.Slop] #[`AuditProbe] opts
-  let clean ← audit #[`AuditProbe.Clean] #[`AuditProbe] opts
-  let mut bad := 0
-  for (d, needle) in slopExpect do
-    let about := (slop.findings.filter (·.1 == (`AuditProbe.Slop).str d)).map (·.2)
-    let ok := if needle == "-" then about.isEmpty else about.any fun f => (f.splitOn needle).length > 1
-    unless ok do
-      bad := bad + 1
-      IO.eprintln s!"[FAIL] {d}: expected {needle}, got {about}"
-  unless slop.report.any (·.startsWith "coverage: AuditProbe.Slop.encode ") do
-    bad := bad + 1
-    IO.eprintln s!"[FAIL] encode: not reported as covered only by size, got {slop.report}"
-  for (_, f) in clean.findings do
-    bad := bad + 1
-    IO.eprintln s!"[FAIL] clean probe: {f}"
-  IO.println s!"olean-audit --self-test: {slopExpect.length + 1} expectations on the slop probe, \
-    {clean.theorems} clean theorems, {bad} failures"
-  return if bad == 0 then 0 else 1
 
 /-- What a line of the baseline is of, its rule and its declaration, and the reason after them. -/
 def baselineParts (l : String) : String × String :=
@@ -222,16 +194,59 @@ partial def programs (mods : Array Name) : IO NameSet := do
   for m in mods do if ← go m then out := out.insert m
   return out
 
-def expandRoots (roots : Array Name) : IO (Array Name) := do
+def expandRoots (roots : Array Name) (verbose := true) : IO (Array Name) := do
   let mut out := #[]
   for r in roots do
     let .str m "+" := r | out := out.push r
     let mods ← modulesUnder m (← searchPathRef.get)
     let progs ← programs mods
-    unless progs.isEmpty do
+    if verbose && !progs.isEmpty then
       IO.println s!"olean-audit: left out of {m}.+, audit singly: {" ".intercalate (progs.toList.map toString)}"
     out := out ++ mods.filter (!progs.contains ·)
   return out
+
+/-- The axiom gate and the statement audit share root discovery, including program exclusions. -/
+def libraryImports (root : String) : IO (Array Name) := do
+  let .ok a := parseArgs {} [root] | throw <| IO.userError s!"invalid library root {root}"
+  expandRoots a.roots false
+
+unsafe def selfTest : IO UInt32 := do
+  -- In dsig, hide all compiled directories: both independent sources must still be
+  -- discovered. A dependent project may have only compiled modules.
+  let localProbe ← (Lean.modToFilePath "." `AuditProbe "").isDir
+  let search ← if localProbe then pure [] else searchPathRef.get
+  let roots ← modulesUnder `AuditProbe search
+  -- The audit itself is a program. Its checking library is not.
+  let tool ← libraryImports "OleanAudit.+"
+  if tool.contains `OleanAudit || !tool.contains `OleanAudit.Checks then
+    IO.eprintln s!"[FAIL] incorrect program exclusion: {tool}"
+    return 1
+  let exported ← libraryImports "AuditProbe.+"
+  unless roots == exported do
+    IO.eprintln s!"[FAIL] axiom gate import list {exported} differs from AuditProbe sources {roots}"
+    return 1
+  unless roots.contains `AuditProbe.Clean && roots.contains `AuditProbe.Slop do
+    IO.eprintln s!"[FAIL] incomplete AuditProbe.+ source list: {roots}"
+    return 1
+  let opts : Shape.Opts := { strictTelescopes := true, refute := true, coverage := true, jobs := 4 }
+  let slop ← audit #[`AuditProbe.Slop] #[`AuditProbe] opts
+  let clean ← audit #[`AuditProbe.Clean] #[`AuditProbe] opts
+  let mut bad := 0
+  for (d, needle) in slopExpect do
+    let about := (slop.findings.filter (·.1 == (`AuditProbe.Slop).str d)).map (·.2)
+    let ok := if needle == "-" then about.isEmpty else about.any fun f => (f.splitOn needle).length > 1
+    unless ok do
+      bad := bad + 1
+      IO.eprintln s!"[FAIL] {d}: expected {needle}, got {about}"
+  unless slop.report.any (·.startsWith "coverage: AuditProbe.Slop.encode ") do
+    bad := bad + 1
+    IO.eprintln s!"[FAIL] encode: not reported as covered only by size, got {slop.report}"
+  for (_, f) in clean.findings do
+    bad := bad + 1
+    IO.eprintln s!"[FAIL] clean probe: {f}"
+  IO.println s!"olean-audit --self-test: {slopExpect.length + 1} expectations on the slop probe, \
+    {clean.theorems} clean theorems, {bad} failures"
+  return if bad == 0 then 0 else 1
 
 unsafe def run (a : Args) : IO UInt32 := do
   if a.roots.isEmpty then
@@ -264,6 +279,10 @@ end OleanAudit
 unsafe def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
   if args == ["--self-test"] then return ← OleanAudit.selfTest
+  if let ["--library-imports", root] := args then
+    let mods ← OleanAudit.libraryImports root
+    IO.println (toJson (mods.map Name.toString)).compress
+    return 0
   if let ["--paths", mods, roots, dest] := args then
     enableInitializersExecution
     let imports := (← IO.FS.lines mods).map fun m => ({ module := m.toName, importAll := true } : Import)
