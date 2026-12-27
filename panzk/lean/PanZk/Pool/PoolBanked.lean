@@ -322,15 +322,16 @@ theorem pool5AssociationBanked_sat (d : Nat) (pubIo : List (BitVec 64)) (w : Nat
       Dsig.Compiler.SlabDsl.SlabSt.toCircuit]) pubIo w h
 
 /-- Write the banked circuits the Solana pool registers, and their depth-2 test forms, with their
-bank maps: `pool5_spend_banked_d{2,12}`, `pool5_consolidate_banked_d{2,12}`,
+bank maps: `pool5_spend_banked_d{2,12,20}`, `pool5_consolidate_banked_d{2,12}`,
 `coreceipt_fill_banked_d{2,12}`, `pool5_payword_banked_d{2,12}_s16`,
 `pool5_association_banked_d{2,6}` (`.slbc`, `.bmap`). When requested, write the depth-2
 consolidation WPRG from the same flat circuit that supplies its eight-input banked key.
 The two smaller widths add `pool5_consolidate_{2,4}in_banked_d{2,12}`. -/
 def emitPoolBanked (out : String) (includeConsolidateWprg : Bool := false) : IO Unit := do
-  for d in [2, 12] do
+  for d in [2, Pool5Spend.pool5Depth, Pool5Spend.pool5MaxDepth] do
     emitBanked s!"pool5-spend d={d}" (pool5SpendCircuit d)
       s!"{out}/pool5_spend_banked_d{d}.slbc" s!"{out}/pool5_spend_banked_d{d}.bmap"
+  for d in [2, 12] do
     let flat ← if includeConsolidateWprg && d == 2 then
         Pool5Consolidate.emitConsolidateFlat d s!"{out}/pool5_consolidate_d{d}.wprg"
       else pure (pool5ConsolidateCircuit d)

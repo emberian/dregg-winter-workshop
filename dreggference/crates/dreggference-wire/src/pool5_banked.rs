@@ -177,6 +177,20 @@ struct OffchainBanked {
     map: BankMap,
 }
 
+/// Off-chain only. Never offer the recursive key to a frozen L1 program.
+pub fn wide_spend_artifacts() -> (&'static [u8], &'static BankMap) {
+    static WIDE: std::sync::OnceLock<OffchainBanked> = std::sync::OnceLock::new();
+    let wide = WIDE.get_or_init(|| {
+        let art = artifact!("pool5_spend_banked_d20", 2_000_000);
+        let slbc = crate::pool5_joinsplit::inflate_gz(art.slbc_gz, art.raw_len);
+        let map = BankMap::parse(art.bmap).expect("Lean-emitted depth-20 spend map");
+        assert_eq!(map.flat_words, crate::pool5::pool5_spend_words(crate::pool5::POOL5_QUAD_MAX_DEPTH));
+        assert_eq!(map.banked_words(), u32::from_le_bytes(slbc[8..12].try_into().unwrap()) as usize);
+        OffchainBanked { slbc, map }
+    });
+    (&wide.slbc, &wide.map)
+}
+
 static CONSOLIDATE_LOADED: [std::sync::OnceLock<OffchainBanked>; 6] =
     [const { std::sync::OnceLock::new() }; 6];
 
