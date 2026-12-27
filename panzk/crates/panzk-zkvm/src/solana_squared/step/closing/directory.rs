@@ -45,6 +45,7 @@ pub struct Pins {
     pub authority: Root,
     pub edit: Root,
     pub gate: Root,
+    /// The four hiding guest descriptors under the collection key.
     pub studio: Root,
 }
 
@@ -160,6 +161,19 @@ fn credential_key() -> Root {
     })
 }
 
+/// The hiding proof descriptors, in Studio program order. A receiver
+/// derives these from the registered word circuits. Zero disables a guest.
+#[derive(Clone, Copy, Debug)]
+pub struct StudioKeys(pub [Root; 4]);
+
+impl StudioKeys {
+    pub fn pin(self) -> Root {
+        use crate::solana_squared::collection::{CollectionKey, STUDIO};
+        let d = dsig_field::keccak::digest50_to_words(&CollectionKey::new(STUDIO).digest());
+        chain_from(chain(&[[d[0],d[1],d[2],d[3]], [d[4],d[5],d[6],0]]), &self.0)
+    }
+}
+
 /// Only a candidate. The checked receiver's proof is needed to execute it.
 pub struct Candidate {
     kind: Kind,
@@ -167,6 +181,7 @@ pub struct Candidate {
     after: Frame,
     binding: Binding,
     request: Option<Request>,
+    guest: Option<Root>,
     arena: Vec<u64>,
 }
 
@@ -177,14 +192,13 @@ impl Candidate {
             return Err(StepError::Refused);
         }
         let Binding { instance, tx, account, nonce, slot } = binding;
-        let request = if kind == Kind::Seal {
+        let request = if matches!(kind, Kind::Seal | Kind::Mint | Kind::Move) {
             None
         } else {
             let descriptor = match kind {
                 Kind::Edit => pins.edit,
                 Kind::Scoped | Kind::Trade => pins.gate,
-                Kind::Mint | Kind::Move => pins.studio,
-                Kind::Seal => unreachable!(),
+                Kind::Seal | Kind::Mint | Kind::Move => unreachable!(),
             };
             if descriptor == ZERO {
                 return Err(StepError::Shape("no receiver for this action"));
@@ -213,7 +227,7 @@ impl Candidate {
         ]
         .as_flattened()
         .to_vec();
-        Ok(Self { kind, before, after, binding, request, arena })
+        Ok(Self { kind, before, after, binding, request, guest: None, arena })
     }
 
     pub fn directory(pins: Pins, binding: Binding, before: Frame, metadata: [Root; 2], replay: &Replay) -> Result<Self, StepError> {
@@ -281,18 +295,26 @@ impl Candidate {
     /// The same leaf and two tree witnesses used by the browser-facing
     /// collection. Guest verification by the host is a preflight. As for
     /// an edit, the bound program additionally requires the receiver child.
-    pub fn studio(pins: Pins, binding: Binding, before: Frame,
+    pub fn studio(pins: Pins, keys: StudioKeys, binding: Binding, before: Frame,
                   leg: &crate::solana_squared::collection::CollectionLeg,
                   profile: dsig_binfield::BinZkProfile) -> Result<Self, StepError> {
         use super::studio::{Beside, Update};
-        if pins.studio == ZERO || before.config != pins.config() || before.studio != super::super::short(&leg.before.commitment()) {
+        use crate::solana_squared::collection::CollectionMove;
+        let which = match &leg.action {
+            CollectionMove::Mint(m) => usize::from(m.piece.kind),
+            CollectionMove::Transfer(_) => 3,
+        };
+        let guest = keys.0.get(which).copied().filter(|d| *d != ZERO).ok_or(StepError::Shape("unregistered Studio guest"))?;
+        if pins.studio != keys.pin() || before.config != pins.config() || before.studio != super::super::short(&leg.before.commitment()) {
             return Err(StepError::Refused);
         }
         let beside = Beside { directory: before.directory, doors: before.doors, config: before.config };
         let update = Update::checked(&binding.instance, beside, leg, profile).map_err(|_| StepError::Refused)?;
-        let (mint, studio, request, tape) = update.into_parts();
+        let (mint, studio, _, tape) = update.into_parts();
         let kind = if mint { Kind::Mint } else { Kind::Move };
-        let mut candidate = Self::prepare(kind, pins, binding, before, Frame { studio, ..before }, [ZERO; 2], request)?;
+        let mut candidate = Self::prepare(kind, pins, binding, before, Frame { studio, ..before }, [ZERO; 2], ZERO)?;
+        candidate.guest = Some(guest);
+        candidate.arena.extend_from_slice(keys.0.as_flattened());
         candidate.arena.extend(tape);
         Ok(candidate)
     }
@@ -326,6 +348,9 @@ impl Candidate {
     }
 
     pub fn prove(&self, receiver: Option<(&Descriptor, &LastWireProof)>, seed: [u8; 32]) -> Result<LastWireProof, StepError> {
+        if self.guest.is_some() {
+            return Err(StepError::Shape("a Studio leg requires a hiding guest proof"));
+        }
         let mut arena = self.arena.clone();
         match (self.request, receiver) {
             (None, None) => (),
@@ -339,6 +364,22 @@ impl Candidate {
             }
             _ => return Err(StepError::Shape("missing or mismatched directory receiver")),
         }
+        self.prove_arena(arena, seed)
+    }
+
+    /// Check the four transcript streams of a hiding child under the
+    /// selected descriptor. The bound book compares the child's entire
+    /// public output and the seven context words with the update.
+    pub fn prove_studio(&self, desc: &Descriptor, streams: &[Vec<u64>; 4], seed: [u8; 32]) -> Result<LastWireProof, StepError> {
+        if self.guest != Some(desc.digest()) {
+            return Err(StepError::Shape("wrong Studio guest"));
+        }
+        let mut arena = self.arena.clone();
+        arena[10] = desc.append_main_block(&mut arena, streams)?;
+        self.prove_arena(arena, seed)
+    }
+
+    fn prove_arena(&self, arena: Vec<u64>, seed: [u8; 32]) -> Result<LastWireProof, StepError> {
         let exec = self.execute(arena)?;
         let room = self.room();
         if !SemTileCounts::of(&exec).fits(&room) {
@@ -407,22 +448,41 @@ mod tests {
         let wallet = Wallet::from_seed(&[42; 32], &pk);
         let to = wallet.address(&wallet.index(&[43; 8]));
         let mut studio = Book::new(CollectionKey::new(STUDIO));
-        let before = Frame { directory: [8; 4], studio: short(&studio.state().commitment()), doors: [9; 4], config: PINS.config() };
+        let keys = StudioKeys([[11;4],[12;4],[13;4],[14;4]]);
+        let pins = Pins { studio: keys.pin(), ..PINS };
+        let refuses_guest_omission = |c: &Candidate, expected| {
+            assert_eq!(c.guest, Some(expected));
+            assert!(c.prove(None, [0; 32]).is_err());
+            for base in [0, 1] {
+                let mut arena = c.arena.clone();
+                arena[10] = base;
+                let exec = run(c, arena);
+                assert_ne!(exec.statement.outcome, SemOutcome::Ok);
+                // Check that the program computed the right update and
+                // reached the child, rather than failing on a stale root.
+                for wanted in [pins.studio, c.before.commitment(), c.after.commitment()] {
+                    assert!(exec.hash_ops.iter().any(|(_, h)| *h == wanted));
+                }
+            }
+        };
+        let before = Frame { directory: [8; 4], studio: short(&studio.state().commitment()), doors: [9; 4], config: pins.config() };
         let secret = Secret { seed: [3,4,5,6], settings: 91 };
         let mint = studio.mint(&account, 0, &secret, false, &to, profile, &[7; 32], [8; 32]).unwrap();
-        let c = Candidate::studio(PINS, AT, before, &mint, profile).unwrap();
-        assert_eq!(c.request().unwrap().descriptor, PINS.studio);
-        refuses_omission(&c);
+        let c = Candidate::studio(pins, keys, AT, before, &mint, profile).unwrap();
+        refuses_guest_omission(&c, keys.0[0]);
+        let mut swapped = keys;
+        swapped.0.swap(0, 3);
+        assert!(Candidate::studio(pins, swapped, AT, before, &mint, profile).is_err());
         let missing = Pins { studio: ZERO, ..PINS };
-        assert!(Candidate::studio(missing, AT, Frame { config: missing.config(), ..before }, &mint, profile).is_err());
+        assert!(Candidate::studio(missing, keys, AT, Frame { config: missing.config(), ..before }, &mint, profile).is_err());
         studio.take(&account, &[0; 50], &mint, profile).unwrap();
         assert_eq!(c.after(), Frame { studio: short(&studio.state().commitment()), ..before });
         let held = studio.envelopes[0].open(&wallet, &pk, &studio.records[0]).unwrap();
         let moved = studio.transfer(&account, &[0; 50], 0, &held, &sk, &to, profile, &[9; 32], [10; 32]).unwrap();
-        assert!(Candidate::studio(PINS, AT, before, &moved, profile).is_err());
+        assert!(Candidate::studio(pins, keys, AT, before, &moved, profile).is_err());
         let binding = Binding { nonce: AT.nonce + 1, slot: AT.slot + 1, ..AT };
-        let transfer = Candidate::studio(PINS, binding, c.after(), &moved, profile).unwrap();
-        refuses_omission(&transfer);
+        let transfer = Candidate::studio(pins, keys, binding, c.after(), &moved, profile).unwrap();
+        refuses_guest_omission(&transfer, keys.0[3]);
         studio.take(&account, &[0; 50], &moved, profile).unwrap();
         assert_eq!(transfer.after(), Frame { studio: short(&studio.state().commitment()), ..before });
     }
