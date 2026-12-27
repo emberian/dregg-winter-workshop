@@ -1399,9 +1399,9 @@ theorem inj_vec {α : Type} {p : Dec α} (hp : Inj p) (lim item : Nat) : Inj (De
   inj_bnd List.length (inj_count lim item) (fun n => many_length n) fun n => inj_many hp n
 
 theorem inj_opening (db : Nat) : Inj (Dec.opening db) :=
-  inj_bnd Opening.base (inj_vec inj_gf _ _) (fun _ => always_bnd fun _ => always_fmap fun _ => rfl) fun _ =>
-  inj_bnd Opening.ext (inj_vec inj_ext _ _) (fun _ => always_fmap fun _ => rfl) fun _ =>
-  inj_fmap Opening.sibs (inj_vec (inj_take db) _ _) fun _ => rfl
+  inj_bnd OpeningAt.base (inj_vec inj_gf _ _) (fun _ => always_bnd fun _ => always_fmap fun _ => rfl) fun _ =>
+  inj_bnd OpeningAt.ext (inj_vec inj_ext _ _) (fun _ => always_fmap fun _ => rfl) fun _ =>
+  inj_fmap OpeningAt.sibs (inj_vec (inj_take db) _ _) fun _ => rfl
 
 theorem inj_canopy (db : Nat) : Inj (Dec.canopy db) :=
   inj_bnd List.length (inj_count _ _)
@@ -1415,20 +1415,20 @@ theorem inj_canopy (db : Nat) : Inj (Dec.canopy db) :=
       · simp only [h, ite_false]; exact inj_many (inj_take db) n
 
 theorem inj_body (dw : Nat) : Inj (body dw) :=
-  inj_bnd Proof.lanes (inj_vec (inj_many inj_ext 64) _ _)
+  inj_bnd ProofAt.lanes (inj_vec (inj_many inj_ext 64) _ _)
     (fun _ => always_bnd fun _ => always_bnd fun _ => always_bnd fun _ => always_bnd fun _ => always_bnd fun _ =>
       always_bnd fun _ => always_fmap fun _ => rfl) fun _ =>
-  inj_bnd Proof.sumcheck (inj_vec inj_pair _ _)
+  inj_bnd ProofAt.sumcheck (inj_vec inj_pair _ _)
     (fun _ => always_bnd fun _ => always_bnd fun _ => always_bnd fun _ => always_bnd fun _ => always_bnd fun _ =>
       always_fmap fun _ => rfl) fun _ =>
-  inj_bnd Proof.terms (inj_vec inj_pair _ _)
+  inj_bnd ProofAt.terms (inj_vec inj_pair _ _)
     (fun _ => always_bnd fun _ => always_bnd fun _ => always_bnd fun _ => always_bnd fun _ => always_fmap fun _ => rfl) fun _ =>
-  inj_bnd Proof.roots (inj_vec (inj_take _) _ _)
+  inj_bnd ProofAt.roots (inj_vec (inj_take _) _ _)
     (fun _ => always_bnd fun _ => always_bnd fun _ => always_bnd fun _ => always_fmap fun _ => rfl) fun _ =>
-  inj_bnd Proof.final (inj_vec inj_ext _ _) (fun _ => always_bnd fun _ => always_bnd fun _ => always_fmap fun _ => rfl) fun _ =>
-  inj_bnd Proof.openings (inj_vec (inj_opening _) _ _) (fun _ => always_bnd fun _ => always_fmap fun _ => rfl) fun _ =>
-  inj_bnd Proof.nonce inj_word (fun _ => always_fmap fun _ => rfl) fun _ =>
-  inj_fmap Proof.canopies (inj_vec (inj_canopy _) _ _) fun _ => rfl
+  inj_bnd ProofAt.final (inj_vec inj_ext _ _) (fun _ => always_bnd fun _ => always_bnd fun _ => always_fmap fun _ => rfl) fun _ =>
+  inj_bnd ProofAt.openings (inj_vec (inj_opening _) _ _) (fun _ => always_bnd fun _ => always_fmap fun _ => rfl) fun _ =>
+  inj_bnd ProofAt.nonce inj_word (fun _ => always_fmap fun _ => rfl) fun _ =>
+  inj_fmap ProofAt.canopies (inj_vec (inj_canopy _) _ _) fun _ => rfl
 
 /-- **An opening has one encoding**: two byte strings that decode to the same proof are the same. -/
 theorem decodeProof_inj (dw : Nat) (a b : Bytes) (pf : Proof) (ha : decodeProof (8 * dw) a = some pf)
