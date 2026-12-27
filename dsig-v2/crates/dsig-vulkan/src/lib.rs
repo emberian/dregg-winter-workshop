@@ -273,6 +273,9 @@ pub(crate) enum Kernel {
     LastHash = 105,
     LastSum = 106,
     LastCells = 107,
+    LastHashedR0 = 108,
+    LastHashedRound = 109,
+    LastHashedFold = 110,
 }
 
 /// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
@@ -360,7 +363,7 @@ macro_rules! spirv {
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `build.rs`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 108] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 111] = [
     (spirv!("keccak_trace"), 3, None, false, false),
     (spirv!("merkle_leaf"), 2, None, false, false),
     (spirv!("merkle_node"), 1, None, false, false),
@@ -470,6 +473,9 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 108] = [
     (spirv!("last_hash"), 3, None, false, false),
     (spirv!("last_sum"), 3, None, false, false),
     (spirv!("last_cells"), 3, None, false, false),
+    (spirv!("last_hashed_r0"), 3, None, false, false),
+    (spirv!("last_hashed_round"), 4, None, false, false),
+    (spirv!("last_hashed_fold"), 3, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -670,7 +676,7 @@ impl Device {
             .iter()
             .enumerate()
             .map(|(i, &(b, n, sg, rsg, cm))| {
-                if last_only && !(Kernel::LastTransform as usize..=Kernel::LastCells as usize).contains(&i) {
+                if last_only && !(Kernel::LastTransform as usize..=Kernel::LastHashedFold as usize).contains(&i) {
                     (vec![], 0, None, false, false)
                 } else {
                     (spirv_words(b), n, sg, rsg, cm)

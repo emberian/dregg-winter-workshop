@@ -234,7 +234,7 @@ fn a_batch_has_room_in_its_proof() {
     let mut wrong = m.clone();
     let L1ExecutionKind::L1ZkProof { room, .. } = &mut wrong.execution;
     *room = format!("{ROOM}:{}", "00".repeat(32));
-    assert!(crate::core::check_keys(&wrong, RoleKind::Sequencer).unwrap_err().contains("another key"));
+    assert!(crate::core::check_keys(&wrong, RoleKind::Sequencer, false).unwrap_err().contains("another key"));
 
     let mut env = Env::new(&m, None, dir.path()).unwrap();
     let state = DeskState::genesis(&env, &m).unwrap();

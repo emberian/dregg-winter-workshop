@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=64) in;
+#include "include/dispatch.glsl"
+
+// First round of Dsig.LastProof.Hashed over raw table bytes (digits or arbitrary bytes).
+// One 64-thread workgroup processes a grid-strided sequence of row pairs, one thread per
+// bit-place u in 0..64. All Keccak equations at x = 0..5 stay in F_p (single u32 in
+// Montgomery form); only the weighted sums enter E = F_p[X]/(X^6 - 31).
+layout(binding=0, std430) readonly buffer Input { uint t[]; };
+layout(binding=1, std430) readonly buffer Weights { uint w[]; };
+layout(binding=2, std430) writeonly buffer Output { uint outWords[]; };
+layout(push_constant) uniform Params {
+    uint halfRows, low, workgroups, p3, p4, p5, p6, p7;
+    uint groups;
+} pc;
+
+const uint P = 2013265921u;
+const uint R = 268435454u;
+const uint R2 = 1172168163u;
+const uint KINDS[7] = uint[7](3u, 4u, 5u, 6u, 26u, 27u, 28u);
+const uint RHO[25] = uint[25](
+    0u, 1u, 62u, 28u, 27u, 36u, 44u, 6u, 55u, 20u,
+    3u, 10u, 43u, 25u, 39u, 41u, 45u, 15u, 21u, 8u,
+    18u, 2u, 61u, 56u, 14u
+);
+const uint PI_SRC[25] = uint[25](
+    0u, 6u, 12u, 18u, 24u,
+    3u, 9u, 10u, 16u, 22u,
+    1u, 7u, 13u, 19u, 20u,
+    4u, 5u, 11u, 17u, 23u,
+    2u, 8u, 14u, 15u, 21u
+);
+
+struct E { uint x[6]; };
+
+uint addp(uint a, uint b) { uint v = a + b; return min(v, v - P); }
+uint subp(uint a, uint b) { uint v = a - b; return min(v, v + P); }
+uint reduceProduct(uint64_t s) {
+    uint hi, lo;
+    umulExtended(uint(s) * 0x88000001u, P, hi, lo);
+    return subp(uint(s >> 32), hi);
+}
+uint timesFp(uint a, uint b) {
+    return reduceProduct(uint64_t(a) * uint64_t(b));
+}
+uint toMont(uint v) {
+    return reduceProduct(uint64_t(v) * uint64_t(R2));
+}
+uint xorFp(uint a, uint b) {
+    uint p = timesFp(a, b);
+    return subp(addp(a, b), addp(p, p));
+}
+uint chiFp(uint b0, uint b1, uint b2) {
+    uint n = subp(b2, timesFp(b1, b2));
+    return xorFp(b0, n);
+}
+
+E zeroE() {
+    E r;
+    [[unroll]] for (int i = 0; i < 6; ++i) r.x[i] = 0u;
+    return r;
+}
+E addE(E a, E b) {
+    [[unroll]] for (int i = 0; i < 6; ++i) a.x[i] = addp(a.x[i], b.x[i]);
+    return a;
+}
+E timesE(E a, E b) {
+    uint v[11];
+    [[unroll]] for (int j = 0; j < 6; ++j) v[5 + j] = b.x[j];
+    [[unroll]] for (int j = 1; j < 6; ++j) v[j - 1] = reduceProduct(uint64_t(b.x[j]) * 268435390u);
+    E c;
+    [[unroll]] for (int i = 0; i < 6; ++i) {
+        uint s = 0u;
+        [[unroll]] for (int j = 0; j < 6; j += 2)
+            s = addp(s, reduceProduct(uint64_t(a.x[j]) * v[5 + i - j] + uint64_t(a.x[j + 1]) * v[4 + i - j]));
+        c.x[i] = s;
+    }
+    return c;
+}
+E loadW(uint slot) {
+    E v;
+    [[unroll]] for (uint c = 0u; c < 6u; ++c) v.x[c] = w[6u * slot + c];
+    return v;
+}
+void addScaled(inout E acc, uint eqwSlot, uint fMont) {
+    if (fMont == 0u) return;
+    [[unroll]] for (uint c = 0u; c < 6u; ++c)
+        acc.x[c] = addp(acc.x[c], timesFp(w[6u * eqwSlot + c], fMont));
+}
+
+uint digit(uint row, uint b, uint u) {
+    uint idx = row * 2048u + u * 32u + b;
+    return (t[idx >> 2] >> (8u * (idx & 3u))) & 255u;
+}
+uint lineCell(uint rLo, uint rHi, uint b, uint u, uint xR) {
+    uint lo = toMont(digit(rLo, b, u));
+    uint hi = toMont(digit(rHi, b, u));
+    return addp(lo, timesFp(subp(hi, lo), xR));
+}
+uint chiAt(uint rLo, uint rHi, uint lane, uint u, uint xR) {
+    uint row5 = (lane / 5u) * 5u;
+    uint c0 = lane % 5u;
+    uint s0 = PI_SRC[row5 + c0];
+    uint s1 = PI_SRC[row5 + (c0 + 1u) % 5u];
+    uint s2 = PI_SRC[row5 + (c0 + 2u) % 5u];
+    uint b0 = lineCell(rLo, rHi, s0, (u + 64u - RHO[s0]) & 63u, xR);
+    uint b1 = lineCell(rLo, rHi, s1, (u + 64u - RHO[s1]) & 63u, xR);
+    uint b2 = lineCell(rLo, rHi, s2, (u + 64u - RHO[s2]) & 63u, xR);
+    return chiFp(b0, b1, b2);
+}
+
+shared uint s_lo[7];
+shared uint s_hi[7];
+shared uint s_red[64][6];
+
+void reduceWrite(uint wg, uint u, uint x, E val) {
+    barrier();
+    [[unroll]] for (uint c = 0u; c < 6u; ++c) s_red[u][c] = val.x[c];
+    barrier();
+    [[dont_unroll]] for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (u < stride) {
+            [[unroll]] for (uint c = 0u; c < 6u; ++c)
+                s_red[u][c] = addp(s_red[u][c], s_red[u + stride][c]);
+        }
+        barrier();
+    }
+    if (u == 0u) {
+        [[unroll]] for (uint c = 0u; c < 6u; ++c)
+            outWords[(wg * 6u + x) * 6u + c] = s_red[0][c];
+    }
+}
+
+void main() {
+    if (dsigGroupID() >= pc.groups) return;
+    uint wg = dsigGroupID();
+    uint u = gl_LocalInvocationID.x;
+    E lamMont = loadW(0u);
+    E eqpMont = loadW(27u + u);
+    E acc0 = zeroE(), acc1 = zeroE(), acc2 = zeroE();
+    E acc3 = zeroE(), acc4 = zeroE(), acc5 = zeroE();
+
+    [[dont_unroll]] for (uint pair = wg; pair < pc.halfRows; pair += pc.workgroups) {
+        barrier();
+        if (u < 7u) {
+            s_lo[u] = digit(pair, 31u, KINDS[u]);
+            s_hi[u] = digit(pair + pc.halfRows, 31u, KINDS[u]);
+        }
+        barrier();
+        bool on0 = (s_lo[0] | s_hi[0]) != 0u;
+        bool on1 = (s_lo[1] | s_hi[1]) != 0u;
+        bool on2 = (s_lo[2] | s_hi[2]) != 0u;
+        bool on3 = (s_lo[3] | s_hi[3]) != 0u;
+        bool on4 = (s_lo[4] | s_hi[4]) != 0u;
+        bool on5 = (s_lo[5] | s_hi[5]) != 0u;
+        bool on6 = (s_lo[6] | s_hi[6]) != 0u;
+        if (!(on0 || on1 || on2 || on3 || on4 || on5 || on6)) continue;
+
+        uint r0Lo = pair;
+        uint r0Hi = pair + pc.halfRows;
+        uint r1Lo = pair > 0u ? pair - 1u : 0u;
+        uint r1Hi = pair + pc.halfRows > 0u ? pair + pc.halfRows - 1u : 0u;
+        uint r2Lo = pair > 1u ? pair - 2u : 0u;
+        uint r2Hi = pair + pc.halfRows > 1u ? pair + pc.halfRows - 2u : 0u;
+
+        E eqrMont = timesE(loadW(91u + pair % pc.low), loadW(91u + pc.low + pair / pc.low));
+        E weightMont = timesE(eqrMont, eqpMont);
+        bool hasBits = on0 || on4 || on2 || on3;
+
+        [[dont_unroll]] for (uint x = 0u; x < 6u; ++x) {
+            uint xR = x * R;
+            uint s0 = addp(toMont(s_lo[0]), timesFp(subp(toMont(s_hi[0]), toMont(s_lo[0])), xR));
+            uint s1 = addp(toMont(s_lo[1]), timesFp(subp(toMont(s_hi[1]), toMont(s_lo[1])), xR));
+            uint s2 = addp(toMont(s_lo[2]), timesFp(subp(toMont(s_hi[2]), toMont(s_lo[2])), xR));
+            uint s3 = addp(toMont(s_lo[3]), timesFp(subp(toMont(s_hi[3]), toMont(s_lo[3])), xR));
+            uint s4 = addp(toMont(s_lo[4]), timesFp(subp(toMont(s_hi[4]), toMont(s_lo[4])), xR));
+            uint s5 = addp(toMont(s_lo[5]), timesFp(subp(toMont(s_hi[5]), toMont(s_lo[5])), xR));
+            uint s6 = addp(toMont(s_lo[6]), timesFp(subp(toMont(s_hi[6]), toMont(s_lo[6])), xR));
+            E accA = zeroE();
+            E accB = zeroE();
+
+            if (on0 || on4) {
+                uint both = addp(s0, s4);
+                [[dont_unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    uint oc = lineCell(r0Lo, r0Hi, c, u, xR);
+                    uint p = lineCell(r0Lo, r0Hi, (c + 4u) % 5u, u, xR);
+                    uint q = lineCell(r0Lo, r0Hi, (c + 1u) % 5u, (u + 63u) & 63u, xR);
+                    uint o5 = lineCell(r0Lo, r0Hi, 5u + c, u, xR);
+                    addScaled(accA, 1u + 5u + c, timesFp(both, subp(o5, xorFp(p, q))));
+                    addScaled(accB, 1u + c, timesFp(both, subp(timesFp(oc, oc), oc)));
+                }
+            }
+            if (on0) {
+                [[dont_unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    uint oc = lineCell(r0Lo, r0Hi, c, u, xR);
+                    uint o10 = lineCell(r0Lo, r0Hi, 10u + c, u, xR);
+                    uint col = 0u;
+                    [[dont_unroll]] for (uint y = 0u; y < 5u; ++y)
+                        col = addp(col, lineCell(r1Lo, r1Hi, c + 5u * y, u, xR));
+                    uint d = subp(addp(oc, addp(o10, o10)), col);
+                    addScaled(accA, 1u + c, timesFp(s0, d));
+                }
+            }
+            if (on4 || on6) {
+                uint chi0 = chiAt(r1Lo, r1Hi, 0u, u, xR);
+                uint v0 = xorFp(chi0, lineCell(r0Lo, r0Hi, 27u, u, xR));
+                uint own25 = on4 ? lineCell(r0Lo, r0Hi, 25u, u, xR) : 0u;
+                if (on4) addScaled(accA, 1u + 25u, timesFp(s4, subp(own25, v0)));
+                if (on6) addScaled(accA, 1u + 0u, timesFp(s6, subp(lineCell(r0Lo, r0Hi, 0u, u, xR), v0)));
+                [[dont_unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    uint colChi = (c == 0u) ? own25 : 0u;
+                    [[dont_unroll]] for (uint y = 0u; y < 5u; ++y) {
+                        uint l = c + 5u * y;
+                        if (l == 0u) continue;
+                        uint cl = chiAt(r1Lo, r1Hi, l, u, xR);
+                        if (on4) colChi = addp(colChi, cl);
+                        if (on6) addScaled(accA, 1u + l, timesFp(s6, subp(lineCell(r0Lo, r0Hi, l, u, xR), cl)));
+                    }
+                    if (on4) {
+                        uint oc = lineCell(r0Lo, r0Hi, c, u, xR);
+                        uint o10 = lineCell(r0Lo, r0Hi, 10u + c, u, xR);
+                        uint d = subp(addp(oc, addp(o10, o10)), colChi);
+                        addScaled(accA, 1u + c, timesFp(s4, d));
+                    }
+                }
+            }
+            if (on1) {
+                [[dont_unroll]] for (uint b = 0u; b < 25u; ++b) {
+                    uint ob = lineCell(r0Lo, r0Hi, b, u, xR);
+                    uint u2 = lineCell(r2Lo, r2Hi, b, u, xR);
+                    uint u1 = lineCell(r1Lo, r1Hi, 5u + b % 5u, u, xR);
+                    addScaled(accA, 1u + b, timesFp(s1, subp(ob, xorFp(u2, u1))));
+                }
+            }
+            if (on2 || on3) {
+                uint finV = lineCell(r0Lo, r0Hi, 31u, 25u, xR);
+                uint o27 = u < 8u ? lineCell(r0Lo, r0Hi, 27u, u, xR) : 0u;
+                uint s23 = addp(s2, s3);
+                [[dont_unroll]] for (uint b = 0u; b < 25u; ++b) {
+                    uint ob = lineCell(r0Lo, r0Hi, b, u, xR);
+                    if (b < 17u) {
+                        uint pad = 0u;
+                        if (u < 8u) pad = timesFp(lineCell(r0Lo, r0Hi, 31u, 8u + b, xR), o27);
+                        if (b == 16u && u == 63u) pad = addp(pad, finV);
+                        uint tk = lineCell(r0Lo, r0Hi, 31u, 32u + b, xR);
+                        if (on2) {
+                            uint blk = addp(timesFp(tk, lineCell(r1Lo, r1Hi, b, u, xR)), pad);
+                            uint u2 = lineCell(r2Lo, r2Hi, b, u, xR);
+                            addScaled(accA, 1u + b, timesFp(s2, subp(ob, xorFp(u2, blk))));
+                        }
+                        if (on3) {
+                            uint d = timesFp(subp(R, tk), subp(ob, pad));
+                            addScaled(accA, 1u + b, timesFp(s3, d));
+                        }
+                    } else {
+                        if (on2) {
+                            uint u2 = lineCell(r2Lo, r2Hi, b, u, xR);
+                            addScaled(accA, 1u + b, timesFp(s2, subp(ob, u2)));
+                        }
+                        if (on3) {
+                            addScaled(accA, 1u + b, timesFp(s3, ob));
+                        }
+                    }
+                    addScaled(accB, 1u + b, timesFp(s23, subp(timesFp(ob, ob), ob)));
+                }
+            }
+            if (on5) {
+                uint off0 = lineCell(r1Lo, r1Hi, 5u, u, xR);
+                uint d0 = subp(lineCell(r0Lo, r0Hi, 0u, u, xR), xorFp(lineCell(r1Lo, r1Hi, 25u, u, xR), off0));
+                addScaled(accA, 1u + 0u, timesFp(s5, d0));
+                [[dont_unroll]] for (uint b = 1u; b < 25u; ++b) {
+                    uint cb = chiAt(r2Lo, r2Hi, b, u, xR);
+                    uint off = lineCell(r1Lo, r1Hi, 5u + b % 5u, u, xR);
+                    uint d = subp(lineCell(r0Lo, r0Hi, b, u, xR), xorFp(cb, off));
+                    addScaled(accA, 1u + b, timesFp(s5, d));
+                }
+            }
+
+            E total = hasBits ? addE(accA, timesE(lamMont, accB)) : accA;
+            E term = timesE(weightMont, total);
+            if (x == 0u) acc0 = addE(acc0, term);
+            else if (x == 1u) acc1 = addE(acc1, term);
+            else if (x == 2u) acc2 = addE(acc2, term);
+            else if (x == 3u) acc3 = addE(acc3, term);
+            else if (x == 4u) acc4 = addE(acc4, term);
+            else acc5 = addE(acc5, term);
+        }
+    }
+
+    reduceWrite(wg, u, 0u, acc0);
+    reduceWrite(wg, u, 1u, acc1);
+    reduceWrite(wg, u, 2u, acc2);
+    reduceWrite(wg, u, 3u, acc3);
+    reduceWrite(wg, u, 4u, acc4);
+    reduceWrite(wg, u, 5u, acc5);
+}

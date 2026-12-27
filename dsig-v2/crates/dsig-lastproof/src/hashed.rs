@@ -1171,6 +1171,11 @@ pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire, told:
         told(part, s);
     }
     let rows = bound.expect("a table of two rows at least").ends();
+    finish_cells(lam, &tau, k, rows, &mut rounds, wire)
+}
+
+/// Finish the eleven word-and-place rounds once the `k` row rounds have produced the three bound rows.
+fn finish_cells(lam: E, tau: &[E], k: usize, rows: [Vec<E>; 3], rounds: &mut EqRounds<'_>, wire: &mut Wire) -> Ended {
     // The words and the places: every read and public table as a table of the cells of a row.
     let mut reads: Vec<Vec<E>> = (0..READS)
         .map(|j| {
@@ -1207,17 +1212,126 @@ pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire, told:
     }
     let values: [E; READS] = std::array::from_fn(|j| reads[j][0]);
     wire.send_elements(&values);
-    Ended { point: rounds.at, values, rows }
+    Ended { point: std::mem::take(&mut rounds.at), values, rows }
 }
 
-/// The check alone, on a transcript of its own, for a test: the coin, the point `τ'`, the elements sent, the check's point. `digits`: the
-/// first round on whole numbers, which a table of digits allows.
-pub fn alone(table: &[u8], k: usize, digits: bool, name: [u8; 32]) -> (E, Vec<E>, Vec<E>, Vec<E>) {
+/// GPU version of [`check`]: runs all `k` row-variable rounds on the VRAM-resident table in `tree`,
+/// computes the three bound rows via `along_rows`, and finishes the eleven tiny cell rounds on CPU.
+#[cfg(feature = "vulkan")]
+pub(crate) fn check_gpu(
+    tree: &dsig_vulkan::lastproof::LastTree<'_>,
+    k: usize,
+    wire: &mut Wire,
+    told: &mut dyn FnMut(&str, f64),
+) -> Result<Ended, dsig_vulkan::Error> {
+    check_gpu_with_cut(tree, k, None, wire, told)
+}
+
+#[cfg(feature = "vulkan")]
+pub(crate) fn check_gpu_with_cut(
+    tree: &dsig_vulkan::lastproof::LastTree<'_>,
+    k: usize,
+    cut: Option<usize>,
+    wire: &mut Wire,
+    told: &mut dyn FnMut(&str, f64),
+) -> Result<Ended, dsig_vulkan::Error> {
+    let n = ROW + k;
+    let lam = wire.challenge();
+    let tau: Vec<E> = (0..n).map(|_| wire.draw()).collect();
+    let (eqw, eqp) = (eq_table(&tau[k..k + 5]), eq_table(&tau[k + 5..]));
+    let mut rounds = EqRounds::new(&tau);
+    let lam_mont: [u32; 6] = factor(lam).0;
+    let mut eqw_plain = [0u32; 26 * 6];
+    for (b, e) in eqw[..26].iter().enumerate() {
+        eqw_plain[6 * b..6 * (b + 1)].copy_from_slice(&e.0);
+    }
+    let mut col_w_plain = [0u32; 5 * 6];
+    for x in 0..5 {
+        let s: E = (x..25).step_by(5).map(|l| eqw[l]).sum();
+        col_w_plain[6 * x..6 * (x + 1)].copy_from_slice(&s.0);
+    }
+    let mut eqp_mont = [0u32; 64 * 6];
+    for (u, e) in eqp.iter().enumerate() {
+        eqp_mont[6 * u..6 * (u + 1)].copy_from_slice(&factor(*e).0);
+    }
+    let scaled_coords = |es: &[E]| -> Vec<u32> { es.iter().flat_map(|e| factor(*e).0).collect() };
+    let mut spent = [0f64; 4];
+    let row_eq = |bits: usize| {
+        let rest: Vec<E> = tau[k - bits..k].iter().rev().copied().collect();
+        let (lo, hi) = rest.split_at(bits / 2);
+        (scaled_coords(&eq_table(lo)), scaled_coords(&eq_table(hi)))
+    };
+    let eq_bound = |at: &[[u32; 6]]| {
+        let rev: Vec<E> = at.iter().rev().copied().map(E).collect();
+        eq_table(&rev).into_iter().flat_map(|e| factor(factor(e)).0).collect()
+    };
+    let bind = |vals: &[u32; 36]| -> [u32; 6] {
+        let terms = vals.as_chunks::<6>().0;
+        let values: [E; 6] = std::array::from_fn(|i| E(terms[i]));
+        rounds.round(&interpolate(&values), wire).0
+    };
+    let on_stage = |idx: usize, secs: f64| {
+        spent[idx] += secs;
+    };
+    match cut {
+        Some(c) => tree.reduce_hashed_with_cut(c, &lam_mont, &eqw_plain, &col_w_plain, &eqp_mont, row_eq, eq_bound, bind, on_stage)?,
+        None => tree.reduce_hashed(&lam_mont, &eqw_plain, &col_w_plain, &eqp_mont, row_eq, eq_bound, bind, on_stage)?,
+    }
+    let t_ends = std::time::Instant::now();
+    let at_rows = eq_table(&rounds.at[..k].iter().rev().copied().collect::<Vec<E>>());
+    let mut rows_vec = Vec::with_capacity(3);
+    for up in 0..3 {
+        let mut by = at_rows[up..].to_vec();
+        by[0] = at_rows[..=up].iter().copied().sum();
+        by.resize(1 << k, E::ZERO);
+        let coords: Vec<u32> = by.iter().flat_map(|e| e.0).collect();
+        let sums = tree.along_rows(&coords)?;
+        let row: Vec<E> = (0..1 << ROW).map(|i| E(std::array::from_fn(|j| sums[j * (1 << ROW) + i]))).collect();
+        rows_vec.push(row);
+    }
+    spent[3] += t_ends.elapsed().as_secs_f64();
+    for (part, s) in [" the rows' first round", " their second", " their others", " the table bound to them"].iter().zip(spent) {
+        told(part, s);
+    }
+    let rows: [Vec<E>; 3] = rows_vec.try_into().unwrap();
+    Ok(finish_cells(lam, &tau, k, rows, &mut rounds, wire))
+}
+
+/// GPU version of [`alone`], returning every `Ended` field (`rows`, `values`, `point`) alongside the
+/// transcript output for bit-exact differential testing across arbitrary `cut` values.
+#[cfg(feature = "vulkan")]
+pub fn alone_gpu(
+    dev: &dsig_vulkan::Device,
+    table: &[u8],
+    k: usize,
+    cut: Option<usize>,
+    name: [u8; 32],
+) -> Result<(E, Vec<E>, Vec<E>, Vec<E>, [Vec<E>; 3], [E; READS]), dsig_vulkan::Error> {
+    let mut wire = Wire { state: name, out: vec![] };
+    let lam = wire.challenge();
+    let mut drawn = Wire { state: name, out: vec![] };
+    let tau = (0..ROW + k).map(|_| drawn.draw()).collect();
+    let log = (ROW + k) - 6;
+    let tree = dev.last_digits(table, log, 0)?;
+    let ended = check_gpu_with_cut(&tree, k, cut, &mut wire, &mut |_, _| ())?;
+    let sent = wire.out.as_chunks::<24>().0.iter().map(|b| E(std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())))).collect();
+    Ok((lam, tau, sent, ended.point, ended.rows, ended.values))
+}
+
+/// CPU [`alone`] returning `Ended`'s `rows` and `values` as well, for differential comparison.
+pub fn alone_ended(table: &[u8], k: usize, digits: bool, name: [u8; 32]) -> (E, Vec<E>, Vec<E>, Vec<E>, [Vec<E>; 3], [E; READS]) {
     let mut wire = Wire { state: name, out: vec![] };
     let lam = wire.challenge();
     let mut drawn = Wire { state: name, out: vec![] };
     let tau = (0..ROW + k).map(|_| drawn.draw()).collect();
     let ended = check(table, k, digits, &mut wire, &mut |_, _| ());
     let sent = wire.out.as_chunks::<24>().0.iter().map(|b| E(std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())))).collect();
-    (lam, tau, sent, ended.point)
+    (lam, tau, sent, ended.point, ended.rows, ended.values)
+}
+
+/// The check alone, on a transcript of its own, for a test: the coin, the point `τ'`, the elements sent, the check's point. `digits`: the
+/// first round on whole numbers, which a table of digits allows.
+pub fn alone(table: &[u8], k: usize, digits: bool, name: [u8; 32]) -> (E, Vec<E>, Vec<E>, Vec<E>) {
+    let (lam, tau, sent, point, ..) = alone_ended(table, k, digits, name);
+    (lam, tau, sent, point)
 }

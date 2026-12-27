@@ -3,8 +3,9 @@
 //! batch. The prover needs only the custody book's initial arena, the public statement and any successor keys.
 //! The verifier writes the receipt and the vault checks it (L1Action::SettleExternal).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use dsig_solana_wire::bridge_vault::SettleStatementV3;
 use panzk_zkvm::sem_vm::SemTileCounts;
@@ -82,24 +83,48 @@ fn choose(dir: &Path, primary: Pair, others: &[Pair], used: &SemTileCounts) -> R
     Ok(candidates.swap_remove(i))
 }
 
-fn prover(plans: &Path, dir: &Path, (verifier, circuit): Pair) -> Result<LastProver, String> {
+/// The prover of the rows in `dir`, made from the files Lean wrote there. Making a circuit's key takes longer than a proof under it.
+fn made(plans: &Path, dir: &Path, verifier: Address, gpu: bool) -> Result<LastProver, String> {
     let rows = dir.join("last_proof.rows");
     let rows = std::fs::read(&rows).map_err(|e| format!("{}: {e} (emit solift/last-proof-custody)", rows.display()))?;
     let k = dsig_lastproof::circuit::Circuit::read(&rows)?.k;
     let plan = plans.join(format!("wired-{k}.plan"));
     let plan = std::fs::read_to_string(&plan).map_err(|e| format!("{}: {e}", plan.display()))?;
-    let p = LastProver::new(&plan, &rows, verifier)?;
+    LastProver::with_gpu(&plan, &rows, verifier, gpu)
+}
+
+fn of_circuit(p: LastProver, circuit: Address) -> Result<LastProver, String> {
     if p.circuit_name() != circuit {
         return Err("the custody room's rows are of another circuit".into());
     }
     Ok(p)
 }
 
-pub(super) fn check_prover(m: &NetworkManifest) -> Result<(), String> {
+/// The prover that the worker proves a batch with, on the device if `gpu`. The key of each installed room is kept for as long as the
+/// node runs, one for a directory: which program checks the proof and which device makes it are not in the key, so a job that names
+/// another program adds nothing to what is kept.
+fn prover(plans: &Path, dir: &Path, (verifier, circuit): Pair, gpu: bool) -> Result<LastProver, String> {
+    static KEYS: OnceLock<Mutex<HashMap<(PathBuf, PathBuf), LastProver>>> = OnceLock::new();
+    let (kept, at) = (KEYS.get_or_init(Default::default), (plans.to_owned(), dir.to_owned()));
+    let known = kept.lock().map_err(why)?.get(&at).cloned();
+    let p = match known {
+        Some(p) => p,
+        None => {
+            let p = made(plans, dir, verifier, gpu)?;
+            // Two threads that made it at once keep the first.
+            kept.lock().map_err(why)?.entry(at).or_insert(p).clone()
+        }
+    };
+    of_circuit(p.with(verifier, gpu)?, circuit)
+}
+
+/// That this node has the network's custody circuit, and the device it is set to prove on. The key is made to know its name and let go:
+/// a sequencer asks this too, and proves nothing.
+pub(super) fn check_prover(m: &NetworkManifest, gpu: bool) -> Result<(), String> {
     let p = m.proof_programs().ok_or("no custody vault")?;
     p.validate_batch_keys()?;
     let dir = artifacts();
-    prover(&dir, &dir, (p.decider, p.batch_circuit)).map(drop)
+    of_circuit(made(&dir, &dir, p.decider, gpu)?, p.batch_circuit)?.device_opens()
 }
 
 /// Use the ledger's own tape relocation and continuity checks.
@@ -191,13 +216,13 @@ pub(super) fn current(c: &Common, frame: &Frame, verifier: Address, circuit: Add
     Ok(())
 }
 
-pub(super) fn prove(job: &ProverJob) -> Result<ProverOutput, String> {
+pub(super) fn prove(job: &ProverJob, gpu: bool) -> Result<ProverOutput, String> {
     let frame = frame(job)?;
     let ProverJob::Custody { job_id, circuit, verifier, local_verifiers, arena, .. } = job else { unreachable!() };
     let exec = Custody::run_input(&frame.statement, arena.clone()).map_err(why)?;
     let dir = artifacts();
     let (sub, room, pair) = choose(&dir, (*verifier, *circuit), local_verifiers, &SemTileCounts::of(&exec))?;
-    let p = prover(&dir, &sub, pair)?;
+    let p = prover(&dir, &sub, pair, gpu)?;
     let entropy = panzk_zkvm::fresh_zk_seed(b"solana-squared/custody/v1", pair.1).map_err(why)?;
     let wire = LastWireProof::of(custody_book(), exec, LastOpening::ROOM, &room.counts().map_err(why)?, entropy).map_err(why)?;
     let proof = p.prove(&wire.streams().map_err(why)?)?;
@@ -226,4 +251,34 @@ fn worker_uses_only_installed_approved_rooms_that_fit() {
     assert_eq!(pick(&[small, micro], &used), micro);
     assert_eq!(pick(&[micro, small], &custody_room::SMALL.counts().unwrap()), small);
     assert_eq!(pick(&[micro, small], counts().unwrap()), primary);
+}
+
+/// A node set to prove on a device gets a prover that does, or an error where the build has no device code: never the CPU's prover in its place.
+/// The key is made once for a room, whatever program or device a job names.
+#[test]
+fn the_device_setting_reaches_the_prover_and_its_key_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (circuit, _) = dsig_lastproof::circuit::sample(6, 64);
+    let plan = "wired k 6 fin 2 grind 4 fixed 2 1 round 6 13 8 2 1 round 3 10 8 2 1\nbytes 1000\nverify 2 calls 4096 bytes\n";
+    std::fs::write(dir.join("last_proof.rows"), circuit.bytes()).unwrap();
+    std::fs::write(dir.join("wired-6.plan"), plan).unwrap();
+    let name = dsig_lastproof::wired::Key::new(dsig_lastproof::prover::Plan::read(plan).unwrap(), circuit).unwrap().name;
+
+    let cpu = prover(dir, dir, ([0x42; 32], name), false).unwrap();
+    assert!(!cpu.uses_gpu());
+    assert!(cpu.device_opens().is_ok(), "a CPU prover asks for no device");
+    // Another program for the same room: its own proofs, the one key.
+    let other = prover(dir, dir, ([0x43; 32], name), false).unwrap();
+    assert!(cpu.shares_key(&other) && !cpu.shares_key(&made(dir, dir, [0x42; 32], false).unwrap()));
+    assert!(prover(dir, dir, ([0x42; 32], [9; 32]), false).is_err_and(|e| e.contains("another circuit")));
+
+    #[cfg(not(feature = "vulkan"))]
+    assert!(prover(dir, dir, ([0x42; 32], name), true).is_err_and(|e| e.contains("vulkan")));
+    #[cfg(feature = "vulkan")]
+    {
+        let gpu = prover(dir, dir, ([0x42; 32], name), true).unwrap();
+        assert!(gpu.uses_gpu() && gpu.shares_key(&cpu), "the device's prover, under the key already made");
+        assert!(!prover(dir, dir, ([0x42; 32], name), false).unwrap().uses_gpu(), "and the CPU's again for a job that asks for it");
+    }
 }

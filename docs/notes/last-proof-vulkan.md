@@ -3,15 +3,32 @@
 Enable `dsig-lastproof/vulkan`. Pass a `dsig_vulkan::Device` to
 `dsig_lastproof::wired::prove_gpu(&device, &key, &table, &statement)`.
 `Device::open()` builds the full set of pipelines. For a dedicated worker,
-`Device::open_lastproof()` builds just the four pipelines it needs. Reuse the
-device on its thread and the circuit key across batches. A failed device
-open, allocation or submission ends the GPU request with an error.
+`Device::open_lastproof()` builds just the seven pipelines it needs
+(`last_transform`, `last_hash`, `last_sum`, `last_cells`, `last_hashed_r0`,
+`last_hashed_round`, `last_hashed_fold`). Reuse the device on its thread and
+the circuit key across batches. A failed device open, allocation or submission
+ends the GPU request with an error.
 
-The node library exposes `LastProver::for_role(plan, rows, program, role)`.
-It reads `RoleConfig.gpu`. A true setting requires both `last-proof` and
-`vulkan` in the node build. `LastProver::new` remains the CPU constructor.
-The role constructor is a library entry point. There is currently no
-production loop in the node constructing a `LastProver`.
+A node proves custody batches on the device when its role config has
+`gpu = true` (`keygen --gpu` writes it for provers) or it is started with
+`--gpu`. The setting says what the machine has. The proof, its bytes, the
+circuit key and the program that checks it are the same on either prover, so
+a network may have provers of both kinds and the vault cannot tell them apart.
+
+`core::check_keys(manifest, role, gpu)` runs when a prover or a sequencer
+starts, and `core::proves_for(manifest, gpu)` in `ops check`. With the
+setting, the node needs `last-proof` and `vulkan` in its build and a device
+that opens: it makes the circuit's key, opens the device once and lets both
+go, or ends there with `opening last-proof GPU: ...` (no device or driver) or
+`a device needs a build with the vulkan feature`. Without the setting, a node
+opens no device. `core::execute_prover_job` takes the same setting on the
+`ssq-prover` thread, which opens a device of its own at its first proof and
+keeps it. `core/custody.rs` keeps the key of each installed room for as long
+as the process runs: a room's rows and plan are read once, so new rows need a
+restart. A device that fails later fails that job with an error, and no path
+goes from the device's prover to the CPU's. `solana-squared prove --gpu`, the
+prover outside a network, has no check at its start and reports a missing
+device at each job. `LastProver::new` is the CPU constructor.
 
 ## Reproduce
 
@@ -21,10 +38,10 @@ and programs are absent. The normal workspace emission order also supplies
 the sidecar artifacts for the Vulkan dependency.
 
 ```sh
-cargo test --locked -p dsig-vulkan --lib pipeline_cache_
-DSIG_VULKAN_REQUIRE_GPU=1 cargo test --locked -p dsig-vulkan --lib tiled_openings_match_the_full_heap
+cargo test --locked -p dsig-vulkan --lib -- embedded_spirv_modules_are_well_formed pipeline_cache_ tiled_openings_match_the_full_heap --nocapture --test-threads=1
 cd dsig-v2/crates/dsig-lastproof
-cargo test --locked --features vulkan --test on_solana vulkan_proofs_are_identical_and_accepted -- --nocapture
+cargo test --locked --test hashing_check -- --nocapture
+DSIG_VULKAN_REQUIRE_GPU=1 cargo test --locked --features vulkan --test on_solana vulkan_proofs_are_identical_and_accepted -- --nocapture
 cargo build --locked --release --features vulkan --bin last-proof-wired
 bin=target/release/last-proof-wired
 mkdir -p cpu gpu
@@ -34,6 +51,23 @@ cp cpu/lastproof.rows cpu/streams.bin gpu/
 "$bin" prove-gpu artifacts/wired-17.plan gpu
 cmp cpu/lastproof.statement gpu/lastproof.statement
 cmp cpu/lastproof.proof gpu/lastproof.proof
+```
+
+The node's tests: a unit test of the prover a node's setting gives, in both
+builds, and a network of nine processes whose prover is set to the GPU. The
+second first starts that prover with a Vulkan driver that cannot be loaded
+and requires it to end with the device's error.
+
+```sh
+cargo test --locked -p solana-squared-runtime --features last-proof --lib core::custody:: -- --nocapture
+cargo test --locked -p solana-squared-runtime --features last-proof,vulkan --lib core::custody:: -- --nocapture
+SOLANA_SQUARED_BATCH_CIRCUIT=$(cat dsig-v2/crates/dsig-lastproof/artifacts/last_proof.name) \
+SOLANA_SQUARED_LAST_PROOF_SO=$PWD/dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so \
+LAST_PROOF_ROOM=$PWD/dsig-v2/crates/dsig-lastproof/artifacts \
+DSIG_PIN=0 \
+cargo test --locked -p solana-squared-node --features last-proof,vulkan \
+  --test custody_live_batch live_multiprocess_custody_batch_settles_with_vulkan_last_proof \
+  -- --exact --ignored --nocapture
 ```
 
 The CPU reference and GPU proof may run on separate machines. For a large
@@ -80,106 +114,99 @@ set to the sample CPU directory. Use that sample's rows as
   determines which missing subtrees to recompute. Only the cap, the rows
   drawn and the siblings requested by the multiproof cross back for each
   commitment. Both provers share the traversal, including duplicate draws.
-* The device also computes the sums along rows, the 64-digit block values
-  and the large cells rounds. The first three rounds group digits by class
-  on the CPU. The GPU returns the last 4096 folded entries with their
-  Montgomery factor. The CPU finishes the folds and converts the result
-  with `lanes::plain`. Dispatch grids wider than the device's X limit use
-  the common two-dimensional grid and `dsigGlobalX`.
-* Circuit setup, table fill, transcript, remaining checks, fixed column
-  openings and final serialization still use the CPU. Total readback
-  includes the block values for those checks. The device meter counts
+* The device computes the sums along rows, the large cells rounds, and all
+  `k` row-variable rounds of `Dsig.LastProof.Hashed` directly over the
+  VRAM-resident digit table (`tree.input`, zero extra table upload):
+  - Round `m = 0` (`last_hashed_r0`) runs the Keccak equations in `F_p`
+    (single-word Montgomery arithmetic, handling arbitrary bytes `0..255`
+    without overflow), one 64-thread workgroup per row pair (`1` thread per
+    bit-place `u ∈ 0..64`).
+  - Rounds `1 <= m < cut` (`last_hashed_round`, packed mode) reconstruct
+    folded cells on the fly from `tree.input` using `R²`-scaled equality
+    weights and Montgomery reduction (zero 64-bit modulo), loading each
+    5-lane Keccak row once for `chi`.
+  - Once remaining rows fit in `<= 2¹⁵` (`cut = k.saturating_sub(15).clamp(1, k)`,
+    `~1.31 GiB` for the 28-word Montgomery `Bound` buffer), `last_hashed_fold`
+    materializes `Bound` once and folds it in-place for rounds `cut <= m < k`.
+  - Only `144 B` per round crosses back to the host transcript; after round
+    `k - 1`, three `along_rows` calls produce the three bound rows
+    (`144 KiB` total) for the eleven word-and-place rounds on the CPU.
+  - Dispatch grids wider than the device's X limit use the common
+    two-dimensional grid and `dsigGroupID`.
+* Table fill (`Circuit::fill`) parallelizes hashing carries directly from the
+  64-bit state words via bit-parallel full adders inside the row pass and
+  uses `pclmulqdq` when the processor has it. The block values at beta are
+  computed from the table in host memory, where the device's 192 MiB of them
+  used to be downloaded. Total readback at `k = 18` went from 201.9 MB to
+  692 KB.
+* Circuit setup, transcript, rows/reads/wires checks, fixed column openings
+  and final serialization remain on the CPU. The device meter counts
   allocated device buffers including the idle pool. Host staging, driver
   allocations and the CPU's fixed key are outside this figure.
 
 ## Measurements on hbox
 
-RX 6750 XT, RADV NAVI22, eight Rayon threads under `swarm-build`.
-The host was shared. The times are single observations. Proving starts
-after the device, fixed key and table are ready. No transaction submission,
-consensus or finality was timed.
+RX 6750 XT, RADV NAVI22, eight Rayon threads (`RAYON_NUM_THREADS=8`) under
+`swarm-build`. The host was shared; host load is recorded beside each run.
+Proving starts after the device, fixed key and table are ready.
 
-The 6, 8 and 10 plans produced 71,583, 83,983 and 98,975 bytes respectively.
-All matched the CPU and passed the Lean-emitted programs in LiteSVM.
-Fresh processes on the four-pipeline path took 510.224 ms with a new
-application cache, then 45.817, 139.227 and 56.758 ms at host load
-110.73 / 77.97 / 56.42. The cache includes the driver UUID, pipeline cache
-UUID, vendor, device, driver version and shader fingerprint. Warm startup
-does not reliably stay under 50 ms.
+### Differential & small-circuit gate (`k = 6, 8, 10`)
 
-For the 100,000-gate sample at k=17, the optimized development build took
-8.414321 s to prove at load 55.83 / 71.50 / 59.96. The key took 18.294 s
-once and fill took 1.517 s. The first code and tree took 1.912 s, cells
-0.839 s and the second code and tree phase 0.566 s. The meter peaked at
-3,863,191,552 bytes with 401,423,144 bytes uploaded and 101,204,000
-downloaded. The 200,641-byte result matched the independent CPU reference
-on burst-2. Its SHA-256 is
-`f5ccad4a336ce993ef5ffd9e3d2ac69ad8ad6049b944d37471f52c68849606a9`.
+`vulkan_proofs_are_identical_and_accepted` verified bit-exact equality of all
+`Ended { point, values, rows }` fields and transcript bytes from
+`hashed::alone_gpu` against CPU across `cut ∈ {1, 2, 3, 4, 8}` on
+`sample_hashed(8)`, random digit tables (`k = 6`, `cut ∈ {1, 2, 3, 6}`), and
+non-digit byte tables (`0..255`, `cut ∈ {1, 3, 6}`), plus full proof byte
+equality and LiteSVM acceptance across four circuits:
 
-The release build of the committed implementation gave the same bytes. On
-k=17 it took 6.115493 s to prove, 1.058 s for fill and 11.748 s for the
-reusable key at load 57.13 / 66.65 / 70.09. The first code and tree took
-1.658 s, cells 0.378 s, the hashing check 0.991 s and the second code and
-tree phase 0.552 s. Peak device buffers were 3,922,030,592 bytes. Traffic
-was unchanged. Five consecutive fresh release processes with a populated
-cache took 25.626, 19.016, 17.606, 30.635 and 82.127 ms to open.
+| k | Kind | Proof bytes | Device peak (B) | CPU bytes equal | LiteSVM |
+| -- | -- | --: | --: | -- | -- |
+| 6 | wired | 71,583 | 35,565,568 | yes | accepted |
+| 8 | wired | 83,983 | 102,821,888 | yes | accepted |
+| 10 | hashed | 98,975 | 377,552,896 | yes | accepted |
+| 10 | lanes | 98,935 | 377,552,896 | yes | accepted |
 
-The program emitted from the k=17 sample's rows also accepted the GPU
-proof in LiteSVM. The two calls used 1,095,482 and 1,178,048 compute units.
+On the seven-pipeline `open_lastproof()` path in release builds, cold open
+with a fresh pipeline cache took 29.388 s and three consecutive warm opens
+took 89.239, 46.495, and 40.192 ms (earlier 5-run warm check: 43.381,
+421.646, 81.290, 56.028, 76.086 ms).
 
-The committed small GPU gate in one process measured the following at
-load 10.93 / 70.59 / 71.84. The peak is cumulative across the three proofs.
+### Release `k = 17` and `k = 18` full custody (same-host CPU vs GPU)
 
-| k | Proof time | Device peak in bytes | CPU bytes equal | LiteSVM |
-| -- | --: | --: | -- | -- |
-| 6 | 103.931674 ms | 31,879,168 | yes | accepted |
-| 8 | 135.355649 ms | 102,821,888 | yes | accepted |
-| 10 | 379.563016 ms | 377,548,800 | yes | accepted |
+Measured in release mode on `hbox` (`RAYON_NUM_THREADS=8`) with byte-for-byte
+`cmp` and SHA-256 verification between CPU `prove` and GPU `prove-gpu` on the
+same plan and inputs. Each is one run. The load is the one-minute average
+before the GPU run; the CPU run followed it and its load was not recorded.
 
-A separate k=17 run with `DSIG_VK_PROF=1` at load 87.29 / 72.76 / 71.73
-recorded 2,122.698 ms in 4,212 dispatches. Of these, 2,464 butterfly
-dispatches took 825.612 ms and SHA-256 dispatches about 810.116 ms.
-Even these two operations exceed 0.5 s on their own. Device timestamps
-are diagnostic under load. They exclude host work and readback. In this
-run `blocks_at` took 4.150 ms on the device and 1.658 s for the entire
-host phase, which also returns 96 MiB and constructs the CPU field values.
-The host phase took 0.529 s in the preceding release run.
+| Circuit | Gates / Hash rows | Load | Fill | CPU prove (w/ fill) | GPU prove (w/ fill) | Speedup | Hashed CPU -> GPU | Peak VRAM (B) | GPU download (B) | Proof SHA-256 (CPU == GPU) |
+| -- | -- | -- | --: | --: | --: | --: | --: | --: | --: | -- |
+| `k = 17` sample | 100,000 / 0 | 27.24 | 0.595 s | 27.528 s (28.286 s) | 4.694 s (5.289 s) | 5.86x | 0.288 s -> 0.108 s | 4,197,023,744 | 685,872 | `9b7221b12d3cc738...6168eb23` |
+| `k = 17` hashed | 50,000 / 76,159 | 21.99 | 0.740 s | 31.607 s (32.388 s) | 5.651 s (6.391 s) | 5.59x | 4.489 s -> 0.726 s (6.18x) | 4,197,023,744 | 685,296 | `e52f2d5fe40a5c62...cf80c2d0` |
+| `k = 18` custody | 163,097 / 96,816 | 20.46 | 1.069 s | 56.957 s (57.923 s) | 11.421 s (12.490 s) | 4.99x | 6.985 s -> 1.399 s (4.99x) | 4,220,325,888 | 692,440 | `9c8683ec6713f9e3...8773cd00` |
 
-## Full custody circuit
+Full `k = 18` custody (`207,177 B` proof, `163,097` gates, `96,816` hashing
+rows) by phase. The earlier GPU prover, with the hashing check on the CPU,
+took `18.605 s` to prove and `20.477 s` with fill on a batch of the same gate
+and row counts, at load 53.71, and downloaded `201,871,384 B`. The two runs had
+different loads and different proofs, so the differences are not a controlled
+comparison.
 
-A full custody batch from `2ac5bdc71` with the aligned `b4f99cc23` artifact
-pack used 159,373 gates and 95,817 hashing rows at k=18. On the RX 6750 XT
-at load 7.44 / 39.94 / 57.19, the release build took 18.556332 s to prove,
-1.649 s to fill the table and 21.159 s once to build the key. Peak device
-buffers were 4,220,325,888 bytes. There were 801,504,128 bytes uploaded and
-201,871,352 downloaded in 176 jobs. The first code and tree took 2.990 s,
-the second phase 1.321 s and cells 0.528 s. The largest remaining phase
-was the 8.591 s CPU sumcheck for the circuit's hashing equations. It is
-separate from the SHA-256 Merkle construction.
+* Table fill (`Circuit::fill`): `1.872 s` -> `1.069 s`
+* First code and tree: `2.988 s`
+* Cells check: `0.708 s`
+* Words at beta (`blocks_at`): `0.388 s` (on the host)
+* Rows check: `0.594 s`
+* Hashing check (`Dsig.LastProof.Hashed`): `8.128 s` (CPU) -> `1.399 s` (GPU: `0.067 s` round 0 + `0.392 s` round 1 + `0.728 s` rounds 2..17 + `0.176 s` Bound build/fold/ends)
+* Reads check: `1.434 s` (`0.398 s` in the CPU prover's run; both are host code)
+* Wires check: `0.584 s`
+* Weights + first folds: `0.121 s` + `0.575 s`
+* Second code and tree: `1.301 s`
+* First rows read + other rounds: `0.654 s` + `0.641 s`
+* Peak device buffers: unchanged at `4,220,325,888 B` (`< 4 GiB`); total GPU upload `820,480,304 B`, total GPU download `692,440 B` in 220 jobs.
 
-The 209,065-byte proof matched the CPU recording from burst-3 and its
-SHA-256 was `c1aa0160b2c0e5fce50294f9d6698ae0f3ff8aad327bf4f3015dc1bb1d93b1ba`.
-A separate run of the ignored GPU test re-proved it and passed all three
-calls of the emitted verifier in LiteSVM, using 896,106, 877,749 and
-759,504 compute units respectively.
+### A network whose prover is set to the GPU
 
-The token-room revision at `965e3e6bc` needs a fresh
-`panzk/sem-vm-state`, then `panzk/recorded-custody` and
-`solift/last-proof-custody`. With the older pack on that checkout,
-`ROOM.counts()` returned `Refused` before any last proof was attempted.
-The regenerated full batch used 163,097 gates and 96,816 hashing rows at
-k=18. The release run at load 53.71 / 57.26 / 60.83 took **18.605085 s**
-to prove and 20.477 s including table fill. The reusable key took 23.567 s
-and opening the device took 140.672 ms. The first code and tree took
-2.950 s, the second phase 1.309 s, cells 0.859 s and the CPU hashing
-check 8.128 s. Peak device buffers were **4,220,325,888 bytes** with
-801,504,128 bytes uploaded and 201,871,384 downloaded in 176 jobs.
-The 209,321-byte proof and the statement matched the CPU output from
-burst-2. The proof's SHA-256 was
-`6e9ba17e2e47d3cd9409109c2d83914cd86850015f633fb17defa3924d80c925`.
-The ignored GPU test repeated the byte comparison and passed all three
-calls in LiteSVM, using 897,567, 877,423 and 759,632 compute units.
-
-Both custody cases exercised full local batches. These measurements do
-not establish sub-second finality or a speedup against an identical CPU
-host. The CPU reference ran on a different machine.
+`custody_live_batch::live_multiprocess_custody_batch_settles_with_vulkan_last_proof`
+is the gate `last-proof-custody-gpu`, which the integrator runs on hbox. Its
+numbers are not here yet: the first run of it was being built when this note
+was written.

@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=64) in;
+#include "include/dispatch.glsl"
+
+// Rounds m >= 1 of Dsig.LastProof.Hashed over E = F_p[X]/(X^6 - 31).
+// mode == 0 (packed): evaluates folded cells on the fly from the raw byte table using
+//   2^m R^2-scaled equality weights eq_m_r2 (Montgomery-reduced via reduceProduct, zero 64-bit %).
+// mode == 1 (bound): reads directly from the materialized 28-word Montgomery Bound buffer.
+// Five-lane cyclic chi evaluation loads each rotated state word once instead of three times.
+layout(binding=0, std430) readonly buffer Input { uint t[]; };
+layout(binding=1, std430) readonly buffer Bound { uint bdata[]; };
+layout(binding=2, std430) readonly buffer Weights { uint w[]; };
+layout(binding=3, std430) writeonly buffer Output { uint outWords[]; };
+layout(push_constant) uniform Params {
+    uint mode, halfRows, numTerms, strideRows, low, workgroups, p6, p7;
+    uint groups;
+} pc;
+
+const uint P = 2013265921u;
+const uint R = 268435454u;
+const uint KINDS[7] = uint[7](3u, 4u, 5u, 6u, 26u, 27u, 28u);
+const uint RHO[25] = uint[25](
+    0u, 1u, 62u, 28u, 27u, 36u, 44u, 6u, 55u, 20u,
+    3u, 10u, 43u, 25u, 39u, 41u, 45u, 15u, 21u, 8u,
+    18u, 2u, 61u, 56u, 14u
+);
+const uint PI_SRC[25] = uint[25](
+    0u, 6u, 12u, 18u, 24u,
+    3u, 9u, 10u, 16u, 22u,
+    1u, 7u, 13u, 19u, 20u,
+    4u, 5u, 11u, 17u, 23u,
+    2u, 8u, 14u, 15u, 21u
+);
+
+struct E { uint x[6]; };
+
+uint addp(uint a, uint b) { uint v = a + b; return min(v, v - P); }
+uint subp(uint a, uint b) { uint v = a - b; return min(v, v + P); }
+uint reduceProduct(uint64_t s) {
+    uint hi, lo;
+    umulExtended(uint(s) * 0x88000001u, P, hi, lo);
+    return subp(uint(s >> 32), hi);
+}
+uint timesFp(uint a, uint b) {
+    return reduceProduct(uint64_t(a) * uint64_t(b));
+}
+
+E zeroE() {
+    E r;
+    [[unroll]] for (int i = 0; i < 6; ++i) r.x[i] = 0u;
+    return r;
+}
+E oneMont() {
+    E r = zeroE();
+    r.x[0] = R;
+    return r;
+}
+bool isZero(E a) {
+    return (a.x[0] | a.x[1] | a.x[2] | a.x[3] | a.x[4] | a.x[5]) == 0u;
+}
+E addE(E a, E b) {
+    [[unroll]] for (int i = 0; i < 6; ++i) a.x[i] = addp(a.x[i], b.x[i]);
+    return a;
+}
+E subE(E a, E b) {
+    [[unroll]] for (int i = 0; i < 6; ++i) a.x[i] = subp(a.x[i], b.x[i]);
+    return a;
+}
+E scaleFp(E a, uint sMont) {
+    E r;
+    [[unroll]] for (int i = 0; i < 6; ++i) r.x[i] = timesFp(a.x[i], sMont);
+    return r;
+}
+E timesE(E a, E b) {
+    uint v[11];
+    [[unroll]] for (int j = 0; j < 6; ++j) v[5 + j] = b.x[j];
+    [[unroll]] for (int j = 1; j < 6; ++j) v[j - 1] = reduceProduct(uint64_t(b.x[j]) * 268435390u);
+    E c;
+    [[unroll]] for (int i = 0; i < 6; ++i) {
+        uint s = 0u;
+        [[unroll]] for (int j = 0; j < 6; j += 2)
+            s = addp(s, reduceProduct(uint64_t(a.x[j]) * v[5 + i - j] + uint64_t(a.x[j + 1]) * v[4 + i - j]));
+        c.x[i] = s;
+    }
+    return c;
+}
+E xorE(E a, E b) {
+    E p = timesE(a, b);
+    return subE(addE(a, b), addE(p, p));
+}
+E signE(E a) {
+    E r = subE(zeroE(), addE(a, a));
+    r.x[0] = addp(r.x[0], R);
+    return r;
+}
+E loadW(uint slot) {
+    E v;
+    [[unroll]] for (uint c = 0u; c < 6u; ++c) v.x[c] = w[6u * slot + c];
+    return v;
+}
+
+uint digit(uint row, uint b, uint u) {
+    uint idx = row * 2048u + u * 32u + b;
+    return (t[idx >> 2] >> (8u * (idx & 3u))) & 255u;
+}
+E loadCell(int row, uint b, uint u) {
+    if (pc.mode != 0u) {
+        uint r = uint(row + 2);
+        uint slot = b < 26u ? b : (b == 27u ? 26u : 27u);
+        uint base = (r * 28u + slot) * 384u + u;
+        E v;
+        [[unroll]] for (uint c = 0u; c < 6u; ++c) v.x[c] = bdata[base + 64u * c];
+        return v;
+    }
+    uint64_t s[6] = uint64_t[6](0, 0, 0, 0, 0, 0);
+    [[dont_unroll]] for (uint h = 0u; h < pc.numTerms; ++h) {
+        int sr = row + int(h * pc.strideRows);
+        uint d = digit(uint(max(sr, 0)), b, u);
+        if (d != 0u) {
+            uint64_t d64 = uint64_t(d);
+            uint wOff = 6u * (96u + h);
+            [[unroll]] for (uint c = 0u; c < 6u; ++c)
+                s[c] += d64 * uint64_t(w[wOff + c]);
+        }
+    }
+    E v;
+    [[unroll]] for (uint c = 0u; c < 6u; ++c) v.x[c] = reduceProduct(s[c]);
+    return v;
+}
+
+// Evaluate the line through row rLo (at 0) and rHi (at 1) at integer point i (xR = i * R).
+E cellAt(int rLo, int rHi, uint b, uint u, uint xR) {
+    E lo = loadCell(rLo, b, u);
+    if (xR == 0u) return lo;
+    E hi = loadCell(rHi, b, u);
+    if (xR == R) return hi;
+    return addE(lo, scaleFp(subE(hi, lo), xR));
+}
+
+// Load all 5 rotated lanes of Keccak row y once, then emit chi(5*y + x) via cyclic shift
+// so each state word is loaded once (not 3x) and only one chi body exists in SPIR-V.
+void loadChiRow(int rLo, int rHi, uint y, uint u, uint xR, out E b0, out E b1, out E b2, out E b3, out E b4) {
+    uint row5 = y * 5u;
+    uint s0 = PI_SRC[row5 + 0u]; b0 = cellAt(rLo, rHi, s0, (u + 64u - RHO[s0]) & 63u, xR);
+    uint s1 = PI_SRC[row5 + 1u]; b1 = cellAt(rLo, rHi, s1, (u + 64u - RHO[s1]) & 63u, xR);
+    uint s2 = PI_SRC[row5 + 2u]; b2 = cellAt(rLo, rHi, s2, (u + 64u - RHO[s2]) & 63u, xR);
+    uint s3 = PI_SRC[row5 + 3u]; b3 = cellAt(rLo, rHi, s3, (u + 64u - RHO[s3]) & 63u, xR);
+    uint s4 = PI_SRC[row5 + 4u]; b4 = cellAt(rLo, rHi, s4, (u + 64u - RHO[s4]) & 63u, xR);
+}
+
+shared E s_selLo[7];
+shared E s_selD[7];
+shared uint s_on[7];
+shared E s_finLo;
+shared E s_finD;
+shared E s_endsLo[17];
+shared E s_endsD[17];
+shared E s_takenLo[17];
+shared E s_takenD[17];
+shared uint s_red[64][6];
+
+E evalFlag(E lo, E d, uint xR) {
+    return xR == 0u ? lo : addE(lo, scaleFp(d, xR));
+}
+
+void reduceWrite(uint wg, uint u, uint x, E val) {
+    barrier();
+    [[unroll]] for (uint c = 0u; c < 6u; ++c) s_red[u][c] = val.x[c];
+    barrier();
+    [[dont_unroll]] for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (u < stride) {
+            [[unroll]] for (uint c = 0u; c < 6u; ++c)
+                s_red[u][c] = addp(s_red[u][c], s_red[u + stride][c]);
+        }
+        barrier();
+    }
+    if (u == 0u) {
+        [[unroll]] for (uint c = 0u; c < 6u; ++c)
+            outWords[(wg * 6u + x) * 6u + c] = s_red[0][c];
+    }
+}
+
+void main() {
+    if (dsigGroupID() >= pc.groups) return;
+    uint wg = dsigGroupID();
+    uint u = gl_LocalInvocationID.x;
+    E lamMont = loadW(0u);
+    E eqpMont = loadW(32u + u);
+    uint eqrBase = 96u + pc.numTerms;
+    E acc0 = zeroE(), acc1 = zeroE(), acc2 = zeroE();
+    E acc3 = zeroE(), acc4 = zeroE(), acc5 = zeroE();
+
+    [[dont_unroll]] for (uint pair = wg; pair < pc.halfRows; pair += pc.workgroups) {
+        int r0Lo = int(pair);
+        int r0Hi = int(pair + pc.halfRows);
+        barrier();
+        if (u < 7u) {
+            E lo = loadCell(r0Lo, 31u, KINDS[u]);
+            E hi = loadCell(r0Hi, 31u, KINDS[u]);
+            s_selLo[u] = lo;
+            s_selD[u] = subE(hi, lo);
+            s_on[u] = (isZero(lo) && isZero(hi)) ? 0u : 1u;
+        }
+        barrier();
+        bool on0 = s_on[0] != 0u;
+        bool on1 = s_on[1] != 0u;
+        bool on2 = s_on[2] != 0u;
+        bool on3 = s_on[3] != 0u;
+        bool on4 = s_on[4] != 0u;
+        bool on5 = s_on[5] != 0u;
+        bool on6 = s_on[6] != 0u;
+        if (!(on0 || on1 || on2 || on3 || on4 || on5 || on6)) continue;
+
+        if (on2 || on3) {
+            if (u == 0u) {
+                E lo = loadCell(r0Lo, 31u, 25u);
+                E hi = loadCell(r0Hi, 31u, 25u);
+                s_finLo = lo;
+                s_finD = subE(hi, lo);
+            } else if (u >= 8u && u < 25u) {
+                uint b = u - 8u;
+                E lo = loadCell(r0Lo, 31u, u);
+                E hi = loadCell(r0Hi, 31u, u);
+                s_endsLo[b] = lo;
+                s_endsD[b] = subE(hi, lo);
+            } else if (u >= 32u && u < 49u) {
+                uint b = u - 32u;
+                E lo = loadCell(r0Lo, 31u, u);
+                E hi = loadCell(r0Hi, 31u, u);
+                s_takenLo[b] = lo;
+                s_takenD[b] = subE(hi, lo);
+            }
+            barrier();
+        }
+
+        int r1Lo = r0Lo - 1;
+        int r1Hi = r0Hi - 1;
+        int r2Lo = r0Lo - 2;
+        int r2Hi = r0Hi - 2;
+
+        E eqrMont = timesE(loadW(eqrBase + pair % pc.low), loadW(eqrBase + pc.low + pair / pc.low));
+        E weightMont = timesE(eqrMont, eqpMont);
+
+        // Precompute weighted own state for Sigma / Out (linear in i).
+        E ownWLo = zeroE(), ownWD = zeroE();
+        if (on5 || on6) {
+            [[dont_unroll]] for (uint b = 0u; b < 25u; ++b) {
+                E lo = loadCell(r0Lo, b, u);
+                E hi = loadCell(r0Hi, b, u);
+                E wb = loadW(1u + b);
+                ownWLo = addE(ownWLo, timesE(lo, wb));
+                ownWD = addE(ownWD, timesE(subE(hi, lo), wb));
+            }
+        }
+
+        E oneM = oneMont();
+        uint uPrev = (u + 63u) & 63u;
+
+        [[dont_unroll]] for (uint i = 0u; i < 6u; ++i) {
+            uint xR = i * R;
+            E total = zeroE();
+
+            // 1. Theta offsets + parity bit checks (shared by first_round and later)
+            if (on0 || on4) {
+                E off = zeroE(), par = zeroE();
+                [[dont_unroll]] for (uint x = 0u; x < 5u; ++x) {
+                    E px = cellAt(r0Lo, r0Hi, x, u, xR);
+                    E ax = cellAt(r0Lo, r0Hi, (x + 4u) % 5u, u, xR);
+                    E qx = cellAt(r0Lo, r0Hi, (x + 1u) % 5u, uPrev, xR);
+                    E o5 = cellAt(r0Lo, r0Hi, 5u + x, u, xR);
+                    off = addE(off, timesE(subE(o5, xorE(ax, qx)), loadW(1u + 5u + x)));
+                    par = addE(par, timesE(subE(timesE(px, px), px), loadW(1u + x)));
+                }
+                E both = addE(evalFlag(s_selLo[0], s_selD[0], xR), evalFlag(s_selLo[4], s_selD[4], xR));
+                total = addE(total, timesE(both, addE(off, timesE(lamMont, par))));
+            }
+
+            // 2. first_round (Theta0) columns
+            if (on0) {
+                E g = zeroE();
+                [[dont_unroll]] for (uint x = 0u; x < 5u; ++x) {
+                    E ox = cellAt(r0Lo, r0Hi, x, u, xR);
+                    E o10 = cellAt(r0Lo, r0Hi, 10u + x, u, xR);
+                    E sum = addE(ox, addE(o10, o10));
+                    [[dont_unroll]] for (uint y = 0u; y < 5u; ++y)
+                        sum = subE(sum, cellAt(r1Lo, r1Hi, x + 5u * y, u, xR));
+                    g = addE(g, timesE(sum, loadW(1u + x)));
+                }
+                total = addE(total, timesE(evalFlag(s_selLo[0], s_selD[0], xR), g));
+            }
+
+            // 3. later (Theta) and out (Out) share chi(up1), loading each row's 5 lanes once
+            if (on4 || on6) {
+                E g4 = zeroE();
+                E g6 = on6 ? evalFlag(ownWLo, ownWD, xR) : zeroE();
+                E o27 = cellAt(r0Lo, r0Hi, 27u, u, xR);
+                E o25 = on4 ? cellAt(r0Lo, r0Hi, 25u, u, xR) : zeroE();
+                E col0 = o25, col1 = zeroE(), col2 = zeroE(), col3 = zeroE(), col4 = zeroE();
+
+                [[dont_unroll]] for (uint y = 0u; y < 5u; ++y) {
+                    E b0, b1, b2, b3, b4;
+                    loadChiRow(r1Lo, r1Hi, y, u, xR, b0, b1, b2, b3, b4);
+                    [[dont_unroll]] for (uint x = 0u; x < 5u; ++x) {
+                        uint l = 5u * y + x;
+                        E cl = xorE(b0, subE(b2, timesE(b1, b2)));
+                        if (l == 0u) {
+                            E v0 = xorE(cl, o27);
+                            if (on4) g4 = addE(g4, timesE(subE(o25, v0), loadW(1u + 25u)));
+                            if (on6) g6 = subE(g6, timesE(v0, loadW(1u + 0u)));
+                        } else {
+                            if (on4) {
+                                if (x == 0u) col0 = addE(col0, cl);
+                                else if (x == 1u) col1 = addE(col1, cl);
+                                else if (x == 2u) col2 = addE(col2, cl);
+                                else if (x == 3u) col3 = addE(col3, cl);
+                                else col4 = addE(col4, cl);
+                            }
+                            if (on6) g6 = subE(g6, timesE(cl, loadW(1u + l)));
+                        }
+                        E tmp = b0; b0 = b1; b1 = b2; b2 = b3; b3 = b4; b4 = tmp;
+                    }
+                }
+                if (on4) {
+                    [[dont_unroll]] for (uint x = 0u; x < 5u; ++x) {
+                        E ox = cellAt(r0Lo, r0Hi, x, u, xR);
+                        E o10 = cellAt(r0Lo, r0Hi, 10u + x, u, xR);
+                        E col = x == 0u ? col0 : (x == 1u ? col1 : (x == 2u ? col2 : (x == 3u ? col3 : col4)));
+                        E d = subE(addE(ox, addE(o10, o10)), col);
+                        g4 = addE(g4, timesE(d, loadW(1u + x)));
+                    }
+                    total = addE(total, timesE(evalFlag(s_selLo[4], s_selD[4], xR), g4));
+                }
+                if (on6) total = addE(total, timesE(evalFlag(s_selLo[6], s_selD[6], xR), g6));
+            }
+
+            // 4. first_state (Sigma0)
+            if (on1) {
+                E g = zeroE();
+                [[dont_unroll]] for (uint b = 0u; b < 25u; ++b) {
+                    E ob = cellAt(r0Lo, r0Hi, b, u, xR);
+                    E u2 = cellAt(r2Lo, r2Hi, b, u, xR);
+                    E u1 = cellAt(r1Lo, r1Hi, 5u + b % 5u, u, xR);
+                    g = addE(g, timesE(subE(ob, xorE(u2, u1)), loadW(1u + b)));
+                }
+                total = addE(total, timesE(evalFlag(s_selLo[1], s_selD[1], xR), g));
+            }
+
+            // 5. absorb & first + state bit checks
+            if (on2 || on3) {
+                E g2 = zeroE(), g3 = zeroE(), st = zeroE();
+                E o27 = u < 8u ? cellAt(r0Lo, r0Hi, 27u, u, xR) : zeroE();
+                E finV = evalFlag(s_finLo, s_finD, xR);
+                [[dont_unroll]] for (uint b = 0u; b < 25u; ++b) {
+                    E ob = cellAt(r0Lo, r0Hi, b, u, xR);
+                    E wb = loadW(1u + b);
+                    st = addE(st, timesE(subE(timesE(ob, ob), ob), wb));
+                    if (b < 17u) {
+                        E endV = evalFlag(s_endsLo[b], s_endsD[b], xR);
+                        E tkV = evalFlag(s_takenLo[b], s_takenD[b], xR);
+                        E pad = u < 8u ? timesE(endV, o27) : zeroE();
+                        if (b == 16u && u == 63u) pad = addE(pad, finV);
+                        if (on2) {
+                            E u1 = cellAt(r1Lo, r1Hi, b, u, xR);
+                            E u2 = cellAt(r2Lo, r2Hi, b, u, xR);
+                            E blk = addE(timesE(tkV, u1), pad);
+                            g2 = addE(g2, timesE(subE(ob, xorE(u2, blk)), wb));
+                        }
+                        if (on3) {
+                            E d = timesE(subE(oneM, tkV), subE(ob, pad));
+                            g3 = addE(g3, timesE(d, wb));
+                        }
+                    } else {
+                        if (on2) {
+                            E u2 = cellAt(r2Lo, r2Hi, b, u, xR);
+                            g2 = addE(g2, timesE(subE(ob, u2), wb));
+                        }
+                        if (on3) g3 = addE(g3, timesE(ob, wb));
+                    }
+                }
+                E s2 = evalFlag(s_selLo[2], s_selD[2], xR);
+                E s3 = evalFlag(s_selLo[3], s_selD[3], xR);
+                if (on2) total = addE(total, timesE(s2, g2));
+                if (on3) total = addE(total, timesE(s3, g3));
+                total = addE(total, timesE(addE(s2, s3), timesE(lamMont, st)));
+            }
+
+            // 6. state (Sigma) using chi(up2), loading each row's 5 lanes once
+            if (on5) {
+                E g = evalFlag(ownWLo, ownWD, xR);
+                E col0 = zeroE(), col1 = zeroE(), col2 = zeroE(), col3 = zeroE(), col4 = zeroE();
+                [[dont_unroll]] for (uint y = 0u; y < 5u; ++y) {
+                    E b0, b1, b2, b3, b4;
+                    loadChiRow(r2Lo, r2Hi, y, u, xR, b0, b1, b2, b3, b4);
+                    [[dont_unroll]] for (uint x = 0u; x < 5u; ++x) {
+                        uint l = 5u * y + x;
+                        if (l != 0u) {
+                            E cl = xorE(b0, subE(b2, timesE(b1, b2)));
+                            E wcl = timesE(cl, loadW(1u + l));
+                            if (x == 0u) col0 = addE(col0, wcl);
+                            else if (x == 1u) col1 = addE(col1, wcl);
+                            else if (x == 2u) col2 = addE(col2, wcl);
+                            else if (x == 3u) col3 = addE(col3, wcl);
+                            else col4 = addE(col4, wcl);
+                        }
+                        E tmp = b0; b0 = b1; b1 = b2; b2 = b3; b3 = b4; b4 = tmp;
+                    }
+                }
+                E w0 = loadW(1u + 0u);
+                [[dont_unroll]] for (uint x = 0u; x < 5u; ++x) {
+                    E off = cellAt(r1Lo, r1Hi, 5u + x, u, xR);
+                    E sg = signE(off);
+                    E col = x == 0u ? col0 : (x == 1u ? col1 : (x == 2u ? col2 : (x == 3u ? col3 : col4)));
+                    g = subE(g, timesE(off, loadW(27u + x)));
+                    g = subE(g, timesE(col, sg));
+                    if (x == 0u) {
+                        E u25 = cellAt(r1Lo, r1Hi, 25u, u, xR);
+                        g = subE(g, timesE(timesE(u25, sg), w0));
+                    }
+                }
+                total = addE(total, timesE(evalFlag(s_selLo[5], s_selD[5], xR), g));
+            }
+
+            E term = timesE(weightMont, total);
+            if (i == 0u) acc0 = addE(acc0, term);
+            else if (i == 1u) acc1 = addE(acc1, term);
+            else if (i == 2u) acc2 = addE(acc2, term);
+            else if (i == 3u) acc3 = addE(acc3, term);
+            else if (i == 4u) acc4 = addE(acc4, term);
+            else acc5 = addE(acc5, term);
+        }
+    }
+
+    reduceWrite(wg, u, 0u, acc0);
+    reduceWrite(wg, u, 1u, acc1);
+    reduceWrite(wg, u, 2u, acc2);
+    reduceWrite(wg, u, 3u, acc3);
+    reduceWrite(wg, u, 4u, acc4);
+    reduceWrite(wg, u, 5u, acc5);
+}

@@ -166,7 +166,8 @@ fn artifacts(m: &NetworkManifest) -> Result<String, String> {
         return Err(format!("room {name} missing artifacts: {}. Run scripts/emit-all --run solana-squared-node or set SSQ_L1_DIR to the exported rooms directory", missing.join(", ")));
     }
     m.execution.keys()?;
-    crate::core::proves_for(m)?;
+    // The network's files alone are read here, and no node's: `ops check` asks of a node's own device.
+    crate::core::proves_for(m, false)?;
     Ok(format!("room {name}, {} files, local VK matches the manifest", files.len()))
 }
 

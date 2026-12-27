@@ -246,14 +246,31 @@ fn read(l: usize, u: usize) -> [(usize, usize); 3] {
     std::array::from_fn(|i| source((l + i) % 5 + 5 * (l / 5), u))
 }
 
-/// The carries in a row of parities, from the cells of the rows up to it, whose bits are there.
-pub fn carries(table: &mut [u8], r: usize, kind: Kind) {
+/// The carries in row `r` of parities, whose cells are `cells`, from the words of the rows up to it.
+pub(crate) fn carries_from_words(words: &[u64], r: usize, kind: Kind, cells: &mut [u8]) {
+    let prev = &words[32 * (r - 1)..32 * (r - 1) + 25];
+    let state: [u64; 25] = match kind {
+        Kind::Theta0 => std::array::from_fn(|l| prev[l]),
+        Kind::Theta => {
+            let rot: [u64; 25] = std::array::from_fn(|l| prev[PI_SRC[l]].rotate_left(RHO[PI_SRC[l]]));
+            std::array::from_fn(|l| {
+                if l == 0 {
+                    words[32 * r + LANE0]
+                } else {
+                    let (l1, l2) = ((l + 1) % 5 + 5 * (l / 5), (l + 2) % 5 + 5 * (l / 5));
+                    rot[l] ^ (!rot[l1] & rot[l2])
+                }
+            })
+        }
+        _ => return,
+    };
     for x in 0..5 {
+        let (w0, w1, w2, w3, w4) = (state[x], state[x + 5], state[x + 10], state[x + 15], state[x + 20]);
+        let s1 = w0 ^ w1 ^ w2;
+        let c1 = (w0 & w1) | (w2 & (w0 ^ w1));
+        let c2 = (s1 & w3) | (w4 & (s1 ^ w3));
         for u in 0..64 {
-            let t = |r: usize, b: usize, u: usize| table[(r << 11) + b + 32 * u] as i64;
-            let sum: i64 = (0..5).map(|y| before(&t, r, x + 5 * y, u, kind)).sum();
-            let carry = (sum - t(r, x, u)) / 2;
-            table[(r << 11) + CARRIES + x + 32 * u] = carry as u8;
+            cells[CARRIES + x + 32 * u] = (((c1 >> u) & 1) + ((c2 >> u) & 1)) as u8;
         }
     }
 }

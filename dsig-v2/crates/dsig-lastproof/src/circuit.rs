@@ -300,19 +300,25 @@ impl Circuit {
     /// The table of digits with these words, and the carries of the rows that hash and of the first `gates`.
     fn digits(&self, words: &[u64], gates: usize) -> Result<Vec<u8>, String> {
         let mut table = vec![0u8; words.len() << 6];
+        let base = self.hashing.base as usize;
+        let schedule = self.hashing.schedule();
         table.par_chunks_exact_mut(1 << ROW).enumerate().try_for_each(|(r, cells)| {
             let w = &words[32 * r..32 * r + 32];
-            let after = r >= self.hashing.base as usize;
+            let after = r >= base;
             for b in (0..32).filter(|b| w[*b] != 0 && (after || *b < 6 || *b >= FREE)) {
                 (0..64).for_each(|u| cells[b + 32 * u] = (w[b] >> u & 1) as u8);
             }
-            if r < gates { self.carries(r, words, cells) } else { Ok(()) }
-        })?;
-        for (r, h) in (self.hashing.base as usize..).zip(self.hashing.schedule()) {
-            if matches!(h.kind, Kind::Theta0 | Kind::Theta) {
-                hashing::carries(&mut table, r, h.kind);
+            if r < gates {
+                self.carries(r, words, cells)
+            } else if let Some(h) = r.checked_sub(base).and_then(|i| schedule.get(i)) {
+                if matches!(h.kind, Kind::Theta0 | Kind::Theta) {
+                    hashing::carries_from_words(words, r, h.kind, cells);
+                }
+                Ok(())
+            } else {
+                Ok(())
             }
-        }
+        })?;
         Ok(table)
     }
 
@@ -402,19 +408,27 @@ impl Circuit {
         let (a, b, added) = self.reads(g, words);
         let mut sums = [[0u16; 128]; 3];
         if a != [0; 3] && b != [0; 3] {
-            let bits: [[u16; 64]; 3] = b.map(|w| std::array::from_fn(|u| (w >> u & 1) as u16));
-            // For each word of `a`, what a bit of it adds to each identity.
-            let mut by = [[[0u16; 64]; 3]; 3];
-            for (e, pairs) in PRODUCTS.iter().enumerate() {
-                pairs.iter().for_each(|(i, j)| (0..64).for_each(|u| by[*i][e][u] += bits[*j][u]));
-            }
-            for (i, by) in by.iter().enumerate() {
-                for s in (0..64).filter(|s| a[i] >> s & 1 == 1) {
-                    for (sum, by) in sums.iter_mut().zip(by) {
-                        sum[s..s + 64].iter_mut().zip(by).for_each(|(x, y)| *x += y);
+            crate::field::wide(
+                #[inline(always)]
+                || {
+                    let bits: [[u16; 64]; 3] = b.map(|w| std::array::from_fn(|u| (w >> u & 1) as u16));
+                    // For each word of `a`, what a bit of it adds to each identity.
+                    let mut by = [[[0u16; 64]; 3]; 3];
+                    for (e, pairs) in PRODUCTS.iter().enumerate() {
+                        pairs.iter().for_each(|(i, j)| (0..64).for_each(|u| by[*i][e][u] += bits[*j][u]));
                     }
-                }
-            }
+                    for (i, by) in by.iter().enumerate() {
+                        let mut bits_a = a[i];
+                        while bits_a != 0 {
+                            let s = bits_a.trailing_zeros() as usize;
+                            bits_a &= bits_a - 1;
+                            for (sum, by) in sums.iter_mut().zip(by) {
+                                sum[s..s + 64].iter_mut().zip(by).for_each(|(x, y)| *x += y);
+                            }
+                        }
+                    }
+                },
+            );
         }
         for (e, sum) in sums.iter_mut().enumerate() {
             let q = words[32 * r + 3 + e];
@@ -458,7 +472,26 @@ const PRODUCTS: [&[(usize, usize)]; 3] =
     [&[(0, 0), (1, 2), (2, 1)], &[(0, 1), (1, 0), (1, 2), (2, 1), (2, 2)], &[(0, 2), (1, 1), (2, 0), (2, 2)]];
 
 /// The product of two polynomials over `GF(2)`.
+#[inline(always)]
 fn clmul(a: u64, b: u64) -> u128 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "pclmulqdq")]
+        unsafe fn clmul_hw(a: u64, b: u64) -> u128 {
+            use std::arch::x86_64::*;
+            // SAFETY: caller checked `pclmulqdq` feature and `out` is 16 bytes.
+            unsafe {
+                let prod = _mm_clmulepi64_si128(_mm_set_epi64x(0, a as i64), _mm_set_epi64x(0, b as i64), 0x00);
+                let mut out = [0u64; 2];
+                _mm_storeu_si128(out.as_mut_ptr().cast(), prod);
+                u128::from(out[0]) | (u128::from(out[1]) << 64)
+            }
+        }
+        if is_x86_feature_detected!("pclmulqdq") {
+            // SAFETY: guarded by runtime feature check.
+            return unsafe { clmul_hw(a, b) };
+        }
+    }
     let (mut a, mut r) = (a, 0);
     while a != 0 {
         r ^= (b as u128) << a.trailing_zeros();

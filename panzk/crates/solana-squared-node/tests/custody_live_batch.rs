@@ -440,6 +440,17 @@ fn classify_tx(
 #[test]
 #[ignore = "boots a 9-process custody LastProof network and proves real k=18 batches (~26 GB RAM)"]
 fn live_multiprocess_custody_batch_settles_with_last_proof() {
+    run_live_multiprocess_custody_batch(false);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "boots a 9-process custody LastProof network whose prover is set to the GPU (RoleConfig.gpu) and proves real k=18 batches on it"]
+fn live_multiprocess_custody_batch_settles_with_vulkan_last_proof() {
+    run_live_multiprocess_custody_batch(true);
+}
+
+fn run_live_multiprocess_custody_batch(gpu: bool) {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let lp_dir = manifest_dir.join("../../../dsig-v2/crates/dsig-lastproof/artifacts");
     let sbf_dir = manifest_dir.join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts");
@@ -528,6 +539,7 @@ fn live_multiprocess_custody_batch_settles_with_last_proof() {
             tickets: 0,
             max_seqs: 16,
             base_port: free_ports(),
+            gpu,
             execution: L1ExecutionKind::in_room(format!("custody:{lpn_kg}")),
             ..KeygenOptions::new(&net_dir_kg)
         })
@@ -588,6 +600,7 @@ fn live_multiprocess_custody_batch_settles_with_last_proof() {
             poll_interval_ms: 50,
             gather_ms: if is_seq { 3_500 } else { c.gather_ms },
             threads: if is_prover { None } else { Some(2) },
+            gpu: gpu && is_prover,
             ..c
         }
         .save(path)
@@ -595,6 +608,37 @@ fn live_multiprocess_custody_batch_settles_with_last_proof() {
     }
 
     let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_solana-squared"));
+    if gpu {
+        // The same prover on a machine whose Vulkan driver cannot be loaded: it ends when it starts and says why. A node that
+        // went on to prove on the CPU instead would still be running when the wait ends.
+        let no_driver = out_dir.join("no-vulkan-driver.json");
+        let said = out_dir.join("prover-without-a-device.log");
+        let mut node = std::process::Command::new(&bin_path)
+            .args(["node", "--config"])
+            .arg(&made.provers[0])
+            .env("VK_DRIVER_FILES", &no_driver)
+            .env("VK_ICD_FILENAMES", &no_driver)
+            .env("LAST_PROOF_ROOM", &lp_dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(&said).unwrap())
+            .spawn()
+            .unwrap();
+        let begun = Instant::now();
+        let ended = loop {
+            if let Some(status) = node.try_wait().unwrap() {
+                break status;
+            }
+            if begun.elapsed() > Duration::from_secs(600) {
+                node.kill().unwrap();
+                node.wait().unwrap();
+                panic!("a prover set to a device it does not have is still running after ten minutes: {}", fs::read_to_string(&said).unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let said = fs::read_to_string(&said).unwrap();
+        assert!(!ended.success() && said.contains("opening last-proof GPU"), "a prover without its device ended {ended}, saying:\n{said}");
+        eprintln!("a prover without its device refused to start in {:.1} s", begun.elapsed().as_secs_f64());
+    }
     let bin_version = String::from_utf8(
         std::process::Command::new(&bin_path)
             .arg("--version")
@@ -1015,6 +1059,12 @@ fn live_multiprocess_custody_batch_settles_with_last_proof() {
 
     // Parse prover-0 log for any proving duration lines.
     let prover_log = fs::read_to_string(handle.dir.join("logs/prover-0.log")).unwrap_or_default();
+    if gpu {
+        assert!(
+            prover_log.contains("[last-proof] Vulkan GPU device opened:"),
+            "the prover set to the GPU opened no device; its log:\n{prover_log}"
+        );
+    }
     let prover_log_lines: Vec<String> = prover_log.lines().map(ToString::to_string).collect();
 
     // Summarize counts by opcode/label.
@@ -1028,13 +1078,16 @@ fn live_multiprocess_custody_batch_settles_with_last_proof() {
         e.4 += r.rent_delta_lamports;
     }
 
+    let test_name = if gpu { "live_multiprocess_custody_batch_settles_with_vulkan_last_proof" } else { "live_multiprocess_custody_batch_settles_with_last_proof" };
     let repro_cmd = format!(
         "SOLANA_SQUARED_BATCH_CIRCUIT=$(cat dsig-v2/crates/dsig-lastproof/artifacts/last_proof.name) \
 SOLANA_SQUARED_LAST_PROOF_SO=$PWD/dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so \
 LAST_PROOF_ROOM=$PWD/dsig-v2/crates/dsig-lastproof/artifacts \
 DSIG_PIN=0 \
-cargo test --profile measure --locked -p solana-squared-node --features last-proof \
---test custody_live_batch live_multiprocess_custody_batch_settles_with_last_proof -- --exact --ignored --nocapture"
+cargo test --profile measure --locked -p solana-squared-node --features {} \
+--test custody_live_batch {} -- --exact --ignored --nocapture",
+        if gpu { "last-proof,vulkan" } else { "last-proof" },
+        test_name,
     );
 
     let tx_rows_json: Vec<Value> = rows
@@ -1073,7 +1126,7 @@ cargo test --profile measure --locked -p solana-squared-node --features last-pro
             "origin_main_commit": git_commit,
             "overlay": overlay_note,
             "reproduction_command": repro_cmd,
-            "test_name": "custody_live_batch::live_multiprocess_custody_batch_settles_with_last_proof",
+            "test_name": format!("custody_live_batch::{test_name}"),
         },
         "artifacts": {
             "custody_book_digest": book_digest,

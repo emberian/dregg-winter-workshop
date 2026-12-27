@@ -72,7 +72,14 @@ fn alloc(dev: &Device, bytes: usize) -> Result<Buffer, Error> {
 }
 
 fn dispatch<'a>(kernel: Kernel, buffers: Vec<&'a Buffer>, args: [usize; 8], count: usize) -> Step<'a> {
-    let group = if matches!(kernel, Kernel::LastHash) { 64 } else { 128 };
+    let group = if matches!(
+        kernel,
+        Kernel::LastHash | Kernel::LastHashedR0 | Kernel::LastHashedRound | Kernel::LastHashedFold
+    ) {
+        64
+    } else {
+        128
+    };
     Step::Dispatch8(kernel, buffers, args.map(|x| x as u32), count.div_ceil(group) as u32)
 }
 
@@ -511,6 +518,229 @@ impl LastTree<'_> {
         }
         let result = current.unwrap();
         dev.run_with(&[Step::Download(&result, 0, result.size())], |b| copy_bytes_to_u32s(b[0]))
+    }
+
+    /// Run all `k` row-variable rounds of `Dsig.LastProof.Hashed` on the GPU, reusing the
+    /// VRAM-resident digit table.
+    ///
+    /// - `lam_mont`: `factor(lam)` (6 u32s)
+    /// - `eqw_plain`: `eq_table(&tau[k..k+5])[0..26]` in plain form (26 * 6 u32s)
+    /// - `col_w_plain`: column sums `Σ_{y=0..5} eqw[x + 5*y]` in plain form (5 * 6 u32s)
+    /// - `eqp_mont`: `eq_table(&tau[k+5..])` in Montgomery form (64 * 6 u32s)
+    /// - `row_eq`: given `bits = k - 1 - m`, returns `(eqr_lo_mont, eqr_hi_mont)` for `eq_table(rev(tau[m+1..k]))`
+    /// - `eq_bound`: given the challenges bound so far (`&[[u32; 6]]`, plain), returns `eq_table(rev(at))` scaled by `R^2` (`2^m * 6` u32s)
+    /// - `bind`: given the round's 6 plain `E` values (`36` u32s), sends them on the
+    ///   transcript and returns the round challenge `x_m` in plain form (`6` u32s)
+    /// - `on_stage`: reports `(stage_index, seconds)` for the four timing buckets (`[r0, r1, others, fold]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_hashed(
+        &self,
+        lam_mont: &[u32; 6],
+        eqw_plain: &[u32; 26 * 6],
+        col_w_plain: &[u32; 5 * 6],
+        eqp_mont: &[u32; 64 * 6],
+        row_eq: impl FnMut(usize) -> (Vec<u32>, Vec<u32>),
+        eq_bound: impl FnMut(&[[u32; 6]]) -> Vec<u32>,
+        bind: impl FnMut(&[u32; 36]) -> [u32; 6],
+        on_stage: impl FnMut(usize, f64),
+    ) -> Result<(), Error> {
+        if !self.digits || self.log < 6 {
+            return Err(Error::Shape("hashed sumcheck needs a digit table of at least 2^1 rows".into()));
+        }
+        let k = self.log - 5;
+        // Materialize the 28-word Montgomery Bound buffer once rows <= 2^15 (~1,344 MiB),
+        // keeping total device memory (~2.88 GiB at k=18) well below the 4032 MiB budget.
+        let cut = k.saturating_sub(15).clamp(1, k);
+        self.reduce_hashed_with_cut(cut, lam_mont, eqw_plain, col_w_plain, eqp_mont, row_eq, eq_bound, bind, on_stage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_hashed_with_cut(
+        &self,
+        cut: usize,
+        lam_mont: &[u32; 6],
+        eqw_plain: &[u32; 26 * 6],
+        col_w_plain: &[u32; 5 * 6],
+        eqp_mont: &[u32; 64 * 6],
+        mut row_eq: impl FnMut(usize) -> (Vec<u32>, Vec<u32>),
+        mut eq_bound: impl FnMut(&[[u32; 6]]) -> Vec<u32>,
+        mut bind: impl FnMut(&[u32; 36]) -> [u32; 6],
+        mut on_stage: impl FnMut(usize, f64),
+    ) -> Result<(), Error> {
+        if !self.digits || self.log < 6 {
+            return Err(Error::Shape("hashed sumcheck needs a digit table of at least 2^1 rows".into()));
+        }
+        let k = self.log - 5;
+        if !(1..=k).contains(&cut) {
+            return Err(Error::Shape("hashed sumcheck cut out of range".into()));
+        }
+        canonical(lam_mont)?;
+        canonical(eqw_plain)?;
+        canonical(col_w_plain)?;
+        canonical(eqp_mont)?;
+        let dev = self.dev;
+        let mut bound: Option<Buffer> = None;
+        let mut challenges: Vec<[u32; 6]> = Vec::with_capacity(k);
+
+        for m in 0..k {
+            let t_round = std::time::Instant::now();
+            let bits = k - 1 - m;
+            let half = 1usize << bits;
+            let (eqr_lo, eqr_hi) = row_eq(bits);
+            if !eqr_lo.len().is_multiple_of(6)
+                || !eqr_hi.len().is_multiple_of(6)
+                || (eqr_lo.len() / 6).checked_mul(eqr_hi.len() / 6) != Some(half)
+            {
+                return Err(Error::Shape("hashed split row equality".into()));
+            }
+            canonical(&eqr_lo)?;
+            canonical(&eqr_hi)?;
+
+            let wg = half.min(4096);
+            let low = eqr_lo.len() / 6;
+            let parts = alloc(dev, wg * 36 * 4)?;
+            let mut steps = Vec::with_capacity(6);
+            let weights: Vec<u32>;
+            let w_buf;
+            let partial_buf;
+            let out_buf;
+
+            if m == 0 {
+                let mut w = Vec::with_capacity(6 * (1 + 26 + 64) + eqr_lo.len() + eqr_hi.len());
+                w.extend_from_slice(lam_mont);
+                w.extend_from_slice(eqw_plain);
+                w.extend_from_slice(eqp_mont);
+                w.extend_from_slice(&eqr_lo);
+                w.extend_from_slice(&eqr_hi);
+                weights = w;
+                w_buf = alloc(dev, weights.len() * 4)?;
+                steps.push(Step::Upload(&w_buf, u32s_as_bytes(&weights)));
+                steps.push(dispatch(
+                    Kernel::LastHashedR0,
+                    vec![&self.input, &w_buf, &parts],
+                    [half, low, wg, 0, 0, 0, 0, 0],
+                    wg * 64,
+                ));
+            } else {
+                let mode = usize::from(bound.is_some());
+                let eq_m = if mode == 0 { eq_bound(&challenges) } else { Vec::new() };
+                let num_terms = if mode == 0 { 1usize << m } else { 0 };
+                if eq_m.len() != num_terms * 6 {
+                    return Err(Error::Shape("hashed packed equality length".into()));
+                }
+                canonical(&eq_m)?;
+                let mut w = Vec::with_capacity(6 * (1 + 26 + 5 + 64) + eq_m.len() + eqr_lo.len() + eqr_hi.len());
+                w.extend_from_slice(lam_mont);
+                w.extend_from_slice(eqw_plain);
+                w.extend_from_slice(col_w_plain);
+                w.extend_from_slice(eqp_mont);
+                w.extend_from_slice(&eq_m);
+                w.extend_from_slice(&eqr_lo);
+                w.extend_from_slice(&eqr_hi);
+                weights = w;
+                w_buf = alloc(dev, weights.len() * 4)?;
+                let b_ref = bound.as_ref().unwrap_or(&self.input);
+                steps.push(Step::Upload(&w_buf, u32s_as_bytes(&weights)));
+                steps.push(dispatch(
+                    Kernel::LastHashedRound,
+                    vec![&self.input, b_ref, &w_buf, &parts],
+                    [mode, half, num_terms, 2 * half, low, wg, 0, 0],
+                    wg * 64,
+                ));
+            }
+
+            let values_words = if wg == 1 {
+                steps.push(Step::Download(&parts, 0, 36 * 4));
+                dev.run_with(&steps, |b| copy_bytes_to_u32s(b[0]))?
+            } else if wg <= 256 {
+                out_buf = alloc(dev, 36 * 4)?;
+                steps.push(dispatch(
+                    Kernel::LastSum,
+                    vec![&parts, &w_buf, &out_buf],
+                    [0, 36, 36, 1, wg, 0, 0, 0],
+                    36,
+                ));
+                steps.push(Step::Download(&out_buf, 0, 36 * 4));
+                dev.run_with(&steps, |b| copy_bytes_to_u32s(b[0]))?
+            } else {
+                let groups = wg / 256;
+                partial_buf = alloc(dev, groups * 36 * 4)?;
+                out_buf = alloc(dev, 36 * 4)?;
+                steps.push(dispatch(
+                    Kernel::LastSum,
+                    vec![&parts, &w_buf, &partial_buf],
+                    [0, groups * 36, 36, groups, 256, 0, 0, 0],
+                    groups * 36,
+                ));
+                steps.push(dispatch(
+                    Kernel::LastSum,
+                    vec![&partial_buf, &w_buf, &out_buf],
+                    [0, 36, 36, 1, groups, 0, 0, 0],
+                    36,
+                ));
+                steps.push(Step::Download(&out_buf, 0, 36 * 4));
+                dev.run_with(&steps, |b| copy_bytes_to_u32s(b[0]))?
+            };
+            drop(parts);
+            let x_plain = bind(values_words.as_slice().try_into().unwrap());
+            canonical(&x_plain)?;
+            challenges.push(x_plain);
+            let x_mont = x_plain.map(mont);
+            on_stage(m.min(2), t_round.elapsed().as_secs_f64());
+
+            // Fold or materialize the Bound table for remaining rounds (not needed after the final round m == k - 1).
+            if m + 1 < k {
+                let t_fold = std::time::Instant::now();
+                if bound.is_none() && m + 1 == cut {
+                    let rows = half;
+                    let num_terms = 1usize << (m + 1);
+                    let eq_m = eq_bound(&challenges);
+                    if eq_m.len() != num_terms * 6 {
+                        return Err(Error::Shape("hashed bound equality length".into()));
+                    }
+                    canonical(&eq_m)?;
+                    let b_buf = alloc(dev, (rows + 2) * 28 * 384 * 4)?;
+                    let fw = alloc(dev, eq_m.len() * 4)?;
+                    let groups = (rows + 2) * 28;
+                    dev.run_with(
+                        &[
+                            Step::Upload(&fw, u32s_as_bytes(&eq_m)),
+                            dispatch(
+                                Kernel::LastHashedFold,
+                                vec![&self.input, &b_buf, &fw],
+                                [0, rows, num_terms, 0, 0, 0, 0, 0],
+                                groups * 64,
+                            ),
+                        ],
+                        |_| (),
+                    )?;
+                    bound = Some(b_buf);
+                } else if let Some(b_buf) = &bound {
+                    debug_assert!(half >= 2);
+                    let fw = alloc(dev, 6 * 4)?;
+                    dev.run_with(
+                        &[
+                            Step::Upload(&fw, u32s_as_bytes(&x_mont)),
+                            dispatch(
+                                Kernel::LastHashedFold,
+                                vec![&self.input, b_buf, &fw],
+                                [2, 0, 0, half, 0, 0, 0, 0],
+                                2 * 28 * 64,
+                            ),
+                            dispatch(
+                                Kernel::LastHashedFold,
+                                vec![&self.input, b_buf, &fw],
+                                [1, 0, 0, half, 0, 0, 0, 0],
+                                half * 28 * 64,
+                            ),
+                        ],
+                        |_| (),
+                    )?;
+                }
+                on_stage(3, t_fold.elapsed().as_secs_f64());
+            }
+        }
+        Ok(())
     }
 }
 

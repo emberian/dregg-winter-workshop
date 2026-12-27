@@ -2,6 +2,7 @@
 //! Explicit device commitments and openings. The fixed circuit key and
 //! transcript are shared with the CPU prover.
 use super::{Clock, E, FIXED, Key, Round, Tree, WORDS, prove_with};
+use crate::prover::Wire;
 use dsig_vulkan::{Device, Error, lastproof::LastTree};
 
 struct Gpu<'a> {
@@ -31,9 +32,10 @@ impl Tree for Gpu<'_> {
         Ok((0..2048).map(|i| E(std::array::from_fn(|j| sums[j * 2048 + i]))).collect())
     }
 
-    fn blocks(&self, _: &[u8], betas: &[E]) -> Result<Vec<E>, Error> {
-        let values = self.tree.blocks_at(&coordinates(betas))?;
-        Ok(values.as_chunks::<6>().0.iter().copied().map(E).collect())
+    fn blocks(&self, table: &[u8], betas: &[E]) -> Result<Vec<E>, Error> {
+        // Computing blocks_at directly from host RAM avoids a 192 MiB PCIe readback
+        // and leaves the words cache-warm for the rows and reads checks.
+        Ok(super::blocks_at(table, betas))
     }
 
     fn cell_table(&self, _: &[u8], _: &[E], tau: &[E], first: &[E], mut bind: impl FnMut([E; 5]) -> E) -> Result<Vec<E>, Error> {
@@ -48,6 +50,10 @@ impl Tree for Gpu<'_> {
             factor(bind(std::array::from_fn(|i| E(terms[i])))).0
         })?;
         Ok(values.as_chunks::<6>().0.iter().copied().map(E).collect())
+    }
+
+    fn hashed(&self, _: &[u8], k: usize, _: bool, wire: &mut Wire, told: &mut dyn FnMut(&str, f64)) -> Result<crate::hashed::Ended, Error> {
+        crate::hashed::check_gpu(&self.tree, k, wire, told)
     }
 
     fn reveal(&self, read: &[usize], rows: &mut [Vec<u32>], siblings: &[(usize, usize)]) -> Result<Vec<[u8; 32]>, Error> {

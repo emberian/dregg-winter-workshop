@@ -692,7 +692,7 @@ pub fn check(config: &Path, offline: bool) -> Vec<(Found, String)> {
     say(network(&m));
     // As it does when it starts.
     if matches!(c.role, RoleKind::Prover | RoleKind::Sequencer) {
-        say(crate::core::proves_for(&m).map(|()| "it has what the vault's proofs are made with and checked by, if the vault takes proofs".into()));
+        say(crate::core::proves_for(&m, c.gpu).map(|()| "it has what the vault's proofs are made with and checked by, if the vault takes proofs".into()));
     }
     if c.role == RoleKind::Prover && m.execution.takes_roots() {
         out.extend(crate::core::folds_slowly().map(|s| (Found::Odd, s)));

@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=64) in;
+#include "include/dispatch.glsl"
+
+// Materialize and fold the 28-word Montgomery Bound buffer for Dsig.LastProof.Hashed.
+// Layout: bdata[((r * 28 + slot) * 6 + c) * 64 + u], r = logical_row + 2 in 0..rows+2,
+// slot 0..25 -> words 0..25, slot 26 -> word 27, slot 27 -> word 31.
+// op == 0: build Bound from raw byte table t[] using numTerms Montgomery eq weights in w[].
+// op == 2: in-place fold the two boundary rows r = 0, 1 with r + halfRows (halfRows >= 2).
+// op == 1: in-place fold main rows r = 2..halfRows+1 with r + halfRows.
+layout(binding=0, std430) readonly buffer Input { uint t[]; };
+layout(binding=1, std430) buffer Bound { uint bdata[]; };
+layout(binding=2, std430) readonly buffer Weights { uint w[]; };
+layout(push_constant) uniform Params {
+    uint op, rows, numTerms, halfRows, p4, p5, p6, p7;
+    uint groups;
+} pc;
+
+const uint P = 2013265921u;
+struct E { uint x[6]; };
+
+uint addp(uint a, uint b) { uint v = a + b; return min(v, v - P); }
+uint subp(uint a, uint b) { uint v = a - b; return min(v, v + P); }
+uint reduceProduct(uint64_t s) {
+    uint hi, lo;
+    umulExtended(uint(s) * 0x88000001u, P, hi, lo);
+    return subp(uint(s >> 32), hi);
+}
+E addE(E a, E b) {
+    [[unroll]] for (int i = 0; i < 6; ++i) a.x[i] = addp(a.x[i], b.x[i]);
+    return a;
+}
+E subE(E a, E b) {
+    [[unroll]] for (int i = 0; i < 6; ++i) a.x[i] = subp(a.x[i], b.x[i]);
+    return a;
+}
+E timesE(E a, E b) {
+    uint v[11];
+    [[unroll]] for (int j = 0; j < 6; ++j) v[5 + j] = b.x[j];
+    [[unroll]] for (int j = 1; j < 6; ++j) v[j - 1] = reduceProduct(uint64_t(b.x[j]) * 268435390u);
+    E c;
+    [[unroll]] for (int i = 0; i < 6; ++i) {
+        uint s = 0u;
+        [[unroll]] for (int j = 0; j < 6; j += 2)
+            s = addp(s, reduceProduct(uint64_t(a.x[j]) * v[5 + i - j] + uint64_t(a.x[j + 1]) * v[4 + i - j]));
+        c.x[i] = s;
+    }
+    return c;
+}
+uint digit(uint row, uint b, uint u) {
+    uint idx = row * 2048u + u * 32u + b;
+    return (t[idx >> 2] >> (8u * (idx & 3u))) & 255u;
+}
+
+void main() {
+    if (dsigGroupID() >= pc.groups) return;
+    uint wg = dsigGroupID();
+    uint u = gl_LocalInvocationID.x;
+    uint slot = wg % 28u;
+    if (pc.op == 0u) {
+        uint r = wg / 28u;
+        uint b = slot < 26u ? slot : (slot == 26u ? 27u : 31u);
+        int logicalRow = int(r) - 2;
+        uint64_t s[6] = uint64_t[6](0, 0, 0, 0, 0, 0);
+        for (uint h = 0u; h < pc.numTerms; ++h) {
+            int sr = logicalRow + int(h * pc.rows);
+            uint d = digit(uint(max(sr, 0)), b, u);
+            if (d != 0u) {
+                uint64_t d64 = uint64_t(d);
+                uint wOff = 6u * h;
+                [[unroll]] for (uint c = 0u; c < 6u; ++c)
+                    s[c] += d64 * uint64_t(w[wOff + c]);
+            }
+        }
+        uint dst = (r * 28u + slot) * 384u + u;
+        [[unroll]] for (uint c = 0u; c < 6u; ++c)
+            bdata[dst + 64u * c] = reduceProduct(s[c]);
+        return;
+    }
+    uint r = pc.op == 2u ? (wg / 28u) : (2u + wg / 28u);
+    uint rHi = r + pc.halfRows;
+    uint offLo = (r * 28u + slot) * 384u + u;
+    uint offHi = (rHi * 28u + slot) * 384u + u;
+    E lo, hi, x;
+    [[unroll]] for (uint c = 0u; c < 6u; ++c) {
+        lo.x[c] = bdata[offLo + 64u * c];
+        hi.x[c] = bdata[offHi + 64u * c];
+        x.x[c] = w[c];
+    }
+    E folded = addE(lo, timesE(subE(hi, lo), x));
+    [[unroll]] for (uint c = 0u; c < 6u; ++c)
+        bdata[offLo + 64u * c] = folded.x[c];
+}

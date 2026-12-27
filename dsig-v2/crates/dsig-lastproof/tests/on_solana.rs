@@ -926,8 +926,51 @@ fn a_proof_made_elsewhere() {
 fn vulkan_proofs_are_identical_and_accepted() {
     let device = dsig_vulkan::Device::open().expect("a Vulkan device for the GPU gate");
     let dir = artifacts();
-    for (k, used) in [(6, 64), (8, 256), (10, 800)] {
-        let (circuit, streams) = if k == 10 { sample_hashed(k, used) } else { sample(k, used) };
+    // 1. Differential check of hashed::alone_gpu across selected cuts covering immediate bound
+    //    (cut=1), packed+bound transitions, and all-packed (cut=k), exercising LastHashedR0
+    //    (digits and non-digit bytes), Packed mode, Bound mode, in-place Bound folds, and all
+    //    three Ended fields (point, rows, values).
+    {
+        let (c, streams) = sample_hashed(8, 64);
+        let (table, _) = c.fill(&streams).unwrap();
+        let cpu = dsig_lastproof::hashed::alone_ended(&table, 8, true, [7; 32]);
+        for cut in [1, 2, 3, 4, 8] {
+            let gpu = dsig_lastproof::hashed::alone_gpu(&device, &table, 8, Some(cut), [7; 32]).unwrap();
+            assert_eq!(gpu, cpu, "hashed::alone_gpu mismatch on sample_hashed(8) at cut={cut}");
+        }
+        // Arbitrary random multi-kind table with both digit (<5) and non-digit (0..255) bytes.
+        let mut next = dsig_lastproof::circuit::random(11);
+        let mut rand_digits: Vec<u8> = (0..1 << (11 + 6)).map(|_| (next() % 5) as u8).collect();
+        for cut in [1, 2, 3, 6] {
+            let cpu = dsig_lastproof::hashed::alone_ended(&rand_digits, 6, true, [19; 32]);
+            let gpu = dsig_lastproof::hashed::alone_gpu(&device, &rand_digits, 6, Some(cut), [19; 32]).unwrap();
+            assert_eq!(gpu, cpu, "hashed::alone_gpu mismatch on random digit table at cut={cut}");
+        }
+        for b in rand_digits.iter_mut().step_by(17) {
+            *b = (next() % 256) as u8;
+        }
+        let cpu_raw = dsig_lastproof::hashed::alone_ended(&rand_digits, 6, false, [23; 32]);
+        for cut in [1, 3, 6] {
+            let gpu_raw = dsig_lastproof::hashed::alone_gpu(&device, &rand_digits, 6, Some(cut), [23; 32]).unwrap();
+            assert_eq!(gpu_raw, cpu_raw, "hashed::alone_gpu mismatch on non-digit byte table at cut={cut}");
+        }
+    }
+    // Past 4,096 pairs a workgroup takes several, and past 65,535 workgroups a dispatch is a grid of rows: neither happens at the sizes
+    // above. The cut is the prover's own.
+    {
+        let (c, streams) = sample_hashed(14, 64);
+        let (table, _) = c.fill(&streams).unwrap();
+        let cpu = dsig_lastproof::hashed::alone_ended(&table, 14, true, [29; 32]);
+        let gpu = dsig_lastproof::hashed::alone_gpu(&device, &table, 14, None, [29; 32]).unwrap();
+        assert!(gpu == cpu, "hashed::alone_gpu mismatch on sample_hashed(14)");
+    }
+    // 2. Full wired proofs + emitted Solana verifier acceptance across wired, hashed, and lanes circuits.
+    for (k, used, kind) in [(6, 64, "wired"), (8, 256, "wired"), (10, 800, "hashed"), (10, 192, "lanes")] {
+        let (circuit, streams) = match kind {
+            "hashed" => sample_hashed(k, used),
+            "lanes" => dsig_lastproof::circuit::sample_lanes(k, used),
+            _ => sample(k, used),
+        };
         let plan = std::fs::read_to_string(dir.join(format!("wired-{k}.plan"))).unwrap();
         let key = Key::new(Plan::read(&plan).unwrap(), circuit).unwrap();
         let (table, statement) = key.circuit.fill(&streams).unwrap();
@@ -936,11 +979,10 @@ fn vulkan_proofs_are_identical_and_accepted() {
         let gpu = dsig_lastproof::wired::prove_gpu(&device, &key, &table, &statement).unwrap();
         let elapsed = start.elapsed();
         assert!(dsig_lastproof::wired::prove_gpu(&device, &key, &table[1..], &statement).is_err());
-        println!("k={k} GPU {:?}, {} bytes, peak {} B", elapsed, gpu.len(), device.meter().vram_peak);
+        println!("k={k} ({kind}) GPU {:?}, {} bytes, peak {} B", elapsed, gpu.len(), device.meter().vram_peak);
         assert_eq!(cpu.len(), gpu.len());
-        assert_eq!(cpu.iter().zip(&gpu).position(|(x, y)| x != y), None, "first differing byte at k={k}");
-        let program = if k == 10 { "hashed" } else { "wired" };
-        let so = std::fs::read(dir.join(format!("{program}-{k}.so"))).unwrap();
+        assert_eq!(cpu.iter().zip(&gpu).position(|(x, y)| x != y), None, "first differing byte at k={k} ({kind})");
+        let so = std::fs::read(dir.join(format!("{kind}-{k}.so"))).unwrap();
         let said = statement_bytes(&statement);
         if let Some(mut check) = Two::new(&so, &plan, LIMIT) {
             check.hold(&said, &gpu);

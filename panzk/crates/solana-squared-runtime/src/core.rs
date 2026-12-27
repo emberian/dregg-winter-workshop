@@ -3647,18 +3647,22 @@ pub fn folds_slowly() -> Option<String> {
 
 /// That proofs made here are of the key that the vault takes them under, where it takes proofs, and that this machine has what folds are made with and checked by, where it takes roots: they are asked for
 /// only when batches wait for L1, which may be weeks after a node was started. It makes a proof to know.
-pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
-    check_keys(manifest, RoleKind::Prover)
+/// `gpu`: the node's own setting. One without device code in its build is told so here, and a custody network's prover also that its device does not open.
+pub fn proves_for(manifest: &NetworkManifest, gpu: bool) -> Result<(), String> {
+    check_keys(manifest, RoleKind::Prover, gpu)
 }
 
 /// Both roles check the vault's pins. A prover must also exercise the
 /// proving path locally, so derive its key independently of the recording.
-pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind) -> Result<(), String> {
+pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) -> Result<(), String> {
     let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution;
     manifest.step_chain()?;
+    if gpu && !cfg!(feature = "vulkan") {
+        return Err("a device needs a build with the vulkan feature".into());
+    }
     #[cfg(feature = "last-proof")]
     if manifest.execution.custody_room() {
-        return custody::check_prover(manifest);
+        return custody::check_prover(manifest, gpu);
     }
     let key = if role == RoleKind::Sequencer { vault_key(manifest)? } else { l1_key(manifest, crate::l1::room_name(room))? };
     is_key_of(room, &key[0])?;
@@ -3831,7 +3835,7 @@ pub(crate) fn prove_child_l1(m: &NetworkManifest, batch: &Batch, seed: [u8; 32])
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
     match job {
         #[cfg(feature = "last-proof")]
-        ProverJob::Custody { .. } => custody::prove(job),
+        ProverJob::Custody { .. } => custody::prove(job, gpu),
         ProverJob::OffchainStepBatch {
             job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, at_trail_hex, inbox, pre_state_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
         } => {

@@ -27,9 +27,11 @@ use super::*;
 const FIRST: u8 = 0;
 const CLOSE: u8 = 2;
 
-/// Who makes last proofs of one circuit, and the program on L1 that checks them. The circuit key is shared by the CPU and Vulkan paths.
+/// Who makes last proofs of one circuit, and the program on L1 that checks them. The circuit key is shared by the CPU and Vulkan paths,
+/// and by the copies of a prover.
+#[derive(Clone)]
 pub struct LastProver {
-    key: wired::Key,
+    key: Arc<wired::Key>,
     program: Address,
     gpu: bool,
     /// Bytes of that program's state account.
@@ -52,11 +54,7 @@ impl LastProver {
         Self::with_gpu(plan, rows, program, false)
     }
 
-    /// Use the prover role's configured device selection, including the CLI override.
-    pub fn for_role(plan: &str, rows: &[u8], program: Address, role: &crate::config::RoleConfig) -> Result<Self, String> {
-        Self::with_gpu(plan, rows, program, role.gpu)
-    }
-
+    /// On the Vulkan device if `gpu`, which is the node's own setting (`RoleConfig::gpu`, or `--gpu`): the proof's bytes are the same either way.
     pub fn with_gpu(plan: &str, rows: &[u8], program: Address, gpu: bool) -> Result<Self, String> {
         if gpu && !cfg!(feature = "vulkan") {
             return Err("GPU last proofs need the vulkan feature".into());
@@ -64,11 +62,38 @@ impl LastProver {
         let circuit = Circuit::read(rows)?;
         // The third line says in how many calls the check is made, and what its state takes.
         let state = plan.lines().nth(2).and_then(|l| l.split(' ').nth(3)?.parse().ok()).ok_or("a plan whose check is in one call and not in several")?;
-        Ok(LastProver { key: wired::Key::new(Plan::read(plan).ok_or("not a plan")?, circuit)?, program, state, gpu })
+        Ok(LastProver { key: Arc::new(wired::Key::new(Plan::read(plan).ok_or("not a plan")?, circuit)?), program, state, gpu })
+    }
+
+    /// The prover of the same circuit for another program or device, under the key that is already made.
+    pub(crate) fn with(&self, program: Address, gpu: bool) -> Result<Self, String> {
+        if gpu && !cfg!(feature = "vulkan") {
+            return Err("GPU last proofs need the vulkan feature".into());
+        }
+        Ok(LastProver { program, gpu, ..self.clone() })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_key(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.key, &other.key)
     }
 
     pub(crate) fn circuit_name(&self) -> Address {
         self.key.name
+    }
+
+    /// Whether this prover runs on the Vulkan GPU.
+    pub fn uses_gpu(&self) -> bool {
+        self.gpu
+    }
+
+    /// That the device this prover works on opens here. A prover on the CPU asks for none.
+    pub fn device_opens(&self) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if self.gpu {
+            return dsig_slab::gpu::Device::open_lastproof().map(drop).map_err(|e| format!("opening last-proof GPU: {e}"));
+        }
+        Ok(())
     }
 
     /// The commitment to the circuit, which the program is written for.
@@ -89,6 +114,7 @@ impl LastProver {
                 DEVICE.with(|cell| {
                     if cell.get().is_none() {
                         let dev = Device::open_lastproof().map_err(|e| format!("opening last-proof GPU: {e}"))?;
+                        eprintln!("[last-proof] Vulkan GPU device opened: {}", dev.info().name);
                         cell.set(dev).map_err(|_| "last-proof GPU already initialized".to_string())?;
                     }
                     wired::prove_gpu(cell.get().unwrap(), &self.key, &table, &statement).map_err(|e| format!("GPU last proof: {e}"))
