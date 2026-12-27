@@ -840,6 +840,21 @@ pub struct AgileLeg {
 impl AgileLeg {
     /// Whether the leg `st` of an account with these terms is this move; `signed` is what a holder signs of it, and `name` how the ledger names a digest.
     pub fn check(&self, statements: Option<&mut Statements>, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, signed: &Digest) -> Result<(), String> {
+        let mut statements = statements;
+        if matches!(self.action, Move::Defer { .. })
+            && let Some(s) = statements.as_deref_mut()
+            && let Some(policy) = &mut s.sealed
+        {
+            if !policy.consume(self, st) {
+                return Err("a sealed deferral is required".into());
+            }
+            // This single-use delivery cannot be deferred to a second pass.
+            return crate::checked::here(|| self.check_opened(Some(s), name, st, signed));
+        }
+        self.check_opened(statements, name, st, signed)
+    }
+
+    fn check_opened(&self, statements: Option<&mut Statements>, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, signed: &Digest) -> Result<(), String> {
         if name(&self.before.commitment()) != st.before {
             return Err("not the account as it is now".into());
         }
@@ -1223,6 +1238,7 @@ pub struct Statements {
     digest: Digest,
     /// Of a statement and the bytes of a certificate of it.
     checked: BTreeSet<Digest>,
+    sealed: Option<sealed::Policy>,
 }
 
 impl Statements {
@@ -1243,7 +1259,7 @@ impl Statements {
         let texts = [admits, migrates, pareto, names].map(str::as_bytes);
         let digest = digest50(b"solana-squared.agile.statements/v1", &[&env.env_root, texts[0], texts[1], texts[2], texts[3]]);
         let (names, goals) = (AgileNames::parse(names).map_err(|e| e.to_string())?, GoalNames::parse(names)?);
-        Ok(Statements { env, of: Formers { names, goals, admits: a.head, migrates: m.head, pareto: p.head }, digest, checked: BTreeSet::new() })
+        Ok(Statements { env, of: Formers { names, goals, admits: a.head, migrates: m.head, pareto: p.head }, digest, checked: BTreeSet::new(), sealed: None })
     }
 
     /// Those that `scripts/emit-all panzk/zklean-agile` leaves in `dir`.
@@ -1377,6 +1393,8 @@ mod hidden;
 pub use hidden::{PrivateStep, PrivateWallet};
 mod offers;
 mod probe;
+mod sealed;
+pub use sealed::{LockedDeferral, OpenedDeferral};
 #[cfg(test)]
 mod tests;
 

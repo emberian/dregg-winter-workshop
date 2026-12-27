@@ -1855,6 +1855,15 @@ pub struct Ticket<'a> {
     pub token: Option<PreFetchedTicket>,
 }
 
+impl Ticket<'_> {
+    /// Shared transport for a word-circuit offer and a wallet deferral. Each
+    /// caller serializes its own typed statement before sealing.
+    pub(super) fn seal(self, message: &[u8], seed: &[u8; GGM_TAPE_BYTES]) -> Result<SingleUseTicketEnvelope, HuntError> {
+        seal_single_use_ticket(self.setup, self.epoch, self.slab, self.index, self.threshold, self.keys, self.token, message, seed)
+            .map(|r| r.0).map_err(HuntError::Seal)
+    }
+}
+
 /// The offer, sealed until the ledger has fixed its place. The seed has to be fresh.
 pub fn seal(up: &Upgrade, old: (&[u8], &[u8]), bounty: [u8; 32], finder: [u8; 32], weights: &Weights, t: Ticket<'_>, seed: &[u8; GGM_TAPE_BYTES]) -> Result<SingleUseTicketEnvelope, HuntError> {
     let payload = SealedPayload::ZoleanSupercompilerBounty {
@@ -1865,7 +1874,7 @@ pub fn seal(up: &Upgrade, old: (&[u8], &[u8]), bounty: [u8; 32], finder: [u8; 32
         slrn_bytes: up.slrn.clone(),
         ratchet_cert_bytes: up.certificate(old.0, old.1, &finder),
     };
-    seal_single_use_ticket(t.setup, t.epoch, t.slab, t.index, t.threshold, t.keys, t.token, &payload.to_bytes(), seed).map(|r| r.0).map_err(HuntError::Seal)
+    t.seal(&payload.to_bytes(), seed)
 }
 
 #[cfg(test)]

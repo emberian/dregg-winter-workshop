@@ -257,9 +257,12 @@ fn prepare_shards(
 /// mixed-version or invalid set goes through the usual keyed prover cache.
 #[cfg(test)]
 pub(super) fn escrow_shards(
-    dir: &Path, s: &mut Statements, finder: &[u8; 32], kept: &Path, made: &mut Vec<(&'static str, Duration)>,
+    dir: &Path, s: &mut Statements, finder: &[u8; 32], kept: Option<&Path>, made: &mut Vec<(&'static str, Duration)>,
 ) -> Result<(HashMap<&'static str, Vec<u8>>, &'static str), String> {
     let want = |id: &str| matches!(id, "direct" | "tree" | "pareto_a_b" | "migrate_a_b");
+    let Some(kept) = kept else {
+        return Ok((prepare_shards(dir, s, finder, None, want, made)?, "cold"));
+    };
     let mut cached = || -> Option<_> {
         let certs = certificates(want, |spec| {
             let prefix = format!("zklean_agile_shard_{}-", spec.id);

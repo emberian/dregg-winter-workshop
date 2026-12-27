@@ -1011,6 +1011,88 @@ fn certified_defer_and_private_exit() {
     assert_eq!(final_state.held.by, tree());
 }
 
+use super::super::bounty_hunter::Ticket;
+use super::super::slot_encrypt::{GgmTicketMaster, Release, Setup, TicketLease, TicketName, Vector, verify_all_ticket_columns};
+
+/// Fixed test committee. The sender and receiver build the same public
+/// columns independently. Only the receiver issues the three releases.
+struct EscrowCommittee {
+    setup: Setup,
+    masters: Vec<GgmTicketMaster>,
+    keys: Vec<Vector>,
+}
+
+const SLOT: TicketName = TicketName { vault: [42; 32], epoch: 7, slab_id: 3, ticket_j: 2 };
+
+fn bob() -> SigningKey {
+    SigningKey::from_bytes(&[0x99; 32])
+}
+
+fn seats() -> [SigningKey; 4] {
+    [11, 12, 13, 14].map(|i| SigningKey::from_bytes(&[i; 32]))
+}
+
+fn sealed_statements(dir: &Path) -> Statements {
+    let members = seats().map(|sk| sk.verifying_key().to_bytes());
+    Statements::read(dir).unwrap().sealed_deferrals(SLOT.vault, members.to_vec(), 1, BTreeSet::new()).unwrap()
+}
+
+impl EscrowCommittee {
+    fn new() -> Self {
+        let setup = Setup::new_single_use([0x51; 32], 4).unwrap();
+        let masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, SLOT.epoch, [i as u8 + 1; 32])).collect();
+        let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, SLOT.slab_id, 8).unwrap()).collect();
+        let roots: Vec<_> = trees.iter().map(|tree| tree.root()).collect();
+        let columns: Vec<_> = trees.iter().map(|tree| tree.open_column(SLOT.ticket_j).unwrap()).collect();
+        let keys = verify_all_ticket_columns(&setup, SLOT.epoch, SLOT.slab_id, SLOT.ticket_j, 8, &roots, &columns).unwrap();
+        Self { setup, masters, keys }
+    }
+
+    fn ticket(&self) -> Ticket<'_> {
+        Ticket { setup: &self.setup, epoch: SLOT.epoch, slab: SLOT.slab_id, index: SLOT.ticket_j, threshold: 3, keys: &self.keys, token: None }
+    }
+
+    fn seal(&self, s: &Statements, t: &Terms, offer: Move) -> Vec<u8> {
+        let finder = bob().verifying_key().to_bytes();
+        let offer = offer.paying(Payee { finder, salt: [22; 4], payout: KernelPayout::Above });
+        let signatures = seats().into_iter().take(3).enumerate().map(|(i, sk)| (i as u32, sk.sign(&SLOT.lease_word(&finder)).to_bytes())).collect();
+        let lease = TicketLease { owner: finder, signatures };
+        s.seal_deferral(t, &solana_key(&[3; 32]), &offer, self.ticket(), lease, &bob()).unwrap().to_bytes()
+    }
+
+    fn releases(setup: &Setup, masters: &mut [GgmTicketMaster]) -> Vec<Release> {
+        masters.iter_mut().take(3).map(|m| {
+            let share = m.release_and_puncture(setup, SLOT.slab_id, SLOT.ticket_j).unwrap();
+            assert!(m.release_and_puncture(setup, SLOT.slab_id, SLOT.ticket_j).is_err());
+            share.into_release()
+        }).collect()
+    }
+}
+
+#[test]
+fn sealed_deferral_requires_a_locked_ticket_and_quorum() {
+    let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts"));
+    let mut s = sealed_statements(dir);
+    assert_ne!(s.digest(), Statements::read(dir).unwrap().digest());
+    let t = Terms { statements: s.digest(), ..terms_of(Store::Committed, REWARD) };
+    let offer = defer(&chain(), &tree()).unwrap();
+    let before = Held { stewards: vec![rich().key], bounty: 1_000_000, ..held(&rich(), chain()).0 };
+    let (plain, st) = leg_for(&t, &before, None, offer.clone(), 22, bob().verifying_key().to_bytes());
+    assert_eq!(plain.check(Some(&mut s), &|d| *d, &st, &st.digest()).unwrap_err(), "a sealed deferral is required");
+    let mut committee = EscrowCommittee::new();
+    let mut masters = std::mem::take(&mut committee.masters);
+    assert!(s.lock_deferral(&plain.action.to_bytes(), committee.ticket()).is_err());
+    let wire = committee.seal(&s, &t, offer);
+    let mut changed = wire.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(s.lock_deferral(&changed, committee.ticket()).is_err());
+    let locked = s.lock_deferral(&wire, committee.ticket()).unwrap();
+    assert_eq!(locked.name(), SLOT);
+    assert!(s.lock_deferral(&wire, committee.ticket()).is_err());
+    let shares = EscrowCommittee::releases(&committee.setup, &mut masters);
+    assert!(matches!(locked.open(&shares[..2]), Err(e) if e.contains("TooFewReleases")));
+}
+
 /// Linux reports KiB. Run the filter alone for a high-water mark of this process.
 fn peak_kib() -> String {
     std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
@@ -1021,7 +1103,7 @@ fn peak_kib() -> String {
 /// A two-asset guarded escrow. The old commitment is H(a,H(b,H(key,0))),
 /// the new one H(H(a,b),key). The tree pairs the balances and moves the
 /// steward to slot zero. Both layouts have three words.
-fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Move)>) {
+fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
     use std::time::Instant;
 
     let mut initial = first.held().unwrap();
@@ -1065,13 +1147,34 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Move)>) {
 
     let certified = upgrade.is_some();
     let mut shards = 0;
-    let deferred = if let Some((s, offer)) = upgrade {
-        let (l, st) = leg(t, &before, None, offer, 22);
-        let wire = l.to_bytes();
-        let mut parsed = AgileLeg::from_bytes(&wire).unwrap();
+    let deferred = if let Some((s, envelope)) = upgrade {
+        let mut committee = EscrowCommittee::new();
+        let mut masters = std::mem::take(&mut committee.masters);
         let start = Instant::now();
-        parsed.check(Some(&mut *s), &|d| *d, &st, &st.digest()).unwrap();
+        let locked = s.lock_deferral(&envelope, committee.ticket()).unwrap();
+        assert_eq!(locked.name(), SLOT);
+        let lock_us = start.elapsed().as_micros();
+        let shares = EscrowCommittee::releases(&committee.setup, &mut masters);
+        let start = Instant::now();
+        let opened = locked.open(&shares).unwrap();
+        let open_us = start.elapsed().as_micros();
+        assert!(s.lock_deferral(&envelope, committee.ticket()).is_err());
+        let finder = bob().verifying_key().to_bytes();
+        let (plain, st) = leg_for(t, &before, None, opened.action().clone(), 22, finder);
+        assert_eq!(plain.action, *opened.action());
+        assert_eq!(plain.check(Some(s), &|d| *d, &st, &st.digest()).unwrap_err(), "a sealed deferral is required");
+        let delivery = opened.deliver(s, t, &before, &st).unwrap();
+        let wire = delivery.to_bytes();
+        let mut parsed = AgileLeg::from_bytes(&wire).unwrap();
+        assert_eq!(parsed, plain);
+        let (theirs, paid) = leg_for(t, &before, None, parsed.action.clone(), 22, [0x98; 32]);
+        assert_eq!(theirs.check(Some(s), &|d| *d, &paid, &paid.digest()).unwrap_err(), "a sealed deferral is required");
+        let start = Instant::now();
+        parsed.check(Some(s), &|d| *d, &st, &st.digest()).unwrap();
         let verify_us = start.elapsed().as_micros();
+        assert_eq!(parsed.check(Some(s), &|d| *d, &st, &st.digest()).unwrap_err(), "a sealed deferral is required");
+        assert_eq!(before.prize(t, &tree()), 400);
+        eprintln!("ESCROW_TICKET bytes={} lock_us={lock_us} open_us={open_us} threshold=3 members=4 prize=400", envelope.len());
         let a = before.after(t, None, &parsed.action).unwrap();
         assert!(a.needs.is_empty() && a.state.is_none());
         assert_eq!(a.held.bounty, before.bounty - before.prize(t, &tree()));
@@ -1083,12 +1186,12 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Move)>) {
         let proof_bytes = admits.len() + same.len() + carries.len();
         eprintln!("ESCROW_DEFER shards={shards} proof_bytes={proof_bytes} leg_bytes={} verify_us={verify_us}", wire.len());
         // The certificate is of its finder. The same leg for another payee has a goal that nobody proved.
-        let (theirs, paid) = leg_for(t, &before, None, parsed.action.clone(), 22, [0x98; 32]);
-        assert!(theirs.check(Some(&mut *s), &|d| *d, &paid, &paid.digest()).unwrap_err().contains("ParetoEquiv"));
+        assert!(theirs.check_opened(Some(s), &|d| *d, &paid, &paid.digest()).unwrap_err().contains("ParetoEquiv"));
+        assert!(parsed.check_opened(Some(s), &|d| *d, &paid, &paid.digest()).unwrap_err().contains("credit the finder"));
         let Move::Defer { carries, .. } = &mut parsed.action else { unreachable!() };
         // Admission and equivalence alone cannot authorize this deferral.
         carries.clear();
-        assert!(parsed.check(Some(&mut *s), &|d| *d, &st, &st.digest()).unwrap_err().contains("Migrates"));
+        assert!(parsed.check_opened(Some(s), &|d| *d, &st, &st.digest()).unwrap_err().contains("Migrates"));
         a.held
     } else {
         // The short test starts the migration at a pending root. It makes
@@ -1152,14 +1255,15 @@ fn certified_packed_escrow_upgrade() {
     const CHILD: &str = "SSQ_ESCROW_RECEIVER";
     const DONE: &str = "ESCROW_RECEIVER_CHECKED";
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = root.join("artifacts");
-    let mut s = Statements::read(&dir).unwrap();
+    let export = std::env::var_os("PRAOD_EXPORT");
+    let dir = export.as_ref().map_or_else(|| root.join("artifacts"), std::path::PathBuf::from);
+    let mut s = sealed_statements(&dir);
     if std::env::var_os(CHILD).is_some() {
         let mut packet = Vec::new();
         std::io::stdin().read_to_end(&mut packet).unwrap();
         let mut r = packet.as_slice();
         let first = First::from_bytes(&read_blob(&mut r).unwrap()).unwrap();
-        let offer = Move::from_bytes(r).unwrap();
+        let offer = r.to_vec();
         drop(packet);
         let start = Instant::now();
         first.check(&mut s).unwrap();
@@ -1176,8 +1280,17 @@ fn certified_packed_escrow_upgrade() {
     let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| root.join("../../../target/solana-squared-certs"), Into::into);
     let mut made = Vec::new();
     let start = Instant::now();
-    let (mut proofs, source) = super::offers::escrow_shards(&dir, &mut s, &FINDER, &kept, &mut made).unwrap();
+    let cache = export.is_none().then_some(kept.as_path());
+    let finder = bob().verifying_key().to_bytes();
+    let (mut proofs, source) = super::offers::escrow_shards(&dir, &mut s, &finder, cache, &mut made).unwrap();
     let prepare_us = start.elapsed().as_micros();
+    if export.is_some() {
+        assert_eq!(source, "cold");
+        assert_eq!(made.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>().len(), 10);
+    }
+    for (id, dur) in &made {
+        eprintln!("ESCROW_SHARD id={id} prove_us={}", dur.as_micros());
+    }
     let state = Wallet { key: rich().key, balances: [0; 2] }.laid(&chain()).unwrap();
     let terms = Terms { statements: s.digest(), ..terms_of(Store::Committed, REWARD) };
     let first = First { terms, by: chain(), state, admits: proofs.remove("direct").unwrap() };
@@ -1189,7 +1302,10 @@ fn certified_packed_escrow_upgrade() {
     assert!(proofs.is_empty());
     let mut packet = Vec::new();
     write_blob(&mut packet, &first.to_bytes());
-    offer.write(&mut packet);
+    let committee = EscrowCommittee::new();
+    let start = Instant::now();
+    packet.extend(committee.seal(&s, &first.terms, offer));
+    eprintln!("ESCROW_SEAL seal_us={}", start.elapsed().as_micros());
     eprintln!("ESCROW_FACTORY source={source} constructed={} prepare_us={prepare_us} vmhwm_kib={}", made.len(), peak_kib());
 
     let mut child = Command::new(std::env::current_exe().unwrap())
