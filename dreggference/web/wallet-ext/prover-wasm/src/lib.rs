@@ -78,6 +78,14 @@ pub mod partition_key;
 #[allow(dead_code)]
 pub mod partition_split;
 
+// A frozen replay is public and runs only on demand. It shares the node's
+// row decoder and ledger without putting them in the signing module.
+#[cfg(feature = "spends")]
+#[path = "../../wallet-wasm/src/frozen_reader.rs"]
+mod frozen_reader;
+#[cfg(feature = "spends")]
+use frozen_reader::{bump, net};
+
 #[cfg(target_arch = "wasm32")]
 #[path = "../../../webgpu-prover/wasm/src/device.rs"]
 pub mod device;
@@ -193,6 +201,8 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         Some(flow_keeper::FLOW_ADMIT_SPEND_JOB) => prove_flow_admit(&job[8..]),
         #[cfg(feature = "spends")]
         Some(flow_keeper::FLOW_SELF_SETTLE_JOB) => prove_flow_self_settle(&job[8..]),
+        #[cfg(feature = "spends")]
+        Some(b"SSQZODA1") => frozen_reader::replay_job(job),
         #[cfg(feature = "credentials")]
         Some(vc_job::TAG) => vc_job::answer(&job[8..], true),
         #[cfg(feature = "credentials")]

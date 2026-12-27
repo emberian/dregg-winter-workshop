@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The WebAssembly module (`wallet-wasm`), which holds the keys while the wallet is open. It imports nothing.
 import { RecordCursor } from "./record-history.ts";
-import { type Reply, concat, encode } from "./wire.ts";
+import { type Reply, concat, encode, framed } from "./wire.ts";
 
 type Exports = {
   memory: WebAssembly.Memory;
@@ -58,6 +58,16 @@ export class Core {
     const job = new Uint8Array(this.#x.memory.buffer, p, n).slice();
     this.#x.ssq_free(p, n);
     return job;
+  }
+
+  /** Check pinned headers here. Decode and replay public rows in the on-demand spend prover, without opening the wallet. */
+  async reconstructEscape(prove: (job: Uint8Array) => Promise<Uint8Array>, pins: unknown, account: string, blob: Uint8Array) {
+    const stateRoot = this.call<string>({ reconstructEscape: { pins, account } }, blob);
+    const job = this.takeJob();
+    if (!job) throw new Error("No frozen replay job.");
+    const [opening, ...tapes] = framed(await prove(job));
+    if (!opening?.length) throw new Error("The replay returned no opening.");
+    return { stateRoot, opening, tapes };
   }
 
   /** One of the module's calls (`wallet-wasm/src/lib.rs` `Call`): its name, or its name and what comes with it. */

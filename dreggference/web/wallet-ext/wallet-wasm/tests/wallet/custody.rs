@@ -256,6 +256,15 @@ fn replay_a_frozen_account_from_authenticated_stripes() {
     let replay = |b: &[u8]| ask(request.clone(), b);
     let good = blob(&v, &[&corrupt, &rest, &first]);
     let page = replay(&good).unwrap();
+    // The browser runs the same public replay in the lazy spend prover.
+    use solana2_wallet::json::Json;
+    let pinned = solana2_wallet::intent::Pins::read(&solana2_wallet::json::Value::parse(pins.to_string().as_bytes()).unwrap()).unwrap();
+    let job = solana2_wallet::frozen::prepare(&pinned, &account, &good).unwrap();
+    let output = solana2_prover::prove(&job).unwrap();
+    let expected: Vec<u8> = [bytes(&page["opening"]), data.clone()].into_iter()
+        .flat_map(|v| [(v.len() as u32).to_le_bytes().to_vec(), v].concat()).collect();
+    assert_eq!(output, expected);
+    assert!(solana2_prover::prove(&job[..job.len()-1]).is_err());
     assert_eq!(bytes(&page["opening"]), ledger.escape(&key, 0).unwrap());
     assert_eq!(bytes(&page["tapes"][0]["dataHex"]), data);
     assert!(replay(&good[..good.len()-1]).is_err());

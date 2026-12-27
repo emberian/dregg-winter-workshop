@@ -85,7 +85,11 @@ Several requests can be in flight when the last needed row arrives.
 
 ## Wallet
 
-The `ReconstructEscape` call takes the pinned network and an account address.
+In the browser use `await core.reconstructEscape(prove, pins, account, blob)`.
+The wallet checks the frozen vault and committee certificates. The existing
+on-demand spend prover decodes the rows and replays the public ledger.
+No wallet seed goes into this job. The native `reconstructEscape` JSON call
+runs the same reader directly.
 Its blob starts with the L1 vault account and the genesis ledger snapshot,
 then one group per batch. Each group starts with a u32 count followed by
 the replies from the participating seats. Prefix the vault, snapshot and

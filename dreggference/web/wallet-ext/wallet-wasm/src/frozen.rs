@@ -1,46 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The host and the browser read exactly the same accounts, trees and item tape.
-//! The browser needs no step book, witness generator or proving runtime.
-#![allow(dead_code)]
-
-use crate::engine::step::{Root, chain, wide};
-use crate::engine::{Digest, NATIVE};
-use dsig_solana_wire::ledger_run::{ZERO, compress, home_of};
-use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
-use tree::{Map, Record, Way};
-
-type Asset = u64;
-type Balances = Vec<(Asset, i128)>;
-const DEPTH: usize = dsig_solana_wire::places::LEVELS;
-const LIMIT: u64 = 1 << 62;
-
-fn h(a: Root, b: Root) -> Root {
-    compress(&a, &b)
-}
-
-#[derive(Debug)]
-pub enum StepError {
-    Shape(&'static str),
-    Place,
-    NoAccount,
-}
-
-include!("../../../../../panzk/crates/panzk-zkvm/src/solana_squared/accounts.rs");
-include!("../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/state.rs");
-
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/replay.rs"]
-mod replay;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/tree.rs"]
-mod tree;
-
-use crate::json::{Bytes, Hex, Num};
-use crate::light::{Reader, Row, certified_stripes, entry};
+//! Pin the L1 freeze and authenticate replies before the local prover receives a public replay job.
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::frozen_reader::{Ledger, stripes};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::json::Hex;
+use crate::light::{Reader, certified_stripes, entry};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{
+    json::{Bytes, Num},
+    light::Row,
+};
 use dsig_solana_wire::keccak::HostKeccak256;
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/stripes.rs"]
-pub mod stripes;
-
+#[cfg(not(target_arch = "wasm32"))]
 record! {
     /// The opening is in the same format as VerifyAccount. The tapes include
     /// encrypted note records and public history for the local note prover.
@@ -54,7 +26,7 @@ record! {
 /// The blob holds the L1 vault bytes, genesis snapshot and one group per
 /// settled batch. Strings of bytes are prefixed by a LE32 size. A group
 /// starts with a LE32 count, followed by that many framed HTTP replies.
-pub fn reconstruct_escape_from_zoda_stripes(pins: &crate::intent::Pins, account: &[u8; 32], blob: &[u8]) -> Result<FrozenPage, String> {
+pub fn prepare(pins: &crate::intent::Pins, account: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, String> {
     let mut input = Reader(blob);
     let raw = input.frame().ok_or("missing vault")?;
     crate::custody::head(pins, raw, None)?;
@@ -63,43 +35,64 @@ pub fn reconstruct_escape_from_zoda_stripes(pins: &crate::intent::Pins, account:
     if !v.frozen || Some(anchor.instance) != pins.vault.as_ref().map(|p| p.0) {
         return Err("expected a frozen vault of the pinned committee".into());
     }
-    let mut ledger = Ledger::from_snapshot_bytes(input.frame().ok_or("missing genesis")?).ok_or("invalid genesis")?;
+    let genesis = input.frame().ok_or("missing genesis")?;
+    let mut prev = [0; 50];
+    prev[..32].copy_from_slice(genesis.get(8..40).ok_or("truncated genesis")?);
+    let mut job = b"SSQZODA1".to_vec();
+    job.extend(v.state_root);
+    job.extend(v.consumed_seq.to_le_bytes());
+    job.extend(account);
+    job.extend((genesis.len() as u32).to_le_bytes());
+    job.extend(genesis);
     let mut trail = [0; 32];
-    let mut tapes = vec![];
     for seq in 0..v.batch_seq {
-        let mut group = None;
-        let prev = ledger.commitment();
+        let mut header = None;
+        let mut count = 0u32;
+        let mut at = 0;
         for _ in 0..input.length().ok_or("missing seat count")? {
             let b = input.frame().ok_or("truncated seat response")?;
             let Some((h, packet)) = certified_stripes(&anchor, seq, &prev, &trail, b) else {
                 continue;
             };
-            let (header, rows) = group.get_or_insert_with(|| (h, stripes::Collector::new(&h.zoda)));
-            if *header == h {
-                rows.take(packet);
+            if header.is_none() {
+                job.extend(h.to_bytes());
+                at = job.len();
+                job.extend([0; 4]);
+                header = Some(h);
+            }
+            if Some(h) == header {
+                count += 1;
+                job.extend((packet.len() as u32).to_le_bytes());
+                job.extend(packet);
             }
         }
-        let (h, rows) = group.ok_or_else(|| format!("no certified header for {seq}"))?;
-        let data = rows.finish().map_err(|e| format!("batch {seq}: {e:?}"))?;
-        ledger.replay(&data).map_err(|e| format!("batch {seq}: {e:?}"))?;
-        if h.post_state != ledger.commitment() || h.inbox != ledger.inbox {
-            return Err(format!("batch {seq} leaves another state"));
-        }
+        let h = header.ok_or("no certified header")?;
+        job[at..at + 4].copy_from_slice(&count.to_le_bytes());
+        prev = h.post_state;
         trail = h.leaves(&HostKeccak256);
+    }
+    if !input.0.is_empty() || prev[..32] != v.state_root {
+        return Err("headers do not end at the frozen vault".into());
+    }
+    Ok(job)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reconstruct_escape_from_zoda_stripes(pins: &crate::intent::Pins, account: &[u8; 32], blob: &[u8]) -> Result<FrozenPage, String> {
+    let job = prepare(pins, account, blob)?;
+    let frames = crate::frozen_reader::replay_job(&job)?;
+    let mut r = Reader(&frames);
+    let opening = Bytes(r.frame().ok_or("missing opening")?.to_vec());
+    let mut tapes = Vec::new();
+    while !r.0.is_empty() {
         tapes.push(Row {
-            seq: Num(seq),
-            data_hex: Bytes(data),
+            seq: Num(tapes.len() as u64),
+            data_hex: Bytes(r.frame().ok_or("truncated tape")?.to_vec()),
         });
     }
-    if !input.0.is_empty() || ledger.commitment()[..32] != v.state_root || ledger.inbox != v.consumed_seq {
-        return Err("the replay differs from the frozen vault".into());
-    }
-    let opening = ledger
-        .escape(&dsig_solana_wire::claim_run::dg(account), 0)
-        .ok_or("no account at the frozen root")?;
     Ok(FrozenPage {
-        state_root: Hex(v.state_root),
-        opening: Bytes(opening),
+        state_root: Hex(job[8..40].try_into().unwrap()),
+        opening,
         tapes,
     })
 }

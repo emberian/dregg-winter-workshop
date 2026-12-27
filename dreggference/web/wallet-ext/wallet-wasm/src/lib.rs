@@ -27,7 +27,10 @@ pub mod intent;
 pub mod keys;
 pub mod light;
 pub mod frozen;
-use frozen::{bump, net};
+#[cfg(not(target_arch = "wasm32"))]
+mod frozen_reader;
+#[cfg(not(target_arch = "wasm32"))]
+use frozen_reader::{bump, net};
 pub mod naming;
 pub mod claims;
 pub mod market;
@@ -274,7 +277,15 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Account => with_keys(|k| out(k.account())),
         Call::Review { request, pins } => with_keys(|k| out(intent::review(&request, &pins, &k.account(), k.notes()))),
         Call::Authorize { request, pins, shown, random } => with_keys(|k| k.authorize(&request, &pins, &shown.0, &random.0)),
+        #[cfg(not(target_arch = "wasm32"))]
         Call::ReconstructEscape { pins, account } => out(frozen::reconstruct_escape_from_zoda_stripes(&pins, &account.0, blob)?),
+        #[cfg(target_arch = "wasm32")]
+        Call::ReconstructEscape { pins, account } => {
+            let job = frozen::prepare(&pins, &account.0, blob)?;
+            let root = Hex::<32>(job[8..40].try_into().unwrap());
+            leave_job(Zeroizing::new(job));
+            out(root)
+        }
         Call::VerifyLight { anchor } => out(light::verify(&anchor.0, blob)?),
         Call::Anchor { anchor } => out(light::anchor(&anchor.0)?),
         Call::VerifyAccount { anchor, account, me, one_time } => {
