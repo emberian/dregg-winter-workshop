@@ -621,7 +621,7 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   await v.end();
 });
 
-test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T }, async t => {
+test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T, concurrency: 4 }, async t => {
   if (!net.markets) return t.skip("this network has no markets");
   const m = await ask("/markets");
   const venues = net.oneTime
