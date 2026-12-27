@@ -6,7 +6,7 @@
 //!
 //! * **Environment roots** are not computed in Rust. `zolean-genesis-emit` computes them in Lean from environments whose every declaration
 //!   `PanZk.ZkLean.checkDecl` admitted, and writes [`GENESIS`]; `PanZk.ZkLean.HolographicEnv.receiver_sound` is what an accepted proof against
-//!   such a root says. `scripts/zolean-genesis-external-check.sh` has `con-ron` and `nanoda` check the same environments.
+//!   such a root says. `scripts/zolean-genesis.sh` has `con-ron` and `nanoda` check the same environments.
 //! * **Goal hashes** are of a statement former applied to a closed constructor term, which the receiver builds from its own data:
 //!   [`goal_hash`] is Lean `holographicGoalHash` on that fragment. The vectors that Lean writes beside the roots compare the two.
 //!
