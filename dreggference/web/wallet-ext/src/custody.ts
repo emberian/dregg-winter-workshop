@@ -137,7 +137,7 @@ export function nativeExitProof(vault: string, batch: bigint, exits: NodeBatch["
 export function valueExitProof(vault: string, batch: bigint, exits: NodeBatch["exits"], index: number, mint?: string): ExitProof {
   const x = exits[index];
   if (!x || x.kind === 1 || exits.length > 2048 || (mint === undefined ? isToken(x) : !isToken(x) || x.what_hex !== mint || x.tokens == null))
-    throw new Error("No matching value exit at this index.");
+    throw new Error(mint === undefined ? "No native value exit at this index." : "No matching token exit at this index.");
   const settler = hex(tag("SSQ exit to whoever settled this"));
   const to = (e: typeof x) => e.kind === 0 && e.recipient_hex === settler ? "ff".repeat(32) : e.recipient_hex;
   const leaf = concat([tag("SSQEXIT3"), unhex(vault)]), zero = unhex(SOL);

@@ -6,7 +6,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { Core } from "../src/core.ts";
-import { CLEAN_VAULT_BYTES, CleanVault, nativeExitProof, submitOrEnqueue } from "../src/custody.ts";
+import { CLEAN_VAULT_BYTES, CleanVault, nativeExitProof, valueExitProof, submitOrEnqueue } from "../src/custody.ts";
 import { Node, Solana, U64, Unanswered, actionJson, words } from "../src/node.ts";
 import { base58, hex, unhex } from "../src/wire.ts";
 import { readNetwork } from "../src/wallet.ts";
@@ -131,6 +131,16 @@ for (const behavior of ["down", "refuse", "race"]) test("signed V1 fallback on "
   assert.equal(sent.length, behavior === "race" ? 2 : 1);
 });
 
+test("each bridged mint names exactly one non-native ledger asset", () => {
+  const b = { mint: hex(key(31)), decimals: 6, asset: String((0x351dn << 48n) + 40n) };
+  const read = (...bridgedMints) => readNetwork({ ...n, bridgedMints }).bridgedMints;
+  assert.deepEqual(read(b), [b]);
+  for (const bad of [{ asset: "0" }, { mint: hex(key(0)) }, { decimals: 256 }, { decimals: -1 }])
+    assert.throws(() => read({ ...b, ...bad }), /bridged mint/);
+  assert.throws(() => read(b, { ...b, mint: hex(key(32)) }), /bridged mint/);
+  assert.throws(() => read(b, { ...b, asset: String(BigInt(b.asset) + 1n) }), /bridged mint/);
+});
+
 test("the published batch includes call siblings and the settler sentinel in the native path", () => {
   const exits = [{ kind: 0, recipient_hex: hex(Buffer.from("SSQ exit to whoever settled this")), lamports: "5" },
     { kind: 1, recipient_hex: hex(key(2)), what_hex: hex(key(4)), lamports: "7" },
@@ -151,6 +161,14 @@ test("the published batch includes call siblings and the settler sentinel in the
   const beside = nativeExitProof(n.vault, 6n, [returned, tokens], 0);
   assert.equal(beside.siblings[0], hex(hash(Buffer.from("SSQEXIT3"), vault, le(1), key(77), le(70000), le(6), Buffer.from("SSQ exit to whoever settled this"), key(0))));
   assert.throws(() => nativeExitProof(n.vault, 6n, [returned, tokens], 1), /native value/);
+  const tokenProof = valueExitProof(n.vault, 6n, [returned, tokens], 1, tokens.what_hex);
+  assert.equal(tokenProof.index, 1n);
+  assert.equal(tokenProof.mint, tokens.what_hex);
+  assert.equal(tokenProof.amount, 70000n);
+  assert.equal(tokenProof.recipient, tokens.recipient_hex);
+  assert.equal(tokenProof.siblings[0], hex(leaf(0, 11, 20, 0)));
+  assert.throws(() => valueExitProof(n.vault, 6n, [returned, tokens], 1, hex(key(78))), /matching token/);
+  assert.throws(() => valueExitProof(n.vault, 6n, [returned, tokens], 0, tokens.what_hex), /matching token/);
 });
 
 test("SOL and token payouts sign only the pinned vault, outbox, refund or checked receipt", { skip: !process.env.WALLET_WASM }, async t => {

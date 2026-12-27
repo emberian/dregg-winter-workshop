@@ -78,7 +78,8 @@ export function readNetwork(v: unknown): Network {
   const bridgedMints = n.bridgedMints ?? [];
   if (!Array.isArray(bridgedMints) || bridgedMints.length > 256 || !bridgedMints.every(m => m && of(m.mint, 32) && !/^0+$/.test(m.mint) &&
       Number.isInteger(m.decimals) && m.decimals >= 0 && m.decimals <= 255 && typeof m.asset === "string" && /^[1-9][0-9]{0,19}$/.test(m.asset) &&
-      BigInt(m.asset) >> 48n === 0x351dn) || new Set(bridgedMints.map(m => m.mint)).size !== bridgedMints.length) throw new Error("Invalid bridged mint list.");
+      BigInt(m.asset) >> 48n === 0x351dn) || new Set(bridgedMints.map(m => m.mint)).size !== bridgedMints.length ||
+      new Set(bridgedMints.map(m => m.asset)).size !== bridgedMints.length) throw new Error("Invalid bridged mint list.");
   const sequencer = baseUrl(n.sequencer, "sequencer");
   let onionGateway: string | undefined;
   if (n.onionGateway != null) {
