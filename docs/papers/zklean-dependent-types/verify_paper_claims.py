@@ -40,14 +40,9 @@ for _, _, name, axioms in listed:
     need(set(axioms.split(",")) <= {"", "propext", "Classical.choice", "Quot.sound"}, f"{name} uses {axioms}")
 appendix, main = (HERE / "appendix.tex").read_text(), (HERE / "main.tex").read_text()
 calls = re.findall(r"\\Lean(\w+)", re.sub(r"%.*", "", appendix))
-commands = re.findall(r"^\\newcommand\{\\Lean(\w+)\}\{\\begin\{leanbox\}\n.*?^\\end\{leanbox\}((?:\\Lean\w+)*)\}$",
-                      boxes, re.M | re.S)
 labels = [label for label, *_ in listed]
-need([label for label, _ in commands] == labels, "box definitions differ from the theorem inventory")
-more = {label: re.findall(r"\\Lean(\w+)", tail) for label, tail in commands}
-need(all(k in more and not more[k] for tail in more.values() for k in tail), "invalid nested appendix box")
-need([k for label in calls for k in [label, *more.get(label, [])]] == labels,
-     "the appendix does not print every statement once, in order")
+need(re.findall(r"^\\newcommand\{\\Lean(\w+)\}", boxes, re.M) == labels, "box definitions differ from the theorem inventory")
+need(calls == labels, "the appendix does not print every statement once, in order")
 last = {n.split(".")[-1] for _, _, n, _ in listed}
 table = main[main.index("\\label{tab:results}"):main.index("\\end{table*}", main.index("\\label{tab:results}"))]
 for n in re.findall(r"\\lean\{([^}]*)\}", table):

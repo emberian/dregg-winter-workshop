@@ -1,7 +1,7 @@
 \section{Machine-checked statements}\label{app:statements}
 
 This appendix reproduces the Lean~4 statements behind Results~\ref{res:cert} to~\ref{res:error}. A Lean program imports the
-compiled modules, checks for each theorem that it is defined in the module named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and
+compiled modules, checks for each of the 34 theorems that it is defined in the module named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and
 \texttt{Quot.sound}, and prints its signature with Lean's own printer; the text between two rules is that output. Hypotheses are printed with their names, and proofs are omitted. The
 generated file records the Git blob identifier of each imported Dsig and PanZk source. The toolchain pins Lean's own modules.
 
@@ -11,17 +11,28 @@ generated file records the Git blob identifier of each imported Dsig and PanZk s
   \lean{EqIn S} is equality derived with the sort rule only at levels in \lean{S}, and typing is its diagonal; \lean{LowTyped} is typing with levels
   below three; \lean{Below N} and \lean{Under N} are levels below $N$ with parameters read as zero, and whatever the parameters are.
 \item \lean{TyCert}, \lean{checkTy}: certificates and their checker.
+\item \lean{tyCertCost}: the number of rules of a certificate, conversions included. \lean{compiledCertCost}: the sum over the steps of a compiled one, where a step costs one,
+  except that an application spine costs its number of non-erased arguments, at least one. \lean{ReflectionCutTable}: a decision procedure that a compiled step may cite, with a proof that each proposition it accepts has a derivation.
 \item \lean{zkLeanSemBook}: the checker program; \lean{coreBook}: its eighteen procedures without inductive declarations. \lean{BookSem b mem h r}: \lean{r} is the
   record of a run of the program \lean{b} over the memory \lean{mem} with the hash relation \lean{h}; its \lean{region} is the procedure entered and \lean{status}
   zero means accepted.
 \item \lean{settledRoot}, \lean{holographicEnvRoot}, \lean{holographicGoalHash}: the statement digest $\rho$, and the digests of environment and goal. \lean{entriesOk} is
   the receiver's check of its entries and table depth.
-\item \lean{HashEvent H Q}: events (a) to (c) of Section~\ref{sec:receiver} among the blocks \lean{Q}. \lean{TraceQueriedSponge}: a block that the run hashed.
+\item \lean{instBodyBlock p}: the second block of an instantiated body, over the digest \lean{p} of the first. \lean{domExprNode}: the first word of the
+  block of an expression node.
+\item \lean{HashEvent H Q}: events (a) and (b) of Section~\ref{sec:receiver} among the blocks \lean{Q}. \lean{TraceQueriedSponge}: a block that the run hashed.
 \item \lean{CoinCheck.Small}: the number of passing tuples times $|S|$ is at most $k|S|^k$ for $k$ challenges.
-\item \lean{SetModel N}, \lean{EnvModel M E}: set models with $N$ universes, and models of an environment in them. \lean{Den} and \lean{Ty}: the value of a term at
+\item \lean{SetModel N}, \lean{EnvModel M E}: set models with $N$ universes, and models of an environment in them, with values for constants and projections. \lean{Den} and \lean{Ty}: the value of a term at
   a type, and the set a type denotes.
-\item \lean{Built N cs ds}: the declarations \lean{cs} are in the grammar; \lean{ds} are the names of the plain types among them. \lean{falseE} is
+\item \lean{Built N cs ds}: the declarations \lean{cs} are in the grammar; \lean{ds} are the names of the recursive types among them. \lean{falseE} is
   $\forall P : \Prp.\,P$ in Result~\ref{res:grammar} and the inductive \texttt{False} in Results~\ref{res:sound} and~\ref{res:raw}.
+\item \lean{CodeSets M}: every set of natural numbers is a type in $\Ty$ of \lean{M}, different from the true proposition and from every inhabited $\Pi$ type.
+  \lean{FieldSet M A}: \lean{A} is a type in $\Ty$ whose elements are numbers.
+\item \lean{Data}: the description of an inductive type of the grammar, by its name, its recursor's name and its constructors with their fields. \lean{space S X}: the set of the type
+  \lean{S} when its fields have the sets \lean{X}. \lean{pack j xs}: the code of constructor \lean{j} with the values \lean{xs}; \lean{fields} decodes it.
+\item \lean{checkDecl}, \lean{synthBlock}: the declaration checker, and its synthesis of constructors and recursor. \lean{checkPlain}: its restriction to the grammar. \lean{runPlain}, \lean{admit}:
+  \lean{checkPlain} and \lean{checkDecl} with a certificate found by search. \lean{projType}: the type of a projection.
+\item \lean{natD}, \lean{listD}, \lean{boolD}, \lean{unitD}, \lean{emptyD}, \lean{recordD}: the six types of Table~\ref{tab:sets}. \lean{cs}$_2$: the environment of the running example. \lean{types}$_4$: that of the six types.
 \item \lean{Teeth.E}: the fixed environment of Result~\ref{res:raw}, with \texttt{False}, equality, numbers, \lean{Exists}, a proposition with two constructors
   and a definition. \lean{RawConv}: untyped conversion.
 \item \lean{code}: a hash value as a number below $2^{256}$. \lean{badAnswers}: a word of hash values that fails the condition of Result~\ref{res:error}(a).
@@ -35,6 +46,7 @@ generated file records the Git blob identifier of each imported Dsig and PanZk s
 \subsection{The receiver (Result~\ref{res:receiver})}
 \LeanReceiver
 \LeanTable
+\LeanTagSeparation
 \subsection{Procedures that run (Result~\ref{res:core})}
 \LeanCore
 \LeanCoreRegion
@@ -54,7 +66,13 @@ generated file records the Git blob identifier of each imported Dsig and PanZk s
 \LeanRefutes
 \LeanTraceRefutes
 \LeanExample
+\LeanFamiliesConsistent
+\subsection{Declared types (Result~\ref{res:types})}
+\LeanEnumeration
+\LeanProduct
+\LeanPlainSound
 \LeanExampleChecked
+\LeanFamiliesChecked
 \subsection{Untyped conversion (Result~\ref{res:raw})}
 \LeanRawTotal
 \LeanRawAll

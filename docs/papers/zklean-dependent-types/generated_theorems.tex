@@ -123,7 +123,7 @@
 % source panzk/lean/PanZk/ZkLean/ClosureNbeAndPropErasure.lean e2db2d11a59ebd1d6ac770902274a97a1a8d143a
 % source panzk/lean/PanZk/ZkLean/ConvCert.lean 949b27542dc5f0eeb5bccda7d834c4695ed55eab
 % source panzk/lean/PanZk/ZkLean/ExprFast.lean 0e50649723370dfcc4ad948716546ead59be2944
-% source panzk/lean/PanZk/ZkLean/HolographicEnv.lean 82146a86aa14e75676cdf90145984497c319a8dd
+% source panzk/lean/PanZk/ZkLean/HolographicEnv.lean dc32a17970b47aa1cf04bb1a9f8afc6c111dfbe6
 % source panzk/lean/PanZk/ZkLean/InductiveKernelCheck.lean 9da5c9298632907190e2372494910bfd32dd139c
 % source panzk/lean/PanZk/ZkLean/InductiveSynth.lean 018ca83c4a9a01cb63f2eb293f9ef5a489be21bb
 % source panzk/lean/PanZk/ZkLean/KernelConsistency.lean 614c17c857e3d32583639c85a450cfff478505a7
@@ -288,6 +288,12 @@ theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}HolographicEnv.\allowbreak{}envT
 \ \ \ \ \ \ en\ \ensuremath{\in}\ entries\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ EnvEntry.\allowbreak{}block\ H\ (EnvEntry.\allowbreak{}canon\ H\ env\ensuremath{{}_0}\ en)\ =\\
 \ \ \ \ \ \ \ \ \ \ some\ x
+\end{leanbox}}
+% theorem TagSeparation PanZk.ZkLean.ZkLeanEnv PanZk.ZkLean.SemVmBookSound.instBody_separate []
+\newcommand{\LeanTagSeparation}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SemVmBookSound.\allowbreak{}instBody\_separate\\
+\ \ (p\ :\ Hash256)\ (w\ a\ b\ c\ d\ e\ f\ :\ BitVec\ 64)\ :\\
+\ \ (domExprNode,\ w,\ a,\ b,\ c,\ d,\ e,\ f)\ \ensuremath{\neq}\ instBodyBlock\ p
 \end{leanbox}}
 % theorem Core PanZk.ZkLean.ZkLeanEntryBoundary PanZk.ZkLean.EntryBoundary.entry_run_core [Classical.choice,Quot.sound,propext]
 \newcommand{\LeanCore}{\begin{leanbox}
@@ -562,12 +568,15 @@ theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}TraceReceiver.\allowbreak{}trace
 theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}example\_built\ :\\
 \ \ Built\ 3\ cs\ensuremath{{}_2}\ [5,\ 1]
 \end{leanbox}}
-% theorem ExampleChecked PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.example_checked [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanExampleChecked}{\begin{leanbox}
-theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}example\_checked\ :\\
-\ \ (admit\ natD\ Env.\allowbreak{}empty).\allowbreak{}bind\ (admit\ listD)\ =\\
-\ \ \ \ some\ \{\ consts\ :=\ cs\ensuremath{{}_0},\ natIds\ :=\ none\ \}
-\end{leanbox}\LeanEnumeration\LeanProduct\LeanPlainSound\LeanFamiliesChecked\LeanFamiliesConsistent}
+% theorem FamiliesConsistent PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.families_consistent [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanFamiliesConsistent}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}families\_consistent\ :\\
+\ \ \ensuremath{\neg}\ensuremath{\exists}\ pf,\\
+\ \ \ \ \ \ EqIn\ (Below\ 3)\\
+\ \ \ \ \ \ \ \ \{\ env\ :=\ \{\ consts\ :=\ types\ensuremath{{}_4},\ natIds\ :=\ none\ \},\\
+\ \ \ \ \ \ \ \ \ \ lps\ :=\ []\ \}\\
+\ \ \ \ \ \ \ \ []\ pf\ pf\ KernelPreludeModel.\allowbreak{}falseE
+\end{leanbox}}
 % theorem Enumeration PanZk.ZkLean.KernelFamilies PanZk.ZkLean.KernelGrammar.Family.enumeration [Classical.choice,Quot.sound,propext]
 \newcommand{\LeanEnumeration}{\begin{leanbox}
 theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}Family.\allowbreak{}enumeration.\allowbreak{}\{w\}\\
@@ -620,6 +629,12 @@ theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}check
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ KernelData.\allowbreak{}RuleOk\ E.\allowbreak{}C\ S.\allowbreak{}iRec\ [1]\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ S.\allowbreak{}info\ rule
 \end{leanbox}}
+% theorem ExampleChecked PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.example_checked [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanExampleChecked}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}example\_checked\ :\\
+\ \ (admit\ natD\ Env.\allowbreak{}empty).\allowbreak{}bind\ (admit\ listD)\ =\\
+\ \ \ \ some\ \{\ consts\ :=\ cs\ensuremath{{}_0},\ natIds\ :=\ none\ \}
+\end{leanbox}}
 % theorem FamiliesChecked PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.families_checked [Classical.choice,Quot.sound,propext]
 \newcommand{\LeanFamiliesChecked}{\begin{leanbox}
 theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}families\_checked\ :\\
@@ -659,15 +674,6 @@ theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}famil
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 20\ []\ []\ (Expr.\allowbreak{}bvar\ 0)\ 3\ =\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ none
 \end{leanbox}}
-% theorem FamiliesConsistent PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.families_consistent [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanFamiliesConsistent}{\begin{leanbox}
-theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}families\_consistent\ :\\
-\ \ \ensuremath{\neg}\ensuremath{\exists}\ pf,\\
-\ \ \ \ \ \ EqIn\ (Below\ 3)\\
-\ \ \ \ \ \ \ \ \{\ env\ :=\ \{\ consts\ :=\ types\ensuremath{{}_4},\ natIds\ :=\ none\ \},\\
-\ \ \ \ \ \ \ \ \ \ lps\ :=\ []\ \}\\
-\ \ \ \ \ \ \ \ []\ pf\ pf\ KernelPreludeModel.\allowbreak{}falseE
-\end{leanbox}}
 % theorem RawTotal PanZk.ZkLean.KernelConsistency PanZk.ZkLean.KernelConsistency.raw_total [Classical.choice,Quot.sound,propext]
 \newcommand{\LeanRawTotal}{\begin{leanbox}
 theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistency.\allowbreak{}raw\_total\ \{T\ :\ TCtx\}\\
@@ -706,12 +712,6 @@ theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ErrorBound.\allowbreak{}no\_hash
 \ \ \ \ badAnswers\ (List.\allowbreak{}map\ (fun\ x\ \ensuremath{\mapsto}\ code\ (H\ x))\ blocks)\ =\\
 \ \ \ \ \ \ false)\ :\\
 \ \ \ensuremath{\neg}HashEvent\ H\ fun\ x\ \ensuremath{\mapsto}\ x\ \ensuremath{\in}\ blocks
-\end{leanbox}\LeanTagSeparation}
-% theorem TagSeparation PanZk.ZkLean.ZkLeanEnv PanZk.ZkLean.SemVmBookSound.instBody_separate []
-\newcommand{\LeanTagSeparation}{\begin{leanbox}
-theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SemVmBookSound.\allowbreak{}instBody\_separate\\
-\ \ (p\ :\ Hash256)\ (w\ a\ b\ c\ d\ e\ f\ :\ BitVec\ 64)\ :\\
-\ \ (domExprNode,\ w,\ a,\ b,\ c,\ d,\ e,\ f)\ \ensuremath{\neq}\ instBodyBlock\ p
 \end{leanbox}}
 % theorem AnswerCount PanZk.ZkLean.ZkLeanErrorBound PanZk.ZkLean.ErrorBound.badAnswers_le [Classical.choice,Quot.sound,propext]
 \newcommand{\LeanAnswerCount}{\begin{leanbox}

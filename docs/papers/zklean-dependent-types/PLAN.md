@@ -15,6 +15,6 @@ the statement must be the receiver's, so two digests -> a derivation is worth it
 what is covered and what it costs, against zkPi and against a kernel in a zkVM.
 
 **Formal results.** 1 certificates sound and complete; 2 receiver; 3 procedures that can run; 4 constraints to derivation; 5 rules true in sets;
-6 grammar of environments; 7 collapse of untyped conversion. All in Lean 4. On paper: the bound on hash events; the union of errors.
-Measured: coverage on zkPi's names and on `Init`; cost; instruction counts of a kernel compiled to RV64.
-Not established: soundness of the implemented argument system; a RISC-V proof run by us.
+6 grammar of environments; 7 declared types; 8 collapse of untyped conversion; 9 error bounds. All in Lean 4, in 34 printed statements.
+Measured: coverage on zkPi's names and on `Init`; cost; a small RISC-V checker proved end to end; instruction counts of a kernel compiled to RV64.
+Projected: the proving time of that kernel. Assumed: soundness and hiding of the implemented argument system; TurboSHAKE as a random function.

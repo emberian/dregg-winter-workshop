@@ -189,10 +189,14 @@ def main():
     out["RvLiftTrials"] = num(len(runs))
     out["RvLiftInstructions"] = num(int(runs[0]["instructions"]))
     out["RvLiftThreads"] = num(int(runs[0]["threads"]))
-    for k, label in (("prove_ms", "ProveMs"), ("verify_ms", "VerifyMs"),
-                     ("warm_verify_ms", "WarmVerifyMs"), ("witness_ms", "WitnessMs"),
-                     ("load1", "Load"), ("proof_bytes", "Bytes")):
-        out["RvLift" + label] = num(st.median(float(r[k]) for r in runs), 0 if k == "proof_bytes" else 3)
+    out["RvLiftKeyBytes"] = num(int(runs[0]["key_bytes"]))
+    out["RvLiftLoad"] = num(st.median(float(r["load1"]) for r in runs), 1)
+    out["RvLiftRows"] = " \\\\\n".join(
+        f"{label} & " + " & ".join(g(x) for x in (st.median(v), min(v), max(v)))
+        for label, k, g in (("Witness (ms)", "witness_ms", sig), ("Prove (ms)", "prove_ms", sig),
+                            ("Verify, first (ms)", "verify_ms", sig), ("Verify, repeated (ms)", "warm_verify_ms", sig),
+                            ("Argument (bytes)", "proof_bytes", num))
+        for v in [[float(r[k]) for r in runs]]) + " \\\\"
     out["Machine"] = "48 threads of an AMD EPYC ``Milan''"
     tex = "% Written by summarise.py from data/. Do not edit.\n" + "".join(f"\\newcommand{{\\{k}}}{{{v}}}\n" for k, v in out.items())
     path = HERE / "numbers.tex"

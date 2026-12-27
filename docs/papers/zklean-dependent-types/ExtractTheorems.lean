@@ -13,6 +13,7 @@ def targets : Array (String × Name × Name) := #[
   ("CompileCost", `PanZk.ZkLean.ProofCompiler, `PanZk.ZkLean.ProofCompiler.compileTyCertWith_cost_le),
   ("Receiver", `PanZk.ZkLean.HolographicEnv, `PanZk.ZkLean.HolographicEnv.receiver_sound),
   ("Table", `PanZk.ZkLean.HolographicEnv, `PanZk.ZkLean.HolographicEnv.envTable_opens_iff),
+  ("TagSeparation", `PanZk.ZkLean.ZkLeanEnv, `PanZk.ZkLean.SemVmBookSound.instBody_separate),
   ("Core", `PanZk.ZkLean.ZkLeanEntryBoundary, `PanZk.ZkLean.EntryBoundary.entry_run_core),
   ("CoreRegion", `PanZk.ZkLean.ZkLeanEntryBoundary, `PanZk.ZkLean.EntryBoundary.coreBook_region),
   ("Trace", `PanZk.ZkLean.ZkLeanTraceReceiver, `PanZk.ZkLean.TraceReceiver.trace_receiver_sound),
@@ -28,17 +29,16 @@ def targets : Array (String × Name × Name) := #[
   ("Refutes", `PanZk.ZkLean.KernelGrammar, `PanZk.ZkLean.KernelGrammar.receiver_refutes),
   ("TraceRefutes", `PanZk.ZkLean.ZkLeanTraceReceiver, `PanZk.ZkLean.TraceReceiver.trace_receiver_refutes),
   ("Example", `PanZk.ZkLean.KernelGrammar, `PanZk.ZkLean.KernelGrammar.example_built),
-  ("ExampleChecked", `PanZk.ZkLean.KernelGrammar, `PanZk.ZkLean.KernelGrammar.example_checked),
+  ("FamiliesConsistent", `PanZk.ZkLean.KernelGrammar, `PanZk.ZkLean.KernelGrammar.families_consistent),
   ("Enumeration", `PanZk.ZkLean.KernelFamilies, `PanZk.ZkLean.KernelGrammar.Family.enumeration),
   ("Product", `PanZk.ZkLean.KernelFamilies, `PanZk.ZkLean.KernelGrammar.Family.product),
   ("PlainSound", `PanZk.ZkLean.KernelGrammar, `PanZk.ZkLean.KernelGrammar.checkPlain_sound),
+  ("ExampleChecked", `PanZk.ZkLean.KernelGrammar, `PanZk.ZkLean.KernelGrammar.example_checked),
   ("FamiliesChecked", `PanZk.ZkLean.KernelGrammar, `PanZk.ZkLean.KernelGrammar.families_checked),
-  ("FamiliesConsistent", `PanZk.ZkLean.KernelGrammar, `PanZk.ZkLean.KernelGrammar.families_consistent),
   ("RawTotal", `PanZk.ZkLean.KernelConsistency, `PanZk.ZkLean.KernelConsistency.raw_total),
   ("RawAll", `PanZk.ZkLean.KernelConsistency, `PanZk.ZkLean.KernelConsistency.untyped_conversion_types_all),
   ("RawNot", `PanZk.ZkLean.KernelConsistency, `PanZk.ZkLean.KernelConsistency.untyped_conversion_not_derivable),
   ("EventAnswers", `PanZk.ZkLean.ZkLeanErrorBound, `PanZk.ZkLean.ErrorBound.no_hashEvent),
-  ("TagSeparation", `PanZk.ZkLean.ZkLeanEnv, `PanZk.ZkLean.SemVmBookSound.instBody_separate),
   ("AnswerCount", `PanZk.ZkLean.ZkLeanErrorBound, `PanZk.ZkLean.ErrorBound.badAnswers_le),
   ("Attempt", `PanZk.ZkLean.ZkLeanErrorBound, `PanZk.ZkLean.ErrorBound.attempt_passes_le),
   ("Total", `PanZk.ZkLean.ZkLeanErrorBound, `PanZk.ZkLean.ErrorBound.total_error_le)
@@ -119,13 +119,8 @@ def printPaperTheorems (env : Environment) : IO Unit := do
     for ax in axs do
       unless allowed.contains ax do throw <| IO.userError s!"{decl} depends on {ax}"
     let used := String.intercalate "," ((axs.map toString).qsort (· < ·)).toList
-    -- A single appendix call can render several individually audited boxes.
-    let more := match label with
-      | "ExampleChecked" => "\\LeanEnumeration\\LeanProduct\\LeanPlainSound\\LeanFamiliesChecked\\LeanFamiliesConsistent"
-      | "EventAnswers" => "\\LeanTagSeparation"
-      | _ => ""
     body := body ++ s!"% theorem {label} {mod} {decl} [{used}]\n"
-    body := body ++ s!"\\newcommand\{\\Lean{label}}\{\\begin\{leanbox}\n{tex ("theorem " ++ sig)}\n\\end\{leanbox}{more}}\n"
+    body := body ++ s!"\\newcommand\{\\Lean{label}}\{\\begin\{leanbox}\n{tex ("theorem " ++ sig)}\n\\end\{leanbox}}\n"
   IO.print (body ++ "% end of compiled signatures\n")
 
 /-- Run the registered quotation module in the ordinary Lean frontend. Re-elaborate

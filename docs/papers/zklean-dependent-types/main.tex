@@ -16,7 +16,7 @@
 \usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
   pdftitle={Succinct Checking of Lean 4 Proofs: From Satisfied Constraints to Derivations and Set Models},
   pdfauthor={Ember Arlynx},
-  pdfsubject={Version 0.1.0 (2026-12-26)}]{hyperref}
+  pdfsubject={Version 0.2.0 (2026-12-27)}]{hyperref}
 \input{figures/preamble}
 
 \titleformat{\section}{\Large\bfseries}{\thesection}{0.8em}{}
@@ -70,36 +70,37 @@
 \vspace{0.3ex}
 {\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
 \vspace{0.2ex}
-{\small Version 0.1.0, 26 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+{\small Version 0.2.0, 27 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
 \end{center}
 \vspace{0.6ex}
 {\small\noindent\textbf{Abstract.}\quad
-A succinct argument can convince a receiver that a proposition of Lean~4 has a proof term without showing the term. What it
-proves is that constraints are satisfied. We connect that fact to type theory. For a fragment of Lean's judgments we present a checker for typed certificates and a fixed constraint system.
-We prove in Lean~4 that a satisfying table with an enabled, accepting theorem entry and the receiver's digest for checked environment
-entries and a bounded goal yields a typing derivation of the goal, a hash event among the blocks used, or a link check that
-passes on few challenges. The rules are valid in set models, which we construct for a grammar of plain inductive types, definitions and theorems.
-The types on conversion steps matter: with untyped symmetric conversion the same approach derives \texttt{False}. On
-\ZkpiChecked{} declarations from the standard-library half of zkPi's Lean~4 sample, the checker accepts \ZkpiOwnPct\% against their environments and
-\ZkpiConePct\% with all dependencies; zkPi proved \ZkpiTheirsPct\% of them. Median proving time is \ProveMed\,s on eight threads. Projections from
-instruction counts suggest that running an existing checker in a binary-field RISC-V machine costs about the same on short derivations
-and less on long ones.\par}
+A succinct argument can convince a receiver that a proposition of Lean~4 has a proof term without sending the term. What such an
+argument establishes is that constraints are satisfied. We present a checker for certificates of typed conversion, given as one fixed constraint system, and connect
+its constraints to type theory by machine-checked proofs in Lean~4. Satisfied constraints whose output is the receiver's digest of an environment and a
+goal imply a typing derivation of the goal, a collision or a zero digest among the hashed blocks, or a link check that passes on few
+challenges. For $q$ distinct queries to a random function with 256-bit output, the hash event has probability at most
+$q(q{+}1)/2^{257}$. The typing rules are valid in set-theoretic models, which we construct for a grammar of environments with recursive inductive types,
+finite enumerations, records, definitions and theorems. The types on conversion steps matter: symmetric untyped conversion derives
+\texttt{False}. On \ZkpiChecked{} declarations from the standard-library half of zkPi's Lean~4 sample, the checker accepts
+\ZkpiOwnPct\% against their environments and \ZkpiConePct\% with all dependencies, where zkPi proved \ZkpiTheirsPct\%. Median proving
+time is \ProveMed\,s on eight threads.\par}
 \vspace{2.5ex}
 }]
 
 \section{Introduction}\label{sec:intro}
 
-A receiver holds an environment $E$, which is a list of declarations in a fragment of Lean~4~\cite{demoura2021lean4}, and a closed proposition $G$ over it. A prover
-claims to have a term $t$ with $E \vdash t : G$. If the prover sends $t$, the receiver runs a kernel on it. If $t$ is long, or is
-not to be shown, the prover can send a succinct argument instead: a short string which proves that some assignment satisfies a fixed
-system of constraints. zkPi~\cite{laufer2024zkpi} was the first system to do this for Lean, with a pairing-based argument and a
-trusted setup for each circuit size. Its paper argues that a satisfied circuit implies a typing derivation. The step from bits to
-judgments is where such a system can fail silently, because a constraint system that omits one premise still accepts every honest
-proof.
+A receiver holds an environment $E$, which is a list of declarations in a fragment of Lean~4~\cite{demoura2021lean4}, and a closed
+proposition $G$ over it. A prover claims to have a term $t$ with $E \vdash t : G$. If the prover sends $t$, the receiver runs a kernel
+on it. If $t$ is long, or is not to be shown, the prover can send a succinct argument instead: a short string which proves that some
+assignment satisfies a fixed system of constraints. zkPi~\cite{laufer2024zkpi} was the first system to do this for Lean, with a
+pairing-based argument and a trusted setup for each circuit size. Its paper argues that a satisfied circuit implies a typing
+derivation. The step from bits to judgments is where such a system can fail silently, because a constraint system that omits one
+premise still accepts every honest proof.
 
-We make that step a theorem. The checker is a program written in Lean, the constraints that are proved are printed from that definition, and the theorem is about their satisfying
-assignments. The checks that link the tables to each other are Lean definitions too, which the verifier implements separately. The conclusion is a derivation in a declarative typing judgment, and for a stated class of environments the truth of
-the derivation in sets.
+We make that step a theorem. The checker is a program written in Lean, the constraints that are proved are printed from that
+definition, and the theorem is about their satisfying assignments. The checks that link the tables of constraints to each other are Lean
+definitions as well. The conclusion is a derivation in a declarative typing judgment and, for a stated class of environments, the truth
+of its conclusion in sets.
 
 We carry one example through the paper. Let $\cs{L}$ be the type of lists of numbers, and define $\cs{app}$ by recursion on its
 first argument through the recursor $\cs{rec}$ of $\cs{L}$. Consider
@@ -111,31 +112,34 @@ G \;:=\; & \forall (n : \cs{N})\,(y : \cs{L})\,(P : \cs{L} \to \Prp),\\[-0.3ex]
 \end{equation}
 The proof term is $t = \lambda n\,y\,P\,h.\,h$. It is an identity function: $h$ has the type on the left of the arrow and is returned
 at the type on the right, which is allowed because the two types are equal by computation. The kernel finds this out by reducing.
-Our constraint system does not repeat that search. It checks a computation that is supplied as part of the witness, and nearly all of the witness is computation.
+Our constraint system does not repeat that search. It checks a computation that is supplied as part of the witness, and nearly all of
+the witness is computation.
 
-The requirements on the design follow from this example. Each conversion step must be recorded, and Section~\ref{sec:cert} shows that it
-must be recorded with its type: without types the recorded steps relate any two terms. The records must be checked by one fixed system
-whatever the theorem, which gives the tables and the program of Section~\ref{sec:checker}. The statement that the argument is about must be
-the receiver's and not the prover's, which gives the two digests of Section~\ref{sec:receiver}. A derivation is of interest because the rules
-are true, which is the subject of Section~\ref{sec:model}. Section~\ref{sec:results} states the eight formal results with their
-assumptions and their scope. Sections~\ref{sec:coverage} and~\ref{sec:cost} report how much of Lean's library the system covers and what it
-costs, against zkPi and against running a kernel in a general proving machine.
+The requirements on the design follow from this example. Each conversion step must be recorded, and Section~\ref{sec:cert} shows that
+it must be recorded with its type: without types the recorded steps relate any two terms. The records must be checked by one fixed
+system whatever the theorem, which gives the tables and the program of Section~\ref{sec:checker}. The statement that the argument is
+about must be the receiver's and not the prover's, which gives the two digests of Section~\ref{sec:receiver}. A derivation is of
+interest because the rules are true, which is the subject of Section~\ref{sec:model}. Section~\ref{sec:results} states the nine formal
+results, each with its assumptions and its scope. Sections~\ref{sec:coverage} and~\ref{sec:cost} report how much of Lean's library the
+system covers and what it costs, against zkPi and against running a checker in a general proving machine.
 
 \begin{figure*}[t]
 \centering
 \input{figures/pipeline}
 \caption{What is checked and what is concluded. The search for a certificate, its compilation and the proving are untrusted. The
-receiver computes the digest $\rho(E,G)$ itself. The conclusion in the lower row is Results~\ref{res:receiver} and~\ref{res:trace}; that a
-verified $\pi$ implies satisfied constraints is the soundness of the argument system, which we assume.}\label{fig:pipeline}
+receiver computes the digest $\rho(E,G)$ itself. The conclusion in the lower row combines Results~\ref{res:receiver}
+and~\ref{res:trace} with the soundness of the argument system, by which a verified $\pi$ implies satisfied constraints.}\label{fig:pipeline}
 \end{figure*}
 
 \section{Certificates for typed conversion}\label{sec:cert}
 
 \para{The judgment.} Terms are those of Lean's kernel: variables, sorts, constants at universe levels, applications, $\lambda$, $\Pi$,
 $\mathsf{let}$, numerals and projections. We define two judgments over an environment $E$ and a context $\Gamma$ by mutual induction,
-typing $\judge{\Gamma}{e}{A}$ and equality \emph{at a type}, $\judge{\Gamma}{a \eqd b}{A}$. Equality has typed versions of these rules of Lean:
-$\beta$; $\delta$, which unfolds a definition; $\zeta$, for $\mathsf{let}$; $\iota$, which computes a recursor applied to a constructor; $\eta$
-for functions; the projection of a constructor; the unfolding of numerals; equality of levels; proof irrelevance; congruences; and symmetry and transitivity. There is no $\eta$ for structures and no rule for quotients, so this is a fragment of Lean's equality. Two of the rules are
+typing $\judge{\Gamma}{e}{A}$ and equality \emph{at a type}, $\judge{\Gamma}{a \eqd b}{A}$. Equality has typed versions of these rules
+of Lean: $\beta$; $\delta$, which unfolds a definition; $\zeta$, for $\mathsf{let}$; $\iota$, which computes a recursor applied to a
+constructor; $\eta$ for functions; the projection of a constructor; the unfolding of numerals; equality of levels; proof irrelevance;
+congruences; and symmetry and transitivity. This is the fragment of Lean's equality without quotients and without $\eta$ for structures.
+Two of the rules are
 \[
 \inferr{\judge{\Gamma}{f \eqd f'}{\Pi x{:}A.\,B} \quad \judge{\Gamma}{a \eqd a'}{A}}{\judge{\Gamma}{f\,a \eqd f'\,a'}{B[a]}}
 \]
@@ -146,11 +150,12 @@ A rule that computes, such as $\iota$, has as premise a typing of the term it st
 Lean's equality~\cite{carneiro2025lean4lean}.
 
 \para{Certificates.} A \emph{certificate} is a tree with one node for each application of a rule. A node carries what the rule does not
-determine: the certificate of~(\ref{eq:goal}) names $\cs{app}$ where it is unfolded and the constructor at which $\cs{rec}$ fires. Checking a
-certificate returns the term and the type it is a certificate of, and involves no search. A function on such trees, the \emph{reference checker}, accepts exactly the derivable
-judgments: every accepted certificate has a derivation, and every derivation has a certificate (Result~\ref{res:cert}). Completeness is about
-the judgment and certificates of any size; the program of Section~\ref{sec:checker} accepts a subset, since its tables are bounded and it types three sorts. Whether a given program \emph{finds} a certificate is a separate question, and Section~\ref{sec:coverage} answers it by
-measurement.
+determine: the certificate of~(\ref{eq:goal}) names $\cs{app}$ where it is unfolded and the constructor at which $\cs{rec}$ fires.
+Checking a certificate returns the term and the type it is a certificate of, and involves no search. A function on such trees, the
+\emph{reference checker}, accepts exactly the derivable judgments: every accepted certificate has a derivation, and every derivation has
+a certificate (Result~\ref{res:cert}). Completeness is about the judgment and certificates of any size. The program of
+Section~\ref{sec:checker} accepts those that fit its tables and type the sorts $\Prp$, $\Ty$ and $\Ty_1$. How often a certificate is
+\emph{found} is a separate question, which Section~\ref{sec:coverage} answers by measurement.
 
 \para{Untyped conversion.} It is tempting to drop the types. An evaluator does not look at them, they lengthen every
 record, and a term that starts out well typed stays well typed under reduction. The last argument fails for a \emph{symmetric}
@@ -171,14 +176,14 @@ The left side computes to $x$ and the right side to $y$, so $x \eqd y$. Take a t
 \texttt{False}: any judgment that contains Lean's typing and is closed under changing a type along this relation proves \texttt{False}
 (Result~\ref{res:raw}).
 
-The derivation can be carried out in a constraint system. An earlier version of ours had untyped conversion records, and its verifier accepted an
-argument for \texttt{False} over an environment without axioms. In the present one the record of an equality names its type,
+The derivation can be carried out in a constraint system. A version of ours with untyped conversion records had a verifier that accepted an
+argument for \texttt{False} over an environment without axioms. In the system of this paper the record of an equality names its type,
 and the rows of that derivation are refused with every index put in the place of the missing type.
 
 zkPi also merges evaluation with definitional equality and is not exposed in this way. Its merged relation is \emph{directed}: Figure~17
 of~\cite{laufer2024zkpi} has transitivity and no symmetry, and its proof-irrelevance rule has typing premises. The chain of Figure~\ref{fig:collapse}
-needs the $\iota$ step backwards, so it is not available there. That directed chains from a typed term stay typed is subject reduction for the merged relation; zkPi argues soundness by containment in Carneiro's ideal equality, and we neither prove nor refute it.
-The result concerns designs in which symmetry is a rule.
+needs the $\iota$ step backwards, so it is not available there. That directed chains from a typed term stay typed is subject reduction for the merged relation; zkPi argues soundness by containment in Carneiro's ideal equality.
+Our result concerns designs in which symmetry is a rule.
 
 \section{The checker}\label{sec:checker}
 
@@ -187,7 +192,7 @@ levels, expressions, and \emph{facts}. A fact is one judgment, with its context,
 that concludes it with the indices of the premises. An entry may refer only to entries with a \emph{smaller} index, and the checker enforces
 the inequality. The reason is soundness: a fact that could cite itself would be a proof of anything. The certificate
 of~(\ref{eq:goal}) becomes a table whose last fact is the typing of $t$ at $G$. A compiler merges identical entries, removes steps that cancel, and
-uses one proof for all occurrences of the same proposition. Its output is checked like any other certificate, and for a checked certificate in the empty context its rule count never exceeds the input's (Result~\ref{res:cert}).
+uses one proof for all occurrences of the same proposition. Its output is checked like any other certificate, and for a checked certificate in the empty context its cost never exceeds the input's number of rules (Result~\ref{res:cert}).
 
 \para{One program for all theorems.} The checker is a program of 25 procedures for a small machine whose memory is committed and whose
 one built-in function is a hash of eight 64-bit words to four, the one-block TurboSHAKE~\cite{bertoni2023turboshake}. One
@@ -199,60 +204,67 @@ classes, not on the theorem.
 Universe levels are instantiated outside: an environment entry is stored for each assignment of closed levels that is needed, and
 the checker compares levels by their values.
 
-\para{Inductive declarations.} Seven of the procedures check a new inductive type that a certificate declares for itself. We proved
-a contract for each of these and no theorem that joins them, so they must not matter for a certificate that makes no such
-declaration. That is a property of the program's calls, and two procedures read the number of the procedure they call from the certificate.
-Result~\ref{res:core} shows by analysis of each procedure's traps that a run entered at the theorem procedure stays within the other
-eighteen. The verifier fixes the entry point.
+\para{Two entry points.} Eighteen of the procedures check a theorem over a given environment. The other seven check an inductive type that a certificate
+declares for itself, and are entered at a procedure of their own. The verifier fixes the entry point, and this paper is about the first. That the seven play no part there is a
+property of the program's calls, and two procedures read the number of the procedure they call from the certificate.
+Result~\ref{res:core} shows by analysis of each procedure's traps that a run entered at the theorem procedure stays within the
+eighteen.
 
-\para{Projections.} Lean~4 has a primitive $\mathsf{proj}_i\,e$ for the $i$th field of a structure. The checker has no rule for it. Before the search for a
-certificate, an untrusted pass replaces $\mathsf{proj}_i\,e$ by an application of the recursor of the structure, with the type of the field
+\para{Projections.} Lean~4 has a primitive $\mathsf{proj}_i\,e$ for the $i$th field of a structure. In a certificate it is expressed by the
+recursor. Before the search, an untrusted pass replaces $\mathsf{proj}_i\,e$ by an application of the recursor of the structure, with the type of the field
 as motive; for a dependent field the motive contains the earlier projections, which are replaced in the same way. The pass
-applies to values and to stated types. A theorem that mentions a projection is therefore proved in its recursor form, and the
-receiver hashes that form. No $\eta$ rule for structures is available, which costs coverage: $\langle p.1, p.2\rangle \eqd p$ holds by computation in Lean
-and is refused here.
+applies to values and to stated types, so a theorem that mentions a projection is proved in its recursor form, and the
+receiver hashes that form.
 
-\section{What the receiver learns}\label{sec:receiver}
+\section{Statements and hash events}\label{sec:receiver}
 
 \para{The statement is computed by the receiver.} A correct checker proves the wrong thing if the prover chooses the environment. The
 receiver turns $E$ into a list of entries: the type of each constant, the value of each definition, and the computation rules of each recursor.
-It decides that each entry is true of $E$, and hashes the list as a Merkle tree and the goal as a term. We write $\rho(E,G)$ for the digest of the two together with the table depth and the run's mode word.
-This notation leaves the ordered entries and the environments used to set constructor bits in the two hashes implicit.
-The theorem allows those environments to differ from $E$. The receiver compares it with the one output of the run. Everything else in the run's memory is the
-prover's, and nothing is assumed about it.
+It decides that each entry is true of $E$, and hashes the list as a Merkle tree and the goal as a term. We write $\rho(E,G)$ for the
+digest of the two together with the table depth and the run's mode word. The receiver compares it with the one output of the run.
+Everything else in the run's memory is the prover's, and nothing is assumed about it.
 
 \para{Hash events.} The receiver sees digests and the conclusion is about terms. The two are tied together unless the hash misbehaves on the inputs
 that actually occurred. Let $Q$ be the finite set of blocks hashed by the run and by the receiver. A \emph{hash event} is one of
 \begin{enumerate}[label=(\alph*)]
 \item two different blocks of $Q$ with the same hash;
-\item a block of $Q$ with hash zero, the value reserved for an empty leaf;
-\item a block of $Q$ whose hash has the 64-bit tag of an expression entry as its first word and a second word below $2^{32}$.
+\item a block of $Q$ with hash zero, the value reserved for an empty leaf.
 \end{enumerate}
-Event~(c) is there because an entry of a constant with universe parameters is hashed as a pair that begins with the hash of the level list, and
-such a pair could be read as an expression if that hash began like one. A theorem that says ``\,$H$ is collision-free'' would have a false hypothesis,
-because $H$ compresses. Result~\ref{res:receiver} instead concludes that the derivation exists \emph{or} that an event is present among blocks that the proof
-names.
+A theorem that says ``\,$H$ is collision-free'' would have a false hypothesis, because $H$ compresses. Result~\ref{res:receiver}
+instead concludes that the derivation exists \emph{or} that an event is present among blocks that the proof names.
 
-How likely are the events? A random function $H$ with 256-bit output answers distinct queries independently and uniformly, whatever strategy chose them, and the three events can be read off the answers. For at most $q$ distinct queries, including the receiver's, a count of the words of $q$ answers (Result~\ref{res:error}) gives
+\para{Domain separation.} Two events suffice because a block has one reading. A block that stores a node of an expression begins with a word $\tau_{\mathrm e}$ fixed for
+that purpose. An entry for a constant with universe parameters commits to two digests, that of the list of levels and that of the
+body instantiated at them. The pair fills a whole block and leaves no room for a tag, so a pair whose first word happened to be
+$\tau_{\mathrm e}$ could be read as a node. The pair is therefore hashed twice, first to a digest
+$p$ and then as
+\[
+H(\tau_{\mathrm i},\,0,\,0,\,0,\,p_0,\,p_1,\,p_2,\,p_3), \qquad \tau_{\mathrm i} \ne \tau_{\mathrm e},
+\]
+and the second block is never one of an expression node. In the example, $\cs{rec}$ is cited in this way, since it has a parameter for the level of the type it
+eliminates into. The cost is one more hash for each entry with levels that is opened.
+
+\para{Probability of an event.} A random function with 256-bit output answers distinct queries independently and uniformly, whatever strategy
+chose them, and both events can be read off the answers. An answer collides with one of the others or is zero. Counting the words of $q$ answers
+(Result~\ref{res:error}) gives, for at most $q$ distinct queries including the receiver's,
 \begin{equation}\label{eq:event}
-\Pr[\text{event}] \;\le\; \frac{q^2}{2^{257}} + \frac{q}{2^{256}} + \frac{q}{2^{96}} .
+\Pr[\text{event}] \;\le\; \frac{q(q-1)}{2^{257}} + \frac{q}{2^{256}} \;=\; \frac{q(q+1)}{2^{257}} .
 \end{equation}
-The third term belongs to event~(c), which fixes 96 of the 256 bits. We know of no way to turn that event into an accepted false statement, and Result~\ref{res:receiver} does not exclude one.
+For $q = 2^{64}$ this is below $2^{-128}$.
 
 \para{From constraints to a run.} The rows of the procedures are tied to each other and to the memory by link checks, each a polynomial identity
-tested at random challenges. If a link is wrong, its check passes on at most a fraction $k/|S|$ of the challenges, where $k$ is the number
-of challenges it draws from the set $S$. Result~\ref{res:trace} combines the pieces: given satisfied constraints, there is a derivation, or a hash event,
-or a link check that at most this fraction of the challenges pass. Suppose that $\varepsilon_{\mathrm{arg}}$ bounds acceptance without a satisfied committed table.
-Allow at most $q$ attempts and $q$ hash queries in all. Assume that acceptance requires all link checks to pass and that,
-conditional on the fixed table and prior attempts, the challenges for check $c$ are uniform on $S^{k_c}$.
+tested at random challenges. A check that draws $k$ challenges from a set $S$ \emph{passes on few} if it does so on at most a fraction $k/|S|$ of them.
+Result~\ref{res:trace} combines the pieces: given satisfied constraints, there is a derivation, or a hash event,
+or a link check that passes on few challenges. A \emph{wrong acceptance} is one of a proposition with no derivation over $E$, and $\varepsilon$ is its probability. Let $\varepsilon_{\mathrm{arg}}$ bound acceptance without a satisfied committed table.
+Allow at most $q$ attempts and $q$ hash queries in all. Let acceptance require all link checks to pass and,
+conditional on the fixed table and prior attempts, let the challenges for check $c$ be uniform on $S^{k_c}$.
 The union bound (Result~\ref{res:error}) then gives
 \begin{equation}\label{eq:total}
-\varepsilon \;\le\; \varepsilon_{\mathrm{arg}} + q\sum_{c}\frac{k_c}{|S|} + \frac{q^2}{2^{257}} + \frac{q}{2^{256}} + \frac{q}{2^{96}} .
+\varepsilon \;\le\; \varepsilon_{\mathrm{arg}} + q\sum_{c}\frac{k_c}{|S|} + \frac{q(q+1)}{2^{257}} .
 \end{equation}
-Here $S$ is a field of $2^{320}$ elements and the sum must bound the checks in each attempt.
-The assumptions about sampling are not established for the Fiat--Shamir transformation, and $\varepsilon_{\mathrm{arg}}$ is not bounded for the implementation.
+Here $S$ is a field of $2^{320}$ elements and the sum is taken over a list that bounds the checks in each attempt.
 
-\section{Truth in sets}\label{sec:model}
+\section{Set-theoretic semantics}\label{sec:model}
 
 A derivation is evidence for $G$ because the rules are true in some model. Lean's rules have set-theoretic
 models~\cite{carneiro2019type,werner1997sets,miquel2002notsosimple}: a type is a set, $\Pi$ is the set of functions, $\Prp$ has two elements, and a proposition denotes the set
@@ -266,23 +278,55 @@ is valid (Result~\ref{res:sound}). The proof is an induction on derivations. It 
 Lean4Lean leaves as a conjecture; Carneiro notes that models can avoid it~\cite[\S2.5]{carneiro2025lean4lean}, and this is such a route.
 
 \para{Universes.} A proof in Lean can build only a fixed number of universes of sets. The checker types the sorts $\Prp$, $\Ty$
-and $\Ty_1$ and no higher ones, and our model has three universes. It is constructed in $\Ty_4$ of Lean, so for these derivations there is no hypothesis about sets, and the consistency statements are relative to Lean, which has more universes than the fragment. For all of Lean's universes the same argument
-needs one model for each height, and this is a hypothesis of the general statement.
+and $\Ty_1$, and our model has three universes, which is as many as these derivations need. It is constructed in $\Ty_4$ of Lean, so
+that for them there is no hypothesis about sets, and consistency is relative to Lean, which has more universes
+than the fragment. For all of Lean's universes the same argument takes one model for each height as a hypothesis.
 
 \para{Environments.} Validity of the rules is relative to a model of the environment: a value for each constant, in the set its type denotes, that
-satisfies its defining equations. Such a model can be built by hand for one environment. We build it for a class. An environment is \emph{in
-the grammar} if it arises from the empty one by adding declarations with fresh, pairwise distinct names,
+satisfies its defining equations and the rules for projections. Such a model can be built by hand for one environment. We build it for a class. An environment is \emph{in
+the grammar} if it arises from the empty one by adding declarations of three kinds, with fresh, pairwise distinct names.
 \begin{itemize}
-\item a \emph{plain} inductive type in $\Ty$ with the constructors and recursor prescribed by the grammar, closed declarations, no parameters and no indices; each field of a constructor is of the type itself or of a plain type already
-present; the constructors without fields come first, at least one constructor has a field, and the first has no recursive one; and there are two constructors or a recursive field. (Enumerations such as
-$\mathsf{Bool}$ and structures are thus not plain.)
-\item a definition or theorem whose type and body use only earlier constants, with no free variables, projections or universe parameters, and a derivation in the empty context over what precedes it.
+\item \emph{Recursive types.} An inductive type in $\Ty$ without parameters or indices. Each field of a constructor is of the type itself or of an earlier type of this kind.
+The constructors without fields come first, at least one constructor has a field, and the first is not recursive; there are two constructors or a recursive field.
+\item \emph{Sums of products.} An inductive type in $\Ty$ without parameters or indices, with any number of constructors, none included. Each field is of an earlier
+inductive type of either kind. A finite enumeration is the case without fields, and a record is the case of one constructor.
+\item \emph{Definitions and theorems.} The type and the body are closed, use earlier constants only, contain no projection and no universe parameter, and have a derivation in the empty context over what precedes them.
 \end{itemize}
-Such a type is countably infinite. It is interpreted as the set of natural numbers, by a bijection between numbers and constructors applied to numbers, and its recursor by recursion along that
-bijection. The value of a definition is the value of its body. The step that makes the construction uniform is a congruence: the denotation of a closed
+
+Let $\cs{R}$ be the record with fields of types $\cs{Bool}$, $\cs{N}$ and $\cs{Unit}$. Table~\ref{tab:sets} gives the sets of the types of the example and of $\cs{R}$.
+
+\begin{table}[t]
+\caption{Sets of declared types. Here $\langle j; a_1, \dots, a_k\rangle$ is the number that codes constructor $j$ with field values $a_1, \dots, a_k$,
+and $\mathsf{fst}$ to $\mathsf{thd}$ range over the elements of the sets of the three fields.}\label{tab:sets}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Type & Constructors & Set \\
+\midrule
+$\cs{N}$ & $\cs{zero}$, $\cs{succ}\;\cs{N}$ & all numbers \\
+$\cs{L}$ & $\cs{nil}$, $\cs{cons}\;\cs{N}\;\cs{L}$ & all numbers \\
+\midrule
+$\cs{Bool}$ & $\cs{false}$, $\cs{true}$ & $\{\langle 0;\rangle, \langle 1;\rangle\}$ \\
+$\cs{Unit}$ & $\cs{unit}$ & $\{\langle 0;\rangle\}$ \\
+$\cs{Empty}$ & none & $\emptyset$ \\
+$\cs{R}$ & $\cs{mk}\;\cs{Bool}\;\cs{N}\;\cs{Unit}$ & $\{\langle 0; \mathsf{fst}, \mathsf{snd}, \mathsf{thd}\rangle\}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A recursive type of the grammar is countably infinite. It is interpreted as the set of all natural numbers, by a bijection between numbers and constructors applied to numbers, and its recursor by recursion along that
+bijection. A sum of products may be finite or empty, so its set is a subset of the numbers: exactly the codes of a constructor index with a tuple from the sets of the fields.
+Its recursor decodes a number and applies the case for that constructor to the tuple. On an empty type it is the function on the empty set, and no default value is needed. A projection of a record decodes one component.
+
+The value of a definition is the value of its body. The step that makes the construction uniform is a congruence: the denotation of a closed
 term depends only on the values of the constants that occur in it. Adding a declaration therefore disturbs nothing before it.
 Result~\ref{res:grammar} gives the model, and with it consistency, for every environment in the grammar. The environment of~(\ref{eq:goal}), with numbers,
-lists, $\cs{app}$ and the theorem $G$, is in it, and Lean evaluates the declaration checker on the two inductive types to confirm their declarations. Separate certificates check $\cs{app}$ and the theorem.
+lists, $\cs{app}$ and the theorem $G$, is in it, with three universes.
+
+\para{Declarations that are checked.} The grammar prescribes the constructors' types and the recursor of each inductive type. Lean's kernel instead synthesizes the recursor from the
+constructors, and a mismatch between the two would make the model one of the wrong environment. The declaration checker is a Lean function that takes a declaration
+with a certificate and synthesizes the recursor itself. Its restriction to the grammar accepts when that output is the prescribed one. Result~\ref{res:types} shows, for every certificate, that what it accepts has a
+model in which the constructors have their types and each computation rule of the recursor holds. It accepts all six types of Table~\ref{tab:sets}, one after the other.
 
 \section{Formal results}\label{sec:results}
 
@@ -294,49 +338,50 @@ theorem procedure that ends without a trap.
 \begin{table*}[t]
 \caption{What is established, and how. Lean names are those of Appendix~\ref{app:statements}.}\label{tab:results}
 \centering\footnotesize
-\begin{tabularx}{\textwidth}{@{}l>{\RR}X>{\RR}p{5.6cm}l@{}}
+\begin{tabularx}{\textwidth}{@{}l>{\RR}X>{\RR}p{5.9cm}l@{}}
 \toprule
 & Statement & Lean theorem & Status \\
 \midrule
 \ref{res:cert} & A judgment is derivable iff it has a certificate; compiling a certificate does not raise its cost & \lean{hasType\_iff\_exists\_tyCert}, \lean{compileTyCertWith\_cost\_le} & Lean \\
-\ref{res:receiver} & An accepted run with the receiver's digest gives a derivation or a hash event & \lean{receiver\_sound}, \lean{envTable\_opens\_iff} & Lean \\
+\ref{res:receiver} & An accepted run with the receiver's digest gives a derivation or a hash event & \lean{receiver\_sound}, \lean{envTable\_opens\_iff}, \lean{instBody\_separate} & Lean \\
 \ref{res:core} & Such a run never executes the procedures for inductive declarations & \lean{entry\_run\_core}, \lean{coreBook\_region} & Lean \\
 \ref{res:trace} & Satisfied constraints give a derivation, a hash event, or a link check that passes at few challenges & \lean{trace\_receiver\_sound} & Lean \\
 \ref{res:sound} & Every rule is true in a set model; denotations are unique & \lean{eqIn\_sound}, \lean{den\_unique}, \lean{ty\_unique} & Lean \\
-\ref{res:grammar} & Every environment in the grammar has a model and is consistent & \lean{built\_model}, \lean{trace\_receiver\_refutes} & Lean \\
+\ref{res:grammar} & Every environment in the grammar has a model and, below its universes, no proof of $\forall P.\,P$ & \lean{built\_model}, \lean{built\_consistent}, \lean{trace\_receiver\_refutes} & Lean \\
+\ref{res:types} & Enumerations and records denote exactly their constructors and tuples; accepted declarations have a model & \lean{enumeration}, \lean{product}, \lean{checkPlain\_sound} & Lean \\
 \ref{res:raw} & Untyped conversion relates all closed terms and derives \texttt{False} & \lean{raw\_total}, \lean{untyped\_conversion\_types\_all} & Lean \\
 \ref{res:error} & The bounds~(\ref{eq:event}) for a random function and~(\ref{eq:total}) given $\varepsilon_{\mathrm{arg}}$ & \lean{no\_hashEvent}, \lean{badAnswers\_le}, \lean{attempt\_passes\_le}, \lean{total\_error\_le} & Lean \\
 \midrule
-& Soundness and hiding of the implemented argument system & & assumed \\
-Tables~\ref{tab:coverage}--\ref{tab:rv} & Coverage and cost, including projected RV64 times & & empirical \\
+& Soundness and hiding of the implemented argument system; TurboSHAKE as a random function & & assumed \\
+Tables~\ref{tab:coverage}--\ref{tab:lift} & Coverage and cost & & measured \\
+Table~\ref{tab:rv} & RV64 proving times of a Lean checker, from measured instruction counts & & projected \\
 \bottomrule
 \end{tabularx}
 \end{table*}
 
 \begin{res}[certificates]\label{res:cert}
 For every environment, context, term $e$ and type $A$: $\judge{\Gamma}{e}{A}$ is derivable iff some certificate is checked to be one of $e$ at $A$.
-For every table of reflection cuts, compiling a typing certificate accepted in the empty context costs at most its rule count, including conversions.
-A compiled step costs one, except that an application spine costs the number of non-erased arguments with a minimum of one.
+For every table of decision procedures with soundness proofs that the compiler may cite, compiling a typing certificate accepted in the empty context costs at most as much as the certificate. The cost of a certificate is its number of rules, and that of a compiled one is defined with the names in Appendix~\ref{app:statements}.
 \rpart{Assumes.} Nothing.
-\rpart{Does not cover.} That a program finds the certificate, and that the tables of the constraint system, which bound the size of an entry and of the
-whole, hold every certificate.
+\rpart{Does not cover.} That a program finds the certificate, or that it fits the tables of the constraint system, which bound the size of an entry and of the
+whole.
 \end{res}
 
 \begin{res}[receiver]\label{res:receiver}
 Let the receiver's entries pass its check against $E$, and let the output of an accepted run be the digest $\rho(E, G)$ that the receiver computed.
 Then there is a term $t$ with $E \vdash t : G$, derived with $\Prp$, $\Ty$ and $\Ty_1$ the only sorts that are typed; or a hash
 event occurs among the blocks that the run and the receiver hashed. In the absence of events on $Q$, a block in $Q$ opens under the environment root along a path hashed within $Q$ iff it is the canonical leaf block of a listed entry.
+The outer block of an instantiated body is never a block of an expression node.
 \rpart{Assumes.} The entry check includes table depth below 30. In $G$, variable indices, identifiers of constants and structures, projection indices, natural literals and universe parameter identifiers are below $2^{64}$.
-\rpart{Does not cover.} Certificates that import hypotheses from other certificates; the digest refuses them. That $E$ itself was admitted by
-Lean: the declarations are the receiver's.
+The two hashes flag which constants are constructors; the statement holds whichever environments the flags are read from.
+\rpart{Does not cover.} Certificates that import hypotheses from other certificates; the digest refuses them. That $E$ itself was admitted by Lean: the declarations are the receiver's.
 \end{res}
 
 \begin{res}[procedures that run]\label{res:core}
 A run entered at the theorem procedure, accepted or not, is a run of the eighteen procedures other than those for inductive declarations, and no
 call in it is of one of those seven.
 \rpart{Assumes.} Nothing.
-\rpart{Does not cover.} What the seven procedures establish together. A certificate that enters through them is refused by the verifier that this paper
-describes.
+\rpart{Does not cover.} What the seven procedures establish together. The verifier of this paper refuses a certificate that enters through them.
 \end{res}
 
 \begin{res}[constraints to derivations]\label{res:trace}
@@ -351,57 +396,69 @@ committed table.
 \begin{res}[validity]\label{res:sound}
 In every set model with $N$ universes and every model of $E$ in it, a derivation of $\judge{\Gamma}{a \eqd b}{A}$ that types only sorts below $N$ is true: $a$
 and $b$ denote one element of the set that $A$ denotes, under every assignment satisfying $\Gamma$. For fixed interpretations and assignments, the value of a term at a given type is unique, and so is the set a type denotes.
-\rpart{Assumes.} Each local declaration has a fresh name and is scoped over earlier ones (\lean{CtxOk}). The universe assignment evaluates every level allowed in the sort rule below $N$.
+The fixed environment of Result~\ref{res:raw} is an instance: no derivation below three universes proves its \texttt{False}, and an accepted run without imported hypotheses whose header commits to that environment and to \texttt{False} exhibits a hash event. A type has no closed derivation iff it has none below $N$ universes for any $N$, so set models of every height make \texttt{False} underivable there without a bound on universes.
+\rpart{Assumes.} Each local declaration has a fresh name and is scoped over earlier ones (\lean{CtxOk}). The universe assignment evaluates every level allowed in the sort rule below $N$. The statement without a bound on universes takes a set model for each $N$; the others about \texttt{False} take none.
 \rpart{Does not cover.} Uniqueness of types up to conversion, normalization, or decidability.
 \end{res}
 
 \begin{res}[a grammar of environments]\label{res:grammar}
-Every environment in the grammar of Section~\ref{sec:model}, whose declaration derivations type only sorts of level less than $N$ for every universe assignment (\lean{Under}), has a model in every set model with $N$ universes. For $N \ge 1$, no closed derivation restricted to levels less than $N$ at the zero assignment (\lean{Below}) proves
-$\forall P : \Prp.\,P$. For $N = 3$, the hypotheses of Result~\ref{res:trace} for such an environment and that goal leave only a hash event or a link check that passes at few challenges. The environment of the
-running example is in the grammar.
-\rpart{Assumes.} Consistency uses a set model with $N$ universes. For $N=3$ Lean constructs one in $\mathsf{Type}_4$. The constraint claim also requires the checks of Result~\ref{res:trace}.
-\rpart{Does not cover.} Enumerations, parameters, indices, mutual and nested types, inductive propositions such as Lean's equality, structures, numerals, and
-universe-polymorphic declarations. The development has models for several environments with some of these, each built for itself. That the declaration checker writes the declarations of
-every plain type in the form assumed is decided for the example and not proved in general.
+Every environment in the grammar of Section~\ref{sec:model}, whose derivations for definitions and theorems type only sorts of level less than $N$ for every universe assignment (\lean{Under}), has a model in every set model with $N$ universes that has the sets of numbers (\lean{CodeSets}). For $N \ge 1$, no closed derivation restricted to levels less than $N$ at the zero assignment (\lean{Below}) proves
+$\forall P : \Prp.\,P$. For $N = 3$, an accepted run with the receiver's digest at that goal exhibits a hash event, and the hypotheses of Result~\ref{res:trace} for such an environment and that goal leave only a hash event or a link check that passes at few challenges. For $N = 3$, the environment of the
+running example is in the grammar, and over the environment of the six types of Table~\ref{tab:sets} no closed derivation below three universes proves that goal.
+\rpart{Assumes.} A set model with $N$ universes in which every set of natural numbers is a type in $\Ty$, different from the true proposition and from every inhabited $\Pi$ type. The claims about runs, constraints and the two environments have no such hypothesis: for $N=3$ the development constructs the model, \lean{KernelSets.threeUniverses}, in $\mathsf{Type}_4$. The constraint claim also requires the checks of Result~\ref{res:trace}.
+\rpart{Does not cover.} Declarations outside the grammar: parameters and indices, mutual and nested types, inductive propositions such as Lean's equality, recursive types with a field from a sum of products, numerals, and
+universe-polymorphic definitions.
+\end{res}
+
+\begin{res}[declared types]\label{res:types}
+(a)~If no constructor of a sum of products has a field, the elements of its set are exactly the codes of its $k$ constructors, for every $k \ge 0$.
+(b)~If it has one constructor, the elements of its set are exactly the codes of the tuples whose components lie in the sets of the fields, and decoding returns the tuple.
+(c)~Let an environment be in the grammar, and let the grammar's declaration checker accept a further inductive type with any certificate. Then the general declaration checker accepts it with the same result; the synthesized constructors and recursor are those that the grammar prescribes; the extended environment is in the grammar; and
+it has a model in which every constructor has its type, the recursor has its type, and every computation rule of the recursor holds.
+(d)~With certificates found by search, the checker accepts the six types of Table~\ref{tab:sets} in that order. It refuses a second declaration of $\cs{R}$. The second projection of $\cs{R}$ has type $\cs{N}$, and a fourth has none.
+\rpart{Assumes.} In (a) to (c), a set model as in Result~\ref{res:grammar}. In~(b), each field denotes a type in $\Ty$ whose elements are numbers, which holds for the inductive types of the grammar.
+\rpart{Does not cover.} That a certificate is found for every type of the grammar.
 \end{res}
 
 \begin{res}[untyped conversion]\label{res:raw}
 Over a fixed environment that contains an inductive proposition with two constructors, the symmetric relation \lean{RawConv}, with untyped congruence and computation but typed premises for proof irrelevance,
-relates all closed terms $x$ and $y$; the only computational steps needed are $\beta$ and $\iota$, together with proof irrelevance and the rules of congruence and equivalence. Every judgment that contains typing and is closed under changing a type along this
+relates all closed terms $x$ and $y$. Every judgment that contains typing and is closed under changing a type along this
 relation holds of $\Prp$ and \texttt{False}. The typed judgment below three universes is not closed under it.
 \rpart{Assumes.} Nothing.
-\rpart{Does not cover.} Relations without symmetry, in particular that of zkPi, and evaluators that never leave well-typed terms. It is a
-statement about a rule and says nothing about Lean's kernel, which checks types where the rule needs them.
+\rpart{Does not cover.} Relations without symmetry, in particular that of zkPi, and evaluators that never leave well-typed terms. The statement is
+about a rule and not about Lean's kernel, which checks types where the rule needs them.
 \end{res}
 
 \begin{res}[error bounds]\label{res:error}
-(a) If the hashes of a list of blocks repeat no value, do not include zero, and include none of the $2^{160}$ values that begin like an expression entry, then no hash event occurs among the blocks. Of the $2^{256q}$ words of $q$ hash values, at most the fraction $(q(q-1) + 2q(1 + 2^{160}))/2^{257}$ fails this condition, which gives~(\ref{eq:event}).
-(b) Let each history of an experiment fix a link check that passes on few challenges in the sense of Result~\ref{res:trace}, with $k$ challenges for all histories. Over any finite list of histories and all $|S|^k$ challenge tuples together, the check passes on at most the fraction $k/|S|$.
-(c) In a finite space of equally likely outcomes, let every wrong acceptance be a failure of the argument system, a link check that passes in one of $q$ attempts, or a hash event. If the link checks satisfy the bound of~(b) and the events that of~(a), then the fraction of wrong acceptances is at most~(\ref{eq:total}), with $\varepsilon_{\mathrm{arg}}$ the fraction of failures of the argument system.
+(a)~If the hashes of a list of blocks repeat no value and do not include zero, then no hash event occurs among the blocks. Of the $2^{256q}$ words of $q$ hash values, at most the fraction $(q(q-1) + 2q)/2^{257}$ fails this condition, which gives~(\ref{eq:event}).
+(b)~Let each history of an experiment fix a link check that passes on few challenges in the sense of Result~\ref{res:trace}, with $k$ challenges for all histories. Over any finite list of histories and all $|S|^k$ challenge tuples together, the check passes on at most the fraction $k/|S|$.
+(c)~In a finite space of equally likely outcomes, let every wrong acceptance be a failure of the argument system, a link check that passes in one of $q$ attempts, or a hash event. If the link checks satisfy the bound of~(b) and the events that of~(a), then the fraction of wrong acceptances is at most~(\ref{eq:total}), with $\varepsilon_{\mathrm{arg}}$ the fraction of failures of the argument system.
 \rpart{Assumes.} In~(a), the hashes of distinct blocks are uniform and independent. In~(c), the two bounds and the list of cases.
-\rpart{Does not cover.} That TurboSHAKE behaves like a random function, that the challenges of the implementation are distributed as in~(b), and a value for $\varepsilon_{\mathrm{arg}}$.
+\rpart{Does not cover.} That TurboSHAKE behaves like a random function, that the challenges the implementation derives by Fiat--Shamir are distributed as in~(b), and a value for $\varepsilon_{\mathrm{arg}}$.
 \end{res}
 
 \para{What binds the theorems to the program that runs.} (1)~The bytes of the checker that the Rust implementation loads are printed from the Lean definition, and a digest of
 them is pinned in both. (2)~The Rust receiver computes the environment digest and the goal digest by its own code; test vectors printed from Lean compare the two.
 (3)~The verifier refuses certificates that import hypotheses or that enter at another procedure than the theorem's. (4)~The search, the compiler of certificates and the
-prover are untrusted. (5)~The argument system, with the link checks and the wiring between tables, is implemented in Rust, and we give no theorem about that code.
+prover are untrusted. (5)~The argument system, with the link checks and the wiring between tables, is implemented in Rust, and its soundness is the assumption listed in Table~\ref{tab:results}.
 
 \section{Coverage}\label{sec:coverage}
 
 \para{Protocol.} zkPi was evaluated, for each version of Lean, on about 1,000 declarations of the standard library and 1,000 of Mathlib; for Lean~4 it proved 43.4\% and 11.1\%, and its authors publish the names and the outcome for
-each~\cite{laufer2024zkpi}. We use the names of the standard-library half and have not run the Mathlib half. The \ZkpiRows{} rows have \ZkpiListed{} distinct names, of which \ZkpiPresent{} exist in Lean~4.37.1; the rest did not resolve under the exporter's name parser. This is a comparison by printed name, without checking that identically named declarations have identical statements. Among the matched names, \ZkpiOpaque{} are opaque constants, excluded from this body check. A second sample is a fixed selection of \InitSample{} of the \InitTotal{} theorems declared in
+each~\cite{laufer2024zkpi}. We use the names of the standard-library half. The \ZkpiRows{} rows have \ZkpiListed{} distinct names, of which \ZkpiPresent{} resolve in Lean~4.37.1. The comparison is by printed name; the statement behind a name may differ between the two versions. Among the matched names, \ZkpiOpaque{} are opaque constants, which have no body to check. A second sample is a fixed selection of \InitSample{} of the \InitTotal{} theorems declared in
 the modules of \texttt{Init}: the names are sorted, cut into \InitSample{} equal stretches, and the middle one of each is taken. Both samples, with everything they use, are \ConeDecls{} definitions and
 theorems.
+
+The runs of the checker in this section and the next precede the second hash of Section~\ref{sec:receiver}, which changes no rule and adds one hash to each opened entry with levels.
 
 Each declaration goes through four stages, and Table~\ref{tab:coverage} counts each separately. The declaration is \emph{exported} from Lean's environment as its kernel accepted it.
 A typed \emph{certificate} is found, for its value at its stated type, over the environment of the declarations it uses. The \emph{checker} is run on the certificate and must accept, with the
 digest of the stated type, after the rewriting of projections, as output. An \emph{argument} is produced, at a target of 128 bits and in the hiding mode, and verified from its bytes. The earlier declarations are cited by their
 types, as they are when Lean checks a file. A search is stopped when it takes too much: for the declarations of the samples at 48\,GB or 10 minutes, for the others when four that run together
-pass 16\,GB. A stopped declaration counts as not accepted, so the numbers are lower bounds. A declaration holds \emph{from first principles} if the checker accepts every definition and theorem that it depends on. zkPi's count is of this last
-kind, so this is the row to compare with it. It counts acceptance by the checker; we made and verified arguments for the declarations of the samples and not for each of their dependencies. Of zkPi's \ZkpiTheirs{} successes, \ZkpiOnlyTheirs{} are not among ours.
+pass 16\,GB. A stopped declaration counts as not accepted, so the numbers are lower bounds. A universe-polymorphic declaration is checked at level zero for each parameter; of the sampled definitions and theorems, counting the \Overlap{} shared names once, \PolyShare\% are polymorphic.
 
-A universe-polymorphic declaration is checked at level zero for each parameter, which is weaker than checking all levels. Of the sampled definitions and theorems, counting the \Overlap{} shared names once, \PolyShare\% are polymorphic.
+A declaration holds \emph{from first principles} if the checker accepts every definition and theorem that it depends on. zkPi's count is of this last
+kind, so this is the row to compare with it. It counts acceptance by the checker; arguments were made and verified for the declarations of the samples. Of zkPi's \ZkpiTheirs{} successes, \ZkpiOnlyTheirs{} are not among ours.
 
 \begin{table}[t]
 \caption{Coverage. Percentages are of the sampled definitions and theorems. ``From first principles'': the declaration and all definitions and theorems in its exported dependency cone. zkPi's row is computed from its published table for the
@@ -426,8 +483,8 @@ From first principles & \ZkpiCone\ (\ZkpiConePct\%) & \InitCone\ (\InitConePct\%
 as well raises the number accepted in the two samples only from \OldOwn{} to \NewOwn{}.
 
 \para{Causes of failure.} Table~\ref{tab:failures} classifies the failures over all \ConeDecls{} definitions and theorems, of which the checker accepts \ConeOkPct\%. The causes are of three kinds. The \emph{size} of one
-certificate is limited: an index has sixteen bits. The \emph{calculus} is smaller than Lean's: there is no accelerated arithmetic beyond addition and multiplication, no literal strings before the declarations they stand for, no
-$\eta$ for structures. The \emph{search} is incomplete: some conversions that hold are not found, or take more memory than we allowed. None of them concerns soundness.
+certificate is limited: an index has sixteen bits. The \emph{calculus} is smaller than Lean's: accelerated arithmetic is addition and multiplication, a string literal needs the declarations it abbreviates, and
+structures have no $\eta$. The \emph{search} is incomplete: some conversions that hold are not found, or take more memory than we allowed. A failure costs coverage and never soundness, because a refused certificate proves nothing.
 
 \begin{table}[t]
 \caption{Declarations that the checker does not accept, by cause, among the \ConeDecls{} definitions and theorems of both samples and everything they use.}\label{tab:failures}
@@ -443,11 +500,11 @@ Cause & Kind & Count \\
 
 \section{Cost}\label{sec:cost}
 
-\para{The direct route.} Table~\ref{tab:cost} gives the cost of the \ProvedN{} verified arguments. Times are for one declaration against its environment, with eight threads on virtual machines with \Machine{} that
-other jobs were using, one run for each, so they are noisy and tend to be too long. For the \SmallN{} certificates with at most \SmallFacts{} facts, the median proving time is \SmallProve\,s. For larger certificates, time and memory tend to follow the committed table, whose length is rounded up to powers of two within each part.
+\para{The direct route.} Table~\ref{tab:cost} gives the cost of the \ProvedN{} verified arguments. Times are for one declaration against its environment, one run for each, with eight threads on virtual machines with \Machine{} that
+other jobs were using. For the \SmallN{} certificates with at most \SmallFacts{} facts, the median proving time is \SmallProve\,s. For larger certificates, time and memory tend to follow the committed table, whose length is rounded up to powers of two within each part.
 
 \begin{table}[t]
-\caption{Cost of \ProvedN{} verified arguments, 8 threads, hiding mode, with a 128-bit target for the argument system (see the separate hash estimate~(\ref{eq:event})). A fact is one judgment. Memory is the resident peak of the prover process.}\label{tab:cost}
+\caption{Cost of \ProvedN{} verified arguments, 8 threads, hiding mode, with a 128-bit target for the argument system. A fact is one judgment. Memory is the resident peak of the prover process.}\label{tab:cost}
 \centering\footnotesize\setlength{\tabcolsep}{4pt}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
@@ -461,13 +518,32 @@ other jobs were using, one run for each, so they are noisy and tend to be too lo
 There is no trusted setup, and no setup for each theorem or size. In the separate reference run, \ColdRow. Verification takes \VerifyMed\,ms at the
 median, and an argument has \BytesMed\kB{} at the median, where zkPi's is a few group elements. For the \ZkpiTheirsAll{} rows with recorded verification times in zkPi's Lean~4 library data, counting repeated names (\ZkpiUniqueOk{} distinct successes), we obtain a median of \ZkpiProveMed\,s for proving after \ZkpiSetupMed\,s of circuit-specific setup, on eight cores, for the declaration with all its dependencies.
 
-\para{A kernel in a proving machine.} The alternative is to compile an existing checker to RISC-V and prove its execution on a general machine. Its constraint system is that of an instruction set. We measured the part of its cost
-that does not depend on the machine. We compiled nanoda~\cite{nanoda}, a Lean~4 checker in Rust, to RV64GC, and counted the instructions it executes in an emulator, for the \RvN{} declarations of the first sample that we drew at a fixed stride and that exist in Lean~4.37.1. The input
-was reduced to what the check looks up, with earlier theorems given as axioms of their type, so that both routes take the same things on trust.
+\para{A checker in a proving machine.} The alternative is to compile an existing checker to RISC-V and prove its execution on a general machine. Its constraint system is that of an instruction set. We look at this route twice: a small
+checker proved end to end, and a complete one whose instructions we count.
+
+The small checker is a program of ours for one goal, $\forall P\,Q\,R : \Prp,\ (P \to Q \to R) \to (P \to Q) \to P \to R$. Its private input is a proof body in postfix order, made of variables and applications under the
+binders $f$, $g$, $x$; it infers the type of the body and accepts when that is $R$. On $f\,x\,(g\,x)$ the RV64IM binary executes \RvLiftInstructions{} instructions. A lifter written in Lean turns
+the binary into a circuit, and a second Lean program checks that the verifier's key of \RvLiftKeyBytes{} bytes belongs to that binary. Table~\ref{tab:lift} gives the times. This is the cost of the proving machinery on a
+minimal checker of implications, and is no rate for a Lean kernel.
+
+\begin{table}[t]
+\caption{Proving that a \RvLiftInstructions-instruction RV64IM checker accepts a private proof. Median and range over \RvLiftTrials{} arguments under one key, each verified twice, hiding mode, 128-bit target, \RvLiftThreads{} threads of a machine with \Machine{}; its one-minute load was \RvLiftLoad.}\label{tab:lift}
+\centering\footnotesize\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+& median & smallest & largest \\
+\midrule
+\RvLiftRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+The complete checker is nanoda~\cite{nanoda}, a Lean~4 checker in Rust. We compiled it to RV64GC and counted the instructions it executes in an emulator, for the \RvN{} declarations of the first sample that we drew at a fixed stride and that exist in Lean~4.37.1. The input
+was reduced to what the check looks up, with earlier theorems given as axioms of their type, so that both routes take the same things on trust. The proving time in Table~\ref{tab:rv} is a projection from published rates.
 
 \begin{table}[t]
 \caption{A Lean checker on RV64 against the direct route. Instructions are measured in an emulator. The machine's time is \emph{projected} from the proving times that Magnetar reports for the \texttt{erc20-mixed-block} workload on 12 cores
-of an M4 Max: 35, 59, 157 and 547\,ms for traces of $2^{16}$, $2^{18}$, $2^{20}$ and $2^{22}$ cycles~\cite[Table~6]{setty2026magnetar}. We take the next length that holds the execution, and pieces of $2^{22}$ cycles for longer ones; we ran no such machine, and another workload may have another rate. Magnetar proves RV64I, and our count is of RV64GC instructions, so the cost of expanding multiplications, divisions and atomic instructions is left out; its target is 120 bits. The first five direct times come from Table~\ref{tab:cost}'s sample. The last two are medians of three separate reference runs per theorem.}\label{tab:rv}
+of an M4 Max: 35, 59, 157 and 547\,ms for traces of $2^{16}$, $2^{18}$, $2^{20}$ and $2^{22}$ cycles, at a target of 120 bits~\cite[Table~6]{setty2026magnetar}. We take the next length that holds the execution, and pieces of $2^{22}$ cycles for longer ones. Magnetar proves RV64I; the projection counts each RV64GC instruction as one cycle, which leaves out the expansion of multiplications, divisions and atomic instructions. The first five direct times come from the sample of Table~\ref{tab:cost}. The last two are medians of three separate reference runs per theorem.}\label{tab:rv}
 \centering\scriptsize\setlength{\tabcolsep}{3pt}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
@@ -479,36 +555,40 @@ Declaration & total & check & (s) & (s) \\
 \end{tabular}
 \end{table}
 
-Table~\ref{tab:rv} shows the result. Most of the instructions read the input: at the median the check itself is \RvCheckShare\% of them, and a binary input format would lower the total. The projected time is \RvRatioText. For \texttt{u64\_roundtrip}, a statement about all 64-bit
-words whose certificate has \RoundFacts{} facts, the machine would need about \RoundRv\,s where the direct route takes \RoundDirect\,s and \RoundMem\,GB. The reason is in the checker. An evaluator can
+Most of the instructions read the input: at the median the check itself is \RvCheckShare\% of them, and a binary input format would lower the total. The projected time is \RvRatioText. For \texttt{u64\_roundtrip}, a statement about all 64-bit
+words whose certificate has \RoundFacts{} facts, the projection is \RoundRv\,s where the direct route takes \RoundDirect\,s and \RoundMem\,GB. The reason is in the checker. An evaluator can
 forget the intermediate terms of a reduction; the certificate names each of them, and the checker hashes and links every one.
 
-So cost alone does not favour the direct route: on short derivations the two are close, on hardware that favours the projection, and on long ones the projected advantage reaches a factor of nineteen. These instruction counts alone do not establish coverage on the rest of either sample. What the direct route provides is a different trust base and hiding. A satisfied committed table is proved to give a derivation in a
-declarative calculus up to the two exceptions of Result~\ref{res:trace}, and what remains assumed is the argument system and the receiver's hashing code; the general route needs the correctness of the machine, of which Binary Jolt proves the interactive oracle proof for RV64IM~\cite{dao2026binaryjolt}, and of the compiled checker, for which no proof exists
-in the case of nanoda and part of one in the case of Lean4Lean. And the arguments measured here are made in a mode designed to hide the term, though we assume and do not prove that the implementation is zero-knowledge; Binary Jolt's arguments are not zero-knowledge~\cite[\S12]{dao2026binaryjolt}.
+\para{Comparison.} On short derivations the two routes cost about the same, on hardware that favours the projection. On long ones the projected machine is faster, by up to a factor of nineteen. The routes differ in what they rest on.
+In the direct route a satisfied committed table is proved to give a derivation in a
+declarative calculus, up to the two exceptions of Result~\ref{res:trace}; the argument system and the receiver's hashing code are trusted. The general route rests on the machine and on the compiled checker. For the machine, Binary Jolt proves the interactive oracle proof for RV64IM~\cite{dao2026binaryjolt}; for the checker, Lean4Lean has part of a proof and nanoda none.
+The direct arguments are made in a mode designed to hide the term, whose zero-knowledge property is assumed (Table~\ref{tab:results}); Binary Jolt's arguments are not zero-knowledge~\cite[\S12]{dao2026binaryjolt}.
 
 \section{Related work}\label{sec:related}
 
 \emph{Proofs about proofs in zero knowledge.} zkPi~\cite{laufer2024zkpi} is the closest work. It checks Lean~3 and Lean~4 terms from first principles with the Mirage argument~\cite{kosba2020mirage}, whose proofs are a few group elements after a trusted setup for each size, supports
 projections in its circuit, and argues soundness on paper by containment in Carneiro's ideal equality. We differ in the direction and typing of conversion (Section~\ref{sec:cert}), in citing earlier theorems by a committed environment, in having no setup, and in
 a machine-checked path from constraints to derivations; its proofs are far shorter. ZKSMT~\cite{luick2024zksmt} does the corresponding thing for refutations of SMT formulas with a virtual machine whose instructions are proof rules, which is also our architecture.
+
 \emph{Verified kernels.} Lean4Lean~\cite{carneiro2025lean4lean} implements Lean's kernel in Lean and relates it to a typed judgment of the kind that we use; MetaCoq proves a checker for Coq correct~\cite{sozeau2020coqcoq}. They verify an algorithm that searches. We
 verify a checker of its result, which is a smaller claim and the one a constraint system needs.
-\emph{Models.} The set model goes back to Werner~\cite{werner1997sets}; Miquel and Werner~\cite{miquel2002notsosimple} show why proof irrelevance complicates it, Barras~\cite{barras2010sets} formalizes set models of Coq's calculus in Coq, and Carneiro~\cite{carneiro2019type} gives one for Lean. Ours is not new as mathematics. New here are its
+
+\emph{Models.} The set model goes back to Werner~\cite{werner1997sets}; Miquel and Werner~\cite{miquel2002notsosimple} show why proof irrelevance complicates it, Barras~\cite{barras2010sets} formalizes set models of Coq's calculus in Coq, and Carneiro~\cite{carneiro2019type} gives one for Lean. The mathematics of ours is known. New are its
 formal connection to a constraint system and the uniform construction for a syntactic class of environments. Interactions of proof irrelevance with definitional equality are studied in~\cite{gilbert2019sprop}; the collapse of Section~\ref{sec:cert} uses the same freedom, and we have not found it stated for certificates.
+
 \emph{General proving machines.} Magnetar~\cite{setty2026magnetar} and Binary Jolt~\cite{dao2026binaryjolt} prove RISC-V executions over binary fields from hash functions, the second with a Lean proof of its interactive protocol; Section~\ref{sec:cost} compares.
+
 \emph{An application.} The same checker decides, in a companion paper~\cite{arlynx2026praod}, whether a contract may replace its verifier. The questions there, which conditions such a proof must state and who can compute the next witness, are independent of the ones treated here.
 
 In summary, the machine-checked path from satisfied constraints to a derivation and the grammar of environments are new; the collapse of symmetric untyped conversion is, as far as we know, new in this setting; typed conversion, certificates and set models are known and are used as such.
 
-\section{Limitations, reproducibility, and disclosure}\label{sec:limits}
+\section{Reproducibility and disclosure}\label{sec:repro}
 
-\para{Limitations.} (1)~\emph{Argument system.} That a verified byte string implies a satisfied committed table is assumed. (2)~\emph{Hash.} The bound~(\ref{eq:event}) has a term of 96 bits. (3)~\emph{Fragment.} Projections are
-proved in recursor form, polymorphic declarations at closed levels, and the judgment has no rule for quotients, $\eta$ for structures and most accelerated arithmetic. (4)~\emph{Environment.} The receiver has the declarations of $E$ and trusts them; an argument against $E$ says nothing about how its theorems were
-proved. (5)~\emph{Measurements.} One run for each declaration on shared machines; the comparison in Table~\ref{tab:rv} rests on another group's rates on other hardware.
+The archive contains the Lean modules named in Appendix~\ref{app:statements} with everything of the development that they import, the program that prints the statements, the names and the outcome of every declaration of both samples, the measured trials, and the script that computes the numbers of Sections~\ref{sec:coverage} and~\ref{sec:cost} from them.
+From an empty directory it rebuilds the modules, compares every printed statement, recomputes the numbers and writes itself again byte for byte. The measurements and the published projection rates are inputs to that check.
 
-\para{Reproducibility and disclosure.} The archive contains the Lean modules named in Appendix~\ref{app:statements}, the program that printed its statements, the names and the outcome of every declaration of both samples, and the script that computes the coverage and cost summaries from them. The archive checks the captured measurements without rerunning the experiments. The machine description and published projection rates are inputs. Under the IACR Policy on the Use of Artificial Intelligence Tools, this article is designated \textbf{Predominantly AI-generated work}: AI systems (Anthropic Claude models, with reviews by other models) carried out the technical derivations, the Lean proofs, the implementation, the measurements and the
-drafting. This preprint has not undergone external peer review or an audit.
+Under the IACR Policy on the Use of Artificial Intelligence Tools, this article is designated \textbf{Predominantly AI-generated work}: AI systems (Anthropic Claude and OpenAI GPT models, with reviews by other models) carried out the technical derivations, the Lean proofs, the implementation, the measurements and the
+drafting.
 
 {\footnotesize
 \bibliographystyle{abbrvunsrt}
