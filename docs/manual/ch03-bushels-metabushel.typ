@@ -80,9 +80,10 @@ no corresponding authority over `(0, 7)`.
   caption: [Class 7 is object `(0, 7)`. Replacing its table preserves the identifiers of the class, both cells and the issued asset. Each cell retains its own ordering record.],
 ) <fig-metabushel-hierarchy>
 
-The class identifier names the asset (`upgrade_keeps_identity` in
-`Bushel/Meta.lean`). An injective encoding of the program digest would give
-every version a new name.
+The class identifier names the asset (`issuedAsset_classInstance` in
+`Bushel/Meta.lean`). With that identifier fixed, `upgrade_keeps_identity`
+gives the same asset after a change. Naming the asset by the program
+digest would give it a new name whenever the digest changed.
 
 #manual-table(
   (148pt, 1fr),
@@ -142,7 +143,7 @@ for exits. The high bit of the selector marks an exit.
   tag: "submit_floor_exit_with_witness_circuit",
   purpose: [Let a user bring the floor table and serialized slab circuit to a host that lacks them.],
   inputs: [A class turn under the floor digest, the ordered floor table and the exit circuit. The user needs enough current state and witness data to prove the turn.],
-  law: [The table must hash to `floor_spec`. The method and supplied circuit must match, and the selector must mark an exit even if the floor is also current. The proof binds the instance, table, circuit, nullifier and next commitment.],
+  law: [The table must hash to `floor_spec`. The first entry matching the circuit digest must mark an exit even if the floor is also current. The proof binds the instance, table, circuit, nullifier and next commitment.],
   refusals: [Frozen cell, wrong table, non-exit, missing instance, stale pre-state, mismatched post-state, repeated nullifier, wrong proof configuration or failed proof.],
   outputs: [The host records the nullifier, installs the next commitment and journals an acceptance with an empty asset delta vector. A payment needs a value path that consumes the authorized result.],
   proof: [`bushel_host.rs`, `verify_and_journal_class_turn`],
@@ -179,9 +180,10 @@ disjoint subtree preserves the reserve automatically. A method touching the
 treasury needs a semantic argument about what remains owed. The full statement is
 `spatial_upgrade_preserves_floor_exit_value` in `Bushel/UmemPcm.lean`.
 
-For Bob, instantiate the recovery predicate with his payment and check the
-actual recipient, amount and resulting root. Merely requiring a nonempty
-delta would allow a payment of one unit to somebody else.
+For Bob, require the right asset and amount in the recovery predicate.
+It sees only a vector of signed asset changes. Check the recipient and
+the expected post-root separately. Merely requiring a nonempty vector
+would allow a change of one unit.
 
 == Opening optimization to a contributor
 
@@ -194,7 +196,7 @@ must still improve the measure by at least one.
 #figure(
   manual-table(
     (103pt, 130pt, 1fr),
-    [*Check in order*], [*`UpgradeVk`*], [*`RatchetOptimize`*],
+    [*Condition*], [*`UpgradeVk`*], [*`RatchetOptimize`*],
     [Authority], [Acts for the controller on the upgrade operation.], [Acts for the controller on the ratchet operation or the class opens this operation.],
     [Measure], [Record the new measure on acceptance.], [Checked addition of new measure and minimum drop must fit and be at most the old measure.],
     [Floor], [Refinement and liveness.], [Same floor check.],
@@ -202,7 +204,7 @@ must still improve the measure by at least one.
     [Layout], [Check changes and increment epoch.], [Same compatibility and epoch checks.],
     [Live handlers], [Preserve all unexpired reservations.], [Same host check before installation.],
   ),
-  caption: [Two routes through `bushel_host.rs`. The first five checks belong to the class operation. The host then checks obligations to actual suspended callers.],
+  caption: [Two routes through `bushel_host.rs`. An ordinary upgrade looks up the new measure after the floor and layout checks. A ratchet tests it before those checks. The host then checks both routes against suspended calls.],
 ) <fig-upgrade-ratchet-gates>
 
 #example-box("Why the smallest table can lose")[
@@ -224,10 +226,10 @@ The measure and the preservation check belong to the receiver's floor
 checker (`measure_of` and `check_preserves`). The two checkers in
 `floor_checker.rs` implement neither, so under them every ratchet is
 refused. The rehearsal below and the lab page bring checkers of their own.
-The lab's looks each table up in a list that the server fills. For the
-circuits of a treasury, `RatchetGate` in `ratchet_floor.rs` proves both
-parts, with the rows as the measure (@ch-zolean). `RatchetOptimize` does
-not use it yet.
+The lab looks each table up in a list that the server fills. For treasury
+circuits, `RatchetGate` in `ratchet_floor.rs` checks a proof that the same
+updates cost fewer constraint rows, with no increase in gate steps or
+witness reads (@ch-zolean). `RatchetOptimize` does not use that gate.
 
 === A reservation that can delay installation
 
@@ -251,11 +253,10 @@ method on a suspended stack.
 
 === One proposal, three policies
 
-The code in this rehearsal is four instructions out of a language of five
-(`UpgradeFloor.Code`), run on a tab that is a phase and a budget. The
-theorem is about its interpreter. No theorem yet has this form for the
-compiled circuit of a bushel, and a certified table names the code by its
-hash.
+In this rehearsal `UpgradeFloor.Code` picks one of five instructions for
+each of four cases. A tab is a phase and a budget. The theorem covers
+this interpreter. The method table names the floor and code by a combined
+digest. This proof stops short of the compiled circuit.
 
 The rehearsal in `scripts/check-funded-upgrade` replaces repeated spend
 with saturating batch subtraction. In the local model, spending eight
@@ -286,12 +287,12 @@ The successful test gives the designated contributor a 25-unit note.
 The contributor spends it in a separate signed turn. Delivering the
 parked reply pays no second reward.
 
-The restart exercise in `scripts/check-funded-recovery` checks a combined
-host, ledger and signed latch against a supervisor's latest pin. Before
-delivery it also needs the detached 45,868-byte Catena proof. Deleting
-that object in the test blocked delivery. Restoring it let the next process
-continue. The supervisor supplies trusted local setup and a funded prefix.
-This single-writer exercise leaves external publication to the caller.
+In `scripts/check-funded-recovery` each worker follows the local portal's
+published decisions from a trusted setup and funded prefix. The selected
+image binds the host, ledger and signed latch. It includes the parked
+Catena evidence (45,868 bytes in `docs/notes/funded-upgrade.md`). Withholding
+the paid image blocked delivery even with the earlier image intact.
+Restoring the exact paid image let the next process continue.
 
 == Keeping the rules across a restart
 
@@ -327,7 +328,7 @@ and replay from that authenticated state.
   tag: "Deployment::audit",
   purpose: [Find the first acceptance of an exact signed packet in a private tagged journal.],
   inputs: [Save the 50-byte `request_id` before sending. Keep the deployment, handoff checkpoint, journal and an independently trusted prefix. Reproving may change the packet and its locator.],
-  outputs: [Replay includes refusals. A match returns the original receipt and authority at execution. `tab_position` reads the replayed tab, sequence, vault balances and spent keys at the resulting head.],
+  outputs: [Replay includes refusals. A match returns the receipt, principals, object, folded statement and approval keys. `tab_position` reads the tab, sequence, vault balances and which of those keys are spent at the replayed head.],
   law: [An auditor can start with a known prefix. Authenticate the resulting tip before treating it as current. A writer requires the exact latest head.],
 )
 ]
@@ -345,8 +346,9 @@ frame with the external authority before reopening.
   packet fails sequence checking. A new request for tick 351 using the
   original approval fails the spent check. The auditor recovers the first
   acceptance. The tab has 650 left and the grant interval ends 150 above
-  the settled tick. The payee vault balance is zero. The delegate cannot extend the tab. With the payer's signature the owner
-  rolls expiry from 100 to 200 without another settlement.
+  the settled tick. The payee vault balance is zero. The delegate's key
+  fails on the payer's request to extend the tab. With the payer's
+  signature the owner rolls expiry from 100 to 200 without another settlement.
 ]
 
 This mode uses fixed policy and a genesis-era clock, replays the full
