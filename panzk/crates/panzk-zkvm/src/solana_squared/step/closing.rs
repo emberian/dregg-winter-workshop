@@ -10,6 +10,9 @@
 //! to the one after, and gains what the leg moves. Any program with the statement of a venue's book will do ([`crate::solana_squared::fission`]): four words
 //! of terms, and the account's gain in lamports and in its asset as the second and third output. This program does not name it.
 //!
+//! An account whose program pays somebody has the other kind of key ([`ProvenKey::bound_vk`]): its proofs state the transaction, the count, the slot, the account and the ledger ([`Place`]) and are taken in a
+//! lane that compares them with the leg's (Lean `boundProg`, `bound_leg`). Under a [`ProvenKey::vk`] nothing says which transaction a proof was made for, so whoever makes the batch would choose who is paid.
+//!
 //! And the legs of who traded with a market: they signed orders ([`super::orders`]), and a proof of their legs is taken with the market's when both name the same orders, paid
 //! the same.
 //!
@@ -41,13 +44,14 @@ use super::{FUEL, LIMIT, Root, StepError, ZERO, batch_statement, chain, h};
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemTileCounts, SemVmError, SemVmProgram, SemVmZkProof, StateAbi};
 use crate::verifier_machine::Descriptor;
 
-/// The regions of the program that the heap names (Lean `entryId`, `leftId`, `provedId`, `doneId`, `tradedId`, `belowId`).
+/// The regions of the program that the heap names (Lean `entryId`, `leftId`, `provedId`, `doneId`, `tradedId`, `belowId`, `boundId`).
 const ENTRY: u64 = 9;
 const LEFT: u64 = 13;
 const PROVED: u64 = 14;
 const DONE: u64 = 15;
 const TRADED: u64 = 16;
 const BELOW: u64 = 17;
+const BOUND: u64 = 18;
 
 /// The market whose proofs' shape Lean emits ([`crate::solana_squared::fission_child`]), and the proofs of orders: directories beside those of the rooms.
 pub const MARKET: &str = "cpmm";
@@ -69,7 +73,7 @@ pub fn room() -> SemTileCounts {
     most(&mut room.activations[7], 4_096);
     most(&mut room.activations[8], 12);
     room.activations.truncate(9);
-    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW]);
+    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3]);
     room
 }
 
@@ -90,8 +94,45 @@ pub struct ProvenKey {
 impl ProvenKey {
     /// The key. Nobody signs under it, whatever its shapes are (Lean `provenKey_is_not_one`).
     pub fn vk(&self) -> Root {
+        self.of_kind(18)
+    }
+
+    /// The key of an account whose proofs say where their leg is ([`Place`]; Lean `boundKey`). It is no [`Self::vk`], and no lane takes a leg of the one for a leg of the other.
+    pub fn bound_vk(&self) -> Root {
+        self.of_kind(23)
+    }
+
+    fn of_kind(&self, kind: u64) -> Root {
         let blocks = [chain(&self.shapes), self.terms].into_iter().chain([[19, 0, 0, 0]; TAIL]);
-        blocks.fold([18, self.asset, 0, 0], h)
+        blocks.fold([kind, self.asset, 0, 0], h)
+    }
+}
+
+/// Where a leg is, as a program under a [`ProvenKey::bound_vk`] states it (Lean `Where`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub tx: Root,
+    /// The account's count: no two legs of it have one.
+    pub nonce: u64,
+    pub slot: u64,
+    pub key: Root,
+    pub inst: Root,
+}
+
+impl Place {
+    /// The place of the claim, in the ledger `inst`.
+    pub fn of(inst: &Root, claim: &Claim) -> Option<Self> {
+        let Claim::Leg { tx, key, nonce, slot, .. } = claim else { return None };
+        Some(Place { tx: *tx, nonce: *nonce, slot: *slot, key: *key, inst: *inst })
+    }
+
+    /// The program's outputs after the first, which is its own, and the account's gains in lamports and in the asset.
+    pub fn outs(&self) -> [u64; 14] {
+        let mut o = [0; 14];
+        o[..4].copy_from_slice(&self.tx);
+        o[4..6].copy_from_slice(&[self.nonce, self.slot]);
+        o[6..].copy_from_slice([self.key, self.inst].as_flattened());
+        o
     }
 }
 
@@ -126,6 +167,8 @@ pub enum Shown<'a> {
     Left,
     /// The proof shows a leg.
     Proven(&'a Claim, &'a ProvenLeg),
+    /// The proof shows a leg of an account under a [`ProvenKey::bound_vk`], and says where it is.
+    Bound(&'a Claim, &'a ProvenLeg),
     /// The first proof shows as many claims as it has orders, and the second the market's leg, which is the claim after them.
     Traded(&'a OrdersLegs, &'a Claim, &'a ProvenLeg),
     /// The proof of what a ledger inside did shows its account's leg.
@@ -222,7 +265,7 @@ fn below(heap: &mut Vec<u64>, keys: &Keys, names: [u64; 2], claim: &Claim, by: &
     ])
 }
 
-/// The record of a leg that a proof shows (Lean `legM`).
+/// The record of a leg that a proof shows (Lean `legM`), under a key of either kind.
 fn leg(heap: &mut Vec<u64>, claim: &Claim, by: &ProvenLeg) -> Result<[Root; 9], StepError> {
     let Claim::Leg { tx, key, commitment, moves, before, nonce, slot, .. } = claim else {
         return Err(StepError::Shape("a claim that no program's proof shows"));
@@ -271,9 +314,9 @@ impl ClosingBook {
         for s in shown {
             match s {
                 Shown::Left => records.extend_from_slice([[LEFT, 0, 0, 0], next(1)?].as_flattened()),
-                Shown::Proven(claim, by) => {
+                Shown::Proven(claim, by) | Shown::Bound(claim, by) => {
                     next(1)?;
-                    records.extend([PROVED, 0, 0, 0]);
+                    records.extend([if matches!(s, Shown::Bound(..)) { BOUND } else { PROVED }, 0, 0, 0]);
                     records.extend_from_slice(leg(&mut heap, claim, by)?.as_flattened());
                 }
                 Shown::Traded(orders, claim, by) => {
@@ -355,7 +398,7 @@ impl ClosingBook {
             match s {
                 Shown::Left => claims.push(batch.claims[at]),
                 Shown::Traded(orders, ..) => at += orders.proof.statement.outs[0] as usize,
-                Shown::Proven(..) | Shown::Below(..) => {}
+                Shown::Proven(..) | Shown::Bound(..) | Shown::Below(..) => {}
             }
             at += 1;
         }

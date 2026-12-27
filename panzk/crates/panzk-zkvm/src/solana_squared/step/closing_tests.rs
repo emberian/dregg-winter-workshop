@@ -189,6 +189,42 @@ fn a_markets_leg_closes_with_its_proof() {
     assert!(matches!(book.run(&INST, &keys, &s.batch, &[Shown::Proven(&s.claim, &unnamed)]), Err(StepError::Refused)));
 }
 
+/// An account whose key is of the kind that says where its legs are takes no proof that does not: a market's good proof shows a leg of it in neither lane, and a leg of the market's own account is
+/// not shown by the lane that asks for the place.
+#[test]
+fn a_proof_that_names_no_place_shows_no_leg_that_needs_one() {
+    let (book, keys, s) = (closing_book(), keys(), swap(false));
+    assert!(book.run(&INST, &keys, &s.batch, &[Shown::Proven(&s.claim, &s.leg)]).is_ok());
+    assert!(matches!(book.run(&INST, &keys, &s.batch, &[Shown::Bound(&s.claim, &s.leg)]), Err(StepError::Refused)));
+    assert_ne!(market().vk(), market().bound_vk());
+    let Claim::Leg { commitment, moves, before, .. } = &s.claim else { panic!("the market's leg") };
+    let mut there = account(&market().bound_vk(), before);
+    if let Account::Vk(v) = &mut there {
+        v.port = vec![(NATIVE, 0), (TOKEN, pool().holds()[1] as i128)];
+    }
+    let buyer = Signers::new([1; 32]);
+    let mut b = Batch::new(INST, &Ledger::genesis(vec![(POOL, there), (BUYER, account(&buyer.vk(), &ZERO))], &[]).unwrap());
+    b.deposit(POOL, pool().holds()[0]).unwrap();
+    // One deposit to a batch.
+    let mut b = Batch::new(INST, b.ledger());
+    b.deposit(BUYER, 50_000).unwrap();
+    let salt = [7, 0, 0, 0];
+    let tx = tx_of(&salt, &[], [BUYER, POOL].into_iter());
+    let pays = Moves { lamports: -moves.lamports, asset: TOKEN, amount: -moves.amount };
+    let signature = buyer.sign(0, &b.leg_digest(&tx, &BUYER, &ZERO, &pays).unwrap()).unwrap();
+    let legs = vec![
+        StepLeg { key: BUYER, commitment: ZERO, moves: pays, auth: Auth::Signed(signature) },
+        StepLeg { key: POOL, commitment: *commitment, moves: *moves, auth: Auth::Claimed },
+    ];
+    b.transaction(&Transaction { salt, legs, ..Transaction::default() }).unwrap();
+    let claim = b.claims()[0].clone();
+    let batch = b.prove_child("small", [9; 32]).unwrap().0;
+    for shown in [Shown::Proven(&claim, &s.leg), Shown::Bound(&claim, &s.leg)] {
+        assert!(matches!(book.run(&INST, &keys, &batch, &[shown]), Err(StepError::Refused)));
+    }
+    assert!(book.run(&INST, &keys, &batch, &[Shown::Left]).is_ok());
+}
+
 /// The buyer signs an order and not its leg: two claims, which the proof of the order and the market's show together. A proof of the same order paid otherwise, on another transaction, or
 /// of another order, is refused beside the market's; so is the market's leg alone, whose order's leg nobody showed; and proofs of orders of a shape that the keys do not have.
 #[test]

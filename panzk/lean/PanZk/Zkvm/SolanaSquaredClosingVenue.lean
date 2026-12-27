@@ -123,6 +123,11 @@ theorem ledgerKey_is_no_program (nb : ¬ Book.Broken H Q) {p k names terms : Dg}
     (h' : ChainIn H Q (provenHead a) (provenBlocks names terms)) : ledgerKey H p k ≠ provenKey H names terms a := fun e =>
   absurd (congrArg Dg.a (chainFrom_inj nb (by simp [ledgerBlocks, provenBlocks]) h h' e).1) (by decide : (20#64 : Word) ≠ 18#64)
 
+/-- Nor of one that proofs move which say where they are. -/
+theorem ledgerKey_is_not_bound (nb : ¬ Book.Broken H Q) {p k names terms : Dg} {a : Word} (h : ChainIn H Q ledgerHead (ledgerBlocks p k))
+    (h' : ChainIn H Q (boundHead a) (provenBlocks names terms)) : ledgerKey H p k ≠ boundKey H names terms a := fun e =>
+  absurd (congrArg Dg.a (chainFrom_inj nb (by simp [ledgerBlocks, provenBlocks]) h h' e).1) (by decide : (20#64 : Word) ≠ 23#64)
+
 /-- **A leg of a ledger's account is its own.** Whoever holds one proof that leaves nothing knows that each leg of the account of a ledger inside, which has the key `ledgerKey`, is of what that ledger did: from the root that it
 was at to the one it is at, with what it took in less what it paid. No one-time key signs such a leg and no program's proof shows it, but by a digest that is one of three blocks. -/
 theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Prop} {inst p k : Dg} (hk : ChainIn H Q ledgerHead (ledgerBlocks p k)) {st : LegStatement}
@@ -138,11 +143,12 @@ theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat �
   rcases inside_covered h with h | h
   · left
     classical
-    obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, _, ⟨ps, path, _, _, o⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩⟩ := of_decide_eq_true h
+    obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, _, ⟨ps, path, _, _, o⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | ⟨S, l, terms, name, e, hc, _⟩⟩ := of_decide_eq_true h
     · exact one (wide_inj ev ▸ o)
     · exact absurd ((wide_inj ev).trans e) (ledgerKey_is_no_program nb hk hc)
     · obtain ⟨s, path, o'⟩ := good.signed
       exact one ((wide_inj ev).trans e ▸ o')
+    · exact absurd ((wide_inj ev).trans e) (ledgerKey_is_not_bound nb hk hc)
   · exact .inr h
 
 /-- What a proof of the constant-product pool's book states, by the words of its out record: the book took the orders its outputs name (`cpmmFissionBook_sound`). -/

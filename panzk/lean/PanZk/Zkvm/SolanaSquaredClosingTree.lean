@@ -372,7 +372,7 @@ theorem Held.more {P : Type} {be : Backend P} (T : Digest → LegStatement → P
 
 /-- **What a root shows L1 of a leg**: that a proof of a program shows it, or that it is of a ledger inside, which ran so itself. -/
 def Shows (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst : Dg) (vk : Digest) (st : LegStatement) : Prop :=
-  (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧ st = legSt tx key com d0 a d1 before nonce slot ∧ Proven H Q Says inst v key before com d0 a d1 nonce slot) ∨
+  (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧ st = legSt tx key com d0 a d1 before nonce slot ∧ Proven H Q Says inst tx v key before com d0 a d1 nonce slot) ∨
     ∃ y g program b, Inside H Q inst y g program b ∧ vk = wide (ledgerVk H program g.code) ∧ st = g.states H b ∧ Runs H Q Says b.inst b.pre b.post (saidOuts H b)
 
 open Classical in

@@ -54,6 +54,7 @@ def provedId : Nat := 14
 def doneId : Nat := 15
 def tradedId : Nat := 16
 def belowId : Nat := 17
+def boundId : Nat := 18
 
 /-! ## The lanes of claims -/
 
@@ -89,6 +90,13 @@ starts at a block of its own and ends in as many blocks of another as a tree of 
 leads from it to a one-time key (`provenKey_is_not_one`): nobody signs for such an account, whatever its maker put in the list. -/
 def provenKey (H : Book.Comp) (names terms : Dg) (asset : Word) : Dg := Book.chainFrom H (provenHead asset) (provenBlocks names terms)
 
+/-- Where the key of a program that is told where it is starts: a block of another kind than `provenHead`, so that no lane takes a leg of one for a leg of the other. -/
+def boundHead (asset : Word) : Dg := ⟨23#64, asset, 0#64, 0#64⟩
+
+/-- **The key of an account whose legs are shown by proofs that say where they are**: `provenKey`, of the other kind. Its programs state the transaction, the account's count, the slot, the account and the instance after the
+account's gains (`boundProg`): what they show may depend on who else the transaction pays. -/
+def boundKey (H : Book.Comp) (names terms : Dg) (asset : Word) : Dg := Book.chainFrom H (boundHead asset) (provenBlocks names terms)
+
 /-- The names at the cells from `first` on, `count` of them, hash to `names`; the result is the one with the number `j`. -/
 def namedM (names : DW) (z : DW) (j first count : W .u64) : SemM DW := do
   requireLtW j count
@@ -119,13 +127,15 @@ structure LegW where
   tx : DW
   key : DW
   asset : W .u64
+  nonce : W .u64
+  slot : W .u64
   out : W .u64
 
-/-- A leg that a proof shows. At `p`: the transaction, the account, the commitment after, `(lamports, asset)`, `(amount, _)`, the commitment before, `(count, slot)`, a cell that is not
+/-- A leg that a proof shows, under a key of the kind `kind`. At `p`: the transaction, the account, the commitment after, `(lamports, asset)`, `(amount, _)`, the commitment before, `(count, slot)`, a cell that is not
 read; the hash of the key's names, its terms; and the proof (`takenM`). The proof is of one of the key's shapes, from the one commitment to the other, on the
 terms, and says what the account gained. Neither the proof nor anybody's signature says the count: whoever makes the batch does, and the step book takes one of the generation the account is
 in and no other (`Book.MayBe`), so no such leg brings an account to its end (`Book.always_a_next`). -/
-def legM (p : W .u64) (inst : DW) : SemM LegW := do
+def legM (kind : Word) (p : W .u64) (inst : DW) : SemM LegW := do
   let zero ← constW 0#64
   let one ← constW 1#64
   let z : DW := ⟨zero, zero, zero, zero⟩
@@ -146,7 +156,7 @@ def legM (p : W .u64) (inst : DW) : SemM LegW := do
   let names ← readD p₇
   let p₈ ← addKW p 14#64
   let terms ← readD p₈
-  let head ← constW 18#64
+  let head ← constW kind
   let tail ← constW 19#64
   let vk ← chainM ⟨head, a, zero, zero⟩ ([names, terms] ++ List.replicate keyDepth ⟨tail, zero, zero, zero⟩)
   let y ← chainM z [tx, key, com, ⟨d0, a, d1, zero⟩, before, vk, inst, ⟨one, nonce, slot, zero⟩]
@@ -162,12 +172,31 @@ def legM (p : W .u64) (inst : DW) : SemM LegW := do
   requireEqW g0 d0
   let g1 ← wordM o (nameWords + (outsAt + 2))
   requireEqW g1 d1
-  pure ⟨y, tx, key, a, o⟩
+  pure ⟨y, tx, key, a, nonce, slot, o⟩
 
 /-- `14`: a leg that a proof shows (`legM`). -/
 def provedProg : SemM (W .u64) := do
   let p ← arg0W
-  let l ← legM p (dwAt 14)
+  let l ← legM 18#64 p (dwAt 14)
+  let acc ← hashD (dwAt 2) l.y
+  let q ← addKW p 18#64
+  nextM q acc (dwAt 6) (dwAt 10) (dwAt 14) (dwAt 18)
+
+/-- `18`: a leg that a proof shows which says where it is (`boundKey`): its outputs after the gains are the transaction, the count, the slot, the account and the instance, and they are the claim's. So a
+program that lets value out names who is paid, and whoever makes the batch cannot put its proof into a transaction that pays another, nor show two legs by it: no two of an account have one count. -/
+def boundProg : SemM (W .u64) := do
+  let p ← arg0W
+  let l ← legM 23#64 p (dwAt 14)
+  let tx ← fourM (fun i => wordM l.out (nameWords + i)) (outsAt + 3)
+  sameD tx l.tx
+  let nonce ← wordM l.out (nameWords + (outsAt + 7))
+  requireEqW nonce l.nonce
+  let slot ← wordM l.out (nameWords + (outsAt + 8))
+  requireEqW slot l.slot
+  let key ← fourM (fun i => wordM l.out (nameWords + i)) (outsAt + 9)
+  sameD key l.key
+  let inst ← fourM (fun i => wordM l.out (nameWords + i)) (outsAt + 13)
+  sameD inst (dwAt 14)
   let acc ← hashD (dwAt 2) l.y
   let q ← addKW p 18#64
   nextM q acc (dwAt 6) (dwAt 10) (dwAt 14) (dwAt 18)
@@ -193,7 +222,7 @@ def tradedProg : SemM (W .u64) := do
   let asset ← wordM o (nameWords + (outsAt + 9))
   let slips ← fourM (fun i => wordM o (nameWords + i)) (outsAt + 10)
   let p₁ ← addKW p 2#64
-  let l ← legM p₁ (dwAt 14)
+  let l ← legM 18#64 p₁ (dwAt 14)
   sameD l.tx tx
   sameD l.key market
   requireEqW l.asset asset
@@ -446,17 +475,18 @@ def provedSrc : SemSrc := SemM.regionC provedId "ssq_claim_proved" 1 20 provedPr
 def doneSrc : SemSrc := SemM.regionC doneId "ssq_claims_done" 1 20 doneProg
 def tradedSrc : SemSrc := SemM.regionC tradedId "ssq_claims_traded" 1 20 tradedProg
 def belowSrc : SemSrc := SemM.regionC belowId "ssq_claim_below" 1 20 belowProg
+def boundSrc : SemSrc := SemM.regionC boundId "ssq_claim_bound" 1 20 boundProg
 
 /-- The book. The hash of its keys is in its statement, as in a fold's. -/
 def closingBook : SemBook :=
   { name := "solana_squared_closing", hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc] }
+    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc, boundSrc] }
 
 /-- `ssq-closing-emit <dir>`: `solana_squared_closing`. -/
 def main (args : List String) : IO Unit := do
   let [dir] := args | throw (IO.userError "usage: ssq-closing-emit <dir>")
   writeBook dir "solana_squared_closing" closingBook (foldAbi none)
 
-#assert_std_axioms leftProg provedProg tradedProg doneProg enteredProg exitedProg belowProg closingProg closingBook main
+#assert_std_axioms leftProg provedProg boundProg tradedProg doneProg enteredProg exitedProg belowProg closingProg closingBook main
 
 end PanZk.Zkvm.SolanaSquared.Closing

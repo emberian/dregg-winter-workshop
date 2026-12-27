@@ -398,6 +398,8 @@ fn merge<T>(
 #[derive(Clone, Copy, Debug)]
 pub enum Discharge<'a> {
     Program(&'a ProvenLeg),
+    /// The same of an account whose proofs say where the leg is (`ProvenKey::bound_vk`).
+    Bound(&'a ProvenLeg),
     Orders(&'a OrdersLegs, &'a ProvenLeg),
     Ledger(&'a BelowLeg),
 }
@@ -420,7 +422,10 @@ impl<'a> Discharge<'a> {
             Self::Program(p) | Self::Orders(_, p)
                 if p.key.asset != moves.asset || p.key.vk() != *vk || !p.key.shapes.contains(&p.shape.digest()) =>
                     Err(StepError::Shape("program outside the leg's registered key")),
+            Self::Bound(p) if p.key.asset != moves.asset || p.key.bound_vk() != *vk || !p.key.shapes.contains(&p.shape.digest()) =>
+                Err(StepError::Shape("program outside the leg's registered key")),
             Self::Program(p) => Ok(Shown::Proven(claim, p)),
+            Self::Bound(p) => Ok(Shown::Bound(claim, p)),
             Self::Orders(orders, p) => Ok(Shown::Traded(orders, claim, p)),
             Self::Ledger(p) => Ok(Shown::Below(claim, p)),
         }
