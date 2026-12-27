@@ -108,15 +108,71 @@ theorem spent (nb : ¬ Broken H Q) (u : Under H Q v s) {used retired liability :
   have := t'.positive.1
   omega
 
+/-- Only fresh receipts advance a counter. The issuer counter ignores the
+owner, so a different holder does not get to start the count at zero. -/
+def retiredAt (cs : List Claim) (k : Dg) : Nat :=
+  (cs.map fun c => if k = c.holder.vk then c.units else 0).sum
+
+/-- All charges at one issuer and one frozen root, newest first. The price
+and liability of a kind stay fixed for every holder. Reissuing the same
+receipt does not add an entry to this history. -/
+inductive Charges (H : Comp) (Q : Asked) (root home : Dg) (kinds : List Dg)
+    (price : Dg → Price) (debt : Dg → Nat) : List Claim → Prop where
+  | nil : Charges H Q root home kinds price debt []
+  | add {c : Claim} {cs : List Claim} (before : Charges H Q root home kinds price debt cs)
+      (known : c.holder.vk ∈ kinds) (priced : c.pay = (price c.holder.vk).worth c.units)
+      (checked : Counts H Q root home c (heldUnits cs c.holder) (retiredAt cs c.holder.vk) (debt c.holder.vk)) :
+      Charges H Q root home kinds price debt (c :: cs)
+
+variable {root : Dg} {kinds : List Dg} {price : Dg → Price} {debt : Dg → Nat} {cs : List Claim}
+
+theorem Charges.limits (run : Charges H Q root home kinds price debt cs) :
+    (∀ c ∈ cs, c.holder.vk ∈ kinds ∧ c.pay = (price c.holder.vk).worth c.units) ∧
+    ∀ k, retiredAt cs k ≤ debt k := by
+  induction run with
+  | nil => simp [retiredAt]
+  | @add c cs _ known priced checked ih =>
+    constructor
+    · intro x m
+      rcases List.mem_cons.mp m with rfl | m
+      · exact ⟨known, priced⟩
+      · exact ih.1 x m
+    · intro k
+      by_cases eq : k = c.holder.vk
+      · subst k
+        simpa [retiredAt, Nat.add_comm] using checked.fits
+      · simpa [retiredAt, eq] using ih.2 k
+
+theorem Charges.holders (nb : ¬ Broken H Q) (u : Under H Q v s)
+    (run : Charges H Q v.root home kinds price debt cs) (i : Cell) :
+    heldUnits cs i ≤ (i.read H s).toNat := by
+  induction run with
+  | nil => simp [heldUnits]
+  | @add c cs _ _ _ checked ih =>
+    by_cases eq : i = c.holder
+    · subst i
+      have b := (bounded nb u checked).1
+      have e : heldUnits (c :: cs) c.holder = c.units + heldUnits cs c.holder := by simp [heldUnits]
+      rw [e]
+      omega
+    · simpa [heldUnits, eq] using ih
+
+/-- The issuer's cash count has room for every accepted sequence, including
+mixed signers and notes, whenever it covers the book's valuation. -/
+theorem Charges.funded (run : Charges H Q root home kinds price debt cs)
+    (nd : kinds.Nodup) {cap : Nat} (rich : (kinds.map fun k => (price k).worth (debt k)).sum ≤ cap) :
+    total cs ≤ cap :=
+  all_fit price nd rich run.limits.1 (fun k _ => run.limits.2 k)
+
 namespace Worked
 open StepWindOut.Example
 
 /-- A public holder and a pool, in the same ledger and under the same registry path. -/
 theorem both :
-    Counts comp asked root venueKey ofAlice 0 0 10 ∧ Counts comp asked root venueKey ofNote 0 4 10 ∧
+    Counts comp asked StepWindOut.Example.root venueKey ofAlice 0 0 10 ∧ Counts comp asked StepWindOut.Example.root venueKey ofNote 0 4 10 ∧
     total claims ≤ lam (.vk venueAcc) := by
   have make (c : Claim) (m : c ∈ claims) (r : Nat) (h : r + c.units ≤ 10) :
-      Counts comp asked root venueKey c 0 r 10 := by
+      Counts comp asked StepWindOut.Example.root venueKey c 0 r 10 := by
     have own := held c m
     obtain ⟨reg, ⟨R, o, a⟩, _⟩ := open_cell sound under c.holder (by have := own.held; omega)
     obtain ⟨_, ⟨S, p, b⟩, _⟩ := open_cell sound under (c.debt venueKey) (by have := own.owed; omega)
@@ -135,6 +191,24 @@ theorem both :
   exact all_fit (fun _ => .dealer 1 1) (kinds := [right]) (debt := fun _ => 10)
     (List.pairwise_singleton _ _) (by kernel_decide) (by kernel_decide) (by kernel_decide)
 
+/-- The custody circuit spends one note with one nullifier. The committee
+example used two marks, which do not enter either unit counter. -/
+def single (nf : Dg) : Claim := { ofNote with marks := [(2, nf)] }
+
+theorem singleOK (nf : Dg) : Counts comp asked StepWindOut.Example.root venueKey (single nf) 0 4 10 := by
+  have old := both.2.1
+  obtain ⟨R, o, n, _⟩ := old.holder
+  exact ⟨old.positive, old.named, old.registered, ⟨R, o, n, by intro h; cases h⟩, old.issuer, old.fits⟩
+
+theorem charged (nf : Dg) : Charges comp asked StepWindOut.Example.root venueKey [right]
+    (fun _ => .dealer 1 1) (fun _ => 10) [single nf, ofAlice] := by
+  exact .add (.add .nil (.head _) (by decide) both.1) (.head _)
+    (by change (6 : Nat) = (Price.dealer 1 1).worth 6; decide) (singleOK nf)
+
+theorem enough (nf : Dg) : total [single nf, ofAlice] ≤ lam (.vk venueAcc) ∧
+    heldUnits [single nf, ofAlice] poolCell ≤ (poolCell.read comp issued).toNat :=
+  ⟨(charged nf).funded (List.pairwise_singleton _ _) (by kernel_decide), (charged nf).holders sound under poolCell⟩
+
 end Worked
-#assert_std_axioms Price.round all_fit bounded spent Worked.both
+#assert_std_axioms Price.round all_fit bounded spent Charges.limits Charges.holders Charges.funded Worked.both Worked.charged Worked.enough
 end PanZk.Zkvm.FrozenVenueRights
