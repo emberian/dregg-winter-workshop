@@ -56,22 +56,71 @@ fn the_kernel_takes_the_steps_for_each_finder() {
 #[test]
 #[ignore = "makes a kernel certificate: minutes, and some ten gigabytes"]
 fn a_bounty_pays_the_finder_that_a_kernel_certificate_names() {
-    let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts"));
+    use super::super::bounty::{KernelLeg, KernelPayout};
+    use super::super::step::{claims::key_of, tx_of, wide};
+    use super::super::{Delta, LegStatement, NATIVE};
+    use dsig_solana_wire::ledger_run::Crossing;
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    const CHILD: &str = "SSQ_LOTS_RECEIVER";
     let [slbc, slrn] = two_lots();
-    let t = KernelTerms { owner: [1; 32], sponsor: [2; 32], reward: 100, given: 3, weights: Weights::default(), max_steps: 8, max_nodes: 64, number: 0 };
+    let weights = Weights { mul: 8, and: 1, shifted: 1, shout: 4 };
+    let t = KernelTerms { owner: [1; 32], sponsor: [2; 32], reward: 100, given: 3, weights, max_steps: 8, max_nodes: 64, number: 0 };
     let up = supercompile_slbc_slrn(&slbc, &slrn, &t.weights).unwrap().unwrap();
     let (finder, thief) = ([0x99; 32], [0x98; 32]);
-    let (certificate, took) = prove_two_lots(dir, crate::zolean::kept::dir().as_deref(), (&slbc, &slrn), (&up.slbc, &up.slrn), &finder).unwrap();
-    println!("a certificate of {} bytes, made in {took:.1?}", certificate.len());
     let c = KernelContract { slbc, slrn, principal: 1_000, bounty: 10_000 };
-    let improve = |finder, certificate: Vec<u8>| KernelMove::Improve { slbc: up.slbc.clone(), slrn: up.slrn.clone(), certificate, finder };
+    let expected = KernelContract { slbc: up.slbc.clone(), slrn: up.slrn.clone(), principal: 1_000, bounty: 9_200 };
+    assert_eq!([c.weight(&t).unwrap(), expected.weight(&t).unwrap()], [24, 16]);
+    assert_eq!([&c, &expected].map(|k| listed((&k.slbc, &k.slrn)).unwrap().words), [8, 6]);
 
-    let begun = std::time::Instant::now();
-    let (next, gain, paid) = c.after(&t, &improve(finder, certificate.clone())).unwrap();
-    println!("checked in {:.1?}", begun.elapsed());
-    let saved = u64::try_from(c.weight(&t).unwrap() - next.weight(&t).unwrap()).unwrap();
-    assert_eq!((gain, paid), (-i128::from(100 * saved), Paid::Finder(finder, 100 * saved)));
-    assert_eq!((next.principal, next.bounty, &next.slbc), (1_000, 10_000 - 100 * saved, &up.slbc));
+    if std::env::var_os(CHILD).is_none() {
+        let export = std::env::var_os("PRAOD_EXPORT").map(std::path::PathBuf::from);
+        let dir = export.as_deref().unwrap_or(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts")));
+        let cache = if export.is_some() { None } else { crate::zolean::kept::dir() };
+        let start = Instant::now();
+        let (certificate, took) = prove_two_lots(dir, cache.as_deref(), (&c.slbc, &c.slrn), (&up.slbc, &up.slrn), &finder).unwrap();
+        let prepare_us = start.elapsed().as_micros();
+        if export.is_some() {
+            assert!(took.is_some());
+        }
+        let prove_us = took.map_or_else(|| "cached".to_owned(), |t| t.as_micros().to_string());
+        eprintln!("LOTS_FACTORY proof_bytes={} prove_us={prove_us} prepare_us={prepare_us}", certificate.len());
+        // The prover verifies its output. A fresh process must do the ledger check independently.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "solana_squared::word_ratchet::tests::a_bounty_pays_the_finder_that_a_kernel_certificate_names",
+                "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&certificate).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("LOTS_RECEIVER_CHECKED"));
+        return;
+    }
+
+    let mut certificate = Vec::new();
+    std::io::stdin().read_to_end(&mut certificate).unwrap();
+    assert!(!certificate.starts_with(b"SLPASS"));
+    let improve = |finder, certificate| KernelMove::Improve { slbc: up.slbc.clone(), slrn: up.slrn.clone(), certificate, finder };
+    let salt = [7, 8, 9, 10];
+    let key = key_of(&[0x55; 32]);
+    let tx = |to| wide(&tx_of(&salt, &[Crossing::value(key_of(to), 800)], std::iter::once(key)));
+    let st = LegStatement {
+        tx: tx(&finder), key: wide(&key), nonce: 0, slot: 1, before: c.commitment(&t).unwrap(),
+        after: expected.commitment(&t).unwrap(), deltas: vec![Delta { asset: NATIVE, delta: -800 }],
+    };
+    let leg = KernelLeg { terms: t.clone(), before: c.clone(), action: improve(finder, certificate.clone()), salt, payout: KernelPayout::Above, signature: None };
+    let signed = st.digest();
+    let start = Instant::now();
+    leg.check(&|d| *d, &st, &signed).unwrap();
+    let verify_us = start.elapsed().as_micros();
+    assert!(crate::zolean::ZoleanCert::from_bytes(&certificate).is_some());
+    let (next, gain, paid) = c.after(&t, &leg.action).unwrap();
+    assert_eq!(next, expected);
+    assert_eq!((gain, paid), (-800, Paid::Finder(finder, 800)));
+    let redirected = LegStatement { tx: tx(&thief), ..st };
+    assert!(leg.check(&|d| *d, &redirected, &redirected.digest()).unwrap_err().contains("credit the finder"));
+    eprintln!("LOTS_LEDGER words=8,6 weights=24,16 prize=800 proof_bytes={} verify_us={verify_us}", certificate.len());
     // The same bytes under another name prove another statement, and so do they of another pair of circuits. A changed byte is no proof.
     assert!(c.after(&t, &improve(thief, certificate.clone())).unwrap_err().contains("by this finder"));
     assert!(next.after(&t, &improve(finder, certificate.clone())).unwrap_err().contains("no cheaper"));
@@ -79,4 +128,5 @@ fn a_bounty_pays_the_finder_that_a_kernel_certificate_names() {
     let at = broken.len() / 2;
     broken[at] ^= 1;
     assert!(c.after(&t, &improve(finder, broken)).is_err());
+    println!("LOTS_RECEIVER_CHECKED");
 }
