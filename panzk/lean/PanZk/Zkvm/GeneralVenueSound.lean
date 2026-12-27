@@ -946,4 +946,378 @@ theorem sound (hs : IsComp H Q sponge) {r : SRec} (run : BookSem book mem sponge
 
 end Margin
 
+
+open Margin (join readWide product wideAdd_bwp wideLt_bwp)
+
+theorem wideSub_bwp {a b : Wide} (ha : a.1.id < n) (ha' : a.2.id < n) (hb : b.1.id < n) (hb' : b.2.id < n) :
+    SemBWP mem sponge CallOk V g true n es (wideSub a b) (fun o n' _ =>
+      n ≤ n' ∧ (o.1.id < n' ∧ o.2.id < n') ∧ readWide V o + readWide V b = readWide V a) := by
+  unfold wideSub lit
+  bfrag wideLt_bwp ha ha' hb hb' with bad hbad
+  bstep ok hok
+  bstep _ok h
+  bstep lt hlt
+  bstep one h1
+  bstep zero h0
+  bstep c hc
+  bstep lo hlo
+  bstep d hd
+  bstep hi hhi
+  refine .pure fun _ _ _ => ⟨by omega,⟨by dsimp only; omega,by dsimp only; omega⟩,?_⟩
+  have le : readWide V b ≤ readWide V a := by
+    apply Nat.le_of_not_lt
+    intro lt
+    rw [hok,BitVec.getLsbD_not,hbad.mpr lt] at h
+    exact absurd h (by decide)
+  rw [hlt,maskOf_getLsbD_zero,h1,h0] at hc
+  simp only [readWide,join] at le
+  simp only [readWide,join,hhi,hd,hlo,hc,BitVec.toNat_sub,decide_eq_true_eq]
+  split
+  · rw [show (w64 1).toNat = 1 from rfl]; omega
+  · rw [show (w64 0).toNat = 0 from rfl]; omega
+
+theorem checkDiv_bwp {num : Wide} {den q : U} (ha : num.1.id < n) (hb : num.2.id < n)
+    (hd : den.id < n) (hq : q.id < n) :
+    SemBWP mem sponge CallOk V g true n es (checkDiv num den q) (fun _ n' _ =>
+      n ≤ n' ∧ 0 < (V den.id).toNat ∧ readWide V num / (V den.id).toNat = (V q.id).toNat) := by
+  unfold checkDiv lit
+  refine (SemBWP.of_semWP (wp_mulW hq hd)).step ?_
+  intro p _ _ _ ⟨_,⟨_,_⟩,l,h⟩
+  refine (wideSub_bwp (by wlt) (by wlt) (by wlt) (by wlt)).step ?_
+  intro r _ _ _ ⟨_,⟨_,_⟩,sub⟩
+  bstep z hz
+  bstep _high he
+  refine (SemBWP.of_semWP (wp_requireLtW (by wlt) (by wlt))).weaken ?_
+  intro _ _ _ _ ⟨_,_,hr⟩
+  have hr := hr rfl
+  refine ⟨by omega, by omega, ?_⟩
+  have rem : readWide V r = (V r.1.id).toNat := by simp [readWide,join,he,hz,w64]
+  have prod : readWide V p = (V q.id).toNat * (V den.id).toNat := by
+    unfold readWide
+    rw [l,h,product]
+  rw [← sub,rem,prod,Nat.add_mul_div_right _ _ (by omega),Nat.div_eq_of_lt hr,Nat.zero_add]
+
+namespace Gauge
+
+theorem satSub_bwp {a b : U} (ha : a.id < n) (hb : b.id < n) :
+    SemBWP mem sponge CallOk V g true n es (satSub a b) (fun o n' _ =>
+      n ≤ n' ∧ o.id < n' ∧ (V o.id).toNat = (V a.id).toNat - (V b.id).toNat) := by
+  unfold satSub lit
+  bstep lt hlt
+  bstep z hz
+  bstep d hd
+  refine (SemBWP.of_semWP (wp_muxW (by wlt) (by wlt) (by wlt))).weaken ?_
+  intro r _ _ _ ⟨_,hr,_,e⟩
+  refine ⟨by omega,hr,?_⟩
+  rw [e,hlt,maskOf_getLsbD_zero,hz,hd]
+  simp only [decide_eq_true_eq]
+  split
+  · rw [show (w64 0).toNat = 0 from rfl]; omega
+  · exact ProofFission.Book.sub_word (by omega)
+
+theorem capped_bwp {a b cap : U} (ha : a.id < n) (hb : b.id < n) (hc : cap.id < n) :
+    SemBWP mem sponge CallOk V g true n es (capped a b cap) (fun o n' _ =>
+      n ≤ n' ∧ o.id < n' ∧ (V o.id).toNat = min ((V a.id).toNat * (V b.id).toNat) (V cap.id).toNat) := by
+  unfold capped
+  refine (SemBWP.of_semWP (wp_mulW ha hb)).step ?_
+  intro p _ _ _ ⟨_,⟨_,_⟩,l,h⟩
+  bstep nonzero hn
+  bfrag ProofFission.Book.minM_bwp (by wlt) (by wlt) with lesser hl
+  refine (SemBWP.of_semWP (wp_muxW (by wlt) (by wlt) (by wlt))).weaken ?_
+  intro r _ _ _ ⟨_,hr,_,e⟩
+  refine ⟨by omega,hr,?_⟩
+  rw [e,hn,maskOf_getLsbD_zero,h,← product]
+  rw [l] at hl
+  simp only [decide_eq_true_eq,ne_eq,← BitVec.toNat_inj,join]
+  rw [show (0#64).toNat = 0 from rfl]
+  split
+  · apply (Nat.min_eq_right _).symm
+    omega
+  · rw [hl]
+    congr 1
+    omega
+
+#assert_std_axioms wideSub_bwp checkDiv_bwp satSub_bwp capped_bwp
+
+theorem quote_bwp {curve : DW} {age : U} (h : curve.Lt n) (hAge : age.id < n) :
+    SemBWP mem sponge CallOk V g true n es (quote curve age) (fun o n' _ =>
+      n ≤ n' ∧ o.id < n' ∧ (V o.id).toNat =
+      min (((V age.id).toNat - (V curve.a.id).toNat) * (V curve.b.id).toNat) (V curve.c.id).toNat) := by
+  unfold quote
+  obtain ⟨_,_,_,_⟩ := h
+  bfrag satSub_bwp (by wlt) (by wlt) with dt hd
+  refine (capped_bwp (by wlt) (by wlt) (by wlt)).weaken ?_
+  intro r _ _ _ ⟨_,hr,e⟩
+  exact ⟨by omega,hr,by rw [e,hd]⟩
+
+theorem accrue_bwp {cum q : Wide} {amount depth : U}
+    (l₁ : cum.1.id < n) (l₂ : cum.2.id < n) (la : amount.id < n)
+    (ld : depth.id < n) (q₁ : q.1.id < n) (q₂ : q.2.id < n) :
+    SemBWP mem sponge CallOk V g true n es (accrue cum amount depth q) (fun r n' _ =>
+      n ≤ n' ∧ (r.1.id < n' ∧ r.2.id < n') ∧ readWide V r =
+      readWide V cum + (V amount.id).toNat * 2^62 / (V depth.id).toNat) := by
+  unfold accrue lit
+  bstep scale hscale
+  refine (SemBWP.of_semWP (wp_mulW (by wlt) (by wlt))).step ?_
+  intro num _ _ _ ⟨_,⟨_,_⟩,nl,nh⟩
+  refine (SemBWP.of_semWP (wp_mulW (by wlt) (by wlt))).step ?_
+  intro upper _ _ _ ⟨_,⟨_,_⟩,ul,uh⟩
+  bstep z hz
+  bstep _zero eq
+  refine (SemBWP.of_semWP (wp_requireLeW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_,_,le⟩
+  bstep left hl
+  refine (checkDiv_bwp (by wlt) (by wlt) (by wlt) (by wlt)).step ?_
+  intro _ _ _ _ ⟨_,pos,div⟩
+  refine (wideAdd_bwp (by wlt) (by wlt) (by wlt) (by wlt)).weaken ?_
+  intro r _ _ _ ⟨_,lt,added⟩
+  refine ⟨by omega,lt,?_⟩
+  have numval : readWide V num = (V amount.id).toNat * 2^62 := by
+    unfold readWide
+    rw [nl,nh,product,hscale]; rfl
+  have upval : (V upper.1.id).toNat = (V q.2.id).toNat * (V depth.id).toNat := by
+    have v := product (V q.2.id) (V depth.id)
+    rw [← ul,← uh,eq,hz] at v
+    simpa [join,w64] using v
+  have split_ : readWide V num = readWide V (num.1,left) +
+      (18446744073709551616 * (V q.2.id).toNat) * (V depth.id).toNat := by
+    rw [Nat.mul_assoc,← upval]
+    simp only [readWide,join,hl,ProofFission.Book.sub_word (le rfl)]
+    have := le rfl
+    omega
+  rw [added,← numval,split_,Nat.add_mul_div_right _ _ pos,div]
+  rfl
+
+#assert_std_axioms quote_bwp accrue_bwp
+
+open ProofFission.Book (minM_bwp sub_word)
+set_option maxHeartbeats 14000000
+
+structure Snapshot where
+  epoch : Dg
+  pots : Dg
+  cum : Dg
+  clocks : Dg
+  gain : Word
+
+def snapshot (cs : List Word) : Snapshot :=
+  ⟨dgAt cs 4, dgAt cs 8, dgAt cs 12, dgAt cs 16, cs.getD 20 0#64⟩
+
+def snapshotV (v : Nat → Word) : Snapshot :=
+  ⟨(dwAt 6).v v,(dwAt 10).v v,(dwAt 14).v v,(dwAt 18).v v,v 22⟩
+
+theorem inputs {cs : List Word} (hv : ∀ i < 21, V (2+i) = cs.getD i 0#64) :
+    (dwAt 2).v V = dgAt cs 0 ∧ snapshotV V = snapshot cs := by
+  refine ⟨Dg.ext (hv 0 (by decide)) (hv 1 (by decide)) (hv 2 (by decide)) (hv 3 (by decide)), ?_⟩
+  unfold snapshotV snapshot
+  congr 1
+  · exact Dg.ext (hv 4 (by decide)) (hv 5 (by decide)) (hv 6 (by decide)) (hv 7 (by decide))
+  · exact Dg.ext (hv 8 (by decide)) (hv 9 (by decide)) (hv 10 (by decide)) (hv 11 (by decide))
+  · exact Dg.ext (hv 12 (by decide)) (hv 13 (by decide)) (hv 14 (by decide)) (hv 15 (by decide))
+  · exact Dg.ext (hv 16 (by decide)) (hv 17 (by decide)) (hv 18 (by decide)) (hv 19 (by decide))
+  · exact hv 20 (by decide)
+
+def initial (m : Heap) : Snapshot :=
+  ⟨recAt m (w64 16),recAt m (w64 18),recAt m (w64 20),recAt m (w64 22),0#64⟩
+
+def pinned (H : Comp) (m : Heap) : Dg :=
+  chainFrom H ⟨w64 0x474155474531,0#64,0#64,0#64⟩ [recAt m (w64 8),recAt m (w64 10),recAt m (w64 12),recAt m (w64 14)]
+
+def commit (H : Comp) (terms : Dg) (s : Snapshot) : Dg := chainFrom H terms [s.epoch,s.pots,s.cum,s.clocks]
+
+def result (H : Comp) (m : Heap) (terms : Dg) (i : Word) (s : Snapshot) (r : Word) : Prop :=
+  s.epoch.d = (recAt m (w64 2)).b ∧ s.gain.toNat < 2^62 ∧ Paid m r (commit H terms s) i s.gain 0#64
+
+/-- What each event does. The quote and fee fields have the scale of the
+venue. Both cumulative indices are whole double-width Q62 values. -/
+structure Event (m : Heap) (s u : Snapshot) (a rate : Dg) (spent room lp cut shares pot back : Word) : Prop where
+  time : s.epoch.d.toNat ≤ a.a.toNat
+  period : a.a.toNat / (recAt m (w64 8)).b.toNat = a.b.toNat
+  used : spent = if a.b = s.epoch.a then s.epoch.b else 0#64
+  budget : room.toNat = min ((recAt m (w64 10)).b - spent).toNat (s.epoch.c.toNat - (recAt m (w64 10)).a.toNat)
+  liquidity : let t := recAt m (w64 8)
+              t.d.toNat * (t.c.toNat - t.a.toNat) / t.c.toNat = a.c.toNat
+  patronage : lp.toNat = min (a.c.toNat * (a.a.toNat - s.epoch.d.toNat)) room.toNat
+  epoch : u.epoch.a = a.b ∧ u.epoch.b.toNat = spent.toNat + lp.toNat ∧ u.epoch.c = s.epoch.c - lp ∧ u.epoch.d = a.a
+  income : join u.cum.c u.cum.d = join s.cum.c s.cum.d + lp.toNat * 2^62 / (recAt m (w64 8)).a.toNat
+  compile : a.d.toNat * (recAt m (w64 10)).c.toNat / 10000 = rate.a.toNat
+  keeper : a.d.toNat * (recAt m (w64 10)).d.toNat / 10000 = rate.b.toNat
+  split : cut.toNat = rate.a.toNat + rate.b.toNat ∧ cut.toNat ≤ a.d.toNat ∧ shares.toNat = a.d.toNat - cut.toNat
+  fees : join u.cum.a u.cum.b = join s.cum.a s.cum.b + shares.toNat * 2^62 / (recAt m (w64 8)).a.toNat
+  keeperPot : pot.toNat = s.pots.c.toNat + rate.b.toNat
+  rebate : let k := recAt m (w64 12)
+           back.toNat = min (min (((a.a - s.clocks.a).toNat - k.a.toNat) * k.b.toNat) k.c.toNat) (min pot.toNat cut.toNat)
+  pots : u.pots.a.toNat = s.pots.a.toNat + shares.toNat ∧ u.pots.b.toNat = s.pots.b.toNat + lp.toNat ∧
+         u.pots.c = pot - back ∧ u.pots.d.toNat = s.pots.d.toNat + rate.a.toNat
+  news : let c := recAt m (w64 14)
+         rate.c.toNat = min (min (((a.a - s.clocks.b).toNat - c.a.toNat) * c.b.toNat) c.c.toNat) (room - lp).toNat
+  bounty : rate.d.toNat = min (recAt m (w64 12)).d.toNat u.pots.d.toNat
+  clocks : u.clocks = ⟨if a.d ≠ 0#64 then a.a else s.clocks.a, s.clocks.b, rate.c, rate.d⟩
+  cash : u.gain.toNat = s.gain.toNat + (a.d.toNat - back.toNat)
+
+inductive Epoch (H : Comp) (m : Heap) (terms : Dg) (r : Word) : Bool → Word → Snapshot → Prop
+  | done {i s} (fin : result H m terms i s r) : Epoch H m terms r false i s
+  | step {i s u a rate spent room lp cut shares pot back} (ev : Event m s u a rate spent room lp cut shares pot back)
+      (rest : Epoch H m terms r (decide ((i + 1#64).toNat < (recAt m (w64 24)).a.toNat)) (i + 1#64) u) :
+      Epoch H m terms r true i s
+
+def Accepted (H : Comp) (m : Heap) (pre terms : Dg) (r : Word) : Prop :=
+  terms = pinned H m ∧ pre = commit H terms (initial m) ∧
+  0 < (recAt m (w64 24)).a.toNat ∧ (recAt m (w64 24)).a.toNat < 2^58 ∧
+  0 < (recAt m (w64 8)).a.toNat ∧
+  (initial m).epoch.b.toNat ≤ (recAt m (w64 10)).b.toNat ∧
+  (initial m).clocks.a.toNat ≤ (initial m).epoch.d.toNat ∧
+  (initial m).clocks.b.toNat ≤ (initial m).epoch.d.toNat ∧
+  Epoch H m terms r true 0#64 (initial m)
+
+def contracts (H : Comp) : BookContracts book
+  | 0, m, _, _, cs, r => Accepted H m (dgAt cs 0) (dgAt cs 4) r
+  | 1, m, i, _, cs, r => Epoch H m (dgAt cs 0) r true i (snapshot cs)
+  | 2, m, i, _, cs, r => result H m (dgAt cs 0) i (snapshot cs) r
+  | _, _, _, _, _, _ => True
+
+theorem close_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract book sponge (contracts H) (region 2 21 "close" close) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m i p cs _ v e hi _ hv
+  obtain ⟨x,y⟩ := inputs hv
+  simp only [contracts, ← x, ← y, ← hi]
+  exact close_bwp hs (by decide)
+
+/- Derive a wire bound by following the SSA sizes in the WP context.
+Only a closed input index needs computation. -/
+open Lean Meta Elab Tactic in
+elab "venue_lt" : tactic => withMainContext do
+  let goal ← getMainGoal
+  let t ← instantiateMVars (← goal.getType)
+  let xs := t.getAppArgs
+  let x := xs[xs.size-2]!
+  let mut stop := xs[xs.size-1]!
+  let mut path : Array Expr := #[]
+  let mut start_ : Option Expr := none
+  let ctx := (← getLCtx).getFVarIds
+  for id in ctx.reverse do
+    let d ← id.getDecl
+    let tp := d.type.consumeMData
+    let args := tp.getAppArgs
+    if args.size < 2 || args[args.size-1]! != stop then continue
+    let left := args[args.size-2]!
+    if tp.isAppOf ``LT.lt && (← isDefEq left x) then
+      start_ := some d.toExpr
+      break
+    if tp.isAppOf ``LE.le then
+      path := path.push d.toExpr
+      stop := left
+  let mut proof ← match start_ with
+    | some pf => pure pf
+    | none => do
+      let base ← mkAppM ``LT.lt #[x,stop]
+      if base.hasFVar then throwError "no SSA bound for {base}"
+      mkDecideProof base
+  for h in path.reverse do
+    proof ← mkAppM ``Nat.lt_of_lt_of_le #[proof,h]
+  goal.assign proof
+  replaceMainGoal []
+
+macro "vlt" : tactic => `(tactic| first | venue_lt | wlt)
+
+macro "gread" k:num w:ident h:ident : tactic => `(tactic| (
+  refine (atD_bwp $k).step ?_
+  intro $w _ _ _ ⟨_,⟨_,_,_,_⟩,$h⟩
+  try dsimp only))
+
+macro "gle" h:ident : tactic => `(tactic| (
+  refine (SemBWP.of_semWP (wp_requireLeW (by vlt) (by vlt))).step ?_
+  intro _ _ _ _ ⟨_,_,$h⟩
+  replace $h := guard_true $h
+  try dsimp only))
+
+theorem entry_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract book sponge (contracts H) (region 0 8 "entry" entry) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m i p cs _ v e _ _ hv
+  obtain ⟨x,y⟩ := Bands.inputs hv
+  show SemBWP m sponge _ v _ true _ e entry (fun r _ _ => Accepted H m (dgAt cs 0) (dgAt cs 4) (v r.id))
+  rw [← x,← y]
+  unfold entry next lit
+  bstep z hz
+  gread 8 t ht
+  gread 10 budget hb
+  gread 12 keeper hk
+  gread 14 relay hr
+  gread 16 epoch he
+  gread 18 pots hp
+  gread 20 cum hc
+  gread 22 clocks hl
+  bstep tag htag
+  refine (chainM_bwp hs _ (by dlt) (by dall)).step ?_
+  intro terms _ _ _ ⟨_,⟨_,_,_,_⟩,hterms⟩
+  refine (sameD_bwp (by dlt) (by dlt)).step ?_
+  intro _ _ _ _ ⟨_,pin⟩
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with pre opening
+  refine (sameD_bwp (by dlt) (by dlt)).step ?_
+  intro _ _ _ _ ⟨_,eq⟩
+  bstep _depth depth
+  bstep _period period
+  bstep _goal target
+  bfrag Ladder.plus_bwp (by vlt) (by vlt) with sum add
+  bstep den hden
+  gle parts
+  gle limit
+  gle clock1
+  gle clock2
+  gread 24 n hn
+  bstep _count nonempty
+  bstep max_ hm
+  bstep _bound small
+  bstep ptr hptr
+  bstep one h1
+  refine (bwp_callW (by vlt) (by vlt) (by vlt) ?_).weaken ?_
+  · intro w hw
+    simp only [DW.wires,List.cons_append,List.nil_append,List.mem_cons,List.not_mem_nil,or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> vlt
+  intro r _ _ _ ⟨_,_,call,_⟩
+  have c := call rfl rfl
+  dsimp only at c
+  rw [h1] at c
+  change Epoch H m (terms.v v) (v r.id) true (v z.id)
+    ⟨epoch.v v,pots.v v,cum.v v,clocks.v v,v z.id⟩ at c
+  have first := eq rfl
+  rw [opening.1] at first
+  have pin_ := pin rfl
+  have entered := (hterms rfl).1
+  rw [hz] at depth nonempty c
+  rw [hm] at small
+  unfold Accepted pinned initial commit
+  rw [← pin_,← ht,← hb,← hk,← hr,← he,← hp,← hc,← hl,← hn]
+  refine ⟨?_,first,nonempty,small,depth,limit,clock1,clock2,c⟩
+  rw [entered]
+  simp only [DW.v,hz,htag,List.map_cons,List.map_nil]
+  try rfl
+
+/-- Checked division of a product gives the mathematical quotient, including
+when multiplying the two words would overflow a machine word. -/
+theorem product_div {x y den q : U} {p : Wide} (a : V p.1.id = low (V x.id) (V y.id))
+    (b : V p.2.id = high (V x.id) (V y.id)) (e : readWide V p / (V den.id).toNat = (V q.id).toNat) :
+    (V x.id).toNat * (V y.id).toNat / (V den.id).toNat = (V q.id).toNat := by
+  unfold readWide at e
+  rw [a,b,product] at e
+  exact e
+
+theorem widen_bwp {x : U} (hx : x.id < n) :
+    SemBWP mem sponge CallOk V g true n es (widen x) (fun y n' _ =>
+      n ≤ n' ∧ (y.1.id < n' ∧ y.2.id < n') ∧ readWide V y = (V x.id).toNat) := by
+  unfold widen lit
+  bstep z hz
+  refine .pure fun _ _ _ => ⟨by omega,⟨by dsimp only; omega,by dsimp only; omega⟩,?_⟩
+  simp [readWide,join,hz,w64]
+
+
+#assert_std_axioms entry_region close_region
+end Gauge
+
 end PanZk.Zkvm.GeneralVenueBook
