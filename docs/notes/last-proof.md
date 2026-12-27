@@ -381,6 +381,37 @@ accounts (3,866), two that tell the flows (18,912 and 18,856), one that names th
 the deposit's record (371 and 4,991). The other column had its key and its circuits' rows on L1 already. The last proof took 52 s on 8 threads of a machine at
 load 50 and 33 GB; the 39 s of one quiet core above are of nearly the same circuit. The program is 225,640 bytes and is of one circuit, so a room whose shape changes needs another.
 
+## The custody vault's circuit
+
+The vault of seven instructions (`SolanaLift.Vault.Clean`) takes a batch on the account that a last proof's program leaves, and reads 32 words of it
+in an order of its own (`SettleStatementV3`). `ssq-lastproof-emit <dir> custody` writes the rows of a circuit with those public words
+(`LastProofSteps.Shown.custody`), for a proof of the custody book (`SolanaSquaredBook/SettleV3Program`): the closed step book with an entry that
+walks the vault's inbox records, the exits and the committee, and returns the vault's words. There is one room
+(`step/custody_room.rs`), because a vault keeps the name of one circuit.
+
+```sh
+scripts/emit-all solift/last-proof-custody
+```
+
+proves one full batch of that room, records its shape, and writes to `dsig-v2/crates/dsig-lastproof/artifacts/` the rows
+(`last_proof.rows`), the program (`last_proof.so`) and the circuit's name (`last_proof.name`), all three of one commitment.
+
+The committing step makes this a job of about 8 minutes. Two machines wrote the same name for the book pinned as `085a247e…`: `8c9a1c3b…c6af`.
+
+`l1::external::custody::a_custody_batch_settles_by_the_proof_of_its_own_run` settles one batch by it on `vault_node.so` in LiteSVM: a deposit of
+lamports and one of tokens, which go back, past the force window and with no committee. A settlement that a committee approved has not run end to
+end. Measured on 2026-12-26 on a shared 48-core machine:
+
+| | |
+|---|---|
+| Rows | 256,835 of 2^18 = 262,144: 159,373 of programs, 95,817 that hash |
+| Units by call | 895,000, 878,373 and 760,048; the settlement 3,954 |
+| Last proof | 210,465 B in 23.7 s |
+| The batch and its proof | 2.3 s |
+
+A changed bit in any of the frame's 28 words after the vault's key, or in the proof's last byte, gets no receipt, and the vault does not move.
+The room leaves 5,309 rows, about what two regions of the step book cost. A book with more needs a smaller room or a plan of 2^19.
+
 ## What is left for the real one
 
 1. **A real batch settled by it, by anybody.** A real batch settled through the node in LiteSVM (66 transactions, above). A

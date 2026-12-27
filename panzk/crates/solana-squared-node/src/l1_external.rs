@@ -532,6 +532,10 @@ impl<R: L1Rpc> VaultClient<R> {
 }
 
 #[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "l1_external_custody.rs"]
+mod custody;
+
+#[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_external_decider.rs"]
 mod decider;
 
