@@ -34,7 +34,7 @@ use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, Step
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolLeg};
 use panzk_zkvm::solana_squared::guarded_wallet::{Approval as WalletApproval, Devices as WalletDevices, Formula as WalletFormula, Move as WalletMove, Policy as WalletPolicy, Request as WalletRequest, Slot as WalletSlot, State as WalletState, WalletLeg};
 use panzk_zkvm::solana_squared::global_nullifiers::{global_spend_from_bytes, global_spend_to_bytes};
-use panzk_zkvm::solana_squared::shielded_amm::{Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, Routed, ShieldedLeg, Spend, View as ShieldedView};
+use panzk_zkvm::solana_squared::shielded_amm::{Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, PayWordSettlement, Routed, ShieldedLeg, Spend, View as ShieldedView};
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::fission_child::ProvedPool;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
@@ -445,7 +445,7 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                     write_tx_opening(w, opening);
                 }
                 // Standalone clearing proofs have no network encoding. Nodes exchange sealed flow orders.
-                ShieldedOp::Swap(_) => return Err("standalone swaps cannot be sent to a node".into()),
+                ShieldedOp::Swap(_) | ShieldedOp::MaspSwap(_) => return Err("standalone swaps cannot be sent to a node".into()),
                 // Neither has an encoding here, and no node makes one.
                 ShieldedOp::MaspSwap(_) => return Err("a swap of several assets cannot be sent to a node".into()),
                 ShieldedOp::PayWordSettle { .. } => return Err("a settlement of a PayWord tab cannot be sent to a node".into()),
@@ -480,6 +480,11 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                 ShieldedOp::Consolidate { consolidation, salt } => {
                     w.u8(8);
                     w.bytes(&consolidation.to_bytes());
+                    w.root(salt);
+                }
+                ShieldedOp::PayWordSettle { settlement, salt } => {
+                    w.u8(9);
+                    w.bytes(&settlement.to_bytes());
                     w.root(salt);
                 }
             }
@@ -1198,6 +1203,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                 7 => ShieldedOp::FlowSelfSettle(Box::new(FlowSelfSettle::from_bytes(r.slice(16 << 20)?)?)),
                 4 => ShieldedOp::Renew { spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), salt: r.root()? },
                 8 => ShieldedOp::Consolidate { consolidation: Box::new(Consolidation::from_bytes(r.slice(16 << 20)?)?), salt: r.root()? },
+                9 => ShieldedOp::PayWordSettle { settlement: Box::new(PayWordSettlement::from_bytes(r.slice(16 << 20)?)?), salt: r.root()? },
                 _ => return None,
             };
             Proof::Shielded(Box::new(ShieldedLeg { key, before, op, routed }))

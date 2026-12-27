@@ -955,12 +955,16 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
             history: DraftHistory::default(),
             batch: Batch::new(t.member.inst, &t.state.ledger),
             proofs: vec![],
+            finality: vec![],
+            kernel_bounty: vec![],
             state: t.state.clone(),
             gone: vec![],
             svm_undo: vec![],
             book: names::Book::default(),
             unsigned: None,
             recursive: false,
+            first_programs: 0,
+            pending_doors: vec![],
         };
         w.batch.tick();
         let mut exits = Vec::with_capacity(exit_cap);
