@@ -2626,7 +2626,14 @@ impl Sequencer {
             }
         };
         let k = c.chain.as_mut().ok_or("no chain")?;
-        k.signs(slot)?;
+        if let Err(e) = k.signs(slot) {
+            // It signs no block that the disk does not know of. Who waits for this one waits for the next.
+            for w in m.waiting {
+                self.unpromise(&w);
+                self.queue.push_back(Waits::again(w));
+            }
+            return Err(e);
+        }
         let block = m.making.block(&c.env.instance, &self.key, proof);
         let (root, taken) = (block.header.root(), k.consider(&block, c.l1_slot));
         if !k.has(&root) {

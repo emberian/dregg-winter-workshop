@@ -45,13 +45,15 @@ pub(super) struct States {
     /// The one that a sequencer's log goes on from.
     pub(super) pinned: Option<u64>,
     taking: Option<Taking>,
+    /// Why the last state is not on the disk.
+    pub(super) trouble: Option<String>,
 }
 
 impl States {
     pub(super) fn open(dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let taking = Taking::open(dir.join("taking"));
-        Ok(States { dir, parts: BTreeMap::new(), pinned: None, taking })
+        Ok(States { dir, parts: BTreeMap::new(), pinned: None, taking, trouble: None })
     }
 
     fn path(&self, seq: u64) -> PathBuf {
@@ -63,7 +65,9 @@ impl States {
     }
 
     pub(super) fn put(&mut self, seq: u64, bytes: &[u8]) -> Result<(), String> {
-        if self.has(seq) { Ok(()) } else { write(&self.path(seq), bytes) }
+        let r = if self.has(seq) { Ok(()) } else { write(&self.path(seq), bytes) };
+        self.trouble = r.as_ref().err().cloned();
+        r
     }
 
     /// The bytes of the state before batch `seq`, if they are those that `whole` is of.

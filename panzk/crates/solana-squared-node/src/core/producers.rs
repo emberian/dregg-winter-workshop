@@ -384,6 +384,8 @@ pub struct Chain {
     /// L1's slot in which slot 0 began, and how many of L1's a slot has, once this node has looked at the vault.
     clock: Option<(u64, u64)>,
     dir: PathBuf,
+    /// Why the last slot that this producer won is not on the disk, so that it signed no block of it.
+    pub(super) trouble: Option<String>,
 }
 
 /// A producer's own side.
@@ -434,7 +436,7 @@ impl Chain {
         let mut c = Chain {
             producers: producers.clone(), instance, epoch, profile, keys, positions, voters: BTreeMap::new(), were: BTreeMap::new(), sights: 0, stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
             origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), branches: Branches::default(), crossings: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), unnamed: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
-            polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
+            polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir, trouble: None,
         };
         if let Ok(b) = std::fs::read(c.stakes_file()) {
             c.tables.extend(Self::read_stakes(&b).ok_or_else(|| format!("{} does not read", c.stakes_file().display()))?);
@@ -1640,9 +1642,11 @@ impl Chain {
 
     /// This producer is about to sign a block of `slot`. It is on the disk by itself, whatever the log lets go of: also with an L1 that is behind after a
     /// restart, it draws in no slot up to this one again.
-    pub fn signs(&self, slot: u64) -> Result<(), String> {
+    pub fn signs(&mut self, slot: u64) -> Result<(), String> {
         let (new, to) = (self.dir.join("new-signed"), self.signed_file());
-        replace(&to, &new, &slot.to_le_bytes()).map_err(|e| format!("{}: {e}", to.display()))
+        let r = replace(&to, &new, &slot.to_le_bytes()).map_err(|e| format!("{}: {e}", to.display()));
+        self.trouble = r.as_ref().err().cloned();
+        r
     }
 
     /// The last slot this producer signed a block of.

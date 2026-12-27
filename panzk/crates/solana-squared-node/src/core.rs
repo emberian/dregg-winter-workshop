@@ -2199,6 +2199,13 @@ impl NodeCore {
         Arc::clone(&self.common.state().studio)
     }
 
+    /// Why this node's disk does not take what it has to write down before it says it: until it does, the node says nothing of the kind.
+    fn disk_trouble(&self) -> Option<&str> {
+        let c = &self.common;
+        let beside = [c.states.as_ref().and_then(|s| s.trouble.as_deref()), c.bodies.as_ref().and_then(|b| b.trouble.as_deref()), c.chain.as_ref().and_then(|k| k.trouble.as_deref())];
+        self.wal.trouble().or(beside.into_iter().flatten().next())
+    }
+
     /// Process one deterministic event and return resulting network, RPC, prover, or L1 effects. An error says that the event was not
     /// taken, and nothing of it is signed.
     pub fn handle(&mut self, input: NodeIn) -> Result<Vec<NodeEffect>, String> {
@@ -2572,7 +2579,7 @@ impl NodeCore {
             "certified_unsettled": c.views.last_key_value().zip(c.l1.as_ref()).map(|(v, l)| (*v.0 + 1).saturating_sub(l.seq)),
             // What the crossings of private orders have put into the shielded account beyond its notes, and draw on.
             "flow_reserve": c.state().notes.as_ref().map(|n| n.reserve()).map(|[lamports, tokens]| json!({ "lamports": lamports.to_string(), "tokens": tokens.to_string() })),
-            "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(), "wal_bytes": self.wal.bytes(),
+            "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(), "wal_bytes": self.wal.bytes(), "disk_error": self.disk_trouble(), "disk_refuses": self.disk_trouble().is_some(),
             "chain": c.chain.as_ref().map(|k| {
                 let (s, slot) = (k.tip().summary, k.slot(c.l1_slot));
                 json!({ "length": s.chain_length, "locked": k.locked(), "slot": s.global_slot, "slot_now": slot, "epoch": s.epoch, "min_window_density": s.min_window_density,

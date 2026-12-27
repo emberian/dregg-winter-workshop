@@ -1891,6 +1891,32 @@ fn a_sequencer_whose_disk_is_full_keeps_the_batch_that_is_locked() {
     s.until("the payment and the deposit on L1", 60_000, |s| s.vault().seq >= from + 2);
 }
 
+/// A member whose disk is full votes for nothing and signs nothing, and says why it is not ready. The others go on, and it does too when there is room again.
+#[test]
+fn a_member_whose_disk_is_full_signs_nothing_and_says_so() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 7, 0, None);
+    s.until("a batch, and nothing after it", 60_000, |s| s.vault().seq >= 1 && s.vault().inbox == s.vault().deposits_total_count);
+    s.run(3_000);
+    let (m, from) = (PeerId::Committee(3), s.vault().seq);
+    let votes = |s: &Sim, from: u64| s.audit.votes.iter().filter(|v| v.signed.member == 3 && v.ballot.lane.seq >= from).count();
+    let signed = |s: &Sim, from: u64| s.audit.headers.keys().any(|(i, seq)| *i == 3 && *seq >= from);
+    let disk = |s: &Sim| s.nodes[&m].as_ref().unwrap().status()["disk_error"].as_str().map(String::from);
+    assert!(disk(&s).is_none());
+    s.nodes.get_mut(&m).unwrap().as_mut().unwrap().wal.refuse(true);
+    let a = s.pay(&user(0), [0xA0; 32], SOL, 0);
+    s.submit(a);
+    s.until("a batch without the fourth", 60_000, |s| s.vault().seq > from);
+    assert!(votes(&s, from) == 0 && !signed(&s, from), "a signature that its log does not have");
+    assert!(disk(&s).is_some(), "it does not say why it is silent");
+    s.nodes.get_mut(&m).unwrap().as_mut().unwrap().wal.refuse(false);
+    let next = s.vault().seq;
+    let a = s.pay(&user(1), [0xA1; 32], SOL, 0);
+    s.submit(a);
+    s.until("a batch, and a vote of the fourth", 60_000, |s| s.vault().seq > next && votes(s, next) > 0);
+    assert!(disk(&s).is_none());
+}
+
 // --- What a member that was away does not know ---
 
 /// A treasury's circuit is admitted while a member is down. When it is back, another is down, and the quorum for the treasury's payment is

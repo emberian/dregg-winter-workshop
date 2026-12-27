@@ -1980,6 +1980,29 @@ fn whoever_was_away_asks_for_each_batch_a_few_times() {
     assert!(bodies <= 3 * n && chain <= 6 * n && read <= 2 * n + 4, "{n} batches: {bodies} questions for them, {chain} for the chain, and {read} read");
 }
 
+/// A producer whose disk is full signs no block, says why, and answers who waits for its block with the next: it makes blocks again when there is room.
+#[test]
+fn a_producer_whose_disk_is_full_signs_no_block_and_says_so() {
+    let mut s = Sim::of(1_024);
+    s.until("a batch", 60_000, |s| s.settled() >= 1);
+    let (p, me) = (PeerId::Producer(0), key(&s, 0));
+    let made = |s: &Sim| s.proposed.values().filter(|b| b.contains_key(&me)).count();
+    let disk = |s: &Sim| s.producer(0).status()["disk_error"].as_str().map(String::from);
+    assert!(disk(&s).is_none());
+    // Nothing can be written beside the slot that it signed last.
+    let beside = s.dir.path().join(format!("{p:?}")).join("blocks/new-signed");
+    std::fs::create_dir(&beside).unwrap();
+    s.run(500);
+    let before = made(&s);
+    s.until("a slot that it wins and cannot write down", 400_000, |s| disk(s).is_some());
+    s.run(5_000);
+    assert_eq!(made(&s), before, "a block of a slot that its disk does not know of");
+    std::fs::remove_dir(&beside).unwrap();
+    s.until("a block of it", 400_000, |s| made(s) > before && disk(s).is_none());
+    s.until("one chain", 100_000, Sim::agree);
+    check_chain(&s);
+}
+
 /// Whoever was away asks one producer for the batches that it lacks. Whichever that is has them, whoever made them, and after it started again too.
 #[test]
 fn every_producer_has_the_batches_of_the_others() {

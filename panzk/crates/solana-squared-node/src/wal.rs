@@ -785,6 +785,8 @@ pub struct Wal {
     truncated_torn_bytes: u64,
     /// See [`WalError::Unsure`].
     unsure: bool,
+    /// Why the last write did not get to the disk.
+    trouble: Option<String>,
     /// Where it fails, for tests.
     fails: Vec<Point>,
     /// Held locked while the log is open.
@@ -848,7 +850,7 @@ impl Wal {
                 next_seq: expected_seq,
                 truncated_torn_bytes,
                 unsure: false,
-                fails: vec![],
+                trouble: None, fails: vec![],
                 _held: held,
             },
             records,
@@ -894,6 +896,23 @@ impl Wal {
 
     /// Append `record` and immediately `fsync` to stable storage before returning its frame sequence number.
     pub fn append(&mut self, record: &WalRecord) -> Result<u64, WalError> {
+        let r = self.append_now(record);
+        self.trouble = r.as_ref().err().map(|e| e.to_string());
+        r
+    }
+
+    /// Why nothing gets into this log now, and so nothing is signed: its last write failed.
+    pub fn trouble(&self) -> Option<&str> {
+        self.trouble.as_deref()
+    }
+
+    /// Whether each write fails from here on, as on a full disk: for tests.
+    #[doc(hidden)]
+    pub fn refuse(&mut self, on: bool) {
+        self.fails = if on { vec![Point::Appended] } else { vec![] };
+    }
+
+    fn append_now(&mut self, record: &WalRecord) -> Result<u64, WalError> {
         if self.unsure {
             return Err(WalError::Unsure);
         }
@@ -916,6 +935,12 @@ impl Wal {
 
     /// Atomically compact the WAL into `retained` records via temp-file write + `fsync` + atomic `rename` + dir `fsync`.
     pub fn compact(&mut self, retained: &[WalRecord]) -> Result<(), WalError> {
+        let r = self.compact_now(retained);
+        self.trouble = r.as_ref().err().map(|e| e.to_string());
+        r
+    }
+
+    fn compact_now(&mut self, retained: &[WalRecord]) -> Result<(), WalError> {
         if self.unsure {
             return Err(WalError::Unsure);
         }

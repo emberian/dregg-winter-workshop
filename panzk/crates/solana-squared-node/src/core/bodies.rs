@@ -78,13 +78,15 @@ const NEAR: u64 = 4;
 pub struct Bodies {
     dir: PathBuf,
     of: BTreeMap<Digest, (u64, Option<Body>)>,
+    /// Why the last body is not on the disk.
+    pub(super) trouble: Option<String>,
 }
 
 impl Bodies {
     pub fn open(dir: PathBuf) -> Result<Self, String> {
         let bad = |e: std::io::Error| format!("{}: {e}", dir.display());
         std::fs::create_dir_all(&dir).map_err(bad)?;
-        let mut all = Bodies { dir: dir.clone(), of: BTreeMap::new() };
+        let mut all = Bodies { dir: dir.clone(), of: BTreeMap::new(), trouble: None };
         for e in std::fs::read_dir(&dir).map_err(bad)? {
             let at = e.map_err(bad)?.path();
             // One that does not read was being written when the node went down. The others have it.
@@ -121,7 +123,9 @@ impl Bodies {
             return Ok(());
         }
         let (new, to) = (self.dir.join("new"), self.file(&root));
-        replace(&to, &new, &b.to_bytes()).map_err(|e| format!("{}: {e}", to.display()))?;
+        let r = replace(&to, &new, &b.to_bytes()).map_err(|e| format!("{}: {e}", to.display()));
+        self.trouble = r.as_ref().err().cloned();
+        r?;
         self.hold(root, b);
         Ok(())
     }

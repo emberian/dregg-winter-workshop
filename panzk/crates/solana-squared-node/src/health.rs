@@ -166,6 +166,10 @@ pub const LACKS: &str = "it does not have";
 pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
     let mut why: Vec<String> = l1.trouble().into_iter().collect();
     let vault = &status["vault"];
+    // It signs nothing that the disk does not have first. Without this line it would only be silent.
+    if let Some(e) = status["disk_error"].as_str() {
+        why.push(format!("its disk does not take what this node writes, and it signs nothing that is not there first: {e}"));
+    }
     // In a frozen vault a light client shows accounts, and a watchtower has done its work: the others have none.
     if vault["frozen"] == true && !matches!(role, RoleKind::LightClient | RoleKind::Watchtower) {
         why.push("the vault is frozen: this network has ended".into());
@@ -236,6 +240,7 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("wal_records", false, "Records in the write-ahead log since it was last cut", "/wal_records"),
     ("wal_bytes", false, "Size of the write-ahead log", "/wal_bytes"),
     ("disk_free_bytes", false, "What may still be written to the disk that the node's directory is on", "/disk/free_bytes"),
+    ("disk_refuses", false, "1 when the node's last write failed: it signs nothing until one succeeds", "/disk_refuses"),
     ("next_seq", false, "Number of the batch that takes what is sent now", "/next_seq"),
     ("batches_unsettled", false, "Batches sequenced and not settled on L1", "/unsettled"),
     ("batch_standing_milliseconds", false, "How long the first unsettled batch has waited since one settled; absent when there is none", "/standing/for_ms"),
@@ -305,6 +310,9 @@ mod tests {
         l1.begins("SettleBatch");
         assert!(unready(RoleKind::Sequencer, &l1, &good).is_empty());
         assert_eq!(unready(RoleKind::Sequencer, &l1, &status(true, true, true)).len(), 1);
+        let mut full = good.clone();
+        full["disk_error"] = json!("No space left on device");
+        assert!(matches!(&unready(RoleKind::Committee, &l1, &full)[..], [e] if e.contains("its disk") && e.contains("No space")));
         assert!(unready(RoleKind::LightClient, &l1, &status(true, true, true)).is_empty(), "a light client serves those who leave");
         assert!(unready(RoleKind::LightClient, &l1, &status(true, false, true))[0].contains("batch 3"));
         assert!(unready(RoleKind::Watchtower, &l1, &status(false, true, false))[0].contains("owes"));
