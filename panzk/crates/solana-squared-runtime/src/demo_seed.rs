@@ -37,7 +37,7 @@ use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
-use panzk_zkvm::solana_squared::agent::{Agent, Brain, Mind, Move, Terms};
+use panzk_zkvm::solana_squared::agent::{Agent, Beacon, Brain, Mind, Move, Terms};
 use panzk_zkvm::solana_squared::bounty::{Contract, Ratchets, Terms as BountyTerms, circuit_name};
 use panzk_zkvm::solana_squared::credentials::{
     Credential, CredentialPolicy, admission_for_spend,
@@ -235,7 +235,7 @@ pub struct BountySeedReport {
 /// Deterministic terms for the default demo keyless `SovereignAgent` (`Brain::letters()`).
 /// Matches `journey::seed_agent` so `localnet up`, `agent seed`, and `seed-demo` converge on the
 /// exact same keyless agent address.
-pub fn demo_agent_terms(lamports: u64) -> Terms {
+pub fn demo_agent_terms(lamports: u64, beacon: Beacon) -> Terms {
     Terms {
         least: 5_000,
         reserve: lamports / 2,
@@ -249,6 +249,7 @@ pub fn demo_agent_terms(lamports: u64) -> Terms {
         asset_caps: vec![],
         soon_vks: vec![],
         asks: None,
+        beacon,
     }
 }
 
@@ -673,20 +674,22 @@ impl Seeder {
                 reason: Some("--no-agent passed".into()),
             });
         }
-        if network["agents"] != true || self.m.producers.is_none() {
+        if network["agents"] != Value::Bool(true) {
             return Ok(AgentSeedReport {
                 status: "skipped_unsupported".into(),
                 address: None,
                 treasury: 0,
                 reserve: 0,
                 epoch_cap: 0,
-                reason: Some("network does not advertise agents (requires multi-producer block draws and agent support)".into()),
+                reason: Some("network does not advertise agents (it names no beacon, or no proof of agents' moves)".into()),
             });
         }
 
-        let terms = demo_agent_terms(lamports);
-        let mind = Mind::Vk(Brain::letters().digest());
-        let key = crate::agent::home(&terms, &mind, 0);
+        let (beacon, shape) = crate::agent::network_names(&network)?;
+        let terms = demo_agent_terms(lamports, beacon);
+        // Where proofs show an agent's moves its mind is a reflex ([`panzk_zkvm::solana_squared::agent::book::provable`]).
+        let mind = if shape.is_some() { crate::agent::answers(256, u64::MAX) } else { Mind::Vk(Brain::letters().digest()) };
+        let key = crate::agent::home(&terms, &mind, 0, shape);
         let address = hex::encode(address_of(&key));
 
         let find_agent = || -> Result<Option<Value>, String> {
@@ -1653,15 +1656,16 @@ mod tests {
 
     #[test]
     fn demo_agent_terms_fit_and_suit_letters_brain() {
-        let terms = demo_agent_terms(DEFAULT_AGENT_LAMPORTS);
+        let beacon = Beacon { depth: 9, roots: vec![[1, 2, 3, 4]] };
+        let terms = demo_agent_terms(DEFAULT_AGENT_LAMPORTS, beacon.clone());
         assert!(terms.fits());
         let mind = Mind::Vk(Brain::letters().digest());
         assert!(terms.suits(&mind));
         assert_eq!(terms.reserve, DEFAULT_AGENT_LAMPORTS / 2);
         assert_eq!(terms.epoch_cap, DEFAULT_AGENT_LAMPORTS / 20);
         // Deterministic address matches journey::seed_agent's key derivation.
-        let addr_a = crate::agent::home(&terms, &mind, 0);
-        let addr_b = crate::agent::home(&demo_agent_terms(DEFAULT_AGENT_LAMPORTS), &mind, 0);
+        let addr_a = crate::agent::home(&terms, &mind, 0, None);
+        let addr_b = crate::agent::home(&demo_agent_terms(DEFAULT_AGENT_LAMPORTS, beacon), &mind, 0, None);
         assert_eq!(addr_a, addr_b);
     }
 

@@ -62,7 +62,7 @@ use panzk_zkvm::solana_squared::dark_ladder::vault_commitment;
 use panzk_zkvm::solana_squared::economics::Usage;
 use panzk_zkvm::solana_squared::economics::{Prices, sealed_fee, trace_bits};
 use panzk_zkvm::solana_squared::evm_vk_account::{self, EvmAccountLeg, EvmProof, Vault as EvmVault};
-use panzk_zkvm::solana_squared::evidence::OpenDoor;
+use panzk_zkvm::solana_squared::evidence::{OpenDoor, agent_vk};
 use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Exit, Proof, StepChain, StepProof, VkDesc, World, ledger_accounts, message_accounts};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::fission_child;
@@ -208,8 +208,6 @@ pub struct Env {
     /// Whether the members vote for stake.
     pub(crate) stakers: bool,
     pub world: World,
-    /// The draw of the block before the batch that is being made, where the network has blocks and this node has that one.
-    pub drawn: Option<Root>,
     /// The Solana programs that run here, if any do.
     pub solana: Option<Chain>,
     pub pool: Option<PoolEnv>,
@@ -322,6 +320,7 @@ impl Env {
             d.bound = None;
         }
         env.bound_names = None;
+        env.world.agents.shape = None;
         env
     }
 
@@ -369,6 +368,8 @@ impl Env {
                 }
             }
         }
+        m.takes_agents()?;
+        world.agents.shape = m.agent_shape()?;
         if world.market.is_some() && !m.execution.takes_roots() {
             return Err("a pool whose orders the proof of a batch takes in, on a network whose vault takes no such proof".into());
         }
@@ -398,7 +399,6 @@ impl Env {
             seated: Seated::of(m)?,
             stakers: m.producers.is_some(),
             world,
-            drawn: None,
             solana,
             doors: match &m.genesis_credentials {
                 Some(c) => {
@@ -975,13 +975,11 @@ impl Held {
     }
 }
 
-/// An agent without a key, as the ledger has it, and the draw that its episode waited for once the block with it is there. The draw is kept with it, so a node that comes
-/// late and does not have that block can check the episode. No commitment of the ledger has it, and [`DeskState::made`] does.
+/// An agent without a key, as the ledger has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentKept {
     pub terms: agent::Terms,
     pub agent: Agent,
-    pub draw: Option<Root>,
     /// The last episode that was made.
     pub last: Option<Episode>,
 }
@@ -2065,7 +2063,7 @@ impl DeskState {
             return Err("an account with a verifier is not the ledger's".into());
         }
         let is = |(k, a): (&Root, &AgentKept)| {
-            self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&short(&a.terms.digest())) && v.commitment == wide(&short(&a.agent.commitment())))
+            self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&short(&agent_vk(&a.terms, env.world.agents.shape))) && v.commitment == wide(&short(&a.agent.commitment())))
         };
         if !self.agents.iter().all(is) {
             return Err("an agent is not the ledger's".into());
@@ -2091,7 +2089,7 @@ impl DeskState {
         self.doors.as_ref().zip(env.doors.as_ref()).map_or(vec![], |(d, e)| d.open(e))
     }
 
-    /// Whoever checks legs of Ethereum-state accounts has their circuits, and the doors as they are now beside those that were open before in this batch ([`draws`]). Its claims are checked once more when it is
+    /// Whoever checks legs of Ethereum-state accounts has their circuits, and the doors as they are now beside those that were open before in this batch ([`knows`]). Its claims are checked once more when it is
     /// whole, and the issuer may have spoken after the first of them. An action itself is held to the doors of its moment ([`Work::act`]).
     fn shown_to(&self, env: &mut Env) {
         for (k, c) in &self.evm_circuits {
@@ -2308,7 +2306,6 @@ impl DeskState {
             w.root(k);
             w.bytes(&a.terms.to_bytes());
             w.bytes(&a.agent.to_bytes());
-            w.opt(a.draw.as_ref(), |w, d| w.root(d));
             w.opt(a.last.as_ref(), |w, e| w.bytes(&e.to_bytes()));
         }
         w.u32(self.brains.len() as u32);
@@ -2496,7 +2493,7 @@ impl DeskState {
             let admitted = (0..r.u32()?).map(|_| Some((r.fixed()?, r.fixed()?))).collect::<Option<_>>()?;
             let agent = |r: &mut BinReader<'_>| {
                 let (terms, agent) = (agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?, Agent::from_bytes(r.slice(MOST_AGENT)?)?);
-                Some(AgentKept { terms, agent, draw: r.opt(BinReader::root)?, last: r.opt(|r| Episode::from_bytes(r.slice(MOST_AGENT)?))? })
+                Some(AgentKept { terms, agent, last: r.opt(|r| Episode::from_bytes(r.slice(MOST_AGENT)?))? })
             };
             let agents = (0..r.u32()?).map(|_| Some((r.root()?, agent(&mut r)?))).collect::<Option<_>>()?;
             let brain = |r: &mut BinReader<'_>| Brain::load(r.vec(agent::brain::MOST_BRAIN)?, r.vec(agent::brain::MOST_BRAIN)?).ok().map(|b| (b.digest(), Arc::new(b)));
@@ -4399,18 +4396,34 @@ impl Work {
             }
             MempoolAction::AgentCreate { terms_hex, mind_hex, number, brain } => {
                 let terms = agent::Terms::from_bytes(&unhex("an agent's terms", terms_hex)?).filter(agent::Terms::fits).ok_or("not an agent's terms")?;
+                if !terms.beacon.takes_cut(self.state.tip.slot) {
+                    return Err("the agent's beacon has already reached its last slot".into());
+                }
                 let first = Agent::new(Mind::from_bytes(&unhex("a mind", mind_hex)?).ok_or("not a mind")?);
                 if !terms.suits(&first.mind) {
                     return Err("terms under which a brain cannot read every letter, or nobody has the time to prove what it says".into());
                 }
                 self.keep_brain(brain.as_ref(), &first.mind)?;
                 self.has_brain(env, &first.mind)?;
-                let (desc, floor) = (VkDesc::Agent(terms.clone(), first.mind.clone()), short(&terms.floor_digest()));
+                let shape = env.world.agents.shape;
+                if env.claimless && shape.is_none() {
+                    return Err("this network settles by proofs, and its manifest names no proof of an agent's moves".into());
+                }
+                let desc = VkDesc::Agent(terms.clone(), first.mind.clone(), shape);
                 let vk = vk_of(&desc);
                 self.register(vk);
-                let key = self.batch.create(vk, Some(floor), short(&first.commitment()), *number).map_err(why)?;
-                self.proofs.push(Some(Proof::Floor { desc, admission: None }));
-                self.state.agents.insert(key, AgentKept { terms, agent: first, draw: None, last: None });
+                // The key of an agent whose moves proofs show takes no other leg, so it needs no floor, which only a committee could check.
+                let floor = if shape.is_some() {
+                    agent::book::provable(&terms, &first.mind)?;
+                    None
+                } else {
+                    Some(short(&terms.floor_digest()))
+                };
+                let key = self.batch.create(vk, floor, short(&first.commitment()), *number).map_err(why)?;
+                if floor.is_some() {
+                    self.proofs.push(Some(Proof::Floor { desc, admission: None }));
+                }
+                self.state.agents.insert(key, AgentKept { terms, agent: first, last: None });
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
             MempoolAction::AgentMove { address_hex, what, number, with } => self.agent(env, key_of(&decode_hex_exact("address_hex", address_hex)?), what, *number, with.as_ref()),
@@ -4899,12 +4912,12 @@ impl Work {
         let action = match what {
             AgentAct::Mail { words, fee } => Move::Mail(Letter { sender: party()?, words: words.clone(), fee: *fee }),
             AgentAct::Fund { lamports } => Move::Fund { from: party()?, lamports: *lamports },
-            // After a cut no batch is made without the draw of the block that follows it, and one operator draws none: such a network would stand still for good.
-            AgentAct::Cut if !env.stakers => return Err("an agent's episode waits for the draw of a block, and this network's blocks have none: that takes producers".into()),
             AgentAct::Cut => Move::Cut,
-            AgentAct::Crank { shown_hex } => {
+            AgentAct::Crank { opening_hex, shown_hex } => {
+                let opening = opening_hex.as_deref().ok_or("an episode needs the secrets of the slot after the cut, and this has none")?;
+                let opening = agent::Opening::from_bytes(&unhex("the secrets of a slot", opening)?).ok_or("not the secrets of a slot")?;
                 let shown = shown_hex.as_deref().map(|h| Shown::from_bytes(&unhex("a thought", h)?).ok_or_else(|| "not a brain's thought".to_string())).transpose()?;
-                Move::Crank { keeper: party()?, shown }
+                Move::Crank { keeper: party()?, opening, shown }
             }
             AgentAct::Pass => Move::Pass,
             AgentAct::Fulfil { receipt_hex } => Move::Fulfil { keeper: party()?, receipt: Receipt(unhex("a receipt", receipt_hex)?) },
@@ -4915,6 +4928,9 @@ impl Work {
             AgentAct::CollectAsset { place } | AgentAct::CollectAssetInto { place, .. } => Move::CollectAsset { place: *place },
             AgentAct::LapseAsset { place } => Move::LapseAsset { place: *place },
             AgentAct::Improve { brain, certificate_hex, finder_hex, least } => {
+                if env.proved {
+                    return Err("a proof-settled network refuses Mind::Vk BrainAsks improvement offers (SovereignBook proves Mind::Reflex moves only; SLPASS01 verification is not yet in-book)".into());
+                }
                 let parts = agent::Parts::of(&unhex("a circuit", &brain.slbc_hex)?, &unhex("a run order", &brain.slrn_hex)?);
                 let (certificate, finder) = (unhex("a certificate", certificate_hex)?, decode_hex_exact("finder_hex", finder_hex)?);
                 if parts.slbc.0.len() + parts.slrn.0.len() + certificate.len() > MOST_AGENT / 2 {
@@ -4993,10 +5009,10 @@ impl Work {
         let (after, gain, made) = kept.agent.step_told(&kept.terms, &wide(&key), slot, &env.world.agents, &action)?;
         let gain = i64::try_from(gain).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
         let leg = StepLeg { key, commitment: short(&after.commitment()), moves: crate::agent::moves_of(gain, &action.gains(&kept.agent))?, auth: Auth::Claimed };
-        kept.draw = kept.draw.filter(|_| after.cut.is_some());
         kept.last = made.or(kept.last.take());
         let before = std::mem::replace(&mut kept.agent, after);
-        Ok((leg, Proof::Agent(Box::new(AgentLeg { terms: kept.terms.clone(), before, action, number, receiver }))))
+        let made = Box::new(AgentLeg { terms: kept.terms.clone(), before, action, number, receiver });
+        Ok((leg, if env.world.agents.shape.is_some() { Proof::ProvedAgent(made) } else { Proof::Agent(made) }))
     }
 
     /// Register a key that may be there already. An account under one that is not is refused when it is made.
@@ -5335,30 +5351,14 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
     }
 }
 
-/// The agents whose episodes wait for the draw of the last block have it from now on. The block's batch was the ledger's slot `state.ledger.slot`.
-fn draws(env: &mut Env, state: &mut DeskState) -> Result<(), String> {
-    /// Draws that a node remembers, for batches whose legs are still to be checked.
-    const DRAWS: usize = 1 << 12;
-    let last = state.ledger.slot;
-    for a in state.agents.values_mut() {
-        let Some(c) = &a.agent.cut else { continue };
-        if c.slot + 1 == last {
-            a.draw = Some(env.drawn.ok_or("an agent waits for a block's draw, which this node does not have")?);
-        }
-        if let Some(d) = &a.draw {
-            env.world.agents.draws.insert(c.slot + 1, wide(d));
-        }
-    }
-    while env.world.agents.draws.len() > DRAWS {
-        env.world.agents.draws.pop_first();
-    }
+/// Whoever checks what is done after `state` has what everybody has beside it.
+fn knows(env: &mut Env, state: &DeskState) {
     // What this node remembers beside the state is not everybody's: a circuit of a draft that came to nothing, or a brain that the ledger let go of. An action that only such a node takes would be in its batch
     // and in nobody else's.
     env.world.agents.brains = state.brains.clone();
     env.world.evm_circuits = state.evm_circuits.clone();
     env.world.doors.clear();
     state.shown_to(env);
-    Ok(())
 }
 
 static DRAFT_RUNS_BEGUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -5392,7 +5392,7 @@ impl Draft {
         }
         let mut state = state.clone();
         state.records = BatchNotes::default();
-        draws(env, &mut state)?;
+        knows(env, &state);
         if let Some(m) = &mut state.markets {
             crate::claims::follow(env, m, &state.contracts, &state.ledger)?;
         }
@@ -6840,11 +6840,9 @@ impl Assembled {
     /// [`DeskState::to_bytes`] directly on every `every`th checkpoint batch without building redundant `Parts::of` Merkle trees.
     pub fn replays(&self, env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], every: NonZeroU64) -> Result<(), String> {
         let read = PublicPart::from_bytes(&public.to_bytes())?;
-        let drawn = std::mem::replace(&mut env.drawn, self.script.drawn);
         let had = std::mem::replace(env.checks.get_mut(), Checks::Noted(vec![]));
         let made = env.with_tables(&read, |env| run(env, pre, &read, blind, false, None, &Idle::default()));
         let Checks::Noted(checks) = std::mem::replace(env.checks.get_mut(), had) else { unreachable!("they are noted") };
-        env.drawn = drawn;
         let made = made.map_err(|e| format!("member replay failed: {e}"))?;
         if made.flow_owed != self.flow_owed {
             return Err("member replay disagreed on flow clearing".into());
@@ -6860,7 +6858,7 @@ impl Assembled {
             return Err("member replay recorded different proof checks".into());
         }
         let (public_bytes, _) = made.idle.script(&read, made.flow.as_ref())?;
-        let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: self.script.drawn, checks, epoch_openings: made.epoch_openings };
+        let script = Script { public: public_bytes, opened: blind.to_vec(), checks, epoch_openings: made.epoch_openings };
         let next = after(env, pre, &read, made.state, &header, &script, made.flow.as_ref(), &made.idle);
         let signed = After::of(&self.after, NonZeroU64::MAX).0;
         let whole = self.after.seq.is_multiple_of(every.get()).then(|| self.after.to_bytes());
@@ -7003,7 +7001,7 @@ pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
     let (public_bytes, original_inputs) = made.idle.script(public, made.flow.as_ref())?;
     let Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings } = made;
-    let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: env.drawn, checks, epoch_openings };
+    let script = Script { public: public_bytes, opened: blind.to_vec(), checks, epoch_openings };
     let after = after(env, pre, public, state, &header, &script, flow.as_ref(), &idle);
     let known = (!batch.claims().is_empty()).then(|| Known::of(&env.world));
     Ok((Assembled { known, original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, meter, flow_paid, flow_owed }, coded))
@@ -7013,11 +7011,9 @@ pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart
 /// that the committee signed.
 pub fn again(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Result<DeskState, String> {
     let (public, idle) = Idle::read(&script.public)?;
-    let drawn = std::mem::replace(&mut env.drawn, script.drawn);
     *env.checks.get_mut() = Checks::Told(script.checks.iter().copied().collect());
     let made = env.with_tables(&public, |env| run(env, pre, &public, &script.opened, false, Some(&script.epoch_openings), &idle));
     let told = std::mem::take(env.checks.get_mut());
-    env.drawn = drawn;
     let made = made?;
     if !matches!(told, Checks::Told(l) if l.is_empty()) || made.header(pre, h.zoda)? != *h {
         return Err("a script that does not make the batch".into());

@@ -2049,6 +2049,12 @@ impl Server {
             if let Some(key) = path.strip_prefix("/agents/brain/") {
                 return self.asked(RpcRequest::GetAgentBrain { key_hex: key.into() }).await;
             }
+            if let Some(slot) = path.strip_prefix("/agents/beacon/") {
+                return match slot.parse() {
+                    Ok(slot) => self.asked(RpcRequest::GetAgentBeacon { slot }).await,
+                    Err(_) => bad("a slot's number".into()),
+                };
+            }
             if let Some(address) = path.strip_prefix("/light/agent/") {
                 return self.agent(address).await;
             }

@@ -1252,7 +1252,6 @@ impl Seat {
         if !self.lists.counts().contains_key(&seq) { return Ok(vec![]); }
         c.knows_newest();
         let p = self.public_part(public)?;
-        c.know_draw(seq);
         let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|s| s.seq == seq)).cloned();
         if let Err(e) = self.lists.check(&mut c.env, pre.as_deref(), seq, &p) {
             let mut out = vec![super::alert("batch_not_voted", format!("inclusion list for {seq}: {e}"))];
@@ -1315,7 +1314,6 @@ impl Seat {
         if of.sum.is_some() && self.flow.is_none() {
             return Err("this member has no share of the key that the orders are encrypted to".into());
         }
-        c.know_draw(seq);
         // A block that is on this member's chain was run before it came there ([`Common::runs`]), or a quorum has prevoted it.
         let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq)).filter(|_| c.chain.is_none()).cloned();
         if let Some(pre) = pre.as_deref() {
@@ -1755,7 +1753,6 @@ impl Seat {
         };
         let blind = slots::unsealed(&batch, opened, slotted);
         c.keep_course(seq, super::standing::Course::of(&batch.root(), &blind));
-        c.know_draw(seq);
         let (made, coded) = crate::book::assemble_coded(&mut c.env, &pre, &public, &blind, false)?;
         if made.flow_owed {
             return Err("a batch whose orders were opened and are not paid as their sum clears".into());

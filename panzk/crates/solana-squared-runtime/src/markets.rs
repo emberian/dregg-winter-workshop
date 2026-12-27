@@ -1107,7 +1107,7 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
         // Written by `write_claim_proof` itself, or in the batch of no network. A new kind of proof does not compile until it is written there, here, or named among these: a batch with one
         // that has no form would be the last.
         Proof::Solana(_) | Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::Instance(_) | Proof::Step(_) | Proof::Floor { .. } | Proof::PqSigned { .. } | Proof::PqStripped { .. }
-        | Proof::WalletAuthority(_) | Proof::GuardedWallet(_) | Proof::WalletBook(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
+        | Proof::WalletAuthority(_) | Proof::GuardedWallet(_) | Proof::WalletBook(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::ProvedAgent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
         | Proof::Shielded(_) | Proof::HidingShielded(_) | Proof::NoteBox(_) | Proof::ReverseOrder(_) | Proof::Collection(_) | Proof::Child(_) | Proof::ProvedPool(_) | Proof::Ordered(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_) | Proof::KernelFloor(_) | Proof::Mosaic(_) | Proof::Proven(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_)
         | Proof::ClmmRange(_) | Proof::EvmAccount(_) | Proof::AgileFirst(_) | Proof::Agile(_) | Proof::Stuck(_) => return false,
     }

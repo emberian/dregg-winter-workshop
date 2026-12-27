@@ -50,12 +50,6 @@ mod wish;
 
 pub use roots::Task;
 
-// An agent that cuts an episode uses this very block's draw in the next
-// batch. A public schedule marker cannot serve as that draw.
-fn needs_draw(items: &[crate::book::PublicItem]) -> bool {
-    items.iter().any(|i| matches!(i.action, crate::wire::MempoolAction::AgentMove { what: crate::wire::AgentAct::Cut, .. }))
-}
-
 use dsig_solana_wire::samasika::{Tip, drawn_with, epoch_of};
 use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::BinZkProfile;
@@ -100,7 +94,7 @@ use crate::anchor::Sealers;
 use venue_modes::ProofMode;
 use crate::book::{DeskState, Env, PublicPart, Seats, accounts_of, flows_of, unhex};
 use panzk_zkvm::ratchet_floor::Measure;
-use panzk_zkvm::solana_squared::{agile, bounty};
+use panzk_zkvm::solana_squared::{agent, agile, bounty};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key};
 use crate::inputs::{Shows, check_columns, sealed_part};
@@ -727,6 +721,8 @@ struct Common {
     windows: slots::windows::Windows,
     /// Its tickets that are used once, in a network that has them.
     tickets: Option<Arc<Tickets>>,
+    /// The draws of agents' episodes, as far as members gave them out.
+    beacon: crate::beacon::Beacon,
     /// The chain of blocks, in a network of many producers.
     chain: Option<Chain>,
     /// The batches of its blocks, in the nodes that vote on them or follow them, and when this one last asked for one that it lacks.
@@ -804,10 +800,34 @@ impl Common {
         self.manifest.operator_pubkey()
     }
 
-    /// Know the draw of the block before batch `seq`, which is to be made.
-    fn know_draw(&mut self, seq: u64) {
-        let last = self.chain.as_ref().and_then(|k| k.header_before(seq).ok());
-        self.env.drawn = last.map(|h| h.summary.last_vrf_out);
+    /// Give out the secrets of settled slots that agents' episodes wait for, where this node is a member that has some ([`crate::beacon`]).
+    fn give_secrets(&mut self) -> Effects {
+        let (s, now_ms, again_ms) = (self.state(), self.now_ms, 8 * self.retry_ms());
+        let settled = s.ledger.slot;
+        let waited: BTreeSet<u64> = s.agents.values().filter(|a| a.terms.beacon == *self.beacon.terms()).filter_map(|a| {
+            a.agent.cut.as_ref().filter(|c| settled <= c.slot + a.terms.lapse).map(|c| c.slot + 1)
+        }).collect();
+        let given = self.beacon.due(waited.into_iter(), settled, now_ms, again_ms);
+        let mut out = vec![];
+        for (slot, own) in given {
+            let secrets_hex = own.into_iter().map(|(j, x)| (j, hex::encode(agent::Opening(vec![x]).to_bytes()))).collect();
+            let m = WireMsg::AgentSecrets { slot, secrets_hex };
+            out.push(if self.chain.is_some() { to_all(BroadcastTarget::AllProducers, m.clone()) } else { send(PeerId::Sequencer, m.clone()) });
+            out.push(to_all(BroadcastTarget::AllLightClients, m));
+        }
+        out
+    }
+
+    fn take_secrets(&mut self, slot: u64, secrets_hex: &[(u32, String)]) -> Result<(), String> {
+        // Nobody asks for a slot that is not settled here, or soon will be: a member may be a few batches ahead.
+        if slot > self.state().ledger.slot + SECRETS_AHEAD || secrets_hex.len() > agent::beacon::MOST_ROOTS {
+            return Err("secrets of a slot that is far off".into());
+        }
+        for (j, x) in secrets_hex {
+            let mut one = agent::Opening::from_bytes(&hex::decode(x).map_err(why)?).filter(|o| o.0.len() == 1).ok_or("not a secret")?;
+            self.beacon.take(slot, *j, one.0.remove(0))?;
+        }
+        Ok(())
     }
 
     /// Who makes batches here.
@@ -1521,7 +1541,6 @@ impl Common {
     fn runs(&mut self, b: &Block) -> Result<Option<Vec<crate::book::Admission>>, String> {
         let Some(pre) = self.state_before(b.seq) else { return Ok(None) };
         let public = self.bodies.as_ref().and_then(|all| all.get(&b.batch)).map(|x| PublicPart::from_bytes(&x.public)).ok_or("its batch is not here")??;
-        self.know_draw(b.seq);
         committee::check_unopened(&mut self.env, &pre, &public).map(Some)
     }
 
@@ -1583,9 +1602,6 @@ impl Common {
     /// The same but for what L1 says, which the batch needs.
     fn reading(&self, b: &Block, body: &Body) -> Result<Needs, String> {
         let said = PublicPart::from_bytes(&body.public)?;
-        if b.fast_view.is_some() && needs_draw(&said.items) {
-            return Err("an agent cut needs the private lottery".into());
-        }
         // The slot in the public part is the one that the header on L1 will have.
         if !b.names(&body.blind) || b.public != PublicPart::digest(&body.public) || said.slot != b.slot() {
             return Err("the block of another batch".into());
@@ -2187,8 +2203,8 @@ impl Common {
             "flowReserve": s.notes.as_ref().map(|n| n.reserve().map(dec)), "ledgerFees": dec(s.ledger.fees),
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
-            "brains": s.agents.iter().filter_map(|(k, a)| crate::agent::brain_offered(k, a, &s.brains, s.ledger.slot + 1)).collect::<Vec<_>>(),
-            "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
+            "brains": if self.env.proved { Vec::new() } else { s.agents.iter().filter_map(|(k, a)| crate::agent::brain_offered(k, a, &s.brains, s.ledger.slot + 1)).collect::<Vec<_>>() },
+            "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1, &self.beacon)).collect::<Vec<_>>(),
             "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "proofMode": ProofMode::pool(&self.env), "l1Proved": self.env.proved, "lamports": dec(p.lamports), "tokens": dec(p.tokens), "fees": dec(p.fees), "withheld": dec(p.withheld), "feeParts": dec(k.amm.terms.fee.parts) })),
             // The pool that takes orders signed with one-time keys: its account, which an order names, and its reserves.
             "provedPool": self.env.pool.as_ref().and_then(|p| p.proved.as_ref()).zip(s.proved_pool).map(|(e, p)| {
@@ -2399,6 +2415,9 @@ impl Role {
     }
 }
 
+/// Slots after the last settled one here whose secrets a node takes: a member may be so far ahead of it.
+const SECRETS_AHEAD: u64 = 64;
+
 /// Whether two messages ask to have the same proofs checked.
 fn is_same(a: &NodeIn, b: &NodeIn) -> bool {
     use WireMsg::{CertifySettledBatch as Certify, ProposeBlind as Proposed, RequestTicketRelease as Locked, SubmitProverOutput as Submit};
@@ -2456,6 +2475,7 @@ impl NodeCore {
             env.proved = false;
             env.venues = false;
             env.room = None;
+            env.world.agents.shape = None;
         })
     }
 
@@ -2520,6 +2540,10 @@ impl NodeCore {
             tibe,
             windows: Default::default(),
             tickets: Tickets::of(manifest)?.map(Arc::new),
+            beacon: {
+                let seeds = cfg.member_master_seed_file.as_ref().filter(|_| cfg.role == RoleKind::Committee).map(|p| p.with_added_extension(crate::beacon::FILE));
+                crate::beacon::Beacon::open(manifest.agent_beacon.as_ref(), seeds.as_deref())?
+            },
             bodies: (manifest.producers.is_some() && matches!(cfg.role, RoleKind::Sequencer | RoleKind::Committee)).then(|| Bodies::open(cfg.wal_dir.join("bodies"))).transpose()?,
             fetched: BTreeMap::new(),
             chain_asked: None,
@@ -2701,6 +2725,7 @@ impl NodeCore {
                     }
                 });
                 out.extend(c.sits());
+                out.extend(c.give_secrets());
                 out.extend(c.keep_windows().unwrap_or_else(|e| vec![alert("slot_windows", e)]));
                 Ok(out)
             }
@@ -2851,6 +2876,7 @@ impl NodeCore {
                 let all: Vec<String> = c.finals.as_ref().map(|f| f.from(first)).unwrap_or_default().iter().map(|c| hex::encode(c.to_bytes())).collect();
                 Ok(if all.is_empty() { vec![] } else { vec![send(from, WireMsg::Statements { certified_hex: all })] })
             }
+            NodeIn::Net { msg: WireMsg::AgentSecrets { slot, secrets_hex }, .. } => c.take_secrets(slot, &secrets_hex).map(|()| vec![]),
             NodeIn::Net { from, msg: WireMsg::FetchStakes { root } } => {
                 let of = c.chain.as_ref().and_then(|k| k.stakes_of(&root));
                 Ok(of.map(|places| send(from, WireMsg::Stakes { places })).into_iter().collect())
@@ -3005,6 +3031,7 @@ impl NodeCore {
             RpcRequest::GetDeskStateSince { leaves, spent, records } => Ok(c.desk_state([leaves, spent, records])),
             RpcRequest::GetNoteHistory { had } => c.note_history(had),
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
+            RpcRequest::GetAgentBeacon { slot } => Ok(c.beacon.shown(slot)),
             RpcRequest::GetAgentBrain { key_hex } => decode_hex_exact("a brain's key", &key_hex).map(|k| crate::agent::brain_shown(c.state(), &k)),
             RpcRequest::GetClaims => Ok(c
                 .state()
@@ -3465,6 +3492,16 @@ fn venue_descriptors() -> Result<[Arc<Descriptor>; 2], String> {
     Ok(read.insert([load(fission_child::CLMM)?, load(fission_child::ORDERBOOK)?]).clone())
 }
 
+/// The shape of the proofs that show agents' moves ([`agent::book`]).
+pub(crate) fn agent_descriptor() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read {
+        return Ok(d.clone());
+    }
+    Ok(read.insert(Arc::new(installed(agent::book::SHAPE)?)).clone())
+}
+
 pub(crate) fn proved_venue_shapes() -> Result<[Root; 2], String> {
     let shapes = venue_descriptors()?.map(|d| d.digest());
     if shapes[0] == shapes[1] { return Err("duplicate venue shapes".into()); }
@@ -3485,7 +3522,7 @@ fn proven_market(pool: &ProvedPool, claim: &Claim) -> Result<closing::ProvenLeg,
 
 /// Whether the proof of a batch takes in what shows a claim, and leaves L1 nothing of it.
 pub(crate) fn is_taken_in(p: &Proof) -> bool {
-    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_))
+    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::ProvedAgent(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_))
 }
 
 /// Those of `proofs`, with the places of the claims they show.
@@ -3499,6 +3536,8 @@ use panzk_zkvm::solana_squared::step::rights_proof::{self, Issue};
 pub(crate) enum Inside<'a> {
     Program(usize, &'a closing::ProgramCall),
     Issue(usize, &'a Issue),
+    /// A move of an agent, which whoever proves the batch proves from what the move is.
+    Agent(usize, &'a agent::AgentLeg),
     /// The leg of a ledger inside, whose claim is at this place.
     Below(usize, &'a ChildLeg),
     /// The leg of a pool, and those of its orders at the places before it.
@@ -3544,6 +3583,7 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
                 all.push(Inside::Issue(at, issue));
                 parts = Issue::CLAIMS - 1;
             }
+            Proof::ProvedAgent(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Agent(at, l)),
             Proof::Proven(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Program(at, l)),
             Proof::Child(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Below(at, l)),
             Proof::ProvedPool(_) => return Err("a pool's leg without its orders".into()),
@@ -3576,6 +3616,16 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     for entry in &inside {
         if let Inside::Program(at, by) = entry {
             by.check_node(&tape.inst, claim(*at)?)?;
+        }
+        if let Inside::Agent(at, leg) = entry {
+            let of = claim(*at)?;
+            let shape = agent_descriptor()?;
+            let key = agent::book::key(&leg.terms, shape.digest());
+            if !matches!(of, Claim::Leg { vk, before, .. } if *vk == key.bound_vk() && *before == leg.before.root()) {
+                return Err("a leg of another account than this agent's".into());
+            }
+            let place = closing::Place::of(&tape.inst, of).ok_or("a claim that is no agent's leg")?;
+            leg.run_in_room(&place)?;
         }
         if let Inside::Traded { first, orders, pool } = entry {
             let last = claim(*first + orders.len())?;
@@ -3656,13 +3706,25 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     // Each closing consumes one remaining program. Retain the relative order of all
     // remaining claims, including those that L1 is shown separately.
     for item in &inside {
-        let Inside::Program(at, by) = item else { continue };
-        if by.requires_first() {
-            continue;
-        }
+        let at = match item {
+            Inside::Program(at, by) if !by.requires_first() => at,
+            Inside::Agent(at, _) => at,
+            _ => continue,
+        };
         let place = left.binary_search(at).map_err(|_| "missing program claim")?;
         let mut closes = vec![Closes::Left; left.len()];
-        closes[place] = Closes::Transmitted(claim(*at)?, by);
+        let agent = if let Inside::Agent(_, leg) = item {
+            let (of, shape, own) = (claim(*at)?, agent_descriptor()?, seed(program_seed));
+            program_seed += 1;
+            Some(on_device(gpu, || leg.prove(&tape.inst, of, (*shape).clone(), own))??)
+        } else {
+            None
+        };
+        closes[place] = match (item, &agent) {
+            (Inside::Program(_, by), _) => Closes::Transmitted(claim(*at)?, by),
+            (_, Some(leg)) => Closes::Bound(claim(*at)?, leg),
+            _ => return Err("an agent's move without its proof".into()),
+        };
         span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
         program_seed += 1;
         left.remove(place);
@@ -3779,6 +3841,11 @@ pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) 
                 return Err("this build's credential door descriptors do not match the network's manifest".into());
             }
             closing::ProgramCall::credential_registry(&[word, act])?;
+        }
+        if let Some(shape) = manifest.agent_shape()?
+            && shape != agent_descriptor()?.digest()
+        {
+            return Err("this build proves an agent's moves in another shape than the network names: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
         }
     }
     Ok(())

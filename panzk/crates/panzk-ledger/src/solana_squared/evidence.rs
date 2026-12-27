@@ -324,8 +324,8 @@ pub enum VkDesc {
     Partition(Box<PartitionKey>),
     /// A cell where providers serve a demand together.
     Dispatch(Box<CellKey>),
-    /// An agent's key names its terms. Admission also shows the mind it begins with.
-    Agent(agent::Terms, agent::Mind),
+    /// An agent's key names its terms. Admission also shows the mind it begins with. Where proofs show its moves, the key is a bound one that names their shape too ([`agent::book::key`]).
+    Agent(agent::Terms, agent::Mind, Option<Root>),
     BasketMarket(Box<MarketKey>),
     /// What a market of baskets holds of one good.
     BasketStore(Store),
@@ -382,7 +382,7 @@ impl VkDesc {
             VkDesc::PayWord(channel) => channel.digest(),
             VkDesc::Partition(key) => key.digest(),
             VkDesc::Dispatch(key) => key.digest(),
-            VkDesc::Agent(terms, _) => terms.digest(),
+            VkDesc::Agent(terms, _, shape) => agent_vk(terms, *shape),
             VkDesc::BasketMarket(key) => key.digest(),
             VkDesc::BasketStore(key) => key.digest(),
             VkDesc::Gate => gate::key_digest(),
@@ -557,6 +557,8 @@ pub enum Proof {
     Dispatch(Box<CellLeg>),
     /// A move of an agent.
     Agent(Box<AgentLeg>),
+    /// The same where proofs show agents' moves: a receiver makes the move and runs the program, and whoever proves the batch proves it ([`agent::book`]).
+    ProvedAgent(Box<AgentLeg>),
     /// A move of a market of baskets.
     BasketMarket(Box<MarketLeg>),
     /// A leg of a store, by the leg of its market in the same transaction.
@@ -1546,6 +1548,11 @@ fn images_of(named: impl Iterator<Item = Address>, before: &[AccountInfoSnapshot
 
 // --- The backend ---
 
+/// The key of an agent under these terms: of the terms alone where receivers make its moves themselves, and of `shape` too where proofs show them.
+pub fn agent_vk(terms: &agent::Terms, shape: Option<Root>) -> Digest {
+    shape.map_or_else(|| terms.digest(), |s| step::wide(&agent::book::key(terms, s).bound_vk()))
+}
+
 /// What a receiver knows: the instances it may meet, and the circuits admitted for programs.
 #[derive(Default)]
 pub struct World {
@@ -1566,7 +1573,7 @@ pub struct World {
     pub ratchets: Option<RefCell<Ratchets>>,
     /// The statements by which a verifier is put in force in an account.
     pub verifiers: Option<RefCell<Statements>>,
-    /// The draws of blocks that agents' episodes wait for, by the slots of their batches in the ledger, and the brains that agents have.
+    /// The brains that agents have, and the shape of the proofs of their moves where proofs show them.
     pub agents: agent::Host,
     /// The checkers of floors that instances name, by their digests.
     pub checkers: BTreeMap<Digest, Checker>,
@@ -1981,7 +1988,7 @@ impl<'a> Verifier<'a> {
             return first.check(&mut self.world.verifiers.as_ref().ok_or("no statements about verifiers")?.borrow_mut());
         }
         let Some(Proof::Floor { desc, admission }) = p else { return Err("no proof of the floor".into()) };
-        if let VkDesc::Agent(terms, mind) = desc {
+        if let VkDesc::Agent(terms, mind, None) = desc {
             // Every update is the rule's: there is nothing to prove of a key that is the rule's name and its terms.
             let same = self.name(&terms.digest()) == *vk && self.name(&terms.floor_digest()) == *floor;
             return if same && terms.fits() && terms.suits(mind) { Ok(()) } else { Err("not the terms of an agent".into()) };
@@ -2162,6 +2169,11 @@ impl Backend<Proof> for Verifier<'_> {
                 }
             }),
             Proof::BasketStore(s) if self.name(&s.digest()) == *vk => self.step_ledger().and_then(|_| self.orders.store(st, s)),
+            Proof::ProvedAgent(p) if self.world.agents.shape.is_some() && self.name(&agent_vk(&p.terms, self.world.agents.shape)) == *vk => self.step_ledger().and_then(|of| {
+                p.check_step(&|d| self.name(d), &self.world.agents, st)?;
+                // A move that nobody could prove would keep its batch, and all after it, from being settled.
+                p.run_in_room(&step::closing::Place { tx: step::short(&st.tx), nonce: st.nonce, slot: st.slot, key: step::short(&st.key), inst: of.instance() }).map(|_| ())
+            }),
             Proof::Agent(p) if self.name(&p.terms.digest()) == *vk => self.step_ledger().and_then(|_| {
                 let rest = p.check_step(&|d| self.name(d), &self.world.agents, st)?;
                 self.orders.stores_owe(st, &rest);

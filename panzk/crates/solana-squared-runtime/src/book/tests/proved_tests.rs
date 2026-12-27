@@ -1073,3 +1073,170 @@ fn shared_clob_covers_the_flow_residual_under_the_bound_key() {
     assert!(batch.proofs.iter().any(|p| matches!(p,Proof::Proven(_))));
     assert!(batch.proofs.iter().any(|p| matches!(p,Proof::Shielded(_))));
 }
+
+/// A proof-settled network (`L1ExecutionKind::in_room`) advertises `agents=true`, `agentShape`,
+/// `agentBeacon`, and `venueProofs` `agent -> l1_proof`. Its genesis reflex agent runs
+/// `Mail -> Cut -> member beacon broadcast -> Crank`, discharges its claim via `Proof::ProvedAgent`
+/// into `ClosingBook` lane 18 (`Closes::Bound`), and fails red when the agent proof is omitted or mutated.
+#[test]
+fn an_agent_move_discharges_in_closing_lane_18_and_fails_when_omitted_or_mutated() {
+    use panzk_zkvm::solana_squared::agent::{Letter, Move, Opening};
+    use crate::agent::{DESK_LAMPORTS, word_moving};
+    use crate::wire::{AgentAct, AgentParty, decode_claim_proof, encode_claim_proof};
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, pool: false,
+        agent_lamports: DESK_LAMPORTS,
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let made = generate_cluster_configs(&options).unwrap();
+    let m = &made.manifest;
+    assert!(m.takes_agents().unwrap());
+    let net_view = m.cipherclerk_network_json().unwrap();
+    assert_eq!(net_view["agents"], json!(true));
+    assert!(net_view["agentShape"].is_string());
+    assert!(net_view["agentBeacon"]["roots"].as_array().is_some_and(|r| !r.is_empty()));
+
+    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), m).unwrap());
+    let (&agent_key, _) = t.state.agents.iter().next().expect("genesis proved agent");
+    let modes = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
+    assert!(
+        modes.iter().any(|v| v["venue"] == "agent" && v["address"] == hex::encode(address_of(&agent_key)) && v["proofMode"] == "l1_proof" && v["l1Proved"] == true),
+        "{modes:?}"
+    );
+
+    let alice = Keys::new([0xA1; 32]);
+    let alice_key = home_of(&alice.vk(), None, &PLAIN, 0);
+    let deposit_agent = m.genesis_agent.as_ref().unwrap().deposit().unwrap();
+    let b0 = t.batch(
+        &[deposit_agent, (address_of(&alice_key), SOL)],
+        vec![MempoolAction::CreateAccount { vk: alice.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None }],
+        &[],
+    );
+    assert!(b0.results.iter().all(Result::is_ok), "{:?}", b0.results);
+
+    let sign_party = |t: &Two, action: &Move, number: u64, moves: Moves| -> AgentParty {
+        let a = t.state.ledger.get(&alice_key).unwrap().as_vk().unwrap();
+        let slot = t.state.ledger.slot + 1;
+        let msg = word_moving(&t.member.inst, &agent_key, &t.state.agents[&agent_key].agent, action, number, &alice_key, moves, (PLAIN, a.nonce, slot), alice.vk()).unwrap();
+        let sig = alice.sign(a.nonce, &msg).unwrap();
+        AgentParty { account: alice_key, new_commitment: PLAIN, auth_hex: hex::encode(sig.to_bytes()), signer_pubkey_hex: None }
+    };
+
+    const FEE: u64 = 5_000;
+    const GRANT: u64 = 70_000;
+    let mail_move = Move::Mail(Letter { sender: wide(&alice_key), words: vec![1, GRANT], fee: FEE });
+    let mail_act = MempoolAction::AgentMove {
+        address_hex: hex::encode(address_of(&agent_key)),
+        what: AgentAct::Mail { words: vec![1, GRANT], fee: FEE },
+        number: 1,
+        with: Some(sign_party(&t, &mail_move, 1, Moves::lamports(-(FEE as i64)))),
+    };
+    let b1 = t.batch(&[], vec![mail_act], &[]);
+    assert!(b1.results[0].is_ok(), "{:?}", b1.results);
+    assert!(matches!(&b1.proofs[..], [Proof::ProvedAgent(_)]));
+
+    let cut_act = MempoolAction::AgentMove { address_hex: hex::encode(address_of(&agent_key)), what: AgentAct::Cut, number: 2, with: None };
+    let b2 = t.batch(&[], vec![cut_act], &[]);
+    assert!(b2.results[0].is_ok(), "{:?}", b2.results);
+    let draw_slot = t.state.agents[&agent_key].agent.cut.as_ref().unwrap().slot + 1;
+
+    // Advance so `cut.slot + 1` settles, then members release their beacon leaves.
+    let b3 = t.batch(&[], vec![], &[]);
+    assert!(b3.after.ledger.slot >= draw_slot);
+    let cfg = m.agent_beacon.as_ref().unwrap();
+    let mut collected = crate::beacon::Beacon::open(Some(cfg), None).unwrap();
+    for i in 0..m.members.len() {
+        let p = made.keys_dir.join(format!("committee-{i}.master.key.{}", crate::beacon::FILE));
+        let mut member_beacon = crate::beacon::Beacon::open(Some(cfg), Some(&p)).unwrap();
+        for (s, own) in member_beacon.due(std::iter::once(draw_slot), b3.after.ledger.slot, 0, 100) {
+            for (j, x) in own {
+                collected.take(s, j, x).unwrap();
+            }
+        }
+    }
+    let opening = collected.opening(draw_slot).expect("all member beacon leaves collected");
+
+    let crank_move = Move::Crank { keeper: wide(&alice_key), opening: Opening::default(), shown: None };
+    let crank_act = MempoolAction::AgentMove {
+        address_hex: hex::encode(address_of(&agent_key)),
+        what: AgentAct::Crank { opening_hex: Some(hex::encode(opening.to_bytes())), shown_hex: None },
+        number: 3,
+        with: Some(sign_party(&t, &crank_move, 3, Moves::lamports(FEE as i64))),
+    };
+    let b4 = t.batch(&[], vec![crank_act], &[]);
+    assert!(b4.results[0].is_ok(), "{:?}", b4.results);
+    assert_eq!(t.state.agents[&agent_key].agent.episode, 1);
+    assert_eq!(t.state.agents[&agent_key].agent.dues.len(), 1);
+    assert_eq!(t.state.agents[&agent_key].agent.dues[0].lamports, GRANT);
+
+    // Wire roundtrip of Proof::ProvedAgent + lane-18 ClosingBook discharge.
+    let claims = b4.batch.claims();
+    assert_eq!(claims.len(), 1);
+    let proofs: Vec<_> = b4.proofs.iter().map(|p| decode_claim_proof(&encode_claim_proof(p).unwrap()).unwrap()).collect();
+    assert!(matches!(&proofs[..], [Proof::ProvedAgent(_)]));
+    assert!(OnL1::of(&t.member, claims, &proofs).unwrap().is_none());
+    all_shown(&mut t.member, claims, &proofs, None).unwrap();
+
+    // Omitting the agent proof leaves the claim undischarged and fails all_shown.
+    assert!(all_shown(&mut t.member, claims, &[], None).is_err());
+    let span_omitted = crate::core::prove_span(&b4.tape, crate::core::SPAN_ROOM, &[], false).unwrap();
+    assert_eq!(span_omitted.claims.len(), 1, "omitted agent proof leaves claim undischarged");
+
+    // Mutating the ProvedAgent leg fails both receiver validation and ClosingBook proving.
+    let mut bad_opening = proofs.clone();
+    if let Proof::ProvedAgent(leg) = &mut bad_opening[0] {
+        if let Move::Crank { opening, .. } = &mut leg.action {
+            opening.0[0].secret[0] ^= 1;
+        }
+    }
+    assert!(all_shown(&mut t.member, claims, &bad_opening, None).is_err());
+    let bad_inside: Vec<_> = taken_in(&bad_opening).collect();
+    assert!(crate::core::prove_span(&b4.tape, crate::core::SPAN_ROOM, &bad_inside, false).is_err());
+
+    let mut bad_before = proofs.clone();
+    if let Proof::ProvedAgent(leg) = &mut bad_before[0] {
+        leg.before.treasury ^= 1;
+    }
+    assert!(all_shown(&mut t.member, claims, &bad_before, None).is_err());
+    let bad_before_inside: Vec<_> = taken_in(&bad_before).collect();
+    assert!(crate::core::prove_span(&b4.tape, crate::core::SPAN_ROOM, &bad_before_inside, false).is_err());
+
+    // A1 control: an agent with room=9 (bigger than SovereignBook's proof room) is refused at AgentCreate.
+    let mut oversized = t.state.agents[&agent_key].terms.clone();
+    oversized.room = panzk_zkvm::solana_squared::agent::book::ROOM_LETTERS as u64 + 1;
+    let oversized_create = MempoolAction::AgentCreate {
+        terms_hex: hex::encode(oversized.to_bytes()),
+        mind_hex: hex::encode(t.state.agents[&agent_key].agent.mind.to_bytes()),
+        number: 99,
+        brain: None,
+    };
+    let rejected = t.batch(&[], vec![oversized_create], &[]);
+    assert!(rejected.results[0].is_err(), "room=9 agent must be refused on a proved network");
+
+    // A3 control: ClosingBook lane 18 itself (`closing_book().prove_child`) refuses a real,
+    // cryptographically valid ProvenLeg of another leg (b2's Cut) handed as Closes::Bound for b4's Crank!
+    let shape = crate::core::agent_descriptor().unwrap();
+    let Proof::ProvedAgent(cut_leg) = &b2.proofs[0] else { unreachable!() };
+    let real_cut_proof = cut_leg.prove(&b2.tape.inst, &b2.tape.claims[0], (*shape).clone(), [7; 32]).unwrap();
+    let keys = crate::core::tree_keys().unwrap();
+    let raw_b4 = b4.tape.prove_child(crate::core::SPAN_ROOM, [0; 32]).unwrap();
+    assert!(
+        matches!(
+            panzk_zkvm::solana_squared::step::closing::closing_book()
+                .prove_child(&b4.tape.inst, &keys, &raw_b4, &[panzk_zkvm::solana_squared::step::closing::Shown::Bound(&b4.tape.claims[0], &real_cut_proof)], [8; 32]),
+            Err(panzk_zkvm::solana_squared::step::StepError::Refused)
+        ),
+        "lane 18 must reject a valid ProvenLeg belonging to a different tx/slot with StepError::Refused"
+    );
+
+    // Valid ProvedAgent discharges via Closes::Bound lane 18 with zero leftover claims.
+    let within: Vec<_> = taken_in(&proofs).collect();
+    assert!(matches!(&inside(&within).unwrap()[..], [Inside::Agent(0, _)]));
+    let span = crate::core::prove_span(&b4.tape, crate::core::SPAN_ROOM, &within, false).unwrap();
+    span.holds().unwrap();
+    assert!(span.claims.is_empty(), "lane 18 bound proof discharges the agent claim completely");
+}

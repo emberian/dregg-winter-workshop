@@ -806,20 +806,26 @@ fn a_sealed_order_opens_when_nobody_can_answer_it() {
     assert_eq!(out.ran, [false]);
 }
 
-/// One operator's blocks have no draw, and an agent's episode waits for one: a cut there would let no batch follow it, whoever sent it.
+/// An agent's episodes draw from its own beacon trees rather than producer block draws: terms without a beacon are refused, and one with a beacon cuts cleanly even on a single-operator network.
 #[test]
 fn without_producers_nobody_cuts_off_an_agents_letters() {
     use crate::wire::AgentAct;
-    use panzk_zkvm::solana_squared::agent::{Brain, Mind, Terms};
+    use panzk_zkvm::solana_squared::agent::{Beacon, Brain, Mind, Terms};
     let mut n = Net::new();
-    let terms = Terms { least: 5_000, reserve: 1, epoch_cap: 1, epoch_slots: 100, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800, asset_caps: vec![], soon_vks: vec![], asks: None };
+    let bad = Terms { least: 5_000, reserve: 1, epoch_cap: 1, epoch_slots: 100, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800, asset_caps: vec![], soon_vks: vec![], asks: None, beacon: Beacon::default() };
+    let bad_make = MempoolAction::AgentCreate { terms_hex: hex::encode(bad.to_bytes()), mind_hex: hex::encode(Mind::Vk(Brain::letters().digest()).to_bytes()), number: 0, brain: None };
+    let mut bad_draft = Draft::new(&mut n.sequencer, &n.state, &[]).unwrap();
+    assert!(bad_draft.offer(&mut n.sequencer, bad_make.into()).is_err());
+    drop(bad_draft);
+    let terms = Terms { beacon: Beacon { depth: 6, roots: vec![[1, 2, 3, 4]] }, ..bad };
     let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(Mind::Vk(Brain::letters().digest()).to_bytes()), number: 0, brain: None };
     let a = n.batch(&[], vec![made]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
     let address_hex = a.results[0].as_ref().unwrap()["address_hex"].as_str().unwrap().to_string();
     let cut = MempoolAction::AgentMove { address_hex, what: AgentAct::Cut, number: 1, with: None };
     let mut d = Draft::new(&mut n.sequencer, &n.state, &[]).unwrap();
     let why = d.offer(&mut n.sequencer, cut.into()).map(|_| ()).unwrap_err();
-    assert!(why.contains("producers"), "{why}");
+    assert!(!why.contains("producers"), "{why}");
     n.batch(&[([9; 32], 7_000)], vec![]);
 }
 

@@ -350,7 +350,6 @@ fn wire_rss_and_allocation_benchmark() {
     let script = Script {
         public: encoded.clone(),
         opened: vec![],
-        drawn: Some([7, 8, 9, 10]),
         checks: vec![true; 16],
         epoch_openings: vec![],
     };

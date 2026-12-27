@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn a_report_of_cash_is_not_a_deposit() {
         use panzk_zkvm::solana_squared::step::Ledger;
-        let agent = crate::agent::GenesisAgentConfig::desk(crate::agent::DESK_LAMPORTS, (17, 1_000_000));
+        let agent = crate::agent::GenesisAgentConfig::desk(crate::agent::DESK_LAMPORTS, (17, 1_000_000), panzk_zkvm::solana_squared::agent::Beacon { depth: 9, roots: vec![[1, 2, 3, 4]] });
         let (key, a) = agent.account().unwrap();
         let ledger = Ledger::genesis(vec![(key, a.clone())], &[]).unwrap();
         let v = json!({"account_hex":hex::encode(a.to_bytes()), "opening_hex":hex::encode(ledger.open(&key).to_bytes())});

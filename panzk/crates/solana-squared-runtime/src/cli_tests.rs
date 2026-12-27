@@ -1629,8 +1629,11 @@ fn the_page_is_tested_on_a_network_that_a_node_tells_of() {
     }
     let kept: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     alike("network", &kept, &told);
-    // What no proof settles has no word, or the page would offer it.
-    assert_eq!((&told["settledBy"], told.get("agents"), told.get("contracts")), (&Value::from("proof"), None, None));
+    // Proved reflex agents are settled by SovereignBook; native contracts remain omitted.
+    assert_eq!((&told["settledBy"], told.get("agents"), told.get("contracts")), (&Value::from("proof"), Some(&Value::Bool(true)), None));
+    assert!(told.get("agentShape").and_then(Value::as_str).is_some_and(|s| s.len() == 64));
+    assert!(told["agentBeacon"]["roots"].as_array().is_some_and(|r| !r.is_empty()));
+    assert!(told["agentBeacon"]["holders"].as_array().is_some_and(|h| !h.is_empty()));
 }
 
 #[test]

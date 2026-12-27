@@ -240,7 +240,7 @@ impl Deed {
                 [&word(0)[..], me, &word(words.len() as u64)].concat().into_iter().chain(text).chain(word(lamports)).collect()
             }
             Deed::Fund => [&word(1)[..], me, &word(lamports)].concat(),
-            Deed::Crank => [&word(3)[..], me, &word(0)].concat(),
+            Deed::Crank => [&word(3)[..], me, &word(0), &word(0)].concat(),
             Deed::Collect { place, last } => [&word(4)[..], &word(place.0), me, &word(lamports), &word(0), &word(last.0)].concat(),
         }
     }
@@ -291,6 +291,13 @@ impl Update {
     /// The salt of its transaction. An agent's move has one that is of the move.
     fn salt(&self, me: &Root) -> Root {
         match &self.what {
+            What::Agent { agent, deed: Deed::Mail { words } } => {
+                let number = u64::from_le_bytes(self.salt.0[..8].try_into().expect("8 bytes"));
+                let tag = [u64::from_le_bytes(*b"SSQ/AGT/"), 8, number, 0];
+                let ws: Vec<Root> = words.iter().map(|w| [w.0, 0, 0, 0]).collect();
+                let letter = chain(&[*me, [0, 0, 0, self.lamports.0], chain(&ws)]);
+                chain(&[tag, short(&agent.0), letter])
+            }
             What::Agent { agent, deed } => {
                 let (agent, bytes) = (wide(&short(&agent.0)), deed.bytes(&wide(me), self.lamports.0));
                 short(&digest50(b"solana-squared.agent-asks/v1", &[&agent, &bytes, &self.salt.0[..8]]))

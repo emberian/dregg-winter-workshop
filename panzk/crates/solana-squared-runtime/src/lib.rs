@@ -33,6 +33,7 @@ pub mod treasury;
 pub mod bounty_hunter_service;
 pub mod bill;
 pub mod bootstrap;
+pub mod beacon;
 pub mod below;
 pub mod chain_heads;
 pub mod chain_relayer;

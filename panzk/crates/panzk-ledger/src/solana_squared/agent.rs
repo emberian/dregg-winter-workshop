@@ -7,8 +7,8 @@
 //! * [`Move::Mail`]: a letter with a fee. The sender's account pays it in the same transaction, whose digest has the letter's words ([`Move::asks`]): so the
 //!   signature on the payment is the signature under the letter.
 //! * [`Move::Cut`]: anybody cuts off the letters that wait, with all else that the episode reads. Nothing that anybody does later changes it.
-//! * [`Move::Crank`]: from the second block after the cut, anybody makes the episode, and has the letters' fees for it. Its seed is of the cut and of the draw of
-//!   the first block after it. There is no other seed, so there is one outcome (Lean `episode_output_unique`) and nothing to dispute. A [`Mind::Reflex`] is run by every
+//! * [`Move::Crank`]: from the second slot after the cut, anybody makes the episode, and has the letters' fees for it. Its seed is of the cut and of the draw of
+//!   the first slot after it, which the terms' own beacon has ([`beacon`]) and whoever cranks shows. There is no other seed, so there is one outcome (Lean `episode_output_unique`) and nothing to dispute. A [`Mind::Reflex`] is run by every
 //!   receiver. A [`Mind::Vk`] is a brain ([`brain`]) that the keeper runs, and receivers check its proof.
 //! * [`Move::Pass`]: an episode that nobody proved in [`Terms::lapse`] slots is over, with nothing done.
 //! * [`Move::Fulfil`]: money that an episode set aside for a call of a service outside is for whoever shows a receipt of it ([`call`]), and the answer is a letter.
@@ -27,8 +27,8 @@
 //! An [`Act::Soon`] is a promise ([`SoonPortHeader`]). It is done when its constraint book is one of the keys in the terms ([`Terms::soon_vks`]): the key of a policy
 //! specialized to its public words ([`residual_mosaic_vk_digest`], Lean `futamuraSoonGate`, `admits_soon_eq_gate`).
 //!
-//! **What the draw is worth.** A producer knows whether it won a slot before the others do, and can keep the block to itself. So whoever has a part of the stake can
-//! pass over some draws, each at the price of a block.
+//! Every digest here but the floor's and the salts' is of the step ledger's compression ([`digest`]), so a proof can open it: [`book`] is the program whose proof shows a move of an agent of lamports
+//! alone with a reflex.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -45,8 +45,12 @@ use crate::bushel_host::digest50;
 use crate::residual_membrane::{MembraneExpr, ResidualCircuitVk, WordLcnfBinOp, WordLcnfShiftOp};
 use crate::soonvar::{PipelineMode, SoonPortHeader};
 
+pub mod beacon;
+pub mod book;
 pub mod brain;
 pub mod call;
+pub mod digest;
+pub use beacon::{Beacon, BeaconTree, Opening, Secret};
 pub use brain::{Brain, Shown};
 
 // Compiled from panzk/lean/PanZk/Zkvm/SovereignSpend.lean by build.rs: `spend64_iff` says that it is Lean `SpendOk`, and `admits_eq_spend64` that it is what admits an act. The other two are what an
@@ -126,6 +130,8 @@ pub struct Terms {
     pub soon_vks: Vec<Digest>,
     /// What it pays for a cheaper brain, if it pays for one.
     pub asks: Option<BrainAsks>,
+    /// Where the draws of its episodes come from.
+    pub beacon: Beacon,
 }
 
 /// What an agent pays for a brain that takes the same public words for less (Lean `AutonomousBountyLoop.Asks`). How many of those words are the prompt's is the same for every brain.
@@ -286,8 +292,8 @@ pub enum Move {
     Mail(Letter),
     Fund { from: Key, lamports: u64 },
     Cut,
-    /// `keeper` has the reward. `shown` is a brain's thought; of a reflex there is nothing to show.
-    Crank { keeper: Key, shown: Option<Shown> },
+    /// `keeper` has the reward. `opening` opens the slot after the cut under the terms' beacon. `shown` is a brain's thought; of a reflex there is nothing to show.
+    Crank { keeper: Key, opening: Opening, shown: Option<Shown> },
     /// Nobody proved the episode in time.
     Pass,
     /// `keeper` shows a receipt of a call ([`call::Call::with`]), and has what was set aside for it.
@@ -353,6 +359,26 @@ impl<const N: usize> Bytes for [u8; N] {
         let (d, rest) = b.split_first_chunk()?;
         *b = rest;
         Some(*d)
+    }
+}
+
+impl Bytes for Root {
+    fn put(&self, b: &mut Vec<u8>) {
+        self.iter().for_each(|w| w.put(b));
+    }
+
+    fn take(b: &mut &[u8]) -> Option<Self> {
+        Some([u64::take(b)?, u64::take(b)?, u64::take(b)?, u64::take(b)?])
+    }
+}
+
+impl Bytes for Opening {
+    fn put(&self, b: &mut Vec<u8>) {
+        self.0.put(b);
+    }
+
+    fn take(b: &mut &[u8]) -> Option<Self> {
+        Vec::take(b).map(Opening)
     }
 }
 
@@ -509,7 +535,9 @@ bytes!(struct AssetDue { to, deltas, last });
 bytes!(struct Weights { mul, and, shifted, shout });
 bytes!(struct BrainAsks { reward, weights });
 bytes!(struct Parts { slbc, slrn });
-bytes!(struct Terms { least, reserve, epoch_cap, epoch_slots, bounty, room, words, lapse, delay, asset_caps, soon_vks, asks });
+bytes!(struct Beacon { depth, roots });
+bytes!(struct Secret { secret, path });
+bytes!(struct Terms { least, reserve, epoch_cap, epoch_slots, bounty, room, words, lapse, delay, asset_caps, soon_vks, asks, beacon });
 bytes!(struct Letter { sender, words, fee });
 bytes!(enum Way { 0 => Here, 1 => Above, 2 => Letter(words), 3 => Call(ask) });
 bytes!(struct Ask { episode, place });
@@ -530,7 +558,7 @@ bytes!(enum Does {
 bytes!(struct Rule { tag, odds, times, does });
 bytes!(struct Agent { mind, memory, episode, inbox, cut, treasury, epoch, spent, wake_at, dues, next, asset_vaults, asset_dues });
 bytes!(enum Move {
-    0 => Mail(l), 1 => Fund { from, lamports }, 2 => Cut, 3 => Crank { keeper, shown }, 4 => Collect { place }, 5 => Lapse { place }, 6 => Adopt(m), 7 => Pass,
+    0 => Mail(l), 1 => Fund { from, lamports }, 2 => Cut, 3 => Crank { keeper, opening, shown }, 4 => Collect { place }, 5 => Lapse { place }, 6 => Adopt(m), 7 => Pass,
     8 => Fulfil { keeper, receipt }, 9 => FundVec { from, deltas }, 10 => CollectAsset { place }, 11 => LapseAsset { place },
     12 => Improve { brain, certificate, finder, prize }
 });
@@ -579,7 +607,7 @@ macro_rules! wire {
         }
     })* };
 }
-wire!(Terms Mind Agent Shown Episode);
+wire!(Terms Mind Agent Shown Episode Opening);
 
 // --- The mind ---
 
@@ -616,19 +644,13 @@ impl Does {
     }
 }
 
-impl Mind {
-    pub fn digest(&self) -> Digest {
-        digest50(b"solana-squared.agent-mind/v1", &[&self.to_bytes()])
-    }
-}
-
 /// The memory after a reflex, and the acts (Lean `Reflex.think`).
 fn reflex(rules: &[Rule], memory: &[u64], cut: &Cut, seed: &Digest, episode: u64) -> Result<(Vec<u64>, Vec<Act>), String> {
     let mut issued = vec![0u64; rules.len()];
     let (mut memory, mut acts) = (memory.to_vec(), Vec::new());
     let met = cut.letters.iter().map(Some).chain(cut.woke.then_some(None));
     for (i, l) in met.enumerate() {
-        let (tag, luck) = (l.map(|l| l.words.first().copied().unwrap_or(0)), u64::from(seed[i % 50]));
+        let (tag, luck) = (l.map(|l| l.words.first().copied().unwrap_or(0)), digest::luck(&short(seed), i as u64));
         let fired = |j: usize| memory.get(j).copied().unwrap_or(0);
         let Some((j, r)) = rules.iter().enumerate().find(|(j, r)| r.tag == tag && fired(*j) < r.times && luck < r.odds) else { continue };
         if memory.len() <= j {
@@ -699,12 +721,12 @@ pub struct Episode {
     pub places: Vec<u64>,
 }
 
-/// The draws of blocks by their batches' slots in the ledger.
-pub type Draws = BTreeMap<u64, Digest>;
-
 /// What a receiver of an agent's moves has beside the agent (Lean `Host`).
 pub trait Outside {
-    fn draw(&self, slot: u64) -> Option<Digest>;
+    /// The draw of `slot` under these terms, which `opening` opens.
+    fn draw(&self, t: &Terms, slot: u64, opening: &Opening) -> Result<Root, String> {
+        t.beacon.draw(slot, opening)
+    }
     /// Whether `shown` is what the brain with this key gives on a prompt's words.
     fn verify(&self, brain: &Digest, given: &[u64], shown: &Shown) -> Result<(), String>;
     /// The brain with this key, if the receiver has it.
@@ -716,10 +738,11 @@ pub trait Outside {
     }
 }
 
-/// The draws and the brains that a receiver knows. It knows [`Brain::letters`] without being told.
+/// The brains that a receiver knows. It knows [`Brain::letters`] without being told.
 #[derive(Clone, Debug, Default)]
 pub struct Host {
-    pub draws: Draws,
+    /// Where proofs show the moves of agents, the name of the shape of those proofs ([`book`]). It is in the agents' keys.
+    pub shape: Option<Root>,
     pub brains: BTreeMap<Digest, Arc<Brain>>,
 }
 
@@ -730,10 +753,6 @@ impl Host {
 }
 
 impl Outside for Host {
-    fn draw(&self, slot: u64) -> Option<Digest> {
-        self.draws.get(&slot).copied()
-    }
-
     fn verify(&self, brain: &Digest, given: &[u64], shown: &Shown) -> Result<(), String> {
         self.brain(brain).ok_or("a brain that this receiver does not know")?.verify(given, shown)
     }
@@ -930,11 +949,6 @@ pub fn futamura_soon_gate(vks: &[ResidualCircuitVk], promise: &SoonPortHeader) -
 }
 
 impl Terms {
-    /// The account's key.
-    pub fn digest(&self) -> Digest {
-        digest50(b"solana-squared.vk.agent/v1", &[&self.to_bytes()])
-    }
-
     /// The floor the account is under in the ledger (Lean `agentFloor`): it says what every update does.
     pub fn floor_digest(&self) -> Digest {
         digest50(b"solana-squared.agent-floor/v1", &[&self.to_bytes()])
@@ -944,6 +958,8 @@ impl Terms {
     pub fn fits(&self) -> bool {
         [self.least, self.reserve, self.epoch_cap, self.bounty].iter().all(|n| *n < LIMIT)
             && [self.lapse, self.delay].iter().all(|n| *n <= HORIZON)
+            && self.lapse >= LEAST_TO_PROVE
+            && self.beacon.fits()
             && self.epoch_slots > 0
             && self.room <= MOST_ROOM
             && self.words <= MOST_WORDS
@@ -977,7 +993,7 @@ impl Terms {
     pub fn suits(&self, mind: &Mind) -> bool {
         match mind {
             Mind::Reflex(rules) => rules.len() as u64 <= self.words,
-            Mind::Vk(_) => self.room <= brain::LETTERS as u64 && self.words <= brain::WORDS as u64 && self.lapse >= LEAST_TO_PROVE,
+            Mind::Vk(_) => self.room <= brain::LETTERS as u64 && self.words <= brain::WORDS as u64,
         }
     }
 
@@ -992,13 +1008,10 @@ impl Terms {
 }
 
 impl Agent {
-    /// One that nobody has paid into.
+    /// One that nobody has paid into. A reflex has a count for each of its rules.
     pub fn new(mind: Mind) -> Self {
-        Agent { mind, ..Agent::default() }
-    }
-
-    pub fn commitment(&self) -> Digest {
-        digest50(b"solana-squared.agent/v1", &[&self.to_bytes()])
+        let memory = if let Mind::Reflex(rules) = &mind { vec![0; rules.len()] } else { vec![] };
+        Agent { mind, memory, ..Agent::default() }
     }
 
     /// What the account must hold of an asset other than lamports: what the agent has of it, and what waits to be collected.
@@ -1025,6 +1038,9 @@ impl Agent {
     fn cut_off(&self, t: &Terms, slot: u64) -> Result<Agent, String> {
         if self.cut.is_some() {
             return Err("an episode is under way".into());
+        }
+        if !t.beacon.takes_cut(slot) {
+            return Err("this agent's beacon has no draws left after its last slot".into());
         }
         let (woke, spent, places) = (self.wake_at.is_some_and(|w| w <= slot), self.used(t, slot), t.room.saturating_sub(self.dues.len() as u64));
         let asset_places = t.room.saturating_sub(self.asset_dues.len() as u64);
@@ -1064,14 +1080,8 @@ impl Agent {
     }
 
     /// The seed of the episode of `cut`. It is of the cut and the draw alone.
-    pub fn seed(&self, t: &Terms, me: &Key, cut: &Cut, draw: &Digest) -> Digest {
-        let mut prompt = Vec::new();
-        self.episode.put(&mut prompt);
-        self.mind.put(&mut prompt);
-        self.memory.put(&mut prompt);
-        self.spent.put(&mut prompt);
-        cut.put(&mut prompt);
-        digest50(b"SSQ/AGENT/SEED/v1", &[me, &t.digest(), &prompt, draw])
+    pub fn seed(&self, t: &Terms, me: &Key, cut: &Cut, draw: &Root) -> Digest {
+        wide(&self.seed_of(t, me, cut, draw))
     }
 
     /// What the episode of `cut` comes to with what was thought: the acts that the terms let be done are done, and no others (Lean `outcome`).
@@ -1083,27 +1093,32 @@ impl Agent {
         Outcome { seed, memory, acts, refused }
     }
 
-    /// Whether an episode of `cut` can still be made in `slot`: one that needs a proof, for [`Terms::lapse`] slots.
+    /// Whether an episode of `cut` can still be made in `slot`: for [`Terms::lapse`] slots, whatever the mind is. A secret of the beacon may never be given out, and a brain may have nobody who runs it.
     fn open(&self, t: &Terms, cut: &Cut, slot: u64) -> bool {
-        matches!(self.mind, Mind::Reflex(_)) || slot <= cut.slot + t.lapse
+        slot <= cut.slot + t.lapse
+    }
+
+    /// The slot whose draw the episode under way waits for.
+    pub fn awaits(&self) -> Option<u64> {
+        self.cut.as_ref().map(|c| c.slot + 1)
     }
 
     /// The cut whose episode can be made in `slot`, and its seed.
-    fn ready(&self, t: &Terms, me: &Key, slot: u64, out: &dyn Outside) -> Result<(&Cut, Digest), String> {
+    fn ready(&self, t: &Terms, me: &Key, slot: u64, opening: &Opening, out: &dyn Outside) -> Result<(&Cut, Digest), String> {
         let c = self.cut.as_ref().ok_or("no episode is under way")?;
         if slot < c.slot + 2 {
-            return Err("the block that draws for this episode is not there yet".into());
+            return Err("the slot that draws for this episode is not over yet".into());
         }
         if !self.open(t, c, slot) {
-            return Err("nobody proved this episode in time".into());
+            return Err("nobody made this episode in time".into());
         }
-        let draw = out.draw(c.slot + 1).ok_or("this receiver does not know the draw after the cut")?;
+        let draw = out.draw(t, c.slot + 1, opening)?;
         Ok((c, self.seed(t, me, c, &draw)))
     }
 
     /// The episode that is under way, as whoever takes `shown` has it, or why it cannot be made in `slot`.
-    pub fn episode(&self, t: &Terms, me: &Key, slot: u64, out: &dyn Outside, shown: Option<&Shown>) -> Result<(&Cut, Outcome), String> {
-        let (c, seed) = self.ready(t, me, slot, out)?;
+    pub fn episode(&self, t: &Terms, me: &Key, slot: u64, opening: &Opening, out: &dyn Outside, shown: Option<&Shown>) -> Result<(&Cut, Outcome), String> {
+        let (c, seed) = self.ready(t, me, slot, opening, out)?;
         let thought = match (&self.mind, shown) {
             (Mind::Reflex(r), None) => reflex(r, &self.memory, c, &seed, self.episode)?,
             (Mind::Vk(key), Some(x)) => {
@@ -1117,9 +1132,9 @@ impl Agent {
     }
 
     /// What a keeper shows for the episode that is under way: a brain's thought and its proof, which takes the brain; for a reflex, nothing.
-    pub fn prove(&self, t: &Terms, me: &Key, slot: u64, host: &Host) -> Result<Option<Shown>, String> {
+    pub fn prove(&self, t: &Terms, me: &Key, slot: u64, opening: &Opening, host: &Host) -> Result<Option<Shown>, String> {
         let Mind::Vk(key) = &self.mind else { return Ok(None) };
-        let (c, seed) = self.ready(t, me, slot, host)?;
+        let (c, seed) = self.ready(t, me, slot, opening, host)?;
         host.brain(key).ok_or("this keeper does not have the brain")?.prove(&brain::given(self, c, &seed)?).map(Some)
     }
 
@@ -1135,6 +1150,9 @@ impl Agent {
         let asset_due = |place: &u64| usize::try_from(*place).ok().and_then(|i| Some((i, self.asset_dues.get(i)?))).ok_or("no payment at this place");
         let gain = match m {
             Move::Mail(l) => {
+                if !t.beacon.takes_cut(slot) {
+                    return Err("this agent's beacon has no draws left: no more letters are taken".into());
+                }
                 if l.fee < t.least || l.words.len() as u64 > t.words {
                     return Err(format!("a letter has a fee of {} lamports at least, and {} words at most", t.least, t.words));
                 }
@@ -1149,8 +1167,8 @@ impl Agent {
                 i128::from(*lamports)
             }
             Move::Cut => return Ok((self.cut_off(t, slot)?, 0, None)),
-            Move::Crank { shown, .. } => {
-                let (c, o) = self.episode(t, me, slot, out, shown.as_ref())?;
+            Move::Crank { opening, shown, .. } => {
+                let (c, o) = self.episode(t, me, slot, opening, out, shown.as_ref())?;
                 let paid: u64 = o.acts.iter().filter_map(Act::cost).sum();
                 let (mut wake, mut next) = (None, None);
                 for a in &o.acts {
@@ -1305,11 +1323,16 @@ fn salt(me: &Key, what: &[u8], number: u64) -> Root {
     short(&digest50(b"solana-squared.agent-asks/v1", &[me, what, &number.to_le_bytes()]))
 }
 
+/// The salt of the transaction of the letter `l` to the agent at `to` (Lean `mailSalt`). A proof makes it again, so whoever signs the transaction signs for the letter's words.
+fn mail_salt(to: &Key, l: &Letter, number: u64) -> Root {
+    super::step::chain(&[digest::tag(8, number, 0), digest::low(to), l.dg()])
+}
+
 impl Move {
-    /// The move as whoever signs for it means it. A brain's thought is left out: there is one, whoever shows it, so anybody can add it to what a keeper signed.
+    /// The move as whoever signs for it means it. The draw and a brain's thought are left out: there is one of each, whoever shows it, so anybody can add them to what a keeper signed.
     fn meant(&self) -> Move {
         match self {
-            Move::Crank { keeper, .. } => Move::Crank { keeper: *keeper, shown: None },
+            Move::Crank { keeper, .. } => Move::Crank { keeper: *keeper, opening: Opening::default(), shown: None },
             m => m.clone(),
         }
     }
@@ -1328,7 +1351,7 @@ impl Move {
     pub fn asks(&self, me: &Key, before: &Agent, number: u64) -> Result<Asks, String> {
         let of = |touched: Vec<Key>| Asks { salt: salt(me, &bytes_of(&self.meant()), number), exits: vec![], touched };
         let a = match self {
-            Move::Mail(l) => of(vec![l.sender, *me]),
+            Move::Mail(l) => Asks { salt: mail_salt(me, l, number), exits: vec![], touched: vec![l.sender, *me] },
             Move::Fund { from, .. } | Move::FundVec { from, .. } => of(vec![*from, *me]),
             Move::Cut | Move::Pass | Move::Lapse { .. } | Move::LapseAsset { .. } | Move::Adopt(_) => of(vec![*me]),
             Move::Improve { finder, prize, .. } => {
@@ -1345,8 +1368,8 @@ impl Move {
                 match &d.way {
                     // The transaction is the letter's, so the other agent takes it as a letter or not at all.
                     Way::Letter(words) => {
-                        let l = Move::Mail(Letter { sender: *me, words: words.clone(), fee: d.lamports });
-                        Asks { salt: salt(&d.to, &bytes_of(&l), number), exits: vec![], touched: vec![*me, d.to] }
+                        let l = Letter { sender: *me, words: words.clone(), fee: d.lamports };
+                        Asks { salt: mail_salt(&d.to, &l, number), exits: vec![], touched: vec![*me, d.to] }
                     }
                     Way::Call(_) => return Err("this payment is for whoever shows a receipt of the call".into()),
                     way => {

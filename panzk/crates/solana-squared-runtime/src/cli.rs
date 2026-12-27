@@ -585,7 +585,7 @@ pub enum LocalnetAction {
         /// command starts again what has ended.
         #[arg(long)]
         on_cluster: bool,
-        /// Skip the agent when seeding the local demo.
+        /// Begin without the agent that nobody has the key of, and skip it when seeding the local demo.
         #[arg(long)]
         no_agent: bool,
         /// As `keygen`'s: an issuer of credentials for tests, with the faucet that pays claims.
@@ -651,7 +651,7 @@ impl LocalnetAction {
             dir, committee_size, fault_bound, provers, base_port, program, gpu, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
             directory, bridged_mints, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
             forced_fee, seal_window_log2,
-            no_agent: _,
+            no_agent,
         } = self
         else {
             return None;
@@ -681,6 +681,7 @@ impl LocalnetAction {
             slot_len: slot_len.unwrap_or(named.slot_len),
             max_seqs: max_seqs.unwrap_or(named.max_seqs),
             pool: !no_pool,
+            agent_lamports: if no_agent || on_cluster { 0 } else { crate::agent::DESK_LAMPORTS },
             credentials: credentials || demo || demo_cohort,
             gated_pool,
             layers,
@@ -1304,8 +1305,10 @@ pub struct KeygenOptions {
     /// Optional explicit URL for `[credentials] faucet` in `sequencer.toml` (defaults to the local faucet port).
     pub credentials_faucet: Option<String>,
     pub gated_pool: bool,
-    /// Lamports of the agent that the network begins with ([`crate::agent::GenesisAgentConfig::desk`]); zero for a network without one.
+    /// Lamports of the agent that the network begins with ([`crate::agent::GenesisAgentConfig::proved`]); zero for a network without one.
     pub agent_lamports: u64,
+    /// Levels of the trees of agents' beacon ([`crate::beacon::DEPTH`], or [`crate::beacon::SHORT`] in tests).
+    pub beacon_depth: u64,
     /// Tickets that are used once ([`crate::tickets`]), a power of two; zero for a network without them. Every member makes its keys of all of them when it starts.
     pub tickets: u32,
     /// What every key is drawn from, for a simulation that has to come out the same again: whoever knows it has all of them. `None`, as it is anywhere else: the system's randomness.
@@ -1391,6 +1394,7 @@ impl KeygenOptions {
             credentials_faucet: None,
             gated_pool: false,
             agent_lamports: 0,
+            beacon_depth: crate::beacon::SHORT,
             tickets: 256,
             relays: None,
             drawn: None,
@@ -1947,6 +1951,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         bridged_mints: o.bridged_mints.clone(),
         genesis_markets: None,
         genesis_agent: None,
+        agent_beacon: None,
+        agent_shape_hex: String::new(),
         genesis_credentials: issuer.as_ref().map(|(issuer_pubkey_hex, _, _)| crate::doors::DoorsConfig {
             issuer_pubkey_hex: issuer_pubkey_hex.clone(),
             gated_pool: o.gated_pool,
@@ -2080,12 +2086,39 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     if let Some(p) = &pool {
         accounts.extend(genesis_pool(p, markets.as_ref(), faucet, chain.instance())?);
     }
+    // Agents are proved on any network whose vault takes roots and whose build has the agent verifier shape.
+    // Rehearsal networks (`rich = true`) skip proof shapes and keep the multi-asset desk agent for local-step tests.
+    let proved_agents = !rich && matches!(
+        &o.execution,
+        L1ExecutionKind::L1ZkProof { room, root, tree }
+            if if room.contains(':') { root.is_some() && tree.is_some() } else { crate::core::has_roots(manifest.bin_profile()) }
+    );
+    let agent_shape = if proved_agents {
+        match crate::core::agent_descriptor() {
+            Ok(d) => Some(d.digest()),
+            Err(e) if o.agent_lamports > 0 => return Err(format!("the network's agent needs the proofs of its moves: {e}")),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let agent_beacon = if agent_shape.is_some() || rich {
+        Some(crate::beacon::deal(n, o.beacon_depth, &fresh, |i| keys_dir.join(format!("committee-{i}.master.key.{}", crate::beacon::FILE)))?)
+    } else {
+        None
+    };
+    manifest.agent_beacon = agent_beacon.clone();
+    manifest.agent_shape_hex = agent_shape.map_or(String::new(), |s| hex::encode(crate::book::address_of(&s)));
     let agent = (o.agent_lamports > 0).then(|| {
+        let beacon = agent_beacon.as_ref().ok_or_else(|| "the batch proof cannot verify a native agent's moves".to_string())?.beacon()?;
+        if let Some(shape) = agent_shape {
+            return Ok(crate::agent::GenesisAgentConfig::proved(o.agent_lamports, beacon, shape));
+        }
         if !rich {
             return Err("the batch proof cannot verify a native agent's moves".to_string());
         }
         // As many tokens as its lamports are worth at the pool's first price.
-        Ok(crate::agent::GenesisAgentConfig::desk(o.agent_lamports, (USD, (u128::from(o.agent_lamports) * u128::from(POOL_TOKENS) / u128::from(POOL_LAMPORTS)) as u64)))
+        Ok::<_, String>(crate::agent::GenesisAgentConfig::desk(o.agent_lamports, (USD, (u128::from(o.agent_lamports) * u128::from(POOL_TOKENS) / u128::from(POOL_LAMPORTS)) as u64), beacon))
     });
     let agent = agent.transpose()?;
     accounts.extend(agent.as_ref().map(|a| a.account()).transpose()?);
@@ -2507,6 +2540,8 @@ pub struct LocalnetOptions {
     pub relayer: Option<crate::chain_relayer::RelayerConfig>,
     pub forced_fee: u64,
     pub seal_window_log2: u8,
+    /// Lamports of the agent that the network begins with, as [`KeygenOptions`] has it.
+    pub agent_lamports: u64,
 }
 
 impl LocalnetOptions {
@@ -2533,6 +2568,7 @@ impl LocalnetOptions {
             slot_len: k.slot_len,
             max_seqs: k.max_seqs,
             pool: k.pool,
+            agent_lamports: k.agent_lamports,
             on_cluster: false,
             layers: None,
             credentials: k.credentials,
@@ -2838,6 +2874,9 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             bridged_mints: o.bridged_mints.clone(),
             credentials: o.credentials || o.demo_cohort,
             gated_pool: o.gated_pool,
+            // An agent's moves are shown by proofs in a root (`SovereignBook`).
+            agent_lamports: o.agent_lamports,
+            beacon_depth: crate::beacon::DEPTH,
             explorer: o.producers.len() <= WITH_EXPLORER,
             producers: o.producers.clone(),
             two_gear: true,

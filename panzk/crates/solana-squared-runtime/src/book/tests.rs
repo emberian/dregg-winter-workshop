@@ -546,7 +546,7 @@ impl Two {
             assert!(again(&mut self.member, &self.state, &bare, &a.header).map_or(true, |s| s.made != a.after.made));
         }
         // Another script makes another state, or none.
-        let bends: [fn(&mut Script); 3] = [|s| s.checks.push(true), |s| s.checks.iter_mut().for_each(|c| *c = !*c), |s| s.drawn = Some([7; 4])];
+        let bends: [fn(&mut Script); 2] = [|s| s.checks.push(true), |s| s.checks.iter_mut().for_each(|c| *c = !*c)];
         for bend in bends {
             let mut other = told.clone();
             bend(&mut other);
@@ -2210,7 +2210,7 @@ fn compact_commitment_uses_recorded_actions_without_reparsing() {
         }
         assert_eq!(actions, expected.to_bytes());
         let (rebuilt, positions) = Idle::read(&public).unwrap();
-        let script = Script { public, opened: vec![], drawn: None, checks: vec![], epoch_openings: vec![] };
+        let script = Script { public, opened: vec![], checks: vec![], epoch_openings: vec![] };
         let digest = script.follows(&[0; 50], &header, Some(&flow));
         let reads = PUBLIC_READS.get();
         for view in [idle.replay(&p), positions.replay(&rebuilt)] {
@@ -2239,7 +2239,7 @@ fn compact_flow_script_keeps_epoch_opening_positions_and_original_seal() {
     assert_eq!(inputs.unwrap(), part.inputs());
     part.items.remove(0);
     assert_eq!(script_parts(&public).1, part.to_bytes());
-    let mut script = Script { public, opened: vec![], drawn: None, checks: vec![], epoch_openings: vec![Some(vec![1, 2])] };
+    let mut script = Script { public, opened: vec![], checks: vec![], epoch_openings: vec![Some(vec![1, 2])] };
     let b = script.to_bytes();
     assert!(b.len() < 1024);
     assert_eq!(Script::from_bytes(&b).unwrap().to_bytes(), b);
@@ -3455,9 +3455,10 @@ fn a_sealed_offer_puts_a_cheaper_brain_in_an_agent_and_pays_its_finder() {
     let asks = BrainAsks { reward: 1_000, weights: Weights::default() };
     let terms = AgentTerms {
         least: 5_000, reserve: 100_000, epoch_cap: 50_000, epoch_slots: 1_000, bounty: 5_000, room: 8, words: 16, lapse: 100, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: Some(asks),
+        beacon: panzk_zkvm::solana_squared::agent::Beacon { depth: 6, roots: vec![[1, 2, 3, 4]] },
     };
     let mind = Mind::Vk(old.digest());
-    let me = crate::agent::home(&terms, &mind, 0);
+    let me = crate::agent::home(&terms, &mind, 0, None);
     let brain = BrainWire { slbc_hex: hex::encode(slbc), slrn_hex: hex::encode(slrn) };
     let patron = SigningKey::from_bytes(&[0x41; 32]);
     let (patron_pk, patron_vk) = (patron.verifying_key().to_bytes(), vk_of(&VkDesc::Signer(patron.verifying_key().to_bytes())));
@@ -3522,6 +3523,113 @@ fn a_sealed_offer_puts_a_cheaper_brain_in_an_agent_and_pays_its_finder() {
     assert_eq!(DeskState::from_bytes(&t.member, &a.after.to_bytes()).unwrap().brains[&new.digest()].parts(), new.parts());
     let proofs: Vec<Proof> = a.proofs.iter().map(|p| crate::wire::decode_claim_proof(&crate::wire::encode_claim_proof(p).unwrap()).unwrap()).collect();
     assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
+}
+
+/// On a proof-settled network (`L1ExecutionKind::in_room`), `SovereignBook` proves `Mind::Reflex`
+/// moves only: creating a `Mind::Vk` agent with `BrainAsks` and submitting a sealed
+/// `ZoleanSupercompilerBounty` / `AgentAct::Improve` offer to an agent are refused by name at
+/// admission before certification, and `venue_modes` never reports `L1Proof` for a `Mind::Vk` agent.
+#[test]
+fn mind_vk_brain_asks_and_sealed_offer_are_refused_by_name_on_proof_network() {
+    use panzk_zkvm::solana_squared::agent::{BrainAsks, Terms as AgentTerms};
+    use panzk_zkvm::solana_squared::bounty_hunter::{Ticket, Weights, seal, supercompile_slbc_slrn};
+    use panzk_zkvm::solana_squared::slot_encrypt::{GgmTicketMaster, Release, Setup, open_single_use_ticket, verify_all_ticket_columns};
+
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false,
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = &made.manifest;
+    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), m).unwrap());
+    let beacon = m.agent_beacon.as_ref().unwrap().beacon().unwrap();
+    let shape = m.agent_shape().unwrap().expect("proved agent shape");
+
+    let read = |name: &str| std::fs::read(format!("{}/../panzk-zkvm/artifacts/agent_mind/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let old = Brain::load(read("quote.slbc"), read("quote.slrn")).unwrap();
+    let (slbc, slrn) = old.parts();
+    let asks = BrainAsks { reward: 1_000, weights: Weights::default() };
+    let terms_vk = AgentTerms {
+        least: 5_000, reserve: 100_000, epoch_cap: 50_000, epoch_slots: 1_000, bounty: 5_000, room: 8, words: 16, lapse: 100, delay: 100,
+        asset_caps: vec![], soon_vks: vec![], asks: Some(asks), beacon: beacon.clone(),
+    };
+    let mind_vk = Mind::Vk(old.digest());
+    let brain = BrainWire { slbc_hex: hex::encode(slbc), slrn_hex: hex::encode(slrn) };
+    let bad_create = MempoolAction::AgentCreate {
+        terms_hex: hex::encode(terms_vk.to_bytes()), mind_hex: hex::encode(mind_vk.to_bytes()), number: 0, brain: Some(brain.clone()),
+    };
+    let r1 = t.batch(&[], vec![bad_create], &[]);
+    let err1 = r1.results[0].as_ref().unwrap_err();
+    assert!(err1.contains("no price for a brain"), "expected named BrainAsks refusal on L1ZkProof, got: {err1}");
+    assert!(t.state.agents.is_empty());
+
+    // Without BrainAsks, Mind::Vk itself is still refused by name on L1ZkProof.
+    let terms_vk_no_asks = AgentTerms { asks: None, ..terms_vk.clone() };
+    let bad_vk = MempoolAction::AgentCreate {
+        terms_hex: hex::encode(terms_vk_no_asks.to_bytes()), mind_hex: hex::encode(mind_vk.to_bytes()), number: 1, brain: Some(brain),
+    };
+    let r2 = t.batch(&[], vec![bad_vk], &[]);
+    let err2 = r2.results[0].as_ref().unwrap_err();
+    assert!(err2.contains("has a reflex"), "expected named Mind::Vk refusal on L1ZkProof, got: {err2}");
+
+    // A valid Mind::Reflex agent IS admitted under SovereignBook, reports L1Proof in venue_modes,
+    // and refuses a sealed ZoleanSupercompilerBounty / AgentAct::Improve offer by name on L1ZkProof.
+    let terms_reflex = AgentTerms { asks: None, ..terms_vk.clone() };
+    let mind_reflex = crate::agent::answers(128, 100);
+    let agent_key = crate::agent::home(&terms_reflex, &mind_reflex, 2, Some(shape));
+    let good_create = MempoolAction::AgentCreate {
+        terms_hex: hex::encode(terms_reflex.to_bytes()), mind_hex: hex::encode(mind_reflex.to_bytes()), number: 2, brain: None,
+    };
+    let r3 = t.batch(&[], vec![good_create], &[]);
+    assert!(r3.results[0].is_ok(), "{:?}", r3.results);
+
+    // Sealed ZoleanSupercompilerBounty targeting this agent is refused by name on L1ZkProof.
+    let finder = [0x99; 32];
+    let up = supercompile_slbc_slrn(slbc, slrn, &asks.weights).unwrap().expect("one product for two");
+    let setup = Setup::new_single_use([0x55; 32], 4).unwrap();
+    let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 1, [i as u8 + 1; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, 0, 8).unwrap()).collect();
+    let roots: Vec<_> = trees.iter().map(|tr| tr.root()).collect();
+    let cols: Vec<_> = trees.iter().map(|tr| tr.open_column(0).unwrap()).collect();
+    let keys = verify_all_ticket_columns(&setup, 1, 0, 0, 8, &roots, &cols).unwrap();
+    let ticket = Ticket { setup: &setup, epoch: 1, slab: 0, index: 0, threshold: 3, keys: &keys, token: None };
+    let envelope = seal(&up, (slbc, slrn), address_of(&agent_key), finder, &asks.weights, ticket, &[0x77; 32]).unwrap();
+    let releases: Vec<Release> = masters.iter_mut().take(3).map(|m| m.release_and_puncture(&setup, 0, 0).unwrap().into_release()).collect();
+    let (_, open) = open_single_use_ticket(&setup, 3, &keys, &envelope, &releases).unwrap();
+    let public = PublicPart {
+        slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, prices: [1, 1, 1_000],
+        items: vec![MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(envelope.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None }.into()],
+        open_tickets: vec![0], opened_ggm_hex: vec![open.into()], ..PublicPart::default()
+    };
+    let a = assemble(&mut t.sequencer, &t.state, &public, &[], true).unwrap();
+    assert!(a.exits.is_empty(), "refused brain bounty offer must produce no exit");
+    assert_eq!(a.after.agents[&agent_key].agent, t.state.agents[&agent_key].agent);
+
+    // Direct AgentAct::Improve also returns the explicit named refusal on L1ZkProof.
+    let improve_act = MempoolAction::AgentMove {
+        address_hex: hex::encode(address_of(&agent_key)),
+        what: AgentAct::Improve {
+            brain: BrainWire { slbc_hex: hex::encode(&up.slbc), slrn_hex: hex::encode(&up.slrn) },
+            certificate_hex: hex::encode(up.certificate(slbc, slrn, &finder)),
+            finder_hex: hex::encode(finder),
+            least: 0,
+        },
+        number: 9,
+        with: None,
+    };
+    let r4 = t.batch(&[], vec![improve_act], &[]);
+    let err4 = r4.results[0].as_ref().unwrap_err();
+    assert!(err4.contains("refuses Mind::Vk BrainAsks improvement offers"), "unexpected improve refusal: {err4}");
+
+    // venue_modes reports L1Proof for the provable reflex agent, and Unproved if an agent's mind/terms are Mind::Vk/BrainAsks.
+    let vps = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
+    assert!(vps.iter().any(|r| r["venue"] == "agent" && r["address"] == hex::encode(address_of(&agent_key)) && r["proofMode"] == "l1_proof"), "{vps:?}");
+    let mut synthetic = t.state.clone();
+    synthetic.agents.insert([9; 4], AgentKept { terms: terms_vk, agent: Agent::new(mind_vk), last: None });
+    let vps_vk = crate::core::venue_modes::venue_proofs(&t.member, &synthetic);
+    assert!(vps_vk.iter().any(|r| r["venue"] == "agent" && r["address"] == hex::encode(address_of(&[9; 4])) && r["proofMode"] == "unproved"), "{vps_vk:?}");
 }
 
 fn weth9_node_words(bytes: &[u8]) -> Vec<u64> {

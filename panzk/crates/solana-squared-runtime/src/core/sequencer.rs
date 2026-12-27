@@ -1556,10 +1556,9 @@ impl Sequencer {
         if let Some(s) = &self.stuck {
             return Ok(vec![reply(req_id, Err(format!("this network stands still at batch {}, which nobody can prove: nothing is taken", s.seq)))]);
         }
-        c.know_draw(self.head.seq);
         // What opens an order is dropped here, before it is held, logged or passed to the other producers: an order clears by its ciphertext, and nobody needs to read it.
         c.env.drop_cap(&mut a);
-        if let Err(e) = self.thoughts.add(&c.env, &self.head, a.does_mut()) {
+        if let Err(e) = self.thoughts.add(&c.env, &self.head, &c.beacon, a.does_mut()) {
             return Ok(vec![reply(req_id, Err(e))]);
         }
         let mut out = vec![];
@@ -1695,7 +1694,6 @@ impl Sequencer {
         if self.draft.as_ref().is_some_and(|d| !idle || d.deposits() >= entries.len()) {
             return Ok(());
         }
-        c.know_draw(self.head.seq);
         loop {
             match Draft::new(&mut c.env, &self.head, &entries) {
                 Ok(d) => {
@@ -2774,7 +2772,8 @@ impl Sequencer {
     /// when L1 has waited for half of the time after which the vault may be wound out. A batch is the block of a slot, so there is one a slot.
     fn due(&mut self, c: &Common) -> bool {
         let Some(d) = &self.draft else { return false };
-        let some = !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some() || self.restocks(c) || self.slot_plan(c).is_some();
+        let waits_draw = self.head.agents.values().any(|a| a.agent.awaits().is_some_and(|w| w > self.head.ledger.slot));
+        let some = !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some() || self.restocks(c) || self.slot_plan(c).is_some() || waits_draw;
         let quiet = c.l1.as_ref().is_some_and(|l| {
             let half = l.freezes_after().map(|at| l.last_settled_slot + (at - l.last_settled_slot) / 2);
             half.is_some_and(|at| c.l1_slot >= at) && self.behind.is_empty() && l.seq == self.head.seq
@@ -2854,7 +2853,6 @@ impl Sequencer {
         if self.spoils.is_some_and(|spoils| spoils(public)) {
             return Err("it is spoiled".into());
         }
-        c.know_draw(self.head.seq);
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut a = assemble(&mut c.env, &self.head, public, &[], true)?;
         a.provable(&mut c.env, public)?;
@@ -3222,15 +3220,14 @@ impl Sequencer {
             if !given_out || growing || k.polka().is_some() || pending.is_some() {
                 out.extend(t.clock.demand(c, number, t.me, &self.key));
             }
-            let draw = self.draft.as_ref().is_some_and(|d| super::needs_draw(d.items()));
-            let fallback = began.saturating_add(if draw || given_out { 0 } else { clock.stall_slots });
+            let fallback = began.saturating_add(if given_out { 0 } else { clock.stall_slots });
             let fresh_offer = t.clock.offer(c, number, &self.key)
                 .filter(|offer| offer.tip.is_none() && t.asked.as_ref().is_none_or(|a| a.number != number || a.round < offer.view));
             if let Some(offer) = fresh_offer
                 && let Some(view) = offer.view.checked_sub(1).and_then(|v| u32::try_from(v).ok())
             {
                 let round = offer.view;
-                let can_propose = !growing && work && !draw && !given_out && self.head.seq == number && self.flight.is_none()
+                let can_propose = !growing && work && !given_out && self.head.seq == number && self.flight.is_none()
                     && self.behind.len() < MOST_UNSETTLED && k.polka().is_none() && !t.draws.past(slot)
                     && slot > k.tip().summary.global_slot && pending.is_none_or(|(s, v)| s < slot && v < view)
                     && t.proposed.is_none_or(|was| was < (number, view)) && t.mine.is_none()
@@ -3334,7 +3331,6 @@ impl Sequencer {
             let pending = self.checking.values().filter_map(|w| listed(&w.action).ok()).any(|e| self.offered.1.contains(&e.digest));
             if !pending && self.has_some(c) {
                 match self.inputs(c, Some(slot)) {
-                    Ok(public) if view.is_some() && super::needs_draw(&public.items) => {}
                     Ok(public) => p = self.close(c, Some(slot), view, public, out)?,
                     // The slot is made use of all the same.
                     Err(e) => out.push(alert("producer", format!("batch {} is not made: {e}", self.head.seq))),
@@ -3358,6 +3354,7 @@ impl Sequencer {
             || c.told.keys().any(|&(e, i)| !self.head.seats.has(e, i))
             || c.told_steps.values().any(|k| self.head.seats.takes_step(&c.env, self.head.seq, k))
             || c.slabs_for(&self.head).next().is_some() || self.slot_plan(c).is_some()
+            || self.head.agents.values().any(|a| a.agent.awaits().is_some_and(|w| w > self.head.ledger.slot))
     }
 
     /// Begin the block of the slot `win`, with the batch `p` or with nothing in it.
@@ -4059,7 +4056,6 @@ impl Sequencer {
                     let ask = |(f, k): &crate::book::Admission| WireMsg::FetchAdmission { floor_hex: hex::encode(f), circuit_hex: hex::encode(k) };
                     return Ok(lacks.iter().map(|x| to_all(BroadcastTarget::AllCommittee, ask(x))).collect());
                 }
-                c.know_draw(self.head.seq);
                 let mut a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
                 // How the orders of the flow curve are paid is of the batch, and everybody checks it there. Whoever has what pays them makes the same notes.
                 if let Some(paid) = a.flow_paid.take() {

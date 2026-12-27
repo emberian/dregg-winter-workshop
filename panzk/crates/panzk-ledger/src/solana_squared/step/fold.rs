@@ -94,6 +94,7 @@ pub const KEY_FILE: &str = "key.words";
 
 /// The files that folds, closings and roots are made with ([`Keys::read`], [`FoldBook::read_root`], and the shapes of the proofs that a node takes in), in the directory of all programs.
 pub fn files() -> Vec<std::path::PathBuf> {
+    use super::super::agent::book::SHAPE as AGENT_SHAPE;
     use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
     use super::super::fission_lob::{personal, shared};
@@ -103,7 +104,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::closing::directory::BOUND_SHAPE_NAMES;
     SHAPES.iter().chain(&ROOMS).chain(&[
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, shared::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
-        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
+        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, AGENT_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
         super::contract::PLAIN, super::contract::BETTER,
     ]).chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))

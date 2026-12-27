@@ -245,6 +245,18 @@ impl Shown {
                 }
                 t.check_node(&env.inst, claim)?;
             }
+            if let Proof::ProvedAgent(leg) = proof {
+                if !env.proved || env.code_below().is_err() {
+                    return Err("a proved agent leg needs a recursive proof root".into());
+                }
+                let shape = env.world.agents.shape.ok_or("this network names no proof shape for agents")?;
+                let key = panzk_zkvm::solana_squared::agent::book::key(&leg.terms, shape);
+                if !matches!(claim, Claim::Leg { vk, before, .. } if *vk == key.bound_vk() && *before == leg.before.root()) {
+                    return Err("a leg of another account than this agent's".into());
+                }
+                let place = panzk_zkvm::solana_squared::step::closing::Place::of(&env.inst, claim).ok_or("a claim that is no agent's leg")?;
+                leg.run_in_room(&place)?;
+            }
             if let Proof::Mosaic(t) = proof {
                 if !env.venues || !inside.is_empty() {
                     return Err("venue legs require the direct venue proof".into());

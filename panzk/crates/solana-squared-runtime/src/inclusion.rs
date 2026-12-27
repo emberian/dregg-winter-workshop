@@ -100,7 +100,7 @@ pub fn listed(action: &MempoolAction) -> Result<TxEntry, String> {
     let mut a = action.clone();
     match a.does_mut() {
         MempoolAction::ShieldedFaucet { .. } | MempoolAction::Market { act: MarketAct::Fund { .. } } => return Err("the sequencer alone signs this payment".into()),
-        MempoolAction::AgentMove { what: AgentAct::Crank { shown_hex: None }, .. } => return Err("the sequencer adds what this agent thinks: send it with that".into()),
+        MempoolAction::AgentMove { what: AgentAct::Crank { opening_hex: None, .. } | AgentAct::Crank { shown_hex: None, .. }, .. } => return Err("the sequencer adds the draw and what this agent thinks: send it with them".into()),
         MempoolAction::FlowCurveOrder { .. } | MempoolAction::SealedGgEnvelope { .. } => return Err("nobody but the sequencer can say whether this is good".into()),
         MempoolAction::ReserveBlindTicket { .. } | MempoolAction::SubmitBlindOrder { .. } => return Err("this is of one batch's tickets".into()),
         _ => {}
