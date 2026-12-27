@@ -575,6 +575,12 @@ def checkZero (x : Reg) (h : Hint) : Bool :=
   | .short e => C.isZero e h
   | .long p => C.longZero p {} h
 
+/-- A reused row may name a factor of the source product as well as a
+subproduct of the target. Resolve the residual on both sides in the same
+environment. An exact cancellation in the first pass needs no more work. -/
+def resolve (env : Env) (p : Polynomial) : Polynomial :=
+  p.flatMap fun t => t.1.foldr (fun a q => Polynomial.mul (read env a) q) (Polynomial.const t.2)
+
 def agrees (x : Reg) (a : Nat) (h : Hint) : Bool :=
   if h.expand.isEmpty then
     match x with
@@ -582,7 +588,9 @@ def agrees (x : Reg) (a : Nat) (h : Hint) : Bool :=
     | .long p => C.longZero p (.atom a) h
   else
     match C.definitions h.expand C.initial with
-    | some env => (Polynomial.norm (C.poly x ++ read env a)).isEmpty
+    | some env =>
+      let diff := Polynomial.norm (C.poly x ++ read env a)
+      (Polynomial.norm (resolve env diff)).isEmpty
     | none => false
 
 /-- A register by its program index. -/
@@ -888,6 +896,19 @@ theorem checkZero_val (H : C.Holds W) (x : Reg) (hint : Hint) (h : C.checkZero x
     rw [Expr.val_empty] at hz
     exact eq_of_add hz
 
+theorem resolve_val {env : Env} (h : Valid W env) (p : Polynomial) :
+    Polynomial.val W (resolve env p) = Polynomial.val W p := by
+  unfold resolve
+  rw [flat_val]
+  refine sumL_congr _ (fun t => ?_) p
+  obtain ⟨xs, k⟩ := t
+  simp only [Polynomial.eval]
+  induction xs with
+  | nil => rw [List.foldr_nil, Polynomial.val_const, Polynomial.variables]; grind
+  | cons x xs ih =>
+    rw [List.foldr_cons, Polynomial.val_mul, read_val h, ih, Polynomial.variables]
+    grind
+
 theorem agrees_val (H : C.Holds W) (x : Reg) (a : Nat) (hint : Hint)
     (h : C.agrees x a hint = true) : x.val W = mv W a := by
   unfold agrees at h
@@ -903,7 +924,7 @@ theorem agrees_val (H : C.Holds W) (x : Reg) (a : Nat) (hint : Hint)
     · rename_i env he
       have hv := definitions_valid H _ _ env (initial_valid H) he
       have hz := congrArg (Polynomial.val W) (List.isEmpty_iff.mp h)
-      rw [Polynomial.val_norm, Polynomial.val_add, poly_val H, read_val hv] at hz
+      rw [Polynomial.val_norm, resolve_val hv, Polynomial.val_norm, Polynomial.val_add, poly_val H, read_val hv] at hz
       exact eq_of_add hz
     · cases h
 
@@ -2171,6 +2192,15 @@ private def exampleCircuit : Circuit :=
     let p := Reg.long [([512, 544, 576], 1)]
     exampleCircuit.agrees p 128 { expand := [3, 4] } &&
     exampleCircuit.agrees p 128 { expand := [4] } == false
+
+-- A shared pair can already be a factor of the other product. The two
+-- products (ac)b and ((ab)a)b share ab, and ab also has its own check.
+#guard
+    let p : List (VOp bin192) :=
+      [.input 0 0, .input 0 3, .input 0 6, .mul 0 1, .mul 0 2, .mul 4 1,
+       .mul 3 0, .mul 6 1, .mul 5 7, .zero 8, .zero 3]
+    let C := (compile [p] 0 0 [] [] #[] 0).1
+    C.inOrder && (C.hints.flatten.countP (fun h => !h.expand.isEmpty) == 2) && C.check [p]
 
 #assert_std_axioms Circuit.agrees_val Circuit.addScaled_val Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes Shown.covers_says Shown.all_covers Shown.custody_covers Shown.custody_words compile
 
