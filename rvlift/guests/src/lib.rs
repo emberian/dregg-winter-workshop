@@ -120,6 +120,11 @@ pub mod timelock;
 pub fn kv_contract<const K: usize>(
     apply: fn(&kv_sdk::ContractCtx, &mut kv_sdk::KvStore<'_>) -> Result<(), kv_sdk::Error>,
 ) -> usize {
+    // Keep the ABI marker in the loaded image even under LTO. The key
+    // includes those bytes. The emitter refuses ordinary port registration
+    // of a guest whose row authentication is supplied by the KV book.
+    static KV_ABI: [u8; 16] = *b"SSQKV-CALLER-v01";
+    core::hint::black_box(&KV_ABI);
     use kv_sdk::*;
     let mut rows = [[0; ROW]; K];
     let mut place = [0; CONTEXT];
