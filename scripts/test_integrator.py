@@ -32,12 +32,12 @@ class Registries(unittest.TestCase):
         self.scripts = self.root / "scripts"
         self.scripts.mkdir()
 
-    def commit(self):
+    def commit(self, *files):
         def git(*args):
             subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@localhost",
                             "-c", "commit.gpgSign=false", *args], cwd=self.root, check=True)
         git("init", "-q")
-        git("add", "scripts")
+        git("add", "scripts", *files)
         git("commit", "-qm", "fixture")
         git("update-ref", "refs/remotes/origin/main", "HEAD")
 
@@ -67,6 +67,33 @@ class Registries(unittest.TestCase):
             self.assertEqual(I.lacks("HEAD"), ["out/a", "out/old"])
             self.assertEqual([r[0] for r in I.cannot_run("HEAD")], order)
             self.assertEqual(I.cannot_run("not-fetched"), [])
+
+    def test_census_archive_keeps_the_revision_toolchain_and_gate_rows(self):
+        import gate_census
+        pin = self.root / "rust-toolchain.toml"
+        pin.write_text('[toolchain]\nchannel = "1.99.1"\n')
+        (self.root / "Cargo.toml").touch()
+        (self.root / "Cargo.lock").touch()
+        (self.root / "example.rs").touch()
+        (self.scripts / "gates.d").mkdir()
+        row = "test\tcrate\tlib\t-\tfilter\tlight\t-\t-\n"
+        (self.scripts / "gates.d/test.tsv").write_text(row)
+        self.commit("Cargo.toml", "example.rs")
+        self.commit(pin.name, "Cargo.lock")
+        pin.write_text("newer")
+        with patch.object(gate_census, "__file__", str(self.scripts / "gate_census.py")):
+            with gate_census.tree_of("HEAD") as tree:
+                self.assertIn("1.99.1", (tree / pin.name).read_text())
+                self.assertTrue((tree / "Cargo.lock").is_file())
+                with patch.object(gate_census.subprocess, "run") as cargo:
+                    cargo.return_value.stdout = '{"packages": []}'
+                    gate_census.packages(tree)
+                    self.assertEqual(cargo.call_args.kwargs["cwd"], tree)
+                self.assertEqual([line for line, _ in gate_census.rows(tree)], [row.rstrip()])
+            with gate_census.tree_of("HEAD^") as tree:
+                self.assertFalse((tree / pin.name).exists())
+                self.assertFalse((tree / "Cargo.lock").exists())
+                self.assertEqual([line for line, _ in gate_census.rows(tree)], [row.rstrip()])
 
     def test_empty_or_truncated_tables_do_not_lose_history(self):
         gate = self.scripts / "integrator-gates.tsv"

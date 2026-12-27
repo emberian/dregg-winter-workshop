@@ -211,9 +211,12 @@ def tree_of(rev):
         # cargo wants every target's file and every member's manifest, and nothing of a build.
         # Pin both path selection and archive. git archive rejects a missing directory on older commits.
         rev = subprocess.check_output(["git", "-C", str(here), "rev-parse", "--verify", rev + "^{commit}"], text=True).strip()
-        gate_paths = subprocess.check_output(["git", "-C", str(here), "ls-tree", "--name-only", rev, "--",
-                                              registries.GATES, registries.DIRECTORY[registries.GATES]], text=True).splitlines()
-        tar = subprocess.run(["git", "-C", str(here), "archive", rev, "--", "Cargo.lock", ":(glob)**/Cargo.toml", ":(glob)**/*.rs", *gate_paths],
+        # The temporary directory is outside the checkout. Without the
+        # revision's Rust pin, a worker may run a different Cargo or none.
+        optional = [registries.GATES, registries.DIRECTORY[registries.GATES], "rust-toolchain.toml", "rust-toolchain", "Cargo.lock"]
+        present = subprocess.check_output(["git", "-C", str(here), "ls-tree", "--name-only", rev, "--", *optional],
+                                          text=True).splitlines()
+        tar = subprocess.run(["git", "-C", str(here), "archive", rev, "--", ":(glob)**/Cargo.toml", ":(glob)**/*.rs", *present],
                              capture_output=True, check=True).stdout
         subprocess.run(["tar", "-x", "-C", t], input=tar, check=True)
         yield Path(t).resolve()
@@ -258,4 +261,11 @@ def report(tree, args):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as exc:
+        details = exc.stderr or ""
+        if isinstance(details, bytes):
+            details = details.decode(errors="replace")
+        print(f"gate census: {exc}\n{details.strip()}", file=sys.stderr)
+        sys.exit(exc.returncode)

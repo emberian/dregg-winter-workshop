@@ -98,8 +98,10 @@ lean_targets() {
 # may compare those files with their definitions, Git does not
 # hold them, and the sync keeps this tree's old copies: they are emitted before the project builds.
 lean_own_artifacts() {
-  python3 scripts/registries.py artifacts | awk -F'\t' -v p="$1" '!/^#/ && $2 == "lean" && $3 == p {
-    n = split($6, o, " "); for (i = 1; i <= n; i++) if (index(o[i], p "/") == 1) { print $1; next } }'
+  # The driver is current but a historical export may predate registries.py.
+  # Let its own emit-all render the table: name, kind, directory, target, outputs.
+  bash scripts/emit-all --list | awk -F'\t' -v p="$1" '!/^#/ && $2 == "lean" && $3 == p {
+    n = split($5, o, " "); for (i = 1; i <= n; i++) if (index(o[i], p "/") == 1) { print $1; next } }'
 }
 
 vulkan_crates() { # root-workspace crates that have a `vulkan` feature
@@ -316,9 +318,15 @@ done
 # Lake rebuild only what differs. Build outputs (.lake, target) are never deleted, nor are the
 # emitted artifacts (scripts/emit-all --outputs), which the emit step brings up to date.
 PROTECT=()
+# Stop before rsync --delete if the output inventory could not be read.
+if ! outputs=$(bash "$STAGE/scripts/emit-all" --outputs); then
+  echo "hbox_verdict: could not read the output inventory" >&2
+  exit 2
+fi
+[ -n "$outputs" ] || { echo "hbox_verdict: empty output inventory" >&2; exit 2; }
 while read -r o; do
   case $o in */) PROTECT+=(--filter "P /${o}*") ;; *) PROTECT+=(--filter "P /$o") ;; esac
-done < <(bash "$STAGE/scripts/emit-all" --outputs)
+done <<< "$outputs"
 rsync -rlc --no-times --delete --exclude .lake/ --exclude /target/ ${PROTECT[@]+"${PROTECT[@]}"} \
   -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
 # Only nohup is backgrounded (`cd X && nohup ... &` would leave a subshell holding ssh's channel
