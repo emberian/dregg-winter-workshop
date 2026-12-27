@@ -375,7 +375,7 @@ def plan(tree, base, paths):
             scripts.add(f)
         elif f in (GATES, ARTS, '.gitignore', 'scripts/check-artifacts'):
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
-        elif f.endswith(('.md', '.txt', '.rst', '.tex', '.bib')):
+        elif f.endswith(('.md', '.txt', '.rst', '.tex', '.bib', '.typ')):
             jobs.append(Job('lb', ('git', 'diff', '--check', base, tree.commit)))
         elif f.endswith('.py'):
             if f in ('scripts/check.py', 'scripts/change.py', 'scripts/change_plan.py', 'scripts/test_change.py'):
@@ -386,6 +386,8 @@ def plan(tree, base, paths):
                 jobs.append(Job('lb', ('python3', '-m', 'py_compile', f)))
         else:
             raise ValueError('no narrow check known for ' + f)
+    if any(f.startswith('docs/manual/') for f in paths):
+        jobs.append(Job('lb', ('python3', '-B', 'scripts/check_manual_sources.py', tree.commit)))
     if leans:
         jobs.extend(lean(tree, leans, rows, notes))
     for d, files in crates.items():

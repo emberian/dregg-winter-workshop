@@ -476,6 +476,15 @@ class Candidate(unittest.TestCase):
         self.assertEqual(set(plan(tree, self.base, set(files))[0]),
                          {Job('lb', ('git', 'diff', '--check', self.base, tree.commit))})
 
+    def test_manual_typ_is_docs_and_checks_manual_sources(self):
+        files = {'docs/manual/ch02.typ': 'a\n', 'docs/papers/p/draft.typ': 'b\n'}
+        tree, _ = self.make(files)
+        self.assertEqual(plan(tree, self.base, {'docs/papers/p/draft.typ'})[0],
+                         [Job('lb', ('git', 'diff', '--check', self.base, tree.commit))])
+        self.assertEqual(set(plan(tree, self.base, {'docs/manual/ch02.typ'})[0]),
+                         {Job('lb', ('git', 'diff', '--check', self.base, tree.commit)),
+                          Job('lb', ('python3', '-B', 'scripts/check_manual_sources.py', tree.commit))})
+
     def test_types_of_a_project_below_its_package(self):
         files = {'web/package.json': '{}', 'web/tsconfig.json': '{}', 'web/ext/tsconfig.json': '{}',
                  'web/a.ts': 'export {}', 'web/ext/b.ts': 'export {}'}
