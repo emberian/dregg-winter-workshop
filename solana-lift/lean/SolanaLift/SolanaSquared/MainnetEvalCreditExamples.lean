@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Ran.Log
-import SolanaLift.SolanaSquared.MainnetEvalCreditSite
+import SolanaLift.SolanaSquared.MainnetEvalCreditInputs
 import SolanaLift.SolanaSquared.MainnetEvalCreditNative
 import SolanaLift.Vault.CleanLedgerRuns
 
@@ -127,6 +127,8 @@ def exercise (elf : ByteArray) : Except String (Nat × Nat × Nat) := do
   let some (rp,false) := env.bpfTarget? u ix | throw "vault did not load"
   let .ok sr := serializeParameters (.ofFeatures env.features) u ix false | throw "serialization failed"
   let c : Course := ⟨env,4,u,ix,1400000,rp,sr⟩
+  unless ownerInputs c elf do throw "owner path did not certify"
+  if ownerInputs c .empty then throw "accepted an unrelated program image"
   let result := c.done
   unless result.result = .ok () do throw s!"claim failed: {repr result.result}"
   let some child := result.txn.trace[1]? | throw "missing transfer"
