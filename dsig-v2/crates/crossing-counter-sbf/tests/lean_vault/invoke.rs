@@ -400,7 +400,25 @@ fn swept_call_fills_or_rolls_back() {
         assert_eq!(after.inbox_seq, if paid == 60 { 3 } else { 2 });
         assert!(BatchOutboxV3::from_bytes(&b.get(&ob).data).unwrap().is_claimed(1));
         let done = snapshot(&b);
-        assert!(send(&mut b, data).is_err());
+        // Replay with a fresh sponsor and valid, unused record PDAs. It
+        // must be the spent bit that refuses, before the venue runs again.
+        let other = Keypair::new_from_array([0x54; 32]);
+        b.put(other.pubkey(), SYSTEM, 100_000_000, vec![]);
+        let mut replay = accounts.clone();
+        let i = replay.len() - 3;
+        replay[i] = rw(inbox(after.inbox_seq));
+        replay[i + 1] = rw(inbox(after.inbox_seq + 1));
+        replay[i + 2] = AccountMeta::new(other.pubkey(), true);
+        let claimed = |logs: &[String]| {
+            let bit = format!("Program {PROGRAM} failed: custom program error: 0x{:x}", 412 + 1);
+            assert!(logs.iter().any(|l| l == &bit), "{logs:#?}");
+            assert!(!logs.iter().any(|l| l.starts_with(&format!("Program {venue} invoke"))));
+        };
+        assert!(node::send_lean_traced(&mut b, TRAMPOLINE, &[], replay, data, &[&other], claimed).is_err());
         assert_eq!(done, snapshot(&b));
+        assert_eq!(b.get(&other.pubkey()).lamports, 100_000_000);
+        for seq in [after.inbox_seq, after.inbox_seq + 1] {
+            assert!(b.get(&inbox(seq)).data.is_empty());
+        }
     }
 }
