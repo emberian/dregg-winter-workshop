@@ -8,6 +8,7 @@ in the files beside the requests and in origin/main, so when a leader ends, the 
 A request is told red only by a check of its commit alone over main. When a group is red, those who may have
 caused it are asked again in smaller groups, and the others go on without them.
 """
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -27,6 +28,7 @@ LANE = c.TOGETHER
 MOST = 8
 POLL = 0.3
 BEHIND = 25  # commits
+RENEW = 180  # seconds
 
 
 def directory():
@@ -84,6 +86,9 @@ class Request:
     def answer(self, status, reason):
         c.say(f'  {self.lane}: {("green", "red", "no answer", "goes on alone")[3 if status is None else status]} {reason}')
         store(self.path.with_suffix('.answer'), [status, reason])
+        with (self.path.parent / 'answers.tsv').open('a') as out:
+            waited = time.time() - int(self.id.split('-')[0]) / 1e9
+            print(time.strftime('%m-%d %H:%M:%S'), self.lane, status, f'{waited:.0f}', ' '.join(reason.split())[:300], sep='\t', file=out)
 
     def landed(self, tip):
         """A leader may have ended between its push and the answers. main says whether the push arrived."""
@@ -129,13 +134,28 @@ def requests(d):
     return sorted(out, key=lambda r: (r.state['since'], r.id))
 
 
-def holders():
-    """Who has which file of this checkout locked on the bus."""
+def leases():
+    """The locks of the bus on files of this checkout."""
     root = git('rev-parse', '--show-toplevel').decode().strip() + '/'
     bus = json.loads(subprocess.check_output(['cv', 'bus', 'overview', '--channel', 'dww', '--json']))
-    names = {lock['resource'].split(':', 2)[-1]: lock['holder']['name'] for lock in bus['leases']
-             if lock['resource'].startswith('file:')}
-    return {f.removeprefix(root): name for f, name in names.items() if f.startswith(root)}
+    return {f.removeprefix(root): lock for lock in bus['leases'] if lock['resource'].startswith('file:')
+            and (f := lock['resource'].split(':', 2)[-1]).startswith(root)}
+
+
+def holders():
+    return {f: lock['holder']['name'] for f, lock in leases().items()}
+
+
+def renew_locks(lane, files):
+    """What the lane has locked stays locked while its request waits. The leader sends back what another has locked since."""
+    try:
+        ending = [lock['resource'] for f, lock in leases().items() if f in files and lock['holder']['name'] == lane
+                  and datetime.fromisoformat(lock['expires_at']).timestamp() < time.time() + 3 * RENEW]
+        if ending:
+            subprocess.run(['cv', 'bus', 'renew', '--as', lane, '--channel', 'dww', '--ttl', f'{3 * RENEW}s', *ending],
+                           capture_output=True, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        c.say(f'could not renew the locks: {e}')
 
 
 def chain(tmp, tip, waiting):
@@ -310,13 +330,22 @@ def join(lane, base, tree, files, message, inputs):
     d = directory()
     path = d / f'{time.time_ns()}-{secrets.token_hex(3)}.json'
     name, mail = git('log', '-1', '--format=%an%n%ae', tree.commit).decode().splitlines()
-    new, seen = path.with_suffix('.new'), None
+    new, seen, done = path.with_suffix('.new'), None, threading.Event()
+
+    def keep():
+        while not done.is_set():
+            renew_locks(lane, files)
+            done.wait(RENEW)
+
     with locked(new) as mine:
         json.dump({'lane': lane, 'base': base, 'commit': tree.commit, 'files': sorted(files), 'message': message,
                    'inputs': inputs, 'author': {'GIT_AUTHOR_NAME': name, 'GIT_AUTHOR_EMAIL': mail}}, mine)
         mine.flush()
         new.rename(path)
         try:
+            if reason := Request(path).unfit(holders()):
+                return 2, reason
+            threading.Thread(target=keep, daemon=True).start()
             while True:
                 if path.with_suffix('.answer').exists():
                     status, reason = json.loads(path.with_suffix('.answer').read_text())
@@ -338,4 +367,5 @@ def join(lane, base, tree, files, message, inputs):
                     c.say(f'waiting, {len(list(d.glob("*.json")))} requests here. A round of another lane runs, logs {run}')
                 time.sleep(POLL)
         finally:
+            done.set()
             forget(path)

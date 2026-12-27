@@ -3,6 +3,7 @@
 
 Only `lb` and `cv` are stand-ins. This lb reads the candidate it is sent out of Git and prints what a box prints.
 """
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -65,7 +66,7 @@ for job in jobs:
         print('check-artifacts ' + rev[:7] + ': 0 jobs, 0 outputs, 0 to fix')
 end(0)
 ''' % sys.executable
-CV = '#!/bin/sh\ncat "$FIXTURE/bus"\n'
+CV = '#!/bin/sh\n[ "$2" = overview ] && exec cat "$FIXTURE/bus"\necho "$*" >> "$FIXTURE/renewed"\n'
 CLIENT = 'import sys, change; sys.exit(change.main(sys.argv[1:]))'
 
 
@@ -112,9 +113,10 @@ class Together(unittest.TestCase):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(text)
 
-    def bus(self, **locks):
+    def bus(self, ends=3600, **locks):
+        ends = datetime.fromtimestamp(time.time() + ends, timezone.utc).isoformat()
         text = json.dumps({'agents': [], 'leases': [
-            {'resource': f'file:mac:{self.repo}/{f}', 'holder': {'name': who, 'channel': 'dww'}} for f, who in locks.items()]})
+            {'resource': f'file:mac:{self.repo}/{f}', 'expires_at': ends, 'holder': {'name': who, 'channel': 'dww'}} for f, who in locks.items()]})
         (self.at / 'bus.new').write_text(text)
         (self.at / 'bus.new').replace(self.at / 'bus')
 
@@ -196,7 +198,7 @@ class Together(unittest.TestCase):
                                   self.base + '..main').splitlines(),
                          ['First author one <one@example.invalid>', 'Second author two <two@example.invalid>'])
         self.assertIn(self.git('-C', str(self.origin), 'rev-parse', 'main~1'), self.said(a))
-        self.assertEqual({f.name for f in self.landing.iterdir()}, {'leader', 'rounds', 'rounds.tsv', 'base'})
+        self.assertEqual({f.name for f in self.landing.iterdir()}, {'leader', 'rounds', 'rounds.tsv', 'answers.tsv', 'base'})
 
     def test_red_goes_to_the_one_that_is_red_alone(self):
         bad, good, more = self.grouped(('bad', self.edit('a', 'broken')), ('good', self.edit('b', 'x')), ('more', self.edit('d', 'x')))
@@ -383,6 +385,16 @@ class Together(unittest.TestCase):
             self.ends(self.client(lane, self.edit(crate, 'x')), 0)
         # The first round knew no base and asked too.
         self.assertEqual((self.at / 'syncs').read_text(), 'xx')
+
+    def test_locks_last_as_long_as_the_request(self):
+        self.bus(ends=60, **{'a/src/lib.rs': 'one', 'b/src/lib.rs': 'one', 'd/src/lib.rs': 'other'})
+        self.ends(self.client('one', self.edit('a', 'x')), 0)
+        self.assertEqual((self.at / 'renewed').read_text().splitlines(),
+                         [f'bus renew --as one --channel dww --ttl 540s file:mac:{self.repo}/a/src/lib.rs'])
+        # Another's lock is told at once, before any wait.
+        lock = landing.locked(self.landing / 'leader')
+        self.addCleanup(lock.close)
+        self.assertIn('d/src/lib.rs is locked by other', self.ends(self.client('two', self.edit('d', 'x'), waits=False), 2))
 
     def test_documents_land_as_before(self):
         copy = self.at / 'notes'
