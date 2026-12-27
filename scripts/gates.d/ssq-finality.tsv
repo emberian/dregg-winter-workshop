@@ -1,0 +1,4 @@
+ssq-journeys-finality	panzk-ledger	lib	-	solana_squared::l2_rollup_finality::tests::finality_leg::checkpoint_to_partition solana_squared::l2_rollup_finality::tests::finality_leg::price_is_the_canonical_read	light	-	--exact
+ssq-journeys-finality	panzk-ledger	lib	-	solana_squared::l2_rollup_finality::tests::finality_leg::compact_proofs	heavy	GATE_GB=32	--exact --ignored --nocapture --test-threads=1
+ssq-journeys-finality	panzk-ledger	lib	-	solana_squared::l2_rollup_finality::tests::finality_leg::compact_executions	light	-	--exact --ignored --nocapture --test-threads=1
+ssq-journeys-finality	solana-squared-runtime	lib	-	claims::finality::tests::	light	-	-

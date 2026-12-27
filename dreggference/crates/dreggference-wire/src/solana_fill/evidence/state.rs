@@ -31,44 +31,62 @@ fn nodes<'a>(proof: &'a [Vec<u8>]) -> Vec<Item<'a>> {
 /// reads them. `account_proof` and `storage_proof` are the nodes `eth_getProof` gives, from the root down; where the account has no storage the second is empty, or the one node `0x80` of the empty trie.
 /// A state without accounts has that node for its root too, and every word in it is zero.
 pub fn storage_word(state: &Word, account: &[u8; 20], slot: &Word, account_proof: &[Vec<u8>], storage_proof: &[Vec<u8>]) -> Check<Word> {
-    /// Keccak-256 of the empty trie.
-    const EMPTY: Word = [
-        0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e, 0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63,
-        0xb4, 0x21,
-    ];
-    let nothing = |rest: &[Vec<u8>]| if rest.is_empty() { Ok([0; 32]) } else { Err("a proof of a storage that is not there") };
-    if account_proof.len() > 65 || storage_proof.len() > 65 {
-        return Err("a proof longer than a path");
+    Account::open(state, account, account_proof)?.word(slot, storage_proof)
+}
+
+/// Reuse one authenticated account across storage queries in a single state.
+/// Keep the unparsed fields private. Each operation validates just the field
+/// it needs, as in the one-shot accessors.
+pub struct Account<'a>(Option<&'a [u8]>);
+
+impl<'a> Account<'a> {
+    pub fn open(state: &Word, account: &[u8; 20], proof: &'a [Vec<u8>]) -> Check<Self> {
+        if proof.len() > 65 {
+            return Err("a proof longer than a path");
+        }
+        Ok(Self(lookup(*state, &keccak256_hash(account), &nodes(proof))?))
     }
-    let Some(leaf) = lookup(*state, &keccak256_hash(account), &nodes(account_proof))? else {
-        return nothing(storage_proof);
-    };
-    let [_, _, storage, _] = Item::parse(leaf)?.fields()?;
-    let storage: Word = array(storage.bytes()?)?;
-    if storage == EMPTY {
-        return nothing(if matches!(storage_proof, [n] if n[..] == [0x80]) { &[] } else { storage_proof });
+
+    pub fn code_hash(&self) -> Check<Word> {
+        let [_, _, _, code] = Item::parse(self.0.ok_or("no such account")?)?.fields()?;
+        array(code.bytes()?)
     }
-    let Some(value) = lookup(storage, &keccak256_hash(slot), &nodes(storage_proof))? else {
-        return Ok([0; 32]);
-    };
-    // A word is the number without its leading zeros.
-    let n = Item::parse(value)?.bytes()?;
-    if n.is_empty() || n.len() > 32 || n[0] == 0 {
-        return Err("a storage word");
+
+    pub fn word(&self, slot: &Word, storage_proof: &[Vec<u8>]) -> Check<Word> {
+        /// Keccak-256 of the empty trie.
+        const EMPTY: Word = [
+            0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e, 0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63,
+            0xb4, 0x21,
+        ];
+        let nothing = |rest: &[Vec<u8>]| if rest.is_empty() { Ok([0; 32]) } else { Err("a proof of a storage that is not there") };
+        if storage_proof.len() > 65 {
+            return Err("a proof longer than a path");
+        }
+        let Some(leaf) = self.0 else {
+            return nothing(storage_proof);
+        };
+        let [_, _, storage, _] = Item::parse(leaf)?.fields()?;
+        let storage: Word = array(storage.bytes()?)?;
+        if storage == EMPTY {
+            return nothing(if matches!(storage_proof, [n] if n[..] == [0x80]) { &[] } else { storage_proof });
+        }
+        let Some(value) = lookup(storage, &keccak256_hash(slot), &nodes(storage_proof))? else {
+            return Ok([0; 32]);
+        };
+        // A word is the number without its leading zeros.
+        let n = Item::parse(value)?.bytes()?;
+        if n.is_empty() || n.len() > 32 || n[0] == 0 {
+            return Err("a storage word");
+        }
+        let mut word = [0; 32];
+        word[32 - n.len()..].copy_from_slice(n);
+        Ok(word)
     }
-    let mut word = [0; 32];
-    word[32 - n.len()..].copy_from_slice(n);
-    Ok(word)
 }
 
 /// The hash of the code of `account` under the state root `state`, by the nodes `eth_getProof` gives. An account that is not there has none.
 pub fn code_hash(state: &Word, account: &[u8; 20], proof: &[Vec<u8>]) -> Check<Word> {
-    if proof.len() > 65 {
-        return Err("a proof longer than a path");
-    }
-    let leaf = lookup(*state, &keccak256_hash(account), &nodes(proof))?.ok_or("no such account")?;
-    let [_, _, _, code] = Item::parse(leaf)?.fields()?;
-    array(code.bytes()?)
+    Account::open(state, account, proof)?.code_hash()
 }
 
 #[cfg(test)]

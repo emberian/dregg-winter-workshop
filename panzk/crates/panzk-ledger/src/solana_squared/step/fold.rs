@@ -97,6 +97,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
     use super::super::fission_lob::personal;
+    use super::super::l2_rollup_finality::port::BOOKS as FINALITY_BOOKS;
     use super::super::venue_circuit::general::{DEALER_SHAPE, LADDER_SHAPE};
     use super::closing::credential_door::{ACT_SHAPE, CRED_CHILD_SHAPE, WORD_SHAPE};
     use super::closing::directory::BOUND_SHAPE_NAMES;
@@ -106,6 +107,10 @@ pub fn files() -> Vec<std::path::PathBuf> {
         super::contract::PLAIN, super::contract::BETTER,
     ]).chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
+        .chain(FINALITY_BOOKS.iter().flat_map(|name| [
+            std::path::Path::new("finality").join(format!("{name}.semstate")),
+            std::path::Path::new("finality").join(name).join("verifier.desc"),
+        ]))
         .chain(super::super::bounty::port::BOOKS.iter().flat_map(|name| {
             let dir = std::path::Path::new("kernel_bounty");
             [dir.join(format!("{name}.semstate")), dir.join(name).join("verifier.desc")]

@@ -566,6 +566,11 @@ impl Env {
                 if !signer_pubkey_hex.is_empty() { return Err(UNSIGNED.into()); }
                 Ok(())
             }
+            MempoolAction::Market { act: MarketAct::Claims { of } } if self.proved
+                && matches!(of, crate::claims::Act::Open { .. } | crate::claims::Act::Follow { .. } | crate::claims::Act::Show { .. }) => {
+                // Work::claims also checks the exact registered program, market request and heads.
+                self.code_below().map(|_| ())
+            }
             MempoolAction::Market { .. } if self.proved => Err(UNREAD.into()),
             MempoolAction::FissionOrder { signer_pubkey_hex, .. } if self.proved && !signer_pubkey_hex.trim().is_empty() => Err(UNSIGNED.into()),
             _ => Ok(()),
@@ -2874,6 +2879,8 @@ pub(crate) struct Work {
     /// What shows each claim of `batch`, in their order. A place is empty where the proof is its maker's alone and this node makes the batch again without it: a pool's or a book's of the orders it took.
     /// So the maker and the members have as many places, and whatever is a function of them is the same at both.
     proofs: Vec<Option<Proof>>,
+    /// Checked executions in proof-slot order. Only the producer proves them.
+    pub(crate) finality: Vec<crate::claims::finality::Pending>,
     pub(crate) kernel_bounty: Vec<crate::kernel_bounty_proved::Pending>,
     pub(crate) state: DeskState,
     /// The accounts that went home, as they left.
@@ -3134,6 +3141,7 @@ impl Work {
         let (pool, markets) = (records.pool.len(), records.markets.len());
         (self.state.svm, self.state.records) = (svm, records);
         let (history, book, unsigned) = (self.history.clone(), self.book.clone(), self.unsigned.clone());
+        let finality = self.finality.len();
         let (proofs, kernel_bounty, gone, recursive, first_programs, pending) = (self.proofs.len(), self.kernel_bounty.len(), self.gone.len(), self.recursive, self.first_programs, self.pending_doors.len());
         let result = f(self);
         if result.is_err() {
@@ -3149,6 +3157,7 @@ impl Work {
             (self.state, self.history, self.book, self.unsigned, self.recursive, self.first_programs) = (state, history, book, unsigned, recursive, first_programs);
             self.pending_doors.truncate(pending);
             self.proofs.truncate(proofs);
+            self.finality.truncate(finality);
             self.kernel_bounty.truncate(kernel_bounty);
             self.gone.truncate(gone);
         } else {
@@ -3177,6 +3186,7 @@ impl Work {
     pub(crate) fn isolated<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let alone = Batch::new(*self.batch.instance(), self.batch.ledger());
         let batch = std::mem::replace(&mut self.batch, alone);
+        let finality = std::mem::take(&mut self.finality);
         let (proofs, kernel_bounty, gone, unsigned, recursive, first_programs, pending_doors) = (
             std::mem::take(&mut self.proofs),
             std::mem::take(&mut self.kernel_bounty),
@@ -3188,6 +3198,7 @@ impl Work {
         );
         let result = self.with_state(|w| Err::<(), _>(f(w))).unwrap_err();
         (self.batch, self.proofs, self.kernel_bounty, self.gone, self.unsigned, self.recursive, self.first_programs, self.pending_doors) = (batch, proofs, kernel_bounty, gone, unsigned, recursive, first_programs, pending_doors);
+        self.finality = finality;
         result
     }
 
@@ -5349,7 +5360,7 @@ impl Draft {
         }
         let opening_fees = batch.ledger().fees;
         let inbox = state.ledger.inbox;
-        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], kernel_bounty: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None, recursive: false, first_programs: 0, pending_doors: vec![] };
+        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], finality: vec![], kernel_bounty: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None, recursive: false, first_programs: 0, pending_doors: vec![] };
         let slot = w.slot();
         w.book.unfinished(&mut w.state.names, inbox);
         w.book.expire(&w.state.names, slot);
@@ -5363,6 +5374,10 @@ impl Draft {
                 goes_on = tried(env, &mut w, |env, w| w.resolve(env)).is_ok();
             }
             goes_on |= env.markets.as_ref().zip(w.state.markets.as_ref()).is_some_and(|(e, m)| m.waits(e, w.slot()));
+        } else if env.proved && !env.custody_room && crate::claims::finality::waits(&w) {
+            if w.isolated(|then| crate::claims::finality::due(then, env)).is_ok_and(|b| b) {
+                goes_on = tried(env, &mut w, |env, w| crate::claims::finality::due(w, env)).is_ok();
+            }
         }
         w.fits(env)?;
         let deposits = entries.iter().map(|e| e.of.clone()).collect();
@@ -6540,6 +6555,23 @@ fn tried_with<R, T: Clone>(
         if alone.batch.exits().iter().any(|x| x.to == key_of(&env.instance)) {
             return Err("that is the vault's own address, and nobody could ever have Solana pay it: name an address of yours".into());
         }
+        // A finality action has one bound claim and no other legs. Its
+        // registered book has just run on this exact pre-state and Place.
+        // The maker must fill this same slot before finish_proofs. Members
+        // verify the transmitted proof against the assembled claim.
+        if !alone.finality.is_empty() {
+            let ([pending], [claim], [None]) = (alone.finality.as_slice(), alone.batch.claims(), alone.proofs.as_slice()) else {
+                return Err("unexpected claims alongside a finality action".into());
+            };
+            env.custody_claims(alone.batch.claims())?;
+            env.code_below()?;
+            if !env.proved || !alone.recursive || !pending.matches(0, claim) {
+                return Err("a finality proof for another action".into());
+            }
+            alone.state.shown_to(env);
+            alone.batch.run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
+            return Ok(());
+        }
         // Bound lane-18 kernel bounty legs have executed their SemVM book and
         // checked their room bounds; any companion leg (e.g. sponsor's Signed
         // leg in KernelBountyFund) is checked by env.shows + all_shown here.
@@ -7305,6 +7337,9 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
 
     let (deposits, flow_paid, flow_owed) = (d.deposits, d.flow_paid, d.flow_owed);
     if prove {
+        for pending in std::mem::take(&mut d.w.finality) {
+            pending.prove(env, &mut d.w)?;
+        }
         for pending in std::mem::take(&mut d.w.kernel_bounty) {
             pending.prove(env, &mut d.w)?;
         }

@@ -59,6 +59,9 @@ use crate::core::venue_modes::ProofMode;
 use crate::markets::{Markets, MarketsEnv, NotePays, not_in, would_fill};
 use crate::wire::{BatchNotes, BinReader, BinWriter, ShieldedRecordWire};
 
+#[path = "claims_finality.rs"]
+pub(crate) mod finality;
+
 /// Markets of a network at once.
 const MOST_MARKETS: usize = 64;
 /// A market's history, in bytes.
@@ -825,6 +828,8 @@ pub fn quote_settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &st
 /// A market as the last batch has it.
 #[derive(Clone, Debug)]
 pub struct Held {
+    /// The authenticated opening of a feed-only canonical market.
+    pub finality: Option<panzk_zkvm::solana_squared::l2_rollup_finality::leg::State>,
     pub of: ClaimsConfig,
     pub market: Market,
     /// The last batch of its hall that was resolved, and in which of the ledger's.
@@ -837,7 +842,7 @@ pub struct Held {
 
 impl PartialEq for Held {
     fn eq(&self, o: &Self) -> bool {
-        self.of == o.of && self.cleared == o.cleared && self.shown == o.shown && self.dealer == o.dealer && self.market.to_bytes() == o.market.to_bytes()
+        self.finality == o.finality && self.of == o.of && self.cleared == o.cleared && self.shown == o.shown && self.dealer == o.dealer && self.market.to_bytes() == o.market.to_bytes()
     }
 }
 impl Eq for Held {}
@@ -857,7 +862,7 @@ pub fn genesis(inst: &Root, pool: Root, pins: &Pins, all: &[ClaimsConfig]) -> Re
         let at = ClaimsConfig::address(i);
         let key = c.key(pool, pins)?;
         let dealer = c.dealer.as_ref().map(|cfg| ScoringDealerVault::seed(at, &key, cfg, 0)).transpose()?;
-        Ok((at, Held { of: c.clone(), market: Market::new(key, inst, &at, 0), cleared: None, shown: vec![], dealer }))
+        Ok((at, Held { finality: None, of: c.clone(), market: Market::new(key, inst, &at, 0), cleared: None, shown: vec![], dealer }))
     }).collect()
 }
 
@@ -900,7 +905,10 @@ pub fn deposits(pool: Root, pins: &Pins, all: &[ClaimsConfig]) -> Result<Vec<([u
 /// Whether the markets (and any attached keyless `ScoringDealer` vaults) are the ledger's.
 pub fn holds(all: &All, l: &Ledger) -> bool {
     all.iter().all(|(k, h)| {
-        let market_ok = l.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk_of(&desc(&h.market.key))) && v.commitment == wide(&commitment(&h.market)));
+        let market_ok = l.get(k).and_then(Account::as_vk).is_some_and(|v| match &h.finality {
+            Some(s) => finality::holds(h,k,s,v),
+            None => v.vk == wide(&vk_of(&desc(&h.market.key))) && v.commitment == wide(&commitment(&h.market)),
+        });
         let dealer_ok = h.dealer.as_ref().is_none_or(|d| {
             l.get(&d.address)
                 .and_then(Account::as_vk)
@@ -922,7 +930,11 @@ pub fn write(w: &mut BinWriter, all: &All) {
             partition_hall::put_resolution(&mut b, r);
             w.bytes(&b);
         });
-        w.u32(h.shown.len() as u32);
+        // Legacy sample counts are bounded well below 2^31.
+        w.u32(h.shown.len() as u32 | (u32::from(h.finality.is_some()) << 31));
+        if let Some(s) = &h.finality {
+            for &word in s { w.u64(word); }
+        }
         h.shown.iter().for_each(|s| {
             let mut b = vec![];
             s.write(&mut b);
@@ -947,7 +959,17 @@ pub fn read(inst: &Root, pool: Root, pins: &Pins, r: &mut BinReader<'_>) -> Opti
         let key = of.key(pool, pins).ok()?;
         let market = Market::from_bytes(key.clone(), inst, &k, r.slice(MOST)?)?;
         let cleared = r.opt(|r| Some((r.u64()?, partition_hall::read_resolution(&mut r.slice(MOST)?)?)))?;
-        let shown = (0..r.u32()?).map(|_| Shown::read(&mut r.slice(MOST)?)).collect::<Option<_>>()?;
+        let count = r.u32()?;
+        let finality = if count >> 31 == 0 { None } else {
+            let mut s = [0; panzk_zkvm::solana_squared::l2_rollup_finality::leg::STATES];
+            for w in &mut s { *w = r.u64()?; }
+            let open = finality::resume(&of, &key, &s).ok()?;
+            if !finality::matches(&open,&k,&s,&market) { return None; }
+            Some(s)
+        };
+        let count = count & 0x7fff_ffff;
+        if finality.is_some() && count > 1 { return None; }
+        let shown = (0..count).map(|_| Shown::read(&mut r.slice(MOST)?)).collect::<Option<_>>()?;
         let dealer = r.opt(|r| {
             let address = r.root()?;
             let dkey = DealerKey::from_bytes(r.slice(256)?)?;
@@ -958,7 +980,7 @@ pub fn read(inst: &Root, pool: Root, pins: &Pins, r: &mut BinReader<'_>) -> Opti
             let (_, nurbs, sample_states) = basis_dealer_states(&key.basis).ok()?;
             Some(ScoringDealerVault { address, key: dkey, state, nurbs, sample_states, trades, fees_collected })
         })?;
-        Some((k, Held { of, market, cleared, shown, dealer }))
+        Some((k, Held { finality, of, market, cleared, shown, dealer }))
     };
     (0..r.u32()?).map(|_| one(r)).collect()
 }
@@ -1509,23 +1531,51 @@ impl Work {
                 if let Some(h) = m.claims.values().find(|h| h.market.key == key) {
                     return Err(format!("\"{}\" is open on the same terms: take part in that one, or change something", h.of.name));
                 }
+                if env.proved {
+                    let open = finality::opening(&e.chains,of,&key)?;
+                    if key.deadline.saturating_sub(self.slot()) > 100_000 {
+                        return Err("a finality market must expire within 100000 slots".into());
+                    }
+                    open.create(&mut self.batch)?;
+                    let at = open.key();
+                    let market = Market::new(key,&env.inst,&at,self.slot());
+                    m.claims.insert(at, Held { finality: Some(*open.initial()), of: of.clone(), market, cleared: None, shown: vec![], dealer: None });
+                    return Ok(json!({ "address_hex": hex::encode(address_of(&at)), "l1_proof": true }));
+                }
                 let vk = vk_of(&desc(&key));
                 self.register(vk);
                 // The commitment of a market without notes says only which epoch it began in; its address comes of that and its key.
                 let first = Market::new(key.clone(), &env.inst, &[0; 4], self.slot());
                 let at = self.batch.create(vk, None, commitment(&first), 0).map_err(why)?;
-                m.claims.insert(at, Held { of: of.clone(), market: Market::new(key, &env.inst, &at, self.slot()), cleared: None, shown: vec![], dealer: None });
+                m.claims.insert(at, Held { finality: None, of: of.clone(), market: Market::new(key, &env.inst, &at, self.slot()), cleared: None, shown: vec![], dealer: None });
                 return Ok(json!({ "address_hex": hex::encode(address_of(&at)) }));
             }
             Act::Follow { of } => {
-                let prepared = m.chains.prepare(&e.chains, of)?;
+                let prepared = match m.chains.prepare(&e.chains, of) {
+                    Ok(ready) => ready,
+                    Err(again @ Refused::Again { number, .. }) if env.proved => {
+                        // A second market may still need a proof of this head.
+                        let Some(at) = finality::follow(self, env, &mut m.claims, of)? else { return Err(again.into()) };
+                        return Ok(json!({ "from": number, "to": number, "address_hex": hex::encode(address_of(&at)) }));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if env.proved && finality::follow(self, env, &mut m.claims, of)?.is_none() {
+                    return Err("no open finality market needs this block".into());
+                }
                 let open = m.claims.values().filter(|h| h.market.state.outcome.is_none());
                 let watched = chains::Watched::of(open.map(|h| &h.market.key.rule));
                 return Ok(m.chains.apply(prepared, &watched));
             }
             Act::Show { market, shown_hex } => {
                 let Markets { claims, chains, .. } = &mut *m;
-                return Ok(show(claims.get_mut(market).ok_or("no such market")?, chains, &env.inst, shown_hex)?);
+                let h = claims.get_mut(market).ok_or("no such market")?;
+                if env.proved && h.finality.is_none() { return Err("not a proved finality market".into()); }
+                let reply = show(h,chains,&env.inst,shown_hex)?;
+                if h.finality.is_some() {
+                    finality::observe(self, env, chains, *market, h)?;
+                }
+                return Ok(reply);
             }
             Act::SeedDealer { market, config, salt, payer, fee } => {
                 return self.seed_dealer(env, m, *market, config, *salt, payer, *fee);
@@ -2037,6 +2087,9 @@ impl Work {
     pub(crate) fn settle_claims(&mut self, env: &Env, m: &mut Markets) -> Result<usize, String> {
         let (slot, mut n) = (self.slot(), 0);
         for (at, h) in &mut m.claims {
+            if h.finality.is_some() {
+                continue;
+            }
             let Some(action) = ends(env, h, slot) else { continue };
             self.alone(*at, h, action, [slot, u64::from_le_bytes(*b"ssq-ends"), at[0], at[1]], &[])?;
             h.shown.clear();

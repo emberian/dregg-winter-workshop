@@ -1,10 +1,13 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredContract
+import PanZk.Zkvm.CanonicalBaseLeg
 import PanZk.Zkvm.KernelBountyLeg
 
 /-! `ssq-contract-emit <dir>`: `solana_squared_contract`, one move of a contract with a bounty, which a closing takes in (`PanZk.Zkvm.SolanaSquared.Contract`).
+With `--finality <dir>`: five lane-18 SemVM books for canonical Base ETH/USD market finality (`PanZk.Zkvm.CanonicalBaseLeg`).
 With `--kernel-bounty <dir>`: two lane-18 SemVM books for `(SLBC, SLRN)` kernel bounty accounts (`PanZk.Zkvm.KernelBountyLeg`). -/
 
 def main : List String → IO Unit
+  | ["--finality", dir] => PanZk.Zkvm.CanonicalBaseLeg.emit dir
   | ["--kernel-bounty", dir] => PanZk.Zkvm.KernelBountyLeg.emit dir
   | args => PanZk.Zkvm.SolanaSquared.Contract.main args
