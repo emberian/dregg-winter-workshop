@@ -35,7 +35,7 @@ use std::time::Instant;
 
 use panzk_zkvm::solana_squared::fission_child;
 use panzk_zkvm::solana_squared::self_upgrade::interface;
-use panzk_zkvm::solana_squared::step::{closed, closing, fold, l1, l1_floor, last_wire::LastOpening, orders, rights_proof};
+use panzk_zkvm::solana_squared::step::{closed, closing, contract, fold, l1, l1_floor, last_wire::LastOpening, orders, rights_proof};
 use panzk_zkvm::transparent_child::{TransparentChild, q22_leaf_child, static_reads_child};
 use panzk_zkvm::verifier_machine::Descriptor;
 use panzk_zkvm::zklean::ZkLeanTables;
@@ -132,6 +132,11 @@ fn run() -> Result<(), Failed> {
             "verifier" => {
                 for (name, room) in l1::ROOMS.into_iter().filter(|r| fold::ROOMS.contains(&r.0)) {
                     write(&format!("verifier/{name}"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;
+                }
+            }
+            "contract" => {
+                for shape in [contract::PLAIN, contract::BETTER] {
+                    write(&format!("verifier/{shape}"), &mut || Ok(contract::shape_files(shape, &artifacts)?))?;
                 }
             }
             "micro" | "small" => {

@@ -2358,23 +2358,19 @@ impl ZoleanWitness {
 
     /// Build the `sem_vm` arena and run it on `prog`, returning the execution whatever its
     /// outcome. For looking at a refused run, or at this witness under another build of the book.
-    pub fn execute_on(
+    fn pack_into(
         &self,
-        prog: &SemVmProgram,
         env: &HolographicEnv,
-    ) -> Result<(SemExecution, BinDigest), ZoleanError> {
-        let mut ar = ArenaBuilder::new();
-        // Pre-allocate `zlHeaderPtr` (`8` cells = `16` words at fixed cell `2`) and optional
-        // reflection header (at fixed cell `10`) so `entry_arg0` is constant!
+        ar: &mut ArenaBuilder,
+    ) -> Result<(u64, Option<u64>, BinDigest), ZoleanError> {
         let zl_hdr_ptr = ar.alloc_even_words(&[0u64; 16]);
         let ref_ptr_pre = self.reflect.as_ref().map(|_| ar.alloc_even_words(&[0u64; REFLECT_HEADER_WORDS]));
         if self.reflect.is_none() && self.goal_fact_idx >= self.facts.len() {
             return Err(ZoleanError::InvalidWitness("goal fact out of bounds".into()));
         }
-        let packed = self.pack_bundle_into_arena(env, &mut ar, &[])?;
+        let packed = self.pack_bundle_into_arena(env, ar, &[])?;
         let goal_hash48 = packed.goal_hash48;
 
-        // Populate pre-allocated `zlHeaderPtr` for `R_0: zklean_root`:
         let er_w = digest48_to_words(&env.env_root);
         let gh_w = digest48_to_words(&goal_hash48);
         let goal_spec_ptr = packed.prem_spec(Some(self.goal_fact_idx));
@@ -2397,6 +2393,16 @@ impl ZoleanWitness {
             goal_spec_ptr,
             packed.open_adv_ptr,
         ]);
+        Ok((zl_hdr_ptr, ref_ptr_pre, goal_hash48))
+    }
+
+    pub fn execute_on(
+        &self,
+        prog: &SemVmProgram,
+        env: &HolographicEnv,
+    ) -> Result<(SemExecution, BinDigest), ZoleanError> {
+        let mut ar = ArenaBuilder::new();
+        let (zl_hdr_ptr, ref_ptr_pre, goal_hash48) = self.pack_into(env, &mut ar)?;
 
         let (entry_reg, arg0, mode_flag) = match (&self.reflect, ref_ptr_pre) {
             (Some(reflection), Some(ref_ptr)) => {
@@ -2419,6 +2425,19 @@ impl ZoleanWitness {
             exec.statement.outcome != SemOutcome::Ok || exec.statement.settled_root == expected_settled
         );
         Ok((exec, goal_hash48))
+    }
+
+    /// The heap of a program that has the kernel's regions and data of its own: `front` from the cell 2 on, then this witness. Returns the cell of the header that `R_0` reads.
+    pub fn arena_behind(&self, env: &HolographicEnv, front: &[u64]) -> Result<(Vec<u64>, u64), ZoleanError> {
+        if self.reflect.is_some() {
+            return Err(ZoleanError::InvalidWitness("a reflected goal is no part of another program".into()));
+        }
+        let mut ar = ArenaBuilder::new();
+        let mut front = front.to_vec();
+        front.resize(front.len().next_multiple_of(4), 0);
+        ar.alloc_even_words(&front);
+        let (header, _, _) = self.pack_into(env, &mut ar)?;
+        Ok((ar.finish(), header))
     }
 
     fn pack_bundle_into_arena(

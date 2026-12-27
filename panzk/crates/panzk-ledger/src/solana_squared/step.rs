@@ -42,6 +42,7 @@ pub mod child;
 pub mod claims;
 pub mod closed;
 pub mod closing;
+pub mod contract;
 pub mod fold;
 pub mod l1;
 pub mod l1_claims;

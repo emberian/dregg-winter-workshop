@@ -254,6 +254,12 @@ impl ProgramCall {
         wrap(encode(&self.block), &self.shapes)
     }
 
+    /// The shapes named by the account's key (`ProvenKey::shapes`).
+    pub fn shapes(&self) -> Result<Vec<Root>, String> {
+        let name: Root = self.record()?[..4].try_into().unwrap();
+        Ok(if self.shapes.is_empty() { vec![name] } else { self.shapes.to_vec() })
+    }
+
     fn record(&self) -> Result<&[u64], String> {
         // Descriptor.head OUT (word 9) through FILE (word 8), both in cells.
         // Four descriptor-name words followed by the statement words (at least through outs[2]).
