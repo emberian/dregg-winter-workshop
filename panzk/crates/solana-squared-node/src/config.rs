@@ -792,6 +792,11 @@ impl NetworkManifest {
             "mosaicVenues": matches!(&self.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == panzk_zkvm::solana_squared::step::closed::mosaic::ROOM),
             "layers": self.layers_url.is_some(),
             "settledBy": if self.execution == L1ExecutionKind::CommitteeFastPath { "committee" } else { "proof" },
+            "l1Proved": matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }),
+            "l1Proofs": match &self.execution {
+                L1ExecutionKind::L1ZkProof { room, .. } => Some(serde_json::json!({ "room": crate::l1::room_name(room) })),
+                _ => None,
+            },
             // Accounts under one-time keys, whose signatures a batch's proof checks itself: where L1 checks such proofs, and where there are no notes to hold instead.
             "oneTime": self.genesis_pool.is_none() || matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }),
             // Whether the network has the account of private notes and the pool that they trade with.

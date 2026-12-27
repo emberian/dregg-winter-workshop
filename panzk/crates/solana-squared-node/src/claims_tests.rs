@@ -110,7 +110,7 @@ fn a_loan_goes_through_the_node_from_its_set_to_its_last_leg() {
     let (mine, theirs) = (lender.finds(&n, &at), borrower.finds(&n, &at));
     assert_eq!((mine.len(), theirs.len(), buyer.finds(&n, &at).len()), (2, 1, 0));
     // What went to the node, what it keeps and what it tells have no owner and no salt.
-    let seen = [told, view(&n.member, n.m(), n.slot()).to_string(), notes(n.m(), &at, n.told.iter().filter(|r| r.0 == at).map(|r| &r.1), true).unwrap().to_string(), hex::encode(n.state.to_bytes())].concat();
+    let seen = [told, view(&n.member, &n.state.ledger, n.m(), n.slot()).to_string(), notes(n.m(), &at, n.told.iter().filter(|r| r.0 == at).map(|r| &r.1), true).unwrap().to_string(), hex::encode(n.state.to_bytes())].concat();
     for o in mine.iter().chain(&theirs) {
         assert!(!seen.contains(&hex::encode(o.note.owner_root)) && !seen.contains(&hex::encode(o.note.salt)));
     }
@@ -380,7 +380,7 @@ fn legs_are_bought_when_nobody_sells_them_and_whole_sets_go_back() {
     let (y, borrowed) = bid(&n, &b, at, [2, 2], 20, 4, 2);
     n.act(vec![of(x), of(y)]);
     assert_eq!(n.has(&at, NATIVE)[0], i128::from(4 * (q / 100 * 110)));
-    let seen = view(&n.member, n.m(), n.slot());
+    let seen = view(&n.member, &n.state.ledger, n.m(), n.slot());
     let hall = seen.as_array().unwrap().iter().find(|m| m["of"]["address"] == json!(hex::encode(address_of(&at)))).unwrap()["hall"].clone();
     assert_eq!((hall["waiting"].as_array().unwrap().len(), hall["ended"].as_array().unwrap().len()), (2, 0));
     let r = cleared(&mut n, &at);

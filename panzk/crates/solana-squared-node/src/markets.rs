@@ -1930,7 +1930,7 @@ pub(crate) fn venue_for_flow_ask(m: &Markets, ledger: &Ledger, slot: u64, goods:
 }
 
 /// Aggregated `DarkLadder` depth view (preserving tap-out-only observation by never exposing owner paths).
-pub fn dark_ladder_view(e: &MarketsEnv, v: &DarkLadderVault, last: Option<&(u64, LadderFlowClearResult)>) -> Value {
+pub fn dark_ladder_view(env: &Env, ledger: &Ledger, e: &MarketsEnv, v: &DarkLadderVault, last: Option<&(u64, LadderFlowClearResult)>) -> Value {
     let mut bins: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     for (pos, lot) in v.book.iter().enumerate() {
         let entry = bins.entry(lot.price).or_insert((0, 0));
@@ -1966,7 +1966,8 @@ pub fn dark_ladder_view(e: &MarketsEnv, v: &DarkLadderVault, last: Option<&(u64,
         })
     });
     json!({
-        "proofMode": ProofMode::LADDER,
+        "proofMode": ProofMode::ladder(env, ledger, &e.dark_ladder),
+        "l1Proved": env.proved,
         "address": hex::encode(address_of(&e.dark_ladder)),
         "asset": dec(e.dark_ladder_key.asset),
         "lotSize": dec(e.dark_ladder_key.lot_size),
@@ -1991,7 +1992,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         .iter()
         .map(|(k, b)| {
             let slots = b.book.slots.iter().map(|s| json!({ "maker": s.maker, "ask": s.ask, "price": dec(s.price), "qty": dec(s.qty), "owed": dec(s.owed), "seq": dec(s.seq) }));
-            json!({ "proofMode": ProofMode::CircuitChecked, "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
+            json!({ "proofMode": ProofMode::CircuitChecked, "l1Proved": env.proved, "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
         })
         .collect();
     let (next, gives) = (state.ledger.slot + 1, e.gives(&state.ledger).unwrap_or_default());
@@ -2005,11 +2006,13 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         json!({ "deposit": hex::encode(n), "batch": dec(x.deposit.batch), "owner": hex::encode(x.deposit.owner), "takes": takes.iter().map(|(a, n)| json!({ "asset": dec(*a), "amount": dec(*n) })).collect::<Vec<_>>() })
     });
     json!({
+        "l1Proved": env.proved,
         "venueProofs": venue_modes::venue_proofs(env, state),
         "slot": dec(state.ledger.slot), "asset": dec(e.asset), "house": hex::encode(e.house), "feeParts": dec(e.terms.fee.parts),
         "gives": { "lamports": dec(gives[0]), "tokens": dec(gives[1]), "to": m.funded.iter().map(|k| at(k)).collect::<Vec<_>>() },
         "clmm": {
             "proofMode": ProofMode::CircuitChecked,
+            "l1Proved": env.proved,
             "address": at(&e.clmm), "reserves": pool(&m.clmm.pool.reserves), "sqrtPrice": m.clmm.pool.sqrt_price.to_string(), "liquidity": dec(m.clmm.pool.liquidity), "tick": m.clmm.pool.tick,
             "ticks": m.clmm.pool.ticks.iter().map(|t| json!({ "sqrtPrice": t.sqrt_price.to_string(), "net": t.net.to_string() })).collect::<Vec<_>>(),
             "ranges": ranges::view(e, &m.clmm),
@@ -2017,6 +2020,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         "books": books,
         "hall": {
             "proofMode": ProofMode::CommitteeChecked,
+            "l1Proved": env.proved,
             "address": at(&e.hall), "stores": e.stores.iter().map(at).collect::<Vec<_>>(),
             "market": { "goods": e.goods.iter().map(|g| json!({ "asset": dec(g.asset), "name": g.name })).collect::<Vec<_>>(), "level": dec(market.table[1]), "levels": market.table.len(),
                 "most": dec(market.shape.max_quantity()), "start": dec(market.start), "open": dec(market.open), "clear": dec(market.clear) },
@@ -2025,19 +2029,21 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             "waiting": m.opened.iter().map(order).collect::<Vec<_>>(), "ended": ended.collect::<Vec<_>>(),
             "resolved": m.resolved.iter().map(|r| resolution_json(e, r)).collect::<Vec<_>>(),
         },
-        "claims": claims::view(env, m, next),
+        "claims": claims::view(env, &state.ledger, m, next),
         "autopoieticVenues": m.venues.iter().map(|entry| gauge::summary(env, &state.ledger, entry)).collect::<Vec<_>>(),
-        "darkLadder": dark_ladder_view(e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
+        "darkLadder": dark_ladder_view(env, &state.ledger, e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
         // The flow curve of the public pool: its last clearing with what that took, what its venue's reserve holds, and the pool's own fees so far.
         "flowCurve": {
             "proofMode": ProofMode::pool(env),
+            "l1Proved": env.proved,
             "cleared": state.cleared.as_ref().and_then(|c| c.flow_curve.as_ref()).map(|f| venue_modes::flow_view(env, f)),
             "reserve": state.notes.as_ref().map(|n| n.reserve().map(dec)),
             "poolFees": state.pool.map(|p| dec(p.fees)), "poolWithheld": state.pool.map(|p| dec(p.withheld)),
         },
-        "polytopeCovers": m.polytope_covers.iter().map(claims::PolytopeCoverRecord::view).collect::<Vec<_>>(),
+        "polytopeCovers": m.polytope_covers.iter().map(|c| c.view(env, &state.ledger)).collect::<Vec<_>>(),
         "rootBook": {
             "proofMode": ProofMode::ROOT_BOOK,
+            "l1Proved": env.proved,
             "venue": hex::encode(e.root_book.venue()),
             "cash": hex::encode(e.root_book.cash()),
             "assets": e.root_book.assets().iter().map(hex::encode).collect::<Vec<_>>(),
@@ -2048,7 +2054,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             })).collect::<Vec<_>>(),
             "tiers": e.root_book.tiers(),
             "lastClear": m.root_last.as_ref().map(|r| json!({
-                "indicative": false, "proofMode": ProofMode::ROOT_BOOK,
+                "indicative": false, "proofMode": ProofMode::ROOT_BOOK, "l1Proved": env.proved,
                 "seq": dec(r.seq),
                 "orders": r.orders,
                 "pricesNum": r.prices_num.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
@@ -2152,7 +2158,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         MarketQuote::ClaimHall { address, basket, sell, limit, lots } => claims::fills(m, address, state.ledger.slot + 1, (basket, *sell, *limit, *lots)),
         MarketQuote::ClaimNotes { .. } | MarketQuote::Standings { .. } => Err("whoever keeps the batches has a market's notes".into()),
         MarketQuote::BearerTrade { of } => claims::quote_bearer(env, m, &state.ledger, of),
-        MarketQuote::ScoringDealer { address, receive, deliver } => claims::quote_dealer(m, address, receive, deliver),
+        MarketQuote::ScoringDealer { address, receive, deliver } => claims::quote_dealer(env, &state.ledger, m, address, receive, deliver),
         MarketQuote::AutopoieticVenue { address, position, tip, opening } =>
             gauge::quote(env, m, &state.ledger, address, position.as_ref(), tip.as_ref(), *opening),
         MarketQuote::DarkLadder { delta_lots } => {
@@ -2172,7 +2178,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
                 "cost": dec(res.cert.cost),
                 "discount": dec(res.cert.discount),
                 "certValid": res.cert.verify(&sim.book),
-                "current": dark_ladder_view(e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
+                "current": dark_ladder_view(env, &state.ledger, e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
             }))
         }
         MarketQuote::RootBookSettle { orders, scale, search_budget } => {

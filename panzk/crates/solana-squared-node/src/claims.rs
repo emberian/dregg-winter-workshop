@@ -386,7 +386,7 @@ impl ScoringDealerVault {
     }
 
     /// Build the keyless dealer account view with live Q62 hull quotes, Carathéodory support atoms, and NURBS curve density.
-    pub fn view(&self) -> Value {
+    pub fn view(&self, env: &Env, ledger: &Ledger) -> Value {
         let subsidy = self.state.subsidy().unwrap_or(0);
         let potential = self.state.potential().unwrap_or(0);
         let (prices_q62, raw_simplex_q62, hull_atoms, hull_mass, exact_prices, q62_exact, dutch_book_free, nurbs_density) =
@@ -436,7 +436,8 @@ impl ScoringDealerVault {
             };
         json!({
             "address": hex::encode(address_of(&self.address)),
-            "proofMode": ProofMode::dealer(self),
+            "proofMode": ProofMode::dealer(env, ledger, self),
+            "l1Proved": env.proved,
             "keyless": true,
             "b": dec(self.state.b),
             "cash": self.state.cash.to_string(),
@@ -646,11 +647,12 @@ impl PolytopeCoverRecord {
         }
     }
 
-    pub fn view(&self) -> Value {
+    pub fn view(&self, env: &Env, ledger: &Ledger) -> Value {
         let c = &self.cover;
         json!({
             "owner": hex::encode(address_of(&c.owner)),
-            "proofMode": ProofMode::margin(self),
+            "proofMode": ProofMode::margin(env, ledger, self),
+            "l1Proved": env.proved,
             "escrow": hex::encode(address_of(&self.escrow().address())),
             "markets": c.markets.iter().map(|m| hex::encode(address_of(m))).collect::<Vec<_>>(),
             "posted": dec(c.posted),
@@ -1634,7 +1636,7 @@ impl Work {
         let proofs = vec![paid, Proof::ScoringDealer(Box::new(leg_proof))];
         self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
         let vault = ScoringDealerVault { address, key, state: after, nurbs, sample_states, trades: 0, fees_collected: 0 };
-        let out_json = vault.view();
+        let out_json = vault.view(env, self.batch.ledger());
         h.dealer = Some(vault);
         Ok(out_json)
     }
@@ -1691,7 +1693,7 @@ impl Work {
             "netLamportsIntoDealer": gain.to_string(),
             "potential": d.state.potential().unwrap_or(0).to_string(),
             "inventory": numbers(&d.state.inventory),
-            "view": d.view(),
+            "view": d.view(env, self.batch.ledger()),
         }))
     }
 
@@ -1793,7 +1795,7 @@ impl Work {
             leg(at, escrow.commitment(), signed(verified_posted)?, (NATIVE, 0), Auth::Claimed),
         ];
         self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, vec![paid, Proof::PolytopeCover(escrow)])?;
-        let out = record.view();
+        let out = record.view(env, self.batch.ledger());
         if let Some(i) = replace {
             m.polytope_covers.remove(i);
         }
@@ -1857,7 +1859,7 @@ impl Work {
         if !c.backed(self.batch.ledger()) || !emptied {
             return Err("polytope escrow did not close".into());
         }
-        Ok(c.view())
+        Ok(c.view(env, self.batch.ledger()))
     }
 
     /// Notes of all of `of` for one payee, in one transaction.
@@ -2076,7 +2078,7 @@ fn rule_bytes(k: &MarketKey) -> Vec<u8> {
     b
 }
 
-pub fn view(env: &Env, m: &Markets, slot: u64) -> Value {
+pub fn view(env: &Env, ledger: &Ledger, m: &Markets, slot: u64) -> Value {
     let one = |(k, h): (&Root, &Held)| {
         let key = &h.market.key;
         let outcome = h.market.state.outcome;
@@ -2090,6 +2092,7 @@ pub fn view(env: &Env, m: &Markets, slot: u64) -> Value {
         };
         json!({
             "proofMode": ProofMode::CommitteeChecked,
+            "l1Proved": env.proved,
             "name": h.of.name, "reads": if h.of.rule_hex.is_some() { json!("rule") } else { json!(h.of.reads) }, "sets": dec(h.market.state.sets),
             "now": if h.of.rule_hex.is_some() { Value::Null } else { dec(h.of.reads.of(&m.clmm)) },
             "watch": outcomes::view(&h.of.watch, h.of.given.as_ref(), slot),
@@ -2102,7 +2105,7 @@ pub fn view(env: &Env, m: &Markets, slot: u64) -> Value {
             "outcome": outcome.map(|o| json!({ "number": if let Outcome::Valid(x) = o { dec(x) } else { Value::Null }, "pays": numbers(&key.pays(&o).unwrap_or_default()) })),
             "notes": h.market.leaves().len(),
             "hall": hall_view(h, slot),
-            "dealer": h.dealer.as_ref().map(ScoringDealerVault::view),
+            "dealer": h.dealer.as_ref().map(|d| d.view(env, ledger)),
         })
     };
     Value::Array(m.claims.iter().map(one).collect())
@@ -2110,16 +2113,17 @@ pub fn view(env: &Env, m: &Markets, slot: u64) -> Value {
 
 /// Full `GET /claims` view: live claims markets (with keyless `ScoringDealer` Q62 hull quotes & NURBS density)
 /// plus verified cross-market `PolytopeMarginCert` covers.
-pub fn endpoint_view(env: &Env, m: &Markets, slot: u64) -> Value {
+pub fn endpoint_view(env: &Env, ledger: &Ledger, m: &Markets, slot: u64) -> Value {
     json!({
+        "l1Proved": env.proved,
         "slot": dec(slot),
-        "claims": view(env, m, slot),
-        "polytopeCovers": m.polytope_covers.iter().map(PolytopeCoverRecord::view).collect::<Vec<_>>(),
+        "claims": view(env, ledger, m, slot),
+        "polytopeCovers": m.polytope_covers.iter().map(|c| c.view(env, ledger)).collect::<Vec<_>>(),
     })
 }
 
 /// Quote a trade against a claims market's keyless Q62 hull `ScoringDealer`.
-pub fn quote_dealer(m: &Markets, address: &str, receive: &[u64], deliver: &[u64]) -> Result<Value, String> {
+pub fn quote_dealer(env: &Env, ledger: &Ledger, m: &Markets, address: &str, receive: &[u64], deliver: &[u64]) -> Result<Value, String> {
     let h = m.claims.get(&key_of(&decode_hex_exact("a market", address)?)).ok_or("no such market")?;
     if h.market.state.outcome.is_some() { return Err("the market already has an outcome".into()); }
     let d = h.dealer.as_ref().ok_or("this market has no keyless scoring dealer")?;
@@ -2133,7 +2137,7 @@ pub fn quote_dealer(m: &Markets, address: &str, receive: &[u64], deliver: &[u64]
         "potentialBefore": d.state.potential().unwrap_or(0).to_string(),
         "potentialAfter": after.potential().unwrap_or(0).to_string(),
         "inventoryAfter": numbers(&after.inventory),
-        "current": d.view(),
+        "current": d.view(env, ledger),
     }))
 }
 

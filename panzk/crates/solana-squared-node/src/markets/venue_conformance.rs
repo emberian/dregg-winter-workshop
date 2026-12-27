@@ -248,7 +248,7 @@ fn q62_lean_boundaries_and_hull_payoff_columns() {
     assert!(!check_hull_price_cert_ulp(payoff, &[4, 9, 4], 3, &atoms));
     let n = Net::new();
     let dealer = n.m().claims.values().filter_map(|h| h.dealer.as_ref()).find(|d| d.nurbs.is_some()).unwrap();
-    let v = dealer.view();
+    let v = dealer.view(&n.member, &n.state.ledger);
     let parse = |x: &Value| x.as_str().unwrap().parse::<u128>().unwrap();
     let mass = parse(&v["hullMass"]);
     let mut exact = true;

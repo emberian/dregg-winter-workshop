@@ -68,7 +68,7 @@ fn keyless_scoring_dealer_trades_and_exposes_hull_nurbs_view_without_operator_ke
 
     // 1. Inspect `GET /markets` and `GET /claims` views for genesis keyless dealers.
     let mview = view(&n.member, &n.state);
-    let cview = endpoint_view(&n.member, n.m(), n.slot());
+    let cview = endpoint_view(&n.member, &n.state.ledger, n.m(), n.slot());
     let claims_arr = cview["claims"].as_array().expect("GET /claims claims array");
     assert_eq!(mview["claims"], cview["claims"], "GET /markets and GET /claims expose matching claims views");
 
@@ -502,13 +502,14 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     }
     assert_eq!(res[0]["bands4Proven"], json!(true));
     assert_eq!(res[0]["savings"], json!(expected_savings.to_string()));
-    let cview = endpoint_view(&n.member, n.m(), n.slot());
+    let cview = endpoint_view(&n.member, &n.state.ledger, n.m(), n.slot());
     assert_eq!(cview["polytopeCovers"].as_array().unwrap().len(), 1);
     assert_eq!(cview["polytopeCovers"][0]["bands4Proven"], json!(true));
     assert_eq!(cview["polytopeCovers"][0]["proofMode"], "circuit_checked");
     let mut native = n.m().polytope_covers[0].clone();
     native.cover.bands_sets = None;
-    assert_eq!(native.view()["proofMode"], "committee_checked");
+    assert_eq!(native.view(&n.member, &n.state.ledger)["proofMode"], "committee_checked");
+    assert_eq!(native.view(&n.member, &n.state.ledger)["l1Proved"], false);
     let mview = view(&n.member, &n.state);
     assert_eq!(mview["polytopeCovers"], cview["polytopeCovers"]);
     // Even a fresh signature cannot post the same cover twice.
@@ -941,10 +942,13 @@ fn cell_registration_and_insufficient_funds_roll_back_atomically() {
 fn settlement_modes_follow_claims_not_the_network_label() {
     let mut n = Net::new();
     let markets = view(&n.member, &n.state);
+    assert_eq!(markets["l1Proved"], false);
     assert_eq!(markets["rootBook"]["proofMode"], "committee_checked");
+    assert_eq!(markets["rootBook"]["l1Proved"], false);
     assert!(markets["rootBook"].get("queueProofMode").is_none());
     assert_eq!(markets["hall"]["proofMode"], "committee_checked");
     assert_eq!(markets["clmm"]["proofMode"], "circuit_checked");
+    assert_eq!(markets["clmm"]["l1Proved"], false);
     assert_eq!(markets["books"][0]["proofMode"], "circuit_checked");
     assert_eq!(markets["flowCurve"]["proofMode"], "circuit_checked");
     assert_eq!(markets["darkLadder"]["proofMode"], "circuit_checked");
@@ -952,7 +956,7 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     let dealer = markets["claims"].as_array().unwrap().iter().find_map(|v| v["dealer"].as_object()).unwrap();
     assert_eq!(dealer["proofMode"], "committee_checked");
     assert!(index.iter().any(|row| row["venue"] == "scoringDealer" && row["address"] == dealer["address"] && row["proofMode"] == dealer["proofMode"]));
-    assert!(index.iter().all(|row| row["proofMode"] != "l1_proof"));
+    assert!(index.iter().all(|row| row["proofMode"] != "l1_proof" && row["l1Proved"] == false));
     // Only a proof vault that actually shows its note legs can use the L1 label.
     n.member.claimless = true;
     n.member.proved = true;
@@ -960,10 +964,51 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     assert_eq!(ProofMode::pool(&n.member), ProofMode::CircuitChecked);
     n.member.pool.as_mut().unwrap().shielded.out.as_mut().unwrap().legs = true;
     let mixed = view(&n.member, &n.state);
+    assert_eq!(mixed["l1Proved"], true);
     assert_eq!(mixed["flowCurve"]["proofMode"], "l1_proof");
+    assert_eq!(mixed["flowCurve"]["l1Proved"], true);
     assert_eq!(mixed["hall"]["proofMode"], "committee_checked");
     assert!(mixed["rootBook"].get("queuedOrders").is_none());
     assert_eq!(mixed["books"][0]["proofMode"], "circuit_checked");
+    assert!(mixed["venueProofs"].as_array().unwrap().iter().all(|row| row["l1Proved"] == true));
+    // Enabling the `venues` room does NOT falsely stamp legacy VkDesc::* accounts as l1_proof:
+    // only accounts whose actual on-ledger VK is a canonical Mosaic step key receive l1_proof.
+    n.member.venues = true;
+    let with_room = view(&n.member, &n.state);
+    assert_eq!(with_room["darkLadder"]["proofMode"], "circuit_checked");
+    let mosaic_venues = [
+        ("scoringDealer", panzk_zkvm::solana_squared::step::closed::mosaic::Venue::ScoringDealer),
+        ("darkLadder", panzk_zkvm::solana_squared::step::closed::mosaic::Venue::DarkLadder),
+        ("polytopeMargin", panzk_zkvm::solana_squared::step::closed::mosaic::Venue::PolytopeMargin),
+        ("kernelBounty", panzk_zkvm::solana_squared::step::closed::mosaic::Venue::KernelBounty),
+    ];
+    let mut mosaic_accounts = Vec::new();
+    for (i, &(name, venue)) in mosaic_venues.iter().enumerate() {
+        let vk = venue.registration().step_key();
+        let addr = home_of(&vk, None, &[i as u64 + 1; 4], 0);
+        let acc = panzk_zkvm::solana_squared::Account::Vk(panzk_zkvm::solana_squared::VkAccount {
+            vk: wide(&vk), floor: None, commitment: wide(&[i as u64 + 1; 4]), nonce: 0, port: vec![(NATIVE, 0)],
+        });
+        mosaic_accounts.push((name, addr, acc));
+    }
+    let mut mosaic_state = n.state.clone();
+    mosaic_state.ledger = panzk_zkvm::solana_squared::step::Ledger::genesis(
+        mosaic_accounts.iter().map(|(_, addr, acc)| (*addr, acc.clone())).collect(),
+        &[],
+    )
+    .unwrap();
+    let mosaic_rows = crate::core::venue_modes::venue_proofs(&n.member, &mosaic_state);
+    for (name, addr, _) in &mosaic_accounts {
+        let hex_addr = hex::encode(address_of(addr));
+        assert!(
+            mosaic_rows.iter().any(|row| row["venue"] == *name && row["address"] == hex_addr && row["proofMode"] == "l1_proof" && row["l1Proved"] == true),
+            "expected {name} at {hex_addr} to report l1_proof in venues room: {mosaic_rows:?}"
+        );
+    }
+    // On an unproved vault, even Mosaic-keyed accounts never claim l1_proof.
+    n.member.proved = false;
+    let unproved_rows = crate::core::venue_modes::venue_proofs(&n.member, &mosaic_state);
+    assert!(unproved_rows.iter().all(|row| row["proofMode"] != "l1_proof" && row["l1Proved"] == false));
 }
 
 #[test]

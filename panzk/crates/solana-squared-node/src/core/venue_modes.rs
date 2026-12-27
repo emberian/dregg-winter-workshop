@@ -2,6 +2,11 @@
 //! Verification required for a venue's trades. This is a property of the submission
 //! path, not a receipt for a particular order or a claim that it is already final.
 
+use std::collections::BTreeSet;
+
+use panzk_zkvm::solana_squared::{Account, Digest};
+use panzk_zkvm::solana_squared::step::closed::mosaic;
+use panzk_zkvm::solana_squared::step::{Ledger, Root, wide};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -18,7 +23,42 @@ pub(crate) enum ProofMode {
 
 use ProofMode::*;
 
+fn mosaic_venue_name(venue: mosaic::Venue) -> &'static str {
+    match venue {
+        mosaic::Venue::ScoringDealer => "scoringDealer",
+        mosaic::Venue::DarkLadder => "darkLadder",
+        mosaic::Venue::PolytopeMargin => "polytopeMargin",
+        mosaic::Venue::KernelBounty => "kernelBounty",
+        mosaic::Venue::DirectorySeal | mosaic::Venue::DirectoryEdit => "directoryV2",
+    }
+}
+
+/// True only when L1 checks proofs in the `venues` room and `key`'s actual on-ledger
+/// verifying key is the canonical Mosaic step key for `venue` (discharged via `Proof::Mosaic`).
+/// Legacy accounts under `VkDesc::*` / `PolytopeEscrow` have different commitment layouts and
+/// do not discharge through `step::mosaic`, so they never receive `L1Proof` here.
+pub(crate) fn is_mosaic_account(env: &Env, ledger: &Ledger, key: &Root, venue: mosaic::Venue) -> bool {
+    env.proved
+        && env.venues
+        && ledger
+            .get(key)
+            .and_then(Account::as_vk)
+            .is_some_and(|a| a.vk == wide(&venue.registration().step_key()))
+}
+
 impl ProofMode {
+    fn rank(self) -> u8 {
+        match self {
+            L1Proof => 2,
+            CircuitChecked => 1,
+            CommitteeChecked => 0,
+        }
+    }
+
+    pub(crate) fn weaker(self, other: Self) -> Self {
+        if self.rank() <= other.rank() { self } else { other }
+    }
+
     // On a proof vault only the notes' swap may trade with this pool. The
     // batch proof binds the claim digest, and CLAIMS_NOTES and CLAIMS_POOL
     // discharge the corresponding legs (l1_shown::Shown and l1_proof::check).
@@ -38,15 +78,27 @@ impl ProofMode {
     }
 
     // Every sweep and flow clearing runs the ladder circuit on each block of four lots (`DarkLadderLeg::step`).
+    // A Mosaic-keyed ladder account on a `venues`-room proof vault discharges in L1 proof.
     pub(crate) const LADDER: Self = CircuitChecked;
 
-    // The dealer circuit is of three legs, with the three pure payouts among the market's.
-    // Of any other market the members check the fill natively.
-    pub(crate) fn dealer(dealer: &ScoringDealerVault) -> Self {
-        if panzk_zkvm::solana_squared::venue_circuit::dealer_supported(&dealer.state) {
-            CircuitChecked
+    pub(crate) fn ladder(env: &Env, ledger: &Ledger, key: &Root) -> Self {
+        if is_mosaic_account(env, ledger, key, mosaic::Venue::DarkLadder) {
+            L1Proof
         } else {
+            Self::LADDER
+        }
+    }
+
+    // The dealer circuit is of three legs, with the three pure payouts among the market's.
+    // Of any other market the members check the fill natively. A Mosaic-keyed 3-leg dealer
+    // on a `venues`-room proof vault discharges in L1 proof.
+    pub(crate) fn dealer(env: &Env, ledger: &Ledger, dealer: &ScoringDealerVault) -> Self {
+        if !panzk_zkvm::solana_squared::venue_circuit::dealer_supported(&dealer.state) {
             CommitteeChecked
+        } else if is_mosaic_account(env, ledger, &dealer.address, mosaic::Venue::ScoringDealer) {
+            L1Proof
+        } else {
+            CircuitChecked
         }
     }
 
@@ -54,14 +106,31 @@ impl ProofMode {
 
     // Cover.bands_sets is committed only after verification against the
     // position's coefficients, binding and posted amount in polytope_cover.
-    pub(crate) fn margin(c: &PolytopeCoverRecord) -> Self {
-        if c.cover.bands_sets.is_some() { CircuitChecked } else { CommitteeChecked }
+    // A Mosaic-keyed margin escrow on a `venues`-room proof vault discharges in L1 proof.
+    pub(crate) fn margin(env: &Env, ledger: &Ledger, c: &PolytopeCoverRecord) -> Self {
+        if c.cover.bands_sets.is_none() {
+            CommitteeChecked
+        } else if is_mosaic_account(env, ledger, &c.escrow().address(), mosaic::Venue::PolytopeMargin) {
+            L1Proof
+        } else {
+            CircuitChecked
+        }
+    }
+
+    // A Mosaic-keyed kernel bounty on a `venues`-room proof vault discharges in L1 proof;
+    // legacy kernel_contracts remain committee-checked until migrated onto Mosaic/ClosingBook.
+    pub(crate) fn kernel_bounty(env: &Env, ledger: &Ledger, key: &Root) -> Self {
+        if is_mosaic_account(env, ledger, key, mosaic::Venue::KernelBounty) {
+            L1Proof
+        } else {
+            CommitteeChecked
+        }
     }
 
     pub(crate) fn clearing(env: &Env, flow: Option<&FlowClearedSummary>) -> Self {
         match flow {
             Some(f) if f.fees.venue.is_some() => CommitteeChecked,
-            Some(f) if f.fees.ladder => Self::LADDER,
+            Some(f) if f.fees.ladder => Self::pool(env).weaker(Self::LADDER),
             _ => Self::pool(env),
         }
     }
@@ -70,6 +139,7 @@ impl ProofMode {
 pub(crate) fn flow_view(env: &Env, flow: &FlowClearedSummary) -> Value {
     let mut v = flow.view();
     v["proofMode"] = json!(ProofMode::clearing(env, Some(flow)));
+    v["l1Proved"] = json!(env.proved);
     v
 }
 
@@ -77,8 +147,11 @@ pub(crate) fn flow_view(env: &Env, flow: &FlowClearedSummary) -> Value {
 /// detail only on the other endpoint. SwapClear and FlowCurve share an account.
 pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
     let mut rows = Vec::new();
-    let mut add = |venue: &str, address: [u8; 32], mode: ProofMode| {
-        rows.push(json!({ "venue": venue, "address": hex::encode(address), "proofMode": mode }));
+    let mut seen: BTreeSet<(&'static str, [u8; 32])> = BTreeSet::new();
+    let mut add = |venue: &'static str, address: [u8; 32], mode: ProofMode| {
+        if seen.insert((venue, address)) {
+            rows.push(json!({ "venue": venue, "address": hex::encode(address), "proofMode": mode, "l1Proved": env.proved }));
+        }
     };
     // Members check every v2 directory step against the Mosaic rows.
     // Notary and owner signatures, table openings, escrow, configuration
@@ -96,12 +169,13 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
         }
     }
     // The contracts check circuit wires and upgrade certificates in their
-    // respective evidence handlers. Their ledger transitions remain native.
+    // respective evidence handlers. Their ledger transitions remain native
+    // unless the account is registered under a Mosaic step key in the `venues` room.
     for k in state.contracts.keys() {
         add("bounty", address_of(k), CommitteeChecked);
     }
     for k in state.kernel_contracts.keys() {
-        add("kernelBounty", address_of(k), CommitteeChecked);
+        add("kernelBounty", address_of(k), ProofMode::kernel_bounty(env, &state.ledger, k));
     }
     if let Some((e, m)) = env.markets.as_ref().zip(state.markets.as_ref()) {
         add("clmm", address_of(&e.clmm), CircuitChecked);
@@ -109,20 +183,30 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
             add("orderbook", address_of(k), CircuitChecked);
         }
         add("hall", address_of(&e.hall), CommitteeChecked);
-        add("darkLadder", address_of(&e.dark_ladder), ProofMode::LADDER);
+        add("darkLadder", address_of(&e.dark_ladder), ProofMode::ladder(env, &state.ledger, &e.dark_ladder));
         for (k, h) in &m.claims {
             add("claims", address_of(k), CommitteeChecked);
             if let Some(d) = &h.dealer {
-                add("scoringDealer", address_of(&d.address), ProofMode::dealer(d));
+                add("scoringDealer", address_of(&d.address), ProofMode::dealer(env, &state.ledger, d));
             }
         }
         for c in &m.polytope_covers {
-            add("polytopeMargin", address_of(&c.escrow().address()), ProofMode::margin(c));
+            add("polytopeMargin", address_of(&c.escrow().address()), ProofMode::margin(env, &state.ledger, c));
         }
         for k in m.venues.keys() {
             add("autopoieticVenue", address_of(k), CommitteeChecked);
         }
         add("rootBook", e.root_book.venue(), ProofMode::ROOT_BOOK);
+    }
+    // Live Mosaic-keyed venue accounts settling directly inside the `venues` L1 proof room.
+    if env.proved && env.venues {
+        let mosaic_vks: [(mosaic::Venue, Digest); 4] = mosaic::VENUES.map(|v| (v, wide(&v.registration().step_key())));
+        for (k, acc) in state.ledger.accounts() {
+            let Some(vk_acc) = acc.as_vk() else { continue };
+            if let Some((venue, _)) = mosaic_vks.iter().find(|(_, vk)| *vk == vk_acc.vk) {
+                add(mosaic_venue_name(*venue), address_of(k), L1Proof);
+            }
+        }
     }
     rows
 }

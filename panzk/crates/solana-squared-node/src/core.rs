@@ -155,11 +155,11 @@ fn cell(k: &Root, c: &crate::book::Evolving) -> Value {
 }
 
 /// A contract with a bounty, as wallets read it.
-fn contract(k: &Root, t: &bounty::Terms, c: &bounty::Contract) -> Value {
+fn contract(env: &Env, k: &Root, t: &bounty::Terms, c: &bounty::Contract) -> Value {
     let dec = crate::book::dec;
     let m = Measure::of(&c.circuit);
     json!({
-        "proofMode": ProofMode::CommitteeChecked, "improvementCheck": "zolean",
+        "proofMode": ProofMode::CommitteeChecked, "l1Proved": env.proved, "improvementCheck": "zolean",
         "address": hex::encode(crate::book::address_of(k)), "owner": hex::encode(t.owner), "unit": dec(t.floor.unit), "count": dec(t.floor.count),
         "reward": dec(t.reward), "genesis": hex::encode(t.genesis), "circuit": hex::encode(c.circuit.code()), "rows": dec(c.circuit.rows),
         "cost": m.cost.to_string(), "steps": m.steps.to_string(), "reads": m.reads.to_string(),
@@ -168,11 +168,11 @@ fn contract(k: &Root, t: &bounty::Terms, c: &bounty::Contract) -> Value {
 }
 
 /// A `(SLBC, SLRN)` 64-bit word supercompiler bounty contract, as `hunt-bounties` and wallets read it.
-fn kernel_contract(k: &Root, t: &bounty::KernelTerms, c: &bounty::KernelContract) -> Value {
+fn kernel_contract(env: &Env, state: &DeskState, k: &Root, t: &bounty::KernelTerms, c: &bounty::KernelContract) -> Value {
     let dec = crate::book::dec;
     let weight = c.weight(t).ok().map(|w| w.to_string());
     json!({
-        "kind": "kernel", "proofMode": ProofMode::CommitteeChecked, "improvementCheck": "slbc_slrn",
+        "kind": "kernel", "proofMode": ProofMode::kernel_bounty(env, &state.ledger, k), "l1Proved": env.proved, "improvementCheck": "slbc_slrn",
         "address": hex::encode(crate::book::address_of(k)),
         "owner": hex::encode(t.owner),
         "sponsor": hex::encode(t.sponsor),
@@ -1822,7 +1822,7 @@ impl Common {
                 })
                 .collect();
             json!({
-                "proofMode": ProofMode::pool(&self.env),
+                "proofMode": ProofMode::pool(&self.env), "l1Proved": self.env.proved,
                 "account": hex::encode(p.notes_address), "asset": dec(k.asset), "pool": hex::encode(k.pool), "slack": k.slack.map(dec), "floor": dec(k.floor),
                 "epochSlots": dec(k.epoch_slots), "profile": self.manifest.profile.to_ascii_lowercase(),
                 "exit": k.out.map(|o| json!({ "verifier": hex::encode(o.verifier), "key": hex::encode(o.key), "tier": dec(o.tier.into()), "legs": o.legs })),
@@ -1840,7 +1840,7 @@ impl Common {
             // What a flow curve's clearing took, and where the ledger has each part ([`crate::book::FlowFees`]).
             let flow = c.flow_curve.as_ref().map(|f| venue_modes::flow_view(&self.env, f));
             json!({
-                "proofMode": ProofMode::clearing(&self.env, c.flow_curve.as_ref()),
+                "proofMode": ProofMode::clearing(&self.env, c.flow_curve.as_ref()), "l1Proved": self.env.proved,
                 "seq": dec(c.seq), "sell": c.sell, "amount": dec(c.amount), "paid": dec(c.paid), "fee": dec(c.fee), "rate": c.rate.map(dec), "filled": c.filled,
                 "passed": hashes(&mut c.passed.iter()), "leftOut": hashes(&mut c.left_out.iter()), "flow": flow,
             })
@@ -1866,6 +1866,7 @@ impl Common {
             .unwrap_or_default();
         let flow_pending_base = s.notes.as_ref().map(|n| hex::encode(n.flow_pending_base()));
         json!({
+            "l1Proved": self.env.proved,
             "venueProofs": venue_modes::venue_proofs(&self.env, s),
             "openedNotes": hashes(&mut s.opened_notes.iter().flatten()),
             "recordPrefix": self.notes.as_ref().and_then(|n| n.record_prefix(s.seq, records)),
@@ -1877,13 +1878,13 @@ impl Common {
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
             "brains": s.agents.iter().filter_map(|(k, a)| crate::agent::brain_offered(k, a, &s.brains, s.ledger.slot + 1)).collect::<Vec<_>>(),
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
-            "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "proofMode": ProofMode::pool(&self.env), "lamports": dec(p.lamports), "tokens": dec(p.tokens), "fees": dec(p.fees), "withheld": dec(p.withheld), "feeParts": dec(k.amm.terms.fee.parts) })),
+            "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "proofMode": ProofMode::pool(&self.env), "l1Proved": self.env.proved, "lamports": dec(p.lamports), "tokens": dec(p.tokens), "fees": dec(p.fees), "withheld": dec(p.withheld), "feeParts": dec(k.amm.terms.fee.parts) })),
             // The pool that takes orders signed with one-time keys: its account, which an order names, and its reserves.
             "provedPool": self.env.pool.as_ref().and_then(|p| p.proved.as_ref()).zip(s.proved_pool).map(|(e, p)| {
-                json!({ "proofMode": ProofMode::proved_pool(&self.env), "account": hex::encode(crate::book::address_of(&e.at)), "asset": dec(e.key.asset), "feeParts": dec(e.key.terms.fee.parts), "lamports": dec(p.lamports), "tokens": dec(p.tokens) })
+                json!({ "proofMode": ProofMode::proved_pool(&self.env), "l1Proved": self.env.proved, "account": hex::encode(crate::book::address_of(&e.at)), "asset": dec(e.key.asset), "feeParts": dec(e.key.terms.fee.parts), "lamports": dec(p.lamports), "tokens": dec(p.tokens) })
             }),
-            "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c))
-                .chain(s.kernel_contracts.iter().map(|(k, (t, c))| kernel_contract(k, t, c)))
+            "contracts": s.contracts.iter().map(|(k, (t, c))| contract(&self.env, k, t, c))
+                .chain(s.kernel_contracts.iter().map(|(k, (t, c))| kernel_contract(&self.env, s, k, t, c)))
                 .collect::<Vec<_>>(),
             "cells": s.cells.iter().map(|(k, c)| cell(k, c)).collect::<Vec<_>>(),
         })
@@ -2510,7 +2511,7 @@ impl NodeCore {
                 .state()
                 .markets
                 .as_ref()
-                .map_or(Value::Null, |m| crate::claims::endpoint_view(&c.env, m, c.state().ledger.slot + 1))),
+                .map_or(Value::Null, |m| crate::claims::endpoint_view(&c.env, &c.state().ledger, m, c.state().ledger.slot + 1))),
             RpcRequest::GetEvmAccounts => Ok(c.state().evm_view()),
             RpcRequest::GetChains => Ok(c.state().markets.as_ref().map_or(Value::Null, |m| m.chains.view())),
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
@@ -2600,7 +2601,7 @@ impl NodeCore {
                 json!({ "length": s.chain_length, "locked": k.locked(), "slot": s.global_slot, "slot_now": slot, "epoch": s.epoch, "min_window_density": s.min_window_density,
                         "tip_hex": hex::encode(&wide(&k.tip().root())[..32]) })
             }),
-            "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "notes_whole": c.notes.as_ref().map(|n| n.whole(c.state().seq)), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
+            "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "l1Proved": c.env.proved, "notes_whole": c.notes.as_ref().map(|n| n.whole(c.state().seq)), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
         if let Some(a) = &c.audits {
             v["seat_audits"] = a.status();
