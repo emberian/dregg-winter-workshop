@@ -1181,6 +1181,7 @@ ssq-prop-ledger	solana-squared-node	lib	-	ledger_properties::	light	-	-
 ssq-prop-fission	panzk-zkvm	lib	-	fission_properties::	light	-	-
 ssq-prop-forks	solana-squared-node	lib	-	samasika_properties::	light	-	-
 ssq-prop-log	solana-squared-node	lib	-	durable_properties::	light	-	-
+ssq-zoda-rows	panzk-zkvm	lib	-	solana_squared::batch::authenticated_stripes_survive_erasures	light	-	--exact
 ssq-way-out	solana-squared-node	lib	-	l1::way_out::tests::each_owner_has_theirs_out_of_a_frozen_proof_vault	light	-	--nocapture
 ssq-locked-batches	solana-squared-node	lib	-	book::tests::locked_generated:: a_step_through_a_door what_comes_in_at_a_door a_sealed_payment_that_a_node a_batch_is_of_the_state a_blind_name_pays	light	SSQ_BOOK_CASES=150	--nocapture
 zolean-ports	panzk-zkvm	lib	-	vk_registry::tests::standalone_and_single_shard_certificates_share_export_and_import_rules	light	-	--exact
