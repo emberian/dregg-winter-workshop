@@ -43,7 +43,16 @@ fn a_network_costs_what_its_bill_says() {
     assert!(e.contains("nobody was paid"), "{e}");
     assert_eq!(l1.balance(&payer).unwrap(), 0);
     rpc.airdrop(&funder.pubkey().to_bytes(), 1).unwrap();
+    // An attempt that stopped when the circuits were sealed, and before it gave back what was lent for that: the next goes on with it.
+    let authority = key("authority.key");
+    let of = first.purses.iter().find(|p| p.to == authority.pubkey()).unwrap();
+    assert!(of.lent > 0);
+    fund(&l1, &funder, &of.to, of.lamports().unwrap()).unwrap();
+    VaultClient::new(rpc.clone(), &m, Some(authority.clone()), None).unwrap().seal_circuits(&m, false).unwrap();
+    // It costs the fees of that sealing once more, and none of what was lent.
+    rpc.airdrop(&funder.pubkey().to_bytes(), 20_000_000).unwrap();
     open(&l1, &m, &dir, &funder, None, false, 0, 7_000_000).unwrap();
+    assert!(l1.balance(&of.to.to_bytes()).unwrap() < 200_000_000);
     assert!(l1.balance(&payer).unwrap() >= l1.needs_to_settle(&m.execution).unwrap(), "sealing took what settling needs");
 
     // What is sealed is there, so it is on no bill any more, and what is left to fill up is what the opening took of the purses.
@@ -74,7 +83,6 @@ fn a_second_network_goes_by_what_the_first_one_sealed() {
     let verifier = decode_hex_exact("", &a.genesis_pool.as_ref().unwrap().exit_verifier_hex).unwrap();
     let rpc = Arc::new(LiteSvmRpc::new(&a.program_id().unwrap(), &so("SOLANA_SQUARED_SBF_SO")).unwrap());
     rpc.add_program(&verifier, &so("DSIG_SOLANA_SBF_SO")).unwrap();
-    rpc.airdrop(&funder.pubkey().to_bytes(), 40_000_000_000_000).unwrap();
     let client = |m: &NetworkManifest, dir: &Path| {
         let key = |k: &str| Some(Arc::new(load_solana_keypair(dir.join("keys").join(k)).unwrap()));
         InMemoryLiteSvmL1::new(rpc.clone(), m, key("payer.key"), key("operator.key")).unwrap()
@@ -84,6 +92,8 @@ fn a_second_network_goes_by_what_the_first_one_sealed() {
     let l = client(&a, &of_a);
     let first = Bill::of(&l, &a, &of_a, Some(&sealer), 0, 0).unwrap();
     println!("{first}");
+    // To the lamport, where nothing is interrupted.
+    rpc.airdrop(&funder.pubkey().to_bytes(), first.lacks().unwrap()).unwrap();
     open(&l, &a, &of_a, &funder, Some(sealer.clone()), true, 0, 0).unwrap();
     let left = l.balance(&sealer.pubkey().to_bytes()).unwrap();
 
@@ -93,6 +103,7 @@ fn a_second_network_goes_by_what_the_first_one_sealed() {
     println!("{second}");
     assert!(sealed(&first) > 0 && sealed(&second) == 0);
     assert_eq!((second.sealed.len(), second.sealed.iter().filter(|s| s.2.is_some()).count()), (3, 0), "all there, and closed by nobody");
+    rpc.airdrop(&funder.pubkey().to_bytes(), second.lacks().unwrap()).unwrap();
     open(&l, &b, &of_b, &funder, None, false, 0, 0).unwrap();
     assert_eq!(l.balance(&sealer.pubkey().to_bytes()).unwrap(), left, "the sealer paid nothing for the second");
     let close = |at: Pubkey, k: &Arc<Keypair>, l: &InMemoryLiteSvmL1| {
@@ -118,4 +129,15 @@ fn a_second_network_goes_by_what_the_first_one_sealed() {
     assert_eq!(there(), [("a clearing", good, Some(liar.pubkey()))]);
     close(good, &liar, &l).unwrap();
     assert_eq!(there(), []);
+}
+
+/// The funder is asked for what is lent for the sealing only as far as the keys that are paid after it do not take as much.
+#[test]
+fn what_is_lent_for_the_sealing_is_asked_for_once() {
+    let purse = |lamports, lent, has| crate::bill::Purse { whose: String::new(), to: Pubkey::default(), has, parts: vec![crate::bill::Part { what: String::new(), lamports, back: "" }], lent };
+    let takes = |purses| Bill { programs: vec![], purses, sealed: vec![], megabyte: 0 }.takes().unwrap();
+    let fees = crate::bill::FEES;
+    assert_eq!(takes(vec![purse(100, 30, 0), purse(50, 0, 0)]), (fees + 120, 0));
+    assert_eq!(takes(vec![purse(100, 30, 0), purse(20, 0, 0)]), (fees + 90, 10));
+    assert_eq!(takes(vec![purse(100, 30, 90), purse(20, 0, 25)]), (fees, 10));
 }

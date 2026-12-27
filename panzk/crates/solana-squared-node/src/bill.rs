@@ -22,6 +22,7 @@ const FEES_OF_THE_PAYER: u64 = 1_000_000_000;
 pub(crate) const FEES: u64 = 5_000_000;
 /// Bytes of a program's two accounts beside its own: the one at its address, and what is before it in the other.
 const PROGRAM_LEN: usize = 36;
+const CIRCUITS: &str = "sealed circuits of private notes";
 const PROGRAM_DATA_HEAD: usize = 45;
 
 /// A part of what a key is given: what for, and how it comes back when the network ends.
@@ -39,6 +40,8 @@ pub struct Purse {
     pub to: Pubkey,
     pub has: u64,
     pub parts: Vec<Part>,
+    /// What it has only until the circuits are sealed, and gives back to the funder then.
+    pub lent: u64,
 }
 
 impl Purse {
@@ -142,7 +145,7 @@ impl Bill {
         let keys = dir.join("keys");
         let key = |name: &str| load_solana_keypair(keys.join(name));
         let has = |to: &Pubkey| l1.balance(&to.to_bytes());
-        let purse = |whose: &str, to: Pubkey, parts: Vec<Part>| Ok::<_, String>(Purse { whose: whose.into(), to, has: has(&to)?, parts });
+        let purse = |whose: &str, to: Pubkey, parts: Vec<Part>| Ok::<_, String>(Purse { whose: whose.into(), to, has: has(&to)?, parts, lent: 0 });
         let fees = || part("fees and small accounts", FEES_OF_ONE, SWEPT);
         // A prover settles when the sequencer is gone, and a producer its own batches.
         let lent = l1.needs_to_settle(&m.execution)?;
@@ -166,8 +169,8 @@ impl Bill {
             let (circuits, lent) = l1.circuits_cost(m)?;
             let by = if sealer.is_some() { &mut of_sealer } else { &mut of_authority };
             if circuits > 0 {
-                by.push(part("sealed circuits of private notes", circuits, CLOSED));
-                by.push(part("lent to Solana while they are sealed, one after another", lent, "when the last is sealed, to the same key, and from there by a transfer"));
+                by.push(part(CIRCUITS, circuits, CLOSED));
+                by.push(part("lent to Solana while they are sealed, one after another", lent, "when the last is sealed: `bootstrap` gives it back to the funder before it pays those who settle"));
             }
         }
         let short = at_least.saturating_sub(sum(of_payer.iter().map(|p| p.lamports))?);
@@ -181,15 +184,19 @@ impl Bill {
             of_payer.push(part("what the ledger's pool and accounts begin with", first, "not by itself: it is the ledger's"));
         }
 
+        let of_sealing = |mut p: Purse| {
+            p.lent = p.parts.iter().filter(|x| x.what.starts_with("lent to Solana while they are sealed")).map(|x| x.lamports).sum();
+            p
+        };
         let mut purses = vec![
             purse("payer", key("payer.key")?.pubkey(), of_payer)?,
             purse("operator", key("operator.key")?.pubkey(), vec![fees()])?,
-            purse("authority", key("authority.key")?.pubkey(), of_authority)?,
+            of_sealing(purse("authority", key("authority.key")?.pubkey(), of_authority)?),
             purse("watchtower", Pubkey::new_from_array(m.finder_pubkey()?), vec![fees()])?,
         ];
         if let Some(k) = sealer.filter(|_| !of_sealer.is_empty()) {
             of_sealer.push(part("fees", FEES_OF_ONE, SWEPT));
-            purses.push(purse("sealer", k.pubkey(), of_sealer)?);
+            purses.push(of_sealing(purse("sealer", k.pubkey(), of_sealer)?));
         }
         for j in 0.. {
             let name = format!("prover-{j}.key");
@@ -207,10 +214,24 @@ impl Bill {
         Ok(Self { programs: programs(l1, m)?, purses, sealed, megabyte: rent(1_000_000)?.saturating_sub(rent(0)?) })
     }
 
-    /// What `bootstrap` takes from the funder.
+    /// What `bootstrap` takes from the funder, and what of it the funder has to have for the sealing alone and has back after it. The keys that seal are paid first, so where all the others take more than
+    /// the sealing lends, nothing is asked for it.
+    pub fn takes(&self) -> Result<(u64, u64), String> {
+        let (mut stays, mut others, mut lent) = (FEES, 0, 0);
+        for p in &self.purses {
+            // What a key has already it is not given, nor asked to give back.
+            let (lacks, gives) = (p.lacks()?, p.lent.min(p.lacks()?));
+            stays = sum([stays, lacks - gives])?;
+            lent = sum([lent, gives])?;
+            others = sum([others, if p.lent == 0 { lacks } else { 0 }])?;
+        }
+        Ok((stays, lent.saturating_sub(others)))
+    }
+
+    /// What the funder has to have.
     pub fn lacks(&self) -> Result<u64, String> {
-        let all = self.purses.iter().map(Purse::lacks).collect::<Result<Vec<_>, _>>()?;
-        sum(all.into_iter().chain([FEES]))
+        let (stays, more) = self.takes()?;
+        sum([stays, more])
     }
 
     /// The same with the rent of the programs that are not there, as far as that is known.
@@ -253,7 +274,11 @@ impl fmt::Display for Bill {
                 writeln!(f, "{:>12}  {}\n{:14}comes back: {}", sol(x.lamports), x.what, "", x.back)?;
             }
         }
-        writeln!(f, "\n{:>12}  `bootstrap` takes this from the funder", sol(self.lacks().map_err(bad)?))?;
+        let (stays, more) = self.takes().map_err(bad)?;
+        writeln!(f, "\n{:>12}  `bootstrap` takes this from the funder", sol(stays))?;
+        if more > 0 {
+            writeln!(f, "{:>12}  and this until the circuits are sealed", sol(more))?;
+        }
         let unknown = if self.programs.iter().any(|p| p.lacks.is_err()) { ", and the programs whose size is not known" } else { "" };
         write!(f, "{:>12}  with the programs that are not there yet{unknown}", sol(self.with_programs().map_err(bad)?))
     }

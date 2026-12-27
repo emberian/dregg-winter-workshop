@@ -15,7 +15,7 @@ use solana_keypair::Keypair;
 use solana_signer::Signer as _;
 use solana_system_interface::instruction::{create_account, transfer};
 
-use crate::bill::{Bill, begins, words};
+use crate::bill::{Bill, Purse, begins, words};
 use crate::cli::{KEY_FILES, ROOT_FILES};
 use crate::config::{NetworkManifest, decode_hex_exact, load_solana_keypair};
 use crate::l1::{associated_token_address, HttpRpc, L1Adapter as _, L1Rpc, SolanaRpcL1Client, VaultClient, execution_name, rpc_url, sealed_key_digest};
@@ -155,11 +155,34 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
     }
     // All of it is counted before the first is paid.
     let bill = Bill::of(l1, m, dir, sealer.as_deref(), payer_lamports, faucet_lamports)?;
+    // An attempt that stopped when the circuits were sealed left what it had lent for them with the authority, whose key is this network's alone.
+    if let Some(p) = bill.purses.iter().find(|p| p.to == authority.pubkey() && p.lent == 0) {
+        let over = p.has.saturating_sub(p.lamports()?);
+        if over > 0 {
+            l1.send(&[transfer(&p.to, &funder.pubkey(), over)], &[&authority], UNITS).map_err(|e| format!("what the {} was lent: {e}", p.whose))?;
+            println!("purse     {} {} -{over} lamports", p.whose, p.to);
+        }
+    }
     bill.is_paid_by(funder, l1.balance(&funder.pubkey().to_bytes())?)?;
-    for p in &bill.purses {
+    let pay = |p: &Purse| {
         let paid = fund(l1, funder, &p.to, p.lamports()?).map_err(|e| format!("paying the {} {}: {e}", p.whose, p.to))?;
         println!("purse     {} {} +{paid} lamports", p.whose, p.to);
+        Ok::<_, String>(())
+    };
+    // Those who seal the circuits first, and all others by what comes back from them too.
+    bill.purses.iter().filter(|p| p.lent > 0).try_for_each(pay)?;
+    if circuits.is_some() {
+        let by = sealer.clone().unwrap_or_else(|| authority.clone());
+        VaultClient::new(l1.rpc.clone(), m, Some(by.clone()), None)?.seal_circuits(m, keep).map_err(|e| format!("sealing the circuits of private notes: {e}"))?;
+        println!("notes     the circuits of a spend and of a clearing are sealed");
+        for p in bill.purses.iter().filter(|p| p.lent > 0) {
+            // All of what was lent: the fees of the sealing are out of what it has for fees.
+            let back = p.lent.min(l1.balance(&p.to.to_bytes())?);
+            l1.send(&[transfer(&p.to, &funder.pubkey(), back)], &[&by], UNITS).map_err(|e| format!("what the {} was lent: {e}", p.whose))?;
+            println!("purse     {} {} -{back} lamports", p.whose, p.to);
+        }
     }
+    bill.purses.iter().filter(|p| p.lent == 0).try_for_each(pay)?;
     let producers: Vec<Keypair> = (1..m.producers.as_ref().map_or(0, |p| p.list.len())).map(|i| load_solana_keypair(keys.join(format!("producer-{i}.key")))).collect::<Result<_, _>>()?;
     // What a faucet gives away, which `solana-squared faucet` pays under this key.
     let faucet = key("faucet.key")?.pubkey();
@@ -184,11 +207,6 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
             }
             println!("{what:<9} {at} ({} bytes)", 8 * w.len());
         }
-    }
-
-    if circuits.is_some() {
-        of(sealer.unwrap_or_else(|| authority.clone()))?.seal_circuits(m, keep).map_err(|e| format!("sealing the circuits of private notes: {e}"))?;
-        println!("notes     the circuits of a spend and of a clearing are sealed");
     }
 
     l1.open_and_bond(m, &authority)?;
