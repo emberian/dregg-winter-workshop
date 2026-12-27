@@ -19,6 +19,9 @@
 #[path = "cohort_seed.rs"]
 pub mod cohort;
 
+#[path = "demo_maker.rs"]
+mod maker;
+
 #[path = "market_seed.rs"]
 pub(crate) mod market_seed;
 
@@ -121,6 +124,15 @@ pub struct SeedDemoArgs {
     /// Shielded collateral (lamports) for the resting `FlowCurveOrder` maker when funding via L1 `Shield`.
     #[arg(long, default_value_t = DEFAULT_MAKER_LAMPORTS)]
     pub maker_lamports: u64,
+    /// Seed nothing else and do not end: keep the maker's order standing. When it was filled or ran out the next one is placed, on the other side if whoever came was on its own.
+    #[arg(long)]
+    pub keep: bool,
+    /// With `--keep`: lamports that it takes out of the payer's purse in a day (UTC), at most. Its sales take test tokens of the faucet and none of these.
+    #[arg(long, default_value_t = 500_000_000)]
+    pub most_lamports_a_day: u64,
+    /// With `--keep`: orders that it places in a day (UTC), at most.
+    #[arg(long, default_value_t = 200)]
+    pub most_orders_a_day: u64,
     /// Maximum seconds to wait for each step.
     #[arg(long, default_value_t = 300)]
     pub patience_s: u64,
@@ -144,6 +156,9 @@ impl SeedDemoArgs {
             bounty_pool: 900_000,
             seed_flow_maker: true,
             maker_lamports: DEFAULT_MAKER_LAMPORTS,
+            keep: false,
+            most_lamports_a_day: 500_000_000,
+            most_orders_a_day: 200,
             patience_s: 300,
         }
     }
@@ -302,14 +317,22 @@ pub fn admitted_order(
     Ok((ct.to_bytes(), hex::encode(proof.to_bytes())))
 }
 
-fn resting(state: &Value, intent: &str) -> Result<Option<usize>, String> {
-    let slot = json_u64(&state["slot"])?;
-    let window = state["window"].as_array().ok_or("missing /state window")?;
-    Ok(window.iter().any(|order| {
-        order["intent"].as_str() == Some(intent)
-            && order["shut"].is_null()
-            && json_u64(&order["until"]).is_ok_and(|until| until > slot)
-    }).then_some(window.len()))
+/// Why a network takes no private orders, if it takes none.
+fn no_flow(network: &Value, state: &Value) -> Option<&'static str> {
+    if !network["flow"].is_object() {
+        Some("network advertises flow=null")
+    } else if !state["of"].is_object() {
+        Some("network has no shielded notes account")
+    } else {
+        None
+    }
+}
+
+/// An order of the maker's that the network has.
+struct Placed {
+    status: &'static str,
+    window_len: usize,
+    side: maker::Side,
 }
 
 struct User {
@@ -786,8 +809,7 @@ impl Seeder {
         })
     }
 
-    /// Remember the public escrow commitment across retries. Only a live order
-    /// for that commitment counts, even on a busy network.
+    /// Place the maker's order, unless the one before is still there: it is known by its escrow note, however busy the network is.
     fn seed_flow_maker(
         &self,
         dir: &Path,
@@ -796,49 +818,90 @@ impl Seeder {
         enabled: bool,
         maker_lamports: u64,
     ) -> Result<FlowMakerSeedReport, String> {
-        if !enabled {
-            return Ok(FlowMakerSeedReport {
-                status: "skipped_disabled".into(),
-                window_len: 0,
-                maker_side: None,
-                reason: Some("--seed-flow-maker=false".into()),
-            });
-        }
-        let Some(flow_obj) = network["flow"].as_object() else {
-            return Ok(FlowMakerSeedReport {
-                status: "skipped_unsupported".into(),
-                window_len: 0,
-                maker_side: None,
-                reason: Some("network advertises flow=null".into()),
-            });
+        let report = |status: &str, window_len: usize, side: Option<maker::Side>, reason: Option<&str>| FlowMakerSeedReport {
+            status: status.into(),
+            window_len,
+            maker_side: side.map(|s| s.name().into()),
+            reason: reason.map(Into::into),
         };
-        let state = self.ask("/state", None)?;
-        if !state["of"].is_object() {
-            return Ok(FlowMakerSeedReport {
-                status: "skipped_unsupported".into(),
-                window_len: 0,
-                maker_side: None,
-                reason: Some("network has no shielded notes account".into()),
-            });
+        if !enabled {
+            return Ok(report("skipped_disabled", 0, None, Some("--seed-flow-maker=false")));
         }
-        let marker = dir.join("demo-maker.intent");
-        match fs::read_to_string(&marker) {
-            Ok(saved) => {
-                if let Some((side, intent)) = saved.trim().split_once(' ')
-                    && let Some(window_len) = resting(&state, intent)?
-                {
-                    return Ok(FlowMakerSeedReport {
-                        status: "already_seeded".into(),
-                        window_len,
-                        maker_side: Some(side.to_owned()),
-                        reason: None,
-                    });
-                }
+        if let Some(why) = no_flow(network, &self.ask("/state", None)?) {
+            return Ok(report("skipped_unsupported", 0, None, Some(why)));
+        }
+        let Some(_alone) = maker::alone(dir)? else {
+            return Ok(report("kept", 0, None, Some("`seed-demo --keep` keeps the maker of this directory")));
+        };
+        let mut kept = maker::Kept::load(dir)?;
+        if let Some(o) = &kept.order {
+            let stands = self.until("the maker's last order to arrive", || {
+                let slot = json_u64(&self.ask("/next", None)?["slot"])?;
+                let s = o.stands(&self.ask("/state", None)?, slot, maker::unix_s())?;
+                Ok((s != maker::Stands::Sent).then_some(s))
+            })?;
+            if let maker::Stands::Rests(n) = stands {
+                return Ok(report("already_seeded", n, Some(o.side), None));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", marker.display())),
+            kept.ended(stands);
         }
+        // Whoever runs this once has said what it may take.
+        let limits = maker::Limits { lamports: u64::MAX, orders: u64::MAX };
+        let p = self.place(dir, network, holder, &mut kept, None, maker_lamports, limits)?.ok_or("no bound was given, and one was reached")?;
+        self.collect(dir, &mut kept)?;
+        Ok(report(p.status, p.window_len, Some(p.side), None))
+    }
 
+    /// Settle what the maker's orders cleared at: nobody else can open them, and what each was paid waits beside its escrow until its owner asks for it. One that was asked for a moment ago is looked at again
+    /// later. How many are done with.
+    fn collect(&self, dir: &Path, kept: &mut maker::Kept) -> Result<usize, String> {
+        if kept.owed.is_empty() {
+            return Ok(0);
+        }
+        let (state, now, all) = (self.ask("/state", None)?, maker::unix_s(), kept.owed.len());
+        let escrow = |o: &maker::Order| decode_hex_exact::<32>("an order's escrow", &o.intent);
+        let mut waits = vec![];
+        for o in std::mem::take(&mut kept.owed) {
+            // Settled, or paid in its block where Solana follows every leg.
+            if crate::flow_claim::cleared_at(&state, &escrow(&o)?).is_some() {
+                waits.push(o);
+            }
+        }
+        kept.owed = waits;
+        kept.save(dir)?;
+        for i in 0..kept.owed.len() {
+            let o = &kept.owed[i];
+            if now.saturating_sub(o.sent) < maker::ON_ITS_WAY_S {
+                continue;
+            }
+            let clear = crate::flow_claim::cleared_at(&state, &escrow(o)?).ok_or("it waited a moment ago")?;
+            let pool = crate::book::PoolEnv::of(&self.m)?.ok_or("manifest missing genesis_pool")?;
+            let cap = unhex("cap", &o.cap)?;
+            let cap = KeeperFillCap::from_bytes(&cap).map_err(|e| format!("what opens the maker's order is not in its file as it was: {e:?}"))?;
+            let scope = panzk_zkvm::solana_squared::shielded_note::scope(&self.m.step_chain()?.instance(), &pool.notes);
+            let body = crate::flow_claim::settlement(&pool, &scope, &cap, &o.payout, &clear, self.m.bin_profile())?;
+            self.ask("/flow-settle", Some(&body))?;
+            kept.owed[i].sent = now;
+            kept.save(dir)?;
+        }
+        Ok(all - kept.owed.len())
+    }
+
+    /// Make an order of the maker's, prove it and send it. `want`: its side, or whichever the maker has a note for. `None`: what it needs is more than `limits` leave of the day.
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        &self,
+        dir: &Path,
+        network: &Value,
+        holder: Option<&EnrolledHolder>,
+        kept: &mut maker::Kept,
+        want: Option<maker::Side>,
+        maker_lamports: u64,
+        limits: maker::Limits,
+    ) -> Result<Option<Placed>, String> {
+        kept.on(maker::unix_s());
+        let flow_obj = network["flow"].as_object().ok_or("network advertises flow=null")?;
+        let state = self.ask("/state", None)?;
         let epoch_key_hex = flow_obj.get("epochKey")
             .and_then(Value::as_str)
             .ok_or("network.flow missing epochKey")?;
@@ -929,26 +992,28 @@ impl Seeder {
         let min_sol = maker_lamports.max(50_000_000);
         let min_usd = ladder.collateral(FlowSide::Sell, 32).ok_or("invalid sale lot")?;
 
+        // The largest note of an asset, if it has so much.
+        let largest = |notes: &[(Owned, usize)], asset: u64, least: u64| {
+            notes.iter().filter(|(o, _)| o.note.asset_id == amm::note_asset(asset) && o.note.amount >= least).max_by_key(|(o, _)| o.note.amount).copied()
+        };
+        // A purchase that is asked for by name takes a smaller note too: what it had of its sales.
+        let least_buy = ladder.collateral(FlowSide::Buy, 96).and_then(|n| n.checked_add(crate::book::CLEARING_FEE)).ok_or("invalid purchase lot")?;
+        // With no side asked for, prefer selling tUSD, so that a visitor buying tUSD with SOL crosses directly, and
+        // when the token faucet exists, do not turn its spare SOL into another buy.
+        let sells = match want {
+            Some(side) => side.flow() == FlowSide::Sell,
+            None => pool_env.pays[1] >= min_usd || largest(&owned_notes, usd_asset, min_usd).is_some(),
+        };
+        if sells && pool_env.pays[1] < min_usd && largest(&owned_notes, usd_asset, min_usd).is_none() {
+            return Err("the maker has no test tokens to sell, and this network's faucet gives none".into());
+        }
         let pick_note = |notes: &[(Owned, usize)]| -> Option<(Owned, usize, bool)> {
-            // Prefer selling tUSD so a visitor buying tUSD with SOL crosses directly!
-            if let Some((o, idx)) = notes
-                .iter()
-                .find(|(o, _)| o.note.asset_id == amm::note_asset(usd_asset) && o.note.amount >= min_usd)
-            {
-                return Some((*o, *idx, true));
-            }
-            // When the token faucet exists, do not turn its spare SOL into another buy.
-            if pool_env.pays[1] >= min_usd {
-                return None;
-            }
-            notes
-                .iter()
-                .find(|(o, _)| o.note.asset_id == amm::note_asset(NATIVE) && o.note.amount >= min_sol)
-                .map(|(o, idx)| (*o, *idx, false))
+            let (asset, least) = if sells { (usd_asset, min_usd) } else { (NATIVE, if want.is_some() { least_buy } else { min_sol }) };
+            largest(notes, asset, least).map(|(o, i)| (o, i, sells))
         };
 
         if pick_note(&owned_notes).is_none() {
-            if pool_env.pays[1] >= min_usd {
+            if sells {
                 // /faucet on a public front funds a public account. Address the
                 // shielded faucet explicitly, including on proof networks.
                 let request = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(payee_at(1).0) };
@@ -956,6 +1021,14 @@ impl Seeder {
             } else {
                 let maker_acct = self.user(dir, "flow-maker")?;
                 let need = min_sol.checked_add(ACTION_FEE).ok_or("maker_lamports overflow")?;
+                let takes = funding_deficit(self.holds(&maker_acct)?, need);
+                let taken = kept.lamports.checked_add(takes).ok_or("lamports of a day")?;
+                if taken > limits.lamports {
+                    return Ok(None);
+                }
+                // It counts before it is gone: a maker that is stopped here takes less today, and never more.
+                kept.lamports = taken;
+                kept.save(dir)?;
                 self.ensure_balance(&maker_acct, need)?;
                 let to = payee_at(1);
                 let salt_seed = fresh_secret()?;
@@ -1081,30 +1154,50 @@ impl Seeder {
             body["admission"] = Value::String(admission_hex);
         }
 
-        let side_label = if sell { "sell_tusd" } else { "buy_tusd" };
+        let side = maker::Side::of(side);
         let intent = hex::encode(payout_rec.cm);
-        // Save before the POST so a lost response can be reconciled on rerun.
-        fs::write(&marker, format!("{side_label} {intent}")).map_err(|e| format!("{}: {e}", marker.display()))?;
+        // Kept before the POST, so that a lost response or a restart finds this order and does not send another.
+        kept.orders = kept.orders.saturating_add(1);
+        kept.order = Some(maker::Order {
+            side,
+            limit: limit_tick,
+            intent,
+            change: hex::encode(kept_rec.cm),
+            until,
+            sent: maker::unix_s(),
+            waited: false,
+            over: false,
+            cap: hex::encode(cap.to_bytes()),
+            payout: wallet_rec(&payout_rec),
+        });
+        kept.save(dir)?;
         let reply = self.ask("/swap", Some(&body))?;
-        if reply["waits"] != true && reply["pendingSelfSettle"] != true && !reply["money"].is_string() {
+        let mut order = kept.order.clone().expect("it was put there");
+        let placed = if reply["waits"] == false && reply["met"] == false {
+            // Somebody waited, and on the same side.
+            (maker::Stands::Unmet, 0)
+        } else if reply["waits"] != true && reply["pendingSelfSettle"] != true && !reply["money"].is_string() {
             return Err("maker was not admitted to the window and did not clear".into());
-        }
-        let (status, window_len) = self.until("maker escrow in window or its change in certified leaves", || {
-            let state = self.ask("/state", None)?;
-            if let Some(n) = resting(&state, &intent)? {
-                return Ok(Some(("seeded", n)));
-            }
-            let leaves = state["of"]["leaves"].as_array().ok_or("missing leaves")?;
-            let change = hex::encode(kept_rec.cm);
-            Ok(leaves.iter().any(|cm| cm == &change).then(|| ("cleared", state["window"].as_array().map_or(0, Vec::len))))
-        })?;
-        self.say(format_args!("maker {status} ({side_label}, lots={lot_qty}, tick={limit_tick}, window={window_len})"));
-        Ok(FlowMakerSeedReport {
-            status: status.into(),
-            window_len,
-            maker_side: Some(side_label.into()),
-            reason: None,
-        })
+        } else {
+            self.until("maker escrow in window or its change in certified leaves", || {
+                let state = self.ask("/state", None)?;
+                let s = order.stands(&state, 0, maker::unix_s())?;
+                Ok((s != maker::Stands::Sent).then(|| (s, state["window"].as_array().map_or(0, Vec::len))))
+            })?
+        };
+        let (status, window_len) = match placed {
+            (maker::Stands::Rests(n), _) => ("seeded", n),
+            (maker::Stands::Cleared, n) => ("cleared", n),
+            (maker::Stands::Nothing, n) => ("cleared_with_nothing", n),
+            (maker::Stands::Unmet, n) => ("unmet", n),
+            (_, n) => ("gone", n),
+        };
+        // Once it was seen to wait, or in a sum, that it is not there any more says something.
+        order.waited = matches!(status, "seeded" | "unmet");
+        kept.order = Some(order);
+        kept.save(dir)?;
+        self.say(format_args!("maker {status} ({}, lots={lot_qty}, tick={limit_tick}, window={window_len})", side.name()));
+        Ok(Some(Placed { status, window_len, side }))
     }
 
     fn build_pool_admission(
@@ -1437,6 +1530,9 @@ pub fn seed_demo(args: &SeedDemoArgs) -> Result<SeedReport, String> {
 
 /// CLI entrypoint for `solana-squared seed-demo`.
 pub fn run(args: &SeedDemoArgs) -> Result<(), String> {
+    if args.keep {
+        return maker::keep(args);
+    }
     let report = seed_demo(args)?;
     println!(
         "{}",
@@ -1485,18 +1581,6 @@ mod tests {
         let addr_a = crate::agent::home(&terms, &mind, 0);
         let addr_b = crate::agent::home(&demo_agent_terms(DEFAULT_AGENT_LAMPORTS), &mind, 0);
         assert_eq!(addr_a, addr_b);
-    }
-
-    #[test]
-    fn only_a_live_matching_escrow_counts_as_seeded() {
-        let mut state = json!({"slot":"5", "window":[{"intent":"other","until":"9"},{"intent":"ours","until":"8"}]});
-        assert_eq!(resting(&state, "ours"), Ok(Some(2)));
-        assert_eq!(resting(&state, "missing"), Ok(None));
-        state["window"][1]["shut"] = json!("not opened");
-        assert_eq!(resting(&state, "ours"), Ok(None));
-        state["slot"] = json!(9);
-        assert_eq!(resting(&state, "other"), Ok(None));
-        assert!(resting(&Value::Null, "ours").is_err());
     }
 
     #[test]

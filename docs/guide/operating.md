@@ -60,11 +60,11 @@ scripts/stage-helius-devnet.sh --dry-run --rev trial1 --web trial1 playwright
 
 3. On the staging host select one subcommand per invocation, with the same tags and `--execute-stage`. Run `network` first. It creates fresh keys and the manifest. Back up the permanent keys securely and follow the [key erasure rules](consensus.md#keys-that-forget). Compare the roster and all pins with the intended deployment. Keep `DSIG_VULKAN_CACHE_DIR` on persistent storage. Away from the checkout, `SSQ_L1_DIR` needs its sibling `verifier` directory and `solana_squared_root.semstate` from the same release.
 4. Run `program` to deploy all four programs with those keys. This spends Devnet SOL. Verify their identities, bytes and upgrade authorities. Run `bootstrap` to fund the public faucet, open the vault, supply liquidity and bond the producers. Never replace the generated payer and faucet keys after keygen.
-5. Run `up` then `stage`. Check `/ready` on each private node, `/network` through the onion gateway, `/ready` on the faucet and `/health` on the explorer. The public checks are `/node/network` and `/play/node/network`. Both must name the same proof vault and anchor. A public manifest can omit private relay addresses.
-6. Run `journey`, then `seed` and inspect its JSON. The proof network skips agents and bounty contracts. Credentials need an issuer. A browser purchase needs a live sell order. Run `playwright` with the staged web tag, seed another maker after a fill, then run `stranger`. Count a swap only after its nullifier and two payouts are certified and the batch settles. A new binary, configuration or web build requires a fresh stage and gate.
+5. Run `up` then `stage`. `up` also starts a [watch](monitoring.md#have-it-tell-somebody) over the nodes. Set `SSQ_TELL_CMD` in the env file first, or it tells nobody when the network stops. Check `/ready` on each private node, `/network` through the onion gateway, `/ready` on the faucet and `/health` on the explorer. The public checks are `/node/network` and `/play/node/network`. Both must name the same proof vault and anchor. A public manifest can omit private relay addresses.
+6. Run `journey`, then `seed` and inspect its JSON. The proof network skips agents and bounty contracts. Credentials need an issuer. A browser purchase needs a live sell order. Run `maker`, so that [an order stands again after each fill](#a-maker-for-private-orders). Then run `playwright` with the staged web tag, and `stranger`. Count a swap only after its nullifier and two payouts are certified and the batch settles. A new binary, configuration or web build requires a fresh stage and gate.
 7. To stop the trial, run `unstage` then `down`. Publication and public cutover are separate operator decisions. Review the dry runs for `sync-manifest`, `swap` and `back` before scheduling a change. To export a public copy separately, use `solana-squared manifest --manifest net/network.toml --out public.toml` and check it before publication.
 
-**What `swap` changes.** It writes every `solana2*` unit itself, from `bin/current` and `net-fi`: the nodes, the relays, the faucet, the explorer and the front. Units, drop-ins and boot links of the release before go into `swap-<rev>.was`, and so do the four links and the list of what ran. After it the machine starts the new network at boot and nothing of the old. The explorer's index is the new network's own. If a service or a route does not answer in time, `swap` puts all of it back and starts what ran before; `back` does the same later.
+**What `swap` changes.** It writes every `solana2*` unit itself, from `bin/current` and `net-fi`: the nodes, the relays, the faucet, the explorer, the front, the maker and the watch. Units, drop-ins and boot links of the release before go into `swap-<rev>.was`, and so do the four links and the list of what ran. After it the machine starts the new network at boot and nothing of the old. The explorer's index is the new network's own. If a service or a route does not answer in time, `swap` puts all of it back and starts what ran before; `back` does the same later.
 
 * `SSQ_PUBLIC_BIND_ADDR` is where the TLS proxy reaches the front. When that is another machine, give this one's address on the private network, and list the proxy in `SSQ_BEHIND_PROXIES`.
 * The staged network needs ports of its own beside the one that runs: `--base-port`. `network` refuses ports that something listens on.
@@ -379,6 +379,24 @@ solana-squared faucet --network <dir>/network.toml --key-file <dir>/keys/faucet.
 A producer roster reserves the validator token for its own bonds. Do not count on a faucet bond or outside staking on that network.
 
 The faucet pays each account once, `--here` 20,000,000 lamports in the ledger and `--above` 3,000,000 on Solana, and at most `--daily` 50 in a day. For Merkle exits verify that a claim service has the leaf and path before relying on automatic payment. The faucet passes a wallet's calls of Solana to the operator's provider when the public server refuses them.
+
+## A maker for private orders
+
+A private order waits until there is a second one. On a network with few visitors nobody comes, so keep one standing:
+
+```sh
+solana-squared seed-demo --keep --dir net --payer-key net/keys/payer.key \
+  --maker-lamports 100000000 --most-lamports-a-day 300000000 --most-orders-a-day 200
+```
+
+The staging script runs it as `ssqnew-maker` (subcommand `maker`) and `solana2-maker`.
+
+* **When it places the next one.** It looks for its own order by the note that the order made. It places another when that one was filled, ran out after 4,000 of the ledger's slots, or was not opened by the members.
+* **One order, on one side.** Two of its own would be summed with each other in the next batch. It sells test tokens, since most visitors come to buy. **A visitor who sells is not met the first time**: a sum of sellers alone gives nobody anything, and each has all of its own back. The maker then knows that a seller came and buys, so the visitor's second offer is met. After that it sells again.
+* **What it takes.** Its sales take test tokens of the network's faucet. Only a purchase takes SOL, out of the payer's purse and only when its own notes have too little: at most `--maker-lamports` at a time and `--most-lamports-a-day` in a day. The payer pays for settlements too, so leave it enough for those. Both bounds count by the UTC day, and when one is reached the log says `BOUND REACHED`.
+* **It collects.** What an order cleared at waits until its owner settles it, and the maker does that for its own once the next one stands.
+* **Restarts.** `demo-maker.json` in the network's directory has its last order, what it has yet to collect and what the day took. Whoever reads it can read those orders, so it is its owner's alone. It is written before an order is sent, so a maker that starts again places nothing twice. A second one over the same directory is refused, and a plain `seed-demo` leaves the maker to it.
+* **A network without a Flow key** takes no private orders. The command says so and ends without an error.
 
 ## An explorer
 

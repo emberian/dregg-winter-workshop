@@ -83,6 +83,8 @@ mod credentials;
 mod faults;
 #[path = "multi_node/follow.rs"]
 mod follow;
+#[path = "multi_node/maker.rs"]
+mod maker;
 #[path = "multi_node/names.rs"]
 mod names;
 #[path = "multi_node/outside.rs"]

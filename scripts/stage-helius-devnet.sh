@@ -116,6 +116,11 @@ TELL_CMD="${SSQ_TELL_CMD:-}"
 # What the watch holds the network to, in slots of Solana: some 20 minutes. The vault's own lease is a day.
 WATCH_WITHIN="${SSQ_WATCH_WITHIN:-3000}"
 
+# The maker that keeps a private order standing (`seed-demo --keep`): what one purchase of its may take, and what a day may, in lamports of the payer's and in orders.
+MAKER_LAMPORTS="${SSQ_MAKER_LAMPORTS:-100000000}"
+MAKER_LAMPORTS_A_DAY="${SSQ_MAKER_LAMPORTS_A_DAY:-300000000}"
+MAKER_ORDERS_A_DAY="${SSQ_MAKER_ORDERS_A_DAY:-200}"
+
 # Optional command wrapper (e.g. memory-capped launcher in operator.env), demo seeder & Playwright
 EXEC_WRAPPER="${SSQ_EXEC_WRAPPER:-}"
 STAGE_SEED_CMD="${STAGE_SEED_CMD:-}"
@@ -147,7 +152,9 @@ Subcommands:
                 (default 127.0.0.1:18847) serving both /node and /play/node.
   unstage       Stop `ssqnew-front`, `ssqnew-faucet`, `ssqnew-explorer`.
   seed          Seed supported demo features. Inspect each result. Proof mode
-                excludes agents and bounty contracts. Re-seed after a fill.
+                excludes agents and bounty contracts.
+  maker         Start `ssqnew-maker`, which keeps a private order standing for visitors and
+                places the next after each fill, within SSQ_MAKER_LAMPORTS_A_DAY.
   journey       Check accounts and exits. Flow and tickets depend on the manifest.
   playwright    Run `dreggference/web/scripts/demo-flow-e2e.mjs` in real Chromium
                 with unpacked wallet-ext against the staged front & onion gateway.
@@ -1044,7 +1051,7 @@ say_who_is_told() {
 
 cmd_down() {
   # The watch goes first: what is stopped after it is no news.
-  local units=(ssqnew-watch ssqnew-watch-died) n node_names=()
+  local units=(ssqnew-watch ssqnew-watch-died ssqnew-maker) n node_names=()
   node_list
   for n in "${node_names[@]}"; do units+=("ssqnew-$n"); done
   units+=(ssqnew-onion-gateway ssqnew-relay-first ssqnew-relay-second)
@@ -1156,6 +1163,24 @@ cmd_seed() {
   else
     printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${seed_args[@]}")"
   fi
+}
+
+# NET: the arguments of the maker of the network in that directory, in `maker_args`.
+maker_command() {
+  maker_args=(seed-demo --keep --dir "$1" --manifest "$1/network.toml" --payer-key "$1/keys/payer.key"
+    --maker-lamports "$MAKER_LAMPORTS" --most-lamports-a-day "$MAKER_LAMPORTS_A_DAY" --most-orders-a-day "$MAKER_ORDERS_A_DAY")
+}
+
+# A network that takes no private orders ends it well, and then nothing starts it again.
+cmd_maker() {
+  local maker_args=()
+  maker_command "$NET_DIR"
+  run_cmd systemd-run --user -q --unit=ssqnew-maker \
+    -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=4G" -p "UMask=0077" -p "NoNewPrivileges=true" \
+    -p "Restart=on-failure" -p "RestartSec=30" -p "StartLimitIntervalSec=0" \
+    -p "StandardOutput=append:$NET_DIR/logs/maker.log" \
+    -p "StandardError=append:$NET_DIR/logs/maker.log" \
+    "$BIN" "${maker_args[@]}"
 }
 
 cmd_journey() {
@@ -1320,7 +1345,11 @@ install_public_units() {
     | write_file_or_preview "$UNITS/solana2-explorer.service" 644
   render_relay_unit "second" "$r2_addr" "$door_addr" "$r1_key" | write_file_or_preview "$UNITS/solana2-relay-second.service" 644
   render_relay_unit "first" "$r1_addr" "$r2_addr" "" | write_file_or_preview "$UNITS/solana2-relay-first.service" 644
-  local watch_args=()
+  local watch_args=() maker_args=()
+  maker_command "$net"
+  render_side_unit maker "a private order that stands for visitors" 1 "${maker_args[@]}" \
+    | sed 's/^Restart=always$/Restart=on-failure/; s/^RestartSec=2$/RestartSec=30/; s/^MemoryMax=2G$/MemoryMax=4G/' \
+    | write_file_or_preview "$UNITS/solana2-maker.service" 644
   write_tell_file
   watch_command "$net"
   render_side_unit watch "a watch over the network" 1 "${watch_args[@]}" \
@@ -1599,7 +1628,7 @@ cmd_swap() {
     note "  4. Stop active live solana2@*, solana2-{faucet,explorer,front,relay-first,relay-second}, AND retire legacy committee-settled solana2-play.service"
     note "  5. Set aside every solana2* unit file, drop-in and boot link of the release that ran, and write this release's: nodes, front, faucet, explorer, relays, prover MemoryMax=$PROVER_MEMORY_MAX"
     note "  6. Flip symlinks: net-fi -> $NET_DIR, bin/current -> $BIN_TAG, bin/door -> current, web/current -> $web"
-    note "  7. Start unified proof-settled units, and have them (and no unit of the release before) start with the machine: ${new_units[*]}, and then solana2-watch"
+    note "  7. Start unified proof-settled units, and have them (and no unit of the release before) start with the machine: ${new_units[*]}, and then solana2-maker and solana2-watch"
     note "  8. Verify all services and HTTP routes before publishing, restore automatically on failure"
     install_public_units "$r1_addr" "$r1_key" "$r2_addr" "$door_addr"
     say_who_is_told
@@ -1643,12 +1672,13 @@ PY
   replace_link current "$DEPLOY_DIR/bin/door"
   replace_link "$web" "$DEPLOY_DIR/web/current"
   # After a reboot the machine starts this network whole, and nothing of the one before.
-  systemctl --user --quiet enable "${new_units[@]}" solana2-watch
+  systemctl --user --quiet enable "${new_units[@]}" solana2-maker solana2-watch
   systemctl --user start "${new_units[@]}"
   check_nodes "${node_names[@]}"
   check_front "$PUBLIC_BIND_ADDR" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR"
   # It looks from when all is there: before that it would tell somebody of nodes that are only starting.
-  systemctl --user start solana2-watch
+  # That the maker stands is no condition of the release.
+  systemctl --user start solana2-maker solana2-watch
   require_active "${new_units[@]}" solana2-watch
   say_who_is_told
   publish_manifest "$BACKUP/next"
@@ -1690,6 +1720,7 @@ case "$SUBCMD" in
   stage)      cmd_stage ;;
   unstage)    cmd_unstage ;;
   seed)       cmd_seed ;;
+  maker)      cmd_maker ;;
   journey)    cmd_journey ;;
   playwright)    cmd_playwright ;;
   stranger)      cmd_stranger ;;
