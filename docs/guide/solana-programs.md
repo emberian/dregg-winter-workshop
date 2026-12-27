@@ -89,7 +89,7 @@ About 11,000 units. The payer lends about 0.0009 SOL of rent for the record, and
 
 * **Make sure the account exists first.** Nobody has the key of an account that a deposit makes.
 * Two deposits can meet at one index. One fails with nothing taken: read the index again and send again.
-* Leave out the last 32 bytes, and a refund goes to the address that the deposit was for.
+* Always give the last 32 bytes. Without them a refund goes to the address that the deposit was for, and nobody has a Solana key for an account under one-time keys: those lamports are lost.
 
 ## Before you send anything but SOL
 

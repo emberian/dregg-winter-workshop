@@ -275,7 +275,8 @@ fn a_proof_vault_over_http() {
     l.deposit(3_000_000, &solana_key(&B), Some([7; 32])).unwrap();
     let s = l.observe_vault().unwrap();
     let seen: Vec<_> = s.pending_deposits.iter().map(|d| (d.index, d.amount, d.to_entry().unwrap().of.to, d.back_pubkey)).collect();
-    assert_eq!(seen, [(0, 5_000_000, solana_key(&A), A), (1, 3_000_000, solana_key(&B), [7; 32])]);
+    let me = l.payer().unwrap().pubkey().to_bytes();
+    assert_eq!(seen, [(0, 5_000_000, solana_key(&A), me), (1, 3_000_000, solana_key(&B), [7; 32])]);
     assert_eq!(s.vault_lamports, s.rent_exempt_minimum + 8_000_000);
 
     // Three exits: one of less than an account's rent, to an account that is not there; and one for whoever settles the batch.
@@ -392,7 +393,7 @@ fn whoever_pays_a_batch_out_adds_nothing_of_its_own() {
     let local = n.open();
     let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
     let l = n.client(&server.url);
-    l.deposit(9_000_000, &solana_key(&A), None).unwrap();
+    l.deposit(9_000_000, &solana_key(&A), Some(A)).unwrap();
     let (least, payer) = (l.rpc.rent_exempt_minimum(0).unwrap(), l.payer().unwrap().pubkey().to_bytes());
     let mut settled = |exits: &[Exit]| {
         let (h, settle) = prove_payments(&n, &l, &mut ledger, &keys[0], exits);
@@ -493,6 +494,27 @@ fn a_stake_leaves_a_frozen_vault() {
     ops::has_room(&l, &[0xD1; 32], small).unwrap();
     l.execute_action(&back).unwrap();
     assert_eq!(l.balance(&[0xD1; 32]).unwrap(), least + small);
+}
+
+/// A deposit that names nobody to have it back, and that no batch took before the vault froze, goes back to who paid, and not to the account it was for: that one may be under one-time keys, and then nobody
+/// signs for its address on Solana.
+#[test]
+fn a_deposit_that_no_batch_took_goes_back_to_who_paid() {
+    let n = net();
+    let l = n.open();
+    let me = l.payer().unwrap().pubkey().to_bytes();
+    l.deposit(5_000_000, &solana_key(&A), None).unwrap();
+    l.warp_slots(n.manifest.lease_slots + n.manifest.wind_slots + 1).unwrap();
+    l.execute_action(&L1Action::WindOut).unwrap();
+
+    let (had, held) = (l.balance(&me).unwrap(), l.observe_vault().unwrap().vault_lamports);
+    refused(l.execute_action(&L1Action::ReclaimDeposit { index: 0, recipient: A }), STATE);
+    l.execute_action(&L1Action::ReclaimDeposit { index: 0, recipient: me }).unwrap();
+    let s = l.observe_vault().unwrap();
+    assert_eq!((held - s.vault_lamports, s.reclaimed, s.pending_deposits.len()), (5_000_000, 5_000_000, 0));
+    assert_eq!(l.balance(&A).unwrap(), 0);
+    // The record's rent is the payer's too, and more than the calls cost.
+    assert!(l.balance(&me).unwrap() > had + 5_000_000);
 }
 
 /// What a client that is not ours may ask, and what it is told.
@@ -651,7 +673,7 @@ fn everybody_leaves(n: &Net, l: &(impl L1Adapter + Give), warp: &dyn Fn(u64) -> 
     warp(1);
     l.execute_action(&L1Action::WindOut).unwrap();
     assert!(l.observe_vault().unwrap().frozen);
-    refused(l.deposit(1, &solana_key(&B), None), STATE);
+    refused(l.deposit(1, &solana_key(&B), Some(B)), STATE);
 
     refused(l.execute_action(&L1Action::ReclaimDeposit { index: 1, recipient: B }), STATE);
     l.execute_action(&reclaim).unwrap();
@@ -764,7 +786,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     assert_eq!(room_name(room), ROOMS[0].0);
 
     let l = n.open();
-    l.deposit(20_000_000, &solana_key(&A), None).unwrap();
+    l.deposit(20_000_000, &solana_key(&A), Some(A)).unwrap();
     let h = next(&l, l.vault_address, after.commitment(), &exits);
     let by_proof = |h: &Header, proof_words: &[u64]| L1Action::SettleTrustlessProof {
         header: *h,
@@ -860,25 +882,25 @@ fn a_vault_that_checks_proofs_settles_by_one() {
         let local = n.open();
         let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
         let remote = n.client(&server.url);
-        remote.deposit(20_000_000, &solana_key(&A), None).unwrap();
+        remote.deposit(20_000_000, &solana_key(&A), Some(A)).unwrap();
         remote.execute_action(&by_proof(&h, &proof_words)).unwrap();
         everybody_leaves(&n, &remote, &|slots| remote.warp_slots_rpc(slots).unwrap(), &after, &keys, &h, &exits);
     }
 
     // Another vault like it, whose L1 answers no transaction. Somebody sent lamports to where the check will be.
     let calm = n.open();
-    calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
+    calm.deposit(20_000_000, &solana_key(&A), Some(A)).unwrap();
     calm.airdrop(&calm.check_address().unwrap().0.to_bytes(), calm.rpc.rent_exempt_minimum(0).unwrap()).unwrap();
     let (whole, _) = settles_when_nothing_is_answered(&n, &calm, &by_proof(&h, &proof_words), Loses::Answers);
     // And one that takes every other transaction only.
     let calm = n.open();
-    calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
+    calm.deposit(20_000_000, &solana_key(&A), Some(A)).unwrap();
     assert_eq!(settles_when_nothing_is_answered(&n, &calm, &by_proof(&h, &proof_words), Loses::Both).0, whole);
     println!("a batch settled by its proof in {whole} transactions, stopped at each");
     // Where the settlement comes before the check is done, the same attempt settles by another when it is.
     for keep in [false, true] {
         let calm = n.open();
-        calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
+        calm.deposit(20_000_000, &solana_key(&A), Some(A)).unwrap();
         let key = |k: &str| Some(Arc::new(load_solana_keypair(n.keys.join(k)).unwrap()));
         let rpc = Arc::new(Early { l1: calm.rpc.clone(), seen: Mutex::default(), early: 0.into() });
         let hasty = VaultClient::new(rpc.clone(), &n.manifest, key("payer.key"), key("operator.key")).unwrap();
@@ -890,7 +912,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     }
     // A check that is of another proof is closed, and the batch settles by its own.
     let calm = n.open();
-    calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
+    calm.deposit(20_000_000, &solana_key(&A), Some(A)).unwrap();
     for k in [&vk_words, &programs.book] {
         calm.seal_key(k).unwrap();
     }
@@ -1028,7 +1050,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     // The next batch settles, and so does one with a message again.
     l.warp_slots(n.manifest.slot_len).unwrap();
     let ann = Keypair::new_from_array([0x71; 32]);
-    l.deposit(5_000_000, &solana_key(&ann.pubkey().to_bytes()), None).unwrap();
+    l.deposit(5_000_000, &solana_key(&ann.pubkey().to_bytes()), Some(ann.pubkey().to_bytes())).unwrap();
     let (b, w) = batch(&mut env, &l, &a.after);
     assert!(b.batch.claims().is_empty());
     // Its proof is checked in the account of the one before, which nobody made again and which the payer has back when there is nothing more to settle.
@@ -1059,7 +1081,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let to_the_end = |a: L1Action| (0..1_000).find(|_| cut.execute_action(&a).is_ok()).expect("it settles");
     to_the_end(action(&a, &words, shown.clone()));
     calm.warp_slots(4 * n.manifest.slot_len).unwrap();
-    calm.deposit(5_000_000, &solana_key(&ann.pubkey().to_bytes()), None).unwrap();
+    calm.deposit(5_000_000, &solana_key(&ann.pubkey().to_bytes()), Some(ann.pubkey().to_bytes())).unwrap();
     to_the_end(action(&b, &w, None));
     assert_eq!((calm.observe_vault().unwrap().seq, turn(&calm)), (2, Some(2)));
 }
@@ -1306,14 +1328,14 @@ fn a_vault_is_observed_in_one_state_while_batches_settle() {
     let (n, mut ledger, keys) = step_net();
     let l = n.open();
     let real = |keys: &[Pubkey]| l.rpc.accounts(keys).unwrap();
-    l.deposit(5_000_000, &solana_key(&A), None).unwrap();
-    l.deposit(3_000_000, &solana_key(&B), None).unwrap();
+    l.deposit(5_000_000, &solana_key(&A), Some(A)).unwrap();
+    l.deposit(3_000_000, &solana_key(&B), Some(B)).unwrap();
     let (first, second) = (l.record(vault::DEPOSIT_SEED, 0), l.record(vault::DEPOSIT_SEED, 1));
 
     // Nothing moves but the end of the queue: the entries that were there are read once.
     let (s, asked) = n.observed(&l, |i, keys| {
         if i == 1 {
-            l.deposit(1_000_000, &solana_key(&A), None).unwrap();
+            l.deposit(1_000_000, &solana_key(&A), Some(A)).unwrap();
         }
         real(keys)
     });
@@ -1338,7 +1360,7 @@ fn a_vault_is_observed_in_one_state_while_batches_settle() {
         if i == 1 {
             l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
             assert!(real(&[first, second]).iter().all(|r| r.as_ref().is_none_or(|r| r.lamports == 0)), "their records are closed");
-            l.deposit(2_000_000, &solana_key(&B), None).unwrap();
+            l.deposit(2_000_000, &solana_key(&B), Some(B)).unwrap();
         }
         real(keys)
     });
@@ -1633,7 +1655,7 @@ fn a_batch_of_each_room_by_either_program() {
                 tell(what, before);
             }
             let before = purse();
-            l.deposit(20_000_000, &solana_key(&A), None).unwrap();
+            l.deposit(20_000_000, &solana_key(&A), Some(A)).unwrap();
             tell("a deposit", before);
             let before = purse();
             let h = next(&l, l.vault_address, after.commitment(), &exits);
@@ -1707,7 +1729,7 @@ mod by_last_proof {
             let l = bootstrap_l1(&self.n.manifest, so, &self.n.keys).unwrap();
             l.warp_slots(self.n.manifest.slot_len).unwrap();
             l.rpc.add_program(&CHECKER, &self.checker).unwrap();
-            l.deposit(20_000_000, &solana_key(&A), None).unwrap();
+            l.deposit(20_000_000, &solana_key(&A), Some(A)).unwrap();
             let h = next(&l, l.vault_address, self.after.commitment(), &self.exits);
             (l, h)
         }
@@ -2207,7 +2229,7 @@ fn many_producers_open_both_proof_vaults() {
         assert!(s.seq == 0 && !s.frozen && made.manifest.is_with(&s.roster.to_handoff().unwrap()), "{s:?}");
         if made.manifest.custody.is_some() {
             use crate::book::{DeskState, Env, PublicPart, assemble};
-            l.deposit(1_500_000, &solana_key(&A), None).unwrap();
+            l.deposit(1_500_000, &solana_key(&A), Some(A)).unwrap();
             let record = l.inbox_record(0).unwrap();
             let chain = record.chain;
             let deposit = record.wire().to_entry().unwrap();

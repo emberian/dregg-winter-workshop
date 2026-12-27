@@ -1153,16 +1153,16 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     let in_ledger = 5_000_000 + 3_000_000 + 2_000_000 - 1_200_000;
     assert_eq!(n.see().vault_lamports, rent + in_ledger);
 
-    // The end of them. Three more deposits come in, one with an address for its return.
+    // The end of them. Three more deposits come in, each with an address for its return.
     n.of.stop("sequencer").unwrap();
     (0..4).for_each(|i| n.of.stop(&format!("committee-{i}")).unwrap());
     let alive = |name: &str| n.of.status().unwrap().into_iter().find(|p| p.name == name).unwrap().alive;
     assert!(!alive("sequencer") && (0..4).all(|i| !alive(&format!("committee-{i}"))) && alive("watchtower") && alive("light-client"));
     let first = n.see().inbox;
     let maker = addr(&user(68));
-    n.l1.deposit(2_000_000, &solana_key(&carol), None).unwrap();
+    n.l1.deposit(2_000_000, &solana_key(&carol), Some(carol)).unwrap();
     n.l1.deposit(3_000_000, &solana_key(&hashes[0]), Some(maker)).unwrap();
-    n.l1.deposit(1_500_000, &solana_key(&home), None).unwrap();
+    n.l1.deposit(1_500_000, &solana_key(&home), Some(home)).unwrap();
     let s = n.see();
     assert_eq!((s.inbox, s.deposits_total_count, s.vault_lamports), (first, first + 3, rent + in_ledger + 6_500_000));
     let refund = |index: u64, recipient: [u8; 32]| n.l1.execute_action(&L1Action::ReclaimDeposit { index, recipient });

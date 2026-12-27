@@ -584,7 +584,7 @@ pub trait L1Adapter: Send + Sync {
     /// Observe the current L1 slot, vault account layout, `$DREGG` bond balances, and pending deposit queue.
     fn observe_vault(&self) -> Result<L1VaultSnapshot, String>;
 
-    /// Submit a user L1 deposit (`DEPOSIT`) into the vault.
+    /// Submit a user L1 deposit (`DEPOSIT`) into the vault. If no batch takes it, `refund_to` has it back, or whoever pays: the account it is for may have no key that Solana knows.
     fn deposit(&self, amount: u64, to: &Digest, refund_to: Option<Address>) -> Result<u64, String>;
 
     /// Execute an [`L1Action`] emitted by `NodeCore`, returning compute units consumed (or `0` when unreported by RPC).
@@ -2247,16 +2247,23 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             if to[32..] != [0; 18] { return Err("recipient does not fit an L2 account key".into()); }
             return self.enqueue(clean::Kind::Deposit, bytes_at(to, 0)?, amount, refund_to, &[], None);
         }
-        let back = refund_to.map_or_else(Vec::new, |k| k.to_vec());
-        let data = [&[vault::DEPOSIT][..], &amount.to_le_bytes(), to, &back].concat();
+        let back = refund_to.unwrap_or_else(|| payer.pubkey().to_bytes());
+        let data = [&[vault::DEPOSIT][..], &amount.to_le_bytes(), to, &back[..]].concat();
         let mut index = u64_at(&self.vault_data()?, vault::V_DEPOSITS)?;
         loop {
             let accounts = vec![signer(payer), rw(self.vault()), rw(self.record(vault::DEPOSIT_SEED, index)), ro(SYSTEM)];
             match self.send(&[self.ix(accounts, data.clone())], &[payer], CALL_UNITS) {
                 Ok(units) => return Ok(units),
                 Err(e) => {
-                    // Another deposit took the number. It is tried at the next one, and an error at an unchanged number is the deposit's.
-                    let now = u64_at(&self.vault_data()?, vault::V_DEPOSITS)?;
+                    // Another deposit took the number. It is tried at the next one, and an error at an unchanged number is the deposit's. The count can be seen a little later than the refusal of a number that is taken.
+                    let mut now = u64_at(&self.vault_data()?, vault::V_DEPOSITS)?;
+                    for _ in 0..20 {
+                        if now != index || !e.contains("InvalidSeeds") {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                        now = u64_at(&self.vault_data()?, vault::V_DEPOSITS)?;
+                    }
                     if now == index {
                         return Err(e);
                     }

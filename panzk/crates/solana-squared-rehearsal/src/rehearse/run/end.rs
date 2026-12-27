@@ -85,22 +85,29 @@ impl Running<'_> {
         let from = number(&v["may_be_frozen_after"])?;
         self.pass((from + PAST).saturating_sub(number(&v["slot"])?))?;
         calls("wind-out", &[])?;
+        // Until the follower has seen the freeze it answers by batches that Solana never settled, and by those somebody may have nothing who has something here.
+        let (ends, since) = (number(&vault()?["next_batch"])?, Instant::now());
+        until("the follower to show the state that the vault is frozen in", ASKS_FOR, || {
+            let s = get(&format!("{follower}/status"))?;
+            if s["vault"]["frozen"] == true && s["agreed_seq"].as_u64() == Some(ends) && s["behind"].is_null() { Ok(()) } else { Err(format!("{} of {ends}, {}", s["agreed_seq"], s["behind"])) }
+        })?;
+        let saw = since.elapsed().as_secs();
 
         // Who leaves goes to an address of Solana's that is there already.
         let home = solana_key(&people.join("home.json"))?;
         crate::bootstrap::pay(&self.net.manifest, &deployer, &home, 1_000_000_000)?;
-        crate::bootstrap::pay(&self.net.manifest, &deployer, &late.to_bytes(), 1_000_000_000)?;
         let l1 = crate::l1::SolanaRpcL1Client::from_manifest(&NetworkManifest::load(&kept)?, None, None)?;
         use crate::l1::L1Adapter as _;
-        let (had, late_had, before) = (l1.balance(&home)?, l1.balance(&late.to_bytes())?, vault()?);
+        let (had, stranger_had, before) = (l1.balance(&home)?, l1.balance(&stranger)?, vault()?);
         // Whoever had just paid in when the network ended waits in the queue beside the late one, and gets it back too.
         let waited_in = number(&before["lamports_waiting"])?;
         if waited_in < LATE {
             return Err(format!("{waited_in} lamports wait in the vault's queue, and {LATE} were paid in that no batch took"));
         }
         calls("reclaim", &[])?;
-        if l1.balance(&late.to_bytes())? != late_had + LATE {
-            return Err(format!("{late} paid {LATE} lamports in that no batch took, and has not got them back"));
+        // Who paid has it back, and the rent of the record, which is more than the calls cost.
+        if l1.balance(&stranger)? < stranger_had + LATE {
+            return Err(format!("{} paid {LATE} lamports in for {late} that no batch took, and has not got them back", Pubkey::new_from_array(stranger)));
         }
         let instance = NetworkManifest::load(&kept)?.step_chain()?.instance();
         let went: Mutex<(u32, u64)> = Mutex::default();
@@ -166,7 +173,7 @@ impl Running<'_> {
         if out != owed + waited_in {
             self.fails(format!("{out} lamports went out of the vault, and {} were somebody's", owed + waited_in));
         }
-        Ok(json!({ "people_who_left": left, "refused_at_first": waited.0, "longest_asked_s": waited.1.as_secs(), "lamports": owed, "reclaimed": waited_in, "still_in_the_vault": number(&after["lamports"])? - number(&after["rent"])? }))
+        Ok(json!({ "people_who_left": left, "follower_saw_the_freeze_after_s": saw, "refused_at_first": waited.0, "longest_asked_s": waited.1.as_secs(), "lamports": owed, "reclaimed": waited_in, "still_in_the_vault": number(&after["lamports"])? - number(&after["rent"])? }))
     }
 }
 

@@ -561,7 +561,11 @@ impl Journey {
         is("alice after shield", self.holds(from)?, before_bal - needed)?;
 
         // Verify the shielded note appears in certified `/state` and `/light/notes` matches the certified account commitment.
-        let state = self.ask("/state", None)?;
+        // A node that has just started again says for some seconds that its list of payments is not whole yet.
+        let state = self.until("the node to have every payment", || {
+            let s = self.ask("/state", None)?;
+            Ok((s["of"]["recordsWhole"] != false).then_some(s))
+        })?;
         verify_light_package(&self.m.handoff()?, &unhex(&state["light"])?)?;
         let (mine, _) = to.scan(&state, pool_env.amm.asset)?;
         let found = mine.iter().find(|(_, o)| o.note.commitment() == note.commitment());

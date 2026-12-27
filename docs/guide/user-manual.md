@@ -83,7 +83,7 @@ A wallet that you open on a second device changes the account's key before it si
 solana-squared deposit --manifest network.toml --payer-key solana.json --to <your account> --lamports 5000000
 ```
 
-The lamports wait in the vault's queue until a batch takes them in. **Make the account first**, and check the address. What you sent before is yours when you make the account. What you send to a mistyped address is somebody else's or nobody's.
+The lamports wait in the vault's queue until a batch takes them in. If none does before the vault is frozen, `reclaim` gives them back to the key that paid, or to the address that `--refund-to` names. **Make the account first**, and check the address. What you sent before is yours when you make the account. What you send to a mistyped address is somebody else's or nobody's.
 
 **Several devices for one account.** On a network that settles by quorum, several ML-DSA-65 devices can share a wallet and guardians can replace lost devices. **No command takes this wallet out of a frozen vault.** The [WalletBook program](architecture.md) can check a recovery and a payment in the VM. That path requires moving the wallet under the book's key while batches still settle. Keep another way to reach your funds.
 

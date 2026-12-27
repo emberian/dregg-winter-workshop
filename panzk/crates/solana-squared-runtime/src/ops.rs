@@ -122,7 +122,7 @@ pub enum Ops {
         to: Pubkey,
         #[arg(long)]
         lamports: u64,
-        /// Who has them back if no batch takes them (default: the account they are for).
+        /// Who has them back if no batch takes them (default: the payer).
         #[arg(long, value_parser = address)]
         refund_to: Option<Pubkey>,
     },
