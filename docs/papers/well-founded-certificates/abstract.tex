@@ -3,7 +3,7 @@ negation, and a client that receives a solver's answer needs evidence that is ch
 for such fixpoints carry one counter per nested least fixpoint. We present certificates with one integer below $n$ and
 one selected successor for each of $n$ states, at every nesting depth. For parity games with $m$ edges they exist
 exactly for the winning regions and are checked in at most $5n+2m$ operations, independently of the number of priorities,
-and the result extends to modal $\mu$-calculus model checking. An accepted order is equivalent to a decomposition of the game into
+and the result extends to modal $\mu$-calculus model checking. On each winning region an accepted order is equivalent to a decomposition into
 sequential composition and guarded feedback, along which certificates compose in linear time. We show that the well-founded
 semantics is a fixpoint of alternation depth two, for which a simpler test on three truth values suffices, also for
 weighted threshold rules. For safe Datalog with negation, certificates are tables checked by sorted

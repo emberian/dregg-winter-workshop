@@ -17,7 +17,7 @@ parts gives the Cartesian tree of the array~\cite{vuillemin1980unifying}. Equal 
 the maximum or to the part before it: such an edge would be a jump over a larger or an equal and later priority. The two parts therefore form a sequence. Edges
 from the maximum back into the part before it are allowed exactly if its priority is even. They form a feedback.
 
-\para{Terms.} We write these two operations as terms. A term is empty, a single vertex, a sequence $s \odot t$, whose edges between the parts lead from $s$ to
+\para{Terms.} We write these two operations as terms. Each vertex of a term is listed with its priority and its outgoing edges, which we leave out where they are clear. A term is empty, a single vertex, a sequence $s \odot t$, whose edges between the parts lead from $s$ to
 $t$, or a feedback $\nu_q(t)$, which adds a last vertex of priority $q$ to $t$, with edges from it back into $t$ or to itself. A feedback is
 \emph{guarded} if $q$ is even and no priority of $t$ exceeds $q$. A term is \emph{well typed} if all its feedbacks are guarded and every edge ends in the
 term. Even's region of the example is
@@ -35,7 +35,7 @@ For a finite graph with priorities, the following are equivalent:
 \item the graph is isomorphic to the graph of a well-typed term;
 \item on no infinite path is the largest priority that occurs infinitely often odd.
 \end{enumerate}
-From an accepted order of $n$ vertices the term is computed with $2n$ shifts and reductions, and the serialization of any well-typed term is an accepted order.
+From an accepted order of $n$ vertices the term is computed with $2n$ shifts and reductions, those that empty the stack at the end included, and the serialization of any well-typed term is an accepted order.
 \end{thm}
 
 The step from (b) to (c) is the splitting just described, and (c) implies (a) because a cycle that uses the return of a feedback contains its
@@ -62,12 +62,13 @@ satisfy the interchange law
 \[ (\alpha \odot \beta) \cdot (\gamma \odot \delta) = (\alpha \cdot \gamma) \odot (\beta \cdot \delta). \]
 Composition of systems is associative up to an invertible square that is natural and satisfies the pentagon equation. This is the structure of a double
 category~\cite{grandis1999limits} with one difference. Composing with the identity system, which has an edge from each input to its output, adds one relay vertex for each
-wire. The square that removes the relays is natural and satisfies the triangle equation, but it has no inverse. The laws matter for certificates in this way: a client may
+wire. The square that removes the relays is natural and satisfies the triangle equation, but it has no inverse unless the interface is empty. The laws matter for certificates in this way: a client may
 bracket a long composition as it likes, since certificates transfer along invertible squares.
 
-\para{Composing certificates.} For open systems it is convenient to let ranks decrease along edges and to test the target of a jump. A certificate for
+\para{Composing certificates.} For open systems we use a second convention, in which ranks decrease along edges and a jump is tested at its target. A return through a dominating vertex uses one edge into this vertex and one edge out of it.
+Definition~\ref{def:parity} tests the edge out of it, and here it is the edge into it. A certificate for
 Even on a set $W$ of vertices of $M$ has a strategy that stays in $W$ and a rank such that each remaining edge $u \to v$ satisfies $r(v) < r(u)$, or $p(v)$ is even and dominates the vertices of $W$ whose
-ranks lie in $[r(u), r(v)]$. Outputs are exempt, since what follows them is unknown.
+ranks lie in $[r(u), r(v)]$. Outputs are exempt, since what follows them is unknown. For closed systems both conventions certify the same graphs: every well-typed term has a certificate of this kind, obtained by the two operations of the next theorem, and a certificate of this kind excludes cycles of odd maximum.
 
 \begin{thm}[composition of certificates]\label{thm:compose}
 (a) Let $M_1$ have no edges out of its outputs, let the certified outputs of $M_1$ be certified inputs of $M_2$, and let $R$ exceed all ranks of $M_2$. The ranks $r_1 + R$ on $M_1$ without its

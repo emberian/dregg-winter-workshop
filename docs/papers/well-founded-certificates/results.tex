@@ -32,7 +32,7 @@ accepted certificate decides $\varphi$ at $w$, and its check takes at most $15 \
 
 \begin{res}[orders and terms]\label{res:coherence}
 For a finite graph with priorities the four conditions of Theorem~\ref{thm:coherence} are equivalent. From an accepted order the stack returns a well-typed term whose graph is isomorphic to the given one by the ranks, and whose
-interpretation by composition and trace of open systems has the same edges. The term is the Cartesian tree of the priorities, and the parser takes $2n$ shifts and reductions. The serialization of every well-typed term is accepted. For an accepted certificate of a game this holds for the region of each player.
+interpretation by composition and trace of open systems has the same edges. The term is the Cartesian tree of the priorities, and the parser takes $2n$ shifts and reductions, one of each for every vertex. The serialization of every well-typed term is accepted. For an accepted certificate of a game this holds for the region of each player.
 \leanpart{\lean{coherence\_tfae}, \lean{decompile\_roundTrip}, \lean{shuntingYard\_eq\_argMaxTree}, \lean{flatten\_checked}, \lean{winning\_regions}.}
 \rpart{Scope.} Finite graphs. The count is of stack operations and leaves out the renaming of edges by ranks.
 \end{res}
@@ -45,8 +45,8 @@ The unit squares are natural and satisfy the triangle equation. The composite of
 \end{res}
 
 \begin{res}[composition of certificates]\label{res:compose}
-Both parts of Theorem~\ref{thm:compose} hold. In a certified system every cycle that follows the strategy has an even maximum, and in a certified system without outputs no infinite play has an odd largest recurring priority. Certificates transfer along invertible squares that preserve and reflect edges.
-\leanpart{\lean{cert\_hcomp\_linear}, \lean{pasteRanksCounted\_steps\_eq}, \lean{cert\_trace\_guarded}, \lean{cert\_no\_odd\_limsup}, \lean{cert\_pullback\_iso}.}
+Both parts of Theorem~\ref{thm:compose} hold. In a certified system every cycle that follows the strategy has an even maximum, and in a certified system without outputs no infinite play has an odd largest recurring priority. Certificates transfer along invertible squares that preserve and reflect edges. The system of every well-typed term has a certificate of this kind.
+\leanpart{\lean{cert\_hcomp\_linear}, \lean{pasteRanksCounted\_steps\_eq}, \lean{cert\_trace\_guarded}, \lean{cert\_no\_odd\_limsup}, \lean{cert\_pullback\_iso}, \lean{diagram\_cert}.}
 \rpart{Scope.} Certificates for Even, under the conditions on outputs and ports stated in the theorem. The step count is for two rank arrays.
 \end{res}
 

@@ -13,8 +13,8 @@ by an argument that returns to it, while in a greatest fixpoint it may. For a si
 With nesting, one number seems too few: an inner least fixpoint may start again whenever an outer
 greatest fixpoint has been unfolded. The progress measures that certify parity games~\cite{jurdzinski2000small} therefore
 attach to each state a tuple with one counter for each odd priority, and deductive certificates for
-the $\mu$-calculus use rank functions as well~\cite{namjoshi2001certifying}. A plain table of such tuples has $n \cdot d/2$ entries for $n$ states and $d$
-priorities.
+the $\mu$-calculus use rank functions as well~\cite{namjoshi2001certifying}. A plain table of such tuples has $n \cdot d/2$ entries for $n$ states and the
+priorities $0, \dots, d-1$ with $d$ even.
 
 This paper shows that one number per state is enough at every depth.
 
@@ -35,7 +35,7 @@ fixpoints then need no counters of their own, because the priorities, read in th
 intervals nest. The order is a permutation of the states, one integer in $\{0,\dots,n-1\}$ for each.
 
 To check an order one has to know for each position how far to the left its priority dominates. Interval maxima satisfy
-$M(a,c) = \max(M(a,b), M(b,c))$ for $a \leq b \leq c$, so that known intervals merge and are never opened again, and a stack finds all left ends with $2n$
+$M(a,c) = \max(M(a,b), M(b,c))$ for $a \leq b \leq c$, so that known intervals merge and are never opened again, and a stack finds all left ends with at most $2n$
 insertions and removals. The checker is one pass over the vertices, one over the stack and one over the edges.
 
 \para{Contributions.}

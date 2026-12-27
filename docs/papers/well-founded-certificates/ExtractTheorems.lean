@@ -38,6 +38,7 @@ def groups : List (Nat × Name × List Name) := [
   (6, `Dsig.Logic.OpenFixCoherence, [`assoc_natural, `pentagon, `triangle, `unit_relays, `unit_not_invertible]),
   (7, `Dsig.Logic.OpenFixDoubleCat, [`cert_every_cycle_even_max, `cert_no_odd_limsup, `cert_hcomp_linear,
     `pasteRanksCounted_steps_eq, `cert_trace_guarded, `cert_pullback_iso]),
+  (7, `Dsig.Logic.CartesianOpenFixDecompile, [`diagram_cert]),
   (8, `Dsig.Logic.FixpointUnification, [`wfs_modal, `formula_alternates, `frame_size, `wfs_parity_certification,
     `certificates_agree]),
   (9, `Dsig.Logic.AggregateSingleRank, [`aggSingleRank_iff, `checkAggSingleFlat_iff, `checkAggSingleFlat_exact,

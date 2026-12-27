@@ -128,5 +128,4 @@ have smaller rank. No successor of a drawn position is lost, and at least one is
 of argumentation frameworks~\cite{dung1995acceptability}, with accepted arguments in place of lost positions.
 
 \para{Shortest paths.} The same tie-breaking helps when values are distances. Let every vertex have a distance to a set of targets, along edges with natural numbers as costs. The equations $d(u) = \min_v (c_{uv} + d(v))$ can have false solutions if there
-are cycles of cost zero, whose members confirm each other. A rank excludes them. A certificate gives $d$ and $r$ such that no edge offers less than $d(u)$ and some edge from each other vertex of finite distance offers less, or
-the same with a smaller rank. Such ranks exist exactly for the true distances, and the check visits each vertex and each edge once.
+are cycles of cost zero, whose members confirm each other. A rank excludes them. A certificate gives $d$ and $r$ such that $d(u) \leq c_{uv} + d(v)$ for every edge, targets have distance $0$, and each other vertex $u$ of finite distance has an edge with $c_{uv} + d(v) = d(u)$ and $r(v) < r(u)$. Such ranks exist exactly for the true distances, and the check visits each vertex and each edge once.

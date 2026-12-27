@@ -32,7 +32,7 @@ the vertices that the winner owns, is a winning strategy.
 \end{thm}
 
 \emph{A certificate implies the winner.} Take a play from Even's region that follows $\sigma$ where Even moves. By condition~(2)
-it stays in the region, and Even always has a move. Let the play be infinite. Let $q$ be the largest priority that it visits infinitely often and suppose that $q$ is odd. From some
+it stays in the region, and Even has a move at each of the own vertices. A finite play therefore ends at a vertex of Odd, who loses. Let the play be infinite. Let $q$ be the largest priority that it visits infinitely often and suppose that $q$ is odd. From some
 moment on no priority exceeds $q$. Let the play visit a vertex $x$ of priority $q$ after that moment. We claim that all later vertices have a
 larger rank than $x$. The next edge goes to a larger rank since $q$ is odd. Later, consider the first edge $v \to u$ with $r(v) > r(x) \geq r(u)$. It is
 a jump back, so $p(v)$ is even and dominates $[r(u), r(v)]$, an interval that contains $r(x)$. Hence $p(v) \geq q$, and $p(v) \neq q$ because one is even
@@ -43,8 +43,7 @@ increasing ranks, and there are only $n$ of them. The argument for Odd is the sa
 priority. Let $P$ be the player who profits from it: the player of its parity or, if $x$ is a dead end, the opponent of its owner. Collect the vertices from which $P$ can force the play to $x$, and write each new one in front
 of those found before. In this list every selected edge goes to the right, and $x$, which is last, may jump back over everything because its
 priority is the largest. Solve the rest of the game recursively. If the opponent wins nothing there, put the list of the rest in front: its edges
-into the collected part go to the right, and $x$ still dominates all. Otherwise collect in the same way the vertices from which the opponent can force the play into
-the region won in the rest, remove them together with this region, and solve what remains. The list of the opponent is then the one from what remains, followed by the collected one.
+into the collected part go to the right, and $x$ still dominates all. Otherwise start again from the whole game and collect in the same way, in front of the opponent's list from the rest, all vertices from which the opponent can force the play into it. Remove the collected vertices and solve what remains. The list of $P$ is the one obtained there, since $P$ wins none of the removed vertices. The list of the opponent is the one obtained there followed by the collected one.
 Finally all of Even's vertices are written before all of Odd's, which is possible because no legal edge connects the two regions. \qed
 
 \smallskip
