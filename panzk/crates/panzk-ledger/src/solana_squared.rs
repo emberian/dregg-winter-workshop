@@ -164,6 +164,7 @@ pub mod simulator;
 pub use panzk_tibe::solana_squared::lattice_tibe;
 pub mod stealth_ceiling_session;
 pub mod step;
+pub mod symphony_spend_fold;
 use panzk_sequencing::solana_squared::tape;
 pub use panzk_notes::solana_squared::tree;
 pub mod vault;

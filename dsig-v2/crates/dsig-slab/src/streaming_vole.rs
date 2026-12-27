@@ -133,7 +133,7 @@ pub fn project_rmfe96_kernel(x: BinExt) -> BinExt {
 // ------------------------------------------------------------------------------------------------
 
 #[inline]
-fn zeroize_slice<T: Copy>(slice: &mut [T], zero: T) {
+pub(super) fn zeroize_slice<T: Copy>(slice: &mut [T], zero: T) {
     for slot in slice.iter_mut() {
         // SAFETY: `slot` is a valid, aligned, writable reference to `T`.
         unsafe { core::ptr::write_volatile(slot, zero) };

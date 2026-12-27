@@ -65,6 +65,7 @@ mod flat_lean;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod hidden;
+pub mod high_arity_ring_fold;
 pub mod hotwire_link;
 pub mod intmul;
 mod intmul_lean;
