@@ -74,6 +74,18 @@ test("a PRF at the second touch makes the wallet, and a cancelled or malformed a
   await assert.rejects(makePasskey(salt, "wallet", true), /invalid secret/);
 });
 
+test("a password manager's list of numbers is the secret that it lists, and nothing else is one", async t => {
+  const { c, salt } = await fixture(t, true), bytes = Array.from({ length: 32 }, (_, i) => 255 - i), gives = first => { c.getClientExtensionResults = () => ({ prf: { enabled: true, results: { first } } }); };
+  const list = [...bytes];
+  gives(list);
+  assert.deepEqual((await makePasskey(salt, "wallet")).prf, Uint8Array.from(bytes));
+  assert.deepEqual(list, Array(32).fill(0), "the list is wiped, as a buffer is");
+  for (const wrong of [bytes.slice(1), [...bytes, 0], bytes.with(3, 256), bytes.with(3, -1), bytes.with(3, 0.5), bytes.with(3, "7"), "A".repeat(43), {}]) {
+    gives(wrong);
+    await assert.rejects(makePasskey(salt, "wallet"), /invalid secret/);
+  }
+});
+
 test("a wallet opens to a fresh signature of its own passkey, on this site, by a verified user, and to nothing else", async t => {
   const { pair, xy } = await fixture(t, true), utf8 = s => new TextEncoder().encode(s), digest = async b => new Uint8Array(await crypto.subtle.digest("SHA-256", b));
   const challenge = crypto.getRandomValues(new Uint8Array(32)), b64url = b => Buffer.from(b).toString("base64url");

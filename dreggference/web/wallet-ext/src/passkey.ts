@@ -35,12 +35,14 @@ export const forgetPasskey = async (id: Uint8Array): Promise<void> => {
   const credentialId = btoa(String.fromCharCode(...id)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   await (PublicKeyCredential as Browser).signalUnknownCredential?.({ rpId: relyingParty(), credentialId }).catch(() => {});
 };
+/** The 32 bytes. A password manager that answers in the browser's place may hand on its own message as it came: 1Password gives a list of numbers where the standard has a buffer.
+ *  They are the same bytes, so the wallet is the same wherever the passkey is used. */
 const secret = (c: PublicKeyCredential): Uint8Array | undefined => {
-  const first = (c.getClientExtensionResults() as Prf).prf?.results?.first;
-  if (first === undefined) return undefined;
-  if (first.byteLength !== 32) throw new Error("The passkey returned an invalid secret.");
-  const original = ArrayBuffer.isView(first) ? new Uint8Array(first.buffer, first.byteOffset, 32) : new Uint8Array(first);
-  const prf = original.slice(); original.fill(0); return prf;
+  const first = (c.getClientExtensionResults() as Prf).prf?.results?.first as BufferSource | number[] | null | undefined;
+  if (first === undefined || first === null) return undefined;
+  const list = Array.isArray(first), original = list ? first : ArrayBuffer.isView(first) ? new Uint8Array(first.buffer, first.byteOffset, first.byteLength) : first instanceof ArrayBuffer ? new Uint8Array(first) : [];
+  if (original.length !== 32 || list && !first.every(x => Number.isInteger(x) && x >= 0 && x < 256)) throw new Error("The passkey returned an invalid secret.");
+  const prf = Uint8Array.from(original); original.fill(0); return prf;
 };
 /** What a browser says of a question that was closed or ran out of time is not for users. */
 const plain = (e: unknown): never => { throw e instanceof DOMException && e.name === "NotAllowedError" ? new Error("No passkey was used.") : e; };
