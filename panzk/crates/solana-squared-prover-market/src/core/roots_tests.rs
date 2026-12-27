@@ -456,3 +456,39 @@ fn mosaic_venues_are_not_given_to_the_step_folder() {
         r.settled(next + 1);
     }
 }
+
+/// Where one proof takes several batches, those that wait are not folded for it. A batch with a ledger inside is, wherever it is among them, and its root is begun by the time that L1 comes to it.
+#[test]
+fn what_one_proof_takes_is_not_folded() {
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+    r.direct = 4;
+    (0..40).for_each(|n| r.add(n, 0, told(n, 0), false));
+    let next = |_: u64| 0;
+    let tasks = r.plan(0, L1 { next: 0, busy_ms: 0 }, 2, 0, &[], |_| false, next);
+    assert!(tasks.iter().all(|t| matches!(t, Task::Alone(_))), "{tasks:?}");
+    // The others go by such proofs, and are not here.
+    r.free(|_| false);
+    assert!((0..40).all(|n| !r.has(n)));
+    r.add(20, 0, told(20, 0), true);
+    let at = |r: &mut Roots, next: u64| r.plan(0, L1 { next, busy_ms: 0 }, 2, 0, &[], |_| false, |_| next);
+    assert_eq!(at(&mut r, 0), [Task::Child(20)]);
+    r.take(&Task::Child(20), child());
+    // Twenty batches are five settlements of 2 s, and a root takes 15.
+    assert_eq!(at(&mut r, 0), [Task::Root { first: 20, last: 20 }]);
+}
+
+/// What an overdue queue left behind is let go when it is over, but for what is folded already.
+#[test]
+fn what_is_folded_is_kept() {
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+    r.direct = 4;
+    (0..6).for_each(|n| r.add(n, 0, told(n, 0), false));
+    // L1 asks for the batch 3 at once.
+    let l1 = L1 { next: 0, busy_ms: 0 };
+    r.plan(0, l1, 2, 0, &[], |_| false, |_| 3);
+    for t in [Task::Child(0), Task::Child(1), Task::Child(2), Task::Fold { first: 0, mid: 1, last: 1 }] {
+        r.take(&t, child());
+    }
+    r.free(|_| false);
+    assert_eq!((0..6).filter(|n| r.has(*n)).collect::<Vec<_>>(), [0, 1]);
+}

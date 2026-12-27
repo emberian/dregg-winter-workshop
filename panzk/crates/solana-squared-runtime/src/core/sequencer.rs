@@ -4384,11 +4384,14 @@ impl Sequencer {
             return Ok(all);
         }
         let Some(r) = &mut self.roots else { return Ok(all) };
-        if self.idle.plan(c, r, &self.behind, at.next, &mut all) {
-            return Ok(all);
+        // Where one proof takes several batches, a batch is for a root only where that does not do.
+        let direct = idle::Idle::direct(c, r.most()) > 1;
+        if direct {
+            r.direct = idle::Idle::direct(c, r.most());
+            r.free(|n| self.behind.get(&n).is_some_and(|q| self.idle.leaves(n, q)));
+            self.idle.plan(c, r, &self.behind, at, |t| self.lent.get(t).is_some_and(|l| l.own.is_some()), &mut all);
         }
-        let through = self.idle.through(c, r, &self.behind);
-        for (seq, q) in self.behind.range(..=through).filter(|(_, q)| mine(q)) {
+        for (seq, q) in self.behind.iter().filter(|(n, q)| mine(q) && (!direct || self.idle.leaves(**n, q))) {
             if !r.has(*seq) {
                 if q.a.proofs.iter().any(|p| matches!(p, Proof::Mosaic(_))) {
                     r.add_venues(*seq, q.a.header.epoch, q.told()?);
@@ -4403,7 +4406,11 @@ impl Sequencer {
         let ahead: u64 = self.lent.iter().filter(|l| l.1.is_lent()).map(|l| l.0).chain(all.iter().filter(|t| !self.lent.contains_key(t))).map(|t| r.pace.of(t)).sum();
         let busy: Vec<Task> = self.lent.iter().filter(|l| l.1.is_lent()).map(|l| *l.0).collect();
         let proved = |seq: u64| self.behind.get(&seq).is_none_or(|q| q.l1_proof.is_some());
+        let overdue = !direct || self.idle.is_overdue();
         let takes = |ms: u64| {
+            if !overdue {
+                return at.next;
+            }
             let asked = c.l1.as_ref().map_or(0, |l| l.asks(c.l1_slot + ms / LEAST_L1_SLOT_MS));
             self.behind.range(at.next..).find(|(_, q)| q.a.header.inbox >= asked).map_or_else(|| self.behind.last_key_value().map_or(at.next, |b| b.0 + 1), |b| *b.0)
         };
@@ -4654,9 +4661,9 @@ impl Sequencer {
                 } else if let Some(told) = &told {
                     self.takes(c, &keys, &proof_words, first, last, [&told.deposits, &told.exits])
                 } else {
-                    // In a direct span only the last tape can have flows.
-                    let tape = &self.behind[&last].a.tape;
-                    self.takes(c, &keys, &proof_words, first, last, [&tape.deposits, &tape.exits])
+                    let tape = &self.behind[&first].a.tape;
+                    let [deposits, exits] = self.idle.get(first, last).filter(|_| matches!(t, Task::Span { .. })).map_or([&tape.deposits, &tape.exits], |s| s.flows.each_ref());
+                    self.takes(c, &keys, &proof_words, first, last, [deposits, exits])
                 };
                 checked::none_waits()?;
                 if let Err(e) = good {
@@ -4665,7 +4672,7 @@ impl Sequencer {
                 let out = vec![self.proved(c, &t, by)];
                 match (&t, &mut self.roots) {
                     (Task::Root { .. }, Some(r)) => r.take_root(&t, proof_words),
-                    (Task::Span { .. }, _) => self.idle.span.as_mut().expect("requested span").words = Some(proof_words),
+                    (Task::Span { .. }, _) => self.idle.take(first, last, proof_words),
                     _ => self.behind.get_mut(&first).ok_or("a batch")?.l1_proof = Some(proof_words),
                 }
                 after_proofs(out, self.push(c))
@@ -4897,12 +4904,13 @@ impl Sequencer {
             return Ok(None);
         }
         let warrant = |seq: u64| self.behind.get(&seq).and_then(|q| c.warrant(seq, q.cert.as_ref()?));
-        if let Some(s) = self.idle.span.as_ref().filter(|s| s.first == first) {
+        let asks = c.l1.as_ref().map_or(0, |l| l.asks(c.l1_slot));
+        // Nobody waits for a run that cannot be sent yet, if the batch's own proof is there and L1 takes it by itself.
+        let alone = self.behind.get(&first).is_some_and(|q| q.l1_proof.is_some() && asks <= q.a.header.inbox);
+        let sends = |s: &idle::Span| s.words.is_some() && warrant(s.last).is_some() && c.now_ms >= s.due && self.behind.get(&s.last).is_some_and(|q| asks <= q.a.header.inbox);
+        if let Some(s) = self.idle.at(first).filter(|s| sends(s) || !alone) {
             let last = s.last;
-            let (Some(words), Some(cert), Some(q)) = (&s.words, warrant(last), self.behind.get(&last)) else { return Ok(None) };
-            if c.now_ms < s.due || c.l1.as_ref().is_some_and(|l| l.asks(c.l1_slot) > q.a.header.inbox) {
-                return Ok(None);
-            }
+            let (true, Some(words), Some(cert), Some(q)) = (sends(s), &s.words, warrant(last), self.behind.get(&last)) else { return Ok(None) };
             let [vk_words, book_words] = super::vault_key(&c.manifest)?;
             let action = L1Action::SettleTrustlessProof {
                 header: q.a.header,
@@ -4911,8 +4919,8 @@ impl Sequencer {
                 vk_words,
                 book_words,
                 proof_words: words.clone(),
-                deposits: q.a.tape.deposits.clone(),
-                exits: q.a.tape.exits.clone(),
+                deposits: s.flows[0].clone(),
+                exits: s.flows[1].clone(),
                 shown: self.shown(c, first, last)?,
                 keep: true,
             };

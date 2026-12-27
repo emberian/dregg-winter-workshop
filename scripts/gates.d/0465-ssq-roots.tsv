@@ -1,1 +1,2 @@
 ssq-roots	solana-squared-node	test:multi_node_e2e	-	roots::	heavy	GATE_GB=28	--nocapture --test-threads=1
+ssq-roots	solana-squared-node	test:samasika_consensus	-	company::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=16	--nocapture

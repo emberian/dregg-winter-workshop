@@ -201,6 +201,8 @@ pub struct Roots {
     pub pace: Pace,
     /// Batches that settle at once, at most. With one, each settles alone.
     most: u64,
+    /// Batches that one ordinary proof settles where they are not here. With more than one nothing is joined for being late: such a proof is sooner made than one that is folded, and settles no fewer.
+    pub direct: u64,
     batches: BTreeMap<u64, Batch>,
     /// By the number of the first of each; no two have a batch in common.
     parts: BTreeMap<u64, Part>,
@@ -245,7 +247,7 @@ impl Roots {
     }
 
     pub fn new(most: usize, least_lease_ms: u64) -> Self {
-        Roots { pace: Pace::default(), most: most as u64, batches: BTreeMap::new(), parts: BTreeMap::new(), roots: vec![], goal: None, rests_until_ms: 0, least_lease_ms, missed: None }
+        Roots { pace: Pace::default(), most: most as u64, direct: 1, batches: BTreeMap::new(), parts: BTreeMap::new(), roots: vec![], goal: None, rests_until_ms: 0, least_lease_ms, missed: None }
     }
 
     /// How long a root may be to be made. The first prover that has it may be gone. Then its lease runs out, whoever is free next has a proof to finish first, and is given as long a lease. With less, one prover that is
@@ -319,7 +321,7 @@ impl Roots {
             self.miss(now_ms, m);
         }
         let far = if self.most > 1 { self.reach(l1, alone(l1.next), takes) } else { l1.next };
-        let folds = self.most > 1 && now_ms >= self.rests_until_ms;
+        let folds = self.most > 1 && self.direct == 1 && now_ms >= self.rests_until_ms;
         let (pace, provers) = (self.pace, provers.max(1));
         let (mut at, mut seq, mut tasks) = (l1.busy_ms, l1.next, vec![]);
         // When L1 comes to the first of the joined that are in no root.
@@ -332,9 +334,9 @@ impl Roots {
                 (at, seq, joined) = (at.max(left) + pace.settles, r.part.last + 1, false);
                 continue;
             }
-            // Another producer's, which sees to it.
+            // Another producer's, which sees to it, or one of several that settle at once.
             let Some(b) = self.batches.get_mut(&seq) else {
-                (at, seq, joined) = (at + pace.settles, seq + 1, false);
+                (at, seq, joined) = (at + pace.settles / self.direct, seq + 1, false);
                 continue;
             };
             if b.how == How::Open {
@@ -622,6 +624,16 @@ impl Roots {
         self.parts.insert(first, p);
         // One with a ledger inside is tried again, by a root of its own.
         (first..=last).for_each(|n| self.leave(n));
+    }
+
+    /// Let go of the batches that need no root any more: those that `keeps` does not name, in which no ledger inside settled, and of which nothing is folded with another.
+    pub fn free(&mut self, keeps: impl Fn(u64) -> bool) {
+        let folded = |n: u64| self.is_under(n) || self.part_with(n).is_some_and(|p| p.batches() > 1);
+        let out: Vec<u64> = self.batches.iter().filter(|(n, b)| !b.inside && !keeps(**n) && !folded(**n)).map(|b| *b.0).collect();
+        for n in out {
+            self.batches.remove(&n);
+            self.parts.remove(&n);
+        }
     }
 
     pub fn has(&self, seq: u64) -> bool {

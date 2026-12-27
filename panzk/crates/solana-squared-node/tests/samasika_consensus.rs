@@ -48,6 +48,10 @@ mod light;
 mod agent;
 #[path = "samasika/private.rs"]
 mod private;
+#[path = "samasika/pace.rs"]
+mod pace;
+#[path = "samasika/company.rs"]
+mod company;
 #[path = "samasika/standing.rs"]
 mod standing;
 mod trader;
@@ -205,6 +209,8 @@ struct Sim {
     votes_fly: u64,
     /// A producer that breaks the rules, and what it does to its batches.
     bends: Option<(PeerId, fn(&mut solana_squared_node::book::PublicPart))>,
+    /// Proofs and settlements take as long as they do on a validator, if a scenario says so.
+    pace: Option<pace::Pace>,
 }
 
 impl Sim {
@@ -278,12 +284,13 @@ impl Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], prove, proved: BTreeSet::new(), proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, beside: None, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
-            delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(), no_strips: None, votes_fly: 0, bends: None, purse: None,
+            delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(), no_strips: None, votes_fly: 0, bends: None, purse: None, pace: None,
         };
         let t = Instant::now();
         let n = stakes.len() as u32;
-        let all = (0..n).map(PeerId::Committee).chain((0..n).map(PeerId::Producer)).chain([PeerId::Prover(0), PeerId::Watchtower(0), PeerId::LightClient(0)]);
-        all.for_each(|p| s.up(p));
+        let all = (0..n).map(PeerId::Committee).chain((0..n).map(PeerId::Producer)).chain((0..s.made.provers.len() as u32).map(PeerId::Prover)).chain([PeerId::Watchtower(0), PeerId::LightClient(0)]);
+        let all: Vec<_> = all.collect();
+        all.into_iter().for_each(|p| s.up(p));
         println!("{} nodes: {:.2?}", s.nodes.len(), t.elapsed());
         s
     }
@@ -551,8 +558,10 @@ impl Sim {
             }
             NodeEffect::WsBroadcast(_) | NodeEffect::Proofs(_) => {}
             NodeEffect::RunProverJob(job) => {
-                let output: ProverOutput = execute_prover_job(&job, self.manifest.bin_profile(), 0, false).unwrap();
-                self.at(self.now + 200, Event::Give(p, NodeIn::ProverCompleted(output)));
+                let profile = self.manifest.bin_profile();
+                let make = || -> ProverOutput { execute_prover_job(&job, profile, 0, false).unwrap() };
+                let (ms, output) = if let Some(x) = &mut self.pace { x.proves(&job, make) } else { (200, make()) };
+                self.at(self.now + ms, Event::Give(p, NodeIn::ProverCompleted(output)));
             }
             NodeEffect::ProveSlot(m) => {
                 let t = Instant::now();
@@ -584,7 +593,11 @@ impl Sim {
                     self.evidence_lost -= 1;
                     return;
                 }
-                self.submits(p, a);
+                match self.pace.as_mut().map(|x| x.begins(p, &a, self.now)) {
+                    Some(None) => {}
+                    Some(Some(ms @ 1..)) => self.at(self.now + ms, Event::Lands(p, a, true)),
+                    _ => self.submits(p, a),
+                }
             }
         }
     }
@@ -641,7 +654,11 @@ impl Sim {
                     Event::Down(p, torn, ms) => self.falls(p, torn, ms),
                     Event::Up(p) if self.nodes[&p].is_none() => self.up(p),
                     Event::Up(_) => {}
-                    Event::Lands(p, a, answered) => self.lands(p, &a, answered),
+                    Event::Lands(p, a, answered) => {
+                        if self.pace.as_mut().is_none_or(|x| x.ends(p, &a)) {
+                            self.lands(p, &a, answered);
+                        }
+                    }
                 }
             }
             self.now = tick;
@@ -652,7 +669,7 @@ impl Sim {
             for p in self.nodes.keys().copied().collect::<Vec<_>>() {
                 let l1 = self.seen(p);
                 let l1_slot = l1.slot;
-                if self.now % self.l1_slot_ms == 0 {
+                if self.pace.as_ref().map_or(self.now % self.l1_slot_ms == 0, |x| x.looks(p, self.now)) {
                     self.feed(p, NodeIn::L1Observed(l1));
                 }
                 self.feed(p, NodeIn::Tick { now_ms: self.weather.clock(p, self.now), l1_slot });
