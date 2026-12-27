@@ -1776,8 +1776,10 @@ impl Common {
     /// What makes the account of private notes again as the ledger here has it, without the first `had` of each list.
     fn note_history(&self, had: [usize; 3]) -> Result<Value, String> {
         let s = self.state();
-        let (made, kept) = (s.notes.as_ref().ok_or("this network has no private notes")?, self.notes.as_ref().ok_or("a light client and the sequencer keep the notes' payments")?);
-        Ok(crate::note_history::Told::of(s.seq, made, &s.leaves, &s.spent, kept.before(s.seq), had).json())
+        let (made, kept) = (s.notes.as_ref().ok_or("this network has no private notes")?, self.notes.as_ref().ok_or("this role does not archive payments")?);
+        let mut v = crate::note_history::Told::of(s.seq, made, &s.leaves, &s.spent, kept.before(s.seq), had).json();
+        v["whole"] = Value::Bool(kept.whole(s.seq));
+        Ok(v)
     }
 
     /// The state as wallets read it, without the first `leaves` commitments, `spent` nullifiers and `records` payments of the shielded account.
@@ -2129,7 +2131,7 @@ impl NodeCore {
             until: 0,
             beside: false,
             checks: 0,
-            notes: matches!(cfg.role, RoleKind::Sequencer | RoleKind::LightClient).then(|| Notes::open(&cfg.wal_dir.join("notes"))).transpose()?,
+            notes: matches!(cfg.role, RoleKind::Sequencer | RoleKind::LightClient | RoleKind::Committee).then(|| Notes::open(&cfg.wal_dir.join("notes"))).transpose()?,
             courses: BTreeMap::new(),
         };
         if let (Some(k), Some(f)) = (&mut common.chain, &mut common.finals) {

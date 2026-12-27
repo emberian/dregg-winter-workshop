@@ -1187,6 +1187,9 @@ pub(crate) async fn set(flag: &mut watch::Receiver<bool>) {
 
 pub(crate) type Reply = Response<Full<Bytes>>;
 
+#[path = "note_sync.rs"]
+pub(crate) mod note_sync;
+
 pub(crate) struct Server {
     collection: Option<Arc<flow_collection::Collection>>,
     role: RoleKind,
@@ -1907,6 +1910,9 @@ impl Server {
 
     async fn route(&self, method: &Method, path: &str, q: Option<&str>, body: Vec<u8>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Reply {
         let bad = |e: String| refuse(StatusCode::BAD_REQUEST, &e);
+        if path.starts_with("/sync/") {
+            return self.sync_request(method, path, q, body).await;
+        }
         if path == "/names/v2" || path.starts_with("/names/v2/") {
             let sub = path.strip_prefix("/names/v2/").unwrap_or("");
             if method == Method::POST && sub == "submit" {
@@ -2160,7 +2166,7 @@ impl Server {
             return refuse(StatusCode::NOT_FOUND, "no such endpoint");
         }
         // Its address is everybody's, and it serves no wallets.
-        if self.outside && path != "/peer" && !matches!(path.as_str(), "/health" | "/ready" | "/status" | crate::l1_snapshot::WITNESS) {
+        if self.outside && path != "/peer" && !matches!(path.as_str(), "/health" | "/ready" | "/status" | crate::l1_snapshot::WITNESS | note_sync::WITNESS) {
             return refuse(StatusCode::NOT_FOUND, "this is the node of a member of the committee: the network's front serves wallets");
         }
         if path == "/ws" && req.method() == Method::GET {

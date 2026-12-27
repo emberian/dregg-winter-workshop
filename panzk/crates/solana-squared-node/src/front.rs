@@ -223,6 +223,7 @@ fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
 
 /// Whether `GET /node<path>` is somebody's look at the ledger.
 fn looks(path: &str) -> bool {
+    if crate::net::note_sync::public(path, false) { return true; }
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
     matches!(path, "/layers" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
@@ -265,6 +266,7 @@ fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
+    if crate::net::note_sync::public(path, true) { return true; }
     crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
@@ -333,6 +335,7 @@ fn post_limit(path: &str) -> usize {
         "/improve" => MOST_IMPROVEMENT,
         _ if improves(path) => BODY_SHARE,
         KEY => crate::names_desk::MOST_KEY,
+        p if crate::net::note_sync::public(p, true) => crate::names_desk::MOST_ASK,
         "/names/ask" => crate::names_desk::MOST_ASK,
         _ => MOST,
     }
@@ -345,6 +348,7 @@ fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Result<(
         "/quote" | "/markets/quote" => What::Look,
         // It costs the network nothing: the two networks of a swap are the demonstration's own.
         p if p.starts_with("/layers/swaps") => What::Look,
+        p if crate::net::note_sync::public(p, true) => What::Query,
         "/names/ask" => What::Query,
         KEY => What::Key,
         // An issuer for tests enrolls whoever asks, so that is what an address is let do a few times. A claim is a credential's, once a day from anywhere.

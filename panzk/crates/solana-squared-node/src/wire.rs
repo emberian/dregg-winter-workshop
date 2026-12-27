@@ -2387,7 +2387,9 @@ impl ShieldedRecordWire {
     /// Whether it is as long as a record is. Every node keeps it for good and sends it on with the state, whatever is in it.
     pub fn sized(&self) -> bool {
         let is = |s: &str, bytes: usize| s.len() == 2 * bytes && s.bytes().all(|c| c.is_ascii_hexdigit());
-        is(&self.commitment_hex, 32) && is(&self.ciphertext_hex, CT_BYTES) && is(&self.body_hex, 40) && self.sealed_hex.as_deref().is_none_or(|s| is(s, 16) || is(s, 24))
+        is(&self.commitment_hex, 32) && (is(&self.ciphertext_hex, CT_BYTES)
+            || (self.ciphertext_hex.len() <= 2 * (CT_BYTES + 8500)
+                && hex::decode(&self.ciphertext_hex).ok().is_some_and(|b| panzk_zkvm::solana_squared::shielded_note::sync::kem(&b).is_some()))) && is(&self.body_hex, 40) && self.sealed_hex.as_deref().is_none_or(|s| is(s, 16) || is(s, 24))
     }
 }
 

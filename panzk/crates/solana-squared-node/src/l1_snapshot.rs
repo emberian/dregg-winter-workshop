@@ -90,47 +90,51 @@ impl Snapshot {
     /// One fan-out per cached window, including on failure. A member returns
     /// exactly one signature. Its address, key and index come from the manifest.
     async fn collect(&self, m: &NetworkManifest) -> Result<String, String> {
-        let anchor = m.handoff()?;
-        let members = m.member_pubkeys()?;
-        if members.len() != anchor.committee_size as usize || members.len() > dsig_solana_wire::bridge_vault::MAX_MEMBERS {
-            return Err("wrong size of the L1 read committee".into());
-        }
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
-        let mut pending = FuturesUnordered::new();
-        for (i, member) in m.members.iter().enumerate() {
-            let url = format!("{}{WITNESS}", crate::net::base_url(&member.endpoint));
-            let request = client.get(url);
-            pending.push(async move {
-                let r = request.send().await.ok()?.error_for_status().ok()?;
-                if r.content_length() != Some(64) { return None }
-                let sig: [u8; 64] = r.bytes().await.ok()?.as_ref().try_into().ok()?;
-                Some((i, sig))
-            });
-        }
-        let mut cert = Certificate { members, stakes: m.stakes(), signatures: vec![] };
-        while let Some(answer) = pending.next().await {
-            let Some((i, sig)) = answer else { continue };
-            let key = cert.members[i];
-            if signed_by(&key, &self.message, &sig) {
-                cert.signatures.push((i as u32, sig));
-                if certified(&anchor, &self.message, &cert) { break }
-            }
-        }
-        cert.signatures.sort_by_key(|s| s.0);
-        if !certified(&anchor, &self.message, &cert) {
-            return Err("no quorum observed this finalized L1 window yet".into());
-        }
-        let mut bytes = self.minute.to_le_bytes().to_vec();
-        bytes.extend([cert.members.len() as u8, cert.signatures.len() as u8]);
-        bytes.extend(cert.members.as_flattened());
-        bytes.push(!cert.stakes.is_empty() as u8);
-        cert.stakes.iter().for_each(|s| bytes.extend(s.to_le_bytes()));
-        for (i, sig) in cert.signatures {
-            bytes.push(i as u8);
-            bytes.extend(sig);
-        }
-        Ok(hex::encode(bytes))
+        collect_read(m, WITNESS, self.minute, &self.message).await
     }
+}
+
+async fn collect_read(m: &NetworkManifest, path: &str, minute: u64, message: &[u8]) -> Result<String, String> {
+    let anchor = m.handoff()?;
+    let members = m.member_pubkeys()?;
+    if members.len() != anchor.committee_size as usize || members.len() > dsig_solana_wire::bridge_vault::MAX_MEMBERS {
+        return Err("wrong size of the read committee".into());
+    }
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+    let mut pending = FuturesUnordered::new();
+    for (i, member) in m.members.iter().enumerate() {
+        let url = format!("{}{path}", crate::net::base_url(&member.endpoint));
+        let request = client.get(url);
+        pending.push(async move {
+            let r = request.send().await.ok()?.error_for_status().ok()?;
+            if r.content_length() != Some(64) { return None }
+            let sig: [u8; 64] = r.bytes().await.ok()?.as_ref().try_into().ok()?;
+            Some((i, sig))
+        });
+    }
+    let mut cert = Certificate { members, stakes: m.stakes(), signatures: vec![] };
+    while let Some(answer) = pending.next().await {
+        let Some((i, sig)) = answer else { continue };
+        let key = cert.members[i];
+        if signed_by(&key, message, &sig) {
+            cert.signatures.push((i as u32, sig));
+            if certified(&anchor, message, &cert) { break }
+        }
+    }
+    cert.signatures.sort_by_key(|s| s.0);
+    if !certified(&anchor, message, &cert) {
+        return Err("no quorum observed this snapshot yet".into());
+    }
+    let mut bytes = minute.to_le_bytes().to_vec();
+    bytes.extend([cert.members.len() as u8, cert.signatures.len() as u8]);
+    bytes.extend(cert.members.as_flattened());
+    bytes.push(!cert.stakes.is_empty() as u8);
+    cert.stakes.iter().for_each(|s| bytes.extend(s.to_le_bytes()));
+    for (i, sig) in cert.signatures {
+        bytes.push(i as u8);
+        bytes.extend(sig);
+    }
+    Ok(hex::encode(bytes))
 }
 
 /// The local read is shared between all callers, whether signing or gathering.
@@ -162,6 +166,18 @@ impl L1Desk {
         let v = self.l1().and_then(|l| l.settled_whole()).and_then(|(data, inbox, records)| Snapshot::new(&self.manifest, data, inbox, records)).map(Arc::new);
         *kept = Some((Instant::now(), v.clone()));
         v
+    }
+
+    pub(crate) fn sign_notes(&self, root: &[u8; 32]) -> Result<Vec<u8>, String> {
+        let key = self.signer.as_ref().ok_or("not a member")?;
+        let msg = panzk_zkvm::solana_squared::shielded_note::sync::witness(root, now() / 60);
+        Ok(key.sign(&msg).to_bytes().to_vec())
+    }
+
+    pub(crate) async fn note_witnesses(&self, root: &[u8; 32]) -> Result<String, String> {
+        let minute = now() / 60;
+        let msg = panzk_zkvm::solana_squared::shielded_note::sync::witness(root, minute);
+        collect_read(&self.manifest, crate::net::note_sync::WITNESS, minute, &msg).await
     }
 
     pub(crate) fn sign(&self) -> Result<Vec<u8>, String> {

@@ -151,7 +151,7 @@ impl Keys {
     pub(crate) fn opens(&self, r: &ShieldedRecordWire, asset: u64) -> Vec<Owned> {
         let read = || {
             let bytes = |s: &str| hex::decode(s).ok();
-            Some(NoteRecord { kem: Box::new(bytes(&r.ciphertext_hex)?.try_into().ok()?), body: bytes(&r.body_hex)?.try_into().ok()?, cm: hash(&r.commitment_hex).ok()? })
+            Some(NoteRecord { kem: Box::new(*panzk_zkvm::solana_squared::shielded_note::sync::kem(&bytes(&r.ciphertext_hex)?)?), body: bytes(&r.body_hex)?.try_into().ok()?, cm: hash(&r.commitment_hex).ok()? })
         };
         let Some(n) = read() else { return vec![] };
         match r.sealed_hex.as_ref() {
