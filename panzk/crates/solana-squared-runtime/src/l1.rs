@@ -999,6 +999,9 @@ pub struct VaultClient<R> {
     pub(crate) inbox_archive: Arc<clean::FinalizedInboxArchive>,
     /// The slab verifier's program, where L1 is shown the proofs about private notes.
     verifier: Option<Address>,
+    /// Bytes of the largest private-note proof stage this network's settler may open at once,
+    /// sized to the manifest's security profile and enabled consolidation widths.
+    notes_room: usize,
     /// The accounts in which this payer has such proofs checked, or had, each with its program; `None` before L1 was asked for those of an earlier process ([`Self::begins_with`]).
     stages: Mutex<Option<BTreeMap<Pubkey, Address>>>,
 }
@@ -1040,6 +1043,7 @@ impl<R: L1Rpc> VaultClient<R> {
             staker,
             stakers: manifest.producers.as_ref().map(|_| Mutex::default()),
             verifier: slab::circuits_verifier(manifest)?,
+            notes_room: slab::notes_room_for(manifest)?,
             stages: Mutex::default(),
             finder_tokens: Pubkey::new_from_array(manifest.finder_tokens()?),
             payer,
@@ -1548,9 +1552,14 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(())
     }
 
+    /// Bytes of the largest private-note proof stage this network's settler may open at once.
+    fn notes_room(&self) -> usize {
+        self.notes_room
+    }
+
     /// What whoever settles a batch has to have, whatever is in it: fees, and in a vault that checks proofs the rent of all that is there at one time, which it has back afterwards.
     pub fn needs_to_settle(&self, _execution: &crate::config::L1ExecutionKind) -> Result<u64, String> {
-        let lent = self.rpc.rent_exempt_minimum(MOST_LENT)?;
+        let lent = self.rpc.rent_exempt_minimum(self.notes_room() + MOST_OF_CLAIMS)?;
         Ok(lent + SETTLING_FEES)
     }
 
@@ -2461,6 +2470,8 @@ use settling::{Check, Work};
 #[path = "l1_slab.rs"]
 mod slab;
 pub(crate) use slab::Rent;
+#[cfg(test)]
+pub(crate) use slab::{l1_circuit_keys_for, notes_room_for};
 #[path = "l1_notes.rs"]
 mod notes;
 pub use notes::NoteOut;
@@ -2502,7 +2513,9 @@ const RENT_FOR: Duration = Duration::from_secs(600);
 /// Bytes that the account of a proof's check has rent for at most: the check's own state is 139,792, a full batch's proof 238,000 and a root's, which is as long whatever is under it, 393,000. One that
 /// stays has room for a longer proof, which makes 552,960 for a root.
 pub const MOST_CHECK: usize = 560 << 10;
-/// The same of a proof about private notes that is shown beside a batch: one has 726,356 bytes.
+/// Baseline bytes of one private-note proof stage (spends, clearings, flow batches, and
+/// `Everyday80` two-input consolidations). Larger enabled consolidation widths and `Standard128`
+/// profiles size [`VaultClient::notes_room`] per network in [`slab::notes_room_for`].
 const MOST_OF_NOTES: usize = 720 << 10;
 // The same of the claims of a batch, which no batch has more of.
 use crate::l1_shown::MOST_OF_CLAIMS;

@@ -1672,12 +1672,35 @@ impl Server {
             let (status, b) = self.sequencers.act("/rpc", body.into(), ANSWER_TIMEOUT, again).await;
             return reply_bytes(status, b, true);
         }
+        if let RpcRequest::SubmitAction { action } = &req
+            && let Err(r) = self.check_action_l1(action).await
+        {
+            return r;
+        }
         match self.ask(req).await {
             Ok(r) => match serde_json::to_vec(&r) {
                 Ok(b) => reply(StatusCode::OK, b, true),
                 Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             },
             Err(r) => r,
+        }
+    }
+
+    /// Refuse a consolidation before it enters a batch when its width is disabled or not sealed on L1.
+    async fn check_action_l1(&self, action: &MempoolAction) -> Result<(), Reply> {
+        let MempoolAction::ShieldedConsolidate { consolidation_wire_hex, .. } = action else {
+            return Ok(());
+        };
+        let raw = hex::decode(consolidation_wire_hex.trim())
+            .map_err(|_| refuse(StatusCode::BAD_REQUEST, "consolidation_wire_hex: not hex"))?;
+        let c = panzk_zkvm::solana_squared::shielded_amm::Consolidation::from_bytes(&raw)
+            .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "not a consolidation"))?;
+        let width = c.width;
+        let desk = self.solana.clone();
+        match aside(move || desk.consolidation_sealed(width)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, &e)),
+            Err(r) => Err(r),
         }
     }
 
@@ -1688,6 +1711,9 @@ impl Server {
             Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
         };
         if !self.gateway() {
+            if let Err(r) = self.check_action_l1(&action).await {
+                return r;
+            }
             return self.asked(RpcRequest::SubmitAction { action }).await;
         }
         let mint = Proofs::of(&action);

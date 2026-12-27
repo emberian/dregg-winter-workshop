@@ -175,7 +175,7 @@ impl TryFrom<String> for Shown {
 fn may_take(most: usize, kind: Option<u8>) -> usize {
     match kind {
         Some(0 | 1) => most,
-        Some(2) => most.saturating_sub(KEPT_FOR_EXITS + KEPT_FOR_TRADES),
+        Some(2 | shielded::CONSOLIDATE) => most.saturating_sub(KEPT_FOR_EXITS + KEPT_FOR_TRADES),
         _ => most.saturating_sub(KEPT_FOR_EXITS),
     }
 }

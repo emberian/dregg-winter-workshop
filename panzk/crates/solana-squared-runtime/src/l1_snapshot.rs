@@ -144,11 +144,14 @@ pub(crate) struct L1Desk {
     l1: OnceLock<SolanaRpcL1Client>,
     calls: Calls,
     kept: Mutex<Option<(Instant, Result<Arc<Snapshot>, String>)>>,
+    /// Consolidation widths permanently kept on L1 (`OP_KEEP_VK`, immutable forever): `[Two, Four, Eight]`.
+    /// Closeable keys are always checked live so `OP_CLOSE_VK` takes effect immediately with zero stale window.
+    kept_consolidations: Mutex<[bool; 3]>,
 }
 
 impl L1Desk {
     pub(crate) fn new(manifest: NetworkManifest, signer: Option<Arc<SigningKey>>) -> Self {
-        Self { manifest, signer, l1: OnceLock::new(), calls: Calls::default(), kept: Mutex::default() }
+        Self { manifest, signer, l1: OnceLock::new(), calls: Calls::default(), kept: Mutex::default(), kept_consolidations: Mutex::default() }
     }
 
     fn l1(&self) -> Result<&SolanaRpcL1Client, String> {
@@ -191,5 +194,27 @@ impl L1Desk {
 
     pub(crate) fn call(&self, body: &[u8]) -> Result<Value, String> {
         Ok(self.calls.make(&self.l1()?.rpc, body)?)
+    }
+
+    /// Check that the consolidation key of `width` is enabled and sealed on L1 before a sequencer admits it.
+    /// Only permanently kept (`OP_KEEP_VK`) keys are cached; closeable keys are always queried live so closing
+    /// a key cannot leave a stale admission window.
+    pub(crate) fn consolidation_sealed(&self, width: dreggference_wire::pool5::ConsolidateWidth) -> Result<(), String> {
+        if self.manifest.custody.is_some() || self.manifest.genesis_pool.as_ref().is_none_or(|p| !p.shown_to_l1) {
+            return Ok(());
+        }
+        let idx = match width {
+            dreggference_wire::pool5::ConsolidateWidth::Two => 0,
+            dreggference_wire::pool5::ConsolidateWidth::Four => 1,
+            dreggference_wire::pool5::ConsolidateWidth::Eight => 2,
+        };
+        if self.kept_consolidations.lock().unwrap_or_else(|e| e.into_inner())[idx] {
+            return Ok(());
+        }
+        let kept = self.l1()?.consolidation_key_sealed(&self.manifest, width)?;
+        if kept {
+            self.kept_consolidations.lock().unwrap_or_else(|e| e.into_inner())[idx] = true;
+        }
+        Ok(())
     }
 }

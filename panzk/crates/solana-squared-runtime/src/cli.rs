@@ -220,6 +220,10 @@ pub enum Commands {
         /// Have the shielded pool take a trade only from an adult of one region whose note is clean.
         #[arg(long, requires = "credentials")]
         gated_pool: bool,
+        /// Maximum inputs for L1 shielded note consolidation (`0` = disabled, `2`, `4`, or `8`).
+        /// Narrower limits reduce sealed-key and per-settler stage rent on proof-settled networks.
+        #[arg(long, default_value = "8", value_parser = ["0", "2", "4", "8"])]
+        consolidate_max_width: String,
         /// Begin with an agent that nobody has the key of, which gives grants of SOL and of test tokens to whoever writes to it, with so many lamports of its own. Whoever starts the
         /// network deposits them. This requires the demo cohort.
         #[arg(long, default_value_t = 0)]
@@ -884,7 +888,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, consolidate_max_width, tickets, relays, directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
@@ -937,6 +941,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 credentials: credentials || demo_cohort,
                 credentials_faucet,
                 gated_pool,
+                l1_consolidate_max_width: consolidate_max_width.parse::<u8>().map_err(|e| format!("consolidate_max_width: {e}"))?,
                 agent_lamports,
                 lease_slots: lease_slots.unwrap_or(lease),
                 unbond_slots: unbond_slots.unwrap_or(unbond),
@@ -1289,6 +1294,8 @@ pub struct KeygenOptions {
     /// Optional explicit URL for `[credentials] faucet` in `sequencer.toml` (defaults to the local faucet port).
     pub credentials_faucet: Option<String>,
     pub gated_pool: bool,
+    /// Maximum inputs for L1 shielded note consolidation (`0` = disabled, `2`, `4`, or `8`) when `custody` is false.
+    pub l1_consolidate_max_width: u8,
     /// Lamports of the agent that the network begins with ([`crate::agent::GenesisAgentConfig::desk`]); zero for a network without one.
     pub agent_lamports: u64,
     /// Tickets that are used once ([`crate::tickets`]), a power of two; zero for a network without them. Every member makes its keys of all of them when it starts.
@@ -1371,6 +1378,7 @@ impl KeygenOptions {
             credentials: false,
             credentials_faucet: None,
             gated_pool: false,
+            l1_consolidate_max_width: 8,
             agent_lamports: 0,
             tickets: 256,
             relays: None,
@@ -1802,8 +1810,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         // A vault beside its verifier takes one receipt for a batch and follows no leg: only the vault that checks proofs itself is shown each.
         // Its proof leaves no claim and has no lane for a spend of private notes, so the node refuses them (`Env::shows`).
         shown_to_l1: !o.custody,
+        l1_consolidate_max_width: if !o.custody { o.l1_consolidate_max_width } else { 0 },
         proved: None,
     };
+    pool.l1_consolidate_widths()?;
     let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key"))).transpose()?;
     let (directory_toprf_key_commit_hex, directory_epoch, directory_lease, directory_receipt_roster_hex) = if o.directory {
         let dir_setup = deal_directory_committee(

@@ -490,12 +490,14 @@ fn prove_consolidate(job: &ConsolidateJob) -> Result<Vec<u8>, String> {
         ConsolidateWidth::for_inputs(job.consolidating.inputs.len())
             .ok_or("The consolidation has an invalid input count.")?
     };
-    if *consolidate_circuit_for(width).digest50() != job.circuit {
+    let l1 = dsig_solana_wire::claim_run::shielded::consolidate_key(width.capacity() as u8)
+        .is_some_and(|pin| job.circuit == wide_circuit(pin));
+    if !l1 && *consolidate_circuit_for(width).digest50() != job.circuit {
         return Err("The account's notes are consolidated by another circuit than this prover's.".into());
     }
     let c = &job.consolidating;
-    let proved = c.prove_for_width(job.profile, job.seed, width).and_then(|p| {
-        p.check(&c.scope, &c.binding, job.profile)?;
+    let proved = c.prove_for_width(job.profile, job.seed, width, l1).and_then(|p| {
+        p.check_for(&c.scope, &c.binding, job.profile, l1)?;
         Ok(p.to_bytes())
     });
     proved.map_err(|e| format!("The consolidation was not proved: {e}"))

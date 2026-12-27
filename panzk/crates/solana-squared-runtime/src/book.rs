@@ -4602,7 +4602,15 @@ pub(crate) fn fresh_consolidate(
     binding: &Hash,
 ) -> Result<(), String> {
     if notes.key.on_l1() {
-        return Err("L1 shielded legs do not yet support 8-to-1 consolidation".into());
+        let max_w = env.pool.as_ref().map_or(0, |p| p.l1_consolidate_max_width);
+        let needed = consolidation.width.capacity() as u8;
+        if max_w < needed {
+            return Err(if max_w == 0 {
+                "this network does not enable L1 note consolidation".into()
+            } else {
+                format!("this network enables L1 consolidation up to {max_w} inputs, not {needed}")
+            });
+        }
     }
     let active = consolidation.active_nullifiers();
     if active.len() < 2 {
@@ -4616,7 +4624,7 @@ pub(crate) fn fresh_consolidate(
     }
     env.checked(|| {
         consolidation
-            .check(&notes.scope(), binding, env.profile())
+            .check_for(&notes.scope(), binding, env.profile(), notes.key.on_l1())
             .map_err(|_| "the proof is not of this consolidation".into())
     })
 }

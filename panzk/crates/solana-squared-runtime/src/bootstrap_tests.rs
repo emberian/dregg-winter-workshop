@@ -2,7 +2,7 @@
 //! A network opened as on a cluster, on an L1 in this process. It needs `solana_squared_sbf.so`, `dsig_solana_sbf.so` and the artifacts of `scripts/emit-all panzk/solana-squared-l1`.
 
 use dsig_solana_wire::wire;
-use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_flow_key, l1_spend_key};
+use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};
 
 use super::*;
 use crate::cli::{KeygenOptions, generate_cluster_configs};
@@ -74,10 +74,10 @@ fn a_network_costs_what_its_bill_says() {
         said
     };
     let looked = over(false);
-    assert!(looked.matches("come back when it is closed").count() == 7 && !looked.contains("closed ") && sealed(&bill()) == 0, "{looked}");
+    assert!(looked.matches("come back when it is closed").count() == 10 && !looked.contains("closed ") && sealed(&bill()) == 0, "{looked}");
     let said = over(true);
     println!("{said}");
-    assert_eq!(said.lines().filter(|s| s.starts_with("closed ")).count(), 7, "three circuits, and the keys and rows of a batch's proof and of a root's: {said}");
+    assert_eq!(said.lines().filter(|s| s.starts_with("closed ")).count(), 10, "six circuits, and the keys and rows of a batch's proof and of a root's: {said}");
     assert_eq!((l1.circuits_there(&m).unwrap().len(), sealed(&bill())), (0, sealed(&first)));
     assert!(l1.balance(&to.to_bytes()).unwrap() > sealed(&first), "{said}");
     assert!(!over(false).contains("come back when it is closed"));
@@ -122,7 +122,7 @@ fn a_second_network_goes_by_what_the_first_one_sealed() {
     let second = Bill::of(&l, &b, &of_b, None, 0, 0).unwrap();
     println!("{second}");
     assert!(sealed(&first) > 0 && sealed(&second) == 0);
-    assert_eq!((second.sealed.len(), second.sealed.iter().filter(|s| s.2.is_some()).count()), (3, 0), "all there, and closed by nobody");
+    assert_eq!((second.sealed.len(), second.sealed.iter().filter(|s| s.2.is_some()).count()), (6, 0), "all there, and closed by nobody");
     rpc.airdrop(&funder.pubkey().to_bytes(), second.lacks().unwrap()).unwrap();
     open(&l, &b, &of_b, &funder, None, false, 0, 0, crate::bill::PRODUCER_HOURS).unwrap();
     assert_eq!(l.balance(&sealer.pubkey().to_bytes()).unwrap(), left, "the sealer paid nothing for the second");
@@ -185,11 +185,11 @@ fn a_circuit_that_was_left_whole_is_slimmed_before_it_is_kept() {
     rpc.airdrop(&sealer.pubkey().to_bytes(), 1_000_000_000).unwrap();
     let client = || VaultClient::new(rpc.clone(), &m, Some(sealer.clone()), None).unwrap();
     let address = |of: &[u8; 32], digest: &[u8; 32]| Pubkey::find_program_address(&[wire::VK_SEED, sealer.pubkey().as_ref(), digest], &Pubkey::new_from_array(*of)).0;
-    let circuits = [l1_spend_key(), l1_clear_key(), l1_flow_key()];
+    let circuits = crate::l1::l1_circuit_keys_for(&m).unwrap();
     let l = client();
 
     // What is no key that this program froze under the digest is none, whatever else is right about it.
-    let (spend, digest) = circuits[0];
+    let (_, spend, digest) = circuits[0];
     let (at, whole) = (address(&verifier, &digest), sealed_whole(&sealer.pubkey(), spend, &digest));
     let with = |i: usize, b: u8| { let mut w = whole.clone(); w[i] = b; w };
     let looks = |owner: &[u8; 32], data: Vec<u8>| { rpc.put(&at.to_bytes(), owner, data).unwrap(); l.circuit_at(&verifier, &digest).unwrap().is_some() };
@@ -198,14 +198,14 @@ fn a_circuit_that_was_left_whole_is_slimmed_before_it_is_kept() {
     assert!((0..=6).filter(|p| *p != wire::PHASE_FROZEN).all(|p| !looks(&verifier, with(wire::VK_PHASE, p))));
     assert!(!looks(&verifier, with(0, b'P')) && !looks(&verifier, with(wire::VK_DIGEST + 31, digest[31] ^ 1)) && !looks(&verifier, whole[..wire::VK_HEADER_BYTES - 1].to_vec()));
 
-    for (k, d) in circuits {
-        rpc.put(&address(&verifier, &d).to_bytes(), &verifier, sealed_whole(&sealer.pubkey(), k, &d)).unwrap();
+    for (_, k, d) in &circuits {
+        rpc.put(&address(&verifier, d).to_bytes(), &verifier, sealed_whole(&sealer.pubkey(), k, d)).unwrap();
     }
     let had = l.balance(&sealer.pubkey().to_bytes()).unwrap();
     client().seal_circuits(&m, true).unwrap();
     let mut back = 0;
-    for (k, d) in circuits {
-        let at = address(&verifier, &d);
+    for (_, k, d) in &circuits {
+        let at = address(&verifier, d);
         let a = l.account(&at).unwrap().unwrap();
         assert!(a.data.len() < wire::VK_HEADER_BYTES + k.len(), "{at} has its source for good");
         assert_eq!(a.data[wire::VK_WRITER..wire::VK_DIGEST], at.to_bytes(), "{at} is not kept");

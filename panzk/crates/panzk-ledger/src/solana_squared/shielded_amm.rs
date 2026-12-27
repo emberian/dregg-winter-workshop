@@ -84,7 +84,7 @@ use super::shielded_note::{NEAR, NULLIFIER_MAX_DEPTH, NULLIFIER_START_DEPTH, SPR
 pub use super::shielded_note::{
     CIRCUITS, CLEAR_KEY_SBF, CONSOLIDATE_CIRCUIT, ConsolidateInput, ConsolidateJob, Consolidating, FLOW_KEY_SBF, Hash, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, SecondInput, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
 };
-pub use super::shielded_consolidate::{Consolidation, consolidate_circuit};
+pub use super::shielded_consolidate::{Consolidation, consolidate_circuit, l1_consolidate_key};
 pub use super::shielded_spend::{Proven, Spend, l1_spend_key, spend_circuit, tier};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
 use super::tape::Tape;
@@ -1844,9 +1844,6 @@ impl Op {
                 [0, 0]
             }
             Op::Consolidate { consolidation, salt } => {
-                if key.on_l1() {
-                    return Err("L1 shielded legs do not yet support 8-to-1 consolidation".into());
-                }
                 if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, salt) {
                     return Err("the transaction does something else".into());
                 }
@@ -1857,7 +1854,7 @@ impl Op {
                 if nfs.len() < 2 {
                     return Err("a consolidation must merge at least two notes".into());
                 }
-                consolidation.check(scope, &consolidate_binding(scope), profile)?;
+                consolidation.check_for(scope, &consolidate_binding(scope), profile, key.on_l1())?;
                 view.spend(&nfs, routed)?;
                 view.add([consolidation.out_cm])?;
                 [0, 0]
@@ -2053,8 +2050,15 @@ impl ShieldedLeg {
                 let words = spend.words_of(&scope, (&asset, *out), &pay_binding(&scope, &short(&st.tx), *out));
                 proofs.push(slab(&spend.proof, SPEND_KEY_SBF, &words)?);
             }
-            Op::Consolidate { .. } => {
-                return Err("a consolidation, which L1 does not follow".into());
+            Op::Consolidate { consolidation: c, salt } => {
+                w.push(on_l1::CONSOLIDATE);
+                w.extend(bytes(salt));
+                w.push(c.width.capacity() as u8);
+                w.extend(c.anchor);
+                w.extend(c.nullifiers.as_flattened());
+                w.extend(c.out_cm);
+                let public = c.words(&scope, &consolidate_binding(&scope));
+                proofs.push(slab(&c.proof, l1_consolidate_key(c.width).1, &public)?);
             }
         }
         let extra = if matches!(&self.op, Op::FlowSelfSettle(_)) {
@@ -2536,7 +2540,7 @@ impl Shielded {
     }
 
     /// Merge two distinct standard notes `first` and `second` of the same asset into one fresh note under `keep`
-    /// via a 2-in/3-out `Op::Renew` (`Body::Renew`, opcode 2, supported on L1 proof vaults without 8-to-1 consolidation).
+    /// via a 2-in/3-out `Op::Renew` (`Body::Renew`, opcode 2).
     #[allow(clippy::too_many_arguments)]
     pub fn merge_two(
         &self, first: &Owned, second: &Owned, keep: (Hash, [u8; 24]), rest: (Hash, [u8; 24]), salt: Root, slot: u64, profile: BinZkProfile, seed: [u8; 32],
@@ -2573,16 +2577,13 @@ impl Shielded {
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<Made, String> {
-        if self.key.on_l1() {
-            return Err("L1 shielded legs do not yet support 8-to-1 consolidation".into());
-        }
         let pairs: Vec<(&Owned, u32)> = owned_notes
             .iter()
             .map(|&o| self.find(&o.note.commitment()).map(|at| (o, at)).ok_or("no such note"))
             .collect::<Result<_, _>>()?;
         let c = Consolidating::new(self.scope(), consolidate_binding(&self.scope()), &pairs, &self.tree, out_guard, out_salt)
             .ok_or("invalid consolidation inputs")?;
-        let consolidation = c.prove(profile, seed)?;
+        let consolidation = c.prove_for(profile, seed, self.key.on_l1())?;
         self.consolidated(consolidation, salt, slot)
     }
 
@@ -4270,6 +4271,158 @@ mod tests {
         assert!(made.after.consolidated((**consolidation).clone(), [11, 12, 13, 14], 11).is_err());
     }
 
+    /// One actual slab per leg. Grow the global tree in the middle of the
+    /// eight-input leg and check both the receiver and the vault's claim.
+    #[test]
+    fn consolidate_on_l1_binds_all_slots_and_grows_the_global_tree() {
+        use dsig_solana_wire::prover::counted_cranks;
+        let key = l1_key(4);
+        let sk = [0x44; 32];
+        let owned: [Owned; 8] = std::array::from_fn(|i| {
+            let guard = [0x10 + i as u8; 32];
+            let note = DrgPool5Note::standard(note_asset(NATIVE), 100 + i as u64, owner_of(&sk, &guard), [i as u8; 24]);
+            Owned { key: sk, guard, note }
+        });
+        let mut s = Shielded::new(key, INST, NOTES, 9)
+            .shield(owned.iter().map(|o| o.note).collect(), 0, Opening { exits: vec![], keys: vec![NOTES] }, 9).unwrap().after;
+        let next = (1u64 << 16) - 3;
+        s.archive = GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, next);
+        Arc::make_mut(&mut s.view).nullifiers = GlobalVerifier::from_bytes(&[
+            &16u64.to_le_bytes()[..], &s.archive.root(), &next.to_le_bytes(),
+        ].concat()).unwrap();
+        for (n, profile) in [(2, BinZkProfile::Everyday80), (3, BinZkProfile::Standard128), (8, BinZkProfile::Everyday80), (8, BinZkProfile::Standard128)] {
+            let inputs = &owned.each_ref()[..n];
+            let made = s.consolidate(inputs, [0x99; 32], [0xaa; 24], [7; 4], 10, profile, [n as u8; 32]).unwrap();
+            let st = state(&made, s.commitment(), 10);
+            assert_replay(&s, &made, 10);
+            made.leg.verify(&INST, &st, &Book::default(), profile).unwrap();
+            let Op::Consolidate { consolidation: c, .. } = &made.leg.op else { panic!("a consolidation") };
+            assert_eq!(c.active_nullifiers().len(), n);
+            assert_eq!(made.after.nullifiers().next(), next + n as u64);
+            assert_eq!(made.after.nullifiers().depth(), if n > 3 { 17 } else { 16 });
+            assert_eq!(made.after.notes(), s.notes() + 1);
+            let total = inputs.iter().map(|o| o.note.amount).sum();
+            let note = DrgPool5Note::standard(note_asset(NATIVE), total, owner_of(&sk, &[0x99; 32]), [0xaa; 24]);
+            assert_eq!(c.out_cm, note.commitment());
+            assert!(made.after.consolidated((**c).clone(), [8; 4], 11).is_err());
+
+            let leg = made.leg.on_l1(&INST, &st, profile).unwrap();
+            let [p] = leg.proofs.as_slice() else { panic!("one slab") };
+            let (payload, pin) = l1_consolidate_key(c.width);
+            assert_eq!(p.vk_digest, pin);
+            let vk = dsig_solana_wire::wprg::VkView::parse(payload).unwrap();
+            let tier_enum = super::shielded_spend::tier(profile);
+            let proof_bound = dsig_solana_wire::wire::single_slbc_proof_bytes_upper_bound(
+                tier_enum,
+                vk.wprg.word_vars_for_tier(tier_enum.tag()),
+                vk.row_vars(),
+            );
+            assert!(
+                p.proof_bytes.len() <= proof_bound,
+                "real proof {} B exceeded single_slbc_proof_bytes_upper_bound {} B",
+                p.proof_bytes.len(),
+                proof_bound,
+            );
+            let cranks = counted_cranks(payload, p, 1_250_000).unwrap().len() - 1;
+            let (mut w, calls) = on_chain(&leg, &st, 1_300_000).unwrap();
+            let h = claim_run::split(slice(&mut w)).unwrap().0;
+            assert_eq!((h.claims, h.phase), (claim(&key, &st), claim_run::IDLE));
+            println!("consolidate {n} {profile:?}: {} B proof (bound {proof_bound} B), {cranks} verifier calls, {calls} claims calls", p.proof_bytes.len());
+            let mut bad = (**c).clone();
+            let Proven::OnL1(raw) = &mut bad.proof else { panic!("a Solana proof") };
+            *raw.last_mut().unwrap() ^= 1;
+            let scope = s.scope();
+            let binding = consolidate_binding(&scope);
+            assert!(bad.check_for(&scope, &binding, profile, true).is_err());
+            assert!(c.check(&scope, &binding, profile).is_err());
+            assert!(c.check_for(&scope, &[0; 32], profile, true).is_err());
+            let mut dup = (**c).clone();
+            dup.nullifiers[1] = dup.nullifiers[0];
+            assert!(dup.check_for(&scope, &binding, profile, true).is_err());
+            // Keep the original verified stage, change what it is shown for.
+            let width = note_out::KEY + 1 + 32;
+            let head = width + 1;
+            for offset in [head, head + 32, head + 8 * 32, head + 9 * 32, width - 1] {
+                let mut wrong = leg.clone();
+                wrong.op[offset] ^= 1;
+                assert!(on_chain(&wrong, &st, 1_300_000).is_err(), "byte {offset}");
+            }
+            let mut wrong = leg.clone();
+            wrong.op[width] = if n == 8 { 4 } else { 8 };
+            assert!(on_chain(&wrong, &st, 1_300_000).is_err());
+            let mut wrong = leg.clone();
+            wrong.witness[0] ^= 1;
+            assert!(on_chain(&wrong, &st, 1_300_000).is_err());
+            let mut wrong = leg.clone();
+            wrong.proofs.clear();
+            assert!(on_chain(&wrong, &st, 1_300_000).is_err());
+            let mut moved = st.clone();
+            moved.deltas[0].delta = 1;
+            assert!(on_chain(&leg, &moved, 1_300_000).is_err());
+        }
+
+        // Valid-proof within-leg duplicate-nullifier control: construct a genuine width-2 proof
+        // spending the exact same note twice (`nf0 == nf1`). The SBF slab verifier accepts the
+        // proof itself, and BOTH `Consolidation::check_for` and `claim_run::shielded` (strict
+        // sorted-gap nullifier insertion) must refuse it!
+        {
+            use dreggference_wire::pool5::{ConsolidateWidth, POOL5_CONSOLIDATE_INPUTS, POOL5_QUAD_DEPTH, Pool5ConsolidateInput, Pool5ConsolidateWitness};
+            use dreggference_wire::pool5_banked::consolidate_artifacts;
+            use dsig_solana_wire::prover::{prove_slbc_for_sbf_with_tier, verify_solana_slab_host_min_tier};
+            let scope = s.scope();
+            let binding = consolidate_binding(&scope);
+            let at0 = s.find(&owned[0].note.commitment()).unwrap();
+            let path0 = s.tree.path(at0).unwrap();
+            let dup_in = Pool5ConsolidateInput {
+                active: true,
+                guardian_policy_root: owned[0].guard,
+                note: owned[0].note,
+                leaf_idx: at0.into(),
+                path: path0,
+            };
+            let inputs: [Pool5ConsolidateInput; POOL5_CONSOLIDATE_INPUTS] = std::array::from_fn(|i| {
+                if i < 2 { dup_in.clone() } else { Pool5ConsolidateInput::dummy(0, [0; 32], [0; 24]) }
+            });
+            let wit = Pool5ConsolidateWitness {
+                depth: POOL5_QUAD_DEPTH,
+                pool_root: s.tree.root(),
+                pool_scope: scope,
+                tx_asset_id: owned[0].note.asset_id,
+                sk_spend: sk,
+                out_guardian_policy_root: [0x99; 32],
+                inputs,
+                out_salt: [0xbb; 24],
+                binding,
+            };
+            let (pub_st, _, flat) = wit.build_for_width(ConsolidateWidth::Two).unwrap();
+            assert_eq!(pub_st.nfs[0], pub_st.nfs[1]);
+            assert_ne!(pub_st.nfs[0], [0; 32]);
+            let (slbc, map) = consolidate_artifacts(POOL5_QUAD_DEPTH, ConsolidateWidth::Two).unwrap();
+            let trace = map.bank(&flat).unwrap();
+            let proved = prove_slbc_for_sbf_with_tier(slbc, &[&trace], super::shielded_spend::tier(BinZkProfile::Everyday80), &[0xdd; 32]).unwrap();
+            let (payload, pin) = l1_consolidate_key(ConsolidateWidth::Two);
+            assert_eq!(proved.proved.vk_digest, pin);
+            verify_solana_slab_host_min_tier(payload, &proved.proved, super::shielded_spend::tier(BinZkProfile::Everyday80)).unwrap();
+            let dup_cons = Consolidation {
+                anchor: pub_st.pool_root,
+                nullifiers: pub_st.nfs,
+                out_cm: pub_st.cm_out,
+                proof: Proven::OnL1(proved.proved.proof_bytes.clone()),
+                width: ConsolidateWidth::Two,
+            };
+            assert!(dup_cons.check_for(&scope, &binding, BinZkProfile::Everyday80, true).unwrap_err().contains("duplicate"));
+            // Feed the valid proof straight into `claim_run::shielded` (`go` -> strict gap insertion):
+            let valid_made = s.consolidate(&[&owned[0], &owned[1]], [0x99; 32], [0xbb; 24], [7; 4], 10, BinZkProfile::Everyday80, [0xee; 32]).unwrap();
+            let valid_st = state(&valid_made, s.commitment(), 10);
+            let mut dup_leg = valid_made.leg.on_l1(&INST, &valid_st, BinZkProfile::Everyday80).unwrap();
+            let head = note_out::KEY + 1 + 32 + 1;
+            dup_leg.op[head + 32..head + 32 + 8 * 32].copy_from_slice(pub_st.nfs.as_flattened());
+            dup_leg.op[head + 9 * 32..head + 10 * 32].copy_from_slice(&pub_st.cm_out);
+            dup_leg.proofs = vec![proved.proved];
+            assert!(on_chain(&dup_leg, &valid_st, 1_300_000).is_err(), "strict gap tree must refuse valid-proof duplicate nullifier");
+        }
+    }
+
     /// Fault 8 regression + 10-year / quiet-network / depth-doubling measurement:
     /// - A note spent at year 10 (after 400,000 completely quiet epochs) takes the exact same
     ///   Solana claims bytes, `CLAIMS_WRITE` calls, `CLAIMS_NOTES_GO` calls, and frozen-vault
@@ -4617,7 +4770,7 @@ mod tests {
 
     /// Two-input `Op::Renew` (`Shielded::merge_two`) merges fragmented notes over the existing L1
     /// `Body::Renew` (`SPEND_KEY_SBF`, opcode 2) verifier with zero L1 change, supports cascading
-    /// merges, rejects replay and tampering, while raw 8-to-1 `consolidate` is explicitly refused on L1.
+    /// merges, and rejects replay and tampering.
     #[test]
     fn renew_merge_two_settles_on_l1_and_rejects_replay_and_invalid() {
         let profile = BinZkProfile::Everyday80;
@@ -4642,13 +4795,6 @@ mod tests {
             )
             .unwrap()
             .after;
-
-        // Raw 8-to-1 consolidation is explicitly refused on L1 proof vaults.
-        let err = s
-            .consolidate(&[&owned[0], &owned[1]], [0x99; 32], [0xAA; 24], [7, 8, 9, 10], 10, profile, [0x55; 32])
-            .err()
-            .expect("8-to-1 consolidate must be refused on L1");
-        assert!(err.contains("L1 shielded legs do not yet support 8-to-1 consolidation"), "{err}");
 
         // Invalid 2-in merges are refused before proving.
         let mut non_standard = owned[1];

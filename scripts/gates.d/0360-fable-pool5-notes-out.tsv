@@ -1,5 +1,5 @@
 fable-pool5-notes-out	dsig-solana-wire	lib	std	note_out::	light	-	-
-fable-pool5-notes-out	panzk-ledger	lib	-	a_frozen_vault_reads_what_the_account_shows the_vault_tiles_epochs_as_the_account_does	light	-	-
+fable-pool5-notes-out	panzk-ledger	lib	-	a_frozen_vault_reads_what_the_account_shows the_vault_and_account_agree_on_global_nullifier_params a_frozen_vault_reads_an_account_that_keeps_all_its_roots	light	-	-
 fable-pool5-notes-out	panzk-notes	lib	-	the_blocks_of_level_zero_hold_what_the_active_sets_hold	light	-	-
 fable-pool5-notes-out	panzk-ledger	lib	-	a_note_is_proved_for_the_verifier_on_solana	heavy	-	--nocapture
 fable-pool5-notes-out	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	-	--nocapture

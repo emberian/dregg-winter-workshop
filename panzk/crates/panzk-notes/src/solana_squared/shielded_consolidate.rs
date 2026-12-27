@@ -20,7 +20,9 @@ use zeroize::Zeroizing;
 use crate::checked;
 
 use super::shielded_note::{Consolidating, Hash, bytes, owner_of, words};
-use super::shielded_spend::Proven;
+use super::shielded_spend::{Proven, tier};
+use dsig_solana_wire::claim_run::shielded::consolidate_key;
+use dsig_solana_wire::prover::{encode_slbc_vk_payload_for_sbf, prove_slbc_for_sbf_with_tier};
 
 /// The original eight-input key, including for historical proofs.
 pub fn consolidate_circuit() -> &'static LoadedSlabCircuit {
@@ -45,6 +47,27 @@ pub fn consolidate_circuit_for(width: ConsolidateWidth) -> &'static LoadedSlabCi
         laps.lap("the circuit read");
         circuit
     })
+}
+
+/// Solana seals the SLBC together with its checked SLIR lowering. Load only
+/// the requested width, and compare it with the claim program's pin.
+pub fn l1_consolidate_key(width: ConsolidateWidth) -> (&'static [u8], Hash) {
+    type Key = OnceLock<(Vec<u8>, Hash)>;
+    static TWO: Key = OnceLock::new();
+    static FOUR: Key = OnceLock::new();
+    static EIGHT: Key = OnceLock::new();
+    let key = match width {
+        ConsolidateWidth::Two => &TWO,
+        ConsolidateWidth::Four => &FOUR,
+        ConsolidateWidth::Eight => &EIGHT,
+    };
+    let (payload, digest) = key.get_or_init(|| {
+        let (slbc, _) = consolidate_artifacts(POOL5_QUAD_DEPTH, width).expect("depth-12 consolidation");
+        let vk = encode_slbc_vk_payload_for_sbf(slbc).expect("the banked key lowers to SLIR");
+        assert_eq!(consolidate_key(width.capacity() as u8), Some(&vk.1));
+        vk
+    });
+    (payload, *digest)
 }
 
 /// A dust consolidation as a receiver sees it: up to eight active nullifiers (zeros in
@@ -120,6 +143,11 @@ impl Consolidation {
     /// Verify that this consolidation belongs to `scope`, is bound to `binding`, burns at least
     /// two distinct active nullifiers, and satisfies its selected banked key.
     pub fn check(&self, scope: &Hash, binding: &Hash, profile: BinZkProfile) -> Result<(), String> {
+        self.check_for(scope, binding, profile, false)
+    }
+
+    /// The account fixes the proof destination. Both receivers see the same 48 words.
+    pub fn check_for(&self, scope: &Hash, binding: &Hash, profile: BinZkProfile, l1: bool) -> Result<(), String> {
         let active = self.active_nullifiers();
         if active.len() < 2 {
             return Err("a consolidation must merge at least two notes".into());
@@ -134,10 +162,11 @@ impl Consolidation {
         }
         let words = self.words(scope, binding);
         let mut laps = Laps::start("consolidate");
-        let checked = match &self.proof {
-            Proven::Here(p) => checked::slab(consolidate_circuit_for(self.width), &words, binding, profile, p)
+        let checked = match (&self.proof, l1) {
+            (Proven::Here(p), false) => checked::slab(consolidate_circuit_for(self.width), &words, binding, profile, p)
                 .map_err(|e| format!("a consolidation: {e}")),
-            Proven::OnL1(_) | Proven::Machine(_) => Err("a consolidation proof must be offchain slab format".into()),
+            (p @ Proven::OnL1(_), true) => p.check_l1(l1_consolidate_key(self.width), &words, profile),
+            _ => Err("a consolidation in another form than the account's key asks for".into()),
         };
         laps.lap("the proof checked as a receiver does");
         checked
@@ -147,9 +176,14 @@ impl Consolidation {
 impl Consolidating {
     /// Prove this consolidation for receivers that check it at once.
     pub fn prove(&self, profile: BinZkProfile, seed: [u8; 32]) -> Result<Consolidation, String> {
+        self.prove_for(profile, seed, false)
+    }
+
+    /// Prove for the verifier the account selected, using its smallest fitting key.
+    pub fn prove_for(&self, profile: BinZkProfile, seed: [u8; 32], l1: bool) -> Result<Consolidation, String> {
         let width = ConsolidateWidth::for_inputs(self.inputs.len())
             .ok_or("a consolidation requires 2 to 8 active notes")?;
-        self.prove_for_width(profile, seed, width)
+        self.prove_for_width(profile, seed, width, l1)
     }
 
     /// A queued wallet job can still request the original eight-slot key.
@@ -158,6 +192,7 @@ impl Consolidating {
         profile: BinZkProfile,
         seed: [u8; 32],
         width: ConsolidateWidth,
+        l1: bool,
     ) -> Result<Consolidation, String> {
         if !(2..=width.capacity()).contains(&self.inputs.len()) {
             return Err("the consolidation does not fit its requested key".into());
@@ -167,10 +202,13 @@ impl Consolidating {
         let out_cm = out_note.commitment();
         // Reproving a queued job under a narrower key may reuse its seed.
         // Separate those streams and keep the original stream for old jobs.
-        let domain: &[u8] = match width {
-            ConsolidateWidth::Two => b"solana-squared/shielded-consolidate/2/v1",
-            ConsolidateWidth::Four => b"solana-squared/shielded-consolidate/4/v1",
-            ConsolidateWidth::Eight => b"solana-squared/shielded-consolidate/v1",
+        let domain: &[u8] = match (l1, width) {
+            (true, ConsolidateWidth::Two) => b"solana-squared/shielded-consolidate/l1/2/v1",
+            (true, ConsolidateWidth::Four) => b"solana-squared/shielded-consolidate/l1/4/v1",
+            (true, ConsolidateWidth::Eight) => b"solana-squared/shielded-consolidate/l1/8/v1",
+            (false, ConsolidateWidth::Two) => b"solana-squared/shielded-consolidate/2/v1",
+            (false, ConsolidateWidth::Four) => b"solana-squared/shielded-consolidate/4/v1",
+            (false, ConsolidateWidth::Eight) => b"solana-squared/shielded-consolidate/v1",
         };
         let mut rng = XofRng::bound(
             seed,
@@ -215,28 +253,32 @@ impl Consolidating {
             return Err("an active consolidation nullifier collided with zero".into());
         }
         laps.lap("the statement and the witness");
-        let trace = consolidate_artifacts(POOL5_QUAD_DEPTH, width)
-            .and_then(|(_, m)| m.bank(&flat))
-            .ok_or("the consolidation's trace")?;
+        let (slbc, map) = consolidate_artifacts(POOL5_QUAD_DEPTH, width).ok_or("the consolidation's key")?;
+        let trace = map.bank(&flat).ok_or("the consolidation's trace")?;
         drop(flat);
         laps.lap("the witness in the circuit's form");
-        let proof = prove_slab_circuit(
-            consolidate_circuit_for(width),
-            &st.public_words(),
-            &trace,
-            &self.binding,
-            profile,
-            Destination::Offchain,
-            &mut rng,
-        )
-        .map_err(|e| format!("a consolidation: {e:?}"))?;
+        let proof = if l1 {
+            let entropy = fresh();
+            let p = prove_slbc_for_sbf_with_tier(slbc, &[&trace], tier(profile), &entropy)
+                .map_err(|e| format!("a consolidation on Solana: {e:?}"))?;
+            if Some(&p.proved.vk_digest) != consolidate_key(width.capacity() as u8) {
+                return Err("the consolidation circuit differs from the vault's".into());
+            }
+            Proven::OnL1(p.proved.proof_bytes)
+        } else {
+            let p = prove_slab_circuit(
+                consolidate_circuit_for(width), &st.public_words(), &trace, &self.binding,
+                profile, Destination::Offchain, &mut rng,
+            ).map_err(|e| format!("a consolidation: {e:?}"))?;
+            Proven::Here(p)
+        };
         laps.lap("the proof");
         Ok(Consolidation {
             width,
             anchor: self.root,
             nullifiers: st.nfs,
             out_cm: st.cm_out,
-            proof: Proven::Here(proof),
+            proof,
         })
     }
 }
@@ -350,6 +392,27 @@ mod tests {
                     assert!(c.check_witness(&public, &corrupt).is_err());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn consolidation_key_sizes() {
+        use ConsolidateWidth::*;
+        for width in [Two, Four, Eight] {
+            let (payload, digest) = l1_consolidate_key(width);
+            assert_eq!(consolidate_key(width.capacity() as u8), Some(&digest));
+            let vk = dsig_solana_wire::wprg::VkView::parse(payload).expect("lowered consolidation VK parses");
+            assert!(vk.wprg.word_vars() <= dsig_solana_wire::wprg::MAX_WORD_VARS);
+            assert!(vk.row_vars() <= dsig_solana_wire::wprg::MAX_ROW_VARS);
+            println!(
+                "consolidate {width:?}: payload={} B, words={} (wv={}), rows={} (rv={}), blocks={}",
+                payload.len(),
+                vk.wprg.num_words,
+                vk.wprg.word_vars(),
+                vk.row_span(),
+                vk.row_vars(),
+                vk.n_blocks(),
+            );
         }
     }
 }

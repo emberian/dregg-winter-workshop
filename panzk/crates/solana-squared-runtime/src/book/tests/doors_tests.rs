@@ -415,7 +415,8 @@ fn merge(n: &Network, who: &mut Trader, of: &[Owned], seed: u8) -> (MempoolActio
     let (note, kept) = amm::pay_to(&to, NATIVE, of.iter().map(|o| o.note.amount).sum(), &[seed; 32]).unwrap();
     let inputs: Vec<(&Owned, u32)> = of.iter().map(|o| (o, at(o))).collect();
     let merging = Consolidating::new(scope, consolidate_binding(&scope), &inputs, &tree, who.guard_of(&to.owner_root()), note.salt).unwrap();
-    let proved = merging.prove(n.t.member.profile(), [seed; 32]).unwrap();
+    let l1 = n.t.state.notes.as_ref().unwrap().key.on_l1();
+    let proved = merging.prove_for(n.t.member.profile(), [seed; 32], l1).unwrap();
     (MempoolAction::ShieldedConsolidate { consolidation_wire_hex: hex::encode(proved.to_bytes()), kept: wired(&kept), admission_hex: None }, merging)
 }
 
@@ -423,7 +424,6 @@ fn merge(n: &Network, who: &mut Trader, of: &[Owned], seed: u8) -> (MempoolActio
 /// merged note innocent: one that leaves a note out, one of a spend and one that is no admission merge nothing. Merged without one, clean notes make
 /// a note that is good for no trade.
 #[test]
-#[ignore = "red until 8-to-1 consolidation settles on L1: neon-q1-pool5-consolidate-8to1-and-notes-out-reds-finisher takes this line out"]
 fn a_gated_pool_keeps_merged_notes_clean_with_an_admission() {
     let mut n = Network::new(true);
     assert!(n.t.member.proved && n.t.member.keeps_caps(), "default gated pool runs on the L1 proof vault");

@@ -174,6 +174,12 @@ pub struct GenesisPoolConfig {
     /// statement.
     #[serde(default)]
     pub shown_to_l1: bool,
+    /// Maximum input count for L1 shielded consolidation (`0` = disabled, `2`, `4`, or `8`).
+    /// Absent (`0`) in manifests written before consolidation support so existing running networks
+    /// never certify a consolidation batch whose key was not sealed at bootstrap or whose claims
+    /// program predates op 8. Ignored when `shown_to_l1` is false.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub l1_consolidate_max_width: u8,
     /// The pool of public accounts, where L1 takes one proof of many: [`ProvedPoolConfig`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proved: Option<ProvedPoolConfig>,
@@ -220,6 +226,26 @@ impl GenesisPoolConfig {
         let way = panzk_zkvm::solana_squared::shielded_note::WayOut::by(decode_hex_exact("exit_verifier_hex", &self.exit_verifier_hex)?, self.exit_tier);
         Ok(if self.shown_to_l1 { way.for_legs() } else { way })
     }
+
+    /// The L1 consolidation widths enabled by this manifest (`[]`, `[Two]`, `[Two, Four]`, or
+    /// `[Two, Four, Eight]`). Empty when `shown_to_l1` is false or `l1_consolidate_max_width == 0`.
+    pub fn l1_consolidate_widths(&self) -> Result<&'static [dreggference_wire::pool5::ConsolidateWidth], String> {
+        use dreggference_wire::pool5::ConsolidateWidth::{Eight, Four, Two};
+        if !self.shown_to_l1 {
+            return Ok(&[]);
+        }
+        match self.l1_consolidate_max_width {
+            0 => Ok(&[]),
+            2 => Ok(&[Two]),
+            4 => Ok(&[Two, Four]),
+            8 => Ok(&[Two, Four, Eight]),
+            w => Err(format!("l1_consolidate_max_width must be 0, 2, 4, or 8, not {w}")),
+        }
+    }
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 fn default_epoch_slots() -> u64 {

@@ -351,7 +351,7 @@ impl<R: L1Rpc> VaultClient<R> {
     /// What to say of an attempt that failed where this payer has less than a settlement asks for, with what is in the accounts of its own: nothing where it has enough.
     fn lacks_for(&self, shown: Option<&Shown>, lends: bool) -> String {
         // The account of claims is longer than that where nobody touched the private notes for days.
-        let most = MOST_LENT.max(MOST_OF_NOTES + shown.map_or(0, |s| s.space));
+        let most = self.notes_room() + MOST_OF_CLAIMS.max(shown.map_or(0, |s| s.space));
         let lent = if lends { self.rpc.rent_exempt_minimum(most) } else { Ok(0) };
         let (Ok(lent), Ok((liquid, held)), Ok(by)) = (lent, self.settler_funds(), self.payer()) else { return String::new() };
         let (has, needs) = (liquid.saturating_add(held), lent + SETTLING_FEES / 10);
@@ -378,7 +378,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Make an account of `space` bytes, with the rent of `paid`, at an address that `seed` gives the payer. Not by `create_account_with_seed`, which refuses an address that somebody has sent a
     /// lamport.
-    fn made_at(&self, at: Pubkey, seed: &str, space: usize, paid: usize) -> Result<Vec<Instruction>, String> {
+    pub(super) fn made_at(&self, at: Pubkey, seed: &str, space: usize, paid: usize) -> Result<Vec<Instruction>, String> {
         use solana_system_interface::instruction::{allocate_with_seed, assign_with_seed, transfer};
         let (me, program) = (self.payer()?.pubkey(), self.program());
         let missing = self.rpc.rent_exempt_minimum(paid)?.saturating_sub(self.balance(&at.to_bytes())?);
@@ -596,7 +596,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                     let Some(held) = l1.rpc.latest_head(&self.address()?, HEAD, self.slot)? else { return Ok(false) };
                     // The account of a check can hold the rent that the next proof about private notes needs: then it is closed, and made again when all of them are read.
                     let space = c.shown.map_or(0, |s| s.space);
-                    let room = || Ok::<_, String>(!self.claims_wait()? || l1.balance(&self.by.pubkey().to_bytes())? >= SETTLING_FEES + l1.rpc.rent_exempt_minimum(MOST_OF_NOTES + space)?);
+                    let room = || Ok::<_, String>(!self.claims_wait()? || l1.balance(&self.by.pubkey().to_bytes())? >= SETTLING_FEES + l1.rpc.rent_exempt_minimum(l1.notes_room() + space)?);
                     return Ok((c.fits(&held.data, h)? || self.keep && c.goes_in(&held, |n| l1.rpc.rent_exempt_minimum(n))?) && room()?);
                 }
                 Ok(false)

@@ -1320,13 +1320,21 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     assert_eq!(unspent.len(), 1);
     assert_eq!(unspent[0]["amount"], json!("400000000"));
 
-    // 3. On an L1 proof-settled account (`exit.legs = true`, `SPEND_KEY_SBF`), 8-to-1 consolidation is
-    //    explicitly refused, while cascading 2-in `shieldedRenew` (`Op::Renew`, opcode 2) merges all 4
-    //    0.1 SOL dust notes down to a single 0.4 SOL note that can exit the full balance minus fee!
+    // 3. The same notes can be consolidated in a single L1 proof or merged
+    // two at a time with the independent Renew circuit.
     let mut l1_of = of.clone();
     l1_of["exit"]["legs"] = json!(true);
     let l1_cons = json!({ "shieldedConsolidate": { "of": l1_of, "asset": "0" } });
-    assert!(review(&l1_cons)["refused"].as_str().unwrap().contains("does not support 8-to-1 consolidation"));
+    let r = review(&l1_cons);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    let signed = sign(&l1_cons, &r["shown"]).unwrap();
+    let bytes = take_job().expect("L1 consolidation job");
+    let job = ConsolidateJob::from_bytes(&bytes).unwrap();
+    let proved = Consolidation::from_bytes(&solana2_prover::prove(&bytes).unwrap()).unwrap();
+    assert_eq!(proved.active_nullifiers().len(), 4);
+    assert_eq!(hex(&proved.out_cm), signed["kept"]["commitment"].as_str().unwrap());
+    proved.check_for(&at, &consolidate_binding(&at), job.profile, true).unwrap();
+    assert!(proved.check(&at, &consolidate_binding(&at), job.profile).is_err());
     let l1_frag = json!({ "shieldedExit": { "of": l1_of, "to": hex(&[0xab; 32]), "lamports": "340000000", "fee": "10000000" } });
     assert!(review(&l1_frag)["refused"].as_str().unwrap().contains("merge notes two at a time first, or send it in parts, two notes at a time"));
     assert!(review(&json!({ "shieldedRenew": { "of": l1_of } }))["refused"].as_str().unwrap().contains("nullifier or an asset"));

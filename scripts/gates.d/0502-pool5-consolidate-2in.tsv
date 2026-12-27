@@ -1,2 +1,5 @@
 pool5-consolidate-2in	dreggference-wire	lib	std	pool5::tests::pool5_consolidate_d2_lean_wprg_parity_and_negative_teeth pool5_banked::tests::consolidate_banked_map_matches_slbc	light	-	--nocapture
-pool5-consolidate-2in	solana-squared-runtime	lib	-	book::tests::shielded_consolidate_merges_fragmented_notes_in_a_batch	light	-	--nocapture
+pool5-consolidate-2in	panzk-notes	lib	-	consolidation_key_sizes	light	-	--nocapture
+pool5-consolidate-2in	panzk-ledger	lib	-	consolidate_on_l1_binds_all_slots_and_grows_the_global_tree consolidate_leg_merges_diversified_notes_and_rejects_replay renew_merge_two_settles_on_l1_and_rejects_replay_and_invalid	light	-	--nocapture
+pool5-consolidate-2in	solana-squared-runtime	lib	-	book::tests::shielded_consolidate_merges_fragmented_notes_in_a_batch book::tests::blind_envelope_consolidation_is_refused_without_manifest_opt_in l1::slab::consolidation_stages_fit_the_settlers_rent	light	-	--nocapture
+pool5-consolidate-2in	solana-squared-runtime	lib	-	l1::tests::eight_notes_consolidate_in_the_proof_vault l1::tests::eight_notes_consolidate_standard128_in_the_proof_vault	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1

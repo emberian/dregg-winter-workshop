@@ -77,16 +77,83 @@ fn salt(p: &ProvedSlab) -> [u8; 32] {
     HostKeccak256.keccak256(&p.proof_bytes)
 }
 
-/// The keys of the circuits of private notes as the slab verifier on Solana seals them.
-fn l1_circuit_keys() -> [(&'static [u8], [u8; 32]); 3] {
-    use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_flow_key, l1_spend_key};
-    [l1_spend_key(), l1_clear_key(), l1_flow_key()]
+/// The private-note circuits that `m` seals and tracks: always spend, clearing, and flow batch,
+/// plus only the consolidation widths enabled by `m.genesis_pool.l1_consolidate_max_width`.
+pub(crate) fn l1_circuit_keys_for(m: &NetworkManifest) -> Result<Vec<(&'static str, &'static [u8], [u8; 32])>, String> {
+    use dreggference_wire::pool5::ConsolidateWidth::{Eight, Four, Two};
+    use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_consolidate_key, l1_flow_key, l1_spend_key};
+    let (spend, clear, flow) = (l1_spend_key(), l1_clear_key(), l1_flow_key());
+    let mut keys = vec![
+        ("a spend", spend.0, spend.1),
+        ("a clearing", clear.0, clear.1),
+        ("a flow batch", flow.0, flow.1),
+    ];
+    if let Some(pool) = &m.genesis_pool {
+        for &w in pool.l1_consolidate_widths()? {
+            let label = match w {
+                Two => "a two-input consolidation",
+                Four => "a four-input consolidation",
+                Eight => "an eight-input consolidation",
+            };
+            let (k, d) = l1_consolidate_key(w);
+            keys.push((label, k, d));
+        }
+    }
+    Ok(keys)
+}
+
+/// Bytes of the largest private-note proof stage a settler of `m` may open at once: baseline
+/// `MOST_OF_NOTES` (720 KiB) for custody vaults, legacy manifests without `l1_consolidate_max_width`,
+/// and `Everyday80` networks up to width 2; otherwise sized tightly to `m`'s own `BinZkProfile`
+/// and enabled consolidation widths using `wire::single_slbc_proof_bytes_upper_bound`.
+pub(crate) fn notes_room_for(m: &NetworkManifest) -> Result<usize, String> {
+    if m.proof_programs().is_some() {
+        return Ok(MOST_OF_NOTES);
+    }
+    let Some(pool) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1) else {
+        return Ok(MOST_OF_NOTES);
+    };
+    let widths = pool.l1_consolidate_widths()?;
+    if widths.is_empty() {
+        return Ok(MOST_OF_NOTES);
+    }
+    let tier = match m.bin_profile() {
+        dsig_binfield::BinZkProfile::Everyday80 => dsig_solana_wire::pcs::SolanaSecurityTier::Everyday80,
+        dsig_binfield::BinZkProfile::Standard128 => dsig_solana_wire::pcs::SolanaSecurityTier::Standard128,
+    };
+    let mut most = MOST_OF_NOTES;
+    for &w in widths {
+        let (payload, _) = panzk_zkvm::solana_squared::shielded_amm::l1_consolidate_key(w);
+        let vk = dsig_solana_wire::wprg::VkView::parse(payload).ok_or("consolidation key does not parse")?;
+        let tail = vk.wprg.scratch_tail_bytes_for_tier(tier.tag());
+        let proof = wire::single_slbc_proof_bytes_upper_bound(tier, vk.wprg.word_vars_for_tier(tier.tag()), vk.row_vars());
+        let size = wire::slab_stage_size(tier.tag(), 0, proof, tail).ok_or("consolidation stage exceeds Solana account limit")?;
+        most = most.max(size);
+    }
+    Ok(most)
 }
 
 // A frozen owner may bring a proof independently of the circuits sealed at bootstrap.
+// Match static digest pins first so ordinary spends/clearings/flow settlements never
+// lower or initialize consolidation circuits.
 fn proof_key(digest: [u8; 32]) -> Result<(&'static [u8], [u8; 32]), String> {
-    if let Some(key) = l1_circuit_keys().into_iter().find(|k| k.1 == digest) {
-        return Ok(key);
+    use dreggference_wire::pool5::ConsolidateWidth::{Eight, Four, Two};
+    use panzk_zkvm::solana_squared::shielded_amm::{
+        CLEAR_KEY_SBF, FLOW_KEY_SBF, SPEND_KEY_SBF, l1_clear_key, l1_consolidate_key, l1_flow_key, l1_spend_key,
+    };
+    if digest == SPEND_KEY_SBF {
+        return Ok(l1_spend_key());
+    }
+    if digest == CLEAR_KEY_SBF {
+        return Ok(l1_clear_key());
+    }
+    if digest == FLOW_KEY_SBF {
+        return Ok(l1_flow_key());
+    }
+    for w in [Two, Four, Eight] {
+        if dsig_solana_wire::claim_run::shielded::consolidate_key(w.capacity() as u8) == Some(&digest) {
+            return Ok(l1_consolidate_key(w));
+        }
     }
     if digest == dsig_solana_wire::claim_run::shielded::SELF_KEY_SBF {
         let key = panzk_zkvm::solana_squared::flow_settle::l1_self_key();
@@ -209,7 +276,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let Some(verifier) = circuits_verifier(m)? else { return Ok((0, 0)) };
         let rent = |n: usize| self.rpc.rent_exempt_minimum(wire::VK_HEADER_BYTES + n);
         let (mut stays, mut most) = (0, 0);
-        for (k, d) in l1_circuit_keys() {
+        for (_, k, d) in l1_circuit_keys_for(m)? {
             if self.circuit_at(&verifier, &d)?.is_none() {
                 most = u64::max(most, stays + rent(k.len())?);
                 stays += rent(dsig_solana_wire::slbc::drop_source(&mut k.to_vec()).ok_or("a circuit's key without its circuit")?)?;
@@ -222,7 +289,7 @@ impl<R: L1Rpc> VaultClient<R> {
     /// up closing them, for good, so that any number of networks can count on them.
     pub fn seal_circuits(&self, m: &NetworkManifest, keep: bool) -> Result<(), String> {
         let Some(verifier) = circuits_verifier(m)? else { return Ok(()) };
-        for (k, d) in l1_circuit_keys() {
+        for (_, k, d) in l1_circuit_keys_for(m)? {
             let at = self.seal_circuit(&verifier, k, &d)?;
             if keep {
                 // The rent of what is in a key that is kept never comes back, so its source goes before, or it is not kept.
@@ -248,7 +315,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let mut all: Vec<_> = self.of_settling()?.into_iter().map(|(at, op)| ("the account of its settlements", vault, at, op)).collect();
         all.extend(words.iter().map(|w| ("a key of the batches' proofs", vault, sealed(&vault, &sealed_key_digest(w)), wire::OP_CLOSE_VK)));
         if let Some(verifier) = circuits_verifier(m)?.map(Pubkey::new_from_array) {
-            all.extend(l1_circuit_keys().map(|(_, d)| ("a circuit of private notes", verifier, sealed(&verifier, &d), wire::OP_CLOSE_VK)));
+            all.extend(l1_circuit_keys_for(m)?.into_iter().map(|(_, _, d)| ("a circuit of private notes", verifier, sealed(&verifier, &d), wire::OP_CLOSE_VK)));
         }
         let ats: Vec<Pubkey> = all.iter().map(|a| a.2).collect();
         let mine = |head: &[u8]| head.starts_with(wire::VK_MAGIC) && head.get(wire::VK_WRITER..wire::VK_DIGEST) == Some(me.as_ref());
@@ -273,7 +340,7 @@ impl<R: L1Rpc> VaultClient<R> {
     pub fn circuits_there(&self, m: &NetworkManifest) -> Result<Vec<(&'static str, Pubkey, Option<Pubkey>)>, String> {
         let Some(verifier) = circuits_verifier(m)? else { return Ok(vec![]) };
         let mut all = vec![];
-        for (what, (_, d)) in ["a spend", "a clearing", "a flow batch"].into_iter().zip(l1_circuit_keys()) {
+        for (what, _, d) in l1_circuit_keys_for(m)? {
             if let Some((at, h)) = self.circuit_at(&verifier, &d)? {
                 let by = Pubkey::new_from_array(bytes_at(&h, wire::VK_WRITER)?);
                 all.push((what, at, (by != at).then_some(by)));
@@ -282,9 +349,49 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(all)
     }
 
+    /// For a legacy claims vault, confirm that `width` is enabled in the manifest and its
+    /// consolidation key is sealed under the network's authority or sealer so the sequencer
+    /// never certifies a batch whose settler lacks it. Returns `Ok(true)` iff the key is
+    /// permanently kept (`OP_KEEP_VK`, writer == account address, cannot be closed) and
+    /// `Ok(false)` when sealed but still closeable.
+    pub(crate) fn consolidation_key_sealed(&self, m: &NetworkManifest, width: dreggference_wire::pool5::ConsolidateWidth) -> Result<bool, String> {
+        if self.clean.is_some() {
+            return Ok(true);
+        }
+        let Some(verifier) = circuits_verifier(m)? else {
+            return Ok(true);
+        };
+        let widths = m.genesis_pool.as_ref().map(|p| p.l1_consolidate_widths()).transpose()?.unwrap_or(&[]);
+        if !widths.contains(&width) {
+            let max_w = widths.last().map_or(0, |w| w.capacity());
+            return Err(if max_w == 0 {
+                "this network does not enable L1 note consolidation".into()
+            } else {
+                format!("this network enables L1 consolidation up to {max_w} inputs, not {}", width.capacity())
+            });
+        }
+        let pin = dsig_solana_wire::claim_run::shielded::consolidate_key(width.capacity() as u8)
+            .ok_or("unsupported consolidation width")?;
+        if let Some((at, head)) = self.circuit_at(&verifier, pin)? {
+            let kept = head.get(wire::VK_WRITER..wire::VK_DIGEST) == Some(at.as_ref());
+            return Ok(kept);
+        }
+        Err(format!(
+            "this network has not sealed the {}-input consolidation key on L1",
+            width.capacity()
+        ))
+    }
+
     /// The sealed key of the circuit that `p` is of. Which one that is, is in the account's key, and all are known here.
     fn circuit_of(&self, c: &SlabCheck) -> Result<Pubkey, String> {
-        let of = proof_key(c.proof.vk_digest)?;
+        // Consolidation keys are in the bootstrap budget. A settler must never
+        // have to fund a missing network key to release a certified batch.
+        let digest = c.proof.vk_digest;
+        if [2, 4, 8].iter().any(|&w| dsig_solana_wire::claim_run::shielded::consolidate_key(w) == Some(&digest)) {
+            return self.circuit_at(&c.verifier, &digest)?.map(|(at, _)| at)
+                .ok_or_else(|| "bootstrap has not sealed the consolidation key".into());
+        }
+        let of = proof_key(digest)?;
         self.seal_circuit(&c.verifier, of.0, &of.1)
     }
 
@@ -483,7 +590,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         // What an earlier attempt lent for some of them is there already.
         let lent = l1.rpc.heads(&ats, 0)?.iter().flatten().count() as u64;
         let has = l1.balance(&l1.payer()?.pubkey().to_bytes())?.saturating_sub(SETTLING_FEES);
-        let n = lent + has / l1.rpc.rent_exempt_minimum(MOST_OF_NOTES)?.max(1);
+        let n = lent + has / l1.rpc.rent_exempt_minimum(l1.notes_room())?.max(1);
         checked(self, &checks[..checks.len().min(n.max(1) as usize)])
     }
 
@@ -513,5 +620,49 @@ impl<R: L1Rpc> Settling<'_, R> {
         let payer = self.l1.payer()?;
         let close = |c: &SlabCheck| Ok(Instruction { program_id: Pubkey::new_from_array(c.verifier), accounts: vec![signer(payer), rw(self.l1.stage(c)?)], data: vec![wire::OP_CLOSE_STAGE] });
         checks.iter().map(close).collect()
+    }
+}
+
+
+#[test]
+fn consolidation_stages_fit_the_settlers_rent() {
+    use crate::cli::{KeygenOptions, generate_cluster_configs};
+    use dreggference_wire::pool5::ConsolidateWidth::{Eight, Four, Two};
+    use dsig_solana_wire::pcs::SolanaSecurityTier::{Everyday80, Standard128};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 1, max_rounds: 1, ticket_bits: 0, custody: false, ..KeygenOptions::new(tmp.path().join("net"))
+    }).unwrap().manifest;
+
+    for (profile_name, tier) in [("everyday80", Everyday80), ("standard128", Standard128)] {
+        m.profile = profile_name.into();
+        for max_w in [0u8, 2, 4, 8] {
+            m.genesis_pool.as_mut().unwrap().l1_consolidate_max_width = max_w;
+            let room = notes_room_for(&m).unwrap();
+            let keys = l1_circuit_keys_for(&m).unwrap();
+            let expected_keys = 3 + match max_w { 0 => 0, 2 => 1, 4 => 2, _ => 3 };
+            assert_eq!(keys.len(), expected_keys);
+            if max_w == 0 {
+                assert_eq!(room, MOST_OF_NOTES, "legacy manifests without opt-in keep 720 KiB");
+            }
+            if tier == Everyday80 && max_w == 2 {
+                assert_eq!(room, MOST_OF_NOTES, "Everyday80 width-2 fits the baseline 720 KiB");
+            }
+            if tier == Everyday80 && max_w == 8 {
+                assert!(room < 1_750_000, "Everyday80 width-8 stage room stays well below 2 MiB: {room}");
+            }
+            for w in [Two, Four, Eight] {
+                if (w.capacity() as u8) <= max_w {
+                    let (payload, _) = panzk_zkvm::solana_squared::shielded_amm::l1_consolidate_key(w);
+                    let vk = dsig_solana_wire::wprg::VkView::parse(payload).unwrap();
+                    let tail = vk.wprg.scratch_tail_bytes_for_tier(tier.tag());
+                    let proof = wire::single_slbc_proof_bytes_upper_bound(tier, vk.wprg.word_vars_for_tier(tier.tag()), vk.row_vars());
+                    let size = wire::slab_stage_size(tier.tag(), 0, proof, tail).unwrap();
+                    println!("stage room {profile_name} max_w={max_w} {w:?}: proof_bound={proof} tail={tail} stage={size} room={room}");
+                    assert!(size <= room, "{profile_name} {w:?}: {size} > {room}");
+                }
+            }
+        }
     }
 }

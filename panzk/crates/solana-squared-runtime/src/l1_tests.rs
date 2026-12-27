@@ -1086,6 +1086,487 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     assert_eq!((calm.observe_vault().unwrap().seq, turn(&calm)), (2, Some(2)));
 }
 
+#[test]
+fn eight_notes_consolidate_in_the_proof_vault() {
+    consolidate_in_the_proof_vault(dsig_binfield::BinZkProfile::Everyday80, true);
+}
+
+#[test]
+fn eight_notes_consolidate_standard128_in_the_proof_vault() {
+    consolidate_in_the_proof_vault(dsig_binfield::BinZkProfile::Standard128, false);
+}
+
+fn refuse_tampered_proof_on_chain(l: &InMemoryLiteSvmL1, c: &crate::l1_shown::SlabCheck) {
+    let payer = l.payer().unwrap();
+    let mut bad = c.proof.clone();
+    let mid = bad.proof_bytes.len() / 2;
+    bad.proof_bytes[mid] ^= 1;
+    let salt = HostKeccak256.keccak256(&bad.proof_bytes);
+    let verifier = Pubkey::new_from_array(c.verifier);
+    let key_at = l.circuit_at(&c.verifier, &bad.vk_digest).unwrap().expect("sealed consolidation key").0;
+    let at = Pubkey::find_program_address(&[wire::STAGE_SEED, payer.pubkey().as_ref(), &salt], &verifier).0;
+    let ix = |accounts, data| Instruction { program_id: verifier, accounts, data };
+    let own = || vec![AccountMeta::new(payer.pubkey(), true), rw(at)];
+    let grows = |i: usize| ix(own(), [&[wire::OP_WRITE_STAGE][..], &(i as u32).to_le_bytes()].concat());
+    let init = [&[wire::OP_INIT_STAGE][..], &salt, &bad.statements_root, &bad.batch_count.to_le_bytes(), &[bad.security_tier], &(bad.proof_bytes.len() as u32).to_le_bytes()].concat();
+    let made = ix(vec![AccountMeta::new(payer.pubkey(), true), ro(key_at), rw(at), ro(SYSTEM)], init);
+    let first_steps = 1..(bad.proof_bytes.len() / wire::MAX_RESIZE_STEP + 1).min(48);
+    l.send(&std::iter::once(made).chain(first_steps.map(grows)).collect::<Vec<_>>(), &[payer], CALL_UNITS).unwrap();
+    let h = l.rpc.data_prefix(&at, wire::STAGE_STATE_OFF).unwrap().unwrap();
+    let size = wire::slab_stage_size(h[wire::STAGE_TIER], h[wire::STAGE_LAYOUT], bad.proof_bytes.len(), wire::stage_tail_len(&h)).unwrap();
+    let cur_len = l.rpc.data_prefix(&at, size).unwrap().unwrap().len();
+    if cur_len < size {
+        let steps: Vec<Instruction> = (cur_len / wire::MAX_RESIZE_STEP..size.div_ceil(wire::MAX_RESIZE_STEP)).map(grows).collect();
+        for chunk in steps.chunks(12) {
+            l.send(chunk, &[payer], CALL_UNITS).unwrap();
+        }
+    }
+    const CHUNK: usize = 3400;
+    for (i, piece) in bad.proof_bytes.chunks(CHUNK).enumerate() {
+        let mut data = Vec::with_capacity(5 + piece.len());
+        data.push(wire::OP_WRITE_STAGE);
+        data.extend_from_slice(&((i * CHUNK) as u32).to_le_bytes());
+        data.extend_from_slice(piece);
+        l.send(&[ix(own(), data)], &[payer], 200_000).unwrap();
+    }
+    let mut refused_err: Option<String> = None;
+    let mut diag = String::from("OP_FREEZE_STAGE");
+    if let Err(e) = l.send(&[ix(vec![AccountMeta::new(payer.pubkey(), true), ro(key_at), rw(at)], vec![wire::OP_FREEZE_STAGE])], &[payer], HEAVY_UNITS) {
+        refused_err = Some(e);
+    } else {
+        for i in 0..1024u32 {
+            let h = l.rpc.data_prefix(&at, wire::STAGE_STATE_OFF).unwrap().unwrap();
+            if h[wire::STAGE_PHASE] == wire::PHASE_VERIFIED {
+                panic!("tampered consolidation proof verified on-chain on dsig_solana_sbf!");
+            }
+            let row_cur = u32::from_le_bytes(h[wire::STAGE_ROW_CURSOR..wire::STAGE_ROW_CURSOR + 4].try_into().unwrap());
+            diag = format!("crank {i}: phase={} step={} tree={} row_cur={row_cur}", h[wire::STAGE_PHASE], h[wire::STAGE_CRANK_STEP], h[wire::STAGE_TREE_CURSOR]);
+            let crank = ix(vec![ro(key_at), rw(at)], [&[wire::OP_VERIFY_CRANK, u8::MAX][..], &1_250_000u32.to_le_bytes()].concat());
+            if let Err(e) = l.send(&[crank], &[payer], HEAVY_UNITS - i) {
+                refused_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = l.send(&[ix(own(), vec![wire::OP_CLOSE_STAGE])], &[payer], CALL_UNITS);
+    let err = refused_err.expect("tampered consolidation proof must be refused on-chain by dsig_solana_sbf");
+    assert!(err.contains("Custom("), "expected on-chain SBF Custom error at {diag}, got: {err}");
+}
+
+fn run_claims_on_chain(l: &InMemoryLiteSvmL1, vault_addr: Address, shown: &crate::l1_shown::Shown, stage: Pubkey, tag: &str) -> Result<(), String> {
+    let payer = l.payer()?;
+    let seed = format!("cons-{tag}");
+    let at = Pubkey::create_with_seed(&payer.pubkey(), &seed, &l.program()).map_err(|e| format!("{e:?}"))?;
+    let mut open_ixs = l.made_at(at, &seed, shown.space, shown.space)?;
+    open_ixs.push(l.ix(vec![signer(payer), ro(Pubkey::new_from_array(vault_addr)), rw(at)], [&[vault::CLAIMS_OPEN][..], &shown.opening].concat()));
+    l.send(&open_ixs, &[payer], HEAVY_UNITS)?;
+    let mut result = Ok(());
+    for (i, call) in shown.calls.iter().enumerate() {
+        let mut accounts = vec![signer(payer), rw(at)];
+        if call.data.first() == Some(&vault::CLAIMS_SPENT) {
+            accounts.push(ro(stage));
+        }
+        if let Err(e) = l.send(&[l.ix(accounts, call.data.clone())], &[payer], HEAVY_UNITS - (i as u32 % 20_000)) {
+            result = Err(e);
+            break;
+        }
+    }
+    let _ = l.send(&[l.ix(vec![signer(payer), rw(at)], vec![vault::CLAIMS_CLOSE])], &[payer], CALL_UNITS);
+    result
+}
+
+fn mutate_consolidate_op(shown: &crate::l1_shown::Shown, mut f: impl FnMut(&mut [u8])) -> crate::l1_shown::Shown {
+    use dsig_solana_wire::claim_run::shielded;
+    use dsig_solana_wire::note_out::KEY;
+    let mut out = shown.clone();
+    let mut found = 0;
+    for call in &mut out.calls {
+        if call.data.first() == Some(&vault::CLAIMS_WRITE)
+            && call.data.len() > 5 + KEY + 1 + 32 + 1 + 32 + 9 * 32
+            && call.data[5 + KEY] == shielded::CONSOLIDATE
+        {
+            f(&mut call.data[5 + KEY..]);
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1, "expected exactly one CLAIMS_WRITE carrying Op::Consolidate");
+    out
+}
+
+/// An L1 wrapper that records compute units and wire bytes per transaction.
+struct MeteredRpc {
+    l1: Arc<LiteSvmRpc>,
+    took: Mutex<Vec<(u64, usize)>>,
+}
+
+impl L1Rpc for MeteredRpc {
+    fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        self.l1.owned(program, len)
+    }
+    fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        self.l1.accounts(keys)
+    }
+    fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+        self.l1.heads(keys, len)
+    }
+    fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+        self.l1.rent_exempt_minimum(len)
+    }
+    fn latest_blockhash(&self) -> Result<Hash, String> {
+        self.l1.latest_blockhash()
+    }
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+        let units = self.l1.submit(tx)?;
+        self.took.lock().unwrap().push((units, encode_transaction(tx).unwrap().len()));
+        Ok(units)
+    }
+}
+
+fn consolidate_in_the_proof_vault(profile: dsig_binfield::BinZkProfile, full_matrix: bool) {
+    use crate::book::{Assembled, DeskState, Env, PublicPart, assemble};
+    use crate::l1_proof::{Claimed, Takes, Words, check};
+    use crate::l1_shown::Shown;
+    use crate::wire::{MempoolAction, PaidNote, ProverJob, ProverOutput, encode_proving_tape};
+    use dreggference_wire::pool5::{ConsolidateWidth, DrgPool5Note};
+    use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Owned};
+    use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
+    use panzk_zkvm::solana_squared::step::{Keys, Moves, home_of, tx_of};
+
+    const SOL: u64 = 1_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let execution = L1ExecutionKind::in_room("open");
+    let options = KeygenOptions { max_seqs: 12, max_rounds: 1, ticket_bits: 1, slot_len: 1, execution, ..KeygenOptions::new(dir.path().join("net")) };
+    let mut made = generate_cluster_configs(&options).unwrap();
+    made.manifest.custody = None;
+    made.manifest.profile = if profile == dsig_binfield::BinZkProfile::Standard128 { "standard128".into() } else { "everyday80".into() };
+    made.manifest.bond_account_hex = hex::encode(associated_token_address(&made.manifest.vault_address().unwrap(), &made.manifest.dregg_mint().unwrap()));
+
+    if full_matrix {
+        // Before consolidation keys are sealed, the node check refuses every width, and a
+        // settler never seals a missing consolidation key mid-settlement.
+        let raw_l1 = InMemoryLiteSvmL1::open_with_verifier(
+            &made.manifest, &program(),
+            load_solana_keypair(made.keys_dir.join("authority.key")).unwrap(),
+            load_solana_keypair(made.keys_dir.join("payer.key")).unwrap(),
+            load_solana_keypair(made.keys_dir.join("operator.key")).unwrap(),
+            None,
+        ).unwrap();
+        for w in [ConsolidateWidth::Two, ConsolidateWidth::Four, ConsolidateWidth::Eight] {
+            let e = raw_l1.consolidation_key_sealed(&made.manifest, w).unwrap_err();
+            assert!(e.contains("has not sealed"), "{w:?}: {e}");
+        }
+        let verifier = crate::config::decode_hex_exact::<32>("", &made.manifest.genesis_pool.as_ref().unwrap().exit_verifier_hex).unwrap();
+        let (two_k, two_d) = amm::l1_consolidate_key(ConsolidateWidth::Two);
+        let auth = Arc::new(load_solana_keypair(made.keys_dir.join("authority.key")).unwrap());
+        let auth_client = VaultClient::new(raw_l1.rpc.clone(), &made.manifest, Some(auth.clone()), None).unwrap();
+        let two_at = auth_client.seal_circuit(&verifier, two_k, &two_d).unwrap();
+        // Closeable key returns Ok(false) (never cached); closing it makes the check refuse immediately.
+        assert!(!raw_l1.consolidation_key_sealed(&made.manifest, ConsolidateWidth::Two).unwrap());
+        assert!(raw_l1.consolidation_key_sealed(&made.manifest, ConsolidateWidth::Four).unwrap_err().contains("has not sealed"));
+        assert!(raw_l1.consolidation_key_sealed(&made.manifest, ConsolidateWidth::Eight).unwrap_err().contains("has not sealed"));
+        let close_ix = Instruction {
+            program_id: Pubkey::new_from_array(verifier),
+            accounts: vec![signer(&auth), rw(two_at)],
+            data: vec![wire::OP_CLOSE_VK],
+        };
+        auth_client.send(&[close_ix], &[&auth], CALL_UNITS).unwrap();
+        assert!(raw_l1.consolidation_key_sealed(&made.manifest, ConsolidateWidth::Two).unwrap_err().contains("has not sealed"));
+        // Re-sealing and keeping permanently (OP_KEEP_VK) returns Ok(true).
+        let two_at = auth_client.seal_circuit(&verifier, two_k, &two_d).unwrap();
+        auth_client.keep_sealed(&verifier, &two_at).unwrap();
+        assert!(raw_l1.consolidation_key_sealed(&made.manifest, ConsolidateWidth::Two).unwrap());
+        let fake_four = crate::l1_shown::SlabCheck {
+            verifier,
+            proof: dsig_solana_wire::prover::ProvedSlab {
+                proof_bytes: vec![0; 64],
+                vk_digest: amm::l1_consolidate_key(ConsolidateWidth::Four).1,
+                statements_root: [0; 32],
+                batch_count: 1,
+                security_tier: dsig_solana_wire::pcs::TIER_EVERYDAY80,
+            },
+        };
+        assert!(raw_l1.check_proof(&fake_four).unwrap_err().contains("bootstrap has not sealed"));
+    }
+
+    let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    let n = Net { keys: made.keys_dir, manifest: made.manifest, committee, _dir: dir };
+    let l = n.open();
+    let mut env = Env::new(&n.manifest, None, &n.keys).unwrap();
+    let mut state = DeskState::genesis(&env, &n.manifest).unwrap();
+    let vault_addr = n.manifest.vault_address().unwrap();
+
+    let prepare = |env: &mut Env, state: &DeskState, actions: Vec<MempoolAction>| -> (Assembled, Vec<u64>, [Vec<u64>; 2], Option<Shown>, u64) {
+        let s = l.observe_vault().unwrap();
+        let public = PublicPart {
+            slot: s.slot_at(s.slot).unwrap(),
+            inbox: s.inbox,
+            deposits: s.pending_deposits.iter().map(|d| d.to_entry().unwrap().to_bytes().into()).collect(),
+            items: actions.into_iter().map(Into::into).collect(),
+            prices: [1, 1, 1_000],
+            ..PublicPart::default()
+        };
+        let mut copy = state.clone();
+        let a = assemble(env, &mut copy, &public, &[], true).unwrap();
+        assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+        let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution;
+        let job = ProverJob::L1TransparentSpan { job_id: 0, first_seq: s.seq, last_seq: s.seq, room_name: room.clone(), tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)) };
+        let made_p = crate::core::execute_prover_job(&job, n.manifest.bin_profile(), 0, false).unwrap();
+        let ProverOutput::L1TransparentSpan { proof_words, .. } = made_p else { unreachable!() };
+        let key_pair = crate::core::vault_key(&n.manifest).unwrap();
+        let shown = Shown::of(env, a.batch.claims(), &a.proofs).unwrap();
+        let of = Claimed { header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: shown.as_ref() };
+        check(&Takes::of(&n.manifest).unwrap(), Words { key: &key_pair[0], book: &key_pair[1], proof: &proof_words }, &of).unwrap();
+        (a, proof_words, key_pair, shown, s.seq)
+    };
+
+    let settle_with = |state: &mut DeskState, a: Assembled, proof_words: Vec<u64>, [vk_words, book_words]: [Vec<u64>; 2], shown: Option<Shown>, seq: u64, label: Option<&str>, exact_settler: bool| {
+        let act = L1Action::SettleTrustlessProof {
+            header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![],
+            vk_words, book_words, proof_words, deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(), shown: shown.clone(), keep: !exact_settler,
+        };
+        if let Some(tag) = label {
+            let meter = Arc::new(MeteredRpc { l1: l.rpc.clone(), took: Mutex::new(vec![]) });
+            let payer = if exact_settler {
+                let fresh = Arc::new(Keypair::new());
+                let exact = l.needs_to_settle(&n.manifest.execution).unwrap();
+                l.rpc.airdrop(&fresh.pubkey().to_bytes(), exact).unwrap();
+                fresh
+            } else {
+                Arc::new(load_solana_keypair(n.keys.join("payer.key")).unwrap())
+            };
+            let client = VaultClient::new(meter.clone(), &n.manifest, Some(payer), None).unwrap();
+            let units = client.execute_action(&act).unwrap();
+            let txs = meter.took.lock().unwrap();
+            let peak = txs.iter().map(|t| t.0).max().unwrap();
+            assert!(peak <= 1_400_000, "{tag}: peak CU {peak} exceeded 1.4M");
+            let proof_bytes = shown.as_ref().map_or(0, |s| s.checks[0].proof.proof_bytes.len());
+            if let Some(check) = shown.as_ref().and_then(|s| s.checks.first())
+                && let Some(w) = [ConsolidateWidth::Two, ConsolidateWidth::Four, ConsolidateWidth::Eight]
+                    .into_iter()
+                    .find(|w| dsig_solana_wire::claim_run::shielded::consolidate_key(w.capacity() as u8) == Some(&check.proof.vk_digest))
+            {
+                let (payload, _) = amm::l1_consolidate_key(w);
+                let vk = dsig_solana_wire::wprg::VkView::parse(payload).unwrap();
+                let tail = vk.wprg.scratch_tail_bytes_for_tier(check.proof.security_tier);
+                let actual_stage = wire::slab_stage_size(check.proof.security_tier, 0, proof_bytes, tail).unwrap();
+                let room = crate::l1::notes_room_for(&n.manifest).unwrap();
+                assert!(actual_stage <= room, "{tag}: actual stage {actual_stage} B > notes_room {room} B");
+                println!("consolidate {tag} ({profile:?}): {proof_bytes} B proof, {actual_stage} B stage (room {room} B), {} txs, {units} CU, peak {peak} CU", txs.len());
+            } else {
+                println!("consolidate {tag} ({profile:?}): {proof_bytes} B proof, {} txs, {units} CU, peak {peak} CU", txs.len());
+            }
+        } else {
+            l.execute_action(&act).unwrap();
+        }
+        assert_eq!(l.observe_vault().unwrap().seq, seq + 1);
+        *state = a.after;
+    };
+    let settle = |state: &mut DeskState, a: Assembled, proof_words: Vec<u64>, kp: [Vec<u64>; 2], shown: Option<Shown>, seq: u64, label: Option<&str>| {
+        settle_with(state, a, proof_words, kp, shown, seq, label, false);
+    };
+
+    let run_batch = |env: &mut Env, state: &mut DeskState, actions: Vec<MempoolAction>, label: Option<&str>| {
+        l.warp_slots(n.manifest.slot_len).unwrap();
+        let (a, pw, kp, shown, seq) = prepare(env, state, actions);
+        settle(state, a, pw, kp, shown, seq, label);
+    };
+
+    let (keys, plain) = (Keys::new([7; 32]), [1, 0, 0, 0]);
+    let alice = home_of(&keys.vk(), None, &plain, 0);
+    run_batch(&mut env, &mut state, vec![MempoolAction::CreateAccount { vk: keys.vk(), commitment: plain, number: 0, signer_pubkey_hex: None }], None);
+    l.deposit(30 * SOL, &panzk_zkvm::solana_squared::step::wide(&alice), None).unwrap();
+    run_batch(&mut env, &mut state, vec![], None);
+
+    let p = env.pool.clone().unwrap();
+    let own = |i: u8, n: u64| {
+        let (key, guard) = ([7; 32], [i ^ 0xFF; 32]);
+        Owned { note: DrgPool5Note::standard([0; 32], n, amm::owner_of(&key, &guard), [i; 24]), key, guard }
+    };
+    let slot = |s: &DeskState| s.ledger.slot + 1;
+    let shield_notes = |env: &mut Env, state: &mut DeskState, batch_notes: &[Owned]| {
+        let total: u64 = batch_notes.iter().map(|o| o.note.amount).sum();
+        let fee = 5_000;
+        let nonce = state.ledger.get(&alice).unwrap().as_vk().unwrap().nonce;
+        let salt = amm::shield_salt(&batch_notes.iter().map(|o| o.note).collect::<Vec<_>>(), nonce);
+        let leg = Claim::Leg {
+            tx: tx_of(&salt, &[], [alice, p.notes].into_iter()), key: alice, commitment: plain, moves: Moves::lamports(-((total + fee) as i64)),
+            before: plain, vk: keys.vk(), nonce, slot: slot(state),
+        };
+        let shield = MempoolAction::Shield {
+            from: alice, from_new_commitment: plain, fee, signer_pubkey_hex: None, records: vec![],
+            notes: batch_notes.iter().map(|o| PaidNote { asset: 0, amount: o.note.amount, owner_hex: hex::encode(o.note.owner_root), salt_hex: hex::encode(o.note.salt) }).collect(),
+            auth_hex: hex::encode(keys.sign(nonce, &leg.digest(&env.inst).unwrap()).unwrap().to_bytes()),
+        };
+        run_batch(env, state, vec![shield], None);
+    };
+    let make_consolidate = |state: &DeskState, inputs: &[&Owned], out_guard: [u8; 32], out_salt: [u8; 24], seed: [u8; 32]| -> (MempoolAction, amm::Made) {
+        let notes = state.notes.as_ref().unwrap();
+        assert!(notes.key.on_l1());
+        let merged = notes.consolidate(inputs, out_guard, out_salt, [0; 4], slot(state), profile, seed).unwrap();
+        let amm::Op::Consolidate { consolidation, .. } = &merged.leg.op else { panic!("a consolidation") };
+        let action = MempoolAction::ShieldedConsolidate {
+            consolidation_wire_hex: hex::encode(consolidation.to_bytes()),
+            kept: crate::book::a_record(&consolidation.out_cm),
+            admission_hex: None,
+        };
+        (action, merged)
+    };
+
+    let first8: Vec<Owned> = (1..=8).map(|i| own(i, SOL)).collect();
+    shield_notes(&mut env, &mut state, &first8);
+
+    if !full_matrix {
+        // Standard128 width Four (m = 17, Ext5) and width Eight (m = 18, Ext5) on real LiteSVM SBF.
+        let s128_four: Vec<Owned> = (30..=32).map(|i| own(i, SOL)).collect();
+        shield_notes(&mut env, &mut state, &s128_four);
+        let (act4, merged4) = make_consolidate(&state, &s128_four.iter().collect::<Vec<_>>(), [16; 32], [0xa4; 24], [54; 32]);
+        l.warp_slots(n.manifest.slot_len).unwrap();
+        let (a4, pw4, kp4, shown4, seq4) = prepare(&mut env, &state, vec![act4]);
+        refuse_tampered_proof_on_chain(&l, &shown4.as_ref().unwrap().checks[0]);
+        settle(&mut state, a4, pw4, kp4, shown4, seq4, Some("Four"));
+        assert_eq!(state.notes.as_ref().unwrap().commitment(), merged4.after.commitment());
+        assert_eq!(l.observe_vault().unwrap().state, state.ledger.commitment());
+
+        // Settle width Eight (Standard128 worst case) with a fresh settler funded to exact needs_to_settle!
+        let (act8, merged8) = make_consolidate(&state, &first8.iter().collect::<Vec<_>>(), [17; 32], [0xaa; 24], [55; 32]);
+        l.warp_slots(n.manifest.slot_len).unwrap();
+        let (a, pw, kp, shown, seq) = prepare(&mut env, &state, vec![act8]);
+        refuse_tampered_proof_on_chain(&l, &shown.as_ref().unwrap().checks[0]);
+        settle_with(&mut state, a, pw, kp, shown, seq, Some("Eight"), true);
+        assert_eq!(state.notes.as_ref().unwrap().commitment(), merged8.after.commitment());
+        assert_eq!(l.observe_vault().unwrap().state, state.ledger.commitment());
+        return;
+    }
+
+    // 0. Measure a two-input Op::Renew (Spend circuit) beside Two-input Consolidation so the
+    //    cost comparison on real LiteSVM SBF is direct.
+    let renew_pair: Vec<Owned> = (20..=21).map(|i| own(i, SOL)).collect();
+    shield_notes(&mut env, &mut state, &renew_pair);
+    {
+        let notes = state.notes.as_ref().unwrap();
+        let out_guard = [10; 32];
+        let keep_owner = amm::owner_of(&[7; 32], &out_guard);
+        let merged = notes.merge_two(&renew_pair[0], &renew_pair[1], (keep_owner, [0xa0; 24]), (keep_owner, [0xaf; 24]), [0; 4], slot(&state), profile, [50; 32]).unwrap();
+        let amm::Op::Renew { spend, .. } = &merged.leg.op else { panic!("a renewal") };
+        let renew_act = MempoolAction::ShieldedRenew {
+            spend_wire_hex: hex::encode(spend.to_bytes()),
+            kept: crate::book::a_record(&spend.made[0]),
+            admission_hex: None,
+        };
+        run_batch(&mut env, &mut state, vec![renew_act], Some("Renew-2in"));
+        assert_eq!(state.notes.as_ref().unwrap().commitment(), merged.after.commitment());
+        assert_eq!(l.observe_vault().unwrap().state, state.ledger.commitment());
+    }
+
+    // 1. Width Two (2 -> 1) on real LiteSVM SBF.
+    let (act2, merged2) = make_consolidate(&state, &[&first8[0], &first8[1]], [11; 32], [0xa1; 24], [51; 32]);
+    run_batch(&mut env, &mut state, vec![act2], Some("Two"));
+    assert_eq!(state.notes.as_ref().unwrap().commitment(), merged2.after.commitment());
+    assert_eq!(l.observe_vault().unwrap().state, state.ledger.commitment());
+
+    // 2. Width Four (3 -> 1, with 1 inactive slot inside width 4 and 4 padding slots outside) +
+    //    complete on-chain LiteSVM SBF refusal matrix (zero host prechecks).
+    let (act4, merged4) = make_consolidate(&state, &[&first8[2], &first8[3], &first8[4]], [12; 32], [0xa2; 24], [52; 32]);
+    // Also prepare a second valid consolidation sharing first8[2] under the same pre-Four anchor
+    // so we can prove on-chain refusal of a repeated nullifier even with a valid SBF proof!
+    let (dup_act, _) = make_consolidate(&state, &[&first8[2], &first8[5]], [13; 32], [0xa3; 24], [53; 32]);
+    l.warp_slots(n.manifest.slot_len).unwrap();
+    let (_, _, _, dup_shown_opt, _) = prepare(&mut env, &state, vec![dup_act]);
+    let dup_shown = dup_shown_opt.unwrap();
+    let (a4, pw4, kp4, shown4_opt, seq4) = prepare(&mut env, &state, vec![act4]);
+    let shown4 = shown4_opt.clone().unwrap();
+
+    // Direct on-chain SBF tamper checks against dsig_solana_sbf and solana_squared_sbf:
+    refuse_tampered_proof_on_chain(&l, &shown4.checks[0]);
+    let valid_stage = l.check_proof(&shown4.checks[0]).unwrap();
+    run_claims_on_chain(&l, vault_addr, &shown4, valid_stage, "ok").unwrap();
+    let assert_refused = |label: &str, mutated: &Shown| {
+        let err = run_claims_on_chain(&l, vault_addr, mutated, valid_stage, label)
+            .expect_err(&format!("{label}: solana_squared_sbf must refuse on-chain"));
+        assert!(err.contains("Custom("), "{label}: expected Custom error, got: {err}");
+    };
+    assert_refused("nf", &mutate_consolidate_op(&shown4, |op| op[1 + 32 + 1 + 32] ^= 1));
+    assert_refused("pad", &mutate_consolidate_op(&shown4, |op| op[1 + 32 + 1 + 32 + 4 * 32] = 1));
+    assert_refused("out", &mutate_consolidate_op(&shown4, |op| op[1 + 32 + 1 + 32 + 8 * 32] ^= 1));
+    assert_refused("anc", &mutate_consolidate_op(&shown4, |op| op[1 + 32 + 1] ^= 1));
+    assert_refused("wid", &mutate_consolidate_op(&shown4, |op| op[1 + 32] = 8));
+    assert_refused("dup", &mutate_consolidate_op(&shown4, |op| {
+        let nf0: [u8; 32] = op[1 + 32 + 1 + 32..][..32].try_into().unwrap();
+        op[1 + 32 + 1 + 32 + 32..][..32].copy_from_slice(&nf0);
+    }));
+    // Close the direct stage before normal settlement re-runs through Metered.
+    let _ = l.send(&[Instruction {
+        program_id: Pubkey::new_from_array(shown4.checks[0].verifier),
+        accounts: vec![signer(l.payer().unwrap()), rw(valid_stage)],
+        data: vec![wire::OP_CLOSE_STAGE],
+    }], &[l.payer().unwrap()], CALL_UNITS);
+
+    settle(&mut state, a4, pw4, kp4, shown4_opt, seq4, Some("Four"));
+    assert_eq!(state.notes.as_ref().unwrap().commitment(), merged4.after.commitment());
+    assert_eq!(l.observe_vault().unwrap().state, state.ledger.commitment());
+
+    // 3. Shield 5 more notes (gives us post-Four account image AND 8 unspent notes for width Eight).
+    let next5: Vec<Owned> = (9..=13).map(|i| own(i, SOL)).collect();
+    l.warp_slots(n.manifest.slot_len).unwrap();
+    let total5: u64 = next5.iter().map(|o| o.note.amount).sum();
+    let nonce5 = state.ledger.get(&alice).unwrap().as_vk().unwrap().nonce;
+    let salt5 = amm::shield_salt(&next5.iter().map(|o| o.note).collect::<Vec<_>>(), nonce5);
+    let leg5 = Claim::Leg {
+        tx: tx_of(&salt5, &[], [alice, p.notes].into_iter()), key: alice, commitment: plain, moves: Moves::lamports(-((total5 + 5_000) as i64)),
+        before: plain, vk: keys.vk(), nonce: nonce5, slot: slot(&state),
+    };
+    let shield5 = MempoolAction::Shield {
+        from: alice, from_new_commitment: plain, fee: 5_000, signer_pubkey_hex: None, records: vec![],
+        notes: next5.iter().map(|o| PaidNote { asset: 0, amount: o.note.amount, owner_hex: hex::encode(o.note.owner_root), salt_hex: hex::encode(o.note.salt) }).collect(),
+        auth_hex: hex::encode(keys.sign(nonce5, &leg5.digest(&env.inst).unwrap()).unwrap().to_bytes()),
+    };
+    let (a5, pw5, kp5, shown5_opt, seq5) = prepare(&mut env, &state, vec![shield5]);
+
+    // On-chain refusal of a repeated nullifier with a 100% VALID SBF-verified proof:
+    // Swap the post-Four account bytes (from shown5's leading CLAIMS_WRITE) and post-Four `before`
+    // commitment into dup_shown; CLAIMS_NOTES and CLAIMS_SPENT pass, and CLAIMS_NOTES_GO refuses!
+    {
+        let post4_before = dsig_solana_wire::ledger_run::bytes(&state.notes.as_ref().unwrap().commitment());
+        let shown5 = shown5_opt.as_ref().unwrap();
+        let dup_stage = l.check_proof(&dup_shown.checks[0]).unwrap();
+        let mut replay_shown = dup_shown.clone();
+        let op_idx = replay_shown.calls.iter().position(|c| {
+            c.data.first() == Some(&vault::CLAIMS_WRITE)
+                && c.data.len() > 5 + dsig_solana_wire::note_out::KEY
+                && c.data[5 + dsig_solana_wire::note_out::KEY] == dsig_solana_wire::claim_run::shielded::CONSOLIDATE
+        }).unwrap();
+        let s5_writes: Vec<_> = shown5.calls.iter().filter(|c| c.data.first() == Some(&vault::CLAIMS_WRITE)).collect();
+        assert!(s5_writes.len() >= op_idx && op_idx > 0);
+        for i in 0..op_idx {
+            assert_eq!(replay_shown.calls[i].data.len(), s5_writes[i].data.len(), "fixed-size Shielded View chunk {i}");
+            replay_shown.calls[i].data[5..].copy_from_slice(&s5_writes[i].data[5..]);
+        }
+        let notes_call = replay_shown.calls.iter_mut().find(|c| c.data.first() == Some(&vault::CLAIMS_NOTES)).unwrap();
+        notes_call.data[1 + 96 + 24..1 + 96 + 24 + 32].copy_from_slice(&post4_before);
+        let err = run_claims_on_chain(&l, vault_addr, &replay_shown, dup_stage, "rep")
+            .expect_err("repeated nullifier across batches must be refused on-chain by solana_squared_sbf");
+        assert!(err.contains("Custom("), "repeated nullifier: expected Custom error, got: {err}");
+        let _ = l.send(&[Instruction {
+            program_id: Pubkey::new_from_array(dup_shown.checks[0].verifier),
+            accounts: vec![signer(l.payer().unwrap()), rw(dup_stage)],
+            data: vec![wire::OP_CLOSE_STAGE],
+        }], &[l.payer().unwrap()], CALL_UNITS);
+    }
+
+    settle(&mut state, a5, pw5, kp5, shown5_opt, seq5, None);
+
+    // 4. Width Eight (8 -> 1) on real LiteSVM SBF using first8[5..8] + next5[0..5],
+    //    settled by a fresh settler funded with EXACTLY `needs_to_settle` lamports!
+    let eight: Vec<&Owned> = first8[5..8].iter().chain(next5.iter()).collect();
+    assert_eq!(eight.len(), 8);
+    let (act8, merged8) = make_consolidate(&state, &eight, [17; 32], [0xaa; 24], [55; 32]);
+    l.warp_slots(n.manifest.slot_len).unwrap();
+    let (a8, pw8, kp8, shown8, seq8) = prepare(&mut env, &state, vec![act8]);
+    settle_with(&mut state, a8, pw8, kp8, shown8, seq8, Some("Eight"), true);
+    assert_eq!(state.notes.as_ref().unwrap().commitment(), merged8.after.commitment());
+    assert_eq!(l.observe_vault().unwrap().state, state.ledger.commitment());
+}
+
 /// One ledger has public accounts and private notes, and L1 settles both by proofs, with nobody's word for either: a public account pays into notes, two owners trade
 /// theirs with the pool at one price, one takes lamports out to an address on L1. Whoever settles is told no more than what the batch's data says.
 #[test]
@@ -1103,7 +1584,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
     const SOL: u64 = 1_000_000_000;
     let dir = tempfile::tempdir().unwrap();
     let execution = L1ExecutionKind::in_room("open");
-    let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 1, slot_len: 1, execution, ..KeygenOptions::new(dir.path().join("net")) };
+    let options = KeygenOptions { max_seqs: 12, max_rounds: 1, ticket_bits: 1, slot_len: 1, execution, ..KeygenOptions::new(dir.path().join("net")) };
     let mut made = generate_cluster_configs(&options).unwrap();
     // This test exercises the legacy verifier and its claims protocol.
     made.manifest.custody = None;

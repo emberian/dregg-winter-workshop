@@ -1296,9 +1296,6 @@ impl Exit {
 
 impl Consolidate {
     pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<ConsolidatePlan, String> {
-        if self.of.key().on_l1() {
-            return Err("This account settles every leg on L1 and does not support 8-to-1 consolidation.".into());
-        }
         let asset = self.asset.0;
         if asset != 0 && asset != self.of.asset.0 {
             return Err("an asset that this shielded account does not hold".into());
@@ -1374,7 +1371,13 @@ impl Consolidate {
             effects,
             public,
             profile: self.of.profile.of(),
-            circuit: self.of.key().consolidate_circuit_for(count).ok_or("invalid consolidation width")?,
+            circuit: if self.of.key().on_l1() {
+                let width = dreggference_wire::pool5::ConsolidateWidth::for_inputs(count).ok_or("invalid consolidation width")?;
+                let pin = dsig_solana_wire::claim_run::shielded::consolidate_key(width.capacity() as u8).ok_or("missing consolidation key")?;
+                crate::engine::shielded_note::wide_circuit(pin)
+            } else {
+                self.of.key().consolidate_circuit_for(count).ok_or("invalid consolidation width")?
+            },
             consolidating,
         })
     }

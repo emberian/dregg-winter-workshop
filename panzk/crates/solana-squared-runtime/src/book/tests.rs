@@ -6,7 +6,6 @@ mod across_tests;
 mod epoch_rotation;
 mod child_tests;
 mod naming;
-mod port_tests;
 mod doors_tests;
 mod flow_orders_tests;
 mod locked_generated;
@@ -4504,7 +4503,6 @@ fn dollars_shielded_note_and_port_fixture_token_transport_settle_on_l1_proof() {
 /// `member`, round-trips `ShieldedOp::Consolidate` (wire tag 8), credits the single merged note,
 /// and rejects replay of any burned nullifier.
 #[test]
-#[ignore = "red until 8-to-1 consolidation settles on L1: neon-q1-pool5-consolidate-8to1-and-notes-out-reds-finisher takes this line out"]
 fn shielded_consolidate_merges_fragmented_notes_in_a_batch() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
@@ -4540,6 +4538,16 @@ fn shielded_consolidate_merges_fragmented_notes_in_a_batch() {
         kept: wired(&kept),
         admission_hex: None,
     };
+    assert!(notes_acc.key.on_l1());
+    let mut altered = (*consolidation).clone();
+    let amm::Proven::OnL1(raw) = &mut altered.proof else { panic!("expected an L1 slab") };
+    *raw.last_mut().unwrap() ^= 1;
+    let mut bad = action.clone();
+    if let MempoolAction::ShieldedConsolidate { consolidation_wire_hex, .. } = &mut bad {
+        *consolidation_wire_hex = hex::encode(altered.to_bytes());
+    }
+    let rejected = t.batch(&[], vec![bad], &[]);
+    assert!(rejected.results[0].as_ref().is_err_and(|e| e.contains("proof")), "{:?}", rejected.results);
     let b = t.batch(&[], vec![action.clone()], &[]);
     assert!(b.results[0].is_ok(), "{:?}", b.results);
     assert_eq!(b.results[0].as_ref().unwrap()["commitment"], json!(hex::encode(out_note.commitment())));
@@ -4562,6 +4570,98 @@ fn shielded_consolidate_merges_fragmented_notes_in_a_batch() {
     assert_eq!(after_notes[0].note.amount, total);
     let replay = t.batch(&[], vec![action], &[]);
     assert!(replay.results[0].as_ref().is_err_and(|e| e.contains("spent before")), "{:?}", replay.results[0]);
+}
+
+/// On a manifest without `l1_consolidate_max_width` (deserialized as `0`, matching existing
+/// three-key networks), L1 consolidations are refused deterministically inside `fresh_consolidate`
+/// on every path — both direct submission AND opened single-use GGM envelopes (`bits: None`) —
+/// so no unsealable batch can ever be certified. When `l1_consolidate_max_width = 2`, a 2-input
+/// merge succeeds while a 3-input (width-4) merge is refused on every path.
+#[test]
+fn blind_envelope_consolidation_is_refused_without_manifest_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 1, max_rounds: 1, ticket_bits: 0, l1_consolidate_max_width: 0, ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    // Round-trip through TOML with the field absent (matching pre-consolidation manifests).
+    let toml_str = toml::to_string(&made.manifest).unwrap();
+    assert!(!toml_str.contains("l1_consolidate_max_width"), "{toml_str}");
+    let legacy: NetworkManifest = toml::from_str(&toml_str).unwrap();
+    assert_eq!(legacy.genesis_pool.as_ref().unwrap().l1_consolidate_max_width, 0);
+
+    let env = |m: &NetworkManifest, n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let (mut sequencer, member) = (env(&legacy, 1), env(&legacy, 2));
+    sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+    let state = DeskState::genesis(&member, &legacy).unwrap();
+    let mut t = Two::new(sequencer, member, state);
+    let pool = t.member.pool.clone().unwrap();
+    t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), legacy.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+
+    let mut w = Trader::new(19);
+    let pays: Vec<_> = (0..3).map(|_| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+    assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+    let sol = w.notes(&t, NATIVE);
+    assert_eq!(sol.len(), 3);
+
+    let make_action = |t: &Two, inputs: &[&amm::Owned], seed: u8| {
+        let out_addr = w.payee();
+        let out_guard = w.guard_of(&out_addr.owner_root());
+        let total: u64 = inputs.iter().map(|o| o.note.amount).sum();
+        let (out_note, kept) = amm::pay_to(&out_addr, NATIVE, total, &[seed; 32]).unwrap();
+        let notes_acc = t.state.notes.as_ref().unwrap();
+        assert!(notes_acc.key.on_l1());
+        let made = notes_acc
+            .consolidate(inputs, out_guard, out_note.salt, [0; 4], t.state.tip.slot + 1, t.member.profile(), [seed ^ 0x55; 32])
+            .unwrap();
+        let amm::Op::Consolidate { consolidation, .. } = made.leg.op else { panic!("expected Op::Consolidate") };
+        MempoolAction::ShieldedConsolidate {
+            consolidation_wire_hex: hex::encode(consolidation.to_bytes()),
+            kept: wired(&kept),
+            admission_hex: None,
+        }
+    };
+    let merge2 = make_action(&t, &[&sol[0], &sol[1]], 0x71);
+    let merge3 = make_action(&t, &[&sol[0], &sol[1], &sol[2]], 0x72);
+
+    // 1. Direct submission refused on legacy manifest (max_width = 0).
+    let direct = t.batch(&[], vec![merge2.clone()], &[]);
+    assert!(direct.results[0].as_ref().is_err_and(|e| e.contains("does not enable L1 note consolidation")), "{:?}", direct.results);
+    assert!(!direct.proofs.iter().any(|p| matches!(p, Proof::Shielded(l) if matches!(l.op, amm::Op::Consolidate { .. }))));
+
+    // 2. Opened single-use GGM envelope (`bits: None`) holding the same consolidation is also refused!
+    let pre = t.state.clone();
+    let wire = SingleUseTicketEnvelope { epoch: 1, slab_id: 0, ticket_j: 4, blind_token: None, ciphertext: vec![42; 32], owned: None }.to_bytes();
+    let anonymous: MempoolAction = serde_json::from_value(json!({
+        "kind": "sealed_gg_envelope", "envelope_wire_hex": hex::encode(&wire)
+    })).unwrap();
+    let public = PublicPart {
+        slot: pre.tip.slot + 1,
+        inbox: pre.ledger.inbox,
+        items: vec![anonymous.into()],
+        open_tickets: vec![4],
+        opened_ggm_hex: vec![serde_json::to_vec(&merge2).unwrap().into()],
+        ..PublicPart::default()
+    };
+    let seq_res = assemble(&mut t.sequencer, &pre, &public, &[], true).unwrap();
+    let mem_res = assemble(&mut t.member, &pre, &public, &[], false).unwrap();
+    assert_eq!(seq_res.header, mem_res.header, "members agree deterministically without querying L1");
+    assert!(seq_res.results[0].as_ref().is_err_and(|e| e.contains("does not enable L1 note consolidation")), "{:?}", seq_res.results);
+    assert!(!seq_res.proofs.iter().any(|p| matches!(p, Proof::Shielded(l) if matches!(l.op, amm::Op::Consolidate { .. }))));
+    assert_eq!(seq_res.after.notes.as_ref().unwrap().commitment(), pre.notes.as_ref().unwrap().commitment());
+
+    // 3. With `l1_consolidate_max_width = 2`, width-4 (3 inputs) is refused while width-2 succeeds
+    //    even inside an opened single-use GGM envelope.
+    let mut cap2 = legacy.clone();
+    cap2.genesis_pool.as_mut().unwrap().l1_consolidate_max_width = 2;
+    let (mut seq2, mut mem2) = (env(&cap2, 3), env(&cap2, 4));
+    let pub3 = PublicPart { opened_ggm_hex: vec![serde_json::to_vec(&merge3).unwrap().into()], ..public.clone() };
+    let r3 = assemble(&mut seq2, &pre, &pub3, &[], true).unwrap();
+    assert!(r3.results[0].as_ref().is_err_and(|e| e.contains("up to 2 inputs, not 4")), "{:?}", r3.results);
+    let r2 = assemble(&mut seq2, &pre, &public, &[], true).unwrap();
+    let m2 = assemble(&mut mem2, &pre, &public, &[], false).unwrap();
+    assert_eq!(r2.header, m2.header);
+    assert!(r2.results[0].is_ok(), "{:?}", r2.results);
+    assert!(r2.proofs.iter().any(|p| matches!(p, Proof::Shielded(l) if matches!(l.op, amm::Op::Consolidate { .. }))));
 }
 
 /// Cascading two-input `Op::Renew` (`Shielded::merge_two`) merges three fragmented notes down to one

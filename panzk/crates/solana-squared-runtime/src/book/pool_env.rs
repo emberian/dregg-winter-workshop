@@ -24,6 +24,8 @@ pub struct PoolEnv {
     pub flow_checks: Option<panzk_zkvm::solana_squared::flow_share_proof::FlowShareKeys>,
     /// True when flow clearing runs the `(t, N)` zero-depth-leak clamped price-only MPC instead of full 256-tick `flow_shares_hex`.
     pub zero_leak_clearing: bool,
+    /// Maximum inputs permitted for L1 shielded note consolidation (`0`, `2`, `4`, or `8`).
+    pub l1_consolidate_max_width: u8,
     /// The pool of the accounts under one-time keys, where L1 checks proofs.
     pub proved: Option<ProvedPoolEnv>,
 }
@@ -91,6 +93,7 @@ impl PoolEnv {
 
     pub fn of(m: &NetworkManifest) -> Result<Option<Self>, String> {
         let Some(g) = &m.genesis_pool else { return Ok(None) };
+        let l1_consolidate_max_width = g.l1_consolidate_widths()?.last().map_or(0, |w| w.capacity() as u8);
         let pool: [u8; 32] = decode_hex_exact("pool_address_hex", &g.pool_address_hex)?;
         let notes_address = decode_hex_exact("notes_address_hex", &g.notes_address_hex)?;
         let terms = Terms { fee: Rate { parts: g.pool_fee_parts, cap: LIMIT }, transfer: Rate { parts: 0, cap: 0 } };
@@ -113,6 +116,7 @@ impl PoolEnv {
             flow_key: g.flow_key()?,
             flow_checks: g.flow_share_keys()?,
             zero_leak_clearing: g.zero_leak_clearing,
+            l1_consolidate_max_width,
             proved: Self::proved_of(g)?,
         }))
     }
