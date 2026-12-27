@@ -2579,12 +2579,22 @@ impl FlowSeatSecret {
 
     // Clones share the reservation. A retry deterministically reproduces the same signed share.
     pub(super) fn reserve(&self, agg: &FlowBatchAggregate, seq: u64, quorum: &[u16], slab: bool) -> Result<[u8; 32], FlowError> {
+        self.reserve_mode(agg, seq, quorum, slab, None)
+    }
+
+    fn reserve_mode(
+        &self, agg: &FlowBatchAggregate, seq: u64, quorum: &[u16], slab: bool, search: Option<&[u8; 32]>,
+    ) -> Result<[u8; 32], FlowError> {
         if agg.order_count == 0 || agg.u_sum.iter().flatten().chain(&agg.w_sum).any(|c| c[0] >= Q0 || c[1] >= Q1) {
             return Err(FlowError::MalformedCiphertext);
         }
         let u = agg.batch_u_digest();
         let mut hash = TurboShake256::new(0x1f);
-        hash.absorb(b"ssq/flow-curve/release/v1");
+        if let Some(context) = search {
+            hash.absorb(b"ssq/flow-curve/search-release/v1").absorb(context);
+        } else {
+            hash.absorb(b"ssq/flow-curve/release/v1");
+        }
         hash.absorb(&agg.to_bytes());
         for s in quorum { hash.absorb(&s.to_le_bytes()); }
         let mut digest = [0; 32];
@@ -2602,13 +2612,28 @@ impl FlowSeatSecret {
     /// Compute this validator's non-interactive `4,096 B` [`FlowBatchShare`] `d_i = S(\alpha_i)^T U + E_{batch}(\alpha_i)`
     /// without needing to know in advance which `t` validators will respond.
     pub fn partial_decrypt(&self, agg: &FlowBatchAggregate, log_seq: u64) -> Result<FlowBatchShare, FlowError> {
+        let d_share = self.masked_decryption(agg, log_seq, None)?;
+        let msg = flow_share_signing_message(&agg.venue_id, log_seq, self.seat, &d_share);
+        let (_, signature) = derive_seat_pubkey_and_sign(&self.signing_secret, Some(&msg));
+        Ok(FlowBatchShare {
+            seat: self.seat,
+            log_seq,
+            venue_id: agg.venue_id,
+            d_share,
+            signature,
+        })
+    }
+
+    fn masked_decryption(
+        &self, agg: &FlowBatchAggregate, log_seq: u64, search: Option<&[u8; 32]>,
+    ) -> Result<CrtPoly, FlowError> {
         let slab = if self.prss_terms.is_empty() {
             let slab = self.hint_slab.as_ref().ok_or(FlowError::HintUnavailable)?;
             let idx = log_seq.checked_sub(slab.first_log_seq).and_then(|n| usize::try_from(n).ok())
                 .ok_or(FlowError::HintUnavailable)?;
             Some(slab.hint_evals.get(idx).ok_or(FlowError::HintUnavailable)?)
         } else { None };
-        let u = self.reserve(agg, log_seq, &[], slab.is_some())?;
+        let u = self.reserve_mode(agg, log_seq, &[], slab.is_some(), search)?;
         let dot_hat = crt_ntt_dot(|r| crt_ntt256(&agg.u_sum[r]), &self.s_shamir_ntt);
         let mut d_share = crt_intt256(&dot_hat);
 
@@ -2629,16 +2654,7 @@ impl FlowSeatSecret {
                 *x = [add_mod(x[0], y[0], Q0), add_mod(x[1], y[1], Q1)];
             }
         }
-
-        let msg = flow_share_signing_message(&agg.venue_id, log_seq, self.seat, &d_share);
-        let (_, signature) = derive_seat_pubkey_and_sign(&self.signing_secret, Some(&msg));
-        Ok(FlowBatchShare {
-            seat: self.seat,
-            log_seq,
-            venue_id: agg.venue_id,
-            d_share,
-            signature,
-        })
+        Ok(d_share)
     }
 
     /// Quorum-folded `4,096 B` partial decryption for a known `> 2/3` `ANCHOR` signer quorum
@@ -3701,6 +3717,215 @@ pub fn open_escrowed_share(
 // 9. Unit Tests
 // ============================================================================
 
+/// In-process experiment only. One fresh seeded deal, one admitted sum, exactly
+/// a threshold of honest seats. No node, serialization or remote query API.
+/// See docs/notes/flow-clearing-fewer-openings.md for the missing proof and
+/// durable release protocol. A rounded transcript is not a share privacy claim.
+#[cfg(feature = "full")]
+#[cfg(any(test, feature = "flow-clearing-search"))]
+pub mod clearing_search {
+    use super::*;
+    use super::super::flow_keeper::{FlowClear, FlowLadder, GRAINS};
+    use zeroize::Zeroizing;
+
+    type Pair = [u64; 2];
+    const LIMIT: i128 = 48 << 30;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Opening {
+        pub probes: [(u8, i64); 7],
+        pub tick: u8,
+        pub demand: u64,
+        pub supply: u64,
+        pub past_demand: u64,
+        pub past_supply: u64,
+        /// Submitted buy lots for reserve fees. Reuse demand when the tick is zero.
+        pub fee_lots: Option<u64>,
+        /// In venue trial order, with bought and sold grains.
+        pub candidates: Vec<(FlowClear, u128, u128)>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Query {
+        Gap(u8),
+        Buy(u8),
+        Sell(u8),
+    }
+
+    impl Query {
+        fn tag(self) -> [u8; 2] {
+            match self {
+                Self::Gap(t) => [0, t],
+                Self::Buy(t) => [1, t],
+                Self::Sell(t) => [2, t],
+            }
+        }
+
+        fn project(self, poly: &CrtPoly) -> Pair {
+            let t = usize::from(self.tag()[1]);
+            let buys = |from: usize| poly[from..FLOW_TICKS].iter().fold([0, 0], |[a, b], &[x, y]| {
+                [add_mod(a, x, Q0), add_mod(b, y, Q1)]
+            });
+            let sells = || poly[FLOW_TICKS..=FLOW_TICKS + t].iter().fold([0, 0], |[a, b], &[x, y]| {
+                [add_mod(a, x, Q0), add_mod(b, y, Q1)]
+            });
+            match self {
+                Self::Buy(_) => buys(t),
+                Self::Sell(_) => sells(),
+                Self::Gap(_) => {
+                    let [a, b] = buys(t + 1);
+                    let [x, y] = sells();
+                    [sub_mod(a, x, Q0), sub_mod(b, y, Q1)]
+                }
+            }
+        }
+    }
+
+    // A seat never signs or hands the receiver its full masked polynomial.
+    struct Seat<'a> {
+        secret: &'a FlowSeatSecret,
+        local: Zeroizing<CrtPoly>,
+    }
+
+    fn message<const N: usize>(request: &[u8; 32], seat: u16, values: &[Pair; N]) -> [u8; 32] {
+        let mut h = TurboShake256::new(0x1f);
+        h.absorb(b"ssq/flow-curve/search-reply/v1").absorb(request).absorb(&seat.to_le_bytes());
+        for r in values.as_flattened() {
+            h.absorb_u64(*r);
+        }
+        let mut out = [0; 32];
+        h.squeeze(&mut out);
+        out
+    }
+
+    impl Seat<'_> {
+        fn answer<const N: usize>(&self, request: &[u8; 32], queries: [Query; N]) -> ([Pair; N], [u8; 64]) {
+            let values = queries.map(|q| q.project(&self.local));
+            let msg = message(request, self.secret.seat, &values);
+            (values, derive_seat_pubkey_and_sign(&self.secret.signing_secret, Some(&msg)).1)
+        }
+    }
+
+    struct Search<'a> {
+        key: &'a FlowEpochKey,
+        seats: Vec<Seat<'a>>,
+        weights: Vec<Pair>,
+        history: [u8; 32],
+        w: &'a CrtPoly,
+    }
+
+    impl Search<'_> {
+        fn open<const N: usize>(&mut self, queries: [Query; N]) -> Result<[i64; N], FlowError> {
+            let mut request = [0; 32];
+            shake256_xof(&[b"ssq/flow-curve/search-round/v1", &self.history, queries.map(Query::tag).as_flattened()], &mut request);
+            let mut residual = queries.map(|q| q.project(self.w));
+            for (seat, &[a, b]) in self.seats.iter().zip(&self.weights) {
+                let id = seat.secret.seat;
+                let (values, sig) = seat.answer(&request, queries);
+                let msg = message(&request, id, &values);
+                if !verify_seat_signature(&self.key.seat_pubkeys[usize::from(id)], &msg, &sig) {
+                    return Err(FlowError::InvalidShareSignature(id));
+                }
+                for (r, [x, y]) in residual.iter_mut().zip(values) {
+                    r[0] = sub_mod(r[0], mul_mod(x, a, Q0), Q0);
+                    r[1] = sub_mod(r[1], mul_mod(y, b, Q1), Q1);
+                }
+            }
+            let mut transcript = TurboShake256::new(0x1f);
+            transcript.absorb(b"ssq/flow-curve/search-answer/v1").absorb(&request);
+            let mut out = [0; N];
+            for (answer, pair) in out.iter_mut().zip(residual) {
+                let z = crt_reconstruct_centered(pair);
+                let m = (z + (FLOW_DELTA as i128 / 2)) >> FLOW_DELTA_SHIFT;
+                if (z - m * FLOW_DELTA as i128).abs() > FLOW_MAX_DECRYPT_NOISE {
+                    return Err(FlowError::DecryptionNoiseOutOfBounds);
+                }
+                if m.abs() > LIMIT {
+                    return Err(FlowError::AggregateVolumeOverflow);
+                }
+                *answer = m as i64;
+                transcript.absorb_u64(pair[0]).absorb_u64(pair[1]);
+            }
+            transcript.squeeze(&mut self.history);
+            Ok(out)
+        }
+    }
+
+    /// Compare with full opening on separate test deals. Batch membership,
+    /// single-limit admission, quantity bounds and fresh key provenance are
+    /// preconditions. An aggregate alone cannot certify any of them.
+    pub fn clear(
+        deal: &FlowKeyDeal, ids: &[u16], agg: &FlowBatchAggregate, seq: u64, ladder: &FlowLadder, reserve: bool,
+    ) -> Result<Opening, FlowError> {
+        let key = &deal.epoch_key;
+        key.check_shape()?;
+        // Fixed threshold subset, so there are no extra codeword positions.
+        if !(2..=48).contains(&agg.order_count) || ids.len() != key.sharing_degree() + 1
+            || key.num_seats() != deal.seat_secrets.len() || !ids.windows(2).all(|w| w[0] < w[1])
+            || ids.iter().any(|&i| usize::from(i) >= key.num_seats() || deal.seat_secrets[usize::from(i)].seat != i)
+        {
+            return Err(FlowError::InvalidParameters);
+        }
+        let mut context = [0; 32];
+        let roster: Vec<_> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+        shake256_xof(&[b"ssq/flow-curve/search/v1", &key.to_bytes(), &seq.to_le_bytes(), &agg.to_bytes(),
+            &[u8::from(reserve)], &roster], &mut context);
+        let seats = ids.iter().map(|&id| {
+            let secret = &deal.seat_secrets[usize::from(id)];
+            let local = Zeroizing::new(secret.masked_decryption(agg, seq, Some(&context))?);
+            Ok(Seat { secret, local })
+        }).collect::<Result<Vec<_>, FlowError>>()?;
+        let mut search = Search { key, seats, weights: lagrange_at_zero_crt(ids), history: context, w: &agg.w_sum };
+        let (mut lo, mut hi) = (0u8, (FLOW_TICKS - 1) as u8);
+        let (mut lower, mut upper) = (0, 0);
+        let mut probes = [(0, 0); 7];
+        for probe in &mut probes {
+            let m = lo + (hi - lo) / 2;
+            let [g] = search.open([Query::Gap(m)])?;
+            *probe = (m, g);
+            if g > 0 {
+                lo = m + 1;
+                lower = g;
+            } else {
+                hi = m;
+                upper = g;
+            }
+        }
+        let tick = lo;
+        let (d, s, fee) = if reserve && tick != 0 {
+            let [d, s, total] = search.open([Query::Buy(tick), Query::Sell(tick), Query::Buy(0)])?;
+            (d, s, Some(total))
+        } else {
+            let [d, s] = search.open([Query::Buy(tick), Query::Sell(tick)])?;
+            (d, s, reserve.then_some(d))
+        };
+        let pd = if tick == 127 { 0 } else { s + upper };
+        let ps = if tick == 0 { 0 } else { d - lower };
+        if !(0..=d.min(s)).contains(&pd) || !(0..=d.min(s)).contains(&ps) || fee.is_some_and(|n| n < d) {
+            return Err(FlowError::InvalidParameters);
+        }
+        let (demand, supply, past_demand, past_supply) = (d as u64, s as u64, pd as u64, ps as u64);
+        let mut candidates = Vec::new();
+        let (long, past, short) = if d >= s { (demand, past_demand, supply) } else { (supply, past_supply, demand) };
+        if short > 0 {
+            // At most 48 * 2^30 lots. Both the numerator and each grain total fit u64.
+            let num = GRAINS * (short - past);
+            let den = long - past;
+            let low = num.checked_div(den).unwrap_or(GRAINS);
+            let high = if den == 0 { GRAINS } else { num.div_ceil(den) };
+            for k in low..=high {
+                let (kb, ks) = if d >= s { (k, GRAINS) } else { (GRAINS, k) };
+                if let Some(c) = FlowClear::new(ladder, tick, kb, ks) {
+                    let bought = GRAINS * past_demand + kb * (demand - past_demand);
+                    let sold = GRAINS * past_supply + ks * (supply - past_supply);
+                    candidates.push((c, u128::from(bought), u128::from(sold)));
+                }
+            }
+        }
+        Ok(Opening { probes, tick, demand, supply, past_demand, past_supply, fee_lots: fee.map(|n| n as u64), candidates })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3772,6 +3997,122 @@ mod tests {
             owner_root: [seed; 32],
             app_tag: flow_escrow_app_tag(&venue_id, &escrow_terms(schedule, Some(&PAYEE)).unwrap(), collateral_per_lot),
             salt: [seed ^ 0x5a; 24],
+        }
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn projected_openings_match_full_clearing() {
+        use super::super::flow_keeper::{FlowClear, FlowLadder, clearing_tick};
+        use std::time::Instant;
+        use FlowSide::{Buy, Sell};
+
+        // Identical test keys with independent reservation books. A real seat
+        // must refuse the second mode, even on the very same aggregate.
+        let fresh = || FlowKeyDeal::deal_seeded([98; 32], 4, 3, 0, 0).unwrap();
+        let (baseline, trial) = (fresh(), fresh());
+        let ids = [0, 2, 3];
+        let venue = [81; 32];
+        let ladder = FlowLadder { base: 2, step: 1, size: 4 };
+        let order = |side, limit_tick, lot_qty| FlowOrderSpec { side, limit_tick, lot_qty };
+        let mut random = 0x56a0_2573_90cb_d634u64;
+        let mut draw = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        let mut full_ns = Vec::new();
+        let mut search_ns = Vec::new();
+        let mut counts = [0usize; 3];
+        let mut seen = [false; FLOW_TICKS];
+        for seq in 0..196u64 {
+            let specs = match seq {
+                // Every leaf, including both endpoints. Nonintegral seller ration.
+                0..=127 => vec![order(Buy, 127, 2), order(Sell, seq as u8, 3)],
+                128 => vec![order(Buy, 20, 3), order(Sell, 10, 2)],
+                129 => vec![order(Sell, 1, 1), order(Sell, 1, 1)],
+                130 => vec![order(Buy, 1, 2), order(Sell, 0, 2)],
+                131 => (0..48).map(|j| order(if j == 0 { Sell } else { Buy }, 63, 1 << 30)).collect(),
+                _ => (0..2 + draw() % 47).map(|_| {
+                    order(if draw() & 1 == 0 { Buy } else { Sell }, (draw() % 128) as u8, 1 + draw() % 100_000)
+                }).collect(),
+            };
+            let mut sum = FlowBatchAccumulator::new();
+            for (i, &spec) in specs.iter().enumerate() {
+                let collateral = ladder.collateral(spec.side, spec.limit_tick).unwrap();
+                let sched = FlowStepSchedule::from_limit_order(spec).unwrap();
+                let note = make_escrow_note(venue, &sched, collateral, spec.lot_qty * collateral, i as u8);
+                let mut seed = [0; 32];
+                seed[..8].copy_from_slice(&seq.to_le_bytes());
+                seed[8] = i as u8;
+                let (ct, _) = encrypt_flow_limit_order(&baseline.epoch_key, venue, spec, collateral, note, PAYEE, &seed).unwrap();
+                sum.push(&ct).unwrap();
+            }
+            let agg = sum.finish(specs.len() as u32).unwrap();
+            let reserve = seq % 2 == 0;
+            let full = || {
+                let start = Instant::now();
+                let shares: Vec<_> = ids.iter().map(|&i| baseline.seat_secrets[i as usize].partial_decrypt(&agg, seq).unwrap()).collect();
+                let curve = reconstruct_excess_demand(&baseline.epoch_key, &agg, seq, &shares).unwrap();
+                let candidates = FlowClear::candidates(&ladder, &curve).into_iter().map(|c| {
+                    (c, c.bought(&curve), c.sold(&curve))
+                }).collect::<Vec<_>>();
+                (curve, candidates, start.elapsed().as_nanos())
+            };
+            let projected = || {
+                let start = Instant::now();
+                let got = clearing_search::clear(&trial, &ids, &agg, seq, &ladder, reserve).unwrap();
+                (got, start.elapsed().as_nanos())
+            };
+            let ((curve, candidates, ns), (got, ns2)) = if seq % 4 < 2 {
+                (full(), projected())
+            } else {
+                let result = projected();
+                (full(), result)
+            };
+            if seq >= 132 {
+                full_ns.push(ns);
+                search_ns.push(ns2);
+            }
+            let t = usize::from(clearing_tick(&curve));
+            let d = curve.buy_demand_by_tick;
+            let s = curve.sell_supply_by_tick;
+            seen[t] = true;
+            counts[candidates.len()] += 1;
+            assert_eq!(usize::from(got.tick), t);
+            assert_eq!((got.demand, got.supply), (d[t], s[t]));
+            assert_eq!(got.past_demand, d.get(t + 1).copied().unwrap_or(0));
+            assert_eq!(got.past_supply, t.checked_sub(1).map_or(0, |i| s[i]));
+            assert_eq!(got.fee_lots, reserve.then_some(d[0]));
+            for (m, g) in got.probes {
+                let i = usize::from(m);
+                assert_eq!(g, d[i + 1] as i64 - s[i] as i64);
+            }
+            assert_eq!(got.candidates, candidates, "batch {seq}");
+            for (c, bought, sold) in &got.candidates {
+                let fill = |side| specs.iter().filter(|o| o.side == side)
+                    .map(|o| u128::from(o.lot_qty * c.share(side, o.limit_tick))).sum::<u128>();
+                assert_eq!((fill(Buy), fill(Sell)), (*bought, *sold));
+            }
+            if seq == 1 {
+                assert_eq!(got.candidates.iter().map(|(c, b, s)| (c.k_sell, *b, *s)).collect::<Vec<_>>(),
+                    [(170, 512, 510), (171, 512, 513)]);
+                assert_eq!(projected().0, got);
+                assert_eq!(trial.seat_secrets[0].partial_decrypt(&agg, seq), Err(FlowError::ConflictingRelease));
+                assert_eq!(clearing_search::clear(&trial, &ids, &agg, seq, &ladder, !reserve), Err(FlowError::ConflictingRelease));
+                assert_eq!(clearing_search::clear(&baseline, &ids, &agg, seq, &ladder, reserve), Err(FlowError::ConflictingRelease));
+                for bad in [&ids[..2], &[0, 0, 3], &[0, 2, 4]] {
+                    assert_eq!(clearing_search::clear(&trial, bad, &agg, seq, &ladder, reserve), Err(FlowError::InvalidParameters));
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v) && counts.into_iter().all(|n| n > 0));
+        eprintln!("196 batches, 128 ticks, candidate counts (0,1,2) {counts:?}");
+        for (label, mut times) in [("full", full_ns), ("projected", search_ns)] {
+            times.sort_unstable();
+            eprintln!("{label}: {} randomized batches, serial 3/4 seats, median {} ns, p95 {} ns",
+                times.len(), (times[31] + times[32]) / 2, times[60]);
         }
     }
 

@@ -150,6 +150,8 @@ panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-
 lean-native = []
 policy-spend = ["full", "dreggference-wire/evm-proof"]
 default = ["full", "cap-fold"]
+# Local signed projection experiment. No node or wire support.
+flow-clearing-search = ["full"]
 # Full native feature set (PoUW/spine/BushelHost/zkTLS/dark-batch); disable via
 # `default-features = false` for freestanding `wasm32-unknown-unknown` `sem_vm`/`.zolean` builds.
 full = [
