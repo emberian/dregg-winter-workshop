@@ -302,6 +302,9 @@ mod keyless;
 #[path = "multi_node/wallet_reader.rs"]
 mod wallet_reader;
 
+#[path = "multi_node/proof_notes_flow.rs"]
+mod proof_notes_flow;
+
 use solana_squared_node::book::{Assembled, DeskState, Entry, Env, PublicPart, again, assemble};
 
 /// The same bytes go through the proposer's and the member's engines.
