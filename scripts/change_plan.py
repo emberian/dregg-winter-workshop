@@ -183,7 +183,7 @@ def rust(tree, directory, files, gates, notes):
                 inline = []
                 census.walk(Root(f), (), Root(f).parent, inline, set())
                 local.update(inline)
-        relevant = [g for g in gates if g[1] == crate and g[2] in (target, 'all')]
+        relevant = [g for g in gates if g[1] in (package, 'path:' + directory) and g[2] in (target, 'all')]
         for name, ignored in sorted(local):
             if '$' in name:
                 continue
@@ -454,8 +454,10 @@ def retry_jobs(previous, selected, old, tree):
             if crate not in roots:
                 roots[crate] = cargo_roots(tree, crate)
             return emitting or not roots[crate] or any(
-                f in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', ARTS, GATES) or
+                f in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', ARTS, GATES) or
                 f.startswith(roots[crate] + ('.cargo/', 'scripts/emit')) for f in delta)
+        if 'scripts/test_integrator.py' in job.args and 'scripts/integrator.py' in delta:
+            return True
         if job.cwd != '.':
             directory = 'dreggference/web' if job.cwd.startswith('dreggference/web') else job.cwd
             return any(f.startswith(directory + '/') for f in delta)

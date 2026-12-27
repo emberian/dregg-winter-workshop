@@ -122,7 +122,7 @@ class Candidate(unittest.TestCase):
         staged = git('write-tree')
         checked = []
 
-        def builder(tmp, name, parent, tree, jobs, logs):
+        def builder(tmp, name, parent, tree, jobs, logs, verified):
             checked.append(tree.commit)
             self.assertIn(Job('lb', ('scripts/check-artifacts', tree.commit)), jobs)
             self.assertEqual(len(jobs), 1)
@@ -152,7 +152,7 @@ class Candidate(unittest.TestCase):
         peer, _ = self.make({'p/Client.lean': 'import M\nexample : n = 1 := rfl'})
         self.write('p/M.lean', 'def n := 2')
 
-        def builder(tmp, name, parent, tree, jobs, logs):
+        def builder(tmp, name, parent, tree, jobs, logs, verified):
             self.assertTrue(any('+Client' in j.args for j in jobs))
             if parent == self.base:
                 git('push', '-q', 'origin', peer.commit + ':refs/heads/main')
@@ -353,6 +353,56 @@ class Candidate(unittest.TestCase):
                             'x/src/y.rs': '#[test] fn there() {}'})
         jobs, _ = plan(tree, self.base, {'x/src/lib.rs'})
         self.assertEqual([c.expected(j) for j in jobs], [('t::here',)])
+
+    def test_coverage_joins_same_target_across_configurations(self):
+        a = Job('desk', ('test', 'pkg', 'lib', 'm::a', '--', '--exact'), omitted=('m::slow',))
+        b = Job('lb', ('cargo', 'test', '--locked', '-p', 'pkg', '--lib', '--features', 'extra',
+                       '--', 'm::a', '--exact'), omitted=('m::slow',))
+        reports = [(j, 'test m::a ... ok\n') for j in (a, b)]
+        self.assertEqual(c.test_count([a, b], reports), '1/2 Rust module tests ran')
+        only = Job('lb', ('cargo', 'check', '--locked', '-p', 'pkg', '--lib'), omitted=('m::slow',))
+        self.assertEqual(c.test_count([only], []), '0/1 Rust module tests ran')
+
+    def test_each_gate_filter_needs_evidence(self):
+        for job in [Job('desk', ('test', 'pkg', 'lib', 'a::', 'b::', '--')),
+                    Job('lb', ('cargo', 'test', '--locked', '-p', 'pkg', '--lib', '--', 'a::', 'b::'))]:
+            report = 'test a::ok ... ok\ntest b::bad ... ignored\n'
+            self.assertEqual(c.missing_filter(job, report), 'b::')
+            self.assertIsNone(c.missing_filter(job, report + 'test b::good ... ok\n'))
+
+    def test_mixed_registration_and_legacy_toolchain(self):
+        files = {'p/Cargo.toml': '[package]\nname="pkg"', 'p/src/lib.rs': 'mod pay;',
+                 'p/src/pay.rs': '#[test] fn works() {} #[test] fn heavy() {}',
+                 GATES: 'a\tpath:p\tlib\t-\tpay::\tlight\t-\t-\n'
+                        'b\tpkg\tlib\t-\tpay::heavy\theavy\t-\t--exact\n'}
+        tree, _ = self.make(files)
+        jobs, _ = plan(tree, self.base, {'p/src/pay.rs'})
+        self.assertEqual([c.expected(j) for j in jobs], [('pay::works',)])
+        self.assertEqual(jobs[0].omitted, ('pay::heavy',))
+        for f in ('rust-toolchain', 'rust-toolchain.toml'):
+            new, _ = self.make(files | {f: 'new'})
+            self.assertEqual(c.retry_jobs(jobs, jobs, tree, new), jobs)
+        impl, _ = self.make(files | {'scripts/integrator.py': 'new'})
+        integration = [Job('lb', ('python3', '-B', 'scripts/test_integrator.py', '-v'))]
+        self.assertEqual(c.retry_jobs(integration, integration, tree, impl), integration)
+
+    def test_race_reuses_other_crate_coverage_and_refreshes_lag(self):
+        a = Job('desk', ('test', 'a', 'lib', 'm::a', '--', '--exact'))
+        b = Job('desk', ('test', 'b', 'lib', 'm::b', '--', '--exact'), omitted=('m::heavy',))
+        old, _ = self.make({'p.md': 'one'})
+        new, _ = self.make({'q.md': 'two'}, old.commit)
+        note = c.land_evidence([a, b], {b: self.base}, new.commit)
+        self.assertIn('2/3 Rust module tests ran', note)
+        self.assertIn('2 commits behind main ' + new.commit[:12], note)
+        self.assertNotIn(old.commit[:12], note)
+        self.assertEqual(c.land_evidence([a, b], {}, new.commit), '2/3 Rust module tests ran')
+
+    def test_lean_fails_before_mixed_build(self):
+        lean = Job('lb', ('lake', '--log-level=error', 'build', '+M'), 'p')
+        jobs = [lean, Job('lb', ('scripts/emit-all', 'new')), Job('lb', ('cargo', 'check', '-p', 'pkg'))]
+        with patch.object(c, 'run_jobs', return_value=(1, 'M.lean:1')) as run:
+            self.assertEqual(c.check(self.scratch, 'me', self.base, Tree(self.base), jobs, self.scratch)[0], 1)
+            self.assertEqual([args.args[4] for args in run.call_args_list], [[lean]])
 
     def test_new_gate_runs_the_registered_filter(self):
         tree, _ = self.make({GATES: 'demo\tpkg\tlib\t-\tmy_test\tlight\t-\t--exact\n'})

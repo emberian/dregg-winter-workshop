@@ -16,7 +16,7 @@ import tempfile
 import time
 import tomllib
 
-from change_plan import ARTS, GATES, Job, Tree, git, plan, retry_jobs, cargo_package, cargo_roots, pool_cargo, INCREMENTAL
+from change_plan import ARTS, GATES, Job, Tree, git, plan, retry_jobs, cargo_package, cargo_roots, pool_cargo, INCREMENTAL, target_args
 
 
 def say(line):
@@ -247,15 +247,17 @@ def run(argv, engine, log, tests=()):
 
 
 def expected(job):
-    """Exact names, including top-level tests and tests with an environment."""
+    return filters(job) if '--exact' in job.args else ()
+
+
+def filters(job):
+    """Cargo filters, including top-level tests and tests with an environment."""
     a = job.args
-    if '--exact' not in a:
-        return ()
     if a[0] == 'test':
         return a[5 if a[3:4] == ('--features',) else 3:a.index('--')]
     if a[:2] == ('cargo', 'test'):
         start = a.index('--') + 1
-        return a[start:next(i for i in range(start, len(a)) if a[i].startswith('-'))]
+        return a[start:next((i for i in range(start, len(a)) if a[i].startswith('-')), len(a))]
     return ()
 
 
@@ -583,10 +585,14 @@ def rust_base(tmp, parent, tree, jobs):
     except ValueError as exc:
         say(f'Rust needs newer sources ({str(exc)[:160]}), requesting keyed emission for {pending}')
         return None, pending
-    behind = git('rev-list', '--count', base + '..' + parent).decode().strip()
-    note = f'Rust over verified {base[:12]}, {behind} commits behind main {parent[:12]}, newer main files not covered'
+    note = base_note(base, parent)
     say(note + f' (awaiting {pending})')
     return (base, applied, note), pending
+
+
+def base_note(base, parent):
+    behind = git('rev-list', '--count', base + '..' + parent).decode().strip()
+    return f'Rust over verified {base[:12]}, {behind} commits behind main {parent[:12]}, newer main files not covered'
 
 
 def rust_jobs(jobs):
@@ -597,7 +603,7 @@ def rust_jobs(jobs):
     return [j for j in jobs if j.engine == 'desk' or j.args[0] == 'cargo']
 
 
-def check(tmp, lane, parent, tree, jobs, logs):
+def check(tmp, lane, parent, tree, jobs, logs, verified=None):
     # Give Lean a quick slot even in mixed changes. Never spend an ordinary
     # build on the remaining checks after a real Lean error.
     leans = [j for j in jobs if j.args[0] == 'lake']
@@ -620,6 +626,8 @@ def check(tmp, lane, parent, tree, jobs, logs):
             main_dir = logs / 'current'
             main_dir.mkdir()
             return current(tmp, lane, parent, tree, jobs, main_dir, pending)
+        if not status and verified is not None:
+            verified.update((j, base) for j in builds)
         rest = [j for j in jobs if j not in builds]
         if not status and rest:
             main_dir = logs / 'main'
@@ -638,22 +646,43 @@ def current(tmp, lane, parent, tree, jobs, logs, pending):
     return status, reason
 
 
-def test_count(jobs, reports):
-    """Count observed test names once per package and target, including failures."""
-    def keys(job, names):
-        if not names:
-            return set()
-        a = job.args
-        target = a[2] if job.engine == 'desk' else a[5:a.index('--') if '--' in a else len(a)]
-        return {(cargo_package(job), target, n) for n in names}
+def test_keys(job, names):
+    if not names:
+        return set()
+    a = job.args
+    if job.engine == 'desk':
+        target = target_args(a[2]) if a[0] == 'test' else a[2:]
+    else:
+        target = a[5:6] if a[5] == '--lib' else a[5:7]
+    return {(cargo_package(job), target, n) for n in names}
 
+
+def missing_filter(job, report):
+    if '--exact' in job.args or not filters(job):
+        return None
+    passed = re.findall(r'^test (\S+) \.\.\. ok\s*$', report, re.M)
+    return next((f for f in filters(job) if not any(f in n for n in passed)), None)
+
+
+def test_count(jobs, reports=None):
+    """After a green, each exact name has passed. For failures use observations only."""
     total, ran = set(), set()
     for job in jobs:
-        total.update(keys(job, expected(job) + job.omitted))
-    for job, report in reports:
+        total.update(test_keys(job, expected(job) + job.omitted))
+        if reports is None:
+            ran.update(test_keys(job, expected(job)))
+    for job, report in reports or ():
         seen = re.findall(r'^test (\S+) \.\.\. (?:ok|FAILED)\s*$', report, re.M)
-        ran.update(keys(job, set(seen).intersection(expected(job))))
+        ran.update(test_keys(job, set(seen).intersection(expected(job))))
     return f'{len(ran)}/{len(total)} Rust module tests ran' if total else ''
+
+
+def land_evidence(selected, verified, parent):
+    # A retry may recheck only one crate. Count the whole successful plan
+    # and report the lag of any reused backport against this push's parent.
+    notes = [test_count(selected)]
+    notes.extend(base_note(base, parent) for base in sorted(set(verified.values())))
+    return ' · '.join(filter(None, notes))
 
 
 def run_jobs(tmp, lane, parent, tree, jobs, logs):
@@ -685,6 +714,10 @@ def run_jobs(tmp, lane, parent, tree, jobs, logs):
     if pool_jobs:
         parts = (logs / 'lb.log').read_text().split('\nchange: run ')[1:]
         reports.extend(zip(pool_jobs, parts))
+    if not status:
+        for job, report in reports:
+            if unmatched := missing_filter(job, report):
+                return 2, 'no passing test for gate filter ' + unmatched
     coverage = test_count(jobs, reports)
     return status, ' · '.join(x for x in (reason, coverage) if x)
 
@@ -754,7 +787,7 @@ def execute(args):
         tmp = Path(scratch)
         msg = tmp / 'message'
         msg.write_text((args.message or 'Update ' + ', '.join(sorted(edits))[:120]) + '\n')
-        evidence = ''
+        verified = {}
         for attempt in range(12):
             tree, changed = candidate(tmp, parent, before, edits, msg)
             rev = tree.commit
@@ -781,13 +814,13 @@ def execute(args):
             logs.mkdir()
             if quick_look(rev, changed, logs):
                 return 1, f'quick Rust diagnostic, see {logs / "look.log"}'
-            status, reason = check(tmp, name, parent, tree, jobs, logs)
-            if reason and not status:
-                evidence = reason
+            verified = {j: base for j, base in verified.items() if j in selected and j not in jobs}
+            status, reason = check(tmp, name, parent, tree, jobs, logs, verified)
             if status or not args.land:
                 if status or 'Rust over verified' in reason:
                     return status, reason
                 return 0, f'checked {rev[:12]} on {parent[:12]}' + (' · ' + reason if reason else '')
+            evidence = land_evidence(selected, verified, parent)
             if any(read(sources[f]) != value for f, value in inputs.items()):
                 raise ValueError('an input changed during the check. Nothing pushed')
             say(f'pushing {rev[:12]} to origin/main')
