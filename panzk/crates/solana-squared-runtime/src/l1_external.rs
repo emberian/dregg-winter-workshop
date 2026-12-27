@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! External LastProof.inCalls and SSQBDEC1 transport. Only the verifier writes the receipt.
-//! The proof starts at offset 64 of an upgradeable-loader buffer, after the
-//! loader's 37-byte Buffer header. Neither account belongs to the vault.
+//! Proof bytes are staged directly in a verifier-owned account tagged with `STAGE_MAGIC`
+//! (`"STAGEBUF"`, word 0 ≠ 0, ≠ 2, ≥ 256) via v1 transactions carrying 3,600-byte chunks
+//! past the 64-byte header (`P_STATEMENT = 64`). Neither staging nor receipt belongs to the vault.
 
 use super::*;
 use super::settling::program::{CleanOp, clean as run_clean};
@@ -10,11 +11,16 @@ use dsig_solana_wire::{field::Ext3, ssqbdec1, ssqbdec2};
 use sha2::{Digest as _, Sha256};
 use solana_system_interface::instruction::{allocate_with_seed, assign_with_seed, transfer};
 
-const LOADER: Pubkey = Pubkey::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111");
-const BUFFER: usize = 37;
-// Loader instructions are decoded with the legacy packet limit, even
-// when the transaction carrying them is a larger v1 packet.
-const WRITE_SIZE: usize = 900;
+/// Word-0 tag of a verifier-owned staging buffer (`"STAGEBUF"` LE; outside `0..255`).
+const STAGE_MAGIC: [u8; 8] = 0x5354_4147_4542_5546u64.to_le_bytes();
+const STAGE_HEADER: usize = 40; // [0..8) STAGE_MAGIC, [8..40) opener pubkey
+const OP_STAGE_OPEN: u8 = 250;
+const OP_STAGE_WRITE: u8 = 251;
+const OP_STAGE_CLOSE: u8 = 252;
+// Direct verifier-owned staging uses v1 Solana transactions (up to 4,096 B),
+// carrying 3,600 B of proof payload per packet instead of BPFLoaderUpgradeab1e's
+// 900 B legacy-decoded writes.
+const WRITE_SIZE: usize = 3_600;
 
 const DECIDER_STATE: usize = vault::VERIFIED_RECEIPT_V3_MIN_LEN;
 const _: () = assert!(ssqbdec1::PROOF_PREFIX == P_STATEMENT);
@@ -27,20 +33,53 @@ fn proof_accounts(
     payer: &Pubkey,
     verifier: &Pubkey,
     digest: &Address,
-) -> Result<(String, Pubkey, Pubkey), String> {
-    let seed = hex::encode(&digest[..16]);
-    let at = |owner| {
-        Pubkey::create_with_seed(payer, &seed, owner).map_err(|e| format!("proof account: {e:?}"))
+) -> Result<(String, String, Pubkey, Pubkey), String> {
+    // Keep staging buffer and receipt seeds disjoint since both are owned by `verifier`:
+    // `state_seed` is 32 hex chars; `buf_seed` is 31 chars starting with non-hex `'s'`.
+    let state_seed = hex::encode(&digest[..16]);
+    let buf_seed = format!("s{}", hex::encode(&digest[..15]));
+    let at = |seed: &str| {
+        Pubkey::create_with_seed(payer, seed, verifier).map_err(|e| format!("proof account: {e:?}"))
     };
-    let (buffer, state) = (at(&LOADER)?, at(verifier)?);
-    Ok((seed, buffer, state))
+    let (buffer, state) = (at(&buf_seed)?, at(&state_seed)?);
+    Ok((buf_seed, state_seed, buffer, state))
 }
 
-fn close_buffer(buffer: Pubkey, payer: &Keypair) -> Instruction {
+fn stage_open_ix(verifier: Pubkey, buffer: Pubkey, payer: &Keypair) -> Instruction {
     Instruction {
-        program_id: LOADER,
-        accounts: vec![rw(buffer), rw(payer.pubkey()), signer(payer)],
-        data: 5u32.to_le_bytes().to_vec(),
+        program_id: verifier,
+        accounts: vec![AccountMeta::new_readonly(payer.pubkey(), true), rw(buffer)],
+        data: vec![OP_STAGE_OPEN],
+    }
+}
+
+fn stage_write_ix(
+    verifier: Pubkey,
+    buffer: Pubkey,
+    payer: &Keypair,
+    offset: u32,
+    piece: &[u8],
+) -> Instruction {
+    let mut data = Vec::with_capacity(5 + piece.len());
+    data.push(OP_STAGE_WRITE);
+    data.extend_from_slice(&offset.to_le_bytes());
+    data.extend_from_slice(piece);
+    Instruction {
+        program_id: verifier,
+        accounts: vec![AccountMeta::new_readonly(payer.pubkey(), true), rw(buffer)],
+        data,
+    }
+}
+
+fn stage_close_ix(verifier: Pubkey, buffer: Pubkey, payer: &Keypair) -> Instruction {
+    Instruction {
+        program_id: verifier,
+        accounts: vec![
+            AccountMeta::new_readonly(payer.pubkey(), true),
+            rw(buffer),
+            rw(payer.pubkey()),
+        ],
+        data: vec![OP_STAGE_CLOSE],
     }
 }
 
@@ -56,18 +95,16 @@ struct Progress {
     settlement_units: u64,
 }
 
-fn loader_call(buffer: Pubkey, payer: &Keypair, data: Vec<u8>) -> Instruction {
-    Instruction {
-        program_id: LOADER,
-        accounts: vec![rw(buffer), signer(payer)],
-        data,
-    }
-}
-
-fn check_proof_buffer(b: &L1Account, payer: &Pubkey, len: usize) -> Result<(), String> {
-    if b.owner != LOADER.to_bytes()
+fn check_proof_buffer(
+    b: &L1Account,
+    verifier: &Pubkey,
+    payer: &Pubkey,
+    len: usize,
+) -> Result<(), String> {
+    if b.owner != verifier.to_bytes()
         || b.data.len() != P_STATEMENT + len
-        || b.data[5..BUFFER] != payer.to_bytes()
+        || b.data[..8] != STAGE_MAGIC
+        || b.data[8..STAGE_HEADER] != payer.to_bytes()
     {
         return Err("wrong proof buffer".into());
     }
@@ -95,22 +132,23 @@ fn proof_windows<'a>(
 impl<R: L1Rpc> VaultClient<R> {
     fn write_proof_windows(
         &self,
+        verifier: Pubkey,
         buffer: Pubkey,
         payer: &Keypair,
         bytes: &[u8],
         held: Option<&L1Account>,
     ) -> Result<(), String> {
-        // Only the loader writes commute. Wait for every window before
-        // starting another one or calling the verifier.
+        // Staging writes at disjoint offsets commute. Wait for every window
+        // before starting another one or calling the verifier.
         for mut window in proof_windows(bytes, held.map(|a| a.data.as_slice())) {
             for attempt in 0.. {
                 let hash = self.rpc.latest_blockhash()?;
                 let txs = window
                     .iter()
                     .map(|&(offset, piece)| {
-                        let data = bincode::serialize(&(1u32, (offset - BUFFER) as u32, piece))
-                            .map_err(|e| e.to_string())?;
-                        let write = loader_call(buffer, payer, data);
+                        let rel = u32::try_from(offset - P_STATEMENT)
+                            .map_err(|_| "staging offset overflow".to_string())?;
+                        let write = stage_write_ix(verifier, buffer, payer, rel, piece);
                         signed_tx(&[write], &[payer], CALL_UNITS, hash)
                     })
                     .collect::<Result<Vec<_>, String>>()?;
@@ -120,7 +158,7 @@ impl<R: L1Rpc> VaultClient<R> {
                         // Any subset can have landed, including the last
                         // piece. Never infer a prefix from a single offset.
                         let b = self.account(&buffer)?.ok_or("proof buffer disappeared")?;
-                        check_proof_buffer(&b, &payer.pubkey(), bytes.len())?;
+                        check_proof_buffer(&b, &verifier, &payer.pubkey(), bytes.len())?;
                         window.retain(|&(offset, piece)| {
                             b.data[offset..offset + piece.len()] != *piece
                         });
@@ -284,16 +322,16 @@ impl<R: L1Rpc> VaultClient<R> {
         } else {
             full
         };
-        let (seed, buffer, state) = proof_accounts(&me, &verifier, &full)?;
-        let make = |key: &Pubkey, owner: &Pubkey, len: usize| -> Result<Vec<Instruction>, String> {
+        let (buf_seed, state_seed, buffer, state) = proof_accounts(&me, &verifier, &full)?;
+        let make = |key: &Pubkey, seed: &str, owner: &Pubkey, len: usize| -> Result<Vec<Instruction>, String> {
             let missing = self
                 .rpc
                 .rent_exempt_minimum(len)?
                 .saturating_sub(self.balance(key.as_array())?);
             Ok(vec![
                 transfer(&me, key, missing),
-                allocate_with_seed(key, &me, &seed, len as u64, owner),
-                assign_with_seed(key, &me, &seed, owner),
+                allocate_with_seed(key, &me, seed, len as u64, owner),
+                assign_with_seed(key, &me, seed, owner),
             ])
         };
         let step = |first| -> Result<u8, String> {
@@ -328,22 +366,22 @@ impl<R: L1Rpc> VaultClient<R> {
         let stage = || -> Result<(), String> {
             let held = self
                 .account(&buffer)?
-                .filter(|a| a.owner == LOADER.to_bytes());
+                .filter(|a| a.owner == verifier.to_bytes());
             if let Some(b) = &held {
-                check_proof_buffer(b, &me, bytes.len())?;
+                check_proof_buffer(b, &verifier, &me, bytes.len())?;
             } else {
-                let mut init = make(&buffer, &LOADER, P_STATEMENT + bytes.len())?;
-                init.push(loader_call(buffer, payer, 0u32.to_le_bytes().to_vec()));
+                let mut init = make(&buffer, &buf_seed, &verifier, P_STATEMENT + bytes.len())?;
+                init.push(stage_open_ix(verifier, buffer, payer));
                 self.send(&init, &[payer], HEAVY_UNITS)?;
             }
-            self.write_proof_windows(buffer, payer, bytes, held.as_ref())
+            self.write_proof_windows(verifier, buffer, payer, bytes, held.as_ref())
         };
         let verify = |mut next: u8, one_crank: bool| -> Result<bool, Unlanded> {
             for _ in 0..=u8::MAX {
                 let mut all = vec![];
                 let mut accounts = vec![ro(buffer), rw(state)];
                 if next == 0 {
-                    all = make(&state, &verifier, state_size).map_err(Unlanded::Unanswered)?;
+                    all = make(&state, &state_seed, &verifier, state_size).map_err(Unlanded::Unanswered)?;
                     accounts.push(AccountMeta::new_readonly(me, true));
                 }
                 // LastProof stores the next instruction byte. SSQBDEC1 and SSQBWIR1 use
@@ -408,20 +446,22 @@ impl<R: L1Rpc> VaultClient<R> {
             Ok(a.filter(|a| a.owner == owner).map(|a| a.data))
         };
         let unstage = || -> Result<bool, String> {
-            let Some(d) = header(buffer, LOADER.to_bytes(), BUFFER)? else {
+            let Some(d) = header(buffer, verifier.to_bytes(), STAGE_HEADER)? else {
                 return Ok(false);
             };
-            if d.len() != BUFFER || d[5..37] != me.to_bytes() {
+            if d.len() != STAGE_HEADER || d[..8] != STAGE_MAGIC || d[8..STAGE_HEADER] != me.to_bytes() {
                 return Err("wrong proof buffer".into());
             }
-            self.send(&[close_buffer(buffer, payer)], &[payer], CALL_UNITS)?;
+            self.send(&[stage_close_ix(verifier, buffer, payer)], &[payer], CALL_UNITS)?;
             Ok(true)
         };
         let refund = || -> Result<bool, String> {
             let Some(d) = header(state, verifier.to_bytes(), 136)? else {
                 return Ok(false);
             };
-            if d.len() != 136 || d[8..40] != circuit || d[40..72] != buffer.to_bytes() || d[72..104] != digest || d[104..136] != me.to_bytes() {
+            // Bind refund to (buffer, digest, me) without requiring d[8..40] == circuit so a
+            // wrong-circuit proof rejected by step(false) still recovers its own state rent.
+            if d.len() != 136 || d[40..72] != buffer.to_bytes() || d[72..104] != digest || d[104..136] != me.to_bytes() {
                 return Err("cannot refund another proof's verifier account".into());
             }
             self.close_receipt_of(receipt, verifier)?;
@@ -526,13 +566,13 @@ impl<R: L1Rpc> VaultClient<R> {
             return Err("invalid SSQBDEC1 payload for this vault".into());
         }
         let verifier = self.settings()?.programs.decider.into();
-        let (_, buffer, state) = proof_accounts(&payer.pubkey(), &verifier, &sha256(bytes))?;
+        let (_, _, buffer, state) = proof_accounts(&payer.pubkey(), &verifier, &sha256(bytes))?;
         let mut instructions = vec![];
         if self
             .account(&buffer)?
-            .is_some_and(|a| a.owner == LOADER.to_bytes())
+            .is_some_and(|a| a.owner == verifier.to_bytes() && a.data.starts_with(&STAGE_MAGIC))
         {
-            instructions.push(close_buffer(buffer, payer));
+            instructions.push(stage_close_ix(verifier, buffer, payer));
         }
         if self
             .account(&state)?
@@ -635,13 +675,13 @@ mod tests {
                 held[offset..offset + piece.len()].copy_from_slice(piece);
             }
         }
-        assert_eq!(sizes, [256, 256, 256, 256, 142]);
+        assert_eq!(sizes, [256, 36]);
         assert_eq!(&held[P_STATEMENT..], bytes);
         assert!(proof_windows(&bytes, Some(&held)).next().is_none());
         let holes = [
             P_STATEMENT,
             P_STATEMENT + 256 * WRITE_SIZE,
-            P_STATEMENT + 1165 * WRITE_SIZE,
+            P_STATEMENT + 291 * WRITE_SIZE,
         ];
         for offset in holes {
             held[offset] ^= 1;
@@ -691,7 +731,7 @@ mod tests {
             let hash = *txs[0].message.recent_blockhash();
             for tx in txs {
                 assert_eq!(*tx.message.recent_blockhash(), hash);
-                assert!(encode_transaction(tx).unwrap().len() <= LEGACY_BYTES);
+                assert!(encode_transaction(tx).unwrap().len() <= 4_096);
             }
             let mut windows = self.windows.lock().unwrap();
             assert!(windows.iter().all(|&(_, previous)| previous != hash));
@@ -802,5 +842,127 @@ mod tests {
         assert_eq!(windows.len(), writes.div_ceil(PIECES_AT_ONCE) + 2);
         drop(windows);
         retry.close_receipt(resumed).unwrap();
+
+        // Adversarial staging and receipt-separation checks on the live emitted sBPF verifier.
+        let verifier = Pubkey::new_from_array(m.custody.as_ref().unwrap().decider);
+        let payer = client.payer().unwrap();
+        let stranger = Keypair::new_from_array([0x5a; 32]);
+        client.rpc.airdrop(&stranger.pubkey().to_bytes(), 5_000_000_000).unwrap();
+
+        // 1. Open a fresh staging buffer and verify header magic + opener binding.
+        let digest = sha256(&bytes);
+        let (buf_seed, _state_seed, buffer, _state) =
+            proof_accounts(&payer.pubkey(), &verifier, &digest).unwrap();
+        let space = (P_STATEMENT + bytes.len()) as u64;
+        let rent = client.rpc.rent_exempt_minimum(space as usize).unwrap();
+        let create = [
+            allocate_with_seed(&buffer, &payer.pubkey(), &buf_seed, space, &verifier),
+            assign_with_seed(&buffer, &payer.pubkey(), &buf_seed, &verifier),
+            transfer(&payer.pubkey(), &buffer, rent),
+            stage_open_ix(verifier, buffer, payer),
+        ];
+        client.send(&create, &[payer], CALL_UNITS).unwrap();
+        let opened = client.account(&buffer).unwrap().unwrap();
+        assert_eq!(&opened.data[..8], &STAGE_MAGIC);
+        assert_eq!(&opened.data[8..STAGE_HEADER], payer.pubkey().as_ref());
+
+        // 2. Re-opening an already-tagged staging buffer must fail.
+        let reopen = stage_open_ix(verifier, buffer, payer);
+        assert!(client.send(&[reopen], &[payer], CALL_UNITS).is_err());
+
+        // 3. A full 3,600-byte write produces a valid v1 transaction <= 4,096 bytes.
+        let chunk = &bytes[..WRITE_SIZE.min(bytes.len())];
+        let hash = client.rpc.latest_blockhash().unwrap();
+        let write_ix = stage_write_ix(verifier, buffer, payer, 0, chunk);
+        let write_tx = signed_tx(&[write_ix.clone()], &[payer], CALL_UNITS, hash).unwrap();
+        assert!(matches!(write_tx.message, VersionedMessage::V1(_)));
+        let packet_len = encode_transaction(&write_tx).unwrap().len();
+        assert!(packet_len <= 4_096, "v1 staging packet {packet_len} > 4096");
+        client.rpc.submit(&write_tx).unwrap();
+        let after_write = client.account(&buffer).unwrap().unwrap();
+        assert_eq!(&after_write.data[P_STATEMENT..P_STATEMENT + chunk.len()], chunk);
+
+        // 4. Stranger cannot write to or close payer's staging buffer.
+        let bad_write = stage_write_ix(verifier, buffer, &stranger, 0, &[0xff; 16]);
+        assert!(client.send(&[bad_write], &[&stranger], CALL_UNITS).is_err());
+        let bad_close = stage_close_ix(verifier, buffer, &stranger);
+        assert!(client.send(&[bad_close], &[&stranger], CALL_UNITS).is_err());
+        assert_eq!(client.account(&buffer).unwrap().unwrap().data, after_write.data);
+
+        // 4b. A genuinely foreign-owned writable account (owned by System, not the verifier)
+        // must be refused by STAGE_OPEN, STAGE_WRITE, and STAGE_CLOSE.
+        let foreign_seed = "foreignbuf012345678901234567890";
+        let foreign_buf = Pubkey::create_with_seed(&payer.pubkey(), foreign_seed, &SYSTEM).unwrap();
+        let create_foreign = [
+            allocate_with_seed(&foreign_buf, &payer.pubkey(), foreign_seed, space, &SYSTEM),
+            transfer(&payer.pubkey(), &foreign_buf, rent),
+        ];
+        client.send(&create_foreign, &[payer], CALL_UNITS).unwrap();
+        assert!(client.send(&[stage_open_ix(verifier, foreign_buf, payer)], &[payer], CALL_UNITS).is_err());
+        assert!(client.send(&[stage_write_ix(verifier, foreign_buf, payer, 0, &[0xbb; 16])], &[payer], CALL_UNITS).is_err());
+        assert!(client.send(&[stage_close_ix(verifier, foreign_buf, payer)], &[payer], CALL_UNITS).is_err());
+
+        // 5. Out-of-bounds offset and u32::MAX wrap-around writes must be refused.
+        let oob_write = stage_write_ix(verifier, buffer, payer, bytes.len() as u32, &[1]);
+        assert!(client.send(&[oob_write], &[payer], CALL_UNITS).is_err());
+        let wrap_write = stage_write_ix(verifier, buffer, payer, u32::MAX, &[1, 2, 3, 4]);
+        assert!(client.send(&[wrap_write], &[payer], CALL_UNITS).is_err());
+        assert_eq!(client.account(&buffer).unwrap().unwrap().data, after_write.data);
+
+        // 6. Receipt CLOSE (opcode 2) and verify cranks (opcodes 0 and 1) must refuse a
+        // STAGE_MAGIC buffer as state even when acct 0 is a distinct account with >= 64 bytes.
+        let close_as_receipt = Instruction {
+            program_id: verifier,
+            accounts: vec![
+                AccountMeta::new_readonly(payer.pubkey(), true),
+                rw(buffer),
+                rw(payer.pubkey()),
+            ],
+            data: vec![2],
+        };
+        assert!(client.send(&[close_as_receipt], &[payer], CALL_UNITS).is_err());
+        let other_seed = "otherproof012345678901234567890";
+        let other_buf = Pubkey::create_with_seed(&payer.pubkey(), other_seed, &verifier).unwrap();
+        let create_other = [
+            allocate_with_seed(&other_buf, &payer.pubkey(), other_seed, space, &verifier),
+            assign_with_seed(&other_buf, &payer.pubkey(), other_seed, &verifier),
+            transfer(&payer.pubkey(), &other_buf, rent),
+            stage_open_ix(verifier, other_buf, payer),
+        ];
+        client.send(&create_other, &[payer], CALL_UNITS).unwrap();
+        for op in [0u8, 1u8] {
+            let mut accounts = vec![AccountMeta::new_readonly(other_buf, false), rw(buffer)];
+            if op == 0 {
+                accounts.push(AccountMeta::new_readonly(payer.pubkey(), true));
+            }
+            let crank_into_stage = Instruction {
+                program_id: verifier,
+                accounts,
+                data: vec![op],
+            };
+            assert!(
+                client.send(&[crank_into_stage], &[payer], HEAVY_UNITS).is_err(),
+                "verify crank {op} must refuse STAGE_MAGIC buffer as state"
+            );
+        }
+        client.send(&[stage_close_ix(verifier, other_buf, payer)], &[payer], CALL_UNITS).unwrap();
+        assert!(client.account(&other_buf).unwrap().is_none());
+        assert_eq!(client.account(&buffer).unwrap().unwrap().data, after_write.data);
+
+        // 7. Close the staging buffer cleanly, verify rent reclaimed, then obtain a real receipt
+        // and confirm STAGE_WRITE / STAGE_CLOSE / STAGE_OPEN all refuse a checked receipt.
+        let close_buf = stage_close_ix(verifier, buffer, payer);
+        client.send(&[close_buf], &[payer], CALL_UNITS).unwrap();
+        assert!(client.account(&buffer).unwrap().is_none());
+
+        let live_receipt = client.verify_external(&bytes, size, false).unwrap();
+        let rcpt_key: Pubkey = live_receipt.into();
+        let rcpt_before = client.account(&rcpt_key).unwrap().unwrap();
+        assert_eq!(u64_at(&rcpt_before.data, 0).unwrap(), CHECKED);
+        assert!(client.send(&[stage_open_ix(verifier, rcpt_key, payer)], &[payer], CALL_UNITS).is_err());
+        assert!(client.send(&[stage_write_ix(verifier, rcpt_key, payer, 0, &[0xaa; 8])], &[payer], CALL_UNITS).is_err());
+        assert!(client.send(&[stage_close_ix(verifier, rcpt_key, payer)], &[payer], CALL_UNITS).is_err());
+        assert_eq!(client.account(&rcpt_key).unwrap().unwrap().data, rcpt_before.data);
+        client.close_receipt(live_receipt).unwrap();
     }
 }

@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Decider.Stage
 import SolanaLift.Decider.Program
 
 /-! `solana-lift-decider OUT.so` writes the Direct Lean sBPF Root Binary Decider (`SolanaLift.Decider`)

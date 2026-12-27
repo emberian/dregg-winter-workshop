@@ -5,6 +5,7 @@ import SolanaLift.Asm.TableCheck
 import SolanaLift.Asm.Back
 import SolanaLift.Asm.Machine
 import SolanaLift.LastProof.Machine
+import SolanaLift.LastProof.Verifier
 
 /-!
 # `SolanaLift.Decider.WiredProgram` — Direct Lean sBPF v3 Sparse-Wired `GF(2^192)` `MosaicPCS` Verifier
@@ -916,24 +917,29 @@ def wMainCode : Code :=
         addi r9 8, lsh r0 3, mov r1 fp, add r1 r0, ld64 r1 r1 (acctOff 0)]),
       .ops [st64 r8 0 r1, addi r8 8, addi r7 (-1)]])
       ⟨.ne, r7, .imm 0⟩,
-    .ops [mov r8 r9, ld64 r0 r8 0],
-    wRequire ⟨.eq, r0, .imm 1⟩,
+    .ops [mov r8 r9, ld64 r3 r8 0],
+    wRequire ⟨.gt, r3, .imm 0⟩,
+    wRequire ⟨.lt, r3, .imm 65536⟩,
     .ops [wld8 r7 r8 8],
-    wRequire ⟨.gt, r7, .imm 0⟩,
-    wRequire ⟨.lt, r7, .imm 4⟩,
     .ops [ld64 r9 fp (acctOff 1), ld64 r1 fp (acctOff 0)],
     wRequire ⟨.ne, r9, .reg r1⟩,
     writable r9,
-    .ops [ld64 r0 r9 80],
-    wRequire ⟨.eq, r0, .imm (Int32.ofNat stateAccountBytes)⟩,
-    .ops [addi r9 88],
-    four (fun i => .seq (.ops [ld64 r0 r9 (wi16 (8 * i) - 48), ld64 r1 r8 (wi16 (9 + 8 * i))])
+    .ops [mov r4 r8, addi r4 8, add r4 r3, addi r9 88],
+    four (fun i => .seq (.ops [ld64 r0 r9 (wi16 (8 * i) - 48), ld64 r1 r4 (wi16 (8 * i))])
       (wRequire ⟨.eq, r0, .reg r1⟩)),
+    .unless ⟨.ge, r7, .imm (Int32.ofNat SolanaLift.LastProof.opStageOpen)⟩ (.all [
+      wRequire ⟨.eq, r3, .imm 1⟩,
+      wRequire ⟨.gt, r7, .imm 0⟩,
+      wRequire ⟨.lt, r7, .imm 4⟩,
+      .ops [ld64 r0 r9 (-8)],
+      wRequire ⟨.eq, r0, .imm (Int32.ofNat stateAccountBytes)⟩]),
+    .unless ⟨.lt, r7, .imm (Int32.ofNat SolanaLift.LastProof.opStageOpen)⟩
+      (wRequire ⟨.lt, r7, .imm (Int32.ofNat (SolanaLift.LastProof.opStageClose + 1))⟩),
     .ops [st64 fp calledOff r7, st64 fp stateDataOff r9]]
 
   let closeBranch : Code := .unless ⟨.ne, r7, .imm 2⟩ (.all [
     wRequire ⟨.eq, r6, .imm 3⟩,
-    .ops [ld64 r0 r9 0], wRequire ⟨.ne, r0, .imm 0⟩,
+    .ops [ld64 r0 r9 0], wRequire ⟨.ne, r0, .imm 0⟩, wRequire ⟨.lt, r0, .imm 256⟩,
     .ops [ld64 r2 fp (acctOff 0)], signer r2,
     four (fun i => .seq (.ops [ld64 r0 r2 (wi16 (8 + 8 * i)), ld64 r1 r9 (wi16 (104 + 8 * i))])
       (wRequire ⟨.eq, r0, .reg r1⟩)),
@@ -1014,6 +1020,7 @@ def wMainCode : Code :=
 
   .seq parseInput <|
   .seq closeBranch <|
+  .seq (SolanaLift.LastProof.stageDispatch (acctOff 0) (acctOff 2)) <|
   .unless ⟨.eq, r7, .imm 2⟩ <|
   .seq checkProofCfg <|
   .all [

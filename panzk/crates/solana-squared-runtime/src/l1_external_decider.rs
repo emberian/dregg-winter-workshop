@@ -61,8 +61,8 @@ fn account(l: &InMemoryLiteSvmL1, key: Address) -> L1Account {
 fn receipt(l: &InMemoryLiteSvmL1, at: Address, proof: &[u8], key: Address) {
     let a = account(l, at);
     let payer = l.payer().unwrap().pubkey();
-    let seed = hex::encode(&sha256(proof)[..16]);
-    let buffer = Pubkey::create_with_seed(&payer, &seed, &LOADER).unwrap();
+    let verifier = Pubkey::new_from_array(l.settings().unwrap().programs.decider);
+    let (_, _, buffer, _) = proof_accounts(&payer, &verifier, &sha256(proof)).unwrap();
     assert!(l.account(&buffer).unwrap().is_none());
     assert_eq!(a.owner, l.settings().unwrap().programs.decider);
     assert_eq!(a.data.len(), 448);
@@ -162,7 +162,7 @@ fn calls(l: &InMemoryLiteSvmL1, id: &Address) -> Vec<u8> {
         .collect()
 }
 
-fn four_cranks_and_close(l: &InMemoryLiteSvmL1, id: &Address, start: usize) {
+fn four_cranks_and_close(l: &InMemoryLiteSvmL1, id: &Address, start: usize, proof_len: usize) {
     let calls: Vec<_> = l
         .rpc
         .spent(id)
@@ -170,8 +170,28 @@ fn four_cranks_and_close(l: &InMemoryLiteSvmL1, id: &Address, start: usize) {
         .flat_map(|tx| tx.ops)
         .skip(start)
         .collect();
-    assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [1, 3, 3, 3, 2]);
-    eprintln!("SSQBDEC1 opcodes and compute units {calls:?}");
+    let verify: Vec<_> = calls
+        .iter()
+        .copied()
+        .filter(|&(op, _)| op < OP_STAGE_OPEN)
+        .collect();
+    let stage: Vec<_> = calls
+        .iter()
+        .copied()
+        .filter(|&(op, _)| op >= OP_STAGE_OPEN)
+        .collect();
+    assert_eq!(verify.iter().map(|c| c.0).collect::<Vec<_>>(), [1, 3, 3, 3, 2]);
+    let expected_writes = proof_len.div_ceil(WRITE_SIZE);
+    assert_eq!(stage.iter().filter(|&&(op, _)| op == OP_STAGE_OPEN).count(), 1);
+    assert_eq!(stage.iter().filter(|&&(op, _)| op == OP_STAGE_WRITE).count(), expected_writes);
+    assert_eq!(stage.iter().filter(|&&(op, _)| op == OP_STAGE_CLOSE).count(), 1);
+    let stage_cu: u64 = stage.iter().map(|&(_, cu)| cu).sum();
+    let verify_cu: u64 = verify.iter().map(|&(_, cu)| cu).sum();
+    eprintln!(
+        "SSQBDEC1 measured (LiteSVM, {proof_len} B, WRITE_SIZE={WRITE_SIZE}): stage_txs={} ({expected_writes} writes, {stage_cu} CU), verify_ops={verify:?} ({verify_cu} CU), total_verifier_txs={}",
+        stage.len(),
+        calls.len()
+    );
 }
 
 // Lose one reply either before or after the indicated instruction runs.
@@ -237,7 +257,7 @@ fn restart_at_every_phase(
     let before = funds(l);
     let payer = l.payer().unwrap().pubkey();
     let verifier = Pubkey::new_from_array(l.settings().unwrap().programs.decider);
-    let (_, buffer, state) = proof_accounts(&payer, &verifier, &sha256(proof)).unwrap();
+    let (_, _, buffer, state) = proof_accounts(&payer, &verifier, &sha256(proof)).unwrap();
     let cut = |program, opcode, after| {
         let rpc = Arc::new(Cut { inner: l.rpc.clone(), program, opcode, after, confirmed: false });
         let fresh = VaultClient::new(rpc, m, l.payer.clone(), None).unwrap();
@@ -254,19 +274,22 @@ fn restart_at_every_phase(
     l.airdrop(rival_payer.as_array(), 5_000_000_000).unwrap();
     let rival = VaultClient::new(l.rpc.clone(), m, Some(rival_key), None).unwrap();
     let rival_before = funds(&rival);
-    let (_, rival_buffer, rival_state) = proof_accounts(&rival_payer, &verifier, &sha256(proof)).unwrap();
+    let (_, _, rival_buffer, rival_state) = proof_accounts(&rival_payer, &verifier, &sha256(proof)).unwrap();
     assert_eq!(rival.crank_decider(proof, false).unwrap(), (rival_state.to_bytes(), false));
     assert_eq!(funds(&rival) + held(rival_buffer) + held(rival_state), rival_before);
 
-    cut(LOADER, 0, false);
+    // A live verifier-owned staging buffer tagged with STAGE_MAGIC must never pass vault_node.so's OP_SETTLE.
+    refused_settle(l, rival_buffer.to_bytes(), 307);
+
+    cut(verifier, OP_STAGE_OPEN, false);
     assert_eq!(funds(l), before);
     assert!(l.account(&buffer).unwrap().is_none());
-    cut(LOADER, 0, true);
+    cut(verifier, OP_STAGE_OPEN, true);
     assert_eq!(funds(l) + held(buffer), before);
     assert!(l.account(&state).unwrap().is_none());
-    cut(LOADER, 1, false);
+    cut(verifier, OP_STAGE_WRITE, false);
     assert_eq!(funds(l) + held(buffer), before);
-    cut(LOADER, 1, true);
+    cut(verifier, OP_STAGE_WRITE, true);
     assert_eq!(funds(l) + held(buffer), before);
     for (opcode, phase) in [(1, 3), (3, 4), (3, 5), (3, CHECKED)] {
         let staged = l.account(&state).unwrap();
@@ -276,9 +299,9 @@ fn restart_at_every_phase(
         assert_eq!(u64_at(&account(l, state.to_bytes()).data, 0).unwrap(), phase);
         assert_eq!(funds(l) + held(buffer) + held(state), before);
     }
-    cut(LOADER, 5, false);
+    cut(verifier, OP_STAGE_CLOSE, false);
     assert_eq!(funds(l) + held(buffer) + held(state), before);
-    cut(LOADER, 5, true);
+    cut(verifier, OP_STAGE_CLOSE, true);
     assert!(l.account(&buffer).unwrap().is_none());
     assert_eq!(funds(l) + held(state), before);
     let vault = l.program_id.into();
@@ -325,7 +348,11 @@ fn restart_at_every_phase(
     assert_eq!(funds(&rival), rival_before);
     assert!(l.account(&rival_buffer).unwrap().is_none());
     assert!(l.account(&rival_state).unwrap().is_none());
-    assert_eq!(calls(l, verifier.as_array()), [1, 1, 3, 3, 3, 2, 2]);
+    let verify_ops: Vec<u8> = calls(l, verifier.as_array())
+        .into_iter()
+        .filter(|&op| op < OP_STAGE_OPEN)
+        .collect();
+    assert_eq!(verify_ops, [1, 1, 3, 3, 3, 2, 2]);
     assert_eq!(calls(l, &l.program_id), [1, 2, 2, 2, 3]);
     assert_eq!(funds(l) + held(out), before);
 }
@@ -355,7 +382,7 @@ fn noncurrent_header(l: &InMemoryLiteSvmL1, circuit: &Circuit) {
         }
         let frame = other.frame(l.vault_address, [0x71; 32], &leaves, other.total, other.tip, None, None).unwrap();
         let bytes = l.prove_decider_settlement(&frame, circuit, &witness(&frame.bytes())).unwrap();
-        let (_, buffer, state) = proof_accounts(&payer, &verifier, &sha256(&bytes)).unwrap();
+        let (_, _, buffer, state) = proof_accounts(&payer, &verifier, &sha256(&bytes)).unwrap();
         assert_eq!(l.crank_decider(&bytes, false).unwrap(), (state.to_bytes(), false));
         let header = Header {
             instance: l.vault_address,
@@ -576,7 +603,7 @@ fn exercise_decider(scenario: Scenario) {
     });
     let fresh = VaultClient::new(rpc, m, l.payer.clone(), None).unwrap();
     assert_eq!(fresh.verify_and_settle(&frame, &proof, DECIDER_STATE).unwrap(), 0);
-    four_cranks_and_close(&l, &p.decider, start);
+    four_cranks_and_close(&l, &p.decider, start, proof.len());
     assert!(l.account(&at.into()).unwrap().is_none());
     let out = l
         .account(&l.record(vault::OUTBOX_V3_SEED, 0))
@@ -626,7 +653,7 @@ fn exercise_decider(scenario: Scenario) {
     assert!(l.escape_frozen(at, None).is_err());
     assert_eq!(l.balance(&recipient).unwrap(), balance + ESCAPE);
     l.close_receipt(at).unwrap();
-    four_cranks_and_close(&l, &p.decider, start);
+    four_cranks_and_close(&l, &p.decider, start, proof.len());
     assert!(l.account(&at.into()).unwrap().is_none());
     let nullifier = l.pda(&[b"SSQESCAP", &v, &item.escape_item_id]);
     let rent = l.account(&nullifier).unwrap().unwrap().lamports;

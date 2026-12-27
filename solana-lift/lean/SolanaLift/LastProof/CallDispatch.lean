@@ -189,10 +189,11 @@ private theorem parser_shape {name : List UInt64} {used : Nat} {parts : List (Co
     {last parse close setup : Code} (shape : inCalls name statementBytes used parts last false =
       .seq parse (.seq close (.unless ⟨.eq, r7, .imm 2⟩ (.seq setup (.seq callHash (callParts name parts last))))) ) :
     parse.keepsFp = true ∧ dropSeq 16 parse = .ops [st64 fp (-8) r7, st64 fp (-16) r9] ∧
-    (∃ body, close = .unless ⟨.ne, r7, .imm 2⟩ body) ∧ setup = hashSetup := by
-  unfold inCalls at shape
+    (∃ body stageBody, close = .seq (.unless ⟨.ne, r7, .imm 2⟩ body)
+      (.unless ⟨.lt, r7, .imm (Int32.ofNat opStageOpen)⟩ stageBody)) ∧ setup = hashSetup := by
+  unfold inCalls stageDispatch at shape
   cases shape
-  exact ⟨rfl, rfl, ⟨_, rfl⟩, rfl⟩
+  exact ⟨rfl, rfl, ⟨_, _, rfl⟩, rfl⟩
 
 /-- The parser saves r7 before saving the state pointer in the preceding slot. -/
 theorem called_after_store {fs : List Code} {d n i : Nat} {s t : St}
@@ -246,22 +247,23 @@ private theorem called_hash {fs : List Code} {d n i : Nat} {s t : St}
   simp only [UInt64.reduceToNat] at low ⊢
   omega
 
-/-- Once the runtime input has selected a non-closing instruction number in r7,
+/-- Once the runtime input has selected a non-closing, non-staging instruction number in r7,
 the emitted parser itself saves it. The two setup stores and the 32-byte digest
 write cannot cover that slot. -/
 theorem parserFrame_of_number {fs : List Code} {name : List UInt64} {used : Nat}
     {parts : List (Code × Nat)} {last : Code} {i : Nat} {s : St} (ctx : Ctx 65 s)
-    (fit : callByte i < 2^31)
+    (fit : callByte i < opStageOpen)
     (number : ∀ parse rest, inCalls name statementBytes used parts last false = .seq parse rest →
       ∀ d a x, Exec fs d parse s a x → x.reg r7 = adr (callByte i)) :
     ParserFrame fs name used parts last i s := by
   intro parse close setup shape d a b x y px cx
   have reg := number _ _ shape d a x px
-  obtain ⟨fp_, stores, ⟨closeBody, rfl⟩, rfl⟩ := parser_shape shape
+  obtain ⟨fp_, stores, ⟨closeBody, stageBody, rfl⟩, rfl⟩ := parser_shape shape
   have saved := exec_dropSeq px 16
   rw [stores] at saved
   obtain ⟨_, _, write⟩ := saved
   have called := called_after_store write reg
+  have fit31 : callByte i < 2^31 := by unfold opStageOpen at fit; omega
   have other : x.reg r7 ≠ 2 := by
     intro eq
     rw [reg] at eq
@@ -270,10 +272,18 @@ theorem parserFrame_of_number {fs : List Code} {name : List UInt64} {used : Nat}
     change callByte i = 2 at bad
     unfold callByte at bad
     split at bad <;> omega
-  have skip : Cond.holds ⟨.ne, r7, .imm 2⟩ x = true := by
+  obtain ⟨x₁, _, _, cx1, cx2, -⟩ := exec_seq cx
+  have skip1 : Cond.holds ⟨.ne, r7, .imm 2⟩ x = true := by
     change (x.reg r7 != 2) = true
     simp [other]
-  have same := ((exec_unless cx).resolve_right (fun enter => by rw [skip] at enter; simp at enter)).2
+  have same1 := ((exec_unless cx1).resolve_right (fun enter => by rw [skip1] at enter; simp at enter)).2
+  subst x₁
+  have skip2 : Cond.holds ⟨.lt, r7, .imm (Int32.ofNat opStageOpen)⟩ x = true := by
+    simp only [Cond.holds, Src.val, evalJcc64, reg, sext_ofNat (by decide : opStageOpen < 2^31)]
+    change decide (adr (callByte i) < adr opStageOpen) = true
+    rw [decide_eq_true_iff, UInt64.lt_iff_toNat_lt, toNat_adr (by omega), toNat_adr (by decide)]
+    exact fit
+  have same2 := ((exec_unless cx2).resolve_right (fun enter => by rw [skip2] at enter; simp at enter)).2
   subst y
   constructor
   · change (x.reg r7 == 2) = false

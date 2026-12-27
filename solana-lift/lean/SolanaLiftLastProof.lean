@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.LastProof.Stage
 import SolanaLift.LastProof.Wired
 import SolanaLift.LastProof.Cap
 

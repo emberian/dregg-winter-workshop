@@ -139,9 +139,25 @@ fn a_custody_batch_settles_by_the_proof_of_its_own_run() {
     assert_eq!(l.vault_data().unwrap(), before, "the vault has not moved");
 
     // The vault settles by the receipt, and the tokens leave by the tree.
+    let decider_id = m.custody.as_ref().unwrap().decider;
+    let payer_pk = l.payer().unwrap().pubkey();
+    let spent_before = l.rpc.spent(&decider_id).len();
+    let fees_before = l.rpc.fees_paid(&payer_pk);
     let units = l.verify_and_settle(&frame, &proof, state).unwrap();
-    let ran: Vec<_> = l.rpc.spent(&m.custody.as_ref().unwrap().decider).into_iter().flat_map(|tx| tx.ops).collect();
-    eprintln!("the verifier's calls and units {ran:?}, the settlement {units}");
+    let fees_used = l.rpc.fees_paid(&payer_pk) - fees_before;
+    let ran_txs: Vec<_> = l.rpc.spent(&decider_id).into_iter().skip(spent_before).collect();
+    let ran: Vec<_> = ran_txs.iter().flat_map(|tx| tx.ops.iter().copied()).collect();
+    let stage_writes = ran.iter().filter(|&&(op, _)| op == OP_STAGE_WRITE).count();
+    let stage_cu: u64 = ran.iter().filter(|&&(op, _)| op >= OP_STAGE_OPEN).map(|&(_, cu)| cu).sum();
+    let verify_cu: u64 = ran.iter().filter(|&&(op, _)| op < OP_STAGE_OPEN).map(|&(_, cu)| cu).sum();
+    let total_txs = ran_txs.len() + 1; // verifier txs + 1 OP_SETTLE tx
+    let total_cu = stage_cu + verify_cu + units;
+    eprintln!(
+        "Custody 1-batch LastProof measured (LiteSVM, {} B, WRITE_SIZE={WRITE_SIZE}): total_txs={total_txs} (stage_writes={stage_writes}, verifier_txs={}, settle_txs=1), stage_cu={stage_cu}, verify_cu={verify_cu}, settle_cu={units}, total_cu={total_cu}, fees_lamports={fees_used}; ops={ran:?}",
+        proof.len(),
+        ran_txs.len(),
+    );
+    assert_eq!(stage_writes, proof.len().div_ceil(WRITE_SIZE));
     let head = l.head().unwrap();
     assert_eq!((head.state, head.consumed, head.batch, head.reserve), (post, 2, 1, LAMPORTS));
     l.claim_exit(0, &exits, 0, Some(source)).unwrap();

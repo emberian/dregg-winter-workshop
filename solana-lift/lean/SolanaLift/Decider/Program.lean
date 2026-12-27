@@ -548,7 +548,77 @@ def verifyCrankBatchCode (batchReg : Reg) : Code :=
       .ops [addi r6 (Int32.ofNat queryEntryBytes), addi r8 (-1)]])
       ⟨.ne, r8, .imm 0⟩]
 
-/-! ## Entrypoint: Account Parsing, 4-Crank State Machine (`1 -> 3 -> 3 -> 3`) & Close (`2`) -/
+/-! ## Direct Proof Staging (`STAGE_OPEN = 250`, `STAGE_WRITE = 251`, `STAGE_CLOSE = 252`) -/
+
+/-- Tag at word 0 of a verifier-owned proof staging buffer (`"STAGEBUF"` LE).
+Outside `0..255`, so a staging buffer is never a fresh state (`0`), an in-flight crank (`3, 4, 5`),
+or a checked receipt (`2`). -/
+def stageMagic : UInt64 := 0x5354414745425546
+def opStageOpen : Nat := 250
+def opStageWrite : Nat := 251
+def opStageClose : Nat := 252
+
+def ld32 (d s : Reg) (o : Int16) : Insn := .ldx .b4 d s o
+
+/-- `STAGE_OPEN` (`250`): 2 accounts `[opener (signer), buffer (writable, decider-owned)]`, 1-byte ix data. -/
+def stageOpenCode : Code :=
+  let four (f : Nat → Code) : Code := .all ((List.range 4).map f)
+  .all [
+    require ⟨.eq, r6, .imm 2⟩,
+    require ⟨.eq, r3, .imm 1⟩,
+    .ops [ld64 r0 r9 (-8)], require ⟨.gt, r0, .imm 64⟩,
+    .ops [ld64 r0 r9 0], require ⟨.eq, r0, .imm 0⟩,
+    .ops [const r0 stageMagic, st64 r9 0 r0],
+    four fun i => .ops [ld64 r0 r2 (i16 (8 + 8 * i)), st64 r9 (i16 (8 + 8 * i)) r0],
+    .ops [movi r0 0, st64 r9 40 r0, st64 r9 48 r0, st64 r9 56 r0] ]
+
+/-- `STAGE_WRITE` (`251`): 2 accounts `[opener (signer), buffer (writable, decider-owned)]`,
+ix data `[251, off_u32_le (4B), chunk...]` (`5 < ix_len < 65536`).
+Requires `buffer[0..8) == stageMagic`, `buffer[8..40) == opener`, and `64 + off + len ≤ buffer.data_len`;
+writes only `[64 + off .. 64 + off + len)` without touching `[0..64)`. -/
+def stageWriteCode : Code :=
+  let four (f : Nat → Code) : Code := .all ((List.range 4).map f)
+  let is (at_ i : Nat) : Code := .seq (.ops [ld64 r1 r9 (i16 (at_ + 8 * i))]) (require ⟨.eq, r0, .reg r1⟩)
+  .all [
+    require ⟨.eq, r6, .imm 2⟩,
+    require ⟨.gt, r3, .imm 5⟩,
+    .ops [ld64 r0 r9 0, const r1 stageMagic], require ⟨.eq, r0, .reg r1⟩,
+    four fun i => .seq (.ops [ld64 r0 r2 (i16 (8 + 8 * i))]) (is 8 i),
+    .ops [ld32 r4 r8 9, mov r5 r3, addi r5 (-5), mov r1 r4, addi r1 64, add r1 r5, ld64 r0 r9 (-8)],
+    require ⟨.le, r1, .reg r0⟩,
+    .ops [mov r1 r9, addi r1 64, add r1 r4, mov r2 r8, addi r2 13, mov r3 r5],
+    callMemcpy ]
+
+/-- `STAGE_CLOSE` (`252`): 3 accounts `[opener (signer), buffer (writable, decider-owned), recipient (writable)]`,
+1-byte ix data. Requires `buffer[0..8) == stageMagic` and `buffer[8..40) == opener`; drains lamports and zeroes data. -/
+def stageCloseCode (acct2Off : Int16) : Code :=
+  let four (f : Nat → Code) : Code := .all ((List.range 4).map f)
+  let is (at_ i : Nat) : Code := .seq (.ops [ld64 r1 r9 (i16 (at_ + 8 * i))]) (require ⟨.eq, r0, .reg r1⟩)
+  let writable (a : Reg) : Code := .seq (.ops [ld8 r0 a 2]) (require ⟨.eq, r0, .imm 1⟩)
+  .all [
+    require ⟨.eq, r6, .imm 3⟩,
+    require ⟨.eq, r3, .imm 1⟩,
+    .ops [ld64 r0 r9 0, const r1 stageMagic], require ⟨.eq, r0, .reg r1⟩,
+    four fun i => .seq (.ops [ld64 r0 r2 (i16 (8 + 8 * i))]) (is 8 i),
+    .ops [ld64 r3 fp acct2Off, mov r0 r9, addi r0 (-88)],
+    require ⟨.ne, r3, .reg r0⟩, writable r3,
+    .ops [ld64 r0 r3 72, ld64 r1 r9 (-16), add r0 r1, st64 r3 72 r0,
+          movi r0 0, st64 r9 (-16) r0,
+          mov r1 r9, movi r2 0, ld64 r3 r9 (-8)],
+    callMemset ]
+
+/-- Staging dispatcher for `r7 ∈ {250, 251, 252}`. Finishes with `r7 := 2` so verification is skipped. -/
+def stageDispatch (acct0Off acct2Off : Int16) : Code :=
+  let signer (a : Reg) : Code := .seq (.ops [ld8 r0 a 1]) (require ⟨.eq, r0, .imm 1⟩)
+  .unless ⟨.lt, r7, .imm (Int32.ofNat opStageOpen)⟩ (.all [
+    .ops [ld64 r2 fp acct0Off], signer r2,
+    .ops [ld64 r0 r9 (-8)], require ⟨.ge, r0, .imm 64⟩,
+    .unless ⟨.ne, r7, .imm (Int32.ofNat opStageOpen)⟩ stageOpenCode,
+    .unless ⟨.ne, r7, .imm (Int32.ofNat opStageWrite)⟩ stageWriteCode,
+    .unless ⟨.ne, r7, .imm (Int32.ofNat opStageClose)⟩ (stageCloseCode acct2Off),
+    .ops [movi r7 2] ])
+
+/-! ## Entrypoint: Account Parsing, 4-Crank State Machine (`1 -> 3 -> 3 -> 3`), Close (`2`) & Staging (`250..252`) -/
 
 def mainCode : Code :=
   let four (f : Nat → Code) : Code := .all ((List.range 4).map f)
@@ -559,8 +629,8 @@ def mainCode : Code :=
   let signer (a : Reg) : Code := .seq (.ops [ld8 r0 a 1]) (require ⟨.eq, r0, .imm 1⟩)
   let writable (a : Reg) : Code := .seq (.ops [ld8 r0 a 2]) (require ⟨.eq, r0, .imm 1⟩)
 
-  -- 1. Parse 2 or 3 serialized Solana accounts + 1-byte ix data (`callByte ∈ {1, 2, 3}`),
-  --    validate `acct 1` writable, distinct from `acct 0`, `data_len == 448`, `owner == program_id`.
+  -- 1. Parse 2 or 3 serialized Solana accounts + ix data (`callByte ∈ {1, 2, 3}` or staging `250..252`),
+  --    validate `acct 1` writable, distinct from `acct 0`, `owner == program_id`.
   let parseInput : Code := .all [
     .ops [const r9 (.ofNat inputBase), ld64 r6 r9 0],
     require ⟨.gt, r6, .imm 1⟩,
@@ -574,25 +644,30 @@ def mainCode : Code :=
         addi r9 8, lsh r0 3, mov r1 fp, add r1 r0, ld64 r1 r1 (acctOff 0)]),
       .ops [st64 r8 0 r1, addi r8 8, addi r7 (-1)]])
       ⟨.ne, r7, .imm 0⟩,
-    .ops [mov r8 r9, ld64 r0 r8 0],
-    require ⟨.eq, r0, .imm 1⟩,
+    .ops [mov r8 r9, ld64 r3 r8 0],
+    require ⟨.gt, r3, .imm 0⟩,
+    require ⟨.lt, r3, .imm 65536⟩,
     .ops [ld8 r7 r8 8],
-    require ⟨.gt, r7, .imm 0⟩,
-    require ⟨.lt, r7, .imm 4⟩,
     .ops [ld64 r9 fp (acctOff 1), ld64 r1 fp (acctOff 0)],
     require ⟨.ne, r9, .reg r1⟩,
     writable r9,
-    .ops [ld64 r0 r9 80],
-    require ⟨.eq, r0, .imm (Int32.ofNat stateAccountBytes)⟩,
-    .ops [addi r9 88],
-    four (fun i => .seq (.ops [ld64 r0 r9 (i16 (8 * i) - 48), ld64 r1 r8 (i16 (9 + 8 * i))])
+    .ops [mov r4 r8, addi r4 8, add r4 r3, addi r9 88],
+    four (fun i => .seq (.ops [ld64 r0 r9 (i16 (8 * i) - 48), ld64 r1 r4 (i16 (8 * i))])
       (require ⟨.eq, r0, .reg r1⟩)),
+    .unless ⟨.ge, r7, .imm (Int32.ofNat opStageOpen)⟩ (.all [
+      require ⟨.eq, r3, .imm 1⟩,
+      require ⟨.gt, r7, .imm 0⟩,
+      require ⟨.lt, r7, .imm 4⟩,
+      .ops [ld64 r0 r9 (-8)],
+      require ⟨.eq, r0, .imm (Int32.ofNat stateAccountBytes)⟩]),
+    .unless ⟨.lt, r7, .imm (Int32.ofNat opStageOpen)⟩ (require ⟨.lt, r7, .imm (Int32.ofNat (opStageClose + 1))⟩),
     .ops [st64 fp calledOff r7, st64 fp stateDataOff r9]]
 
-  -- 2. Call 2: Close state account (3 accounts: opener signer, state writable, recipient writable)
+  -- 2. Call 2: Close state account (3 accounts: opener signer, state writable, recipient writable).
+  --    `status < 256` rejects any staging buffer (`stageMagic ≥ 256`).
   let closeBranch : Code := .unless ⟨.ne, r7, .imm 2⟩ (.all [
     require ⟨.eq, r6, .imm 3⟩,
-    .ops [ld64 r0 r9 0], require ⟨.ne, r0, .imm 0⟩,
+    .ops [ld64 r0 r9 0], require ⟨.ne, r0, .imm 0⟩, require ⟨.lt, r0, .imm 256⟩,
     .ops [ld64 r2 fp (acctOff 0)], signer r2,
     four (fun i => .seq (.ops [ld64 r0 r2 (i16 (8 + 8 * i)), ld64 r1 r9 (i16 (104 + 8 * i))])
       (require ⟨.eq, r0, .reg r1⟩)),
@@ -671,6 +746,7 @@ def mainCode : Code :=
 
   .seq parseInput <|
   .seq closeBranch <|
+  .seq (stageDispatch (acctOff 0) (acctOff 2)) <|
   .unless ⟨.eq, r7, .imm 2⟩ <|
   .seq checkProofAndHash <|
   .all [

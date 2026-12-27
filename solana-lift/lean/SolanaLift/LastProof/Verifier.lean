@@ -708,6 +708,73 @@ def callFill : Code := .ops [.callSyscall 0x3770fb22]
 /-- The byte of data that calls part `i` of the check: `0`, `1`, `3`, `4`, … -/
 def callByte (i : Nat) : Nat := if i < 2 then i else i + 1
 
+/-- Tag written to word 0 of a verifier-owned proof staging buffer (`"STAGEBUF"` LE).
+Outside `0..255`, so a staging buffer is never a fresh state (`0`), an in-flight crank
+(`1, 3, 4, ...`), or a checked receipt (`2`). -/
+def stageMagic : UInt64 := 0x5354414745425546
+/-- Direct verifier-owned proof staging opcodes (`250..252`), disjoint from check/close opcodes (`0..249`). -/
+def opStageOpen : Nat := 250
+def opStageWrite : Nat := 251
+def opStageClose : Nat := 252
+
+/-- `STAGE_OPEN` (`250`): 2 accounts `[opener (signer), buffer (writable, verifier-owned)]`, 1-byte ix data.
+Requires `buffer.data_len > 64` and `buffer[0..8) == 0`; writes `stageMagic` at `[0..8)` and `opener` at `[8..40)`. -/
+def stageOpenCode : Code :=
+  let four (f : Nat → Code) : Code := .all ((List.range 4).map f)
+  .all [
+    require ⟨.eq, r6, .imm 2⟩,
+    require ⟨.eq, r3, .imm 1⟩,
+    .ops [ld64 r0 r9 (-8)], require ⟨.gt, r0, .imm 64⟩,
+    .ops [ld64 r0 r9 0], require ⟨.eq, r0, .imm 0⟩,
+    .ops [const r0 stageMagic, st64 r9 0 r0],
+    four fun i => .ops [ld64 r0 r2 (i16 (8 + 8 * i)), st64 r9 (i16 (8 + 8 * i)) r0],
+    .ops [movi r0 0, st64 r9 40 r0, st64 r9 48 r0, st64 r9 56 r0] ]
+
+/-- `STAGE_WRITE` (`251`): 2 accounts `[opener (signer), buffer (writable, verifier-owned)]`,
+ix data `[251, off_u32_le (4B), chunk...]` (`5 < ix_len < 65536`).
+Requires `buffer[0..8) == stageMagic`, `buffer[8..40) == opener`, and unsigned `64 + off + chunk.len ≤ buffer.data_len`;
+copies `chunk` into `buffer[64 + off .. 64 + off + chunk.len)` without touching header `[0..64)`. -/
+def stageWriteCode : Code :=
+  let four (f : Nat → Code) : Code := .all ((List.range 4).map f)
+  let is (at_ i : Nat) : Code := .seq [ld64 r1 r9 (i16 (at_ + 8 * i))] (require ⟨.eq, r0, .reg r1⟩)
+  .all [
+    require ⟨.eq, r6, .imm 2⟩,
+    require ⟨.gt, r3, .imm 5⟩,
+    .ops [ld64 r0 r9 0, const r1 stageMagic], require ⟨.eq, r0, .reg r1⟩,
+    four fun i => .seq [ld64 r0 r2 (i16 (8 + 8 * i))] (is 8 i),
+    .ops [ld32 r4 r8 9, mov r5 r3, addi r5 (-5), mov r1 r4, addi r1 64, add r1 r5, ld64 r0 r9 (-8)],
+    require ⟨.le, r1, .reg r0⟩,
+    .ops [mov r1 r9, addi r1 64, add r1 r4, mov r2 r8, addi r2 13, mov r3 r5],
+    callCopy ]
+
+/-- `STAGE_CLOSE` (`252`): 3 accounts `[opener (signer), buffer (writable, verifier-owned), recipient (writable)]`,
+1-byte ix data. Requires `buffer[0..8) == stageMagic`, `buffer[8..40) == opener`, `recipient ≠ buffer`;
+drains lamports to `recipient` and zeroes the entire buffer data. -/
+def stageCloseCode (acct2Off : Int16) : Code :=
+  let four (f : Nat → Code) : Code := .all ((List.range 4).map f)
+  let is (at_ i : Nat) : Code := .seq [ld64 r1 r9 (i16 (at_ + 8 * i))] (require ⟨.eq, r0, .reg r1⟩)
+  let writable (a : Reg) : Code := .seq [ld8 r0 a 2] (require ⟨.eq, r0, .imm 1⟩)
+  .all [
+    require ⟨.eq, r6, .imm 3⟩,
+    require ⟨.eq, r3, .imm 1⟩,
+    .ops [ld64 r0 r9 0, const r1 stageMagic], require ⟨.eq, r0, .reg r1⟩,
+    four fun i => .seq [ld64 r0 r2 (i16 (8 + 8 * i))] (is 8 i),
+    .ops [ld64 r3 fp acct2Off, mov r0 r9, addi r0 (-88)], require ⟨.ne, r3, .reg r0⟩, writable r3,
+    .ops [ld64 r0 r3 72, ld64 r1 r9 (-16), add r0 r1, st64 r3 72 r0, movi r0 0, st64 r9 (-16) r0,
+      mov r1 r9, movi r2 0, ld64 r3 r9 (-8)],
+    callFill ]
+
+/-- Staging dispatcher for `r7 ∈ {250, 251, 252}`. Always finishes with `r7 := 2` so verification is skipped. -/
+def stageDispatch (acct0Off acct2Off : Int16) : Code :=
+  let signer (a : Reg) : Code := .seq [ld8 r0 a 1] (require ⟨.eq, r0, .imm 1⟩)
+  .unless ⟨.lt, r7, .imm (Int32.ofNat opStageOpen)⟩ <| .all [
+    .ops [ld64 r2 fp acct0Off], signer r2,
+    .ops [ld64 r0 r9 (-8)], require ⟨.ge, r0, .imm 64⟩,
+    .unless ⟨.ne, r7, .imm (Int32.ofNat opStageOpen)⟩ stageOpenCode,
+    .unless ⟨.ne, r7, .imm (Int32.ofNat opStageWrite)⟩ stageWriteCode,
+    .unless ⟨.ne, r7, .imm (Int32.ofNat opStageClose)⟩ (stageCloseCode acct2Off),
+    .ops [movi r7 2] ]
+
 /-- The check in parts, each a call of the program, and the call that closes the account between them. `parts` is every part but the last, each with
 the bytes of the heap in use at its end, and `last` the last one: a part keeps nothing for the next but those bytes. The statement is `said`
 bytes, a multiple of 8, and `used` is the most of the heap that is kept.
@@ -780,20 +847,27 @@ def inCalls (name : List UInt64) (said used : Nat) (parts : List (Code × Nat)) 
           .unless ⟨.eq, r0, .imm 255⟩ [addi r9 8, lsh r0 3, mov r1 fp, add r1 r0, ld64 r1 r1 (account 0)],
           .ops [st64 r8 0 r1, addi r8 8, addi r7 (-1)] ])
         ⟨.ne, r7, .imm 0⟩,
-      -- `r8` the length of the instruction's data, `r7` which call, `r9` the state account, then its data
-      .ops [mov r8 r9, ld64 r0 r8 0], require ⟨.eq, r0, .imm 1⟩,
-      .ops [ld8 r7 r8 8], require ⟨.lt, r7, .imm (Int32.ofNat (max 3 (callByte parts.length + 1)))⟩,
+      -- `r8` the length of the instruction's data, `r3` that length, `r7` which call, `r9` the state/buffer account, then its data
+      .ops [mov r8 r9, ld64 r3 r8 0], require ⟨.gt, r3, .imm 0⟩, require ⟨.lt, r3, .imm 65536⟩,
+      .ops [ld8 r7 r8 8],
       .ops [ld64 r9 fp (account 1), ld64 r1 fp (account 0)], require ⟨.ne, r9, .reg r1⟩, writable r9,
-      .ops [ld64 r0 r9 80], require ⟨.eq, r0, .imm (Int32.ofNat (stateBytes said used))⟩,
-      .ops [addi r9 88],
-      four fun i => .seq [ld64 r0 r9 (i16 (8 * i) - 48), ld64 r1 r8 (i16 (9 + 8 * i))] (require ⟨.eq, r0, .reg r1⟩),
+      .ops [mov r4 r8, addi r4 8, add r4 r3, addi r9 88],
+      four fun i => .seq [ld64 r0 r9 (i16 (8 * i) - 48), ld64 r1 r4 (i16 (8 * i))] (require ⟨.eq, r0, .reg r1⟩),
+      .unless ⟨.ge, r7, .imm (Int32.ofNat opStageOpen)⟩ (.all [
+        require ⟨.eq, r3, .imm 1⟩,
+        require ⟨.lt, r7, .imm (Int32.ofNat (max 3 (callByte parts.length + 1)))⟩,
+        .ops [ld64 r0 r9 (-8)], require ⟨.eq, r0, .imm (Int32.ofNat (stateBytes said used))⟩,
+        .unless ⟨.eq, r7, .imm 2⟩ (.seq [ld64 r1 fp (account 0), ld64 r0 r1 80] (require ⟨.ge, r0, .imm 64⟩)) ]),
+      .unless ⟨.lt, r7, .imm (Int32.ofNat opStageOpen)⟩ (require ⟨.lt, r7, .imm (Int32.ofNat (opStageClose + 1))⟩),
       .ops [st64 fp called r7, st64 fp stateData r9] ]) <|
-  .seq (.unless ⟨.ne, r7, .imm 2⟩ <| .all
-    [ accounts 3, .ops [ld64 r0 r9 0], require ⟨.ne, r0, .imm 0⟩,
-      .ops [ld64 r2 fp (account 0)], signer r2, four fun i => .seq [ld64 r0 r2 (i16 (8 + 8 * i))] (is 104 i),
-      .ops [ld64 r3 fp (account 2), mov r0 r9, addi r0 (-88)], require ⟨.ne, r3, .reg r0⟩, writable r3,
-      .ops [ld64 r0 r3 72, ld64 r1 r9 (-16), add r0 r1, st64 r3 72 r0, movi r0 0, st64 r9 (-16) r0,
-        mov r1 r9, movi r2 0, movi r3 (Int32.ofNat (stateBytes said used))], callFill ]) <|
+  .seq (.seq
+    (.unless ⟨.ne, r7, .imm 2⟩ <| .all
+      [ accounts 3, .ops [ld64 r0 r9 0], require ⟨.ne, r0, .imm 0⟩, require ⟨.lt, r0, .imm 256⟩,
+        .ops [ld64 r2 fp (account 0)], signer r2, four fun i => .seq [ld64 r0 r2 (i16 (8 + 8 * i))] (is 104 i),
+        .ops [ld64 r3 fp (account 2), mov r0 r9, addi r0 (-88)], require ⟨.ne, r3, .reg r0⟩, writable r3,
+        .ops [ld64 r0 r3 72, ld64 r1 r9 (-16), add r0 r1, st64 r3 72 r0, movi r0 0, st64 r9 (-16) r0,
+          mov r1 r9, movi r2 0, movi r3 (Int32.ofNat (stateBytes said used))], callFill ])
+    (stageDispatch (account 0) (account 2))) <|
   .unless ⟨.eq, r7, .imm 2⟩ <|
   .seq (.ops [const r0 (.ofNat statementAt), st64 fp (-64) r0, const r1 (.ofNat accountData), ld64 r0 r1 (-8), addi r0 (-64), st64 fp (-56) r0,
     mov r1 fp, addi r1 (-64), movi r2 1, mov r3 fp, addi r3 (-48)]) <| .seq callHash <|
