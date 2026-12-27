@@ -920,6 +920,18 @@ fn account_kept(kept: &Path, address: &[u8; 32], state: &[u8]) -> Result<Value, 
     ))
 }
 
+/// Wait until the follower that is asked has seen that the vault is frozen. It has batches that Solana never settled, and answers by the last of them until it has looked. One that does not say so in time is
+/// asked all the same: what it shows opens in the vault's state, or it does not.
+pub(crate) fn sees_the_end(m: &NetworkManifest) {
+    for _ in 0..40 {
+        let waits = ask(&format!("{}/status", base(&m.light_client_url)), None, LOOK).is_ok_and(|v| v["role"] == "follower" && v["vault"]["frozen"] != true);
+        if !waits {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 fn account(m: &NetworkManifest, address: &[u8; 32]) -> Result<Value, String> {
     let key = hex::encode(&wide(&key_of(address))[..32]);
     ask(&format!("{}/light/account/{key}", base(&m.light_client_url)), None, LOOK)
@@ -1326,6 +1338,9 @@ fn escape(
     if !vault.frozen {
         return Err("the vault is not frozen: leave by an exit".into());
     }
+    if kept.is_none() && state.is_none() {
+        sees_the_end(&m);
+    }
     if !way.is_empty() {
         return escape_below(&m, &l1, &vault, address, to, signer_key, one_time_key, way, state);
     }
@@ -1439,6 +1454,7 @@ fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>, peers
             Ok(format!("a note of {} lamports paid ({units} units)", o.note.amount))
         })
     }
+    sees_the_end(&m);
     let (history, s, record) = light_notes(&m, &pool)?;
     let mine = history.unspent(&keys, &s, pool.shielded.asset);
     if mine.is_empty() {

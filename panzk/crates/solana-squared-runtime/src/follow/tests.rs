@@ -268,10 +268,14 @@ fn a_follower_of_producers_has_what_solana_settles_last() {
         let f = w.follower(&[server(w.honest())]);
         assert_eq!(f.sees(&w.vault(2, 0, 2)), 4);
         assert!(f.lock().agreed == 2 && f.lock().behind().is_none());
+        assert!(!f.alone());
         f.lock().sources.iter_mut().for_each(|s| s.url = "http://127.0.0.1:9".into());
+        f.go_on();
+        assert!(f.alone(), "it asks Solana sooner now");
         let frozen = L1VaultSnapshot { frozen: true, ..w.vault(last, 0, 1) };
         let whole = |f: &Shared| {
             assert_eq!(f.sees(&frozen), last as u64);
+            assert!(!f.alone(), "the vault has come to its end");
             let f = f.lock();
             assert!(f.agreed == last as u64 && f.behind().is_none() && f.at.ledger.commitment()[..] == frozen.state[..]);
             // As `escape` opens it.
@@ -419,4 +423,31 @@ fn a_silent_server_is_asked_last() {
     f.catch_up().unwrap();
     assert_eq!(f.lock().at.next, 4);
     assert_eq!(f.order()[0].0, 1);
+}
+
+/// Whoever leaves a frozen vault waits for the follower that has not seen the end yet, and for no other server.
+#[test]
+fn who_leaves_waits_until_the_follower_has_seen_the_end() {
+    let asked = |says: Vec<&'static str>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut m = World::new(&[]).m;
+        m.light_client_url = format!("http://{}", listener.local_addr().unwrap());
+        let n = Arc::new(Mutex::new(0));
+        let count = n.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let _ = s.read(&mut [0; 1 << 12]);
+                let mut n = count.lock().unwrap();
+                let body = says[(*n).min(says.len() - 1)];
+                *n += 1;
+                let _ = write!(s, "HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        crate::ops::sees_the_end(&m);
+        *n.lock().unwrap()
+    };
+    let (goes_on, ended) = (r#"{"ok":{"role":"follower","vault":{"frozen":false}}}"#, r#"{"ok":{"role":"follower","vault":{"frozen":true}}}"#);
+    assert_eq!(asked(vec![goes_on, goes_on, ended]), 3);
+    assert_eq!(asked(vec![ended]), 1);
+    assert_eq!(asked(vec![r#"{"ok":{"role":"light-client","vault":{"frozen":false}}}"#]), 1);
 }

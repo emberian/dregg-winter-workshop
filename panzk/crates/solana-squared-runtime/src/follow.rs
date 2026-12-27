@@ -792,6 +792,12 @@ impl Shared {
         }
     }
 
+    /// Whether no server gives anything any more, of a vault that goes on as far as is known here.
+    fn alone(&self) -> bool {
+        let f = self.lock();
+        f.l1.as_ref().is_none_or(|(l, _)| !l.frozen) && f.sources.iter().all(|s| s.silent)
+    }
+
     /// Look at Solana, and then for what is new.
     fn look(&self, l1: &SolanaRpcL1Client) {
         match l1.observe_vault() {
@@ -934,6 +940,10 @@ pub fn run(o: &Options) -> Result<(), String> {
                     std::thread::sleep(left.min(NEXT));
                     if asked.elapsed() < every {
                         looks.go_on();
+                    }
+                    // The network may be gone, and its vault freeze in a batch before the last one here. Whoever leaves then is shown the ledger of that one as soon as this has seen it.
+                    if asked.elapsed() >= 2 * NEXT && looks.alone() {
+                        break;
                     }
                 }
             }
