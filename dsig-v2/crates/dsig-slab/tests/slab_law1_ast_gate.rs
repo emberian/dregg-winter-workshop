@@ -683,6 +683,8 @@ const INCLUDE_MACRO_MAX_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-solana-wire/src/slab.rs", 1),
     ("panzk/crates/panzk-ledger/src/lib.rs", 1),
     ("panzk/crates/panzk-ledger/src/solana_squared/bounty_hunter_tests.rs", 1),
+    // `rollup_anchor.rs`, beside it and scanned where it stands: one verifier of rollup anchors as text, for the ledger and a guest.
+    ("panzk/crates/panzk-ledger/src/solana_squared/l2_rollup_finality.rs", 1),
     ("panzk/crates/solana-squared-node/src/lib.rs", 4),
     ("panzk/crates/solana-squared-rehearsal/src/rehearse/mod.rs", 1),
     ("panzk/crates/solana-squared-runtime/src/l1_tests.rs", 1),
