@@ -111,3 +111,23 @@ macro_rules! entry {
         }
     };
 }
+
+pub mod kv_sdk;
+pub mod timelock;
+
+/// Entry point for a registered K-slot KV guest. The book enforces the exact
+/// input and output byte lengths, including the signed context and deltas.
+pub fn kv_contract<const K: usize>(
+    apply: fn(&kv_sdk::ContractCtx, &mut kv_sdk::KvStore<'_>) -> Result<(), kv_sdk::Error>,
+) -> usize {
+    use kv_sdk::*;
+    let mut rows = [[0; ROW]; K];
+    let mut place = [0; CONTEXT];
+    if read(rows.as_flattened_mut()) != K * ROW || read(&mut place) != CONTEXT { return 1; }
+    let ctx = ContractCtx::decode(&place);
+    let Ok(mut db) = KvStore::open(&mut rows) else { return 2 };
+    if apply(&ctx, &mut db).is_err() { return 3; }
+    write_digest_tail(rows.as_flattened(), K * ROW * 8);
+    write_digest_tail(&ctx.gains(), 16);
+    0
+}
