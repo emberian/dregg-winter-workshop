@@ -66,6 +66,10 @@ struct Journey {
 
 /// How long a node may be gone that starts again.
 const GONE: Duration = Duration::from_secs(30);
+/// How long the half of a pair of orders whose other half a stranger's met is offered by itself. Where nobody else trades nothing meets it, and its owner takes the note back.
+const ALONE: Duration = Duration::from_secs(120);
+/// An order that went out: its change and its nullifier, what opens it, and the record of what it is paid.
+type Offered = ([u8; 32], [u8; 32], KeeperFillCap, Value);
 /// For how many slots after the next one a payment's signature is good. A batch is a slot, and batches follow one another where somebody always waits: what took a while to sign, or
 /// waited at the door, is still taken, and with the one-time key that signed it.
 const GOOD_FOR: u64 = 64;
@@ -705,6 +709,19 @@ impl Journey {
         Ok((body, left.commitment(), nf, cap))
     }
 
+    /// The owner of the order with the nullifier `nf` among `went`, which a batch cleared by the state `clearing`, settles it: what it sent.
+    fn settle_own_order(&self, pool_env: &PoolEnv, scope: &[u8; 32], went: &[Offered], nf: &[u8; 32], clearing: &Value) -> Result<Value, String> {
+        let (_, _, cap, payout) = went.iter().find(|x| x.1 == *nf).ok_or("an order that was met and never went out")?;
+        let escrow = crate::flow_claim::escrow_of(pool_env, cap);
+        let clear = crate::flow_claim::cleared_at(clearing, &escrow).ok_or("a cleared order whose escrow does not wait")?;
+        let body = crate::flow_claim::settlement(pool_env, scope, cap, payout, &clear, self.m.bin_profile())?;
+        self.until("an owner's settlement of its order", || match self.ask("/flow-settle", Some(&body)) {
+            Ok(_) => Ok(Some(())),
+            Err(e) => Ok(crate::flow_claim::cleared_at(&self.ask("/state", None)?, &escrow).is_none().then_some(())).and_then(|done| if done.is_some() { Ok(done) } else { Err(e) }),
+        })?;
+        Ok(body)
+    }
+
     /// Submit two crossing confidential `FlowCurveOrder`s (`buyer` using the note shielded from L1 + `seller` using USD),
     /// have each owner settle its own once the batch has cleared both, verify that each finds its 2-output `DRGPOOL5` note pair, that the nullifiers enter
     /// the oblivious buckets, and that the clearing batch settles on L1.
@@ -747,7 +764,9 @@ impl Journey {
         let (mut bought, mut sold) = (None, None);
         // The change and the nullifier of each order that went out, bought and sold: the node may have met one and been gone before it said so. Then the change is among the notes, and the order is not offered
         // again.
-        let mut offered: [Vec<([u8; 32], [u8; 32], KeeperFillCap, Value)>; 2] = [vec![], vec![]];
+        let mut offered: [Vec<Offered>; 2] = [vec![], vec![]];
+        // Since when one of the two is met and the other is not, and the note that its owner took back then.
+        let (mut alone, mut back) = (None, None);
         self.until("both flow orders to be met", || {
             self.certified()?;
             let state = self.ask("/state", None)?;
@@ -757,7 +776,7 @@ impl Journey {
                     *done = went.iter().find(|x| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(x.0)))).map(|x| (Value::Null, x.0, x.1));
                 }
             }
-            if bought.is_some() && sold.is_some() {
+            if bought.is_some() && sold.is_some() || back.is_some_and(|cm: [u8; 32]| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(cm)))) {
                 return Ok(Some(()));
             }
             let slot = num(&state["slot"])?;
@@ -769,13 +788,17 @@ impl Journey {
                 .rfind(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount >= sell_collateral)
                 .ok_or("seller USD note from /faucet not found or too small for 1 lot")?;
             let mut made_new = false;
+            let gives_up = bought.is_some() != sold.is_some() && alone.get_or_insert_with(Instant::now).elapsed() >= ALONE;
             for (who, (at, owned), asset, wants) in [(&mut *buyer, &buy_owned, NATIVE, bought.is_none()), (&mut seller, &sell_owned, pool_env.amm.asset, sold.is_none())] {
-                if wants && crate::flow_claim::was_in_a_sum(&state, &scope, owned, *at) {
+                if wants && (gives_up || crate::flow_claim::was_in_a_sum(&state, &scope, owned, *at)) {
                     let (spending, record) = crate::flow_claim::renewal(&scope, (owned, *at), asset, &tree, &who.next_payee())?;
                     let spend = spending.prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1()).map_err(|e| format!("a renewal: {e:?}"))?;
                     self.ask("/renew", Some(&json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_record_json(&record) })))?;
                     if asset == NATIVE {
                         buyer_note_cm = record.cm;
+                    }
+                    if gives_up {
+                        back = Some(record.cm);
                     }
                     made_new = true;
                 }
@@ -806,25 +829,34 @@ impl Journey {
                 None => Ok((bought.is_some() && sold.is_some()).then_some(())),
             }
         })?;
-        let ((bought, buy_change_cm, buy_nf), (sold, _, sell_nf)) = bought.zip(sold).ok_or("orders that were met and are gone")?;
-        self.certified()?;
+        let last = self.certified()?.0;
         let clearing = self.ask("/state", None)?;
+        let ((bought, buy_change_cm, buy_nf), (sold, _, sell_nf)) = match (bought, sold) {
+            (Some(b), Some(s)) => (b, s),
+            (b, s) => {
+                let (went, side, (answer, _, nf)) = match (b, s) {
+                    (Some(b), _) => (&offered[0], "buy", b),
+                    (_, Some(s)) => (&offered[1], "sell", s),
+                    _ => return Err("orders that were met and are gone".into()),
+                };
+                if !pool_env.shielded.on_l1() {
+                    self.settle_own_order(pool_env, &scope, went, &nf, &clearing)?;
+                }
+                self.say(format_args!("the order to {side} was met by a stranger's, and nobody traded with the other for {} s: its note is taken back", ALONE.as_secs()));
+                let seq = last.checked_sub(1).ok_or("no batch")?;
+                self.until("L1 to settle what was done", || Ok((self.l1.observe_vault()?.seq > seq).then_some(())))?;
+                return Ok((seq, answer.get("clearing_tick").map(num).transpose()?));
+            }
+        };
         // Nobody else can open either order, so each owner settles its own, a batch or a year later. Whoever's answer was lost finds it settled.
         let of = |v: &Value| v.as_str().map(String::from);
         let mut seller_has = [of(&sold["money"]), of(&sold["goods"])];
         if !pool_env.shielded.on_l1() {
             for (i, (went, nf)) in offered.iter().zip([&buy_nf, &sell_nf]).enumerate() {
-                let (_, _, cap, payout) = went.iter().find(|x| x.1 == *nf).ok_or("an order that was met and never went out")?;
-                let escrow = crate::flow_claim::escrow_of(pool_env, cap);
-                let clear = crate::flow_claim::cleared_at(&clearing, &escrow).ok_or("a cleared order whose escrow does not wait")?;
-                let body = crate::flow_claim::settlement(pool_env, &scope, cap, payout, &clear, self.m.bin_profile())?;
+                let body = self.settle_own_order(pool_env, &scope, went, nf, &clearing)?;
                 if i == 1 {
                     seller_has = [of(&body["moneyRecord"]["commitment"]), of(&body["goodsRecord"]["commitment"])];
                 }
-                self.until("an owner's settlement of its order", || match self.ask("/flow-settle", Some(&body)) {
-                    Ok(_) => Ok(Some(())),
-                    Err(e) => Ok(crate::flow_claim::cleared_at(&self.ask("/state", None)?, &escrow).is_none().then_some(())).and_then(|done| if done.is_some() { Ok(done) } else { Err(e) }),
-                })?;
             }
             self.certified()?;
         }
