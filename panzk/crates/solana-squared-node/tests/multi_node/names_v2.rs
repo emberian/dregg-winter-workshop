@@ -2,6 +2,8 @@
 //! Independent HTTP seats follow the same certified ledger from their own
 //! WALs. Disposable keys on a local network only.
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use panzk_zkvm::zktls_oracle::tests::session::{profile_get, profile_pins};
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem1024::MlKem1024DecapsKey;
 use oblivious_naming::silent_preonboard::*;
@@ -209,7 +211,6 @@ fn multi_seat_directory_graduation_and_recovery() {
     let mint = RateIssuer::new([52; 32]);
     let scope = solana_squared_node::names::Names::scope(&n.inst);
     let auth = n.key("authority.key");
-    let notary = user(83);
     let tag = Tag::new(
         Kind::OwnChain,
         Slot {
@@ -274,11 +275,11 @@ fn multi_seat_directory_graduation_and_recovery() {
     let params = committee.public;
     let setup = Setup {
         authority: pk(&auth),
-        web_notaries: Some(directory::WebNotaries {
-            threshold: 2, keys: [pk(&notary), pk(&user(86)), pk(&user(87))].to_vec(),
+        lease: None,
+        web: Some(directory::WebPolicy {
+            threshold: 2, relay_hashes: profile_pins().iter().map(hex::encode).collect(),
+            public_profile_roots: None, earliest: 1_765_151_700, latest: 1_765_152_300,
         }),
-        notary: pk(&notary),
-        fact_notary: hex::encode(signing_key(84).verifying_key().encode()),
         threshold: 2,
         schedules,
         toprf_key_commit: hex::encode(params.key_commit()),
@@ -297,14 +298,30 @@ fn multi_seat_directory_graduation_and_recovery() {
     });
     let global = NameLocator::GlobalHandle { handle: "alice".into() };
     let owner = principal(7);
-    let keys = s.keys(&s.pins(), &global, 1);
+    // This committee fixture has no V3 fee inbox. Check that distinct
+    // HTTP quorums agree on the global capability. The paid registration
+    // itself runs against the Lean vault in the node's shared_vault test.
+    let first = s.keys(&s.pins(), &global, 1);
+    let second = s.keys(&s.pins(), &global, 2);
+    let proof = first.global.unwrap().authorize(&[3; 50]);
+    assert!(GlobalToken::verify(s.params.key_commit(), &second.name_key, &[3; 50], &proof));
+    assert!(!GlobalToken::verify(s.params.key_commit(), &second.name_key, &[4; 50], &proof));
+    let profile = NameLocator::WebAttested { origin: "api.oracle.example".into(), handle: "alice".into() };
+    let keys = s.keys(&s.pins(), &profile, 5);
     let record = LivingPrincipalRecord {
         record_seq: 1,
         principal_pin: owner_pin(&owner),
-        edge_label: None,
-        slots: vec![],
+        edge_label: Some("alice".into()),
+        slots: vec![oblivious_naming::living::RoutedCapSlot::ShieldedPay {
+            mlkem1024_ek_digest: [12; 32], fmd_detect_tag: [13; 32], pool_home: [14; 32],
+        }],
     };
-    let raw = seal_living_record(&keys.k_enc, &scope, &keys.name_key, 2, 0, 1_000_000, &record, [8; 24]).unwrap();
+    let raw = seal_living_record(&keys.k_enc, &scope, &keys.name_key, 3, 0, 0, &record, [8; 24]).unwrap();
+    let challenge = directory::web_challenge(&directory::locator_message(&scope, s.params.key_commit(), &raw).unwrap());
+    let evidence = directory::WebProof {
+        origin: "api.oracle.example".into(), handle: "alice".into(), tag: hex::encode(keys.web_tag.unwrap()),
+        transcript: B64.encode(profile_get("/.well-known/dregg/alice.json", &challenge).to_wire_bytes()),
+    };
     let op = Op::Register {
         record: hex::encode(&raw),
         signature: owner_sig(
@@ -312,17 +329,14 @@ fn multi_seat_directory_graduation_and_recovery() {
             &registration_message(&scope, &raw, None),
             directory::OWNER_CONTEXT,
         ),
-        attestation: Some(sig(
-            &notary,
-            &directory::locator_message(&scope, s.params.key_commit(), &raw).unwrap(),
-        )),
+        attestation: Some(serde_json::to_string(&evidence).unwrap()),
     };
     s.submit(op);
-    assert_eq!(s.read(&global, 2), record);
+    assert_eq!(s.read(&profile, 6), record);
     let policy =
-        SilentPreOnboardPolicy::new(WebOrigin::BlueskyPds("bsky.network".into()), "bob-aurora", [85; 32]).unwrap();
+        SilentPreOnboardPolicy::new(WebOrigin::Domain("api.oracle.example".into()), "bob-aurora", [85; 32]).unwrap();
     let web = NameLocator::WebAttested {
-        origin: "bsky.network".into(),
+        origin: "api.oracle.example".into(),
         handle: "bob-aurora".into(),
     };
     let escrow = SilentPreOnboardEscrow::new(tag, 2, policy.claim_policy_commit(), members).unwrap();
@@ -376,14 +390,18 @@ fn multi_seat_directory_graduation_and_recovery() {
         nf,
         ct_da_digest: anchor.ct_da_digest,
         note_cm: anchor.drgpool5_note_cm,
-        fact_signature: hex::encode(attest(84, PREONBOARD_FACT_TAG, &req.zk_witness.notary_fact_digest)),
+        policy_salt: policy.sender_salt,
         fact: req.zk_witness.notary_fact_digest,
-        proof: hex::encode(&req.zk_witness.proof_bytes),
+        proof: B64.encode(&req.zk_witness.proof_bytes),
         name_key: hex::encode(key),
-        notary_sig: String::new(),
+        web: directory::WebProof {
+            origin: "api.oracle.example".into(), handle: "bob-aurora".into(),
+            tag: hex::encode(web_keys.web_tag.unwrap()), transcript: String::new(),
+        },
     };
     let msg = claim.message(&scope).unwrap();
-    claim.notary_sig = format!("00{}02{}", sig(&notary, &msg), sig(&user(87), &msg));
+    let transcript = profile_get("/.well-known/dregg/bob-aurora.json", &directory::web_challenge(&msg));
+    claim.web.transcript = B64.encode(transcript.to_wire_bytes());
     let path = format!("/release/{}", hex::encode(nf));
     let missing = s.call(1, &path, Some(&[0; 3309]), 400);
     assert!(String::from_utf8_lossy(&missing).contains("no such outstanding certified approval"));
@@ -681,21 +699,22 @@ fn vault_node_multipart_registration_and_duplicate_receipt() {
     let mut pair = Pair::new(m, dir.path());
     let scope = Names::scope(&pair.member.inst);
     let auth = load_ed25519_signing_key(cluster.keys_dir.join("authority.key")).unwrap();
-    let notary = user(83);
     let setup = Setup {
-        web_notaries: None,
-        authority: pk(&auth), notary: pk(&notary), fact_notary: hex::encode(signing_key(84).verifying_key().encode()),
+        authority: pk(&auth), lease: None, web: None,
         toprf_key_commit: hex::encode([0; 50]), params: String::new(), threshold: 0, schedules: vec![],
     };
     let configure = Op::Configure { signature: sig(&auth, &setup.message(&scope)), setup };
     let init = MempoolAction::Name { tx_hex: hex::encode(configure.encode()) };
     let owner = principal(7);
     let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
-    let raw = seal_living_record(&[6; 32], &scope, &[17; 50], 0, 0, 0, &record, [8; 24]).unwrap();
+    let scope_proof = NameLocator::ScopedPublic { owner_root: owner_pin(&owner), path: "pay".into() }
+        .scope_opening().unwrap();
+    let raw = seal_living_record(&[6; 32], &scope, &scope_proof.key(), 1, 0, 0, &record, [8; 24]).unwrap();
+    let message = registration_message(&scope, &raw, None);
     let register = Op::Register {
         record: hex::encode(&raw),
-        signature: owner_sig(&owner, &registration_message(&scope, &raw, None), directory::OWNER_CONTEXT),
-        attestation: Some(sig(&notary, &directory::locator_message(&scope, &[0; 50], &raw).unwrap())),
+        signature: owner_sig(&owner, &message, directory::OWNER_CONTEXT) + &hex::encode(scope_proof.prove(&message)),
+        attestation: None,
     };
     let (id, mut parts) = upload(&register.encode()).unwrap();
     assert!(parts.len() > 2);
