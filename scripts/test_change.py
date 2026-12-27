@@ -241,6 +241,18 @@ class Candidate(unittest.TestCase):
         jobs, _ = plan(tree, old.commit, {'a/src/tests.rs'})
         self.assertEqual(jobs, [Job('desk', ('test', 'pkg', 'lib', '--features', 'fancy', 'tests::one', 'tests::two', '--', '--exact'))])
 
+    def test_a_test_behind_a_feature_counts_where_the_feature_is_on(self):
+        files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': '#[cfg(test)] mod tests;',
+                 'a/src/tests.rs': '#[test]\nfn one() {}\n#[cfg(feature = "last-proof")]\nmod by_proof {\n#[test]\nfn two() {}\n}\n'
+                                   '#[cfg(all(test, feature = "default-one", feature = "last-proof"))]\n#[test]\nfn three() {}\n'
+                                   '#[cfg(not(feature = "last-proof"))]\n#[test]\nfn four() {}',
+                 GATES: 'plain\tpkg\tlib\t-\ttests::\tlight\t-\t-\nproof\tpkg\tlib\tlast-proof,x\ttests::\tlight\t-\t-\n'}
+        tree, _ = self.make(files)
+        jobs, _ = plan(tree, self.base, {'a/src/tests.rs'})
+        by = {'--features' in j.args: c.expected(j) for j in jobs if j.args[0] == 'test' or 'test' in j.args}
+        self.assertEqual(set(by[False]), {'tests::one', 'tests::four'})
+        self.assertEqual(set(by[True]), {'tests::one', 'tests::by_proof::two', 'tests::three', 'tests::four'})
+
     def test_ignored_tests_run_only_for_a_gate(self):
         files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': '#[cfg(test)] mod tests;',
                  'a/src/tests.rs': '#[test]\nfn one() {}\n#[test]\n#[ignore]\nfn survey() {}\n#[test]\n#[ignore]\nfn asked() {}',

@@ -59,11 +59,19 @@ def bracket_end(s, i):
     return len(s)
 
 
-def walk(file, path, at, out, seen):
-    """The tests of `file`, whose items are at module `path`; a `mod x;` in it is looked for in the directory `at`."""
+def features(attrs):
+    """The features without which an item under these attributes is not compiled. `any` and `not` are left alone."""
+    return frozenset(f for a in attrs if (m := re.match(r"\s*cfg\s*\((.*)\)\s*$", a, re.S)) and not re.search(r"\b(?:any|not)\s*\(", m[1])
+                     for f in re.findall(r'\bfeature\s*=\s*"([^"]+)"', m[1]))
+
+
+def walk(file, path, at, out, seen, needs=None, under=frozenset()):
+    """The tests of `file`, whose items are at module `path`; a `mod x;` in it is looked for in the directory `at`.
+    `needs`, where given, gets the features that a test is compiled with only, those of the modules around it (`under`) among them."""
     if (file, path) in seen or not file.is_file():
         return
     seen.add((file, path))
+    gated = []                      # beside `stack`: the features each open brace asks for
     s, i, attrs, stack = file.read_text(errors="replace"), 0, [], []      # stack: what each open brace is, a module's name or None
     while m := TOKEN.search(s, i):
         i = m.end()
@@ -74,32 +82,41 @@ def walk(file, path, at, out, seen):
             i = bracket_end(s, i)
             if not s.startswith("#!", m.start()):
                 attrs.append(s[m.end():i - 1])
+            elif not stack:
+                under |= features([s[m.end():i - 1]])
         elif m["fn"]:
             if any(TEST.match(a) for a in attrs):
                 out.append(("::".join([*path, *mods, m["fnname"]]), any(IGNORED.match(a) for a in attrs)))
+                if needs is not None and (n := under.union(features(attrs), *gated)):
+                    needs[out[-1][0]] = n
             attrs = []
         elif m["mod"]:
             named = next((STRING.search(a)[1] for a in attrs if re.match(r"\s*path\s*=", a)), None)
+            asks = features(attrs)
             attrs = []
             if m["modend"] == "{":
                 stack.append(m["modname"])
+                gated.append(asks)
                 continue
             # #[path] is from the file's own directory, or, inside an inline module, from where that module's files are.
             here = at.joinpath(*mods)
             if named:
                 f = (here if mods else file.parent) / named
-                walk(f, (*path, *mods, m["modname"]), f.parent, out, seen)
+                walk(f, (*path, *mods, m["modname"]), f.parent, out, seen, needs, under.union(asks, *gated))
             else:
                 f = here / f"{m['modname']}.rs"
-                walk(f if f.is_file() else here / m["modname"] / "mod.rs", (*path, *mods, m["modname"]), here / m["modname"], out, seen)
+                walk(f if f.is_file() else here / m["modname"] / "mod.rs", (*path, *mods, m["modname"]), here / m["modname"], out, seen, needs,
+                     under.union(asks, *gated))
         elif m["inc"]:
-            walk(file.parent / m["incname"], (*path, *mods), at, out, seen)
+            walk(file.parent / m["incname"], (*path, *mods), at, out, seen, needs, under.union(*gated))
         elif m["open"]:
             stack.append(None)
+            gated.append(frozenset())
             attrs = []
         elif m["close"]:
             if stack:
                 stack.pop()
+                gated.pop()
             attrs = []
         elif m["semi"]:
             attrs = []

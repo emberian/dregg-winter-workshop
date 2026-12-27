@@ -185,7 +185,8 @@ def rust(tree, directory, files, gates, notes):
             continue
         tests, seen = [], set()
         path = File(directory) / root
-        census.walk(path, (), path.parent, tests, seen)
+        needs = {}
+        census.walk(path, (), path.parent, tests, seen, needs)
         local = set()
         for file, prefix in seen:
             f = os.path.normpath(file)
@@ -228,6 +229,10 @@ def rust(tree, directory, files, gates, notes):
                 args = tuple(x for i, x in enumerate(opts) if x not in ('--exact', '--skip', '--nocapture')
                              and not (i and opts[i - 1] == '--skip'))
                 configs.add((gate[3], gate[6], args))
+            # A test behind a feature is not there for a row without it. Where
+            # another row of the plan has the feature, the test counts there.
+            for need in needs.get(name, ()):
+                configs = {c for c in configs if need in re.split(r'[ ,]+', c[0])} or configs
             for features, env, args in configs or [('', '', ())]:
                 groups[target, features, env, args].add(name)
             notes.append(name + ' (' + (', '.join(sorted({g[0] for g in matches})) or 'unregistered') + ')')
