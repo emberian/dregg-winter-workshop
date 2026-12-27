@@ -230,6 +230,12 @@ class Candidate(unittest.TestCase):
         self.assertEqual([j.args for j in jobs if j.args[0] == 'scripts/emit-all'], [('scripts/emit-all', 'one')])
         self.assertTrue(any('not written again' in n and n.endswith(' two') for n in notes), notes)
 
+    def test_activity_rust_audit_outside_its_crate(self):
+        path = 'activities/CheckRust.rs'
+        tree, _ = self.make({path: '#[test]\nfn native_calls_match_lean() {}'})
+        jobs, _ = plan(tree, self.base, {path})
+        self.assertEqual(jobs, [Job('lb', ('activities/build.sh', '--check'))])
+
     def test_rust_exact_test_from_external_module(self):
         files = {'a/Cargo.toml': '[package]\nname="pkg"',
                  'a/src/lib.rs': '#[cfg(test)] mod tests;',

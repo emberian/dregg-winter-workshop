@@ -469,6 +469,10 @@ def plan(tree, base, paths):
         elif f == 'scripts/emit-all':
             jobs.append(Job('lb', ('bash', '-n', f)))
             scripts.add('scripts/test_emit_cache.test.mjs')
+        elif f == 'activities/CheckRust.rs':
+            # Included by the lease host outside its crate. The audit also needs
+            # the activity compiler, its paths and the generated settlement driver.
+            jobs.append(Job('lb', ('activities/build.sh', '--check')))
         elif f.endswith(('.rs', '/Cargo.toml', '/Cargo.lock')):
             d = next((str(p) for p in Path(f).parents if str(p / 'Cargo.toml') in tree.files), None)
             if not d or d == '.':
