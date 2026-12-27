@@ -14,6 +14,7 @@
 //!    while honest stakers keep their full bonds and safety holds across gears.
 
 use super::*;
+use dsig_solana_wire::bridge_vault::SETTLER;
 
 const FIVE: [u64; 5] = [30, 25, 20, 15, 10];
 
@@ -353,4 +354,39 @@ fn withheld_fast_lock_is_recovered_before_the_lottery_tail() {
     s.up(collector);
     s.until("the original collector rejoins", 30_000, Sim::agree);
     check_chain(&s);
+}
+
+/// Nobody pays for the settling of what is sent. The producers' purses have five batches on demand, and what comes after those is in blocks of the lottery, so nobody is made to settle a batch a second.
+/// Everything sent is done all the same, and who pays for a batch has it on demand though every purse is empty.
+#[test]
+fn what_nobody_pays_for_takes_its_batches_from_the_purses() {
+    let mut s = two_gear_sim(56, 100);
+    settle_initial(&mut s);
+    let terms = PurseToml { burst: 1, every_ms: 1_000_000_000, settle_lamports: 1_000_000 };
+    s.purse = Some(terms);
+    for i in 0..5 {
+        s.falls(PeerId::Producer(i), false, 100);
+    }
+    s.until("the producers are back", 60_000, |s| (0..5).all(|i| s.nodes[&PeerId::Producer(i)].is_some()) && s.agree());
+
+    let first = s.blocks().len();
+    for n in 0..9 {
+        submit_pay_and_settle(&mut s, PeerId::Producer(n % 5), n as usize % 3, 1_000 + u64::from(n));
+    }
+    let fast = |s: &Sim, from: usize| s.blocks()[from..].iter().filter(|b| b.fast_view.is_some()).count();
+    let free = fast(&s, first);
+    assert!((1..=5).contains(&free), "{free} batches on demand that nobody paid for, and the purses had five");
+    assert!(!s.slot_proofs.is_empty(), "the others were of the lottery");
+    check_chain(&s);
+
+    // Every purse is empty, or the lottery had made the last of these before its producer's turn came.
+    let left = |s: &Sim| (0..5).map(|i| s.producer(i).status()["purse"]["batches"].as_u64().unwrap()).sum::<u64>();
+    assert_eq!(left(&s) + free as u64, 5);
+    let (next, proofs) = (s.blocks().len(), s.slot_proofs.len());
+    let pays = s.pay_by(s.producer(0), s.producer(0).head().unwrap().ledger.slot + 1, &user(4), SETTLER, terms.settle_lamports, 0);
+    let had = left(&s);
+    let id = s.ask(PeerId::Producer(0), RpcRequest::SubmitAction { action: pays });
+    s.until("a batch that is paid for", 60_000, |s| s.agree() && s.settled() > next as u64 && s.replies.contains_key(&id));
+    s.replies[&id].as_ref().unwrap();
+    assert_eq!((fast(&s, next), s.slot_proofs.len(), left(&s)), (s.blocks().len() - next, proofs, had), "who pays waits for no slot of the lottery, and takes nothing out");
 }

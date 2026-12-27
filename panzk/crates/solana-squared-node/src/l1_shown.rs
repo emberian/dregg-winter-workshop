@@ -39,6 +39,9 @@ const LEG_UNITS: u32 = 1_300_000;
 pub const MOST_OF_CLAIMS: usize = 384 << 10;
 /// What of it is kept for those who take their notes out: neither trades nor renewals fill it, so an exit waits behind other exits alone.
 pub const KEPT_FOR_EXITS: usize = 64 << 10;
+/// And what is kept for trades, which renewals do not fill. A renewal pays no fee: with one, whoever sees it would know whether the note is of lamports, since a spend shows the asset of what leaves it. So
+/// however many somebody sends, a batch clears some four orders.
+pub const KEPT_FOR_TRADES: usize = 128 << 10;
 
 /// One call of the program on the account of claims.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -170,7 +173,11 @@ impl TryFrom<String> for Shown {
 
 /// Bytes that a leg may take whose op is of this kind ([`dsig_solana_wire::claim_run::shielded::Op`]): 0 pays into notes and spends none, 1 takes a note out.
 fn may_take(most: usize, kind: Option<u8>) -> usize {
-    if matches!(kind, Some(0 | 1)) { most } else { most.saturating_sub(KEPT_FOR_EXITS) }
+    match kind {
+        Some(0 | 1) => most,
+        Some(2) => most.saturating_sub(KEPT_FOR_EXITS + KEPT_FOR_TRADES),
+        _ => most.saturating_sub(KEPT_FOR_EXITS),
+    }
 }
 
 /// An account's words as bytes.

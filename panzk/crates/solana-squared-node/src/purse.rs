@@ -14,6 +14,9 @@
 //! waited for half of the window. So a stranger who keeps a queue waiting for so long is given one more batch in every four entries' time, which is one in 80 slots of Devnet (Lean
 //! `Boundary.pressed_are_bounded`).
 //!
+//! Where there are many producers each has a purse of its own, and a scheduled batch that nobody pays for comes out of its maker's. A producer with an empty one makes none until somebody pays, but it draws for
+//! the lottery's next slot at once. So what nobody pays for goes on with every purse empty, at the lottery's rate.
+//!
 //! After a restart the purse is full.
 
 use dsig_solana_wire::bridge_vault::SETTLER;

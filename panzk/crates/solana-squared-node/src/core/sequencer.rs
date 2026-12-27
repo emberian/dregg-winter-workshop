@@ -404,6 +404,8 @@ struct Turn {
     /// Height, slot and local time at the start of demand. Neither
     /// retries nor a new proposer move the outage deadline.
     demand: Option<(u64, u64, u64)>,
+    /// What waits is paid for by nobody, and the purse had no batch for it: it waits for the lottery.
+    given_out: bool,
     proposed: Option<(u64, u32)>,
     making: Option<Made>,
     /// The block this node asks for votes for.
@@ -1142,7 +1144,7 @@ impl Sequencer {
                 let mut draws = Draws::new(&key);
                 let (signed, proposed) = k.signed_position()?;
                 signed.into_iter().for_each(|slot| draws.after(slot));
-                turn = Some(Turn { draws, demand: None, proposed, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, me: i.unwrap_or(0) as u32, turn_of: i.unwrap_or(0) as u64 + 1, lacks_ms: 0, lacks: (0, 0) });
+                turn = Some(Turn { draws, demand: None, given_out: false, proposed, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, me: i.unwrap_or(0) as u32, turn_of: i.unwrap_or(0) as u64 + 1, lacks_ms: 0, lacks: (0, 0) });
             }
         }
         // Which of the makers of batches this is, and of how many.
@@ -2685,10 +2687,7 @@ impl Sequencer {
             half.is_some_and(|at| c.l1_slot >= at) && self.behind.is_empty() && l.seq == self.head.seq
         });
         let holders = self.last.as_ref().map_or(0, |l| l.0.next.len());
-        let paid = self.purse.as_ref().is_some_and(|p| p.pays(d.items()));
-        // The vault takes no batch that leaves an entry behind which is over its window, so a queue that is too long for one batch by then would stop it for good. The purse has half of the window to
-        // give, and the other half is for the batches that this takes and for whatever keeps this node away (Lean `Boundary.the_other_half_is_time`).
-        let pressed = c.l1.as_ref().is_some_and(|l| l.waited(self.head.ledger.inbox, c.l1_slot).is_some_and(|w| w >= (l.window / 2) as i64));
+        let pays = self.pays_its_way(c);
         let late = self.behind.len() >= MOST_UNSETTLED || !c.numbered(self.head.seq) || self.lacks_heirs(c);
         if late || !(some || quiet) || Self::slot(c).is_none_or(|now| now <= self.head.tip.slot) {
             return false;
@@ -2700,7 +2699,15 @@ impl Sequencer {
             return false;
         }
         // One that keeps the vault from being wound out is this operator's own.
-        quiet || self.purse.as_mut().is_none_or(|p| p.batch(c.now_ms, paid || pressed))
+        quiet || self.purse.as_mut().is_none_or(|p| p.batch(c.now_ms, pays))
+    }
+
+    /// Whether the batch of this draft takes nothing out of the purse: somebody pays for its settling, or the vault asks for it.
+    fn pays_its_way(&self, c: &Common) -> bool {
+        let paid = self.purse.as_ref().zip(self.draft.as_ref()).is_some_and(|(p, d)| p.pays(d.items()));
+        // The vault takes no batch that leaves an entry behind which is over its window, so a queue that is too long for one batch by then would stop it for good. The purse has half of the window to
+        // give, and the other half is for the batches that this takes and for whatever keeps this node away (Lean `Boundary.the_other_half_is_time`).
+        paid || c.l1.as_ref().is_some_and(|l| l.waited(self.head.ledger.inbox, c.l1_slot).is_some_and(|w| w >= (l.window / 2) as i64))
     }
 
     /// Whether this would be the last batch of its epoch, and members whose keys of the next one are not here may still send them. For a quorum it waits, for nobody could go on; for the others for a
@@ -3060,18 +3067,23 @@ impl Sequencer {
                 out.extend(self.take_listed(c)?);
             }
             let work = self.has_some(c);
+            let pays = self.pays_its_way(c);
+            // Nobody pays for what waits, and this producer has given the batches that it gives: the lottery makes this one, as often as it makes any.
+            let given_out = !pays && pending.is_none() && self.purse.is_some_and(|p| p.left(c.now_ms).0 == 0);
             let k = c.chain.as_ref().expect("producer chain");
             let t = self.turn.as_mut().expect("producer turn");
             if !outstanding && pending.is_none() && !work {
                 t.demand = None;
                 return Ok(out);
             }
-            if t.demand.is_none_or(|d| d.0 != number) {
+            // Who pays while a batch waits for the lottery does not wait with it.
+            if t.demand.is_none_or(|d| d.0 != number) || t.given_out && !given_out {
                 t.demand = Some((number, slot, c.now_ms));
             }
+            t.given_out = given_out;
             let (_, began, since) = t.demand.unwrap();
             let draw = self.draft.as_ref().is_some_and(|d| super::needs_draw(d.items()));
-            let fallback = began.saturating_add(if draw { 0 } else { clock.stall_slots });
+            let fallback = began.saturating_add(if draw || given_out { 0 } else { clock.stall_slots });
             if !growing && slot < fallback {
                 // A timeout alone must not reuse a ballot round if the
                 // confirmed Solana clock stops. View zero also needs a
@@ -3098,6 +3110,9 @@ impl Sequencer {
                     match b {
                         Ok(block) => {
                             t.proposed = Some((number, view));
+                            if let Some(p) = &mut self.purse {
+                                p.batch(c.now_ms, pays);
+                            }
                             let waiting = std::mem::take(&mut self.waiting);
                             out.extend(self.broadcast_block(c, wal, block, Some(body), waiting)?);
                         }
