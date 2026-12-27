@@ -2513,8 +2513,8 @@ mod tests {
             let entry = |n: &u64| Entry { of: Deposit::value(*n, solana_key(&[7; 32])), brings: vec![] }.to_bytes().into();
             node.common.queued(seq, inbox, &PublicPart { deposits: amounts.iter().map(entry).collect(), ..PublicPart::default() })
         };
-        l1.deposit(5_000_000, &solana_key(&[7; 32]), None).unwrap();
-        l1.deposit(6_000_000, &solana_key(&[7; 32]), None).unwrap();
+        l1.deposit(5_000_000, &solana_key(&[7; 32]), Some([7; 32])).unwrap();
+        l1.deposit(6_000_000, &solana_key(&[7; 32]), Some([7; 32])).unwrap();
         assert!(takes(&node, 0, 0, &[5_000_000]).is_err(), "it has not looked");
         node.handle(NodeIn::L1Observed(l1.observe_vault().unwrap())).unwrap();
         for (inbox, amounts, ok) in [(0, &[5_000_000, 6_000_000][..], true), (1, &[6_000_000], true), (1, &[5_000_000], false), (0, &[5_000_001], false), (2, &[1], false)] {
