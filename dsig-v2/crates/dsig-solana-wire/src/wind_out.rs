@@ -5,7 +5,8 @@
 //! ([`Escape::read`]), and the record says how many lamports there are and whose. Nobody's word is taken for
 //! either, and an address is paid once (Lean `PanZk.Zkvm.SolanaSquared.Book.WindOut`).
 //!
-//! **To whom.** The lamports of a Solana account go to its address, which is an address here too. An account of a
+//! **To whom.** The lamports of a Solana account go to its address, which is an address here too. Where it holds lamports alone that address
+//! signs the transaction ([`Escape::bare`]): they may wait for a key ([`Unmade`]), whose address nobody signs for. An account of a
 //! key has only a key: its holder signs where they go ([`consent`]), with the last of its one-time keys or with
 //! the Ed25519 key it is under. The owner of a program's account signs as well, unless the account has a floor:
 //! an owner may give an account without one any key, so could take the lamports before, and with one could not.
@@ -58,6 +59,9 @@ pub struct Escape {
     pub nonce: u64,
     /// The settled ledger's slot.
     pub slot: u64,
+    /// A Solana account that is lamports alone. Its record does not say whether a Solana key has its address or an account of a key that nobody made, so it is paid only when that address signs (Lean
+    /// `lamports_alone_are_signed_for`). One with data goes home whoever asks: an associated token account cannot sign.
+    pub bare: bool,
 }
 
 /// A Solana account's own address.
@@ -334,7 +338,7 @@ impl Escape {
         if lamports == 0 || lamports >= LIMIT {
             return Err(Refused::Amount);
         }
-        Ok(Escape { by, key, vk, commitment, lamports, nonce: m[1], slot })
+        Ok(Escape { by, key, vk, commitment, lamports, nonce: m[1], slot, bare: by == SELF && x == EMPTY_DATA })
     }
 
     /// What an Ed25519 key signs to have `to` paid out of the account, of which `paid` left before (Lean `Takes`). Data: nothing for a
@@ -491,7 +495,7 @@ mod tests {
         for (of, whole) in [(plain, OWNER), (floored, RUNS)] {
             for by in [ONE_TIME, SIGNER, TREASURY, whole] {
                 let e = read(by, waits(&of), &of.bytes()).unwrap();
-                assert_eq!(e, Escape { by, key: of.address(), vk: of.vk, commitment: of.commitment, lamports: 50, nonce: 0, slot: 4 });
+                assert_eq!(e, Escape { by, key: of.address(), vk: of.vk, commitment: of.commitment, lamports: 50, nonce: 0, slot: 4, bare: false });
             }
             // An owner has not the whole of what a floor keeps; a book's legs are of an account that is there; and it is not paid at its address by this.
             for by in [SELF, PROVED, OWNER + RUNS - whole] {
@@ -574,7 +578,7 @@ mod tests {
     }
 
     fn account(by: u8, vk: Dg, state: u64) -> Escape {
-        Escape { by, key: [9, 1, 1, 1], vk, commitment: cell(state), lamports: 60, nonce: 7, slot: 100 }
+        Escape { by, key: [9, 1, 1, 1], vk, commitment: cell(state), lamports: 60, nonce: 7, slot: 100, bare: false }
     }
 
     /// Lean `treasury`: an update of three lamports, `3 * 1 = w0`, `inp + w0 = out`, from the count that was settled and what was paid since.

@@ -369,7 +369,7 @@ fn solana_alone_gives_the_state_and_brings_an_account_home() {
     n.l.claim(&h, &exits, 1, 3_000_000).unwrap();
     assert_eq!(n.l.svm.get_balance(&cat.pubkey()), Some(was + 3_000_000));
 
-    // Everybody off Solana is silent: no holder, no prover. Anybody freezes the vault, and ben is paid what his account has, by a path that a third reader
+    // Everybody off Solana is silent: no other holder, no prover. Anybody freezes the vault, and ben is paid what his account has, by a path that a third reader
     // makes from Solana's history.
     assert!(bad_state(n.l.wind_out(), &[583]));
     n.l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
@@ -379,7 +379,7 @@ fn solana_alone_gives_the_state_and_brings_an_account_home() {
     let key = root_of(&at(&ben));
     let has = third.account(&at(&ben)).unwrap().lamports;
     let was = n.l.svm.get_balance(&ben.pubkey()).unwrap();
-    n.l.escape(&dsig_solana_wire::ledger_run::bytes(&key), at(&ben), &third.ledger.escape(&key, wind_out::SELF).unwrap(), None, None).unwrap();
+    n.l.escape_itself(&ben, &third.ledger.escape(&key, wind_out::SELF).unwrap()).unwrap();
     assert_eq!(n.l.svm.get_balance(&ben.pubkey()), Some(was + has));
     assert_eq!(has, 2_000_000 - 700_000 - 5_000);
 }

@@ -6,7 +6,7 @@ import Dsig.Tooth
 # An exit is paid, and an account of a dead ledger, by one transaction each
 
 `anyone_claims`: an exit of a settled batch that was not claimed goes to whom it is, by one transaction that nobody has to sign for the program. The instruction's bytes are the exit, its place and the path of that place, which whoever
-knows the batch's exits has (`claimData`). `anyone_escapes`: an account of the last state of a frozen vault is paid at its own address, by one transaction that its holder or anybody sends; the bytes are what opens the account's record in that state (`escapeData`),
+knows the batch's exits has (`claimData`). `anyone_escapes`: an account of the last state of a frozen vault is paid at its own address, by one transaction that its holder or anybody sends, and that the account signs if it is lamports alone; the bytes are what opens the account's record in that state (`escapeData`),
 which whoever has the state has.
 -/
 
@@ -322,7 +322,7 @@ theorem escapeData_length {O : Opened} (h6 : O.record.length = 6) (h32 : ∀ s �
 /-- **Those bytes show the account**, where the opening is of the vault's state. Its key is the first block of the record, and its place in the ledger is a hash of that. -/
 theorem escape_shows {D : Nat} {P : Port} {O : Opened} {key x a' b' c' : Dg} {kd n : UInt64} {u v : BitVec 64} (F : Flat m) (r : Readable m (.ofNat D) (298 + 1024 * O.trees.length)) (b : bytesAt m (.ofNat D) (298 + 1024 * O.trees.length) = escapeData O)
     (rec : O.record = [key, x, ⟨kd.toBitVec, n.toBitVec, u, v⟩, a', b', c']) (h32 : ∀ s ∈ O.trees, s.length = 32) (few : 1 ≤ O.trees.length ∧ O.trees.length ≤ 8) (opens : P.v.root = O.root (slotOf key) P.v.inbox)
-    (sol : kd ≠ 0 ∧ kd ≤ 3) (some_ : n ≠ 0) (most : n < limit) : ShowsAccount m D (298 + 1024 * O.trees.length) P n ∧ dgOf m (.ofNat (D + 98)) = key := by
+    (sol : kd ≠ 0 ∧ kd ≤ 3) (some_ : n ≠ 0) (most : n < limit) : ShowsAccount m D (298 + 1024 * O.trees.length) P n ∧ dgOf m (.ofNat (D + 98)) = key ∧ dgOf m (.ofNat (D + 130)) = x := by
   have h6 : O.record.length = 6 := by rw [rec]; rfl
   have ln := escapeData_length h6 h32
   have rd : ∀ {o n : Nat}, o + n ≤ 298 + 1024 * O.trees.length → Readable m (.ofNat (D + o)) n := fun {o n} ho k hk => by
@@ -381,7 +381,7 @@ theorem escape_shows {D : Nat} {P : Port} {O : Opened} {key x a' b' c' : Dg} {kd
     rw [List.getElem_map, List.getElem_range, ← each t h2]
   rw [rec] at r6
   simp only [List.range_succ, List.range_zero, List.nil_append, List.cons_append, List.map_cons, List.map_nil, List.cons.injEq, and_true, Nat.mul_zero, Nat.add_zero, Nat.mul_one, Nat.reduceMul] at r6
-  obtain ⟨k0, -, k2, -⟩ := r6
+  obtain ⟨k0, k1, k2, -⟩ := r6
   have ws : ∀ {o : Nat}, o + 8 ≤ 298 → wd m (D + o) = some (wAt m (.ofNat (D + o))) := fun ho => load_word F (w := .b8) (rd (by simp only [size]; omega))
   have w := ws (o := 98) (by decide)
   have ka : (wAt m (.ofNat (D + 98))).toBitVec = key.a := by
@@ -402,7 +402,7 @@ theorem escape_shows {D : Nat} {P : Port} {O : Opened} {key x a' b' c' : Dg} {kd
   have w5 := (w0 (o := 82) (by decide) p5).resolve_right (by decide)
   have w6 := (w0 (o := 90) (by decide) p6).resolve_right (by decide)
   simp only [Nat.reduceSub] at w3 w4 w5 w6
-  refine ⟨{ way := ?_, trees := ⟨by rw [ec]; exact few.1, by rw [ec]; exact cnt⟩, ends := by rw [ec], opens := ?_, solana := ⟨kd, ?_, sol⟩, has := ?_, some_ := some_, most := most }, k0⟩
+  refine ⟨{ way := ?_, trees := ⟨by rw [ec]; exact few.1, by rw [ec]; exact cnt⟩, ends := by rw [ec], opens := ?_, solana := ⟨kd, ?_, sol⟩, has := ?_, some_ := some_, most := most }, k0, k1⟩
   · rw [load_word F (w := .b1) (rd (o := 1) (n := 1) (by omega))]
     have p0 : bytesAt m (.ofNat (D + 1)) 1 = [0] := p0
     simp only [bytesAt, List.range_one, List.map_cons, List.map_nil, List.cons.injEq, and_true] at p0
@@ -415,8 +415,8 @@ theorem escape_shows {D : Nat} {P : Port} {O : Opened} {key x a' b' c' : Dg} {kd
   · rw [ws (o := 162) (by decide), show D + 162 = D + 98 + 64 + 0 by omega, k2a]
   · rw [ws (o := 170) (by decide), show D + 170 = D + 98 + 64 + 8 by omega, k2b]
 
-/-- The transaction: who sends it, signing, and pays for the record that the account was paid; the vault; that record; the account, which may be who sends it; and the System program. -/
-def escapeSlots (who V R key : Dg) : List Passed := [.new who true true, .new V false true, .new R false true, open Classical in if key = who then .again 0 else .new key false true, .new Dg.zero false false]
+/-- The transaction: who sends it, signing, and pays for the record that the account was paid; the vault; that record; the account, which may be who sends it, and signs too where `signs` says so; and the System program. -/
+def escapeSlots (who V R key : Dg) (signs : Bool) : List Passed := [.new who true true, .new V false true, .new R false true, open Classical in if key = who then .again 0 else .new key signs true, .new Dg.zero false false]
 
 /-- The record balance and recipient balances come from the same two worlds.
 Only a self-funded creation charges the recipient, and then only the shortfall. -/
@@ -459,7 +459,7 @@ theorem EscapePaid.bound {I R key who : Dg} {W W' : World} {cost n : UInt64}
   split at h <;> omega
 
 set_option maxHeartbeats 1600000 in
-/-- **An account of the last state of a frozen vault is paid at its own address by one transaction**, that its holder or anybody sends: it is one more step of the program's life, the vault's books are those of a port again, and the account
+/-- **An account of the last state of a frozen vault is paid at its own address by one transaction**, that its holder or anybody sends, and that the account signs if its record is of lamports alone (`signed`): it is one more step of the program's life, the vault's books are those of a port again, and the account
 receives `n` lamports less the shortfall on a new places record when funding that creation itself. `EscapePaid` gives the exact equation. Its projection bounds the deduction by the full cost for a self-payment. The account is one of
 Solana's in the state that the vault has (`opens`, which whoever has the state computes) and was not paid. The opening may have a tree for each shared digit, up to three in one transaction (`few`).
 `left` says that what the vault has for that state's accounts covers this one, as it does when the accounts of the state
@@ -470,18 +470,18 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
     (bk : BooksOf S₀ K Q I W V P Bs rent more) (froz : P.v.frozen = true) (whole : bytesAt (W V).g (.ofNat ((W V).a + (aData + (vState + 32)))) 18 = List.replicate 18 0)
     {O : Opened} {key x a' b' c' : Dg} {kd n : UInt64} {u v : BitVec 64} (rec : O.record = [key, x, ⟨kd.toBitVec, n.toBitVec, u, v⟩, a', b', c']) (h32 : ∀ s ∈ O.trees, s.length = 32) (few_ : 1 ≤ O.trees.length ∧ O.trees.length ≤ 8) (opens : P.v.root = O.root (slotOf key) P.v.inbox)
     (sol : kd ≠ 0 ∧ kd ≤ 3) (some_ : n ≠ 0) (most : n < limit) (left : P.v.left + n.toNat ≤ P.v.taken - amt P.v.exits) (unpaid : ¬ paidAt Q P.v (slotOf key))
-    {who R : Dg} (at_ : At S₀ Q I V .places (slotOf key) R) (other : ¬ (W key).own I) (apart : key ≠ V ∧ key ≠ R ∧ key ≠ Dg.zero ∧ who ≠ Dg.zero) (quiet : (W key).nobodys → Nowhere S₀ Q I Vs key)
+    {who R : Dg} {sg : Bool} (signed : x = PanZk.Zkvm.SolanaSquared.Book.emptyData → key = who ∨ sg = true) (keyless : sg = true → Nowhere S₀ Q I Vs key) (at_ : At S₀ Q I V .places (slotOf key) R) (other : ¬ (W key).own I) (apart : key ≠ V ∧ key ≠ R ∧ key ≠ Dg.zero ∧ who ≠ Dg.zero) (quiet : (W key).nobodys → Nowhere S₀ Q I Vs key)
     (signer : Nowhere S₀ Q I Vs who) (sys : Nowhere S₀ Q I Vs Dg.zero)
     (make : ¬ (W R).own I → (W R).hw aLen = some 0 ∧ (W who).nobodys ∧ (W who).hw aLen = some 0 ∧ ∃ z, (W who).hw aLamports = some z ∧ (136 * perByte rate years).toNat ≤ z.toNat)
     (full : ∀ x, x = who ∨ x = V ∨ x = R ∨ x = key ∨ x = Dg.zero → Full (W x)) (few : ∀ x, x = who ∨ x = V ∨ x = R ∨ x = key ∨ x = Dg.zero → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
-    (heard : Heard S Q (inputOf W I (escapeSlots who V R key) (escapeData O))) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (escapeSlots who V R key) (escapeData O)) {k : Nat} (pays : Affords out.prog h k vm) :
-    ∃ g' m, Begins W I (escapeSlots who V R key) (escapeData O) m ∧
-      Life S₀ K Q I Vs out (⟨W, afterOf W (escapeSlots who V R key) g', now, S, inputOf W I (escapeSlots who V R key) (escapeData O)⟩ :: rs) now (afterOf W (escapeSlots who V R key) g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W (escapeSlots who V R key) g') ∧
-        IsVault (afterOf W (escapeSlots who V R key) g' V) I ∧
-        (∃ P' Bs' rent', BooksOf S₀ K Q I (afterOf W (escapeSlots who V R key) g') V P' Bs' rent' more ∧
-          EscapePaid I R key who W (afterOf W (escapeSlots who V R key) g') (136 * perByte rate years) n ∧
+    (heard : Heard S Q (inputOf W I (escapeSlots who V R key sg) (escapeData O))) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (escapeSlots who V R key sg) (escapeData O)) {k : Nat} (pays : Affords out.prog h k vm) :
+    ∃ g' m, Begins W I (escapeSlots who V R key sg) (escapeData O) m ∧
+      Life S₀ K Q I Vs out (⟨W, afterOf W (escapeSlots who V R key sg) g', now, S, inputOf W I (escapeSlots who V R key sg) (escapeData O)⟩ :: rs) now (afterOf W (escapeSlots who V R key sg) g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W (escapeSlots who V R key sg) g') ∧
+        IsVault (afterOf W (escapeSlots who V R key sg) g' V) I ∧
+        (∃ P' Bs' rent', BooksOf S₀ K Q I (afterOf W (escapeSlots who V R key sg) g') V P' Bs' rent' more ∧
+          EscapePaid I R key who W (afterOf W (escapeSlots who V R key sg) g') (136 * perByte rate years) n ∧
           ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧
-        ∃ y y', (W key).hw aLamports = some y ∧ (afterOf W (escapeSlots who V R key) g' key).hw aLamports = some y' ∧ y.toNat + n.toNat ≤ y'.toNat + (open Classical in if key = who then (136 * perByte rate years).toNat else 0) := by
+        ∃ y y', (W key).hw aLamports = some y ∧ (afterOf W (escapeSlots who V R key sg) g' key).hw aLamports = some y' ∧ y.toNat + n.toNat ≤ y'.toNat + (open Classical in if key = who then (136 * perByte rate years).toNat else 0) := by
   have T := host.tidy; have Y := host.system
   have hV := st.begun V iv
   have nz := names.prog
@@ -500,24 +500,24 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
   have ln : (escapeData O).length = len_ := by rw [el_]; exact escapeData_length (by rw [rec]; rfl) h32
   have hop : (escapeData O)[0]? = some (.ofNat Life.opEscape) := rfl
   -- Which account is where.
-  obtain ⟨last, el⟩ : ∃ last : Passed, escapeSlots who V R key = [.new who true true, .new V false true, .new R false true, last, .new Dg.zero false false] ∧ ((key = who ∧ last = .again 0) ∨ (key ≠ who ∧ last = .new key false true)) := by
+  obtain ⟨last, el⟩ : ∃ last : Passed, escapeSlots who V R key sg = [.new who true true, .new V false true, .new R false true, last, .new Dg.zero false false] ∧ ((key = who ∧ last = .again 0) ∨ (key ≠ who ∧ last = .new key sg true)) := by
     by_cases e : key = who
     · exact ⟨_, rfl, .inl ⟨e, ite_eq_left e⟩⟩
     · exact ⟨_, rfl, .inr ⟨e, ite_eq_right e⟩⟩
-  generalize escapeSlots who V R key = ns at el heard hm ⊢
+  generalize escapeSlots who V R key sg = ns at el heard hm ⊢
   generalize hdata : escapeData O = data at ln hop heard hm ⊢
   obtain ⟨el, hl⟩ := el
-  have only : ∀ {j : Nat} {x : Dg} {s w : Bool}, ns[j]? = some (Passed.new x s w) → j = 0 ∧ x = who ∨ (j = 1 ∧ x = V ∨ j = 2 ∧ x = R ∨ (j = 3 ∧ x = key ∧ key ≠ who) ∨ j = 4 ∧ x = Dg.zero) ∧ s = false := fun {j x s w} e => by
+  have only : ∀ {j : Nat} {x : Dg} {s w : Bool}, ns[j]? = some (Passed.new x s w) → j = 0 ∧ x = who ∨ (j = 1 ∧ x = V ∨ j = 2 ∧ x = R ∨ (j = 3 ∧ x = key ∧ key ≠ who) ∨ j = 4 ∧ x = Dg.zero) ∧ (s = true → j = 3 ∧ sg = true) := fun {j x s w} e => by
     rw [el] at e
     match j, e with
     | 0, e => cases e; exact .inl ⟨rfl, rfl⟩
-    | 1, e => cases e; exact .inr ⟨.inl ⟨rfl, rfl⟩, rfl⟩
-    | 2, e => cases e; exact .inr ⟨.inr (.inl ⟨rfl, rfl⟩), rfl⟩
+    | 1, e => cases e; exact .inr ⟨.inl ⟨rfl, rfl⟩, fun h => by cases h⟩
+    | 2, e => cases e; exact .inr ⟨.inr (.inl ⟨rfl, rfl⟩), fun h => by cases h⟩
     | 3, e =>
       rcases hl with ⟨-, rfl⟩ | ⟨ne, rfl⟩
       · cases e
-      · cases e; exact .inr ⟨.inr (.inr (.inl ⟨rfl, rfl, ne⟩)), rfl⟩
-    | 4, e => cases e; exact .inr ⟨.inr (.inr (.inr ⟨rfl, rfl⟩)), rfl⟩
+      · cases e; exact .inr ⟨.inr (.inr (.inl ⟨rfl, rfl, ne⟩)), fun h => ⟨rfl, h⟩⟩
+    | 4, e => cases e; exact .inr ⟨.inr (.inr (.inr ⟨rfl, rfl⟩)), fun h => by cases h⟩
     | j + 5, e => simp at e
   have len : ns.length = 5 := by rw [el]; rfl
   have s0 : ns[0]? = some (Passed.new who true true) := by rw [el]; rfl
@@ -545,11 +545,10 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
       · exact .inr (.inr (.inr (.inr r)))
   have d : data.length < 2 ^ 20 := by omega
   -- The account is laid out in place 3, or where who sends it is.
-  obtain ⟨p, sp, hp⟩ : ∃ p, (∃ s, ns[p]? = some (Passed.new key s true)) ∧ headOf W ns 3 = headOf W ns p := by
-    rcases hl with ⟨e, rfl⟩ | ⟨-, rfl⟩
-    · exact ⟨0, ⟨true, by rw [e]; exact s0⟩, began_again s3 s0⟩
-    · exact ⟨3, ⟨false, s3⟩, rfl⟩
-  obtain ⟨sg, sp⟩ := sp
+  obtain ⟨p, s, sp, hp, flag⟩ : ∃ p s, ns[p]? = some (Passed.new key s true) ∧ headOf W ns 3 = headOf W ns p ∧ (x = PanZk.Zkvm.SolanaSquared.Book.emptyData → s = true) := by
+    rcases hl with ⟨e, rfl⟩ | ⟨ne, rfl⟩
+    · exact ⟨0, true, by rw [e]; exact s0, began_again s3 s0, fun _ => rfl⟩
+    · exact ⟨3, sg, s3, rfl, fun e => (signed e).resolve_left ne⟩
   -- The handler goes through, wherever it begins.
   have run : ∀ {m : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length →
       ∃ g' y y', Thru S 1 Life.escape m g' ∧ Ends m g' ∧ (¬ (W R).own I → wd g' (slotAt W ns 2 + aData) = some (Kit.word "SSQESCAP")) ∧ (W key).hw aLamports = some y ∧ (Acc.mk g' (slotAt W ns p)).hw aLamports = some y' ∧
@@ -571,8 +570,21 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
     have ri : Rec S K Q (progOf m (dataOf W ns) len_) (keyOf_ m (headOf W ns) 1) P Bs (keyOf_ m (headOf W ns) 2) ⟨m, headOf W ns 2⟩ := by
       rw [prog, k1, k2]
       exact (rec_iff dv).2 (rR.like l2 (st.sound _).small (began_sound B' (i := 2) (by decide)).small)
-    obtain ⟨sh, kd98⟩ := escape_shows (D := dataOf W ns) (P := P) B.flat (began_reads B' Wm (o := 0) (n := 298 + 1024 * O.trees.length) (by omega)) (by rw [← el_, bytes, hdata]) rec h32 few_ opens sol some_ most
+    obtain ⟨sh, kd98, xd⟩ := escape_shows (D := dataOf W ns) (P := P) B.flat (began_reads B' Wm (o := 0) (n := 298 + 1024 * O.trees.length) (by omega)) (by rw [← el_, bytes, hdata]) rec h32 few_ opens sol some_ most
     rw [← el_] at sh
+    have sb : SignsBare m (headOf W ns) (dataOf W ns) := by
+      by_cases bare : x = PanZk.Zkvm.SolanaSquared.Book.emptyData
+      · right
+        have f := (began_flags N d B sp).1
+        rw [flag bare, ← hp] at f; exact f
+      · refine .inl (Classical.byContradiction fun none_ => bare ?_)
+        have w : ∀ (i : Nat) (v : UInt64), (v, i) ∈ Out.emptyData.zipIdx → i < 4 → wd m (dataOf W ns + (130 + 8 * i)) = some v := fun i v hv hi => by
+          have r := began_reads B' Wm (o := 130 + 8 * i) (n := 8) (by omega)
+          have hy : wd m (dataOf W ns + (130 + 8 * i)) = _ := load_word B.flat (w := .b8) r
+          rw [hy]; exact congrArg some (Classical.byContradiction fun ne => none_ ⟨i, v, hv, _, hy, ne⟩)
+        have w0 := w 0 0x8d0d4daa0a22a69f (by decide) (by decide); have w1 := w 1 0xd2225da9f93fa9ce (by decide) (by decide)
+        have w2 := w 2 0x2963a44310df515a (by decide) (by decide); have w3 := w 3 0x6125b3c4f7c0e17f (by decide) (by decide)
+        rw [← xd, ← dgAt4_dg B.flat (began_reads B' Wm (o := 130) (n := 32) (by omega)), dgAt4_of (p := dataOf W ns + 130) w0 w1 w2 w3]; rfl
     obtain ⟨yk, ek, w98⟩ : ∃ y : Nat → UInt64, keyOf_ m (headOf W ns) 3 = dg4 y ∧ ∀ j, j < 4 → wd m (dataOf W ns + (98 + 8 * j)) = some (y j) := by
       have there : ∀ j, j < 4 → ∃ x, wd m (dataOf W ns + 98 + 8 * j) = some x := fun j hj => by
         have r := began_reads B' Wm (o := 98 + 8 * j) (n := 8) (by omega)
@@ -624,7 +636,7 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
     obtain ⟨g', y, y', t, En', name, hy, hy', lr, lr1, eq⟩ := Life.escape_accepted Sv (by rw [prog]; exact Py) Rn T Y B' Wm (by rw [prog]; exact IsVault.ours Wm B' (by decide) (iv.like l1)) held
       (by have := reached_kept (port_reached since); exact this) froz ⟨by have := wz (a := []) (c := List.replicate 10 0) rfl (by decide); exact this, by
         have := wz (a := List.replicate 8 0) (c := [0, 0]) rfl (by decide)
-        rw [List.length_replicate, Nat.add_assoc, Nat.add_assoc] at this; exact this, half⟩ sh
+        rw [List.length_replicate, Nat.add_assoc, Nat.add_assoc] at this; exact this, half⟩ sh sb
       (fun j hj => by
         rw [key_words (i := 3) Wm B' (by decide) ek hj, w98 j hj])
       (fun o => other (l3.own_.1 (by rw [prog] at o; exact o))) left (by rw [k3]; exact unpaid) (by rw [prog, k1, k2, k3]; exact (at_iff dv).2 at_) ri
@@ -657,9 +669,14 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
     · rw [ite_eq_right charge]; rw [ite_eq_right (mt fee.mp charge)] at eq; exact eq
   obtain ⟨g', m, B, Wm, t, -, r⟩ := one_more b names life st hn ht on host N d (op := Life.opEscape) (v := 1) (s := Life.escape)
     (by decide +kernel) (fun e => absurd e (by decide)) hop (here := s1) iv (Sure.or (escape_sure T Y nb)) (fun j x w e => by
-      rcases only e with ⟨-, rfl⟩ | ⟨-, q⟩
+      rcases only e with ⟨-, rfl⟩ | ⟨r, q⟩
       · exact signer
-      · cases q) heard
+      · obtain ⟨rfl, hs⟩ := q rfl
+        rcases r with ⟨h, -⟩ | ⟨h, -⟩ | ⟨-, rfl, -⟩ | ⟨h, -⟩
+        · exact absurd h (by decide)
+        · exact absurd h (by decide)
+        · exact keyless hs
+        · exact absurd h (by decide)) heard
     (fun {m u} B Wm wk lv i hi no _ U hU t n' a => by
       obtain ⟨j, x, s, w, h1, h2, h3, sh, fu⟩ := began_shows N d B hi
       rw [h3] at a

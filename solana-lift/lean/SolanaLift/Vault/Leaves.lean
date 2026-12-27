@@ -4,7 +4,7 @@ import SolanaLift.Vault.Rise
 /-!
 # An account out of the last state of a dead vault, and what that writes
 
-`escape_acts`: an escape that goes through is the model's (`Moves.escape`) for a Solana account of the settled state, which is paid at its own address and asks for nothing else (`Takes.itself`).
+`escape_acts`: an escape that goes through is the model's (`Moves.escape`) for a Solana account of the settled state, which is paid at its own address (`Takes.itself`), and signed where the record is of lamports alone.
 
 * `account_ok`: what `accountF` hashes. The compression is the ledger's own (`compress_ok`), so the root it comes to is the model's of the record at its place (`climbing_ok`), and `opens_ok` has the model's `Opens` for
   every `Q` that holds the blocks that were hashed (`openBlocks`, a list of them). The record's address was hashed among them, for its place (`key_asked`).
@@ -450,9 +450,13 @@ def leaveSays (who : Nat → Nat) (o : After) : Bool :=
   o.rest = [.call 8] && o.sym.cells.all Cell.inHeap && knows o (leaveWs who) && knows o ((xAt, .ptr rData 2) :: (zInbox, was 2 vInbox) :: (List.range 4).map fun j => (zState + 8 * j, was 2 (vState + 8 * j))) &&
   [⟨.eq, .old .b1 2 (aData + vFrozen), .lit 1, true⟩] ∈ o.sym.facts
 
-/-- After it, up to where the record is made: seven checks, and what is paid is noted. -/
+/-- What `signsBare` leaves known: a word of the record's digest is not that of no data, or the account signed. -/
+def signFacts (who : Nat → Nat) : List Fact :=
+  (Out.emptyData.zipIdx.map fun (w, i) => ⟨.ne, .old .b8 rData (130 + 8 * i), .lit w, true⟩) ++ [⟨.ne, .old .b1 (who 3 + 1) aSigner, .lit 0, true⟩]
+
+/-- After it, up to where the record is made: eight checks, and what is paid is noted. -/
 def openWs (who : Nat → Nat) : List (Nat × V) := (zOpening, .ptr rData 2) :: leaveWs who
-def openText : List Stm := (escape.list.drop 17).take 8 ++ (leavePlace (key + lit aKey)).list
+def openText : List Stm := (escape.list.drop 17).take 9 ++ (leavePlace (key + lit aKey)).list
 def openOut (who : Nat → Nat) : After := only (through (regions 5 who) statements [4] 400 20 ⟨words (openWs who), [], openText⟩)
 
 def leaves_ : V := .old .b8 rData 170
@@ -461,7 +465,7 @@ def seedWs (who : Nat → Nat) : List (Nat × V) := [(slices, .lit (.ofNat (name
 def nextWs (who : Nat → Nat) : List (Nat × V) := (xAmount, leaves_) :: leaveWs who
 
 def openSays (who : Nat → Nat) (o : After) : Bool :=
-  o.sym.cells.all Cell.inHeap && knows o (nextWs who) &&
+  o.sym.cells.all Cell.inHeap && knows o (nextWs who) && decide (signFacts who ∈ o.sym.facts) &&
   [⟨.ne, .old .b8 rData 162, .lit 0, true⟩, ⟨.le, .old .b8 rData 162, .lit 3, true⟩, ⟨.ne, leaves_, .lit 0, true⟩].all (fun f : Fact => [f] ∈ o.sym.facts) &&
   (List.range 4).all (fun j => [⟨.eq, .old .b8 (who 3 + 1) (aKey + 8 * j), .old .b8 rData (98 + 8 * j), true⟩] ∈ o.sym.facts)
 
@@ -470,7 +474,7 @@ def newSays (who : Nat → Nat) (o : After) : Bool :=
   o.rest = [.call 4, nameStm] && knows o (seedWs who) && knows o [(cPayer, .ptr 1 0), (cTarget, .ptr 3 0), (cSeeds, .lit 3), (cLen, .lit 8)]
 
 /-- The lamports. -/
-def drawnOut (who : Nat → Nat) : After := only (through (regions 5 who) statements [] 400 20 ⟨words (nextWs who), [], escape.list.drop 26⟩)
+def drawnOut (who : Nat → Nat) : After := only (through (regions 5 who) statements [] 400 20 ⟨words (nextWs who), [], escape.list.drop 27⟩)
 def drawnSays (who : Nat → Nat) (o : After) : Bool :=
   o.rest = [] && keeps o.sym 2 (fields.erase vEscaped) && Sym.look .b1 2 (aData + vFrozen) o.sym.cells = some (.old .b1 2 (aData + vFrozen)) &&
   Sym.look .b8 2 (aData + vEscaped) o.sym.cells = some (.bin .add (was 2 vEscaped) leaves_) && Sym.look .b8 2 aLamports o.sym.cells = some (.bin .sub (lam 2) leaves_) &&
@@ -484,7 +488,7 @@ def drawnSays (who : Nat → Nat) (o : After) : Bool :=
 theorem escape_runs {who : Nat → Nat} (hw : who = id ∨ who = selfToo) :
     (through (regions 5 who) statements [8] 400 20 ⟨start 5 who, [], escape.list.take 17⟩ = some [leaveOut who] ∧ leaveSays who (leaveOut who) = true) ∧
     (through (regions 5 who) statements [4] 400 20 ⟨words (openWs who), [], openText⟩ = some [openOut who] ∧ openSays who (openOut who) = true ∧ newSays who (openOut who) = true) ∧
-    (through (regions 5 who) statements [] 400 20 ⟨words (nextWs who), [], escape.list.drop 26⟩ = some [drawnOut who] ∧ drawnSays who (drawnOut who) = true) ∧ createRuns 1 3 3 (.lit (.ofNat 8)) = true := by
+    (through (regions 5 who) statements [] 400 20 ⟨words (nextWs who), [], escape.list.drop 27⟩ = some [drawnOut who] ∧ drawnSays who (drawnOut who) = true) ∧ createRuns 1 3 3 (.lit (.ofNat 8)) = true := by
   rcases hw with rfl | rfl
   · exact ⟨⟨by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel⟩, by decide +kernel⟩
   · exact ⟨⟨by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel⟩, by decide +kernel⟩
@@ -626,6 +630,7 @@ structure Marks (S : Runtime) (g m : GuestMem) (A L : Nat → Nat) (D l : Nat) :
   kind : ∀ x, wd g (D + 162) = some x → x ≠ 0 ∧ x.toNat ≤ 3
   some_ : ∀ x, wd g (D + 170) = some x → x ≠ 0
   key : ∀ j, j < 4 → ∃ x, wd g (A 3 + (aKey + 8 * j)) = some x ∧ wd g (D + 98 + 8 * j) = some x
+  signs : dgAt4 g (.ofNat (D + 130)) = PanZk.Zkvm.SolanaSquared.Book.emptyData → ∀ x, g.load .b1 (.ofNat (A 3 + aSigner)) = some x → x ≠ 0
   long : ∀ i, i < 5 → aData + ((wd m (A i + aLen)).getD 0).toNat ≤ span (L i)
   place : Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), dgB (dgOf g (.ofNat (A 3 + aKey)))] (dgOf g (.ofNat (A 2 + aKey)))
   nobody : ∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0
@@ -635,7 +640,7 @@ structure Marks (S : Runtime) (g m : GuestMem) (A L : Nat → Nat) (D l : Nat) :
 theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g 5 A L D l) (hw : who = id ∨ who = selfToo) (q : Same 5 A who) (Z : Opened who g m A L D l)
     (r : Runs S statements (escape.list.drop 17) m g') : ∃ m3, Marks S g m3 A L D l ∧
       (∀ x ∈ nextWs who, heap ≤ x.1 ∧ x.1 + 8 ≤ heap + 32768 ∧ Says m3 .b8 x.1 (x.2.val ⟨baseOf A D l, extOf L, fun _ => 0, m⟩)) ∧
-      Runs S statements (escape.list.drop 26) m3 g' := by
+      Runs S statements (escape.list.drop 27) m3 g' := by
   have hi := W.high; have lo := W.low
   have i0 : input = 17179869184 := rfl
   have c0 : heap = 12884901888 := rfl
@@ -667,8 +672,8 @@ theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g
     exact given_of (p := D + 170) (w := .b8) Km (by omega) h1
   have R := Z.room
   -- Up to where the record is made.
-  obtain ⟨u1, r1, r2⟩ := Runs.cut (a := (escape.list.drop 17).take 8) (b := leavePlace (key + lit aKey) :: escape.list.drop 26) r
-  obtain ⟨m2, r3, rlast⟩ := Runs.cut (a := [leavePlace (key + lit aKey)]) (b := escape.list.drop 26) r2
+  obtain ⟨u1, r1, r2⟩ := Runs.cut (a := (escape.list.drop 17).take 9) (b := leavePlace (key + lit aKey) :: escape.list.drop 27) r
+  obtain ⟨m2, r3, rlast⟩ := Runs.cut (a := [leavePlace (key + lit aKey)]) (b := escape.list.drop 27) r2
   suffices h : Marks S g m2 A L D l ∧ ∀ x ∈ nextWs who, heap ≤ x.1 ∧ x.1 + 8 ≤ heap + 32768 ∧ Says m2 .b8 x.1 (x.2.val ⟨baseOf A D l, extOf L, fun _ => 0, m⟩) from
     ⟨m2, h.1, h.2, rlast⟩
   obtain ⟨o, ho, ε, v, eb, ex, e0, K1, log, rr⟩ := ran_known T W q Km.flat (lens Km) notes run3 (r1.join r3.list)
@@ -700,13 +705,14 @@ theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g
   have acct_ : ∀ {i o : Nat}, i < 5 → o + 8 ≤ 10328 → ∃ x, wd g (A i + o) = some x := fun hi ho => by have := five W _ hi; exact G.load F (w := .b8) (by omega) (by simp only [size]; omega)
   have common : ∀ {o : After}, openSays who o = true → Holds ε (regions 5 who) o.sym v → Keeps [(heap, 32768)] g v ∧ (∀ x, wd g (D + 162) = some x → x ≠ 0 ∧ x.toNat ≤ 3) ∧ (∀ x, wd g (D + 170) = some x → x ≠ 0) ∧
       (∀ j, j < 4 → ∃ x, wd g (A 3 + (aKey + 8 * j)) = some x ∧ wd g (D + 98 + 8 * j) = some x) ∧
+      (dgAt4 g (.ofNat (D + 130)) = PanZk.Zkvm.SolanaSquared.Book.emptyData → ∀ x, g.load .b1 (.ofNat (A 3 + aSigner)) = some x → x ≠ 0) ∧
       ∀ x ∈ nextWs who, heap ≤ x.1 ∧ x.1 + 8 ≤ heap + 32768 ∧ Says v .b8 x.1 (x.2.val ⟨baseOf A D l, extOf L, fun _ => 0, m⟩) := by
     intro o says K
     simp only [openSays, Bool.and_eq_true, decide_eq_true_eq, List.all_cons, List.all_nil, Bool.and_true, List.mem_range, List.all_eq_true (l := List.range 4)] at says
-    obtain ⟨⟨⟨cells, kn⟩, f1, f2, f3⟩, fk⟩ := says
+    obtain ⟨⟨⟨⟨cells, kn⟩, fs⟩, f1, f2, f3⟩, fk⟩ := says
     have k := K.only_heap cells
     rw [e0] at k
-    refine ⟨Km.trans k, fun x hx => ⟨?_, ?_⟩, fun x hx => ?_, fun j hj => ?_, fun x hx => ?_⟩
+    refine ⟨Km.trans k, fun x hx => ⟨?_, ?_⟩, fun x hx => ?_, fun j hj => ?_, fun bare x hx => ?_, fun x hx => ?_⟩
     · have f := K.fact f1
       simp only [Fact.holds, evalJcc64] at f
       rw [old bd (by omega) (by omega) (by decide) hx] at f
@@ -725,6 +731,32 @@ theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g
       simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
       rw [old b4 (by omega) (by omega) (by simp only [aKey]; omega) hx, old bd (by omega) (by omega) (by omega) (by rw [← Nat.add_assoc]; exact hy)] at f
       exact ⟨x, hx, by rw [f]; exact hy⟩
+    · -- The record's digest is that of no data, so of the five it is the signature that holds.
+      have words : ∀ o, o ≤ 160 → ∃ y, wd g (D + o) = some y := fun o ho => G.load F (w := .b8) (p := D + o) (by omega) (by simp only [size]; omega)
+      obtain ⟨y0, h0⟩ := words 130 (by decide); obtain ⟨y1, h1⟩ := words 138 (by decide); obtain ⟨y2, h2⟩ := words 146 (by decide); obtain ⟨y3, h3⟩ := words 154 (by decide)
+      rw [dgAt4_of (p := D + 130) h0 h1 h2 h3] at bare
+      simp only [PanZk.Zkvm.SolanaSquared.Book.emptyData, Dg.mk.injEq] at bare
+      obtain ⟨b0, b1', b2', b3'⟩ := bare
+      have e0 : y0 = 0x8d0d4daa0a22a69f := UInt64.toBitVec_inj.1 b0
+      have e1 : y1 = 0xd2225da9f93fa9ce := UInt64.toBitVec_inj.1 b1'
+      have e2 : y2 = 0x2963a44310df515a := UInt64.toBitVec_inj.1 b2'
+      have e3 : y3 = 0x6125b3c4f7c0e17f := UInt64.toBitVec_inj.1 b3'
+      subst e0 e1 e2 e3
+      have was_ : ∀ {o : Nat} {y : UInt64}, o < 300 → wd g (D + o) = some y → (V.old .b8 rData o).val ε = y := fun ho e => old bd (by omega) (by omega) (by omega) e
+      obtain ⟨f, hf, holds⟩ := K.facts _ fs
+      simp only [signFacts, Out.emptyData, List.zipIdx_cons, List.zipIdx_nil, List.map_cons, List.map_nil, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hf
+      rcases hf with rfl | rfl | rfl | rfl | rfl
+      · have holds : ((V.old .b8 rData 130).val ε != 0x8d0d4daa0a22a69f) = true := holds
+        rw [was_ (by decide) h0] at holds; exact absurd holds (by decide)
+      · have holds : ((V.old .b8 rData 138).val ε != 0xd2225da9f93fa9ce) = true := holds
+        rw [was_ (by decide) h1] at holds; exact absurd holds (by decide)
+      · have holds : ((V.old .b8 rData 146).val ε != 0x2963a44310df515a) = true := holds
+        rw [was_ (by decide) h2] at holds; exact absurd holds (by decide)
+      · have holds : ((V.old .b8 rData 154).val ε != 0x6125b3c4f7c0e17f) = true := holds
+        rw [was_ (by decide) h3] at holds; exact absurd holds (by decide)
+      · have holds : ((V.old .b1 (who 3 + 1) aSigner).val ε != 0) = true := holds
+        rw [old b4 (by omega) (by omega) (by decide) hx] at holds
+        exact bne_iff_ne.1 holds
     · rw [← to_m x hx]; exact knows_says K m0 kn x hx
   have key2 : ∀ {u : GuestMem}, (∀ j, j < 4 → ∃ x, wd g (A 2 + (aKey + 8 * j)) = some x ∧ wAt u (.ofNat (pdaAt + 8 * j)) = x) → dgOf u (.ofNat pdaAt) = dgOf g (.ofNat (A 2 + aKey)) := fun h =>
     dg4_congr fun j hj => by
@@ -732,7 +764,7 @@ theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g
       rw [ofNat_add, ofNat_add, Nat.add_assoc, wAt_load F h1]; exact h2
   have tv : TagSame g v := Z.tag.trans (tag_run K1 m0 e0 (by rcases hw with rfl | rfl <;> decide +kernel))
   -- It is made.
-  obtain ⟨Kv, h1, h2, h3, h4⟩ := common sa K1
+  obtain ⟨Kv, h1, h2, h3, hs, h4⟩ := common sa K1
   simp only [newSays, Bool.and_eq_true, decide_eq_true_eq] at na
   obtain ⟨⟨rest, k1⟩, k2⟩ := na
   have s1 := knows_says K1 m0 k1
@@ -817,7 +849,7 @@ theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g
     rw [rec_at x hx, off_nat (by decide), ofNat_add] at e'
     cases hy
     exact store_load Kc.flat e'
-  refine ⟨⟨(Kv.mono (by simp)).trans wide, R, G, ts, h1, h2, h3, fun i hi => ?_, ?_, fun j hj => ?_, ⟨fun j hj => ?_, ?_, named⟩, ?_⟩, fun x hx => ⟨(h4 x hx).1, (h4 x hx).2.1, ?_⟩⟩
+  refine ⟨⟨(Kv.mono (by simp)).trans wide, R, G, ts, h1, h2, h3, hs, fun i hi => ?_, ?_, fun j hj => ?_, ⟨fun j hj => ?_, ?_, named⟩, ?_⟩, fun x hx => ⟨(h4 x hx).1, (h4 x hx).2.1, ?_⟩⟩
   · by_cases e : i = 2
     · subst e
       rw [v2m (by omega) (by omega) (by omega), made.now.len, Option.getD_some, show (UInt64.ofNat 8).toNat = 8 from rfl]
@@ -922,7 +954,7 @@ theorem off_three {a b p n : Nat} (h1 : input ≤ p) (h2 : p + n ≤ a + 40 ∨ 
   · show p + n ≤ b + aLamports ∨ b + aLamports + 8 ≤ p; omega
 
 /-- **An escape is the model's**, for a Solana account of the last settled state. The opening is right under the port's root, the account was not paid and is now, and all that the record says it has goes
-from the vault to its own address. `hrec` says what is at the address of the record that it was paid. That record is made here (`PaidMark`), where nobody had the address. Who has the lamports may be
+from the vault to its own address. That account signed, if the record is of lamports alone: the port's step does not show it (`Moves.escape` hides what L1 saw), so it is said here. `hrec` says what is at the address of the record that it was paid. That record is made here (`PaidMark`), where nobody had the address. Who has the lamports may be
 who pays for that record, and then has less by what the record got (the last line). -/
 theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l)
     (h : escape.eval S statements (n + 1) d g = .ok g') {who : Nat → Nat} (hw : who = id ∨ who = selfToo) (q : Same 5 A who) {P : Port} {rent now : Nat} (hV : Held P rent g (A 1)) (k : Kept' P.v)
@@ -932,6 +964,7 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
         Q Dg.zero (Book.dgOf i) ∧ ∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) ∧
       Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), n)] (leftPort P i n) ∧ Held (leftPort P i n) rent g' (A 1) ∧
       (paidAt Q (leftPort P i n).v i ∧ PaidMark g' (A 2) (D + l)) ∧ TagSame g g' ∧
+      (dgAt4 g (.ofNat (D + 130)) = PanZk.Zkvm.SolanaSquared.Book.emptyData → ∀ x, g.load .b1 (.ofNat (A 3 + aSigner)) = some x → x ≠ 0) ∧
       ∃ y y' z z' : UInt64, wd g (A 3 + aLamports) = some y ∧ wd g' (A 3 + aLamports) = some y' ∧ wd g (A 2 + aLamports) = some z ∧ wd g' (A 2 + aLamports) = some z' ∧ z.toNat ≤ z'.toNat ∧
         y'.toNat + (if A 3 = A 0 then z'.toNat - z.toNat else 0) = y.toNat + n := by
   have c5 : c = 5 := count_first (N := 5) B (by decide) h
@@ -1080,12 +1113,12 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
   have worth : lamportsOf (openRec g (D + 2)) = ya.toNat := by
     show (if (dgAt4 g (.ofNat (D + 2 + 96 + 32 * 2))).a = 1#64 ∨ (dgAt4 g (.ofNat (D + 2 + 96 + 32 * 2))).a = 2#64 ∨ (dgAt4 g (.ofNat (D + 2 + 96 + 32 * 2))).a = 3#64 then (dgAt4 g (.ofNat (D + 2 + 96 + 32 * 2))).b.toNat else _) = _
     rw [ite_eq_left sol, mb.2]; rfl
-  have takes : Takes turbo Q N vault (openRec g (D + 2)) (out P.v.escaped i) none (dgOf g (.ofNat (A 3 + aKey))) ya.toNat := by
-    rw [← worth, ← key]; exact .itself _ _ _ _ _ _ _ sol
+  obtain ⟨p, takes⟩ : ∃ p, Takes turbo Q N vault (openRec g (D + 2)) (out P.v.escaped i) p (dgOf g (.ofNat (A 3 + aKey))) ya.toNat := by
+    rw [← worth, ← key]; exact ⟨_, .itself _ _ _ _ _ _ _ _ sol (.inl rfl)⟩
   have acts : Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), ya.toNat)] (leftPort P i ya.toNat) :=
-    .rest P _ _ (.escape P.v i _ _ none _ froz opens takes (Nat.pos_of_ne_zero fun h => n0 (UInt64.toNat_inj.mp h)) (by rw [out_none fresh, worth]; omega) within rich) rfl rfl rfl
+    .rest P _ _ (.escape P.v i _ _ p _ froz opens takes (Nat.pos_of_ne_zero fun h => n0 (UInt64.toNat_inj.mp h)) (by rw [out_none fresh, worth]; omega) within rich) rfl rfl rfl
   have tag : TagSame g g' := K.tag.trans (tag_run Kp List.mem_cons_self e0' (by rcases hw with rfl | rfl <;> decide +kernel))
-  refine ⟨ya.toNat, ⟨froz, fresh, plain, here, askd, K.nobody⟩, acts, ?_, ⟨⟨List.mem_cons_self, plain⟩, ?_⟩, tag, ?_⟩
+  refine ⟨ya.toNat, ⟨froz, fresh, plain, here, askd, K.nobody⟩, acts, ?_, ⟨⟨List.mem_cons_self, plain⟩, ?_⟩, tag, K.signs, ?_⟩
   · have kw : ∀ o' ∈ fields.erase vEscaped, ∀ x, dw g (A 1) o' = some x → dw g' (A 1) o' = some x := fun o' ho x e => by
       have small' : ∀ o' ∈ fields.erase vEscaped, aData + o' + 8 ≤ 10328 := by decide
       have := kept_word Kp mem.1 kf ho (x := x) (by rw [B2, e0']; exact (v3 (w := .b8) (small' o' ho)).trans e)
@@ -1189,7 +1222,7 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
       refine ⟨y3, y3 + ya, z, z, w3, h4, hz, by rw [still, b2_, w1]; exact hz, Nat.le_refl _, ?_⟩
       rw [ys, Nat.sub_self]; split <;> rfl
 
-/-- **An `ESCAPE` that the deployed program takes is the model's**, in the memory that the machine ends with. The premises on the accounts are those of `escape_acts`. -/
+/-- **An `ESCAPE` that the deployed program takes is the model's**, in the memory that the machine ends with, and of lamports alone the account that is paid signed it. The premises on the accounts are those of `escape_acts`. -/
 theorem vault_escapes {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState}
     (E : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) :
     ∃ g c A L D l, Began vm.mem g c A L D l ∧ InputOpcode S vm.mem g D l ∧
@@ -1198,6 +1231,7 @@ theorem vault_escapes {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Ru
       (Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), dgB (Book.dgOf i)] (dgOf g (.ofNat (A 2 + aKey))) → Says1 Q P g (A 2) (D + l) i) → ¬ Broken turbo Q →
       c = 5 ∧ ∃ n, i ∉ placed P.v ∧ Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), n)] (leftPort P i n) ∧ Held (leftPort P i n) rent v.mem (A 1) ∧
         (paidAt Q (leftPort P i n).v i ∧ PaidMark v.mem (A 2) (D + l)) ∧
+        (dgAt4 g (.ofNat (D + 130)) = PanZk.Zkvm.SolanaSquared.Book.emptyData → ∀ x, g.load .b1 (.ofNat (A 3 + aSigner)) = some x → x ≠ 0) ∧
         ∃ y y' z z' : UInt64, wd g (A 3 + aLamports) = some y ∧ wd v.mem (A 3 + aLamports) = some y' ∧ wd g (A 2 + aLamports) = some z ∧ wd v.mem (A 2 + aLamports) = some z' ∧ z.toNat ≤ z'.toNat ∧
           y'.toNat + (if A 3 = A 0 then z'.toNat - z.toNat else 0) = y.toNat + n) := by
   obtain ⟨g, c, A, L, D, l, B, opIn, r⟩ := vault_ran b hS E F e

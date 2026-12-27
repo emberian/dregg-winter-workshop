@@ -6,6 +6,7 @@ import PanZk.Zkvm.FrozenOwners
 import PanZk.Zkvm.FrozenAgent
 import PanZk.Zkvm.ShieldedFlowFrozenExit
 import PanZk.Zkvm.FrozenPartition
+import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 import PanZk.Zkvm.FrozenVenueRights
 
 /-!
@@ -23,8 +24,9 @@ An account of the settled ledger is **one item, or a pot of items**, and its rec
 * a basket deposit pays its recorded owner the native part after resolution or being passed over (`Pays.basket`, `FrozenBasket.covered`). Incomplete and waiting entries stay.
 * a concentrated range pays its owner the lamports of a full burn and collection, including fees (`Pays.range`, `FrozenRange.all_covered`). A position put aside still pays its uncollected debt.
 * a maker takes the lamports of one order book slot, by the current signer of the ring account (`Pays.maker`, `FrozenMaker.covered`). Fees and tokens stay behind.
+* a live classic SPL account created in the ledger pays its lamports to its signing owner. Its token balance is separate and stays in the ledger (Shows.token);
 * the account of a program that came down goes to its own address (`Pays.guest`);
-* an account that holds for others under a key that nobody opens as its own, as that of a ledger inside this one, pays shares: an account of the ledger below leaves by what its own kind asks there (`Pays.share`). The vault does not compare
+* an account that holds for others under a key that nobody opens as its own, as that of a ledger inside this one, pays shares: an account of the ledger below leaves by what its own kind asks there (`Pays.share`). A program account that went on into a child returns to its address (`Pays.came`). The vault does not compare
   the shares of one account with its lamports; the program that writes the receipts counts them (`EscapeItem.counted`), and `Left.cons`'s `room` is that count: the receipts written are at least those paid;
 * a registered DRGRIGHT cell leaves as a share of its issuer (Pays.right). The signer claims the whole balance or the pool spends a note. Covers pay what was posted, ladder bins their sales, venue cohorts their native share and dealer legs
   their market payout. The issuer must cover the book. The two cell counts bound units and the issuer count bounds lamports (FrozenVenueRights.bounded, FrozenVenueRights.all_fit);
@@ -33,13 +35,13 @@ An account of the settled ledger is **one item, or a pot of items**, and its rec
 * an account of private notes is a pot: a note and the money of a cleared order leave each under its own id (`Pays.pot`), and the account itself never does (`a_pot_is_no_item`).
 
 **What the vault holds covers all of them together** (`frozen_vault_covers_every_item`): after any payments, what every account still has and every entry that no batch took are at most the reserve, from which the lamports of settled
-exits were set aside. **Whoever has not been paid can be** (`whoever_was_not_paid_can_be`), in any order, unless another item that was paid has the same id. The three owners have what the program asks of them: `a_solana_key_leaves`,
+exits were set aside. **Whoever has not been paid can be** (`whoever_was_not_paid_can_be`), in any order, unless another item that was paid has the same id. The following theorems show what each holder can present. See also `a_token_owner_leaves` for a live SPL account. `a_solana_key_leaves`,
 `a_key_leaves`, `an_account_leaves_by_its_proofs`, and `what_waits_leaves` for what is at the address of an account that nobody made.
 
 **A part, and the rest.** An id is used once, so what the last step leaves in an account stays in the vault. It is the holder that says so: `a_step_is_not_the_last` has that the word signed for a step on the way is not that of a last one, so
 nobody can end the account of another with less than its holder asked for. Each step is an update that the treasury's circuit admits, or a leg that the account's floor allows (`every_leg_keeps_the_floor`).
 
-**Not everybody is paid.** There is no receipt out of a market without an identified holder, a venue without a priced native right, a pool without recorded ownership, an agent's undecided funds, a contract without a bounty, a token account or a program's account that was made in the ledger. Their lamports are among what every
+**Not everybody is paid.** There is no receipt out of a market without an identified holder, a venue without a priced native right, a pool without recorded ownership, an agent's undecided funds, a contract without a bounty, a mint, an extension account or another program's account that was made in the ledger. Their lamports are among what every
 account "still has" in the theorem, and stay in the vault. A share needs `room`: whoever is in a ledger whose accounts have more than is held for it may come too late.
 
 What an accepted run of the program says is taken here as `Pays`; that the emitted program asks for all of it is read off its text and not proved.
@@ -100,6 +102,8 @@ def AtOnce : Seen M → Prop
 
 /-- **What the program asks before it writes a receipt for `n` lamports of an account**, by the record of it, to be paid to `to`. `signed k`: the address `k` signs in the transaction, which a program's address does by a call. -/
 inductive Shows (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) : List Dg → Dg → Nat → Prop where
+  | token (k : Dg) (data_ : TokenData) (l asset qty : Word) (live : data_.Live) (sig : signed data_.owner) :
+      Shows H Q N vault signed onTime [k, data_.digest (keccakPerm 24), ⟨2#64, l, asset, qty⟩, Dg.zero, Dg.zero, Dg.zero] data_.owner l.toNat
   | itself (k to : Dg) (l : Word) (sig : signed k) : Shows H Q N vault signed onTime [k, emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] to l.toNat
   | whole (k x m fl cm pt to : Dg) (p : Seen M) (n : Nat) (tag : Keyed m) (once : AtOnce p) (takes : Takes H Q N vault [k, x, m, fl, cm, pt] 0 (some p) to n) :
       Shows H Q N vault signed onTime [k, x, m, fl, cm, pt] to n
@@ -113,15 +117,17 @@ inductive Shows (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg 
 
 /-! ## Items -/
 
-/-- What leaves under an id of its own: something in the pot of the account `k`; the account `k`; or the account of a program that came down, by the digest that its record has. -/
+/-- What leaves under an id of its own: something in the pot of the account `k`; the account `k`; the account of a program that came down, by the digest that its record has; the
+account `k` of the ledger `name` below; or the account `k` of a program that went on into the ledger `name`, by the digest that its record has there. -/
 inductive Item where
   | pot (k : Dg) (i : Within)
   | account (k : Dg)
   | guest (x : Dg)
   | share (name k : Dg)
+  | came (name k x : Dg)
 
 def Item.shared : Item → Prop
-  | .share _ _ => True
+  | .share _ _ | .came _ _ _ => True
   | _ => False
 
 /-- The item that an account is, by its record. -/
@@ -136,11 +142,29 @@ theorem Shows.item {R : List Dg} {to : Dg} {n : Nat} (h : Shows H Q N vault sign
   have keyed {m x : Dg} (t : Keyed m) : ¬ (m.a = 1#64 ∧ x ≠ emptyData) := by
     rintro ⟨e, -⟩; rcases t with t | t <;> rw [t] at e <;> exact absurd e (by decide)
   cases h with
+  | token => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right fun h => absurd (show (2#64 : Word) = 1#64 from h.1) (by decide)⟩
   | itself => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right fun h => h.2 rfl⟩
   | whole _ _ _ _ _ _ _ _ _ tag => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right (keyed tag)⟩
   | treasury _ _ _ _ _ _ _ _ _ _ tag => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right (keyed tag)⟩
   | proved _ _ _ _ _ _ _ _ tag => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right (keyed tag)⟩
   | unmade => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right fun h => h.2 rfl⟩
+
+/-- A live account with eleven tokens pays seven lamports to the signing owner. -/
+example (k owner mint : Dg) :
+    let a : TokenData := ⟨mint, owner, [0, 0, 0, 0, 0x100000000, 0, 0, 0, 0, 0, 0, 0]⟩
+    Shows H Q N vault (· = owner) (fun _ => False)
+      [k, a.digest (keccakPerm 24), ⟨2#64, 7#64, 1#64, 11#64⟩, Dg.zero, Dg.zero, Dg.zero] owner 7 := by
+  intro a
+  have live : a.Live := by
+    constructor
+    · rfl
+    · change (0x100000000#64 : Word) >>> 32 = 1#64
+      decide
+    · change (0#64 : Word) &&& 0xff#64 = 0#64
+      decide
+    · change (0#64 : Word).toNat < 2 ^ 40
+      decide
+  exact Shows.token k a 7#64 1#64 11#64 live rfl
 
 /-- Nobody opens the key `x` as one that an account leaves by: it is none that L1 makes, no tree of one-time keys, and no proof is under it. For the key of a ledger inside another this is `ledgerKey_is_not_one` and its label. -/
 def Unread (H : Comp) (Q : Asked) (N : Native M) (x : Dg) : Prop :=
@@ -150,9 +174,14 @@ theorem Unread.shows {x : Dg} (u : Unread H Q N x) {k m fl cm pt to : Dg} {n : N
   obtain ⟨none_, tree, unproved⟩ := u
   intro t
   cases t with
+  | token =>
+    rcases keyed with h | h
+    · exact absurd (show (2#64 : Word) = tagPlain from h) (by decide)
+    · exact absurd (show (2#64 : Word) = tagFloor from h) (by decide)
   | itself => exact not_keyed _ keyed
   | whole _ _ _ _ _ _ _ p _ _ once takes =>
     cases takes with
+    | itself _ _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
     | oneTime _ _ _ _ _ _ _ _ ps path _ sig => obtain ⟨_, _, sig⟩ := sig; exact tree _ _ _ _ sig
     | signer _ _ _ _ _ _ _ pk _ made => exact none_ _ made rfl
     | owner _ _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
@@ -266,6 +295,12 @@ inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg �
       (inst : Opens H Q root (slotOf i) [i, p.vk, m, fl, p.commitment, pt]) (keyed : Keyed m) (holder : holds p.vk)
       (proof : p.Proved i vault root to nf n) :
       Pays H Q N vault signed onTime holds Q' d pots root (.share Dg.zero nf) place to n
+  /-- The account `k` of a program that came down and went on into the ledger `nm`, to its own address (`EscapeBelow.home`). The record that it left here is of no account any more (`away`): that it says which ledger the account went into, whose
+  it was and what it left with is read by the program and not said here. -/
+  | came (i x m fl cm pt nm st k away y to : Dg) (l₀ l : Word) (us : List (List Dg × Nat)) (q : List Dg) (place : Nat) (here : place = slotOf i) (inst : Opens H Q root (slotOf i) [i, x, m, fl, cm, pt]) (keyed : Keyed m) (holder : holds x)
+      (nested : Nested H Q [i] (nameBelow H vault i) cm us q nm st) (left : Opens H Q root (slotOf k) [k, away, ⟨1#64, l₀, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero]) (went : away ≠ emptyData)
+      (opens : Opens H Q st (slotOf k) [k, y, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero]) (down : y ≠ emptyData) (home : to = k) (some_ : 0 < l.toNat) :
+      Pays H Q N vault signed onTime holds Q' d pots root (.came nm k y) place to l.toNat
   | pot (P : Pot) (mem : P ∈ pots) (i : Within) (place : Nat) (here : place = slotOf P.key) (to : Dg) (n : Nat) (pays : P.Pays Q' d i n) (some_ : 0 < n) : Pays H Q N vault signed onTime holds Q' d pots root (.pot P.key i) place to n
 
 namespace PublicRight
@@ -551,6 +586,8 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
         rw [q] at t; simp only [lamportsOf, true_or, ite_true] at t; show l'.toNat ≤ _; omega
     | share i x m fl cm pt nm st k _ us q R _ here _ inst keyed holder nested opens shows_ some_ fits =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
+    | came i x m fl cm pt nm st k away y _ l₀ l us q _ here inst keyed holder =>
+      exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | right i x m fl cm pt nm k _ here inst keyed holder c used retired debt counts owner price quoted rich =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | partition i m fl pt nf _ p _ _ here inst keyed holder proof =>
@@ -761,11 +798,26 @@ theorem no_item_is_paid_twice {v : Vault7} (h : Reached7 H Q N vault signed onTi
     obtain ⟨q, hq, e⟩ := List.mem_map.1 m
     exact List.mem_map.2 ⟨q, hq, by rw [e]⟩
 
-/-! ## The three owners -/
+/-! ## What holders can present -/
 
 variable {cfg : Config}
 
 theorem opens_here (nb : ¬ Broken H Q) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {e : Key × Account} (m : e ∈ s.accounts) : Opens H Q v.root (slotOf (nar e.1)) (enc e.1 e.2) := account_opens nb u m
+
+/-- The owner recorded in a live SPL account receives its entire lamport balance.
+The quantity of tokens is a different word and never contributes to the payment. -/
+theorem a_token_owner_leaves (nb : ¬ Broken H Q) {v : Vault7} {s : L2State} (u : Under H Q v.book s)
+    {k : Key} {l qty : Nat} {asset : Word} {a : TokenData}
+    (here : (k, .svm l (some (asset, qty)) (wide (a.digest (keccakPerm 24)))) ∈ s.accounts)
+    (some_ : 0 < l) (live : a.Live) (sig : signed a.owner) :
+    Pays H Q N vault signed onTime holds Q' d pots v.root (.account (nar k)) (slotOf (nar k)) a.owner l := by
+  have small : l < lim := by have g := u.good.ledger.accounts _ here; cases g; assumption
+  have o := opens_here nb u here
+  simp only [enc, nar_wide] at o
+  have n : (w64 l).toNat = l := lim_word small
+  have t := Shows.token (H := H) (Q := Q) (N := N) (vault := vault) (onTime := onTime) (nar k) a (w64 l) asset (w64 qty) live sig
+  rw [n] at t
+  exact .account _ _ _ _ _ _ a.owner l o t some_ (by simp [lamportsOf, n])
 
 /-- **A Solana key has its lamports, wherever it says.** -/
 theorem a_solana_key_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {k : Key} {l : Nat} (here : (k, .svm l none cfg.empty) ∈ s.accounts) (some_ : 0 < l) (sig : signed (nar k)) (to : Dg) :
@@ -859,7 +911,7 @@ theorem every_leg_keeps_the_floor {allows : Floors} {f : Digest} {x : Dg} (holds
   simp only [l1Backend, decide_eq_true_eq]
   exact ⟨_, _, _, _, _, _, _, _, _, _, rfl, rfl, h⟩
 
-#assert_std_axioms room_of_count a_share_leaves Shows.item Unread.shows a_pot_is_no_item left_is_fine Fine.low paid_is_out reached_kept7 frozen_vault_covers_every_item whoever_was_not_paid_can_be no_item_is_paid_twice a_solana_key_leaves a_key_leaves an_account_leaves_by_its_proofs
+#assert_std_axioms a_token_owner_leaves room_of_count a_share_leaves Shows.item Unread.shows a_pot_is_no_item left_is_fine Fine.low paid_is_out reached_kept7 frozen_vault_covers_every_item whoever_was_not_paid_can_be no_item_is_paid_twice a_solana_key_leaves a_key_leaves an_account_leaves_by_its_proofs
   what_waits_leaves all_that_waits_leaves a_step_is_not_the_last every_leg_keeps_the_floor
 
 end PanZk.Zkvm.FrozenVaultItems

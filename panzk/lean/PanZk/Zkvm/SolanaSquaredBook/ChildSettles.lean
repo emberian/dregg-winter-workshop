@@ -312,6 +312,7 @@ theorem leg_is_a_batch {vk : Dg} (own : Own H Q N vk) {st : LegStatement} {p : S
     | program => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a, q, _⟩ := of_decide_eq_true h; exact own.read _ a (q.symm.trans (wide_inj e).symm)
     | vault => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a, q, _⟩ := of_decide_eq_true h; exact own.read _ a (q.symm.trans (wide_inj e).symm)
     | tx => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a⟩ := of_decide_eq_true h; exact a
+    | address => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a⟩ := of_decide_eq_true h; exact a
     | oneTime => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, _, _, a⟩ := of_decide_eq_true h; obtain rfl := wide_inj e; exact own.tree _ _ _ _ a
     | proof => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a⟩ := of_decide_eq_true h; obtain rfl := wide_inj e; rw [own.book] at a; cases a
   · exact ⟨i, e⟩

@@ -1290,7 +1290,7 @@ fn a_dead_committee_sends_the_accounts_home() {
     c.fetch(late.pubkey());
     c.is_there(late.pubkey(), 3);
     let (was, escape_data) = (n.l1.balance(&hers).unwrap(), unhex(&shows(&hers)["escape"]["self"]));
-    let paid = n.l1.execute_action(&L1Action::EscapeAccount { key: hers, recipient: hers, escape_data, ed25519_consent: None, onetime_consent_run: None }).unwrap();
+    let paid = n.l1.escape_itself(&[], &Keypair::new_from_array(c.alice.to_bytes()), &escape_data).unwrap();
     assert_eq!(n.l1.balance(&hers).unwrap(), was + purse);
     println!("out of a dead network: a counter for {landed} units, one that no batch took in for {back}, a wallet's lamports for {paid}");
     assert_eq!(n.see().vault_lamports, rent + fees, "the fees are nobody's to take");

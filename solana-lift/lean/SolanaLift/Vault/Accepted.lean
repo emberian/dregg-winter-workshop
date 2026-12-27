@@ -13,7 +13,7 @@ read off the chain before they send it. Nobody else has to do anything, or to si
 * `reclaim_accepted`: an entry of a frozen vault that no batch took goes back, to the account that it names. And its lamports are there afterwards; that this is the model's step is `reclaim_acts`, of the same run.
 * `claim_accepted`: an exit of a settled batch that was not claimed is paid to whom it is, whoever shows it.
 * `deposit_accepted`: a deposit goes through, for whoever has the lamports and what the entry's record costs. That somebody sent lamports to the record's address before does not stop it.
-* `escape_accepted`: an account of the last state of a frozen vault is paid at its own address, with nobody's help: the account may itself send it, and make the record that it was paid.
+* `escape_accepted`: an account of the last state of a frozen vault is paid at its own address, with nobody's help: the account may itself send it, and make the record that it was paid. Of lamports alone it signs.
   That others share digits of its place does not stop it: its opening goes up through more trees then, one to eight.
 
 Each ends in `Thru`: with enough rounds the evaluation is `ok`. `Carried` makes a transaction of it, and one more step of the program's life. What the instruction did is said of the same run by `freeze_acts`, `reclaim_acts`, `claim_acts`, `deposit_acts` and `escape_acts`.
@@ -1598,7 +1598,7 @@ end
 
 def restT : List Stm := escape.list.drop 17
 def createS : Stm := create (at_ xLander) (at_ xRecord) [(lit (nameAt 0), 8), (vault + lit aKey, 32), (key + lit aKey, 32)] 8
-def askT : List Stm := restT.take 8 ++ (leavePlace (key + lit aKey)).list.take 2
+def askT : List Stm := restT.take 9 ++ (leavePlace (key + lit aKey)).list.take 2
 def entered (who : Nat → Nat) : Way := (escA who).1.knows openSpans openedWs []
 
 def escWalk (who : Nat → Nat) (ss : List Stm) (a : Way) : Way × List Need := (walks (escU who) escCap 400 1 ss a).getD default
@@ -1606,11 +1606,12 @@ def escAsk (who : Nat → Nat) : Way × List Need := escWalk who askT (entered w
 def escLaid (who : Nat → Nat) : Way × List Need := escWalk who (createS.list.take 5) (escAsk who).1
 def escMade (who : Nat → Nat) (c3 c4 : Bool) : Way × List Need := escWalk who [.call 4] { (escLaid who).1 with picks := [c3, c4, c4] }
 def escNamed (who : Nat → Nat) (c3 c4 : Bool) : Way × List Need := escWalk who [nameStm] (escMade who c3 c4).1
-def escPaid (who : Nat → Nat) (a : Way) : Way × List Need := escWalk who (restT.drop 9) a
+def escPaid (who : Nat → Nat) (a : Way) : Way × List Need := escWalk who (restT.drop 10) a
 
 /-- What is asked of the opened record; and that the program does not own the one at the address of the record that the account was paid. -/
 def recAsks (k : Nat) : List (List Fact) :=
-  [[⟨.ne, .old .b8 rData 162, .lit 0, true⟩]] ++ [[⟨.le, .old .b8 rData 162, .lit 3, true⟩]] ++ [[⟨.ne, leaves_, .lit 0, true⟩]] ++ [[⟨.lt, leaves_, .lit limit, true⟩]] ++ nes k aOwner rProg 0 ++ eqs k aKey rData 98 ++ nes 3 aOwner rProg 0
+  [[⟨.ne, .old .b8 rData 162, .lit 0, true⟩]] ++ [[⟨.le, .old .b8 rData 162, .lit 3, true⟩]] ++ [[⟨.ne, leaves_, .lit 0, true⟩]] ++ [[⟨.lt, leaves_, .lit limit, true⟩]] ++ nes k aOwner rProg 0 ++ eqs k aKey rData 98 ++ nes 3 aOwner rProg 0 ++
+  [(Out.emptyData.zipIdx.map fun (w, i) => ⟨.ne, .old .b8 rData (130 + 8 * i), .lit w, true⟩) ++ [⟨.ne, .old .b1 k aSigner, .lit 0, true⟩]]
 /-- And before the lamports go to the account in place `k`, which has `has`. -/
 def paidAsks (has : V) : List (List Fact) :=
   [[⟨.le, was 2 vExited, was 2 vTaken, true⟩]] ++ [[⟨.le, leaves_, .bin .sub most (was 2 vEscaped), true⟩]] ++ [[⟨.le, .bin .add (was 2 vEscaped) leaves_, .bin .sub (was 2 vTaken) (was 2 vExited), true⟩]] ++ [[⟨.le, leaves_, lam 2, true⟩]] ++
@@ -1619,7 +1620,7 @@ def paidAsks (has : V) : List (List Fact) :=
 def madeHas (k : Nat) (c3 c4 : Bool) : V := if k = 1 ∧ c4 = true then .bin .sub (lam 1) (payV 136 5 c3 c4) else lam k
 
 def wayIs (who : Nat → Nat) (ss : List Stm) (a : Way) (r : Way × List Need) (ok : Need → Bool) : Bool := decide (walks (escU who) escCap 400 1 ss a = some r) && r.2.all ok
-def paidFits (who : Nat → Nat) (a : Way) (has : V) : Bool := wayIs who (restT.drop 9) a (escPaid who a) (·.plain (paidAsks has)) &&
+def paidFits (who : Nat → Nat) (a : Way) (has : V) : Bool := wayIs who (restT.drop 10) a (escPaid who a) (·.plain (paidAsks has)) &&
   decide (Sym.look .b8 (who 3 + 1) aLamports (escPaid who a).1.sym.cells = some (.bin .add has leaves_)) && tagHeld (escPaid who a).1
 def askFits (who : Nat → Nat) : Bool :=
   wayIs who askT (entered who) (escAsk who) (·.plain (recAsks (who 3 + 1))) && wayIs who (createS.list.take 5) (escAsk who).1 (escLaid who) (fun _ => false)
@@ -1645,7 +1646,7 @@ variable {S : Runtime} {K : List UInt8 → Nat → UInt64} {Q : Asked} {g0 g : G
 theorem paid_step (T : Tidy' S) (Y : SystemDoes S) {ε : Env} {X : Way} {has : V} {hv n : UInt64} {m : GuestMem} (h : paidFits who X has = true) (st : Stood S ε (escU who) escCap X m) (b3 : ε.base 3 = A 2) (u3 : 3 ∈ escU who)
     (uk : who 3 + 1 ∈ escU who) (k5 : who 3 < 5) (bk : ε.base (who 3 + 1) = A 3)
     (facts : ∀ ε', ε.Grows ε' X.sym.given → (∀ f ∈ paidAsks has, ∃ x ∈ f, x.holds ε') ∧ has.val ε' = hv ∧ leaves_.val ε' = n) :
-    ∃ mb, Thrus S 1 (restT.drop 9) m mb ∧ wd mb (A 3 + aLamports) = some (hv + n) ∧ Ends ε.g0 mb ∧
+    ∃ mb, Thrus S 1 (restT.drop 10) m mb ∧ wd mb (A 3 + aLamports) = some (hv + n) ∧ Ends ε.g0 mb ∧
       ∀ v, Sym.look .b8 3 aData (escPaid who X).1.sym.cells = some (.lit v) → wd mb (A 2 + aData) = some v := by
   obtain ⟨h, h4⟩ := Bool.and_eq_true_iff.1 h
   obtain ⟨h2, h3⟩ := Bool.and_eq_true_iff.1 h
@@ -1705,14 +1706,18 @@ structure ShowsAccount (g : GuestMem) (D l : Nat) (P : Port) (n : UInt64) : Prop
   some_ : n ≠ 0
   most : n < limit
 
+/-- The record that the data open has data, or the account that is paid signs the transaction: what `signsBare` asks. -/
+def SignsBare (g : GuestMem) (A : Nat → Nat) (D : Nat) : Prop :=
+  (∃ (i : Nat) (w : UInt64), (w, i) ∈ Out.emptyData.zipIdx ∧ ∃ x, wd g (D + (130 + 8 * i)) = some x ∧ x ≠ w) ∨ g.load .b1 (.ofNat (A 3 + aSigner)) = some 1
+
 set_option maxRecDepth 8000 in
 set_option maxHeartbeats 6400000 in
-/-- **An account of the last state of a frozen vault is paid at its own address**, whoever sends the escape, and it may be the account itself: with the vault, the record that it was paid, the account and the System program. It
+/-- **An account of the last state of a frozen vault is paid at its own address**, whoever sends the escape, and it may be the account itself, which signs where the record is of lamports alone (`signed`): with the vault, the record that it was paid, the account and the System program. It
 was not paid, so that record is not there, and who sends the escape makes it. What the vault has for its last state's accounts, what batches took in less what they let out and what has left since, covers the account: so it does where
 that state's accounts have together what the ledger holds. When the recipient pays for the record, the deduction is exactly the shortfall above its prior balance. -/
 theorem escape_accepted {l : Nat} (Sv : Serves S) (Py : Pays S (progOf g D l)) {rate years : UInt64} (Rn : Rents S rate years) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g 5 A L D l) (W : Whole g D l)
     (here : OurVault (progOf g D l) ⟨g, A 1⟩) (hV : Held P rent g (A 1)) (kp : Kept' P.v) (froz : P.v.frozen = true) (four : dw g (A 1) (vState + 32) = some 0 ∧ dw g (A 1) (vState + 40) = some 0 ∧ g.load .b2 (.ofNat (A 1 + (aData + (vState + 48)))) = some 0)
-    {n : UInt64} (shows : ShowsAccount g D l P n) (key : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = wd g (D + (98 + 8 * j))) (other : ¬ (Acc.mk g (A 3)).own (progOf g D l)) (left : P.v.left + n.toNat ≤ P.v.taken - amt P.v.exits)
+    {n : UInt64} (shows : ShowsAccount g D l P n) (signed : SignsBare g A D) (key : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = wd g (D + (98 + 8 * j))) (other : ¬ (Acc.mk g (A 3)).own (progOf g D l)) (left : P.v.left + n.toNat ≤ P.v.taken - amt P.v.exits)
     (unpaid : ¬ paidAt Q P.v (slotOf (keyOf_ g A 3))) (at_ : At S Q (progOf g D l) (keyOf_ g A 1) .places (slotOf (keyOf_ g A 3)) (keyOf_ g A 2)) (r : Rec S K Q (progOf g D l) (keyOf_ g A 1) P Bs (keyOf_ g A 2) ⟨g, A 2⟩)
     (make : ¬ (Acc.mk g (A 2)).own (progOf g D l) → MakesRecord g A (perByte rate years)) (sys : ∀ j, j < 4 → wd g (A 4 + (aKey + 8 * j)) = some 0)
     (apart_ : ∀ i j, i < 5 → j < 5 → i ≠ j → ¬ (i = 0 ∧ j = 3) → ¬ (i = 3 ∧ j = 0) → A i ≠ A j) (k0 : keyOf_ g A 3 ≠ keyOf_ g A 1) (k1 : keyOf_ g A 3 ≠ keyOf_ g A 2)
@@ -1812,7 +1817,7 @@ theorem escape_accepted {l : Nat} (Sv : Serves S) (Py : Pays S (progOf g D l)) {
     Classical.byContradiction fun none_ => no ((own_iff W B hi).2 fun j hj x hx y hy => Classical.byContradiction fun ne => none_ ⟨j, hj, x, y, hx, hy, ne⟩)
   have own : ¬ (Acc.mk g (A 2)).own (progOf g D l) := fun o => unpaid (r.says at_ o).2.2.2
   have recs : ∀ {ε : Env}, Good ε → ∀ f ∈ recAsks (who 3 + 1), ∃ x ∈ f, x.holds ε := fun {ε} a => by
-    refine and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (one_holds (ne_fact ?_)) (one_holds (le_fact ?_))) (one_holds (ne_fact ?_))) (one_holds (lt_fact ?_))) (nes_hold ?_)) (eqs_hold fun j hj => ?_)) (nes_hold ?_)
+    refine and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (one_holds (ne_fact ?_)) (one_holds (le_fact ?_))) (one_holds (ne_fact ?_))) (one_holds (lt_fact ?_))) (nes_hold ?_)) (eqs_hold fun j hj => ?_)) (nes_hold ?_)) fun f hf => ?_
     · rw [od (w := .b8) a kd1]; exact kd2
     · rw [od (w := .b8) a kd1]; exact UInt64.le_iff_toNat_le.1 kd3
     · rw [nw a]; exact shows.some_
@@ -1823,6 +1828,10 @@ theorem escape_accepted {l : Nat} (Sv : Serves S) (Py : Pays S (progOf g D l)) {
       rw [ow (i := who 3) a lt3 (by rw [← e3]; exact hx), od (w := .b8) (o := 98 + 8 * j) a ((key j hj).symm.trans hx)]
     · obtain ⟨j, hj, x, y, hx, hy, ne⟩ := not_own (i := 2) (by decide) own
       exact ⟨j, hj, by rw [ow (i := 2) a (by decide) hx, old_prog a.1 a.2 (o := 0 + 8 * j) (by rw [Nat.zero_add]; exact hy)]; exact ne⟩
+    · cases List.mem_singleton.1 hf
+      rcases signed with ⟨i, w, hw, x, hx, ne⟩ | sg
+      · exact ⟨_, List.mem_append_left _ (List.mem_map.2 ⟨(w, i), hw, rfl⟩), ne_fact (by rw [od (w := .b8) a hx]; exact ne)⟩
+      · exact ⟨_, List.mem_append_right _ (List.mem_singleton_self _), ne_fact (by rw [old_word (i := who 3) a.1 a.2 (by omega) (by rw [← e3]; exact sg)]; show (1 : UInt64) ≠ 0; decide)⟩
   -- The last seed is the account's address.
   have b4 : ∀ {ε : Env}, Good ε → ε.base (who 3 + 1) = A 3 := fun a => by rw [base a lt3, ← e3]
   have strong : ∀ {ε : Env}, Good ε → Reach ε (escU who) (capOf l) := fun {ε} a => by
@@ -1854,8 +1863,8 @@ theorem escape_accepted {l : Nat} (Sv : Serves S) (Py : Pays S (progOf g D l)) {
   have fk := few 3 (by decide) lk lk1
   have nl := UInt64.lt_iff_toNat_lt.1 shows.most
   have lim : limit.toNat = 2 ^ 62 := rfl
-  have parts : escape.list = escape.list.take 16 ++ ([.call 8] ++ (restT.take 8 ++ ([leavePlace (Crossing.key + lit aKey)] ++ restT.drop 9))) := rfl
-  have done : ∀ {mt mp mb : GuestMem}, Thrus S 1 (restT.take 8) m2 mt → Thru S 1 (leavePlace (Crossing.key + lit aKey)) mt mp → Thrus S 1 (restT.drop 9) mp mb → Thru S 1 escape g mb := fun h1 h2 h3 => Thru.of_list (by
+  have parts : escape.list = escape.list.take 16 ++ ([.call 8] ++ (restT.take 9 ++ ([leavePlace (Crossing.key + lit aKey)] ++ restT.drop 10))) := rfl
+  have done : ∀ {mt mp mb : GuestMem}, Thrus S 1 (restT.take 9) m2 mt → Thru S 1 (leavePlace (Crossing.key + lit aKey)) mt mp → Thrus S 1 (restT.drop 10) mp mb → Thru S 1 escape g mb := fun h1 h2 h3 => Thru.of_list (by
     rw [parts]; exact rA.append (Thrus.append ⟨_, rB, rfl⟩ (h1.append (Thrus.append ⟨_, h2, rfl⟩ h3))))
   obtain ⟨wN, wM⟩ := escape_way hw
   -- The record is made.
@@ -1948,7 +1957,7 @@ theorem escape_accepted {l : Nat} (Sv : Serves S) (Py : Pays S (progOf g D l)) {
   obtain ⟨hv2, hv3⟩ := hv2
   obtain ⟨mb, r2, last, en, name⟩ := paid_step T Y (hv := hv) (n := n) m9 st6 (base (i := 2) g6 (by decide)) u3 uk lt3 (b4 g6) fun ε G =>
     ⟨paids (hv := hv) (grows g6 G) (hv1 ε G) (by omega), hv1 ε G, nw (grows g6 G)⟩
-  obtain ⟨mt, t1', t2'⟩ := Thrus.cut (a := restT.take 8) (b := (leavePlace (Crossing.key + lit aKey)).list.take 2) rT
+  obtain ⟨mt, t1', t2'⟩ := Thrus.cut (a := restT.take 9) (b := (leavePlace (Crossing.key + lit aKey)).list.take 2) rT
   have cr : Thru S 1 createS m3 m5 := Thru.of_list (by rw [show createS.list = createS.list.take 5 ++ [.call 4] from rfl]; exact rL.append ⟨_, rC, rfl⟩)
   refine ⟨mb, lk, _, done t1' (Thru.of_list (by
     rw [show (leavePlace (Crossing.key + lit aKey)).list = (leavePlace (Crossing.key + lit aKey)).list.take 2 ++ [createS, nameStm] from rfl]; exact t2'.append ⟨_, cr, _, rN, rfl⟩)) r2, g6.2 ▸ en, fun _ => name _ (of_decide_eq_true m10), lk1, last, lr, lr1, ?_⟩

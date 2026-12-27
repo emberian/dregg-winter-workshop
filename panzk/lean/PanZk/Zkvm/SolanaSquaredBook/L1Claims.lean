@@ -77,6 +77,8 @@ inductive Seen (M : Type) where
   | oneTime (sig : Sig) (path : List Dg)
   /-- A finished check of a proof under the account's own key. -/
   | proof
+  /-- The account of the transaction with this address signed it: with its own key, or a program for an address of its. -/
+  | address (k : Dg)
 
 variable {M : Type}
 
@@ -109,7 +111,7 @@ noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : 
         (a = 0#64 ∧ d1 = 0#64 ∧ d0.toInt = (i : Int) - o) ∧ N.signs owner (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
     | .oneTime ps path => ∃ u : Word, slot.toNat ≤ u.toNat ∧ SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce u)) ps path
     | .proof => N.proves v (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) = true
-    | .tx _ => False)
+    | .tx _ | .address _ => False)
   handover vk u key n next p := match p with
     | .oneTime ps path => decide (∃ (v k x : Dg) (m : Word), vk = wide v ∧ key = wide k ∧ next = wide x ∧ n = m.toNat ∧
         u = wide (chain H (handoverOf k x m)) ∧ SigOk H Q v m.toNat (chain H (changeOf H v k x m inst)) ps path)

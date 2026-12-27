@@ -3,7 +3,7 @@
 use super::*;
 use dsig_solana_wire::bridge_vault::*;
 use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, Crossing, ZERO, carried};
+use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, Crossing, EMPTY_DATA, ZERO, carried};
 use dsig_solana_wire::samasika::{V_DENSITY, V_FINAL, V_TIP};
 
 pub const TOKEN: Address = Address::new_from_array([
@@ -272,8 +272,12 @@ pub fn freeze(b: &mut Both) -> Sent {
 
 /// The data of an account's escape, whose lamports are `n`, from a state that the vault is made to have.
 pub fn leaving(b: &mut Both, whom: Address, tag: u64, n: u64) -> (Vec<AccountMeta>, Vec<u8>) {
+    leaving_as(b, whom, [2; 4], tag, n)
+}
+/// The same of an account whose data have the digest `is`.
+fn leaving_as(b: &mut Both, whom: Address, is: [u64; 4], tag: u64, n: u64) -> (Vec<AccountMeta>, Vec<u8>) {
     let key = dg(whom.as_ref());
-    let (state, opening) = crossing::state_of(1, &[[key, [2; 4], [tag, n, 0, 0], ZERO, ZERO, ZERO]]);
+    let (state, opening) = crossing::state_of(1, &[[key, is, [tag, n, 0, 0], ZERO, ZERO, ZERO]]);
     b.vault_put(V_STATE, &state);
     let paid = at(&[ESCAPE_SEED, b.vault.as_ref(), whom.as_ref()]);
     (vec![by(b.payer.pubkey()), rw(b.vault), rw(paid), rw(whom), ro(SYSTEM)], [&[ESCAPE, 0][..], &opening[0]].concat())
@@ -325,6 +329,21 @@ fn an_abandoned_vault_gives_everything_back() {
     b.send(&[], a.clone(), d.clone(), &[]).unwrap();
     assert_eq!((b.get(&who(1)).lamports, of_vault(&b, V_ESCAPED)), (4_000_000, 4_000_000));
     assert_eq!(b.send(&[], a, d, &[]), Err(Some(352)));
+    // One with data went home for whoever asked. Lamports alone may wait for a key whose address nobody signs for, so the address signs for them: nobody else does, and one word of the digest off is not that one.
+    let mine = Keypair::new_from_array([33; 32]);
+    let mut nearly = EMPTY_DATA;
+    nearly[3] ^= 1;
+    let (a, d) = leaving_as(&mut b, mine.pubkey(), EMPTY_DATA, 1, 900_000);
+    assert_eq!(b.send(&[], a.clone(), d.clone(), &[]), Err(Some(614)));
+    assert_eq!((b.get(&mine.pubkey()).lamports, of_vault(&b, V_ESCAPED)), (0, 4_000_000));
+    let mut signed = a;
+    signed[3].is_signer = true;
+    b.send(&[], signed.clone(), d.clone(), &[&mine]).unwrap();
+    assert_eq!((b.get(&mine.pubkey()).lamports, of_vault(&b, V_ESCAPED)), (900_000, 4_900_000));
+    assert_eq!(b.send(&[], signed, d, &[&mine]), Err(Some(352)));
+    let (a, d) = leaving_as(&mut b, who(5), nearly, 1, 90_000);
+    b.put(who(5), SYSTEM, 1_000_000, vec![]);
+    b.send(&[], a, d, &[]).unwrap();
 }
 
 /// The committee's successor, signed for.

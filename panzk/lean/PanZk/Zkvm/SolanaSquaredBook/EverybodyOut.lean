@@ -343,7 +343,7 @@ theorem paid_through_top (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d)
           | here _ _ x mt a b c' sol opens =>
             have ne : slotOf k' ≠ slotOf i := fun e => by
               have := shut'.shut _ (e ▸ opens)
-              exact this vault 0 none k' _ (.itself k' x mt a b c' 0 (.inl sol))
+              exact this vault 0 _ k' _ (.itself k' x mt a b c' 0 _ (.inl sol) (.inl rfl))
             exact same (fun _ => rfl) (by simp only [List.map_cons, List.map_nil, List.cons_append, List.nil_append, out, ite_eq_right ne, Nat.zero_add])
           | further =>
             rcases shows with e | ⟨a, b, e⟩
@@ -380,7 +380,7 @@ theorem paid_through_top (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d)
       rw [through_append]
       have ne : slotOf k' ≠ slotOf i := fun e => by
         have := shut.shut _ (e ▸ opens)
-        exact this vault 0 none k' _ (.itself k' x m a b c' 0 (.inl sol))
+        exact this vault 0 _ k' _ (.itself k' x m a b c' 0 _ (.inl sol) (.inl rfl))
       have ne' : slotOf j ≠ slotOf i := fun e => by
         obtain ⟨x₁, m₁, fl₁, cm₁, pt₁, o', l'⟩ := at_
         have r := opened_unique nb (e ▸ inst) o'
@@ -478,7 +478,8 @@ theorem Fine.enough (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d) {s�
 /-- Evidence for the whole outstanding balance. A key consents to the destination.
 A program with a floor also runs from the recorded cell. A treasury must authorize
 the *final* count, including any earlier withdrawals. An address paid as itself
-has no partial withdrawal instruction. -/
+signs the transaction, which is the evidence that `Takes.itself` asks for, and has no
+partial withdrawal instruction. -/
 inductive FullAuthority (H : Comp) (Q : Asked) (N : Native M) (nm : Dg) : List Dg → Nat → Dg → Prop
   | address (k m a b c : Dg) (sol : m.a = 1#64) :
       FullAuthority H Q N nm [k, emptyData, m, a, b, c] 0 k
@@ -507,7 +508,7 @@ theorem FullAuthority.takes {nm to : Dg} {R : List Dg} {paid : Nat}
     (auth : FullAuthority H Q N nm R paid to) (fits : paid ≤ lamportsOf R) :
     ∃ e, Takes H Q N nm R paid e to (lamportsOf R - paid) := by
   induction auth with
-  | address k m a b c sol => exact ⟨_, .itself k _ m a b c 0 (.inl sol)⟩
+  | address k m a b c sol => exact ⟨_, .itself k _ m a b c 0 _ (.inl sol) (.inl rfl)⟩
   | key k x m fl cm pt to paid tag sig =>
     rcases sig with ⟨pk, rfl, made, signed⟩ | ⟨ps, path, last⟩
     · exact ⟨_, .signer k m fl cm pt to paid pk tag made signed⟩
@@ -556,29 +557,29 @@ theorem everybody_below_gets_out (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N 
   obtain ⟨d', g, count, keep⟩ := payment_below (now := now) nb h f u fine here t (by omega) (by omega)
   exact ⟨⟨e, t⟩, d', g, count.trans (Nat.add_sub_of_le (Nat.le_of_lt owed)), keep⟩
 
-/-- No unsigned partial withdrawal at an account's own address. -/
-theorem unsigned_full {r : List Dg} {n paid : Nat} {k : Dg}
-    (h : Takes H Q N vault r paid none k n) : n = lamportsOf r := by
-  generalize he : (none : Option (Seen M)) = e at h
+/-- What an account's own address signs for, or gets without a signature, is all of it. -/
+theorem home_full {r : List Dg} {n paid : Nat} {k : Dg} {e : Option (Seen M)} (own : e = none ∨ ∃ j, e = some (.address j))
+    (h : Takes H Q N vault r paid e k n) : n = lamportsOf r := by
   induction h with
   | itself => rfl
   | unmade _ _ _ _ _ floored _ _ _ _ _ _ _ _ _ ih =>
-    have eq := ih he
+    have eq := ih own
     cases floored <;> exact eq
-  | _ => cases he
+  | _ => rcases own with e | ⟨_, e⟩ <;> cases e
 
-/-- An ordinary address needs no signature, and the witness charges the entire
-balance. It cannot be used for a partial transfer under that instruction. -/
+/-- An address of lamports alone signs, and the witness charges the entire
+balance: without the signature nothing leaves, and with it no part does. -/
 #tooth tooth_address_full :
     ∀ k : Dg, let R := [k, emptyData, ⟨1#64, 7#64, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero]
-    FullAuthority H Q N vault R 0 k ∧ Takes H Q N vault R 0 none k 7 ∧
-    ¬ Takes H Q N vault R 0 none k 6 := by
+    FullAuthority H Q N vault R 0 k ∧ Takes H Q N vault R 0 (some (.address k)) k 7 ∧
+    ¬ Takes H Q N vault R 0 (some (.address k)) k 6 ∧ ∀ to n, ¬ Takes H Q N vault R 0 none to n := by
   intro k R
-  refine ⟨.address k _ _ _ _ rfl, .itself k _ _ _ _ _ 0 (.inl rfl), ?_⟩
-  intro t
-  have six : (6 : Nat) = 7 := unsigned_full t
-  exact absurd six (by decide)
+  refine ⟨.address k _ _ _ _ rfl, .itself k _ _ _ _ _ 0 _ (.inl rfl) (.inl rfl), fun t => ?_, fun to n t => ?_⟩
+  · have six : (6 : Nat) = 7 := home_full (.inr ⟨k, rfl⟩) t
+    exact absurd six (by decide)
+  · obtain ⟨_, e⟩ := lamports_alone_are_signed_for t
+    cases e
 
-#assert_std_axioms paid_through paid_through_top Own.shut Own.shutTop Fine.enough FullAuthority.takes payment_below everybody_below_gets_out unsigned_full tooth_address_full
+#assert_std_axioms paid_through paid_through_top Own.shut Own.shutTop Fine.enough FullAuthority.takes payment_below everybody_below_gets_out home_full tooth_address_full
 
 end PanZk.Zkvm.SolanaSquared.Book.LedgersOut

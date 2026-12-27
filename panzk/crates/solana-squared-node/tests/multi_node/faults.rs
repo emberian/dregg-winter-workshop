@@ -371,7 +371,11 @@ fn a_committee_that_shrinks_stops_and_its_users_leave() {
     let now = n.balances(&[home, named]);
     assert_eq!((now[0] - was[0], now[1] - was[1]), (6_000_000, 1_500_000));
     let left = n.shown_as(&hers);
-    n.pays("escape", &["--address", &Pubkey::new_from_array(hers).to_string()]);
+    // Her own address signs: from the ledger nobody can tell it from one where nobody can.
+    let address = Pubkey::new_from_array(hers).to_string();
+    let (ok, said) = n.tool(&["escape", "--manifest", &network[0], "--payer-key", &network[1], "--address", &address, "--to", &address]);
+    assert!(!ok && said.contains("--signer-key"), "{said}");
+    n.pays("escape", &["--address", &address, "--signer-key", &holds(&c.alice)]);
     let end = n.see();
     assert!(end.vault_lamports - end.rent_exempt_minimum <= 100_000 - left, "the fees of messages, and nothing of anybody's");
 }

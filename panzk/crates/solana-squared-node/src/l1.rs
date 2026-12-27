@@ -549,7 +549,7 @@ pub enum L1Action {
         index: u64,
         recipient: Address,
     },
-    /// Escape a settled L2 account's lamports from a frozen vault (`ESCAPE`, with optional `ESCAPE_CONSENT` or Ed25519 sig).
+    /// Escape a settled L2 account's lamports from a frozen vault (`ESCAPE`, with `ESCAPE_CONSENT` or an Ed25519 signature). A Solana address signs for its own: [`VaultClient::escape_itself`].
     EscapeAccount {
         key: Address,
         recipient: Address,
@@ -1721,6 +1721,31 @@ impl<R: L1Rpc> VaultClient<R> {
         self.with_written(data, |held| send(held, [&owner[..], &brought_from(0, data.len())].concat()))
     }
 
+    /// The lamports of the Solana key `k` to its own address, out of the last state of a frozen vault, or of the ledger that `way` leads to: `k` signs the transaction. `escape_data` is `Ledger::escape`'s, or
+    /// `Ledger::escape_below`'s, for `wind_out::SELF`.
+    pub fn escape_itself(&self, way: &[Address], k: &Keypair, escape_data: &[u8]) -> Result<u64, String> {
+        let (payer, key) = (self.payer()?, k.pubkey());
+        let who: Vec<&Keypair> = if key == payer.pubkey() { vec![payer] } else { vec![payer, k] };
+        let home = AccountMeta::new(key, true);
+        if way.is_empty() {
+            let marks = self.pda(&[vault::ESCAPE_SEED, &self.vault_address, key.as_ref()]);
+            let accounts = vec![signer(payer), rw(self.vault()), rw(marks), home, ro(SYSTEM)];
+            return self.send(&[self.ix(accounts, [&[vault::ESCAPE][..], escape_data].concat())], &who, HEAVY_UNITS);
+        }
+        let records = self.records_below(way, key.as_array());
+        self.with_written(escape_data, |held| {
+            let accounts = [vec![signer(payer), rw(self.vault()), home.clone(), ro(SYSTEM), ro(held)], records].concat();
+            self.send(&[self.ix(accounts, [&[vault::ESCAPE_BELOW][..], &brought_from(0, escape_data.len())].concat())], &who, HEAVY_UNITS)
+        })
+    }
+
+    /// Where what left `account`, in the ledger that `way` leads to, is counted: the first ledger's is under its address, and each other's, and the account's, under its name.
+    fn records_below(&self, way: &[Address], account: &Address) -> Vec<AccountMeta> {
+        let lies: Vec<Address> = way.iter().chain([account]).copied().collect();
+        let first = rw(self.pda(&[vault::WENT_SEED, &self.vault_address, &lies[0]]));
+        [first].into_iter().chain((2..=lies.len()).map(|n| rw(self.pda(&[crossing::PORT_SEED, &self.vault_address, &crossing::name_along(&self.vault_address, &lies[..n])])))).collect()
+    }
+
     /// Land an account out of the last state of a frozen vault. The network has no instances below it, so the account is in the vault's own ledger.
     fn land_escaped(&self, key: &Address, escape_data: &[u8], owner: &Address, data: &[u8]) -> Result<u64, String> {
         let payer = self.payer()?;
@@ -2251,13 +2276,12 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::EscapeAccount { key, recipient, escape_data, ed25519_consent, onetime_consent_run }
             | L1Action::EscapeUnmade { key, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
                 let payer = self.payer()?;
-                // That a Solana account left is marked; of one of a key it is written what left it. What waits for a key is there as a Solana account is, and may leave
-                // in parts as a key's does.
+                // What left an account of a key is written. What waits for a key is there as a Solana account is, whose leaving is marked, and may leave in parts as a key's does.
                 let marks = self.pda(&[vault::ESCAPE_SEED, &self.vault_address, key]);
                 let went = self.pda(&[vault::WENT_SEED, &self.vault_address, key]);
                 let (op, records) = match action {
                     L1Action::EscapeUnmade { .. } => (vault::ESCAPE_UNMADE, vec![marks, went]),
-                    _ if escape_data.first() == Some(&wind_out::SELF) => (vault::ESCAPE, vec![marks]),
+                    _ if escape_data.first() == Some(&wind_out::SELF) => return Err("a Solana address signs for what is its own".into()),
                     _ => (vault::ESCAPE, vec![went]),
                 };
                 let mut accounts = vec![signer(payer), rw(self.vault())];
@@ -2277,11 +2301,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             }
             L1Action::EscapeAccountBelow { way, account, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
                 let payer = self.payer()?;
-                let first = way.first().ok_or("an account of the vault's own ledger leaves by another call")?;
-                // What left the first ledger is written under its address; what left each other, and the account, under its name.
-                let lies: Vec<Address> = way.iter().chain([account]).copied().collect();
-                let mut records = vec![rw(self.pda(&[vault::WENT_SEED, &self.vault_address, first]))];
-                records.extend((2..=lies.len()).map(|n| rw(self.pda(&[crossing::PORT_SEED, &self.vault_address, &crossing::name_along(&self.vault_address, &lies[..n])]))));
+                if way.is_empty() {
+                    return Err("an account of the vault's own ledger leaves by another call".into());
+                }
+                let records = self.records_below(way, account);
                 let mut data = escape_data.clone();
                 let mut shown = Vec::new();
                 shown.extend(onetime_consent_run.map(|r| ro(Pubkey::new_from_array(r))));

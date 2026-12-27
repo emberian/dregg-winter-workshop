@@ -4851,12 +4851,12 @@ theorem buildCapstoneRoWorld_all_invariants
     .untakenL1Deposit 1 (by decide) (by dsimp only [vM, mkCapstoneVault]; decide) rfl (fun hm => nomatch hm)
   have hWitNat : SettledHolderWitness H Q capstoneNative PanZk.Bushel.PqQuorumWallet.toyChecks
       capstoneWalletBookKey capstoneVaultAddr vM sM capstoneNatSlot3 100 :=
-    .nativeOrTokenTakes (wide capstoneNatSlot3) (.svm 100 none (wide emptyData)) none
+    .nativeOrTokenTakes (wide capstoneNatSlot3) (.svm 100 none (wide emptyData)) (some (.address capstoneNatSlot3))
       (.tail _ (.tail _ (.head _)))
       (by
         have hTake := Takes.itself (H := H) (Q := Q) (N := capstoneNative) (vault := capstoneVaultAddr)
           capstoneNatSlot3 (nar (wide emptyData)) ⟨1#64, w64 100, 0#64, 0#64⟩ Dg.zero Dg.zero Dg.zero
-          0 (Or.inl rfl)
+          0 _ (Or.inl rfl) (Or.inl rfl)
         have hLam : PanZk.Zkvm.SolanaSquared.Book.lamportsOf
             [capstoneNatSlot3, nar (wide emptyData), ⟨1#64, w64 100, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] = 100 := by
           decide

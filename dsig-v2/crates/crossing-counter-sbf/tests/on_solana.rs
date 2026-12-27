@@ -661,7 +661,7 @@ fn of_alice(net: &Net) -> wind_out::Unmade {
 }
 
 /// Lamports sent to the address of an account of a key, which nobody made before the vault froze, go where the key signs, once (Lean `Takes.unmade`,
-/// `all_that_waits_goes_where_its_key_signs`). `ESCAPE` pays a record of the same look at its own address, where nobody signs: what one of the two paid, the other does not.
+/// `all_that_waits_goes_where_its_key_signs`). `ESCAPE` pays a record of the same look at its own address when that address signs: nobody does here, so nobody can send what is hers where it would be lost.
 #[test]
 fn what_waits_at_a_keys_address_goes_where_the_key_signs() {
     const ELSEWHERE: &str = "Custom(306)";
@@ -674,6 +674,7 @@ fn what_waits_at_a_keys_address_goes_where_the_key_signs() {
     net.vault_put(v::V_FROZEN, &[0]);
     refused(net.unmade(&key, &hers, &[], TO, consent(&net, &key, &TO)), STATE); // The vault lives: she makes the account.
     net.vault_put(v::V_FROZEN, &[1]);
+    refused(net.to_itself(&key, &opening), DENIED);
     // Another key, floor, commitment or number is another address, whoever signs.
     let others = [
         wind_out::Unmade { vk: [5; 4], ..of },
@@ -697,14 +698,8 @@ fn what_waits_at_a_keys_address_goes_where_the_key_signs() {
     // All of it left at once, so nothing is counted beside the mark.
     assert_eq!(net.get(&net.went(&key)).lamports, 0);
     refused(net.unmade(&key, &hers, &[], TO, consent(&net, &key, &TO)), STATE);
-    refused(net.to_itself(&key, &opening), STATE);
+    refused(net.to_itself(&key, &opening), DENIED);
     assert_eq!(paid(&net), (3_000_000, 3_000_000));
-
-    // The other way round: it is at the address, and her signature brings nothing more.
-    let (mut net, of, key, opening) = waiting(of_alice, lamports_at);
-    net.to_itself(&key, &opening).unwrap();
-    refused(net.unmade(&key, &found(wind_out::SIGNER, &opening, &of), &[], TO, consent(&net, &key, &TO)), STATE);
-    assert_eq!((paid(&net), net.get(&Address::new_from_array(key)).lamports), ((0, 3_000_000), 3_000_000));
 
     // Under one-time keys: the run that reads their last signature is the one that an account's holder begins.
     let (mut net, of, key, opening) = waiting(|_| wind_out::Unmade { vk: [6; 4], floor: None, commitment: [1, 0, 0, 0], number: 0 }, lamports_at);
@@ -765,18 +760,41 @@ fn what_waits_for_a_treasury_leaves_by_its_updates() {
     let units = net.unmade(&key, &found(wind_out::TREASURY), &data, TO, Shown::Signed(message)).unwrap();
     println!("units: what waited for a treasury, one update {units}");
     assert_eq!(net.get(&TO).lamports, LAMPORTS + half);
-    refused(net.to_itself(&key, &opening), STATE);
+    refused(net.to_itself(&key, &opening), DENIED);
     assert!(net.unmade(&key, &found(wind_out::TREASURY), &data, TO, Shown::Signed(message)).is_err(), "the same update again");
     let (data, message) = update(half);
     net.unmade(&key, &found(wind_out::TREASURY), &data, TO, Shown::Signed(message)).unwrap();
     assert_eq!((net.get(&TO).lamports, word(&net.get(&net.vault).data, v::V_ESCAPED)), (LAMPORTS + 2 * half, 2 * half));
     let (data, message) = update(2 * half);
     refused(net.unmade(&key, &found(wind_out::TREASURY), &data, TO, Shown::Signed(message)), STATE);
-    refused(net.to_itself(&key, &opening), STATE);
+    refused(net.to_itself(&key, &opening), DENIED);
 }
 
 /// A Solana account of an instance is not paid by that instruction, away or home again. One that came down from Solana goes home with its data, and the vault keeps
 /// nothing that tells it, once it is home and its program has it, from one that was made there: paid at its address, it would have what it had below twice.
+#[test]
+fn the_bare_address_below_signs_for_its_balance_once() {
+    let mut net = Net::new();
+    let owner = net.alice.pubkey();
+    let child = [0x71; 32];
+    let key = *owner.as_array();
+    let (s1, o1) = state_of(6, &[[dg(&key), EMPTY_DATA, [1, LAMPORTS, 0, 0], ZERO, ZERO, ZERO]]);
+    let (s0, o0) = state_of(1, &[[dg(&child), [7; 4], [5, 3, 0, 0], ZERO, dg(&s1[..32]), [1, 2 * LAMPORTS, 0, 0]]]);
+    net.settled_at(&s0, 2 * LAMPORTS);
+    net.vault_put(v::V_FROZEN, &[1]);
+    let found = [&[1][..], &o0[0], &6u64.to_le_bytes(), &[wind_out::SELF], &o1[0]].concat();
+    let had = net.get(&owner).lamports;
+    refused(net.below(&child, &key, &found, owner, Shown::Nothing), DENIED);
+    assert_eq!(net.get(&owner).lamports, had);
+    let from = Address::new_from_array([0xBC; 32]);
+    let accounts = vec![AccountMeta::new(net.payer.pubkey(), true), rw(net.vault), AccountMeta::new(owner, true), ro(SYSTEM), ro(from),
+        rw(net.went(&child)), rw(net.paid_below(&[child, key]))];
+    let data = [&[v::ESCAPE_BELOW, 1][..], &5u32.to_le_bytes(), &(found.len() as u32).to_le_bytes()].concat();
+    net.send(PROGRAM, accounts.clone(), data.clone()).unwrap();
+    refused(net.send(PROGRAM, accounts, data), STATE);
+    assert_eq!((net.get(&owner).lamports, word(&net.get(&net.vault).data, v::V_ESCAPED)), (had + LAMPORTS, LAMPORTS));
+}
+
 #[test]
 fn a_solana_account_below_is_not_paid_as_one_made_there() {
     const RULE: &str = "Custom(311)";

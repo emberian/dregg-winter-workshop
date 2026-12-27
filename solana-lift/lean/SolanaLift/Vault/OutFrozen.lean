@@ -119,8 +119,6 @@ def escape : Stm := .all [
   need 600 [eq (at_ countAt) 5, eq (at_ countAt) 6], must 601 (le (lit (2 + Life.openingLen)) ixl),
   .ite (eq (w1 ixd 1) 0) Life.escape escapeKey]
 
-/-- The digest of an account of the System program without data (`emptyData`). -/
-def emptyData : List UInt64 := [0x8d0d4daa0a22a69f, 0xd2225da9f93fa9ce, 0x2963a44310df515a, 0x6125b3c4f7c0e17f]
 def unmadeLen := 105
 
 /-- Lamports at the address of a key whose account was not made. The record there is of lamports alone, as a Solana account's that has nothing: that it was paid is noted with those, so what was paid one way is not
@@ -208,7 +206,8 @@ def below : Stm := .all [
   leftOf oPaid, must 787 (lt (at_ oPaid) (at_ oLam)),
   .unless (eq (at_ oKind) (lit kSelf)) <| .all [must 780 (eq (at_ countAt) (at_ dN + 7)), put oSys (after_ 1), .call fTakes],
   .unless (ne (at_ oKind) (lit kSelf)) <| .all [
-    must 780 (eq (at_ countAt) (at_ dN + 6)), must 790 (eq (at_ xLeft) 0), same 790 32 key (lit oKey) aKey 0, ifOwned key (must 791 (eq (lit 0) 1)) .skip, put xAmount (at_ oLam - at_ oPaid)],
+    -- They may wait for a key whose account was not made, and nobody signs at that address: so it signs here, as in `Life.escape`.
+    must 780 (eq (at_ countAt) (at_ dN + 6)), must 790 (eq (at_ xLeft) 0), same 790 32 key (lit oKey) aKey 0, signer 792 key, ifOwned key (must 791 (eq (lit 0) 1)) .skip, put xAmount (at_ oLam - at_ oPaid)],
   -- It is charged to every ledger that it lies in, and to it; and the proofs of the first do not go on from here.
   must 787 (le (at_ oSaid) (at_ dMost)), must 787 (le (at_ xAmount) (at_ dMost - at_ oSaid)), wentOut oInst (at_ oSaid + at_ xAmount), .st .b8 went_ wShown (w8 went_ wShown + 1),
   put dI 0, .loop charged (ne (at_ dI) (at_ dN)),

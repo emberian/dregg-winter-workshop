@@ -328,7 +328,7 @@ def Setup.Clashes (ns : List Passed) (data : List UInt8) (Bs : List (List Exit))
     ∃ m, Begins s.world s.program ns data m ∧ Clash s.keccak m 4 (headOf s.world ns) (dataOf s.world ns) 0 Bs
 
 /-- **Whoever has something in the vault with the port `P` and the batches `Bs`, over the ledger `l`, has it out**, at any slot `t` from now on, by one transaction, given here with its accounts and its bytes.
-It is anybody's to send: nobody signs one for the program but who pays for a record that it makes. `first` is the slot that the lease counted from when the vault was opened, and `more` the slots that key holders have. -/
+It is anybody's to send: nobody signs one for the program but who pays for a record that it makes, and an address of lamports alone that is paid out of a vault that ended. `first` is the slot that the lease counted from when the vault was opened, and `more` the slots that key holders have. -/
 structure Out (P : Port) (Bs : List (List Exit)) (more first : Nat) (l : L2State) (t : Nat) : Prop where
   /-- An exit is paid, whether the vault goes on or not: number `j` of batch `b`, which has a record at `R` while anything of it was not claimed, and `by_` paid for that. It is a payment (`kind`) of something, to an address that is
   not the program's; and not to whoever settled the batch, whom the record names. -/
@@ -348,12 +348,14 @@ structure Out (P : Port) (Bs : List (List Exit)) (more first : Nat) (l : L2State
     let ns := reclaimSlots s.vault E to by_
     s.Fits t ns reclaimData → s.Does t ns reclaimData (s.Gets to n 0)
   /-- And it pays each Solana account of the ledger that was not paid, at its own address, all that it has there; `who` sends it, the account itself or anybody, and pays for the record `R` that it was paid.
+  An account that is lamports alone signs that too (`signs`), if it is not who sends it: they may wait for a key of the ledger's, whose address nobody signs for.
   Others may share digits of its place: the opening has a tree more for each digit that is shared, and is as good. A transaction of Solana has room for three trees; whoever wants a fourth in it has to find 96 bits of a hash.
   What the bytes show, whoever has the ledger has (`openingOf`). `tail`: the root in the vault is followed by zeros, as the program leaves it. Accounts under a key of the ledger's own are not among these. -/
   account : P.v.frozen = true → bytesAt (s.world s.vault).g (.ofNat ((s.world s.vault).a + (aData + (vState + 32)))) 18 = List.replicate 18 0 →
     ∀ e ∈ l.accounts, Solanas e.2 → 0 < PanZk.Zkvm.SolanaSquared.Book.lam e.2 → slot e.1 ∉ placed P.v → ∀ (R who : Dg), At s.day s.asked s.program s.vault .places (slot e.1) R →
     (s.world R).own s.program ∨ (s.world R).hw aLen = some 0 → s.Apart (nar e.1) → ¬ (s.world (nar e.1)).own s.program → nar e.1 ≠ Dg.zero → s.Purse who →
-    let ns := escapeSlots who s.vault R (nar e.1); let data := escapeData (openingOf l e.1 e.2)
+    ∀ signs : Bool, ((PanZk.Zkvm.SolanaSquared.Book.enc e.1 e.2)[1]? = some PanZk.Zkvm.SolanaSquared.Book.emptyData → nar e.1 = who ∨ signs = true) →
+    let ns := escapeSlots who s.vault R (nar e.1) signs; let data := escapeData (openingOf l e.1 e.2)
     s.Fits t ns data → s.Does t ns data fun W' => ∃ (z n : UInt64),
       (s.world R).hw aLamports = some z ∧ n.toNat = PanZk.Zkvm.SolanaSquared.Book.lam e.2 ∧
       EscapePaid s.program R (nar e.1) who s.world W' (136 * perByte s.rate s.years) n ∧
@@ -492,12 +494,12 @@ theorem holds_of_life (a : Supposed s) : Broke s ∨ Holds s := by
     obtain ⟨W', P', Bs', rent', y, y', next, bk', h1, h2, h3⟩ := anyone_reclaims a.emitted (a.names ok) a.life st a.few small on host Sv iv le since early books froz is un fresh at_E kind ⟨y1, y2⟩ ⟨to_, from_⟩
       (fun x _ => (a.accounts x).1) (fun x _ => (a.accounts x).2) heard En hm pays
     exact ⟨W', next, y, y', h1, h2, h3⟩
-  · intro froz tail e he sol_ pos fresh R who at_R room to_ other nz purse ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩
+  · intro froz tail e he sol_ pos fresh R who at_R room to_ other nz purse sg signed ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩
     obtain ⟨x, kd, n, p, q, rec, k0, k3, worth, most⟩ := solanas_record (k := e.1) (u.good.ledger.accounts e he) sol_
     have opens := opening_opens nb u.good u.within.ledger he
     obtain ⟨g', m, B, next, -, -, ⟨_, _, _, _, paid, _⟩, _⟩ := anyone_escapes a.emitted (a.names ok) a.life st a.few small on host Sv Py Rn nb iv le since early books froz tail (O := openingOf l e.1 e.2) (key := nar e.1) rec
       (openingOf_few ..).1 (openingOf_few ..).2 (by refine Eq.trans u.root (Eq.trans opens.symm ?_); rw [i]; rfl) ⟨k0, k3⟩ (fun z => by rw [z] at worth; have : (0 : UInt64).toNat = 0 := rfl; omega) most (by rw [worth]; exact left_fits nb reached u he (out_none fresh))
-      (fun p => fresh p.1) at_R other ⟨(to_ _ hV).1, fun e' => (to_ _ hV).2 _ _ (e' ▸ at_R), nz, purse.some_⟩ (fun _ => to_) purse.apart a.system
+      (fun p => fresh p.1) (fun ex => signed (by rw [rec, ex]; rfl)) (fun _ => to_) at_R other ⟨(to_ _ hV).1, fun e' => (to_ _ hV).2 _ _ (e' ▸ at_R), nz, purse.some_⟩ (fun _ => to_) purse.apart a.system
       (fun no => ⟨room.resolve_left no, purse.plain, purse.empty, purse.has⟩) (fun x _ => (a.accounts x).1) (fun x _ => (a.accounts x).2) heard En hm pays
     obtain ⟨z, y, y', hz, h1, h2, eq⟩ := paid
     refine ⟨_, next, z, n, hz, worth, ⟨z, y, y', hz, h1, h2, eq⟩, y, y', h1, h2, ?_⟩

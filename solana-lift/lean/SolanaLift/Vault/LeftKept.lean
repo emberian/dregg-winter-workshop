@@ -156,7 +156,7 @@ theorem escape_sure (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : 
   have hQ : ∀ b ∈ openBlocks g (D + 2) P.v.inbox, Q b.1 b.2 := by have := st.asked (D + 2) (A 1 + (aData + vInbox)) xi (by omega) (by omega) (by omega) i1; rw [i2] at this; exact this
   have a_ : Derived S (progOf g D l) [tagB "SSQESCAP", dgB (keyOf_ g A 1), dgB (Book.dgOf (slotOf (dgAt4 g (.ofNat (D + 98)))))] (keyOf_ g A 2) → At S Q (progOf g D l) (keyOf_ g A 1) .places (slotOf (dgAt4 g (.ofNat (D + 98)))) (keyOf_ g A 2) := fun d =>
     ⟨⟨slotOf_lt _, by rw [dgOf_slotOf]; exact key_asked hQ⟩, d⟩
-  obtain ⟨-, x, ⟨froz, -, plain_, der, -, -⟩, acts, held, ⟨paid, -⟩, tag, -⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B run hw sm hV (by have := reached_kept (port_reached since); exact this) rfl hQ
+  obtain ⟨-, x, ⟨froz, -, plain_, der, -, -⟩, acts, held, ⟨paid, -⟩, tag, -, -⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B run hw sm hV (by have := reached_kept (port_reached since); exact this) rfl hQ
     (fun d => ⟨fun own => ((rec2.says (a_ d) ((own_iff st.whole B cc).2 own)).2).2.2, fun no => (rec2.unsaid (a_ d) (Acc.nobodys.not_own (x := ⟨g, A 2⟩) no nz)).2⟩) nb
   have a := a_ der
   have p1 := placeIn (who := who) B e0 eb (by decide : 1 < 5) (by decide : 1 ∈ [0, 1, 2, 3]) w1

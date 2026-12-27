@@ -274,8 +274,15 @@ def reclaim : Stm :=
 /-- The least that an opening has, after the byte that says how the account asks: where others share the first digits of its place there is one more tree of 1,024 bytes for each of those (`Crossing.rise`). -/
 def openingLen := 96 + 192 + 8 + 1024
 
-/-- All the lamports of an account of the last settled state, once. A Solana account of the ledger is paid at its own address, which asks for nothing. Data: 0, and the opening of its
-record. Accounts: payer (signer), vault, the record that it was paid, whom it is, System program. -/
+/-- The digest of an account of the System program without data (`PanZk.Zkvm.SolanaSquared.Book.emptyData`). -/
+def _root_.SolanaLift.Vault.Out.emptyData : List UInt64 := [0x8d0d4daa0a22a69f, 0xd2225da9f93fa9ce, 0x2963a44310df515a, 0x6125b3c4f7c0e17f]
+
+/-- The opened record has data, or the account that is paid signs. Lamports alone may wait for a key whose account was not made (`Out.unmade`): the record there is the same, and nobody signs at that address, so they would be lost
+to whoever asked first. An account with data is no such one, and may be one that cannot sign, as an associated token account. -/
+def signsBare : Stm := need 614 ((Out.emptyData.zipIdx.map fun (w, i) => ne (w8 rec_ (32 + 8 * i)) (.lit w)) ++ [ne (w1 key aSigner) 0])
+
+/-- All the lamports of an account of the last settled state, once. A Solana account of the ledger is paid at its own address, and signs where it is lamports alone. Data: 0, and the opening of its
+record. Accounts: payer (signer), vault, the record that it was paid, whom it is (signer of lamports alone), System program. -/
 def escape : Stm := .all [
   must 600 (eq (at_ countAt) 5), must 601 (le (lit (2 + openingLen)) ixl) ++ apart 613 [(0, 1), (0, 2), (1, 2), (0, 4), (1, 4), (2, 4), (3, 4)], must 602 (eq (w1 ixd 1) 0), isSystem 603 (acct 4),
   put xLander (acct 0), put xVault (acct 1), put xRecord (acct 2), put xKey (acct 3), otherKey 604 key vault, otherKey 605 key (at_ xRecord), isFrozen vault,
@@ -283,7 +290,7 @@ def escape : Stm := .all [
   put xAt (ixd + 2), put xLeft (ixl - 2), .call fAccount, must 601 (eq (at_ xLeft) 0),
   must 607 (ne (w8 rec_ 64) 0), must 607 (le (w8 rec_ 64) 3), must 608 (ne (w8 rec_ 72) 0), must 608 (lt (w8 rec_ 72) (.lit limit)),
   -- An account that is away has its address in the bridge's hands: it is landed with its data.
-  differ 609 32 key pid aOwner 0, same 610 32 key rec_ aKey 0,
+  differ 609 32 key pid aOwner 0, same 610 32 key rec_ aKey 0, signsBare,
   put xAmount (w8 rec_ 72), leavePlace (key + lit aKey),
   must 611 (le (field vault vExited) (field vault vTaken)), draw vEscaped (at_ xAmount) (field vault vTaken - field vault vExited), credit 612 key (at_ xAmount)]
 

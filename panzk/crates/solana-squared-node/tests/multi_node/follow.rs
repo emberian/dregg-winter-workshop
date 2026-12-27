@@ -242,7 +242,8 @@ fn what_a_follower_kept_takes_everybody_out() {
     let (ok, said) = leave(&b, &homes[1], &bob, ["--kept", &old]);
     assert!(!ok && said.contains("--from"), "{said}");
     good(leave(&b, &homes[1], &bob, ["--from", &g.url]));
-    good(call("escape", &["--address", &Pubkey::new_from_array(carol).to_string(), "--from", &g.url]));
+    // A Solana address of the ledger has its own key sign.
+    good(call("escape", &["--address", &Pubkey::new_from_array(carol).to_string(), "--signer-key", &key_file(dir.path(), &user(67)), "--from", &g.url]));
     drop(g);
     // Nobody at all is asked but Solana.
     good(leave(&a, &homes[0], &alice, ["--kept", &new]));

@@ -885,7 +885,7 @@ fn leave(
 }
 
 /// How many lamports `to` may have of the account `e`, of which `paid` left before, by what the call shows for its kind (Lean `Takes`): nothing for a Solana account, which is
-/// paid at its own address; the run that read a one-time signature; or the instructions sysvar, with the index of the signature's instruction and what [`Escape::asks`] reads
+/// paid at its own address and signs where it is lamports alone; the run that read a one-time signature; or the instructions sysvar, with the index of the signature's instruction and what [`Escape::asks`] reads
 /// in `data`. `name` is what a holder signs for: the vault's address, or the name of the instance that the account is of.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -895,7 +895,7 @@ fn takes(id: &Address, vault: &AccountView, name: &[u8; 32], e: &Escape, to: &Ac
     let (may, lamports) = match (e.by, shown, data) {
         // An account that is away has its address in the bridge's hands: it is landed with its data ([`crate::crossing::ESCAPE`]).
         (wind_out::SELF, [], []) if to.owned_by(id) => return Err(DENIED),
-        (wind_out::SELF, [], []) => (home == crate::claim_run::bytes(&e.key), e.rest(paid).map_err(refused)?),
+        (wind_out::SELF, [], []) => (home == crate::claim_run::bytes(&e.key) && (!e.bare || to.is_signer()), e.rest(paid).map_err(refused)?),
         (wind_out::ONE_TIME, [run], []) => {
             let m = wind_out::consent(name, &e.key, home);
             (run_of(id, run)?.consents(vault.address().as_array(), &m, &e.vk), e.rest(paid).map_err(refused)?)

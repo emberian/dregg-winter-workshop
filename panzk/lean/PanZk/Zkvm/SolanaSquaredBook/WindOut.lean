@@ -36,9 +36,12 @@ and `ESCAPE`, by their checks. An escape shows a path from the settled root to a
 * `unread_key_never_moves`: under a key that is none L1 makes, no tree of one-time keys, and that no finished check is under, an account does not move, in the frozen vault or
   the live one. `only_lamports_are_owed`: what else accounts hold is of the ledger's own mints. The vault has none of it.
 
+* `Takes.itself`: **a Solana account is paid at its own address, and one that is lamports alone only when that address signs.** The record of lamports alone does not say whose address it is: at the address of a
+  key whose account was not made nobody signs on L1, and whoever sent them there would lose them for the key's holder. So nothing leaves such a record without its own signature or its key's
+  (`lamports_alone_are_signed_for`). An account with data is no such address: it goes home for whoever asks, as an associated token account cannot sign.
+
 Two things may stay behind. A treasury keeps what is less than any update of its circuit releases. And a Solana account is paid at its own address:
-where that is an address some program of the ledger derives, whoever can move it on L1 is that program there, if it is deployed. Where it is the address of a key whose
-account was not made, nobody can move it on L1, and `Takes.itself` pays it there all the same to whoever asks first: the record does not say whose address it is.
+where that is an address some program of the ledger derives, whoever can move it on L1 is that program there, if it is deployed; of lamports alone it signs for them by a call.
 
 The ledger `s` is the one under the vault's root, and `Under` says what the last settlement left true of it: its vault is what batches
 took in less what they paid out, and backs what it holds (`backed_stays`, `l1_claims_chain_settles`). Whoever escapes needs the records and
@@ -163,11 +166,11 @@ theorem not_keyed (l : Word) : ¬ Keyed ⟨1#64, l, 0#64, 0#64⟩ := by
   · exact absurd (show (1#64 : Word) = tagPlain from h) (by decide)
   · exact absurd (show (1#64 : Word) = tagFloor from h) (by decide)
 
-/-- `to` may have `n` lamports of the account with the record `R`, of which `paid` have left: it is a Solana account's own address, or L1
+/-- `to` may have `n` lamports of the account with the record `R`, of which `paid` have left: it is a Solana account's own address, which signs where the account is lamports alone, or L1
 saw `p` (`bridge.rs`'s `escape`). Who has the key takes all that is left. A treasury's updates go on from the count in its record and what it was paid since. -/
 inductive Takes {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : List Dg → Nat → Option (Seen M) → Dg → Nat → Prop where
-  | itself (k x m a b c : Dg) (paid : Nat) (sol : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) :
-      Takes H Q N vault [k, x, m, a, b, c] paid none k (lamportsOf [k, x, m, a, b, c])
+  | itself (k x m a b c : Dg) (paid : Nat) (p : Option (Seen M)) (sol : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) (asked : p = some (.address k) ∨ (p = none ∧ x ≠ emptyData)) :
+      Takes H Q N vault [k, x, m, a, b, c] paid p k (lamportsOf [k, x, m, a, b, c])
   | oneTime (k x m fl cm pt to : Dg) (paid : Nat) (ps : Sig) (path : List Dg) (tag : Keyed m)
       (sig : LastSigns H Q x (consentFor H vault k to) ps path) :
       Takes H Q N vault [k, x, m, fl, cm, pt] paid (some (.oneTime ps path)) to (lamportsOf [k, x, m, fl, cm, pt] - paid)
@@ -195,6 +198,24 @@ inductive Takes {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : 
       (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) (at_ : k = chain H (homeOf floored x fl cm number))
       (made : Takes H Q N vault [k, x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, ⟨1#64, l, 0#64, 0#64⟩] paid p to n) :
       Takes H Q N vault [k, emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] paid p to n
+
+/-- Out of an account of a key nothing leaves that L1 saw no evidence for. -/
+theorem keyed_is_shown {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault k x m a b c to : Dg} {paid n : Nat} {p : Option (Seen M)} (t : Takes H Q N vault [k, x, m, a, b, c] paid p to n) (keyed : Keyed m) :
+    ∃ e, p = some e := by
+  cases t with
+  | itself _ _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
+  | unmade => exact absurd keyed (not_keyed _)
+  | _ => exact ⟨_, rfl⟩
+
+/-- **Out of lamports alone nothing leaves unsigned**: the address signed and is paid, or it is the address of a key and L1 saw what the key's kind asks. -/
+theorem lamports_alone_are_signed_for {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault k a b c to : Dg} {l : Word} {paid n : Nat} {p : Option (Seen M)}
+    (t : Takes H Q N vault [k, emptyData, ⟨1#64, l, 0#64, 0#64⟩, a, b, c] paid p to n) : ∃ e, p = some e := by
+  generalize em : (⟨1#64, l, 0#64, 0#64⟩ : Dg) = m at t
+  generalize ex : emptyData = x at t
+  cases t with
+  | itself _ _ _ _ _ _ _ _ _ asked => exact asked.elim (fun e => ⟨_, e⟩) fun e => absurd ex.symm e.2
+  | unmade _ _ _ _ _ floored _ _ _ _ _ _ _ _ made => exact keyed_is_shown made (by cases floored <;> simp [Keyed])
+  | _ => exact ⟨_, rfl⟩
 
 /-- What left the place `i`. -/
 def out : List (Nat × Nat) → Nat → Nat
@@ -814,7 +835,7 @@ def Agrees (H : Comp) (Q : Asked) (N : Native M) (vault k x to : Dg) : Seen M �
   | .program _ _ owner _ _ => N.signs owner (wide (consentFor H vault k to)) = true
   | .vault _ _ owner i o _ => N.signs owner (wide (releaseTo H vault k to i o)) = true
   | .oneTime _ _ => ∃ ps path, LastSigns H Q x (consentFor H vault k to) ps path
-  | .tx _ | .proof => False
+  | .tx _ | .proof | .address _ => False
 
 theorem keyed_vk (k : Key) (v : VkAccount) : ∃ m fl pt, enc k (.vk v) = [nar k, nar v.vk, m, fl, nar v.commitment, pt] ∧ Keyed m ∧
     (m.a = tagPlain ∨ m.a = tagFloor) := by
@@ -858,6 +879,7 @@ theorem taken_as_by_a_leg {inst : Dg} {k : Key} {v : VkAccount} (gv : GoodVk v) 
       by omega, by omega, by omega⟩
   | tx m => exact absurd h id
   | proof => exact absurd agrees id
+  | address => exact absurd agrees id
 
 /-- **A freeze takes no account from its holder**: in a frozen vault that has paid an account nothing yet, whoever could have moved lamports out of
 it by a leg on L1 is paid at least as many. -/
@@ -1000,13 +1022,14 @@ theorem unread_key_never_moves {inst : Dg} {k : Key} {v : VkAccount} (none_ : �
     | vault => exact none_ _ h.1 h.2.1
     | oneTime ps path => obtain ⟨_, _, h⟩ := h; exact tree _ _ _ _ h
     | tx m => exact h
+    | address k => exact h
     | proof => rw [unproved] at h; cases h
   · obtain ⟨m, fl, pt, e, keyed, _⟩ := keyed_vk k v
     rw [e] at t
     generalize ex : nar v.vk = x at t none_ tree
     generalize nar v.commitment = cm at t
     cases t with
-    | itself _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
+    | itself _ _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
     | oneTime _ _ _ _ _ _ _ _ ps path _ sig => obtain ⟨_, _, sig⟩ := sig; exact tree _ _ _ _ sig
     | signer _ _ _ _ _ _ _ pk _ made => exact none_ _ made rfl
     | owner _ _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
@@ -1109,7 +1132,7 @@ theorem frozen_treasury_keeps_its_floor {circuitAt : Digest → CircuitDesc} {fl
     n ≤ unit * count ∧ ∃ i wit, cm = N.cell i ∧ CircuitSat (circuitAt c) (i + paid) (i + paid + n) wit := by
   generalize ex : N.vk (.vault f c owner) = x at t
   cases t with
-  | itself _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
+  | itself _ _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
   | oneTime _ _ _ _ _ _ _ _ ps path _ sig => subst ex; obtain ⟨_, _, sig⟩ := sig; exact absurd sig (S.trees made)
   | signer _ _ _ _ _ _ _ pk _ made' => exact absurd (S.keys made made' ex) (by simp)
   | owner _ _ _ _ _ _ _ prog c' o' _ _ _ made' => exact absurd (S.keys made made' ex) (by simp)
@@ -1452,17 +1475,19 @@ theorem all_that_waits_goes_where_its_key_signs (nb : ¬ Broken H Q) {v : Vault}
   have o : out v'.escaped (slot (homeAt cfg floored x fl cm number)) = l := by omega
   exact ⟨v', m, f', u', o, fun pos m' => tooth_double_escape nb u' here (by rw [lam_svm]; exact o) pos m'⟩
 
-/-- **What waits at an address is no other key's.** The address is of `x`, `fl`, `cm` and `number`, and somebody hashed that. Whatever takes lamports from there either pays the address itself, as a Solana
-account's, or is what the account of `x` with that floor and that commitment asks, had it been made: another key, floor, commitment or number shows nothing. -/
+/-- **What waits at an address is no other key's.** The address is of `x`, `fl`, `cm` and `number`, and somebody hashed that. Whatever takes lamports from there either has the signature of the address itself and pays it, or is what the account of `x` with that floor and that commitment asks, had it been made: another key, floor, commitment or number shows nothing. -/
 #tooth tooth_what_waits_is_no_other_keys : ¬ Broken H Q → ∀ {floored : Bool} {x fl cm to : Dg} {number l : Word} {paid n : Nat} {p : Option (Seen M)},
     ChainIn H Q Dg.zero (homeOf floored x fl cm number) →
     Takes H Q N vault [chain H (homeOf floored x fl cm number), emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] paid p to n →
-      (p = none ∧ to = chain H (homeOf floored x fl cm number)) ∨
+      (p = some (.address (chain H (homeOf floored x fl cm number))) ∧ to = chain H (homeOf floored x fl cm number)) ∨
         Takes H Q N vault [chain H (homeOf floored x fl cm number), x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, ⟨1#64, l, 0#64, 0#64⟩] paid p to n := by
   intro nb floored x fl cm to number l paid n p hashed t
   generalize e : [chain H (homeOf floored x fl cm number), emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] = R at t
   cases t with
-  | itself => exact .inl ⟨rfl, (List.cons.inj e).1.symm⟩
+  | itself _ _ _ _ _ _ _ _ _ asked =>
+    have ek := (List.cons.inj e).1
+    have ex := (List.cons.inj (List.cons.inj e).2).1
+    exact .inl ⟨(asked.resolve_right fun a => a.2 ex.symm).trans (by rw [ek]), ek.symm⟩
   | oneTime _ _ _ _ _ _ _ _ _ _ tag => rw [← (List.cons.inj (List.cons.inj (List.cons.inj e).2).2).1] at tag; exact absurd tag (not_keyed l)
   | signer _ _ _ _ _ _ _ _ tag => rw [← (List.cons.inj (List.cons.inj (List.cons.inj e).2).2).1] at tag; exact absurd tag (not_keyed l)
   | owner _ _ _ _ _ _ _ _ _ _ _ _ tag => rw [← (List.cons.inj (List.cons.inj (List.cons.inj e).2).2).1] at tag; exact absurd (.inl tag) (not_keyed l)
@@ -1483,6 +1508,7 @@ account's, or is what the account of `x` with that floor and that commitment ask
   unread_key_never_moves tooth_a_proof_for_one_is_no_proof_for_another
   frozen_treasury_keeps_its_floor evalCircuit_of_sat treasury_has_a_next_update tooth_an_owner_does_not_empty_a_treasury tooth_no_early_freeze tooth_double_escape tooth_reclaim_a_taken_deposit tooth_frozen_takes_nothing
   tooth_forged_escape
+  keyed_is_shown lamports_alone_are_signed_for
   what_waits_is_paid_as_if_made create_makes whoever_could_make_it_has_what_waits who_could_move_it_if_made_can_leave all_that_waits_goes_where_its_key_signs tooth_what_waits_is_no_other_keys
 
 end PanZk.Zkvm.SolanaSquared.Book

@@ -65,6 +65,7 @@ theorem WalletKey.ofL1 {x : Dg} (book : BookSound H Q C N x)
   | vault => exact absurd h.2.1 (nativeKeys _ h.1)
   | oneTime => obtain ⟨_, _, h⟩ := h; exact absurd h (trees _ _ _ _)
   | tx => exact False.elim h
+  | address => exact False.elim h
   | proof => exact ⟨_, _, _, _, _, _, _, _, _, rfl, asked _ _ _ _ _ _ _ _ _ h, h⟩
 
 /-- The signed digest commits to the actual leg. A payment needs a live wallet and

@@ -142,6 +142,7 @@ theorem l1_vault_leg (S : Sight H Q N circuitAt floorAt read) {f : Dg} {c owner 
     | signer pk => exact absurd (S.keys made h.1 (ev.trans h.2.1)) (by simp)
     | program prog c' o' i o => exact absurd (S.keys made h.1 (ev.trans h.2.1)) (by simp)
     | tx m => exact absurd h id
+    | address k => exact absurd h id
     | oneTime ps path => subst ev; obtain ⟨_, _, h⟩ := h; exact absurd h (S.trees made)
     | proof => subst ev; simp only [S.proofs made] at h; exact absurd h (by decide)
     | vault f' c' o' i o ws =>
@@ -182,6 +183,7 @@ theorem l1_floor_sound (S : Sight H Q N circuitAt floorAt read) {allows : Floors
   | tx m => simp [l1Backend] at h
   | oneTime ps path => simp [l1Backend] at h
   | proof => simp [l1Backend] at h
+  | address k => simp [l1Backend] at h
 
 /-- **A treasury keeps its books on L1, across its own upgrades, on nobody's word.** L1 moved from the state `s` by a proof (of one batch
 or of a span) and the claims it established. Then the kernel's run it moved by leaves the treasury at `k` with the same floor, under a
@@ -235,6 +237,7 @@ theorem corrupt_committee_cannot_upgrade_unadmitted {claims f vk : Dg} {x : Left
   | tx m => simp [l1Backend] at h
   | oneTime ps path => simp [l1Backend] at h
   | proof => simp [l1Backend] at h
+  | address k => simp [l1Backend] at h
 
 /-- **A genuine proof of a weaker floor.** The circuit `c` is admitted for the floor `g`, and L1 has the finished check of that. An upgrade
 under the floor `f` names it, and all `n` of `n` members sign. L1 has no check of the statement about `f`, and refuses. -/

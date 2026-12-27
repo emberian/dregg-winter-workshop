@@ -151,7 +151,7 @@ def loose (N : Native M) : Native M := { N with proves := fun _ _ => true }
 
 theorem takes_loosen {R : List Dg} {paid n : Nat} {p : Option (Seen M)} {to : Dg} (h : Takes H Q N vault R paid p to n) : Takes H Q (loose N) vault R paid p to n := by
   induction h with
-  | itself k x m a b c paid sol => exact .itself k x m a b c paid sol
+  | itself k x m a b c paid p sol asked => exact .itself k x m a b c paid p sol asked
   | oneTime k x m fl cm pt to paid ps path tag sig => exact .oneTime k x m fl cm pt to paid ps path tag sig
   | signer k m fl cm pt to paid pk tag made signed => exact .signer (N := loose N) k m fl cm pt to paid pk tag made signed
   | owner k m fl cm pt to paid prog circuit owner i o tag made signed => exact .owner (N := loose N) k m fl cm pt to paid prog circuit owner i o tag made signed
@@ -1316,7 +1316,7 @@ theorem a_venue_key_there_is (base : Native M) (kinds : List Word) (rate : Word 
     intro paid p to n h
     clear never
     induction h with
-    | itself k x m a b c paid sol => exact .itself k x m a b c paid sol
+    | itself k x m a b c paid p sol asked => exact .itself k x m a b c paid p sol asked
     | oneTime k x m fl cm pt to paid ps path tag sig => exact .oneTime k x m fl cm pt to paid ps path tag sig
     | signer k m fl cm pt to paid pk tag made signed => exact .signer (N := base) k m fl cm pt to paid pk tag made signed
     | owner k m fl cm pt to paid prog circuit owner i o tag made signed => exact .owner (N := base) k m fl cm pt to paid prog circuit owner i o tag made signed

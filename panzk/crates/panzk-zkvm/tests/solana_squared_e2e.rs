@@ -519,6 +519,15 @@ impl L1 {
         self.send_in(instructions, operator, 400_000)
     }
 
+    /// A transaction that `also` signs beside the payer.
+    fn send_both(&mut self, also: &Keypair, instructions: &[L1Instruction], units: u32) -> TransactionResult {
+        self.svm.expire_blockhash();
+        let config = v1::TransactionConfig::empty().with_compute_unit_limit(units).with_loaded_accounts_data_size_limit(64 << 20);
+        let m = v1::Message::try_compile_with_config(&self.payer.pubkey(), instructions, self.svm.latest_blockhash(), config).unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(m), &[&self.payer, also]).unwrap();
+        self.svm.send_transaction(tx)
+    }
+
     fn send_in(&mut self, instructions: &[L1Instruction], operator: bool, units: u32) -> TransactionResult {
         self.svm.expire_blockhash();
         let by = if operator { &self.operator } else { &self.payer };
@@ -3492,6 +3501,15 @@ impl L1 {
         self.send_in(&all, false, 1_000_000)
     }
 
+    /// The lamports of the Solana key `k` in the ledger, to its own address: it signs the transaction.
+    fn escape_itself(&mut self, k: &Keypair, data: &[u8]) -> TransactionResult {
+        let key = k.pubkey();
+        let paid = Pubkey::find_program_address(&[l1::ESCAPE_SEED, self.vault.as_ref(), key.as_ref()], &PROGRAM).0;
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(paid), AccountMeta::new(key, true), ro(Pubkey::default())];
+        let ix = self.ix(accounts, [&[l1::ESCAPE][..], data].concat());
+        self.send_both(k, &[ix], 1_000_000)
+    }
+
     /// Have L1 read the one-time signature of `keys` that sends the account at `key` to `to`.
     fn consent(&mut self, salt: u64, key: &Root, keys: &Keys, to: Address) -> Result<Pubkey, String> {
         let run = self.run_address(salt);
@@ -3599,10 +3617,14 @@ fn a_dead_committee_locks_nothing() {
     }
     let paid_to = |l: &L1, k: Address| l.svm.get_balance(&Pubkey::new_from_array(k)).unwrap_or(0);
     let was = paid_to(&l, carol);
-    let r = l.escape(&carol, carol, &to_itself, None, None).unwrap();
+    // Lamports alone may wait for a key that has not made its account, whose address nobody signs for: so the address signs, and nobody for it.
+    let hers = Keypair::new_from_array(u.carol.to_bytes());
+    assert!(denied(l.escape(&carol, carol, &to_itself, None, None), &[614]));
+    assert_eq!(paid_to(&l, carol), was);
+    let r = l.escape_itself(&hers, &to_itself).unwrap();
     println!("an account leaves for {} units", r.compute_units_consumed);
     assert_eq!(paid_to(&l, carol), was + 900_000);
-    assert!(bad_state(l.escape(&carol, carol, &to_itself, None, None), &[352]));
+    assert!(bad_state(l.escape_itself(&hers, &to_itself), &[352]));
 
     // An account of a key goes where its holder signs, by each kind of key.
     let homes = [[0xE1; 32], [0xE2; 32], [0xE3; 32], [0xE4; 32]];
