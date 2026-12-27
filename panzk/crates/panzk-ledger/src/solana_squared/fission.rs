@@ -12,6 +12,9 @@
 //! orders with what each was paid. A receiver ([`Book`]) makes that digest again from the legs it saw. So every order of the proof
 //! is one its owner signed, at the pool's price, and each leg by an order is of an order in the proof.
 
+#[path = "fission_lp.rs"]
+pub mod lp;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;

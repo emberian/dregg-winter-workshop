@@ -956,6 +956,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_step.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/clmm_fission.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/cpmm_fission.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/bound_leg.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/cpmm_lp_burn.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/cpmm_lp_mint.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/cpmm_lp_swap.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_dealer.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_ladder.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_margin.semstate

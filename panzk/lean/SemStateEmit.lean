@@ -6,6 +6,8 @@ import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.OrderbookSound
 import PanZk.Zkvm.ProofFission.OrderbookBound
+import PanZk.Zkvm.BoundLegBook
+import PanZk.Zkvm.ProofFission.CpmmLp
 import PanZk.Zkvm.SamasikaBook.Sound
 import PanZk.Zkvm.SamasikaBook.SpanSound
 import PanZk.Zkvm.SamasikaBook.Vectors
@@ -31,6 +33,9 @@ Beside them `samasika_vectors.txt`, known answers of the consensus rules (`PanZk
 
 open PanZk.Zkvm
 
+private def semBookDigest (bytes : ByteArray) : List UInt8 :=
+  Dsig.Emit.turboShake256List bytes.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
+
 /-- File name, `SVS1` bytes and digest of each state book. -/
 def stateBooks (_ : Unit) : List (String × ByteArray × List UInt8) :=
   [("tab_turn.semstate", SemVmTabTurn.tabTurnStateBook, SemVmTabTurn.tabTurnDigest),
@@ -42,6 +47,10 @@ def stateBooks (_ : Unit) : List (String × ByteArray × List UInt8) :=
    ("clmm_fission.semstate", ProofFission.Clmm.clmmStateBook, ProofFission.Clmm.clmmBookDigest),
    ("lob_fission.semstate", ProofFission.Lob.lobStateBook, ProofFission.Lob.lobBookDigest),
    ("lob_personal.semstate", ProofFission.Lob.Personal.stateBook, ProofFission.Lob.Personal.bookDigest),
+   ("bound_leg.semstate", FrozenProgram.BoundLegBook.boundLegStateBook, semBookDigest FrozenProgram.BoundLegBook.boundLegStateBook),
+   ("cpmm_lp_burn.semstate", ProofFission.CpmmLp.cpmmLpBurnStateBook, semBookDigest ProofFission.CpmmLp.cpmmLpBurnStateBook),
+   ("cpmm_lp_mint.semstate", ProofFission.CpmmLp.cpmmLpMintStateBook, semBookDigest ProofFission.CpmmLp.cpmmLpMintStateBook),
+   ("cpmm_lp_swap.semstate", ProofFission.CpmmLp.cpmmLpSwapStateBook, semBookDigest ProofFission.CpmmLp.cpmmLpSwapStateBook),
    ("samasika_block.semstate", Samasika.Book.samasikaStateBook, Samasika.Book.samasikaBookDigest),
    ("samasika_span.semstate", Samasika.Book.samasikaSpanStateBook, Samasika.Book.samasikaSpanBookDigest)]
 
