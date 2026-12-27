@@ -4,8 +4,9 @@ import PanZk.Zkvm.SolanaSquaredMosaicLegSound
 
 /-!
 The public inbox of the two-asset escrow. Specialize the result of
-`mosaicPaymentBook_sound` to the six checked rows used in the runtime
-deposit. No preimage of a private wallet root appears on the public tape.
+`mosaicPaymentBook_sound` to `inbox`, the six checked rows that the runtime
+deposit loads from the emitted `inbox.slbc` (the definition is in `SlbcEscrow`,
+which the emitter imports). No preimage of a private wallet root appears on the public tape.
 -/
 
 namespace PanZk.ZkLean.SlbcEscrow.Inbox
@@ -15,16 +16,6 @@ open PanZk.Zkvm PanZk.Zkvm.SolanaSquared.Book PanZk.Zkvm.SolanaSquared.MosaicLeg
 
 set_option autoImplicit false
 set_option maxHeartbeats 1500000
-
-def credit (i : Nat) : SlabAndRow :=
-  ⟨.word i, .const 0x8000000000000000#64, .zero⟩
-
-/-- The first fourteen public positions are the transaction, nonce, slot,
-account and ledger. Both gains precede the two old and two new totals. -/
-def inbox : SlabCircuit :=
-  { numWords := 20
-    pubIoWords := [6,7,8,9,10,11,12,13,14,15,16,17,18,19,2,3,0,1,4,5]
-    andRows := ports.circuit.base.andRows ++ [credit 2, credit 3] }
 
 theorem fits : bounded inbox = true ∧ inbox.allShoutReads = [] ∧
     2 * 2 + boundContextWords ≤ inbox.pubIoWords.length := by decide +kernel

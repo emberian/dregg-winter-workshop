@@ -422,6 +422,7 @@ private def escrow (dir : System.FilePath) : IO UInt32 := do
     IO.FS.writeBinFile (dir / (name ++ ".slbc")) (slbc k)
     IO.FS.writeBinFile (dir / (name ++ ".slrn")) (slrn k)
   IO.FS.writeBinFile (dir / "rewrite.passes") passes
+  IO.FS.writeBinFile (dir / "inbox.slbc") Inbox.bytes
   writeExitProof dir
   return 0
 

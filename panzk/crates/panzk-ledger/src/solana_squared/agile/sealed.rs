@@ -43,6 +43,8 @@ impl Statements {
             return Err("invalid deferral committee".into());
         }
         self.digest = digest50(TAG, &[&self.digest, &vault, &(quorum as u64).to_le_bytes(), members.as_flattened()]);
+        // The same terms pin the one deferral that comes with a single SlbcAdmits shard.
+        self.digest = self.escrow_pins()?;
         self.sealed = Some(Policy { vault, members, quorum, locked, ready: BTreeSet::new() });
         Ok(self)
     }

@@ -1150,7 +1150,7 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
     assert_eq!(readings(t, &chain(), &old).unwrap(), readings(t, &tree(), &moved).unwrap());
 
     let certified = upgrade.is_some();
-    let slbc = upgrade.as_ref().is_some_and(|(s, _)| s.slbc_escrow);
+    let mut slbc = false;
     let mut shards = 0;
     let deferred = if let Some((s, envelope)) = upgrade {
         let mut committee = EscrowCommittee::new();
@@ -1185,7 +1185,8 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
         assert_eq!(a.held.bounty, before.bounty - before.prize(t, &tree()));
         assert!(a.held.bounty < before.bounty);
         let Move::Defer { admits, same, carries, .. } = &parsed.action else { unreachable!() };
-        if s.slbc_escrow {
+        slbc = admits.starts_with(b"SLBC");
+        if slbc {
             assert!(admits.starts_with(b"SLBC") && carries.starts_with(b"SLRN"));
             let (rewrite, cert) = escrow::split_proof(same, &finder).unwrap();
             shards = escrow_shards(cert);
@@ -1475,10 +1476,9 @@ fn sealed_slbc_escrow_upgrade() {
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts"),
         std::path::PathBuf::from,
     );
-    let ordinary = sealed_statements(&dir);
-    assert!(Statements::read(&dir).unwrap().with_slbc_escrow().is_err());
-    let mut s = sealed_statements(&dir).with_slbc_escrow().unwrap();
-    assert_ne!(ordinary.digest(), s.digest());
+    // The offer is delivered sealed: a receiver of plaintext offers makes none.
+    assert!(Statements::read(&dir).unwrap().escrow_offer(&dir, Payee::default()).is_err());
+    let mut s = sealed_statements(&dir);
     let state = Wallet { balances: [0; 2], ..rich() }.laid(&chain()).unwrap();
     let terms = Terms::new(wallet(), vec![NATIVE, 9], Store::Committed, REWARD, s.digest(), [0; 50], 0)
         .unwrap().beginning(chain(), &state).unwrap().0;
@@ -1498,7 +1498,6 @@ fn sealed_slbc_escrow_upgrade() {
     let envelope = committee.seal(&s, &first.terms, offer);
     eprintln!("SLBC_ESCROW offer_us={offer_us} seal_us={} old_weight=48 new_weight=44 vmhwm_kib={}",
         start.elapsed().as_micros(), peak_kib());
-    assert!(ordinary.escrow_offer(&dir, Payee::default()).is_err());
     // The receiver has no access to the factory's process-local verdicts.
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "solana_squared::agile::tests::sealed_slbc_escrow_upgrade", "--ignored", "--nocapture", "--test-threads=1"])

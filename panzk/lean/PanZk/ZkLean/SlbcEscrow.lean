@@ -200,6 +200,28 @@ theorem sweep_exit (I : Interp) (blind : Nat → Nat → Nat)
 
 end PanZk.ZkLean.SlbcEscrow
 
+namespace PanZk.ZkLean.SlbcEscrow.Inbox
+
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets
+
+/-- The sign bit of word `i` is clear: a gain that is a credit. -/
+def credit (i : Nat) : SlabAndRow :=
+  ⟨.word i, .const 0x8000000000000000#64, .zero⟩
+
+/-- The public inbox of the escrow as a payment program: the four sum rows of `ports` and two credit rows.
+The first fourteen public positions are the transaction, nonce, slot,
+account and ledger. Both gains precede the two old and two new totals.
+`SlbcEscrowPort.payment` says what an accepted leg of it shows. -/
+def inbox : SlabCircuit :=
+  { numWords := 20
+    pubIoWords := [6,7,8,9,10,11,12,13,14,15,16,17,18,19,2,3,0,1,4,5]
+    andRows := ports.circuit.base.andRows ++ [credit 2, credit 3] }
+
+/-- The bytes that the runtime's deposit program loads. -/
+def bytes : ByteArray := encodeSlabCircuitSlbc inbox
+
+end PanZk.ZkLean.SlbcEscrow.Inbox
+
 namespace PanZk.ZkLean.SlbcEscrow.Proofs
 
 open PanZk.ZkLean.SlbcUpgradeFloor

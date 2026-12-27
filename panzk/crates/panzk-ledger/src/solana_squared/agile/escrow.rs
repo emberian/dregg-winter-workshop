@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A *fixed* wallet policy, selected before genesis. The Lean theorems
+//! The one deferral that a sealed policy takes without the Agile certificates:
+//! the canonical chain-to-tree migration of the wallet. The Lean theorems
 //! SlbcEscrow.defer_and_pay and SlbcEscrow.sweep_exit cover this one pair.
 //! Check the exact layouts, guards, translator, migration, circuits and
 //! schedules here. Every receiver also replays the submitted SLBC rewrite.
@@ -98,14 +99,10 @@ pub(super) fn split_proof<'a>(same: &'a [u8], finder: &[u8; 32]) -> Result<(&'a 
 }
 
 impl Statements {
-    /// Opt into the public replay rule after selecting a sealed committee.
-    /// The creator can always compute the explanation. Delivery authenticates the ticket.
-    /// Neither the plain nor the ordinary sealed policy accepts this wire.
-    /// Standard deferrals with all three Agile certificates remain available.
-    pub fn with_slbc_escrow(mut self) -> Result<Self, String> {
-        if self.sealed.is_none() || self.slbc_escrow {
-            return Err("select a fresh sealed policy before SLBC escrow".into());
-        }
+    /// What a sealed policy pins of this rule: the three Agile statements of the
+    /// fixed pair, the five emitted files and the floor that the one shard is of.
+    /// [Statements::sealed_deferrals] folds it into the digest that terms name.
+    pub(super) fn escrow_pins(&self) -> Result<Digest, String> {
         let (a, p) = bytes(true);
         let (b, q) = bytes(false);
         let pins = [
@@ -113,17 +110,15 @@ impl Statements {
             self.of.migrates(&to_tree(), &chain(), &tree())?,
             self.of.pareto(&wallet(), &chain(), &tree(), &chain_to_tree())?,
         ].map(|g| term_hash(&g, &BTreeSet::new()));
-        self.digest = digest50(b"solana-squared.agile.slbc-escrow/v1",
-            &[&self.digest, &pins[0], &pins[1], &pins[2], a, p, b, q, PASSES, &root_of_floor()?, &statement(&[0; 32])?]);
-        self.slbc_escrow = true;
-        Ok(self)
+        Ok(digest50(b"solana-squared.agile.slbc-escrow/v1",
+            &[&self.digest, &pins[0], &pins[1], &pins[2], a, p, b, q, PASSES, &root_of_floor()?, &statement(&[0; 32])?]))
     }
 
     /// Construct an offer from the two published layouts, without a state
     /// opening. The caller supplies the payout and seals the returned move.
     pub fn escrow_offer(&self, dir: &Path, payee: Payee) -> Result<Move, String> {
-        if !self.slbc_escrow {
-            return Err("SLBC escrow is not enabled".into());
+        if self.sealed.is_none() {
+            return Err("an SLBC escrow offer is delivered sealed".into());
         }
         let (up, mut cert) = explanation(&payee.finder)?;
         let (w, env) = witness(dir, &payee.finder)?;
