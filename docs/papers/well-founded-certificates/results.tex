@@ -1,180 +1,173 @@
-Table~\ref{tab:status} lists the eight results. All are machine-checked in Lean~4 against Lean's core library alone,
-without \texttt{sorry}, and each depends on no axiom beyond the three of that library (\texttt{propext},
-\texttt{Classical.choice}, \texttt{Quot.sound}). Throughout, a
-program is \emph{well formed} if $0 < n < 2^{32}$ and every atom that occurs in a rule is below $n$, and sets of
-atoms are compared on all natural numbers, where every set of a certificate is empty outside $\At$. The bound
-$2^{32}$ belongs to the checker, which tests it, and to the constraint system, which packs an atom into 32 bits.
-Theorem~\ref{thm:exact} does not need it, and Result~\ref{res:exact} is that theorem for every finite ground program.
-The time and space bounds of Section~\ref{sec:single} follow from the proved iteration counts once each iteration is
-charged constant time on a word RAM. Appendix~\ref{app:statements} reproduces the Lean statements as printed from the
-compiled modules.
+Table~\ref{tab:status} lists the nine results. All are machine-checked in Lean~4 against Lean's core library, and
+every declaration depends only on the three axioms of that library, \texttt{propext}, \texttt{Classical.choice} and
+\texttt{Quot.sound}. Each result is given as a statement in mathematical terms, the names of the principal
+declarations, and its scope. Appendix~\ref{app:statements} prints all 83 declarations from the compiled modules. A program is \emph{well formed} if
+$0 < n < 2^{32}$ and every atom of a rule is among its $n$ atoms. A flat program is well formed if in addition its
+offsets are consistent and $m$ and $L$ are below $2^{32}$.
 
 \begin{table*}[t]
 \caption{Formal results and their Lean~4 declarations. Declarations are in the namespace
-\texttt{Dsig.Logic.WfsSingleRank}, except those of module \texttt{WfsComplete}, which are in
-\texttt{Dsig.Logic.WfsDualRank}. Modules are under \texttt{Dsig.Logic}. Every declaration is machine-checked with axioms
-among \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}. The last column states what the result
-leaves to a cost model, to trust or to measurement.}\label{tab:status}
+\texttt{Dsig.Logic.WfsSingleRank}, those of \texttt{WfsDualRank}, \texttt{WfsComplete} and \texttt{WfsChunks} in
+\texttt{Dsig.Logic.WfsDualRank}, and \tl{emitWfsTripleRankCircuit\_size} in
+\texttt{Dsig.Certs.RankedReasonsSlabEmit}. Modules are under \texttt{Dsig.Logic} unless another prefix is
+shown.}\label{tab:status}
 \footnotesize\setlength{\tabcolsep}{4pt}
-\begin{tabularx}{\textwidth}{@{}r>{\RR}p{2.9cm}>{\RR}p{6.0cm}>{\RR}p{2.5cm}>{\RR}X@{}}
+\begin{tabularx}{\textwidth}{@{}r>{\RR}p{2.65cm}>{\RR}X>{\RR}p{3.35cm}@{}}
 \toprule
- & Result & Machine-checked declarations & Modules & Left open \\
+ & Result & Machine-checked declarations & Modules \\
 \midrule
-\ref{res:exact} & Exactness of single-rank certificates &
-  \tl{wfsSingleRank\_iff}, \tl{wfsSingleRank\_gamma\_iff}, \tl{modelRank\_spec}, \tl{SingleRankCert\.toDual}, \tl{ofDual} &
-  \tl{WfsSingleProof} & Nothing within its statement \\
+\ref{res:exact} & Exactness &
+  \tl{wfsSingleRank\_iff}, \tl{wfsSingleRank\_gamma\_iff}, \tl{modelRank\_spec}, \tl{SingleRankCert.toDual}, \tl{ofDual},
+  \tl{wfs\_dualRank\_iff} &
+  \tl{WfsSingleProof}, \tl{WfsDualRank} \\
 \addlinespace[2pt]
-\ref{res:strict} & Refusals and tightness of the range &
+\ref{res:strict} & Necessity of the comparisons, tight range &
   \tl{selfLoop\_needs\_u\_rank}, \tl{positiveCycle\_forces\_false}, \tl{negativeCycle\_forces\_undefined},
   \tl{factChain\_tight} &
-  \tl{WfsSingleExamples} & No comparison with other forms of certificate \\
+  \tl{WfsSingleExamples} \\
 \addlinespace[2pt]
-\ref{res:rounds} & Rounds of the alternating fixpoint &
-  \tl{rounds\_le}, \tl{rounds\_model}, \tl{negChain\_rounds}, \tl{negChain\_tight} &
-  \tl{WfsRounds} & Time per round (measured in Section~\ref{sec:cost}) \\
+\ref{res:rounds} & Rounds, also within one component &
+  \tl{rounds\_le}, \tl{rounds\_model}, \tl{negChain\_rounds}, \tl{negChain\_tight},
+  \tl{singleSccChain\_stronglyConnected}, \tl{singleSccChain\_guard}, \tl{singleSccChain\_iterate},
+  \tl{singleSccChain\_rounds}, \tl{singleSccChain\_tight}, \tl{singleSccChain\_example} &
+  \tl{WfsRounds}, \tl{WfsSccChain} \\
 \addlinespace[2pt]
-\ref{res:checker} & The checker and its iteration count &
+\ref{res:checker} & Checkers &
+  \tl{checkSingleFlat\_iff\_wf}, \tl{checkDualFlat\_iff\_wf}, \tl{checkTripleFlat\_iff\_wf}, \tl{checkSingleFlat\_exact},
+  \tl{checkDualFlat\_exact}, \tl{checkTripleFlat\_exact}, \tl{triple\_single}, \tl{flat\_examples}, \tl{blocker\_example},
   \tl{checkSingle\_iff\_wf}, \tl{checkSingle\_exact}, \tl{checkSingle\_eq\_fast}, \tl{checkSingleProfile\_eq},
   \tl{checkSingle\_visits} &
-  \tl{WfsSingleCheck}, \tl{WfsSingleRank} & Time per iteration (argued in Section~\ref{sec:single}, measured in
-  Section~\ref{sec:cost}). The compiler and runtime of Lean are trusted \\
+  \tl{WfsFlat}, \tl{WfsLevels}, \tl{WfsSingleCheck}, \tl{WfsSingleRank} \\
 \addlinespace[2pt]
-\ref{res:generate} & Rank generation &
-  \tl{generate\_spec}, \tl{checkSingle\_generate}, \tl{checkSingle\_generateFromArrays}, \tl{canonicalRanks\_spec},
-  \tl{compress\_getD}, \tl{compress\_spec}, \tl{compress\_cost} &
-  \tl{WfsSingleProof}, \tl{WfsCompress}, \tl{WfsSingleRank} & The level mappings are an input. No solver that
-  emits them is part of this work \\
+\ref{res:ranks} & Rank generation &
+  \tl{Solver.buckets\_size}, \tl{Solver.buckets\_get}, \tl{Solver.buckets\_spec}, \tl{Solver.buckets\_accept},
+  \tl{Solver.buckets\_example}, \tl{compress\_getD}, \tl{compress\_spec}, \tl{compress\_cost}, \tl{generate\_spec},
+  \tl{canonicalRanks\_spec}, \tl{checkSingle\_generate}, \tl{checkSingle\_generateFromArrays} &
+  \tl{WfsBuckets}, \tl{WfsCompress}, \tl{WfsSingleProof}, \tl{WfsSingleRank} \\
 \addlinespace[2pt]
-\ref{res:circuit} & Soundness and completeness of the circuit &
-  \tl{emitWfsSingleRankCircuit\_wf}, \tl{\_decode}, \tl{\_complete}, \tl{\_sat\_iff}, \tl{\_rank\_iff};
-  \tl{emitWfsDualRankCircuit\_complete}, \tl{\_sat\_iff} &
-  \tl{WfsSingleCircuit}, \tl{WfsSingleRank}, \tl{WfsComplete} & No proof system is involved \\
+\ref{res:solver} & Certifying solver &
+  \tl{solveAndCertify\_sound}, \tl{solveAndCertify\_complete}, \tl{reference\_ok}, \tl{FlatProgram.ready\_iff},
+  \tl{solver\_example}, \tl{stratified\_example} &
+  \tl{WfsSolver} \\
 \addlinespace[2pt]
-\ref{res:size} & Size of the circuit &
-  \tl{emitWfsSingleRankCircuit\_size}, \tl{ruleArenaLen\_least} &
-  \tl{WfsSingleSize} & The time that emission takes \\
+\ref{res:circuit} & Circuit, both directions &
+  \tl{emitWfsSingleRankCircuit\_wf}, \tl{emitWfsSingleRankCircuit\_decode}, \tl{emitWfsSingleRankCircuit\_complete},
+  \tl{emitWfsSingleRankCircuit\_sat\_iff}, \tl{emitWfsSingleRankCircuit\_rank\_iff},
+  \tl{emitWfsSingleRankCircuit\_eval\_witness}, \tl{witness\_example},
+  \tl{emitWfsDualRankCircuit\_wf}, \tl{emitWfsDualRankCircuit\_decode}, \tl{emitWfsDualRankCircuit\_complete},
+  \tl{emitWfsDualRankCircuit\_sat\_iff}, \tl{Chunks.chunked\_eq}, \tl{borrow64Row\_sat\_iff}, \tl{borrow64Eq\_lt\_iff},
+  \tl{borrow64Eq\_le\_iff}, \tl{computeBorrow64\_spec} &
+  \tl{WfsSingleCircuit}, \tl{WfsSingleRank}, \tl{WfsWitness}, \tl{WfsComplete}, \tl{WfsDualRank}, \tl{WfsChunks} \\
+\addlinespace[2pt]
+\ref{res:size} & Circuit size and unrolling &
+  \tl{emitWfsSingleRankCircuit\_size}, \tl{emitWfsDualRankCircuit\_size}, \tl{emitWfsTripleRankCircuit\_size},
+  \tl{ruleArenaLen\_least}, \tl{Unroll.layer\_eval}, \tl{Unroll.reduct\_unroll\_size}, \tl{Unroll.unroll\_eval},
+  \tl{Unroll.chain\_dimensions}, \tl{Unroll.singleSccChain\_cost}, \tl{Unroll.cost\_example} &
+  \tl{WfsSingleSize}, \tl{WfsUnroll}, \tl{Dsig.Certs.}\allowbreak\tl{RankedReasonsSlabEmit} \\
 \addlinespace[2pt]
 \ref{res:example} & Program~\eqref{eq:example} &
-  \tl{Worked\.accepts}, \tl{Worked\.canonical}, \tl{Worked\.rejects}, \tl{Worked\.fixpoints}, \tl{Worked\.stable} &
-  \tl{WfsWorked} & Nothing within its statement \\
+  \tl{Worked.accepts}, \tl{Worked.canonical}, \tl{Worked.rejects}, \tl{Worked.fixpoints}, \tl{Worked.stable} &
+  \tl{WfsWorked} \\
 \bottomrule
 \end{tabularx}
 \end{table*}
 
 \begin{res}[exactness]\label{res:exact}
-For every finite ground program $P$ and all sets $T$ and $F$ of atoms, a rank $r$ such that $(T, F)$ and $r$ pass the
-three tests of Definition~\ref{def:cert} exists if and only if $T = \Ts$ and $F = \Fs$, where $(\Ts, \Fs)$ is the
-limit of the iteration of $W_P$ from $(\emptyset, \emptyset)$. Equivalently, it exists if and only if
-$T = \G^2(T)$, $T$ is included in every set $X$ with $\G^2(X) \subseteq X$, and $F = \At \setminus \G(T)$. If $P$ is
-well formed, a
-single-rank certificate, with its rank used for both level mappings, is a dual certificate, and a dual certificate
-whose two level mappings are equal and below $n$ is a single-rank certificate.
-\rpart{Assumes.} The atoms of every rule are among the $n$ atoms of $P$, for any natural number $n$. Dual certificates
-have levels that are 64-bit words, which is why the last sentence asks for a well-formed program.
-\rpart{Does not cover.} Programs with variables, which have to be grounded first, and infinite programs. A model can have several
-ranks (Result~\ref{res:example} gives two for program~\eqref{eq:example}), and nothing is stated about a least or
-canonical one.
+For all sets $T$ and $F$ of atoms, a rank $r$ such that $(T, F)$ and $r$ are a single-rank certificate for $P$ exists if
+and only if $(T, F)$ is the limit $(\Ts, \Fs)$ of the iteration of $W_P$ from $(\emptyset, \emptyset)$. Equivalently, it exists
+if and only if $T = \G^2(T)$, $T$ is included in every set $X$ with $\G^2(X) \subseteq X$, and
+$F = \At \setminus \G(T)$. The two mappings $\sigma$ and $\ell$ of Section~\ref{sec:wfs} characterize the same model,
+and a single-rank certificate is the case in which they are equal and below $n$.
+\leanpart{\lean{wfsSingleRank\_iff}, \lean{wfsSingleRank\_gamma\_iff}, \lean{wfs\_dualRank\_iff}.}
+\rpart{Scope.} Every finite ground program, for the first two sentences. The two-mapping statements have levels
+in 64-bit words and hold for well-formed programs.
 \end{res}
 
-\begin{res}[refusals and tightness]\label{res:strict}
-(a) For the program $p \leftarrow p$, the interpretation in which $p$ is undefined passes tests~(1) and~(2) with
-rank $0$ and fails test~(3) for every rank, and the interpretation in which $p$ is false is a certificate. (b) For
-$p \leftarrow q$, $q \leftarrow p$, both atoms false with equal ranks is a certificate, and every certificate has
-both atoms false and $r(p) = r(q)$. (c) For $x \leftarrow \neg y$, $y \leftarrow \neg x$, both atoms undefined is a
-certificate, and every certificate has both atoms undefined. (d) For every $n > 0$, the program
-on $n$ atoms with the fact $a_0$ and the $n - 1$ rules $a_{i+1} \leftarrow a_i$ has a certificate, and every
-certificate of it has all atoms true and
-$r(a_i) = i$.
-\rpart{Assumes.} Nothing.
-\rpart{Does not cover.} A lower bound for certificates of another form. Part~(d) shows that $n$ distinct ranks are
-needed by the tests of Definition~\ref{def:cert}, and says nothing about, for example, a certificate that names
-rules.
+\begin{res}[necessity and tightness]\label{res:strict}
+(a) For $p \leftarrow p$, the interpretation with $p$ undefined passes tests~(1) and~(2) and fails test~(3) for every
+rank, and the one with $p$ false has a certificate. (b) For $p \leftarrow q$, $q \leftarrow p$, a certificate exists, and
+every certificate has both atoms false and $r(p) = r(q)$. (c) For $x \leftarrow \neg y$, $y \leftarrow \neg x$, a
+certificate exists, and every certificate has both atoms undefined. (d) For every $n > 0$, the program with the fact $a_0$ and the
+rules $a_{i+1} \leftarrow a_i$ for $i + 1 < n$ has a certificate, and every certificate of it has all atoms true and $r(a_i) = i$.
+\leanpart{\lean{selfLoop\_needs\_u\_rank}, \lean{positiveCycle\_forces\_false},
+\lean{negativeCycle\_forces\_undefined}, \lean{factChain\_tight}.}
+\rpart{Scope.} Part~(d) is a lower bound on the range of ranks for the tests of Definition~\ref{def:cert}.
 \end{res}
 
 \begin{res}[rounds]\label{res:rounds}
-On every program with $n$ atoms the alternating fixpoint stops after at most $n + 1$ rounds, counting the round that
-returns its argument, and it then holds the true atoms $\Ts$ of the well-founded model. On the program with the fact
-$a_0$ and the $n - 1$ rules $a_{i+1} \leftarrow \neg a_i$ it takes exactly $\lceil n/2 \rceil + 1$ rounds. For $n > 0$
-this program has a certificate, and in every certificate of it the atoms $a_i$ with $i$ even are true, the others are
-false, and $r(a_i) = i$.
-\rpart{Assumes.} For the statement about $\Ts$, that the atoms of every rule are among the $n$ atoms.
-\rpart{Does not cover.} Other procedures for computing the model, and the time that a round takes.
+On every program with $n$ atoms the alternating fixpoint stops after at most $n + 1$ rounds, counting the one that
+returns its argument, and then holds $\Ts$. On the chain with the fact $a_0$ and the rules
+$a_{i+1} \leftarrow \neg a_i$ it takes exactly $\lceil n/2 \rceil + 1$ rounds. The guarded chain~\eqref{eq:guarded} is
+strongly connected, its guard is false, round $k$ holds exactly the atoms $a_j$ with $j$ odd and $j \le 2k$, and it takes
+exactly $\lfloor n/2 \rfloor + 1$ rounds. Both programs have a certificate, and every certificate of either has $r(a_i) = i$.
+\leanpart{\lean{rounds\_le}, \lean{rounds\_model}, \lean{negChain\_rounds},
+\lean{singleSccChain\_stronglyConnected}, \lean{singleSccChain\_rounds}, \lean{singleSccChain\_tight}.}
+\rpart{Scope.} All $n > 0$. The count is of the rounds of $\G^2$ from the empty set.
 \end{res}
 
-\begin{res}[the checker]\label{res:checker}
-The checker takes a program, an array of truth values and an array of natural numbers. It accepts if and only if
-the program is well formed, both arrays have length $n$, and the truth values with the numbers as ranks pass the
-three tests. Hence some array of ranks is accepted with given truth values if and only if the program is well
-formed and the truth values are those of its well-founded model. The checker is equal, as a function, to the scan
-of Section~\ref{sec:single}, and this equation is registered with the Lean compiler, so that compiled code runs the
-scan. On every input the scan makes exactly $2n + m + L$ loop iterations if the program has between $1$ and
-$2^{32} - 1$ atoms and both arrays have length $n$, and none otherwise.
-\rpart{Assumes.} Nothing about the input. A malformed program and arrays of a wrong length are rejected.
-\rpart{Does not cover.} Running time on a machine model. An iteration is one visit of a mark, a rule, a literal
-occurrence or an atom, and that each costs constant time is the argument of Section~\ref{sec:single}. Ranks are
-arbitrary-precision naturals in the Lean code, and the rules are a linked list.
+\begin{res}[checkers]\label{res:checker}
+The flat single-rank scan accepts a program, an array of truth values and an array of 32-bit words if and only if the program is well
+formed, both arrays have length $n$, every truth value is valid, and the words are a rank with which the truth values
+pass the three tests. The two-level and three-level scans accept exactly the level conditions of their formats. For
+each of the three formats, columns that the scan accepts exist if and only if the program is well formed and the truth values
+are those of its well-founded model. The same characterizations hold for the single-rank scan over lists of rules, which on
+arrays of length $n$ with $0 < n < 2^{32}$ makes exactly $2n + m + L$ loop iterations.
+\leanpart{\lean{checkSingleFlat\_iff\_wf}, \lean{checkSingleFlat\_exact}, \lean{checkDualFlat\_exact},
+\lean{checkTripleFlat\_exact}, \lean{checkSingleProfile\_eq}.}
+\rpart{Scope.} Every input, malformed ones included. The iteration count is that of the scan over lists.
 \end{res}
 
-\begin{res}[rank generation]\label{res:generate}
-Let $P$ be well formed and let $(T, F)$ with level mappings $\sigma$ and $\ell$ into 64-bit words be a dual
-certificate. The generated array has length $n$, its entry at $a$ is the number of atoms $b < n$ with
-$\kappa(b) < \kappa(a)$, and the checker accepts it with $(T, F)$, whether the level mappings are given as
-functions or as arrays, an array being read as $0$ beyond its length. In general, for keys below $2^{65}$, the
-compression returns an array of length $n$ with
-entries below $n$ in which the entry of $a$ is smaller than that of $b$ exactly if the key of $a$ is smaller than
-the key of $b$, and it makes exactly $130n$ steps in its radix tree. The well-founded model with the level mappings
-of Section~\ref{sec:wfs} is a dual certificate, so its generated array is accepted.
-\rpart{Assumes.} $P$ is well formed, and the two level mappings pass the tests of a dual certificate.
-\rpart{Does not cover.} The computation of the model and of its level mappings. The definition that the last
-sentence refers to recomputes the iteration for every atom and is a specification, not a solver. No existing
-solver was changed to emit levels.
+\begin{res}[rank generation]\label{res:ranks}
+If all keys of a solver's record on $n$ atoms are below $2n$, the bucket passes return $n$ ranks below $n$ with $r(a) < r(b)$ exactly if
+$\kappa(a) < \kappa(b)$, and every number below the count of distinct keys is a rank. If the
+two-level scan accepts the truth values with columns $\sigma$ and $\ell$ below $n$, the single-rank scan
+accepts them with these ranks. Two-level certificates with arbitrary 64-bit columns are converted to an accepted rank by a radix tree in exactly
+$130n$ steps, and applied to $\sigma$ and $\ell$ of the iteration of $W_P$ this conversion certifies the well-founded model.
+\leanpart{\lean{Solver.buckets\_spec}, \lean{Solver.buckets\_accept}, \lean{compress\_spec},
+\lean{compress\_cost}, \lean{canonicalRanks\_spec}.}
+\rpart{Scope.} Fewer than $2^{32}$ atoms. The bucket theorems are about the function that the evaluation measures.
 \end{res}
 
-\begin{res}[the circuit]\label{res:circuit}
-Let $P$ be well formed with $m < 2^{32}$. The emitted constraint system is well formed, in that every constraint
-and the lookup table refer to words of the assignment. A public input is satisfiable if and only if it is the list
-of the $2n$ status bits of the well-founded model, in the order of the atoms. For every array of truth values and
-every array of numbers, both of length $n$, an assignment that satisfies the system with these truth values as
-public input and holds these numbers in the rank words exists if and only if the checker accepts the two arrays.
-The same two-sided statement about public inputs holds for the circuit with two level words per atom.
-\rpart{Assumes.} $P$ is well formed and has fewer than $2^{32}$ rules. The bound on $n$ comes from the 32-bit field
-that holds the head of a rule in its table entry, and the bound on $m$ from the size of the lookup table.
-\rpart{Does not cover.} A proof system. The result is about satisfiability of a constraint system whose public
-input is the whole status vector, and it hides nothing and compresses nothing. The satisfying assignment is shown
-to exist, and no verified program that computes it is part of the result.
+\begin{res}[certifying solver]\label{res:solver}
+On every well-formed flat program the certifying solver returns truth values and ranks that the single-rank scan accepts. Whatever it
+returns, on any input, is accepted by that scan and is the well-founded model.
+\leanpart{\lean{solveAndCertify\_complete}, \lean{solveAndCertify\_sound}, \lean{reference\_ok}.}
+\rpart{Scope.} The composed function: the proposal of the component-wise evaluation if the scan accepts it, and the
+reference construction from the definitions otherwise.
 \end{res}
 
-\begin{res}[size of the circuit]\label{res:size}
-For every program, the emitted system has the numbers of words and of AND constraints given in
-Section~\ref{sec:circuit}, $2n$ lookups, $2n$ words of public input, and no constraint of another kind. If
-$m < 2^{32}$, the length $M$ of its table is the least power of two that is at least $\max(m, 2)$.
-\rpart{Assumes.} Nothing beyond the bound on $m$ in the last sentence.
-\rpart{Does not cover.} The sizes of the two systems with more columns, which Table~\ref{tab:size} reports as emitted.
+\begin{res}[circuit]\label{res:circuit}
+Let $P$ be well formed with $m < 2^{32}$. A public input of the emitted constraint system is satisfiable if and only if it is
+the list of the $2n$ status bits of the well-founded model. For every array of truth values and every array of
+numbers, both of length $n$, a satisfying assignment with these truth values as public input and these numbers in the
+rank words exists if and only if the single-rank checker accepts them. If the flat scan accepts a certificate, the assignment that the
+witness function computes from it satisfies the system and carries its ranks. The first statement holds for the two-level circuit as well.
+\leanpart{\lean{emitWfsSingleRankCircuit\_sat\_iff}, \lean{emitWfsSingleRankCircuit\_rank\_iff},
+\lean{emitWfsSingleRankCircuit\_eval\_witness}, \lean{emitWfsDualRankCircuit\_sat\_iff}.}
+\rpart{Scope.} The relation that a proof system proves. Knowledge soundness and zero knowledge are properties of the proof
+system that is applied to it.
+\end{res}
+
+\begin{res}[size]\label{res:size}
+The emitted system has the numbers of words, AND constraints and lookups given in Section~\ref{sec:circuit}, and $M$ is the least power of
+two that is at least $\max(m, 2)$ if $m < 2^{32}$. For the guarded chain and every $n > 0$, the system has between $26n$ and $39n$ words. The
+unrolling into two reduct layers per round has $2k(n + m + L)$ gates for $k$ rounds, and at $k = \lfloor n/2 \rfloor + 1$ it computes $\Ts$ and has between $5n^2$ and
+$18n^2$ gates.
+\leanpart{\lean{emitWfsSingleRankCircuit\_size}, \lean{ruleArenaLen\_least},
+\lean{Unroll.reduct\_unroll\_size}, \lean{Unroll.singleSccChain\_cost}.}
+\rpart{Scope.} The quadratic bounds are for this explicit unrolling, with one gate for each literal, rule and atom of a layer.
 \end{res}
 
 \begin{res}[the example]\label{res:example}
-For program~\eqref{eq:example} with atoms numbered $a, b, c, p, q, x, y, z$, the checker accepts the truth values
-of Section~\ref{sec:intro} with the ranks $0, 3, 4, 0, 0, 5, 5, 7$ and with the ranks $0, 1, 2, 0, 0, 3, 3, 4$, in
-$33$ iterations. Rank generation from the level mappings of Section~\ref{sec:wfs} returns the first of these
-arrays. With any array of ranks, the checker rejects $p$ and $q$ undefined, $p$ and $q$ true, and $x$ and $z$
-true with $y$ false, the other atoms being as in the model. Exactly nine interpretations of the program are fixpoints
-of Fitting's operator, and with the first array of ranks the checker accepts one of them, the model. The program has
+The checker accepts the model of program~\eqref{eq:example} with the ranks of Section~\ref{sec:intro} and also with
+$(0,3,4,0,0,5,5,7)$, which counts atoms where the buckets count distinct keys, in $33$ iterations each. With every array of ranks it
+refuses $p$ and $q$ undefined, $p$ and $q$ true, and $x$ and $z$ true with $y$ false, the other atoms being as in the
+model. Exactly nine interpretations are fixpoints of Fitting's operator, and one of them, the model, is accepted with the second array. The program has
 two stable models, $\{a, c, y\}$ and $\{a, c, x, z\}$.
-\rpart{Assumes.} Nothing.
-\rpart{Does not cover.} The other wrong interpretations individually. They are refused by Result~\ref{res:checker}.
+\leanpart{\lean{Worked.accepts}, \lean{Worked.rejects}, \lean{Worked.fixpoints}, \lean{Worked.stable}.}
+\rpart{Scope.} Program~\eqref{eq:example}, for every array of ranks where the statement says so.
 \end{res}
 
-\para{Correspondence between the statements and the measured code.} The measurements of Section~\ref{sec:cost} run
-compiled Lean. The following binds them to the results.
-\begin{itemize}
-\item \emph{The checker.} The measured checker is the definition of Result~\ref{res:checker}, compiled by Lean
-  to the scan through the registered equation. Nothing is transcribed by hand.
-\item \emph{The other certificates.} The scans for two and for three level columns in Table~\ref{tab:time} were
-  written for the measurement from the predicates of the two earlier certificates. They are not the definitions
-  about which those certificates' theorems are stated, and nothing is proved about them.
-\item \emph{Direct evaluation.} The alternating-fixpoint procedure of Table~\ref{tab:time} is not verified. The
-  measurement program compares it with the checker on every program of at most four distinct rules over two atoms,
-  as described in Section~\ref{sec:cost}.
-\item \emph{Circuit sizes.} Table~\ref{tab:size} counts the systems that the three verified emitters return for
-  the measured programs. No program in this work evaluates or proves these systems.
-\end{itemize}
+\para{The verified code is the measured code.} The evaluation runs the output of Lean's compiler. The scans, the solver, the bucket
+passes, the circuit emitter and the function that computes the assignment are the definitions of
+Results~\ref{res:checker} to~\ref{res:size}. The proof system reads the emitted circuit and assignment as bytes.

@@ -61,8 +61,12 @@ open Dsig.Logic.WfsSingleRank
 The example returns `true` and `(true, 33)`. The full measurements and
 machine details are in [bench](bench/README.md). The quick run still checks
 all 373,041 status decisions on the 41,449 two-atom programs with at most
-four distinct rules. The two baseline scans are implementations of the
-older predicates. The circuit sizes come from the three actual emitters.
+four distinct rules. The three scans and the certifying solver are the verified definitions. The
+circuit sizes come from the three emitters.
+
+The table bodies and plotted points of the article (`tab-*.tex`) are written from
+the CSV files by `python3 check.py --tables`. Every other run compares them
+with the data, and compares the ratios quoted in the evaluation as well.
 
 ## Proof map
 
@@ -77,16 +81,18 @@ All module names in this table have prefix `Dsig.Logic.`.
 | WfsDualRank, WfsComplete | The two-column semantics and emitter, decoding and a witness extension preserving both orders. The proof concerns existence of an assignment. |
 | WfsSingleCircuit | One rank input per atom. Its range check takes the former second word. |
 | WfsSingleRank | `checkSingle_exact`, `checkSingle_generateFromArrays`, `emitWfsSingleRankCircuit_sat_iff` and `emitWfsSingleRankCircuit_rank_iff`. The last theorem fixes the individual rank vector. |
+| WfsFlat, WfsLevels | The three CSR scans. `checkSingleFlat_iff_wf` and its siblings give acceptance on every input, `checkSingleFlat_exact` and its siblings the model. |
+| WfsSolver | `solveAndCertify_complete` and `solveAndCertify_sound`. The proposal by components is returned if the scan accepts it, and the reference construction otherwise. |
+| WfsBuckets | `Solver.buckets_spec` and `Solver.buckets_accept`: dense ranks from the solver's columns in three array passes. |
+| WfsWitness | `emitWfsSingleRankCircuit_eval_witness`: the function that computes the satisfying assignment. |
+| WfsSccChain, WfsUnroll | A single component that needs n/2 + 1 rounds, and the size of its unrolling against the circuit. |
 | WfsRounds | `rounds_le`, `negChain_rounds`: how many rounds the alternating fixpoint takes, at most and on a chain of negations. |
 | WfsSingleSize | `emitWfsSingleRankCircuit_size`: the numbers of words, constraints and lookups. |
 | WfsSingleExamples, WfsWorked | Three planted counterexamples, a tight chain bound and the paper's eight-atom program with its nine Fitting fixpoints and two stable models. |
 
-The native time argument assumes word-sized inputs and counters, constant-time
-array access and exclusive updates of the mark array. The checker charges
-one visit per initialized mark, rule, body occurrence and final atom.
-The rank generator converts two already available arrays of solver levels.
-Computing those levels can take much longer. The executable reference
-`canonicalRanks` is useful for small examples.
+The iteration count charges one visit per initialized mark, rule, body
+occurrence and final atom of the scan over lists. The executable reference
+`canonicalRanks` evaluates the definitions directly and suits small examples.
 
 `ExtractTheorems.lean` statically imports the development. For each theorem
 it checks the module of origin and the transitive axiom set, and prints

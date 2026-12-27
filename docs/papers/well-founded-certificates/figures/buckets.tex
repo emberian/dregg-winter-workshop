@@ -1,0 +1,21 @@
+% The buckets of the running example: keys sigma for decided atoms, n + ell for undefined ones, and exclusive prefix sums.
+\begin{tikzpicture}[x=0.460cm,y=1cm]
+\tikzset{rl/.style={lbl,anchor=east,font=\scriptsize}}
+% occupied buckets
+\foreach \k in {1,2,3,9,11} {\fill[black!18] (\k-0.5,-0.22) rectangle (\k+0.5,0.22);}
+\foreach \k in {0,...,15} {\draw (\k-0.5,-0.22) rectangle (\k+0.5,0.22); \node[lbl] at (\k,0) {\k};}
+\node[rl] at (-0.7,0) {key $\kappa$};
+% atoms above their buckets
+\foreach \k/\t/\p in {1/{$a\;p\;q$}/0.3,2/{$b$}/2,3/{$c$}/3,9/{$x\;y$}/9,11/{$z$}/11} {
+  \node[lbl,font=\footnotesize] at (\p,0.72) {\t};
+  \draw[->] (\k,0.54) -- (\k,0.25);}
+\node[rl] at (-0.95,0.72) {atoms};
+% prefix sums below
+\foreach \k/\v in {1/0,2/1,3/2,9/3,11/4} {
+  \draw[->] (\k,-0.25) -- (\k,-0.52); \node[lbl,font=\footnotesize] at (\k,-0.70) {\v};}
+\node[rl] at (-0.7,-0.70) {rank $r$};
+\draw[decorate,decoration={brace,mirror,amplitude=3pt}] (-0.4,-0.98) -- (7.4,-0.98)
+  node[lbl,midway,below=4pt] {decided atoms, $\kappa = \sigma$};
+\draw[decorate,decoration={brace,mirror,amplitude=3pt}] (7.6,-0.98) -- (15.4,-0.98)
+  node[lbl,midway,below=4pt] {undefined atoms, $\kappa = n + \ell$};
+\end{tikzpicture}

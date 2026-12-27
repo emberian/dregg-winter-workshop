@@ -110,6 +110,5 @@ The paper checker rebuilds the exports and compares all twelve hashes.
 The standalone Lean archive can reproduce the exports. The native Rust
 benchmark needs the repository workspace.
 
-The earlier list-based data is preserved under legacy/ so the historical
-article tables can be checked independently. The current CSVs at the
-top of this directory are the CSR and solver measurements.
+The tables of the article are written from these CSV files by
+`python3 ../check.py --tables`.

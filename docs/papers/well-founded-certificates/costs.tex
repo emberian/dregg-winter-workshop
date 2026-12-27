@@ -1,107 +1,99 @@
-The measurements answer three questions: what one check costs and how it grows, what a single rank saves against
-certificates with more columns, and when checking is cheaper than computing the model again.
+The evaluation asks how the cost of a check compares with the cost of solving, what it adds to a solver to emit the
+certificate, and what a zero-knowledge proof of the same statement costs.
 
-\para{Setting.} All programs are compiled Lean~4 (version 4.37.1), run on one pinned core of a shared x86-64
-virtual machine with an AMD EPYC-Milan processor, under Linux. The machine was heavily loaded by other jobs during
-the run (load average 134 on 48 logical processors at its start), so the times compare the methods with each other
-and are not a statement about the hardware. Each entry of Table~\ref{tab:time} is the median of seven samples. A
-sample is the mean over a batch of invocations. A warm-up invocation sets the size of the batch, between one and
-5,000 invocations, with a target of 5\,ms; the batches of more than one invocation lasted 2.4 to 9.2\,ms. The
-methods are sampled in rotation. Inputs, ranks and the rule index of direct evaluation are built before the
-clock starts. Every method rejects a changed truth value of the first atom before it is timed.
+\para{Setting.} The solver, the rank generation and the checkers are compiled Lean~4 (version 4.37.1) and run on one pinned core
+of a shared 48-processor AMD EPYC-Milan server under Linux. That core was idle for 95.4\% of the two seconds before the run, and the
+one-minute load average of the server was between 27 and 32 during it. Each time is the median of seven samples taken in rotation, and a sample is the
+mean over a batch sized to last about 5\,ms, or a single call if that takes longer. Hardware counters were read in separate batches. The proofs were made with four threads on an Intel Core i9-12900,
+one run per case.
 
-\para{Programs.} Three families are measured (Table~\ref{tab:time}). A \emph{chain} is the fact $a_0$ with the
-$n - 1$ rules $a_i \leftarrow \neg a_{i-1}$ for $0 < i < n$. Its atoms are alternately true and false and need $n$
-different ranks and $\lceil n/2 \rceil + 1$ rounds of the alternating fixpoint (Result~\ref{res:rounds}). A \emph{cycle} is
-$a_i \leftarrow a_{(i+1) \bmod n}$, one
-unfounded set of $n$ atoms that are all false at rank $0$. A \emph{mixed} program on $n = 4k$ atoms has four groups
-of $k$ atoms: a chain of negations, a ring of positive rules whose atoms are false, a ring of negations whose atoms
-are undefined, and atoms that depend on the three other groups, so
-that every test and every truth value occurs. At the measured sizes it needs $k/2 + 1$ rounds.
-Appendix~\ref{app:measure} gives its rules.
+\para{Programs.} A \emph{chain} is the fact $a_0$ with the rules $a_i \leftarrow \neg a_{i-1}$. A \emph{cycle} is the
+positive ring $a_i \leftarrow a_{(i+1) \bmod n}$, one unfounded set. The \emph{guarded chain} is program~\eqref{eq:guarded}. A
+\emph{mixed} program combines a chain, a positive ring, a ring of negations and atoms that depend on all three, so that
+every test and every truth value occurs. Appendix~\ref{app:measure} gives its rules.
 
 \begin{table*}[t]
-\caption{Time of one check, in microseconds (median of seven samples), on $n$ atoms, $m$ rules and $L$ literal
-occurrences. \emph{One rank} is the verified checker of Result~\ref{res:checker}, with its proved number of loop
-iterations $2n + m + L$ and the time per iteration. \emph{Two levels} and \emph{three levels} are scans of the dual
-certificate and of the three-column certificate. \emph{Direct} computes the model by the alternating fixpoint, in
-the stated number of rounds, and compares it with the truth values. The last column is direct evaluation divided by
-the one-rank check.}\label{tab:time}
-\centering\footnotesize\setlength{\tabcolsep}{5.5pt}
-\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\caption{Median times in microseconds on programs with $n$ atoms, $m$ rules and $L$ literal occurrences. \emph{Rounds} are those of the
+alternating fixpoint on the whole program. \emph{Check} is the flat scan for one rank and for two and three
+levels. \emph{Solve} is the alternating fixpoint on the whole program and by strongly connected components (SCC). \emph{Rank} is the
+bucket passes, and \emph{Certify} is the certifying solver: solving by components, ranks and check. The last column divides solving by
+components by the one-rank check.}\label{tab:time}
+\centering\footnotesize\setlength{\tabcolsep}{4.6pt}
+\begin{tabular}{@{}lrrrrrrrrrrrrr@{}}
 \toprule
- & & & & & & \multicolumn{2}{c}{One rank} & Two levels & Three levels & Direct & \\
-\cmidrule(lr){7-8}
-Family & $n$ & $m$ & $L$ & Iterations & Rounds & \textmu s & ns per iteration & \textmu s & \textmu s & \textmu s & Direct / one \\
+ & & & & & & \multicolumn{3}{c}{Check} & \multicolumn{2}{c}{Solve} & & & Solve by SCC \\
+\cmidrule(lr){7-9}\cmidrule(lr){10-11}
+Program & $n$ & $m$ & $L$ & SCCs & Rounds & One rank & Two & Three & Whole & By SCC & Rank & Certify & / one rank \\
 \midrule
 \TabTimeRows
 \bottomrule
 \end{tabular}
 \end{table*}
 
-\para{Time per iteration.} The one-rank check costs between 17.3 and 20.8\,ns per loop iteration in every row of
-Table~\ref{tab:time}, from 255 iterations to 262,144. The count of iterations is the proved one, and the time
-follows it.
+\para{Checking against solving.} Table~\ref{tab:time} gives the times. Decomposition into components removes the
+quadratic growth from the chain and the mixed programs, whose components are settled in a few rounds each. On the guarded
+chain there is nothing to decompose. The solver's time grows by a factor of 16 from 1,024 to 4,096 atoms and reaches
+428\,ms, while the check of the same program grows by a factor of four and takes 326\,\textmu s
+(Figure~\ref{fig:growth}). At 4,096 atoms the check is faster by a
+factor of 1,312 in time and by a factor of 1,199 in instructions. In every row of the table it is
+at least 8.6 times as fast as solving by components.
 
-\para{One rank against two and three.} The scan of a dual certificate reads two level arrays and keeps two marks
-per atom, and the scan of the three-column certificate compares the positive premises of a true atom's support
-lexicographically in two columns. On
-the same inputs they take 2.5 to 19.0 percent and 9.2 to 20.3 percent longer than the one-rank check, by the
-unrounded medians.
-The larger difference is in the certificate. One rank is a number below $n$ per atom, which a packed encoding holds
-in 12 bits at
-$n = 4{,}096$, against two or three 64-bit words per atom in the two other formats. The timed scans read every
-column from an array of natural numbers.
+\begin{figure}[t]
+\centering
+\input{figures/growth}
+\caption{Median times on the guarded chain, both axes logarithmic. Solving by components grows with $n^2$, since the
+program is one component. Checking and ranking grow linearly.}\label{fig:growth}
+\end{figure}
 
-\para{Checking against recomputing.} Direct evaluation is our implementation of the alternating fixpoint on the
-whole program, and it runs a queue-based least-model procedure twice per round.
-On a single unfounded cycle it needs one round and is faster than any check, by a factor of about two: the check
-costs roughly as much as four such least-model computations. On the chains and the mixed programs the order is
-reversed.
-On chains direct evaluation visits a number of rules that grows with $n^2$, and at $n = 4{,}096$ it takes 486\,ms
-against 0.33\,ms for
-the check, a factor of 1,493. On mixed programs with 513 rounds the factor is 312, and the smallest measured factor above one is 6.9, at nine
-rounds. Between one round and nine nothing was measured.
+The time of the check follows the size of the program: it is between 13.2 and 16.2\,ns per atom, rule and literal in every
+row. The three formats run the same scan and take between 0.86 and 1.03 times as long as the one-rank check. What one rank saves is
+space: 12 bits per atom at $n = 4{,}096$ in a packed encoding, against two or three columns.
 
-The comparison is with this evaluator and not with every way of computing the model. In both families the rounds
-come from a chain of negations that lies on no cycle, and an evaluator that follows the strongly connected
-components of the dependency graph in topological order would decide each atom of such a chain once. No such
-evaluator was measured, and neither was a program that needs many rounds inside one component.
-
-\para{Generating the rank.} Rank generation is linear in its count of steps and is not cheap. From level arrays
-that are already in memory, the verified compression takes 32.7\,ms on the chain of 4,096 atoms, 36.7\,ms on the
-cycle and 149\,ms on the mixed program (medians of seven samples in a second run on the same core). That is between 8
-and 36\,\textmu s per atom and between 100 and 307 times the check of the same program in
-Table~\ref{tab:time}. Over the twelve programs of 64 to 4,096 atoms the ratio ranges from 53 to 424
-(Appendix~\ref{app:measure}). The level arrays were derived from the prepared ranks, so the time that a solver
-needs to compute them is not in these numbers. The cost falls on the solver's
-side once per model.
+\para{Emitting the certificate.} The bucket passes take between 14.7 and 16.3\,ns per atom. Solving by components, ranking and checking
+together cost at most 19 percent more than solving by components alone, and on the guarded chain of 4,096 atoms the
+difference is below the variation of the measurement.
 
 \begin{table}[t]
-\caption{Sizes of the constraint systems that the three emitters return: words of the assignment and AND
-constraints. Each system has $2n$ words of public input and $2n$ lookups.}\label{tab:size}
-\centering\footnotesize\setlength{\tabcolsep}{3.6pt}
-\begin{tabular}{@{}lrrrrrrr@{}}
+\caption{Emitted circuits: words of the assignment and AND constraints. The one-rank and two-level systems have the same
+number of words.}\label{tab:size}
+\centering\footnotesize\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{@{}lrrrrrr@{}}
 \toprule
- & & \multicolumn{2}{c}{One rank} & \multicolumn{2}{c}{Two levels} & \multicolumn{2}{c}{Three levels} \\
-\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
-Program & $n$ & Words & AND & Words & AND & Words & AND \\
+ & & One, two & One & Two & \multicolumn{2}{c}{Three levels} \\
+\cmidrule(lr){3-3}\cmidrule(lr){4-4}\cmidrule(lr){5-5}\cmidrule(lr){6-7}
+Program & $n$ & Words & AND & AND & Words & AND \\
 \midrule
 \TabSizeRows
 \bottomrule
 \end{tabular}
 \end{table}
 
-\para{Circuit sizes.} Table~\ref{tab:size} gives the sizes of the emitted systems. The one-rank system has as many
-words as the two-level system and $2n$ more AND constraints, as Section~\ref{sec:circuit} explains. The
-three-column system, an earlier encoding in the same development with its own two-sided theorem, has between 1.33
-and 1.81 times as many words, and fewer AND constraints on chains and more on the other programs.
+\para{Circuits.} Table~\ref{tab:size} gives the sizes of the emitted systems. At 4,096 atoms the circuit of the guarded
+chain has 114,697 words, while its unrolling into 2,049 rounds has 83,931,138 gates.
 
-\para{Exhaustive comparison on two atoms.} The measurement program also enumerates the 32 rules over two atoms
-whose body is a set of positive premises and a set of negated atoms, and
-all 41,449 sets of at most four of these rules. For each such program and each of the nine vectors of truth values
-it compares the answer of direct evaluation with the existence of an accepted rank vector in $\{0, 1\}^2$. The
-373,041 decisions agree, and each program has exactly one accepted vector of truth values. This is a test of the
-unverified
-direct evaluation against the verified checker. It does not exercise the two comparison scans, and no result rests
-on it.
+\begin{table}[t]
+\caption{Zero-knowledge proofs that a status vector is the well-founded model, with the ranks as the witness. Times are single runs with
+four threads.}\label{tab:proof}
+\centering\footnotesize\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & & & & Prove & Verify & Proof \\
+Program & $n$ & Words & AND & (ms) & (ms) & (kB) \\
+\midrule
+\TabProofRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+\para{Zero-knowledge proofs.} The proofs of Table~\ref{tab:proof} are made with the hash-based proof system \texttt{dsig-slab} of the
+same repository, in its hiding mode and at the parameters that target an error of $2^{-80}$ against $2^{40}$ quantum queries and $2^{-104}$ against $2^{64}$
+classical ones. The assignments come from the verified witness function. At 4,096 atoms a proof takes 153 to 396\,ms to make and 14.0 to 14.4\,ms to
+verify. From 1,024 to 4,096 atoms the circuit grows by a factor of four, the time to verify by a factor of 1.7 to 2.2, and the proof by a factor of 1.6.
+A recipient who may see the ranks checks them directly, in 0.33\,ms and from 6\,kB of packed ranks. The proof serves a recipient who
+may not, or a larger proof in which this statement is one part.
+
+\para{Exhaustive comparison on two atoms.} There are 32 rules over two atoms whose body is a set of positive premises
+and a set of negated atoms, and 41,449 programs with at most four of them. For every such program and each of
+the nine vectors of truth values, all three scans, with ranks quantified over $\{0,1\}$ in every column, agree with an independent
+evaluator over lists of rules on all 373,041 decisions. The component-wise proposal was accepted on each of these programs and
+on every program of Table~\ref{tab:time}, so that no reported time includes the reference construction.

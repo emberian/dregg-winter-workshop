@@ -1,55 +1,45 @@
 \para{Computing the well-founded model.} Van Gelder, Ross and Schlipf define the model by unfounded
 sets~\cite{vangelder1991wfs}, and Van Gelder gives the alternating fixpoint~\cite{vangelder1993alternating}, which
 for a finite ground program takes a number of steps at most proportional to the number of atoms times the number
-of atom occurrences in the program~\cite{lonc2001computing}. Faster
+of atom occurrences~\cite{lonc2001computing}. Faster
 algorithms exist for classes of programs~\cite{berman1995faster,lonc2001computing,brass2001transformation}. A recent
-solver that combines choices with well-founded
-evaluation computes an alternating fixpoint for each resolution of the choices that its SAT solver proposes, and
-learns clauses from the resolutions it rejects~\cite{eiter2026satwfs}. These works compute the model. This paper
-checks one.
+solver that combines choices with well-founded evaluation computes an alternating fixpoint for each resolution of the
+choices that its SAT solver proposes, and learns clauses from the resolutions it rejects~\cite{eiter2026satwfs}. Any of
+these procedures can propose a certificate, and the checker does not depend on which one did.
 
-\para{Level mappings.} Test~(2) and the second half of test~(1) are conditions (WFii) and (WFi) of Hitzler and
-Wendt, with the same
-strict and weak comparisons, and the first half of test~(1) is part of their requirement that the interpretation
-is a model. Every model that meets the conditions is included in the well-founded model, and their
-Theorem~5.2 states that the well-founded model is the greatest such model~\cite{hitzler2005uniform}. Undefined
+\para{Level mappings.} The two level conditions are known, each with an extremal clause. Test~(2) and the second half of test~(1) are
+conditions (WFii) and (WFi) of Hitzler and Wendt, with the same strict and weak comparisons, and their Theorem~5.2 states that the well-founded model is the
+\emph{greatest} model that meets them~\cite{hitzler2005uniform}. Undefined
 atoms carry no level there. In the other direction, Lemma~3 of Lifschitz, McCain, Przymusinski and St\"ark
-characterizes the well-founded model as the least pair of sets that is closed under the rules and admits a level
+characterizes the well-founded model as the \emph{least} pair of sets that is closed under the rules and admits a level
 mapping on the atoms that are not false, strictly decreasing along positive premises~\cite{lifschitz1995loop}.
-Its two conditions are the first half of test~(1) and test~(3) extended to all atoms that are not false. Hitzler
+Its conditions are the first half of test~(1) and test~(3) extended to all atoms that are not false. Hitzler
 and Wendt remark that the two characterizations are complementary. The same conditions are
-bottom-up and top-down closure in the proof method of Ferrand and Deransart (their Definitions~4.2 and~4.3), who
-prove with them that a specification includes the model, and who remark that a decreasing criterion for the
-converse inclusion must be difficult to find~\cite{ferrand1993proof}. Drabent restates the method with level
-mappings~\cite{drabent2025systematic}. For stable models, a model is stable exactly if its true atoms have a level ranking that decreases along the
-positive premises of a supporting rule~\cite{niemela2008difference}, a characterization that Hitzler and Wendt
-attribute to Fages~\cite{fages1994consistency}. Both level conditions of this
-paper are therefore known, each with an extremal clause, greatest in one case and least in the other. Their
-conjunction is exact without either clause and follows from the two characterizations. We found no earlier
-statement of the conjunction, of its form on one rank in $\{0, \dots, n-1\}$, or of the tightness of that range.
+bottom-up and top-down closure in the proof method of Ferrand and Deransart, who
+prove with them that a specification includes the model~\cite{ferrand1993proof}, and Drabent restates that method with level
+mappings~\cite{drabent2025systematic}. Each characterization bounds the model from one side, and its extremal clause is not a test on the rules. The conjunction
+bounds it from both sides and needs neither clause. New here, to our knowledge, are the conjunction as an exact test, its
+form on one rank in $\{0, \dots, n-1\}$, and the tightness of that range. For stable models, a model is stable exactly if its true atoms have a level
+ranking that decreases along the positive premises of a supporting rule~\cite{niemela2008difference}, a characterization that Hitzler and Wendt
+attribute to Fages~\cite{fages1994consistency}.
 
 \para{Certificates and justifications.} Thapa gives certificates for the won, lost and drawn positions of a
 win-move game, and reaches programs through a compilation of a fixed program and a database into such a
-game~\cite{thapa2026causal}. Won and lost positions share one strict rank in the natural numbers, which can be
-chosen below the number of positions. A draw is certified by a set of positions without a rank, each with a
+game~\cite{thapa2026causal}. Won and lost positions share one strict rank, and a draw is certified by a set of positions without a rank, each with a
 successor in the set and with all its other successors won. A game has no positive recursion, so its draws need no
-rank. The
-rules of a program do, as $p \leftarrow p$ shows, and test~(3) ranks undefined atoms for that reason. That work
-does not state a cost of checking and reports no mechanization. Justifications explain why an atom has its truth
+rank. The rules of a program do, as $p \leftarrow p$ shows, and test~(3) ranks undefined atoms for that reason.
+Justifications explain why an atom has its truth
 value~\cite{pontelli2009justifications} and have been developed into a semantic
-framework~\cite{denecker2015justifications}. Their purpose is explanation. Proof formats for answer set solvers certify
+framework~\cite{denecker2015justifications}. Proof formats for answer set solvers certify
 inconsistency under the stable model semantics~\cite{alviano2019aspdrupe}. A concurrent preprint on incremental
 well-founded evaluation describes levels on true atoms along positive premises and unranked witnesses for false
-atoms~\cite{xsi2026proofcarrying}. Conditions of that form are met by $x$ true and $y$ false for
-$x \leftarrow \neg y$, $y \leftarrow \neg x$, and the verifier that it mechanizes recomputes the model on the
-affected atoms.
+atoms, and its mechanized verifier recomputes the model on the affected atoms~\cite{xsi2026proofcarrying}. Conditions of that form are also met by $x$ true and $y$ false for
+$x \leftarrow \neg y$, $y \leftarrow \neg x$, which test~(2) refuses by its strict comparison.
 
-\para{Verified checkers.} A certifying algorithm returns a witness with its output, and a simple checker, ideally
-a verified one, accepts the pair~\cite{mcconnell2011certifying}. Verified checkers of solver output are standard
+\para{Verified checkers.} Verified checkers of solver output are standard
 for propositional satisfiability~\cite{cruzfilipe2017rat}. For Datalog, Tantow, Gerlach, Mennicke and Kr\"otzsch
 verify in Lean~4 the checking of proof trees and of ordered proof graphs, whose array index is a rank on derived
 facts~\cite{tantow2025datalog}. Their fragment is positive Datalog with variables, and they name negation as
-future work. The checker of this paper covers negation through recursion and all three truth values, for ground
-programs only. We found no earlier verified checker of a reported well-founded model that does not compute the
-model again. The checker with its proved iteration count, the verified rank generation
-and the two-sided theorem for the circuit are contributions of this paper.
+future work. The checkers of this paper cover negation through recursion and all three truth values, for ground
+programs. The verified certifying solver, the flat checkers, and the two-sided theorem for the circuit with its
+witness function are contributions of this paper.

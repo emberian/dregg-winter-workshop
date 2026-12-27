@@ -1,10 +1,6 @@
-\section{Measurement inputs, conversion times and circuit counts}\label{app:measure}
+\section{Benchmark Programs and Circuit Accounting}\label{app:measure}
 
-This appendix gives the rules of the mixed programs of Section~\ref{sec:cost}, the measured times of rank
-generation, and the contribution of each part of a program to the size formulas of Section~\ref{sec:circuit}. The
-first is a definition, the second a measurement, and the third explains Result~\ref{res:size}.
-
-\para{Mixed programs (definition).} The mixed program on $n = 4k$ atoms has four groups of atoms $c_i$, $d_i$,
+\para{Mixed programs.} The mixed program on $n = 4k$ atoms has four groups of atoms $c_i$, $d_i$,
 $w_i$ and $u_i$ with $0 \le i < k$. Write $j = (i + 1) \bmod k$. Its rules are the fact $c_0$, the $k - 1$ rules
 $c_i \leftarrow \neg c_{i-1}$ for $i > 0$, and five rules for every $i$:
 \[
@@ -16,40 +12,19 @@ $c_i \leftarrow \neg c_{i-1}$ for $i > 0$, and five rules for every $i$:
 \]
 These are $6k$ rules with $9k - 1$ literal occurrences. The atoms $c_i$ are alternately true and false, as in a
 chain. The atoms $d_i$ lie on a positive ring and are false, their second rule being blocked by $c_0$. The atoms
-$w_i$ lie on a ring of negations and are undefined, and each $u_i$ is undefined with $w_i$. The measured ranks are
-$i$ for $c_i$, $1$ for every $d_i$, $k + 1$ for every $w_i$ and $k + 2$ for every $u_i$. In the rule for $u_i$,
-test~(3) compares an undefined atom with a true premise and with an undefined one.
+$w_i$ lie on a ring of negations and are undefined, and each $u_i$ is undefined with $w_i$. In the rule for $u_i$,
+test~(3) compares an undefined atom with a true premise and with an undefined one. At the measured
+sizes the program has $2k + 1$ strongly connected components, of which one holds $c_0$ and the $d_i$ and another the $w_i$, and the alternating fixpoint needs $k/2 + 1$ rounds.
 
-\para{Conversion times (measured).} For a program with prepared ranks $r$, the two-level scan of
-Table~\ref{tab:time} uses the columns $\sigma = r$ and $\ell = r + 1$, and the three-level scan the columns $r$,
-$r + 2$ and $r + 1$. Rank generation was timed on the same arrays $\sigma$ and $\ell$, held as 64-bit words before
-the clock starts. Each invocation builds a new radix tree and a new output array and tests the length of the
-output. That the checker accepts the output is tested once, outside the timing. The level arrays come from the
-prepared ranks, and no solver computed them. The table gives the median time of one conversion over seven samples,
-in microseconds, from a run separate from that of Table~\ref{tab:time} on the same core.
-
-\begin{center}
-\small
-\begin{tabular}{@{}rrrr@{}}
-\toprule
-Atoms & Chain & Cycle & Mixed \\
-\midrule
-64 & 461.133 & 441.247 & 1,963.072 \\
-256 & 2,125.374 & 1,039.534 & 3,567.925 \\
-1,024 & 8,562.185 & 12,235.420 & 46,911.540 \\
-4,096 & 32,689.954 & 36,692.239 & 149,336.699 \\
-\bottomrule
-\end{tabular}
-\end{center}
-
-\noindent Divided by the one-rank check of the same program in Table~\ref{tab:time}, the twelve entries range from 53
-(cycle, 256 atoms) to 424 (mixed, 1,024 atoms). At 4,096 atoms the ratios are 100, 108 and 307.
-
-\para{Circuit sizes (Result~\ref{res:size}).} The formulas of Section~\ref{sec:circuit} add up as follows. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
+\para{Circuit sizes.} The formulas of Section~\ref{sec:circuit} add up as follows. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
 range check of its rank. A rule has two words for its bits $v_1$ and $v_3$ and six AND constraints: two make them
 bits, one packs the table entry, and three state closure, blocking and the closure of $S$ under $P^T$. A positive
 literal occurrence has three borrow words and a blocking bit, and a negative one has one borrow word and a blocking
 bit. Each occurrence also adds one word and one AND constraint to each of the three conjunctions of its rule. That
 gives seven words and eleven AND constraints for a positive occurrence, of which eight define and use its
 comparisons, and five words and eight AND constraints for a negative one. The table has $M$ words, and one AND
-constraint sets each of its $M - m$ padded entries to zero.
+constraint sets each of its $M - m$ padded entries to zero. The two-level
+circuit has the same words, with the second level in the place of the borrow word of the range check, and nine AND constraints per
+atom. The three-level circuit has $13n + M' + 2 + 20L^{+} + 10L^{-}$ words and
+$9n + 2 + 3m + 20L^{+} + 10L^{-} + (M' - m)$ AND constraints, where its table length $M'$ is a power of four
+(\lean{emitWfsTripleRankCircuit\_size}).

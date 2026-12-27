@@ -1,12 +1,13 @@
 The well-founded semantics assigns to every normal logic program a three-valued model in which each atom is true,
-false or undefined. For a ground program with $n$ atoms, $m$ rules and $L$ literal occurrences, alternating-fixpoint
-evaluation can take linearly many rounds of linear-time least-model computations, and a party that confirms a
-reported model by recomputing it pays the same. We present a certificate that consists of one rank in
-$\{0, \dots, n-1\}$ per atom, and three local tests on the rules. An interpretation
-passes the tests for some rank if and only if it is the well-founded model, and a chain of $n$ atoms needs all $n$
-ranks. A checker decides the tests in one scan of exactly $2n + m + L$ loop iterations, an order-preserving
-compression computes a rank from two level mappings supplied by a solver, and the tests compile to a constraint
-system over 64-bit words that is satisfiable exactly for the truth values of the model. All of these results are
-machine-checked in Lean~4: exactness and tightness for every finite ground program, and the checker, the compression
-and the constraint system for programs with fewer than $2^{32}$ atoms. On an alternating chain of 4,096 atoms, the check takes a median of 0.33\,ms and
-alternating-fixpoint evaluation 486\,ms.
+false or undefined. Computing this model by the alternating fixpoint can take linearly many rounds of linear-time
+least-model computations, even if the dependency graph is strongly connected, and a client that
+validates a reported model by recomputing it pays the same cost. We present a certificate that consists of one integer in
+$\{0, \dots, n-1\}$ per atom of a ground program with $n$ atoms, and a checker that scans the rules once. An
+interpretation is accepted with some certificate if and only if it is the well-founded model, and no smaller range of
+integers suffices for these tests. We give a certifying solver that derives the
+integers from its evaluation order, checkers over flat 32-bit arrays,
+and a compilation of the tests to a constraint system over 64-bit words of size linear in the program,
+with a function that computes its satisfying assignments. Exactness, the correctness of solver and
+checkers, the round bounds, and the soundness, completeness and size of the constraint system are machine-checked in
+Lean~4. On a strongly connected program with 4,096 atoms, checking takes 0.33\,ms and solving 428\,ms. A zero-knowledge proof
+for the same model has 218\,kB and is verified in 14\,ms.

@@ -1,18 +1,14 @@
-One order suffices because the rule that justifies a true atom is already a support for it in the reduct, so that
-only the undefined atoms need an order of their own. Placed after the decided atoms, they share one rank below $n$
-with them, and equal ranks keep the weak comparison that an unfounded set needs. The resulting certificate is
-exact, its range is tight for the three tests, a verified scan checks
-it in $2n + m + L$ iterations, and the tests compile to a constraint system with a two-sided theorem. A recipient
-needs the checker of Result~\ref{res:checker} and nothing else. Three limits matter for use. Programs must be
-ground, and a certificate for a program with variables is a certificate for its grounding. The solver has to emit
-a rank. The verified way to obtain one is to convert two level mappings, and the conversion alone cost between 53
-and 424 times the check on the measured programs. On the measured positive cycles, which the alternating fixpoint
-settles in one round, recomputing was faster than checking.
+The rule that justifies a true atom is already a support for it in the reduct, so only the undefined atoms need an order
+of their own. Placed after the decided atoms, they share one rank below $n$ with them, and equal ranks keep the weak
+comparison that an unfounded set needs. This one integer per atom replaces the rounds of the alternating fixpoint: a
+solver obtains it from its own evaluation order, a scan of flat arrays checks it, and a circuit of linear size carries it
+into a zero-knowledge proof. Each step from the definition of the semantics to the scan and the circuit is a theorem about the code that runs. A
+program with variables is certified through its grounding, and carrying the ranks through the grounding itself, so that
+a certificate has the size of the program with variables, is the natural next question.
 
-\para{Artifact and disclosure.} The Lean~4 modules of Table~\ref{tab:status}, the program that prints
-Appendix~\ref{app:statements} from the compiled modules, the measurement program with its raw output, and a script
-that rebuilds all of them are in the archive that accompanies this paper and in the development repository at the
-state identified in Appendix~\ref{app:statements}. This article is designated \textbf{Predominantly AI-generated
-work}: AI systems (Anthropic Claude and OpenAI GPT models) carried out the derivations, the Lean~4
-proofs, the measurements and the drafting of the manuscript. This preprint has not
-undergone external peer review.
+\para{Artifact and disclosure.} The archive that accompanies this paper contains the Lean~4 modules of
+Table~\ref{tab:status}, the program that prints Appendix~\ref{app:statements} from them, the measurement program with its
+raw data, and a script that rebuilds the proofs, the tables and this document. The development repository holds the same files at the state identified in
+Appendix~\ref{app:statements}, and the proof system of Section~\ref{sec:cost}. This article is designated
+\textbf{Predominantly AI-generated work}: AI systems (Anthropic Claude and OpenAI GPT models) carried out the
+derivations, the Lean~4 proofs, the measurements and the drafting of the manuscript.

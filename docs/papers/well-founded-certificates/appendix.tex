@@ -1,12 +1,11 @@
-\section{Machine-checked Lean 4 statements}\label{app:statements}
+\section{Extracted Lean 4 Declarations}\label{app:statements}
 
-This appendix reproduces the 46 Lean~4 statements behind Results~\ref{res:exact} to~\ref{res:example}, together
-with the characterization by two level mappings and the statements about borrow words on which they rest. A Lean
+This appendix prints the 83 Lean~4 declarations of Table~\ref{tab:status}. A Lean
 program imports the compiled modules, checks for each theorem that it is defined in
 the module named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and
 \texttt{Quot.sound}, and prints its signature with Lean's own printer. The text below is that output, grouped by
-module, with the axioms of each statement under it. Hypotheses are printed with their names, and proofs are
-omitted. The modules are compiled with Lean~4.37.1 and import no library beyond Lean's core.
+module, with the axioms of each statement under it. Proofs are omitted. The modules are compiled with Lean~4.37.1 and import no library
+beyond Lean's core.
 \input{provenance}
 
 \para{Names.} The Lean development uses its own names, which the body of the paper replaces by standard terms.
@@ -23,14 +22,25 @@ omitted. The modules are compiled with Lean~4.37.1 and import no library beyond 
   \lean{falseSet s} are the sets of indices that hold true and false.
 \item \lean{SingleRankCert P t f rank} is Definition~\ref{def:cert}. Its fields \lean{closed\_t} and \lean{t\_rank}
   are test~(1), \lean{f\_unfounded} is test~(2), \lean{u\_rank} is test~(3), and \lean{bounded\_rank} is the range
-  of the rank. \lean{DecidedCert} is the same without test~(3). \lean{DualRankCert P t f sigma ellS} is the dual
-  certificate of Section~\ref{sec:wfs}, with levels that are 64-bit words.
-\item \lean{checkSingle} is the checker, \lean{checkSingleFast} the scan, and \lean{checkSingleProfile} the scan
-  with its number of iterations as a second component.
+  of the rank. \lean{DecidedCert} is the same without test~(3). \lean{DualRankCert P t f sigma ellS} states the conditions
+  on $\sigma$ and $\ell$ of Section~\ref{sec:wfs}, with closure and with levels that are 64-bit words.
+\item \lean{FlatProgram} is a program in CSR form, \lean{toGround} the program with lists of rules that it stands for, and
+  \lean{FlatProgram.WF} its well-formedness, which \lean{ready} decides. \lean{Values} is an array of bytes, $0$ for undefined, $1$ for true and $2$ for
+  false, and \lean{Levels} an array of 32-bit words. \lean{flatT v} and \lean{flatF v} are the sets of true and false atoms,
+  \lean{readLevel k a} is entry \lean{a} as a natural number and \lean{levelWord k a} as a 64-bit word.
+  \lean{FlatModel P v} states that \lean{P} is well formed and \lean{v} is its well-founded model.
+\item \lean{checkSingleFlat}, \lean{checkDualFlat} and \lean{checkTripleFlat} are the flat scans, and \lean{LevelCert} the conditions
+  of the three-level format, with columns for the stage, the derivation step and the second level. \lean{checkSingle} is the checker on lists
+  of rules, \lean{checkSingleFast} its scan, and \lean{checkSingleProfile} the scan with its number of iterations as a second component.
+\item \lean{Solver.Trace} is the record of an evaluation: the truth values \lean{vals}, the columns \lean{stage} ($\sigma$),
+  \lean{derivStep} and \lean{upper} ($\ell$), and the numbers of rounds and components. \lean{Solver.bucketKey t a} is $\kappa(a)$,
+  \lean{Solver.rankCount t j} the number of distinct keys below \lean{j}, and \lean{Solver.buckets} the bucket passes.
+  \lean{solveWhole} and \lean{solveTarjanScc} evaluate the whole program and its components, \lean{solveAndCertify} is the certifying solver, and
+  \lean{referenceValues} and \lean{referenceRanks} are the construction from the definitions.
 \item \lean{compress} is the order-preserving compression and \lean{compressMeasured} returns the number of its
   radix-tree steps as well. \lean{generate} and \lean{generateFromArrays} are rank generation from level mappings
   given as functions and as arrays, and \lean{canonicalRanks} is rank generation from the level mappings of the
-  iteration. \lean{modelRank} is the rank of the second part of the proof of Theorem~\ref{thm:exact}, on levels that are
+  iteration of $W_P$. \lean{modelRank} is the rank of the second part of the proof of Theorem~\ref{thm:exact}, on levels that are
   natural numbers.
 \item \lean{borrow64Eq a b c} states that \lean{c} is the borrow word of \lean{a} minus \lean{b}, and
   \lean{computeBorrow64} computes it.
@@ -39,9 +49,14 @@ omitted. The modules are compiled with Lean~4.37.1 and import no library beyond 
   \lean{emitWfsDualRankCircuit} are the two emitters. \lean{wfsPubIo P} is the list of status bits of the
   well-founded model, \lean{statusWords s} the list of status bits of an array of truth values, and
   \lean{atomSigma a} the index of the rank word of atom \lean{a}. \lean{ruleArenaLen P} is the table length $M$, and
-  \lean{positiveLiterals P} and \lean{negativeLiterals P} are $L^{+}$ and $L^{-}$.
+  \lean{positiveLiterals P} and \lean{negativeLiterals P} are $L^{+}$ and $L^{-}$. \lean{proveWfsSingleRankWitness} is the witness function, and
+  \lean{flatPublic} the status bits of an array of bytes. \lean{Chunks.chunked} is an emitter with the same output that builds it
+  in chunks.
+\item \lean{Unroll.layer P} is one reduct layer, \lean{Unroll.unroll P r} the list of the $2r$ layers of $r$ rounds, and
+  \lean{Unroll.cost} its number of gates.
 \item \lean{selfLoop}, \lean{circularAdminProgram}, \lean{evenNegCycleProgram} and \lean{factChain n} are the four
-  programs of Result~\ref{res:strict}, and \lean{negChain n} is the program of Result~\ref{res:rounds}. \lean{Worked.program}, \lean{Worked.answer} and \lean{Worked.ranks} are
+  programs of Result~\ref{res:strict}, and \lean{negChain n} and \lean{singleSccChain k} are the chain and the guarded chain of Result~\ref{res:rounds}, the latter with $k + 1$ atoms.
+  \lean{Depends} is the transitive dependency of an atom on another. \lean{Worked.program}, \lean{Worked.answer} and \lean{Worked.ranks} are
   program~\eqref{eq:example}, its truth values and its ranks. \lean{Worked.fittingFixpoints} lists the fixpoints of
   Fitting's operator, and \lean{Worked.stableModels} the stable models as sums of $2^i$ over their atoms $i$.
 \end{itemize}

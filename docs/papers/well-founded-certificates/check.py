@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+from math import log2, log10
 from pathlib import Path
 import re
 import shutil
@@ -114,7 +115,7 @@ def validate_data():
                 and 0 < float(verify) < float("inf") and int(length) > 0, "bad proof row")
     require(not expected, "missing proof cases")
     print("Recomputed 112 medians from 784 batches. Checked 24 circuits, 28 perf batches and 4 proof rows.")
-    validate_legacy()
+    check_article()
 
 
 def check_exports(exe):
@@ -131,89 +132,95 @@ def check_exports(exe):
     print("All twelve Lean exports match the measured Slab inputs.")
 
 
-def validate_legacy():
-    """The historical article tables refer to the archived list-based run."""
-    require(csv_rows("census") == [["41449", "373041", "41449"]], "wrong census")
-    samples = {}
-    for *case, method, sample, reps, ns in csv_rows("legacy/time"):
-        key = (*case, method)
-        series = samples.setdefault(key, {})
-        require(sample not in series and int(reps) > 0 and int(ns) > 0, f"bad sample {key}")
-        series[sample] = int(ns) / int(reps) / 1000
-    cases = {(family, str(n)) for family in ["chain", "cycle", "mixed"]
-             for n in (64, 256, 1024, 4096)} | {("cycle", "16384"), ("cycle", "65536")}
-    for row in csv_rows("legacy/median"):
-        case, times = row[:5], row[5:]
-        require(tuple(case[:2]) in cases and len(times) == 4, f"bad case {case}")
-        cases.remove(tuple(case[:2]))
-        for method, t in zip(["one", "two", "three", "direct"], times):
-            key = (*case, method)
-            series = samples.pop(key, {})
-            require(set(series) == set("1234567") and f"{median(series.values()):.3f}" == t,
-                    f"wrong samples or median {key}")
-    require(not cases and not samples, "missing or unreported cases")
-    print("Legacy tables: recomputed 56 medians from 392 samples.")
-    by_input = {}
-    for family, n, sample, reps, ns in csv_rows("legacy/generation"):
-        values = by_input.setdefault((family, n), {})
-        require(sample not in values and int(reps) > 0 and int(ns) > 0, "bad conversion sample")
-        values[sample] = int(ns) / int(reps) / 1000
-    require(set(by_input) == {(f, str(n)) for f in ("chain", "cycle", "mixed")
-                              for n in (64, 256, 1024, 4096)}, "missing generation data")
-    for case, series in by_input.items():
-        require(set(series) == set("1234567"), f"bad conversion samples for {case}")
-        if case[1] == "4096":
-            print(f"Legacy conversion, {case[0]}, {case[1]} atoms: {median(series.values()):.3f} us")
-    check_tables(by_input)
+PROGRAMS = {"chain": "chain", "cycle": "cycle", "singleSccChain": "guarded chain", "mixed": "mixed"}
 
 
-def check_tables(by_input):
-    """Check the article's rounded cells against the archived unrounded columns."""
-    def table(name):
-        for line in (ROOT / name).read_text(encoding="utf-8").splitlines():
-            if " & " in line:
-                yield [c.strip().replace(",", "") for c in line.split(chr(92) * 2)[0].split("&")]
+def micros(value):
+    """Three significant digits, or all digits of the integer part."""
+    x = float(value)
+    return f"{x:,.0f}" if x >= 99.95 else f"{x:.1f}" if x >= 9.995 else f"{x:.2f}"
 
-    if not (ROOT / "tab-time.tex").exists():
-        require(not (ROOT / "main.tex").exists(), "missing timing table")
-        return
-    times = list(table("tab-time.tex"))
-    data = csv_rows("legacy/median")
-    require(len(times) == len(data), "timing row count")
-    for cells, row in zip(times, data):
-        family, n, m, literals, rounds, *us = row
-        visits = 2 * int(n) + int(m) + int(literals)
-        require(cells[:6] == [family, n, m, literals, str(visits), rounds], f"wrong case {row}")
-        one, two, three, direct = map(float, us)
-        expected = [one, 1000 * one / visits, two, three, direct, direct / one]
-        require(len(cells) == 12, "timing column count")
-        for cell, value in zip(cells[6:], expected):
-            half_unit = 0.5 * 10 ** (-len(cell.partition(".")[2]))
-            require(abs(float(cell) - value) <= half_unit + 1e-6, f"{row}: {cell} vs {value}")
+
+def tables():
+    """Render every table body and plotted series of the article from the CSV files."""
+    end, gap = " " + chr(92) * 2, chr(92) + "addlinespace[2pt]"
+
+    def macro(name, lines):
+        return "\\newcommand{\\" + name + "}{%\n" + "\n".join(lines) + "}\n"
+
+    def body(groups):
+        lines = []
+        for group in groups:
+            lines += ([gap] if lines else []) + [" & ".join(cells) + end for cells in group]
+        return lines
+
+    medians = csv_rows("median")
+    order = list(PROGRAMS)
+    groups = {}
+    for family, n, m, literals, rounds, components, _, *us in medians:
+        one, two, three, whole, scc, certify, buckets = map(float, us)
+        groups.setdefault(int(n), []).append((order.index(family), [
+            PROGRAMS[family], *(f"{int(x):,}" for x in (n, m, literals, components, rounds)),
+            *map(micros, (one, two, three, whole, scc, buckets, certify)), micros(scc / one)]))
+    time = [[cells for _, cells in sorted(groups[n])] for n in sorted(groups)]
 
     counts = {}
     example = (BENCH / "example.txt").read_text(encoding="utf-8").splitlines()
-    rows = [line.split(",")[1:] for line in example if line.startswith("size,")]
-    for family, n, _, _, method, words, public, gates, reads in rows + csv_rows("legacy/size"):
-        require(int(reads) == int(public) == 2 * int(n), "public words or reads")
-        counts.setdefault((family, n), {})[method] = [words, gates]
-    sizes = list(table("tab-size.tex"))
-    require(len(sizes) == len(counts), "size row count")
-    for cells in sizes:
-        key = ("example" if cells[0].startswith("program") else cells[0], cells[1])
-        values = counts.pop(key)
-        require(cells[2:] == values["one"] + values["two"] + values["three"], f"size for {key}")
-    generated = list(table("measurements.tex"))
-    require(len(generated) == 5, "conversion row count")
-    for n, *entries in generated[1:]:
-        expected = [f"{median(by_input[f, n].values()):.3f}" for f in ("chain", "cycle", "mixed")]
-        require(entries == expected, f"conversion for {n}")
-    ones = {(row[0], row[1]): float(row[5]) for row in data}
-    ratios = [median(series.values()) / ones[case] for case, series in by_input.items()]
-    prose = " ".join((ROOT / "measurements.tex").read_text(encoding="utf-8").split())
-    require(f"range from {min(ratios):.0f} (" in prose and f") to {max(ratios):.0f} (" in prose,
-            "range of conversion time over checking time")
-    print("Article timing and circuit size tables agree with the data.")
+    emitted = [line.split(",")[1:] for line in example if line.startswith("size,")] + csv_rows("size")
+    for family, n, _, _, method, words, _, gates, _ in emitted:
+        counts.setdefault((0 if family == "example" else int(n), family, n), {})[method] = (int(words), int(gates))
+    size = {}
+    for (group, family, n), v in counts.items():
+        require(v["one"][0] == v["two"][0], "one rank and two levels have the same words")
+        name = PROGRAMS.get(family, "program~" + chr(92) + "eqref{eq:example}")
+        cells = [name, n, *(f"{x:,}" for x in (v["one"][0], v["one"][1], v["two"][1], *v["three"]))]
+        size.setdefault(group, []).append(cells)
+
+    proof = {}
+    for family, n, words, prove, verify, length in csv_rows("slab"):
+        gates = sizes(family, int(n), "one")[1]
+        proof.setdefault(int(n), []).append([PROGRAMS[family], f"{int(n):,}", f"{int(words):,}", f"{gates:,}",
+            f"{float(prove):.0f}", f"{float(verify):.1f}", f"{int(length) / 1000:.1f}"])
+
+    def series(name, family, column):
+        """The points in the figure's units: binary logarithm of n, decimal logarithm of the time."""
+        points = " ".join(f"({log2(int(f[1])):.4f},{log10(float(f[7 + METHODS.index(column)])):.4f})"
+                          for f in medians if f[0] == family)
+        return macro(name, ["\\draw[" + column + "] plot coordinates {" + points + "};"])
+
+    return {"tab-time.tex": macro("TabTimeRows", body(time)),
+            "tab-size.tex": macro("TabSizeRows", body(size.values())),
+            "tab-proof.tex": macro("TabProofRows", body(proof.values())),
+            "tab-growth.tex": series("GrowSolve", "singleSccChain", "scc")
+            + series("GrowCheck", "singleSccChain", "one") + series("GrowRank", "singleSccChain", "buckets")}
+
+
+def check_article():
+    """The tables are the rendered data, and the figures quoted in the text follow from it."""
+    require(csv_rows("census") == [["41449", "373041", "41449"]], "wrong census")
+    if not (ROOT / "main.tex").exists():
+        return
+    for name, text in tables().items():
+        require((ROOT / name).read_text(encoding="utf-8") == text, f"{name} differs from the data")
+    rows = {(r[0], int(r[1])): dict(zip(("n", "m", "L", "rounds", "components", "local", *METHODS), map(float, r[1:])))
+            for r in csv_rows("median")}
+    perf = {(f, method): int(inst) / int(reps) for f, _, method, reps, _, inst, _ in csv_rows("perf")}
+    top = rows["singleSccChain", 4096]
+    unit = [1000 * r["one"] / (r["n"] + r["m"] + r["L"]) for r in rows.values()]
+    rank = [1000 * r["buckets"] / r["n"] for r in rows.values()]
+    other = [r[k] / r["one"] for r in rows.values() for k in ("two", "three")]
+    words, gates = sizes("singleSccChain", 4096, "one")
+    unrolled = 2 * int(top["rounds"]) * int(top["n"] + top["m"] + top["L"])
+    prose = " ".join((ROOT / "costs.tex").read_text(encoding="utf-8").replace("{,}", ",").replace("~", " ").split())
+    for fact in (f"factor of {top['scc'] / top['one']:,.0f}",
+                 f"factor of {perf['singleSccChain', 'scc'] / perf['singleSccChain', 'one']:,.0f} in instructions",
+                 f"at least {min(r['scc'] / r['one'] for r in rows.values()):.1f} times",
+                 f"between {min(unit):.1f} and {max(unit):.1f}", f"between {min(rank):.1f} and {max(rank):.1f}",
+                 f"between {min(other):.2f} and {max(other):.2f}",
+                 f"at most {100 * max(r['certify'] / r['scc'] - 1 for r in rows.values()):.0f} percent",
+                 f"{words:,} words", f"{unrolled:,} gates"):
+        require(fact in prose, f"the evaluation does not say: {fact}")
+    print("Article tables and quoted ratios agree with the data.")
 
 
 def proof_files():
@@ -290,6 +297,11 @@ def appendix(record):
         require(record["sha256"] in provenance.read_text(encoding="utf-8"), "article digest mismatch")
     rows = record["theorems"]
     require(len({r["name"] for r in rows}) == len(rows) == 83, "wrong theorem inventory")
+    if (ROOT / "results.tex").is_file():
+        mapped = (ROOT / "results.tex").read_text(encoding="utf-8").replace(chr(92), "")
+        mapped = set(re.findall(r"[A-Za-z0-9_.]+", mapped.split("begin{tabularx}")[1].split("end{tabularx}")[0]))
+        lost = [r["name"] for r in rows if not any(r["name"].endswith("." + m) for m in mapped)]
+        require(not lost, f"declarations without a result: {lost}")
     chunks = [r"% Extracted from the compiled Lean environment",
               r"\begingroup\raggedright\setlength{\parindent}{0pt}"]
     last = None
@@ -368,9 +380,14 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / ".lake" / "paper")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--lean-only", action="store_true", help="proofs and census without TeX")
+    mode.add_argument("--tables", action="store_true", help="write the article's tables from the CSV files")
     mode.add_argument("--typeset-from", type=Path, help="use previously extracted theorems.json")
     parser.add_argument("--bundle", type=Path, help="also write a self-contained source and PDF zip")
     args = parser.parse_args()
+    if args.tables:
+        for name, text in tables().items():
+            (ROOT / name).write_text(text, encoding="utf-8")
+        return
     out = args.out.resolve()
     require(out != ROOT, "use a separate output directory")
     require(not (args.bundle and args.lean_only), "the bundle includes the typeset paper")

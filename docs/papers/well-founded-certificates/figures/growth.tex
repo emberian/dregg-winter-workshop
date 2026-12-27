@@ -1,0 +1,20 @@
+% Median times on the guarded chain, both axes logarithmic. The points come from tab-growth.tex.
+\begin{tikzpicture}[x=0.93cm,y=0.62cm]
+\tikzset{scc/.style={mark=*,mark size=0.8mm},
+  one/.style={mark=*,mark size=0.8mm,mark options={fill=white}},
+  buckets/.style={mark=square*,mark size=0.7mm,mark options={fill=black!45}}}
+\foreach \e/\t in {0/1\,\textmu s,1/10\,\textmu s,2/100\,\textmu s,3/1\,ms,4/10\,ms,5/100\,ms,6/1\,s} {
+  \draw[black!12] (5.7,\e) -- (12.3,\e); \node[lbl,anchor=east] at (5.65,\e) {\t};}
+\foreach \n/\e in {64/6,256/8,{1{,}024}/10,{4{,}096}/12} {
+  \draw (\e,-0.35) -- (\e,-0.45); \node[lbl,anchor=north] at (\e,-0.5) {\n};}
+\draw (5.7,-0.35) -- (12.3,-0.35);
+\node[lbl,anchor=north] at (9,-1.15) {atoms $n$};
+\GrowSolve
+\GrowCheck
+\GrowRank
+\node[lbl,anchor=south east] at (9.75,4.45) {solving, by components};
+\node[lbl,anchor=south east] at (9.6,1.85) {checking the certificate};
+\node[lbl,anchor=north west] at (9.2,0.75) {generating the ranks};
+\draw[<->] (12.25,2.62) -- (12.25,5.52);
+\node[lbl,anchor=west] at (12.32,4.07) {$1{,}312\times$};
+\end{tikzpicture}
