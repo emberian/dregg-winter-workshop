@@ -23,6 +23,7 @@ structure Builder where
   muls : List SlabMul64Row := []
   constants : Std.HashMap UInt64 Nat := Std.HashMap.ofList [(0,20),(1,0)]
   regs : Array Nat := (Array.range 11).map (· + 8)
+  clobberedRegs : Std.HashSet Reg := {}
   pinned : Std.HashSet Nat := {}
   fetched : Std.HashSet Nat := {}
   residual : Bool := false
@@ -34,6 +35,7 @@ structure Builder where
   mapped : Ports := #[]
   cells : Cells := {}
   localCells : Std.HashMap UInt64 Nat := {}
+  clobberedCells : Std.HashSet UInt64 := {}
   ops : Array (UInt64 × UInt64 × UInt64) := #[]
   guards : List (UInt64 × Nat × Bool) := []
   guarded : Nat := 0
@@ -65,8 +67,29 @@ def gate (a b : SlabLin) : M Nat := do
 
 def linear (a : SlabLin) := gate a (.word 19)
 def eq (a b : Nat) := row (.eqLin (.word a) (.word b))
-def reg (r : Reg) : M Nat := do return (← get).regs[r.toNat]!
-def put (r : Reg) (w : Nat) : M Unit := modify fun s => {s with regs := s.regs.set! r.toNat w}
+
+def reg (r : Reg) : M Nat := do
+  if (← get).clobberedRegs.contains r then
+    throw s!"read of helper-clobbered r{r}"
+  return (← get).regs[r.toNat]!
+
+def put (r : Reg) (w : Nat) : M Unit :=
+  modify fun s => {s with
+    regs := s.regs.set! r.toNat w
+    clobberedRegs := s.clobberedRegs.erase r}
+
+def clobberReg (r : Reg) : M Unit :=
+  modify fun s => {s with
+    regs := s.regs.set! r.toNat 20
+    clobberedRegs := s.clobberedRegs.insert r}
+
+def clobberCell (a : UInt64) : M Unit :=
+  modify fun s => {s with
+    localCells := s.localCells.erase a
+    clobberedCells := s.clobberedCells.insert a}
+
+/-- Pin a control-flow target or fixed direct-map base address to the
+registration's path schedule. Dynamic data operands must never call `freeze`. -/
 def freeze (a : Nat) : M Unit := do
   unless (← get).pinned.contains a do
     let k ← lit (← val a)
@@ -98,12 +121,111 @@ def isZero (a : Nat) : M Nat := do
   let _ ← sub a nz true
   return z
 
+/-- Select `tVal` when `bit = 1` and `fVal` when `bit = 0` (`bit ∈ {0, 1}`). -/
+def selectWire (bit tVal fVal : Nat) : M Nat := do
+  let m ← sub 20 bit
+  let bv ← val bit
+  let tv ← val tVal
+  let fv ← val fVal
+  let res ← wire (if bv == 1 then tv else fv)
+  row ⟨.word m, (SlabLin.word fVal).xor (.word tVal), (SlabLin.word res).xor (.word fVal)⟩
+  return res
+
+/-- Broadcast bit `i` of a 64-bit word to all 64 bits (`ones` if set, `0` if clear). -/
+def bitMask (i : Fin 64) : SlabShiftOp :=
+  .rsm ⟨(i.val + 1) % 64, Nat.mod_lt _ (by omega)⟩ ⟨63, by decide⟩ ⟨6, ⟨0, by decide⟩, ⟨63, by decide⟩⟩
+
+/-- Dynamic barrel shifter over the low `bits` (`≤ 6`) bits of `y`, using
+one `SlabAndRow` per bit and zero operand freezing. -/
+def barrelShift (x y : Nat) (bits : Nat) (mkOp : UInt8 → SlabShiftOp) : M Nat := do
+  let mut acc := x
+  let yv ← val y
+  for i in [:bits] do
+    let d : UInt8 := (1 <<< i).toUInt8
+    let op := mkOp d
+    let cv ← val acc
+    let nv := if ((yv >>> i.toUInt64) &&& 1) == 1 then UInt64.ofBitVec (op.eval cv.toBitVec) else cv
+    let next ← wire nv
+    let bi : Fin 64 := ⟨i % 64, Nat.mod_lt _ (by omega)⟩
+    row ⟨.shift y (bitMask bi), (SlabLin.word acc).xor (.shift acc op),
+         (SlabLin.word next).xor (.word acc)⟩
+    acc := next
+  return acc
+
+/-- Dynamic byte-swap / zero-extend linear form for all 6 `EndianKind`s:
+zero `mulRows`, zero `freeze`. -/
+def endianLin (k : EndianKind) (x : Nat) : SlabLin :=
+  match k with
+  | .le16 => SlabLin.shift x (.rsm ⟨0, by decide⟩ ⟨0, by decide⟩ ⟨6, ⟨0, by decide⟩, ⟨15, by decide⟩⟩)
+  | .le32 => SlabLin.shift x (.rsm ⟨0, by decide⟩ ⟨0, by decide⟩ ⟨6, ⟨0, by decide⟩, ⟨31, by decide⟩⟩)
+  | .le64 => SlabLin.word x
+  | .be16 =>
+    (SlabLin.shift x (.rsm ⟨56, by decide⟩ ⟨0, by decide⟩ ⟨6, ⟨8, by decide⟩, ⟨7, by decide⟩⟩)).xor
+    (SlabLin.shift x (.rsm ⟨8, by decide⟩ ⟨0, by decide⟩ ⟨6, ⟨0, by decide⟩, ⟨7, by decide⟩⟩))
+  | .be32 =>
+    ((SlabLin.shift x (.rsm ⟨24, by decide⟩ ⟨0, by decide⟩ ⟨6, ⟨0, by decide⟩, ⟨7, by decide⟩⟩)).xor
+     (SlabLin.shift x (.rsm ⟨8, by decide⟩ ⟨0, by decide⟩ ⟨6, ⟨8, by decide⟩, ⟨7, by decide⟩⟩))).xor
+    ((SlabLin.shift x (.rsm ⟨56, by decide⟩ ⟨0, by decide⟩ ⟨6, ⟨16, by decide⟩, ⟨7, by decide⟩⟩)).xor
+     (SlabLin.shift x (.rsm ⟨40, by decide⟩ ⟨0, by decide⟩ ⟨6, ⟨24, by decide⟩, ⟨7, by decide⟩⟩)))
+  | .be64 =>
+    ((SlabLin.shift x (.rsm ⟨56, by decide⟩ ⟨0, by decide⟩ ⟨5, ⟨0, by decide⟩, ⟨7, by decide⟩⟩)).xor
+     (SlabLin.shift x (.rsm ⟨40, by decide⟩ ⟨0, by decide⟩ ⟨5, ⟨8, by decide⟩, ⟨7, by decide⟩⟩))).xor
+    ((SlabLin.shift x (.rsm ⟨24, by decide⟩ ⟨0, by decide⟩ ⟨5, ⟨16, by decide⟩, ⟨7, by decide⟩⟩)).xor
+     (SlabLin.shift x (.rsm ⟨8, by decide⟩ ⟨0, by decide⟩ ⟨5, ⟨24, by decide⟩, ⟨7, by decide⟩⟩)))
+
+def endian (k : EndianKind) (x : Nat) : M Nat := do
+  if k == .le64 then return x
+  linear (endianLin k x)
+
 def mul64 (a b : Nat) : M Pair := do
   let p := (← val a).toNat * (← val b).toNat
   let lo ← wire p.toUInt64
   let hi ← wire (p >>> 64).toUInt64
   modify fun s => {s with muls := ⟨.word a,.word b,.word lo,.word hi⟩ :: s.muls}
   return (lo,hi)
+
+/-- Signed 64×64 -> high 64-bit product `⌊sext(a) * sext(b) / 2^64⌋ mod 2^64`. -/
+def shmul64 (a b : Nat) : M Nat := do
+  let (_, hi) ← mul64 a b
+  let corrA ← gate (.shift a (.sar 63)) (.word b)
+  let corrB ← gate (.shift b (.sar 63)) (.word a)
+  sub (← sub hi corrA) corrB
+
+/-- Unsigned 64-bit Euclidean division `(q, r)` with `q * d + r = n` and
+`r < d` (which forces `d ≠ 0`). Uses 1 `SlabMul64Row` and zero freezing. -/
+def div64 (n d : Nat) : M Pair := do
+  let a ← val n
+  let b ← val d
+  if b == 0 then throw "division by zero"
+  let q ← wire (a / b)
+  let r ← wire (a % b)
+  let (lo, hi) ← mul64 q d
+  eq hi 20
+  eq (← add lo r true) n
+  eq (← ltWire r d) 0
+  return (q, r)
+
+/-- Signed truncating division `(q, r)` (64-bit when `!small`, 32-bit
+sign-extended in `n, d` when `small`), trapping on `d = 0` or `INT_MIN / -1`. -/
+def sdiv64 (small : Bool) (n d : Nat) : M Pair := do
+  let a ← val n
+  let b ← val d
+  if b == 0 then throw "signed division by zero"
+  let minVal : UInt64 := if small then 0xffffffff80000000 else 0x8000000000000000
+  if a == minVal && b == ones then throw "signed division overflow"
+  let mx ← linear (.shift n (.sar 63))
+  let my ← linear (.shift d (.sar 63))
+  let ax ← sub (← linear ((SlabLin.word n).xor (.word mx))) mx
+  let ay ← sub (← linear ((SlabLin.word d).xor (.word my))) my
+  let (uq, ur) ← div64 ax ay
+  let mq ← linear ((SlabLin.word mx).xor (.word my))
+  let q ← sub (← linear ((SlabLin.word uq).xor (.word mq))) mq
+  let r ← sub (← linear ((SlabLin.word ur).xor (.word mx))) mx
+  let qSign : SlabLin :=
+    if small then .shift q (.rsm ⟨31, by decide⟩ ⟨0, by decide⟩ ⟨6, ⟨0, by decide⟩, ⟨0, by decide⟩⟩)
+    else .shift q (.srl 63)
+  row ⟨qSign, (SlabLin.word 19).xor (.shift mq (.srl 63)), .zero⟩
+  return (q, r)
 
 def wideVal (a : Pair) : M Nat := do
   return (← val a.1).toNat + 2^64 * (← val a.2).toNat
@@ -215,6 +337,44 @@ theorem quotient_limbs {n0 n1 d0 d1 q0 q1 r0 r1 l h carry : Nat}
   rw [prod]
   omega
 
+private theorem allOnes64_getLsbD : ∀ b : Fin 64, (BitVec.allOnes 64).getLsbD b.val = true := by decide
+
+/-- `bitMask i` broadcasts bit `i` of `x` to every bit of the word. -/
+theorem bitMask_eval (i : Fin 64) (x : BitVec 64) :
+    (bitMask i).eval x = if x.getLsbD i.val then BitVec.allOnes 64 else 0#64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro b hb
+  rw [SlabShiftOp.getLsbD_eval _ _ b hb]
+  simp only [bitMask, SlabShiftOp.src, MaskCode.bit, MaskCode.period,
+    show ((6 : Fin 7) : Nat) = 6 from rfl]
+  have hmod : (b + 64 - 0) % 2 ^ 6 ≤ 63 := by omega
+  have hmin : min (b + 63) 63 = 63 := by omega
+  have hidx : (63 + (i.val + 1) % 64) % 64 = i.val := by
+    have := i.isLt; omega
+  simp only [hmod, decide_true, ↓reduceIte, Option.elim, hmin, hidx]
+  cases x.getLsbD i.val
+  · simp only [Bool.false_eq_true, ↓reduceIte, BitVec.getLsbD_zero]
+  · simp only [↓reduceIte]; exact (allOnes64_getLsbD ⟨b, hb⟩).symm
+
+/-- One stage of `barrelShift` applies `op` to `w acc` iff bit `i` of `w y` is set. -/
+theorem barrelStep_sound {w : Nat → BitVec 64} {y acc next : Nat} {i : Fin 64} {op : SlabShiftOp}
+    (h : (⟨.shift y (bitMask i), (SlabLin.word acc).xor (.shift acc op),
+          (SlabLin.word next).xor (.word acc)⟩ : SlabAndRow).Sat w) :
+    w next = if (w y).getLsbD i.val then op.eval (w acc) else w acc := by
+  simp only [SlabAndRow.Sat, eval_shift, eval_xor, eval_word, bitMask_eval] at h
+  apply BitVec.eq_of_getLsbD_eq
+  intro b hb
+  have hbit := congrArg (fun v => v.getLsbD b) h
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero] at hbit
+  cases hy : (w y).getLsbD i.val <;> simp only [hy, Bool.false_eq_true, ↓reduceIte] at hbit ⊢
+  · rw [BitVec.getLsbD_zero] at hbit
+    simp only [Bool.false_and, Bool.false_xor] at hbit
+    revert hbit
+    cases (w next).getLsbD b <;> cases (w acc).getLsbD b <;> decide
+  · rw [allOnes64_getLsbD ⟨b, hb⟩] at hbit
+    revert hbit
+    cases (w next).getLsbD b <;> cases (w acc).getLsbD b <;> cases (op.eval (w acc)).getLsbD b <;> decide
+
 #tooth wrong_quotient :
     ∀ {n d q r : Nat}, q ≠ n/d → r < d → n ≠ q*d + r := by
   intro n d q r bad lt h
@@ -225,15 +385,25 @@ theorem quotient_limbs {n0 n1 d0 d1 q0 q1 r0 r1 l h carry : Nat}
   intro a b lo hi h
   omega
 
+#tooth wrong_barrel_step :
+    ∀ {w : Nat → BitVec 64} {y acc next : Nat} {i : Fin 64} {op : SlabShiftOp},
+      w next ≠ (if (w y).getLsbD i.val then op.eval (w acc) else w acc) →
+      ¬ (⟨.shift y (bitMask i), (SlabLin.word acc).xor (.shift acc op),
+          (SlabLin.word next).xor (.word acc)⟩ : SlabAndRow).Sat w := by
+  intro w y acc next i op bad sat
+  exact bad (barrelStep_sound sat)
+
 theorem valid_wf {s : Builder} (h : valid s = true) : (circuit s).WF :=
   by
     simp only [valid, Bool.and_eq_true] at h
     exact bounded_sound h.1
 
-#assert_std_axioms valid_wf valid_sound full_product quotient_limbs quotient_unique wrong_quotient wrong_product
+#assert_std_axioms valid_wf valid_sound full_product quotient_limbs quotient_unique
+  bitMask_eval barrelStep_sound wrong_quotient wrong_product wrong_barrel_step
 
-/-- Exercise the actual word rows and reject a one-bit mutation of a
-product and quotient. The dividend and divisor both use their high limb. -/
+/-- Exercise the actual word rows (128-bit mul/div, 64-bit unsigned & signed
+div/mod, signed high mul, all 6 endianness ops, and dynamic barrel shifts)
+and reject one-bit mutations of every output wire as well as traps. -/
 def mutantTests : Except String Unit := do
   let initial : Builder := {ws := #[1] ++ Array.replicate 18 0 ++ #[ones,0]}
   if valid {ws := #[]} then throw "accepted an invalid wire"
@@ -246,11 +416,52 @@ def mutantTests : Except String Unit := do
     let m ← lit ones
     let (q1,r1) ← division (20,0) (m,20) false
     unless (← wideVal q1) == 1 && (← wideVal r1) == 1 do throw "low carry"
-    return [p.1,p.2,q.1,q.2,q1.1,q1.2,r1.1,r1.2]
+    -- Dynamic 64-bit unsigned division and remainder
+    let dn ← wire 0xfedcba9876543210
+    let dd ← wire 0x0000123456789abc
+    let (dq, dr) ← div64 dn dd
+    unless (← val dq) == 0xfedcba9876543210 / 0x0000123456789abc &&
+           (← val dr) == 0xfedcba9876543210 % 0x0000123456789abc do throw "div64 mismatch"
+    -- Dynamic 64-bit signed division and remainder (negative dividend & divisor)
+    let sn ← wire (Int64.toUInt64 (-123456789012345))
+    let sd ← wire (Int64.toUInt64 9876543)
+    let (sq, sr) ← sdiv64 false sn sd
+    unless some (← val sq) == evalAlu64 .v2 .sdiv false (← val sn) (← val sd) &&
+           some (← val sr) == evalAlu64 .v2 .smod false (← val sn) (← val sd) do throw "sdiv64 mismatch"
+    -- Signed high multiply on negative operands
+    let sh ← shmul64 sn sd
+    unless some (← val sh) == evalAlu64 .v2 .shmul false (← val sn) (← val sd) do throw "shmul64 mismatch"
+    -- Dynamic endianness (all 6 variants, zero freeze)
+    let ev ← wire 0x0123456789abcdef
+    let mut eOuts : List Nat := []
+    for k in [EndianKind.le16, .le32, .be16, .be32, .be64] do
+      let ew ← endian k ev
+      unless (← val ew) == evalEndian k 0x0123456789abcdef do throw s!"endian mismatch {repr k}"
+      eOuts := ew :: eOuts
+    -- Dynamic barrel shifts (lsh, rsh, arsh)
+    let sv ← wire 0x8123456789abcdef
+    let sa ← wire 19
+    let bl ← barrelShift sv sa 6 .sll
+    let br ← barrelShift sv sa 6 .srl
+    let ba ← barrelShift sv sa 6 .sar
+    unless (← val bl) == ((0x8123456789abcdef : UInt64) <<< 19) &&
+           (← val br) == ((0x8123456789abcdef : UInt64) >>> 19) &&
+           (← val ba) == arsh64 0x8123456789abcdef 19 do throw "barrelShift mismatch"
+    return [p.1,p.2,q.1,q.2,q1.1,q1.2,r1.1,r1.2,dq,dr,sq,sr,sh,bl,br,ba] ++ eOuts
   let (outputs,s) ← build.run initial
-  unless valid s do throw "positive wide rows failed"
+  unless valid s do throw "positive wide/dynamic rows failed"
+  -- Verify all-zero padding lane satisfies every circuit constraint
+  let zeros : Builder := {s with ws := Array.replicate s.ws.size 0}
+  unless valid zeros do throw "all-zero padding lane rejected"
   for j in outputs do
-    if valid {s with ws := s.ws.set! j (s.ws[j]! ^^^ 1)} then throw "accepted changed wide result"
+    if valid {s with ws := s.ws.set! j (s.ws[j]! ^^^ 1)} then
+      throw s!"accepted changed output wire {j}"
   if let .ok _ := (division (0,20) (20,20) true).run initial then throw "accepted division trap"
+  if let .ok _ := (div64 0 20).run initial then throw "accepted div64 by zero"
+  let minCheck : M Unit := do
+    let mn ← wire 0x8000000000000000
+    let neg1 ← wire ones
+    let _ ← sdiv64 false mn neg1
+  if let .ok _ := minCheck.run initial then throw "accepted INT64_MIN / -1"
 
 end SolanaLift.TrjittBatch.Emit

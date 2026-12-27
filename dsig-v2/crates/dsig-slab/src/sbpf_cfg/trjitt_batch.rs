@@ -11,12 +11,17 @@ use super::*;
 use crate::cfg_slab::{Book, Table, Tables, backend};
 use crate::twist::mem_port::{MemAccess, MemPortCo, PageMap, digits_vars};
 use crate::{Bits, IntMulCo, MulShape, RaggedRegionSpec, RaggedSimdWordAndCo, Wiring};
-use dsig_binfield::BinZkProfile;
+use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::rng::XofRng;
 pub use input::ExecwitTx;
 use std::sync::Arc;
 
-const MODE_BATCH: SbpfCfgMode = SbpfCfgMode::Hiding(BinZkProfile::Everyday80);
+/// Default hiding batch mode (Everyday80 zero-knowledge slab profile).
+pub const MODE_BATCH_HIDING: SbpfCfgMode = SbpfCfgMode::Hiding(BinZkProfile::Everyday80);
+/// Transparent Common128 batch mode for public-witness verification (no hiding VOLE overhead).
+pub const MODE_BATCH_TRANSPARENT: SbpfCfgMode = SbpfCfgMode::Transparent(BinTarget::Common128);
+
+const MODE_BATCH: SbpfCfgMode = MODE_BATCH_HIDING;
 
 /// Exact public path specialization produced by solana-trjitt-batch.
 /// The caller authenticates this separately from the batch.
@@ -215,7 +220,7 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    fn new(keys: &'a [Registration], s: &BatchStatement) -> Result<Self> {
+    fn new(keys: &'a [Registration], s: &BatchStatement, mode: SbpfCfgMode) -> Result<Self> {
         let n = keys.len();
         if n == 0
             || n > MAX / 32
@@ -356,7 +361,7 @@ impl<'a> Plan<'a> {
                 cells: BTreeSet::new(),
                 accesses: BTreeSet::new(),
             };
-            part(&mut statement, &io.statement(vk, &shape, MODE_BATCH, &desc));
+            part(&mut statement, &io.statement(vk, &shape, mode, &desc));
             let mut fixed = vec![None; r.circuit.num_words()];
             let mut conflict = false;
             let mut pin = |j: usize, x: u64| {
@@ -503,8 +508,9 @@ impl<'a> Plan<'a> {
     }
 }
 
-pub fn prove_trjitt_batch(
+pub fn prove_trjitt_batch_with_mode(
     runs: &[InvocationWitness],
+    mode: SbpfCfgMode,
 ) -> std::result::Result<(BatchStatement, BatchProof), String> {
     let keys = runs
         .iter()
@@ -514,12 +520,12 @@ pub fn prove_trjitt_batch(
         registrations: keys.iter().map(Registration::digest).collect(),
         invocations: runs.iter().map(|w| w.public.clone()).collect(),
     };
-    let plan = Plan::new(&keys, &s).map_err(diagnostic)?;
+    let plan = Plan::new(&keys, &s, mode).map_err(diagnostic)?;
     let committed_words = plan.book.layout.committed_words();
     let mut rng = XofRng::from_os().map_err(|e| e.to_string())?;
     let bytes = plan
         .book
-        .prove(|r| plan.fill(runs, r), MODE_BATCH, &mut rng)
+        .prove(|r| plan.fill(runs, r), mode, &mut rng)
         .map_err(diagnostic)?;
     Ok((
         s,
@@ -531,41 +537,83 @@ pub fn prove_trjitt_batch(
 }
 
 /// Keys must come from the receiver's own registrations, in transaction order.
+pub fn verify_trjitt_batch_with_mode(
+    keys: &[Registration],
+    s: &BatchStatement,
+    proof: &BatchProof,
+    mode: SbpfCfgMode,
+) -> std::result::Result<(), String> {
+    let plan = Plan::new(keys, s, mode).map_err(diagnostic)?;
+    if proof.committed_words != plan.book.layout.committed_words() {
+        return Err("wrong slab size".into());
+    }
+    plan.book
+        .verify(&proof.bytes, mode)
+        .map_err(diagnostic)
+}
+
+pub fn prove_trjitt_batch(
+    runs: &[InvocationWitness],
+) -> std::result::Result<(BatchStatement, BatchProof), String> {
+    prove_trjitt_batch_with_mode(runs, MODE_BATCH)
+}
+
+/// Keys must come from the receiver's own registrations, in transaction order.
 pub fn verify_trjitt_batch(
     keys: &[Registration],
     s: &BatchStatement,
     proof: &BatchProof,
 ) -> std::result::Result<(), String> {
-    let plan = Plan::new(keys, s).map_err(diagnostic)?;
-    if proof.committed_words != plan.book.layout.committed_words() {
-        return Err("wrong slab size".into());
-    }
-    plan.book
-        .verify(&proof.bytes, MODE_BATCH)
-        .map_err(diagnostic)
+    verify_trjitt_batch_with_mode(keys, s, proof, MODE_BATCH)
+}
+
+/// Prove a batch in transparent Common128 mode (no hiding VOLE overhead).
+pub fn prove_trjitt_batch_transparent(
+    runs: &[InvocationWitness],
+) -> std::result::Result<(BatchStatement, BatchProof), String> {
+    prove_trjitt_batch_with_mode(runs, MODE_BATCH_TRANSPARENT)
+}
+
+/// Verify a transparent Common128 batch proof against receiver registrations.
+pub fn verify_trjitt_batch_transparent(
+    keys: &[Registration],
+    s: &BatchStatement,
+    proof: &BatchProof,
+) -> std::result::Result<(), String> {
+    verify_trjitt_batch_with_mode(keys, s, proof, MODE_BATCH_TRANSPARENT)
 }
 
 /// Exercise the commitment path with a wrong address digit after RAM fill.
 #[cfg(feature = "test-tamper")]
-pub fn check_twist_mutation(
+pub fn check_twist_mutation_with_mode(
     runs: &[InvocationWitness],
     s: &BatchStatement,
+    mode: SbpfCfgMode,
 ) -> std::result::Result<(), String> {
     let keys = runs
         .iter()
         .map(InvocationWitness::registration)
         .collect::<Vec<_>>();
-    let plan = Plan::new(&keys, s).map_err(diagnostic)?;
+    let plan = Plan::new(&keys, s, mode).map_err(diagnostic)?;
     let index = plan.digit.ok_or("no memory cycles")?;
     let mut rng = XofRng::from_os().map_err(|e| e.to_string())?;
     let mut data = plan.fill(runs, &mut rng).map_err(diagnostic)?;
     data[index] ^= 1;
-    if let Ok(bytes) = plan.book.prove(|_| Ok(data.clone()), MODE_BATCH, &mut rng) {
-        if plan.book.verify(&bytes, MODE_BATCH).is_ok() {
+    if let Ok(bytes) = plan.book.prove(|_| Ok(data.clone()), mode, &mut rng) {
+        if plan.book.verify(&bytes, mode).is_ok() {
             return Err("mutated Twist digit accepted".into());
         }
     }
     Ok(())
+}
+
+/// Exercise the commitment path with a wrong address digit after RAM fill (default hiding mode).
+#[cfg(feature = "test-tamper")]
+pub fn check_twist_mutation(
+    runs: &[InvocationWitness],
+    s: &BatchStatement,
+) -> std::result::Result<(), String> {
+    check_twist_mutation_with_mode(runs, s, MODE_BATCH)
 }
 
 #[cfg(test)]

@@ -6,8 +6,9 @@ import Trjitt.Decompile.Udiv128Cert
 
 /-! Specialize the control edges and effective addresses. These are
 registration data. Every path choice and every address depending on a
-lane is constrained. A scalar cold specialization pins both operands
-before evaluating its versioned operation. -/
+lane is constrained. All scalar ALU ops (including unsigned/signed div/mod,
+dynamic shifts, shmul and hor64) lower to dynamic wire gadgets with zero
+operand freezing. -/
 namespace SolanaLift.TrjittBatch.Emit
 open Trjitt Trjitt.Ir Trjitt.Sbpf Trjitt.Backend SolanaLift.Path.RunDump
 open Dsig.Compiler.SlabCircuit Cfg
@@ -37,20 +38,40 @@ def alu (v : Version) (small imm : Bool) (op : AluOp) (a b : Nat) : M Nat := do
     | .xor => linear ((SlabLin.word x).xor (.word y))
     | .mul => Prod.fst <$> mul64 x y
     | .uhmul => do
+      if small then throw "32-bit uhmul"
       let d ← if imm then mask y 32 else pure y
       Prod.snd <$> mul64 x d
+    | .shmul => do
+      if small then throw "32-bit shmul"
+      shmul64 x y
+    | .hor64 => do
+      if small then throw "32-bit hor64"
+      let hi ← linear (.shift y (.sll 32))
+      let t ← gate (.word x) (.word hi)
+      linear (((SlabLin.word x).xor (.word hi)).xor (.word t))
+    | .div => do
+      let d ← if !small && imm && v.enablePqr then mask y 32 else pure y
+      Prod.fst <$> div64 x d
+    | .mod => do
+      let d ← if !small && imm && v.enablePqr then mask y 32 else pure y
+      Prod.snd <$> div64 x d
+    | .sdiv => do
+      let sx ← if small then signExtend x 32 else pure x
+      let sy ← if small then signExtend y 32 else pure y
+      Prod.fst <$> sdiv64 small sx sy
+    | .smod => do
+      let sx ← if small then signExtend x 32 else pure x
+      let sy ← if small then signExtend y 32 else pure y
+      Prod.snd <$> sdiv64 small sx sy
     | .lsh | .rsh | .arsh => do
-      unless imm do freeze y
-      let k := ((← val y) &&& (if small then 31 else 63)).toUInt8
       let t ← if small && op == .arsh then signExtend x 32 else pure x
-      linear (.shift t (if op == .lsh then .sll k else if op == .rsh then .srl k else .sar k))
-    | _ => do
-      freeze x
-      freeze y
-      modify fun s => {s with cold := s.cold+1}
-      let some t := (if small then evalAlu32 else evalAlu64) v op imm (← val x) (← val y)
-        | throw "arithmetic trap"
-      lit t
+      let mkOp : UInt8 → SlabShiftOp :=
+        if op == .lsh then .sll else if op == .rsh then .srl else .sar
+      if imm then
+        let k := ((← val y) &&& (if small then 31 else 63)).toUInt8
+        linear (.shift t (mkOp k))
+      else
+        barrelShift t y (if small then 5 else 6) mkOp
   unless small do return z
   let signed := match op with
     | .add | .sub => !v.explicitSignExt
@@ -99,9 +120,13 @@ def image (d : Run) : Except String Cells := do
 previous value, become chronological aligned operations. -/
 def cell (addr : UInt64) (write : Option Nat := none) : M Nat := do
   if addr < Path.inputBase then
+    if write.isNone && (← get).clobberedCells.contains addr then
+      throw "read of helper-clobbered stack cell"
     let j := (← get).localCells.getD addr 20
     if let some w := write then
-      modify fun s => {s with localCells := s.localCells.insert addr w}
+      modify fun s => {s with
+        localCells := s.localCells.insert addr w
+        clobberedCells := s.clobberedCells.erase addr}
     else if j != 20 then
       modify fun s => {s with forwarded := s.forwarded+1}
     return j
@@ -194,7 +219,7 @@ def store (base : Reg) (off : Int) (w : MemWidth) (x : Nat) : M Unit := do
 def host (e : Sys) : M Unit := do
   let k ← lit e.key.toUInt64
   let idx ← lit (← get).calls.size.toUInt64
-  let args := (← get).regs.extract 1 6
+  let args ← #[1,2,3,4,5].mapM fun (r : Reg) => reg r
   let ws := (← get).ws
   unless args.map (fun i => ws[i]!) == e.args do throw "syscall argument mismatch"
   let r ← lit e.r0

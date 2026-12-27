@@ -34,7 +34,8 @@ def fetch (im : LoadedElf) (pc n : Nat) : M Unit := do
     modify fun s => {s with text := s.text.push #[0,i,w], fetched := s.fetched.insert j}
 
 def pushFrame (p : PackedIrProg) : M Unit := do
-  modify fun s => {s with saved := s.regs.extract 6 11 :: s.saved}
+  let frame ← #[6,7,8,9,10].mapM fun (r : Reg) => reg r
+  modify fun s => {s with saved := frame :: s.saved}
   put 10 (← add (← reg 10) (← lit (callFrameBump p.version p.cfg)))
 
 def popFrame : M Unit := do
@@ -42,19 +43,107 @@ def popFrame : M Unit := do
     for j in [:5] do put (6+j).toUInt8 f[j]!
     modify fun s => {s with saved := fs}
 
-def specializePure (out : VmState) : M Unit := do
-  -- Only used for register-only macros. Fix pre-state operands, including
-  -- the condition that selected this path's charge.
-  for i in [:11] do freeze (← reg i.toUInt8)
-  for i in [:11] do put i.toUInt8 (← lit (out.getReg i.toUInt8))
-  modify fun s => {s with cold := s.cold+1}
-
-def macroGates (ir : PackedIrProg) (vm out : VmState) (kind : MacroKind)
-    (r0 r1 r2 : Reg) (arg : UInt32) : M Unit := do
+/-- Lower all 19 `MacroKind`s dynamically with zero operand freezing.
+When a conditional macro has branch-dependent CU cost (`ct != ca`), only
+its 1-bit path predicate is pinned, matching the fixed-CU path key. -/
+def macroGates (ir : PackedIrProg) (vm : VmState) (kind : MacroKind)
+    (ct ca : UInt8) (r0 r1 r2 r3 : Reg) (arg0 arg1 : UInt32) : M Unit := do
   match kind with
-  | .leaImm64 => put r0 (← add (← reg r1) (← lit (sext32To64 (.ofUInt32 arg))))
-  | .zextShift64 => put r0 (← mask (← reg r1) (if arg == 8 then 8 else if arg == 16 then 16 else 32))
-  | .sextShift64 => put r0 (← signExtend (← reg r1) arg.toNat)
+  | .rot64Imm =>
+    let s := ((64 - arg0.toNat % 64) % 64).toUInt8
+    put r0 (← linear (.shift (← reg r1) (.rotr64 s)))
+  | .rot32Imm =>
+    let s := ((32 - arg0.toNat % 32) % 32).toUInt8
+    let lo ← mask (← reg r1) 32
+    put r0 (← linear (.shift lo (.rotr32 s)))
+  | .csel64 =>
+    let cond := jmpCondOfU8 (arg0 &&& 0xFF).toUInt8
+    let isImmCmp := ((arg0 >>> 8) &&& 1) == 1
+    let cmpRhsReg := ((arg0 >>> 16) &&& 0xFF).toUInt8
+    let rhs ← if isImmCmp then lit (sext32To64 (.ofUInt32 arg1)) else reg cmpRhsReg
+    let t ← test false cond (← reg r1) rhs
+    let a ← reg r2
+    let b ← reg r3
+    let taken := (← val t) == 1
+    if ct != ca then
+      eq t (if taken then 0 else 20)
+      put r0 (if taken then a else b)
+    else
+      put r0 (← selectWire t a b)
+  | .boolCset64 =>
+    let cond := jmpCondOfU8 (arg0 &&& 0xFF).toUInt8
+    let isImmCmp := ((arg0 >>> 8) &&& 1) == 1
+    let invert := ((arg0 >>> 16) &&& 1) == 1
+    let rhs ← if isImmCmp then lit (sext32To64 (.ofUInt32 arg1)) else reg r2
+    let t ← test false cond (← reg r1) rhs
+    if ct != ca then eq t (if (← val t) == 1 then 0 else 20)
+    let res ← if invert then sub 0 t true else pure t
+    put r0 res
+  | .satSub64 =>
+    let a ← reg r1
+    let b ← reg r2
+    let lt ← ltWire a b
+    let ge ← sub 0 lt true
+    if ct != ca then eq ge (if (← val ge) == 1 then 0 else 20)
+    let diff ← sub a b
+    put r0 (← selectWire ge diff 20)
+  | .uMin64 =>
+    let a ← reg r1
+    let b ← reg r2
+    let lt ← ltWire a b
+    if ct != ca then eq lt (if (← val lt) == 1 then 0 else 20)
+    put r0 (← selectWire lt a b)
+  | .uMax64 =>
+    let a ← reg r1
+    let b ← reg r2
+    let gt ← ltWire b a
+    if ct != ca then eq gt (if (← val gt) == 1 then 0 else 20)
+    put r0 (← selectWire gt a b)
+  | .leaImm64 => put r0 (← add (← reg r1) (← lit (sext32To64 (.ofUInt32 arg0))))
+  | .zextShift64 => put r0 (← mask (← reg r1) (if arg0 == 8 then 8 else if arg0 == 16 then 16 else 32))
+  | .sextShift64 => put r0 (← signExtend (← reg r1) arg0.toNat)
+  | .ubfx64 =>
+    let t ← linear (.shift (← reg r1) (.srl (arg0.toNat % 64).toUInt8))
+    let m : UInt64 := (1 <<< (arg1.toNat % 64).toUInt64) - 1
+    put r0 (← gate (.word t) (.const m.toBitVec))
+  | .shiftAdd64 =>
+    let s ← linear (.shift (← reg r2) (.sll (arg0.toNat % 64).toUInt8))
+    put r0 (← add (← reg r1) s)
+  | .u128Add =>
+    let aLo ← reg r0
+    let aHi ← reg r1
+    let bLo ← reg r2
+    let bHi ← reg r3
+    let newLo ← add aLo bLo
+    let carry ← ltWire newLo bLo
+    if ct != ca then eq carry (if (← val carry) == 1 then 0 else 20)
+    let newHi ← add (← add aHi bHi) carry
+    put r0 newLo
+    put r1 newHi
+  | .u128Sub =>
+    let aLo ← reg r0
+    let aHi ← reg r1
+    let bLo ← reg r2
+    let bHi ← reg r3
+    let borrow ← ltWire aLo bLo
+    if ct != ca then eq borrow (if (← val borrow) == 1 then 0 else 20)
+    let newLo ← sub aLo bLo
+    let newHi ← sub (← sub aHi bHi) borrow
+    put r0 newLo
+    put r1 newHi
+  | .constUdiv64 =>
+    let isMod := (arg0 &&& 1) == 1
+    let zextImm := ((arg0 >>> 1) &&& 1) == 1
+    let dv : UInt64 := if zextImm then arg1.toUInt64 else sext32To64 (.ofUInt32 arg1)
+    let d ← lit dv
+    let (q, r) ← div64 (← reg r0) d
+    put r0 (if isMod then r else q)
+  | .constUdiv32 =>
+    let isMod := (arg0 &&& 1) == 1
+    let a ← mask (← reg r0) 32
+    let d ← lit arg1.toUInt64
+    let (q, r) ← div64 a d
+    put r0 (if isMod then r else q)
   | .winLoadPair64 =>
     let .fastWinLoad _ .b8 _ base off _ := ir.getSlot (vm.pc+1) | throw "load pair tail"
     let a ← load vm.mem base (off.toInt-8) .b8
@@ -72,21 +161,25 @@ def macroGates (ir : PackedIrProg) (vm out : VmState) (kind : MacroKind)
       let x ← load vm.mem a (oa.toInt - 8 + 8*j) .b8
       let y ← load vm.mem b (ob.toInt + 8*j) .b8
       branch false .eq x y
-  | _ => specializePure out
 
-def lower (ir : PackedIrProg) (op : IrOpView) (vm out : VmState) : M Unit := do
+def lower (ir : PackedIrProg) (op : IrOpView) (vm : VmState) : M Unit := do
   let v := ir.version
   let imm (x : Int32) := lit (sext32To64 x)
   match lowerOp op with
-  | .alu64Imm o d x => put d (← alu v false true o (← reg d) (← imm x))
-  | .alu64Reg o d r => put d (← alu v false false o (← reg d) (← reg r))
-  | .alu32Imm o d x => put d (← alu v true true o (← reg d) (← imm x))
-  | .alu32Reg o d r => put d (← alu v true false o (← reg d) (← reg r))
+  | .alu64Imm o d x =>
+    let a ← if o == .mov then pure 20 else reg d
+    put d (← alu v false true o a (← imm x))
+  | .alu64Reg o d r =>
+    let a ← if o == .mov then pure 20 else reg d
+    put d (← alu v false false o a (← reg r))
+  | .alu32Imm o d x =>
+    let a ← if o == .mov then pure 20 else reg d
+    put d (← alu v true true o a (← imm x))
+  | .alu32Reg o d r =>
+    let a ← if o == .mov then pure 20 else reg d
+    put d (← alu v true false o a (← reg r))
   | .lddw d x => put d (← lit x)
-  | .endian k d =>
-    let x ← reg d
-    freeze x
-    put d (← lit (evalEndian k (← val x)))
+  | .endian k d => put d (← endian k (← reg d))
   | .ldx w d r off => put d (← load vm.mem r off.toInt w)
   | .stx w d r off => store d off.toInt w (← reg r)
   | .stImm w d off x => store d off.toInt w (← imm x)
@@ -96,7 +189,8 @@ def lower (ir : PackedIrProg) (op : IrOpView) (vm out : VmState) : M Unit := do
   | .jcc32Reg c d r _ => branch true c (← reg d) (← reg r)
   | .fusedCmpBranch small isImm o c d r _ x y =>
     let b ← if isImm then imm x else reg r
-    let z ← alu v small isImm o (← reg d) b
+    let a ← if o == .mov then pure 20 else reg d
+    let z ← alu v small isImm o a b
     if fusedWritesDst o then put d z
     branch small c z (← imm y)
   | .callImm _ => pushFrame ir
@@ -105,7 +199,7 @@ def lower (ir : PackedIrProg) (op : IrOpView) (vm out : VmState) : M Unit := do
     pushFrame ir
   | .exit => popFrame
   | .frameBump x => put 10 (← add (← reg 10) (← imm x))
-  | .macroOp k _ _ _ r0 r1 r2 _ x _ => macroGates ir vm out k r0 r1 r2 x
+  | .macroOp k _ ct ca r0 r1 r2 r3 x y => macroGates ir vm k ct ca r0 r1 r2 r3 x y
   | .checkedWindow .. | .nop .. | .ja .. => pure ()
   | _ => throw s!"invalid lowered op at {vm.pc}"
 
@@ -129,18 +223,136 @@ def service (d : Run) (st : PackedIrState) (key : UInt32) : M PackedIrState := d
     m ← liftM (applyChange m a b)
   return {vm := {vm.setReg 0 e.r0 with mem := m, pc := vm.pc+1, cu := Int64.ofNat e.cuAfter}}
 
-/-- A registered arithmetic specialization can omit the callee's
-intermediate arithmetic. Record the exact fetched slots and the values
-of caller-visible scratch cells. A call with any other memory footprint
-takes the normal packed dispatcher. -/
+private abbrev TermMemo := List (Decompile.Udiv128.T × Nat)
+
+private def evalCostTerm (args : Array Nat) (t : Decompile.Udiv128.T) :
+    StateT TermMemo M Nat := do
+  if let some w := (← get).lookup t then return w
+  let w ← match t with
+    | .k c => liftM (lit c)
+    | .var i =>
+      if 2 ≤ i && i - 2 < args.size then pure args[i - 2]!
+      else throw "helper cost term var out of range"
+    | .add c a rest => do
+      let aw ← evalCostTerm args a
+      let tw ← evalCostTerm args rest
+      if c == 0 then pure tw
+      else if c == 1 then liftM (add aw tw)
+      else do
+        let cw ← liftM (lit c)
+        let scaled ← liftM (Prod.fst <$> mul64 cw aw)
+        liftM (add scaled tw)
+    | .app f a b _ _ =>
+      match f with
+      | .low32 => do
+        let aw ← evalCostTerm args a
+        liftM (mask aw 32)
+      | .sext32 => do
+        let aw ← evalCostTerm args a
+        liftM (signExtend aw 32)
+      | .bnot => do
+        let aw ← evalCostTerm args a
+        liftM (linear ((SlabLin.word aw).xor (.word 19)))
+      | .mul => do
+        let aw ← evalCostTerm args a
+        let bw ← evalCostTerm args b
+        liftM (Prod.fst <$> mul64 aw bw)
+      | .mulhi => do
+        let aw ← evalCostTerm args a
+        let bw ← evalCostTerm args b
+        liftM (Prod.snd <$> mul64 aw bw)
+      | .divu => do
+        let aw ← evalCostTerm args a
+        let bw ← evalCostTerm args b
+        liftM (Prod.fst <$> div64 aw bw)
+      | .and => do
+        let aw ← evalCostTerm args a
+        let bw ← evalCostTerm args b
+        liftM (gate (.word aw) (.word bw))
+      | .xor => do
+        let aw ← evalCostTerm args a
+        let bw ← evalCostTerm args b
+        liftM (linear ((SlabLin.word aw).xor (.word bw)))
+      | .or => do
+        let aw ← evalCostTerm args a
+        let bw ← evalCostTerm args b
+        let t ← liftM (gate (.word aw) (.word bw))
+        liftM (linear (((SlabLin.word aw).xor (.word bw)).xor (.word t)))
+      | .shl => do
+        let aw ← evalCostTerm args a
+        match b with
+        | .k s => liftM (linear (.shift aw (.sll (s &&& 63).toUInt8)))
+        | _ => do
+          let bw ← evalCostTerm args b
+          liftM (barrelShift aw bw 6 .sll)
+      | .shr => do
+        let aw ← evalCostTerm args a
+        match b with
+        | .k s => liftM (linear (.shift aw (.srl (s &&& 63).toUInt8)))
+        | _ => do
+          let bw ← evalCostTerm args b
+          liftM (barrelShift aw bw 6 .srl)
+      | .ltu => do
+        let aw ← evalCostTerm args a
+        let bw ← evalCostTerm args b
+        liftM (ltWire aw bw)
+      | .eqz => do
+        let aw ← evalCostTerm args a
+        liftM (isZero aw)
+      | _ => throw "unsupported op in helper cost term"
+  modify fun m => (t, w) :: m
+  return w
+
+/-- Pin only the 1-bit branch predicates in a flat (`way = .done`) helper cost
+formula so that the callee's instruction count matches `ticks` for every
+witness accepted by the key, without freezing any 64-bit operand values. -/
+private def constrainBits (args : Array Nat) : Decompile.Udiv128.Bits → StateT TermMemo M Nat
+  | .nil => pure 0
+  | .ite c ka a kb b rest => do
+    let cw ← evalCostTerm args c
+    let z ← liftM (isZero cw)
+    let isZ := (← liftM (val z)) == 1
+    liftM (eq z (if isZ then 0 else 20))
+    let arm ← if isZ then (kb + ·) <$> constrainBits args b
+              else (ka + ·) <$> constrainBits args a
+    let tail ← constrainBits args rest
+    pure (arm + tail)
+
+/-- A registered 128-bit arithmetic specialization summarizes a certified callee
+(`__multi3` / flat-cost `__udivti3`) via `product` / `division` without freezing
+the dynamic `(a, b)` data operands. Only stack/output pointer addresses (`r10`,
+and `r1` when `!spec.regs`) and any 1-bit CU-cost branch predicates in
+`spec.cost.w` are constrained; loop-cost helpers (`spec.cost.way ≠ .done`)
+decline cleanly and take ordinary unfrozen packed dispatch. -/
 def helper (p : VerifiedProgram) (ir : PackedIrProg) (im : LoadedElf)
     (before : PackedIrState) (target : Nat) (spec : Decompile.Udiv128.Spec) :
     M (PackedIrState × Nat) := do
   unless spec.kind == .mul || spec.kind.divides do throw "non-arithmetic call"
+  unless spec.cost.way == .done do throw "helper has loop/fork CU cost"
   let .cont start := stepPackedIr ir defaultSyscallHandler before | throw "call fault"
-  -- The dynamic cost and clobbered registers are part of this public
-  -- specialization. Preserve it only on the exact operand domain.
-  for r in [:11] do freeze (← reg r.toUInt8)
+  -- Pin stack frame pointer (and output buffer pointer when results go to stack).
+  -- Never freeze data operand registers a or b.
+  freeze (← reg 10)
+  let ptr := before.vm.getReg 1
+  let outWords := if spec.kind == .divmod then 4 else 2
+  if !spec.regs then
+    freeze (← reg 1)
+    unless ptr % 8 == 0 && ptr ≥ 0x200000000 && ptr.toNat + 8 * outWords ≤ 0x200040000 do
+      throw "non-stack result buffer"
+    -- Verify output buffer is disjoint from the callee's own stack frames (`OffFrames`).
+    let spCallee := start.vm.getReg 10
+    let bump := callFrameBump p.version p.cfg
+    unless 4096 ≤ spCallee.toNat &&
+        (ptr.toNat + 8 * outWords ≤ spCallee.toNat - 4096 ||
+         spCallee.toNat + spec.depth * bump.toNat ≤ ptr.toNat) do
+      throw "result buffer overlaps callee frames"
+  -- Fetch all reachable slots of the helper in deterministic PC order so
+  -- every invocation sharing this K1 emits identical text ports.
+  let (seen, _) := Decompile.Udiv128.dfs p Decompile.Udiv128.reach {} ({}, none) target
+  let helperPcs := seen.toList.mergeSort (· ≤ ·)
+  for pc in helperPcs do
+    let span := (p.insns[pc]?.join.map Insn.slots).getD 1
+    fetch im pc span
   let mut touched : Std.HashSet UInt64 := {}
   let mut atState := start
   let mut ticks := 0
@@ -148,7 +360,7 @@ def helper (p : VerifiedProgram) (ir : PackedIrProg) (im : LoadedElf)
   for _ in [:spec.bound] do
     let op ← liftM (issued ir atState)
     let vm := atState.vm
-    fetch im vm.pc op.slotSpan
+    unless seen.contains vm.pc do fetch im vm.pc op.slotSpan
     let addr ← match lowerOp op with
       | .ldx w _ r off | .stx w r _ off | .stImm w r off _ =>
         pure (some (vm.getReg r + sextInt64 off.toInt,w.bytes.toNat))
@@ -171,9 +383,17 @@ def helper (p : VerifiedProgram) (ir : PackedIrProg) (im : LoadedElf)
       break
   unless returned && ticks ≤ spec.bound && atState.vm.pc == before.vm.pc+1 do
     throw "no bounded helper return"
+  -- Confirm caller-saved r6..r10 were preserved identically by exit.
+  for i in [6:11] do
+    unless atState.vm.getReg i.toUInt8 == before.vm.getReg i.toUInt8 do
+      throw "helper altered callee-saved register"
   let arg : Reg := if spec.regs then 1 else 2
   let a := (← reg arg,← reg (arg+1))
   let b := (← reg (arg+2),← reg (arg+3))
+  -- Constrain the flat CU cost formula so ticks are sound for all dynamic (a, b).
+  let (wTicks, _) ← (constrainBits #[a.1, a.2, b.1, b.2] spec.cost.w).run []
+  unless spec.cost.k + wTicks == ticks do
+    throw s!"helper cost mismatch ({spec.cost.k}+{wTicks} != {ticks})"
   let result ← if spec.kind == .mul then do
       let w ← product a b
       pure #[w.1,w.2]
@@ -186,17 +406,18 @@ def helper (p : VerifiedProgram) (ir : PackedIrProg) (im : LoadedElf)
       let (q,r) ← division a b zero
       pure (if spec.kind == .div then #[q.1,q.2] else if spec.kind == .rem then #[r.1,r.2]
             else #[q.1,q.2,r.1,r.2])
-  let ptr := before.vm.getReg 1
+  -- Mark callee scratch stack cells (outside the output buffer) as clobbered
+  -- rather than freezing or baking literal Run-#0 values.
+  let mut outAddrs : Std.HashSet UInt64 := {}
   if !spec.regs then
-    unless ptr%8 == 0 && ptr ≥ 0x200000000 && ptr.toNat+8*result.size ≤ 0x200040000 do
-      throw "non-stack result buffer"
+    for j in [:result.size] do
+      outAddrs := outAddrs.insert (ptr + 8 * j.toUInt64)
   for a in touched.toList do
-    let j := (← get).localCells.getD a 20
-    freeze j
-    let some v := atState.vm.mem.load .b8 a | throw "invalid scratch read"
-    let t ← lit v
-    modify fun s => {s with localCells := s.localCells.insert a t}
-  for i in [:11] do put i.toUInt8 (← lit (atState.vm.getReg i.toUInt8))
+    unless outAddrs.contains a do
+      clobberCell a
+  -- Keep r6..r10 symbolic; mark caller-saved volatile regs clobbered, then
+  -- bind the symbolic output wires.
+  for i in [:6] do clobberReg i.toUInt8
   for x in result, j in [:result.size] do
     if spec.regs then
       unless j < 2 && atState.vm.getReg j.toUInt8 == (← val x) do throw "helper ABI"
@@ -204,15 +425,19 @@ def helper (p : VerifiedProgram) (ir : PackedIrProg) (im : LoadedElf)
     else
       let key := ptr + 8*j.toUInt64
       unless touched.contains key && atState.vm.mem.load .b8 key == some (← val x) do throw "helper result"
-      modify fun s => {s with localCells := s.localCells.insert key x}
+      modify fun s => {s with
+        localCells := s.localCells.insert key x
+        clobberedCells := s.clobberedCells.erase key}
   modify fun s => {s with summaries := s.summaries+1, guards := []}
   return (atState,ticks)
 
 def agree (vm : VmState) : M Unit := do
   let s ← get
   for i in [:11] do
-    unless s.ws[s.regs[i]!]! == vm.getReg i.toUInt8 do
-      throw s!"register {i} differs at next PC {vm.pc}"
+    let r := i.toUInt8
+    unless s.clobberedRegs.contains r do
+      unless s.ws[s.regs[i]!]! == vm.getReg r do
+        throw s!"register {i} differs at next PC {vm.pc}"
 
 def execute (optimize : PackedIrProg → PackedIrProg) (d : Run) (im : LoadedElf) (p : VerifiedProgram) : M VmState := do
   let ir := optimize (liftVerifiedProgramWithRaw p im.text)
@@ -257,11 +482,13 @@ def execute (optimize : PackedIrProg → PackedIrProg) (d : Run) (im : LoadedElf
         | .haltSpan k .ok vm _ => pure (PackedIrState.clearWins vm,true,k)
         | _ => throw s!"packed execution fault at {pc}"
       steps := steps+extra
-      lower ir op st.vm next.vm
+      lower ir op st.vm
       let s ← get
       for i in [:11] do
-        unless s.ws[s.regs[i]!]! == next.vm.getReg i.toUInt8 do
-          throw s!"r{i} differs at {pc} after {reprStr op}"
+        let r := i.toUInt8
+        unless s.clobberedRegs.contains r do
+          unless s.ws[s.regs[i]!]! == next.vm.getReg r do
+            throw s!"r{i} differs at {pc} after {reprStr op}"
       if halt then
         unless steps == d.steps && s.saved.isEmpty && s.calls.size == d.sys.size do
           throw s!"instruction, frame or tape mismatch ({steps}/{d.steps})"
@@ -291,11 +518,13 @@ def residual (d : Run) (im : LoadedElf) (p : VerifiedProgram) : M VmState := do
         | .cont next => pure (next,false)
         | .halt .ok next => pure (next,true)
         | _ => throw s!"residual fault at {vm.pc}"
-      lower plain op vm after
+      lower plain op vm
       let s ← get
       for i in [:11] do
-        unless s.ws[s.regs[i]!]! == after.getReg i.toUInt8 do
-          throw s!"residual r{i} mismatch at {vm.pc}"
+        let r := i.toUInt8
+        unless s.clobberedRegs.contains r do
+          unless s.ws[s.regs[i]!]! == after.getReg r do
+            throw s!"residual r{i} mismatch at {vm.pc}"
       if halt then
         unless tick+1 == d.steps && s.saved.isEmpty && s.calls.size == d.sys.size do
           throw "residual frame, meter or tape mismatch"
@@ -304,6 +533,8 @@ def residual (d : Run) (im : LoadedElf) (p : VerifiedProgram) : M VmState := do
   throw "no residual halt"
 
 def finish (d : Run) : M Codec.Region := do
+  if (← get).clobberedRegs.contains 0 then
+    throw "exit uses helper-clobbered r0"
   let step ← add 1 0 true
   let used ← lit (d.cu-d.cuLeft).toUInt64
   let left ← sub 7 used true
