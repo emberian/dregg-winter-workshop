@@ -466,7 +466,7 @@ def step (t : Terms) (w : World) : Move → Option World
   | .further => do
     if w.at_ != .ledger then none
     let .svm n _ x ← get (keyOf nest) w.s.accounts | none
-    let below ← apply (cfg [⟨native, n, keyOf nest, none, some x⟩]) be { w.below with inbox := 0 } .deposit
+    let below ← apply (cfg [⟨native, n, keyOf nest, none, some x, none⟩]) be { w.below with inbox := 0 } .deposit
     let gone := marked w.mark (text "SolanaSquared account gone below") (instKey.bytes ++ nobody ++ ofDg (nar x))
     let s ← act w.s [(keyOf nest, .svm 0 none (wide gone))] [⟨keyOf instKey, wide (rootOf below), [⟨native, .ofNat _ n⟩], (), 0⟩] 0 (fresh w)
     return { w with s, below, at_ := .instance_ }
