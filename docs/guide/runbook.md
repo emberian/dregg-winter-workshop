@@ -18,7 +18,7 @@ What to do, in order, when a network is opened, changed or in trouble. [A public
 
 Which vault: `--vault checks` is the one that settles by proof today. `--vault custody`, the default of the script, is the seven-instruction vault beside a verifier. No job of this repository emits its `last_proof.so`, so such a network opens and then settles nothing. Choose it only with a verifier of your own two circuits.
 
-1. **Programs.** `checks` takes `solana_squared_sbf.so`, `trampoline.so` and `dsig_solana_sbf.so`. `custody` takes `vault_node.so`, `stake.so`, `trampoline.so` and `last_proof.so`, and `escape_item.so` (`scripts/emit-all solift/escape-item`), which `keygen` pins unless you name an escape circuit of the verifier's own. It takes `crossing.so` too where the ledger runs programs of Solana, and that one the script does not deploy. `bootstrap` refuses to open the vault until each program that the manifest names is there.
+1. **Programs.** `checks` takes `solana_squared_sbf.so`, `trampoline.so` and `dsig_solana_sbf.so`. `custody` takes `vault_node.so`, `stake.so`, `trampoline.so` and `last_proof.so`, and `escape_item.so` (`scripts/emit-all solift/escape-item`), which `keygen` pins unless you name an escape circuit of the verifier's own. With `escape_item.so` goes `dsig_solana_sbf.so`, at the address of `keys/verifier.key`: a private note leaves a frozen vault only on that program's word, and the address stands in the notes' key for good. It takes `crossing.so` too where the ledger runs programs of Solana, and that one the script does not deploy. `bootstrap` refuses to open the vault until each program that the manifest names is there.
 2. **Look at the plan.** Without `--execute-stage` the script changes nothing.
 
 ```sh

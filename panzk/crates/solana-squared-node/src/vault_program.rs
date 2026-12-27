@@ -119,6 +119,14 @@ pub fn beside(m: &NetworkManifest) -> Result<Vec<Beside>, String> {
     Ok(all)
 }
 
+/// The program that checks the proofs of private notes on L1, where the network has a use for it: its vault is shown each spend, or takes `escape_item.so`'s receipts once it is frozen, and that program writes one for a private note
+/// only on this one's word. It is asked for at the address in the notes' key, so where nothing is there no private note leaves.
+pub fn notes_verifier(m: &NetworkManifest) -> Result<Option<[u8; 32]>, String> {
+    let needed = m.custody.as_ref().map_or(true, |c| c.escape_verifier.is_some());
+    let pool = m.genesis_pool.as_ref().filter(|p| needed && (p.shown_to_l1 || m.custody.is_some()));
+    pool.map(|p| crate::config::decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)).transpose()
+}
+
 impl Beside {
     /// Its file without the ending.
     pub fn name(&self) -> &'static str {

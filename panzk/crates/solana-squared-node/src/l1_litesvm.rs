@@ -210,8 +210,7 @@ impl LiteSvmRpc {
                     None => rpc.add_program(&b.id, &b.load()?)?,
                 }
             }
-            // A rehearsal also deploys the private-note verifier on the validator.
-            // A standalone custody vault needs only its circuit verifier.
+            // The program that checks the proofs of private notes, which leave a frozen vault by it, is built apart from these: it is there where its file is named.
             if std::env::var_os(VERIFIER_SO).is_none() {
                 return Ok(rpc);
             }
@@ -220,10 +219,10 @@ impl LiteSvmRpc {
         {
             rpc.add_program(&tramp_id, &tramp_so)?;
         }
-        if let Some(v) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1).map(|p| &p.exit_verifier_hex) {
+        if let Some(v) = crate::vault_program::notes_verifier(m)? {
             let so = std::env::var_os(VERIFIER_SO).ok_or_else(|| format!("${VERIFIER_SO} names dsig_solana_sbf.so, the program that checks the proofs of private notes"))?;
             let so = std::fs::read(&so).map_err(|e| format!("{}: {e}", so.display()))?;
-            rpc.add_program(&crate::config::decode_hex_exact("exit_verifier_hex", v)?, &so)?;
+            rpc.add_program(&v, &so)?;
         }
         Ok(rpc)
     }

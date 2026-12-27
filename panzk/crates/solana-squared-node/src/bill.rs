@@ -11,7 +11,7 @@ use solana_keypair::Keypair;
 use solana_signer::Signer as _;
 
 use crate::cli::{KEY_FILES, ROOT_FILES};
-use crate::config::{NetworkManifest, decode_hex_exact, load_solana_keypair};
+use crate::config::{NetworkManifest, load_solana_keypair};
 use crate::l1::{L1Adapter as _, L1Rpc, VaultClient};
 
 /// What the operator, the authority, the watchtower and whoever settles have for fees, the token's accounts, the vault's and a stake's, and the rent of a batch's record or an answer to a lapsed lease.
@@ -116,9 +116,9 @@ fn programs<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest) -> Result<Vec<Pr
         if let Some(id) = m.trampoline_program_id()? {
             all.push(("the trampoline".into(), id, crate::vault_program::trampoline_of(None), crate::vault_program::TRAMPOLINE_SO_ENV));
         }
-        if let Some(p) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1) {
-            all.push(("the verifier of private notes".into(), decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)?, named("DSIG_SOLANA_SBF_SO"), "DSIG_SOLANA_SBF_SO"));
-        }
+    }
+    if let Some(id) = crate::vault_program::notes_verifier(m)? {
+        all.push(("the verifier of private notes".into(), id, named("DSIG_SOLANA_SBF_SO"), "DSIG_SOLANA_SBF_SO"));
     }
     all.into_iter()
         .map(|(name, id, file, var)| {

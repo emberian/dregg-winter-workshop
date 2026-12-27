@@ -17,7 +17,7 @@ use solana_system_interface::instruction::{create_account, transfer};
 
 use crate::bill::{Bill, Purse, begins, words};
 use crate::cli::{KEY_FILES, ROOT_FILES};
-use crate::config::{NetworkManifest, decode_hex_exact, load_solana_keypair};
+use crate::config::{NetworkManifest, load_solana_keypair};
 use crate::l1::{associated_token_address, HttpRpc, L1Adapter as _, L1Rpc, SolanaRpcL1Client, VaultClient, execution_name, rpc_url, sealed_key_digest};
 
 const TOKEN: Pubkey = Pubkey::new_from_array(SPL_TOKEN_PROGRAM_ID);
@@ -147,10 +147,9 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
             eprintln!("note      no stateless trampoline.so deployed at {tramp_pk} yet (external kCall exits require solift/vault-trampoline)");
         }
     }
-    if let Some(p) = circuits {
-        let verifier = Pubkey::new_from_array(decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)?);
+    if let Some(verifier) = crate::vault_program::notes_verifier(m)?.map(Pubkey::new_from_array) {
         if !l1.account(&verifier)?.is_some_and(|a| a.executable) {
-            return Err(format!("there is no program at {verifier}, which checks the proofs of private notes: deploy dsig_solana_sbf.so there and name it with keygen's --exit-verifier"));
+            return Err(format!("there is no program at {verifier}, which checks the proofs of private notes: deploy dsig_solana_sbf.so there (keys/verifier.key is that address's), or name one that is there with keygen's --exit-verifier"));
         }
     }
     // All of it is counted before the first is paid.

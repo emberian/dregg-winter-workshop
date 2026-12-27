@@ -6,7 +6,7 @@ use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};
 
 use super::*;
 use crate::cli::{KeygenOptions, generate_cluster_configs};
-use crate::config::L1ExecutionKind;
+use crate::config::{L1ExecutionKind, decode_hex_exact};
 use crate::l1::{InMemoryLiteSvmL1, LiteSvmRpc};
 
 fn so(var: &str) -> Vec<u8> {

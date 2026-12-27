@@ -45,7 +45,8 @@ BIN="${SOLANA_SQUARED_BIN:-}"
 WEB_TAG="${SSQ_WEB_TAG:-}"
 
 # Which vault settles the batches. `custody`: Lean's vault_node.so beside a program that verifies the network's batches (last_proof.so) and one that
-# writes the receipts by which accounts leave it frozen (escape_item.so). An operator whose verifier writes those too names its circuit in SOLANA_SQUARED_ESCAPE_CIRCUIT.
+# writes the receipts by which accounts leave it frozen (escape_item.so), for a private note on the word of dsig_solana_sbf.so. An operator whose verifier writes those too names its circuit in
+# SOLANA_SQUARED_ESCAPE_CIRCUIT.
 # `checks`: solana_squared_sbf.so, which checks each batch's proof itself, with dsig_solana_sbf.so for private notes that leave a frozen vault.
 VAULT_KIND="${SSQ_VAULT:-custody}"
 CHECKS_SO="${SSQ_CHECKS_SO:-$REPO_ROOT/dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so}"
@@ -137,7 +138,8 @@ Usage:
 Subcommands:
   plan          Preview network, program, bootstrap, up and stage (default).
   program       After network, deploy vault_node.so, stake.so, trampoline.so,
-                escape_item.so and the external last_proof.so at the generated addresses. With
+                escape_item.so, dsig_solana_sbf.so (the proofs of private notes, for
+                escape_item.so) and the external last_proof.so at the generated addresses. With
                 `--vault checks`: solana_squared_sbf.so, trampoline.so, dsig_solana_sbf.so.
   network       Run `solana-squared keygen` for a proof-settled multi-seat
                 network with DRGPOOL5 pool, GGM ticket slabs, 2 HORNET relays,
@@ -440,7 +442,7 @@ validate_sbf_artifacts() {
     return
   fi
   local -a programs=("$VAULT_NODE_SO" "$STAKE_SO" "$TRAMPOLINE_SO" "$LAST_PROOF_SO")
-  if own_way_out; then programs+=("$ESCAPE_SO"); fi
+  if own_way_out; then programs+=("$ESCAPE_SO" "$NOTES_SO"); fi
   for f in "${programs[@]}"; do
     note "program $f"
     if [[ "$EXECUTE" == 1 ]]; then [[ -s "$f" ]] || die "missing program $f"; fi
@@ -646,6 +648,8 @@ else:
     ids |= {"stake": bytes(m["custody"]["stake"]), "decider": bytes(m["custody"]["decider"])}
     if m["custody"].get("escape_verifier"):
         ids["escape"] = bytes(m["custody"]["escape_verifier"])
+        # escape_item.so asks this one, at the address in the notes' key, whether the proof of a private note is good.
+        ids["verifier"] = bytes.fromhex(m["genesis_pool"]["exit_verifier_hex"])
 if len(set(ids.values())) != len(ids):
     sys.exit("the programs need distinct keys")
 for name, expected in ids.items():
@@ -673,7 +677,10 @@ PY
   deploy_sbf "$cli_cfg" "$tmp/stake.json" "$STAKE_SO" stake.so
   deploy_sbf "$cli_cfg" "$tmp/trampoline.json" "$TRAMPOLINE_SO" trampoline.so
   deploy_sbf "$cli_cfg" "$tmp/decider.json" "$LAST_PROOF_SO" last_proof.so
-  if own_way_out; then deploy_sbf "$cli_cfg" "$tmp/escape.json" "$ESCAPE_SO" escape_item.so; fi
+  if own_way_out; then
+    deploy_sbf "$cli_cfg" "$tmp/escape.json" "$ESCAPE_SO" escape_item.so
+    deploy_sbf "$cli_cfg" "$tmp/verifier.json" "$NOTES_SO" dsig_solana_sbf.so
+  fi
 )
 
 load_node_env() {
@@ -683,8 +690,9 @@ load_node_env() {
   source "$NET_DIR/node.env"
   set +a
   VAULT_KIND="${SSQ_VAULT:-custody}"
+  NOTES_SO="${DSIG_SOLANA_SBF_SO:-$NOTES_SO}"
   if [[ "$VAULT_KIND" == checks ]]; then
-    CHECKS_SO="$SSQ_CHECKS_SO" NOTES_SO="$DSIG_SOLANA_SBF_SO"
+    CHECKS_SO="$SSQ_CHECKS_SO"
   else
     VAULT_NODE_SO="$SOLANA_SQUARED_SBF_SO"
   fi
