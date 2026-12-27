@@ -226,7 +226,7 @@ solana-squared prove --sequencer https://<host>/node --key-file prover.key
 2. The batch is made, and Solana settles it.
 3. Keep the exit leaf and Merkle path from the settled batch. Anyone may submit `CLAIM_EXIT` for the recorded recipient. Check the claim bit before retrying. A service can submit it for you only if it has the path. A new account may also need rent. The [vault and trampoline](operating.md#what-the-four-programs-do) handle token payments and call exits.
 
-Take money out of pools, books, halls, markets, contracts and agents back into your account **while the network runs**. A frozen vault pays accounts and notes, and nothing that is in those.
+Take money out of pools, books, halls, markets, contracts and agents back into your account **while the network runs**. For funds left there, check the supported claims below and keep the data each claim needs.
 
 ### When no batch comes any more
 
@@ -236,6 +236,7 @@ For the seven-instruction vault, the first successful reclaim or escape after `l
 |---|---|
 | Lamports of a Solana key, or an account under an Ed25519 or one-time key | `solana-squared escape --address <it> --to <address>` with `--signer-key`, `--one-time-key` or `--recovery-code`. The account leaves whole, once. Lamports that came before the account was made leave the same way |
 | A private note | A proof by its spend key and evidence under the frozen state. `ESCAPE_FROZEN` checks a verifier receipt and records a one-use nullifier |
+| A cover receipt, ladder bin, venue share or dealer leg | [A wallet export for `escape --right`](frozen-rights.md), the holder address and a recipient. Use the Ed25519 signer for a whole public balance or a proof for one unspent note. An underfunded issuer pays nobody. |
 | A deposit the vault never consumed | Its inbox record and the recorded refund destination for `RECLAIM_UNCONSUMED_INBOX` |
 | A network-only test token | No corresponding Solana reserve to claim |
 | A passkey or a quorum wallet | Confirm the prover supports that authorization before funding it |
