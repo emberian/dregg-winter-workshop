@@ -120,16 +120,16 @@ export function readNetwork(v: unknown): Network {
   let proved: boolean | undefined;
   const checkBool = (k: string, val: unknown) => {
     if (typeof val !== "boolean") throw new Error(k + " is not true or false.");
-    if (proved !== undefined && proved !== val) throw new Error("Conflicting L1 proof settlement mode.");
-    proved = val;
+    if (!val) throw new Error("Solana does not check this network by proofs, and this wallet works no other.");
+    proved = true;
   };
   if (n.proved !== undefined) checkBool("proved", n.proved);
   if (n.l1Proved !== undefined) checkBool("l1Proved", n.l1Proved);
   for (const k of ["settledBy", "settled_by"] as const) {
     const s = n[k];
     if (s !== undefined) {
-      if (s !== "proof" && s !== "committee") throw new Error(k + " is not proof or committee.");
-      checkBool(k, s === "proof");
+      if (s !== "proof") throw new Error(k + " is not proof, and this wallet works no other network.");
+      checkBool(k, true);
     }
   }
   let l1Proofs: L1ProofsStatus | undefined;
@@ -149,8 +149,6 @@ export function readNetwork(v: unknown): Network {
         return { venue: v.venue, vk: v.vk };
       });
     }
-    if (proved === false) throw new Error("An unproved network cannot advertise L1 proof rooms.");
-    if (proved === undefined) proved = true;
     l1Proofs = { room: p.room, ...(p.target !== undefined ? { target: p.target } : {}), ...(p.log_inv_rate !== undefined ? { log_inv_rate: p.log_inv_rate } : {}), ...(venues ? { venues } : {}) };
   }
   let flow: Network["flow"];

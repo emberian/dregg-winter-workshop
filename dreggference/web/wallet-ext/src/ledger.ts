@@ -293,21 +293,19 @@ const queued = (entry: Enqueued): Partial<Entry> => ({
 });
 
 export type LedgerOptions = {
-  /** Dev/test escape hatch only: allow signing acts on venues whose proofMode is not proof-backed on a proof-settled network. */
+  /** For tests alone: sign acts on venues that no proof covers. */
   allowUnprovedVenues?: boolean;
 };
 
-/** On a proof-settled network only `l1_proof` says that L1 is shown the venue's trades. Where a venue reports anything else, or
- * nothing, the node takes no trade with it: say so before the user signs. That is so of private swaps on a network with custody, whose
- * account of notes reports `circuit_checked` until a proof of its legs is taken in. */
+/** Only `l1_proof` says that L1 is shown the venue's trades. Where a venue reports anything else, or nothing, the node takes no trade with it:
+ * say so before the user signs. */
 export function assertVenueProofMode(
-  network: Pick<Network, "proved">,
   venue: string,
   mode: ProofMode | string | undefined,
   options?: LedgerOptions,
 ): void {
-  if (network.proved !== true || options?.allowUnprovedVenues || mode === "l1_proof") return;
-  throw new Error(`Refusing to submit to ${venue} on a proof-settled network: ${mode === undefined ? "the node does not report how it settles" : `venue reports proofMode "${mode}"`}.`);
+  if (options?.allowUnprovedVenues || mode === "l1_proof") return;
+  throw new Error(`Refusing to submit to ${venue}: ${mode === undefined ? "the node does not report how it settles" : `venue reports proofMode "${mode}"`}.`);
 }
 
 function venueMode(
@@ -344,8 +342,8 @@ export class Ledger {
   }
   get #lists(): Store { return this.#held ?? this.wallet.lists(); }
 
-  #requireProofVenue(n: Network, venue: string, mode: ProofMode | undefined): void {
-    assertVenueProofMode(n, venue, mode, this.#options);
+  #requireProofVenue(venue: string, mode: ProofMode | undefined): void {
+    assertVenueProofMode(venue, mode, this.#options);
   }
 
   async #sides(): Promise<{ n: Network; node: Node; solana: Solana }> {
@@ -681,7 +679,7 @@ export class Ledger {
     return this.#do(tradeNow ? "Private swap (trade now)" : "Private swap", async id => {
       const { node, n } = await this.#pinned();
       let s0 = await this.#shielded(node, n);
-      this.#requireProofVenue(n, "flowCurve", venueMode(s0.of.proofMode, s0.venueProofs, s0.of.account, "flowCurve"));
+      this.#requireProofVenue("flowCurve", venueMode(s0.of.proofMode, s0.venueProofs, s0.of.account, "flowCurve"));
       if (!n.flow) throw new Error("This network has no pinned flow epoch key and settlement keeper.");
       const needsKeeper = (s0.of.exit as { legs?: boolean } | null | undefined)?.legs === true;
       if (needsKeeper && !useKeeper) throw new Error("This vault requires a keeper. Choose keeper collection to share your order terms.");
@@ -1201,7 +1199,7 @@ export class Ledger {
   fund(contract: string, principal: bigint, bounty: bigint): Promise<Entry> {
     return this.#do("Paid into a contract", async () => {
       const { contract: c, n, venueProofs } = await this.#contract(contract);
-      this.#requireProofVenue(n, "bounty", venueMode(c.proofMode, venueProofs, contract));
+      this.#requireProofVenue("bounty", venueMode(c.proofMode, venueProofs, contract));
       const a = await this.#mine();
       const seq = await this.#update(a, principal + bounty, FEE, { fund: { contract } }, undefined,
         { kind: "bounty_fund", address_hex: contract, principal: new U64(principal), bounty: new U64(bounty), fee: new U64(FEE), from: words(await this.here()), from_new_commitment: words(PLAIN) });
@@ -1213,7 +1211,7 @@ export class Ledger {
   improve(contract: string, next: { circuit: string; cost: bigint; certificate: string }): Promise<Entry> {
     return this.#do("Offered a contract a circuit", async () => {
       const { contract: c, n, venueProofs } = await this.#contract(contract);
-      this.#requireProofVenue(n, "bounty", venueMode(c.proofMode, venueProofs, contract));
+      this.#requireProofVenue("bounty", venueMode(c.proofMode, venueProofs, contract));
       const a = await this.#mine();
       const saved = BigInt(c.cost) > next.cost ? BigInt(c.cost) - next.cost : 0n, whole = saved * BigInt(c.reward), prize = whole < BigInt(c.bounty) ? whole : BigInt(c.bounty);
       const action = { kind: "bounty_improve", address_hex: contract, next_circuit_code_hex: next.circuit, zolean_cert_hex: next.certificate, to: words(await this.here()), to_new_commitment: words(PLAIN) };
@@ -1415,7 +1413,7 @@ export class Ledger {
       const targetMode = book === null
         ? venueMode(m.clmm.proofMode, m.venueProofs, m.clmm.address, "clmm")
         : venueMode(targetVenue?.proofMode, m.venueProofs, book, "orderbook");
-      this.#requireProofVenue(n, book === null ? "clmm" : "orderbook", targetMode);
+      this.#requireProofVenue(book === null ? "clmm" : "orderbook", targetMode);
       if (limit !== undefined && (limit < 0n || limit >= (1n << (book === null ? 128n : 64n)))) throw new Error("Price limit outside the venue's range.");
       if (book && m.books.some(b => b.address === book && b.house === false)) {
         if (limit === undefined) throw new Error("Give a price limit for the offer.");
@@ -1525,7 +1523,7 @@ export class Ledger {
       let base = 0n;
       const prepare = async () => {
         const a = await this.#mine(), m = await this.#markets(node), d = m.darkLadder;
-        if (d) this.#requireProofVenue(n, "darkLadder", venueMode(d.proofMode, m.venueProofs, d.address, "darkLadder"));
+        if (d) this.#requireProofVenue("darkLadder", venueMode(d.proofMode, m.venueProofs, d.address, "darkLadder"));
         const q = await node.marketQuote<LadderClear & { current: DarkLadder }>({ venue: "dark_ladder", delta_lots: new U64(lots) });
         if (!d?.backed || q.current.address !== d.address || !q.certValid) throw new Error("This network has no price ladder that can trade.");
         // The signature is over these very amounts, so a ladder that moved since is not traded with.
@@ -1565,7 +1563,7 @@ export class Ledger {
       const { node, n, me, here } = await this.#pinned(), before = await node.state(), a = await this.#mine();
       const of = (signature: string) => ({ ...action, fee: new U64(FEE), salt: words(salt), payer: { account: { signer_pubkey_hex: me, signature_hex: signature } } });
       const salt = hex(crypto.getRandomValues(new Uint8Array(32))), q = check(await node.marketQuote<BearerQuote>({ venue: "bearer_trade", of: of("") }));
-      this.#requireProofVenue(n, "bearer", venueMode(undefined, before.venueProofs, q.home));
+      this.#requireProofVenue("bearer", venueMode(undefined, before.venueProofs, q.home));
       if (q.holder !== here || !q.keys.includes(here) || !q.keys.includes(q.home)) throw new Error("The node quoted this for another account.");
       const deltas = [{ asset: "0", delta: BigInt(q.lamports) }, { asset: q.asset, delta: BigInt(q.amount) }].filter(d => d.delta);
       if (BigInt(a.lamports) + BigInt(q.lamports) < 0n) throw new Error("Your public account has not enough SOL for this.");
@@ -1588,7 +1586,7 @@ export class Ledger {
       if (book ? book.takersOnly : m.ownBookProofMode !== "l1_proof") {
         throw new Error("This proof-settled order book is taker-only and does not accept resting maker quotes.");
       }
-      if (qty > 0n) this.#requireProofVenue(n, "orderbook", venueMode(book ? book.proofMode : m.ownBookProofMode, m.venueProofs, book?.address, "orderbook"));
+      if (qty > 0n) this.#requireProofVenue("orderbook", venueMode(book ? book.proofMode : m.ownBookProofMode, m.venueProofs, book?.address, "orderbook"));
       if (!book && !qty) throw new Error("You have no book with an offer.");
       const at = slot ?? (book ? book.slots.findIndex(s => s.maker === 0) : 0);
       const address = book ? book.address : (await node.marketQuote<{ address: string }>({ venue: "own_book", maker: here })).address;
@@ -1615,7 +1613,7 @@ export class Ledger {
       const { node, n, me, here } = await this.#pinned(), before = await node.state(), number = crypto.getRandomValues(new BigUint64Array(1))[0]!;
       const got = await this.#venue<{ range: string }>(node, async () => {
         const a = await this.#mine(), m = await this.#markets(node), { slot } = await node.next();
-        this.#requireProofVenue(n, "clmm", venueMode(m.clmm.proofMode, m.venueProofs, m.clmm.address, "clmm"));
+        this.#requireProofVenue("clmm", venueMode(m.clmm.proofMode, m.venueProofs, m.clmm.address, "clmm"));
         if (m.clmm.takersOnly) {
           throw new Error("This proof-settled concentrated pool is taker-only and does not accept new liquidity ranges.");
         }
@@ -1681,7 +1679,7 @@ export class Ledger {
   basket(sell: boolean, [first, last]: [number, number], limit: bigint, lots: bigint, note = false): Promise<Entry> {
     return this.#do(sell ? "Sale in the hall" : "Order in the hall", async () => {
       const { node, n, me } = await this.#pinned(), m0 = await this.#markets(node);
-      this.#requireProofVenue(n, "hall", venueMode(m0.hall.proofMode, m0.venueProofs, m0.hall.address, "hall"));
+      this.#requireProofVenue("hall", venueMode(m0.hall.proofMode, m0.venueProofs, m0.hall.address, "hall"));
       const of = await this.#hall(m0), before = await node.state();
       const from = sell ? m0.hall.market.goods.slice(first, last + 1).map(g => g.asset) : note ? [] : ["0"], fee = sell ? 0n : FEE;
       const salt = [...crypto.getRandomValues(new Uint8Array(24))].map(x => x.toString(16).padStart(2, "0")).join("");
@@ -1702,7 +1700,7 @@ export class Ledger {
   sealedBasket(sell: boolean, [first, last]: [number, number], limit: bigint, lots: bigint): Promise<Entry> {
     return this.#do(sell ? "Sealed sale in the hall" : "Sealed order in the hall", async () => {
       const { node, n } = await this.#pinned(), m0 = await this.#markets(node);
-      this.#requireProofVenue(n, "hall", venueMode(m0.hall.proofMode, m0.venueProofs, m0.hall.address, "hall"));
+      this.#requireProofVenue("hall", venueMode(m0.hall.proofMode, m0.venueProofs, m0.hall.address, "hall"));
       const of = await this.#hall(m0), before = await node.state(), { open: every, start } = of.hall;
       await this.#mine();
       // The accounts of all goods are looked up whatever the order is: the look-ups come right before it, and would tell the node its side and its bundle.
@@ -1781,10 +1779,10 @@ export class Ledger {
   // --- Claims ---
 
   /** A market of claims as a request names it, with everybody's notes, once the ledger's account at its address is under the key that these numbers make. */
-  async #claims(node: Node, address: string, guardFor?: Network): Promise<Record<string, unknown>> {
+  async #claims(node: Node, address: string, acts = false): Promise<Record<string, unknown>> {
     const markets = await this.#markets(node), m = markets.claims.find(c => c.of.address === address);
     if (!m) throw new Error("The node has no such market.");
-    if (guardFor) this.#requireProofVenue(guardFor, "claims", venueMode(m.proofMode, markets.venueProofs, address, "claims"));
+    if (acts) this.#requireProofVenue("claims", venueMode(m.proofMode, markets.venueProofs, address, "claims"));
     const { leaves, spent, records } = await node.marketQuote<Record<string, unknown>>({ venue: "claim_notes", address });
     const of = { ...m.of, leaves, spent, records }, there = await this.#account(address);
     this.#checkMarket(of, there);
@@ -1820,7 +1818,7 @@ export class Ledger {
     return this.#do(title, async () => {
       const { node, n, me } = await this.#pinned(), before = await node.state();
       const told = await this.#venue<{ lamports?: string } | null>(node, async () => {
-        const of = await this.#claims(node, address, checkVenueProof ? n : undefined), [nonce, { slot }] = await Promise.all([this.#nonce("0"), node.next()]);
+        const of = await this.#claims(node, address, checkVenueProof), [nonce, { slot }] = await Promise.all([this.#nonce("0"), node.next()]);
         const s = await this.wallet.approve(await ask(of, { nonce, slot })) as unknown as ClaimProofs;
         return { act: "claims", of: { market: words(address), ...make(s, me) } };
       }, signs ? () => this.#nonce("0") : undefined);
@@ -1833,7 +1831,7 @@ export class Ledger {
     return this.#do("Market opened", async () => {
       const { node, n } = await this.#pinned();
       // The node takes no act on a market there but a trade that its proof covers, and opening one is none.
-      if (n.proved === true && !this.#options.allowUnprovedVenues) throw new Error("This network settles by proofs, and they do not cover markets of claims yet, so none can be opened.");
+      if (!this.#options.allowUnprovedVenues) throw new Error("This network settles by proofs, and they do not cover markets of claims yet, so none can be opened.");
       const before = await node.state();
       const { address_hex } = await this.#venue<{ address_hex: string }>(node, async () => {
         const from = BigInt((await node.next()).slot) + ahead, { every, count, asks } = of.watch;
@@ -1992,7 +1990,7 @@ export class Ledger {
       const [info, s0] = await Promise.all([node.namesV2(), node.state()]);
       this.#checked(n, s0);
       if (!info.v2) throw new Error("This network has no directory v2 setup.");
-      this.#requireProofVenue(n, "directoryV2", venueMode(undefined, s0.venueProofs, info.key_hex, "directoryV2"));
+      this.#requireProofVenue("directoryV2", venueMode(undefined, s0.venueProofs, info.key_hex, "directoryV2"));
       const recordSeq = opts.recordSeq !== undefined ? BigInt(opts.recordSeq) : 1n;
       if (recordSeq < 1n) throw new Error("Directory v2 record sequence must be at least 1.");
       const global = mode === "global_handle" && recordSeq === 1n;
@@ -2057,7 +2055,7 @@ export class Ledger {
           refresh: async () => {
             const [latest, head] = await Promise.all([node.namesV2(), node.state()]);
             this.#checked(n, head);
-            this.#requireProofVenue(n, "directoryV2", venueMode(undefined, head.venueProofs, latest.key_hex, "directoryV2"));
+            this.#requireProofVenue("directoryV2", venueMode(undefined, head.venueProofs, latest.key_hex, "directoryV2"));
             if (!latest.v2 || latest.key_hex !== info.key_hex || latest.v2.scope !== info.v2?.scope ||
                 latest.v2.toprfKeyCommit !== info.v2?.toprfKeyCommit || BigInt(latest.v2.nextSlot) > BigInt(String(meta.slot)))
               throw new Error("The directory or registration slot changed. Review a fresh lease.");

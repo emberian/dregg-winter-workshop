@@ -211,7 +211,7 @@ export type ProofMode = "l1_proof" | "circuit_checked" | "unproved";
 export type VenueStatus = { proofMode?: ProofMode; l1Proved?: boolean };
 export type VenueSettlement = VenueStatus & { venue: string; address: string };
 export type L1ProofsStatus = { room: string; target?: string; log_inv_rate?: number; venues?: { venue: string; vk: string }[] };
-export type NodeStatus = { role?: string; build?: string; settled_by?: "proof" | "committee"; l1Proved?: boolean; l1_proofs?: L1ProofsStatus };
+export type NodeStatus = { role?: string; build?: string; settled_by?: "proof"; l1Proved?: boolean; l1_proofs?: L1ProofsStatus };
 
 export type NodeState = { l1Proved?: boolean; flowBuyLotFee?: string | null; venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string; /** What the pool keeps, in parts of 10,000. */ feeParts: string }) | null; window: { intent: string; until: string; crowd?: "private" | "trade_now" | "public_maker"; shut?: string }[]; /** Nullifiers of unspent notes that were in an opened sum: no order of one is taken again. */ openedNotes?: string[]; cleared: Cleared | null; contracts?: Contract[]; provenContracts?: ProvenContract[]; cells?: Evolving[]; agents?: Agent[] };
 /** The last batch of private swaps as everybody sees it: one order to the pool, one rate, how many were filled, and the intents that were not. */

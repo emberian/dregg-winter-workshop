@@ -61,14 +61,12 @@ test("readNetwork and Wallet.connect preserve L1 proof settlement status and rej
   const provedNet = networkOf({ ...base, settledBy: "proof", l1Proved: true, l1_proofs: { room: "venues", target: "Standard128", log_inv_rate: 2, venues: [{ venue: "DarkLadder", vk: h(32) }] } });
   assert.equal(provedNet.proved, true);
   assert.deepEqual(provedNet.l1Proofs, { room: "venues", target: "Standard128", log_inv_rate: 2, venues: [{ venue: "DarkLadder", vk: h(32) }] });
-  const committeeNet = networkOf({ ...base, settledBy: "committee", l1Proved: false });
-  assert.equal(committeeNet.proved, false);
-  assert.equal(committeeNet.l1Proofs, undefined);
   for (const bad of [
     { proved: "yes" },
     { l1Proved: 1 },
     { settledBy: "magic" },
-    { proved: true, settledBy: "committee" },
+    { settledBy: "committee" },
+    { l1Proved: false },
     { l1Proved: false, settledBy: "proof" },
     { settled_by: "proof", settledBy: "committee" },
     { proved: false, l1_proofs: { room: "venues" } },

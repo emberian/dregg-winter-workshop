@@ -617,13 +617,13 @@ test("a name in a sealed envelope whose answer was lost is sealed to no second t
 });
 
 test("an act on a venue with rights is sent only where the wallet signed what the node reads", async () => {
-  const VENUE = "44".repeat(32), CELL = "66".repeat(32), net = { batches: 4, exits: {} }, { wallet, ledger } = played(net), sent = [], asked = [];
+  const VENUE = "44".repeat(32), CELL = "66".repeat(32), venueProofs = [{ venue: "scoringDealer", address: VENUE, proofMode: "l1_proof" }], net = { batches: 4, exits: {}, state: { venueProofs } }, { wallet, ledger } = played(net), sent = [], asked = [];
   const quote = { home: VENUE, slot: "5", message_hex: h(50), tx: h(32), holder: HERE, keys: [HERE, VENUE, CELL], lamports: "-108750", asset: "7", amount: "0", rights: [{ kind: "3", asset: "9", change: "2", balance: "0" }] };
   const node = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     const { pathname } = new URL(url), say = ok => new Response(JSON.stringify({ ok }));
     if (pathname === "/markets/quote") { asked.push(JSON.parse(init.body)); return say(quote); }
-    if (pathname === "/market") { sent.push(JSON.parse(init.body)); net.state = { slot: "10" }; return say({ home: VENUE }); }
+    if (pathname === "/market") { sent.push(JSON.parse(init.body)); net.state = { slot: "10", venueProofs }; return say({ home: VENUE }); }
     if (pathname === "/next") return say({ seq: "4", slot: "9" });
     return node(url, init);
   };
@@ -640,23 +640,22 @@ test("an act on a venue with rights is sent only where the wallet signed what th
   quote.lamports = "-9000001"; await assert.rejects(act(), /not enough SOL/); quote.lamports = "-108750";
   quote.holder = PAID; await assert.rejects(act(), /another account/);
   assert.equal(sent.length, 1);
-
+  // Nor is it signed for a venue that no proof covers, whether the node says so or says nothing.
+  quote.holder = HERE; leg = undefined;
+  for (const says of [[{ ...venueProofs[0], proofMode: "circuit_checked" }], undefined]) { net.state = { venueProofs: says }; await assert.rejects(act(), /Refusing to submit to bearer/); }
+  assert.deepEqual([leg, sent.length], [undefined, 1]);
 });
 
 test("on a proof-settled network, Ledger refuses value-moving acts to unproved or legacy indicative_only venues before signing", async () => {
   // Pure policy checks
-  assertVenueProofMode({ proved: true }, "cpmm", "l1_proof");
-  assertVenueProofMode({ proved: false }, "clmm", "circuit_checked");
-  assertVenueProofMode({ proved: false }, "clmm", undefined);
+  assertVenueProofMode("cpmm", "l1_proof");
   // What a proof-settled network with custody reports of its private notes, whose spends its node refuses.
-  assert.throws(() => assertVenueProofMode({ proved: true }, "flowCurve", "circuit_checked"), /Refusing to submit to flowCurve/);
-  assert.throws(() => assertVenueProofMode({ proved: true }, "clmm", undefined), /does not report how it settles/);
-  assertVenueProofMode({ proved: false }, "hall", "unproved");
-  assertVenueProofMode({ proved: undefined }, "hall", "unproved");
-  assertVenueProofMode({ proved: true }, "hall", "unproved", { allowUnprovedVenues: true });
-  assert.throws(() => assertVenueProofMode({ proved: true }, "hall", "unproved"), /Refusing to submit to hall/);
-  assert.throws(() => assertVenueProofMode({ proved: true }, "hall", "committee_checked"), /Refusing to submit to hall/);
-  assert.throws(() => assertVenueProofMode({ proved: true }, "rootBook", "indicative_only"), /Refusing to submit to rootBook/);
+  assert.throws(() => assertVenueProofMode("flowCurve", "circuit_checked"), /Refusing to submit to flowCurve/);
+  assert.throws(() => assertVenueProofMode("clmm", undefined), /does not report how it settles/);
+  assertVenueProofMode("hall", "unproved", { allowUnprovedVenues: true });
+  assert.throws(() => assertVenueProofMode("hall", "unproved"), /Refusing to submit to hall/);
+  assert.throws(() => assertVenueProofMode("hall", "committee_checked"), /Refusing to submit to hall/);
+  assert.throws(() => assertVenueProofMode("rootBook", "indicative_only"), /Refusing to submit to rootBook/);
 
   const hallAddr = h(32), clmmAddr = "44".repeat(32), bookAddr = "55".repeat(32), ladderAddr = "66".repeat(32), contractAddr = "77".repeat(32), poolAddr = "88".repeat(32);
   const baseMarkets = (modes) => ({
