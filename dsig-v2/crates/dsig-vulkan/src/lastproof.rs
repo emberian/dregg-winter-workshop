@@ -329,23 +329,6 @@ impl LastTree<'_> {
             .run_with(&[Step::Download(&out, 0, out.size())], |b| copy_bytes_to_u32s(b[0]))
     }
 
-    /// The 32 blocks per row, each dotted with 64 six-coordinate powers.
-    pub fn blocks_at(&self, weights: &[u32]) -> Result<Vec<u32>, Error> {
-        if !self.digits || weights.len() != 64 * 6 || self.log < 5 {
-            return Err(Error::Shape("last-proof block weights".into()));
-        }
-        canonical(weights)?;
-        let count = 1usize << self.log;
-        let w = alloc(self.dev, weights.len() * 4)?;
-        let out = alloc(self.dev, count * 24)?;
-        let steps = [
-            Step::Upload(&w, u32s_as_bytes(weights)),
-            dispatch(Kernel::LastSum, vec![&self.input, &w, &out], [4, count, 32, 0, 0, 0, 0, 0], count),
-            Step::Download(&out, 0, out.size()),
-        ];
-        self.dev.run_with(&steps, |b| copy_bytes_to_u32s(b[0]))
-    }
-
     // Evaluate only the requested rows and the few leaves below their
     // resident ancestors. Each group is in natural index order.
     fn evaluate(&self, read: &[usize]) -> Result<Buffer, Error> {

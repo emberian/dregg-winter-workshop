@@ -62,14 +62,5 @@ void main() {
         for(uint j=start;j<start+pc.terms;++j)
             s+=uint64_t(digit(j*pc.width+col))*w[j*6u+limb];
         dst[i]=uint(s%P);
-    } else {
-        // Every block at beta. The output has six consecutive coordinates.
-        uint64_t sums[6];
-        for (uint k=0u;k<6u;++k) sums[k]=0;
-        for (uint j=0u;j<64u;++j) {
-            uint64_t v=digit(32u*j+i%32u+2048u*(i/32u));
-            for (uint k=0u;k<6u;++k) sums[k]+=v*w[j*6u+k];
-        }
-        for (uint k=0u;k<6u;++k) dst[6u*i+k]=uint(sums[k]%P);
     }
 }

@@ -32,12 +32,6 @@ impl Tree for Gpu<'_> {
         Ok((0..2048).map(|i| E(std::array::from_fn(|j| sums[j * 2048 + i]))).collect())
     }
 
-    fn blocks(&self, table: &[u8], betas: &[E]) -> Result<Vec<E>, Error> {
-        // Computing blocks_at directly from host RAM avoids a 192 MiB PCIe readback
-        // and leaves the words cache-warm for the rows and reads checks.
-        Ok(super::blocks_at(table, betas))
-    }
-
     fn cell_table(&self, _: &[u8], _: &[E], tau: &[E], first: &[E], mut bind: impl FnMut([E; 5]) -> E) -> Result<Vec<E>, Error> {
         use crate::{lanes::factor, prover::eq_table};
         let scaled = |point: &[E]| -> Vec<u32> { eq_table(point).into_iter().flat_map(|e| factor(e).0).collect() };

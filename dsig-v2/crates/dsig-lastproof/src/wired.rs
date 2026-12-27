@@ -253,7 +253,9 @@ fn prove_with<T: Tree>(
     let b128 = b64 * b64;
     let at_beta = AtBeta { b128, b256: b128 * b128, modulus: b64 + betas[4] + betas[3] + betas[1] + E::ONE };
     let comb = |x: [E; 3]| at_beta.comb(x[0], x[1], x[2]);
-    let words = tree.blocks(table, &betas[..64])?;
+    // From the table in host memory on either prover: read back from the device they are 192 MiB at k = 18, which took longer
+    // than making them here, and here they leave the words in cache for the rows' and the reads' checks.
+    let words = blocks_at(table, &betas[..64]);
     clock.part(" the words at beta");
     // Twice the carries: the weight of each of a row's blocks 6 to 25.
     let mut carry = [E::ZERO; 32];
