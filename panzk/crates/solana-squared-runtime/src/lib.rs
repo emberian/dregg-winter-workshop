@@ -91,6 +91,7 @@ pub mod onion;
 pub mod outcomes;
 pub mod peers;
 pub mod prove;
+pub mod message_cli;
 pub mod program_cli;
 mod programs;
 pub use solana_squared_prover_market::prover_market;

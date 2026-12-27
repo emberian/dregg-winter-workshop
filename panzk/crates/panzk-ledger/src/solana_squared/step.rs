@@ -316,6 +316,10 @@ impl Batch {
     }
 
     /// The claims so far, in order: what [`claims::discharge`] will ask a proof of each of.
+    pub fn deposits(&self) -> &[Crossing] {
+        &self.deposits
+    }
+
     pub fn exits(&self) -> &[Crossing] {
         &self.exits
     }

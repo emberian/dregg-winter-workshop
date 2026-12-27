@@ -91,6 +91,43 @@ About 11,000 units. The payer lends about 0.0009 SOL of rent for the record, and
 * Two deposits can meet at one index. One fails with nothing taken: read the index again and send again.
 * Always give the last 32 bytes. Without them a refund goes to the address that the deposit was for, and nobody has a Solana key for an account under one-time keys: those lamports are lost.
 
+## Run programs on a network of your own
+
+A network whose vault takes the *custody span* proof runs Solana programs and proves to Solana what they did. No public network does ([why](#what-can-stop-it)). The older vault has Solana run each message again, which costs Solana's units for every run.
+
+```
+export SOLANA_SQUARED_BATCH_CIRCUIT=$(cat dsig-v2/crates/dsig-lastproof/artifacts/last_proof_span.name)
+export SOLANA_SQUARED_LAST_PROOF_SO=dsig-v2/crates/dsig-lastproof/artifacts/last_proof_span.so
+solana-squared keygen --out-dir net --no-pool --tickets 0 --ticket-bits 0 --relays 0 \
+  --solana-program <address>=counter.so --solana-program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA=spl_token.so \
+  --program-account <counter>=<address>:counter.bin
+solana-squared localnet up --dir net --program vault_node.so
+```
+
+The nodes are built with the feature `last-proof`. `--program-account` puts an account of a program into the ledger's first state, with the bytes of a file and without lamports: deposit what it needs.
+
+**Send a message.** It goes into the vault's queue, in a transaction that its signer signs on Solana. The nodes take no signed message by HTTP (`POST /submit` with `message` is refused there).
+
+```
+solana-squared message call --network net/network.toml --key-file me.key --program <address> --account <counter>:w --account me:s --data 07 --wait 900
+```
+
+It asks a node first what the message would do, sends it, and follows its entry. The same over HTTP:
+
+| | |
+|---|---|
+| `POST /messages/check` with `{"message_hex", "lamports"}` | The units, the fee and the accounts after it, if it were the next entry; or why no batch could take it. Changes nothing |
+| `GET /messages/<entry>` | `waiting`, `in a batch` or `settled`, and how far the queue is taken in and settled |
+| `GET /light/account/<address in hex>` | The account with its data (`data_hex`, `owner_hex`, `number`) and the path from the certified root to its digest |
+
+**What happens to it.** The maker of the batch runs it, and so does every member of the committee before it signs. A prover gets the message and the accounts as they were. It takes the programs from its own manifest, runs the message again, and stops if that is not what the batch says. It proves the batch and the runs, closes the batch's claims with the proofs of the runs, and makes the last proof, which the vault's verifier checks. A prover that ends in the middle leaves nothing behind: when it has said nothing for the time of its lease, the job goes to the next that asks.
+
+**What runs today** is what has a proof: one instruction for one program of the network, of sBPF version 0 or 3, with one signer, in a run that ends well, calls no other program and fits the room of its proof. `/messages/check` says so of a message before it is sent.
+
+### What can stop it
+
+**A message that does not run holds the queue.** The ledger can give an entry back only with what shows that it does not run, and no proof takes that in yet. So no batch takes such an entry, those behind it wait, and past the vault's window nobody can settle until the vault is frozen and everybody leaves. Anybody who can pay for a transaction can send one. `/messages/check` keeps an honest sender from it, and `unprovable` in the sequencer's `/status` names the entry and the reason. This is why it is for a Solana of your own.
+
 ## Before you send anything but SOL
 
 **Do not send a program account to the default proof network.** The ledger runs no program that could use it. The batch that takes the entry gives the account back, and anybody can then land it on Solana (`LAND`) and, for a token account, fetch its tokens (`FETCH_TOKEN`). The nodes and the vault program change together for this: an older vault program refuses a batch that gives an account back, so nodes that do so over it settle nothing from the first account that somebody sends. A network that runs the older nodes and program holds the account until the vault is frozen. Check the network's manifest and its return path before sending anything but SOL.
@@ -140,8 +177,8 @@ Your program has to be:
 
 An account may have 10,048 bytes at most when it crosses. `dsig-v2/crates/solana-crossing/src/lib.rs` has the whole contract, and `crossing-counter-sbf` is the smallest program that keeps it.
 
-The default `l1-proof` network rejects guest programs supplied with `keygen --solana-program`. The examples here describe the crossing protocol. No public network runs guest Solana programs today.
+The examples here describe the crossing protocol, which the older vault has. A network [that runs programs](#run-programs-on-a-network-of-your-own) has the other vault, and there an account of a program does not cross: the ledger begins with it.
 
-**Tokens cannot be used below on any proof network yet.** `keygen --solana-program` loads sBPF versions 0 through 3, including the version 0 token program, but `l1-proof` still refuses deployed programs until the network's pinned proof tree carries the registered sBPF execution key. The crossing of token accounts is written and tested without a node. And where Solana runs a batch again, a program below cannot invoke the token program: only a message's own instructions move tokens, so an exchange that pays out by a call would not settle.
+**Tokens do not cross to a proof network yet.** The crossing of token accounts is written and tested without a node. And where Solana runs a batch again, a program below cannot invoke the token program: only a message's own instructions move tokens, so an exchange that pays out by a call would not settle.
 
 The counter and the caller above are run by the tests, which lay their accounts and the vault program's address into a chain of their own (`crossing-counter-sbf` has that address compiled in, and the caller has no instruction that makes its own account).

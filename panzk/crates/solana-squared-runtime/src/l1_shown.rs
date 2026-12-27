@@ -231,6 +231,9 @@ impl Shown {
         if claims.len() != proofs.len() {
             return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
         }
+        if env.proves_claims() {
+            return Ok(None);
+        }
         let inside = crate::core::taken_in(proofs).collect::<Vec<_>>();
         for group in crate::core::inside(&inside)? {
             if let crate::core::Inside::Issue(at, issue) = group {

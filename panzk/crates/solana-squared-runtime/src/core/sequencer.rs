@@ -4349,7 +4349,7 @@ impl Sequencer {
             let mut parts = vec![];
             for (&n, q) in self.behind.range(first..).take(1 << limit) {
                 let Some(s) = q.settles else { break };
-                if n != first + parts.len() as u64 || q.cert.is_none() || !q.a.batch.claims().is_empty()
+                if n != first + parts.len() as u64 || q.cert.is_none() || !c.env.proves_claims() && !q.a.batch.claims().is_empty()
                     || q.until_ms.is_some_and(|at| at > c.now_ms) { break }
                 parts.push(quorum_seat::Part::of(s, &q.a)?);
             }
@@ -4359,7 +4359,7 @@ impl Sequencer {
                 // Use the installed room and the exact relocated advice,
                 // including every action and both crossing lists.
                 let batches = self.behind.range(first..=j.last).map(|(_, q)| &q.a.batch);
-                if super::custody::fits(batches) {
+                if super::custody::fits(&c.manifest, batches) {
                     self.joint = Some(j);
                     break;
                 }

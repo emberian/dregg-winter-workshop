@@ -87,7 +87,7 @@ use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Consolidation, FlowB
 use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, consolidate_binding, exit_binding, flow_order_binding_of, flow_order_digest, flow_self_settle_binding, renew_binding};
 use panzk_zkvm::solana_squared::slot_encrypt::{SealedPayload, SingleUseTicketEnvelope, TicketSlab};
 use panzk_zkvm::solana_squared::step::child::Code;
-use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped_in_draft, vk_of};
+use panzk_zkvm::solana_squared::step::claims::{Claim, EvItem, key_of, solana_run, stripped_in_draft, vk_of};
 #[cfg(test)]
 use panzk_zkvm::solana_squared::step::claims::stripped;
 use panzk_zkvm::solana_squared::step::l1::ROOMS;
@@ -148,6 +148,7 @@ const UNREAD: &str = "the batch proof cannot settle this action. Use provedPool 
 const NO_PROVED_POOL: &str = "this network settles by proofs and has no pool whose orders the proof of a batch takes in: its pool takes the orders of private notes alone, and there are no other markets";
 /// Said of a private order on a custody vault: the proof of its batches leaves no claim, and its book has no lane that checks a spend of private notes.
 const NOTES_UNSHOWN: &str = "this network settles by a proof that does not read private notes, so an order of one could never settle: nothing of it was taken";
+const POST_IT: &str = "this network runs the messages of its vault's inbox, where Solana checks who signs: put it there (`solana-squared message call`, docs/guide/solana-programs.md)";
 pub(crate) const CUSTODY_CLAIM: &str = "the custody prover has no closed witness for this claim";
 /// A claim needs an accompanying proof.
 pub const CLAIMLESS: &str = "no proof can discharge this action's claims";
@@ -225,6 +226,8 @@ pub struct Env {
     pub proved: bool,
     /// This room proves the closed batch itself. A separate L1 claim check cannot discharge a claim in it.
     pub(crate) custody_room: bool,
+    /// Whether the last proof takes in the runs of Solana programs ([`crate::core::executions`]).
+    proves_runs: bool,
     /// Whether L1 takes a batch that draws the ledger's fees ([`Self::draws`]): a proof's room has to have a draw slot (including custody vaults via `custody_room::ROOM`), and L1's own run knows no such item.
     drawable: bool,
     /// What a ledger inside this one, or inside one of those, is of; `None` where the vault takes no roots.
@@ -434,6 +437,7 @@ impl Env {
             claimless: true,
             proved: true,
             custody_room: m.execution.custody_room(),
+            proves_runs: m.execution.custody_span() && !m.programs.is_empty(),
             most_claims: crate::l1_shown::MOST_OF_CLAIMS,
             slot_ms: m.slot_len.saturating_mul(400),
             // Custody vaults always register `custody_room::ROOM` as their primary circuit (`core::custody::choose`, pinned by `last_proof.name` at genesis) and draw through its `draws: 1` slot; step-room vaults draw through `ROOMS`.
@@ -444,7 +448,9 @@ impl Env {
                     let step = if name == mosaic::ROOM { "open" } else { name };
                     let step_draws = ROOMS.iter().any(|(r, rm)| *r == step && rm.draws > 0);
                     let custody_draws = panzk_zkvm::solana_squared::step::closed::custody_room::ROOM.actions.draws > 0;
-                    if m.execution.custody_room() {
+                    if m.execution.custody_span() {
+                        ROOMS.iter().any(|(r, rm)| *r == crate::core::SPAN_ROOM && rm.draws > 0)
+                    } else if m.execution.custody_room() {
                         custody_draws
                     } else if m.proof_programs().is_some() {
                         custody_draws && step_draws
@@ -614,7 +620,13 @@ impl Env {
 
     /// The node currently builds this room's closed batch with no claim witnesses.
     fn custody_claims(&self, claims: &[Claim]) -> Result<(), String> {
-        if self.custody_room && !claims.is_empty() { Err(CUSTODY_CLAIM.into()) } else { Ok(()) }
+        let proved = |c: &Claim| self.proves_runs && matches!(c, Claim::Evidence { items, .. } if items.first() == Some(&EvItem::Posted));
+        if self.custody_room && !claims.iter().all(proved) { Err(CUSTODY_CLAIM.into()) } else { Ok(()) }
+    }
+
+    /// Whether all claims of this ledger's batches are inside its last proof, which leaves L1 none to be shown.
+    pub(crate) fn proves_claims(&self) -> bool {
+        self.proves_runs
     }
 
     /// Whether L1 can be shown the claims `claims`, where it takes nobody's word for them.
@@ -1981,7 +1993,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: crate::config::held(&m.genesis_accounts)?, children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -2114,7 +2126,7 @@ impl DeskState {
     }
 
     /// The Solana account at `k`, where `ledger` is the one this state goes with: `None` where nothing is.
-    fn image(&self, ledger: &Ledger, k: &[u8; 32]) -> Result<Option<AccountInfoSnapshot>, String> {
+    pub(crate) fn image(&self, ledger: &Ledger, k: &[u8; 32]) -> Result<Option<AccountInfoSnapshot>, String> {
         let of = |lamports, owner, data| Some(AccountInfoSnapshot { pubkey: *k, lamports, owner, executable: false, data });
         match ledger.get(&key_of(k)) {
             None => Ok(None),
@@ -3350,6 +3362,16 @@ impl Work {
         Ok(())
     }
 
+    /// Whether the run that was just made has a proof. A batch with one that has none would never settle.
+    fn has_proof(&self, env: &Env) -> Result<(), String> {
+        // Who makes a certified batch again has it that this was asked.
+        if !env.proves_runs || env.is_told() {
+            return Ok(());
+        }
+        let (Some(Some(Proof::Solana(p))), Some(chain)) = (self.proofs.last(), env.solana.as_ref()) else { return Err("a run without what shows it".into()) };
+        crate::core::executions::provable(chain, p, self.slot()).map_err(|e| format!("nobody can prove this run: {e}"))
+    }
+
     /// What shows that the call of `lamports` for `to` with this message does not run here; `None` where it does.
     fn stays_out(&self, env: &Env, to: &Root, lamports: u64, message: &[u8]) -> Option<StuckProof> {
         let ledger = self.batch.ledger();
@@ -3375,12 +3397,20 @@ impl Work {
         }
         match d.kind {
             CALL => {
-                if message_salt(brings) != d.what {
+                let salt = if env.proves_runs { dsig_solana_wire::claim_run::dg(&dsig_solana_wire::bridge_vault::inbox_payload_hash_v3(&HostKeccak256, brings)) } else { message_salt(brings) };
+                if salt != d.what {
                     return Err("another message than the entry's".into());
                 }
                 let paid = Some((address_of(&to), d.amount));
-                let run = |env: &Env, w: &mut Work| w.message(env, brings, vec![], paid, |b, t| b.call(to, d.amount, back, t));
+                let run = |env: &Env, w: &mut Work| {
+                    w.message(env, brings, vec![], paid, |b, t| b.call(to, d.amount, back, &Transaction { salt, ..t.clone() }))?;
+                    w.has_proof(env)
+                };
                 if let Err(e) = tried(env, self, run) {
+                    if env.proves_runs {
+                        // Giving it back leaves a claim that no proof takes in yet, and a batch with one would never settle.
+                        return Err(format!("entry {index} is a message that has no proof here, and the queue waits behind it: {e}"));
+                    }
                     let p = self.stays_out(env, &to, d.amount, brings).ok_or_else(|| format!("entry {index} runs on L1 and not here: {e}"))?;
                     self.batch.bounce(to, d.amount, back, d.what).map_err(why)?;
                     self.proofs.push(Some(Proof::Stuck(Box::new(p))));
@@ -4428,6 +4458,7 @@ impl Work {
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
             MempoolAction::AgentMove { address_hex, what, number, with } => self.agent(env, key_of(&decode_hex_exact("address_hex", address_hex)?), what, *number, with.as_ref()),
+            MempoolAction::Message { .. } if env.proves_runs => Err(POST_IT.into()),
             MempoolAction::Message { message_hex, signatures_hex } => {
                 let signatures = signatures_hex.iter().map(|s| decode_hex_exact("a signature", s)).collect::<Result<_, _>>()?;
                 self.message(env, &unhex("a message", message_hex)?, signatures, None, |b, t| b.transaction(t))?;
@@ -6971,7 +7002,7 @@ impl Assembled {
             return Err("batch does not consume the next inbox prefix".into());
         }
         for (seq, deposit) in (self.inbox..).zip(&self.deposits) {
-            if l1.inbox_record(seq)?.wire().to_entry()?.of != *deposit {
+            if l1.inbox_record(seq)?.wire_in(head.allow_forced_public_tx).to_entry()?.of != *deposit {
                 return Err(format!("entry {seq} differs from the posted inbox record"));
             }
         }

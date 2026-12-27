@@ -169,6 +169,11 @@ pub(super) fn check_execution(chain: &Chain, tx: &Root, slot: u64, fee: u64, ite
     }
     let (of, writes) = read_message(chain, &p.message, &calls.iter().map(|c| c.0).collect::<Vec<_>>())?;
     let of = match posted {
+        // The two queues name one ordered message by two digests of all its bytes. Which queue a ledger has, its vault says: the entry's crossing carries this salt.
+        None if of != *tx && items.first() == Some(&EvItem::Posted) && calls.is_empty() => {
+            let salt = dsig_solana_wire::claim_run::dg(&dsig_solana_wire::bridge_vault::inbox_payload_hash_v3(&dsig_solana_wire::keccak::HostKeccak256, &p.message));
+            tx_of(&salt, &exit_roots(&exits_of(&p.message)?), writes.iter().map(solana_key).map(|k| short(&k)))
+        }
         None => of,
         Some(salt) if items.first() == Some(&EvItem::Posted) && calls.is_empty() =>
             tx_of(&salt, &exit_roots(&exits_of(&p.message)?), writes.iter().map(solana_key).map(|k| short(&k))),

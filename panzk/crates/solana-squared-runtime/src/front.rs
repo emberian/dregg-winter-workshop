@@ -286,6 +286,7 @@ pub fn looks(path: &str) -> bool {
         || tail("/agents/brain/").is_some_and(|k| k.len() == 100 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/agents/beacon/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || tail("/ledger/").is_some_and(|p| p.split('/').count() <= dsig_solana_wire::wind_out::MAX_WAY && p.split('/').all(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit())))
+        || tail("/messages/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || tail("/child/").is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
         || tail("/layers/trips/").or(tail("/layers/swaps/")).is_some_and(named)
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
@@ -325,7 +326,7 @@ pub fn takes(path: &str) -> bool {
     if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
     if is_v2_ask(path) { return true; }
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/messages/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -405,7 +406,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | "/messages/check" | PORT | PROVE => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         // Signed records only. No seat RPC or network setup through the browser's directory route.
         "/names/v2/submit" => {

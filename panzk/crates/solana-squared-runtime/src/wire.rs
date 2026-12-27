@@ -2869,6 +2869,9 @@ pub enum ProverJob {
         statement: Vec<u8>,
         #[serde(with = "packed_words")]
         arena: Vec<u64>,
+        /// Where the last proof takes in the batches' own proofs: what those are made of. Then there is no arena, for it is made of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span: Option<crate::core::executions::Span>,
     },
     OffchainStepBatch {
         job_id: u64,
@@ -3124,6 +3127,10 @@ pub enum RpcRequest {
     },
     /// Fetch verified `step::settle::LightProof` (handoffs + header + committee cert + 144 B ZODA sample + Merkle `Opening`) for `account_key`.
     GetAccountLightProof { account_key: Root },
+    /// `POST /messages/check`: what a message for a program would do if it were the next entry of the vault's queue, or why no batch could take it in.
+    CheckMessage { message_hex: String, #[serde(default)] lamports: u64 },
+    /// `GET /messages/<entry>`: whether an entry of the vault's queue waits, is in a batch, or is settled.
+    GetMessage { entry: u64 },
     /// A VK account in the last ledger whose root the vault accepted.
     GetProgram { account_key: Root, tx: Option<Root> },
     /// `GET /child/<number>`: a child of this ledger with all of its state ([`crate::child::Kept::told`]).

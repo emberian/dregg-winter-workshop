@@ -35,6 +35,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /sync/root`, `/sync/tags/<number>`, `/sync/fmd/<n>/<number>`, `/sync/buckets/root`, `/sync/buckets/table/<number>` | yes | Split-key FMD archive root and committee certificate, compact FMD tag stream, per-mirror masked candidate bitset, and fixed-width nullifier-bucket table pin and snapshot ([private note sync](private-note-sync.md)) |
 | `POST /sync/vpir/<number>`, `/sync/buckets/vpir/<number>` | yes | Active four-probe `StreamReinsPire` `vPIR` reads over certified payment records and fixed-width nullifier-bucket rows |
 | `GET /v1/oblivious/l1-snapshot` | yes | The vault on Solana for a wallet that does not ask Solana itself, the same for everybody: `vault_hex`, `settled`, the `records` of what the batches from `from` on pay, and `light_hex`, the certified header of the last settled batch, by which the vault is [checked](privacy.md#solana-asked-by-the-node) |
+| `GET /messages/<entry>` | yes | Whether an entry of the vault's queue is `waiting`, `in a batch` or `settled` ([Solana programs](solana-programs.md#run-programs-on-a-network-of-your-own)) |
 | `GET /programs/<64 hex>` | yes | [Settled account](#registered-programs) at a 32-byte hex address. Add `?tx=<digest>` to check a call. |
 | `GET /evm` | yes | [Earlier EVM accounts](#evm-accounts), state roots and admitted circuit digests |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
@@ -133,6 +134,7 @@ One JSON object a message, by its `event`:
 | `POST /praod/prepare` | yes | Prepare an unsigned proof of funding or release for an exact payment floor. Send `opening`, `address`, `owner`, `nonce`, `slot`, `principal`, `bounty`, `pay`, `first`. Use integer lamports and zero the unused amounts. Limit 8 KiB. Returns the salt, movement, new commitment, opening and program proof for the wallet to pair with its own one-time leg at `/improve`. |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
+| `POST /messages/check` | yes | What a message for a Solana program of the ledger would do, before it is sent ([Solana programs](solana-programs.md#run-programs-on-a-network-of-your-own)) |
 | `POST /programs/deploy`, `/programs/call` | yes | Signed [program registration and execution](#registered-programs) |
 | `POST /evm/create`, `/evm/step` | yes | Signed [EVM circuit registration and execution](#evm-accounts) |
 | `POST /custody/port`, `/custody/port/prove` | yes | A turn of [a wallet of three devices](#a-wallet-of-three-devices) with its proof, and the proof of a turn that the devices signed |
