@@ -10,9 +10,9 @@
 //!
 //! Publish [Public::digest] by the same agreement that installs the epoch keys. A receipt attests
 //! to a local check. It does not prove honest construction of a seat's slot rows. An opening fault
-//! identifies the signed packet and the observing seat, not public evidence for slashing. Abort on
-//! disagreement or missing messages and start a new attempt. Only the selected old quorum and all
-//! new seats need participate. The old epoch stays usable until the caller installs the new one.
+//! identifies the signed packet and the observing seat, not public evidence for slashing. All selected
+//! dealers must post. A new seat without a receipt gets no opening authority. Agree on the same
+//! receipt set before pinning the digest. The old epoch stays usable until the caller installs the new one.
 //! FLOWSEC3 seats support ordinary, slot-proved and quorum-folded decryption. They use this
 //! protocol for later epochs. They carry neither legacy dealer backups nor the optional
 //! two-tier context escrow. A legacy key without a pinned public polynomial needs a fresh deal.
@@ -1249,9 +1249,9 @@ fn ordered<'a>(messages: &'a [Vec<u8>], tag: &[u8; 8], round: Hash, expected: &[
             return Err(if previous == packet { Fault::Duplicate(seat) } else { Fault::Equivocation(seat) });
         }
     }
-    for &d in expected {
-        if !found.contains_key(&d) {
-            return Err(if tag == DEAL { Fault::MissingDealer(d) } else { Fault::MissingReceipt(d) });
+    if tag == DEAL {
+        for &d in expected {
+            if !found.contains_key(&d) { return Err(Fault::MissingDealer(d)); }
         }
     }
     Ok(found)
@@ -2227,50 +2227,22 @@ impl Transcript<'_> {
         Ok((Public { instance: plan.instance, epoch: plan.epoch, transcript: self.id, key, checks, polynomial }, active))
     }
 
-    /// No installation until every new operator has signed the same ordered deal transcript.
+    /// Install with at most floor((n-1)/3) missing receipts, subject also to the
+    /// actual sharing threshold. Preserve the strict transcript checks on every
+    /// supplied receipt. PublicBoard handles exclusion of inconsistent signers.
     pub fn finish(&self, receipts: &[Vec<u8>]) -> Result<Public, Fault> {
-        let plan = self.plan;
-        let n = plan.recipients();
-        let seats = (0..n as u16).collect::<Vec<_>>();
-        let packets = ordered(receipts, ACK, self.id, &seats, |i| plan.members[i as usize].identity)?;
-        let expected_len = 160
-            + if plan.needs_verify_share { POLY } else { 0 }
-            + if !plan.use_prss { POLY } else { 0 };
-        let mut keys = Vec::with_capacity(n);
-        let mut seat_pubkeys = Vec::with_capacity(n);
-        let mut test_shares = Vec::with_capacity(if plan.needs_verify_share { n } else { 0 });
-        let mut pad_checks = Vec::with_capacity(if !plan.use_prss { n } else { 0 });
-        for (i, mut packet) in packets {
-            if packet.len() != expected_len { return Err(Fault::Disagreement(i)); }
-            packet = &packet[32..];
-            let public = take(&mut packet)?;
-            let root = take(&mut packet)?;
-            let pop_sig = take::<64>(&mut packet)?;
-            let Ok(vk) = VerifyingKey::from_bytes(&public) else { return Err(Fault::Disagreement(i)); };
-            if vk.is_weak()
-                || root == [0; 32]
-                || seat_pubkeys.contains(&public)
-                || vk.verify_strict(&seat_pop_msg(&self.id, i, &public, &root), &Signature::from_bytes(&pop_sig)).is_err()
-            {
-                return Err(Fault::Disagreement(i));
-            }
-            if plan.needs_verify_share {
-                let ts = poly_from_bytes(&mut packet).map_err(|_| Fault::Disagreement(i))?;
-                test_shares.push(ts);
-            }
-            if !plan.use_prss {
-                let pc = poly_from_bytes(&mut packet).map_err(|_| Fault::Disagreement(i))?;
-                pad_checks.push(pc);
-            }
-            seat_pubkeys.push(public);
-            keys.push(root);
+        let n = self.plan.recipients();
+        let policy = QuorumPolicy::supermajority(n, (n - 1) / 3)?;
+        if receipts.len() > n || receipts.iter().any(|r| r.len() > MAX_RECEIPT) {
+            return Err(Fault::Malformed);
         }
-        let (polynomial, b_agg) = self.aggregate_polynomial()?;
-        self.verify_active_shares(&b_agg, &seats, &test_shares, &pad_checks)?;
-        let key = FlowEpochKey { matrix_seed: plan.matrix, b_agg, threshold_weight: plan.threshold as u64, seat_weights: vec![1; n], seat_pubkeys };
-        key.check_shape()?;
-        let checks = FlowShareKeys { first: plan.first, slots: plan.slots, keys };
-        Ok(Public { instance: plan.instance, epoch: plan.epoch, transcript: self.id, key, checks, polynomial })
+        let seats = (0..n as u16).collect::<Vec<_>>();
+        let packets = ordered(receipts, ACK, self.id, &seats, |i| self.plan.members[i as usize].identity)?;
+        let (public, active) = self.finish_subset(receipts, &policy)?;
+        if let Some(&seat) = packets.keys().find(|seat| !active.contains(seat)) {
+            return Err(Fault::Disagreement(seat));
+        }
+        Ok(public)
     }
 }
 
@@ -2462,7 +2434,9 @@ mod tests {
         let transcript = plan.collect(messages).unwrap();
         let pending = ops.iter().enumerate().map(|(i, op)| transcript.receive(i as u16, op).unwrap()).collect::<Vec<_>>();
         let receipts = pending.iter().rev().map(|p| p.receipt().to_vec()).collect::<Vec<_>>();
-        assert_eq!(transcript.finish(&receipts[1..]).err(), Some(Fault::MissingReceipt(ops.len() as u16 - 1)));
+        let need = (ops.len() - (ops.len() - 1) / 3).max(plan.threshold);
+        assert_eq!(transcript.finish(&receipts[..need - 1]).err(),
+            Some(Fault::InsufficientQuorum { got: need - 1, need }));
         let public = transcript.finish(&receipts).unwrap();
         let wire = public.to_bytes();
         assert_eq!(Public::from_bytes([0; 32], &wire).err(), Some(Fault::WrongRound));
@@ -2535,6 +2509,31 @@ mod tests {
         }
         let folded = [0, 2].map(|i| new_seats[i].partial_decrypt_for_quorum(&sum, 2, &[0, 2]).unwrap());
         assert_eq!(reconstruct_excess_demand_quorum_folded(new.key(), &sum, 2, &folded).unwrap().buy_demand_by_tick, curve.buy_demand_by_tick);
+    }
+
+    #[test]
+    fn finish_accepts_three_of_four_and_keeps_the_missing_seat_inactive() {
+        let ops = operators(4, 6);
+        let plan = Plan::new([5; 32], [6; 32], 0, 1, 2, roster(&ops), None).unwrap();
+        let deals = (0..4).map(|i| plan.deal(i, &ops[i as usize]).unwrap()).collect::<Vec<_>>();
+        let t = plan.collect(&deals).unwrap();
+        let pending = (0..4).map(|i| t.receive(i, &ops[i as usize]).unwrap()).collect::<Vec<_>>();
+        let mut receipts = [0, 2, 3].map(|i| pending[i].receipt().to_vec());
+        assert_eq!(t.finish(&receipts[..2]).err(), Some(Fault::InsufficientQuorum { got: 2, need: 3 }));
+        let public = t.finish(&receipts).unwrap();
+        let mut corrupt = receipts.to_vec();
+        corrupt.push(pending[1].receipt().to_vec());
+        *corrupt[3].last_mut().unwrap() ^= 1;
+        assert_eq!(t.finish(&corrupt).err(), Some(Fault::Unauthenticated));
+        receipts.reverse();
+        assert_eq!(t.finish(&receipts).unwrap().digest(), public.digest());
+        receipts[0] = receipts[1].clone();
+        assert_eq!(t.finish(&receipts).err(), Some(Fault::Duplicate(2)));
+        let public = Public::from_bytes(public.digest(), &public.to_bytes()).unwrap();
+        assert_eq!(public.checks().keys[1], [0; 32]);
+        for (i, p) in pending.into_iter().enumerate() {
+            assert_eq!(p.activate(&public).is_ok(), i != 1);
+        }
     }
 
     #[test]
