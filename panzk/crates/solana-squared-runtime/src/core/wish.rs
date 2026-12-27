@@ -451,6 +451,7 @@ pub(super) fn synth_l1(c: &Common, genesis: u64, slot: u64) -> crate::l1::L1Vaul
         inbox: 0,
         inbox_chain: [0; 32],
         lease_slots: 3_000,
+        allow_forced_public_tx: false,
         log_seq: 0,
         genesis,
         slot_len: 1,

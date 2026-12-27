@@ -1241,7 +1241,7 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     // messages, and accepts a valid 1-signer legacy `Kind::Public` call.
     {
         let opt_dir = tempfile::tempdir().unwrap();
-        let mut opt_made = cluster(opt_dir.path(), &pk, key.name);
+        let mut opt_made = cluster(opt_dir.path(), w_epoch.key_hash(), L1_WINDOW_LOG2_DEFAULT, key.name);
         opt_made.manifest.custody.as_mut().unwrap().allow_forced_public_tx = true;
         let opt_l = open(&opt_made);
         let opt_payer = load_solana_keypair(opt_made.keys_dir.join("payer.key"))
