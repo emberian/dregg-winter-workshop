@@ -69,6 +69,7 @@ structure SpanChildChecked (CallOk : SRec → Prop) (mem : Heap) (inst fixed : D
   low : base.toNat < 2 ^ 32
   call : ∃ f f', CallOk ⟨0#64, 0#64, base, f, (mem (base + 4#64)).2, f', 0#64, []⟩
   number : key.toNat < cnt.toNat
+  span : key.toNat < 6
   name : Fold.dgS (heapStream mem (base + (mem (base + 4#64)).2)) 0 = recAt mem (first + (key + key))
   batch : key ≠ BitVec.ofNat 64 Fold.ordersKey ∧ key ≠ BitVec.ofNat 64 Fold.rightsKey
   same : key.toNat < Fold.ordersKey → Fold.dgS (heapStream mem (base + (mem (base + 4#64)).2)) (Fold.nameWords + Fold.keysAt) = fixed
@@ -662,7 +663,7 @@ private theorem spanB2_bwp (hs : IsComp H Q sponge)
   refine SemBWP.step (Fold.childM_bwp (by wlt)) ?_
   intro cp _ _ _ ⟨_, _, heven, hlow, hchildCall, hcp⟩
   refine SemBWP.step (Fold.keyM_bwp (by wlt) (by wlt) (by wlt) (by wlt) (by dlt)) ?_
-  intro cq _ _ _ ⟨_, _, hnum, hnam, hbat, hown, hcq⟩
+  intro cq _ _ _ ⟨_, _, hnum, hspn, hnam, hbat, hown, hcq⟩
   refine SemBWP.step (Fold.statementM_bwp (by wlt) (by wlt)) ?_
   intro st _ _ _ ⟨_, ⟨_, _, _, _, _, _, _⟩, hsat⟩
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
@@ -702,7 +703,7 @@ private theorem spanB2_bwp (hs : IsComp H Q sponge)
     rw [hbound, hsat.acts] at this
     exact this
   have hchild : SpanChildChecked CallOk mem (inst.v V) fixed (V keysFirst.id) (V keysCount.id) (V kidBase.id) (V kidKey.id) :=
-    ⟨heven, hlow, hchildCall, hnum, hnam, hbat, hown, hsat.inst.symm.trans (hinstEq rfl), hactsLt'⟩
+    ⟨heven, hlow, hchildCall, hnum, hspn, hnam, hbat, hown, hsat.inst.symm.trans (hinstEq rfl), hactsLt'⟩
   have hpreEq' : st.pre.v V = pre.v V := hpreEq rfl
   have hclEq' : st.claims.v V = Dg.zero := (hclEq rfl).trans (dw0 h0)
   clear hchain hfks hfks' hc0 hke hkx hsamek hbound heven hlow hchildCall hcp hnum hnam hbat hown hcq hpreEq hinstEq hclEq hactsLt hactsLt' hS hT
@@ -1122,6 +1123,14 @@ theorem custodySpanBook_settles {E : Type} [Nonempty E] {ev : Dg → Backend E} 
 
 /-! ## Teeth -/
 
+/-- Execution descriptors (slots 6 and 7) are rejected as children of `custodySpanBook`. -/
+#tooth tooth_span_exec_slots_rejected :
+    ∀ {C : SRec → Prop} {mem : Heap} {inst fixed : Dg} {first cnt base : Word},
+      ¬ SpanChildChecked C mem inst fixed first cnt base 6#64 ∧
+      ¬ SpanChildChecked C mem inst fixed first cnt base 7#64 := by
+  intro _ _ _ _ _ _ _
+  exact ⟨fun h => absurd h.span (by decide), fun h => absurd h.span (by decide)⟩
+
 /-- Orders proofs (`key = ordersKey = 2`) are rejected as children of `custodySpanBook`. -/
 #tooth tooth_span_orders_key_rejected :
     ∀ {C : SRec → Prop} {mem : Heap} {inst fixed : Dg} {first cnt base : Word},
@@ -1202,7 +1211,7 @@ and a `givenBack` exit for a different inbox index `j ≠ r.i0` forbids `r.acts 
 
 #assert_std_axioms SpanChildChecked.mono SpanRun.mono SpanRun.words SpanRun.childOuts_eq spanSettleProg_bwp
   custodySpanBook_is custodySpanBook_run span_kid_proof custodySpan_entries_alone custodySpan_settles custodySpanBook_settles
-  tooth_span_orders_key_rejected tooth_span_claims_must_be_zero
+  tooth_span_exec_slots_rejected tooth_span_orders_key_rejected tooth_span_claims_must_be_zero
   tooth_span_out_of_order_records_refused tooth_span_force_extra_action_refused
   tooth_span_forced_call_and_refund tooth_span_refund_scan_required
 
