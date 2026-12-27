@@ -78,7 +78,7 @@ Of the second kind:
 * **Whoever makes the batch can leave such an order out and read it afterwards.** Prefer an envelope under a ticket.
 * A vault beside a verifier takes no such orders. One that checks proofs itself does.
 
-On a network that settles by signatures an order in the bundle hall can be sealed too. The hall's batch gathers orders over several slots, so the wallet sends a sealed one in the last of them: when it opens, no other order can come into its batch. One that opens earlier is not run.
+The old signature-only networks also supported sealed bundle hall orders. The following describes that older format. The hall's batch gathers orders over several slots, so the wallet sends a sealed one in the last of them: when it opens, no other order can come into its batch. One that opens earlier is not run.
 
 * All sealed orders of a hall have one length and ask for the same work, so neither says whether it buys or sells, or how much.
 * Everybody sees that your account sent one. After the batch everybody sees what it was.

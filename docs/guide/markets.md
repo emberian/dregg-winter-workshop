@@ -1,6 +1,6 @@
 # Markets of claims
 
-**These markets work where signatures settle the batches.** A network that settles by a proof, as public Devnet does, shows them and refuses every trade in them.
+**You can inspect these markets on a network that lists them.** The node refuses trades in the claims described here because the execution proof does not cover those writes. A quote alone does not mean a trade can settle.
 
 A market of claims takes money in and pays all of it out. Whoever puts in the price of a set gets one claim on each *leg* of the market. When the market has its number, each leg is paid by a rule fixed at the start, and the legs together are paid exactly what the set cost. So nobody owes the market anything, nobody is asked for more, and nobody is liquidated.
 
@@ -36,7 +36,7 @@ What that gives is proved in Lean:
 
 There is no other kind of rule (`Rule.signers` was removed). No key says what a market comes to, so these theorems hold of every market.
 
-## Where signatures settle
+## How the ledger evaluates a claim
 
 The markets of the network are about the price of its own concentrated pool. Every node reads that price under the ledger's root after each batch that a market asks for. In the first batch where this is enough, the ledger settles the market by itself. A market whose window did not come about by its deadline pays each leg an even part.
 
@@ -116,7 +116,7 @@ A bound ladder sweep changes the cursor and both reserves while keeping every re
 
 ## Liquidity rewards and feed tips
 
-A committee network with markets publishes the same views under `/node` and a Playground mount such as `/play/node`. Each mount reads its own ledger. `GET /markets` lists the Q62 spline samples in `claims[].dealer.nurbsDensity`, reversible depth in `darkLadder.bins`, cash escrows in `polytopeCovers` and public venue summaries in `autopoieticVenues`. An empty venue list means none have opened. A missing list means the node predates the gauge API.
+A node with markets publishes these views under its mount, such as `/node` or `/play/node`. Check the vault and anchor of each mount to identify the ledger. `GET /markets` lists the Q62 spline samples in `claims[].dealer.nurbsDensity`, reversible depth in `darkLadder.bins`, cash escrows in `polytopeCovers` and public venue summaries in `autopoieticVenues`. An empty venue list means none have opened. A missing list means the node predates the gauge API.
 
 Copy a venue's hex `address` from that list into a read-only `POST /markets/quote` request. For example, to price the redemption of three shares issued in epoch two, send
 

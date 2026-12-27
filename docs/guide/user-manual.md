@@ -255,7 +255,7 @@ For the public Devnet network, build [the version that it runs](following.md#a-b
 
 ## Before you bring a large sum
 
-1. **How does it settle?** `settledBy` should be `proof`. With `committee`, a quorum of keys can pay itself.
+1. **How does it settle?** Check that `GET /network` reports `settledBy` as `proof` and `l1Proved` as `true`. Stop if either field is missing or differs.
 2. **Who can upgrade the vault program?** Whoever can is above every rule here.
 3. **Who has the committee's keys, and who runs the sequencer and the relays?** On Devnet one operator has all of them.
 4. **Can you leave?** Test a small account through the matching escape prover on a network of your own first.

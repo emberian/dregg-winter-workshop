@@ -12,7 +12,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 
 | Request | Front | Answer |
 |---|---|---|
-| `GET /network` | yes | What a client pins: `name`, `rpc` (Solana's), `sequencer`, `bridge` (the vault program), `vault`, `chain`, `instance`, `solana`, `programs`, `anchor`, `oneTime`, `sealers`. Also what it has: `names`, `studio`, `markets`, `layers`, and `settledBy`, which is `proof` or `committee`. A node that does not say has it not. Agents and circuit contracts settle only where `settledBy` is `committee`. Where Solana runs beside the network, as at the Playground, `rpc` is an address of the operator's machine: ask that Solana through `POST /solana` |
+| `GET /network` | yes | What a client pins: `name`, `rpc` (Solana's), `sequencer`, `bridge` (the vault program), `vault`, `chain`, `instance`, `solana`, `programs`, `anchor`, `oneTime`, `sealers`. Every network reports `settledBy` as `proof`, `l1Proved` as `true` and the proof room in `l1Proofs.room`. Check capabilities such as `names`, `studio`, `markets` and `layers` separately. Treat an absent capability as unavailable. In particular, the node omits `agents` and `contracts` when the proof room cannot cover their writes. Where Solana runs beside the network, as at the Playground, `rpc` is an address of the operator's machine: ask that Solana through `POST /solana` |
 | `GET /manifest` | yes | The network's manifest: the vault, the committee with its registrations, the genesis ledger. Every command with `--manifest` or `--network` takes the front's address in place of a file, and `solana-squared manifest --manifest https://<host>/node --out network.toml` keeps a copy |
 | `GET /networks` | the front itself, without `/node` | The networks of the site: `[{at, network}]`, where `network` is the answer of `GET /network` there |
 | `GET /state` | yes | The last batch's header with its certificate and a sample of its data. With a pool also the notes' account, the pool, the offers that wait (`window`: `{intent, until}`, and `shut` with the reason where no batch pays that offer any more) and the last clearing |
@@ -331,6 +331,8 @@ The registered circuit defines the transitions the proof authorizes. Check that 
 For an accepted WETH9 plan with a satisfying witness and matching starting state without empty accounts, the batch gives the final state root subject to the hash assumption (`batch_state` in `dreggference/lean/Dreggference/Evm/Weth9BlockCircuit.lean`). This statement covers the token transfers. It leaves transaction signatures and fees to the caller. `batch_state` in `dreggference/lean/Dreggference/Evm/TokenBlockSound.lean` says the same for the other two tokens. The node checks a proof against the circuit whose digest the terms pin. It does not check how that circuit was made, so whoever relies on an account compares the digest with what `emit-evm-token-batch` gives for the batch.
 
 ### Agents
+
+Check `GET /network` for `agents` before sending these commands. Without it the node refuses agent writes.
 
 An agent is an account whose key is its terms. Nobody holds a secret of it (`SovereignAgent.keyless`). Its mind is a `Reflex`, a few rules that every receiver runs, or a `Mind.vk`, the key of a brain whose answers have to be proved.
 

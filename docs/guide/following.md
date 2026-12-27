@@ -68,7 +68,7 @@ The servers it reads from, in nothing. Each batch has to be
 
 A batch that fails is not taken, and the log, `/ready` and `/status` name the server and what was wrong with it. Batches that the committee signed and that lead elsewhere than Solana went are thrown away, and it says so.
 
-It does not run the ledger's program, so it does not say by itself that a batch was allowed. The vault's check says that: a proof, or on a vault that settles by signatures the committee alone. For the same reason it can follow a network whose nodes are of another version than yours, as long as both write a batch's data in the same form. Where they do not, it stops at the first batch that it cannot read, and says so.
+It does not run the ledger's program, so it does not say by itself that a batch was allowed. The vault checks the execution proof before it settles the batch. For the same reason it can follow a network whose nodes are of another version than yours, as long as both write a batch's data in the same form. Where they do not, it stops at the first batch that it cannot read, and says so.
 
 You still trust the manifest to be of the network you mean, and the RPC to tell you what is on Solana.
 

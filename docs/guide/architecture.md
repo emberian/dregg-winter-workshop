@@ -88,7 +88,7 @@ The consensus rule is Ouroboros Samasika with certificates of the stake on top. 
 
 If no batch settles for the lease and the wind time after it, the vault can be frozen for good. Nothing is taken in or settled after that. With the staging script's numbers that is 6,696,000 slots after the last batch: 31 days at 0.4 seconds a slot.
 
-**Find out first which vault you have**: `solana-squared vault --manifest network.toml`. If its list of programs has `last_proof`, the vault is [beside a verifier](#a-vault-beside-a-verifier). If not, this table is yours, whether batches settle by proof or by signatures.
+**Find out first which vault you have**: `solana-squared vault --manifest network.toml`. If its list of programs has `last_proof`, the vault is [beside a verifier](#a-vault-beside-a-verifier). Otherwise the vault checks proofs itself and this table applies.
 
 The table is of programs and commands of this tree. **The Devnet network of 23 December 2026 is older**: leave it with [the build that it runs](following.md#a-build-for-the-public-devnet-network), which has no `escape --notes` and pays a Solana address by other options (`escape --help` there).
 

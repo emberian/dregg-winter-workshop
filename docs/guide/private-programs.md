@@ -111,7 +111,7 @@ A collection of generative art whose process stays the artist's (`PanZk`'s ledge
 * **Trait.** `gen_art_trait` shows that one trait is between two bounds, which may be equal, for whoever asked, and nothing else of the piece.
 * The holder gets the content key and the traits in an encrypted envelope, and checks them against the piece's record. No proof is made of the envelope: open it before you pay.
 
-There are two ways to keep one. On a ledger whose committee checks claims, a collection is an account and its legs are claims, so a payment and a piece can change hands in one transaction. A vault that checks a proof of each batch takes no claim. There the committee keeps one collection beside the ledger, the *studio* of the web app: each member checks every mint and move, and one account's state has the root. Solana's proof does not cover those checks. Anybody can check a mint's proof for themselves, and the app does it in the browser.
+The committee keeps one collection beside the ledger in the web app's *studio*. There each member checks every mint and move, and one account's state has the root. Solana's proof does not cover those checks. Anybody can check a mint's proof for themselves, and the app does it in the browser.
 
 The app proves a mint in the browser too. A run is 477,023 instructions for an Agate, 853,073 for a Bloom and 838,815 for a Weave, and a proof at 80 bits is 420 to 470 KB. On an M2 Max, busy with other work, one took 1.9 to 3.2 s in Chromium and WebKit, and 2.6 s in Firefox. The page says how long yours took.
 
