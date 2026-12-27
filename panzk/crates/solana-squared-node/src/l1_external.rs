@@ -6,7 +6,7 @@
 use super::*;
 use super::settling::program::{CleanOp, clean as run_clean};
 use dsig_solana_wire::semvm::last_proof::{CHECKED, P_STATEMENT, S_WORK};
-use dsig_solana_wire::{field::Ext3, ssqbdec1};
+use dsig_solana_wire::{field::Ext3, ssqbdec1, ssqbdec2};
 use sha2::{Digest as _, Sha256};
 use solana_system_interface::instruction::{allocate_with_seed, assign_with_seed, transfer};
 
@@ -147,9 +147,29 @@ impl<R: L1Rpc> VaultClient<R> {
             return Err("settlement is for another vault".into());
         }
         let pin = self.settings()?.programs.batch_circuit;
+        crate::vault_program::check_circuit_id(&pin)?;
         circuit
             .prove(sha256, pin, &frame.bytes(), witness)
             .map_err(|e| format!("SSQBDEC1 settlement: {e:?}"))
+    }
+
+    /// Prove the exact 32 public words under a sparse-wired `SSQBWIR1` (`10 <= k <= 18`) circuit.
+    pub fn prove_wired_decider_settlement(
+        &self,
+        frame: &clean::Frame,
+        key: &ssqbdec2::WiredProverKey,
+        witness: &[Ext3],
+    ) -> Result<Vec<u8>, String> {
+        if frame.statement.instance_id != self.vault_address {
+            return Err("settlement is for another vault".into());
+        }
+        let pin = self.settings()?.programs.batch_circuit;
+        crate::vault_program::check_circuit_id(&pin)?;
+        if key.key_id != pin {
+            return Err("SSQBWIR1 prover key does not match vault batch_circuit pin".into());
+        }
+        key.prove(sha256, &frame.bytes(), witness)
+            .map_err(|e| format!("SSQBWIR1 settlement: {e:?}"))
     }
 
     /// Escape has its own circuit pin and a zero-padded public frame.
@@ -163,9 +183,22 @@ impl<R: L1Rpc> VaultClient<R> {
             return Err("escape is for another vault".into());
         }
         let pin = self.settings()?.programs.escape_circuit;
+        crate::vault_program::check_circuit_id(&pin)?;
         circuit
             .prove(sha256, pin, &statement.to_bytes(), witness)
             .map_err(|e| format!("SSQBDEC1 escape: {e:?}"))
+    }
+
+    /// Upload missing bytes and run at most one `SSQBWIR1` sparse-wired decider crank.
+    pub fn crank_wired_decider(&self, bytes: &[u8], escape: bool) -> Result<(Address, bool), String> {
+        let ok = bytes.len() >= ssqbdec2::OFF_CFG + 16
+            && ssqbdec2::WiredConfig::parse(&bytes[ssqbdec2::OFF_CFG..ssqbdec2::OFF_CFG + 16])
+                .is_some_and(|c| c.ok() && bytes.len() == c.payload_bytes());
+        if !ok {
+            return Err("wrong SSQBWIR1 proof header or length".into());
+        }
+        self.drive_external(bytes, DECIDER_STATE, escape, ExternalAction::Crank, None)
+            .map(|p| (p.receipt, p.checked))
     }
 
     /// Upload missing bytes and run at most one SSQBDEC1 crank. Only a true
@@ -221,22 +254,32 @@ impl<R: L1Rpc> VaultClient<R> {
             None if escape => (p.verifier(true), p.escape_circuit),
             None => (p.decider, p.batch_circuit),
         };
+        crate::vault_program::check_circuit_id(&circuit)?;
         let verifier = Pubkey::new_from_array(program);
         let payer = self.payer()?;
         let me = payer.pubkey();
         let decider = state_size == DECIDER_STATE && bytes.len() == ssqbdec1::PAYLOAD;
+        let wired_cfg = (state_size == DECIDER_STATE && bytes.len() >= ssqbdec2::OFF_CFG + 16)
+            .then(|| {
+                ssqbdec2::WiredConfig::parse(&bytes[ssqbdec2::OFF_CFG..ssqbdec2::OFF_CFG + 16])
+            })
+            .flatten()
+            .filter(|c| c.ok() && bytes.len() == c.payload_bytes());
+        let is_decider_like = decider || wired_cfg.is_some();
         if bytes.len() <= S_WORK - 136
             || bytes[..32] != self.vault_address
-            || (!decider && bytes[256..312] != [0; 56])
+            || (!is_decider_like && bytes[256..312] != [0; 56])
             || !(S_WORK..=10 << 20).contains(&state_size)
             || bytes.len() > (10 << 20) - P_STATEMENT
         {
             return Err("invalid statement, proof or verifier size".into());
         }
         // Keep staging addresses specific to every byte, including a damaged
-        // opening. The decider itself commits to the four batches via the header.
+        // opening. Both deciders commit to query batches via their header.
         let full = sha256(bytes);
-        let digest = if decider {
+        let digest = if let Some(cfg) = wired_cfg {
+            sha256(&bytes[..cfg.header_bytes()])
+        } else if decider {
             sha256(&bytes[..ssqbdec1::HEADER])
         } else {
             full
@@ -303,9 +346,9 @@ impl<R: L1Rpc> VaultClient<R> {
                     all = make(&state, &verifier, state_size).map_err(Unlanded::Unanswered)?;
                     accounts.push(AccountMeta::new_readonly(me, true));
                 }
-                // LastProof stores the next instruction byte. SSQBDEC1 uses
-                // one continuation opcode for all three remaining batches.
-                let call = match (decider, next) {
+                // LastProof stores the next instruction byte. SSQBDEC1 and SSQBWIR1 use
+                // one continuation opcode (3) for every query crank after phase 0 (1).
+                let call = match (is_decider_like, next) {
                     (true, 0) => 1,
                     (true, _) => 3,
                     (false, n) => n,
@@ -317,7 +360,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 });
                 // Continuations can share a recent blockhash. Give them
                 // distinct signed messages even though their opcode is 3.
-                let units = if decider {
+                let units = if is_decider_like {
                     HEAVY_UNITS - u32::from(next)
                 } else {
                     HEAVY_UNITS
@@ -329,6 +372,20 @@ impl<R: L1Rpc> VaultClient<R> {
                 let phase = step(false).map_err(Unlanded::Unanswered)?;
                 if decider && !matches!((next, phase), (0, 3) | (3, 4) | (4, 5) | (5, 2)) {
                     return Err(Unlanded::Refused(format!("unexpected SSQBDEC1 transition {next} -> {phase}")));
+                }
+                if let Some(cfg) = wired_cfg {
+                    let last_in = (2 + cfg.num_query_cranks) as u8;
+                    let ok_step = match (next, phase) {
+                        (0, 3) => true,
+                        (n, 2) if n == last_in => true,
+                        (n, p) if n >= 3 && n < last_in && p == n + 1 => true,
+                        _ => false,
+                    };
+                    if !ok_step {
+                        return Err(Unlanded::Refused(format!(
+                            "unexpected SSQBWIR1 transition {next} -> {phase}"
+                        )));
+                    }
                 }
                 if u64::from(phase) == CHECKED {
                     return Ok(true);

@@ -1831,7 +1831,14 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             }
         };
         let batch_circuit = pin("SOLANA_SQUARED_BATCH_CIRCUIT")?;
-        let (escape_circuit, escape_verifier) = crate::l1::way_out::pinned(&manifest, batch_circuit, pin("SOLANA_SQUARED_ESCAPE_CIRCUIT")?, || program("SOLANA_SQUARED_ESCAPE_PROGRAM_ID", "escape.key"))?;
+        let raw_escape = pin("SOLANA_SQUARED_ESCAPE_CIRCUIT")?;
+        if batch_circuit != [0; 32] {
+            crate::vault_program::check_circuit_id(&batch_circuit)?;
+        }
+        if raw_escape != [0; 32] {
+            crate::vault_program::check_circuit_id(&raw_escape)?;
+        }
+        let (escape_circuit, escape_verifier) = crate::l1::way_out::pinned(&manifest, batch_circuit, raw_escape, || program("SOLANA_SQUARED_ESCAPE_PROGRAM_ID", "escape.key"))?;
         let programs = crate::l1::clean::Programs {
             stake: program("SOLANA_SQUARED_STAKE_PROGRAM_ID", "stake.key")?,
             decider: program("SOLANA_SQUARED_DECIDER_PROGRAM_ID", "decider.key")?,
@@ -1843,7 +1850,9 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
                 Ok(list) => list.split(',').map(|entry| {
                     let (key, name) = entry.trim().split_once(':').ok_or("expected program:circuit in SOLANA_SQUARED_BATCH_VERIFIERS")?;
                     let program = Pubkey::try_from(key).map_err(|e| format!("batch verifier: {e}"))?;
-                    Ok((program.to_bytes(), crate::config::decode_hex_exact("batch circuit", name)?))
+                    let circuit = crate::config::decode_hex_exact("batch circuit", name)?;
+                    crate::vault_program::check_circuit_id(&circuit)?;
+                    Ok((program.to_bytes(), circuit))
                 }).collect::<Result<Vec<_>, String>>()?,
             },
             escape_circuit,

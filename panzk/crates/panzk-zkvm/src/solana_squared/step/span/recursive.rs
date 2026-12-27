@@ -293,6 +293,13 @@ pub fn registration() -> MosaicVkArtifact {
     }
 }
 
+/// 32-byte `SSQBMOS2` `decider_key_id` of the 4-row (`gateVars = 2`) `circuit()` above.
+/// Because every 256-byte frame admits a trivial witness (F1), this key MUST never be used
+/// to authorize a live or custody network vault.
+pub fn four_row_demo_key_id() -> [u8; 32] {
+    circuit().key_id(sha)
+}
+
 /// The expected frame comes from the receiver. Check every ledger field
 /// against the proved statement and the ordered lists it names.
 fn root_pair(t: &RootStatement, registry: Root, frame: &Frame) -> Result<Pair> {

@@ -146,18 +146,52 @@ impl Beside {
     }
 }
 
-/// Load the four-crank verifier emitted by `scripts/emit-all solift/decider`.
+/// Load the four-crank verifier emitted by `scripts/emit-all solift/decider` (test fixtures only;
+/// [`check_network_verifier`] unconditionally refuses this binary for any live network vault).
+#[doc(hidden)]
 pub fn decider_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
     load(named, DECIDER_SO_ENV, artifact("decider.so"))
 }
 
+/// Load the sparse-wired `GF(2^192)` `MosaicPCS` verifier emitted by
+/// `scripts/emit-all solift/wired-decider` (`SSQBWIR1`, `10 <= k <= 18`).
+pub fn wired_decider_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
+    let bytes = load(named, LAST_PROOF_SO_ENV, artifact("wired_decider.so"))?;
+    if let Some(so) = &bytes {
+        check_network_verifier(so)?;
+    }
+    Ok(bytes)
+}
+
+/// Refuse known forgeable 4-row (`gateVars = 2`) `SSQBDEC1` demo circuit key IDs (F1):
+/// four quadratic equations over 32 free witness words admit a trivial witness for every 256-byte
+/// `RootPublicFrame`, so neither `recursive::four_row_demo_key_id()` nor Lean's
+/// `frameFixtureCircuit` may ever authorize a custody vault's settlement or frozen escape.
+pub fn check_circuit_id(id: &[u8; 32]) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
+    let sha = |b: &[u8]| -> [u8; 32] { Sha256::digest(b).into() };
+    if *id == [0; 32] {
+        return Err("circuit key id cannot be zero".into());
+    }
+    if *id == panzk_zkvm::solana_squared::step::span::recursive::four_row_demo_key_id()
+        || *id == dsig_solana_wire::ssqbdec1::frame_fixture_key_id(sha)
+    {
+        return Err(
+            "four-row SSQBDEC1 (gateVars = 2) demo circuit key cannot authorize a custody vault (F1)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The four-row decider verifies a relation over the public frame. Its
 /// receipt alone does not certify ledger execution. Refuse this executable
+/// (both exact/padded `decider.so` and any recompiled `SSQBMOS2` `gateVars = 2` ELF)
 /// for every key, including both demonstration circuits. ProgramData can
 /// have trailing space after the ELF.
 pub(crate) fn check_network_verifier(so: &[u8]) -> Result<(), String> {
     let decider = include_bytes!("../../../../dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so");
-    if so.starts_with(decider) {
+    if so.starts_with(decider) || dsig_solana_wire::ssqbdec1::elf_has_four_row_domain(so) {
         return Err("the four-row SSQBDEC1 program cannot authorize a network vault by itself".into());
     }
     // The vault in Rust, also as it is built to check last proofs itself, and the program that checks the proofs of private notes say which sources they are of.
@@ -172,12 +206,16 @@ pub(crate) fn check_network_verifier(so: &[u8]) -> Result<(), String> {
 /// is there, so one opened with none, or with one name for both, takes no batch and lets nobody out of it frozen: it is not opened.
 pub fn circuits_named(m: &NetworkManifest) -> Result<(), String> {
     let Some(p) = &m.custody else { return Ok(()) };
-    if p.batch_circuit != [0; 32] && p.escape_circuit != [0; 32] && p.batch_circuit != p.escape_circuit {
-        return p.validate_batch_keys();
-    }
-    Err("network.toml names no circuit for the vault's batches or for the way out of a frozen vault, or one for both, and such a vault is not opened: make the network's keys with \
+    if p.batch_circuit == [0; 32] || p.escape_circuit == [0; 32] || p.batch_circuit == p.escape_circuit {
+        return Err("network.toml names no circuit for the vault's batches or for the way out of a frozen vault, or one for both, and such a vault is not opened: make the network's keys with \
          SOLANA_SQUARED_BATCH_CIRCUIT set to the name, 32 bytes in hex, that its verifier writes into a batch's receipt, and SOLANA_SQUARED_ESCAPE_CIRCUIT to another where the same program writes those of the way out"
-        .into())
+            .into());
+    }
+    p.validate_batch_keys()?;
+    for (_, circuit) in p.batch_keys() {
+        check_circuit_id(&circuit)?;
+    }
+    check_circuit_id(&p.escape_circuit)
 }
 
 /// Only a verifier for this network's circuit can be used here.
@@ -321,8 +359,62 @@ mod tests {
         let renamed = dir.path().join("last_proof.so");
         std::fs::write(&renamed, so).unwrap();
         assert!(last_proof_of(Some(&renamed)).is_err());
+        // Any recompiled or synthetic 4-row ELF carrying the SSQBMOS2 tag (either raw .rodata or
+        // sBPF lddw split immediate) must also be rejected!
+        let synthetic_rodata = [&b"\x7fELF____"[..], &dsig_solana_wire::ssqbdec1::FOUR_ROW_DOMAIN_TAG, &[0; 32]].concat();
+        assert!(check_network_verifier(&synthetic_rodata).unwrap_err().contains("SSQBDEC1"));
+        let synthetic_lddw = [&b"\x7fELF____"[..], &dsig_solana_wire::ssqbdec1::FOUR_ROW_LDDW_MARKER, &[0; 32]].concat();
+        assert!(check_network_verifier(&synthetic_lddw).unwrap_err().contains("SSQBDEC1"));
+        // Sparse-wired SSQBWIR1 verifier (k >= 10) is accepted!
+        let synthetic_wired = [&b"\x7fELF____"[..], b"SSQBWIR1", &[0; 32]].concat();
+        check_network_verifier(&synthetic_wired).unwrap();
         let wired = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so");
         assert!(last_proof_of(Some(&wired)).unwrap().is_some());
+    }
+
+    #[test]
+    fn four_row_demo_circuit_keys_are_refused_for_custody_vaults() {
+        use sha2::{Digest as _, Sha256};
+        let sha = |b: &[u8]| -> [u8; 32] { Sha256::digest(b).into() };
+        let demo_key = panzk_zkvm::solana_squared::step::span::recursive::four_row_demo_key_id();
+        let fixture_key = dsig_solana_wire::ssqbdec1::frame_fixture_key_id(sha);
+        assert_ne!(demo_key, [0; 32]);
+        assert_ne!(fixture_key, [0; 32]);
+        assert_ne!(demo_key, fixture_key);
+
+        let committee = manifest(|_| {});
+        let make_m = |batch: [u8; 32], escape: [u8; 32], extra: Vec<([u8; 32], [u8; 32])>| NetworkManifest {
+            custody: Some(crate::l1::clean::Programs {
+                stake: [1; 32],
+                decider: [2; 32],
+                batch_verifiers: extra,
+                batch_circuit: batch,
+                escape_circuit: escape,
+                epoch_key_hash: [5; 32],
+                force_window: 1,
+                crossing: None,
+                escape_verifier: None,
+            }),
+            ..committee.clone()
+        };
+        for bad in [demo_key, fixture_key] {
+            assert!(
+                circuits_named(&make_m(bad, [9; 32], Vec::new()))
+                    .unwrap_err()
+                    .contains("gateVars = 2")
+            );
+            assert!(
+                circuits_named(&make_m([9; 32], bad, Vec::new()))
+                    .unwrap_err()
+                    .contains("gateVars = 2")
+            );
+            assert!(
+                circuits_named(&make_m([9; 32], [10; 32], vec![([7; 32], bad)]))
+                    .unwrap_err()
+                    .contains("gateVars = 2")
+            );
+        }
+        circuits_named(&make_m([9; 32], [10; 32], Vec::new())).unwrap();
     }
 
     /// `SOLANA_SQUARED_LAST_PROOF_SO` was the vault in Rust built to check last proofs, and is the verifier beside Lean's vault. Whoever still names the first is told, and it
