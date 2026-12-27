@@ -160,6 +160,8 @@ impl Made {
                 o.execution = solana_squared_node::config::L1ExecutionKind::in_room(solana_squared_node::cli::ROOM);
                 // The vault's program opens none that takes proofs and has no time after which it is wound out.
                 o.wind_slots = KeygenOptions::new(dir.path().join("net")).wind_slots;
+                // Its people seal orders to the seats' own keys.
+                o.no_lattice_tibe = true;
             }
             (generate_cluster_configs(&KeygenOptions { two_gear, drawn: Some([n as u8 + 1; 32]), lease_slots: kind.lease(), ..o }).unwrap(), dir)
         };

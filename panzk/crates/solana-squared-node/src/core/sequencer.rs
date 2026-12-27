@@ -1813,6 +1813,9 @@ impl Sequencer {
             if keeper_cap_hex.is_none() && c.env.keeps_caps() {
                 return Err(crate::book::ASKS_A_KEEPER.into());
             }
+            if !crate::inputs::opens_sums_at(&c.env, self.head.seq) {
+                return Err(crate::inputs::NO_PAD.into());
+            }
         }
         if let Some(n) = intent_of(&action).filter(|n| self.summed.contains(n)) {
             // Whoever lost the answer sends the order again, and the batch that opened it may still be on its way to L1: it hears what that batch did for it, with those who wait there.
@@ -2042,7 +2045,8 @@ impl Sequencer {
     fn inputs(&self, c: &Common, by: Option<u64>) -> Result<PublicPart, String> {
         let d = self.draft.as_ref().ok_or("no draft")?;
         let mut public = self.public(c, by, d.items().len(), d.deposits())?;
-        public.flow_items = d.flow_items(&c.env, &self.summed);
+        // Those that wait when the last pad is used run out.
+        public.flow_items = if crate::inputs::opens_sums_at(&c.env, self.head.seq) { d.flow_items(&c.env, &self.summed) } else { vec![] };
         // No member votes for more ([`crate::inputs::sealed_of`]). The others wait for the next batch.
         public.flow_items.truncate(MOST_ORDERS);
         if let Some(t) = &c.tickets {

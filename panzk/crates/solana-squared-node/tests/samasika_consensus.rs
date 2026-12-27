@@ -2126,3 +2126,10 @@ fn kept_storms_that_settle_by_proofs() {
     use self::scenario::{self, Family};
     scenario::drive::<storm::Storm>(Family::Producers, scenario::proved(Family::Producers, &[1346684807463]));
 }
+
+/// The same storm where the producers have turns.
+#[test]
+fn a_kept_storm_that_settles_by_proofs_on_two_gears() {
+    use scenario::Family;
+    scenario::drive::<storm::Storm<true>>(Family::Producers, scenario::proved(Family::Producers, &[1346684807463]));
+}

@@ -191,6 +191,8 @@ impl Made {
             (o.first_epoch, o.max_seqs, o.lease_slots) = (first, most, kind.lease());
             if proved {
                 o.execution = L1ExecutionKind::in_room(solana_squared_node::cli::ROOM);
+                // Its people seal orders to the seats' own keys.
+                o.no_lattice_tibe = true;
             }
         };
         self.0[usize::from(proved)][n].get_or_init(|| cluster_with(of, options, |_| ())).clone()

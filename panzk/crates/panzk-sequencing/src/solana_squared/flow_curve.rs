@@ -949,6 +949,12 @@ impl FlowEpochKey {
         (self.threshold_weight as usize).saturating_sub(1)
     }
 
+    /// Whether the seats have a share for a batch of any number. With so many of them that their pads were dealt one a batch
+    /// they have none past the last pad ([`FlowSeatSecret::partial_decrypt`] says `HintUnavailable`).
+    pub fn opens_any_batch(&self) -> bool {
+        binom_bounded(self.num_seats(), self.sharing_degree(), 252).is_some()
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let n = self.seat_weights.len();
         let mut out = Vec::with_capacity(8 + 32 + FLOW_RANK * FLOW_DEGREE * 16 + 8 + 4 + n * 40);

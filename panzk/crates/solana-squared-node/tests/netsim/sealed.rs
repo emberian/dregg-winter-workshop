@@ -1040,3 +1040,24 @@ fn a_committee_past_27_seats_seals_under_the_keys_of_each_epoch() {
         assert!(paid && gave.len() >= 19 && !gave.contains(&27), "epoch {epoch}: {gave:?}");
     }
 }
+
+/// Thirteen seats have pads for the sums of a set number of batches, which were dealt with the key: here for three. Two private orders that come later are in no sum, for no member could give a share of it, and
+/// a locked batch that nobody opens would be the last. Their owners hear so, and the network goes on.
+#[test]
+fn orders_after_the_last_pad_stop_nothing() {
+    let c = cluster_with((13, 4), |o| (o.first_epoch, o.max_seqs, o.ticket_bits, o.max_rounds, o.tickets) = (Some(3), 32, 0, 2, 0), |_| ());
+    let mut s = Sim::new(&c, 53, 0, None);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    comes_to(&mut s, &c, 1);
+    let gives = [buyer.largest(NATIVE), seller.largest(usd(s.sequencer().unwrap()))];
+    let (buy, _, _) = buyer.offer_of(s.sequencer().unwrap(), FlowSide::Buy, &gives[0], SOL, 80, 1_000);
+    let (sell, _, _) = seller.offer_of(s.sequencer().unwrap(), FlowSide::Sell, &gives[1], 200_000_000, 50, 1_000);
+    let ids = [buy, sell].map(|a| s.submit(a));
+    s.run(20_000);
+    let heard = ids.map(|i| s.replies.get(&i).cloned());
+    println!("the owners heard {heard:?}");
+    let id = s.submit(s.pay(&user(10), recipient(0xC1), SOL, 0));
+    s.until("a payment after them", 120_000, |s| s.replies.contains_key(&id));
+    assert!(s.told(id).is_ok());
+    assert!(heard.iter().all(|r| matches!(r, Some(Err(e)) if e.contains("no private order any more"))), "{heard:?}");
+}

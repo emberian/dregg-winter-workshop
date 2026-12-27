@@ -128,6 +128,16 @@ pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<Admitted
     Ok(Some(admitted))
 }
 
+/// Said of a private order in a batch that has no pads ([`opens_sums_at`]).
+pub(crate) const NO_PAD: &str = "this network takes no private order any more: what its members open them with was dealt for its first batches, and those are over";
+
+/// Whether the members can open a sum of private orders in batch `seq`. Seats beyond ten have a pad for each of a set number of batches, dealt with the key: a batch after those that had a sum in it would be
+/// locked and never opened, and it would be the last.
+pub(crate) fn opens_sums_at(env: &Env, seq: u64) -> bool {
+    let Some(p) = &env.pool else { return true };
+    p.flow_key.as_ref().is_none_or(|k| k.opens_any_batch() || p.flow_checks.as_ref().is_none_or(|c| c.covers(seq)))
+}
+
 /// The sum of the orders that `p` names, and their escrow notes.
 pub fn sum_of(env: &Env, p: &PublicPart) -> Result<Option<(FlowBatchAggregate, Vec<Hash>)>, String> {
     admitted_flow(env, p)?.map(AdmittedFlow::finish).transpose()
@@ -158,6 +168,9 @@ impl Inputs {
         env.check_custody_inputs(seq, p)?;
         if received.is_some_and(|bytes| !p.matches_inputs(bytes)) {
             return Err("not a batch's inputs, or something of them is opened already".into());
+        }
+        if !p.flow_items.is_empty() && !opens_sums_at(env, seq) {
+            return Err(NO_PAD.into());
         }
         let (sum, orders) = sum_of(env, p)?.map_or((None, vec![]), |(s, o)| (Some(Box::new(s)), o));
         let notes: Vec<Hash> = p.flow_items.iter().filter_map(|i| p.items.get(*i as usize)).flat_map(|i| crate::book::spent_nullifiers(&i.action)).collect();
