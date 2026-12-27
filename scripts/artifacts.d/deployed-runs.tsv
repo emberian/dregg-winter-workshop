@@ -1,0 +1,1 @@
+solift/deployed-runs	lean	solana-lift/lean	solana-deployed-runs	@SRC@/solana-lift/programs/crossing_counter.elf @SRC@/solana-lift/programs/spl_token.so @OUT@/solana-lift/artifacts/deployed-runs.txt	solana-lift/artifacts/deployed-runs.txt	2	-

@@ -228,9 +228,9 @@
       "package": "panzk/lean",
       "known": "scripts/lean_known_findings/panzk.tsv",
       "unread": 0,
-      "max_to_prove": 2,
+      "max_to_prove": 1,
       "max_vacuous": 0,
-      "max_trust": 43,
+      "max_trust": 44,
       "max_cited": 0,
       "args": [
         "--scope",
@@ -351,7 +351,7 @@
       "kind": "paper",
       "title": "The cited bounds on lists and correlated agreement",
       "says": "Few codewords are close to any one word, and folding a word that is far from the code leaves it far, up to the cited error: CWYZ26 for the binary opening, ePrint 2024/1586 with 2026/2056 (Theorem 5.12) for WHIR.",
-      "behind": "The papers. Of CWYZ26 the bound on the list at the first level is a theorem for each shape of the deployed opening (`closeWords_decodes`); that folding keeps the distance is cited. `dsig-v2/lean-real` and `dsig-v2/lean-proximity` have a part of it over Mathlib, which the main libraries do not import."
+      "behind": "The papers. Of CWYZ26 the bound on the list at the first level is a theorem for each shape of the deployed opening (`closeWords_decodes`); that folding keeps the distance is cited. Over Mathlib, in `dsig-v2/lean-proximity`, which the main libraries do not import: Theorem 4.10 at any field width (`DsigProximity.cwyz26_thm4_10_at`, on ArkLib's proof), and the soundness of the folds' query phase for a model of it, a prover's tree of words over a tower of halved domains (`basefold_list_query_soundness_at`; at the custody row's numbers and a field of 2^192 elements, `custody_row26_basefold_sound_192`). Not proved: that the emitted query check is that model, and that the model's list of close polynomials is the list of tables the theorems here take; so `CWYZ26_AffineBaseFoldSound` is still taken where the table below says. `dsig-v2/lean-real` has another part over Mathlib."
     },
     "STAKE-THIRD": {
       "kind": "people",
@@ -584,10 +584,12 @@
       "fields": {
         "alphabet": "run: data",
         "ms": "run: data",
-        "words": "run: data",
-        "collision": "run: names the event that the trees collided",
-        "sound": "cited [PROXIMITY-BOUNDS]: WHIR round by round (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12",
-        "agrees": "to prove: that what the opening's emitted checks found is what the oracle protocol's verifier asks"
+        "plan": "run: a computation on the plan (one of the seven listed verifier plans)",
+        "bounds": "run: a computation on the plan and the circuit",
+        "aligned": "run: a computation on the plan and the circuit",
+        "loaded": "run: the verifier checked the installed root table and circuit commitment in the input bytes (proved by MachineCalls.Recorded.accepts_installed)",
+        "ok": "run: the verifier read only defined addresses (proved from the recorded calls by KnownInputs.of_recorded)",
+        "sound": "cited [PROXIMITY-BOUNDS]: WHIR round by round (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12"
       }
     }
   ],
@@ -616,9 +618,13 @@
       "file": "dreggference/lean/Dreggference/Evm/SegFrame.lean",
       "why": "trust [PROOF-EXTRACTION]: A receiver relying only on a table proof needs the checked records and range calls for this frame. With the data, MemTable.check_sound derives validity from balance and order and replays the hashes on the same reads."
     },
+    "PanZk.Zkvm.BlindSequencing.Kem.Roster.GoodKey": {
+      "file": "panzk/lean/PanZk/Zkvm/BlindKem.lean",
+      "why": "trust [LATTICE-HIDING]: The key of an honest order and the keys of its seats are a good draw. Of independent CBD₂ draws of every seat’s key and coins, at most n · 2⁻⁴⁵ are not (mlkem768_roster_goodKey_failure_le; 2⁻³⁸ at 128 seats), and at most 2⁻¹⁴² for up to 2,048 seats where the 10-bit rounding error of u is an independent factor (mlkem768_fips203_roster_n2048_failure_le), which is a model of that rounding. That vectors expanded from a seed are such draws is taken. Neither count holds of a sender that searches for a key: then two sets of seats may read differently (openWith_eq_or_bad_preimage, tooth_bad_cbd2_splits_unrestricted_envelope)."
+    },
     "PanZk.Zkvm.SolanaSquared.Closing.Joined": {
       "file": "panzk/lean/PanZk/Zkvm/SolanaSquaredClosingSound.lean",
-      "why": "trust [RECURSION-EXTRACTION]: For each registered execution descriptor at slot 6 or 7, every accepted verifier output opens to 1\u201364 ordered `Claim::Evidence` discharges satisfying `EvidenceBatch` (authorization, deployed image, fee and every account write). `ClosingBook` region 20 checks the key slot and both ends of the claim chain, and `tree_runs` / `closed_span_settles` / `tree_custody_writes` carry `Joined` across arbitrary fold and closing trees. A raw execution proof alone cannot supply this premise."
+      "why": "trust [RECURSION-EXTRACTION]: For each registered execution descriptor at slot 6 or 7, every accepted verifier output opens to 1\u201364 ordered `Claim::Evidence` discharges satisfying `EvidenceBatch` (authorization, deployed image, fee and every account write). `ClosingBook` region 20 checks the key slot and both ends of the claim chain, and `tree_runs` / `closed_span_settles` / `tree_custody_writes` carry `Joined` across arbitrary fold and closing trees. `SolanaLift.SolanaSquared.SbpfEvidence.sbpfEvidenceBook_joined` gives it for a fixed deployment of the two programs (`Deployed`) when each of those proofs has a run of the evidence book behind it (`BookSays`), up to a named hash collision. That run is the extraction. That the program images are the ELFs' is `certifyRuntime`, which runs compiled."
     },
     "SolanaLift.SolanaSquared.CustodySbpf.Joined": {
       "file": "solana-lift/lean/SolanaLift/SolanaSquaredCustodySbpf.lean",

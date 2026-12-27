@@ -180,7 +180,7 @@ path = "../../dsig-v2/lean"
 [[require]]
 name = "trjitt"
 git = "https://github.com/emberian/trjitt.git"
-rev = "cf8c28ef0ba446e97c9d311276a11f6af4fe6e68"
+rev = "3efa3780f1a6abb0d6ffc4426f94405402c664a4"
 
 # The Solana runtime specification (asymmetric-research/lean-svm) through the
 # fork emberian/ar-lean-svm, at upstream 23b1d07. SolanaLift.Refine relates
@@ -219,6 +219,11 @@ root = "SolanaTokenFrames"
 [[lean_exe]]
 name = "solana-trjitt-batch"
 root = "SolanaTrjittBatch"
+
+# The programs of the kernel's runs are the files (SolanaLift.SolanaSquaredSbpfRuns).
+[[lean_exe]]
+name = "solana-deployed-runs"
+root = "SolanaDeployedRuns"
 
 [[lean_exe]]
 name = "solana-trjitt-mapped-test"

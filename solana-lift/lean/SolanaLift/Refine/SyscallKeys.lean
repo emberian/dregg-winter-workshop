@@ -50,16 +50,16 @@ theorem key_log (f : Svm.FeatureSet) : Svm.syscallByKey f false SYS_SOL_LOG = so
 
 theorem memcpy_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY j =
     match consumeCu j (memOpCuCost (j.getReg 3)) with
-    | none => .halt .outOfCompute { j with cu := -1 }
+    | none => .halt .syscallAbort { j with cu := 0 }
     | some s1 =>
       if j.getReg 3 > 0 && absDiffU64 (j.getReg 1) (j.getReg 2) < j.getReg 3 then
         .halt .syscallAbort s1
       else
         match resolveReadSlice c.vm s1.mem (j.getReg 2) (j.getReg 3) with
-        | none => .halt .accessViolation s1
+        | none => .halt .syscallAbort s1
         | some (srcBuf, srcOff) =>
           match blitGuestSliceFrom c.vm s1.mem (j.getReg 1) srcBuf srcOff (j.getReg 3) with
-          | none => .halt .accessViolation s1
+          | none => .halt .syscallAbort s1
           | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
 
 theorem absDiff_toNat (a b : UInt64) :
@@ -181,13 +181,13 @@ theorem key_memmove (f : Svm.FeatureSet) :
 
 theorem memmove_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_MEMMOVE j =
     match consumeCu j (memOpCuCost (j.getReg 3)) with
-    | none => .halt .outOfCompute { j with cu := -1 }
+    | none => .halt .syscallAbort { j with cu := 0 }
     | some s1 =>
       match resolveReadSlice c.vm s1.mem (j.getReg 2) (j.getReg 3) with
-      | none => .halt .accessViolation s1
+      | none => .halt .syscallAbort s1
       | some (srcBuf, srcOff) =>
         match blitGuestSliceFrom c.vm s1.mem (j.getReg 1) srcBuf srcOff (j.getReg 3) with
-        | none => .halt .accessViolation s1
+        | none => .halt .syscallAbort s1
         | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
 
 /-- **`sol_memmove_`.** -/
@@ -233,10 +233,10 @@ theorem memmove_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) 
 
 theorem log_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_LOG j =
     match consumeCu j (if j.getReg 2 ≥ 100 then j.getReg 2 else 100) with
-    | none => .halt .outOfCompute { j with cu := -1 }
+    | none => .halt .syscallAbort { j with cu := 0 }
     | some s1 =>
       match resolveReadSlice c.vm s1.mem (j.getReg 1) (j.getReg 2) with
-      | none => .halt .accessViolation s1
+      | none => .halt .syscallAbort s1
       | some (buf, off) =>
         if !isValidUtf8Slice buf off (j.getReg 2).toNat then .halt .syscallAbort s1
         else .cont (s1.setReg 0 0) := rfl
@@ -328,7 +328,7 @@ theorem key_logPubkey (f : Svm.FeatureSet) :
 def Charges100 (k : UInt32) : Prop :=
   ∀ (c : SyscallCfg) (j : VmState), solanaBuiltinSyscallHandler c k j =
     match consumeCu j 100 with
-    | none => .halt .outOfCompute { j with cu := -1 }
+    | none => .halt .syscallAbort { j with cu := 0 }
     | some s1 => .cont (s1.setReg 0 0)
 
 theorem charges100_log64 : Charges100 SYS_SOL_LOG_64 := fun _ _ => rfl
@@ -371,10 +371,10 @@ theorem logComputeUnits_keyRel {p : Svm.Program} {c : SyscallCfg} (f : Svm.Featu
 
 theorem logPubkey_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_LOG_PUBKEY j =
     match consumeCu j 100 with
-    | none => .halt .outOfCompute { j with cu := -1 }
+    | none => .halt .syscallAbort { j with cu := 0 }
     | some s1 =>
       match resolveReadSlice c.vm s1.mem (j.getReg 1) 32 with
-      | none => .halt .accessViolation s1
+      | none => .halt .syscallAbort s1
       | some _ => .cont (s1.setReg 0 0) := rfl
 
 /-- **`sol_log_pubkey`.** -/
@@ -419,10 +419,10 @@ theorem key_memset (f : Svm.FeatureSet) : Svm.syscallByKey f false SYS_SOL_MEMSE
 
 theorem memset_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_MEMSET j =
     match consumeCu j (memOpCuCost (j.getReg 3)) with
-    | none => .halt .outOfCompute { j with cu := -1 }
+    | none => .halt .syscallAbort { j with cu := 0 }
     | some s1 =>
       match fillGuestSlice c.vm s1.mem (j.getReg 1) (j.getReg 3) (j.getReg 2).toUInt8 with
-      | none => .halt .accessViolation s1
+      | none => .halt .syscallAbort s1
       | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
 
 theorem replicate_get! {n i : Nat} (v : UInt8) (hi : i < n) :
@@ -527,12 +527,12 @@ theorem key_setReturnData (f : Svm.FeatureSet) :
 
 theorem setReturnData_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_SET_RETURN_DATA j =
     match consumeCu j (j.getReg 2 / 250 + 100) with
-    | none => .halt .outOfCompute { j with cu := -1 }
+    | none => .halt .syscallAbort { j with cu := 0 }
     | some s1 =>
       if j.getReg 2 > MAX_RETURN_DATA then .halt .syscallAbort s1
       else
         match readGuestSlice c.vm s1.mem (j.getReg 1) (j.getReg 2) with
-        | none => .halt .accessViolation s1
+        | none => .halt .syscallAbort s1
         | some payload =>
           let pid := if s1.returnProgramId.size == 32 then s1.returnProgramId else zeroPubkey32
           .cont ({ s1 with returnData := payload, returnProgramId := pid }.setReg 0 0) := rfl
@@ -707,17 +707,17 @@ theorem HostAgrees.dst {c : SyscallCfg} {s : Svm.Memory} (h : HostAgrees c s) (d
 
 theorem memcmp_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP j =
     match consumeCu j (memOpCuCost (j.getReg 3)) with
-    | none => .halt .outOfCompute { j with cu := -1 }
+    | none => .halt .syscallAbort { j with cu := 0 }
     | some s1 =>
       match resolveReadSlice c.vm s1.mem (j.getReg 1) (j.getReg 3) with
-      | none => .halt .accessViolation s1
+      | none => .halt .syscallAbort s1
       | some (b1, off1) =>
         match resolveReadSlice c.vm s1.mem (j.getReg 2) (j.getReg 3) with
-        | none => .halt .accessViolation s1
+        | none => .halt .syscallAbort s1
         | some (b2, off2) =>
           match writeGuestSlice c.vm s1.mem (j.getReg 4)
               (le32Bytes (compareBytesDiffAt b1 off1 b2 off2 (j.getReg 3).toNat).toUInt32) with
-          | none => .halt .accessViolation s1
+          | none => .halt .syscallAbort s1
           | some mem' =>
             if !hostAligned c s1.mem (j.getReg 4) 4 4 then .halt .syscallAbort s1
             else .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl

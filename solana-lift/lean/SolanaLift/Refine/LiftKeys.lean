@@ -48,7 +48,7 @@ theorem stackHeight_keyRel {p : Svm.Program} {c : SyscallCfg} (f : Svm.FeatureSe
   intro j s env hs hh
   have e : solanaBuiltinSyscallHandler c SYS_SOL_GET_STACK_HEIGHT j =
       match consumeCu j 100 with
-      | none => .halt .outOfCompute { j with cu := -1 }
+      | none => .halt .syscallAbort { j with cu := 0 }
       | some st1 => .cont (st1.setReg 0 c.stackHeight.toUInt64) := rfl
   rw [e]
   cases h1 : consumeCu j 100 with

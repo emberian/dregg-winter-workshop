@@ -23,6 +23,7 @@ mod tests {
     fn legacy_spl_and_invalid_images() {
         let token = include_bytes!("../../../../solana-lift/programs/spl_token.so");
         let program = load(token).expect("load the deployed legacy token program");
+        assert_eq!(program.text_vaddr(), 0x1_0000_0120);
         assert_eq!(&token[48..52], &[0; 4]);
         let mut bad = token.to_vec();
         bad[48..52].copy_from_slice(&4u32.to_le_bytes());
@@ -47,6 +48,8 @@ mod tests {
         .expect("emit panzk/crossing-counter-sbf");
         let old = Program::from_elf(&elf).expect("legacy strict_elf loader");
         let new = load(&elf).expect("runtime ELF loader");
+        assert_eq!(old.text_vaddr(), 0x1_0000_0000);
+        assert_eq!(new.text_vaddr(), 0x1_0000_0000);
         let chain = |prog| Chain {
             id: [0x42; 50],
             assets: Default::default(),

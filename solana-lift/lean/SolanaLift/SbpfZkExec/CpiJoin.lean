@@ -43,9 +43,12 @@ structure InvokingRun (env : ExecEnv) (free : Nat) {elf : ByteArray} (rc : Runti
     ProgOk cfg code rc.prog ∧ SysCfgRel sc c ∧ c.vm = rc.prog.cfg ∧ c.checkAligned = true ∧
     -- The depth it answers is the instruction's, and the input buffer is aligned on the host.
     c.stackHeight = t.stackHeight ∧ c.inputHostBase % 4 = 0 ∧
-    j = MainnetBench.scenarioVm rc.image rc.prog sr.buffer (Int64.ofInt (cfg.budget.toNat : Int))
-      (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
-        sr.instrDataAddr else 0)) ∧
+    (j = MainnetBench.scenarioVm rc.image rc.prog sr.buffer (Int64.ofInt (cfg.budget.toNat : Int))
+        (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
+          sr.instrDataAddr else 0)) ∨
+      j = Refine.fullRoVm rc sr.buffer (Int64.ofInt (cfg.budget.toNat : Int))
+        (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
+          sr.instrDataAddr else 0))) ∧
     MemLayout cfg j.mem ∧ j.pc < 2 ^ 64 ∧
     Shape L (entryMemory rc.loaded env.heapSize sr.buffer t.resizeDelta) ∧
     joins L (rc.loaded.toProgram env.features).memCfg cfg.budget.toNat (entryCtx env t instr sr)

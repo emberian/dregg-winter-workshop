@@ -326,7 +326,7 @@ local notation "sha256FeedSlices" =>
 
 theorem logUnits_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c sysLogUnits j =
     match consumeCu j 100 with
-    | none => .halt .outOfCompute { j with cu := -1 }
+    | none => .halt .syscallAbort { j with cu := 0 }
     | some s1 => .cont (s1.setReg 0 0) := rfl
 
 /-- The units of slice `i`. -/
