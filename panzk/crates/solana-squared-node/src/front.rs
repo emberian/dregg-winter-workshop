@@ -157,7 +157,7 @@ const KINDS: [&str; 18] = [
     "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
 ];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 32] = [
+const NOT_HERE: [(&str, &str); 31] = [
     ("evm_account_create", "create the account at /evm/create"),
     ("evm_account_step", "advance the account at /evm/step"),
     ("land_note", "send the invoice to a node of the network"),
@@ -184,7 +184,6 @@ const NOT_HERE: [(&str, &str); 32] = [
     ("door", "a claim, a vote and an enrolment go to /credentials"),
     ("across_instances", "the public front accepts fixed Mosaic venues with signed payment legs"),
     ("reserve_blind_ticket", "this front does not pass it on: it goes to a node of the network"),
-    ("private_l3_settle", "no command sends this: it goes to a node of the network"),
     ("treasury_create", "this front does not pass it on: it goes to a node of the network"),
     ("treasury_pay", "this front does not pass it on: it goes to a node of the network"),
     ("treasury_upgrade", "this front does not pass it on: it goes to a node of the network"),

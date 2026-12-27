@@ -80,10 +80,9 @@ use panzk_zkvm::solana_squared::flow_settle::SelfTerms;
 use panzk_zkvm::solana_squared::note_box::NoteBox;
 use panzk_zkvm::solana_squared::reverse_order::{self, ReverseLeg};
 use panzk_zkvm::solana_squared::operator::signed_by;
-use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
 use panzk_zkvm::solana_squared::self_upgrade;
-use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Consolidation, FlowBatch, FlowPaid, FlowSelfSettle, FlowSpend, Hash, OpenedFlow, Opening, Shielded, ShieldedKey, Spend};
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Consolidation, FlowBatch, FlowPaid, FlowSelfSettle, FlowSpend, Hash, OpenedFlow, Opening, Shielded, ShieldedKey, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{consolidate_binding, exit_binding, flow_ciphertext_digest, flow_order_binding_of, flow_self_settle_binding, renew_binding};
 use panzk_zkvm::solana_squared::slot_encrypt::{SealedPayload, SingleUseTicketEnvelope, TicketSlab};
 use panzk_zkvm::solana_squared::step::child::Code;
@@ -641,21 +640,10 @@ impl Env {
         d[..32].try_into().expect("32 bytes")
     }
 
-    /// A child ledger of private programs, by its account here.
-    pub fn child_of(&self, account: &Root) -> StepChain {
-        StepChain { id: self.of.child_id(&wide(account)), profile: self.of.profile, solana: None, floors: None }
-    }
-
-    /// Know what the proofs `of` claims name: a private child, and the floors of treasuries.
+    /// Know what the proofs `of` claims name: a ledger inside this one, and the floors of treasuries.
     pub fn prepare<'a>(&mut self, claims: impl IntoIterator<Item = (&'a Claim, &'a Proof)>) -> Result<(), String> {
         for (c, p) in claims {
             match (c, p) {
-                (Claim::Leg { key, .. }, Proof::PrivateStep(leg)) => {
-                    let child = self.child_of(key);
-                    if child.code(&self.world) == Some(leg.chain) {
-                        self.world.add_step(child);
-                    }
-                }
                 (Claim::Leg { key, .. }, Proof::Step(_)) => self.know_child(key),
                 (Claim::Leg { .. }, Proof::Child(_)) => self.know_tree()?,
                 (_, Proof::Vault(_)) => self.know_floors()?,
@@ -3463,12 +3451,6 @@ impl Work {
                 self.run(&t, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "lamports": dec(*lamports), "seq": dec(self.state.seq) }))
             }
-            MempoolAction::PrivateL3Settle { child_account, funder_account, funder_auth_hex, funder_signer_pubkey_hex, private_leg_wire_hex } => {
-                let raw = unhex("a private leg", private_leg_wire_hex)?;
-                let Some(Proof::PrivateStep(l)) = read_claim_proof(&mut BinReader::new(&raw)) else { return Err("not a private child's leg".into()) };
-                let auth = funder_auth_hex.as_deref().map(|a| authority(a, funder_signer_pubkey_hex.as_deref())).transpose()?;
-                self.private(env, *child_account, funder_account.zip(auth), *l).map(|()| Value::Null)
-            }
             MempoolAction::SettleChild { child, above, arrivals, calls, batch_hex } => self.settle_child(env, *child, above, arrivals, calls, batch_hex).map(|()| Value::Null),
             MempoolAction::SettleBelow(s) => self.settle_below(env, s),
             MempoolAction::TreasuryCreate { owner_pubkey_hex, floor_hex, circuit_code_hex, statement_words, zolean_cert_hex } => {
@@ -4224,69 +4206,6 @@ impl Work {
         let kept = &self.state.below[&s.account];
         Ok(json!({ "batches": dec(kept.batches), "commitment": hex::encode(wide(&kept.ledger.root())) }))
     }
-
-    /// Settle a batch of a private child: its account, who pays its deposits, and the pool and the notes where it buys.
-    fn private(&mut self, env: &Env, child: Root, funder: Option<(Root, (Auth, Option<Proof>))>, l: PrivateLeg) -> Result<(), String> {
-        let sum = |i: &mut dyn Iterator<Item = u64>| i.map(i128::from).sum::<i128>();
-        let paid = l.pays.iter().map(Pays::exit).collect::<Option<Vec<_>>>().ok_or("an amount")?;
-        let taken = sum(&mut l.deposits.iter().map(|d| d.n));
-        let small = |n: i128| i64::try_from(n).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount".to_string());
-        let gained = small(taken - sum(&mut paid.iter().map(|e| e.n)))?;
-        let buys: Vec<Buy> = l.pays.iter().filter_map(|p| if let Pays::Order(b) = p { Some(*b) } else { None }).collect();
-        let asks: Vec<Ask> = buys.iter().map(Buy::ask).collect();
-        let fee = buys.iter().try_fold(0u64, |s, b| s.checked_add(b.fee)).ok_or("an amount")?;
-        let bought = match (asks.is_empty(), &env.pool, self.state.pool) {
-            (true, ..) => None,
-            (false, Some(p), Some(pool)) => {
-                let seed = env.seed(b"child-orders", &[&wide(&l.batch.post)]);
-                let (o, proof) = fission::prove(&p.amm, &pool, &asks, env.profile(), seed).map_err(why)?;
-                // It is this node's, and another one each time that the leg is tried.
-                checked::here(|| proof.verify(&pool.commitment(), &o.after.commitment(), &o.gained, env.profile())).map_err(why)?;
-                let made = buys.iter().zip(&o.paid).map(|(b, n)| (*b, *n)).collect::<Vec<_>>();
-                let cms: Vec<Hash> =
-                    made.iter().map(|(b, n)| DrgPool5Note::standard(amm::note_asset(b.asset), *n, b.owner, b.salt).commitment()).collect();
-                let m = self.state.notes.as_ref().ok_or("no shielded account")?.bought(made, self.slot())?;
-                Some((p, o, proof, m, cms))
-            }
-            _ => return Err("orders for a ledger without a pool".into()),
-        };
-        let (salt, exits, keys) = (private_l3::settle_salt(&l.deposits, l.nonce), l.opening.exits.clone(), l.opening.keys.clone());
-        let (mut legs, mut proofs) = (Vec::new(), Vec::new());
-        let (mut funder, mut private, mut bought) = (funder, Some(l), bought);
-        let (mut pool_leg, mut notes_leg) = (None, None);
-        if let Some((p, o, proof, m, cms)) = bought.take() {
-            pool_leg = Some((p.pool, o, proof, p.shielded.asset));
-            notes_leg = Some((p.notes, m, cms, p.shielded.asset));
-        }
-        for key in keys {
-            if key == child {
-                let l = private.take().ok_or("the child twice")?;
-                legs.push(leg(key, l.batch.post, gained, (NATIVE, 0), Auth::Claimed));
-                proofs.push(Proof::PrivateStep(Box::new(l)));
-            } else if funder.as_ref().is_some_and(|f| f.0 == key) {
-                let (_, (auth, proof)) = funder.take().expect("a funder");
-                let com = narrow(&vk_account(self.batch.ledger(), &key)?.commitment).ok_or("a commitment")?;
-                legs.push(leg(key, com, -small(taken)?, (NATIVE, 0), auth));
-                proofs.extend(proof);
-            } else if pool_leg.as_ref().is_some_and(|x| x.0 == key) {
-                let (_, o, proof, asset) = pool_leg.take().expect("the pool");
-                legs.push(leg(key, o.after.commitment(), o.gained[0], (asset, o.gained[1]), Auth::Claimed));
-                self.state.pool = Some(o.after);
-                proofs.push(Proof::FissionedPool(Box::new(proof)));
-            } else if notes_leg.as_ref().is_some_and(|x| x.0 == key) {
-                let (_, m, cms, asset) = notes_leg.take().expect("the notes");
-                legs.push(leg(key, m.after.commitment(), m.moved[0], (asset, m.moved[1]), Auth::Claimed));
-                self.notes_made(env, m.after, cms, vec![], true);
-                proofs.push(Proof::Shielded(Box::new(m.leg)));
-            } else {
-                return Err("an account the settlement does not move".into());
-            }
-        }
-        if private.is_some() || funder.is_some() || pool_leg.is_some() || notes_leg.is_some() {
-            return Err("the settlement leaves out an account".into());
-        }
-        self.run(&Transaction { salt, legs, exits, fee, writes: vec![] }, proofs)
-    }
 }
 
 /// The circuit with this code.
@@ -4437,7 +4356,6 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::ReverseOrderFund { terms_hex, .. } => reverse_terms(terms_hex).map(|t| t.address()).into_iter().collect(),
         MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map(|l| l.terms.address()).into_iter().collect(),
         MempoolAction::LandNote { note, fee, memo, .. } => note_box(env, note, *fee, *memo).map(|(b, _)| b.address()).into_iter().collect(),
-        MempoolAction::PrivateL3Settle { child_account, funder_account, .. } => std::iter::once(*child_account).chain(*funder_account).collect(),
         MempoolAction::TreasuryPay { address_hex, .. }
         | MempoolAction::TreasuryUpgrade { address_hex, .. }
         | MempoolAction::BountyPay { address_hex, .. }
@@ -4773,11 +4691,6 @@ impl Draft {
                 Ok(Step::Venue(t, touches(env, &item.action)))
             }
             a => {
-                let trades = matches!(a, MempoolAction::PrivateL3Settle { .. }) && !(self.swaps.is_empty() && self.trades.is_empty());
-                if trades {
-                    // The pool has one leg a transaction and the trades' prices are made: a child may buy in the next batch.
-                    return Err("the pool already trades in this batch: send it for the next".into());
-                }
                 let beside = Beside {
                     seed: item.seed_hex.as_deref().map(|s| decode_hex_exact("a seed", s)).transpose()?,
                     paid: item.paid_hex.as_deref().map(|s| decode_hex_exact("a signature", s)).transpose()?,

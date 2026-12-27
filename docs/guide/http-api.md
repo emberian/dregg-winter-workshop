@@ -178,7 +178,6 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `reserve_blind_ticket` | no | A ticket for an order that is sealed to one |
 | `settle_child` | at `/improve` | `child`, `message_hex`, `signatures_hex`: a message of this ledger that sends accounts down or takes them up; `arrivals`, `calls`: the data of those that go down, and the child's own messages; `batch_hex`: the proof. Anybody may send it |
 | `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-node/src/below.rs` says what each is |
-| `private_l3_settle` | no | A batch of a private child ledger. No command sends this |
 | `across_instances` | Mosaic with signed payments | A [public venue transaction](#public-venue-transactions) or, directly at a node, an exchange between ledgers |
 | `shielded_faucet`, `flow_curve_order`, `shielded_exit`, `shielded_renew`, `shielded_consolidate` | no | What `/faucet`, `/swap`, `/exit`, `/renew` and `/consolidate` make |
 | `bridge_mint` | no | `mint_hex`, `decimals`: register a mint of Solana, so that its tokens stay with accounts here ([Tokens of Solana](operating.md#tokens-of-solana)) |

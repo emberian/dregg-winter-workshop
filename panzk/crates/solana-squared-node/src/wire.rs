@@ -3,7 +3,7 @@
 //! - Peer-to-peer consensus (`Registration`, `PublishedTicketKey`, `BlindBatch`, `Vote`, `Certificate`,
 //!   `TicketRelease`, `Settled`, ZODA `Availability` & DA strips),
 //! - Authenticated Mempool / Desk submissions (plain transfers, `pqtr-sched` blind orders, `ProofFission`
-//!   AMM orders, `ShieldedAmm` Pool5 swap/exit intents, `PrivateL3` sBPF legs, `.zolean` treasury upgrades),
+//!   AMM orders, `ShieldedAmm` Pool5 swap/exit intents, `.zolean` treasury upgrades),
 //! - Horizontal Prover Worker queue (`ProverJob` single-batch & `GF(2^192)` `BatchSpan`, `ProverOutput`),
 //! - Watchtower gossip (`Preconf`) and `Solana² Cipherclerk` / Web Desk light-client RPC payloads.
 
@@ -48,7 +48,6 @@ use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, Step
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
 use panzk_zkvm::solana_squared::guarded_wallet::{Approval as WalletApproval, Devices as WalletDevices, Formula as WalletFormula, Move as WalletMove, Policy as WalletPolicy, Request as WalletRequest, Slot as WalletSlot, State as WalletState, WalletLeg};
 use panzk_zkvm::solana_squared::operator;
-use panzk_zkvm::solana_squared::private_l3::{Hidden, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
     Buy, Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
@@ -61,7 +60,7 @@ use panzk_zkvm::solana_squared::polytope_margin::settlement::{Cover, Destination
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
 use panzk_zkvm::solana_squared::step::fold::Told;
 use panzk_zkvm::solana_squared::step::{
-    BatchZk, HiddenBatch, Moves, ProvingTape, Root, Signature,
+    BatchZk, Moves, ProvingTape, Root, Signature,
 };
 use panzk_zkvm::solana_squared::vault::{FloorSpec, VaultProof};
 use panzk_zkvm::solana_squared::{Account, Deposit};
@@ -1149,10 +1148,6 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.u8(23);
             w.root(&code.tree);
         }
-        VkDesc::PrivateStep(chain) => {
-            w.u8(6);
-            w.fixed(chain);
-        }
         VkDesc::Agile(t) => {
             w.u8(22);
             let mut b = Vec::new();
@@ -1222,7 +1217,6 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         4 => VkDesc::FissionedPool(read_pool_key(r)?),
         33 => VkDesc::HidingShielded(HidingKey { asset: r.u64()?, epoch_slots: r.u64()? }),
         5 => VkDesc::Shielded(read_shielded_key(r)?),
-        6 => VkDesc::PrivateStep(r.fixed::<50>()?),
         23 => VkDesc::Child(Code { tree: r.root()? }),
         20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, pieces: [r.fixed()?, r.fixed()?, r.fixed()?], moving: r.fixed()? }),
         31 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?, agent::Mind::from_bytes(r.slice(agent::MOST_MIND)?)?),
@@ -1518,37 +1512,6 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                     w.root(salt);
                 }
             }
-        }
-        Proof::PrivateStep(pl) => {
-            w.u8(6);
-            w.fixed(&pl.chain);
-            w.u8(pl.tier);
-            w.root(&pl.batch.post);
-            w.root(&pl.batch.claims);
-            w.bytes(&pl.batch.proof.to_bytes());
-            w.u32(pl.runs.len() as u32);
-            for h in pl.runs.iter().chain([&pl.runtime, &pl.host]) {
-                w.root(&h.root);
-                w.bytes(&h.proof.to_bytes());
-            }
-            w.u32(pl.deposits.len() as u32);
-            pl.deposits.iter().for_each(|x| w.fixed(&x.to_bytes()));
-            w.u32(pl.pays.len() as u32);
-            for p in &pl.pays {
-                match p {
-                    Pays::Order(b) => {
-                        w.u8(0);
-                        write_buy(w, b);
-                    }
-                    Pays::Above { to, lamports } => {
-                        w.u8(1);
-                        w.root(to);
-                        w.u64(*lamports);
-                    }
-                }
-            }
-            w.u64(pl.nonce);
-            write_tx_opening(w, &pl.opening);
         }
         // A message with its accounts as they were: whoever reads this runs it. First what comes up out of a child by it, if anything does.
         Proof::Solana(p) if p.steps.is_none() && p.runs.is_empty() => {
@@ -2250,52 +2213,6 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             Proof::Shielded(Box::new(ShieldedLeg { key, before, op, routed }))
         }
         20 => Proof::Collection(Box::new(CollectionLeg::from_bytes(r.slice(4 << 20)?)?)),
-        6 => {
-            let chain = r.fixed::<50>()?;
-            let tier = r.u8()?;
-            let batch = HiddenBatch { post: r.root()?, claims: r.root()?, proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)? };
-            let nc = r.u32()? as usize;
-            if nc > 256 {
-                return None;
-            }
-            let mut hidden = || Some(Hidden { root: r.root()?, proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)? });
-            let runs = (0..nc).map(|_| hidden()).collect::<Option<Vec<_>>>()?;
-            let (runtime, host) = (hidden()?, hidden()?);
-            let nd = r.u32()? as usize;
-            if nd > 1024 {
-                return None;
-            }
-            let deposits = (0..nd).map(|_| Some(Crossing::from_bytes(&r.fixed()?))).collect::<Option<Vec<_>>>()?;
-            let np = r.u32()? as usize;
-            if np > 1024 {
-                return None;
-            }
-            let mut pays = Vec::with_capacity(np);
-            for _ in 0..np {
-                pays.push(match r.u8()? {
-                    0 => Pays::Order(read_buy(r)?),
-                    1 => Pays::Above {
-                        to: r.root()?,
-                        lamports: r.u64()?,
-                    },
-                    _ => return None,
-                });
-            }
-            let nonce = r.u64()?;
-            let opening = read_tx_opening(r)?;
-            Proof::PrivateStep(Box::new(PrivateLeg {
-                chain,
-                tier,
-                batch,
-                runs,
-                runtime,
-                host,
-                deposits,
-                pays,
-                nonce,
-                opening,
-            }))
-        }
         BROUGHT => {
             let n = r.u32().filter(|n| (1..=64).contains(n))?;
             let brought: BTreeMap<_, _> = (0..n).map(|_| Some((r.fixed()?, (r.fixed()?, r.vec(16 << 20)?)))).collect::<Option<_>>()?;
@@ -2741,14 +2658,6 @@ pub enum MempoolAction {
         /// With it the merged note is clean before a gated pool: it shows every note that is merged innocent (`MergeAdmission`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_hex: Option<String>,
-    },
-    /// Settle a `PrivateL3` confidential sBPF v3 child ledger batch into its parent account.
-    PrivateL3Settle {
-        child_account: Root,
-        funder_account: Option<Root>,
-        funder_auth_hex: Option<String>,
-        funder_signer_pubkey_hex: Option<String>,
-        private_leg_wire_hex: String,
     },
     /// Settle a batch of a child of this ledger ([`crate::child`]), by a message here that sends accounts down to it or takes them up.
     SettleChild {

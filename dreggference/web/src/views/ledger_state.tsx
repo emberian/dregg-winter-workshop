@@ -52,7 +52,7 @@ export function LedgerState(p: { chain: Chain; child?: Child }) {
     catch (e) { setInvalid(said(e)); }
   }
   const child = () => selected()?.path.startsWith("/child/") ? selected()!.path.slice(7) : undefined;
-  const actions: Action[] = ["settle_child", "settle_below", "private_l3_settle", "across_instances"];
+  const actions: Action[] = ["settle_child", "settle_below", "across_instances"];
   return <>
     <Panel title="Ledger state" side={<Show when={selected()}><button type="button" disabled={state.loading} onClick={() => void refetch()}>Refresh</button></Show>}>
       <Show when={p.chain.network()?.solana}>

@@ -18,7 +18,6 @@ const descriptor = vaultDescriptor(treasury), target = { address: addr, descript
 const proof = "01000000ab";
 const batch = zero(60) + proof;
 const settle = { account: addr, number: max, entries: "[]", acts: "[]", with: "[]", at: "0", fee: "200000", proof_hex: zero(18) };
-const privateLeg = "06" + zero(115) + proof + zero(4) + (zero(32) + proof).repeat(2) + zero(20) + "01000000" + addr;
 const child = { child: "3", message_hex: "1234", signatures_hex: JSON.stringify([sig]), arrivals: JSON.stringify([[addr, ""]]),
   calls: JSON.stringify([{ message_hex: "01", signatures_hex: [sig] }]), batch_hex: batch };
 const leg = { account: addr, commitment: zero(32), lamports: "-9223372036854775808", asset: max, amount: "-1" };
@@ -98,10 +97,6 @@ export function checkProtocolActions(check) {
     assert.throws(() => prepare("settle_below", { ...settle, at: "1" }));
     assert.throws(() => prepare("settle_below", { ...settle, fee: "199999" }));
     assert.throws(() => prepare("settle_below", { ...settle, acts: JSON.stringify([{ ...inner, acts: [{ ...inner, acts: [inner] }] }]) }));
-    const p = { child_account: addr, private_leg_wire_hex: privateLeg };
-    assert.equal(json("private_l3_settle", p).funder_account, null);
-    assert.throws(() => json("private_l3_settle", { ...p, funder_account: addr }));
-    assert.throws(() => json("private_l3_settle", { ...p, private_leg_wire_hex: privateLeg.slice(2) }));
   });
   test("numbered and nested ledgers reject malformed or substituted state", () => {
     const v = { address: addr, commitment: floor, accounts: [], state_hex: "01", batches: max, lamports: "0" };

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Phase II compatibility tests. Guest programs, PrivateStep, treasury
+//! Phase II compatibility tests. Guest programs, treasury
 //! admission and secondary market writes still need the old vault.
 //! The ordinary network and the seeder run on the proof vault.
 
@@ -8,13 +8,9 @@ use super::*;
 pub(super) const EXECUTION: L1ExecutionKind = L1ExecutionKind::CommitteeFastPath;
 
 #[test]
-fn private_child_and_treasury_upgrade() {
+fn treasury_upgrade() {
     let n = Net::up(EXECUTION);
     let events = Events::of(&n.sequencer);
-    let alice = user(60);
-    n.open_account(&alice);
-    n.deposit(&address_of(&account_of(&alice)), 10_000_000);
-    timed("a private child", || a_private_child_settles(&n, &alice));
     let (treasury, candidates) = timed("a treasury", || a_treasury_upgrades_itself(&n));
     timed("a corrupt operator", || members_sign_only_what_they_locked(&n, &events, &treasury, &candidates));
 }

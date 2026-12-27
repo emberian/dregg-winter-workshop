@@ -25,7 +25,7 @@ use panzk_zkvm::solana_squared::shielded_amm::NoteRecord;
 
 use crate::holder::Holder;
 use panzk_zkvm::solana_squared::shielded_note::flow_order_binding;
-use panzk_zkvm::solana_squared::step::{HiddenBatch, Keys};
+use panzk_zkvm::solana_squared::step::Keys;
 
 const SOL: u64 = 1_000_000_000;
 
@@ -2786,59 +2786,6 @@ fn turn_sys_runs_a_blind_order_after_its_fee_and_before_clearing() {
     let mut chain = UnifiedInputsChain::from_cursor(assembled.place.inbox_chain, assembled.inbox);
     chain.append_anchor(&seal.inputs_root, &seal.zoda_da_root);
     assert_eq!(chain.words(), frame.inputs_chain);
-}
-
-/// A child's order is bought with a proof of the pool's that each node makes itself, a new one at every try. What waits is the child's proofs and never that one, or the order would wait for ever; and
-/// nothing is in the draft before they are checked.
-#[test]
-fn a_childs_order_waits_for_the_childs_proofs_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
-    let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
-    let (sequencer, member) = (env(1), env(2));
-    let state = DeskState::genesis(&member, m).unwrap();
-    let mut t = Two::new(sequencer, member, state);
-    let pool = t.member.pool.clone().unwrap();
-    let code = t.member.child_of(&[0; 4]).code(&World::default()).unwrap();
-    let (vk, plain) = (vk_of(&VkDesc::PrivateStep(code)), PLAIN);
-    let child = home_of(&vk, None, &plain, 0);
-    let create = MempoolAction::CreateAccount { vk, commitment: plain, number: 0, signer_pubkey_hex: None };
-    t.batch(&[(address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![create], &[]);
-    t.batch(&[(address_of(&child), SOL)], vec![], &[]);
-
-    let buy = Buy {
-        pool: pool.shielded.pool, asset: pool.shielded.asset, lamports: 600_000, least: 1, fee: 5_000, until: t.state.ledger.slot + 5, owner: [9; 32], salt: [3; 24], shielded: pool.notes,
-    };
-    // Proofs of something else, which nobody knows before they are checked.
-    let proof = fission::prove(&pool.amm, &t.state.pool.unwrap(), &[buy.ask()], t.member.profile(), [5; 32]).unwrap().1.proof;
-    let of = |n: u64| private_l3::Hidden { root: [n; 4], proof: proof.clone() };
-    let runs = private_l3::tier::TIERS[0].runs;
-    let leg = PrivateLeg {
-        chain: code,
-        tier: 0,
-        batch: HiddenBatch { post: [8, 0, 0, 0], claims: [0; 4], proof: proof.clone() },
-        runs: (0..runs as u64).map(of).collect(),
-        runtime: of(100),
-        host: of(101),
-        deposits: vec![],
-        pays: vec![Pays::Order(buy)],
-        nonce: 1,
-        opening: Opening { exits: vec![], keys: vec![child, pool.notes, pool.pool] },
-    };
-    let mut w = BinWriter::new();
-    crate::wire::write_claim_proof(&mut w, &Proof::PrivateStep(Box::new(leg))).unwrap();
-    let settle = MempoolAction::PrivateL3Settle {
-        child_account: child, funder_account: None, funder_auth_hex: None, funder_signer_pubkey_hex: None, private_leg_wire_hex: hex::encode(w.finish()),
-    };
-    let mut draft = Draft::new(&mut t.member, &t.state, &[]).unwrap();
-    let jobs = checked::deferring(|| assert_eq!(draft.offer(&mut t.member, settle.clone().into()), Err(checked::WAITS.into()))).unwrap_err();
-    // The child's batch, its runs and the runtime. The host's is of other runs than these, which shows without a check.
-    assert_eq!((jobs.len(), draft.items().len()), (1 + runs + 1, 0));
-    jobs.into_iter().for_each(checked::Job::run);
-    let why = checked::deferring(|| draft.offer(&mut t.member, settle.into())).unwrap().unwrap_err();
-    assert_eq!(draft.items().len(), 0);
-    assert!(why.contains("the child's batch"), "{why}");
 }
 
 #[test]

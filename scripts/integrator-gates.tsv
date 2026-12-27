@@ -501,7 +501,7 @@ ssq17-pq-wallet	panzk-zkvm	test:solana_squared_pq_wallet	-	a_wallet	light	-	--no
 vinf7-withdrawal-gate	panzk-zkvm	test:solana_squared_erc8551_gate	-	a_clean a_drain a_gate	light	-	--nocapture
 vinf9-qwen-gate	panzk-zkvm	test:solana_squared_qwen24l_gate	-	a_	light	-	--nocapture
 ssq32-private-defi	panzk-zkvm	test:solana_squared_private_defi	-	many_owners a_batch_fills a_clearing_leaves a_private	light	-	--nocapture
-private-batch-swaps	solana-squared-node	lib	-	private_offers_cross a_member_makes a_childs_order_waits	light	-	--nocapture
+private-batch-swaps	solana-squared-node	lib	-	private_offers_cross a_member_makes	light	-	--nocapture
 gpu3-width	dsig-vulkan	test:field_width_differential	-	at_192 at_320 at_both_fields	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 gpu3-width	dsig-vulkan	test:differential	-	dense_session_on_streams wiring_blocks weighted_zerocheck live_row_weight zerocheck_bit_sums device_rounds_have_the_host_transcript	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 gpu3-width	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_at_192_made_on_the_gpu_has_the_cpu_bytes	light	DSIG_VULKAN_REQUIRE_GPU=1 DSIG_REQUIRE_VULKAN=1	--ignored --nocapture --test-threads=1
@@ -550,7 +550,7 @@ ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests ops::tests
 ssq-node	solana-squared-node	lib	-	core::stake_tests:: demo_seed::maker::tests:: follow::tests:: inputs::a_batch_that_opens watch::tell::tests::	light	-	--nocapture
 ssq-node	solana-squared-node	test:multi_node_e2e	-	maker::	heavy	GATE_GB=16	--nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	net::tests::success_envelopes_preserve_the_wire_values	light	-	--exact
-ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes legacy_claims::private_child_and_treasury_upgrade a_dead_committee a_counter_crosses faults:: outside:: terms::	heavy	-	--nocapture --test-threads=1
+ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes legacy_claims::treasury_upgrade a_dead_committee a_counter_crosses faults:: outside:: terms::	heavy	-	--nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	book::tests core::sequencer:: core::bodies::tests core::committee::tests core::shelf::tests core::finals::tests core::producers::tests core::observer::tests wal::tests purse::tests terms::tests	light	-	--nocapture
 ssq-node	solana-squared-node	test:chaos_netsim	-	lock_across crash_and_wal prover_backlog a_member_that_missed one_broken_promise a_prover_holds no_claim_keeps the_provers_part a_proof_that_takes a_batch_s_two a_lamport_at_a_time an_empty_purse committees_hand_over	light	-	--nocapture
 ssq-node	solana-squared-node	test:samasika_consensus	-	five_producers a_second_block_on a_longer_chain two_blocks producers_that_crash whoever_was_away the_stake_certifies two_statements a_better_chain a_long_time the_chain_grows before_an_outage a_fork_without a_block_with_orders what_a_node_holds calls_for_blocks_that	light	-	--nocapture

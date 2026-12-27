@@ -707,7 +707,6 @@ test("senders: the node reads each request that the pages of treasuries, bountie
     across_instances: [{ salt: addr, fee: "5000", legs: JSON.stringify([leg]) }],
     settle_child: [{ child: "3", message_hex: "1234", signatures_hex: JSON.stringify([sig]), arrivals: JSON.stringify([[addr, ""]]), calls: JSON.stringify([{ message_hex: "01", signatures_hex: [sig] }]), batch_hex: zero(60) + proof }],
     settle_below: [{ account: addr, number: "0", entries: "[]", acts: "[]", with: "[]", at: "0", fee: "200000", proof_hex: zero(18) }],
-    private_l3_settle: [{ child_account: addr, private_leg_wire_hex: "06" + zero(115) + proof + zero(4) + (zero(32) + proof).repeat(2) + zero(20) + "01000000" + addr }],
   };
   const shape = /unknown (field|variant)|missing field|invalid (type|value|length)|expected .* at line|EOF while parsing|trailing characters|not JSON|no such (kind|thing)|odd number of digits|not hex/i, wrong = [];
   for (const [kind, [draft, at]] of Object.entries(cases)) {

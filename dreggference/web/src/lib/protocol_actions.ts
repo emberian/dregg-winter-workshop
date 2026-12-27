@@ -9,7 +9,7 @@ export const titles = {
   agent_create: "Create an agent", agile_create: "Create a replaceable verifier", bounty_create: "Create a circuit bounty",
   bounty_pay: "Release principal", treasury_open: "Create a treasury", treasury_create: "Create a treasury", treasury_pay: "Pay from treasury",
   treasury_upgrade: "Upgrade treasury", across_instances: "Transfer across instances",
-  settle_child: "Settle a child batch", settle_below: "Settle a nested ledger", private_l3_settle: "Settle a private ledger",
+  settle_child: "Settle a child batch", settle_below: "Settle a nested ledger",
 } as const;
 export type Action = keyof typeof titles;
 export type Draft = Record<string, string>;
@@ -96,17 +96,6 @@ function batchProof(x: unknown) {
   }
   b.take(16); b.blob(32 << 20); b.end();
   return b.data;
-}
-function privateLeg(x: unknown) {
-  const b = new Wire(bytes(x, "Private leg"), "private leg");
-  b.check(b.tag(6) === 6);
-  b.take(50 + 1 + 64); b.blob(32 << 20);
-  for (let i = b.count(256) + 2; i; i--) { b.take(32); b.blob(32 << 20); } // runs, runtime, host
-  const deposits = b.count(1024);
-  b.take(80 * deposits);
-  for (let i = b.count(1024); i; i--) b.take(b.tag(1) ? 40 : 178);
-  b.take(8); b.take(80 * b.count(1024)); b.take(32 * b.count(1024)); b.end();
-  return { data: b.data, deposits };
 }
 function authority(x: unknown, signer: string | null) {
   if (signer) return bytes(x, "Ed25519 signature", 64);
@@ -280,13 +269,6 @@ function fields(kind: Action, d: Draft, target?: Target): Row {
       return { child, ...above, arrivals, calls: array(d.calls, "Calls").map(signedMessage), batch_hex: batchProof(d.batch_hex) };
     }
     case "settle_below": return settlement(row(d, settlementFields));
-    case "private_l3_settle": {
-      const leg = privateLeg(d.private_leg_wire_hex), signer = optional(d.funder_signer_pubkey_hex, "Funder key", 32);
-      const funder = d.funder_account?.trim();
-      if (!!funder !== !!d.funder_auth_hex?.trim() || signer && !funder || leg.deposits && !funder) fail("Supply the funder account and its authorization together for deposits.");
-      return { child_account: root(d.child_account, "Private child"), funder_account: funder ? root(funder, "Funder") : null,
-        funder_auth_hex: funder ? authority(d.funder_auth_hex, signer) : null, funder_signer_pubkey_hex: signer, private_leg_wire_hex: leg.data };
-    }
   }
 }
 

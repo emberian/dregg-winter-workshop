@@ -59,11 +59,6 @@ const inputs: Record<Action, readonly Input[]> = {
     ["at", "Ledger leg position", "number", "Number of other legs before the ledger."], ["fee", "Proof fee (lamports)", "number"],
     ["proof_hex", "Folded child proof", "hex"],
   ],
-  private_l3_settle: [
-    ["child_account", "Private child account", "address"], ["private_leg_wire_hex", "Private settlement proof", "hex", "Use the complete PrivateStep leg."],
-    ["funder_account", "Deposit funder (optional)", "address"], ["funder_auth_hex", "Funder authorization (optional)", "hex"],
-    ["funder_signer_pubkey_hex", "Funder public key (optional)", "hex", "Include this key for Ed25519. Leave it blank for a one-time signature."],
-  ],
 };
 
 export function download(name: string, body: string) {
