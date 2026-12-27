@@ -12,6 +12,7 @@ import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Pan
 import { Ranges, priceOf, rootOf } from "./ranges";
 import { ClaimsView } from "./claims";
 import { MarketInstruments } from "./market_instruments";
+import { WayOut } from "./way_out";
 
 type Hall = All["hall"];
 
@@ -99,6 +100,7 @@ export function Markets(p: {
             {a => <div class="purse"><Facts of={[["SOL", sol(a().lamports)], [TOKEN, a().asset === x().asset ? token(a().tokens) : token(0n)], ...holdings().filter(g => g.amount !== "0").map(g => [g.name, count(BigInt(g.amount))] as [string, string])]} /></div>}
           </Show>
           <Show when={hasGift(x()) && !funded() && !key.loading && !session.elsewhere()}><Go of={gift} name="Get test money" busy="Getting test funds…" quiet /></Show>
+          <WayOut session={session} into="trade" />
         </section></Show>
         <MarketInstruments enabled={kind !== "new"} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
         <Switch>

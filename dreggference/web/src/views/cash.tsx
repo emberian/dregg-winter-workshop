@@ -2,6 +2,7 @@
 // Shielded notes: what the wallet holds, a private swap, an order in the open, a payment out to Solana, and an address to be paid at.
 import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup } from "solid-js";
 import { FlowSettlement } from "./flow_settlement";
+import { WayOut } from "./way_out";
 import type { Chain } from "../chain";
 import { flowProof } from "../lib/settlement";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
@@ -284,6 +285,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
       <Show when={buyLot()}>{cost => <p class="fine">One lot at the current price costs {sol(cost())}, including fees.</p>}</Show>
       <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
     </Show>
+    <WayOut session={p.session} into="trade" />
     <Show when={orderError()}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
     <Lines of={[
       rate() !== undefined && p.is !== "limit" && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
@@ -387,6 +389,7 @@ function Add(p: { session: Session }) {
       split() && ["Left out of this amount", sol((units(amount(), 9) ?? 0n) - net())],
       ["Fee", sol(fees()), "quiet"], ["Total from public account", sol(net() + fees())],
     ]} />
+    <WayOut session={p.session} into="notes" />
     <p class="fine">Deposits and exit amounts are public. Round amounts can reduce exact matches. Timing can still link payments.</p>
     <Show when={p.session.me()} fallback={<Go of={open} name="Open a wallet to start" busy="Making your keys…" />}>
       <Show when={account()} fallback={<p class="empty">This comes out of your public account. <a href="#/you">Open it and add SOL</a>.</p>}>

@@ -5,6 +5,7 @@ import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { TOKEN, base58, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
 import { FlowSettlement } from "./flow_settlement";
+import { WayOut } from "./way_out";
 import { flowLimit, flowLot, lotSize, split } from "../flow-order";
 import { usableReserves } from "../objects";
 import { recordQuoteMs } from "../lens";
@@ -379,6 +380,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
             </Show>
             <Show when={hasLiveFlow()} fallback={<p class="notice">This node cannot take private orders. <a href="#/network/node">Choose another node</a></p>}>
               <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
+              <WayOut session={p.session} into="trade" />
               <p class="fine">Each order goes separately and may fill independently.</p>
               <Go of={submitFlow} name={flowTranches().length > 1 ? `Submit ${flowTranches().length} orders` : "Submit private order"}
                 busy="Sending orders…" disabled={!flowTranches().length || paused()} />

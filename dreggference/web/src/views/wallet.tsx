@@ -20,6 +20,7 @@ import { Crossing } from "./crossing";
 import { priceOf } from "./ranges";
 import { ByPasskey, Locked } from "./passkey";
 import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
+import { WayOut } from "./way_out";
 
 type Personal = { chain: Chain; session: Session };
 const SECTIONS = [["", "Accounts"], ["pay", "Payments"], ["notes", "Notes"], ["crossing", "Move SOL"], ["keys", "Keys"]] as const;
@@ -453,7 +454,7 @@ function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> })
   const here = () => <div class="option"><Go of={fresh} name="Open an account here" busy="Making your keys…" quiet={first() !== "here"} />
     <p class="fine">This browser stores your key. Save your recovery code to use the wallet elsewhere.</p></div>;
   const key = () => <Show when={passkeys()}><div class="option"><ByPasskey session={session} name={session.waits() ? "Open my account" : "Open an account with a passkey"} busy="Waiting for your passkey…" quiet={first() !== "passkey"} then={byPasskey} />
-    <p class="fine">{session.waits() ? "Use the passkey that you opened this account with." : "Most passkeys make the account’s keys. There is then no recovery code, and losing the passkey means losing the account."}</p></div></Show>;
+    <Show when={session.waits()}><p class="fine">Use the passkey that you opened this account with.</p></Show></div></Show>;
   /** Whether the passkey that this browser waits for makes the keys, or only signs for a wallet that is stored here. */
   const [makes] = createResource(session.waits, () => session.ofPasskey());
   const byCode = () => <div class="option"><Show when={restoring()} fallback={<button type="button" class="text" onClick={() => setRestoring(true)}>I have a recovery code</button>}>
@@ -517,6 +518,7 @@ function Send(p: { chain: Chain; session: Session; gate: Gate }) {
       <Show when={names()}><Field name="To" value={to()} set={write} placeholder="@name" help="Leave blank to create a payment link." /></Show>
       <Show when={found()}>{f => <Who session={p.session} of={f()} changed={() => void find.start()} />}</Show>
       <Show when={!to().trim()}><p class="fine">Anyone with the link can claim the SOL. Share it privately. You can reclaim the payment until someone takes it.</p></Show>
+      <WayOut session={p.session} into="link" />
       <Show when={found() && !found()?.payment}><p class="outcome" role="alert" data-is="failed">This name has no payment address.</p></Show>
       <Show when={p.chain.network()?.oneTime === false && p.gate.ready()}>
         <p class="fine">Link payments use a separate wallet account. Funding it from your public balance costs an additional {sol(FEE)}.</p>
@@ -564,6 +566,7 @@ function AddTo(p: { chain: Chain; session: Session }) {
   });
   const free = doing(async () => (await session.act(x => x.faucet())) || "Test SOL received.");
   return <>
+    <WayOut session={session} into="account" />
     <Show when={!chain.network()?.oneTime}>
       <p class="fine">This network’s faucet issues private notes. They don’t increase your public balance. <Show when={chain.runs().markets}><a href="#/markets">Get public test funds in Markets</a>.</Show></p>
     </Show>

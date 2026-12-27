@@ -7,6 +7,7 @@ import { base58, count, money, size, sol, units } from "../format";
 import type { Session } from "../session";
 import { Copy, Facts, Field, Go, Panel, Rows, bad, doing, good, type Fact } from "../ui";
 import { Activity } from "./cash";
+import { WayOut } from "./way_out";
 
 export function Crossing(p: { chain: Chain; session: Session }) {
   const { session } = p, asset = () => p.chain.state()?.of?.asset ?? null, vault = () => p.chain.status()?.vault;
@@ -30,6 +31,7 @@ export function Crossing(p: { chain: Chain; session: Session }) {
           <Field name="Amount" unit="SOL" value={amount()} set={v => { setAmount(v); deposit.clear(); withdraw.clear(); }} numeric placeholder="0" />
           <Go of={deposit} name="Deposit to Solana²" busy="Depositing…" disabled={none() && p.chain.network()?.solana === null} />
           <Go of={withdraw} name="Withdraw to Solana" busy="Withdrawing…" quiet disabled={!account()} />
+          <Show when={p.chain.network()?.oneTime}><WayOut session={session} into="account" /></Show>
         </div>
         <Panel title="On Solana²">
           <Switch fallback={<p class="empty" role="status">Reading account…</p>}>
