@@ -117,6 +117,51 @@ theorem Traded.authorizedVenue {H : Comp} {Q : Asked} (nb : ¬ Book.Broken H Q)
     · rw [← ecnt, ← gains.lamports, ← gains.amount, ← gains.before, ← gains.after, ← gains.terms]
       exact books name' hn (outOf mem base') (sound base' name' proof)
 
-#assert_std_axioms Traded.venue Traded.authorizedVenue
+/-- Read the two checked records of lane 16 together when the orders book
+certifies an atomic co-signed payment group (`PaymentsSaid`) anchored on a
+48×3 public clearing receipt. Its pre-state, post-state, terms and zero gains
+come from the same statement as the payment count and receipt digest matched
+against the signed-orders book. -/
+theorem Traded.clearedRoot {H : Comp} {Q : Asked} (nb : ¬ Book.Broken H Q)
+    {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap}
+    (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
+    {ns : List Dg} (hns : ChainIn H Q Dg.zero ns)
+    (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S →
+      PaymentsSaid H Q (dgS S (nameWords + instAt)) (dgS S (nameWords + preAt))
+        (dgS S (nameWords + settledAt)) ((List.range 14).map fun i => S (nameWords + (outsAt + i))))
+    {inst prior final : Dg} (h : Traded H Q C mem inst (chain H ns) prior final) :
+    ∃ (l : List Dg) (S : Nat → Word) (mid tx market terms pre post : Dg) (d0 d1 nonce slot : Word),
+      let claim := legOf tx market post d0 0#64 d1 pre (provenKey H (chain H l) terms 0#64) inst nonce slot
+      ChainIn H Q Dg.zero claim ∧ Q mid (chain H claim) ∧ final = H mid (chain H claim) ∧
+      ((∀ name ∈ l, ∀ st, Says name st → VenueSays (BlindCombinatorialClearing.AccountBook.RootClearingAccepted H Q) st) →
+        ClearedRootVenue H Q Says l S inst tx market prior mid terms pre post d0 d1 ∧
+        ∃ os, SignedPayments H Q inst tx market (dgS S (nameWords + (outsAt + 3))) prior mid os ∧
+          ChainIn H Q Dg.zero (os.map fun o => chain H (o.leg inst)) ∧
+          BlindCombinatorialClearing.AccountBook.RootClearingAccepted H Q pre terms post
+            (w64 os.length :: d0 :: d1 :: (dgS S (nameWords + (outsAt + 3))).words)) := by
+  obtain ⟨ns', name, base, mid, y, tx, market, a, nonce, slot, count, slips, S,
+    en, hns', member, checked, orders, leg, hc, hs, asked, last⟩ := h
+  obtain rfl : ns' = ns := chain_eq nb hns' hns en
+  have said := signed name member _ (sound base name checked)
+  rw [orders.inst, orders.acc, orders.mid] at said
+  obtain ⟨post, d0, d1, pre, l, terms, base', name', rfl, hashed, key, names, hn, proof, rfl, gains⟩ := leg
+  have payOut := said
+  obtain ⟨tx', market', receipt, os, ne, good, _, _, emid, hchain, outs⟩ := said
+  simp only [List.range, List.range.loop, List.map_cons, List.map_nil, Dg.words, List.cons_append, List.nil_append, List.cons.injEq, and_true] at outs
+  obtain ⟨o0, t0, t1, t2, t3, m0, m1, m2, m3, az, s0, s1, s2, s3⟩ := outs
+  have etx : tx' = tx := (Dg.ext t0 t1 t2 t3).symm.trans orders.tx
+  have emkt : market' = market := (Dg.ext m0 m1 m2 m3).symm.trans orders.market
+  subst tx' market'
+  obtain rfl : a = 0#64 := orders.asset.symm.trans az
+  refine ⟨l, outOf mem base', mid, tx, market, terms, pre, post, d0, d1, nonce, slot,
+    hashed, asked, last, ?_⟩
+  intro books
+  have venue : ClearedRootVenue H Q Says l (outOf mem base') inst tx market prior mid terms pre post d0 d1 := by
+    refine ⟨names, key, books, ⟨l, terms, name', rfl, key, names, hn, sound base' name' proof, gains⟩, ?_⟩
+    rw [hc, hs, ← orders.count, ← orders.tx, ← orders.market, ← orders.asset, ← orders.slips]
+    exact payOut
+  exact ⟨venue, venue.payments nb⟩
+
+#assert_std_axioms Traded.venue Traded.authorizedVenue Traded.clearedRoot
 
 end PanZk.Zkvm.SolanaSquared.Closing

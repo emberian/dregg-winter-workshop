@@ -4,6 +4,7 @@ import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 import PanZk.Zkvm.SolanaSquaredBook.Queries
 import PanZk.Zkvm.ProofFission.ClmmRangeLeg
 import PanZk.Zkvm.ProofFission.OrderbookSound
+import PanZk.Zkvm.RootClearingBook
 
 /-!
 # The account of a market in a closed batch
@@ -579,5 +580,96 @@ theorem orderbook_traded (nb : ¬ Book.Broken H Q) {b : Lob.Orderbook} (ok : b.O
   exact ⟨os, q, ht, signed, okq, com, ran, gain asset⟩
 
 #assert_std_axioms clmmSays_of_accepted lobSays_of_accepted signed_taker TradedVenue.takers clmm_traded orderbook_traded
+
+/-! ## Co-signed payment groups anchored on a 48×3 public RootBook clearing -/
+
+open PanZk.Zkvm.BlindCombinatorialClearing (RootSystemFlowBook checkRootClearing rootBook)
+open PanZk.Zkvm.BlindCombinatorialClearing.AccountBook (RootClearingAccepted)
+
+theorem rootClearingSays_of_accepted {t pre post : Dg} {outs : List Word}
+    (h : RootClearingAccepted H Q pre t post outs) :
+    VenueSays (RootClearingAccepted H Q) (statementAt t pre post outs) := by
+  have len : outs.length = 7 := by
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, rfl⟩ := h
+    rfl
+  unfold VenueSays
+  rw [statementAt_outs _ _ _ len]
+  exact h
+
+/-- Common hypotheses of lane 16 for a co-signed payment group anchored on a
+48×3 public clearing receipt. Every funding account signs the exact ordered
+claim block and the cleared post-state commitment. -/
+structure ClearedRootVenue (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop)
+    (l : List Dg) (S : Nat → Word) (inst tx market prior mid terms pre post : Dg) (d0 d1 : Word) : Prop where
+  names : ChainIn H Q Dg.zero l
+  key : ChainIn H Q (provenHead 0#64) (provenBlocks (chain H l) terms)
+  books : ∀ name ∈ l, ∀ st, Says name st → VenueSays (RootClearingAccepted H Q) st
+  shown : ProvenBy H Q Says S (provenKey H (chain H l) terms 0#64) pre post d0 0#64 d1
+  signed : PaymentsSaid H Q inst prior mid
+    (S (nameWords + outsAt) :: (tx.words ++ (market.words ++ (0#64 :: (dgS S (nameWords + (outsAt + 3))).words))))
+
+def SignedPayments (H : Comp) (Q : Asked) (inst tx market receipt prior mid : Dg) (os : List Payment) : Prop :=
+  os ≠ [] ∧
+  (∀ o ∈ os, o.Good H Q inst market tx receipt (chain H (os.map fun p => chain H (p.leg inst)))) ∧
+  mid = chainFrom H prior (os.map fun o => chain H (o.leg inst))
+
+theorem ClearedRootVenue.payments (nb : ¬ Book.Broken H Q) {pre : Dg}
+    (v : ClearedRootVenue H Q Says l S inst tx market prior mid terms pre post d0 d1) :
+    ∃ os, SignedPayments H Q inst tx market (dgS S (nameWords + (outsAt + 3))) prior mid os ∧
+      ChainIn H Q Dg.zero (os.map fun o => chain H (o.leg inst)) ∧
+      RootClearingAccepted H Q pre terms post
+        (w64 os.length :: d0 :: d1 :: (dgS S (nameWords + (outsAt + 3))).words) := by
+  obtain ⟨l', t', name, ek, hk, hl, hm, says, g⟩ := v.shown
+  obtain ⟨rfl, rfl, _⟩ := provenKey_inj nb v.names hl v.key hk ek
+  have acc := v.books name hm S says
+  obtain ⟨tx', market', receipt, os, ne, good, _, _, e, hchain, outs⟩ := v.signed
+  obtain ⟨count, outs⟩ := List.cons.inj outs
+  obtain ⟨t, outs⟩ := List.append_inj outs rfl
+  obtain ⟨m, outs⟩ := List.append_inj outs rfl
+  obtain ⟨_, d⟩ := List.cons.inj outs
+  have et := dg_of_words t
+  have em := dg_of_words m
+  have ed := dg_of_words d
+  subst tx' market'
+  refine ⟨os, ⟨ne, ed ▸ good, e⟩, hchain, ?_⟩
+  rw [← count, ← g.lamports, ← g.amount, ← g.before, ← g.after, ← g.terms]
+  exact acc
+
+/-- **A funded RootBook clearing closes only as one co-signed payment group against a
+`checkRootClearing`-verified 48×3 allocation, moving zero funds on the anchor leg.** -/
+theorem rootClearing_traded (nb : ¬ Book.Broken H Q)
+    (b : RootSystemFlowBook) (qty : Fin b.channels → Fin b.tiers → Nat) (opened : Nat → Word)
+    (hopen : ChainIn H Q ⟨506#64, 0#64, 0#64, 0#64⟩
+      (BlindCombinatorialClearing.AccountBook.blocksOf
+        (BlindCombinatorialClearing.AccountBook.shape.pending.map opened ++ [0#64, 0#64])))
+    (size : b.goods = 3) (slots : b.channels * b.tiers = 48)
+    (caps : ∀ i < 48, (rootBook b qty (opened 3).toNat).capacity i =
+      (BlindCombinatorialClearing.AccountBook.shape.book opened).capacity i)
+    (limits : ∀ i < 48, (rootBook b qty (opened 3).toNat).limit i =
+      (BlindCombinatorialClearing.AccountBook.shape.book opened).limit i)
+    (ports : ∀ i < 48, ∀ j < 3, (rootBook b qty (opened 3).toNat).flow i j =
+      (BlindCombinatorialClearing.AccountBook.shape.book opened).flow i j)
+    (v : ClearedRootVenue H Q Says l S inst tx market prior mid terms
+      (BlindCombinatorialClearing.AccountBook.stateDigest H
+        (BlindCombinatorialClearing.AccountBook.shape.pending.map opened)) post d0 d1) :
+    d0 = 0#64 ∧ d1 = 0#64 ∧
+    ∃ (os : List Payment) (w : Nat → Word),
+      SignedPayments H Q inst tx market post prior mid os ∧
+      2 ≤ (w64 os.length).toNat ∧ (w64 os.length).toNat ≤ 8 ∧
+      checkRootClearing b qty (opened 3).toNat
+        (BlindCombinatorialClearing.AccountBook.shape.allocation w).lots
+        (BlindCombinatorialClearing.AccountBook.shape.prices w) = true ∧
+      post = BlindCombinatorialClearing.AccountBook.stateDigest H
+        (BlindCombinatorialClearing.AccountBook.shape.cleared.map w) ∧
+      BlindCombinatorialClearing.AccountBook.shape.fixedWords.map w =
+        BlindCombinatorialClearing.AccountBook.shape.fixedWords.map opened := by
+  obtain ⟨os, signed, _, hrc⟩ := v.payments nb
+  obtain ⟨w, hclr, epost, hfixed, houts, hlo, hhi⟩ := hrc.clears b qty opened rfl nb hopen size slots caps limits ports
+  simp only [List.cons_append, List.nil_append, List.cons.injEq] at houts
+  obtain ⟨hcnt, hd0, hd1, hrec⟩ := houts
+  have erec : dgS S (nameWords + (outsAt + 3)) = post := dg_of_words hrec
+  exact ⟨hd0, hd1, os, w, erec ▸ signed, hcnt ▸ hlo, hcnt ▸ hhi, hclr, epost, hfixed⟩
+
+#assert_std_axioms rootClearingSays_of_accepted ClearedRootVenue.payments rootClearing_traded
 
 end PanZk.Zkvm.SolanaSquared.Closing
