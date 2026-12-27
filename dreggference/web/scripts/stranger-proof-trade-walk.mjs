@@ -92,8 +92,7 @@ async function person(who) {
   /** Open an account in the page, with what the public faucet gives. */
   p.open = async () => {
     await p.go("you");
-    await page.getByRole("button", { name: "Open an account here", exact: true }).click();
-    await page.locator("dt", { hasText: /^Public account$/ }).waitFor({ timeout: T });
+    await p.press(page.getByRole("button", { name: "Open an account here", exact: true }), "the account is open", async () => await page.locator("dt", { hasText: /^Public account$/ }).count() > 0);
     const given = BigInt((await ask("/faucet")).lamports);
     await until(who + " has the faucet's SOL", async () => await p.has() === sol(given));
     p.solana = await page.getByRole("heading", { name: "On Solana", exact: true }).locator("xpath=following-sibling::dl[1]").locator("button[title]").first().getAttribute("title");
@@ -283,7 +282,8 @@ try {
     e.message += `\n--- ${p.who} at ${p.page.url().replace(SITE, "")}: ${text.replace(/\s*\n\s*/g, " | ").slice(0, 1200)}\n    wrong: ${p.wrong.join("\n    ")}`;
     await p.shot("failed-" + p.who).catch(() => undefined);
   }
-  console.error("✖ walk: " + e.stack);
+  // The stack of an error of Playwright's has the message as it was made, without what is added here.
+  console.error("✖ walk: " + e.message + "\n" + String(e.stack).split("\n").filter(l => /^\s+at .*scripts\//.test(l)).join("\n"));
   process.exitCode = 1;
 } finally {
   for (const p of people) { if (shots && p.who === "stranger") await p.context.tracing.stop({ path: join(shots, "trace.zip") }).catch(() => undefined); await p.context.close().catch(() => undefined); }
