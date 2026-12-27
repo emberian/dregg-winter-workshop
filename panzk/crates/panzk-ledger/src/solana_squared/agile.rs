@@ -519,6 +519,9 @@ pub enum Move {
     Improve { next: Box<Impl>, by: Box<Translation>, admits: Vec<u8>, same: Vec<u8>, to: Payee },
     /// An improvement on the verifier that the root is written for, without the state: the root stays. `moves` is a verifier of the change of layout, which
     /// the stewards may use, and `carries` the certificate that it is one.
+    /// Under [Statements::with_slbc_escrow], a leading SLBC magic in `admits`
+    /// selects the fixed replay rule. The three fields then carry the exact
+    /// exit circuit, finder-bound explanation plus one closed SlbcAdmits proof, and SLRN schedule.
     Defer { next: Box<Impl>, by: Box<Translation>, moves: Mig, admits: Vec<u8>, same: Vec<u8>, carries: Vec<u8>, to: Payee },
     /// So much of each of [`Terms::assets`].
     Deposit { amounts: Vec<u64> },
@@ -884,6 +887,9 @@ impl AgileLeg {
         if let Move::Improve { to, .. } | Move::Defer { to, .. } = &self.action {
             pays_finder(&to.salt, to.payout, st, &to.finder, self.before.prize(&self.terms, next))?;
         }
+        if s.slbc_escrow && matches!(self.action, Move::Defer { .. }) && admits.starts_with(b"SLBC") {
+            return escrow::verify(self);
+        }
         s.admits(&self.terms.identity, next, admits)?;
         match &self.action {
             Move::Replace { by, carries, .. } => s.carries(by, self.before.layout(), next, carries),
@@ -1239,6 +1245,7 @@ pub struct Statements {
     /// Of a statement and the bytes of a certificate of it.
     checked: BTreeSet<Digest>,
     sealed: Option<sealed::Policy>,
+    slbc_escrow: bool,
 }
 
 impl Statements {
@@ -1259,7 +1266,7 @@ impl Statements {
         let texts = [admits, migrates, pareto, names].map(str::as_bytes);
         let digest = digest50(b"solana-squared.agile.statements/v1", &[&env.env_root, texts[0], texts[1], texts[2], texts[3]]);
         let (names, goals) = (AgileNames::parse(names).map_err(|e| e.to_string())?, GoalNames::parse(names)?);
-        Ok(Statements { env, of: Formers { names, goals, admits: a.head, migrates: m.head, pareto: p.head }, digest, checked: BTreeSet::new(), sealed: None })
+        Ok(Statements { env, of: Formers { names, goals, admits: a.head, migrates: m.head, pareto: p.head }, digest, checked: BTreeSet::new(), sealed: None, slbc_escrow: false })
     }
 
     /// Those that `scripts/emit-all panzk/zklean-agile` leaves in `dir`.
@@ -1388,6 +1395,7 @@ pub fn writable(i: &Impl) -> bool {
     code_written(&i.code) && i.vk.iter().chain(&i.view).chain([&i.com]).all(tm_written) && fm_written(&i.inv) && lbls_written(&i.labels)
 }
 
+mod escrow;
 mod family;
 mod hidden;
 pub use hidden::{PrivateStep, PrivateWallet};

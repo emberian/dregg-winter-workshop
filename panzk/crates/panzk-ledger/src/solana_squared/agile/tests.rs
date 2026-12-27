@@ -923,6 +923,10 @@ fn private_bounty_and_one_hidden_step() {
     };
     let plan = private.prepare(&now, [1991, 77], [0; 2], [0; 2]).unwrap();
     let (rich, private, _, _) = transact(&now, plan, 10);
+    // Before any improvement the routed five-row proof already works.
+    let (cleared, drained, _, _) = transact(&rich, private.sweep_exit(&rich).unwrap(), 13);
+    assert_eq!(drained.wallet.balances, [0; 2]);
+    assert_eq!(cleared.by, chain());
     let m = defer(&chain(), &tree()).unwrap();
     let (l, st) = leg(&t, &rich, None, m.clone(), 11);
     assert_eq!(check(&l, &st).unwrap_err(), UNCERTIFIED);
@@ -1146,6 +1150,7 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
     assert_eq!(readings(t, &chain(), &old).unwrap(), readings(t, &tree(), &moved).unwrap());
 
     let certified = upgrade.is_some();
+    let slbc = upgrade.as_ref().is_some_and(|(s, _)| s.slbc_escrow);
     let mut shards = 0;
     let deferred = if let Some((s, envelope)) = upgrade {
         let mut committee = EscrowCommittee::new();
@@ -1179,10 +1184,75 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
         assert!(a.needs.is_empty() && a.state.is_none());
         assert_eq!(a.held.bounty, before.bounty - before.prize(t, &tree()));
         assert!(a.held.bounty < before.bounty);
-        let Move::Defer { admits, same, carries, .. } = &mut parsed.action else { unreachable!() };
-        let counts = [admits.as_slice(), same.as_slice(), carries.as_slice()].map(escrow_shards);
-        assert_eq!(counts, [2, 5, 1]);
-        shards = counts.iter().sum::<usize>();
+        let Move::Defer { admits, same, carries, .. } = &parsed.action else { unreachable!() };
+        if s.slbc_escrow {
+            assert!(admits.starts_with(b"SLBC") && carries.starts_with(b"SLRN"));
+            let (rewrite, cert) = escrow::split_proof(same, &finder).unwrap();
+            shards = escrow_shards(cert);
+            assert_eq!(shards, 1);
+            eprintln!("SLBC_SHARD proof_bytes={} rewrite_bytes={}", cert.len(), rewrite.len());
+            // The very same bytes must earn the same amount under the
+            // existing KernelFloor checker, independently of Agile.
+            use super::super::bounty::{KernelContract, KernelTerms};
+            use super::super::slbc_upgrade::FloorTerms;
+            let (old, old_order) = escrow::bytes(true);
+            let previous = KernelContract {
+                slbc: old.to_vec(), slrn: old_order.to_vec(), principal: 1991, bounty: before.bounty,
+            };
+            let floor = FloorTerms {
+                kernel: KernelTerms {
+                    owner: owner().verifying_key().to_bytes(), sponsor: [2; 32], reward: t.reward, given: 4,
+                    weights: Default::default(), max_steps: 2, max_nodes: 52, number: t.number,
+                },
+                ident: escrow::exit_identity(),
+            };
+            let (new, prize) = floor.improved(&previous, admits, carries, cert, &finder).unwrap();
+            assert_eq!((prize, new.bounty, new.principal), (400, a.held.bounty, previous.principal));
+            assert!(floor.improved(&previous, admits, carries, cert, &[0x98; 32]).is_err());
+            let capped = KernelContract { bounty: 17, ..previous };
+            let (new, prize) = floor.improved(&capped, admits, carries, cert, &finder).unwrap();
+            assert_eq!((new.bounty, prize), (0, 17));
+            // Give the alternate finder its own valid rewrite. The proof
+            // must still name it independently of the public explanation.
+            let mut switched = parsed.clone();
+            let Move::Defer { same: joint, to, .. } = &mut switched.action else { unreachable!() };
+            to.finder = [0x98; 32];
+            *joint = escrow::explanation(&to.finder).unwrap().1;
+            joint.extend_from_slice(cert);
+            assert!(escrow::verify(&switched).unwrap_err().contains("escrow SlbcAdmits"));
+
+            // A complete closed .zolean must consume the entire suffix.
+            use crate::zolean::{BusPortDir, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort, ZoleanCert};
+            let mut with_port = ZoleanCert::from_bytes(cert).unwrap();
+            with_port.bus_port_commits.push(ZoleanBusPort {
+                direction: BusPortDir::Export, schema: ZOLEAN_PROP_BUS_SCHEMA, commit: [0; 48],
+            });
+            let reject = |parts: &[&[u8]]| {
+                let mut changed = parsed.clone();
+                let Move::Defer { same, .. } = &mut changed.action else { unreachable!() };
+                *same = parts.concat();
+                escrow::verify(&changed).unwrap_err()
+            };
+            assert!(reject(&[rewrite, cert, cert]).contains("single SlbcAdmits"));
+            assert!(reject(&[rewrite, cert, &[0]]).contains("single SlbcAdmits"));
+            assert!(reject(&[rewrite, &with_port.to_bytes()]).contains("must be closed"));
+            // Independently damage a row, the proof, the schedule and the explanation.
+            for field in 0..4 {
+                let mut bad = parsed.clone();
+                let Move::Defer { admits, same, carries, .. } = &mut bad.action else { unreachable!() };
+                match field {
+                    0 => *admits.last_mut().unwrap() ^= 1,
+                    1 => *same.last_mut().unwrap() ^= 1,
+                    2 => *carries.last_mut().unwrap() ^= 1,
+                    _ => same[0] ^= 1,
+                }
+                assert!(escrow::verify(&bad).is_err());
+            }
+        } else {
+            let counts = [admits.as_slice(), same.as_slice(), carries.as_slice()].map(escrow_shards);
+            assert_eq!(counts, [2, 5, 1]);
+            shards = counts.iter().sum::<usize>();
+        }
         let proof_bytes = admits.len() + same.len() + carries.len();
         eprintln!("ESCROW_DEFER shards={shards} proof_bytes={proof_bytes} leg_bytes={} verify_us={verify_us}", wire.len());
         // The certificate is of its finder. The same leg for another payee has a goal that nobody proved.
@@ -1207,7 +1277,12 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
     let (deposit, ds) = leg(t, &deferred, None, Move::Deposit { amounts: vec![7, 2] }, 23);
     check(&deposit, &ds).unwrap();
     let pending = deferred.after(t, None, &deposit.action).unwrap().held;
-    let plan = private.prepare(&pending, [7, 2], [1_998, 79], [7, 2]).unwrap();
+    // Keep the original ten-proof benchmark's private step as a control.
+    let plan = if slbc {
+        private.sweep_exit(&pending).unwrap()
+    } else {
+        private.prepare(&pending, [7, 2], [1_998, 79], [7, 2]).unwrap()
+    };
     let (paid, empty, mut l, st, metrics) = submit(&pending, plan, 24);
     assert_eq!(paid.gains, [(NATIVE, -1_998), (9, -79)]);
     assert_eq!(empty.wallet.balances, [0; 2]);
@@ -1217,12 +1292,23 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
     assert_eq!(paid.held.bounty, pending.bounty);
     assert_ne!(paid.held.root, pending.root);
     assert!(pending.takes(&l.action, paid.held.root, CTX).is_err());
+    if slbc {
+        let mut short = l.action.clone();
+        let Move::Step { swept, .. } = &mut short else { unreachable!() };
+        swept[0] -= 1;
+        assert!(pending.takes(&short, paid.held.root, context(&st.digest())).unwrap_err().contains("complete inbox"));
+        let mut retagged = l.action.clone();
+        let Move::Step { proof, .. } = &mut retagged else { unreachable!() };
+        proof[0][0] = Cell::from(u64::from_le_bytes(*b"SSQHIDE1"));
+        assert!(pending.takes(&retagged, paid.held.root, context(&st.digest())).is_err());
+    }
     let Move::Step { proof, .. } = &mut l.action else { unreachable!() };
     assert_eq!(proof[0][1], Cell::ONE); // the prior opening was already blinded
     proof[1][3].0[0] ^= 1;
     assert!(pending.takes(&l.action, paid.held.root, context(&st.digest())).is_err());
     assert!(check(&l, &st).is_err());
-    eprintln!("ESCROW_RESULT certified={certified} shards={shards} vmhwm_kib={} {metrics} old_steps={} new_steps={}",
+    let tag = if slbc { "SLBC_EXIT" } else { "ESCROW_RESULT" };
+    eprintln!("{tag} certified={certified} shards={shards} vmhwm_kib={} {metrics} old_steps={} new_steps={}",
         peak_kib(), steps(&chain().code), steps(&tree().code));
 }
 
@@ -1316,4 +1402,161 @@ fn certified_packed_escrow_upgrade() {
     let result = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(result.status.success() && stdout.contains(DONE), "{stdout}");
+}
+
+/// Run the real compiler and the native book before padding or proving.
+/// An activation, a fact, a sponge call and a constraint row are different units.
+#[test]
+#[ignore = "compile and execute the escrow certificate DAG"]
+fn escrow_shard_census() {
+    use super::offers::{AGILE_SHARDS, ShardCompiler};
+    let dir = std::env::var_os("PRAOD_EXPORT").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts"),
+        std::path::PathBuf::from,
+    );
+    let s = sealed_statements(&dir);
+    let compiler = ShardCompiler::read(&dir, &s, &bob().verifying_key().to_bytes()).unwrap();
+    for id in ["direct_admitted", "direct", "tree_admitted", "tree", "migrate_a_b",
+               "binding_a_b", "follows_a_b", "binding_b_a", "follows_b_a", "pareto_a_b"] {
+        let spec = AGILE_SHARDS.iter().find(|spec| spec.id == id).unwrap();
+        let w = compiler.witness(spec).unwrap();
+        let (run, _) = w.execute(s.env()).unwrap();
+        let mut substitutions = [0usize; 4];
+        for f in w.facts.iter().filter(|f| f.cls == 4) {
+            substitutions[f.op_tag as usize] += 1;
+        }
+        // Distinct argument pairs are a lower bound on distinct call
+        // records. The real call bus also commits fuel and multiplicity.
+        let keys = |k: usize| run.region_lane_inputs[k].iter().map(|r| (r[1], r[2]))
+            .collect::<std::collections::HashSet<_>>().len();
+        use crate::zolean::{ZoleanExprKind as E, ZoleanFactRule as Rule};
+        use crate::zolean_export::fvar_bit_mask;
+        let mut bloom = Vec::<u64>::with_capacity(w.exprs.len());
+        for e in &w.exprs {
+            bloom.push(match *e {
+                E::Fvar(x) => fvar_bit_mask(x),
+                E::OpaqueSubterm { has_fvar: true, .. } => u64::MAX,
+                E::App(a, b) | E::Lam(a, b) | E::ForallE(a, b) => bloom[a as usize] | bloom[b as usize],
+                E::LetE(a, b, c) => bloom[a as usize] | bloom[b as usize] | bloom[c as usize],
+                E::Proj { expr, .. } => bloom[expr as usize],
+                E::Const { .. } | E::Sort(_) | E::Bvar(_) | E::LitNat(_) | E::OpaqueSubterm { .. } => 0,
+            });
+        }
+        let mut keep = [0usize; 4];
+        let mut could_skip = 0;
+        for f in w.facts.iter().filter(|f| f.cls == 4) {
+            if matches!(f.rule, Rule::CongSubstApp { sub: 7, .. }) {
+                keep[f.op_tag as usize] += 1;
+            } else if f.op_tag == 2 && bloom[f.a_expr as usize] & fvar_bit_mask(f.f3_lo.into()) == 0 {
+                assert_eq!(f.a_expr, f.b_expr);
+                could_skip += 1;
+            }
+        }
+        eprintln!("ESCROW_LOOKUPS id={id} open={} premise={} unique_open={} unique_premise={} keep={keep:?} bloom_extra={could_skip}",
+            run.activation_counts[12], run.activation_counts[13], keys(12), keys(13));
+        let a = &run.activation_counts;
+        println!("ESCROW_TRACE id={id} levels={} exprs={} facts={} activations={} hashes={} words={} queries={} subst={substitutions:?} regions={a:?}",
+            w.levels.len(), w.exprs.len(), w.facts.len(), a.iter().sum::<usize>(),
+            run.hash_ops.len(), run.arena_words.len(), run.arena_queries.len());
+    }
+}
+
+
+/// Start from an existing chain wallet. Exercise delivery, replay, payment,
+/// pending migration and the hidden SLBC exit, excluding genesis admission.
+#[test]
+#[ignore = "proves the closed SLBC exit statement and a hidden step"]
+fn sealed_slbc_escrow_upgrade() {
+    use std::time::Instant;
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "SSQ_SLBC_RECEIVER";
+    let dir = std::env::var_os("PRAOD_EXPORT").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts"),
+        std::path::PathBuf::from,
+    );
+    let ordinary = sealed_statements(&dir);
+    assert!(Statements::read(&dir).unwrap().with_slbc_escrow().is_err());
+    let mut s = sealed_statements(&dir).with_slbc_escrow().unwrap();
+    assert_ne!(ordinary.digest(), s.digest());
+    let state = Wallet { balances: [0; 2], ..rich() }.laid(&chain()).unwrap();
+    let terms = Terms::new(wallet(), vec![NATIVE, 9], Store::Committed, REWARD, s.digest(), [0; 50], 0)
+        .unwrap().beginning(chain(), &state).unwrap().0;
+    let first = First { terms, by: chain(), state, admits: vec![] };
+    if std::env::var_os(CHILD).is_some() {
+        let mut envelope = Vec::new();
+        std::io::stdin().read_to_end(&mut envelope).unwrap();
+        packed_escrow(first, Some((&mut s, envelope)));
+        println!("SLBC_CHECKED");
+        return;
+    }
+    let start = Instant::now();
+    let offer = s.escrow_offer(&dir, Payee { finder: bob().verifying_key().to_bytes(), salt: [22; 4], payout: KernelPayout::Above }).unwrap();
+    let offer_us = start.elapsed().as_micros();
+    let committee = EscrowCommittee::new();
+    let start = Instant::now();
+    let envelope = committee.seal(&s, &first.terms, offer);
+    eprintln!("SLBC_ESCROW offer_us={offer_us} seal_us={} old_weight=48 new_weight=44 vmhwm_kib={}",
+        start.elapsed().as_micros(), peak_kib());
+    assert!(ordinary.escrow_offer(&dir, Payee::default()).is_err());
+    // The receiver has no access to the factory's process-local verdicts.
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "solana_squared::agile::tests::sealed_slbc_escrow_upgrade", "--ignored", "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&envelope).unwrap();
+    let result = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(result.status.success() && stdout.contains("SLBC_CHECKED"), "{stdout}");
+}
+
+#[test]
+fn slbc_exit_matches_receivers_statement() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts");
+    let finder = bob().verifying_key().to_bytes();
+    let (w, face) = escrow::witness(&dir, &finder).unwrap();
+    let (run, _) = w.execute(&face).unwrap();
+    assert!(w.bus_ports.is_empty());
+    eprintln!("SLBC_WITNESS exprs={} facts={} activations={} hashes={} queries={}",
+        w.exprs.len(), w.facts.len(), run.activation_counts.iter().sum::<usize>(), run.hash_ops.len(), run.arena_queries.len());
+}
+
+/// Diagnostic only. A conjunction is a single closed goal. All three
+/// components must be proved in this witness, with no open proposition ports.
+#[test]
+#[ignore = "measure a monolithic cold theorem"]
+fn escrow_cold_conjunction() {
+    use crate::named_goal::name_theorem;
+    use crate::zolean_export::{HolographicExportEnv, LeanExportFile, ZoleanDerivationCompiler};
+    use super::offers::AGILE_SHARDS;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts");
+    let s = sealed_statements(&dir);
+    let finder = bob().verifying_key().to_bytes();
+    let spec = |id: &str| AGILE_SHARDS.iter().find(|z| z.id == id).unwrap().decl;
+    let mut file = LeanExportFile::parse(&read(&dir, "zklean_agile_proofs.export").unwrap()).unwrap();
+    let names = read(&dir, "zklean_agile.zlnames").unwrap();
+    let env = HolographicExportEnv::from_zlface_and_export(s.env(), &names, &file).unwrap();
+    let named = name_theorem(&mut file, spec("pareto_a_b"), &finder).unwrap();
+    let and = file.constant("And", &[]).unwrap();
+    let intro = file.constant("And.intro", &[]).unwrap();
+    let mut goal = file.theorem_type(&named).unwrap();
+    let mut term = file.constant(&named, &[]).unwrap();
+    for part in ["migrate_a_b", "tree"] {
+        let needed = file.theorem_type(spec(part)).unwrap();
+        let val = file.constant(spec(part), &[]).unwrap();
+        term = file.apply(intro, &[needed, goal, val, term]);
+        goal = file.apply(and, &[needed, goal]);
+    }
+    let joint = "PanZk.ZkLean.AgileVerifier.Proofs.fullEscrowDeferral";
+    file.add_theorem(joint, goal, term).unwrap();
+    let started = std::time::Instant::now();
+    let wit = ZoleanDerivationCompiler::compile_sharded_theorem(&env, &file, joint, &[], None, true).unwrap().witness;
+    let both = |p, q| applied(id_of(&names, "And").unwrap(), vec![p, q]);
+    let expected = both(s.of.admits(&wallet(), &tree()).unwrap(), both(
+        s.of.migrates(&to_tree(), &chain(), &tree()).unwrap(),
+        s.of.goals.named(s.of.pareto(&wallet(), &chain(), &tree(), &chain_to_tree()).unwrap(), &finder)));
+    assert_eq!(wit.compute_goal_hash().unwrap(), term_hash(&expected, &BTreeSet::new()));
+    assert!(wit.bus_ports.is_empty());
+    eprintln!("ESCROW_COLD_CONJUNCTION exprs={} facts={} elapsed_us={} max={} fits={}", wit.exprs.len(),
+        wit.facts.len(), started.elapsed().as_micros(), u16::MAX, u16::try_from(wit.exprs.len()).is_ok());
 }

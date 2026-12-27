@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.ZkLean.AgileVerifierMachine
+import PanZk.ZkLean.SlbcEscrow
+import PanZk.ZkLean.ExportFiles
 
 /-! `agile-kat-emit OUTDIR`: writes `agile_kat.txt`, what the verifier machine (`PanZk.ZkLean.AgileVerifierMachine`) computes, for the
 machine of `panzk_zkvm::agile_verifier` to reproduce. A line is one s-expression:
@@ -397,4 +399,32 @@ def run (args : List String) : IO UInt32 := do
 
 end AgileKat
 
-def main (args : List String) : IO UInt32 := AgileKat.run args
+open Lean PanZk.ZkLean.LeanExport PanZk.ZkLean.ExportFiles in
+/-- Export the private proof against the same public declarations as zklean_slbc_upgrade.
+The receiver rebuilds its goal from the decoded SLBC and the finder. -/
+private def writeExitProof (dir : System.FilePath) : IO Unit := do
+  initSearchPath (← findSysroot)
+  let ns := `PanZk.ZkLean.SlbcEscrow
+  let lenv ← importModules #[{ module := ns }] {} (trustLevel := 1024)
+  let iface := [``Eq, ``rfl, ``congrArg, ``And, ``Exists, ``True, ``Nat,
+    ``PanZk.ZkLean.VaultFloor.num, ``PanZk.ZkLean.SlbcUpgradeFloor.SlbcAdmits]
+  let priv := privNames lenv [ns, `PanZk.ZkLean.VkRefinement]
+  let base ← ok "export SLBC interface" (exportTerm lenv iface priv (.const ``True []) (.const ``True.intro []) 6000)
+  let (goal, pf) ← instanceOf lenv ns "exit" #[]
+  let text ← proofsExport lenv base priv (ns ++ `Export) #[("exit", goal, pf)]
+  IO.FS.writeFile (dir / "exit.export") text
+
+open PanZk.ZkLean.SlbcEscrow in
+/-- Write exactly the bytes checked in SlbcEscrow.emitted. -/
+private def escrow (dir : System.FilePath) : IO UInt32 := do
+  IO.FS.createDirAll dir
+  for (name, k) in [("routed", routed), ("ports", ports)] do
+    IO.FS.writeBinFile (dir / (name ++ ".slbc")) (slbc k)
+    IO.FS.writeBinFile (dir / (name ++ ".slrn")) (slrn k)
+  IO.FS.writeBinFile (dir / "rewrite.passes") passes
+  writeExitProof dir
+  return 0
+
+def main : List String → IO UInt32
+  | ["--slbc-escrow", dir] => escrow dir
+  | args => AgileKat.run args

@@ -12,6 +12,7 @@ use dsig_solana_wire::wprg::LeanShiftOp::{Id, Sll, Srl};
 
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
 const TAG: &[u8; 8] = b"SSQHIDE1";
+const EXIT: &[u8; 8] = b"SSQEXIT1";
 const BLIND: &[u8; 8] = b"SSQBLND1";
 const ARX: &[u8] = include_bytes!("../../../../panzk-zkvm/descriptors/blake3_compress.arxp");
 
@@ -30,6 +31,7 @@ pub struct PrivateStep {
     old: PrivateWallet,
     next: PrivateWallet,
     draft: Move,
+    exit: bool,
 }
 
 fn marker() -> Cell {
@@ -37,7 +39,11 @@ fn marker() -> Cell {
 }
 
 pub(super) fn marked(proof: &[Vec<Cell>]) -> bool {
-    proof.len() > 1 && proof[0].first() == Some(&marker())
+    proof.len() > 1 && proof[0].first().is_some_and(|m| *m == marker() || *m == exit_marker())
+}
+
+fn exit_marker() -> Cell {
+    Cell::from(u64::from_le_bytes(*EXIT))
 }
 
 fn seal(r: Cell, nonce: Option<Cell>) -> Cell {
@@ -65,7 +71,64 @@ fn target(h: &Held) -> &Impl {
     if migrates(h) { &h.by } else { h.layout() }
 }
 
+fn payments(routed: bool, balances: [u64; 2], inbox: [u64; 2]) -> Result<[u64; 2], String> {
+    let (slbc, slrn) = escrow::bytes(routed);
+    let [a, b] = balances;
+    let [x, y] = inbox;
+    let slab = LoadedSlabCircuit::from_slbc_bytes(slbc).map_err(|e| format!("exit SLBC: {e:?}"))?;
+    let w = slab.run(slrn, &[a, b, x, y]).map_err(|e| format!("exit SLRN: {e:?}"))?;
+    // Running the two sum rows alone would accept a wrapped payout.
+    slab.check_witness(&[a, b, x, y, w[4], w[5]], &w).map_err(|_| "exit payment exceeds one word")?;
+    Ok([w[4], w[5]])
+}
+
+#[test]
+fn escrow_exit_schedule() {
+    use super::super::bounty_hunter::{Weights, run_ok};
+    use super::super::slbc_upgrade::read;
+    let load = |routed| {
+        let (slbc, slrn) = escrow::bytes(routed);
+        let c = escrow::circuit(routed).unwrap();
+        let o = super::super::bounty_hunter::Order::decode(slrn).unwrap();
+        assert_eq!(c.encode(), slbc);
+        assert_eq!(o.encode(&c), slrn);
+        (c, o)
+    };
+    let (c, order) = load(false);
+    assert_eq!(read(&c, &order, 4).unwrap().write(), (c.clone(), order.clone()));
+    assert!(run_ok(&c, &order));
+    assert_eq!(order.inputs, [(0, 0), (1, 1), (2, 2), (3, 3)]);
+    assert_eq!(c.cost().weigh(&Weights::default()), 44);
+    let mut incomplete = order;
+    incomplete.defs.pop();
+    assert!(!run_ok(&c, &incomplete));
+    let (c, order) = load(true);
+    assert!(run_ok(&c, &order));
+    assert_eq!(c.cost().weigh(&Weights::default()), 48);
+    for routed in [false, true] {
+        assert_eq!(payments(routed, [1991, 77], [7, 2]).unwrap(), [1998, 79]);
+        assert_eq!(payments(routed, [u64::MAX, 0], [0, u64::MAX]).unwrap(), [u64::MAX; 2]);
+        for i in 0..2 {
+            let mut over = [0; 2];
+            over[i] = u64::MAX;
+            assert!(payments(routed, over, [1; 2]).is_err());
+        }
+    }
+}
+
 impl PrivateWallet {
+    /// Drain both assets and the complete inbox in one blinded step.
+    /// A pending chain-to-tree migration is settled by that same proof.
+    pub fn sweep_exit(&self, held: &Held) -> Result<PrivateStep, String> {
+        let inbox = <[u64; 2]>::try_from(held.inbox.as_slice()).map_err(|_| "expected two inboxes")?;
+        let out = payments(target(held) == &chain(), self.wallet.balances, inbox)?;
+        let mut step = self.prepare(held, inbox, out, inbox)?;
+        step.exit = true;
+        let Move::Step { proof, .. } = &mut step.draft else { unreachable!() };
+        proof[0][0] = exit_marker();
+        Ok(step)
+    }
+
     pub fn prepare(&self, held: &Held, inn: [u64; 2], out: [u64; 2], swept: [u64; 2]) -> Result<PrivateStep, String> {
         if !supported(held) || held.stewards != [self.wallet.key] || seal(raw(&self.wallet, held.layout())?, self.nonce) != held.root {
             return Err("wrong wallet, opening or pending migration".into());
@@ -77,7 +140,7 @@ impl PrivateWallet {
         *to = Lands::Root(seal(raw(&wallet, target(held))?, nonce));
         *stewards = held.stewards.clone();
         *proof = vec![vec![marker()], vec![]];
-        Ok(PrivateStep { before: held.clone(), old: self.clone(), next, draft: draft.sweeping(swept.to_vec()) })
+        Ok(PrivateStep { before: held.clone(), old: self.clone(), next, draft: draft.sweeping(swept.to_vec()), exit: false })
     }
 }
 
@@ -89,7 +152,7 @@ impl PrivateStep {
     /// The outer signature is over the ledger leg, as for any committed
     /// step. The inner signature is over the program's randomized digest.
     pub fn prove(self, ctx: Cell, sk: &SigningKey) -> Result<(PrivateWallet, Move), String> {
-        let Self { before, old, next, mut draft } = self;
+        let Self { before, old, next, mut draft, exit } = self;
         if Cell::from_be_bytes(&sk.verifying_key().to_bytes()) != old.wallet.key {
             return Err("wrong signer".into());
         }
@@ -107,11 +170,14 @@ impl PrivateStep {
         let st = Statement { roots, ctx: masked_ctx, inn, out, seed: d };
         taken(target(&before).accepts(&Production, &st, &[message]), "wallet")?;
         let private = Witness { balances: [old.wallet.balances, next.wallet.balances], prior: old.nonce.unwrap_or_default(), fresh };
-        let (c, io, w) = relation(&before, *post, inn, out, ctx, d, old.nonce.is_some(), private)?;
+        let (c, io, w) = relation(&before, *post, inn, out, ctx, d, old.nonce.is_some(), exit, private)?;
         let seed = crate::fresh_zk_seed(b"agile/hidden/v1", [0; 32]).map_err(|e| e.to_string())?;
-        let bytes = prove_slab_circuit(&c, &io, &w, TAG, PROFILE, Destination::Offchain, &mut XofRng::from_seed(seed))
+        let bytes = prove_slab_circuit(&c, &io, &w, if exit { EXIT } else { TAG }, PROFILE, Destination::Offchain, &mut XofRng::from_seed(seed))
             .map_err(|e| format!("wallet prover: {e:?}"))?.to_wire_bytes();
         *proof = pack(&bytes, old.nonce.is_some(), d, sig)?;
+        if exit {
+            proof[0][0] = exit_marker();
+        }
         Ok((next, draft))
     }
 }
@@ -166,7 +232,7 @@ fn canonical_private_frames() {
 }
 
 pub(super) fn verify(h: &Held, m: &Move, post: Cell, ctx: Cell) -> Result<(), String> {
-    let Move::Step { inn, out, to: Lands::Root(r), stewards, proof, .. } = m else { return Err("wallet move".into()) };
+    let Move::Step { inn, out, swept, to: Lands::Root(r), stewards, proof, .. } = m else { return Err("wallet move".into()) };
     if !supported(h) || *r != post || stewards != &h.stewards || !marked(proof) {
         return Err("hidden wallet layout".into());
     }
@@ -177,9 +243,13 @@ pub(super) fn verify(h: &Held, m: &Move, post: Cell, ctx: Cell) -> Result<(), St
     if (!blinded && *mode != Cell::ZERO) || Production.sig(&h.stewards[0].into(), &(*d).into(), &(*a).into(), &(*b).into()) != Cell::ONE {
         return Err("wallet framing or guard".into());
     }
-    let (c, io, _) = relation(h, post, inn, out, ctx, *d, blinded, Witness::default())?;
+    let exit = proof[0][0] == exit_marker();
+    if exit && (swept != &h.inbox || swept.len() != 2 || !inn.iter().take(2).map(|x| x.as_u64()).eq(swept.iter().copied().map(Some))) {
+        return Err("exit must sweep the complete inbox".into());
+    }
+    let (c, io, _) = relation(h, post, inn, out, ctx, *d, blinded, exit, Witness::default())?;
     let pi = SlabCircuitProof::from_wire_bytes(&bytes).map_err(|_| "wallet proof encoding")?;
-    verify_slab_circuit(&c, &io, TAG, PROFILE, Destination::Offchain, &pi).map_err(|e| format!("hidden wallet: {e:?}"))
+    verify_slab_circuit(&c, &io, if exit { EXIT } else { TAG }, PROFILE, Destination::Offchain, &pi).map_err(|e| format!("hidden wallet: {e:?}"))
 }
 
 #[derive(Default)]
@@ -257,6 +327,31 @@ impl Circuit {
         (Lin::new(0, &[(x, Id), (y, Id), (carry, Sll(1))]), carry)
     }
 
+    /// Relocate the holder's SLBC. On the chain layout the extra internal
+    /// copy is constrained by both the sum and the equality row.
+    fn exit_rows(&mut self, wires: [u32; 6], routed: bool) -> Result<(), String> {
+        use dsig_slab::word_ops::ShiftOp;
+        let mut wires = wires.to_vec();
+        if routed {
+            wires.push(self.alloc(self.w[wires[4] as usize]));
+        }
+        for row in escrow::circuit(routed)?.rows {
+            self.base.and_rows.push(row.0.map(|form| {
+                let terms = form.terms.into_iter().map(|(i, op)| {
+                    let shift = match op {
+                        ShiftOp::Id => Id,
+                        ShiftOp::Sll(1) => Sll(1),
+                        ShiftOp::Srl(63) => Srl(63),
+                        _ => unreachable!("fixed exit rows"),
+                    };
+                    (wires[i as usize], shift)
+                }).collect::<Vec<_>>();
+                Lin::new(form.k, &terms)
+            }));
+        }
+        Ok(())
+    }
+
     fn balance(&mut self, x: u32, y: u32, inn: u64, out: u64) {
         let (i, o) = (self.public(inn), self.public(out));
         let (left, a) = self.sum(x, i);
@@ -323,7 +418,7 @@ impl Circuit {
 
 // The witness fills words but never decides which rows get checked.
 fn relation(
-    held: &Held, post: Cell, inn: &[Cell], out: &[Cell], ctx: Cell, digest: Cell, blinded: bool, private: Witness,
+    held: &Held, post: Cell, inn: &[Cell], out: &[Cell], ctx: Cell, digest: Cell, blinded: bool, exit: bool, private: Witness,
 ) -> Result<(LoadedSlabCircuit, Vec<u64>, Vec<u64>), String> {
     if inn.len() != 3 || out.len() != 3 || inn[2] != Cell::ZERO || out[2] != Cell::ZERO {
         return Err("wallet ports".into());
@@ -331,10 +426,23 @@ fn relation(
     let mut c = Circuit::default();
     let z = c.public(0);
     let key = c.cell(held.stewards[0], true);
-    let [old, next] = private.balances.map(|row| row.map(|v| c.amount(v, z)));
-    for j in 0..2 {
-        c.balance(old[j].0, next[j].0, inn[j].as_u64().ok_or("inflow")?, out[j].as_u64().ok_or("outflow")?);
-    }
+    let old = private.balances[0].map(|v| c.amount(v, z));
+    let next = if exit {
+        let mut wire = [old[0].0, old[1].0, 0, 0, 0, 0];
+        for j in 0..2 {
+            wire[2+j] = c.public(inn[j].as_u64().ok_or("inflow")?);
+            wire[4+j] = c.public(out[j].as_u64().ok_or("outflow")?);
+        }
+        c.exit_rows(wire, target(held) == &chain())?;
+        // No prover-chosen next balances. The steward remains in the new root.
+        [(z, [z; 4]); 2]
+    } else {
+        let next = private.balances[1].map(|v| c.amount(v, z));
+        for j in 0..2 {
+            c.balance(old[j].0, next[j].0, inn[j].as_u64().ok_or("inflow")?, out[j].as_u64().ok_or("outflow")?);
+        }
+        next
+    };
     let pre = c.layout(held.layout() == &chain(), old.map(|x| x.1), key, z);
     let wrapped = if blinded {
         let salt = c.cell(private.prior, false);

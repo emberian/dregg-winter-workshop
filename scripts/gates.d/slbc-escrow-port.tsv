@@ -1,0 +1,2 @@
+slbc-escrow-port	solana-squared-runtime	lib	-	program_cli::escrow_port::incoming_totals_are_checked_sums book::tests::across_tests::sealed_escrow_rewrite_pays_the_finder_under_the_vault_proof	light	-	--exact
+slbc-escrow-port	solana-squared-runtime	lib	-	book::tests::across_tests::slbc_escrow_inbox_settles_under_the_vault_proof	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit GATE_GB=30	--ignored --exact --nocapture

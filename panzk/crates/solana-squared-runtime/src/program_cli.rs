@@ -541,3 +541,6 @@ fn weth9_registered_transition_checks_the_port_and_both_roots() {
     call.previous_root_hex = Some(show(&after));
     assert!(sign("/evm/step", serde_json::to_string(&call).unwrap()).is_err());
 }
+
+#[cfg(test)]
+pub(crate) mod escrow_port;

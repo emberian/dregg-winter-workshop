@@ -1,0 +1,1 @@
+slbc-escrow	panzk-ledger	lib	-	solana_squared::agile::tests::sealed_slbc_escrow_upgrade	heavy	GATE_GB=16	--ignored --exact --nocapture --test-threads=1

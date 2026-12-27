@@ -244,13 +244,7 @@ fn mosaic_venues_settle_in_one_node_proof() {
 /// through the proof-mode `venues` L1 proof room + `l1_proof::check`.
 #[test]
 fn sealed_kernel_bounty_upgrades_and_settles_by_l1_proof() {
-    use crate::l1_proof::{Claimed, Takes, Words, check};
-    use crate::wire::{ProverJob, ProverOutput, encode_proving_tape};
-    use panzk_zkvm::solana_squared::bounty::{KernelContract, KernelLeg, KernelMove, KernelPayout, KernelTerms};
-    use panzk_zkvm::solana_squared::bounty_hunter::{Ticket, Weights, seal, supercompile_slbc_slrn};
-    use panzk_zkvm::solana_squared::slot_encrypt::{GgmTicketMaster, Release, SealedPayload, Setup, open_single_use_ticket, verify_all_ticket_columns};
-    use panzk_zkvm::solana_squared::step::{KEY_DEPTH, account, closed::mosaic::Transition};
-
+    use panzk_zkvm::solana_squared::bounty_hunter::{Weights, supercompile_slbc_slrn};
     // `x = c * a + c * b` on words `c, a, b, lo, hi, lo, hi, x`.
     let u = |xs: &[u32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
     let form = |ts: &[(u32, bool)]| {
@@ -262,6 +256,41 @@ fn sealed_kernel_bounty_upgrades_and_settles_by_l1_proof() {
     let muls: Vec<u8> = [0, 1, 3, 4, 0, 2, 5, 6].into_iter().flat_map(bare).collect();
     let old_slbc = [b"SLBC".to_vec(), u(&[1, 8, 4, 1, 2, 0, 0]), u(&[0, 1, 2, 7]), sum, muls].concat();
     let old_slrn = [b"SLRN".to_vec(), u(&[1, 3, 0, 0, 1, 1, 2, 2, 3, 5, 3, 4, 0, 5, 5, 6, 1, 12, 7, 0])].concat();
+
+    let up = supercompile_slbc_slrn(&old_slbc, &old_slrn, &Weights::default()).unwrap().expect("factors two products");
+    settle_rewrite(old_slbc, old_slrn, up, 3, 10);
+}
+
+/// Use the emitted two-asset escrow pair. The venue checks the registered
+/// commitments, transaction and saving. The public substitution and finder
+/// certificate are checked before registration. No private wallet state is open.
+#[test]
+fn sealed_escrow_rewrite_pays_the_finder_under_the_vault_proof() {
+    use panzk_zkvm::solana_squared::bounty_hunter::{Circuit, Upgrade, Weights, decode_passes};
+    let old = include_bytes!("../../../../panzk-zkvm/artifacts/slbc_escrow/routed.slbc");
+    let order = include_bytes!("../../../../panzk-zkvm/artifacts/slbc_escrow/routed.slrn");
+    let new = include_bytes!("../../../../panzk-zkvm/artifacts/slbc_escrow/ports.slbc");
+    let schedule = include_bytes!("../../../../panzk-zkvm/artifacts/slbc_escrow/ports.slrn");
+    let passes = include_bytes!("../../../../panzk-zkvm/artifacts/slbc_escrow/rewrite.passes");
+    let a = Circuit::decode(old).unwrap();
+    let b = Circuit::decode(new).unwrap();
+    let up = Upgrade {
+        slbc: new.to_vec(), slrn: schedule.to_vec(), passes: decode_passes(passes).unwrap(),
+        before: a.cost(), after: b.cost(), words: [a.words, b.words],
+    };
+    let weights = Weights::default();
+    assert_eq!((up.before.weigh(&weights), up.after.weigh(&weights)), (48, 44));
+    settle_rewrite(old.to_vec(), order.to_vec(), up, 4, 100);
+}
+
+fn settle_rewrite(old_slbc: Vec<u8>, old_slrn: Vec<u8>, up: panzk_zkvm::solana_squared::bounty_hunter::Upgrade,
+    given: u64, reward: u64) {
+    use crate::l1_proof::{Claimed, Takes, Words, check};
+    use crate::wire::{ProverJob, ProverOutput, encode_proving_tape};
+    use panzk_zkvm::solana_squared::bounty::{KernelContract, KernelLeg, KernelMove, KernelPayout, KernelTerms};
+    use panzk_zkvm::solana_squared::bounty_hunter::{Ticket, Weights, seal};
+    use panzk_zkvm::solana_squared::slot_encrypt::{GgmTicketMaster, Release, SealedPayload, Setup, open_single_use_ticket, verify_all_ticket_columns};
+    use panzk_zkvm::solana_squared::step::{KEY_DEPTH, account, closed::mosaic::Transition};
 
     let sponsor = SigningKey::from_bytes(&[0x41; 32]);
     let owner = SigningKey::from_bytes(&[0x42; 32]);
@@ -277,9 +306,9 @@ fn sealed_kernel_bounty_upgrades_and_settles_by_l1_proof() {
     let terms = KernelTerms {
         owner: owner.verifying_key().to_bytes(),
         sponsor: sponsor.verifying_key().to_bytes(),
-        given: 3,
+        given,
         weights: Weights::default(),
-        reward: 10,
+        reward,
         max_steps: 256,
         max_nodes: 256,
         number: 0,
@@ -287,8 +316,7 @@ fn sealed_kernel_bounty_upgrades_and_settles_by_l1_proof() {
     let before = KernelContract { slbc: old_slbc.clone(), slrn: old_slrn.clone(), principal: 5_000, bounty: 200_000 };
     let bounty_at = [92; 4];
 
-    // Supercompile `c*a + c*b -> c*(a+b)` and seal into a threshold 3-of-4 GGM ticket envelope.
-    let up = supercompile_slbc_slrn(&old_slbc, &old_slrn, &terms.weights).unwrap().expect("factors two products");
+    // Seal the same rewrite the venue will register.
     let expected_prize = (up.before.weigh(&terms.weights) - up.after.weigh(&terms.weights))
         .saturating_mul(u128::from(terms.reward))
         .min(before.bounty as u128) as u64;
@@ -541,6 +569,38 @@ fn authored_program_moves_custody_under_the_vault_proof() {
     let holdings = |k| a.after.ledger.get(&k).unwrap().holds();
     assert_eq!((net(&holdings(program), NATIVE), net(&holdings(program), 17)), (18, 8));
     assert_eq!((net(&holdings(payer), NATIVE), net(&holdings(payer), 17)), (12, 3));
+    settle_program(dir, generated.keys_dir, m, &t, &a);
+}
+
+#[test]
+#[ignore = "runs panzk-verifier-emit, recursive closing and the proof-checking vault"]
+fn slbc_escrow_inbox_settles_under_the_vault_proof() {
+    use crate::program_cli::escrow_port::{ASSET, deposit};
+    use panzk_zkvm::solana_squared::step::{account, span::recursive::mosaic::commitment};
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), pool: false,
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let generated = generate_cluster_configs(&o).unwrap();
+    let mut m = generated.manifest;
+    let owner = Keys::new([77; 32]);
+    let payer = home_of(&owner.vk(), None, &PLAIN, 0);
+    let mut accounts = crate::names::genesis();
+    let mut user = account(&owner.vk(), &PLAIN);
+    let Account::Vk(v) = &mut user else { unreachable!() };
+    v.port = vec![(NATIVE, 0), (ASSET, 11)];
+    accounts.push((payer, user));
+    m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
+    let (program, create, call) = deposit(dir.path(), t.member.inst, t.state.ledger.slot + 1, m.vault_address().unwrap(), payer, PLAIN, &owner);
+    let a = t.batch(&[(address_of(&payer), 30)], vec![create, call], &[]);
+    assert_eq!(ok(&a), [true, true], "{:?}", a.results);
+    assert_eq!(t.commitment(&program), wide(&commitment(&[7, 2])));
+    let holdings = |k| a.after.ledger.get(&k).unwrap().holds();
+    assert_eq!((net(&holdings(program), NATIVE), net(&holdings(program), ASSET)), (7, 2));
+    assert_eq!((net(&holdings(payer), NATIVE), net(&holdings(payer), ASSET)), (23, 9));
     settle_program(dir, generated.keys_dir, m, &t, &a);
 }
 
