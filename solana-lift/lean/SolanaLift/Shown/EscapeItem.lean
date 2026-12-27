@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Shown.EscapeBytes
 import SolanaLift.Shown.EscapeMaker
+import SolanaLift.Shown.EscapeRange
 import SolanaLift.Shown.EscapeRights
 import SolanaLift.Shown.EscapePartition
 
@@ -57,6 +58,7 @@ set_option autoImplicit false
 def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems, items), (opCertify, certify), (opAccount, account_), (opStep, step), (opBelow, below),
   (opBytes, buffer),
   (opMaker, maker),
+  (RangeOut.op, RangeOut.take),
   (opPartition, partition),
   (Rights.op, Rights.handler),
   (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut)]

@@ -5,6 +5,7 @@
 use super::*;
 
 pub const MAKER: u8 = 17;
+pub const RANGE: u8 = 23;
 pub const BOOK_BLOCKS: usize = 18;
 
 #[derive(Clone, Copy)]
@@ -19,6 +20,7 @@ pub struct Share {
 impl Share {
     pub fn id(&self, h: &impl Keccak256Oracle) -> Option<Digest> {
         match self.op {
+            RANGE => Some(h.keccak256_slices(&[b"SSQERANG", bytes(&self.holding), &self.selector[..8]])),
             MAKER => Some(h.keccak256_slices(&[b"SSQELOBS", bytes(&self.holding), &self.selector[..8]])),
             _ => None,
         }
@@ -43,4 +45,13 @@ pub fn maker_body(signer: &[u8], program: &[u8; 48], terms: [u64; 5], blocks: &[
     b.extend(blocks.as_flattened().iter().flat_map(|w| w.to_le_bytes()));
     b.extend(ring.as_flattened());
     b
+}
+
+/// The common prefix of an active or closed range. The two paths commit to
+/// the same active list, count, next id and root of uncollected balances.
+#[cfg(feature = "std")]
+pub fn range_header(program: &[u8; 48], terms: [u64; 5], mode: u64, active: u64, index: u64, next: u64, ticks: u64) -> Vec<u8> {
+    let mut data = program.to_vec();
+    data.extend(terms.into_iter().chain([mode, active, index, next, ticks]).flat_map(u64::to_le_bytes));
+    data
 }

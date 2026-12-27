@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.FrozenMaker
+import PanZk.Zkvm.FrozenRange
 import PanZk.Zkvm.ShieldedFlowFrozenExit
 import PanZk.Zkvm.FrozenPartition
 import PanZk.Zkvm.FrozenVenueRights
@@ -14,6 +15,7 @@ An account of the settled ledger is **one item, or a pot of items**, and its rec
 
 * the lamports at an address without data leave whole when the address signs (`Shows.itself`), or, where the address is of an account that nobody made, as that account would (`Shows.unmade`); under one id, for it is one account;
 * an account of a key leaves whole by its holder's signature (`Shows.whole`), or by a chain of updates of its circuit or of proofs under its key, of which the holder says which is the last (`Updates`, `Legs`);
+* a concentrated range pays its owner the lamports of a full burn and collection, including fees (`Pays.range`, `FrozenRange.all_covered`). A position put aside still pays its uncollected debt.
 * a maker takes the lamports of one order book slot, by the current signer of the ring account (`Pays.maker`, `FrozenMaker.covered`). Fees and tokens stay behind.
 * the account of a program that came down goes to its own address (`Pays.guest`);
 * an account that holds for others under a key that nobody opens as its own, as that of a ledger inside this one, pays shares: an account of the ledger below leaves by what its own kind asks there (`Pays.share`). The vault does not compare
@@ -31,7 +33,7 @@ exits were set aside. **Whoever has not been paid can be** (`whoever_was_not_pai
 **A part, and the rest.** An id is used once, so what the last step leaves in an account stays in the vault. It is the holder that says so: `a_step_is_not_the_last` has that the word signed for a step on the way is not that of a last one, so
 nobody can end the account of another with less than its holder asked for. Each step is an update that the treasury's circuit admits, or a leg that the account's floor allows (`every_leg_keeps_the_floor`).
 
-**Not everybody is paid.** There is no receipt out of a market without an identified holder, a venue without a priced native right, a pool, an agent, a contract, a token account or a program's account that was made in the ledger. Their lamports are among what every
+**Not everybody is paid.** There is no receipt out of a market without an identified holder, a venue without a priced native right, a pool without recorded ownership, an agent, a contract, a token account or a program's account that was made in the ledger. Their lamports are among what every
 account "still has" in the theorem, and stay in the vault. A share needs `room`: whoever is in a ledger whose accounts have more than is held for it may come too late.
 
 What an accepted run of the program says is taken here as `Pays`; that the emitted program asks for all of it is read off its text and not proved.
@@ -208,6 +210,11 @@ inductive RightOwner (H : Comp) (Q : Asked) (N : Native M) (signed : Dg → Prop
 inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (root : Dg) : Item → Nat → Dg → Nat → Prop where
   | account (k x m a b c to : Dg) (n : Nat) (opens : Opens H Q root (slotOf k) [k, x, m, a, b, c]) (shows_ : Shows H Q N vault signed onTime [k, x, m, a, b, c] to n) (some_ : 0 < n) (fits : n ≤ lamportsOf [k, x, m, a, b, c]) :
       Pays H Q N vault signed onTime holds Q' d pots root (.account k) (slotOf k) to n
+  | range (i m fl cm pt to terms : Dg) (program : BitVec 384) (asset : Word) (pos : FrozenRange.Position) (place n : Nat)
+      (here : place = slotOf i) (inst : Opens H Q root (slotOf i) [i, FrozenRange.key program terms asset, m, fl, cm, pt])
+      (keyed : Keyed m) (holder : holds (FrozenRange.key program terms asset)) (due : FrozenRange.Due H pos cm n)
+      (some_ : 0 < n) (sig : signed pos.owner) :
+      Pays H Q N vault signed onTime holds Q' d pots root (.share i ⟨pos.id, 1#64, 0#64, 0#64⟩) place to n
   | maker (i m fl pt owner pk a b c z to : Dg) (ring : FrozenMaker.Ring) (book : ProofFission.Lob.Orderbook) (j place n : Nat)
       (here : place = slotOf i) (inst : Opens H Q root (slotOf i) [i, ring.vk, m, fl, chain H (ProofFission.Lob.ownBlocks book), pt])
       (keyed : Keyed m) (holder : holds ring.vk) (due : FrozenMaker.Due book ring j owner n)
@@ -397,6 +404,8 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
       · obtain ⟨m', fl, pt, r', keyed, -⟩ := keyed_vk e.1 w
         exact (apart _ hw).shows keyed (by rw [← r', ← ew, q]; exact shows_)
       · rw [← q, lamportsOf_enc (good.accounts e he)] at fits; exact fits
+    | range _ _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ _ =>
+      exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | maker _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ _ _ =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | guest k x _ l' _ opens down some_ =>

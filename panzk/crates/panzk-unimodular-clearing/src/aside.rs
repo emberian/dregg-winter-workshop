@@ -62,6 +62,11 @@ impl<T: Thing> Aside<T> {
         self.tree.root()
     }
 
+    /// Siblings from this entry to the root for a frozen share receipt.
+    pub fn path(&self, name: &Hash) -> Option<Vec<Hash>> {
+        self.tree.path(&key(name))
+    }
+
     /// Those that are here, by their names.
     pub fn iter(&self) -> impl Iterator<Item = (&Hash, &T)> + Clone {
         self.here.iter()
