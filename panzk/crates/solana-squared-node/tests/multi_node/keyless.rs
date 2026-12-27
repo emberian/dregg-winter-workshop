@@ -41,7 +41,10 @@ fn two_assets_and_a_soonvar_in_one_episode() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions {
         producers: vec![30,25,25,20], seats: 5, agent_lamports: DESK_LAMPORTS,
-        max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+        max_seqs: 1, max_rounds: 1, ticket_bits: 0,
+        // Until an agent's moves are in a batch's proof.
+        execution: L1ExecutionKind::CommitteeFastPath,
+        ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();
     let m = &made.manifest;
     let mut n = Pair::new(m, dir.path());

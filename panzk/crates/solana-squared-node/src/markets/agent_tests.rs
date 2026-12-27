@@ -13,7 +13,10 @@ const FEE: u64 = 5_000;
 fn desk() -> (Net, Root) {
     let dir = tempfile::tempdir().unwrap();
     let o = KeygenOptions {
-        max_seqs: 1, max_rounds: 1, ticket_bits: 0, producers: vec![30, 25, 25, 20], seats: 5, agent_lamports: DESK_LAMPORTS, ..KeygenOptions::new(dir.path().join("net"))
+        max_seqs: 1, max_rounds: 1, ticket_bits: 0, producers: vec![30, 25, 25, 20], seats: 5, agent_lamports: DESK_LAMPORTS,
+        // Until an agent's moves are in a batch's proof.
+        execution: crate::config::L1ExecutionKind::CommitteeFastPath,
+        ..KeygenOptions::new(dir.path().join("net"))
     };
     let made = generate_cluster_configs(&o).unwrap();
     // As a node reads it.
