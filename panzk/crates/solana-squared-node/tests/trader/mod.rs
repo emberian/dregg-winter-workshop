@@ -116,9 +116,10 @@ impl Trader {
         (action, cap)
     }
 
-    /// The same from the note `owned`, good for `lasts` slots, with the nullifiers that say when it is paid.
+    /// The same from the note `owned`, good for `lasts` slots, with the nullifiers that say when it is paid. Its owner trades now: with one order beside it, and not with two or more alone
+    /// (`inputs::LEAST_PRIVATE_ORDERS`), so whoever judges by it that nothing waits for good needs a pair and no crowd.
     pub fn offer_of(&mut self, n: &NodeCore, side: FlowSide, owned: &Owned, amount: u64, limit_tick: u8, lasts: u64) -> (MempoolAction, KeeperFillCap, [[u8; 32]; 2]) {
-        self.offer_of_with(n, side, owned, amount, limit_tick, lasts, FlowOrderCrowd::Private)
+        self.offer_of_with(n, side, owned, amount, limit_tick, lasts, FlowOrderCrowd::TradeNow)
     }
 
     pub fn offer_of_with(&mut self, n: &NodeCore, side: FlowSide, owned: &Owned, amount: u64, limit_tick: u8, lasts: u64, crowd: FlowOrderCrowd) -> (MempoolAction, KeeperFillCap, [[u8; 32]; 2]) {
