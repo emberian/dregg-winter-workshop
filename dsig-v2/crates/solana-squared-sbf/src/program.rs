@@ -33,7 +33,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         crate::crossing::TAKE..=crate::crossing::MOVER => crossing::process(id, accounts, op, data),
         crate::crossing::SEND_TOKEN | crate::crossing::FETCH_TOKEN => token::process(id, accounts, op, data),
         crate::wind_out::rights::QUOTE | crate::wind_out::rights::REDEEM | crate::wind_out::rights::CLOSE => rights::process(id, accounts, op, data),
-        crate::wind_out::rights::OPEN_NOTE | crate::note_out::OPEN..=crate::note_out::CLOSE | crate::note_out::OPEN_LEG => note_out::process(id, accounts, op, data),
+        crate::wind_out::rights::OPEN_NOTE | crate::note_out::OPEN | crate::note_out::ITEMS | crate::note_out::OUT | crate::note_out::CLOSE | crate::note_out::OPEN_LEG => note_out::process(id, accounts, op, data),
         #[cfg(feature = "last-proof")]
         crate::semvm::last_proof::PROOF_OPEN..=crate::semvm::last_proof::TAKE => last_proof::process(id, accounts, op, data),
         _ => key_account(id, accounts, op, data, |_, payload| admitted(payload)),

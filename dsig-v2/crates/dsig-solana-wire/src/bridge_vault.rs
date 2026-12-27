@@ -106,7 +106,7 @@ pub const CLAIMS_OPENED: u8 = 87;
 /// A leg under a book's key, by a finished check of a proof of it ([`crate::claim_run::proven_leg`]).
 pub const CLAIMS_PROVED: u8 = 89;
 /// A leg of a child ledger settled by a transparent batch proof and optional child claims ([`crate::claim_run::step_child`]).
-pub const CLAIMS_STEP: u8 = 90;
+pub const CLAIMS_STEP: u8 = 88;
 /// A leg of an account of private notes ([`crate::claim_run::shielded`]): begin it, go on with it, take a finished check of one of its proofs from the verifier's program,
 /// and show the leg of the pool that it gave an order.
 pub const CLAIMS_NOTES: u8 = 101;
@@ -2868,5 +2868,111 @@ mod tests {
             l1_ref_slot: 900,
         };
         assert_eq!(SettleStatementV3::from_bytes(&stmt.to_bytes()), Some(stmt));
+    }
+
+    #[test]
+    fn vault_program_opcodes_are_disjoint() {
+        let mut seen = [None::<&'static str>; 256];
+        let mut claim = |name: &'static str, op: u8| {
+            if let Some(prev) = seen[op as usize] {
+                panic!("opcode {op} assigned to both {prev} and {name}");
+            }
+            seen[op as usize] = Some(name);
+        };
+        for (name, op) in [
+            ("wire::OP_INIT_VK", crate::wire::OP_INIT_VK),
+            ("wire::OP_WRITE_VK", crate::wire::OP_WRITE_VK),
+            ("wire::OP_FREEZE_VK", crate::wire::OP_FREEZE_VK),
+            ("wire::OP_INIT_STAGE", crate::wire::OP_INIT_STAGE),
+            ("wire::OP_WRITE_STAGE", crate::wire::OP_WRITE_STAGE),
+            ("wire::OP_FREEZE_STAGE", crate::wire::OP_FREEZE_STAGE),
+            ("wire::OP_VERIFY_CRANK", crate::wire::OP_VERIFY_CRANK),
+            ("wire::OP_FINALIZE_EPHEMERAL_CLOSE", crate::wire::OP_FINALIZE_EPHEMERAL_CLOSE),
+            ("wire::OP_CLOSE_STAGE", crate::wire::OP_CLOSE_STAGE),
+            ("wire::OP_KEEP_VK", crate::wire::OP_KEEP_VK),
+            ("wire::OP_SLIM_VK", crate::wire::OP_SLIM_VK),
+            ("wire::OP_CLOSE_VK", crate::wire::OP_CLOSE_VK),
+            ("wire::OP_SHRINK_VERIFIED", crate::wire::OP_SHRINK_VERIFIED),
+            ("OPEN", OPEN),
+            ("DEPOSIT", DEPOSIT),
+            ("SETTLE", SETTLE),
+            ("CLAIM", CLAIM),
+            ("HANDOFF", HANDOFF),
+            ("STAKER_BOND", STAKER_BOND),
+            ("STAKER_UNBOND", STAKER_UNBOND),
+            ("STAKER_RELEASE", STAKER_RELEASE),
+            ("STAKER_SLASH", STAKER_SLASH),
+            ("ANCHOR", ANCHOR),
+            ("RUN_OPEN", RUN_OPEN),
+            ("RUN_ITEMS", RUN_ITEMS),
+            ("RUN_CLOSE", RUN_CLOSE),
+            ("CHECK_OPEN", CHECK_OPEN),
+            ("CHECK_WRITE", CHECK_WRITE),
+            ("CHECK_CRANK", CHECK_CRANK),
+            ("CHECK_CLOSE", CHECK_CLOSE),
+            ("CHECK_FLOWS", CHECK_FLOWS),
+            ("CHECK_SETTLE", CHECK_SETTLE),
+            ("CLAIMS_OPEN", CLAIMS_OPEN),
+            ("CLAIMS_WRITE", CLAIMS_WRITE),
+            ("CLAIMS_LEG", CLAIMS_LEG),
+            ("CLAIMS_CONSENT", CLAIMS_CONSENT),
+            ("CLAIMS_FLOOR", CLAIMS_FLOOR),
+            ("CLAIMS_BEGIN", CLAIMS_BEGIN),
+            ("CLAIMS_GO", CLAIMS_GO),
+            ("CLAIMS_CLOSE", CLAIMS_CLOSE),
+            ("CLAIMS_PROGRAM", CLAIMS_PROGRAM),
+            ("WIND_OUT", WIND_OUT),
+            ("RECLAIM", RECLAIM),
+            ("ESCAPE", ESCAPE),
+            ("ESCAPE_CONSENT", ESCAPE_CONSENT),
+            ("CLAIMS_ADMITTED", CLAIMS_ADMITTED),
+            ("CLAIMS_NUMBER", CLAIMS_NUMBER),
+            ("DEPOSIT_CLOSE", DEPOSIT_CLOSE),
+            ("vault_order::FILL", crate::vault_order::FILL),
+            ("vault_order::EXPIRE", crate::vault_order::EXPIRE),
+            ("STAKER_SHARE", STAKER_SHARE),
+            ("crossing::TAKE", crate::crossing::TAKE),
+            ("crossing::SEAL", crate::crossing::SEAL),
+            ("crossing::LAND", crate::crossing::LAND),
+            ("crossing::BACK", crate::crossing::BACK),
+            ("crossing::ESCAPE", crate::crossing::ESCAPE),
+            ("crossing::RECLAIM", crate::crossing::RECLAIM),
+            ("crossing::MOVER", crate::crossing::MOVER),
+            ("crossing::SEND_TOKEN", crate::crossing::SEND_TOKEN),
+            ("crossing::FETCH_TOKEN", crate::crossing::FETCH_TOKEN),
+            ("crossing::OPEN", crate::crossing::OPEN),
+            ("POST", POST),
+            ("INVOKE", INVOKE),
+            ("READ", READ),
+            ("ESCAPE_BELOW", ESCAPE_BELOW),
+            ("sealed::SEAL", crate::sealed::SEAL),
+            ("sealed::RESOLVE", crate::sealed::RESOLVE),
+            ("CLAIMS_STUCK", CLAIMS_STUCK),
+            ("CLAIMS_OPENED", CLAIMS_OPENED),
+            ("CLAIMS_STEP", CLAIMS_STEP),
+            ("CLAIMS_PROVED", CLAIMS_PROVED),
+            ("note_out::OPEN", crate::note_out::OPEN),
+            ("note_out::ITEMS", crate::note_out::ITEMS),
+            ("note_out::OUT", crate::note_out::OUT),
+            ("note_out::CLOSE", crate::note_out::CLOSE),
+            ("ESCAPE_UNMADE", ESCAPE_UNMADE),
+            ("note_out::OPEN_LEG", crate::note_out::OPEN_LEG),
+            ("last_proof::PROOF_OPEN", crate::semvm::last_proof::PROOF_OPEN),
+            ("last_proof::PROOF_WRITE", crate::semvm::last_proof::PROOF_WRITE),
+            ("last_proof::PROOF_CLOSE", crate::semvm::last_proof::PROOF_CLOSE),
+            ("last_proof::PROOF_WHOLE", crate::semvm::last_proof::PROOF_WHOLE),
+            ("last_proof::TAKE", crate::semvm::last_proof::TAKE),
+            ("CLAIMS_NOTES", CLAIMS_NOTES),
+            ("CLAIMS_NOTES_GO", CLAIMS_NOTES_GO),
+            ("CLAIMS_SPENT", CLAIMS_SPENT),
+            ("CLAIMS_POOL", CLAIMS_POOL),
+            ("CHECK_AGAIN", CHECK_AGAIN),
+            ("rights::QUOTE", crate::wind_out::rights::QUOTE),
+            ("rights::REDEEM", crate::wind_out::rights::REDEEM),
+            ("rights::OPEN_NOTE", crate::wind_out::rights::OPEN_NOTE),
+            ("rights::CLOSE", crate::wind_out::rights::CLOSE),
+        ] {
+            claim(name, op);
+        }
     }
 }
