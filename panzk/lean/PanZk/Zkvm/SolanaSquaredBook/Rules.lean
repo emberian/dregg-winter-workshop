@@ -397,10 +397,17 @@ theorem item_region {k : Nat} (name : String) (prog : SemM (W .u64)) (is : 3 ≤
   show stepContractsAt H Q (budget.map Nat.succ) k mem a0 a1 cs (V o.id)
   rw [contract_item is.1 is.2]; exact hi
 
+/-- An item starts at wire 58. Reuse the input bounds for fields it carries unchanged. -/
+theorem CW.Lt.of_cw {c : CW} {m : Nat} (h : 58 ≤ m) (step : cw.Lt m → c.Lt m) : c.Lt m :=
+  step (cw_lt h)
+
 /-- After its step an item's program jumps: `k` is the next region and `h` its contract. -/
 macro "bjump" k:ident h:ident : tactic => `(tactic| (
   refine (jumpM_bwp (by wlt) (by
+    -- The entry region builds a fresh carry before the first item.
+    try (refine CW.Lt.of_cw (by omega) ?_; intro old; cases old)
     constructor <;> first
+      | assumption
       | (dsimp only; omega)
       | (dsimp only; exact DW.Lt.mono (by assumption) (by omega))
       | (dsimp only [cw]; omega)
