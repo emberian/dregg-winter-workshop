@@ -107,11 +107,7 @@ fn ten_thousand_small_terms_share_one_block_independent_of_support_metadata() {
         .collect();
     let points: Vec<_> = selectors.iter().cycle().take(10_000).map(Vec::as_slice).collect();
     let (supports, banks) = term_banks(&words, &points, STAGE_VARS);
-    assert_eq!(Arc::strong_count(&banks[0]), points.len());
-    assert_eq!(core::mem::size_of_val(banks[0].as_slice()), 20_480);
-    let weak = Arc::downgrade(&banks[0]);
-    drop(banks);
-    assert!(weak.upgrade().is_none());
+    assert!(banks.iter().all(|b| matches!(b, Banks::Packed(block) if std::ptr::eq(*block, words.as_slice()))));
     assert_eq!(supports.len(), points.len());
     assert!(supports.iter().all(|s| s.h0 == 0 && s.blocks == 1 && s.hi.is_none()));
 }
@@ -135,8 +131,10 @@ fn shared_block_banks_preserve_proof_bytes_and_order() {
             .collect();
         let points: Vec<_> = claims.iter().map(|(z, _)| &z[LANE_VARS..]).collect();
         let (supports, banks) = term_banks(&words, &points, STAGE_VARS);
-        assert!(Arc::ptr_eq(&banks[0], &banks[3]) && Arc::ptr_eq(&banks[0], &banks[7]));
-        assert!(!Arc::ptr_eq(&banks[0], &banks[2]));
+        for i in [0, 2, 3, 4, 7] {
+            let h = supports[i].h0;
+            assert!(matches!(banks[i], Banks::Packed(block) if std::ptr::eq(block, &words[h*8..h*8+8])));
+        }
         assert_eq!(
             supports.iter().map(|s| (s.h0, s.blocks)).collect::<Vec<_>>(),
             [(1, 1), (0, 2), (2, 1), (1, 1), (0, 1), (0, 2), (0, 4), (1, 1)]
@@ -151,6 +149,48 @@ fn shared_block_banks_preserve_proof_bytes_and_order() {
     }
     check_field::<BinExt>();
     check_field::<dsig_binfield::BinExt192>();
+}
+
+#[test]
+fn every_split_cut_matches_dense_rounds() {
+    fn check<E: ChallengeField>() {
+        let n = LANE_VARS + 7;
+        let mut words = table(n, 0xbad5eed);
+        words[0] = u64::MAX;
+        words[127] = 1 << 63;
+        words[32..64].fill(0);
+        let mut coins = BinTranscript::new(b"mixed-supports");
+        let mut claims: Vec<BinClaim<E>> = (0..=7).map(|width| {
+            let mut z = coins.challenge_fields::<E>(LANE_VARS + width);
+            z.resize(n, E::ONE);
+            let v = mle_eval_bits(&words, &z);
+            (z, v)
+        }).collect();
+        // Same lane and low weights, different high point, then a
+        // repeated term. Only the prefix can coalesce these.
+        let mut z = claims[7].0.clone();
+        z[n - 1] ^= E::ONE;
+        claims.push((z.clone(), mle_eval_bits(&words, &z)));
+        claims.push(claims[7].clone());
+        let mut reference = BinTranscript::new(b"packed-cuts");
+        let (want, point) = dense_reference(&Identity(n), &words, &claims, &mut reference);
+        let next = reference.challenge_field::<E>();
+        for k in 0..=MAX_STAGE_VARS {
+            let mut t = BinTranscript::new(b"packed-cuts");
+            let gammas = powers(bind_claims(&mut t, n, &claims), claims.len());
+            let (rounds, r, value, weight) = prove_claim_batch_at(
+                &Identity(n), &words, claims.iter().map(|c| c.0.as_slice()), &gammas,
+                &[], SentRounds(&mut Tx::plain(&mut t)), k,
+            ).unwrap();
+            assert_eq!(r, point, "cut {k}");
+            assert_eq!(weight, claims.iter().zip(&gammas).fold(E::ZERO, |a, ((z, _), &g)| a ^ g * eq_eval(z, &r)));
+            assert_eq!(ClaimBatchProof { rounds, value }.to_bytes(), want.to_bytes(), "cut {k}");
+            t.absorb_ext(LABEL_FINAL, &[value]);
+            assert_eq!(t.challenge_field::<E>(), next);
+        }
+    }
+    check::<BinExt>();
+    check::<dsig_binfield::BinExt192>();
 }
 
 #[test]

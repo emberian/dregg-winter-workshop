@@ -34,6 +34,21 @@ fn job(profile: BinZkProfile) -> Job {
     Job { profile, seed: [6; 32], circuit: *spend_circuit().digest50(), spending }
 }
 
+/// Deterministic synthetic jobs for cross-build and wasm replay. Compare
+/// the complete response, including framing and the Fiat–Shamir suffix.
+fn replay_case(name: &str, input: &[u8], response: &[u8]) {
+    if let Some(dir) = std::env::var_os("SSQ_WASM_REFERENCE_DIR") {
+        let dir = std::path::Path::new(&dir);
+        assert!(std::fs::read(dir.join(format!("{name}.job"))).unwrap() == input, "{name} job changed");
+        assert!(std::fs::read(dir.join(format!("{name}.proof"))).unwrap() == response, "{name} proof changed");
+    }
+    if let Some(dir) = std::env::var_os("SSQ_WASM_BENCH_DIR") {
+        let dir = std::path::Path::new(&dir);
+        std::fs::write(dir.join(format!("{name}.job")), input).unwrap();
+        std::fs::write(dir.join(format!("{name}.proof")), response).unwrap();
+    }
+}
+
 #[test]
 fn the_wallet_knows_the_circuits() {
     let clearing = include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_16.slbc");
@@ -56,6 +71,7 @@ fn a_job_becomes_a_spend_its_receiver_takes() {
         let t = std::time::Instant::now();
         let proved = prove(&bytes).unwrap();
         println!("{profile:?}: {} B in {:?}", proved.len(), t.elapsed());
+        replay_case(if profile == BinZkProfile::Everyday80 { "everyday" } else { "standard" }, &bytes, &proved);
         let s = Spend::from_bytes(&proved).unwrap();
         assert_eq!(s.nullifiers[0], j.spending.nullifier());
         assert_eq!(s.made, j.spending.made.map(|n| n.commitment()));
@@ -212,10 +228,9 @@ fn flow_admit_and_self_settle_jobs_prove_and_verify() {
 
     // 1. FlowOrderAdmission + Pool5Spend job (`SSQFLOW2`).
     let admit_frame = cap.admit_spend_job(money, goods, ladder, FLOW_ADMIT_MAX_LOTS, 75, &seed, &key.to_bytes(), &inner).unwrap();
-    if let Some(dir) = std::env::var_os("SSQ_WASM_BENCH_DIR") {
-        std::fs::write(std::path::Path::new(&dir).join("flow.job"), &*admit_frame).unwrap();
-    }
-    let parts = unframe(&prove(&admit_frame).unwrap());
+    let answer = prove(&admit_frame).unwrap();
+    replay_case("flow", &admit_frame, &answer);
+    let parts = unframe(&answer);
     assert_eq!(parts.len(), 2);
     let sp = Spend::from_bytes(&parts[0]).unwrap();
     assert_eq!(sp.made[0], ct.escrow_note_cm);
@@ -495,10 +510,96 @@ fn hiding_machine_spend_job() {
     invalid.resize(4097, 0);
     assert!(prove(&invalid).is_err());
     let bytes = prove(&raw).unwrap();
+    replay_case("common", &raw, &bytes);
     let spend = Spend::from_bytes(&bytes).unwrap();
     assert_eq!(spend.to_bytes(), bytes);
     assert_eq!(spend.nullifiers[0], j.spending.nullifier());
     spend.check_machine(&[1; 32], (&[0; 32], 0), &[2; 32]).unwrap();
     assert!(spend.check_machine(&[1; 32], (&[0; 32], 1), &[2; 32]).is_err());
     assert!(spend.check(&[1; 32], 0, &[2; 32], BinZkProfile::Everyday80).is_err());
+}
+
+/// An explicit single-stage transport. The ordinary wallet and recursive
+/// jobs continue to use full fibers. Both runs use the same test coins.
+#[test]
+fn everyday_spend_reduced_fibers_preserve_every_other_field() {
+    use dreggference_wire::pool_spend::QuadStep;
+    use dreggference_wire::pool5::{Pool5InputWitness, Pool5SpendWitness};
+    use dreggference_wire::pool5_banked::{BankedCircuit, bank_map};
+    use dsig_binfield::{BinExt, BinExt192, Destination, GF2_64, pcs::FiberWire};
+    use dsig_field::rng::XofRng;
+    use dsig_slab::slab_circuit::{SlabCircuitProof, prove_slab_circuit_at, prove_slab_circuit_encoded, verify_slab_circuit_encoded};
+    use dsig_slab::zk::ZkSlabOpening;
+
+    let j = job(BinZkProfile::Everyday80);
+    let s = &j.spending;
+    let (key, guard, dummy) = s.second_input(j.seed);
+    let w = Pool5SpendWitness {
+        depth: POOL5_QUAD_DEPTH,
+        pool_root: s.root,
+        pool_scope: s.scope,
+        tx_asset_id: s.owned.note.asset_id,
+        in_notes: [
+            Pool5InputWitness {
+                note: s.owned.note, is_dummy: false, leaf_idx: s.at.into(), sk_spend: s.owned.key,
+                guardian_policy_root: s.owned.guard, path: s.path.clone(),
+            },
+            Pool5InputWitness {
+                note: dummy, is_dummy: true, leaf_idx: 0, sk_spend: key, guardian_policy_root: guard,
+                path: vec![QuadStep { position: 0, siblings: [[0; 32]; 3] }; POOL5_QUAD_DEPTH],
+            },
+        ],
+        out_notes: s.made, pub_out: s.out, binding: s.binding,
+    };
+    let (st, flat) = w.build_statement_and_trace().unwrap();
+    let words = st.public_words();
+    let trace = bank_map(BankedCircuit::Spend, POOL5_QUAD_DEPTH).unwrap().bank(&flat).unwrap();
+    fn compare<E: dsig_slab::intmul::MulField>(j: &Job, words: &[u64], trace: &[u64]) {
+        let binding = &j.spending.binding;
+        let wire = FiberWire::Reduced;
+        let mut rng = XofRng::from_seed(j.seed);
+        let mut same = XofRng::from_seed(j.seed);
+        let start = std::time::Instant::now();
+        let full = prove_slab_circuit_at::<E>(
+            spend_circuit(), words, trace, binding, j.profile, Destination::Offchain, &mut rng,
+        ).unwrap();
+        let bytes = full.to_bytes();
+        println!("Pool5Spend {} full slab {} B in {:?}", E::BITS, bytes.len(), start.elapsed());
+        let start = std::time::Instant::now();
+        let encoded = prove_slab_circuit_encoded::<E>(
+            spend_circuit(), words, trace, binding, j.profile, Destination::Offchain, &mut same, wire,
+        ).unwrap().to_bytes();
+        println!("Pool5Spend {} reduced slab {} B in {:?}", E::BITS, encoded.len(), start.elapsed());
+        assert_eq!(rng.next_u64(), same.next_u64());
+        let mut short = SlabCircuitProof::<E>::decode(&encoded).unwrap();
+        let check = |proof: &SlabCircuitProof<E>, mode| verify_slab_circuit_encoded(
+            spend_circuit(), words, binding, j.profile, Destination::Offchain, proof, mode,
+        );
+        check(&full, FiberWire::Full).unwrap();
+        check(&short, wire).unwrap();
+        assert!(check(&short, FiberWire::Full).is_err());
+        assert!(check(&full, wire).is_err());
+
+        let ZkSlabOpening::Uniform(a) = &full.opening;
+        let ZkSlabOpening::Uniform(b) = &short.opening;
+        assert_eq!(a.pcs.openings.len(), 1);
+        let full_words = &a.pcs.openings[0].base_fibers;
+        let short_words = &b.pcs.openings[0].base_fibers;
+        let width = 1usize << a.pcs.fold_terms.len();
+        let queries = full_words.len() / width;
+        assert!(queries > 0);
+        assert_eq!(full_words.len() - short_words.len(), E::WORDS * queries);
+        assert_eq!(bytes.len() - encoded.len(), E::BYTES * queries);
+        let ZkSlabOpening::Uniform(b) = &mut short.opening;
+        b.pcs.openings[0].base_fibers[0] = b.pcs.openings[0].base_fibers[0] ^ GF2_64::ONE;
+        assert!(check(&short, wire).is_err());
+        let ZkSlabOpening::Uniform(b) = &mut short.opening;
+        b.pcs.openings[0].base_fibers.pop();
+        assert!(check(&short, wire).is_err());
+        let ZkSlabOpening::Uniform(b) = &mut short.opening;
+        b.pcs.openings[0].base_fibers.clone_from(full_words);
+        assert!(bytes == short.to_bytes());
+    }
+    compare::<BinExt>(&j, &words, &trace);
+    compare::<BinExt192>(&j, &words, &trace);
 }

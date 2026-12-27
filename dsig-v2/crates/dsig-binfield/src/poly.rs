@@ -1051,6 +1051,22 @@ pub fn bit_column_sums<E: ChallengeField>(n: usize, values: impl Fn(usize, &mut 
     if matrices { sums.take().try_into().expect("64 sums") } else { once }
 }
 
+/// Project a short block of packed words onto its 64 bit lanes. A public
+/// zero weight skips the whole word. No extension-valued bit table is built.
+/// See `Dsig.Spine.Char2SplitEqSvo.packed_lane`.
+pub fn packed_lanes<E: ChallengeField>(words: &[u64], weights: &[E]) -> [E; 64] {
+    assert_eq!(words.len(), weights.len());
+    let mut lanes = [E::ZERO; 64];
+    for (&w, &e) in words.iter().zip(weights) {
+        if e != E::ZERO {
+            for (i, x) in lanes.iter_mut().enumerate() {
+                *x ^= if (w >> i) & 1 != 0 { e } else { E::ZERO };
+            }
+        }
+    }
+    lanes
+}
+
 /// Fold variable 0 of a `GF2_64` table into `E` at `r`.
 pub fn fold_gf64<E: ChallengeField>(v: &[GF2_64], r: E) -> Vec<E> {
     let half = v.len() / 2;
