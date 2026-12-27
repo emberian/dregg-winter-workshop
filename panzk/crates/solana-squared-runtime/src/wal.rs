@@ -52,6 +52,12 @@ pub enum WalError {
 /// What is in the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalRecord {
+    /// The exact signed highest wish or entry report. A report subsumes a
+    /// wish for its view and is never replaced by a different report.
+    ViewStatement(crate::wire::ViewWord),
+    /// A checked quorum certificate. The block and body have durable
+    /// content-addressed copies before a member can sign on this evidence.
+    ViewCertificate { number: u64, round: u64, phase: Phase, cert: Vec<u8> },
     /// Sequencer pre-confirmation promise for `(instance, seq)` (`Preconf`), persisted before returning/broadcasting.
     SequencerPreconf {
         instance: [u8; 32],
@@ -298,6 +304,17 @@ impl WalRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
+            WalRecord::ViewStatement(word) => {
+                out.push(23);
+                put_bytes(&mut out, &serde_json::to_vec(word).expect("a view statement"));
+            }
+            WalRecord::ViewCertificate { number, round, phase, cert } => {
+                out.push(24);
+                put_u64(&mut out, *number);
+                put_u64(&mut out, *round);
+                out.push(*phase as u8);
+                put_bytes(&mut out, cert);
+            }
             WalRecord::SequencerPreconf { instance, slot, seq, digest, signature, value_at_risk, promised } => {
                 out.push(1);
                 out.extend_from_slice(instance);
@@ -591,6 +608,16 @@ impl WalRecord {
                 let word = |r: &[u8; 40], i: usize| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
                 WalRecord::GgmTicketOwners { owners: all.iter().map(|r| (word(r, 0), word(r, 4), r[8..].try_into().expect("32 bytes"))).collect() }
             }
+            23 => WalRecord::ViewStatement(serde_json::from_slice(&take_vec(&mut b)?).ok()?),
+            24 => WalRecord::ViewCertificate {
+                number: take_u64(&mut b)?, round: take_u64(&mut b)?,
+                phase: match take_u8(&mut b)? {
+                    x if x == Phase::Prevote as u8 => Phase::Prevote,
+                    x if x == Phase::Precommit as u8 => Phase::Precommit,
+                    _ => return None,
+                },
+                cert: take_vec(&mut b)?,
+            },
             20 => WalRecord::TibeLock {
                 epoch: take_u64(&mut b)?,
                 seq: take_u64(&mut b)?,
@@ -660,6 +687,8 @@ pub struct Step {
 /// What the records of a log say together.
 #[derive(Clone, Debug, Default)]
 pub struct ReplayState {
+    pub views: BTreeMap<u64, crate::wire::ViewWord>,
+    pub certificates: BTreeMap<(u64, Phase), (u64, Vec<u8>)>,
     pub sequencer_preconfs: BTreeMap<u64, RecordedPreconf>,
     pub sequencer_proposals: BTreeMap<(u64, u8), (Digest, Vec<u8>)>,
     pub sequencer_settled: BTreeMap<u64, (Digest, u64)>,
@@ -742,6 +771,18 @@ impl ReplayState {
                     self.active_promised_var = self.active_promised_var.saturating_sub(u128::from(*released_var));
                 }
             }
+            WalRecord::ViewStatement(w) => {
+                if w.number >= self.committee_floor.0 && self.views.get(&w.number).is_none_or(|old|
+                    old.view < w.view || old.view == w.view && old.report.is_none() && w.report.is_some()) {
+                    self.views.insert(w.number, w.clone());
+                }
+            }
+            WalRecord::ViewCertificate { number, round, phase, cert } => {
+                let at = (*number, *phase);
+                if *number >= self.committee_floor.0 && self.certificates.get(&at).is_none_or(|(was, _)| was < round) {
+                    self.certificates.insert(at, (*round, cert.clone()));
+                }
+            }
             WalRecord::CommitteeBallot { seq, round, phase, batch_root, stand, vote_wire } => {
                 self.committee_stands.insert(*seq, stand.clone());
                 self.committee_votes.insert((*seq, *round, *phase), (*batch_root, vote_wire.clone()));
@@ -766,6 +807,8 @@ impl ReplayState {
             WalRecord::CommitteeFloor { seq, pairs } => {
                 self.committee_floor = (self.committee_floor.0.max(*seq), self.committee_floor.1.max(*pairs));
                 let from = self.committee_floor.0;
+                self.views = self.views.split_off(&from);
+                self.certificates = self.certificates.split_off(&(from, Phase::Prevote));
                 self.committee_stands = self.committee_stands.split_off(&from);
                 self.committee_votes = self.committee_votes.split_off(&(from, 0, Phase::Prevote));
                 self.round_releases = self.round_releases.split_off(&(from, 0));
@@ -1304,6 +1347,31 @@ mod tests {
         assert!(read(&[4, 0, 0, 128, 0, 0, 0, 128], MAX_PAYLOAD).is_none());
     }
 
+    #[test]
+    fn wishes_and_certificates_survive_compaction_without_regression() {
+        use crate::wire::{ViewReport, ViewWord};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Wal::open(dir.path()).unwrap();
+        let word = |view, status: bool| WalRecord::ViewStatement(ViewWord {
+            number: 5, view, member: 3, signature_hex: "abcd".to_owned(),
+            report: status.then_some(ViewReport { tip: [1; 4], prior: Some(([2; 4], "ac".to_owned())) }),
+        });
+        let cert = |round, phase| WalRecord::ViewCertificate { number: 5, round, phase, cert: vec![round as u8] };
+        let records = [word(3, false), word(3, true), word(2, true), word(3, false),
+            cert(2, Phase::Prevote), cert(1, Phase::Prevote), cert(2, Phase::Precommit)];
+        for rec in &records { log.append(rec).unwrap(); }
+        log.compact(&records).unwrap();
+        drop(log);
+        let (_, r) = Wal::open(dir.path()).unwrap();
+        let mut said = ReplayState::from_records(&r);
+        assert_eq!(WalRecord::ViewStatement(said.views[&5].clone()), word(3, true));
+        for phase in [Phase::Prevote, Phase::Precommit] {
+            assert_eq!(said.certificates[&(5, phase)], (2, vec![2]));
+        }
+        said.apply(&WalRecord::CommitteeFloor { seq: 6, pairs: 1 });
+        assert!(said.views.is_empty() && said.certificates.is_empty());
+    }
+
     fn sample_records() -> Vec<WalRecord> {
         let mut stand = StandSnapshot::default();
         stand.prevoted = Some(90_000);
@@ -1359,6 +1427,14 @@ mod tests {
             WalRecord::GgmTicketOwners { owners: vec![(0, 7, [0x53; 32]), (3, u32::MAX, [0x54; 32])] },
             WalRecord::TibeLock { epoch: 0, seq: 65, pool: 65, batch_id: [0x61; 32] },
             WalRecord::TibeEcho { pool: 65, w_digest: [0x62; 32] },
+            WalRecord::ViewStatement(crate::wire::ViewWord {
+                number: 65,
+                view: 3,
+                member: 2,
+                report: Some(crate::wire::ViewReport { tip: [1; 4], prior: Some(([2; 4], "ab".to_owned())) }),
+                signature_hex: "cd".to_owned(),
+            }),
+            WalRecord::ViewCertificate { number: 65, round: 2, phase: Phase::Prevote, cert: vec![0x71; 32] },
             WalRecord::TibeZeta { seq: 65, pool: 65, w_digest: [0x62; 32], zeta_wire: vec![0x63; 64] },
         ]
     }

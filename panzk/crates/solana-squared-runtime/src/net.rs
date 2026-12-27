@@ -3243,7 +3243,7 @@ mod tests {
             q.put(Instant::now(), Said::new(WireMsg::FetchTicketColumn { slab: 0, ticket, of: None }));
         }
         let block_hex = "cd".repeat(1 << 20);
-        q.put(Instant::now(), Said::new(WireMsg::ProposeBlock { number: 7, round: 0, block_hex, body: None, polka_hex: None }));
+        q.put(Instant::now(), Said::new(WireMsg::ProposeBlock { number: 7, round: 0, block_hex, body: None, polka_hex: None, proof: None }));
         q.put(Instant::now(), Said::new(WireMsg::PolkaReached { polka_cert_hex: "ef".into() }));
         for i in 0..100 {
             q.put(Instant::now(), Said::new(WireMsg::CastVote { vote_wire_hex: format!("{i:04x}") }));

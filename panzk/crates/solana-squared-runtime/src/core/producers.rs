@@ -961,6 +961,56 @@ impl Chain {
 
     // --- What is final, and what is locked ---
 
+    /// A complete path from the voting boundary, including a branch this
+    /// node does not currently hold. No unseen body or unchecked block can
+    /// enter a report proof. Only the first block can carry a payload.
+    pub(super) fn view_path(&self, number: u64, root: Root) -> Option<Vec<Root>> {
+        self.view_path_inner(number, root, false)
+    }
+
+    /// Like [`Self::view_path`], but permits blocks still in `doubt` when the
+    /// caller has verified a certified prevote quorum (`BlindCert`) for `root`
+    /// (for example, an older or newly learned `report.prior` polka whose
+    /// envelope predates an L1 conviction). Still requires every block on the
+    /// path to be present, named (`!unnamed`), and empty above `number`.
+    pub(super) fn view_path_certified(&self, number: u64, root: Root) -> Option<Vec<Root>> {
+        self.view_path_inner(number, root, true)
+    }
+
+    fn view_path_inner(&self, number: u64, mut root: Root, certified: bool) -> Option<Vec<Root>> {
+        let base = self.header_before(number).ok()?.root();
+        let mut path = vec![];
+        while root != base {
+            let b = self.any(&root)?;
+            if b.seq < number || (!certified && self.doubt.contains(&root)) || self.unnamed.contains(&root)
+                || b.seq > number && !self.is_empty(&self.place(&b.parent)?, b) { return None; }
+            path.push(root);
+            root = b.parent;
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// Whether `root` is the current polka block or an ancestor of it down to
+    /// `floor()`.
+    pub(super) fn on_polka_path(&self, root: &Root) -> bool {
+        let Some((_, mut at)) = self.polka else { return false };
+        let floor = self.floor();
+        loop {
+            if at == *root {
+                return true;
+            }
+            let Some(b) = self.any(&at).filter(|b| b.seq >= floor) else { return false };
+            at = b.parent;
+        }
+    }
+
+    pub(super) fn empty_on(&self, root: &Root) -> Option<Vec<u8>> {
+        let b = self.any(root)?;
+        let p = self.place(&b.parent)?;
+        self.is_empty(&p, b).then(|| self.nothing(b.seq, p.batch, p.pair, &b.producer, b.slot()).1)
+    }
+
     /// The blocks before this number stay: they are locked, or the stake certified them. Only a block of this number may have orders or actions.
     pub fn floor(&self) -> u64 {
         self.sure.max(self.seen)
@@ -1431,6 +1481,48 @@ impl Chain {
         self.doubt.iter().filter_map(|r| self.any(r).cloned()).collect()
     }
 
+    /// Re-doubt unlocked non-empty blocks that have not earned a polka when L1
+    /// convictions change the voting stake table (`sights`), moving unlocked
+    /// blocks above the locked/polka prefix back to `side` (preserving their
+    /// on-disk lottery proof files via `moved` + `beside_from`) so
+    /// `check_bodies` re-validates them under the new stake weights.
+    pub(super) fn redoubt_unlocked(&mut self) -> Result<(), String> {
+        if !self.checks {
+            return Ok(());
+        }
+        let floor = self.floor();
+        let keep_polka = self.polka.as_ref().map(|(_, r)| *r);
+        let keep_main = keep_polka.and_then(|r| self.at.get(&r).copied()).map(|s| s + 1).unwrap_or(floor);
+        let mut moved = false;
+        let from = keep_main.max(self.first);
+        if self.next_seq() > from {
+            for b in &self.blocks[(from - self.first) as usize..] {
+                self.moved(self.file(b.seq), self.side_file(&b.header.root()))?;
+            }
+            self.beside_from(from);
+            self.proved = self.proved.min(self.next_seq());
+            moved = true;
+        }
+        let mut to_doubt = vec![];
+        for (&root, b) in &self.side {
+            if b.seq >= floor && !self.on_polka_path(&root) {
+                let empty = self.place(&b.parent).is_some_and(|p| self.is_empty(&p, b));
+                if !empty {
+                    to_doubt.push(root);
+                }
+            }
+        }
+        if !to_doubt.is_empty() {
+            self.doubt.extend(to_doubt);
+            moved = true;
+        }
+        if moved {
+            self.reindex_side();
+            self.stirred = true;
+        }
+        Ok(())
+    }
+
     /// This node has read the batch of the block with the root `root`, and it names that block: a lock or a quorum's prevotes for the batch are of this block. Whether that is new. The block may be in doubt still.
     pub fn name(&mut self, root: &Root) -> bool {
         let new = self.unnamed.remove(root);
@@ -1755,6 +1847,11 @@ impl Chain {
     #[doc(hidden)]
     pub fn told(&mut self, b: &Block, l1_slot: u64) -> Result<Verdict, String> {
         self.add(b, l1_slot, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn keep_side(&self, b: &Block) -> Result<(), String> {
+        self.write(&self.side_file(&b.header.root()), &b.to_bytes())
     }
 
     /// The chain up to its tip is locked, by votes that nobody shows.
@@ -2348,5 +2445,49 @@ mod tests {
         assert!(again.has(&b.header.root()), "the block is on the disk");
         assert!(again.blocks().is_empty(), "it holds a block whose batch it never checked");
         assert_eq!(again.doubts().len(), 1);
+    }
+
+    /// G2 / B4 regression: `redoubt_unlocked` (triggered when L1 `sights` changes)
+    /// moves unlocked lottery blocks back to `side` without destroying their on-disk
+    /// slot proofs, so `whole(root)` stays `available()` across restarts and a late
+    /// peer can still verify and adopt the suffix.
+    #[test]
+    fn redoubt_unlocked_preserves_lottery_proofs_for_late_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = [(1, 1, 1_000)];
+        let (mut c, mut by) = (chain(&dir.path().join("node1"), &of), Draws::new(&key(1)));
+        c.checks = true;
+        let (now, win) = (1..4_000).find_map(|now| Some((now, c.draw(&mut by, now)?))).expect("a slot is won");
+        let me = key(1).verifying_key().to_bytes();
+        let making = c.make(win, ([0x77; 50], [9; 50], 0), &me).unwrap();
+        let b = making.block(&HERE, &key(1), making.prove().unwrap());
+        let root = b.header.root();
+        assert!(b.available() && b.proof.is_some());
+        assert_eq!(c.consider(&b, now), Ok(Verdict::Worse));
+        c.vouch(&root);
+        assert!(c.choose(now).unwrap());
+        assert_eq!(c.blocks().len(), 1);
+        assert!(c.whole(&root).unwrap().available());
+
+        // Sights change re-doubts the unlocked lottery block while preserving its proof file.
+        c.redoubt_unlocked().unwrap();
+        check_branches(&c);
+        assert!(c.blocks().is_empty() && c.doubts().len() == 1);
+        let served = c.whole(&root).expect("side block still present");
+        assert!(served.available() && served.proof.is_some(), "redoubt_unlocked must preserve slot proof");
+
+        // A late peer that never had the block still accepts the served block with its proof.
+        let mut late = chain(&dir.path().join("late"), &of);
+        late.checks = true;
+        assert_eq!(late.consider(&served, now), Ok(Verdict::Worse));
+        late.vouch(&root);
+        assert!(late.choose(now).unwrap());
+        assert_eq!(late.blocks().len(), 1);
+
+        // And restarting node1 still finds the proved side block intact on disk.
+        drop(c);
+        let mut reopened = chain(&dir.path().join("node1"), &of);
+        reopened.checking().unwrap();
+        assert!(reopened.has(&root) && reopened.whole(&root).unwrap().available());
     }
 }

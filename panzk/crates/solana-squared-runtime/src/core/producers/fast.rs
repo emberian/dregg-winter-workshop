@@ -4,17 +4,16 @@
 //! checks the body, L1 inputs and the very same two phases of voting.
 
 use super::*;
-use crate::anchor::smooth_weighted_leader;
 
-// Bound the work of checking a peer's failover view, even at extreme skew.
-pub(in crate::core) const MAX_VIEWS: u32 = 32;
+
+// The header carries the zero-based first view. The voting round is
+// independently numbered from one, including when replaying a block.
+pub(in crate::core) const MAX_VIEWS: u32 = u32::MAX;
 
 /// Advance the same header clock and checkpoint records. The public marker
 /// binds the view to the signed header. It supplies no lottery entropy.
 pub(super) fn fast_summary(instance: &[u8; 32], parent: &Header, seq: u64, slot: u64, view: u32, stakes: Root) -> Option<Summary> {
-    // Failover never consumes more views than there are new ballot
-    // rounds after the previous block, even on receipt from a peer.
-    if slot.saturating_sub(parent.summary.global_slot) <= u64::from(view) {
+    if slot <= parent.summary.global_slot {
         return None;
     }
     let marker = short(&digest50_framed(b"solana-squared.fast-slot/v1", &[instance, &seq.to_le_bytes(), &slot.to_le_bytes(), &view.to_le_bytes()]));
@@ -29,8 +28,16 @@ impl Chain {
         if view >= MAX_VIEWS || !self.two_gear {
             return None;
         }
-        let stakes: Vec<_> = self.keys.iter().map(|k| w.of.get(k).copied().unwrap_or(0)).collect();
-        self.keys.get(smooth_weighted_leader(&stakes, seq, view)?).copied()
+        // Distinct consecutive leaders, bounded work even for a large view.
+        // The height rotates the first turn. Ties retain roster order.
+        let mut active: Vec<_> = self.keys.iter().filter_map(|k| {
+            let weight = *w.of.get(k)?;
+            (weight != 0).then_some((std::cmp::Reverse(weight), *k))
+        }).collect();
+        active.sort_by_key(|e| e.0);
+        let n = active.len() as u64;
+        if n == 0 { return None; }
+        Some(active[((seq % n + u64::from(view)) % n) as usize].1)
     }
 
     pub(in crate::core) fn scheduled(&self, seq: u64, view: u32) -> Option<[u8; 32]> {

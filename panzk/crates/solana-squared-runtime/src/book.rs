@@ -1526,7 +1526,19 @@ impl Seats {
         let sealed_to = left.contains(&seat);
         left.retain(|i| *i != seat);
         env.slab_tickets != 0 && self.epoch_of_slab(env, slab) == Some(now) && self.is_made(slab) && ticket < env.slab_tickets && sealed_to
-            && tickets::bears(&self.roster(env, now), &self.stakes_of(env, now).0, &left) && self.suffice_for(env, now, left.into_iter())
+            && {
+                let (stakes, _) = self.stakes_of(env, now);
+                let roster = self.roster(env, now);
+                if stakes.is_empty() {
+                    tickets::bears(&roster, &stakes, &left)
+                } else {
+                    tickets::opens(&roster, &stakes).and_then(|q|
+                        panzk_zkvm::solana_squared::slot_encrypt::ticket_lease::TicketPlan::of(
+                            roster.committee_size as usize, q as usize, &stakes, left.iter().map(|&i| i as usize).collect()
+                        )
+                    ).is_some()
+                }
+            } && self.suffice_for(env, now, left.into_iter())
     }
 
     /// Whether the batch `seq` drops the seat of `word`: it can, and members with more than two thirds of the stake, or as many as open an envelope where they have a vote each, signed that the seat did
@@ -1558,6 +1570,25 @@ impl Seats {
         let roster = self.roster(env, epoch);
         let (stakes, _) = self.stakes_of(env, epoch);
         tickets::opens(&roster, &stakes).is_some_and(|n| tickets::suffice(n, &stakes, seats))
+    }
+
+    /// Whether the seats `seats` can serve envelopes of a slab of `epoch` (every locking quorum opens them and no third of the stake does).
+    fn slab_suffices(&self, env: &Env, epoch: u64, seats: impl Iterator<Item = u32>) -> bool {
+        let roster = self.roster(env, epoch);
+        let (stakes, _) = self.stakes_of(env, epoch);
+        tickets::opens(&roster, &stakes).is_some_and(|n| {
+            if stakes.is_empty() {
+                tickets::suffice(n, &stakes, seats)
+            } else {
+                panzk_zkvm::solana_squared::slot_encrypt::ticket_lease::TicketPlan::of(
+                    roster.committee_size as usize,
+                    n as usize,
+                    &stakes,
+                    seats.map(|i| i as usize).collect(),
+                )
+                .is_some()
+            }
+        })
     }
 
     /// Whether the newest slab of `epoch` was made without `member`, who may begin another: its own key is in none of that slab's envelopes, and every member of that slab may be needed to open
@@ -1624,7 +1655,7 @@ impl Seats {
 
     /// Whether a slab of `epoch` has the words of as many members as open an envelope and is not made: batches make it, with or without the others (Lean `quorum_slab_activation_survives_f_absent_seats`).
     pub fn waits(&self, env: &Env, epoch: u64) -> bool {
-        self.slabs.values().any(|s| s.epoch == epoch && !s.made && self.suffice_for(env, epoch, s.words.keys().copied()))
+        self.slabs.values().any(|s| s.epoch == epoch && !s.made && self.slab_suffices(env, epoch, s.words.keys().copied()))
     }
 
     /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over. A slab is made when every member has
@@ -1645,7 +1676,8 @@ impl Seats {
             .iter()
             .filter_map(|(&id, s)| {
                 let all = self.members(env, s.epoch).len();
-                let enough = s.enough.or_else(|| self.suffice_for(env, s.epoch, s.words.keys().copied()).then_some(seq));
+                let suffices = self.slab_suffices(env, s.epoch, s.words.keys().copied());
+                let enough = suffices.then(|| s.enough.unwrap_or(seq));
                 let made = s.words.len() == all || enough.is_some_and(|at| s.epoch <= begins && seq >= at.saturating_add(GRACE));
                 (!s.made && (made || enough != s.enough)).then_some((id, enough, made))
             })

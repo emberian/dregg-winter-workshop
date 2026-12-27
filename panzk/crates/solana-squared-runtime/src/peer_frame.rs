@@ -419,7 +419,7 @@ pub(super) fn burst() {
         let msgs = [
             WireMsg::ProposeBlind { lane_hex: "01".into(), batch_wire_hex: "02".into(), availability_wire_hex: "03".into(), valid_polka_hex: None, public_hex: Some(part.clone()) },
             WireMsg::RequestTicketRelease { batch_wire_hex: "02".into(), lock_cert_hex: "03".into(), public_hex: Some(part) },
-            WireMsg::ProposeBlock { number: i, round: 0, block_hex: "01".into(), body: Some(body.clone()), polka_hex: None },
+            WireMsg::ProposeBlock { number: i, round: 0, block_hex: "01".into(), body: Some(body.clone()), polka_hex: None, proof: None },
             WireMsg::LockedBlock { lock_cert_hex: "02".into(), block_hex: "01".into(), body: Some(body.clone()) },
             WireMsg::BatchBody { body },
             WireMsg::CertifySettledBatch {

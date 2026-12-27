@@ -429,6 +429,7 @@ fn wire_rss_and_allocation_benchmark() {
             block_hex: "01".into(),
             body: Some(body),
             polka_hex: None,
+            proof: None,
         },
         WireMsg::CertifySettledBatch {
             at_instance_hex: "01".into(),

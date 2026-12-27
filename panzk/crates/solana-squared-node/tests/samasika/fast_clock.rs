@@ -92,7 +92,7 @@ fn trade_to_lock_with_proof_settlement() {
         assert!(body.items.iter().any(|a| matches!(a.action, MempoolAction::FlowCurveOrder { .. })));
         let b = &s.blocks()[seq as usize];
         assert_eq!(b.fast_view, Some(0));
-        assert_eq!(b.slot(), s.locks[&seq].1);
+        assert_eq!(u64::from(b.fast_view.unwrap()) + 1, s.locks[&seq].1);
         assert!(s.locks[&seq].2.iter().map(|m| FIVE[*m as usize]).sum::<u64>() * 3 > 200);
         println!("trade {i} locked at seq {seq} after {ms} ms");
         latency.push(ms);

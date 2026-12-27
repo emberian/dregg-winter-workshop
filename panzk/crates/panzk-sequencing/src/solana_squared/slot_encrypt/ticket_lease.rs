@@ -27,6 +27,21 @@ pub fn quorum_of(members: usize, faults: usize) -> Option<usize> {
     (faults.checked_mul(3)? < members).then(|| members - faults)
 }
 
+fn sort_usize(a: &mut [usize], stakes: &[u64]) {
+    for i in 1..a.len() {
+        let x = a[i];
+        let mut j = i;
+        while j > 0 {
+            let y = a[j - 1];
+            let swap = if stakes.is_empty() { y > x } else { stakes[x] > stakes[y] || (stakes[x] == stakes[y] && x < y) };
+            if !swap { break; }
+            a[j] = y;
+            j -= 1;
+        }
+        a[j] = x;
+    }
+}
+
 /// How many of the members open what is sealed to all of them, each with one share, in a committee of `members` with at most `faults` corrupt: all but those. Where they vote for the
 /// stakes `stakes`, a batch is locked by more than two thirds of the stake, and has to open by those who locked it, however few they are: the most members that every such quorum has,
 /// if no third of the stake has as many (Lean `LockOpens.one_share_each_opens_iff_locked`). `None`: no number of equal shares does both.
@@ -35,7 +50,15 @@ pub fn opens(members: usize, faults: usize, stakes: &[u64]) -> Option<usize> {
         return quorum_of(members, faults);
     }
     let mut least = stakes.to_vec();
-    least.sort_unstable();
+    for i in 1..least.len() {
+        let x = least[i];
+        let mut j = i;
+        while j > 0 && least[j - 1] > x {
+            least[j] = least[j - 1];
+            j -= 1;
+        }
+        least[j] = x;
+    }
     let total: u128 = least.iter().map(|s| u128::from(*s)).sum();
     // The most members with less than a third between them, whom a quorum may be without, and with a third at the most, who may be corrupt.
     let (mut sum, mut away, mut corrupt) = (0, 0, 0);
@@ -87,6 +110,147 @@ impl<'a> LeasedBy<'a> {
     }
 }
 
+/// The encryption seats of a quorum slab. Leases and the lock still count
+/// *all* stake in the original table. A member has one independently
+/// registered column. For `k` columns let `f` be the maximum number that at
+/// most a third (`<= 1/3`) of total stake can hold. Then `<= 1/3` faulty
+/// stake holds `<= f` of the `k` columns (and any `> 2/3` locking quorum
+/// misses `< 1/3`, also `<= f` of them), leaving `>= k - f` honest columns
+/// post-lock and `<= f < k - f` corrupt columns pre-lock whenever the
+/// threshold `k - f` exceeds `f` (with `k - f >= 2`).
+///
+/// Among sets of size `k`, the `k` largest stakes maximize the stake of the
+/// lightest `i` for every `i`, minimizing the maximum column count `f` held by
+/// `<= 1/3` of total stake (when a subset falls at exactly `1/3`, this
+/// conservative rule can refuse a `k`-set that a narrower threshold choice
+/// would admit, never accepting an unsafe one). Removing a seat cannot increase
+/// `k - f`. Stop at the largest usable set.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TicketPlan {
+    pub threshold: usize,
+    pub columns: Vec<usize>,
+    mask: Vec<u8>,
+}
+
+impl TicketPlan {
+    // Inside the owner's signed bytes. Original envelopes have no prefix.
+    const TAG: &[u8] = b"SSQ-TICKET-PLAN1";
+
+    pub fn of(members: usize, normal: usize, stakes: &[u64], mut available: Vec<usize>) -> Option<Self> {
+        sort_usize(&mut available, &[]);
+        if normal < 2 || normal > members || available.len() < normal || available.len() > members
+            || available.last().is_some_and(|&i| i >= members)
+        {
+            return None;
+        }
+        for i in 1..available.len() {
+            if available[i - 1] == available[i] {
+                return None;
+            }
+        }
+        if stakes.is_empty() {
+            return Some(Self { threshold: normal, columns: available, mask: Vec::new() });
+        }
+        if stakes.len() != members {
+            return None;
+        }
+        let mut total = 0u128;
+        for &s in stakes {
+            total += u128::from(s);
+        }
+        if total == 0 {
+            return None;
+        }
+        if available.len() == members {
+            return Some(Self { threshold: normal, columns: available, mask: Vec::new() });
+        }
+        let mut active_stake = 0u128;
+        let count = available.len();
+        let mut mask = vec![0u8; (members + 7) >> 3];
+        for &i in &available {
+            active_stake += u128::from(stakes[i]);
+            mask[i >> 3] |= 1 << (i & 7);
+        }
+        if 3 * active_stake <= 2 * total {
+            return None;
+        }
+        sort_usize(&mut available, stakes);
+        while available.len() >= 2 {
+            let (mut sum, mut f, mut j) = (0u128, 0usize, available.len());
+            while j > 0 {
+                j -= 1;
+                sum += u128::from(stakes[available[j]]);
+                if 3 * sum > total {
+                    break;
+                }
+                f += 1;
+            }
+            let threshold = available.len() - f;
+            if threshold >= 2 && threshold > f {
+                sort_usize(&mut available, &[]);
+                if threshold == normal && available.len() == count {
+                    mask.clear();
+                }
+                return Some(Self { threshold, columns: available, mask });
+            }
+            available.pop();
+        }
+        None
+    }
+
+    /// Seal with the ordinary single-use primitive. Never count a lease
+    /// signature as a decryption share or duplicate a member's key.
+    pub fn seal(&self, setup: &super::Setup, slab: &super::TicketSlab, j: u32, keys: &[super::Vector],
+        token: Option<super::PreFetchedTicket>, holds: &[u8], tape: &Hash,
+    ) -> Result<super::SingleUseTicketEnvelope, super::GgmEnvelopeError> {
+        let selected;
+        let keys = if self.mask.is_empty() {
+            keys
+        } else {
+            selected = (0..keys.len())
+                .map(|i| if self.columns.contains(&i) { keys[i].clone() } else { Vec::new() })
+                .collect::<Vec<_>>();
+            &selected
+        };
+        let mut e = super::seal_single_use_ticket(setup, slab.epoch, slab.slab_id, j, self.threshold, keys, token, holds, tape)?.0;
+        if !self.mask.is_empty() {
+            let mut ct = Vec::with_capacity(Self::TAG.len() + self.mask.len() + e.ciphertext.len());
+            ct.extend_from_slice(Self::TAG);
+            ct.extend_from_slice(&self.mask);
+            ct.extend_from_slice(&e.ciphertext);
+            e.ciphertext = ct;
+        }
+        Ok(e)
+    }
+
+    /// The committee checks the plan against the authenticated table,
+    /// including canonical padding and the exact set of wraps. The caller
+    /// checks that the advertised seats were active for this slab.
+    pub fn read<'a>(setup: &super::Setup, normal: usize, stakes: &[u64], e: &'a super::SingleUseTicketEnvelope)
+        -> Option<(Vec<usize>, Self, std::borrow::Cow<'a, super::SingleUseTicketEnvelope>)>
+    {
+        let Some(rest) = e.ciphertext.strip_prefix(Self::TAG) else {
+            let columns = super::single_use_envelope_seats(setup, normal, e).ok()?;
+            if !stakes.is_empty() && columns.len() != stakes.len() {
+                let plan = Self::of(stakes.len(), normal, stakes, columns.clone())?;
+                if !plan.mask.is_empty() || plan.columns != columns || plan.threshold != normal {
+                    return None;
+                }
+            }
+            let plan = Self { threshold: normal, columns: columns.clone(), mask: vec![] };
+            return Some((columns, plan, std::borrow::Cow::Borrowed(e)));
+        };
+        if stakes.is_empty() { return None; }
+        let (mask, ct) = rest.split_at_checked(stakes.len().div_ceil(8))?;
+        let available: Vec<_> = (0..stakes.len()).filter(|i| mask[i/8] >> (i%8) & 1 != 0).collect();
+        let plan = Self::of(stakes.len(), normal, stakes, available.clone())?;
+        if mask.is_empty() || plan.mask != mask { return None; }
+        let inner = super::SingleUseTicketEnvelope { ciphertext: ct.to_vec(), ..e.clone() };
+        (super::single_use_envelope_seats(setup, plan.threshold, &inner).ok()? == plan.columns)
+            .then_some((available, plan, std::borrow::Cow::Owned(inner)))
+    }
+}
+
 /// A ticket of one network: the vault, the epoch of its slab, the slab, and its place there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TicketName {
@@ -111,6 +275,22 @@ impl TicketName {
         read(&mut xof(&[b"ssq/ggm-ticket/lease/v1", &self.bytes(), owner]))
     }
 
+    /// An issuer may not silently omit columns. When a member is
+    /// absent, authenticate the exact active set against the ledger,
+    /// separately from the lease (which never changes owners).
+    pub fn active_word(&self, owner: &Hash, slab: &super::TicketSlab, seats: impl Iterator<Item = usize>) -> Hash {
+        self.active_word_ids(owner, slab, seats.collect())
+    }
+
+    fn active_word_ids(&self, owner: &Hash, slab: &super::TicketSlab, mut ids: Vec<usize>) -> Hash {
+        sort_usize(&mut ids, &[]);
+        let mut bytes = Vec::with_capacity(ids.len() * 4);
+        for i in ids {
+            bytes.extend_from_slice(&(i as u32).to_le_bytes());
+        }
+        read(&mut xof(&[b"ssq/ggm-ticket/active/v1", &self.bytes(), owner, &slab.digest(), &bytes]))
+    }
+
     /// What the owner signs of the one envelope it seals under the ticket: `envelope` is `SingleUseTicketEnvelope::to_bytes`.
     pub fn envelope_word(&self, envelope: &[u8]) -> Hash {
         read(&mut xof(&[b"ssq/ggm-ticket/owner/v1", &self.bytes(), envelope]))
@@ -128,9 +308,13 @@ impl TicketLease {
     /// Whether it leases `ticket` to its owner in the committee whose seats `members` have: enough of them signed by `quorum`, each once, and every signature that is here is its seat's.
     pub fn holds<'a>(&self, ticket: &TicketName, members: &[Hash], quorum: impl Into<LeasedBy<'a>>, signed: Signed<'_>) -> bool {
         let word = ticket.lease_word(&self.owner);
-        quorum.into().enough(members.len(), self.signatures.iter().map(|s| s.0))
-            && self.signatures.windows(2).all(|w| w[0].0 < w[1].0)
-            && self.signatures.iter().all(|(seat, s)| members.get(*seat as usize).is_some_and(|k| signed(k, &word, s)))
+        self.attested(&word, members, quorum.into(), signed)
+    }
+
+    pub fn attested(&self, word: &Hash, members: &[Hash], quorum: LeasedBy<'_>, signed: Signed<'_>) -> bool {
+        quorum.enough(members.len(), self.signatures.iter().map(|s| s.0))
+            && self.signatures.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && self.signatures.iter().all(|(i, s)| members.get(*i as usize).is_some_and(|k| signed(k, word, s)))
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -344,5 +528,62 @@ mod tests {
         let mut long = own.lease.to_bytes();
         long[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(TicketLease::from_bytes(&long), None);
+    }
+
+    #[test]
+    fn ticket_plan_guards_bounds_empty_stakes_and_normalizes_active_word() {
+        // Head-counted (stakes.is_empty()): bounds, duplicates, and normal <= members are enforced.
+        assert_eq!(
+            TicketPlan::of(5, 4, &[], vec![3, 1, 0, 2]),
+            Some(TicketPlan { threshold: 4, columns: vec![0, 1, 2, 3], mask: vec![] })
+        );
+        assert_eq!(TicketPlan::of(5, 4, &[], vec![0, 1, 2, 5]), None);
+        assert_eq!(TicketPlan::of(5, 4, &[], vec![0, 1, 2, 2]), None);
+        assert_eq!(TicketPlan::of(4, 5, &[], vec![0, 1, 2, 3]), None);
+        assert_eq!(TicketPlan::of(5, 3, &[0; 5], vec![0, 1, 2, 3, 4]), None);
+        assert_eq!(TicketPlan::of(5, 3, &[30, 25, 20, 15], vec![0, 1, 2, 3]), None);
+        // Stake-weighted [30, 25, 20, 15, 10]: absent 30 -> 2-of-{25,20,15}; absent {15,10} -> 2-of-{30,25,20}.
+        let stakes = [30, 25, 20, 15, 10];
+        let without_30 = TicketPlan::of(5, 3, &stakes, vec![4, 2, 1, 3]).unwrap();
+        assert_eq!((without_30.threshold, without_30.columns.as_slice()), (2, &[1, 2, 3][..]));
+        let top_three = TicketPlan::of(5, 3, &stakes, vec![2, 0, 1]).unwrap();
+        assert_eq!((top_three.threshold, top_three.columns), (2, vec![0, 1, 2]));
+        // Stake-weighted [32, 20, 16, 16, 16]: absent 32 has >2/3 stake (68) and 4>=3 seats,
+        // yet no top-stake prefix satisfies threshold = k - f > f with threshold >= 2.
+        assert_eq!(TicketPlan::of(5, 3, &[32, 20, 16, 16, 16], vec![1, 2, 3, 4]), None);
+        // active_word normalizes column order.
+        let slab = super::super::TicketSlab {
+            seed: [3; 32], epoch: 3, slab_id: 2, tickets: 64, threshold: 3, roots: vec![[4; 32]; 5],
+        };
+        let owner = [0xaa; 32];
+        assert_eq!(
+            TICKET.active_word(&owner, &slab, [1, 2, 3, 4].into_iter()),
+            TICKET.active_word(&owner, &slab, [4, 2, 3, 1].into_iter()),
+        );
+        assert_ne!(
+            TICKET.active_word(&owner, &slab, [1, 2, 3, 4].into_iter()),
+            TICKET.active_word(&owner, &slab, [0, 1, 2].into_iter()),
+        );
+        // Untagged legacy t=3 envelope on partial slab {1,2,3,4} under [30,25,20,15,10]
+        // must be refused by TicketPlan::read (Plan requires tagged t=2 on {1,2,3}),
+        // whereas a properly tagged plan envelope and an untagged full-slab envelope pass.
+        let setup = super::super::Setup::new_single_use([3; 32], 5).unwrap();
+        let trees: Vec<_> = (0..5)
+            .map(|i| super::super::GgmTicketMaster::from_seed(i, 3, [i as u8 + 1; 32]).build_slab_tree(&setup, 2, 8).unwrap())
+            .collect();
+        let roots: Vec<Hash> = trees.iter().map(super::super::TicketSlabTree::root).collect();
+        let columns: Vec<_> = trees.iter().map(|t| t.open_column(0).unwrap()).collect();
+        let all_keys = super::super::verify_all_ticket_columns(&setup, 3, 2, 0, 8, &roots, &columns).unwrap();
+        let partial_keys: Vec<super::super::Vector> = (0..5)
+            .map(|i| if i == 0 { Vec::new() } else { all_keys[i].clone() })
+            .collect();
+        let legacy_partial = super::super::seal_single_use_ticket(&setup, 3, 2, 0, 3, &partial_keys, None, b"hi", &[7; 32]).unwrap().0;
+        assert_eq!(TicketPlan::read(&setup, 3, &stakes, &legacy_partial), None);
+        let tagged_partial = without_30.seal(&setup, &slab, 0, &partial_keys, None, b"hi", &[7; 32]).unwrap();
+        let (avail, plan, _) = TicketPlan::read(&setup, 3, &stakes, &tagged_partial).unwrap();
+        assert_eq!((avail, plan.threshold, plan.columns), (vec![1, 2, 3, 4], 2, vec![1, 2, 3]));
+        let legacy_full = super::super::seal_single_use_ticket(&setup, 3, 2, 0, 3, &all_keys, None, b"hi", &[8; 32]).unwrap().0;
+        let (full_avail, full_plan, _) = TicketPlan::read(&setup, 3, &stakes, &legacy_full).unwrap();
+        assert_eq!((full_avail, full_plan.threshold, full_plan.columns), (vec![0, 1, 2, 3, 4], 3, vec![0, 1, 2, 3, 4]));
     }
 }

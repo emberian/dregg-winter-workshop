@@ -436,7 +436,7 @@ impl Sim {
         let msg = match msg {
             msg if self.unread != Some(to) => msg,
             WireMsg::BatchBody { .. } => return,
-            WireMsg::ProposeBlock { number, round, block_hex, polka_hex, .. } => WireMsg::ProposeBlock { number, round, block_hex, body: None, polka_hex },
+            WireMsg::ProposeBlock { number, round, block_hex, polka_hex, proof, .. } => WireMsg::ProposeBlock { number, round, block_hex, body: None, polka_hex, proof },
             WireMsg::LockedBlock { lock_cert_hex, block_hex, .. } => WireMsg::LockedBlock { lock_cert_hex, block_hex, body: None },
             msg => msg,
         };
@@ -520,7 +520,7 @@ impl Sim {
                 };
                 let to: Vec<PeerId> = self.nodes.keys().copied().filter(|q| *q != p && is(q)).collect();
                 if let (true, WireMsg::ProposeBlock { number, round, block_hex, body, .. }) = (self.jumps == Some(p), &msg) {
-                    let ahead = WireMsg::ProposeBlock { number: *number, round: round + 10_000, block_hex: block_hex.clone(), body: body.clone(), polka_hex: None };
+                    let ahead = WireMsg::ProposeBlock { number: *number, round: round + 10_000, block_hex: block_hex.clone(), body: body.clone(), polka_hex: None, proof: None };
                     to.iter().for_each(|q| self.send(p, *q, ahead.clone()));
                 }
                 let other = self.sign_twice.as_ref().and_then(|k| second_statement(k, &msg));
@@ -616,7 +616,7 @@ impl Sim {
             return None;
         }
         let block = self.nodes[&p].as_ref()?.chain()?.rival(key, &first, ([0x99; 50], first.pair, [9; 50]));
-        Some(WireMsg::ProposeBlock { number: *number, round: *round, block_hex: hex::encode(block.to_bytes()), body: None, polka_hex: None })
+        Some(WireMsg::ProposeBlock { number: *number, round: *round, block_hex: hex::encode(block.to_bytes()), body: None, polka_hex: None, proof: None })
     }
 
     /// Let `ms` pass.
@@ -1480,7 +1480,7 @@ fn calls_for_blocks_that_nobody_knows_take_no_votes_from_others() {
     for i in 0..100u64 {
         let mut b = Block { parent: [i, 1, 2, 3], seq: n + 5, ..block.clone() };
         b.header.summary.global_slot = now;
-        let ask = WireMsg::ProposeBlock { number: n, round: now, block_hex: hex::encode(b.to_bytes()), body: None, polka_hex: None };
+        let ask = WireMsg::ProposeBlock { number: n, round: now, block_hex: hex::encode(b.to_bytes()), body: None, polka_hex: None, proof: None };
         (0..5).for_each(|m| s.feed(PeerId::Committee(m), NodeIn::Net { from: PeerId::Producer(1), msg: ask.clone() }));
     }
     s.until("more batches", 90_000, |s| s.settled() >= n + 3 && s.agree());
@@ -1515,7 +1515,7 @@ fn a_member_that_knows_a_quorums_prevotes_votes_for_no_block_on_top() {
     s.until("a block on it", 400_000, |s| next(s).is_some());
     let (from, polka, first, on) = next(&s).unwrap();
     assert!(!s.locks.contains_key(&n) && s.votes(n).iter().all(|v| !v.3), "nobody precommitted");
-    let ask = |round, b: &Block, p: Option<String>| WireMsg::ProposeBlock { number: n, round, block_hex: hex::encode(b.to_bytes()), body: None, polka_hex: p };
+    let ask = |round, b: &Block, p: Option<String>| WireMsg::ProposeBlock { number: n, round, block_hex: hex::encode(b.to_bytes()), body: None, polka_hex: p, proof: None };
     let shown = hex::encode(solana_squared_node::wire::encode_blind_cert(&polka).unwrap());
     let member = PeerId::Committee(1);
     for m in [ask(on.slot() - 1, &first, Some(shown)), ask(on.slot(), &on, None)] {
@@ -1781,7 +1781,7 @@ fn the_chain_grows_for_an_epoch_without_a_quorum() {
     let by = load_ed25519_signing_key(s.made.keys_dir.join("producer-1.key")).unwrap();
     let now = s.producer(1).chain().unwrap().slot(s.l1.observe_vault().unwrap().slot).unwrap();
     let full = s.producer(1).chain().unwrap().unproved(&by, now, [1; 4], Some(([0x77; 50], 0))).unwrap();
-    let ask = WireMsg::ProposeBlock { number: from, round: now, block_hex: hex::encode(full.to_bytes()), body: None, polka_hex: None };
+    let ask = WireMsg::ProposeBlock { number: from, round: now, block_hex: hex::encode(full.to_bytes()), body: None, polka_hex: None, proof: None };
     s.nodes.keys().copied().collect::<Vec<_>>().into_iter().for_each(|p| s.feed(p, NodeIn::Net { from: PeerId::Producer(1), msg: ask.clone() }));
     s.run(3_000);
     assert!(s.live().filter_map(|n| n.1.chain()).all(|k| !k.has(&full.header.root())));
