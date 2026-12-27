@@ -55,6 +55,10 @@ use super::step::{LIMIT, Root, short, wide};
 use super::{Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 
+#[path = "partition_escape.rs"]
+mod escape;
+pub use escape::ClaimExit;
+
 /// A market's state as its receiver needs it.
 #[derive(Clone, Debug)]
 pub struct State {

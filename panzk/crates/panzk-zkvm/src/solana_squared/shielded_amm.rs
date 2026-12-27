@@ -230,6 +230,32 @@ pub struct View {
 }
 
 impl View {
+    /// Show the view, then absence in each covered block, for one or more notes
+    /// in this tree. Used by both native and partition accounts.
+    pub fn show_unspent(&self, archive: &RoutedArchive, nfs: &[Hash]) -> Result<Vec<Vec<u8>>, String> {
+        let v = &self.nullifiers;
+        let (start, now) = (v.start(), v.epoch());
+        // An archive opens a block it has not seen by making it.
+        let mut a = archive.clone();
+        let mut asked = Vec::new();
+        for nf in nfs {
+            let spent = || "a note spent before".to_string();
+            let (tx, open) = (a.spend(nf, start, now).ok_or_else(spent)?, a.open_now(nf).ok_or_else(spent)?);
+            v.accept_opened(&tx, &open).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
+            asked.push((tx, open));
+        }
+        let opening = |o: &routed_nullifiers::Opening| [&o.idx.to_le_bytes()[..], &o.leaf.lo, &o.leaf.hi, o.siblings.as_flattened()].concat();
+        let mut items = vec![self.shown()];
+        for (i, b) in cover(LADDER.levels, start, now).iter().enumerate() {
+            let path = v.closed_path(b).ok_or("a closed block this part of the state does not reach")?;
+            let depth = u8::try_from(path.len()).map_err(|_| "a map deeper than its keys")?;
+            let each = asked.iter().flat_map(|a| opening(&a.0.openings[i])).collect::<Vec<_>>();
+            items.push([&asked.first().ok_or("no nullifier")?.0.roots[i][..], &[depth], path.as_flattened(), &each].concat());
+        }
+        items.push(asked.iter().flat_map(|a| opening(&a.1)).collect());
+        Ok(items)
+    }
+
     /// The state of an account with no notes, whose first nullifier epoch is `born`.
     pub fn new(born: u64) -> Self {
         View { notes: Frontier::default(), anchors: Vec::new(), nullifiers: RoutedVerifier::starting(LADDER, born), pending: BTreeMap::new(), reserve: [0; 2] }
@@ -2477,27 +2503,7 @@ impl Shielded {
 
     /// [`Self::shown_unspent`] of as many nullifiers as whoever reads it asks for: a vault beside its verifier takes one note at a time (`super::frozen_escape`).
     pub fn shown_unspent_of(&self, nfs: &[Hash]) -> Result<Vec<Vec<u8>>, String> {
-        let v = &self.view.nullifiers;
-        let (start, now) = (v.start(), v.epoch());
-        // An archive opens a block it has not seen by making it.
-        let mut a = self.archive.clone();
-        let mut asked = Vec::new();
-        for nf in nfs {
-            let spent = || "a note spent before".to_string();
-            let (tx, open) = (a.spend(nf, start, now).ok_or_else(spent)?, a.open_now(nf).ok_or_else(spent)?);
-            v.accept_opened(&tx, &open).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
-            asked.push((tx, open));
-        }
-        let opening = |o: &routed_nullifiers::Opening| [&o.idx.to_le_bytes()[..], &o.leaf.lo, &o.leaf.hi, o.siblings.as_flattened()].concat();
-        let mut items = vec![self.view.shown()];
-        for (i, b) in cover(LADDER.levels, start, now).iter().enumerate() {
-            let path = v.closed_path(b).ok_or("a closed block this part of the state does not reach")?;
-            let depth = u8::try_from(path.len()).map_err(|_| "a map deeper than its keys")?;
-            let each = asked.iter().flat_map(|a| opening(&a.0.openings[i])).collect::<Vec<_>>();
-            items.push([&asked.first().ok_or("no nullifier")?.0.roots[i][..], &[depth], path.as_flattened(), &each].concat());
-        }
-        items.push(asked.iter().flat_map(|a| opening(&a.1)).collect());
-        Ok(items)
+        self.view.show_unspent(&self.archive, nfs)
     }
 
     /// What `owned`, a note of lamports of this account, leaves a frozen vault by: a spend of all of it that has `to`, an address on

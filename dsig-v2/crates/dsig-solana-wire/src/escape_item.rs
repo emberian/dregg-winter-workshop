@@ -43,6 +43,11 @@ pub const SHARE_SEED: &[u8; 8] = b"SSQETAKN";
 pub const COUNT_SEED: &[u8; 8] = b"SSQECNT0";
 /// Ledgers inside one another that an account may lie in.
 pub const MOST_BELOW: usize = 3;
+
+/// A holder of units of a claims market leaves under the note nullifier.
+#[cfg(feature = "std")]
+pub mod partition;
+
 /// Bytes of what a vault pins, as the program is shown them.
 pub const PINS: usize = 136;
 
