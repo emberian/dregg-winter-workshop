@@ -5,7 +5,7 @@ import { batch as update, createSignal } from "solid-js";
 import { Core } from "../wallet-ext/src/core";
 import { Node, type NodeState, baseUrl, behindRelays } from "../wallet-ext/src/node";
 import { fetched } from "../wallet-ext/src/prover";
-import { type Network, readNetwork } from "../wallet-ext/src/wallet";
+import { type Network, networkOf } from "../wallet-ext/src/wallet";
 import { unhex } from "../wallet-ext/src/wire";
 import { type Header, type RawBatch, type Step, evidence, header, steps } from "./batch";
 import { concat, said } from "./format";
@@ -243,7 +243,7 @@ export function createChain() {
       try {
         if (!n) {
           // This page and the wallet in it go on asking the address the user gave, which may be a gateway, whatever the node calls itself.
-          const raw = await node.network() as Record<string, unknown>, got = readNetwork({ ...raw, rpc: reachable(String(raw.rpc), node.url), sequencer: node.url }), known = pins()[node.url];
+          const raw = await node.network() as Record<string, unknown>, got = networkOf({ ...raw, rpc: reachable(String(raw.rpc), node.url), sequencer: node.url }), known = pins()[node.url];
           if (mine !== run) return;
           if (known !== undefined && known !== got.anchor && ours) localStorage.setItem(RESTARTED + got.vault, "1");
           else if (known !== undefined && known !== got.anchor) { setStranger(got.anchor); setLink({ is: "down", why: "This address served another network before. Its vault and committee are not the ones this page pinned." }); return; }

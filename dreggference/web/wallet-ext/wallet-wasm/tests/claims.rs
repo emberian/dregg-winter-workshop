@@ -265,3 +265,25 @@ fn legs_are_sold_and_bought_in_the_hall_and_taken_out() {
     publish(&mut of, &told["records"]);
     assert_eq!(has(&of), [(0, "10".to_string()), (1, "10".to_string()), (1, "2".to_string())]);
 }
+
+/// A node's notes of a market have the account's key and the market's history too, since somebody else asks for those (`claim_notes`, 2026-12-26).
+#[test]
+fn a_market_is_read_past_what_the_wallet_does_not_know() {
+    open(&mut [7; 32]);
+    let of = market(&key());
+    let of_node = |more: Value| {
+        let mut v = of.clone();
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v
+    };
+    let key_of = |of: &Value| ask(json!({ "claimsKey": { "of": of } }));
+    let now = key_of(&of).unwrap();
+    let mut later = of_node(json!({ "key_hex": "00", "history_hex": "00", "rate": -0.25 }));
+    later["shape"]["drawn"] = json!({ "as": "bars" });
+    later["shape"]["ranges"]["closed"] = json!("left");
+    assert_eq!((key_of(&later), has(&later)), (Ok(now), has(&of)));
+    let two = { let mut v = of.clone(); v["shape"]["loan"] = json!({ "unit": "1", "owed": [] }); v };
+    assert!(key_of(&two).unwrap_err().contains("not one choice"));
+    let without = { let mut v = of.clone(); v.as_object_mut().unwrap().remove("hall"); v };
+    assert!(key_of(&without).unwrap_err().contains("does not say hall"));
+}

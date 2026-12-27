@@ -2080,7 +2080,8 @@ pub fn view(env: &Env, m: &Markets, slot: u64) -> Value {
     let one = |(k, h): (&Root, &Held)| {
         let key = &h.market.key;
         let outcome = h.market.state.outcome;
-        let shape = match &h.of.shape {
+        // The shape that the account's key has. On condition of another question a market's number is that of a leg, and the prices between them are in its rule ([`ClaimsConfig::key`]).
+        let shape = match Shape::of(&key.basis).as_ref().unwrap_or(&h.of.shape) {
             Shape::Ranges { cuts } => json!({ "ranges": { "cuts": numbers(cuts) } }),
             Shape::Tranches { attach } => json!({ "tranches": { "attach": numbers(attach) } }),
             Shape::Loan { unit, owed } => json!({ "loan": { "unit": dec(*unit), "owed": numbers(owed) } }),

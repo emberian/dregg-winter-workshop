@@ -299,6 +299,9 @@ mod private_sync;
 #[path = "multi_node/keyless.rs"]
 mod keyless;
 
+#[path = "multi_node/wallet_reader.rs"]
+mod wallet_reader;
+
 use solana_squared_node::book::{Assembled, DeskState, Entry, Env, PublicPart, again, assemble};
 
 /// The same bytes go through the proposer's and the member's engines.

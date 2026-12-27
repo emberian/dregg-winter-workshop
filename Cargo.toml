@@ -103,6 +103,8 @@ exclude = [
     "hfhss/spikes",
     "hfhss/spikes/fhe_native/xorand_ddlgn",
     "aikwua/probe/we/pir-scan",
+    # The browser's modules have locks and profiles of their own; the node's tests read with the wallet's.
+    "dreggference/web/wallet-ext/wallet-wasm",
     # Archived research islands (no callers here; build standalone with --manifest-path): docs/ARCHIVED_CRATES.md
     "aikwua/crates/aikwua-telemetry",
     "hfhss/crates/witness-enc",

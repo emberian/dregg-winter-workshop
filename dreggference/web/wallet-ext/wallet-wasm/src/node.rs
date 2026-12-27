@@ -35,7 +35,7 @@ type Address = [u8; 32];
 record! {
     /// The bytes of a Solana account that came down, and the number it left L1 under.
     #[derive(Clone, Debug)]
-    pub struct Held {
+    pub told struct Held {
         owner: Hex<32>,
         data: Bytes,
         number: Num,
@@ -45,7 +45,7 @@ record! {
 record! {
     /// An account as a node shows it, beside the [`light::Package`] of the batch it is of.
     #[derive(Clone, Debug)]
-    pub struct Account {
+    pub told struct Account {
         address: Hex<32>,
         /// What opens it: the kind of an escape, which is not looked at, and [`wind_out::account`]'s data.
         opening: Bytes,
@@ -331,7 +331,7 @@ pub fn home(pins: &Pins, me: &Address, lamports: Num, nonce: Num) -> Result<Byte
 
 record! {
     #[derive(Clone, Copy, Debug)]
-    pub struct Paid {
+    pub told struct Paid {
         to: Hex<32>,
         lamports: Num,
         /// Of a [`Crossing`].
@@ -343,7 +343,7 @@ record! {
 record! {
     /// What a batch pays, as a node says it.
     #[derive(Clone, Debug)]
-    pub struct Exits {
+    pub told struct Exits {
         header: Hex<HEADER_BYTES>,
         exits: Vec<Paid>,
     }

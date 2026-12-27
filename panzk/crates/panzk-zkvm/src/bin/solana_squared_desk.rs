@@ -248,6 +248,7 @@ impl Desk {
         object([
             ("name", Value::Text("Solana² on this machine".into())), ("rpc", Value::Text(url.clone())), ("sequencer", Value::Text(url)), ("bridge", Hex(bridge).write()),
             ("vault", Hex(VAULT).write()), ("chain", Hex(self.of.digest()).write()), ("instance", Hex(instance).write()), ("anchor", Hex(self.roster.to_bytes()).write()),
+            ("oneTime", Value::Bool(false)), ("notes", Value::Bool(true)),
         ])
     }
 
@@ -257,7 +258,7 @@ impl Desk {
         let account = object([
             ("account", Hex(NOTES).write()), ("asset", Num(k.asset).write()), ("pool", Hex(k.pool).write()), ("slack", k.slack.map(Num).write()),
             ("floor", Num(k.floor).write()), ("epochSlots", Num(k.epoch_slots).write()), ("profile", Value::Text("everyday80".into())), ("leaves", hashes(&s.leaves)), ("spent", hashes(&s.spent)),
-            ("records", s.records.write()),
+            ("records", s.records.write()), ("exit", Value::Null),
         ]);
         let pool = object([("lamports", Num(s.pool.lamports).write()), ("tokens", Num(s.pool.tokens).write())]);
         object([

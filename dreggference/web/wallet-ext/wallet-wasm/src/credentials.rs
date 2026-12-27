@@ -41,7 +41,7 @@ record! {
 
 record! {
     #[derive(Clone, Debug)]
-    pub struct Attestation {
+    pub told struct Attestation {
         issuer_epoch: Num,
         cred_root: Hex<32>,
         signature: Bytes,
@@ -51,7 +51,7 @@ record! {
 record! {
     /// An issuer's list in an era: the leaf of every slot up to the last that is taken, zeros where nobody is.
     #[derive(Clone, Debug)]
-    pub struct Tree {
+    pub told struct Tree {
         era: Num,
         leaves: Vec<Hex<32>>,
         attestation: Attestation,
@@ -76,7 +76,7 @@ record! {
 record! {
     /// A venue's association sets in full, in the order their publisher made them.
     #[derive(Clone, Debug)]
-    pub struct Sets {
+    pub told struct Sets {
         depth: usize,
         clean: Vec<(Num, Hex<32>)>,
         bad: Vec<Num>,

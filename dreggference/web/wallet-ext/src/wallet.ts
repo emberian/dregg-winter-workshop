@@ -87,6 +87,12 @@ export function readNetwork(v: unknown): Network {
   return { ...(syncMirrors ? { syncMirrors } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
+/** A network as its node says it. Somebody who writes one down may leave out how its accounts sign and whether it has private notes, and a node may not: the wallet would guess. */
+export function networkOf(said: Record<string, unknown>): Network {
+  for (const k of ["oneTime", "notes"]) if (said[k] === undefined) throw new Error(`The node does not say ${k} of its network.`);
+  return readNetwork(said);
+}
+
 /** What a page asks. `account` is the address it was given. */
 export type PageRequest =
   | { method: "connect"; silent?: boolean }
@@ -328,7 +334,7 @@ export class Wallet {
   /** Pin the network that the node at `url` is of, when the user has seen it. The wallet goes on asking that very URL, whatever the node calls itself. */
   async connect(url: string): Promise<boolean> {
     const node = new Node(url);
-    return this.setNetwork({ ...await node.network(), sequencer: node.url });
+    return this.setNetwork(networkOf({ ...await node.network(), sequencer: node.url }));
   }
 
   async #allow(origin: string, method: Method): Promise<void> {

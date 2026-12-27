@@ -469,6 +469,7 @@ export class Ledger {
     const { node, n } = await this.#pinned();
     if (!privateFlow) return (await node.quote(sell, amount)).pays;
     const { pool, flowBuyLotFee } = await node.state();
+    if (pool && n.flow && flowBuyLotFee === undefined) throw new Error("The node does not say what clearing a lot costs.");
     const q = pool && n.flow && flowQuote(n.flow, sell, amount, BigInt(flowBuyLotFee ?? "0"), BigInt(pool.lamports), BigInt(pool.tokens));
     if (!q) throw new Error("This amount must fund a whole lot at the current price.");
     return String(q.pays);
@@ -1422,7 +1423,8 @@ export class Ledger {
   async #claims(node: Node, address: string): Promise<Record<string, unknown>> {
     const m = (await this.#markets(node)).claims.find(c => c.of.address === address);
     if (!m) throw new Error("The node has no such market.");
-    const of = { ...m.of, ...await node.marketQuote<Record<string, unknown>>({ venue: "claim_notes", address }) }, there = await this.#account(address);
+    const { leaves, spent, records } = await node.marketQuote<Record<string, unknown>>({ venue: "claim_notes", address });
+    const of = { ...m.of, leaves, spent, records }, there = await this.#account(address);
     this.#checkMarket(of, there);
     return of;
   }
@@ -1441,8 +1443,8 @@ export class Ledger {
       const row = rows[i];
       if (!row || row.address !== market.address) throw new Error("The node did not return this market.");
       this.#checkMarket(market, await this.#shown(n, market.address, row.account));
-      const { leaves, spent, records, recordsWhole } = row.notes;
-      return this.wallet.claims({ ...market, leaves, spent, records, recordsWhole });
+      const { leaves, spent, records } = row.notes;
+      return this.wallet.claims({ ...market, leaves, spent, records });
     }));
   }
   /** What this wallet has in the market at `address`: its notes, each of one leg. */
@@ -1524,7 +1526,9 @@ export class Ledger {
   /** Take out what an order of the hall came to: its lamports, and its legs as notes of this wallet. */
   claimTake(address: string, d: ClaimsEnded): Promise<Entry> {
     const random = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join(""), pays = BigInt(d.lamports), fee = pays > FEE ? FEE : 0n;
-    return this.#onClaims("Claims taken out", address, async (of, at) => ({ claimsTake: { of, deposit: d.deposit, lamports: d.lamports, legs: d.legs, fee, random, at } }),
+    // The legs are signed: of what the node says of each only these two.
+    const legs = d.legs.map(({ leg, amount }) => ({ leg, amount }));
+    return this.#onClaims("Claims taken out", address, async (of, at) => ({ claimsTake: { of, deposit: d.deposit, lamports: d.lamports, legs, fee, random, at } }),
       (s, me) => ({ do: "take", deposit_hex: d.deposit, records: s.records.map(recorded), proof_hex: s.proofs?.[0] ?? null, to: pays ? { account: { signer_pubkey_hex: me, signature_hex: s.signatures[1] } } : null,
         fee: new U64(fee), signature_hex: s.signatures[0] }), () => "The lamports are in your account, and the claims in notes that only this wallet reads.", !!pays);
   }

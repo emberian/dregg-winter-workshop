@@ -1072,6 +1072,7 @@ ssq-note-sync	solana-squared-node	test:all_protocol_journeys	-	private_sync::cer
 ssq-note-sync	solana-squared-node	lib	-	onion::compact::tests::pages_cover_an_archive_but_never_repeat_a_spend	light	-	--exact
 ssq-note-sync	solana-squared-node	lib	-	onion::compact::tests::fresh_phone_recovers_and_sends_a_proved_renewal	heavy	GATE_GB=36	--nocapture --exact
 ssq-journeys-cash	solana-squared-node	test:all_protocol_journeys	-	cash::shield_split_discover_and_exit_to_native_sol cash::leased_payment_funds_a_dark_flow_crossing	heavy	GATE_GB=36	--nocapture --test-threads=1
+wallet-reader	solana-squared-node	test:all_protocol_journeys	-	wallet_reader::	light	-	--nocapture --test-threads=1
 ssq-journeys-venues	solana-squared-node	test:all_protocol_journeys	-	venues::spline_dealer_quote_and_bearer_inventory venues::ladder_post_sweep_and_signed_tap venues::lp_gauge_burn_after_a_fee_paying_trade venues::two_market_margin_pays_claimant_and_refunds_owner	heavy	GATE_GB=36	--nocapture --test-threads=1
 ssq-journeys-finality	solana-squared-node	test:all_protocol_journeys	-	canonical_base_market_and_robinhood_finality	heavy	GATE_GB=36	--nocapture --test-threads=1
 pool5-consolidate-widths	panzk-zkvm	lib	-	all_widths_preserve_the_statement_and_reject_mutations	light	-	--nocapture

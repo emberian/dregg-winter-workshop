@@ -43,7 +43,7 @@ record! {
 
 record! {
     #[derive(Clone, Debug)]
-    pub struct Letter {
+    pub told struct Letter {
         pub number: Num,
         pub envelope: Bytes,
     }

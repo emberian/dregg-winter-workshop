@@ -90,6 +90,8 @@ lean-c-link = { path = "../../../dsig-v2/crates/lean-c-link" }
 [dev-dependencies]
 # Build the actual browser reader with its own dependencies in the multi-node journey.
 solana2-names = { path = "../../../dreggference/web/wallet-ext/names-wasm" }
+# The browser wallet reads what a node says (`tests/multi_node/wallet_reader.rs`).
+solana2-wallet = { path = "../../../dreggference/web/wallet-ext/wallet-wasm" }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 dsig-lastproof = { path = "../../../dsig-v2/crates/dsig-lastproof" }
 # A corrupt member's leaks (`blind_seq::Member::leak`).

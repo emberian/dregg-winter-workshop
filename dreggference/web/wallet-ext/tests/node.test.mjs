@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Node, NotTaken, RetryTicket, U64, Unconfirmed, actionJson, baseUrl, unconfirmed, words } from "../src/node.ts";
 import { backupOf } from "../src/vault.ts";
-import { Wallet, readNetwork } from "../src/wallet.ts";
+import { Wallet, networkOf, readNetwork } from "../src/wallet.ts";
 import { address32, base58, eitherWay, units } from "../src/wire.ts";
 
 test("an action keeps every digit of its numbers", () => {
@@ -40,6 +40,13 @@ test("a pin has the ledger's programs, or was made before there were any", () =>
   // A network of one-time keys has private notes only where its pin says so.
   assert.deepEqual([{}, { notes: true }].map(x => readNetwork({ ...old, oneTime: true, ...x })).map(n => [n.oneTime, n.notes]), [[true, false], [true, true]]);
   for (const bad of [{ programs: [h(32)] }, { solana: h(50), programs: [h(31)] }, { solana: h(32) }, { solana: h(50), programs: {} }, { oneTime: "yes" }, { sealers: h(50) }, { sealers: true }, { tickets: h(50) }]) assert.throws(() => readNetwork({ ...old, ...bad }));
+});
+
+test("a node may say more of its network than the wallet knows, and may not leave out what the wallet would guess", () => {
+  const h = n => "11".repeat(n), said = { name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156), solana: null, programs: [], sealers: null, tickets: null,
+    oneTime: true, notes: false };
+  assert.deepEqual(networkOf({ ...said, aWordOfTomorrow: { rate: -0.25 } }), networkOf(said));
+  for (const k of ["oneTime", "notes"]) { const { [k]: _, ...rest } = said; assert.throws(() => networkOf(rest), new RegExp(`does not say ${k}`)); }
 });
 
 test("the wallet keeps which one-time keys signed, in each vault, before it gives a signature", async () => {

@@ -101,7 +101,7 @@ impl Drop for Discovery {
 record! {
     /// A payment as it is published.
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Record {
+    pub told struct Record {
         pub commitment: Hex<32>,
         pub leaf_index: Num,
         pub ciphertext: Bytes,

@@ -16,7 +16,7 @@ use crate::notes::{NoteKeys, address};
 record! {
     /// A piece as everybody sees it: `collection::Record` and `collection::Envelope` in bytes.
     #[derive(Clone, Debug)]
-    pub struct Seen {
+    pub told struct Seen {
         pub number: Num,
         pub record: Bytes,
         pub envelope: Bytes,

@@ -79,19 +79,19 @@ record! {
     /// How a note leaves the account when its ledger has ended: the verifier program on Solana, the digest it seals the spend circuit's key
     /// under, and the least tier of a proof.
     #[derive(Clone, Debug)]
-    pub struct AtTheEnd {
+    pub told struct AtTheEnd {
         verifier: Hex<32>,
         key: Hex<32>,
         tier: Num,
         /// That program checks every spend, and not only one of a note that leaves at the end: the network settles by proofs.
-        legs: Option<bool>,
+        legs: bool,
     }
 }
 
 record! {
     /// A shielded account as anybody sees it.
     #[derive(Clone, Debug)]
-    pub struct Shielded {
+    pub told struct Shielded {
         /// Its address in the pinned step ledger.
         account: Hex<32>,
         asset: Num,
@@ -102,15 +102,12 @@ record! {
         epoch_slots: Num,
         /// `None`: no note of the account leaves a frozen vault by a proof.
         exit: Option<AtTheEnd>,
-        /// Display metadata on /state. Proof selection uses the pinned key and profile.
-        proof_mode: Option<String>,
         pub profile: Profile,
         /// Every note's commitment, in order, and every nullifier.
         leaves: Vec<Hex<32>>,
         spent: Vec<Hex<32>>,
+        /// Where the node has not every record that there was (`recordsWhole`), a note of this wallet can be missing here, and another node may have it: the page says so.
         records: Vec<Record>,
-        /// Whether the node has every record that there was. Where it has not, a note of this wallet can be missing here, and another node may have it: the page says so.
-        records_whole: Option<bool>,
     }
 }
 
@@ -151,7 +148,7 @@ record! {
 
 record! {
     #[derive(Clone, Debug)]
-    pub struct PendingFlow {
+    pub told struct PendingFlow {
         escrow_cm: Hex<32>,
         tick: u8,
         price: Num,
@@ -581,7 +578,7 @@ impl Shielded {
             epoch_slots: self.epoch_slots.0,
             // The digest the wallet knows for the spend circuit's key, as it knows the circuits: an account that names another is of another key, which is
             // no ledger's. A tier above a byte is no tier.
-            out: self.exit.as_ref().map(|e| WayOut { verifier: e.verifier.0, key: SPEND_KEY_SBF, tier: u8::try_from(e.tier.0).unwrap_or(0), legs: e.legs.unwrap_or(false) }),
+            out: self.exit.as_ref().map(|e| WayOut { verifier: e.verifier.0, key: SPEND_KEY_SBF, tier: u8::try_from(e.tier.0).unwrap_or(0), legs: e.legs }),
         }
     }
 
@@ -853,7 +850,7 @@ struct FlowOrder<'a> {
 impl<'a> FlowOrder<'a> {
     fn new(pins: &'a Pins, of: &Shielded, sell: bool, amount: u64, least: u64, until: u64, to: Option<&Bytes>) -> Result<Self, String> {
         let market = pins.flow.as_ref().ok_or("No flow epoch key and settlement keeper are pinned for this network.")?;
-        if let Some(exit) = of.exit.as_ref().filter(|exit| exit.legs == Some(true)) {
+        if let Some(exit) = of.exit.as_ref().filter(|exit| exit.legs) {
             use dsig_solana_wire::pcs::{TIER_EVERYDAY80, TIER_STANDARD128};
             let tier = match of.profile {
                 Profile::Everyday80 => TIER_EVERYDAY80,

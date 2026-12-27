@@ -26,7 +26,7 @@ type H32 = Hex<32>;
 
 record! {
     #[derive(Clone, Debug)]
-    pub struct Good {
+    pub told struct Good {
         pub asset: Num,
         pub name: String,
     }
@@ -35,7 +35,7 @@ record! {
 record! {
     /// What the hall is under, as a node tells it. [`Hall::key`] is what the ledger's account has to be under for it to be true.
     #[derive(Clone, Debug)]
-    pub struct Hall {
+    pub told struct Hall {
         pub goods: Vec<Good>,
         /// Lamports from one price to the next, and how many prices there are.
         pub level: Num,
@@ -394,7 +394,7 @@ impl Quote {
 
 record! {
     #[derive(Clone, Copy, Debug)]
-    pub struct Filled {
+    pub told struct Filled {
         pub sell: bool,
         pub first: u8,
         pub last: u8,
@@ -408,7 +408,7 @@ record! {
 
 record! {
     #[derive(Clone, Copy, Debug)]
-    pub struct Arc {
+    pub told struct Arc {
         pub kind: u8,
         pub at: usize,
     }
@@ -417,7 +417,7 @@ record! {
 record! {
     /// A batch as a node says it was cleared.
     #[derive(Clone, Debug)]
-    pub struct Cleared {
+    pub told struct Cleared {
         pub goods: usize,
         pub prices: Vec<Int>,
         pub orders: Vec<Filled>,

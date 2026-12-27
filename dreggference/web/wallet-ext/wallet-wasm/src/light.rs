@@ -19,14 +19,14 @@ use crate::json::{Bytes, Hex, Num};
 mod proof;
 
 record! {
-    pub struct Row {
+    pub told struct Row {
         pub seq: Num,
         pub data_hex: Bytes,
     }
 }
 
 record! {
-    pub struct Snapshot {
+    pub told struct Snapshot {
         pub settled: Num,
         pub from: Num,
         pub vault_hex: Bytes,

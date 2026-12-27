@@ -162,9 +162,13 @@ fn what_cannot_be_opened_is_not_signed() {
     let mut g = good;
     g["leg"]["memo"] = json!("free money");
     assert!(ask1("review", json!({ "request": g, "pins": pins() })).is_err());
-    // A name twice, a fraction, and more after the end.
-    for text in [r#"{"account":null,"account":null}"#, r#"{"address":{"nonce":1.0}}"#, r#""account" 1"#] {
-        assert!(call(text.as_bytes(), &[]).unwrap_err().contains("Not JSON"));
+    // A name twice, more after the end, and what is no number.
+    for text in [r#"{"account":null,"account":null}"#, r#""account" 1"#, "01", "1.", "-", "1e", "+1", ".5"] {
+        assert!(call(text.as_bytes(), &[]).unwrap_err().contains("Not JSON"), "{text}");
+    }
+    // A number that no field of the wallet's is.
+    for n in ["1.0", "-1", "1e3", "18446744073709551616"] {
+        assert!(call(format!(r#"{{"address":{{"nonce":{n}}}}}"#).as_bytes(), &[]).unwrap_err().contains("nonce: not a 64-bit number"), "{n}");
     }
     // Texts that are transactions, are not text, or hide something.
     for m in [transfer(&me, 1).1, vec![0xff, 1], "pay\u{202e}lla".into(), Vec::new()] {
@@ -716,7 +720,7 @@ fn shielded() -> Value {
     let mut leaves: Vec<Value> = (0..6).map(|i| json!(hex(&[i + 1; 32]))).collect();
     leaves.extend(records.iter().map(|r| r["commitment"].clone()));
     json!({ "account": hex(&[0xc5; 32]), "asset": "7", "pool": hex(&[&[0xb0; 32][..], &[0; 18]].concat()), "slack": ["4096", "4096"], "floor": "1000", "epochSlots": "16",
-        "exit": { "verifier": hex(&[0xe5; 32]), "key": hex(&[0xe6; 32]), "tier": "1" }, "profile": "everyday80", "leaves": leaves, "spent": [], "records": records, "recordsWhole": true })
+        "exit": { "verifier": hex(&[0xe5; 32]), "key": hex(&[0xe6; 32]), "tier": "1", "legs": false }, "profile": "everyday80", "leaves": leaves, "spent": [], "records": records, "recordsWhole": true })
 }
 
 #[test]
@@ -974,7 +978,7 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     let settle_req = json!({
         "settleFlowOrder": {
             "of": of,
-            "pending": { "account": { "address": of["account"], "opening": hex(&opening) },
+            "pending": { "account": { "address": of["account"], "opening": hex(&opening), "held": null },
                 "package": hex(&resampled(&package, &committee(30)).to_bytes()), "notes": hex(&notes), "base": hex(&base),
                 "entries": [{ "escrowCm": hex(&ct.escrow_note_cm), "tick": clear.tick, "size": "1",
                     "price": clear.price.to_string(), "kBuy": "256", "kSell": "256" }] },
@@ -2119,4 +2123,103 @@ fn a_later_slab_is_its_committees_by_their_signatures() {
     // What a member signs is what the node has it sign (`tickets::tests::a_word_is_what_the_wallet_reads`).
     let of = Handoff { instance: [7; 32], epoch: 5, prev_entry: [2; 32], prev_closing_batch: [3; 32], members_root: [1; 32], committee_size: 4, fault_bound: 1, quorum: 3 };
     assert_eq!(hex(&slab_word(&of, 6, 2, 8, &[9; 32])), "99c26d8aedbae5fdf13513dc3835a29d951a2bdde8f71233d5de6d2c0d03adce35bd5f7bedd66a1ed5a7b49595cfe00c6fbd");
+}
+
+/// What a node says once it has learnt a word: every record of `v` has a field more, of numbers that no field of the wallet's is.
+fn learnt(v: &Value) -> Value {
+    match v {
+        Value::Array(l) => l.iter().map(learnt).collect(),
+        Value::Object(o) => {
+            let word = ("aWordOfTomorrow".to_string(), json!({ "rate": -0.25, "of": [{ "most": 1e300 }] }));
+            Value::Object(o.iter().map(|(k, x)| (k.clone(), learnt(x))).chain([word]).collect())
+        }
+        _ => v.clone(),
+    }
+}
+
+/// The places of the records in `v` that are of whoever asks: all but those in `told`.
+fn asked(v: &Value, at: String, told: &[&str], out: &mut Vec<String>) {
+    if told.contains(&&at[..]) {
+        return;
+    }
+    match v {
+        Value::Array(l) => l.iter().enumerate().for_each(|(i, x)| asked(x, format!("{at}/{i}"), told, out)),
+        Value::Object(o) => {
+            out.push(at.clone());
+            o.iter().for_each(|(k, x)| asked(x, format!("{at}/{k}"), told, out));
+        }
+        _ => {}
+    }
+}
+
+/// A word that this wallet does not know changes nothing where a node says it, and is refused in what the user is asked to sign.
+#[test]
+fn a_node_may_learn_a_word_and_a_site_may_not_slip_one_in() {
+    me();
+    let of = shielded();
+    let (_, _, _, ticket, ticket_pins) = slab(5);
+    let mut envelope = ticket;
+    (envelope["holds"], envelope["token"]) = (json!({ "letter": { "agent": hex(&[8; 32]), "number": "6", "words": ["1"] } }), Value::Null);
+    let s = seats();
+    let mut sealed = s.told.clone();
+    let mut b = basket(false, 0, 2)["basket"].clone();
+    (b["fee"], b["slot"]) = (json!("0"), json!("14"));
+    for (k, v) in [("basket", b), ("prices", json!({ "byte": "10", "bit": "1", "margin": "1000" })), ("bits", json!("4096")), ("nonce", json!("1"))] {
+        sealed[k] = v;
+    }
+    let cases: [(Value, Value, &[&str]); 5] = [
+        (swap(&of), pins(), &["/submitFlowOrder/of"]),
+        (json!({ "shieldedExit": { "of": of, "to": hex(&[5; 32]), "lamports": "1000000000", "fee": "5000" } }), pins(), &["/shieldedExit/of"]),
+        (basket(false, 0, 2), pins(), &["/basket/hall"]),
+        (json!({ "submitSealedEnvelope": envelope }), ticket_pins, &["/submitSealedEnvelope/slab", "/submitSealedEnvelope/lease", "/submitSealedEnvelope/columns"]),
+        (json!({ "sealedBasket": sealed }), s.pins.clone(), &["/sealedBasket/sealers", "/sealedBasket/columns", "/sealedBasket/prices", "/sealedBasket/basket/hall"]),
+    ];
+    for (request, pins, told) in &cases {
+        let look = |v: &Value| ask1("review", json!({ "request": v, "pins": pins }));
+        let now = look(request).unwrap();
+        assert_eq!(now["refused"], Value::Null, "{now}");
+        for at in *told {
+            let mut later = request.clone();
+            let v = later.pointer_mut(at).unwrap();
+            assert_ne!(*v, learnt(v), "{at} has no record");
+            *v = learnt(v);
+            assert_eq!(look(&later).as_ref(), Ok(&now), "{at}");
+        }
+        let mut places = vec![];
+        asked(request, String::new(), told, &mut places);
+        assert!(places.len() > 1);
+        for at in places {
+            let mut slipped = request.clone();
+            slipped.pointer_mut(&at).unwrap()["memo"] = json!("free money");
+            let why = look(&slipped).expect_err(&at);
+            assert!(why.contains("a field nobody reads: memo") || why.contains("not one choice"), "{at}: {why}");
+        }
+    }
+    // The same of what is only read.
+    let held = |of: &Value| ask1("holdingsWithScope", json!({ "of": of, "pins": pins() }));
+    assert_eq!(held(&learnt(&of)), held(&of));
+    assert_eq!(held(&of).unwrap()[0].as_array().unwrap().len(), 4);
+    assert_eq!(ask1("hallKey", json!({ "hall": learnt(&hall()) })), ask1("hallKey", json!({ "hall": hall() })));
+}
+
+/// What the wallet reads and the node does not say, or calls by another name now, is an error that names it: a way out that is gone is not "no way out".
+#[test]
+fn what_a_node_leaves_out_is_named() {
+    me();
+    let of = shielded();
+    let held = |of: &Value| ask1("holdings", json!({ "of": of, "pins": pins() }));
+    let without = |at: &str, k: &str| {
+        let mut v = of.clone();
+        v.pointer_mut(at).unwrap().as_object_mut().unwrap().remove(k).unwrap();
+        held(&v).expect_err(k)
+    };
+    let names = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    for (at, record) in [("", &of), ("/exit", &of["exit"]), ("/records/2", &of["records"][2])] {
+        for k in names(record).iter().filter(|k| *k != "recordsWhole") {
+            assert!(without(at, k).ends_with(&format!("the node does not say {k}.")), "{at}/{k}: {}", without(at, k));
+        }
+    }
+    let mut none = of.clone();
+    none["exit"] = Value::Null;
+    held(&none).unwrap();
 }

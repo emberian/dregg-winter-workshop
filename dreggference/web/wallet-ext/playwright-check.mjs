@@ -319,7 +319,7 @@ try {
   const leaves = [fill(32, 1), fill(32, 2), record.commitment, spare.commitment], clean = leaves.map((cm, i) => [String(i), cm]);
   const roots = { cleanRoot: rootOf(clean.map(([i, cm]) => hex(one("DRGPOI/CLN/v1", le(i), cm))), 6), badGapRoot: rootOf([["0", "4"], ["4", "18446744073709551615"]].map(([lo, hi]) => hex(one("DRGPOI/GAP/v1", le(lo), le(hi)))), 6) };
   const about = { challenge: fill(32, 1), expires: String(Math.floor(Date.now() / 1000) + 600), sets: { depth: 6, clean, bad: ["3"] }, ...roots,
-    of: { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", exit: { verifier: fill(32, 0xe5), key: fill(32, 0xe6), tier: "1" }, profile: "everyday80", leaves, spent: [], records: [record, spare] } };
+    of: { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", exit: { verifier: fill(32, 0xe5), key: fill(32, 0xe6), tier: "1", legs: false }, profile: "everyday80", leaves, spent: [], records: [record, spare] } };
   const choose = (label, says) => async w => {
     assert(await w.getByRole("button", { name: "Show this" }).isDisabled(), "nothing is shown until it is chosen");
     await w.getByLabel(label).first().click();
@@ -352,7 +352,7 @@ try {
   const asked = Date.now();
   step('Shielded notes');
   const mineNotes = [await pay(to.address, "5000000000", "0", "05"), await pay(to.address, "3000000000", "0", "06"), await pay(to.address, "900", "7", "07")];
-  const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", exit: { verifier: fill(32, 0xe5), key: fill(32, 0xe6), tier: "1" }, profile: "everyday80",
+  const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", exit: { verifier: fill(32, 0xe5), key: fill(32, 0xe6), tier: "1", legs: false }, profile: "everyday80",
     leaves: [fill(32, 1), fill(32, 2), ...mineNotes.map(r => r.commitment)], spent: [], records: mineNotes };
   // From another tab: a tab may ask 30 times a minute.
   const other = await context.newPage();

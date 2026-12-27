@@ -37,7 +37,7 @@ type H32 = Hex<32>;
 record! {
     /// Whom a node says orders are sealed to.
     #[derive(Clone, Debug)]
-    pub struct Seats {
+    pub told struct Seats {
         pub seed: H32,
         pub roots: Vec<H32>,
         pub threshold: u32,
@@ -47,7 +47,7 @@ record! {
 record! {
     /// A seat's key for the batch, and its path to the seat's root.
     #[derive(Clone, Debug)]
-    pub struct Column {
+    pub told struct Column {
         pub member: usize,
         pub key: Bytes,
         pub path: Bytes,
@@ -56,7 +56,7 @@ record! {
 
 record! {
     #[derive(Clone, Copy, Debug)]
-    pub struct Rates {
+    pub told struct Rates {
         pub byte: Num,
         pub bit: Num,
         pub margin: Num,
@@ -65,7 +65,7 @@ record! {
 
 record! {
     #[derive(Clone, Debug)]
-    pub struct SealedQuote {
+    pub told struct SealedQuote {
         pub bytes: Num,
         pub trace_bits: Num,
         pub fee: Num,
@@ -239,7 +239,7 @@ impl SealedBasket {
 record! {
     /// Whom a node says envelopes are sealed to: the seats of an epoch, and the root of the keys that each made for a slab of tickets.
     #[derive(Clone, Debug)]
-    pub struct Slab {
+    pub told struct Slab {
         pub seed: H32,
         pub epoch: Num,
         pub slab: u32,
@@ -253,7 +253,7 @@ record! {
 record! {
     /// Whose a slab after the pinned one is: the pinned one, the hand-overs to the committee of its epoch, that committee's members, and the signature of each on its root.
     #[derive(Clone, Debug)]
-    pub struct By {
+    pub told(stakes) struct By {
         pub first: Slab,
         pub handoffs: Bytes,
         pub members: Vec<H32>,
@@ -293,7 +293,7 @@ choice! {
 record! {
     /// A seat's signature that a ticket is its owner's.
     #[derive(Clone, Debug)]
-    pub struct Gift {
+    pub told struct Gift {
         pub member: u32,
         pub signature: Hex<64>,
     }
@@ -303,7 +303,7 @@ record! {
     /// Whose a ticket is (`slot_encrypt::ticket_lease`): the key that it was asked for under, and the seats' signatures that it is that key's. A seat signs for one key a ticket,
     /// so as many of them as open an envelope sign for one key alone. `handoffs` lead from the pinned committee to the one of the slab's epoch, whose seats `members` have.
     #[derive(Clone, Debug)]
-    pub struct Lease {
+    pub told(stakes) struct Lease {
         pub owner: H32,
         pub handoffs: Bytes,
         pub members: Vec<H32>,

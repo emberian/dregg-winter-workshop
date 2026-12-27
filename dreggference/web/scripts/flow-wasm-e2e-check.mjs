@@ -130,7 +130,7 @@ async function opened(browser, who, unprepared) {
   // Notes of this wallet, among those of others: 3 and 5 SOL, and 1,024 of the market's asset.
   const pay = (asset, amount, n) => core.call({ pay: { address, note: { asset, amount }, random: fill(32, n) } });
   const records = [pay("0", "3000000000", 5), pay("0", "5000000000", 6), pay("7", "1024", 7)];
-  const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", exit: { verifier: fill(32, 0xe5), key: fill(32, 0xe6), tier: "1" },
+  const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", exit: { verifier: fill(32, 0xe5), key: fill(32, 0xe6), tier: "1", legs: false },
     profile: "everyday80", leaves: [fill(32, 1), fill(32, 2), ...records.map(r => r.commitment)], spent: [], records };
   return { who, context, page, of };
 }

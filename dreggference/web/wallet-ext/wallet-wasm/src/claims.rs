@@ -33,7 +33,7 @@ type H32 = Hex<32>;
 choice! {
     /// What each leg is paid.
     #[derive(Clone, Debug)]
-    pub enum Shape {
+    pub told enum Shape {
         Ranges { cuts: Vec<Num> },
         Tranches { attach: Vec<Num> },
         Loan { unit: Num, owed: Vec<Num> },
@@ -45,7 +45,7 @@ choice! {
 record! {
     /// Where the legs trade in the market's own account.
     #[derive(Clone, Debug)]
-    pub struct Hall {
+    pub told struct Hall {
         lot: Num,
         level: Num,
         levels: u32,
@@ -58,7 +58,7 @@ record! {
 record! {
     /// A market as anybody sees it.
     #[derive(Clone, Debug)]
-    pub struct Claims {
+    pub told struct Claims {
         pub address: H32,
         shape: Shape,
         legs: Vec<String>,
@@ -74,8 +74,6 @@ record! {
         leaves: Vec<H32>,
         spent: Vec<H32>,
         records: Vec<Record>,
-        /// Whether the node has every record that there was.
-        records_whole: Option<bool>,
     }
 }
 

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Requests and answers as JSON: bytes in lower-case hex, 64-bit numbers in decimal strings. A value has one spelling, and a field that
-//! is not the type's refuses the value: nothing a page sends is passed over.
+//! Requests and answers as JSON: bytes in lower-case hex, 64-bit numbers in decimal strings. A value has one spelling.
+//!
+//! **What is asked, and what is told** ([`Word`]). In what somebody asks the wallet for, a field that is not the type's refuses the value: the user would
+//! sign what the wallet did not show. What a node says of the ledger is a `told` type. The node may learn a word that this wallet does not know, so a field
+//! that nobody reads is passed over; and one that the wallet reads has to be there, also where it may be `null`. A `told` type inside a request is evidence:
+//! the wallet signs what it makes of the fields that it reads, and shows that.
 //!
 //! [`record!`] and [`choice!`] read and write a type through a parsed [`Value`]. With `serde_json` and a derived parser for each type
 //! the module was half as large again.
@@ -9,12 +13,14 @@ use std::fmt::{self, Write as _};
 
 pub type Read<T> = Result<T, String>;
 
-/// JSON without fractions, signs and exponents.
+/// JSON. No field of the wallet's is [`Value::Odd`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Null,
     Bool(bool),
     Number(u64),
+    /// A number with a sign, a fraction or an exponent, or of more than 64 bits, as it was written.
+    Odd(String),
     Text(String),
     List(Vec<Value>),
     Record(Vec<(String, Value)>),
@@ -79,6 +85,30 @@ impl Parser<'_> {
         }
     }
 
+    fn digits(&mut self) -> Option<()> {
+        let n = self.0.iter().take_while(|c| c.is_ascii_digit()).count();
+        self.0 = &self.0[n..];
+        (n > 0).then_some(())
+    }
+
+    fn number(&mut self) -> Option<Value> {
+        let from = self.0;
+        let _ = self.eat(b"-");
+        self.eat(b"0").or_else(|| self.digits())?;
+        if self.eat(b".").is_some() {
+            self.digits()?;
+        }
+        if let [b'e' | b'E', rest @ ..] = self.0 {
+            self.0 = rest;
+            if let [b'+' | b'-', rest @ ..] = self.0 {
+                self.0 = rest;
+            }
+            self.digits()?;
+        }
+        let text = std::str::from_utf8(&from[..from.len() - self.0.len()]).ok()?;
+        Some(text.parse().map_or_else(|_| Value::Odd(text.into()), Value::Number))
+    }
+
     /// Items with commas between them, up to `end`.
     fn items(&mut self, end: u8, mut item: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
         self.0 = &self.0[1..];
@@ -104,12 +134,7 @@ impl Parser<'_> {
             b't' => self.eat(b"true").map(|()| Value::Bool(true))?,
             b'f' => self.eat(b"false").map(|()| Value::Bool(false))?,
             b'"' => Value::Text(self.text()?),
-            b'0'..=b'9' => {
-                let n = self.0.iter().take_while(|c| c.is_ascii_digit()).count();
-                let (digits, rest) = self.0.split_at(n);
-                self.0 = rest;
-                Value::Number(std::str::from_utf8(digits).ok()?.parse().ok().filter(|_| n == 1 || digits[0] != b'0')?)
-            }
+            b'-' | b'0'..=b'9' => self.number()?,
             b'[' => {
                 let mut l = Vec::new();
                 self.items(b']', |p| p.value(deeper).map(|v| l.push(v)))?;
@@ -166,6 +191,7 @@ impl fmt::Display for Value {
             Value::Null => f.write_str("null"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Number(n) => write!(f, "{n}"),
+            Value::Odd(s) => f.write_str(s),
             Value::Text(s) => quoted(f, s),
             Value::List(l) => {
                 f.write_char('[')?;
@@ -361,13 +387,23 @@ pub fn camel(name: &str) -> String {
     out
 }
 
-/// The fields of `v`, which has none but `names`.
-pub fn fields<'a>(v: &'a Value, names: &[&str]) -> Read<&'a [(String, Value)]> {
+/// Whose word a value is.
+#[derive(Clone, Copy)]
+pub enum Word<'a> {
+    /// Of whoever asks the wallet for something.
+    Asked,
+    /// Of a node. It leaves out none of the fields that are read but these, where it has nothing to say of them.
+    Told(&'a [&'a str]),
+}
+
+/// The fields of `v`, of which `names` are read.
+pub fn fields<'a>(v: &'a Value, names: &[&str], word: Word<'_>) -> Read<&'a [(String, Value)]> {
     let Value::Record(o) = v else { return Err("not a record".into()) };
-    match o.iter().find(|(k, _)| !names.iter().any(|n| camel(n) == *k)) {
-        Some((k, _)) => Err(format!("a field nobody reads: {k}")),
-        None => Ok(o),
+    match word {
+        Word::Asked => o.iter().find(|(k, _)| !names.iter().any(|n| camel(n) == *k)).map(|(k, _)| format!("a field nobody reads: {k}")),
+        Word::Told(lacks) => names.iter().filter(|n| !lacks.contains(n)).map(|n| camel(n)).find(|n| !o.iter().any(|(k, _)| k == n)).map(|n| format!("the node does not say {n}")),
     }
+    .map_or(Ok(o), Err)
 }
 
 // Keep lookup and error formatting shared across every field type in the wallet.
@@ -387,23 +423,32 @@ pub fn field<T: Json>(o: &[(String, Value)], name: &str) -> Read<T> {
 }
 
 /// A choice's name, and what comes with it.
-pub fn chosen(v: &Value) -> Read<(&str, &Value)> {
-    match v {
-        Value::Text(s) => Ok((s, &Value::Null)),
-        Value::Record(o) if o.len() == 1 => Ok((&o[0].0, &o[0].1)),
-        _ => Err("not one choice".into()),
-    }
+pub fn chosen<'a>(v: &'a Value, names: &[&str], word: Word<'_>) -> Read<(&'a str, &'a Value)> {
+    let one = match (v, word) {
+        (Value::Text(s), _) => return Ok((s, &Value::Null)),
+        (Value::Record(o), Word::Asked) if o.len() == 1 => o.first(),
+        (Value::Record(o), Word::Told(_)) => {
+            let mut known = o.iter().filter(|(k, _)| names.iter().any(|n| camel(n) == *k));
+            known.next().filter(|_| known.next().is_none())
+        }
+        _ => None,
+    };
+    one.map(|(k, x)| (&k[..], x)).ok_or_else(|| "not one choice".into())
 }
 
-/// A struct, read and written field by field.
+/// A struct, read and written field by field. `told struct` is what a node says, and `told(stakes) struct` what may come without `stakes`.
 #[macro_export]
 macro_rules! record {
-    ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $fv:vis $f:ident: $t:ty),* $(,)? }) => {
+    ($(#[$m:meta])* $vis:vis struct $($rest:tt)*) => { $crate::record!(@ ($crate::json::Word::Asked) $(#[$m])* $vis struct $($rest)*); };
+    ($(#[$m:meta])* $vis:vis told $(($($lacks:ident),*))? struct $($rest:tt)*) => {
+        $crate::record!(@ ($crate::json::Word::Told(&[$($(stringify!($lacks)),*)?])) $(#[$m])* $vis struct $($rest)*);
+    };
+    (@ ($word:expr) $(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $fv:vis $f:ident: $t:ty),* $(,)? }) => {
         $(#[$m])* $vis struct $name { $($(#[$fm])* $fv $f: $t),* }
 
         impl $crate::json::Json for $name {
             fn read(v: &$crate::json::Value) -> $crate::json::Read<Self> {
-                let o = $crate::json::fields(v, &[$(stringify!($f)),*])?;
+                let o = $crate::json::fields(v, &[$(stringify!($f)),*], $word)?;
                 Ok(Self { $($f: $crate::json::field(o, stringify!($f))?),* })
             }
 
@@ -414,25 +459,27 @@ macro_rules! record {
     };
 }
 
-/// An enum that is only read: `"name"`, `{"name": value}` or `{"name": {fields}}`.
+/// An enum that is only read: `"name"`, `{"name": value}` or `{"name": {fields}}`. `told enum` is what a node says.
 #[macro_export]
 macro_rules! choice {
-    (@make $v:ident $x:ident) => { if matches!($x, $crate::json::Value::Null) { Ok(Self::$v) } else { Err("nothing comes with it".to_string()) } };
-    (@make $v:ident $x:ident ($i:ty)) => { <$i as $crate::json::Json>::read($x).map(Self::$v) };
-    (@make $v:ident $x:ident { $($f:ident: $t:ty),* }) => {
+    (@make ($word:expr) $v:ident $x:ident) => { if matches!($x, $crate::json::Value::Null) { Ok(Self::$v) } else { Err("nothing comes with it".to_string()) } };
+    (@make ($word:expr) $v:ident $x:ident ($i:ty)) => { <$i as $crate::json::Json>::read($x).map(Self::$v) };
+    (@make ($word:expr) $v:ident $x:ident { $($f:ident: $t:ty),* }) => {
         (|| {
-            let o = $crate::json::fields($x, &[$(stringify!($f)),*])?;
+            let o = $crate::json::fields($x, &[$(stringify!($f)),*], $word)?;
             Ok(Self::$v { $($f: $crate::json::field(o, stringify!($f))?),* })
         })()
     };
-    ($(#[$m:meta])* $vis:vis enum $name:ident { $($(#[$vm:meta])* $v:ident $({ $($f:ident: $t:ty),* $(,)? })? $(($i:ty))?),* $(,)? }) => {
+    ($(#[$m:meta])* $vis:vis enum $($rest:tt)*) => { $crate::choice!(@ ($crate::json::Word::Asked) $(#[$m])* $vis enum $($rest)*); };
+    ($(#[$m:meta])* $vis:vis told enum $($rest:tt)*) => { $crate::choice!(@ ($crate::json::Word::Told(&[])) $(#[$m])* $vis enum $($rest)*); };
+    (@ ($word:expr) $(#[$m:meta])* $vis:vis enum $name:ident { $($(#[$vm:meta])* $v:ident $({ $($f:ident: $t:ty),* $(,)? })? $(($i:ty))?),* $(,)? }) => {
         $(#[$m])* $vis enum $name { $($(#[$vm])* $v $({ $($f: $t),* })? $(($i))?),* }
 
         impl $name {
             pub fn read(v: &$crate::json::Value) -> $crate::json::Read<Self> {
-                let (name, x) = $crate::json::chosen(v)?;
+                let (name, x) = $crate::json::chosen(v, &[$(stringify!($v)),*], $word)?;
                 $(if name == $crate::json::camel(stringify!($v)) {
-                    return $crate::choice!(@make $v x $({ $($f: $t),* })? $(($i))?).map_err(|e: String| $crate::json::context(name, e));
+                    return $crate::choice!(@make ($word) $v x $({ $($f: $t),* })? $(($i))?).map_err(|e: String| $crate::json::context(name, e));
                 })*
                 Err(format!("no such choice: {name}"))
             }
