@@ -2910,7 +2910,7 @@ fn an_older_state_of_the_notes_is_not_taken_after_a_newer_one() {
     let sync = |(roster, package, opening, notes): &Signed, from: u64, buckets: &[&[[u8; 32]]]| -> Result<bool, String> {
         let buckets: Vec<Vec<String>> = buckets.iter().map(|b| b.iter().map(|nf| hex(nf)).collect()).collect();
         let batch = json!({ "anchor": hex(&roster.to_bytes()), "account": { "address": hex(&at), "opening": hex(opening), "held": null }, "first": "7",
-            "from": from.to_string(), "epoch": (from + buckets.len() as u64 - 1).to_string(), "buckets": buckets, "notes": hex(notes) });
+            "from": from.to_string(), "epoch": from.wrapping_add(buckets.len() as u64 - 1).to_string(), "buckets": buckets, "notes": hex(notes) });
         call(json!({ "syncBuckets": { "batch": batch, "holdings": [holding], "scope": scope } }).to_string().as_bytes(), package)
             .map(|v| serde_json::from_str::<Value>(&v.to_string()).unwrap()[0]["spent"].as_bool().unwrap())
     };
