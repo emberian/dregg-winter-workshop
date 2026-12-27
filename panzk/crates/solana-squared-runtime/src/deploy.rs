@@ -875,6 +875,19 @@ mod tests {
         assert!(write_artifacts("no-such-room", dir.path()).is_err());
     }
 
+    /// Where everything is emitted already nobody sees that a job is not named. A fresh checkout emits what `scripts/emit-all --run` says for a node, and sends that.
+    #[test]
+    fn a_fresh_build_of_a_node_writes_every_shape_that_it_sends() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let said = std::process::Command::new("scripts/emit-all").args(["--run", "solana-squared-node", "--outputs"]).current_dir(&repo).output().unwrap();
+        assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+        let said = String::from_utf8(said.stdout).unwrap();
+        let written: std::collections::BTreeSet<&Path> = said.lines().map(Path::new).collect();
+        let programs = Path::new("panzk/crates/panzk-zkvm/artifacts/sem_vm");
+        let missing: Vec<_> = fold::files().into_iter().filter(|f| !written.contains(programs.join(f).as_path())).collect();
+        assert!(missing.is_empty(), "no job of package.metadata.artifacts of solana-squared-node writes {missing:?}");
+    }
+
     #[test]
     fn a_cluster_becomes_units_configs_and_a_script_that_parses() {
         let dir = tempfile::tempdir().unwrap();
