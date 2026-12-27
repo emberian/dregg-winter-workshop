@@ -577,7 +577,7 @@ impl ColShardPool {
 mod tests {
     use super::*;
     use dark_pouw::stream_reinspire::colshard::ColShardCode;
-    use dark_pouw::stream_reinspire::{StreamParams, Q_STREAM};
+    use dark_pouw::stream_reinspire::{PackedPrestagedMask, StreamParams, Q_STREAM};
     use dark_pouw::xof::SeedSource;
     use dregg_id::ed448::{Ed448Signature, SIGNATURE_LEN};
     use dreggference_wire::pq_receipt::PqAttestation;
@@ -610,6 +610,18 @@ mod tests {
         }
 
         fn query(&self, upload: &KskUpload, query: &PackedStreamBatchQuery, auth: &WorkerQueryAuth) -> Result<Vec<ShardLimbReply>, String> {
+            self.answer(upload, query, auth, None)
+        }
+    }
+
+    impl Worker {
+        fn answer(
+            &self,
+            upload: &KskUpload,
+            query: &PackedStreamBatchQuery,
+            auth: &WorkerQueryAuth,
+            staged: Option<&[PackedPrestagedMask]>,
+        ) -> Result<Vec<ShardLimbReply>, String> {
             let behaviour = *self.behaviour.lock().unwrap();
             match behaviour {
                 Behaviour::Stall => thread::sleep(Duration::from_secs(5)),
@@ -622,7 +634,10 @@ mod tests {
                 .zip(ws)
                 .enumerate()
                 .map(|(l, (srv, w))| {
-                    let (mut resp, _, _) = srv.respond_packed_rows(w, query, upload).ok_or("respond")?;
+                    let mut resp = match staged {
+                        Some(masks) => srv.apply_prestaged_scan(w, query, &masks[l]).ok_or("scan")?.0,
+                        None => srv.respond_packed_rows(w, query, upload).ok_or("respond")?.0,
+                    };
                     if behaviour == Behaviour::Liar && l + 1 == srvs.len() {
                         resp.b_star[11] = (resp.b_star[11] + 1) % Q_STREAM;
                     }
@@ -857,22 +872,61 @@ mod tests {
             matrix_base: 200,
         };
         let public = Arc::new(PublicShardWeights::from_setup(setup));
-        let workers: Vec<Arc<Worker>> = (0..3)
+        // Preparing masks can queue behind unrelated jobs on the process-wide pool.
+        // Stage both sessions before either deadline. The scan and signed replies
+        // still depend on the actual query, and the pool verifies every limb.
+        struct StagedWorker {
+            worker: Worker,
+            ready: Vec<(KskUpload, Vec<PackedPrestagedMask>)>,
+            release: std::sync::Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl ColShardWorker for StagedWorker {
+            fn worker_key(&self) -> Ed448VerifyingKey {
+                self.worker.worker_key()
+            }
+
+            fn mldsa44_pin(&self) -> [u8; 32] {
+                self.worker.mldsa44_pin()
+            }
+
+            fn query(&self, upload: &KskUpload, query: &PackedStreamBatchQuery, auth: &WorkerQueryAuth) -> Result<Vec<ShardLimbReply>, String> {
+                let Some((_, masks)) = self.ready.iter().find(|(key, _)| key == upload) else {
+                    // Keep the request in flight until the projection has returned.
+                    let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    return Err("stall released".into());
+                };
+                self.worker.answer(upload, query, auth, Some(masks))
+            }
+        }
+
+        let session = StreamSession::new_single(&p, &CRS, &entropy).unwrap();
+        let session2 = StreamSession::new_single(&p, &CRS, &entropy).unwrap();
+        let mut stalls = Vec::new();
+        let workers: Vec<Arc<dyn ColShardWorker>> = (0..3)
             .map(|s| {
-                let behaviour = if s < 2 { Behaviour::Stall } else { Behaviour::Honest { delay_ms: 0 } };
-                Arc::new(Worker {
+                let worker = Worker {
                     shard: s,
                     sk: Ed448SigningKey::from_seed([0x60 + s as u8; 57]),
-                    behaviour: std::sync::Mutex::new(behaviour),
+                    behaviour: std::sync::Mutex::new(Behaviour::Honest { delay_ms: 0 }),
                     public: public.clone(),
                     model_id: 9,
                     matrix_base: 200,
-                })
+                };
+                let mut ready = Vec::new();
+                for (round, answers) in [(&session, s == 2), (&session2, s != 1)] {
+                    if answers {
+                        let upload = &round.upload()[0];
+                        let masks = public.servers[s].iter().zip(&public.weights[s])
+                            .map(|(srv, w)| srv.prestage_mask(w, upload).unwrap())
+                            .collect();
+                        ready.push((upload.clone(), masks));
+                    }
+                }
+                let (tx, rx) = mpsc::channel();
+                stalls.push(tx);
+                Arc::new(StagedWorker { worker, ready, release: std::sync::Mutex::new(rx) }) as Arc<dyn ColShardWorker>
             })
-            .collect();
-        let as_workers: Vec<Arc<dyn ColShardWorker>> = workers
-            .iter()
-            .map(|w| w.clone() as Arc<dyn ColShardWorker>)
             .collect();
         let cfg = ColShardConfig {
             channel: [0xC6; 32],
@@ -882,26 +936,26 @@ mod tests {
             deadline: Duration::from_millis(250),
             suspect_cooldown: Duration::from_millis(500),
         };
-        let mut pool = ColShardPool::new(as_workers, Ed448SigningKey::from_seed([0x12; 57]), cfg);
-        let session = StreamSession::new_single(&p, &CRS, &entropy).unwrap();
+        let mut pool = ColShardPool::new(workers, Ed448SigningKey::from_seed([0x12; 57]), cfg);
         let x: Vec<i8> = (0..rows * k_in).map(|i| ((i * 7 + 3) % 31) as i8 - 15).collect();
 
+        let started = Instant::now();
         match pool.project(&session, &client, &x, rows, 1_000) {
             Err(ColShardPoolError::TooFewShards { verified, needed, outcomes }) => {
-                assert_eq!((verified, needed), (1, 2));
+                assert_eq!((verified, needed), (1, 2), "{outcomes:?}");
                 assert_eq!(outcomes, vec![ShardOutcome::Timeout, ShardOutcome::Timeout, ShardOutcome::VerifiedSpare]);
             }
             other => panic!("expected two timeouts, got {:?}", other.map(|p| p.decoded_from)),
         }
+        assert!(started.elapsed() >= pool.cfg.deadline, "returned before the timeout");
+        drop(stalls);
         assert!(pool.is_suspect(0) && pool.is_suspect(1));
         assert!(!pool.is_live(0) && !pool.is_live(1) && pool.is_live(2));
 
-        *workers[0].behaviour.lock().unwrap() = Behaviour::Honest { delay_ms: 0 };
         match &mut pool.state[0] {
             SlotState::Suspect { since, .. } => *since = Instant::now() - Duration::from_millis(600),
             _ => panic!("timeout did not leave shard 0 suspect"),
         }
-        let session2 = StreamSession::new_single(&p, &CRS, &entropy).unwrap();
         let proj = pool.project(&session2, &client, &x, rows, 1_001).expect("a verified recovery probe re-admits shard 0");
         let xi: Vec<i64> = x.iter().map(|&v| v as i64).collect();
         let truth: Vec<i64> = dark_pouw::proof_freivalds::exact_int_gemm(&xi, &w.w, rows, k_in, n_cols)
