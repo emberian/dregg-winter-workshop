@@ -95,6 +95,92 @@ impl Filled {
     }
 }
 
+/// A single authorization of an ordered block of cash and goods claims.
+/// The anchor immediately follows them in the batch. Its transaction is
+/// distinct from the payment transactions and its last output is the receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub market: Root,
+    pub tx: Root,
+    pub receipt: Root,
+}
+
+impl Group {
+    /// Statements signed by all funding accounts commit to *every* claim.
+    /// Hash from zero for signatures, separately from the batch prefix:
+    /// an unrelated earlier closing may already have consumed that prefix.
+    fn digest(claims: &[Claim], inst: &Root) -> Option<Root> {
+        if !(2..=ORDERS).contains(&claims.len()) { return None; }
+        let mut keys = std::collections::BTreeSet::new();
+        let mut owners = std::collections::BTreeSet::new();
+        let mut slot = None;
+        let mut net = std::collections::BTreeMap::new();
+        let mut digest = ZERO;
+        for claim in claims {
+            let Claim::Leg { key, vk, before, commitment, moves, slot: at, .. } = claim else { return None };
+            if before != commitment || !keys.insert(key) || !owners.insert(vk) || slot.replace(*at).is_some_and(|s| s != *at) {
+                return None;
+            }
+            let delta = match moves.asset {
+                0 if moves.amount == 0 => moves.lamports,
+                a if a != 0 && moves.lamports == 0 && moves.amount != 0 => moves.amount,
+                _ => return None,
+            };
+            *net.entry(moves.asset).or_insert(0i128) += i128::from(delta);
+            digest = h(digest, claim.digest(inst)?);
+        }
+        net.values().all(|&v| v == 0).then_some(digest)
+    }
+
+    pub fn said(&self, inst: &Root, claims: &[Claim], i: usize) -> Option<Root> {
+        let Claim::Leg { key, nonce, slot, .. } = claims.get(i)? else { return None };
+        let all = Self::digest(claims, inst)?;
+        Some(chain(&[*inst, self.market, self.tx, self.receipt, all, *key, [*nonce, *slot, 0, 0x3150524747535353]]))
+    }
+
+    pub fn verify(&self, inst: &Root, claims: &[Claim], signatures: &[Signature]) -> Result<(), String> {
+        if signatures.len() != claims.len() || !(2..=ORDERS).contains(&claims.len()) {
+            return Err("one signature per account of the complete payment group".into());
+        }
+        for (i, s) in signatures.iter().enumerate() {
+            let Claim::Leg { vk, nonce, .. } = &claims[i] else { return Err("expected a payment leg".into()) };
+            let said = self.said(inst, claims, i).ok_or("invalid payment group")?;
+            if !sig_ok(vk, *nonce, &said, s) { return Err("invalid signature of the complete payment group".into()); }
+        }
+        Ok(())
+    }
+
+    fn arena(&self, inst: &Root, claims: &[Claim], signatures: &[Signature]) -> Option<Vec<u64>> {
+        let digest = Self::digest(claims, inst)?;
+        if signatures.len() != claims.len() { return None; }
+        let mut a = [self.tx, self.market, [0, 0, 10, claims.len() as u64], digest, self.receipt].concat();
+        let mut cell = 10 + 12 * claims.len() as u64;
+        for (c, s) in claims.iter().zip(signatures) {
+            let Claim::Leg { key, before, vk, nonce, slot, moves, tx, .. } = c else { return None };
+            let path = cell + 2 * s.shown.len() as u64;
+            a.extend_from_slice([*key, *before, *vk, [*nonce, *slot, moves.lamports as u64, moves.asset],
+                [moves.amount as u64, s.salt, cell, path], *tx].as_flattened());
+            cell = path + 2 * s.path.len() as u64;
+        }
+        for s in signatures {
+            a.extend_from_slice(s.shown.as_flattened());
+            a.extend_from_slice(s.path.as_flattened());
+        }
+        Some(a)
+    }
+
+    pub fn prove(&self, inst: &Root, prefix: &Root, claims: &[Claim], signatures: &[Signature], entropy: [u8; 32]) -> Result<LastWireProof, StepError> {
+        self.verify(inst, claims, signatures).map_err(|_| StepError::Refused)?;
+        let exec = execute(inst, prefix, self.arena(inst, claims, signatures).ok_or(StepError::Refused)?)?;
+        let post = claims.iter().try_fold(*prefix, |acc, c| c.digest(inst).map(|d| h(acc, d))).ok_or(StepError::Refused)?;
+        if exec.statement.settled_root != post || exec.statement.outs != [&[claims.len() as u64][..], &self.tx, &self.market, &[0], &self.receipt].concat() {
+            return Err(StepError::Refused);
+        }
+        Ok(LastWireProof::of(orders_book(), exec, LastOpening::ROOM, room(), entropy)?)
+    }
+}
+
+
 /// The program, as Lean emits it.
 pub fn orders_book() -> &'static SemVmProgram {
     static BOOK: OnceLock<SemVmProgram> = OnceLock::new();
@@ -138,7 +224,7 @@ pub(super) fn execute(inst: &Root, before: &Root, arena: Vec<u64>) -> Result<Sem
 /// Run the program on `orders`, all on one market in the transaction `tx` of a batch of the ledger `inst`, whose claims before theirs chain to `before`.
 pub fn run(inst: &Root, tx: &Root, before: &Root, orders: &[Filled]) -> Result<SemExecution, StepError> {
     let one = |f: &Filled| (f.order.market, f.order.asset) == (orders[0].order.market, orders[0].order.asset);
-    if orders.is_empty() || orders.len() > ORDERS || !orders.iter().all(one) {
+    if orders.is_empty() || orders[0].order.asset == 0 || orders.len() > ORDERS || !orders.iter().all(one) {
         return Err(StepError::Shape("orders that are not of one market, or too many"));
     }
     let legs = orders.iter().map(|f| f.claim(tx)?.digest(inst)).collect::<Option<Vec<_>>>().ok_or(StepError::Shape("an order that is not paid so"))?;
@@ -153,7 +239,13 @@ pub fn run(inst: &Root, tx: &Root, before: &Root, orders: &[Filled]) -> Result<S
 /// The counts that every proof is padded to: those of [`ORDERS`] orders.
 pub fn room() -> &'static SemTileCounts {
     static ROOM: OnceLock<SemTileCounts> = OnceLock::new();
-    ROOM.get_or_init(|| SemTileCounts::of(&full().expect("orders that their owner signed")))
+    ROOM.get_or_init(|| {
+        let mut counts = SemTileCounts::of(&full().expect("orders that their owner signed"));
+        counts.activations[5] = ORDERS;
+        counts.arena_words += 8;
+        counts.hash_ops += 2 * ORDERS;
+        counts
+    })
 }
 
 fn full() -> Result<SemExecution, StepError> {

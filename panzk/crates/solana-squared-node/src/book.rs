@@ -435,6 +435,15 @@ impl Env {
                 return Err("unrecognized concentrated pool or order book proof keys".into());
             }
         }
+        if let Some(config) = m.genesis_markets.as_ref() {
+            if let Some(pin) = config.root_clearing_hex.as_ref() {
+                let shape = key_of(&decode_hex_exact("root clearing proof", pin)?);
+                if world.venue_shapes.is_none() || config.goods.len() != 3 || shape != crate::core::clearing_descriptor()?.digest() {
+                    return Err("unrecognized root clearing proof key".into());
+                }
+                world.root_clearing = Some(shape);
+            }
+        }
         if world.market.is_some() && !m.execution.takes_roots() {
             return Err("a pool whose orders the proof of a batch takes in, on a network whose vault takes no such proof".into());
         }
@@ -569,6 +578,8 @@ impl Env {
             }
             MempoolAction::Market { act: MarketAct::Quote { .. } | MarketAct::MintRange { .. } | MarketAct::BurnRange { .. } | MarketAct::CollectRange { .. } }
                 if self.proved => Err("the batch proof covers takers only. Maker and range changes cannot settle here".into()),
+            MempoolAction::Market { act: MarketAct::RootBookSettle { .. } }
+                if self.proved && self.world.root_clearing.is_some() => Ok(()),
             MempoolAction::Market { .. } if self.proved => Err(UNREAD.into()),
             MempoolAction::FissionOrder { signer_pubkey_hex, .. } if self.proved && !signer_pubkey_hex.trim().is_empty() => Err(UNSIGNED.into()),
             _ => Ok(()),

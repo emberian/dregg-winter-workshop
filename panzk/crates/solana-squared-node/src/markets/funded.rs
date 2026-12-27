@@ -5,14 +5,34 @@
 //! supplied by a client counts as evidence of an account balance.
 
 use super::*;
+use panzk_zkvm::solana_squared::blind_combinatorial::funded::ClearingReport;
+use panzk_zkvm::solana_squared::step::{Signature, orders::{Group, ORDERS}};
 use panzk_zkvm::solana_squared::blind_combinatorial::funded::{RootFill, fill_message};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Order {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub signer_pubkey_hex: String,
+    /// Cash first, then one account per good in schedule order. A funded
+    /// group uses distinct accounts and distinct one-time signing keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts_hex: Vec<String>,
     /// Channel-major, then tier, as in BlindCombinatorialClearing.slot.
     pub lots: Vec<u64>,
+}
+
+impl Order {
+    pub(super) fn accounts(&self, e: &MarketsEnv) -> Result<Vec<Root>, String> {
+        if self.accounts_hex.is_empty() {
+            let owner = decode_hex_exact("root signer", &self.signer_pubkey_hex)?;
+            return Ok(std::iter::once(holding(&owner, 0)).chain(e.goods.iter().map(|g| holding(&owner, g.asset))).collect());
+        }
+        if self.accounts_hex.len() != e.goods.len() + 1 || !self.signer_pubkey_hex.is_empty() {
+            return Err("one funding account for cash and each good, without an Ed25519 signer".into());
+        }
+        self.accounts_hex.iter().map(|a| decode_hex_exact("root account", a).map(|b| key_of(&b))).collect()
+    }
 }
 
 /// Per-signer solver input derived from the checked ledger balances.
@@ -70,7 +90,7 @@ struct Solution {
     outputs: Vec<Vec<DrgPool5Note>>,
     // The aggregate schedule and its solution. These commitments alone
     // authorize no debit from any participant.
-    clearing: Option<[Root; 2]>,
+    clearing: Option<ClearingReport>,
 }
 
 fn solve(
@@ -130,7 +150,7 @@ fn solve(
     let clearing = if e.root_book.goods() == 3 {
         let report = e.root_book.clearing_report(key, &batch, seq, &shares, clear_scale, &price, &fills)?;
         report.check_registered()?;
-        Some([report.before(), report.after()])
+        Some(report)
     } else {
         None
     };
@@ -158,25 +178,64 @@ fn summary(rec: &RootBookClearingRecord) -> Value {
 pub struct Plan {
     result: RootBookClearingRecord,
     clearing: Option<[Root; 2]>,
-    message: [u8; 50],
+    approval: Approval,
     slot: u64,
     transactions: Vec<Transaction>,
     // In claim order, one index into the signatures per leg.
     owners: Vec<usize>,
-    signers: Vec<Hash>,
-    create: Vec<(Root, u64)>,
 }
 
-fn balance(l: &Ledger, owner: &Hash, asset: u64) -> i128 {
-    l.get(&holding(owner, asset)).map_or(0, |a| net(&a.holds(), asset))
+enum Approval {
+    Signed { signers: Vec<Hash>, create: Vec<(Root, u64)>, message: [u8; 50] },
+    Group {
+        report: ClearingReport,
+        number: u64,
+        vk: Root,
+        anchor: Transaction,
+        // Both lists are in the exact payment order, without the anchor.
+        nonces: Vec<u64>,
+        messages: Vec<Root>,
+        keys: Vec<Root>,
+    },
+}
+
+fn approval(
+    inst: &Root, ledger: &Ledger, slot: u64, shape: Root, report: ClearingReport, claims: &[Claim],
+) -> Result<Approval, String> {
+    if !(2..=ORDERS).contains(&claims.len()) {
+        return Err(format!("this clearing needs {} payment legs, the proof fits 2 to {ORDERS}", claims.len()));
+    }
+    let vk = report.key(shape).vk();
+    let (number, market) = (0..64).filter_map(|i| slot.checked_add(i))
+        .map(|number| (number, home_of(&vk, None, &report.before(), number)))
+        .find(|(_, market)| ledger.get(market).is_none()).ok_or("no unused root clearing address")?;
+    let anchor = Transaction {
+        salt: report.before(),
+        legs: vec![StepLeg { key: market, commitment: report.after(), moves: Moves::lamports(0), auth: Auth::Claimed }],
+        ..Transaction::default()
+    };
+    let group = Group { market, tx: anchor.digest(), receipt: report.after() };
+    let mut messages = Vec::new();
+    let mut keys = Vec::new();
+    let mut nonces = Vec::new();
+    for (i, claim) in claims.iter().enumerate() {
+        let Claim::Leg { vk, nonce, .. } = claim else { return Err("root payment is not a leg".into()) };
+        messages.push(group.said(inst, claims, i).ok_or("invalid or unbalanced root payment group")?);
+        keys.push(*vk);
+        nonces.push(*nonce);
+    }
+    Ok(Approval::Group { report, number, vk, anchor, nonces, messages, keys })
 }
 
 /// Recompute this quote from the local account snapshot before signing it.
 pub fn plan(
     env: &Env, e: &MarketsEnv, ledger: &Ledger, slot: u64, seq: u64, orders: &[Order], scale: u64, budget: usize,
 ) -> Result<Plan, String> {
-    if !(2..=MAX_ROOT_ORDERS).contains(&orders.len()) {
-        return Err("a funded batch takes 2 to 64 orders".into());
+    // Every order has a cash leg. The exact count also includes the goods
+    // reserved or received, and is checked after solving, before signing.
+    let max_orders = if env.proved { ORDERS.min(MAX_ROOT_ORDERS) } else { MAX_ROOT_ORDERS };
+    if !(2..=max_orders).contains(&orders.len()) {
+        return Err(format!("a funded batch takes 2 to {max_orders} orders"));
     }
     let book = &e.root_book;
     if book.cash() != note_asset(NATIVE) || book.assets().iter().copied().ne(e.goods.iter().map(|g| note_asset(g.asset))) {
@@ -186,30 +245,57 @@ pub fn plan(
     opening.fixed(&book.venue());
     opening.u64(slot);
     opening.u64(scale);
+    let shape = env.world.root_clearing.filter(|_| env.proved);
+    if env.proved && shape.is_none() { return Err("this network has no root clearing proof key".into()); }
+    if let Some(pin) = shape {
+        // Keep v1 bytes stable. Every new group also commits to its sequence
+        // and proof key through every payment transaction's salt.
+        opening.fixed(b"root-payments/v2");
+        opening.u64(seq);
+        opening.root(&pin);
+    }
+    let mut funding = Vec::new();
+    let mut accounts = BTreeSet::new();
+    let mut keys = BTreeSet::new();
     let mut signers = Vec::new();
     let mut rows = Vec::new();
     let mut used = BTreeSet::new();
     let mut total = 0;
     for o in orders {
-        let owner = decode_hex_exact("root signer", &o.signer_pubkey_hex)?;
+        let addresses = o.accounts(e)?;
+        let owner = if shape.is_some() {
+            if o.accounts_hex.is_empty() { return Err("root payments require one-time funding accounts".into()); }
+            let mut w = BinWriter::new();
+            for key in &addresses {
+                let v = vk_account(ledger, key)?;
+                if v.floor.is_some() || !accounts.insert(*key) || !keys.insert(v.vk) {
+                    return Err("distinct, plain root funding accounts and keys required".into());
+                }
+                w.root(key);
+            }
+            let id = digest50_framed(b"solana-squared.root-accounts/v1", &[&w.finish()]);
+            *id.first_chunk().expect("32 bytes")
+        } else {
+            let owner = decode_hex_exact("root signer", &o.signer_pubkey_hex)?;
+            if vk_account(ledger, &addresses[0])?.vk != wide(&vk_of(&VkDesc::Signer(owner))) {
+                return Err("another root trading key".into());
+            }
+            owner
+        };
         if signers.contains(&owner) {
             return Err("combine each signer's channels into one order".into());
         }
         let terms = book.escrow_terms(&o.lots).map_err(|err| format!("root book order: {err:?}"))?;
-        // Even a seller with no cash outlay signs a cash leg. It must
-        // already have a trading account on this network.
-        let v = vk_account(ledger, &holding(&owner, 0))?;
-        if v.vk != wide(&vk_of(&VkDesc::Signer(owner))) {
-            return Err("another root trading key".into());
-        }
-        if balance(ledger, &owner, NATIVE) < i128::from(terms.cash) {
+        let balance = |j: usize, asset| ledger.get(&addresses[j]).map_or(0, |a| net(&a.holds(), asset));
+        if balance(0, NATIVE) < i128::from(terms.cash) {
             return Err("insufficient root cash backing".into());
         }
-        for (g, &amount) in e.goods.iter().zip(&terms.goods) {
-            if balance(ledger, &owner, g.asset) < i128::from(amount) {
+        for (j, (g, &amount)) in e.goods.iter().zip(&terms.goods).enumerate() {
+            if balance(j + 1, g.asset) < i128::from(amount) {
                 return Err("insufficient root source-good backing".into());
             }
         }
+        funding.push(addresses);
         opening.fixed(&owner);
         opening.u64_slice(&o.lots);
         // One row per signer. These notes are the solver's accounting
@@ -252,18 +338,24 @@ pub fn plan(
                 return Err("root payee or asset changed".into());
             }
             let delta = signed(out.amount)? - signed(input)?;
-            if j != 0 && delta == 0 { continue; }
-            let key = holding(&row.owner, asset);
-            let vk = vk_of(&VkDesc::Signer(row.owner));
+            // A good with no reserve or payout needs no funding. A nonzero
+            // reserve that nets to zero still needs its owner's authorization.
+            if j != 0 && delta == 0 && (shape.is_none() || input == 0) { continue; }
+            let key = funding[i][j];
+            let vk = if shape.is_some() {
+                narrow(&vk_account(ledger, &key)?.vk).ok_or("root funding key")?
+            } else {
+                vk_of(&VkDesc::Signer(row.owner))
+            };
             let (before, nonce) = match ledger.get(&key) {
                 Some(Account::Vk(v)) if v.vk == wide(&vk) => (narrow(&v.commitment).ok_or("a root account commitment")?, v.nonce),
-                None if j != 0 && delta > 0 => {
+                None if shape.is_none() && j != 0 && delta > 0 => {
                     create.push((vk, asset));
                     (PLAIN, 0)
                 }
                 _ => return Err("wrong root asset account".into()),
             };
-            let moves = moves(asset, delta);
+            let moves = if delta == 0 { Moves::lamports(0) } else { moves(asset, delta) };
             legs.push(StepLeg { key, commitment: before, moves, auth: Auth::Claimed });
             statements.push((key, before, moves, vk, nonce));
             owners.push(i);
@@ -276,8 +368,12 @@ pub fn plan(
         }));
         transactions.push(t);
     }
-    let message = fill_message(&env.inst, &claims)?;
-    Ok(Plan { result, clearing, message, slot, transactions, owners, signers, create })
+    let roots = clearing.as_ref().map(|r| [r.before(), r.after()]);
+    let approval = match shape {
+        Some(shape) => approval(&env.inst, ledger, slot, shape, clearing.ok_or("no registered root schedule")?, &claims)?,
+        None => Approval::Signed { signers, create, message: fill_message(&env.inst, &claims)? },
+    };
+    Ok(Plan { result, clearing: roots, approval, slot, transactions, owners })
 }
 
 impl Plan {
@@ -295,7 +391,16 @@ impl Plan {
         }
         result["settled"] = json!(settled);
         result["slot"] = json!(dec(self.slot));
-        result["message_hex"] = json!(hex::encode(self.message));
+        match &self.approval {
+            Approval::Signed { message, .. } => result["message_hex"] = json!(hex::encode(message)),
+            Approval::Group { anchor, messages, nonces, .. } => {
+                result["proofMode"] = json!(ProofMode::L1Proof);
+                result["anchor"] = json!(hex::encode(address_of(&anchor.legs[0].key)));
+                result["messages"] = json!(messages.iter().zip(nonces).map(|(m, nonce)| json!({
+                    "message_hex": hex::encode(address_of(m)), "nonce": dec(*nonce),
+                })).collect::<Vec<_>>());
+            }
+        }
         let mut owners = self.owners.iter();
         result["legs"] = json!(self.transactions.iter().flat_map(|t| &t.legs).map(|l| {
             let i = *owners.next().expect("one signer per leg");
@@ -306,14 +411,40 @@ impl Plan {
     }
 
     pub(super) fn settle(self, work: &mut Work, signatures: &[String]) -> Result<RootBookClearingRecord, String> {
-        if signatures.len() != self.signers.len() { return Err("one signature per root order".into()); }
+        let (signers, create, message) = match self.approval {
+            Approval::Group { report, number, vk, anchor, messages, nonces, keys } => {
+                if signatures.len() != messages.len() { return Err("one signature per payment".into()); }
+                let mut proofs = Vec::new();
+                for (i, bytes) in signatures.iter().enumerate() {
+                    let sig = Signature::from_bytes(&crate::book::unhex("root payment", bytes)?).ok_or("root payment signature")?;
+                    if !panzk_zkvm::solana_squared::step::sig_ok(&keys[i], nonces[i], &messages[i], &sig) {
+                        return Err("bad root payment signature".into());
+                    }
+                    proofs.push(Proof::RootPayment(Box::new(sig)));
+                }
+                let mut proofs = proofs.into_iter();
+                // A fresh receipt has a distinct address. Its verifier key
+                // must exist in the same ledger before the create instruction.
+                if !work.batch.ledger().is_registered(&vk) {
+                    work.batch.register(vk).map_err(why)?;
+                }
+                work.batch.create(vk, None, report.before(), number).map_err(why)?;
+                for tx in self.transactions {
+                    work.run(&tx, proofs.by_ref().take(tx.legs.len()).collect())?;
+                }
+                work.run(&anchor, vec![Proof::RootClearing(Box::new(report))])?;
+                return Ok(self.result);
+            }
+            Approval::Signed { signers, create, message } => (signers, create, message),
+        };
+        if signatures.len() != signers.len() { return Err("one signature per root order".into()); }
         let count = u16::try_from(self.owners.len()).map_err(|_| "root fill length")?;
-        let signed = self.signers.iter().zip(signatures).map(|(&signer, s)| {
+        let signed = signers.iter().zip(signatures).map(|(&signer, s)| {
             let signature = decode_hex_exact("root signature", s)?;
-            if !signed_by(&signer, &self.message, &signature) { return Err("root fill signature".to_string()); }
+            if !signed_by(&signer, &message, &signature) { return Err("root fill signature".to_string()); }
             Ok(RootFill { count, signer, signature })
         }).collect::<Result<Vec<_>, String>>()?;
-        for (vk, number) in self.create {
+        for (vk, number) in create {
             work.batch.create(vk, None, PLAIN, number).map_err(why)?;
         }
         let mut owners = self.owners.into_iter();

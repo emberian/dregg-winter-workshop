@@ -302,11 +302,34 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
     v.batches = memo;
     let rights = super::rights::checked(solana, claims, proofs)?;
     let mut fill_end = 0;
+    let mut group_end = 0;
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         let shown = match (c, p) {
             (Claim::Stuck { .. }, Proof::Stuck(p)) => super::l1_claims::stuck_holds(world, of, c, p),
             (_, Proof::PolytopeSettle(release)) if !rights.contains_key(&i) => release.check(&of.instance(), &claims[i..], &proofs[i..]),
+            (_, Proof::RootPayment(_) | Proof::RootClearing(_)) => {
+                if rights.contains_key(&i) { return Err("a root clearing cannot move bearer rights".into()); }
+                if i >= group_end {
+                    let shape = world.root_clearing.ok_or("no registered root clearing")?;
+                    let n = proofs[i..].iter().take_while(|x| matches!(x, Proof::RootPayment(_))).count();
+                    let Some(Proof::RootClearing(report)) = proofs.get(i+n) else { return Err("missing clearing receipt".into()) };
+                    let signatures: Vec<_> = proofs[i..i+n].iter().filter_map(|p| match p {
+                        Proof::RootPayment(s) => Some((**s).clone()),
+                        _ => None,
+                    }).collect();
+                    let group = report.group(shape, &claims[i+n], n)?;
+                    report.check_registered()?;
+                    group.verify(&of.instance(), &claims[i..i+n], &signatures)?;
+                    let Claim::Leg { slot, .. } = &claims[i+n] else { return Err("missing clearing anchor".into()) };
+                    if claims[i..i+n].iter().any(|c| !matches!(c, Claim::Leg { slot: s, .. } if s == slot)) {
+                        return Err("clearing receipt in another slot".into());
+                    }
+                    group_end = i+n+1;
+                }
+                Ok(())
+            }
             (_, Proof::RootFill(fill)) => {
+                if world.root_clearing.is_some() { return Err("expected a group of proved root payments".into()); }
                 if rights.contains_key(&i) { return Err("a root fill cannot move bearer rights".into()); }
                 if i >= fill_end {
                     fill_end = i.checked_add(usize::from(fill.count)).filter(|&n| n <= claims.len()).ok_or("truncated root fill")?;

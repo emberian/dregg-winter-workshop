@@ -531,6 +531,10 @@ pub enum Proof {
     OwingPort(Box<step::OwingPort>),
     /// The signer accepts all accounts in one contiguous root-book settlement.
     RootFill(Box<super::blind_combinatorial::funded::RootFill>),
+    /// One of the signatures on a complete, proof-settled account clearing.
+    RootPayment(Box<step::Signature>),
+    /// Last in claim order, after every payment authorized for the receipt.
+    RootClearing(Box<super::blind_combinatorial::funded::ClearingReport>),
     Solana(Box<SolanaProof>),
     /// The authority of `desc` signs: a leg of a signature key, or a handover.
     Signed { desc: VkDesc, signature: [u8; 64] },
@@ -1576,6 +1580,8 @@ pub struct World {
     pub market: Option<Root>,
     /// Independently pinned descriptor digests for CLMM and taker-only orderbook, in that order.
     pub venue_shapes: Option<[Root; 2]>,
+    /// Descriptor of the public three-good clearing book, pinned by the receiver.
+    pub root_clearing: Option<Root>,
     /// The wallets' device keys.
     pub devices: DeviceKeys,
     /// The digest of the sealed key of the wallets' book, whose steps this receiver makes itself.

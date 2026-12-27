@@ -16,6 +16,7 @@
 //! * `verifier`: `verifier/<room>`, proofs on the last proof's wire in two rooms, whose descriptors the one verifier reads;
 //! * `legs`: `verifier/{cpmm,clmm,orderbook}`, market proofs in their rooms, which the same verifier reads;
 //! * `keys`: `verifier/keys.txt`, the hash of the names of the descriptors of a tree of proofs, which the root has as a constant;
+//! * `root-clearing`: the public allocation of the three-good account book, before authorizing the transfers;
 //! * `orders`: `verifier/orders`, the orders of a transaction on a market;
 //! * `root`: `solana_squared_l1/root`, a root as L1 checks it: a fold of one proof with its keys in its program. It reads `solana_squared_root.semstate`;
 //! * `root-key`: `solana_squared_l1/root/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `root` writes.
@@ -135,6 +136,12 @@ fn run() -> Result<(), Failed> {
                 write(&format!("last_proof/{family}"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;
             }
             "custody" => write("last_proof/custody", &mut || Ok(closed::custody_room::ROOM.last_wire_files(LastOpening::ROOM)?))?,
+            "root-clearing" => {
+                use panzk_zkvm::solana_squared::blind_combinatorial::funded;
+                write(&format!("verifier/{}", funded::ROOT_CLEARING), &mut || {
+                    funded::report_shape_files(&artifacts.join("private_defi")).map_err(Failed)
+                })?;
+            }
             "general-ladder" => {
                 use panzk_zkvm::solana_squared::venue_circuit::general;
                 write(&format!("verifier/{}", general::LADDER_SHAPE), &mut || Ok(general::ladder_shape_files()?))?;

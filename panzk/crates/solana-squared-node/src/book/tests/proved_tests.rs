@@ -461,3 +461,109 @@ fn fixed_venues_consume_each_order_once_and_roll_back_the_whole_trade() {
         assert_eq!(stock(&s), after);
     }
 }
+
+/// Cash and two goods, six payment signatures, one registered certificate.
+/// No party can replace the clearing or take just the payment it likes.
+#[test]
+fn funded_root_payments_and_certificate_close_as_one_group() {
+    use panzk_zkvm::solana_squared::step::account;
+    use crate::wire::{encode_claim_proof, decode_claim_proof};
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0,
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let mut m = generate_cluster_configs(&options).unwrap().manifest;
+    let cfg = m.genesis_markets.as_ref().unwrap();
+    let owners: Vec<_> = (1..=8).map(|i| Keys::new([i; 32])).collect();
+    let accounts: Vec<_> = owners.iter().map(|k| home_of(&k.vk(), None, &PLAIN, 0)).collect();
+    let mut genesis: Vec<_> = m.genesis_ledger().unwrap().accounts().map(|(&k, v)| (k, v.clone())).collect();
+    for (i, key) in owners.iter().enumerate() {
+        let mut a = account(&key.vk(), &PLAIN);
+        if i == 5 || i == 6 {
+            let Account::Vk(v) = &mut a else { unreachable!() };
+            v.port = vec![(NATIVE, 0), (cfg.goods[i - 5].asset, 100)];
+        }
+        genesis.push((accounts[i], a));
+    }
+    m.genesis_ledger_hex = hex::encode(Ledger::genesis(genesis, &[panzk_zkvm::solana_squared::note_box::note_box_vk()]).unwrap().to_snapshot_bytes());
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
+    t.batch(&[(address_of(&accounts[0]), 1_000_000)], vec![], &[]);
+    let mut bid = vec![0; 48];
+    let mut offer = bid.clone();
+    bid[0..2].copy_from_slice(&[2, 1]);
+    bid[8..10].copy_from_slice(&[3, 2]);
+    offer[4..6].copy_from_slice(&[1, 2]);
+    offer[12..14].copy_from_slice(&[4, 1]);
+    let addresses: Vec<_> = accounts.iter().map(|k| hex::encode(address_of(k))).collect();
+    let orders = json!([
+        {"accounts_hex": &addresses[..4], "lots": bid},
+        {"accounts_hex": &addresses[4..], "lots": offer},
+    ]);
+    let quote = |orders: Value| serde_json::from_value(json!({
+        "venue": "root_book_settle", "scale": 100, "search_budget": 4096, "orders": orders,
+    })).unwrap();
+    let too_many = Value::Array(vec![orders[0].clone(); 9]);
+    assert!(markets::quote(&t.member, &t.state, &quote(too_many)).unwrap_err().contains("2 to 8 orders"));
+    let mut duplicate = orders.clone();
+    duplicate[1]["accounts_hex"][0] = json!(addresses[0]);
+    assert!(markets::quote(&t.member, &t.state, &quote(duplicate)).is_err());
+    let q = markets::quote(&t.member, &t.state, &quote(orders.clone())).unwrap();
+    assert_eq!(q["proofMode"], "l1_proof");
+    let messages = q["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 6);
+    for (i, account) in [0, 4, 1, 5, 2, 6].into_iter().enumerate() {
+        assert_eq!(q["legs"][i]["account"], addresses[account]);
+    }
+    let signatures: Vec<_> = messages.iter().enumerate().map(|(i, message)| {
+        let who = addresses.iter().position(|key| q["legs"][i]["account"] == *key).unwrap();
+        let nonce = message["nonce"].as_str().unwrap().parse().unwrap();
+        let said = key_of(&decode_hex_exact("message", message["message_hex"].as_str().unwrap()).unwrap());
+        hex::encode(owners[who].sign(nonce, &said).unwrap().to_bytes())
+    }).collect();
+    let action = |s: &[String]| MempoolAction::Market { act: serde_json::from_value(json!({
+        "act": "root_book_settle", "orders": orders, "scale": 100, "search_budget": 4096, "signatures": s,
+    })).unwrap() };
+    let a = t.batch(&[], vec![action(&signatures)], &[]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    let claims = a.batch.claims();
+    assert_eq!(claims.len(), 7);
+    let Claim::Leg { vk, .. } = &claims[6] else { unreachable!() };
+    assert!(a.batch.ledger().is_registered(vk));
+    let proofs = a.proofs.iter().map(|p| decode_claim_proof(&encode_claim_proof(p).unwrap()).unwrap()).collect::<Vec<_>>();
+    assert!(matches!(proofs.last(), Some(Proof::RootClearing(_))));
+    let mut encoded = encode_claim_proof(proofs.last().unwrap()).unwrap();
+    assert!(decode_claim_proof(&encoded[..encoded.len() - 1]).is_none());
+    *encoded.last_mut().unwrap() ^= 1;
+    if let Some(forged) = decode_claim_proof(&encoded) {
+        let mut bad = proofs.clone();
+        *bad.last_mut().unwrap() = forged;
+        assert!(all_shown(&mut t.member, claims, &bad, None).is_err());
+        let shown = taken_in(&bad).collect::<Vec<_>>();
+        assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &shown, false).is_err());
+    }
+    all_shown(&mut t.member, claims, &proofs, None).unwrap();
+    assert!(OnL1::of(&t.member, claims, &proofs).unwrap().is_none());
+    for i in 0..proofs.len() {
+        let mut short = proofs.clone();
+        short.remove(i);
+        assert!(all_shown(&mut t.member, claims, &short, None).is_err());
+        let omitted = taken_in(&proofs).filter(|(j, _)| *j != i).collect::<Vec<_>>();
+        assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &omitted, false).is_err());
+    }
+    let mut swapped = proofs.clone();
+    swapped.swap(0, 1);
+    assert!(all_shown(&mut t.member, claims, &swapped, None).is_err());
+    let mut changed = a.tape.clone();
+    let Claim::Leg { commitment, .. } = &mut changed.claims[6] else { unreachable!() };
+    commitment[0] ^= 1;
+    let inside = taken_in(&proofs).collect::<Vec<_>>();
+    assert!(crate::core::prove_span(&changed, crate::core::SPAN_ROOM, &inside, false).is_err());
+    let span = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &inside, false).unwrap();
+    span.holds().unwrap();
+    assert!(span.claims.is_empty());
+    let replay = t.batch(&[], vec![action(&signatures)], &[]);
+    assert!(replay.results[0].is_err() && replay.batch.claims().is_empty());
+}

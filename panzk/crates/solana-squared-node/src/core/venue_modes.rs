@@ -112,6 +112,10 @@ impl ProofMode {
 
     pub(crate) const ROOT_BOOK: Self = CommitteeChecked;
 
+    pub(crate) fn root_book(env: &Env) -> Self {
+        if env.proved && env.world.root_clearing.is_some() { L1Proof } else { Self::ROOT_BOOK }
+    }
+
     // Cover.bands_sets is committed only after verification against the
     // position's coefficients, binding and posted amount in polytope_cover.
     // A Mosaic-keyed margin escrow on a `venues`-room proof vault discharges in L1 proof.
@@ -204,7 +208,7 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
         for k in m.venues.keys() {
             add("autopoieticVenue", address_of(k), CommitteeChecked);
         }
-        add("rootBook", e.root_book.venue(), ProofMode::ROOT_BOOK);
+        add("rootBook", e.root_book.venue(), ProofMode::root_book(env));
     }
     // Live Mosaic-keyed venue accounts settling directly inside the `venues` L1 proof room.
     if env.proved && env.venues {

@@ -85,8 +85,9 @@ pub const KEY_FILE: &str = "key.words";
 
 /// The files that folds, closings and roots are made with ([`Keys::read`], [`FoldBook::read_root`], and the shape of the proofs of a market's orders), in the directory of all programs.
 pub fn files() -> Vec<std::path::PathBuf> {
+    use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
-    SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK])
+    SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK, ROOT_CLEARING])
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
 }

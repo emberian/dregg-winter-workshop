@@ -1370,6 +1370,8 @@ const CHILD: u8 = 41;
 /// The tags of the leg of a pool whose proof a batch's proof takes in, and of the leg of one of its orders.
 const PROVED_POOL: u8 = 42;
 const ORDERED: u8 = 43;
+const ROOT_PAYMENT: u8 = 54;
+const ROOT_CLEARING: u8 = 55;
 const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
 const MOSAIC: u8 = 45;
@@ -1615,6 +1617,14 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
             w.u64(l.ret0);
             w.u64(l.fuel_out);
             w.bytes(&l.proof);
+        }
+        Proof::RootPayment(signature) => {
+            w.u8(ROOT_PAYMENT);
+            w.bytes(&signature.to_bytes());
+        }
+        Proof::RootClearing(report) => {
+            w.u8(ROOT_CLEARING);
+            w.u64_slice(report.to_words());
         }
         Proof::Ordered(f) => {
             w.u8(ORDERED);
@@ -2073,6 +2083,10 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             fuel_out: r.u64()?,
             proof: Arc::new(r.vec(MOST_SPAN)?),
         })),
+        ROOT_PAYMENT => Proof::RootPayment(Box::new(Signature::from_bytes(r.slice(1 << 16)?)?)),
+        ROOT_CLEARING => Proof::RootClearing(Box::new(
+            panzk_zkvm::solana_squared::blind_combinatorial::funded::ClearingReport::from_words(&r.u64_vec(1 << 15)?).ok()?,
+        )),
         ORDERED => Proof::Ordered(Box::new(read_ordered(r)?)),
         13 => {
             let (chain, message) = (r.fixed()?, r.vec(65_536)?);

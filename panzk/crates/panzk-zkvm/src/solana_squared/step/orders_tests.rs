@@ -83,3 +83,50 @@ fn owners_get_what_they_signed_for() {
     assert_eq!(with(13, 10), None, "past its last slot");
     assert_ne!(with(4, 7).unwrap().0, honest.0, "the commitment");
 }
+
+#[test]
+fn payments_require_the_whole_claim_block_and_anchor() {
+    let signers = [31, 32, 33, 34].map(|b| Keys::new([b; 32]));
+    let group = Group { tx: TX, market: [19; 4], receipt: [20; 4] };
+    let claims: Vec<_> = signers.iter().enumerate().map(|(i, k)| {
+        let n = if i % 2 == 0 { -9 } else { 9 };
+        let moves = if i < 2 { Moves::lamports(n * 80) } else { Moves { lamports: 0, asset: 7, amount: n } };
+        Claim::Leg { tx: [1 + i as u64 / 2; 4], key: [i as u64 + 1; 4], commitment: ZERO, moves,
+            before: ZERO, vk: k.vk(), nonce: 2, slot: 3 }
+    }).collect();
+    let signatures: Vec<_> = signers.iter().enumerate().map(|(i, k)| k.sign(2, &group.said(&INST, &claims, i).unwrap()).unwrap()).collect();
+    group.verify(&INST, &claims, &signatures).unwrap();
+    let heap = group.arena(&INST, &claims, &signatures).unwrap();
+    let exec = execute(&INST, &BEFORE, heap.clone()).unwrap();
+    assert_eq!(exec.statement.outs[10..], group.receipt);
+    let after = claims.iter().fold(BEFORE, |d, c| h(d, c.digest(&INST).unwrap()));
+    assert_eq!(exec.statement.settled_root, after);
+    // The cash transaction alone is balanced but nobody signed that prefix.
+    assert!(group.verify(&INST, &claims[..2], &signatures[..2]).is_err());
+    let short = group.arena(&INST, &claims[..2], &signatures[..2]).unwrap();
+    assert!(execute(&INST, &BEFORE, short).is_err());
+    let mut prefix = heap.clone();
+    prefix[11] = 2;
+    assert!(execute(&INST, &BEFORE, prefix).is_err());
+    // Bypass verification in Rust. Alter the anchor transaction, account,
+    // selector, group digest, receipt, or any field of the second payment.
+    for i in [0, 4, 8, 12, 16].into_iter().chain(44..68) {
+        let mut bad = heap.clone();
+        bad[i] ^= 1;
+        assert!(execute(&INST, &BEFORE, bad).is_err(), "changed heap word {i}");
+    }
+    let mut swapped = heap;
+    for i in 0..24 { swapped.swap(20+i, 44+i); }
+    assert!(execute(&INST, &BEFORE, swapped).is_err());
+    // Maximum group size (ORDERS = 8) must fit the padded room.
+    let full_signers: Vec<_> = (0..ORDERS).map(|i| Keys::new([50 + i as u8; 32])).collect();
+    let full_claims: Vec<_> = full_signers.iter().enumerate().map(|(i, k)| {
+        let n = if i % 2 == 0 { -5 } else { 5 };
+        let moves = if i < 2 { Moves::lamports(n * 80) } else { Moves { lamports: 0, asset: 7 + (i / 2) as u64, amount: n } };
+        Claim::Leg { tx: [10 + i as u64 / 2; 4], key: [100 + i as u64; 4], commitment: ZERO, moves,
+            before: ZERO, vk: k.vk(), nonce: 1, slot: 3 }
+    }).collect();
+    let full_sigs: Vec<_> = full_signers.iter().enumerate().map(|(i, k)| k.sign(1, &group.said(&INST, &full_claims, i).unwrap()).unwrap()).collect();
+    let full_exec = execute(&INST, &BEFORE, group.arena(&INST, &full_claims, &full_sigs).unwrap()).unwrap();
+    assert!(SemTileCounts::of(&full_exec).fits(room()), "{:?} vs {:?}", SemTileCounts::of(&full_exec), room());
+}

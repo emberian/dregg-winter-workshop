@@ -13,7 +13,7 @@ The book here checks the legs of all orders of one transaction on one market. It
 them to the chain after (as roots), for the instance; its outputs are how many orders, the transaction, the market's account, its asset, and the digest of the orders
 each with what it was paid, which is what a venue's proof has as its last output (`ProofFission`). Who holds both proofs compares the two.
 
-* `ordersBook_semantics`: an accepted run is of some orders, one or more, each of which `Filled.Good` holds, whose legs make the one chain of the other.
+* `ordersBook_semantics`: an accepted run opens the claims of signed orders or an entire co-signed payment group. The latter names the cleared receipt and uses asset zero.
 * `Filled.Good.takes`: what an owner is sure of: its key signed an order for this ledger, this market and this count of its account, and its leg moves no more than the order says: the
   amount for the least it takes or more, and the fee, or the fee alone.
 -/
@@ -176,6 +176,85 @@ def signedEndProg : SemM (W .u64) := do
   let ret ← consAllocW root.fromHashPtr c0.fromConsPtr
   pure ret.fromConsPtr
 
+/-- A funding account signs an immutable group of payments. Every signer
+names the same ordered list of actual leg claims, the anchor transaction,
+the account that clears, and its receipt. -/
+structure Payment where
+  key : Dg
+  com : Dg
+  vk : Dg
+  nonce : Word
+  slot : Word
+  cash : Word
+  asset : Word
+  amount : Word
+  tx : Dg
+
+def Payment.blocks (o : Payment) (inst market tx receipt group : Dg) : List Dg :=
+  [inst, market, tx, receipt, group, o.key, ⟨o.nonce, o.slot, 0#64, 0x3150524747535353#64⟩]
+
+def Payment.leg (o : Payment) (inst : Dg) : List Dg :=
+  legOf o.tx o.key o.com o.cash o.asset o.amount o.com o.vk inst o.nonce o.slot
+
+structure Payment.Good (H : Comp) (Q : Asked) (inst market tx receipt group : Dg) (o : Payment) : Prop where
+  place : o.nonce.toNat % 2 ^ keyDepth < legKeys
+  hashed : ChainIn H Q Dg.zero (o.blocks inst market tx receipt group)
+  signed : ∃ s path, SigOk H Q o.vk o.nonce.toNat (chain H (o.blocks inst market tx receipt group)) s path
+
+def paymentTarget (mem : Heap) := recAt mem 6#64
+def paymentReceipt (mem : Heap) := recAt mem 8#64
+
+/-- Region 5 carries two accumulators. The first continues from the batch
+prefix. The second starts at zero and must equal the signed digest before
+the last lane can return. Thus a prefix cannot stand for a complete block. -/
+def paymentProg : SemM (W .u64) := do
+  let p ← arg0W
+  let n ← arg1W
+  let acc : DW := dwAt 2
+  let inst : DW := dwAt 6
+  let localD : DW := dwAt 10
+  let cnt ← carryInW 12
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let two ← constW 2#64
+  let four ← constW 4#64
+  let six ← constW 6#64
+  let eight ← constW 8#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let tx ← readD zero
+  let market ← readD two
+  let target ← readD six
+  let receipt ← readD eight
+  let key ← readD p
+  let com ← readD (← addKW p 2#64)
+  let vk ← readD (← addKW p 4#64)
+  let u ← consReadW (← addKW p 6#64).toConsPtr
+  let d ← consReadW (← addKW p 7#64).toConsPtr
+  let v ← consReadW (← addKW p 8#64).toConsPtr
+  let w ← consReadW (← addKW p 9#64).toConsPtr
+  let payTx ← readD (← addKW p 10#64)
+  let tag ← constW 0x3150524747535353#64
+  let m ← chainM z [inst, market, tx, receipt, target, key, ⟨u.1, u.2, zero, tag⟩]
+  signedM m vk u.1 v.2 w.1 w.2 zero legKeys
+  let y ← chainM z [payTx, key, com, ⟨d.1, d.2, v.1, zero⟩, com, vk, inst, ⟨one, u.1, u.2, zero⟩]
+  let acc' ← hashD acc y
+  let group ← hashD localD y
+  let cnt' ← cnt +w one
+  let n' ← n -w one
+  let more ← neZeroW n'
+  let carry := fun (q : DW) => acc'.wires ++ inst.wires ++ q.wires ++ [cnt']
+  let r ← withGuard more (do
+    let five ← constW 5#64
+    let p' ← addKW p 12#64
+    callNextW five p' n' (carry group))
+  let done ← ~w more
+  let e ← withGuard done (do
+    sameD group target
+    callW four zero zero (carry receipt))
+  muxW more r e
+
+def paymentSrc : SemSrc := SemM.regionC 5 "ssq_payment" 1 13 paymentProg
+
 /-- `0`: carried are the chain of claims before, and the instance. -/
 def signedEntryProg : SemM (W .u64) := do
   let pre : DW := dwAt 2
@@ -184,7 +263,11 @@ def signedEntryProg : SemM (W .u64) := do
   let five ← constW 5#64
   let (p, n) ← consReadW five.toConsPtr
   let three ← constW 3#64
-  callW three p n (pre.wires ++ inst.wires ++ [zero, zero, zero, zero, zero])
+  let four ← constW 4#64
+  let (asset, _) ← consReadW four.toConsPtr
+  let ordinary ← neZeroW asset
+  let which ← muxW ordinary three five
+  callW which p n (pre.wires ++ inst.wires ++ [zero, zero, zero, zero, zero])
 
 def signedEntrySrc : SemSrc := SemM.regionC 0 "ssq_orders" 1 8 signedEntryProg
 def signedOrderSrc : SemSrc := SemM.regionC 3 "ssq_order" 1 13 signedOrderProg
@@ -195,7 +278,7 @@ def ordersBook : SemBook where
   name := "solana_squared_orders"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
-  srcs := [signedEntrySrc, climbSrc, sigSrc, signedOrderSrc, signedEndSrc]
+  srcs := [signedEntrySrc, climbSrc, sigSrc, signedOrderSrc, signedEndSrc, paymentSrc]
 
 /-- The instance; the count, the transaction, the market's account, its asset and the digest of the orders. -/
 def ordersAbi : StateAbi := ⟨4, 14⟩
@@ -213,12 +296,27 @@ def OrdersFrom (H : Comp) (Q : Asked) (mem : Heap) (inst acc fills : Dg) (cnt re
     ChainIn H Q acc (l.map fun o => chain H (o.leg (txAt mem) inst (assetAt mem))) ∧ ChainIn H Q fills (l.map Filled.slip) ∧
     OrdersEnd mem (chainFrom H acc (l.map fun o => chain H (o.leg (txAt mem) inst (assetAt mem)))) (chainFrom H fills (l.map Filled.slip)) (cnt + w64 l.length) ret
 
+def PaymentsFrom (H : Comp) (Q : Asked) (mem : Heap) (inst acc first : Dg) (cnt ret : Word) : Prop :=
+  ∃ l : List Payment, l ≠ [] ∧
+    (∀ o ∈ l, o.Good H Q inst (poolAt mem) (txAt mem) (paymentReceipt mem) (paymentTarget mem)) ∧
+    (∀ o ∈ l, ChainIn H Q Dg.zero (o.leg inst)) ∧
+    ChainIn H Q acc (l.map fun o => chain H (o.leg inst)) ∧
+    ChainIn H Q first (l.map fun o => chain H (o.leg inst)) ∧
+    chainFrom H first (l.map fun o => chain H (o.leg inst)) = paymentTarget mem ∧
+    OrdersEnd mem (chainFrom H acc (l.map fun o => chain H (o.leg inst))) (paymentReceipt mem) (cnt + w64 l.length) ret
+
+def EntryOrders (H : Comp) (Q : Asked) (mem : Heap) (inst pre : Dg) (ret : Word) : Prop :=
+  OrdersFrom H Q mem inst pre Dg.zero 0#64 ret ∨
+  (assetAt mem = 0#64 ∧ PaymentsFrom H Q mem inst pre Dg.zero 0#64 ret)
+
 def ordersContracts (H : Comp) (Q : Asked) : BookContracts ordersBook
-  | 0, mem, _, _, cs, ret => cs.length = 8 ∧ OrdersFrom H Q mem (dgAt cs 4) (dgAt cs 0) Dg.zero 0#64 ret
+  | 0, mem, _, _, cs, ret => cs.length = 8 ∧ EntryOrders H Q mem (dgAt cs 4) (dgAt cs 0) ret
   | 1, mem, a0, a1, cs, ret => stepContracts H Q 1 mem a0 a1 cs ret
   | 2, mem, a0, a1, cs, ret => stepContracts H Q 2 mem a0 a1 cs ret
   | 3, mem, _, _, cs, ret => cs.length = 13 ∧ OrdersFrom H Q mem (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (cs.getD 12 0#64) ret
-  | _ + 4, mem, _, _, cs, ret => cs.length = 13 ∧ OrdersEnd mem (dgAt cs 0) (dgAt cs 8) (cs.getD 12 0#64) ret
+  | 4, mem, _, _, cs, ret => cs.length = 13 ∧ OrdersEnd mem (dgAt cs 0) (dgAt cs 8) (cs.getD 12 0#64) ret
+
+  | _ + 5, mem, _, _, cs, ret => cs.length = 13 ∧ PaymentsFrom H Q mem (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (cs.getD 12 0#64) ret
 
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
@@ -236,7 +334,8 @@ theorem step_region_here {src : SemSrc} (id : src.regionId = 1 ∨ src.regionId 
     | 1, h => exact h
     | 2, h => exact h
     | 3, h => exact absurd (nine.symm.trans h.1) (by decide)
-    | _ + 4, h => exact absurd (nine.symm.trans h.1) (by decide)⟩
+    | 4, h => exact absurd (nine.symm.trans h.1) (by decide)
+    | _ + 5, h => exact absurd (nine.symm.trans h.1) (by decide)⟩
   rcases id with id | id <;> rw [id] at key ⊢ <;> exact key
 
 theorem signedEnd_region : RegionSatisfiesContract ordersBook sponge (ordersContracts H Q) signedEndSrc := by
@@ -293,7 +392,7 @@ theorem signedEntry_region : RegionSatisfiesContract ordersBook sponge (ordersCo
   have ha : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
   have hi : DW.v V (dwAt 6) = dgAt cs 4 := Dg.ext (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide))
   clear hvc
-  show SemBWP mem sponge _ V _ true _ es₁ signedEntryProg (fun r _ _ => cs.length = 8 ∧ OrdersFrom H Q mem (dgAt cs 4) (dgAt cs 0) Dg.zero 0#64 (V r.id))
+  show SemBWP mem sponge _ V _ true _ es₁ signedEntryProg (fun r _ _ => cs.length = 8 ∧ EntryOrders H Q mem (dgAt cs 4) (dgAt cs 0) (V r.id))
   rw [← ha, ← hi]
   unfold signedEntryProg
   dsimp only
@@ -301,6 +400,10 @@ theorem signedEntry_region : RegionSatisfiesContract ordersBook sponge (ordersCo
   bstep five h5
   bstep x e1
   bstep three h3
+  bstep four h4
+  bstep aa ha'
+  bstep ordinary ho
+  bstep which hw
   refine (bwp_callW (by wlt) (by wlt) (by wlt) ?_).weaken ?_
   · intro w hw
     simp only [DW.wires, dwAt, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hw
@@ -308,10 +411,17 @@ theorem signedEntry_region : RegionSatisfiesContract ordersBook sponge (ordersCo
   intro r _ _ _ ⟨_, _, c, _⟩
   have c := c rfl rfl
   dsimp only at c
-  rw [h3] at c
+  have asset' : V aa.1.id = assetAt mem := by rw [ha'.1]; show (mem (V four.id)).1 = _; rw [h4]; rfl
+  rw [hw, ho, maskOf_getLsbD_zero, asset', h3, h5] at c
+  by_cases az : assetAt mem = 0#64
+  · simp only [az, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ite_false] at c
+    have from_ : PaymentsFrom H Q mem (DW.v V (dwAt 6)) (DW.v V (dwAt 2)) (DW.v V ⟨zero, zero, zero, zero⟩) (V zero.id) (V r.id) := c.2
+    rw [dw0 h0, h0] at from_
+    exact ⟨hcs, .inr ⟨az, from_⟩⟩
+  rw [ite_eq_left (decide_eq_true az)] at c
   have c : OrdersFrom H Q mem (DW.v V (dwAt 6)) (DW.v V (dwAt 2)) (DW.v V ⟨zero, zero, zero, zero⟩) (V zero.id) (V r.id) := c.2
   rw [dw0 h0, h0] at c
-  exact ⟨hcs, c⟩
+  exact ⟨hcs, .inl c⟩
 
 set_option maxHeartbeats 4000000 in
 /-- **A lane of an order.** -/
@@ -465,6 +575,126 @@ theorem signedOrder_region (hs : IsComp H Q sponge) : RegionSatisfiesContract or
     rw [count]
     exact fin
 
+set_option maxHeartbeats 4000000 in
+theorem payment_region (hs : IsComp H Q sponge) : RegionSatisfiesContract ordersBook sponge (ordersContracts H Q) paymentSrc := by
+  apply regionSatisfiesContract_of_bwp
+  intro mem a0 a1 cs hcs V es₁ _ _ hvc
+  have ha : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
+  have hi : DW.v V (dwAt 6) = dgAt cs 4 := Dg.ext (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide))
+  have hf : DW.v V (dwAt 10) = dgAt cs 8 := Dg.ext (hvc 8 (by decide)) (hvc 9 (by decide)) (hvc 10 (by decide)) (hvc 11 (by decide))
+  have hc : V 14 = cs.getD 12 0#64 := hvc 12 (by decide)
+  clear hvc
+  show SemBWP mem sponge _ V _ true _ es₁ paymentProg (fun r _ _ => cs.length = 13 ∧ PaymentsFrom H Q mem (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (cs.getD 12 0#64) (V r.id))
+  rw [← ha, ← hi, ← hf, ← hc]
+  unfold paymentProg
+  dsimp only
+  bstep p hp
+  refine (SemBWP.of_semWP (wp_arg1W _ (by wlt))).step ?_
+  intro n _ _ _ ⟨_, _, _, _, hn⟩
+  refine (SemBWP.of_semWP (wp_carryInW _ _ (by wlt))).step ?_
+  intro cnt _ _ _ ⟨_, _, _, _, hcnt⟩
+  bstep zero h0
+  bstep one h1
+  bstep two h2
+  bstep four h4
+  bstep six h6
+  bstep eight h8
+  bfrag readD_bwp (by wlt) with tx itx
+  bfrag readD_bwp (by wlt) with market im
+  bfrag readD_bwp (by wlt) with target ig
+  bfrag readD_bwp (by wlt) with receipt ir
+  bfrag readD_bwp (by wlt) with key ik
+  bstep p₁ i1
+  bfrag readD_bwp (by wlt) with com ic
+  bstep p₂ i2
+  bfrag readD_bwp (by wlt) with vk iv
+  bstep p₃ i3
+  bstep u iu
+  bstep p₄ i4
+  bstep d id_
+  bstep p₅ i5
+  bstep v ix
+  bstep p₆ i6
+  bstep w iw
+  bstep p₇ i7
+  bfrag readD_bwp (by wlt) with payTx ip
+  bstep tag htag
+  have vz : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := dw0 h0
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with m q1
+  refine SemBWP.step (signedM_bwp (C := ordersContracts H Q) rfl rfl hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 (by decide)) ?_
+  intro _ _ _ _ ⟨_, q2⟩
+  obtain ⟨place, sg, path, sok⟩ := q2 rfl
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with y q3
+  bfrag hashD_bwp hs (by dlt) (by dlt) with acc' q4
+  bfrag hashD_bwp hs (by dlt) (by dlt) with grp q5
+  bstep cnt' q6
+  bstep n' q7
+  bstep more q8
+  have car : ∀ {N : Nat} {b : DW}, cnt'.id < N → acc'.Lt N → b.Lt N → 10 ≤ N →
+      ∀ x ∈ acc'.wires ++ DW.wires (dwAt 6) ++ b.wires ++ [cnt'], x.id < N := by
+    intro N b h₁ ⟨_, _, _, _⟩ ⟨_, _, _, _⟩ _ x hx
+    simp only [DW.wires, dwAt, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> omega
+  refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
+  bstep five t1
+  bstep p' t2
+  refine (bwp_callNextW (by wlt) (by wlt) (by wlt) (car (by wlt) (by dlt) (by dlt) (by omega))).weaken ?_
+  intro r _ _ _ ⟨_, _, t3, _⟩
+  bstep done t4
+  refine bwp_withGuard_bind (by wlt) fun g₂ _ _ _ _ => ?_
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, targetEq⟩
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) (car (by wlt) (by dlt) (by dlt) (by omega))).weaken ?_
+  intro e _ _ _ ⟨_, _, t5, _⟩
+  refine (SemBWP.of_semWP (wp_muxW (by wlt) (by wlt) (by wlt))).weaken ?_
+  intro ret _ _ _ ⟨_, _, _, t6⟩
+  refine ⟨hcs, ?_⟩
+  have tx' : tx.v V = txAt mem := by rw [itx, h0]; rfl
+  have market' : market.v V = poolAt mem := by rw [im, h2]; rfl
+  have target' : target.v V = paymentTarget mem := by rw [ig, h6]; rfl
+  have receipt' : receipt.v V = paymentReceipt mem := by rw [ir, h8]; rfl
+  let f : Payment := ⟨key.v V, com.v V, vk.v V, V u.1.id, V u.2.id, V d.1.id, V d.2.id, V v.1.id, payTx.v V⟩
+  simp only [List.map_cons, List.map_nil, vz, dwv, tx', market', target', receipt', htag, h0, h1] at q1 q3
+  have em : m.v V = chain H (f.blocks (DW.v V (dwAt 6)) (poolAt mem) (txAt mem) (paymentReceipt mem) (paymentTarget mem)) := q1.1
+  have ey : y.v V = chain H (f.leg (DW.v V (dwAt 6))) := q3.1
+  have good : f.Good H Q (DW.v V (dwAt 6)) (poolAt mem) (txAt mem) (paymentReceipt mem) (paymentTarget mem) :=
+    ⟨place, q1.2, sg, path, by rw [← em]; exact sok⟩
+  have hq : ChainIn H Q Dg.zero (f.leg (DW.v V (dwAt 6))) := q3.2
+  rw [ey] at q4 q5
+  rw [q8, maskOf_getLsbD_zero] at t6
+  have hcnt' : V cnt.id = V 14 := by assumption
+  by_cases last : V n'.id = 0#64
+  · have off : (V done.id).getLsbD 0 = true := by rw [t4, q8, maskOf_not_eq, maskOf_getLsbD_zero]; simp [last]
+    have t5 := t5 (by rw [off]; rfl) rfl
+    have tg := targetEq (by rw [off]; rfl)
+    dsimp only at t5
+    rw [h4] at t5
+    have fin : OrdersEnd mem (acc'.v V) (receipt.v V) (V cnt'.id) (V e.id) := t5.2
+    have er : V ret.id = V e.id := by rw [t6]; simp [last]
+    rw [er]
+    refine ⟨[f], by simp, fun x m => by rw [List.mem_singleton.1 m]; exact good,
+      fun x m => by rw [List.mem_singleton.1 m]; exact hq, ⟨q4.2, trivial⟩, ⟨q5.2, trivial⟩, ?_, ?_⟩
+    · rw [q5.1, target'] at tg
+      exact tg
+    · rw [q4.1, receipt', q6, h1, hcnt'] at fin
+      exact fin
+  · have on_ : (V more.id).getLsbD 0 = true := by rw [q8, maskOf_getLsbD_zero]; simp [last]
+    have t3 := t3 (by rw [on_]; rfl) rfl
+    dsimp only at t3
+    rw [t1] at t3
+    have rest : PaymentsFrom H Q mem (DW.v V (dwAt 6)) (acc'.v V) (grp.v V) (V cnt'.id) (V r.id) := t3.2
+    have er : V ret.id = V r.id := by rw [t6]; simp [last]
+    rw [er]
+    obtain ⟨l, _, all, legs, c1, c2, tg, fin⟩ := rest
+    rw [q4.1] at c1 fin
+    rw [q5.1] at c2 tg
+    refine ⟨f :: l, by simp, List.forall_mem_cons.2 ⟨good, all⟩, List.forall_mem_cons.2 ⟨hq, legs⟩, ⟨q4.2, c1⟩, ⟨q5.2, c2⟩, tg, ?_⟩
+    have count : V 14 + w64 (f :: l).length = V cnt'.id + w64 l.length := by
+      rw [q6, h1, hcnt', List.length_cons, Nat.add_comm l.length 1]
+      simp only [w64, BitVec.ofNat_add, BitVec.add_assoc]
+    rw [count]
+    exact fin
+
 /-! ## The book -/
 
 theorem ordersBook_anchors_ok : checkBookAnchors ordersBook 0 = true := by
@@ -473,12 +703,13 @@ theorem ordersBook_anchors_ok : checkBookAnchors ordersBook 0 = true := by
 theorem ordersBook_regions (hs : IsComp H Q sponge) : ∀ src ∈ ordersBook.srcs, RegionSatisfiesContract ordersBook sponge (ordersContracts H Q) src := by
   intro src m
   simp only [ordersBook, List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with rfl | rfl | rfl | rfl | rfl
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl
   · exact signedEntry_region
   · exact step_region_here (.inl (by decide +kernel)) (by decide +kernel) (climb_region hs)
   · exact step_region_here (.inr (by decide +kernel)) (by decide +kernel) (sig_region hs)
   · exact signedOrder_region hs
   · exact signedEnd_region
+  · exact payment_region hs
 
 /-- What a statement of the book says: `outs` are of some orders, one or more, on the account `pool` in the transaction `tx`, each good; and `post` is the chain `pre` with their
 legs. -/
@@ -487,14 +718,32 @@ def OrdersSaid (H : Comp) (Q : Asked) (inst pre post : Dg) (outs : List Word) : 
     ChainIn H Q pre (l.map fun o => chain H (o.leg tx inst asset)) ∧ post = chainFrom H pre (l.map fun o => chain H (o.leg tx inst asset)) ∧
     ChainIn H Q Dg.zero (l.map Filled.slip) ∧ outs = w64 l.length :: (tx.words ++ (pool.words ++ (asset :: (chain H (l.map Filled.slip)).words)))
 
+/-- Atomic block of exact account movements. Each owner signed the same digest
+of the same ordered claims. The market side of lane 16 must name its receipt. -/
+def PaymentsSaid (H : Comp) (Q : Asked) (inst pre post : Dg) (outs : List Word) : Prop :=
+  ∃ (tx market receipt : Dg) (l : List Payment), l ≠ [] ∧
+    (∀ o ∈ l, o.Good H Q inst market tx receipt (chain H (l.map fun p => chain H (p.leg inst)))) ∧
+    (∀ o ∈ l, ChainIn H Q Dg.zero (o.leg inst)) ∧
+    ChainIn H Q pre (l.map fun o => chain H (o.leg inst)) ∧
+    post = chainFrom H pre (l.map fun o => chain H (o.leg inst)) ∧
+    ChainIn H Q Dg.zero (l.map fun o => chain H (o.leg inst)) ∧
+    outs = w64 l.length :: (tx.words ++ (market.words ++ (0#64 :: receipt.words)))
+
+def Authorizations (H : Comp) (Q : Asked) (inst pre post : Dg) (outs : List Word) : Prop :=
+  OrdersSaid H Q inst pre post outs ∨ PaymentsSaid H Q inst pre post outs
+
 /-- **An accepted run of the book's semantics** from region `0` with status `0`: its public words say so (`OrdersSaid`). -/
 theorem ordersBook_semantics (hs : IsComp H Q sponge) (mem : Heap) (rec : SRec) (sem : BookSem ordersBook mem sponge rec) (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
-    OrdersSaid H Q (dgAt rec.carry 4) (dgAt rec.carry 0) (recAt mem (mem rec.ret).1) ((List.range 14).map (spineWord mem (mem rec.ret).2)) := by
-  obtain ⟨l, ne, good, legs, c1, c2, e1, e2⟩ :=
-    (prove_sembook_sound ordersBook 0 ordersBook_anchors_ok sponge (ordersContracts H Q) (ordersBook_regions hs) mem rec sem entry ok).2
-  refine ⟨txAt mem, poolAt mem, assetAt mem, l, ne, good, legs, c1, e1, c2, ?_⟩
-  rw [e2, BitVec.zero_add]
-  rfl
+    Authorizations H Q (dgAt rec.carry 4) (dgAt rec.carry 0) (recAt mem (mem rec.ret).1) ((List.range 14).map (spineWord mem (mem rec.ret).2)) := by
+  rcases (prove_sembook_sound ordersBook 0 ordersBook_anchors_ok sponge (ordersContracts H Q) (ordersBook_regions hs) mem rec sem entry ok).2 with ord | ⟨zero, group⟩
+  · obtain ⟨l, ne, good, legs, c1, c2, e1, e2⟩ := ord
+    refine .inl ⟨txAt mem, poolAt mem, assetAt mem, l, ne, good, legs, c1, e1, c2, ?_⟩
+    rw [e2, BitVec.zero_add]
+    rfl
+  · obtain ⟨l, ne, good, legs, c1, c2, target, e1, e2⟩ := group
+    rw [← target] at good
+    refine .inr ⟨txAt mem, poolAt mem, paymentReceipt mem, l, ne, good, legs, c1, e1, c2, ?_⟩
+    rw [e2, BitVec.zero_add, zero]
 
 /-- **What an owner is sure of.** Unfilled, its account loses the fee and nothing else. Filled, it loses the amount of what it gives and the fee, and has the least it takes or more of
 what it gets. The amounts are the signed words of its leg. -/
@@ -514,6 +763,6 @@ theorem Filled.Good.takes {inst pool : Dg} {asset : Word} {o : Filled} (g : o.Go
     · exact .inr ⟨e, by simp [Filled.lamports, h, e], by simp [Filled.tokens, h, e]⟩
     · exact .inl ⟨e, by simp [Filled.lamports, h, e], by simp [Filled.tokens, h, e]⟩
 
-#assert_std_axioms step_region_here signedEnd_region signedEntry_region signedOrder_region ordersBook_regions ordersBook_semantics Filled.Good.takes
+#assert_std_axioms step_region_here signedEnd_region signedEntry_region signedOrder_region payment_region ordersBook_regions ordersBook_semantics Filled.Good.takes
 
 end PanZk.Zkvm.SolanaSquared.Book

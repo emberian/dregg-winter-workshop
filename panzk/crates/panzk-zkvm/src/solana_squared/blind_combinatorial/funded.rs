@@ -181,6 +181,7 @@ impl super::RootSystemFlowBook {
 /// an order in Lean's BlindCombinatorialClearing.Shape. A single user can
 /// contribute to several of these orders. This certificate is separate
 /// from the owners' authorization of every payment in the batch.
+#[derive(Clone, Debug)]
 pub struct ClearingReport {
     public: Vec<u64>,
     states: usize,
@@ -280,12 +281,86 @@ impl ClearingReport {
     pub fn after(&self) -> Root {
         super::super::step::span::recursive::mosaic::commitment(&self.public[self.public.len() - self.states..])
     }
+    pub fn to_words(&self) -> &[u64] {
+        &self.public
+    }
+
+    pub fn from_words(words: &[u64]) -> Result<Self, String> {
+        if words.len() != 5695 {
+            return Err("expected the 48-tier statement and its two projections".into());
+        }
+        let report = Self { public: words.to_vec(), states: STATES };
+        report.check_registered()?;
+        Ok(report)
+    }
+
+    /// The full canonical SSQMOSVK1 digest is the account's terms.
+    pub fn key(&self, shape: Root) -> super::super::step::closing::ProvenKey {
+        use dsig_slab::mosaic_vk::MosaicVkArtifact;
+        static TERMS: std::sync::OnceLock<Root> = std::sync::OnceLock::new();
+        let terms = *TERMS.get_or_init(|| {
+            let circuit = super::LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../../artifacts/private_defi/root_clearing_48x3.slbc"))
+                .expect("registered clearing circuit");
+            let vk = MosaicVkArtifact::from_circuit(&circuit).vk;
+            std::array::from_fn(|i| u64::from_le_bytes(vk[8*i..8*i+8].try_into().unwrap()))
+        });
+        super::super::step::closing::ProvenKey { shapes: vec![shape], terms, asset: 0 }
+    }
+
+    pub fn group(&self, shape: Root, anchor: &Claim, count: usize) -> Result<super::super::step::orders::Group, String> {
+        let Claim::Leg { tx, key, before, commitment, moves, vk, nonce: 0, .. } = anchor else {
+            return Err("expected the initial clearing receipt".into());
+        };
+        if !(2..=super::super::step::orders::ORDERS).contains(&count)
+            || *before != self.before() || *commitment != self.after()
+            || *moves != Default::default() || *vk != self.key(shape).vk()
+        {
+            return Err("wrong root group or clearing receipt".into());
+        }
+        Ok(super::super::step::orders::Group { market: *key, tx: *tx, receipt: *commitment })
+    }
+
+    fn prove(
+        &self, book: &'static crate::sem_vm::SemVmProgram, count: usize, seed: [u8; 32],
+    ) -> Result<super::super::step::last_wire::LastWireProof, String> {
+        use super::super::step::last_wire::{LastOpening, LastWireProof};
+        use crate::sem_vm::{SemOutcome, SemTileCounts};
+        self.check_registered()?;
+        let mut w = self.public[..4683].to_vec();
+        // The first unused note word in the public-account schedule.
+        w[27] = count as u64;
+        w.push(0);
+        let pre = self.before();
+        let post = self.after();
+        let exec = book.execute_with_args(0, 0, 0, &self.key([0; 4]).terms, 1 << 32, pre, w)
+            .map_err(|e| format!("clearing book: {e:?}"))?;
+        let expected = [[count as u64, 0, 0].as_slice(), &post].concat();
+        if exec.statement.outcome != SemOutcome::Ok || exec.statement.settled_root != post || exec.statement.outs != expected {
+            return Err("the account book refused this clearing".into());
+        }
+        let counts = SemTileCounts::of(&exec);
+        LastWireProof::of(book, exec, LastOpening::ROOM, &counts, seed).map_err(|e| format!("clearing proof: {e:?}"))
+    }
+
+    pub fn proven(
+        &self, descriptor: &crate::verifier_machine::Descriptor, anchor: &Claim, count: usize, seed: [u8; 32],
+    ) -> Result<super::super::step::closing::ProvenLeg, String> {
+        use crate::sem_vm::SemVmProgram;
+        static PROGRAM: std::sync::OnceLock<SemVmProgram> = std::sync::OnceLock::new();
+        let shape = descriptor.digest();
+        self.group(shape, anchor, count)?;
+        let book = PROGRAM.get_or_init(|| SemVmProgram::from_lean_state_book_bytes(
+            include_bytes!("../../../artifacts/private_defi/root_clearing_48x3.semstate")).expect("the registered account clearing"));
+        let proof = self.prove(book, count, seed)?;
+        Ok(super::super::step::closing::ProvenLeg { key: self.key(shape), shape: descriptor.clone(), proof })
+    }
 }
 
+pub const ROOT_CLEARING: &str = "root_clearing_48x3";
 const STATES: usize = 506;
 
-#[cfg(test)]
-/// The standard market. A buyer hits the first sell tier in good zero.
+/// Real channel-tier schedule of the standard market for descriptor
+/// emission. A buyer hits the first sell tier in good zero.
 fn recording() -> Result<ClearingReport, String> {
     use super::BasisChannel;
     let mut channels = Vec::new();
@@ -312,11 +387,159 @@ fn recording() -> Result<ClearingReport, String> {
     book.report_slots(&slots, 100, &price, &fills)
 }
 
+pub fn report_shape_files(dir: &std::path::Path) -> Result<Vec<(&'static str, String)>, String> {
+    let read = |ext| std::fs::read(dir.join(format!("{ROOT_CLEARING}.{ext}"))).map_err(|e| format!("report {ext}: {e}"));
+    let state = crate::sem_vm::SemVmProgram::from_lean_state_book_bytes(&read("semstate")?).map_err(|e| format!("report book: {e:?}"))?;
+    let proof = recording()?.prove(Box::leak(Box::new(state)), 4, [0; 32])?;
+    proof.files().map_err(|e| format!("report descriptor: {e:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{BasisChannel, RatPrice, RootOrderSettlementOpening, RootSystemFlowBook};
     use crate::solana_squared::flow_curve::{FlowError, FlowKeyDeal};
     use dreggference_wire::pool5::DrgPool5Note;
+
+    /// Run the compact child on the actual circuit's witness, bypassing the
+    /// receiver for negative controls. The anchor only clears an aggregate.
+    #[test]
+    fn a_public_clearing_closes_only_its_registered_allocation() {
+        use super::ROOT_CLEARING;
+        use crate::sem_vm::{SemOutcome, SemTileCounts, SemVmProgram};
+        use crate::solana_squared::step::{
+            Auth, Batch, Ledger, Moves, StepLeg, Transaction, ZERO, account, chain,
+            closing::{self, Shown}, fold::Keys,
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts");
+        let dir = path.join("sem_vm/verifier");
+        let keys = Keys::read(&dir).unwrap();
+        let read = |ext| std::fs::read(path.join(format!("private_defi/{ROOT_CLEARING}.{ext}"))).unwrap();
+        let book = Box::leak(Box::new(SemVmProgram::from_lean_state_book_bytes(&read("semstate")).unwrap()));
+        let slbc = read("slbc");
+        let order = read("slrn");
+        let shape = closing::descriptor(&dir, ROOT_CLEARING).unwrap();
+
+        let report = super::recording().unwrap();
+        let program = report.key(shape.digest());
+        let vk = program.vk();
+        let (inst, key) = ([7; 4], [13; 4]);
+        let genesis = Ledger::genesis(vec![(key, account(&vk, &report.before()))], &[]).unwrap();
+        let mut b = Batch::new(inst, &genesis);
+        let leg = StepLeg { key, commitment: report.after(), moves: Moves::default(), auth: Auth::Claimed };
+        b.transaction(&Transaction { salt: [4; 4], legs: vec![leg], ..Transaction::default() }).unwrap();
+        let claim = b.claims()[0].clone();
+        let proof = report.proven(&shape, &claim, 4, [7; 32]).unwrap();
+        let (batch, _) = b.prove_child("small", [8; 32]).unwrap();
+        let close = closing::closing_book();
+        let e = close.run(&inst, &keys, &batch, &[Shown::Proven(&claim, &proof)]).unwrap();
+        assert!(SemTileCounts::of(&e).fits(&closing::room()));
+        assert_eq!(e.statement.outs[1..5], ZERO);
+        assert!(close.run(&inst, &keys, &batch, &[]).is_err());
+        let left = close.run(&inst, &keys, &batch, &[Shown::Left]).unwrap();
+        assert_eq!(left.statement.outs[1..5], chain(&batch.claims));
+        assert_ne!(left.statement.outs[1..5], ZERO);
+        // Closing-layer negative control: the clearing proof outputs zero gains
+        // and must be rejected if paired with a leg that moves any lamports.
+        let payer = crate::solana_squared::step::Keys::new([91; 32]);
+        let mv_genesis = Ledger::genesis(
+            vec![(key, account(&vk, &report.before())), ([14; 4], account(&payer.vk(), &ZERO))], &[]
+        ).unwrap();
+        let mut mv = Batch::new(inst, &mv_genesis);
+        mv.deposit([14; 4], 10).unwrap();
+        let mv_legs = vec![
+            StepLeg { key: [14; 4], commitment: ZERO, moves: Moves::lamports(-1), auth: Auth::Claimed },
+            StepLeg { key, commitment: report.after(), moves: Moves::lamports(1), auth: Auth::Claimed },
+        ];
+        mv.transaction(&Transaction { salt: [5; 4], legs: mv_legs, ..Transaction::default() }).unwrap();
+        let paid = mv.claims()[1].clone();
+        let (mv_batch, _) = mv.prove_child("small", [9; 32]).unwrap();
+        assert!(close.run(&inst, &keys, &mv_batch, &[Shown::Left, Shown::Proven(&paid, &proof)]).is_err());
+
+        let circuit = dsig_slab::LoadedSlabCircuit::from_slbc_bytes(&slbc).unwrap();
+        let mut w = circuit.run(&order, &report.public).unwrap();
+        w.resize(w.len().next_multiple_of(4), 0);
+        w[27] = 4;
+        let accepts = |w| book.execute_with_args(0, 0, 0, &program.terms, 1 << 32, report.before(), w)
+            .is_ok_and(|e| e.statement.outcome == SemOutcome::Ok);
+        assert!(accepts(w.clone()));
+        // Make no use of check_witness or of a Rust post-state comparison.
+        // A single altered fill unbalances good zero. Two changed together
+        // conserve the good but leave a strictly profitable sell unfilled.
+        let first = 12 + 5*3 + 8*48*4;
+        let buy = first + 1;
+        let sell = first + 4*65 + 1;
+        for indices in [vec![buy], vec![buy, sell], vec![2], vec![16], vec![first], vec![first + 43]] {
+            let mut bad = w.clone();
+            for i in &indices { bad[*i] ^= 1; }
+            assert!(!accepts(bad), "changed {indices:?}");
+        }
+    }
+
+    /// Cash and goods move in distinct transactions. The account holders
+    /// authorize the exact *pair* of transactions and a particular receipt.
+    #[test]
+    fn signed_cash_and_goods_close_as_one_block_or_not_at_all() {
+        use super::{ROOT_CLEARING, recording};
+        use crate::solana_squared::{
+            Account, NATIVE, evidence::{Proof, StepChain, World},
+            step::{Auth, Batch, Keys, Ledger, Moves, StepLeg, Transaction, ZERO, account,
+                claims::stripped, closing::{self, OrdersLegs, Shown}, fold, span::recursive::Discharge},
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm/verifier");
+        let keys = fold::Keys::read(&dir).unwrap();
+        let desc = closing::descriptor(&dir, ROOT_CLEARING).unwrap();
+        let report = recording().unwrap();
+        let anchor = [5; 4];
+        let vk = report.key(desc.digest()).vk();
+        let signers = [61, 62, 63, 64].map(|n| Keys::new([n; 32]));
+        let of = StepChain { id: [17; 50], profile: dsig_binfield::BinZkProfile::Everyday80, solana: None, floors: None };
+        let inst = of.instance();
+        let accounts = [[1; 4], [2; 4], [3; 4], [4; 4]];
+        let mut initial = vec![(anchor, account(&vk, &report.before()))];
+        for i in 0..4 {
+            let mut a = account(&signers[i].vk(), &ZERO);
+            if let Account::Vk(v) = &mut a {
+                if i == 2 { v.port = vec![(NATIVE, 0), (9001, 9)]; }
+            }
+            initial.push((accounts[i], a));
+        }
+        let mut b = Batch::new(inst, &Ledger::genesis(initial, &[]).unwrap());
+        let cash = (9 * report.public[16] / report.public[2]) as i64;
+        assert_eq!(cash, 720);
+        b.deposit(accounts[0], cash as u64).unwrap();
+        let pay = |i: usize, moves| StepLeg { key: accounts[i], commitment: ZERO, moves, auth: Auth::Claimed };
+        b.transaction(&Transaction { salt: [10; 4], legs: vec![pay(0, Moves::lamports(-cash)), pay(1, Moves::lamports(cash))], ..Default::default() }).unwrap();
+        let goods = |amount| Moves { lamports: 0, asset: 9001, amount };
+        b.transaction(&Transaction { salt: [11; 4], legs: vec![pay(2, goods(-9)), pay(3, goods(9))], ..Default::default() }).unwrap();
+        let anchor_leg = StepLeg { key: anchor, commitment: report.after(), moves: Moves::default(), auth: Auth::Claimed };
+        b.transaction(&Transaction { salt: [12; 4], legs: vec![anchor_leg], ..Default::default() }).unwrap();
+        let (last, payments) = b.claims().split_last().unwrap();
+        let group = report.group(desc.digest(), last, payments.len()).unwrap();
+        let sigs: Vec<_> = signers.iter().enumerate().map(|(i, k)| k.sign(0, &group.said(&inst, payments, i).unwrap()).unwrap()).collect();
+        let mut proofs: Vec<_> = sigs.iter().cloned().map(|s| Proof::RootPayment(Box::new(s))).collect();
+        proofs.push(Proof::RootClearing(Box::new(report.clone())));
+        let world = World { root_clearing: Some(desc.digest()), ..World::default() };
+        assert!(stripped(&world, &of, b.claims(), &proofs).unwrap().is_empty());
+        assert!(stripped(&World::default(), &of, b.claims(), &proofs).is_err());
+        assert!(stripped(&world, &of, payments, &proofs[..4]).is_err());
+        let cash_only = [&payments[..2], std::slice::from_ref(last)].concat();
+        let short = [&proofs[..2], &proofs[4..]].concat();
+        assert!(stripped(&world, &of, &cash_only, &short).is_err());
+        assert!(group.prove(&inst, &ZERO, &payments[..2], &sigs[..2], [4; 32]).is_err());
+        let signed = OrdersLegs { shape: keys.orders().clone(), proof: group.prove(&inst, &ZERO, payments, &sigs, [4; 32]).unwrap() };
+        let clearing = report.proven(&desc, last, payments.len(), [5; 32]).unwrap();
+        let tape = b.proving_tape();
+        assert!(tape.prove_closed_child("open", &keys, &[Discharge::Program(&clearing)], || panic!("no user authorizations")).is_err());
+        let batch = tape.prove_child("open", [7; 32]).unwrap();
+        let close = closing::closing_book();
+        let take = |leg| close.run(&inst, &keys, &batch, &[Shown::Traded(&signed, last, leg)]);
+        let e = take(&clearing).unwrap();
+        assert_eq!(e.statement.outs[1..5], ZERO);
+        assert!(crate::sem_vm::SemTileCounts::of(&e).fits(&closing::room()));
+        // A valid proof of the same clearing, for two payers instead of four.
+        let other = report.proven(&desc, last, 2, [6; 32]).unwrap();
+        assert!(take(&other).is_err());
+    }
 
     #[test]
     fn account_report_checks_the_price_fills_and_both_projections() {

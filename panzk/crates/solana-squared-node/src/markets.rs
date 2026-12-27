@@ -114,6 +114,8 @@ pub struct MarketsConfig {
     /// ClosingBook descriptors in concentrated pool, house book order.
     #[serde(default, with = "proved::shapes", skip_serializing_if = "Option::is_none")]
     pub proof_shapes: Option<[Root; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_clearing_hex: Option<String>,
     /// Only a disposable rich rehearsal locks test tokens for a founding LP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cohort_mint_hex: Option<String>,
@@ -159,6 +161,7 @@ impl MarketsConfig {
         let at = |n: u8| hex::encode([n; 32]);
         MarketsConfig {
             proof_shapes: None,
+            root_clearing_hex: None,
             cohort_mint_hex: None,
             clmm_address_hex: at(0xd1),
             book_address_hex: at(0xd2),
@@ -1034,7 +1037,7 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
         // that has no form would be the last.
         Proof::Solana(_) | Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::Instance(_) | Proof::Step(_) | Proof::Floor { .. } | Proof::PqSigned { .. } | Proof::PqStripped { .. }
         | Proof::WalletAuthority(_) | Proof::GuardedWallet(_) | Proof::WalletBook(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
-        | Proof::Shielded(_) | Proof::HidingShielded(_) | Proof::NoteBox(_) | Proof::ReverseOrder(_) | Proof::Collection(_) | Proof::PrivateStep(_) | Proof::Child(_) | Proof::ProvedPool(_) | Proof::Ordered(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_) | Proof::KernelFloor(_) | Proof::Mosaic(_) | Proof::Proven(_)
+        | Proof::Shielded(_) | Proof::HidingShielded(_) | Proof::NoteBox(_) | Proof::ReverseOrder(_) | Proof::Collection(_) | Proof::PrivateStep(_) | Proof::Child(_) | Proof::ProvedPool(_) | Proof::Ordered(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_) | Proof::KernelFloor(_) | Proof::Mosaic(_) | Proof::Proven(_) | Proof::RootPayment(_) | Proof::RootClearing(_)
         | Proof::EvmAccount(_) | Proof::AgileFirst(_) | Proof::Agile(_) | Proof::Stuck(_) => return false,
     }
     w.bytes(&b.finish());
@@ -1233,9 +1236,8 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
         | MarketAct::DarkLadderTapOut { owner_key, .. }
         | MarketAct::DarkLadderSweep { owner_key, .. } => vec![*owner_key],
         MarketAct::Claims { of } => claims::touches(of),
-        MarketAct::RootBookSettle { orders, .. } => orders.iter().filter_map(|o| signer(&o.signer_pubkey_hex))
-            .flat_map(|s| std::iter::once(holding(&s, 0)).chain(env.markets.iter().flat_map(|e| &e.goods).map(move |g| holding(&s, g.asset))))
-            .collect(),
+        MarketAct::RootBookSettle { orders, .. } => env.markets.iter()
+            .flat_map(|e| orders.iter().filter_map(|o| o.accounts(e).ok()).flatten()).collect(),
         MarketAct::BurnRange { .. } | MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } => vec![],
         MarketAct::Basket { signer_pubkey_hex: s, sell, basket, .. } => {
             let goods = env.markets.as_ref().and_then(|m| m.goods.get(usize::from(basket[0])..=usize::from(basket[1]))).unwrap_or_default();
@@ -2074,8 +2076,10 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         },
         "polytopeCovers": m.polytope_covers.iter().map(|c| c.view(env, &state.ledger)).collect::<Vec<_>>(),
         "rootBook": {
-            "proofMode": ProofMode::ROOT_BOOK,
+            "proofMode": ProofMode::root_book(env),
             "l1Proved": env.proved,
+            "enabled": !env.proved || env.world.root_clearing.is_some(),
+            "maxPaymentLegs": (env.proved && env.world.root_clearing.is_some()).then_some(panzk_zkvm::solana_squared::step::orders::ORDERS),
             "venue": hex::encode(e.root_book.venue()),
             "cash": hex::encode(e.root_book.cash()),
             "assets": e.root_book.assets().iter().map(hex::encode).collect::<Vec<_>>(),
@@ -2086,7 +2090,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             })).collect::<Vec<_>>(),
             "tiers": e.root_book.tiers(),
             "lastClear": m.root_last.as_ref().map(|r| json!({
-                "indicative": false, "proofMode": ProofMode::ROOT_BOOK, "l1Proved": env.proved,
+                "indicative": false, "proofMode": ProofMode::root_book(env), "l1Proved": env.proved,
                 "seq": dec(r.seq),
                 "orders": r.orders,
                 "pricesNum": r.prices_num.iter().map(|n| dec(*n)).collect::<Vec<_>>(),

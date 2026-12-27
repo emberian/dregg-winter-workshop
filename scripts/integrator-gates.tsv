@@ -1114,7 +1114,7 @@ ssq-roots	solana-squared-node	lib	-	core::roots:: till:: prover_market::	light	-
 ssq-roots	solana-squared-node	lib	-	till::tests::competing_settlements_follow_confirmed_boundaries	light	-	--exact
 confidential-journey	solana-squared-node	lib	-	journey::tests::	light	-	-
 ssq-roots	solana-squared-node	test:multi_node_e2e	-	roots::	heavy	GATE_GB=28	--nocapture --test-threads=1
-closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::orders::tests::owners_get_what_they_signed_for	light	-	-
+closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::orders::tests::	light	-	-
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_markets_leg_closes_with_its_proof solana_squared::step::closing::tests::an_order_closes_with_the_market_that_filled_it solana_squared::step::closing::tests::a_proof_that_names_no_place_shows_no_leg_that_needs_one	light	-	--nocapture
 ledgers-inside	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_ledger_inside_closes_with_its_proof	heavy	-	--nocapture
 ledgers-inside	panzk-zkvm	lib	-	solana_squared::step::closing::tests::ledgers_inside_ledgers_are_one_proof	heavy	-	--nocapture

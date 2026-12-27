@@ -1621,7 +1621,7 @@ def BoundBy (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (S : 
 
 /-- What the statement `S` of the orders' book says, by its words. -/
 def OrdersSay (H : Comp) (Q : Asked) (S : Nat → Word) : Prop :=
-  OrdersSaid H Q (dgS S (nameWords + instAt)) (dgS S (nameWords + preAt)) (dgS S (nameWords + settledAt)) ((List.range 14).map fun i => S (nameWords + (outsAt + i)))
+  Authorizations H Q (dgS S (nameWords + instAt)) (dgS S (nameWords + preAt)) (dgS S (nameWords + settledAt)) ((List.range 14).map fun i => S (nameWords + (outsAt + i)))
 
 /-- The words of a statement as its out record has them after the name: the root before, the one that the run ends at, what the run is of (`inst`), and the outputs. -/
 def statementAt (inst pre post : Dg) (outs : List Word) (i : Nat) : Word :=
@@ -1655,10 +1655,20 @@ def Ordered (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst
     ProvenBy H Q Says S mk mb mc m0 a m1 ∧ S (nameWords + outsAt) = w64 all.length ∧ dgS S (nameWords + (outsAt + 3)) = chain H (all.map Filled.slip) ∧
     ChainIn H Q Dg.zero (all.map Filled.slip)
 
+/-- A payment is authorized for this exact leg, including the transaction,
+and for the whole block containing it. The paired market proof names the
+same receipt. Its asset is zero, distinct from all token orders. -/
+def Grouped (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst tx vk key before com : Dg) (d0 a d1 nonce slot : Word) : Prop :=
+  ∃ (o : Payment) (all : List Payment) (market anchor receipt : Dg) (S : Nat → Word) (mk mb mc : Dg) (m0 m1 : Word),
+    o ∈ all ∧ o.Good H Q inst market anchor receipt (chain H (all.map fun p => chain H (p.leg inst))) ∧
+    (vk = o.vk ∧ key = o.key ∧ before = o.com ∧ com = o.com ∧ d0 = o.cash ∧ a = o.asset ∧ d1 = o.amount ∧ nonce = o.nonce ∧ slot = o.slot ∧ tx = o.tx) ∧
+    ProvenBy H Q Says S mk mb mc m0 0#64 m1 ∧ S (nameWords + outsAt) = w64 all.length ∧
+    dgS S (nameWords + (outsAt + 3)) = receipt ∧ ChainIn H Q Dg.zero (all.map fun p => chain H (p.leg inst))
+
 /-- A leg that is shown: by a proof, as an order that a market filled, or by a proof that says where it is. -/
 def Proven (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst tx vk key before com : Dg) (d0 a d1 nonce slot : Word) : Prop :=
   (∃ S, ProvenBy H Q Says S vk before com d0 a d1) ∨ Ordered H Q Says inst vk key before com d0 a d1 nonce slot ∨
-    ∃ S, BoundBy H Q Says S inst tx vk key before com d0 a d1 nonce slot
+    (∃ S, BoundBy H Q Says S inst tx vk key before com d0 a d1 nonce slot) ∨ Grouped H Q Says inst tx vk key before com d0 a d1 nonce slot
 
 /-- The claim `y` is a leg that is `Proven`. -/
 def Shown_ (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst y : Dg) : Prop :=
@@ -1670,7 +1680,7 @@ theorem ByProof.shown {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop
   rcases h with ⟨tx, key, a, nonce, slot, S, com, d0, d1, before, l, terms, base, name, e, h₁, h₂, h₃, m, c, rfl, g⟩ |
     ⟨tx, key, a, nonce, slot, S, ⟨com, d0, d1, before, l, terms, base, name, e, h₁, h₂, h₃, m, c, rfl, g⟩, w⟩
   · exact ⟨tx, key, com, d0, a, d1, before, _, nonce, slot, e, h₁, .inl ⟨_, l, terms, name, rfl, h₂, h₃, m, sound base name c, g⟩⟩
-  · exact ⟨tx, key, com, d0, a, d1, before, _, nonce, slot, e, h₁, .inr (.inr ⟨_, l, terms, name, rfl, h₂, h₃, m, sound base name c, g, w⟩)⟩
+  · exact ⟨tx, key, com, d0, a, d1, before, _, nonce, slot, e, h₁, .inr (.inr (.inl ⟨_, l, terms, name, rfl, h₂, h₃, m, sound base name c, g, w⟩))⟩
 
 /-- **A stretch of claims that two proofs show is of legs that are shown**: the orders' and the market's. `signed`: what a proof under the third of the keys `ns` states is that orders were signed. -/
 theorem Traded.shown (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap} (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
@@ -1678,27 +1688,51 @@ theorem Traded.shown (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) →
     ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, Shown_ H Q Says inst y := by
   obtain ⟨ns', name, base, mid, y, tx, key, a, nonce, slot, count, slips, S, en, hns', m, chk, st, leg, hcount, hslips, q, ex⟩ := h
   obtain rfl : ns' = ns := chain_eq nb hns' hns en
-  obtain ⟨tx', market, asset, l, _, good, legs, c1, e1, c2, outs⟩ := signed name m _ (sound base name chk)
-  rw [st.inst] at good legs c1 e1
-  rw [st.acc] at c1 e1
-  rw [st.mid] at e1
-  simp only [List.range, List.range.loop, List.map_cons, List.map_nil, Dg.words, List.cons_append, List.nil_append, List.cons.injEq, and_true] at outs
-  obtain ⟨o0, t0, t1, t2, t3, m0, m1, m2, m3, as, s0, s1, s2, s3⟩ := outs
-  have etx : tx = tx' := st.tx.symm.trans (Dg.ext t0 t1 t2 t3)
-  have ekey : key = market := st.market.symm.trans (Dg.ext m0 m1 m2 m3)
-  have ea : a = asset := st.asset.symm.trans as
-  have eslips : slips = chain H (l.map Filled.slip) := st.slips.symm.trans (Dg.ext s0 s1 s2 s3)
-  have ecount : count = w64 l.length := st.count.symm.trans o0
-  subst etx ekey ea
-  have by_ : ByProof H Q C mem inst y := .inl ⟨_, _, _, _, _, _, leg⟩
-  obtain ⟨com, d0, d1, before, names, terms, base', name', _, _, k₂, k₃, m', c', rfl, g⟩ := leg
-  refine ⟨(l.map fun o => chain H (o.leg tx inst a)) ++ [y], ChainIn.append.2 ⟨c1, by rw [← e1]; exact ⟨q, trivial⟩⟩, by rw [chainFrom_append, ← e1]; exact ex.symm, fun z hz => ?_⟩
-  rcases List.mem_append.1 hz with hz | hz
-  · obtain ⟨o, ho, rfl⟩ := List.mem_map.1 hz
-    exact ⟨tx, o.key, o.com, o.lamports, a, o.tokens, o.com, o.vk, o.nonce, o.slot, rfl, legs o ho, .inr (.inl ⟨o, l, key, _, _, before, com, d0, d1, ho, good o ho,
-      ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, ⟨names, terms, name', rfl, k₂, k₃, m', sound base' name' c', g⟩, hcount.trans ecount, hslips.trans eslips, c2⟩)⟩
-  · rw [List.mem_singleton.1 hz]
-    exact by_.shown sound
+  rcases signed name m _ (sound base name chk) with conventional | payments
+  · obtain ⟨tx', market, asset, l, _, good, legs, c1, e1, c2, outs⟩ := conventional
+    rw [st.inst] at good legs c1 e1
+    rw [st.acc] at c1 e1
+    rw [st.mid] at e1
+    simp only [List.range, List.range.loop, List.map_cons, List.map_nil, Dg.words, List.cons_append, List.nil_append, List.cons.injEq, and_true] at outs
+    obtain ⟨o0, t0, t1, t2, t3, m0, m1, m2, m3, as, s0, s1, s2, s3⟩ := outs
+    have etx : tx = tx' := st.tx.symm.trans (Dg.ext t0 t1 t2 t3)
+    have ekey : key = market := st.market.symm.trans (Dg.ext m0 m1 m2 m3)
+    have ea : a = asset := st.asset.symm.trans as
+    have eslips : slips = chain H (l.map Filled.slip) := st.slips.symm.trans (Dg.ext s0 s1 s2 s3)
+    have ecount : count = w64 l.length := st.count.symm.trans o0
+    subst etx ekey ea
+    have by_ : ByProof H Q C mem inst y := .inl ⟨_, _, _, _, _, _, leg⟩
+    obtain ⟨com, d0, d1, before, names, terms, base', name', _, _, k₂, k₃, m', c', rfl, g⟩ := leg
+    refine ⟨(l.map fun o => chain H (o.leg tx inst a)) ++ [y], ChainIn.append.2 ⟨c1, by rw [← e1]; exact ⟨q, trivial⟩⟩, by rw [chainFrom_append, ← e1]; exact ex.symm, fun z hz => ?_⟩
+    rcases List.mem_append.1 hz with hz | hz
+    · obtain ⟨o, ho, rfl⟩ := List.mem_map.1 hz
+      exact ⟨tx, o.key, o.com, o.lamports, a, o.tokens, o.com, o.vk, o.nonce, o.slot, rfl, legs o ho, .inr (.inl ⟨o, l, key, _, _, before, com, d0, d1, ho, good o ho,
+        ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, ⟨names, terms, name', rfl, k₂, k₃, m', sound base' name' c', g⟩, hcount.trans ecount, hslips.trans eslips, c2⟩)⟩
+    · rw [List.mem_singleton.1 hz]
+      exact by_.shown sound
+  · obtain ⟨tx', market, receipt, l, _, good, legs, c1, e1, c2, outs⟩ := payments
+    rw [st.inst] at good legs c1 e1 c2
+    rw [st.acc] at c1 e1
+    rw [st.mid] at e1
+    simp only [List.range, List.range.loop, List.map_cons, List.map_nil, Dg.words, List.cons_append, List.nil_append, List.cons.injEq, and_true] at outs
+    obtain ⟨o0, t0, t1, t2, t3, m0, m1, m2, m3, az, s0, s1, s2, s3⟩ := outs
+    have etx : tx = tx' := st.tx.symm.trans (Dg.ext t0 t1 t2 t3)
+    have ekey : key = market := st.market.symm.trans (Dg.ext m0 m1 m2 m3)
+    have ea : a = 0#64 := st.asset.symm.trans az
+    have eslips : slips = receipt := st.slips.symm.trans (Dg.ext s0 s1 s2 s3)
+    have ecount : count = w64 l.length := st.count.symm.trans o0
+    subst tx' market a
+    have by_ : ByProof H Q C mem inst y := .inl ⟨_, _, _, _, _, _, leg⟩
+    obtain ⟨com, d0, d1, before, names, terms, base', name', _, _, k₂, k₃, m', c', rfl, g⟩ := leg
+    refine ⟨(l.map fun o => chain H (o.leg inst)) ++ [y], ChainIn.append.2 ⟨c1, by rw [← e1]; exact ⟨q, trivial⟩⟩, by rw [chainFrom_append, ← e1]; exact ex.symm, fun z hz => ?_⟩
+    rcases List.mem_append.1 hz with hz | hz
+    · obtain ⟨o, ho, rfl⟩ := List.mem_map.1 hz
+      exact ⟨o.tx, o.key, o.com, o.cash, o.asset, o.amount, o.com, o.vk, o.nonce, o.slot, rfl, legs o ho,
+        .inr (.inr (.inr ⟨o, l, key, tx, receipt, _, _, before, com, d0, d1, ho, good o ho,
+          ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, ⟨names, terms, name', rfl, k₂, k₃, m', sound base' name' c', g⟩,
+          hcount.trans ecount, hslips.trans eslips, c2⟩))⟩
+    · rw [List.mem_singleton.1 hz]
+      exact by_.shown sound
 
 /-- The verifiers take a leg that is `Proven`. -/
 def TakesProofs {E : Type} (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (be : Backend E) (inst : Dg) : Prop :=

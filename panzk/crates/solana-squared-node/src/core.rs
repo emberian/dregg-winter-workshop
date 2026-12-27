@@ -80,6 +80,8 @@ use panzk_zkvm::solana_squared::step::fold::{self, Told};
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::closed::mosaic;
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
+use panzk_zkvm::solana_squared::blind_combinatorial::funded::{ClearingReport, ROOT_CLEARING};
+use panzk_zkvm::solana_squared::step::Signature as PaymentSignature;
 use panzk_zkvm::solana_squared::step::orders::{self as signed_orders, Filled as OrderFilled};
 use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root, chain, prove_published_da_l1, verify_batch_zk, wide};
 use panzk_zkvm::verifier_machine::Descriptor;
@@ -2971,6 +2973,15 @@ pub(crate) fn proved_pool_shape() -> Result<Arc<Descriptor>, String> {
     Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), closing::MARKET)?)).clone())
 }
 
+pub(crate) fn clearing_descriptor() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read {
+        return Ok(d.clone());
+    }
+    Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), ROOT_CLEARING)?)).clone())
+}
+
 /// The descriptor order is shared with the receiver's World::venue_shapes.
 fn venue_descriptors() -> Result<[Arc<Descriptor>; 2], String> {
     static READ: Mutex<Option<[Arc<Descriptor>; 2]>> = Mutex::new(None);
@@ -3001,7 +3012,7 @@ fn proven_market(pool: &ProvedPool, claim: &Claim) -> Result<closing::ProvenLeg,
 
 /// Whether the proof of a batch takes in what shows a claim, and leaves L1 nothing of it.
 pub(crate) fn is_taken_in(p: &Proof) -> bool {
-    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_))
+    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::RootPayment(_) | Proof::RootClearing(_))
 }
 
 /// Those of `proofs`, with the places of the claims they show.
@@ -3016,29 +3027,42 @@ pub(crate) enum Inside<'a> {
     Below(usize, &'a ChildLeg),
     /// The leg of a pool, and those of its orders at the places before it.
     Traded { first: usize, orders: Vec<OrderFilled>, pool: &'a ProvedPool },
+    Cleared { first: usize, signatures: Vec<PaymentSignature>, report: &'a ClearingReport },
 }
 
 /// What the proofs `shown` are, by the places of their claims. A pool's leg goes in with the legs of its orders, which are the claims just before it: with any of them elsewhere nobody could prove the batch for L1.
 pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>, String> {
     let (mut all, mut orders, mut first) = (Vec::new(), Vec::new(), 0);
+    let mut payments = Vec::new();
     for &(at, p) in shown {
+        if !payments.is_empty() && at != first + payments.len() {
+            return Err("a gap in root payments".into());
+        }
         if !orders.is_empty() && at != first + orders.len() {
             return Err("orders that no pool's leg follows".into());
         }
         match p {
-            Proof::Ordered(f) => {
+            Proof::RootPayment(s) if orders.is_empty() && payments.len() < signed_orders::ORDERS => {
+                if payments.is_empty() { first = at; }
+                payments.push((**s).clone());
+            }
+            Proof::RootClearing(report) if !payments.is_empty() => {
+                all.push(Inside::Cleared { first, signatures: std::mem::take(&mut payments), report });
+            }
+            Proof::Ordered(f) if payments.is_empty() => {
                 if orders.is_empty() {
                     first = at;
                 }
                 orders.push((**f).clone());
             }
             Proof::ProvedPool(pool) if !orders.is_empty() => all.push(Inside::Traded { first, orders: std::mem::take(&mut orders), pool }),
-            Proof::Proven(l) if orders.is_empty() => all.push(Inside::Program(at, l)),
-            Proof::Child(l) if orders.is_empty() => all.push(Inside::Below(at, l)),
+            Proof::Proven(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Program(at, l)),
+            Proof::Child(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Below(at, l)),
             Proof::ProvedPool(_) => return Err("a pool's leg without its orders".into()),
             _ => return Err("a claim that a batch's proof does not take in here".into()),
         }
     }
+    if !payments.is_empty() { return Err("root payments without a clearing".into()); }
     if orders.is_empty() { Ok(all) } else { Err("orders that no pool's leg follows".into()) }
 }
 
@@ -3048,7 +3072,12 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
 pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof)], gpu: bool) -> Result<fold::Child, String> {
     let inside = inside(shown)?;
     let claim = |at: usize| tape.claims.get(at).ok_or("no such claim");
-    // Check all transmitted proofs against the actual tape before proving the span.
+    // Reject missing or invalid market children before proving any part of the span.
+    enum Authorizations<'a> {
+        Orders(&'a [OrderFilled]),
+        Payments(signed_orders::Group, &'a [Claim], &'a [PaymentSignature]),
+    }
+    let seed = child_seeds(wire::encode_proving_tape(tape));
     let mut traded = Vec::new();
     for entry in &inside {
         if let Inside::Program(at, by) = entry {
@@ -3057,10 +3086,22 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
         if let Inside::Traded { first, orders, pool } = entry {
             let last = claim(*first + orders.len())?;
             let Claim::Leg { tx, .. } = last else { return Err("a claim that is no pool's leg".into()) };
-            traded.push((*first, orders, last, tx, proven_market(pool, last)?));
+            traded.push((*first, orders.len(), Authorizations::Orders(orders), last, tx, proven_market(pool, last)?));
+        } else if let Inside::Cleared { first, signatures, report } = entry {
+            let end = first.checked_add(signatures.len()).ok_or("payment position")?;
+            let last = claim(end)?;
+            let Claim::Leg { tx, slot, .. } = last else { return Err("missing root clearing leg".into()) };
+            let shape = clearing_descriptor()?;
+            let group = report.group(shape.digest(), last, signatures.len())?;
+            let claims = &tape.claims[*first..end];
+            group.verify(&tape.inst, claims, signatures)?;
+            if !matches!(claims.first(), Some(Claim::Leg { slot: at, .. }) if at == slot) {
+                return Err("root payment slot differs from clearing".into());
+            }
+            let leg = on_device(gpu, || report.proven(&shape, last, claims.len(), seed(inside.len() * 4 + traded.len() + 1)))??;
+            traded.push((*first, claims.len(), Authorizations::Payments(group, claims, signatures), last, tx, leg));
         }
     }
-    let seed = child_seeds(wire::encode_proving_tape(tape));
     let mut span = on_device(gpu, || tape.prove_child(room, seed(0)))?.map_err(why)?;
     if inside.is_empty() {
         return Ok(span);
@@ -3069,11 +3110,15 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     let mut left: Vec<usize> = (0..tape.claims.len()).collect();
     let below: Vec<(usize, &ChildLeg)> = inside.iter().filter_map(|x| if let Inside::Below(at, leg) = x { Some((*at, *leg)) } else { None }).collect();
     let mut program_seed = below.len() + 1 + 2 * traded.len();
-    for (n, (first, orders, last, tx, leg)) in traded.into_iter().enumerate() {
-        let places = first..=first + orders.len();
+    for (n, (first, count, authorizations, last, tx, leg)) in traded.into_iter().enumerate() {
+        let places = first..=first + count;
         // The proof of the orders says where their claims are among those that the span still has.
         let before = left.iter().take_while(|i| **i < first).map(|i| claim(*i)?.digest(&tape.inst).ok_or("a claim without a digest")).collect::<Result<Vec<_>, _>>()?;
-        let proof = on_device(gpu, || signed_orders::prove(&tape.inst, tx, &chain(&before), orders, seed(below.len() + 2 + 2 * n)))?.map_err(why)?;
+        let entropy = seed(below.len() + 2 + 2 * n);
+        let proof = on_device(gpu, || match authorizations {
+            Authorizations::Orders(orders) => signed_orders::prove(&tape.inst, tx, &chain(&before), orders, entropy),
+            Authorizations::Payments(group, claims, signatures) => group.prove(&tape.inst, &chain(&before), claims, signatures, entropy),
+        })?.map_err(why)?;
         let by = OrdersLegs { shape: keys.orders().clone(), proof };
         let closes: Vec<Closes<'_>> =
             left.iter().filter(|i| !places.contains(*i) || **i == first).map(|i| if *i == first { Closes::Traded(&by, last, &leg) } else { Closes::Left }).collect();

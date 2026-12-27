@@ -672,6 +672,109 @@ theorem root_clearing_conserves_and_maximizes (b : RootSystemFlowBook) (qty scal
   exact ⟨h.1.1.2, fun j hj => h.1.2 j (List.mem_range.mpr hj),
     fun other ho => optimal_of_tight_bound _ _ _ h.1.1.1 (Int.le_of_eq h.2.symm) other ho⟩
 
+/-! The four-tier lane of the public book compares the positive and negative
+sides of each scaled price. Its last lane checks three zero net quantities.
+This is a second way to establish the same clearing predicate, without
+carrying a computed dual sum from lane to lane. -/
+
+private theorem sum_mul (xs : List Nat) (z : Int) (f : Nat → Int) :
+    total xs (fun i => z * f i) = z * total xs f := by
+  induction xs with
+  | nil => exact (Int.mul_zero _).symm
+  | cons x xs ih =>
+    change z * f x + total xs _ = z * (f x + total xs f)
+    rw [ih, Int.mul_add]
+
+private theorem sum_plus (xs : List Nat) (f g : Nat → Int) :
+    total xs (fun i => f i + g i) = total xs f + total xs g := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    change (f x + g x) + total xs _ = (f x + total xs f) + (g x + total xs g)
+    rw [ih]; omega
+
+private theorem total_eq (xs : List Nat) {f g : Nat → Int} (h : ∀ x ∈ xs, f x = g x) : total xs f = total xs g :=
+  congrArg List.sum (List.map_congr_left h)
+
+private theorem sum_nil (ys : List Nat) : total ys (fun _ => 0) = 0 := by
+  induction ys with
+  | nil => rfl
+  | cons y ys ih => exact (Int.zero_add _).trans ih
+
+private theorem sum_swap (xs ys : List Nat) (f : Nat → Nat → Int) :
+    total xs (fun x => total ys (f x)) = total ys (fun y => total xs (fun x => f x y)) := by
+  induction xs with
+  | nil =>
+    exact (sum_nil ys).symm
+  | cons x xs ih =>
+    change total ys (f x) + total xs _ = total ys (fun y => f x y + total xs (fun i => f i y))
+    rw [ih, sum_plus]
+
+theorem tier_value {limit price : Int} {cap fill : Nat}
+    (up : price < limit → fill = cap) (down : limit < price → fill = 0) :
+    (fill : Int) * limit = (fill : Int) * price + (cap : Int) * max 0 (limit - price) := by
+  by_cases hi : price < limit
+  · rw [up hi, Int.max_eq_right (by omega), Int.mul_sub]; omega
+  · rw [Int.max_eq_left (by omega), Int.mul_zero, Int.add_zero]
+    by_cases lo : limit < price
+    · simp [down lo]
+    · rw [show limit = price by omega]
+
+/-- Complementary slackness plus exact conservation gives the full dual
+equality, including at ties with an arbitrary partial fill. -/
+theorem tier_certificate (b : RootSystemFlowBook) (qty : Fin b.channels → Fin b.tiers → Nat)
+    (scale : Nat) (fills : Nat → Nat) (p : RatPrice)
+    (valid : simplexRat (rootBook b qty scale) p = true)
+    (bounded : ∀ i < b.channels * b.tiers, fills i ≤ (rootBook b qty scale).capacity i)
+    (empty : ∀ j < b.goods, net (rootBook b qty scale) ⟨fills, 0⟩ j = 0)
+    (tiers : ∀ i < b.channels * b.tiers,
+      let book := rootBook b qty scale
+      let value := (p.denom : Int) * book.limit i
+      let price := quote book p.num i
+      (price < value → fills i = book.capacity i) ∧ (value < price → fills i = 0)) :
+    checkRootClearing b qty scale fills p = true := by
+  let book := rootBook b qty scale
+  let a : Allocation := ⟨fills, 0⟩
+  let os := List.range book.orders
+  let js := List.range book.outcomes
+  have priced : total os (fun i => (fills i : Int) * quote book p.num i) = 0 := calc
+    _ = total os (fun i => total js (fun j => (atN p.num j : Int) * ((fills i : Int) * book.flow i j))) := by
+      apply total_eq
+      intro i _
+      unfold quote
+      rw [← sum_mul]
+      apply total_eq
+      intro j _
+      exact Int.mul_left_comm ..
+    _ = total js (fun j => (atN p.num j : Int) * net book a j) := by
+      rw [sum_swap]
+      apply total_eq
+      intro j _
+      apply sum_mul
+    _ = total js (fun _ => 0) := by
+      apply total_eq
+      intro j hj
+      exact congrArg ((atN p.num j : Int) * ·) (empty j (List.mem_range.mp hj)) |>.trans (Int.mul_zero _)
+    _ = 0 := sum_nil js
+  have tight : (p.denom : Int) * surplus book a = scaledDualObjective book p := by
+    unfold surplus
+    rw [show a.sets = 0 by rfl, Int.zero_mul, Int.sub_zero, ← sum_mul]
+    calc
+      _ = total os (fun i => (fills i : Int) * quote book p.num i +
+          (book.capacity i : Int) * max 0 ((p.denom : Int) * book.limit i - quote book p.num i)) := by
+        apply total_eq
+        intro i hi
+        obtain ⟨up, down⟩ := tiers i (List.mem_range.mp hi)
+        exact (Int.mul_left_comm (p.denom : Int) (fills i : Int) (book.limit i)).trans (tier_value up down)
+      _ = _ := by rw [sum_plus, priced, Int.zero_add]; rfl
+  have can : feasible book a = true := by
+    simp only [feasible, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
+    exact ⟨fun i hi => bounded i (List.mem_range.mp hi), fun j hj => Int.le_of_eq (empty j (List.mem_range.mp hj))⟩
+  simp only [checkRootClearing, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
+  exact ⟨⟨⟨valid, can⟩, fun j hj => empty j (List.mem_range.mp hj)⟩, tight⟩
+
+#assert_std_axioms tier_value tier_certificate
+
 /-- The cash asset is slot zero in the list of notes. Each other asset has a signed
     per-lot flow. Padding unused legs with zero hides a bundle's support. -/
 structure Shape where

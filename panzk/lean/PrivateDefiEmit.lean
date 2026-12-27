@@ -8,6 +8,9 @@ import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Zkvm.BlindCombinatorialClearing
 import PanZk.Zkvm.DispatchCircuit
 import PanZk.Zkvm.PartitionSplit
+import PanZk.Zkvm.ProofFission.Program
+import PanZk.Zkvm.MosaicVkRegistry
+import PanZk.Zkvm.SolanaSquaredFold
 
 /-! `private-defi-emit clear N OUT.slbc OUT.kept`: `PanZk.Pool.SwapClear.clearKey N`, and for each of its words the word of
 `clearCircuit N` it is (`u32`, little-endian).
@@ -70,12 +73,167 @@ private def packAdmission (b : ByteArray) : ByteArray := Id.run do
 open PanZk.Zkvm.BlindCombinatorialClearing
 open PanZk.Pool
 
+/- The packed public clearing is fixed at 48 channel tiers and three goods.
+Read the very same SLRN advice as Shape.report. The stock one-region lowering
+would repeat the arithmetic of a tier 48 times in the verifier descriptor.
+Here a lane checks four tiers, the smallest group preserving alignment of
+both nine-word tier records and four-word commitment blocks. -/
+namespace PanZk.Zkvm.BlindCombinatorialClearing.AccountBook
+
+open Dsig.Compiler
+open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemDsl
+open PanZk.Zkvm.SemBookWP PanZk.Zkvm.SemVmState
+open PanZk.Zkvm.SolanaSquared.Book
+open PanZk.Zkvm.SolanaSquared.Fold (wordM)
+
+private abbrev Wire := W .u64
+private def shape : Shape := ⟨48, 3⟩
+
+private def smallProduct (x y zero bound : Wire) : SemM Wire := do
+  let (lo, hi) ← ProofFission.Book.mulW x y
+  requireEqW hi zero
+  requireLtW lo bound
+  return lo
+
+private def absorb (acc : DW) (words : List Wire) (zero : Wire) : SemM DW := do
+  let mut d := acc
+  for i in [0:words.length/4] do
+    let w := fun j => words.getD (4*i+j) zero
+    d ← hashD d ⟨w 0, w 1, w 2, w 3⟩
+  return d
+
+/-- The first 20 fixed words fill five blocks. Carry the 21st into the
+tier loop. The second argument of a lane counts groups left, including it. -/
+private def start : SemM Wire := do
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let vk := MosaicVk.circuitMosaicVk shape.report
+  let part := fun i => constW (MosaicVkRegistry.packWord64LE ((vk.drop i).take 8))
+  sameD (dwAt 6) ⟨← part 0, ← part 8, ← part 16, ← part 24⟩
+  requireEqW (← wordM zero 0) one
+  requireEqW (← wordM zero 1) zero
+  let denom ← wordM zero 2
+  let scale ← wordM zero 3
+  requireLtW zero denom
+  requireLtW zero scale
+  let bound ← constW 0x1000000000000000#64
+  let total ← smallProduct denom scale zero bound
+  let mut sum := zero
+  for j in [0:3] do
+    let price ← wordM zero (Shape.priceIdx j)
+    requireLeW price total
+    sum ← sum +w price
+  requireEqW sum total
+  let n ← constW 506#64
+  let first ← (shape.fixedWords.take 21).mapM (wordM zero)
+  let d ← absorb ⟨n, zero, zero, zero⟩ first zero
+  let p ← constW (BitVec.ofNat 64 (shape.pubCount / 2))
+  callW one p (← constW 12#64) ((dwAt 2).wires ++ d.wires ++ [first.getD 20 zero, zero, zero, zero])
+
+/-- Complementary slackness on every tier. Compare unsigned sides of
+denom * (positive - negative limit) against target price - source price.
+Each side sums four values below 2^60. Each net sums at most 48 signed
+quantities below 2^56, so equality of the words at zero is exact. -/
+private def tiers : SemM Wire := do
+  let p ← arg0W
+  let n ← arg1W
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let bound ← constW 0x1000000000000000#64
+  let quantity ← constW 0x100000000000000#64
+  let denom ← wordM zero 2
+  let prices ← (List.range 3).mapM fun j => wordM zero (Shape.priceIdx j)
+  let mut net := [← carryInW 9, ← carryInW 10, ← carryInW 11]
+  let mut fixed := [← carryInW 8]
+  for i in [0:4] do
+    let read := fun off => wordM p (shape.pubCount % 2 + i * shape.stride + off)
+    let cap ← read 0
+    let fill ← read 1
+    let pos ← read 3
+    let neg ← read 4
+    requireLtW cap quantity
+    requireLeW fill cap
+    fixed := fixed ++ [cap, pos, neg]
+    let mut lhs ← smallProduct denom pos zero bound
+    let mut rhs ← smallProduct denom neg zero bound
+    for j in [0:3] do
+      let off := shape.cell 0 (j+1) + 8 - shape.start 0
+      let a ← read off
+      let b ← read (off+1)
+      fixed := fixed ++ [a, b]
+      requireLeW a one
+      requireLeW b one
+      let into ← neZeroW a
+      let from_ ← neZeroW b
+      let price := prices.getD j zero
+      lhs ← lhs +w (← muxW from_ price zero)
+      rhs ← rhs +w (← muxW into price zero)
+      let bought ← (net.getD j zero) +w (← muxW into fill zero)
+      let next ← bought -w (← muxW from_ fill zero)
+      net := net.set j next
+    requireEqW fill (← muxW (← ltW rhs lhs) cap fill)
+    requireEqW fill (← muxW (← ltW lhs rhs) zero fill)
+  let d ← absorb (dwAt 6) fixed zero
+  let left ← n -w one
+  let more ← neZeroW left
+  let carry := (dwAt 2).wires ++ d.wires ++ [fixed.getD 36 zero] ++ net
+  let next ← withGuard more (do
+    let q ← addKW p (BitVec.ofNat 64 (2 * shape.stride))
+    callNextW one q left carry)
+  let done ← withGuard (← ~w more) (do
+    for x in net do requireEqW x zero
+    callW (← constW 2#64) zero zero (carry.take 9))
+  muxW more next done
+
+/-- Hash the identical fixed prefix into both statements. The pending
+suffix is all zeros. The cleared suffix contains the phase, denominator,
+three prices and every fill in order. No custody port is touched. -/
+private def finish : SemM Wire := do
+  let zero ← constW 0#64
+  let x ← carryInW 8
+  let pending ← absorb (dwAt 6) (x :: List.replicate 55 zero) zero
+  sameD pending (dwAt 2)
+  let result ← shape.results.mapM (wordM zero)
+  let post ← absorb (dwAt 6) (x :: result ++ [zero, zero]) zero
+  let root ← allocD post
+  -- The first unused note word is the number of co-signed account
+  -- claims. Lane 16 compares it and the receipt with the orders proof.
+  let payments ← wordM zero 27
+  requireLeW (← constW 2#64) payments
+  requireLeW payments (← constW 8#64)
+  let d ← consAllocW post.d zero
+  let c ← consAllocW post.c d.fromConsPtr
+  let b ← consAllocW post.b c.fromConsPtr
+  let a ← consAllocW post.a b.fromConsPtr
+  let amount ← consAllocW zero a.fromConsPtr
+  let cash ← consAllocW zero amount.fromConsPtr
+  let count ← consAllocW payments cash.fromConsPtr
+  let ret ← consAllocW root.fromHashPtr count.fromConsPtr
+  return ret.fromConsPtr
+
+def emitBook (dest : String) : IO Unit := do
+  unless shape.pending.length == 506 && shape.pubCount % 2 == 1 && shape.stride == 65 do
+    throw (IO.userError "changed root clearing layout")
+  let b : SemBook := {
+    name := "root_clearing_48x3_v1"
+    hashKind := .turboShake12
+    rootMode := .arenaHashPtr
+    srcs := [SemM.regionC 0 "root_start" 1 8 start, SemM.regionC 1 "root_tiers" 1 12 tiers,
+      SemM.regionC 2 "root_finish" 1 9 finish] }
+  unless checkBookAnchors b 0 do throw (IO.userError "invalid clearing book anchors")
+  IO.FS.writeBinFile dest (encodeStateBook b ⟨4, 7⟩)
+
+end PanZk.Zkvm.BlindCombinatorialClearing.AccountBook
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["root-admission", out] =>
     emitBank "root order admission" out RootFlowAdmission.relationBodyM RootFlowAdmission.admitBankBase RootFlowAdmission.admitBankBlocks
   | ["flow-dealer", out] =>
     emitBank "flow dealer" out Dealer.relationBodyM Dealer.dealerBankBase Dealer.dealerBankBlocks
+  | ["root-clearing-book", dest] => do
+    AccountBook.emitBook dest
+    return 0
   | ["root-clearing", slots, goods, circuit, order] =>
     let some n := slots.toNat? | throw (IO.userError "expected a channel-tier count")
     let some k := goods.toNat? | throw (IO.userError "expected a good count")
