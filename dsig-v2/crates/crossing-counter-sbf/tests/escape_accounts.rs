@@ -616,3 +616,25 @@ fn a_ledger_below_pays_no_more_than_is_held_for_it() {
         assert_eq!(n.escape(at, &id, &TO), Err(Some(22)));
     }
 }
+
+#[test]
+fn only_the_payer_can_write_or_reclaim_the_opening_buffer() {
+    let mut n = Net::frozen(&[bare(KEY, HELD)]);
+    let me = n.payer.pubkey();
+    let salt = 15u64;
+    let buf = Address::find_program_address(&[item::BUFFER_SEED, me.as_ref(), &salt.to_le_bytes()], &PROGRAM).0;
+    let a = vec![signer(me), rw(buf), ro(SYSTEM)];
+    let write = |size, off, piece: &[u8]| item::buffer_data(salt, size, off, piece);
+    let bytes = n.opened[0].clone();
+    let size = bytes.len() as u32;
+    assert_eq!(n.send(vec![], PROGRAM, a.clone(), write(size, size, &[0]), &[]), Err(Some(1406)));
+    n.send(vec![], PROGRAM, a.clone(), write(size, 0, &bytes[..800]), &[]).unwrap();
+    let mut wrong = a.clone();
+    wrong[0] = signer(holder().pubkey());
+    assert_eq!(n.send(vec![], PROGRAM, wrong.clone(), write(size, 0, &[0]), &[&holder()]), Err(Some(1403)));
+    assert_eq!(n.send(vec![], PROGRAM, wrong, write(0, 0, &[]), &[&holder()]), Err(Some(1403)));
+    n.send(vec![], PROGRAM, a.clone(), write(size, 800, &bytes[800..]), &[]).unwrap();
+    assert_eq!(&n.data(&buf)[item::BUFFER_HEADER as usize..], &bytes);
+    n.send(vec![], PROGRAM, a, write(0, 0, &[]), &[]).unwrap();
+    assert_eq!(n.lamports(&buf), 0);
+}
