@@ -15,6 +15,14 @@ test("Invalid editor inputs cannot become executable quantities", () => {
   assert.equal(units("3.145728", 6), 3145728n);
 });
 
+test("A comma followed by three digits is unambiguous only after a zero integer part", () => {
+  assert.equal(units("0,125", 6), 125_000n);
+  assert.equal(units("00,125", 6), 125_000n);
+  assert.equal(units("1,125", 6), undefined);
+  assert.equal(units("01,125", 6), undefined);
+  assert.equal(units("1,12", 6), 1_120_000n);
+});
+
 test("Book depth, limit prices and fees on the SOL side", () => {
   const ask = { maker: 1, ask: true, seq: "0", qty: "100", price: "1000000" };
   const book = (giveAtoms, options) => q.quoteOrderbookLocal({ slots: [ask], feePartsBps: 0n, sellTokens: false, giveAtoms, ...options });
