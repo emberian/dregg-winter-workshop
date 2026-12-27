@@ -24,14 +24,15 @@ solana-squared keys inspect --dir <dir> --json
 | `authority.key` | Opens the vault and its stake pool. The vault's address is made of it. Afterwards no instruction asks for it, so it cannot freeze, pay or change anything | Offline. There is nothing to rotate |
 | `program.key`, `stake.key`, `trampoline.key`, `decider.key`, `escape.key`, `crossing.key`, `verifier.key` | The address of a program, for its first deployment | Offline once deployed. They do not replace a program |
 | `dregg-mint.key` | The address of the bond's token, when it is made. `bootstrap` closes the supply | Offline |
-| The funder's key | Pays for everything at the beginning | Offline as soon as the network is up, and with no authority left on it. [Refills](operating.md) have a key of their own |
+| The deployment funder's key | Pays for setup | Offline as soon as the network is up, and with no authority left on it. [Refills](operating.md) have a key of their own |
+| The bond funder's key (`cold.key` below) | Funds a [separate bond](#separate-funding) and authorizes both steps of withdrawal | On the funding machine, off the producer |
 
 ## Hot keys
 
 | Key | What whoever has it can do | If it is taken |
 |---|---|---|
 | The key of `refill`. No file of `keygen` | Spend what is on it. `refill` refuses one that may replace a program | Send the rest elsewhere, and name another. Have no more on it than some days of fees |
-| `operator.key`, `producer-<i>.key` | Sign blocks and promises. A self-funded voter can also withdraw its stake. A separately funded voter can lose its stake to slashing | The funder should unbond at once. For a self-funded voter the thief can also withdraw. See [separate funding](#separate-funding) |
+| `operator.key`, `producer-<i>.key` | Sign blocks and promises. A self-funded voter can also withdraw its stake. A separately funded voter can lose its stake to slashing | With [separate funding](#separate-funding) on `stake.so`, have the funder unbond at once. With `--vault checks`, the vault holds the stake itself. **There is no separate funder. A thief with the voter key can change the payout account and withdraw the stake.** |
 | `committee-<i>.ed25519.key` | Sign headers that Solana takes, seal inputs, give the seat away. In a network of producers it is the same key as the producer's, and `keys inspect` says so | One sequencer: `seat give` to a new key at once. It counts in one to two epochs |
 | `committee-<i>.master.key` | Vote and open sealed orders in the first epoch | Hand over. Erased when the epoch ends. In a network of many producers there is no hand-over yet, so it stays, and is as precious as the key above |
 | `committee-<i>.master.key.slots` | Open the first 256 batches with slot orders | Sent once with the voting seed and erased when the window ends. Older manifests without `separate_seed` use the voting seed itself, so their first window can be reconstructed until that seed is erased |
@@ -52,7 +53,7 @@ account. Both sides should use a trusted copy of the same manifest. For a
 producer, it names the voter, draw key and stake. A voter outside that roster
 cannot join it by bonding.
 
-On the producer, use the funder's public address.
+On the producer, set `FUNDER` to the public address of `cold.key`.
 
 ```sh
 solana-squared stake-approve --manifest network.toml --funder "$FUNDER" \
@@ -64,19 +65,15 @@ blockhash and the voter's signature. The funder reconstructs the transaction
 locally and checks the signature before signing it. If the blockhash expires,
 make a fresh approval with a new output filename.
 
+On the funding machine, set `VOTER` to the public address of `producer-2.key`.
+Use that address for `--staker` throughout.
+
 ```sh
 solana-squared stake-submit --manifest network.toml --funder-key cold.key \
   --staker "$VOTER" --approval approval.bin
-solana-squared unstake --manifest network.toml --funder-key cold.key --staker "$VOTER"
-# After the release slot printed by unstake
-solana-squared release --manifest network.toml --funder-key cold.key --staker "$VOTER"
 ```
 
-`--staker` takes the voter's **public address**. `--cold-authority-key` is
-another spelling of `--funder-key`. Only the funder can take a split bond
-out, and the stake remains slashable until release. For a partial unbond,
-pass `--amount` in the token's least units.
-
+`--cold-authority-key` is another spelling of `--funder-key`.
 For initial provisioning on a machine already holding both keys,
 `stake --manifest network.toml --funder-key cold.key --signer-key producer-2.key`
 makes the same registration in one command. Keep the cold key off the producer.
@@ -86,6 +83,26 @@ one-time signing keys, or replace the committee's proof keys.
 `bootstrap` and `stake --staker-key` still make self-funded bonds by default.
 A separate registration must precede self-funding that voter. It cannot
 change who owns an existing bond.
+
+### Withdraw a separately funded bond
+
+On `stake.so`, the original funder must sign both `unstake` and `release`.
+Run both commands on the funding machine with the voter's public address
+in `VOTER`. By default `unstake` starts withdrawal of the whole bond.
+For a partial withdrawal, add `--amount` in the token's least units.
+
+```sh
+solana-squared unstake --manifest network.toml --funder-key cold.key --staker "$VOTER"
+```
+
+Wait until Solana has passed the slot printed by `unstake`. For `release`,
+pass **the original funder's key** to `--payer-key`. Neither the voter nor
+an unrelated fee payer can authorize the withdrawal. The stake remains
+slashable until release. This command pays the funder's DREGG token account.
+
+```sh
+solana-squared release --manifest network.toml --payer-key cold.key --staker "$VOTER"
+```
 
 ## What a key must never be without
 
