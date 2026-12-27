@@ -261,7 +261,7 @@ Start the local network first. Leave `SSQ_NAMES_V2` unset on ordinary nodes. Giv
 
 The public front exposes `GET /names/v2` and `POST /names/v2/submit` for selected operations. Use the node directly for setup and refunds. The seat routes require the role bearer token. Successful snapshot, TOPRF, query and release replies use raw bodies outside the usual JSON wrapper.
 
-The node reports `directoryV2` as `committee_checked`. Members check the operation and the shared account still uses public one-time keys. A proof for the containing batch does not establish directory authorization. The browser refuses this venue on proof-only networks.
+The node reports `directoryV2` as `unproved`. Members check the operation and the shared account still uses public one-time keys. A proof for the containing batch does not establish directory authorization. The browser refuses this venue on proof-only networks.
 
 1. Start a fresh directory. Sign the v3 `Setup::message` with the manifest authority and submit the JSON `Configure` operation to `POST /names/v2/submit`. Wait for settlement. The setup signature and lookup domains changed. Keep old snapshots readable while owners migrate. Omitting `lease` disables new global leases. Omitting `web` disables web claims.
 2. Check the account proof from `GET /names/v2` and verify the opening including `letters_chain_hex`. Use that chain and your ledger's scope with `Pins::read`. The directory state commitment covers the 397-byte preimage. Check `GET /names/v2/snapshot` against the descriptor, record root and directory commitment with `compact::read`.
