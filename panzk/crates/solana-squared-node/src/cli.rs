@@ -150,6 +150,10 @@ pub enum Commands {
         /// Lamports that the public pool begins with, and as many tokens as they are worth at its first price. Whoever starts the network deposits them.
         #[arg(long, default_value_t = POOL_LAMPORTS, value_parser = clap::value_parser!(u64).range(LEAST_POOL..=1 << 60))]
         pool_lamports: u64,
+        /// Lamports that the concentrated pool and the order book begin with together. Whoever starts the network deposits them. Without a number they have their usual size, some 450 SOL on a network
+        /// that proofs settle, which is for a Solana of one's own.
+        #[arg(long, conflicts_with = "no_pool", value_parser = clap::value_parser!(u64).range(crate::markets::LEAST_VENUES..=1 << 60))]
+        market_lamports: Option<u64>,
         /// Lamports that the faucet of private notes begins with. With none it pays test tokens alone.
         #[arg(long, default_value_t = FAUCET_LAMPORTS)]
         faucet_lamports: u64,
@@ -751,7 +755,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, faucet_lamports, slot_orders, lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
@@ -792,6 +796,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 wind_slots: wind_slots.unwrap_or(wind),
                 pool: !no_pool,
                 pool_lamports,
+                market_lamports,
                 faucet_lamports,
                 slot_orders,
                 lattice_tibe,
@@ -1146,6 +1151,8 @@ pub struct KeygenOptions {
     pub pool: bool,
     /// Lamports of the pool and of the faucet as it begins.
     pub pool_lamports: u64,
+    /// What the concentrated pool and the book begin with together, if not with their usual size.
+    pub market_lamports: Option<u64>,
     pub faucet_lamports: u64,
     /// The mints of L1 that are registered from the beginning.
     pub bridged_mints: Vec<crate::config::BridgedMint>,
@@ -1221,6 +1228,7 @@ impl KeygenOptions {
             slot_len: SLOT_LEN,
             pool: true,
             pool_lamports: POOL_LAMPORTS,
+            market_lamports: None,
             faucet_lamports: FAUCET_LAMPORTS,
             bridged_mints: vec![],
             pool_of_bridged: false,
@@ -1691,6 +1699,11 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             proof_shapes: shapes, ..MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)
         }),
         None => None,
+    };
+    let markets = match (markets, o.market_lamports) {
+        (Some(m), Some(most)) if !rich => Some(m.with_venues_of(most)?),
+        (None, Some(_)) => return Err("this network begins without a concentrated pool and a book, so --market-lamports has nobody to go to".into()),
+        (m, _) => m,
     };
     let markets = match markets {
         Some(mut m) => {

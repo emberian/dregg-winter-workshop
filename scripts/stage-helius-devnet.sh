@@ -93,6 +93,8 @@ PROVERS="${SSQ_PROVERS:-1}"
 BASE_PORT="${SSQ_BASE_PORT:-18800}"
 POOL_LAMPORTS="${SSQ_POOL_LAMPORTS:-500000000}"
 FAUCET_LAMPORTS="${SSQ_FAUCET_LAMPORTS:-0}"
+# What the concentrated pool and the order book begin with together. The funder deposits it, and what is in a vault does not come back by itself.
+MARKET_LAMPORTS="${SSQ_MARKET_LAMPORTS:-1000000000}"
 PUBLIC_FAUCET_FUNDS="${SSQ_PUBLIC_FAUCET_FUNDS:-1250000000}"
 READY_SECONDS="${SSQ_READY_SECONDS:-180}"
 LEASE_SLOTS="${SSQ_LEASE_SLOTS:-216000}"
@@ -392,6 +394,7 @@ validate_topology() {
   [[ "$TICKETS" =~ ^[1-9][0-9]{0,9}$ && "$TICKETS" -ge 256 && "$TICKETS" -le 2147483648 ]] || die "--tickets must be a power of two >= 256"
   [[ "$PUBLIC_FAUCET_FUNDS" =~ ^[1-9][0-9]*$ ]] || die "fund the public faucet"
   [[ "$STAGE_FAUCET_A_DAY" =~ ^[1-9][0-9]{0,5}$ ]] || die "SSQ_STAGE_FAUCET_A_DAY is a number of requests"
+  [[ "$MARKET_LAMPORTS" =~ ^[1-9][0-9]{8,17}$ ]] || die "SSQ_MARKET_LAMPORTS is 100000000 lamports or more"
   [[ -z "$PRODUCER_HOURS" || "$PRODUCER_HOURS" =~ ^[1-9][0-9]{0,4}$ ]] || die "--producer-hours is a number of hours"
   [[ -z "$REFILL_LAMPORTS_A_DAY" || "$REFILL_LAMPORTS_A_DAY" =~ ^[1-9][0-9]{0,18}$ ]] || die "SSQ_REFILL_LAMPORTS_A_DAY is a number of lamports"
   [[ "$REFILL_LEAVES" =~ ^[0-9]{1,19}$ ]] || die "SSQ_REFILL_LEAVES is a number of lamports"
@@ -867,6 +870,7 @@ PY
   if [[ "$LOTTERY_ONLY" -eq 1 ]]; then
     keygen_args+=(--lottery-only)
   fi
+  if program_takes keygen --market-lamports; then keygen_args+=(--market-lamports "$MARKET_LAMPORTS"); fi
   if [[ "$USE_GPU" -eq 1 ]]; then
     keygen_args+=(--gpu)
   fi
@@ -1171,7 +1175,7 @@ EOF
 }
 
 # COMMAND FLAG: whether this release's program takes it. The script may be newer than the program.
-program_takes() { [[ "$EXECUTE" == 0 ]] || "$BIN" "$1" --help 2>/dev/null | grep -q -e "$2"; }
+program_takes() { [[ "$EXECUTE" == 0 ]] || "$BIN" "$1" --help 2>/dev/null | grep -e "$2" > /dev/null; }
 
 somebody_is_told() { [[ -n "$TELL_CMD" || -n "$NTFY_TOPIC_FILE" || -s "$(tell_file)" ]]; }
 

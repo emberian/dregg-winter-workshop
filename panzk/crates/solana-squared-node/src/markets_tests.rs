@@ -399,6 +399,35 @@ fn the_first_pool_has_what_its_ticks_promise() {
     assert!(c.book().ok() && c.book().backed());
 }
 
+/// Whoever starts a network says what the pool and the book begin with, for the deposits are its own. They serve the same prices then, on a smaller scale.
+#[test]
+fn the_venues_begin_with_what_their_founder_names() {
+    // As on a network that proofs settle: the house, its gifts and the claims' dealers have nothing.
+    let mut standard = MarketsConfig { house_lamports: 0, gift_lamports: 0, ..MarketsConfig::standard(7, [500_000_000, 112_500_000], [1; 32]) };
+    standard.claims.iter_mut().for_each(|c| c.dealer = None);
+    let owed = |c: &MarketsConfig| c.deposits().unwrap().iter().map(|d| d.1).sum::<u64>();
+    assert!(owed(&standard) > 400 * SOL, "{}", owed(&standard));
+    assert!(!toml::to_string(&standard).unwrap().contains("venues_over"), "a manifest from before has no such line");
+    for most in [LEAST_VENUES, SOL, 10 * SOL, 1_000 * SOL] {
+        let c = standard.clone().with_venues_of(most).unwrap();
+        let has = owed(&c);
+        assert!(has <= most && (has > most / 100 * 95 || c.venues_over == 1), "{has} of {most}");
+        assert!(c.book().ok() && c.book().backed());
+        let prices = |c: &MarketsConfig| c.book().slots.map(|s| (s.price, s.ask));
+        assert_eq!((prices(&c), c.clmm().unwrap().holds().map(|n| n > 0)), (prices(&standard), [true; 2]));
+        // A thousandth of what is there trades at the first price, less the fee and the way it moves it.
+        let (e, p) = (MarketsEnv::of(&c).unwrap(), c.clmm().unwrap());
+        let n = p.holds()[0] / 1_000;
+        let (_, paid) = p.replay(&e.clmm_key, &[Ask { sell: false, amount: n, least: 1 }.into()]).unwrap();
+        assert!((n * 224 / 1_000..=n * 225 / 1_000).contains(&paid[0]), "{} for {n}", paid[0]);
+        // Everybody who reads the manifest has the same ledger.
+        let read: MarketsConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(read, c);
+        assert_eq!(Markets::genesis(&e, &c).unwrap().clmm, Markets::genesis(&MarketsEnv::of(&read).unwrap(), &read).unwrap().clmm);
+    }
+    assert!(standard.with_venues_of(LEAST_VENUES - 1).is_err());
+}
+
 #[test]
 fn a_pool_and_books_take_everybodys_orders_in_one_proof_each() {
     let (mut n, a, b) = two();

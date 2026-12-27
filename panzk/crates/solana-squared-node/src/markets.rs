@@ -153,9 +153,43 @@ pub struct MarketsConfig {
     pub dark_ladder_address_hex: String,
     #[serde(default = "default_dark_ladder_lot_size")]
     pub dark_ladder_lot_size: u64,
+    /// The concentrated pool and the book begin with one part in so many of what they usually have. Their lamports are deposits on L1, which whoever starts the network pays.
+    #[serde(default = "whole", skip_serializing_if = "is_whole")]
+    pub venues_over: u64,
 }
 
+fn whole() -> u64 {
+    1
+}
+
+fn is_whole(over: &u64) -> bool {
+    *over == 1
+}
+
+/// The least that the pool and the book are made for: with less their quotes are a few thousand units.
+pub const LEAST_VENUES: u64 = 100_000_000;
+
 impl MarketsConfig {
+    /// The lamports of the concentrated pool and of the book when the network begins.
+    fn venues_hold(&self) -> Result<[u64; 2], String> {
+        Ok([self.clmm()?.holds()[0], self.book().reserves.lamports])
+    }
+
+    /// The same markets with a pool and a book that begin with `most` lamports together, or a little less.
+    pub fn with_venues_of(mut self, most: u64) -> Result<Self, String> {
+        if most < LEAST_VENUES {
+            return Err(format!("the concentrated pool and the book begin with {LEAST_VENUES} lamports or more together, and not with {most}"));
+        }
+        self.venues_over = 1;
+        let all = |c: &Self| Ok::<u64, String>(c.venues_hold()?.iter().sum());
+        self.venues_over = all(&self)?.div_ceil(most).max(1);
+        // What a quote or a range holds is rounded up.
+        while all(&self)? > most {
+            self.venues_over += 1;
+        }
+        Ok(self)
+    }
+
     /// The venues of a network made here, at the public pool's price.
     pub fn standard(asset: u64, price: [u64; 2], house: [u8; 32]) -> Self {
         let at = |n: u8| hex::encode([n; 32]);
@@ -184,6 +218,7 @@ impl MarketsConfig {
             chains: ChainsConfig::default(),
             dark_ladder_address_hex: default_dark_ladder_address(),
             dark_ladder_lot_size: default_dark_ladder_lot_size(),
+            venues_over: 1,
         }
     }
 
@@ -221,10 +256,8 @@ impl MarketsConfig {
         let house = decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?;
         let clmm = key_of(&decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?);
         let pins = self.pins()?;
-        let mut out = vec![
-            (decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?, self.clmm()?.holds()[0]),
-            (decode_hex_exact("book_address_hex", &self.book_address_hex)?, self.book().reserves.lamports),
-        ];
+        let [pool, book] = self.venues_hold()?;
+        let mut out = vec![(decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?, pool), (decode_hex_exact("book_address_hex", &self.book_address_hex)?, book)];
         for (number, cash) in [(0, self.house_lamports), (GIFTS, self.gift_lamports)] {
             if cash != 0 {
                 out.push((address_of(&holding(&house, number)), cash));
@@ -258,7 +291,7 @@ impl MarketsConfig {
 
     /// The house's ranges about the first price.
     fn clmm(&self) -> Result<Ranged, String> {
-        let mut s = ranges::first(self.price, decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?)?;
+        let mut s = ranges::first(self.price, decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?, self.venues_over.max(1))?;
         if self.proof_shapes.is_some() {
             // Fixed liquidity. The pool proof has no owner positions.
             s.ranges.clear();
@@ -275,7 +308,7 @@ impl MarketsConfig {
         for (i, (away, qty)) in [(5, 2_000), (15, 5_000), (35, 10_000), (60, 20_000)].into_iter().enumerate() {
             for ask in [true, false] {
                 let price = (middle * (if ask { 1_000 + away } else { 1_000 - away }) / 1_000) as u64;
-                let s = Slot { maker: 1, price, qty: qty * SCALE, seq: b.next, owed: 0, ask };
+                let s = Slot { maker: 1, price, qty: qty * SCALE / self.venues_over.max(1), seq: b.next, owed: 0, ask };
                 let [lamports, tokens] = s.holds().map(|n| n as u64);
                 (b.reserves.lamports, b.reserves.tokens) = (b.reserves.lamports + lamports, b.reserves.tokens + tokens);
                 b.slots[2 * i + usize::from(!ask)] = s;

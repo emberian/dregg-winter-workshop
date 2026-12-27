@@ -16,13 +16,13 @@ const UNIT: u64 = 500_000_000_000;
 /// Slack is in parts of this many.
 const PARTS: u128 = 10_000;
 
-/// The pool of a network that begins, at `price` lamports for tokens: the ranges of `house`, for just what they take.
-pub fn first(price: [u64; 2], house: [u8; 32]) -> Result<Ranged, String> {
+/// The pool of a network that begins, at `price` lamports for tokens: the ranges of `house`, for just what they take. `over`: it has that part of the usual liquidity.
+pub fn first(price: [u64; 2], house: [u8; 32], over: u64) -> Result<Ranged, String> {
     let [lamports, tokens] = price.map(u128::from);
     let root = (lamports << 64).checked_div(tokens).ok_or("a price")?.isqrt() << 32;
     let at = |k: i64| root / 1_000 * (1_000 + 25 * k) as u128;
     PLACES.iter().try_fold(Ranged::start(root).ok_or("a price")?, |s, (a, b, n)| {
-        let range = Wanted { owner: house, lower: at(*a), upper: at(*b), liquidity: n * UNIT };
+        let range = Wanted { owner: house, lower: at(*a), upper: at(*b), liquidity: n * UNIT / over };
         let paid = amounts(range.liquidity, range.lower, range.upper, root, true).ok_or("a price that is too far out")?;
         Ok(s.act(&Act::Mint { range, paid, nonce: 0, opening: Opening { exits: vec![], keys: vec![] } })?.0)
     })
