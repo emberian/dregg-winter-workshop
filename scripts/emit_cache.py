@@ -87,6 +87,20 @@ def sources(files):
     return digest([(p, source(p)) for p in sorted(files)])
 
 
+def own(files):
+    """Without the sources of Lake packages, which lake-manifest.json pins and only a machine that builds Lean has."""
+    return sources(p for p in files if "/.lake/packages/" not in p)
+
+
+def unchanged(r):
+    if r.get("platform") != list(PLATFORM) or not r.get("files"):
+        return False
+    if sources(r["files"]) == r["inputs"]:
+        return True
+    packages = {p.partition("/.lake/packages/")[0] + "/.lake/packages" for p in r["files"] if "/.lake/packages/" in p}
+    return bool(packages) and not any(Path(p).exists() for p in packages) and own(r["files"]) == r.get("own")
+
+
 def lake_record(project, target):
     binary = Path(project) / ".lake/build/bin" / target
     if "/" in target:
@@ -134,7 +148,7 @@ def lake_record(project, target):
     if not files or trace.get("synthetic"):
         return dict(artifact=identity)
     files.update(f"{p}/{cfg}" for p in projects for cfg in CONFIG)
-    return dict(artifact=identity, files=sorted(files), inputs=sources(files), platform=list(PLATFORM))
+    return dict(artifact=identity, files=sorted(files), inputs=sources(files), own=own(files), platform=list(PLATFORM))
 
 
 def executables(job):
@@ -152,8 +166,8 @@ def build(jobs, old, logs, opts, broken):
             r = old.get(k, {})
             # A receipt is useful for a hit. If we actually need to run
             # something we always ask Lake to validate or build it first.
-            if not opts.check and r.get("platform") == list(PLATFORM) and r.get("files") and sources(r["files"]) == r["inputs"]:
-                records[k] = r
+            if not opts.check and unchanged(r):
+                records[k] = r if "own" in r else r | {"own": own(r["files"])}
             else:
                 pending.setdefault(d, set()).add(exe)
     if not opts.no_build:

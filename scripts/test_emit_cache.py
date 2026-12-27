@@ -339,6 +339,27 @@ mod tests {
             self.assertIn("1 verified in place", again)
             self.assertNotIn("lake build", again)
 
+    def test_a_record_holds_where_no_package_is(self):
+        import emit_cache as E
+        pkg = "p/.lake/packages/svm/Svm.lean"
+        files = ["p/A.lean", "p/lake-manifest.json", pkg]
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        for f in files:
+            self.write(f, "one")
+        os.chdir(self.root)
+        r = dict(files=files, inputs=E.sources(files), own=E.own(files), platform=list(E.PLATFORM))
+        self.assertTrue(E.unchanged(r))
+        self.write(pkg, "two")
+        E.source.cache_clear()
+        self.assertFalse(E.unchanged(r))
+        shutil.rmtree(self.root / "p/.lake")
+        self.assertTrue(E.unchanged(r))
+        self.assertFalse(E.unchanged({k: v for k, v in r.items() if k != "own"}))
+        self.write("p/lake-manifest.json", "another revision")
+        E.source.cache_clear()
+        self.assertFalse(E.unchanged(r))
+
     def test_every_command_of_the_manifest_is_reviewed(self):
         """A row whose command changed is made again by every emission and every lane, until its fingerprint in COMMANDS is renewed.
         See first that it opens nothing but its sources and files of the jobs before it."""
