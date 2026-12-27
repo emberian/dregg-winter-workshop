@@ -25,6 +25,7 @@ Use `/ready` for alerts and rollouts, and `/health` only to see whether to resta
 * Solana has not answered it for ten seconds, or twenty times its poll interval if that is longer;
 * the vault is frozen, unless the node is a light client or a watchtower, which still have work then;
 * the vault holds less than it owes;
+* its disk does not take what it writes. It signs nothing then, since it writes down first what it signs. It goes on by itself when there is room again, unless the reason says that it has to be started again;
 * it is a light client and lacks the last settled state, or the notes of an earlier batch: a wallet that asked it might miss some of its own;
 * it makes batches, and the account that pays for its transactions has less than 20,000,000 lamports, some 25 batches by proof;
 * it makes batches, and for three minutes none has settled while one waits. The reason names the batch, says whether it lacks a proof, signatures or Solana, and quotes the last refusal;
@@ -64,6 +65,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `alarms_total` | it rises. The label `kind` says what the node found: the table below |
 | `payer_lamports` | near what a day of batches costs (below). This account pays for the transactions, and lends Solana the account of each check. A sequencer is not ready under 20,000,000 |
 | `wal_bytes`, `disk_free_bytes` | the disk is filling: the first is the node's own log, the second all that is left where its directory is, whoever fills it |
+| `disk_refuses` | 1. The node's last write failed, and it signs nothing. `disk_error` in `/status` says why |
 
 ### What to be woken by
 
