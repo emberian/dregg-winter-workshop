@@ -448,6 +448,22 @@ fn a_node_that_grows_is_said() {
     assert_eq!(h.said()["sequencer"], serde_json::json!(Most { most_mb: 3_500, at_batch: Some(64), last_mb: 3_200 }));
 }
 
+/// Five minutes without a batch are too long, counted anew when somebody goes or comes back on purpose, and not when somebody who is behind says less. Each standstill is said once.
+#[test]
+fn a_network_that_stands_still_is_said_to() {
+    let nobody = BTreeSet::new();
+    let away = BTreeSet::from(["producer-4".to_string()]);
+    assert_eq!([1, 2, 5].map(|slot_len| run::still::most(16 * slot_len).as_secs()), [300, 300, 720]);
+    let mut s = run::still::Still::new(run::still::most(32));
+    let mut look = |at: u64, settled: Option<u64>, down: &BTreeSet<String>| s.look(Duration::from_secs(at), settled, down).is_some();
+    assert_eq!([look(0, Some(7), &nobody), look(300, Some(7), &nobody), look(301, None, &nobody), look(400, Some(6), &nobody)], [false, false, true, false]);
+    assert_eq!([look(410, Some(8), &nobody), look(600, Some(8), &away), look(890, Some(8), &nobody), look(1_190, Some(8), &nobody)], [false; 4]);
+    assert_eq!([look(1_191, Some(8), &nobody), look(1_192, Some(9), &nobody), look(1_493, Some(9), &nobody)], [true, false, true]);
+    let v = s.said();
+    assert_eq!((&v["longest"]["seconds"], &v["longest"]["after_batches"], &v["longest"]["down"][0]), (&781.into(), &8.into(), &"producer-4".into()));
+    assert_eq!((&v["longest_with_nobody_down"]["seconds"], &v["longest_with_nobody_down"]["after_batches"]), (&400.into(), &7.into()));
+}
+
 /// A machine that says that nobody listens is there. One that says nothing is not.
 #[test]
 fn a_machine_that_refuses_is_there() {
