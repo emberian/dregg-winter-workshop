@@ -23,10 +23,14 @@ test("a resting order, another key or a missing proof cannot count as a keeper f
 });
 
 test("owner collection must match the pending escrow and both approved commitments", () => {
-  const order = { ...packet, keeperCap: undefined };
+  const { keeperCap, ...order } = packet;
   const pending = { pendingSelfSettle: true, escrowCm: escrow };
   const request = { escrowCm: escrow, proof: "01", moneyRecord: { commitment: receipt.money }, goodsRecord: { commitment: receipt.goods } };
   assert.deepEqual(flowEvidence(order, pending, "test", { request, payout: receipt }), { input, ...receipt });
+  for (const key of ["keeperCap", "keeper_cap", "sell", "size", "limitTick", "least", "amount"]) {
+    assert.throws(() => flowEvidence({ ...order, [key]: keeperCap }, pending, "test", { request, payout: receipt }), /owner order field/);
+    assert.throws(() => flowEvidence(order, pending, "test", { request: { ...request, [key]: keeperCap }, payout: receipt }), /collection field/);
+  }
   assert.throws(() => flowEvidence(order, pending, "test", { request, payout: { ...receipt, money: "other" } }), /collection/);
   assert.throws(() => flowEvidence(order, pending, "test", { request: { ...request, escrowCm: "other" }, payout: receipt }), /collection/);
 });

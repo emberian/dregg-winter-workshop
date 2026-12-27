@@ -142,10 +142,11 @@ test("a lost flow receipt retries only the approved packet at the pinned keeper"
   const keeper = network.sequencer;
   kept.set("network", { ...network, flow: { epochKey: "464c4f574b45593100", keeper, base: "1", step: "1", size: "1" } });
   await wallet.create(await backupOf(new Uint8Array(32)), "correct horse battery");
-  const submissions = [];
+  const submissions = [], paths = [];
   globalThis.fetch = async (url, options) => {
     assert.equal(new URL(url).origin, keeper);
     if (new URL(url).pathname === "/state") return Response.json({ ok: { of: null, window: [], slot: "1" } });
+    paths.push(new URL(url).pathname);
     submissions.push(options.body);
     if (submissions.length === 1) throw new Error("lost acknowledgement");
     return Response.json({ ok: { waits: true } });
@@ -170,7 +171,14 @@ test("a lost flow receipt retries only the approved packet at the pinned keeper"
   assert.equal(JSON.parse(submissions[0]).flowAdmit, "07");
   assert.equal(first.clearingFee, "5");
   assert.equal(second.clearingFee, "5");
-  assert.equal("clearingFee" in JSON.parse(submissions[0]), false);
+  const packet = JSON.parse(submissions[0]);
+  for (const k of ["keeperCap", "keeper_cap", "clearingFee", "sell", "amount", "least"]) assert.equal(k in packet, false);
+  assert.deepEqual(paths, ["/swap", "/swap"]);
+  const keeperResult = await wallet.approve({ submitFlowOrder: { ...request.submitFlowOrder, collectForMe: true } });
+  assert.equal(keeperResult.settled.waits, true);
+  assert.equal(paths[2], "/swap/keeper");
+  assert.equal(JSON.parse(submissions[2]).keeperCap, "private-opening");
+  assert(!JSON.stringify(keeperResult).includes("private-opening"));
 });
 
 test("the worker copies answers before releasing shared memory, including errors", () => {

@@ -4,6 +4,7 @@ import { For, type JSX, Show, batch, createMemo, createSignal } from "solid-js";
 import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { TOKEN, base58, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
+import { FlowSettlement } from "./flow_settlement";
 import { flowLimit, lotSize, split } from "../flow-order";
 import { usableReserves } from "../objects";
 import { recordQuoteMs } from "../lens";
@@ -191,7 +192,9 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
   const total = () => flowTranches().reduce((n, t) => n + t.amountAtoms, 0n);
   const [receipts, setReceipts] = createSignal<string[]>([]);
   const [paused, setPaused] = createSignal(false);
+  const [keeper, setKeeper] = createSignal(false);
   const submitFlow = doing(async () => {
+    const useKeeper = keeper();
     const network = p.chain.network(), tranches = flowTranches(), sell = sellTokens();
     if (!hasLiveFlow()) throw new Error("This network cannot take private orders.");
     if (!tranches.length || paused()) throw new Error(amountError() ?? "Review the order breakdown before submitting.");
@@ -201,7 +204,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
     for (const t of tranches) {
       try {
         if (network !== p.chain.network() || ledger !== p.session.ledger()) throw new Error("Wallet or network changed.");
-        const entry = await p.session.actEntry(l => l.swap(sell, t.amountAtoms, t.leastAtoms));
+        const entry = await p.session.actEntry(l => l.swap(sell, t.amountAtoms, t.leastAtoms, undefined, useKeeper));
         const terms = `Give ${sell ? token(t.amountAtoms) : sol(t.amountAtoms)}, minimum ${sell ? sol(t.leastAtoms) : token(t.leastAtoms)}`;
         setReceipts(prev => [...prev, `${terms} · ${entry.status === "unconfirmed" ? "Unconfirmed. " : ""}${plainly(entry.detail, asset)}`]);
         if (entry.status === "unconfirmed") {
@@ -370,7 +373,8 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
               <p class="note">Total to send <strong>{sellTokens() ? token(total()) : sol(total())}</strong></p>
             </Show>
             <Show when={hasLiveFlow()} fallback={<p class="notice">This node cannot take private orders. <a href="#/network/node">Choose another node</a></p>}>
-              <p class="fine">The sequencer sees the side, size and limit. Each order goes separately and may fill independently.</p>
+              <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
+              <p class="fine">Each order goes separately and may fill independently.</p>
               <Go of={submitFlow} name={flowTranches().length > 1 ? `Submit ${flowTranches().length} orders` : "Submit private order"}
                 busy="Sending orders…" disabled={!flowTranches().length || paused()} />
               <Show when={receipts().length}><ol aria-label="Order receipts" aria-live="polite">
@@ -408,7 +412,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
             ["Total", sellTokens() ? token(total()) : sol(total())],
           ]}
           wireFacts={[
-            ["Sequencer", "Reads each order’s side, size and limit"],
+            ["Settlement", keeper() ? "The keeper reads each order’s side, size and limit" : "The wallet keeps the opening and proves the payout"],
             [
               "FlowOrderCiphertext",
               `${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B each (FLOWORD1: 84,800 B u + 3,328 B w + 72 B hdr) × ${flowTranches().length} tranche${flowTranches().length === 1 ? "" : "s"} + Pool5Spend proof`,
@@ -440,8 +444,8 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
               },
             },
           }}
-          cli={`curl -sS -X POST "${p.chain.url()}/swap" -H "content-type: application/json" --data-binary @flow-order.json`}
-          sdk={`const ledger = session.ledger();\nfor (const [amount, least] of [${flowTranches().map(t => `[${t.amountAtoms}n, ${t.leastAtoms}n]`).join(", ")}]) {\n  if (ledger !== session.ledger()) throw new Error("Wallet changed.");\n  const entry = await session.actEntry(l => l.swap(${sellTokens()}, amount, least));\n  console.log(entry.detail);\n  if (entry.status === "unconfirmed") break;\n}`}
+          cli={`curl -sS -X POST "${p.chain.url()}/swap${keeper() && (p.chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs !== true ? "/keeper" : ""}" -H "content-type: application/json" --data-binary @flow-order.json`}
+          sdk={`const ledger = session.ledger();\nfor (const [amount, least] of [${flowTranches().map(t => `[${t.amountAtoms}n, ${t.leastAtoms}n]`).join(", ")}]) {\n  if (ledger !== session.ledger()) throw new Error("Wallet changed.");\n  const entry = await session.actEntry(l => l.swap(${sellTokens()}, amount, least, undefined, ${keeper()}));\n  console.log(entry.detail);\n  if (entry.status === "unconfirmed") break;\n}`}
         /></Show>
       </Tool>
     </>

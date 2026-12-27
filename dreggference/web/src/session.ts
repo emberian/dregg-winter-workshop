@@ -296,8 +296,8 @@ export function createSession(chain: Chain) {
     finally { if (ledger === l) paying = false; }
   }
 
-  /** The wallet of this page settles the private orders that cleared, unasked: the user said whom they pay when they sent them, nobody else can settle them, and it spends nothing (`Ledger.collectOrders`). What stays is looked at again
-   *  with the next batch, and has a button. */
+  /** Collect the embedded wallet's owner orders on return and on new batches.
+   * A proof can only pay the approved recipients. Delegated orders still have a manual retry. */
   async function settled(some: boolean): Promise<void> {
     if (!some || !keeper || !ledger) return;
     const l = ledger;

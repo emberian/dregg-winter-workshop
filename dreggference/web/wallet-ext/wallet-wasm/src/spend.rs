@@ -102,6 +102,8 @@ record! {
         epoch_slots: Num,
         /// `None`: no note of the account leaves a frozen vault by a proof.
         exit: Option<AtTheEnd>,
+        /// Display metadata on /state. Proof selection uses the pinned key and profile.
+        proof_mode: Option<String>,
         pub profile: Profile,
         /// Every note's commitment, in order, and every nullifier.
         leaves: Vec<Hex<32>>,
@@ -113,7 +115,7 @@ record! {
 }
 
 record! {
-    /// The pinned market's epoch key and price ladder. Its sequencer acts as the holder's settlement keeper.
+    /// The pinned market's epoch key and price ladder. A user may authorize the receiving node to collect.
     #[derive(Clone, Debug)]
     pub struct FlowMarket {
         pub epoch_key: Bytes,
@@ -140,9 +142,10 @@ record! {
         avoid: Option<Vec<Hex<32>>>,
         /// What the account's venue asks beside the spend, where it asks for anything.
         gate: Option<Gate>,
-        /// The user lets the sequencer read the order (`KeeperFillCap`), which then pays it in its batch. It is asked for, and sent, only where Solana follows every leg of the account itself and reads no
-        /// order that waits. Everywhere else nobody is sent what opens an order, whatever this says: it clears by its ciphertext, and this wallet settles it.
+        /// Disclose to a keeper for a vault which follows every leg in the clearing batch.
         use_keeper: Option<bool>,
+        /// Separate consent to give the receiving node a deferred collection job.
+        collect_for_me: Option<bool>,
     }
 }
 
@@ -912,8 +915,12 @@ impl Swap {
         let order = FlowOrder::new(pins, &self.of, self.sell, amount, least, self.until.0, self.to.as_ref())?;
         let FlowOrder { market, scope, venue, ladder, give, goods, spec, collateral, intent, .. } = order;
         let FlowOrderSpec { lot_qty: lots, limit_tick, .. } = spec;
-        let keeperless = !self.of.key().on_l1();
-        if !keeperless && !self.use_keeper.unwrap_or(false) {
+        let on_l1 = self.of.key().on_l1();
+        if on_l1 && self.collect_for_me.unwrap_or(false) {
+            return Err("This vault requires settlement in the clearing batch.".into());
+        }
+        let keeperless = !on_l1 && !self.collect_for_me.unwrap_or(false);
+        if on_l1 && !self.use_keeper.unwrap_or(false) {
             return Err("This vault requires a keeper. Review disclosure of the order terms before submitting.".into());
         }
         let key = FlowEpochKey::from_bytes(&market.epoch_key.0).map_err(|e| format!("Invalid pinned flow epoch key: {e:?}"))?;
@@ -945,12 +952,16 @@ impl Swap {
         let terms_effect = if keeperless {
             info(
                 "Who learns the terms",
-                "Nobody. The sequencer receives an encrypted order, of which only the sum over a batch is ever opened. This wallet collects the payout after clearing.",
+                "Your wallet keeps the opening and collects after clearing. The batch sum is public. A trader who knows the other orders can infer yours.",
             )
         } else {
             warn(
                 "Who learns the terms",
-                format!("{}, which settles the order. Everybody else gets a ciphertext, of which only the sum over a batch is ever opened", market.keeper),
+                if on_l1 {
+                    format!("{} and producers receiving the opening can read your side, size and limit and settle in the clearing batch", market.keeper)
+                } else {
+                    format!("{} can read your side, size and limit and can collect while you are offline. If it stops, collect here yourself", market.keeper)
+                },
             )
         };
         let mut effects = vec![
@@ -963,7 +974,7 @@ impl Swap {
             spends(give, &picked, amount),
             info("Clearing fee", format!("{} lamports included in the maximum, charged once when the batch spends the order, even on a partial fill or refund", made[2].amount)),
             info("Limit", format!("{lots} lots of {goods} units, at tick {limit_tick} of the market's prices")),
-            info("If the price does not reach the limit", format!("the note stays yours and the order waits, until slot {}. It may be filled in part, and then the rest comes back", self.until.0)),
+            info("While waiting", format!("The order can clear through slot {}. Collect both notes even for a partial or zero fill. An expired, uncleared order leaves your note unspent.", self.until.0)),
             terms_effect,
             info("Pinned flow key", format!("{} (threshold {} of {seats})",
                 hex(&digest50(b"solana2-wallet.flow-key/v1", &[&market.epoch_key.0])[..16]), key.threshold_weight)),

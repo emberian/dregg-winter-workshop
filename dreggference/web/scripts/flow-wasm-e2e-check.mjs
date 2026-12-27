@@ -47,7 +47,8 @@ const plays = {
   "/node/status": () => ({ role: "light_client", epoch: 0, certified_seq: Number(header.seq), l1_slot: 1, shows_settled: false, vault: null, producers: null, sealed: null }),
   "/node/state": () => ({ batches: String(BigInt(header.seq) + 1n), slot: "42", commitment: header.postState, light: light.package, of: null, pool: null, window: [], cleared: null }),
   "/node/relays": () => ({ relays: 0 }),
-  "/node/swap": body => { handed.push(JSON.parse(body)); return { waits: true, until: handed.at(-1).until, met: false }; },
+  // This checker decodes the keeper's opening, so explicitly opt into collection.
+  "/node/swap/keeper": body => { handed.push(JSON.parse(body)); return { waits: true, until: handed.at(-1).until, met: false }; },
 };
 const server = createServer(async (q, s) => {
   let body = ""; for await (const x of q) body += x;
@@ -134,13 +135,13 @@ async function opened(browser, who, unprepared) {
   return { who, context, page, of };
 }
 /** Two lots at tick `t` or below, or a sale of two at `t` or above: a grain of 256 units costs 10,000 lamports and one more a tick, for each unit. */
-const terms = (sell, t) => { const money = String(2 * 256 * (10_000 + t)); return sell ? { sell, amount: "512", least: money } : { sell, amount: money, least: "512" }; };
+const terms = (sell, t) => { const money = String(2 * 256 * (10_000 + t)); return sell ? { sell, amount: "512", least: money } : { sell, amount: String(Number(money) + 2 * 5000), least: "512" }; };
 async function order({ page, of }, sell, tick) {
   const want = terms(sell, tick), had = handed.length;
   await page.evaluate(({ of, want }) => {
     window.proofs.length = 0; window.asked = performance.now();
     const w = window.wallet;
-    window.answer = w.features["solanasquared:shielded"].swap({ account: w.accounts[0], of, useKeeper: true, sell: want.sell, amount: BigInt(want.amount), least: BigInt(want.least), until: 99n })
+    window.answer = w.features["solanasquared:shielded"].swap({ account: w.accounts[0], of, collectForMe: true, sell: want.sell, amount: BigInt(want.amount), least: BigInt(want.least), until: 99n })
       .then(r => ({ at: performance.now(), keys: Object.keys(r), spend: Array.from(r.spend, x => x.toString(16).padStart(2, "0")).join(""), nullifier: r.nullifier, settled: r.settled }), e => ({ error: String(e?.message ?? e) }));
   }, { of, want });
   const approve = page.getByRole("button", { name: "Approve", exact: true });
@@ -153,6 +154,7 @@ async function order({ page, of }, sell, tick) {
   });
   assert.equal(r.answer.error, undefined);
   assert.deepEqual([handed.length, handed.at(-1).spend, r.answer.settled.waits], [had + 1, r.answer.spend, true]);
+  assert.ok(handed.at(-1).keeperCap, "missing explicit keeper opening");
   assert(!JSON.stringify(r.answer).includes(handed.at(-1).keeperCap) && !r.answer.keys.some(k => /cap|cipher|key|seed|job/i.test(k)), "the page is told no terms and no secret");
   return { sell, tick, ...r, packet: handed.at(-1) };
 }
@@ -220,7 +222,7 @@ async function workers(cdp) {
 /** The key that spends the notes, from the job that the wallet's module leaves for its prover: here, from the recovered seed. */
 function spendingKey(seed, of) {
   core.open(seed.slice());
-  const pins = { bridge: fill(32, 97), vault: light.anchor.slice(16, 80), chain: fill(50, 11), instance, flow: market }, request = { submitFlowOrder: { of, useKeeper: true, ...terms(false, 64), until: "99" } };
+  const pins = { bridge: fill(32, 97), vault: light.anchor.slice(16, 80), chain: fill(50, 11), instance, flow: market }, request = { submitFlowOrder: { of, collectForMe: true, ...terms(false, 64), until: "99" } };
   const { shown, refused } = core.call({ review: { request, pins } });
   assert.equal(refused, null, "the recovered wallet reads the same notes");
   core.call({ authorize: { request, pins, shown, random: fill(32, 1) } });

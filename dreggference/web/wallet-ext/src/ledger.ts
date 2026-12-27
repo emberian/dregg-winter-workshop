@@ -4,6 +4,7 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
+import { flowQuote } from "../../src/flow-order.ts";
 import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, NotTaken, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, behindRelays, words } from "./node.ts";
 import { CleanVault, verifiedWindow, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
@@ -59,8 +60,10 @@ export type Entry = {
   leaving?: { to: string; lamports: string; from: string; until: string; ofNote: boolean } | undefined;
   /** Lamports in an account that this seed opens, for whoever has it. */
   link?: { seed: string; lamports: string; taken: boolean };
+  /** Saved before the signing wallet can send the order. Match its local receipt after an interruption. */
+  draft?: { sell: boolean; amount: string; least: string; to?: string; delegated?: boolean } | undefined;
   /** An offer of a shielded note, by the intent's commitment and the note's nullifier. `gone`: its note is spent, or no batch fills it any more. */
-  offer?: { intent: string; nullifier: string; secondNullifier?: string; to?: string; sell: boolean; amount: string; least: string; until: string; gone?: boolean };
+  offer?: { intent: string; nullifier: string; secondNullifier?: string; to?: string; sell: boolean; amount: string; least: string; until: string; delegated?: boolean; gone?: boolean };
   /** The name that was paid or taken, and of one that was paid the key that it went by. */
   name?: string; owner?: string;
   /** Deposits in the hall of baskets that this wallet has not taken out. */
@@ -150,7 +153,7 @@ const LOOKS = BigInt(AGAIN + 2) * SIGNED_FOR + 16n;
 /** What the list keeps: the last thirty, and before them whatever the wallet has to find again: an exit that nobody claimed or that no batch is known to have, a link that
  *  nobody opened, deposits in the hall, and an offer that a batch may still fill. */
 export const kept = (l: Entry[]): Entry[] =>
-  l.filter((e, i) => i < 30 || (e.exit && !e.exit.claimed) || e.leaving || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone));
+  l.filter((e, i) => i < 30 || (e.exit && !e.exit.claimed) || e.leaving || e.draft || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone));
 
 /** Lamports in the account of a link by what `payment` finds there: `null` where no batch ever paid them. Only the seed gets them back, so while nobody can say, they are there. */
 export async function stillIn(link: NonNullable<Entry["link"]>, payment: (seed: string) => Promise<string | null>): Promise<bigint | null> {
@@ -303,7 +306,7 @@ export class Ledger {
     try { const c = this.#checked(n, s); batch = c && { seq: c.seq, postState: c.postState, signers: c.signers, soundnessBits: c.soundnessBits, bytes: s.light.length / 2 }; } catch (e) { batch = { error: said(e) }; }
     const good = !batch || !("error" in batch);
     const notes = good && s.of ? await this.wallet.holdings(s.of) : [];
-    const activity = await this.activity(), waiting = good ? this.#waiting(s, activity) : [];
+    const activity = good ? await this.#orders() : await this.activity(), waiting = good ? this.#waiting(s, activity) : [];
     if (good) {
       for (const a of activity) if (a.leaving && a.status !== "working") await this.#looks(node, s, a);
       // A window can shut without another batch. A cleared escrow still
@@ -311,7 +314,8 @@ export class Ledger {
       for (const w of waiting) {
         if (w.unknown) continue;
         const a = activity.find(a => a.id === w.id)!;
-        const detail = w.cleared ? "The order cleared. Collect the payout from your waiting offers." :
+        const detail = w.cleared && a.offer?.delegated ? "The keeper can collect. You can also collect the payout here." :
+          w.cleared ? "The order cleared. Collect the payout from your waiting offers." :
           w.over ? "Window closed without a trade. The note is still in your wallet." : "The encrypted order is waiting for a clearing batch.";
         if (a.status !== "done" || a.detail !== detail) {
           a.status = "done"; a.detail = detail;
@@ -319,7 +323,13 @@ export class Ledger {
         }
       }
       // The list may let go of an offer that no batch fills any more.
-      for (const a of activity) if (s.of && a.offer && !a.offer.gone && a.status === "done" && !waiting.some(w => w.id === a.id)) await this.#note(a.id, { offer: { ...a.offer, gone: true } });
+      for (const a of activity) if (s.of && a.offer && !a.offer.gone && a.status === "done" && !waiting.some(w => w.id === a.id)) {
+        a.offer = { ...a.offer, gone: true };
+        // The input may also have been spent elsewhere. Only a payout
+        // receipt can tell the user that this particular order paid.
+        if (a.offer.delegated) a.detail = "This order is no longer pending. Check the recipient’s notes.";
+        await this.#note(a.id, { offer: a.offer, detail: a.detail });
+      }
     }
     const exits = await Promise.all(activity.filter(a => a.exit && a.seq).map(async (a): Promise<Exit> => {
       const settled = !("error" in l1) && BigInt(l1.settled) > BigInt(a.seq!);
@@ -378,10 +388,15 @@ export class Ledger {
   }
 
   #note(id: string, change: Partial<Entry>): Promise<void> {
-    const done = this.#writes.then(async () => {
+    const write = async () => {
       const l = await this.activity(), at = l.findIndex(e => e.id === id);
       if (at < 0) l.unshift({ id, at: Date.now(), title: "", status: "working", detail: "", ...change }); else l[at] = { ...l[at]!, ...change };
       await this.#lists.set("activity", kept(l));
+    };
+    // Separate tabs can otherwise overwrite each other's pending claims.
+    const done = this.#writes.then(async () => {
+      if (globalThis.navigator?.locks) await navigator.locks.request("solana2-wallet-activity", write);
+      else await write();
     });
     this.#writes = done.catch(() => {});
     return done;
@@ -445,7 +460,14 @@ export class Ledger {
 
   // --- Shielded notes ---
 
-  async quote(sell: boolean, amount: bigint): Promise<string> { return (await (await this.#pinned()).node.quote(sell, amount)).pays; }
+  async quote(sell: boolean, amount: bigint, privateFlow = true): Promise<string> {
+    const { node, n } = await this.#pinned();
+    if (!privateFlow) return (await node.quote(sell, amount)).pays;
+    const { pool, flowBuyLotFee } = await node.state();
+    const q = pool && n.flow && flowQuote(n.flow, sell, amount, BigInt(flowBuyLotFee ?? "0"), BigInt(pool.lamports), BigInt(pool.tokens));
+    if (!q) throw new Error("This amount must fund a whole lot at the current price.");
+    return String(q.pays);
+  }
 
   faucet(initial = false): Promise<Entry> {
     return this.#do("Test SOL from the faucet", async id => {
@@ -469,21 +491,59 @@ export class Ledger {
     });
   }
 
+  // If the page closed between /swap and the activity write, recover the
+  // identifiers locally. Do not sign again or re-send anything to the node.
+  async #orders(): Promise<Entry[]> {
+    const entries = await this.activity();
+    for (const a of entries) {
+      if (!a.draft || a.status === "working") continue;
+      const r = await this.wallet.approve({ flowReceipt: { id: a.id } }).catch(() => undefined);
+      // Another tab can see a draft while the signing wallet is still
+      // preparing the proof. An empty receipt cannot retire that draft.
+      if (!r || (!r.intent && a.status !== "failed")) continue;
+      if (typeof r.intent === "string" && typeof r.nullifier === "string" && typeof r.until === "string") {
+        a.offer = { ...a.draft, intent: r.intent, nullifier: r.nullifier, until: r.until,
+          ...(typeof r.secondNullifier === "string" ? { secondNullifier: r.secondNullifier } : {}) };
+        a.status = "unconfirmed";
+      }
+      await this.#note(a.id, { draft: undefined, status: a.status, ...(a.offer ? { offer: a.offer } : {}) });
+      if (a.offer) await this.#recorded(a.id);
+    }
+    return entries;
+  }
+
+  async #recorded(id: string): Promise<void> {
+    await this.wallet.approve({ flowReceipt: { id, recorded: true } }).catch(() => {});
+  }
+
   /** `to` is a payment address of somebody else, who is paid instead of this wallet. */
-  swap(sell: boolean, amount: bigint, least: bigint, to?: string): Promise<Entry> {
-    return this.#do("Private swap", async () => {
+  swap(sell: boolean, amount: bigint, least: bigint, to?: string, useKeeper = false): Promise<Entry> {
+    return this.#do("Private swap", async id => {
       const { node, n } = await this.#pinned(), s0 = await this.#shielded(node, n), { of } = s0, until = BigInt(s0.slot) + WAITS;
       const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
       if (!n.flow) throw new Error("This network has no pinned flow epoch key and settlement keeper.");
-      const p = await this.wallet.approve({ submitFlowOrder: { of, sell, amount, least, until, to, avoid, useKeeper: (of.exit as { legs?: boolean } | null | undefined)?.legs === true, gate: await this.#gate(node) } });
-      const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
-        ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least), until: String(p.until) };
+      const needsKeeper = (of.exit as { legs?: boolean } | null | undefined)?.legs === true;
+      if (needsKeeper && !useKeeper) throw new Error("This vault requires a keeper. Choose keeper collection to share your order terms.");
+      const delegated = useKeeper && !needsKeeper;
+      const draft = { ...(delegated ? { delegated } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
+      if (!needsKeeper) await this.#note(id, { draft });
+      const p = await this.wallet.approve({ submitFlowOrder: { ...(!needsKeeper ? { receiptId: id } : {}), of, sell, amount, least, until, to, avoid, useKeeper: useKeeper && needsKeeper,
+        ...(delegated ? { collectForMe: true } : {}), gate: await this.#gate(node) } });
+      const offer = { ...draft, intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
+        ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), until: String(p.until) };
       const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; shut?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
-      if (result.unanswered) return { status: "unconfirmed", offer, detail: "The keeper did not acknowledge the order. Private swaps cannot enter the L1 inbox. Submit the same terms to check the original order and retry it if needed." };
+      if (!needsKeeper) {
+        const live = result.unanswered || result.shut || result.waits || result.pendingSelfSettle;
+        await this.#note(id, { draft: undefined, ...(live ? { offer } : {}) });
+        await this.#recorded(id);
+      }
+      if (result.unanswered) return { status: "unconfirmed", offer, detail: "The node did not acknowledge the order. Private swaps cannot enter the L1 inbox. Submit the same terms to check the original order and retry it if needed." };
       if (result.shut) return { offer, detail: "Window closed without a trade. Check the note in your wallet." };
       if (result.closed) return { detail: "The earlier order expired or its note was spent. Check the wallet balance before placing another order." };
+      if (result.waits === false && !result.pendingSelfSettle && !result.money) return { detail: "The sum opened without a trade. Your note is unspent." };
+      if (delegated && (result.waits || result.pendingSelfSettle)) return { offer, detail: "The keeper can collect both notes after clearing. You can also collect them yourself." };
       if (result.pendingSelfSettle) return { offer, detail: "The order cleared. This wallet collects the payout." };
-      if (result.waits) return { offer, detail: "The encrypted order is waiting for a clearing batch. This wallet collects the payout when it clears." };
+      if (result.waits) return { offer, detail: useKeeper ? "The keeper will settle when the order clears." : "Waiting for clearing. Reopen this wallet here to collect both notes." };
       if (!result.money || !result.goods || result.price === undefined) throw new Error("The keeper returned an incomplete settlement receipt.");
       const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq;
       const held = to === undefined ? await this.wallet.holdings(s.of) : [];
@@ -500,7 +560,7 @@ export class Ledger {
     });
   }
 
-  /** Collect every order of this wallet that cleared, one after another, and how many. Nobody else can, and nothing is asked of the user: a settlement pays whom the approved order names, by the rule that
+  /** Collect cleared orders unless the user chose a keeper. No additional approval is needed here because a settlement pays whom the approved order names, by the rule that
    *  the clearing is, and spends nothing. What fails stays where it is, for as long as it takes, and is tried again at the next call. */
   async collectOrders(): Promise<number> {
     if (this.#collecting) return 0;
@@ -508,7 +568,9 @@ export class Ledger {
     let done = 0;
     try {
       const { node, n } = await this.#pinned();
-      const cleared = this.#waiting(await this.#shielded(node, n), await this.activity()).filter(w => w.cleared);
+      const activity = await this.#orders();
+      const delegated = new Set(activity.filter(e => e.offer?.delegated).map(e => e.id));
+      const cleared = this.#waiting(await this.#shielded(node, n), activity).filter(w => w.cleared && !delegated.has(w.id));
       for (const { id } of cleared) await this.settleFlow(id).then(() => { done++; }, () => {});
     } finally { this.#collecting = false; }
     return done;

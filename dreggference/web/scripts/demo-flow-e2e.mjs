@@ -19,7 +19,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules \
 //     node dreggference/web/scripts/demo-flow-e2e.mjs --localnet --bin <path/to/solana-squared> [--dist DIR]
 import assert from "node:assert/strict";
-import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeSwap, optionalLine, readyNode } from "./demo-checks.mjs";
+import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode } from "./demo-checks.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -463,6 +463,12 @@ try {
   const beforeSwap = await fetchJson(`${nodeUrl}/state`);
   await openLimits();
   await tool.getByLabel("Amount to split").fill(SWAP_AMOUNT_SOL);
+  const perLeg = beforeSwap.of.exit?.legs === true;
+  if (perLeg) await flowPanel.getByLabel("Let a keeper collect for me").check();
+  const owner = perLeg ? undefined : observeCollection(context, nodeUrl, TIMEOUT_MS, async () => {
+    const collect = page.getByRole("button", { name: "Collect payout", exact: true }).first();
+    await approveAllWhile((async () => { await collect.click(); await collect.waitFor({ state: "hidden" }); })(), /Self-settle a cleared shielded flow order/);
+  });
   const swapResponse = observeSwap(context, nodeUrl);
   const swapStart = Date.now();
   const { outcome: swapOutcomeText } = await approveAllWhile((async () => {
@@ -476,7 +482,7 @@ try {
     return text;
   })(), /Submit a shielded flow order/i);
 
-  await checkClearing(await swapResponse(), nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS);
+  await checkClearing(await swapResponse(), nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS, owner);
   if (SHOTS) await page.screenshot({ path: join(SHOTS, "02-after-flow-swap.png"), fullPage: true });
   step(`confidential FlowCurveOrder proved in browser & accepted in ${((Date.now() - swapStart) / 1000).toFixed(1)} s: ${swapOutcomeText.replace(/\s+/g, " ").trim()}`);
 

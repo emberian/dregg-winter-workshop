@@ -320,7 +320,7 @@ export class Node {
   /** Something on a venue, answered when its batch is certified. */
   market<T>(act: Record<string, unknown>): Promise<T> { return this.#ask("/market", actionJson(act)); }
   /** `/faucet`, `/swap`, `/flow-settle`, `/renew` and `/exit`, answered when the batch is certified. */
-  desk<T>(path: "/faucet" | "/swap" | "/flow-settle" | "/renew" | "/exit", body: Record<string, unknown>): Promise<T> { return this.#ask(path, JSON.stringify(encode(body))); }
+  desk<T>(path: "/faucet" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/exit", body: Record<string, unknown>): Promise<T> { return this.#ask(path, JSON.stringify(encode(body))); }
   /** Lamports of the network's faucet: into the account at `address` here, and to the address `to` on Solana. */
   lamports(address: string, to: string): Promise<{ signature: string; lamports: string; above: string }> { return this.#ask("/faucet", JSON.stringify({ address, to })); }
   /** Whether a contract would take a circuit. It signs nothing and changes nothing. */

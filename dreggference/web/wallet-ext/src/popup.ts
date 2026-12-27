@@ -79,6 +79,7 @@ function copies(text: string): HTMLButtonElement {
 function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: () => Promise<void> } {
   const solanaToo = n.solana !== null, links = el("div", "exits");
   const facts = el("dl", "facts"), notes = el("ul", "notes"), exits = el("div", "exits"), list = el("ul", "activity"), problem = el("p", "danger");
+  const claims = el("div", "exits");
   let last: Overview | undefined;
   const refresh = async () => {
     let o: Overview;
@@ -105,6 +106,13 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
       ...x.settled && !x.claimed ? [button("Claim", "", async () => { try { await send({ do: "claim", id: x.id }); } catch (e) { problem.textContent = said(e); } await refresh(); })] : [])));
     links.replaceChildren(...o.links.filter(l => !l.taken).map(l => el("div", "exit", el("span", "", `${sol(l.lamports)} in a link that nobody has opened`), copies(site(n) + l.seed + (site(n) && "/" + n.vault.slice(0, 8))),
       button("Take it back", "", async () => { try { await send({ do: "take", seed: l.seed }); } catch (e) { problem.textContent = said(e); } await refresh(); }))));
+    const ready = o.waiting.filter(w => w.cleared);
+    const ids = ready.map(w => w.id).join(",");
+    if (claims.dataset.ids !== ids) {
+      claims.dataset.ids = ids;
+      claims.replaceChildren(...ready.map(w => act("Cleared order " + w.id.slice(0, 8), [], "Collect payout",
+        async () => ({ do: "settleFlow", id: w.id }), refresh)));
+    }
     list.replaceChildren(...o.activity.slice(0, 8).map(e => el("li", e.status, el("strong", "", e.title), el("span", "quiet", (e.status === "working" ? " under way" : e.status === "failed" ? " not done" : " done") + (e.seq === undefined ? "" : ", batch " + e.seq)), el("p", "", e.detail))));
     const none = a === null, plain = !!a && "held" in a && (a.plain || a.held !== null);
     for (const [e, on] of [[opening, none], [deposit, !none || solanaToo], [order, !none && !plain], [withdraw, !none], [give, !none && n.oneTime], [grab, n.oneTime]] as const) e.hidden = !on;
@@ -112,14 +120,16 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
     if (n.oneTime) faucet.hidden = none;
   };
   /** The least that is taken: 1 % under what the pool pays now. */
-  const least = async (sell: boolean, amount: string) => String(BigInt(await send({ do: "quote", sell, amount }) as string) * 99n / 100n);
+  const least = async (sell: boolean, amount: string, privateFlow: boolean) => String(BigInt(await send({ do: "quote", sell, amount, privateFlow }) as string) * 99n / 100n);
   const [way, sells] = side("way"), [way2, sells2] = side("orderWay");
   const gives = text("Amount: SOL, or units of the asset", "amount"), giveOpen = text("Amount: SOL, or units of the asset", "orderAmount"), out = text("SOL", "exitAmount"), to = text("To the Solana address", "exitTo", account.address);
   const put = text("SOL", "depositAmount"), take = text("SOL", "withdrawAmount");
   const amount = (i: HTMLInputElement, sell: boolean) => units(i.value, sell ? 0 : 9);
-  const trade = (what: "swap" | "order", i: HTMLInputElement, sell: () => boolean) => async () => { const n = amount(i, sell()); return { do: what, sell: sell(), amount: n, least: await least(sell(), n) }; };
+  const keeper = field("Let a keeper collect for me", "checkbox", "useKeeper");
+  const disclosure = el("p", "quiet", "By default, return to this wallet after clearing to collect both notes. A keeper can collect while you are away and reads your side, size and limit. The batch sum is public either way.");
+  const trade = (what: "swap" | "order", i: HTMLInputElement, sell: () => boolean) => async () => { const n = amount(i, sell()); return { do: what, sell: sell(), amount: n, useKeeper: what === "swap" && keeper[1].checked, least: await least(sell(), n, what === "swap") }; };
   const faucet = act(n.oneTime ? "Test SOL, once for each account" : "Test notes", [], n.oneTime ? "Get test SOL" : "Get test notes", async () => ({ do: "faucet" }), refresh);
-  const swap = act("Swap a shielded note", [[way, gives[1]], gives], "Swap", trade("swap", gives[1], sells), refresh);
+  const swap = act("Swap a shielded note", [[way, gives[1]], gives, keeper, [disclosure, keeper[1]]], "Swap", trade("swap", gives[1], sells), refresh);
   const exit = act("Take a shielded note out", [out, to], "Exit to Solana", async () => ({ do: "exit", address: to[1].value, amount: units(out[1].value, 9) }), refresh);
   const opening = act("Open a public account", [], "Open the account", async () => ({ do: "open" }), refresh);
   const deposit = act("Bring SOL from Solana", [put, ...solanaToo ? [[el("p", "quiet", "With no public account open, this makes a Solana account at your address there, for messages to the network's programs. The address has room for one of the two."), put[1]] as [HTMLElement, HTMLInputElement]] : []], "Deposit", async () => ({ do: "deposit", amount: units(put[1].value, 9) }), refresh);
@@ -142,7 +152,7 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
     } catch (e) { found.replaceChildren(...row("Not found out", said(e), "danger")); }
   })), found);
   const timer = setInterval(() => { if (!root.contains(facts)) clearInterval(timer); else if (last && document.visibilityState === "visible") void refresh(); }, 4000);
-  return { refresh, panel: el("div", "ledger", facts, problem, ...n.oneTime ? [faucet, give, grab, links, exits] : [el("h2", "", "Shielded notes"), notes, exits, el("details", "", el("summary", "", "Shielded: receive, swap, exit"), faucet, swap, exit)],
+  return { refresh, panel: el("div", "ledger", facts, problem, ...n.oneTime ? [faucet, give, grab, links, exits] : [el("h2", "", "Shielded notes"), notes, exits, claims, el("details", "", el("summary", "", "Shielded: receive, swap, exit"), faucet, swap, exit)],
     el("details", "", el("summary", "", n.oneTime ? "Open an account, add SOL, withdraw" : "In the open: deposit, order, withdraw"), opening, deposit, order, withdraw), el("details", "", el("summary", "", "Accounts that cross"), crossing), el("h2", "", "Activity"), list) };
 }
 

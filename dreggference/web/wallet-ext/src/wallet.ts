@@ -123,13 +123,13 @@ type SignedFor = Record<string, Record<string, string>>;
 /** One page of a site at a time: they share what is stored, and each of them could sign for the same nonce. */
 const alone = <T>(f: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("solana2-one-time-keys", f) as Promise<T> : f();
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", shieldedConsolidate: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", flowReceipt: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", shieldedConsolidate: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
   claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes", claimsOrder: "spendNotes", claimsTake: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";
 
-type SubmittedFlow = { keeper: string; clearingFee?: string; until: string; spend: string; nullifier: string; secondNullifier?: string; body: Record<string, unknown> };
+type SubmittedFlow = { keeper: string; delegated?: boolean; clearingFee?: string; until: string; spend: string; nullifier: string; secondNullifier?: string; body: Record<string, unknown> };
 
 export class Wallet {
   readonly core: Core;
@@ -428,6 +428,25 @@ export class Wallet {
     return this.#approved(OWN, await this.#gated(JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>));
   }
 
+  // The page and the signing wallet have separate encrypted stores. Before
+  // sending an order, leave just its identifiers here until the page has
+  // durably recorded them beside the terms. This never submits a request.
+  async #flowReceipt(origin: string, id: unknown, change?: SubmittedFlow | null): Promise<Record<string, unknown>> {
+    if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) throw new Error("Invalid order receipt identifier.");
+    const network = await this.network(), account = this.account;
+    if (!network || !account) throw new Error("No open wallet and pinned network.");
+    const scope = new TextEncoder().encode(JSON.stringify([origin, account.address, network.vault]));
+    const store = this.lists(), key = "flow-receipts/" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", scope)));
+    return navigator.locks.request(key, async () => {
+      const entries = (await store.get(key) ?? {}) as Record<string, Record<string, unknown>>;
+      if (change === undefined) return entries[id] ?? {};
+      if (change === null) delete entries[id];
+      else entries[id] = { intent: change.spend.slice(192, 256), nullifier: change.nullifier, secondNullifier: change.secondNullifier, until: change.until };
+      await store.set(key, entries);
+      return {};
+    });
+  }
+
   async #approved(origin: string, request: Record<string, unknown>, chain?: string): Promise<Record<string, unknown>> {
     // The page can check evidence but has no keys. Obtain a lease here,
     // on the pinned node, before reviewing and signing the complete request.
@@ -442,32 +461,42 @@ export class Wallet {
         request = { submitSealedEnvelope: { holds: envelope.holds, slab, by: by ?? null, ticket, columns, token: null, lease, nonce } };
       }
     }
+    if (request.flowReceipt && Object.keys(request).length === 1) {
+      const { id, recorded } = request.flowReceipt as { id: unknown; recorded?: boolean };
+      return this.#flowReceipt(origin, id, recorded === true ? null : undefined);
+    }
     if (request.submitFlowOrder) {
       const flow = request.submitFlowOrder as Record<string, unknown>, network = await this.network(), account = this.account;
       if (!network?.flow || !account) throw new Error("No open wallet and pinned flow keeper.");
+      const receiptId = flow.receiptId;
+      delete flow.receiptId; // local bookkeeping, never part of the order or its proof
+      const remember = async (order: SubmittedFlow) => {
+        if (receiptId !== undefined) await this.#flowReceipt(origin, receiptId, order);
+      };
       // A change of keeper or key must find the old spend before authorizing
       // another. Older wallets included both in the journal address.
       const address = async (market: Network["flow"] | null) => {
-        const terms = [origin, account.address, network.vault, network.anchor, market, flow.useKeeper === true, flow.sell, flow.amount, flow.least, flow.to ?? null, (flow.gate as { policy?: unknown } | undefined)?.policy ?? null];
+        const terms = [origin, account.address, network.vault, network.anchor, market, flow.collectForMe === true ? "delegate" : flow.useKeeper === true, flow.sell, flow.amount, flow.least, flow.to ?? null, (flow.gate as { policy?: unknown } | undefined)?.policy ?? null];
         return "pending-flow/" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(terms)))));
       };
       const key = await address(null);
       const store = this.lists();
       const submit = async () => {
         const held = await store.get(key) as SubmittedFlow | null | undefined;
-        if (held) return this.#submitFlow(store, key, held, true);
+        if (held) return this.#submitFlow(store, key, held, true, remember);
         const old = await address(network.flow), earlier = await store.get(old) as SubmittedFlow | null | undefined;
-        if (earlier) return this.#submitFlow(store, old, earlier, true);
-        return this.#authorize(origin, request, chain, { store, key });
+        if (earlier) return this.#submitFlow(store, old, earlier, true, remember);
+        return this.#authorize(origin, request, chain, { store, key, remember });
       };
       return navigator.locks.request(key, submit);
     }
     return this.#authorize(origin, request, chain);
   }
 
-  async #submitFlow(store: Store, key: string, order: SubmittedFlow, recovering: boolean): Promise<Record<string, unknown>> {
+  async #submitFlow(store: Store, key: string, order: SubmittedFlow, recovering: boolean, remember: (order: SubmittedFlow) => Promise<void>): Promise<Record<string, unknown>> {
     const current = (await this.network())?.flow;
     if (!current) throw new Error("No pinned flow market.");
+    await remember(order);
     const node = new Node(current.keeper);
     const receipt = (settled: unknown) => ({
       spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, clearingFee: order.clearingFee ?? "0", settled,
@@ -497,7 +526,7 @@ export class Wallet {
     }
     if (!recovering) await store.set(key, order);
     try {
-      const settled = await node.desk("/swap", order.body);
+      const settled = await node.desk(order.delegated ? "/swap/keeper" : "/swap", order.body);
       await store.set(key, null);
       return receipt(settled);
     } catch (e) {
@@ -509,7 +538,7 @@ export class Wallet {
     }
   }
 
-  async #authorize(origin: string, request: Record<string, unknown>, chain?: string, journal?: { store: Store; key: string }): Promise<Record<string, unknown>> {
+  async #authorize(origin: string, request: Record<string, unknown>, chain?: string, journal?: { store: Store; key: string; remember: (order: SubmittedFlow) => Promise<void> }): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
     if (request.settleFlowOrder) {
       // Ask for the public list, never an individual escrow. The wallet verifies the
@@ -562,13 +591,16 @@ export class Wallet {
         const spend = hex(parts[0]!);
         const flowAdmit = hex(parts[gated ? 2 : 1]!);
         if (!journal) throw new Error("No flow submission journal.");
+        const swap = request.submitFlowOrder as { useKeeper?: boolean; collectForMe?: boolean };
+        const delegated = swap.collectForMe === true;
+        if (delegated && typeof signed.keeperCap !== "string") throw new Error("This wallet cannot delegate collection.");
         const body = { venueId: signed.venueId, flowCiphertext: signed.flowCiphertext,
           until: signed.until, spend, flowAdmit, epochKey: flow.epochKey,
-          ...(typeof signed.keeperCap === "string" ? { keeperCap: signed.keeperCap } : {}),
+          ...((delegated || swap.useKeeper === true) && typeof signed.keeperCap === "string" ? { keeperCap: signed.keeperCap } : {}),
           payout: signed.payout, change: signed.change,
           ...(gated ? { admission: hex(parts[1]!) } : {}) };
-        return this.#submitFlow(journal.store, journal.key, { keeper: flow.keeper, clearingFee: String(signed.clearingFee ?? "0"), until: String(signed.until), spend, nullifier: String(signed.nullifier),
-          ...(typeof signed.secondNullifier === "string" ? { secondNullifier: signed.secondNullifier } : {}), body }, false);
+        return this.#submitFlow(journal.store, journal.key, { keeper: flow.keeper, delegated, clearingFee: String(signed.clearingFee ?? "0"), until: String(signed.until), spend, nullifier: String(signed.nullifier),
+          ...(typeof signed.secondNullifier === "string" ? { secondNullifier: signed.secondNullifier } : {}), body }, false, journal.remember);
       }
       if (kind === "settleFlowOrder") {
         const parts = framed(proved);

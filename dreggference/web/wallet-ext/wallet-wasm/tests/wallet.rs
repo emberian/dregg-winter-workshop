@@ -801,6 +801,7 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     me();
     let mut of = shielded();
     of["exit"] = Value::Null;
+    of["proofMode"] = json!("committee_checked");
     let held = ask1("holdings", json!({ "of": of, "pins": pins() })).unwrap();
     assert_eq!(held.as_array().unwrap().iter().map(|h| (h["leafIndex"].as_str().unwrap(), h["asset"].as_str().unwrap())).collect::<Vec<_>>(), [("6", "0"), ("7", "0"), ("8", "7"), ("9", "0")]);
     let request = swap(&of);
@@ -820,7 +821,7 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     let r = review(&request);
     assert_eq!(r["refused"], Value::Null, "{r}");
     let text = text_of(&r);
-    for says in ["Gives at most: 2.5 SOL", "For at least: 400 base units of asset 7", "a new address of this wallet", "a note of 3 SOL; 0.5 SOL comes back", "2 lots of 256 units, at tick 127", "slot 99", "Who learns the terms: Nobody", "Everyday80"] {
+    for says in ["Gives at most: 2.5 SOL", "For at least: 400 base units of asset 7", "a new address of this wallet", "a note of 3 SOL; 0.5 SOL comes back", "2 lots of 256 units, at tick 127", "slot 99", "Who learns the terms: Your wallet keeps the opening", "Everyday80"] {
         assert!(text.contains(says), "{says}: {text}");
     }
     assert!(take_job().is_none(), "a reading leaves nothing to prove");
@@ -838,10 +839,22 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
         vault_request["submitFlowOrder"]["of"] = shielded();
         vault_request["submitFlowOrder"]["useKeeper"] = asks;
         let v = review(&vault_request);
-        assert!(v["refused"].is_null() && text_of(&v).contains("Who learns the terms: Nobody"), "{v}");
+        assert!(v["refused"].is_null() && text_of(&v).contains("Who learns the terms: Your wallet keeps the opening"), "{v}");
         assert_eq!(sign(&vault_request, &v["shown"]).unwrap()["keeperCap"], Value::Null);
         assert!(take_job().is_some());
     }
+    // A per-leg keeper flag never delegates a deferred payout. The user
+    // must separately approve disclosure to the pinned receiving node.
+    let mut delegated = request.clone();
+    delegated["submitFlowOrder"]["collectForMe"] = json!(true);
+    assert!(sign(&delegated, &r["shown"]).is_err() && take_job().is_none());
+    let review_keeper = review(&delegated);
+    assert!(text_of(&review_keeper).contains("https://node.example can read your side, size and limit"));
+    let released = sign(&delegated, &review_keeper["shown"]).unwrap();
+    let opening = KeeperFillCap::from_bytes(&un(&released["keeperCap"])).unwrap();
+    assert!(take_job().expect("collection delegated").starts_with(b"SSQFLOW2"));
+    assert!(opening == cap_of(&bytes));
+    assert_eq!(released["flowCiphertext"], s["flowCiphertext"]);
     // Where Solana follows every leg, the user lets the sequencer read it, and is told so.
     let mut keeper_req = request.clone();
     keeper_req["submitFlowOrder"]["of"] = shielded();

@@ -70,6 +70,8 @@ use oblivious_naming::DirectoryRoot;
 
 #[path = "peer_frame.rs"]
 mod frame;
+#[path = "flow_collection.rs"]
+mod flow_collection;
 
 /// The largest request body: a `.zolean` certificate or a batch's proofs, in hex.
 pub const MAX_BODY: usize = 16 << 20;
@@ -1146,6 +1148,7 @@ pub(crate) async fn set(flag: &mut watch::Receiver<bool>) {
 pub(crate) type Reply = Response<Full<Bytes>>;
 
 pub(crate) struct Server {
+    collection: Option<Arc<flow_collection::Collection>>,
     role: RoleKind,
     me: PeerId,
     vault: [u8; 32],
@@ -2031,6 +2034,7 @@ impl Server {
                 Err(e) => bad(e),
             },
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
+            "/swap/keeper" => self.delegate_flow(body).await.unwrap_or_else(|r| r),
             "/swap" => self.act(path, body, |b| admitted(b, |b| parse(b).map(swap_action))).await,
             "/flow-settle" | "/swap/settle" => self.act(path, body, |b| parse(b).map(flow_self_settle_action)).await,
             "/exit" => self.act(path, body, |b| admitted(b, |b| parse(b).map(exit_action))).await,
@@ -2688,7 +2692,15 @@ async fn start_daemon(
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let collection = if matches!(role, RoleKind::LightClient | RoleKind::Sequencer) {
+        flow_collection::Collection::open(&manifest, &cfg.wal_dir)?
+    } else {
+        None
+    };
+    let server = Arc::new(Server { collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    if let Some(collection) = server.collection.clone() {
+        tasks.spawn(collection.run(server.clone()));
+    }
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

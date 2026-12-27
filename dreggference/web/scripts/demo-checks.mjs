@@ -124,6 +124,9 @@ export function flowEvidence(packet, receipt, epochKey, collection) {
   assert.ok(packet.spend.length > 384 && packet.spend.slice(192, 256) === packet.payout?.commitment, "wrong escrow commitment");
   if (collection) {
     const { request, payout } = collection;
+    const allowed = ["venueId", "epochKey", "until", "spend", "flowCiphertext", "flowAdmit", "payout", "change", "admission"];
+    assert.ok(Object.keys(packet).every(k => allowed.includes(k)), "unexpected owner order field");
+    assert.deepEqual(Object.keys(request).sort(), ["escrowCm", "goodsRecord", "moneyRecord", "proof"], "unexpected collection field");
     assert.ok(receipt.pendingSelfSettle && !receipt.waits && receipt.escrowCm === packet.payout.commitment, "unexpected pending order");
     assert.ok(request.escrowCm === receipt.escrowCm && request.proof && payout.money === request.moneyRecord?.commitment
       && payout.goods === request.goodsRecord?.commitment, "collection did not pay this escrow");
@@ -141,11 +144,7 @@ export async function checkClearing(response, url, before, epochKey, timeout, ow
   if (!response.ok() || !body.ok) throw new Error("POST /swap: " + (body.error ?? response.status()));
   let collection;
   if (body.ok.pendingSelfSettle && owner) {
-    const pending = owner.page.context().waitForEvent("response", {
-      predicate: r => r.request().method() === "POST" && r.url() === owner.url + "/flow-settle",
-      timeout,
-    });
-    const [reply] = await Promise.all([pending, owner.collect()]);
+    const reply = await owner();
     const result = await reply.json();
     if (!reply.ok() || !result.ok) throw new Error("POST /flow-settle: " + (result.error ?? reply.status()));
     collection = { request: reply.request().postDataJSON(), payout: result.ok };
@@ -170,6 +169,23 @@ export async function checkClearing(response, url, before, epochKey, timeout, ow
 
 // Arm immediately before the click. Ignore responses from earlier requests
 // even when one of those requests is still in flight.
+// The embedded wallet can collect as soon as it sees the clearing. Listen
+// before submission, even if the UI has not displayed the first receipt yet.
+export function observeCollection(context, nodeUrl, timeout, collect) {
+  let response;
+  const seen = r => {
+    if (r.request().method() === "POST" && r.url() === nodeUrl + "/flow-settle") {
+      response = r;
+      context.off("response", seen);
+    }
+  };
+  context.on("response", seen);
+  return async () => {
+    if (collect) await collect();
+    return poll("owner payout proof", timeout, () => response);
+  };
+}
+
 export function observeSwap(context, nodeUrl) {
   let request;
   function start(req) {

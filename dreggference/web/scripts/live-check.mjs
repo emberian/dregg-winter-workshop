@@ -5,7 +5,7 @@
 //   npm run build:wasm && npm run build
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/live-check.mjs --bin SOLANA_SQUARED [--program VAULT_SO] [--dist DIR] [--shots DIR]
 // The binary is `cargo build -p solana-squared-node --bin solana-squared`, and the program `cargo build-sbf` in dsig-v2/crates/solana-squared-sbf.
-import { checkClearing, observeSwap, readyNode } from "./demo-checks.mjs";
+import { checkClearing, observeCollection, observeSwap, readyNode } from "./demo-checks.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -157,18 +157,18 @@ try {
     await u.panel("Private order").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
     const before = await ask("/state"), t = Date.now();
     const url = u.asks ? NODE : PROXY;
+    const perLeg = before.of.exit?.legs === true;
+    if (perLeg) await u.panel("Private order").getByLabel("Let a keeper collect for me").check();
+    const owner = perLeg ? undefined : observeCollection(u.context, url, 240_000, u.asks ? async () => {
+      await u.press("Collect payout", u.panel("Waiting offers"));
+      await shows(u, "Self-settle a cleared shielded flow order", "Approve", /Receives goods/);
+    } : undefined);
     const swap = observeSwap(u.context, url);
     await u.press("Swap", u.page.locator(".card .go"));
     if (asks) await u.wallet("Allow a site to ask", "Allow");
     await shows(u, "Submit a shielded flow order", "Approve", new RegExp(`Gives at most\\s+${give} SOL, of a shielded note`));
     await u.said("Swap", /The order cleared|The keeper reports two payout notes at price|The wallet opened [\d.,]+ tUSD/);
-    await checkClearing(await swap(), NODE, before, (await ask("/network")).flow.epochKey, 240_000, {
-      page: u.page, url,
-      collect: async () => {
-        await u.press("Collect payout", u.panel("Waiting offers"));
-        await shows(u, "Self-settle a cleared shielded flow order", "Approve", /Receives goods/);
-      },
-    });
+    await checkClearing(await swap(), NODE, before, (await ask("/network")).flow.epochKey, 240_000, owner);
     step(`${u.who}: a private swap, proved in the browser and certified in ${((Date.now() - t) / 1000).toFixed(1)} s`);
   }
   /** Offer `give` SOL for more than the pool pays: it waits, its note stays, and its owner takes it back. */

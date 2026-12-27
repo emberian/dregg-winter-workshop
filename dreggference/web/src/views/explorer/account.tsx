@@ -142,8 +142,8 @@ type Result = [statement: string, name: string, file: string, guide: string];
 const RESULTS: Partial<Record<Thing["kind"] | "account", Result>> = {
   account: ["An account controlled by a verification key can change through its key, a consented key change or a deposit.",
     "vkAccount_needs_its_key", "Zkvm/SolanaSquaredL2", "architecture/what-is-proved"],
-  notes: ["For a valid order included in the settlement circuit, the clearing result fixes both payout notes, subject to the commitment assumptions. The sequencer can still read the order or leave it out.",
-    "keeper_zero_theft_authority", "Pool/FlowKeeperSettle", "user-manual/what-a-private-order-is"],
+  notes: ["For a funded order with a nonempty escrow, owner collection yields the same two payout commitments as keeper settlement, subject to the commitment assumptions. A producer can still leave an order out.",
+    "self_settle_payout_eq_keeper_payout", "Pool/FlowSelfSettle", "user-manual/what-a-private-order-is"],
   hall: ["Under the slot cipher’s recovery and reading assumptions, an accepted key share cannot mark an honestly encrypted order void. This does not guarantee inclusion.",
     "honest_never_voided", "Zkvm/SlotEncryption", "architecture"],
   claims: ["For a proved rule, two settled runs using compatible parts of the same history agree on each leg’s payout.",
@@ -170,7 +170,7 @@ const fission = "Use kind = fission_order with owner_key, signer_pubkey_hex, sel
 const REQUESTS: Record<Thing["kind"], Request> = {
   pool: ["/submit", fission, "http-api/actions", "pool-order"],
   proved: ["/state", "Read the one-time-key pool under provedPool if the node advertises it. Public pool orders require a signer.", "http-api/actions"],
-  notes: ["/swap", "Include until, spend, flowCiphertext and payout. The payout record contains commitment, leafIndex, ciphertext, body and optional sealed. Include venueId, change, keeperCap and epochKey as supplied by the wallet. The sequencer reads the terms in keeperCap.", "trading/a-private-order", "flow-order"],
+  notes: ["/swap", "Send venueId, until, spend, flowCiphertext, flowAdmit, epochKey, payout and any change or admission. For owner collection omit keeperCap and later submit the proof and both notes to /flow-settle. Sharing keeperCap reveals your terms.", "trading/a-private-order", "flow-order"],
   clmm: ["/market", order + " For liquidity, use mint_range, burn_range or collect_range instead.", "trading/a-whole-trade", "order"],
   book: ["/market", order + " To post or remove an offer use act = quote with book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until and signature_hex.", "trading/the-acts", "order"],
   hall: ["/market", "For a public order use act = basket with signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee and signatures. Slot sealing uses POST /submit with kind = submit_blind_order, lane_hex and order_wire_hex.", "trading/the-acts", "basket"],

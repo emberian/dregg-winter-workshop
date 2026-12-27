@@ -67,7 +67,7 @@ export type ProvedSpend = {
   /** What the venue asked for beside it, when the request named the venue's policy as its `gate`. */
   admission?: Uint8Array;
 };
-/** An order that the wallet sent to the keeper it has pinned, and the keeper's word on it: that it waits, or the two notes that paid it. No site gets its terms or what opens them. */
+/** The pinned node can report a waiting order, a cleared escrow to collect, or two immediate payouts. The opening stays out of this reply. */
 export type SubmittedOrder = { spend: Uint8Array; nullifier: string; secondNullifier?: string; until: string; settled: Record<string, unknown> };
 /** Any request that the wallet reads (`wallet-wasm/src/intent.rs`), answered whole and with bytes in hex: signatures of several accounts, records of new notes, proofs in the order that the act has them, a sealed order. */
 export type ActFeature = { readonly [Acting]: { readonly version: "1.0.0"; readonly act: (input: { account: WalletAccount; request: Record<string, unknown> }) => Promise<Record<string, unknown>> } };
@@ -79,8 +79,10 @@ export type ShieldedFeature = { readonly [Shielded]: {
   readonly syncedNotes: (of: ShieldedAccount) => Promise<readonly Holding[]>;
   /** Those of its claims in a market whose claims add up (`wallet-wasm/src/claims.rs` `Claims`). */
   readonly claims: (of: Record<string, unknown>) => Promise<readonly Claim[]>;
-  /** Order at most `amount` of the one for at least `least` of the other, until the slot `until`. The wallet picks the note, asks the user, encrypts the order, proves the spend and sends both. */
-  readonly swap: (input: { account: WalletAccount; of: ShieldedAccount; sell: boolean; amount: bigint; least: bigint; until: bigint; useKeeper?: boolean; to?: Uint8Array; avoid?: readonly string[]; gate?: Policy }) => Promise<SubmittedOrder>;
+  /** Order at most `amount` of the one for at least `least` of the other, until the slot `until`. Keep the terms, returned nullifiers and expiry for settlement.
+   * Leave both flags absent for owner collection. Only useKeeper enables immediate settlement on a per-leg vault.
+   * On a deferred vault, collectForMe instead asks to disclose the opening to the pinned node for unattended collection. */
+  readonly swap: (input: { account: WalletAccount; of: ShieldedAccount; sell: boolean; amount: bigint; least: bigint; until: bigint; useKeeper?: boolean; collectForMe?: boolean; to?: Uint8Array; avoid?: readonly string[]; gate?: Policy }) => Promise<SubmittedOrder>;
   /** Take back an offer that was not filled: the note with this nullifier becomes a new one, and the offer is good for nothing. */
   readonly renew: (input: { account: WalletAccount; of: ShieldedAccount; nullifier: string; gate?: Policy }) => Promise<ProvedSpend>;
   /** An order of the hall of baskets that a note pays for. */

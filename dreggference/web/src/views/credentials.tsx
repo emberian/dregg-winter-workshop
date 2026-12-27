@@ -6,6 +6,8 @@ import { type Act, type Credential, type NodeDesk, type NodePolicy, type Policy,
 import { partsOf } from "../admission";
 import { type Door, directory, doors as doorIds, recordLink } from "../objects";
 import { RecordLink } from "./explorer/parts";
+import { FlowSettlement } from "./flow_settlement";
+import { flowQuote } from "../flow-order";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, some, units } from "../format";
 import type { Session } from "../session";
@@ -328,16 +330,19 @@ function Poll(p: Acts) {
 }
 
 function Pool(p: { session: Session; chain: Chain; asks: NodePolicy }) {
-  const [amount, setAmount] = createSignal("0.1");
+  const [amount, setAmount] = createSignal("0.1"), [keeper, setKeeper] = createSignal(false);
   const go = doing(async () => {
     const n = units(amount(), 9);
     if (!n) throw new Error("Enter an amount of SOL above zero.");
-    const pays = BigInt((await p.chain.node().quote(false, n)).pays);
-    return p.session.act(l => l.swap(false, n, pays * 99n / 100n));
+    const state = p.chain.state(), pool = state?.pool, market = p.chain.network()?.flow;
+    const q = pool && market && flowQuote(market, false, n, BigInt(state?.flowBuyLotFee ?? "0"), BigInt(pool.lamports), BigInt(pool.tokens));
+    if (!q) throw new Error("This amount must fund a whole lot at the current price.");
+    return p.session.act(l => l.swap(false, n, q.pays * 99n / 100n, undefined, keeper()));
   });
   return <Panel title="The gated pool" note={`Ages ${p.asks.range[0]} to ${p.asks.range[1]}. Only eligible notes can trade.`}>
     <div class="form"><Field name="Give" unit="SOL" value={amount()} set={setAmount} numeric />
-      <p class="fine">The node receives the amount for a quote. The minimum return is 99% of that quote, rounded down. The venue sees your disclosed attributes and a proof tied to the note you spend, with no identifying tag. <a href="#/you/notes">View private notes</a></p>
+      <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
+      <p class="fine">The wallet sets the minimum at 99% of its local quote, rounded down. The venue sees your disclosed attributes and a proof tied to the note you spend, with no identifying tag. <a href="#/you/notes">View private notes</a></p>
       <Go of={go} name="Trade a private note" busy="Proving on this device…" /></div>
   </Panel>;
 }

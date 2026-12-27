@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Shielded notes: what the wallet holds, a private swap, an order in the open, a payment out to Solana, and an address to be paid at.
 import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup } from "solid-js";
+import { FlowSettlement } from "./flow_settlement";
 import type { Chain } from "../chain";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
@@ -164,7 +165,7 @@ function Waits(p: { session: Session }) {
   const one = (id: string, cleared = false) => doing(() => p.session.act(x => cleared ? x.settleFlow(id) : x.renew(id)));
   return <Show when={all().length}><Panel title="Waiting offers">
     <ul class="log"><Rows each={all()} by={w => w.id + String(w.cleared) + String(w.over) + String(w.unknown)}>{w => { const back = one(w.id, w.cleared); return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
-      <span>{w.cleared ? "cleared" : w.over ? "Window closed without a trade" : w.unknown ? "Checking the order" : `until slot ${w.until}`}</span><p>{w.cleared ? "Prove the payout to release both notes." : w.over ? "The note is still in your wallet. You can take it back." : w.unknown ? "The node has not shown this order in the current window." : "Your note is not spent. Each batch tries again when the price moves."}</p>
+      <span>{w.cleared ? "cleared" : w.over ? "Window closed without a trade" : w.unknown ? "Checking the order" : `until slot ${w.until}`}</span><p>{w.cleared ? "Prove the payout to release both notes." : w.over ? "The note is still in your wallet. You can take it back." : w.unknown ? "The node has not shown this order in the current window." : "Your note is unspent until the order clears."}</p>
       <Go of={back} name={w.cleared ? "Collect payout" : "Take back"} busy="Proving on this device…" quiet /></li>; }}</Rows></ul>
   </Panel></Show>;
 }
@@ -200,8 +201,8 @@ function LastClearing(p: { of: Cleared }) {
     ...(c().leftOut.length ? [["Left out", `${some(c().leftOut.length, "offer")} waited, and the batch does not say why`, "bad"] as Fact] : []),
   ];
   return <Panel title="Last private batch" note={c().filled === 1
-    ? "Everybody sees this. Only one offer was filled, so what the pool traded is its amount. Whose it was, and its limit, are not shown."
-    : "Everybody sees this. Who traded, each amount and each limit stay between the traders and the nodes that make the batch."}><Facts of={facts()} /></Panel>;
+    ? "Only one offer filled. The pool trade can reveal its size."
+    : "The batch totals are public. Anyone who knows all the other orders can work out the remaining one."}><Facts of={facts()} /></Panel>;
 }
 
 export function Activity(p: { session: Session }) {
@@ -215,6 +216,7 @@ export function Activity(p: { session: Session }) {
 function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "limit" | "order" }) {
   const [sell, setSell] = createSignal(false), [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("1"), [limit, setLimit] = createSignal(""), [setting, setSetting] = createSignal(false), [else_, setElse] = createSignal(false);
   const open = p.is === "order";
+  const [keeper, setKeeper] = createSignal(false);
   const to = addressed(p.session, "payment"), gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
   const give = createMemo(() => { const n = units(amount(), sell() ? 6 : 9); return n || undefined; }), below = createMemo(() => { const n = units(slack(), 2); return n !== undefined && n < 10_000n ? n : undefined; });
   const buyLotFee = () => BigInt(p.chain.state()?.flowBuyLotFee ?? "0");
@@ -255,7 +257,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
     if (error || !n || !l) throw new Error(error ?? "Check the order.");
     if (to.named() && !other) throw new Error("Look the name up first.");
     if (other && !/^(?:[0-9a-f]{2})+$/.test(other)) throw new Error("The other wallet's address is bytes in hex.");
-    return p.session.act(x => open ? x.order(sell(), n, l) : x.swap(sell(), n, l, other || undefined));
+    return p.session.act(x => open ? x.order(sell(), n, l) : x.swap(sell(), n, l, other || undefined, keeper()));
   });
   /** What there is to give: notes, or what the public account holds. */
   const has = () => { if (!open) return p.hand.held(!sell()); const a = account(); return a ? BigInt(sell() ? a.tokens : a.lamports) : undefined; };
@@ -268,14 +270,16 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
       <Turn turn={turn} />
       <Show when={p.is === "limit"} fallback={<Sum name="Estimated return" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} />}>
         <Sum name="You want at least" of={gets()} value={limit()} set={setLimit} has={pays() === undefined ? undefined : `Current estimate ${out(pays()!)}`} /></Show></div>
-    <p class="fine">{open ? "Your order and account are public. The next batch fills the order if the price meets your minimum." : <>Your wallet spends private notes. The sequencer can see your order, including the limit. <a href="#/docs/user-manual">Who can see what</a></>}</p>
+    <Show when={!open} fallback={<p class="fine">Your order and account are public. The next batch fills the order if the price meets your minimum.</p>}>
+      <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
+    </Show>
     <Show when={orderError()}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
     <Lines of={[
       rate() !== undefined && p.is !== "limit" && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
       clearingFee() !== undefined && ["Clearing fee included", sol(clearingFee()!)],
       impact() !== undefined && p.is !== "limit" && ["Price impact incl. fees", `${impact()!.toFixed(2)}%`, impact()! > 5 ? "bad" : "quiet"],
       p.is !== "limit" && ["Minimum received", <>{least() === undefined ? "–" : out(least()!)} <button type="button" class="text" aria-expanded={setting()} onClick={() => setSetting(!setting())}>{slack() || "0"}% less</button></>],
-      p.is === "limit" && ["Until the price comes", "your note stays yours, and you can take the offer back"]]} />
+      p.is === "limit" && ["While waiting", "you can take the offer back before clearing. Even a zero fill can require collection"]]} />
     <Show when={setting() && p.is !== "limit"}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric /></div></Show>
     <Show when={!open}><Show when={else_()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setElse(true)}>Send proceeds to another wallet</button></p>}>
       <To session={p.session} of={to} name="Pay the result to" placeholder="@name, or their shielded address" /></Show></Show>

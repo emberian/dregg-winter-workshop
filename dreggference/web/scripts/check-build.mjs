@@ -106,7 +106,24 @@ async function spendBudget(stage, bytes) {
   }
 }
 
-test("a clean production build ships the wallet and provers within size, key generation and spend budgets", async () => {
+// Keep the real HTTP run independent of the full site build. Reuse the
+// same toolchains and build just the two modules that the wallet loads.
+if (env.FLOW_OWNER_TEST === "1") {
+  test("a reopened web wallet collects a private swap on a vault-backed localnet", () => {
+    const target = resolve(process.env.CARGO_TARGET_DIR || join(root, "target"));
+    const stage = mkdtempSync(join(tmpdir(), "owner-wallet-"));
+    try {
+      mkdirSync(cache, { recursive: true });
+      if (env.WEB_BUILD_TOOLS === "1") tools(stage);
+      run("bash", ["wallet-ext/wallet-wasm/build.sh", stage]);
+      run("bash", ["wallet-ext/module.sh", "prover", stage]);
+      execFileSync("cargo", ["build", "--locked", "--profile", "test", "-j", env.CARGO_BUILD_JOBS || "4",
+        "-p", "solana-squared-node", "--bin", "solana-squared"], { cwd: root, stdio: "inherit" });
+      env.FLOW_TEST_DIR = stage;
+      run(process.execPath, ["scripts/flow-owner-e2e.mjs", join(target, "debug/solana-squared"), stage]);
+    } finally { rmSync(stage, { recursive: true, force: true }); }
+  });
+} else test("a clean production build ships the wallet and provers within size, key generation and spend budgets", async () => {
   const stage = mkdtempSync(join(tmpdir(), "web-build-"));
   const page = join(stage, "dreggference/web");
   try {

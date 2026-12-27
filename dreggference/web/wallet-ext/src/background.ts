@@ -80,9 +80,10 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     case "network": return w.setNetwork(m.network);
     case "connect": return w.connect(String(m.url));
     case "overview": return l.overview();
-    case "quote": return l.quote(m.sell === true, amount("amount"));
+    case "quote": return l.quote(m.sell === true, amount("amount"), m.privateFlow !== false);
     case "faucet": return l.faucet();
-    case "swap": return l.swap(m.sell === true, amount("amount"), amount("least"));
+    case "swap": return l.swap(m.sell === true, amount("amount"), amount("least"), undefined, m.useKeeper === true);
+    case "settleFlow": return l.settleFlow(String(m.id));
     case "renew": return l.renew(String(m.id));
     case "shield": return l.shield(amount("amount"));
     case "exit": return l.exit(String(m.address), amount("amount"));

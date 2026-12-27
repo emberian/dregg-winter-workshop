@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the owner of an order of the flow curve sends once a batch cleared it: the proof that its two notes are what the rule makes of its escrow at that clearing (Lean `PanZk.Pool.FlowSelfSettle`).
 //!
-//! The batch records what it cleared at beside the escrow, for as long as it takes. `GET /state` has all of those that wait (`pendingFlowSettles`), and whoever made the order knows its own by the escrow's commitment. Nobody else
-//! can settle it, for nobody was sent what opens it.
+//! Match the escrow commitment to the clearing in `GET /state` (`pendingFlowSettles`).
+//! The owner keeps the opening unless they explicitly give a keeper a copy for collection.
 
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, KeeperFillCap};
