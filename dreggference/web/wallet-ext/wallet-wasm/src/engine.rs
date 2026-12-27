@@ -182,6 +182,11 @@ pub mod step {
     }
 }
 
+/// What a ledger keeps of the owner and the data of an account that was made in it.
+pub fn account_digest(owner: &[u8; 32], data: &[u8]) -> Digest {
+    digest50(b"solana-squared.account/v1", &[owner, &[0], data])
+}
+
 pub fn tx_digest(message: &[u8]) -> Digest {
     digest50(b"solana-squared.tx/v1", &[message])
 }

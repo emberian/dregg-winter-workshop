@@ -518,6 +518,8 @@ export function createSession(chain: Chain) {
       return () => { linkWatchers.delete(read); };
     },
     moved, act, actEntry, ledger: mine,
+    /** The same where a wallet is open, and otherwise a reader that signs nothing. */
+    anyLedger: any,
     /** The wallets of three devices that this browser keeps, and the way to work them. What is kept is read again after each act. */
     wallets,
     devices: (): Ports => { if (!ports) throw new Error(elsewhere() ? "The wallet is pinned to another network." : "Connect the wallet first."); return ports; },

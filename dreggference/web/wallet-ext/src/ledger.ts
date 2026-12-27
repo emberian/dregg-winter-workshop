@@ -6,7 +6,7 @@
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { type SavedTab, closeFields, nonce as tabNonce, readTick, request as tabRecipient } from "./payword.ts";
 import { flowQuote } from "../../src/flow-order.ts";
-import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NameV2Op, type NodeNamesV2, type NodeState, NotTaken, type PolytopeCover, type ProofMode, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NameV2Op, type NodeNamesV2, type NodeState, NotTaken, type ProgramQuote, type PolytopeCover, type ProofMode, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
 import { CLEAN_VAULT_BYTES, CleanVault, registrationUpload, verifiedWindow, type Upload, type Enqueued, valueExitProof } from "./custody.ts";
 import type { Core } from "./core.ts";
@@ -15,13 +15,14 @@ import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
 import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
+import { type CallAccount, callMessage, programPrice } from "./programs.ts";
 import { evidence, transactions } from "./tape.ts";
 import { Reader, address32, base58, concat, hex, unhex } from "./wire.ts";
 import { type WayOut, withPage } from "./wayout.ts";
 
 type Checked = { seq: string; postState: string; signers: number; soundnessBits: number };
 /** An account under a header of the committee's. */
-type Shown = { seq: string; lamports: string; asset: string; tokens: string; nonce: string | null; commitment: string | null; mine: boolean; under: string | null; plain: boolean; held: { owner: string; data: string; number: string } | null };
+type Shown = { seq: string; lamports: string; asset: string; tokens: string; nonce: string | null; commitment: string | null; mine: boolean; under: string | null; plain: boolean; held: { owner: string; data: string; number: string | null } | null };
 
 /** Lamports the ledger is paid for an order or an exit. */
 const FEE = 5_000n;
@@ -1369,8 +1370,12 @@ export class Ledger {
     const salt = bound?.salt ?? hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what])))));
     let choice = 0, now = at;
     type Payment = { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } };
+    const place = what.deploy?.at as string | undefined;
+    if (what.deploy) { const { at: _, ...rest } = what.deploy; what = { deploy: rest }; }
     const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, maxFee: fee, what, until: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; until: string; tx: string; paid?: Payment | null; returned?: [string, Payment][] | null };
     let signed = await sign();
+    // The wallet made the address of the program itself.
+    if (place !== undefined && signed.to !== place) throw new Error("The node told another address for the program than it has. Nothing was sent.");
     const leave = what.leave as { to: string } | undefined, stays = words(PLAIN);
     // Of an agent's move the network makes the agent's part itself, and this account's is the other.
     const agent = (s: typeof signed) => ({ account: words(s.from), new_commitment: stays, auth_hex: s.auth.join(","), signer_pubkey_hex: null });
@@ -1487,6 +1492,39 @@ export class Ledger {
       }
     }
   }
+
+  // --- Solana programs that anybody deploys ---
+
+  /** Deploy the program whose file is `file`, for good. `of` is what the node said of it (`programCheck`). The wallet signs for these bytes: the SHA-256 is made here, and the price is of their length,
+   *  so a node that told another name for them gets a payment that no batch takes. */
+  deployProgram(file: Uint8Array<ArrayBuffer>, number: bigint, of: ProgramQuote): Promise<Entry> {
+    return this.#do("Deployed a program", async () => {
+      const digest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", file))), price = programPrice(file.length);
+      if (of.file_hex !== digest || of.bytes !== file.length || of.price !== String(price)) throw new Error("The node answered about another file. Nothing was signed.");
+      const a = await this.#mine(), name = of.name_hex;
+      const seq = await this.#update(a, 0n, price, { deploy: { name, number, file: digest, bytes: file.length, at: of.address_hex } }, undefined,
+        { kind: "deploy_program", elf_hex: hex(file), number: new U64(number), fee: new U64(price), payer: words(await this.here()), payer_new_commitment: words(PLAIN) });
+      return { seq: String(seq), moved: String(-price), detail: base58(of.address_hex) };
+    });
+  }
+
+  /** Send a program of the ledger one instruction. The wallet's Solana address signs and pays the fee out of what it has in the ledger. */
+  callProgram(program: string, accounts: readonly CallAccount[], data: Uint8Array): Promise<Entry> {
+    return this.#do("Called a program", async () => {
+      const { n, node, me } = await this.#pinned();
+      if (!n.solana) throw new Error("This network runs no Solana programs.");
+      const there = await this.#account(me);
+      if (!there || BigInt(there.lamports) < FEE) throw new Error("Your Solana address has no SOL in this ledger to pay for the call. Pay some in first.");
+      const message = callMessage(n.solana, crypto.getRandomValues(new Uint8Array(8)), me, program, accounts, data);
+      const signed = String((await this.wallet.approve({ transaction: { transaction: hex(concat([new Uint8Array([1]), new Uint8Array(64), message])) } })).signedTransaction);
+      const { seq } = await this.#handIn(node, { kind: "message", message_hex: hex(message), signatures_hex: [signed.slice(2, 130)] });
+      await this.#until(node, n, BigInt(seq));
+      return { seq: String(seq), detail: "" };
+    });
+  }
+
+  /** What is at an address of the ledger, held against the committee's header: `null` where nothing is. */
+  async accountAt(address: string): Promise<Shown | null> { return this.#account(address); }
 
   /** Open only an empty floor. Consent to its funding is separate and
    * binds the exact amount, address and movement of this contract. */

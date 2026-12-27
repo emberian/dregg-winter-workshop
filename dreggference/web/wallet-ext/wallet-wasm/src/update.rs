@@ -93,6 +93,9 @@ choice! {
         SharedListing { market: H32, asset: Num, slip: [Num; 8] },
         /// Deposit cash for a binary public partition order. Each prior row has owner, order and credit.
         HallBid { hall: H32, mask: Num, lots: Num, limit: Num, rows: Vec<[Num; 12]> },
+        /// The fee for a Solana program that is deployed on this ledger for good, under its name and a number (`dsig_solana_wire::deployed`). `file` is the SHA-256 of the program's file, which the
+        /// page has and hashed itself.
+        Deploy { name: H32, number: Num, file: H32, bytes: Num },
         /// A sweep of a proof-settled price ladder (`DarkLadderSweep`), moving quote SOL and base tokens with `ladder`.
         Dealer { issuer: H32, number: Num, kind: Num, buy: bool, units: Num },
         Sweep { ladder: H32, asset: Num, buy: bool, tokens: Num },
@@ -307,6 +310,7 @@ impl Update {
                 let c = dsig_solana_wire::ledger_run::compress(&[w[0], w[1], w[2], w[3]], &[w[4], w[5], w[6], 0]);
                 dsig_solana_wire::ledger_run::compress(&c, &short(&self.salt.0))
             }
+            What::Deploy { name, number, file, .. } => dsig_solana_wire::deployed::salt(&dsig_solana_wire::deployed::home(&short(&name.0), number.0), &short(&name.0), &file.0),
             _ => short(&self.salt.0),
         }
     }
@@ -328,6 +332,7 @@ impl Update {
             What::Agent { agent, deed } => (5, [&agent.0[..], &deed.bytes(&[0; 50], self.lamports.0)].concat()),
             What::Fund { contract } => (3, contract.0.to_vec()),
             What::Earn { contract } => (4, contract.0.to_vec()),
+            What::Deploy { name, number, file, bytes } => (12, [&name.0[..], &number.0.to_le_bytes(), &file.0, &bytes.0.to_le_bytes()].concat()),
             What::ShieldReturn { account, asset, tokens } =>
                 (8, [&account.0[..], &asset.0.to_le_bytes(), &tokens.0.to_le_bytes()].concat()),
             What::Shield { account, order: None } => (6, account.0.to_vec()),
@@ -443,6 +448,9 @@ impl Update {
                     return Err("Invalid venue order".into());
                 }
             }
+            What::Deploy { bytes, .. } if self.lamports.0 != 0 || bytes.0 >= 1 << 32 || self.fee.0 != dsig_solana_wire::deployed::price(bytes.0 as usize) =>
+                return Err("not what a program of this size costs".into()),
+            What::Deploy { .. } => {}
             _ if self.lamports.0 == 0 => return Err("not an amount".into()),
             _ => {}
         }
@@ -526,6 +534,15 @@ impl Update {
             What::Fund { contract } => (
                 "Pay into a contract",
                 vec![effect(Level::Pay, "Pays", n), info("The contract", account(&solana_key(&contract.0), &me.public_key.0)), fee],
+            ),
+            What::Deploy { name, number, file, bytes } => (
+                "Deploy a program",
+                vec![
+                    effect(Level::Pay, "Pays the ledger", sol(self.fee.0)),
+                    warn("For good", "nobody can change the program, take it back or have the payment again"),
+                    info("At", account(&wide(&dsig_solana_wire::deployed::home(&short(&name.0), number.0)), &me.public_key.0)),
+                    info("The file", format!("{} bytes, SHA-256 {}", bytes.0, crate::json::hex(&file.0))),
+                ],
             ),
             What::Earn { contract } => (
                 "Be paid",
@@ -818,7 +835,7 @@ impl Update {
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::TokensOut { .. } | What::Dealer { .. } | What::HallBid { .. } | What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::SharedListing { .. } | What::Sweep { .. } | What::DirectoryLease { .. } | What::Venue { .. } => None,
+            What::Deploy { .. } | What::TokensOut { .. } | What::Dealer { .. } | What::HallBid { .. } | What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::SharedListing { .. } | What::Sweep { .. } | What::DirectoryLease { .. } | What::Venue { .. } => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -831,7 +848,7 @@ impl Update {
             What::Leave { to } => (vec![own(-all)], vec![(short(&to.0), self.lamports.0)]),
             What::Give { .. } => ([Some(own(-all)), of_link(n)].into_iter().flatten().collect(), vec![]),
             What::Take { .. } => ([of_link(-all), Some(own(n))].into_iter().flatten().collect(), vec![]),
-            What::Fund { .. } => (vec![own(-all)], vec![]),
+            What::Fund { .. } | What::Deploy { .. } => (vec![own(-all)], vec![]),
             What::Earn { .. } => (vec![own(n)], vec![]),
             What::ShieldReturn { .. } | What::Shield { .. } => (vec![own(-all)], vec![]),
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
@@ -907,7 +924,10 @@ impl Update {
             let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, token_moves.0, token_moves.1, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.until.0, 0]]);
             push_sig(g.keys, g.address, g.nonce, &digest, Some(self.until.0), &mut auth, &mut uses)?;
         }
-        Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), until: self.until, paid, returned })
+        Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(legs[0].address), to: match &self.what {
+            What::Deploy { name, number, .. } => Some(Hex(bytes(&dsig_solana_wire::deployed::home(&short(&name.0), number.0)))),
+            _ => legs.get(1).map(|g| Hex(g.address)),
+        }, until: self.until, paid, returned })
     }
 }
 

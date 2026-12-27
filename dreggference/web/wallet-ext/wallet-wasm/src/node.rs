@@ -32,12 +32,21 @@ type Address = [u8; 32];
 // --- Accounts ---
 
 record! {
-    /// The bytes of a Solana account that came down, and the number it left L1 under.
+    /// The bytes of a Solana account, and the number it left L1 under: none of one that a program made in the ledger.
     #[derive(Clone, Debug)]
     pub told struct Held {
         owner: Hex<32>,
         data: Bytes,
-        number: Num,
+        number: Option<Num>,
+    }
+}
+
+impl Held {
+    fn digest(&self) -> [u64; 4] {
+        match self.number {
+            Some(n) => marked(n.0, &self.owner.0, &self.data.0),
+            None => short(&crate::engine::account_digest(&self.owner.0, &self.data.0)),
+        }
     }
 }
 
@@ -93,7 +102,7 @@ impl Account {
             1 if self.held.is_none() && x == EMPTY_DATA => Ok(Shown { plain: true, ..shown(m[1], NATIVE, 0) }),
             1..=3 => {
                 let held = self.held.as_ref().ok_or("The node does not show whose the account is.")?;
-                if marked(held.number.0, &held.owner.0, &held.data.0) != x {
+                if held.digest() != x {
                     return Err("The account's bytes are not the ones the committee's header has.".into());
                 }
                 Ok(Shown { held: Some(held.clone()), ..if m[0] == 2 { shown(m[1], m[2], m[3]) } else { shown(m[1], NATIVE, 0) } })

@@ -1,0 +1,2 @@
+deployed-programs-page	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	a_call_of_a_program_in_the_ledger_is_told_as_a_risk a_deployment_is_signed_for_its_bytes_and_its_price	light	-	--exact
+deployed-programs-page	tree:dreggference/web	node	-	scripts/solana-programs.test.mjs	light	-	-

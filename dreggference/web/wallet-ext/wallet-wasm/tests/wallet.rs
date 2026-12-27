@@ -275,6 +275,39 @@ fn messages_and_crossings_of_the_pinned_network_alone() {
 }
 
 /// As `wallet-authority` decodes them: no allowance without a limit, no account twice, no lookup tables, and no accounts nobody named.
+/// A program that anybody deployed is called in the ledger alone, and the wallet says that it does not know what it does.
+#[test]
+fn a_call_of_a_program_in_the_ledger_is_told_as_a_risk() {
+    let me = me();
+    let mut pins = pins();
+    pins["solana"] = json!(hex(&[12; 50]));
+    let below = |n: u8| -> [u8; 32] { [&[n; 24][..], &[1; 8]].concat().try_into().unwrap() };
+    let call = |life| built(&me, life, &[[0x77; 32]], &[(1, &[0], vec![4, 5])]);
+    let look = |m: &[u8]| ask1("review", json!({ "request": unsigned(m), "pins": pins })).unwrap();
+    let text = text_of(&look(&call(below(12))));
+    assert!(text.contains("Calls a program") && text.contains("0405") && text.contains("may take all"), "{text}");
+    assert!(look(&call(below(13)))["refused"].as_str().unwrap().contains("does not read"), "on Solana it is a program that the wallet does not read");
+}
+
+/// The payment for a deployment is of what the file costs, and signed for one file at one address.
+#[test]
+fn a_deployment_is_signed_for_its_bytes_and_its_price() {
+    use dsig_solana_wire::deployed;
+    me();
+    let request = |fee: u64, file: u8| json!({ "update": {
+        "nonce": "0", "commitment": hex(&[[1u8].as_slice(), &[0; 49]].concat()), "signed": [], "lamports": "0", "fee": fee.to_string(), "maxFee": fee.to_string(), "until": "9", "salt": hex(&[3; 32]),
+        "what": { "deploy": { "name": hex(&[5; 32]), "number": "0", "file": hex(&[file; 32]), "bytes": "1000" } },
+    } });
+    let price = deployed::price(1000);
+    let read = review(&request(price, 7));
+    assert!(read["refused"].is_null(), "{read}");
+    let text = text_of(&read);
+    assert!(text.contains("For good") && text.contains(&hex(&[7; 32])), "{text}");
+    let tx = |r: &Value| sign(r, &review(r)["shown"]).unwrap()["tx"].clone();
+    assert_ne!(tx(&request(price, 7)), tx(&request(price, 8)), "another file is another transaction");
+    assert!(ask1("review", json!({ "request": request(price - 1, 7), "pins": pins() })).map_or(true, |r| !r["refused"].is_null()));
+}
+
 #[test]
 fn token_instructions_have_one_meaning() {
     let me = me();

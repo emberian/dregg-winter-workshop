@@ -50,6 +50,7 @@ const You = part(() => import("./views/wallet").then(m => ({ default: m.You })))
 const TradeCash = part(() => import("./views/trade_cash").then(m => ({ default: m.TradeCash })));
 const Clearing = part(() => import("./views/clearing").then(m => ({ default: m.Clearing })));
 const Programs = part(() => import("./views/programs"));
+const SolanaPrograms = part(() => import("./views/solana_programs").then(m => ({ default: m.SolanaPrograms })));
 const KernelEvm = part(() => import("./views/kernel_evm").then(m => ({ default: m.KernelEvm })));
 const NewApp = part(() => import("./views/protocol_actions").then(m => ({ default: m.NewApp })));
 const ObjectActions = part(() => import("./views/protocol_actions").then(m => ({ default: m.ObjectActions })));
@@ -505,6 +506,7 @@ function App() {
         <Match when={place() === "apps" && (kind() === "programs" || kind() === "evm" && address() === "new")}>
           <Programs chain={chain} />
         </Match>
+        <Match when={place() === "apps" && kind() === "solana"}><SolanaPrograms chain={chain} session={session} at={address()} /></Match>
         <Match when={place() === "apps" && kind() === "studio"}>
           <Tagged chain={chain} tag={/^\d+\//.test(studioAt()) ? studioAt().split("/")[1] : undefined}>
             <Studio chain={chain} session={session} at={studioAt()} />
@@ -561,6 +563,7 @@ function App() {
           <Show when={place() === "apps"}><nav class="actions">
             <Show when={appEnabled(chain, "agents") || appEnabled(chain, "contracts")}><a href="#/apps/new">Create an app account</a></Show>
             <Show when={appEnabled(chain, "programCalls")}><a href="#/apps/programs">Deploy or call a program</a></Show>
+            <Show when={chain.network()?.solana}><a href="#/apps/solana">Solana programs</a></Show>
             <a href="#/apps/ledgers">Child ledgers</a>
             <Show when={appEnabled(chain, "contracts")}>
               <Show when={chain.runs().provenTreasuries} fallback={<a href="#/apps/treasury/open">Open treasury</a>}>

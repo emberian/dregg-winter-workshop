@@ -321,6 +321,11 @@ impl Message {
                 (p, _) if !inside && pins.exit_verifier.is_some_and(|e| e.0 == p) => {
                     out.push(info("Verify note proof", format!("stage or verify frozen note proof on {}", named(&p))));
                 }
+                // Anybody deploys programs on the ledger, so nobody can say here what one does. It gets the signature, and what that opens is this wallet's.
+                (p, d) if inside && ![SYSTEM, BUDGET, BRIDGE].contains(&p) => {
+                    let text = if d.is_empty() { "no data".into() } else { format!("the data {}{}", hex(&d[..d.len().min(64)]), if d.len() > 64 { "…" } else { "" }) };
+                    out.push(danger("Calls a program", format!("{} with {text}. The wallet does not know what it does. It may take all that your address {} has in this ledger", named(&p), named(me))));
+                }
                 _ => return Err(unread()),
             }
         }

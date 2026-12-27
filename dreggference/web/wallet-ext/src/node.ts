@@ -4,7 +4,7 @@
 import type { NodeDesk, NodeTree } from "./credentials.ts";
 import type { Published } from "./tape.ts";
 import { readState } from "./record-history.ts";
-import { encode } from "./wire.ts";
+import { encode, hex } from "./wire.ts";
 
 /** For how many slots after the next one a one-time key signs. A batch is a slot. Whichever batch up to the last of them takes the action, one key signed it once: so what waited at the
  *  door, or missed its batch, is sent again as it is (`GOOD_FOR` in the node's journey.rs). */
@@ -458,6 +458,13 @@ export class Changed extends Error {}
 
 export type MarketStanding = { address: string; account: NodeAccount | null; notes: Record<string, unknown> };
 
+/** A Solana program that somebody deployed on the ledger. `lacks`: the syscalls of Solana that it has in it and the ledger does not answer. */
+export type Deployment = { address_hex: string; name_hex: string; bytes: number; version: number; lacks: string[]; lamports: string };
+/** `calls`: whether the proof of a batch takes calls. */
+export type Deployments = { runs: boolean; calls: boolean; lifetime_hex: string | null; perByte: string; overhead: string; mostBytes: number; programs: Deployment[] };
+/** What a file would be on the ledger, by the loader of the node that was asked. */
+export type ProgramQuote = { address_hex: string; account: (number | string)[]; name: (number | string)[]; name_hex: string; file_hex: string; bytes: number; price: string; version: number; lacks: string[] };
+
 export class Node {
   readonly url: string;
   constructor(url: string) { this.url = baseUrl(url, "node's address"); }
@@ -469,7 +476,7 @@ export class Node {
         await new Promise(r => setTimeout(r, left[0])); return again(left.slice(1));
       }
     };
-    const writes = body !== undefined && !["/markets/quote", "/quote", "/improve/check", "/verifier/check", "/praod/prepare"].includes(path);
+    const writes = body !== undefined && !["/markets/quote", "/quote", "/improve/check", "/verifier/check", "/praod/prepare", "/solana/programs/check"].includes(path);
     try {
       const v = await again([300, 1_000, 2_000]);
       if (typeof v.error === "string") throw refusal(v.error);
@@ -519,6 +526,11 @@ export class Node {
       try { return await this.#ask("/next"); } catch (e) { if (!(e instanceof Unanswered) || !e.message.endsWith("does not say which batch is next") || Date.now() >= end) throw e; }
   }
   agents(): Promise<Agent[]> { return this.#ask("/agents"); }
+  /** The Solana programs that were deployed on the ledger, and what a file would be there. Reading a file changes nothing, and it is as long as a proof. */
+  programs(): Promise<Deployments> { return this.#ask("/solana/programs"); }
+  /** `null` where none was deployed. */
+  program(address: string): Promise<(Deployment & { elf_hex: string }) | null> { return this.#ask("/solana/programs/" + address); }
+  programCheck(file: Uint8Array, number: bigint): Promise<ProgramQuote> { return this.#ask("/solana/programs/check", actionJson({ elf_hex: hex(file), number: new U64(number) }), ACT); }
   /** `null` where the node says there is none. */
   account(address: string): Promise<NodeAccount | null> { return this.#ask("/light/account/" + address); }
   batch(seq: bigint): Promise<NodeBatch> { return this.#ask("/light/batch/" + seq); }
@@ -620,7 +632,8 @@ export class Node {
   submit(action: Record<string, unknown>): Promise<Receipt> {
     // What has certificates in it has a way of its own through the front, with room for them; and an account's small moves go with the others.
     const body = actionJson(action), certified = action.kind === "bounty_improve" || action.kind === "agile_create" || action.kind === "agile_move" && body.length > 400_000;
-    return this.#ask(certified ? "/improve" : "/submit", body);
+    const does = action.kind === "change_key" ? (action.then as Record<string, unknown> | null)?.kind : action.kind;
+    return this.#ask(does === "deploy_program" ? "/solana/programs/deploy" : certified ? "/improve" : "/submit", body);
   }
 }
 
