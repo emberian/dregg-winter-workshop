@@ -544,7 +544,30 @@ export function createSession(chain: Chain) {
     },
     /** An address for one payment to this wallet. */
     address: () => { mine(); return wallet!.features["solanasquared:receive"].address(crypto.getRandomValues(new BigUint64Array(1))[0]!).then(a => hex(a.address)); },
+    /** Authorize frozen-vault withdrawal (accounts, un-opened payment links, private notes) inside wallet.wasm + escape.wasm. */
+    frozenExit: (req: Record<string, unknown>) => mine().wallet.approve({ frozenExit: req }),
+    /** Sign a Solana L1 transaction using the embedded wallet's own Solana key (for fee-paying without an outside wallet). */
+    signL1Transaction: async (wireHex: string, chainId: "solana:devnet" | "solana:localnet"): Promise<string> => {
+      mine();
+      const account = wallet!.accounts[0];
+      if (!account) throw new Error("The wallet is locked.");
+      const [done] = await wallet!.features["solana:signTransaction"].signTransaction({ account, transaction: unhex(wireHex), chain: chainId });
+      return hex(done!.signedTransaction);
+    },
+    /** Compute the private-note nullifier scope for `notesAccountHex` on the pinned network via lazy `escape.wasm`. */
+    noteScope: async (notesAccountHex: string): Promise<string> => {
+      const n = chain.network();
+      if (!n) throw new Error("No pinned network.");
+      const { escapeCall } = await import("./escape");
+      const info = await escapeCall<{ scopeHex: string | null }>({ info: { instanceHex: n.instance, notesAccountHex } });
+      if (!info.scopeHex) throw new Error("Could not derive note scope.");
+      return info.scopeHex;
+    },
+    /** Scan raw note records inside wallet.wasm (zero keys exported). */
+    scanNotes: (records: readonly Record<string, unknown>[], scope: string) => {
+      mine();
+      return wallet!.features["solanasquared:shielded"].scan(records, scope);
+    },
   };
 }
 export type Session = ReturnType<typeof createSession>;
-

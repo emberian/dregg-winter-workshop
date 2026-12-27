@@ -299,6 +299,98 @@ impl Keys {
                 crate::leave_job(job);
                 Ok(told.write())
             }
+            Signs::FrozenExit(fx, _) => {
+                let vault = pins.vault.ok_or(NO_VAULT)?.0;
+                let root_hex = |r: &step::Root| {
+                    let w = step::wide(r);
+                    Hex(<[u8; 32]>::try_from(&w[..32]).expect("32 bytes")).write()
+                };
+                let consent = |address: &[u8; 32]| dsig_solana_wire::wind_out::consent(&vault, &step::short(address), &fx.to.0);
+                let one_time = |k: &step::Keys, address: [u8; 32], waits: bool| {
+                    let (vk, sig) = (k.vk(), k.sign_last(&consent(&address)));
+                    let unmade = dsig_solana_wire::wind_out::Unmade { vk, floor: None, commitment: step::PLAIN, number: 0 };
+                    answer([
+                        ("kind", Value::Text("one_time".into())),
+                        ("address_hex", Hex(address).write()),
+                        ("vk_hex", root_hex(&vk)),
+                        ("generation", crate::json::Num(k.generation()).write()),
+                        ("salt", crate::json::Num(sig.salt).write()),
+                        ("shown_hex", Value::List(sig.shown.iter().map(root_hex).collect())),
+                        ("path_hex", Value::List(sig.path.iter().map(root_hex).collect())),
+                        ("unmade_hex", if waits { Bytes(unmade.bytes().to_vec()).write() } else { Value::Null }),
+                    ])
+                };
+                let mut acc_out = Value::Null;
+                if let Some(a) = &fx.account {
+                    acc_out = if a.one_time {
+                        let first = self.one_time(Some(&vault))?;
+                        if a.address.0 != step::account_at(&first.vk()) {
+                            return Err("That address is not this wallet's one-time-key account.".into());
+                        }
+                        let k = match a.vk {
+                            Some(vk) => self
+                                .one_time_now(&vault, &step::short(&vk.0), a.nonce.map_or(0, |n| n.0))
+                                .ok_or("This wallet does not hold that one-time key.")?,
+                            None => first,
+                        };
+                        one_time(&k, a.address.0, a.nonce.is_none())
+                    } else {
+                        let msg = step::wide(&consent(&a.address.0));
+                        answer([
+                            ("kind", Value::Text("ed25519".into())),
+                            ("public_key_hex", account.public_key.write()),
+                            ("signature_hex", Hex(self.ed.sign(&msg).to_bytes()).write()),
+                        ])
+                    };
+                }
+                let mut links_out = Vec::new();
+                if let Some(seeds) = &fx.links {
+                    for seed in seeds {
+                        let k = step::Keys::new(*in_vault("link", &vault, &seed.0));
+                        links_out.push(one_time(&k, step::account_at(&k.vk()), true));
+                    }
+                }
+                let mut notes_out = Vec::new();
+                if let Some(nr) = &fx.notes {
+                    let instance = pins.instance.ok_or("no instance is pinned in the wallet's settings")?.0;
+                    let bridged: Vec<(u64, [u8; 32], u8, &[u8])> = nr
+                        .bridged
+                        .iter()
+                        .map(|b| (b.asset.0, b.mint.0, b.decimals, b.bridge_opening.0.as_slice()))
+                        .collect();
+                    let note_seed = self.notes.secret(b"frozen-escape-notes", &[random, shown]);
+                    let (job, summary) = self.notes.frozen_escape_job(
+                        nr.direct == Some(true),
+                        &instance,
+                        &vault,
+                        &nr.state_root.0,
+                        nr.inbox.0,
+                        &fx.to.0,
+                        &nr.exit_verifier.0,
+                        nr.exit_tier,
+                        &nr.notes_account.0,
+                        &nr.scope.0,
+                        &nr.leaves,
+                        &nr.spent,
+                        &nr.records,
+                        nr.pool_asset.map(|n| n.0),
+                        &bridged,
+                        &nr.key_shown.0,
+                        &nr.notes_opening.0,
+                        &nr.told_json.0,
+                        &note_seed,
+                    )?;
+                    if let Some(job) = job {
+                        crate::leave_job(job);
+                    }
+                    notes_out = summary;
+                }
+                Ok(answer([
+                    ("account", acc_out),
+                    ("links", Value::List(links_out)),
+                    ("notes", notes_out.write()),
+                ]))
+            }
         }
     }
 

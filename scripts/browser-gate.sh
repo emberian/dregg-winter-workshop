@@ -50,6 +50,34 @@ case "$1" in
       exec node "$root/scripts/browser-network.mjs" --markets --directory --faulty-l1 node "$1"
     fi
     exec node "$root/scripts/browser-network.mjs" node --test --test-reporter=spec "$1" ;;
+  scripts/frozen-network.mjs)
+    : "${SOLANA_SQUARED_SBF_SO:?}" "${DSIG_SOLANA_SBF_SO:?}"
+    test -s "$SOLANA_SQUARED_SBF_SO"
+    test -s "$DSIG_SOLANA_SBF_SO"
+    (
+      cd "$root"
+      export SSQ_COMMIT="$SOURCE_COMMIT" FROZEN_WEB="$page"
+      export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+      cargo test --locked --release -p solana-squared-node --test multi_node_e2e \
+        frozen_browser::passkey_leaves_the_proved_network -- --ignored --exact --nocapture \
+        | tee "$BROWSER_STAGE/frozen-network.log"
+    )
+    grep -q '^test result: ok. 1 passed;' "$BROWSER_STAGE/frozen-network.log"
+    echo 'frozen-network pass 1' ;;
+  scripts/frozen-escape-journey.mjs)
+    # A passkey takes SOL, a bridged token and private notes out of a frozen vault, first with one light client left and then with no node.
+    : "${DSIG_SOLANA_SBF_SO:?}"
+    test -s "$DSIG_SOLANA_SBF_SO"
+    (
+      flock 9
+      cd "$root"
+      SSQ_COMMIT="$SOURCE_COMMIT" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+        cargo build --locked --release -p solana-squared-node --bin solana-squared --example frozen_escape_stage
+      cp "$CARGO_TARGET_DIR/release/solana-squared" "$BROWSER_STAGE/solana-squared-escape"
+      cp "$CARGO_TARGET_DIR/release/examples/frozen_escape_stage" "$BROWSER_STAGE/"
+    ) 9>"$CARGO_TARGET_DIR/node.lock"
+    node "$1" --stage-bin "$BROWSER_STAGE/frozen_escape_stage" --cli-bin "$BROWSER_STAGE/solana-squared-escape"
+    echo 'frozen-escape pass 1' ;;
   wallet-ext/passkey-check.mjs)
     node "$1" --wasm src/wasm
     echo 'passkey pass 1' ;;

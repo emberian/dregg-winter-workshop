@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Open an account, send or request SOL, and follow the batch that settles each payment.
-import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, onCleanup } from "solid-js";
+import { For, type JSX, Match, Show, Suspense, Switch, createEffect, createMemo, createResource, createSignal, lazy, onCleanup } from "solid-js";
 import { type Entry, SHOWN_LINKS } from "../../wallet-ext/src/ledger";
 import { Solana } from "../../wallet-ext/src/node";
 import { address32 } from "../../wallet-ext/src/wire";
@@ -24,8 +24,10 @@ import { ByPasskey, Locked } from "./passkey";
 import { Connected, DevnetFirst, FEE, PickWallet, depositFloor, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 import { WayOut } from "./way_out";
 
+const EscapeDoor = lazy(() => import("./escape").then(m => ({ default: m.EscapeDoor })));
+
 type Personal = { chain: Chain; session: Session };
-const SECTIONS = [["", "Accounts"], ["pay", "Payments"], ["notes", "Notes"], ["crossing", "Move SOL"], ["devices", "Three devices"], ["keys", "Keys"]] as const;
+const SECTIONS = [["", "Accounts"], ["pay", "Payments"], ["notes", "Notes"], ["crossing", "Move SOL"], ["devices", "Three devices"], ["escape", "Frozen exit"], ["keys", "Keys"]] as const;
 
 export function You(p: Personal & { at: string }) {
   const { chain, session } = p;
@@ -50,6 +52,7 @@ export function You(p: Personal & { at: string }) {
       <Match when={p.at === "notes"}><TradeCash chain={chain} session={session} kind="balance" address="" /></Match>
       <Match when={p.at === "crossing"}><Crossing chain={chain} session={session} /></Match>
       <Match when={p.at === "devices"}><DeviceWallets chain={chain} session={session} /></Match>
+      <Match when={p.at === "escape"}><Suspense fallback={<p class="empty" role="status">Loading frozen-vault exit module…</p>}><EscapeDoor chain={chain} session={session} /></Suspense></Match>
       <Match when={p.at === "keys"}><Keys chain={chain} session={session} /></Match>
     </Switch>
   </>;

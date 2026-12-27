@@ -13,7 +13,7 @@ import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
 import type { BlindEvaluation, Claim, Holding, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { evidence, transactions } from "./tape.ts";
-import { address32, base58, concat, hex, unhex } from "./wire.ts";
+import { Reader, address32, base58, concat, hex, unhex } from "./wire.ts";
 import { type WayOut, withPage } from "./wayout.ts";
 
 type Checked = { seq: string; postState: string; signers: number; soundnessBits: number };
@@ -119,6 +119,7 @@ export type Overview = {
   /** The names that this wallet took, and the payments that wait for them. */
   names: string[]; letters: Letter[];
 };
+export type TokenSource = { amount: bigint; ata: string; program: string };
 export type Crossing = { where: string; solana: { owner: string; lamports: string; bytes: number } | null; shell: { phase: string; owner: string; number: string } | null; ledger: Shown | null };
 
 /** Somebody whose Solana address pays for a transaction there: the wallet itself, or another that the user holds. */
@@ -433,6 +434,12 @@ export class Ledger {
   async wayOut(): Promise<WayOut | undefined> {
     const { n } = await this.#sides(), w = await this.#lists.get("way-out") as WayOut | undefined;
     return w?.vault === n.vault ? w : undefined;
+  }
+
+  /** Un-opened payment links saved in this wallet's activity journal (seeds stay local in browser storage). */
+  async openLinks(): Promise<{ seed: string; lamports: string }[]> {
+    const entries = await this.activity();
+    return entries.flatMap(e => e.link && !e.link.taken ? [{ seed: e.link.seed, lamports: e.link.lamports }] : []);
   }
 
   /** The wallet's public account; or, on a network that runs Solana programs, its Solana account there. */
@@ -1525,16 +1532,52 @@ export class Ledger {
 
   /** Lamports from L1 into it, of the wallet's own address there or of `by`. Where nothing is yet, a network that runs Solana programs makes a Solana account of them. */
   deposit(lamports: bigint, by?: Payer): Promise<Entry> {
-    return this.#do("Added from Solana", async () => {
+    return this.#do("Added from Solana", async id => {
       const { n, solana, me, here } = await this.#pinned(), at = await this.#own();
       const before = at?.plain || (at === null && n.solana !== null) ? at : await this.#mine(), to = before && !before.plain ? here : me;
       const signature = await this.#depositL1(n, solana, to, lamports, by);
-      for (const end = Date.now() + 90_000; Date.now() < end; await wait(500)) {
-        const now = await this.#account(to);
-        if (now && BigInt(now.lamports) >= BigInt(before?.lamports ?? 0) + lamports) return { seq: now.seq, moved: String(lamports), signature, detail: "" };
-      }
-      return { signature, detail: `Solana has the ${lamports} lamports, and no batch has taken them in yet. The next batch should. If the network stops for good first, anybody can send them back to who paid, with \`solana-squared reclaim\`.` };
+      const total = BigInt(before?.lamports ?? 0) + lamports;
+      const seq = await this.#depositCredit(id, signature, to, now => BigInt(now.lamports) >= total);
+      return { seq, moved: String(lamports), signature, detail: "" };
     });
+  }
+
+  /** Send an associated token account into a proof vault. Its address is unchanged.
+   * Read the signed opening of that account, not the balance of the user's SOL account. */
+  depositToken(mint: string, source: TokenSource, send: (
+    n: Network, payer: string, mint: string, sign: Payer["sign"], expected: bigint,
+  ) => Promise<string>): Promise<Entry> {
+    return this.#do("Bridged tokens from Solana", async id => {
+      const { n, me } = await this.#pinned();
+      if (!n.escape?.direct || !n.bridgedMints?.some(m => m.mint === mint)) throw new Error("This mint is not registered on the pinned network.");
+      const { amount, ata, program } = source;
+      if (amount <= 0n) throw new Error("The token account is empty.");
+      const before = await this.#mine();
+      const signature = await send(n, me, mint, this.#self(me).sign, amount);
+      const seq = await this.#depositCredit(id, signature, ata, now => {
+        if (!now.held || BigInt(now.seq) <= BigInt(before.seq)) return false;
+        const data = new Reader(now.held.data);
+        if (now.held.owner !== program || data.left !== 165 || data.hex(32) !== mint || data.hex(32) !== me || data.u64() !== amount) {
+          throw new Unconfirmed("The token account on Solana² differs from the one you sent.");
+        }
+        return true;
+      });
+      return { signature, seq, detail: `Moved ${amount} units of mint ${base58(mint)} in account ${base58(ata)}.` };
+    });
+  }
+
+  /** A confirmed transfer belongs in Activity even if the page closes before
+   * the next batch. Only verified credit can mark it done on Solana². */
+  async #depositCredit(id: string, signature: string, at: string, matches: (a: Shown) => boolean): Promise<string> {
+    await this.#note(id, { signature });
+    for (const end = Date.now() + 90_000; Date.now() < end; await wait(500)) {
+      const now = await this.#account(at).catch(e => {
+        if (e instanceof Unanswered) return null;
+        throw new Unconfirmed("Solana confirmed the transfer. " + said(e));
+      });
+      if (now && matches(now)) return now.seq;
+    }
+    throw new Unconfirmed("Solana confirmed the transfer. The wallet has not yet verified the deposit on Solana². If the network stops before it takes the deposit, use solana-squared reclaim.");
   }
 
   /** Pay lamports of `by`'s on L1 into anybody's account of the ledger. It takes no wallet of ours: the signature on Solana, once it landed. */

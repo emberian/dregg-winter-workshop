@@ -111,14 +111,34 @@ For a keyed account, name a separate Solana recipient with `--to` and supply the
 
 **If a payment is interrupted**, check the recipient and repeat the same command with the same destination. On a custody vault the command checks the paid record before sending the withdrawal. On a vault that checks proofs itself it checks the address marker or paid count, including the child path, and reports the remaining amount when it pays. An `already paid` message means that item has used its one payment. A warning about rent after payment concerns only the temporary account. Never sign for a different destination to try to recover rent.
 
-Private notes leave by the recovery code alone, all of them that hold lamports:
+Private notes (SOL and bridged tokens) leave by the recovery code, all of them that hold a balance:
 
 ```sh
 solana-squared escape --manifest network.toml --payer-key solana.json \
   --notes --recovery-code code.txt --to <a Solana address> --from <a follower>
 ```
 
-A wallet that a passkey opens has no recovery code, and no command takes its account out yet.
+For an account or un-opened payment link holding both SOL and a bridged SPL / Token-2022 balance, `solana-squared escape` withdraws both together (creating the destination ATA if needed and reusing one consent run for one-time keys so the key signs once). For an un-opened payment link put the link URL or 64-hex seed in a file (`link.txt`) or pipe it to `--link -` so the secret never appears on a command line:
+
+```sh
+solana-squared escape --manifest network.toml --payer-key payer.json \
+  --link link.txt --to "$RECIPIENT" --from <a follower>
+```
+
+### The browser copy
+
+While the network runs, a follower serves the most recent state settled on Solana at `GET /exit.ssq`. The file contains the public ledger and note history. The same file works for every wallet. After a freeze, the follower also saves it in its directory.
+
+On a site with a follower configured, keep the page open through settlement. **Frozen exit** (`#/you/escape`) shows how many batches this browser has saved. Clearing site data deletes that copy. If a later batch settled, you need a newer copy or a light client that has that batch.
+
+Open the wallet on the same site. Enter your Solana destination and choose **Inspect recoverable balances**. The page checks its saved state against the frozen vault on Solana. To use a surviving follower instead, enter its URL before inspecting. Review the amounts and fees, then choose **Sign and withdraw all to Solana**. A classic SPL account that crossed the bridge returns to its original wallet, even when the SOL destination differs.
+
+On a custody vault, you can also export a destination-bound signed bundle and submit it by command.
+
+```sh
+solana-squared escape --manifest network.toml --payer-key payer.json \
+  --bundle frozen-exit.json
+```
 
 ### Treasuries and book keys
 

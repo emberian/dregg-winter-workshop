@@ -12,7 +12,7 @@ import { sealedIn, seedOf } from "./vault.ts";
 import { LOCK_MINUTES, type BlindEvaluation, type Network, type PageRequest, Wallet } from "./wallet.ts";
 import type { Act, Policy } from "./credentials.ts";
 
-export type StartClerk = { port: MessagePort; wasm: ArrayBuffer; spends?: string; credentials?: string; names?: string; pieces?: string; stopped: string };
+export type StartClerk = { port: MessagePort; wasm: ArrayBuffer; spends?: string; credentials?: string; names?: string; pieces?: string; escape?: string; stopped: string };
 
 /** Serve a private port in a dedicated worker. Only the page can show WebAuthn and approval dialogs. */
 export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_passkey.wasm", prepare?: () => Promise<unknown>,
@@ -30,7 +30,7 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
   };
   const sign = (id: Uint8Array, challenge: Uint8Array) => rpc.call<SignedAssertion>("assert", [id, challenge]);
   const authority = new PasskeyProofs(passkeyUrl, store, sign);
-  const prove = warm ?? prover(load(start.spends), load(start.names), load(start.pieces), true, start.credentials ? load(start.credentials) : undefined);
+  const prove = warm ?? prover(load(start.spends), load(start.names), load(start.pieces), true, start.credentials ? load(start.credentials) : undefined, start.escape ? load(start.escape) : undefined);
   const dcapi = new DcApiSessions(prove);
   const made = Core.load(start.wasm).then(core => new Wallet(core, store, async (kind, details, attempt) => {
     const id = ++serial;

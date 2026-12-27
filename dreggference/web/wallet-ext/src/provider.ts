@@ -71,10 +71,13 @@ export type ProvedSpend = {
 export type SubmittedOrder = { spend: Uint8Array; nullifier: string; secondNullifier?: string; until: string; settled: Record<string, unknown> };
 /** Any request that the wallet reads (`wallet-wasm/src/intent.rs`), answered whole and with bytes in hex: signatures of several accounts, records of new notes, proofs in the order that the act has them, a sealed order. */
 export type ActFeature = { readonly [Acting]: { readonly version: "1.0.0"; readonly act: (input: { account: WalletAccount; request: Record<string, unknown> }) => Promise<Record<string, unknown>> } };
+export type ScannedNote = { commitment: string; leaf_index: string; owner_root: string; guardian_root: string; nullifier: string; asset: string; amount: string; salt: string };
 export type ShieldedFeature = { readonly [Shielded]: {
   readonly version: "1.0.0";
   /** The wallet's own notes among an account's payments. */
   readonly notes: (of: ShieldedAccount) => Promise<readonly Holding[]>;
+  /** Scan raw note records under `scope`, returning opening metadata + nullifier (zero keys leave WASM). */
+  readonly scan: (records: readonly Record<string, unknown>[], scope: string) => Promise<readonly ScannedNote[]>;
   /** Check spent status against the pinned ledger using whole public epoch buckets. */
   readonly syncedNotes: (of: ShieldedAccount) => Promise<readonly Holding[]>;
   /** Those of its claims in a market whose claims add up (`wallet-wasm/src/claims.rs` `Claims`). */
@@ -232,6 +235,7 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
       }) as Record<string, unknown> },
       [Shielded]: { version: "1.0.0" as const,
         notes: async of => await transport.request({ method: "notes", of }) as Holding[],
+        scan: async (records, scope) => await transport.request({ method: "scanNotes", records, scope }) as ScannedNote[],
         syncedNotes: async of => {
           // Slice before crossing the worker boundary. A restarted worker
           // replies null to a stale cursor. Replay the full snapshot once.

@@ -1802,3 +1802,59 @@ test("Ledger.#do preserves the action error when recording failure in activity t
   };
   await assert.rejects(ledger.swap(false, 5_000_000n, 1_000_000n), /The wallet worker has closed/);
 });
+
+test("a bridged deposit verifies the token account's owner, mint, amount and authority before reporting credit", async () => {
+  const { wallet, ledger } = played({ batches: 4 });
+  const mint = "ab".repeat(32), ata = "cd".repeat(32), amount = 13_000_000n, program = "ef".repeat(32);
+  let direct = false;
+  wallet.network = async () => ({ ...network, oneTime: true, escape: { direct }, bridgedMints: [{ mint, decimals: 6, asset: "7" }] });
+  const read = wallet.core.call, source = { mint, ata, amount, program };
+  let held, sent = 0;
+  const prior = [];
+  wallet.core.call = r => r.verifyAccount?.account.address === ata
+    ? { ...read(r), held, seq: prior.shift() ?? "4" }
+    : r.verifyAccount ? { ...read(r), seq: "3" } : read(r);
+  const send = async (n, payer, id, sign, expected) => {
+    assert.deepEqual([n.vault, payer, id, expected], [network.vault, ME, mint, amount]);
+    assert.equal(typeof sign, "function");
+    sent++;
+    return "paid";
+  };
+  const record = (owner = program, asset = mint, who = ME, n = amount) => {
+    const data = Buffer.alloc(165);
+    data.write(asset + who, "hex");
+    data.writeBigUInt64LE(n, 64);
+    data[108] = 1;
+    return { data: data.toString("hex"), owner, number: "7" };
+  };
+  await assert.rejects(ledger.depositToken(mint, source, send), /registered/);
+  direct = true;
+  await assert.rejects(ledger.depositToken(PAID, source, send), /registered/);
+  await assert.rejects(ledger.depositToken(mint, { ...source, amount: 0n }, send), /empty/);
+  assert.equal(sent, 0);
+  // Independent ledger replies for the same fixture, each starting at seq 3.
+  for (held of [record(PAID), record(program, PAID), record(program, mint, PAID), record(program, mint, ME, amount - 1n)]) {
+    await assert.rejects(ledger.depositToken(mint, source, send), /The token account on Solana² differs/);
+    const [last] = await ledger.activity();
+    assert.deepEqual([last.signature, last.status], ["paid", "unconfirmed"]);
+  }
+  held = record();
+  prior.push("3"); // An old opening with identical contents cannot confirm a new deposit.
+  const entry = await ledger.depositToken(mint, source, send);
+  assert.deepEqual([sent, entry.seq, entry.signature, entry.status], [5, "4", "paid", "done"]);
+});
+
+test("a confirmed SOL deposit without verified credit retains its signature and stays unconfirmed", async t => {
+  const { wallet, ledger } = played({ batches: 4 });
+  wallet.network = async () => ({ ...network, oneTime: true });
+  const read = wallet.core.call;
+  wallet.core.call = r => r === "vault" ? { settled: "3" } : r.deposit ? "01" : read(r);
+  t.mock.method(Solana.prototype, "account", async () => ({ owner: address58(network.bridge), data: Uint8Array.of(1) }));
+  t.mock.method(Solana.prototype, "blockhash", async () => base58);
+  let sends = 0, elapsed = 0;
+  t.mock.method(Solana.prototype, "send", async () => { sends++; return "deposited"; });
+  t.mock.method(Date, "now", () => sends ? elapsed += 100_000 : 0);
+  await assert.rejects(ledger.deposit(1n, { publicKey: ME, sign: async tx => tx }), /Solana confirmed/);
+  const [last] = await ledger.activity();
+  assert.deepEqual([sends, last.signature, last.status], [1, "deposited", "unconfirmed"]);
+});

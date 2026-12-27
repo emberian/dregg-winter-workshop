@@ -74,8 +74,8 @@ function IfItStops(p: { session: Session }) {
     <Facts of={[["Kept up to batch", Number(w().kept[0]!.seq).toLocaleString("en")], ["Your account then", sol(BigInt(w().kept[0]!.lamports))]]} />
     <p class="fine">This file has your public account and none of your private notes. To take notes out you need your recovery code and <a href="#/docs/following">a follower</a> that kept the network’s history.</p>
     <p class="fine">This file expires when the next batch settles. For a current copy, run <a href="#/docs/following">a follower</a>.</p>
-    <p class="fine">{passkey() ? "Passkey accounts have no recovery code. The withdrawal command cannot recover them yet." : "Keep this file and your wallet recovery code."}</p>
-    <div class="actions"><button type="button" onClick={save}>Save account record</button><a href="#/docs/following/leave-with-what-you-kept">Withdrawal instructions</a></div></Panel>}</Show>;
+    <p class="fine">{passkey() ? "Your passkey signs frozen-vault withdrawals directly on this site’s origin (or exports a signed, secret-free bundle for the command). Because WebAuthn passkeys only answer on the origin they were created on, export a signed bundle while this site is up if you cannot rely on the site staying served." : "Keep this file and your wallet recovery code, or withdraw directly in this browser."}</p>
+    <div class="actions"><a class="button primary" href="#/you/escape">Frozen exit door</a><button type="button" onClick={save}>Save account record</button><a href="#/docs/following/leave-with-what-you-kept">Withdrawal instructions</a></div></Panel>}</Show>;
 }
 
 /** The page of the wallet, where the money has pages of its own. */
@@ -98,7 +98,9 @@ export function Keys(p: { chain: Chain; session: Session }) {
       </Show>
     }>{me => <>
       <Panel title="Your wallet" side={<a href="#/you">View balance</a>}>
-        <Facts of={[["Address on Solana", <Copy text={me().address} what="this wallet's Solana address" head={12} tail={8} />]]} />
+        <div data-wallet-solana-address={me().address}>
+          <Facts of={[["Address on Solana", <Copy text={me().address} what="this wallet's Solana address" head={12} tail={8} />]]} />
+        </div>
         <Show when={!session.hasExtension()} fallback={<p class="fine">Cipherclerk manages your keys and recovery code.</p>}>
           <Show when={passkey() !== undefined}>
             <Show when={!passkey()} fallback={<p class="fine">Your passkey opens this wallet. There is no recovery code. Keep the passkey as long as you hold a balance.</p>}>

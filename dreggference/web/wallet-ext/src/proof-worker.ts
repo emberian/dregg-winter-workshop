@@ -19,6 +19,8 @@ const THREADED: Record<ProverKind, string> = {
   credentials: "prover.credentials.threads.wasm",
   names: "names.threads.wasm",
   pieces: "art.threads.wasm",
+  // It is not in the extension: `single` says where it is.
+  escape: "escape.threads.wasm",
 };
 
 const none = () => { throw new Error("There is no GPU here."); };

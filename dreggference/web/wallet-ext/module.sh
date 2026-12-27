@@ -14,7 +14,7 @@ case "$MOD" in
   credentials)
     CRATE="prover"; STEM="prover.credentials"; BASE_FEATURES="--no-default-features --features credentials"
     INTERFACE="ssq_alloc ssq_free ssq_prove ssq_check ssq_gpu ssq_prewarm" ;;
-  names | art)
+  names | art | escape)
     CRATE="$MOD"; STEM="$MOD"
     INTERFACE="ssq_alloc ssq_free ssq_prove ssq_call ssq_gpu" ;;
   *) echo "no such module: $MOD" >&2; exit 2 ;;

@@ -22,7 +22,7 @@ step ledger. For the SOL leg of a cleared order still awaiting settlement use
 Protect that file like a key. It
 contains the 32-byte money owner's key, the 32-byte guard and the raw
 `KeeperFillCap::to_bytes()` of the order. The public clearing alone cannot
-authorize the withdrawal.
+authorize the withdrawal. In the browser, **Frozen exit** (`#/you/escape`) takes out SOL, bridged tokens, private notes and payment links with one light client left. With every node off it does so from `exit.ssq`, the file that a [follower](following.md) leaves in its directory when the vault freezes, or when it is started again after that.
 
 The client checks handovers and stake signatures from the pinned committee,
 reconstructs each batch from zero up to the frozen batch count exclusive,

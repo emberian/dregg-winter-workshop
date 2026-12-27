@@ -34,7 +34,8 @@ pub use accounts::{Account, VkAccount, bump, net};
 mod state;
 #[path = "../../../../../panzk/crates/panzk-orders/src/solana_squared/step/encoding.rs"]
 mod encoding;
-pub use state::Ledger;
+#[allow(unused_imports)]
+pub use state::{Ledger, l1_asset};
 use state::narrow;
 
 #[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/step/replay.rs"]

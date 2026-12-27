@@ -147,6 +147,8 @@ pub enum Signs {
     Claims(Box<claims::Plan>),
     /// A turn of a wallet of three devices, of which this wallet is one: its tree of one-time keys signs the turn's message.
     Port(Box<crate::port::Turn>, Digest),
+    /// Authorize withdrawing from a permanently frozen vault (accounts, un-opened payment links, private notes).
+    FrozenExit(Box<FrozenExit>, Digest),
 }
 
 impl Signs {
@@ -162,6 +164,7 @@ impl Signs {
             Signs::Name(_, shown) | Signs::Piece(_, shown) | Signs::Sealed(_, shown) | Signs::Envelope(_, shown) | Signs::Port(_, shown) => *shown,
             Signs::Present(p) => p.shown(),
             Signs::Claims(p) => p.shown(),
+            Signs::FrozenExit(_, shown) => *shown,
         }
     }
 }
@@ -188,6 +191,11 @@ record! {
         /// The committee's entry, from which hand-overs lead to the later ones ([`crate::light`]).
         pub anchor: Option<Hex<{ crate::light::ANCHOR_BYTES }>>,
         pub flow: Option<spend::FlowMarket>,
+        /// Optional pinned frozen-escape receipt verifier and slab note verifier programs.
+        pub escape: Option<H32>,
+        /// The pinned bridge checks its proofs and pays frozen accounts itself.
+        pub direct: Option<bool>,
+        pub exit_verifier: Option<H32>,
     }
 }
 
@@ -475,8 +483,71 @@ choice! {
         Port(Box<crate::port::Turn>),
         /// Where an account's lamports go if its vault is wound out.
         Escape { key: H32, to: H32 },
+        /// Authorize withdrawing accounts, un-opened payment links, and private notes from a frozen vault.
+        FrozenExit(Box<FrozenExit>),
         /// Where one update of a treasury pays if its vault is wound out: from the count of lamports it has released to the count after.
         Release { key: H32, to: H32, from: Num, after: Num },
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
+    pub struct FrozenAccountReq {
+        pub address: H32,
+        pub one_time: bool,
+        pub vk: Option<H32>,
+        pub nonce: Option<Num>,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
+    pub struct FrozenBridgedNote {
+        pub asset: Num,
+        pub mint: H32,
+        pub decimals: u8,
+        pub bridge_opening: Bytes,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
+    pub struct FrozenNotesReq {
+        pub direct: Option<bool>,
+        pub state_root: H32,
+        pub inbox: Num,
+        pub exit_verifier: H32,
+        pub exit_tier: u8,
+        pub notes_account: H32,
+        pub scope: H32,
+        pub leaves: Vec<H32>,
+        pub spent: Vec<H32>,
+        pub records: Vec<crate::notes::Record>,
+        pub pool_asset: Option<Num>,
+        pub bridged: Vec<FrozenBridgedNote>,
+        pub key_shown: Bytes,
+        pub notes_opening: Bytes,
+        pub told_json: Bytes,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
+    pub struct FrozenExit {
+        pub to: H32,
+        pub account: Option<FrozenAccountReq>,
+        pub links: Option<Vec<H32>>,
+        pub notes: Option<FrozenNotesReq>,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
+    pub struct FrozenNoteOut {
+        pub nullifier: H32,
+        pub amount: Num,
+        pub mint: Option<H32>,
+        pub decimals: u8,
     }
 }
 
@@ -1024,6 +1095,44 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
             ];
             Ok(Read { title: "Say where an account's lamports escape to".into(), effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
         }
+        Request::FrozenExit(fx) => {
+            let vault = pinned(pins.vault, "vault")?;
+            let who = |a: &H32| account(&solana_key(&a.0), &me.public_key.0);
+            let mut effects = vec![
+                info("Vault", base58(&vault.0)),
+                danger("Withdraw from frozen vault", format!("all approved balances go to Solana address {}", who(&fx.to))),
+                danger("Good forever", "one-time keys sign once for this destination"),
+            ];
+            let mut parts: Vec<Vec<u8>> = vec![vault.0.to_vec(), fx.to.0.to_vec()];
+            if let Some(a) = &fx.account {
+                effects.push(info("Account", format!("{} ({})", who(&a.address), if a.one_time { "one-time key" } else { "Ed25519" })));
+                parts.push(a.address.0.to_vec());
+                parts.push(vec![a.one_time as u8]);
+            }
+            if let Some(ls) = &fx.links {
+                if !ls.is_empty() {
+                    effects.push(info("Un-opened payment links", format!("{}", ls.len())));
+                    for s in ls {
+                        parts.push(s.0.to_vec());
+                    }
+                }
+            }
+            if let Some(nr) = &fx.notes {
+                if (nr.direct == Some(true)) != (pins.direct == Some(true)) || (nr.direct == Some(true) && pins.exit_verifier != Some(nr.exit_verifier)) {
+                    return Err("The note withdrawal does not match the pinned vault and verifier.".into());
+                }
+                if nr.direct == Some(true) {
+                    parts.push(nr.exit_verifier.0.to_vec());
+                }
+                effects.push(info("Private notes", format!("prove unspent notes in {}", base58(&nr.notes_account.0))));
+                parts.push(nr.notes_account.0.to_vec());
+                parts.push(nr.state_root.0.to_vec());
+                parts.push(nr.inbox.0.to_le_bytes().to_vec());
+            }
+            let refs: Vec<&[u8]> = parts.iter().map(|v| v.as_slice()).collect();
+            let shown = digest50(b"solana2-wallet.frozen-exit/v1", &refs);
+            Ok(Read { title: "Withdraw from a frozen vault".into(), effects, signs: Signs::FrozenExit(fx.clone(), shown) })
+        }
         Request::Release { key, to, from, after } => {
             let vault = pinned(pins.vault, "vault")?;
             let paid = after.0.checked_sub(from.0).filter(|n| *n != 0).ok_or("an update that releases nothing")?;
@@ -1066,4 +1175,3 @@ pub fn review(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Revie
 pub fn signs(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Signs, String> {
     read(r, pins, me, notes).map(|x| x.signs)
 }
-

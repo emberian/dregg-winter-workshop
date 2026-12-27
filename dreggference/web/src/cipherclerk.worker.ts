@@ -30,7 +30,7 @@ self.onmessage = ({ data }: MessageEvent<StartClerk>) => {
       return all.made;
     } finally { if (job.byteLength) job.fill(0); tell({ proving: false, ran }); }
   }, {
-    prewarm: (kind: "spends" | "credentials" | "names" | "pieces" = "spends") =>
+    prewarm: (kind: "spends" | "credentials" | "names" | "pieces" | "escape" = "spends") =>
       prewarm(provers[kind], { stopped: data.stopped }).then(() => {}),
     close: () => { closeWarmSessions(); },
   });

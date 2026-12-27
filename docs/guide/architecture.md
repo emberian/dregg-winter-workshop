@@ -139,6 +139,7 @@ No public network has this one.
 | A private note, or the lamports that a cleared order is owed | `escape --notes --recovery-code <file> --to …`, or `--flow-order <file> --to …` with the order's file, on a vault that is frozen already and names the pool and its verifier |
 | Tokens of Solana, whose mint is registered, in an account, a ledger inside, a private note or a cleared order | the same command as for the lamports there pays them too. For a cleared order add `--goods`. For a mint that was registered after the network began name it with `--mint` |
 | A payment link that nobody has claimed | `escape --link <file with the link> --to …` |
+| An account that a passkey made, with its tokens, private notes and payment links | **Frozen exit** (`#/you/escape`) on the site that the passkey was made on, or `escape --bundle <file>` with the file that page saves |
 | An account up to three ledgers deep | [Add `--below`](following.md#accounts-in-a-child-ledger). Signatures and proofs name the child. Each ledger on the path pays at most what it holds, in receipt order. |
 | A registered cover, ladder bin, venue cohort or dealer leg | [Use `escape --right`](frozen-rights.md) with the holder address and a wallet export. An Ed25519 signer takes the whole cell. A shielded holder proves one note. The issuer must cover the book in lamports. Other tokens and zero payouts stay behind. |
 | An order book slot | `solana-squared escape --address BOOK --share maker:0 --signer-key KEY --to RECIPIENT` with the manifest and payer. Slots are numbered 0 to 7. The current Ed25519 signer of the maker account takes the remaining bid escrow rounded up, or the lamports already earned on an ask. Tokens and fees stay in the vault. This is for a maker with an Ed25519 key. **An offer in a book that an account opened under a one-time key has no way out yet** (`ownBookProofMode` in `GET /markets`): take it out while batches settle. |
@@ -158,7 +159,11 @@ To let holders leave a frozen vault beside a verifier, put the account under a b
 
 ### In every vault
 
-**From the web wallet** an account leaves by `solana-squared escape --recovery-code` ([Following a network](following.md)). The wallet has no page that does it. For a wallet that a passkey made there is no command yet, and out of a vault that checks proofs itself none for a payment link that nobody has claimed: take those back while the network runs. An account does not run out of one-time keys: the wallet changes its key long before, and the last of each key is kept for the exit.
+**From the web wallet**, open **Frozen exit** (`#/you/escape`) on the site where you made your passkey. You can also open the wallet with its recovery code. The page checks the [saved state](following.md#the-browser-copy) or a surviving light client's answer against Solana.
+
+On a vault that checks proofs itself, the browser needs a program that can read account and note openings from temporary accounts. Your one-time account, unclaimed payment links and private SOL notes pay the destination you choose. A classic SPL token account that crossed the bridge returns to its original address on Solana. Older deployments keep their original program. Check which withdrawals they support before depositing.
+
+On a vault beside a verifier, the browser can recover the account, bridged balances, private notes and unclaimed payment links. It can also export a signed file for `solana-squared escape --bundle`. An account does not run out of one-time keys: the wallet changes its key long before, and the last of each key is kept for the exit.
 
 What you need for an exit is your account's record and its path under the last settled root. The light client has both at `GET /light/account/<hex>`, and any member or light client that kept the batches can give them. Solana does not have them: it has the root alone, and every batch changes the path. If nobody but the operator kept the data, nobody leaves without the operator. Run a [light client](operating.md) if that matters to you.
 
