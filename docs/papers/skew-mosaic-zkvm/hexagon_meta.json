@@ -1,7 +1,7 @@
 {
   "title": "Region Programs and Virtual Witness Layouts on a Binary-Field Prover",
-  "abstract": "A zero-knowledge virtual machine that proves one instruction per row pays for instruction selection and state linking at every step, whereas a circuit compiled for one execution path must be registered again when a loop count changes. We study the intermediate design on a binary-field prover: a fixed program of compiled regions with typed interfaces, whose witness selects an ordered sequence of region visits. We present a rule for composing regions whose boundary states are represented differently, apply the aligned-subcube packing, virtual-column and bit-routing reductions of Magnetar to repeated region circuits, and give exact error accounting for one binary-field opening and for a proof graph of up to $2^{20}$ nodes, whose total error is at most $2^{-128}$ under stated per-node premises. Twenty-five statements are machine-checked in Lean 4, among them that satisfied region circuits with their links, lookups and a shared memory history imply that an RV64IMC program halts with the stated output; the correspondence between the Lean models and the Rust implementation is not proved. In the implementation, one verification key of 43 regions serves three inputs taking 114, 148 and 144 steps, and supplying four of eight witness words per instance from memory, lookup and routing arguments reduces the committed table from 512 to 256 words.",
-  "comments": "Compiled theorem statements, verification tools and benchmark records accompany the source.",
+  "abstract": "A verifier that registers a program before seeing its input must check loops whose iteration counts and memory accesses depend on that input. We present a compiler that represents a structured loop by three circuits for entry, a guarded body and exit. A witness supplies repeated assignments and links their boundary states. For every successful compilation in the supported fragment and every source budget, we prove that successful execution is equivalent to the existence of a chain with fewer back edges than the budget. The chain can be split into segments with independent clocks. We give conditions under which evaluations of separately supplied witness columns establish satisfaction of the region circuits. For mapped sBPF and RV64IMC we establish execution results from the respective receiver relations. Lean 4 checks the semantic and algebraic results. We derive segment capacities on paper and measure encoded witnesses under fixed registrations. On a 250-iteration loop, splitting the execution into three segments reduces the largest witness from 34,192 to 13,720 bytes.",
+  "comments": "The source archive includes the Lean developments, executable inputs, measurement records and reproduction tools.",
   "subject": "cs.LO",
   "crossListSubjects": [
     "cs.CR",
@@ -18,7 +18,7 @@
     "zkVM",
     "multilinear commitments",
     "zero knowledge",
-    "accumulation",
+    "program semantics",
     "RISC-V",
     "sBPF"
   ],
@@ -47,7 +47,7 @@
     }
   ],
   "humanUnderstanding": "unknown",
-  "provenance": "Predominantly AI-generated manuscript, written from the project sources under the direction of the author. Lean prints the types of the selected theorems and checks their axiom closures. Prose, empirical records and the correspondence to Rust require separate review. Sponsor and licensing fields are draft metadata pending confirmation.",
+  "provenance": "Predominantly AI-generated manuscript and development under the direction of Ember Arlynx. Lean prints the selected theorem signatures and records their axiom closures. The measurement tables are generated from executions of the three compilers and lifters.",
   "correctnessConfirmed": false,
   "communityInterestConfirmed": false,
   "citationsConfirmed": false,

@@ -1,726 +1,518 @@
-% ExtractTheorems.lean — compiled signatures
-% source dsig-v2/lean/Dsig/BinField/Algebra.lean 84af27351c21d513e06a34cfbf0c79a7f6b166da
-% source dsig-v2/lean/Dsig/BinField/BinExt.lean 4e0fcd64238928c1f3daaed3f7a282e53d195f37
-% source dsig-v2/lean/Dsig/BinField/ChallengeField.lean aac4a5821049e1d28029dcd95d930df957714df2
-% source dsig-v2/lean/Dsig/BinField/ChallengeFieldAlg.lean 50692622f4933d76ebf66f6bd05fe9adcd21e490
-% source dsig-v2/lean/Dsig/BinField/GF2.lean 3bc4a9f40d23ba286fa26723aed221cd64f66285
-% source dsig-v2/lean/Dsig/BinField/GF2_64.lean b6c0b4cd369f80c0b2120f4a3c087363a99aa869
-% source dsig-v2/lean/Dsig/BinField/GF64Spread.lean be64ecd8dc8b62b34eebb79e33c69538418792e4
-% source dsig-v2/lean/Dsig/BinField/GF64Words.lean 616ff7a8ed3ef4c82e3f516a3f5575909f1ab4b0
-% source dsig-v2/lean/Dsig/BinField/Irred.lean 1728f9c6cc7c225f4bd804466e089271fa3695ad
-% source dsig-v2/lean/Dsig/BinField/K192.lean 46021b6be608452f97877fc64cea7eca2a8db2db
-% source dsig-v2/lean/Dsig/BinField/K192Field.lean afa28598d356e7934d9ce0730111caee487baf00
-% source dsig-v2/lean/Dsig/BinField/Poly.lean b00bfac51648bd009b69ef276fbca69e2f88c34b
-% source dsig-v2/lean/Dsig/BinField/Quot.lean 0c16e37d1dc5e042680dc232eb5df9b5b6c98e22
-% source dsig-v2/lean/Dsig/Category/HypergraphOptic.lean d3267b28f648faf82463228788905b0541c7cd96
-% source dsig-v2/lean/Dsig/Compiler/Arx.lean 531a7e1d25944a0a7fe1d79bab5b8db9bd3a550d
-% source dsig-v2/lean/Dsig/Compiler/ArxReloc.lean 6481fe771e636fbd8fbc2e25ce325a1201168a69
-% source dsig-v2/lean/Dsig/Compiler/ArxRows.lean ddd9b438fa36c1406757b53a1381e0804b1c12a2
-% source dsig-v2/lean/Dsig/Compiler/Memo.lean b2c7d7022edc2a19c1e8a7ec4c320c88a092317b
-% source dsig-v2/lean/Dsig/Compiler/MosaicVk.lean 69722fa7b1f9cd915f2e1155bd4633ef7140427a
-% source dsig-v2/lean/Dsig/Compiler/PanCatenaWeld.lean b346f2f2522246c948c9e2e6ac381ba7f78bbf1c
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Builder.lean 8b8cca56d400aede2420ea406dd9454585c9decd
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Circuit.lean cf725351355ab2824a7bf7751bc234e667b7b0df
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Compile.lean 8023a35500cb041b179d47bec32c59f90a565d86
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/CompileBit.lean 92d1b8a2c31d8fc3158da5a5100d32e66311b763
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Descriptor.lean 45bc1bada0c1b64c5680cfff227d4981a4878a27
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Lower.lean b4f581b79c7726d1ddde2d112413536ba1f04a63
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordBits.lean 27ed502ccedc8f6d1b0d536caf1dd195857a6b7f
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordCells.lean 679f2e97229a32a6817d2f33128f3fa2627ed62b
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordCircuit.lean 3cb98f7002d1150a02fc343ed6f8881210f6e204
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordCompile.lean 3c51c6aca1c5598095ee05adf6aa34bd618c126c
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordDescriptor.lean 919b9dd4290b07defeaa5318379c47b2ed840444
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordFalsifiers.lean 723f4ec51d1ff2ebda5c1014f6d6c03d397d5219
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordOps.lean 8bb19e6455971b07f21e57976117ec1e626eb016
-% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordWitness.lean ce8c1fec7823359c6c6c63bdff0745c58c75a958
-% source dsig-v2/lean/Dsig/Compiler/SkewMosaic.lean 664624da2ecaaa93eda7e51e5dc2cd540cc79395
-% source dsig-v2/lean/Dsig/Compiler/SkewPass.lean 1ef64e456c98dfa021e43229387d4756541a02b7
-% source dsig-v2/lean/Dsig/Compiler/SlabArx.lean efdb4741a7664e386812f30bb745224c38dc9f0e
-% source dsig-v2/lean/Dsig/Compiler/SlabCall.lean 384103a5c16f5f33468d38f1f4603894ed7efd81
-% source dsig-v2/lean/Dsig/Compiler/SlabCallArx.lean d37f721ae538888bc2a9de0088b59d7effa8a9cf
-% source dsig-v2/lean/Dsig/Compiler/SlabCircuit.lean e9b4114a0353b3ea686b5e61ee0e382a1342e62e
-% source dsig-v2/lean/Dsig/Compiler/SlabCircuitCodec.lean ef73ed650c6972e15fd1e1c8e20e35bd406e8151
-% source dsig-v2/lean/Dsig/Compiler/SlabDiv.lean b261e2ef946269bf6780b1b3732502aacc522cb0
-% source dsig-v2/lean/Dsig/Compiler/SlabDivWide.lean a0043cd2006f79cdd490fe0f2efd44c6ac86b161
-% source dsig-v2/lean/Dsig/Compiler/SlabDsl.lean e5a2344cff4fa95b1a584014427bc0cbf31a26e6
-% source dsig-v2/lean/Dsig/Compiler/SlabGadgets.lean 9368e3f7e837534bfe43dfc324ea11dc15c70384
-% source dsig-v2/lean/Dsig/Compiler/SlabKeccak.lean f0b175598859bac4796de94da4f18cf12a29ba14
-% source dsig-v2/lean/Dsig/Compiler/SlabKey.lean 418d02d7b0e3b472c04bee249a3ccf36607f3efb
-% source dsig-v2/lean/Dsig/Compiler/SlabLinElim.lean 0d444dfd489dbbac22391bf60bd57f0c4abe6f09
-% source dsig-v2/lean/Dsig/Compiler/SlabMask.lean cd856181b6d58d9a9295c071e73ad98388ce1a74
-% source dsig-v2/lean/Dsig/Compiler/SlabMemory.lean 68f0d2931bae5f80daf9cc6339635c6081b12372
-% source dsig-v2/lean/Dsig/Compiler/SlabPiopSound.lean a6fa26dc89917dd96aec7674e2358a3cc06de19e
-% source dsig-v2/lean/Dsig/Compiler/SlabPlan.lean c5220d068ba416ef4eaef0588c9bd2109e60d3bb
-% source dsig-v2/lean/Dsig/Compiler/SlabRun.lean 6e6511e8d48e547ba7bae073d66d1b8de2494134
-% source dsig-v2/lean/Dsig/Compiler/SlabSum.lean cc1e9ffaadcf71b28b27ca7069addf7fdd416c6a
-% source dsig-v2/lean/Dsig/Compiler/SlabSupercompile.lean e460ec0e83f09f785a9b88579d49b0e175331cdf
-% source dsig-v2/lean/Dsig/Compiler/VirtualMosaic.lean bbbfcb1b941466982812196f24d82c3fcbd04f86
-% source dsig-v2/lean/Dsig/Compiler/WRegion.lean d784956432180a1bdf3a7900e7d455f6db3a5c86
-% source dsig-v2/lean/Dsig/Compiler/WRegionOpt.lean 21bb6feecb04115a1ac098d2ab9dd3aa09eccf0f
-% source dsig-v2/lean/Dsig/Compiler/WRegionSlab.lean ea01f92e289865adc38874dfda0e1e0107bcd862
-% source dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean 54b8711c3451585ac30b0c235836ce85a0ddfaac
-% source dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean bdfa4501967cccfc7327e5f2dd8896e8f1032695
-% source dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean 20186e7780bbe4fbbf754894a987476696ddc768
-% source dsig-v2/lean/Dsig/ConcreteSecurity/BinZkPlan.lean 515004c5cc3550591a0dd1c79349c0a663f01b74
-% source dsig-v2/lean/Dsig/ConcreteSecurity/CommonRows.lean 5f9a391652d91191a6ce8ca0f4785acc6d49b7a6
-% source dsig-v2/lean/Dsig/ConcreteSecurity/Counting.lean ff01f3b1009133ab495baa1fa5a70f9df825b98e
-% source dsig-v2/lean/Dsig/ConcreteSecurity/DagPcdQromUnionBound.lean 0e71a4d30d9584fabae18de3307945e3062364a9
-% source dsig-v2/lean/Dsig/ConcreteSecurity/EverydayRows.lean 7861267f1bfdf195299d5991222f8377386aded5
-% source dsig-v2/lean/Dsig/ConcreteSecurity/EvmJoinSplitPlan.lean b6df41f1437ec7d135afaee1af59287baae210a8
-% source dsig-v2/lean/Dsig/ConcreteSecurity/Frac.lean b8d9adb2a1ad8664e58bc1f6b1d8016f7aafb752
-% source dsig-v2/lean/Dsig/ConcreteSecurity/HidingRows.lean 7312363c1814b660d2604f9d055cfe486d354f3e
-% source dsig-v2/lean/Dsig/ConcreteSecurity/SemTurnPlan.lean 1e22db10949c3f1bf596399548332ba59ebba0a9
-% source dsig-v2/lean/Dsig/ConcreteSecurity/SolanaOpening.lean 643e084bed52bd5c82e8c628502dbb6786a389e2
-% source dsig-v2/lean/Dsig/ConcreteSecurity/Whir.lean 6450f6d3bf304f3269f8a487df3751eba198e3f7
-% source dsig-v2/lean/Dsig/Cost/Circuit.lean 63b5e3920955a2ff6a96b2aaca8134d46a542b01
-% source dsig-v2/lean/Dsig/Cost/Opening.lean 4516aacf50a45e9dccf2d6d4ccd750f7e5d55e72
-% source dsig-v2/lean/Dsig/Cost/Plan.lean 52bfde43fefe0f5702ca1452599f9f402ca98303
-% source dsig-v2/lean/Dsig/Cost/Timing.lean d53c692bbe4d088cc5eb5e1b204ad4a6601a5fe6
-% source dsig-v2/lean/Dsig/Crypto/CosetZkBaseFold.lean afeaef29dc01f31ca30d9037bbc0464ce81ca755
-% source dsig-v2/lean/Dsig/Crypto/HalfDimRingSwitch.lean dac5c9497fecb8aa42df30c14657fa428d381b4f
-% source dsig-v2/lean/Dsig/Crypto/PadCouplingZk.lean 0679344581b1e384b9eba7b011db1a96dd329162
-% source dsig-v2/lean/Dsig/Crypto/PadsInterpolation.lean cd5fc93b9251b3968ee5a28c6e339623bf97ddc1
-% source dsig-v2/lean/Dsig/Crypto/RingSwitchSubfield.lean b8dd60115bcee55890f2f0e0302f8f4589b7469d
-% source dsig-v2/lean/Dsig/Crypto/RmfeBinExt320.lean 5532ecf8beae77c58e23142da96b819b51c860a4
-% source dsig-v2/lean/Dsig/Crypto/ZkBaseFold.lean 05e8593853a8c9bdaf1913b0b13d1f1be72de7b2
-% source dsig-v2/lean/Dsig/Crypto/ZkSumcheckChar2.lean 6c7234678e88ceb0417d11a8bae635f6b4c37ad5
-% source dsig-v2/lean/Dsig/Curves/Fp25519.lean 2e6ce43bd834937494fe1d9152e53275ba9939b0
-% source dsig-v2/lean/Dsig/Curves/Limbs.lean 1444afc283dd97e3b7c8a14a93054071eb1ce950
-% source dsig-v2/lean/Dsig/Curves/Sha256Arx.lean 0e67a14ec74189d1f3f9bde43c613fb0d63b1b77
-% source dsig-v2/lean/Dsig/Curves/Sha512.lean 3bedbf459ef7e69375b1839a3d0b56be97421357
-% source dsig-v2/lean/Dsig/Curves/Sha512Arx.lean 3bd8e3d57b35e0af22a659657b50cf7e6a9373c9
-% source dsig-v2/lean/Dsig/Curves/WordProg.lean 63e6121a8d3d4d49e970197e2d641797e5dfad4e
-% source dsig-v2/lean/Dsig/Digest50.lean 1537b093928702432fd155f7b05879f6f261d4ff
-% source dsig-v2/lean/Dsig/Emit/Dcbor.lean f3d0a023acdaa8e66b1ad5f510cb256c86c23903
-% source dsig-v2/lean/Dsig/Emit/DcborEmit.lean 67c198d2ca90319eb9b5a36fbb4467358a464ff8
-% source dsig-v2/lean/Dsig/Emit/Duplex.lean 9a3928033f9e89374f1fe2d00221f9876e7f8a8b
-% source dsig-v2/lean/Dsig/Emit/Keccak256.lean f93c7723c4d65f77149ba4d27be0b7cb6d3645e0
-% source dsig-v2/lean/Dsig/Emit/KeccakChain.lean 2e4840b6c0c228970bcbb97518cdf90d7f9d94a8
-% source dsig-v2/lean/Dsig/Emit/MlDsa/Bits.lean 4ba13e501f9ca58b44d2b0a1dd2645e9c725d33f
-% source dsig-v2/lean/Dsig/Emit/MlDsa/KeccakBits.lean f51d5b349e0f199b83f2165eefc315d02913930c
-% source dsig-v2/lean/Dsig/Emit/MlDsa/Spec.lean 775142966fee9c4d0caf01e02bbfebd33360f244
-% source dsig-v2/lean/Dsig/Emit/Pass.lean a4c0f8eaba2a3530a27c2bbffb1eeea6ac033574
-% source dsig-v2/lean/Dsig/Emit/RealCryptoDescriptors.lean 0759ab418a828efa3d103db5a4ee177a01339c6e
-% source dsig-v2/lean/Dsig/Emit/TurboShake.lean 149c2601430088ddbf5fd15d95160280e0e195da
-% source dsig-v2/lean/Dsig/Hypergraph/Adjoint.lean 6178515d7aed0ef260aa2dedb9af5049c725da67
-% source dsig-v2/lean/Dsig/Hypergraph/Ir.lean 181ef2fcd9ab243c2d9b068ffa2d4b72daf21d85
-% source dsig-v2/lean/Dsig/Hypergraph/Net.lean 05253464f5eb5df22d509f9f4b1fbde63f1159a7
-% source dsig-v2/lean/Dsig/Hypergraph/Optic.lean 6ef4fdcd0f754e7251a5dd591f047a288f0b6f15
-% source dsig-v2/lean/Dsig/Hypergraph/OpticSound.lean 9439b89eecd0e42385498907145cd767b4e12383
-% source dsig-v2/lean/Dsig/Hypergraph/Splice.lean 7ba1e9aaa54fe54fe2805979057c868dac4e4267
-% source dsig-v2/lean/Dsig/Hypergraph/Terms.lean a1a8444ef348cd962991186af812780d723a68b1
-% source dsig-v2/lean/Dsig/Hypergraph/WeldCheck.lean aeb1bf36f3b3c2eb132acafc5711aed849060d15
-% source dsig-v2/lean/Dsig/Hypergraph/WeldGadgets.lean 4948dd37b14a4f7373e8fc3f225514f75ec97ecf
-% source dsig-v2/lean/Dsig/Hypergraph/WeldRegion.lean 4bd44552f2d945673a529cb9ff21cd6c732565a4
-% source dsig-v2/lean/Dsig/Hypergraph/WeldSound.lean 0abea2ae41fed281d56d43b02812b47ae744cb09
-% source dsig-v2/lean/Dsig/Ir/IntReflect.lean 0fe756ba363096ea4c14be2421a0725d8f415be7
-% source dsig-v2/lean/Dsig/Ir/LogUpBridge.lean 4d0bf4a53c530b073f4909494a92bec6a88af841
-% source dsig-v2/lean/Dsig/Ir/UnifiedSatAndDcbor.lean 54e5f7e6808ef9fb50d8e4ef4d234e71ad4b9435
-% source dsig-v2/lean/Dsig/Piop/BinaryRouter.lean b17d807f4e916b561ac8e6a432b32729fc574a70
-% source dsig-v2/lean/Dsig/Piop/Core.lean 30be15a55843d6cf3021c14876b7710843e572bd
-% source dsig-v2/lean/Dsig/Piop/HotwireCarry.lean f1a730eeda02f1dfe6e352c749ce9cebb5803951
-% source dsig-v2/lean/Dsig/Piop/HotwireLink.lean dba0d914fb78e6ccbc2717bdad1f269963abc94f
-% source dsig-v2/lean/Dsig/Piop/LinearCapabilityChannel.lean be8dd7613659be7523dac7759de6fd0b9d652eaf
-% source dsig-v2/lean/Dsig/Piop/MemBatch.lean 919d61f342a54a81af1644b1b925361a4fcd343c
-% source dsig-v2/lean/Dsig/Piop/MemCheck.lean f3994057a7d3313f247fa81180d4fbf9583c6f22
-% source dsig-v2/lean/Dsig/Piop/MemSpan.lean 3008d62fcaf06f08054872f3a62b4c60a4e8ea91
-% source dsig-v2/lean/Dsig/Piop/MemTwist.lean d7e4eb2822b8e5f87271c0109128ba8582b3d49e
-% source dsig-v2/lean/Dsig/Piop/MosaicGbf2Acc.lean f9027e667efd245072d2bf9da71091a1c28b2fe6
-% source dsig-v2/lean/Dsig/Piop/PointerLinkBatch.lean 992b40d738ab6d9183e54aa9be3f80ca62a7c79b
-% source dsig-v2/lean/Dsig/Piop/PointerLinkBinExt.lean 997c5933d05e8f9095d982ee7f3e4f92ff1e4a0f
-% source dsig-v2/lean/Dsig/Piop/PointerLinkMirror.lean bf35256fbae2a17de17229ad53a4d63fdda9160a
-% source dsig-v2/lean/Dsig/Piop/PointerLinkOneTrue.lean f1478f12377c6faf8a78959ad1dcc418f8e575d4
-% source dsig-v2/lean/Dsig/Piop/PointerLinkParts.lean 7c3922c1608b8cda0d5388487c5e7a8d82db3564
-% source dsig-v2/lean/Dsig/Piop/PointerLinkPowers.lean 46a17b272d15d1ca65faad8ae1a1c0ed64f2a445
-% source dsig-v2/lean/Dsig/Piop/PointerLinkRows.lean 53bccacac8372e89aff2dcc2358cf431e5b14e08
-% source dsig-v2/lean/Dsig/Piop/PointerLinkRust.lean 4d1b240bc0a5bbf7781e55a503ca3f8117770b0b
-% source dsig-v2/lean/Dsig/Piop/PointerLinkSound.lean de45d1db34b1ae9fdedfc87a0f0ed6a0df011238
-% source dsig-v2/lean/Dsig/Piop/PointerLinkVerifier.lean 042f6cf37ac846e857d3cd95d61d094f0451f3ab
-% source dsig-v2/lean/Dsig/Piop/PointerLinkZk.lean 9555de9ed7146cccc397332da79f7b14ae867a49
-% source dsig-v2/lean/Dsig/Piop/Twist.lean 459106155189f615ea56037141d97c309aaa6ef0
-% source dsig-v2/lean/Dsig/Piop/TwistChar2.lean 52a8f155445e36d41afe6f6d26d7eea33bc59d3d
-% source dsig-v2/lean/Dsig/Piop/TwistClosedForms.lean 1a7da0226fa674ed6db54b011588a388f153e452
-% source dsig-v2/lean/Dsig/Piop/TwistCycle.lean 80ff27056361f602f3c0423a663e1a57f50f292b
-% source dsig-v2/lean/Dsig/Piop/TwistEndToEnd.lean ecd3df8b3e567c74e64223e5d970a145e55d2a4c
-% source dsig-v2/lean/Dsig/Piop/TwistEndToEndBinExt.lean 758ac530b56212188eff8f993294233b5ffff1b5
-% source dsig-v2/lean/Dsig/Piop/TwistEndToEndChar2.lean d95cb0fcf28b43888c59fc1f29b94f3facd51539
-% source dsig-v2/lean/Dsig/Piop/TwistFirstCycle.lean e287b9be7ee237a78a0b26237f3eee591611c636
-% source dsig-v2/lean/Dsig/Piop/TwistFrobeniusOneHot.lean 2a9105804c34151161e36c3c485305084ad93238
-% source dsig-v2/lean/Dsig/Piop/TwistInterp.lean f304cee8822174ccebb5ae7dd68c3c6f545a4548
-% source dsig-v2/lean/Dsig/Piop/TwistMemPort.lean 3ca2664a7c751df2112c47422ac533ce03b2cb95
-% source dsig-v2/lean/Dsig/Piop/TwistMleAlgebra.lean f5687948230038a1a582fd071c31763e6fddf4eb
-% source dsig-v2/lean/Dsig/Piop/TwistMultilinear.lean ac6ac33d326d230335964a1de531411070eb0bb4
-% source dsig-v2/lean/Dsig/Piop/TwistNodes.lean 50e2b26033c0c3c6fef49cdbd2b73ff6908e7f33
-% source dsig-v2/lean/Dsig/Piop/TwistOneBit.lean b6cd62540837d2d5edb1df5cdfade7510acc1ae5
-% source dsig-v2/lean/Dsig/Piop/TwistPorts.lean 8fe9d9772ee32755c4a2e752c65ad38cd341aea6
-% source dsig-v2/lean/Dsig/Piop/TwistSegSound.lean e39db0eca0be2c369ee4dfd542402b7a9d25ccb8
-% source dsig-v2/lean/Dsig/Piop/TwistSegStages.lean 77aa021e39539609ce6b010014518b5cb779aad3
-% source dsig-v2/lean/Dsig/Piop/TwistSegVerifier.lean 87fe7699d3f304dea06674bf684feb1e3f121929
-% source dsig-v2/lean/Dsig/Piop/TwistSharedAlg.lean d6dbfdfae2b00e35b5b16c51276c6f5473c3d428
-% source dsig-v2/lean/Dsig/Piop/TwistSharedField.lean a6743c88f4a363ba4fabf5d403914d4b86bba85f
-% source dsig-v2/lean/Dsig/Piop/TwistSharedFin.lean 02c99831d96a70eabbb8fed7c0e90a439cd3b116
-% source dsig-v2/lean/Dsig/Piop/TwistSharedGood.lean d3077edb2c50ec020b41c47b11a1fabf146e4217
-% source dsig-v2/lean/Dsig/Piop/TwistSharedIdent.lean 0f448de5d3d89019789b6c4fc2ddbd2bccb3d5bb
-% source dsig-v2/lean/Dsig/Piop/TwistSharedKeys.lean aa0b88b2f03baba71a4a0c08bf34f6f3acb9955f
-% source dsig-v2/lean/Dsig/Piop/TwistSharedLanes.lean f7c09ef6b77f70189eb7511c71fe75beb44c2398
-% source dsig-v2/lean/Dsig/Piop/TwistSharedMem.lean 7d5cf7c46706c28f657e347452b4cd5f41507ce8
-% source dsig-v2/lean/Dsig/Piop/TwistSharedRed.lean e9ef043e7af98fcb8604cf6adae52218ce4f4d25
-% source dsig-v2/lean/Dsig/Piop/TwistSharedSound.lean c000fbd71480ce80048dc96a2bb35ae3cc4bfde4
-% source dsig-v2/lean/Dsig/Piop/TwistSharedStages.lean 2d72ac04d700e96abfde26f88fb25dcab55a91ab
-% source dsig-v2/lean/Dsig/Piop/TwistSharedTerms.lean d13bdedc53fad3775fd57f1f3d489d2fe6891b90
-% source dsig-v2/lean/Dsig/Piop/TwistSharedVerifier.lean 76004822b079c41e08e476220b4cc8916792f131
-% source dsig-v2/lean/Dsig/Piop/TwistSumcheck.lean 1fa0544ed9e4746d9fb8c3444f443b4d9770a7c4
-% source dsig-v2/lean/Dsig/Piop/TwistWideDefects.lean 20bee5ebad032490b7e01beb9297c8010eac9704
-% source dsig-v2/lean/Dsig/Piop/TwistWideTerms.lean e3f818d1f8a9c6c0526273a1c80e5a687bcbe77e
-% source dsig-v2/lean/Dsig/Piop/TwistZeroCheck.lean f43f2189acf0315db55caa29a6aed9bc9f436e12
-% source dsig-v2/lean/Dsig/Prelude/CollisionIn.lean f6f3aa5c0cba016ec3192b9f4b1bf4f55bdf085e
-% source dsig-v2/lean/Dsig/Prelude/CountingGame.lean a5ccf19b174fc42b1363de5e9c107a58fe5c7e37
-% source dsig-v2/lean/Dsig/Prelude/FinDist.lean a86d9079d0dd0aea90b47ec1faaccaea9ccc3a99
-% source dsig-v2/lean/Dsig/Sidecar/Prime.lean b11f0ca8160a48157fab3316f56114d59d4500b8
-% source dsig-v2/lean/Dsig/Spine/Batch.lean 3869d8fc40911fe9d5d854620b622dc82e0f848a
-% source dsig-v2/lean/Dsig/Spine/BinPcsBridge.lean 04d9cc97197a377769d919306c519e1fdda1d1c3
-% source dsig-v2/lean/Dsig/Spine/BinPcsPaths.lean 8ad25438d710b87b3e11bef5c12a1d5cfbf4e72b
-% source dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean 90869f110baf7556fd82a8190ae816660fd7f6a7
-% source dsig-v2/lean/Dsig/Spine/CarriedMatrixClaim.lean 71c6e0044cc7668ca7124fc4ce106a01c35fc624
-% source dsig-v2/lean/Dsig/Spine/ClaimBatch.lean 4f3732db4404f4c64a4afd63207ef7be2df2e023
-% source dsig-v2/lean/Dsig/Spine/HonestRounds.lean 826ff8c34864613c8c2a6863301cb98de2a6d46d
-% source dsig-v2/lean/Dsig/Spine/IntMulExponent.lean f1d1d651de29940d93380083f41ced70b76d5dc3
-% source dsig-v2/lean/Dsig/Spine/IntMulOrder.lean 8fc7945368cffcc00e26ad829b6c2ddc8948208a
-% source dsig-v2/lean/Dsig/Spine/IntMulOrder192.lean 21b58a442d0d86543e08ec18135a91d21108845d
-% source dsig-v2/lean/Dsig/Spine/IntMulSound.lean 3c5e62acd204efe69568177061ab3cf4edb8cb29
-% source dsig-v2/lean/Dsig/Spine/RedGrid.lean dd0630e6af40920a3ec704150dc8e1dc248a2a8d
-% source dsig-v2/lean/Dsig/Spine/Wiring.lean 4502ef8fb07d6ccf29597cab393987a1509e3502
-% source dsig-v2/lean/Dsig/Tactics.lean 5306eae7ecb07f9d94fb44751ebacacbd791fb35
-% source dsig-v2/lean/Dsig/Tactics/AxiomAudit.lean 7d3036432fb5a8b8cc634aa57b08bcd677f2d0f7
-% source dsig-v2/lean/Dsig/Tactics/FieldAlg.lean 7a7d7df20b6766d47321a71bf8ae11c9f80850f5
-% source dsig-v2/lean/Dsig/Tactics/KernelDecide.lean 56c1e37f28445220a334431e177e32d402d206f7
-% source dsig-v2/lean/Dsig/Tactics/SoundnessBound.lean 91526b028dd6d4fdff0ee5d9caf0b55a125d4a67
-% source dsig-v2/lean/Dsig/Tactics/StdAxioms.lean 128e2dc093f99f1b1c95b46a8b657dbfaa003c89
-% source dsig-v2/lean/Dsig/Tooth.lean 6f85262152f5469d03f3aeb389882e86118ff17d
-% source panzk/lean/PanZk/Bushel/Authmesh.lean 53da654b71db83dd49b05c2054786a753cd6a809
-% source panzk/lean/PanZk/Bushel/Spec.lean f49342ec7b4859babe616042cf843855a9b88bd0
-% source panzk/lean/PanZk/Compile/Correct.lean 4286c39cbcb562cc5679d29c266b768d576d95cb
-% source panzk/lean/PanZk/Compile/CrepSem.lean da1e39d65df5a613812f61742aaa2fd256c7abf3
-% source panzk/lean/PanZk/Compile/FoldKnown.lean d1a44bc95e131449309eb22bbdc767b5776ef611
-% source panzk/lean/PanZk/Compile/Frag.lean b9f411c31af03a94be6acdd34c20f34714bb5bf0
-% source panzk/lean/PanZk/Compile/FragSem.lean 29f43dc17b8e75df5a5246b9b6dee7ebd0a8475c
-% source panzk/lean/PanZk/Compile/FragmentSim.lean e9de93473bed07d177a2651465b30f4d7564393e
-% source panzk/lean/PanZk/Compile/Proc.lean 2ab53a2bb11621cb5c60da8cc23f02ba081063ef
-% source panzk/lean/PanZk/Compile/ProcRecognize.lean 3630b5776570a1e86aadc1e2dd465a608d759472
-% source panzk/lean/PanZk/Compile/ProcToRegion.lean 8f6ea1e8df9eb1692aad35cec4e4b3e2802f677d
-% source panzk/lean/PanZk/Compile/Recognize.lean f9d2330a9299f5b2397549ee4abee2d47d462b19
-% source panzk/lean/PanZk/Compile/ToRegion.lean 76382ebf63ed899ee13f96ec911720dde891e9b9
-% source panzk/lean/PanZk/Compile/TwistRam.lean 1c4da64b8a0019067f62cad52507a6903971588f
-% source panzk/lean/PanZk/HolMeta/Deriv.lean 989757e22cd6e680af79cb8bcffd0348651d78e5
-% source panzk/lean/PanZk/HolMeta/Sem.lean 7064255d2faf51e0dd3b710144f2799c726b0765
-% source panzk/lean/PanZk/HolMeta/Subst.lean 7dc4b053461305e799bf794387c0b1fc645842b2
-% source panzk/lean/PanZk/HolMeta/TypeDef.lean 2ee59af60cdb116ec5184cab8b037a5ff11a706a
-% source panzk/lean/PanZk/OpenTheory/Check.lean b97f48f3929c2bf42f08e84abfc3ced7764bfc67
-% source panzk/lean/PanZk/Pancake/Codec.lean 61320de91c5c509f8d7660b7927ea752f321bace
-% source panzk/lean/PanZk/Pancake/Crep.lean cac0b63171cee944a41d53f29089439ad81a6f1d
-% source panzk/lean/PanZk/Pancake/Machine.lean d621d147597bc6a3755354d7298c4d50b91ec042
-% source panzk/lean/PanZk/Pancake/Sexp.lean d12f88a57523c51c54fedfdb11df797122f9b1c4
-% source panzk/lean/PanZk/Pancake/Syntax.lean adabc342194e80ea4bfd8c17eb76a0b1ca559c74
-% source panzk/lean/PanZk/Pancake/Vector.lean 67f1a046219e9eded0cfa5ef75a555edb4d5d220
-% source panzk/lean/PanZk/Tactics/RegionSimp.lean 4bfc44dfb1a2eaf7c0619cc90abfcb78ce764d5c
-% source panzk/lean/PanZk/ZkHol/Arena.lean 9b46fb015f926aa23b40c6549d23354feea7c32f
-% source panzk/lean/PanZk/ZkHol/RuleCheck.lean 5972a8c21389f2c26a2e8c481222cf297deecb35
-% source panzk/lean/PanZk/ZkHol/Soundness.lean 8da45864e8618296cf8ce4ad1a5541e6250c8839
-% source panzk/lean/PanZk/ZkHol/SubstMemo.lean 3798ff1f905d33c02d6b67c5cdac8b540aff476d
-% source panzk/lean/PanZk/ZkLean/ClosureNbeAndPropErasure.lean e2db2d11a59ebd1d6ac770902274a97a1a8d143a
-% source panzk/lean/PanZk/ZkLean/ConvCert.lean 949b27542dc5f0eeb5bccda7d834c4695ed55eab
-% source panzk/lean/PanZk/ZkLean/DirectCircuit.lean 272d5620119ff43d57cbcc94ee349181e5407e3c
-% source panzk/lean/PanZk/ZkLean/ExprFast.lean 0e50649723370dfcc4ad948716546ead59be2944
-% source panzk/lean/PanZk/ZkLean/InductiveKernelCheck.lean b25697ca1f744fa5b0d2c5b167d9fd1fb28f279b
-% source panzk/lean/PanZk/ZkLean/InductiveSynth.lean 018ca83c4a9a01cb63f2eb293f9ef5a489be21bb
-% source panzk/lean/PanZk/ZkLean/LevelNorm.lean 429c732db6faec22d2c650def97b3d6f0a488094
-% source panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean a0e2387b58910a9e6533196b8009759db3d3b126
-% source panzk/lean/PanZk/ZkLean/ParetoRatchetFloor.lean f8e4984043cd4e8f1b96c0bc82866a52f134b7b4
-% source panzk/lean/PanZk/ZkLean/RawConv.lean 42a1fcc45d026e85f11f0e924a10b542329b2e77
-% source panzk/lean/PanZk/ZkLean/SemVmBook.lean 727d3a40f1d7dd8208c0d735eee2ed569bce91e6
-% source panzk/lean/PanZk/ZkLean/SkewRatchetBounty.lean 0f6a3c893804eaea9fbb41800457dedc00c5cd1f
-% source panzk/lean/PanZk/ZkLean/Syntax.lean 4d93a0eb539ecf466559206347a4c57ca8315232
-% source panzk/lean/PanZk/ZkLean/Teeth.lean b25c4874c4246d0d2da1e1d8414a7766bdedc152
-% source panzk/lean/PanZk/ZkLean/TypeCheckCert.lean 2ae8025184b0078a951c6c5c1f0a055461494bd5
-% source panzk/lean/PanZk/ZkLean/UpgradeFloor.lean 299c6d32eb7b43e7d9685f26131df24dd259c75e
-% source panzk/lean/PanZk/ZkLean/VaultFloor.lean b6fc9360265845fcc77e3d7c15ecc7bae3b482cb
-% source panzk/lean/PanZk/ZkLean/VkRefinement.lean cf364ae4700ee6bf5ff00338f3aa6e3b47882564
-% source panzk/lean/PanZk/Zkvm/ActivationChannel.lean 28d8677407da1a1b5bcacf72ab1fbb35fed059a2
-% source panzk/lean/PanZk/Zkvm/BinExtRecursion.lean 3b8933f981d15237cfa24a395e2f8e6ecbe5aefe
-% source panzk/lean/PanZk/Zkvm/BinExtVole.lean 70f0a659d65ec3f19c7fdca6a0ffe64e8eb634c6
-% source panzk/lean/PanZk/Zkvm/BinaryCircuit.lean db8b0fb328dd09127b21077f11939bd70f6bfbe8
-% source panzk/lean/PanZk/Zkvm/BinaryCompile.lean ca9cdf0bf2d0c59d8d4e250aa436f949ee22888d
-% source panzk/lean/PanZk/Zkvm/DagPcdAndMegacircuit.lean 0dffcd3cd8941b8def932dc39d9c0fc6c65e9be6
-% source panzk/lean/PanZk/Zkvm/ExecLookup.lean 2358d8d4f4801e5adc82462d8b945028955fae9a
-% source panzk/lean/PanZk/Zkvm/FixedPointSemVmSpec.lean 4234aacc52e0a6ae1a8d2360ca5fb7c0ee7c5032
-% source panzk/lean/PanZk/Zkvm/FixedPointSemVmVerifier.lean 777c7eeaa3779fe71c3bb34635f2b7b3c17b9851
-% source panzk/lean/PanZk/Zkvm/FpBank.lean e98a117cb187a6ba6da94e12cf46a5951159baf6
-% source panzk/lean/PanZk/Zkvm/GigacircuitShardOps.lean 3451bd276621925e3ee00185b8593b2bd45d5f38
-% source panzk/lean/PanZk/Zkvm/GigacircuitSparseRamAlgebra.lean d1f600d01a48e090f2954627ad5b67df0ecad5e6
-% source panzk/lean/PanZk/Zkvm/MosaicVkRegistry.lean c39bd2206945f30eb17244cc10ba3a62ecce1fcc
-% source panzk/lean/PanZk/Zkvm/Rv64ImGptSpec.lean 7eed94837842fea7e0ab33dd045c20e94852385d
-% source panzk/lean/PanZk/Zkvm/SbpfCallRecord.lean 8950ed1ae34c0a013f390d7202918ce4a28d668e
-% source panzk/lean/PanZk/Zkvm/SbpfCallRegions.lean 4316a01316fe91a7f0f13585ff831f6c1cf41a40
-% source panzk/lean/PanZk/Zkvm/SbpfChipletDecode.lean 3978d50640694f9cd09dcbbc16666953757f973b
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/Budget.lean 4a8e710373c188abfb8e86a13d2bb3901a125267
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/Call.lean 367539e802c3b1abe868248fcf0c9cf3f6ce4abd
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/CallBook.lean b17d3e53bd05f3883463a7bfe977097157aa82df
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/CallBytes.lean 1054df76e6125726a6bf2c3970bbc73e0d9d5dfe
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/CallChunk.lean dabd9c6b0b37b478cd612763181d416e15453c5a
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/CallChunks.lean 46ff950a5bddf7d58112c6b74602ad4dc7849fbd
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/CallCommon.lean f681f2143444a9449ca1be97c39e8762293b7b76
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/CallEnd.lean fffbb0ab5b273d9dacc4fa16f9daa6d86422cb81
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/CallMem.lean 4e8898b2cc828f13f2df673f3d52953f5712e81a
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/CallRegions.lean 9d671fb8e5216136e08a5804798dcfa21c91764a
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/CallStart.lean 5d5447453d5131727cd7dbe2b62c2d1a7ccd1b7e
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/Common.lean dfa5ad9602c585ee5b5496bc7c0ef993da20ab25
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/MemCommon.lean 971c4f2cdd3548f3a3ee73ad05e09ee9cca0559b
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/Ram.lean e71aee7f7faaed4084cbbdeddc5708bc0ef5e3a0
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/RequireZeros.lean c423c8e4708880e0d85fd385d78c0a954a50a89f
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/Rodata.lean 78a30537fc88c393d52cc0f4af647f09b73b526e
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/Runs.lean b09dcb8b535f87e0d8083279ec1f9bbd31e225ce
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/Sys.lean da9d02d9ce46f9b79ac567ff7af4628a39727569
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/SysBytes.lean ad2a0ad77ef8d138ebe3923531a80c87a03b77cb
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/SysCmp.lean 6fb1795f5c53c3db27d04141b0a092a1ad757fb1
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/SysCmpLoop.lean 5c51dbb10ccdfea88d1d03b61aba6414bea5f815
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/SysCommon.lean 027a4cabfef058dc5e8946e60c6205a82e64bffe
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/SysCopy.lean 117cbe9575920495edb6687fcf5dfbec321a8df9
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/SysDispatch.lean 39eccfbb3fe31ca3492c842de60ebec38147aaec
-% source panzk/lean/PanZk/Zkvm/SbpfChipletSound/SysLoop.lean 4309875bde1fa2bd85b2beebc9bbb19c6215d531
-% source panzk/lean/PanZk/Zkvm/SbpfChiplets.lean 3689939c9b12ffbf838724527a54078a46d2ed47
-% source panzk/lean/PanZk/Zkvm/SbpfRam.lean d9d6b2712ed48d334ecdfadf99848f3f2ecdeec1
-% source panzk/lean/PanZk/Zkvm/SbpfSyscalls.lean 2d0950ff27ba69b4c124e33f67d7e51039fc4fe5
-% source panzk/lean/PanZk/Zkvm/SbpfWordChunk.lean 866b2b9dc90e9be57aafa1139667c6bc55a594ca
-% source panzk/lean/PanZk/Zkvm/SbpfWordMem.lean 7b352ab4ca88ac64d1fe413eebe91b2353551833
-% source panzk/lean/PanZk/Zkvm/SbpfWordSem.lean 71c2533f8b8f55c6795e68a50d9dfd96b1da1eac
-% source panzk/lean/PanZk/Zkvm/SbpfWordSys.lean cc0319bdd5d7193b7762bbc0febf10d1402e8eec
-% source panzk/lean/PanZk/Zkvm/SbpfZkExec.lean 43d811d416f8b10b8fba2ca881b9fcb26551ca73
-% source panzk/lean/PanZk/Zkvm/SemBookLookFree.lean f7e6674dbbdb5f882788e56ad204a8be87343f4a
-% source panzk/lean/PanZk/Zkvm/SemBookWP.lean 558bc51ddc715783f0d83a0b486f27f3b4c7e45f
-% source panzk/lean/PanZk/Zkvm/SemDsl.lean e2b54a8c81a35057f65ed905162ea8fa1c7e773e
-% source panzk/lean/PanZk/Zkvm/SemVmBookDigest.lean 128dd540911e4b0dfead1187f8d9e8e937b80564
-% source panzk/lean/PanZk/Zkvm/SemVmLabels.lean c4c24d2d13a0249922afff7286898f477b6d1366
-% source panzk/lean/PanZk/Zkvm/SemVmQueryPhase.lean c3140ef5277f845b2126af7f2518fc641cb4a187
-% source panzk/lean/PanZk/Zkvm/SemVmRefine.lean c84a65fc84280675ba31a6921bf98097f1d35600
-% source panzk/lean/PanZk/Zkvm/SemVmRegionsEmit.lean ea06d62b78417ecf8876e8d9468aecee8bcfa56a
-% source panzk/lean/PanZk/Zkvm/SemVmTranscript.lean cefd99bf8549de75764f97300d07a536c531249e
-% source panzk/lean/PanZk/Zkvm/Sha256XorAnd.lean 792561255f2011fabbd50abc06210711beb87dc6
-% source panzk/lean/PanZk/Zkvm/SolanaSquaredBounty.lean 20941b8ce2799e96f4e209fc4f4514b943cba30b
-% source panzk/lean/PanZk/Zkvm/SolanaSquaredL2.lean 2a5281b5a9c9945a0e28bf151c5c9bdeb36615bb
-% source panzk/lean/PanZk/Zkvm/SolanaSquaredShown.lean 1d2770be0a6cf7c440d67aaaeb47413cf2435ce7
-% source panzk/lean/PanZk/Zkvm/UniversalHolographicVk.lean 42c0709f013302f6414725197d01d6e6766c6d48
-% source panzk/lean/PanZk/Zkvm/VoleQs.lean b052e51ad422babadcb46a47150288e42beec90d
-% source panzk/lean/PanZk/Zkvm/WordCompile.lean 858d6d8a89a12f0bbe65ffa8a795d59865301843
-% source panzk/lean/PanZk/Zkvm/WordFuse.lean 0768e27a01a650095a248c64b309364de2f9dfcc
-% source panzk/lean/PanZk/Zkvm/XorAnd.lean 95da6e3dab019c5f6db299dc5417be220e068c2b
-% source rvlift/lean/RvLift/Arx/Arith.lean 430f2fe0e161b109b94a45da5d3fbba7a60c819b
-% source rvlift/lean/RvLift/Arx/Bits.lean 7d6c04be4d0329da6b4051c95283cb59dc9d5a2e
-% source rvlift/lean/RvLift/Arx/Fork.lean d3216e2c498668b9362ff0507990046eafce67e9
-% source rvlift/lean/RvLift/Arx/Image.lean 9212a47580eddd690ad75878866a5451df90c9e4
-% source rvlift/lean/RvLift/Arx/Lift.lean 4abf73b338c7dbc39c92691962e68f1e6ed7ad6c
-% source rvlift/lean/RvLift/Arx/Mem.lean d70c842225c286fad8d7c9c664a9797ab60861c3
-% source rvlift/lean/RvLift/Arx/Ops.lean 41b45a4885809280d2f35974c944efbbdfed2534
-% source rvlift/lean/RvLift/Arx/Plan.lean f2d422e70e2fb971c4fbb30672ec5eebf11a9d2d
-% source rvlift/lean/RvLift/Arx/PlanSound.lean 281615562ec7d411ccdd90177933fea1df51e436
-% source rvlift/lean/RvLift/Arx/Port.lean fae9809a5ae38b2496cb42a3c2a2d3e551c84db4
-% source rvlift/lean/RvLift/Arx/PortArg.lean c5dac0ea778505aa0d2e00bd628a92e2427c547b
-% source rvlift/lean/RvLift/Arx/PortTwist.lean 834f163871565f0b38a0e52a6631707e64a4e204
-% source rvlift/lean/RvLift/Arx/Region.lean a58b66033177c3562278d8c4cc0f25a524096de5
-% source rvlift/lean/RvLift/Arx/Sound.lean beaf9470b4917fa50d9f1ff070d900e357c63e6d
-% source rvlift/lean/RvLift/Cfg/Book.lean 8852c31ae69b62185818014c742077083beaa544
-% source rvlift/lean/RvLift/Cfg/ByteMem.lean 051f35fa1d9360e2f72dae105c3a54141212cd0a
-% source rvlift/lean/RvLift/Cfg/CircuitSound.lean 821f89e9588fe1d5d3ac9044f7d3288af839702e
-% source rvlift/lean/RvLift/Cfg/Fallback.lean 48c889a7230714c95a75bfcbd57101ddc5fe5f6c
-% source rvlift/lean/RvLift/Cfg/FallbackPorts.lean 4456d5f8386faf701ddc5b912249fa8983498ae4
-% source rvlift/lean/RvLift/Cfg/FallbackSound.lean e9c75318caf308f5c95e95ab83e04c5be1861f72
-% source rvlift/lean/RvLift/Cfg/GateSound.lean 444334e98d1271d4ea90b3574af5bfdd74edaba7
-% source rvlift/lean/RvLift/Cfg/Gates.lean af07fcdc4507531fcf7c58de3b7f5863f3a02749
-% source rvlift/lean/RvLift/Cfg/Mosaic.lean 5e3dc9525b08eafe9706f89385beaafa4b0ff5de
-% source rvlift/lean/RvLift/Cfg/Ports.lean 3028552fcbf281a4dc33e188e04ea2fba87ed2fb
-% source rvlift/lean/RvLift/Cfg/RegionSound.lean 4f06e406b1486168038d7e1416e465d4af46936f
-% source rvlift/lean/RvLift/Cfg/Schedule.lean 8e55501bf8a1c06800c8f5ac654aa3bd1cbc0651
-% source rvlift/lean/RvLift/Cfg/Sound.lean d374e18b603b929f1693d0b9564334d576f71f2c
-% source rvlift/lean/RvLift/Cfg/Superblock.lean 29fe28475b2333150034af5d33dca5fdeadc7bba
-% source rvlift/lean/RvLift/Cfg/SymMem.lean 4bf497a926ba4cbef83404e9e9ec07feafd75995
-% source rvlift/lean/RvLift/Cfg/Wire.lean 7235c8b0756aeedeedea430473c0a2b766c0d868
-% source rvlift/lean/RvLift/Elf.lean f4d117e2633bd8ae21af437a542a9728dc0f3cfb
-% source rvlift/lean/RvLift/Isa/Decode.lean 595c961b810943d89c10fcc215313261f23fdd80
-% source rvlift/lean/RvLift/Isa/Decode16.lean 974e24a6f0ee7b1f56bf1dbc1801053eb0e3e943
-% source rvlift/lean/RvLift/Isa/DecodeLemmas.lean 1214f4af5c0599ea61eb33635a909339cfe9c80e
-% source rvlift/lean/RvLift/Isa/Exec.lean f900ebad60b797e687bff75238d57986901da728
-% source rvlift/lean/RvLift/Isa/Instr.lean 916c8e0f254c4333155b6f4450d4742f522be214
-% source rvlift/lean/RvLift/Isa/Machine.lean 6dc3d1555c429026034074f85bd002839dd5f268
-% source rvlift/lean/RvLift/Isa/MemLemmas.lean 8baddd8f1880f4cc7dea73950fae81676737c95c
-% source rvlift/lean/RvLift/Isa/Sem.lean 847e127ec51ddfb357922b7e46d5b319ce7b44ef
-% source rvlift/lean/RvLift/Isa/StepLemmas.lean 6090799c4e045e15db63918b8bc3d2f09865cff7
-% source rvlift/lean/RvLift/Run/Machine.lean b8d99bba89e15c6e1181f502742e28dee84b90ea
-% source rvlift/lean/RvLift/Run/Mem.lean acea67677d575882e9c965680f963be4c6a2d66b
-% source rvlift/lean/RvLift/Run/Word.lean 7cccfadc60cca38db9c3bbc12e211c6af4626a5b
-% source rvlift/lean/RvLift/Sha256.lean fa3a711fc160df226ed9e3505345bfb5df9d711b
-% source solana-lift/lean/.lake/packages/trjitt/Trjitt/AxiomGate.lean 1e16f347290199c1701e1cb5a74d64a160d33081
-% source solana-lift/lean/.lake/packages/trjitt/Trjitt/ElfReloc.lean b225d6e93a18d0012be71a77bf3862c4c5c7fa99
-% source solana-lift/lean/.lake/packages/trjitt/Trjitt/Emit/MemAndCallSim/Arena.lean bdd5f377a02febdb09a6442a4916465e5bf69b71
-% source solana-lift/lean/.lake/packages/trjitt/Trjitt/FastByteSlab.lean 33fb0a4f2221ea4421f97b276988d9a71badc5d4
-% source solana-lift/lean/.lake/packages/trjitt/Trjitt/Ir/SlotSpecMem.lean a50a8461d4221e52e9a90f110eecef354da9ff95
-% source solana-lift/lean/.lake/packages/trjitt/Trjitt/Sbpf.lean b883ef52852d7c3c6cd95a5c517b96f716de574f
-% source solana-lift/lean/.lake/packages/trjitt/Trjitt/SbpfSem.lean 0a3be068668eccf4a585889f1fdb40bdfa20aaa3
-% source solana-lift/lean/.lake/packages/trjitt/ZellicX86/Spec/Word.lean 396dfc02d3ebfd3c6c947715e14e6e8ea835e72e
-% source solana-lift/lean/SolanaLift/Cfg/Meter.lean 77bcf8be79b41c48f8f4c3c9e2f2766f13a52d72
-% source solana-lift/lean/SolanaLift/Cfg/PocketMem.lean 4c7cc3c7a46fbc623dada684299cb5b3aaf53a15
-% theorem Trap Dsig.Compiler.SkewPass Dsig.Compiler.SkewPass.trap_refuted [propext]
-\newcommand{\LeanTrap}{\begin{leanbox}\typeout{MosaicBox-Trap}
-theorem\ Dsig.\allowbreak{}Compiler.\allowbreak{}SkewPass.\allowbreak{}trap\_refuted\ :\\
-\ \ \ensuremath{\exists}\ t\ e\ c\ s,\\
-\ \ \ \ Frame\ [()]\ t\ \ensuremath{\land}\\
-\ \ \ \ \ \ Frame\ [()]\ e\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ (branch\ c\ t\ e\ s).\allowbreak{}isSome\ =\ true\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ spec\ [()]\ c\ t\ e\ s\ =\ none
-\end{leanbox}}
-% theorem Projection Dsig.Piop.MosaicGbf2Acc Dsig.Piop.MosaicGbf2Acc.mosaicSubcube_projection_eq [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanProjection}{\begin{leanbox}\typeout{MosaicBox-Projection}
-theorem\ Dsig.\allowbreak{}Piop.\allowbreak{}MosaicGbf2Acc.\allowbreak{}mosaicSubcube\_projection\_eq\\
-\ \ \{E\ :\ Type\}\ [LawfulCommRing\ E]\ (\ensuremath{\nu}\ :\ Nat)\ (G\ :\ List\ E)\\
-\ \ (slot\ :\ MosaicSubcubeSlot)\ (r\ :\ List\ E)\\
-\ \ (hG\ :\ G.\allowbreak{}length\ =\ 2\ \textasciicircum{}\ \ensuremath{\nu})\\
-\ \ (hSlot\ :\ MosaicSubcubeSlot.\allowbreak{}validIn\ \ensuremath{\nu}\ slot\ =\ true)\\
-\ \ (hr\ :\ r.\allowbreak{}length\ =\ slot.\allowbreak{}logSize)\ :\\
-\ \ mleEvalPoly\ G\\
-\ \ \ \ \ \ (r\ ++\ MosaicSubcubeSlot.\allowbreak{}suffixPoint\ E\ slot\ \ensuremath{\nu})\ =\\
+% SHA-256 of the replay record b8baf53ebe9aed7e00fdafb15eb6d453f9d3c4049445f3a3abc5c237f3da91bc
+\begin{leanbox}{Stitch}{Dsig.Compiler.SkewMosaic}{Classical.choice, Quot.sound, propext}
+theorem\ Dsig.Compiler.SkewMosaic.stitchSkew\ \{b\ :\ SkewMosaicBook\}\ \{i\ j\ k\ m\ :\ Tier\}\ \{y\ z\ :\ Words\}\\
+\ \ \{es\ fs\ :\ List\ Effects\}\ \{p\ q\ r\ :\ Cut\}\ (left\ :\ Deferred\ b\ i\ j\ p\ q\ y\ es)\\
+\ \ (right\ :\ Deferred\ b\ k\ m\ \{\ saved\ :=\ q.load,{}\ pending\ :=\ []\ \}\ r\ z\ fs)\\
+\ \ (order\ :\ j.rank\ \ensuremath{\leq}\ k.rank)\ :\\
+\ \ q.load\ =\ y\ \ensuremath{\land}\ Deferred\ b\ i\ m\ p\ r\ z\ (es\ ++\ fs)\ \ensuremath{\land}\ Run\ b\ i\ m\ p.view\ z\ (es\ ++\ fs)
+\end{leanbox}
+\begin{leanbox}{Coverage}{Dsig.Compiler.SkewMosaic}{Classical.choice, Quot.sound, propext}
+theorem\ Dsig.Compiler.SkewMosaic.run\_of\_coverage\ \{b\ :\ SkewMosaicBook\}\ \{E\ :\ Type\}\\
+\ \ [LawfulIntegralDomain\ E]\ \{T\ :\ Nat\}\ (pos\ :\ 0\ \textless{}\ T)\ (state\ :\ Nat\ \ensuremath{\to}\ Words)\ (\ensuremath{\sigma}\ :\ Fin\ T\ \ensuremath{\to}\ Nat)\\
+\ \ (tier\ :\ Fin\ T\ \ensuremath{\to}\ Tier)\ (effect\ :\ Fin\ T\ \ensuremath{\to}\ Effects)\ (cover\ :\ HotwireLink.Coverage\ \ensuremath{\sigma})\\
+\ \ (steps\ :\ \ensuremath{\forall}\ (g\ :\ Fin\ T),{}\ Step\ b\ (tier\ g)\ (state\ (\ensuremath{\sigma}\ g))\ (state\ (\ensuremath{\sigma}\ g\ +\ 1))\ (effect\ g))\\
+\ \ (bounds\ :\ Nat\ \ensuremath{\to}\ Nat)\ (mono\ :\ \ensuremath{\forall}\ (i\ j\ :\ Nat),{}\ i\ \ensuremath{\leq}\ j\ \ensuremath{\to}\ bounds\ i\ \ensuremath{\leq}\ bounds\ j)\\
+\ \ (tiers\ :\ HotwireLink.TierCoverage\ \ensuremath{\sigma}\ (fun\ g\ \ensuremath{\mapsto}\ (tier\ g).rank)\ bounds)\ :\\
+\ \ \ensuremath{\exists}\ row,{}\\
+\ \ \ \ (\ensuremath{\forall}\ (t\ :\ Nat),{}\ t\ \textless{}\ T\ \ensuremath{\to}\ \ensuremath{\sigma}\ (row\ t)\ =\ t)\ \ensuremath{\land}\\
+\ \ \ \ \ \ (\ensuremath{\forall}\ (g\ :\ Fin\ T),{}\ \ensuremath{\exists}\ t,{}\ t\ \textless{}\ T\ \ensuremath{\land}\ row\ t\ =\ g)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ Run\ b\ (tier\ (row\ 0))\ (tier\ (row\ (T\ -{}\ 1)))\ (state\ 0)\ (state\ T)\\
+\ \ \ \ \ \ \ \ \ \ (List.map\ (fun\ t\ \ensuremath{\mapsto}\ effect\ (row\ t))\ (List.range\ T))
+\end{leanbox}
+\begin{leanbox}{Meaning}{SolanaLift.Surface.ToSkewMosaic}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Surface.Program.compileSkewMosaic\_iff\_meaning\ \{p\ :\ SolanaLift.Surface.Program\}\\
+\ \ \{n\ :\ Nat\}\ \{B\ :\ Dsig.Compiler.SkewMosaic.SkewMosaicBook\}\ \{G\ :\ Trjitt.Sbpf.GuestMem\}\\
+\ \ \{x\ y\ :\ Dsig.Compiler.SkewMosaic.Words\}\ (hc\ :\ p.compileSkewMosaic\ n\ =\ Except.ok\ B)\\
+\ \ (F\ :\ SolanaLift.Asm.Flat\ G)\ (hG\ :\ G.input.data.size\ =\ 8\ *\ n)\ (hx\ :\ List.length\ x\ =\ n)\\
+\ \ (hy\ :\ List.length\ y\ =\ n)\ (N\ :\ Nat)\ :\\
+\ \ (\ensuremath{\exists}\ k,{}\ k\ \textless{}\ N\ \ensuremath{\land}\ Dsig.Compiler.SkewLoop.Sat\ B\ k\ x\ y)\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ p.meaning\ SolanaLift.Surface.ToSlab.noCalls\ N\\
+\ \ \ \ \ \ \ \ ((SolanaLift.Surface.Skew.L\ n).guest\ G\ []\ x)\ =\\
+\ \ \ \ \ \ SolanaLift.Surface.Res.ok\ ((SolanaLift.Surface.Skew.L\ n).guest\ G\ []\ y)
+\end{leanbox}
+\begin{leanbox}{Clock}{Dsig.Compiler.SkewLoop}{Classical.choice, Quot.sound, propext}
+theorem\ Dsig.Compiler.SkewLoop.single\_clock\ \{B\ :\ Dsig.Compiler.SkewMosaic.SkewMosaicBook\}\\
+\ \ \{k\ :\ Nat\}\ \{x\ y\ :\ Dsig.Compiler.SkewMosaic.Words\}\ (h\ :\ Single\ B\ k\ x\ y)\ :\ k\ +\ 2\ \textless{}\ 2\ \textasciicircum{}\ 64
+\end{leanbox}
+\begin{leanbox}{Single}{SolanaLift.Surface.ToSkewMosaic}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Surface.Skew.Loop.single\_iff\_sat\ \{l\ :\ SolanaLift.Surface.Skew.Loop\}\ \{n\ :\ Nat\}\\
+\ \ \{B\ :\ Dsig.Compiler.SkewMosaic.SkewMosaicBook\}\ \{x\ y\ :\ Dsig.Compiler.SkewMosaic.Words\}\\
+\ \ (hc\ :\ l.compile\ n\ =\ Except.ok\ B)\ (k\ :\ Nat)\ (hk\ :\ k\ +\ 2\ \textless{}\ 2\ \textasciicircum{}\ 64)\ :\\
+\ \ Dsig.Compiler.SkewLoop.Single\ B\ k\ x\ y\ \ensuremath{\leftrightarrow}\ Dsig.Compiler.SkewLoop.Sat\ B\ k\ x\ y
+\end{leanbox}
+\begin{leanbox}{Memory}{SolanaLift.Surface.ToSkewMosaic}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Surface.Program.skew\_twist\_iff\ \{p\ :\ SolanaLift.Surface.Program\}\ \{n\ :\ Nat\}\\
+\ \ \{B\ :\ Dsig.Compiler.SkewMosaic.SkewMosaicBook\}\ \{x\ y\ :\ Dsig.Compiler.SkewMosaic.Words\}\\
+\ \ (hc\ :\ p.compileSkewMosaic\ n\ =\ Except.ok\ B)\ (hx\ :\ List.length\ x\ =\ n)\\
+\ \ (hy\ :\ List.length\ y\ =\ n)\ (k\ :\ Nat)\ :\\
+\ \ SolanaLift.Surface.Skew.Memory.TwistSat\ B\ n\ k\ x\ y\ \ensuremath{\leftrightarrow}\ Dsig.Compiler.SkewLoop.Sat\ B\ k\ x\ y
+\end{leanbox}
+\begin{leanbox}{History}{SolanaLift.Surface.SkewMemory}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Surface.Skew.Memory.TwistSat.valid\ \{x\ y\ :\ Dsig.Compiler.SkewMosaic.Words\}\\
+\ \ \{n\ k\ :\ Nat\}\ \{B\ :\ Dsig.Compiler.SkewMosaic.SkewMosaicBook\}\\
+\ \ (h\ :\ SolanaLift.Surface.Skew.Memory.TwistSat\ B\ n\ k\ x\ y)\ :\\
+\ \ have\ init\ :=\ fun\ j\ \ensuremath{\mapsto}\ List.getD\ x\ j\ 0;\\
+\ \ have\ keys\ :=\ List.range\ n;\\
+\ \ \ensuremath{\exists}\ ops,{}\\
+\ \ \ \ List.length\ ops\ =\ (k\ +\ 2)\ *\ n\ \ensuremath{\land}\\
+\ \ \ \ \ \ SolanaLift.Surface.Skew.Memory.Shows\ init\ ops\ 0\ y\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ MemCheck.Valid\ (MemTwist.entries\ keys\ init)\ (MemTwist.accs\ 0\ ops)\\
+\ \ \ \ \ \ \ \ \ \ (MemTwist.entries\ keys\ (MemTwist.val\ init\ ops))
+\end{leanbox}
+\begin{leanbox}{Loaded}{SolanaLift.Surface.ToSkewMosaic}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Surface.Program.initial\_skew\_iff\ \{p\ :\ SolanaLift.Surface.Program\}\ \{n\ :\ Nat\}\\
+\ \ \{B\ :\ Dsig.Compiler.SkewMosaic.SkewMosaicBook\}\ \{x\ y\ :\ Dsig.Compiler.SkewMosaic.Words\}\\
+\ \ \{ro\ :\ ByteArray\}\ \{f\ :\ SolanaLift.Surface.Compiled\}\ (hf\ :\ p.compile\ ro\ =\ Except.ok\ f)\\
+\ \ (hc\ :\ p.compileSkewMosaic\ n\ =\ Except.ok\ B)\ (hr\ :\ ro.size\ +\ 8\ \ensuremath{\leq}\ 2\ \textasciicircum{}\ 32)\\
+\ \ (hn\ :\ 8\ *\ n\ +\ 8\ \ensuremath{\leq}\ 2\ \textasciicircum{}\ 32)\ (hx\ :\ List.length\ x\ =\ n)\ (hy\ :\ List.length\ y\ =\ n)\ (u\ :\ Int64)\\
+\ \ (j\ :\ Nat)\\
+\ \ (budget\ :\\
+\ \ \ \ \ensuremath{\forall}\ (v\ :\ Trjitt.Sbpf.VmState),{}\\
+\ \ \ \ \ \ Trjitt.Sbpf.runFuel\ f.prog\ Trjitt.Sbpf.defaultSyscallHandler\ j\\
+\ \ \ \ \ \ \ \ \ \ (SolanaLift.Surface.Skew.initial\ ro\ n\ x\ u)\ \ensuremath{\neq}\\
+\ \ \ \ \ \ \ \ Trjitt.Sbpf.StepOutcome.halt\ Trjitt.Sbpf.ExitCode.outOfCompute\ v)\ :\\
+\ \ (\ensuremath{\exists}\ k,{}\ k\ \textless{}\ j\ \ensuremath{\land}\ Dsig.Compiler.SkewLoop.Sat\ B\ k\ x\ y)\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ \ensuremath{\exists}\ v,{}\\
+\ \ \ \ \ \ Trjitt.Sbpf.runFuel\ f.prog\ Trjitt.Sbpf.defaultSyscallHandler\ j\\
+\ \ \ \ \ \ \ \ \ \ \ \ (SolanaLift.Surface.Skew.initial\ ro\ n\ x\ u)\ =\\
+\ \ \ \ \ \ \ \ \ \ Trjitt.Sbpf.StepOutcome.halt\ Trjitt.Sbpf.ExitCode.ok\ v\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ v.getReg\ 0\ =\ 0\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ SolanaLift.Surface.Alike\ v.mem\\
+\ \ \ \ \ \ \ \ \ \ \ \ ((SolanaLift.Surface.Skew.L\ n).guest\ (SolanaLift.Surface.Skew.image\ ro\ n)\ []\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ y)
+\end{leanbox}
+\begin{leanbox}{Projection}{Dsig.Piop.MosaicGbf2Acc}{Classical.choice, Quot.sound, propext}
+theorem\ Dsig.Piop.MosaicGbf2Acc.mosaicSubcube\_projection\_eq\ \{E\ :\ Type\}\ [LawfulCommRing\ E]\\
+\ \ (\ensuremath{\nu}\ :\ Nat)\ (G\ :\ List\ E)\ (slot\ :\ MosaicSubcubeSlot)\ (r\ :\ List\ E)\ (hG\ :\ G.length\ =\ 2\ \textasciicircum{}\ \ensuremath{\nu})\\
+\ \ (hSlot\ :\ MosaicSubcubeSlot.validIn\ \ensuremath{\nu}\ slot\ =\ true)\ (hr\ :\ r.length\ =\ slot.logSize)\ :\\
+\ \ mleEvalPoly\ G\ (r\ ++\ MosaicSubcubeSlot.suffixPoint\ E\ slot\ \ensuremath{\nu})\ =\\
 \ \ \ \ mleEvalPoly\ (extractMosaicSlice\ G\ slot)\ r
-\end{leanbox}}
-% theorem Overlap Dsig.Piop.MosaicGbf2Acc Dsig.Piop.MosaicGbf2Acc.mosaic_overlapping_subcubes_alias_tooth [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanOverlap}{\begin{leanbox}\typeout{MosaicBox-Overlap}
-theorem\ Dsig.\allowbreak{}Piop.\allowbreak{}MosaicGbf2Acc.\allowbreak{}mosaic\_overlapping\_subcubes\_alias\_tooth\ :\\
-\ \ have\ s\ensuremath{{}_1}\ :=\\
-\ \ \ \ \{\ tableId\ :=\ 0,\ logSize\ :=\ 2,\ baseOffset\ :=\ 0\ \};\\
-\ \ have\ s\ensuremath{{}_2}\ :=\\
-\ \ \ \ \{\ tableId\ :=\ 1,\ logSize\ :=\ 1,\ baseOffset\ :=\ 0\ \};\\
-\ \ have\ T\ensuremath{{}_1}\ :=\\
-\ \ \ \ [CommRingOps.\allowbreak{}zero,\ CommRingOps.\allowbreak{}zero,\\
-\ \ \ \ \ \ CommRingOps.\allowbreak{}zero,\ CommRingOps.\allowbreak{}zero];\\
-\ \ have\ T\ensuremath{{}_2}\ :=\ [CommRingOps.\allowbreak{}one,\ CommRingOps.\allowbreak{}one];\\
-\ \ MosaicSubcubeSlot.\allowbreak{}validIn\ 3\ s\ensuremath{{}_1}\ =\ true\ \ensuremath{\land}\\
-\ \ \ \ MosaicSubcubeSlot.\allowbreak{}validIn\ 3\ s\ensuremath{{}_2}\ =\ true\ \ensuremath{\land}\\
-\ \ \ \ \ \ s\ensuremath{{}_1}.\allowbreak{}disjoint\ s\ensuremath{{}_2}\ =\ false\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ensuremath{\neg}\ensuremath{\exists}\ G,\\
-\ \ \ \ \ \ \ \ \ \ \ \ G.\allowbreak{}length\ =\ 8\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (r\ensuremath{{}_1}\ :\ List\ K192),\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ensuremath{{}_1}.\allowbreak{}length\ =\ 2\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ mleEvalPoly\ G\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (r\ensuremath{{}_1}\ ++\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ MosaicSubcubeSlot.\allowbreak{}suffixPoint\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ K192\ s\ensuremath{{}_1}\ 3)\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ mleEvalPoly\ T\ensuremath{{}_1}\ r\ensuremath{{}_1})\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (r\ensuremath{{}_2}\ :\ List\ K192),\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ensuremath{{}_2}.\allowbreak{}length\ =\ 1\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ mleEvalPoly\ G\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (r\ensuremath{{}_2}\ ++\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ MosaicSubcubeSlot.\allowbreak{}suffixPoint\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ K192\ s\ensuremath{{}_2}\ 3)\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ mleEvalPoly\ T\ensuremath{{}_2}\ r\ensuremath{{}_2}
-\end{leanbox}}
-% theorem Virtual Dsig.Compiler.VirtualMosaic Dsig.Compiler.VirtualMosaic.virtual_subcube_claim_split_exact [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanVirtual}{\begin{leanbox}\typeout{MosaicBox-Virtual}
-theorem\ Dsig.\allowbreak{}Compiler.\allowbreak{}VirtualMosaic.\allowbreak{}virtual\_subcube\_claim\_split\_exact\\
-\ \ \{E\ :\ Type\}\ [LawfulField\ E]\ (t\ :\ Tables)\\
-\ \ (ss\ :\ List\ Segment)\ (cols\ inst\ :\ List\ E)\\
+\end{leanbox}
+\begin{leanbox}{Split}{Dsig.Compiler.VirtualMosaic}{Classical.choice, Quot.sound, propext}
+theorem\ Dsig.Compiler.VirtualMosaic.virtual\_subcube\_claim\_split\_exact\ \{E\ :\ Type\}\ [LawfulField\ E]\\
+\ \ (t\ :\ Tables)\ (ss\ :\ List\ Segment)\ (cols\ inst\ :\ List\ E)\\
 \ \ (hv\ :\\
-\ \ \ \ \ensuremath{\forall}\ (s\ :\ Segment),\\
-\ \ \ \ \ \ s\ \ensuremath{\in}\ ss\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ MosaicGbf2Acc.\allowbreak{}MosaicSubcubeSlot.\allowbreak{}validIn\\
-\ \ \ \ \ \ \ \ \ \ \ \ cols.\allowbreak{}length\ s.\allowbreak{}col\ =\\
-\ \ \ \ \ \ \ \ \ \ true)\\
+\ \ \ \ \ensuremath{\forall}\ (s\ :\ Segment),{}\\
+\ \ \ \ \ \ s\ \ensuremath{\in}\ ss\ \ensuremath{\to}\ MosaicGbf2Acc.MosaicSubcubeSlot.validIn\ cols.length\ s.col\ =\ true)\\
 \ \ (hp\ :\\
-\ \ \ \ \ensuremath{\forall}\ (c\ :\ Nat),\\
-\ \ \ \ \ \ c\ \ensuremath{<}\ 2\ \textasciicircum{}\ cols.\allowbreak{}length\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ (List.\allowbreak{}filter\ (fun\ x\ \ensuremath{\mapsto}\ x.\allowbreak{}hit\ c)\ ss).\allowbreak{}length\ \ensuremath{\le}\\
-\ \ \ \ \ \ \ \ \ \ 1)\ :\\
-\ \ Twist.\allowbreak{}mle\\
-\ \ \ \ \ \ (fun\ j\ \ensuremath{\mapsto}\\
-\ \ \ \ \ \ \ \ Twist.\allowbreak{}mle\\
-\ \ \ \ \ \ \ \ \ \ (fun\ c\ \ensuremath{\mapsto}\ Twist.\allowbreak{}bitVal\ (joined\ t\ ss\ j\ c))\\
-\ \ \ \ \ \ \ \ \ \ cols)\\
-\ \ \ \ \ \ inst\ =\\
+\ \ \ \ \ensuremath{\forall}\ (c\ :\ Nat),{}\ c\ \textless{}\ 2\ \textasciicircum{}\ cols.length\ \ensuremath{\to}\ (List.filter\ (fun\ x\ \ensuremath{\mapsto}\ x.hit\ c)\ ss).length\ \ensuremath{\leq}\ 1)\ :\\
+\ \ Twist.mle\ (fun\ j\ \ensuremath{\mapsto}\ Twist.mle\ (fun\ c\ \ensuremath{\mapsto}\ Twist.bitVal\ (joined\ t\ ss\ j\ c))\ cols)\ inst\ =\\
 \ \ \ \ splitValue\ cols\ (segmentValue\ t\ cols\ inst)\ ss
-\end{leanbox}}
-% theorem Selector Dsig.Piop.BinaryRouter Dsig.Piop.Router.tooth_two_amounts_route_to_neither [Classical.choice,propext]
-\newcommand{\LeanSelector}{\begin{leanbox}\typeout{MosaicBox-Selector}
-theorem\ Dsig.\allowbreak{}Piop.\allowbreak{}Router.\allowbreak{}tooth\_two\_amounts\_route\_to\_neither\ :\\
-\ \ routed\ shiftR\ 64\ 256\ (3\#64).\allowbreak{}getLsbD\\
-\ \ \ \ \ \ \ \ (fun\ h\ \ensuremath{\mapsto}\ decide\ (h\ =\ 0)\ ||\ decide\ (h\ =\ 1))\ 1\ =\\
-\ \ \ \ \ \ false\ \ensuremath{\land}\\
-\ \ \ \ (3\#64\ \ensuremath{<}\ensuremath{<}\ensuremath{<}\ 0).\allowbreak{}getLsbD\ 1\ =\ true\ \ensuremath{\land}\\
-\ \ \ \ \ \ (3\#64\ \ensuremath{<}\ensuremath{<}\ensuremath{<}\ 1).\allowbreak{}getLsbD\ 1\ =\ true
-\end{leanbox}}
-% theorem Trace Dsig.Crypto.CosetZkBaseFold Dsig.Crypto.CosetZkBaseFold.gf64_trace_mask_uniform_on_kerTr [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanTrace}{\begin{leanbox}\typeout{MosaicBox-Trace}
-theorem\ Dsig.\allowbreak{}Crypto.\allowbreak{}CosetZkBaseFold.\allowbreak{}gf64\_trace\_mask\_uniform\_on\_kerTr\\
-\ \ \{\ensuremath{\rho}\ S\ c\ :\ GF2\_64\}\ (h\ensuremath{\rho}\ :\ gf64Trace\ \ensuremath{\rho}\ =\ 1)\\
-\ \ (hc\ :\ c\ =\ 0\ \ensuremath{\lor}\ c\ =\ 1)\ (hS\ :\ gf64Trace\ S\ =\ c)\\
-\ \ (u\ :\ GF2\_64)\ :\\
-\ \ (List.\allowbreak{}filter\\
-\ \ \ \ \ \ \ \ (fun\ t\ \ensuremath{\mapsto}\ decide\ (S\ +\ c\ *\ \ensuremath{\rho}\ +\ (t\ *\ t\ +\ t)\ =\ u))\\
-\ \ \ \ \ \ \ \ GF2\_64.\allowbreak{}elems).\allowbreak{}length\ =\\
-\ \ \ \ if\ gf64Trace\ u\ =\ 0\ then\ 2\ else\ 0
-\end{leanbox}}
-% theorem Coupling Dsig.Crypto.PadCouplingZk Dsig.Crypto.PadCouplingZk.padCoupling_sampleDist_tv_zero [Quot.sound,propext]
-\newcommand{\LeanCoupling}{\begin{leanbox}\typeout{MosaicBox-Coupling}
-theorem\ Dsig.\allowbreak{}Crypto.\allowbreak{}PadCouplingZk.\allowbreak{}padCoupling\_sampleDist\_tv\_zero\\
-\ \ \{W\ Ch\ Tag\ R\ :\ Type\}\ [DecidableEq\ Ch]\\
-\ \ [DecidableEq\ Tag]\ [DecidableEq\ R]\ (G\ :\ Char2Group\ R)\\
-\ \ (p\ :\ List\ (FsStep\ W\ Ch\ Tag\ R))\\
-\ \ (hFixed\ :\ IsFixedWidthProg\ p)\\
-\ \ (st\ensuremath{{}_0}\ :\ FsState\ Ch\ Tag\ R)\ (S\ :\ FinitePadSpace\ G\ p\ st\ensuremath{{}_0})\\
-\ \ (w\ensuremath{{}_1}\ w\ensuremath{{}_2}\ :\ W)\ :\\
-\ \ ((realTranscriptDist\ G\ p\ st\ensuremath{{}_0}\ S\ w\ensuremath{{}_1}).\allowbreak{}tv\\
-\ \ \ \ \ \ \ \ \ \ (realTranscriptDist\ G\ p\ st\ensuremath{{}_0}\ S\ w\ensuremath{{}_2})).\allowbreak{}num\ =\\
-\ \ \ \ \ \ 0\ \ensuremath{\land}\\
-\ \ \ \ ((realTranscriptDist\ G\ p\ st\ensuremath{{}_0}\ S\ w\ensuremath{{}_1}).\allowbreak{}tv\\
-\ \ \ \ \ \ \ \ \ \ (realTranscriptDist\ G\ p\ st\ensuremath{{}_0}\ S\ w\ensuremath{{}_2})).\allowbreak{}le\\
-\ \ \ \ \ \ Dsig.\allowbreak{}Prelude.\allowbreak{}FinDist.\allowbreak{}QProb.\allowbreak{}zero
-\end{leanbox}}
-% theorem Unshifted Dsig.Crypto.PadCouplingZk Dsig.Crypto.PadCouplingZk.tooth_unshifted_subspace_highNovelPad_leaks_word0 [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanUnshifted}{\begin{leanbox}\typeout{MosaicBox-Unshifted}
-theorem\ Dsig.\allowbreak{}Crypto.\allowbreak{}PadCouplingZk.\allowbreak{}tooth\_unshifted\_subspace\_highNovelPad\_leaks\_word0\\
-\ \ \{F\ :\ Type\}\ [Lean.\allowbreak{}Grind.\allowbreak{}Field\ F]\ (\ensuremath{\beta}\ :\ Nat\ \ensuremath{\to}\ F)\\
-\ \ \{\ensuremath{\ell}\ \ensuremath{\kappa}\ :\ Nat\}\ (h\ensuremath{\kappa}\ :\ \ensuremath{\kappa}\ \ensuremath{\le}\ \ensuremath{\ell})\ (low\ensuremath{{}_1}\ low\ensuremath{{}_2}\ :\ Nat\ \ensuremath{\to}\ F)\\
-\ \ (hDiff0\ :\ low\ensuremath{{}_1}\ 0\ \ensuremath{\neq}\ low\ensuremath{{}_2}\ 0)\ (pad\ensuremath{{}_1}\ pad\ensuremath{{}_2}\ :\ Nat\ \ensuremath{\to}\ F)\ :\\
-\ \ Dsig.\allowbreak{}Crypto.\allowbreak{}CosetZkBaseFold.\allowbreak{}lchEval\ \ensuremath{\beta}\ (\ensuremath{\ell}\ +\ 1)\\
-\ \ \ \ \ \ (appendHighNovel\ \ensuremath{\ell}\ \ensuremath{\kappa}\ low\ensuremath{{}_1}\ pad\ensuremath{{}_1})\ 0\ \ensuremath{\neq}\\
-\ \ \ \ Dsig.\allowbreak{}Crypto.\allowbreak{}CosetZkBaseFold.\allowbreak{}lchEval\ \ensuremath{\beta}\ (\ensuremath{\ell}\ +\ 1)\\
-\ \ \ \ \ \ (appendHighNovel\ \ensuremath{\ell}\ \ensuremath{\kappa}\ low\ensuremath{{}_2}\ pad\ensuremath{{}_2})\ 0
-\end{leanbox}}
-% theorem Fold Dsig.Piop.MosaicGbf2Acc Dsig.Piop.MosaicGbf2Acc.batchFoldOps_zero_deciderCost [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanFold}{\begin{leanbox}\typeout{MosaicBox-Fold}
-theorem\ Dsig.\allowbreak{}Piop.\allowbreak{}MosaicGbf2Acc.\allowbreak{}batchFoldOps\_zero\_deciderCost\\
-\ \ \{E\ :\ Type\}\ [CommRingOps\ E]\ [DecidableEq\ E]\\
-\ \ (src\ :\ FoldSource\ E)\\
-\ \ (batch\ :\ List\ (E\ \ensuremath{\times}\ OuterAccClaim\ E))\\
-\ \ (s\ :\ DeferredAccState\ E)\ :\\
-\ \ have\ ops\ :=\ buildBatchFoldOps\ src\ batch;\\
-\ \ have\ t\ :=\ runAccOps\ s\ ops;\\
-\ \ countDeciderOps\ ops\ =\ 0\ \ensuremath{\land}\\
-\ \ \ \ t.\allowbreak{}decided\ =\ s.\allowbreak{}decided\ \ensuremath{\land}\\
-\ \ \ \ \ \ t.\allowbreak{}claimsRoot\ =\ s.\allowbreak{}claimsRoot\ ++\ batch\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ t.\allowbreak{}phaseCount\ =\ s.\allowbreak{}phaseCount\ +\ batch.\allowbreak{}length\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ t.\allowbreak{}rbrNum\ =\ s.\allowbreak{}rbrNum\ +\ sumBatchRbr\ batch\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (check\ :\ RootRequest\ E\ \ensuremath{\to}\ Bool),\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ runWithDecider\ check\ s\ ops\ =\ (t,\ []))\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ t.\allowbreak{}foldedWitEval\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ weighted\ src.\allowbreak{}evalAt\ s.\allowbreak{}foldedWitEval\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ batch\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.\allowbreak{}foldedEvalTarget\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ weighted\ OuterAccClaim.\allowbreak{}evalTarget\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.\allowbreak{}foldedEvalTarget\ batch\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.\allowbreak{}foldedWitStruct\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ weighted\ src.\allowbreak{}structAt\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.\allowbreak{}foldedWitStruct\ batch\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.\allowbreak{}foldedStructTarget\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ weighted\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ OuterAccClaim.\allowbreak{}gbfStructTarget\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.\allowbreak{}foldedStructTarget\ batch
-\end{leanbox}}
-% theorem Flush Dsig.Piop.MosaicGbf2Acc Dsig.Piop.MosaicGbf2Acc.decideRoot_flushes_claims_root [Classical.choice,propext]
-\newcommand{\LeanFlush}{\begin{leanbox}\typeout{MosaicBox-Flush}
-theorem\ Dsig.\allowbreak{}Piop.\allowbreak{}MosaicGbf2Acc.\allowbreak{}decideRoot\_flushes\_claims\_root\\
-\ \ \{E\ :\ Type\}\ [CommRingOps\ E]\ [DecidableEq\ E]\\
-\ \ (s\ :\ DeferredAccState\ E)\ :\\
-\ \ have\ t\ :=\ stepAccOp\ s\ AccOp.\allowbreak{}decideRoot;\\
-\ \ IsFlushedAccState\ t\ \ensuremath{\land}\\
-\ \ \ \ runWithDecider\ RootRequest.\allowbreak{}check\ s\\
-\ \ \ \ \ \ \ \ \ \ [AccOp.\allowbreak{}decideRoot]\ =\\
-\ \ \ \ \ \ \ \ (t,\ [(rootRequest\ s,\ deciderChecksPass\ s)])\ \ensuremath{\land}\\
-\ \ \ \ \ \ t.\allowbreak{}lastDeciderVerdict\ =\\
-\ \ \ \ \ \ \ \ \ \ some\ (deciderChecksPass\ s)\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ (t.\allowbreak{}decided\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ if\ deciderChecksPass\ s\ =\ true\ then\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ s.\allowbreak{}decided\ ++\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ List.\allowbreak{}map\ Prod.\allowbreak{}snd\ s.\allowbreak{}claimsRoot\\
-\ \ \ \ \ \ \ \ \ \ \ \ else\ s.\allowbreak{}decided)\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ (t.\allowbreak{}rejectedBatches\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ s.\allowbreak{}rejectedBatches\ +\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ if\ deciderChecksPass\ s\ =\ true\ then\ 0\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ else\ 1)\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ countDeciderOps\ [AccOp.\allowbreak{}decideRoot]\ =\ 1
-\end{leanbox}}
-% theorem Defect Dsig.Piop.MosaicGbf2Acc Dsig.Piop.MosaicGbf2Acc.gbf2ClaimBatch_badChallenges_le [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanDefect}{\begin{leanbox}\typeout{MosaicBox-Defect}
-theorem\ Dsig.\allowbreak{}Piop.\allowbreak{}MosaicGbf2Acc.\allowbreak{}gbf2ClaimBatch\_badChallenges\_le\\
-\ \ \{E\ :\ Type\}\ [LawfulIntegralDomain\ E]\ [DecidableEq\ E]\\
-\ \ (pairs\ :\ List\ (E\ \ensuremath{\times}\ E))\ (S\ :\ List\ E)\ (hS\ :\ S.\allowbreak{}Nodup)\\
-\ \ (hFalse\ :\ \ensuremath{\exists}\ p,\ p\ \ensuremath{\in}\ pairs\ \ensuremath{\land}\ p.\allowbreak{}fst\ \ensuremath{\neq}\ p.\allowbreak{}snd)\ :\\
-\ \ (List.\allowbreak{}filter\\
-\ \ \ \ \ \ \ \ (fun\ \ensuremath{\gamma}\ \ensuremath{\mapsto}\\
-\ \ \ \ \ \ \ \ \ \ decide\\
-\ \ \ \ \ \ \ \ \ \ \ \ ((batchDefectPoly\ pairs).\allowbreak{}eval\ \ensuremath{\gamma}\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ CommRingOps.\allowbreak{}zero))\\
-\ \ \ \ \ \ \ \ S).\allowbreak{}length\ \ensuremath{\le}\\
-\ \ \ \ pairs.\allowbreak{}length\ {-}\ 1
-\end{leanbox}}
-% theorem Specialize PanZk.Zkvm.UniversalHolographicVk PanZk.Zkvm.UniversalHolographicVk.check_cost [Quot.sound,propext]
-\newcommand{\LeanSpecialize}{\begin{leanbox}\typeout{MosaicBox-Specialize}
-theorem\ PanZk.\allowbreak{}Zkvm.\allowbreak{}UniversalHolographicVk.\allowbreak{}check\_cost\\
-\ \ \{S\ O\ :\ Type\}\ [DecidableEq\ O]\ \{m\ :\ Machine\ S\ O\}\\
-\ \ \{opened\ :\ OpenedSlots\}\ \{d\ :\ Descriptor\ O\}\\
-\ \ (ok\ :\ checkFutamuraSuperblock\ m\ opened\ d\ =\ true)\ :\\
-\ \ List.\allowbreak{}length\ d\ =\ List.\allowbreak{}length\ opened\ \ensuremath{\land}\\
-\ \ \ \ \ensuremath{\forall}\ (p\ :\ Word\ \ensuremath{\times}\ O),\\
-\ \ \ \ \ \ p\ \ensuremath{\in}\ d\ \ensuremath{\to}\ p.\allowbreak{}snd\ =\ m.\allowbreak{}lower\ p.\allowbreak{}fst\ (m.\allowbreak{}read\ p.\allowbreak{}fst)
-\end{leanbox}}
-% theorem Guest PanZk.Zkvm.UniversalHolographicVk PanZk.Zkvm.UniversalHolographicVk.stitchSkew_exact [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanGuest}{\begin{leanbox}\typeout{MosaicBox-Guest}
-theorem\ PanZk.\allowbreak{}Zkvm.\allowbreak{}UniversalHolographicVk.\allowbreak{}stitchSkew\_exact\\
-\ \ \{S\ O\ :\ Type\}\ \{m\ :\ Machine\ S\ O\}\ \{d\ :\ Descriptor\ O\}\\
-\ \ (rows\ :\\
-\ \ \ \ \ensuremath{\forall}\ (p\ :\ Word\ \ensuremath{\times}\ O),\\
-\ \ \ \ \ \ p\ \ensuremath{\in}\ d\ \ensuremath{\to}\ p.\allowbreak{}snd\ =\ m.\allowbreak{}lower\ p.\allowbreak{}fst\ (m.\allowbreak{}read\ p.\allowbreak{}fst))\\
-\ \ (fuel\ :\ Nat)\ (s\ :\ S)\ :\\
-\ \ stitchSkew\ m\ d\ fuel\ s\ =\ guest\ m\ fuel\ s
-\end{leanbox}}
-% theorem Stitch Dsig.Compiler.SkewMosaic Dsig.Compiler.SkewMosaic.stitchSkew [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanStitch}{\begin{leanbox}\typeout{MosaicBox-Stitch}
-theorem\ Dsig.\allowbreak{}Compiler.\allowbreak{}SkewMosaic.\allowbreak{}stitchSkew\\
-\ \ \{b\ :\ SkewMosaicBook\}\ \{i\ j\ k\ m\ :\ Tier\}\ \{y\ z\ :\ Words\}\\
-\ \ \{es\ fs\ :\ List\ Effects\}\ \{p\ q\ r\ :\ Cut\}\\
-\ \ (left\ :\ Deferred\ b\ i\ j\ p\ q\ y\ es)\\
-\ \ (right\ :\\
-\ \ \ \ Deferred\ b\ k\ m\ \{\ saved\ :=\ q.\allowbreak{}load,\ pending\ :=\ []\ \}\ r\\
-\ \ \ \ \ \ z\ fs)\\
-\ \ (order\ :\ j.\allowbreak{}rank\ \ensuremath{\le}\ k.\allowbreak{}rank)\ :\\
-\ \ q.\allowbreak{}load\ =\ y\ \ensuremath{\land}\\
-\ \ \ \ Deferred\ b\ i\ m\ p\ r\ z\ (es\ ++\ fs)\ \ensuremath{\land}\\
-\ \ \ \ \ \ Run\ b\ i\ m\ p.\allowbreak{}view\ z\ (es\ ++\ fs)
-\end{leanbox}}
-% theorem Monotone Dsig.Compiler.SkewMosaic Dsig.Compiler.SkewMosaic.Run.monotone [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanMonotone}{\begin{leanbox}\typeout{MosaicBox-Monotone}
-theorem\ Dsig.\allowbreak{}Compiler.\allowbreak{}SkewMosaic.\allowbreak{}Run.\allowbreak{}monotone\\
-\ \ \{b\ :\ SkewMosaicBook\}\ \{i\ j\ :\ Tier\}\ \{x\ y\ :\ Words\}\\
-\ \ \{es\ :\ List\ Effects\}\ (h\ :\ Run\ b\ i\ j\ x\ y\ es)\ :\\
-\ \ i.\allowbreak{}rank\ \ensuremath{\le}\ j.\allowbreak{}rank\ \ensuremath{\land}\ clock\ b.\allowbreak{}schema\ x\ \ensuremath{<}\ clock\ b.\allowbreak{}schema\ y
-\end{leanbox}}
-% theorem Extend Dsig.Compiler.SkewMosaic Dsig.Compiler.SkewMosaic.Run.extend [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanExtend}{\begin{leanbox}\typeout{MosaicBox-Extend}
-theorem\ Dsig.\allowbreak{}Compiler.\allowbreak{}SkewMosaic.\allowbreak{}Run.\allowbreak{}extend\\
-\ \ \{b\ :\ SkewMosaicBook\}\ \{i\ j\ :\ Tier\}\ \{x\ y\ :\ Words\}\\
-\ \ \{es\ :\ List\ Effects\}\ (h\ :\ Run\ b\ i\ j\ x\ y\ es)\\
-\ \ (more\ :\ List\ Region)\ :\\
-\ \ Run\\
-\ \ \ \ \{\ schema\ :=\ b.\allowbreak{}schema,\\
-\ \ \ \ \ \ fastRegions\ :=\ more\ ++\ b.\allowbreak{}fastRegions,\\
-\ \ \ \ \ \ baseRegions\ :=\ b.\allowbreak{}baseRegions,\\
-\ \ \ \ \ \ fallbackRegion\ :=\ b.\allowbreak{}fallbackRegion\ \}\\
-\ \ \ \ i\ j\ x\ y\ es
-\end{leanbox}}
-% theorem Path RvLift.Cfg.Sound RvLift.Cfg.cfgKey_path_independent [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanPath}{\begin{leanbox}\typeout{MosaicBox-Path}
-theorem\ RvLift.\allowbreak{}Cfg.\allowbreak{}cfgKey\_path\_independent\\
-\ \ \{file\ a\ b\ wa\ wb\ oa\ ob\ :\ ByteArray\}\\
-\ \ \{ra\ rb\ :\ Registration\}\ (ha\ :\ Issued\ file\ a\ ra\ wa\ oa)\\
-\ \ (hb\ :\ Issued\ file\ b\ rb\ wb\ ob)\ :\\
-\ \ ra.\allowbreak{}book\ =\ rb.\allowbreak{}book\ \ensuremath{\land}\\
-\ \ \ \ ra.\allowbreak{}key\ =\ rb.\allowbreak{}key\ \ensuremath{\land}\\
-\ \ \ \ \ \ ra.\allowbreak{}mosvk\ =\ rb.\allowbreak{}mosvk\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ ra.\allowbreak{}vk\ =\ rb.\allowbreak{}vk\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ ra.\allowbreak{}vk.\allowbreak{}size\ =\ 32\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ witnessKey?\ wa\ =\ some\ ra.\allowbreak{}vk.\allowbreak{}data.\allowbreak{}toList\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ witnessKey?\ wb\ =\ some\ ra.\allowbreak{}vk.\allowbreak{}data.\allowbreak{}toList\ \ensuremath{\land}\\
+\end{leanbox}
+\begin{leanbox}{Collision}{Dsig.Compiler.VirtualMosaic}{Classical.choice, Quot.sound, propext}
+theorem\ Dsig.Compiler.VirtualMosaic.collision\_bound\ \{E\ :\ Type\}\ [LawfulField\ E]\ [DecidableEq\ E]\\
+\ \ (S\ :\ List\ E)\ (hs\ :\ S.Nodup)\ (l\ :\ Layout)\ (t\ :\ Tables)\\
+\ \ (p\ :\ Dsig.Compiler.SlabPiopSound.SlabPlan)\ (a\ :\ Nat\ \ensuremath{\to}\ Nat\ \ensuremath{\to}\ GF2\_64)\ :\\
+\ \ (List.filter\ (fun\ r\ \ensuremath{\mapsto}\ Router.holds\ (Collision\ l\ t\ p\ a\ r))\\
+\ \ \ \ \ \ \ \ \ \ (Twist.tuples\ S\ (l.colVars\ +\ l.instVars))).length\ *\\
+\ \ \ \ \ \ S.length\ \ensuremath{\leq}\\
+\ \ \ \ (l.colVars\ +\ l.instVars)\ *\ S.length\ \textasciicircum{}\ (l.colVars\ +\ l.instVars)
+\end{leanbox}
+\begin{leanbox}{Layout}{Dsig.Compiler.VirtualMosaic}{Classical.choice, Quot.sound, propext}
+theorem\ Dsig.Compiler.VirtualMosaic.virtualMosaic\_sat\_sound\ \{E\ :\ Type\}\ [LawfulField\ E]\\
+\ \ (l\ :\ Layout)\ (hl\ :\ l.Valid)\ (t\ :\ Tables)\ (c\ :\ Dsig.Compiler.SlabCircuit.SlabCircuit)\\
+\ \ (hw\ :\ c.WF)\ (hspace\ :\ 64\ *\ c.numWords\ \ensuremath{\leq}\ 2\ \textasciicircum{}\ l.colVars)\\
+\ \ (p\ :\ Dsig.Compiler.SlabPiopSound.SlabPlan)\ (hp\ :\ p.Lowers\ c)\ (a\ :\ Nat\ \ensuremath{\to}\ Nat\ \ensuremath{\to}\ GF2\_64)\\
+\ \ (pub\ :\ Nat\ \ensuremath{\to}\ List\ (BitVec\ 64))\\
+\ \ (hrows\ :\\
+\ \ \ \ \ensuremath{\forall}\ (j\ :\ Nat),{}\\
+\ \ \ \ \ \ j\ \textless{}\ 2\ \textasciicircum{}\ l.instVars\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ (pub\ j).length\ =\ c.pubIoWords.length\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ Dsig.Compiler.SlabPiopSound.SlabClaimsHold\ c\ p\ (pub\ j)\ (a\ j))\\
+\ \ (cols\ inst\ :\ List\ E)\ (hc\ :\ cols.length\ =\ l.colVars)\ (hi\ :\ inst.length\ =\ l.instVars)\\
+\ \ (v\ :\ Segment\ \ensuremath{\to}\ E)\ (hd\ :\ Discharged\ l\ t\ cols\ inst\ v)\\
+\ \ (hsplit\ :\\
+\ \ \ \ Twist.mle\ (fun\ j\ \ensuremath{\mapsto}\ Twist.mle\ (fun\ k\ \ensuremath{\mapsto}\ Twist.bitVal\ (rowBits\ p\ a\ j\ k))\ cols)\ inst\ =\\
+\ \ \ \ \ \ splitValue\ cols\ v\ l.segments)\\
+\ \ (good\ :\ \ensuremath{\neg}Collision\ l\ t\ p\ a\ (cols\ ++\ inst))\ (j\ :\ Nat)\ :\\
+\ \ j\ \textless{}\ 2\ \textasciicircum{}\ l.instVars\ \ensuremath{\to}\ c.Sat\ (pub\ j)\ (witness\ l\ t\ j)
+\end{leanbox}
+\begin{leanbox}{Register}{SolanaLift.Cfg.ReceiverPorts}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Cfg.checkCfgKey\_emitted\ \{k\ :\ Codec.Key\}\ \{elf\ :\ ByteArray\}\\
+\ \ (h\ :\ checkCfgKey\ k\ elf\ =\ true)\ :\\
+\ \ buildKey\ elf\ =\ Except.ok\ k.encode\ \ensuremath{\land}\ k.elf\ =\ elf\ \ensuremath{\land}\ k.encode.isEmpty\ =\ false
+\end{leanbox}
+\begin{leanbox}{Schedule}{SolanaLift.Cfg.Superblock}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Cfg.runCfg\_eq\ (book\ :\ SbpfCfgBook)\ (sys\ :\ Trjitt.Sbpf.SyscallHandler)\ (n\ :\ Nat)\\
+\ \ (s\ :\ Trjitt.Sbpf.VmState)\ (rows\ :\ List\ Row)\ :\\
+\ \ runCfg\ book\ sys\ n\ s\ rows\ =\ Trjitt.Sbpf.runFuel\ book.program\ sys\ n\ s
+\end{leanbox}
+\begin{leanbox}{Cross}{SolanaLift.Cfg.Handover}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Cfg.cross\_sound\ \{P\ :\ Trjitt.Sbpf.VerifiedProgram\}\\
+\ \ \{L\ :\ Trjitt.Decompile.Kind.Lims\}\ \{S\ :\ Trjitt.Decompile.Kind.CallSpec\}\\
+\ \ \{sys\ :\ Trjitt.Sbpf.SyscallHandler\}\ (hS\ :\ Trjitt.Decompile.Kind.Obeys\ sys\ S)\\
+\ \ \{G\ :\ Trjitt.Decompile.Kind.HGraph\}\ \{A\ :\ Array\ Trjitt.Decompile.Kind.KSt\}\ \{B\ :\ Nat\}\\
+\ \ (hc\ :\ Trjitt.Decompile.Kind.FollowsH\ P\ L\ S\ G\ A\ B)\ \{p\ :\ Trjitt.Sbpf.VmState\}\\
+\ \ (hp\ :\ Trjitt.Decompile.Kind.Starts\ P\ L\ p)\ \{f\ n\ :\ Nat\}\ (hf\ :\ f\ *\ B\ \textless{}\ 2\ \textasciicircum{}\ 62)\\
+\ \ (hu\ :\ 0\ \ensuremath{\leq}\ p.cu.toInt)\ \{hs\ :\ Trjitt.Decompile.Kind.HandoverState\}\\
+\ \ (h\ :\\
+\ \ \ \ Trjitt.Decompile.Kind.hrun\ P.version\ sys\ G\ f\ n\ 0\ \#[p.regs[2]!,{}\ p.cu.toUInt64]\ p.mem\\
+\ \ \ \ \ \ \ \ p.returnData\ p.returnProgramId\ =\\
+\ \ \ \ \ \ some\ (Trjitt.Decompile.Kind.HOutcome.handover\ hs))\ :\\
+\ \ \ensuremath{\exists}\ c\ leg,{}\\
+\ \ \ \ c.val.fst\ =\ p\ \ensuremath{\land}\\
+\ \ \ \ \ \ c.val.snd.snd\ =\ hs\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ continuation\ c.val.snd.fst\ =\ (hs.pc,{}\ 0,{}\ hs.regs,{}\ hs.units.toInt64)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ c.val.snd.fst.mem\ =\ hs.mem\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ c.val.snd.fst.returnData\ =\ hs.returnData\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ c.val.snd.fst.returnProgramId\ =\ hs.returnProgramId\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (e\ :\ Nat),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Trjitt.Sbpf.runFuel\ P\ sys\ (leg.fst.val\ +\ e)\ p\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Trjitt.Sbpf.runFuel\ P\ sys\ e\ c.val.snd.fst
+\end{leanbox}
+\begin{leanbox}{Target}{SolanaLift.Refine.Step}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Refine.callx\_target\ \{prog\ :\ Trjitt.Sbpf.VerifiedProgram\}\ \{p\ :\ Svm.Program\}\\
+\ \ (hp\ :\ ProgRel\ prog\ p)\ \{v\ :\ UInt64\}\ (hge\ :\ \ensuremath{\neg}v\ \textless{}\ prog.cfg.textVaddr)\\
+\ \ (hlt\ :\ \ensuremath{\neg}(v\ -{}\ prog.cfg.textVaddr).toNat\ /\ 8\ \ensuremath{\geq}\ prog.numSlots)\ :\\
+\ \ \ensuremath{\neg}((v\ \textgreater{}\textgreater{}\textgreater{}\ 32).toNat\ \ensuremath{\neq}\ 1\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ ((v\ \&\&\&\ 4294967295)\ -{}\ UInt64.ofNat\ p.textOff).toNat\ /\ 8\ \ensuremath{\geq}\ p.text.size)\ \ensuremath{\land}\\
+\ \ \ \ ((v\ \&\&\&\ 4294967295)\ -{}\ UInt64.ofNat\ p.textOff).toNat\ /\ 8\ =\\
+\ \ \ \ \ \ (v\ -{}\ prog.cfg.textVaddr).toNat\ /\ 8
+\end{leanbox}
+\begin{leanbox}{Span}{SolanaLift.Cfg.ReceiverMemory}{propext}
+theorem\ SolanaLift.Cfg.Receiver.spanTape\_eq\ (base\ :\ BitVec\ 64)\ (n\ src\ time\ gap\ rd\ wr\ :\ Nat)\\
+\ \ (fill\ :\ Bool)\ (w\ :\ Nat\ \ensuremath{\to}\ BitVec\ 64)\ :\\
+\ \ spanTape\ (SolanaLift.Cfg.span\ base\ n\ src\ time\ gap\ rd\ wr\ fill)\ w\ =\\
+\ \ \ \ List.map\\
+\ \ \ \ \ \ (fun\ i\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ (\{\ toBitVec\ :=\ base\ +\ BitVec.ofNat\ 64\ (i\ \textless{}\textless{}\textless{}\ 3)\ \},{}\ \{\ toBitVec\ :=\ w\ (rd\ +\ i)\ \},{}\\
+\ \ \ \ \ \ \ \ \ \ \{\ toBitVec\ :=\ if\ fill\ =\ true\ then\ w\ wr\ else\ w\ (wr\ +\ i)\ \}))\\
+\ \ \ \ \ \ (List.range\ n)
+\end{leanbox}
+\begin{leanbox}{Reads}{SolanaLift.Cfg.ReceiverMemory}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Cfg.Receiver.MemoryOK.span\_reads\\
+\ \ \{accounts\ :\ Array\ SolanaLift.Cfg.Codec.Account\}\ \{ops\ :\ SolanaLift.Cfg.Receiver.Tape\}\\
+\ \ (h\ :\ SolanaLift.Cfg.Receiver.MemoryOK\ accounts\ ops)\\
+\ \ (pre\ rest\ :\ SolanaLift.Cfg.Receiver.Tape)\ (base\ :\ BitVec\ 64)\\
+\ \ (n\ src\ time\ gap\ rd\ wr\ :\ Nat)\ (fill\ :\ Bool)\ (w\ :\ Nat\ \ensuremath{\to}\ BitVec\ 64)\\
+\ \ (e\ :\\
+\ \ \ \ ops\ =\\
+\ \ \ \ \ \ pre\ ++\\
+\ \ \ \ \ \ \ \ \ \ SolanaLift.Cfg.Receiver.spanTape\\
+\ \ \ \ \ \ \ \ \ \ \ \ (SolanaLift.Cfg.span\ base\ n\ src\ time\ gap\ rd\ wr\ fill)\ w\ ++\\
+\ \ \ \ \ \ \ \ rest)\ :\\
+\ \ MemTwist.Reads\ (SolanaLift.Cfg.Receiver.initial\ accounts)\\
+\ \ \ \ (SolanaLift.Cfg.Receiver.twist\ pre)\\
+\ \ \ \ (SolanaLift.Cfg.Receiver.twist\\
+\ \ \ \ \ \ (List.map\\
+\ \ \ \ \ \ \ \ (fun\ i\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ (\{\ toBitVec\ :=\ base\ +\ BitVec.ofNat\ 64\ (i\ \textless{}\textless{}\textless{}\ 3)\ \},{}\ \{\ toBitVec\ :=\ w\ (rd\ +\ i)\ \},{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \{\ toBitVec\ :=\ if\ fill\ =\ true\ then\ w\ wr\ else\ w\ (wr\ +\ i)\ \}))\\
+\ \ \ \ \ \ \ \ (List.range\ n)))
+\end{leanbox}
+\begin{leanbox}{Bytes}{SolanaLift.Cfg.ReceiverMemory}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Cfg.Receiver.MemoryOK.bytes\ \{accounts\ :\ Array\ SolanaLift.Cfg.Codec.Account\}\\
+\ \ \{ops\ :\ SolanaLift.Cfg.Receiver.Tape\}\ (h\ :\ SolanaLift.Cfg.Receiver.MemoryOK\ accounts\ ops)\\
+\ \ (a\ :\ SolanaLift.Cfg.Codec.Account)\ (ha\ :\ a\ \ensuremath{\in}\ accounts.toList)\ (i\ :\ Nat)\\
+\ \ (hi\ :\ i\ \textless{}\ a.before.size)\ :\\
+\ \ SolanaLift.Cfg.Receiver.ramByte\ (SolanaLift.Cfg.Receiver.initial\ accounts)\\
+\ \ \ \ \ \ \ \ (a.va.toNat\ +\ i)\ =\\
+\ \ \ \ \ \ a.before.get!\ i\ \ensuremath{\land}\\
+\ \ \ \ SolanaLift.Cfg.Receiver.ramByte\\
+\ \ \ \ \ \ \ \ (MemTwist.val\ (SolanaLift.Cfg.Receiver.initial\ accounts)\\
+\ \ \ \ \ \ \ \ \ \ (SolanaLift.Cfg.Receiver.twist\ ops))\\
+\ \ \ \ \ \ \ \ (a.va.toNat\ +\ i)\ =\\
+\ \ \ \ \ \ a.after.get!\ i
+\end{leanbox}
+\begin{leanbox}{Mapped}{SolanaLift.Cfg.Sound}{Classical.choice, Quot.sound, propext}
+theorem\ SolanaLift.Cfg.sbpfCfg\_receiver\_refines\_svm\ \{j\ :\ Receiver.Job\}\ \{elf\ :\ ByteArray\}\\
+\ \ \{k\ :\ Codec.Key\}\ \{w\ :\ Codec.Witness\}\ \{t\ :\ Receiver.Table\}\\
+\ \ (key\ :\ checkCfgKey\ k\ elf\ =\ true)\ (mapped\ :\ SolanaLift.Path.Mapped\ j.env.features)\\
+\ \ (load\ :\ Svm.Elf.load\ (Svm.Elf.configFor\ j.env.features\ false)\ elf\ =\ Except.ok\ j.loaded)\\
+\ \ (valid\ :\ j.loaded.valid\ j.env.features\ false\ =\ true)\\
+\ \ (ser\ :\\
+\ \ \ \ Svm.serializeParameters\ (Svm.SerializeCfg.ofFeatures\ j.env.features)\ j.txn\ j.ix\\
+\ \ \ \ \ \ \ \ false\ =\\
+\ \ \ \ \ \ Except.ok\ j.sr)\\
+\ \ (accepted\ :\ Receiver.receive\ j\ k\ w\ =\ some\ t)\ :\\
+\ \ \ensuremath{\exists}\ xs\ z,{}\\
+\ \ \ \ Execution\ j\ k\ w\ t\ xs\ z\ \ensuremath{\land}\\
+\ \ \ \ \ \ Svm.bpfExecute\ j.invoke\ j.env\ j.txn\ j.ix\ j.cu\ j.ready\ false\ =\\
+\ \ \ \ \ \ \ \ \ \ Svm.bpfReturn\ (Svm.SerializeCfg.ofFeatures\ j.env.features)\ j.sr\ z.ctx.txn\ j.ix\\
+\ \ \ \ \ \ \ \ \ \ \ \ false\ z.observe\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ z.observe.getReg\ 0\ =\ w.exitCode\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ z.observe.cu\ +\ w.used.toNat\ =\ w.budget.toNat\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ Receiver.Image\ w\ true\ z.observe.mem
+\end{leanbox}
+\begin{leanbox}{Path}{RvLift.Cfg.Sound}{Classical.choice, Quot.sound, propext}
+theorem\ RvLift.Cfg.cfgKey\_path\_independent\ \{file\ a\ b\ wa\ wb\ oa\ ob\ :\ ByteArray\}\\
+\ \ \{ra\ rb\ :\ Registration\}\ (ha\ :\ Issued\ file\ a\ ra\ wa\ oa)\ (hb\ :\ Issued\ file\ b\ rb\ wb\ ob)\ :\\
+\ \ ra.book\ =\ rb.book\ \ensuremath{\land}\\
+\ \ \ \ ra.key\ =\ rb.key\ \ensuremath{\land}\\
+\ \ \ \ \ \ ra.mosvk\ =\ rb.mosvk\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ ra.vk\ =\ rb.vk\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ ra.vk.size\ =\ 32\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ witnessKey?\ wa\ =\ some\ ra.vk.data.toList\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ witnessKey?\ wb\ =\ some\ ra.vk.data.toList\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ witnessKey?\ wa\ =\ witnessKey?\ wb\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Halts\ ra.\allowbreak{}book.\allowbreak{}elf\ a.\allowbreak{}data.\allowbreak{}toList\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ oa.\allowbreak{}data.\allowbreak{}toList\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Halts\ ra.\allowbreak{}book.\allowbreak{}elf\ b.\allowbreak{}data.\allowbreak{}toList\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ob.\allowbreak{}data.\allowbreak{}toList
-\end{leanbox}}
-% theorem Frames RvLift.Cfg.Sound RvLift.Cfg.cfgCircuit_halts_sound [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanFrames}{\begin{leanbox}\typeout{MosaicBox-Frames}
-theorem\ RvLift.\allowbreak{}Cfg.\allowbreak{}cfgCircuit\_halts\_sound\ \{e\ :\ RvLift.\allowbreak{}Elf\}\\
-\ \ \{book\ :\ CfgBook\}\ \{input\ output\ :\ List\ UInt8\}\\
-\ \ \{frames\ :\ List\ (Nat\ \ensuremath{\times}\ Array\ RvLift.\allowbreak{}Isa.\allowbreak{}Word)\}\\
-\ \ (hOk\ :\ book\ =\ partitionElf\ e\ \ensuremath{\land}\ e.\allowbreak{}imageOk\ =\ true)\\
-\ \ (hSat\ :\ CfgProofValid\ book\ input\ output\ frames)\ :\\
-\ \ Halts\ book.\allowbreak{}elf\ input\ output
-\end{leanbox}}
-% theorem Straddle RvLift.Cfg.ByteMem RvLift.Cfg.tooth_unaligned_single_cell_truncates_straddle [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanStraddle}{\begin{leanbox}\typeout{MosaicBox-Straddle}
-theorem\ RvLift.\allowbreak{}Cfg.\allowbreak{}tooth\_unaligned\_single\_cell\_truncates\_straddle\ :\\
-\ \ have\ M0\ :=\ fun\ x\ \ensuremath{\mapsto}\ 0\#8;\\
-\ \ have\ addr\ :=\ 4102\#64;\\
-\ \ have\ val\ :=\ 3735928559\#64;\\
-\ \ have\ singleCell\ :=\\
-\ \ \ \ M0.\allowbreak{}write64\ (alignBase\ addr)\\
-\ \ \ \ \ \ (mergeLo\ (M0.\allowbreak{}read64\ (alignBase\ addr))\ val\\
-\ \ \ \ \ \ \ \ (byteOff\ addr)\ 4);\\
-\ \ singleCell.\allowbreak{}read32\ addr\ \ensuremath{\neq}\\
-\ \ \ \ (RvLift.\allowbreak{}Isa.\allowbreak{}SWidth.\allowbreak{}sw.\allowbreak{}store\ M0\ addr\ val).\allowbreak{}read32\\
-\ \ \ \ \ \ addr
-\end{leanbox}}
-% theorem Pocket SolanaLift.Cfg.PocketMem SolanaLift.Cfg.Pocket.no_alias [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanPocket}{\begin{leanbox}\typeout{MosaicBox-Pocket}
-theorem\ SolanaLift.\allowbreak{}Cfg.\allowbreak{}Pocket.\allowbreak{}no\_alias\\
-\ \ \{r\ :\ Trjitt.\allowbreak{}Sbpf.\allowbreak{}MemRegion\}\\
-\ \ (hr\ :\ r.\allowbreak{}vaddr\ =\ 8589934592)\\
-\ \ (hs\ :\ r.\allowbreak{}data.\allowbreak{}size\ \ensuremath{\le}\ 2\ \textasciicircum{}\ 32)\ \{a\ :\ UInt64\}\\
-\ \ (ha\ :\ tag\ a\ =\ 3\ \ensuremath{\lor}\ tag\ a\ =\ 4)\\
-\ \ (w\ :\ Trjitt.\allowbreak{}Sbpf.\allowbreak{}MemWidth)\ :\\
-\ \ r.\allowbreak{}offsetOf\ a\ w.\allowbreak{}bytes\ =\ none
-\end{leanbox}}
-% theorem Meter SolanaLift.Cfg.Meter SolanaLift.Cfg.potential_tree [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanMeter}{\begin{leanbox}\typeout{MosaicBox-Meter}
-theorem\ SolanaLift.\allowbreak{}Cfg.\allowbreak{}potential\_tree\\
-\ \ \{p\ :\ Trjitt.\allowbreak{}Sbpf.\allowbreak{}VerifiedProgram\}\ \{pc\ :\ Nat\}\\
-\ \ \{i\ :\ Trjitt.\allowbreak{}Sbpf.\allowbreak{}Insn\}\\
-\ \ (hi\ :\ p.\allowbreak{}insns[pc]?\ =\ some\ (some\ i))\\
-\ \ (h\ :\ barrier\ i\ =\ false)\\
-\ \ (ht\ :\ i.\allowbreak{}isBlockTerminator\ =\ false)\ (n\ :\ Nat)\ :\\
-\ \ SkewMeter.\allowbreak{}chord\ (potential\ p\ pc\ (n\ +\ 1))\\
-\ \ \ \ \ \ (potential\ p\ (pc\ +\ i.\allowbreak{}slots)\ n)\ =\\
-\ \ \ \ 0
-\end{leanbox}}
-% theorem Budget Dsig.ConcreteSecurity.DagPcdQromUnionBound Dsig.ConcreteSecurity.DagPcdQromUnionBound.dag_pcd_1m_nodes_qrom148_error_sum_le [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanBudget}{\begin{leanbox}\typeout{MosaicBox-Budget}
-theorem\ Dsig.\allowbreak{}ConcreteSecurity.\allowbreak{}DagPcdQromUnionBound.\allowbreak{}dag\_pcd\_1m\_nodes\_qrom148\_error\_sum\_le\\
-\ \ (cone\ :\ DagPcdCone)\\
-\ \ (hsize\ :\ cone.\allowbreak{}nodes.\allowbreak{}length\ \ensuremath{\le}\ 2\ \textasciicircum{}\ 20)\\
-\ \ (hnodes\ :\\
-\ \ \ \ \ensuremath{\forall}\ (v\ :\ DagPcdNodeSpec),\\
-\ \ \ \ \ \ v\ \ensuremath{\in}\ cone.\allowbreak{}nodes\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ v.\allowbreak{}challengeRounds\ \ensuremath{\le}\ 256\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ v.\allowbreak{}rbrErr\ \ensuremath{\le}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ Dsig.\allowbreak{}ConcreteSecurity.\allowbreak{}Frac.\allowbreak{}twoNeg\ 285\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ v.\allowbreak{}gf320FoldDeg\ \ensuremath{\le}\ 2\ \textasciicircum{}\ 20)\ :\\
-\ \ cone.\allowbreak{}treeError\ \ensuremath{\le}\\
-\ \ \ \ Dsig.\allowbreak{}ConcreteSecurity.\allowbreak{}Frac.\allowbreak{}twoNeg\ 128
-\end{leanbox}}
-% theorem Tight Dsig.ConcreteSecurity.DagPcdQromUnionBound Dsig.ConcreteSecurity.DagPcdQromUnionBound.qrom148_row20_meets_and_tight [Classical.choice,propext]
-\newcommand{\LeanTight}{\begin{leanbox}\typeout{MosaicBox-Tight}
-theorem\ Dsig.\allowbreak{}ConcreteSecurity.\allowbreak{}DagPcdQromUnionBound.\allowbreak{}qrom148\_row20\_meets\_and\_tight\ :\\
-\ \ rowMeetsQromHeadroom\ qrom148Row20\ 20\ =\ true\ \ensuremath{\land}\\
-\ \ \ \ rowMeetsQromHeadroom\\
-\ \ \ \ \ \ \ \ \ \ (have\ \_\_src\ :=\ qrom148Row20;\\
-\ \ \ \ \ \ \ \ \ \ \{\ bitVars\ :=\ \_\_src.\allowbreak{}bitVars,\\
-\ \ \ \ \ \ \ \ \ \ \ \ target\ :=\ \_\_src.\allowbreak{}target,\\
-\ \ \ \ \ \ \ \ \ \ \ \ logInvRate\ :=\ \_\_src.\allowbreak{}logInvRate,\\
-\ \ \ \ \ \ \ \ \ \ \ \ folds\ :=\ \_\_src.\allowbreak{}folds,\\
-\ \ \ \ \ \ \ \ \ \ \ \ finalVars\ :=\ \_\_src.\allowbreak{}finalVars,\\
-\ \ \ \ \ \ \ \ \ \ \ \ powBits\ :=\ \_\_src.\allowbreak{}powBits,\\
-\ \ \ \ \ \ \ \ \ \ \ \ agreement\ :=\ \_\_src.\allowbreak{}agreement,\\
-\ \ \ \ \ \ \ \ \ \ \ \ mcaM\ :=\ \_\_src.\allowbreak{}mcaM,\ mcaD\ :=\ \_\_src.\allowbreak{}mcaD,\\
-\ \ \ \ \ \ \ \ \ \ \ \ queries\ :=\ 189\ \})\\
-\ \ \ \ \ \ \ \ \ \ 20\ =\\
-\ \ \ \ \ \ \ \ false\ \ensuremath{\land}\\
-\ \ \ \ \ \ qromEnvelopeAt\ 64\ qrom148Row20.\allowbreak{}challengeRounds\\
-\ \ \ \ \ \ \ \ \ \ \ \ 384\ qrom148Row20.\allowbreak{}rbr\ +\\
-\ \ \ \ \ \ \ \ \ \ \{\ num\ :=\ 2\ \textasciicircum{}\ 20,\ den\ :=\ 2\ \textasciicircum{}\ 320,\ pos\ :=\ \ensuremath{\cdots}\ \}\ \ensuremath{\le}\\
-\ \ \ \ \ \ \ \ Dsig.\allowbreak{}ConcreteSecurity.\allowbreak{}Frac.\allowbreak{}twoNeg\ 148
-\end{leanbox}}
-% theorem Miss Dsig.ConcreteSecurity.DagPcdQromUnionBound Dsig.ConcreteSecurity.DagPcdQromUnionBound.tooth_rbr_284_misses_qrom148 []
-\newcommand{\LeanMiss}{\begin{leanbox}\typeout{MosaicBox-Miss}
-theorem\ Dsig.\allowbreak{}ConcreteSecurity.\allowbreak{}DagPcdQromUnionBound.\allowbreak{}tooth\_rbr\_284\_misses\_qrom148\ :\\
-\ \ \ensuremath{\neg}qromEnvelopeAt\ 64\ 26\ 384\\
-\ \ \ \ \ \ \ \ (Dsig.\allowbreak{}ConcreteSecurity.\allowbreak{}Frac.\allowbreak{}twoNeg\ 284)\ \ensuremath{\le}\\
-\ \ \ \ \ \ Dsig.\allowbreak{}ConcreteSecurity.\allowbreak{}Frac.\allowbreak{}twoNeg\ 148
-\end{leanbox}}
-% theorem Stride Dsig.Cost.Circuit Dsig.Cost.Circuit.le_stride [Classical.choice,Quot.sound,propext]
-\newcommand{\LeanStride}{\begin{leanbox}\typeout{MosaicBox-Stride}
-theorem\ Dsig.\allowbreak{}Cost.\allowbreak{}Circuit.\allowbreak{}le\_stride\ (n\ :\ Nat)\ :\ n\ \ensuremath{\le}\ stride\ n
-\end{leanbox}}
-% end of compiled signatures
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Halts\ ra.book.elf\ a.data.toList\ oa.data.toList\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Halts\ ra.book.elf\ b.data.toList\ ob.data.toList
+\end{leanbox}
+\begin{leanbox}{Block}{RvLift.Cfg.RegionSound}{Classical.choice, Quot.sound, propext}
+theorem\ RvLift.Cfg.superblock\_compile\_sound\ \{e\ :\ RvLift.Elf\}\ \{b\ :\ Superblock\}\\
+\ \ \{memOps\ :\ List\ RvLift.Arx.PW\}\ \{v\ :\ Nat\ \ensuremath{\to}\ RvLift.Isa.Word\}\ \{s\ :\ RvLift.Isa.State\}\\
+\ \ (he\ :\ e.imageOk\ =\ true)\ (hb\ :\ b\ \ensuremath{\in}\ (blocksOf\ e.entry.toBitVec\ (textOf\ e)).toList)\\
+\ \ (hrun\ :\ RvLift.Arx.PortRun\ e.portKey\ e.imageByte\ memOps)\\
+\ \ (hsat\ :\ b.compile.circuit.Sat\ []\ v)\ (hen\ :\ v\ Gate.en\ =\ 1\#64)\\
+\ \ (hRom\ :\ RomPortsOk\ e\ v\ b.compile.rom.toList)\\
+\ \ (hMem\ :\ MemPortsOk\ memOps\ v\ b.compile.mem.toList)\\
+\ \ (hc\_le\ :\ BitVec.toNat\ (v\ 34)\ \ensuremath{\leq}\ memOps.length)\\
+\ \ (hs\_run\ :\ s.status\ =\ RvLift.Isa.Status.running)\ (hs\_pc\ :\ s.pc\ =\ v\ 1)\\
+\ \ (hs\_regs\ :\ \ensuremath{\forall}\ (r\ :\ RvLift.Isa.Reg),{}\ r\ \ensuremath{\neq}\ 0\ \ensuremath{\to}\ s.reg\ r\ =\ v\ (Gate.reg\ \ensuremath{\uparrow}r))\\
+\ \ (hs\_mem\ :\\
+\ \ \ \ s.mem\ =\ RvLift.Arx.portMem\ e.imageByte\ (List.take\ (BitVec.toNat\ (v\ 34))\ memOps))\ :\\
+\ \ v\ 37\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ v\ 39\ =\ 1\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ v\ 78\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ v\ 79\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ v\ 80\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 72)\ =\ BitVec.toNat\ (v\ 33)\ +\ 1\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 73)\ \ensuremath{\leq}\ memOps.length\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 74)\ =\ BitVec.toNat\ (v\ 35)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 75)\ =\ BitVec.toNat\ (v\ 36)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 76\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 77\ =\ v\ 38\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ kSteps\ s'{},{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 1\ \ensuremath{\leq}\ kSteps\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (k\ensuremath{{}_0}\ :\ Nat),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Isa.runFrom\ kSteps\ k\ensuremath{{}_0}\ s\ =\ (k\ensuremath{{}_0}\ +\ kSteps,{}\ s'{}))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s'{}.status\ =\ RvLift.Isa.Status.running\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s'{}.pc\ =\ v\ 40\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (r\ :\ RvLift.Isa.Reg),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ \ensuremath{\neq}\ 0\ \ensuremath{\to}\ s'{}.reg\ r\ =\ v\ (40\ +\ \ensuremath{\uparrow}r))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s'{}.mem\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 73))\ memOps)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s'{}.input\ =\ s.input\ \ensuremath{\land}\ s'{}.output\ =\ s.output
+\end{leanbox}
+\begin{leanbox}{Fallback}{RvLift.Cfg.FallbackSound}{Classical.choice, Quot.sound, propext}
+theorem\ RvLift.Cfg.r\_step\_sound\ \{e\ :\ RvLift.Elf\}\ \{book\ :\ CfgBook\}\\
+\ \ \{input\ output\ padding\ :\ List\ UInt8\}\ \{memOps\ :\ List\ RvLift.Arx.PW\}\\
+\ \ \{v\ :\ Nat\ \ensuremath{\to}\ RvLift.Isa.Word\}\ (he\ :\ e.imageOk\ =\ true)\\
+\ \ (hbook\ :\ book.elf\ =\ e\ \ensuremath{\land}\ book.text\ =\ textOf\ e)\\
+\ \ (hrun\ :\ RvLift.Arx.PortRun\ e.portKey\ e.imageByte\ memOps)\\
+\ \ (hsat\ :\ R\_step.circuit.Sat\ []\ v)\ (hen\ :\ v\ Gate.en\ =\ 1\#64)\\
+\ \ (hText\ :\ TextPortsOk\ book\ v\ R\_step.text.toList)\\
+\ \ (hRom\ :\ RomPortsOk\ e\ v\ R\_step.rom.toList)\ (hMem\ :\ MemPortsOk\ memOps\ v\ R\_step.mem.toList)\\
+\ \ (hIn\ :\ InPortsOk\ (input\ ++\ padding)\ v\ R\_step.ins.toList)\\
+\ \ (hOut\ :\ OutPortsOk\ output\ v\ R\_step.outs.toList)\\
+\ \ (hc\_le\ :\ BitVec.toNat\ (v\ 34)\ \ensuremath{\leq}\ memOps.length)\\
+\ \ (hin\_len\ :\ BitVec.toNat\ (v\ 38)\ =\ input.length)\ :\\
+\ \ BitVec.toNat\ (v\ 72)\ =\ BitVec.toNat\ (v\ 33)\ +\ 1\ \ensuremath{\land}\\
+\ \ \ \ BitVec.toNat\ (v\ 73)\ \ensuremath{\leq}\ memOps.length\ \ensuremath{\land}\\
+\ \ \ \ \ \ v\ 77\ =\ v\ 38\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ v\ 78\ =\ v\ 80\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ t,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ t\ \ensuremath{\in}\ textOf\ e\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ t.pc\ =\ v\ 1\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((t.ins\ \ensuremath{\neq}\ RvLift.Isa.Instr.ecall\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 37\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 39\ =\ 1\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 80\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 76\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 74)\ =\ BitVec.toNat\ (v\ 35)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 75)\ =\ BitVec.toNat\ (v\ 36)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (s\ :\ RvLift.Isa.State),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.status\ =\ RvLift.Isa.Status.running\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.pc\ =\ v\ 1\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (r\ :\ RvLift.Isa.Reg),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ \ensuremath{\neq}\ 0\ \ensuremath{\to}\ s.reg\ r\ =\ v\ (Gate.reg\ \ensuremath{\uparrow}r))\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.mem\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 34))\ memOps)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (RvLift.Isa.step\ s).status\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Isa.Status.running\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (RvLift.Isa.step\ s).pc\ =\ v\ 40\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (r\ :\ RvLift.Isa.Reg),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ \ensuremath{\neq}\ 0\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (RvLift.Isa.step\ s).reg\ r\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ (40\ +\ \ensuremath{\uparrow}r))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (RvLift.Isa.step\ s).mem\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 73))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ memOps)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (RvLift.Isa.step\ s).input\ =\ s.input\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (RvLift.Isa.step\ s).output\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.output)\ \ensuremath{\lor}
+\end{leanbox}
+\begin{leanbox}{}{RvLift.Cfg.FallbackSound}{continued}
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.ins\ =\ RvLift.Isa.Instr.ecall\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.len\ =\ 4\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((v\ (Gate.reg\ 17)\ =\ RvLift.Isa.ABI.callExit\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 37\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 80\ =\ 1\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 39\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 79\ =\ v\ (Gate.reg\ 10)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 73)\ =\ BitVec.toNat\ (v\ 34)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 74)\ =\ BitVec.toNat\ (v\ 35)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 75)\ =\ BitVec.toNat\ (v\ 36)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (s\ :\ RvLift.Isa.State),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.status\ =\ RvLift.Isa.Status.running\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.pc\ =\ v\ 1\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (r\ :\ RvLift.Isa.Reg),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ \ensuremath{\neq}\ 0\ \ensuremath{\to}\ s.reg\ r\ =\ v\ (Gate.reg\ \ensuremath{\uparrow}r))\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.mem\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 34))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ memOps)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Isa.step\ s\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{\ pc\ :=\ s.pc,{}\ x\ :=\ s.x,{}\ mem\ :=\ s.mem,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ input\ :=\ s.input,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ output\ :=\ s.output,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ status\ :=\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Isa.Status.halted\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (v\ (Gate.reg\ 10))\ \})\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (v\ (Gate.reg\ 17)\ =\ RvLift.Isa.ABI.callMarker\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 37\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 80\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 39\ =\ 1\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 76\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 73)\ =\ BitVec.toNat\ (v\ 34)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 74)\ =\ BitVec.toNat\ (v\ 35)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 75)\ =\ BitVec.toNat\ (v\ 36)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 40\ =\ v\ 1\ +\ 4\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (r\ :\ RvLift.Isa.Reg),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ \ensuremath{\neq}\ 0\ \ensuremath{\to}\ v\ (40\ +\ \ensuremath{\uparrow}r)\ =\ v\ (Gate.reg\ \ensuremath{\uparrow}r))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (s\ :\ RvLift.Isa.State),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.status\ =\ RvLift.Isa.Status.running\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.pc\ =\ v\ 1\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (r\ :\ RvLift.Isa.Reg),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ \ensuremath{\neq}\ 0\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.reg\ r\ =\ v\ (Gate.reg\ \ensuremath{\uparrow}r))\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.mem\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (BitVec.toNat\ (v\ 34))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ memOps)\ \ensuremath{\to}
+\end{leanbox}
+\begin{leanbox}{}{RvLift.Cfg.FallbackSound}{continued}
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Isa.step\ s\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{\ pc\ :=\ v\ 1\ +\ 4\#64,{}\ x\ :=\ s.x,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ mem\ :=\ s.mem,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ input\ :=\ s.input,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ output\ :=\ s.output,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ status\ :=\ s.status\ \})\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (v\ (Gate.reg\ 17)\ =\ RvLift.Isa.ABI.callWrite\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ (Gate.reg\ 10)\ =\ 1\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 80\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 39\ =\ 1\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 74)\ =\ BitVec.toNat\ (v\ 35)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 73))\ memOps)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 34))\ memOps)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (r\ :\ RvLift.Isa.Reg),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ \ensuremath{\neq}\ 0\ \ensuremath{\to}\ v\ (40\ +\ \ensuremath{\uparrow}r)\ =\ v\ (Gate.reg\ \ensuremath{\uparrow}r))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ if\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 37)\ \textless{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ (Gate.reg\ 12))\ then\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 75)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 36)\ +\ 1\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\exists}\ b,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ output[BitVec.toNat\ (v\ 36)]?\ =\ some\ b\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b.toBitVec\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 34))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ memOps)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (v\ (Gate.reg\ 11)\ +\ v\ 37))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ if\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 37)\ +\ 1\ \textless{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ (Gate.reg\ 12))\ then\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 40\ =\ v\ 1\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 76)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 37)\ +\ 1\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 76\ =\ v\ 37\ +\ 1\#64\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ else\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 37)\ +\ 1\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ (Gate.reg\ 12))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 40\ =\ v\ 1\ +\ 4\#64\ \ensuremath{\land}\ v\ 76\ =\ 0\#64\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ else\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 75)\ =\ BitVec.toNat\ (v\ 36)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 40\ =\ v\ 1\ +\ 4\#64\ \ensuremath{\land}\ v\ 76\ =\ 0\#64)\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ (Gate.reg\ 17)\ =\ RvLift.Isa.ABI.callRead\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ (Gate.reg\ 10)\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 80\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 39\ =\ 1\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 75)\ =\ BitVec.toNat\ (v\ 36)\ \ensuremath{\land}
+\end{leanbox}
+\begin{leanbox}{}{RvLift.Cfg.FallbackSound}{continued}
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (r\ :\ RvLift.Isa.Reg),{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ \ensuremath{\neq}\ 0\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r\ \ensuremath{\neq}\ RvLift.Isa.ABI.regA0\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ (40\ +\ \ensuremath{\uparrow}r)\ =\ v\ (Gate.reg\ \ensuremath{\uparrow}r))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ if\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 37)\ \textless{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ (Gate.reg\ 12))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 35)\ \textless{}\ input.length\ then\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 74)\ =\ BitVec.toNat\ (v\ 35)\ +\ 1\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\exists}\ b,{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ input[BitVec.toNat\ (v\ 35)]?\ =\ some\ b\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 73))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ memOps)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 34))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ memOps)).write8\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (v\ (Gate.reg\ 11)\ +\ v\ 37)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b.toBitVec)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ if\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 37)\ +\ 1\ \textless{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ (Gate.reg\ 12))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 35)\ +\ 1\ \textless{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ input.length\ then\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 40\ =\ v\ 1\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 76)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 37)\ +\ 1\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 76\ =\ v\ 37\ +\ 1\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ (40\ +\ 10)\ =\ 0\#64\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ else\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 40\ =\ v\ 1\ +\ 4\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 76\ =\ 0\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ (40\ +\ 10)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.ofNat\ 64\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (BitVec.toNat\ (v\ 37)\ +\ 1)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ else\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\ (v\ 74)\ =\ BitVec.toNat\ (v\ 35)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 73))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ memOps)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.take\ (BitVec.toNat\ (v\ 34))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ memOps)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 40\ =\ v\ 1\ +\ 4\#64\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ 76\ =\ 0\#64\ \ensuremath{\land}\ v\ (40\ +\ 10)\ =\ v\ 37))
+\end{leanbox}
+\begin{leanbox}{Load}{RvLift.Cfg.ByteMem}{Classical.choice, Quot.sound, propext}
+theorem\ RvLift.Cfg.byteLoad\_sound\ \{e\ :\ RvLift.Elf\}\ \{pre\ ops\ensuremath{{}_0}\ ops\ensuremath{{}_1}\ :\ List\ RvLift.Arx.PW\}\\
+\ \ (hpre\ :\ RvLift.Arx.PortValid\ e\ pre)\ (op\ :\ RvLift.Isa.LOp)\\
+\ \ (addr\ rd\ensuremath{{}_0}\ rd\ensuremath{{}_1}\ :\ RvLift.Isa.Word)\ (h\ensuremath{{}_0}\ :\ CellRead\ e\ pre\ (alignBase\ addr)\ rd\ensuremath{{}_0}\ ops\ensuremath{{}_0})\\
+\ \ (h\ensuremath{{}_1}\ :\\
+\ \ \ \ CellRead\ e\ (pre\ ++\ ops\ensuremath{{}_0})\ (highBase\ (alignBase\ addr)\ (byteOff\ addr)\ op.width.bytes)\ rd\ensuremath{{}_1}\\
+\ \ \ \ \ \ ops\ensuremath{{}_1})\ :\\
+\ \ have\ M\ :=\ RvLift.Arx.portMem\ e.imageByte\ pre;\\
+\ \ assembleLoad\ op\ rd\ensuremath{{}_0}\ rd\ensuremath{{}_1}\ (byteOff\ addr)\ =\ op.load\ M\ addr\ \ensuremath{\land}\\
+\ \ \ \ RvLift.Arx.portMem\ e.imageByte\ (pre\ ++\ ops\ensuremath{{}_0}\ ++\ ops\ensuremath{{}_1})\ =\ M\ \ensuremath{\land}\\
+\ \ \ \ \ \ RvLift.Arx.PortValid\ e\ (pre\ ++\ ops\ensuremath{{}_0}\ ++\ ops\ensuremath{{}_1})
+\end{leanbox}
+\begin{leanbox}{Store}{RvLift.Cfg.ByteMem}{Classical.choice, Quot.sound, propext}
+theorem\ RvLift.Cfg.byteStore\_sound\ \{e\ :\ RvLift.Elf\}\ \{pre\ :\ List\ RvLift.Arx.PW\}\\
+\ \ (addr\ :\ RvLift.Isa.Word)\ (w\ :\ RvLift.Isa.SWidth)\ (val\ rd\ensuremath{{}_0}\ rd\ensuremath{{}_1}\ :\ RvLift.Isa.Word)\\
+\ \ (hvalid\ :\ RvLift.Arx.PortValid\ e\ (pre\ ++\ byteStoreOps\ addr\ w\ val\ rd\ensuremath{{}_0}\ rd\ensuremath{{}_1}))\ :\\
+\ \ have\ M\ :=\ RvLift.Arx.portMem\ e.imageByte\ pre;\\
+\ \ e.portKey\ (alignBase\ addr)\ =\ true\ \ensuremath{\land}\\
+\ \ \ \ e.portKey\ (highBase\ (alignBase\ addr)\ (byteOff\ addr)\ w.bytes)\ =\ true\ \ensuremath{\land}\\
+\ \ \ \ \ \ RvLift.Arx.portMem\ e.imageByte\ (pre\ ++\ byteStoreOps\ addr\ w\ val\ rd\ensuremath{{}_0}\ rd\ensuremath{{}_1})\ =\\
+\ \ \ \ \ \ \ \ w.store\ M\ addr\ val
+\end{leanbox}
+\begin{leanbox}{Frames}{RvLift.Cfg.Sound}{Classical.choice, Quot.sound, propext}
+theorem\ RvLift.Cfg.cfgCircuit\_halts\_sound\ \{e\ :\ RvLift.Elf\}\ \{book\ :\ CfgBook\}\\
+\ \ \{input\ output\ :\ List\ UInt8\}\ \{frames\ :\ List\ (Nat\ \ensuremath{\times}\ Array\ RvLift.Isa.Word)\}\\
+\ \ (hOk\ :\ book\ =\ partitionElf\ e\ \ensuremath{\land}\ e.imageOk\ =\ true)\\
+\ \ (hSat\ :\ CfgProofValid\ book\ input\ output\ frames)\ :\ Halts\ book.elf\ input\ output
+\end{leanbox}
+\begin{leanbox}{Halts}{RvLift.Cfg.Received}{Classical.choice, Quot.sound, propext}
+theorem\ RvLift.Cfg.cfgReceived\_halts\_of\_parse\ \{file\ :\ ByteArray\}\ \{e\ :\ RvLift.Elf\}\\
+\ \ \{input\ output\ :\ List\ UInt8\}\ \{lanes\ :\ List\ (Nat\ \ensuremath{\times}\ Array\ RvLift.Isa.Word)\}\\
+\ \ (hparse\ :\ RvLift.Elf.parse\ file\ =\ Except.ok\ e)\\
+\ \ (h\ :\ CfgReceived\ (partitionElf\ e)\ input\ output\ lanes)\ :\ Halts\ e\ input\ output
+\end{leanbox}

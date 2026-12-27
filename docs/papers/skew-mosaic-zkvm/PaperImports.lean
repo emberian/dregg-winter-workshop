@@ -1,21 +1,24 @@
 -- SPDX-License-Identifier: Apache-2.0
 import ExtractTheorems
+import PaperBench
+import Dsig.Compiler.SkewLoop
 import Dsig.Compiler.SkewMosaic
-import Dsig.Compiler.SkewPass
 import Dsig.Compiler.VirtualMosaic
-import Dsig.ConcreteSecurity.DagPcdQromUnionBound
-import Dsig.Cost.Circuit
-import Dsig.Crypto.CosetZkBaseFold
-import Dsig.Crypto.PadCouplingZk
-import Dsig.Piop.BinaryRouter
 import Dsig.Piop.MosaicGbf2Acc
-import PanZk.Zkvm.UniversalHolographicVk
 import RvLift.Cfg.ByteMem
+import RvLift.Cfg.FallbackSound
+import RvLift.Cfg.Received
+import RvLift.Cfg.RegionSound
 import RvLift.Cfg.Sound
-import SolanaLift.Cfg.Meter
-import SolanaLift.Cfg.PocketMem
+import SolanaLift.Cfg.Handover
+import SolanaLift.Cfg.ReceiverMemory
+import SolanaLift.Cfg.ReceiverPorts
+import SolanaLift.Cfg.Sound
+import SolanaLift.Cfg.Superblock
+import SolanaLift.Refine.Step
+import SolanaLift.Surface.SkewMemory
+import SolanaLift.Surface.ToSkewMosaic
 
--- The command sees the environment populated by the ordinary Lean importer.
+-- Use the ordinary importer so the delaborators of every theory are loaded.
 run_cmd do
-  let env ← Lean.getEnv
-  printPaperTheorems env
+  MosaicPaper.extract (← Lean.getEnv)

@@ -1,629 +1,607 @@
-\documentclass[10pt,twocolumn,letterpaper]{article}
-\usepackage[top=0.95in,bottom=1.0in,left=0.82in,right=0.82in,columnsep=0.3in]{geometry}
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=1in,top=.88in,bottom=.84in]{geometry}
 \usepackage[T1]{fontenc}
 \usepackage[utf8]{inputenc}
-\usepackage{amsmath,amsthm}
-\usepackage{newtxtext,newtxmath}
-\usepackage{microtype,booktabs,array,tabularx,enumitem,xcolor,titlesec,caption}
-\usepackage[l3]{csvsimple}
+\usepackage{amsmath,newtxtext,newtxmath,microtype,booktabs,array,tabularx,xcolor,caption,titlesec}
 \usepackage[hyphens]{url}
-\definecolor{linkc}{rgb}{0,.36,.52}
-\usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
+\definecolor{ink}{RGB}{18,65,82}
+\definecolor{ruleblue}{RGB}{60,121,140}
+\usepackage[colorlinks=true,linkcolor=ink,urlcolor=ink,citecolor=ink,
  pdftitle={Region Programs and Virtual Witness Layouts on a Binary-Field Prover},
- pdfauthor={Ember Arlynx},
- pdfsubject={Draft (2026-12-26)}]{hyperref}
-\titleformat{\section}{\Large\bfseries}{\thesection}{.8em}{}
+ pdfauthor={Ember Arlynx}]{hyperref}
+\titleformat{\section}{\color{ink}\Large\bfseries}{\thesection}{.7em}{}
 \titleformat{\subsection}{\large\bfseries}{\thesubsection}{.7em}{}
 \titlespacing*{\section}{0pt}{2.2ex plus .6ex minus .2ex}{1.1ex}
-\titlespacing*{\subsection}{0pt}{1.7ex plus .5ex minus .2ex}{.8ex}
+\titlespacing*{\subsection}{0pt}{1.6ex plus .5ex minus .2ex}{.8ex}
 \captionsetup{font=small,labelfont=bf,labelsep=period}
-\setlist{nosep,leftmargin=1.5em}
-\setlength{\emergencystretch}{1.7em}
 \raggedbottom
-\newcommand{\para}[1]{\smallskip\noindent\textbf{#1.}\quad}
-\newcommand{\id}[1]{\texttt{\small #1}}
+\setlength{\emergencystretch}{1.7em}
+\newcommand{\code}[1]{\texttt{\small #1}}
 \newcommand{\eqp}{\operatorname{eq}}
-\newcommand{\Tr}{\operatorname{Tr}}
-\newcommand{\F}{\mathbb F}
+\newcommand{\sat}{\operatorname{Sat}}
 \newcommand{\mle}[1]{\widetilde{#1}}
-\newcommand{\cat}{\mathbin{\|}}
-\newcommand{\RR}{\raggedright\arraybackslash}
-\newcommand{\cex}[1]{\par\smallskip\noindent\textbf{Counterexample.}\enspace #1\par\smallskip}
-% Appendix A numbers the machine-checked statements; the body refers to them by these labels.
-\newcounter{stm}
-\renewcommand{\thestm}{A.\arabic{stm}}
-\newcommand{\stm}[2]{\par\medskip\noindent\refstepcounter{stm}\label{#1}\textbf{Statement \thestm.}\enspace #2\par\nobreak}
-\newcommand{\st}[1]{Statement~\ref{#1}}
-\newenvironment{leanbox}{\par\smallskip\noindent\begin{minipage}{\linewidth}
-  {\color{linkc}\hrule height .5pt}\vspace{3pt}
-  \fontsize{6.55}{7.65}\selectfont\ttfamily\raggedright\setlength{\parindent}{0pt}}
-  {\par\vspace{3pt}{\color{linkc}\hrule height .3pt}\end{minipage}\par\smallskip}
-\input{generated_theorems}
-\newif\iflive
-\IfFileExists{live.tsv}{\livetrue}{\livefalse}
+\newcounter{stmt}
+\renewcommand{\thestmt}{A.\arabic{stmt}}
+\newenvironment{leanbox}[3]{\par\medskip\noindent\begin{minipage}{\linewidth}
+  \if\relax\detokenize{#1}\relax\else
+    \refstepcounter{stmt}\label{stmt:#1}\typeout{MosaicBox-#1}%
+  \fi
+  {\color{ruleblue}\hrule height .55pt}\vspace{3pt}
+  \noindent{\small\bfseries\color{ink}\thestmt}\quad{\small\ttfamily #2}\hfill
+  {\footnotesize\itshape #3}\par\smallskip
+  \raggedright\ttfamily\fontsize{8.1}{10.4}\selectfont\noindent\ignorespaces}
+  {\par\vspace{3pt}{\color{ruleblue}\hrule height .25pt}\end{minipage}\par}
+\input{numbers}
 \begin{document}
-\twocolumn[{%
 \begin{center}
-{\LARGE\bfseries Region Programs and Virtual Witness Layouts on a Binary-Field Prover\par}
-\vspace{1.6ex}
+\begin{minipage}{.73\linewidth}\centering{\LARGE\bfseries Region Programs and Virtual Witness Layouts on a Binary-Field Prover\par}\end{minipage}\par
+\medskip
 {\large Ember Arlynx\par}
-\vspace{.3ex}
-{\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
-\vspace{.2ex}
-{\small 26 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+\smallskip
+{\small \texttt{ember@ember.software}\quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
+{\small 27 December 2026\quad$\cdot$\quad\emph{Predominantly AI-generated work}\par}
 \end{center}
-\vspace{.6ex}
-{\small\noindent\textbf{Abstract.}\quad
-A zero-knowledge virtual machine that proves one instruction per row pays for instruction selection and state linking at every step, whereas a circuit compiled for one execution path must be registered again when a loop count changes. We study the intermediate design on a binary-field prover: a fixed program of compiled regions with typed interfaces, whose witness selects an ordered sequence of region visits. We present a rule for composing regions whose boundary states are represented differently, apply the aligned-subcube packing, virtual-column and bit-routing reductions of Magnetar to repeated region circuits, and give exact error accounting for one binary-field opening and for a proof graph of up to $2^{20}$ nodes, whose total error is at most $2^{-128}$ under stated per-node premises. Twenty-five statements are machine-checked in Lean 4, among them that satisfied region circuits with their links, lookups and a shared memory history imply that an RV64IMC program halts with the stated output; the correspondence between the Lean models and the Rust implementation is not proved. In the implementation, one verification key of 43 regions serves three inputs taking 114, 148 and 144 steps, and supplying four of eight witness words per instance from memory, lookup and routing arguments reduces the committed table from 512 to 256 words.\par}
-\vspace{2.5ex}
-}]
-\section{Introduction}
-\label{sec:intro}
-
-A zero-knowledge virtual machine (zkVM) proves that a program, run on some input, produced a stated output. Most current designs arithmetize one instruction per row of a uniform execution trace~\cite{magnetar,binaryjolt}. Every row then pays for selecting its instruction and for linking the machine state to the next row, even where the program counter is known before the input is. A circuit compiled for one execution path avoids both costs, but its verification key describes that path: when a loop runs a different number of times, a different circuit has to be registered. Ceno~\cite{ceno} established the design between these extremes. It divides an execution into segments at the level of opcodes or basic blocks, proves each kind of segment in a data-parallel circuit with a dynamic number of copies, and has the verifier reconstruct control and data flow from the copy counts and the program.
-
-This paper studies that design on a binary-field prover built from Spartan~\cite{spartan}, the memory arguments Twist and Shout~\cite{twist}, and the witness layout of Magnetar~\cite{magnetar}. The unit of compilation is a \emph{region}: a fragment of guest code whose sequence of operations is fixed before the private input is seen, compiled to one circuit with an entry and an exit interface. A \emph{region program} is a fixed collection of region circuits and their interfaces, together with an interpreter step that serves every program counter in its domain. The verification key commits to the region program. The witness chooses an ordered list of \emph{visits}, each an execution of one region.
-
-\para{Running example}
-A program reads a balance and an iteration count, accrues interest, writes the balance back and returns. For the sBPF program used throughout this paper the recurrence is
-\[
- x_0=10^6,\qquad x_{j+1}=x_j+\lfloor97x_j/2^{16}\rfloor ,
-\]
-and after 37 iterations the balance is $1\,056\,231$. A compiler can place the multiply, the shift and the add of one iteration in a single region. It can also forward a reload from a spill at register \id{r10} minus eight instead of reading memory. It cannot drop the effect of that spill if an interpreter step that runs later can read the stack. A transfer of control between two regions therefore has to account for the value, for its location, and for the point at which it became visible. The region program for this example has three circuits, for the code before, inside and after the loop. Its key fixes a capacity of 64 visits of the loop body, of which the run above uses 37.
-
-\para{Problem}
-Three questions arise once a program is proved by regions, and the paper treats them in turn.
-\begin{enumerate}
-\item \emph{Boundaries.} Two regions compiled separately may represent the machine state differently where one ends and the other begins: one leaves a write pending where the other expects a materialized register. What must hold at the boundary for the composite to be a run of the source program, and in which order may compiled regions and the interpreter follow one another?
-\item \emph{Storage.} Regions differ in width and in the number of copies. Which columns of the witness must the prover commit, and which can it leave to the memory, lookup and routing arguments that already determine them?
-\item \emph{Recursion.} When proofs of regions are aggregated, which evaluation claims may a parent proof leave to the root verifier, and what does the resulting error sum to over a large proof graph?
-\end{enumerate}
-
-\para{Contributions}
-\begin{itemize}
-\item A composition rule for regions (Section~\ref{sec:regions}). Runs compose across a boundary at which the two sides agree on the observable state after pending assignments are applied, and the tiers of a region program (specialized regions, base regions, interpreter) are visited in a fixed order. The treatment of mismatched boundaries follows the skew composition of Rideau~\cite{rideau,towers}.
-\item A witness layout for repeated region circuits (Section~\ref{sec:virtual}). We apply the aligned-subcube packing, the virtual-column reduction and the bit-routing argument that Setty introduced in Magnetar as MosaicPCS, Virtual Spartan and BinaryRouter~\cite[Sections 5.2 to 5.4]{magnetar} to circuits that cover several instructions per row, state the identities they rest on as Lean theorems, and give counterexamples that show which hypotheses are needed.
-\item Region programs for RV64IMC and for sBPF with mapped memory (Section~\ref{sec:isas}), with machine-checked statements on key independence from the execution path, on halting, on unaligned memory accesses and on instruction metering.
-\item A model of deferred evaluation claims and of an interpreter specialized to a committed program (Section~\ref{sec:acc}), and exact error accounting for a binary-field opening and for a proof graph of up to $2^{20}$ nodes (Section~\ref{sec:security}).
-\item Measurements of storage, proof size and verifier cost on small programs (Section~\ref{sec:results}).
-\end{itemize}
-
-The proof-system components are those of the cited works. What this paper adds is their combination for region programs, twenty-five statements about it that are checked by the Lean~4 kernel and printed in Appendix~\ref{app:statements}, and the measurements. The statements concern Lean models. No theorem relates the Rust prover and verifier to those models, and the zero-knowledge statements are about finite transcript experiments. Section~\ref{sec:limits} lists what each result assumes.
-
-\section{Background and related work}
-\label{sec:background}
-
-\subsection{Preliminaries}
-\label{sec:prelim}
-For a bit $b$, put $e(x,0)=1-x$ and $e(x,1)=x$, and extend this to vectors by $\eqp(x,b)=\prod_i e(x_i,b_i)$. The multilinear extension of a table $T$ of length $2^k$ is
-\[
- \mle T(r)=\sum_{b\in\{0,1\}^k}\eqp(r,b)\,T[b],
-\]
-with the first coordinate the least significant bit of the index. Pairing neighbours replaces $(a,b)$ by $a+r_0(b-a)$ and leaves a table of half the length, which is multilinear interpolation by induction on $k$.
-
-The Spartan reduction encodes constraint satisfaction as a low-degree identity~\cite{spartan}. For a bit constraint $(Az)_u(Bz)_u=(Cz)_u$, let $a,b,c$ be the multilinear extensions of the three row vectors. For a random row point $t$ the verifier tests
-\[
- \sum_{u\in\{0,1\}^m}
- \eqp(t,u)\big(a(u)b(u)-c(u)\big)=0.
-\]
-A false row makes the multilinear extension of the residual nonzero. Sumcheck reduces the displayed sum to evaluations at a fresh point $x$, where for example $a(x)$ is the sum of $\mle A(x,v)\mle z(v)$ over Boolean $v$. Batching the three such sums and reducing again leaves one evaluation of the witness and evaluations of the public wiring. When a circuit is repeated, the witness gains \emph{instance} coordinates, one instance per copy; the Lean and Rust sources call an instance a lane. The bit equation above describes AND constraints. Multiplication of two 64-bit integers with carries has its own row relation.
-
-Twist and Shout are sumcheck arguments for read/write and read-only memory~\cite{twist}. The regions of this paper share their evaluations.
-
-\subsection{Related work}
-\label{sec:related}
-
-\para{Segment-level zkVMs}
-Ceno~\cite{ceno} proves identical segments of an execution in data-parallel circuits with dynamic copy counts, at opcode and at basic-block granularity, and reconstructs control and data flow in a second stage. Ceno observes that the two granularities are complementary and could be combined in one machine. The architecture of this paper is Ceno's. Its region programs combine both granularities under one key, with a fixed order between compiled regions and single instructions (Section~\ref{sec:tiers}); regions are compiled to AND and multiply constraints over 64-bit words on a binary field, and consecutive visits are linked by an ordered tuple that includes a clock. What is added to that architecture is a set of machine-checked statements about one instance of it.
-
-\para{Magnetar}
-Setty's Magnetar~\cite{magnetar} is a hash-based zkVM for RV64I that arithmetizes one instruction per cycle. Three of its components are used here. MosaicPCS places every committed polynomial on a disjoint aligned subcube of one polynomial, so that a claim about a component lifts to a claim about the whole by appending a public suffix to the point. Virtual Spartan lets the constraint system read witness segments that no commitment contains, and passes the evaluation claim on each such segment to the argument that determines it. BinaryRouter is a sumcheck argument for shifts and sub-word stores, in which every output bit is zero or a copy of an input bit chosen by a public routing table. Sections~\ref{sec:slots} to~\ref{sec:router} restate these three constructions for region circuits and give Lean statements of the identities and error bounds; the constructions themselves are known. The Rust module \id{virtual\_mosaic} names Magnetar as its source.
-
-\para{Table linking and binary-field zkVMs}
-Hotwire~\cite{hotwire} links unordered instruction tables by one-hot pointers into time, text and memory blocks. Its mirror identity (Lemma 4.1) tests a chunk $v$ of length $2^w$ by the polynomial equality
-\[
- \mle v(X)\mle v(1-X)=\prod_{j<w}X_j(1-X_j).
-\]
-Each indicator polynomial contains one factor from each complementary pair, and unique factorization gives the converse up to sign, which disappears in characteristic two. That identity checks the shape of a selector. The subcube identity of Section~\ref{sec:slots} instead takes a public placement and projects one table evaluation onto it. Both questions arise when a region reads another table.
-
-Binary Jolt~\cite{binaryjolt} puts a RISC-V instruction or a precompile call in one cycle over $\F_{2^{128}}$. Its vectorized Twist ports address a block by its first address, multi-level BitZ handles integer multiplication and division, and a precompile can reuse operands already supplied by memory. Here a single visit covers several ordinary instructions, and the assignment of columns to arguments is part of the layout of a region. Both designs exploit the difference in cost between committing a value and recovering it from another relation. The authors of Binary Jolt give a Lean result, based on the Sail specification, for their RV64IM polynomial IOP and name zero knowledge as future work in their Section 12. The hiding statements of this paper concern the transcript experiments of Section~\ref{sec:zk} only.
-
-\para{Composition of implementations}
-Rideau~\cite{rideau} describes migration of a computation between implementations that preserves its observable behaviour, and mechanizes in Cubical Agda sufficient conditions under which observability and completeness of implementations compose~\cite{towers}. Observability alone does not compose, because an observable state of a lower layer may be an unobservable intermediate point of the layer above. The Lean module \id{Dsig.Compiler.SkewPass} restates the construction of \id{Towers.Skew.Composition} from that library with propositional equality of runs, and Section~\ref{sec:cuts} uses it for two compiler passes whose intermediate states are observable at different points. Following that library we call the mismatch \emph{skew}.
-
-\para{Accumulation and specialization}
-Linear-time accumulation~\cite{warp} defers the opening of committed tables, and holography accumulation~\cite{ha} defers evaluations of public structure. Section~\ref{sec:acc} models the two kinds of deferred claim side by side and does not add a scheme. The specialization of an interpreter to public instructions in Section~\ref{sec:unreg} is the first Futamura projection~\cite{futamura}. The error accounting of Section~\ref{sec:security} evaluates the bounds of Chiesa et al.\ on affine combiners~\cite{affine} and on post-quantum security of non-interactive reductions~\cite{cdhz}.
-
-\section{Region programs}
-\label{sec:regions}
-
-\subsection{Boundary state and sequential composition}
-\label{sec:state}
-A register file, a program counter and a clock suffice for the smallest example. An implementation extends this tuple with call state, remaining budget, pointers into memory logs and positions in external input and output. Let $X$ be the resulting space of ordered tuples, and write $P(x,y,e)$ for a relation that takes $x$ to $y$ while emitting the list of effects $e$. Two fragments compose by
-\[
- (P;Q)(x,z,e)=\exists y,u,v.\;
- P(x,y,u)\land Q(y,z,v)\land e=u\cat v .
-\]
-The order in $e$ is execution order, even if the prover sorts instances by circuit for the arithmetic. Two memory logs that are each consistent can disagree where they join: the first read in the right log must see the last write to its address in the left log, or the agreed initial value.
-
-\subsection{Realignment at a boundary}
-\label{sec:cuts}
-The intermediate tuple $y$ in the composition is one value, but two compilers may hold it in different forms. Let $s$ be an array of saved words and $p$ an ordered list of pending assignments, and let $V(s,p)$ be the result of applying the assignments in order. Materializing the pending list takes $(s,p)$ to $(V(s,p),[])$ and leaves $V$ unchanged, including the last write to a repeated index. If the first compiler exposes $x=V(s,p)$ and the second accepts $V(s,p)=y$, transitivity supplies the equality that the composition needs. No public effect may be added on the way: settling a pending write at the wrong program counter, for instance, could turn a trap into a successful step.
-
-This is skew composition in the sense of Rideau~\cite{towers}, in which two passes are composed although the states at which a run may be entered or left differ between them. The Lean module \id{SkewPass} has the construction in two forms. For transition systems, \id{Skew.comp} composes two such passes, and the composite can be driven from every entry to an exit if each pass can. For circuits, a pass is a relation \id{SkewPass.Split} with maps on witnesses in both directions at a fixed observation, and between two passes whose intermediate relations are observed at different points stands a third such relation, the realignment. For relations $A,B,C$, the implications from $A$ to $B$ and from $B$ to $C$ compose, as do the reverse implications, so inserting a materialization step that has both maps preserves the existence of a witness in both directions. This is what a lowering needs when it changes the wires at which a value is named. Three qualifications apply to the passes of the development. In \id{RvsdgSlab} the equivalence is conditional on compilation succeeding. The trimming and sharing result of \id{SlabSlim} concerns well-formed AND and multiply circuits. A transformation of memory accesses must in addition establish its ordering obligations.
-
-\cex{Run both arms of a conditional on a cell that is initially zero. The true arm checks that the cell is nonzero and the false arm does nothing. With a false guard the branch succeeds, whereas a circuit that evaluates both arms before selecting has no witness. A frame condition on the arms does not justify the transformation (\st{st:trap}).}
-
-The example separates two questions that a verifier must ask of a replacement for a fragment. Does every accepted witness describe a run of the source? Does every permitted run of the source still have a witness? The second question matters to a user who needs to exit a program after it has been upgraded.
-
-\subsection{Ordered tiers}
-\label{sec:tiers}
-A region program (\id{SkewMosaicBook} in Lean) contains a schema, a list of specialized regions, a list of base regions and one fallback region for the interpreter step. For each instance, the local predicate of a region checks arity and bounds, validity of the layout, satisfaction and well-formedness of the circuit, and its reads, stores and shifts. Entry and exit tuples select wires in the order of the schema, and the clock strictly advances. A region emits memory cells, batches of spans and calls; the caller checks the concatenated effects.
-
-Assign ranks $0,1,2$ to the specialized, base and fallback tiers. A run may repeat visits within a tier and may move to a tier of higher rank, never back. The boundary rule is stated for executions that carry pending assignments as in Section~\ref{sec:cuts}. Let a first execution end in a state $q$ with pending assignments and exit tuple $y$, and let a second execution of equal or higher rank start, with nothing pending, from the tuple that $q$ yields when its pending assignments are forwarded. Then that tuple is $y$, and the two executions compose to one such execution and to a run of the region program from the observable initial tuple, with the effects concatenated (\st{st:stitch}). The equality at the boundary is a conclusion and need not be supplied by the caller. Every run has nondecreasing rank and a strictly increasing clock (\st{st:monotone}).
-
-A second monotonicity concerns the set of accepted runs. Adding candidates to the list of specialized regions preserves every existing run, by membership in the larger list (\st{st:extend}). This does not say that a newly added region is sound. To derive a semantic specification for a region program, the Lean theorem \id{composition} requires it of every individual step and requires closure under concatenation.
-
-An implementation may compare a compressed encoding of the boundary tuple instead of the tuple itself. For two unequal tuples of equal length $d$, the pointer compression lemma of the development bounds the fraction of sampling points at which the encodings coincide by $(6+d)/|H|$ under its sampling hypotheses. That is a further probabilistic check, charged to an implementation that replaces exact equality.
-
-\section{Virtual witness layouts}
-\label{sec:virtual}
-
-For region $i$, write $n_i$ for the number of visits, $l_i$ for the number of allocated instances, $w_i$ for the logical words of one instance and $d_i$ for the words that the prover supplies directly. A public capacity fixed before the input has $l_i\ge n_i$, and its unused instances still occupy space. As a first estimate, compare
-\[
- \sum_i l_i w_i,\qquad
- \Big(\sum_i l_i\Big)\max_i w_i,\qquad
- \sum_i l_i d_i ,
-\]
-which count logical storage, storage at a common width, and directly supplied words. Commitments may require further rounding. A ragged packing minimizes holes but can scatter one local evaluation across many global coordinates, and then the reindexing has to be certified by a further argument. The aligned layout of MosaicPCS~\cite{magnetar} is a sufficient condition under which that certification costs no additional sumcheck. This section restates the layout and the two reductions built on it. It compares constructions and gives no lower bound on other schemes.
-
-\subsection{Aligned subcubes}
-\label{sec:slots}
-Let $G$ have $2^\nu$ entries. A segment of size $2^k$ at offset $B$ is aligned when $k\le\nu$, $B\bmod 2^k=0$ and $B+2^k\le 2^\nu$. Let $s$ be the $\nu-k$ bits of $B/2^k$, low bit first. In $\mle G(r\cat s)$ every high index other than $s$ has weight zero, so
-\begin{equation}
- \mle G(r\cat s)=\sum_{j<2^k}\eqp(r,j)\,G[B+j].
- \label{eq:proj}
-\end{equation}
-The right side is the evaluation of the segment at $r$. Appending the public suffix to the point is the entire adapter; this is Equation~(4) of Magnetar, and \st{st:projection} is its Lean form.
-
-For example, in a table of 16 entries the segment $[8,12)$ has suffix $(0,1)$, and its point $(u,v)$ becomes $(u,v,0,1)$. Moving the segment one entry to the right crosses a boundary of four entries and destroys the fixed suffix. Sorting segments of power-of-two size by nonincreasing size gives each a start divisible by its own size, since every predecessor is a multiple of it. Rounding the total up to a power of two costs less than a factor of two before any rule on minimum size.
-
-\cex{Two segments at offset zero of lengths four and two can each be aligned in a table of eight entries. Give the first a table of zeros and the second a table of ones. They demand different values of $G[0]$, so no $G$ serves both (\st{st:overlap}). Simultaneous packing needs disjoint segments.}
-
-The descriptor of a layout also distinguishes table identifiers, and its validity predicate imposes an implementation limit of $\nu\le30$. The projection identity needs only its one segment. It neither authenticates the layout nor supplies an opening of a polynomial commitment scheme (PCS).
-
-\subsection{Virtual columns}
-\label{sec:columns}
-Write $c$ for the column point and $r$ for the instance point. Partition the logical columns into segments $s$ with $k_s$ free bits and fixed high bits $p_s$, and let the table $T_s$ of each segment be supplied by one argument. Factoring the equality weights in the preceding sum gives
-\begin{equation}
- \mle W(c,r)=\sum_s\eqp(c_{\ge k_s},p_s)\,
-              \mle T_s(c_{< k_s},r).
- \label{eq:split}
-\end{equation}
-A segment of zeros contributes nothing. This is the identity of Step~5 of Virtual Spartan~\cite[Construction 2]{magnetar}, and \st{st:virtual} proves it for bit-valued tables under the hypothesis that each column lies in at most one segment. The hypothesis is needed because the Boolean disjunction of two ones disagrees with their sum in characteristic two.
-
-A segment is \emph{direct} when the prover commits its table and \emph{virtual} when another argument determines it. For a direct segment the local point in~\eqref{eq:split} has $k_s+|r|$ coordinates, and the claim is lifted to $G$ by appending the suffix of its physical subcube after the instance coordinates. For a Twist read, a Shout result or a routed output, the same local point and value are passed to the corresponding argument. For padding the value must be zero. A packed table with the right direct words can still conceal a wrong virtual word, so the row argument must use the same logical table as these arguments.
-
-The full layout must cover every column exactly once. The Lean theorem \id{virtualMosaic\_sat\_sound} also assumes room for the circuit, well-formedness, a correct lowering, a row claim for each instance and the discharge of every segment claim. For fixed segment tables and a fixed row witness, take $h$ column and $n$ instance variables. A nonzero difference has degree at most $h+n$ and vanishes on at most the fraction $(h+n)/|H|$ of $H^{h+n}$, for a nonempty set $H$ of distinct field elements. This is the excluded collision event. The count is invalid if the table of a virtual segment is chosen after the point.
-
-\subsection{Bit routing}
-\label{sec:router}
-For output bit $o$, source bits $X_u$, selector $Q_j$ and a public routing table $R$, a routing computes
-\[
- Y_o=\sum_{u,j}R(o,u,j)\,X_u\,Q_j .
-\]
-This is the routing identity of BinaryRouter~\cite[Section 5.4]{magnetar}. An idle selector gives zero. With exactly one selected shift, the table chooses the source bit or the specified fill bit. The table for 64-bit shifts has six source and eight index variables, and the table for stores has seven and five. A store of $2^\ell$ bytes at byte offset $a$ selects index $\ell+4a$ and routes the old and the new bits to their XOR increment. It needs $\ell<4$ and $a+2^\ell\le 8$ to stay within one cell. Applying the increment twice restores the old word.
-
-An evaluation claim on the output reduces to claims on the inputs and the selector. For a router that fits its table, in characteristic two, with $p$ source and $q$ index variables, $n$ instance variables and degree $D$ in the instance variables, the error numerator in the Lean theorem \id{binaryRouter\_reduce\_sound} is $2(p+q)+1+Dn$ over $|H|$. The complete check over instances adds $6+n$. A caller must still tie the selector to its instruction and prove the range conditions.
-
-\cex{Select both the left shift by zero and the left shift by one on the word $3$. The routed word is $3\oplus6=5$, whose bit one is clear, although that bit is set in both legal answers (\st{st:selector}). The reduction is sound only for a selector that is one-hot or zero.}
-
-\subsection{Masking for zero knowledge}
-\label{sec:zk}
-The transparent row interface reveals the evaluations of the segments. Hiding them requires an additional argument. We describe three algebraic obligations separately, because each is a statement about a distribution in a finite experiment, and none is a statement about the whole prover.
-
-\para{Trace masking}
-In $F=\F_{2^{64}}$ the absolute trace is $\Tr x=\sum_{j=0}^{63}x^{2^j}$. Frobenius permutes these summands. Hence $L(t)=t^2+t$ is linear over $\F_2$, has kernel $\{0,1\}$ and has image in $\ker\Tr$. An element $\rho$ of trace one makes the trace onto $\F_2$, so both spaces in the inclusion have dimension 63 and are equal. For a claimed bit $c=\Tr S$, a uniform $t$ therefore gives a uniform word $U=S+c\rho+L(t)$ of trace zero (\st{st:trace}).
-
-Embed $F$ in a challenge field $E$ of characteristic two and suppress the embedding in formulas. Fix $(S_i,t_i,U_i,c_i)$ and $r,b$ before independent $\delta_i\in E$ are drawn. Require $\Tr U_i=0$ and check
-\begin{align*}
- a &=r+\sum_i\delta_i t_i,\\
- b+\sum_i\delta_i^2(S_i+t_i)
-   &=a^2+\sum_i\delta_i^2(U_i+c_i\rho).
-\end{align*}
-Eliminating $a$ leaves
-\[
- \sum_i\delta_i^2(S_i+c_i\rho+U_i+t_i^2+t_i)=b+r^2.
-\]
-For a false bit the corresponding coefficient has nonzero trace. With all other challenges fixed, injectivity of squaring permits at most one accepting value, so the conditional error of these two equations is at most $1/|E|$. The implementation also batches a third, telescoping equation with a fresh scalar. The derivation here covers the two displayed checks only.
-
-\para{Coupling of masked transcripts}
-At nonce $j$ a transcript sends $x_j(w,c_{<j})+p_j$, where $c_{<j}$ are the preceding challenges and $p_j$ is a mask. For a second witness $w'$ use
-\[
- p'_j=p_j+x_j(w,c_{<j})+x_j(w',c_{<j}).
-\]
-Equal prefixes give the same next challenge and the same access pattern, and reading forward again with the witnesses exchanged inverts the map. The finite space of masks must support this permutation, have enough nonces and respect the fixed message widths. The total variation distance between the transcript distributions of the two witnesses in this experiment is zero (\st{st:coupling}).
-
-\para{Masking in the novel polynomial basis}
-Let $U_\ell$ be the span of the first $\ell$ independent basis vectors, and normalize its vanishing polynomial $W_\ell$ to take the value one at the next vector. In the novel polynomial basis the high terms satisfy $X_{2^\ell+j}=W_\ell X_j$ for $0\le j<2^\ell$. Appending $2^\kappa$ coefficients, $\kappa\le\ell$, gives $L+W_\ell P$ and leaves the low polynomial unchanged on $U_\ell$. At $q\le2^\kappa$ distinct points $x_i$ of a disjoint coset, interpolate $P$ to
-\[
- P(x_i)=(y_i-L(x_i))/W_\ell(x_i).
-\]
-The denominators are nonzero. Surjectivity follows from interpolation and the basis property, and with uniform coefficients every target has equally many preimages. The Lean lemma additionally takes $\ell<d_0$ and injective indexing through dimension $d_0$, with the shifted domain disjoint from the entire indexed subspace.
-
-\cex{A query at zero recovers the first low word, whatever the appended coefficients are (\st{st:unshifted}). Increasing their number cannot repair that query location; the queried domain has to be shifted off the subspace.}
-
-\para{Joint conditions}
-For a quadratic mask with required endpoint sum $\Delta$, the two free coefficients give
-\[
- m(X)=\mu_0+X(\Delta+\mu_2)+X^2\mu_2 ,
-\]
-and indeed $m(0)+m(1)=\Delta$. For fixed public coins, the separate Lean result \id{UniformZkWholeProofHvzk} requires additive maps and disjoint uniform rows and masks. The projection onto public words must ignore the adjustment positions. Masks must reach the queried fibres, rows must correct the fold while preserving those fibres, and the remaining freedom must correct the early messages without changing public words. Finally the kernel that preserves fibres, fold and early messages must map onto all five coupling coordinates. Five unused words are necessary for that rank condition. With 60 queries in 64 positions only four remain.
-
-All of these are finite experiments. Three further results would be needed for a statement about the prover that runs: that a sponge supplies the required independent randomness, that the complete byte transcript realizes the modelled view, and that the implementation has data-independent timing. The prefix and the uniform constructions use different mask layouts. The homomorphic theorem over a prime field in \id{PiopZkSoundMain} cannot be substituted for a theorem on a binary-field opening.
-
-\section{Two instruction sets}
-\label{sec:isas}
-
-\subsection{RV64IMC}
-\label{sec:rv}
-The RISC-V compiler separates a registration, which depends on the program, from the visits, which depend on the input. For an executable, nonwritable ELF segment starting at $a$, the text enumerator tries the addresses $a+(a\bmod 2)+2j$, and a decoded instruction must fit within the segment. This yields every possible halfword entry, including targets that a linear disassembly misses. The compiler recovers block leaders and emits a circuit and interfaces for each region. A visit records the selected arm of a block, or a single instruction at a legal fallback entry. A sequence of input or output microsteps becomes one such visit when the call completes. The semantic checker follows the ordered visits of an input, matches immutable fetches and tracks memory. The key includes the circuits and their indices.
-
-Suppose registration and witness export succeed for two inputs to the same ELF file. Then the two registrations have the same region program and the same keys, the verification key has 32 bytes and is the key recorded in both exported witnesses, and each input halts with its output (\st{st:path}). The implication has an issuance hypothesis for each input.
-
-There is a second route to halting that needs no semantic visit list. Take the enabled frames of a valid partitioned image, and require the circuit equations, the initial and terminal conditions, the links between adjacent states, the lookups and a valid shared memory history. A simulation that tracks pending input and output between frames then yields the stated output at exit code zero (\st{st:frames}). The executable frame checks establish the premise \id{CfgProofValid} of that statement, given a valid history of the memory ports. Deriving these obligations from the acceptance of a serialized Rust proof is a separate question.
-
-\para{Unaligned data}
-For an access of width $w$ at address $a$, set $b=8\lfloor a/8\rfloor$ and $o=a-b$. Shift and mask the first $\min(w,8-o)$ bytes in the cell at $b$, and touch the cell at $b+8$ exactly when bytes remain. The guard matters in both directions: a gratuitous access can cross from writable data into a read-only page.
-
-\cex{A 32-bit store of \id{DEADBEEF} at address \id{0x1006} places its high half in the next cell. Updating the first cell alone loses \id{DEAD} (\st{st:straddle}).}
-
-\subsection{sBPF with mapped memory}
-\label{sec:sbpf}
-The state of an sBPF execution is larger than its registers. A claim includes a compute budget, the consumption, an exit code, the initial inputs, the mapped account bytes before and after, and an ordered log of calls. An address is resolved against the guest mapping at the width of the access, and an offset in one mapped region must never identify a cell of another. The branch tests cover sBPF versions 0 through 3; a common static schema still permits initialization and fault behaviour specific to a version.
-
-\para{Stack disjointness}
-A compiler may keep a spilled value in a register across later writes if those writes cannot reach the stack. With the canonical stack based at $2^{33}$ and of size at most $2^{32}$, an address whose high 32 bits are three or four cannot select it (\st{st:stack}). This interval argument permits retaining a known spill across writes that are proved to lie in those other address ranges. For a gap-free frame of 4096 bytes with \id{r10} at its upper boundary, an access of width $w$ at \id{r10}$-d$ stays inside the frame if $w\le d\le4096$. One still needs that frame convention, a valid call depth and a writable mapping. In the interest loop of the running example the store is recorded and the subsequent reload is forwarded. Calls, possible aliases and a transfer to another region require a consistent visible view. The test over four versions supplies no general frame invariant.
-
-\para{Metering with a potential}
-sBPF charges one unit per instruction against a budget, and a faithful region must end with the architectural count. Write the remaining units as $B+\phi$, where $B$ is a stored balance and $\phi$ the number of instructions already paid for ahead. Moving from potential $a$ to potential $b$ at unit instruction cost debits
-\[
- B-B'=1+b-a .
-\]
-Along $m$ edges the debits telescope to $m+\phi_m-\phi_0$. Choose a tree of fall-through edges and potentials that decrease by one along each chosen edge. A tree edge then needs no update of the balance, and the other edges reconcile the difference. The Lean development (\id{SkewMeter}) proves the zero debit for bounded fall-through sequences (\st{st:meter}).
-
-The potential is zero at loads, stores, calls, divisions that can fault and changes of frame. A reservation must succeed before work is paid for ahead, and settlement restores the architectural count at a transfer of control. This is a local rule on a tree; no optimal choice of spanning tree is asserted.
-
-\para{Scope of the checked compositions}
-Both compilers illustrate the interface problem of Section~\ref{sec:regions}. Their dispatchers can select another static region after a fallback step, and such an execution need not be a single monotone run of the generic region program of Section~\ref{sec:tiers}. The sBPF transfer also uses a separate compiler relation. The Rust implementation of the three-tier region program checks and packs a private witness. A public proof of both instruction sets through the generic region program would require further refinement theorems.
-
-\section{Deferred claims and specialization}
-\label{sec:acc}
-
-\subsection{Accumulating evaluation claims}
-\label{sec:defer}
-Suppose a child proof has reduced its verification to a claim $u_i=\mu_i$ about a committed table of words and a claim $v_i=\sigma_i$ about the structure of its program. The latter table is public once the program is fixed. Following the distinction between deferred openings~\cite{warp} and deferred holographic checks~\cite{ha}, the Lean model $\Pi_{\mathrm{GBF2}}$ keeps the two equations separate. A claim carries the root of the word table, the key digest, the points, the targets and a round-by-round error charge. With weights $\gamma_i$ the accumulator maintains four sums
-\[
- (U,M,V,S)=\sum_i\gamma_i(u_i,\mu_i,v_i,\sigma_i).
-\]
-A fold appends a weighted claim and adds its charge. A batch of folds contains no decision at the root, and it runs to the same state whatever a root check would answer. It leaves the decided claims unchanged, extends the pending list, and adds to each of the four sums the weighted values that the batch supplies (\st{st:fold}). Whether the sums of values equal the sums of targets is decided only at the root. A root decision issues one request. Its verdict requires both equalities and that every reduced claim left by the sumcheck of a batch has been discharged by openings. Success promotes the pending claims and failure counts a rejected batch; either way the pending list is cleared and the four sums are reset (\st{st:flush}).
-
-Two terms need care. A parent is \emph{stateless} here in that it need not inherit the private witness of the child for the deferred public evaluations; the model still retains a list linear in the number of pending claims, and the decided claims. \emph{Commitment-free} applies to the evaluation of public structure; the commitment to the outer word table remains. That a batch contains no decision counts one kind of operation, and does not mean that the verifier has discharged the children.
-
-\para{Soundness of batching}
-For a single scalar $\gamma$ used in powers and fixed pairs $(w_i,t_i)$, a false pair makes
-\[
- D(X)=\sum_{i=0}^{K-1}(w_i-t_i)X^i
-\]
-a nonzero polynomial of degree at most $K-1$, so at most $K-1$ of any set of distinct challenges make the batch accept (\st{st:defect}). For $R$ nonzero round polynomials of degree at most $d$, adding their root counts gives at most $dR$ bad choices across rounds, provided each polynomial is fixed before its challenge. In a field of size $2^b$ the corresponding conditional charges sum to $dR/2^b$, with $b=192$ or $320$ in the two instantiations.
-
-\para{The executable reduction}
-The Rust module \id{mosaic\_gbf2} draws $K$ weights from the transcript instead of powers of one scalar. With independent uniform weights, a fixed nonzero discrepancy determines at most one value of a selected weight given all the others; this is a different experiment from the one above. For equal arities within each stack, pad with zeros to $2^{\lceil\log_2 K\rceil}$ children. For either equation write $T_i$ for the table of a child, $z_i$ for its evaluation point and $y_i$ for its target. On Boolean points with $i<K$, the value stack is $P(x,i)=T_i[x]$ and the weight stack is $W(x,i)=\gamma_i\eqp(z_i,x)$, and both are zero on padded indices. One sumcheck then starts from
-\[
- \sum_{x,i}P(x,i)W(x,i)=\sum_{i<K}\gamma_i y_i .
-\]
-The product of the two multilinear extensions has degree at most two in each variable. At the terminal point $(r,s)$ the verifier computes
-\[
- \mle W(r,s)=\sum_{i<K}\gamma_i\eqp(s,i)
-             \prod_j(1+r_j+z_{ij}),
-\]
-since $(1+r_j)(1+z_{ij})+r_jz_{ij}=1+r_j+z_{ij}$ in characteristic two. It checks the product with the value $\mle P(r,s)$ claimed by the prover, and retains that value and both components of the point for later discharge. The reduction runs on the evaluation stack and on the structure stack in sequence, with a combined round count of
-\[
- n_{\rm eval}+n_{\rm struct}+2\lceil\log_2 K\rceil .
-\]
-For a quadratic $a+bX+cX^2$ the endpoint sum is $b+c$ in characteristic two, so transmitting $a$ and $c$ suffices. At $K=3$ and arities three and four, eleven rounds and two terminal values occupy 24 field elements, that is 576 and 960 bytes at the two field widths. These are payload sizes before framing and authentication of roots. A verifier still needs the terminal evaluations from an independent source; taking them from the proof itself would check internal consistency only.
-
-\subsection{Specializing an interpreter to a committed program}
-\label{sec:unreg}
-A program may be run before any region program has been registered for it. Let a machine expose a read operation, a deterministic lowering of the instruction at a program counter, and a step for the lowered operation, and commit to the program image. The Lean model \id{UniversalHolographicVk} admits three modes.
-\begin{enumerate}[label=\textbf{U\arabic*.},start=0]
-\item Execute interpreter steps against authenticated instructions.
-\item Open a list $S$ of instruction slots in the proof, and compare a supplied descriptor to the list obtained by lowering every opened pair. Use the descriptor until an instruction outside it is reached.
-\item Look up a previously registered descriptor with its binding to the program, and enforce the registration budget.
-\end{enumerate}
-Mode U1 specializes the interpreter with respect to public instructions~\cite{futamura}. Its static check compares each supplied read with the reference read and tests two lists for equality. If the check succeeds, the descriptor has one entry for each opened slot and every entry is the lowering of the instruction read at its address (\st{st:specialize}).
-
-That statement counts descriptor entries. To estimate work, count duplicate slots with multiplicity and assume bounded cost for each read, lowering and equality test. At a fixed authentication depth the check within the proof then takes $O(|S|)$ operations, and if each path contains $h$ hashes, authentication takes $O(h|S|)$ hash calls. List searches, execution, and checking the rest of the proof are additional costs.
-
-When the specialized loop reaches an instruction outside the descriptor, it calls the unmodified guest at the current state with all remaining fuel. Induction on fuel proves that the specialized loop and the guest agree on every state, including on failure (\st{st:guest}): inside the descriptor the row hypothesis identifies the next transition, and outside it the two functions are identical by definition.
-
-The reference read in this equality is ideal. For sparse reads, a separate path argument yields an authentic read or a hash conflict. The generic tree has 64 levels. The Rust demonstration for RISC-V addresses aligned instruction words with 62 levels and restricts the specialized path to a register loop of 2 to 1,025 slots that ends with an equality or inequality branch back to its entry; it replays interpreter steps. The sBPF branch of the verifier uses the sparse semantic virtual machine. None of the three modes certifies arbitrary native code supplied by the prover.
-
-\para{Key binding}
-The circuit descriptor records the aligned segments. The structure root hashes the domain separator \id{SSQGBF2ST1} followed by the canonical bytes of the circuit. The key hashes \id{SSQMOSVK1}, the encoded descriptor and the root, with a 32-byte output. A registration guard checks a witness schedule, validity of the layout, wire fit and the length of the root. A caller must derive the descriptor and the root from the intended circuit, or check that they equal the derived values; registration in the model derives them. The registry also requires a successful lookup and agreement on the declared inputs for a transition of its account. Adding a fresh entry preserves previous lookups.
-
-\section{Concrete security accounting}
-\label{sec:security}
-
-\subsection{One binary-field opening}
-\label{sec:opening}
-The following calculation evaluates the rational functions of the Lean modules \id{Dsig.ConcreteSecurity.BinPcsPlan} and \id{BinPcsAffine}. Keep the field size $Q=2^b$ distinct from the number $q$ of queries. Let $K=1024$ be the limit on the number of claims, $a$ the agreement numerator, $\theta=a/2^{20}$, and $g$ the number of grinding bits. The credited exponent $c$ is $g$ for the classical and common profiles and $\lfloor g/2\rfloor$ for the quantum profiles and the profile Everyday80. Let $L$ be the list bound and $N$ the sum of the numerators of the affine-combination terms. The round-by-round error is
-\begin{align}
- \epsilon=\max\big\{&
- L(K-1)/Q,\ L(b-1)/Q,\ 2L/Q,\nonumber\\
- &\theta^q2^{-c}+N/Q^2\big\}.
- \label{eq:rbr}
-\end{align}
-The first three terms pay for batching claims, combining binary coordinates and one quadratic sumcheck round. The fourth combines sampling and proximity. Taking a maximum is particular to round-by-round soundness; a union over stages requires adding their error bounds, and the union bound holds with or without independence.
-
-\para{Reconstructing the integers}
-For $n$ bit variables set $w=n-6$, inverse rate $2^r$, $f$ final variables and $k=w-f$. At levels $0\le j\le k$ take
-\begin{align*}
- d_j&=2^{w-j},& n_j&=2^r d_j,\\
- A_j&=\lceil\theta n_j\rceil-(2^{k-j+1}-2).
-\end{align*}
-For $u>v$ and $u^2>nv$ define
-\[
- J(n,u,v)=\left\lfloor\frac{n(u-v)}{u^2-nv}\right\rfloor,\qquad
- L=J(n_0,A_0,d_0).
-\]
-For each $j=1,\ldots,k$, drop the subscript on $(n_j,d_j,A_j)$ and use the interpolation witness $(m,D)$ of the row. The estimate for affine combiners~\cite{affine} gives the following inputs.
-\begin{align*}
- B&=\left\lceil (A+\lceil\sqrt{dn}\rceil)/2\right\rceil-1,\\
- M&=\min\{D,\lfloor(mA-D-1)/d\rfloor\},\\
- N_j&=J(n,B,d+1)\max\{Q,\tbinom n2\}+D^2\\
-    &\hspace{2em}+\left\lceil4d^2M^2D^3n^2/(A-B)^2\right\rceil .
-\end{align*}
-Use $N=\sum_{j=1}^kN_j$. The checker requires, among other conditions, $A\le n\le2^{64}$, $d+1<B<A$, valid list denominators, $M\ge1$ and a strict interpolation inequality whose two sides count unknowns and constraints. With $j$ fixed the test is
-\begin{align*}
- &\sum_{i=0}^{M}(mA-D-di)(D-i+1)\\
- &\qquad> n\sum_{i=0}^{\min(m-1,M)}(m-i)(D-i+1).
-\end{align*}
-A failed proximity calculation disqualifies the row. Evaluating the error function alone, with default values on failure, would miss this condition.
-
-\subsection{A union bound over a proof graph}
-\label{sec:graph}
-Let $T=2^{64}$ bound the number of oracle queries and let $D_h$ be the digest width in bits. Write $s$ for the number of scheduled fold groups. The number of challenges is $k'=4+w+s+\mathbf1_{g>0}$. The classical bound is $T\epsilon+4T^2/2^{D_h}$. For the quantum random-oracle model the development uses the following expression from the analysis of Chiesa et al.~\cite{cdhz}
-\begin{align*}
- E(k',\epsilon)&=\frac{1016071}{10^6}\bigg[
- 320(T+k'+1)(T+k')\epsilon\\[-2pt]
- &\hspace{7em}+6380\,T^3/2^{D_h}\bigg],
-\end{align*}
-with $D_h=384$. An additional algebraic fold of degree $d$ over $\F_{2^{320}}$ costs $d/2^{320}$. \st{st:budget} bounds the sum of the resulting expressions over the nodes of a proof graph: if the graph has at most $2^{20}$ nodes, and every node has $k'\le256$, $\epsilon\le2^{-285}$ and $d\le2^{20}$, the sum is at most $2^{-128}$.
-
-Dividing $2^{-128}$ by $2^{20}$ leaves $2^{-148}$ for each node, and the three uniform conditions are sufficient for it. A sharper check is possible for a particular parameter row. At $n=20$, $r=3$, fold schedule $[5]$, $f=9$, $g=16$ and $(a,m,D)=(381697,876,19458)$, the number of challenges is 20. The row carries the profile Qrom128 with a separate test for 20 bits of headroom. At 190 queries it passes that test and the explicit inequality including the fold; at 189 queries, all else equal, it fails the test (\st{st:tight}).
-
-\cex{A nominal round-by-round error of $2^{-284}$ does not by itself give $2^{-148}$ per node under this expression, even at 26 challenges (\st{st:miss}). The test on a row uses the actual fraction in~\eqref{eq:rbr}.}
-
-The calculation over the graph is arithmetic. To use it as a bound on a verifier, each counted error must bound an event in a common experiment, and acceptance of a bad root must imply some such event. Where paths of the graph reconverge it is particularly important to identify which events have been counted. A proof that extraction composes against an adaptive quantum prover is outside the arithmetic.
-
-\section{Evaluation}
-\label{sec:results}
-
-The measurements are observations of small programs at named revisions of the repository. They are evidence about cost and are not used in any argument for correctness.
-
-\subsection{Storage model}
-\label{sec:storage}
-For $l$ instances with $w$ circuit words and $u$ link words each, the cost model for a single region circuit allocates
-\[
- \sigma=2^{\lceil\log_2\max(1,w+u)\rceil},\qquad
- C_{\rm bits}=64\,l\,\sigma ,
-\]
-where the row width $\sigma$ is at least the number of words it holds (\st{st:stride}). Storage therefore falls in steps: removing a word from 64 leaves the row width unchanged, and removing one from 65 halves it. For several segments there are also a global layout and a minimum size of the committed table. The counts below distinguish that allocation from the bytes of a witness file.
-
-\para{Virtual columns}
-The first test circuit has 64 instances of eight words each. Two AND rows per instance read four virtual columns, two assigned to Twist, one to Shout and one to the router. The test asserts a packed length of 256 direct words, against 512 for a control in which every column is direct. These lengths exclude the tables of the supplying arguments and any later padding by the PCS. The test recomputes the memory and lookup values publicly. It rejects a changed virtual word although the direct table is unchanged, and it rejects the omission of a routed input. The saving concerns storage only.
-
-\para{Three tiers}
-The second test circuit has one active instance per tier. Its boundary tuple changes from $(10,0,1)$ through $(11,1,2)$ and $(12,2,4)$ to $(13,3,8)$, and the middle region permutes the physical entry wires. Each instance of 16 words supplies twelve direct words. The serialized private witness has $48+3(8+12\cdot8)=360$ bytes. Six direct segments occupy 36 useful words, while the minimum table of $2^{13}$ bits allocates 128. The test checks a pointer link and three memory effects. At the measured revision it does not emit a proof of the whole region program.
-
-\begin{table*}[t]
-\centering
-\caption{Counts and samples. Words count the direct table for Direct and Virtual, the raw circuit for Pool5 and allocated words elsewhere. Twist counts active memory operations. CU are Solana compute units consumed by the on-chain verifier. The first column labels the origin of a row: counts read from the sources, a build with overlaid files, a remote test run, the Zen~5 timing host (persvati), or a local Agave validator. A dash means unavailable or inapplicable. Timings are in milliseconds; the text says which phases they cover.}
-\label{tab:counts}
-\small
-\setlength{\tabcolsep}{5pt}
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}llrrrrrrrr@{}}
+\begin{abstract}
+A verifier that registers a program before seeing its input must check loops whose iteration counts and memory accesses depend on that input. We present a compiler that represents a structured loop by three circuits for entry, a guarded body and exit. A witness supplies repeated assignments and links their boundary states. For every successful compilation in the supported fragment and every source budget, we prove that successful execution is equivalent to the existence of a chain with fewer back edges than the budget. The chain can be split into segments with independent clocks. We give conditions under which evaluations of separately supplied witness columns establish satisfaction of the region circuits. For mapped sBPF and RV64IMC we establish execution results from the respective receiver relations. Lean 4 checks the semantic and algebraic results. We derive segment capacities on paper and measure encoded witnesses under fixed registrations. On a 250-iteration loop, splitting the execution into three segments reduces the largest witness from 34,192 to 13,720 bytes.
+\end{abstract}
+
+\section{Registration before execution}
+A verifier can register a circuit for a loop body before learning how many times
+the program will take the back edge. The difficulty is deciding what connects
+successive copies of the circuit. Local constraints allow a prover to omit
+an iteration, restart with a different balance, or finish while the guard
+still holds. Grouping copies for parallel evaluation also separates a write
+from the next read of the same address.
+
+Consider a program with two unsigned 64-bit words. While the first word is
+nonzero it adds seven to the second and decrements the first. Starting from
+$(3,1000)$, the program must reach $(0,1021)$. A witness for just the last
+two iterations is locally consistent. So is a witness for the first two
+iterations followed by an unconditional return. The verifier needs an entry
+test on the former and an exit test on the latter.
+
+We separate the control points at which a computation can resume from the
+order in which a prover stores the witness. A \emph{region} is a circuit
+whose input and output include those control points and the state visible
+there. A \emph{visit} is one assignment to that circuit. The program fixes
+the available regions. Each execution supplies their multiplicities, the
+assignments and the evidence linking them. A short execution may leave a
+region unused.
+
+The central question is whether this separation preserves the meaning of
+the loop for every iteration count. We answer it for a structured source
+language called Surface. We then examine how the same question changes for
+two instruction sets. In sBPF an indirect call can leave a compiled path
+with live memory and a return address. In RV64IMC a byte access can cross
+the boundary of a word used by the memory argument. These cases determine
+what a continuation and a memory record have to contain.
+
+\section{A circuit for each control edge}
+\label{sec:loop}
+The countdown has two distinct ways to leave its header. Returning to the
+header requires a true guard and one execution of the body. Leaving the loop
+requires a false guard and preserves both words. Encoding these alternatives
+as separate circuits gives the three rows of Table~\ref{tab:regions}.
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}lllr@{}}
 \toprule
-Origin & Test & Words & Twist & AND & Mul & Bytes & CU & First & Second\\
+Region & Control edge & Requirement and output on $(a,b)$ & Visit times\\
 \midrule
-\csvreader[separator=tab,late after line=\\,late after last line=]{benchmarks.tsv}%
-{host=\bh,fixture=\bfxt,words=\bw,twist=\bt,ands=\ba,mul=\bm,bytes=\bb,cu=\bc,first=\bfirst,second=\bsecond}%
-{\bh & \bfxt & \bw & \bt & \ba & \bm & \bb & \bc & \bfirst & \bsecond}%
-\iflive\\\midrule
-\csvreader[separator=tab,late after line=\\,late after last line=]{live.tsv}%
-{host=\bh,fixture=\bfxt,words=\bw,twist=\bt,ands=\ba,mul=\bm,bytes=\bb,cu=\bc,first=\bfirst,second=\bsecond}%
-{\bh & \bfxt & \bw & \bt & \ba & \bm & \bb & \bc & \bfirst & \bsecond}%
-\fi\\
+Entry & $0\to1$ & Copy $(a,b)$ & 0\\
+Body & $1\to1$ & $a\ne0$, return $(a-1,b+7)$ & 1, 2, 3\\
+Exit & $1\to2$ & $a=0$, return $(a,b)$ & 4\\
 \bottomrule
-\end{tabular*}
-\end{table*}
-
-\subsection{One verification key, several execution paths}
-\label{sec:onekey}
-The test \id{cfg\_torture\_one\_elf} loads one RISC-V key of 43 regions and a common memory capacity of 512 cells. The field at byte 40 of a witness counts the executions of an instance; in \id{RvLift.Cfg.Wire} several input or output steps can contribute a single semantic visit. Three inputs take 114, 148 and 144 steps, use 268, 454 and 352 memory operations, and return 9, 10 and 11 public bytes. The test compares the three key digests and requires rejection of changed outputs and of corrupted proofs. The three byte counts in Table~\ref{tab:counts} (rows RV-0 to RV-2) are individual randomized hiding proofs under the profile Everyday80. The same test exercises the transparent mode and the profile Standard128, so its process time would cover all modes. The six controls on the layout and this test passed at revision \id{14cda3bff}.
-
-\para{The running example}
-The three region circuits of the interest program have widths $(35,52,33)$ words and $(55,91,52)$ AND constraints. Only the middle circuit, for the loop body, has a multiply. At 37 iterations there are $55+37\cdot91+52=3474$ active AND rows and 37 multiplies. The public capacity $(1,64,1)$ expands these to 5931 and 64. Its 40 active Twist operations comprise 37 stack spills and three other accesses, excluding two final reads. The guest consumes 264 compute units, which is a property of the guest run; the on-chain verifier has its own meter. The row Interest of Table~\ref{tab:counts} gives the source counts for the capacity and the active memory operations separately.
-
-A separate remote run of this test reported 16,384 committed words and 205,432 proof bytes under Everyday80. Its prover and verifier times, from one run, are rounded to microseconds in the table. The run used a build with 54 overlaid files at revision \id{335176772}, including generated inputs. It is an observation of that build and supplies no calibrated comparison across machines.
-
-\subsection{Reference measurements}
-\label{sec:reference}
-\para{One opening}
-For the row PCS-20 we transcribe the sample recorded in \id{Dsig.Cost.Timing.runHead} at revision \id{16d59fc25}. It is one transparent opening of $2^{20}$ bits under the profile Classical128, at rate $1/8$, fold schedule $[5]$, final dimension nine, no grinding and 132 queries. On one isolated 4 GHz Zen 5 core, commitment took 1.690 ms, opening 13.010 ms and verification 1.298 ms. The opening alone used 194,395,006 user instructions and 51,806,886 user cycles, measured as differences between process stops. This fixes the scale of one PCS operation. It is a different workload from the RISC-V proofs.
-
-\para{Verifier cost on Solana}
-For the cost of on-chain verification, \id{Dsig.Cost.Solana.run16} uses a local Agave 4.5.0 validator with all features enabled, a flat JoinSplit circuit (Pool5) and Everyday80. With $A$ AND rows, $W$ raw words, $q$ queries, $t$ Merkle trees and $B$ proof bytes, its fitted count of compute units is
-\begin{align*}
- 5328A+857W+3\,580\,000\\
- {}+4307qt+760\lceil B/3805\rceil .
-\end{align*}
-At $q=195$ and $t=7$ this gives $90\,340\,447$ units against $90\,564\,307$ observed, with 138 modelled transactions against 159 observed. The fit uses this very sample, and the row gives no estimate for a deployed verifier of region programs.
-
-\para{A decider in four transactions}
-A second on-chain test, \id{SSQBDEC1} at revision \id{1085da978}, has four inhomogeneous constraints, 32 witness words and 32 public frame words. The verifier authenticates a structure root. The transparent payload has $1304+4\cdot32=1432$ header bytes and $4\cdot33$ queries of 2960 bytes, in total 392,152 bytes before the 64-byte account prefix. The LiteSVM test runs the verifier in four successive transactions, checks the sequence of status words $(3,4,5,2)$ and rejects altered openings. The four transactions measure this particular decider. Its public structure root and small circuit distinguish the experiment from the commitment-free evaluation of structure in Section~\ref{sec:defer}.
-
-\begin{table}[t]
-\caption{Different units of work. The first two rows are reported by the cited authors. No ratio of speeds across systems is implied.}
-\label{tab:units}
-\small
-\begin{tabularx}{\linewidth}{@{}>{\RR}p{.28\linewidth}>{\RR}X@{}}
-\toprule
-Workload & Observation and denominator\\
-\midrule
-Hotwire~\cite{hotwire} & 30\% fewer committed elements than the leanVM bus for 1,400 leanXMSS signatures.\\
-Binary Jolt~\cite{binaryjolt} & 24.7 million instructions/s for \id{sha2-chain} at $2^{26}$ cycles on an M5 Max with 18 threads.\\
-Virtual columns (Section~\ref{sec:storage}) & 50\% fewer direct witness words than the all-direct control with eight words in each of 64 instances.\\
-RV64IMC region program (Section~\ref{sec:onekey}) & Three distinct step counts under one key of 43 regions. A step can span several instructions.\\
-\bottomrule
-\end{tabularx}
+\end{tabular}
+\caption{The countdown on $(3,1000)$. Only the last column depends on this input.
+Arithmetic on data words is modulo $2^{64}$.}
+\label{tab:regions}
 \end{table}
 
-\subsection{Reproducing the measurements}
-\label{sec:repro}
-The supplied runner writes the same tab-separated columns on three hosts. On the Zen~5 host it binds one thread to an isolated core and runs \id{perf stat} on each test process. The counts cover the entire test, and the combined counters of the RISC-V test are placed on the first input only. On two further hosts, additional rows exercise a Radeon RX 6750 XT and a GeForce RTX 3080: they time commitment and opening of transparent binary tables at $2^{24}$ and $2^{27}$ bits with grinding disabled, verify the proof and require byte agreement with the CPU. A GPU row is an experiment on the PCS, and no GPU time is attributed to the proof of a program.
+The Surface compiler takes a program and a width $n$ in words. It recognises a
+pre-test or post-test loop followed by acceptance. The body is a block that
+can branch, check conditions and update the input words while preserving the
+fixed registers. For a post-test loop the entry circuit executes the body
+once. The two circuits at the header are unchanged. With $k$ back edges
+the source body runs $k$ times in a pre-test loop and $k+1$ times in a
+post-test loop.
 
-In a live Interest row the two times are proving and verification. A live Settle row reports proving time on the host and a different program, a token settlement of 45 words run in LiteSVM; its CU value sums the freezing of stages, the packed verification transactions and finalization, and excludes upload and key registration. The archived table leaves GPU and settlement timing to a live run. A reproduced run can be added as \id{live.tsv}. The raw log and the digests of the executables identify what was measured.
+The continuation is $(p,t,0,1,2,x)$, where $p$ is the control point, $t$
+is a local clock and $x$ comprises the $n$ data words. The three constants
+are part of the interface so that the circuits can share their control
+wires. The clock must increase strictly. With consecutive timestamps,
+the first body visit ends at $(1,2,0,1,2,(2,1007))$. The next visit must
+start with this tuple inside the same segment.
 
-To test a proposed improvement, keep the ELF file, the inputs, the security profile and the public capacity fixed. First compare allocated words and active effects. Then compare serialized proof sizes, and proving and verification times separately, over repeated runs. A reduction in direct words can coexist with the same row width or with more work in the supplying arguments, and either would explain a storage saving that fails to improve time.
+A segment is a nonempty run of visits. Adjacent segments agree on control
+and data, including the constants, and can restart the clock. Write
+$\sat(B,k,x,y)$ for a chain in the registered program $B$ with $k+2$
+visits from control point 0 with data $x$ to control point 2 with data $y$.
+The example can be cut after the first body visit. The second segment
+starts at the header with $(2,1007)$ and checks two further true guards
+and one false guard. Starting at entry again would add a visit and break
+the control link.
 
-\section{Formal evidence and limitations}
-\label{sec:limits}
+\subsection{Deferred writes and ordering}
+A circuit may consume its predecessor's output before the implementation
+has written every changed word to the saved state. Suppose the saved
+balance is 1000 and two writes of 1007 and 1014 are pending. Reading the
+saved state or flushing just the first write loses the last update.
+Applying the pending writes in order gives the value visible to a load.
 
-\begin{table*}[t]
-\caption{What is machine-checked, and what the use of each result requires in addition. A Lean implication retains all of its hypotheses.}
-\label{tab:trust}
-\small
-\begin{tabularx}{\textwidth}{@{}>{\RR}p{.155\textwidth}>{\RR}X>{\RR}X@{}}
+We use Rideau's distinction between extracting a state and realising it in
+a second representation~\cite{towers}. A cut stores a tuple and a sequence
+of pending writes. The left computation produces this cut. The right
+computation starts with the result of loading every slot and an empty
+write buffer. The two computations also produce lists of effects, which
+are concatenated in execution order. The ordered composition rule allows
+a transition from a specialised region to a less specialised one. Its
+tiers have ranks in the order fast, base, fallback.
+
+Grouping assignments by region removes their positions in the run. A
+timestamp for each assignment restores these positions only if the
+timestamps cover the interval of execution exactly. For example, the
+three body visits in Table~\ref{tab:regions} occupy times 1 through 3.
+Giving the second visit time 1 would duplicate a row and leave time 2
+empty. Coverage fixes a permutation of the times, and coverage within
+ordered tier intervals fixes the direction of transitions. State links
+then compare the output at each time with the input at the next.
+
+\subsection{Memory at a cut}
+A second representation keeps each word in a shared memory and gives
+each visit an independent window onto it. In the countdown the balance
+records for the three body visits are $(1000,1007)$, $(1007,1014)$ and
+$(1014,1021)$, each with the same address. Entry and exit record
+unchanged words. This representation requires ten operations for the two
+words in the five visits.
+
+The general construction uses the read and update discipline of
+Twist~\cite{twist}. The initial table supplies $x$ and each operation
+supplies an address, the value read and the update. The next read at
+that address must see the resulting value. A complete window contains one
+operation for each word. The last values supply $y$. This permits separate
+witnesses for adjacent windows while retaining one chronological history.
+
+\section{Virtual witness columns}
+The body visits in Table~\ref{tab:regions} have the same circuit, so their
+wire assignments can form one rectangular table. Suppose one word of each
+assignment is the balance just read from memory. The memory argument
+already identifies its bits. A prover can use that table to answer a claim
+about those columns if it can translate the query exactly.
+
+We use the aligned subcubes and virtual witness segments of
+Magnetar~\cite{magnetar}. Within a row, columns enumerate bits within
+words and then words. The instance index follows the column index in
+little-endian order. For example, the 64 bits of the second word occupy
+columns 64 through 127. Their low six coordinates vary. The remaining
+column coordinates select word one. For four instances, a query to that
+word has six bit coordinates and two instance coordinates.
+
+A layout partitions the logical columns into aligned intervals. Each
+interval $s$ has size $2^{h_s}$ and starts at $q_s2^{h_s}$. Its bits
+come from a committed table, a read-write or read-only memory argument,
+a routing table or zero padding. A directly committed interval gets a
+slot covering all its instances. Appending the slot's fixed high bits
+to the local coordinates selects that slot in the packed table.
+
+The high column bits select the interval in exactly the same way. At a
+Boolean point exactly one selector is one. The multilinear extension
+preserves the sum because the selector and the local table depend on
+disjoint coordinates. Let $u$ and $v$ be the column and instance points,
+let $\eqp(z,q)$ denote the multilinear indicator of the bit string $q$
+at $z$, and use a tilde for multilinear extension. The query to the
+logical witness $W$ splits into queries to the interval tables $W_s$,
+\[
+  \mle W(u,v)=
+     \sum_s \eqp(u_{\ge h_s},q_s)\,\mle W_s(u_{<h_s},v).
+\]
+Disjointness matters in characteristic two. Two owners that both supply
+a one at the same bit would contribute zero to the sum, even though
+their Boolean disjunction is one.
+
+A split query tests consistency between two descriptions of a witness.
+The circuit checks use a row assignment. The separate arguments supply
+the interval tables. Fix both descriptions before drawing the query.
+If the reconstructed logical witnesses differ, their difference is nonzero
+at some Boolean point. Its multilinear extension can still vanish at the
+query point. The formal results below count these exceptional points
+separately from the identity used to split the query.
+
+\section{Instruction sets and memory}
+\subsection{Mapped sBPF}
+An instruction address can play the role of a loop header. The mapped sBPF
+example takes a direct call to a leaf function on each iteration. The
+compiler includes that call, its return and the branch in one region.
+When the count reaches zero, the remaining path contains a register-indirect
+call, \code{callx}. The target is a byte address. Subtracting the virtual
+address of the text section and dividing by eight gives a slot index.
+The example jumps from slot 36 to slot 48. The return must resume in the
+caller with its remaining compute budget.
+
+The static registration contains the text, the circuits and the wire
+indices for each interface. A receiver reconstructs this registration
+from the executable. It obtains the enabled text, memory and call records
+by reading the specified wires. Linking these records requires a
+continuation that includes the program counter, registers, call state
+and compute units. A transition out of specialised code must also
+preserve memory, return data and the identity of the returning program.
+
+Memory accesses have byte addresses even when the history uses aligned
+words. Consider the eight-byte copy in the example. The source starts
+seven bytes into the heap and the destination starts 23 bytes into the
+second mapped area. Each range consists of the last byte of one cell
+and the first seven bytes of the next. The copy therefore reads two
+source cells and updates two destination cells, preserving the other
+eight destination bytes.
+
+A span port describes consecutive cells with one base address and a
+length. Expanding it gives an old and a new word at each successive
+address, eight bytes apart. A fill can use the same new word throughout.
+A read must agree with the prefix of the history that precedes the span.
+Projecting the final words back to bytes then permits a comparison with
+mapped account data even when an account boundary lies inside a cell.
+
+\subsection{RV64IMC}
+A return or indirect jump can reach an instruction that lies inside a
+compiled block. The RV64IMC registration pairs a set of superblocks with
+a universal fallback circuit. A superblock contains straight-line code
+and may include a choice of branch arm. The fallback reads an instruction
+from the registered text at the current program counter. Both expose the
+same state interface, so execution can resume in a superblock after a
+fallback visit. This scheduling rule is separate from the ordered tiers
+of Section~\ref{sec:loop}.
+
+The register file and program counter determine the next instruction,
+but they do not identify the memory that instruction should see. A frame
+also carries a cursor into the common history. An input or output call
+can advance through several frames while processing a sequence of bytes.
+A frame counter orders these transitions even when the instruction address
+does not change. Expanding the visits recovers the fetched instructions,
+including their two- or four-byte lengths.
+
+For a load or store, let $a$ be the address, $o=a\bmod 8$ and $w$ the
+width in bytes. The first cell starts at $a-o$. The second starts eight
+bytes later only if $o+w>8$. Otherwise the two-cell construction reuses
+the first address. This avoids touching an adjacent read-only cell for
+a one-byte store at offset seven. A load combines the selected bytes
+before sign or zero extension. A store masks the affected bytes in each
+word and retains the rest. At offset seven a full word store has the
+same one-plus-seven split as the sBPF copy.
+
+\section{Formal results and scope}
+\label{sec:results}
+Table~\ref{tab:status} distinguishes the formal results from the cost
+calculation. The numbered references in this section point to the full
+declarations in Appendix~\ref{sec:appendix}.
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
 \toprule
-Object & Machine-checked & Required in addition\\
+Object & Conclusion & Evidence\\
 \midrule
-Segments and rows & The exact projection and the split into segments. The satisfaction result additionally takes a lowering, row claims, discharge of segment claims and an excluded collision. & Authenticate the layout and the same tables across arguments. Fix the tables of virtual segments before sampling.\\
-Transcript & Preimage counts of the trace mask, and equality of distributions in the finite experiment with masks. & A correct distribution of the randomness, simultaneous rank conditions, and a refinement of the concrete transcript, including rejection and leakage.\\
-Accumulator & Operation count, evolution of the pending list, the root decision, and the roots of a fixed discrepancy polynomial. & Authenticate the terminal values for words and structure, bind the challenges, and justify the schedule of the actual transcript.\\
-Execution & Ordered composition, the specialization against a reference read, conditional equality of keys, stack exclusion and the zero debit on fall-through. & Identity of the binary, the supported instructions, refinement of the compilers and of memory, the effects of callers, and the initial state.\\
-Recursion & Exact rational inequalities. The separate induction over the recursion cycle uses local residual hypotheses, an accepting decision and the absence of its failure event. & Proximity estimates, hash assumptions, the random-oracle reduction, bounds for each node and their composition. Checks of child openings on the host remain a separate obligation.\\
-Experiments & A Rust test accepts or rejects concrete inputs. The printed data are counts, samples or archived reference measurements. & Trust in the toolchain, the generated test inputs, the machine configuration, the timing method, and the association of each executable with its source.\\
+Ordered cuts and coverage & A run with ordered effects & Lean 4\\
+Surface and loaded code & Equivalence for an accepted compilation & Lean 4\\
+Virtual columns & Projection, satisfaction and collision count & Lean 4\\
+Mapped sBPF & Refinement of accepted executions & Lean 4\\
+RV64IMC & Key identity and halting & Lean 4\\
+Segment capacities & Rounding and header cost & Derived on paper\\
+Three registrations & Circuit sizes and witness encodings & Measured\\
 \bottomrule
-\end{tabularx}
-\end{table*}
+\end{tabular*}
+\caption{Evidence for the claims in the paper.}
+\label{tab:status}
+\end{table}
 
-\para{Formal evidence}
-Appendix~\ref{app:statements} prints each statement from the compiled Lean environment with \id{PrettyPrinter.ppSignature}; the printer can elide proof arguments. The extractor requires a theorem that is declared in the named module, and it rejects any transitive axiom other than \id{propext}, \id{Classical.choice} and \id{Quot.sound}. The generated file records the Git blob identifiers of the imported project modules and of the pinned package sources, and the Lean distribution is pinned by version (4.37.1). An audit script compares a fresh extraction byte for byte with the printed statements and checks the inventory of statements against the paper. This assumes a faithful build of the compiled modules and a trusted Lean kernel.
+\subsection{Loop compilation}
+\textbf{Main result.}
+Suppose the Surface compiler succeeds with width $n$ and produces $B$.
+Let the input occupy exactly $8n$ bytes of a flat memory image. For two
+lists $x,y$ of $n$ words each and any source budget $N$, the following
+statements are equivalent (\ref{stmt:Meaning}).
+\begin{enumerate}
+\setlength{\itemsep}{0pt}
+\item There exists $k<N$ such that $\sat(B,k,x,y)$.
+\item The source semantics with calls disabled, started with $x$ in that
+image and budget $N$, returns successfully with the image containing $y$.
+\end{enumerate}
+The strict inequality accounts for the last guard. For the countdown
+from three, the smallest budget is four. For a zero count it is one.
 
-Six of the statements are counterexamples stated as theorems (Statements~\ref{st:trap}, \ref{st:overlap}, \ref{st:selector}, \ref{st:unshifted}, \ref{st:straddle} and~\ref{st:miss}). An axiom check does not discharge a premise that is quantified in the type of a theorem. For example, the opening argument in \id{Dsig.Spine} requires decoding and round hypotheses. Likewise, the guard for the fixed-point semantic verifier checks plan data, whereas the recursive implementation checks the opening proofs of children on the host. Table~\ref{tab:trust} separates these interfaces.
+The proof uses the control edges to recover a list of $k$ successful
+body tests and a final exit test. The block compiler relates the
+assignment at each edge to the corresponding update of the input
+words. Induction on the remaining tests reconstructs source execution.
+In the reverse direction each source update supplies the intermediate
+words for the next circuit. Cutting between visits gives a chain for
+any finite count. A single run requires $k+2<2^{64}$ because its clock
+increases on every visit (\ref{stmt:Clock}). When this inequality holds,
+the chain can equivalently be supplied as one run (\ref{stmt:Single}).
 
-\para{Limitations}
-The statements are about Lean models of circuits, layouts, transcripts and machines. That the Rust prover and verifier implement these models is not proved; the tests of Section~\ref{sec:results} exercise them on concrete inputs. The generic three-tier region program of Section~\ref{sec:tiers} is not yet the object through which the two instruction sets are proved (Section~\ref{sec:sbpf}). The zero-knowledge statements of Section~\ref{sec:zk} are equalities of distributions in finite experiments with ideal randomness, and do not cover the byte transcript of the implementation. The error sums of Section~\ref{sec:security} are arithmetic on stated per-node bounds, and no theorem composes extraction over the graph. The measurements are single runs of small programs at four named revisions of the repository.
+For the compiled loop with matching lengths the memory-window relation is equivalent to
+$\sat$ at the same $k$ (\ref{stmt:Memory}). Its history has $(k+2)n$
+operations, displays $y$ and satisfies the initial, access and final
+memory relation (\ref{stmt:History}).
 
-\para{Disclosure}
-This manuscript and the Lean and Rust development it describes were produced predominantly by AI systems (OpenAI GPT-6.3 Astra, Moonshot Kimi and Anthropic Claude Fable~5.2) under the direction of the author. The statements of Appendix~\ref{app:statements} are checked by the Lean kernel. The prose, the measurements and the correspondence between the Lean models and the Rust code have not been independently reviewed.
+There is also a statement about the loaded executable (\ref{stmt:Loaded}).
+Both compilations must succeed. The read-only image size and $8n$ must
+each fit within $2^{32}$ bytes with eight bytes to spare. From the
+specified initial machine, with the default system call handler, assume
+the run with fuel $j$ does not end in compute exhaustion. Existence of a
+chain with $k<j$ is then equivalent to a successful halt within that
+fuel, a zero return register and agreement on the input, heap and
+read-only data. The machine fuel and the source budget are distinct.
 
-\begin{thebibliography}{13}\small\setlength{\itemsep}{2pt plus 1pt minus 1pt}
-\bibitem{magnetar} S. Setty. \href{https://eprint.iacr.org/2026/2423}{Magnetar: High-speed post-quantum RV64 zkVM from standard hashes}. Cryptology ePrint Archive, Paper 2026/2423.
-\bibitem{ceno} T. Liu, Z. Zhang, Y. Zhang, W. Hu and Y. Zhang. \href{https://eprint.iacr.org/2024/387}{Ceno: Non-uniform, segment and parallel zero-knowledge virtual machine}. Cryptology ePrint Archive, Paper 2024/387.
-\bibitem{rideau} F.-R. Rideau. \href{https://arxiv.org/abs/2612.24412}{Creators, turtles and puppeteers: Three axes of runtime reflection for simpler, safer computing}. arXiv:2612.24412, 2026.
-\bibitem{towers} F.-R. Rideau. Towers of implementations in cubical category theory. Cubical Agda library, 2026. \url{https://github.com/fare/towers} (module \id{Towers.Skew.Composition}).
-\bibitem{spartan} S. Setty. \href{https://iacr.org/archive/crypto2020/12171304/12171304.pdf}{Spartan: Efficient and general-purpose zkSNARKs without trusted setup}. CRYPTO, 2020.
-\bibitem{twist} S. Setty and J. Thaler. \href{https://people.cs.georgetown.edu/jthaler/TwistShout.pdf}{Twist and Shout: Faster memory checking arguments via one-hot addressing and increments}. Cryptology ePrint Archive, Paper 2025/105.
-\bibitem{hotwire} Q. Dao, J. Thaler and E. Wambsgans. \href{https://eprint.iacr.org/2026/3226}{Hotwire: Linking zkVM tables without fingerprints}. Cryptology ePrint Archive, Paper 2026/3226.
-\bibitem{binaryjolt} Q. Dao, A. Centelles, M. Zhu, M. Georghiades, A. Tretyakov, A. Frolov and J. Thaler. \href{https://eprint.iacr.org/2026/3477}{Binary Jolt: Fast post-quantum proofs for RISC-V over binary fields}. Cryptology ePrint Archive, Paper 2026/3477.
-\bibitem{warp} B. B\"unz, A. Chiesa, G. Fenzi and W. Wang. \href{https://eprint.iacr.org/2025/753}{Linear-time accumulation schemes}. Cryptology ePrint Archive, Paper 2025/753.
-\bibitem{ha} N. Paslis, C. R\`afols and A. Zacharakis. \href{https://eprint.iacr.org/2026/538}{Proof-carrying data via holography accumulation}. SCN, 2026. Cryptology ePrint Archive, Paper 2026/538.
-\bibitem{futamura} Y. Futamura. Partial evaluation of computation process: An approach to a compiler-compiler. \emph{Systems, Computers, Controls} 2(5), 45--50, 1971.
-\bibitem{affine} A. Chiesa, G. Weissenberg, E. Yogev and K. Z. Zheng. \href{https://arxiv.org/abs/2611.15128}{Affine combiners for Reed--Solomon proximity gaps}. arXiv:2611.15128, 2026.
-\bibitem{cdhz} A. Chiesa, Z. Di, Z. Hu and Y. Zheng. \href{https://eprint.iacr.org/2025/2166}{How to prove post-quantum security for succinct non-interactive reductions}. Cryptology ePrint Archive, Paper 2025/2166.
+\subsection{Composition and layout}
+The deferred composition theorem \code{stitchSkew} (\ref{stmt:Stitch})
+requires two deferred runs with ordered tiers. The second starts with
+all slots loaded from the first cut. This load is the first result, and
+the joined deferred and architectural runs have exactly the concatenated
+effects. For a positive number of assignments, coverage over an integral
+domain, monotone tier boundaries, tier coverage and valid adjacent
+steps suffice to recover a run using every assignment (\ref{stmt:Coverage}).
+The adjacency hypothesis supplies the state links.
+
+For a table of the stated power-of-two length, a valid slot and a point
+of the slot's dimension, evaluation at the extended point equals
+evaluation of the slice (\ref{stmt:Projection}). Valid, pairwise disjoint intervals
+within the column domain give the split identity
+(\ref{stmt:Split}). For fixed tables and row assignments over a field,
+write $d$ for the total number of column and instance variables.
+A uniform point in $S^d$ for a nonempty finite set $S$ misses a
+nonzero difference with probability at most $d/|S|$ (\ref{stmt:Collision}).
+This follows by dividing the tuple count by $|S|^{d+1}$.
+
+Outside that collision event, the reconstructed witness satisfies the
+circuit at every instance (\ref{stmt:Layout}). This implication requires
+a well-formed circuit that fits the layout, a correct lowering, all row
+claims with the prescribed public widths, discharged segment evaluations
+and equality at the split query. The probability bound concerns this
+one consistency test. The construction of a commitment opening and the
+security of a full proof transcript are separate obligations.
+
+\subsection{Instruction semantics}
+For sBPF a successful key check yields the same executable and nonempty
+bytes as the key builder (\ref{stmt:Register}). Dispatch with residual
+steps agrees with the instruction interpreter at every fuel and for any
+proposed rows (\ref{stmt:Schedule}). For related text images and an
+in-range target, the two address calculations for \code{callx} agree
+(\ref{stmt:Target}). A separate handover theorem (\ref{stmt:Cross})
+assumes a verified graph, a conforming handler, a valid start, nonnegative
+units, the stated product bound on fuel and a successful handover. It
+matches the continuation at frame depth zero, memory and return data
+including the program identifier, and preserves execution for every
+remaining fuel allowance.
+
+A span expands into exactly the indicated sequence of word operations
+(\ref{stmt:Span}). If the sequence occurs as an interval in a valid
+history, its reads agree with the preceding prefix (\ref{stmt:Reads}).
+The final memory then reproduces every in-range account byte
+(\ref{stmt:Bytes}). The mapped receiver theorem (\ref{stmt:Mapped})
+assumes the key check, mapped features, successful loading and validation,
+matching parameter serialisation and receiver acceptance. It identifies
+the SVM execution result through its return procedure, including the
+exit code, exact compute consumption and account image. It allows a
+nonzero return register. The implication runs from acceptance to execution.
+
+For RV64IMC two successful issuances on one executable have identical
+programs, key bytes, descriptors and 32-byte verification identifiers.
+Both witnesses carry this identifier and both claimed outputs are halting
+outputs (\ref{stmt:Path}). The local superblock and fallback results
+(\ref{stmt:Block}, \ref{stmt:Fallback}) require the stated image and
+text conditions, enabled satisfying assignments, a valid memory run,
+cursor bounds and the corresponding port lookups. They relate the
+resulting frames to block execution, an instruction step or the specified
+system call cases. Valid cell reads from a valid prefix implement the
+ISA load and preserve memory (\ref{stmt:Load}). Validity through the
+store operations implies writable cells and exactly the ISA memory
+update (\ref{stmt:Store}).
+
+Ordered valid frames for a correctly partitioned valid image imply
+halting with the stated output (\ref{stmt:Frames}). Successful parsing
+and the unordered receiver relation suffice as well (\ref{stmt:Halts}).
+Each reachable nonhalting frame has a successor among the finitely many
+supplied frames. Following successors from the root cannot repeat a
+frame because its counter increases. The walk must therefore reach a
+halt, even if some supplied frames lie outside the walk.
+
+\subsection{Connection to executable code}
+The Surface driver calls the compiler, builds the assignments and compares
+the encoded sequence with the fixture that also executes the loaded
+program. The sBPF registration selects a specialised builder by matching
+the guest's instruction image and constants. The driver rebuilds its key,
+replays four invocations, checks circuit assignments and compares witness
+bytes from the paired generator and the public encoding procedure. The mapped receiver theorem has the additional invocation and
+acceptance premises above. The RV64IMC driver uses the registered circuits,
+expands both schedules and invokes the machine replay check before encoding.
+The Lean results concern these mathematical relations. The native byte
+primitives, file codecs and Rust prover are implementation dependencies
+outside the corresponding proofs.
+
+\section{Cost at fixed registration}
+We measure what changes when the input or the schedule changes under one
+registration. Table~\ref{tab:registration} counts each region once. For
+each execution we multiply the wire and row counts of each region by
+its number of active visits and sum over regions. Appendix~\ref{sec:costs}
+gives the measurements for all sixteen encodings. File lengths include
+the complete witness header and any embedded registration. All comparisons
+hold the instruction set and program fixed.
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Program & Regions & Key bytes & Words & AND rows & Multiply rows\\
+\midrule
+\input{registration}
+\end{tabular*}
+\caption{Measured registration sizes. Words count 64-bit wires. The last
+two columns count word constraints before repeated execution.}
+\label{tab:registration}
+\end{table}
+
+\subsection{One loop with two choices of segment length}
+The countdown uses the same three circuits at 0, 3 and 250 ticks.
+The entry and exit each use eight words. Each body visit adds sixteen
+words and eight AND rows. Each encoded visit carries one more word
+for its region identifier. A whole run with $k$ body visits therefore
+occupies $48+8(9+17k+9)$ bytes, including a 48-byte header.
+
+The 250-tick run ends at $(0,2750)$. Cutting it after ticks 100 and 200
+passes $(150,1700)$ and $(50,2400)$ across the boundaries. The largest
+of the three witnesses occupies \MaxPart{} bytes, down from \FullBytes{}
+bytes for the whole run. The three files occupy \AllParts{} bytes in
+total. The extra \ExtraBytes{} bytes are exactly two headers. The
+entry and exit occur once each across all three files.
+
+The capacity calculation gives a different answer from the file length.
+The compiler rounds the number of body visits in each segment up to a
+power of two with minimum one. A single segment needs 256 body positions.
+The split needs $128+128+64=320$. Each position has sixteen words, so
+the sum of the rounded body capacities grows by 1,024 words even as the
+largest rounded body capacity falls from 4,096 to 2,048 words.
+
+\subsection{Mapped calls and an unaligned copy}
+The sBPF guest runs a 30-instruction initialisation, repeats a
+five-instruction region and finishes with thirteen single instructions.
+For counts 3, 7, 19 and 37 this gives 58 to 228 instructions. The
+dispatcher handles the indirect call and the unaligned copy. The
+history stays at 49 operations across the four invocations. A further
+iteration adds 41 words and 70 AND rows. The second mapped area also
+grows by one byte per iteration. Its initial and final images account
+for two of the 330 additional bytes per iteration, and the 41 words
+account for the other 328. All four encodings include
+the same 63,186-byte registration. Subtracting that common term leaves
+14,082 bytes at count 3 and 25,302 bytes at count 37.
+
+\subsection{Superblocks and fallback execution}
+The RV64IMC guest chooses among three function pointers, performs
+recursive calls or unaligned loads and stores, and emits a variable
+number of bytes. For each input we run the registered superblocks
+with fallback and then force every visit through the fallback of the
+same registration. The two schedules must expand to identical sequences
+of decoded text rows and produce identical output bytes.
+
+Input 1 illustrates the source of the difference. Its 845 instructions
+take 876 fallback frames because the input and output calls require
+additional frames. With superblocks the same instructions take 148
+frames, of which 41 use the fallback. Each fallback frame occupies
+1,561 words and has 1,523 AND rows and six multiplication rows. The
+change in schedule reduces the active word count from 1,367,436 to
+115,200. Memory operations also fall from 520 to 454. Across all
+three inputs the superblock schedule uses fewer active words while
+preserving the instruction sequence.
+
+\section{Related work}
+Liu et al.\ introduced data-parallel circuits with dynamic segment
+multiplicities in Ceno~\cite{ceno}. The separation between static code
+and repeated assignments is common to both designs. The contribution
+here is the equivalence between the structured loop and a chain with
+resettable clocks, together with the specific continuations required
+by two binary lifters.
+
+Rideau's theory of composition across representations~\cite{towers}
+distinguishes the maps into and out of an intermediate implementation.
+The deferred rule specialises that idea to a tuple with pending writes
+and ordered effects. The sBPF handover exposes the machine state that
+must survive such a change of execution mode.
+
+Setty and Thaler's Twist and Shout~\cite{twist} handle mutable and
+read-only memory. Setty's Magnetar~\cite{magnetar} supplies aligned
+subcube packing, virtual witness columns and bit routing. We use those
+constructions for regions of different widths with repeated assignments.
+The formalisation separates the exact projection identity from the
+conditions that transfer circuit satisfaction to a witness assembled
+from several tables.
+
+\section{Conclusion}
+A fixed registration can describe the control points of a loop even
+when the input determines how many times each point is visited.
+The countdown makes the essential boundary condition explicit. The
+clock can restart at a cut only while the continuation preserves the
+state that the next guard will inspect. The two instruction sets
+extend that condition to indirect control transfers, memory histories
+and byte ranges. The cost measurements distinguish the size of a
+registration, the number of active assignments and the space reserved
+after rounding.
+
+\smallskip
+\noindent\textbf{Authorship.} OpenAI GPT-6.3 Astra, Moonshot Kimi and
+Anthropic Claude Fable 5.2 produced most of the manuscript and associated
+development under the direction of Ember Arlynx.
+
+\begin{thebibliography}{9}\small\setlength{\itemsep}{1pt}
+\bibitem{ceno} T. Liu, Z. Zhang, Y. Zhang, W. Hu and Y. Zhang.
+\href{https://eprint.iacr.org/2024/387}{Ceno. Non-uniform, segment and
+parallel zero-knowledge virtual machine}. Cryptology ePrint Archive,
+2024/387.
+\bibitem{towers} F.-R. Rideau.
+\href{https://github.com/fare/towers}{Towers of implementations in
+cubical category theory}. Cubical Agda library, module
+\code{Towers.Skew.Composition}, 2026.
+\bibitem{twist} S. Setty and J. Thaler.
+\href{https://people.cs.georgetown.edu/jthaler/TwistShout.pdf}{Twist
+and Shout. Faster memory checking arguments via one-hot addressing
+and increments}. Cryptology ePrint Archive, 2025/105.
+\bibitem{magnetar} S. Setty.
+\href{https://eprint.iacr.org/2026/2423}{Magnetar. High-speed
+post-quantum RV64 zkVM from standard hashes}. Cryptology ePrint
+Archive, 2026/2423.
 \end{thebibliography}
 
+\par\bigskip
 \appendix
 \section{Machine-checked statements}
-\label{app:statements}
+\label{sec:appendix}
+Lean 4 prints the following \NRecords{} theorem signatures from the
+imported compiled modules. Each heading gives the declaring module and
+the complete set of axioms found by transitive dependency traversal.
+Names within a statement use the notation and namespaces of the imported
+theories. The archive includes the sources of the \NModules{} imported
+project and dependency modules, the extractor and the benchmark driver.
 
-Each statement below is printed by Lean from the compiled development, as described in Section~\ref{sec:limits}. The line above a statement says in words what it asserts and names the section that uses it. Identifiers keep the names of the sources, in which a region program is a \id{Book}, an instance is a lane and an aligned segment is a slot.
+\input{generated_theorems}
 
-\stm{st:trap}{Evaluating both arms of a branch loses a run: there are arms that satisfy the frame condition and a state on which the branch succeeds and its speculative form has no result (Section~\ref{sec:cuts}).}
-\LeanTrap
+\clearpage
+\section{Measurements by execution}
+\label{sec:costs}
+Each row of Table~\ref{tab:costs} describes a complete encoded witness.
+The first six use the structured countdown, the next four use mapped
+sBPF and the last six use RV64IMC. The case number gives the tick
+count, part number, loop count or input index respectively. For each
+RV64IMC input, Blocks uses the superblock schedule and Single uses
+only the fallback.
 
-\stm{st:stitch}{If an execution with pending assignments ends in a state $q$ with exit tuple $y$, and a second execution of equal or higher rank starts from the forwarded tuple of $q$ with nothing pending, then that tuple is $y$ and the two compose, both as executions with pending assignments and as a run from the observable initial tuple (Section~\ref{sec:tiers}).}
-\LeanStitch
+\begin{table}[ht]
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
+\toprule
+Case & Insns. & Visits & Last & RAM & Words & AND & Mul. & Bytes\\
+\midrule
+\input{costs}
+\end{tabular*}
+\caption{Measured active assignments and encoded witness lengths.
+Dashes mark quantities inapplicable to the direct Surface representation.}
+\label{tab:costs}
+\end{table}
 
-\stm{st:monotone}{Along a run the tier rank does not decrease and the clock strictly increases (Section~\ref{sec:tiers}).}
-\LeanMonotone
+\textbf{Counting units.}
+Instructions count executed sBPF instructions or expanded RV64IMC text
+rows. Visits count active region assignments. Last counts assignments to
+the final registered region, respectively the exit test, the dispatcher
+and the universal fallback. RAM counts entries in the chronological memory
+history. Words count active 64-bit wire values. AND and Mul.\ count
+active word constraints of each kind. The final column counts witness
+bytes before proving.
 
-\stm{st:extend}{Adding specialized regions to a region program preserves every run (Section~\ref{sec:tiers}).}
-\LeanExtend
-
-\stm{st:projection}{The multilinear extension of a table, at a point extended by the suffix of an aligned segment, equals the multilinear extension of that segment (Section~\ref{sec:slots}).}
-\LeanProjection
-
-\stm{st:overlap}{Two aligned, overlapping segments with a table of zeros and a table of ones have no common table of eight entries (Section~\ref{sec:slots}).}
-\LeanOverlap
-
-\stm{st:virtual}{If every segment is aligned and every column lies in at most one segment, the multilinear extension of the joined bit table is the weighted sum of the evaluations of the segments (Section~\ref{sec:columns}).}
-\LeanVirtual
-
-\stm{st:selector}{A selector that chooses the left shifts by zero and by one routes bit one of the word 3 to zero, although both shifted words have that bit set (Section~\ref{sec:router}).}
-\LeanSelector
-
-\stm{st:trace}{For $\rho$ of trace one and a bit $c=\Tr S$, every word of trace zero has exactly two preimages $t$ under $t\mapsto S+c\rho+t^2+t$, and a word of trace one has none (Section~\ref{sec:zk}).}
-\LeanTrace
-
-\stm{st:coupling}{For a program of fixed message widths over a finite space of masks, the transcript distributions of any two witnesses are at total variation distance zero (Section~\ref{sec:zk}).}
-\LeanCoupling
-
-\stm{st:unshifted}{On an unshifted domain, the evaluation at zero differs whenever the first low words differ, for all appended high coefficients (Section~\ref{sec:zk}).}
-\LeanUnshifted
-
-\stm{st:path}{Two successful registrations and witness exports for the same ELF file agree on the region program and on all keys, both witnesses record the same 32-byte verification key, and both inputs halt with their outputs (Section~\ref{sec:rv}).}
-\LeanPath
-
-\stm{st:frames}{For the partition of a valid ELF image, a valid frame relation for an input and an output implies that the program halts on that input with that output (Section~\ref{sec:rv}).}
-\LeanFrames
-
-\stm{st:straddle}{Writing a 32-bit store at address 4102 into its first cell only gives a different 32-bit read than the specified store (Section~\ref{sec:rv}).}
-\LeanStraddle
-
-\stm{st:stack}{No access at an address whose high 32 bits are 3 or 4 resolves to an offset in a region based at $2^{33}$ of size at most $2^{32}$ (Section~\ref{sec:sbpf}).}
-\LeanPocket
-
-\stm{st:meter}{Across an instruction that is neither a barrier nor a block terminator, the debit between successive potentials is zero (Section~\ref{sec:sbpf}).}
-\LeanMeter
-
-\stm{st:fold}{A batch of folds contains no root decision and reaches the same state under every root check. It appends its claims to the pending list, adds its error charges, and adds to each of the four sums the weighted values of the batch (Section~\ref{sec:defer}).}
-\LeanFold
-
-\stm{st:flush}{A root decision is one decision operation. It issues one request with the verdict of its checks, promotes the pending claims if they pass, counts a rejected batch if they fail, and in both cases leaves an empty pending list and zero sums (Section~\ref{sec:defer}).}
-\LeanFlush
-
-\stm{st:defect}{If some pair of a batch is unequal, at most $K-1$ elements of a duplicate-free list of challenges are roots of the discrepancy polynomial of $K$ pairs (Section~\ref{sec:defer}).}
-\LeanDefect
-
-\stm{st:specialize}{If the static check of a descriptor succeeds, it has one entry for each opened slot and each entry is the lowering of the instruction read at its address (Section~\ref{sec:unreg}).}
-\LeanSpecialize
-
-\stm{st:guest}{Given that property of the descriptor, the specialized loop equals the guest on every state and every amount of fuel (Section~\ref{sec:unreg}).}
-\LeanGuest
-
-\stm{st:budget}{For a proof graph of at most $2^{20}$ nodes, each with at most 256 challenges, round-by-round error at most $2^{-285}$ and fold degree at most $2^{20}$, the error sum is at most $2^{-128}$ (Section~\ref{sec:graph}).}
-\LeanBudget
-
-\stm{st:tight}{The parameter row of Section~\ref{sec:graph} passes the headroom test at 190 queries, fails it at 189, and satisfies the per-node inequality with the fold term.}
-\LeanTight
-
-\stm{st:miss}{A round-by-round error of $2^{-284}$ at 26 challenges does not meet $2^{-148}$ (Section~\ref{sec:graph}).}
-\LeanMiss
-
-\stm{st:stride}{The row width is at least the number of words it holds (Section~\ref{sec:storage}).}
-\LeanStride
+\textbf{Reproduction.}
+The archive includes the two binary programs, four sBPF invocation
+records and three RV64IMC inputs. The Surface executable is generated
+from its source. The checker rebuilds the registrations, collects the
+circuit shapes and visit counts and hashes each key and witness.
+The machine-readable record contains the outputs, counts by region,
+module inventory, declaration signatures and source digests.
+The accompanying table of measurements is a projection of that record.
 \end{document}

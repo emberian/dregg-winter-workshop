@@ -19,10 +19,14 @@ lean_lib PaperRv where
     `RvLift.Arx.Sound, `RvLift.Cfg.Book, `RvLift.Cfg.ByteMem, `RvLift.Cfg.CircuitSound,
     `RvLift.Cfg.Fallback, `RvLift.Cfg.FallbackPorts, `RvLift.Cfg.FallbackSound,
     `RvLift.Cfg.GateSound, `RvLift.Cfg.Gates, `RvLift.Cfg.Mosaic, `RvLift.Cfg.Ports,
-    `RvLift.Cfg.RegionSound, `RvLift.Cfg.Schedule, `RvLift.Cfg.Sound,
+    `RvLift.Cfg.Received, `RvLift.Cfg.RegionSound, `RvLift.Cfg.Schedule, `RvLift.Cfg.Sound,
     `RvLift.Cfg.Superblock, `RvLift.Cfg.SymMem, `RvLift.Cfg.Wire]
 
-@[default_target]
+-- PaperImports imports the extractor. An executable root alone is not
+-- registered as an importable module when Lake schedules +PaperImports.
+lean_lib ExtractTheorems
+lean_lib PaperBench
+
 lean_exe «extract-theorems» where
   root := `ExtractTheorems
 
