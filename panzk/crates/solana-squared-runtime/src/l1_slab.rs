@@ -288,9 +288,13 @@ impl<R: L1Rpc> VaultClient<R> {
         self.seal_circuit(&c.verifier, of.0, &of.1)
     }
 
-    pub(super) fn stage(&self, c: &SlabCheck) -> Result<Pubkey, String> {
+    fn stage_with_salt(&self, c: &SlabCheck) -> Result<(Pubkey, [u8; 32]), String> {
         let (by, salt) = (self.payer()?.pubkey(), salt(&c.proof));
-        Ok(Pubkey::find_program_address(&[wire::STAGE_SEED, by.as_ref(), &salt], &Pubkey::new_from_array(c.verifier)).0)
+        Ok((Pubkey::find_program_address(&[wire::STAGE_SEED, by.as_ref(), &salt], &Pubkey::new_from_array(c.verifier)).0, salt))
+    }
+
+    pub(super) fn stage(&self, c: &SlabCheck) -> Result<Pubkey, String> {
+        self.stage_with_salt(c).map(|(at, _)| at)
     }
 
     /// The accounts of proofs that this payer may still have there.
@@ -343,6 +347,8 @@ struct One<'a> {
     /// The sealed key of its circuit, and the account in which it is checked.
     key: Pubkey,
     at: Pubkey,
+    /// Cached Keccak-256 of `c.proof.proof_bytes` so init does not re-hash multi-hundred-KiB proofs.
+    salt: [u8; 32],
     /// What the account begins with before each call that checks, and after the last.
     heads: Option<Vec<Vec<u8>>>,
     /// How many calls that check went out before.
@@ -358,7 +364,7 @@ impl One<'_> {
         // Each step by which the account grows has another number, so that no two transactions are one.
         let grows = |i: usize| ix(own(), [&[wire::OP_WRITE_STAGE][..], &(i as u32).to_le_bytes()].concat());
         let Some(h) = by.head(&at, wire::STAGE_STATE_OFF)? else {
-            let data = [&[wire::OP_INIT_STAGE][..], &salt(p), &p.statements_root, &p.batch_count.to_le_bytes(), &[p.security_tier], &(p.proof_bytes.len() as u32).to_le_bytes()].concat();
+            let data = [&[wire::OP_INIT_STAGE][..], &self.salt, &p.statements_root, &p.batch_count.to_le_bytes(), &[p.security_tier], &(p.proof_bytes.len() as u32).to_le_bytes()].concat();
             let made = ix(vec![AccountMeta::new(payer, true), ro(key), rw(at), ro(SYSTEM)], data);
             // It grows for all of the proof's bytes at the least, and for more a step does nothing.
             let steps = 1..(p.proof_bytes.len() / wire::MAX_RESIZE_STEP + 1).min(STEPS_WITH_IT);
@@ -378,8 +384,15 @@ impl One<'_> {
                 let written = u32::from_le_bytes(bytes_at(&h, wire::STAGE_WRITTEN)?) as usize;
                 let last = p.proof_bytes.chunks(chunk).count() - 1;
                 let missing = p.proof_bytes.chunks(chunk).enumerate().filter(|(i, piece)| has[from + i * chunk..][..piece.len()] != **piece || *i == last && written < p.proof_bytes.len());
-                let pieces: Vec<Call> =
-                    missing.map(|(i, piece)| Call::new(vec![ix(own(), [&[wire::OP_WRITE_STAGE][..], &((i * chunk) as u32).to_le_bytes(), piece].concat())], WRITE_UNITS)).collect();
+                let pieces: Vec<Call> = missing
+                    .map(|(i, piece)| {
+                        let mut data = Vec::with_capacity(5 + piece.len());
+                        data.push(wire::OP_WRITE_STAGE);
+                        data.extend_from_slice(&((i * chunk) as u32).to_le_bytes());
+                        data.extend_from_slice(piece);
+                        Call::new(vec![ix(own(), data)], WRITE_UNITS)
+                    })
+                    .collect();
                 Ok(if pieces.is_empty() { vec![Call::new(vec![ix(vec![AccountMeta::new(payer, true), ro(key), rw(at)], vec![wire::OP_FREEZE_STAGE])], HEAVY_UNITS)] } else { pieces })
             }
             _ => {
@@ -426,7 +439,13 @@ fn only_a_packet_refusal_retries_the_proof_at_legacy_size() {
 /// then the calls that check, of which each goes on from the one before and it is known here how many it takes. So any number of proofs take some blocks, and not some for each of them, nor one for each
 /// of its hundred transactions, while every later batch waits.
 fn checked<R: L1Rpc>(by: &mut (impl By<R> + Sync), all: &[SlabCheck]) -> Result<Option<Vec<Pubkey>>, String> {
-    let mut all = all.iter().map(|c| Ok(One { c, key: by.l1().circuit_of(c)?, at: by.l1().stage(c)?, heads: None, asked: 0 })).collect::<Result<Vec<_>, String>>()?;
+    let mut all = all
+        .iter()
+        .map(|c| {
+            let (at, salt) = by.l1().stage_with_salt(c)?;
+            Ok(One { c, key: by.l1().circuit_of(c)?, at, salt, heads: None, asked: 0 })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let mut chunk = CHUNK;
     for _ in 0..MOST_CALLS {
         // Each reads its account, and one of them is reckoned with here before its check. None waits for another's answer.
@@ -471,9 +490,19 @@ impl<R: L1Rpc> Settling<'_, R> {
     /// Close those of `checks` that are there, which the claims' account has read. An attempt can have stopped before it did, and whoever has no more than every settler has would lack their rent for the
     /// next. What comes of it is seen by those.
     pub(super) fn close(&mut self, checks: &[SlabCheck]) {
-        let at: Vec<Pubkey> = checks.iter().filter_map(|c| self.l1.stage(c).ok()).collect();
-        let there = if at.is_empty() { vec![] } else { self.l1.rpc.heads(&at, 0).unwrap_or_default() };
-        let left: Vec<Instruction> = self.unchecked(checks).unwrap_or_default().into_iter().zip(there).filter(|(_, a)| a.is_some()).map(|(c, _)| c).collect();
+        let Ok(payer) = self.l1.payer() else { return };
+        let stages: Vec<(Pubkey, Address)> = checks.iter().filter_map(|c| Some((self.l1.stage(c).ok()?, c.verifier))).collect();
+        if stages.is_empty() {
+            return;
+        }
+        let ats: Vec<Pubkey> = stages.iter().map(|(at, _)| *at).collect();
+        let there = self.l1.rpc.heads(&ats, 0).unwrap_or_default();
+        let left: Vec<Instruction> = stages
+            .into_iter()
+            .zip(there)
+            .filter(|(_, a)| a.is_some())
+            .map(|((at, verifier), _)| Instruction { program_id: Pubkey::new_from_array(verifier), accounts: vec![signer(payer), rw(at)], data: vec![wire::OP_CLOSE_STAGE] })
+            .collect();
         for some in left.chunks(CLOSED_AT_ONCE) {
             let _ = self.sent_all(&[Call::new(some.to_vec(), CALL_UNITS)], false);
         }

@@ -1194,7 +1194,7 @@ pub(crate) struct Server {
     /// Who takes what a gateway passes on.
     sequencers: Arc<upstream::Nodes>,
     /// The answer to `GET /manifest`.
-    manifest: Vec<u8>,
+    manifest: Bytes,
     /// Who answers for `/layers` ([`crate::layers`]).
     layers: Option<String>,
     /// Who answers for `/explore` ([`crate::explorer`]).
@@ -1995,7 +1995,7 @@ impl Server {
                 "/ready" => self.ready().await,
                 "/status" => self.status().await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v))),
                 "/metrics" => self.metrics().await,
-                "/manifest" => reply(StatusCode::OK, self.manifest.clone(), true),
+                "/manifest" => reply_bytes(StatusCode::OK, self.manifest.clone(), true),
                 "/network" => self.asked(RpcRequest::GetNetwork).await,
                 "/next" => self.next().await,
                 "/fees/quote" if self.gateway() => {
@@ -2777,7 +2777,7 @@ pub async fn start_daemon(
     }
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
-    let shown = serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?;
+    let shown = Bytes::from(serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?);
     let collection = if matches!(role, RoleKind::LightClient | RoleKind::Sequencer) {
         flow_collection::Collection::open(&manifest, &cfg.wal_dir)?
     } else {

@@ -654,19 +654,28 @@ impl AnchorRoster {
     /// Canonical 32-byte `roster_or_qax_root` pinned in `V_ROSTER_OR_QAX_ROOT` and [`RootPublicFrame`]:
     /// uses `dsig_agg::qax::Roster::commitment()` whenever `QAx` keys are present, and a domain-separated
     /// Keccak-256 table commitment over `(seat, stake, voter_ed25519)` otherwise.
+    /// Streams directly into Keccak-256 without allocating or cloning seat keys.
     pub fn roster_or_qax_root(&self) -> [u8; 32] {
-        if let Some(qr) = self.qax_roster() {
-            return qr.commitment();
+        let mut h = dsig_field::keccak::Keccak256::new();
+        if self.seats.iter().all(|s| s.qax_key.is_some()) {
+            h.update(b"dsig-agg/qax-roster/v1");
+            h.update(&(self.seats.len() as u64).to_le_bytes());
+            for s in &self.seats {
+                let k = s.qax_key.as_deref().expect("all seats carry qax_key");
+                h.update(&(k.len() as u64).to_le_bytes());
+                h.update(k);
+                h.update(&s.stake.to_le_bytes());
+            }
+            return h.finalize();
         }
-        let mut buf = Vec::with_capacity(24 + self.seats.len() * 42);
-        buf.extend_from_slice(b"SSQROST1");
-        buf.extend_from_slice(&(self.seats.len() as u64).to_le_bytes());
+        h.update(b"SSQROST1");
+        h.update(&(self.seats.len() as u64).to_le_bytes());
         for s in &self.seats {
-            buf.extend_from_slice(&s.seat.to_le_bytes());
-            buf.extend_from_slice(&s.stake.to_le_bytes());
-            buf.extend_from_slice(&s.voter_ed25519);
+            h.update(&s.seat.to_le_bytes());
+            h.update(&s.stake.to_le_bytes());
+            h.update(&s.voter_ed25519);
         }
-        HostKeccak256.keccak256(&buf)
+        h.finalize()
     }
 }
 
@@ -1833,5 +1842,22 @@ mod tests {
         let ev = DoubleQAxSeal::extract(200, &roster, params, kinds, (&seal_a, &sig_a), (&seal_b, &sig_b)).unwrap();
         assert_eq!(ev.seat, 200);
         assert!(ev.verify(&roster, params, kinds));
+    }
+
+    #[test]
+    fn streaming_roster_root_matches_buffered_qax_and_ed25519() {
+        let ed = AnchorRoster::from_ed25519_stakes((0..128u16).map(|i| ([i as u8; 32], 1_000 + u64::from(i))));
+        let mut buf = Vec::with_capacity(24 + ed.seats.len() * 42);
+        buf.extend_from_slice(b"SSQROST1");
+        buf.extend_from_slice(&(ed.seats.len() as u64).to_le_bytes());
+        for s in &ed.seats {
+            buf.extend_from_slice(&s.seat.to_le_bytes());
+            buf.extend_from_slice(&s.stake.to_le_bytes());
+            buf.extend_from_slice(&s.voter_ed25519);
+        }
+        assert_eq!(ed.roster_or_qax_root(), HostKeccak256.keccak256(&buf));
+
+        let qax = AnchorRoster::from_qax_stakes((0..32u16).map(|i| ([i as u8; 32], 500 + u64::from(i), vec![i as u8; 64])));
+        assert_eq!(qax.roster_or_qax_root(), qax.qax_roster().unwrap().commitment());
     }
 }

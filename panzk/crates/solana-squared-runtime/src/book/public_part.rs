@@ -132,8 +132,32 @@ pub(crate) struct PublicView<'a, Items> {
 }
 
 impl<Items: Serialize> PublicView<'_, Items> {
+    fn capacity_hint(&self) -> usize {
+        let hex_slice = |s: &[HexBytes]| s.iter().fold(0usize, |acc, b| acc.saturating_add(b.len().saturating_mul(2).saturating_add(3)));
+        let mut cap = 256usize;
+        cap = cap.saturating_add(hex_slice(self.deposits));
+        cap = cap.saturating_add(hex_slice(self.keys));
+        cap = cap.saturating_add(hex_slice(self.seats));
+        cap = cap.saturating_add(hex_slice(self.slabs));
+        cap = cap.saturating_add(hex_slice(self.step_keys));
+        cap = cap.saturating_add(self.tables.iter().fold(0usize, |acc, (_, b)| acc.saturating_add(b.len().saturating_mul(2).saturating_add(24))));
+        cap = cap.saturating_add(hex_slice(self.flow_shares_hex));
+        if let Some(c) = self.flow_clearing_hex {
+            cap = cap.saturating_add(c.len().saturating_add(32));
+        }
+        if let Some(p) = self.flow_paid_hex {
+            cap = cap.saturating_add(p.len().saturating_mul(2).saturating_add(32));
+        }
+        cap = cap.saturating_add(hex_slice(self.opened_ggm_hex));
+        cap = cap.saturating_add(self.flow_board.iter().fold(0usize, |acc, s| acc.saturating_add(s.len().saturating_add(3))));
+        cap = cap.saturating_add(self.silent_words.iter().fold(0usize, |acc, (_, s)| acc.saturating_add(s.len().saturating_add(16))));
+        cap
+    }
+
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("a public part is JSON")
+        let mut out = Vec::with_capacity(self.capacity_hint());
+        serde_json::to_writer(&mut out, self).expect("a public part is JSON");
+        out
     }
 }
 
@@ -151,7 +175,7 @@ impl PublicPart {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("a public part is JSON")
+        self.with_items(&self.items).to_bytes()
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
