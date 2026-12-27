@@ -30,17 +30,20 @@ fn what_solana_cannot_be_shown_waits_and_exits_go_on() {
     assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
 
     let sizes = |t: &Two| t.state.notes.as_ref().unwrap().l1_clearing_bytes(t.state.tip.slot + 1).unwrap();
-    // The same if the epoch of nullifiers is over by the time that the orders clear.
+    // Under the global dynamic-depth nullifier tree, advancing by an epoch — or by 10 years (400,000 epochs) —
+    // adds zero openings and zero catchup bytes.
     let later = |t: &Two| t.state.notes.as_ref().unwrap().l1_clearing_bytes(t.state.tip.slot + 1 + pool.shielded.epoch_slots).unwrap();
+    let ten_years = |t: &Two| t.state.notes.as_ref().unwrap().l1_clearing_bytes(t.state.tip.slot + 1 + 400_000 * pool.shielded.epoch_slots).unwrap();
     let allow = |t: &mut Two, bytes: usize| (t.sequencer.most_claims, t.member.most_claims) = (bytes, bytes);
     let fit = |t: &Two| t.member.orders_to_open(t.state.notes.as_ref().unwrap(), t.state.tip.slot + 1).unwrap();
-    println!("a young network clears {} orders in a batch: {:?} bytes with none and for each", fit(&t), sizes(&t));
-    assert!((8..=12).contains(&fit(&t)));
+    println!("global nullifier tree clears {} orders in a batch: {:?} bytes with none and for each", fit(&t), sizes(&t));
+    assert_eq!(fit(&t), dsig_solana_wire::claim_run::shielded::MAX_FLOW_ORDERS);
 
     // There is room for three: the first three of five that wait are summed and paid, and the others go on waiting.
-    let ((none, each), (_, then)) = (sizes(&t), later(&t));
-    assert!(then > each);
-    allow(&mut t, KEPT_FOR_EXITS + SPARE_CLAIMS + none + 3 * then);
+    let ((none, each), (none_next, then), (none_10y, each_10y)) = (sizes(&t), later(&t), ten_years(&t));
+    assert_eq!((none_next, then), (none, each));
+    assert_eq!((none_10y, each_10y), (none, each));
+    allow(&mut t, KEPT_FOR_EXITS + SPARE_CLAIMS + none + 3 * each);
     let until = t.state.tip.slot + 3;
     let (buys, sells) = (worth(FlowSide::Buy, 75), worth(FlowSide::Sell, 50));
     let offers = [(false, buys, 75), (true, sells, 50), (false, 2 * buys, 75), (false, buys, 75), (true, sells, 50)];
@@ -65,7 +68,6 @@ fn what_solana_cannot_be_shown_waits_and_exits_go_on() {
     let a = t.batch(&[], acts, &[]);
     assert!(paid(&a.results[0]) && paid(&a.results[1]), "{:?}", a.results);
     assert!(a.results[2].as_ref().unwrap_err().starts_with(LANE_FULL));
-
     // Others have filled what trades may take. An order and a renewal are told so and for how long, and an exit goes on.
     let (none, each) = sizes(&t);
     allow(&mut t, KEPT_FOR_EXITS + none + each / 2);
@@ -81,7 +83,7 @@ fn what_solana_cannot_be_shown_waits_and_exits_go_on() {
     let a = t.batch(&[], vec![order, renewal, exit], &[]);
     for r in &a.results[..2] {
         let e = r.as_ref().unwrap_err();
-        assert!(e.starts_with(LANE_FULL) && e.contains(" minutes at the latest"), "{e}");
+        assert!(e.starts_with(LANE_FULL) && !e.contains("minutes at the latest") && e.contains("claims account budget"), "{e}");
     }
     assert!(a.results[2].is_ok(), "{:?}", a.results[2]);
     assert_eq!(a.exits, [Exit::pay(to, lamports)]);
@@ -115,6 +117,6 @@ fn quiet_weeks_end_no_epoch_of_the_notes() {
     let orders = vec![who[0].offer_with(&t, false, worth(FlowSide::Buy, 75), 75, until, FlowOrderCrowd::TradeNow).0, who[1].offer_with(&t, true, worth(FlowSide::Sell, 50), 50, until, FlowOrderCrowd::TradeNow).0];
     let a = t.batch(&[], orders, &[]);
     assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["money"].is_string())), "{:?}", a.results);
-    assert!(a.after.tip.slot > quiet && (a.after.ledger.slot, a.after.notes.as_ref().unwrap().nullifiers().epoch()) == (3, 0));
+    assert!(a.after.tip.slot > quiet && (a.after.ledger.slot, a.after.notes.as_ref().unwrap().epoch()) == (3, 0));
     assert!(Shown::of(&t.member, &a.tape.claims, &a.proofs).unwrap().unwrap().space < MOST_OF_CLAIMS);
 }

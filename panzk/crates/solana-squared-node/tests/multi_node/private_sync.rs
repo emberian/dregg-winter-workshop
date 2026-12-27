@@ -206,7 +206,7 @@ fn proof_settled_cohort_syncs_and_spends_via_split_key_fmd_vpir_and_two_hop_onio
     use oblivious_naming::remote::notes::{
         BUCKET_ROW_BYTES, bucket_snapshot, decode_buckets_from_rows, decode_tag_stream,
     };
-    use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
+    use panzk_zkvm::solana_squared::global_nullifiers::GlobalSync;
     use panzk_zkvm::solana_squared::shielded_note::nullifiers_commitment_of_shown;
     use solana_squared_node::onion::spawn_relay;
 
@@ -405,8 +405,8 @@ fn proof_settled_cohort_syncs_and_spends_via_split_key_fmd_vpir_and_two_hop_onio
     let acct_cm_bytes = unhex(&broot["account"]["commitment_hex"]);
     let acct_words = panzk_zkvm::solana_squared::shielded_note::words(acct_cm_bytes.first_chunk::<32>().unwrap());
     let nf_state = nullifiers_commitment_of_shown(&notes_bytes, &acct_words).expect("certified bucket root");
-    let mut oblivious = ObliviousSync::starting(amm::LADDER, first_epoch);
-    oblivious.absorb(&buckets, &nf_state).expect("ObliviousSync verifies vPIR buckets");
+    let mut oblivious = GlobalSync::starting(first_epoch);
+    oblivious.absorb(&buckets, &nf_state).expect("GlobalSync verifies vPIR buckets");
     let scope = amm::scope(&n.inst, &env.notes);
     let nf0 = dreggference_wire::pool5::pool5_nullifier(&sk, &cm, u64::from(at), &scope);
     assert!(oblivious.has_history_for_key(&nf0), "note must be unspent in verified vPIR nullifier ladder");

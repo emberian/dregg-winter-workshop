@@ -2,45 +2,47 @@
 //! A leg of an account of private notes, and of the pool that its owners trade with, established here.
 //!
 //! Such an account holds `DRGPOOL5` notes. Its commitment is of the tree of the notes' commitments, the roots that notes may be spent under, and the
-//! nullifiers (`panzk_zkvm::solana_squared::shielded_amm::View`). A leg makes notes of what another account pays in, spends one to an address above, to
-//! other accounts of a transaction, or into others, or trades many owners' notes at one price. Off chain a receiver checks it with `ShieldedLeg::verify`; here the same is done in as many calls as it
-//! takes. Whoever shows a leg writes three things into the memory ([`super::write`]), and [`begin`] says how long they are:
+//! global dynamic-depth sorted-gap nullifier tree (`panzk_zkvm::solana_squared::shielded_amm::View`, Lean `PanZk.Pool.GlobalNullifiers`). A leg makes
+//! notes of what another account pays in, spends one to an address above, to other accounts of a transaction, or into others, or trades many owners'
+//! notes at one price. Off chain a receiver checks it with `ShieldedLeg::verify`; here the same is done in as many calls as it takes. Whoever shows
+//! a leg writes three things into the memory ([`super::write`]), and [`begin`] says how long they are:
 //!
 //! * the account before, whose digest has to be the commitment that the step's proof names;
 //! * the op, with the account's key ([`Op`]);
-//! * for each nullifier, the openings that show it unspent and the paths by which it is recorded, and for each epoch that ended the paths of its closed blocks.
+//! * for each nullifier, the gap-split and tail-append Merkle paths by which it is proved unspent and recorded into the global tree.
 //!
-//! [`go`] then carries the leg out on the account in the memory: it ends the epochs, records the nullifiers, adds the notes, and compares the digest with the
-//! commitment after. **The proofs of the spends are not read here.** The program of the slab verifier checks each in an account of its own, and [`spent`] takes
-//! its word for one statement, which is computed from the op. Which program that is, and which circuits, is in the account's key, which the leg's claim names by
-//! its digest: whoever opened the account chose them, and nobody who shows a leg does.
+//! [`go`] then carries the leg out on the account in the memory: it records each nullifier (doubling tree depth in `O(1)` when `next == 2^depth`
+//! up to [`MAX_DEPTH`]), adds the notes, and compares the digest with the commitment after. **The proofs of the spends are not read here.** The program
+//! of the slab verifier checks each in an account of its own, and [`spent`] takes its word for one statement, which is computed from the op. Which
+//! program that is, and which circuits, is in the account's key, which the leg's claim names by its digest: whoever opened the account chose them, and
+//! nobody who shows a leg does.
 //!
 //! A trade has two legs. The account's names the order it gave the pool and what that was paid, and until the pool's leg of the same transaction has shown the
 //! same ([`pool`]) no other claim is taken and no batch settles by the account of claims.
 //!
-//! **What Lean has of this.** The nullifiers' step is `PanZk.Pool.RoutedNullifiersStep.{stepInsert, stepAdvance}`, the two statements that are proved are
+//! **What Lean has of this.** The nullifiers' step is `PanZk.Pool.GlobalNullifiers.{stepGrow, stepInsertOne, stepBatch}`, the two statements that are proved are
 //! `Pool5Spend.pool5SpendCircuit` and `SwapClear.clearCircuit`, the rate is `SwapPub.Priced`, the pool is `PanZk.Zkvm.ProofFission`. To `SolanaSquaredBook/L1Claims` a leg
 //! established here is one that `Native.proves` finds under its key. Still to be proved is what that stands for: that a leg which [`go`] ends is, but for a collision of the
 //! hashes, a step of those definitions from the account before to the account after. Until then the engine's own check of the same leg is what this is compared with, in tests.
 //!
 //! What a leg says is public, as off chain: which note a spend is of, its amount and its owner are in neither the op nor the proof.
 
-use dsig_field::keccak::{RC12, Sponge, cmp_digest50, digest50_framed, hash_leaf, hash_node, keccak_p12, round, turboshake256};
+use dsig_field::keccak::{RC12, Sponge, cmp_digest50, digest50_framed, hash_leaf, hash_node, keccak_p12, round};
 
 use core::cmp::Ordering;
 
 use super::{BLOCK, Dg, Head, IDLE, Key, MESSAGE, Reader, Refused, Res, bytes, bytes50, dg, short, words50};
 use crate::keccak::Keccak256Oracle;
 use crate::ledger_run::{Crossing, LIMIT, ZERO, compress, owe};
-use crate::note_out::{ANCHORS, KEY, WAIT_DEPTH};
+use crate::note_out::{ANCHORS, KEY, MAX_DEPTH, START_DEPTH, WAIT_DEPTH, global_nullifier};
 use crate::pcs::{TIER_EVERYDAY80, TIER_STANDARD128};
 use crate::wire::{PHASE_VERIFIED, STAGE_BATCH_COUNT, STAGE_KIND, STAGE_KIND_SLAB, STAGE_MAGIC, STAGE_PHASE, STAGE_STATEMENTS_ROOT, STAGE_STATE_OFF, STAGE_TIER, STAGE_VK_DIGEST};
 
 type D50 = [u8; 50];
 
-/// Levels of the ladder of nullifier blocks above the first, and of a block's tree; levels of the notes' tree, of four children each.
-pub const LEVELS: usize = 8;
-pub const DEPTH: usize = 16;
+/// Initial and maximum depth of the global nullifier tree; levels of the notes' tree (4 children each).
+pub const NULLIFIER_START_DEPTH: usize = START_DEPTH;
+pub const NULLIFIER_MAX_DEPTH: usize = MAX_DEPTH;
 pub const QUADS: usize = 12;
 /// Intents that one clearing names here, those it fills and those it passes over: the circuit of eight has more words than the verifier takes.
 pub const SLOTS: usize = 6;
@@ -111,16 +113,7 @@ const EMPTY: [Dg; QUADS + 1] = {
     all
 };
 
-/// The open block of a level: its number, the root of its nullifiers and the next free leaf.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct Open {
-    pub run: u64,
-    pub root: [u64; 7],
-    pub next: u64,
-}
-
-/// The account, but for the nullifiers of its two active epochs, which follow it in the memory, 50 bytes each: first those of the epoch before.
+/// The account state in memory: notes tree frontier, anchors, and global dynamic-depth sorted-gap nullifier state.
 #[repr(C)]
 pub struct View {
     /// Notes so far, and on the path of the next one the full nodes to its left.
@@ -128,31 +121,28 @@ pub struct View {
     pub left: [[Dg; 3]; QUADS],
     pub n_anchors: u64,
     pub anchors: [Dg; ANCHORS + 1],
-    pub start: u64,
-    pub cur: u64,
-    /// The root of the map of closed blocks.
-    pub closed: Dg,
-    pub open: [Open; LEVELS + 1],
-    pub before: u64,
-    pub now: u64,
+    /// Global nullifier tree depth (`START_DEPTH..=MAX_DEPTH`), root (50 bytes in 7 u64 words), and next free leaf (`1..=2^depth`).
+    pub depth: u64,
+    pub root: [u64; 7],
+    pub next_nf: u64,
 }
 
 pub const VIEW: usize = size_of::<View>();
 
 // What the run does next.
 const BEFORE: u64 = 0;
-const ADVANCE: u64 = 1;
-const READ: u64 = 2;
-const SPEND: u64 = 3;
-const ADD: u64 = 4;
-const AFTER: u64 = 5;
+const READ: u64 = 1;
+const SPEND: u64 = 2;
+const ADD: u64 = 3;
+const AFTER: u64 = 4;
 
-/// The run of a leg. The account, the active nullifiers, the op and the witness follow it.
+/// The run of a leg. The account, optional `Body::Collect` scratch cells, the op, and the witness follow it.
 #[repr(C)]
 pub struct Run {
     stage: u64,
     /// The claim's blocks.
     of: [Dg; 8],
+    /// 50-byte scratch cells reserved after `View` (`COLLECTION_ROOM` for `Body::Collect`, `0` otherwise).
     room: u64,
     op: u64,
     wit: u64,
@@ -163,21 +153,16 @@ pub struct Run {
     /// The proofs that the leg takes, and a bit for each that is shown.
     proofs: u64,
     shown: u64,
-    /// A digest under way: the sponge, how much of its input is in it, and those of the two active lists that are done.
-    state: [u64; 25],
-    fed: u64,
-    lists: u64,
-    list: [[u64; 7]; 2],
 }
 
 pub const RUN: usize = size_of::<Run>();
 
-/// Bytes of memory that a leg takes, with room for `room` active nullifiers.
+/// Bytes of memory that a leg takes, with `room` 50-byte scratch cells (`COLLECTION_ROOM` for `Body::Collect`, `0` otherwise).
 pub const fn space(room: usize, op: usize, wit: usize) -> usize {
     RUN + VIEW + (50 * room + op + wit).next_multiple_of(8)
 }
 
-/// Where in a leg's memory the account is written, and then the nullifiers of its active epochs, the op and the witness.
+/// Where in a leg's memory the account is written, and then the scratch cells, the op and the witness.
 pub const fn places(room: usize, op: usize) -> [usize; 4] {
     let sets = RUN + VIEW;
     [RUN, sets, sets + 50 * room, sets + 50 * room + op]
@@ -214,7 +199,6 @@ struct Terms<'a> {
     asset: u64,
     slack: [u64; 2],
     floor: u64,
-    epoch_slots: u64,
     pool: &'a D50,
     /// The digests that the verifier's program seals the keys of the circuits of a spend and of a clearing under, its address, and the least tier of a proof.
     spend: &'a [u8],
@@ -234,7 +218,7 @@ pub const SELF_KEY_SBF: Key = [
     0x8c, 0xa0, 0x80, 0x29, 0x1a, 0x0c, 0x5f, 0x0a, 0xcd, 0x1f, 0x98, 0x03, 0x8f, 0x03, 0x1c, 0xd1,
 ];
 
-/// Spare 50-byte cells beyond the active nullifiers while folding a claim.
+/// Spare 50-byte scratch cells reserved while folding a `Body::Collect` claim.
 pub const COLLECTION_ROOM: usize = WAIT_DEPTH;
 pub const COLLECT: u8 = 6;
 /// A shielded note paying other accounts of a multi-leg transaction (`shielded_amm::Op::Pay`).
@@ -453,7 +437,6 @@ const NOTE: usize = 72;
 pub struct Op<'a> {
     of: Terms<'a>,
     body: Body<'a>,
-    // A leg that leaves the waiting table untouched carries its root once.
     pending: Option<&'a D50>,
 }
 
@@ -477,12 +460,12 @@ impl<'a> Op<'a> {
             *w = k.u64()?;
         }
         let (verifier, sealed, tier) = (k.take(32)?, k.take(32)?, k.u8()?);
-        // The circuits are those that the verifier's program has: of a key whose circuits are others, members of a committee check the legs.
+        // The circuits are those that the verifier's program has: of a key whose circuits are others, members of a committee check the leg.
         let of_l1 = spend[..32] == *sealed && spend[32..] == [0; 18] && clear[32..] == [0; 18];
-        if !of_l1 || w[5..] != [LEVELS as u64, DEPTH as u64, NEAR, SPREAD] {
+        if !of_l1 || w[5..] != [START_DEPTH as u64, MAX_DEPTH as u64, NEAR, SPREAD] {
             return Err(Refused::Rule);
         }
-        let of = Terms { asset: w[0], slack: [w[1], w[2]], floor: w[3], epoch_slots: w[4], pool, spend: sealed, clear: &clear[..32], verifier, tier, all };
+        let of = Terms { asset: w[0], slack: [w[1], w[2]], floor: w[3], pool, spend: sealed, clear: &clear[..32], verifier, tier, all };
         let body = match r.u8()? {
             0 => {
                 let nonce = r.u64()?;
@@ -547,6 +530,7 @@ impl<'a> Op<'a> {
             }
             _ => return Err(Refused::Shape),
         };
+        // A leg that leaves the waiting table untouched carries its root once.
         let pending = if r.0.is_empty() { None } else { Some(d50(&mut r)?) };
         if r.0.is_empty() { Ok(Op { of, body, pending }) } else { Err(Refused::Shape) }
     }
@@ -555,7 +539,7 @@ impl<'a> Op<'a> {
     #[inline(never)]
     fn vk(&self) -> D50 {
         let k = self.of.all;
-        digest50_framed(b"solana-squared.vk.shielded/v4", &[&k[..50], &k[50..100], &k[100..150], &k[150..222], &k[222..]])
+        digest50_framed(b"solana-squared.vk.shielded/v5", &[&k[..50], &k[50..100], &k[100..150], &k[150..222], &k[222..]])
     }
 
     fn spends(&self) -> &'a [u8] {
@@ -572,9 +556,9 @@ impl<'a> Op<'a> {
         self.spends().len() / SPENT * 2
     }
 
-    fn nullifier(&self, i: usize) -> &'a [u8] {
+    fn nullifier(&self, i: usize) -> &'a Key {
         let at = i / 2 * SPENT + 32 + i % 2 * 32;
-        &self.spends()[at..at + 32]
+        self.spends()[at..at + 32].try_into().expect("32 bytes")
     }
 
     fn proofs(&self) -> usize {
@@ -765,75 +749,23 @@ impl Public {
     }
 }
 
-// --- The nullifiers' blocks ---
-
-/// The block that is number `j` of the cover of `[born, h)` (`routed_nullifiers::cover`): its level and its number there.
-fn cover(born: u64, h: u64, j: usize) -> Option<(u32, u64)> {
-    let mut left = j;
-    let mut is = |b| {
-        let hit = left == 0;
-        left = left.wrapping_sub(1);
-        hit.then_some(b)
-    };
-    let (mut n, mut l, mut q) = (LEVELS as u32, 0u32, born);
-    let (mut i, mut p, mut r) = loop {
-        let start = q << l;
-        if n == 0 {
-            let m = (h - start) >> l;
-            if (left as u64) < m {
-                return Some((l, q + left as u64));
-            }
-            left -= m as usize;
-            break (l, q + m, h - ((q + m) << l));
-        }
-        if h < start + (1 << l) {
-            break (l, q, h - start);
-        }
-        if q % 2 == 1 {
-            if let Some(b) = is((l, q)) {
-                return Some(b);
-            }
-            q = (q + 1) / 2;
-        } else {
-            q /= 2;
-        }
-        l += 1;
-        n -= 1;
-    };
-    while i > 0 {
-        i -= 1;
-        if 1 << i <= r {
-            if left == 0 {
-                return Some((i, 2 * p));
-            }
-            left -= 1;
-            p = 2 * p + 1;
-            r -= 1 << i;
-        } else {
-            p *= 2;
-        }
-    }
-    None
-}
-
-/// The value a nullifier has in a block (`routed_nullifiers::routed_nullifier`).
-fn routed(nf: &[u8], level: u32, run: u64) -> D50 {
-    let mut msg = [0; 54];
-    msg[..10].copy_from_slice(b"DRG-RNF/v1");
-    msg[10..42].copy_from_slice(nf);
-    msg[42..46].copy_from_slice(&level.to_le_bytes());
-    msg[46..].copy_from_slice(&run.to_le_bytes());
-    let mut out = [0; 50];
-    turboshake256(&msg, 0x1F, &mut out);
-    out[49] = 1 + out[49] % 254;
-    out
-}
+// --- The global nullifier tree ---
 
 fn leaf(lo: &D50, hi: &D50) -> D50 {
     let mut b = [0; 100];
     b[..50].copy_from_slice(lo);
     b[50..].copy_from_slice(hi);
     hash_leaf(&b)
+}
+
+/// Root of an empty subtree of height `depth` (all leaves `GapLeaf::EMPTY`).
+#[inline(never)]
+fn empty_subtree(depth: usize) -> D50 {
+    let mut e = leaf(&[0; 50], &[0; 50]);
+    for _ in 0..depth {
+        e = hash_node(&e, &e);
+    }
+    e
 }
 
 /// The root over `x` at leaf `i` by its siblings, from the lowest.
@@ -846,82 +778,10 @@ fn root_over(mut x: D50, i: u64, path: &[u8]) -> D50 {
     x
 }
 
-const PATH: usize = 50 * DEPTH;
-
-/// The map of closed blocks (`tree::Trie`) is under BLAKE3: what it hashes, by a tag of eight bytes.
-fn map_hash(tag: &[u8; 8], a: &[u8], b: &[u8]) -> Dg {
-    dg(&crate::blake3::hash(&[tag, a, b]).expect("at most a chunk"))
-}
-
-/// A block's place in the map, whose bits lead to it.
-fn place(level: u32, run: u64) -> Dg {
-    let mut k = [0; 50];
-    k[..8].copy_from_slice(b"DRG-RNB1");
-    k[8..12].copy_from_slice(&level.to_le_bytes());
-    k[12..20].copy_from_slice(&run.to_le_bytes());
-    map_hash(b"SSQPLACE", &k, &[])
-}
-
-fn value(root: &D50) -> Dg {
-    map_hash(b"SSQVALUE", root, &[])
-}
-
-fn entry(place: &Dg, value: &Dg) -> Dg {
-    map_hash(b"SSQLEAF1", bytes(place), bytes(value))
-}
-
-fn bit(p: &Dg, i: usize) -> bool {
-    bytes(p)[i / 8] >> (7 - i % 8) & 1 == 1
-}
-
-fn branch(p: &Dg, depth: usize, x: &Dg, other: &Dg) -> Dg {
-    let (l, r) = if bit(p, depth) { (other, x) } else { (x, other) };
-    map_hash(b"SSQNODE1", bytes(l), bytes(r))
-}
-
-/// The map's root with `x` at the end of the path to `p`, given what is beside the path, from the root down.
-fn map_root(p: &Dg, mut x: Dg, beside: &[u8]) -> Dg {
-    for i in (0..beside.len() / 32).rev() {
-        x = branch(p, i, &x, &root_at(beside, i));
-    }
-    x
-}
-
-/// The path to a place in the map, from a witness: what is beside it.
-fn beside<'a>(r: &mut Reader<'a>) -> Res<&'a [u8]> {
-    let n = r.u8()? as usize;
-    r.take(32 * n)
-}
-
-/// The map's root after `v` is put at `p`, where nothing is yet. What the path ends in is nothing, or another entry's leaf.
-#[inline(never)]
-fn put(root: &Dg, p: &Dg, v: &Dg, r: &mut Reader<'_>) -> Res<Dg> {
-    let beside = beside(r)?;
-    let n = beside.len() / 32;
-    let mut new = entry(p, v);
-    let old = if r.u8()? == 0 {
-        ZERO
-    } else {
-        let (q, w) = (r.dg()?, r.dg()?);
-        let old = entry(&q, &w);
-        // They part at some later bit, and above it nothing is beside them.
-        let part = (n..256).find(|i| bit(p, *i) != bit(&q, *i)).ok_or(Refused::Rule)?;
-        new = branch(p, part, &new, &old);
-        for i in (n..part).rev() {
-            new = branch(p, i, &new, &ZERO);
-        }
-        old
-    };
-    if map_root(p, old, beside) != *root {
-        return Err(Refused::Account);
-    }
-    Ok(map_root(p, new, beside))
-}
-
 // --- The run ---
 
-/// Begin a leg. Data: the transaction, the account, its commitment after, lamports, asset and amount moved in, the commitment before, the nonce, the slot; then how
-/// many active nullifiers there is room for, and the bytes of the op and of the witness (`u32` each).
+/// Begin a leg. Data: the transaction, the account, its commitment after, lamports, asset and amount moved in, the commitment before, the nonce, the slot;
+/// then how many 50-byte scratch cells there is room for (`COLLECTION_ROOM` for `Body::Collect`, `0` otherwise), and the bytes of the op and of the witness (`u32` each).
 #[inline(never)]
 pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
     h.idle()?;
@@ -945,9 +805,10 @@ pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
     p.run.of[5] = short(&o.vk());
     p.run.proofs = (1 << o.proofs()) - 1;
     let v = &p.view;
-    let extra = if matches!(o.body, Body::Collect(_)) { COLLECTION_ROOM } else { o.nullifiers() };
-    let most = v.before.checked_add(v.now).and_then(|n| n.checked_add(extra as u64));
-    if v.next >> (2 * QUADS) != 0 || v.n_anchors as usize > ANCHORS || most.is_none_or(|n| n > p.run.room) {
+    let need_room = if matches!(o.body, Body::Collect(_)) { COLLECTION_ROOM as u64 } else { 0 };
+    let depth_ok = (START_DEPTH as u64..=MAX_DEPTH as u64).contains(&v.depth);
+    let next_ok = depth_ok && v.next_nf >= 1 && v.next_nf <= (1u64 << v.depth);
+    if v.next >> (2 * QUADS) != 0 || v.n_anchors as usize > ANCHORS || !next_ok || p.run.room < need_room {
         return Err(Refused::Account);
     }
     h.phase = super::SHIELDED;
@@ -1012,8 +873,7 @@ pub fn go(h: &mut Head, m: &mut [u8], units: u64) -> Res<bool> {
     let mut left = Budget(units.saturating_sub(super::price::CALL) / BLOCK);
     loop {
         let on = match p.run.stage {
-            BEFORE => digest(&mut p, &mut left)?.map(|d| if d == p.run.of[4] { Ok(ADVANCE) } else { Err(Refused::Account) }).transpose()?,
-            ADVANCE => advance(&mut p, &mut left)?.then_some(READ),
+            BEFORE => digest(&mut p, &mut left)?.map(|d| if d == p.run.of[4] { Ok(READ) } else { Err(Refused::Account) }).transpose()?,
             READ => left.pay(60).then(|| read(&p)).transpose()?.map(|()| SPEND),
             SPEND => spend(&mut p, &mut left)?.then_some(ADD),
             ADD => add(&mut p, &mut left)?.then_some(AFTER),
@@ -1055,50 +915,9 @@ fn pay(left: &mut Budget, blocks: usize) -> bool {
     left.pay(blocks as u64)
 }
 
-/// The commitment of the account in the memory (`View::commitment`), in as many calls as it takes. Those of its parts that grow with what was spent, the values of the two
-/// active epochs, have digests of their own.
+/// The commitment of the account in memory (`View::commitment`), folding any `Body::Collect` pending root first.
 #[inline(never)]
 fn digest(p: &mut Parts<'_>, left: &mut Budget) -> Res<Option<Dg>> {
-    const LABEL: &[u8; 31] = b"solana-squared.routed-active/v1";
-    let v = &*p.view;
-    let (a, b) = (50 * v.before as usize, 50 * v.now as usize);
-    while p.run.lists < 2 {
-        let list = if p.run.lists == 0 { &p.sets[..a] } else { &p.sets[a..a + b] };
-        // As `digest50_framed` lays out the label, how many there are, and each.
-        let mut head = [0; 8 + 31 + 8 + 8 + 8];
-        head[..8].copy_from_slice(&31u64.to_le_bytes());
-        head[8..39].copy_from_slice(LABEL);
-        for (i, w) in [8, list.len() as u64 / 50, list.len() as u64].iter().enumerate() {
-            head[39 + 8 * i..47 + 8 * i].copy_from_slice(&w.to_le_bytes());
-        }
-        let total = head.len() + list.len();
-        let mut s = Sponge::from_raw_parts(p.run.state, 0, 12).ok_or(Refused::State)?;
-        loop {
-            let from = p.run.fed as usize;
-            let to = (from + super::RATE).min(total);
-            if !left.pay(1) {
-                p.run.state = s.raw_parts().0;
-                return Ok(None);
-            }
-            let mut start = 0;
-            for x in [&head[..], list] {
-                let (a, b) = (from.max(start), to.min(start + x.len()));
-                if a < b {
-                    s.absorb(&x[a - start..b - start]);
-                }
-                start += x.len();
-            }
-            p.run.fed = to as u64;
-            if to - from < super::RATE {
-                break;
-            }
-        }
-        let mut d = [0; 50];
-        s.finalize_into(0x1F, &mut d);
-        p.run.list[p.run.lists as usize] = words50(&d);
-        (p.run.state, p.run.fed) = ([0; 25], 0);
-        p.run.lists += 1;
-    }
     let op = Op::read(p.op)?;
     let pending = if let Body::Collect(c) = &op.body {
         let end = p.sets.len().checked_sub(50 * COLLECTION_ROOM).ok_or(Refused::Memory)?;
@@ -1110,32 +929,23 @@ fn digest(p: &mut Parts<'_>, left: &mut Budget) -> Res<Option<Dg>> {
     if pending.is_some() && !left.pay(2) {
         return Ok(None);
     }
-    // The open blocks and the notes' tree are some thirty blocks at most, and the roots come to them.
-    if !left.pay(32 + (32 * v.n_anchors).div_ceil(super::RATE as u64)) {
+    if !left.pay(16 + (32 * p.view.n_anchors).div_ceil(super::RATE as u64)) {
         return Ok(None);
     }
-    p.run.lists = 0;
-    Ok(Some(commitment(v, &p.run.list, pending.as_ref())))
+    Ok(Some(commitment(p.view, pending.as_ref())))
 }
 
 fn digit(next: u64, l: usize) -> usize {
     (next >> (2 * l)) as usize & 3
 }
 
-/// [`digest`], given those of the two active lists.
+/// [`digest`]: global nullifiers (`solana-squared.global-nullifiers/v1`), notes frontier, and anchors under `solana-squared.shielded/v3`.
 #[inline(never)]
-fn commitment(v: &View, lists: &[[u64; 7]; 2], pending: Option<&D50>) -> Dg {
-    let mut open = [0; 66 * (LEVELS + 1)];
-    for (o, b) in v.open.iter().zip(open.chunks_exact_mut(66)) {
-        b[..8].copy_from_slice(&o.run.to_le_bytes());
-        b[8..58].copy_from_slice(&bytes50(&o.root));
-        b[58..].copy_from_slice(&o.next.to_le_bytes());
-    }
-    let mut head = [0; 32];
-    for (w, b) in [LEVELS as u64, DEPTH as u64, v.start, v.cur].iter().zip(head.chunks_exact_mut(8)) {
-        b.copy_from_slice(&w.to_le_bytes());
-    }
-    let nullifiers = digest50_framed(b"solana-squared.routed-nullifiers/v2", &[&head, &bytes50(&lists[0]), &bytes50(&lists[1]), &open, bytes(&v.closed)]);
+fn commitment(v: &View, pending: Option<&D50>) -> Dg {
+    let nullifiers = digest50_framed(
+        b"solana-squared.global-nullifiers/v1",
+        &[&v.depth.to_le_bytes(), &bytes50(&v.root), &v.next_nf.to_le_bytes()],
+    );
     let mut s = Sponge::new(12);
     let label = b"solana-squared.shielded-notes/v1";
     s.absorb_u64(label.len() as u64);
@@ -1157,48 +967,6 @@ fn commitment(v: &View, lists: &[[u64; 7]; 2], pending: Option<&D50>) -> Dg {
 /// The witness from where it is used up to.
 fn witness<'a>(p: &Parts<'a>) -> Reader<'a> {
     Reader(&p.wit[p.run.used as usize..])
-}
-
-/// End the epochs before the leg's (`RoutedVerifier::advance_to`).
-#[inline(never)]
-fn advance(p: &mut Parts<'_>, left: &mut Budget) -> Res<bool> {
-    let epoch = p.run.of[7][2] / Op::read(p.op)?.of.epoch_slots.max(1);
-    // What a new block's tree is, once a call.
-    if p.view.cur < epoch && !pay(left, 2 * DEPTH + 2) {
-        return Ok(false);
-    }
-    let empty = if p.view.cur < epoch { words50(&genesis()) } else { [0; 7] };
-    while p.view.cur < epoch {
-        let c = p.view.cur;
-        while p.run.sub as usize <= LEVELS && (c + 1) % (1 << p.run.sub) == 0 {
-            // Both roots of a path in the map, which has two entries an epoch: a path of twenty is of a million of them.
-            if !pay(left, 46) {
-                return Ok(false);
-            }
-            let l = p.run.sub as usize;
-            let mut r = witness(p);
-            let root = bytes50(&p.view.open[l].root);
-            p.view.closed = put(&p.view.closed, &place(l as u32, c >> l), &value(&root), &mut r)?;
-            p.run.used = (p.wit.len() - r.0.len()) as u64;
-            p.view.open[l] = Open { run: (c + 1) >> l, root: empty, next: 1 };
-            p.run.sub += 1;
-        }
-        let (a, b) = (50 * p.view.before as usize, 50 * p.view.now as usize);
-        p.sets.copy_within(a..a + b, 0);
-        (p.view.before, p.view.now, p.view.cur, p.run.sub) = (p.view.now, 0, c + 1, 0);
-    }
-    Ok(true)
-}
-
-/// The root of a block's tree without nullifiers: the gap from the least value to the greatest, and empty leaves.
-#[inline(never)]
-fn genesis() -> D50 {
-    let (mut x, mut e) = (leaf(&[0; 50], &[0xFF; 50]), leaf(&[0; 50], &[0; 50]));
-    for _ in 0..DEPTH {
-        x = hash_node(&x, &e);
-        e = hash_node(&e, &e);
-    }
-    x
 }
 
 /// What a trade moves into the account (`shielded_amm::moves`), for a pool that is another account.
@@ -1229,7 +997,6 @@ fn read(p: &Parts<'_>) -> Res {
     if k.floor == 0 || k.floor >= LIMIT || k.asset == 0 {
         return Err(Refused::Rule);
     }
-    // The digest of a transaction: its salt, what it pays above, and its accounts in order.
     let tx = |salt: &Dg, owed: &Dg, keys: &[u8]| (0..keys.len() / 32).fold(compress(&ZERO, &compress(salt, owed)), |x, i| compress(&x, &root_at(keys, i)));
     let known = |s: &[u8]| s.chunks_exact(SPENT).all(|s| p.view.anchors[..p.view.n_anchors as usize].contains(&root_at(s, 0)));
     let (named, moved) = match &o.body {
@@ -1293,7 +1060,6 @@ fn read(p: &Parts<'_>) -> Res {
             if late || !priced(m, &t.rate) || !known(t.spends) || t.passed.chunks_exact(32).any(|x| x == [0; 32]) {
                 return Err(Refused::Rule);
             }
-            // The pool's leg says that it is this transaction's.
             (of[0], m)
         }
         Body::Flow(f) => {
@@ -1314,109 +1080,58 @@ fn read(p: &Parts<'_>) -> Res {
     Ok(())
 }
 
-/// Record the leg's nullifiers, each shown unspent since the account's first epoch (`RoutedVerifier::{accept, commit}`).
+/// Record the leg's nullifiers sequentially into the global sorted-gap tree (`PanZk.Pool.GlobalNullifiers.stepBatch`),
+/// automatically doubling depth in `O(1)` when `next_nf == 2^depth` and `depth < MAX_DEPTH`.
 #[inline(never)]
 fn spend(p: &mut Parts<'_>, left: &mut Budget) -> Res<bool> {
     let o = Op::read(p.op)?;
     while (p.run.part as usize) < o.nullifiers() {
-        let nf = o.nullifier(p.run.part as usize);
-        // The first word of a nullifier's witness is the end of what its openings show, and the rest of it follows.
-        if !history(p, nf, left)? {
-            return Ok(false);
+        let d = p.view.depth as usize;
+        if !(START_DEPTH..=MAX_DEPTH).contains(&d) {
+            return Err(Refused::Account);
         }
-        (p.run.part, p.run.sub) = (p.run.part + 1, 0);
-    }
-    Ok(true)
-}
-
-/// The next parts of a nullifier's witness: 0 is where its horizon is, then its openings, then its insertions. `sub` counts them, and the horizon is read again
-/// from the start of the witness of this nullifier, which `state[0]` has meanwhile: no digest is under way.
-#[inline(never)]
-fn history(p: &mut Parts<'_>, nf: &[u8], left: &mut Budget) -> Res<bool> {
-    let (start, cur) = (p.view.start, p.view.cur);
-    if p.run.sub == 0 {
-        if !pay(left, 4) {
-            return Ok(false);
-        }
-        let mut r = witness(p);
-        let until = r.u64()?;
-        if !(start <= until && until <= cur && cur - until <= 1) {
-            return Err(Refused::Rule);
-        }
-        for e in until..=cur {
-            let x = routed(nf, 0, e);
-            let (a, b) = (50 * p.view.before as usize, 50 * p.view.now as usize);
-            let of = if e == cur { &p.sets[a..a + b] } else { &p.sets[..a] };
-            if of.chunks_exact(50).any(|y| y == x) {
+        // Automatic O(1) depth doubling when full (resumable if budget runs out before insert).
+        if p.view.next_nf == (1u64 << d) {
+            if d >= MAX_DEPTH {
                 return Err(Refused::Rule);
             }
+            if !pay(left, d + 2) {
+                return Ok(false);
+            }
+            let e = empty_subtree(d);
+            let cur = bytes50(&p.view.root);
+            p.view.root = words50(&hash_node(&cur, &e));
+            p.view.depth += 1;
         }
-        (p.run.state[0], p.run.used, p.run.sub) = (until, (p.wit.len() - r.0.len()) as u64, 1);
-    }
-    while let Some((level, run)) = cover(start, p.run.state[0], p.run.sub as usize - 1) {
-        if !pay(left, DEPTH + 60) {
+        let d = p.view.depth as usize;
+        if !pay(left, 4 * d + 6) {
             return Ok(false);
         }
+        let x = global_nullifier(o.nullifier(p.run.part as usize));
         let mut r = witness(p);
-        opened(&p.view.closed, &routed(nf, level, run), level, run, &mut r)?;
-        (p.run.used, p.run.sub) = ((p.wit.len() - r.0.len()) as u64, p.run.sub + 1);
+        insert(p.view, d, &x, &mut r)?;
+        p.run.used = (p.wit.len() - r.0.len()) as u64;
+        p.run.part += 1;
     }
-    // Which level is next is told by what is left of the cover: it is over.
-    let past = (0..).find(|j| cover(start, p.run.state[0], *j).is_none()).unwrap_or(0) as u64 + 1;
-    while p.run.sub - past <= LEVELS as u64 {
-        if !pay(left, 4 * DEPTH + 6) {
-            return Ok(false);
-        }
-        let l = (p.run.sub - past) as usize;
-        let (x, mut r) = (routed(nf, l as u32, cur >> l), witness(p));
-        insert(&mut p.view.open[l], &x, &mut r)?;
-        if l == 0 {
-            // Among the epoch's, in order.
-            let (from, n) = (50 * p.view.before as usize, p.view.now as usize);
-            let set = p.sets.get_mut(from..from + 50 * (n + 1)).ok_or(Refused::Memory)?;
-            let at = (0..n).find(|i| cmp_digest50(set[50 * i..50 * i + 50].try_into().expect("50 bytes"), &x) != Ordering::Less).unwrap_or(n);
-            set.copy_within(50 * at..50 * n, 50 * at + 50);
-            set[50 * at..50 * at + 50].copy_from_slice(&x);
-            p.view.now += 1;
-        }
-        (p.run.used, p.run.sub) = ((p.wit.len() - r.0.len()) as u64, p.run.sub + 1);
-    }
-    p.run.state[0] = 0;
     Ok(true)
 }
 
-/// Whether the closed block has no `x`: its root is in the map, and `x` is inside a gap of its tree. Read are the root, the path in the map, the gap's place and ends,
-/// and the path in the tree.
+/// Put `x` into the global sorted-gap tree at depth `d`: the live gap `(lo, hi)` at `i < next_nf`
+/// is split into `(lo, x)` at `i` and `(x, hi)` at `next_nf` (replacing empty `(0, 0)`).
 #[inline(never)]
-fn opened(closed: &Dg, x: &D50, level: u32, run: u64, r: &mut Reader<'_>) -> Res {
-    let root = d50(r)?;
-    let p = place(level, run);
-    if map_root(&p, entry(&p, &value(root)), beside(r)?) != *closed {
-        return Err(Refused::Account);
-    }
-    let (i, lo, hi, path) = (r.u64()?, d50(r)?, d50(r)?, r.take(PATH)?);
-    let inside = cmp_digest50(lo, x) == Ordering::Less && cmp_digest50(x, hi) == Ordering::Less;
-    if i >> DEPTH != 0 || !inside || root_over(leaf(lo, hi), i, path) != *root {
-        return Err(Refused::Rule);
-    }
-    Ok(())
-}
-
-/// Put `x` into an open block: the gap it is in is cut there, and the part after it is the next leaf (`routed_nullifiers::verify_insert` of one value). Read are the
-/// gap's place and ends, its path, and the path of the next leaf once the gap is cut.
-#[inline(never)]
-fn insert(o: &mut Open, x: &D50, r: &mut Reader<'_>) -> Res {
+fn insert(v: &mut View, d: usize, x: &D50, r: &mut Reader<'_>) -> Res {
+    let path_len = 50 * d;
     let (i, lo, hi) = (r.u64()?, d50(r)?, d50(r)?);
-    let (own, next) = (r.take(PATH)?, r.take(PATH)?);
+    let (own, next) = (r.take(path_len)?, r.take(path_len)?);
     let inside = cmp_digest50(lo, x) == Ordering::Less && cmp_digest50(x, hi) == Ordering::Less;
-    if !inside || i >= o.next || o.next >> DEPTH != 0 || words50(&root_over(leaf(lo, hi), i, own)) != o.root {
+    if !inside || i >= v.next_nf || v.next_nf >> d != 0 || root_over(leaf(lo, hi), i, own) != bytes50(&v.root) {
         return Err(Refused::Rule);
     }
     let cut = root_over(leaf(lo, x), i, own);
-    if root_over(leaf(&[0; 50], &[0; 50]), o.next, next) != cut {
+    if root_over(leaf(&[0; 50], &[0; 50]), v.next_nf, next) != cut {
         return Err(Refused::Rule);
     }
-    (o.root, o.next) = (words50(&root_over(leaf(x, hi), o.next, next)), o.next + 1);
+    (v.root, v.next_nf) = (words50(&root_over(leaf(x, hi), v.next_nf, next)), v.next_nf + 1);
     Ok(())
 }
 
@@ -1523,8 +1238,7 @@ impl Pool {
     }
 }
 
-/// The leg of the pool that the last leg gave its order: the order is run here, as the pool's program does (Lean `PanZk.Zkvm.ProofFission`). Data: the account's
-/// commitment after, lamports and tokens moved in, the nonce, the slot; the digest of the book in its key, the pool's fees (four words), and the pool before.
+/// The leg of the pool that the last leg gave its order: the order is run here, as the pool's program does (Lean `PanZk.Zkvm.ProofFission`).
 #[inline(never)]
 pub fn pool(h: &mut Head, data: &[u8]) -> Res {
     if h.magic != super::MAGIC || h.phase != super::ORDERED {

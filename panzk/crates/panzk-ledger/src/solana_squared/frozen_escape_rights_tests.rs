@@ -193,7 +193,7 @@ fn every_dealer_basis_pays_its_market_price() {
         let prices = k.pays(outcome.as_ref().unwrap_or(&Outcome::Failure)).unwrap();
         let legs = k.basis.legs();
         let market = home_of(&short(&k.digest()), None, &ZERO, 0);
-        let state = State { view: View::new(0), sets: 3, outcome, hall: None };
+        let state = State { view: View::new(), sets: 3, outcome, hall: None };
         let units = 9_000_001;
         let mut paid = 0;
         for (i, price) in prices.iter().enumerate() {
@@ -220,7 +220,7 @@ fn a_signer_and_a_note_retire_the_same_debt() {
     use crate::solana_squared::step::Batch;
     let k = partition(Basis::Escrow, 1 << 20);
     let market = home_of(&short(&k.digest()), None, &ZERO, 0);
-    let state = State { view: View::new(0), sets: 10, outcome: Some(Outcome::Valid(0)), hall: None };
+    let state = State { view: View::new(), sets: 10, outcome: Some(Outcome::Valid(0)), hall: None };
     let d = ScoringDealerState { b: 1, cash: 0, inventory: vec![0, 10], states: vec![vec![0; 2]; 2], kappa_bps: 1, kappa_prime_bps: 2 };
     let dk = DealerKey::of(market, &d, 0);
     let (vk, cm) = (short(&dk.digest()), short(&dealer_commitment(&d)));

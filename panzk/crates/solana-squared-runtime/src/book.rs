@@ -81,7 +81,7 @@ use panzk_zkvm::solana_squared::flow_settle::SelfTerms;
 use panzk_zkvm::solana_squared::note_box::NoteBox;
 use panzk_zkvm::solana_squared::reverse_order::{self, ReverseLeg};
 use panzk_zkvm::solana_squared::operator::signed_by;
-use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
+use panzk_zkvm::solana_squared::global_nullifiers::Bucket;
 use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Consolidation, FlowBatch, FlowPaid, FlowSelfSettle, FlowSpend, Hash, OpenedFlow, Opening, Shielded, ShieldedKey, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, consolidate_binding, exit_binding, flow_order_binding_of, flow_order_digest, flow_self_settle_binding, renew_binding};
@@ -544,11 +544,13 @@ impl Env {
         Err(self.lane_is_full(slot.unwrap_or(0)))
     }
 
-    /// What an owner is told whose private action L1's account of claims has no room for at `slot`. The nullifiers of an epoch are in it until the next is over.
-    fn lane_is_full(&self, slot: u64) -> String {
-        let of = self.pool.as_ref().map_or(1, |p| p.shielded.epoch_slots.max(1));
-        let left = (slot / of + 2).saturating_mul(of) - slot;
-        format!("{LANE_FULL}: so many private notes were spent of late that Solana has no room to be shown another now. There is room again in {} minutes at the latest, and sooner if others spend less. Your note is not spent, and nothing of yours is locked", left.saturating_mul(self.slot_ms).div_ceil(60_000))
+    /// What an owner is told whose private action L1's account of claims has no room for at `_slot`.
+    fn lane_is_full(&self, _slot: u64) -> String {
+        format!(
+            "{LANE_FULL}: this private leg exceeds Solana's {} KiB claims account budget ({} KiB kept for exits). Your note is not spent, and nothing of yours is locked",
+            self.most_claims >> 10,
+            crate::l1_shown::KEPT_FOR_EXITS >> 10,
+        )
     }
 
     /// How many orders of a flow curve one leg of `notes` can clear at `slot`, for L1 to be shown it in the account whose rent every settler has. Any number where L1 is shown no leg.
@@ -556,11 +558,9 @@ impl Env {
         self.orders_beside(notes, slot, 0)
     }
 
-    /// How many a sum may be opened of, that is asked for at `slot` and clears in a later one or never. By then an envelope can have held a spend, and an epoch can have ended, after which each spend is
-    /// shown to be new in one block more.
+    /// How many a sum may be opened of, that is asked for at `slot` and clears in a later one or never.
     pub(crate) fn orders_to_open(&self, notes: &Shielded, slot: u64) -> Result<usize, String> {
-        let next = slot.saturating_add(notes.key.epoch_slots);
-        Ok(self.orders_beside(notes, slot, SPARE_CLAIMS)?.min(self.orders_beside(notes, next, SPARE_CLAIMS)?))
+        self.orders_beside(notes, slot, SPARE_CLAIMS)
     }
 
     fn orders_beside(&self, notes: &Shielded, slot: u64, spare: usize) -> Result<usize, String> {
@@ -1984,10 +1984,10 @@ impl DeskState {
 
     /// The shielded account's nullifiers, one bucket for each epoch from `from` to `to`, or to the account's own where that comes first.
     pub fn buckets(&self, from: u64, to: u64) -> Result<Vec<Bucket>, String> {
-        let n = self.notes.as_ref().ok_or("no shielded account")?.nullifiers();
+        let n = self.notes.as_ref().ok_or("no shielded account")?;
         let to = to.min(n.epoch());
-        if from < n.start() || from > to {
-            return Err(format!("the account's epochs are {} to {}", n.start(), n.epoch()));
+        if from < n.first_epoch() || from > to {
+            return Err(format!("the account's epochs are {} to {}", n.first_epoch(), n.epoch()));
         }
         // They are in the order of their epochs.
         let at = |e: u64| self.spent.partition_point(|x| x.1 < e);
@@ -2045,7 +2045,9 @@ impl DeskState {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (
                 a.commitment() == b.commitment()
                 && a.note_root() == b.note_root()
-                && a.nullifiers().epoch() == b.nullifiers().epoch()
+                && a.epoch() == b.epoch()
+                && a.nullifiers().depth() == b.nullifiers().depth()
+                && a.nullifiers().next() == b.nullifiers().next()
                 && a.anchors() == b.anchors()
                 && a.reserve() == b.reserve()
                 && a.pending() == b.pending()
@@ -2123,7 +2125,7 @@ impl DeskState {
         let a_pool = |w: &mut BinWriter, p: &Pool| [p.lamports, p.tokens, p.fees, p.withheld].into_iter().for_each(|v| w.u64(v));
         w.opt(self.pool.as_ref(), a_pool);
         w.opt(self.notes.as_ref(), |w, n| {
-            w.u64(n.nullifiers().epoch());
+            w.u64(n.epoch());
             w.bytes(n.anchors().as_flattened());
             w.u32((self.leaves.len() * 32) as u32);
             for cm in self.leaves.iter() {
@@ -2475,6 +2477,9 @@ impl DeskState {
         let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
         let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
+            if epoch > p.shielded.epoch(s.ledger.slot) {
+                return Err("shielded epoch exceeds ledger slot".into());
+            }
             s.opened_notes = opened;
             let mut sh = Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?;
             let mut p_map = BTreeMap::new();

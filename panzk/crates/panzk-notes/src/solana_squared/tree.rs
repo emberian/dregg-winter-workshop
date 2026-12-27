@@ -3,20 +3,6 @@
 
 pub use panzk_unimodular_clearing::trie::{Hash, Trie, value_hash};
 
-/// BLAKE3 as a vault on Solana has it, for whoever reads this map as the vault does (`dsig_solana_wire::note_out`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HostBlake3;
-
-impl dsig_solana_wire::note_out::Blake3 for HostBlake3 {
-    fn blake3(&self, parts: &[&[u8]]) -> Hash {
-        let mut h = blake3::Hasher::new();
-        parts.iter().for_each(|p| {
-            h.update(p);
-        });
-        *h.finalize().as_bytes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     /// The vault has no syscall for this hash and computes it.

@@ -32,8 +32,8 @@ pub use dsig_dark_coord::dark_dispatch::{Committee, Shape};
 use dsig_solana_wire::ledger_run::Crossing;
 
 use super::credentials::{Admission, ScopedActionBook, Standing, Venue, claim, scope_id};
-use super::routed_nullifiers::{Block, RoutedArchive, closing, cover};
-use super::shielded_amm::{LADDER, Opening, Routed, View};
+use super::global_nullifiers::GlobalArchive;
+use super::shielded_amm::{Opening, Routed, View};
 use super::shielded_note::{Hash, Owned, Spending, exit_binding, exit_notes, note_asset, scope};
 use super::shielded_spend::{Spend, spend_circuit};
 use super::step::{Root, short, wide};
@@ -119,10 +119,6 @@ impl CellKey {
     /// What the asker pays in (Lean `Cell.budget`).
     pub fn budget(&self) -> i64 {
         revenue(&self.demand, &vec![self.cap; self.demand.len()])
-    }
-
-    fn epoch(&self, slot: u64) -> u64 {
-        slot / self.epoch_slots.max(1)
     }
 
     /// The dispatch that `prices` clear, in the cell at `scope`.
@@ -310,7 +306,6 @@ impl CellLeg {
         }
         let scope = scope(inst, &short(&st.key));
         let mut s = self.before.clone();
-        s.view.advance(self.key.epoch(st.slot))?;
         let moved = self.action.effect(&self.key, &scope, &mut s, st.slot, Some(profile))?;
         if !self.action.pays(&self.key, &st.tx, &st.key, moved) {
             return Err("the transaction pays somebody else".into());
@@ -339,7 +334,7 @@ pub struct Cell {
     scope: Hash,
     tree: SparsePool5Tree,
     leaves: Vec<Hash>,
-    archive: RoutedArchive,
+    archive: GlobalArchive,
 }
 
 pub struct Made {
@@ -349,14 +344,13 @@ pub struct Made {
 }
 
 impl Cell {
-    /// The cell made at `slot`, at `address` of the ledger `inst`.
-    pub fn new(key: CellKey, inst: &Root, address: &Root, slot: u64) -> Self {
-        let born = key.epoch(slot);
-        let mut view = View::new(born);
+    /// The cell made at `_slot`, at `address` of the ledger `inst`.
+    pub fn new(key: CellKey, inst: &Root, address: &Root, _slot: u64) -> Self {
+        let mut view = View::new();
         view.close();
         let state = State { view, book: ScopedActionBook::default(), plants: Vec::new(), phase: Phase::Unpaid };
         let tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth");
-        Cell { scope: scope(inst, address), key, state, tree, leaves: Vec::new(), archive: RoutedArchive::starting(LADDER, born) }
+        Cell { scope: scope(inst, address), key, state, tree, leaves: Vec::new(), archive: GlobalArchive::new() }
     }
 
     pub fn scope(&self) -> Hash {
@@ -377,18 +371,13 @@ impl Cell {
     /// The leg of `action` at `slot`, and the cell after it. What the move shows is not checked here.
     pub fn leg(&self, action: Move, slot: u64) -> Result<Made, String> {
         let mut after = self.clone();
-        let epoch = self.key.epoch(slot);
-        let mut blocks: Vec<Block> = closing(LADDER.levels, self.state.view.nullifiers.epoch(), epoch);
-        after.state.view.advance(epoch)?;
-        after.archive.advance_to(epoch);
         let moved = action.effect(&self.key, &self.scope, &mut after.state, slot, None)?;
-        let (born, now) = (after.state.view.nullifiers.start(), after.state.view.nullifiers.epoch());
         let mut routed = Vec::new();
         for nf in action.nullifiers() {
-            let tx = after.archive.spend(&nf, born, now).ok_or("a note spent before")?;
-            blocks.extend(cover(LADDER.levels, tx.born, tx.horizon));
-            let inserts = after.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
-            let r = Routed { tx, inserts };
+            if !after.archive.is_unspent(&nf) {
+                return Err("a note spent before".into());
+            }
+            let r = after.archive.insert(&nf).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
             after.state.view.spend(&[nf], std::slice::from_ref(&r))?;
             routed.push(r);
         }
@@ -397,8 +386,7 @@ impl Cell {
         made.iter().try_for_each(|c| after.tree.insert(*c).map(|_| ()).ok_or("a note the tree does not take"))?;
         after.leaves.extend(made);
         after.state.view.close();
-        let view = View { nullifiers: self.state.view.nullifiers.prune(&blocks), ..self.state.view.clone() };
-        let leg = CellLeg { key: self.key.clone(), before: State { view, ..self.state.clone() }, action, routed };
+        let leg = CellLeg { key: self.key.clone(), before: self.state.clone(), action, routed };
         Ok(Made { leg, after, moved })
     }
 }

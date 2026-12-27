@@ -5,9 +5,9 @@ import SolanaLift.Vault.OutFrozen
 /-!
 # A shielded note leaves a frozen vault
 
-`dsig_solana_wire::note_out` (Lean `PanZk.Zkvm.ShieldedFrozenExit`, `Moves.note`). The owner of a note shows a spend of it. The spend's root is one that the settled state keeps, neither of its nullifiers was
-spent when the state was settled, neither left since, and the account's port has the lamports. That is more hashing than one transaction has units for, so it is a run, an account of its own: `open_` begins it with
-the spend, the account's record and its key, `items` reads the notes' state and then one block of the nullifiers after another, and `out` pays, on the receipt of the verifier's program that the key names.
+`dsig_solana_wire::note_out` (Lean `PanZk.Zkvm.ShieldedFrozenExit`, `PanZk.Pool.GlobalNullifiers`, `Moves.note`). The owner of a note shows a spend of it. The spend's root is one that the settled state keeps, neither of its nullifiers was
+spent when the state was settled (each lies inside a live gap of the global dynamic-depth tree under `(depth, root)`), neither left since, and the account's port has the lamports. It is a run account: `open_` begins it with
+the spend, the account's record and its key, `items` reads the notes' state and then the two global-tree openings, and `out` pays, on the receipt of the verifier's program that the key names.
 
 What a note's nullifier is scoped to is the ledger's instance, which a vault does not have at hand: whoever opens a run shows what the ledger is made of (`instance_`, `dsig_solana_wire::ledger_name`).
 -/
@@ -29,10 +29,10 @@ def opClose := 93
 def runTag := "SSQNOTE1"
 def markTag := "SSQNFOUT"
 /-- Key `i` of the run: its payer, the vault, the account, who is paid, the verifier's program, the digest that it seals the circuit under, the statement, the two nullifiers, the root, the account's
-commitment and the root of the map of closed blocks. -/
+commitment, and extra bytes (`growing[32..50]` for waiting escrows). -/
 def nk (i : Nat) : Nat := aData + 8 + 32 * i
 def nOpen := aData + 392
-/-- Its numbers: the port's lamports, those that leave, the least tier, the first epoch and the last, the blocks to read, those that are, and what is read next. -/
+/-- Its numbers: the port's lamports, those that leave, the least tier, the global tree's depth and leaf count, two reserved words, and what is read next. -/
 def nw (i : Nat) : Nat := aData + 448 + 8 * i
 def nLen := 512
 
@@ -110,7 +110,7 @@ def open_ : Stm :=
     -- The account of the last settled state.
     put xAt (at_ gFrom), put xLeft (at_ gEnd - at_ gFrom), Out.settled, .call Crossing.fAccount, must 1012 (eq (at_ xLeft) 0),
     differ 1013 32 s s 72 104, need 1014 [eq (w8 Crossing.rec_ 64) 5, eq (w8 Crossing.rec_ 64) 6],
-    .call fVk, same 1015 32 (lit lanes) Crossing.rec_ 0 32, must 1015 (eq (w8 k kShape) (lit levels)), must 1015 (eq (w8 k (kShape + 8)) (lit depth)), need 1015 [eq (w1 k kTier) 1, eq (w1 k kTier) 2],
+    .call fVk, same 1015 32 (lit lanes) Crossing.rec_ 0 32, must 1015 (eq (w8 k kShape) (lit startDepth)), must 1015 (eq (w8 k (kShape + 8)) (lit maxDepth)), need 1015 [eq (w1 k kTier) 1, eq (w1 k kTier) 2],
     put bPort 0, .unless (eq (w8 Crossing.rec_ 160) 0) <| put bPort (w8 Crossing.rec_ 168),
     must 1016 (ne out 0), must 1016 (lt out limit), must 1016 (le out (at_ bPort)),
     -- What the verifier's receipt is for.
@@ -122,27 +122,27 @@ def open_ : Stm :=
     copy 32 nrun k (nk 5) kSealed, copy 32 nrun (lit pOut) (nk 6), copy 64 nrun s (nk 7) 72, copy 32 nrun s (nk 9) 40, copy 32 nrun Crossing.rec_ (nk 10) 128,
     .st .b8 nrun (nw 0) (at_ bPort), .st .b8 nrun (nw 1) out, .st .b8 nrun (nw 2) (w1 k kTier), .st .b8 nrun (nw 7) 1]
 
-/-! ## The state, and the blocks -/
+/-! ## The state, and the two global-tree openings -/
 
 /-- The account is a run. -/
 def isRun (a : E) : Stm := .all [put bRun a, owned 1020 nrun, must 1021 (eq (w8 nrun aLen) (lit nLen)), must 1021 (eq (w8 nrun aData) (.lit (word runTag)))]
 /-- The first account signs, and the second is its run. -/
 def ofPayer : Stm := .all [signer 1022 (acct 0), isRun (acct 1), same 1023 32 nrun (acct 0) (nk 0) aKey]
 
-/-- The notes' state, which is what the account's commitment is of: the digest of the notes' tree as it grows, the roots, and of the nullifiers the ladder, the two active epochs' digests, the open blocks and the root
-of the map. The digest of the tree is at `qI` after it, and the roots from there on up to `qJ`. -/
+/-- The notes' state (`View::shown`): the digest of the notes' tree as it grows (50 B), the roots (2 + 32*n B), and the global nullifier tree (`depth: u64`, `root: 50 B`, `next: u64`, 66 B).
+Validates `startDepth <= depth <= maxDepth` and `1 <= next <= 2^depth` before storing `(depth, next, root)` in the run. -/
 def stateRead : Stm :=
   let a := at_ qI
   let r := at_ qJ
-  let word_ (i : Nat) : E := w8 r (8 * i)
+  let depth_ : E := w8 r 0
+  let next_ : E := w8 r 58
   .all [
-    put a_ (at_ gFrom), has 1030 52, put qK (.bin .lsh (w2 a 50) 5), must 1030 (le (at_ qK) (lit (32 * anchors))), pass 52, has 1030 (at_ qK), pass (at_ qK), put qJ (at_ gFrom), has 1030 (lit (132 + 594 + 32)), pass (lit (132 + 594 + 32)),
-    framed "solana-squared.routed-nullifiers/v2" [(r, 32), (r + 32, 50), (r + 82, 50), (r + 132, 594), (r + 726, 32)], copy 50 (lit qA50) (lit lanes),
+    put a_ (at_ gFrom), has 1030 52, put qK (.bin .lsh (w2 a 50) 5), must 1030 (le (at_ qK) (lit (32 * anchors))), pass 52, has 1030 (at_ qK), pass (at_ qK),
+    put qJ (at_ gFrom), has 1030 66, pass 66,
+    framed "solana-squared.global-nullifiers/v1" [(r, 8), (r + 8, 50), (r + 58, 8)], copy 50 (lit qA50) (lit lanes),
     framed "solana-squared.shielded/v3" [(a, 50), (a + 52, at_ qK), (lit qA50, 50)], same 1031 32 (lit lanes) nrun 0 (nk 10),
-    must 1031 (eq (word_ 0) (lit levels)), must 1031 (eq (word_ 1) (lit depth)), must 1031 (le (word_ 2) (word_ 3)), must 1031 (lt (word_ 3) limit), must 1031 (eq (w8 r 132) (word_ 3)),
-    copy 32 nrun r (nk 11) 726, copy 50 nrun r nOpen 140, .st .b8 nrun (nw 3) (word_ 2), .st .b8 nrun (nw 4) (word_ 3),
-    -- How many blocks there are before the epoch of the state: none of them is so far on.
-    put cBorn (word_ 2), put cH (word_ 3), put cLeft (.lit 0x8000000000000000), .call fCover, .st .b8 nrun (nw 5) (.lit 0x8000000000000000 - at_ cLeft)]
+    must 1031 (le (lit startDepth) depth_), must 1031 (le depth_ (lit maxDepth)), must 1031 (ne next_ 0), must 1031 (le next_ (.bin .lsh 1 depth_)),
+    copy 50 nrun r nOpen 8, .st .b8 nrun (nw 3) depth_, .st .b8 nrun (nw 4) next_]
 where a_ := qI
 
 /-- The spend's root is among those of the state. -/
@@ -153,29 +153,24 @@ def rooted : Stm :=
 
 def state : Stm := .all [stateRead, rooted, .st .b8 nrun (nw 7) 2]
 
-/-- The value at `qRt` is inside a gap of the tree under the root at `nNext`: read are the gap's place and ends, and its path. -/
-def unspent : Stm := .all [
-  gap, has 1040 (lit pathLen), put nPath (at_ gFrom), pass (lit pathLen), must 1041 (eq (.bin .rsh (at_ nGap) (lit depth)) 0), leaf50 (at_ nLo) (at_ nHi), over (at_ nGap) (at_ nPath), same 1042 50 (lit qX) (at_ nNext)]
+/-- The value at `qRt` lies strictly inside a live gap (`idx < next`) of the global tree of depth `nd (nw 3)` under `nNext`. -/
+def unspent : Stm :=
+  let d := nd (nw 3)
+  let plen : E := d * 50
+  .all [
+    must 1041 (le (lit startDepth) d), must 1041 (le d (lit maxDepth)),
+    gap, has 1040 plen, put nPath (at_ gFrom), pass plen, must 1041 (lt (at_ nGap) (nd (nw 4))), must 1041 (eq (.bin .rsh (at_ nGap) d) 0),
+    leaf50 (at_ nLo) (at_ nHi), over (at_ nGap) (at_ nPath) d, same 1042 50 (lit qX) (at_ nNext)]
 
-/-- The root of the next block, at `nNext`. The closed blocks of the cover come first, each with the root of its tree and its path in the map, from the leaf up; the open one of the first level is last. -/
-def blockRoot : Stm := .all [
+/-- The nullifier that is key `i` of the run is not in the global tree. -/
+def absent (i : Nat) : Stm := .all [globalNf (nrun + lit (nk i)), unspent]
+
+/-- Both nullifiers are absent from the settled global tree: finishes the run in one step regardless of network age. -/
+def block : Stm := .all [
   must 1043 (eq (nd (nw 7)) 2),
-  .ite (lt (nd (nw 6)) (nd (nw 5)))
-    (.all [
-      put cBorn (nd (nw 3)), put cH (nd (nw 4)), put cLeft (nd (nw 6)), .call fCover, must 1043 (eq (at_ cHit) 1), has 1044 51, put nNext (at_ gFrom), pass 50,
-      value (at_ nNext), copy 32 (lit mVal) (lit bCv), place (at_ cL) (at_ cAt), entry (lit qPl) (lit mVal), put mI (w1 (at_ gFrom)), pass 1, has 1044 (.bin .lsh (at_ mI) 5),
-      .unless (eq (at_ mI) 0) <| .loop (.all [put mI (at_ mI - 1), put mO (at_ gFrom), pass 32, .call fBranch]) (ne (at_ mI) 0), same 1045 32 (lit bCv) nrun 0 (nk 11)])
-    (.all [put nNext (nrun + lit nOpen), put cL 0, put cAt (nd (nw 4))])]
-
-/-- The nullifier that is key `i` of the run is not in that block. -/
-def absent (i : Nat) : Stm := .all [routed (nrun + lit (nk i)) (at_ cL) (at_ cAt), unspent]
-
-/-- And the block is read. -/
-def blockRead : Stm := .all [
-  .st .b8 nrun (nw 6) (nd (nw 6) + 1), .unless (le (nd (nw 6)) (nd (nw 5))) <| .st .b8 nrun (nw 7) 3]
-
-/-- One block: neither nullifier is in it. -/
-def block : Stm := .all [blockRoot, absent 7, absent 8, blockRead]
+  put nNext (nrun + lit nOpen),
+  absent 7, absent 8,
+  .st .b8 nrun (nw 7) 3]
 
 /-- Data: a 0 and what the run reads next, or a 1 and where that begins in an account and how many bytes. Accounts: the run's payer (signer), the run, and that account. -/
 def items : Stm := .all [

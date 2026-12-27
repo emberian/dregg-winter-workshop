@@ -20,7 +20,7 @@ use panzk_zkvm::solana_squared::evidence::Exit;
 use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::operator::{Step, certified, follow};
-use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
+use panzk_zkvm::solana_squared::global_nullifiers::GlobalSync;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Owned, Spending};
 use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, flow_order_binding_with};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
@@ -520,8 +520,8 @@ impl Journey {
         })
     }
 
-    /// Fetch and verify `GET /pool/buckets?from=0&to=MAX` via `ObliviousSync` against the certified shielded account commitment.
-    fn verify_pool_buckets(&self) -> Result<(ObliviousSync, u64, usize), String> {
+    /// Fetch and verify `GET /pool/buckets?from=0&to=MAX` via `GlobalSync` against the certified shielded account commitment.
+    fn verify_pool_buckets(&self) -> Result<(GlobalSync, u64, usize), String> {
         let all = self.ask(&format!("/pool/buckets?from=0&to={}", u64::MAX), None)?;
         let commitment: [u8; 32] = unhex(&all["account"]["commitment_hex"])?
             .try_into()
@@ -539,7 +539,7 @@ impl Journey {
             }
             epochs.push(epoch);
         }
-        let mut sync = ObliviousSync::starting(amm::LADDER, num(&all["first_epoch"])?);
+        let mut sync = GlobalSync::starting(num(&all["first_epoch"])?);
         sync.absorb(&epochs, &state).map_err(|e| format!("oblivious pool buckets verification failed: {e:?}"))?;
         Ok((sync, num(&all["epoch"])?, epochs.len()))
     }

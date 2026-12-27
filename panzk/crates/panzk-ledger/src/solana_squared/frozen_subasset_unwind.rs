@@ -416,7 +416,7 @@ mod tests {
     fn a_market_has_what_its_legs_are_worth() {
         let path = Path { feed: Feed::Solana { chain: [0; 32], address: [9; 32], offset: 64 }, read: Read::Whole(Bits { lo: 0, n: 64 }), window: Window { start: 100, every: 1, count: 3 }, stat: Stat::Last };
         let key = MarketKey { basis: Basis::Ranges { cuts: vec![100, 200] }, q: 100, rule: Rule::Path(path), opens: 200, deadline: 1000, epoch_slots: 100, hall: None };
-        let at = |outcome| MarketState { view: View::new(0), sets: 1, outcome, hall: None };
+        let at = |outcome| MarketState { view: View::new(), sets: 1, outcome, hall: None };
         let rates = |state: &MarketState| [0, 1, 2, 3].map(|leg| Worth::Market { key: &key, state }.rate(leg));
         assert_eq!(rates(&at(None)), [Err(Refused::Worthless); 4]);
         assert_eq!(rates(&at(Some(Outcome::Valid(150)))), [Err(Refused::Worthless), Ok(100), Err(Refused::Worthless), Err(Refused::Kind)]);

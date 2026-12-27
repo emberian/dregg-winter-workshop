@@ -32,20 +32,20 @@
 //! filled and how many not, the nullifiers of the first and the commitments. No amount, direction, limit or owner of any of them is in a
 //! leg. An owner that is alone in a batch trades the batch's amount: what is hidden is who among the owners traded what.
 //!
-//! **Nullifiers** are horizon-routed ([`super::routed_nullifiers`], Lean `PanZk.Pool.RoutedNullifiers` and its `Step`): time is
-//! cut into epochs of [`ShieldedKey::epoch_slots`] slots, and a spend's nullifier `nf` routes the value
-//! `routed_nullifier(nf, l, e >> l)` into one block of each level `l` of a ladder. The account keeps the values of its two active
-//! epochs, one root per open block and a map of closed blocks' roots, not every nullifier there ever was. A leg that spends shows
-//! each nullifier unspent since the account's first epoch by at most `2 m` interval openings against closed roots, for an account
-//! younger than `2^m` epochs, `m` up to the ladder's [`LADDER_LEVELS`](super::shielded_note::LADDER_LEVELS), and by one more for each `2^8` epochs
-//! after that ([`Routed`], Lean `cover_length_any`). Every spend names that first epoch as its note's birth: it is a lower bound of every
-//! note's (Lean `bornOk`), so a spend cannot skip the block where its note was spent before (Lean `late_born_double_spend`), and
-//! all spends at one epoch open the same blocks, which says nothing of a note's age.
+//! **Nullifiers** live in one global dynamic-depth sorted-gap Merkle tree ([`super::global_nullifiers`],
+//! Lean `PanZk.Pool.GlobalNullifiers`, `PanZk.Pool.SortedGapNft`): it starts at depth
+//! [`NULLIFIER_START_DEPTH`](super::shielded_note::NULLIFIER_START_DEPTH) (`16`, `65,536` leaves) and
+//! doubles in `O(1)` (`HNode(root, empty[d])`) whenever `next == 2^d` up to
+//! [`NULLIFIER_MAX_DEPTH`](super::shielded_note::NULLIFIER_MAX_DEPTH) (`40`, `~1.1e12` leaves). The
+//! account keeps only `(depth, root, next)` (66 bytes) — never an epoch ladder or active window. Every
+//! spend carries one single-nullifier sorted-gap insertion witness against the global root (`O(depth)`
+//! bytes, independent of note age or elapsed quiet time), so all spends look identical in structure
+//! and reveal nothing of a note's age.
 //!
 //! **When the ledger has ended** and its vault on Solana is frozen, the account stays as the last settled batch left it, and the owner of a
 //! note leaves with it ([`Shielded::leave`], Lean `PanZk.Zkvm.ShieldedFrozenExit`): it proves a spend once more, for the slab verifier
-//! that the account's key names ([`super::shielded_note::WayOut`]), and shows the vault the key, the notes' state and, for each block of the
-//! nullifiers' ladder, that its two nullifiers are not in it ([`Shielded::shown_unspent`]). The vault reads these as
+//! that the account's key names ([`super::shielded_note::WayOut`]), and shows the vault the key, the notes' state and one global-tree
+//! gap opening for each of its two nullifiers ([`Shielded::shown_unspent`]). The vault reads these as
 //! `dsig_solana_wire::note_out` says, pays what the spend moves out, and keeps the two nullifiers.
 //!
 //! For an account whose spends keep the routed note key, birth and cover private, opt in at
@@ -63,7 +63,6 @@ use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_H
 use dreggference_wire::pool5_banked::{BankedCircuit, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
-use dsig_sheetpan::sorted_gap_nft::BatchInsertWitness;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit};
 use dsig_solana_wire::claim_run::{self, Head, Refused, shielded as on_l1};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
@@ -80,8 +79,8 @@ use super::flow_curve::FlowSide;
 use super::flow_keeper::{CLEARING_FEE, FlowClear, KeeperFillCap, clearing_fee};
 pub use super::flow_settle::l1_flow_key;
 use super::flow_settle::{self, SelfTerms, Settled, Terms};
-use super::routed_nullifiers::{self, Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
-use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, consolidate_binding, exit_binding, exit_notes, flow_order_binding_of, flow_self_settle_binding, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, renew_notes_from_total, swap_binding};
+use super::global_nullifiers::{self, GlobalArchive, GlobalSpend, GlobalVerifier, Refusal};
+use super::shielded_note::{NEAR, NULLIFIER_MAX_DEPTH, NULLIFIER_START_DEPTH, SPREAD, TERMS_TAG, consolidate_binding, exit_binding, exit_notes, flow_order_binding_of, flow_self_settle_binding, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, renew_notes_from_total, swap_binding};
 pub use super::shielded_note::{
     CIRCUITS, CLEAR_KEY_SBF, CONSOLIDATE_CIRCUIT, ConsolidateInput, ConsolidateJob, Consolidating, FLOW_KEY_SBF, Hash, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, SecondInput, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
 };
@@ -93,8 +92,8 @@ use super::{Delta, Digest, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 
 pub use panzk_notes::solana_squared::note_keys::SLOTS;
-/// The nullifiers' ladder ([`super::shielded_note::LADDER_LEVELS`], [`super::shielded_note::LADDER_DEPTH`]).
-pub const LADDER: RoutedParams = RoutedParams { levels: LADDER_LEVELS, depth: LADDER_DEPTH };
+/// Initial and maximum depth of the global dynamic-depth sorted-gap nullifier tree.
+pub const NULLIFIER_DEPTH_RANGE: (usize, usize) = (NULLIFIER_START_DEPTH, NULLIFIER_MAX_DEPTH);
 /// Roots a note may be spent under: the last ones, one a leg. An offer that waits is good while the account keeps its root. A frozen vault reads as many.
 pub use dsig_solana_wire::note_out::ANCHORS;
 const NOTE_TAG: &[u8] = b"DRGPN5\x01";
@@ -185,33 +184,17 @@ impl Frontier {
     }
 }
 
-/// What shows one nullifier unspent and records it: its history at the leg's epoch (`tx.nk` is the nullifier), and the insertions
-/// of its routed values into the open blocks of levels `0..=L`.
-#[derive(Clone, Debug)]
-pub struct Routed {
-    pub tx: SpendTx,
-    pub inserts: Vec<BatchInsertWitness>,
-}
+/// What shows one nullifier unspent and records it into the global dynamic-depth sorted-gap tree.
+pub type Routed = GlobalSpend;
 
-impl Routed {
-    /// Bytes of the openings, roots and insertion witnesses.
-    pub fn witness_bytes(&self) -> usize {
-        let insert = |w: &BatchInsertWitness| {
-            16 + 50 * 2 + w.runs.iter().map(|r| 8 + 100 + 50 * r.nullifiers.len()).sum::<usize>()
-                + w.updates.iter().map(|u| 8 + 200 + 50 * u.siblings.len()).sum::<usize>()
-        };
-        self.tx.witness_bytes() + self.inserts.iter().map(insert).sum::<usize>()
-    }
-}
-
-/// A shielded account's state as its receiver needs it: of the closed nullifier blocks, the part a leg asks about. The nullifiers'
-/// first epoch is the account's: no note of it is older, and every spend names it as its note's birth.
+/// A shielded account's state as its receiver needs it (constant 66-byte global nullifier state
+/// `(depth, root, next)`).
 #[derive(Clone, Debug)]
 pub struct View {
     pub notes: Frontier,
     /// The last roots, newest last.
     pub anchors: Vec<Hash>,
-    pub nullifiers: RoutedVerifier,
+    pub nullifiers: GlobalVerifier,
     /// Escrows of cleared keeperless flow orders awaiting owner self-settlement (`PanZk.Pool.FlowSelfSettle.Pending`).
     pub pending: BTreeMap<Hash, FlowClear>,
     /// The venue's reserve (Lean `PanZk.Pool.FlowReserve`): lamports and tokens that the account's port holds beyond its notes, because the
@@ -221,35 +204,23 @@ pub struct View {
 }
 
 impl View {
-    /// Show the view, then absence in each covered block, for one or more notes
-    /// in this tree. Used by both native and partition accounts.
-    pub fn show_unspent(&self, archive: &RoutedArchive, nfs: &[Hash]) -> Result<Vec<Vec<u8>>, String> {
+    /// Show the view, then one global-tree opening per nullifier in `nfs`.
+    /// Used by both native (`note_out`, 2 nullifiers) and partition (`EscapePartition`, 1 nullifier) accounts.
+    pub fn show_unspent(&self, archive: &GlobalArchive, nfs: &[Hash]) -> Result<Vec<Vec<u8>>, String> {
         let v = &self.nullifiers;
-        let (start, now) = (v.start(), v.epoch());
-        // An archive opens a block it has not seen by making it.
-        let mut a = archive.clone();
-        let mut asked = Vec::new();
+        let opening = |o: &global_nullifiers::Opening| [&o.idx.to_le_bytes()[..], &o.leaf.lo, &o.leaf.hi, o.siblings.as_flattened()].concat();
+        let mut opens = Vec::new();
         for nf in nfs {
-            let spent = || "a note spent before".to_string();
-            let (tx, open) = (a.spend(nf, start, now).ok_or_else(spent)?, a.open_now(nf).ok_or_else(spent)?);
-            v.accept_opened(&tx, &open).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
-            asked.push((tx, open));
+            let open = archive.open(nf).ok_or_else(|| "a note spent before".to_string())?;
+            v.accept_opened(nf, &open).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
+            opens.extend(opening(&open));
         }
-        let opening = |o: &routed_nullifiers::Opening| [&o.idx.to_le_bytes()[..], &o.leaf.lo, &o.leaf.hi, o.siblings.as_flattened()].concat();
-        let mut items = vec![self.shown()];
-        for (i, b) in cover(LADDER.levels, start, now).iter().enumerate() {
-            let path = v.closed_path(b).ok_or("a closed block this part of the state does not reach")?;
-            let depth = u8::try_from(path.len()).map_err(|_| "a map deeper than its keys")?;
-            let each = asked.iter().flat_map(|a| opening(&a.0.openings[i])).collect::<Vec<_>>();
-            items.push([&asked.first().ok_or("no nullifier")?.0.roots[i][..], &[depth], path.as_flattened(), &each].concat());
-        }
-        items.push(asked.iter().flat_map(|a| opening(&a.1)).collect());
-        Ok(items)
+        Ok(vec![self.shown(), opens])
     }
 
-    /// The state of an account with no notes, whose first nullifier epoch is `born`.
-    pub fn new(born: u64) -> Self {
-        View { notes: Frontier::default(), anchors: Vec::new(), nullifiers: RoutedVerifier::starting(LADDER, born), pending: BTreeMap::new(), reserve: [0; 2] }
+    /// The state of an account with no notes.
+    pub fn new() -> Self {
+        View { notes: Frontier::default(), anchors: Vec::new(), nullifiers: GlobalVerifier::new(), pending: BTreeMap::new(), reserve: [0; 2] }
     }
 
     /// The 50-byte digest that the pending keeperless flow escrows are folded over: the notes' frontier, and the reserve where there is one.
@@ -285,7 +256,7 @@ impl View {
     }
 
     /// What the commitment is of, as a frozen vault reads it (`dsig_solana_wire::note_out`): the digest of the notes' tree, how many roots,
-    /// in two bytes, and each, and of the nullifiers what their digest is of ([`RoutedVerifier::committed`]).
+    /// in two bytes, and each, and of the nullifiers what their digest is of ([`GlobalVerifier::committed`]).
     pub fn shown(&self) -> Vec<u8> {
         [&self.growing()[..], &(self.anchors.len() as u16).to_le_bytes(), self.anchors.as_flattened(), &self.nullifiers.committed().concat()].concat()
     }
@@ -362,7 +333,7 @@ impl View {
                 }
             }
         }
-        Some(View { notes, anchors, nullifiers: RoutedVerifier::from_bytes(b)?, pending, reserve })
+        Some(View { notes, anchors, nullifiers: GlobalVerifier::from_bytes(b)?, pending, reserve })
     }
 
     /// Record a cleared keeperless escrow awaiting owner self-settlement (Lean `Pending`, preserving `Nodup`).
@@ -379,31 +350,25 @@ impl View {
         self.pending.remove(cm).ok_or_else(|| "no pending cleared flow escrow with this commitment".into())
     }
 
-    /// What [`RoutedVerifier::commitment`] is in `shown` ([`Self::shown`]), when that is of the account whose commitment is `account`.
+    /// What [`GlobalVerifier::commitment`] is in `shown` ([`Self::shown`]), when that is of the account whose commitment is `account`.
     pub fn nullifiers_of(shown: &[u8], account: &Root) -> Option<Digest> {
         super::shielded_note::nullifiers_commitment_of_shown(shown, account)
     }
 
-    /// Close every nullifier epoch before `epoch`.
-    pub(super) fn advance(&mut self, epoch: u64) -> Result<(), String> {
-        self.nullifiers.advance_to(epoch).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))
-    }
-
-    /// Spend `nfs`, each with its history (`routed`, in order): accepted against the state (Lean `bornOk` and `acceptsB`), then
-    /// recorded by verified insertions.
+    /// No-op: the global sorted-gap nullifier tree requires zero epoch rollovers.
+    /// Spend `nfs` sequentially against the global sorted-gap tree (auto-doubling depth when full).
     pub(super) fn spend(&mut self, nfs: &[Hash], routed: &[Routed]) -> Result<(), String> {
         if nfs.len() != routed.len() {
             return Err("a nullifier without its history, or a history without its nullifier".into());
         }
         for (nf, r) in nfs.iter().zip(routed) {
-            if r.tx.nk != *nf {
+            if r.nk != *nf {
                 return Err("a history of another nullifier".into());
             }
-            self.nullifiers.accept(&r.tx).map_err(|e| match e {
-                Refusal::Born => "a birth epoch other than the account's".to_string(),
+            self.nullifiers.spend(r).map_err(|e| match e {
+                Refusal::Full => "the global nullifier tree reached its maximum depth".to_string(),
                 e => format!("a note spent before, or its history: {e:?}"),
             })?;
-            self.nullifiers.commit(&r.tx, &r.inserts).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
         }
         Ok(())
     }
@@ -1725,7 +1690,6 @@ impl Op {
         if key.floor == 0 || key.floor >= LIMIT {
             return Err("a key whose floor no swap can meet".into());
         }
-        view.advance(key.epoch(st.slot))?;
         let moved = match self {
             Op::Shield { notes, nonce, opening } => {
                 if !opening.opens(&st.tx, &shield_salt(notes, *nonce)) {
@@ -1948,9 +1912,8 @@ impl View {
         v.extend((self.anchors.len() as u64).to_le_bytes());
         v.extend(self.anchors.as_flattened());
         v.resize(v.len() + 32 * (ANCHORS + 1 - self.anchors.len()), 0);
-        let (nullifiers, active) = self.nullifiers.l1_image();
-        v.extend(nullifiers);
-        (v, active)
+        v.extend(self.nullifiers.l1_image());
+        (v, Vec::new())
     }
 }
 
@@ -2106,12 +2069,11 @@ impl ShieldedLeg {
         };
         let (account, active) = self.before.l1_image();
         let (mut v, mut witness) = (self.before.nullifiers.clone(), Vec::new());
-        v.l1_advance(k.epoch(st.slot), &mut witness).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))?;
-        let ended = witness.len();
+        let ended = 0;
         for r in &self.routed {
-            v.l1_spend(&r.tx, &r.inserts, &mut witness).map_err(|e| format!("a nullifier's history: {e:?}"))?;
+            v.l1_spend(r, &mut witness).map_err(|e| format!("a nullifier's history: {e:?}"))?;
         }
-        Ok(OnL1 { room: active.len() / 50 + self.routed.len() + extra, account, active, op: w, witness, ended, proofs })
+        Ok(OnL1 { room: extra, account, active, op: w, witness, ended, proofs })
     }
 }
 
@@ -2214,8 +2176,11 @@ pub struct Shielded {
     /// The first position for each commitment. The tree retains every occurrence.
     first: NotePositions,
     view: Arc<View>,
-    /// Every nullifier block's full tree, for the openings and insertions of legs.
-    archive: RoutedArchive,
+    /// Single global dynamic-depth sorted-gap nullifier tree.
+    archive: GlobalArchive,
+    /// Non-committed epoch range metadata for grouping `/pool/buckets` pages in oblivious sync.
+    first_epoch: u64,
+    cur_epoch: u64,
 }
 
 /// A leg made, with the account after it.
@@ -2234,13 +2199,13 @@ pub struct Intent {
 }
 
 impl Shielded {
-    /// The account made at `slot`: its first nullifier epoch is that slot's.
+    /// The account made at `slot`.
     pub fn new(key: ShieldedKey, inst: Root, address: Root, slot: u64) -> Self {
         let born = key.epoch(slot);
-        let mut view = View::new(born);
+        let mut view = View::new();
         view.close();
         let tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth");
-        Shielded { key, inst, address, tree, first: NotePositions::new(), view: Arc::new(view), archive: RoutedArchive::starting(LADDER, born) }
+        Shielded { key, inst, address, tree, first: NotePositions::new(), view: Arc::new(view), archive: GlobalArchive::new(), first_epoch: born, cur_epoch: born }
     }
 
     /// The current note root from the append frontier, including the empty tree.
@@ -2249,13 +2214,21 @@ impl Shielded {
     }
 
     /// The account's nullifier state in full.
-    pub fn nullifiers(&self) -> &RoutedVerifier {
+    pub fn nullifiers(&self) -> &GlobalVerifier {
         &self.view.nullifiers
     }
 
-    /// The account from its public history: every note's commitment in order, the roots it keeps, and the nullifiers spent, in order and
-    /// each with its epoch; its nullifiers are then rolled over to `epoch`. Whoever is given these compares [`Self::commitment`] with
-    /// the ledger's.
+    /// Genesis epoch for `/pool/buckets` pagination (not committed into the account digest).
+    pub fn first_epoch(&self) -> u64 {
+        self.first_epoch
+    }
+
+    /// Latest observed epoch for `/pool/buckets` pagination (not committed into the account digest).
+    pub fn epoch(&self) -> u64 {
+        self.cur_epoch
+    }
+
+    /// The account from its public history: every note's commitment in order, the roots it keeps, and the nullifiers spent, in order.
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
         key: ShieldedKey, inst: Root, address: Root, slot: u64, leaves: &[Hash], anchors: Vec<Hash>, spent: &[(Hash, u64)], epoch: u64,
@@ -2273,16 +2246,18 @@ impl Shielded {
         self.add_notes(leaves)?;
         let view = Arc::make_mut(&mut self.view);
         view.anchors = anchors;
-        let born = view.nullifiers.start();
         for (nf, at) in spent {
-            view.advance(*at)?;
-            self.archive.advance_to(*at);
-            let tx = self.archive.spend(nf, born, *at).ok_or("a note spent before")?;
-            let inserts = self.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
-            view.spend(&[*nf], &[Routed { inserts, tx }])?;
+            if *at < self.cur_epoch {
+                return Err("nullifier history epochs must be non-decreasing".into());
+            }
+            self.cur_epoch = *at;
+            let s = self.archive.insert(nf).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            view.spend(&[*nf], &[s])?;
         }
-        view.advance(epoch)?;
-        self.archive.advance_to(epoch);
+        if epoch < self.cur_epoch {
+            return Err("account epoch precedes a recorded nullifier epoch".into());
+        }
+        self.cur_epoch = epoch;
         Ok(self)
     }
 
@@ -2311,8 +2286,8 @@ impl Shielded {
         Arc::make_mut(&mut self.view).reserve = reserve;
     }
 
-    /// Every nullifier block's full tree.
-    pub fn archive(&self) -> &RoutedArchive {
+    /// The global nullifier archive tree.
+    pub fn archive(&self) -> &GlobalArchive {
         &self.archive
     }
 
@@ -2330,17 +2305,19 @@ impl Shielded {
         self.view.commitment()
     }
 
-    /// Bytes of L1's account of claims that a leg takes which clears orders of a flow curve at `slot`: with none, and for each. What ends the epochs before it is not in it
-    /// ([`OnL1::ended`]). It holds every nullifier of the last two epochs, whoever's they are, so it grows with what all others spend.
-    pub fn l1_clearing_bytes(&self, slot: u64) -> Result<(usize, usize), String> {
-        let mut v = self.view.nullifiers.clone();
-        let active = v.footprint().active_values;
-        v.advance_to(self.key.epoch(slot)).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))?;
+    /// Bytes of L1's account of claims that a leg takes which clears orders of a flow curve at `_slot`:
+    /// constant in age (`O(depth)`, where `depth` doubles only when lifetime spends pass `2^depth`).
+    pub fn l1_clearing_bytes(&self, _slot: u64) -> Result<(usize, usize), String> {
+        let v = &self.view.nullifiers;
         // The key, the numbers of the clearing, and the root of the escrows that wait.
         let op = dsig_solana_wire::note_out::KEY + 5 + 5 * 8 + 50;
         // Its last slot, its ciphertext's digest, its spend, its two notes and what its run crossed.
         let order = 8 + 32 + 192 + 64 + 16;
-        Ok((claim_run::space(0, 0, on_l1::space(active, op, 0), 0) + 8, order + 2 * (50 + v.l1_spend_bytes())))
+        // Account for a possible depth doubling if `next` is within 4,096 leaves of `2^depth`,
+        // so `SPARE_CLAIMS` keeps its full margin even if concurrent spends cross the boundary.
+        let near_grow = v.next().saturating_add(4_096) > (1u64 << v.depth()) && v.depth() < v.max_depth();
+        let per_nf = v.l1_spend_bytes().max(8 + 100 + 100 * (v.depth() + usize::from(near_grow)));
+        Ok((claim_run::space(0, 0, on_l1::space(0, op, 0), 0) + 8, order + 2 * per_nf))
     }
 
     pub fn scope(&self) -> Hash {
@@ -2397,51 +2374,33 @@ impl Shielded {
         Ok(Intent { offer, until, spend })
     }
 
-    /// The part of the state that answers for the closed nullifier blocks `blocks`.
-    fn part(&self, blocks: &[Block]) -> View {
-        View {
-            notes: self.view.notes.clone(),
-            anchors: self.view.anchors.clone(),
-            nullifiers: self.view.nullifiers.prune(blocks),
-            pending: self.view.pending.clone(),
-            reserve: self.view.reserve,
-        }
-    }
-
-    /// Close every nullifier epoch before the one of `slot`.
+    /// Update the non-committed epoch cursor for `/pool/buckets` pagination.
     fn advance(&mut self, slot: u64) -> Result<(), String> {
-        let epoch = self.key.epoch(slot);
-        Arc::make_mut(&mut self.view).advance(epoch)?;
-        self.archive.advance_to(epoch);
+        self.cur_epoch = self.cur_epoch.max(self.key.epoch(slot));
         Ok(())
     }
 
-    /// Advance and record the spends once, retaining both their witnesses and the resulting state.
-    fn stage(&self, nfs: &[Hash], slot: u64) -> Result<(Self, Vec<Routed>, Vec<Block>), String> {
+    /// Record the spends sequentially into the global tree, retaining both their witnesses and the resulting state.
+    fn stage(&self, nfs: &[Hash], slot: u64) -> Result<(Self, Vec<Routed>), String> {
         let mut next = self.clone();
-        let mut blocks = closing(LADDER.levels, self.view.nullifiers.epoch(), self.key.epoch(slot));
         next.advance(slot)?;
         let view = Arc::make_mut(&mut next.view);
         let archive = &mut next.archive;
-        let (born, now) = (view.nullifiers.start(), view.nullifiers.epoch());
-        // Every locally generated spend has the same birth and horizon.
-        if !nfs.is_empty() {
-            blocks.extend(cover(LADDER.levels, born, now));
-        }
         let mut out = Vec::with_capacity(nfs.len());
         for nf in nfs {
-            let tx = archive.spend(nf, born, now).ok_or("a note spent before")?;
-            view.nullifiers.accept(&tx).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
-            let inserts = archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
-            view.nullifiers.commit(&tx, &inserts).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
-            out.push(Routed { inserts, tx });
+            if !archive.is_unspent(nf) {
+                return Err("a note spent before".into());
+            }
+            let r = archive.insert(nf).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            view.nullifiers.spend(&r).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            out.push(r);
         }
-        Ok((next, out, blocks))
+        Ok((next, out))
     }
 
     #[cfg(test)]
-    fn history(&self, nfs: &[Hash], slot: u64) -> Result<(Vec<Routed>, Vec<Block>), String> {
-        self.stage(nfs, slot).map(|(_, routed, blocks)| (routed, blocks))
+    fn history(&self, nfs: &[Hash], slot: u64) -> Result<Vec<Routed>, String> {
+        self.stage(nfs, slot).map(|(_, routed)| routed)
     }
 
     /// Follow a leg the ledger took at `slot`: what every operator does with a leg it reads.
@@ -2451,7 +2410,7 @@ impl Shielded {
         next.advance(slot)?;
         Arc::make_mut(&mut next.view).spend(&nfs, routed)?;
         for r in routed {
-            next.archive.insert(&r.tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            next.archive.insert(&r.nk).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
         }
         let mut after = next.finish(&cms)?;
         op.apply_pending(&self.key, Arc::make_mut(&mut after.view))?;
@@ -2466,10 +2425,10 @@ impl Shielded {
 
     fn made(&self, op: Op, moved: [i64; 2], slot: u64) -> Result<Made, String> {
         let (nfs, cms) = op.changes(&self.key);
-        let (next, routed, blocks) = self.stage(&nfs, slot)?;
+        let (next, routed) = self.stage(&nfs, slot)?;
         let mut after = next.finish(&cms)?;
         op.apply_pending(&self.key, Arc::make_mut(&mut after.view))?;
-        Ok(Made { after, leg: ShieldedLeg { key: self.key, before: self.part(&blocks), op, routed }, moved })
+        Ok(Made { after, leg: ShieldedLeg { key: self.key, before: (*self.view).clone(), op, routed }, moved })
     }
 
     /// Make `notes` in the transaction that `opening` opens with the salt [`shield_salt`], at `slot`.
@@ -2482,7 +2441,7 @@ impl Shielded {
     /// The account after a swap of `intents` cleared as `c` at `slot`, before anything is proved, and what the leg moves.
     pub fn swapped(&self, intents: &[Intent], c: &Clearing, slot: u64) -> Result<(Shielded, [i64; 2]), String> {
         let nfs = Self::spent_by(intents, c);
-        let (next, _, _) = self.stage(&nfs, slot)?;
+        let (next, _) = self.stage(&nfs, slot)?;
         let next = next.finish(&self.made_by(intents, c))?;
         Ok((next, moves(&self.key, &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?))
     }
@@ -3178,20 +3137,14 @@ mod tests {
 
     /// What an operator does with a leg that spends `nfs` at `slot`.
     fn spent(s: &Shielded, nfs: &[Hash], slot: u64) -> Shielded {
-        let (routed, blocks) = s.history(nfs, slot).unwrap();
-        let mut part = s.part(&blocks);
-        part.advance(s.key.epoch(slot)).unwrap();
-        part.spend(nfs, &routed).unwrap();
-        let mut next = s.clone();
-        next.advance(slot).unwrap();
-        Arc::make_mut(&mut next.view).spend(nfs, &routed).unwrap();
-        routed.iter().for_each(|r| drop(next.archive.insert(&r.tx).unwrap()));
-        assert_eq!(part.nullifiers.commitment(), next.view.nullifiers.commitment(), "the leg's part ends where the account does");
+        let (next, routed) = s.stage(nfs, slot).unwrap();
+        let mut check = (*s.view).clone();
+        check.spend(nfs, &routed).unwrap();
+        assert_eq!(check.nullifiers.commitment(), next.view.nullifiers.commitment(), "the leg's verifier ends where the account does");
         next
     }
 
-    use super::super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, SPEND_KEY_SBF};
-    use super::super::tree::HostBlake3;
+    use super::super::shielded_note::{NULLIFIER_MAX_DEPTH, NULLIFIER_START_DEPTH, SPEND_KEY_SBF};
     use dreggference_wire::pool5::Pool5SpendPublic;
     use dreggference_wire::pool5_banked::verify_banked_sbf;
     use dsig_solana_wire::keccak::HostKeccak256;
@@ -3229,22 +3182,22 @@ mod tests {
             Arc::make_mut(&mut s.view).add([[0x60 + i as u8; 32]]).unwrap();
             Arc::make_mut(&mut s.view).close();
         }
-        assert_eq!((s.view.nullifiers.start(), s.view.nullifiers.epoch(), s.anchors().len()), (0, 11, 5));
+        assert_eq!((s.first_epoch(), s.epoch(), s.anchors().len()), (0, 11, 5));
         let (state, record) = settled(&s, 1_000);
         let (out, made) = (400u64, [[0x31; 32], [0x32; 32], [0x33; 32]]);
         let anchor = *s.anchors().last().unwrap();
         let begun = |nfs: &[Hash; 2], anchor: &Hash| [&TO[..], &out.to_le_bytes(), anchor, nfs.as_flattened(), made.as_flattened(), &s.key_shown(), &record].concat();
         let fresh: [Hash; 2] = [[0x41; 32], [0x42; 32]];
         let items = s.shown_unspent(&fresh).unwrap();
-        // The epochs 0 to 10 are three closed blocks, of eight, two and one; the open one is the eleventh.
-        assert_eq!(items.len(), 1 + 3 + 1);
+        // Always 2 items regardless of age: the notes' state, and the two global-tree openings.
+        assert_eq!(items.len(), 2);
 
         // The run before each item, and after the last.
         let mut runs = vec![open(&s, &state, &begun(&fresh, &anchor)).unwrap()];
         for item in &items {
             let mut run = runs.last().unwrap().clone();
             assert!(!run.whole());
-            run.items(&HostBlake3, item).unwrap();
+            run.items(item).unwrap();
             runs.push(run);
         }
         let run = runs.last().unwrap();
@@ -3259,16 +3212,16 @@ mod tests {
 
         // Every root the account keeps, and none it does not.
         for a in s.anchors() {
-            open(&s, &state, &begun(&fresh, a)).unwrap().items(&HostBlake3, &items[0]).unwrap();
+            open(&s, &state, &begun(&fresh, a)).unwrap().items(&items[0]).unwrap();
         }
-        assert_eq!(open(&s, &state, &begun(&fresh, &[0x60; 32])).unwrap().items(&HostBlake3, &items[0]), Err(Refused::Anchor));
+        assert_eq!(open(&s, &state, &begun(&fresh, &[0x60; 32])).unwrap().items(&items[0]), Err(Refused::Anchor));
 
         // A spent nullifier, first or second: the account has nothing to show for it, and what an unspent pair shows is not taken for it.
         for nf in &old {
             for pair in [[*nf, fresh[1]], [fresh[0], *nf]] {
                 assert!(s.shown_unspent(&pair).unwrap_err().contains("a note spent before"));
                 let mut run = open(&s, &state, &begun(&pair, &anchor)).unwrap();
-                let read = items.iter().try_for_each(|i| run.items(&HostBlake3, i));
+                let read = items.iter().try_for_each(|i| run.items(i));
                 assert_eq!((read, run.whole()), (Err(Refused::Spent), false));
             }
         }
@@ -3286,30 +3239,20 @@ mod tests {
             for at in 0..item.len() {
                 let mut other = item.clone();
                 other[at] ^= 1 << (at % 8);
-                assert!(runs[n].clone().items(&HostBlake3, &other).is_err(), "byte {at} of item {n}");
+                assert!(runs[n].clone().items(&other).is_err(), "byte {at} of item {n}");
             }
         }
     }
 
-    /// The vault tiles an account's epochs with the blocks the account opens, and reads a key and a state of the account's sizes.
+    /// The vault agrees with the account on depth bounds, key size, and `global_nullifier` mapping.
     #[test]
-    fn the_vault_tiles_epochs_as_the_account_does() {
-        let same = |born: u64, h: u64| {
-            let blocks = cover(LADDER.levels, born, h);
-            assert_eq!(note_out::cover(note_out::LEVELS, born, h, blocks.len() as u64), (blocks.len() as u64, None));
-            for (i, b) in blocks.iter().enumerate() {
-                assert_eq!(note_out::cover(note_out::LEVELS, born, h, i as u64).1, Some(note_out::Block { level: b.level, run: b.run }), "cover({born}, {h}) at {i}");
-            }
-        };
-        for born in 0..70 {
-            (born..born + 300).for_each(|h| same(born, h));
-        }
-        // Older than the ladder's top level.
-        for (born, age) in [(0, 256), (5, 3_000), (255, 1_025), (4_097, 70_000)] {
-            same(born, born + age);
-        }
-        assert_eq!((note_out::LEVELS, note_out::TREE), (LADDER_LEVELS, LADDER_DEPTH));
+    fn the_vault_and_account_agree_on_global_nullifier_params() {
+        assert_eq!((note_out::START_DEPTH, note_out::MAX_DEPTH), (NULLIFIER_START_DEPTH, NULLIFIER_MAX_DEPTH));
         assert_eq!(account().key_shown().len(), note_out::KEY);
+        for i in 0u8..32 {
+            let nf = [i; 32];
+            assert_eq!(note_out::global_nullifier(&nf), global_nullifiers::global_nullifier(&nf));
+        }
     }
 
     /// An account that had more legs than it keeps roots: the vault reads its state whole, takes a spend under the oldest root that is kept, and none under the
@@ -3333,7 +3276,7 @@ mod tests {
         let read = |anchor: &Hash| {
             let begun = [&TO[..], &400u64.to_le_bytes(), anchor, fresh.as_flattened(), &[0x31; 96], &s.key_shown(), &record].concat();
             let mut run = open(&s, &state, &begun).unwrap();
-            items.iter().try_for_each(|i| run.items(&HostBlake3, i)).map(|()| run.whole())
+            items.iter().try_for_each(|i| run.items(i)).map(|()| run.whole())
         };
         assert_eq!((read(&roots[1]), read(&roots[ANCHORS]), read(&roots[0])), (Ok(true), Ok(true), Err(Refused::Anchor)));
     }
@@ -3352,7 +3295,7 @@ mod tests {
 
         let (state, record) = settled(&s, 900);
         let mut run = open(&s, &state, &[left.shown(), s.key_shown(), record.clone()].concat()).unwrap();
-        s.shown_unspent(&left.nullifiers).unwrap().iter().for_each(|i| run.items(&HostBlake3, i).unwrap());
+        s.shown_unspent(&left.nullifiers).unwrap().iter().for_each(|i| run.items(i).unwrap());
         assert!(run.whole());
         assert_eq!(run.statement, left.proof.statements_root);
         for other in [Leaving { to: VAULT, ..left.clone() }, Leaving { out: 401, ..left.clone() }] {
@@ -3452,7 +3395,7 @@ mod tests {
             assert_eq!(left.nullifiers[0], end.nullifier(o).unwrap());
             assert!(verify_banked_sbf(BankedCircuit::Spend, POOL5_QUAD_DEPTH, SolanaSecurityTier::Everyday80, &left.proof), "note {i}");
             let mut run = begin(&left);
-            end.shown_unspent(&left.nullifiers).unwrap().iter().for_each(|item| run.items(&HostBlake3, item).unwrap());
+            end.shown_unspent(&left.nullifiers).unwrap().iter().for_each(|item| run.items(item).unwrap());
             assert!(run.whole() && (run.statement, run.out, run.port) == (left.proof.statements_root, o.note.amount, port), "note {i}");
         }
 
@@ -3461,20 +3404,20 @@ mod tests {
         assert!(end.shown_unspent(&old.nullifiers).unwrap_err().contains("a note spent before"));
         let mut run = begin(&old);
         let other = end.shown_unspent(&[[0x41; 32], old.nullifiers[1]]).unwrap();
-        assert_eq!((other.iter().try_for_each(|item| run.items(&HostBlake3, item)), run.whole()), (Err(Refused::Spent), false));
+        assert_eq!((other.iter().try_for_each(|item| run.items(item)), run.whole()), (Err(Refused::Spent), false));
         // The ledger's token is no lamports: a vault has none of it to pay.
         assert!(end.leaving(&of(cat_paid.goods, &cat), &TO, cat_paid.goods.amount, [3; 24]).is_err());
     }
 
     /// Wallets keep up with an account by whole epochs: what each asks for is said by when it last asked. One that was away for the whole
     /// history and one that came back often have the same state, know their spent nullifiers from the others, and have for these the
-    /// openings that the account's operator would have made. An answer that lacks a nullifier, has another, or moves one to the next
-    /// epoch is not taken and leaves the wallet as it was.
+    /// openings that the account's operator would have made. An answer that lacks a nullifier, has another, or reorders nullifiers
+    /// is not taken and leaves the wallet as it was.
     #[test]
     fn a_wallet_makes_its_own_openings_from_whole_epochs() {
         let mut s = account();
-        let mut often = routed_nullifiers::ObliviousSync::starting(LADDER, 0);
-        let mut epochs: Vec<routed_nullifiers::Bucket> = Vec::new();
+        let mut often = global_nullifiers::GlobalSync::starting(0);
+        let mut epochs: Vec<global_nullifiers::Bucket> = Vec::new();
         for (i, slot) in [0u64, 1, 3, 6, 7, 23].into_iter().enumerate() {
             let nfs = [[0x20 + 2 * i as u8; 32], [0x21 + 2 * i as u8; 32]];
             s = spent(&s, &nfs, slot);
@@ -3491,67 +3434,54 @@ mod tests {
         assert_eq!(state, s.nullifiers().commitment());
         assert!(View::nullifiers_of(&s.shown(), &account().commitment()).is_none());
 
-        let mut away = routed_nullifiers::ObliviousSync::starting(LADDER, 0);
+        let mut away = global_nullifiers::GlobalSync::starting(0);
         let mut other = epochs.clone();
         other[0].pop();
         let mut swapped = epochs.clone();
         swapped[3][0] = [0x99; 32];
-        let mut late = epochs.clone();
-        let moved = late[1].pop().unwrap();
-        late[2].push(moved);
-        for wrong in [&other[..], &swapped, &late, &epochs[1..], &epochs[..11], &[]] {
+        // Reordering nullifiers across two non-empty epochs changes leaf slots and fails commitment check.
+        let mut reordered = epochs.clone();
+        let moved = reordered[1].pop().unwrap();
+        reordered[3].push(moved);
+        for wrong in [&other[..], &swapped, &reordered, &epochs[1..], &epochs[..11], &[]] {
             assert!(away.absorb(wrong, &state).is_err());
             assert_eq!((away.from(), away.epoch()), (0, 0));
         }
         away.absorb(&epochs, &state).unwrap();
-        for w in [&mut often, &mut away] {
+        for w in [&often, &away] {
             assert!(epochs.iter().flatten().all(|nf| w.history(nf).is_none()));
             let fresh = [[0x41; 32], [0x42; 32]];
             for nf in &fresh {
-                let (tx, now) = w.history(nf).unwrap();
-                s.nullifiers().accept_opened(&tx, &now).unwrap();
-                s.nullifiers().accept(&tx).unwrap();
-                let (theirs, _) = s.history(&[*nf], 23).unwrap();
-                assert_eq!((&tx.openings, &tx.roots), (&theirs[0].tx.openings, &theirs[0].tx.roots));
+                let open = w.history(nf).unwrap();
+                s.nullifiers().accept_opened(nf, &open).unwrap();
+                assert_eq!(open, s.archive().open(nf).unwrap());
             }
         }
     }
 
-    /// The receiver refuses a second spend of a nullifier in the active window and in the closed past, a stale history, another
-    /// nullifier's history, and a birth epoch after the account's: the plain routed check would take that one (Lean
-    /// `late_born_double_spend`), the account's binding does not.
+    /// The receiver refuses a second spend of a nullifier at any age (including after 100,000+ quiet
+    /// epochs), a forged witness for another nullifier, and a stale pre-state witness.
     #[test]
     fn a_spent_note_stays_spent_across_epochs() {
         let s = account();
         let (a, b, fresh) = ([0x11; 32], [0x22; 32], [0x33; 32]);
         let s = spent(&s, &[a, b], 0);
-        // the same epoch: the active set has it
         assert!(s.history(&[a], 1).unwrap_err().contains("a note spent before"));
-        // epoch 1: the closed block of epoch 0 has it
         let s1 = spent(&s, &[fresh], 3);
         assert!(s1.history(&[b], 3).unwrap_err().contains("a note spent before"));
-        // epoch 3: the epoch-0 set is gone; the closed block of epoch 0 has it, and the archive has no opening
+        // Even 500,000 epochs later (over 10 years), `a` stays spent and fresh spends stay O(1).
         let mut s3 = s1.clone();
-        s3.advance(6).unwrap();
-        assert_eq!((s3.view.nullifiers.epoch(), s3.view.nullifiers.footprint().active_values), (3, 0));
-        assert!(s3.history(&[a], 6).unwrap_err().contains("a note spent before"));
+        s3.advance(1_000_000).unwrap();
+        assert_eq!(s3.epoch(), 500_000);
+        assert!(s3.history(&[a], 1_000_000).unwrap_err().contains("a note spent before"));
         let mut v = (*s3.view).clone();
-        // another note's openings under this nullifier
-        let (mut forged, _) = s3.history(&[[0x44; 32]], 6).unwrap();
-        forged[0].tx.nk = a;
+        // Another note's insertion witness under this nullifier is refused.
+        let mut forged = s3.history(&[[0x44; 32]], 1_000_000).unwrap();
+        forged[0].nk = a;
         assert!(v.clone().spend(&[a], &forged).unwrap_err().contains("a note spent before, or its history"));
-        // the history it had at epoch 0
-        let (stale, _) = s.history(&[[0x55; 32]], 0).unwrap();
-        let mut stale = stale;
-        stale[0].tx.nk = a;
-        assert!(v.clone().spend(&[a], &stale).unwrap_err().contains("Horizon"));
-        // born at epoch 1: the cover of [1, 3) misses epoch 0, so the archive opens it and the routed check accepts it.
-        // (Here the open block of the top level still holds epoch 0, so its insertion would fail too; a spend older than
-        // that block meets nothing but the cover.)
-        let tx = s3.archive.spend(&a, 1, 3).expect("a cover that skips epoch 0");
-        assert!(v.nullifiers.accept_born_attested(&tx).is_ok());
-        let late = Routed { inserts: Vec::new(), tx };
-        assert!(v.spend(&[a], &[late]).unwrap_err().contains("a birth epoch other than the account's"));
+        // A stale witness from an earlier tree state is refused.
+        let stale = s.history(&[[0x55; 32]], 0).unwrap();
+        assert!(v.spend(&[[0x55; 32]], &stale).unwrap_err().contains("a note spent before, or its history"));
     }
 
     // --- What L1 makes of a leg ---
@@ -3702,7 +3632,7 @@ mod tests {
     fn l1_follows_an_account_of_notes_as_the_engine_does() {
         let key = l1_key(4);
         let (mut kinds, mut most, mut widest) = ([0; 4], 0, 0);
-        legs(key, 60, &mut XofRng::bound([3; 32], b"l1-notes", &[], &[]), |turn, kind, leg, st, _, rng| {
+        legs(key, 72, &mut XofRng::bound([3; 32], b"l1-notes", &[], &[]), |turn, kind, leg, st, _, rng| {
             kinds[kind] += 1;
             let (mut w, calls) = on_chain(leg, st, 1_300_000).unwrap_or_else(|e| panic!("turn {turn}, kind {kind}: {e:?}"));
             let h = claim_run::split(slice(&mut w)).unwrap().0;
@@ -4338,6 +4268,351 @@ mod tests {
 
         // Replaying the consolidation on `made.after` fails because all 3 nullifiers are spent.
         assert!(made.after.consolidated((**consolidation).clone(), [11, 12, 13, 14], 11).is_err());
+    }
+
+    /// Fault 8 regression + 10-year / quiet-network / depth-doubling measurement:
+    /// - A note spent at year 10 (after 400,000 completely quiet epochs) takes the exact same
+    ///   Solana claims bytes, `CLAIMS_WRITE` calls, `CLAIMS_NOTES_GO` calls, and frozen-vault
+    ///   `NoteOut` bytes as on day 1, with `leg.ended == 0` (zero quiet-network catchup).
+    /// - Filling the depth-16 tree to capacity (`next = 65,536`) and spending one more note
+    ///   triggers an automatic `O(1)` `depth 16 -> 17` growth inside `Shielded`, `claim_run::shielded`,
+    ///   and `note_out::NoteOut`, with both Rust and Lean SBF vaults agreeing on every call.
+    #[test]
+    fn global_nullifiers_live_ten_years_and_double_depth_on_l1() {
+        let key = ShieldedKey { epoch_slots: 2_048, ..l1_key(2_048) };
+        let profile = BinZkProfile::Everyday80;
+        let base = Shielded::new(key, INST, NOTES, 0);
+        let mk_note = |amount: u64, n: u64| {
+            let (k, g) = (bytes(&[n, 1, 2, 3]), bytes(&[n, 4, 5, 6]));
+            let salt = bytes(&[n, 7, 8, 9])[..24].try_into().unwrap();
+            Owned { note: DrgPool5Note::standard(note_asset(NATIVE), amount, owner_of(&k, &g), salt), key: k, guard: g }
+        };
+        let n0 = mk_note(10_000_000, 1);
+        let n1 = mk_note(10_000_000, 2);
+        let n2 = mk_note(10_000_000, 3);
+        let s0 = base.shield(vec![n0.note, n1.note, n2.note], 1, Opening { exits: vec![], keys: vec![[9; 4], NOTES] }, 0).unwrap().after;
+
+        let fake_spend = |s: &Shielded, o: &Owned, tag: u8| {
+            let nf0 = s.nullifier(o).unwrap();
+            let nf1 = owner_of(&nf0, &[tag; 32]);
+            Spend { anchor: *s.anchors().last().unwrap(), nullifiers: [nf0, nf1], made: [[tag; 32], [tag + 1; 32], [tag + 2; 32]], proof: Proven::OnL1(b"SLAB".to_vec()) }
+        };
+        let write_calls = |leg: &OnL1| leg.writes().iter().map(|(_, b)| b.len().div_ceil(3_400)).sum::<usize>();
+
+        // 1. Day 1 (epoch 0, depth 16)
+        let sp0 = fake_spend(&s0, &n0, 1);
+        let ex0 = s0.exited(sp0, [7; 4], 1_000_000, 1_000, [5; 4], 0).unwrap();
+        let st0 = state(&ex0, s0.commitment(), 0);
+        let l0 = ex0.leg.on_l1(&INST, &st0, profile).unwrap();
+        let (_, go0) = on_chain(&l0, &st0, 1_300_000).unwrap();
+        let space0 = claim_run::space(0, 0, l0.space(), 0);
+        let writes0 = write_calls(&l0);
+        let clear0 = s0.l1_clearing_bytes(0).unwrap();
+        let note_out0: usize = s0.shown_unspent(&fake_spend(&s0, &n0, 1).nullifiers).unwrap().iter().map(Vec::len).sum();
+        assert_eq!(l0.ended, 0);
+
+        // 2. Year 10 after 400,000 completely quiet epochs (slot = 400_000 * 2_048)
+        let slot_10y = 400_000u64 * 2_048;
+        let quiet_shield = s0.shield(vec![mk_note(1_000_000, 4).note], 2, Opening { exits: vec![], keys: vec![[9; 4], NOTES] }, slot_10y).unwrap();
+        let quiet_st = state(&quiet_shield, s0.commitment(), slot_10y);
+        let quiet_l1 = quiet_shield.leg.on_l1(&INST, &quiet_st, profile).unwrap();
+        assert_eq!(quiet_l1.ended, 0, "400,000 quiet epochs must add 0 catchup bytes");
+        let (_, go_quiet) = on_chain(&quiet_l1, &quiet_st, 1_300_000).unwrap();
+
+        let sp10 = fake_spend(&s0, &n0, 1);
+        let ex10 = s0.exited(sp10.clone(), [7; 4], 1_000_000, 1_000, [5; 4], slot_10y).unwrap();
+        let st10 = state(&ex10, s0.commitment(), slot_10y);
+        let l10 = ex10.leg.on_l1(&INST, &st10, profile).unwrap();
+        let (_, go10) = on_chain(&l10, &st10, 1_300_000).unwrap();
+        let space10 = claim_run::space(0, 0, l10.space(), 0);
+        let writes10 = write_calls(&l10);
+        let clear10 = s0.l1_clearing_bytes(slot_10y).unwrap();
+        let note_out10: usize = s0.shown_unspent(&sp10.nullifiers).unwrap().iter().map(Vec::len).sum();
+
+        assert_eq!((space10, writes10, go10, l10.ended), (space0, writes0, go0, 0));
+        assert_eq!(clear10, clear0);
+        assert_eq!(note_out10, note_out0);
+        // Replay after 10 years is rejected.
+        assert!(ex10.after.exited(sp10, [7; 4], 1_000_000, 1_000, [6; 4], slot_10y + 1).is_err());
+
+        // 3. Real depth 16 -> 17 auto-doubling at next == 65,536 on L1 claims + NoteOut,
+        //    plus planted defect check: wrongly growing via hash_node(root, root) is refused on L1!
+        let mut full = s0.clone();
+        full.archive = global_nullifiers::GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, 1u64 << 16);
+        {
+            let v = Arc::make_mut(&mut full.view);
+            v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
+                &(16u64).to_le_bytes()[..],
+                &full.archive.root(),
+                &(1u64 << 16).to_le_bytes(),
+            ].concat()).unwrap();
+        }
+        assert_eq!((full.nullifiers().depth(), full.nullifiers().next()), (16, 65_536));
+        let sp_grow = fake_spend(&full, &n1, 10);
+        let ex_grow = full.exited(sp_grow.clone(), [7; 4], 1_000_000, 1_000, [8; 4], slot_10y).unwrap();
+        assert_eq!((ex_grow.after.nullifiers().depth(), ex_grow.after.nullifiers().next()), (17, 65_538));
+        let st_grow = state(&ex_grow, full.commitment(), slot_10y);
+        let l_grow = ex_grow.leg.on_l1(&INST, &st_grow, profile).unwrap();
+        let (mut w_grow, go_grow) = on_chain(&l_grow, &st_grow, 1_300_000).unwrap();
+        assert_eq!(claim_run::split(slice(&mut w_grow)).unwrap().0.claims, claim(&key, &st_grow));
+
+        // Planted defect on L1 claim_run::shielded: replace pre-state with a wrongly-grown
+        // (depth=17, root=hash_node(pre_root, pre_root), next=65536) and verify L1 refuses the honest witness!
+        let mut bad_full = full.clone();
+        let wrong_root = dsig_field::keccak::hash_node(&full.archive.root(), &full.archive.root());
+        {
+            let v = Arc::make_mut(&mut bad_full.view);
+            v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
+                &(17u64).to_le_bytes()[..],
+                &wrong_root,
+                &(1u64 << 16).to_le_bytes(),
+            ].concat()).unwrap();
+        }
+        let bad_st = LegStatement { before: wide(&bad_full.commitment()), ..st_grow.clone() };
+        let mut bad_l1 = l_grow.clone();
+        bad_l1.account = bad_full.view.l1_image().0;
+        assert!(on_chain(&bad_l1, &bad_st, 1_300_000).is_err(), "L1 must refuse wrongly-grown hash(root, root) state");
+
+        // Verify BOTH Rust SBF (`solana_squared_sbf.so`) AND Lean SBF (`vault_handlers.so`) accept
+        // honest `depth 16 -> 17` growth identically AND refuse the planted `hash(root, root)` defect.
+        let mut both = Vaults::new(("LEAN_VAULT_SO", "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so"));
+        let stages_grow: Vec<Vec<u8>> = l_grow.proofs.iter().map(checked_stage).collect();
+        let got_grow = both
+            .leg("grow 16->17", &l_grow, &begun(&st_grow, &l_grow), &stages_grow, None, || 1_300_000)
+            .expect("both Rust and Lean SBF vaults must accept honest 16->17 depth doubling");
+        assert_eq!(got_grow, claim(&key, &st_grow));
+        let grow_cu = both.most;
+        assert!(
+            both.leg("planted hash(root,root) grow", &bad_l1, &begun(&bad_st, &bad_l1), &stages_grow, None, || 1_300_000).is_none(),
+            "both Rust and Lean SBF vaults must refuse planted hash(root, root) growth",
+        );
+
+        // Verify frozen NoteOut works at depth 17 on the grown tree for n2 (unspent) and rejects n1 (spent).
+        let items_d17 = ex_grow.after.shown_unspent(&fake_spend(&ex_grow.after, &n2, 20).nullifiers).unwrap();
+        assert_eq!(items_d17.len(), 2);
+        assert_eq!(items_d17[0].len(), 52 + 32 * ex_grow.after.anchors().len() + 66);
+        assert!(items_d17[0].len() <= note_out::STATE_LEN);
+        assert_eq!(items_d17[1].len(), 2 * (8 + 100 + 50 * 17));
+        assert!(ex_grow.after.shown_unspent(&sp_grow.nullifiers).is_err());
+
+        println!(
+            "GLOBAL NULLIFIER L1 MEASUREMENTS:\n  \
+             day1 (ep=0, d=16):        exit space={space0} B, writes={writes0}, go={go0}, clear={clear0:?}, note_out={note_out0} B\n  \
+             10y quiet (ep=400k, d=16): shield space={} B (ended={}), go={go_quiet}; exit space={space10} B, writes={writes10}, go={go10}, note_out={note_out10} B\n  \
+             grow (next=65536, d=16->17): exit space={} B, writes={}, go={go_grow}, max_cu(rust,lean)={grow_cu:?}, note_out_d17={} B",
+            claim_run::space(0, 0, quiet_l1.space(), 0),
+            quiet_l1.ended,
+            claim_run::space(0, 0, l_grow.space(), 0),
+            write_calls(&l_grow),
+            items_d17.iter().map(Vec::len).sum::<usize>(),
+        );
+    }
+
+    /// M2 regression + benchmark: `exited()` with the old `Shielded` state held alive does NOT
+    /// copy the nullifier tree (`O(depth)` persistent copy-on-write at 1k, 65,536, and 1,000,000).
+    #[test]
+    fn exited_does_not_copy_nullifier_tree_at_1k_65536_and_1m() {
+        let key = ShieldedKey { epoch_slots: 2_048, ..l1_key(2_048) };
+        let base = Shielded::new(key, INST, NOTES, 0);
+        let mk_note = |amount: u64, n: u64| {
+            let (k, g) = (bytes(&[n, 1, 2, 3]), bytes(&[n, 4, 5, 6]));
+            let salt = bytes(&[n, 7, 8, 9])[..24].try_into().unwrap();
+            Owned { note: DrgPool5Note::standard(note_asset(NATIVE), amount, owner_of(&k, &g), salt), key: k, guard: g }
+        };
+        let n0 = mk_note(10_000_000, 1);
+        let s0 = base.shield(vec![n0.note], 1, Opening { exits: vec![], keys: vec![[9; 4], NOTES] }, 0).unwrap().after;
+        let nf0 = s0.nullifier(&n0).unwrap();
+        let nf1 = owner_of(&nf0, &[0x99; 32]);
+        let sp = Spend { anchor: *s0.anchors().last().unwrap(), nullifiers: [nf0, nf1], made: [[1; 32], [2; 32], [3; 32]], proof: Proven::OnL1(b"SLAB".to_vec()) };
+
+        let rss_kib = || -> Option<u64> {
+            let s = std::fs::read_to_string("/proc/self/status").ok()?;
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse::<u64>().ok())
+        };
+        for &(label, depth, count) in &[
+            ("1,000", 16usize, 1_000u64),
+            ("65,536 (16->17 grow)", 16usize, 65_536u64),
+            ("1,000,000", 20usize, 1_000_000u64),
+        ] {
+            let t_build = std::time::Instant::now();
+            let mut held_old = s0.clone();
+            held_old.archive = global_nullifiers::GlobalArchive::from_count_for_test(depth, NULLIFIER_MAX_DEPTH, count);
+            {
+                let v = Arc::make_mut(&mut held_old.view);
+                v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
+                    &(depth as u64).to_le_bytes()[..],
+                    &held_old.archive.root(),
+                    &count.to_le_bytes(),
+                ].concat()).unwrap();
+            }
+            let build_ms = t_build.elapsed().as_millis();
+
+            // Hold `held_old` alive across `exited()` to force copy-on-write (not in-place mutation).
+            let rss_before = rss_kib();
+            let t0 = std::time::Instant::now();
+            let made = held_old.exited(sp.clone(), [7; 4], 1_000_000, 1_000, [5; 4], 100).unwrap();
+            let elapsed = t0.elapsed();
+            let rss_after = rss_kib();
+            let rss_delta = rss_before.zip(rss_after).map(|(b, a)| a.saturating_sub(b));
+            assert_eq!(held_old.nullifiers().next(), count, "old state must stay untouched");
+            assert_eq!(made.after.nullifiers().next(), count + 2);
+            let expected_depth = if count == (1u64 << depth) { depth + 1 } else { depth };
+            assert_eq!(made.after.nullifiers().depth(), expected_depth);
+            println!(
+                "M2 persistent tree exited() @ next={label:20} (depth={depth}->{expected_depth}): {:?} (build {build_ms} ms, rss_delta_kib={rss_delta:?})",
+                elapsed,
+            );
+            assert!(elapsed.as_millis() < 250, "exited() at {label} took {:?} — tree was copied?", elapsed);
+            #[cfg(target_os = "linux")]
+            {
+                let delta = rss_delta.expect("Linux /proc/self/status must report VmRSS");
+                // Copying a 1M-leaf dense tree + AVL index adds >100 MiB of RSS; persistent CoW
+                // allocates O(depth) path nodes (a few KiB, well under 8 MiB even with slab growth).
+                assert!(
+                    delta < 8 * 1024,
+                    "exited() at {label} grew VmRSS by {delta} KiB — persistent CoW should not copy the tree",
+                );
+            }
+        }
+    }
+
+    /// Focused coverage for `Shielded::extend_history`: replays commitments, anchors, and spends
+    /// across arbitrary quiet epoch jumps and across a real `16 -> 17` tree growth boundary,
+    /// matches live `Shielded` commitments identically, and rejects backwards epochs, duplicates,
+    /// or oversized anchor windows.
+    #[test]
+    fn extend_history_replays_quiet_epochs_growth_and_rejects_backwards_epochs() {
+        let key = ShieldedKey { epoch_slots: 2_048, ..l1_key(2_048) };
+        let n0 = note(NATIVE, 10_000_000, 101);
+        let n1 = note(NATIVE, 20_000_000, 102);
+
+        // 1. Live shield + spend across a 10-year quiet epoch jump (slot 0 -> epoch 400_000).
+        let live0 = Shielded::new(key, INST, NOTES, 0)
+            .shield(vec![n0.note], 1, Opening { exits: vec![], keys: vec![[9; 4], NOTES] }, 0)
+            .unwrap()
+            .after;
+        let nf0 = live0.nullifier(&n0).unwrap();
+        let nf1 = owner_of(&nf0, &[0x71; 32]);
+        let sp0 = Spend { anchor: *live0.anchors().last().unwrap(), nullifiers: [nf0, nf1], made: [[1; 32], [2; 32], [3; 32]], proof: Proven::OnL1(b"SLAB".to_vec()) };
+        let quiet_slot = 400_000u64 * key.epoch_slots;
+        let live1 = live0.exited(sp0, [7; 4], 1_000_000, 1_000, [5; 4], quiet_slot).unwrap().after;
+
+        let replayed1 = Shielded::restore(
+            key,
+            INST,
+            NOTES,
+            0,
+            &[n0.note.commitment(), [1; 32], [2; 32], [3; 32]],
+            live1.anchors().to_vec(),
+            &[(nf0, 400_000), (nf1, 400_000)],
+            400_000,
+        ).unwrap();
+        assert_eq!(replayed1.commitment(), live1.commitment());
+        assert_eq!(replayed1.first_epoch(), 0);
+        assert_eq!(replayed1.epoch(), 400_000);
+        assert_eq!(replayed1.nullifiers().depth(), NULLIFIER_START_DEPTH);
+        assert_eq!(replayed1.nullifiers().next(), 3);
+
+        // 2. Incremental extend_history across another quiet gap (400_000 -> 400_050) with new note + spend.
+        let live2 = live1
+            .shield(vec![n1.note], 1, Opening { exits: vec![], keys: vec![[9; 4], NOTES] }, quiet_slot + 10 * key.epoch_slots)
+            .unwrap()
+            .after;
+        let nf2 = live2.nullifier(&n1).unwrap();
+        let nf3 = owner_of(&nf2, &[0x72; 32]);
+        let sp1 = Spend { anchor: *live2.anchors().last().unwrap(), nullifiers: [nf2, nf3], made: [[4; 32], [5; 32], [6; 32]], proof: Proven::OnL1(b"SLAB".to_vec()) };
+        let live3 = live2.exited(sp1, [8; 4], 2_000_000, 1_000, [6; 4], quiet_slot + 50 * key.epoch_slots).unwrap().after;
+
+        let replayed3 = replayed1.clone().extend_history(
+            &[n1.note.commitment(), [4; 32], [5; 32], [6; 32]],
+            live3.anchors().to_vec(),
+            &[(nf2, 400_050), (nf3, 400_050)],
+            400_050,
+        ).unwrap();
+        assert_eq!(replayed3.commitment(), live3.commitment());
+        assert_eq!(replayed3.epoch(), 400_050);
+        assert_eq!(replayed3.nullifiers().next(), 5);
+        let fresh = [0xEF; 32];
+        let open = replayed3.archive.open(&fresh).unwrap();
+        live3.nullifiers().accept_opened(&fresh, &open).unwrap();
+
+        // 3. Growth across the 2^16 boundary via extend_history.
+        let mut at_boundary = live0.clone();
+        at_boundary.archive = global_nullifiers::GlobalArchive::from_count_for_test(16, NULLIFIER_MAX_DEPTH, 65_536);
+        {
+            let v = Arc::make_mut(&mut at_boundary.view);
+            v.nullifiers = global_nullifiers::GlobalVerifier::from_bytes(&[
+                &16u64.to_le_bytes()[..],
+                &at_boundary.archive.root(),
+                &65_536u64.to_le_bytes(),
+            ].concat()).unwrap();
+        }
+        let grow_nf0 = [0xD1; 32];
+        let grow_nf1 = [0xD2; 32];
+        let grown = at_boundary.clone().extend_history(
+            &[],
+            at_boundary.anchors().to_vec(),
+            &[(grow_nf0, 12), (grow_nf1, 12)],
+            25,
+        ).unwrap();
+        assert_eq!(grown.nullifiers().depth(), 17);
+        assert_eq!(grown.nullifiers().next(), 65_538);
+        assert_eq!(grown.epoch(), 25);
+        let open17 = grown.archive.open(&fresh).unwrap();
+        assert_eq!(open17.siblings.len(), 17);
+        grown.nullifiers().accept_opened(&fresh, &open17).unwrap();
+
+        // 4. Negative guards: backwards spend epoch, final epoch < cur_epoch, duplicate nullifier, excess anchors.
+        let err_back_spend = replayed3.clone().extend_history(&[], live3.anchors().to_vec(), &[([0xC1; 32], 400_049)], 400_050).unwrap_err();
+        assert!(err_back_spend.contains("non-decreasing"), "got: {err_back_spend}");
+        let err_back_final = replayed3.clone().extend_history(&[], live3.anchors().to_vec(), &[], 400_049).unwrap_err();
+        assert!(err_back_final.contains("precedes"), "got: {err_back_final}");
+        assert!(replayed3.clone().extend_history(&[], live3.anchors().to_vec(), &[(nf0, 400_050)], 400_050).is_err());
+        let too_many_anchors = vec![[0u8; 32]; ANCHORS + 1];
+        assert!(replayed3.extend_history(&[], too_many_anchors, &[], 400_050).is_err());
+    }
+
+    /// M3 regression: under the global tree, a dishonest server can shift a nullifier across an
+    /// epoch border without changing the global commitment; when an honest server later answers
+    /// from `closed_epoch`, cached `absorb` fails, the wallet drops its cache and re-syncs from
+    /// `first_epoch`, recovering cleanly.
+    #[test]
+    fn a_wallet_recovers_after_a_server_shifts_an_epoch_border() {
+        let mut s = account();
+        let mut honest_epochs: Vec<Vec<Hash>> = Vec::new();
+        for e in 0..4u64 {
+            let nfs: Vec<Hash> = (0..2).map(|k| [0x60 + (2 * e + k) as u8; 32]).collect();
+            s = spent(&s, &nfs, e * 2);
+            honest_epochs.push(nfs);
+        }
+        let state_e3 = View::nullifiers_of(&s.shown(), &s.commitment()).unwrap();
+
+        let mut shifted = honest_epochs.clone();
+        let moved = shifted[2].pop().unwrap();
+        shifted[3].insert(0, moved);
+
+        let mut wallet = global_nullifiers::GlobalSync::starting(0);
+        wallet.absorb(&shifted, &state_e3).unwrap();
+        assert_eq!(wallet.from(), 3);
+
+        let nf_e4 = [0x99u8; 32];
+        s = spent(&s, &[nf_e4], 4 * 2);
+        honest_epochs.push(vec![nf_e4]);
+        let state_e4 = View::nullifiers_of(&s.shown(), &s.commitment()).unwrap();
+
+        assert!(wallet.absorb(&honest_epochs[3..], &state_e4).is_err());
+
+        let mut recovered = global_nullifiers::GlobalSync::starting(0);
+        recovered.absorb(&honest_epochs, &state_e4).unwrap();
+        assert_eq!(recovered.from(), 4);
+        assert!(honest_epochs.iter().flatten().all(|nf| !recovered.has_history_for_key(nf)));
+        let fresh = [0xAA; 32];
+        assert!(recovered.has_history_for_key(&fresh));
+        let open = recovered.history(&fresh).unwrap();
+        s.nullifiers().accept_opened(&fresh, &open).unwrap();
     }
 
     /// Two-input `Op::Renew` (`Shielded::merge_two`) merges fragmented notes over the existing L1

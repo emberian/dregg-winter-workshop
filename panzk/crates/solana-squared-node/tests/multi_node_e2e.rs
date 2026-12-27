@@ -30,7 +30,7 @@ use panzk_zkvm::solana_squared::blind_seq::{self, Ballot, BlindBatch, Certificat
 use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Chain, Instruction, Proof, StepChain, VkDesc, message, release_data};
 use panzk_zkvm::solana_squared::step::orders;
 use panzk_zkvm::solana_squared::operator::signed_by;
-use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
+use panzk_zkvm::solana_squared::global_nullifiers::GlobalSync;
 use panzk_zkvm::solana_squared::self_upgrade::{Candidates, Treasury, interface};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Owned, Spending};
 use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide};
@@ -522,7 +522,7 @@ fn notes_trade_and_leave(n: &Net) {
         let commitment = unhex(&all["account"]["commitment_hex"]);
         let state = amm::View::nullifiers_of(&unhex(&all["notes_hex"]), &key_of(&commitment.try_into().unwrap())).unwrap();
         let epochs: Vec<Vec<[u8; 32]>> = all["buckets"].as_array().unwrap().iter().map(|b| b.as_array().unwrap().iter().map(|x| unhex(x).try_into().unwrap()).collect()).collect();
-        let mut w = ObliviousSync::starting(amm::LADDER, num(&all["first_epoch"]));
+        let mut w = GlobalSync::starting(num(&all["first_epoch"]));
         w.absorb(&epochs, &state).unwrap();
         w.history(&spend.nullifiers[0]).is_none()
     };

@@ -1019,10 +1019,12 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     use dsig_solana_wire::ledger_run::ZERO;
     let base = [13; 50];
     let growing = solana2_wallet::engine::shielded_note::pending_growing(&base, &[solana2_wallet::engine::shielded_note::pending_leaf(&ct.escrow_note_cm, &clear.to_bytes())]);
-    let open = [0; 66 * (solana2_wallet::engine::shielded_note::LADDER_LEVELS as usize + 1)];
-    let nullifiers = digest50(b"solana-squared.routed-nullifiers/v2", &[&[0; 32], &[0; 50], &[0; 50], &open, &[0; 32]]);
+    let depth = (solana2_wallet::engine::shielded_note::NULLIFIER_START_DEPTH as u64).to_le_bytes();
+    let root50 = [0u8; 50];
+    let next = 1u64.to_le_bytes();
+    let nullifiers = digest50(b"solana-squared.global-nullifiers/v1", &[&depth, &root50, &next]);
     let root = short(&digest50(b"solana-squared.shielded/v3", &[&growing, &[], &nullifiers]));
-    let notes = [&growing[..], &[0; 2 + 32 + 100], &open, &[0; 32]].concat();
+    let notes = [&growing[..], &[0u8; 2], &depth, &root50, &next].concat();
     let (anchor, package, opening) = opened_account([short(&[0xc5; 32]), ZERO, [5, 9, 0, 0], ZERO, root, ZERO]);
     let mut net = pins();
     net["anchor"] = json!(hex(&anchor.to_bytes()));

@@ -201,7 +201,7 @@ fn bare(key: Dg, n: u64) -> [Dg; 6] { [key, EMPTY_DATA, [1, n, 0, 0], ZERO, ZERO
 fn keyed(vk: Dg, tag: u64, cm: Dg) -> [Dg; 6] { [KEY, vk, [tag, 9, 0, 0], if tag == 6 { [6; 4] } else { ZERO }, cm, [2, HELD, 0, 0]] }
 fn vk(label: &str, parts: &[&[u8]]) -> Dg { short(digest50_framed(label.as_bytes(), &[parts, &[holder().pubkey().as_ref()]].concat())) }
 /// The record of an account of private notes, under the digest of a key like a shielded one's.
-fn notes() -> [Dg; 6] { [NOTES, short(digest50_framed(b"solana-squared.vk.shielded/v4", &[&[7; 50]])), [5, 3, 0, 0], ZERO, [13; 4], [1, 9_000_000, 0, 0]] }
+fn notes() -> [Dg; 6] { [NOTES, short(digest50_framed(b"solana-squared.vk.shielded/v5", &[&[7; 50]])), [5, 3, 0, 0], ZERO, [13; 4], [1, 9_000_000, 0, 0]] }
 
 /// Lamports of a Solana key leave for where it says, and by its own signature alone.
 #[test]
@@ -243,7 +243,7 @@ fn a_solana_key_has_its_lamports_out() {
     // A program's account that was made in the ledger, at an address whose key ann has; a token account of hers.
     let (cat, dan) = (Keypair::new_from_array([3; 32]), Keypair::new_from_array([4; 32]));
     let born = short(digest50_framed(b"solana-squared.account/v1", &[&[0xC0; 32], b"what others put there"]));
-    let mut n = Net::frozen(&[bare(key(&ann), HELD), bare(key(&bob), 2 * HELD), [key(&cat), born, [1, HELD, 0, 0], ZERO, ZERO, ZERO], [key(&dan), EMPTY_DATA, [2, HELD, 7, 1], ZERO, ZERO, ZERO], notes()]);
+    let mut n = Net::frozen(&[bare(key(&ann), HELD), bare(key(&bob), 2 * HELD), [key(&cat), born, [1, HELD, 0, 0], ZERO, ZERO, ZERO], [key(&dan), born, [2, HELD, 7, 1], ZERO, ZERO, ZERO], notes()]);
     let p = pins();
     let of = |i: usize, to: Address| move |n: &Net, salt: u64| n.asks(i, SELF, &p, &to, None).data(salt, &[]);
 

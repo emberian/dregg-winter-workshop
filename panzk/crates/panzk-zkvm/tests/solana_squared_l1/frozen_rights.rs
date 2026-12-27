@@ -63,7 +63,7 @@ fn frozen_step_bearer_redemption() {
     let inst = chain.instance();
     let path = Path { feed: Feed::Solana { chain: [0; 32], address: [9; 32], offset: 64 }, read: Read::Whole(Bits { lo: 0, n: 64 }), window: Window { start: 100, every: 1, count: 3 }, stat: Stat::Last };
     let mk = MarketKey { basis: Basis::Ranges { cuts: vec![100] }, q: 128, rule: Rule::Path(path), opens: 200, deadline: 1000, epoch_slots: 100, hall: None };
-    let market = State { view: View::new(0), sets: 0, outcome: Some(Outcome::Valid(50)), hall: None };
+    let market = State { view: View::new(), sets: 0, outcome: Some(Outcome::Valid(50)), hall: None };
     let mut d = canonical_markets::dealer(&mk, 1 << 23, 0, 0).unwrap();
     let subsidy = u64::try_from(d.cash).unwrap();
     let dk = DealerKey::of([97; 4], &d, 0);

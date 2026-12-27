@@ -139,6 +139,7 @@ pub mod payword;
 pub mod polytope_margin;
 pub mod portfolio;
 pub mod qwen_gate;
+pub use panzk_notes::solana_squared::global_nullifiers;
 pub use panzk_notes::solana_squared::routed_nullifiers;
 pub use panzk_samasika::solana_squared::samasika;
 pub use panzk_samasika::solana_squared::samasika_keys;

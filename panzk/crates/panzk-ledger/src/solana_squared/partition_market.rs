@@ -47,8 +47,8 @@ use super::partition_key::{take, word};
 use super::partition_hall::{self, Hall, offer_binding, take_digest, take_salt};
 use super::partition_split::{self, evenly};
 use super::portfolio::{self, MOST_MARKETS, Part};
-use super::routed_nullifiers::{Block, RoutedArchive, closing, cover, spend_from_bytes, spend_to_bytes};
-use super::shielded_amm::{LADDER, Opening, Routed, View};
+use super::global_nullifiers::{GlobalArchive, global_spend_from_bytes, global_spend_to_bytes};
+use super::shielded_amm::{Opening, Routed, View};
 use super::shielded_note::{Hash, NoteRecord, Owned, Spending, scope};
 use super::shielded_spend::Spend;
 use super::step::{LIMIT, Root, short, wide};
@@ -286,7 +286,6 @@ impl MarketLeg {
             };
         }
         let mut view = before.view.clone();
-        view.advance(key.epoch(st.slot))?;
         match &self.action {
             Move::Split { sets, notes, proof, nonce, opening, with } => {
                 let own = split_salt(notes, *nonce);
@@ -384,9 +383,10 @@ pub struct Market {
     tree: SparsePool5Tree,
     leaves: Vec<Hash>,
     pub state: State,
-    archive: RoutedArchive,
-    /// Its first slot, and the nullifiers in order, each with its epoch.
+    archive: GlobalArchive,
+    /// Its first slot, latest epoch (not committed), and the nullifiers in order, each with its epoch.
     born: u64,
+    cur_epoch: u64,
     spent: Vec<(Hash, u64)>,
     /// The orders that wait in the hall. Everybody saw them opened.
     opened: BTreeMap<Hash, Terms>,
@@ -403,12 +403,12 @@ impl Market {
     /// The market made at `slot`, at `address` of the ledger `inst`.
     pub fn new(key: MarketKey, inst: &Root, address: &Root, slot: u64) -> Self {
         let born = key.epoch(slot);
-        let mut view = View::new(born);
+        let mut view = View::new();
         view.close();
         let tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth");
         let hall = key.hall.is_some().then(|| Hall::new(key.basis.legs()));
         let state = State { view, sets: 0, outcome: None, hall };
-        Market { scope: scope(inst, address), key, tree, leaves: Vec::new(), state, archive: RoutedArchive::starting(LADDER, born), born: slot, spent: Vec::new(), opened: BTreeMap::new() }
+        Market { scope: scope(inst, address), key, tree, leaves: Vec::new(), state, archive: GlobalArchive::new(), born: slot, cur_epoch: born, spent: Vec::new(), opened: BTreeMap::new() }
     }
 
     pub fn scope(&self) -> Hash {
@@ -494,7 +494,6 @@ impl Market {
         let moved = action.effect(&self.key, &mut after.state, slot)?;
         if matches!(action, Move::Observe) {
             let mut before = self.state.clone();
-            before.view.nullifiers = before.view.nullifiers.prune(&[]);
             before.hall = before.hall.as_ref().map(|h| h.part(None, h));
             let leg = MarketLeg { key: self.key.clone(), before, action, routed: vec![] };
             return Ok(Made { leg, after, moved });
@@ -511,16 +510,13 @@ impl Market {
             after.opened.retain(|n, _| h.book.entry(n).is_some_and(|e| e.stage == Stage::Waiting));
         }
         let epoch = self.key.epoch(slot);
-        let mut blocks: Vec<Block> = closing(LADDER.levels, self.state.view.nullifiers.epoch(), epoch);
-        after.state.view.advance(epoch)?;
-        after.archive.advance_to(epoch);
-        let (born, now) = (after.state.view.nullifiers.start(), after.state.view.nullifiers.epoch());
+        after.cur_epoch = after.cur_epoch.max(epoch);
         let mut routed = Vec::new();
         for nf in action.nullifiers() {
-            let tx = after.archive.spend(&nf, born, now).ok_or("a note spent before")?;
-            blocks.extend(cover(LADDER.levels, tx.born, tx.horizon));
-            let inserts = after.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
-            let r = Routed { tx, inserts };
+            if !after.archive.is_unspent(&nf) {
+                return Err("a note spent before".into());
+            }
+            let r = after.archive.insert(&nf).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
             after.state.view.spend(&[nf], std::slice::from_ref(&r))?;
             after.spent.push((nf, epoch));
             routed.push(r);
@@ -530,7 +526,7 @@ impl Market {
         made.iter().try_for_each(|c| after.tree.insert(*c).map(|_| ()).ok_or("a note the tree does not take"))?;
         after.leaves.extend(made);
         after.state.view.close();
-        let part = View { nullifiers: self.state.view.nullifiers.prune(&blocks), ..self.state.view.clone() };
+        let part = self.state.view.clone();
         let name = match &action {
             Move::Bid { deposit, .. } | Move::Offer { deposit, .. } => partition_hall::market(&self.key).map(|m| deposit.commitment(&m)),
             Move::Take { name, .. } => Some(*name),
@@ -603,7 +599,7 @@ impl Market {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = self.born.to_le_bytes().to_vec();
         b.extend(self.state.numbers());
-        b.extend(self.state.view.nullifiers.epoch().to_le_bytes());
+        b.extend(self.cur_epoch.to_le_bytes());
         for l in [&self.leaves, &self.state.view.anchors] {
             b.extend((l.len() as u64).to_le_bytes());
             b.extend(l.as_flattened());
@@ -630,16 +626,12 @@ impl Market {
         let spent = (0..word(b)?).map(|_| Some((take(b)?, word(b)?))).collect::<Option<Vec<(Hash, u64)>>>()?;
         m.state.view.add(leaves.iter().copied()).ok()?;
         leaves.iter().try_for_each(|c| m.tree.insert(*c).map(|_| ()))?;
-        let first = m.state.view.nullifiers.start();
         for (nf, at) in &spent {
-            m.state.view.advance(*at).ok()?;
-            m.archive.advance_to(*at);
-            let tx = m.archive.spend(nf, first, *at)?;
-            let inserts = m.archive.insert(&tx).ok()?;
-            m.state.view.spend(&[*nf], &[Routed { tx, inserts }]).ok()?;
+            m.cur_epoch = m.cur_epoch.max(*at);
+            let r = m.archive.insert(nf).ok()?;
+            m.state.view.spend(&[*nf], &[r]).ok()?;
         }
-        m.state.view.advance(epoch).ok()?;
-        m.archive.advance_to(epoch);
+        m.cur_epoch = m.cur_epoch.max(epoch);
         m.state.view.anchors = anchors;
         (m.leaves, m.spent) = (leaves, spent);
         m.state.hall = read_hall(&m.key, part(b)?)?;
@@ -879,7 +871,7 @@ impl MarketLeg {
         put(&mut b, &self.before.hall.as_ref().map_or(vec![], Hall::to_bytes));
         self.action.write(&mut b);
         b.extend((self.routed.len() as u64).to_le_bytes());
-        self.routed.iter().for_each(|r| put(&mut b, &spend_to_bytes(&r.tx, &r.inserts)));
+        self.routed.iter().for_each(|r| put(&mut b, &global_spend_to_bytes(r)));
         b
     }
 
@@ -891,7 +883,7 @@ impl MarketLeg {
         let before = State { view, sets, outcome, hall: read_hall(&key, part(b)?)? };
         let action = Move::read(b)?;
         let n = word(b).filter(|n| *n <= 2 * MAX_LEGS as u64)?;
-        let routed = (0..n).map(|_| spend_from_bytes(part(b)?).map(|(tx, inserts)| Routed { tx, inserts })).collect::<Option<_>>()?;
+        let routed = (0..n).map(|_| global_spend_from_bytes(part(b)?)).collect::<Option<_>>()?;
         b.is_empty().then_some(MarketLeg { key, before, action, routed })
     }
 }

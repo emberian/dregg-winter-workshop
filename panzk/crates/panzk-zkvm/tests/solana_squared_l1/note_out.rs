@@ -270,24 +270,17 @@ fn notes_leave_the_frozen_vault() {
     let r = l.note_pay(2, &account, bob, &ann_out.nullifiers, again);
     assert!(says(&r, "InvalidSeeds", &[22]), "{r:?}");
 
-    // A note that was spent before the freeze: its nullifier is in the block of epoch 2, whatever is shown for it.
+    // A note that was spent before the freeze: its nullifier is in the settled global tree, whatever is shown for it.
     let gone = Leaving { nullifiers: [spent, ann_out.nullifiers[1]], ..ann_out.clone() };
     assert!(s.shown_unspent(&gone.nullifiers).is_err());
     l.note_open(4, &begun(&gone)).unwrap();
     l.note_item(4, &items[0]).unwrap();
     assert!(no(&l.note_item(4, &items[1]), No::Spent));
-    // And one spent in the epoch the state was settled in, in the open block.
+    // And a second nullifier spent later before settlement: still in the same global tree, refused on the same single openings call.
     let now = Leaving { nullifiers: [ann_out.nullifiers[0], [0x99; 32]], ..ann_out.clone() };
     l.note_open(5, &begun(&now)).unwrap();
-    // In the closed blocks it is shown unspent by what was so before it was spent. Openings made for another nullifier would do that
-    // only when no spent one lies between the two, which the ledger's instance decides.
-    let earlier = Shielded::restore(key, inst, address, 0, &leaves, anchors, &[(spent, 2)], 5).unwrap().shown_unspent(&now.nullifiers).unwrap();
-    let last_item = items.last().unwrap();
     units(l.note_item(5, &items[0]));
-    for i in &earlier[1..items.len() - 1] {
-        units(l.note_item(5, i));
-    }
-    assert!(no(&l.note_item(5, last_item), No::Spent));
+    assert!(no(&l.note_item(5, &items[1]), No::Spent));
 
     // The port has 2,500,000 left. A spend of 3,000,000 is not paid, and one of what is left is.
     let much = prove(&ben, 3_000_000, 8);

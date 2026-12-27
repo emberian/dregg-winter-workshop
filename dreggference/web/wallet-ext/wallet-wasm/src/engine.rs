@@ -17,12 +17,9 @@ pub mod qwen_gate;
 #[allow(dead_code)]
 pub mod guarded_wallet;
 
-pub mod tree {
-    pub use panzk_unimodular_clearing::trie::{Trie, value_hash};
-}
-#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/routed_nullifiers.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/global_nullifiers.rs"]
 #[allow(dead_code)]
-pub mod routed_nullifiers;
+pub mod global_nullifiers;
 
 #[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/flow_curve.rs"]
 #[allow(dead_code)]

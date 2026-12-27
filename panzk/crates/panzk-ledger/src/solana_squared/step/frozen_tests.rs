@@ -102,7 +102,7 @@ fn a_frozen_dealer_pays_what_its_market_does() {
         let outcomes = [0, 1, 4, 5, 9, 10, 11, 12, 13, 26, 36, 37, 40, 64, 99, 100, 199, 200, 777, 1_000, 5_000_000, u64::MAX].map(|x| Some(Outcome::Valid(x)));
         for outcome in outcomes.into_iter().chain([None, Some(Outcome::Failure)]) {
             let prices = k.pays(outcome.as_ref().unwrap_or(&Outcome::Failure)).unwrap();
-            let state = State { view: View::new(0), sets: 3, outcome, hall: None };
+            let state = State { view: View::new(), sets: 3, outcome, hall: None };
             for (kind, price) in prices.iter().enumerate() {
                 // The other legs of the dealer have as many out, less what it holds of them.
                 let inventory: Vec<u64> = (0..legs as u64).map(|i| if i == kind as u64 { 0 } else { 1_000 * i }).collect();
@@ -128,7 +128,7 @@ fn a_frozen_dealer_pays_what_its_market_does() {
 #[test]
 fn a_dealer_short_of_its_debt_pays_nobody() {
     let k = market(Basis::Escrow, 128);
-    let state = State { view: View::new(0), sets: 0, outcome: Some(Outcome::Valid(0)), hall: None };
+    let state = State { view: View::new(), sets: 0, outcome: Some(Outcome::Valid(0)), hall: None };
     let d = ScoringDealerState { b: 1, cash: 0, inventory: vec![0, 0], states: vec![vec![0; 2]; 2], kappa_bps: 0, kappa_prime_bps: 0 };
     let home = home_of(&short(&k.digest()), None, &[0; 4], 0);
     let dk = DealerKey::of(home, &d, 0);

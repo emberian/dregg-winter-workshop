@@ -108,19 +108,18 @@ fn frozen_case(c: &FrozenCase) -> (Vec<u8>, [Vec<u8>; 2]) {
         empty = hash_node(&empty, &empty);
     }
     let growing = digest50_framed(b"solana-squared.flow-pending/v2", &[&base, &row[0]]);
-    // The notes' state: two roots, and nullifiers of which nothing is asked but that the ladder is the account's.
+    // The notes' state: two roots, and the global dynamic-depth nullifier state (depth=16, root, next=1).
     let words = |l: &[u64]| l.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-    let head = words(&[8, 16, 0, 5]);
-    let mut open = vec![0u8; 66 * 9];
-    open[..8].copy_from_slice(&5u64.to_le_bytes());
-    let (active, closed) = ([3u8; 100], [4u8; 32]);
-    let nullifiers = digest50_framed(b"solana-squared.routed-nullifiers/v2", &[&head, &active[..50], &active[50..], &open, &closed]);
+    let depth_b = 16u64.to_le_bytes();
+    let nf_root = [4u8; 50];
+    let next_b = 1u64.to_le_bytes();
+    let nullifiers = digest50_framed(b"solana-squared.global-nullifiers/v1", &[&depth_b, &nf_root, &next_b]);
     let anchors = [6u8; 64];
     let commitment = digest50_framed(b"solana-squared.shielded/v3", &[&growing, &anchors, &nullifiers]);
-    let state = [&growing[..], &2u16.to_le_bytes(), &anchors, &head, &active, &open, &closed].concat();
+    let state = [&growing[..], &2u16.to_le_bytes(), &anchors, &depth_b, &nf_root, &next_b].concat();
     // The account's key, its record and the ledger's root.
-    let key = [&[21u8; 50][..], &[22; 50], &[23; 50], &words(&[7, 0, 0, 1, 2, 8, 16, 9, 9]), &[98; 32], &[99; 32], &[c.key_tier]].concat();
-    let vk = digest50_framed(b"solana-squared.vk.shielded/v4", &[&key[..50], &key[50..100], &key[100..150], &key[150..222], &key[222..]]);
+    let key = [&[21u8; 50][..], &[22; 50], &[23; 50], &words(&[7, 0, 0, 1, 2, 16, 40, 9, 9]), &[98; 32], &[99; 32], &[c.key_tier]].concat();
+    let vk = digest50_framed(b"solana-squared.vk.shielded/v5", &[&key[..50], &key[50..100], &key[100..150], &key[150..222], &key[222..]]);
     let dg = |b: &[u8]| -> Dg { std::array::from_fn(|i| word(b, 8 * i)) };
     let rec = [NOTES, dg(&vk), [5, 3, 0, 0], ZERO, dg(&commitment), [c.has_port, c.port, 0, 0]];
     let accounts = lone(digit(&place(&NOTES), 0), chain_from(ZERO, &rec));

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A shielded note leaves a frozen vault (Lean `PanZk.Zkvm.ShieldedFrozenExit`).
+//! A shielded note leaves a frozen vault (Lean `PanZk.Zkvm.ShieldedFrozenExit`, `PanZk.Pool.GlobalNullifiers`).
 //!
 //! An account under a shielded key holds notes. Its port has the lamports of all of them, and its commitment is of the roots a note may be
-//! spent under and of the nullifiers that were spent. When the vault is frozen that state stays as the last settled batch left it. The owner
-//! of a note shows a spend of it, proved as every spend is, and the vault takes it (Lean `takes`) when
+//! spent under and of the global dynamic-depth sorted-gap nullifier tree. When the vault is frozen that state stays as the last settled batch
+//! left it. The owner of a note shows a spend of it, proved as every spend is, and the vault takes it (Lean `takes`) when
 //!
 //! * the spend's root is one that the settled state keeps;
-//! * neither of its two nullifiers was spent when the state was settled: for each block of the nullifiers' ladder that covers the account's
-//!   epochs, the value the nullifier would have there lies inside a gap of the block's tree ([`cover`], [`routed`]);
+//! * neither of its two nullifiers was spent when the state was settled: each mapped nullifier ([`global_nullifier`]) lies strictly inside a
+//!   live gap of the single global tree under `(depth, root)` (Lean `GlobalNullifiers.frozenAccepts`);
 //! * neither left since the freeze: the vault makes a record for each, at `[MARK_SEED, vault, the account, the nullifier]` (Lean `shown`);
 //! * the port has the lamports the spend moves out, with all that left the account before ([`Went`]).
 //!
@@ -15,8 +15,8 @@
 //! names, and the vault takes that program's receipt for the spend's statement ([`NoteOut::takes`]). The statement says who is paid and
 //! how much. Nothing of a note is in it. The three notes a spend makes go into no tree: an owner leaves with all of its note.
 //!
-//! This is more hashing than one transaction has units for, so it is a run, an account of [`RUN_LEN`] bytes: opened with the spend, the
-//! account's record and its key ([`NoteOut::open`]), then given the notes' state and one block after another ([`NoteOut::items`]).
+//! A run is an account of [`RUN_LEN`] bytes: opened with the spend, the account's record and its key ([`NoteOut::open`]), then given the
+//! notes' state and the two global-tree openings ([`NoteOut::items`]), independent of network age.
 //!
 //! **An order that a batch cleared and nobody settled** leaves as well: the money that it is owed (Lean `PanZk.Zkvm.ShieldedFlowFrozenExit.a_pending_order_leaves_with_its_fill`). Its run begins with the
 //! escrow, what that cleared at and a proof by the owner's key ([`NoteOut::open_leg`]), reads the same state, and then the path to the escrow among those that wait. It leaves once, by two records of its own.
@@ -34,13 +34,13 @@ use crate::wire::{RECEIPT_BATCH_COUNT, RECEIPT_BYTES, RECEIPT_MAGIC, RECEIPT_RES
 
 pub type D50 = [u8; 50];
 
-/// The top level of the nullifiers' ladder and the depth of a block's tree (the engine's `LADDER_LEVELS`, `LADDER_DEPTH`).
-pub const LEVELS: u32 = 8;
-pub const TREE: usize = 16;
+/// Initial and maximum depth of the global dynamic-depth sorted-gap nullifier tree.
+pub const START_DEPTH: usize = 16;
+pub const MAX_DEPTH: usize = 40;
 /// Roots a note may be spent under: the account keeps the last ones, one a leg, and an offer that waits is good while its root is kept. The engine keeps as many.
 pub const ANCHORS: usize = 256;
-/// Bytes of the notes' state with every root, as [`NoteOut::items`] reads it. More than a transaction has: an account brings them.
-pub const STATE_LEN: usize = 50 + 2 + 32 * ANCHORS + 32 + 2 * 50 + 66 * (LEVELS as usize + 1) + 32;
+/// Bytes of the notes' state with every root, as [`NoteOut::items`] reads it: growing (50) + n_anchors (2) + anchors (32 * 256) + depth (8) + root (50) + next (8).
+pub const STATE_LEN: usize = 50 + 2 + 32 * ANCHORS + 8 + 50 + 8;
 const _: () = assert!(ANCHORS <= u16::MAX as usize && STATE_LEN <= crate::crossing::MAX_DATA);
 
 /// Begin a run ([`NoteOut::open`]). Data: a salt of eight bytes, what the vault's ledger is made of ([`crate::ledger_name::instance`]), then `open`'s. Accounts: payer (signer), the frozen vault, the run, system program.
@@ -82,8 +82,11 @@ pub const RUN_SEED: &[u8; 8] = b"SSQNOTE1";
 pub const KEY: usize = 3 * 50 + 9 * 8 + 32 + 32 + 1;
 /// Bytes of a spend before the key: whom it pays, how much, its root, its two nullifiers and the three notes it makes.
 pub const SPEND: usize = 32 + 8 + 6 * 32;
-/// Bytes of one opening of a block's tree: the slot, the gap, the siblings from the leaf up.
-pub const OPENING: usize = 8 + 100 + 50 * TREE;
+
+/// Bytes of one opening of a global tree of depth `depth`: slot (8) + gap (100) + siblings (50 * depth).
+pub const fn opening_len(depth: usize) -> usize {
+    8 + 100 + 50 * depth
+}
 
 /// Why a note does not leave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,15 +96,15 @@ pub enum Refused {
     Shape = 360,
     /// Not the record of an account of a key under the settled state.
     Account,
-    /// Not the key the account is under, or one of another ladder or tier.
+    /// Not the key the account is under, or one of another nullifier depth range or tier.
     Key,
     /// Not the notes' state the account is at.
     State,
     /// A root the settled state does not keep.
     Anchor,
-    /// A root of a closed block that the settled state does not have for it.
+    /// A waiting-escrow path that does not match the settled state.
     Block,
-    /// The nullifier is in a block, or the opening does not show that it is not.
+    /// The nullifier is spent, or the opening does not show that it is not.
     Spent,
     /// No lamports, more than an amount may be, or more than the port has left.
     Amount,
@@ -129,127 +132,36 @@ fn short(d: &D50) -> Key {
     d[..32].try_into().expect("32 bytes")
 }
 
-/// BLAKE3 of some parts, one after another. The map of closed blocks is under it.
-pub trait Blake3 {
-    fn blake3(&self, parts: &[&[u8]]) -> Key;
-}
+// --- The global tree ---
 
-/// The program's own ([`crate::blake3`]). Everything the map hashes is at most 72 bytes.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct OneChunk;
-
-impl Blake3 for OneChunk {
-    fn blake3(&self, parts: &[&[u8]]) -> Key {
-        crate::blake3::hash(parts).expect("at most a chunk")
-    }
-}
-
-// --- The ladder ---
-
-/// Block `(level, run)` of the ladder: the epochs `[run 2^level, (run + 1) 2^level)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Block {
-    pub level: u32,
-    pub run: u64,
-}
-
-/// `many` blocks of one level from `run` on are next: the one numbered `at` is kept if it is among them.
-struct Tiling {
-    at: u64,
-    seen: u64,
-    found: Option<Block>,
-}
-
-impl Tiling {
-    fn put(&mut self, level: u32, run: u64, many: u64) {
-        if self.found.is_none() && self.at - self.seen < many {
-            self.found = Some(Block { level, run: run + (self.at - self.seen) });
-        }
-        self.seen += many;
-    }
-
-    /// Lean `down`: the epochs `[q 2^i, q 2^i + r)`, `r < 2^i`, by blocks of the levels below `i`.
-    fn down(&mut self, mut i: u32, mut q: u64, mut r: u64) {
-        while i > 0 {
-            i -= 1;
-            if 1 << i <= r {
-                self.put(i, 2 * q, 1);
-                q = 2 * q + 1;
-                r -= 1 << i;
-            } else {
-                q *= 2;
-            }
-        }
-    }
-}
-
-/// The blocks whose trees show a nullifier unspent in the epochs `[born, h)`, left to right (Lean `cover levels born h`, the engine's
-/// `routed_nullifiers::cover`): how many, and the one numbered `at`. For `born <= h < 2^62`.
-pub fn cover(levels: u32, born: u64, h: u64, at: u64) -> (u64, Option<Block>) {
-    let mut t = Tiling { at, seen: 0, found: None };
-    let (mut l, mut q) = (0, born);
-    loop {
-        let start = q << l;
-        if l == levels {
-            // The top level has as many blocks as it takes.
-            let m = (h - start) >> l;
-            t.put(l, q, m);
-            t.down(l, q + m, h - ((q + m) << l));
-            break;
-        }
-        if h < start + (1 << l) {
-            t.down(l, q, h - start);
-            break;
-        }
-        if q % 2 == 1 {
-            t.put(l, q, 1);
-        }
-        q = q.div_ceil(2);
-        l += 1;
-    }
-    (t.seen, t.found)
-}
-
-/// What a nullifier is in block `(level, run)` (the engine's `routed_nullifier`): strictly inside the least and the greatest key.
-pub fn routed(nf: &Key, level: u32, run: u64) -> D50 {
-    let mut m = [0; 10 + 32 + 4 + 8];
-    m[..10].copy_from_slice(b"DRG-RNF/v1");
-    m[10..42].copy_from_slice(nf);
-    m[42..46].copy_from_slice(&level.to_le_bytes());
-    m[46..].copy_from_slice(&run.to_le_bytes());
-    let mut out = [0; 50];
+/// Map a 32-byte nullifier into the global sorted-gap tree's 400-bit key domain (`DRG-GNF/v1`):
+/// strictly inside `(KEY_MIN, KEY_MAX)` by clamping MSB `out[49]` into `1..=254`.
+pub fn global_nullifier(nf: &Key) -> D50 {
+    let mut m = [0u8; 42];
+    m[..10].copy_from_slice(b"DRG-GNF/v1");
+    m[10..].copy_from_slice(nf);
+    let mut out = [0u8; 50];
     turboshake256(&m, 0x1F, &mut out);
     out[49] = 1 + out[49] % 254;
     out
 }
 
-/// `x` lies inside a gap of the tree under `root` (Lean `Opening.check`). Data: [`OPENING`] bytes.
-fn opened(r: &mut Reader<'_>, root: &D50, x: &D50) -> Res {
+/// `x` lies inside a live gap (`idx < next`) of the global tree of depth `depth` under `root` (Lean `GlobalNullifiers.frozenAccepts`).
+/// Data: `opening_len(depth)` bytes (`slot: u64`, `lo: D50`, `hi: D50`, `siblings: [D50; depth]`).
+fn opened(r: &mut Reader<'_>, depth: usize, next: u64, root: &D50, x: &D50) -> Res {
     let idx = shape(r.u64())?;
     let gap = shape(r.take(100))?;
     let (lo, hi): (&D50, &D50) = (gap[..50].try_into().expect("50 bytes"), gap[50..].try_into().expect("50 bytes"));
     let mut v = hash_leaf(gap);
-    for l in 0..TREE {
+    for l in 0..depth {
         let s: &D50 = shape(r.take(50))?.try_into().expect("50 bytes");
         v = if idx >> l & 1 == 1 { hash_node(s, &v) } else { hash_node(&v, s) };
     }
-    if idx >> TREE == 0 && cmp_digest50(lo, x) == Ordering::Less && cmp_digest50(x, hi) == Ordering::Less && v == *root { Ok(()) } else { Err(Refused::Spent) }
-}
-
-/// The map of closed blocks under `closed` has `root` for the block `b` (the engine's `Trie`). Data: how many branches are above the block's
-/// leaf (one byte), and the other side of each, from the leaf up.
-fn closed_as(h: &impl Blake3, r: &mut Reader<'_>, closed: &Key, b: &Block, root: &D50) -> Res {
-    let mut k = [0; 50];
-    k[..8].copy_from_slice(b"DRG-RNB1");
-    k[8..12].copy_from_slice(&b.level.to_le_bytes());
-    k[12..20].copy_from_slice(&b.run.to_le_bytes());
-    let place = h.blake3(&[b"SSQPLACE", &k]);
-    let mut v = h.blake3(&[b"SSQLEAF1", &place, &h.blake3(&[b"SSQVALUE", root])]);
-    for i in (0..shape(r.u8())? as usize).rev() {
-        let s = shape(r.take(32))?;
-        v = if place[i / 8] >> (7 - i % 8) & 1 == 1 { h.blake3(&[b"SSQNODE1", s, &v]) } else { h.blake3(&[b"SSQNODE1", &v, s]) };
+    if idx < next && idx >> depth == 0 && cmp_digest50(lo, x) == Ordering::Less && cmp_digest50(x, hi) == Ordering::Less && v == *root {
+        Ok(())
+    } else {
+        Err(Refused::Spent)
     }
-    if v == *closed { Ok(()) } else { Err(Refused::Block) }
 }
 
 // --- What a spend states ---
@@ -343,9 +255,9 @@ fn asset_statement(h: &impl Keccak256Oracle, anchor: &Key, scope: &Key, nfs: &[K
 
 /// The notes' state comes next.
 const STATE: u64 = 1;
-/// Blocks come next.
-const BLOCKS: u64 = 2;
-/// Every block is read.
+/// The two nullifier openings come next.
+const OPENINGS: u64 = 2;
+/// Checked and ready to pay.
 const WHOLE: u64 = 3;
 /// Of an order that waits: the notes' state comes next, and then the path to its escrow.
 const WAITING: u64 = 4;
@@ -372,8 +284,9 @@ pub struct NoteOut {
     anchor: Key,
     /// The commitment of the account in the settled state.
     commitment: Key,
-    /// The root of the map of closed blocks, and of the tree of the open block of level 0.
-    closed: Key,
+    /// Upper 18 bytes of `growing` while `phase == PATH`; zero for note exits.
+    extra: Key,
+    /// The global nullifier tree's root (or the waiting escrow leaf for `open_leg`).
     open: D50,
     /// The settled native balance (< LIMIT), or, only for a right
     /// burn, the asset id (high bit set). Cash exits reject the latter.
@@ -381,12 +294,12 @@ pub struct NoteOut {
     pub out: u64,
     /// The least tier of a proof.
     pub tier: u64,
-    /// The account's first nullifier epoch, and the one the state was settled in.
-    start: u64,
-    cur: u64,
-    /// Blocks of the cover, and how many are read, the open one after them.
-    blocks: u64,
-    done: u64,
+    /// Settled global nullifier tree depth (`START_DEPTH..=MAX_DEPTH`) and leaf count (`1..=2^depth`).
+    depth: u64,
+    next: u64,
+    /// Reserved zero words (keeps `RUN_LEN == 512` aligned with `SolanaLift.Shown.EscapeItem`).
+    reserved0: u64,
+    reserved1: u64,
     phase: u64,
 }
 
@@ -399,9 +312,8 @@ pub struct Burn {
 }
 
 impl NoteOut {
-    /// Begin, for the state `state` of the frozen `vault`, which took in `inbox` entries and whose ledger is the instance `inst`: not what the vault has in its place
-    /// ([`crate::ledger_name`]), for under another scope a note that was spent has a nullifier that no block has. Data: [`SPEND`] bytes of the
-    /// spend, [`KEY`] bytes of the account's key, and what [`wind_out::account`] reads of the account's record.
+    /// Begin, for the state `state` of the frozen `vault`, which took in `inbox` entries and whose ledger is the instance `inst`.
+    /// Data: [`SPEND`] bytes of the spend, [`KEY`] bytes of the account's key, and what [`wind_out::account`] reads of the account's record.
     pub fn open(h: &impl Keccak256Oracle, payer: &Key, vault: &Key, state: &[u8], inbox: u64, inst: &Dg, data: &[u8]) -> Res<Self> {
         Self::begin(h, payer, vault, state, inbox, inst, data, false)
     }
@@ -457,13 +369,12 @@ impl NoteOut {
         if !matches!(m[0], 5 | 6) {
             return Err(Refused::Account);
         }
-        // The key's parts, as its digest frames them. The ladder is among its words.
         let (words, way) = (&k[150..222], &k[222..]);
         let word = |i: usize| u64::from_le_bytes(words[8 * i..8 * i + 8].try_into().expect("8 bytes"));
         let tier = way[64];
-        if dg(&digest50_framed(b"solana-squared.vk.shielded/v4", &[&k[..50], &k[50..100], &k[100..150], words, way])[..32]) != x
-            || word(5) != LEVELS as u64
-            || word(6) != TREE as u64
+        if dg(&digest50_framed(b"solana-squared.vk.shielded/v5", &[&k[..50], &k[50..100], &k[100..150], words, way])[..32]) != x
+            || word(5) != START_DEPTH as u64
+            || word(6) != MAX_DEPTH as u64
             || !matches!(tier, TIER_EVERYDAY80 | TIER_STANDARD128)
         {
             return Err(Refused::Key);
@@ -484,26 +395,27 @@ impl NoteOut {
             nfs: [[0; 32]; 2],
             anchor: scope(inst, &account),
             commitment: *bytes(&commitment),
-            closed: [0; 32],
+            extra: [0; 32],
             open: [0; 50],
             port,
             out,
             tier: tier as u64,
-            start: 0,
-            cur: 0,
-            blocks: 0,
-            done: 0,
+            depth: 0,
+            next: 0,
+            reserved0: 0,
+            reserved1: 0,
             phase: STATE,
         })
     }
 
-    /// Whether every block is read: neither nullifier was spent when the state was settled, and the spend's root is one it keeps.
+    /// Whether the state and both nullifier openings (or the waiting-escrow path) have been checked.
     pub fn whole(&self) -> bool {
         self.phase == WHOLE
     }
 
-    /// What the run reads next, all of `data`: first the notes' state ([`Self::state`]), then the blocks, one after another ([`Self::block`]).
-    pub fn items(&mut self, h: &impl Blake3, data: &[u8]) -> Res {
+    /// What the run reads next, all of `data`: first the notes' state ([`Self::state`]), then the two global-tree openings ([`Self::openings`])
+    /// or waiting-escrow path ([`Self::path`]).
+    pub fn items(&mut self, data: &[u8]) -> Res {
         let mut r = Reader(data);
         if matches!(self.phase, STATE | WAITING) {
             self.state(&mut r)?;
@@ -511,16 +423,17 @@ impl NoteOut {
         if self.phase == PATH && !r.0.is_empty() {
             return self.path(&mut r);
         }
-        while !r.0.is_empty() {
-            self.block(h, &mut r)?;
+        if !r.0.is_empty() {
+            self.openings(&mut r)?;
+            if !r.0.is_empty() {
+                return Err(Refused::Order);
+            }
         }
         Ok(())
     }
 
-    /// The notes' state, which is what the account's commitment is of (the engine's `View::commitment`). Data: the digest of the notes' tree as
-    /// it grows; how many roots a note may be spent under (two bytes), and each; of the nullifiers (the engine's `RoutedVerifier::commitment`)
-    /// the ladder's levels and its trees' depth, the first epoch and the current one, the digests of the two active epochs' values, the open
-    /// block of each level (its number, root and next free slot), and the root of the map of closed blocks.
+    /// The notes' state, which is what the account's commitment is of (`View::shown`): the digest of the notes' tree as it grows (50 B),
+    /// anchor count (u16) + anchors (32*n B), and the global nullifier state (`depth: u64`, `root: D50`, `next: u64`, 66 B).
     fn state(&mut self, r: &mut Reader<'_>) -> Res {
         let notes = shape(r.take(50))?;
         let n = u16::from_le_bytes(shape(r.take(2))?.try_into().expect("2 bytes")) as usize;
@@ -528,33 +441,30 @@ impl NoteOut {
             return Err(Refused::Shape);
         }
         let anchors = shape(r.take(32 * n))?;
-        let head = shape(r.take(32))?;
-        let (prev, current) = (shape(r.take(50))?, shape(r.take(50))?);
-        let open = shape(r.take(66 * (LEVELS as usize + 1)))?;
-        let closed = shape(r.take(32))?;
-        let nullifiers = digest50_framed(b"solana-squared.routed-nullifiers/v2", &[head, prev, current, open, closed]);
+        let depth_b = shape(r.take(8))?;
+        let root = shape(r.take(50))?;
+        let next_b = shape(r.take(8))?;
+        let nullifiers = digest50_framed(b"solana-squared.global-nullifiers/v1", &[depth_b, root, next_b]);
         if short(&digest50_framed(b"solana-squared.shielded/v3", &[notes, anchors, &nullifiers])) != self.commitment {
             return Err(Refused::State);
         }
-        let word = |b: &[u8], i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes"));
-        let (start, cur) = (word(head, 2), word(head, 3));
-        // The open block of level 0 is the current epoch's.
-        if word(head, 0) != LEVELS as u64 || word(head, 1) != TREE as u64 || start > cur || cur >= LIMIT || word(open, 0) != cur {
+        let depth = u64::from_le_bytes(depth_b.try_into().expect("8 bytes"));
+        let next = u64::from_le_bytes(next_b.try_into().expect("8 bytes"));
+        if !(START_DEPTH as u64 <= depth && depth <= MAX_DEPTH as u64 && next >= 1 && next <= (1u64 << depth)) {
             return Err(Refused::State);
         }
         if self.phase == WAITING {
-            // The digest that the escrows are folded in is kept where a spend has its root and the map's.
+            // The digest that the escrows are folded in is kept where a spend has its root and `extra`.
             self.anchor.copy_from_slice(&notes[..32]);
-            self.closed[..18].copy_from_slice(&notes[32..]);
+            self.extra[..18].copy_from_slice(&notes[32..]);
             self.phase = PATH;
             return Ok(());
         }
         if !anchors.chunks_exact(32).any(|a| a == self.anchor) {
             return Err(Refused::Anchor);
         }
-        self.closed.copy_from_slice(closed);
-        self.open.copy_from_slice(&open[8..58]);
-        (self.start, self.cur, self.blocks, self.phase) = (start, cur, cover(LEVELS, start, cur, 0).0, BLOCKS);
+        self.open.copy_from_slice(root);
+        (self.depth, self.next, self.phase) = (depth, next, OPENINGS);
         Ok(())
     }
 
@@ -567,35 +477,26 @@ impl NoteOut {
         }
         let root = siblings.as_chunks::<50>().0.iter().enumerate().fold(self.open, |x, (l, s)| if at >> l & 1 == 1 { hash_node(s, &x) } else { hash_node(&x, s) });
         let growing = digest50_framed(b"solana-squared.flow-pending/v2", &[base, &root]);
-        if growing[..32] != self.anchor || growing[32..] != self.closed[..18] {
+        if growing[..32] != self.anchor || growing[32..] != self.extra[..18] {
             return Err(Refused::Block);
         }
         self.phase = WHOLE;
         Ok(())
     }
 
-    /// One block: neither nullifier is in it (Lean `acceptsB` at the horizon of the current epoch, with the account's first epoch for every
-    /// note's birth). The closed blocks of the cover come first, left to right. Data of each: the root of its tree, what [`closed_as`] reads,
-    /// and an opening for each nullifier ([`OPENING`]). The open block of level 0 is last: the two openings.
-    fn block(&mut self, h: &impl Blake3, r: &mut Reader<'_>) -> Res {
-        if self.phase != BLOCKS {
+    /// Both nullifiers lie strictly inside live gaps of the settled global tree `(self.depth, self.open)` (Lean `GlobalNullifiers.frozenAccepts`).
+    fn openings(&mut self, r: &mut Reader<'_>) -> Res {
+        if self.phase != OPENINGS {
             return Err(Refused::Order);
         }
-        let (root, b) = if self.done < self.blocks {
-            let b = cover(LEVELS, self.start, self.cur, self.done).1.ok_or(Refused::Order)?;
-            let root: D50 = shape(r.take(50))?.try_into().expect("50 bytes");
-            closed_as(h, r, &self.closed, &b, &root)?;
-            (root, b)
-        } else {
-            (self.open, Block { level: 0, run: self.cur })
-        };
+        let depth = self.depth as usize;
+        if !(START_DEPTH..=MAX_DEPTH).contains(&depth) || self.next == 0 || self.next > (1u64 << depth) {
+            return Err(Refused::State);
+        }
         for nf in &self.nfs {
-            opened(r, &root, &routed(nf, b.level, b.run))?;
+            opened(r, depth, self.next, &self.open, &global_nullifier(nf))?;
         }
-        self.done += 1;
-        if self.done > self.blocks {
-            self.phase = WHOLE;
-        }
+        self.phase = WHOLE;
         Ok(())
     }
 
@@ -641,12 +542,12 @@ impl NoteOut {
 
     pub fn write(&self, out: &mut [u8; RUN_LEN]) {
         out[..8].copy_from_slice(RUN_SEED);
-        let keys = [&self.payer, &self.vault, &self.account, &self.to, &self.verifier, &self.vk, &self.statement, &self.nfs[0], &self.nfs[1], &self.anchor, &self.commitment, &self.closed];
+        let keys = [&self.payer, &self.vault, &self.account, &self.to, &self.verifier, &self.vk, &self.statement, &self.nfs[0], &self.nfs[1], &self.anchor, &self.commitment, &self.extra];
         out[8..].chunks_exact_mut(32).zip(keys).for_each(|(o, k)| o.copy_from_slice(k));
         let at = 8 + 32 * 12;
         // The six bytes after the root stay zero.
         out[at..at + 50].copy_from_slice(&self.open);
-        let words = [self.port, self.out, self.tier, self.start, self.cur, self.blocks, self.done, self.phase];
+        let words = [self.port, self.out, self.tier, self.depth, self.next, self.reserved0, self.reserved1, self.phase];
         out[at + 56..].chunks_exact_mut(8).zip(words).for_each(|(o, w)| o.copy_from_slice(&w.to_le_bytes()));
     }
 
@@ -665,15 +566,15 @@ impl NoteOut {
             nfs: [key(7), key(8)],
             anchor: key(9),
             commitment: key(10),
-            closed: key(11),
+            extra: key(11),
             open: b[at..at + 50].try_into().expect("50 bytes"),
             port: word(0),
             out: word(1),
             tier: word(2),
-            start: word(3),
-            cur: word(4),
-            blocks: word(5),
-            done: word(6),
+            depth: word(3),
+            next: word(4),
+            reserved0: word(5),
+            reserved1: word(6),
             phase: word(7),
         })
     }
@@ -688,48 +589,12 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    /// A hash in BLAKE3's place: what is read of a map is the same under any.
-    struct Stand;
-
-    impl Blake3 for Stand {
-        fn blake3(&self, parts: &[&[u8]]) -> Key {
-            let mut out = [0; 32];
-            turboshake256(&parts.concat(), 0x1F, &mut out);
-            out
-        }
-    }
-
-    #[test]
-    fn a_cover_tiles_its_epochs_left_to_right() {
-        for levels in [0, 1, 3, 8] {
-            for born in 0..40u64 {
-                for h in born..born + 150 {
-                    let (n, _) = cover(levels, born, h, 0);
-                    let mut at = born;
-                    for i in 0..n {
-                        let b = cover(levels, born, h, i).1.expect("a block for each number");
-                        assert!(b.level <= levels && b.run << b.level == at, "cover({levels}, {born}, {h}) at {i}: {b:?}");
-                        at = (b.run + 1) << b.level;
-                    }
-                    assert_eq!((at, cover(levels, born, h, n)), (h, (n, None)));
-                    let age = h - born;
-                    if levels == 8 && age != 0 && age < 256 {
-                        assert!(n <= 2 * (64 - age.leading_zeros()) as u64);
-                    }
-                }
-            }
-        }
-        // An old account: the top level has many blocks, and none is walked to be counted.
-        let (n, last) = cover(8, 3, (1 << 61) + 77, (1 << 53) + 2);
-        assert!(n > 1 << 53 && last.is_some());
-    }
-
-    /// A tree of depth [`TREE`] with the gaps `leaves` from slot 0 on: its root, and each slot's siblings.
-    fn tree(leaves: &[(D50, D50)]) -> (D50, Vec<Vec<D50>>) {
+    /// A tree of depth `depth` with the gaps `leaves` from slot 0 on: its root, and each slot's siblings.
+    fn tree(depth: usize, leaves: &[(D50, D50)]) -> (D50, Vec<Vec<D50>>) {
         let empty = hash_leaf(&[0; 100]);
         let mut level: Vec<D50> = leaves.iter().map(|(lo, hi)| hash_leaf(&[&lo[..], hi].concat())).collect();
         let (mut zero, mut paths) = (empty, vec![Vec::new(); leaves.len()]);
-        for l in 0..TREE {
+        for l in 0..depth {
             for (i, p) in paths.iter_mut().enumerate() {
                 p.push(level.get((i >> l) ^ 1).copied().unwrap_or(zero));
             }
@@ -747,26 +612,23 @@ mod tests {
         bounds.windows(2).map(|w| (w[0], w[1])).collect()
     }
 
-    /// The opening of `x` in the tree of `values`, by the gap it lies in or, when it is a value, the one that ends at it; or by the gap
-    /// `past` after that one.
-    fn opening_past(values: &[D50], x: &D50, past: usize) -> Vec<u8> {
+    fn opening_past(depth: usize, values: &[D50], x: &D50, past: usize) -> Vec<u8> {
         let g = gaps(values);
         let i = (g.iter().position(|(_, hi)| cmp_digest50(x, hi) != Ordering::Greater).unwrap() + past) % g.len();
-        let (_, paths) = tree(&g);
+        let (_, paths) = tree(depth, &g);
         [&(i as u64).to_le_bytes()[..], &g[i].0, &g[i].1, paths[i].as_flattened()].concat()
     }
 
-    fn opening(values: &[D50], x: &D50) -> Vec<u8> {
-        opening_past(values, x, 0)
+    fn opening(depth: usize, values: &[D50], x: &D50) -> Vec<u8> {
+        opening_past(depth, values, x, 0)
     }
 
     struct World {
         state: [u8; 50],
-        /// The record's data, and the key's.
         account: Vec<u8>,
         key: Vec<u8>,
-        /// Values of the closed epoch 0 and of the open epoch 1.
-        epochs: [Vec<D50>; 2],
+        depth: usize,
+        spent_vals: Vec<D50>,
         anchors: Vec<Key>,
     }
 
@@ -779,37 +641,32 @@ mod tests {
     const VK: Key = [6; 32];
 
     impl World {
-        /// The state part of the items: the digest of the notes' tree, the roots, and the nullifiers at epoch 1 of an account that began at 0.
         fn notes(&self) -> Vec<u8> {
-            let head: Vec<u8> = [LEVELS as u64, TREE as u64, 0, 1].iter().flat_map(|w| w.to_le_bytes()).collect();
-            let fresh = tree(&gaps(&[])).0;
-            let open: Vec<u8> = (0..=LEVELS).flat_map(|l| {
-                let (run, root) = if l == 0 { (1u64, tree(&gaps(&self.epochs[1])).0) } else { (0, fresh) };
-                [&run.to_le_bytes()[..], &root, &2u64.to_le_bytes()].concat()
-            }).collect();
-            [&[3; 50][..], &(self.anchors.len() as u16).to_le_bytes(), self.anchors.as_flattened(), &head, &[4; 50], &[5; 50], &open, &self.closed().0].concat()
+            let g = gaps(&self.spent_vals);
+            let root = tree(self.depth, &g).0;
+            let next = g.len() as u64;
+            [
+                &[3; 50][..],
+                &(self.anchors.len() as u16).to_le_bytes(),
+                self.anchors.as_flattened(),
+                &(self.depth as u64).to_le_bytes(),
+                &root,
+                &next.to_le_bytes(),
+            ]
+            .concat()
         }
 
-        /// The map of closed blocks, with the block of epoch 0 below two branches: its root, and what shows the block in it.
-        fn closed(&self) -> (Key, Vec<u8>) {
-            let mut k = [0; 50];
-            k[..8].copy_from_slice(b"DRG-RNB1");
-            let place = Stand.blake3(&[b"SSQPLACE", &k]);
-            let root = tree(&gaps(&self.epochs[0])).0;
-            let mut v = Stand.blake3(&[b"SSQLEAF1", &place, &Stand.blake3(&[b"SSQVALUE", &root])]);
-            let others = [[0x21; 32], [0x22; 32]];
-            for i in (0..2).rev() {
-                v = if place[0] >> (7 - i) & 1 == 1 { Stand.blake3(&[b"SSQNODE1", &others[i], &v]) } else { Stand.blake3(&[b"SSQNODE1", &v, &others[i]]) };
-            }
-            (v, [&[2][..], &others[1], &others[0]].concat())
-        }
-
-        fn new(port: u64, epochs: [Vec<D50>; 2], anchors: Vec<Key>) -> Self {
-            let words: Vec<u8> = [7u64, 0, 0, 1, 2, LEVELS as u64, TREE as u64, 1 << 12, 300].iter().flat_map(|w| w.to_le_bytes()).collect();
+        fn new_at(depth: usize, port: u64, spent_vals: Vec<D50>, anchors: Vec<Key>) -> Self {
+            let words: Vec<u8> = [7u64, 0, 0, 1, 2, START_DEPTH as u64, MAX_DEPTH as u64, 1 << 12, 300]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
             let key = [&[1; 50][..], &[2; 50], &[3; 50], &words, &VERIFIER, &VK, &[TIER_EVERYDAY80]].concat();
-            let x = dg(&digest50_framed(b"solana-squared.vk.shielded/v4", &[&key[..50], &key[50..100], &key[100..150], &words, &key[222..]])[..32]);
-            let mut w = World { state: [0; 50], account: Vec::new(), key, epochs, anchors };
-            let nullifiers = { let n = w.notes(); digest50_framed(b"solana-squared.routed-nullifiers/v2", &[&n[n.len() - 758..][..32], &[4; 50], &[5; 50], &n[n.len() - 626..][..594], &w.closed().0]) };
+            let x = dg(&digest50_framed(b"solana-squared.vk.shielded/v5", &[&key[..50], &key[50..100], &key[100..150], &words, &key[222..]])[..32]);
+            let mut w = World { state: [0; 50], account: Vec::new(), key, depth, spent_vals, anchors };
+            let n = w.notes();
+            let tail = &n[n.len() - 66..];
+            let nullifiers = digest50_framed(b"solana-squared.global-nullifiers/v1", &[&tail[0..8], &tail[8..58], &tail[58..66]]);
             let cm = dg(&digest50_framed(b"solana-squared.shielded/v3", &[&[3; 50], w.anchors.as_flattened(), &nullifiers])[..32]);
             let rec = [ACCOUNT, x, [5, 0, 0, 0], ZERO, cm, [1, port, 0, 0]];
             let mut v = chain_from(ZERO, &rec);
@@ -821,10 +678,13 @@ mod tests {
             w
         }
 
-        /// The same, with `nf` spent in epoch `e`.
-        fn spent(mut self, e: usize, nf: &Key) -> Self {
-            self.epochs[e].push(routed(nf, 0, e as u64));
-            World::new(1_000, self.epochs, self.anchors)
+        fn new(port: u64, spent_vals: Vec<D50>, anchors: Vec<Key>) -> Self {
+            Self::new_at(START_DEPTH, port, spent_vals, anchors)
+        }
+
+        fn spent(mut self, nf: &Key) -> Self {
+            self.spent_vals.push(global_nullifier(nf));
+            World::new_at(self.depth, 1_000, self.spent_vals, self.anchors)
         }
 
         fn spend(&self, out: u64, anchor: &Key, nfs: &[Key; 2]) -> Vec<u8> {
@@ -835,65 +695,66 @@ mod tests {
             NoteOut::open(&HostKeccak256, &PAYER, &VAULT, &self.state, 3, &INST, &self.spend(out, anchor, nfs))
         }
 
-        /// The closed block of epoch 0 and the open one of epoch 1, each with an opening for both nullifiers.
-        fn blocks(&self, nfs: &[Key; 2]) -> [Vec<u8>; 2] {
-            let both = |e: usize| [opening(&self.epochs[e], &routed(&nfs[0], 0, e as u64)), opening(&self.epochs[e], &routed(&nfs[1], 0, e as u64))].concat();
-            [[&tree(&gaps(&self.epochs[0])).0[..], &self.closed().1, &both(0)].concat(), both(1)]
+        fn openings(&self, nfs: &[Key; 2]) -> Vec<u8> {
+            [
+                opening(self.depth, &self.spent_vals, &global_nullifier(&nfs[0])),
+                opening(self.depth, &self.spent_vals, &global_nullifier(&nfs[1])),
+            ]
+            .concat()
         }
     }
 
     const NFS: [Key; 2] = [[0x41; 32], [0x42; 32]];
 
     fn world() -> World {
-        // Others' nullifiers in both epochs.
-        let other = |i: u8, e: u64| routed(&[i; 32], 0, e);
-        World::new(1_000, [vec![other(1, 0), other(2, 0), other(3, 0)], vec![other(4, 1), other(5, 1)]], vec![[0x51; 32], [0x52; 32], [0x53; 32]])
+        let other = |i: u8| global_nullifier(&[i; 32]);
+        World::new(1_000, vec![other(1), other(2), other(3), other(4), other(5)], vec![[0x51; 32], [0x52; 32], [0x53; 32]])
     }
 
     #[test]
     fn an_unspent_note_is_read_whole_and_paid_once_the_receipt_is_its_own() {
-        let w = world();
-        let mut run = w.open(400, &[0x52; 32], &NFS).unwrap();
-        assert_eq!((run.port, run.out, run.verifier, run.vk, run.tier), (1_000, 400, VERIFIER, VK, TIER_EVERYDAY80 as u64));
-        let [closed, open] = w.blocks(&NFS);
-        // In three calls, the account written between them.
-        for part in [&w.notes(), &closed, &open] {
-            assert!(!run.whole());
-            let mut b = [0; RUN_LEN];
-            run.write(&mut b);
-            run = NoteOut::read(&b).unwrap();
-            run.items(&Stand, part).unwrap();
-        }
-        assert!(run.whole());
-        assert_eq!(run.items(&Stand, &open), Err(Refused::Order));
-        // All at once is the same run.
-        let mut once = w.open(400, &[0x52; 32], &NFS).unwrap();
-        once.items(&Stand, &[w.notes(), closed.clone(), open.clone()].concat()).unwrap();
-        assert_eq!(once, run);
+        for depth in [START_DEPTH, 20, 24] {
+            let other = |i: u8| global_nullifier(&[i; 32]);
+            let w = World::new_at(depth, 1_000, vec![other(1), other(2), other(3)], vec![[0x51; 32], [0x52; 32]]);
+            let mut run = w.open(400, &[0x52; 32], &NFS).unwrap();
+            assert_eq!((run.port, run.out, run.verifier, run.vk, run.tier), (1_000, 400, VERIFIER, VK, TIER_EVERYDAY80 as u64));
+            let opens = w.openings(&NFS);
+            assert_eq!(opens.len(), 2 * opening_len(depth));
+            // In two calls (state, then both openings), the account serialized between them.
+            for part in [&w.notes(), &opens] {
+                assert!(!run.whole());
+                let mut b = [0; RUN_LEN];
+                run.write(&mut b);
+                run = NoteOut::read(&b).unwrap();
+                run.items(part).unwrap();
+            }
+            assert!(run.whole());
+            assert_eq!(run.items(&opens), Err(Refused::Order));
+            // All at once produces the exact same run.
+            let mut once = w.open(400, &[0x52; 32], &NFS).unwrap();
+            once.items(&[w.notes(), opens.clone()].concat()).unwrap();
+            assert_eq!(once, run);
 
-        let receipt = |vk: &Key, statement: &Key, count: u16, tier: u8| [&RECEIPT_MAGIC[..], vk, statement, &count.to_le_bytes(), &[tier, 0], &[9; 4]].concat();
-        let good = receipt(&VK, &run.statement, 1, TIER_STANDARD128);
-        let before = Went { paid: 600, shown: 4, ..Went::default() };
-        assert_eq!(run.takes(&VAULT, &TO, before, &VERIFIER, &good), Ok((400, Went { paid: 1_000, shown: 6, ..before })));
-        // One lamport more left before; another program's word; another key's, statement's, a batch's, or a lesser tier's receipt.
-        assert_eq!(run.takes(&VAULT, &TO, Went { paid: 601, ..before }, &VERIFIER, &good), Err(Refused::Amount));
-        assert_eq!(run.takes(&VAULT, &TO, before, &VK, &good), Err(Refused::Receipt));
-        for bad in [receipt(&VERIFIER, &run.statement, 1, 1), receipt(&VK, &run.vk, 1, 1), receipt(&VK, &run.statement, 2, 1), receipt(&VK, &run.statement, 1, 3)] {
-            assert_eq!(run.takes(&VAULT, &TO, before, &VERIFIER, &bad), Err(Refused::Receipt));
+            let receipt = |vk: &Key, statement: &Key, count: u16, tier: u8| [&RECEIPT_MAGIC[..], vk, statement, &count.to_le_bytes(), &[tier, 0], &[9; 4]].concat();
+            let good = receipt(&VK, &run.statement, 1, TIER_STANDARD128);
+            let before = Went { paid: 600, shown: 4, ..Went::default() };
+            assert_eq!(run.takes(&VAULT, &TO, before, &VERIFIER, &good), Ok((400, Went { paid: 1_000, shown: 6, ..before })));
+            assert_eq!(run.takes(&VAULT, &TO, Went { paid: 601, ..before }, &VERIFIER, &good), Err(Refused::Amount));
+            assert_eq!(run.takes(&VAULT, &TO, before, &VK, &good), Err(Refused::Receipt));
+            for bad in [receipt(&VERIFIER, &run.statement, 1, 1), receipt(&VK, &run.vk, 1, 1), receipt(&VK, &run.statement, 2, 1), receipt(&VK, &run.statement, 1, 3)] {
+                assert_eq!(run.takes(&VAULT, &TO, before, &VERIFIER, &bad), Err(Refused::Receipt));
+            }
+            let mut strict = run.clone();
+            strict.tier = TIER_STANDARD128 as u64;
+            assert_eq!(strict.takes(&VAULT, &TO, before, &VERIFIER, &receipt(&VK, &run.statement, 1, TIER_EVERYDAY80)), Err(Refused::Receipt));
+            assert!(strict.takes(&VAULT, &TO, before, &VERIFIER, &good).is_ok());
+            assert_eq!(run.takes(&TO, &TO, before, &VERIFIER, &good), Err(Refused::Order));
+            assert_eq!(run.takes(&VAULT, &VAULT, before, &VERIFIER, &good), Err(Refused::Order));
+            assert_eq!(w.open(400, &[0x52; 32], &NFS).unwrap().takes(&VAULT, &TO, before, &VERIFIER, &good), Err(Refused::Order));
+            assert_eq!(run.takes(&VAULT, &TO, Went { legs: 1, commitment: [1; 4], ..before }, &VERIFIER, &good), Err(Refused::State));
         }
-        let mut strict = run.clone();
-        strict.tier = TIER_STANDARD128 as u64;
-        assert_eq!(strict.takes(&VAULT, &TO, before, &VERIFIER, &receipt(&VK, &run.statement, 1, TIER_EVERYDAY80)), Err(Refused::Receipt));
-        assert!(strict.takes(&VAULT, &TO, before, &VERIFIER, &good).is_ok());
-        // Another vault, another recipient, and a run that is not whole.
-        assert_eq!(run.takes(&TO, &TO, before, &VERIFIER, &good), Err(Refused::Order));
-        assert_eq!(run.takes(&VAULT, &VAULT, before, &VERIFIER, &good), Err(Refused::Order));
-        assert_eq!(w.open(400, &[0x52; 32], &NFS).unwrap().takes(&VAULT, &TO, before, &VERIFIER, &good), Err(Refused::Order));
-        // An account that a proof moved on since is at another state.
-        assert_eq!(run.takes(&VAULT, &TO, Went { legs: 1, commitment: [1; 4], ..before }, &VERIFIER, &good), Err(Refused::State));
     }
 
-    /// The statement is of who is paid, how much, the root, each nullifier and each note made, the account and the ledger.
     #[test]
     fn each_part_of_a_spend_is_in_its_statement() {
         let w = world();
@@ -913,7 +774,6 @@ mod tests {
         let w = world();
         let no = |d: Vec<u8>| NoteOut::open(&HostKeccak256, &PAYER, &VAULT, &w.state, 3, &INST, &d).unwrap_err();
         let d = w.spend(400, &[0x52; 32], &NFS);
-        // Nothing, more than the port, one nullifier twice, another key, another way out of the same key, another record, bytes over.
         assert_eq!((w.open(0, &[0x52; 32], &NFS).unwrap_err(), w.open(1_001, &[0x52; 32], &NFS).unwrap_err()), (Refused::Amount, Refused::Amount));
         assert_eq!(w.open(400, &[0x52; 32], &[NFS[0]; 2]).unwrap_err(), Refused::Twice);
         for at in [SPEND, SPEND + 150, SPEND + 222, SPEND + 254, SPEND + 286] {
@@ -927,68 +787,64 @@ mod tests {
         assert_eq!((no([&d[..], &[0]].concat()), no(d[..d.len() - 1].to_vec())), (Refused::Shape, Refused::Shape));
         assert_eq!(NoteOut::open(&HostKeccak256, &PAYER, &VAULT, &w.state, 4, &INST, &d).unwrap_err(), Refused::Account);
 
-        // A root the state does not keep; a state the account is not at, in each of its parts.
         let notes = w.notes();
-        assert_eq!(w.open(400, &[0x54; 32], &NFS).unwrap().items(&Stand, &notes), Err(Refused::Anchor));
-        for at in [0, 52, 53, 52 + 96, 52 + 96 + 16, 52 + 96 + 24, 52 + 96 + 32, 52 + 96 + 82, 52 + 96 + 132, 52 + 96 + 140, notes.len() - 1] {
+        assert_eq!(w.open(400, &[0x54; 32], &NFS).unwrap().items(&notes), Err(Refused::Anchor));
+        for at in [0, 52, 53, 52 + 96, 52 + 96 + 8, 52 + 96 + 58, notes.len() - 1] {
             let mut other = notes.clone();
             other[at] ^= 1;
-            assert_eq!(w.open(400, &[0x52; 32], &NFS).unwrap().items(&Stand, &other), Err(Refused::State), "byte {at} of the state");
+            assert_eq!(w.open(400, &[0x52; 32], &NFS).unwrap().items(&other), Err(Refused::State), "byte {at} of the state");
         }
         let mut fewer = notes.clone();
         fewer[50] = 2;
         fewer.drain(52 + 64..52 + 96);
-        assert_eq!(w.open(400, &[0x52; 32], &NFS).unwrap().items(&Stand, &fewer), Err(Refused::State));
+        assert_eq!(w.open(400, &[0x52; 32], &NFS).unwrap().items(&fewer), Err(Refused::State));
+        // Out-of-range depth in a committed state (e.g. depth < START_DEPTH or depth > MAX_DEPTH) is refused before any shift.
+        for bad_depth in [START_DEPTH - 1, MAX_DEPTH + 1] {
+            let w_bad = World::new_at(bad_depth, 1_000, vec![], vec![[0x52; 32]]);
+            assert_eq!(w_bad.open(400, &[0x52; 32], &NFS).unwrap().items(&w_bad.notes()), Err(Refused::State));
+        }
     }
 
-    /// An account that keeps all the roots it may is read, under its oldest and its newest; one with a root more is not.
     #[test]
     fn every_root_an_account_may_keep_is_read() {
-        let of = |n: usize| World::new(1_000, [vec![], vec![]], (0..n as u32).map(|i| { let mut a = [0x51; 32]; a[..4].copy_from_slice(&i.to_le_bytes()); a }).collect());
+        let of = |n: usize| World::new(1_000, vec![], (0..n as u32).map(|i| { let mut a = [0x51; 32]; a[..4].copy_from_slice(&i.to_le_bytes()); a }).collect());
         let w = of(ANCHORS);
         assert_eq!(w.notes().len(), STATE_LEN);
         for a in [&w.anchors[0], &w.anchors[ANCHORS - 1]] {
-            w.open(400, a, &NFS).unwrap().items(&Stand, &w.notes()).unwrap();
+            w.open(400, a, &NFS).unwrap().items(&w.notes()).unwrap();
         }
         let more = of(ANCHORS + 1);
-        assert_eq!(more.open(400, &more.anchors[1], &NFS).unwrap().items(&Stand, &more.notes()), Err(Refused::Shape));
+        assert_eq!(more.open(400, &more.anchors[1], &NFS).unwrap().items(&more.notes()), Err(Refused::Shape));
     }
 
     #[test]
-    fn a_nullifier_that_a_block_has_is_refused() {
-        // The first nullifier was spent in epoch 0, or the second in epoch 1.
-        for (e, nf) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
-            let w = world().spent(e, &NFS[nf]);
+    fn a_spent_nullifier_is_refused() {
+        for nf in [0, 1] {
+            let w = world().spent(&NFS[nf]);
             let mut run = w.open(400, &[0x52; 32], &NFS).unwrap();
-            run.items(&Stand, &w.notes()).unwrap();
-            let [closed, open] = w.blocks(&NFS);
-            let r = run.items(&Stand, &closed).and_then(|()| run.items(&Stand, &open));
-            assert_eq!((r, run.whole()), (Err(Refused::Spent), false), "spent in epoch {e}");
+            run.items(&w.notes()).unwrap();
+            let opens = w.openings(&NFS);
+            assert_eq!((run.items(&opens), run.whole()), (Err(Refused::Spent), false));
         }
-        // Openings of a tree without it, for a block that has it.
-        let (clean, w) = (world(), world().spent(0, &NFS[0]));
+        let (clean, w) = (world(), world().spent(&NFS[0]));
         let mut run = w.open(400, &[0x52; 32], &NFS).unwrap();
-        run.items(&Stand, &w.notes()).unwrap();
-        let [closed, _] = clean.blocks(&NFS);
-        assert_eq!(run.items(&Stand, &closed), Err(Refused::Block));
-        // Another gap's opening, a slot past the tree, a block out of its place, and one cut short.
+        run.items(&w.notes()).unwrap();
+        assert_eq!(run.items(&clean.openings(&NFS)), Err(Refused::Spent));
+
         let w = world();
         let begun = || {
             let mut run = w.open(400, &[0x52; 32], &NFS).unwrap();
-            run.items(&Stand, &w.notes()).unwrap();
+            run.items(&w.notes()).unwrap();
             run
         };
-        let [closed, open] = w.blocks(&NFS);
-        let at = closed.len() - 2 * OPENING;
-        let beside = [&closed[..at], &opening_past(&w.epochs[0], &routed(&NFS[0], 0, 0), 1), &closed[at + OPENING..]].concat();
-        assert_eq!(begun().items(&Stand, &beside), Err(Refused::Spent));
-        let mut far = closed.clone();
-        far[at + 2] ^= 1;
-        assert_eq!(begun().items(&Stand, &far), Err(Refused::Spent));
-        assert_eq!(begun().items(&Stand, &open), Err(Refused::Shape));
-        assert_eq!(begun().items(&Stand, &closed[..closed.len() - 1]), Err(Refused::Shape));
-        let mut sibling = closed.clone();
-        sibling[51] ^= 1;
-        assert_eq!(begun().items(&Stand, &sibling), Err(Refused::Block));
+        let opens = w.openings(&NFS);
+        let one = opening_len(START_DEPTH);
+        let beside = [opening_past(START_DEPTH, &w.spent_vals, &global_nullifier(&NFS[0]), 1), opens[one..].to_vec()].concat();
+        assert_eq!(begun().items(&beside), Err(Refused::Spent));
+        let mut far = opens.clone();
+        far[2] ^= 1;
+        assert_eq!(begun().items(&far), Err(Refused::Spent));
+        assert_eq!(begun().items(&opens[..opens.len() - 1]), Err(Refused::Shape));
+        assert_eq!(begun().items(&[opens.as_slice(), &[0]].concat()), Err(Refused::Order));
     }
 }

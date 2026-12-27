@@ -316,7 +316,7 @@ record! {
     }
 }
 
-type Ladder = crate::engine::routed_nullifiers::ObliviousSync;
+type Ladder = crate::engine::global_nullifiers::GlobalSync;
 type NetworkAnchor = Hex<{ crate::light::ANCHOR_BYTES }>;
 struct Synced { anchor: NetworkAnchor, address: Hex<32>, seq: u64, ladder: Ladder }
 thread_local! { static SYNC: RefCell<Option<Synced>> = const { RefCell::new(None) }; }
@@ -327,8 +327,7 @@ pub fn bucket_cursor(anchor: &NetworkAnchor, address: &Hex<32>) -> Num {
 
 impl BucketBatch {
     pub fn checked_holdings(self, package: &[u8], mut holdings: Vec<Holding>, scope: &Hex<32>, keys: &NoteKeys) -> Result<Vec<Holding>, String> {
-        use crate::engine::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, nullifiers_commitment_of_shown, words};
-        use crate::engine::routed_nullifiers::RoutedParams;
+        use crate::engine::shielded_note::{nullifiers_commitment_of_shown, words};
         let account = self.account.verify(&self.anchor.0, package, None, None)?;
         let root = account.commitment.ok_or("No certified shielded account commitment.")?;
         let state = nullifiers_commitment_of_shown(&self.notes.0, &words(root.0.first_chunk().unwrap()))
@@ -349,9 +348,23 @@ impl BucketBatch {
                 Ok(())
             };
             if let Some(c) = cached.as_mut().filter(|c| c.anchor == self.anchor && c.address == address) {
-                update(c)?;
+                if let Err(err) = update(c) {
+                    // Drop the cached sync so the wallet cannot stay wedged if an earlier server
+                    // shifted an epoch border (the global commitment binds spend order, not epoch
+                    // boundaries). If this batch already starts at `first_epoch`, recover in place;
+                    // otherwise the next `bucketCursor` returns 0 so the caller re-syncs from genesis.
+                    *cached = None;
+                    if self.from.0 == self.first.0 {
+                        let ladder = Ladder::starting(self.first.0);
+                        let mut fresh = Synced { anchor: self.anchor, address, seq: 0, ladder };
+                        update(&mut fresh)?;
+                        *cached = Some(fresh);
+                    } else {
+                        return Err(err);
+                    }
+                }
             } else {
-                let ladder = Ladder::starting(RoutedParams { levels: LADDER_LEVELS, depth: LADDER_DEPTH }, self.first.0);
+                let ladder = Ladder::starting(self.first.0);
                 let mut c = Synced { anchor: self.anchor, address, seq: 0, ladder };
                 update(&mut c)?;
                 *cached = Some(c);

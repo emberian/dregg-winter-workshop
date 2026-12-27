@@ -33,7 +33,7 @@ use panzk_zkvm::solana_squared::bounty;
 use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, StepProof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolLeg};
 use panzk_zkvm::solana_squared::guarded_wallet::{Approval as WalletApproval, Devices as WalletDevices, Formula as WalletFormula, Move as WalletMove, Policy as WalletPolicy, Request as WalletRequest, Slot as WalletSlot, State as WalletState, WalletLeg};
-use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
+use panzk_zkvm::solana_squared::global_nullifiers::{global_spend_from_bytes, global_spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, Routed, ShieldedLeg, Spend, View as ShieldedView};
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::fission_child::ProvedPool;
@@ -425,7 +425,7 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
             w.bytes(&sl.before.to_bytes());
             w.u32(sl.routed.len() as u32);
             for x in &sl.routed {
-                w.bytes(&spend_to_bytes(&x.tx, &x.inserts));
+                w.bytes(&global_spend_to_bytes(x));
             }
             match &sl.op {
                 ShieldedOp::Shield { notes, nonce, opening } => {
@@ -1011,7 +1011,7 @@ fn shielded_wire_rejects_retired_tags_and_keeps_shield() {
     let mut w = BinWriter::new();
     w.u8(5);
     write_shielded_key(&mut w, &key);
-    w.bytes(&ShieldedView::new(0).to_bytes());
+    w.bytes(&ShieldedView::new().to_bytes());
     w.u32(0);
     let prefix = w.finish();
     let mut shield = BinWriter::new();
@@ -1131,7 +1131,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                 return None;
             }
             let routed = (0..n_routed)
-                .map(|_| spend_from_bytes(r.slice(16 << 20)?).map(|(tx, inserts)| Routed { tx, inserts }))
+                .map(|_| global_spend_from_bytes(r.slice(16 << 20)?))
                 .collect::<Option<Vec<_>>>()?;
             let op = match r.u8()? {
                 0 => {
@@ -1373,7 +1373,7 @@ pub struct EvmPayerWire {
 /// Optional `DRGPOOL5` shielded pool `Op::Pay` leg composing atomically in `MempoolAction::EvmAccountStep`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvmPoolSpendWire {
-    /// Hex-encoded `spend_to_bytes` spend proof bound to the transaction's `tx_of`.
+    /// Hex-encoded `global_spend_to_bytes` spend proof bound to the transaction's `tx_of`.
     pub spend_wire_hex: String,
     /// Asset units paid out by the shielded pool into the transaction (`> 0`).
     pub out: u64,
@@ -2994,7 +2994,7 @@ pub enum RpcRequest {
         zolean_cert_hex: String,
     },
     /// `GET /pool/buckets?from=<epoch>&to=<epoch>`: the shielded account's nullifiers by the epochs they were spent in, for wallets that keep up
-    /// with it by whole epochs and name no note ([`panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync`]).
+    /// with it by whole epochs and name no note ([`panzk_zkvm::solana_squared::global_nullifiers::GlobalSync`]).
     GetPoolBuckets { from: u64, to: u64 },
     /// Submit an observed `Preconf` directly to a Watchtower.
     ReportPreconf { instance_hex: String, slot: u64, seq: u64, digest_hex: String, signature_hex: String },

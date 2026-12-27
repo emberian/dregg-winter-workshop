@@ -11,7 +11,7 @@ import type { Mine } from "./pieces.ts";
 import { type AuthorityRegistration, type SignedAssertion, checkAssertion } from "./passkey.ts";
 import type { Prove } from "./prover.ts";
 import type { Resume } from "./record-history.ts";
-import { decodeBucketsFromRows, rememberBuckets, resumeBuckets, verificationBuckets, verifyBucketTable } from "./bucket-history.ts";
+import { decodeBucketsFromRows, syncShieldedBuckets, verificationBuckets, verifyBucketTable } from "./bucket-history.ts";
 import { type Closed, type Gated, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealGated, sealHere, sealText, sealedIn, seedOf, signerOf, storeKey } from "./vault.ts";
 import { type AdvertisedRelays, type L1ProofsStatus, SIGNED_FOR, Node, Solana, Unanswered, baseUrl, clusterOf, isLoopbackUrl, knownBehindRelays, privateNodeUrl, transportStatus } from "./node.ts";
 import { type TibeMasterPk, encodeSealedPayload, readTibeMasterPk, reviewSealedHolds, sealOfflineOrderWithTibe, sealOfflineWithTibe, tibeBatchIdBytes } from "./tibe.ts";
@@ -1167,15 +1167,18 @@ export class Wallet {
       const answer = (checked: Holding[]): Holding[] | [string, Holding[]] => result ? [result[0], checked] : checked;
       const address = of.account, anchor = n.anchor;
       const pool = anchor + "/" + address;
-      const resume = await resumeBuckets(pool, this.core.call<string>({ bucketCursor: { anchor, address } }));
       const server = new Node(await privateNodeUrl(n));
-      const b = await this.#buckets(n, server, resume.from);
-      if (!b.account && !resume.hasHead && resume.memory === 0n && !holdings.length && !b.buckets.some(bucket => bucket.length)) return answer([]);
-      const opening = b.account?.escape.self;
-      if (!opening || !b.account) throw new Error("The node did not open the shielded account.");
-      const batch = { anchor, account: { address, opening, held: null }, first: b.first_epoch, ...verificationBuckets(resume, b), epoch: b.epoch, notes: b.notes_hex };
-      const checked = this.core.call<Holding[]>({ syncBuckets: { batch, holdings, scope } }, unhex(b.account.package_hex));
-      await rememberBuckets(pool, b);
+      const checked = await syncShieldedBuckets<Holding[]>({
+        pool,
+        cursor: this.core.call<string>({ bucketCursor: { anchor, address } }),
+        hasHoldings: holdings.length > 0,
+        fetchBuckets: from => this.#buckets(n, server, from),
+        verify: (resume, b, opening) => {
+          const batch = { anchor, account: { address, opening, held: null }, first: b.first_epoch, ...verificationBuckets(resume, b), epoch: b.epoch, notes: b.notes_hex };
+          return this.core.call<Holding[]>({ syncBuckets: { batch, holdings, scope } }, unhex(b.account!.package_hex));
+        },
+      });
+      if (checked === null) return answer([]);
       return answer(checked);
     });
     this.#sync = run.catch(() => {});

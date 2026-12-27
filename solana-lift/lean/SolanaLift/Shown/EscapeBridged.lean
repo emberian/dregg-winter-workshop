@@ -169,7 +169,7 @@ def openTokenNote : Stm :=
     Crossing.next 1742 bKey keyLen, put qO k,
     copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)), .call Crossing.fAccount,
     need 1214 [eq (w8 r 64) 5, eq (w8 r 64) 6],
-    .call fVk, same 1215 32 (lit lanes) r 0 32, must 1215 (eq (w8 k kShape) (lit levels)), must 1215 (eq (w8 k (kShape + 8)) (lit Notes.depth)), need 1215 [eq (w1 k kTier) 1, eq (w1 k kTier) 2],
+    .call fVk, same 1215 32 (lit lanes) r 0 32, must 1215 (eq (w8 k kShape) (lit startDepth)), must 1215 (eq (w8 k (kShape + 8)) (lit maxDepth)), need 1215 [eq (w1 k kTier) 1, eq (w1 k kTier) 2],
     -- The shielded account's port holds its bridged token asset `kAsset` in slot 2 (`pt.a = 2, pt.c = kAsset, pt.d = balance`).
     must 1743 (eq (w8 r 160) 2), must 1743 (eq (w8 r 176) (w8 k kAsset)), put bPort (w8 r 184),
     must 1216 (ne out 0), must 1216 (lt out limit), must 1216 (le out (at_ bPort)), nonzero 1217 32 (dat dItem),

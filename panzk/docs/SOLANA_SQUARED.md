@@ -680,7 +680,7 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 | `GET /next` | The number and slot of the batch that takes what is sent now, and how many sealed orders wait for it, as a producer says |
 | `GET /slot-keys` | The members' keys of slot encryption for the next batch, each with its path to the root in the manifest |
 | `GET /light/account/<key>` | An account with its opening, the header's evidence, and what `ESCAPE` takes for it if the vault is wound out; for a Solana account that came down, its program, data and number too |
-| `GET /pool/buckets?from=&to=` | The shielded account's nullifiers by epoch, with its proof. A wallet makes its own openings from them (`routed_nullifiers::ObliviousSync`) |
+| `GET /pool/buckets?from=&to=` | The shielded account's nullifiers by epoch, with its proof. A wallet makes its own openings from them (`global_nullifiers::GlobalSync`) |
 | `POST /watchtower/preconf` (at a watchtower) | Takes a promise that somebody holds |
 | `GET /names`, `/names/whole`, `/names/tables`, `/names/letters/<from>`, `POST /names/key`, `/names/ask` | The directory of handles: its root with the ledger's account whose state has it; all of it, or private queries of two rows, which of the two by its size alone; the sealed payment links |
 | `GET /studio`, `/studio/whole`, `/studio/proof/<process>` | The studio's generative pieces, whose root is in the same account's state; and the proof of a mint that went through this node |
@@ -778,7 +778,7 @@ network with Solana programs every member runs a message's programs again.
 * The Rust writer from a `CircuitDesc` to the word circuit that is proved (`vk_refine.rs`), and the Rust decoder of a statement's
   public words. Lean's circuits are over the naturals and the proved ones over 64-bit words, so `VaultLive` holds of the proved
   circuit only up to counts near `2^64`.
-* That what L1 carries out of a leg of the private notes' account (`claim_run::shielded`) is that account's rule. `RoutedNullifiersStep`, `Pool5Spend`, `SwapClear` and
+* That what L1 carries out of a leg of the private notes' account (`claim_run::shielded`) is that account's rule. `GlobalNullifiers`, `Pool5Spend`, `SwapClear` and
   `ProofFission` have its parts, `L1Claims` takes the whole as `Native.proves`, and the theorem between them is still to be written. Tests compare it with the engine's check.
 * The Rust receivers and the L1 program are compiled Rust. The theorems are about the Lean kernel, book and judge they follow.
 

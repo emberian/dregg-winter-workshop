@@ -21,7 +21,7 @@ root that an account of private notes has the item, and the vault compares the r
 An account of the ledger is one item, or it holds for others and is a pot of them, and its record says which (`PanZk.Zkvm.FrozenVaultItems`). Of an account of private notes
 (`PanZk.Zkvm.ShieldedFlowFrozenExit`):
 
-* **A note** that no settled leg spent, under its nullifier (`PanZk.Pool.FrozenEscape.noteCircuit`). Its root is one that the state keeps, and its nullifier is in none of the blocks of the ladder.
+* **A note** that no settled leg spent, under its nullifier (`PanZk.Pool.FrozenEscape.noteCircuit`). Its root is one that the state keeps, and its nullifier lies in a live gap of the global dynamic-depth tree (`PanZk.Pool.GlobalNullifiers`).
 * **The money of an escrow that waits**: a batch cleared an order of the flow curve and its owner has not settled it. The escrow and what it cleared at are a leaf of the tree of those that wait
   (`shielded_note::pending_growing`), and its owner's key opens the leg (`PanZk.Pool.FrozenEscape.legCircuit`). Its id is Keccak-256 of `SSQEPNDM` and the escrow. The other leg is the account's own token, which no vault
   holds: there is no receipt for it.

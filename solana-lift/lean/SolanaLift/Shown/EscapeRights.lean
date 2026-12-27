@@ -272,8 +272,8 @@ def note : Stm :=
   let anchor := dat (dItem + 32)
   .all [
     take bKey keyLen, endStream, put qO k, .call fVk, same 1635 32 (lit lanes) (lit accountVk),
-    must 1635 (eq (w8 k kAsset) (w8 vk)), must 1635 (eq (w8 k kShape) (lit levels)),
-    must 1635 (eq (w8 k (kShape + 8)) (lit Notes.depth)), need 1635 [eq (w1 k kTier) 1, eq (w1 k kTier) 2],
+    must 1635 (eq (w8 k kAsset) (w8 vk)), must 1635 (eq (w8 k kShape) (lit startDepth)),
+    must 1635 (eq (w8 k (kShape + 8)) (lit maxDepth)), need 1635 [eq (w1 k kTier) 1, eq (w1 k kTier) 2],
     nonzero 1636 32 (dat dItem), pins, same 1636 32 (lit bName) (keyAt 8),
     framedTo (lit qScope) "solana-squared.shielded-scope/v1" [(dat dPins, 32), (lit owner, 32)],
     framedTo (lit qBind) "solana-squared.frozen-right/v1" [(keyAt 1, 32), (lit qScope, 32), (keyAt 3, 32), (vk, 8), (nrun + lit (nw 0), 8)],

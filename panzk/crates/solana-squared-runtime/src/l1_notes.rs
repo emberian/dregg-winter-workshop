@@ -7,7 +7,6 @@
 use dsig_solana_wire::note_out;
 use panzk_zkvm::solana_squared::frozen_escape::{EscapeItem, Item};
 use panzk_zkvm::solana_squared::shielded_amm::{Leaving, Shielded};
-use panzk_zkvm::solana_squared::tree::HostBlake3;
 
 use super::*;
 use crate::l1_shown::SlabCheck;
@@ -59,7 +58,7 @@ fn leg_withdrawal<'a>(
     let mut run = note_out::NoteOut::open_leg(&HostKeccak256, payer, vault, state, inbox, inst, &opening)
         .map_err(|e| format!("not an opening of the frozen account: {e:?}"))?;
     for item in items {
-        run.items(&HostBlake3, item).map_err(|e| format!("not a waiting escrow in this account: {e:?}"))?;
+        run.items(item).map_err(|e| format!("not a waiting escrow in this account: {e:?}"))?;
     }
     if !run.whole() || x.proof.batch_count != 1 || run.statement != x.proof.statements_root || run.vk != x.proof.vk_digest || run.tier > u64::from(x.proof.security_tier) {
         return Err("the proof is not for this frozen order".into());

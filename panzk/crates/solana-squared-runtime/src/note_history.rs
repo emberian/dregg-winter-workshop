@@ -121,7 +121,7 @@ impl Told {
     pub fn of<'a>(seq: u64, s: &Shielded, leaves: &NoteLog<Hash>, spent: &NoteLog<(Hash, u64)>, records: impl Iterator<Item = &'a ShieldedRecordWire>, had: [usize; 3]) -> Self {
         Told {
             seq,
-            epoch: s.nullifiers().epoch(),
+            epoch: s.epoch(),
             anchors: s.anchors().iter().map(hex::encode).collect(),
             leaves: leaves.iter().skip(had[0]).map(hex::encode).collect(),
             spent: spent.iter().skip(had[1]).map(|(n, e)| (hex::encode(n), *e)).collect(),
@@ -145,7 +145,7 @@ impl Told {
 
     /// Of an account in which nothing has happened, after `seq` batches.
     pub(crate) fn first(seq: u64, s: &Shielded) -> Self {
-        Told { seq, epoch: s.nullifiers().epoch(), anchors: s.anchors().iter().map(hex::encode).collect(), leaves: vec![], spent: vec![], records: vec![], flow: String::new() }.with_flow(s)
+        Told { seq, epoch: s.epoch(), anchors: s.anchors().iter().map(hex::encode).collect(), leaves: vec![], spent: vec![], records: vec![], flow: String::new() }.with_flow(s)
     }
 
     /// This and then `next`, which begins where it ends.
@@ -344,7 +344,7 @@ impl Kept {
             // Move the trees so updating a spend need not copy open nullifier blocks.
             // A prefix rolled past a new spend cannot be extended by that spend.
             let Some(prefix) = self.verified.take().filter(|a| {
-                let epoch = a.nullifiers().epoch();
+                let epoch = a.epoch();
                 a.key == pool.shielded && a.scope() == scope(&inst, &pool.notes)
                     && a.notes() as usize == l && h.epoch >= epoch && h.spent[s..].iter().all(|(_, at)| *at >= epoch)
             }) else {

@@ -157,7 +157,7 @@ const HELD: u64 = 40_000_000;
 impl Chain {
     /// A vault whose state is `state`, that pins `pins` for what leaves it when it is frozen, with [`HELD`] lamports of its reserve.
     fn new(state: &Hash, pins: &Pins) -> Self {
-        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("../../..");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let at = |var: &str, or: &str| std::env::var_os(var).map_or_else(|| root.join(or), Into::into);
         let mut svm = LiteSVM::new().with_mainnet_features().with_builtins();
         for (id, so) in [
@@ -391,18 +391,17 @@ fn notes_and_cleared_orders_leave_the_frozen_vault() {
     assert!(c.read(&begun(&sell_out, &pins), &s.escape_items(&ann_out).unwrap()).is_err());
     // A note that was spent in epoch 2: its nullifier is in that block, whatever is shown for it. And one in the block of the epoch the state was settled in.
     let whole = s.escape_items(&ann_out).unwrap();
-    // The calls are counted from the one that begins the run: the state is the first after it, the closed blocks are the next, and the open one is the last.
-    for (nullifier, unlike) in [(spent, 2..whole.len()), ([0x99; 32], whole.len()..whole.len() + 1)] {
+    // Every spent nullifier — whether spent in epoch 2 or epoch 5 — is in the one global sorted-gap tree (call 2, check 1042).
+    for nullifier in [spent, [0x99; 32]] {
         assert!(s.shown_unspent_of(&[nullifier]).is_err());
         let Item::Note { root, .. } = ann_out.item else { unreachable!() };
         let gone = EscapeItem { item: Item::Note { root, nullifier }, ..ann_out.clone() };
-        // What showed it unspent in the state without it, where that has as many blocks.
+        // What showed it unspent in a state without it, swapped against the real global tree state.
         let others = if nullifier == spent { [([0x99; 32], 5)] } else { [(spent, 2)] };
         let before = Shielded::restore(key(), INST, NOTES, 0, &leaves, made.anchors().to_vec(), &others, 5).unwrap();
         let mut items = before.shown_unspent_of(&[nullifier]).unwrap();
         items[0] = whole[0].clone();
-        let (at, check) = c.read(&begun(&gone, &pins), &items).unwrap_err();
-        assert!(unlike.contains(&at) && matches!(check, Some(971 | 1042 | 1045)), "{at} {check:?}");
+        assert_eq!(c.read(&begun(&gone, &pins), &items).unwrap_err(), (2, Some(1042)));
     }
     // A root that the state does not keep.
     let Item::Note { nullifier, .. } = ann_out.item else { unreachable!() };
@@ -436,7 +435,6 @@ fn the_vault_that_checks_spends_itself_knows_the_circuit_of_a_leg() {
 /// another.
 #[test]
 fn a_waiting_order_is_read_by_the_vault_that_checks_spends_itself() {
-    use super::super::tree::HostBlake3;
     use dsig_solana_wire::note_out::{NoteOut, Refused, WAITS, leg_ids, leg_words, statement_root};
     let clear = FlowClear::new(&LADDER, 60, 100, GRAINS).unwrap();
     let (sell, buy) = (order(10, FlowSide::Sell, 2, 50), order(20, FlowSide::Buy, 3, 60));
@@ -462,7 +460,7 @@ fn a_waiting_order_is_read_by_the_vault_that_checks_spends_itself() {
 
         let items = s.shown_pending(&cm).unwrap().1;
         assert_eq!(items[1].len(), WAITS);
-        run.items(&HostBlake3, &items[0]).unwrap();
+        run.items(&items[0]).unwrap();
         // Between two calls it is in an account.
         let mut held = [0; dsig_solana_wire::note_out::RUN_LEN];
         run.write(&mut held);
@@ -470,17 +468,17 @@ fn a_waiting_order_is_read_by_the_vault_that_checks_spends_itself() {
         for at in (0..WAITS).step_by(37).chain([50, WAITS - 1]) {
             let mut other = items[1].clone();
             other[at] ^= 1;
-            assert!(run.clone().items(&HostBlake3, &other).is_err(), "byte {at}");
+            assert!(run.clone().items(&other).is_err(), "byte {at}");
         }
         let mut done = run.clone();
-        done.items(&HostBlake3, &items[1]).unwrap();
+        done.items(&items[1]).unwrap();
         assert!(done.whole());
         // A clearing that it did not have, and the path of the other order.
         let mut bent = open(&begun(&FlowClear { price: clear.price + 1, ..clear }, amount)).unwrap();
-        bent.items(&HostBlake3, &items[0]).unwrap();
-        assert_eq!(bent.items(&HostBlake3, &items[1]), Err(Refused::Block));
+        bent.items(&items[0]).unwrap();
+        assert_eq!(bent.items(&items[1]), Err(Refused::Block));
         let other = if n == 10 { escrow(&buy) } else { escrow(&sell) };
-        assert_eq!(run.clone().items(&HostBlake3, &s.shown_pending(&other).unwrap().1[1]), Err(Refused::Block));
+        assert_eq!(run.clone().items(&s.shown_pending(&other).unwrap().1[1]), Err(Refused::Block));
         // More than the account's port has.
         assert_eq!(open(&begun(&clear, HELD + 1)).unwrap_err(), Refused::Amount);
     }

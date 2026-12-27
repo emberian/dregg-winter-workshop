@@ -147,6 +147,120 @@ export function verificationBuckets(resume: Resume, reply: Reply) {
   return { from: resume.memory.toString(), buckets: reply.buckets.slice(Number(resume.memory - from)) };
 }
 
+/** Atomically replace locally cached bucket history for `pool` with an already verified full reply
+ * starting at `b.first_epoch` in one IndexedDB readwrite transaction. If the write fails (e.g.
+ * `QuotaExceededError`) or aborts, IndexedDB rolls back the delete and writes so the previous
+ * cached history remains intact and readable. */
+export async function replaceBuckets(pool: string, b: Reply): Promise<void> {
+  if (b.from !== b.first_epoch) throw new Error("A full bucket replacement must start at the account's first epoch.");
+  const db = await database();
+  return new Promise((ok, no) => {
+    const tx = db.transaction(["heads", "epochs"], "readwrite");
+    let failure: Error | undefined;
+    tx.oncomplete = () => ok();
+    tx.onabort = () => no(failure ?? tx.error ?? new Error("Could not replace the saved note history."));
+    try {
+      const from = BigInt(b.from), end = BigInt(b.epoch);
+      if (end < from || BigInt(b.buckets.length) !== end - from + 1n) {
+        throw new Error("The node returned a different range of nullifier epochs.");
+      }
+      const heads = tx.objectStore("heads"), epochs = tx.objectStore("epochs");
+      heads.delete(pool);
+      epochs.delete(IDBKeyRange.bound([pool, ""], [pool, "\uffff"]));
+      for (let i = 0; i < b.buckets.length - 1; i++) {
+        epochs.put(b.buckets[i], [pool, epochKey(from + BigInt(i))]);
+      }
+      heads.put({ first: b.first_epoch, epoch: b.epoch, open: b.buckets.at(-1)! } satisfies Head, pool);
+    } catch (e) { failure = e instanceof Error ? e : new Error(String(e)); tx.abort(); }
+  });
+}
+
+/** Forget locally cached bucket history for `pool` so the next sync re-fetches from `first_epoch`. */
+export async function forgetBuckets(pool: string): Promise<void> {
+  const db = await database();
+  return new Promise((ok, no) => {
+    const tx = db.transaction(["heads", "epochs"], "readwrite");
+    tx.oncomplete = () => ok();
+    tx.onabort = () => no(tx.error ?? new Error("Could not clear the saved note history."));
+    tx.objectStore("heads").delete(pool);
+    tx.objectStore("epochs").delete(IDBKeyRange.bound([pool, ""], [pool, "\uffff"]));
+  });
+}
+
+/** True only for cache/epoch-border mismatches produced when verifying a cached prefix against a
+ * global-nullifier commitment; never true for transient network, account-proof, or storage errors. */
+export function isBucketBorderError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("Stale nullifier checkpoint")
+    || msg.includes("not the nullifiers of the validator's state")
+    || msg.includes("a nullifier no validator recorded")
+    || msg.includes("saved note history has a different first epoch")
+    || msg.includes("older nullifier checkpoint")
+    || msg.includes("different range of nullifier epochs");
+}
+
+export type BucketSyncReply = Reply & {
+  notes_hex: string;
+  account: { package_hex: string; escape: { self?: string | null | undefined } } | null;
+};
+
+export type BucketStore = {
+  resume: (pool: string, cursor: string) => Promise<Resume>;
+  remember: (pool: string, reply: Reply) => Promise<void>;
+  replace: (pool: string, reply: Reply) => Promise<void>;
+};
+
+const defaultBucketStore: BucketStore = {
+  resume: resumeBuckets,
+  remember: rememberBuckets,
+  replace: replaceBuckets,
+};
+
+/** Sync shielded nullifier buckets with targeted, atomic border-shift recovery.
+ * - Transient network errors, account-opening errors, and storage/quota errors propagate without
+ *   clearing cached history or triggering a genesis resync.
+ * - On a border-shift / stale-checkpoint verification mismatch against a cached prefix, recovery
+ *   fetches and verifies a fresh full history from the account's actual `first_epoch` BEFORE any
+ *   cache mutation, then atomically replaces the pool cache in one transaction. If the retry fetch,
+ *   retry verification, or atomic replacement fails, the previous cached history stays intact. */
+export async function syncShieldedBuckets<T>(params: {
+  pool: string;
+  cursor: string;
+  hasHoldings: boolean;
+  fetchBuckets: (from: string) => Promise<BucketSyncReply>;
+  verify: (resume: Resume, reply: BucketSyncReply, opening: string) => T;
+  store?: BucketStore;
+}): Promise<T | null> {
+  const store = params.store ?? defaultBucketStore;
+  const resume = await store.resume(params.pool, params.cursor);
+  const first = await params.fetchBuckets(resume.from);
+  if (!first.account && !resume.hasHead && resume.memory === 0n && !params.hasHoldings && !first.buckets.some(b => b.length)) {
+    return null;
+  }
+  const opening = first.account?.escape.self;
+  if (!opening || !first.account) throw new Error("The node did not open the shielded account.");
+
+  let reply = first;
+  let checked: T;
+  let replaced = false;
+  try {
+    checked = params.verify(resume, first, opening);
+  } catch (err) {
+    if ((!resume.hasHead && resume.memory === 0n) || !isBucketBorderError(err)) throw err;
+    const freshFrom = first.first_epoch;
+    const freshResume: Resume = { from: freshFrom, memory: 0n, closed: [], hasHead: false };
+    const again = await params.fetchBuckets(freshFrom);
+    const againOpening = again.account?.escape.self;
+    if (!againOpening || !again.account) throw new Error("The node did not open the shielded account.");
+    checked = params.verify(freshResume, again, againOpening);
+    reply = again;
+    replaced = true;
+  }
+  if (replaced) await store.replace(params.pool, reply);
+  else await store.remember(params.pool, reply);
+  return checked;
+}
+
 /** Append an already verified response. The transaction compares the previous open epoch, even if
  * another tab advanced it while this response was being verified. */
 export async function rememberBuckets(pool: string, b: Reply): Promise<void> {

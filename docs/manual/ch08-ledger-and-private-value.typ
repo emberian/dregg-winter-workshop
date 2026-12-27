@@ -103,10 +103,12 @@ To show that a note was not spent between its birth and a horizon, cover that st
 #example-box("Fourteen epochs in five openings")[
   Take a history that starts in epoch 13 with horizon 27. The cover climbs to the largest blocks that fit and comes down again:
   $ [13,14) quad [14,16) quad [16,24) quad [24,26) quad [26,27) $
-  at levels 0, 1, 3, 1, 0. Five openings show fourteen epochs. A history shorter than $2^m$ epochs never needs more than $2m$ (`cover_length_le`), if the ladder reaches level $m$. With level twenty a history of a million epochs needs at most forty. The ledger's shielded account uses levels 0 through 8. The bound is sixteen plus one for every whole 256 epochs (`cover_length_any`).
+  at levels 0, 1, 3, 1, 0. Five openings show fourteen epochs. A history shorter than $2^m$ epochs never needs more than $2m$ (`cover_length_le`), if the ladder reaches level $m$. With level twenty a history of a million epochs needs at most forty (`cover_length_any`).
 ]
 
-In the model the receiver holds the level-zero values of the two latest epochs and a root for each closed block. Every epoch of the stretch is in exactly one block (`meeting_block_unique`), so no spend can hide between two. A spend that names a *later* birth than its note's would skip the block that convicts it. `late_born_double_spend` shows what happens without a birth check. The shielded account's `RoutedVerifier::accept` counts from the account's first epoch for every note. A shorter history needs evidence of birth.
+In the model the receiver holds the level-zero values of the two latest epochs and a root for each closed block. Every epoch of the stretch is in exactly one block (`meeting_block_unique`), so no spend can hide between two. A spend that names a *later* birth than its note's would skip the block that convicts it. `late_born_double_spend` shows what happens without a birth check. `RoutedVerifier::accept` counts from the account's first epoch for every note; a shorter history needs evidence of birth.
+
+The ledger's shielded account (`shielded_amm`, `PanZk.Pool.GlobalNullifiers`) replaces the fixed-level epoch ladder with a single global dynamic-depth sorted-gap tree: it starts at depth 16 ($2^16$ leaves) and doubles in $O(1)$ (`growTree_preserves_honest`, `inv_grow`) up to depth 40 ($2^40$ leaves). A validator holds only `(depth, root, next)` (66 bytes), every spend carries one sorted-gap insertion witness against the current global root regardless of note age or quiet periods (`stepBatch_sound_or_collision`, `trace_unique_spends`), and a frozen-vault exit opens the same tree (`frozen_accepts_fresh_or_collision`).
 
 === One secret, many addresses
 

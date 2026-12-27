@@ -192,8 +192,8 @@ impl Shown {
         Ok(Self::and_over(env, claims, proofs)?.map(|s| s.0))
     }
 
-    /// The same, and by how many bytes a leg is longer than those of its kind may be ([`MOST_OF_CLAIMS`]). What ends old epochs is not counted: it is there because nobody touched the notes for days, some
-    /// kilobyte for each epoch, and a leg is the one thing that ends them.
+    /// The same, and by how many bytes a leg is longer than those of its kind may be ([`MOST_OF_CLAIMS`]).
+    /// Under the global dynamic-depth nullifier tree `leg.ended` is always `0`.
     pub(crate) fn and_over(env: &Env, claims: &[Claim], proofs: &[Proof]) -> Result<Option<(Self, usize)>, String> {
         if claims.len() != proofs.len() {
             return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));

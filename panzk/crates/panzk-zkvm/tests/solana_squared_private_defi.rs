@@ -216,22 +216,21 @@ fn settle() -> Settled {
     let (later, n2, salt) = (key_of(&LATER), 400_000, [4, 0, 0, 0]);
     let m = notes.exit(&change, later, n2, FEE, salt, [98; 24], b.ledger().slot, E80, [12; 32]).unwrap();
     for r in &m.leg.routed {
-        assert_eq!((r.tx.born, r.tx.horizon), (0, 3));
-        assert!(r.tx.openings.len() <= 2 * 2);
+        assert_eq!(r.insert.statement.depth, panzk_zkvm::solana_squared::global_nullifiers::START_DEPTH);
     }
     println!(
-        "a note born 3 epochs earlier: {} openings for each nullifier; {} bytes of history and insertions for the leg's 2",
-        m.leg.routed[0].tx.openings.len(),
-        m.leg.routed.iter().map(amm::Routed::witness_bytes).sum::<usize>()
+        "a note spent 3 epochs later: global tree depth {}; {} bytes of insertion witness for the leg's 2 nullifiers",
+        m.leg.routed[0].insert.statement.depth,
+        m.leg.routed.iter().map(amm::Routed::l1_witness_bytes).sum::<usize>()
     );
     let t = Transaction { salt, legs: vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)], exits: vec![Crossing::value(later, n2)], fee: FEE, writes: vec![] };
     b.transaction(&t).unwrap();
     let late = proofs.len();
     proofs.push(Proof::Shielded(Box::new(m.leg)));
     notes = m.after;
-    let fp = notes.nullifiers().footprint();
-    assert_eq!((notes.nullifiers().epoch(), fp.closed_roots, fp.active_values), (3, 3 + 1 + 0, 2));
-    println!("the account's nullifier state: {fp:?}, {} bytes", fp.bytes());
+    // 1 genesis sentinel + 16 swap intent nullifiers + 2 first-exit + 2 late-exit = 21 leaves.
+    assert_eq!((notes.epoch(), notes.nullifiers().depth(), notes.nullifiers().next()), (3, 16, 1 + 16 + 2 + 2));
+    println!("the account's nullifier state: depth={}, next={}, 66 bytes", notes.nullifiers().depth(), notes.nullifiers().next());
     // The seller's note again: its nullifier is in a closed block, and nobody has an opening that says otherwise.
     let Err(again) = notes.exit(&paid, to, 1, FEE, [5, 0, 0, 0], [97; 24], b.ledger().slot, E80, [13; 32]) else {
         panic!("a second spend of the seller's note")
@@ -322,14 +321,14 @@ fn many_owners_swap_shielded_notes_with_a_public_pool_by_one_order() {
     s.refused("the clearing", |x| x.intents[4] = x.intents[3].clone());
     s.refused("the orders of a pool's proof", |x| x.ask.least -= 1);
 
-    // The older note's spend with another birth epoch than the account's (a later one would skip the block of an earlier spend),
-    // without one nullifier's history, with the histories swapped, with an opening, a closed root or an insertion changed.
-    s.refused_leg(s.late, "a birth epoch other than the account's", |p| p.routed[0].tx.born = 1);
+    // The older note's spend with a wrong depth, without one nullifier's history, with the histories swapped,
+    // or with a gap leaf, pre-root or post-root changed.
+    s.refused_leg(s.late, "a note spent before, or its history", |p| p.routed[0].insert.statement.depth += 1);
     s.refused_leg(s.late, "without its history", |p| drop(p.routed.pop()));
     s.refused_leg(s.late, "a history of another nullifier", |p| p.routed.swap(0, 1));
-    s.refused_leg(s.late, "a note spent before, or its history", |p| p.routed[0].tx.openings[0].leaf.hi = p.routed[0].tx.openings[0].leaf.lo);
-    s.refused_leg(s.late, "a note spent before, or its history", |p| p.routed[1].tx.roots[0][7] ^= 1);
-    s.refused_leg(s.late, "a nullifier's insertion", |p| p.routed[0].inserts[3].post_root[0] ^= 1);
+    s.refused_leg(s.late, "a note spent before, or its history", |p| p.routed[0].insert.updates[0].old_leaf.hi = p.routed[0].insert.updates[0].old_leaf.lo);
+    s.refused_leg(s.late, "a note spent before, or its history", |p| p.routed[1].insert.pre_root[7] ^= 1);
+    s.refused_leg(s.late, "a note spent before, or its history", |p| p.routed[0].insert.post_root[0] ^= 1);
     // A state before the leg that is not the account's.
     s.refused_leg(s.late, "not the shielded account's state", |p| p.before.anchors[0][0] ^= 1);
 }

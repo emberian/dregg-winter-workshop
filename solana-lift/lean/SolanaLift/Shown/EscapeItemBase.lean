@@ -97,7 +97,7 @@ def open_ : Stm :=
     -- The account of the state.
     copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)),
     .call Crossing.fAccount, must 1213 (eq (at_ xLeft) 0), need 1214 [eq (w8 r 64) 5, eq (w8 r 64) 6],
-    .call fVk, same 1215 32 (lit lanes) r 0 32, must 1215 (eq (w8 k kShape) (lit levels)), must 1215 (eq (w8 k (kShape + 8)) (lit Notes.depth)), need 1215 [eq (w1 k kTier) 1, eq (w1 k kTier) 2],
+    .call fVk, same 1215 32 (lit lanes) r 0 32, must 1215 (eq (w8 k kShape) (lit startDepth)), must 1215 (eq (w8 k (kShape + 8)) (lit maxDepth)), need 1215 [eq (w1 k kTier) 1, eq (w1 k kTier) 2],
     put bPort 0, .unless (eq (w8 r 160) 0) <| put bPort (w8 r 168),
     must 1216 (ne out 0), must 1216 (lt out limit), must 1216 (le out (at_ bPort)), nonzero 1217 32 (dat dItem),
     pins, need 1218 [eq (w8 (dat dPins) 128) 1, eq (w8 (dat dPins) 128) 2],
@@ -119,8 +119,8 @@ def open_ : Stm :=
 def isRun (a : E) : Stm := .all [put bRun a, owned 1220 nrun, must 1221 (eq (w8 nrun aLen) (lit nLen)), must 1221 (eq (w8 nrun aData) (.lit (word rTag)))]
 def ofPayer : Stm := .all [signer 1222 (acct 0), isRun (acct 1), same 1223 32 nrun (acct 0) (nk 0) aKey]
 
-/-- A note's nullifier is in none of the blocks. -/
-def noteBlock : Stm := .all [blockRoot, absent 7, blockRead]
+/-- A note's nullifier is not in the settled global tree. -/
+def noteBlock : Stm := .all [must 1043 (eq (nd (nw 7)) (lit pBlocks)), put nNext (nrun + lit nOpen), absent 7, .st .b8 nrun (nw 7) (lit pWhole)]
 
 /-- The levels of the tree of escrows that wait (`shielded_note::PENDING_DEPTH`). -/
 def waitDepth := 24

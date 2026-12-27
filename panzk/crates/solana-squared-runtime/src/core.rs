@@ -2280,7 +2280,7 @@ impl Common {
     fn buckets(&self, from: u64, to: u64) -> Result<Value, String> {
         let (s, p) = (self.state(), self.env.pool.as_ref().ok_or("no shielded account")?);
         let (notes, buckets) = (s.notes.as_ref().ok_or("no shielded account")?, s.buckets(from, to)?);
-        let (first, now) = (notes.nullifiers().start(), notes.nullifiers().epoch());
+        let (first, now) = (notes.first_epoch(), notes.epoch());
         Ok(json!({
             "account": self.account_proof(&p.notes)?, "first_epoch": first.to_string(), "epoch": now.to_string(), "from": from.to_string(), "to": to.min(now).to_string(),
             "buckets": buckets.iter().map(|b| b.iter().map(hex::encode).collect()).collect::<Vec<Vec<String>>>(), "notes_hex": hex::encode(notes.shown()),

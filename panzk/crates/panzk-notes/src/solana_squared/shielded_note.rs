@@ -77,14 +77,12 @@ pub struct WayOut {
     pub legs: bool,
 }
 
-/// The nullifiers' ladder of every shielded account (`shielded_amm::LADDER`): runs of up to `2^8` epochs, blocks of up to `2^16`
-/// values.
-///
-/// These two numbers are the account's capacity. A spend puts two nullifiers into the open block of each level, and the block of the
-/// highest level takes those of `2^8` epochs. So an account takes about 32,000 spends in each `2^8` epochs; any more are refused until
-/// that block closes. And its spends show one opening more, of about 0.9 KB a nullifier, for each `2^8` epochs of the account's age.
-pub const LADDER_LEVELS: u32 = 8;
-pub const LADDER_DEPTH: usize = 16;
+/// Initial and maximum Merkle depth of every shielded account's global dynamic-depth sorted-gap
+/// nullifier tree (Lean `PanZk.Pool.GlobalNullifiers`, `dsig_solana_wire::note_out`).
+/// Starts at `2^16 = 65,536` leaves and doubles automatically in `O(1)` up to `2^40` leaves
+/// (`1,099,511,627,775` nullifiers) without changing the account's key.
+pub const NULLIFIER_START_DEPTH: usize = 16;
+pub const NULLIFIER_MAX_DEPTH: usize = 40;
 
 /// How far, in units of what it asked for, the rate may be past the limit of an intent of which something is not filled (Lean `near`).
 pub const NEAR: u64 = 1 << 12;
@@ -170,7 +168,7 @@ impl ShieldedKey {
     /// and the way out. A frozen vault is shown these (`dsig_solana_wire::note_out::KEY`). Where every leg is shown it, the two circuits are those that the verifier program
     /// has ([`WayOut::legs`]).
     pub fn parts(&self, circuits: [&Digest; 2]) -> [Vec<u8>; 5] {
-        let w = [self.asset, self.slack[0], self.slack[1], self.floor, self.epoch_slots, LADDER_LEVELS as u64, LADDER_DEPTH as u64, NEAR, SPREAD]
+        let w = [self.asset, self.slack[0], self.slack[1], self.floor, self.epoch_slots, NULLIFIER_START_DEPTH as u64, NULLIFIER_MAX_DEPTH as u64, NEAR, SPREAD]
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
@@ -182,7 +180,7 @@ impl ShieldedKey {
 
     /// The key's digest, for the digests of the spend circuit and the clearing circuit.
     pub fn digest_of(&self, circuits: [&Digest; 2]) -> Digest {
-        digest50(b"solana-squared.vk.shielded/v4", &self.parts(circuits).each_ref().map(|p| &p[..]))
+        digest50(b"solana-squared.vk.shielded/v5", &self.parts(circuits).each_ref().map(|p| &p[..]))
     }
 
     /// Whether every leg of the account is shown the vault ([`WayOut::legs`]).
@@ -388,19 +386,23 @@ pub fn pending_path(leaves: &[Digest], at: usize) -> Option<Vec<Digest>> {
     (at < leaves.len()).then(|| pending_climb(leaves, at).1)
 }
 
-/// Extract and authenticate the 50-byte `RoutedVerifier` commitment from a shielded account's
-/// `shown` bytes (`notes_hex`) against its certified ledger `account` root (`ObliviousSync`).
+/// Extract and authenticate the 50-byte `GlobalVerifier` commitment from a shielded account's
+/// `shown` bytes (`notes_hex`) against its certified ledger `account` root (`GlobalSync`).
 pub fn nullifiers_commitment_of_shown(shown: &[u8], account: &Root) -> Option<Digest> {
     let (growing, rest) = shown.split_at_checked(50)?;
     let (n, rest) = rest.split_first_chunk::<2>()?;
     let (anchors, rest) = rest.split_at_checked(32 * usize::from(u16::from_le_bytes(*n)))?;
-    let (head, rest) = rest.split_at_checked(32)?;
-    let (active, rest) = rest.split_at_checked(100)?;
-    let (open, closed) = rest.split_at_checked(66 * (LADDER_LEVELS as usize + 1))?;
-    let nullifiers = digest50(
-        b"solana-squared.routed-nullifiers/v2",
-        &[head, &active[..50], &active[50..], open, closed],
-    );
+    if rest.len() != 66 {
+        return None;
+    }
+    let (depth_b, rest) = rest.split_at(8);
+    let (root, next_b) = rest.split_at(50);
+    let depth = usize::try_from(u64::from_le_bytes(depth_b.try_into().ok()?)).ok()?;
+    let next = u64::from_le_bytes(next_b.try_into().ok()?);
+    if !(NULLIFIER_START_DEPTH..=NULLIFIER_MAX_DEPTH).contains(&depth) || next == 0 || next > (1u64 << depth) {
+        return None;
+    }
+    let nullifiers = digest50(b"solana-squared.global-nullifiers/v1", &[depth_b, root, next_b]);
     let root_bytes = bytes(account);
     (digest50(b"solana-squared.shielded/v3", &[growing, anchors, &nullifiers])[..32] == root_bytes)
         .then_some(nullifiers)
