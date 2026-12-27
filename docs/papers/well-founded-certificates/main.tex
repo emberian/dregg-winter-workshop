@@ -133,7 +133,7 @@ The contributions are the following.
 \item \emph{A certifying solver and a linear-time checker.} The solver derives ranks from its own evaluation order and
   returns only answers that the checker has accepted. The checker is one scan of flat arrays (Section~\ref{sec:solver}).
 \item \emph{Safe Datalog with negation.} The certificate is a finite table of facts with values and ranks. An accepted
-  table determines the well-founded model over every domain $\{0,\dots,N-1\}$ that contains its constants, and a certifying solver
+  table determines the well-founded model over every domain $\{0,\dots,N-1\}$ that contains the constants of program, database and table, and a certifying solver
   produces one for every safe program and database (Section~\ref{sec:datalog}).
 \item \emph{Alternating fixpoints.} The equivalence holds for alternating fixpoints of operators on finite sets that a finite list of rules
   presents. For win--move games and argumentation frameworks it yields one checker that reads the graph and builds no rules (Section~\ref{sec:alternating}).
@@ -452,7 +452,7 @@ head is not in the table is refused at this point, so that~(a) needs no separate
 is hashed by relation and by relation and first column, and row numbers are found in a third hash table that is filled in row
 order. A body of the form $R(u,v), Q(v,w)$ with distinct variables runs as a single loop with one bucket probe per
 row of $R$. The definitions that the proofs refer to use a balanced search tree and general joins. The compiled code is proved to return the same
-list of active rules, with the same order and multiplicity (Result~\ref{res:joins}). Hash probes have expected constant cost. For a fixed program the expected time is therefore linear
+list of active rules, with the same order and multiplicity (Result~\ref{res:joins}). Count a comparison or a hash of a constant as one step, which is accurate for constants of machine-word size. Hash probes then have expected constant cost. For a fixed program the expected time is therefore linear
 in the size of $D$ and $A$ and the number of partial matches that the joins visit in the given literal order.
 
 \para{Solving.} The certifying solver starts from the deduplicated database and adds the heads of all joins until nothing

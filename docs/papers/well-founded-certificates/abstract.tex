@@ -4,9 +4,9 @@ model by recomputation costs as much. We present certificates that are checked b
 assigns to each atom of a ground program one integer below the number of atoms, and an interpretation is accepted with
 some certificate if and only if it is the well-founded model. The range of the integers is tight. For safe Datalog
 with negation the certificate ranks only the rows of a finite table of facts, and an accepted table determines the
-well-founded model over every domain $\{0,\dots,N-1\}$ that contains its constants. For alternating fixpoints with a
-finite rule presentation the same tests give direct checkers for win--move games and for the grounded semantics of
-argumentation frameworks. We present certifying solvers and a linear-size constraint system whose satisfiable inputs
-are exactly the well-founded models. All results are machine-checked in Lean~4. On a strongly connected program with
-4,096 atoms, solving takes 436\,ms and checking 0.33\,ms. A Datalog model over a domain with $2.7 \times 10^8$ ground
-rule instances is checked in 0.83\,ms.
+well-founded model over every domain $\{0,\dots,N-1\}$ that contains all constants of the program and the table. For
+alternating fixpoints with a finite rule presentation the same tests give direct checkers for win--move games and for
+the grounded semantics of argumentation frameworks. We present certifying solvers and a linear-size constraint system
+whose satisfiable inputs are exactly the well-founded models. All results are machine-checked in Lean~4. On a strongly
+connected program with 4,096 atoms, solving takes 436\,ms and checking 0.33\,ms. A Datalog model over a domain with
+$2.7 \times 10^8$ ground rule instances is checked in 0.83\,ms.
