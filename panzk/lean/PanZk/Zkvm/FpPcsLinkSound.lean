@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Std.Data.HashMap
 import PanZk.Zkvm.SemVmRefine
 import PanZk.Zkvm.FpPcsLink
 import Dsig.Tactics.StdAxioms
@@ -31,6 +30,69 @@ open Dsig.BinField (BinExt320)
 
 set_option autoImplicit false
 
+/-! ## `NatMap` lookup lemmas (definition lives in `FpPcsLink`) -/
+
+private theorem NatMap.get_empty {α : Type} (j : Nat) : (NatMap.empty : NatMap α).get j = none := rfl
+
+private theorem NatMap.get_singleton {α : Type} :
+    ∀ (fuel k j : Nat) (x : α), k < fuel →
+      (NatMap.singleton fuel k x).get j = if k == j then some x else none
+  | 0, _, _, _, hk => absurd hk (Nat.not_lt_zero _)
+  | _ + 1, 0, 0, _, _ => rfl
+  | _ + 1, 0, j + 1, _, _ => by
+    simp only [NatMap.singleton, NatMap.get]
+    split <;> rfl
+  | _ + 1, i + 1, 0, _, _ => by
+    simp only [NatMap.singleton]
+    split <;> rfl
+  | fuel + 1, i + 1, j + 1, x, hk => by
+    have hi : i / 2 < fuel := by omega
+    have hmod : ∀ n, n % 2 = 0 ∨ n % 2 = 1 := fun n => by omega
+    rcases hmod i with hi0 | hi1 <;> rcases hmod j with hj0 | hj1
+    · have hiff : (i + 1 == j + 1) = (i / 2 == j / 2) := by
+        cases h : (i / 2 == j / 2) <;> simp_all <;> omega
+      simp only [NatMap.singleton, hi0, NatMap.get, hj0, hiff]
+      exact NatMap.get_singleton fuel (i / 2) (j / 2) x hi
+    · have hne : (i + 1 == j + 1) = false := by simp; omega
+      simp only [NatMap.singleton, hi0, NatMap.get, hj1, hne]; rfl
+    · have hne : (i + 1 == j + 1) = false := by simp; omega
+      simp only [NatMap.singleton, hi1, NatMap.get, hj0, hne]; rfl
+    · have hiff : (i + 1 == j + 1) = (i / 2 == j / 2) := by
+        cases h : (i / 2 == j / 2) <;> simp_all <;> omega
+      simp only [NatMap.singleton, hi1, NatMap.get, hj1, hiff]
+      exact NatMap.get_singleton fuel (i / 2) (j / 2) x hi
+
+theorem NatMap.get_insert {α : Type} :
+    ∀ (m : NatMap α) (k j : Nat) (x : α),
+      (m.insert k x).get j = if k == j then some x else m.get j
+  | .empty, k, j, x => NatMap.get_singleton (k + 1) k j x (Nat.lt_succ_self k)
+  | .node _ _ _, 0, 0, _ => rfl
+  | .node _ _ _, 0, _ + 1, _ => rfl
+  | .node _ _ _, i + 1, 0, _ => by
+    simp only [NatMap.insert]
+    split <;> rfl
+  | .node v l r, i + 1, j + 1, x => by
+    have hmod : ∀ n, n % 2 = 0 ∨ n % 2 = 1 := fun n => by omega
+    rcases hmod i with hi0 | hi1 <;> rcases hmod j with hj0 | hj1
+    · have hiff : (i + 1 == j + 1) = (i / 2 == j / 2) := by
+        cases h : (i / 2 == j / 2) <;> simp_all <;> omega
+      simp only [NatMap.insert, hi0, NatMap.get, hj0, hiff]
+      exact NatMap.get_insert l (i / 2) (j / 2) x
+    · have hne : (i + 1 == j + 1) = false := by simp; omega
+      simp only [NatMap.insert, hi0, NatMap.get, hj1, hne]; rfl
+    · have hne : (i + 1 == j + 1) = false := by simp; omega
+      simp only [NatMap.insert, hi1, NatMap.get, hj0, hne]; rfl
+    · have hiff : (i + 1 == j + 1) = (i / 2 == j / 2) := by
+        cases h : (i / 2 == j / 2) <;> simp_all <;> omega
+      simp only [NatMap.insert, hi1, NatMap.get, hj1, hiff]
+      exact NatMap.get_insert r (i / 2) (j / 2) x
+
+@[simp] theorem NatMap.getElem?_empty {α : Type} (j : Nat) : (∅ : NatMap α)[j]? = none := rfl
+
+theorem NatMap.getElem?_insert {α : Type} (m : NatMap α) (k j : Nat) (x : α) :
+    (m.insert k x)[j]? = if k == j then some x else m[j]? :=
+  NatMap.get_insert m k j x
+
 /-! ## The checker -/
 
 /-- What is known after a prefix of a region and of its copy: how many values each has, and by value id of the region
@@ -42,12 +104,12 @@ structure Ctx where
   n : Nat
   /-- Values of the copy. -/
   m : Nat
-  ids : Std.HashMap Nat Nat
-  addr : Std.HashMap Nat Nat
-  ks : Std.HashMap Nat (BitVec 64)
+  ids : NatMap Nat
+  addr : NatMap Nat
+  ks : NatMap (BitVec 64)
 
 /-- `ids` with the region's values `n ..< n + k` at the copy's `m ..< m + k`. -/
-def bindIds (ids : Std.HashMap Nat Nat) (n m : Nat) : Nat → Std.HashMap Nat Nat
+def bindIds (ids : NatMap Nat) (n m : Nat) : Nat → NatMap Nat
   | 0 => ids
   | k + 1 => (bindIds ids n m k).insert (n + k) (m + k)
 
@@ -152,8 +214,10 @@ def matchSum (mk : Nat → Nat → SOp) (f : BitVec 64 → BitVec 64 → BitVec 
 def allocOps (c : Ctx) (k' : Nat) (op : SOp) : List SOp :=
   [op, .sub c.m c.base, .const 0#64, .mux k' (c.m + 1) (c.m + 2)]
 
-/-- What is known after operation `o` of the region and its copy at the head of `l`, and the rest of `l`. -/
-def matchOp (offset len : Nat) (c : Ctx) (o : SOp) (l : List SOp) : Option (Ctx × List SOp) :=
+/-- What is known after operation `o` of the region and its copy at the head of `l`, and the rest of `l`.
+When `offset = 0`, dynamic calls whose carry count is listed in `dyn` are also accepted (their closure within
+the relocated slice is discharged by `ncarry` disjointness in `relocate_zero_sound`). -/
+def matchOpD (dyn : List Nat) (offset len : Nat) (c : Ctx) (o : SOp) (l : List SOp) : Option (Ctx × List SOp) :=
   match o with
   | .const k => do
     let r ← strip [.const k] l
@@ -190,8 +254,8 @@ def matchOp (offset len : Nat) (c : Ctx) (o : SOp) (l : List SOp) : Option (Ctx 
     let a' ← c.ids[a]?
     let b' ← c.ids[b]?
     let cs' ← c.all cs
-    let j ← c.ks[d]?
-    if j.toNat < len then do
+    let ok := (c.ks[d]?.any fun j => decide (j.toNat < len)) || (offset == 0 && dyn.contains cs.length)
+    if ok then do
       let r ← strip [.const (BitVec.ofNat 64 offset), .add d' c.m, .call k' (c.m + 1) a' b' (cs' ++ [c.base]) adj] l
       some ((c.skip 2).bind 1, r)
     else none
@@ -200,13 +264,17 @@ def matchOp (offset len : Nat) (c : Ctx) (o : SOp) (l : List SOp) : Option (Ctx 
     let r ← strip [o'] l
     some (c.bind o.outs, r)
 
-/-- `matchOp` over the region's operations; the copy has none left at the end. -/
-def matchOps (offset len : Nat) : Ctx → List SOp → List SOp → Option Ctx
+abbrev matchOp (offset len : Nat) := matchOpD [] offset len
+
+/-- `matchOpD` over the region's operations; the copy has none left at the end. -/
+def matchOpsD (dyn : List Nat) (offset len : Nat) : Ctx → List SOp → List SOp → Option Ctx
   | c, [], l => if l.isEmpty then some c else none
   | c, o :: os, l =>
-    match matchOp offset len c o l with
-    | some x => matchOps offset len x.1 os x.2
+    match matchOpD dyn offset len c o l with
+    | some x => matchOpsD dyn offset len x.1 os x.2
     | none => none
+
+abbrev matchOps (offset len : Nat) := matchOpsD [] offset len
 
 /-- Not asked in every lane whatever the status. -/
 def quiet : SOp → Bool
@@ -227,17 +295,23 @@ def start (ncarry : Nat) : Ctx :=
   { base := 2 + ncarry, n := 2 + ncarry, m := 2 + ncarry + 1, ids := bindIds {} 0 0 (2 + ncarry), addr := {}, ks := {} }
 
 /-- `t` is region `s` of a book of `len` regions, relocated by `offset`. -/
-def checks (offset len : Nat) (s t : SemSrc) : Bool :=
+def checksD (dyn : List Nat) (offset len : Nat) (s t : SemSrc) : Bool :=
   t.regionId == offset + s.regionId && t.cost == s.cost && t.ncarry == s.ncarry + 1 && tame s.ops && tame t.ops &&
-    match matchOps offset len (start s.ncarry) s.ops t.ops with
+    match matchOpsD dyn offset len (start s.ncarry) s.ops t.ops with
     | some c => c.ids[s.ret]? == some t.ret
     | none => false
+
+abbrev checks (offset len : Nat) := checksD [] offset len
 
 /-- What the emitter decides of a book before it relocates it by `offset`: `checks` accepts each region's copy. In
 particular every callee is a constant below the number of the book's regions, no lane is read by position, there is no
 memory port, and no hash or hosted circuit asked in every lane comes after an allocation. -/
 def relocatable (offset : Nat) (b : SemBook) : Bool :=
   b.srcs.all fun s => checks offset b.srcs.length s (region offset s)
+
+/-- Zero-offset variant allowing dynamic calls whose carry count lies in `dyn`. -/
+def relocatableZero (dyn : List Nat) (b : SemBook) : Bool :=
+  b.srcs.all fun s => checksD dyn 0 b.srcs.length s (region 0 s)
 
 /-! ## The two heaps and the two records -/
 
@@ -259,10 +333,13 @@ structure Env where
   sponge : List (BitVec 64) → Prop
   base : BitVec 64
   even : base.getLsbD 0 = false
+  dyn : List Nat := []
 
 /-- A record of a relocated region with the same base. -/
 def CallOk (E : Env) (r : SRec) : Prop :=
-  E.offset ≤ r.region.toNat ∧ r.region.toNat < E.offset + E.len ∧ r.carry.getLastD 0#64 = E.base
+  ((E.offset ≤ r.region.toNat ∧ r.region.toNat < E.offset + E.len) ∨
+    (E.offset = 0 ∧ ∃ k ∈ E.dyn, r.carry.length = k + 1)) ∧
+  r.carry.getLastD 0#64 = E.base
 
 /-- A query of the region with its reply, and the copy's. -/
 structure QRel (E : Env) (q q' : Query × Reply) : Prop where
@@ -400,11 +477,11 @@ theorem Inv.ext {E : Env} {c c1 : Ctx} {es es' es1 es1' : ESt} {vs vs' : List (B
       exact ⟨by omega, by rw [old _ h1, h2]⟩
     · exact h0
 
-theorem bindIds_get (ids : Std.HashMap Nat Nat) (n m : Nat) : ∀ (k i j : Nat), (bindIds ids n m k)[i]? = some j →
+theorem bindIds_get (ids : NatMap Nat) (n m : Nat) : ∀ (k i j : Nat), (bindIds ids n m k)[i]? = some j →
     ids[i]? = some j ∨ ∃ a < k, i = n + a ∧ j = m + a
   | 0, _, _, h => .inl h
   | k + 1, i, j, h => by
-    rw [bindIds, Std.HashMap.getElem?_insert] at h
+    rw [bindIds, NatMap.getElem?_insert] at h
     split at h
     · rename_i he
       exact .inr ⟨k, Nat.lt_succ_self k, (beq_iff_eq.mp he).symm, (Option.some.inj h).symm⟩
@@ -440,7 +517,7 @@ theorem Inv.learn {E : Env} {c : Ctx} {es es' : ESt} (h : Inv E c es es') (i : N
     refine h.ext (vs := []) (vs' := []) (List.append_nil _).symm (List.append_nil _).symm rfl rfl rfl
       (fun _ _ h => .inl h) (fun _ _ h => .inl h) ?_ h.status h.fuel h.log
     intro j y hj
-    simp only [Ctx.learn, Std.HashMap.getElem?_insert] at hj
+    simp only [Ctx.learn, NatMap.getElem?_insert] at hj
     split at hj
     · rename_i he
       have := beq_iff_eq.mp he
@@ -536,11 +613,41 @@ theorem callee_ok (E : Env) {j : Nat} (hj : j < E.len) {a0 a1 f ret fo st : BitV
   have hs := E.size
   have hn : (BitVec.ofNat 64 j + BitVec.ofNat 64 E.offset).toNat = j + E.offset := by
     rw [← BitVec.ofNat_add, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
-  refine ⟨⟨?_, ?_, ?_⟩, ?_⟩
+  refine ⟨⟨.inl ⟨?_, ?_⟩, ?_⟩, ?_⟩
   · show E.offset ≤ (BitVec.ofNat 64 j + BitVec.ofNat 64 E.offset).toNat; omega
   · show (BitVec.ofNat 64 j + BitVec.ofNat 64 E.offset).toNat < _; omega
   · simp
   · simp [unmoved, BitVec.add_sub_cancel]
+
+/-- The record of a dynamic zero-offset callee whose carry count is in `E.dyn`. -/
+theorem callee_ok_dyn (E : Env) (hz : E.offset = 0) {d a0 a1 f ret fo st : BitVec 64}
+    {cs : List (BitVec 64)} (hd : cs.length ∈ E.dyn) :
+    CallOk E ⟨d + BitVec.ofNat 64 E.offset, a0, a1, f, ret, fo, st, cs ++ [E.base]⟩ ∧
+    unmoved E.offset ⟨d + BitVec.ofNat 64 E.offset, a0, a1, f, ret, fo, st, cs ++ [E.base]⟩ =
+      ⟨d, a0, a1, f, ret, fo, st, cs⟩ := by
+  refine ⟨⟨.inr ⟨hz, cs.length, hd, by simp⟩, by simp⟩, by simp [unmoved, BitVec.add_sub_cancel]⟩
+
+/-- Dynamic zero-offset call whose carry count is in `E.dyn`. -/
+theorem call_sound_dyn (h : Inv E c es es') {o o' : SOp} (en : Bool) (hz : E.offset = 0) (d a0 a1 : BitVec 64)
+    (cs : List (BitVec 64)) (hd : cs.length ∈ E.dyn)
+    (h1 : ∀ rs, estepX ({ es with rs := rs }, xs) o = (callOp en d a0 a1 cs { es with rs := rs }, xs))
+    (h2 : estepX (es', xs) o' =
+      (callOp en (d + BitVec.ofNat 64 E.offset) a0 a1 (cs ++ [E.base]) es', xs)) :
+    Step E es xs o es' [o'] (c.bind 1) := by
+  cases en with
+  | false =>
+    exact ⟨es.pushAll [0#64], xs, es'.pushAll [0#64], ⟨[], h1⟩, h2, h.bind [0#64] rfl rfl rfl h.status h.fuel h.log⟩
+  | true =>
+    refine ⟨⟨es.vals ++ [es'.reply.getD 0 0#64], es'.reply.getD 2 0#64, es'.reply.getD 1 0#64, [],
+        es.log ++ [(.call d a0 a1 es.fuel cs, es'.reply)]⟩, xs, _, ⟨[es'.reply], fun rest => h1 _⟩, h2,
+      h.bind [es'.reply.getD 0 0#64] rfl rfl rfl rfl rfl (h.log.snoc ⟨?_, ?_, ?_⟩)⟩
+    rotate_left 2
+    · exact fun _ => trivial
+    · show some _ = some _
+      rw [(callee_ok_dyn E hz hd).2, h.fuel]
+    · intro r hr
+      cases Option.some.inj hr
+      exact (callee_ok_dyn E hz hd).1
 
 /-- A call, `d` the callee's number in the region and `d'` in the copy. -/
 theorem call_sound (h : Inv E c es es') {o o' : SOp} (en : Bool) {j : Nat} (hj : j < E.len) (a0 a1 : BitVec 64)
@@ -719,7 +826,7 @@ theorem locate_sound (h : Inv E c es es') {p : Nat} {l : List SOp} {x : Nat × C
     refine h.ext (vs := []) (vs' := [es'.v c.base + es'.v j]) (List.append_nil _).symm rfl rfl rfl rfl
       (fun _ _ h => .inl h) ?_ (fun _ _ h => .inl h) h.status h.fuel h.log
     intro i k hik
-    simp only [Std.HashMap.getElem?_insert] at hik
+    simp only [NatMap.getElem?_insert] at hik
     split at hik
     · rename_i he
       have := beq_iff_eq.mp he
@@ -782,7 +889,7 @@ theorem sum_sound (h : Inv E c es es') (mk : Nat → Nat → SOp) (f : BitVec 64
     · refine hi.ext (vs := [f (es.v a) (es.v b)]) (vs' := [f (E.base + es.v a) (es.v b)]) rfl rfl rfl rfl rfl
         (fun _ _ h => .inl h) ?_ (fun _ _ h => .inl h) hi.status hi.fuel hi.log
       intro i k hik
-      simp only [Ctx.moved, Std.HashMap.getElem?_insert] at hik
+      simp only [Ctx.moved, NatMap.getElem?_insert] at hik
       split at hik
       · rename_i he
         have := beq_iff_eq.mp he
@@ -868,9 +975,9 @@ theorem alloc_sound (h : Inv E c es es') {o o' : SOp} {k k' : Nat} (hk : c.ids[k
 
 /-- `matchOp` accepts only operations of the copy that do what the region's does. -/
 theorem matchOp_sound (h : Inv E c es es') {o : SOp} {l : List SOp} {x : Ctx × List SOp}
-    (hx : matchOp E.offset E.len c o l = some x) :
+    (hx : matchOpD E.dyn E.offset E.len c o l = some x) :
     ∃ used, l = used ++ x.2 ∧ (Step E es xs o es' used x.1 ∨ Dies E es xs o es' used) := by
-  unfold matchOp at hx
+  unfold matchOpD at hx
   split at hx
   · -- const
     simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.some.injEq] at hx
@@ -944,9 +1051,8 @@ theorem matchOp_sound (h : Inv E c es es') {o : SOp} {l : List SOp} {x : Ctx × 
   · -- call
     rename_i k d a b cs adj
     simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.some.injEq, Option.ite_none_right_eq_some] at hx
-    obtain ⟨k', hk, d', hd, a', ha, b', hb, cs', hc, j, hj, hlt, r, hr, rfl⟩ := hx
+    obtain ⟨k', hk, d', hd, a', ha, b', hb, cs', hc, hok, r, hr, rfl⟩ := hx
     refine ⟨_, strip_eq hr, .inl ?_⟩
-    have hdv : es.v d = BitVec.ofNat 64 j.toNat := by rw [(h.ks d j hj).2, BitVec.ofNat_toNat, BitVec.setWidth_eq]
     let e2 : ESt := es'.pushAll [BitVec.ofNat 64 E.offset, es.v d + BitVec.ofNat 64 E.offset]
     have hi : Inv E (c.skip 2) es e2 := h.skip _ rfl rfl rfl rfl rfl
     have hu : ([.const (BitVec.ofNat 64 E.offset), .add d' c.m] : List SOp).foldl estepX (es', xs) = (e2, xs) := by
@@ -956,22 +1062,33 @@ theorem matchOp_sound (h : Inv E c es es') {o : SOp} {l : List SOp} {x : Ctx × 
       rw [v_old e1 (h.m ▸ (h.ids d d' hd).2.1), h.id hd,
         show (es'.pushAll [BitVec.ofNat 64 E.offset]).v c.m = _ from v_new e1 h.m 0]
       simp [e2, ESt.pushAll]
+    have hcallee : e2.v (c.m + 1) = es.v d + BitVec.ofNat 64 E.offset := v_push _ _ h.m 1
+    have hall : (cs' ++ [c.base]).map e2.v = cs.map es.v ++ [E.base] := by
+      rw [List.map_append]
+      have hc' : (c.skip 2).all cs = some cs' := by
+        have : ∀ ws, (c.skip 2).all ws = c.all ws := by
+          intro ws
+          induction ws with
+          | nil => rfl
+          | cons w ws ih => simp only [Ctx.all, ih]; rfl
+        rw [this]; exact hc
+      rw [hi.all hc']
+      exact congrArg (fun z => cs.map es.v ++ [z]) hi.base
     refine Step.after (used := [.call k' (c.m + 1) a' b' (cs' ++ [c.base]) adj]) hu ?_
-    refine call_sound hi (es.runs (es.v k)) hlt (es.v a) (es.v b) (cs.map es.v) (fun rs => ?_) ?_
-    · rw [← hdv]; rfl
-    · have hcallee : e2.v (c.m + 1) = es.v d + BitVec.ofNat 64 E.offset := v_push _ _ h.m 1
-      have hall : (cs' ++ [c.base]).map e2.v = cs.map es.v ++ [E.base] := by
-        rw [List.map_append]
-        have hc' : (c.skip 2).all cs = some cs' := by
-          have : ∀ ws, (c.skip 2).all ws = c.all ws := by
-            intro ws
-            induction ws with
-            | nil => rfl
-            | cons w ws ih => simp only [Ctx.all, ih]; rfl
-          rw [this]; exact hc
-        rw [hi.all hc']
-        exact congrArg (fun z => cs.map es.v ++ [z]) hi.base
-      rw [← hdv, ← hcallee, ← hall, ← hi.runs, ← hi.id (i := k) hk, ← hi.id (i := a) ha, ← hi.id (i := b) hb]
+    rcases Bool.or_eq_true _ _ |>.mp hok with hks | hdyn
+    · cases hj : c.ks[d]? with
+      | none => simp [hj] at hks
+      | some j =>
+        simp only [hj, Option.any_some, decide_eq_true_eq] at hks
+        have hdv : es.v d = BitVec.ofNat 64 j.toNat := by rw [(h.ks d j hj).2, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+        refine call_sound hi (es.runs (es.v k)) hks (es.v a) (es.v b) (cs.map es.v) (fun rs => ?_) ?_
+        · rw [← hdv]; rfl
+        · rw [← hdv, ← hcallee, ← hall, ← hi.runs, ← hi.id (i := k) hk, ← hi.id (i := a) ha, ← hi.id (i := b) hb]
+          rfl
+    · simp only [Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem] at hdyn
+      refine call_sound_dyn hi (es.runs (es.v k)) hdyn.1 (es.v d) (es.v a) (es.v b) (cs.map es.v)
+        (by simpa [List.length_map] using hdyn.2) (fun _ => rfl) ?_
+      rw [← hcallee, ← hall, ← hi.runs, ← hi.id (i := k) hk, ← hi.id (i := a) ha, ← hi.id (i := b) hb]
       rfl
   · -- the others
     simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.some.injEq] at hx
@@ -1028,11 +1145,11 @@ theorem tame_append : ∀ (u l : List SOp), tame (u ++ l) = true →
 
 /-- For some replies the region ends as the copy does. -/
 theorem matchOps_sound {E : Env} : ∀ (os : List SOp) (l : List SOp) (c c2 : Ctx) (es es' : ESt) (xs : List BinExt320),
-    matchOps E.offset E.len c os l = some c2 → tame os = true → tame l = true → Inv E c es es' →
+    matchOpsD E.dyn E.offset E.len c os l = some c2 → tame os = true → tame l = true → Inv E c es es' →
     ∃ rs, Inv E c2 (os.foldl estepX ({ es with rs := rs }, xs)).1 (l.foldl estepX (es', xs)).1 ∨
       Dead E (os.foldl estepX ({ es with rs := rs }, xs)).1 (l.foldl estepX (es', xs)).1
   | [], l, c, c2, es, es', xs, hm, _, _, h => by
-    rw [matchOps] at hm
+    rw [matchOpsD] at hm
     split at hm
     · rename_i he
       cases Option.some.inj hm
@@ -1040,7 +1157,7 @@ theorem matchOps_sound {E : Env} : ∀ (os : List SOp) (l : List SOp) (c c2 : Ct
       exact ⟨[], .inl (h.setRs [])⟩
     · cases hm
   | o :: os, l, c, c2, es, es', xs, hm, ht, ht', h => by
-    rw [matchOps] at hm
+    rw [matchOpsD] at hm
     split at hm
     · rename_i x hx
       obtain ⟨used, hl, hs⟩ := matchOp_sound (xs := xs) h hx
@@ -1063,13 +1180,13 @@ theorem matchOps_sound {E : Env} : ∀ (os : List SOp) (l : List SOp) (c c2 : Ct
 /-- **A region and a copy of it that `checks` accepts.** Whatever the copy's replies, the region has replies with which
 it returns the same, its calls are the copy's under their own numbers and without the base, and its other queries are
 answered by the shifted heap if the copy's are by the heap. -/
-theorem checks_sound (E : Env) {s t : SemSrc} (hc : checks E.offset E.len s t = true) (a0 a1 f : BitVec 64)
+theorem checks_sound (E : Env) {s t : SemSrc} (hc : checksD E.dyn E.offset E.len s t = true) (a0 a1 f : BitVec 64)
     (cs : List (BitVec 64)) (hcs : cs.length = s.ncarry) (rs' : List Reply) :
     ∃ rs, (evalSrc s a0 a1 f cs rs).ret = (evalSrc t a0 a1 f (cs ++ [E.base]) rs').ret ∧
       (evalSrc s a0 a1 f cs rs).fuelOut = (evalSrc t a0 a1 f (cs ++ [E.base]) rs').fuelOut ∧
       (evalSrc s a0 a1 f cs rs).status = (evalSrc t a0 a1 f (cs ++ [E.base]) rs').status ∧
       LogRel E (evalSrc s a0 a1 f cs rs).log (evalSrc t a0 a1 f (cs ++ [E.base]) rs').log := by
-  simp only [checks, Bool.and_eq_true, beq_iff_eq] at hc
+  simp only [checksD, Bool.and_eq_true, beq_iff_eq] at hc
   obtain ⟨⟨⟨⟨⟨_, hcost⟩, _⟩, ht⟩, ht'⟩, hm⟩ := hc
   split at hm
   case h_2 => cases hm
@@ -1132,9 +1249,9 @@ theorem relocate_sound (b big : SemBook) (offset : Nat) (hrel : relocatable offs
     obtain ⟨s, hs, rfl⟩ := List.mem_map.mp (honly t htm (hid ▸ hreg.1) (hid ▸ hreg.2))
     have hc := List.all_eq_true.mp hrel s hs
     have hc' := hc
-    simp only [checks, Bool.and_eq_true, beq_iff_eq] at hc'
+    simp only [checks, checksD, Bool.and_eq_true, beq_iff_eq] at hc'
     obtain ⟨⟨⟨⟨⟨hrid, _⟩, hnc⟩, _⟩, _⟩, _⟩ := hc'
-    let E : Env := ⟨offset, b.srcs.length, hsize, heap, sponge, r.carry.getLastD 0#64, heven⟩
+    let E : Env := ⟨offset, b.srcs.length, hsize, heap, sponge, r.carry.getLastD 0#64, heven, []⟩
     have hlen : r.carry.length = s.ncarry + 1 := htc.trans hnc
     have hcs : r.carry.dropLast.length = s.ncarry := by rw [List.length_dropLast, hlen]; rfl
     obtain ⟨rs, g1, g2, g3, g4⟩ := checks_sound E hc r.arg0 r.arg1 r.fuelIn r.carry.dropLast hcs rs'
@@ -1145,10 +1262,12 @@ theorem relocate_sound (b big : SemBook) (offset : Nat) (hrel : relocatable offs
       rw [← htid, hrid, BitVec.ofNat_add, BitVec.add_comm, BitVec.add_sub_cancel]
     · intro x hx
       obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
-      obtain ⟨k1, k2, k3⟩ := g4.ok y (by rw [h4]; exact hy)
-      have := ih y hy ⟨k1, k2⟩ (by rw [k3]; exact heven)
-      rw [k3] at this
-      exact this
+      obtain ⟨k12, k3⟩ := g4.ok y (by rw [h4]; exact hy)
+      rcases k12 with ⟨k1, k2⟩ | ⟨_, _, hk, _⟩
+      · have := ih y hy ⟨k1, k2⟩ (by rw [k3]; exact heven)
+        rw [k3] at this
+        exact this
+      · simp [E] at hk
 
 /-- A call of the copy's first region with the base as its one carried word, as a book that holds the copy makes it:
 the record of region `0` over the heap from the base on. -/
@@ -1171,9 +1290,107 @@ theorem relocate_entry (b big : SemBook) (offset : Nat) (hrel : relocatable offs
   rw [e] at h
   exact h
 
+/-- **Zero-offset relocation with dynamic calls is sound** when every region of `big` whose carry count
+is `k + 1` for some `k ∈ dyn` lies inside the relocated slice `0 ..< b.srcs.length`. -/
+theorem relocate_zero_sound (dyn : List Nat) (b big : SemBook) (hrel : relocatableZero dyn b = true)
+    (honly : ∀ s ∈ big.srcs, s.regionId % 2 ^ 64 < b.srcs.length → s ∈ relocate 0 b)
+    (hdyn : ∀ s ∈ big.srcs, s.ncarry ∈ dyn.map (· + 1) → s.regionId % 2 ^ 64 < b.srcs.length)
+    (hsize : b.srcs.length < 2 ^ 64)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (r : SRec) (hder : BookSem big heap sponge r)
+    (hreg : r.region.toNat < b.srcs.length ∨ ∃ k ∈ dyn, r.carry.length = k + 1)
+    (heven : (r.carry.getLastD 0#64).getLsbD 0 = false) :
+    BookSem b (shifted heap (r.carry.getLastD 0#64)) sponge (unmoved 0 r) := by
+  induction hder with
+  | mk r calls hrun hcalls ih =>
+    obtain ⟨t, htm, htid, htc, rs', h1, h2, h3, h4, h5⟩ := hrun
+    have hid : r.region.toNat = t.regionId % 2 ^ 64 := by rw [← htid, BitVec.toNat_ofNat]
+    have hlt : t.regionId % 2 ^ 64 < b.srcs.length := by
+      rcases hreg with hlt | ⟨k, hk, hlen⟩
+      · exact hid ▸ hlt
+      · exact hdyn t htm (List.mem_map.mpr ⟨k, hk, hlen.symm.trans htc⟩)
+    obtain ⟨s, hs, rfl⟩ := List.mem_map.mp (honly t htm hlt)
+    have hc := List.all_eq_true.mp hrel s hs
+    have hc' := hc
+    simp only [checksD, Bool.and_eq_true, beq_iff_eq] at hc'
+    obtain ⟨⟨⟨⟨⟨hrid, _⟩, hnc⟩, _⟩, _⟩, _⟩ := hc'
+    let E : Env := ⟨0, b.srcs.length, by simpa using hsize, heap, sponge, r.carry.getLastD 0#64, heven, dyn⟩
+    have hlen : r.carry.length = s.ncarry + 1 := htc.trans hnc
+    have hcs : r.carry.dropLast.length = s.ncarry := by rw [List.length_dropLast, hlen]; rfl
+    obtain ⟨rs, g1, g2, g3, g4⟩ := checks_sound E hc r.arg0 r.arg1 r.fuelIn r.carry.dropLast hcs rs'
+    rw [show r.carry.dropLast ++ [E.base] = r.carry from (dropLast_getLastD hlen).symm] at g1 g2 g3 g4
+    refine .mk _ (calls.map (unmoved 0)) ⟨s, hs, ?_, hcs, rs, g1.trans h1, g2.trans h2, g3.trans h3,
+      by rw [← h4]; exact g4.recs, g4.reply h5⟩ ?_
+    · show BitVec.ofNat 64 s.regionId = r.region - 0#64
+      rw [← htid, hrid, Nat.zero_add, BitVec.sub_zero]
+    · intro x hx
+      obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+      obtain ⟨k12, k3⟩ := g4.ok y (by rw [h4]; exact hy)
+      have hregY : y.region.toNat < b.srcs.length ∨ ∃ k ∈ dyn, y.carry.length = k + 1 := by
+        rcases k12 with ⟨_, k2⟩ | ⟨_, k, hk, hlenY⟩
+        · exact .inl (by simpa [E] using k2)
+        · exact .inr ⟨k, hk, hlenY⟩
+      have := ih y hy hregY (by rw [k3]; exact heven)
+      rw [k3] at this
+      exact this
+
+/-- Zero-offset entry call with dynamic calls in `dyn`. -/
+theorem relocate_zero_entry (dyn : List Nat) (b big : SemBook) (hrel : relocatableZero dyn b = true)
+    (honly : ∀ s ∈ big.srcs, s.regionId % 2 ^ 64 < b.srcs.length → s ∈ relocate 0 b)
+    (hdyn : ∀ s ∈ big.srcs, s.ncarry ∈ dyn.map (· + 1) → s.regionId % 2 ^ 64 < b.srcs.length)
+    (hsize : b.srcs.length < 2 ^ 64) (hne : b.srcs ≠ [])
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (a0 a1 f ret fuel status base : BitVec 64)
+    (hder : BookSem big heap sponge ⟨0#64, a0, a1, f, ret, fuel, status, [base]⟩)
+    (heven : base.getLsbD 0 = false) :
+    BookSem b (shifted heap base) sponge ⟨0#64, a0, a1, f, ret, fuel, status, []⟩ := by
+  have hpos := List.length_pos_iff.mpr hne
+  have h := relocate_zero_sound dyn b big hrel honly hdyn hsize heap sponge _ hder (.inl (by simpa using hpos)) heven
+  have e : unmoved 0 ⟨0#64, a0, a1, f, ret, fuel, status, [base]⟩ =
+      ⟨0#64, a0, a1, f, ret, fuel, status, []⟩ := by simp [unmoved]
+  rw [e] at h
+  exact h
+
+theorem checksD_region_eq (dyn : List Nat) (offset len : Nat) (s : SemSrc) :
+    checksD dyn offset len s (region offset s) = checksD dyn offset len s (regionRaw offset s) := by
+  unfold region regionRaw SP.regionC checksD
+  dsimp only
+  split <;> rfl
+
+/-- Zero-offset relocatability with dynamic calls in `dyn`, avoiding `SemReg.runX` on the copies. -/
+def relocatableZeroRaw (dyn : List Nat) (b : SemBook) : Bool :=
+  b.srcs.all fun s => checksD dyn 0 b.srcs.length s (regionRaw 0 s)
+
+theorem relocatableZero_eq_raw (dyn : List Nat) (b : SemBook) :
+    relocatableZero dyn b = relocatableZeroRaw dyn b :=
+  List.all_congr rfl fun s => checksD_region_eq dyn 0 b.srcs.length s
+
+/-- Raw `SemSrc` of an `SP` program without running `SemReg.runX` to compute `slotBase`. -/
+def spRaw (rid : Nat) (name : String) (cost ncarry : Nat) (p : SP Nat) : SemSrc :=
+  let r := p.run { nvals := 2 + ncarry, nexts := 0, ops := [] }
+  { regionId := rid, name, cost, ops := r.2.ops.reverse, ret := r.1, slotBase := 0, ncarry }
+
+/-- Two `SemSrc` values agree on every field read by `checksD` and `regionRaw` (all but `name` and `slotBase`). -/
+def SameBody (s t : SemSrc) : Prop :=
+  s.regionId = t.regionId ∧ s.cost = t.cost ∧ s.ncarry = t.ncarry ∧ s.ops = t.ops ∧ s.ret = t.ret
+
+theorem sp_regionC_sameBody (rid : Nat) (name : String) (cost ncarry : Nat) (p : SP Nat) :
+    SameBody (SP.regionC rid name cost ncarry p) (spRaw rid name cost ncarry p) := by
+  unfold SP.regionC spRaw SameBody; dsimp only; split <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+theorem checksD_regionRaw_congr (dyn : List Nat) (offset len : Nat) {s t : SemSrc} (h : SameBody s t) :
+    checksD dyn offset len s (regionRaw offset s) = checksD dyn offset len t (regionRaw offset t) := by
+  obtain ⟨hrid, hcost, hnc, hops, hret⟩ := h
+  have hp := regionProg_congr (offset := offset) hnc hops hret
+  unfold checksD regionRaw
+  dsimp only
+  rw [hrid, hcost, hnc, hops, hret, hp]
+
 #assert_std_axioms LogRel.snoc even_xor add_sub_cancel' cell_shift v_old v_new v_push Inv.ext bindIds_get Inv.bind
-  Inv.skip Inv.learn Inv.setRs Inv.id Inv.all Inv.runs pure_sound field_sound ask_sound QRel.same callee_ok call_sound
-  strip_eq plain_sound locate_sound Step.after Step.learn sum_sound alloc_sound matchOp_sound quiet_step quiet_run
-  tame_of_quiet tame_append matchOps_sound checks_sound dropLast_getLastD relocate_sound relocate_entry
+  Inv.skip Inv.learn Inv.setRs Inv.id Inv.all Inv.runs pure_sound field_sound ask_sound QRel.same callee_ok
+  callee_ok_dyn call_sound call_sound_dyn strip_eq plain_sound locate_sound Step.after Step.learn sum_sound
+  alloc_sound matchOp_sound quiet_step quiet_run tame_of_quiet tame_append matchOps_sound checks_sound
+  dropLast_getLastD relocate_sound relocate_entry relocate_zero_sound relocate_zero_entry
+  checksD_region_eq relocatableZero_eq_raw sp_regionC_sameBody checksD_regionRaw_congr
 
 end PanZk.Zkvm.FpPcsLink
