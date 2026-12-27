@@ -30,7 +30,7 @@ use super::{
 };
 use crate::again::After;
 use crate::anchor::{SealWire, SeatQAxSigner, batch_seal, sign_anchor_ed25519_once};
-use crate::book::{PublicPart, assemble};
+use crate::book::{Admission, PublicPart, assemble};
 use crate::config::{RoleConfig, load_secret_32};
 use crate::durable::forget;
 use crate::handover::{self, Above, Closed};
@@ -132,6 +132,19 @@ pub(super) struct Seat {
 
 /// The slots after which a round is an old one. Whoever votes in one may just be back, from a stop or from the other side of a cut.
 const OLD: u64 = 32;
+
+/// Only a ready batch can take a prevote. A member that missed a certificate asks for it before the next proposal of this batch.
+#[derive(Debug)]
+#[must_use]
+enum VoteCheck {
+    Ready,
+    Missing(Vec<Admission>),
+}
+
+fn fetch_admissions(from: PeerId, lacks: &[Admission]) -> Effects {
+    let ask = |(f, k): &Admission| WireMsg::FetchAdmission { floor_hex: hex::encode(f), circuit_hex: hex::encode(k) };
+    lacks.iter().map(ask).flat_map(|m| [send(from, m.clone()), super::to_all(super::BroadcastTarget::AllCommittee, m)]).collect()
+}
 
 /// A block that somebody asks for votes for.
 struct Call {
@@ -687,8 +700,10 @@ impl Seat {
         let held = all.into_iter().find(|x| x.round == round && ready(x) && above(x));
         let x = held.ok_or("a call")?;
         // It votes for none that it would not open.
-        if let Err(e) = self.may_take(c, number, &public) {
-            return Ok(vec![super::alert("batch_not_voted", format!("this member does not vote for the block of number {number}: {e}"))]);
+        match self.may_take(c, number, &public) {
+            Ok(VoteCheck::Ready) => {}
+            Ok(VoteCheck::Missing(lacks)) => return Ok(fetch_admissions(c.maker(c.now_ms / c.retry_ms()), &lacks)),
+            Err(e) => return Ok(vec![super::alert("batch_not_voted", format!("this member does not vote for the block of number {number}: {e}"))]),
         }
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(number);
@@ -898,7 +913,9 @@ impl Seat {
         if PublicPart::digest(public) != batch.public {
             return Err("not the public part that the batch names".into());
         }
-        self.may_take(c, lane.seq, public)?;
+        if let VoteCheck::Missing(lacks) = self.may_take(c, lane.seq, public)? {
+            return Ok(fetch_admissions(from, &lacks));
+        }
         let polka = polka.map(|p| decode_blind_cert(&unhex("a certificate", p)?).ok_or("not a certificate".to_string())).transpose()?;
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(lane.seq);
@@ -917,7 +934,7 @@ impl Seat {
     ///
     /// What the members listed for the batch ([`crate::inclusion`]) is not asked here. One sequencer proposes one batch a number, so a vote that waited for a list which that sequencer got late
     /// would stop the ledger for good; the lists bind when a refused proposal can be replaced.
-    fn may_take(&mut self, c: &mut Common, seq: u64, public: &[u8]) -> Result<(), String> {
+    fn may_take(&mut self, c: &mut Common, seq: u64, public: &[u8]) -> Result<VoteCheck, String> {
         c.knows_newest();
         let (of, p) = sealed_of(&c.env, c.tickets.as_deref(), seq, public)?;
         if let Some(o) = of.orders.iter().find(|o| self.said.flow_opened.contains(*o)) {
@@ -943,14 +960,25 @@ impl Seat {
         }
         c.know_draw(seq);
         let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq)).cloned();
-        // Whether the batch can be made at all is its maker's to see, which proposes none that it could not prove. What this member refuses is a set with an order that the state does not hold.
-        if let Some(Ok(unopened)) = pre.as_deref().filter(|_| !p.flow_items.is_empty()).map(|pre| assemble(&mut c.env, pre, &p, &[], false)) {
+        if let Some(pre) = pre.as_deref().filter(|_| !p.flow_items.is_empty()) {
+            // Only a completed run tells us which orders wait. A payment may need a certificate this member missed.
+            // Ask now so a repeated proposal can pass. Certification only starts after a quorum has voted.
+            let run = assemble(&mut c.env, pre, &p, &[], false);
+            if run.is_err() && p.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) {
+                let lacks = c.env.lacks(&pre.admitted)?;
+                if !lacks.is_empty() {
+                    checked::none_waits()?;
+                    return Ok(VoteCheck::Missing(lacks));
+                }
+            }
+            let unopened = run?;
             let waits = |i: &u32| unopened.results.get(*i as usize).is_some_and(|r| r.as_ref().is_ok_and(|v| v["waits"] == true));
             if let Some(i) = p.flow_items.iter().find(|i| !waits(i)) {
                 return Err(format!("item {i} is summed, and the state before batch {seq} does not take it as an order that waits"));
             }
         }
-        checked::none_waits()
+        checked::none_waits()?;
+        Ok(VoteCheck::Ready)
     }
 
     fn polka(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, cert: &str) -> Result<Effects, String> {
@@ -1223,8 +1251,7 @@ impl Seat {
         // It judges no payment of a treasury whose certificate it lacks. The others have it.
         let lacks = c.env.lacks(&pre.admitted)?;
         if !lacks.is_empty() {
-            let ask = |(f, k): &crate::book::Admission| WireMsg::FetchAdmission { floor_hex: hex::encode(f), circuit_hex: hex::encode(k) };
-            return Ok(lacks.iter().map(ask).flat_map(|m| [send(from, m.clone()), super::to_all(super::BroadcastTarget::AllCommittee, m)]).collect());
+            return Ok(fetch_admissions(from, &lacks));
         }
         let public = how.public_hex.as_slice();
         let digest = PublicPart::locked(public)?;
@@ -1530,7 +1557,7 @@ mod tests {
         seat.list_action(&node.common, action.clone()).unwrap();
         assert_eq!(seat.given.list(&seat.key, instance, 0, 0).unwrap().0.log_seq, 1);
         let public = PublicPart { items: vec![action.into()], ..PublicPart::default() };
-        seat.may_take(&mut node.common, 1, &public.inputs()).unwrap();
+        assert!(matches!(seat.may_take(&mut node.common, 1, &public.inputs()).unwrap(), VoteCheck::Ready));
         // The batch that this member would vote for was never certified. The next list must still ask for its action.
         assert_eq!(seat.given.list(&seat.key, instance, 0, 1).unwrap().1.len(), 1);
         seat.given.has(&public.items);

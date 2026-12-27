@@ -389,6 +389,60 @@ impl Sim {
     }
 }
 
+/// A member with the prefix can tell that the orders wait only if the unopened batch runs.
+/// One that missed the prefix still reads the same proposal and can vote for it.
+#[test]
+fn a_flow_vote_checks_the_unopened_batch_where_the_prefix_is_known() {
+    use solana_squared_node::book::assemble;
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 61, 0, None);
+    let (here, late) = (PeerId::Committee(0), PeerId::Committee(3));
+    s.down(late, false);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let maker = s.sequencer().unwrap();
+    let (buy, _) = buyer.offer(maker, FlowSide::Buy, SOL, 80);
+    let (sell, _) = seller.offer(maker, FlowSide::Sell, 200_000_000, 50);
+    let pre = maker.head().unwrap();
+    let seq = pre.seq;
+    let good = part(pre.tip.slot + 1, vec![bare(&buy), bare(&sell)], 2, vec![]);
+    let old = PublicPart { slot: pre.tip.slot, ..good.clone() };
+    let mut env = Env::new(&c.manifest, None, s.dir.path()).unwrap();
+    let made = assemble(&mut env, pre, &good, &[], false).unwrap();
+    assert_eq!(made.results.len(), 2);
+    assert!(made.results.iter().all(|r| r.as_ref().unwrap()["waits"] == true));
+    solana_squared_node::inputs::sealed_of(&env, None, seq, &old.to_bytes()).unwrap();
+    assert_eq!(assemble(&mut env, pre, &old, &[], false).err().unwrap(), "a batch in a slot that is over");
+
+    // Assembly alone is insufficient. The second order still has its admission proof but has expired.
+    let mut expired = good.clone();
+    let MempoolAction::FlowCurveOrder { until, .. } = &mut expired.items[1].action else { unreachable!() };
+    *until = 0;
+    let made = assemble(&mut env, pre, &expired, &[], false).unwrap();
+    assert_eq!(made.results[0].as_ref().unwrap()["waits"], true);
+    assert_eq!(made.results[1].as_ref().unwrap_err(), "an offer past its last slot");
+
+    // Finish the faucet batch, but let nobody take this round's vote before the proposals below.
+    s.cuts.push(Box::new(|_, _, m| matches!(m, WireMsg::ProposeBlind { .. })));
+    s.until("the member has the prefix", 30_000, |s| s.nodes[&here].as_ref().unwrap().status()["state_seq"] == seq);
+    s.down(SEQ, false);
+    let (before, _) = s.last_lock();
+    assert_eq!(before.lane.seq + 1, seq);
+    let (bad, proposal) = s.batch_on(&before, seq, &old, true);
+    assert!(s.votes_for(&[0], &bad, Phase::Prevote, &proposal, 3_000).is_empty(), "a vote despite failed assembly");
+
+    let (bad, proposal) = s.batch_on(&before, seq, &expired, true);
+    assert!(s.votes_for(&[0], &bad, Phase::Prevote, &proposal, 3_000).is_empty(), "a vote for a nonwaiting order");
+
+    // The refusal spent no vote. The fourth member has the lock before, but missed the notes it made.
+    s.up(late);
+    s.last_lock();
+    let (batch, proposal) = s.batch_on(&before, seq, &good, true);
+    let votes = s.votes_for(&[0, 3], &batch, Phase::Prevote, &proposal, 3_000);
+    assert_eq!(votes.iter().map(|v| v.signed.member).collect::<BTreeSet<_>>(), BTreeSet::from([0, 3]));
+    assert!(s.nodes[&late].as_ref().unwrap().status()["state_seq"].as_u64().unwrap() < seq);
+    assert!(s.audit.shares.is_empty());
+}
+
 /// Somebody wants to read one order. It has a batch with two orders locked, shows the members the lock without the batch's public part, so that they give nothing yet, and has a second batch locked
 /// on it whose sum has those two and one more. No member gives a share of both sums: their difference is the order. And once a member gave for a sum, it votes for no batch that has an order of it.
 #[test]
