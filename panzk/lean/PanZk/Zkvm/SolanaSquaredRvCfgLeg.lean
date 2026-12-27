@@ -3,6 +3,7 @@ import PanZk.Zkvm.SolanaSquaredMosaicLeg
 import PanZk.Zkvm.SolanaSquaredBook.Sound
 import Dsig.Compiler.SlabKeccak
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # Registered `RVCFGK01` RV64IMC guest programs as ClosingBook children
@@ -260,7 +261,176 @@ theorem aligned_range_disjoint_iff {addr lo hiLast : Word}
       exact h (lo.toNat - addr.toNat) hd
         ⟨by rw [hi_add _ hd]; omega, by rw [hi_add _ hd]; omega⟩
 
-#assert_std_axioms merkle_mem aligned_range_disjoint_iff
+/-- Length of `padLeaves d leaves` is always `2 ^ d` when `leaves.length ≤ 2 ^ d`. -/
+private theorem padLeaves_length (d : Nat) (leaves : List Dg) :
+    (padLeaves d leaves).length = 2 ^ d := by
+  unfold padLeaves
+  simp only [List.length_append, List.length_take, List.length_replicate]
+  omega
+
+/-- **In-bounds collision-free Merkle inclusion**: when `idx < leaves.length ≤ 2 ^ d`, a valid
+Merkle opening of `leaf` against `buildRoot H d leaves` proves `leaf = leaves[idx]` directly,
+structurally excluding all padded `Dg.zero` slots. -/
+theorem merkle_mem_in_bounds {H : Comp} {Q : Asked} (nb : ¬ Book.Broken H Q)
+    (d : Nat) (leaves : List Dg) (hle : leaves.length ≤ 2 ^ d)
+    (htree : TreeIn H Q d (padLeaves d leaves))
+    (leaf : Dg) (idx : Nat) (hidx : idx < leaves.length)
+    (sibs : List Dg) (hs : sibs.length = d)
+    (hp : PathIn H Q leaf idx sibs)
+    (heq : climbPath H leaf idx sibs = buildRoot H d leaves) :
+    leaf = leaves[idx]'hidx := by
+  have hm := merkle_mem nb d (padLeaves d leaves) (padLeaves_length d leaves) htree leaf idx sibs hs hp heq
+  have hlt : idx < 2 ^ d := Nat.lt_of_lt_of_le hidx hle
+  have hmod : idx % 2 ^ d = idx := Nat.mod_eq_of_lt hlt
+  have htake : (leaves.take (2 ^ d)).length = leaves.length := by
+    simp only [List.length_take]; omega
+  rw [hm]
+  simp only [hmod, padLeaves]
+  rw [List.getElem_append_left (by omega)]
+  exact List.getElem_take
+
+private theorem foldLayer_set (H : Comp) :
+    ∀ (l : List Dg) (idx : Nat) (x : Dg) (h : 2 * (idx / 2) + 1 < l.length),
+      foldLayer H (l.set idx x) =
+        (foldLayer H l).set (idx / 2)
+          (if idx % 2 = 1
+           then H (l[2 * (idx / 2)]'(by omega)) x
+           else H x (l[2 * (idx / 2) + 1]'h))
+  | a :: b :: rest, 0, x, _ => by simp [foldLayer]
+  | a :: b :: rest, 1, x, _ => by simp [foldLayer]
+  | a :: b :: rest, idx + 2, x, h => by
+    have hdiv : (idx + 2) / 2 = idx / 2 + 1 := by omega
+    have hmod : (idx + 2) % 2 = idx % 2 := by omega
+    have h2 : 2 * (idx / 2) + 1 < rest.length := by simp only [List.length_cons] at h; omega
+    simp only [List.set_cons_succ, foldLayer, hdiv, hmod]
+    rw [foldLayer_set H rest idx x h2]
+    have hidx0 : 2 * (idx / 2 + 1) = (2 * (idx / 2)) + 2 := by omega
+    split <;> simp [hidx0]
+  | [], _, _, h => by simp at h
+  | [_], _, _, h => by simp at h
+
+/-- **Collision-free sparse Merkle single-slot update soundness**:
+under `¬ Book.Broken H Q`, if `(old, idx, sibs)` opens against `merkleRoot H d l` (`l.length = 2 ^ d`,
+`idx < 2 ^ d`), then climbing `new` with the **same** `sibs` and `idx` yields the exact root
+`merkleRoot H d (l.set idx new)` — updating slot `idx` and leaving every other slot `k ≠ idx`
+unchanged. -/
+theorem merkle_update_slot {H : Comp} {Q : Asked} (nb : ¬ Book.Broken H Q) :
+    ∀ (d : Nat) (l : List Dg) (_hlen : l.length = 2 ^ d) (_htree : TreeIn H Q d l)
+      (old new : Dg) (idx : Nat) (_hidx : idx < 2 ^ d)
+      (sibs : List Dg) (_hs : sibs.length = d),
+      PathIn H Q old idx sibs →
+      climbPath H old idx sibs = merkleRoot H d l →
+      climbPath H new idx sibs = merkleRoot H d (l.set idx new)
+  | 0, l, hlen, _, _, new, idx, hidx, [], _, _, _ => by
+    cases l with
+    | nil => simp at hlen
+    | cons x xs =>
+      have h0 : idx = 0 := by simp at hidx; exact hidx
+      subst h0
+      rfl
+  | d + 1, l, hlen, htree, old, new, idx, hidx, s :: rest, hs, hp, heq => by
+    have hlen' : (foldLayer H l).length = 2 ^ d := by
+      rw [length_foldLayer, hlen, Nat.pow_succ]; omega
+    let oldParent := if idx % 2 = 1 then H s old else H old s
+    let newParent := if idx % 2 = 1 then H s new else H new s
+    have hnext_path : PathIn H Q oldParent (idx / 2) rest := by
+      unfold PathIn at hp
+      by_cases hb : idx % 2 = 1
+      · simp only [hb, ↓reduceIte] at hp; simpa [oldParent, hb] using hp.2
+      · simp only [hb, ↓reduceIte] at hp; simpa [oldParent, hb] using hp.2
+    have hdiv_lt : idx / 2 < 2 ^ d := by rw [Nat.pow_succ] at hidx; omega
+    have hparent_eq : oldParent = (foldLayer H l)[idx / 2]'(by rw [hlen']; exact hdiv_lt) := by
+      have hm := merkle_mem nb d (foldLayer H l) hlen' htree.2 oldParent (idx / 2) rest
+        (by simp only [List.length_cons] at hs; omega) hnext_path (by simpa [climbPath, merkleRoot, oldParent] using heq)
+      simpa [Nat.mod_eq_of_lt hdiv_lt] using hm
+    have h2k : 2 * (idx / 2) + 1 < l.length := by rw [hlen, Nat.pow_succ]; omega
+    rw [foldLayer_getElem H l (idx / 2) h2k] at hparent_eq
+    have hq_tree : Q (l[2 * (idx / 2)]'(by omega)) (l[2 * (idx / 2) + 1]'h2k) :=
+      layerIn_getElem l htree.1 (idx / 2) h2k
+    have hnew_eq : newParent =
+        (if idx % 2 = 1
+         then H (l[2 * (idx / 2)]'(by omega)) new
+         else H new (l[2 * (idx / 2) + 1]'h2k)) := by
+      unfold PathIn at hp
+      by_cases hb : idx % 2 = 1
+      · simp only [hb, ↓reduceIte] at hp
+        simp only [oldParent, newParent, hb, ↓reduceIte] at hparent_eq ⊢
+        have hcol : (s, old) = (l[2 * (idx / 2)]'(by omega), l[2 * (idx / 2) + 1]'h2k) :=
+          Classical.byContradiction fun hne =>
+            nb (.inl ⟨s, old, l[2 * (idx / 2)]'(by omega), l[2 * (idx / 2) + 1]'h2k, hp.1, hq_tree, hne, hparent_eq⟩)
+        rw [(Prod.mk.inj hcol).1]
+      · simp only [hb, ↓reduceIte] at hp
+        simp only [oldParent, newParent, hb, ↓reduceIte] at hparent_eq ⊢
+        have hcol : (old, s) = (l[2 * (idx / 2)]'(by omega), l[2 * (idx / 2) + 1]'h2k) :=
+          Classical.byContradiction fun hne =>
+            nb (.inl ⟨old, s, l[2 * (idx / 2)]'(by omega), l[2 * (idx / 2) + 1]'h2k, hp.1, hq_tree, hne, hparent_eq⟩)
+        rw [(Prod.mk.inj hcol).2]
+    have ih := merkle_update_slot nb d (foldLayer H l) hlen' htree.2 oldParent newParent
+      (idx / 2) hdiv_lt rest (by simp only [List.length_cons] at hs; omega) hnext_path
+      (by simpa [climbPath, merkleRoot, oldParent] using heq)
+    simpa [climbPath, merkleRoot, newParent, foldLayer_set H l idx new h2k, ← hnew_eq] using ih
+
+/-- Non-wrapping inclusive upper bound for 8-byte aligned writable data segments:
+whenever `vaddr + dsize ≤ 2 ^ 64` and `dsize > 0`, `lo = (vaddr / 8) * 8` and
+`hi = ((vaddr + dsize + 7) / 8) * 8` satisfy `hi ≤ 2 ^ 64` and `hiLast = hi - 8 < 2 ^ 64`,
+and for every 8-byte aligned `addr : Word`, the non-wrapping `Word` check `lo ≤ addr ≤ hiLast`
+is exact for `lo ≤ addr.toNat < hi` (even when `hi = 2 ^ 64`, where `BitVec.ofNat 64 hi` wraps to `0`). -/
+theorem aligned_writable_range_iff {vaddr dsize : Nat} (hpos : 0 < dsize)
+    (hfit : vaddr + dsize ≤ 2 ^ 64) {addr : Word} (hal : addr &&& 7#64 = 0#64) :
+    let lo := (vaddr / 8) * 8
+    let hi := ((vaddr + dsize + 7) / 8) * 8
+    let hiLast := hi - 8
+    lo ≤ hiLast ∧ hiLast < 2 ^ 64 ∧
+      ((BitVec.ofNat 64 lo).toNat ≤ addr.toNat ∧ addr.toNat ≤ (BitVec.ofNat 64 hiLast).toNat ↔
+        lo ≤ addr.toNat ∧ addr.toNat < hi) := by
+  have hmod : addr.toNat % 8 = 0 := by
+    have := congrArg BitVec.toNat hal
+    rw [BitVec.toNat_and, show (7#64 : Word).toNat = 2 ^ 3 - 1 from rfl,
+      Nat.and_two_pow_sub_one_eq_mod] at this
+    simpa using this
+  dsimp only
+  have hlo : (vaddr / 8) * 8 < 2 ^ 64 := by omega
+  have hhi : ((vaddr + dsize + 7) / 8) * 8 ≤ 2 ^ 64 := by omega
+  have hge8 : 8 ≤ ((vaddr + dsize + 7) / 8) * 8 := by omega
+  have hlo_le : (vaddr / 8) * 8 ≤ ((vaddr + dsize + 7) / 8) * 8 - 8 := by omega
+  have hlast_lt : ((vaddr + dsize + 7) / 8) * 8 - 8 < 2 ^ 64 := by omega
+  refine ⟨hlo_le, hlast_lt, ?_⟩
+  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlo, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlast_lt]
+  omega
+
+/-- Negative tooth: exclusive `BitVec.ofNat 64 hi` wraps to `0` for a segment reaching `2 ^ 64`,
+falsely excluding its last aligned cell `2 ^ 64 - 8`, while inclusive `hiLast = hi - 8` accepts it. -/
+#tooth tooth_writable_hi_wraps_at_top :
+    let vaddr := 2 ^ 64 - 8
+    let dsize := 8
+    let lo := (vaddr / 8) * 8
+    let hi := ((vaddr + dsize + 7) / 8) * 8
+    let addr : Word := BitVec.ofNat 64 vaddr
+    ¬ (addr.toNat < (BitVec.ofNat 64 hi).toNat) ∧
+      ((BitVec.ofNat 64 lo).toNat ≤ addr.toNat ∧ addr.toNat ≤ (BitVec.ofNat 64 (hi - 8)).toNat) := by
+  decide
+
+/-- Negative tooth: out-of-bounds indices in `padLeaves d leaves` hold `Dg.zero`, showing why
+`rstepProg` and `memSortedProg` enforce `idx < leaves.size` structurally. -/
+#tooth tooth_padded_merkle_slot_is_zero :
+    ∀ (d : Nat) (leaves : List Dg) (idx : Nat),
+      leaves.length ≤ idx → (hlt : idx < 2 ^ d) →
+      (padLeaves d leaves)[idx]'(by rw [padLeaves_length]; exact hlt) = Dg.zero := by
+  intro d leaves idx hge hlt
+  have htake : (leaves.take (2 ^ d)).length = leaves.length := by
+    simp only [List.length_take]; omega
+  simp only [padLeaves]
+  rw [List.getElem_append_right (by omega)]
+  simp
+
+#assert_std_axioms
+  merkle_mem
+  merkle_mem_in_bounds
+  merkle_update_slot
+  aligned_range_disjoint_iff
+  aligned_writable_range_iff
+  tooth_writable_hi_wraps_at_top
+  tooth_padded_merkle_slot_is_zero
 
 /-! ## `RVCFGK01` key parsing (mirrors `RvLift.Cfg.Wire` and `dsig_slab::rv_cfg`) -/
 
@@ -356,7 +526,7 @@ private def writableDataTable (segs : List SegImage) : List (Word × Word) × Ar
     if s.flags &&& 2 != 0 && s.data.size > 0 then
       let lo := (s.vaddr.toNat / 8) * 8
       let hi := ((s.vaddr.toNat + s.data.size + 7) / 8) * 8
-      ranges := ranges.push (BitVec.ofNat 64 lo, BitVec.ofNat 64 hi)
+      ranges := ranges.push (BitVec.ofNat 64 lo, BitVec.ofNat 64 (hi - 8))
       let mut a := lo
       while a < hi do
         cells := cells.push (BitVec.ofNat 64 a, imageCell segs a)
@@ -539,7 +709,7 @@ private def memPermProg : SemM Wire := do
 /-! ## Region 3: Sorted memory consistency & `portKey` + initial image check -/
 
 private def memSortedProg (roRanges dataRanges : List (Word × Word))
-    (dData : Nat) (dataRoot : Dg) : SemM Wire := do
+    (dataCount dData : Nat) (dataRoot : Dg) : SemM Wire := do
   let j ← arg0W
   let numOps ← arg1W
   let sortedPtr ← carryInW 0
@@ -581,10 +751,10 @@ private def memSortedProg (roRanges dataRanges : List (Word × Word))
     whenW freshAddr (requireEqW rd zero)
   else
     let mut inData ← eqW zero one  -- false mask
-    for (lo, hi) in dataRanges do
+    for (lo, hiLast) in dataRanges do
       let geLo ← leW (← constW lo) addr
-      let ltHi ← ltW addr (← constW hi)
-      let inR ← geLo &&w ltHi
+      let leHi ← leW addr (← constW hiLast)
+      let inR ← geLo &&w leHi
       inData ← inData ||w inR
     let needZero ← freshAddr &&w (← ~w inData)
     whenW needZero (requireEqW rd zero)
@@ -594,6 +764,7 @@ private def memSortedProg (roRanges dataRanges : List (Word × Word))
       let (offLo, _) ← ProofFission.Book.mulW j proofStride
       let pHdr ← memProofPtr +w offLo
       let (idx, _) ← consReadW pHdr.toConsPtr
+      requireLtW idx (← constW (BitVec.ofNat 64 dataCount))
       let pSibs ← addKW pHdr 1#64
       let leaf ← hashD ⟨one, addr, rd, zero⟩ ⟨← constW dataLeafTag, zero, zero, zero⟩
       let rD ← constD dataRoot
@@ -646,6 +817,7 @@ private def rstepProg (pk : ParsedKey) (dText dRom : Nat) (textRoot romRoot : Dg
           requireEqW (w tag) one
           let pHdr ← addKW auxPtr (BitVec.ofNat 64 curAux)
           let (idx, _) ← consReadW pHdr.toConsPtr
+          requireLtW idx (← constW (BitVec.ofNat 64 pk.text.size))
           let pSibs ← addKW pHdr 1#64
           let h1 ← hashD ⟨one, w pc, w op, w rd⟩ ⟨w rs1, w rs2, w imm, w len⟩
           let leaf ← hashD h1 ⟨tTagW, zero, zero, zero⟩
@@ -669,6 +841,7 @@ private def rstepProg (pk : ParsedKey) (dText dRom : Nat) (textRoot romRoot : Dg
           requireEqW (w tag) one
           let pHdr ← addKW auxPtr (BitVec.ofNat 64 curAux)
           let (idx, _) ← consReadW pHdr.toConsPtr
+          requireLtW idx (← constW (BitVec.ofNat 64 pk.rom.size))
           let pSibs ← addKW pHdr 1#64
           let leaf ← hashD ⟨one, w addr, w rd, zero⟩ ⟨rTagW, zero, zero, zero⟩
           let _ ← callW mId pSibs dRomW (leaf.wires ++ [idx] ++ rRootW.wires)
@@ -858,7 +1031,7 @@ def buildBook (pk : ParsedKey) (states : Nat) (asset : Option UInt64) : SemBook 
       SemM.regionC entryId     "rvcfg_entry"      1 8 (entryProg pk states asset),
       SemM.regionC frameLoopId "rvcfg_frame_loop" 1 7 frameLoopProg,
       SemM.regionC memPermId   "rvcfg_mem_perm"   1 3 memPermProg,
-      SemM.regionC memSortedId "rvcfg_mem_sorted" 1 6 (memSortedProg roRanges dataRanges dData dataRoot),
+      SemM.regionC memSortedId "rvcfg_mem_sorted" 1 6 (memSortedProg roRanges dataRanges dataCells.size dData dataRoot),
       SemM.regionC merkleId    "rvcfg_merkle"     1 9 merkleProg,
       SemM.regionC rstepId     "rvcfg_rstep"      1 6 (rstepProg pk dText dRom textRoot romRoot)
     ]
