@@ -245,17 +245,17 @@ pub struct CollectionLeg {
 }
 
 /// What the proof of a mint is bound to: whoever takes the proof takes the piece to the same holder.
-fn mint_binding(key: &CollectionKey, account: &Key, record: &Record, envelope: &Envelope) -> Digest {
+pub(super) fn mint_binding(key: &CollectionKey, account: &Key, record: &Record, envelope: &Envelope) -> Digest {
     digest50(b"solana-squared.collection.mint/v1", &[&key.digest(), account, &record.leaf(), &envelope.digest()])
 }
 
-fn move_binding(key: &CollectionKey, account: &Key, tx: &Digest, number: u64, records: [&Record; 2], envelope: &Envelope) -> Digest {
+pub(super) fn move_binding(key: &CollectionKey, account: &Key, tx: &Digest, number: u64, records: [&Record; 2], envelope: &Envelope) -> Digest {
     let [a, b] = records.map(Record::leaf);
     digest50(b"solana-squared.collection.move/v1", &[&key.digest(), account, tx, &number.to_le_bytes(), &a, &b, &envelope.digest()])
 }
 
 /// The record of the piece whose program wrote `written`, and its process.
-fn minted(kind: u8, written: &[u8; WRITTEN], shown: bool, holder: Digest) -> (Record, Digest) {
+pub(super) fn minted(kind: u8, written: &[u8; WRITTEN], shown: bool, holder: Digest) -> (Record, Digest) {
     let d = |k: usize| -> Digest { written[50 * k..50 * (k + 1)].try_into().expect("50 bytes") };
     (Record { kind, art: d(0), traits: d(2), cipher: d(3), content: d(4), shown, holder, moves: 0 }, d(1))
 }
@@ -361,7 +361,7 @@ pub fn level(n: u8) -> Result<BinZkProfile, String> {
     }
 }
 
-fn moved(before: &Record, holder: Digest) -> Result<Record, String> {
+pub(super) fn moved(before: &Record, holder: Digest) -> Result<Record, String> {
     Ok(Record { holder, moves: before.moves.checked_add(1).ok_or("a piece that moved too often")?, ..*before })
 }
 

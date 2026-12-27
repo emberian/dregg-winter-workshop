@@ -19,6 +19,9 @@
 //! **Who sees what.** The proofs taken here hide nothing. Whoever makes this proof has them whole, with what their makers wrote in them; so a leg
 //! that is to stay hidden from the maker of the batch is none of these, and is left. Whoever receives a [`ClosingZk`] sees its statement.
 
+#[path = "studio.rs"]
+pub mod studio;
+
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
