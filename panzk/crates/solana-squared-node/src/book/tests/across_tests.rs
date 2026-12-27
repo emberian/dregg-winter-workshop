@@ -116,7 +116,8 @@ fn mosaic_venues_settle_in_one_node_proof() {
     let dir = tempfile::tempdir().unwrap();
     let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
     let options = KeygenOptions { execution, pool: false, max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
-    let mut m = generate_cluster_configs(&options).unwrap().manifest;
+    let generated = generate_cluster_configs(&options).unwrap();
+    let mut m = generated.manifest;
     let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { unreachable!() };
     let room = room.clone();
     assert_eq!(crate::l1::room_name(&room), mosaic::ROOM);
@@ -168,7 +169,7 @@ fn mosaic_venues_settle_in_one_node_proof() {
     m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
     let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
     let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
-    t.batch(&[payers[0], payers[1], wallet, bounty_at].map(|k| (address_of(&k), 80)), vec![], &[]);
+    let deposits = [payers[0], payers[1], wallet, bounty_at].map(|k| (address_of(&k), 80));
     let slot = t.state.ledger.slot + 1;
     let mut actions = Vec::new();
     for (i, v) in orders.iter().enumerate() {
@@ -197,7 +198,7 @@ fn mosaic_venues_settle_in_one_node_proof() {
     let MempoolAction::AcrossInstances { legs, .. } = &mut bad else { unreachable!() };
     legs[0].commitment[0] ^= 1;
     actions.insert(0, bad);
-    let a = t.batch(&[], actions, &[]);
+    let a = t.batch(&deposits, actions, &[]);
     assert_eq!(ok(&a), [false, true, true, true, true], "{:?}", a.results);
     for (k, v) in at.iter().zip(&orders) { assert_eq!(t.commitment(k), wide(&v.after())); }
     let shown = crate::l1_shown::Shown::of(&t.member, &a.tape.claims, &a.proofs).unwrap().unwrap();
@@ -218,11 +219,13 @@ fn mosaic_venues_settle_in_one_node_proof() {
         let mut reversed = shown.clone();
         reversed.calls.reverse();
         assert!(check(&takes, words, &Claimed { shown: Some(&reversed), ..claimed }).is_err());
+        proof_words
     };
-    check_job(job);
+    let proof_words = check_job(job);
     check_job(ProverJob::PermissionlessDaFallback {
         job_id: 2, seq: a.header.seq, room_name: room, inst: a.tape.inst, pre_root: a.tape.pre,
         header_bytes_hex: hex::encode(a.header.to_bytes()), cert_wire_hex: String::new(), published_da_hex: hex::encode(&a.data),
         deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
     });
+    crate::l1::tests::settle_proved_batch(dir, generated.keys_dir, m, &a, proof_words, shown);
 }

@@ -38,6 +38,32 @@ pub(crate) struct Net {
     committee: Vec<SigningKey>,
 }
 
+/// Send a node's first proved batch to the vault with its actual committee
+/// certificate, deposits and remaining claims. Observe what the program stored.
+pub(crate) fn settle_proved_batch(
+    dir: tempfile::TempDir, keys: PathBuf, manifest: NetworkManifest, a: &crate::book::Assembled, proof_words: Vec<u64>, shown: Shown,
+) {
+    let committee = (0..4).map(|i| load_ed25519_signing_key(keys.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    let n = Net { _dir: dir, keys, manifest, committee };
+    let l = n.open();
+    for d in &a.deposits {
+        l.deposit(d.amount, &d.to, None).unwrap();
+    }
+    let before = l.observe_vault().unwrap();
+    assert_eq!(before.state, a.header.prev_state);
+    let [vk_words, book_words] = crate::core::vault_key(&n.manifest).unwrap();
+    let action = L1Action::SettleTrustlessProof {
+        header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![],
+        vk_words, book_words, proof_words, deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
+        shown: Some(shown), keep: true,
+    };
+    l.execute_action(&action).unwrap();
+    let after = l.observe_vault().unwrap();
+    assert_eq!(after.state, a.header.post_state);
+    assert_eq!((after.seq, after.inbox), (before.seq + 1, a.header.inbox));
+    assert!(after.pending_deposits.is_empty());
+}
+
 /// A network without a genesis pool and markets, so that its vault begins without deposits.
 pub(crate) fn net() -> Net {
     let dir = tempfile::tempdir().unwrap();
