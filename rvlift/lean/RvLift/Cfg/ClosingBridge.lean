@@ -4,10 +4,10 @@ import RvLift.Cfg.Received
 import Dsig.Tactics.StdAxioms
 
 /-!
-# Soundness bridge from `SolanaSquared.RvCfgLeg` to `RvLift.Isa.Halts`
+# From the RV closing checks to `RvLift.Isa.Halts`
 
-`PanZk.Zkvm.SolanaSquared.RvCfgLeg` verifies an `RVCFGK01` RV64IMC guest trace inside a
-6-region `SemBook` child of `ClosingBook` by checking:
+The halt theorem takes two premises about the guest trace. Showing that a run of
+the six emitted regions establishes them remains a separate obligation.
 1. A deterministic bijection `inv : Fin M → Fin M` mapping chronological `ops[t]` to a sorted
    table `sorted[j] = (t_j, op_j)` (`MemInvSortedOk`):
    - `inv[t] < M` and `sorted[inv[t]] = (t, ops[t])` (`rvcfg_mem_perm`);
@@ -52,152 +52,44 @@ structure MemInvSortedOk (e : Elf) (ops : List Arx.PW) (sorted : List (Nat × Ar
     a.2.key.toNat < b.2.key.toNat ∨
       (a.2.key = b.2.key ∧ a.1 < b.1 ∧ b.2.rd = a.2.wr)
 
-/-! ## Finite-pigeonhole bijection from `inv` -/
+/-! ## The sorted table contains each chronological access exactly once -/
 
-private theorem fin_surj_of_inj : ∀ (n : Nat) (f : Fin n → Fin n),
-    Function.Injective f → Function.Surjective f
-  | 0, _, _ => fun y => Fin.elim0 y
-  | n + 1, f, hinj => by
-    intro y
-    let last : Fin (n + 1) := ⟨n, Nat.lt_succ_self n⟩
-    by_cases hy : f last = y
-    · exact ⟨last, hy⟩
-    · let fl := f last
-      let swap : Fin (n + 1) → Fin (n + 1) := fun z =>
-        if z = fl then last else if z = last then fl else z
-      have hswap_inv : ∀ z, swap (swap z) = z := by
-        intro z
-        dsimp only [swap]
-        by_cases h1 : z = fl
-        · subst h1; by_cases h2 : last = fl <;> simp [h2]
-        · by_cases h2 : z = last
-          · subst h2; simp [h1]
-          · simp [h1, h2]
-      have hswap_inj : Function.Injective swap := fun a b h => by
-        have := congrArg swap h; rwa [hswap_inv, hswap_inv] at this
-      have hlt : ∀ i : Fin n, (swap (f ⟨i.1, Nat.lt_succ_of_lt i.2⟩)).1 < n := by
-        intro i
-        have hne : swap (f ⟨i.1, Nat.lt_succ_of_lt i.2⟩) ≠ last := by
-          intro h
-          have h1 : f ⟨i.1, Nat.lt_succ_of_lt i.2⟩ = fl := by
-            have := congrArg swap h
-            rw [hswap_inv] at this
-            simpa [swap] using this
-          have h2 := hinj h1
-          have : i.1 = n := congrArg Fin.val h2
-          omega
-        have := (swap (f ⟨i.1, Nat.lt_succ_of_lt i.2⟩)).2
-        have : (swap (f ⟨i.1, Nat.lt_succ_of_lt i.2⟩)).1 ≠ n := fun he => hne (Fin.ext he)
-        omega
-      let g : Fin n → Fin n := fun i => ⟨(swap (f ⟨i.1, Nat.lt_succ_of_lt i.2⟩)).1, hlt i⟩
-      have hginj : Function.Injective g := by
-        intro a b hab
-        have hv : (swap (f ⟨a.1, Nat.lt_succ_of_lt a.2⟩)).1 =
-            (swap (f ⟨b.1, Nat.lt_succ_of_lt b.2⟩)).1 := congrArg Fin.val hab
-        have heq := hinj (hswap_inj (Fin.ext hv))
-        exact Fin.ext (congrArg Fin.val heq)
-      have hsy_lt : (swap y).1 < n := by
-        have hne : swap y ≠ last := by
-          intro h
-          have := congrArg swap h
-          rw [hswap_inv] at this
-          have hfl : swap last = fl := by
-            dsimp only [swap]
-            by_cases h' : last = fl <;> simp [h']
-          rw [hfl] at this
-          exact hy this.symm
-        have := (swap y).2
-        have : (swap y).1 ≠ n := fun he => hne (Fin.ext he)
-        omega
-      obtain ⟨i, hi⟩ := fin_surj_of_inj n g hginj ⟨(swap y).1, hsy_lt⟩
-      refine ⟨⟨i.1, Nat.lt_succ_of_lt i.2⟩, ?_⟩
-      exact hswap_inj (Fin.ext (congrArg Fin.val hi))
+/-- Remove one occurrence for each distinct element of a list of equal length. -/
+private theorem perm_of_coverage {α : Type} [DecidableEq α] :
+    ∀ (r l : List α), r.Nodup → (∀ x ∈ r, x ∈ l) → l.length = r.length → l.Perm r
+  | [], l, _, _, len => by rw [List.eq_nil_of_length_eq_zero len]
+  | x :: r, l, nd, cov, len => by
+    obtain ⟨nx, nr⟩ := List.nodup_cons.1 nd
+    have hx := cov x List.mem_cons_self
+    refine (List.perm_cons_erase hx).trans (List.Perm.cons x (perm_of_coverage r _ nr (fun y hy => ?_) ?_))
+    · exact (List.mem_erase_of_ne (by rintro rfl; exact nx hy)).2 (cov y (List.mem_cons_of_mem _ hy))
+    · rw [List.length_erase_of_mem hx, len]; simp
 
-private theorem list_perm_of_bijective {α : Type} [DecidableEq α] {l₁ l₂ : List α}
-    (hlen : l₁.length = l₂.length) (f : Fin l₁.length → Fin l₂.length)
-    (hbij : Function.Bijective f)
-    (heq : ∀ i : Fin l₁.length, l₂[(f i).1]'(f i).2 = l₁[i.1]'i.2) :
-    l₂.Perm l₁ := by
-  have hnodup₁ : (List.finRange l₁.length).Nodup := List.nodup_finRange _
-  have hnodup₂ : (List.finRange l₂.length).Nodup := List.nodup_finRange _
-  have hmap_nodup : ((List.finRange l₁.length).map f).Nodup := hnodup₁.map hbij.1
-  have hperm_fin : (List.finRange l₂.length).Perm ((List.finRange l₁.length).map f) := by
-    rw [List.perm_iff_count]
-    intro y
-    have hc₂ : List.count y (List.finRange l₂.length) = 1 :=
-      List.count_eq_one_of_mem hnodup₂ (List.mem_finRange y)
-    obtain ⟨x, rfl⟩ := hbij.2 y
-    have hc₁ : List.count (f x) ((List.finRange l₁.length).map f) = 1 :=
-      List.count_eq_one_of_mem hmap_nodup (List.mem_map_of_mem (List.mem_finRange x))
-    rw [hc₁, hc₂]
-  have h1 : l₂ = (List.finRange l₂.length).map (fun j : Fin l₂.length => l₂[j.1]'j.2) := by
-    apply List.ext_getElem (by simp)
-    intro i hi _; simp
-  have h2 : l₁ = (List.finRange l₁.length).map (fun i : Fin l₁.length => l₁[i.1]'i.2) := by
-    apply List.ext_getElem (by simp)
-    intro i hi _; simp
-  rw [h1, h2]
-  have hmp := hperm_fin.map (fun j : Fin l₂.length => l₂[j.1]'j.2)
-  rw [List.map_map] at hmp
-  have heq_map : ((List.finRange l₁.length).map (fun i => l₂[(f i).1]'(f i).2)) =
-      (List.finRange l₁.length).map (fun i => l₁[i.1]'i.2) :=
-    List.map_congr_left fun i _ => heq i
-  rw [← heq_map]
-  exact hmp
-
-/-- Convert `(t, pw)` to a `MemCheck.Access` at time `t + 1`. -/
+/-- Match `MemTwist.accs`, which numbers accesses from one and sets the source field to zero. -/
 private def toAcc (p : Nat × Arx.PW) : Access Word Word :=
-  ⟨p.2.key, p.2.rd, p.2.wr, p.1 + 1⟩
+  ⟨p.2.key, p.1 + 1, 0, p.2.rd, p.2.wr⟩
 
 private theorem accs_eq_zipIdx_map : ∀ (t0 : Nat) (ops : List Arx.PW),
-    accs t0 (ops.map Arx.PW.top) =
-      (ops.zipIdx t0).map (fun p => Access.mk p.1.key p.1.rd p.1.wr (p.2 + 1))
+    accs t0 (ops.map Arx.PW.top) = (ops.zipIdx t0).map (fun p => toAcc (p.2, p.1))
   | _, [] => rfl
   | t0, o :: os => by
-    simp only [List.map_cons, accs, List.zipIdx_cons, Arx.PW.top]
-    congr 1
-    exact accs_eq_zipIdx_map (t0 + 1) os
+    simp only [List.map_cons, accs, List.zipIdx_cons, accs_eq_zipIdx_map (t0 + 1) os]
+    rfl
 
 private theorem sorted_perm_accs {e : Elf} {ops : List Arx.PW} {sorted : List (Nat × Arx.PW)}
     {inv : List Nat} (h : MemInvSortedOk e ops sorted inv) :
     (sorted.map toAcc).Perm (accs 0 (ops.map Arx.PW.top)) := by
-  let n := ops.length
-  let f : Fin n → Fin n := fun t =>
-    ⟨inv[t.1]'(by rw [h.invLen]; exact t.2), by
-      have ⟨hj, _⟩ := h.perm t.1 t.2
-      rw [h.lenEq] at hj; exact hj⟩
-  have hfst : ∀ t : Fin n, (sorted[(f t).1]'(by rw [h.lenEq]; exact (f t).2)) = (t.1, ops[t.1]'t.2) :=
-    fun t => (h.perm t.1 t.2).2
-  have hinj : Function.Injective f := by
-    intro a b hab
-    have hs : sorted[(f a).1]'(by rw [h.lenEq]; exact (f a).2) =
-        sorted[(f b).1]'(by rw [h.lenEq]; exact (f b).2) := by
-      congr 1; exact congrArg Fin.val hab
-    rw [hfst a, hfst b] at hs
-    exact Fin.ext (Prod.mk.inj hs).1
-  have hsurj := fin_surj_of_inj n f hinj
-  let src := (ops.zipIdx 0).map fun p => (p.2, p.1)
-  have hlen_src : src.length = sorted.length := by simp [src, h.lenEq]
-  let g : Fin src.length → Fin sorted.length := fun i =>
-    ⟨(f ⟨i.1, by simp [src] at i; exact i.2⟩).1,
-     by rw [h.lenEq]; exact (f ⟨i.1, by simp [src] at i; exact i.2⟩).2⟩
-  have hgbij : Function.Bijective g := by
-    constructor
-    · intro a b hab
-      have := hinj (Fin.ext (congrArg Fin.val hab))
-      exact Fin.ext (congrArg Fin.val this)
-    · intro y
-      obtain ⟨x, hx⟩ := hsurj ⟨y.1, by rw [← h.lenEq]; exact y.2⟩
-      refine ⟨⟨x.1, by simp [src]; exact x.2⟩, Fin.ext (congrArg Fin.val hx)⟩
-  have hperm_raw : sorted.Perm src :=
-    list_perm_of_bijective hlen_src g hgbij (fun i => by
-      have hi : i.1 < ops.length := by simp [src] at i; exact i.2
-      have hsrc : src[i.1]'i.2 = (i.1, ops[i.1]'hi) := by simp [src, List.getElem_zipIdx]
-      rw [hsrc]
-      exact hfst ⟨i.1, hi⟩)
-  rw [accs_eq_zipIdx_map]
-  have := hperm_raw.map toAcc
-  simpa [src, List.map_map, toAcc, Function.comp] using this
+  refine perm_of_coverage _ _ ?_ ?_ ?_
+  · exact (Arx.accs_time 0 (ops.map Arx.PW.top)).imp fun {a b} ht he =>
+      Nat.ne_of_lt ht (congrArg (fun x : Access Word Word => x.time) he)
+  · rw [accs_eq_zipIdx_map]
+    intro x hx
+    obtain ⟨⟨o, t⟩, ht, rfl⟩ := List.mem_map.mp hx
+    have ho : ops[t]? = some o := List.mem_zipIdx_iff_getElem?.mp ht
+    obtain ⟨lt, rfl⟩ := List.getElem?_eq_some_iff.mp ho
+    obtain ⟨hj, he⟩ := h.perm t lt
+    exact List.mem_map.mpr ⟨_, List.getElem_mem hj, congrArg toAcc he⟩
+  · simp [accs_eq_zipIdx_map, h.lenEq]
 
 /-! ## Group-level `VChain` extraction from sorted `(addr, t)` -/
 
@@ -246,7 +138,7 @@ private theorem filter_drop_gt_nil {e : Elf} {ops : List Arx.PW} {sorted : List 
 already past `k` or belongs to the contiguous `k`-group with current value `cur` and time bound `b`. -/
 private theorem vchain_after_start {e : Elf} {ops : List Arx.PW} {sorted : List (Nat × Arx.PW)}
     {inv : List Nat} (h : MemInvSortedOk e ops sorted inv) (k : Word) :
-    ∀ (m i : Nat) (hm : i + m = sorted.length) (cur : Word) (b : Nat),
+    ∀ (m i : Nat) (_hm : i + m = sorted.length) (cur : Word) (b : Nat),
       (∀ hi : i < sorted.length, (sorted[i]'hi).2.key = k →
         cur = (sorted[i]'hi).2.rd ∧ b < (sorted[i]'hi).1 + 1) →
       (∀ hi : i < sorted.length, k.toNat ≤ (sorted[i]'hi).2.key.toNat) →
@@ -277,20 +169,11 @@ private theorem vchain_after_start {e : Elf} {ops : List Arx.PW} {sorted : List 
         · exact ⟨hrd.symm, Nat.succ_lt_succ ht⟩
       have ih := vchain_after_start h k m (i + 1) (by omega)
         (sorted[i]'hi).2.wr ((sorted[i]'hi).1 + 1) hcur1 hge1
-      have hlast : (((sorted[i]'hi) :: (sorted.drop (i + 1)).filter (fun p => p.2.key == k)).getLast?) =
-          match ((sorted.drop (i + 1)).filter (fun p => p.2.key == k)).getLast? with
-          | some p => some p
-          | none => some (sorted[i]'hi) := by
-        cases hrest : (sorted.drop (i + 1)).filter (fun p => p.2.key == k) with
-        | nil => rfl
-        | cons x xs => simp [List.getLast?_cons_cons]
-      rw [hlast]
       cases hrest : (sorted.drop (i + 1)).filter (fun p => p.2.key == k) with
-      | nil => simpa [hrest] using ih
+      | nil => simpa only [hrest, toAcc, List.getLast?_nil, List.getLast?_singleton] using ih
       | cons x xs =>
-        have hgl : (x :: xs).getLast? = some ((x :: xs).getLast (List.cons_ne_nil _ _)) :=
-          List.getLast?_eq_some_getLast (List.cons_ne_nil _ _)
-        simpa [hrest, hgl] using ih
+        have hgl := List.getLast?_eq_some_getLast (List.cons_ne_nil x xs)
+        simpa only [hrest, toAcc, List.getLast?_cons_cons, hgl] using ih
     · have hgt : k.toNat < (sorted[i]'hi).2.key.toNat := by
         have hle := hge hi
         have hne : (sorted[i]'hi).2.key.toNat ≠ k.toNat := fun he => hk (BitVec.eq_of_toNat_eq he)
@@ -303,7 +186,7 @@ private theorem vchain_after_start {e : Elf} {ops : List Arx.PW} {sorted : List 
 /-- Scan past all entries with key `< k`, then apply `vchain_after_start`. -/
 private theorem vchain_from_any {e : Elf} {ops : List Arx.PW} {sorted : List (Nat × Arx.PW)}
     {inv : List Nat} (h : MemInvSortedOk e ops sorted inv) (k : Word) :
-    ∀ (m i : Nat) (hm : i + m = sorted.length),
+    ∀ (m i : Nat) (_hm : i + m = sorted.length),
       (i = 0 ∨ ∀ hprev : i - 1 < sorted.length, (sorted[i - 1]'hprev).2.key.toNat < k.toNat) →
       VChain (some (e.cell k)) 0 (((sorted.drop i).filter (fun p => p.2.key == k)).map toAcc)
         (some (match ((sorted.drop i).filter (fun p => p.2.key == k)).getLast? with
@@ -346,15 +229,16 @@ theorem portValid_of_inv_sorted {e : Elf} {ops : List Arx.PW} {sorted : List (Na
   · intro k
     have hperm_k : ((sorted.filter (fun p => p.2.key == k)).map toAcc).Perm
         (accOf (accs 0 (ops.map Arx.PW.top)) k) := by
-      have hp := (sorted_perm_accs h).filter (fun a => a.key == k)
-      have hfm : (sorted.map toAcc).filter (fun a => a.key == k) =
-          (sorted.filter (fun p => p.2.key == k)).map toAcc := by
-        induction sorted with
-        | nil => rfl
-        | cons x xs ih =>
-          simp only [List.map_cons, List.filter_cons, toAcc]
-          split <;> simp [ih]
-      simpa [accOf, hfm] using hp
+      have keyTest : (fun p : Nat × Arx.PW => p.2.key == k) =
+          (fun p => decide ((toAcc p).key = k)) := by
+        funext p
+        apply Bool.eq_iff_iff.mpr
+        rw [beq_iff_eq]
+        exact ⟨fun hk => decide_eq_true hk, fun hd => of_decide_eq_true hd⟩
+      have hp := (sorted_perm_accs h).filter (fun a => decide (a.key = k))
+      rw [List.filter_map] at hp
+      rw [keyTest]
+      exact hp
     refine ⟨(sorted.filter (fun p => p.2.key == k)).map toAcc, hperm_k, ?_⟩
     rw [lookup_entries, lookup_entries]
     by_cases hmem : k ∈ ks
@@ -402,9 +286,8 @@ theorem rvcfg_closing_halts_sound {e : Elf} {book : CfgBook} {input output : Lis
   intro e o₀ o₁ sorted slot h
   obtain ⟨hj0, he0⟩ := h.perm 0 (by simp)
   obtain ⟨hj1, he1⟩ := h.perm 1 (by simp)
-  have heq : sorted[slot]'hj0 = sorted[slot]'hj1 := rfl
-  rw [he0, he1] at heq
-  exact absurd (Prod.mk.inj heq).1 (by decide)
+  have heq : (0 : Nat) = 1 := congrArg Prod.fst (he0.symm.trans he1)
+  exact Nat.zero_ne_one heq
 
 /-- Accessing an address failing `e.portKey` (e.g. a ROM segment cell) violates `MemInvSortedOk`. -/
 #tooth tooth_rom_write_refused :

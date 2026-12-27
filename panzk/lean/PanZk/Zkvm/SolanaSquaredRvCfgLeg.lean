@@ -36,8 +36,9 @@ Architecture (6 fixed regions, well within `root_room()`'s 24-segment limit for 
 - `5` (`rvcfg_rstep`): checks `R_step`'s full RV64IMC SLBC rows (`MosaicLeg.checkRows`) plus all 5
   port groups (`text`, `rom`, `mem`, `ins`, `outs`).
 
-`RvLift.Cfg.ClosingBridge` (in `rvlift/lean`) proves that passing these checks implies
-`Arx.PortValid`, `checksCfgFrames = true`, `CfgProofValid`, and `RvLift.Isa.Halts`.
+`RvLift.Cfg.ClosingBridge.rvcfg_closing_halts_sound` derives `RvLift.Isa.Halts` from
+a registered image, `MemInvSortedOk` and `checksCfgFrames = true`. Deriving those last two
+premises from an accepted run of these six regions remains a separate proof obligation.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.RvCfgLeg
@@ -166,7 +167,7 @@ private theorem layerIn_getElem {Q : Asked} (l : List Dg) (hl : LayerIn Q l) (i 
 
 /-- **Collision-free Merkle inclusion**: under `¬ Book.Broken H Q`, any valid Merkle path of
 depth `d` climbing from `leaf` at index `idx` to `merkleRoot H d l` (for a power-of-two list `l`)
-proves that `idx < 2^d` (modulo `2^d`) and `leaf = l[idx % 2^d]`. -/
+proves `leaf = l[idx % 2^d]`. Each caller bounds the index by the unpadded table size. -/
 theorem merkle_mem {H : Comp} {Q : Asked} (nb : ¬ Book.Broken H Q) :
     ∀ (d : Nat) (l : List Dg) (hlen : l.length = 2 ^ d) (htree : TreeIn H Q d l)
       (leaf : Dg) (idx : Nat) (sibs : List Dg) (hs : sibs.length = d),
@@ -517,8 +518,8 @@ private def roSegRanges (segs : List SegImage) : List (Word × Word) :=
       some (s.vaddr, BitVec.ofNat 64 (s.vaddr.toNat + s.memsz.toNat - 1))
     else none
 
-/-- Aligned `[lo, hi)` ranges covering all initialized bytes in writable segments, together with
-the exact `(addr, cell)` lookup table for every aligned address in those ranges. -/
+/-- Store the first and last aligned cell addresses, inclusive. The exclusive end can
+equal `2^64`, so only convert to a word after subtracting the width of the last cell. -/
 private def writableDataTable (segs : List SegImage) : List (Word × Word) × Array (Word × Word) := Id.run do
   let mut ranges : Array (Word × Word) := #[]
   let mut cells : Array (Word × Word) := #[]
@@ -532,6 +533,12 @@ private def writableDataTable (segs : List SegImage) : List (Word × Word) × Ar
         cells := cells.push (BitVec.ofNat 64 a, imageCell segs a)
         a := a + 8
   return (ranges.toList, cells)
+
+-- Nine initialized bytes at the end of memory occupy the final two aligned cells.
+#guard (writableDataTable [⟨0xfffffffffffffff7#64, 9#64, 2,
+  ⟨#[1, 2, 3, 4, 5, 6, 7, 8, 9]⟩⟩]) ==
+  ([(0xfffffffffffffff0#64, 0xfffffffffffffff8#64)],
+   #[(0xfffffffffffffff0#64, 0x0100000000000000#64), (0xfffffffffffffff8#64, 0x0908070605040302#64)])
 
 /-- Parse and validate `RVCFGK01` + `SSQMOSVK1` bytes canonically, returning the fallback `R_step`
 circuit, its 5 port lists, static tables, image segments, and verified 32-byte `SSQMOSVK1` digest. -/
@@ -651,6 +658,36 @@ private def requireBoolW (x : Wire) : SemM Unit := do
 
 /-! ## Region 4: Shared fixed-depth binary Merkle verifier -/
 
+/-- A packed path has one index cell and two consecutive cells per sibling. The
+first cell may be odd, so the second is at `p + 1` even when `p xor 1` points backwards. -/
+def readSibling (p : Wire) : SemM DW := do
+  let (a, b) ← consReadW p.toConsPtr
+  let q ← addKW p 1#64
+  let (c, d) ← consReadW q.toConsPtr
+  pure ⟨a, b, c, d⟩
+
+theorem readSibling_bwp {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → Word} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}
+    {p : Wire} (hp : p.id < n) :
+    SemBWP mem sponge CallOk V g gVal n es (readSibling p) (fun o n' _ =>
+      n ≤ n' ∧ o.Lt n' ∧ (gVal = true →
+        o.v V = ⟨(mem (V p.id)).1, (mem (V p.id)).2,
+          (mem (V p.id + 1#64)).1, (mem (V p.id + 1#64)).2⟩)) := by
+  unfold readSibling
+  refine (bwp_consReadW (p := p.toConsPtr) hp).step ?_
+  intro ab n₁ _ l₁ ⟨_, ha, hb, hab, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (a := p) (Nat.lt_of_lt_of_le hp l₁))).step ?_
+  intro q n₂ _ l₂ ⟨_, hq, _, eq⟩
+  refine (bwp_consReadW (p := q.toConsPtr) hq).step ?_
+  intro cd n₃ _ l₃ ⟨_, hc, hd, hcd, _⟩
+  have l := Nat.le_trans l₂ l₃
+  refine .pure fun _ _ _ => ⟨Nat.le_trans l₁ l,
+    ⟨Nat.lt_of_lt_of_le ha l, Nat.lt_of_lt_of_le hb l, hc, hd⟩, fun t => ?_⟩
+  rw [← eq]
+  exact Dg.ext (hab t).1 (hab t).2 (hcd t).1 (hcd t).2
+
+#assert_std_axioms readSibling_bwp
+
 private def merkleProg : SemM Wire := do
   let proofPtr ← arg0W
   let depth ← arg1W
@@ -663,7 +700,7 @@ private def merkleProg : SemM Wire := do
   let done ← ~w more
   whenW done (sameD cur root)
   let _ ← withGuard more (do
-    let sib ← readD proofPtr
+    let sib ← readSibling proofPtr
     let side ← bit0W idx
     let left ← muxD side sib cur
     let right ← muxD side cur sib
