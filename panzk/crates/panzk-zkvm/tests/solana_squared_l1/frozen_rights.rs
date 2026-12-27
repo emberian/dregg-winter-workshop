@@ -79,7 +79,8 @@ fn frozen_step_bearer_redemption() {
         (alice, account(&claims::vk_of(&signer), &[0; 4])),
         (pool, account(&short(&key.digest()), &sh.commitment())),
     ], &[]).unwrap();
-    let mut l = L1::open_named(&genesis.commitment(), [0; 32], &l1::Mempool::default(), 0, ns, WIND_SLOTS);
+    let execution = dsig_solana_wire::semvm::settle::name(&H, &inst, &LAID);
+    let mut l = L1::open_named(&genesis.commitment(), execution, &l1::Mempool::default(), 0, ns, WIND_SLOTS);
     assert_eq!(l.vault, vault);
     let mut b = Batch::new(inst, &genesis);
     for (owner, n) in [(home, subsidy), (alice, 20_000_000)] {
@@ -112,7 +113,8 @@ fn frozen_step_bearer_redemption() {
     b.proving_tape().run().unwrap();
     let last = b.ledger();
     let h = header_of(&l, &genesis.commitment(), last.commitment(), &[]);
-    l.settle(&h, &l.certificate(&h, &[0, 1, 2]), true).unwrap();
+    let check = l.checked(&h);
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check]).unwrap();
     let value = || Valuation::Dealer(&dk, &d, &mk, &market);
     let a = cell(alice).frozen_exit(last, 4_000_000, value()).unwrap();
     let p = cell(pool).frozen_exit(last, 6_000_000, value()).unwrap();
@@ -172,7 +174,7 @@ fn frozen_step_bearer_redemption() {
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
     let key = l.seal_spend_key();
     let stage = l.stage_proof(key, 71, &x.proof);
-    let begun = |x: &Leaving| [&[0][..], &chain.shown(&world).unwrap(), &x.shown(), &made.after.key_shown(), &p.holder[..opening]].concat();
+    let begun = |x: &Leaving| [&[1][..], &LAID, &chain.shown(&world).unwrap(), &x.shown(), &made.after.key_shown(), &p.holder[..opening]].concat();
     let unspent = made.after.shown_unspent(&x.nullifiers).unwrap();
     let read = |l: &mut L1, salt: u64, x: &Leaving| {
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), ro(vault), rw(l.note_run(salt)), ro(Pubkey::default())];

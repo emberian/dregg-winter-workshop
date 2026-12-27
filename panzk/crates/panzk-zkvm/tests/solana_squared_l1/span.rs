@@ -45,7 +45,7 @@ fn settle_hundreds(k: usize) -> Cost {
     let id = solana_key(&L1::vault_address().to_bytes());
     let span = hundreds(&mut step_ledger(id), k, addr(&users().bob));
     assert_eq!((span.batches().len(), span.batches().iter().map(|p| p.acts).sum::<u64>()), (k, 100 * k as u64));
-    settle_paid("span", &step_ledger(id), 100 * k, paid_by(&span), opening(), false).0
+    settle_paid("span", &step_ledger(id), 100 * k, paid_by(&span), opening())
 }
 
 /// Ten batches of a hundred actions settle by one proof at the Common128 target. The check costs L1 little more than one

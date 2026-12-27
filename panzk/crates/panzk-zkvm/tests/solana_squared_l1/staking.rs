@@ -45,7 +45,7 @@ impl People {
     fn certifying(n: u8) -> Self {
         let (w, node, l) = plain();
         let genesis = l.svm.get_account(&l.vault).unwrap().data[l1::V_STATE..l1::V_LAST_BATCH].try_into().unwrap();
-        Self::on(n, (w, node, L1::open_by(&genesis, [0; 32], &l1::Mempool::default(), BEFORE)))
+        Self::on(n, (w, node, L1::open_by(&genesis, laid(), &l1::Mempool::default(), BEFORE)))
     }
 
     fn on(n: u8, (w, node, mut l): (World, Node, L1)) -> Self {
@@ -137,9 +137,10 @@ impl People {
     fn proposed(&mut self) -> (Node, Header, [u8; 32], Final) {
         let mut n = self.n.clone();
         let (s, _) = tick(&self.w, &mut n, &self.l);
-        let block = [s.header.seq as u8 + 1; 32];
-        let f = self.last().then(&H, s.header.tip.slot, finality::certified(&H, &block, &s.header.digest(&H))).unwrap();
-        (n, s.header, block, f)
+        let h = provable(&s.header);
+        let block = [h.seq as u8 + 1; 32];
+        let f = self.last().then(&H, h.tip.slot, finality::certified(&H, &block, &h.digest(&H))).unwrap();
+        (n, h, block, f)
     }
 
     /// Settle `h` in a vault of the stakers.
@@ -152,7 +153,7 @@ impl People {
     fn batch(&mut self) -> Header {
         let (s, cert) = tick(&self.w, &mut self.n, &self.l);
         self.l.settle(&s.header, &cert, false).unwrap();
-        s.header
+        provable(&s.header)
     }
 }
 
@@ -296,7 +297,7 @@ fn to_be_away_costs_nothing() {
     let first = p.batch();
     assert_ne!(first.digest(&H), [0xAA; 32]);
     let (s, cert) = tick(&p.w, &mut p.n, &p.l);
-    let kept = promise(&me, s.header.tip.slot, 1, s.header.digest(&H));
+    let kept = promise(&me, s.header.tip.slot, 1, provable(&s.header).digest(&H));
     p.l.settle(&s.header, &cert, false).unwrap();
     for _ in 0..8 {
         p.l.warp(EPOCH_SLOTS);

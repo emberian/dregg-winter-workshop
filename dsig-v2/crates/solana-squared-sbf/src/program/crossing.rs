@@ -5,7 +5,7 @@ use super::bridge::{CLAIM_DATA, Entry, deposit_of, draw, enqueue, frozen, has_go
 use super::*;
 use dsig_solana_accounts::credit;
 use crate::bridge_vault::{
-    D_AMOUNT, D_INDEX, D_KIND, D_PAYER, V_AUTHORITY, V_DEPOSITED, V_DEPOSITS, V_ENTRIES, V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_NAMESPACE, V_RECLAIMED, V_STATE,
+    D_AMOUNT, D_INDEX, D_KIND, D_PAYER, V_DEPOSITED, V_DEPOSITS, V_ENTRIES, V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_RECLAIMED, V_STATE,
     V_TAKEN, V_WINDOW, VAULT_LEN, WENT_LEN,
 };
 use crate::claim_run::{self, Reader, bytes, dg};
@@ -434,7 +434,7 @@ fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 }
 
 /// Record that the accounts of a program cross to a vault: nobody can change the program, and the vault's ledger has it, with the code it has here.
-/// Rent is no higher here than there. The ledger's name says so where the vault has one; where a vault trusts its committee for what its ledger is, whoever opened it says so.
+/// The ledger named by the vault must cover rent here and include the sealed program.
 /// Data: the digests of the keys the vault names. Accounts: payer (signer), vault, claims opened for it, the sealed program, the program, its code, the
 /// record, system program.
 #[inline(never)]
@@ -457,10 +457,9 @@ fn mover(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         }
     }
     if v[V_EXECUTION..V_WINDOW] == [0; 32] {
-        if !payer.is_signer() || payer.address().as_ref() != &v[V_AUTHORITY..V_NAMESPACE] {
-            return Err(DENIED);
-        }
-    } else {
+        return Err(STATE);
+    }
+    {
         if !claims.owned_by(id) || !sealed.owned_by(id) {
             return Err(STATE);
         }

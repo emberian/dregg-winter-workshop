@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the certificate of its committee or its
-//! stakers, and on this program's own run of them or its check of their proof where the vault names a
-//! step ledger, exits, and the end of a vault whose committee is gone. Layouts and signed bytes are [`crate::bridge_vault`]'s.
+//! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on this program's check of their proof beside the certificate of
+//! its committee or its stakers, exits, and the end of a vault whose committee is gone. Layouts and signed bytes are [`crate::bridge_vault`]'s.
 use dsig_solana_accounts::{BAD, STATE, create_pda_funded, credit, rd_u32, rd_u64, wipe_close_and_refund};
 pub(super) use crate::bridge_vault::CLAIM_DATA;
 use crate::{
@@ -10,7 +9,7 @@ use crate::{
     claim_run::{Reader, Refused, dg},
     crossing::name_below,
     keccak::{Digest, SolKeccak256 as H},
-    ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
+    ledger_run::{self, CALL, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
     samasika::{EPOCH_SLOTS, MAX_SLOT_LEN, V_DENSITY, V_TIP, begin, density, slot_at, tip},
     sealed::SEALED,
     wind_out::{self, Escape, MAX_WAY, Way, Went},
@@ -145,10 +144,8 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if window == 0 || window > MAX_WIND_SLOTS || !(1..=window).contains(&gap) {
         return Err(BAD);
     }
-    // To name when a vault may end without its committee is to say that its state is a step ledger's, the only one this program opens. A vault
-    // that names its execution has one, and must end some day. Of one that names none, whoever opens it says so here, or it never ends.
-    let sound = if wind == 0 { rest[32..64] == [0; 32] } else { lease.checked_add(wind).is_some_and(|n| n <= MAX_WIND_SLOTS) };
-    if !sound {
+    // Every vault settles on proofs and says what they are of, and every vault ends some day (Lean's checks 513 and 508).
+    if rest[32..64] == [0; 32] || wind == 0 || lease.checked_add(wind).is_none_or(|n| n > MAX_WIND_SLOTS) {
         return Err(BAD);
     }
     let queue = rest[72..].first_chunk().ok_or(BAD)?;
@@ -159,8 +156,7 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if unbond >= EPOCH_SLOTS * len.min(MAX_SLOT_LEN) || !(1..=MAX_SLOT_LEN).contains(&len) || !(now..=now.saturating_add(MAX_WIND_SLOTS)).contains(&genesis) {
         return Err(BAD);
     }
-    // A vault of entries alone settles on proofs, so it names what they are of.
-    if Mempool::read(queue).is_none_or(|q| q.entries && rest[32..64] == [0; 32]) {
+    if Mempool::read(queue).is_none() {
         return Err(BAD);
     }
     // The bond's account: of the mint, the vault's alone.
@@ -262,8 +258,7 @@ pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView
     let Entry { amount, to, back, kind, what, message } = *e;
     let v = live(id, vault)?;
     // A step ledger has keys of 32 bytes. An entry for another could not be taken in, and nothing after it: it would stop the vault.
-    let steps = v[V_EXECUTION..V_WINDOW] != [0; 32] || rd_u64(&v, V_WIND_SLOTS) != 0;
-    if amount == 0 || (steps && to[32..] != [0; 18]) {
+    if amount == 0 || to[32..] != [0; 18] {
         return Err(BAD);
     }
     let index = rd_u64(&v, V_DEPOSITS);
@@ -328,7 +323,7 @@ fn deposit_close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     wipe_close_and_refund(record, payer)
 }
 
-// --- Running a batch ---
+// --- The run that reads a signature ---
 
 fn run_of(id: &Address, run: &AccountView) -> Result<Run, ProgramError> {
     if !run.owned_by(id) {
@@ -344,30 +339,6 @@ fn save(run: &mut AccountView, r: &Run) -> ProgramResult {
 
 fn words<const N: usize>(b: &[u8]) -> [u64; N] {
     core::array::from_fn(|i| rd_u64(b, 8 * i))
-}
-
-/// Begin a run of the vault's next batch. Data: salt; the ledger's three roots, its vault's balance, fees,
-/// slot and bond pool, which must be the vault's state. Accounts: payer (signer), vault, run, system
-/// program.
-#[inline(never)]
-fn run_open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [payer, vault, run, system] = a else { return Err(BAD) };
-    if data.len() != 8 + 3 * 32 + 4 * 8 || system.address() != &pinocchio_system::ID {
-        return Err(BAD);
-    }
-    let v = vault_of(id, vault)?;
-    let mut c = Counters::default();
-    (c.acc, c.done, c.reg) = (words(&data[8..]), words(&data[40..]), words(&data[72..]));
-    (c.vault, c.fees, c.slot, c.bond) = (rd_u64(data, 104), rd_u64(data, 112), rd_u64(data, 120), rd_u64(data, 128));
-    c.inst = words(&v[V_EXECUTION..V_WINDOW]);
-    (c.inbox, c.seq) = (rd_u64(&v, V_INBOX), rd_u64(&v, V_SEQ));
-    let r = Run::new(*payer.address().as_array(), *vault.address().as_array(), digest_at(&v, V_INBOX_CHAIN), c);
-    if r.c.inst == [0; 4] || ledger_run::wide(&r.c.pre)[..] != v[V_STATE..V_LAST_BATCH] {
-        return Err(STATE);
-    }
-    let seeds: [&[u8]; 4] = [RUN_SEED, vault.address().as_ref(), payer.address().as_ref(), &data[..8]];
-    create_pda_funded(id, payer, run, &seeds, RUN_LEN, RUN_LEN)?;
-    save(run, &r)
 }
 
 /// Data: items. Accounts: the run's payer (signer), run.
@@ -390,27 +361,6 @@ fn run_close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
         return Err(DENIED);
     }
     wipe_close_and_refund(run, payer)
-}
-
-/// `run` is this program's of the vault's next batch, it is finished, and what it did is the header's.
-/// Whoever made it, it is not used up: it is of this one step of the vault.
-fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) -> Result<Paid, ProgramError> {
-    if run.owned_by(id) && run.try_borrow()?.get(..8) == Some(&crate::semvm::machine::CHECK_MAGIC.to_le_bytes()[..]) {
-        return proved(v, h, run, false);
-    }
-    let r = run_of(id, run)?;
-    let c = &r.c;
-    if r.vault != h.instance
-        || c.seq != h.seq
-        || !c.idle()
-        || ledger_run::wide(&c.pre)[..] != v[V_STATE..V_LAST_BATCH]
-        || ledger_run::wide(&c.root()) != h.post_state
-        || (c.inbox, r.inbox_chain) != (h.inbox, h.inbox_chain)
-        || (c.exits_total, r.exits_root(&H)) != (h.exits_total, h.exits_root)
-    {
-        return Err(DENIED);
-    }
-    Ok(Paid { by: r.payer, total: h.exits_total, root: h.exits_root })
 }
 
 /// What L1 found a settlement to pay, and who had it found: that key signed all the calls.
@@ -446,14 +396,14 @@ fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView, entries: bool) -
 /// Data: header; then the signatures' instruction and the roster, or in a vault of the stakers what the block's producer signed of it, with which the batch is what they
 /// certified ([`finality::certified`]); and last, where the header is of a later batch than the vault's next, the digests of those before it, in order. Accounts: prover (signer), vault, batch
 /// record, the record of the last entry taken (any account when the batch takes none), that of the first entry left behind (any account when none is),
-/// instructions sysvar, system program; and the run of the batch, or the check of its proof, when the vault names a step ledger.
+/// instructions sysvar, system program, and the check of the batch's proof (Lean's checks 638 and 639).
 /// Whoever has these settles the batch: nobody has a turn that another waits for.
 ///
 /// Batches after one another settle at once by one proof of all of them. The last one's header names those before it ([`trail`]), so whoever certified it certified
 /// them, and each keeps its place among the settled ones. What they pay is in one record, at the number of the first.
 #[inline(never)]
 fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [prover, vault, batch, last, next, sysvar, system, run @ ..] = a else { return Err(BAD) };
+    let [prover, vault, batch, last, next, sysvar, system, check] = a else { return Err(BAD) };
     if data.len() < HEADER_BYTES || !prover.is_signer() || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
@@ -477,13 +427,11 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(STATE);
     }
     let digest = h.digest(&H);
-    let paid = if v[V_ENTRIES] == 1 {
+    if v[V_ENTRIES] == 1 {
         // Nobody's word: a proof that the batch is of entries alone, and of one at least. What it is of is on this chain, so it publishes nothing.
-        let [check] = run else { return Err(BAD) };
-        if !rest.is_empty() || !between.is_empty() || h.zoda != [0; 144] || !check.owned_by(id) {
+        if !rest.is_empty() || !between.is_empty() || h.zoda != [0; 144] {
             return Err(BAD);
         }
-        proved(&v, &h, check, true)?
     } else {
         if of_stakers(&v) {
             let block = rest.try_into().map_err(|_| BAD)?;
@@ -494,13 +442,12 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
             let (&index, roster) = rest.split_first().ok_or(BAD)?;
             certified(&c, roster, sysvar, index, &cert_message(&digest))?;
         }
-        match (v[V_EXECUTION..V_WINDOW] == [0; 32], run) {
-            // Its committee's word is on what this one header says, and that is not what the others pay.
-            (true, []) if between.is_empty() => Paid { by: *prover.address().as_array(), total: h.exits_total, root: h.exits_root },
-            (false, [run]) => executed(id, &v, &h, run)?,
-            _ => return Err(BAD),
-        }
-    };
+    }
+    // A vault from before every vault named its execution settles nothing.
+    if v[V_EXECUTION..V_WINDOW] == [0; 32] || !check.owned_by(id) {
+        return Err(DENIED);
+    }
+    let paid = proved(&v, &h, check, v[V_ENTRIES] == 1)?;
     let now = Clock::get()?.slot;
     let least = {
         let b = vault.try_borrow()?;
@@ -1048,7 +995,6 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         INVOKE => invoke(id, a, data),
         READ => read(id, a, data),
         HANDOFF => hand_off(id, a, data),
-        RUN_OPEN => run_open(id, a, data),
         RUN_ITEMS => run_items(id, a, data),
         RUN_CLOSE if data.is_empty() => run_close(id, a),
         WIND_OUT if data.is_empty() => wind_out(id, a),
