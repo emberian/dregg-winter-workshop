@@ -7,6 +7,8 @@
 //!
 //! [`Brain::letters`] is a network that reads the text of a letter (Lean `Net.region`). Its weights are from `examples/agent_mind_train.rs`.
 
+pub mod caps;
+
 use std::sync::{Arc, OnceLock};
 
 use dsig_binfield::{BinZkProfile, Destination};
