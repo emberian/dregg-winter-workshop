@@ -17,22 +17,23 @@ elimination on the syzygy family of the `J = 16` uniform rows.
 
 When `LR` is instead directly blinded by a committed Stage-0 mask tape `mLR` (carrying the
 characteristic-2 sumcheck mask and lane one-time pads, folded into Stage 1 with a pre-committed
-virtual Stage-1 mask `mS1`), H3 is discharged unconditionally in `O(1)`:
+virtual Stage-1 mask `mS1`), the split-tape construction avoids the H3 rank check:
 
-1. **H1 (`PadsReachFibers`)**: per-row pads cancel opened Stage-0 fibers `Fib_T` and `Fib_M`
-   (unconditional on the coset, `0 ms` runtime check).
+1. **H1 (`PadsReachFibers`)**: per-row pads cancel the table's opened Stage-0 fibers `Fib_T`.
 2. **H2 (`RowsReachStage`)**: `J = 16` uniform rows cancel `S_T` via `RowRank.reaches_of_rank`
    on ONLY the `5(n₀ + 1) × (J n₀)` (`10 × 16` at `GF(2^320)`, `6 × 16` at `GF(2^192)`) pencil
    matrix (`< 0.02 ms` runtime check).
 3. **Direct `LR` + Virtual Stage-1 Cancellation (`direct_masked_ker_of_pencil`)**:
-   After H1 and H2 cancel `Fib_T` and `S_T`, shifting `mLR` cancels `LR` directly (with `Fib_M = 0`
-   via `mLR`'s own pads), and shifting `mS1` by `γ · mLR_shift` cancels the induced Stage-1
+   After H1 and H2 cancel `Fib_T` and `S_T`, shifting the early coordinates of `mLR` cancels
+   `LR` without changing the opened codeword (`directLRReach_char2Split`). Shifting `mS1`
+   by `γ · mLR_shift` cancels the induced Stage-1
    contribution `γ · S_M(mLR_shift)` in `S_comb = S_T + γ · S_M(mLR) + S_1(mS1)` with **zero**
    circularity back into `LR` and **zero** syzygy rank check.
 4. **Involutive Bijection & `pRHL` `TV = 0` (`direct_mask_two_witness_bijection`,
    `direct_mask_prhl_zero_dist`, `direct_mask_zero_retry_leakage`)**:
    Constructs an explicit involutive bijection on `(uRows, padRand, mLR, mS1)` preserving the
    entire joint view `(Fib_T, Fib_M, Fib_S1, LR_masked, S_comb)` and `nonAbort` identically.
+   `char2Split_prhl_zero_dist` supplies both mask arguments for this view at fixed coins.
 5. **Negative Teeth (`tooth_unmasked_lr_leaks_without_h3`,
    `tooth_omitting_mS1_breaks_direct_cancel`)**:
    Proves that (a) without direct `LR` blinding and without H3, two distinct valid witnesses have
@@ -48,7 +49,8 @@ open Lean.Grind
 open Dsig.Prelude.CountingGame
 open Dsig.Prelude.ProbabilisticRelationalHoare
 open Dsig.Crypto.OpeningMask
-open Dsig.Crypto.UniformZkWholeProofHvzk (DisjointPadRow MaskTape PublicStatement)
+open Dsig.Crypto.UniformZkWholeProofHvzk
+  (DisjointPadRow MaskTape PublicStatement UniformWholeSystem readMap fLinear_readMap)
 
 /-! ## 1. Four-Step Non-Circular Algebraic Cancellation Without H3 -/
 
@@ -61,6 +63,82 @@ variable {Idx MIdx KF KMF KS KL KW : Type}
 `mLR` whose opened fibers vanish (`FibM μ = 0`) and whose mask map hits `δ_LR`. -/
 def DirectLRReach (FibM : (MIdx → F) → KMF → F) (MaskLR : (MIdx → F) → KL → F) : Prop :=
   ∀ δ : KL → F, ∃ μ : MIdx → F, FibM μ = zero ∧ MaskLR μ = δ
+
+/-- The left half of the tape is a codeword. Only the right half needs to
+shift to cancel an arbitrary early transcript, so every opened fiber stays fixed. -/
+theorem directLRReach_char2Split (h2 : (2 : F) = 0)
+    {FibCode : (Idx → F) → KMF → F} {LRCode : (Idx → F) → KL → F}
+    (hFib : Additive FibCode) (hLR : Additive LRCode) :
+    DirectLRReach (fun μ : Sum Idx KL → F => FibCode (μ ∘ Sum.inl))
+      (fun μ => add (LRCode (μ ∘ Sum.inl)) (μ ∘ Sum.inr)) := by
+  intro δ
+  refine ⟨Sum.elim zero δ, hFib.map_zero, ?_⟩
+  change add (LRCode zero) δ = δ
+  rw [← add_zero_zero, hLR, add_self_char_two h2]
+  funext k
+  simp only [add, zero]
+  grind
+
+/-- On a single codeword, suppose the data-only read selects distinct free
+coordinates. Write the target there, cancel the fibers with pads invisible
+to the read, then transfer the target to the row correction alone. H2 gives
+that correction's zero fibers directly, even without additivity of FibM or
+disjointness of the two supports. -/
+theorem directLRReach_of_pads_and_rows (h2 : (2 : F) = 0) {pad row : MIdx → Bool}
+    {FibM : (MIdx → F) → KMF → F} {MaskLR : (MIdx → F) → KL → F}
+    (hLR : Additive MaskLR) (hpads : PadsReachFibers pad row FibM)
+    (hrows : RowsReachStage row FibM MaskLR) (hpad : VanishesOn pad MaskLR)
+    (pos : KL → MIdx) (hinj : Function.Injective pos)
+    (hfree : ∀ k, uniform pad row (pos k) = false)
+    (hread : ∀ d, Off (uniform pad row) d → MaskLR d = d ∘ pos) :
+    DirectLRReach FibM MaskLR := by
+  classical
+  intro δ
+  let d : MIdx → F := fun i => if h : ∃ k, pos k = i then δ h.choose else 0
+  have hd : Off (uniform pad row) d := by
+    intro i hi
+    have hn : ¬ ∃ k, pos k = i := by
+      rintro ⟨k, rfl⟩
+      exact Bool.noConfusion ((hfree k).symm.trans hi)
+    simp [d, hn]
+  have hdLR : MaskLR d = δ := by
+    rw [hread d hd]
+    funext k
+    have hk : ∃ j, pos j = pos k := ⟨k, rfl⟩
+    exact (dite_eq_left hk).trans (congrArg δ (hinj hk.choose_spec))
+  obtain ⟨g, hg, hgF⟩ := hpads d hd
+  obtain ⟨e, _, heF, heLR⟩ := hrows (add d g) hgF
+  rw [hLR, hpad.map_add_supp hLR d g hg, hdLR] at heLR
+  exact ⟨e, heF, ((eq_iff_add_eq_zero_char_two h2 _ _).mpr heLR).symm⟩
+
+/-- A data word, a pad and two row words. The read adds the first row
+word to the data word and the fiber adds the pad to the data word. -/
+theorem directLRReach_toy (h2 : (2 : F) = 0) :
+    DirectLRReach (toyFib (F := F)) toyS := by
+  apply directLRReach_of_pads_and_rows h2 toyS_additive toy_pads toy_rows
+    _ (fun _ => 0) (fun _ _ _ => rfl) (by intro k; decide)
+  · intro d hd
+    funext k
+    simp only [toyS, Function.comp_apply, hd 2 (by decide)]
+    grind
+  · intro g hg
+    funext k
+    simp only [toyS, zero, hg 0 (by decide), hg 2 (by decide)]
+    grind
+
+/-- H2 cancels values in the image. Even with disjoint supports and the
+same nonconstant fiber, the silent read satisfies H2 and misses the bit one. -/
+theorem tooth_pads_and_rows_without_data_reach :
+    let fib := toyFib (F := BitVec 1)
+    let lr := quiet (I := Fin 4) (F := BitVec 1)
+    (2 : BitVec 1) = 0 ∧ DisjointPadRow toyPad toyRow ∧ Additive fib ∧ Additive lr ∧
+      PadsReachFibers toyPad toyRow fib ∧ RowsReachStage toyRow fib lr ∧
+      VanishesOn toyPad lr ∧ ¬ DirectLRReach fib lr := by
+  refine ⟨by decide, by unfold DisjointPadRow; decide, toyFib_additive, quiet_additive,
+    toy_pads, rowsReach_quiet _ toyFib_additive, vanishesOn_quiet _, ?_⟩
+  intro h
+  obtain ⟨_, _, he⟩ := h (fun _ => 1)
+  exact (by decide : (0 : BitVec 1) ≠ 1) (congrFun he ())
 
 /-- Virtual Stage-1 cancellation: any Stage-0 mask shift `μ` with `FibM μ = 0` has a matching
 shift `ν` on `mS1` with `FibS1 ν = 0` cancelling `γ · SM μ` in `S_comb` (discharged trivially
@@ -402,6 +480,79 @@ theorem direct_mask_prhl_zero_dist (h2 : (2 : F) = 0) {tapeSize : Nat}
           prhl_bijection_coupling_zero_loss tapeSize _ _ Eq π hπ_inj hOutEq, fun D => ?_⟩
   rw [prhl_bijection_eq_mass tapeSize _ _ π hπ_inj hOutEq D, natAbsDiff_self]
 
+section Char2Split
+
+variable {m nf ns : Nat}
+    (base : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins m)
+    (γ : F) (fibPos : KMF → Fin nf → Idx) (fibWeight : KMF → Fin nf → F)
+    (stagePos : KS → Fin ns → Sum Idx KL) (stageWeight : KS → Fin ns → F)
+    (pencilCheck : PublicStatement Shape PubIo → Coins → Bool)
+
+/-- Reuse the table layout, observations and witness relation of the base system.
+The direct view has its own public check and does not emit the base coupling
+or run its view gate. Both mask tapes use the same weighted reads. The fibers
+read only codeword positions, while Stage 1 may read both halves. -/
+def ofChar2Split :
+    DirectMaskedUniformSystem F Idx (Sum Idx KL) KF KMF KL KS KW Shape PubIo Witness Coins where
+  pad := base.pad
+  row := base.row
+  disj := base.disj
+  γ := γ
+  FibT := base.Fib
+  ST := base.S
+  LR := base.LR
+  W := base.W
+  FibM := fun μ => readMap nf fibPos fibWeight (μ ∘ Sum.inl)
+  MaskLR := fun μ => add (base.LR (μ ∘ Sum.inl)) (μ ∘ Sum.inr)
+  SM := readMap ns stagePos stageWeight
+  FibS1 := fun μ => readMap nf fibPos fibWeight (μ ∘ Sum.inl)
+  S1 := readMap ns stagePos stageWeight
+  hFibT := base.hFib
+  hST := base.hS
+  hLR := base.hLR
+  hW := base.hW
+  hWu := base.hWu
+  hFibM := fun x y => (fLinear_readMap nf fibPos fibWeight).1 (x ∘ Sum.inl) (y ∘ Sum.inl)
+  hMaskLR := by
+    intro x y
+    change add (base.LR (add (x ∘ Sum.inl) (y ∘ Sum.inl))) _ = _
+    rw [base.hLR]
+    funext k
+    simp only [add, Function.comp_apply]
+    grind
+  hSM := (fLinear_readMap ns stagePos stageWeight).1
+  hFibS1 := fun x y => (fLinear_readMap nf fibPos fibWeight).1 (x ∘ Sum.inl) (y ∘ Sum.inl)
+  hS1 := (fLinear_readMap ns stagePos stageWeight).1
+  dataOfWitness := base.dataOfWitness
+  validWitness := base.validWitness
+  valid_same_wordClaim := base.valid_same_wordClaim
+  pencilCheck := pencilCheck
+
+/-- For the split tape, H1 and H2 on the base table suffice for the full
+five-component transcript distribution, including the public abort branch. -/
+theorem char2Split_prhl_zero_dist (h2 : (2 : F) = 0) {tapeSize : Nat}
+    (codec : DirectTapeCodec F Idx (Sum Idx KL) base.pad base.row tapeSize)
+    (hpads : PadsReachFibers base.pad base.row base.Fib)
+    (hrows : RowsReachStage base.row base.Fib base.S)
+    (stmt : PublicStatement Shape PubIo) (coins : Coins) (w0 w1 : Witness)
+    (hw0 : base.validWitness stmt w0) (hw1 : base.validWitness stmt w1) :
+    let sys := ofChar2Split base γ fibPos fibWeight stagePos stageWeight pencilCheck
+    let p := directProverDist sys codec stmt coins w0
+    let q := directProverDist sys codec stmt coins w1
+    PrhlTriple tapeSize p q Eq 0 ∧ PrhlCoupling tapeSize tapeSize p q Eq 0 ∧
+      ∀ D : Option (DirectMaskedView F KF KMF KL KS) → Bool, natAbsDiff (p.mass D) (q.mass D) = 0 := by
+  have hf := fLinear_readMap nf fibPos fibWeight
+  have hs := fLinear_readMap ns stagePos stageWeight
+  exact direct_mask_prhl_zero_dist h2
+    (ofChar2Split base γ fibPos fibWeight stagePos stageWeight pencilCheck) codec hpads hrows
+    (directLRReach_char2Split h2 hf.1 base.hLR)
+    (virtualStage1Cancel_of_linear h2 γ
+      (FibM := fun μ : Sum Idx KL → F => readMap nf fibPos fibWeight (μ ∘ Sum.inl))
+      (SM := readMap ns stagePos stageWeight) (fun c x => hf.2 c (x ∘ Sum.inl)) hs.2)
+    stmt coins w0 w1 hw0 hw1
+
+end Char2Split
+
 /-- **Zero Witness-Dependent Retry Leakage (`direct_mask_zero_retry_leakage`):**
 Whether `pencilCheck` passes depends exclusively on `(stmt, coins)` and never on the witness. -/
 theorem direct_mask_zero_retry_leakage
@@ -473,6 +624,10 @@ end ConcreteTeeth
 end Dsig.Crypto.UniformChar2MaskHvzk
 
 #assert_std_axioms
+  Dsig.Crypto.UniformChar2MaskHvzk.directLRReach_char2Split
+  Dsig.Crypto.UniformChar2MaskHvzk.directLRReach_of_pads_and_rows
+  Dsig.Crypto.UniformChar2MaskHvzk.directLRReach_toy
+  Dsig.Crypto.UniformChar2MaskHvzk.tooth_pads_and_rows_without_data_reach
   Dsig.Crypto.UniformChar2MaskHvzk.virtualStage1Cancel_of_linear
   Dsig.Crypto.UniformChar2MaskHvzk.direct_masked_ker_of_pencil
   Dsig.Crypto.UniformChar2MaskHvzk.h2_from_pencil_rank
@@ -481,6 +636,8 @@ end Dsig.Crypto.UniformChar2MaskHvzk
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskTape.shift_surjective
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.direct_mask_two_witness_bijection
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.direct_mask_prhl_zero_dist
+  Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.ofChar2Split
+  Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.char2Split_prhl_zero_dist
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.direct_mask_zero_retry_leakage
   Dsig.Crypto.UniformChar2MaskHvzk.tooth_unmasked_lr_leaks_without_h3
   Dsig.Crypto.UniformChar2MaskHvzk.tooth_omitting_mS1_breaks_direct_cancel
