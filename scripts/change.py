@@ -135,7 +135,9 @@ def row_file(path):
 
 def three_way(path, old, ours, theirs):
     """Git's own merge of one file. Edits that touch or overlap need a person."""
-    with tempfile.TemporaryDirectory(dir=Path.home() / 'claude-tmp') as d:
+    scratch = Path.home() / 'claude-tmp'
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as d:
         names = []
         for name, value in (('ours', ours), ('old', old), ('main', theirs)):
             (Path(d) / name).write_bytes(git('cat-file', 'blob', value[1]))
