@@ -22,3 +22,10 @@ export function addressGate(kept: Kept, network: { vault: string; instance: stri
 
 /** The most that a public account can pay out, its fee taken off. */
 export const mostOut = (balance: bigint) => balance > PAYMENT_FEE ? balance - PAYMENT_FEE : 0n;
+
+/** Step 5 on the overview: never claim only the sum is opened before the node reports `exit.legs === false`. */
+export function swapPrivacySummary(legs: boolean | undefined): string {
+  if (legs === true) return "Everybody in a batch gets one price. The sum of the orders is public, and the producers read yours.";
+  if (legs === false) return "Everybody in a batch gets one price. Only the sum of the orders is opened.";
+  return "Everybody in a batch gets one price.";
+}

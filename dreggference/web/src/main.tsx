@@ -4,6 +4,7 @@ import { render } from "solid-js/web";
 import { address32 } from "../wallet-ext/src/wire";
 import { type Chain, PLACE, createChain } from "./chain";
 import { appEnabled } from "./lib/action_outcome";
+import { swapPrivacySummary } from "./lib/own_account";
 import { base58, count, decimal, lasts, short, sol, some, token } from "./format";
 import { THEMES, type ThemePref, proverPhase, setTheme, theme } from "./lens";
 import { type Session, createSession } from "./session";
@@ -290,7 +291,7 @@ function FirstVisit(p: Context) {
     { name: "Deposit from Solana", href: "#/you/crossing", done: did("Added from Solana"), says: "SOL at your Solana address moves into the vault." },
     ...(directoryWrite(chain, "directory") ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name"), says: "Others can pay you by it. Your order for it is sealed until its batch is fixed." }] : []),
     { name: "Make a private note", href: "#/you/notes", done: did("Paid into the private balance"), says: "The deposit is public. What you do with the note is not." },
-    { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Collect a private swap"), says: (chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs === true ? "Everybody in a batch gets one price. The sum of the orders is public, and the producers read yours." : "Everybody in a batch gets one price. Only the sum of the orders is opened." },
+    { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Collect a private swap"), says: swapPrivacySummary((chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs) },
     { name: "Withdraw to Solana", href: "#/you/pay", done: did("Sent to Solana", "Shielded exit"), says: "Solana pays once it has checked the proof of the batch." },
   ]);
   const next = () => steps().findIndex(x => !x.done);

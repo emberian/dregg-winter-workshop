@@ -53,7 +53,7 @@ function intent(root: HTMLElement, d: { origin: string; review: Review; network:
   if (review.refused !== null) {
     root.replaceChildren(el("h1", "refused", "This request cannot be signed"), site(d.origin),
       el("p", "danger", "The wallet signs only what it can read, and it cannot read this: " + review.refused + "."), effects(review),
-      el("div", "row", button("Close", "primary", () => line.decide(null))));
+      el("div", "row answer", button("Close", "primary", () => line.decide(null))));
     return;
   }
   root.replaceChildren(el("h1", "", review.title), site(d.origin), el("p", "quiet", d.network === null ? "No Solana² network is pinned." : "Pinned network: " + d.network),
@@ -110,13 +110,13 @@ function network(root: HTMLElement, d: { diff: { field: string; from: string | n
       el("p", "", "The wallet will work this network, and no other until you say so. It checks what the network's node tells it against what is pinned here."),
       el("dl", "effects", ...plain.flatMap(f => d.diff.filter(x => x.field === f).flatMap(row))), committee,
       el("details", "", el("summary", "", "Everything that is pinned"), ...d.diff.filter(x => !plain.includes(x.field)).map(x => el("div", "change", el("strong", "", x.field), el("code", "to", x.to)))),
-      el("div", "row", button("Not now", "", () => line.decide(false)), button("Pin it", "primary", () => line.decide(true))));
+      el("div", "row answer", button("Not now", "", () => line.decide(false)), button("Pin it", "primary", () => line.decide(true))));
   }
   root.replaceChildren(el("h1", "", "Change the pinned network"),
     el("p", "danger", "The wallet will read bridge transactions and check batches against what is below. Change it only for a deployment you know. Every site's permissions end."),
     ...d.diff.map(x => el("div", "change", el("strong", "", x.field), el("code", "from", x.from ?? "not set"), el("code", "to", x.to))),
     committee,
-    el("div", "row", button("Keep the old one", "", () => line.decide(false)), button("Pin the new one", "primary", () => line.decide(true))));
+    el("div", "row answer", button("Keep the old one", "", () => line.decide(false)), button("Pin the new one", "primary", () => line.decide(true))));
 }
 
 function disclosure(root: HTMLElement, d: { origin: string; notes: Disclosable[] }, line: Line) {
@@ -155,7 +155,7 @@ function disclosure(root: HTMLElement, d: { origin: string; notes: Disclosable[]
     return el("div", "note", el("code", "", n.commitment.slice(0, 16) + " at " + n.leafIndex), el("span", "", n.amount + (/^0+$/.test(n.asset) ? " lamports" : " of " + n.asset.slice(0, 16))), pick);
   };
   root.replaceChildren(el("h1", "", "Show something about your notes"), site(d.origin), el("p", "quiet", "Only what you choose is shown, to this site, for the time it names."),
-    ...d.notes.map(note), preview, el("div", "row", button("Decline", "", () => line.decide(null)), show));
+    ...d.notes.map(note), preview, el("div", "row answer", button("Decline", "", () => line.decide(null)), show));
   void read();
 }
 

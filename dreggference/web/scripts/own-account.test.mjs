@@ -3,8 +3,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { plainly } from "../src/format.ts";
-import { PAYMENT_FEE, addressGate, mostOut } from "../src/lib/own_account.ts";
+import { PAYMENT_FEE, addressGate, mostOut, swapPrivacySummary } from "../src/lib/own_account.ts";
 import { settledSwap } from "../wallet-ext/src/ledger.ts";
+import { draw } from "../wallet-ext/src/ui.ts";
 
 const storage = () => { const m = new Map(); return { getItem: k => m.get(k) ?? null, setItem: (k, v) => { m.set(k, v); } }; };
 const V = { vault: "v", instance: "i" };
@@ -43,4 +44,69 @@ test("a settled swap is told in SOL and in the token, with what came back", () =
   assert.match(sell, /^You got 0\.0120274 SOL for 3\.15392 tUSD\. 7\.33184 tUSD were not traded/);
   assert.doesNotMatch(plainly(settledSwap(true, "7777", 1_048_576n, 4_000_000n, 0n), "7777"), /came back/);
   assert.match(plainly(settledSwap(false, "7777", 5n, 0n, 5n), "7777"), /^Nothing was traded/);
+});
+
+test("overview swap summary never claims only the sum is opened unless exit.legs is false", () => {
+  const told = swapPrivacySummary(true);
+  assert.match(told, /producers read yours/);
+  assert.doesNotMatch(told, /Only the sum of the orders is opened/);
+  const sealed = swapPrivacySummary(false);
+  assert.match(sealed, /Only the sum of the orders is opened/);
+  const loading = swapPrivacySummary(undefined);
+  assert.match(loading, /Everybody in a batch gets one price/);
+  assert.doesNotMatch(loading, /Only the sum of the orders is opened/);
+});
+
+function fakeDom() {
+  const make = tag => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      children: [],
+      append(...items) {
+        for (const item of items) if (item !== "") this.children.push(item);
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this.append(...items);
+      },
+      addEventListener() {},
+      setAttribute() {},
+    };
+    return node;
+  };
+  return { createElement: make };
+}
+
+test("long wallet dialogs keep their action row pinned with row answer", () => {
+  const prev = globalThis.document;
+  globalThis.document = fakeDom();
+  try {
+    const line = { attempt: async () => ({}), decide: async () => {} };
+    const review = { title: "Private swap", shown: "ab".repeat(32), refused: null, effects: [{ level: "pay", label: "Give", text: "0.05 SOL" }] };
+
+    const approvedRoot = globalThis.document.createElement("main");
+    draw(approvedRoot, "intent", { origin: "https://example.test", review, network: "Devnet" }, line);
+    assert.equal(approvedRoot.children.at(-1)?.className, "row answer");
+
+    const refusedRoot = globalThis.document.createElement("main");
+    draw(refusedRoot, "intent", { origin: "https://example.test", review: { ...review, refused: "unknown action" }, network: "Devnet" }, line);
+    assert.equal(refusedRoot.children.at(-1)?.className, "row answer");
+
+    const pinRoot = globalThis.document.createElement("main");
+    draw(pinRoot, "network", { diff: [{ field: "name", from: null, to: "Devnet" }], anchor: { epoch: 1, quorum: 3, committeeSize: 4 } }, line);
+    assert.equal(pinRoot.children.at(-1)?.className, "row answer");
+
+    const changeRoot = globalThis.document.createElement("main");
+    draw(changeRoot, "network", { diff: [{ field: "name", from: "Old", to: "New" }], anchor: { epoch: 2, quorum: 3, committeeSize: 4 } }, line);
+    assert.equal(changeRoot.children.at(-1)?.className, "row answer");
+
+    const discRoot = globalThis.document.createElement("main");
+    draw(discRoot, "disclosure", { origin: "https://example.test", notes: [{ commitment: "11".repeat(32), leafIndex: 0, amount: "100", asset: "0".repeat(64), innocent: false }] }, line);
+    assert.equal(discRoot.children.at(-1)?.className, "row answer");
+  } finally {
+    if (prev === undefined) delete globalThis.document;
+    else globalThis.document = prev;
+  }
 });
