@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from change_plan import ARTS, GATES, Job, Tree, git, plan
+from change_plan import ARTS, GATES, Job, Tree, git, plan, retry_jobs
 
 
 def say(line):
@@ -386,13 +386,15 @@ def execute(args):
             tree, changed = candidate(tmp, parent, before, edits, msg)
             rev = tree.commit
             say(f'main {parent[:12]}, candidate {rev[:12]}\n' + '\n'.join('  ' + f for f in sorted(changed)))
+            selected, notes = plan(tree, parent, changed)
             if attempt:
-                jobs = []
-                say('main advanced, retaining the checked source delta')
+                jobs = retry_jobs(previous, selected, old_tree, tree)
+                say(f'main advanced, reusing {len(selected) - len(jobs)} unchanged checks')
             else:
-                jobs, notes = plan(tree, parent, changed)
+                jobs = selected.copy()
                 for note in notes:
                     say('  ' + note)
+            previous, old_tree = selected, tree
             gate = Job('lb', ('scripts/check-artifacts', rev))
             if args.land and gate not in jobs:
                 jobs.append(gate)

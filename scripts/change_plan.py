@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Select narrow checks from the proposed Git tree. Never inspect a neighbour's checkout."""
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath as Path
 import io
 import os
@@ -53,6 +53,7 @@ class Job:
     cwd: str = '.'
     env: tuple = ()
     npm: bool = False
+    sources: frozenset = field(default_factory=frozenset, compare=False, repr=False)
 
     def __str__(self):
         return f'{self.engine} {self.cwd} ' + shlex.join(self.env + self.args)
@@ -86,16 +87,24 @@ def lean(tree, files, rows, notes):
         raise ValueError('no Lake project for ' + ', '.join(sorted(unknown)))
     names = {modules[f][1] for f in files}
     targets = defaultdict(set)
-    # Restrict imports to direct clients. A build of a client also builds its imports.
+    # Ask for direct clients. Track their full import closure to decide whether a
+    # green can be carried over a concurrent change to main.
+    imports, paths = {}, defaultdict(set)
     for f, s in tree.texts(modules).items():
-        if f in files or any(n in names for n in re.findall(
-                r'^\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([\w.\']+)', s, re.M)):
-            d, mod = modules[f]
+        d, mod = modules[f]
+        paths[mod].add(f)
+        imports[f] = set(re.findall(r"^[ \t]*(?:public )?(?:meta )?import (?:all )?([\w.']+)", s, re.M))
+        if f in files or names & imports[f]:
             targets[d].add('+' + mod)
     if not targets:
         raise ValueError('no surviving Lean module or importer to check')
     for d, mods in sorted(targets.items()):
-        yield Job('lb', ('lake', '--log-level=error', 'build', *sorted(mods)), d)
+        deps, todo = set(), [m[1:] for m in mods]
+        while todo:
+            for path in paths[todo.pop()] - deps:
+                deps.add(path)
+                todo.extend(imports[path])
+        yield Job('lb', ('lake', '--log-level=error', 'build', *sorted(mods)), d, sources=frozenset(deps))
     for name, kind, d, target, args, outputs, cap, after in rows:
         if any(proj == d and root in names and (target == exe if kind == 'lean'
                else re.search(r'(?<![\w-])' + re.escape(exe) + r'(?![\w-])', target))
@@ -373,3 +382,60 @@ def pool_cargo(job):
     sep = args.index('--')
     return Job('lb', ('cargo', 'test', '--locked', *pkg, *target_args(target), *flags, '--',
                       *args[len(flags):sep], *args[sep+1:]))
+
+def cargo_roots(tree, crate):
+    """Local dependencies, including workspace aliases and test/build dependencies."""
+    manifests = tree.texts(f for f in tree.files if Path(f).name == 'Cargo.toml')
+    configs = {str(Path(f).parent): tomllib.loads(s) for f, s in manifests.items()}
+    workspace = configs.get('.', {}).get('workspace', {}).get('dependencies', {})
+    todo = [crate[5:]] if crate.startswith('path:') else [
+        d for d, cfg in configs.items() if cfg.get('package', {}).get('name') == crate]
+    found = set()
+    while todo:
+        d = todo.pop()
+        if d in found:
+            continue
+        found.add(d)
+        cfg = configs.get(d, {})
+        for table in [cfg, *cfg.get('target', {}).values()]:
+            for section in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+                for name, spec in table.get(section, {}).items():
+                    root = d
+                    if isinstance(spec, dict) and spec.get('workspace'):
+                        spec, root = workspace.get(name), '.'
+                    if isinstance(spec, dict) and 'path' in spec:
+                        todo.append(os.path.normpath(os.path.join(root, spec['path'])))
+    return tuple(d + '/' for d in found)
+
+
+def retry_jobs(previous, selected, old, tree):
+    """Compare consecutive candidate trees, not the moving shared checkout."""
+    delta = {f for f in old.files.keys() | tree.files.keys() if old.files.get(f) != tree.files.get(f)}
+    lake_config = any(Path(f).name in ('lakefile.toml', 'lakefile.lean', 'lean-toolchain', 'lake-manifest.json')
+                      for f in delta)
+    roots = {}
+    emitting = any(j.args[0] == 'scripts/emit-all' for j in selected)
+
+    def needed(job):
+        if job.args[0] == 'git':  # diff --check, restricted to our own delta
+            return False
+        if job not in previous:
+            return True
+        if job.args[0] == 'lake':
+            prior = next(j for j in previous if j == job)
+            return lake_config or prior.sources != job.sources or bool(job.sources & delta)
+        if job.args[0] == 'scripts/emit-all':
+            return True  # the emission cache decides which jobs have changed
+        if job.engine == 'desk' or job.args[0] == 'cargo':
+            a = job.args
+            crate = a[1] if job.engine == 'desk' else (a[4] if a[3] == '-p' else 'path:' + str(Path(a[4]).parent))
+            if crate not in roots:
+                roots[crate] = cargo_roots(tree, crate)
+            return emitting or not roots[crate] or any(
+                f in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', ARTS, GATES) or
+                f.startswith(roots[crate] + ('.cargo/', 'scripts/emit')) for f in delta)
+        if job.cwd != '.':
+            directory = 'dreggference/web' if job.cwd.startswith('dreggference/web') else job.cwd
+            return any(f.startswith(directory + '/') for f in delta)
+        return bool(set(job.args) & delta)
+    return [job for job in selected if needed(job)]

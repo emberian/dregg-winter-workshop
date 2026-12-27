@@ -146,7 +146,7 @@ Wait once, even when the queue is long. Read the printed log path to see the out
 * **Green (0)** means the listed checks passed. With `land`, it also checked the artifact registry
   and pushed the printed commit. Main can advance during the run. Independent rows of
   `scripts/integrator-gates.tsv`, `scripts/artifacts.tsv` and `.gitignore` merge on retry.
-  Only the artifact check repeats on a push retry. The shared checkout and index stay as they were. Verify with `git show <commit>`.
+  A retry replans, rechecks affected targets and checks the new commit’s artifacts. The shared checkout and index stay as they were. Verify with `git show <commit>`.
 * **Red (1)** gives a diagnostic. Read the log before fixing it.
 * **No answer (2)** gives the blocker. Report it with the log on `dww`. A conflict needs a clean copy.
 

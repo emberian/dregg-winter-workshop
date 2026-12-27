@@ -138,6 +138,53 @@ class Candidate(unittest.TestCase):
         self.assertEqual(git('write-tree'), staged)
         self.assertEqual(git('rev-parse', 'HEAD').decode().strip(), self.base)
 
+    def test_racing_importer_prevents_push(self):
+        remote = self.scratch / 'origin'
+        git('init', '-q', '--bare', str(remote))
+        git('remote', 'add', 'origin', str(remote))
+        self.write('p/lakefile.toml', 'name="p"')
+        self.write('p/M.lean', 'def n := 1')
+        self.write('p/Client.lean', 'import M\n#check n')
+        git('add', '--', 'p/M.lean', 'p/lakefile.toml', 'p/Client.lean')
+        git('commit', '-qm', 'modules')
+        git('push', '-q', 'origin', 'main')
+        self.base = git('rev-parse', 'HEAD').decode().strip()
+        peer, _ = self.make({'p/Client.lean': 'import M\nexample : n = 1 := rfl'})
+        self.write('p/M.lean', 'def n := 2')
+
+        def builder(tmp, name, parent, tree, jobs, logs):
+            self.assertTrue(any('+Client' in j.args for j in jobs))
+            if parent == self.base:
+                git('push', '-q', 'origin', peer.commit + ':refs/heads/main')
+                return 0, ''
+            return 1, 'Client.lean:2 rfl failed'
+
+        with patch.object(c, 'check', builder), patch.object(Path, 'home', return_value=self.scratch):
+            self.assertEqual(c.main(['land', '--lane', 'fixture', 'p/M.lean']), 1)
+        self.assertEqual(git('rev-parse', 'origin/main').decode().strip(), peer.commit)
+
+    def test_retry_ignores_unrelated_changes_but_tracks_dependencies(self):
+        files = {'p/lakefile.toml': 'name="p"', 'p/D.lean': 'def x := 1',
+                 'p/M.lean': 'import D\ndef n := x', 'p/Client.lean': 'import M'}
+        old, _ = self.make(files)
+        jobs, _ = plan(old, self.base, {'p/M.lean'})
+        unrelated, _ = self.make(files | {'p/Sibling.lean': 'def k := 1'})
+        self.assertEqual(c.retry_jobs(jobs, jobs, old, unrelated), [])
+        peer, _ = self.make(files | {'p/D.lean': 'def x := 2'})
+        self.assertEqual(c.retry_jobs(jobs, jobs, old, peer), jobs)
+
+    def test_rust_retry_follows_workspace_path_dependencies(self):
+        files = {'Cargo.toml': '[workspace.dependencies]\ndep={path="dep"}',
+                 'a/Cargo.toml': '[package]\nname="pkg"\n[dependencies]\ndep.workspace=true',
+                 'dep/Cargo.toml': '[package]\nname="dep"',
+                 'dep/src/lib.rs': 'pub const N: u8 = 1;'}
+        old, _ = self.make(files)
+        jobs = [Job('desk', ('cargo', 'pkg', '--lib'))]
+        other, _ = self.make(files | {'b/src/lib.rs': 'pub fn f() {}'})
+        self.assertEqual(c.retry_jobs(jobs, jobs, old, other), [])
+        peer, _ = self.make(files | {'dep/src/lib.rs': 'pub const N: u8 = 2;'})
+        self.assertEqual(c.retry_jobs(jobs, jobs, old, peer), jobs)
+
     def test_lane_defaults_exclude_neighbors(self):
         def lock(name, file):
             return dict(resource='file:mac:' + str(Path.cwd() / file), holder=dict(channel='dww', name=name))
