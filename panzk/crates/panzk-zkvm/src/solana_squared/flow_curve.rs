@@ -4024,20 +4024,56 @@ mod tests {
         ct.w_compressed.pop();
         assert_eq!(sum.push(&ct), Err(FlowError::MalformedCiphertext));
         ct.w_compressed.push(0xff);
-        // Recreate 65,536 identical pushes without decoding 5 GiB in a unit test.
+        // Fast-forward 256 full 65,536-order chunks (16,777,216 pushes) while calling `push`
+        // at every chunk boundary so the `% FLOW_MODULUS_Q` reduction in `push` is exercised
+        // past the `u128` overflow thresholds of both `u` (4,194,304) and `w` (16,777,216).
+        // Deleting the reduction overflows `u128` inside `push` (panics in debug; wraps mod
+        // `2^128` in release and mismatches `Q0`/`Q1` CRT residues).
         assert_eq!(sum.count, 1);
-        for x in sum.u.iter_mut().flatten().chain(&mut sum.w) {
-            *x *= 65_536;
+        let one_u = sum.u.clone();
+        let one_w = sum.w;
+        for chunk in 0..256u32 {
+            if chunk > 0 {
+                sum.push(&ct).unwrap();
+            }
+            for (x, &one) in sum.u.iter_mut().flatten().zip(one_u.iter().flatten()) {
+                *x = x.wrapping_add(one * 65_535);
+            }
+            for (x, &one) in sum.w.iter_mut().zip(&one_w) {
+                *x = x.wrapping_add(one * 65_535);
+            }
+            sum.count += 65_535;
         }
-        sum.count = 65_536;
+        assert_eq!(sum.count, 256 * 65_536);
         sum.push(&ct).unwrap();
-        let got = sum.finish(65_537).unwrap();
-        let times = |[a, b]: [u64; 2]| [mul_mod(a, 65_537, Q0), mul_mod(b, 65_537, Q1)];
+        let ct2 = FlowOrderCiphertext {
+            venue_id: ct.venue_id,
+            escrow_note_cm: [2; 32],
+            u_compressed: (0..FLOW_U_COMPRESSED_BYTES).map(|i| ((i * 37 + 13) & 0xff) as u8).collect(),
+            w_compressed: (0..FLOW_W_COMPRESSED_BYTES).map(|i| ((i * 53 + 7) & 0xff) as u8).collect(),
+        };
+        sum.push(&ct2).unwrap();
+        let reps = 256u64 * 65_536 + 1;
+        let total = (reps + 1) as u32;
+        let got = sum.finish(total).unwrap();
+        let combine = |[a, b]: [u64; 2], [c, d]: [u64; 2]| [
+            add_mod(mul_mod(a, reps, Q0), c, Q0),
+            add_mod(mul_mod(b, reps, Q1), d, Q1),
+        ];
         let u = ct.decompress_u().unwrap();
-        assert!(got.u_sum.iter().flatten().zip(u.iter().flatten()).all(|(&x, &y)| x == times(y)));
-        assert_eq!(got.w_sum, ct.decompress_w().unwrap().map(times));
+        let u2 = ct2.decompress_u().unwrap();
+        assert!(got
+            .u_sum
+            .iter()
+            .flatten()
+            .zip(u.iter().flatten().zip(u2.iter().flatten()))
+            .all(|(&x, (&y, &y2))| x == combine(y, y2)));
+        let w = ct.decompress_w().unwrap();
+        let w2 = ct2.decompress_w().unwrap();
+        let expected_w: CrtPoly = std::array::from_fn(|i| combine(w[i], w2[i]));
+        assert_eq!(got.w_sum, expected_w);
         assert_eq!(got.venue_id, ct.venue_id);
-        assert_eq!(got.order_count, 65_537);
+        assert_eq!(got.order_count, total);
         assert!(matches!(FlowBatchAccumulator::new().finish(1), Err(FlowError::InvalidParameters)));
         assert_eq!(try_sum_flow_batch(ct.venue_id, &[]).unwrap().venue_id, ct.venue_id);
     }
