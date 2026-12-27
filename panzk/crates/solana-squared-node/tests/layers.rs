@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A network with a child, as a visitor of its page has it: an account goes from Solana into the network and from there into the child, and comes home with and without whoever collects the
-//! child's messages; and an order from another chain has one record.
+//! child's messages.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -95,46 +95,4 @@ fn an_account_goes_down_and_comes_home_with_and_without_the_collector() {
     assert_eq!((&v["here"]["count"], &v["shell"]), (&json!("7"), &Value::Null));
     let v = n.step(&id, "touch", json!({}));
     assert_eq!(v["here"]["count"], "8", "it is the network's again");
-
-    // Two orders: one filled, and one that nobody filled in time. Each has one record.
-    let fill = n.ask(true, "/layers/orders", json!({ "lamports": 40_000_000, "seconds": 600 })).unwrap();
-    let at = format!("/layers/orders/{}", fill["id"].as_str().unwrap());
-    assert!(fill["record"].is_null() && fill["settle_call"].is_null());
-    let v = n.ask(true, &format!("{at}/expire"), json!({})).unwrap();
-    assert!(v["record"].is_null() && v["log"][0]["refused"].is_string(), "not before its time");
-    let v = n.ask(true, &format!("{at}/fill"), json!({})).unwrap();
-    assert_eq!((&v["record"]["kind"], &v["record"]["payee"]), (&json!("filled"), &fill["payee"]));
-    let v = n.ask(true, &format!("{at}/fill"), json!({})).unwrap();
-    assert!(v["log"][2]["refused"].is_string(), "once");
-    let t = Instant::now();
-    while n.ask(false, &at, json!(null)).unwrap()["arrived"] != "40000000" {
-        assert!(t.elapsed() < Duration::from_secs(60), "the deposit is in the ledger");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    // The process has it back for the next visitor, and still says what arrived.
-    let account = format!("/light/account/{}", fill["to"].as_str().unwrap());
-    let left = |v: Result<Value, String>| v.ok().and_then(|v| v["lamports"].as_str().map(|l| l != "0")).unwrap_or(false);
-    while left(n.ask(false, &account, json!(null))) {
-        assert!(t.elapsed() < Duration::from_secs(180), "the lamports are taken back");
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    let filled = n.ask(false, &at, json!(null)).unwrap();
-    assert_eq!(filled["arrived"], "40000000");
-    assert!(n.ask(true, "/layers/orders", json!({ "lamports": 1_000_000_000 })).is_err(), "more than one visitor may take at once");
-    let late = n.ask(true, "/layers/orders", json!({ "seconds": 3 })).unwrap();
-    let at = format!("/layers/orders/{}", late["id"].as_str().unwrap());
-    std::thread::sleep(Duration::from_secs(5));
-    let v = n.ask(true, &format!("{at}/fill"), json!({})).unwrap();
-    assert!(v["record"].is_null(), "not after its time");
-    let v = n.ask(true, &format!("{at}/expire"), json!({})).unwrap();
-    assert_eq!((&v["record"]["kind"], v["settle_call"].as_str().map(str::len)), (&json!("expired"), Some(2 * 610)));
-    // Those are calls that the escrow takes: its bytes, run by the Lean project's `evm-order-escrow`.
-    let Some(run) = std::env::var_os("EVM_ORDER_ESCROW") else { return eprintln!("EVM_ORDER_ESCROW names no evm-order-escrow, so the escrow was not run on these calls") };
-    let dir = tempfile::tempdir().unwrap();
-    for (name, v) in [("filled", &filled), ("expired", &v)] {
-        for call in ["fund", "settle"] {
-            std::fs::write(dir.path().join(format!("{name}.{call}")), hex::decode(v[format!("{call}_call")].as_str().unwrap()).unwrap()).unwrap();
-        }
-    }
-    assert!(std::process::Command::new(run).arg(dir.path()).status().unwrap().success(), "the escrow takes what the page shows");
 }

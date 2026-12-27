@@ -3,19 +3,19 @@
 //!
 //! * [`trips`]: an account of a Solana program that goes from Solana into the network, from there into a child of it ([`crate::child`]), and home, also when whoever collects the child's
 //!   messages is gone;
-//! * [`swaps`]: one step in two networks that know nothing of each other;
-//! * [`orders`]: an order from an Ethereum chain, filled by a deposit in the vault or expired, and the calls that its escrow there takes.
+//! * [`swaps`]: one step in two networks that know nothing of each other.
 //!
-//! It holds one key of its own, which holds the travelling accounts and pays for everything, so nobody's wallet is asked for anything. Before each act it looks that this key has enough
-//! ([`Desk::provided`]), and what a visitor's order deposits it takes back ([`orders`]). What it does with the network anybody could do: it sends messages to its gateway and transactions to
-//! L1. The gateway passes `/layers` on to it when the manifest names it (`layers_url`).
+//! **It is a demonstration, and it is the holder of what it shows.** It has one key of its own, which holds the travelling accounts and pays for everything, and it has the keys of both people of
+//! a swap. So nothing of a visitor's is in it, and it is no way to move anything of theirs. What a user's own wallet signs between chains is elsewhere: deposits and exits by the bridge
+//! program, orders from an EVM chain by its escrow, and orders to one by [`panzk_zkvm::solana_squared::reverse_order`].
+//!
+//! Before each act it looks that its key has enough ([`Desk::provided`]). What it does with the network anybody could do: it sends messages to its gateway and transactions to L1. The gateway
+//! passes `/layers` on to it when the manifest names it (`layers_url`).
 
-mod orders;
 mod swaps;
 pub use swaps::proof_vaults;
 mod trips;
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -62,9 +62,6 @@ struct Desk {
     chain: Chain,
     child: Child,
     trips: Mutex<trips::Trips>,
-    orders: Mutex<BTreeMap<String, orders::Kept>>,
-    /// The orders that were filled and whose lamports are to come back.
-    out: Mutex<Vec<orders::Out>>,
     swaps: Mutex<swaps::Swaps>,
     /// One batch of the child at a time, and one transaction on L1.
     settles: Mutex<()>,
@@ -213,9 +210,6 @@ impl Desk {
             (true, ["layers", "swaps"]) => self.swap(&asked()?),
             (false, ["layers", "swaps", id]) => self.swap_seen(id),
             (true, ["layers", "swaps", id, "next"]) => self.swap_next(id),
-            (true, ["layers", "orders"]) => self.order(&asked()?),
-            (false, ["layers", "orders", id]) => self.seen(id),
-            (true, ["layers", "orders", id, what]) => self.close(id, what),
             _ => Err("no such thing here".into()),
         }
     }
@@ -249,7 +243,7 @@ pub async fn run(o: LayersOptions) -> Result<(), String> {
         let l1 = SolanaRpcL1Client::from_manifest(&m, Some(&o.key_file), None)?;
         let node = m.light_client_url.trim_end_matches('/').to_string();
         let me = key.verifying_key().to_bytes();
-        let d = Desk { m, node, l1, key, me, chain, child, trips: Mutex::default(), orders: Mutex::default(), out: Mutex::default(), swaps: Mutex::default(), settles: Mutex::new(()), sends: Mutex::new(()), provides: Mutex::new(()) };
+        let d = Desk { m, node, l1, key, me, chain, child, trips: Mutex::default(), swaps: Mutex::default(), settles: Mutex::new(()), sends: Mutex::new(()), provides: Mutex::new(()) };
         Ok::<_, String>((Arc::new(d), o.bind_addr))
     });
     let (desk, at) = desk.await.map_err(|e| e.to_string())??;
@@ -259,8 +253,6 @@ pub async fn run(o: LayersOptions) -> Result<(), String> {
     eprintln!("what goes on between layers is at http://{at}/layers");
     let d = desk.clone();
     std::thread::spawn(move || d.collect());
-    let d = desk.clone();
-    std::thread::spawn(move || d.take_back());
     crate::front::listen(listener, 64, move |_, req| desk.clone().serve(req)).await;
     Ok(())
 }

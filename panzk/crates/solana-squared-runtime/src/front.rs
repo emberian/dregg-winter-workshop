@@ -265,7 +265,7 @@ pub fn looks(path: &str) -> bool {
         || tail("/names/letters/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || tail("/ledger/").is_some_and(|p| p.split('/').count() <= dsig_solana_wire::wind_out::MAX_WAY && p.split('/').all(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit())))
         || tail("/child/").is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
-        || tail("/layers/trips/").or(tail("/layers/orders/")).or(tail("/layers/swaps/")).is_some_and(named)
+        || tail("/layers/trips/").or(tail("/layers/swaps/")).is_some_and(named)
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
@@ -322,8 +322,8 @@ pub fn proves(method: &Method, path: &str) -> bool {
 /// Whether `POST /node<path>` is a step of what [`crate::layers`] shows.
 pub fn shows(path: &str) -> bool {
     match path.strip_prefix("/layers/").map(|p| p.split('/').collect::<Vec<_>>()).as_deref() {
-        Some(["trips" | "orders" | "swaps"]) => true,
-        Some(["trips", id, "down" | "count" | "touch" | "vanish" | "home"] | ["orders", id, "fill" | "expire"] | ["swaps", id, "next"]) => id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        Some(["trips" | "swaps"]) => true,
+        Some(["trips", id, "down" | "count" | "touch" | "vanish" | "home"] | ["swaps", id, "next"]) => id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit()),
         _ => false,
     }
 }
@@ -944,7 +944,7 @@ mod tests {
             // `GET`, `POST /x` is a row of both; the names after the first have its method.
             let (get, post) = (names.contains("GET"), names.contains("POST"));
             for path in said.iter().filter_map(|s| s.find('/').map(|i| &s[i..])) {
-                let steps: &[&str] = if path.starts_with("/layers/trips/<id>/<step>") { &["down", "count", "touch", "vanish", "home"] } else { &["fill", "expire"] };
+                let steps = ["down", "count", "touch", "vanish", "home"];
                 for step in steps {
                     let path = path.split('?').next().unwrap().replace("<step>", step).replace("<id>", "0123456789abcdef").replace("<64 hex>", &"ab".repeat(32)).replace("<100 hex>", &"ab".repeat(50));
                     let path = path.replace("<number>/<", "1/<").replace("<number>", "1").replace("<n>", "1").replace("<from>", "1").replace("<text>", "1").replace("<account>", &solana_address::Address::new_from_array([7; 32]).to_string()).replace("<lamports>", "1");
@@ -1087,7 +1087,7 @@ mod tests {
         for p in ["/rpc", "/peer", "/v1/prover/submit", "/improve/", "/watchtower/preconf", "/pool/buckets"] {
             assert!(!takes(p), "{p}");
         }
-        assert!(["/layers/trips", "/layers/orders", "/layers/trips/0123456789abcdef/vanish", "/layers/orders/0123456789abcdef/fill"].iter().all(|p| acts(p, b"").is_ok()));
+        assert!(["/layers/trips", "/layers/swaps", "/layers/trips/0123456789abcdef/vanish", "/layers/swaps/0123456789abcdef/next"].iter().all(|p| acts(p, b"").is_ok()));
         // A certificate has a way of its own, and nothing else does.
         assert!(acts("/improve", br#"{"kind":"bounty_improve"}"#).is_ok() && acts("/improve/check", b"{}").is_ok());
         // Anybody may bring an account home out of a child, by a batch with its proof.
@@ -1106,7 +1106,7 @@ mod tests {
         assert!(acts("/submit", br#"{"kind":"agent_move","what":{"move":"adopt","mind_hex":"00","brain":{"slbc_hex":""}}}"#).is_err());
         assert!(looks("/agents") && looks(&format!("/light/agent/{}", "ab".repeat(32))) && !looks("/light/agent/1"));
         assert!(acts("/submit", br#"{"kind":"agent_create","mind_hex":"00"}"#).is_ok() && acts("/submit", br#"{"kind":"agent_create","brain":{"slbc_hex":""}}"#).is_err());
-        for (p, b) in [("/submit", r#"{"kind":"treasury_create"}"#), ("/submit", r#"{"kind":"shielded_faucet"}"#), ("/submit", "[]"), ("/rpc", "{}"), ("/peer", "{}"), ("/v1/prover/submit", "{}"), ("/layers", ""), ("/layers/trips/0123456789abcdef", ""), ("/layers/trips/../down", ""), ("/layers/orders/0123456789abcdef/down", "")] {
+        for (p, b) in [("/submit", r#"{"kind":"treasury_create"}"#), ("/submit", r#"{"kind":"shielded_faucet"}"#), ("/submit", "[]"), ("/rpc", "{}"), ("/peer", "{}"), ("/v1/prover/submit", "{}"), ("/layers", ""), ("/layers/trips/0123456789abcdef", ""), ("/layers/trips/../down", ""), ("/layers/swaps/0123456789abcdef/down", ""), ("/layers/orders", ""), ("/layers/orders/0123456789abcdef/fill", "")] {
             assert!(acts(p, b.as_bytes()).is_err(), "{p} {b}");
         }
     }

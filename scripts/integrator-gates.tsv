@@ -789,7 +789,7 @@ atomic-vaults	solana-squared-runtime	lib	-	layers::swaps::proof_vaults::two_proo
 return-sweep-node	solana-squared-runtime	lib	-	crosschain_solver::sweep::sponsor_can_only_fund_the_committed_sweep	light	-	--exact
 return-sweep-settlement	solana-squared-runtime	lib	-	book::tests::sweep::spend_sweep_change_and_recover_the_tokens_once book::tests::sweep::a_pool_without_tokens_opens_no_house_book book::tests::sweep::spend_both_registered_returns	light	-	--exact
 child-ledgers	solana-squared-runtime	lib	-	core::child_seeds_match_the_framed_tape_at_chunk_boundaries	light	-	-
-child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow	--nocapture
+child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
 ssq-mirror-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:mirror	-	restore_and_reject_an_omitted_bit_or_insufficient_stake	light	-	--exact
 ssq-credential-wallet	panzk-ledger	lib	-	uniform_blind_vc::	light	-	-
 ssq-credential-wallet	panzk-vm	lib	-	uniform_blind_vc:: pool5_joinsplit_poi::	light	-	-

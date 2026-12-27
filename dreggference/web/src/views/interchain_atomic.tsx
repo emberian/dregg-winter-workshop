@@ -9,7 +9,6 @@ import { count } from "../format";
 import type { Session } from "../session";
 import { Badge, Copy, type Fact, Facts, Panel, TheoremChip } from "../ui";
 import { EvmOnboardingCard } from "./evm_onboarding_card";
-import { Orders } from "./layers";
 import "./interchain_atomic.css";
 
 const CAPTURE = captured as unknown as Capture;
@@ -58,7 +57,6 @@ export function InterchainAtomic(p: { at?: string; chain?: LiveChain | undefined
           }</For></tbody>
         </table>
       </Panel>
-      <Show when={p.chain?.runs().layers && p.chain}>{chain => <Orders chain={chain()} />}</Show>
     </>}>{id => <>
       <div class="ia-toolbar">
         <h1>{CAPTURE.chains[id].name}</h1>

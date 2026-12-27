@@ -1,23 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // What goes on between ledgers, on accounts that the network's own demonstration holds (`solana-squared layers`): a program's account that goes into a ledger settled on this one and comes
-// home, with and without that ledger's operator, one swap in two networks, and an order from an Ethereum chain. Every value here is what the network, the ledger below or Solana answers.
-import { For, type JSX, Match, Show, Switch, createSignal, onCleanup } from "solid-js";
+// home, with and without that ledger's operator, and one swap in two networks. Every value here is what the network, the ledger below or Solana answers.
+import { For, type JSX, Match, Show, Switch, createSignal } from "solid-js";
 import type { Chain } from "../chain";
-import { base58, count, decimal, ms, short, size, sol, some, units } from "../format";
+import { base58, ms, short, size, some } from "../format";
 import { Choice, Copy, type Fact, Facts, Field, Go, Panel, TheoremChip, doing } from "../ui";
 import { directory } from "../objects";
 import "./layers.css";
 
-type Note = { what: string; ms: string; seq?: string; by?: number; count?: string; refused?: string; lost?: number; messages?: number; proved_ms?: string; proof_bytes?: string; units?: string };
+type Note = { what: string; ms: string; seq?: string; by?: number; count?: string; refused?: string; lost?: number; messages?: number; proved_ms?: string; proof_bytes?: string };
 type Held = { count: string; number: string; lamports?: string; told?: string | null };
 type Trip = {
   id: string; address: string; alone: boolean; waiting: number; log: Note[];
   solana: { bridge: boolean } | null; here: Held | null; below: Held | null;
   shell: { number: string; child: string; program: string; left_as: string } | null;
-};
-type Order = {
-  id: string; intent: string; lamports: string; wei: string; to: string; payee: string; maker: string; expiry: string; now: string; record_at: string; arrived: string | null;
-  record: { kind: "filled" | "expired"; at: string; payer: string; payee: string; bytes: string } | null; fund_call: string; settle_call: string | null; log: Note[];
 };
 
 /** Ask the demonstration, by way of the node that this page reads. */
@@ -61,7 +57,7 @@ POST /layers/swaps/<id>/next`}</pre>
 }
 
 // Demo IDs identify a mutable run. Keep them out of shared URLs and public navigation.
-function Resume<T extends { id: string }>(p: { chain: Chain; kind: "trip" | "swap" | "order"; restore: (value: T) => void }) {
+function Resume<T extends { id: string }>(p: { chain: Chain; kind: "trip" | "swap"; restore: (value: T) => void }) {
   const [id, setId] = createSignal("");
   const read = doing(async () => {
     const key = id().trim().toLowerCase();
@@ -71,7 +67,7 @@ function Resume<T extends { id: string }>(p: { chain: Chain; kind: "trip" | "swa
     p.restore(value);
   });
   return <details class="settings">
-    <summary>Resume {p.kind === "order" ? "an order" : "a " + p.kind}</summary>
+    <summary>Resume a {p.kind}</summary>
     <div class="form">
       <Field name="Demonstration ID" value={id()} set={setId} />
       <Go of={read} name={`Open ${p.kind}`} busy="Looking up…" quiet />
@@ -199,80 +195,5 @@ function Swaps(p: { chain: Chain }) {
         <Log of={s().log} say={said_} />
       </>}</Show>
     </Panel>
-  </>;
-}
-
-// --- Orders from Ethereum ---
-
-const time = (s: string) => new Date(Number(s) * 1000).toLocaleTimeString();
-const did = (n: Note): [JSX.Element, JSX.Element?] => {
-  const asked = n.what === "fill" ? "Fill" : "Expire";
-  return n.refused ? [`${asked}: refused by the vault program`, <>Solana says <code>{n.refused.replace(/^sendTransaction: | \(-?\d+\)$/g, "")}</code></>] : [`${asked}: recorded on Solana`, `${count(Number(n.units))} compute units`];
-};
-
-export function Orders(p: { chain: Chain }) {
-  const [order, setOrder] = createSignal<Order>(), [amount, setAmount] = createSignal(""), [seconds, setSeconds] = createSignal("600");
-  const make = doing(async () => {
-    const n = units(amount(), 9), s = Number(seconds());
-    if (!n || n < 1_000_000n || n > 100_000_000n) throw new Error("Enter an amount from 0.001 to 0.1 SOL.");
-    if (!Number.isInteger(s) || s < 3 || s > 86_400) throw new Error("Enter a time from 3 seconds to a day.");
-    setOrder(await ask<Order>(p.chain, "/orders", { lamports: Number(n), seconds: s }));
-  });
-  let active = true;
-  onCleanup(() => { active = false; });
-  /** The deposit is in one of the next batches. */
-  const arrives = async () => {
-    for (let i = 0; active && i < 20; i++) {
-      const o = order();
-      if (o?.record?.kind !== "filled" || o.arrived) return;
-      await new Promise(r => setTimeout(r, 1500));
-      if (!active || order()?.id !== o.id) return;
-      const now = await ask<Order>(p.chain, "/orders/" + o.id).catch(() => undefined);
-      if (now && order()?.id === now.id) setOrder(now);
-    }
-  };
-  const close = (what: string) => doing(async () => { setOrder(await ask<Order>(p.chain, `/orders/${order()!.id}/${what}`, {})); void arrives(); });
-  const fill = close("fill"), expire = close("expire"), look = doing(async () => { setOrder(await ask<Order>(p.chain, "/orders/" + order()!.id)); });
-  const busy = () => [fill, expire, look].some(d => d.state().is === "busy");
-  const facts = (o: Order): Fact[] => [
-    ["Destination", <>{sol(o.lamports)} in <Account of={o.to} /></>],
-    ["Simulated payment", <>{decimal(BigInt(o.wei), 18)} ETH to <Copy text={"0x" + o.payee} what="the payee" /></>],
-    ["Simulated refund", <Copy text={"0x" + o.maker} what="the maker" />],
-    ["Can be filled until", <>{time(o.expiry)} by Solana's clock, which said {time(o.now)}</>],
-    ["Record", o.record ? <>{o.record.kind} at {time(o.record.at)}, by <Copy text={base58(o.record.payer)} what="who wrote it" /></> : "none yet", o.record ? "good" : "quiet"],
-    ["The record's address", <Copy text={base58(o.record_at)} what="the record's address" />, "quiet"],
-    ["Arrived on Solana²", o.arrived ? sol(o.arrived) : "nothing yet", o.arrived ? "good" : "quiet"]];
-  return <>
-    <Panel title="Order from Ethereum" side={<small>Connected node demo</small>} note="Try a fill or record an expiry on the demo vault. The server supplies and reclaims the SOL. No ETH moves.">
-      <Show when={order()} fallback={<div class="form">
-        <div class="pair"><Field name="Deposit" help="0.001 to 0.1 SOL" unit="SOL" value={amount()} set={setAmount} numeric /><Field name="Time to fill it" unit="seconds" value={seconds()} set={setSeconds} numeric help="Take a few seconds to see one expire." /></div>
-        <Go of={make} name="Make an order" />
-        <Resume<Order> chain={p.chain} kind="order" restore={value => { setOrder(value); void arrives(); }} />
-      </div>}>{o => <>
-        <p role="status">{o().record?.kind === "expired" ? "Expiry recorded. A real refund also needs the gate to accept this record."
-          : o().arrived ? "Deposit credited on the demonstration ledger." : o().record ? "Filled on Solana. Waiting for a ledger batch." : "Waiting for a fill or expiry record."}</p>
-        <Facts of={facts(o())} />
-        <div class="steps">
-          <Go of={fill} disabled={busy()} name={o().record ? "Try to fill it again" : "Fill it"} quiet={o().record !== null} />
-          <Go of={expire} disabled={busy()} name={o().record ? "Try to expire it" : "Record that it expired"} quiet />
-          <Go of={look} disabled={busy()} name="Look again" quiet />
-          <Go of={doing(async () => { setOrder(undefined); })} name="Make another" disabled={busy()} quiet />
-        </div>
-        <Receipt id={o().id} />
-        <Log of={o().log} say={did} />
-        <details><summary>The calls to the escrow on Ethereum</summary>
-          <h3>fund(), by the maker with {decimal(BigInt(o().wei), 18)} ETH</h3><pre>0x{o().fund_call}</pre>
-          <h3>settle(), by anybody</h3>
-          <Show when={o().settle_call} fallback={<p class="empty">There is no such call before Solana has the record.</p>}><pre>0x{o().settle_call}</pre></Show>
-        </details>
-      </>}</Show>
-    </Panel>
-    <details class="settings"><summary>Order proof and API</summary>
-      <p>The vault records a fill or an expiry. An escrow would pay against that record. <a href="#/docs/ethereum-orders">Order rules and deployment status</a></p>
-      <TheoremChip name="OrderFill.records_agree" path="panzk/lean/PanZk/Zkvm/SolanaSquaredBook/OrderFill.lean" />
-      <pre>{`POST /layers/orders
-GET /layers/orders/<id>
-POST /layers/orders/<id>/<fill|expire>`}</pre>
-    </details>
   </>;
 }

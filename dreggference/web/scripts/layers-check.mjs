@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The child ledger and interchain demonstrations as a visitor uses them, in Chromium, against a network that runs the demonstration (`solana-squared localnet up --layers`) with the built app in front of it:
+// The child ledger's demonstrations as a visitor uses them, in Chromium, against a network that runs the demonstration (`solana-squared localnet up --layers`) with the built app in front of it:
 //   node scripts/layers-check.mjs http://127.0.0.1:8080 [directory for screenshots]
 import { optionalLine, refusals, readyNode } from "./demo-checks.mjs";
 import { join } from "node:path";
@@ -62,20 +62,6 @@ try {
     }
   }
 
-  await page.getByRole("link", { name: "simulate an atomic trade", exact: true }).click();
-  const order = panel("Order from Ethereum");
-  await order.getByLabel(/^Deposit/).fill("0.05");
-  await press(order, "Make an order");
-  await press(order, "Record that it expired");
-  await sees(order, "Expire: refused by the vault program");
-  await press(order, "Fill it");
-  await sees(order, "Fill: recorded on Solana"); say("an order is filled");
-  await order.locator('dt:text-is("Arrived on Solana²") + dd').filter({ hasText: /^0\.05 SOL$/ }).waitFor({ timeout: 60_000 }); say("its SOL is on Solana²");
-  await press(order, "Try to fill it again");
-  await sees(order, "Fill: refused by the vault program"); say("once");
-  await order.getByText("The calls to the escrow on Ethereum").click();
-  await sees(order, "0x11da60b4");
-  await shot("order");
   await page.setViewportSize({ width: 390, height: 844 });
   const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   if (wide > 0) throw new Error(`The page is ${wide} pixels wider than a phone.`);
