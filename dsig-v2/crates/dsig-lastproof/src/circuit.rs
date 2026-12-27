@@ -7,6 +7,9 @@
 use crate::hashing::{self, Hashing, Kind, RAW, Sponge};
 use rayon::prelude::*;
 
+#[cfg(feature = "native")]
+pub mod native;
+
 /// A cell is a digit below this.
 pub const BASE: u32 = 5;
 /// The blocks of a row, and its cells, as logarithms.
@@ -329,6 +332,12 @@ impl Circuit {
     /// The table of digits of the circuit's run on `streams`, and its statement. An error when a row that keeps no value does not come out
     /// zero, when a row's carry does not fit its digits, or when a word of the streams is not the one its call gives.
     pub fn fill(&self, streams: &[Vec<u64>]) -> Result<(Vec<u8>, [u64; WORDS]), String> {
+        let (words, statement) = self.evaluated_words(streams)?;
+        Ok((self.digits(&words, self.gates.len())?, statement))
+    }
+
+    /// Source equations before the digit/carry expansion. Shared with the native translator's differential check.
+    fn evaluated_words(&self, streams: &[Vec<u64>]) -> Result<(Vec<u64>, [u64; WORDS]), String> {
         let mut words = self.placed(streams)?;
         let mut statement = [0u64; WORDS];
         statement.iter_mut().zip(&self.statement).for_each(|(s, off)| *s = streams[0][*off as usize]);
@@ -351,8 +360,7 @@ impl Circuit {
             }
             words[32 * r + 3..32 * r + 6].copy_from_slice(&q);
         }
-        let table = self.digits(&words, self.gates.len())?;
-        Ok((table, statement))
+        Ok((words, statement))
     }
 
     /// What a row reads and what is added to its product: the first two values, and three words `c` for each of up to four things added.

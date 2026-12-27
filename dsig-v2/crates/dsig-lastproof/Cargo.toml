@@ -9,9 +9,11 @@ description = "The prover of the last proof before Solana: circuits of GF(2^192)
 resolver = "2"
 
 [features]
+native = ["dep:dsig-solana-wire"]
 vulkan = ["dep:dsig-vulkan"]
 
 [dependencies]
+dsig-solana-wire = { path = "../dsig-solana-wire", optional = true, features = ["std"] }
 dsig-vulkan = { path = "../dsig-vulkan", optional = true }
 dsig-field = { path = "../dsig-field" }
 rayon = "1"

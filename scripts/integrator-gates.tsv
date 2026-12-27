@@ -606,6 +606,7 @@ fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_qu
 last-proof-gpu	dsig-vulkan	lib	-	lastproof::tests::tiled_openings_match_the_full_heap	light	DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1
 last-proof-gpu	path:dsig-v2/crates/dsig-lastproof	test:on_solana	vulkan	vulkan_proofs_are_identical_and_accepted	light	DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1
 last-proof	path:dsig-v2/crates/dsig-lastproof	test:on_solana	-	a_circuit_ tables_that rows_that rows_not_opened a_check_in a_statement_or a_changed_proof a_state_that a_state_account	light	-	--nocapture
+last-proof-native	path:dsig-v2/crates/dsig-lastproof	test:native	native	native_	light	-	--nocapture
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_rows	-	the_rows_are a_changed_cell	light	-	--nocapture
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_check	-	the_form_is the_rounds_ the_reads_weight	light	-	--nocapture
 last-proof	solana-squared-node	lib	last-proof	l1::tests::by_last_proof::a_batch_settles l1::tests::by_last_proof::no_other_vault	light	SOLANA_SQUARED_SBF_LAST_PROOF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
