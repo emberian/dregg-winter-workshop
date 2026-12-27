@@ -2322,9 +2322,8 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
     use panzk_zkvm::solana_squared::economics::{Prices, sealed_fees};
     use panzk_zkvm::solana_squared::evidence::VkDesc;
     use panzk_zkvm::solana_squared::slot_encrypt::SealedPayload;
-    use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
-    use dsig_solana_wire::ledger_run::Crossing;
-    use panzk_zkvm::solana_squared::step::{Keys, home_of};
+    use panzk_zkvm::solana_squared::step::claims::vk_of;
+    use panzk_zkvm::solana_squared::step::home_of;
 
     const ONE_SOL: u64 = 1_000_000_000;
 
@@ -2427,8 +2426,7 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         a
     };
 
-    // Three Ed25519 users (Alice valid blind, Bob & Carol void blind) plus a one-time-key drawer
-    // account funded through real proof-settled L1 vault deposits.
+    // Three Ed25519 users (Alice valid blind, Bob & Carol void blind), funded through real proof-settled L1 vault deposits.
     let users = [0x31u8, 0x32, 0x33].map(|b| {
         let sk = SigningKey::from_bytes(&[b; 32]);
         let pk = sk.verifying_key().to_bytes();
@@ -2436,10 +2434,7 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         let key = home_of(&vk, None, &PLAIN, 0);
         (sk, pk, vk, key)
     });
-    let drawer_keys = Keys::new([0x77; 32]);
-    let drawer = home_of(&drawer_keys.vk(), None, &PLAIN, 0);
-
-    let mut creates: Vec<MempoolAction> = users
+    let creates: Vec<MempoolAction> = users
         .iter()
         .map(|(_, pk, vk, _)| MempoolAction::CreateAccount {
             vk: *vk,
@@ -2448,18 +2443,11 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
             signer_pubkey_hex: Some(hex::encode(pk)),
         })
         .collect();
-    creates.push(MempoolAction::CreateAccount {
-        vk: drawer_keys.vk(),
-        commitment: PLAIN,
-        number: 0,
-        signer_pubkey_hex: None,
-    });
     // Batch 0: create accounts; Batch 1: deposit into existing accounts via L1 proof settlement.
     prove_and_settle(&l, &mut env, &mut state, creates, &[], [1, 1, 1_000], false);
     for (_, _, _, key) in &users {
         l.deposit(20 * ONE_SOL, &solana_key(&address_of(key)), None).unwrap();
     }
-    l.deposit(20 * ONE_SOL, &panzk_zkvm::solana_squared::step::wide(&drawer), None).unwrap();
     prove_and_settle(&l, &mut env, &mut state, vec![], &[], [1, 1, 1_000], false);
 
     // 2D prices: odd void_cost (3_010_301 -> canonical 1_505_151 / 1_505_150 split),
@@ -2491,6 +2479,8 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
     let weights = [1u64, 3, 2, 2];
 
     let mut total_collected = 0u64;
+    // What the batches drew of the fees that those before them had collected.
+    let mut drawn = 0u64;
     let mut carrier_kept = 0u64;
     let mut prover_pool = 0u64;
     let mut events: Vec<ProofEvent<Option<Address>>> = Vec::new();
@@ -2529,6 +2519,8 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
             }
         };
         let before = users.each_ref().map(|u| bal(&state, &u.3));
+        let due = env.draws(&state.ledger);
+        assert_eq!(due, state.ledger.fees, "each batch here collects enough to be drawn by the next");
         let blind = [make(0, 1 << 31, false), make(1, (1 << 31) + 1, true), make(2, (1 << 31) + 2, true)];
         let a = prove_and_settle(&l, &mut env, &mut state, vec![], &blind, [prices.byte, prices.bit, prices.margin], idx == 0);
 
@@ -2541,6 +2533,9 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         assert_eq!(a.meter.refunds[&users[1].1], 1_505_150);
         assert_eq!(a.meter.refunds[&users[2].1], 1_505_151);
 
+        assert_eq!(a.exits, if due == 0 { vec![] } else { vec![Exit::pay(vault::SETTLER, due)] });
+        assert_eq!(a.meter.opening_fees, 0);
+        drawn += due;
         let collected = a.after.ledger.fees - a.meter.opening_fees;
         assert_eq!(collected, normal + 2 * most);
         let (kept, due) = prover_market::allocate(idx, collected, &a.meter, 0, 5_000, producer, &committee, Some(&weights)).unwrap();
@@ -2565,8 +2560,8 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         events.push(ProofEvent::Proved { by: Some(cat), task });
     }
 
-    // Settle a proof-verified batch containing an exit to `vault::SETTLER` carried by `carrier`
-    // (distinct from all committee signers and from `rival`).
+    // The next batch draws what the last of them collected for `vault::SETTLER`, and `carrier` carries its
+    // settlement (distinct from all committee signers and from `rival`).
     let carrier_kp = Keypair::new_from_array([0xE1; 32]);
     let carrier = carrier_kp.pubkey().to_bytes();
     let rival_kp = Keypair::new_from_array([0xE2; 32]);
@@ -2582,36 +2577,10 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
     let rival_client = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(rival_kp)), None).unwrap();
     let c0_client = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(c0_kp)), None).unwrap();
 
-    let drawer_slot = state.ledger.slot + 1;
-    let salt = [total_collected, drawer_slot, 0, 7];
-    let tx = tx_of(&salt, &[Crossing::value(key_of(&vault::SETTLER), total_collected)], std::iter::once(drawer));
-    let leg = Claim::Leg {
-        tx,
-        key: drawer,
-        commitment: PLAIN,
-        moves: Moves::lamports(-(total_collected as i64)),
-        before: PLAIN,
-        vk: drawer_keys.vk(),
-        nonce: 0,
-        slot: drawer_slot,
-    };
-    let exit_act = MempoolAction::TransferOrExit {
-        salt,
-        from: drawer,
-        from_new_commitment: PLAIN,
-        to: None,
-        to_new_commitment: None,
-        to_new_vk: None,
-        exit_recipient_hex: Some(hex::encode(vault::SETTLER)),
-        lamports: total_collected,
-        asset: NATIVE,
-        token_amount: 0,
-        fee: 0,
-        auth_hex: hex::encode(drawer_keys.sign(0, &leg.digest(&env.inst).unwrap()).unwrap().to_bytes()),
-        signer_pubkey_hex: None,
-    };
-    let settled = prove_and_settle(&carrier_client, &mut env, &mut state, vec![exit_act], &[], [1, 1, 1_000], false);
-    assert_eq!(settled.exits, vec![Exit::pay(vault::SETTLER, total_collected)]);
+    let last = state.ledger.fees;
+    let settled = prove_and_settle(&carrier_client, &mut env, &mut state, vec![], &[], [1, 1, 1_000], false);
+    assert_eq!(settled.exits, vec![Exit::pay(vault::SETTLER, last)]);
+    assert_eq!((drawn + last, state.ledger.fees), (total_collected, 0), "every lamport of the fees left for whoever settled");
 
     // SettlerPay on a proof-settled vault: neither passive claim signer (`rival`) nor committee
     // signer (`c0`) may divert the SETTLER exit to itself.
@@ -2626,16 +2595,16 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         assert!(thief_client.send(&[bad_ix], &[thief_client.payer().unwrap()], CALL_UNITS).is_err());
     }
 
-    // Honest claim submitted by `rival` pays `total_collected` strictly from vault to `carrier`
+    // Honest claim submitted by `rival` pays what was drawn strictly from vault to `carrier`
     // (plus returning the batch PDA rent that `carrier` fronted when closing the last exit), once.
     let vault_before = l.balance(&vault_addr).unwrap();
     let record_rent = l.balance(&record.to_bytes()).unwrap();
     let carrier_before = l.balance(&carrier).unwrap();
     let rival_before = l.balance(&rival).unwrap();
     rival_client.execute_action(&L1Action::ClaimExit { first: settled.header.seq, exits: settled.exits.clone(), index: 0 }).unwrap();
-    assert_eq!(vault_before - l.balance(&vault_addr).unwrap(), total_collected);
+    assert_eq!(vault_before - l.balance(&vault_addr).unwrap(), last);
     assert_eq!(l.balance(&record.to_bytes()).unwrap(), 0);
-    assert_eq!(l.balance(&carrier).unwrap() - carrier_before, total_collected + record_rent);
+    assert_eq!(l.balance(&carrier).unwrap() - carrier_before, last + record_rent);
     assert!(l.balance(&rival).unwrap() < rival_before);
     refused(rival_client.execute_action(&L1Action::ClaimExit { first: settled.header.seq, exits: settled.exits, index: 0 }), "all it pays is claimed");
 

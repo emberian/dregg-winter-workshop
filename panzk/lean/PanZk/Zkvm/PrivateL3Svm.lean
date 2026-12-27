@@ -324,6 +324,9 @@ theorem vault_moves {cfg : Config} {be : Backend P} {s s' : L2State} {act : Acti
     obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := clear_some (exec_clears h).2
     exact .inl ⟨rfl, by simp only [net_adjust, net_neg, SolanaSquared.net_paid k, exitsOf]; omega⟩
   | register vk => obtain rfl := (Option.some.inj h).symm; exact .inl ⟨rfl, by simp [exitsOf, amounts, net]⟩
+  | draw n =>
+    obtain ⟨_, _, rfl⟩ := SolanaSquared.draw_some h
+    exact .inl ⟨rfl, by simp only [net_bump, exitsOf, amounts, List.map_cons, List.map_nil, net]; split <;> omega⟩
   | create vk floor c n p => obtain ⟨_, _, _, _, rfl⟩ := create_some h; exact .inl ⟨rfl, by simp [exitsOf, amounts, net]⟩
   | upgrade k vk auth p =>
     simp only [apply] at h
@@ -363,6 +366,11 @@ theorem supply_moves {cfg : Config} {be : Backend P} {s s' : L2State} {act : Act
     simp only [SolanaSquared.supply, exitsOf]
     split at b <;> rename_i c <;> simp only [c, ite_true, ite_false] <;> omega
   | register vk => obtain rfl := (Option.some.inj h).symm; exact .inl ⟨rfl, by simp [SolanaSquared.supply, exitsOf, amounts, net]⟩
+  | draw n =>
+    obtain ⟨le, _, rfl⟩ := SolanaSquared.draw_some h
+    refine .inl ⟨rfl, ?_⟩
+    simp only [SolanaSquared.supply, exitsOf, amounts, List.map_cons, List.map_nil, net]
+    split <;> omega
   | create vk floor c n p =>
     obtain ⟨port, e, _, _, rfl⟩ := create_some h
     refine .inl ⟨rfl, ?_⟩

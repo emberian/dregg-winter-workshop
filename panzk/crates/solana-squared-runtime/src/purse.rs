@@ -2,7 +2,7 @@
 //! What the operator settles for nothing (Lean `PanZk.Zkvm.SettlingPurse`).
 //!
 //! A batch costs its settler the same whatever is in it: some 930,000 lamports of fees on a vault that checks proofs, and where it pays anybody the rent of its record, 782,800 on Devnet, which L1 has until
-//! the last of its exits is claimed: for good, where one is to an address that cannot be paid. The fees that the ledger collects cannot be drawn for that, so a batch that nobody
+//! the last of its exits is claimed: for good, where one is to an address that cannot be paid. A batch that draws the ledger's fees ([`crate::book::Env::draws`]) pays its settler with them. One that nobody
 //! pays for is a gift, and a deposit of one lamport asks for one. The sequencer gives [`PurseToml::burst`] at once, and one more every [`PurseToml::every_ms`]: whoever sends whatever,
 //! by time `t` it has given no more than `burst + t / every` (Lean `spent_is_bounded`). What comes in when nothing is left shares the next batch, which is there after `every` at most
 //! (`nobody_waits_longer`), as far as that has room: in the room `open` for eight deposits to accounts of keys and four to others. The rest waits for the batches after it (`waits_for_those_ahead`).
@@ -77,14 +77,14 @@ impl Purse {
         true
     }
 
-    /// Whether `items` leave enough for whoever settles their batch.
-    pub fn pays(&self, items: &[PublicItem]) -> bool {
+    /// Whether `items`, and `drawn` lamports of fees, leave enough for whoever settles their batch.
+    pub fn pays(&self, items: &[PublicItem], drawn: u64) -> bool {
         let settler = hex::encode(SETTLER);
         let of = |i: &PublicItem| match i.action.does() {
             MempoolAction::TransferOrExit { exit_recipient_hex: Some(to), lamports, asset: 0, .. } if to.eq_ignore_ascii_case(&settler) => *lamports,
             _ => 0,
         };
-        items.iter().map(of).fold(0, u64::saturating_add) >= self.terms.settle_lamports
+        items.iter().map(of).fold(drawn, u64::saturating_add) >= self.terms.settle_lamports
     }
 
     /// How many batches there are to give, and in how many milliseconds there is another.

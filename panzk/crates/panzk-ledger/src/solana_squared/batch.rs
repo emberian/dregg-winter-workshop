@@ -66,7 +66,7 @@ fn keys_of(chain: &Chain, s: &State, acts: &[Action<Proof>], deposits: &[Deposit
                 keys.insert(*key);
                 vks.insert(*vk);
             }
-            Action::Deposit | Action::Refund(_) | Action::Tick => {}
+            Action::Deposit | Action::Refund(_) | Action::Tick | Action::Draw(_) => {}
         }
     }
     (keys, txs, vks)
@@ -202,6 +202,9 @@ pub fn receive(world: &World, chain: &Chain, b: &BatchProof, pre: &Digest) -> Re
             }
             exits.push(Exit::of(&Crossing::given_back(dg(&d.back), d.amount, taken)));
         }
+        if let Action::Draw(n) = a {
+            exits.push(Exit::pay(dsig_solana_wire::bridge_vault::SETTLER, *n));
+        }
         taken += matches!(a, Action::Refund(_) | Action::Deposit) as u64;
         let Action::Exec(e) = a else { continue };
         let m = messages.next().filter(|m| tx_digest(m) == e.tx).ok_or(BatchError::Message("missing".into()))?;
@@ -290,6 +293,10 @@ pub fn published(b: &BatchProof) -> Vec<u8> {
             Action::Deposit => out.push(6),
             Action::Tick => out.push(7),
             Action::Refund(_) => out.push(8),
+            Action::Draw(n) => {
+                out.push(9);
+                out.extend(n.to_le_bytes());
+            }
         }
     }
     for d in &b.deposits {

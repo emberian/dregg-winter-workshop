@@ -1452,7 +1452,7 @@ and whole-key tree helpers have no tape in their postconditions. -/
 theorem step_pays_row (hs : IsComp H Q sponge) {src : SemSrc} (m : src ∈ solanaSquaredStepBook.srcs)
     (h₁ : src.regionId ≠ 1) (h₂ : src.regionId ≠ 2) (b : Option Nat) : PaysRow H Q sponge b src := by
   simp only [solanaSquaredStepBook, List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact entry_paid hs b
   · exact False.elim (h₁ (PanZk.Zkvm.SbpfChipletSound.regionC_id 1 "ssq_climb" 9 climbProg).1)
   · exact False.elim (h₂ (PanZk.Zkvm.SbpfChipletSound.regionC_id 2 "ssq_sig" 9 sigProg).1)
@@ -1474,6 +1474,7 @@ theorem step_pays_row (hs : IsComp H Q sponge) {src : SemSrc} (m : src ∈ solan
   · exact tokens_paid hs b
   · exact bring_paid hs b
   · exact send_paid hs b
+  · exact draw_paid hs b
   · exact tree_paid b
   · exact nest_paid hs b
   · exact lone_paid hs b

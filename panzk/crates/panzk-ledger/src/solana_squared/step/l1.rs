@@ -77,6 +77,8 @@ pub struct Room {
     pub tokens: usize,
     pub brings: usize,
     pub sends: usize,
+    /// Fees drawn for whoever settles ([`super::Batch::draw`]). A batch needs one at most.
+    pub draws: usize,
     /// Calls that run. In a room without transactions they have the exits and the writes between them, else one write each.
     pub calls: usize,
     pub registers: usize,
@@ -94,7 +96,7 @@ pub struct Room {
     pub upgrades: usize,
 }
 
-const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, shared: 0, arrivals: 0, bounces: 0, tokens: 0, brings: 0, sends: 0, calls: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
+const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, shared: 0, arrivals: 0, bounces: 0, tokens: 0, brings: 0, sends: 0, draws: 0, calls: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
 
 /// The rooms with programs beside the crate, the smallest first. `large` is the largest whose tables are no longer than `2^13` lanes,
 /// and `huge` the largest at `2^15`: a hundred transactions of 127 signed legs between them.
@@ -110,9 +112,9 @@ pub const ROOMS: [(&str, Room); 7] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
-    ("open", Room { ticks: 4, deposits: 8, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, brings: 4, sends: 4, registers: 8, creates: 8, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
+    ("open", Room { ticks: 4, deposits: 8, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, brings: 4, sends: 4, draws: 1, registers: 8, creates: 8, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("claims", Room {
-        ticks: 4, deposits: 4, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, brings: 4, sends: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
+        ticks: 4, deposits: 4, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, brings: 4, sends: 4, draws: 1, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
         floors: 2, upgrades: 2,
     }),
     ("span", Room { ticks: 16, deposits: 16, transactions: 1_000, legs: 1_023, exits: 128, ..NONE }),
@@ -162,9 +164,9 @@ impl Programs {
 pub(super) const SHARING: (Root, Root) = ([1231, 0, 0, 0], [37303, 0, 0, 0]);
 
 /// The step book's regions of a digit that keys share and of a tree with one leaf (Lean `rNest`, `rLone`).
-pub(super) const NEST: usize = 22;
+pub(super) const NEST: usize = 23;
 #[cfg(test)]
-pub(super) const LONE: usize = 23;
+pub(super) const LONE: usize = 24;
 
 /// Both books use the same tree regions. The sizing batch splits one digit on the first deposit
 /// and follows the nested paths on subsequent accesses. Allow all these paths to go the full
@@ -235,6 +237,7 @@ impl Room {
         (0..self.bounces).try_for_each(|_| b.send_back([1 << 24, 0, 0, 0], 1, ZERO, [5; 4]))?;
         (0..self.tokens).try_for_each(|_| b.tokens(who(0), 1, ZERO, [5; 4], 6).map(|stays| assert!(!stays)))?;
         (0..self.brings).try_for_each(|_| b.tokens(who(0), self.sends.max(1) as u64, ZERO, l1_mint, 6).map(|stays| assert!(stays)))?;
+        (0..self.draws).try_for_each(|_| b.draw(0))?;
         for i in 0..self.calls {
             let alone = self.transactions == 0;
             let (n, exits) = (if alone { self.writes / self.calls } else { 1 }, if alone && i == 0 { self.exits } else { 0 });

@@ -21,7 +21,7 @@ function both(chain: Chain, seq: () => number | undefined) {
 
 /** What the index adds to the items of a batch: the deposits' transactions on Solana, and the payouts'. */
 function links(chain: Chain, b: Checked, at: BatchAt | undefined) {
-  const items = b.steps.flatMap(s => s.items), into = items.filter(i => i.is === "deposit" || i.is === "arrival" || i.is === "call" || i.is === "returned" || i.is === "tokens" || i.is === "brought"), out = items.filter(i => i.is === "exit" || i.is === "returned" || i.is === "tokens" || i.is === "sent");
+  const items = b.steps.flatMap(s => s.items), into = items.filter(i => i.is === "deposit" || i.is === "arrival" || i.is === "call" || i.is === "returned" || i.is === "tokens" || i.is === "brought"), out = items.filter(i => i.is === "exit" || i.is === "drawn" || i.is === "returned" || i.is === "tokens" || i.is === "sent");
   return {
     from: (i: Item) => { const e = at?.entries[into.indexOf(i as never)]; return e && <>, <Sent chain={chain} of={e.signature}>paid in</Sent> by <Above chain={chain} of={e.from} /></>; },
     paid: (i: Item) => { const x = at?.exits[out.indexOf(i as never)]; return x?.paid ? <>, <Sent chain={chain} of={x.paid.signature}>paid out</Sent></> : at && <span class="waits">, {at.settled ? "not collected yet: anybody can have Solana pay it" : chain.settles(b.seq).done ? "payable on Solana since this batch settled" : "paid once this batch settles"}</span>; },

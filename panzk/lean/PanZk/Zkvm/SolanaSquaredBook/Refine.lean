@@ -128,6 +128,7 @@ structure Mid (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (c : Cx) (s
 def exitsOf : Action P → List (Asset × Nat)
   | .exec e => e.exits
   | .refund d => [(d.asset, d.amount)]
+  | .draw n => [(native, n)]
   | _ => []
 
 /-- What an exit pays: lamports, or tokens of the mint that its data is. -/
@@ -231,6 +232,31 @@ theorem tick_refines {c : Cx} {s : L2State} (h : Rel H Q c s) (room : c.slot + 1
     rw [h.slot, ← e]; exact BitVec.isLt _
   · show s.slot + 1 = _
     rw [e, h.slot]
+
+/-- **Fees that a batch draws** are in the ledger's counter, and in the vault, before it. -/
+theorem draw_refines {c : Cx} {s : L2State} (h : Rel H Q c s) {n : Word} (amount : n.toNat < lim) (has : (c.fees - n).toNat < lim) (held : (c.vault - n).toNat < lim) :
+    ∃ m, apply cfg be s (.draw n.toNat) = some m ∧ Rel H Q { c with fees := c.fees - n, vault := c.vault - n } m := by
+  have big : lim + lim ≤ 2 ^ 64 := by decide
+  have down : ∀ {a : Word}, a.toNat < lim → (a - n).toNat < lim → n.toNat ≤ a.toNat ∧ (a - n).toNat = a.toNat - n.toNat := by
+    intro a ha hd
+    rw [BitVec.toNat_sub] at hd ⊢
+    omega
+  obtain ⟨f₁, f₂⟩ := down (h.fees ▸ h.good.fees) has
+  obtain ⟨v₁, v₂⟩ := down h.vault.2 held
+  have v : bump native (-(n.toNat : Int)) s.vault = [(native, ((c.vault - n).toNat : Int))] := by
+    rw [h.vault.1, v₂]
+    simp only [bump, ite_true, List.cons.injEq, Prod.mk.injEq, and_true, true_and]
+    omega
+  refine ⟨{ s with fees := s.fees - n.toNat, vault := bump native (-(n.toNat : Int)) s.vault }, ?_, ?_⟩
+  · have le : n.toNat ≤ s.fees ∧ (n.toNat : Int) ≤ net s.vault native := by
+      rw [h.fees, h.vault.1]
+      simp only [net, ite_true]
+      omega
+    simp only [apply, ite_eq_left le]
+  · refine ⟨⟨h.good.ledger, h.good.done, h.good.registry, ⟨_, held, v⟩, Nat.lt_of_le_of_lt (Nat.sub_le _ _) h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
+      ⟨h.within.ledger, h.within.done, h.within.registry, h.within.mints⟩, h.acc, h.done, h.reg, ⟨v, held⟩, ?_, h.inbox, h.slot, h.bond⟩
+    show s.fees - n.toNat = _
+    rw [f₂, h.fees]
 
 /-- A deposit credited to an account. -/
 theorem credited_rel {c : Cx} {s : L2State} (h : Rel H Q c s) {k acc' : Dg} {n : Word} {v : Account}
@@ -672,7 +698,7 @@ theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
   · exact ⟨⟨gl, fresh.2.1, h.good.registry, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
       ⟨li, fresh.2.2.1, h.within.registry, h.within.mints.put fun _ _ _ _ e => by cases e⟩, ha, fresh.2.2.2, h.reg, h.vault, h.fees, h.inbox, h.slot, h.bond⟩
 
-#assert_std_axioms Wrote.all tick_refines deposit_refines credit_refines arrive_refines tokens_refines bring_refines EntryIs.tokens register_refines mint_refines bridge_refines create_refines upgrade_refines
+#assert_std_axioms Wrote.all tick_refines draw_refines deposit_refines credit_refines arrive_refines tokens_refines bring_refines EntryIs.tokens register_refines mint_refines bridge_refines create_refines upgrade_refines
   Rel.root
 
 end PanZk.Zkvm.SolanaSquared.Book

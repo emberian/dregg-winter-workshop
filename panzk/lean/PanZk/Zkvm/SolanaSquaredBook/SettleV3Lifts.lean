@@ -6,7 +6,7 @@ import PanZk.Zkvm.SolanaSquaredBook.SettleV3Rules
 
 * `sv3_closed_regions`: a region of the closed book but its entry meets its contract here, no call of it passing eight carried words,
   sixteen, ten or six.
-* `sv3_close3_region`: the closed book's entry, at region `34`.
+* `sv3_close3_region`: the closed book's entry, at region `35`.
 * `sv3_membersM_bwp`: the call for the lanes of a key's members, under any guard.
 -/
 
@@ -138,7 +138,7 @@ theorem sv3c_nextM_bwp {gVal : Bool} {p : W .u64} {acc target : DW} {here : W .u
 end
 
 set_option maxHeartbeats 1000000 in
-/-- The closed book's entry, at region `34`. -/
+/-- The closed book's entry, at region `35`. -/
 theorem sv3_close3_region (hp : IsPerm P sponge) : RegionSatisfiesContract custodyBook sponge (custodyContracts H Q P) close3Src := by
   have hperm := hp
   clear hp

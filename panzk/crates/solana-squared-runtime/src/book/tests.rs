@@ -1196,6 +1196,59 @@ fn payment(n: u8) -> [u8; ADDRESS_BYTES] {
     w.address(&w.index(&[0; 8])).0
 }
 
+/// The fees are drawn from [`DRAW_FROM`] on, where the vault takes such a batch. On a custody vault they stay in the ledger however many they are: no proof that it settles by has room for a draw, and nothing after such
+/// a batch would settle.
+#[test]
+fn a_vault_that_cannot_take_a_draw_is_sent_none() {
+    for (custody, execution, takes) in [
+        (false, L1ExecutionKind::in_room(format!("{}:{}", mosaic::ROOM, hex::encode([0x77; 32]))), true),
+        (false, L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))), true),
+        (false, L1ExecutionKind::in_room(format!("small:{}", hex::encode([0x77; 32]))), false),
+        (true, L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let o = KeygenOptions { max_rounds: 1, ticket_bits: 0, tickets: 0, relays: Some(0), pool: false, custody, execution: execution.clone(), ..KeygenOptions::new(dir.path().join("net")) };
+        let env = Env::new(&generate_cluster_configs(&o).unwrap().manifest, None, dir.path()).unwrap();
+        let of = |fees, vault| {
+            let mut l = Ledger::default();
+            (l.fees, l.vault) = (fees, vault);
+            env.draws(&l)
+        };
+        let due = if takes { [0, DRAW_FROM, DRAW_FROM, 1 << 39, LIMIT - 1, 0, 0] } else { [0; 7] };
+        assert_eq!(
+            [
+                (DRAW_FROM - 1, 1 << 40),
+                (DRAW_FROM, DRAW_FROM),
+                (DRAW_FROM, 1 << 40),
+                (1 << 39, 1 << 40),
+                (LIMIT - 1, LIMIT - 1),
+                (DRAW_FROM, DRAW_FROM - 1),
+                (LIMIT, LIMIT),
+            ]
+            .map(|(f, v)| of(f, v)),
+            due,
+            "custody: {custody}, {execution:?}",
+        );
+    }
+}
+
+/// What the tape says that a batch paid is what the batch paid, fees that it drew among it.
+#[test]
+fn a_draw_is_read_off_the_tape() {
+    let mut l = Ledger::default();
+    (l.fees, l.vault) = (900, 1_000);
+    let mut b = Batch::new([1; 4], &l);
+    b.tick();
+    b.deposit([3; 4], 5).unwrap();
+    b.draw(900).unwrap();
+    assert!(!b.tokens([1; 4], 8, [2; 4], [9; 4], 6).unwrap());
+    let tape = b.proving_tape();
+    let (told, rest) = told_items(&tape.tape).unwrap();
+    let exits = |l: &[Crossing]| l.iter().map(Exit::of).collect::<Vec<_>>();
+    assert_eq!((told.exits, rest.len()), (exits(b.exits()), 0));
+    assert_eq!(told_of(&tape.published()).unwrap().exits, exits(&[Crossing::value(settler(), 900), b.exits()[1]]));
+}
+
 #[test]
 fn account_blocks_are_read_before_the_tape_is_published() {
     let mut b = Batch::new([1; 4], &Ledger::default());
@@ -1718,6 +1771,16 @@ fn dark_ladder_flow_is_paid_once_and_l1_uses_the_pool() {
                 let cm = cap.fee_note(&cap.escrow(&money, &goods)).unwrap().commitment();
                 assert!(!t.state.leaves.iter().any(|leaf| *leaf == cm));
             }
+            let drawn = t.state.ledger.fees;
+            assert!(drawn >= due && drawn >= DRAW_FROM);
+            let before_draw = t.state.ledger.vault;
+            let next = t.batch(&[], vec![], &[]);
+            next.tape.run().unwrap();
+            assert_eq!(next.batch.exits(), &[dsig_solana_wire::ledger_run::Crossing::value(
+                panzk_zkvm::solana_squared::step::settler(), drawn,
+            )]);
+            assert_eq!((t.state.ledger.fees, t.state.ledger.vault), (0, before_draw - drawn));
+            assert!(t.batch(&[], vec![], &[]).batch.exits().is_empty());
             continue;
         }
         let public = PublicPart::from_bytes(&a.script.public).unwrap();

@@ -772,6 +772,49 @@ fn a_call_runs_or_goes_back() {
     both(&l, &b).unwrap();
 }
 
+/// The fees that the ledger collected leave for whoever settles a batch that draws them, to the lamport: the program and the kernel agree on it, and so does whoever replays the published data. No more leaves than there is, by a
+/// batch that is made or by a tape that somebody writes.
+#[test]
+fn fees_are_drawn_for_whoever_settles_and_no_more_than_there_are() {
+    use dsig_solana_wire::bridge_vault::SETTLER;
+    let from = ledger();
+    let paid = |b: &mut Batch, i: u64, fee: u64| {
+        let t = transfer(b, r(70 + i), &[(0, r(1), r(101 + i), Moves::lamports(-(fee as i64)))], vec![], fee);
+        b.transaction(&t).unwrap();
+        t
+    };
+    let mut b = Batch::new(INST, &from);
+    b.deposit(r(1), 1_000).unwrap();
+    let mine = paid(&mut b, 0, 305);
+    let held = b.ledger().fees;
+    assert_eq!(held, from.fees + 305);
+    assert!(b.clone().draw(held + 1).is_err() && b.clone().draw(u64::MAX).is_err());
+    b.draw(held - 5).unwrap();
+    b.draw(5).unwrap();
+    let again = paid(&mut b, 1, 7);
+    let l = b.ledger();
+    assert_eq!((l.fees, l.vault), (7, from.vault + 1_000 - held));
+    assert_eq!(b.exits(), [held - 5, 5].map(|n| Crossing::value(settler(), n)));
+    assert_eq!(*dsig_solana_wire::claim_run::bytes(&settler()), SETTLER);
+    // What the fees took in is what they hold and what was drawn (Lean `fees_held_or_drawn`).
+    assert_eq!(from.fees + 305 + 7, l.fees + b.exits().iter().map(|x| x.n).sum::<u64>());
+    let acts = [Action::Deposit, action(&mine), Action::Draw(held - 5), Action::Draw(5), action(&again)];
+    agrees(&from, l, &[put_in(r(1), 1_000)], &[&mine, &again], &acts);
+    b.run().unwrap();
+    let mut after = from.clone();
+    after.replay(&b.published()).unwrap();
+    assert_eq!((after.root(), after.fees, after.vault), (l.root(), l.fees, l.vault));
+    // L1's own run has no such item.
+    assert!(b.l1_items(60).is_none());
+    // The same tape, but for one lamport more than there is.
+    let mut more = Batch::new(INST, &from);
+    more.draw(from.fees).unwrap();
+    more.run().unwrap();
+    let at = item_at(&more, 21);
+    more.tape[at] += 1;
+    assert!(more.run().is_err(), "the program pays out a lamport that nobody paid");
+}
+
 /// The last inbox entry can be taken exactly once. A rejected return must not append even part of its item.
 #[test]
 fn taking_the_last_entry_never_wraps_the_inbox() {

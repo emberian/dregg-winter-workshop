@@ -52,8 +52,8 @@ end
 /-- A region after the members' has the contract of a claim's lane. -/
 theorem closed_high {k : Nat} (h : rMember < k) : closedContracts H Q P k = fun _ _ _ cs _ =>
     cs.length = 15 ∧ Rest H Q P (dgAt cs 11) (hereAt cs) (dgAt cs 0) (dgAt cs 4) := by
-  have e : rMember = 32 := rfl
-  have e' : rEntry = 24 := rfl
+  have e : rMember = 33 := rfl
+  have e' : rEntry = 25 := rfl
   dsimp only [closedContracts]
   rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)]
 

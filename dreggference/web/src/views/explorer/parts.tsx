@@ -69,6 +69,7 @@ function Summary(p: { step: Step }) {
   if (first?.is === "deposit") return <><Who of={first.to} /> received {sol(first.lamports)} from Solana</>;
   if (first?.is === "created") return <>{first.account ? <Who of={first.account} /> : "An account"} was opened</>;
   if (first?.is === "returned") return <>{sol(first.lamports)} went back to Solana</>;
+  if (first?.is === "drawn") return <>{sol(first.lamports)} of fees went to whoever settled the batch</>;
   if (first?.is === "arrival") return <><Who of={first.account} /> arrived from Solana</>;
   if (first?.is === "tokens") return <>{decimal(first.amount, first.decimals)} of a Solana token went back to Solana</>;
   if (first?.is === "brought") return <><Who of={first.to} /> received {decimal(first.amount, first.decimals)} of a Solana token from Solana</>;
@@ -111,6 +112,7 @@ function Line(p: { of: Item; pool: string | null; chain: Chain; from?: (i: Item)
     case "leg": return <li><b>Update</b><span><Who of={i.account} /> {i.lamports !== 0n && <span data-tone={i.lamports > 0n ? "good" : undefined}>{i.lamports > 0n ? "+" : ""}{sol(i.lamports)}</span>}{i.amount !== 0n && <> {i.amount > 0n ? "+" : "−"}{money(i.asset, abs(i.amount), p.pool)}</>}{i.lamports === 0n && i.amount === 0n && "new state"}
       <small class="under">For number {count(i.nonce)} of this account, authorized by {i.signed ? p.chain.status()?.settled_by === "proof" ? "a one-time signature that the proof checks" : "a one-time signature that the network's members checked" : "a signature or proof that the network's members checked"}{i.floor && ", under its fixed minimum rule"}</small></span></li>;
     case "exit": return <li><b>Out</b><span>{sol(i.lamports)} to <Above chain={p.chain} of={base58(i.to)} /> on Solana{p.paid?.(i)}</span></li>;
+    case "drawn": return <li><b>Out</b><span>{sol(i.lamports)} of the ledger's fees to whoever settles this batch on Solana{p.paid?.(i)}</span></li>;
     case "fee": return <Show when={i.lamports}><li><b>Fee</b><span>{sol(i.lamports)}</span></li></Show>;
     case "created": return <li><b>Opened</b><span>{i.account ? <Who of={i.account} /> : "An account"} under key <Key of={i.key} />{i.floor && <> and minimum rule <Key of={i.floor} /></>}</span></li>;
     case "upgrade": return <li data-is="upgrade"><b>New key</b><span><Who of={i.account} /> replaces key <Key of={i.from} /> with <Key of={i.to} />{i.floor ? <>, which a proof shows to keep its minimum rule <Key of={i.floor} /></> : ", with its owner's signature"}</span></li>;

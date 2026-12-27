@@ -20,7 +20,8 @@ a parameter: whom a settlement notes for the exits of its batch, given who opene
 * `desk_vault`: whoever is noted, the vault inside is one of `WindOut`'s, so nothing is paid twice there and it stays solvent.
 
 The signatures, and that a settlement names a finished account of its own batch, are what `bridge.rs` checks; here they are premises of the
-steps. That a batch has such an exit, and that it is enough for the calls, is for who makes and who certifies the batch.
+steps. A batch has such an exit where it draws on the ledger's fees (`Step.draw`), or where a
+transaction names the settler; that it is enough for the calls is for who makes and who certifies the batch.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Book
@@ -28,12 +29,6 @@ namespace PanZk.Zkvm.SolanaSquared.Book
 set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {M : Type} {N : Native M} {vault : Dg}
-
-/-- The 32 bytes `SSQ exit to whoever settled this`, as the ledger has an address (`bridge_vault::SETTLER`). -/
-def settlerName : Dg := ⟨0x7469786520515353#64, 0x656f6877206f7420#64, 0x7474657320726576#64, 0x736968742064656c#64⟩
-
-#guard [settlerName.a, settlerName.b, settlerName.c, settlerName.d].flatMap (fun w => (List.range 8).map fun i => (w.toNat >>> (8 * i)) % 256) ==
-  "SSQ exit to whoever settled this".toUTF8.toList.map (·.toNat)
 
 /-- An account in which a batch is run or its proof is checked. -/
 structure Carried where

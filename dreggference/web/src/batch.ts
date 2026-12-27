@@ -32,6 +32,7 @@ export type Item =
   | { is: "leg"; account: string; key: string; floor: string | null; nonce: bigint; lamports: bigint; asset: string; amount: bigint; signed: boolean }
   | { is: "exit"; to: string; lamports: bigint }
   | { is: "fee"; lamports: bigint }
+  | { is: "drawn"; to: string; lamports: bigint }
   | { is: "created"; account: string | null; key: string; floor: string | null }
   | { is: "upgrade"; account: string; from: string; to: string; floor: string | null; nonce: bigint };
 export type Holds = { lamports: bigint; asset: string; tokens: bigint } | null;
@@ -89,6 +90,8 @@ export function objectActs(step: Step, at: Directory["at"]) {
   return result;
 }
 
+/** Whoever settles a batch, as the vault has them: the bytes `SSQ exit to whoever settled this` (`bridge_vault::SETTLER`). */
+const SETTLER = "535351206578697420746f2077686f6576657220736574746c65642074686973";
 const NONE = "0".repeat(64), PLAIN = "01" + "0".repeat(62);
 
 /** `at` is the address of the account that a wallet makes under a key (`ledger_run::home_of`). Of one made with a floor, another state or another number it is not known here. */
@@ -130,6 +133,7 @@ export function steps(data: string, at: (key: string) => string): Step[] {
       case 13: put({ is: "arrival", account: root(i), lamports: w(i + 4) }); break;
       case 14: put({ is: "created", account: w(i + 14) === 0n && w(i + 15) === 0n && root(i + 8) === PLAIN ? at(root(i)) : null, key: root(i), floor: w(i + 14) ? named(i + 4) : null }); break;
       case 16: out.push(open = { digest: root(i + 24), items: [{ is: "call", from: root(i), lamports: w(i + 12) }] }); break;
+      case 21: put({ is: "drawn", to: SETTLER, lamports: w(i) }); break;
       case 17: put({ is: "returned", lamports: w(i + 12) }); break;
       case 18: put({ is: "tokens", to: root(i), back: root(i + 24), mint: root(i + 28), amount: w(i + 32), decimals: decimals(i + 33) }); break;
       case 19: put({ is: "brought", to: root(i), mint: root(i + 28), amount: w(i + 32), decimals: decimals(i + 33) }); break;

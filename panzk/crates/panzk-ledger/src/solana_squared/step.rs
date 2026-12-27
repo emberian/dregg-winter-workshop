@@ -253,6 +253,11 @@ fn arena(tape: &[u64], far: &[Root], refs: &[usize], far_refs: &[usize]) -> Vec<
     a
 }
 
+/// Whoever settles a batch above, as an address here (Lean `settlerName`).
+pub fn settler() -> Root {
+    dsig_solana_wire::claim_run::dg(&dsig_solana_wire::bridge_vault::SETTLER)
+}
+
 /// A batch being made: the run's advice, item by item, and the ledger it leaves.
 #[derive(Clone)]
 pub struct Batch {
@@ -506,6 +511,22 @@ impl Batch {
         self.exits.push(Crossing::given_back(back, lamports, self.ledger.inbox));
         self.ledger.inbox = inbox;
         self.deposits.push(Crossing { to, n: lamports, kind, data: carried(&back, &what) });
+        self.acts += 1;
+        Ok(())
+    }
+
+    /// Pay `n` lamports of the fees to whoever settles this batch ([`dsig_solana_wire::bridge_vault::SETTLER`]; Lean `Step.draw`). Nobody signs it, and no other address can be named. L1 pays that exit to the key that carried
+    /// the settlement. A vault that settles by runs on L1 ([`Self::l1_items`]) has no such item.
+    pub fn draw(&mut self, n: u64) -> Result<(), StepError> {
+        if self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
+            return Err(StepError::Shape("more exits than a settlement records"));
+        }
+        let less = |a: u64| a.checked_sub(n).filter(|_| n < LIMIT).ok_or(StepError::Shape("more than the fees are"));
+        let (fees, vault) = (less(self.ledger.fees)?, less(self.ledger.vault)?);
+        self.tag(21);
+        self.tape.extend([n, 0, 0, 0]);
+        (self.ledger.fees, self.ledger.vault) = (fees, vault);
+        self.exits.push(Crossing::value(settler(), n));
         self.acts += 1;
         Ok(())
     }

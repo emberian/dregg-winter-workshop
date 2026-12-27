@@ -2709,7 +2709,7 @@ impl Sequencer {
 
     /// Whether the batch of this draft takes nothing out of the purse: somebody pays for its settling, or the vault asks for it.
     fn pays_its_way(&self, c: &Common) -> bool {
-        let paid = self.purse.as_ref().zip(self.draft.as_ref()).is_some_and(|(p, d)| p.pays(d.items()));
+        let paid = self.purse.as_ref().zip(self.draft.as_ref()).is_some_and(|(p, d)| p.pays(d.items(), c.env.draws(&self.head.ledger)));
         // The vault takes no batch that leaves an entry behind which is over its window, so a queue that is too long for one batch by then would stop it for good. The purse has half of the window to
         // give, and the other half is for the batches that this takes and for whatever keeps this node away (Lean `Boundary.the_other_half_is_time`).
         paid || c.l1.as_ref().is_some_and(|l| l.waited(self.head.ledger.inbox, c.l1_slot).is_some_and(|w| w >= (l.window / 2) as i64))

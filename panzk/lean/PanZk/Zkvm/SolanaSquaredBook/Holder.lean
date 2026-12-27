@@ -314,6 +314,7 @@ where
       cases a with
       | exec x => obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := clear_some (exec_clears e).2; exact List.mem_cons_of_mem _ m
       | register vk => obtain rfl := (Option.some.inj e).symm; exact m
+      | draw _ => obtain ⟨_, _, rfl⟩ := draw_some e; exact m
       | create vk floor c n p => obtain ⟨_, _, _, _, rfl⟩ := create_some e; exact m
       | upgrade k vk skip auth p =>
         simp only [apply] at e

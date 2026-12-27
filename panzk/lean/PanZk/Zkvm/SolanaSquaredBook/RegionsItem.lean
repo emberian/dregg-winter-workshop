@@ -202,6 +202,43 @@ theorem finish_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
       exact ⟨t, trivial⟩
     · simp only [show ¬ (cw.cx V).wr = 1#64 from w, ite_false]; trivial
 
+theorem draw_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget drawSrc := by
+  refine item_region _ _ (by decide) fun mem V es => ?_
+  unfold drawProg
+  dsimp only
+  bstep p hp
+  bstep zero h0
+  bstep one h1
+  bstep two h2
+  bstep u h3
+  bstep n h4
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, h5⟩
+  bstep fees h6
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, h7⟩
+  bstep vault h8
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, h9⟩
+  bstep sa h10
+  bstep sb h11
+  bstep sc h12
+  bstep sd h13
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with exits h14
+  bstep acts h15
+  bstep q h16
+  bjump k next
+  have h7 := h7 rfl
+  have h9 := h9 rfl
+  rw [h6] at h7
+  rw [h8] at h9
+  rw [h0] at h3
+  simp only [List.map_cons, List.map_nil, dwv, h0, h2, h10, h11, h12, h13] at h14
+  refine next.next' (.draw (cw.cx V) (V n.1.id) h3 (h5 rfl) h7 h9) ?_ ?_ ⟨trivial, trivial, h14.2⟩
+  · simp only [CW.cx, h6, h8]
+  · simp only [CW.ac, Ac.after, h15, h1, w64_one, h14.1]; rfl
+
 theorem deposit_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
     PaysRow H Q sponge budget depositSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
@@ -265,9 +302,12 @@ theorem exit_region (hs : IsComp H Q sponge) :
 theorem finish_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) finishSrc := finish_paid hs none
 
+theorem draw_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) drawSrc := draw_paid hs none
+
 theorem deposit_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) depositSrc := deposit_paid hs none
 
-#assert_std_axioms tick_region begin_region exit_region finish_region deposit_region
+#assert_std_axioms tick_region begin_region exit_region finish_region draw_region deposit_region
 
 end PanZk.Zkvm.SolanaSquared.Book

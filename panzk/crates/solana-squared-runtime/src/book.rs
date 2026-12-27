@@ -90,13 +90,14 @@ use panzk_zkvm::solana_squared::step::child::Code;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped_in_draft, vk_of};
 #[cfg(test)]
 use panzk_zkvm::solana_squared::step::claims::stripped;
+use panzk_zkvm::solana_squared::step::l1::ROOMS;
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::orders;
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
 use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, AutopoieticMove};
 use panzk_zkvm::solana_squared::step::closed::mosaic;
-use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, l1_asset, narrow, short, sig_ok, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Auth, Batch, settler, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, l1_asset, narrow, short, sig_ok, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, FloorRegistry};
 use panzk_zkvm::solana_squared::{Account, Deposit, Digest, NATIVE, net, solana_key};
 use panzk_zkvm::vk_refine::CircuitDesc;
@@ -221,6 +222,8 @@ pub struct Env {
     pub proved: bool,
     /// This room proves the closed batch itself. A separate L1 claim check cannot discharge a claim in it.
     custody_room: bool,
+    /// Whether L1 takes a batch that draws the ledger's fees ([`Self::draws`]): the committee's word is for any, a proof has to have room for it, which a custody vault's last proof has not, and L1's own run knows no such item.
+    drawable: bool,
     /// What a ledger inside this one, or inside one of those, is of; `None` where the vault takes no roots.
     below: Option<Code>,
     /// Bytes of a batch's key set of slot encryption. Zero: the committee has no such keys.
@@ -392,6 +395,15 @@ impl Env {
             custody_room: m.execution.custody_room(),
             most_claims: crate::l1_shown::MOST_OF_CLAIMS,
             slot_ms: m.slot_len.saturating_mul(400),
+            // The last proof of a custody vault has no room for a draw yet (`custody_room::ROOM`): a batch with one would never settle.
+            drawable: m.proof_programs().is_none() && match &m.execution {
+                L1ExecutionKind::L1ZkProof { room, .. } => {
+                    // Mosaic uses the open step room, including its draw slot.
+                    let name = crate::l1::room_name(room);
+                    let step = if name == mosaic::ROOM { "open" } else { name };
+                    ROOMS.iter().any(|(room, r)| *room == step && r.draws > 0)
+                }
+            },
             below: m.execution.tree()?.map(|tree| Code { tree }),
             key_set: 0,
             venues: matches!(&m.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == mosaic::ROOM),
@@ -2617,6 +2629,18 @@ pub fn blind_fee(prices: &Prices, ciphertext: usize, bits: u64, tip: u64) -> Opt
 
 pub use solana_squared_book::book::{FeeMeter, Unsealed};
 
+/// Lamports of fees from which on a batch draws them: a settlement costs its settler about as much, with the rent of the record of its exits
+/// ([`crate::purse::PurseToml::settle_lamports`]), and a smaller exit would hardly pay for its own.
+pub const DRAW_FROM: u64 = 2_000_000;
+
+impl Env {
+    /// Lamports of fees that the batch after `l` draws, for whoever settles it: all there are, from [`DRAW_FROM`] on. It follows from the ledger alone, so every node makes the same batch.
+    pub fn draws(&self, l: &Ledger) -> u64 {
+        if self.drawable && l.fees >= DRAW_FROM && l.fees <= l.vault && l.fees < LIMIT { l.fees } else { 0 }
+    }
+
+}
+
 /// The trace bits of a transfer with `legs` accounts and `exits` payments out.
 pub fn transfer_bits(legs: usize, exits: usize) -> u64 {
     trace_bits((legs + exits + 2) as u64, 0)
@@ -4661,13 +4685,17 @@ impl Draft {
         self.offered_tickets.contains(&at)
     }
 
-    /// Begin the batch after `state`, with L1's next `entries`.
+    /// Begin the batch after `state`, with L1's next `entries`. It first draws the fees that the batches before it collected, if they come to enough.
     pub fn new(env: &mut Env, state: &DeskState, entries: &[Entry]) -> Result<Self, String> {
         DRAFT_RUNS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         BEGUN.set(BEGUN.get() + 1);
         let mut batch = Batch::new(env.inst, &state.ledger);
         batch.tick();
+        match env.draws(&state.ledger) {
+            0 => {}
+            due => batch.draw(due).map_err(why)?,
+        }
         let mut state = state.clone();
         state.records = BatchNotes::default();
         draws(env, &mut state)?;
@@ -6676,6 +6704,10 @@ fn told_items(words: &[u64]) -> Option<(Told, &[u64])> {
             }
             14 => 20,
             15 => 8,
+            21 => {
+                exits.push(Exit::of(&Crossing::value(settler(), *w.first()?)));
+                4
+            }
             _ => return None,
         };
         t = w.get(len..)?;

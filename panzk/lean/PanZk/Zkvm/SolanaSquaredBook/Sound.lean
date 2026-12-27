@@ -184,6 +184,11 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
       obtain ⟨t, ap, h'⟩ := register_refines (be := be) (cfg := cfg) nb h some_ put
       exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, ← h.inbox]; exact nd))
+    | draw _ n idle amount has held_ =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
+      obtain ⟨t, ap, h'⟩ := draw_refines (be := be) (cfg := cfg) h amount has held_
+      exact .after ap (congrArg (fun p => [p]) (Crossing.pays_of (x := ⟨settlerName, n, kValue, Dg.zero⟩) (show kValue &&& 0xff#64 ≠ kToken by decide)).symm) rfl (go t idle h' (by rw [h'.inbox, ← h.inbox]; exact nd))
     | mint _ k reg' idle some_ hashed put =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
@@ -248,7 +253,7 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
     ∀ src ∈ solanaSquaredStepBook.srcs, RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) src := by
   intro src m
   simp only [solanaSquaredStepBook, List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact entry_region hs
   · exact climb_region hs
   · exact sig_region hs
@@ -270,6 +275,7 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
   · exact tokens_region hs
   · exact bring_region hs
   · exact send_region hs
+  · exact draw_region hs
   · exact tree_region
   · exact nest_region hs
   · exact lone_region hs

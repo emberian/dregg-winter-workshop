@@ -46,9 +46,10 @@ theorem names_one (nb : ¬ Broken H Q) {tx : Dg} {xs ys : List Crossing} (h : Pa
   have t := (List.cons.inj (chain_eq nb q q' (e.symm.trans e'))).1
   exact owed_inj nb qo qo' (block_inj nb qs qs' t).2
 
-/-- What is paid at one stroke: an entry given back to whom it names, or all that a transaction names. -/
+/-- What is paid at one stroke: an entry given back to whom it names, fees for whoever settles the batch, or all that a transaction names. -/
 def PaidBy (H : Comp) (Q : Asked) (ds : List Crossing) (xs : List Crossing) : Prop :=
-  (∃ e ∈ ds, ∃ back what i, Q back what ∧ e.data = carried H back what ∧ (xs = [givenBack back e.n i] ∨ e.token = true ∧ xs = [⟨back, e.n, e.kind, what⟩])) ∨ ∃ tx, Pays H Q tx xs
+  (∃ e ∈ ds, ∃ back what i, Q back what ∧ e.data = carried H back what ∧ (xs = [givenBack back e.n i] ∨ e.token = true ∧ xs = [⟨back, e.n, e.kind, what⟩])) ∨
+    (∃ n, xs = [⟨settlerName, n, kValue, Dg.zero⟩]) ∨ ∃ tx, Pays H Q tx xs
 
 theorem PaidBy.mono {ds ds' xs : List Crossing} (h : PaidBy H Q ds xs) (sub : ∀ e ∈ ds, e ∈ ds') : PaidBy H Q ds' xs :=
   h.imp (fun ⟨e, m, q⟩ => ⟨e, sub e m, q⟩) id
@@ -85,6 +86,13 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
     | create _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | upgrade _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
+    | draw _ n idle =>
+      refine ⟨fun _ => ?_, fun b => absurd idle b⟩
+      obtain ⟨ps, h, all⟩ := ih.1 idle
+      refine ⟨[⟨settlerName, n, kValue, Dg.zero⟩] :: ps, by simp only [Left.add, h, List.flatten_cons], fun xs m => ?_⟩
+      rcases List.mem_cons.1 m with rfl | m
+      · exact .inr (.inl ⟨n, rfl⟩)
+      · exact up (all xs m)
     | bounce _ k back what n _ _ idle _ _ hd _ _ _ =>
       refine ⟨fun _ => ?_, fun b => absurd idle b⟩
       obtain ⟨ps, h, all⟩ := ih.1 idle
@@ -107,7 +115,7 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
       subst h₁
       refine ⟨left :: ps, by simp only [Left.add, List.nil_append, h₅, List.flatten_cons], fun xs m => ?_⟩
       rcases List.mem_cons.1 m with rfl | m
-      · exact .inr ⟨tx, s, ks, h₃, ChainIn.append (l := [_]).2 ⟨hn, h₄⟩, hs, h₂⟩
+      · exact .inr (.inr ⟨tx, s, ks, h₃, ChainIn.append (l := [_]).2 ⟨hn, h₄⟩, hs, h₂⟩)
       · exact up (all xs m)
     | begin _ tx s pay idle hs hn he =>
       refine ⟨fun _ => ?_, fun b => absurd idle b⟩
@@ -116,7 +124,7 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
       subst h₁
       refine ⟨left :: ps, by simp only [Left.add, List.nil_append, h₅, List.flatten_cons], fun xs m => ?_⟩
       rcases List.mem_cons.1 m with rfl | m
-      · exact .inr ⟨tx, s, ks, h₃, ChainIn.append (l := [_]).2 ⟨hn, h₄⟩, hs, h₂⟩
+      · exact .inr (.inr ⟨tx, s, ks, h₃, ChainIn.append (l := [_]).2 ⟨hn, h₄⟩, hs, h₂⟩)
       · exact up (all xs m)
     | write _ k _ _ _ _ _ _ _ _ _ _ _ first _ _ _ _ _ _ _ _ _ _ _ hn =>
       have b : c.op ≠ 0#64 := by rw [first]; decide
@@ -142,7 +150,7 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
       obtain ⟨ps, h, all⟩ := ih.1 rfl
       exact ⟨[], [], ps, paid, trivial, named.symm, trivial, by simp only [Left.add, h], fun xs m => up (all xs m)⟩
 
-/-- **Every exit of a batch is one its transactions' digests name, or a deposit's return.** -/
+/-- **Every exit of a batch is one its transactions' digests name, a deposit's return, or fees for whoever settles it.** -/
 theorem step_pays {pre inst post : Dg} {x : Left} (h : BookStep H Q pre inst post x) :
     ∃ ps : List (List Crossing), x.exits = ps.flatten ∧ ∀ xs ∈ ps, PaidBy H Q x.deposits xs := by
   obtain ⟨_, _, op, _, _, _, _, run⟩ := h
@@ -187,7 +195,7 @@ theorem run_answers {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x 
       exact ⟨ks' ++ ks, l' ++ l, fee, slot, by rw [chainFrom_append, ← et]; exact t,
         fun w => List.mem_append_right _ (by rw [chainFrom_append]; exact m (ew w))⟩
     cases step with
-    | tick _ idle | create _ _ _ _ _ _ _ _ _ _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | create _ _ _ _ _ _ _ _ _ _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle | draw _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by cases m), fun b => absurd idle b⟩
     | deposit _ _ _ _ _ _ _ _ _ _ _ idle | credit _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact show kValue ≠ kCall by decide), fun b => absurd idle b⟩

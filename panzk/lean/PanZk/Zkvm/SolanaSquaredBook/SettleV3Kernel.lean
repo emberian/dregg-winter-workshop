@@ -185,6 +185,7 @@ private theorem cursor_step {E : Type} {be : Backend E} {s u : L2State} {a : Act
   | exec e => exact .inl (Mempool.exec_inbox h)
   | tick | register => obtain rfl := (Option.some.inj h).symm; exact .inl rfl
   | create => obtain ⟨_, _, _, _, rfl⟩ := create_some h; exact .inl rfl
+  | draw => obtain ⟨_, _, rfl⟩ := draw_some h; exact .inl rfl
   | upgrade =>
     simp only [apply] at h
     split at h

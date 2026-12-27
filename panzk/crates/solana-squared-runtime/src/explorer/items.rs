@@ -2,6 +2,7 @@
 //! What a batch did, by its published data: the tape that the ledger's program ran on (`panzk_zkvm::solana_squared::step`), read into what a person asks of it.
 //! The web app reads the same tape after it has checked it (`dreggference/web/src/batch.ts`), and both write an item the same way.
 
+use dsig_solana_wire::bridge_vault::SETTLER;
 use dsig_solana_wire::ledger_run::home_of;
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +40,8 @@ pub enum Item {
     Leg { account: Name, key: Name, floor: Option<Name>, nonce: String, lamports: String, asset: String, amount: String, signed: bool },
     Exit { to: Name, lamports: String },
     Fee { lamports: String },
+    /// Fees of the ledger, for whoever settles the batch: `to` is the name that L1 has for them.
+    Drawn { to: Name, lamports: String },
     /// An account under a key. Of one made with a floor, another state or another number the address is not known here.
     Created { account: Option<Name>, key: Name, floor: Option<Name> },
     Upgrade { account: Name, from: Name, to: Name, floor: Option<Name>, nonce: String },
@@ -51,14 +54,14 @@ impl Item {
             Item::Deposit { to: a, .. } | Item::Arrival { account: a, .. } | Item::Call { from: a, .. } | Item::Account { account: a, .. } | Item::Leg { account: a, .. } | Item::Upgrade { account: a, .. } => Some(a),
             Item::Created { account, .. } => account.as_deref(),
             Item::Brought { to, .. } => Some(to),
-            Item::Exit { .. } | Item::Returned { .. } | Item::Tokens { .. } | Item::Sent { .. } | Item::Fee { .. } => None,
+            Item::Exit { .. } | Item::Returned { .. } | Item::Tokens { .. } | Item::Sent { .. } | Item::Fee { .. } | Item::Drawn { .. } => None,
         }
     }
 
     /// The lamports that L1 pays for it, and to whom. One that goes back has its payee in L1's queue. Tokens are an exit of no lamports.
     pub fn pays(&self) -> Option<(Option<&str>, &str)> {
         match self {
-            Item::Exit { to, lamports } => Some((Some(to), lamports)),
+            Item::Exit { to, lamports } | Item::Drawn { to, lamports } => Some((Some(to), lamports)),
             Item::Returned { lamports } => Some((None, lamports)),
             Item::Tokens { back, .. } => Some((Some(back), "0")),
             Item::Sent { to, .. } => Some((Some(to), "0")),
@@ -132,6 +135,7 @@ pub fn steps(data: &[u8]) -> Option<Vec<Step>> {
             }
             19 => (Some(Item::Brought { to: root(0)?, mint: root(28)?, amount: n(32)?, decimals: u8::try_from(w(33)? >> 8).ok()? }), 36),
             20 => (Some(Item::Sent { to: root(0)?, mint: root(8)?, amount: n(12)?, decimals: u8::try_from(w(13)? >> 8).ok()? }), 16),
+            21 => (Some(Item::Drawn { to: hex::encode(SETTLER), lamports: n(0)? }), 4),
             _ => return None,
         };
         if let Some(item) = item {
@@ -174,10 +178,12 @@ mod tests {
         put(&mut t, 19, 36, &[(0, 1), (24, 2), (28, 3), (32, 50), (33, 5 | 6 << 8)]);
         put(&mut t, 20, 16, &[(0, 2), (8, 3), (12, 60), (13, 5 | 6 << 8)]);
         put(&mut t, 11, 36, &[(0, 7), (9, 7), (31, 1)]);
+        put(&mut t, 21, 4, &[(0, 2_000_000)]);
         put(&mut t, 3, 0, &[]);
         let s = steps(&bytes(&t)).unwrap();
         let name = |n: u8| format!("{n:02x}{}", "0".repeat(62));
-        assert_eq!(s.len(), 7);
+        assert_eq!(s.len(), 8);
+        assert_eq!((&s[7].digest, s[7].items[0].pays(), s[7].items[0].account()), (&None, Some((Some(hex::encode(SETTLER).as_str()), "2000000")), None));
         assert_eq!(s[0].items, [Item::Deposit { to: name(7), lamports: "500".into(), made: true }]);
         assert_eq!((&s[1].digest, s[1].items.len()), (&Some(name(9)), 3));
         assert!(matches!(&s[1].items[0], Item::Leg { lamports, signed: true, floor: None, nonce, .. } if lamports == "-300" && nonce == "6"));

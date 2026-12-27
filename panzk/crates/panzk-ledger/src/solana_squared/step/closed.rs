@@ -65,14 +65,14 @@ pub fn closed_book() -> &'static SemVmProgram {
 /// Lean `feeW`.
 pub const FEE: u64 = 5_000;
 /// Lean `rEnd`, `rSent`, `rPaid`, `rConsent`, `rFloor`, `rLeg`, `rAgreed`; and `rProg`, the lane of the first program.
-const END: u64 = 25;
-const SENT: u64 = 26;
-const PAID: u64 = 27;
-const CONSENT: u64 = 28;
-const LISTED: u64 = 29;
-const LEG: u64 = 30;
-const AGREED: u64 = 31;
-const PROGRAM: u64 = 33;
+const END: u64 = 26;
+const SENT: u64 = 27;
+const PAID: u64 = 28;
+const CONSENT: u64 = 29;
+const LISTED: u64 = 30;
+const LEG: u64 = 31;
+const AGREED: u64 = 32;
+const PROGRAM: u64 = 34;
 /// Lean `listDepth`.
 pub const LIST_DEPTH: usize = 10;
 /// The words of the header that have where the claims' tape is and where the instance's opening: cell `9`.

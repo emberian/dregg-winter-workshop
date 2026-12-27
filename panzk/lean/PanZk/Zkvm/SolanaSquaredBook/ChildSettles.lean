@@ -386,6 +386,9 @@ theorem action_vault {s s' : L2State} {a : Action P} (h : apply cfg be s a = som
     obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := clear_some (exec_clears h).2
     simp only [exitsOf, net_adjust, net_neg, net_paid (counted_native cfg)]; omega
   | register => obtain rfl := (Option.some.inj h).symm; simp [exitsOf, amounts, net]
+  | draw n =>
+    obtain ⟨_, _, rfl⟩ := draw_some h
+    simp only [net_bump, exitsOf, amounts, List.map_cons, List.map_nil, net, ite_true]; omega
   | create => obtain ⟨_, _, _, _, rfl⟩ := create_some h; simp [exitsOf, amounts, net]
   | upgrade k vk auth p =>
     simp only [apply] at h
@@ -623,7 +626,7 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
       · exact .inr (up ((all t z).resolve_left (by rw [et]; exact q)) fun m l => q (mine t z m l))
     have none_ : ∀ {l : List Dg}, l = [] → ∀ z ∈ l, Other H Q z := fun e z m => by rw [e] at m; cases m
     cases step with
-    | tick _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
+    | tick _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle | draw _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | deposit _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | credit _ _ _ _ _ _ _ _ idle | arrive _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | tokens _ _ _ _ _ _ _ _ idle | bring _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩

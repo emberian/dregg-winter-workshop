@@ -171,4 +171,4 @@ Fee sharing is off by default. It creates obligations even when the operator can
 
 The operator decides which jobs there are, and pays from its own purse: no contract holds it to the price.
 
-An exit addressed to the 32 bytes `SSQ exit to whoever settled this` goes to the key that carried the check of the batch on Solana, whoever signs the settlement (`SettlerPay.settler_is_who_carried`). Anybody can pay for a batch that way. No node makes that exit by itself.
+An exit addressed to the 32 bytes `SSQ exit to whoever settled this` goes to the key that carried the check of the batch on Solana, whoever signs the settlement (`SettlerPay.settler_is_who_carried`). Anybody can pay for a batch that way, and a batch that draws the ledger's fees has one (`Step.draw`): it can name nobody else, so nobody signs it, and no more leaves than the ledger collected (`fees_held_or_drawn`).

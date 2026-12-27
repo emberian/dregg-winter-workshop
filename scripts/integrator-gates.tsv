@@ -1374,3 +1374,4 @@ frozen-tokens	dsig-solana-wire	lib	std	escape_item::bridged::tests::	light	-	-
 frozen-tokens	solana-squared-runtime	lib	-	l1::way_out::bridged_tests:: ops::escape_door::tests::	light	-	--nocapture
 ssq-program-escape	solana-squared-runtime	lib	-	l1::way_out::program::tests::escape_program_modes_sol_spl_and_crash_recovery ops::program_escape::tests::program_escape_cli_parses_modes_and_rejects_conflicts ops::program_escape::tests::validate_bridged_enforces_l1_asset_class	light	-	--exact --nocapture
 ssq-frozen-five	solana-squared-node	test:multi_node_e2e	-	frozen_five::	heavy	GATE_GB=80 DSIG_PIN=0 RAYON_NUM_THREADS=4	--nocapture --test-threads=1
+fee-market	solana-squared-node	test:chaos_netsim	-	fees_leave_with_the_next_batch_for_whoever_settles_it	light	-	--exact --nocapture

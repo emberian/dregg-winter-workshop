@@ -108,6 +108,7 @@ theorem touched {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P
           exact .inr (.inl (.program e none_ m ev turn))
       · exact .inl (legs.trans (writeAll_other _ ew m))
   | register vk => obtain rfl := (Option.some.inj h).symm; exact .inl rfl
+  | draw _ => obtain ⟨_, _, rfl⟩ := draw_some h; exact .inl rfl
   | create vk floor c n p =>
     obtain ⟨port, e, _, _, rfl⟩ := create_some h
     by_cases q : cfg.home vk floor c n = k

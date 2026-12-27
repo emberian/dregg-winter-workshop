@@ -257,6 +257,7 @@ fn exits_made(b: &Actions) -> Result<Vec<Exit>, String> {
         match a {
             Action::Exec(e) => out.extend(exits_of(b.messages.get(&e.tx).ok_or("no message")?)?),
             Action::Refund(d) => out.push(Exit::pay(*d.to.first_chunk().expect("32 bytes"), d.amount)),
+            Action::Draw(n) => out.push(Exit::pay(dsig_solana_wire::bridge_vault::SETTLER, *n)),
             _ => {}
         }
     }

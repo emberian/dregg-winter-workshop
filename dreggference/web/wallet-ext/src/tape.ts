@@ -20,7 +20,7 @@ export function evidence(b: Published): { package: Uint8Array; data: Uint8Array 
 }
 
 /** The words of each kind of item after its tag. */
-export const LENGTH: Record<number, number> = { 4: 0, 5: 32, 6: 12, 7: 24, 8: 36, 9: 16, 10: 4, 11: 36, 12: 20, 13: 16, 14: 20, 15: 8, 16: 32, 17: 16, 18: 44, 19: 36, 20: 16 };
+export const LENGTH: Record<number, number> = { 4: 0, 5: 32, 6: 12, 7: 24, 8: 36, 9: 16, 10: 4, 11: 36, 12: 20, 13: 16, 14: 20, 15: 8, 16: 32, 17: 16, 18: 44, 19: 36, 20: 16, 21: 4 };
 
 /** The digests of the transactions of a batch, in order, each once however often it was handed in: the ledger does none twice. */
 export function transactions(data: string): string[] {

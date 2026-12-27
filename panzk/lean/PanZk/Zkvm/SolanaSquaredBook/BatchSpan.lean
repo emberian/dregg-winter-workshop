@@ -89,6 +89,8 @@ theorem Run.same {k : Nat} {c : Cx} {x : Left} {r : Dg} (h : Run H Q k c x r) : 
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | register _ vk reg' _ some_ put =>
       exact .more (.register _ vk reg' rfl some_ put) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
+    | draw _ n _ amount has held =>
+      exact .more (.draw _ n rfl amount has held) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | mint _ k reg' _ some_ hashed put =>
       exact .more (.mint _ k reg' rfl some_ hashed put) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | bridge _ mint reg' kind _ token low hashed put =>

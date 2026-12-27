@@ -220,6 +220,13 @@ structure MayBe (b n : Word) : Prop where
   later : b.toNat ≤ n.toNat
   own : n.toNat / generation = b.toNat / generation
 
+/-- The 32 bytes `SSQ exit to whoever settled this`, as the ledger has an address (`bridge_vault::SETTLER`). L1 pays an exit to it to whoever carried the batch's
+settlement (`SettlerPay.settler_is_who_carried`). -/
+def settlerName : Dg := ⟨0x7469786520515353#64, 0x656f6877206f7420#64, 0x7474657320726576#64, 0x736968742064656c#64⟩
+
+#guard [settlerName.a, settlerName.b, settlerName.c, settlerName.d].flatMap (fun w => (List.range 8).map fun i => (w.toNat >>> (8 * i)) % 256) ==
+  "SSQ exit to whoever settled this".toUTF8.toList.map (·.toNat)
+
 /-- **The slot `u` that the statement of a leg names**, in a batch of the slot `now`. What is claimed names the ledger's own slot: a key that is a program may read the time there. A one-time
 signature may name a later slot, the last that it is good in: whoever signs does not know which batch will take it, and a one-time key signs once. The account's nonce goes on with the leg, so
 one signature is taken once, in whichever of those slots. -/
@@ -447,6 +454,10 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       (hashed : ChainIn H Q Dg.zero (bridgeOfL mint kind)) (put : Enters H Q (l1Key (mintAsset H kind mint)) (bridgeOf H mint kind) c.reg reg') :
       Step 15 c { acts := 1 } { c with reg := reg' }
 
+  /-- `n` lamports of the fees leave for whoever settles the batch. No other address can be named, so nobody signs it. -/
+  | draw (c : Cx) (n : Word) (idle : c.op = 0#64) (amount : n.toNat < lim) (has : (c.fees - n).toNat < lim) (held : (c.vault - n).toNat < lim) :
+      Step 21 c { exits := [⟨settlerName, n, kValue, Dg.zero⟩], acts := 1 } { c with fees := c.fees - n, vault := c.vault - n }
+
 /-- From an item to the end of the tape: what was left, and the last root. -/
 inductive Run : Nat → Cx → Left → Dg → Prop where
   | halt (c : Cx) (idle : c.op = 0#64) (h₁ : ChainIn H Q Dg.zero (accBlocks c)) (h₂ : ChainIn H Q Dg.zero (topBlocks H c)) :
@@ -653,10 +664,10 @@ def LeftOf (x : Dg) (q i : Nat) : Prop := x.nat = placeOf H i / 2 ^ (32 * q)
 /-! ## The programs -/
 
 /-- How many regions are items: those from `3` on. -/
-def items : Nat := 18
-def rTree : Nat := 21
-def rNest : Nat := 22
-def rLone : Nat := 23
+def items : Nat := 19
+def rTree : Nat := 22
+def rNest : Nat := 23
+def rLone : Nat := 24
 
 /-- Call the region of the next item, whose tag is the first word of cell `p`; its own cells follow. -/
 def jumpM (p : W .u64) (c : CW) : SemM (W .u64) := do
@@ -1836,6 +1847,30 @@ def registerProg : SemM (W .u64) := do
   let q ← addKW p 4#64
   jumpM q { c with reg, acts }
 
+/-- `21`: `(how many lamports, _)`. -/
+def drawProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let two ← constW 2#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  requireEqW c.op zero
+  let (n, _) ← consReadW p.toConsPtr
+  amountM n
+  let fees ← c.fees -w n
+  amountM fees
+  let vault ← c.vault -w n
+  amountM vault
+  let sa ← constW settlerName.a
+  let sb ← constW settlerName.b
+  let sc ← constW settlerName.c
+  let sd ← constW settlerName.d
+  let exits ← chainM c.exits [⟨sa, sb, sc, sd⟩, z, ⟨two, n, zero, zero⟩]
+  let acts ← c.acts +w one
+  let q ← addKW p 2#64
+  jumpM q { c with fees, vault, exits, acts }
+
 /-- `0`: opens `pre_root` (carried `0..3`) on the header at cells `0..8` and runs the tape. Carried `4..7` name the
 instance. Cells: the three roots, `(vault, fees)`, `(inbox, slot)`, `(bond, tape)`. -/
 def entryProg : SemM (W .u64) := do
@@ -1884,6 +1919,7 @@ def bounceSrc : SemSrc := SemM.regionC 17 "ssq_bounce" 1 ncarry bounceProg
 def tokensSrc : SemSrc := SemM.regionC 18 "ssq_tokens" 1 ncarry tokensProg
 def bringSrc : SemSrc := SemM.regionC 19 "ssq_bring" 1 ncarry bringProg
 def sendSrc : SemSrc := SemM.regionC 20 "ssq_send" 1 ncarry sendProg
+def drawSrc : SemSrc := SemM.regionC 21 "ssq_draw" 1 ncarry drawProg
 def treeSrc : SemSrc := SemM.regionC rTree "ssq_tree" 1 12 treeProg
 def nestSrc : SemSrc := SemM.regionC rNest "ssq_nest" 1 12 nestProg
 def loneSrc : SemSrc := SemM.regionC rLone "ssq_lone" 1 9 loneProg
@@ -1894,7 +1930,7 @@ def solanaSquaredStepBook : SemBook where
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := [entrySrc, climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
-    creditSrc, arriveSrc, createSrc, registerSrc, callSrc, bounceSrc, tokensSrc, bringSrc, sendSrc, treeSrc, nestSrc, loneSrc]
+    creditSrc, arriveSrc, createSrc, registerSrc, callSrc, bounceSrc, tokensSrc, bringSrc, sendSrc, drawSrc, treeSrc, nestSrc, loneSrc]
 
 /-- Four public argument words, the instance; thirteen public outputs, `Ac.words`. -/
 def stepAbi : StateAbi := ⟨4, 13⟩

@@ -74,7 +74,7 @@ def leavesAt (mem : Heap) (vault : Dg) (n : Nat) (base : Word) : List Dg :=
 
 /-! ## Contracts -/
 
-/-- `35`. Carried: the chain of entries so far (`0..3`), where it ends (`4..7`), the vault's chain (`8..11`), the first record's number
+/-- `36`. Carried: the chain of entries so far (`0..3`), where it ends (`4..7`), the vault's chain (`8..11`), the first record's number
 (`12`), the slot (`13`), the calls (`14`). The records from `p` enter as crossings whose blocks take the first chain to its end, and the
 five words returned are the vault's chain after them and the calls. -/
 def recordC (H : Comp) (Q : Asked) : RegionContract := fun mem p n cs ret => cs.length = 16 ∧ (n ≠ 0#64 →
@@ -83,18 +83,18 @@ def recordC (H : Comp) (Q : Asked) : RegionContract := fun mem p n cs ret => cs.
     ChainIn H Q (dgAt cs 0) (inBlocks ds) ∧ chainFrom H (dgAt cs 0) (inBlocks ds) = dgAt cs 4 ∧
     (List.range 5).map (spineWord mem ret) = (linked keccakF24 (dgAt cs 8) (recordsAt mem n.toNat p)).words ++ [cs.getD 14 0#64])
 
-/-- `36`. Carried: the chain of exits so far (`0..3`), where it ends (`4..7`), the lamports so far (`8`), which are an amount. The blocks of
+/-- `37`. Carried: the chain of exits so far (`0..3`), where it ends (`4..7`), the lamports so far (`8`), which are an amount. The blocks of
 the exits from `p` take the chain to its end, and what is returned is the lamports with those of their leaves without a mint, an amount. -/
 def outC (H : Comp) (Q : Asked) : RegionContract := fun mem p n cs ret => cs.length = 10 ∧ (n ≠ 0#64 → (cs.getD 8 0#64).toNat < lim →
   ChainIn H Q (dgAt cs 0) (outBlocks (crossingsAt mem n.toNat p)) ∧ chainFrom H (dgAt cs 0) (outBlocks (crossingsAt mem n.toNat p)) = dgAt cs 4 ∧
     ret.toNat = (cs.getD 8 0#64).toNat + solTotal ((crossingsAt mem n.toNat p).map exitLeaf) ∧ ret.toNat < lim)
 
-/-- `38`. Carried: where the exits are (`0`), how many (`1`), the vault's key (`2..5`). Returned is where leaf number `i` is, zero past the
+/-- `39`. Carried: where the exits are (`0`), how many (`1`), the vault's key (`2..5`). Returned is where leaf number `i` is, zero past the
 last. -/
 def leafC : RegionContract := fun mem i _ cs ret => cs.length = 6 ∧ ((cs.getD 1 0#64).toNat ≤ 2048 → i.toNat < 2048 →
   recAt mem ret = ((leavesAt mem (dgAt cs 2) (cs.getD 1 0#64).toNat (cs.getD 0 0#64)).drop i.toNat).headD Dg.zero)
 
-/-- `37`. Carried as `38`. Returned is where the root of the tree of depth `d` over the leaves from number `i` on is, `span` being `2 ^ d`. -/
+/-- `38`. Carried as `39`. Returned is where the root of the tree of depth `d` over the leaves from number `i` on is, `span` being `2 ^ d`. -/
 def nodeC : RegionContract := fun mem i span cs ret => cs.length = 6 ∧ ((cs.getD 1 0#64).toNat ≤ 2048 →
   ∀ d : Nat, 1 ≤ d → d ≤ 11 → span = w64 (2 ^ d) → i.toNat + 2 ^ d ≤ 2048 →
     recAt mem ret = treeRoot3 keccakF24 d ((leavesAt mem (dgAt cs 2) (cs.getD 1 0#64).toNat (cs.getD 0 0#64)).drop i.toNat))

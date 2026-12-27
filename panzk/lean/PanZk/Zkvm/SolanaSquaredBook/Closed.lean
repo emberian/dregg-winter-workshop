@@ -401,17 +401,17 @@ def MembersLeft (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) (here : Wor
 
 /-! ## The regions -/
 
-def rEntry : Nat := 24
-def rEnd : Nat := 25
-def rSent : Nat := 26
-def rPaid : Nat := 27
-def rConsent : Nat := 28
-def rFloor : Nat := 29
-def rLeg : Nat := 30
-def rAgreed : Nat := 31
-def rMember : Nat := 32
+def rEntry : Nat := 25
+def rEnd : Nat := 26
+def rSent : Nat := 27
+def rPaid : Nat := 28
+def rConsent : Nat := 29
+def rFloor : Nat := 30
+def rLeg : Nat := 31
+def rAgreed : Nat := 32
+def rMember : Nat := 33
 /-- The lane of the first program; the others follow in their order. -/
-def rProg : Nat := 33
+def rProg : Nat := 34
 
 /-- Call the region of the next claim, whose tag is the first word of cell `p`. The regions up to `24` check none. Carried are the chain so far and where it is to
 end, and how the instance is named: by three words in its messages, and by its digest. -/

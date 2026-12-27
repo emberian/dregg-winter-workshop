@@ -1810,6 +1810,32 @@ fn the_provers_part_of_a_batch_s_fees_is_told_before_it_is_proved() {
     assert_eq!(told(&s)[1], (seq, lamports));
 }
 
+/// Fees stay in the ledger until they come to what a settlement costs. Then the next batch draws all of them for whoever settles it, and L1 takes that batch: the ledger's part of the vault is less by as much and by nothing else.
+#[test]
+fn fees_leave_with_the_next_batch_for_whoever_settles_it() {
+    use solana_squared_node::book::DRAW_FROM;
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 6, 0, None);
+    s.until("the first deposits on L1", 60_000, |s| s.vault().seq >= 1 && s.vault().pending_deposits.is_empty());
+    // The fees, and the lamports that the vault holds for the ledger, with those that were drawn.
+    let has = |s: &Sim| s.sequencer().unwrap().head().map(|h| (h.ledger.fees, h.ledger.vault)).unwrap();
+    let settled = |s: &mut Sim, seq: u64| s.until("it is settled", 60_000, |s| s.vault().seq > seq);
+    let mut drawn = 0;
+    for (fee, kept) in [(DRAW_FROM - 1, DRAW_FROM - 1), (1, DRAW_FROM), (7, 7)] {
+        let before = has(&s);
+        let a = s.pay_with(s.slot(), &user(5), [0x7b; 32], 1_000, 0, fee);
+        let id = s.submit(a);
+        s.until("a batch that pays a fee", 60_000, |s| s.replies.contains_key(&id));
+        let seq = s.receipt(id).unwrap().seq;
+        settled(&mut s, seq);
+        let due = if before.0 >= DRAW_FROM { before.0 } else { 0 };
+        assert_eq!(has(&s), (kept, before.1 - 1_000 - due), "after a fee of {fee}");
+        assert_eq!(before.0 + fee, kept + due);
+        drawn += due;
+    }
+    assert_eq!(drawn, DRAW_FROM);
+}
+
 fn told(s: &Sim) -> Vec<(u64, u64)> {
     s.proofs.iter().filter_map(|e| if let ProofEvent::Collected { seq, lamports } = *e { Some((seq, lamports)) } else { None }).collect()
 }

@@ -148,6 +148,7 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
     | tick _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
     | begin _ _ _ _ idle => exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
+    | draw _ _ idle => exact plain rfl rfl (fun _ m => by rw [List.mem_singleton.1 m]; exact show kValue ≠ kBack by decide) (by simp [idle])
     | write _ _ _ _ _ _ _ _ _ _ _ _ _ first => exact plain rfl rfl (fun _ m => nomatch m) (by simp [first])
     | leg _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened => exact plain rfl rfl (fun _ m => nomatch m) (by simp [opened])
     | exit _ e _ opened _ _ _ _ own => exact plain rfl rfl (fun _ m => by rw [List.mem_singleton.1 m]; exact own) (by simp [opened])
@@ -260,6 +261,13 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
     cases step with
     | tick _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
+    | draw _ _ idle =>
+      refine ⟨fun _ _ e _ _ => ?_, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
+      have a := least.acts
+      simp only [Left.add, List.nil_append] at e
+      rw [owes_skip least.fits fun j _ => no_back (fun _ m => by rw [List.mem_singleton.1 m]; exact show kValue ≠ kBack by decide) j] at e
+      simp only at a e
+      omega
     | begin _ _ _ _ idle => exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
     | deposit _ k vk m fl cm pt pt' acc' data n idle room tag amount paid held_ old new put =>
       obtain ⟨go, _⟩ := ih rfl hy

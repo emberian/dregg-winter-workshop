@@ -281,7 +281,7 @@ structure L2State where
   registry : List Digest
   /-- The L1 bridge vault's balances. -/
   vault : Balances
-  /-- Lamports of fees the proposers have not drawn. -/
+  /-- Lamports of fees that no batch has drawn (`Action.draw`). -/
   fees : Nat
   /-- How many of L1's deposits were taken in. -/
   inbox : Nat
@@ -422,6 +422,8 @@ inductive Action (P : Type) where
   /-- The next deposit of L1's queue, `d`, which no account can take, or whose message is not run: it leaves again. -/
   | refund (d : Deposit)
   | tick
+  /-- `n` lamports of the fees leave for whoever settles the batch on the layer above. Nobody signs it: it can go to nobody else. -/
+  | draw (n : Nat)
 
 /-- The verifiers the kernel calls. -/
 structure Backend (P : Type) where
@@ -732,6 +734,7 @@ def apply (cfg : Config) (be : Backend P) (s : L2State) : Action P → Option L2
       | some v => some { s with accounts := put d.to v s.accounts, vault := if cfg.counted d.asset then bump d.asset d.amount s.vault else s.vault, inbox := s.inbox + 1 }
   | .refund d => if cfg.deposits[s.inbox]? = some d ∧ (taken cfg s d = none ∨ d.call.isSome = true ∨ d.account.isSome = true) then some { s with inbox := s.inbox + 1 } else none
   | .tick => some { s with slot := s.slot + 1 }
+  | .draw n => if n ≤ s.fees ∧ (n : Int) ≤ net s.vault native then some { s with fees := s.fees - n, vault := bump native (-(n : Int)) s.vault } else none
 
 def applyAll (cfg : Config) (be : Backend P) (s : L2State) : List (Action P) → Option L2State
   | [] => some s
@@ -1122,6 +1125,13 @@ theorem refund_some {cfg : Config} {be : Backend P} {s s' : L2State} {d : Deposi
   · rename_i c; exact ⟨c.1, c.2, (Option.some.inj h).symm⟩
   · cases h
 
+theorem draw_some {cfg : Config} {be : Backend P} {s s' : L2State} {n : Nat} (h : apply cfg be s (.draw n) = some s') :
+    n ≤ s.fees ∧ (n : Int) ≤ net s.vault native ∧ s' = { s with fees := s.fees - n, vault := bump native (-(n : Int)) s.vault } := by
+  simp only [apply] at h
+  split at h
+  · rename_i c; exact ⟨c.1, c.2, (Option.some.inj h).symm⟩
+  · cases h
+
 theorem net_paid {cfg : Config} {a : Asset} (k : cfg.counted a = true) : ∀ x : List (Asset × Nat), net (amounts (cfg.paid x)) a = net (amounts x) a
   | [] => rfl
   | (b, n) :: x => by
@@ -1144,6 +1154,10 @@ theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : 
     simp only [supply, net_adjust, net_neg, net_paid k]
     split at b <;> rename_i c <;> simp only [c, ite_true, ite_false] <;> omega
   | register vk => obtain rfl := (Option.some.inj h).symm; simp [supply]
+  | draw n =>
+    obtain ⟨le, _, rfl⟩ := draw_some h
+    simp only [supply, net_bump]
+    split <;> omega
   | create vk floor c n p =>
     obtain ⟨port, e, _, _, rfl⟩ := create_some h
     simp only [supply, held_put, ← waiting_holds e a, Account.holds]; omega
@@ -1170,6 +1184,51 @@ theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : 
       split <;> simp only [supply, held_put, net_bump, ite_eq_right e, cr] <;> omega
   | refund d => obtain ⟨_, _, rfl⟩ := refund_some h; simp [supply]
   | tick => obtain rfl := (Option.some.inj h).symm; simp [supply]
+
+/-- What an action adds to the ledger's fees, and what it takes out of them. -/
+def Action.fee : Action P → Nat
+  | .exec e => e.fee
+  | _ => 0
+
+def Action.drawn : Action P → Nat
+  | .draw n => n
+  | _ => 0
+
+theorem apply_fees {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s') :
+    s'.fees + act.drawn = s.fees + act.fee := by
+  cases act with
+  | exec e => obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := clear_some (exec_clears h).2; rfl
+  | register => obtain rfl := (Option.some.inj h).symm; rfl
+  | draw n => obtain ⟨le, _, rfl⟩ := draw_some h; exact Nat.sub_add_cancel le
+  | create => obtain ⟨_, _, _, _, rfl⟩ := create_some h; rfl
+  | upgrade k vk skip auth p =>
+    simp only [apply] at h
+    split at h
+    · obtain ⟨_, _, _, _, rfl⟩ := rekey_some h; rfl
+    · cases h
+  | deposit =>
+    simp only [apply] at h
+    split at h
+    · cases h
+    split at h
+    · cases h
+    obtain rfl := (Option.some.inj h).symm; rfl
+  | refund => obtain ⟨_, _, rfl⟩ := refund_some h; rfl
+  | tick => obtain rfl := (Option.some.inj h).symm; rfl
+
+/-- **Every lamport of fees is held or was drawn.** Over any batch, what the ledger holds of fees after it and what the batch drew are what it held before and what its transactions paid. -/
+theorem fees_held_or_drawn {cfg : Config} {be : Backend P} : ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' →
+    s'.fees + (acts.map Action.drawn).sum = s.fees + (acts.map Action.fee).sum
+  | [], s, s', h => by obtain rfl := (Option.some.inj h).symm; rfl
+  | act :: acts, s, s', h => by
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    · rename_i m e
+      have a := apply_fees e
+      have b := fees_held_or_drawn acts h
+      simp only [List.map_cons, List.sum_cons]
+      omega
 
 theorem zero_inflation_of {cfg : Config} {be : Backend P} (a : Asset) (k : cfg.counted a = true) :
     ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' →
@@ -1277,6 +1336,7 @@ theorem apply_unissued {cfg : Config} {be : Backend P} {s s' : L2State} {act : A
     obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
     exact legAllCfg_unissued _ el (writeAll_unissued _ ew u)
   | register vk => obtain rfl := (Option.some.inj h).symm; exact u
+  | draw n => obtain ⟨_, _, rfl⟩ := draw_some h; exact u
   | create vk floor c n p =>
     obtain ⟨_, _, _, _, rfl⟩ := create_some h
     exact u.put _ fun _ _ _ _ hv => by cases hv
@@ -1484,6 +1544,7 @@ theorem apply_subAsset_inv {cfg : Config} {be : Backend P} {a : Asset}
     obtain ⟨u₁, ps₁⟩ := writeAll_subAsset_inv noMint _ ew u ps
     exact legAllCfg_subAsset_inv _ el u₁ ps₁
   | register _ => obtain rfl := (Option.some.inj h).symm; exact ⟨u, ps⟩
+  | draw _ => obtain ⟨_, _, rfl⟩ := draw_some h; exact ⟨u, ps⟩
   | create vk floor c n p =>
     obtain ⟨port, ew, _, _, rfl⟩ := create_some h
     exact ⟨u.put _ (fun _ _ _ _ hv => by cases hv),
@@ -1628,6 +1689,7 @@ theorem applyAll_nodup_keys {cfg : Config} {be : Backend P} :
                 exact ih hl (nodup_keys_put _ _ hnd)
           exact lnd _ el (wnd _ ew nd)
         | register _ => obtain rfl := (Option.some.inj e).symm; exact nd
+        | draw _ => obtain ⟨_, _, rfl⟩ := draw_some e; exact nd
         | create _ _ _ _ _ => obtain ⟨_, _, _, _, rfl⟩ := create_some e; exact nodup_keys_put _ _ nd
         | upgrade _ _ _ _ _ =>
           simp only [apply] at e
@@ -1715,6 +1777,13 @@ theorem nonbridged_vault_zero {cfg : Config} {be : Backend P} {a : Asset} (nbr :
           show net (adjust s.vault (neg (amounts (cfg.paid ex.exits)))) a = 0
           omega
         | register _ => obtain rfl := (Option.some.inj e).symm; exact vz
+        | draw n =>
+          obtain ⟨_, le, rfl⟩ := draw_some e
+          show net (bump native (-(n : Int)) s.vault) a = 0
+          rw [net_bump, vz]
+          split
+          · rename_i q; rw [q, vz] at le; omega
+          · rfl
         | create _ _ _ _ _ => obtain ⟨_, _, _, _, rfl⟩ := create_some e; exact vz
         | upgrade _ _ _ _ _ =>
           simp only [apply] at e
@@ -1883,6 +1952,7 @@ theorem vkAccount_needs_its_key {cfg : Config} {be : Backend P} {s s' : L2State}
     obtain ⟨w, gw, up⟩ := legAllCfg_vk _ el (writeAll_vk _ ew g)
     exact ⟨w, gw, up.floor_eq, .inr (.inl ⟨e, rfl, up⟩)⟩
   | register vk => obtain rfl := (Option.some.inj h).symm; exact ⟨v, g, rfl, .inl rfl⟩
+  | draw _ => obtain ⟨_, _, rfl⟩ := draw_some h; exact ⟨v, g, rfl, .inl rfl⟩
   | create vk floor c n p =>
     obtain ⟨_, e, _, _, rfl⟩ := create_some h
     have ne : cfg.home vk floor c n ≠ k := fun q => by rw [q, g] at e; exact waiting_no_key e
@@ -2023,6 +2093,7 @@ theorem done_by_exec_or_upgrade {cfg : Config} {be : Backend P} {s s' : L2State}
       obtain ⟨v, u, gv, same, acc⟩ := legAllCfg_each _ el g hg
       exact .inr ⟨v, u, g, writeAll_isVk _ ew v gv, same, hg, rfl, acc⟩
   | register vk => obtain rfl := (Option.some.inj h).symm; exact absurd now before
+  | draw _ => obtain ⟨_, _, rfl⟩ := draw_some h; exact absurd now before
   | create vk floor c n p => obtain ⟨_, _, _, _, rfl⟩ := create_some h; exact absurd now before
   | upgrade k vk skip auth p =>
     simp only [apply] at h
@@ -2285,6 +2356,7 @@ theorem vk_by_create {cfg : Config} {be : Backend P} {s s' : L2State} {act : Act
     obtain ⟨v, gv⟩ := legAllCfg_isVk _ el w gw
     exact absurd (writeAll_isVk _ ew v gv) (no v)
   | register vk => obtain rfl := (Option.some.inj h).symm; exact absurd gw (no w)
+  | draw _ => obtain ⟨_, _, rfl⟩ := draw_some h; exact absurd gw (no w)
   | create vk floor c n p =>
     obtain ⟨port, e, reg, adm, rfl⟩ := create_some h
     rw [get_put] at gw
@@ -3025,7 +3097,7 @@ with a state that has another key registered they have one, and its header is th
 
 end Example
 
-#assert_std_axioms subAsset_ne_native subAssetMsg_inj subAsset_sole_issuer_backed upgrade_some leg_inKey rekey_inKey Example.tooth_the_last_count_is_not_named applyAll_floored solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay done_by_exec_or_upgrade no_foreign_tx_squatting
+#assert_std_axioms fees_held_or_drawn draw_some subAsset_ne_native subAssetMsg_inj subAsset_sole_issuer_backed upgrade_some leg_inKey rekey_inKey Example.tooth_the_last_count_is_not_named applyAll_floored solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay done_by_exec_or_upgrade no_foreign_tx_squatting
   Example.tooth_missing_names_or_overlapping_namespace
   vk_by_create no_stranger_can_squat_derived_account lamports_before_the_account
   exec_accepts legAll_port apply_floored

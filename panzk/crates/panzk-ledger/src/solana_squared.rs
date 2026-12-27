@@ -249,7 +249,7 @@ pub struct State {
     pub registry: Trie,
     /// The balances of the vault above: L1's, or the parent's port for this instance.
     pub vault: Balances,
-    /// Lamports of the fees that the ledger collected. No action pays them out.
+    /// Lamports of the fees that the ledger collected and no batch has drawn ([`Action::Draw`]).
     pub fees: u64,
     /// How many of the deposits above were taken in.
     pub inbox: u64,
@@ -459,6 +459,8 @@ pub enum Action<P> {
     /// The next deposit of the queue above, which no account can take: it leaves again, to the address it was for.
     Refund(Deposit),
     Tick,
+    /// So many lamports of the fees leave for whoever settles the batch above. Nobody signs it: it can go to nobody else.
+    Draw(u64),
 }
 
 /// The verifiers the kernel calls.
@@ -683,6 +685,13 @@ impl State {
                 s.inbox += 1;
             }
             Action::Tick => s.slot += 1,
+            Action::Draw(n) => {
+                if i128::from(*n) > net(&s.vault, NATIVE) {
+                    return Err(Refused::Vault);
+                }
+                s.fees = s.fees.checked_sub(*n).ok_or(Refused::Amount)?;
+                bump(&mut s.vault, NATIVE, -i128::from(*n));
+            }
         }
         Ok(s)
     }

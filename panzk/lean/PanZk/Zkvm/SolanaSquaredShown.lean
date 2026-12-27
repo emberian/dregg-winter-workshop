@@ -192,6 +192,7 @@ theorem apply_only {cfg : Config} {s : L2State} {act : Action P} (h : ∀ c ∈ 
           simp [Backend.only, h _ List.mem_cons_self]
         simp only [apply, e, rekey, same, admits_only fun c m => h c (List.mem_cons_of_mem _ m)]
   | register => rfl
+  | draw => rfl
   | deposit => rfl
   | refund => rfl
   | tick => rfl

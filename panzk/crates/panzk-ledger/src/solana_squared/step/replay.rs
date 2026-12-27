@@ -39,7 +39,7 @@ fn words_of(tag: u64) -> Option<usize> {
         8 | 11 | 19 => 36,
         9 | 13 | 17 | 20 => 16,
         18 => 44,
-        10 => 4,
+        10 | 21 => 4,
         12 | 14 => 20,
         15 => 8,
         _ => return None,
@@ -130,6 +130,7 @@ impl Ledger {
                     self.put(key, Account::Vk(v))?;
                 }
                 9 => self.vault = self.vault.checked_sub(w.0[12]).ok_or(AMOUNT)?,
+                21 => (self.fees, self.vault) = (self.fees.checked_sub(w.0[0]).ok_or(AMOUNT)?, self.vault.checked_sub(w.0[0]).ok_or(AMOUNT)?),
                 10 => {
                     self.fees = self.fees.checked_add(w.0[0]).ok_or(AMOUNT)?;
                     Self::mark(&mut self.done, tx, ZERO)?;
