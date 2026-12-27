@@ -7869,6 +7869,18 @@ mod tests {
         assert_eq!(before.pool, t.state.pool);
     }
 
+    /// These tests require deferred collection by each owner. The proof vault
+    /// currently pays out in the clearing batch, so opt in to the old fixture
+    /// here until it can carry outstanding escrows across batches.
+    fn owner_collection_network(dir: &std::path::Path) -> crate::cli::GeneratedCluster {
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 1, max_rounds: 1, ticket_bits: 0,
+            execution: L1ExecutionKind::CommitteeFastPath, ..KeygenOptions::new(dir.join("net"))
+        }).unwrap();
+        assert!(!made.manifest.genesis_pool.as_ref().unwrap().shown_to_l1);
+        made
+    }
+
     /// **Nobody is read by the difference of two sums.** Alice and Bob trade at the pool's own price, their sum is opened and nobody is paid. Both offer the same note again, unchanged, and Carol comes in.
     /// With all three in the next sum everybody has Carol's order from the two public ones: her side, her price and how many lots. It is computed here from the public parts alone, and what the ledger does is
     /// that no such batch is made: whoever offers a note of an opened sum again is told to make a new one of it first, and then trades as anybody.
@@ -7877,7 +7889,7 @@ mod tests {
         use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
         use panzk_zkvm::solana_squared::flow_curve::FlowSide;
         let dir = tempfile::tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let made = owner_collection_network(dir.path());
         let m = &made.manifest;
         let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
@@ -8022,7 +8034,7 @@ mod tests {
     #[test]
     fn private_offers_cross_and_only_the_rest_meets_the_pool() {
         let dir = tempfile::tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let made = owner_collection_network(dir.path());
         let m = &made.manifest;
         let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
@@ -8168,7 +8180,7 @@ mod tests {
     #[test]
     fn tampered_flow_payout_or_cap_is_rejected_at_ingress_without_harming_honest_orders() {
         let dir = tempfile::tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let made = owner_collection_network(dir.path());
         let m = &made.manifest;
         let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
@@ -8272,7 +8284,7 @@ mod tests {
         use panzk_zkvm::solana_squared::flow_settle::prove_self_settle;
 
         let dir = tempfile::tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let made = owner_collection_network(dir.path());
         let m = &made.manifest;
         let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
@@ -8455,7 +8467,7 @@ mod tests {
     #[test]
     fn orders_that_meet_nobody_have_all_of_it_back_and_an_escrow_waits_once() {
         let dir = tempfile::tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let made = owner_collection_network(dir.path());
         let m = &made.manifest;
         let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
