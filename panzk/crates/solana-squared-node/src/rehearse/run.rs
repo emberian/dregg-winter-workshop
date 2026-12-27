@@ -284,7 +284,8 @@ impl Running<'_> {
     fn members_named(&self) -> Result<(), String> {
         let mut said = String::new();
         for m in &self.p.machines {
-            said += &m.sh(&format!("cd '{}' && cat sequencer/log producer-*/log 2> /dev/null | grep -a 'ALARM committee_' | cut -c1-200 | sort -u; true", self.p.root(m)))?;
+            said += &m.sh(&alarms(&self.p.root(m)))?;
+            said.push('\n');
         }
         let wrong: Vec<String> = [(VOTES, &["committee_double_vote"][..]), ("bends", &["committee_bad_release", "committee_bad_opening"])].into_iter().filter_map(|(lie, kinds)| {
             let who = self.p.liars.iter().flat_map(|l| &l.nodes).filter(|(_, of)| *of == lie);
@@ -447,6 +448,11 @@ impl Drop for OnTheWay<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// The alarms about members in the logs of those in `root` who make batches. A machine may have none of them, and a log no alarm.
+pub(super) fn alarms(root: &str) -> String {
+    format!("cd '{root}'; for f in sequencer/log producer-*/log; do if [ -f \"$f\" ]; then grep -a 'ALARM committee_' \"$f\" | cut -c1-200 || true; fi; done | sort -u")
 }
 
 /// The members that these lines of logs name in an alarm of one of `kinds`.

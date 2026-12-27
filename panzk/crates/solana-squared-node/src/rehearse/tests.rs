@@ -418,6 +418,26 @@ fn a_node_is_killed_amid_each_part_of_a_batch() {
     }
 }
 
+/// The alarms are read as every script of a rehearsal is run, where one command that fails ends it: also on a machine where nobody makes batches, and from a log without one.
+#[test]
+fn alarms_are_read_where_nobody_makes_batches_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().to_string();
+    let read = || {
+        let o = Command::new("bash").args(["-c", &read_whole(&run::alarms(&root))]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    assert_eq!(read(), "");
+    fs::create_dir(dir.path().join("sequencer")).unwrap();
+    fs::write(dir.path().join("sequencer/log"), "batch 3 settled\n").unwrap();
+    assert_eq!(read(), "");
+    fs::create_dir(dir.path().join("producer-2")).unwrap();
+    let alarm = "[sequencer] ALARM committee_double_vote: member 4 voted for two batches at 7, round 90\n";
+    fs::write(dir.path().join("producer-2/log"), format!("{alarm}{alarm}batch 4 settled\n")).unwrap();
+    assert_eq!(read(), alarm);
+}
+
 /// All threads of a process count together, and one that has ended says nothing.
 #[test]
 fn processors_are_counted_over_the_threads() {
