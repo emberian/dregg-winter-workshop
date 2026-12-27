@@ -215,15 +215,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-belt"
+version = "0.1.0"
+dependencies = [
+ "dsig-mldsa",
+]
+
+[[package]]
 name = "dsig-agg"
 version = "0.1.0"
 dependencies = [
+ "dregg-belt",
  "dsig-binfield",
  "dsig-field",
  "dsig-keccak-gkr",
  "dsig-piop",
  "dsig-ring-switch",
  "dsig-slab",
+ "dsig-solana-wire",
  "dsig-whir",
 ]
 
@@ -271,6 +280,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-mldsa"
+version = "0.1.0"
+
+[[package]]
 name = "dsig-piop"
 version = "0.1.0"
 dependencies = [
@@ -312,6 +325,14 @@ dependencies = [
  "dsig-ring-switch",
  "dsig-twist",
  "lean-c-link",
+]
+
+[[package]]
+name = "dsig-solana-wire"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
+ "pinocchio",
 ]
 
 [[package]]
@@ -495,6 +516,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
+name = "pinocchio"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "402c0799a02d9b979837f50cade9f758898813430873542b87a62aaa3d56022a"
+dependencies = [
+ "solana-account-view",
+ "solana-address",
+ "solana-define-syscall 5.4.0",
+ "solana-program-error",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -643,6 +676,16 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "solana-account-view"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d648359fbdc962a6d4435b8a05b6f4920fa9ea2c12bb92d0284c7eefb81551f"
+dependencies = [
+ "solana-address",
+ "solana-program-error",
+]
 
 [[package]]
 name = "solana-address"
