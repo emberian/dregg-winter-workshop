@@ -418,25 +418,51 @@ private theorem sibStep_done (signs : Nat → Bool) (st : SibState) (h : st.i = 
   unfold sibStep
   rw [ite_eq_right (by omega)]
 
-private theorem foldl_sibStep_done (signs : Nat → Bool) (st : SibState) (h : st.i = 256) :
-    ∀ bs : List UInt8, bs.foldl (fun s b => sibStep signs s b.toNat) st = st
-  | [] => rfl
-  | b :: bs => by simp only [List.foldl_cons, sibStep_done signs st h, foldl_sibStep_done signs st h bs]
+/-- Parameterized `sibStep` for arbitrary challenge Hamming weight `tau` (`49` for ML-DSA-65, `60` for ML-DSA-87). -/
+def sibStepOf (tau : Nat) (signs : Nat → Bool) (st : SibState) (b : Nat) : SibState :=
+  if st.i ≤ 255 ∧ b ≤ st.i then
+    { i := st.i + 1
+      c := tab fun x =>
+        if x = b then (if signs (st.i + tau - 256) then q - 1 else 1)
+        else if x = st.i then st.c.getD b 0 else st.c.getD x 0 }
+  else st
 
-/-- Region 12 contract (`ballC`). -/
-def ballC : RegionContract := fun mem iW nW cs ret =>
-  207 ≤ iW.toNat → iW.toNat < 256 → 0 < nW.toNat → nW.toNat ≤ 264 →
+theorem sibStepOf_49 : sibStepOf 49 = sibStep := rfl
+
+/-- Parameterized `sampleInBall` for arbitrary `tau`. -/
+def sampleInBallOf (tau blocks : Nat) (ctilde : List UInt8) : Option Poly :=
+  let s := shake256 ctilde (136 * blocks)
+  let st := (s.drop 8).foldl (fun st b => sibStepOf tau (byteBit s) st b.toNat) ⟨256 - tau, tab fun _ => 0⟩
+  if st.i = 256 then some st.c else none
+
+theorem sampleInBallOf_49 : sampleInBallOf 49 = sampleInBall := rfl
+
+private theorem sibStepOf_done (tau : Nat) (signs : Nat → Bool) (st : SibState) (h : st.i = 256) (b : Nat) :
+    sibStepOf tau signs st b = st := by
+  unfold sibStepOf; simp [h]
+
+private theorem foldl_sibStepOf_done (tau : Nat) (signs : Nat → Bool) (st : SibState) (h : st.i = 256) :
+    ∀ bs : List UInt8, bs.foldl (fun s b => sibStepOf tau signs s b.toNat) st = st
+  | [] => rfl
+  | b :: bs => by simp only [List.foldl_cons, sibStepOf_done tau signs st h, foldl_sibStepOf_done tau signs st h bs]
+
+/-- Parameterized Region 12 contract (`ballC_of tau`). -/
+def ballC_of (tau : Nat) : RegionContract := fun mem iW nW cs ret =>
+  256 - tau ≤ iW.toNat → iW.toNat < 256 → 0 < nW.toNat → nW.toNat ≤ 264 →
   MasksDisjoint (valN ((cs.drop 1).take 4)) (valN ((cs.drop 5).take 4)) →
   (∀ j, j < 256 → (valN ((cs.drop 9).take 4)).testBit j = decide (j = iW.toNat)) →
   ∀ signsFn : Nat → Bool,
     (∀ k, k < 256 - iW.toNat → signsFn (iW.toNat + tau - 256 + k) = (cs.getD 0 0#64).toNat.testBit k) →
-    let st := (bufBytes ((cs.drop 13).take 33) nW.toNat).foldl (fun s b => sibStep signsFn s b.toNat)
+    let st := (bufBytes ((cs.drop 13).take 33) nW.toNat).foldl (fun s b => sibStepOf tau signsFn s b.toNat)
       ⟨iW.toNat, maskPoly (valN ((cs.drop 1).take 4)) (valN ((cs.drop 5).take 4))⟩
     st.i = 256 ∧
     let pDg := recAt mem (mem ret).1
     let nDg := recAt mem (mem ret).2
     MasksDisjoint (valN pDg.words) (valN nDg.words) ∧
     maskPoly (valN pDg.words) (valN nDg.words) = st.c
+
+/-- Region 12 contract (`ballC`) for ML-DSA-65 (`tau = 49`). -/
+def ballC : RegionContract := ballC_of 49
 
 private theorem maskPoly_swap (pos neg pos' neg' : Nat) (i b : Nat) (sgn : Bool)
     (hi : i < 256) (hb : b ≤ i) (hdisj : MasksDisjoint pos neg)
@@ -474,7 +500,8 @@ private theorem maskPoly_swap (pos neg pos' neg' : Nat) (i b : Nat) (sgn : Bool)
       · simp only [hxb, hxi, ite_false]
 
 set_option maxHeartbeats 600000 in
-theorem ball_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book) (h₁₂ : K 12 = ballC) :
+theorem ball_region_of (tau : Nat) (htauLe : tau ≤ 64) {book : SemBook} {sponge : SpongeRel}
+    (K : BookContracts book) (h₁₂ : K 12 = ballC_of tau) :
     RegionSatisfiesContract book sponge K ballSrc := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
@@ -593,7 +620,7 @@ theorem ball_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
   have hplusB : (V plus.id).getLsbD 0 = !(cs.getD 0 0#64).toNat.testBit 0 := by
     rw [hplus, hminus, maskOf_not_eq, maskOf_getLsbD_zero, esigns, BitVec.testBit_toNat]
   have hstep : MasksDisjoint (valN (vs V pos')) (valN (vs V neg')) ∧
-      sibStep signsFn ⟨a0.toNat, maskPoly (valN ((cs.drop 1).take 4)) (valN ((cs.drop 5).take 4))⟩
+      sibStepOf tau signsFn ⟨a0.toNat, maskPoly (valN ((cs.drop 1).take 4)) (valN ((cs.drop 5).take 4))⟩
         (V b.id).toNat =
         ⟨(V i'.id).toNat, maskPoly (valN (vs V pos')) (valN (vs V neg'))⟩ := by
     have hi1N : (V i₁.id).toNat = a0.toNat + 1 := by
@@ -615,7 +642,7 @@ theorem ball_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
           rw [hgoT, hhot j hj, hcarAt, hatM j hj, hcarNeg, hnmB, hminusB] at hn'
           simpa using hn')
       refine ⟨hsw.1, ?_⟩
-      unfold sibStep
+      unfold sibStepOf
       dsimp only
       rw [ite_eq_left ⟨by omega, hle⟩]
       have hs0 := hsignsFn 0 (by omega)
@@ -628,7 +655,7 @@ theorem ball_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
       have hneq : ∀ j, j < 256 → (valN (vs V neg')).testBit j = (valN ((cs.drop 5).take 4)).testBit j := fun j hj => by
         have := hneg' j (by simpa [carried] using hj); rw [hgoF, hcarNeg] at this; simpa using this
       refine ⟨fun j hj ⟨hp', hn'⟩ => hdisj j hj ⟨(hpeq j hj).symm.trans hp', (hneq j hj).symm.trans hn'⟩, ?_⟩
-      unfold sibStep
+      unfold sibStepOf
       dsimp only
       rw [ite_eq_right (fun h => hle h.2), hi'N]
       congr 1
@@ -660,7 +687,7 @@ theorem ball_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
     have hyAlloc := hyAlloc (by simp [hdT])
     have heAlloc := heAlloc (by simp [hdT])
     have hretEq : V ret.id = V e.id := by rw [hret, hmF]; simp only [Bool.false_eq_true, ite_false]
-    rw [foldl_sibStep_done signsFn _ h256, hretEq, heAlloc]
+    rw [foldl_sibStepOf_done tau signsFn _ h256, hretEq, heAlloc]
     have hdwWords : ∀ l : List (W .u64), l.length = 4 →
         ((ballProg.dw l).v V).words = vs V l := fun l hl4 => by
       match l, hl4 with
@@ -708,7 +735,7 @@ theorem ball_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
       simp only [List.drop_succ_cons]
       have h12 : (vs V pos' ++ vs V neg' ++ vs V at').length = 12 := by simp [hlenPos, hlenNeg, hlenAt]
       rw [← h12, List.drop_left, List.take_of_length_le (by omega)]
-    have hi'Range : 207 ≤ (V i'.id).toNat ∧ (V i'.id).toNat < 256 := by
+    have hi'Range : 256 - tau ≤ (V i'.id).toNat ∧ (V i'.id).toNat < 256 := by
       have hi1N : (V i₁.id).toNat = a0.toNat + 1 := by
         rw [hi₁, ei, h1, BitVec.toNat_add]
         have : (1#64 : Word).toNat = 1 := rfl
@@ -752,7 +779,7 @@ theorem ball_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
         exact hsignsFn k hk
       · simp only [hgb, ↓reduceIte, hs₁, esigns, hi1N] at hk ⊢
         rw [BitVec.toNat_ushiftRight, show (1 : UInt8).toNat = 1 from rfl, Nat.testBit_shiftRight,
-          Nat.add_comm 1 k, show a0.toNat + 1 + tau - 256 + k = a0.toNat + tau - 256 + (k + 1) by unfold tau; omega]
+          Nat.add_comm 1 k, show a0.toNat + 1 + tau - 256 + k = a0.toNat + tau - 256 + (k + 1) by omega]
         exact hsignsFn (k + 1) (by omega)
     have hres := hrec hi'Range.1 hi'Range.2 hn'Pos (by omega)
       (by rw [hd1, hd5]; exact hstep.1)
@@ -766,66 +793,69 @@ theorem ball_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
     rw [hbufEq] at hres
     exact hres
 
-private theorem ballC_elim {mem : Heap} {iW nW : Word} {cs : List Word} {ret : Word}
-    (hball : ballC mem iW nW cs ret)
-    (hi1 : 207 ≤ iW.toNat) (hi2 : iW.toNat < 256) (hn1 : 0 < nW.toNat) (hn2 : nW.toNat ≤ 264)
+theorem ball_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book) (h₁₂ : K 12 = ballC) :
+    RegionSatisfiesContract book sponge K ballSrc :=
+  ball_region_of 49 (by decide) K h₁₂
+
+private theorem ballC_of_elim {tau : Nat} {mem : Heap} {iW nW : Word} {cs : List Word} {ret : Word}
+    (hball : ballC_of tau mem iW nW cs ret)
+    (hi1 : 256 - tau ≤ iW.toNat) (hi2 : iW.toNat < 256) (hn1 : 0 < nW.toNat) (hn2 : nW.toNat ≤ 264)
     (hd : MasksDisjoint (valN ((cs.drop 1).take 4)) (valN ((cs.drop 5).take 4)))
     (hat : ∀ j, j < 256 → (valN ((cs.drop 9).take 4)).testBit j = decide (j = iW.toNat))
     (signsFn : Nat → Bool)
     (hs : ∀ k, k < 256 - iW.toNat → signsFn (iW.toNat + tau - 256 + k) = (cs.getD 0 0#64).toNat.testBit k)
     {bytes : List UInt8} (hb : bytes = bufBytes ((cs.drop 13).take 33) nW.toNat)
     {p0 : Poly} (hp : maskPoly (valN ((cs.drop 1).take 4)) (valN ((cs.drop 5).take 4)) = p0) :
-    (bytes.foldl (fun s b => sibStep signsFn s b.toNat) ⟨iW.toNat, p0⟩).i = 256 ∧
+    (bytes.foldl (fun s b => sibStepOf tau signsFn s b.toNat) ⟨iW.toNat, p0⟩).i = 256 ∧
     MasksDisjoint (valN (recAt mem (mem ret).1).words) (valN (recAt mem (mem ret).2).words) ∧
     maskPoly (valN (recAt mem (mem ret).1).words) (valN (recAt mem (mem ret).2).words) =
-      (bytes.foldl (fun s b => sibStep signsFn s b.toNat) ⟨iW.toNat, p0⟩).c := by
+      (bytes.foldl (fun s b => sibStepOf tau signsFn s b.toNat) ⟨iW.toNat, p0⟩).c := by
   have h := hball hi1 hi2 hn1 hn2 hd hat signsFn hs
   dsimp only at h
   rwa [← hb, hp] at h
 
-/-- Applying `ballC` to the 2-block SHAKE256 stream of `ctilde` yields `sampleInBall 2 ctilde = some c`. -/
-theorem ballC_to_sampleInBall {mem : Heap} {o₀ o₁ ret : Word} {ctilde : List UInt8}
+/-- Applying `ballC_of tau` to the 2-block SHAKE256 stream of `ctilde` yields `sampleInBallOf tau 2 ctilde = some c`. -/
+theorem ballC_of_to_sampleInBall {tau : Nat} (htauPos : 0 < tau) (htauLe : tau ≤ 64)
+    {hot : Word} (hhot : ∀ j, j < 64 → hot.getLsbD j = decide (j = (256 - tau) % 64))
+    {mem : Heap} {o₀ o₁ ret : Word} {ctilde : List UInt8}
     (hstream : ∀ k j, k < 2 → j < 136 →
       (shake256 ctilde (136 * 2)).getD (136 * k + j) 0 =
         wordByte (wd mem (if k = 0 then o₀ else o₁) (j / 8)) (j % 8))
-    (hball : ballC mem 207#64 264#64
-      (wd mem o₀ 0 :: List.replicate 8 0#64 ++ [0#64, 0#64, 0#64, 0x8000#64] ++
+    (hball : ballC_of tau mem (w64 (256 - tau)) 264#64
+      (wd mem o₀ 0 :: List.replicate 8 0#64 ++ [0#64, 0#64, 0#64, hot] ++
         (wordsAt mem o₀ 1 16 ++ wordsAt mem o₁ 0 17)) ret) :
     let pDg := recAt mem (mem ret).1
     let nDg := recAt mem (mem ret).2
     MasksDisjoint (valN pDg.words) (valN nDg.words) ∧
-    sampleInBall 2 ctilde = some (maskPoly (valN pDg.words) (valN nDg.words)) := by
-  let cs := wd mem o₀ 0 :: List.replicate 8 0#64 ++ [0#64, 0#64, 0#64, 0x8000#64] ++
+    sampleInBallOf tau 2 ctilde = some (maskPoly (valN pDg.words) (valN nDg.words)) := by
+  let cs := wd mem o₀ 0 :: List.replicate 8 0#64 ++ [0#64, 0#64, 0#64, hot] ++
     (wordsAt mem o₀ 1 16 ++ wordsAt mem o₁ 0 17)
   have hcs0 : cs.getD 0 0#64 = wd mem o₀ 0 := rfl
   have hpos0 : (cs.drop 1).take 4 = [0#64, 0#64, 0#64, 0#64] := rfl
   have hneg0 : (cs.drop 5).take 4 = [0#64, 0#64, 0#64, 0#64] := rfl
-  have hat0 : (cs.drop 9).take 4 = [0#64, 0#64, 0#64, 0x8000#64] := rfl
+  have hat0 : (cs.drop 9).take 4 = [0#64, 0#64, 0#64, hot] := rfl
   have hbuf0 : (cs.drop 13).take 33 = wordsAt mem o₀ 1 16 ++ wordsAt mem o₁ 0 17 := by
     have hlen : (wordsAt mem o₀ 1 16 ++ wordsAt mem o₁ 0 17).length = 33 := by simp [wordsAt_length]
     change (wordsAt mem o₀ 1 16 ++ wordsAt mem o₁ 0 17).take 33 = _
     rw [List.take_of_length_le (by omega)]
-  have hatBit : ∀ j, j < 256 → (valN [0#64, 0#64, 0#64, 0x8000#64]).testBit j = decide (j = 207) := by
+  have hatBit : ∀ j, j < 256 → (valN [0#64, 0#64, 0#64, hot]).testBit j = decide (j = 256 - tau) := by
     intro j hj
     rw [valN_testBit]
     simp only [List.length_cons, List.length_nil, show j < 64 * 4 by omega, decide_true, Bool.true_and]
     have : j / 64 = 0 ∨ j / 64 = 1 ∨ j / 64 = 2 ∨ j / 64 = 3 := by omega
     rcases this with h' | h' | h' | h'
-    · simp [h', show j ≠ 207 by omega]
-    · simp [h', show j ≠ 207 by omega]
-    · simp [h', show j ≠ 207 by omega]
+    · simp [h', show j ≠ 256 - tau by omega]
+    · simp [h', show j ≠ 256 - tau by omega]
+    · simp [h', show j ≠ 256 - tau by omega]
     · simp only [h', List.getD_cons_succ, List.getD_cons_zero]
       have h64 : j % 64 < 64 := Nat.mod_lt _ (by decide)
-      have h15 : (0x8000#64 : Word).getLsbD (j % 64) = decide (j % 64 = 15) := by
-        revert h64; generalize j % 64 = r; intro hr; revert r; decide
-      rw [h15]
-      by_cases heq : j = 207 <;> simp [heq, show j % 64 = 15 ↔ j = 207 by omega]
-  have hsigns : ∀ k, k < 256 - 207 →
-      byteBit (shake256 ctilde (136 * 2)) (207 + tau - 256 + k) = (wd mem o₀ 0).toNat.testBit k := by
+      rw [hhot (j % 64) h64]
+      by_cases heq : j = 256 - tau <;> simp [heq, show j % 64 = (256 - tau) % 64 ↔ j = 256 - tau by omega]
+  have hsigns : ∀ k, k < 256 - (256 - tau) →
+      byteBit (shake256 ctilde (136 * 2)) ((256 - tau) + tau - 256 + k) = (wd mem o₀ 0).toNat.testBit k := by
     intro k hk
-    have hk49 : k < 49 := by omega
     unfold byteBit
-    rw [show 207 + tau - 256 + k = k by unfold tau; omega]
+    rw [show 256 - tau + tau - 256 + k = k by omega]
     have hbyte := hstream 0 (k / 8) (by decide) (by omega)
     simp only [Nat.mul_zero, Nat.zero_add, ite_true, show k / 8 / 8 = 0 by omega,
       show k / 8 % 8 = k / 8 by omega] at hbyte
@@ -876,19 +906,34 @@ theorem ballC_to_sampleInBall {mem : Heap} {o₀ o₁ ret : Word} {ctilde : List
     unfold maskPoly
     apply Dsig.Emit.MlDsa.ByteBridge.tab_congr
     intro j _; simp [Nat.zero_testBit]
-  have h207 : (207#64 : Word).toNat = 207 := rfl
-  have hres' := ballC_elim hball (by decide) (by decide) (by decide) (by decide)
+  have hstart : (w64 (256 - tau)).toNat = 256 - tau := by
+    rw [w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  have hres' := ballC_of_elim hball (by omega) (by omega) (by decide) (by decide)
     (by rw [hpos0, hneg0, hzeroVal]; intro j _ ⟨h, _⟩; simp [Nat.zero_testBit] at h)
-    (by rw [hat0, h207]; exact hatBit)
+    (by rw [hat0, hstart]; exact hatBit)
     (byteBit (shake256 ctilde (136 * 2)))
-    (by rw [hcs0, h207]; exact hsigns)
+    (by rw [hcs0, hstart]; exact hsigns)
     hdrop hzeroPoly
-  rw [h207] at hres'
+  rw [hstart] at hres'
   refine ⟨hres'.2.1, ?_⟩
-  unfold sampleInBall
-  have htau : 256 - tau = 207 := rfl
-  rw [htau, ite_eq_left hres'.1, hres'.2.2]
+  unfold sampleInBallOf
+  rw [ite_eq_left hres'.1, hres'.2.2]
 
-#assert_std_axioms ball_region ballC_to_sampleInBall
+/-- Applying `ballC` to the 2-block SHAKE256 stream of `ctilde` yields `sampleInBall 2 ctilde = some c`. -/
+theorem ballC_to_sampleInBall {mem : Heap} {o₀ o₁ ret : Word} {ctilde : List UInt8}
+    (hstream : ∀ k j, k < 2 → j < 136 →
+      (shake256 ctilde (136 * 2)).getD (136 * k + j) 0 =
+        wordByte (wd mem (if k = 0 then o₀ else o₁) (j / 8)) (j % 8))
+    (hball : ballC mem 207#64 264#64
+      (wd mem o₀ 0 :: List.replicate 8 0#64 ++ [0#64, 0#64, 0#64, 0x8000#64] ++
+        (wordsAt mem o₀ 1 16 ++ wordsAt mem o₁ 0 17)) ret) :
+    let pDg := recAt mem (mem ret).1
+    let nDg := recAt mem (mem ret).2
+    MasksDisjoint (valN pDg.words) (valN nDg.words) ∧
+    sampleInBall 2 ctilde = some (maskPoly (valN pDg.words) (valN nDg.words)) :=
+  ballC_of_to_sampleInBall (tau := 49) (by decide) (by decide)
+    (hot := 0x8000#64) (by intro j hj; revert j; decide) hstream hball
+
+#assert_std_axioms ball_region_of ball_region ballC_of_to_sampleInBall ballC_to_sampleInBall
 
 end PanZk.Zkvm.MlDsaBook

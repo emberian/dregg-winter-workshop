@@ -319,14 +319,15 @@ theorem rootsOk_of_zetaC {mem : Heap} {z : Word} (h0 : (mem z).1 = 1#64)
 
 /-! ## Region 5: `range` (`|z| < gamma1 - beta`) -/
 
-theorem bwp_rangeL {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {V : Nat → Word}
-    {g : W .mask} {least room : W .u64} :
+theorem bwp_rangeL_of {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {V : Nat → Word}
+    {g : W .mask} {least room : W .u64} (minZ spanZ : Word) (hsum : minZ.toNat + spanZ.toNat < 2 ^ 64) :
     ∀ (l : List (W .u64)) {n : Nat} {es : ESt},
       least.id < n → room.id < n → Below l n →
-      V least.id = 7856326#64 → V room.id = 1048183#64 →
+      V least.id = minZ → V room.id = spanZ →
       SemBWP mem sponge CallOk V g true n es (rangeProg.rangeL least room l) (fun _ n' _ =>
         n ≤ n' ∧ ∀ i, i < l.length →
-          7856326 ≤ ((vs V l).getD i 0#64).toNat ∧ ((vs V l).getD i 0#64).toNat < 8904509)
+          minZ.toNat ≤ ((vs V l).getD i 0#64).toNat ∧
+          ((vs V l).getD i 0#64).toNat < minZ.toNat + spanZ.toNat)
   | [], n, es, _, _, _, _, _ =>
     .pure fun _ _ _ => ⟨Nat.le_refl _, fun i hi => absurd hi (by simp)⟩
   | x :: l, n, es, hl, hr, hbx, hle, hrm => by
@@ -334,28 +335,41 @@ theorem bwp_rangeL {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {V
     have hx : x.id < n := hbx x List.mem_cons_self
     mstep d hd
     mstep uLt hlt
-    refine (bwp_rangeL l (by omega) (by omega)
+    refine (bwp_rangeL_of minZ spanZ hsum l (by omega) (by omega)
       (fun w hw => Nat.lt_of_lt_of_le (hbx w (List.mem_cons_of_mem _ hw)) (by omega)) hle hrm).weaken ?_
     intro _ n' _ _ ⟨hge, hrest⟩
     refine ⟨by omega, fun i hi => ?_⟩
     match i with
     | 0 =>
-      show 7856326 ≤ (V x.id).toNat ∧ (V x.id).toNat < 8904509
+      show minZ.toNat ≤ (V x.id).toNat ∧ (V x.id).toNat < minZ.toNat + spanZ.toNat
       rw [hd, hle, hrm] at hlt
-      have hsub : (V x.id - 7856326#64).toNat < 1048183 := hlt
+      have hsub : (V x.id - minZ).toNat < spanZ.toNat := hlt
       have hxv := (V x.id).isLt
+      have hmv := minZ.isLt
       rw [BitVec.toNat_sub] at hsub
-      have h7856 : (7856326#64 : Word).toNat = 7856326 := rfl
-      rw [h7856] at hsub
       omega
     | i + 1 =>
       exact hrest i (by simpa using hi)
 
-def rangeC : RegionContract := fun mem p n _ _ =>
-  n ≠ 0#64 → ∀ k, k < 8 * n.toNat → 7856326 ≤ (wd mem p k).toNat ∧ (wd mem p k).toNat < 8904509
+theorem bwp_rangeL {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {V : Nat → Word}
+    {g : W .mask} {least room : W .u64} :
+    ∀ (l : List (W .u64)) {n : Nat} {es : ESt},
+      least.id < n → room.id < n → Below l n →
+      V least.id = 7856326#64 → V room.id = 1048183#64 →
+      SemBWP mem sponge CallOk V g true n es (rangeProg.rangeL least room l) (fun _ n' _ =>
+        n ≤ n' ∧ ∀ i, i < l.length →
+          7856326 ≤ ((vs V l).getD i 0#64).toNat ∧ ((vs V l).getD i 0#64).toNat < 8904509) :=
+  bwp_rangeL_of 7856326#64 1048183#64 (by decide)
 
-theorem range_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book) (h₅ : K 5 = rangeC) :
-    RegionSatisfiesContract book sponge K rangeSrc := by
+def rangeC_of (minZ spanZ : Nat) : RegionContract := fun mem p n _ _ =>
+  n ≠ 0#64 → ∀ k, k < 8 * n.toNat → minZ ≤ (wd mem p k).toNat ∧ (wd mem p k).toNat < minZ + spanZ
+
+def rangeC : RegionContract := rangeC_of 7856326 1048183
+
+theorem range_region_of {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+    (name : String) (minZ spanZ : Word) (hsum : minZ.toNat + spanZ.toNat < 2 ^ 64)
+    (h₅ : K 5 = rangeC_of minZ.toNat spanZ.toNat) :
+    RegionSatisfiesContract book sponge K (SemM.regionC 5 name 1 0 (rangeProg minZ spanZ)) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs _ V es₁ e0 e1 _
   rw [h₅]
@@ -368,7 +382,7 @@ theorem range_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts bo
   mstep room hroom
   refine (bwp_cellsW (by widx) 4 0 (Nat.le_refl _)).step ?_
   intro c _ _ _ ⟨_, bc, lc, hc⟩
-  refine (bwp_rangeL c (by widx) (by widx) bc hleast hroom).step ?_
+  refine (bwp_rangeL_of minZ spanZ hsum c (by widx) (by widx) bc hleast hroom).step ?_
   intro _ _ _ _ ⟨_, hrg⟩
   mstep p' hp'
   mstep n' hn'
@@ -397,9 +411,14 @@ theorem range_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts bo
     rw [hp', ep, show (4#64 : Word) = w64 4 from rfl, wd_shift] at h2
     simpa only [show 2 * 4 + (k - 8) = k by omega] using h2
 
-/-- `rangeC` with `n = 32` bounds all 256 polynomial coefficients at `p`. -/
-theorem rangeC_poly {mem : Heap} {p : Word} (h : rangeC mem p 32#64 [] 0#64) :
-    ∀ j, j < 256 → 7856326 ≤ (polyVal mem p j).toNat ∧ (polyVal mem p j).toNat < 8904509 := by
+theorem range_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book) (h₅ : K 5 = rangeC) :
+    RegionSatisfiesContract book sponge K rangeSrc :=
+  range_region_of K "mldsa_range" 7856326#64 1048183#64 (by decide) h₅
+
+/-- `rangeC_of` with `n = 32` bounds all 256 polynomial coefficients at `p`. -/
+theorem rangeC_of_poly {mem : Heap} {p : Word} {minZ spanZ : Nat}
+    (h : rangeC_of minZ spanZ mem p 32#64 [] 0#64) :
+    ∀ j, j < 256 → minZ ≤ (polyVal mem p j).toNat ∧ (polyVal mem p j).toNat < minZ + spanZ := by
   have hall := h (by decide)
   have h32 : (32#64 : Word).toNat = 32 := rfl
   rw [h32] at hall
@@ -409,6 +428,11 @@ theorem rangeC_poly {mem : Heap} {p : Word} (h : rangeC mem p 32#64 [] 0#64) :
   · have hsub : j - 128 < 128 := by omega
     rw [show j = (j - 128) + 128 by omega, polyVal_wd_hi mem p hsub]
     exact hall (2 * (j - 128) + 1) (by omega)
+
+/-- `rangeC` with `n = 32` bounds all 256 polynomial coefficients at `p`. -/
+theorem rangeC_poly {mem : Heap} {p : Word} (h : rangeC mem p 32#64 [] 0#64) :
+    ∀ j, j < 256 → 7856326 ≤ (polyVal mem p j).toNat ∧ (polyVal mem p j).toNat < 8904509 :=
+  rangeC_of_poly h
 
 /-! ## Region 3: `ntt` (8-layer rotated Cooley–Tukey NTT) -/
 
@@ -820,17 +844,21 @@ def NttDone (mem : Heap) (base : Word) : Prop :=
       (polyVal mem (base + 1024#64) j).toNat % q =
         (ntt (tab fun k => (polyVal mem base k).toNat)).getD j 0
 
-def nttsC : RegionContract := fun mem p n cs _ =>
+def nttsC_of (nonZ minZ spanZ : Nat) : RegionContract := fun mem p n cs _ =>
   n ≠ 0#64 → RootsOk mem (cs.getD 0 0#64) →
     ∀ k, k < n.toNat →
       NttDone mem (p + w64 (1152 * k)) ∧
-      (13 < n.toNat - k → ∀ j, j < 256 →
-        7856326 ≤ (polyVal mem (p + w64 (1152 * k)) j).toNat ∧
-        (polyVal mem (p + w64 (1152 * k)) j).toNat < 8904509)
+      (nonZ < n.toNat - k → ∀ j, j < 256 →
+        minZ ≤ (polyVal mem (p + w64 (1152 * k)) j).toNat ∧
+        (polyVal mem (p + w64 (1152 * k)) j).toNat < minZ + spanZ)
 
-theorem ntts_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
-    (h₃ : K 3 = nttC) (h₄ : K 4 = nttsC) (h₅ : K 5 = rangeC) :
-    RegionSatisfiesContract book sponge K nttsSrc := by
+def nttsC : RegionContract := nttsC_of 13 7856326 1048183
+
+theorem ntts_region_of {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+    (name : String) (nonZ : Word) (minZ spanZ : Nat)
+    (h₃ : K 3 = nttC) (h₄ : K 4 = nttsC_of nonZ.toNat minZ spanZ)
+    (h₅ : K 5 = rangeC_of minZ spanZ) :
+    RegionSatisfiesContract book sponge K (SemM.regionC 4 name 1 1 (nttsProg nonZ)) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
   rw [h₄]
@@ -840,7 +868,7 @@ theorem ntts_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
   mstep z hz
   mstep zero h0
   mstep one h1
-  mstep c13 hc13
+  mstep others hothers
   mstep ofZ hofZ
   mstep r32 hr32
   mstep kr hkr
@@ -874,14 +902,14 @@ theorem ntts_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
       rw [hkn, hr3, h₃, ep, ho, ep] at hcn
       simp only [List.map_cons, List.map_nil, ez, h0, h1] at hcn
       exact ntt_sound_of_nttC hRoots hcn
-    · intro h13
+    · intro hnonZ
       have hofT : (V ofZ.id).getLsbD 0 = true := by
-        rw [hofZ, hc13, en, maskOf_getLsbD_zero, decide_eq_true_eq]
-        exact h13
+        rw [hofZ, hothers, en, maskOf_getLsbD_zero, decide_eq_true_eq]
+        exact hnonZ
       have hcr := hcallR (by simp [hofT]) rfl
       have hr5 : (cRange).toNat = 5 := rfl
       rw [hkr, hr5, h₅, ep, hr32] at hcr
-      exact rangeC_poly hcr
+      exact rangeC_of_poly hcr
   | k + 1 =>
     have hne0 : V n'.id ≠ 0#64 := by
       intro hz0; have := hz_iff.1 hz0; omega
@@ -895,8 +923,13 @@ theorem ntts_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
     have hres := hrec hne0 (by simpa [vs, ez] using hRoots) k (by omega)
     rw [hp', ep, show (1152#64 : Word) = w64 1152 from rfl, BitVec.add_assoc, ← w64_add,
       show 1152 + 1152 * k = 1152 * (k + 1) by omega] at hres
-    refine ⟨hres.1, fun h13 => hres.2 (by omega)⟩
+    refine ⟨hres.1, fun hnonZ => hres.2 (by omega)⟩
 
-#assert_std_axioms zeta_region rootsOk_of_zetaC range_region ntt_region ntt_sound_of_nttC ntts_region
+theorem ntts_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+    (h₃ : K 3 = nttC) (h₄ : K 4 = nttsC) (h₅ : K 5 = rangeC) :
+    RegionSatisfiesContract book sponge K nttsSrc :=
+  ntts_region_of K "mldsa_ntts" 13#64 7856326 1048183 h₃ h₄ h₅
+
+#assert_std_axioms zeta_region rootsOk_of_zetaC range_region_of range_region ntt_region ntt_sound_of_nttC ntts_region_of ntts_region
 
 end PanZk.Zkvm.MlDsaBook

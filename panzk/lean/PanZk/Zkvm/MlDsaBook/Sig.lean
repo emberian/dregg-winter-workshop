@@ -168,7 +168,7 @@ private theorem readBits_lt_two_pow (bs : Array UInt8) (off : Nat) :
     have := Nat.mul_le_mul_right (2 ^ w) hbit
     omega
 
-private theorem pkT1_lt_1024 (pk : Bytes) (r j : Nat) : pkT1 pk r j < 1024 :=
+theorem pkT1_lt_1024 (pk : Bytes) (r j : Nat) : pkT1 pk r j < 1024 :=
   readBits_lt_two_pow pk.toArray _ 10
 
 /-- Subtracting q preserves the residue for every word. The encoded
@@ -188,7 +188,7 @@ verifier's strict norm check. -/
     zNormOk (fun _ _ => (8904509 : Int) - q) = false := by
   decide
 
-private theorem ntt_eq_of_mod_q (a b : Poly) (h : ∀ j, j < 256 → a.getD j 0 % q = b.getD j 0 % q)
+theorem ntt_eq_of_mod_q (a b : Poly) (h : ∀ j, j < 256 → a.getD j 0 % q = b.getD j 0 % q)
     (j : Nat) (hj : j < 256) : (ntt a).getD j 0 = (ntt b).getD j 0 := by
   have h1 := nttUpTo_congr a b h 8 (Nat.le_refl 8) j hj
   have ha := Dsig.Emit.MlDsa.nttUpTo_lt a 8 j (by decide)
@@ -594,7 +594,7 @@ private theorem mappedWires (V : Nat → Word) (ws : List (W .u64)) :
 
 private theorem asW64 (n : Nat) : BitVec.ofNat 64 n = w64 n := rfl
 
-private theorem mapRangePoly_getD (f : Nat → Poly) {i n : Nat} (hi : i < n) :
+theorem mapRangePoly_getD (f : Nat → Poly) {i n : Nat} (hi : i < n) :
     ((Array.range n).map f).getD i #[] = f i := by
   rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by simp [hi])]
   simp only [Option.getD_some, Array.getElem_map, Array.getElem_range]

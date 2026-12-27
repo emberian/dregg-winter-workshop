@@ -537,7 +537,20 @@ theorem hint_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
 
 /-! ## Region 15: `multProg` (row equation `A_hat * z_hat - c_hat * t1_hat ≡ w_hat mod q`) -/
 
+/-- Parameterized `wHatCoeff` for arbitrary column width `ell` (`5` for ML-DSA-65, `7` for ML-DSA-87). -/
+def wHatCoeffOf (ell : Nat) (aHat : Nat → Nat → Nat → Nat) (zHat : Nat → Nat → Nat)
+    (cHat tHat : Nat → Nat) (r j : Nat) : Nat :=
+  (sumRange ell (fun s => aHat r s j * zHat s j) + (q - cHat j * tHat j % q)) % q
+
+theorem wHatCoeffOf_5 : wHatCoeffOf 5 = wHatCoeff := rfl
+
 /-- Bounds required on the transformed operands of `multProg` for a single row. -/
+def MultInputsOk_of (ell : Nat) (wOffset : Word) (mem : Heap) (aBase zBase tBase : Word) : Prop :=
+  (∀ s j, s < ell → j < 256 → (polyVal mem (aBase + w64 (128 * s)) j).toNat < q) ∧
+  (∀ s j, s < ell + 1 → j < 256 → (polyVal mem (zBase + w64 (1152 * s)) j).toNat < nttBound 8) ∧
+  (∀ j, j < 256 → (polyVal mem tBase j).toNat < nttBound 8) ∧
+  (∀ j, j < 256 → (polyVal mem (tBase + wOffset) j).toNat < nttBound 8)
+
 def MultInputsOk (mem : Heap) (aBase zBase tBase : Word) : Prop :=
   (∀ s j, s < 5 → j < 256 → (polyVal mem (aBase + w64 (128 * s)) j).toNat < q) ∧
   (∀ s j, s < 6 → j < 256 → (polyVal mem (zBase + w64 (1152 * s)) j).toNat < nttBound 8) ∧
@@ -545,6 +558,15 @@ def MultInputsOk (mem : Heap) (aBase zBase tBase : Word) : Prop :=
   (∀ j, j < 256 → (polyVal mem (tBase + 6912#64) j).toNat < nttBound 8)
 
 /-- Pointwise row equation checked by `multProg` at coefficient `k < 256`. -/
+def MultCoeffOk_of (ell : Nat) (wOffset : Word) (mem : Heap) (aBase zBase tBase : Word) (k : Nat) : Prop :=
+  (polyVal mem (tBase + wOffset) k).toNat % q =
+    wHatCoeffOf ell
+      (fun _ s j => (polyVal mem (aBase + w64 (128 * s)) j).toNat)
+      (fun s j => (polyVal mem (zBase + w64 (1152 * s)) j).toNat)
+      (fun j => (polyVal mem (zBase + w64 (1152 * ell)) j).toNat)
+      (fun j => (polyVal mem tBase j).toNat)
+      0 k
+
 def MultCoeffOk (mem : Heap) (aBase zBase tBase : Word) (k : Nat) : Prop :=
   (polyVal mem (tBase + 6912#64) k).toNat % q =
     wHatCoeff
@@ -554,29 +576,33 @@ def MultCoeffOk (mem : Heap) (aBase zBase tBase : Word) (k : Nat) : Prop :=
       (fun j => (polyVal mem tBase j).toNat)
       0 k
 
-def multC : RegionContract := fun mem a n cs _ =>
+def multC_of (ell : Nat) (wOffset : Word) : RegionContract := fun mem a n cs _ =>
   ∀ (aBase zBase tBase : Word) (idx : Nat),
     idx < 128 → n = w64 (128 - idx) →
     a = aBase + w64 idx → cs.getD 0 0#64 = zBase + w64 idx → cs.getD 1 0#64 = tBase + w64 idx →
-    (cs.getD 2 0#64).toNat < 6 →
+    (cs.getD 2 0#64).toNat < ell + 1 →
     (cs.getD 4 0#64).toNat < (cs.getD 2 0#64).toNat * 16793600 + 1 →
     (cs.getD 4 0#64).toNat % q = sumRange (cs.getD 2 0#64).toNat (fun s =>
       (polyVal mem (aBase + w64 (128 * s)) (if (cs.getD 3 0#64).getLsbD 0 then idx + 128 else idx)).toNat *
       (polyVal mem (zBase + w64 (1152 * s)) (if (cs.getD 3 0#64).getLsbD 0 then idx + 128 else idx)).toNat) % q →
-    MultInputsOk mem aBase zBase tBase →
+    MultInputsOk_of ell wOffset mem aBase zBase tBase →
     ∀ k, k < 256 →
       ((idx < k % 128) ∨ (k % 128 = idx ∧ ((cs.getD 3 0#64).getLsbD 0 = false ∨ 128 ≤ k))) →
-      MultCoeffOk mem aBase zBase tBase k
+      MultCoeffOk_of ell wOffset mem aBase zBase tBase k
 
-private theorem j_xor_1152 : ∀ j, j < 6 →
+def multC : RegionContract := multC_of 5 6912#64
+
+private theorem j_xor_1152 : ∀ j, j < 8 →
     ((w64 j <<< 7) ^^^ (w64 j <<< 10)) = w64 (1152 * j) := by decide
 
 private theorem foldN_nttBound8 {x : Nat} (hx : x < nttBound 8) : foldN x < 8601600 := by
   unfold foldN nttBound at *; omega
 
 set_option maxHeartbeats 600000 in
-theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book) (h₁₅ : K 15 = multC) :
-    RegionSatisfiesContract book sponge K multSrc := by
+theorem mult_region_of {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+    (name : String) (ell : Nat) (wOffset : Word) (hEll : ell ≤ 7)
+    (h₁₅ : K 15 = multC_of ell wOffset) :
+    RegionSatisfiesContract book sponge K (SemM.regionC 15 name 1 5 (multProg (w64 ell) wOffset)) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
   rw [h₁₅]
@@ -590,7 +616,7 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
   mstep acc hacc
   mstep zero h0
   mstep one h1
-  mstep five hfive
+  mstep width hwidth
   mstep last hlast
   mstep j₇ hj₇
   mstep j₁₀ hj₁₀
@@ -665,14 +691,16 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
     omega
   have hkEq : V k.id = w64 (1152 * jv) := by
     rw [hk, hj₇, hj₁₀, ejW, show (7 : UInt8).toNat = 7 from rfl, show (10 : UInt8).toNat = 10 from rfl]
-    exact j_xor_1152 jv hjLt
-  have hlastB : (V last.id).getLsbD 0 = decide (jv = 5) := by
-    rw [hlast, ej, hfive, maskOf_getLsbD_zero]
-    by_cases h5 : jv = 5
+    exact j_xor_1152 jv (by omega)
+  have hwidthN : (V width.id).toNat = ell := by
+    rw [hwidth, w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  have hlastB : (V last.id).getLsbD 0 = decide (jv = ell) := by
+    rw [hlast, ej, maskOf_getLsbD_zero]
+    by_cases h5 : jv = ell
     · simp only [h5, decide_true, decide_eq_true_eq]
-      exact BitVec.eq_of_toNat_eq (by rw [hjvDef, h5]; rfl)
+      exact BitVec.eq_of_toNat_eq (by rw [hjvDef, hwidthN, h5])
     · simp only [h5, decide_false, decide_eq_false_iff_not]
-      intro heq; exact h5 (by rw [← hjvDef, heq]; rfl)
+      intro heq; exact h5 (by rw [← hjvDef, heq, hwidthN])
   have hpaEq : V pa.id = aBase + w64 (128 * jv) + w64 idx := by
     rw [hpa, ea, hj7Eq, BitVec.add_assoc, BitVec.add_comm (w64 idx), ← BitVec.add_assoc]
   have hpzEq : V pz.id = zBase + w64 (1152 * jv) + w64 idx := by
@@ -683,25 +711,25 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
     cases hb
     · simp [polyVal_lo mem base hidx]
     · simp [polyVal_hi mem base hidx]
-  have hxv : V x.id = (if jv = 5 then polyVal mem (zBase + w64 (1152 * 5)) pos
+  have hxv : V x.id = (if jv = ell then polyVal mem (zBase + w64 (1152 * ell)) pos
       else polyVal mem (aBase + w64 (128 * jv)) pos) ∧
-      V v.id = (if jv = 5 then polyVal mem tBase pos
+      V v.id = (if jv = ell then polyVal mem tBase pos
       else polyVal mem (zBase + w64 (1152 * jv)) pos) := by
     dsimp only [W.toConsPtr] at hc hd
     rw [hx, hv, ehalf, hhbDef, hc.1, hc.2, hd.1, hd.2, hp, hqW_, hlastB, hpaEq, hpzEq, et]
-    by_cases h5 : jv = 5
+    by_cases h5 : jv = ell
     · simp only [h5, decide_true, ↓reduceIte, hpolyRead, and_self]
     · simp only [h5, decide_false, Bool.false_eq_true, ↓reduceIte, hpolyRead, and_self]
   have hxLt : (V x.id).toNat < nttBound 8 := by
     rw [hxv.1]
-    by_cases h5 : jv = 5
-    · simp only [h5, ↓reduceIte]; exact hIn.2.1 5 pos (by decide) hposLt
+    by_cases h5 : jv = ell
+    · simp only [h5, ↓reduceIte]; exact hIn.2.1 ell pos (by omega) hposLt
     · simp only [h5, ↓reduceIte]
       have := hIn.1 jv pos (by omega) hposLt
       unfold q nttBound at *; omega
   have hvLt : (V v.id).toNat < nttBound 8 := by
     rw [hxv.2]
-    by_cases h5 : jv = 5
+    by_cases h5 : jv = ell
     · simp only [h5, ↓reduceIte]; exact hIn.2.2.1 pos hposLt
     · simp only [h5, ↓reduceIte]; exact hIn.2.1 jv pos (by omega) hposLt
   have hx'Lt : (V x'.id).toNat < 8601600 := by rw [hx']; exact foldN_nttBound8 hxLt
@@ -712,20 +740,20 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
     refine ⟨hmul.1, ?_⟩
     have hqEq : q = 8380417 := rfl
     rw [hqEq, hmul.2, hx', Nat.mul_mod, foldN_mod, ← Nat.mul_mod]
-  have hsumOk : if jv = 5 then
-      (V sum.id).toNat < 109109252 ∧
+  have hsumOk : if jv = ell then
+      (V sum.id).toNat < 142696452 ∧
       (V sum.id).toNat % q =
-        wHatCoeff
+        wHatCoeffOf ell
           (fun _ s k' => (polyVal mem (aBase + w64 (128 * s)) k').toNat)
           (fun s k' => (polyVal mem (zBase + w64 (1152 * s)) k').toNat)
-          (fun k' => (polyVal mem (zBase + w64 (1152 * 5)) k').toNat)
+          (fun k' => (polyVal mem (zBase + w64 (1152 * ell)) k').toNat)
           (fun k' => (polyVal mem tBase k').toNat) 0 pos
     else
       (V sum.id).toNat < (jv + 1) * 16793600 + 1 ∧
       (V sum.id).toNat % q = sumRange (jv + 1) (fun s =>
         (polyVal mem (aBase + w64 (128 * s)) pos).toNat *
         (polyVal mem (zBase + w64 (1152 * s)) pos).toNat) % q := by
-    by_cases h5 : jv = 5
+    by_cases h5 : jv = ell
     · simp only [h5, ↓reduceIte]
       have huEq : (V u.id).toNat = 25141251 - (V y.id).toNat := by
         rw [hu, hlastB]; simp only [decide_eq_true h5, ↓reduceIte, he, hthree]
@@ -736,14 +764,14 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
         exact Nat.mod_eq_of_lt (by omega)
       refine ⟨by omega, ?_⟩
       rw [hsN, Nat.add_mod, haccMod, h5]
-      unfold wHatCoeff lCols
+      unfold wHatCoeffOf
       rw [hxv.1, hxv.2] at hyOk
       simp only [h5, ↓reduceIte] at hyOk
-      have h3q : (25141251 - (V y.id).toNat) % q = (q - (polyVal mem (zBase + w64 (1152 * 5)) pos).toNat *
+      have h3q : (25141251 - (V y.id).toNat) % q = (q - (polyVal mem (zBase + w64 (1152 * ell)) pos).toNat *
           (polyVal mem tBase pos).toNat % q) % q := by
         have hyq := hyOk.2
         generalize (V y.id).toNat = Y at hyOk hyq
-        generalize (polyVal mem (zBase + w64 (1152 * 5)) pos).toNat * (polyVal mem tBase pos).toNat = P at hyq
+        generalize (polyVal mem (zBase + w64 (1152 * ell)) pos).toNat * (polyVal mem tBase pos).toNat = P at hyq
         unfold q at *; omega
       rw [h3q, ← Nat.add_mod]
     · simp only [h5, ↓reduceIte]
@@ -756,8 +784,8 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
       rw [hsN, Dsig.Emit.MlDsa.ByteBridge.sumRange_succ, Nat.add_mod, haccMod, hyOk.2, hxv.1, hxv.2]
       simp only [h5, ↓reduceIte]
       rw [← Nat.add_mod]
-  -- If `jv = 5`, we just proved `MultCoeffOk` for `pos`!
-  have hcurCoeff : jv = 5 → MultCoeffOk mem aBase zBase tBase pos := by
+  -- If `jv = ell`, we just proved `MultCoeffOk_of` for `pos`!
+  have hcurCoeff : jv = ell → MultCoeffOk_of ell wOffset mem aBase zBase tBase pos := by
     intro h5
     simp only [h5, ↓reduceIte] at hsumOk
     have hlT : (V last.id).getLsbD 0 = true := by rw [hlastB, decide_eq_true h5]
@@ -773,9 +801,9 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
     rw [hqEq, hr', foldN_mod, foldN_mod, foldN_mod, ← hqEq] at hmod0
     have hr'' := hr_ hgtLast
     dsimp only [W.toConsPtr] at hr''
-    have hwEq : V w.id = polyVal mem (tBase + 6912#64) pos := by
+    have hwEq : V w.id = polyVal mem (tBase + wOffset) pos := by
       rw [hw_, ehalf, hhbDef, hr''.1, hr''.2, hb_, et, BitVec.add_assoc, BitVec.add_comm (w64 idx), ← BitVec.add_assoc]
-      exact hpolyRead (tBase + 6912#64)
+      exact hpolyRead (tBase + wOffset)
     have hwLt : (V w.id).toNat < nttBound 8 := by
       rw [hwEq]; exact hIn.2.2.2 pos hposLt
     have hgN : (V g.id).toNat = (V sum.id).toNat + 268173344 := by
@@ -786,30 +814,30 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
       rw [hg'_, BitVec.toNat_sub_of_le (by rw [BitVec.le_def, hgN]; unfold nttBound at hwLt; omega), hgN]
     rw [hg'N, hwEq] at hmod0
     rw [hwEq] at hwLt
-    unfold MultCoeffOk
+    unfold MultCoeffOk_of
     rw [← hsumOk.2]
-    generalize (polyVal mem (tBase + 6912#64) pos).toNat = W at hwLt hmod0
+    generalize (polyVal mem (tBase + wOffset) pos).toNat = W at hwLt hmod0
     generalize (V sum.id).toNat = S at hsumOk hmod0
     unfold q nttBound at *; omega
   intro target htargetLt hord
-  by_cases hhit : jv = 5 ∧ target = pos
+  by_cases hhit : jv = ell ∧ target = pos
   · rcases hhit with ⟨h5, rfl⟩
     exact hcurCoeff h5
   · -- Recurse via `bwp_loopW`
-    have hbothB : (V both.id).getLsbD 0 = decide (jv = 5 ∧ hb = true) := by
+    have hbothB : (V both.id).getLsbD 0 = decide (jv = ell ∧ hb = true) := by
       rw [hboth, BitVec.getLsbD_and, hlastB, ehalf, hhbDef]
-      by_cases h5 : jv = 5 <;> cases hb <;> simp [h5]
-    have hnotEnd : ¬ (jv = 5 ∧ hb = true ∧ idx = 127) := by
+      by_cases h5 : jv = ell <;> cases hb <;> simp [h5]
+    have hnotEnd : ¬ (jv = ell ∧ hb = true ∧ idx = 127) := by
       rintro ⟨h5, hbt, h127⟩
       rcases hord with hlt | ⟨heq, hor⟩
       · omega
       · rcases hor with hf | hge
         · rw [hbt] at hf; cases hf
         · apply hhit; refine ⟨h5, ?_⟩; dsimp only [pos]; simp only [hbt, ↓reduceIte]; omega
-    have hstepEq : V step.id = if jv = 5 ∧ hb = true then 1#64 else 0#64 := by
+    have hstepEq : V step.id = if jv = ell ∧ hb = true then 1#64 else 0#64 := by
       rw [hstep, hbothB, h1, h0]
-      by_cases hb' : jv = 5 ∧ hb = true <;> simp [hb']
-    let idx' := if jv = 5 ∧ hb = true then idx + 1 else idx
+      by_cases hb' : jv = ell ∧ hb = true <;> simp [hb']
+    let idx' := if jv = ell ∧ hb = true then idx + 1 else idx
     have hidx'Lt : idx' < 128 := by
       dsimp only [idx']
       split
@@ -836,19 +864,19 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
     have hrec := hcall rfl
     have hr15 : (cMult).toNat = 15 := rfl
     rw [hr15, h₁₅] at hrec
-    unfold multC at hrec
+    unfold multC_of at hrec
     have hj1N : (V j₁.id).toNat = jv + 1 := by
       rw [hj₁, ej, h1, BitVec.toNat_add, hjvDef]
       have : (1#64 : Word).toNat = 1 := rfl
       rw [this, Nat.mod_eq_of_lt (by omega)]
-    have hj'N : (V j'.id).toNat = if jv = 5 then 0 else jv + 1 := by
+    have hj'N : (V j'.id).toNat = if jv = ell then 0 else jv + 1 := by
       rw [hj', hlastB, h0]
-      by_cases h5 : jv = 5 <;> simp [h5, hj1N]
-    have hhalf'B : (V half'.id).getLsbD 0 = (hb != decide (jv = 5)) := by
+      by_cases h5 : jv = ell <;> simp [h5, hj1N]
+    have hhalf'B : (V half'.id).getLsbD 0 = (hb != decide (jv = ell)) := by
       rw [hhalf', ehalf, BitVec.getLsbD_xor, hlastB, hhbDef]
-    have hacc'Eq : V acc'.id = if jv = 5 then 0#64 else V sum.id := by
+    have hacc'Eq : V acc'.id = if jv = ell then 0#64 else V sum.id := by
       rw [hacc', hlastB, h0]
-      by_cases h5 : jv = 5 <;> simp [h5]
+      by_cases h5 : jv = ell <;> simp [h5]
     have advance (base : Word) : base + w64 idx + V step.id = base + w64 idx' := by
       rw [hstepEq]
       dsimp only [idx']
@@ -861,13 +889,13 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
     simp only [vs, List.map, List.getD_cons_zero, List.getD_cons_succ] at hrec
     rw [hj'N, hhalf'B, hacc'Eq] at hrec
     refine hrec aBase zBase tBase idx' hidx'Lt hn'Eq ha'Eq hz'Eq ht'Eq
-      (by by_cases h5 : jv = 5 <;> simp only [h5, ↓reduceIte] <;> omega)
+      (by by_cases h5 : jv = ell <;> simp only [h5, ↓reduceIte] <;> omega)
       (by
-        by_cases h5 : jv = 5
+        by_cases h5 : jv = ell
         · simp only [h5, ↓reduceIte]; decide
         · simp only [h5, ↓reduceIte] at hsumOk ⊢; exact hsumOk.1)
       (by
-        by_cases h5 : jv = 5
+        by_cases h5 : jv = ell
         · simp only [h5, ↓reduceIte]; rfl
         · simp only [h5, ↓reduceIte, decide_false] at hsumOk ⊢
           have hbSame : (hb != false) = hb := by cases hb <;> rfl
@@ -875,9 +903,9 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
           rw [hbSame, hiSame, hposEq]
           exact hsumOk.2)
       hIn target htargetLt ?_
-    by_cases h5 : jv = 5
+    by_cases h5 : jv = ell
     · cases hbf : hb
-      · -- jv = 5, hb = false -> next has idx' = idx, half' = true
+      · -- jv = ell, hb = false -> next has idx' = idx, half' = true
         dsimp only [idx']
         simp only [h5, hbf, Bool.false_eq_true, and_false, ↓reduceIte, decide_true, Bool.false_bne]
         rcases hord with hlt | ⟨heq, _⟩
@@ -888,7 +916,7 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
           apply hhit
           refine ⟨h5, ?_⟩
           dsimp only [pos]; simp only [hbf, Bool.false_eq_true, ↓reduceIte]; omega
-      · -- jv = 5, hb = true -> next has idx' = idx + 1, half' = false
+      · -- jv = ell, hb = true -> next has idx' = idx + 1, half' = false
         dsimp only [idx']
         simp only [h5, hbf, and_self, ↓reduceIte, decide_true, bne_self_eq_false]
         rcases hord with hlt | ⟨heq, hor⟩
@@ -898,15 +926,33 @@ theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts boo
         · rcases hor with hf | hge
           · rw [hbf] at hf; cases hf
           · apply False.elim; apply hhit; refine ⟨h5, ?_⟩; dsimp only [pos]; simp only [hbf, ↓reduceIte]; omega
-    · -- jv < 5 -> idx' = idx, half' = hb
+    · -- jv < ell -> idx' = idx, half' = hb
       dsimp only [idx']
       have hbSame : (hb != false) = hb := by cases hb <;> rfl
       simp only [h5, false_and, ↓reduceIte, decide_false, hbSame]
       exact hord
 
-/-! ## Region 14: `rowProg` (all 6 rows of ML-DSA-65) -/
+theorem mult_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book) (h₁₅ : K 15 = multC) :
+    RegionSatisfiesContract book sponge K multSrc :=
+  mult_region_of K "mldsa_mult" 5 6912#64 (by decide) h₁₅
+
+/-! ## Region 14: `rowProg` (all rows of ML-DSA-65 / ML-DSA-87) -/
 
 /-- What `rowProg` establishes for row `r < n`. -/
+def RowOk_of (ell : Nat) (wOffset : Word) (aStep : Nat) (mem : Heap) (p t h _g w a z : Word) (r : Nat) : Prop :=
+  let tr := t + w64 (1152 * r)
+  let wr := tr + wOffset
+  let hr := h + w64 (128 * r)
+  let w1r := w + w64 (8 * r)
+  let ar := a + w64 (aStep * r)
+  unpackC mem (p + w64 (20 * r)) tr [0#64, 4#64] 0#64 ∧
+  (∀ j, j < 256 → (polyVal mem wr j).toNat < q ∧ (polyVal mem hr j).toNat < 2) ∧
+  (∀ k, k < 128 →
+    wordByte (wd mem w1r (k / 8)) (k % 8) =
+      UInt8.ofNat (useHint ((polyVal mem hr (2 * k)).getLsbD 0) (polyVal mem wr (2 * k)).toNat +
+        16 * useHint ((polyVal mem hr (2 * k + 1)).getLsbD 0) (polyVal mem wr (2 * k + 1)).toNat)) ∧
+  (MultInputsOk_of ell wOffset mem ar z (tr + 1024#64) → ∀ j, j < 256 → MultCoeffOk_of ell wOffset mem ar z (tr + 1024#64) j)
+
 def RowOk (mem : Heap) (p t h _g w a z : Word) (r : Nat) : Prop :=
   let tr := t + w64 (1152 * r)
   let wr := tr + 6912#64
@@ -920,6 +966,13 @@ def RowOk (mem : Heap) (p t h _g w a z : Word) (r : Nat) : Prop :=
       UInt8.ofNat (useHint ((polyVal mem hr (2 * k)).getLsbD 0) (polyVal mem wr (2 * k)).toNat +
         16 * useHint ((polyVal mem hr (2 * k + 1)).getLsbD 0) (polyVal mem wr (2 * k + 1)).toNat)) ∧
   (MultInputsOk mem ar z (tr + 1024#64) → ∀ j, j < 256 → MultCoeffOk mem ar z (tr + 1024#64) j)
+
+def rowC_of (kRows ell : Nat) (wOffset : Word) (aStep : Nat) : RegionContract := fun mem p n cs ret =>
+  n ≠ 0#64 → n.toNat ≤ kRows →
+    (∀ r, r < n.toNat → RowOk_of ell wOffset aStep mem p (cs.getD 0 0#64) (cs.getD 1 0#64) (cs.getD 2 0#64)
+      (cs.getD 3 0#64) (cs.getD 4 0#64) (cs.getD 5 0#64) r) ∧
+    ret = cs.getD 6 0#64 + w64 (sumRange n.toNat fun r =>
+      sumRange 256 fun j => if (polyVal mem (cs.getD 1 0#64 + w64 (128 * r)) j).getLsbD 0 then 1 else 0)
 
 def rowC : RegionContract := fun mem p n cs ret =>
   n ≠ 0#64 → n.toNat ≤ 6 →
@@ -1045,9 +1098,11 @@ private theorem wordByte_of_packRun (f : Nat → Nat) (hf : ∀ i, i < 16 → f 
 
 set_option maxRecDepth 4096 in
 set_option maxHeartbeats 900000 in
-theorem row_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
-    (h₇ : K 7 = unpackC) (h₁₃ : K 13 = hintC) (h₁₄ : K 14 = rowC) (h₁₅ : K 15 = multC) :
-    RegionSatisfiesContract book sponge K rowSrc := by
+theorem row_region_of {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+    (name : String) (kRows ell : Nat) (wOffset : Word) (aStep : Nat)
+    (h₇ : K 7 = unpackC) (h₁₃ : K 13 = hintC) (h₁₄ : K 14 = rowC_of kRows ell wOffset aStep)
+    (h₁₅ : K 15 = multC_of ell wOffset) :
+    RegionSatisfiesContract book sponge K (SemM.regionC 14 name 1 7 (rowProg wOffset (w64 aStep))) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
   rw [h₁₄]
@@ -1136,9 +1191,9 @@ theorem row_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
   have h0N : (0#64 : Word).toNat = 0 := rfl
   rw [h128N] at hHBounds hc'Eq hHPacks
   rw [h0N] at hHPacks
-  have hrow0 : RowOk mem a0 (cs.getD 0 0#64) (cs.getD 1 0#64) (cs.getD 2 0#64)
+  have hrow0 : RowOk_of ell wOffset aStep mem a0 (cs.getD 0 0#64) (cs.getD 1 0#64) (cs.getD 2 0#64)
       (cs.getD 3 0#64) (cs.getD 4 0#64) (cs.getD 5 0#64) 0 := by
-    simp only [RowOk, Nat.mul_zero, show w64 0 = 0#64 from rfl, BitVec.add_zero]
+    simp only [RowOk_of, Nat.mul_zero, show w64 0 = 0#64 from rfl, BitVec.add_zero]
     refine ⟨hU0, ?_, ?_, ?_⟩
     · intro j hj
       by_cases h128 : j < 128
@@ -1174,7 +1229,7 @@ theorem row_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
         have hcell : (mem (cs.getD 2 0#64 + w64 (k / 8))).1 =
             packRun 0#64 ((List.range 16).map fun u =>
               useHint ((polyVal mem (cs.getD 1 0#64) (16 * (k / 8) + u)).getLsbD 0)
-                (polyVal mem (cs.getD 0 0#64 + 6912#64) (16 * (k / 8) + u)).toNat) := by
+                (polyVal mem (cs.getD 0 0#64 + wOffset) (16 * (k / 8) + u)).toNat) := by
           by_cases hk0 : k / 8 = 0
           · rw [hk0] at hpack ⊢
             simp only [↓reduceIte, show w64 0 = 0#64 from rfl, BitVec.add_zero, Nat.mul_zero, Nat.zero_add] at hpack ⊢
@@ -1197,7 +1252,7 @@ theorem row_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
         have hcell : (mem (cs.getD 2 0#64 + w64 (k / 8 - 8))).2 =
             packRun 0#64 ((List.range 16).map fun u =>
               useHint ((polyVal mem (cs.getD 1 0#64) (16 * (k / 8) + u)).getLsbD 0)
-                (polyVal mem (cs.getD 0 0#64 + 6912#64) (16 * (k / 8) + u)).toNat) := by
+                (polyVal mem (cs.getD 0 0#64 + wOffset) (16 * (k / 8) + u)).toNat) := by
           by_cases hk8 : k / 8 - 8 = 0
           · rw [hk8] at hpack ⊢
             simp only [↓reduceIte, show w64 0 = 0#64 from rfl, BitVec.add_zero] at hpack ⊢
@@ -1220,11 +1275,11 @@ theorem row_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
       have hcm := hcallM rfl rfl
       have hr15 : (cMult).toNat = 15 := rfl
       rw [hkm, hr15, h₁₅, ea, hm] at hcm
-      unfold multC at hcm
+      unfold multC_of at hcm
       simp only [List.map, List.getD_cons_zero, List.getD_cons_succ] at hcm
       rw [ez, hta, et, h0] at hcm
       exact hcm (cs.getD 4 0#64) (cs.getD 5 0#64) (cs.getD 0 0#64 + 1024#64) 0 (by decide) rfl
-        (by simp [w64]) (by simp [w64]) (by simp [w64]) (by decide) (by decide) (by simp [sumRange])
+        (by simp [w64]) (by simp [w64]) (by simp [w64]) (by simp) (by decide) (by simp [sumRange])
         hIn j hj (by
           by_cases h0j : j % 128 = 0
           · exact .inr ⟨h0j, .inl rfl⟩
@@ -1250,7 +1305,7 @@ theorem row_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
     have hrec := hcall rfl
     have hr14 : (cRow).toNat = 14 := rfl
     rw [hr14, h₁₄] at hrec
-    unfold rowC at hrec
+    unfold rowC_of at hrec
     simp only [vs, List.map, List.getD_cons_zero, List.getD_cons_succ] at hrec
     rw [hp', ep, ht', et, hh', eh, hg', eg, hw', ew, ha', ea, ez, hc'Sum] at hrec
     obtain ⟨hRows, hRet⟩ := hrec h0' (by omega)
@@ -1262,9 +1317,8 @@ theorem row_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
         have shift (x : Word) (n : Nat) :
             x + w64 n + w64 (n * r) = x + w64 (n * (r + 1)) := by
           rw [BitVec.add_assoc, ← w64_add, Nat.mul_succ, Nat.add_comm n]
-        simp only [RowOk, show (20#64 : Word) = w64 20 from rfl, show (1152#64 : Word) = w64 1152 from rfl,
-          show (128#64 : Word) = w64 128 from rfl, show (8#64 : Word) = w64 8 from rfl,
-          show (640#64 : Word) = w64 640 from rfl, shift] at hr' ⊢
+        simp only [RowOk_of, show (20#64 : Word) = w64 20 from rfl, show (1152#64 : Word) = w64 1152 from rfl,
+          show (128#64 : Word) = w64 128 from rfl, show (8#64 : Word) = w64 8 from rfl, shift] at hr' ⊢
         exact hr'
     · rw [hRet, hl, sumRange_shift_one (V n'.id).toNat]
       have hshift : ∀ r, cs.getD 1 0#64 + 128#64 + w64 (128 * r) =
@@ -1274,6 +1328,11 @@ theorem row_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
       simp only [Nat.mul_zero, show w64 0 = 0#64 from rfl, BitVec.add_zero, hshift]
       rw [w64_add, BitVec.add_assoc]
 
-#assert_std_axioms bwp_useHintW hint_region mult_region row_region
+theorem row_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+    (h₇ : K 7 = unpackC) (h₁₃ : K 13 = hintC) (h₁₄ : K 14 = rowC) (h₁₅ : K 15 = multC) :
+    RegionSatisfiesContract book sponge K rowSrc :=
+  row_region_of K "mldsa_row" 6 5 6912#64 640 h₇ h₁₃ h₁₄ h₁₅
+
+#assert_std_axioms bwp_useHintW hint_region mult_region_of mult_region row_region_of row_region
 
 end PanZk.Zkvm.MlDsaBook

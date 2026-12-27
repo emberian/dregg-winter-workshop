@@ -494,10 +494,10 @@ theorem unpack_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts b
     rw [hidx1, hidx2] at hres
     exact hres
 
-/-- Unpacking row `r < 6` of `pk = arrBytes mem b 1952` into `t` produces `pkT1 pk r j * 8192`. -/
-theorem unpack_pkT1 {mem : Heap} {b t : Word} {r : Nat} (hr : r < 6)
+/-- Decode any complete 320-byte row following the public seed. -/
+theorem unpack_pkT1_of {mem : Heap} {b t : Word} {r : Nat} {len : Nat} (hr : 32 + 320 * (r + 1) ≤ len)
     (hu : unpackC mem (b + w64 (2 + 20 * r)) t [0#64, 4#64] 0#64) :
-    ∀ j, j < 256 → polyVal mem t j = w64 (pkT1 (arrBytes mem b 1952) r j * 8192) := by
+    ∀ j, j < 256 → polyVal mem t j = w64 (pkT1 (arrBytes mem b len) r j * 8192) := by
   have hall := hu (by decide)
   have h4N : ([0#64, 4#64].getD 1 0#64).toNat = 4 := rfl
   rw [h4N] at hall
@@ -508,7 +508,7 @@ theorem unpack_pkT1 {mem : Heap} {b t : Word} {r : Nat} (hr : r < 6)
     simp only [List.getD_cons_zero, BitVec.getLsbD_zero, Bool.false_eq_true, ite_false, Nat.zero_add,
       show 32 * (j / 32) + j % 32 = j by omega] at h1
     rw [polyVal_lo mem t h128, h1]
-    have hrb := readBits_arrBytes_eq_valN mem b 1952 (2 + 20 * r) (5 * (j / 32)) 5 (10 * (j % 32)) 10
+    have hrb := readBits_arrBytes_eq_valN mem b len (2 + 20 * r) (5 * (j / 32)) 5 (10 * (j % 32)) 10
       (by omega) (by omega)
     rw [show 64 * (2 * (2 + 20 * r) + 5 * (j / 32)) + 10 * (j % 32) = 8 * 32 + 10 * (256 * r + j) by omega] at hrb
     rw [hrb]
@@ -517,11 +517,17 @@ theorem unpack_pkT1 {mem : Heap} {b t : Word} {r : Nat} (hr : r < 6)
     simp only [List.getD_cons_zero, BitVec.getLsbD_zero, Bool.false_eq_true, ite_false, Nat.zero_add,
       show 32 * ((j - 128) / 32) + (j - 128) % 32 = j - 128 by omega] at h2
     rw [show j = (j - 128) + 128 by omega, polyVal_hi mem t hj', h2]
-    have hrb := readBits_arrBytes_eq_valN mem b 1952 (2 + 20 * r) (20 + 5 * ((j - 128) / 32)) 5
+    have hrb := readBits_arrBytes_eq_valN mem b len (2 + 20 * r) (20 + 5 * ((j - 128) / 32)) 5
       (10 * ((j - 128) % 32)) 10 (by omega) (by omega)
     rw [show 64 * (2 * (2 + 20 * r) + (20 + 5 * ((j - 128) / 32))) + 10 * ((j - 128) % 32) =
       8 * 32 + 10 * (256 * r + ((j - 128) + 128)) by omega] at hrb
     rw [hrb]
+
+/-- Unpacking row `r < 6` of `pk = arrBytes mem b 1952` into `t` produces `pkT1 pk r j * 8192`. -/
+theorem unpack_pkT1 {mem : Heap} {b t : Word} {r : Nat} (hr : r < 6)
+    (hu : unpackC mem (b + w64 (2 + 20 * r)) t [0#64, 4#64] 0#64) :
+    ∀ j, j < 256 → polyVal mem t j = w64 (pkT1 (arrBytes mem b 1952) r j * 8192) := by
+  exact unpack_pkT1_of (by omega) hu
 
 /-! ## Regions 11, 10, 9: `reject`, `block`, `expand` (`ExpandA`) -/
 
@@ -1031,18 +1037,25 @@ theorem blockC_to_rejNttPoly {mem : Heap} {o a : Word} {rho : List UInt8} {r s :
       (List.range 336).foldl (rejStep (shake128 (rho ++ [UInt8.ofNat s, UInt8.ofNat r]) (168 * 6)).toArray) #[] := rfl
   rw [hfoldDef, if_pos hsz336]
 
-def expandC : RegionContract := fun mem _o a cs _ =>
-  0 < (cs.getD 6 0#64).toNat → (cs.getD 5 0#64).toNat < 5 →
-  5 * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + (cs.getD 6 0#64).toNat ≤ 30 →
+private theorem pack_s_r_pad : ∀ (s r : Fin 8),
+    ((w64 s.val ^^^ (w64 r.val <<< 8)) ^^^ 0x1F0000#64).toNat = s.val + 256 * r.val + 0x1F0000 := by
+  decide
+
+def expandC_of (kRows ell : Nat) : RegionContract := fun mem _o a cs _ =>
+  0 < (cs.getD 6 0#64).toNat → (cs.getD 5 0#64).toNat < ell →
+  ell * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + (cs.getD 6 0#64).toNat ≤ kRows * ell →
     ∀ k, k < (cs.getD 6 0#64).toNat →
       let rho := (List.range 32).map fun i => wordByte (cs.getD (i / 8) 0#64) (i % 8)
-      let idx := 5 * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + k
-      ∃ poly, rejNttPoly rho (idx / 5) (idx % 5) = some poly ∧
+      let idx := ell * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + k
+      ∃ poly, rejNttPoly rho (idx / ell) (idx % ell) = some poly ∧
         ∀ j, j < 256 → (polyVal mem (a + w64 (128 * k)) j).toNat = poly.getD j 0
 
-theorem expand_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
-    (h₁ : K 1 = spongeC) (h₉ : K 9 = expandC) (h₁₀ : K 10 = blockC) :
-    RegionSatisfiesContract book sponge K expandSrc := by
+def expandC : RegionContract := expandC_of 6 5
+
+theorem expand_region_of {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+    (name : String) (kRows ell : Nat) (hkLt : kRows ≤ 8) (hEllPos : 0 < ell) (hEllLt : ell ≤ 8)
+    (h₁ : K 1 = spongeC) (h₉ : K 9 = expandC_of kRows ell) (h₁₀ : K 10 = blockC) :
+    RegionSatisfiesContract book sponge K (SemM.regionC 9 name 1 7 (expandProg (w64 ell))) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
   rw [h₉]
@@ -1073,7 +1086,7 @@ theorem expand_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts b
     rcases hu with rfl | rfl <;> widx)).step ?_
   intro _ _ _ _ ⟨_, _, hcallB, _⟩
   mstep s₁ hs₁
-  mstep five hfive
+  mstep width hwidth
   mstep wrap hwrap
   mstep s' hs'
   mstep r₁ hr₁
@@ -1097,14 +1110,23 @@ theorem expand_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts b
     intro hz; rw [hz] at hnPos; exact absurd hnPos (by decide)
   have en' : V n'.id = cs.getD 6 0#64 - 1#64 := by rw [hn', en, h1]
   obtain ⟨hl, hz_iff⟩ := lanes_left enNe en'
+  have hrLtK : (cs.getD 4 0#64).toNat < kRows :=
+    Classical.byContradiction fun hge => by
+      have h1 : kRows * ell ≤ ell * (cs.getD 4 0#64).toNat := by
+        rw [Nat.mul_comm kRows ell]; exact Nat.mul_le_mul_left ell (by omega)
+      omega
+  have hrLt8 : (cs.getD 4 0#64).toNat < 8 := by omega
+  have hsLt8 : (cs.getD 5 0#64).toNat < 8 := by omega
   let rho := (List.range 32).map fun i => wordByte (cs.getD (i / 8) 0#64) (i % 8)
   intro k hk
   match k with
   | 0 =>
     dsimp only
     rw [Nat.add_zero, Nat.mul_zero, show a1 + w64 0 = a1 by simp [w64]]
-    have hrdiv : (5 * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat) / 5 = (cs.getD 4 0#64).toNat := by omega
-    have hrmod : (5 * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat) % 5 = (cs.getD 5 0#64).toNat := by omega
+    have hrdiv : (ell * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat) / ell = (cs.getD 4 0#64).toNat := by
+      rw [Nat.mul_add_div hEllPos, Nat.div_eq_of_lt hsLt, Nat.add_zero]
+    have hrmod : (ell * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat) % ell = (cs.getD 5 0#64).toNat := by
+      rw [Nat.mul_add_mod, Nat.mod_eq_of_lt hsLt]
     rw [hrdiv, hrmod]
     have hcsS := hcallS rfl rfl
     have hr1 : (cSponge).toNat = 1 := rfl
@@ -1169,22 +1191,15 @@ theorem expand_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts b
       · by_cases h40 : i < 40
         · simp only [show i < 168 by omega, ite_true, show i / 8 = 4 by omega, show ¬ (4 < 4) by decide, ite_false]
           have hwVal : (V w.id).toNat = (cs.getD 5 0#64).toNat + 256 * (cs.getD 4 0#64).toNat + 0x1F0000 := by
-            have hrLt6 : (cs.getD 4 0#64).toNat < 6 := by omega
-            have hsLt5 : (cs.getD 5 0#64).toNat < 5 := hsLt
             rw [hw, hx, hr8, hpad, er, es', show (8 : UInt8).toNat = 8 from rfl]
-            have h1 : (cs.getD 4 0#64 <<< 8) = w64 (256 * (cs.getD 4 0#64).toNat) :=
-              BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, w64, BitVec.toNat_ofNat]; omega)
+            have h1 : cs.getD 4 0#64 = w64 (cs.getD 4 0#64).toNat :=
+              BitVec.eq_of_toNat_eq (by rw [w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)])
             have h2 : cs.getD 5 0#64 = w64 (cs.getD 5 0#64).toNat :=
               BitVec.eq_of_toNat_eq (by rw [w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)])
             rw [h1, h2]
-            have : (cs.getD 4 0#64).toNat = 0 ∨ (cs.getD 4 0#64).toNat = 1 ∨ (cs.getD 4 0#64).toNat = 2 ∨
-                   (cs.getD 4 0#64).toNat = 3 ∨ (cs.getD 4 0#64).toNat = 4 ∨ (cs.getD 4 0#64).toNat = 5 := by omega
-            have : (cs.getD 5 0#64).toNat = 0 ∨ (cs.getD 5 0#64).toNat = 1 ∨ (cs.getD 5 0#64).toNat = 2 ∨
-                   (cs.getD 5 0#64).toNat = 3 ∨ (cs.getD 5 0#64).toNat = 4 := by omega
-            rcases ‹(cs.getD 4 0#64).toNat = 0 ∨ _› with h4' | h4' | h4' | h4' | h4' | h4' <;>
-              rcases ‹(cs.getD 5 0#64).toNat = 0 ∨ _› with h5' | h5' | h5' | h5' | h5' <;>
-              (rw [h4', h5']; decide)
-          have hrLt6 : (cs.getD 4 0#64).toNat < 6 := by omega
+            have hpk := pack_s_r_pad ⟨_, hsLt8⟩ ⟨_, hrLt8⟩
+            simpa [w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show (cs.getD 4 0#64).toNat < 2 ^ 64 by omega),
+              Nat.mod_eq_of_lt (show (cs.getD 5 0#64).toNat < 2 ^ 64 by omega)] using hpk
           have hiCases : i = 32 ∨ i = 33 ∨ i = 34 ∨ (35 ≤ i ∧ i < 40) := by omega
           rcases hiCases with rfl | rfl | rfl | ⟨hi35, hi40⟩
           · rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by simp [hrhoLen]),
@@ -1254,29 +1269,34 @@ theorem expand_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts b
       rw [hs₁, es', h1, BitVec.toNat_add]
       have : (1#64 : Word).toNat = 1 := rfl
       rw [this, Nat.mod_eq_of_lt (by omega)]
-    have hwrapB : (V wrap.id).getLsbD 0 = decide ((cs.getD 5 0#64).toNat + 1 = 5) := by
-      rw [hwrap, hfive, maskOf_getLsbD_zero]
-      by_cases hw : (cs.getD 5 0#64).toNat + 1 = 5
+    have hwidthN : (V width.id).toNat = ell := by
+      rw [hwidth, w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    have hwrapB : (V wrap.id).getLsbD 0 = decide ((cs.getD 5 0#64).toNat + 1 = ell) := by
+      rw [hwrap, maskOf_getLsbD_zero]
+      by_cases hw : (cs.getD 5 0#64).toNat + 1 = ell
       · simp only [hw, decide_true, decide_eq_true_eq]
-        exact BitVec.eq_of_toNat_eq (by rw [hs1N, hw]; rfl)
+        exact BitVec.eq_of_toNat_eq (by rw [hs1N, hwidthN, hw])
       · simp only [hw, decide_false, decide_eq_false_iff_not]
-        intro heq; exact hw (by rw [← hs1N, heq]; rfl)
+        intro heq; exact hw (by rw [← hs1N, heq, hwidthN])
     have hr1N : (V r₁.id).toNat = (cs.getD 4 0#64).toNat + 1 := by
       rw [hr₁, er, h1, BitVec.toNat_add]
       have : (1#64 : Word).toNat = 1 := rfl
       rw [this, Nat.mod_eq_of_lt (by omega)]
-    have hs'N : (V s'.id).toNat = if (cs.getD 5 0#64).toNat + 1 = 5 then 0 else (cs.getD 5 0#64).toNat + 1 := by
+    have hs'N : (V s'.id).toNat = if (cs.getD 5 0#64).toNat + 1 = ell then 0 else (cs.getD 5 0#64).toNat + 1 := by
       rw [hs', hwrapB, h0]
-      by_cases hw : (cs.getD 5 0#64).toNat + 1 = 5
-      · rw [decide_eq_true hw, if_pos rfl, if_pos hw]; rfl
-      · rw [decide_eq_false hw, if_neg (by decide), if_neg hw, hs1N]
-    have hr'N : (V r'.id).toNat = if (cs.getD 5 0#64).toNat + 1 = 5 then (cs.getD 4 0#64).toNat + 1 else (cs.getD 4 0#64).toNat := by
+      by_cases hw : (cs.getD 5 0#64).toNat + 1 = ell
+      · simp only [hw, decide_true, ite_true]; rfl
+      · simp only [hw, decide_false, Bool.false_eq_true, ite_false, hs1N]
+    have hr'N : (V r'.id).toNat = if (cs.getD 5 0#64).toNat + 1 = ell then (cs.getD 4 0#64).toNat + 1 else (cs.getD 4 0#64).toNat := by
       rw [hr', hwrapB, er]
-      by_cases hw : (cs.getD 5 0#64).toNat + 1 = 5
-      · rw [decide_eq_true hw, if_pos rfl, if_pos hw, hr1N]
-      · rw [decide_eq_false hw, if_neg (by decide), if_neg hw]
-    have h5rs : 5 * (V r'.id).toNat + (V s'.id).toNat = 5 * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + 1 := by
-      rw [hr'N, hs'N]; split <;> omega
+      by_cases hw : (cs.getD 5 0#64).toNat + 1 = ell
+      · simp only [hw, decide_true, ite_true, hr1N]
+      · simp only [hw, decide_false, Bool.false_eq_true, ite_false]
+    have hellrs : ell * (V r'.id).toNat + (V s'.id).toNat = ell * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + 1 := by
+      rw [hr'N, hs'N]
+      split
+      · rw [Nat.mul_succ]; omega
+      · omega
     have hlist : vs V (carried 0 4 ++ [r', s', n']) =
         [cs.getD 0 0#64, cs.getD 1 0#64, cs.getD 2 0#64, cs.getD 3 0#64, V r'.id, V s'.id, V n'.id] := by
       simp only [vs, carried, List.map_append, List.map_cons, List.map_nil, List.range_succ,
@@ -1292,24 +1312,42 @@ theorem expand_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts b
       have hi32 : i < 32 := List.mem_range.1 hi
       have : i / 8 = 0 ∨ i / 8 = 1 ∨ i / 8 = 2 ∨ i / 8 = 3 := by omega
       rcases this with h' | h' | h' | h' <;> simp [h']
-    simp only [List.getD_cons_zero, List.getD_cons_succ, hrhoEq, h5rs, ha', ea,
+    simp only [List.getD_cons_zero, List.getD_cons_succ, hrhoEq, hellrs, ha', ea,
       show (128#64 : Word) = w64 128 from rfl, BitVec.add_assoc, ← w64_add,
       show 128 + 128 * k = 128 * (k + 1) by omega,
-      show 5 * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + 1 + k =
-        5 * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + (k + 1) by omega] at hres
+      show ell * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + 1 + k =
+        ell * (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat + (k + 1) by omega] at hres
     exact hres
 
-/-- From `expandC` on `rho` (`r = 0, s = 0, n = 30`), `expandA rho = some aHat` and all 30
-polynomials at `a` match `aHat`. -/
-theorem expand_to_expandA {mem : Heap} {o a b : Word}
-    (hexp : expandC mem o a [wd mem b 0, wd mem b 1, wd mem b 2, wd mem b 3, 0#64, 0#64, 30#64] 0#64) :
-    ∃ aHat, expandA (arrBytes mem b 32) = some aHat ∧
-      ∀ r s j, r < kRows → s < lCols → j < 256 →
-        (polyVal mem (a + w64 (128 * (5 * r + s))) j).toNat = aHat r s j := by
-  have hall := hexp (by simp) (by simp) (by simp)
+theorem expand_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+    (h₁ : K 1 = spongeC) (h₉ : K 9 = expandC) (h₁₀ : K 10 = blockC) :
+    RegionSatisfiesContract book sponge K expandSrc :=
+  expand_region_of K "mldsa_expand" 6 5 (by decide) (by decide) (by decide) h₁ h₉ h₁₀
+
+/-- Parameterized `expandA` for arbitrary `(kRows, ell)` (`(6, 5)` for ML-DSA-65, `(8, 7)` for ML-DSA-87). -/
+def expandAOf (kRows ell : Nat) (rho : List UInt8) : Option (Nat → Nat → Nat → Nat) :=
+  let polys := (List.range (kRows * ell)).map fun n => rejNttPoly rho (n / ell) (n % ell)
+  if polys.all Option.isSome then
+    let a := (polys.map fun p => p.getD #[]).toArray
+    some fun r s j => (a.getD (r * ell + s) #[]).getD j 0
+  else none
+
+theorem expandAOf_6_5 : expandAOf 6 5 = expandA := rfl
+
+/-- From `expandC_of kRows ell` on `rho` (`r = 0, s = 0, n = kRows * ell`), `expandAOf kRows ell rho = some aHat`
+and all `kRows * ell` polynomials at `a` match `aHat`. -/
+theorem expand_to_expandA_of {kRows ell : Nat} (hK : 0 < kRows) (hEll : 0 < ell)
+    (hTot : kRows * ell < 2 ^ 64) {mem : Heap} {o a b : Word}
+    (hexp : expandC_of kRows ell mem o a [wd mem b 0, wd mem b 1, wd mem b 2, wd mem b 3, 0#64, 0#64, w64 (kRows * ell)] 0#64) :
+    ∃ aHat, expandAOf kRows ell (arrBytes mem b 32) = some aHat ∧
+      ∀ r s j, r < kRows → s < ell → j < 256 →
+        (polyVal mem (a + w64 (128 * (ell * r + s))) j).toNat = aHat r s j := by
+  have htotN : (w64 (kRows * ell)).toNat = kRows * ell := by
+    rw [w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hTot]
+  have hall := hexp (by simp [htotN]; exact Nat.mul_pos hK hEll) (by simp [hEll]) (by simp [htotN])
   dsimp only at hall
   have hrho : ((List.range 32).map fun i =>
-      wordByte ([wd mem b 0, wd mem b 1, wd mem b 2, wd mem b 3, 0#64, 0#64, 30#64].getD (i / 8) 0#64) (i % 8)) =
+      wordByte ([wd mem b 0, wd mem b 1, wd mem b 2, wd mem b 3, 0#64, 0#64, w64 (kRows * ell)].getD (i / 8) 0#64) (i % 8)) =
       arrBytes mem b 32 := by
     unfold arrBytes
     apply List.map_congr_left
@@ -1318,38 +1356,46 @@ theorem expand_to_expandA {mem : Heap} {o a b : Word}
     have : i / 8 = 0 ∨ i / 8 = 1 ∨ i / 8 = 2 ∨ i / 8 = 3 := by omega
     rcases this with h' | h' | h' | h' <;> simp [h']
   simp only [hrho, List.getD_cons_zero, List.getD_cons_succ, show (0#64 : Word).toNat = 0 by rfl,
-    show (30#64 : Word).toNat = 30 by rfl, Nat.mul_zero, Nat.zero_add] at hall
-  have hsome : ((List.range (kRows * lCols)).map fun n =>
-      rejNttPoly (arrBytes mem b 32) (n / lCols) (n % lCols)).all Option.isSome = true := by
+    htotN, Nat.mul_zero, Nat.zero_add] at hall
+  have hsome : ((List.range (kRows * ell)).map fun n =>
+      rejNttPoly (arrBytes mem b 32) (n / ell) (n % ell)).all Option.isSome = true := by
     rw [List.all_eq_true]
     intro x hx
     obtain ⟨n, hn, rfl⟩ := List.mem_map.1 hx
     obtain ⟨poly, hpoly, _⟩ := hall n (List.mem_range.1 hn)
-    unfold lCols
     rw [hpoly]; rfl
-  let polys := (List.range (kRows * lCols)).map fun n =>
-    rejNttPoly (arrBytes mem b 32) (n / lCols) (n % lCols)
+  let polys := (List.range (kRows * ell)).map fun n =>
+    rejNttPoly (arrBytes mem b 32) (n / ell) (n % ell)
   let arr := (polys.map fun p => p.getD #[]).toArray
-  refine ⟨fun r s j => (arr.getD (r * lCols + s) #[]).getD j 0, ?_, ?_⟩
-  · unfold expandA; dsimp only [polys, arr] at hsome ⊢; rw [if_pos hsome]
+  refine ⟨fun r s j => (arr.getD (r * ell + s) #[]).getD j 0, ?_, ?_⟩
+  · unfold expandAOf; dsimp only [polys, arr] at hsome ⊢; simp [hsome]
   · intro r s j hr hs hj
-    have hr6 : r < 6 := hr
-    have hs5 : s < 5 := hs
-    have hidx : 5 * r + s < 30 := by omega
-    obtain ⟨poly, hpoly, hmatch⟩ := hall (5 * r + s) hidx
+    have hidx : ell * r + s < kRows * ell := by
+      calc ell * r + s < ell * r + ell := by omega
+      _ = ell * (r + 1) := by rw [Nat.mul_succ]
+      _ ≤ ell * kRows := Nat.mul_le_mul_left ell (by omega)
+      _ = kRows * ell := Nat.mul_comm ell kRows
+    obtain ⟨poly, hpoly, hmatch⟩ := hall (ell * r + s) hidx
     rw [hmatch j hj]
-    have hget : arr.getD (r * lCols + s) #[] = poly := by
+    have hget : arr.getD (r * ell + s) #[] = poly := by
+      have hcomm : r * ell + s = ell * r + s := by rw [Nat.mul_comm]
       rw [Array.getD_eq_getD_getElem?, show arr = (polys.map fun p => p.getD #[]).toArray from rfl,
         List.getElem?_toArray, List.getElem?_map, show polys = _ from rfl, List.getElem?_map,
-        List.getElem?_range (show r * lCols + s < kRows * lCols by unfold kRows lCols; omega)]
-      simp only [Option.map_some, Option.getD_some]
-      have h5eq : r * lCols + s = 5 * r + s := by unfold lCols; omega
-      rw [h5eq, show lCols = 5 from rfl, hpoly]
-      rfl
+        List.getElem?_range (by omega)]
+      simp only [Option.map_some, Option.getD_some, hcomm, hpoly]
     dsimp only
     rw [hget]
 
+/-- From `expandC` on `rho` (`r = 0, s = 0, n = 30`), `expandA rho = some aHat` and all 30
+polynomials at `a` match `aHat`. -/
+theorem expand_to_expandA {mem : Heap} {o a b : Word}
+    (hexp : expandC mem o a [wd mem b 0, wd mem b 1, wd mem b 2, wd mem b 3, 0#64, 0#64, 30#64] 0#64) :
+    ∃ aHat, expandA (arrBytes mem b 32) = some aHat ∧
+      ∀ r s j, r < kRows → s < lCols → j < 256 →
+        (polyVal mem (a + w64 (128 * (5 * r + s))) j).toNat = aHat r s j :=
+  expand_to_expandA_of (kRows := 6) (ell := 5) (by decide) (by decide) (by decide) hexp
+
 #assert_std_axioms chal_region chalC_poly field_region unpack_region unpack_pkT1
-  reject_region block_region blockC_to_rejNttPoly expand_region expand_to_expandA
+  reject_region block_region blockC_to_rejNttPoly expand_region_of expand_region expand_to_expandA_of expand_to_expandA
 
 end PanZk.Zkvm.MlDsaBook

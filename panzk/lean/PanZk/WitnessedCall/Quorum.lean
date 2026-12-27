@@ -126,7 +126,7 @@ def signature : SemM (W .u64) := do
   requireLeW n most
   pure zero
 
-private def different (x y : DW) : SemM Unit := do
+def different (x y : DW) : SemM Unit := do
   let a ← x.a ^w y.a
   let b ← x.b ^w y.b
   let c ← x.c ^w y.c
@@ -139,7 +139,7 @@ private def different (x y : DW) : SemM Unit := do
 
 /-- A fixed four-slot array matches pqtlsn-wire's MAX_SEATS. Only slots below n
 contribute. No two of them can have the same key, even at different indices. -/
-private def seats (roots n zero one : W .u64) : Nat → List DW → W .u64 → SemM (List DW × W .u64)
+def seats (roots n zero one : W .u64) : Nat → List DW → W .u64 → SemM (List DW × W .u64)
   | 0, seen, count => pure (seen, count)
   | k + 1, seen, count => do
     let i := 3 - k
@@ -160,7 +160,7 @@ private def seats (roots n zero one : W .u64) : Nat → List DW → W .u64 → S
 
 /-- Check the exact Keccak-256 preimage of seat_keys, with one rate block
 for up to three pins and two blocks for four. -/
-private def checkPins (roots n zero one : W .u64) (pins : List DW) (m : List (W .u64)) : SemM Unit := do
+def checkPins (roots n zero one : W .u64) (pins : List DW) (m : List (W .u64)) : SemM Unit := do
   let domain₀ ← constW 0x732f6e736c747170#64
   let domain₁ ← constW 0x7379656b2d746165#64
   let stop ← constW 0x8000000000000000#64
