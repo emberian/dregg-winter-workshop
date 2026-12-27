@@ -114,7 +114,9 @@ mod tests {
         let root = bytes(&ledger.root());
         assert!(restore(&v, &notes, &inst, &key, &root).is_ok());
         assert!(restore(&v, &notes, &inst, &key, &[0; 32]).is_err());
-        notes["history_hex"] = json!(hex::encode(Market::new(k, &inst, &key, 9).to_bytes()));
+        let mut other = Market::new(k, &inst, &key, 9);
+        other.state.sets = 1;
+        notes["history_hex"] = json!(hex::encode(other.to_bytes()));
         assert!(restore(&v, &notes, &inst, &key, &root).is_err());
     }
 }
