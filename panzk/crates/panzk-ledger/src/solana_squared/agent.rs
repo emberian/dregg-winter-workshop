@@ -12,7 +12,7 @@
 //!   receiver. A [`Mind::Vk`] is a brain ([`brain`]) that the keeper runs, and receivers check its proof.
 //! * [`Move::Pass`]: an episode that nobody proved in [`Terms::lapse`] slots is over, with nothing done.
 //! * [`Move::Fulfil`]: money that an episode set aside for a call of a service outside is for whoever shows a receipt of it ([`call`]), and the answer is a letter.
-//!   Each call has a number of its own ([`Ask`]), which the origin binds to both directions of the proved session, so a receipt pays once and calls are answered in any order.
+//!   Each call has a number of its own ([`Ask`]), which the quorum binds to both directions of the proved session, so a receipt pays once and calls are answered in any order.
 //! * [`Move::Collect`]: a payment that an episode decided on leaves: to an account here whose holder signs for it, to an address on L1, or with a letter to another agent.
 //!   One that nobody collects goes back ([`Move::Lapse`]).
 //! * [`Move::Adopt`]: the mind that an episode chose is put in, some slots after.
@@ -1189,6 +1189,12 @@ impl Agent {
                 0
             }
             Move::Fulfil { keeper, receipt } => {
+                // The node reads the entire leg under a 1 MiB bound. Leave
+                // room for the number and an optional receiving account.
+                if receipt.0.len() > 1 << 20 ||
+                    bytes_of(t).len() + bytes_of(self).len() + bytes_of(m).len() + 8 + 50 > 1 << 20 {
+                    return Err("notarized call does not fit this agent's leg".into());
+                }
                 let a = out.pending_answer(me, &receipt.0, keeper, &self.dues)?;
                 let i = self.dues.iter().position(|d| d.to == a.request && d.way == Way::Call(a.ask)).ok_or("no payment waits for the call that this is a receipt of")?;
                 if a.keeper != *keeper {

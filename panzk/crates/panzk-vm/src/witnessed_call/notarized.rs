@@ -49,10 +49,16 @@ pub fn execute(
     let kind = ResponseKind::Json(vec![JsonRevealSpec::Shown(path)]);
     let (call, _, _, shape) = append_call(&mut arena, prog, request, response, blocks, salts, kind)
         .map_err(|e| format!("{e:?}"))?;
+    if call != 8192 {
+        return Err(format!("notarized call advice at cell {call}, expected 8192"));
+    }
     if arena.0.len().is_multiple_of(4) {
         arena.cell(0, 0);
     }
     let base = arena.cell(counts[0], counts[1]) + 1;
+    if base % 2 != 0 {
+        return Err(format!("notarized quorum base cell {base} is not even"));
+    }
     arena.0[2 * (call as usize + 3) + 1] = base;
     arena.0.extend(quorum::arena(pins, statement, signatures).ok_or("invalid notary advice")?);
     let layout = crate::witnessed_text::layout_digest(SPONGE, [0; 4], blocks);

@@ -443,27 +443,42 @@ fn a_content_length_body_call_is_checked_under_the_json_shape() {
 }
 
 #[test]
-fn agent_fulfil_needs_the_origin_and_the_witnessed_answer() {
-    use ed25519_dalek::{Signer, SigningKey};
+fn agent_fulfil_needs_the_quorum_and_the_witnessed_answer() {
+    use panzk_zktls::pqtlsn_receipt::{self as tls, pqtlsn_wire::statement::{Statement, Release}};
     use panzk_zkvm::solana_squared::agent::{Agent, Ask, Due, Host, Move, Receipt, Terms, Way, call};
     let (me, keeper, ask) = ([3; 50], [7; 50], Ask { episode: 4, place: 1 });
-    let service = SigningKey::from_bytes(&[41; 32]);
+    // Sign with test seats so the statement binds this exact agent, keeper
+    // and episode. The unmodified production wire fixtures have separate tests.
+    let keys: Vec<_> = (41..44).map(|n| tls::seat_key_pair(&[n; 32])).collect();
+    let mut st = verify_receipt(RECEIPT, &pins()).unwrap().statement;
+    let notary = call::Notary {
+        pins: keys.iter().map(|(k, _)| tls::seat_key_digest(k)).collect(), threshold: 2, server_id: st.core.server_id,
+        group: st.core.group, template: st.core.template,
+    };
+    st.seats = 3;
+    st.threshold = 2;
+    st.core.seat_keys = tls::seat_pins_digest(&notary.pins);
     let blocks = layout_blocks(REQUEST_EXAMPLE_LAYOUT).unwrap();
     let path = vec![PathSeg::Key(b"size".to_vec())];
-    let call = call::Call::new(service.verifying_key().to_bytes(), &blocks, path).unwrap();
+    let call = call::Call::new(notary, &blocks, path).unwrap();
     assert_eq!(call::Call::from_bytes(&call.to_bytes()).unwrap(), call);
     let made = call::context(&me, &ask, &call.digest(), &keeper);
     let (q, q_records) = request_side();
     let (r, r_records, _) = json_session();
     let request = || CallSide { secret: &q, records: &q_records };
     let response = || CallSide { secret: &r, records: &r_records };
-    let msg = call::origin_message(&made, &request(), &response()).unwrap();
-    let sig = service.sign(&msg).to_bytes();
+    st.core.context = made;
+    st.core.req_commit = tls::request_commitment(&st.core.sid, &q_records).unwrap();
+    st.core.sats_commit = secret_commitment(Direction::Response, &r);
+    st.core.cats_commit = secret_commitment(Direction::Request, &q);
+    st.release = Release::Relayed { resp_commit: tls::response_commitment(&st.core.sid, &r_records).unwrap() };
+    let signed = Statement::Shared(st).to_bytes();
+    let signatures = [0, 2].map(|i| tls::seat_sign(i, &keys[i].0, &keys[i].1, signed.as_bytes()).unwrap());
     let salts = run_salts(REQUEST_EXAMPLE_SALTS).unwrap();
-    let prove = |s| call.prove(made, s, request(), response(), &blocks, &salts, [73; 32]);
-    assert!(prove(SigningKey::from_bytes(&[42; 32]).sign(&msg).to_bytes()).is_err());
-    let proof = prove(sig).unwrap();
-    println!("origin and WitnessedCall receipt {} bytes", proof.len());
+    let prove = |s: &[tls::SeatSignature]| call.prove(made, signed.as_bytes(), s, request(), response(), &blocks, &salts, [73; 32]);
+    assert!(prove(&signatures[..1]).is_err());
+    let proof = prove(&signatures).unwrap();
+    println!("pqtlsn and WitnessedCall receipt {} bytes", proof.len());
     let shown = call.with(&ask, &keeper, &proof);
     assert!(!shown.windows(q.len()).any(|s| s == q));
     assert!(!shown.windows(REQUEST_EXAMPLE_BYTES.len()).any(|s| s == REQUEST_EXAMPLE_BYTES));
@@ -491,11 +506,19 @@ fn agent_fulfil_needs_the_origin_and_the_witnessed_answer() {
     assert!(call::answered(&[5; 50], &shown).is_err());
     assert!(call::answered(&me, &call.with(&Ask { place: 0, ..ask }, &keeper, &proof)).is_err());
     assert!(call::answered(&me, &call.with(&ask, &[9; 50], &proof)).is_err());
-    for pos in [8, 40, 72, 104, 176, proof.len() - 5] {
+    for pos in [8, 40, 90, 134, 198, 230, 262, 395, 427, 459, 499, proof.len() - 5] {
         let mut changed = proof.clone();
         changed[pos] ^= 1;
         assert!(call.read(&changed).is_err(), "accepted mutation at {pos}");
     }
     assert!(call.read(&proof[..176]).is_err());
     assert!(call.read(RECEIPT).is_err());
+    // Non-relayed statement kinds (2 = Deferred, 3 = Resumed, 4 = Sealed) must be refused by Notary::check
+    // before any VM execution.
+    for kind in [2u8, 3, 4] {
+        let mut wrong_kind = signed.as_bytes().to_vec();
+        wrong_kind[17] = kind;
+        assert!(call.prove(made, &wrong_kind, &signatures, request(), response(), &blocks, &salts, [73; 32]).is_err(),
+            "accepted non-relayed statement kind {kind}");
+    }
 }

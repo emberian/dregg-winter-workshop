@@ -1,32 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A cooperating HTTPS origin signs the offer context and the roots of both directions
-//! of its own TLS session. The client proves the request layout and one JSON reveal
-//! under the emitted WitnessedCall book. The payout needs both checks. A TLS client
-//! knows the server traffic secret, so a record proof alone cannot authenticate a peer.
-//!
-//! The origin must compute the roots itself and bind the context before serving the
-//! request. It must never sign a client-supplied transcript. No seat keys, traffic
-//! secrets, records, template salts or request plaintext travel in a fulfilment.
+//! An agent pins the notary quorum, HTTPS server identity (DNS name and SPKI),
+//! request template and JSON path. The seats authenticate the TLS handshake.
+//! A single private book checks their signatures over the relayed pqtlsn
+//! statement, both record trees, traffic secrets, request and disclosure.
+//! Neither the HTTP server nor the node has to sign an application message.
 
 use dsig_binfield::{BinZkProfile, Destination};
-use ed25519_dalek::{Signature, VerifyingKey};
-use panzk_zktls::pqtlsn_receipt::{PqtlsnKeccak, pqtlsn_wire::Keccak as _};
-
+use panzk_zktls::pqtlsn_receipt::{
+    self as tls, PqtlsnKeccak, SeatSignature, SUITE_CHACHA20_POLY1305_SHA256,
+    pqtlsn_wire::{Keccak as _, statement::{ENGINE_AUTHENTICATED, MAX_SEATS, Release, SHARED_LEN}},
+};
 use super::{Answer, Ask, Bytes, Digest, Key, Receipt, Root};
 use crate::bushel_host::digest50;
-use crate::sem_vm::{HashSpongeKind, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmStatement, SemVmZkProof};
-use crate::witnessed_call::{self as book, CallSide, Direction, RespShape, ResponseKind};
-use crate::witnessed_response::{JsonReveal, JsonRevealSpec, PathSeg};
+use crate::sem_vm::{HashSpongeKind, SemHidingPolicy, SemProveOptions, SemVmZkProof};
+use crate::witnessed_call::{notarized, CallSide, RespShape};
+use crate::witnessed_response::{JsonReveal, PathSeg};
 use crate::witnessed_text::layout_digest;
 
 const MOST_CALL: usize = 1 << 14;
 const MOST_PATH: usize = 32;
-// Leave room in the node's 1 MiB AgentLeg for terms, state and the call.
-const MOST_RECEIPT: usize = 768 << 10;
-const CALL: &[u8; 8] = b"SSQCALL2";
-const PROOF: &[u8; 8] = b"SSQWIT01";
+// Cap the receipt at 1 MiB (a 2-of-3 Standard128 notarized_call proof is ~1.033 MiB
+// and still fits a 1 MiB AgentLeg); step_told also enforces the aggregate 1 MiB leg budget.
+const MOST_RECEIPT: usize = 1 << 20;
+const CALL: &[u8; 8] = b"SSQCALL3";
+const PROOF: &[u8; 8] = b"SSQWIT02";
 
-/// Lean `askContext`. The request digest also pins the origin key, layout and reveal path.
+/// Lean `askContext`. The request digest also pins the quorum, service key, layout and reveal path.
 pub fn context(me: &Key, ask: &Ask, request: &Digest, keeper: &Key) -> [u8; 32] {
     PqtlsnKeccak.hashv(&[b"solana-squared.agent-call/v1", me, &ask.episode.to_le_bytes(), &ask.place.to_le_bytes(), request, keeper])
 }
@@ -48,48 +47,72 @@ fn layout(blocks: &[Root]) -> Root {
     layout_digest(HashSpongeKind::TurboShake12, [0; 4], blocks)
 }
 
-fn direction(dir: Direction, side: &CallSide<'_>) -> Result<Root, String> {
-    let chain = book::chain_digest(side.records).map_err(|e| format!("{e:?}"))?;
-    Ok(book::settled_root(&book::secret_commitment(dir, side.secret), &chain))
+/// Registration pins the complete statement policy before anyone requests
+/// a session. The server_id is pqtlsn's digest of the DNS name and the
+/// SHA-256 of the certificate's SubjectPublicKeyInfo. Rotate by a new offer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notary {
+    pub pins: Vec<[u8; 32]>,
+    pub threshold: u8,
+    pub server_id: [u8; 32],
+    pub group: u16,
+    pub template: [u8; 32],
 }
 
-fn signed(context: &[u8; 32], request: Root, response: Root) -> Vec<u8> {
-    let mut b = b"solana-squared.origin-tls/v1".to_vec();
-    context.put(&mut b);
-    for w in request.into_iter().chain(response) {
-        w.put(&mut b);
+impl Notary {
+    fn valid(&self) -> bool {
+        let n = self.pins.len();
+        let t = usize::from(self.threshold);
+        n <= usize::from(MAX_SEATS) && t <= n && 2 * t > n
+            && self.pins.iter().enumerate().all(|(i, pin)| !self.pins[..i].contains(pin))
     }
-    b
-}
 
-/// The service signs these bytes from its own session. The direction ordering is fixed.
-pub fn origin_message(context: &[u8; 32], request: &CallSide<'_>, response: &CallSide<'_>) -> Result<Vec<u8>, String> {
-    Ok(signed(context, direction(Direction::Request, request)?, direction(Direction::Response, response)?))
+    fn check(&self, statement: &[u8], made: [u8; 32]) -> Result<(), String> {
+        let st = tls::read_shared_statement(statement).map_err(|e| format!("{e:?}"))?;
+        if !matches!(st.release, Release::Relayed { .. })
+            || st.engine != ENGINE_AUTHENTICATED
+            || st.core.suite != SUITE_CHACHA20_POLY1305_SHA256
+            || usize::from(st.seats) != self.pins.len()
+            || st.threshold != self.threshold
+            || st.core.seat_keys != tls::seat_pins_digest(&self.pins)
+            || st.core.server_id != self.server_id
+            || st.core.template != self.template
+            || st.core.group != self.group
+            || st.core.context != made
+        {
+            return Err("wrong HTTPS service, quorum, template, group, release kind or offer".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
-    origin: [u8; 32],
+    notary: Notary,
     layout: Root,
     path: Vec<PathSeg>,
 }
 
 impl Call {
-    /// Register the service's application key, the trusted template layout and a JSON path.
-    pub fn new(origin: [u8; 32], blocks: &[Root], path: Vec<PathSeg>) -> Option<Self> {
-        if blocks.is_empty() || path.len() > MOST_PATH {
+    /// Register the service, seat pins and threshold, the trusted template layout and a JSON path.
+    pub fn new(notary: Notary, blocks: &[Root], path: Vec<PathSeg>) -> Option<Self> {
+        if !notary.valid() || blocks.is_empty() || path.len() > MOST_PATH {
             return None;
         }
-        Self::from_bytes(&Self { origin, layout: layout(blocks), path }.to_bytes())
+        Self::from_bytes(&Self { notary, layout: layout(blocks), path }.to_bytes())
     }
 
     pub fn digest(&self) -> Digest {
-        digest50(b"solana-squared.witnessed-call/v1", &[&self.to_bytes()])
+        digest50(b"solana-squared.notarized-call/v1", &[&self.to_bytes()])
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = CALL.to_vec();
-        self.origin.put(&mut b);
+        self.notary.pins.put(&mut b);
+        b.push(self.notary.threshold);
+        self.notary.server_id.put(&mut b);
+        self.notary.group.to_le_bytes().put(&mut b);
+        self.notary.template.put(&mut b);
         for w in self.layout {
             w.put(&mut b);
         }
@@ -112,8 +135,14 @@ impl Call {
         if b.len() > MOST_CALL || &<[u8; 8]>::take(&mut b)? != CALL {
             return None;
         }
-        let origin = <[u8; 32]>::take(&mut b)?;
-        if VerifyingKey::from_bytes(&origin).ok()?.is_weak() {
+        let notary = Notary {
+            pins: Vec::take(&mut b)?,
+            threshold: <[u8; 1]>::take(&mut b)?[0],
+            server_id: Bytes::take(&mut b)?,
+            group: u16::from_le_bytes(Bytes::take(&mut b)?),
+            template: Bytes::take(&mut b)?,
+        };
+        if !notary.valid() {
             return None;
         }
         let layout = [u64::take(&mut b)?, u64::take(&mut b)?, u64::take(&mut b)?, u64::take(&mut b)?];
@@ -130,73 +159,69 @@ impl Call {
                 _ => return None,
             });
         }
-        Some(Self { origin, layout, path })
+        Some(Self { notary, layout, path })
     }
 
-    fn authenticate(&self, prefix: &[u8], signature: &[u8; 64]) -> Result<(), String> {
-        let key = VerifyingKey::from_bytes(&self.origin).map_err(|_| "invalid origin key")?;
-        key.verify_strict(prefix, &Signature::from_bytes(signature)).map_err(|_| "invalid origin signature".into())
-    }
-
-    /// Client only. Use fresh OS entropy. Trace size classes and remaining fuel are public.
-    pub fn prove(&self, made: [u8; 32], signature: [u8; 64], request: CallSide<'_>, response: CallSide<'_>,
+    /// Keeper only. The original receipt with both disclosed secrets
+    /// stays on this machine. Validate its chain before spending prover time.
+    pub fn prove_receipt(&self, made: [u8; 32], receipt: &[u8], anchors: &[Vec<u8>],
         blocks: &[Root], salts: &[[u8; 32]], entropy: [u8; 32]) -> Result<Vec<u8>, String> {
+        let v = tls::verify_receipt(receipt, &self.notary.pins).map_err(|e| format!("{e:?}"))?;
+        tls::verify_chain(&v, anchors).map_err(|e| format!("{e:?}"))?;
+        let (_, w) = tls::witness(&v).map_err(|e| format!("{e:?}"))?;
+        let seats = tls::NotarizedFact::of(&v).signatures;
+        self.prove(made, &v.statement_bytes, &seats,
+            CallSide { secret: &w.cats, records: &w.request_records },
+            CallSide { secret: &w.sats, records: &w.response_records }, blocks, salts, entropy)
+    }
+
+    /// The signed statement and private advice, for a keeper running its own client.
+    pub fn prove(&self, made: [u8; 32], statement: &[u8], seats: &[SeatSignature],
+        request: CallSide<'_>, response: CallSide<'_>, blocks: &[Root], salts: &[[u8; 32]],
+        entropy: [u8; 32]) -> Result<Vec<u8>, String> {
+        self.notary.check(statement, made)?;
         if layout(blocks) != self.layout {
             return Err("wrong request layout".into());
         }
-        let q = direction(Direction::Request, &request)?;
-        let r = direction(Direction::Response, &response)?;
-        self.authenticate(&signed(&made, q, r), &signature)?;
-        let prog = book::call_program().map_err(|e| format!("{e:?}"))?;
-        let kind = ResponseKind::Json(vec![JsonRevealSpec::Shown(self.path.clone())]);
-        let run = book::execute_call(&prog, request, response, blocks, salts, kind).map_err(|e| format!("{e:?}"))?;
-        let RespShape::Json(reveals) = &run.shape else { return Err("expected JSON".into()) };
-        let [JsonReveal::Shown { path, value }] = &reveals[..] else { return Err("missing reveal".into()) };
-        let s = &run.execution.statement;
-        if path != &self.path || s.outcome != SemOutcome::Ok || s.settled_root != book::call_root(q, r, self.layout, &run.shape) {
-            return Err("the call failed its template or JSON check".into());
-        }
-        let proof = prog.prove(&run.execution, &SemProveOptions::new(policy(), entropy)).map_err(|e| format!("{e:?}"))?;
+        let prog = notarized::program()?;
+        let (execution, chains, value) = notarized::execute(&prog, &self.notary.pins,
+            self.notary.threshold, statement, seats, request, response, blocks, salts, self.path.clone())?;
+        let proof = prog.prove(&execution, &SemProveOptions::new(policy(), entropy)).map_err(|e| format!("{e:?}"))?;
         let mut b = PROOF.to_vec();
         made.put(&mut b);
-        for w in q.into_iter().chain(r) {
-            w.put(&mut b);
+        b.extend_from_slice(statement);
+        for word in chains.into_iter().flatten() {
+            word.put(&mut b);
         }
-        signature.put(&mut b);
-        Receipt(value.clone()).put(&mut b);
-        s.ret0.put(&mut b);
-        s.fuel_out.put(&mut b);
+        Receipt(value).put(&mut b);
+        execution.statement.ret0.put(&mut b);
+        execution.statement.fuel_out.put(&mut b);
         b.extend(proof.to_bytes());
         if b.len() > MOST_RECEIPT {
-            return Err("oversize witnessed call".into());
+            return Err(format!("oversize notarized call ({} bytes)", b.len()));
         }
         Ok(b)
     }
 
-    /// Reconstruct the entry and its entire settled root. No program, policy, statement
-    /// or path is selected by the proof.
+    /// Select the verifier and reconstruct every public input locally. No
+    /// signature, key, or claim about a transcript supplied outside this
+    /// proof can replace even one seat.
     pub fn read(&self, mut b: &[u8]) -> Result<(Vec<u8>, [u8; 32]), String> {
-        let bad = "malformed witnessed call";
+        let bad = "malformed notarized call";
         if b.len() > MOST_RECEIPT || &<[u8; 8]>::take(&mut b).ok_or(bad)? != PROOF {
             return Err(bad.into());
         }
         let made = <[u8; 32]>::take(&mut b).ok_or(bad)?;
+        let statement = <[u8; SHARED_LEN]>::take(&mut b).ok_or(bad)?;
+        self.notary.check(&statement, made)?;
         let mut root = || Some([u64::take(&mut b)?, u64::take(&mut b)?, u64::take(&mut b)?, u64::take(&mut b)?]);
-        let (q, r) = (root().ok_or(bad)?, root().ok_or(bad)?);
-        let sig = <[u8; 64]>::take(&mut b).ok_or(bad)?;
-        self.authenticate(&signed(&made, q, r), &sig)?;
+        let chains = [root().ok_or(bad)?, root().ok_or(bad)?];
         let value = Receipt::take(&mut b).ok_or(bad)?.0;
         let shape = RespShape::Json(vec![JsonReveal::Shown { path: self.path.clone(), value: value.clone() }]);
-        let prog = book::call_program().map_err(|e| format!("{e:?}"))?;
-        let statement = SemVmStatement {
-            entry_region: book::region_id(&prog, "call_root", 0).map_err(|e| format!("{e:?}"))?,
-            arg0: book::CALL_ADVICE, arg1: 0, fuel_limit: book::FUEL, pre_root: [0; 4],
-            ret0: u64::take(&mut b).ok_or(bad)?, fuel_out: u64::take(&mut b).ok_or(bad)?,
-            outcome: SemOutcome::Ok, settled_root: book::call_root(q, r, self.layout, &shape),
-            args: vec![], outs: vec![],
-        };
+        let expected = notarized::expected(&self.notary.pins, self.notary.threshold, &statement, chains,
+            self.layout, &shape, u64::take(&mut b).ok_or(bad)?, u64::take(&mut b).ok_or(bad)?)?;
         let proof = SemVmZkProof::from_bytes(b).ok_or(bad)?;
-        prog.verify(&statement, &proof, &policy()).map_err(|e| format!("invalid witnessed call: {e:?}"))?;
+        notarized::program()?.verify(&expected, &proof, &policy()).map_err(|e| format!("invalid notarized call: {e:?}"))?;
         Ok((value, made))
     }
 

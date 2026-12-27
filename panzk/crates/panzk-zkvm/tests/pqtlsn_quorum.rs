@@ -135,3 +135,117 @@ fn every_supported_quorum_including_two_block_pin_hash() {
         }
     }
 }
+
+#[test]
+fn notarized_book_enforces_tls_wire_length_and_boundary_ct_cells() {
+    use panzk_zktls::aead::chacha20_poly1305_encrypt;
+    use panzk_zktls::key_schedule::{record_nonce, traffic_key_and_iv};
+    use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::statement::{Release, Statement};
+    use panzk_zkvm::witnessed_call::{CallSide, Direction, notarized, secret_commitment};
+    use panzk_zkvm::witnessed_response::PathSeg;
+
+    let (_, statement, _) = fixture();
+    let base_st = tls::read_shared_statement(&statement).unwrap();
+    let keys: Vec<_> = (11..14).map(|b| tls::seat_key_pair(&[b; 32])).collect();
+    let pins: Vec<_> = keys.iter().map(|(pk, _)| tls::seat_key_digest(pk)).collect();
+    let prog = notarized::program().unwrap();
+
+    // Exercise ciphertext lengths 1, 16, 17, 63, 64, 65 across multiple TLS records
+    // to check ct_cells four-cell-per-64-byte padding, tag pointers, next pointers, and delimiters.
+    let q_secret = [0x31u8; 32];
+    let r_secret = [0x52u8; 32];
+    let (qk, qiv) = traffic_key_and_iv(&q_secret);
+    let (rk, riv) = traffic_key_and_iv(&r_secret);
+
+    let seal_records = |key: &[u8; 32], iv: &[u8; 12], pieces: &[(&[u8], u8)]| -> Vec<Vec<u8>> {
+        pieces.iter().enumerate().map(|(seq, (body, content_type))| {
+            let mut inner = body.to_vec();
+            inner.push(*content_type);
+            let total_len = (inner.len() + 16) as u16;
+            let hdr = [23u8, 3, 3, (total_len >> 8) as u8, total_len as u8];
+            let (ct, tag) = chacha20_poly1305_encrypt(key, &record_nonce(iv, seq as u64), &hdr, &inner);
+            [&hdr[..], &ct[..], &tag[..]].concat()
+        }).collect()
+    };
+
+    // Request plaintext split into records whose ciphertext lengths hit 1, 16, 17, 63, 64, 65
+    // (remember inner plaintext adds 1 content-type byte, so body lengths 0, 15, 16, 62, 63, 64 -> 220 bytes + tail).
+    let req_text = b"GET /v1/p HTTP/1.1\r\nHost: api.example\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n";
+    let mut off = 0usize;
+    let mut req_parts: Vec<(&[u8], u8)> = Vec::new();
+    for inner_len in [1usize, 16, 17, 63, 64, 65] {
+        let body_len = inner_len - 1;
+        req_parts.push((&req_text[off..off + body_len], 23));
+        off += body_len;
+    }
+    req_parts.push((&req_text[off..], 23));
+    req_parts.push((&[1u8, 0u8], 21)); // close_notify
+    let q_records = seal_records(&qk, &qiv, &req_parts);
+
+    // Response plaintext with Content-Length and JSON body {"size":1024}
+    let resp_body = br#"{"size":1024}"#;
+    let resp_full = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+        resp_body.len(),
+        std::str::from_utf8(resp_body).unwrap()
+    );
+    let resp_bytes = resp_full.as_bytes();
+    let r_records = seal_records(
+        &rk,
+        &riv,
+        &[
+            (&resp_bytes[..15], 23),  // ct_len = 16
+            (&resp_bytes[15..31], 23), // ct_len = 17
+            (&resp_bytes[31..], 23),
+            (&[1u8, 0u8], 21), // close_notify
+        ],
+    );
+
+    // Public-only layout blocks matching req_text exactly.
+    let mut blocks = vec![[u64::from_le_bytes(*b"wc/req/1"), req_text.len() as u64, 0, 0]];
+    for (i, part) in req_text.chunks(16).enumerate() {
+        let mut b = [0u8; 16];
+        b[..part.len()].copy_from_slice(part);
+        let mask = (1u64 << part.len()) - 1;
+        blocks.push([
+            i as u64,
+            u64::from_le_bytes(b[..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..].try_into().unwrap()),
+            mask,
+        ]);
+    }
+    blocks[0][2] = blocks.len() as u64 - 1;
+
+    let mut st = base_st;
+    st.seats = 3;
+    st.threshold = 2;
+    st.core.seat_keys = tls::seat_pins_digest(&pins);
+    st.core.req_commit = tls::request_commitment(&st.core.sid, &q_records).unwrap();
+    st.core.cats_commit = secret_commitment(Direction::Request, &q_secret);
+    st.core.sats_commit = secret_commitment(Direction::Response, &r_secret);
+    st.release = Release::Relayed { resp_commit: tls::response_commitment(&st.core.sid, &r_records).unwrap() };
+    let signed = Statement::Shared(st).to_bytes();
+    let sigs = [0, 2].map(|i| tls::seat_sign(i, &keys[i].0, &keys[i].1, signed.as_bytes()).unwrap());
+    let (exec, _, val) = notarized::execute(
+        &prog,
+        &pins,
+        2,
+        signed.as_bytes(),
+        &sigs,
+        CallSide { secret: &q_secret, records: &q_records },
+        CallSide { secret: &r_secret, records: &r_records },
+        &blocks,
+        &[],
+        vec![PathSeg::Key(b"size".to_vec())],
+    ).unwrap();
+    assert_eq!(val, b"1024");
+
+    // Raw-advice TLS wire-length mismatch: mutate header length byte on first response record
+    // while keeping ctLen unchanged; must trap.
+    let mut bad_hdr = exec.arena_words.clone();
+    let resp_dir = bad_hdr[2 * 8192] as usize;
+    let first_rec = bad_hdr[2 * (resp_dir + 7)] as usize;
+    bad_hdr[2 * first_rec] ^= 1u64 << 32; // flip LSB of TLS header length field (bits 24..39)
+    let res = prog.execute(75, 3, 2, FUEL, [0; 4], bad_hdr).unwrap();
+    assert_eq!(res.statement.outcome, SemOutcome::Trap);
+}

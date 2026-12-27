@@ -1305,7 +1305,7 @@ rolling-slot-keys	solana-squared-runtime	lib	-	core::committee::slot_windows_tes
 rolling-slot-keys	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	a_sealed_basket_crosses_a_certified_partial_slot_window	light	-	--exact
 jorts-tick	dsig-agg	lib	-	jorts_tick::tests::	light	-	--nocapture
 step-payword-tick	dsig-agg	lib	-	step_payword_tick	light	-	--nocapture
-certcall-records	panzk-zkvm	test:witnessed_call_records	-	agent_fulfil_needs_the_origin_and_the_witnessed_answer	light	-	--nocapture
+certcall-records	panzk-zkvm	test:witnessed_call_records	-	agent_fulfil_needs_the_quorum_and_the_witnessed_answer	light	-	--nocapture
 wallet-authority	wallet-authority	test:belt_device	-	belt_device_freezes_after_checkpointed_quorum	light	-	-
 general-venues	panzk-ledger	lib	-	venue_circuit::general::tests gauge_book_accrues_across_an_epoch_boundary	heavy	GATE_GB=22	--test-threads=1
 general-venue-grid	solana-squared-runtime	lib	-	forecast_and_loan_grids_cover_every_payout	light	-	-

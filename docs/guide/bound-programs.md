@@ -127,11 +127,11 @@ The library can submit a batch directly for recursive closing. The HTTP `AcrossI
 
 ## Pay for a witnessed service call
 
-The service must cooperate. A TLS client knows the server traffic secret, so proof of a valid record alone cannot establish which party produced it.
+Use an ordinary HTTPS service with a pqtlsn notary. The service only speaks TLS. A TLS client knows the server traffic secret after the session, so a proof that a record opens cannot establish its source on its own.
 
-1. Create a `Call` with the service’s Ed25519 public key, trusted template blocks and JSON path. The agent offers payment under its digest.
-2. Before the request, agree on `call::context` for this agent, offer number, request and keeper. The service computes `origin_message` from that context and both directions of **its own session** and signs those bytes. It must never sign a caller-supplied transcript digest.
-3. The keeper runs `Call::prove` with the signature, matching records, layout blocks, private salts and fresh random entropy. Use `Call::with` to wrap the proof for the offer and keeper.
-4. `Move::Fulfil` checks the open offer and the origin signature on the host. It verifies a Standard128 proof of the WitnessedCall book on the same direction roots, layout and JSON reveal. The host signature check remains outside the VM.
+1. Register `agent::call::Call::new` with a `Notary`, trusted request layout blocks and a JSON path. Pin the ordered SHA3-256 digests of the ML-DSA-87 keys, threshold, TLS group, pqtlsn template digest and server ID. Derive the ID with `pqtlsn_wire::digest::server_id` from the DNS name and the SHA-256 of the expected certificate SPKI. A key change needs a new offer. Mark credentials private in both the template and the layout.
+2. Set the pqtlsn session context to `call::context` for the agent, offer number, call digest and keeper. Use the authenticated engine with a shared handshake, relayed release, and TLS 1.3 ChaCha20-Poly1305. This wire supports one to four seats and a strict majority threshold, up to unanimity.
+3. Keep the original receipt with both traffic secrets on the keeper’s machine. Run `Call::prove_receipt` there with the expected context, receipt bytes, DER trust anchors, layout blocks, private salts and fresh random entropy. The keeper checks the X.509 chain. The relying party trusts the pinned server identity and the quorum’s handshake checks. The book does not run an X.509 path builder.
+4. Submit only the resulting proof receipt with `Call::with`. The receiver reconstructs the signed statement and JSON disclosure for this call. One Standard128 hiding proof covers the quorum signatures, both signed record trees and secret commitments, record authentication, request layout and JSON path. The statement, ciphertext chain digests, revealed value, size class and remaining fuel are public.
 
-The answer, commitments, size class and remaining fuel are public. Traffic secrets and hidden plaintext stay with the prover. The receipt is limited to 768 KiB. Legacy seat receipts cannot fulfil new offers. Offers with old call digests must expire.
+This receipt authenticates an answer to the agent receiver. It does not itself authorize a transfer through closing lane 18. A proof-settled agent must also prove the state change and payment in its registered account program. A raw pqtlsn receipt or a previous `SSQWIT01` receipt cannot fulfil a new offer. Offers using the earlier call digest must expire.
