@@ -140,7 +140,7 @@ fn reply_of(s: &mut Sim, id: u64) -> Result<Value, String> {
 }
 
 /// Proof-settled (`settledBy == "proof"`) end-to-end journey:
-/// 1. Boots a proof-settled `L1ZkProof` ("open") cluster with `shown_to_l1 == true` on LiteSVM (`solana_squared_sbf.so` + `dsig_solana_sbf.so`);
+/// 1. Boots a proof-settled `L1ZkProof` cluster in the room that `keygen` gives with `shown_to_l1 == true` on LiteSVM (`solana_squared_sbf.so` + `dsig_solana_sbf.so`);
 /// 2. Verifies `/status` reports `settled_by == "proof"` and `/network` reports `settledBy == "proof"` with live `flow` and `tickets`;
 /// 3. Deposits funds on L1 and shields a `DRGPOOL5` note into the shielded account;
 /// 4. Opens a single-use GGM ticket envelope and clears two quorum-sealed Hint-MLWE `FlowCurveOrder`s via `Op::Flow`;
@@ -149,7 +149,7 @@ fn reply_of(s: &mut Sim, id: u64) -> Result<Value, String> {
 #[test]
 fn proof_settled_flow_orders_and_single_use_ticket_settle_on_l1() {
     let c = cluster_with((4, 1), |o| {
-        o.execution = L1ExecutionKind::in_room("open");
+        o.execution = L1ExecutionKind::in_room(solana_squared_node::cli::ROOM);
     }, |_| ());
     let net_json = c.manifest.cipherclerk_network_json().unwrap();
     assert_eq!(net_json["settledBy"], "proof");
@@ -290,4 +290,12 @@ fn proof_settled_flow_orders_and_single_use_ticket_settle_on_l1() {
         expected_buy.goods.amount,
         expected_sell.money.amount
     );
+}
+
+/// Kept scenarios with private orders, where L1 settles by proofs in the room of every network that `keygen` makes: each member makes each batch again, and what it writes is what is proved. A storm of
+/// fifteen batches takes two minutes, nearly all of it the proofs.
+#[test]
+fn kept_storms_that_settle_by_proofs() {
+    use super::scenario::{self, Family};
+    scenario::drive::<super::storm::Storm>(Family::Committee, scenario::proved(Family::Committee, &[2, 1754876455661]));
 }

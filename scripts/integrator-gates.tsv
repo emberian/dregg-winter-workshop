@@ -653,6 +653,7 @@ samasika-keys	panzk-zkvm	lib	-	solana_squared::samasika_keys::	light	-	-
 samasika-keys	solana-squared-node	lib	-	keystore::	light	-	-
 samasika-finality	dsig-solana-wire	lib	std	finality::	light	-	-
 samasika-fork	solana-squared-node	test:samasika_consensus	-	an_old_outage	light	-	--nocapture
+k1-venues-replay	solana-squared-node	test:samasika_consensus	-	kept_storms_that_settle_by_proofs	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=16	--nocapture
 ssq-matrix	solana-squared-node	test:samasika_consensus	-	twenty_five_seats_recover_across_epochs	heavy	GATE_GB=16	--exact --nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	finals:: slots::	light	-	-
 ssq-node	solana-squared-node	lib	-	book::tests::locked_tests::turn_sys_runs_a_public_ticket_trade_before_clearing	light	-	-

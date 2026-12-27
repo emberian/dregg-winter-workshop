@@ -86,7 +86,7 @@ struct Blind {
 
 /// Networks whose keys are drawn from a number, so that the same producers win the same slots whenever a seed is run again. A scenario has a copy of the one of its seed: beside a key is what it signed.
 #[derive(Default)]
-struct Made([OnceLock<(GeneratedCluster, tempfile::TempDir)>; 7]);
+pub(super) struct Made([[OnceLock<(GeneratedCluster, tempfile::TempDir)>; 7]; 2]);
 
 /// Batches that an epoch has numbers for.
 const SEQS: u64 = 96;
@@ -135,7 +135,7 @@ fn copied(dir: &Path, to: &Path, was: &Path, is: &Path) {
 }
 
 impl Made {
-    fn of(&self, kind: Kind, seed: u64) -> GeneratedCluster {
+    fn of(&self, kind: Kind, seed: u64, proved: bool) -> GeneratedCluster {
         let n = match kind {
             Kind::Public => 6,
             Kind::Seats => 4 + seed as usize % 2,
@@ -143,10 +143,15 @@ impl Made {
         };
         let make = || {
             let dir = tempfile::tempdir().unwrap();
-            let o = options(kind.stakes(), SEQS, shares(kind), dir.path());
+            let mut o = options(kind.stakes(), SEQS, shares(kind), dir.path());
+            if proved {
+                o.execution = solana_squared_node::config::L1ExecutionKind::in_room(solana_squared_node::cli::ROOM);
+                // The vault's program opens none that takes proofs and has no time after which it is wound out.
+                o.wind_slots = KeygenOptions::new(dir.path().join("net")).wind_slots;
+            }
             (generate_cluster_configs(&KeygenOptions { drawn: Some([n as u8 + 1; 32]), lease_slots: kind.lease(), ..o }).unwrap(), dir)
         };
-        self.0[n].get_or_init(make).0.clone()
+        self.0[usize::from(proved)][n].get_or_init(make).0.clone()
     }
 }
 
@@ -171,7 +176,7 @@ struct Offer {
     expired: bool,
 }
 
-struct Storm {
+pub(super) struct Storm {
     /// Whether the scenario has private orders.
     trades: bool,
     people: Vec<(Trader, Option<Asked>)>,
@@ -664,7 +669,7 @@ impl World for Storm {
     type Made = Made;
 
     fn begin(of: &Scenario, made: &Made) -> Self {
-        NEXT.set(Some(made.of(of.kind, of.seed)));
+        NEXT.set(Some(made.of(of.kind, of.seed, of.proved)));
         let mut s = Sim::staked(of.kind.stakes(), SEQS, None, shares(of.kind));
         s.rng = of.seed.wrapping_mul(7_919).wrapping_add(3);
         s.weather.drift = Some(of.drift.iter().copied().collect());

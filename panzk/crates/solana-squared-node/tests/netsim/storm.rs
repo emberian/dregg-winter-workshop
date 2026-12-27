@@ -131,7 +131,7 @@ enum Doing {
     Ticket,
 }
 
-struct Storm {
+pub(super) struct Storm {
     s: Sim,
     of: Scenario,
     /// When the sequencer last started.
@@ -174,12 +174,12 @@ struct Storm {
     at: (u64, u64),
 }
 
-/// A cluster of each kind.
+/// A cluster of each kind, settled by its committee and by proofs.
 #[derive(Default)]
-struct Made([OnceLock<Arc<Cluster>>; 5]);
+pub(super) struct Made([[OnceLock<Arc<Cluster>>; 5]; 2]);
 
 impl Made {
-    fn of(&self, kind: Kind) -> Arc<Cluster> {
+    fn of(&self, kind: Kind, proved: bool) -> Arc<Cluster> {
         let (n, of, first, most) = match kind {
             Kind::Seven => (1, (7, 2), None, 96),
             Kind::SevenHandOver => (4, (7, 2), Some(6), 90),
@@ -187,7 +187,13 @@ impl Made {
             Kind::Purse => (3, (4, 1), None, 192),
             _ => (0, (4, 1), None, 192),
         };
-        self.0[n].get_or_init(|| cluster_with(of, |o| (o.first_epoch, o.max_seqs, o.lease_slots) = (first, most, kind.lease()), |_| ())).clone()
+        let options = |o: &mut KeygenOptions| {
+            (o.first_epoch, o.max_seqs, o.lease_slots) = (first, most, kind.lease());
+            if proved {
+                o.execution = L1ExecutionKind::in_room(solana_squared_node::cli::ROOM);
+            }
+        };
+        self.0[usize::from(proved)][n].get_or_init(|| cluster_with(of, options, |_| ())).clone()
     }
 }
 
@@ -805,7 +811,7 @@ impl World for Storm {
     type Made = Made;
 
     fn begin(of: &Scenario, made: &Made) -> Self {
-        let c = made.of(of.kind);
+        let c = made.of(of.kind, of.proved);
         let purse = (of.kind == Kind::Purse).then_some(PurseToml { burst: 2, every_ms: 6_000, settle_lamports: 1_000_000 });
         let mut s = Sim::with_purse(&c, of.seed, of.corrupt, Some(worth(&c, 1_000 * SOL)), purse);
         s.weather.drift = Some(of.drift.iter().copied().collect());

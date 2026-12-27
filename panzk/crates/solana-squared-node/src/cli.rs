@@ -621,7 +621,7 @@ impl LocalnetAction {
 
 /// The room that `keygen` makes a vault for whose batches L1 checks proofs of: the smallest that takes every kind of entry of L1's queue. A vault whose proofs
 /// had no room for one kind would stop for good at the first of it.
-pub(crate) const ROOM: &str = panzk_zkvm::solana_squared::step::closed::mosaic::ROOM;
+pub const ROOM: &str = panzk_zkvm::solana_squared::step::closed::mosaic::ROOM;
 /// The profile of a network's proofs.
 const PROFILE: &str = "everyday80";
 

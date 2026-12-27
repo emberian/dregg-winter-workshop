@@ -2062,3 +2062,11 @@ fn two_blocks_for_one_slot_cost_the_stake() {
     s.until("more batches and one chain", 60_000, |s| s.settled() >= n + 3 && s.agree());
     check_chain(&s);
 }
+
+/// Kept scenarios with private orders, where L1 settles by proofs in the room of every network that `keygen` makes: each member makes each batch again, and what it writes is what is proved. A storm of
+/// fifteen batches takes two minutes, nearly all of it the proofs.
+#[test]
+fn kept_storms_that_settle_by_proofs() {
+    use self::scenario::{self, Family};
+    scenario::drive::<storm::Storm>(Family::Producers, scenario::proved(Family::Producers, &[1346684807463]));
+}

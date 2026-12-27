@@ -287,11 +287,17 @@ pub struct Scenario {
     /// (Kept scenarios alone: none is drawn so.) When the storm is over more members than the network bears are gone for good. No batch comes any more, the vault is frozen when its time is over, and everybody leaves by their own keys.
     #[serde(default)]
     pub ends: bool,
+    /// (None is drawn so.) L1 settles by proofs in the room that `keygen` gives a vault, where a member that makes a batch again has to write the words that its maker proves. Each proof takes seconds.
+    #[serde(default)]
+    pub proved: bool,
 }
 
 impl fmt::Display for Scenario {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         writeln!(f, "seed {}: {:?}, {} cheat, {} ms, {} steps", self.seed, self.kind, self.corrupt, self.storm, self.steps.len())?;
+        if self.proved {
+            writeln!(f, "  settled by proofs")?;
+        }
         if self.ends {
             writeln!(f, "  then the committee is gone for good, and everybody leaves")?;
         }
@@ -488,7 +494,7 @@ impl Scenario {
             steps.push((at, Step::Behind { who: r.one(&all), slots: r.one(&[0, 1, 3, 10, 40]) }));
         }
         steps.sort_by_key(|s| s.0);
-        Scenario { seed, kind, corrupt, wrong, drift, storm, steps, ends: false }
+        Scenario { seed, kind, corrupt, wrong, drift, storm, steps, ends: false, proved: false }
     }
 
     /// No more of them than the network bears with those that cheat: one member of four and two of seven, and among stakers less than a third of the stake.
@@ -911,6 +917,13 @@ fn listed(lines: &str, family: Family) -> Vec<Scenario> {
 /// What failed once, as it was or with the steps that it did not need left out (`kept.tsv`).
 pub fn kept(family: Family) -> Vec<Scenario> {
     listed(include_str!("kept.tsv"), family)
+}
+
+/// The kept scenarios with these seeds, on networks that settle by proofs.
+pub fn proved(family: Family, seeds: &[u64]) -> Vec<Scenario> {
+    let all: Vec<_> = kept(family).into_iter().filter(|s| seeds.contains(&s.seed)).map(|s| Scenario { proved: true, ..s }).collect();
+    assert_eq!(all.len(), seeds.len(), "kept scenarios with these seeds");
+    all
 }
 
 /// `n` scenarios that are other ones whenever the code is another: their seeds are drawn from the bytes of this very program.
