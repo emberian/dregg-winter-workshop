@@ -14,7 +14,7 @@ Proves:
    injective under `¬ Book.Broken H Q` and cryptographically disjoint from legacy single-token
    `Pool5Leg` (`asset ≠ 0#64`) both at the `tagMaspLeg` level and at the `ClosingBook` lane-18
    `boundKey` level.
-3. `txChain_region` & `book_txChain`: **full `SemBWP` contract proof** for region `11`
+3. `txChain_region`: **full `SemBWP` contract proof** for region `11`
    (`txChainProg`), showing every accepted `txChain` call recovers the exact non-empty account
    chain `tx = chainFrom H acc0 names` ending at `SignedRights.rightsHome H`.
 4. `masp_rightPay_conserves_across_rights_tx`: composes `RightPay`'s verified debit `-amt0`
@@ -74,9 +74,8 @@ theorem boundKey_masp_ne_nonzero {H : Comp} {Q : Asked} (nb : ¬ Book.Broken H Q
   intro heq
   have hlen : (provenBlocks mNames mTerms).length = (provenBlocks pNames pTerms).length := by
     simp [provenBlocks]
-  have hpre := chainFrom_eq_len nb hm hp hlen heq
-  have hhd := congrArg Dg.b hpre.1
-  simp only [boundHead] at hhd
+  have hpre := Book.chainFrom_inj nb hlen hm hp heq
+  have hhd : (0#64 : Word) = a := congrArg Dg.b hpre.1
   exact ha hhd.symm
 
 /-- Our in-circuit `rightsHomeM` computes the exact `SignedRights.rightsHome H`. -/
@@ -90,6 +89,11 @@ theorem rightsHome_def (H : Comp) :
 def namesAt (mem : Heap) : Word → Nat → List Dg
   | _, 0 => []
   | p, n + 1 => recAt mem p :: namesAt mem (p + 2#64) n
+
+theorem namesAt_zero (mem : Heap) (p : Word) : namesAt mem p 0 = [] := rfl
+
+theorem namesAt_succ (mem : Heap) (p : Word) (n : Nat) :
+    namesAt mem p (n + 1) = recAt mem p :: namesAt mem (p + 2#64) n := rfl
 
 theorem namesAt_length (mem : Heap) (p : Word) : ∀ n, (namesAt mem p n).length = n
   | 0 => rfl
@@ -115,6 +119,16 @@ def dgCarried (cs : List Word) (i : Nat) : Dg :=
 def txChainContracts (H : Comp) (Q : Asked) : BookContracts book := fun rid mem a0 a1 cs _ =>
   rid = txChainId →
     TxChainPost H Q mem a0 a1 (dgCarried cs 0) (dgCarried cs 4) (dgCarried cs 8)
+
+/-- The twelve words a call of region `11` carries are defined where its three digests are. -/
+theorem carried_lt' {x y z : DW} {n : Nat} (hx : x.Lt n) (hy : y.Lt n) (hz : z.Lt n) :
+    ∀ w ∈ x.wires ++ y.wires ++ z.wires, w.id < n := by
+  obtain ⟨_, _, _, _⟩ := hx
+  obtain ⟨_, _, _, _⟩ := hy
+  obtain ⟨_, _, _, _⟩ := hz
+  intro w hw
+  simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hw
+  rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> assumption
 
 def txChainSrc : SemSrc := SemM.regionC txChainId "masp_tx_chain" 1 12 txChainProg
 
@@ -145,16 +159,14 @@ theorem txChain_region {H : Comp} {Q : Asked} {sponge : SpongeRel} (hs : IsComp 
   bstep self hself
   bstep q hq
   refine bwp_withGuard_bind (by wlt) fun _ _ _ _ _ => ?_
-  refine (bwp_callW (by omega) (by omega) (by omega) ?_).weaken ?_
-  · intro x hx
-    simp only [dwAt, DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hx
-    rcases hx with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> omega
+  refine (bwp_callW (by wlt) (by wlt) (by wlt)
+    (carried_lt' (x := acc') (y := dwAt 6) (z := dwAt 10) (by dlt) (by dlt) (by dlt))).weaken ?_
   intro _ _ _ _ ⟨_, _, hcall, _⟩
   bstep last hlast
   refine bwp_withGuard_bind (by wlt) fun _ _ _ _ _ => ?_
-  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  refine SemBWP.step (sameD_bwp (x := cur) (y := dwAt 6) (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, hsameLast⟩
-  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  refine SemBWP.step (sameD_bwp (x := acc') (y := dwAt 10) (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, hsameTx⟩
   refine .pure fun _ _ _ => .pure fun _ _ _ => ?_
   intro _
@@ -162,41 +174,57 @@ theorem txChain_region {H : Comp} {Q : Asked} {sponge : SpongeRel} (hs : IsComp 
     have := hpos rfl
     rw [h0, hrem, e1] at this
     simpa using this
+  have h1n : (V one.id).toNat = 1 := by rw [h1]; rfl
   have hremVal : (V rem'.id).toNat = a1.toNat - 1 := by
-    rw [hrem', hrem, e1, h1, BitVec.toNat_sub_of_le (BitVec.le_def.2 (by omega))]
-    rfl
+    rw [hrem', hrem, e1, BitVec.toNat_sub_of_le (BitVec.le_def.2 (by omega)), h1n]
   have hremEq : a1.toNat = (V rem'.id).toNat + 1 := by omega
-  rw [hremEq]
-  simp only [namesAt, List.getLast?_cons]
-  have hcurVal : cur.v V = recAt mem a0 := by rw [hcur, hp, e0]
+  have hcurVal : cur.v V = recAt mem a0 := by rw [hcur, hp.2, e0]
   have hacc'Val : acc'.v V = H (dgCarried cs 0) (recAt mem a0) ∧ Q (dgCarried cs 0) (recAt mem a0) := by
-    rw [← hacc0, ← hcurVal]; exact hacc' rfl
+    rw [← hacc0, ← hcurVal]; exact hacc'
+  have hmoreBit : (V more.id).getLsbD 0 = decide (V rem'.id ≠ 0#64) := by
+    rw [hmore, maskOf_getLsbD_zero]
+  have hlastBit : (V last.id).getLsbD 0 = !(V more.id).getLsbD 0 := by
+    rw [hlast, BitVec.getLsbD_not]
+    all_goals rfl
+  show 0 < a1.toNat ∧ ChainIn H Q (dgCarried cs 0) (namesAt mem a0 a1.toNat) ∧
+    chainFrom H (dgCarried cs 0) (namesAt mem a0 a1.toNat) = dgCarried cs 8 ∧
+    (namesAt mem a0 a1.toNat).getLast? = some (dgCarried cs 4)
+  rw [hremEq, namesAt_succ]
   by_cases hremZ : V rem'.id = 0#64
   · have hrem0 : (V rem'.id).toNat = 0 := by rw [hremZ]; rfl
+    have hmoreF : (V more.id).getLsbD 0 = false := by
+      rw [hmoreBit]; exact decide_eq_false (fun h => h hremZ)
     have hlastTrue : (true && (V last.id).getLsbD 0) = true := by
-      rw [hlast, hmore, hremZ]; rfl
+      rw [hlastBit, hmoreF]
+      all_goals rfl
     have hl := hsameLast hlastTrue
     have ht := hsameTx hlastTrue
-    rw [hrem0]
-    simp only [namesAt, ChainIn, chainFrom, List.getLast?_nil, Option.elim_none]
+    rw [hrem0, namesAt_zero]
     refine ⟨by omega, ⟨hacc'Val.2, trivial⟩, ?_, ?_⟩
-    · rw [← hacc'Val.1, ← hwantT]; exact ht
-    · rw [← hcurVal, ← hwantL]; exact hl
-  · have hmoreTrue : (true && (V more.id).getLsbD 0) = true := by
-      rw [hmore, Bool.true_and, maskOf_getLsbD_zero]; simpa [decide_eq_true_eq] using hremZ
+    · show H (dgCarried cs 0) (recAt mem a0) = dgCarried cs 8
+      rw [← hacc'Val.1, ← hwantT]; exact ht
+    · show some (recAt mem a0) = some (dgCarried cs 4)
+      rw [← hcurVal, ← hwantL, hl]
+  · have hmoreT : (V more.id).getLsbD 0 = true := by
+      rw [hmoreBit]; exact decide_eq_true hremZ
+    have hmoreTrue : (true && (V more.id).getLsbD 0) = true := by
+      rw [hmoreT]
+      all_goals rfl
     have hrec := hcall hmoreTrue rfl
+    have hsub := hrec (by rw [hself]; first | rfl | decide)
     have htxc : TxChainPost H Q mem (a0 + 2#64) (V rem'.id) (acc'.v V) ((dwAt 6).v V) ((dwAt 10).v V) := by
-      have hsub := hrec (by rw [hself]; rfl)
-      rw [hq, hp, e0] at hsub
-      simpa [dgCarried, DW.wires, DW.v] using hsub
+      rw [hq, hp.2, e0] at hsub
+      first
+        | exact hsub
+        | simpa [dgCarried, DW.wires, DW.v] using hsub
     obtain ⟨hremPos, hch, hcf, hgl⟩ := htxc
     have hne : namesAt mem (a0 + 2#64) (V rem'.id).toNat ≠ [] := namesAt_ne_nil mem _ hremPos
-    refine ⟨by omega, ⟨hacc'Val.2, by rw [← hacc'Val.1]; exact hch⟩, by rw [← hacc'Val.1, ← hwantT]; exact hcf, ?_⟩
-    cases hns : namesAt mem (a0 + 2#64) (V rem'.id).toNat with
-    | nil => exact absurd hns hne
-    | cons _ _ =>
-      rw [hns] at hgl
-      simpa [Option.elim_some, ← hwantL] using hgl
+    refine ⟨by omega, ⟨hacc'Val.2, ?_⟩, ?_, ?_⟩
+    · rw [← hacc'Val.1]; exact hch
+    · show chainFrom H (H (dgCarried cs 0) (recAt mem a0)) (namesAt mem (a0 + 2#64) (V rem'.id).toNat) =
+        dgCarried cs 8
+      rw [← hacc'Val.1, ← hwantT]; exact hcf
+    · rw [List.getLast?_cons_of_ne_nil hne, ← hwantL]; exact hgl
 
 /-! ## `SemBWP` Refinement of `rightsHomeM` and `rightsSaltLoop` -/
 
@@ -216,21 +244,35 @@ theorem rightsHomeM_bwp {H : Comp} {Q : Asked} {sponge : SpongeRel} {CallOk : SR
     SemBWP mem sponge CallOk V g gVal n es (rightsHomeM z) (fun o n' _ =>
       n ≤ n' ∧ o.Lt n' ∧ (gVal = true →
         o.v V = rightsHome H ∧ ChainIn H Q Dg.zero (homeOf false rightsKeyOf Dg.zero Dg.zero 0#64))) := by
-  obtain ⟨hza, hzb, hzc, hzd⟩ := hz
   have hza0 : V z.a.id = 0#64 := congrArg Dg.a hz0
+  have ⟨_, _, _, _⟩ := hz
   unfold rightsHomeM k
   bstep rk hrk
   bstep tp htp
-  refine (chainM_bwp hs (by exact ⟨by omega, by omega, by omega, by omega⟩) (by
+  refine (chainM_bwp hs [⟨rk, z.a, z.a, z.a⟩, z, z, ⟨tp, z.a, z.a, z.a⟩] (x := z) (hz.mono (by omega)) (by
     intro y hy
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hy
-    rcases hy with rfl | rfl | rfl | rfl <;> exact ⟨by omega, by omega, by omega, by omega⟩)).weaken ?_
-  intro o n' _ ⟨hle, ho, hch⟩
+    rcases hy with rfl | rfl | rfl | rfl
+    · exact ⟨by wlt, by wlt, by wlt, by wlt⟩
+    · exact hz.mono (by omega)
+    · exact hz.mono (by omega)
+    · exact ⟨by wlt, by wlt, by wlt, by wlt⟩)).weaken ?_
+  intro o n' _ _ ⟨hle, ho, hch⟩
   refine ⟨by omega, ho, fun hg => ?_⟩
   obtain ⟨hv, hci⟩ := hch hg
+  have hrkv : DW.v V ⟨rk, z.a, z.a, z.a⟩ = rightsKeyOf := by
+    show (⟨V rk.id, V z.a.id, V z.a.id, V z.a.id⟩ : Dg) = _
+    rw [hrk, hza0]
+    all_goals rfl
+  have htpv : DW.v V ⟨tp, z.a, z.a, z.a⟩ = ⟨tagPlain, 0#64, 0#64, 0#64⟩ := by
+    show (⟨V tp.id, V z.a.id, V z.a.id, V z.a.id⟩ : Dg) = _
+    rw [htp, hza0]
+    all_goals rfl
   have hmap : ([⟨rk, z.a, z.a, z.a⟩, z, z, ⟨tp, z.a, z.a, z.a⟩] : List DW).map (DW.v V) =
       homeOf false rightsKeyOf Dg.zero Dg.zero 0#64 := by
-    simp only [List.map_cons, List.map_nil, DW.v, hrk, htp, hza0, hz0, homeOf, rightsKeyOf, tagPlain]; rfl
+    show [DW.v V ⟨rk, z.a, z.a, z.a⟩, DW.v V z, DW.v V z, DW.v V ⟨tp, z.a, z.a, z.a⟩] = _
+    rw [hrkv, htpv, hz0]
+    all_goals rfl
   rw [hz0, hmap] at hv hci
   exact ⟨hv, hci⟩
 
@@ -267,21 +309,20 @@ theorem rightsSaltLoop_bwp {H : Comp} {Q : Asked} {sponge : SpongeRel} {CallOk :
     bstep eqIdx heqIdx
     bstep isMe hisMe
     refine bwp_whenW_bind (by wlt) fun _ _ _ _ _ => ?_
-    refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+    refine SemBWP.step (sameD_bwp (x := ownerJ) (y := account) (by dlt) (by dlt)) ?_
     intro _ _ _ _ ⟨_, hsameOwn⟩
-    refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+    refine (sameD_bwp (x := digestJ) (y := myRights) (by dlt) (by dlt)).weaken ?_
     intro _ _ _ _ ⟨_, hsameDig⟩
-    refine .pure fun _ _ _ => ?_
     refine (rightsSaltLoop_bwp hs account myRights numOwners maspOwnerIdx isRightPay rest acc' _ _
       (haccA.mono (by omega)) (hmyR.mono (by omega)) (by omega) (by omega) (by omega)
       (by dlt)).weaken ?_
-    intro o n' _ ⟨hle, ho, hrest⟩
+    intro o n' _ _ ⟨hle, ho, hrest⟩
     refine ⟨by omega, ho, fun hg => ?_⟩
     obtain ⟨hfold, hmem⟩ := hrest hg
     have hownVal : ownerJ.v V = recAt mem (BitVec.ofNat 64 (rightsPairsAt + 4 * j)) := by
-      rw [hownJ, hpOwn]
+      rw [hownJ hg, hpOwn]
     have hdigVal : digestJ.v V = recAt mem (BitVec.ofNat 64 (rightsPairsAt + 4 * j + 2)) := by
-      rw [hdigJ, hpDig]
+      rw [hdigJ hg, hpDig]
     have hacc'Val : acc'.v V =
         if (BitVec.ofNat 64 j : Word) < V numOwners.id
         then H (H (acc.v V) (recAt mem (BitVec.ofNat 64 (rightsPairsAt + 4 * j))))
@@ -289,19 +330,27 @@ theorem rightsSaltLoop_bwp {H : Comp} {Q : Asked} {sponge : SpongeRel} {CallOk :
         else acc.v V := by
       rw [hacc', hact, hjW, maskOf_getLsbD_zero]
       by_cases hlt : (BitVec.ofNat 64 j : Word) < V numOwners.id
-      · simp only [hlt, decide_true, ite_true]
-        rw [(hst2 hg).1, (hst1 hg).1, hownVal, hdigVal]
-      · simp only [hlt, decide_false, ite_false]
+      · have hd : decide ((BitVec.ofNat 64 j : Word).toNat < (V numOwners.id).toNat) = true :=
+          decide_eq_true (BitVec.lt_def.1 hlt)
+        rw [ite_eq_left hd, ite_eq_left hlt, (hst2 hg).1, (hst1 hg).1, hownVal, hdigVal]
+      · have hd : ¬ (decide ((BitVec.ofNat 64 j : Word).toNat < (V numOwners.id).toNat) = true) :=
+          fun h => hlt (BitVec.lt_def.2 (of_decide_eq_true h))
+        rw [ite_eq_right hd, ite_eq_right hlt]
     refine ⟨?_, ?_⟩
-    · simp only [rightsSaltFold]
-      rw [hfold, hacc'Val]
-    · intro k hk hrpT hkEq
-      rcases List.mem_cons.1 hk with rfl | hkRest
-      · have hmeT : (gVal && (V isMe.id).getLsbD 0) = true := by
-          rw [hg, Bool.true_and, hisMe, heqIdx, hjW, BitVec.getLsbD_and, hrpT,
-              maskOf_getLsbD_zero, hkEq, decide_true]; rfl
+    · rw [hfold, hacc'Val]
+      all_goals rfl
+    · intro i hi hrpT hiEq
+      rcases List.mem_cons.1 hi with rfl | hiRest
+      · have heqBit : (V eqIdx.id).getLsbD 0 = true := by
+          rw [heqIdx, maskOf_getLsbD_zero, hjW]; exact decide_eq_true hiEq
+        have hmeBit : (V isMe.id).getLsbD 0 = true := by
+          rw [hisMe, BitVec.getLsbD_and, hrpT, heqBit]
+          all_goals rfl
+        have hmeT : (gVal && (V isMe.id).getLsbD 0) = true := by
+          rw [hg, hmeBit]
+          all_goals rfl
         exact ⟨hownVal.symm.trans (hsameOwn hmeT), hdigVal.symm.trans (hsameDig hmeT)⟩
-      · exact hmem k hkRest hrpT hkEq
+      · exact hmem i hiRest hrpT hiEq
 
 /-! ## Multi-Asset `RightPay` Conservation Bridge (Lane 18 + Lane 19 Composition) -/
 
@@ -332,11 +381,15 @@ theorem masp_rightPay_conserves_across_rights_tx
       simp only [sumOf, List.map_cons, List.sum_cons] at ih ⊢
       by_cases hk : r.home = home ∧ r.kind = kind
       · by_cases hw : r.who = maspIdx
-        · simp only [hk.1, hk.2, hw, and_self, ite_true, not_true_eq_false, and_false, ite_false]; omega
-        · simp only [hk.1, hk.2, hw, and_self, ite_true, not_false_eq_true, and_false, ite_false]; omega
+        · have h1 : r.home = home ∧ r.kind = kind ∧ r.who = maspIdx := ⟨hk.1, hk.2, hw⟩
+          have h2 : ¬ (r.home = home ∧ r.kind = kind ∧ r.who ≠ maspIdx) := fun h => h.2.2 hw
+          rw [ite_eq_left hk, ite_eq_left h1, ite_eq_right h2]; omega
+        · have h1 : ¬ (r.home = home ∧ r.kind = kind ∧ r.who = maspIdx) := fun h => hw h.2.2
+          have h2 : r.home = home ∧ r.kind = kind ∧ r.who ≠ maspIdx := ⟨hk.1, hk.2, hw⟩
+          rw [ite_eq_left hk, ite_eq_right h1, ite_eq_left h2]; omega
       · have h1 : ¬ (r.home = home ∧ r.kind = kind ∧ r.who = maspIdx) := fun h => hk ⟨h.1, h.2.1⟩
         have h2 : ¬ (r.home = home ∧ r.kind = kind ∧ r.who ≠ maspIdx) := fun h => hk ⟨h.1, h.2.1⟩
-        simp only [hk, h1, h2, ite_false]; omega
+        rw [ite_eq_right hk, ite_eq_right h1, ite_eq_right h2]; omega
   rw [hsplit rs, hmasp] at hzero
   omega
 

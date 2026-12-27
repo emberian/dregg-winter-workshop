@@ -703,7 +703,7 @@ private theorem swap_spends_match {d : Nat} {scope : List Word} {Q : Asked} {p :
   | x :: xs, y :: ys, o :: os, .passed _ :: fs, .cons _ _, _, .cons h _, hy, _, _ =>
     absurd (congrArg Prod.snd h.2.1) (hy y List.mem_cons_self)
   | x :: xs, y :: ys, o :: os, .filled i take paid :: fs, .cons ho to, e, .cons hf tf, hy, hq, hi => by
-    have shapeI : (intentNote p i).Shaped := ⟨by cases i.gives <;> simp [intentNote, Pair.pick, ha, hb], hf.1.1, rfl, hf.1.2.1⟩
+    have shapeI : (intentNote p i).Shaped := ⟨by cases hgv : i.gives <;> simp [intentNote, Pair.pick, hgv, ha, hb], hf.1.1, rfl, hf.1.2.1⟩
     have cmEq : o.out₀.cm = (intentNote p i).cm := ho.cms.1.trans (congrArg Prod.fst hf.2.1)
     rcases Note.cm_inj ho.shaped.1 shapeI (hq o List.mem_cons_self).out₀
         (hi i take paid List.mem_cons_self) cmEq with eqN | c
@@ -911,11 +911,11 @@ theorem masp_swap_is_act {d n : Nat} {a b : AssetId} {scope : List Word} {bind :
         · rcases List.mem_append.1 hm with hm | hm
           · obtain ⟨x, mx, rfl⟩ := List.mem_map.1 hm
             have shx := sh x mx
-            exact ⟨⟨by cases x.intent.gives <;> simp [payoutNote, Pair.pick, pa, pb], shx.1, rfl, shx.2.2⟩,
+            exact ⟨⟨by cases hgv : x.intent.gives <;> simp [payoutNote, Pair.pick, hgv, pa, pb], shx.1, rfl, shx.2.2⟩,
               (hc.filled x.intent x.take x.paid (List.mem_append_left _ (List.mem_map_of_mem (f := SwapDeal.lot) mx))).2⟩
           · rcases List.mem_cons.1 hm with rfl | hm
             · have sh0 := sh _ List.mem_cons_self
-              exact ⟨⟨by cases i.gives <;> simp [remNote, Pair.pick, pa, pb], sh0.1, rfl, sh0.2.1⟩,
+              exact ⟨⟨by cases hgv : i.gives <;> simp [remNote, Pair.pick, hgv, pa, pb], sh0.1, rfl, sh0.2.1⟩,
                 hc.left i take paid _ rfl⟩
             · obtain ⟨o, mo, hm⟩ := List.mem_flatMap.1 hm
               have shapedK : ∀ {xs : List SpendStmt} {os : List (SpendOpened d scope)},
@@ -1273,7 +1273,7 @@ private theorem sat_payWords_txAsset {d : Nat} {scope binding : List Word} {x : 
     simp only [hrew32]
     rw [List.getElem_append_right (by omega :
       (x.anchor ++ scope ++ x.nf₀ ++ x.nf₁ ++ x.out₀ ++ x.out₁ ++ x.out₂ ++ noteAsset asset).length ≤ 32)]
-    simp [hpref32]
+    simp only [hpref32, Nat.sub_self, List.getElem_cons_zero]
   rw [hw32, ite_eq_right hpos] at hmask
   have hr := hcons ⟨Dsig.Compiler.SlabCircuit.SlabLin.word 41,
     (Dsig.Compiler.SlabCircuit.SlabLin.word (28 + k)).xor
