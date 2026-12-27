@@ -26,17 +26,17 @@ An `EnvRoot` commits to a Lean environment in six 64-bit words. A `DeclTyping` l
   Suppose a tree has $2^(14)$ leaves. To cite the types of `Nat.add_comm` and `Nat.succ_le_succ` the witness supplies two typing leaves and two 14-step paths. `R_2` checks the openings with the help of `R_1`, which climbs the tree. `R_0` checks the outer commitment, including depth byte `0x0e`. Sibling hashes summarize the other 16,382 entries. The checker never reads their bodies. Adding a third citation costs another opening. Enlarging the tree can lengthen every path.
 ]
 
-A path authenticates the declaration under the selected root. How did the receiver come to accept that root? Lean computes the roots that receivers pin. `zolean-genesis-emit` lowers the public constants of an interface, has `checkDecl` admit each, and publishes the type of every constant, the value of every definition and the rules of every recursor at the levels 0 and 1. `EnvEntry.check` compares each entry with the environment before `holographicEnvRoot` hashes it. For the treasury's floor the Lean kernel evaluates that comparison (`HolographicVault.entries_ok`). The environment is also printed as a `lean4export` file, and nothing is written unless `con-ron`, in the mode its own soundness theorem covers, and `nanoda` accept it without an axiom.
+A path authenticates the declaration under the selected root. How did the receiver come to accept that root? Lean computes the roots that receivers pin. `zolean-genesis-emit` lowers the public constants of an interface, has `checkDecl` admit each, and publishes the type of every constant, the value of every definition and the rules of every recursor at the levels 0 and 1. `EnvEntry.check` compares each entry with the environment before `holographicEnvRoot` hashes it. For the treasury's floor the Lean kernel evaluates that comparison (`HolographicVault.entries_ok`). The emitter writes the environment in two export formats. Before `emit-all` installs the files, `zolean-genesis.sh` refuses any axiom and has `con-ron --verified` and `nanoda` check the NDJSON export.
 
-The theorem for a receiver starts from what it can see (`HolographicEnv.receiver_sound`). It computes a settled root from its entries and its goal and finds it in the public output of an accepted run. Then the goal has a closed term over the environment, or the blocks of the run and of that computation contain one of the hash events below. The header is private and no assumption is made of it: `R_0` compares all six words of both digests, so the settled root fixes them. It fixes the bus accumulator too, and a run with a port would have needed a hash equal to zero to match that of a closed proof. `envTable_opens_iff` says which leaves a run can open under the root: those of the entries and no others.
+The theorem for a receiver starts from what it can see (`HolographicEnv.receiver_sound`). It requires `entriesOk` for the environment and `exprBounded64` for the goal. This entry check refuses a `NatConfig` leaf. It computes the settled root for that statement and finds it in the output of an accepted run at `R_0`. Then the goal has a closed term over the environment, or the blocks of the run and of that computation contain one of the hash events below. The header is private and no assumption is made of it: `R_0` compares all six words of both digests, so the settled root fixes them. It fixes the bus accumulator too, and a run with a port would have needed a hash equal to zero to match that of a closed proof. `envTable_opens_iff` says which leaves a run can open under the root: exactly the blocks of the canonical entries, provided the entries fit and the covered hashes neither collide nor vanish.
 
-A prover builds the same tree in Rust. An interface file gives a `HolographicEnv`, and `genesis_env` returns it only if its root is the pinned one. The loader `from_trusted_lean_export` makes an environment of any export file, with `propext`, `Classical.choice` and `Quot.sound` admitted by their types and `sorryAx` refused. It checks no body and no recursor, so its root is worth what the kernel that accepted the file is worth.
+A prover builds the same tree in Rust. An interface file gives a `HolographicEnv`, and `genesis_env` returns it only if its root is the pinned one. The loader `from_trusted_lean_export` builds from a supported export, with `propext`, `Classical.choice` and `Quot.sound` admitted by their types and `sorryAx` refused. It checks no body and no recursor, so its root is worth what the kernel that accepted the file is worth.
 
 Within a derivation, every premise has a lower rank than its conclusion. A cycle would require a strictly decreasing sequence back to its starting rank.
 
-Some receivers have to know which terms a goal is about. The statement that admits an upgrade is a constant applied to closed terms, such as a program and its key, and the receiver holds a digest of each. A certificate entered at `R_15` answers that. A header names the constant, the number of arguments (up to twelve) and a hash for each. The region takes the arguments off the goal one at a time, reads two fields of each argument's certified row, its normal-form bit and its hash, and calls `R_0` on the same goal in the same run. It opens no argument, so a program of any size costs two table lookups. The bit says that the argument is built from registered constructors alone (`isCtorNF`). A redex, a `let`, a variable or a constant with a definition does not have it, even when it computes to a term that does, and the run stops.
+Some receivers have to know which terms a goal is about. The statement that admits an upgrade is a constant applied to closed terms, such as a program and its key, and the receiver holds a digest of each. A certificate entered at `R_15` answers that. A header names the constant, the number of arguments (one to twelve) and their hashes, last argument first. The region takes the arguments off the goal one at a time, reads two fields of each argument's certified row, its normal-form bit and its hash, and calls `R_0` on the same goal in the same run. Two table lookups per argument suffice here, one for the application and one for the argument. The earlier rows have checked the interior. The bit allows only applications and registered constructors with empty universe lists (`isCtorNF`). A redex, a `let`, a variable or a constant with a definition does not have it, even when it computes to a term that does, and the run stops.
 
-The receiver computes the goal's hash from the constant and the digests. In `zkLeanSemBook_reflect_built_sound`, a successful run at `R_15` with zero ports and matching environment and goal hashes in the theorem header gives constructor normal forms with those digests and a proof of the goal, or a hash event as described below. The receiver need not supply the reflection header. The upgrade gate of `MetaBushel` is the case of one argument. Its host works out the code that a command asks for, hashes it, and installs it when the certificate is about that hash. The example language has 625 codes, four instructions chosen from five, for a tab with a phase and a budget. The circuits of a treasury have their own statement (`VaultFloor`).
+The receiver computes the goal's hash from the constant and the digests. In `zkLeanSemBook_reflect_built_sound`, a successful run at `R_15` with zero ports and matching environment and goal hashes in the theorem header gives constructor normal forms with those digests and a proof of the goal, or a hash event as described below. The receiver need not supply the reflection header. The reflected upgrade gate of `MetaBushel` takes one argument. `UpgradeFloorGate` finds the code whose statement has the certified goal hash and checks the reflection. The floor checker requires that code to match the one named by the method table. The example language has 625 codes, four instructions chosen from five, for a tab with a phase and a budget. The circuits of a treasury have their own statement (`VaultFloor`).
 
 == A typechecker cut into regions
 
@@ -156,13 +156,13 @@ Rust uses “closed” in a wider sense. `ZoleanCert::verify_closed` checks the 
 
 === The HOL bridge
 
-The 12 regions of `zkhol_semvm.sembook` check typed terms, substitution records, hypotheses and inference steps under a HOL theory root. A HOL conclusion enters the Lean book as a declaration. The receiver translates the sequent it holds into a proposition: `bool` is `Prop`, a function type is a $Pi$, equality is `Eq`, hypotheses are premises. It checks the HOL certificate against that sequent and adds one environment entry, a theorem constant of the translated type (`admit_hol_theorem`). Any closed Lean certificate over the extended environment may cite it.
+The 12 regions of `zkhol_semvm.sembook` check typed terms, substitution records, hypotheses and inference steps under a HOL theory root. A HOL conclusion enters the Lean book as a declaration. The receiver translates the sequent it holds into a proposition: `bool` is `Prop`, a function type is a $Pi$, equality is `Eq`, hypotheses are premises. It checks the HOL certificate against that sequent. Rust's `admit_hol_theorem` returns a `DeclTyping` entry tagged `Axiom` for the translation. The caller adds it to the environment. Any closed Lean certificate over the extended environment may cite it.
 
-The step rests on a theorem about derivations. `HolToLean.deriv_to_lean` turns each of the ten HOL rules into a step of the Lean typing judgment, so an accepted run gives a proof term of the translated proposition, or a hash event among the blocks hashed (`zkHolRun_admits`). It uses five facts about `Eq`: reflexivity, transport, congruence, and function and propositional extensionality.
+The step rests on a theorem about derivations. `HolToLean.deriv_to_lean` turns each of the eleven cases of `Deriv`, including weakening, into a step of the Lean typing judgment, so an accepted run gives a proof term of the translated proposition, or a hash event among the blocks hashed (`zkHolRun_admits`). It uses five facts about `Eq`: reflexivity, transport, congruence, and function and propositional extensionality.
 
 A theory with axioms needs their translations to hold as well. For HOL4's first theories they do. The constants of `bool` are read as Lean's connectives: `!` at a type is `fun P => ∀ x, P x`, and `@` is a choice function. Numbers are Lean's, and `one`, products, sums and options are subtypes, which is how HOL makes a type too. Under that reading each of the thirteen axioms at the root of HOL4 is a theorem over the five facts and choice, excluded middle by Diaconescu's argument. So are the 28 statements about those types that the fourteen theories from `min` to `option` take without proof. The certified kernel checks the proofs (`HolBaseSound.baseEnv_checked`).
 
-Everything else those theories assume is a definition. Where a constant $c$ with $c = t$ stands at some type, the translation has $t$ at that type (`HolToLean.withDef`), and the equation holds because both sides become one expression. The declared proposition therefore says in Lean's own connectives what HOL's says through its definitions: that a lexicographic product of two well-founded relations is well-founded comes out as 132 distinct subterms, with `WF` and `LEX` nowhere among them. A definition may use only constants made before it, and no type variable that its constant's type lacks (`DefsOk`); the receiver refuses others. It names, for each axiom slot of the theory, the base axiom or the definition that stands there, and computes the theory root itself. So each of the 954 theorems of these theories can enter the Lean book with nothing further assumed (`hol4Run_admits`).
+Everything else those theories assume is a definition. Where a constant $c$ with $c = t$ stands at some type, the translation has $t$ at that type (`HolToLean.withDef`), and the equation holds because both sides become one expression. The declared proposition therefore says in Lean's own connectives what HOL's says through its definitions: that a lexicographic product of two well-founded relations is well-founded comes out as 132 distinct subterms, with `WF` and `LEX` nowhere among them. A definition may use only constants made before it, and no type variable that its constant's type lacks (`DefsOk`); the receiver refuses others. It names, for each axiom slot of the theory, the base axiom or the definition that stands there, and computes the theory root itself. For a run over this base with well-typed carriers, `reductionOk` and a fresh name, `hol4Run_admits` gives a checked theorem declaration subject to the hash exceptions. The library test replayed 954 exports. Five went through both books (`panzk/docs/WORKLOADS.md`).
 
 == Universe levels in two machine words
 
@@ -216,7 +216,7 @@ An escrow proof may introduce a new state type. Its recursor can distinguish ope
 
 `R_23` checks `customIndConstIdBase <= indId < recId`. References to other declarations must precede the block. `R_18` disallows opaque handles in constructor types. A recursive occurrence at the final codomain of a field can pass. An occurrence to the left of an arrow fails strict positivity.
 
-`R_17` compares field and result sorts using `swar128Leq`. A field in `Type 1` exceeds a result in `Type 0`. A proposition admits large elimination only for an empty type or a single constructor whose fields are propositions or appear as result indices. For small elimination `R_21` requires motive universe zero.
+`R_17` computes the level words. Unless the result sort is identically `Prop`, `R_19` compares each field sort with it using `swar128LeqSP`. A field in `Type 1` exceeds a result in `Type 0`. A proposition admits large elimination only for an empty type or a single constructor whose fields are propositions or appear as result indices. For small elimination `R_21` requires motive universe zero.
 
 The canonical recursor takes parameters, motive, minor premises, indices and major premise in order. `R_20` and `R_21` check the submitted rules against the expected $iota$-reductions.
 
@@ -240,7 +240,7 @@ Each of these regions has a theorem about itself. No theorem yet puts them toget
   purpose: [Check a single inductive type, its constructors and its recursor.],
   inputs: [Authenticated syntax, `Swar128` levels, constructors and recursor rules.],
   outputs: [Merkle fold of the accepted declarations (`R_22`) and the extended root (`R_23`).],
-  law: [`level_leq_iff_swar128Leq`, strict positivity, `swarSmallOnlyOf = smallOnlyOf` with the motive-universe guard, and `recursorSynth_iota_sound`.],
+  law: [`level_leq_iff_swar128Leq`. For blocks accepted by `checkCustomInductive`, positivity, `swarSmallOnlyOf = smallOnlyOf` and `recursorSynth_iota_sound`. The VM proofs cover individual regions.],
   refusals: [Negative occurrences, hidden or forward references, invalid universes, noncanonical rules or more than four recursor instantiations.],
   proof: [PanZk/ZkLean/InductiveKernelCheck.lean · PanZk/ZkLean/ZkLeanInductiveSound.lean · zolean_export.rs (custom inductive end-to-end test)],
 )
@@ -271,7 +271,7 @@ A separate specialization, `OneTimeFutamuraBridge`, compiles an upgrade predicat
 
 === When a smaller witness changes the circuit
 
-The direct Slab emitter flattens a typed certificate, one row for each judgment and context. It visits each certificate node once, then evaluates every row program on the finished tables and refuses to write a table with a wrong row. A closed term whose typing would recur under several binders is bound once by a `let` outside them, and its typing is read off the declaration.
+The direct Slab emitter flattens a typed certificate, one row for each judgment and context. It visits each certificate node once, then evaluates every row program on the finished tables and refuses to write a table with a wrong row. For costly repetitions under several binders, the producer tries binding the closed term once by a `let` outside them.
 
 #manual-table(
   (1fr, 100pt, 100pt),
@@ -281,7 +281,7 @@ The direct Slab emitter flattens a typed certificate, one row for each judgment 
   [`bad_weak_refined`], [12,068], [16,384],
 )
 
-A conversion that carries its type needs more rows than one that does not: with untyped conversion these witnesses had 4,090, 4,925 and 4,965 facts. The types are what makes the judgment mean anything (`PanZk/ZkLean/TypedConvTeeth.lean` runs the untyped derivation of `False` and shows where a typed one stops). The Rust consumer of the regenerated witnesses rejects the weak statement under the strong floor. That statement checks under its own weaker policy. Receipt length depends on the padded layout. `lake exe zklean-upgrade-emit --check` compares the three regenerated witnesses and their public interfaces with the files the Rust consumer reads.
+A conversion that carries its type needs more rows than one that does not: with untyped conversion these witnesses had 4,090, 4,925 and 4,965 facts. The types are what makes the judgment mean anything (`PanZk/ZkLean/TypedConvTeeth.lean` describes the untyped derivation of `False` and checks where its typed versions stop). The Rust consumer of the regenerated witnesses rejects the weak statement under the strong floor. That statement checks under its own weaker policy. Receipt length depends on the padded layout. `lake exe zklean-upgrade-emit --check ../crates/panzk-zkvm/artifacts` compares the three regenerated witnesses and their public interfaces with the files the Rust consumer reads.
 
 == Incremental certification <sec-zolean-incremental>
 
@@ -314,13 +314,13 @@ dag.verify(&q, &terminal)?;
 dag.verify(&q, &exportable)?;
 ```
 
-The corpus example starts with the 262-entry prefix before `ZoleanCorpus.lemma1`. Two producers establish `ChainP` and `ChainP → ChainQ`. The receiver keeps a 48-byte port commitment and a 48-byte goal digest per export, plus the map and verification context. It drops both parent buffers before checking either child. Both children prove `ChainQ`. The second publishes a fresh export. Swapping the two known imports in the proof fails. A failed check changes neither the exports nor the accepted count.
+The corpus example starts with the 262-entry prefix before `ZoleanCorpus.lemma1`. Two producers establish `ChainP` and `ChainP → ChainQ`. The receiver keeps a 48-byte port commitment and a 48-byte goal digest per export, plus the map and verification context. It drops both parent buffers before accepting either child. Both children prove `ChainQ`. The second publishes a fresh export. Swapping the two known imports in the proof fails. A failed check changes neither the exports nor the accepted count.
 
 These 96 bytes per export are useful to the receiver that checked the parents. A new receiver must verify the dependencies or have a justified checkpoint. Repeated commitments can reveal a shared dependency. Resource accounting uses a separate graph of SemVM transitions. Reusing a proposition conveys no additional right to spend or deliver a pending call.
 
 == Reflective tactic engines
 
-Searching for a SAT refutation or a polynomial identity can be much more expensive than checking a proposed solution. The 16 regions of `reflective_tactics.sembook` check four families of certificates. A receiver starts from its own problem, say a CNF or a linear system, lays it out as cells and hashes them together with the header words that say how to read them. Two different problems can have the same cells. Six integers can be two inequalities in two unknowns or six bounds in none, so the split has to be hashed too. The root region hashes what the checker read in the same way (`R_15`, `R_12`) and settles that digest, or with export a salted commitment to a proposition carrying it (`R_11`). `reflectiveReceipt_sound` and `reflectiveExport_sound` conclude that the receiver's problem has the certified property, unless two blocks hashed by the run or the receiver collide. An exported proposition still has to be connected to the requested goal (@fig-zolean-tactic-arch).
+Searching for a SAT refutation or a polynomial identity can be much more expensive than checking a proposed solution. The 16 regions of `reflective_tactics.sembook` check four families of certificates. A receiver starts from its own problem, say a CNF or a linear system, lays it out as cells and hashes them together with the header words that say how to read them. Two different problems can have the same cells. Six integers can be two inequalities in two unknowns or six bounds in none, so the split has to be hashed too. The root region hashes what the checker read in the same way (`R_15`, `R_12`) and settles that digest, or with export a salted commitment to a proposition carrying it (`R_11`). Given a problem that fits its encoding and a matching mode and settled root, `reflectiveReceipt_sound` and `reflectiveExport_sound` give the certified property, unless two blocks hashed by the run or the receiver collide. An exported proposition still has to be connected to the requested goal (@fig-zolean-tactic-arch).
 
 === SAT refutations with generation stamps
 
@@ -332,7 +332,7 @@ The example unpacks a 64-bit integer into eight little-endian bytes and repacks 
 
 `farkas_lia` checks a nonnegative linear combination of inequalities whose left sides cancel while the right side becomes negative. A `SignedCoeff` has a sign bit and a 31-bit magnitude. Multiplication checks the high product word for overflow.
 
-The sparse mode of `pac_grobner` checks $p = sum_i c_i g_i$ in $ZZ[x_0, ..., x_3]$ by merging sorted monomial lists, and `pacMergeBook_sound` produces the cofactors $c_i$. Horner mode checks an identity at a supplied point modulo four primes. The point is part of the statement digest, and the proposition is about that point only.
+The sparse mode of `pac_grobner` checks $p = sum_i c_i g_i$ in $ZZ[x_0, ..., x_3]$ by merging sorted monomial lists, and `pacMergeBook_sound` produces the cofactors $c_i$. Horner mode checks an identity at a supplied point modulo four primes. The bounds give equality over the integers at that point. The digest binds the point, and the proposition concerns that point alone.
 
 #counterexample-box(
   "Four primes at one point",
@@ -340,7 +340,7 @@ The sparse mode of `pac_grobner` checks $p = sum_i c_i g_i$ in $ZZ[x_0, ..., x_3
   src: "panzk-zkvm/src/reflective_tactics.rs",
 )
 
-`cc_node` checks equalities using a ranked union-find forest. A justification cites a hypothesis or identifies applications whose functions and arguments already agree. Strictly decreasing ranks on parent edges rule out cycles. Interpreting the result as kernel conversion also requires the hypotheses to denote definitional equalities.
+`cc_node` checks equalities using a ranked union-find forest. A node represents itself, cites a hypothesis or identifies applications whose functions and arguments already agree. Ranks decrease along justification edges. For kernel conversion the nodes need a typed interpretation and the hypotheses must give definitional equalities at matching types.
 
 #figure(
   kind: image,
@@ -390,10 +390,10 @@ The sparse mode of `pac_grobner` checks $p = sum_i c_i g_i$ in $ZZ[x_0, ..., x_3
   "Reflective tactic book",
   tag: "reflective_tactics.sembook · PROPV1",
   purpose: [Check SAT, linear-arithmetic, polynomial-ideal, and congruence certificates natively and export the proved proposition to the kernel.],
-  inputs: [Stamped LRAT steps, signed Farkas multipliers, sparse polynomial terms, CRT evaluations or a ranked union-find forest.],
-  outputs: [The digest of the checked problem, or a `48 B` bus commitment under schema `PROPV1` to a proposition carrying it.],
+  inputs: [Stamped LRAT steps, nonnegative Farkas multipliers below $2^30$, sparse polynomial terms, CRT evaluations or a ranked union-find forest.],
+  outputs: [The problem digest, or a settled root binding the mode and a `48 B` commitment to the proposition (`PROPV1` in the link).],
   law: [`reflectiveReceipt_sound`, `reflectiveExport_sound`, and per checker `lratRupBook_sound`, `lratRupBook_u64_roundtrip_forall_sound`, `farkasLiaBook_sound`, `pacMergeBook_sound`, `pacCrt4Book_sound`, `ccBook_sound`, `ccBook_defEq_sound`.],
-  refusals: [Stale or forged stamps, non-conflicting RUP step, Farkas product overflow, single-point evaluation offered as ideal membership, non-descending `ccRank`.],
+  refusals: [Stale or forged stamps, non-conflicting RUP step, out-of-range Farkas multiplier or overflowing sum, single-point evaluation offered as ideal membership, non-descending `ccRank`.],
   proof: [PanZk/ZkLean/ReflectiveTacticBooks.lean · PanZk/ZkLean/ReflectiveTacticReceipt.lean · reflective_tactics.rs],
 ))
 
@@ -401,7 +401,7 @@ The sparse mode of `pac_grobner` checks $p = sum_i c_i g_i$ in $ZZ[x_0, ..., x_3
 
 A producer searching for a smaller proof starts with a receiver-supplied `Claim`. The search in `zolean/search.rs` accepts padded hiding certificates for ordinary theorem entries with no bus ports. Every candidate must match the domain, root, goal, profile and an allowed public capacity. A new derivation is admissible under that policy. Changing the checker or the theory requires fresh justification.
 
-The following local measurements were made on 2026-12-15 with `Everyday80` on arm64 macOS with two workers. Conversion became typed a week later, which gives a witness two to three times as many facts, and both books have changed since. The table has not been measured again. The Lean example checks $1+1=2$ under a trusted `Init` prefix. In HOL let $P(n)$ mean that a prime at least $n$ exists. The producer specializes an approved result under the pinned prime library and can compose two equalities before transporting the proof or transport it twice.
+The following local measurements were made on 2026-12-15 with `Everyday80` on arm64 macOS with two workers. Conversion became typed a week later. The three Slab witnesses above grew by a factor of two to three. Both books have changed since these measurements. The Lean example checks $1+1=2$ under a trusted `Init` prefix. In HOL let $P(n)$ mean that a prime at least $n$ exists. The producer specializes an approved result under the pinned prime library and can compose two equalities before transporting the proof or transport it twice.
 
 #manual-table(
   (1fr, 72pt, 76pt, 80pt),
@@ -435,8 +435,8 @@ AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels :=
 
 Why quantify over the hash? A proof about Keccak would say nothing when Keccak is replaced. A proof for every $H$ cannot use that $H$ is hard to collide. So the statement says what is true of all of them: an accepted proof keeps the floor, *or* two different blocks with one hash are named. Then the one place where the hash's strength is assumed is outside the theorem, and it is the same for every verifier.
 
-- `Cage` is soundness, round by round. Among any `bound + 1` challenges of a round, one leaves the verifier sound.
-- `FireExit` is liveness. From every state there is a step in which everything leaves, and a proof of it that is accepted.
+- `Cage` is soundness, round by round. Among any `bound + 1` distinct challenges of a round, one leaves the verifier sound.
+- `FireExit` is liveness. For each state satisfying the invariant and each context, there is a step that releases every asset. Given the required authorizations, the prover can win against every sequence of challenges.
 
 Without the second, the verifier that accepts nothing would be admitted. It is perfectly sound (`dead_verifier_refuted`).
 
@@ -447,9 +447,9 @@ Some verifiers lean on something that the kernel cannot see, such as another pro
 #example-box("Three verifiers of one account")[
   An account has two assets and a guard key. `direct` opens a hash chain and checks each port. `tree` keeps the same state in a tree of another layout. `fold` is a protocol of two rounds: it combines the ports' equations with random challenges and checks one.
 
-  All three are admitted for the one identity with no label. For `fold` nothing had to be proved about accounts. `fold_refines` says that as a proof system it accepts what `tree` accepts, but for one bad challenge a round. `admits_of_refines` puts any such system under any account that admits `tree`.
+  All three are admitted for the one identity with no label. For `fold` nothing had to be proved about accounts. `fold_refines` says that as a proof system it can prove whatever `tree` accepts and has at most one bad challenge per round. `admits_of_refines` puts any such system under any account that admits `tree`.
 
-  To go from `direct` to `tree` the account shows a proof of `Migrates`: the new root opens to a state that reads the same at every port.
+  To go from `direct` to `tree` the account proves `Migrates` about a migration verifier. Its soundness condition requires a new state that meets the new invariant and reads the same at every port, or a hash clash. It must also be possible to migrate.
 ]
 
 Replace the verifier a hundred times. Begin with an admitted verifier and a state that meets its invariant. Assume lawful arithmetic and the labels of every verifier that the account takes. Fix the set of recorded hash queries. `QueryCover` says that two distinct blocks can share a digest only if both were queried.
