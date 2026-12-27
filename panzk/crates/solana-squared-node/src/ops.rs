@@ -150,6 +150,10 @@ pub enum Ops {
     Escape {
         #[command(flatten)]
         by: Payer,
+        /// A StepExit custody bundle for a cover, ladder bin, venue share or dealer leg.
+        /// Supply --signer-key for a public cell. A note includes its proof.
+        #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["notes", "below", "one_time_key", "recovery_code", "kept", "from", "below_state"])]
+        right: Option<PathBuf>,
         /// The account's address in the network.
         #[arg(long, value_parser = address, required_unless_present = "notes")]
         address: Option<Pubkey>,
@@ -360,8 +364,18 @@ pub fn run(ops: Ops) -> Result<(), String> {
             Ok(())
         }
         Ops::Reclaim { by, index } => reclaim(&by, index),
+        Ops::Escape { by, right: Some(path), address, to, signer_key, .. } => {
+            let owner = key_of(&address.ok_or("--address")?.to_bytes());
+            let recipient = to.ok_or("--to")?.to_bytes();
+            let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let key = signer_key.map(load_ed25519_signing_key).transpose()?.map(|k| solana_keypair::Keypair::new_from_array(k.to_bytes()));
+            let (m, l1) = by.open()?;
+            let units = l1.escape_right(&m, owner, recipient, key.as_ref(), &raw)?;
+            println!("right paid to {} ({units} compute units)", Pubkey::new_from_array(recipient));
+            Ok(())
+        }
         Ops::Escape { by, notes: true, to, recovery_code, from, .. } => escape_notes(&by, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from),
-        Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept, notes: false } => {
+        Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept, notes: false, .. } => {
             let at = at.ok_or("--address")?;
             let way = below.split('/').filter(|p| !p.is_empty()).map(|p| address(p).map(|k| k.to_bytes())).collect::<Result<Vec<_>, _>>()?;
             escape(&by, at, to, signer_key.as_deref(), one_time_key.as_deref(), recovery_code.as_deref(), number, &way, below_state.as_deref(), from, kept.as_deref())

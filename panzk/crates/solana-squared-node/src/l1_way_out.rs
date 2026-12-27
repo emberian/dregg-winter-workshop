@@ -11,6 +11,9 @@ use super::*;
 #[path = "l1_escape_bytes.rs"]
 mod escape_bytes;
 
+#[path = "l1_right.rs"]
+mod right;
+
 /// The longest account of a program whose bytes go beside its opening in one transaction.
 const GUEST_INLINE: usize = 1_536;
 
