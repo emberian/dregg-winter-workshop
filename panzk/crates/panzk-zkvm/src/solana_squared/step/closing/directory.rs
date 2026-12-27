@@ -448,7 +448,8 @@ mod tests {
         let wallet = Wallet::from_seed(&[42; 32], &pk);
         let to = wallet.address(&wallet.index(&[43; 8]));
         let mut studio = Book::new(CollectionKey::new(STUDIO));
-        let keys = StudioKeys([[11;4],[12;4],[13;4],[14;4]]);
+        let descriptor = crate::solana_squared::step::last_wire::tests::descriptor("move");
+        let keys = StudioKeys([[11;4],[12;4],[13;4],descriptor.digest()]);
         let pins = Pins { studio: keys.pin(), ..PINS };
         let refuses_guest_omission = |c: &Candidate, expected| {
             assert_eq!(c.guest, Some(expected));
@@ -483,6 +484,32 @@ mod tests {
         let binding = Binding { nonce: AT.nonce + 1, slot: AT.slot + 1, ..AT };
         let transfer = Candidate::studio(pins, keys, binding, c.after(), &moved, profile).unwrap();
         refuses_guest_omission(&transfer, keys.0[3]);
+        use crate::solana_squared::collection::{CollectionMove, move_binding, move_program, words4, word_guest::WordGuest};
+        use crate::solana_squared::step::last_wire::hiding;
+        let CollectionMove::Transfer(t) = &moved.action else { unreachable!() };
+        let p = &t.piece;
+        let after = crate::solana_squared::collection::moved(&p.before, p.holder).unwrap();
+        let context = move_binding(&moved.key, &account, &[0;50], p.number, [&p.before, &after], &p.envelope);
+        let input = [words4(&sk), words4(&held.guard), held.blind].concat();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/rvlift_art/gen_art_move");
+        let key = std::fs::read(path.join("guest.words.slbc")).unwrap();
+        let order = std::fs::read(path.join("guest.words.slrn")).unwrap();
+        let pin = WordGuest::registration(move_program(), &key, &order);
+        let guest = WordGuest::load(move_program(), &key, &order, &pin).unwrap();
+        let proof = guest.prove(&input, &p.before.holder, &context, [37;32]).unwrap();
+        let public = p.before.holder.map(u64::from);
+        let ss = hiding::streams(guest.circuit(), &public, &context, &proof).unwrap();
+        let mut arena = transfer.arena.clone();
+        arena[10] = descriptor.append_main_block(&mut arena, &ss).unwrap();
+        let run = transfer.execute(arena).unwrap();
+        println!("bound handover {:?} in {:?}", SemTileCounts::of(&run), transfer.room());
+        drop(run);
+        let mut changed = ss.clone();
+        changed[0][0] ^= 1;
+        assert!(transfer.prove_studio(&descriptor, &changed, [42;32]).is_err());
+        let close = transfer.prove_studio(&descriptor, &ss, [42;32]).unwrap();
+        close.verify().unwrap();
+        assert_eq!(close.statement.outs, binding.outputs());
         studio.take(&account, &[0; 50], &moved, profile).unwrap();
         assert_eq!(transfer.after(), Frame { studio: short(&studio.state().commitment()), ..before });
     }
