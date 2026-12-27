@@ -30,6 +30,8 @@ pub enum Authority {
     MlDsa65(Digest),
     /// A tree of WOTS+C keys, one for each signature.
     OneTime { count: u32, root: [u8; 32] },
+    /// One ordinary Std128Jorts key, including a threshold-held one.
+    Jorts { seed: [u8; 32], root: [u8; 32] },
     /// Branch-1 zero-knowledge hardware passkey (`Circle-P256` + `clientDataJSON` DFA + `MacLink`):
     /// binds only `SHA-256(cose_key || blind)` and `SHA-256(canonical_rp_id)` — P-256 `(qx, qy)`
     /// coordinates never appear in wallet state or on-chain.
@@ -43,6 +45,7 @@ pub enum Authority {
 impl Authority {
     pub(crate) fn write(&self, w: &mut Wire) {
         match self {
+            Self::Jorts { seed, root } => w.u8(3).raw(seed).raw(root),
             Self::MlDsa65(d) => w.u8(0).raw(d),
             Self::OneTime { count, root } => w.u8(1).u64(*count as u64).raw(root),
             Self::ZkPasskey { key_commitment, rp_id_hash, require_uv } => {
@@ -266,6 +269,7 @@ pub enum Proof {
     /// The challenge hash of one that an aggregate will prove.
     Stripped([u8; CTILDE_BYTES]),
     Leaf(Box<LeafSignature>),
+    Jorts(Vec<u8>),
     /// Branch-1 zero-knowledge WebAuthn passkey proof (`Circle-P256` + `clientDataJSON` DFA + `MacLink`).
     ZkPasskey(Box<ZkPasskeyApproval>),
 }
@@ -363,6 +367,10 @@ pub(crate) fn signers(keys: &DeviceKeys, who: &[Authority], signed: &Digest, app
                 keys.get(d).map_err(|_| Refusal::Approval("a key this receiver does not know"))?;
                 claims.push(SigClaim { device: *d, signed: *signed, c_tilde: *c_tilde });
                 true
+            }
+            (Authority::Jorts { seed, root }, Proof::Jorts(wire)) => {
+                use dregg_belt::jorts_keccak::{Profile, verify_wire};
+                verify_wire(Profile::Std128Jorts, seed, root, &crate::belt::message(signed), wire).is_some()
             }
             (Authority::OneTime { count, root }, Proof::Leaf(s)) => s.verify(*count, root, signed),
             (

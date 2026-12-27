@@ -1870,6 +1870,10 @@ fn encode_approval(out: &mut Vec<u8>, approval: &Approval) {
                 put_u64(out, leaf.path.siblings.len() as u64);
                 out.extend_from_slice(leaf.path.siblings.as_flattened());
             }
+            Proof::Jorts(wire) => {
+                out.push(4);
+                put_bytes(out, wire);
+            }
             Proof::ZkPasskey(zk) => {
                 out.push(3);
                 put_bytes(out, &zk.to_bytes());
@@ -1888,6 +1892,13 @@ fn decode_approval(b: &mut &[u8]) -> Option<Approval> {
         let idx = get_u8(b)?;
         let proof = match get_u8(b)? {
             0 => Proof::Signature(get_bytes(b)?),
+            4 => {
+                let wire = get_bytes(b)?;
+                if wire.len() != dregg_belt::jorts_keccak::Profile::Std128Jorts.wire_bytes() {
+                    return None;
+                }
+                Proof::Jorts(wire)
+            }
             1 => Proof::Stripped(take(b)?),
             2 => {
                 let sig_bytes = get_bytes(b)?;

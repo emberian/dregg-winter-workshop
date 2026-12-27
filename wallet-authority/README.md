@@ -1,7 +1,7 @@
 # wallet-authority
 
-Custody of assets on Solana and EVM chains by a person's own post-quantum devices. No key belongs to a
-coordinator, and nobody holds a share of a device's key.
+Custody of assets on Solana and EVM chains by a person's own post-quantum devices. Each device has its own key.
+A Std128Jorts device may itself be a quorum.
 
 A wallet is a `Charter`, fixed when it is made, and a `State`, which changes by `Turn`s. A turn is signed by the
 devices its tier asks for. What it does is read from the bytes that the target chain is given.
@@ -22,7 +22,7 @@ devices its tier asks for. What it does is read from the bytes that the target c
 | Finish it | the witnesses | after the timelock |
 
 A gate is a monotone formula over up to 16 signers (`quorum::Gate`), its nodes shared where that helps. Each signer is
-an ML-DSA-65 key or a tree of one-time WOTS+C leaves. Whoever opens a gate opens those of the tiers below it.
+an ML-DSA-65 key, a tree of one-time WOTS+C leaves or a Std128Jorts key. Whoever opens a gate opens those of the tiers below it.
 
 * **ML-DSA-65** approvals carry the signature, or only its 48-byte challenge hash. One `mldsa65_dovetail` aggregate
   then proves all the stripped signatures of a batch. `Admission::settle` gives the new state only for claims that are
@@ -47,6 +47,29 @@ an ML-DSA-65 key or a tree of one-time WOTS+C leaves. Whoever opens a gate opens
 An SPL instruction names accounts and not what they hold. The limits, which only a cold turn sets, list the wallet's
 token accounts with their mints. If the signers of a spend said it, one stolen device could pass a dear token off as a
 cheap one.
+
+## A quorum as one device
+
+Use `belt::log` once per holder and custodian, with a distinct file, MAC key
+and external `Keeper` slot for each. The keeper has to survive a rollback of
+the signer disk and atomically compare and replace the previous checkpoint.
+A copied file on that disk cannot serve as the keeper. Use genesis only for
+a new key. Reopen a provisioned log after any checkpoint failure.
+
+`belt::deal` distributes a Std128Jorts tree. Give each participant just its
+own material and erase the dealer secret. The crate provides the in-memory
+deal and the durable release log. A deployment must separately arrange
+confidential provisioning and storage of the individual shares. Do not
+keep a backup of the common seed or all shares on the holder.
+
+1. Register `belt::authority(&holder.key().public)` at one device position.
+2. Use `State::signing_digest` on the approved turn and `belt::request` at the holder.
+3. Each participating custodian runs `belt::open` with its own approved digest.
+4. Pass the distinct openings to `belt::finish`. Its result is one device
+   approval, verified by the same wallet admission path as other devices.
+
+The MAC test for masked openings runs before release. This does not force
+an unavailable custodian to participate or guarantee that a quorum forms.
 
 ## The floor
 

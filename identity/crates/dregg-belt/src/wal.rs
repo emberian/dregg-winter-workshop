@@ -153,7 +153,7 @@ impl FsBeltWal {
         Self::open_existing_at_least(path, wal_key, LedgerCheckpoint { generation: 0, tag: [0; 32] })
     }
 
-    fn fail(&self, error: WalError) -> WalError {
+    pub(crate) fn fail(&self, error: WalError) -> WalError {
         self.failed.set(Some(error));
         error
     }

@@ -613,7 +613,9 @@ impl<K: FnMut(crate::LedgerCheckpoint) -> Result<(), crate::WalError>> LeafLog f
 
     fn persist(&mut self, state: &BeltLatchState) -> Result<(), Self::Error> {
         self.wal.sync_persist(state)?;
-        (self.keep)(self.wal.checkpoint())
+        // A retry can return an in-flight opening without writing again.
+        // Do not let it pass an unacknowledged checkpoint on this handle.
+        (self.keep)(self.wal.checkpoint()).map_err(|e| self.wal.fail(e))
     }
 }
 

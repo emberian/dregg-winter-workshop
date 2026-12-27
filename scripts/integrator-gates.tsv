@@ -1237,3 +1237,4 @@ rolling-slot-keys	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	a_s
 jorts-tick	dsig-agg	lib	-	jorts_tick::tests::	light	-	--nocapture
 step-payword-tick	dsig-agg	lib	-	step_payword_tick	light	-	--nocapture
 certcall-records	panzk-zkvm	test:witnessed_call_records	-	agent_fulfil_needs_the_origin_and_the_witnessed_answer	light	-	--nocapture
+wallet-authority	wallet-authority	test:belt_device	-	belt_device_freezes_after_checkpointed_quorum	light	-	-
