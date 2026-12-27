@@ -8,13 +8,13 @@ namespace SolanaLift.TrjittBatch.Emit.Static
 open Trjitt.Sbpf Dsig.Compiler.SlabCircuit Cfg
 set_option autoImplicit false
 
-private def band (x y : Nat) := gate (.word x) (.word y)
-private def bxor (x y : Nat) := linear ((SlabLin.word x).xor (.word y))
+def band (x y : Nat) := gate (.word x) (.word y)
+def bxor (x y : Nat) := linear ((SlabLin.word x).xor (.word y))
 
 /-- Produce exactly one tape entry when enabled. Guest accesses must also
 hit the permission table. Saved frames have dedicated addresses beyond
 the guest stack and cannot be named by a translated guest access. -/
-private def recordCell (en addr rd wr : Nat) (frame := false) : M Unit := do
+def recordCell (en addr rd wr : Nat) (frame := false) : M Unit := do
   let i := (← get).cursor
   let cursor ← add i en true
   let port := fun b => #[b,i,addr,rd,wr]
@@ -36,7 +36,7 @@ private def recordCell (en addr rd wr : Nat) (frame := false) : M Unit := do
     let value ← val wr
     modify fun s => {s with cells := s.cells.insert a value, ops := s.ops.push (a,old,value)}
 
-private def readCell (addr : Nat) : M Nat := do
+def readCell (addr : Nat) : M Nat := do
   let a ← val addr
   wire ((← get).cells.getD a 0)
 
@@ -46,7 +46,7 @@ def frameCell (depth offset en : Nat) (save : Option Nat) : M Nat := do
   recordCell en addr rd (save.getD rd) true
   return rd
 
-private def part (im : LoadedElf) (addr ram ro : Nat)
+def part (im : LoadedElf) (addr ram ro : Nat)
     (write : Option (Nat × Nat)) : M Nat := do
   let rd ← readCell addr
   let mut wr := rd
