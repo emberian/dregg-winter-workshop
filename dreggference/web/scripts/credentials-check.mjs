@@ -7,7 +7,7 @@
 // --bad is a command that marks the note at the place in $PLACE bad, as `solana-squared credentials mark-bad` does.
 import assert from "node:assert/strict";
 import { watchChange } from "./kept-settlement.mjs";
-import { readyNode, doneAgain, openDialogs, optionalLine, refusals } from "./demo-checks.mjs";
+import { readyNode, doneAgain, clickOutcome, openDialogs, optionalLine, refusals } from "./demo-checks.mjs";
 import { execSync } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -36,18 +36,23 @@ try {
   // What a server refused is judged by what it said, at the end.
   page.on("console", m => { if (m.type() === "error" && !optionalLine(m) && !/status of 4\d\d/.test(m.text())) errors.push(m.text() + " " + m.location().url); });
   const denied = refusals(page);
-  page.on("request", r => { if (r.method() === "POST") sent.push({ path: new URL(r.url()).pathname, body: r.postData() ?? "" }); });
+  page.on("request", r => {
+    if (r.method() !== "POST" || !r.url().startsWith(NODE + "/")) return;
+    const path = new URL(r.url()).pathname.slice(new URL(NODE).pathname.replace(/\/$/, "").length);
+    sent.push({ path, body: r.postData() ?? "" });
+    if (path === "/swap") step("sent the private order to the selected node");
+  });
   const press = (name, at = page) => at.getByRole("button", { name, exact: true }).click(), panel = name => page.getByRole("region", { name });
   const shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
   const text = l => l.innerText();
   const outcome = async (at, name, review) => {
-    const from = Date.now();
-    await at.getByRole("button", { name, exact: true }).click();
-    const go = at.locator(".go", { hasText: name }).first(), said = go.locator(".outcome[data-is=done], .outcome[data-is=failed]");
+    const from = Date.now(), button = at.getByRole("button", { name, exact: true });
+    const result = clickOutcome(button, 120_000);
     if (review) {
       const dialog = page.locator("dialog main");
-      await dialog.or(said).first().waitFor();
-      if (await dialog.isVisible()) {
+      const early = await Promise.race([result, dialog.waitFor()]);
+      if (early) assert.equal(early.is, "failed", "a trade must be reviewed");
+      else {
         const terms = await text(dialog);
         if (review === "refuse") {
           assert.match(terms, /in its bad one/);
@@ -56,11 +61,11 @@ try {
           assert.match(terms, /^Submit a shielded flow order/);
           assert.match(terms, /Gives at most\s+0\.1 SOL, of a shielded note/);
           await press("Approve", dialog);
+          step("approved the gated order for at most 0.1 SOL");
         }
-      } else assert.equal(await said.getAttribute("data-is"), "failed", "a trade must be reviewed");
+      }
     }
-    await said.waitFor();
-    return { is: await said.getAttribute("data-is"), text: await text(said), ms: Date.now() - from };
+    return { ...await result, ms: Date.now() - from };
   };
 
   // On a one-time account network the header links to Accounts. Open
@@ -160,12 +165,24 @@ try {
   // --- The gated pool ---
   if (desk.venues.pool) {
     await page.goto(SITE + "/#/you/notes");
-    await press("Receive", panel("Manage private notes"));
-    const got = await outcome(page.locator("main"), "Get test notes");
+    const notes = panel("Manage private notes");
+    // On a proof network the grant is public SOL. Fund the order from
+    // that payment, keeping enough for fees and a change note.
+    await press("Add SOL", notes);
+    await notes.getByLabel("Amount", { exact: true }).fill("0.15");
+    const got = await clickOutcome(notes.getByRole("button", { name: "Add to your private balance", exact: true }), 120_000);
     assert.equal(got.is, "done", got.text);
+    await page.locator("ul.notes > li:not([data-spent]) strong").filter({ hasText: /^0\.15 SOL$/ }).waitFor();
+    step("funded a 0.15 SOL private note from the public grant");
     await page.goto(SITE + "/#/apps/credentials");
     await press("The gated pool", own);
-    const pool = panel("The gated pool"), traded = await outcome(pool, "Trade a private note", "approve");
+    const pool = panel("The gated pool");
+    if ((await ask("/state")).of.exit?.legs) {
+      const keeper = pool.getByLabel("Let a keeper collect for me");
+      assert.equal(await keeper.isChecked(), false, "collection by a keeper must be an explicit choice");
+      await keeper.check();
+    }
+    const traded = await outcome(pool, "Trade a private note", "approve");
     assert.equal(traded.is, "done", traded.text);
     const swap = last("/swap");
     assert(swap.admission.length > ballot.admission.length, "with the note's proofs");
@@ -181,9 +198,9 @@ try {
     if (bad) {
       const all = (await ask("/credentials/sets")).clean;
       for (const [place] of all) execSync(bad, { env: { ...process.env, PLACE: place }, stdio: "inherit" });
-      const count = sent.filter(r => r.path === "/swap").length, none = await outcome(pool, "Trade a private note", "refuse");
+      const count = sent.filter(r => r.path === "/swap" || r.path === "/swap/keeper").length, none = await outcome(pool, "Trade a private note", "refuse");
       assert.equal(none.is, "failed"); assert.match(none.text, /in its bad one/);
-      assert.equal(sent.filter(r => r.path === "/swap").length, count, "nothing was sent");
+      assert.equal(sent.filter(r => r.path === "/swap" || r.path === "/swap/keeper").length, count, "nothing was sent");
       step("with every note marked bad the wallet proves nothing: " + none.text);
     } else step("NOT CHECKED: a bad note (--bad)");
   } else step("NOT CHECKED: this network has no gated pool");
