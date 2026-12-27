@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Shown.EscapeRights
-import SolanaLift.Shown.EscapeItemBase
+import SolanaLift.Shown.EscapePartition
 
 /-!
 # What leaves a frozen vault beside its verifier
 
 `SolanaLift.Vault.Clean.escapeFrozen` pays an item of a frozen ledger once, on a receipt whose program and circuit the vault pinned when it was made (`escape_vk_hash`). This is that program. It says of a state
-root that an account of private notes has the item, and never sees a vault: the vault compares the root and its own address with the receipt's words.
+root that an account of private notes has the item, and the vault compares the root and its own address with the receipt's words.
 
 An account of the ledger is one item, or it holds for others and is a pot of them, and its record says which (`PanZk.Zkvm.FrozenVaultItems`). Of an account of private notes
 (`PanZk.Zkvm.ShieldedFlowFrozenExit`):
@@ -30,6 +30,8 @@ item itself. The vault does not count what it pays out of one account. This prog
 
 **Bearer rights** (Rights.handler) leave by a signature for the whole cell or by the proof of a note. The program counts the holder’s and the issuer’s units beside the issuer’s lamports.
 
+**A note in a partition market** leaves under its market-scoped nullifier. The public asset of the note circuit is the leg, and the key and outcome determine the lamports. Certification checks the vault pin and counts this share.
+
 What else has a record is refused: a program's account that was made in the ledger, whose address says nothing of whose it is; a token account; and an account under any other key, which holds for others.
 
 The proof of what is private is a slab proof that the verifier's program checks, as it does every spend. What is public is opened here: the state root to the account's record, its key, the notes' state, and then
@@ -49,6 +51,7 @@ set_option autoImplicit false
 /-! ## The program -/
 
 def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems, items), (opCertify, certify), (opAccount, account_), (opStep, step), (opBelow, below),
+  (opPartition, partition),
   (Rights.op, Rights.handler),
   (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut)]
 
