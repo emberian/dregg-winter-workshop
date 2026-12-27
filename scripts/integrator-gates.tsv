@@ -579,6 +579,7 @@ closed-world	path:dsig-v2/crates/crossing-counter-sbf	test:closed_world	-	sealed
 ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	-	light	-	--nocapture
 ssq-escape-item	path:dsig-v2/crates/crossing-counter-sbf	test:escape_item	-	-	light	-	--nocapture
 ssq-clean-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:clean_crossing	-	-	light	-	--nocapture
+ssq-public-shares	path:dsig-v2/crates/crossing-counter-sbf	test:escape_accounts	-	public_shares::	light	-	--nocapture
 slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:svm_pq_zk_verifier	-	-	light	-	--nocapture
 slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:sbpf_zk_settlement_cu	-	-	light	-	--nocapture
 ssq-crossing	dsig-solana-wire	lib	std	crossing::	light	-	-

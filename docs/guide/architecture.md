@@ -117,7 +117,8 @@ Solana opens an address with the rent of an account or more. To take out less th
 | A house | Use `--share house:FILE` on the house with the owner's `--signer-key` and `--to`. Only the house's free native balance leaves; cells (including escrows) stay behind. |
 | A contract with a bounty | Use `--share bounty` on the contract with the owner's `--signer-key` and `--to` to take its remaining lamports. |
 | A payment channel | The payee finalizes the last PayWord tick first with `--share payee:FILE` (including tick 0 with `finalize: true` in `FILE`), then the payer reclaims the remainder with `--share payer:FILE`. |
-| An escrow inside a house, a payment that an agent owes | no way out of a frozen vault yet: take it back into an account of a key while batches settle |
+| A payment that an agent's episode decided on | Use `--share agent:NUMBER` on the agent with `--to` set to the Solana address named in that `Way::Above` payment (no `--signer-key` needed). What the agent did not owe on Solana stays in the vault. |
+| An escrow inside a house, a contract without a bounty | no way out of a frozen vault yet: take it back into an account of a key while batches settle |
 | What is in an account that a program made in the ledger | none is possible in general: only the program's code says who has what in it, and no program runs in a frozen vault |
 | The reserves of a public constant-product pool | none is possible: no record says whose they are |
 

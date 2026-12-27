@@ -340,3 +340,115 @@ fn payword_zero_finalization_releases_full_balance_to_payer() {
     leaves(&mut n, full_back, &refund, other_root, &proof(&other, 168), &a);
     assert_eq!(n.lamports(&TO), HELD);
 }
+
+fn issue_unsigned(n: &mut Net, vault: Address, root: [u8; 32], share: Share, opening: &[u8]) -> Result<Address, Option<u32>> {
+    let payer = n.payer.pubkey();
+    n.salt += 1;
+    let salt = n.salt;
+    let receipt = Address::find_program_address(&[ACCOUNT_SEED, payer.as_ref(), &salt.to_le_bytes()], &PROGRAM).0;
+    let taken = address(item::SHARE_SEED, &vault, &root, &share.id(&H).unwrap());
+    let count = address(item::COUNT_SEED, &vault, &root, bytes(&share.holding));
+    let buf = Address::find_program_address(&[item::BUFFER_SEED, payer.as_ref(), &salt.to_le_bytes()], &PROGRAM).0;
+    let a = vec![signer(payer), rw(buf), ro(SYSTEM)];
+    let len = opening.len() as u32;
+    for (i, part) in opening.chunks(900).enumerate() {
+        n.send(vec![], PROGRAM, a.clone(), item::buffer_data(salt, len, (i * 900) as u32, part), &[]).unwrap();
+    }
+    let accounts = vec![signer(payer), rw(receipt), ro(SYSTEM), ro(buf), ro(SYSTEM), rw(taken), rw(count)];
+    let result = n.send(vec![], PROGRAM, accounts, share.data(salt, vault.as_array(), &root, INBOX, &pins(), &item::buffered(len)), &[]);
+    n.send(vec![], PROGRAM, a, item::buffer_data(salt, 0, 0, &[]), &[]).unwrap();
+    result.map(|units| {
+        println!("public share {}: {units} units", share.op);
+        receipt
+    })
+}
+
+#[test]
+fn agent_episode_above_payments_leave_only_to_named_recipient() {
+    let to1 = TO;
+    let to2 = Address::new_from_array([0xC2; 32]);
+    let pad50 = |addr: &[u8; 32]| {
+        let mut k = [0u8; 50];
+        k[..32].copy_from_slice(addr);
+        k
+    };
+    let terms = le(&[10, 100_000, 5_000_000, 100, 0, 8, 4, 50, 20, 0, 0, 0]);
+    let mut agent = Vec::new();
+    // 1. mind = Reflex([Rule { tag: Some(7), odds: 256, times: 1, does: [Send(Lit, Lit), Soon(...), PayVec(Sender, [(9, Word(0))])] }])
+    agent.extend(le(&[0, 1, 1, 7, 256, 1, 3]));
+    agent.extend(le(&[1, 1])); agent.extend(pad50(to1.as_array())); agent.extend(le(&[0, 1]));
+    agent.extend(le(&[5, 42, 0])); agent.extend([3u8; 50]); agent.extend([4u8; 32]); agent.extend(le(&[1, 9])); agent.extend([5u8; 32]); agent.extend([6u8; 32]);
+    agent.extend(le(&[7, 0, 1, 9, 1, 0]));
+    // 2. memory = [11, 22], 3. episode = 3
+    agent.extend(le(&[2, 11, 22, 3]));
+    // 4. inbox = [Letter { sender, words: [99], fee: 500 }]
+    agent.extend(le(&[1])); agent.extend([8u8; 50]); agent.extend(le(&[1, 99, 500]));
+    // 5. cut = Some(Cut { slot: 12, letters: [Letter { sender, words: [], fee: 100 }], woke: true, reward: 50, budget: 1000, places: 4, asset_spent: [(7, 1)], asset_budgets: [(7, 9)], asset_places: 2 })
+    agent.extend(le(&[1, 12, 1])); agent.extend([9u8; 50]); agent.extend(le(&[0, 100, 1, 50, 1000, 4, 1, 7, 1, 1, 7, 9, 2]));
+    // 6-8. treasury = 1_000_000, epoch = 1, spent = 2_000; 9. wake_at = Some(77)
+    agent.extend(le(&[1_000_000, 1, 2_000, 1, 77]));
+    // 10. dues = [0: Here(100), 1: Above(to1, 1_500_000), 2: Letter([5,6], 200), 3: Call(Ask{3,0}, 300), 4: Above(to2, 2_000_000)]
+    agent.extend(le(&[5]));
+    agent.extend(pad50(&[11; 32])); agent.extend(le(&[100, 0, 500]));
+    agent.extend(pad50(to1.as_array())); agent.extend(le(&[1_500_000, 1, 500]));
+    agent.extend(pad50(&[12; 32])); agent.extend(le(&[200, 2, 2, 5, 6, 500]));
+    agent.extend([13u8; 50]); agent.extend(le(&[300, 3, 3, 0, 500]));
+    agent.extend(pad50(to2.as_array())); agent.extend(le(&[2_000_000, 1, 500]));
+    // 11. next = Some((mind, 999)), 12. asset_vaults = [(7, 50, 10)], 13. asset_dues = [AssetDue { to, deltas: [(7, 5)], last: 600 }]
+    agent.extend(le(&[1])); agent.extend([14u8; 50]); agent.extend(le(&[999, 1, 7, 50, 10, 1]));
+    agent.extend([15u8; 50]); agent.extend(le(&[1, 7, 5, 600]));
+
+    let key = short(digest50_framed(b"solana-squared.vk.agent/v1", &[&terms]));
+    let cm = short(digest50_framed(b"solana-squared.agent/v1", &[&agent]));
+    let mut record = keyed(key, 5, cm);
+    let mut n = Net::frozen(&[record]);
+    record[2][1] += 1;
+    let (other_root, other) = state_of(&[record]);
+    let proof = |o: &[u8], t: &[u8], a: &[u8]| [o.to_vec(), public::agent_body(t, a)].concat();
+    let (vault, root) = (n.vault, n.root);
+    let body = proof(&n.opened[0], &terms, &agent);
+    let req = |idx: u64, to: Address, amount: u64| Share { op: public::AGENT, holding: KEY, selector: *bytes(&[idx, 0, 0, 0]), to: to.to_bytes(), amount };
+
+    assert_eq!(issue_unsigned(&mut n, vault, root, req(0, Address::new_from_array([11; 32]), 100), &body), Err(Some(1512)));
+    assert_eq!(issue_unsigned(&mut n, vault, root, req(2, Address::new_from_array([12; 32]), 200), &body), Err(Some(1512)));
+    assert_eq!(issue_unsigned(&mut n, vault, root, req(3, Address::new_from_array([13; 32]), 300), &body), Err(Some(1512)));
+    assert_eq!(issue_unsigned(&mut n, vault, root, req(5, to1, 100), &body), Err(Some(1510)));
+    assert_eq!(issue_unsigned(&mut n, vault, root, req(1, EVE, 1_500_000), &body), Err(Some(1513)));
+    let mut bad_terms = terms.clone();
+    bad_terms[0] ^= 1;
+    let bad_terms_body = proof(&n.opened[0], &bad_terms, &agent);
+    assert_eq!(issue_unsigned(&mut n, vault, root, req(1, to1, 1_500_000), &bad_terms_body), Err(Some(1501)));
+    let mut bad_agent = agent.clone();
+    *bad_agent.last_mut().unwrap() ^= 1;
+    let bad_agent_body = proof(&n.opened[0], &terms, &bad_agent);
+    assert_eq!(issue_unsigned(&mut n, vault, root, req(1, to1, 1_500_000), &bad_agent_body), Err(Some(1502)));
+
+    let s1 = req(1, to1, 1_500_000);
+    let s2 = req(4, to2, 2_000_000);
+    let check_leaves = |n: &mut Net, share: Share| {
+        let id = share.id(&H).unwrap();
+        let to = Address::new_from_array(share.to);
+        let count = address(item::COUNT_SEED, &vault, &root, bytes(&share.holding));
+        let before = n.data(&count);
+        let used = if before.is_empty() { 0 } else { u64::from_le_bytes(before[8..16].try_into().unwrap()) };
+        let elsewhere = issue_unsigned(n, Address::new_from_array([33; 32]), root, share, &body).unwrap();
+        assert_eq!(n.escape(elsewhere, &id, &to), Err(Some(711)));
+        let stale = issue_unsigned(n, vault, other_root, share, &proof(&other[0], &terms, &agent)).unwrap();
+        assert_eq!(n.escape(stale, &id, &to), Err(Some(713)));
+        assert_eq!(issue_unsigned(n, vault, root, Share { amount: share.amount + 1, ..share }, &body), Err(Some(1413)));
+        assert_eq!(n.data(&count), before);
+        let lost = issue_unsigned(n, vault, root, share, &body).unwrap();
+        n.close(lost);
+        let at = issue_unsigned(n, vault, root, share, &body).unwrap();
+        assert_eq!(&n.data(&count)[8..], &(used + share.amount).to_le_bytes());
+        n.pays(at, &id, &to, share.amount);
+        n.close(at);
+        let again = issue_unsigned(n, vault, root, share, &body).unwrap();
+        assert_eq!(n.escape(again, &id, &to), Err(Some(22)));
+        assert_eq!(&n.data(&count)[8..], &(used + share.amount).to_le_bytes());
+    };
+    check_leaves(&mut n, s1);
+    check_leaves(&mut n, s2);
+    assert_eq!(n.lamports(&to1), 1_500_000);
+    assert_eq!(n.lamports(&to2), 2_000_000);
+}

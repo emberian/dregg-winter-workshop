@@ -10,6 +10,7 @@ pub const BASKET: u8 = 24;
 pub const HOUSE: u8 = 25;
 pub const BOUNTY: u8 = 26;
 pub const CHANNEL: u8 = 27;
+pub const AGENT: u8 = 31;
 pub const BOOK_BLOCKS: usize = 18;
 
 #[derive(Clone, Copy)]
@@ -25,6 +26,7 @@ impl Share {
     pub fn id(&self, h: &impl Keccak256Oracle) -> Option<Digest> {
         match self.op {
             HOUSE | BOUNTY => Some(super::account_id(h, &self.holding)),
+            AGENT => Some(h.keccak256_slices(&[b"SSQEAGNT", bytes(&self.holding), &self.selector[..8]])),
             CHANNEL => Some(h.keccak256_slices(&[b"SSQECHAN", bytes(&self.holding), &self.selector[..8]])),
             BASKET => Some(h.keccak256_slices(&[b"SSQEBASK", bytes(&self.holding), &self.selector])),
             RANGE => Some(h.keccak256_slices(&[b"SSQERANG", bytes(&self.holding), &self.selector[..8]])),
@@ -98,4 +100,10 @@ pub fn channel_body(payer: &Digest, payee: &Digest, terms: Dg, root: &Digest, se
         b.extend(word);
     }
     b
+}
+
+/// Terms and full canonical `Agent::to_bytes()` after the holding account opening.
+#[cfg(feature = "std")]
+pub fn agent_body(terms: &[u8], agent: &[u8]) -> Vec<u8> {
+    [&(terms.len() as u32).to_le_bytes()[..], terms, agent].concat()
 }

@@ -28,6 +28,19 @@ fn maker(state: &DeskState, listing: &crate::markets::Listing, j: usize) -> Opti
 
 /// Only the account's own shares. The program reopens the two records, the ring and the state.
 pub(crate) fn describe(env: &crate::book::Env, state: &DeskState, key: &Root, proof: &mut Value) {
+    if let Some(a) = state.agents.get(key) {
+        let body = public_share::agent_body(&a.terms.to_bytes(), &a.agent.to_bytes());
+        let body_hex = hex::encode(body);
+        for (j, d) in a.agent.dues.iter().enumerate() {
+            if matches!(d.way, panzk_zkvm::solana_squared::agent::Way::Above) && d.lamports > 0 {
+                proof["escape"]["shares"][format!("agent:{j}")] = json!({
+                    "lamports": d.lamports.to_string(),
+                    "to": hex::encode(&d.to[..32]),
+                    "body_hex": body_hex,
+                });
+            }
+        }
+    }
     if let Some((t, _)) = state.contracts.get(key) {
         let b = public_share::bounty_body([t.floor.unit, t.floor.count, t.reward, t.number], &t.genesis, &t.admits, &t.ratchets);
         proof["escape"]["shares"]["bounty"] = json!({"lamports": proof["lamports"], "body_hex": hex::encode(b)});
@@ -60,6 +73,11 @@ fn select(which: &str) -> Result<(u8, [u8; 32]), String> {
         _ if which == "bounty" => return Ok((public_share::BOUNTY, selector)),
         _ => {}
     }
+    if let Some(value) = which.strip_prefix("agent:") {
+        let idx = value.parse::<u64>().map_err(|_| "expected agent:<number>")?;
+        selector[..8].copy_from_slice(&idx.to_le_bytes());
+        return Ok((public_share::AGENT, selector));
+    }
     if let Some(value) = which.strip_prefix("basket:") {
         return Ok((public_share::BASKET, decode_hex_exact("basket deposit", value)?));
     }
@@ -75,7 +93,7 @@ fn select(which: &str) -> Result<(u8, [u8; 32]), String> {
 
 pub(super) fn take(by: &Payer, address: Pubkey, to: Pubkey, signer: Option<&Path>, which: &str, from: Option<String>, kept: Option<&Path>) -> Result<(), String> {
     let (op, selector) = select(which)?;
-    let signer = signer.ok_or("--signer-key")?;
+    let key = if op == public_share::AGENT { None } else { Some(solana_keypair::Keypair::new_from_array(load_ed25519_signing_key(signer.ok_or("--signer-key")?)?.to_bytes())) };
     let (m, l1) = by.open()?;
     let m = asked_at(m, from);
     if m.custody.is_none() {
@@ -103,10 +121,17 @@ pub(super) fn take(by: &Payer, address: Pubkey, to: Pubkey, signer: Option<&Path
     }
     let mut opening = opening.split_off(1);
     opening.extend(body);
-    let key = solana_keypair::Keypair::new_from_array(load_ed25519_signing_key(signer)?.to_bytes());
+    if op == public_share::AGENT {
+        if let Some(want) = entry["to"].as_str() {
+            let want: [u8; 32] = decode_hex_exact("agent recipient", want)?;
+            if want != to.to_bytes() {
+                return Err(format!("payment {which} goes only to {}", Pubkey::new_from_array(want)));
+            }
+        }
+    }
     if amount > 0 { has_room(&l1, &to.to_bytes(), amount)?; }
     let share = Share { op, holding: key_of(&at), selector, amount, to: to.to_bytes() };
-    let units = l1.escape_share(&m, &share, &opening, &key)?;
+    let units = l1.escape_share(&m, &share, &opening, key.as_ref())?;
     println!("{amount} lamports from {which} of {address} went to {to} ({units} units)");
     Ok(())
 }
