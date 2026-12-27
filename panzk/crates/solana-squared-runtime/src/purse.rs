@@ -114,5 +114,8 @@ mod tests {
         assert!(p.batch(60, true) && !p.batch(99, false) && p.batch(100, false) && !p.batch(199, false));
         assert_eq!(p.left(5_000), (2, 0), "it is never more than full");
         assert!(Purse::full(terms(0, 100)).is_err());
+        // Fees that the batch draws pay its settler as an item for them does.
+        let p = Purse::full(PurseToml { settle_lamports: 500, ..terms(1, 1) }).unwrap();
+        assert!(p.pays(&[], 500) && !p.pays(&[], 499));
     }
 }

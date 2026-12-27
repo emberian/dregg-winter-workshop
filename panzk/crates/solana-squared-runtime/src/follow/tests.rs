@@ -788,3 +788,48 @@ fn a_follower_is_not_ready_when_frozen_state_differs() {
     assert!(guard.behind().is_none());
     assert_eq!(guard.status()["state_hex"].as_str().unwrap(), hex::encode(&frozen2.state));
 }
+
+/// A ledger inside that is whole and is not the one whose root the account has is another batch's.
+#[test]
+fn a_ledger_inside_is_taken_by_the_root_that_its_account_has() {
+    use panzk_zkvm::solana_squared::{Account, VkAccount, step::wide};
+    let w = World::new(&[]);
+    let code = Code { tree: [0x42; 4] };
+    let (at, inner): (Root, Root) = ([0x15, 2, 3, 4], [0x35, 8, 9, 10]);
+    let of = |vk, commitment: Root| Account::Vk(VkAccount { vk, floor: None, commitment: wide(&commitment), nonce: 1, port: vec![] });
+    let kept = |n: u64| below::Kept { batches: 1, ledger: Ledger::genesis(vec![(inner, of(wide(&[0x45; 4]), [n; 4]))], &[]).unwrap(), below: BTreeMap::new() };
+    let (ours, other) = (kept(1), kept(2));
+    let around = |k: &below::Kept| Ledger::genesis(vec![(at, of(code.digest(), k.ledger.root()))], &[]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Follower::open(dir.path(), w.m.clone(), &["http://127.0.0.1:1".into()]).unwrap();
+    f.below_code = Some(code);
+    f.at.ledger = around(&ours);
+    let told = |k: &below::Kept| {
+        let view = BTreeMap::from([(at, Arc::new(k.clone()))]);
+        below::Kept::find(&around(k), &view, &f.of, &code, &[at]).unwrap().json(&code)
+    };
+    let (ours, other) = (told(&ours), told(&other));
+    below::of_told(&other).unwrap();
+    assert!(f.take_below(at, other).unwrap_err().contains("another batch"));
+    assert!(f.below.is_empty());
+    assert!(f.take_below(at, ours).unwrap());
+}
+
+/// The file to leave with is not written while the notes' history is missing.
+#[test]
+fn the_end_waits_for_the_history_of_the_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions { pool: true, tickets: 0, max_seqs: 2, max_rounds: 1, ticket_bits: 1, provers: 0, ..KeygenOptions::new(dir.path().join("net")) };
+    let m = generate_cluster_configs(&o).unwrap().manifest;
+    let at = dir.path().join("follower");
+    let mut f = Follower::open(&at, m, &["http://127.0.0.1:1".into()]).unwrap();
+    f.at.next = 1;
+    let written = || at.join(crate::exit_file::NAME).exists();
+    assert!(f.pool.is_some() && f.notes.told(1, [0; 3]).is_none());
+    f.end().unwrap();
+    assert_eq!((f.ended, written()), (false, false));
+    // The same ledger without private notes has nothing to wait for.
+    f.pool = None;
+    f.end().unwrap();
+    assert_eq!((f.ended, written()), (true, true));
+}

@@ -762,6 +762,25 @@ mod tests {
         stolen.to = Pubkey::new_from_array(attacker).to_string();
         assert!(execute_bundle(m, &l, &stolen, None, &[]).is_err());
 
+        // A bundle of another vault, and a note whose header names another vault, state or recipient than the bundle.
+        let other = FrozenEscapeBundle { vault_hex: hex::encode([1; 32]), ..bundle.clone() };
+        assert!(execute_bundle(m, &l, &other, None, &[]).unwrap_err().contains("signed for a different vault"));
+        let note_to = |vault: [u8; 32], root: [u8; 32], to: [u8; 32]| {
+            let head = [&[1][..], &vault, &root, &[0; 8], &[0; 136], &to, &1_000u64.to_le_bytes(), &[0x55; 32], &[0; 33]].concat();
+            let proof = ProvedSlabWire { proof_bytes_hex: String::new(), vk_digest_hex: hex::encode([0; 32]), statements_root_hex: hex::encode([0; 32]), batch_count: 1, security_tier: 1 };
+            let note = ProvedNoteEscape {
+                root_hex: hex::encode(root), nullifier_hex: hex::encode([0x55; 32]), mint_hex: None, decimals: 0, amount: 1_000, proof,
+                head_hex: hex::encode(head), body_hex: String::new(), items_hex: vec![],
+            };
+            execute_bundle(m, &l, &FrozenEscapeBundle { accounts: vec![], links: vec![], notes: vec![note], ..bundle.clone() }, None, &[]).unwrap_err()
+        };
+        let (vault, root) = (l.vault_address, *bytes(&ledger.root()));
+        for wrong in [note_to([1; 32], root, to), note_to(vault, [1; 32], to), note_to(vault, root, attacker)] {
+            assert!(wrong.contains("differs from bundle"), "{wrong}");
+        }
+        // With the bundle's own three it goes on, and has no proof.
+        assert!(!note_to(vault, root, to).contains("differs from bundle"));
+
         // X1 test: bundle with `bridged: None` on an account that holds USDC pays SOL and MUST return Err naming the unpaid tokens (both first AND second run!).
         let mut missing_bridged = FrozenEscapeBundle { links: vec![], ..bundle.clone() };
         missing_bridged.accounts[0].bridged = None;

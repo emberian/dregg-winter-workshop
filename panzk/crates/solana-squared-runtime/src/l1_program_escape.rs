@@ -575,7 +575,7 @@ mod tests {
         let (sol0_pre, tok0_pre) = (l.balance(&to0).unwrap(), tok_bal(&to0));
         let salt0: Root = [10, 0, 0, 0];
         let tx0 = direct_tx(&salt0, &prog_key, &to0, &USDC, DECIMALS, 10_000_000, 1_000_000);
-        let rcpt0 = put_stmt(0, &BoundLegStatement {
+        let stmt0 = BoundLegStatement {
             inst: l.vault_address,
             account: *bytes(&prog_key),
             vk: *bytes(&prog_vk),
@@ -587,23 +587,36 @@ mod tests {
             pay_sol: 10_000_000,
             asset,
             pay_tok: 1_000_000,
-        });
-        let r0 = l.escape_program(m, &ProgramEscapeLeg {
-            key: prog_key,
-            init: ProgramEscapeInit { opening: init.opening, names, terms, asset, bridged: init.bridged },
-            bound_receipt: rcpt0,
-            nonce: Some(0),
-            to: to0,
-            to_ata: Some(ata_of(&to0)),
-            l1_slot: slot,
-            tx_salt: salt0,
-            vk_path: None,
-            lock: false,
-            auth: ProgramHolderAuth::Direct,
-        }).unwrap();
+        };
+        // The first leg by the receipt at `from`, paid to `to`.
+        let leg0 = |from: Pubkey, to: Address| {
+            l.escape_program(m, &ProgramEscapeLeg {
+                key: prog_key,
+                init: ProgramEscapeInit { opening: init.opening, names, terms, asset, bridged: init.bridged },
+                bound_receipt: from,
+                nonce: Some(0),
+                to,
+                to_ata: Some(ata_of(&to)),
+                l1_slot: slot,
+                tx_salt: salt0,
+                vk_path: None,
+                lock: false,
+                auth: ProgramHolderAuth::Direct,
+            })
+        };
+        // A receipt of another vault, or of another account of this one.
+        for of in [BoundLegStatement { inst: [1; 32], ..stmt0 }, BoundLegStatement { account: *bytes(&ed_key), ..stmt0 }] {
+            assert!(leg0(put_stmt(9, &of), to0).unwrap_err().contains("names another vault or program account"));
+        }
+        let rcpt0 = put_stmt(0, &stmt0);
+        let r0 = leg0(rcpt0, to0).unwrap();
         assert_eq!((r0.nonce, r0.pay_sol, r0.pay_tok, r0.paid_sol, r0.paid_tok), (0, 10_000_000, 1_000_000, true, true));
         assert_eq!(l.balance(&to0).unwrap() - sol0_pre, 10_000_000);
         assert_eq!(tok_bal(&to0) - tok0_pre, 1_000_000);
+        // What is left of a leg is finished for whom it paid, and for nobody else.
+        assert!(leg0(rcpt0, [0xEE; 32]).unwrap_err().contains("already settled for another recipient"));
+        let again = leg0(rcpt0, to0).unwrap();
+        assert_eq!((again.pay_sol, again.paid_sol, again.paid_tok), (10_000_000, false, false));
 
         // --- Leg 1: Mode 1 (LedgerHolder Ed25519) with `lock: true` ---
         let to1: Address = [0xE1; 32];
