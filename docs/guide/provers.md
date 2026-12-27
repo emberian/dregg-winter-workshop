@@ -47,28 +47,50 @@ target/release/solana-squared prove-bench --room venues --threads 8
 target/release/solana-squared prove-bench --room venues --gpu
 ```
 
-It times a full batch, once for the committee and once for Solana, checks each proof, and sends nothing anywhere. `--profile` is the network's, which its `/status` names; the default is what `keygen` writes, `everyday80`.
+`prove-bench` times a full batch for the committee and for Solana. It checks
+both proofs and sends nothing anywhere. For an existing proof network, use
+`l1_proofs.room` and `profile` from [`GET /status`](http-api.md#status) as
+`--room` and `--profile`. The default profile is `everyday80`.
 
 A *room* fixes the shape of the proof. For a new proof network, `keygen` pins the
-`venues` key for a single batch. Use the room in `/status` when measuring an existing
-network. The venue room takes the same step as `open`, including 20 transactions,
-16 exits and 8 new accounts. It also checks one [public order per Mosaic
-venue](http-api.md#public-venue-transactions) and can leave up to 64 claims for
-Solana. All the step limits still apply. Send an order that does not fit with
-the others for the next batch. The benchmark fills the step and retains the
-claims of returned entries. The proof has the fixed room shape even when
-the step has no venue orders. At `everyday80` this full step produced
-282,696 bytes of proof words on 26 December 2026.
+`venues` key for a single batch. The `venues` room takes the same step as `open`,
+including 20 transactions, 16 exits and 8 new accounts. It also checks one
+[public order per Mosaic venue](http-api.md#public-venue-transactions) and can
+leave up to 64 claims for Solana. All the step limits still apply. If an order does
+not fit, send it in the next batch. The benchmark retains the claims of
+returned entries. Even a batch with no venue orders uses the `venues` proof
+shape on a network with that key.
 
-The following measurements are for the earlier `open` room at `everyday80`,
-on one core of a Ryzen AI 9 HX 370 held at 4 GHz on 24 December 2026.
+**Proof sizes at `everyday80`.** Compare the bytes under `for L1` with the
+row for your room. The `solana-squared-node` tests at `1f406d016` measured
+these proof sizes for full batches on `dregg-burst-5` on 27 December 2026 (UTC).
 
-| Room | Proof | Size | Proved in | Memory |
-|---|---|---|---|---|
-| `open` | for Solana | 243 KB | 0.86 s | 0.8 GB |
-| | for the committee | 709 KB | 1.7 s | 0.8 GB |
+| Room | Proof | Rounded size | Proof bytes |
+|---|---|---|---|
+| `open` | for Solana | 259 KB | 259,184 |
+| `venues` | for Solana | 283 KB | 283,432 |
 
-An empty batch takes as long as a full one. How much faster more cores make it was not measured on a quiet machine. The other rooms are `small`, `large`, `huge`, `queue`, `claims` and `span`: `prove-bench` times each. `docs/notes/proof-size.md` says where the bytes of their proofs go, at the profile `standard128`.
+The `open` measurement comes from
+[`prove::tests::the_guide_has_the_size_of_the_proof_that_a_network_asks_for`](https://github.com/emberian/dregg-winter-workshop/blob/1f406d016131c10ed2b847fcb0ee0606b9d55013/panzk/crates/solana-squared-node/src/prove.rs#L469-L477)
+and `venues` from
+[`prove::tests::mosaic_venues_benchmark_preserves_bounced_entries`](https://github.com/emberian/dregg-winter-workshop/blob/1f406d016131c10ed2b847fcb0ee0606b9d55013/panzk/crates/solana-squared-node/src/prove.rs#L454-L466).
+
+**Earlier measurements.** On 26 December 2026 the full `venues` proof at
+`everyday80` was 282,696 bytes. The timings and memory figures below are
+from 24 December 2026, for a full batch in that day's `open` room at
+`everyday80` on one core of a Ryzen AI 9 HX 370 held at 4 GHz.
+
+| Proof | Size | Proved in | Memory |
+|---|---|---|---|
+| for Solana | 243 KB | 0.86 s | 0.8 GB |
+| for the committee | 709 KB | 1.7 s | 0.8 GB |
+
+An empty batch takes as long as a full one. The speedup from using more
+cores was not measured on a quiet machine.
+
+`prove-bench` also times `small`, `large`, `huge`, `queue`, `claims` and
+`span`. For a breakdown of the bytes at `standard128`, see
+[Where a batch's proof goes](../notes/proof-size.md).
 
 ## What a prover can do wrong
 
