@@ -15,6 +15,15 @@ I = check.I
 
 
 class GateResults(unittest.TestCase):
+    def test_verdict_separates_carried_greens_from_pending_and_fresh_runs(self):
+        green = dict(status="green", commit="abc", secs=5, peak=20, line="lane\tcrate")
+        why = "skipped in b2, unchanged executable and tracked inputs (last run b1)"
+        carried = green | dict(skipped=why)
+        gates = {"a": carried, "b": carried | dict(queued={"tree": "new"}), "c": green}
+        summary, detail = I.render({"worker": (I.S | dict(gates=gates), {}, 1, 1)})
+        self.assertIn("latest decision: 1.", summary)
+        self.assertEqual([line.split("\t")[-1] for line in detail.splitlines()], ["decision", why, "queued", "-"])
+
     def test_journey_needs_the_verifier_as_well_as_the_vault(self):
         sbf = {"SOLANA_SQUARED_SBF_SO": {"status": "green"}, "DSIG_SOLANA_SBF_SO": {"status": "red"}}
         with patch.object(I, "S", {"sbf": sbf}):

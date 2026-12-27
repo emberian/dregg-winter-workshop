@@ -2332,6 +2332,8 @@ def batch_of(c, wide, asked, alone):
             with LOCK:
                 old["commit"], old["seq"], old["older"] = c, seq, g["older"]
                 if old["status"] == "green":
+                    inputs = "command and tracked trees" if g.get("cmd") else "executable and tracked inputs"
+                    old["skipped"] = f"skipped in {bid}, unchanged {inputs} (last run {old.get('batch', '?')})"
                     vouch(old, g, c, seq)
     slow = [g for g in run if (not LIGHT_PART or g["target"] == "browser" or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
     asks = [g for g in run if g.get("request")]
@@ -2933,6 +2935,8 @@ def render(states):
     for x in g.values():
         cnt[x["status"]] = cnt.get(x["status"], 0) + 1
     o.append(f"Gates: {len(g)}; " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; {sum(1 for x in g.values() if x.get('queued'))} waiting in the slow loops.")
+    skipped = {k: x["skipped"] for k, x in g.items() if x.get("skipped") and x["status"] == "green" and not x.get("queued")}
+    o.append(f"Gates skipped on unchanged inputs at their latest decision: {len(skipped)}. Reasons and last runs in verdict-detail.txt.")
     ages = sorted((time.time() - x["sure"][1]) / 60 for x in g.values() if x["status"] == "green" and x.get("sure"))
     o.append(f"Of the green ones {len(ages)} are known to be green with the artifacts of their own commit" + (f", half of them seen so in the last {ages[len(ages) // 2]:.0f} minutes, nine in ten in {ages[len(ages) * 9 // 10]:.0f}" if ages else "")
              + f"; {cnt.get('green', 0) - len(ages)} are green so far in part on older ones, until the emission of a commit they ran at is here.")
@@ -2990,9 +2994,10 @@ def render(states):
         n = repo_git("rev-list", "--count", f"{old['commit']}..{tip}").strip() if tip and old.get("commit") else ""
         o.insert(1, f"The oldest result that is not green is {(time.time() - old['ranat']) / 60:.0f} minutes old and {n or '?'} commits behind main: {old['status']}, {' '.join(f for f in old['line'].split(chr(9))[:5] if f != '-')[:120]}"
                  + f", on {old['host']}{', waiting in its slow loop' if old.get('queued') else ''}. {sum(time.time() - x.get('ranat', 0) > 3600 for x in red)} of {len(red)} are older than an hour.")
-    det = ["status\tcommit\tran on older\tsecs\tpeak MiB\tslow\thost\tgate"]
-    for x in sorted(g.values(), key=lambda x: -x["secs"]):
-        det.append(f"{x['status']}\t{str(x['commit'])[:9]}\t{x.get('older') or '-'}\t{x['secs']}\t{x['peak']}\t{'slow' if x.get('slow') else ''}\t{x['host']}\t" + " ".join(x["line"].split("\t")))
+    det = ["status\tcommit\tran on older\tsecs\tpeak MiB\tslow\thost\tgate\tdecision"]
+    for k, x in sorted(g.items(), key=lambda pair: -pair[1]["secs"]):
+        decision = "queued" if x.get("queued") else skipped.get(k, "-")
+        det.append(f"{x['status']}\t{str(x['commit'])[:9]}\t{x.get('older') or '-'}\t{x['secs']}\t{x['peak']}\t{'slow' if x.get('slow') else ''}\t{x['host']}\t" + " ".join(x["line"].split("\t")) + "\t" + decision)
     return "\n".join(o) + "\n", "\n".join(det) + "\n"
 
 
