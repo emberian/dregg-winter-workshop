@@ -2,7 +2,8 @@
 //! The slab verifier as a Solana program, which the Pool5 program calls for the receipt of a checked proof.
 //!
 //! * A key is an account: a Lean `WPRG` circuit, or a Lean `SLBC` circuit with its `SLIR` lowering, which is checked before the key
-//!   is sealed under its digest (`OP_INIT_VK`, `OP_WRITE_VK`, `OP_FREEZE_VK`; its writer closes it with `OP_CLOSE_VK`).
+//!   is sealed under its digest (`OP_INIT_VK`, `OP_WRITE_VK`, `OP_FREEZE_VK`; its writer has the rent of a circuit's
+//!   source back with `OP_SLIM_VK`, and closes it with `OP_CLOSE_VK` unless `OP_KEEP_VK` gave that up).
 //! * A proof is checked in a stage, an account of its writer's (`OP_INIT_STAGE`, `OP_WRITE_STAGE`, `OP_FREEZE_STAGE`), by as many
 //!   `OP_VERIFY_CRANK` calls as it takes. A circuit above `2^9` words or rows keeps its `eq` tables in a tail of the stage.
 //! * `OP_FINALIZE_EPHEMERAL_CLOSE` returns the receipt of a checked stage and refunds the stage; `OP_CLOSE_STAGE` gives one up.
@@ -16,7 +17,7 @@ use pinocchio::{
 
 use crate::keccak::{Digest, SolKeccak256};
 use crate::slab::{Crank, validate_proof_prefix, verify_crank};
-use crate::slbc::{FREEZE_SLBC_TERM_CHUNK, SLBC_MAGIC, SlbcFreeze, slbc_freeze_step};
+use crate::slbc::{FREEZE_SLBC_TERM_CHUNK, SLBC_MAGIC, SlbcFreeze, drop_source, slbc_freeze_step};
 use crate::wire::*;
 use crate::wprg::{ShoutSpec, VkView, WprgView};
 
@@ -354,6 +355,31 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 }
             }
             close_and_refund(stage, writer)
+        }
+
+        // OP_SLIM_VK: data = []
+        // accounts = [writer (signer, mut, rent recipient), vk_pda (mut)]
+        // The digest is of the whole payload, and a frozen key takes no bytes: what is left is what that payload said.
+        (OP_SLIM_VK, [writer, vk]) if data.is_empty() => {
+            if !writer.is_signer() || !vk.owned_by(id) || vk.data_len() < VK_HEADER_BYTES {
+                return Err(STATE);
+            }
+            let len = {
+                let mut v = vk.try_borrow_mut()?;
+                if &v[0..8] != VK_MAGIC || &v[VK_WRITER..VK_DIGEST] != writer.address().as_ref() || v[VK_PHASE] != PHASE_FROZEN {
+                    return Err(STATE);
+                }
+                let end = VK_HEADER_BYTES + rd_u32(&v, VK_TOTAL_LEN) as usize;
+                let left = drop_source(v.get_mut(VK_HEADER_BYTES..end).ok_or(STATE)?).ok_or(BAD)?;
+                wr_u32(&mut v, VK_TOTAL_LEN, left as u32);
+                wr_u32(&mut v, VK_WRITTEN, left as u32);
+                VK_HEADER_BYTES + left
+            };
+            vk.resize(len)?;
+            let keep = Rent::get()?.try_minimum_balance(len)?;
+            let refund = vk.lamports().saturating_sub(keep);
+            vk.set_lamports(vk.lamports() - refund);
+            credit(writer, refund)
         }
 
         (op, accounts) => key_account(id, accounts, op, data, admitted),

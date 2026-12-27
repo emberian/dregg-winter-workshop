@@ -145,7 +145,7 @@ fn seal_vk(head: &mut [u8], payload: &[u8]) {
     head[VK_PHASE] = PHASE_FROZEN;
 }
 
-/// The instructions on the account of a key: `OP_INIT_VK`, `OP_WRITE_VK`, `OP_FREEZE_VK` and `OP_CLOSE_VK`. A key written whole is sealed
+/// The instructions on the account of a key: `OP_INIT_VK`, `OP_WRITE_VK`, `OP_FREEZE_VK`, `OP_KEEP_VK` and `OP_CLOSE_VK`. A key written whole is sealed
 /// under the digest of its bytes once `admitted(head, payload)` is true; false is that it goes on in another call, by what it left in
 /// the head.
 pub fn key(
@@ -257,9 +257,25 @@ pub fn key(
             Ok(())
         }
 
+        // OP_KEEP_VK: data = []
+        // accounts = [writer (signer), vk_pda (mut)]
+        // From here on its writer is its own address, for which only this program could sign and never does: nobody closes it.
+        (OP_KEEP_VK, [writer, vk]) if data.is_empty() => {
+            if !writer.is_signer() || !vk.owned_by(id) || vk.data_len() < VK_HEADER_BYTES {
+                return Err(STATE);
+            }
+            let own = vk.address().clone();
+            let mut v = vk.try_borrow_mut()?;
+            if &v[0..8] != VK_MAGIC || &v[VK_WRITER..VK_DIGEST] != writer.address().as_ref() || v[VK_PHASE] != PHASE_FROZEN {
+                return Err(STATE);
+            }
+            v[VK_WRITER..VK_DIGEST].copy_from_slice(own.as_ref());
+            Ok(())
+        }
+
         // OP_CLOSE_VK: data = []
         // accounts = [writer (signer, mut, rent recipient), vk_pda (mut)]
-        // In any phase: aborts an upload or retires a frozen VK. No account links to a VK
+        // In any phase: aborts an upload or retires a frozen VK that is not kept. No account links to a VK
         // address; stages and pins re-check its digest (see `OP_CLOSE_VK`).
         (OP_CLOSE_VK, [writer, vk]) if data.is_empty() => {
             if !writer.is_signer() {

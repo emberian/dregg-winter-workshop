@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A network opened as on a cluster, on an L1 in this process. It needs `solana_squared_sbf.so`, `dsig_solana_sbf.so` and the artifacts of `scripts/emit-all panzk/solana-squared-l1`.
 
+use dsig_solana_wire::wire;
+use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};
+
 use super::*;
 use crate::cli::{KeygenOptions, generate_cluster_configs};
 use crate::config::L1ExecutionKind;
@@ -21,7 +24,7 @@ fn a_network_costs_what_its_bill_says() {
     let key = |k: &str| Arc::new(load_solana_keypair(dir.join("keys").join(k)).unwrap());
     let rpc = Arc::new(LiteSvmRpc::new(&m.program_id().unwrap(), &so("SOLANA_SQUARED_SBF_SO")).unwrap());
     let l1 = InMemoryLiteSvmL1::new(rpc.clone(), &m, Some(key("payer.key")), Some(key("operator.key"))).unwrap();
-    let bill = || Bill::of(&l1, &m, &dir, 0, 7_000_000).unwrap();
+    let bill = || Bill::of(&l1, &m, &dir, None, 0, 7_000_000).unwrap();
 
     // A program that is not there costs the rent of its two accounts, and one that is there nothing.
     let verifier = so("DSIG_SOLANA_SBF_SO");
@@ -36,11 +39,11 @@ fn a_network_costs_what_its_bill_says() {
     println!("{first}");
     let payer = key("payer.key").pubkey().to_bytes();
     rpc.airdrop(&funder.pubkey().to_bytes(), first.lacks().unwrap() - 1).unwrap();
-    let e = open(&l1, &m, &dir, &funder, 0, 7_000_000).unwrap_err();
+    let e = open(&l1, &m, &dir, &funder, None, false, 0, 7_000_000).unwrap_err();
     assert!(e.contains("nobody was paid"), "{e}");
     assert_eq!(l1.balance(&payer).unwrap(), 0);
     rpc.airdrop(&funder.pubkey().to_bytes(), 1).unwrap();
-    open(&l1, &m, &dir, &funder, 0, 7_000_000).unwrap();
+    open(&l1, &m, &dir, &funder, None, false, 0, 7_000_000).unwrap();
     assert!(l1.balance(&payer).unwrap() >= l1.needs_to_settle(&m.execution).unwrap(), "sealing took what settling needs");
 
     // What is sealed is there, so it is on no bill any more, and what is left to fill up is what the opening took of the purses.
@@ -49,4 +52,70 @@ fn a_network_costs_what_its_bill_says() {
     let sealed = |b: &Bill| b.purses.iter().flat_map(|p| &p.parts).filter(|p| p.what.contains("sealed")).map(|p| p.lamports).sum::<u64>();
     assert!(sealed(&first) > 0 && sealed(&after) == 0);
     assert!(after.lacks().unwrap() < 1_000_000_000, "{}", after.lacks().unwrap());
+}
+
+/// A second network of the same programs and sealer finds what the first one's sealer sealed: it is on no bill of its own, nobody can take it away, and who sealed some other bytes at an address where a
+/// circuit is looked for has made nothing that a network would go by.
+#[test]
+fn a_second_network_goes_by_what_the_first_one_sealed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sealer, funder) = (Arc::new(Keypair::new()), Keypair::new());
+    let made = |name: &str, sealer: &Pubkey, like: Option<&NetworkManifest>| {
+        let dir = tmp.path().join(name);
+        let id = |f: fn(&NetworkManifest) -> [u8; 32]| like.map(f);
+        let o = KeygenOptions {
+            max_seqs: 2, max_rounds: 1, ticket_bits: 1, execution: L1ExecutionKind::in_room("open"), custody: false, sealer: Some(sealer.to_bytes()),
+            program_id: id(|m| m.program_id().unwrap()), exit_verifier: id(|m| decode_hex_exact("", &m.genesis_pool.as_ref().unwrap().exit_verifier_hex).unwrap()),
+            ..KeygenOptions::new(dir.clone())
+        };
+        (generate_cluster_configs(&o).unwrap().manifest, dir)
+    };
+    let (a, of_a) = made("a", &sealer.pubkey(), None);
+    let verifier = decode_hex_exact("", &a.genesis_pool.as_ref().unwrap().exit_verifier_hex).unwrap();
+    let rpc = Arc::new(LiteSvmRpc::new(&a.program_id().unwrap(), &so("SOLANA_SQUARED_SBF_SO")).unwrap());
+    rpc.add_program(&verifier, &so("DSIG_SOLANA_SBF_SO")).unwrap();
+    rpc.airdrop(&funder.pubkey().to_bytes(), 40_000_000_000_000).unwrap();
+    let client = |m: &NetworkManifest, dir: &Path| {
+        let key = |k: &str| Some(Arc::new(load_solana_keypair(dir.join("keys").join(k)).unwrap()));
+        InMemoryLiteSvmL1::new(rpc.clone(), m, key("payer.key"), key("operator.key")).unwrap()
+    };
+    let sealed = |b: &Bill| b.purses.iter().flat_map(|p| &p.parts).filter(|p| p.what.contains("sealed")).map(|p| p.lamports).sum::<u64>();
+
+    let l = client(&a, &of_a);
+    let first = Bill::of(&l, &a, &of_a, Some(&sealer), 0, 0).unwrap();
+    println!("{first}");
+    open(&l, &a, &of_a, &funder, Some(sealer.clone()), true, 0, 0).unwrap();
+    let left = l.balance(&sealer.pubkey().to_bytes()).unwrap();
+
+    let (b, of_b) = made("b", &sealer.pubkey(), Some(&a));
+    let l = client(&b, &of_b);
+    let second = Bill::of(&l, &b, &of_b, None, 0, 0).unwrap();
+    println!("{second}");
+    assert!(sealed(&first) > 0 && sealed(&second) == 0);
+    assert_eq!((second.sealed.len(), second.sealed.iter().filter(|s| s.2.is_some()).count()), (3, 0), "all there, and closed by nobody");
+    open(&l, &b, &of_b, &funder, None, false, 0, 0).unwrap();
+    assert_eq!(l.balance(&sealer.pubkey().to_bytes()).unwrap(), left, "the sealer paid nothing for the second");
+    let close = |at: Pubkey, k: &Arc<Keypair>, l: &InMemoryLiteSvmL1| {
+        let ix = Instruction { program_id: Pubkey::new_from_array(verifier), accounts: vec![AccountMeta::new(k.pubkey(), true), AccountMeta::new(at, false)], data: vec![wire::OP_CLOSE_VK] };
+        l.send(&[ix], &[k], UNITS)
+    };
+    close(second.sealed[0].1, &sealer, &l).unwrap_err();
+
+    // Somebody froze the circuit of a clearing at the address where one looks for that of a spend.
+    let liar = Arc::new(Keypair::new());
+    rpc.airdrop(&liar.pubkey().to_bytes(), 1_000_000_000_000).unwrap();
+    let (c, of_c) = made("c", &liar.pubkey(), Some(&a));
+    let theirs = VaultClient::new(rpc.clone(), &c, Some(liar.clone()), None).unwrap();
+    let (spend, clear) = (l1_spend_key(), l1_clear_key());
+    assert!(theirs.seal_circuit(&verifier, clear.0, &spend.1).unwrap_err().contains("another digest"));
+    let at = Pubkey::find_program_address(&[wire::VK_SEED, liar.pubkey().as_ref(), &spend.1], &Pubkey::new_from_array(verifier)).0;
+    assert_eq!(theirs.account(&at).unwrap().unwrap().data[wire::VK_PHASE], wire::PHASE_FROZEN);
+    let l = client(&c, &of_c);
+    assert!(l.circuit_at(&verifier, &spend.1).unwrap().is_none());
+    // What a sealer that kept nothing has sealed is there until it closes it, and then the network's bill has it again.
+    let good = theirs.seal_circuit(&verifier, clear.0, &clear.1).unwrap();
+    let there = || Bill::of(&l, &c, &of_c, None, 0, 0).unwrap().sealed;
+    assert_eq!(there(), [("a clearing", good, Some(liar.pubkey()))]);
+    close(good, &liar, &l).unwrap();
+    assert_eq!(there(), []);
 }

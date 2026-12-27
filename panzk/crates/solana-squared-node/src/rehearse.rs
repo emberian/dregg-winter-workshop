@@ -780,7 +780,7 @@ fn up(p: &Plan) -> Result<Net, String> {
     }
     steps.step("the vault", || {
         if p.solana.tools.is_some() {
-            return crate::bootstrap::bootstrap(&net, &deployer, PAYER_LAMPORTS, FAUCET_LAMPORTS);
+            return crate::bootstrap::bootstrap(&net, &deployer, None, false, PAYER_LAMPORTS, FAUCET_LAMPORTS);
         }
         start_own(p, chain, binary, &net)?;
         let l1 = crate::l1::SolanaRpcL1Client::from_manifest(&made.manifest, None, None)?;

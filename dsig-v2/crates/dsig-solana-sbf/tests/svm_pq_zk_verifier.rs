@@ -829,6 +829,31 @@ fn litesvm_close_vk_refuses_strangers_and_refunds_the_writer() {
     assert!(h.svm.get_account(&vk_pda).is_none_or(|a| a.lamports == 0 && a.data.is_empty()));
 }
 
+/// A key that is kept is closed by nobody, also not by who sealed it, and one that is not sealed is not kept.
+#[test]
+fn litesvm_a_kept_vk_is_closed_by_nobody() {
+    let (payload, digest, _, _) = build_zklean_word_shout_circuit();
+    let mut h = SvmHarness::new();
+    let half = Address::find_program_address(&[VK_SEED, h.writer.pubkey().as_ref(), &[0xC2; 32]], &PROGRAM).0;
+    h.send_with_cu(vec![h.signer(), rw(half), ro(SYSTEM)], [&[OP_INIT_VK][..], &[0xC2; 32], &(payload.len() as u32).to_le_bytes()].concat(), None).0.unwrap();
+    let keep = |h: &mut SvmHarness, at: Address, n: u32| h.send_with_cu(vec![h.signer(), rw(at)], vec![OP_KEEP_VK], Some(200_000 - n)).0;
+    assert!(keep(&mut h, half, 0).is_err());
+    h.close_vk(half).unwrap();
+
+    let (vk, _, _) = h.upload_vk([0xC1; 32], &payload);
+    let owner = std::mem::replace(&mut h.writer, Keypair::new());
+    h.svm.airdrop(&h.writer.pubkey(), 1_000_000_000).unwrap();
+    assert!(keep(&mut h, vk, 1).is_err());
+    h.writer = owner;
+    let before = h.svm.get_account(&vk).unwrap();
+    keep(&mut h, vk, 2).unwrap();
+    let e = h.close_vk(vk).unwrap_err();
+    assert!(matches!(e.err, TransactionError::InstructionError(_, InstructionError::IncorrectAuthority)), "{e:?}");
+    let after = h.svm.get_account(&vk).unwrap();
+    assert_eq!((after.lamports, &after.data[VK_DIGEST..]), (before.lamports, &before.data[VK_DIGEST..]));
+    assert_eq!(after.data[VK_DIGEST..VK_PHASE], digest);
+}
+
 /// The program answers none of SolanaSquared's opcodes, nor seals its keys: that is another program.
 #[test]
 fn litesvm_solana_squared_is_another_program() {
@@ -1869,6 +1894,21 @@ fn run_slbc_on_chain(h: &mut SvmHarness, with_mul: bool, salt: u8) {
     }
     assert_eq!(&h.svm.get_account(&vk_pda).unwrap().data[VK_DIGEST..VK_PHASE], &proved.vk_digest);
     println!("OP_FREEZE_VK (SLIR check): {freeze_cus:?} CU");
+
+    // Its writer alone takes the circuit's source out, and has its rent back. All that follows is checked without it.
+    let stranger = std::mem::replace(&mut h.writer, Keypair::new());
+    h.svm.airdrop(&h.writer.pubkey(), 1_000_000_000).unwrap();
+    assert!(h.send_with_cu(vec![h.signer(), rw(vk_pda)], vec![OP_SLIM_VK], None).0.is_err());
+    h.writer = stranger;
+    let (whole, had) = (h.svm.get_account(&vk_pda).unwrap(), h.svm.get_balance(&writer_key).unwrap());
+    let cu = h.send_with_cu(vec![h.signer(), rw(vk_pda)], vec![OP_SLIM_VK], None).0.unwrap().compute_units_consumed;
+    let slim = h.svm.get_account(&vk_pda).unwrap();
+    let source = u32::from_le_bytes(vk_payload[..4].try_into().unwrap()) as usize - s.hdr.and_off;
+    println!("OP_SLIM_VK: {} -> {} B in {cu} CU", whole.data.len(), slim.data.len());
+    assert_eq!(whole.data.len() - slim.data.len(), source);
+    assert_eq!(slim.lamports, h.svm.minimum_balance_for_rent_exemption(slim.data.len()));
+    assert_eq!(h.svm.get_balance(&writer_key).unwrap() + 5_000, had + whole.lamports - slim.lamports);
+    assert_eq!(slim.data[..VK_TOTAL_LEN], whole.data[..VK_TOTAL_LEN], "the digest is that of all of it");
     assert!(freeze_cus.iter().all(|&cu| cu <= 1_400_000));
 
     let (stage_pda, _, _) = h.upload_stage_raw(

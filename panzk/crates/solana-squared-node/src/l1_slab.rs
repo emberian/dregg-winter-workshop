@@ -86,6 +86,16 @@ fn proof_key(digest: [u8; 32]) -> Result<(&'static [u8], [u8; 32]), String> {
     Err("a proof of a circuit that this node does not know".into())
 }
 
+/// Whether an account that begins with `head` is a key that the program sealed under `digest`.
+fn is_sealed(head: &[u8], digest: &[u8; 32]) -> bool {
+    head.len() >= wire::VK_HEADER_BYTES && head.starts_with(wire::VK_MAGIC) && head[wire::VK_PHASE] == wire::PHASE_FROZEN && head[wire::VK_DIGEST..wire::VK_PHASE] == digest[..]
+}
+
+/// The program that checks the proofs of private notes, where L1 is shown them.
+fn circuits_verifier(m: &NetworkManifest) -> Result<Option<Address>, String> {
+    m.genesis_pool.as_ref().filter(|p| p.shown_to_l1).map(|p| crate::config::decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)).transpose()
+}
+
 impl<R: L1Rpc> VaultClient<R> {
     /// Lamports for the account of `vk_words` that [`Self::seal_key`] would still make.
     pub fn key_cost(&self, vk_words: &[u64]) -> Result<u64, String> {
@@ -107,20 +117,29 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(at)
     }
 
+    /// Where the key of a circuit with the digest `digest` is sealed already by the network's authority or by its sealer, and what its account begins with. Any account that has this digest in its head
+    /// is as good as our own: the program wrote it there when it froze the key, over all of the bytes, and takes none after that. An address says nothing, whoever sealed chose it.
+    pub(crate) fn circuit_at(&self, verifier: &Address, digest: &[u8; 32]) -> Result<Option<(Pubkey, Vec<u8>)>, String> {
+        let program = Pubkey::new_from_array(*verifier);
+        let by: Vec<Address> = [Some(self.authority), self.sealer.map(|k| k.to_bytes())].into_iter().flatten().collect();
+        let ats: Vec<Pubkey> = by.iter().map(|by| Pubkey::find_program_address(&[wire::VK_SEED, by, digest], &program).0).collect();
+        let heads = self.rpc.heads(&ats, wire::VK_HEADER_BYTES)?;
+        Ok(ats.into_iter().zip(heads).find_map(|(at, a)| a.filter(|a| a.owner == program.to_bytes() && is_sealed(&a.data, digest)).map(|a| (at, a.data))))
+    }
+
     /// The same, for whoever has [`Self::keys`] in hand.
     fn sealed_circuit(&self, verifier: &Address, payload: &[u8], digest: &[u8; 32]) -> Result<Pubkey, String> {
-        let (payer, program) = (self.payer()?, Pubkey::new_from_array(*verifier));
-        let of = |by: &Address| Pubkey::find_program_address(&[wire::VK_SEED, by, digest], &program).0;
-        // One that the network's own key has sealed is as good: the program sealed it under the digest of what it is.
-        let theirs = of(&self.authority);
-        if self.rpc.data_prefix(&theirs, wire::VK_HEADER_BYTES)?.is_some_and(|h| h.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN)) {
+        if let Some((theirs, _)) = self.circuit_at(verifier, digest)? {
             return Ok(theirs);
         }
-        let at = of(&payer.pubkey().to_bytes());
+        let (payer, program) = (self.payer()?, Pubkey::new_from_array(*verifier));
+        let at = Pubkey::find_program_address(&[wire::VK_SEED, payer.pubkey().as_ref(), digest], &program).0;
         let ix = |accounts, data| Instruction { program_id: program, accounts, data };
         let own = || vec![signer(payer), rw(at)];
-        let head = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty());
-        if head.as_ref().and_then(|h| h.get(wire::VK_PHASE)) != Some(&wire::PHASE_FROZEN) {
+        let look = || Ok::<_, String>(self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty()));
+        let frozen = |h: &Option<Vec<u8>>| h.as_ref().and_then(|h| h.get(wire::VK_PHASE)) == Some(&wire::PHASE_FROZEN);
+        let mut head = look()?;
+        if !frozen(&head) {
             if head.is_none() {
                 let data = [&[wire::OP_INIT_VK][..], digest, &(payload.len() as u32).to_le_bytes()].concat();
                 self.send(&[ix([own(), vec![ro(SYSTEM)]].concat(), data)], &[payer], CALL_UNITS)?;
@@ -130,47 +149,79 @@ impl<R: L1Rpc> VaultClient<R> {
                 self.write_bytes(program, at, payload)?;
             }
             // The program checks a key before it seals it, some thousands of its terms a call.
-            let mut sealed = false;
             for i in 0..MOST_CALLS as u32 {
                 self.send(&[ix(own(), vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS - i)?;
-                sealed = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.is_some_and(|h| h.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN));
-                if sealed {
+                head = look()?;
+                if frozen(&head) {
                     break;
                 }
             }
-            if !sealed {
+            if !frozen(&head) {
                 return Err(format!("a circuit's key that is not sealed after {MOST_CALLS} calls"));
             }
+        }
+        let head = head.unwrap_or_default();
+        if !is_sealed(&head, digest) {
+            return Err(format!("the account {at} is sealed under another digest than the circuit's"));
+        }
+        // What the program checked the circuit's rows against is read by no proof's check: most of the rent, which comes back here. A key serves as well with it, and a program from before this has no such call.
+        if head[wire::VK_TOTAL_LEN..wire::VK_WRITTEN] == (payload.len() as u32).to_le_bytes()
+            && let Err(e) = self.send(&[ix(own(), vec![wire::OP_SLIM_VK])], &[payer], HEAVY_UNITS)
+        {
+            eprintln!("the circuit at {at} keeps the rent of its source: {e}");
         }
         Ok(at)
     }
 
-    /// Lamports for the accounts of the keys that [`Self::seal_circuits`] has still to make.
-    pub fn circuits_cost(&self, m: &NetworkManifest) -> Result<u64, String> {
-        let Some(p) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1) else { return Ok(0) };
-        let program = Pubkey::new_from_array(crate::config::decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)?);
-        l1_circuit_keys().into_iter().try_fold(0u64, |sum, (k, d)| {
-            let at = Pubkey::find_program_address(&[wire::VK_SEED, &self.authority, &d], &program).0;
-            let there = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.is_some_and(|h| !h.is_empty());
-            Ok(sum + if there { 0 } else { self.rpc.rent_exempt_minimum(wire::VK_HEADER_BYTES + k.len())? })
-        })
+    /// Lamports that sealing takes for the keys that [`Self::seal_circuits`] has still to make: what stays there, and what it lends beside that until the last is sealed. One is sealed after another,
+    /// and has the rent of its source back before the next.
+    pub fn circuits_cost(&self, m: &NetworkManifest) -> Result<(u64, u64), String> {
+        let Some(verifier) = circuits_verifier(m)? else { return Ok((0, 0)) };
+        let rent = |n: usize| self.rpc.rent_exempt_minimum(wire::VK_HEADER_BYTES + n);
+        let (mut stays, mut most) = (0, 0);
+        for (k, d) in l1_circuit_keys() {
+            if self.circuit_at(&verifier, &d)?.is_none() {
+                most = u64::max(most, stays + rent(k.len())?);
+                stays += rent(dsig_solana_wire::slbc::drop_source(&mut k.to_vec()).ok_or("a circuit's key without its circuit")?)?;
+            }
+        }
+        Ok((stays, most.saturating_sub(stays)))
     }
 
-    /// Seal the keys of the circuits of private notes, once for the network, by the key that opens its vault: whoever settles finds them under the manifest's names.
-    pub fn seal_circuits(&self, m: &NetworkManifest) -> Result<(), String> {
-        let Some(v) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1).map(|p| &p.exit_verifier_hex) else { return Ok(()) };
-        let verifier = crate::config::decode_hex_exact("exit_verifier_hex", v)?;
-        let mut keys = self.keys.lock().map_err(|_| "a thread stopped while it sealed a key")?;
-        // Each is an account that is written from its beginning to its end, a transaction after the other, and none waits for another's.
-        let sealed: Vec<_> = std::thread::scope(|s| {
-            let work = l1_circuit_keys().map(|(k, d)| s.spawn(move || self.sealed_circuit(&verifier, k, &d).map(|at| (d, at))));
-            work.into_iter().map(|w| w.join().unwrap_or_else(|_| Err("a thread that sealed a circuit panicked".into()))).collect()
-        });
-        for r in sealed {
-            let (digest, at) = r?;
-            keys.insert(digest, at);
+    /// Seal the keys of the circuits of private notes that nobody has sealed for this network: whoever settles finds them under the manifest's names. The payer of this client seals, and with `keep` gives
+    /// up closing them, for good, so that any number of networks can count on them.
+    pub fn seal_circuits(&self, m: &NetworkManifest, keep: bool) -> Result<(), String> {
+        let Some(verifier) = circuits_verifier(m)? else { return Ok(()) };
+        for (k, d) in l1_circuit_keys() {
+            let at = self.seal_circuit(&verifier, k, &d)?;
+            if keep {
+                self.keep_sealed(&verifier, &at)?;
+            }
         }
         Ok(())
+    }
+
+    /// Give up closing the sealed key at `at` of `program`, for good, if it is this client's payer that could. One that somebody else sealed stays as it is.
+    pub fn keep_sealed(&self, program: &Address, at: &Pubkey) -> Result<(), String> {
+        let payer = self.payer()?;
+        if self.rpc.data_prefix(at, wire::VK_HEADER_BYTES)?.is_some_and(|h| h.get(wire::VK_WRITER..wire::VK_DIGEST) == Some(payer.pubkey().as_ref())) {
+            let keep = Instruction { program_id: Pubkey::new_from_array(*program), accounts: vec![signer(payer), rw(*at)], data: vec![wire::OP_KEEP_VK] };
+            self.send(&[keep], &[payer], CALL_UNITS)?;
+        }
+        Ok(())
+    }
+
+    /// The circuits of private notes that are sealed for this network: which, where, and who may close each. `None` is nobody.
+    pub fn circuits_there(&self, m: &NetworkManifest) -> Result<Vec<(&'static str, Pubkey, Option<Pubkey>)>, String> {
+        let Some(verifier) = circuits_verifier(m)? else { return Ok(vec![]) };
+        let mut all = vec![];
+        for (what, (_, d)) in ["a spend", "a clearing", "a flow batch"].into_iter().zip(l1_circuit_keys()) {
+            if let Some((at, h)) = self.circuit_at(&verifier, &d)? {
+                let by = Pubkey::new_from_array(bytes_at(&h, wire::VK_WRITER)?);
+                all.push((what, at, (by != at).then_some(by)));
+            }
+        }
+        Ok(all)
     }
 
     /// The sealed key of the circuit that `p` is of. Which one that is, is in the account's key, and all are known here.

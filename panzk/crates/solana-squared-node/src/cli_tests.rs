@@ -522,7 +522,7 @@ fn a_proof_network_without_its_circuits_is_not_opened() {
     let m = NetworkManifest { custody: Some(unnamed), ..made.manifest.clone() };
     m.save(&made.network).unwrap();
     let net = made.network.parent().unwrap();
-    let e = crate::bootstrap::bootstrap(net, &net.join("no-such-key.json"), 0, 0).unwrap_err();
+    let e = crate::bootstrap::bootstrap(net, &net.join("no-such-key.json"), None, false, 0, 0).unwrap_err();
     assert!(e.contains("SOLANA_SQUARED_BATCH_CIRCUIT"), "{e}");
     let e = bootstrap_l1(&m, crate::vault_program::LEAN, &made.keys_dir).err().unwrap();
     assert!(e.contains("SOLANA_SQUARED_BATCH_CIRCUIT"), "{e}");

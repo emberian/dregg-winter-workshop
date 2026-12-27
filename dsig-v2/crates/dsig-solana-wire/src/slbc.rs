@@ -968,6 +968,16 @@ fn split_payload(payload: &[u8]) -> Res<(&[u8], &[u8], &[u8], &[u8])> {
     Ok((slbc, head, &payload[hdr_end..wprg_end], &payload[wprg_end..blocks_end]))
 }
 
+/// Take out of a payload whose `SLIR` was checked against its `SLBC` bytes what [`SlbcVk::from_frozen`] and the checks of proofs do not read: the circuit behind its public words, of which the
+/// `SLIR` is the lowering. The `SLIR` moves up to them. How long the payload is then; `None`, and nothing moved, where it is none.
+pub fn drop_source(payload: &mut [u8]) -> Option<usize> {
+    let (slbc, ..) = split_payload(payload).ok()?;
+    let (end, kept) = (4 + slbc.len(), SlbcHeader::parse(slbc).ok()?.and_off);
+    payload.copy_within(end.., 4 + kept);
+    payload[..4].copy_from_slice(&(kept as u32).to_le_bytes());
+    Some(payload.len() - (end - 4 - kept))
+}
+
 #[inline(always)]
 fn rd_u16_at(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])

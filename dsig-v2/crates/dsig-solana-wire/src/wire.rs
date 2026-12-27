@@ -28,7 +28,12 @@ pub const OP_VERIFY_CRANK: u8 = 6;
 pub const OP_FINALIZE_EPHEMERAL_CLOSE: u8 = 7;
 /// Abort & close `StageBuffer` in any phase, refunding 100% of temporary rent to `writer`.
 pub const OP_CLOSE_STAGE: u8 = 8;
-/// The VK's `writer` closes a `WprgVk` PDA in any phase and takes back its rent. Nothing on chain
+/// The writer of a frozen VK gives up the right to close it, for good: its account names itself as its writer, whom nobody can sign for. So whoever pins its digest
+/// can count on the account whoever sealed it, and its rent stays there.
+pub const OP_KEEP_VK: u8 = 10;
+/// The slab verifier alone: the writer of a frozen `SLBC` VK has the rent of the part back that no check reads ([`crate::slbc::drop_source`]). The digest stays that of all of it.
+pub const OP_SLIM_VK: u8 = 11;
+/// The VK's `writer` closes a `WprgVk` PDA in any phase and takes back its rent, unless it gave that up ([`OP_KEEP_VK`]). Nothing on chain
 /// links to a VK account: a `StageBuffer` re-checks the VK's digest on every use, and a
 /// consumer pins only the digest, which the same bytes uploaded again reproduce.
 pub const OP_CLOSE_VK: u8 = 12;

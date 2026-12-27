@@ -110,6 +110,10 @@ pub enum Commands {
         /// Where the slab verifier program is on L1, if it is there already: a shielded note leaves a frozen vault by its receipt. Otherwise a key is made for it.
         #[arg(long, value_parser = l1_address)]
         exit_verifier: Option<Pubkey>,
+        /// The key under which the circuits of private notes and the keys of the batches' proofs are sealed on L1, if one network after another is to go by the same: with `--exit-verifier` and
+        /// `--program-id` those that are there cost nothing. `bootstrap --sealer-key` seals what is not. [default: this network's payer]
+        #[arg(long, value_parser = l1_address)]
+        sealer: Option<Pubkey>,
         /// Slots past the operator's lease without a settled batch after which anybody may freeze the vault, for good, and everybody leaves by what the
         /// last settled state has of them. Longer than any outage the network is to survive. With 0 nobody can ever freeze it: once the committee is gone,
         /// what is in the vault stays there.
@@ -416,6 +420,12 @@ pub enum Commands {
         /// Print what each program and each key costs on the cluster, what for and how it comes back, and pay nobody. With a funder's key also whether it can pay.
         #[arg(long)]
         dry_run: bool,
+        /// The key of keygen's `--sealer`: it seals what is not there yet, for this network and for those after it.
+        #[arg(long)]
+        sealer_key: Option<PathBuf>,
+        /// The sealer gives up closing what it sealed, for good: nobody can take it from the networks that go by it, and its rent stays there. Read `--dry-run` first.
+        #[arg(long, requires = "sealer_key")]
+        keep_sealed: bool,
         /// Lamports that the payer has at least, beside what it deposits. Without it it has what sealing the keys, settling and some days of fees take.
         #[arg(long, default_value_t = 0)]
         payer_lamports: u64,
@@ -718,7 +728,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, defer_flow, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution, &producers, slot_len), UNBOND_SLOTS, WIND_SLOTS] };
@@ -747,6 +757,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 program_id: program_id.map(|k| k.to_bytes()),
                 trampoline_program_id: trampoline_program_id.map(|k| k.to_bytes()),
                 exit_verifier: exit_verifier.map(|k| k.to_bytes()),
+                sealer: sealer.map(|k| k.to_bytes()),
                 wind_slots: wind_slots.unwrap_or(wind),
                 pool: !no_pool,
                 pool_lamports,
@@ -939,9 +950,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
-        Commands::Bootstrap { dir, funder_key, dry_run, payer_lamports, faucet_lamports } => match funder_key {
-            Some(k) if !dry_run => crate::bootstrap::bootstrap(&dir, &k, payer_lamports, faucet_lamports),
-            k => crate::bootstrap::dry_run(&dir, k.as_deref(), payer_lamports, faucet_lamports),
+        Commands::Bootstrap { dir, funder_key, dry_run, sealer_key, keep_sealed, payer_lamports, faucet_lamports } => match funder_key {
+            Some(k) if !dry_run => crate::bootstrap::bootstrap(&dir, &k, sealer_key.as_deref(), keep_sealed, payer_lamports, faucet_lamports),
+            k => crate::bootstrap::dry_run(&dir, k.as_deref(), sealer_key.as_deref(), payer_lamports, faucet_lamports),
         },
         Commands::SeedDemo(args) => crate::demo_seed::run(&args),
         Commands::CohortSeed(args) => {
@@ -1081,6 +1092,8 @@ pub struct KeygenOptions {
     pub trampoline_program_id: Option<[u8; 32]>,
     /// Where the slab verifier program is on L1, by which a shielded note leaves a frozen vault. `None`: a key is made for it.
     pub exit_verifier: Option<[u8; 32]>,
+    /// Who seals what several networks go by. Without one it is the network's payer.
+    pub sealer: Option<[u8; 32]>,
     /// Slots past the lease without a settled batch after which anybody may freeze the vault, for good.
     pub wind_slots: u64,
     /// Slots the operator has for the next batch, and a bond waits.
@@ -1150,6 +1163,7 @@ impl KeygenOptions {
             program_id: None,
             trampoline_program_id: None,
             exit_verifier: None,
+            sealer: None,
             wind_slots: WIND_SLOTS,
             lease_slots: LEASE_SLOTS,
             unbond_slots: UNBOND_SLOTS,
@@ -1512,7 +1526,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         finder_pubkey_hex: hex::encode(finder),
         faucet_pubkey_hex: hex::encode(faucet),
         studio_key_hex: hex::encode(crate::names::studio().key.digest()),
-        sealer_pubkey_hex: hex::encode(public(&secret("payer.key")?)),
+        sealer_pubkey_hex: { let payer = public(&secret("payer.key")?); hex::encode(o.sealer.unwrap_or(payer)) },
         operator_pubkey_hex: hex::encode(operator),
         any_prover: true,
         lease_slots: o.lease_slots,
@@ -1819,7 +1833,7 @@ pub fn bootstrap_l1_with_verifier(manifest: &NetworkManifest, program: &[u8], ke
     }
     if let Some(p) = &manifest.genesis_pool {
         if manifest.custody.is_none() {
-            crate::l1::VaultClient::new(l1.rpc.clone(), manifest, Some(key("authority.key")?.into()), None)?.seal_circuits(manifest)?;
+            crate::l1::VaultClient::new(l1.rpc.clone(), manifest, Some(key("authority.key")?.into()), None)?.seal_circuits(manifest, false)?;
         }
         for (to, lamports) in p.deposits()? {
             l1.deposit(lamports, &to, None)?;

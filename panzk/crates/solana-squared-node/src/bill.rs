@@ -59,12 +59,16 @@ pub struct Program {
     /// The rent it is still to be given: nothing for one that is there, and why it is not known.
     pub lacks: Result<u64, String>,
     pub there: bool,
+    /// What is there is not the file that this release would deploy.
+    pub other: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Bill {
     pub programs: Vec<Program>,
     pub purses: Vec<Purse>,
+    /// The circuits of private notes that are sealed already: which, where, and who may close the account. `None` is nobody.
+    pub sealed: Vec<(&'static str, Pubkey, Option<Pubkey>)>,
     /// The rent of a million bytes more.
     pub megabyte: u64,
 }
@@ -117,19 +121,24 @@ fn programs<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest) -> Result<Vec<Pr
         .map(|(name, id, file, var)| {
             let id = Pubkey::new_from_array(id);
             let there = l1.account(&id)?.is_some_and(|a| a.executable);
+            let other = there && file.as_ref().is_ok_and(|f| f.is_some()) && !l1.program_bytes(&id)?.starts_with(file.as_ref().ok().and_then(|f| f.as_deref()).unwrap_or_default());
             let of = |so: Vec<u8>| Ok(l1.rpc.rent_exempt_minimum(PROGRAM_LEN)? + l1.rpc.rent_exempt_minimum(PROGRAM_DATA_HEAD + so.len())?);
             let lacks = if there { Ok(0) } else { file.and_then(|f| f.ok_or_else(|| format!("its size is not known: name its file in ${var}"))).and_then(of) };
-            Ok(Program { name, id, lacks, there })
+            Ok(Program { name, id, lacks, there, other })
         })
         .collect()
 }
 
 impl Bill {
-    /// Of the network in `dir`, for a client `l1` of its payer. `at_least` is what the payer is brought up to beside what it deposits, if its parts come to less, and `faucet` what the faucet's key is.
-    pub fn of<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, at_least: u64, faucet: u64) -> Result<Self, String> {
+    /// Of the network in `dir`, for a client `l1` of its payer. `sealer` is the key of the manifest's sealer, which seals what is not there yet; without it the payer and the
+    /// authority do. `at_least` is what the payer is brought up to beside what it deposits, if its parts come to less, and `faucet` what the faucet's key is.
+    pub fn of<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, sealer: Option<&Keypair>, at_least: u64, faucet: u64) -> Result<Self, String> {
         const SWEPT: &str = "what is left of it, by a transfer from that key";
         const LENT: &str = "within the minute of each settlement, to the same key, and from there by a transfer";
         const CLOSED: &str = "when the key that sealed them closes their accounts, after the network has ended";
+        if let Some(k) = sealer.filter(|k| m.sealer().ok().flatten() != Some(k.pubkey().to_bytes())) {
+            return Err(format!("{} is not the sealer that the manifest names", k.pubkey()));
+        }
         let keys = dir.join("keys");
         let key = |name: &str| load_solana_keypair(keys.join(name));
         let has = |to: &Pubkey| l1.balance(&to.to_bytes());
@@ -140,6 +149,7 @@ impl Bill {
         let settles = || vec![fees(), part("lent to Solana while it settles a batch", lent, LENT)];
 
         let mut of_payer = vec![part("fees of the batches it settles", FEES_OF_THE_PAYER, SWEPT), part("lent to Solana while it settles a batch", lent, LENT)];
+        let (mut of_sealer, mut of_authority) = (vec![], vec![fees()]);
         if m.custody.is_none() {
             let (mut rent, mut bytes) = (0, 0);
             for (_, files) in m.execution.keys()?.into_iter().zip([KEY_FILES, ROOT_FILES]) {
@@ -150,7 +160,14 @@ impl Bill {
                 }
             }
             if rent > 0 {
-                of_payer.push(part(format!("sealed keys of the batches' proofs, {bytes} bytes"), rent, CLOSED));
+                let by = if sealer.is_some() { &mut of_sealer } else { &mut of_payer };
+                by.push(part(format!("sealed keys of the batches' proofs, {bytes} bytes"), rent, CLOSED));
+            }
+            let (circuits, lent) = l1.circuits_cost(m)?;
+            let by = if sealer.is_some() { &mut of_sealer } else { &mut of_authority };
+            if circuits > 0 {
+                by.push(part("sealed circuits of private notes", circuits, CLOSED));
+                by.push(part("lent to Solana while they are sealed, one after another", lent, "when the last is sealed, to the same key, and from there by a transfer"));
             }
         }
         let short = at_least.saturating_sub(sum(of_payer.iter().map(|p| p.lamports))?);
@@ -164,20 +181,16 @@ impl Bill {
             of_payer.push(part("what the ledger's pool and accounts begin with", first, "not by itself: it is the ledger's"));
         }
 
-        let mut of_authority = vec![fees()];
-        if m.custody.is_none() {
-            let circuits = l1.circuits_cost(m)?;
-            if circuits > 0 {
-                of_authority.push(part("sealed circuits of private notes", circuits, CLOSED));
-            }
-        }
-
         let mut purses = vec![
             purse("payer", key("payer.key")?.pubkey(), of_payer)?,
             purse("operator", key("operator.key")?.pubkey(), vec![fees()])?,
             purse("authority", key("authority.key")?.pubkey(), of_authority)?,
             purse("watchtower", Pubkey::new_from_array(m.finder_pubkey()?), vec![fees()])?,
         ];
+        if let Some(k) = sealer.filter(|_| !of_sealer.is_empty()) {
+            of_sealer.push(part("fees", FEES_OF_ONE, SWEPT));
+            purses.push(purse("sealer", k.pubkey(), of_sealer)?);
+        }
         for j in 0.. {
             let name = format!("prover-{j}.key");
             if !keys.join(&name).exists() {
@@ -190,7 +203,8 @@ impl Bill {
         }
         purses.push(purse("faucet", key("faucet.key")?.pubkey(), vec![part("what `solana-squared faucet` gives away", faucet, SWEPT)])?);
         let rent = |n| l1.rpc.rent_exempt_minimum(n);
-        Ok(Self { programs: programs(l1, m)?, purses, megabyte: rent(1_000_000)?.saturating_sub(rent(0)?) })
+        let sealed = if m.custody.is_none() { l1.circuits_there(m)? } else { vec![] };
+        Ok(Self { programs: programs(l1, m)?, purses, sealed, megabyte: rent(1_000_000)?.saturating_sub(rent(0)?) })
     }
 
     /// What `bootstrap` takes from the funder.
@@ -224,10 +238,14 @@ impl fmt::Display for Bill {
         writeln!(f, "\nprograms, before `bootstrap`; `solana program close` gives their rent back to who may replace them, when their vault owes nobody any more")?;
         for p in &self.programs {
             match &p.lacks {
-                Ok(_) if p.there => writeln!(f, "{:>12}  {} {} is there", sol(0), p.name, p.id)?,
+                Ok(_) if p.there => writeln!(f, "{:>12}  {} {} is there{}", sol(0), p.name, p.id, if p.other { ", and is not the file that is named here for it" } else { "" })?,
                 Ok(n) => writeln!(f, "{:>12}  {} {}", sol(*n), p.name, p.id)?,
                 Err(e) => writeln!(f, "{:>12}  {} {}: {e}", "?", p.name, p.id)?,
             }
+        }
+        for (what, at, by) in &self.sealed {
+            let by = by.map_or("nobody can close it".to_string(), |k| format!("{k} can close it, and then nobody settles a batch with {what} until it is sealed again"));
+            writeln!(f, "{:>12}  the circuit of {what} is there, at {at}: {by}", sol(0))?;
         }
         for p in &self.purses {
             writeln!(f, "\n{} {} is to have {}, has {} and gets {}", p.whose, p.to, sol(p.lamports().map_err(bad)?), sol(p.has), sol(p.lacks().map_err(bad)?))?;

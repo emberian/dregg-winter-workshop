@@ -512,6 +512,27 @@ mod host {
         }
     }
 
+    /// Without its source a payload is to a check what it was: the same header, public words, rows and blocks.
+    #[test]
+    fn a_key_without_its_source_is_read_as_the_whole_one() {
+        let bytes = mixed_circuit(0x77).0.encode();
+        let (whole, _) = encode_slbc_vk_payload(&bytes).expect("lowers");
+        let mut slim = whole.clone();
+        let n = crate::slbc::drop_source(&mut slim).unwrap();
+        slim.truncate(n);
+        let (a, b) = (VkView::from_frozen(&whole).unwrap(), VkView::from_frozen(&slim).unwrap());
+        let (x, y) = (a.slbc.unwrap(), b.slbc.unwrap());
+        assert_eq!(whole.len() - slim.len(), bytes.len() - x.hdr.and_off);
+        assert_eq!((x.hdr, x.ext_words, x.row_span, x.flat_base, x.flat_vars, x.n_blocks), (y.hdr, y.ext_words, y.row_span, y.flat_base, y.flat_vars, y.n_blocks));
+        assert!(x.hdr.n_pub > 0 && (0..x.hdr.n_pub).all(|p| x.hdr.pub_word(x.slbc, p) == y.hdr.pub_word(y.slbc, p)));
+        assert_eq!(a.wprg.raw(), b.wprg.raw());
+        assert!((0..x.n_blocks).all(|i| x.block(i).unwrap().template() == y.block(i).unwrap().template()));
+        // It is no key to be checked any more, and a second time there is nothing to take out.
+        assert!(VkView::parse(&slim).is_none());
+        assert_eq!(crate::slbc::drop_source(&mut slim), Some(n));
+        assert_eq!(crate::slbc::drop_source(&mut [0; 64]), None);
+    }
+
     #[test]
     fn slbc_mixed_v2_lowering_unrolls_to_satisfied_rows() {
         let (c, wv) = mixed_circuit(0x77);

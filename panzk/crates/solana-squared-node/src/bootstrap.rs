@@ -88,12 +88,13 @@ fn make_token<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, keys: &Path, a
 }
 
 /// What the network in `dir` costs, line by line: what is there and what is not, what each key gets and for what, and what of it comes back. Nobody is paid. With a `funder` it says whether that one can.
-pub fn dry_run(dir: &Path, funder: Option<&Path>, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
+pub fn dry_run(dir: &Path, funder: Option<&Path>, sealer: Option<&Path>, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
     let m = NetworkManifest::load(dir.join("network.toml"))?;
     crate::vault_program::circuits_named(&m)?;
     let payer = Arc::new(load_solana_keypair(dir.join("keys/payer.key"))?);
     let l1: SolanaRpcL1Client = VaultClient::new(Arc::new(HttpRpc::new(rpc_url(&m))), &m, Some(payer), None)?;
-    let bill = Bill::of(&l1, &m, dir, payer_lamports, faucet_lamports)?;
+    let sealer = sealer.map(load_solana_keypair).transpose()?;
+    let bill = Bill::of(&l1, &m, dir, sealer.as_ref(), payer_lamports, faucet_lamports)?;
     println!("{bill}");
     if let Some(k) = funder.map(load_solana_keypair).transpose()? {
         let has = l1.balance(&k.pubkey().to_bytes())?;
@@ -103,7 +104,8 @@ pub fn dry_run(dir: &Path, funder: Option<&Path>, payer_lamports: u64, faucet_la
     Ok(())
 }
 
-pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
+/// `sealer` is the key of the manifest's sealer, which seals what no network before this one had sealed, and with `keep` gives up closing any of it.
+pub fn bootstrap(dir: &Path, funder: &Path, sealer: Option<&Path>, keep: bool, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
     let m = NetworkManifest::load(dir.join("network.toml"))?;
     // Before anybody is paid: a vault that no circuit is named for is refused when it is opened, which is after the purses and the token.
     crate::vault_program::circuits_named(&m)?;
@@ -114,11 +116,13 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     if l1.rpc.call("getGenesisHash", json!([]))?.as_str().ok_or("getGenesisHash: no hash")? == MAINNET {
         return Err("this is mainnet, and the network's token is one for tests".into());
     }
-    open(&l1, &m, dir, &funder, payer_lamports, faucet_lamports)
+    let sealer = sealer.map(load_solana_keypair).transpose()?.map(Arc::new);
+    open(&l1, &m, dir, &funder, sealer, keep, payer_lamports, faucet_lamports)
 }
 
 /// The same for a client of the network's payer and operator, on whichever L1 it is of.
-fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: &Keypair, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: &Keypair, sealer: Option<Arc<Keypair>>, keep: bool, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
     let circuits = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1 && m.custody.is_none());
     let keys = dir.join("keys");
     let key = |name: &str| load_solana_keypair(keys.join(name)).map(Arc::new);
@@ -150,7 +154,7 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
         }
     }
     // All of it is counted before the first is paid.
-    let bill = Bill::of(l1, m, dir, payer_lamports, faucet_lamports)?;
+    let bill = Bill::of(l1, m, dir, sealer.as_deref(), payer_lamports, faucet_lamports)?;
     bill.is_paid_by(funder, l1.balance(&funder.pubkey().to_bytes())?)?;
     for p in &bill.purses {
         let paid = fund(l1, funder, &p.to, p.lamports()?).map_err(|e| format!("paying the {} {}: {e}", p.whose, p.to))?;
@@ -163,6 +167,9 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
     make_token(l1, m, &keys, &authority)?;
     println!("token     {}", Pubkey::new_from_array(m.dregg_mint()?));
 
+    // Who seals, on this L1: a sealer that several networks go by, or this network's payer and authority.
+    let of = |k: Arc<Keypair>| VaultClient::new(l1.rpc.clone(), m, Some(k), None);
+    let sealing = of(sealer.clone().map_or_else(|| key("payer.key"), Ok)?)?;
     for (digest, files) in m.execution.keys()?.into_iter().filter(|_| m.custody.is_none()).zip([KEY_FILES, ROOT_FILES]) {
         let [k, book] = files.map(|f| words(&dir.join(f)));
         let (k, book) = (k?, book?);
@@ -171,12 +178,16 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
         }
         let [key, circuits] = if files == ROOT_FILES { ["roots", "of roots"] } else { ["key", "circuits"] };
         for (what, w) in [(key, &k), (circuits, &book)] {
-            println!("{what:<9} {} ({} bytes)", l1.seal_key(w).map_err(|e| format!("sealing the {what}: {e}"))?, 8 * w.len());
+            let at = sealing.seal_key(w).map_err(|e| format!("sealing the {what}: {e}"))?;
+            if keep {
+                sealing.keep_sealed(&m.program_id()?, &at).map_err(|e| format!("keeping the {what}: {e}"))?;
+            }
+            println!("{what:<9} {at} ({} bytes)", 8 * w.len());
         }
     }
 
     if circuits.is_some() {
-        VaultClient::new(l1.rpc.clone(), m, Some(authority.clone()), None)?.seal_circuits(m).map_err(|e| format!("sealing the circuits of private notes: {e}"))?;
+        of(sealer.unwrap_or_else(|| authority.clone()))?.seal_circuits(m, keep).map_err(|e| format!("sealing the circuits of private notes: {e}"))?;
         println!("notes     the circuits of a spend and of a clearing are sealed");
     }
 
