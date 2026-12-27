@@ -319,6 +319,35 @@ impl SortedGapTree {
         self.node_hash(self.depth, 0)
     }
 
+    /// Root of an empty subtree of height `depth` (all leaves `GapLeaf::EMPTY`).
+    pub fn empty_subtree_hash(depth: usize) -> Digest50 {
+        let mut h = GapLeaf::EMPTY.hash();
+        for _ in 0..depth {
+            h = hash_merkle_node(&h, &h);
+        }
+        h
+    }
+
+    /// Double the tree's capacity in place (`depth -> depth + 1`) by placing an empty subtree of
+    /// height `depth` on the right (`root' = hash_merkle_node(root, empty[depth])`).
+    ///
+    /// Preserves all live leaves `0..next_free_idx` and `TailEmpty` on `[next_free_idx, 2^(depth+1))`
+    /// (Lean `PanZk.Pool.GlobalNullifiers.growTree_preserves_honest`).
+    pub fn grow(&mut self) -> Result<(), GapNftError> {
+        if self.depth >= MAX_TREE_DEPTH {
+            return Err(GapNftError::TreeFull);
+        }
+        let old_depth = self.depth;
+        let old_root = self.root();
+        let empty = self.zero_hashes[old_depth];
+        let next_empty = hash_merkle_node(&empty, &empty);
+        let new_root = hash_merkle_node(&old_root, &empty);
+        self.zero_hashes.push(next_empty);
+        self.depth = old_depth + 1;
+        self.nodes.insert((self.depth, 0), new_root);
+        Ok(())
+    }
+
     /// Single `50 B` state commitment binding BOTH [`Self::root`] and [`Self::next_free_idx`].
     #[inline]
     pub fn state_digest(&self) -> NftStateDigest {
@@ -1881,5 +1910,66 @@ mod tests {
                 "hostile forged next_free_idx proof MUST be unconditionally rejected by verifier"
             );
         }
+    }
+
+    #[test]
+    fn sorted_gap_tree_grow_doubles_capacity_and_preserves_openings() {
+        // Growing a genesis tree of depth `d` produces the exact root of `SortedGapTree::new(d + 1)`.
+        for d in [1usize, 4, 16] {
+            let mut grown = SortedGapTree::new(d).unwrap();
+            let before_root = grown.root();
+            grown.grow().unwrap();
+            assert_eq!(grown.depth(), d + 1);
+            assert_eq!(grown.capacity(), 1u64 << (d + 1));
+            assert_eq!(grown.root(), hash_merkle_node(&before_root, &SortedGapTree::empty_subtree_hash(d)));
+            assert_eq!(grown.root(), SortedGapTree::new(d + 1).unwrap().root());
+        }
+
+        // Fill a depth-2 tree (capacity 4 -> 3 nullifiers), grow to depth 3 -> 4, and keep inserting.
+        let mut tree = SortedGapTree::new(2).unwrap();
+        let mut inserted = Vec::new();
+        for i in 1u64..=15 {
+            let nf = digest50_from_u64(i * 1_000_003);
+            if tree.next_free_idx() == tree.capacity() {
+                let old_d = tree.depth();
+                let old_r = tree.root();
+                let old_paths: Vec<(u64, GapLeaf, Vec<Digest50>)> = (0..tree.next_free_idx())
+                    .map(|idx| (idx, tree.leaf(idx), tree.merkle_path(idx)))
+                    .collect();
+                tree.grow().unwrap();
+                assert_eq!(tree.depth(), old_d + 1);
+                assert_eq!(tree.root(), hash_merkle_node(&old_r, &SortedGapTree::empty_subtree_hash(old_d)));
+                // Every existing leaf's path gains `empty_subtree_hash(old_d)` as its top sibling.
+                for (idx, leaf, mut old_path) in old_paths {
+                    old_path.push(SortedGapTree::empty_subtree_hash(old_d));
+                    assert_eq!(tree.merkle_path(idx), old_path);
+                    assert_eq!(merkle_root_from_path(leaf.hash(), idx, &old_path), tree.root());
+                }
+            }
+            let wit = tree.apply_batch(&[nf]).unwrap();
+            assert_eq!(wit.post_root, tree.root());
+            inserted.push(nf);
+        }
+        assert_eq!(tree.depth(), 4);
+        assert_eq!(tree.next_free_idx(), 16);
+        assert_eq!(tree.capacity(), 16);
+        // Every inserted nullifier is present; every fresh probe has a valid Merkle opening against the grown root.
+        for nf in &inserted {
+            assert!(tree.contains_nullifier(nf));
+            assert!(tree.find_containing_gap(nf).is_none());
+        }
+        for probe_i in 1u64..=16 {
+            let probe = digest50_from_u64(probe_i * 1_000_003 - 1);
+            let (idx, leaf) = tree.find_containing_gap(&probe).expect("fresh probe has containing gap");
+            assert_eq!(cmp_digest50(&leaf.lo, &probe), Ordering::Less);
+            assert_eq!(cmp_digest50(&probe, &leaf.hi), Ordering::Less);
+            let path = tree.merkle_path(idx);
+            assert_eq!(path.len(), 4);
+            assert_eq!(merkle_root_from_path(leaf.hash(), idx, &path), tree.root());
+        }
+
+        // Growing at MAX_TREE_DEPTH refuses cleanly with TreeFull.
+        let mut max_tree = SortedGapTree::new(MAX_TREE_DEPTH).unwrap();
+        assert_eq!(max_tree.grow(), Err(GapNftError::TreeFull));
     }
 }
