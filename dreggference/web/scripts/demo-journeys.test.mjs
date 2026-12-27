@@ -4,7 +4,7 @@
 //   against a network that runs:   DEMO_SITE=http://127.0.0.1:4392 DEMO_NODE=http://127.0.0.1:18902 node --test scripts/demo-journeys.test.mjs
 //   starting one (`localnet up --demo`): SOLANA_SQUARED_BIN=<solana-squared> SOLANA_SQUARED_SBF_SO=<vault program> [DIST=dist] node --test scripts/demo-journeys.test.mjs
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
-// The rows: account, apps, private, credential, link, withdraw, name, agent, passkey, request, crossing, pool, ladder, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
+// The rows: account, apps, private, credential, link, withdraw, name, agent, passkey, request, crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
 import { directoryProof } from "../src/lib/directory_proof.ts";
@@ -525,6 +525,22 @@ row("ladder: a lot bought from the price ladder at the price quoted, and sold ba
     await until(way + ": the page says what came of it", async () => { await v.noFailure(); return says.test(await desk.locator(".outcome[data-is=done]").last().innerText({ timeout: 1_000 }).catch(() => "")); });
     assert.equal((await ladder()).cursor, to, "the ladder's cursor moved by the lot");
   }
+  await v.end();
+});
+
+row("liquidity: a share of a venue's liquidity bought with the page's wallet, and held by its account", async (t, visitor) => {
+  const venue = async () => (await ask("/markets")).autopoieticVenues?.[0], before = net.markets ? await venue() : undefined;
+  if (!before) return t.skip("this network has no venue with shares of liquidity");
+  const v = await visitor("provider"), { page } = v, desk = v.panel("$DREGG Liquidity & Dependency Gauges");
+  await v.account(); await v.money();
+  await page.getByRole("button", { name: "Liquidity & rewards", exact: true }).click();
+  await desk.getByLabel(/Shares to mint/).fill("1");
+  await v.said(desk, "Buy these shares", /^Done\./);
+  // Others may buy shares beside this one. What this account has is what the exit of the page asks the node for.
+  await until("the venue has the share", async () => BigInt((await venue()).totalShares) > BigInt(before.totalShares));
+  await desk.getByRole("button", { name: "Exit shares", exact: true }).click();
+  await desk.getByLabel(/Shares to redeem/).fill("1");
+  await desk.getByText(/^(Redeemable|Locked until epoch [\d,]+)$/).waitFor();
   await v.end();
 });
 
