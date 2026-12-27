@@ -13,6 +13,7 @@ Solana² is a validity rollup on Solana, built so that rollups can settle inside
 | Know who sees what | [Privacy, path by path](privacy.md) |
 | Run split-key note discovery | [Private note sync](private-note-sync.md) |
 | Run a whole network on one machine, for an hour or to stay | [A local network](localnet.md) |
+| Start a network with its page and do what a visitor does | [A walk through the demo](demo-walk.md) |
 | Try one over several machines, break it and take it away again | [A rehearsal over several machines](rehearsal.md) |
 | Run one for other people | [A public network](operating.md) |
 | Produce blocks or vote | [Producers and committee](consensus.md) |
