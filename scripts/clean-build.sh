@@ -14,8 +14,8 @@ if [ -z "${CLEAN_INNER:-}" ]; then
 fi
 { uname -srm; . /etc/os-release; echo "$PRETTY_NAME"; gcc --version | head -1; clang --version 2>/dev/null | head -1; python3 --version; git --version; nproc; free -g | sed -n 2p; } >out/machine.txt 2>&1
 say "commit $C"
-step rustup bash -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y' || exit 1
-step elan bash -c 'curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y' || exit 1
+step rustup bash -o pipefail -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y' || exit 1
+step elan bash -o pipefail -c 'curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y' || exit 1
 export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH" CARGO_BUILD_JOBS=$T RAYON_NUM_THREADS=$T LEAN_NUM_THREADS=$T
 step clone git clone https://github.com/emberian/dregg-winter-workshop repo || exit 1
 cd repo || exit 1; step checkout git checkout --detach "$C" || exit 1
@@ -29,7 +29,8 @@ step emit scripts/emit-all -j 2 --run solana-squared-node
 digest_artifacts(){
   local p
   scripts/emit-all --outputs --run solana-squared-node >"$W/out/outputs.txt" || return 1
-  while read -r p; do if [ -d "$p" ]; then find "$p" -type f; else echo "$p"; fi; done <"$W/out/outputs.txt" | sort -u >"$W/out/files.txt"
+  while read -r p; do if [ -d "$p" ]; then find "$p" -type f || return 1; else echo "$p"; fi; done <"$W/out/outputs.txt" >"$W/out/files.all" || return 1
+  sort -u "$W/out/files.all" >"$W/out/files.txt" || return 1
   [ -s "$W/out/files.txt" ] && xargs -d '\n' sha256sum <"$W/out/files.txt" >"$W/out/artifacts.sha256"
 }
 step digest-artifacts digest_artifacts

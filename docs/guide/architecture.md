@@ -90,6 +90,8 @@ If no batch settles for the lease and the wind time after it, the vault can be f
 
 **Find out first which vault you have**: `solana-squared vault --manifest network.toml`. If its list of programs has `last_proof`, the vault is [beside a verifier](#a-vault-beside-a-verifier). If not, this table is yours, whether batches settle by proof or by signatures.
 
+The table is of programs and commands of this tree. **The Devnet network of 23 December 2026 is older**: leave it with [the build that it runs](following.md#a-build-for-the-public-devnet-network), which has no `escape --notes` and pays a Solana address by other options (`escape --help` there).
+
 1. `solana-squared vault` says after which slot it may be frozen.
 2. Later than that slot anybody runs `solana-squared wind-out`. `escape` and `reclaim` refuse until somebody has.
 3. Then each takes out what is theirs. Every command needs `--manifest`, and what sends a transaction needs `--payer-key`: a Solana key that pays the fees and some rent.

@@ -13,7 +13,7 @@
 
 ## A network against the source
 
-1. **The programs.** `solana-squared vault --manifest network.toml` names each one and who may replace it. `solana program dump <address> file.so`, cut to the length of yours: the account has empty room behind the program. Compare it with `sbf.sha256` of the commit that the network says it runs.
+1. **The programs.** `solana-squared vault --manifest network.toml` names each one and who may replace it. `solana program dump <address> file.so`, cut to the length of yours: the account has empty room behind the program. Compare the two Rust programs with `sbf.sha256`, and `trampoline.so` with its line in `artifacts.sha256`, of the commit that the network says it runs.
 2. **The circuits.** The vault has the name of the keys that it settles by in `V_EXECUTION`: `K(SSQKEYS1, instance, keys)`. `solana-squared doctor --manifest network.toml` proves a small batch in your build's room, and compares the key of that proof with the manifest's, and the manifest's with the vault's `V_EXECUTION`. It takes the manifest from you: check that its vault is the one that you mean.
 3. **The page.** Nothing here compares what a server sends with a build of the source, and we have not tried whether two builds of the page are the same bytes.
 
