@@ -195,3 +195,65 @@ fn conserved_after_every_action_and_replay() {
         assert_eq!(first, history(&mut env, &genesis, &faucet, words));
     });
 }
+
+#[test]
+fn custody_inbox_kinds_reach_the_prover_as_value_or_tokens() {
+    use crate::l1::clean::{Kind, Record};
+    use dsig_solana_wire::{bridge_vault as vault, keccak::HostKeccak256};
+    use panzk_zkvm::solana_squared::step::closed::{Closed, custody::{Approval, Custody, opening}};
+    let dir = tempfile::tempdir().unwrap();
+    let m = generate_cluster_configs(&KeygenOptions {
+        drawn: Some([19; 32]), tickets: 0, max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false,
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap().manifest;
+    let mut env = Env::new(&m, None, dir.path()).unwrap();
+    let pre = DeskState::genesis(&env, &m).unwrap();
+    let vault = [0x5a; 32];
+    let names = opening(&vault, [0x42; 50]);
+    env.inst = names.instance();
+    let mut records = vec![];
+    let mut chain = [0; 32];
+    let mut expected = Batch::new(env.inst, &pre.ledger);
+    expected.tick();
+    let mut entries = vec![];
+    for kind in [Kind::Public, Kind::FlowOrder, Kind::EpochEnvelope, Kind::Deposit] {
+        for token in [false, true] {
+            let seq = entries.len() as u64;
+            let r = Record {
+                seq, posted_slot: 17, mint: if token { [7; 32] } else { [0; 32] }, decimals: if token { 6 } else { 0 },
+                amount: if seq == 0 { 0 } else { 9 }, refund: [3; 32], recipient: [4; 32], kind, chain, payload: vec![1, 2, 3],
+            };
+            let (to, back) = (key_of(&r.recipient), key_of(&r.refund));
+            if token {
+                expected.tokens_back(to, r.amount, back, key_of(&r.mint), r.decimals).unwrap();
+            } else {
+                expected.deposit_back(to, r.amount, back).unwrap();
+            }
+            let hash = vault::inbox_payload_hash_v3(&HostKeccak256, &r.payload);
+            chain = vault::inbox_chain_link_v3(&HostKeccak256, &chain, seq, 17, &r.mint, r.amount, &r.refund,
+                &r.recipient, kind as u32, r.decimals, &hash);
+            let wire = Record { chain, ..r }.wire();
+            records.push(wire.custody_record().unwrap());
+            let entry = wire.to_entry().unwrap();
+            if !token && kind == Kind::EpochEnvelope {
+                assert!(entry.epoch_digest().is_some());
+            }
+            entries.push(entry);
+        }
+    }
+    let draft = Draft::new(&mut env, &pre, &entries).unwrap();
+    assert_eq!(draft.w.batch.ledger().inbox, pre.ledger.inbox + 8);
+    assert_eq!(draft.w.batch.proving_tape(), expected.proving_tape());
+
+    // A node draft ticks, so it settles with the committee's word.
+    let closed = Closed::of(draft.w.batch, names, &[]).unwrap();
+    let batch = Custody::new(closed, vault, records, [0; 32], 17).unwrap();
+    let seat = Keys::new([23; 32]);
+    let data = [71; 32];
+    let word = batch.signs([0; 32], &data, 0);
+    let approval = Approval { threshold: 1, members: vec![(seat.vk(), Some(seat.sign(0, &word).unwrap()))], nonce: 0 };
+    let signed = batch.approved([0; 32], data, approval).unwrap();
+    let s = signed.statement();
+    assert_eq!((s.consumed_to, s.consumed_inbox_chain, s.exits_count), (8, chain, 4));
+    signed.run().unwrap();
+}

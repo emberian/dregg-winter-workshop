@@ -88,8 +88,7 @@ impl Record {
         use panzk_zkvm::solana_squared::{solana_key, step::asset_of};
         let asset = if self.mint == [0; 32] { NATIVE } else { asset_of(&dsig_solana_wire::claim_run::dg(&self.mint)) };
         let kind = match self.kind {
-            Kind::Deposit => ledger_run::VALUE,
-            Kind::Public | Kind::FlowOrder => ledger_run::CALL,
+            Kind::Deposit | Kind::Public | Kind::FlowOrder => ledger_run::VALUE,
             Kind::EpochEnvelope => vault::KIND_SEAL,
         };
         L1DepositWire {
@@ -103,6 +102,7 @@ impl Record {
             since: self.posted_slot,
             mint: self.mint,
             decimals: self.decimals,
+            custody_kind: Some(self.kind as u32),
             chain: self.chain,
         }
     }
@@ -1451,6 +1451,27 @@ impl<R: L1Rpc> VaultClient<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custody_inbox_kinds_keep_the_original_link() {
+        let mut prev = [0; 32];
+        for kind in 0..=3 {
+            let payload = [7, 8, 9];
+            let hash = vault::inbox_payload_hash_v3(&HostKeccak256, &payload);
+            let seq = u64::from(kind);
+            let chain = vault::inbox_chain_link_v3(&HostKeccak256, &prev, seq, 17, &[0; 32], 9, &[3; 32], &[4; 32], kind, 0, &hash);
+            let r = vault::InboxRecordV3 {
+                seq, posted_slot: 17, mint: [0; 32], amount: 9, refund_to: [3; 32], l2_recipient: [4; 32],
+                kind, decimals: 0, payload_hash: hash, chain,
+            };
+            let data = [r.header_to_bytes().as_slice(), &payload].concat();
+            let wire = Record::read(seq, &data).unwrap().wire();
+            let saved = serde_json::to_vec(&wire).unwrap();
+            let restored: L1DepositWire = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(restored.custody_record().unwrap(), r);
+            prev = chain;
+        }
+    }
 
     #[test]
     fn prepared_exit_uses_the_latest_outbox_and_the_same_wire_bytes() {

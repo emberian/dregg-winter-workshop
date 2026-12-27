@@ -148,6 +148,9 @@ pub struct L1DepositWire {
     pub mint: [u8; 32],
     #[serde(default)]
     pub decimals: u8,
+    /// The original InboxRecordV3 tag. Different records can enter as the same crossing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_kind: Option<u32>,
     /// The inbox's chain up to this entry, in a custody vault; zero in the others.
     #[serde(default)]
     pub chain: [u8; 32],
@@ -161,6 +164,21 @@ impl L1DepositWire {
     /// The lamports of the entry: none with tokens.
     pub fn lamports(&self) -> u64 {
         if self.is_token() { 0 } else { self.amount }
+    }
+
+    /// The exact record for the custody proof, including payloads that the ledger does not execute.
+    pub fn custody_record(&self) -> Result<vault::InboxRecordV3, String> {
+        let kind = self.custody_kind.ok_or("missing custody inbox kind")?;
+        if kind > vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE {
+            return Err("unknown custody inbox kind".into());
+        }
+        let to = crate::config::decode_hex_exact::<50>("deposit.to_hex", &self.to_hex)?;
+        let payload = hex::decode(&self.brings_hex).map_err(|e| format!("custody payload: {e}"))?;
+        Ok(vault::InboxRecordV3 {
+            seq: self.index, posted_slot: self.since, mint: self.mint, amount: self.amount, refund_to: self.back_pubkey,
+            l2_recipient: *to.first_chunk().expect("32 bytes"), kind, decimals: self.decimals,
+            payload_hash: vault::inbox_payload_hash_v3(&HostKeccak256, &payload), chain: self.chain,
+        })
     }
 
     /// Tokens are an entry of tokens whatever they came with: nothing of it runs, and they go back whole (`Batch::tokens_back`).
@@ -183,6 +201,9 @@ impl L1DepositWire {
                 _ => [0; 4],
             },
         };
+        // SettleV3.EntersAs credits native records as lamports. Only the window machinery
+        // needs envelope bytes (take_in still calls deposit_back). Legacy entries keep their bytes.
+        let brings = if self.custody_kind.is_some() && of.kind == ledger_run::VALUE { vec![] } else { brings };
         Ok(Entry { of, brings })
     }
 }
@@ -1457,6 +1478,7 @@ impl<R: L1Rpc> VaultClient<R> {
                     since: u64_at(&r, vault::D_SLOT)?,
                     mint: [0; 32],
                     decimals: 0,
+                    custody_kind: None,
                     chain: [0; 32],
                 });
             }
