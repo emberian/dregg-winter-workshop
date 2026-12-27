@@ -47,20 +47,32 @@ pub fn proven_key(shapes: Vec<Root>, terms: &KernelTerms) -> ProvenKey {
     ProvenKey { shapes, terms: short(&terms.digest()), asset: 0 }
 }
 
-/// Check that a `(SLBC, SLRN)` pair fits the lane-18 `KernelBountyLeg` book's format and
-/// fixed-room limits (`n_tables == 0`, `n_reads == 0`, direct `Row`/`Carry`/`Sum`/`Mul` defs,
-/// bounded sizes). Called both at bound creation and before improvement execution.
-pub fn lane18_compatible(slbc: &[u8], slrn: &[u8]) -> Result<(), String> {
+/// Exact TurboShake12 sponge activations for a framed buffer of `byte_len` bytes (`floor(L/136) + 1`).
+fn sponge_activations(byte_len: usize) -> usize {
+    byte_len / 136 + 1
+}
+
+struct KernelShapeCounts {
+    frame_bytes: usize,
+    words: usize,
+    n_pub: usize,
+    n_rows: usize,
+    n_muls: usize,
+    n_in: usize,
+    n_defs: usize,
+}
+
+fn kernel_shape_counts(slbc: &[u8], slrn: &[u8]) -> Result<KernelShapeCounts, String> {
     if slbc.len() < 32 || slrn.len() < 16 {
         return Err("truncated kernel buffer".into());
     }
     if &slbc[0..4] != b"SLBC" || read_u32(slbc, 4)? != 1 {
         return Err("unsupported SLBC version for lane-18 kernel bounty".into());
     }
-    let words = read_u32(slbc, 8)?;
-    let n_pub = read_u32(slbc, 12)?;
-    let n_rows = read_u32(slbc, 16)?;
-    let n_muls = read_u32(slbc, 20)?;
+    let words = read_u32(slbc, 8)? as usize;
+    let n_pub = read_u32(slbc, 12)? as usize;
+    let n_rows = read_u32(slbc, 16)? as usize;
+    let n_muls = read_u32(slbc, 20)? as usize;
     let n_tables = read_u32(slbc, 24)?;
     let n_reads = read_u32(slbc, 28)?;
     if n_tables != 0 || n_reads != 0 {
@@ -70,15 +82,57 @@ pub fn lane18_compatible(slbc: &[u8], slrn: &[u8]) -> Result<(), String> {
     let def_off = slrn_def_offsets(slrn)?;
     let n_defs = def_off.len().saturating_sub(1);
     let n_in = read_u32(slrn, 8)? as usize;
-    // Fast pre-check against `ssq_kernel_improve` fixed room activation caps (half-budget per side).
-    if words >= 127
-        || n_pub >= 15
-        || n_in >= 15
-        || n_rows + n_muls >= 60
-        || n_defs >= 62
-        || slbc.len() + slrn.len() + 48 > 60 * 136
+    let frame_bytes = slbc.len().checked_add(slrn.len()).and_then(|n| n.checked_add(48)).ok_or("kernel frame overflow")?;
+    Ok(KernelShapeCounts { frame_bytes, words, n_pub, n_rows, n_muls, n_in, n_defs })
+}
+
+/// Check that a `(SLBC, SLRN)` pair fits the lane-18 `KernelBountyLeg` format (`n_tables == 0`,
+/// `n_reads == 0`, direct `Row`/`Carry`/`Sum`/`Mul` defs) and conservative per-side activation
+/// budgets for `ssq_kernel_improve`'s fixed room (reserving the 202-byte terms frame and optional
+/// 75-byte signer frame). `lane18_pair_compatible` enforces the exact old+new aggregate budgets
+/// during improvement, and `Transition::room` remains authoritative.
+pub fn lane18_compatible(slbc: &[u8], slrn: &[u8]) -> Result<(), String> {
+    let s = kernel_shape_counts(slbc, slrn)?;
+    let c = s.n_rows + s.n_muls;
+    if sponge_activations(s.frame_bytes) > 30
+        || 3 * s.n_pub + 2 * c + 2 * s.n_defs + s.n_in + 2 * s.words + 12 > 384
+        || s.n_defs + 2 * c + 5 > 192
     {
         return Err("kernel exceeds lane-18 fixed room bounds".into());
+    }
+    Ok(())
+}
+
+/// Exact aggregate old+new activation-budget precheck against `ssq_kernel_improve`'s fixed room
+/// (`sponge12 <= 64`, `linearLoop <= 384`, `constraintLoop <= 192`).
+pub(crate) fn lane18_pair_compatible(
+    old_slbc: &[u8],
+    old_slrn: &[u8],
+    new_slbc: &[u8],
+    new_slrn: &[u8],
+    payout: KernelPayout,
+) -> Result<(), String> {
+    let old = kernel_shape_counts(old_slbc, old_slrn)?;
+    let new = kernel_shape_counts(new_slbc, new_slrn)?;
+    let signer_acts = usize::from(matches!(payout, KernelPayout::Here(_)));
+    let total_sponge = sponge_activations(202)
+        + sponge_activations(old.frame_bytes)
+        + sponge_activations(new.frame_bytes)
+        + signer_acts;
+    let old_c = old.n_rows + old.n_muls;
+    let new_c = new.n_rows + new.n_muls;
+    let total_linear = 3 * old.n_pub
+        + old_c
+        + new_c
+        + old.n_defs
+        + new.n_defs
+        + new.n_in
+        + old.words
+        + new.words
+        + 12;
+    let total_constraint = new.n_defs + old_c + new_c + 5;
+    if total_sponge > 64 || total_linear > 384 || total_constraint > 192 {
+        return Err("kernel pair exceeds lane-18 fixed room bounds".into());
     }
     Ok(())
 }
@@ -235,8 +289,8 @@ impl Transition {
         if old_defs as u64 > terms.max_steps || new_defs > old_defs || new_defs as u64 > terms.max_steps {
             return Err("an order of more definitions than the kernel in force has, or than the terms allow".into());
         }
-        lane18_compatible(&before.slbc, &before.slrn)?;
         lane18_compatible(&new_slbc, &new_slrn)?;
+        lane18_pair_compatible(&before.slbc, &before.slrn, &new_slbc, &new_slrn, payout)?;
         if report.new_nodes > terms.max_nodes {
             return Err("a kernel of more nodes than the terms allow".into());
         }

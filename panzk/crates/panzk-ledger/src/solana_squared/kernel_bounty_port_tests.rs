@@ -204,7 +204,7 @@ fn compact_executions_and_tamper_controls() {
     let mut zero_def_off = imp.clone();
     zero_def_off.tape[tw + 8] = 0;
     assert!(zero_def_off.execute(books[1]).is_err(), "newDefOffW == 0 must be rejected");
-    // (f) old_defs > max_steps must be rejected (Kimi finding #2)
+    // (f) old_defs > max_steps must be rejected both by host and directly by the Lean book (Kimi #2)
     let mut low_steps_terms = terms;
     low_steps_terms.max_steps = 34; // old_defs == 35 > 34
     assert!(
@@ -221,7 +221,36 @@ fn compact_executions_and_tamper_controls() {
             imp_place,
         )
         .is_err(),
-        "old_defs > max_steps must be rejected"
+        "old_defs > max_steps must be rejected by host"
+    );
+    let mut book_low_steps = imp.clone();
+    book_low_steps.terms = low_steps_terms;
+    write_bytes_le_at(&mut book_low_steps.tape, 32, &terms_frame(&low_steps_terms));
+    assert!(
+        book_low_steps.execute(books[1]).is_err(),
+        "old_defs > max_steps must be rejected directly by Lean ssq_kernel_improve book"
+    );
+    // (g) bound creation must reject lane-18-incompatible (table-using or oversized) kernels (Kimi #3/R2-1)
+    let mut bad_tables_slbc = PRICED_SLBC.to_vec();
+    bad_tables_slbc[24..28].copy_from_slice(&1u32.to_le_bytes());
+    let bad_tables = KernelContract::new(bad_tables_slbc, PRICED_SLRN.to_vec());
+    assert!(address(vk, &terms, &bad_tables).is_err(), "table-using kernel must fail address()");
+    // Sponge boundary: 30 activations fits (4079 B -> 30 acts), 31 activations rejected (4080 B -> 31 acts).
+    assert_eq!(sponge_activations(4079), 30);
+    assert_eq!(sponge_activations(4080), 31);
+    // Construct a minimal valid-syntax oversized SLBC with 190 words -> 2*190 + 12 = 392 > 384 linearLoop budget.
+    let mut big_slbc = b"SLBC".to_vec();
+    for x in [1u32, 190, 0, 0, 0, 0, 0] {
+        big_slbc.extend(x.to_le_bytes());
+    }
+    let mut empty_slrn = b"SLRN".to_vec();
+    for x in [1u32, 0, 0] {
+        empty_slrn.extend(x.to_le_bytes());
+    }
+    assert!(lane18_compatible(&big_slbc, &empty_slrn).is_err(), "oversized linearLoop kernel must be rejected");
+    assert!(
+        lane18_pair_compatible(&big_slbc, &empty_slrn, &big_slbc, &empty_slrn, KernelPayout::Above).is_err(),
+        "oversized aggregate linearLoop pair must be rejected"
     );
 
     // 2. Second independent circuit: `two_lots` with `KernelPayout::Here(signer_home)`!

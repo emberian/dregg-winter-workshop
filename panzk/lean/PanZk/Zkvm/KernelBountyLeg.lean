@@ -26,7 +26,7 @@ namespace PanZk.Zkvm.KernelBountyLeg
 
 open SemVmRegionsEmit SemVmState SemDsl SolanaSquared.Book
 open SolanaSquared.MosaicLeg (Wire packOutsGo)
-open MlDsaBook (sameL xorL permW)
+open MlDsaBook (sameL xorL permW cellsW fromW shiftL)
 open ProofFission.Book (mulW)
 
 set_option autoImplicit false
@@ -45,35 +45,58 @@ def load (i : Wire) : SemM Wire := do
   let (lo, hi) ← consReadW (← shrW i 1).toConsPtr
   muxW (← bit0W i) hi lo
 
-def bytesDown (lo hi i : Wire) : SemM Wire := do
-  let mut a := lo
-  let mut b := hi
-  for k in List.range 3 do
-    let cut ← bit0W (← shrW i k.toUInt8)
-    let bits := 8 * 2 ^ k
-    a ← muxW cut (← orW (← shrW a bits.toUInt8) (← shlW b (64 - bits).toUInt8)) a
-    b ← muxW cut (← shrW b bits.toUInt8) b
-  return a
+def shiftList (bit : W .mask) (k : Nat) (xs : List Wire) : SemM (List Wire) := do
+  let ys ← shiftL k xs
+  (xs.zip ys).mapM fun (x, y) => muxW bit y x
+
+/-- Read `n` contiguous little-endian 64-bit words starting at unaligned `byteAddr` using
+one shared `(c0, c1, c2)` byte-shift network with linear `^w` combines (`shiftL`).
+Caller's tape must provide at least 2 guard words past `byteAddr + 8 * n`. -/
+def readWords (byteAddr : Wire) (n : Nat) : SemM (List Wire) := do
+  let i ← shrW byteAddr 3
+  let cells ← cellsW (← shrW i 1) 0 ((n + 3) / 2)
+  let mut xs ← fromW (← bit0W i) cells (n + 1)
+  xs ← shiftList (← bit0W byteAddr) 8 xs
+  xs ← shiftList (← bit0W (← shrW byteAddr 1)) 16 xs
+  let c2 ← bit0W (← shrW byteAddr 2)
+  let ys ← shiftL 32 xs
+  ((xs.take n).zip (ys.take n)).mapM fun (x, y) => muxW c2 y x
 
 def wordAt (byteAddr : Wire) (off := 0) : SemM Wire := do
-  let addr ← plus byteAddr off
-  let i ← shrW addr 3
-  bytesDown (← load i) (← load (← plus i 1)) addr
+  let addr ← if off == 0 then pure byteAddr else plus byteAddr off
+  let ws ← readWords addr 1
+  pure (ws[0]?.getD (← lit 0))
 
 def u32At (byteAddr : Wire) (off := 0) : SemM Wire := do
   andW (← wordAt byteAddr off) (← lit 0xffffffff)
 
-def octetAt (byteAddr : Wire) (off := 0) : SemM Wire := do
-  andW (← wordAt byteAddr off) (← lit 0xff)
+def packChunksLE (bs : List UInt8) : List (Nat × Nat) :=
+  let nChunks := (bs.length + 7) / 8
+  (List.range nChunks).map fun ci =>
+    let chunk := (bs.drop (8 * ci)).take 8
+    let val := chunk.zipIdx.foldl (fun acc (b, k) => acc + b.toNat * 2 ^ (8 * k)) 0
+    let mask := if chunk.length == 8 then (2 ^ 64) - 1 else (2 ^ (8 * chunk.length)) - 1
+    (val, mask)
 
-def expectByte (p : Wire) (off : Nat) (val : Nat) : SemM Unit := do
-  requireEqW (← octetAt p off) (← lit val)
-
+/-- Check an exact ASCII literal at `p + off` in 64-bit word chunks (`readWords`). -/
 def expectAscii (p : Wire) (off : Nat) (s : String) : SemM Unit := do
-  let mut k := 0
-  for b in s.toUTF8.toList do
-    expectByte p (off + k) b.toNat
-    k := k + 1
+  let chunks := packChunksLE s.toUTF8.toList
+  let ws ← readWords (← plus p off) chunks.length
+  for (w, (val, mask)) in ws.zip chunks do
+    if mask == (2 ^ 64) - 1 then
+      requireEqW w (← lit val)
+    else
+      requireEqW (← andW w (← lit mask)) (← lit val)
+
+/-- Check an exact 8-byte-aligned ASCII literal starting at word offset `wordOff`. -/
+def expectAlignedAscii (wordOff : Wire) (s : String) : SemM Unit := do
+  let chunks := packChunksLE s.toUTF8.toList
+  for ((val, mask), ci) in chunks.zipIdx do
+    let w ← load (← plus wordOff ci)
+    if mask == (2 ^ 64) - 1 then
+      requireEqW w (← lit val)
+    else
+      requireEqW (← andW w (← lit mask)) (← lit val)
 
 def dwOfList (xs : List Wire) (z : Wire) : DW :=
   ⟨xs[0]?.getD z, xs[1]?.getD z, xs[2]?.getD z, xs[3]?.getD z⟩
@@ -118,7 +141,7 @@ def sponge12 : SemM Wire := do
   let pad ← subW (← shlW unit 5) unit
   let stop ← shrW n 3
   let more ← (← lit 136) <=w n
-  let raw ← MlDsaBook.fromW (← bit0W p) (← MlDsaBook.cellsW (← shrW p 1) 0 9) 17
+  let raw ← fromW (← bit0W p) (← cellsW (← shrW p 1) 0 9) 17
   let input ← raw.zipIdx.mapM fun (x, k) => do
     let i ← lit k
     let last ← i === stop
@@ -140,22 +163,23 @@ def hashFrame (wordOff byteLen : Wire) : SemM DW := do
 `terms.fits()`, and return `[reward, given, w_mul, w_and, w_shifted, w_shout, max_steps, max_nodes]`. -/
 def checkTerms (termsWordOff : Wire) : SemM (List Wire) := do
   let p ← shlW termsWordOff 3
-  requireEqW (← wordAt p 0) (← lit 34)
-  expectAscii p 8 "solana-squared.vk.kernel-bounty/v1"
+  requireEqW (← load termsWordOff) (← lit 34)
+  expectAlignedAscii (← plus termsWordOff 1) "solana-squared.vk.kernel-bounty/v1"
   requireEqW (← wordAt p 42) (← lit 32)
   requireEqW (← wordAt p 82) (← lit 32)
   requireEqW (← wordAt p 122) (← lit 72)
   let dg ← hashFrame termsWordOff (← lit 202)
   sameD (dwAt 6) dg
-  let reward ← wordAt p 130
-  let given ← wordAt p 138
-  let wMul ← wordAt p 146
-  let wAnd ← wordAt p 154
-  let wShifted ← wordAt p 162
-  let wShout ← wordAt p 170
-  let maxSteps ← wordAt p 178
-  let maxNodes ← wordAt p 186
+  let ns ← readWords (← plus p 130) 8
   let z ← lit 0
+  let reward := ns[0]?.getD z
+  let given := ns[1]?.getD z
+  let wMul := ns[2]?.getD z
+  let wAnd := ns[3]?.getD z
+  let wShifted := ns[4]?.getD z
+  let wShout := ns[5]?.getD z
+  let maxSteps := ns[6]?.getD z
+  let maxNodes := ns[7]?.getD z
   let anyW ← orW (← orW wMul wAnd) (← orW wShifted wShout)
   requireLtW z anyW
   requireLtW z maxSteps
@@ -166,9 +190,9 @@ def checkTerms (termsWordOff : Wire) : SemM (List Wire) := do
 Returns `(innerDigest, slbcByteAddr, slrnByteAddr)`. -/
 def checkKernelFrame (frameW slbcLen slrnLen : Wire) : SemM (DW × Wire × Wire) := do
   let p ← shlW frameW 3
-  requireEqW (← wordAt p 0) (← lit 24)
-  expectAscii p 8 "solana-squared.kernel/v1"
-  requireEqW (← wordAt p 32) slbcLen
+  requireEqW (← load frameW) (← lit 24)
+  expectAlignedAscii (← plus frameW 1) "solana-squared.kernel/v1"
+  requireEqW (← load (← plus frameW 4)) slbcLen
   let slbcByte ← plus p 40
   let slrnLenOff ← addW slbcByte slbcLen
   requireEqW (← wordAt slrnLenOff 0) slrnLen
@@ -247,9 +271,13 @@ def termWalk : SemM Wire := do
   let isInsp ← orW isBirth isDead
   let isRemap ← mode === three
   let (nextP, a0', c0', c1', c2', c3', c4', c5', c6') ← withGuard more do
-    let w ← u32At p 0
-    let tag ← octetAt p 4
-    let arg ← octetAt p 5
+    let ws ← readWords p 2
+    let w0 := ws[0]?.getD z
+    let w1 := ws[1]?.getD z
+    let w ← andW w0 (← lit 0xffffffff)
+    let hi32 ← shrW w0 32
+    let tag ← andW hi32 (← lit 0xff)
+    let arg ← andW (← shrW hi32 8) (← lit 0xff)
     let isRsm ← tag === (← lit 0x80)
     let tlen ← muxW isRsm (← lit 10) (← lit 6)
     let nextP ← addW p tlen
@@ -259,17 +287,17 @@ def termWalk : SemM Wire := do
       let isPlain ← notW isRsm
       let isId ← tag === z
       requireW (← orW isRsm (← andW (← tag <w (← lit 8)) (← orW (← notW isId) (← arg === z))))
-      let ash ← octetAt p 6
-      let kk ← octetAt p 7
-      let start ← octetAt p 8
-      let lenm1 ← octetAt p 9
+      let ash ← andW (← shrW hi32 16) (← lit 0xff)
+      let kk ← shrW hi32 24
+      let start ← andW w1 (← lit 0xff)
+      let lenm1 ← andW (← shrW w1 8) (← lit 0xff)
       let rsmOk ← andW (← andW (← arg <w (← lit 64)) (← ash <w (← lit 64)))
         (← andW (← kk <w (← lit 7)) (← andW (← start <w (← lit 64)) (← lenm1 <w (← lit 64))))
       requireW (← orW isPlain rsmOk)
       muxW isId z one
     -- Mode 1 & 2: inspectFormTerms
     let (idAdd, sllAdd, othAdd, ta) ← withGuard isInsp do
-      let ta ← orW (← shlW tag 8) arg
+      let ta ← (← shlW tag 8) ^w arg
       let isT ← w === a0
       let isId ← andW isT (← ta === z)
       let isSll1 ← andW isT (← ta === (← lit 0x0101))
@@ -288,15 +316,19 @@ def termWalk : SemM Wire := do
       pure (← muxW isId one z, ← muxW isSll1 one z, ← muxW isOth one z, ta)
     -- Mode 3: checkRemapTerms
     let nextNew ← withGuard isRemap do
-      let v ← u32At a0 0
+      let nws ← readWords a0 2
+      let nw0 := nws[0]?.getD z
+      let nw1 := nws[1]?.getD z
+      let v ← andW nw0 (← lit 0xffffffff)
       let base ← addW a1 (← shlW w 2)
       requireEqW (← load base) one
       requireEqW (← load (← plus base 1)) v
       requireEqW (← load (← plus base 3)) z
-      requireEqW (← octetAt a0 4) tag
-      requireEqW (← octetAt a0 5) arg
+      let nhi32 ← shrW nw0 32
+      requireEqW (← andW nhi32 (← lit 0xffff)) (← andW hi32 (← lit 0xffff))
       let _ ← withGuard isRsm do
-        requireEqW (← u32At p 6) (← u32At a0 6)
+        requireEqW (← shrW nhi32 16) (← shrW hi32 16)
+        requireEqW (← andW nw1 (← lit 0xffff)) (← andW w1 (← lit 0xffff))
         pure z
       addW a0 tlen
     let a0Next ← muxW isRemap nextNew a0
@@ -320,40 +352,54 @@ def scanOneForm (p maxW : Wire) : SemM (Wire × Wire × Wire) := do
   pure (ws[0]?.getD z, ws[1]?.getD z, ← plus nTerms 1)
 
 def inspectForm (p targetW inspMode tableW bound : Wire) : SemM (List Wire) := do
-  let k ← wordAt p 0
-  let nTerms ← u32At p 8
   let z ← lit 0
+  let fws ← readWords p 2
+  let k := fws[0]?.getD z
+  let nTerms ← andW (fws[1]?.getD z) (← lit 0xffffffff)
   let res ← callW (← lit 3) (← plus p 12) nTerms [inspMode, targetW, tableW, bound, z, z, z, z, z, z, z]
   let ws ← unpack res 8
   pure ([ws[0]?.getD z, k, nTerms] ++ ws.drop 1)
 
 def checkRemapForm (pOld pNew wordInfoW : Wire) : SemM (Wire × Wire) := do
-  requireEqW (← wordAt pOld 0) (← wordAt pNew 0)
-  let nt ← u32At pOld 8
-  requireEqW (← u32At pNew 8) nt
   let z ← lit 0
+  let ows ← readWords pOld 2
+  let nws ← readWords pNew 2
+  requireEqW (ows[0]?.getD z) (nws[0]?.getD z)
+  let nt ← andW (ows[1]?.getD z) (← lit 0xffffffff)
+  requireEqW (← andW (nws[1]?.getD z) (← lit 0xffffffff)) nt
   let res ← callW (← lit 3) (← plus pOld 12) nt [← lit 3, ← plus pNew 12, wordInfoW, z, z, z, z, z, z, z, z]
   let ws ← unpack res 2
   pure (ws[0]?.getD z, ws[1]?.getD z)
 
 /-! ## Shared inline helpers (bare mul, kind defines, sum row) -/
 
-/-- Read a bare single-term form (`k == 0, nTerms == 1, tag == 0, arg == 0`). -/
-def readBareForm (p : Wire) : SemM (Wire × Wire) := do
-  let z ← lit 0
-  requireEqW (← wordAt p 0) z
-  requireEqW (← u32At p 8) (← lit 1)
-  let w ← u32At p 12
-  requireEqW (← octetAt p 16) z
-  requireEqW (← octetAt p 17) z
-  pure (← plus p 18, w)
-
-/-- Decode a bare product mul `[a, b, lo, hi]` at `mulByte`, checking `lo != hi` and `lo, hi ∉ {a, b}`. -/
+/-- Decode a 72-byte bare product mul `[a, b, lo, hi]` (four 18-byte bare forms `k=0, n=1, tag=0, arg=0`)
+in a single `readWords mulByte 9`, checking `lo != hi` and `lo, hi ∉ {a, b}`. -/
 def readBareMul (mulByte : Wire) : SemM (List Wire) := do
-  let (p1, a) ← readBareForm mulByte
-  let (p2, b) ← readBareForm p1
-  let (p3, lo) ← readBareForm p2
-  let (_, hi) ← readBareForm p3
+  let z ← lit 0
+  let ws ← readWords mulByte 9
+  let w0 := ws[0]?.getD z; let w1 := ws[1]?.getD z; let w2 := ws[2]?.getD z
+  let w3 := ws[3]?.getD z; let w4 := ws[4]?.getD z; let w5 := ws[5]?.getD z
+  let w6 := ws[6]?.getD z; let w7 := ws[7]?.getD z; let w8 := ws[8]?.getD z
+  -- Form 0 (`a`, bytes 0..18): k0=0, n0=1, a, tag0=arg0=0; Form 1 k1[0..6]=0.
+  requireEqW w0 z
+  requireEqW (← andW w1 (← lit 0xffffffff)) (← lit 1)
+  let a ← shrW w1 32
+  requireEqW w2 z
+  -- Form 1 (`b`, bytes 18..36): k1[6..8]=0, n1=1, b, tag1=arg1=0; Form 2 k2[0..4]=0.
+  requireEqW (← andW w3 (← lit 0xffffffffffff)) (← lit 0x10000)
+  let bLo ← shrW w3 48
+  let bHi ← andW w4 (← lit 0xffff)
+  let b ← bLo ^w (← shlW bHi 16)
+  requireEqW (← shrW w4 16) z
+  -- Form 2 (`lo`, bytes 36..54): k2[4..8]=0, n2=1, lo, tag2=arg2=0; Form 3 k3[0..2]=0.
+  requireEqW w5 (← lit 0x100000000)
+  let lo ← andW w6 (← lit 0xffffffff)
+  requireEqW (← shrW w6 32) z
+  -- Form 3 (`hi`, bytes 54..72): k3[2..8]=0, n3=1, hi, tag3=arg3=0.
+  requireEqW w7 (← lit 0x1000000000000)
+  requireEqW (← andW w8 (← lit 0xffff00000000ffff)) z
+  let hi ← andW (← shrW w8 16) (← lit 0xffffffff)
   requireW (← notW (← lo === hi))
   requireW (← notW (← lo === a))
   requireW (← notW (← lo === b))
@@ -401,19 +447,22 @@ def checkKindDefines (rowByte x kind inspMode tableW bound : Wire) : SemM Unit :
     let noCin ← f2N === two
     let hasCin ← f2N === (← lit 3)
     requireW (← orW noCin hasCin)
-    requireEqW (← u32At f2Byte 12) x
-    requireEqW (← octetAt f2Byte 16) z
-    requireEqW (← octetAt f2Byte 17) z
-    requireEqW (← u32At f2Byte 18) x
-    requireEqW (← octetAt f2Byte 22) one
-    requireEqW (← octetAt f2Byte 23) one
+    let cws ← readWords (← plus f2Byte 12) 3
+    let c0 := cws[0]?.getD z
+    let c1 := cws[1]?.getD z
+    let c2 := cws[2]?.getD z
+    -- Bytes 12..18: (x, tag=0, arg=0); bytes 18..24: (x, tag=1, arg=1).
+    requireEqW (← andW c0 (← lit 0xffffffffffff)) x
+    requireEqW (← shrW c0 48) (← andW x (← lit 0xffff))
+    requireEqW (← andW c1 (← lit 0xffffffff)) (← (← shrW x 16) ^w (← lit 0x01010000))
     requireW (← orW hasCin (← (g f2 1) <=w one))
-    let cinW ← u32At f2Byte 24
-    let cinTA ← orW (← shlW (← octetAt f2Byte 28) 8) (← octetAt f2Byte 29)
+    let cinW ← shrW c1 32
+    let cinTA_le ← andW c2 (← lit 0xffff)
     let _ ← withGuard hasCin do
       requireEqW (g f2 1) z
       requireW (← notW (← cinW === x))
-      requireEqW cinTA (← lit 0x023f)
+      -- Byte 28 = tag 0x02 (Srl), byte 29 = arg 0x3f (63) -> LE u16 0x3f02.
+      requireEqW cinTA_le (← lit 0x3f02)
       pure z
     for f in [f0, f1] do
       requireEqW (g f 3) z
@@ -500,9 +549,9 @@ def linearLoop : SemM Wire := do
       addW cur (← muxW isMul (← lit 16) (← lit 12))
     -- Mode 3: checkInputs
     let _ ← withGuard isIns do
-      let p ← addW a0 (← shlW cur 3)
-      let w ← u32At p 0
-      let at_ ← u32At p 4
+      let pair ← wordAt (← addW a0 (← shlW cur 3)) 0
+      let w ← andW pair (← lit 0xffffffff)
+      let at_ ← shrW pair 32
       requireLtW at_ a3
       requireLtW at_ a2
       requireEqW (← u32At (← addW a1 (← shlW at_ 2)) 0) w
@@ -521,10 +570,12 @@ def linearLoop : SemM Wire := do
       requireEqW (← load (← plus base 1)) v
       requireEqW (← load (← plus base 3)) z
       pure z
-    -- Mode 5: checkProducers
+    -- Mode 5: checkProducers (every `Def::Mul` in `0..nNewDefs` has already been verified as a
+    -- 72-byte bare mul by Region 5 mode 0, so `lo` is at byte 48 and `hi` is at byte 66).
     let _ ← withGuard isProd do
-      let b ← load (← addW a0 (← shlW cur 1))
-      let prod ← load (← plus (← addW a0 (← shlW cur 1)) 1)
+      let bBase ← addW a0 (← shlW cur 1)
+      let b ← load bBase
+      let prod ← load (← plus bBase 1)
       let isIn ← b === z
       let _ ← withGuard isIn do
         requireLtW prod a2
@@ -534,16 +585,20 @@ def linearLoop : SemM Wire := do
         let step ← subKW b 1#64
         requireLtW step a5
         let dByte ← addW a3 (← load (← addW a4 step))
-        let dk ← u32At dByte 0
+        let dws ← readWords dByte 2
+        let dw0 := dws[0]?.getD z
+        let dw1 := dws[1]?.getD z
+        let dk ← andW dw0 (← lit 0xffffffff)
         let isMul ← dk === (← lit 5)
         let _ ← withGuard (← notW isMul) do
-          requireEqW (← u32At dByte 4) cur
+          requireEqW (← shrW dw0 32) cur
           pure z
         let _ ← withGuard isMul do
-          let mIdx ← u32At dByte 12
+          let mIdx ← shrW dw1 32
           let mByte ← addW a6 (← load (← addW a7 mIdx))
-          let ms ← readBareMul mByte
-          requireW (← orW (← cur === (ms[2]?.getD z)) (← cur === (ms[3]?.getD z)))
+          let lo ← u32At mByte 48
+          let hi ← u32At mByte 66
+          requireW (← orW (← cur === lo) (← cur === hi))
           pure z
         pure z
       pure z
@@ -598,14 +653,15 @@ def parseSlbc (slbcByte slbcLen rowOffW mulOffW : Wire) : SemM (List Wire) := do
   let z ← lit 0
   let one ← lit 1
   requireLeW (← lit 32) slbcLen
-  requireEqW (← u32At slbcByte 0) (← lit 0x43424c53)
-  requireEqW (← u32At slbcByte 4) one
-  let words ← u32At slbcByte 8
-  let nPub ← u32At slbcByte 12
-  let nRows ← u32At slbcByte 16
-  let nMuls ← u32At slbcByte 20
-  requireEqW (← u32At slbcByte 24) z
-  requireEqW (← u32At slbcByte 28) z
+  let hdr ← readWords slbcByte 4
+  let h0 := hdr[0]?.getD z; let h1 := hdr[1]?.getD z
+  let h2 := hdr[2]?.getD z; let h3 := hdr[3]?.getD z
+  requireEqW h0 (← lit 0x0000000143424c53)
+  let words ← andW h1 (← lit 0xffffffff)
+  let nPub ← shrW h1 32
+  let nRows ← andW h2 (← lit 0xffffffff)
+  let nMuls ← shrW h2 32
+  requireEqW h3 z
   let pubByte ← plus slbcByte 32
   let _ ← callW (← lit 4) pubByte nPub [one, words, z, z, z, z, z, z, z]
   let rowsByte ← addW pubByte (← shlW nPub 2)
@@ -626,9 +682,9 @@ def parseSlbc (slbcByte slbcLen rowOffW mulOffW : Wire) : SemM (List Wire) := do
 def parseSlrn (slrnByte slrnLen defOffW : Wire) : SemM (List Wire) := do
   let z ← lit 0
   requireLeW (← lit 16) slrnLen
-  requireEqW (← u32At slrnByte 0) (← lit 0x4e524c53)
-  requireEqW (← u32At slrnByte 4) (← lit 1)
-  let nIn ← u32At slrnByte 8
+  let hdr ← readWords slrnByte 2
+  requireEqW (hdr[0]?.getD z) (← lit 0x000000014e524c53)
+  let nIn ← andW (hdr[1]?.getD z) (← lit 0xffffffff)
   let inByte ← plus slrnByte 12
   let nDefsByte ← addW inByte (← shlW nIn 3)
   let nDefs ← u32At nDefsByte 0
@@ -687,17 +743,20 @@ def constraintLoop : SemM Wire := do
     -- Mode 0: new_defs[idx]
     let (defIsWord, defRByte, defX, defKind, defIsMul, defMByte) ← withGuard isDef do
       let dByte ← addW newSlrnByte (← load (← addW newDefOffW idx))
-      let dk ← u32At dByte 0
+      let dws ← readWords dByte 2
+      let dw0 := dws[0]?.getD z
+      let dw1 := dws[1]?.getD z
+      let dk ← andW dw0 (← lit 0xffffffff)
       let isMul ← dk === (← lit 5)
       let isWord ← notW isMul
       let (rb, x, kind) ← withGuard isWord do
-        let x ← u32At dByte 4
-        let rIdx ← u32At dByte 8
+        let x ← shrW dw0 32
+        let rIdx ← andW dw1 (← lit 0xffffffff)
         requireLtW rIdx nNewRows
         let kind ← muxW (← dk === z) z (← muxW (← dk === two) one two)
         pure (← addW newSlbcByte (← load (← addW newRowOffW rIdx)), x, kind)
       let mb ← withGuard isMul do
-        let mIdx ← u32At dByte 12
+        let mIdx ← shrW dw1 32
         requireLtW mIdx nNewMuls
         addW newSlbcByte (← load (← addW newMulOffW mIdx))
       pure (isWord, rb, x, kind, isMul, mb)
@@ -832,17 +891,18 @@ Accepts both plain `Sll(1)` (`tag=1, arg=1`, 6 bytes) and `bounty_hunter::Ops::s
 equivalent canonical `Rsm { rot: 63, ash: 0, mask: { k: 6, start: 1, lenm1: 62 } }` (10 bytes). -/
 def readSumTerm (p : Wire) : SemM (Wire × W .mask × W .mask × Wire) := do
   let z ← lit 0
-  let one ← lit 1
-  let w ← u32At p 0
-  let tag ← octetAt p 4
-  let arg ← octetAt p 5
-  let isId ← andW (← tag === z) (← arg === z)
-  let isPlainSll1 ← andW (← tag === one) (← arg === one)
-  let isRsm ← tag === (← lit 0x80)
-  let isRsmSll1 ← andW isRsm (← andW (← arg === (← lit 63))
-    (← andW (← (← octetAt p 6) === z)
-      (← andW (← (← octetAt p 7) === (← lit 6))
-        (← andW (← (← octetAt p 8) === one) (← (← octetAt p 9) === (← lit 62))))))
+  let ws ← readWords p 2
+  let w0 := ws[0]?.getD z
+  let w1 := ws[1]?.getD z
+  let w ← andW w0 (← lit 0xffffffff)
+  let hi32 ← shrW w0 32
+  let ta16 ← andW hi32 (← lit 0xffff)
+  let isId ← ta16 === z
+  let isPlainSll1 ← ta16 === (← lit 0x0101)
+  let isRsm ← (← andW hi32 (← lit 0xff)) === (← lit 0x80)
+  -- Bytes 4..8: tag=0x80, arg=63(0x3f), ash=0x00, k=6(0x06) -> LE u32 0x06003f80.
+  -- Bytes 8..10: start=1(0x01), lenm1=62(0x3e) -> LE u16 0x3e01.
+  let isRsmSll1 ← andW (← hi32 === (← lit 0x06003f80)) (← (← andW w1 (← lit 0xffff)) === (← lit 0x3e01))
   let isSll1 ← orW isPlainSll1 isRsmSll1
   let tlen ← muxW isRsm (← lit 10) (← lit 6)
   pure (w, isId, isSll1, ← addW p tlen)
@@ -851,20 +911,23 @@ def readSumTerm (p : Wire) : SemM (Wire × W .mask × W .mask × Wire) := do
 term ordering or `Sll(1)` vs canonical `Rsm(63,0,6,1,62)` encoding inside each form. -/
 def checkSumRow (rowByte u v zOut : Wire) : SemM Unit := do
   let z ← lit 0
-  requireEqW (← wordAt rowByte 0) z
-  requireEqW (← u32At rowByte 8) (← lit 2)
+  let h0 ← readWords rowByte 2
+  requireEqW (h0[0]?.getD z) z
+  requireEqW (← andW (h0[1]?.getD z) (← lit 0xffffffff)) (← lit 2)
   let (t0w, _, t0s, p01) ← readSumTerm (← plus rowByte 12)
   let (t1w, _, t1s, f1Byte) ← readSumTerm p01
   requireW (← andW t0s t1s)
   requireW (← orW (← andW (← t0w === v) (← t1w === zOut)) (← andW (← t0w === zOut) (← t1w === v)))
-  requireEqW (← wordAt f1Byte 0) z
-  requireEqW (← u32At f1Byte 8) (← lit 2)
+  let h1 ← readWords f1Byte 2
+  requireEqW (h1[0]?.getD z) z
+  requireEqW (← andW (h1[1]?.getD z) (← lit 0xffffffff)) (← lit 2)
   let (s0w, _, s0s, p11) ← readSumTerm (← plus f1Byte 12)
   let (s1w, _, s1s, f2Byte) ← readSumTerm p11
   requireW (← andW s0s s1s)
   requireW (← orW (← andW (← s0w === u) (← s1w === zOut)) (← andW (← s0w === zOut) (← s1w === u)))
-  requireEqW (← wordAt f2Byte 0) z
-  requireEqW (← u32At f2Byte 8) (← lit 6)
+  let h2 ← readWords f2Byte 2
+  requireEqW (h2[0]?.getD z) z
+  requireEqW (← andW (h2[1]?.getD z) (← lit 0xffffffff)) (← lit 6)
   let mut mask := z
   let mut cur ← plus f2Byte 12
   for _ in List.range 6 do
@@ -879,7 +942,8 @@ def checkSumRow (rowByte u v zOut : Wire) : SemM Unit := do
     let bit ← muxW m0 (← lit 1) (← muxW m1 (← lit 2) (← muxW m2 (← lit 4)
       (← muxW m3 (← lit 8) (← muxW m4 (← lit 16) (← muxW m5 (← lit 32) z)))))
     requireLtW z bit
-    mask ← orW mask bit
+    -- XOR of 6 one-hot bits equals 63 iff all 6 distinct bits appear once each.
+    mask ← mask ^w bit
   requireEqW mask (← lit 63)
 
 /-- Region 6: verify `left` `Factor` passes starting at `idx`. Carry: `[metaW]`. -/
@@ -1121,10 +1185,11 @@ def improveEntry : SemM Wire := do
   let txAbove ← hashD (← hashD zeroD (← hashD salt due)) key
   let txHere ← withGuard isHere do
     let sp ← shlW (← lit 76) 3
-    requireEqW (← wordAt sp 0) (← lit 27)
-    expectAscii sp 8 "solana-squared.vk.signer/v1"
+    requireEqW (← load (← lit 76)) (← lit 27)
+    expectAlignedAscii (← lit 77) "solana-squared.vk.signer/v1"
     requireEqW (← wordAt sp 35) (← lit 32)
-    let fInFrame : DW := ⟨← wordAt sp 43, ← wordAt sp 51, ← wordAt sp 59, ← wordAt sp 67⟩
+    let fws ← readWords (← plus sp 43) 4
+    let fInFrame := dwOfList fws z
     sameD fInFrame finder
     let signerVk ← hashFrame (← lit 76) (← lit 75)
     let signerHome ← chainM zeroD [signerVk, zeroD, zeroD, ⟨← lit 5, z, z, z⟩]
