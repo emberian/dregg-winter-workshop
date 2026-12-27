@@ -470,6 +470,10 @@ impl<R: L1Rpc> VaultClient<R> {
 }
 
 impl<R: L1Rpc> Settling<'_, R> {
+    pub(super) fn last_refusal(&self) -> Option<&str> {
+        self.refused.last().map(String::as_str)
+    }
+
     fn no(&mut self, why: impl Into<String>) -> Result<bool, String> {
         self.refused.push(why.into());
         Ok(false)

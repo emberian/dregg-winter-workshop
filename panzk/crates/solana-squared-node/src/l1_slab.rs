@@ -26,6 +26,7 @@ trait By<R: L1Rpc> {
     fn head(&self, account: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String>;
     /// Whether L1 took all of them.
     fn send_all(&mut self, all: &[Call]) -> Result<bool, String>;
+    fn refused_size(&self) -> bool { false }
 }
 
 impl<R: L1Rpc> By<R> for Settling<'_, R> {
@@ -39,6 +40,10 @@ impl<R: L1Rpc> By<R> for Settling<'_, R> {
 
     fn send_all(&mut self, all: &[Call]) -> Result<bool, String> {
         self.sent_all(all, false)
+    }
+
+    fn refused_size(&self) -> bool {
+        self.last_refusal().is_some_and(packet_refused)
     }
 }
 
@@ -346,7 +351,7 @@ struct One<'a> {
 
 impl One<'_> {
     /// What can go out together next, from wherever the account is; nothing when the proof is checked.
-    fn next<R: L1Rpc>(&mut self, by: &impl By<R>) -> Result<Vec<Call>, String> {
+    fn next<R: L1Rpc>(&mut self, by: &impl By<R>, chunk: usize) -> Result<Vec<Call>, String> {
         let (p, at, key, payer) = (&self.c.proof, self.at, self.key, by.l1().payer()?.pubkey());
         let ix = |accounts: Vec<AccountMeta>, data: Vec<u8>| Instruction { program_id: Pubkey::new_from_array(self.c.verifier), accounts, data };
         let own = || vec![AccountMeta::new(payer, true), rw(at)];
@@ -371,10 +376,10 @@ impl One<'_> {
                 }
                 let from = wire::stage_payload_off_for_tier(p.security_tier).ok_or("a proof of no tier")?;
                 let written = u32::from_le_bytes(bytes_at(&h, wire::STAGE_WRITTEN)?) as usize;
-                let last = p.proof_bytes.chunks(CHUNK).count() - 1;
-                let missing = p.proof_bytes.chunks(CHUNK).enumerate().filter(|(i, piece)| has[from + i * CHUNK..][..piece.len()] != **piece || *i == last && written < p.proof_bytes.len());
+                let last = p.proof_bytes.chunks(chunk).count() - 1;
+                let missing = p.proof_bytes.chunks(chunk).enumerate().filter(|(i, piece)| has[from + i * chunk..][..piece.len()] != **piece || *i == last && written < p.proof_bytes.len());
                 let pieces: Vec<Call> =
-                    missing.map(|(i, piece)| Call::new(vec![ix(own(), [&[wire::OP_WRITE_STAGE][..], &((i * CHUNK) as u32).to_le_bytes(), piece].concat())], WRITE_UNITS)).collect();
+                    missing.map(|(i, piece)| Call::new(vec![ix(own(), [&[wire::OP_WRITE_STAGE][..], &((i * chunk) as u32).to_le_bytes(), piece].concat())], WRITE_UNITS)).collect();
                 Ok(if pieces.is_empty() { vec![Call::new(vec![ix(vec![AccountMeta::new(payer, true), ro(key), rw(at)], vec![wire::OP_FREEZE_STAGE])], HEAVY_UNITS)] } else { pieces })
             }
             _ => {
@@ -395,16 +400,39 @@ impl One<'_> {
     }
 }
 
+const LEGACY_WRITE: usize = 900;
+
+/// Only retry size or version errors. A program refusal is final.
+pub(super) fn packet_refused(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("custom program error") || lower.contains("error processing instruction") {
+        return false;
+    }
+    ["too large", "too big", "transaction size", "unsupported transaction version", "unsupported version",
+        "v1 unsupported", "transaction version (1) is not supported", "version 1 is not supported"]
+        .iter().any(|s| lower.contains(s))
+}
+
+#[test]
+fn only_a_packet_refusal_retries_the_proof_at_legacy_size() {
+    assert!(packet_refused("Transaction too large for legacy RPC"));
+    assert!(packet_refused("Transaction version (1) is not supported"));
+    assert!(!packet_refused("Error processing Instruction 0: account data too large"));
+    assert!(!packet_refused("blockhash expired"));
+    assert!(!packet_refused("insufficient funds"));
+}
+
 /// Have the proofs checked, from wherever their accounts are: whether they are, and where. What can go out together does, of each and of all of them: the pieces, which the program takes in any order, and
 /// then the calls that check, of which each goes on from the one before and it is known here how many it takes. So any number of proofs take some blocks, and not some for each of them, nor one for each
 /// of its hundred transactions, while every later batch waits.
 fn checked<R: L1Rpc>(by: &mut (impl By<R> + Sync), all: &[SlabCheck]) -> Result<Option<Vec<Pubkey>>, String> {
     let mut all = all.iter().map(|c| Ok(One { c, key: by.l1().circuit_of(c)?, at: by.l1().stage(c)?, heads: None, asked: 0 })).collect::<Result<Vec<_>, String>>()?;
+    let mut chunk = CHUNK;
     for _ in 0..MOST_CALLS {
         // Each reads its account, and one of them is reckoned with here before its check. None waits for another's answer.
         let (seen, mut calls) = (&*by, vec![]);
         let next: Vec<Result<Vec<Call>, String>> = std::thread::scope(|s| {
-            let work: Vec<_> = all.iter_mut().map(|one| s.spawn(move || one.next(seen))).collect();
+            let work: Vec<_> = all.iter_mut().map(|one| s.spawn(move || one.next(seen, chunk))).collect();
             work.into_iter().map(|w| w.join().unwrap_or_else(|_| Err("a thread that looked after a proof panicked".into()))).collect()
         });
         for some in next {
@@ -413,8 +441,15 @@ fn checked<R: L1Rpc>(by: &mut (impl By<R> + Sync), all: &[SlabCheck]) -> Result<
         if calls.is_empty() {
             return Ok(Some(all.iter().map(|one| one.at).collect()));
         }
-        if !by.send_all(&calls)? {
-            return Ok(None);
+        // A packet-size refusal may follow successful writes. Recompute
+        // holes from the stage accounts before sending legacy-sized pieces.
+        let wide = chunk == CHUNK && calls.iter().any(|c| c.instructions.iter().any(|i|
+            i.data.first() == Some(&wire::OP_WRITE_STAGE) && i.data.len() > 5 + LEGACY_WRITE));
+        match by.send_all(&calls) {
+            Ok(true) => {}
+            Ok(false) if wide && by.refused_size() => chunk = LEGACY_WRITE,
+            Err(e) if wide && packet_refused(&e) => chunk = LEGACY_WRITE,
+            other => return other.map(|_| None),
         }
     }
     Err(format!("proofs whose check does not end after {MOST_CALLS} turns"))
