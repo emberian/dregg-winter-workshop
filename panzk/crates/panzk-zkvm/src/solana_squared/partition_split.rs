@@ -24,6 +24,8 @@ use crate::bushel_host::digest50;
 /// Load only the size this split needs, including in the wallet.
 fn split_circuit(at: usize) -> &'static LoadedSlabCircuit {
     static CIRCUITS: [OnceLock<LoadedSlabCircuit>; SIZES.len()] = [const { OnceLock::new() }; SIZES.len()];
+    // Only the standalone browser prover packs these tables in its build script.
+    #[cfg(any(feature = "full", not(target_arch = "wasm32")))]
     const BYTES: [&[u8]; SIZES.len()] = [
         include_bytes!("../../artifacts/private_defi/split_3.slbc"),
         include_bytes!("../../artifacts/private_defi/split_6.slbc"),
@@ -31,7 +33,20 @@ fn split_circuit(at: usize) -> &'static LoadedSlabCircuit {
         include_bytes!("../../artifacts/private_defi/split_32.slbc"),
         include_bytes!("../../artifacts/private_defi/split_64.slbc"),
     ];
-    CIRCUITS[at].get_or_init(|| LoadedSlabCircuit::from_slbc_bytes(BYTES[at]).expect("a split's circuit loads"))
+    #[cfg(all(not(feature = "full"), target_arch = "wasm32"))]
+    const BYTES: [&[u8]; SIZES.len()] = [
+        include_bytes!(concat!(env!("OUT_DIR"), "/split_3.slbc")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/split_6.slbc")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/split_12.slbc")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/split_32.slbc")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/split_64.slbc")),
+    ];
+    CIRCUITS[at].get_or_init(|| {
+        let bytes = BYTES[at];
+        #[cfg(all(not(feature = "full"), target_arch = "wasm32"))]
+        let bytes = &crate::split_bytes::unpack(bytes);
+        LoadedSlabCircuit::from_slbc_bytes(bytes).expect("a split's circuit loads")
+    })
 }
 
 /// Lean `Split.splitCircuit` of each of [`SIZES`].
