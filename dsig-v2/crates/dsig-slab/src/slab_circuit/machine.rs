@@ -37,7 +37,7 @@ pub fn prove(
 ) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
     c.prover_check(public, witness)?;
     let (p, params) = plan_at::<E>(c, public, PROFILE, DEST)?;
-    prove_on_plan(c, public, witness, context, PROFILE, &PlanChoice::Pinned(params), rng, p)
+    prove_on_plan(c, public, witness, context, PROFILE, &PlanChoice::Pinned(params), rng, p, FiberWire::Full)
 }
 
 /// The verified transcript and the opening's first absorbed word and drawn block.

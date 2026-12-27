@@ -1519,6 +1519,14 @@ impl<E: MulField> IntMulCo<E> {
             let grp = &self.groups[g];
             let eq = &eqs[pt];
             for u in 0..run.words {
+                if eq.len() == 1 {
+                    // The zero-variable cube has one evaluation of weight one.
+                    if let Some(w) = grp.word(0, run.off + u) {
+                        omega[w as usize] ^= wb[b];
+                    }
+                    b += 1;
+                    continue;
+                }
                 let mut scaled = vec![E::ZERO; grp.count];
                 par::for_each_chunk_mut(&mut scaled, GRAIN, |at, part| scale_slice(wb[b], &eq[at..at + part.len()], part));
                 for (x, &v) in scaled.iter().enumerate() {
@@ -1554,33 +1562,38 @@ impl<E: MulField> IntMulCo<E> {
         self.cols.iter().enumerate().map(|(c, col)| eq_gamma[c] * at[col.group][col.twist]).collect()
     }
 
-    /// The batched coefficients of every run's bits ([`Self::runs`] order, `64 words` each, zero
-    /// past a run's width), with `eta_pows[t] = eta^t` for the claims `t`: bit `s` of `a_k` has
+    /// The batched coefficients of every run's bits ([`Self::runs`] order, omitting
+    /// zero padding after the last active bit), with `eta_pows[t] = eta^t` for the claims `t`: bit `s` of `a_k` has
     /// `eta^k eq(rho_a_k, s) (G_{k,s} + 1)`, bit `s` of a linear run `j` of group `g` has
     /// `eta^(K + g) eq(rho_c_g, leaf_j + s) (H_{j,s} + 1)`, bit `i` of `b_k` has
     /// `eta^(K + G + k) W_(k,i)(r2)`.
-    fn run_coefs(&self, eq_rho_a: &[Vec<E>], eq_rho_c: &[Vec<E>], w_cols: &[E], eta_pows: &[E]) -> Vec<Vec<E>> {
+    fn run_coefs(
+        &self, eq_rho_a: &[Vec<E>], eq_rho_c: &[Vec<E>], w_cols: &[E], eta_pows: &[E],
+        lin_cols: &[(Vec<FixedCol<'_, E>>, bool)],
+    ) -> Vec<Vec<E>> {
         let (kk, gg) = (self.prods.len(), self.groups.len());
         let mut out = Vec::new();
         for (g, grp) in self.groups.iter().enumerate() {
-            let (base_consts, lin_consts) = (grp.base_consts::<E>(), grp.lin_consts::<E>());
+            let base_consts = grp.base_consts::<E>();
             for (p, pp) in grp.plan.prods.iter().enumerate() {
                 let k = grp.prod0 + p;
-                let mut a = vec![E::ZERO; 64 * pp.a.words];
+                let mut a = vec![E::ZERO; pp.a.bits];
                 for (s, &gc) in base_consts[p].iter().enumerate() {
                     a[s] = eta_pows[k] * eq_rho_a[k][s] * (gc ^ E::ONE);
                 }
-                let mut b = vec![E::ZERO; 64 * pp.b.words];
-                for (i, slot) in b.iter_mut().enumerate().take(pp.b.bits) {
+                let mut b = vec![E::ZERO; pp.b.bits];
+                for (i, slot) in b.iter_mut().enumerate() {
                     *slot = eta_pows[kk + gg + k] * w_cols[grp.col0 + pp.col + i];
                 }
                 out.push(a);
                 out.push(b);
             }
-            for (l, consts) in grp.plan.lins.iter().zip(&lin_consts) {
-                let mut c = vec![E::ZERO; 64 * l.run.words];
-                for (s, &h) in consts.iter().enumerate() {
-                    c[s] = eta_pows[kk + g] * eq_rho_c[g][l.leaf + s] * (h ^ E::ONE);
+            // These constants already went into the fixed tree.
+            for l in &grp.plan.lins {
+                let mut c = vec![E::ZERO; l.run.bits];
+                for (s, slot) in c.iter_mut().enumerate() {
+                    let h = lin_cols[g].0[l.leaf + s].constant;
+                    *slot = eta_pows[kk + g] * eq_rho_c[g][l.leaf + s] * (h ^ E::ONE);
                 }
                 out.push(c);
             }
@@ -1607,6 +1620,46 @@ impl<E: MulField> IntMulCo<E> {
 // ------------------------------------------------------------------------------------------------
 // Slice kernels over the worker pool
 // ------------------------------------------------------------------------------------------------
+
+/// For a single row, each operand word is still a packed bit mask. Contract
+/// the high (run, word) index before any low round. Gamma[i,j] sums the
+/// coefficient of lane i for words with bit j set. Every word contributes
+/// all 64 bits, even when only a prefix of its coefficients is nonzero.
+///
+/// Feed (unit row i, Gamma[i,.]) to the existing six rounds alongside the
+/// mask. Their bilinear histogram is exactly Gamma, so every pair sent is
+/// unchanged (Dsig.Spine.Char2SplitEqSvo.rounds). The gather still needs
+/// each original word weight, recovered after theta in `project_runs`.
+fn packed_runs<E: MulField>(coefs: &[Vec<E>], operands: &[Vec<Vec<u64>>]) -> (Vec<E>, Vec<E>) {
+    let mut columns: Vec<(Vec<u64>, Vec<E>)> = (0..64).map(|_| (Vec::new(), Vec::new())).collect();
+    for (run, words) in coefs.iter().zip(operands) {
+        debug_assert_eq!(run.len().div_ceil(64), words.len());
+        for (chunk, word) in run.chunks(64).zip(words) {
+            debug_assert_eq!(word.len(), 1);
+            for ((bits, weights), &x) in columns.iter_mut().zip(chunk) {
+                bits.push(word[0]);
+                weights.push(x);
+            }
+        }
+    }
+    let mut unit = vec![E::ZERO; 64 * 64];
+    for i in 0..64 {
+        unit[65 * i] = E::ONE;
+    }
+    let gamma = par::map_range(64, 1, |i| {
+        let (bits, weights) = &columns[i];
+        dsig_binfield::poly::bit_column_sums(
+            bits.len(),
+            |at, dst| dst.copy_from_slice(&weights[at..at + dst.len()]),
+            |j| bits[j],
+        )
+    });
+    (unit, gamma.into_flattened())
+}
+
+fn project_runs<E: MulField>(coefs: &[Vec<E>], eq: &[E; 64]) -> Vec<E> {
+    coefs.iter().flat_map(|run| run.chunks(64).map(|w| dot(w, &eq[..w.len()]))).collect()
+}
 
 fn dot_par<E: MulField>(a: &[E], b: &[E]) -> E {
     let n = a.len();
@@ -2631,7 +2684,6 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
             lin_cols.iter().flat_map(|(cols, public)| [None, public.then_some(cols.as_slice())]).collect();
         let (trees, leaves0) = prove_batch(&mut roots_trees, &public0, r0, &claims0, LABEL_TREES_ROUND, LABEL_TREES_CHILDREN, tx);
         drop(public0);
-        drop(lin_cols);
         spare.give(roots_trees.into_iter().flatten());
         let eq_r1: Vec<Vec<E>> = (0..gg).map(|g| eq_table(&leaves0[2 * g].point[..n])).collect();
         let mut q = Vec::with_capacity(lb);
@@ -2715,16 +2767,6 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
             .chain((0..gg).map(|g| leaves0[2 * g + 1].point[..n].to_vec()))
             .collect();
         let eqs: Vec<Vec<E>> = core::iter::once(eq_r2).chain(points[1..].iter().map(|p| eq_table(p))).collect();
-        // Every run's per-bit evaluations at its row point; the `b` runs' are those of step 3.
-        let mut b_evals = b_evals.into_iter();
-        let evals: Vec<Vec<E>> = runs
-            .iter()
-            .zip(&opnd)
-            .map(|(&(g, _, pt), words)| {
-                if pt == 0 { b_evals.next().expect("one per product") } else { column_evals(words, &eqs[pt], self.groups[g].count) }
-            })
-            .collect();
-        drop(opnd);
         crate::slab::trace("intmul base trees", span, format_args!(""));
 
         // 5. Bit batching over the six bit variables, the mask's columns as runs with no rows.
@@ -2735,10 +2777,32 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
         let eq_rho_c: Vec<Vec<E>> = (0..gg).map(|g| eq_table(&leaves0[2 * g + 1].point[n..])).collect();
         let eq_rho_v: Vec<Vec<E>> = (0..gg).map(|g| eq_table(&leaves0[2 * g].point[n..])).collect();
         let scalars = self.mask_scalars(&eq_rho_v, &eq_gamma, &eta_pows);
-        let mut wv: Vec<E> = self.run_coefs(&eq_rho_a, &eq_rho_c, &w_cols, &eta_pows).concat();
+        let coefs = self.run_coefs(&eq_rho_a, &eq_rho_c, &w_cols, &eta_pows, &lin_cols);
+        drop(lin_cols);
+        // Only transpose when the contraction eliminates at least one
+        // full 64-word tile. Multiple rows use the row-point evaluations.
+        let (mut wv, mut ev, packed) = if n == 0 && runs.len() >= 128 {
+            let (w, e) = packed_runs(&coefs, &opnd);
+            (w, e, Some(coefs))
+        } else {
+            let len = runs.iter().map(|(_, r, _)| 64 * r.words).sum();
+            let (mut w, mut e) = (Vec::with_capacity(len), Vec::with_capacity(len));
+            let mut b = b_evals.into_iter();
+            for ((&(g, run, pt), words), row) in runs.iter().zip(&opnd).zip(coefs) {
+                w.extend(row);
+                w.resize(w.len().next_multiple_of(64), E::ZERO);
+                let values = if pt == 0 {
+                    b.next().expect("one per product")
+                } else {
+                    column_evals(words, &eqs[pt], self.groups[g].count)
+                };
+                debug_assert_eq!(values.len(), 64 * run.words);
+                e.extend(values);
+            }
+            (w, e, None)
+        };
+        drop(opnd);
         let run_words = wv.len() / 64;
-        let mut ev: Vec<E> = evals.concat();
-        drop(evals);
         let mut bit_rounds = Vec::with_capacity(BIT_VARS);
         let mut theta = Vec::with_capacity(BIT_VARS);
         // The first round. Bit `t` of column `c`'s mask has coefficient
@@ -2811,6 +2875,8 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
 
         // 6. Gathers: the mask's part, then the segment's and the mask's sum-checks.
         let eq_theta: [E; 64] = eq_table(&theta).try_into().expect("64 bit weights");
+        let projected = packed.map(|c| project_runs(&c, &eq_theta));
+        let wb_runs = projected.as_deref().unwrap_or(wb_runs);
         let bit_map = WordBitMap::new(&eq_theta);
         let mut omega_m = vec![E::ZERO; mask_words.len()];
         omega_m[..wb_mask.len()].copy_from_slice(wb_mask);
@@ -3506,6 +3572,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packed_single_row_preserves_six_messages_and_each_gather_weight() {
+        fn check<E: MulField>() {
+            let mut coins = BinTranscript::new(b"packed-one-row");
+            let mut coefs = Vec::new();
+            let mut operands = Vec::new();
+            let (mut dense_w, mut dense_e) = (Vec::new(), Vec::new());
+            for (i, &width) in [1usize, 5, 63, 64, 65, 127, 192, 257].iter().cycle().take(129).enumerate() {
+                let row = coins.challenge_fields::<E>(width);
+                let mut words = Vec::new();
+                for chunk in row.chunks(64) {
+                    // High bits above the active width still enter the fold.
+                    let word = (u64::MAX / 3).rotate_left(i as u32) | (1 << 63);
+                    words.push(vec![word]);
+                    dense_w.extend_from_slice(chunk);
+                    dense_w.resize(dense_w.len().next_multiple_of(64), E::ZERO);
+                    dense_e.extend((0..64).map(|j| if (word >> j) & 1 != 0 { E::ONE } else { E::ZERO }));
+                }
+                operands.push(words);
+                coefs.push(row);
+            }
+            let (mut w, mut e) = packed_runs(&coefs, &operands);
+            let theta = coins.challenge_fields::<E>(6);
+            for &r in &theta {
+                assert_eq!(c02_par(&w, &e), c02_par(&dense_w, &dense_e));
+                w = fold_par(&w, r);
+                e = fold_par(&e, r);
+                dense_w = fold_par(&dense_w, r);
+                dense_e = fold_par(&dense_e, r);
+            }
+            assert_eq!(dot(&w, &e), dot(&dense_w, &dense_e));
+            assert_eq!(project_runs(&coefs, &eq_table(&theta).try_into().unwrap()), dense_w);
+        }
+        check::<BinExt192>();
+        check::<BinExt>();
     }
 
     #[test]

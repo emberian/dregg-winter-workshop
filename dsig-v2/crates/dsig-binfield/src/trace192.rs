@@ -1,4 +1,4 @@
-//! Trace packing over `GF(2^192)` (Frigo and shelat, "Sumcheck bit packing", ePrint 2026/2770):
+//! Trace packing over `GF(2^192)` and `GF(2^320)` (Frigo and shelat, "Sumcheck bit packing", ePrint 2026/2770):
 //! the trace of [`BinExt192`], the trace-dual of its bit basis, the bit plucker and the linear
 //! mask of §3, and the blinded batch of trace-zero claims of Figure 2.
 //!
@@ -15,7 +15,7 @@
 //! `X^b Z^d`), so packing bits is writing them into the words, and the dual of `X^b Z^d` is
 //! `DUAL64[b]` at `Z^0`, `Z^2`, `Z^1` for `d = 0, 1, 2`.
 
-use crate::ext::BinExt192;
+use crate::ext::{BinExt, BinExt192, ChallengeField};
 use crate::gf64::GF2_64;
 
 /// The monomials `X^61` and `X^63` of `GF(2^64)` have trace one, the other 62 trace zero.
@@ -66,6 +66,48 @@ pub const fn dual_basis(k: usize) -> BinExt192 {
     BinExt192(limbs)
 }
 
+/// A binary challenge field with the trace-dual of its wire bit basis.
+/// The concrete pairings and the interactive view distribution are proved in
+/// `Dsig.Crypto.Char2ArtinSchreierPacking` and `Hilbert90TracePackingK192`.
+pub trait TraceField: ChallengeField {
+    fn absolute_trace(self) -> bool;
+    fn dual(k: usize) -> Self;
+
+    fn pluck(self, k: usize) -> bool {
+        (self * Self::dual(k)).absolute_trace()
+    }
+
+    /// The high-coordinate claims for checking that a committed element
+    /// is Boolean. Each is linear in the element; send only masked claims.
+    fn boolean_claims(self) -> Vec<Self> {
+        (1..Self::BITS).map(|i| self * Self::dual(i)).collect()
+    }
+}
+
+impl TraceField for BinExt192 {
+    fn absolute_trace(self) -> bool {
+        trace(self)
+    }
+
+    fn dual(k: usize) -> Self {
+        dual_basis(k)
+    }
+}
+
+impl TraceField for BinExt {
+    fn absolute_trace(self) -> bool {
+        trace64(self.0[0] ^ self.0[3])
+    }
+
+    fn dual(k: usize) -> Self {
+        // Columns of the inverse trace pairing for Y^5 + Y^2 + 1.
+        // The low bit selects the constant coefficient (Lean Trace320.dualWord).
+        let column = [0b10111u8, 0b11001, 0b01001, 0b10110, 0b01011][k / 64];
+        let w = GF2_64(DUAL64[k % 64]);
+        Self(core::array::from_fn(|i| if (column >> i) & 1 != 0 { w } else { GF2_64::ZERO }))
+    }
+}
+
 /// The packing of at most 192 bits, `sum_j bits[j] * basis(j)` (equation (2); Lean `packBits`):
 /// the element whose bit `j` is `bits[j]`.
 pub fn pack_bits(bits: &[bool]) -> BinExt192 {
@@ -104,34 +146,34 @@ pub fn linear_mask(coeffs: &[bool]) -> BinExt192 {
 /// `t^2 + t`: an element of trace zero, and every element of trace zero is one (Lemma 4.1; Lean
 /// `Trace192.hilbert90`).
 #[inline]
-pub fn artin_schreier(t: BinExt192) -> BinExt192 {
+pub fn artin_schreier<E: ChallengeField>(t: E) -> E {
     t.square() + t
 }
 
 /// What the prover of Figure 2 commits beside the packed elements: a pad for each claim, the mask
 /// `r` and `b` (an honest `b` is `r^2`; no check says so).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchPads {
-    pub t: Vec<BinExt192>,
-    pub r: BinExt192,
-    pub b: BinExt192,
+pub struct BatchPads<E = BinExt192> {
+    pub t: Vec<E>,
+    pub r: E,
+    pub b: E,
 }
 
-impl BatchPads {
+impl<E: ChallengeField> BatchPads<E> {
     /// The honest pads: `b = r^2`.
-    pub fn new(t: Vec<BinExt192>, r: BinExt192) -> Self {
+    pub fn new(t: Vec<E>, r: E) -> Self {
         Self { b: r.square(), t, r }
     }
 
     /// The masked claims `U_k = Z_k + t_k^2 + t_k` (7), sent before the challenge. Each has the
     /// trace of `Z_k`.
-    pub fn masked_claims(&self, z: &[BinExt192]) -> Vec<BinExt192> {
+    pub fn masked_claims(&self, z: &[E]) -> Vec<E> {
         assert_eq!(z.len(), self.t.len(), "one pad a claim");
         z.iter().zip(&self.t).map(|(&z, &t)| z + artin_schreier(t)).collect()
     }
 
     /// The response `A = r + sum_k delta_k t_k` to the challenge `delta`.
-    pub fn respond(&self, delta: &[BinExt192]) -> BinExt192 {
+    pub fn respond(&self, delta: &[E]) -> E {
         assert_eq!(delta.len(), self.t.len(), "one challenge a claim");
         delta.iter().zip(&self.t).fold(self.r, |acc, (&d, &t)| acc + d * t)
     }
@@ -140,32 +182,32 @@ impl BatchPads {
 /// The two linear relations on committed values that the verifier of Figure 2 is left with after
 /// the trace checks. The commitment scheme proves them; the square of `A` is in `target`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchChecks {
+pub struct BatchChecks<E = BinExt192> {
     /// The challenge `delta`: (8) is `r + sum_k delta_k t_k = opened`.
-    pub delta: Vec<BinExt192>,
+    pub delta: Vec<E>,
     /// The opened response `A`.
-    pub opened: BinExt192,
+    pub opened: E,
     /// The weights `gamma_k = delta_k^2`: (9) is `b + sum_k gamma_k (Z_k + t_k) = target`.
-    pub gamma: Vec<BinExt192>,
+    pub gamma: Vec<E>,
     /// `A^2 + sum_k gamma_k U_k`.
-    pub target: BinExt192,
+    pub target: E,
 }
 
 /// The verifier of Figure 2 on the messages `u`, the challenge `delta` and the response `a`:
 /// `None` when some `U_k` has trace one (step 3), else the two linear relations of step 5.
-pub fn batch_verify(u: &[BinExt192], delta: &[BinExt192], a: BinExt192) -> Option<BatchChecks> {
+pub fn batch_verify<E: TraceField>(u: &[E], delta: &[E], a: E) -> Option<BatchChecks<E>> {
     assert_eq!(u.len(), delta.len(), "one challenge a claim");
-    if u.iter().any(|&u| trace(u)) {
+    if u.iter().any(|&u| u.absolute_trace()) {
         return None;
     }
-    let gamma: Vec<BinExt192> = delta.iter().map(|d| d.square()).collect();
+    let gamma: Vec<E> = delta.iter().map(|d| d.square()).collect();
     let target = gamma.iter().zip(u).fold(a.square(), |acc, (&g, &u)| acc + g * u);
     Some(BatchChecks { delta: delta.to_vec(), opened: a, gamma, target })
 }
 
-impl BatchChecks {
+impl<E: ChallengeField> BatchChecks<E> {
     /// Whether the two relations hold of the values `z` of the claims and the committed pads.
-    pub fn hold(&self, z: &[BinExt192], pads: &BatchPads) -> bool {
+    pub fn hold(&self, z: &[E], pads: &BatchPads<E>) -> bool {
         assert_eq!(z.len(), self.delta.len(), "one challenge a claim");
         assert_eq!(pads.t.len(), self.delta.len(), "one pad a claim");
         let eq8 = self.delta.iter().zip(&pads.t).fold(pads.r, |acc, (&d, &t)| acc + d * t);
@@ -175,9 +217,9 @@ impl BatchChecks {
 }
 
 /// The acceptance of Figure 2 (Lean `blindedAccept`): the trace checks, (8) and (9). When some
-/// `z[k]` has trace one, at most `(2^192)^(M-1)` of the `(2^192)^M` challenges are accepted,
+/// `z[k]` has trace one, at most `|E|^(M-1)` of the `|E|^M` challenges are accepted,
 /// whatever `u`, `pads` and the response are (Lean `Trace192.batched_hilbert90_one_square`).
-pub fn batch_accepts(z: &[BinExt192], u: &[BinExt192], pads: &BatchPads, delta: &[BinExt192], a: BinExt192) -> bool {
+pub fn batch_accepts<E: TraceField>(z: &[E], u: &[E], pads: &BatchPads<E>, delta: &[E], a: E) -> bool {
     batch_verify(u, delta, a).is_some_and(|checks| checks.hold(z, pads))
 }
 
@@ -210,6 +252,38 @@ mod tests {
     /// Row `i` of the pairing of a candidate dual word with the 64 monomials.
     fn pairs_with_monomials(i: usize, dual: u64) -> bool {
         (0..64).all(|j| trace64(GF2_64(1 << j) * GF2_64(dual)) == (i == j))
+    }
+
+    #[test]
+    fn both_trace_fields_check_high_coordinates() {
+        fn check<E: TraceField>() {
+            for k in 0..E::BITS {
+                let e = E::basis(k);
+                let mut power = e;
+                let mut sum = E::ZERO;
+                for _ in 0..E::BITS {
+                    sum ^= power;
+                    power = power.square();
+                }
+                assert_eq!(sum, if e.absolute_trace() { E::ONE } else { E::ZERO });
+                for j in 0..E::BITS {
+                    assert_eq!(e.pluck(j), k == j);
+                }
+            }
+            let mut t = crate::BinTranscript::new(b"trace-boolean");
+            let n = E::BITS - 1;
+            let pads = BatchPads::new(t.challenge_fields::<E>(n), t.challenge_field::<E>());
+            let delta = t.challenge_fields::<E>(n);
+            let a = pads.respond(&delta);
+            for x in [E::ZERO, E::ONE, E::basis(1), E::basis(n) ^ E::ONE] {
+                let z = x.boolean_claims();
+                let u = pads.masked_claims(&z);
+                assert_eq!(batch_accepts(&z, &u, &pads, &delta, a), x == E::ZERO || x == E::ONE);
+                assert!(!batch_accepts(&z, &u, &pads, &delta, a ^ E::ONE));
+            }
+        }
+        check::<BinExt192>();
+        check::<BinExt>();
     }
 
     #[test]

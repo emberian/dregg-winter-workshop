@@ -133,7 +133,7 @@
 use std::sync::{Arc, OnceLock};
 
 use dsig_binfield::wire::{COUNT_BYTES, Reader as WireReader, Writer};
-use dsig_binfield::pcs::BinPcsParams;
+use dsig_binfield::pcs::{BinPcsParams, FiberWire};
 use dsig_binfield::pcs_plan::Destination;
 use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_GATE_TABLE, turboshake256};
@@ -2827,10 +2827,31 @@ pub fn prove_slab_circuit_at<E: MulField>(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
+    prove_slab_circuit_encoded(circuit, pub_io, witness, context, profile, dest, rng, FiberWire::Full)
+}
+
+/// Like [`prove_slab_circuit_at`], with an explicit fiber encoding agreed
+/// out of band. `Reduced` requires one merged stage with 3–8 fold bits.
+/// A schedule mismatch or insufficient rank returns a PCS shape error,
+/// with no automatic switch to another encoding. Each fiber drops
+/// E::WORDS base symbols recoverable from its authenticated fold. The
+/// commitment, challenge sequence and pads are identical. Standard readers
+/// still require `Full`; use [`verify_slab_circuit_encoded`] for this choice.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_slab_circuit_encoded<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    rng: &mut XofRng,
+    wire: FiberWire,
+) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
     circuit.prover_check(pub_io, witness)?;
     let map = circuit.page_map(witness)?;
     let plan = circuit.build_hiding_plan::<E>(pub_io, profile, dest, map.as_ref())?;
-    prove_on_plan(circuit, pub_io, witness, context, profile, &crate::zk::PlanChoice::Table(dest), rng, plan)
+    prove_on_plan(circuit, pub_io, witness, context, profile, &crate::zk::PlanChoice::Table(dest), rng, plan, wire)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2843,6 +2864,7 @@ fn prove_on_plan<E: MulField>(
     choice: &crate::zk::PlanChoice,
     rng: &mut XofRng,
     plan: SlabCircuitPlan<'_, E>,
+    wire: FiberWire,
 ) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
     let wiring = plan.wiring.explicit().over::<E>();
     let shapes = plan.shapes();
@@ -2874,7 +2896,7 @@ fn prove_on_plan<E: MulField>(
         let (shout_proofs, arx_proofs, call_proofs) = prove_fixed_hidden(&mut prover, &plan, rng, &mut t)?;
         let wiring_proof =
             prover.run_hidden(&wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
-        let opening = match prover.open_slab(&mut t) {
+        let opening = match prover.open_uniform_encoded(wire, &mut t).map(ZkSlabOpening::Uniform) {
             Ok(opening) => opening,
             Err(ZkSlabError::GeneralPosition) => continue,
             Err(e) => return Err(SlabCircuitError::Slab(e)),
@@ -2989,7 +3011,7 @@ pub fn verify_slab_circuit_linked<Er>(
         Err(e) => return Ok(Err(e)),
     };
     let statement = circuit.statement_bytes(pub_io, context);
-    verify_hiding_rust(&plan, &statement, profile, dest, proof, Some((&linear, link_proof)))?;
+    verify_hiding_rust(&plan, &statement, profile, dest, proof, Some((&linear, link_proof)), FiberWire::Full)?;
     Ok(Ok(()))
 }
 
@@ -3036,7 +3058,7 @@ pub fn verify_slab_circuit(
     dest: Destination,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust, FiberWire::Full)
 }
 
 /// [`verify_slab_circuit`] with its sequence, receivers, product checks, claim batch and bank fold
@@ -3052,7 +3074,7 @@ pub fn verify_slab_circuit_by(
     proof: &SlabCircuitProof,
     receivers: Receivers,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, receivers)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, receivers, FiberWire::Full)
 }
 
 /// [`verify_slab_circuit`] by the receivers compiled from Lean wherever they take the plan, and by the
@@ -3083,7 +3105,22 @@ pub fn verify_slab_circuit_at<E: MulField>(
     dest: Destination,
     proof: &SlabCircuitProof<E>,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust, FiberWire::Full)
+}
+
+/// Verify using the caller's configured fiber encoding. No negotiation
+/// or fallback on proof contents. The reduced codec reconstructs the
+/// omitted words before checking the Merkle paths and fold equations.
+pub fn verify_slab_circuit_encoded<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    proof: &SlabCircuitProof<E>,
+    wire: FiberWire,
+) -> Result<(), SlabCircuitError> {
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust, wire)
 }
 
 /// [`verify_slab_circuit`] over the field `E`, by `receivers`. The sequence up to the opening is
@@ -3099,6 +3136,7 @@ fn verify_slab_circuit_receivers<E: MulField>(
     dest: Destination,
     proof: &SlabCircuitProof<E>,
     receivers: Receivers,
+    wire: FiberWire,
 ) -> Result<(), SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>`.
     let mut laps = crate::slab::PhaseTimer::start();
@@ -3111,11 +3149,11 @@ fn verify_slab_circuit_receivers<E: MulField>(
         return Err(SlabCircuitError::ProofShape);
     }
     let statement = circuit.statement_bytes(pub_io, context);
-    if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
+    if wire == FiberWire::Reduced || !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
         if receivers == Receivers::Lean {
             return Err(SlabCircuitError::Unsupported(COMPILED_RECEIVERS));
         }
-        return verify_hiding_rust(&plan, &statement, profile, dest, proof, None);
+        return verify_hiding_rust(&plan, &statement, profile, dest, proof, None, wire);
     }
     let runs = hiding_runs(&plan, proof)?;
     laps.lap("verify: plan");
@@ -3250,6 +3288,7 @@ fn verify_hiding_rust<E: MulField>(
     dest: Destination,
     proof: &SlabCircuitProof<E>,
     link: Option<(&LinearBitsCo, &LinkProof)>,
+    wire: FiberWire,
 ) -> Result<(), SlabCircuitError> {
     let mut t = BinTranscript::new(if link.is_some() { LINKED_TRANSCRIPT_TAG } else { TRANSCRIPT_TAG });
     let mut shapes = plan.shapes();
@@ -3297,7 +3336,8 @@ fn verify_hiding_rust<E: MulField>(
             .run_hidden(linear, link_proof, &mut t)
             .map_err(|e| slab_err(e, SlabCircuitError::Linear))?;
     }
-    verifier.finish_slab(&proof.opening, &mut t).map_err(SlabCircuitError::Slab)
+    let ZkSlabOpening::Uniform(o) = &proof.opening;
+    verifier.finish_uniform_encoded(o, wire, &mut t).map_err(SlabCircuitError::Slab)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -6503,7 +6543,7 @@ mod tests {
             let t0 = Instant::now();
             let plan = circuit.build_plan(&io).unwrap();
             let statement = circuit.statement_bytes(&io, context);
-            verify_hiding_rust(&plan, &statement, profile, dest, &proof, None).unwrap();
+            verify_hiding_rust(&plan, &statement, profile, dest, &proof, None, FiberWire::Full).unwrap();
             rust = rust.min(t0.elapsed().as_secs_f64() * 1e3);
         }
         if runs > 0 {

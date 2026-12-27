@@ -34,10 +34,10 @@
 //! block of words, its *support*. One parallel pass gives every term's 64 lane values
 //! `s(u) = sum_y eq(point, y) m(u, y)` over its support ([`dsig_binfield::pcs::lane_evals`]);
 //! terms with the same lane pairs (the terms of one claim) share a 64-entry weight table and sum
-//! their scaled lane values, and the six in-word rounds fold these. After them, at `rho`,
-//! `M(y) = m~(rho, y)` (one byte-table pass) and `K'(y) = sum_k c_k lane_k(rho) eq(point_k, y)`
-//! (one pass over the supports) are tables of `2^(n-6)` entries; each remaining round folds both
-//! and computes the next round's message in the same pass.
+//! their scaled lane values, and the six in-word rounds fold these. A bilinear histogram
+//! then gives the first `k` word rounds without either dense table. Only after that prefix
+//! do we materialize the two tables of `2^(n-6-k)` entries. See
+//! `Dsig.Spine.Char2SplitEqSvo.rounds` and `materialize`.
 //!
 //! **Soundness** (Lean: `Dsig.Spine.ClaimBatch.claim_batch_sound`, over linear claims with
 //! product-form weights). If some claim is false, `sum_i gamma^i (P~(z_i) - v_i)` is a nonzero
@@ -49,7 +49,6 @@
 //! `v_1 + d`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use dsig_binfield::ext::{dot, fold_slice, mul_add_slice, pair_products_c02};
 use dsig_binfield::pcs::{lane_evals, lane_evals_multi};
@@ -376,13 +375,19 @@ fn weight_streams<E: ChallengeField>(streams: &[Option<(usize, usize, StreamingE
     w.into_device()
 }
 
-/// Word variables bound off the terms' banks before the tables are written: a block is
-/// `2^STAGE_VARS` words. Eight byte tables of `2^(6 + STAGE_VARS)` weights (640 KiB) stay in L2.
+/// Use a wider prefix for the larger tables. Bound the quadratic histogram
+/// and keep the tiny-table path cheap.
 const STAGE_VARS: usize = 3;
-/// `log2` of the entries the word rounds' dense tables start with at most (`640 MiB` for each of the
-/// two at `GF(2^320)`): a larger table binds more variables off the banks first, twice
-/// [`STAGE_VARS`] at most.
-const DENSE_WORD_VARS: usize = if cfg!(test) { 8 } else { 24 };
+const MAX_STAGE_VARS: usize = 6;
+
+fn stage_vars(word_vars: usize) -> usize {
+    match word_vars {
+        0..=13 => STAGE_VARS.min(word_vars),
+        14..=17 => 4,
+        18..=29 => 5,
+        _ => MAX_STAGE_VARS,
+    }
+}
 
 /// The support needed by `stage_k` after Gamma has consumed the banks.
 struct TermSupport<E: ChallengeField> {
@@ -393,40 +398,40 @@ struct TermSupport<E: ChallengeField> {
 }
 
 /// `banks[b][u] = sum_i hi[i] bit_u(word((h0 + i) 2^k + b))` for every position `b` of a block.
-/// For a support inside a block, its sole weight is one and the whole block is shared.
-type Banks<E> = Arc<Vec<[E; 64]>>;
+/// A single block has high weight one. Borrow it in packed form, including
+/// positions outside the term's support: the folds mix those positions in.
+enum Banks<'a, E> {
+    Packed(&'a [u64]),
+    Weighted(Vec<[E; 64]>),
+}
 
 /// The banks of every term (points without their bit-in-word coordinates) on `words`, `2^k` words
 /// a block: terms on one support share one pass over it ([`lane_evals_multi`]: each group of rows
 /// is read and transposed once for all of them), and a term whose support is smaller than a block
 /// reads its block's words as bits (the block's other words enter the batch's message through `M`).
-fn term_banks<E: ChallengeField>(words: &[u64], points: &[&[E]], k: usize) -> (Vec<TermSupport<E>>, Vec<Banks<E>>) {
+fn term_banks<'a, E: ChallengeField>(words: &'a [u64], points: &[&[E]], k: usize) -> (Vec<TermSupport<E>>, Vec<Banks<'a, E>>) {
     let mut by_support: Vec<((usize, usize), Vec<usize>)> = Vec::new();
-    let mut small = HashMap::new();
     let mut full = HashMap::new();
+    let mut out: Vec<Option<(TermSupport<E>, Banks<'a, E>)>> = (0..points.len()).map(|_| None).collect();
     for (i, p) in points.iter().enumerate() {
         let key = support(p);
-        // Only the vector determines evaluation order. Small terms need exactly their block's
-        // raw bits, even when they select different sub-cubes of it.
-        let g = if key.0 < k {
-            *small.entry(key.1 >> k).or_insert(by_support.len())
-        } else {
-            *full.entry(key).or_insert(by_support.len())
-        };
+        if key.0 <= k {
+            let h0 = key.1 >> k;
+            let block = &words[h0 << k..(h0 + 1) << k];
+            out[i] = Some((TermSupport { h0, blocks: 1, hi: None }, Banks::Packed(block)));
+            continue;
+        }
+        let g = *full.entry(key).or_insert(by_support.len());
         if g == by_support.len() {
             by_support.push((key, Vec::new()));
         }
         by_support[g].1.push(i);
     }
-    let mut out: Vec<Option<(TermSupport<E>, Banks<E>)>> = (0..points.len()).map(|_| None).collect();
     // Large supports of a table on the device are folded there, `2^slot` words a block, and the
     // block's variables above `k` here.
     #[cfg(feature = "vulkan")]
     by_support.retain(|((kt, base), ids)| {
         let (kt, base) = (*kt, *base);
-        if kt < k {
-            return true;
-        }
         // `2^(kt - slot)` weights go up and `2^(slot + 6)` sums come back: about as many of each.
         let slot = (kt.saturating_sub(5) / 2).clamp(k, kt);
         for &i in ids {
@@ -441,42 +446,62 @@ fn term_banks<E: ChallengeField>(words: &[u64], points: &[&[E]], k: usize) -> (V
                 }
                 bank
             });
-            let support = TermSupport { h0: base >> k, blocks: 1 << (kt - k), hi: (kt > k).then(|| StreamingEq::new(&points[i][k..kt])) };
-            out[i] = Some((support, Arc::new(banks)));
+            let support = TermSupport { h0: base >> k, blocks: 1 << (kt - k), hi: Some(StreamingEq::new(&points[i][k..kt])) };
+            out[i] = Some((support, Banks::Weighted(banks)));
         }
         false
     });
     let groups = par::map_range(by_support.len(), 1, |g| {
         let ((kt, base), ids) = &by_support[g];
         let (kt, base) = (*kt, *base);
-        if kt >= k {
-            let eqs: Vec<StreamingEq<E>> = ids.iter().map(|&i| StreamingEq::new(&points[i][k..kt])).collect();
-            let refs: Vec<&StreamingEq<E>> = eqs.iter().collect();
-            let banks = lane_evals_multi(1 << (kt - k), 1 << k, |r| words[base + r], &refs);
-            ids.iter()
-                .zip(banks)
-                .zip(eqs)
-                .map(|((&i, banks), eq)| {
-                    let support = TermSupport { h0: base >> k, blocks: 1 << (kt - k), hi: (kt > k).then_some(eq) };
-                    (i, (support, Arc::new(banks)))
-                })
-                .collect::<Vec<_>>()
-        } else {
-            let h0 = base >> k;
-            let banks = (0..1usize << k)
-                .map(|b| {
-                    let w = words[(h0 << k) + b];
-                    core::array::from_fn(|u| if (w >> u) & 1 == 1 { E::ONE } else { E::ZERO })
-                })
-                .collect();
-            let banks = Arc::new(banks);
-            ids.iter().map(|&i| (i, (TermSupport { h0, blocks: 1, hi: None }, Arc::clone(&banks)))).collect()
-        }
+        let eqs: Vec<StreamingEq<E>> = ids.iter().map(|&i| StreamingEq::new(&points[i][k..kt])).collect();
+        let refs: Vec<&StreamingEq<E>> = eqs.iter().collect();
+        let banks = lane_evals_multi(1 << (kt - k), 1 << k, |r| words[base + r], &refs);
+        ids.iter()
+            .zip(banks)
+            .zip(eqs)
+            .map(|((&i, banks), eq)| {
+                let support = TermSupport { h0: base >> k, blocks: 1 << (kt - k), hi: Some(eq) };
+                (i, (support, Banks::Weighted(banks)))
+            })
+            .collect::<Vec<_>>()
     });
     for (i, tb) in groups.into_iter().flatten() {
         out[i] = Some(tb);
     }
     out.into_iter().map(|tb| tb.expect("every term has its banks")).unzip()
+}
+
+/// Tiles of one claim often have identical lane and low-word weights.
+/// All prefix operations are linear in their high histograms. Combine
+/// these before doing the two projections and the quadratic outer product.
+/// The suffix still reads every original term with its own high support.
+fn prefix_banks<'a, E: ChallengeField>(
+    terms: &[Term<E>], banks: Vec<Banks<'a, E>>, k: usize,
+) -> Vec<(usize, E, Banks<'a, E>)> {
+    let mut out = Vec::with_capacity(banks.len());
+    let mut it = banks.into_iter().enumerate().peekable();
+    while let Some((i, bank)) = it.next() {
+        let same = |&(j, ref b): &(usize, Banks<'_, E>)| {
+            matches!(b, Banks::Weighted(_)) && terms[i].lane == terms[j].lane
+                && terms[i].point[..k] == terms[j].point[..k]
+        };
+        if matches!(bank, Banks::Weighted(_)) && it.peek().is_some_and(same) {
+            let mut sum = vec![[E::ZERO; 64]; 1 << k];
+            let mut add = |j: usize, b: Banks<'a, E>| {
+                let Banks::Weighted(rows) = b else { unreachable!() };
+                mul_add_slice(terms[j].coef, rows.as_flattened(), sum.as_flattened_mut());
+            };
+            add(i, bank);
+            while let Some((j, b)) = it.next_if(same) {
+                add(j, b);
+            }
+            out.push((i, E::ONE, Banks::Weighted(sum)));
+        } else {
+            out.push((i, terms[i].coef, bank));
+        }
+    }
+    out
 }
 
 /// The message `[c0, c2]` of a round on the bilinear table `gm[x][y] = sum_h K(h, x) M(h, y)`
@@ -512,34 +537,42 @@ fn gamma_fold<E: ChallengeField>(gm: &mut [E], d: usize, r: E) {
 /// one byte table per position of a block (weights `eq(r_k, b) eq(rho, u)`), eight blocks at a
 /// time.
 fn stage_m<E: ChallengeField>(words: &[u64], eq6: &[E; 1 << LANE_VARS], ek: &[E], k: usize) -> Vec<E> {
-    let luts: Vec<ByteLut<E>> = ek.iter().map(|&e| ByteLut::new(&core::array::from_fn(|u| e * eq6[u]))).collect();
     let nh = words.len() >> k;
     dsig_field::traffic::stream(core::mem::size_of_val(words), nh * E::BYTES);
-    par::fill_vec(nh, E::ZERO, ROUND_JOB, |off, part| {
-        let mut chunks = part.chunks_exact_mut(8);
-        let mut h = off;
-        for out in &mut chunks {
-            for (b, lut) in luts.iter().enumerate() {
-                let w8: [u64; 8] = core::array::from_fn(|i| words[((h + i) << k) + b]);
-                if w8.iter().any(|&v| v != 0) {
-                    let v = lut.eval8(&w8);
-                    for i in 0..8 {
-                        out[i] ^= v[i];
+    let mut table = vec![E::ZERO; nh];
+    // Bound the portable byte-table working set independently of the cut.
+    // Each pass reads a disjoint stripe of words and accumulates in M_k.
+    const STRIPE: usize = 4;
+    for (stripe, weights) in ek.chunks(STRIPE).enumerate() {
+        let luts: Vec<ByteLut<E>> = weights.iter().map(|&e| ByteLut::new(&core::array::from_fn(|u| e * eq6[u]))).collect();
+        let words = &words[stripe * STRIPE..];
+        par::for_each_chunk_mut(&mut table, ROUND_JOB, |off, part| {
+            let mut chunks = part.chunks_exact_mut(8);
+            let mut h = off;
+            for out in &mut chunks {
+                for (b, lut) in luts.iter().enumerate() {
+                    let w8: [u64; 8] = core::array::from_fn(|i| words[((h + i) << k) + b]);
+                    if w8.iter().any(|&v| v != 0) {
+                        let v = lut.eval8(&w8);
+                        for i in 0..8 {
+                            out[i] ^= v[i];
+                        }
                     }
                 }
+                h += 8;
             }
-            h += 8;
-        }
-        for o in chunks.into_remainder() {
-            for (b, lut) in luts.iter().enumerate() {
-                let w = words[(h << k) + b];
-                if w != 0 {
-                    *o ^= lut.eval(w);
+            for o in chunks.into_remainder() {
+                for (b, lut) in luts.iter().enumerate() {
+                    let w = words[(h << k) + b];
+                    if w != 0 {
+                        *o ^= lut.eval(w);
+                    }
                 }
+                h += 1;
             }
-            h += 1;
-        }
-    })
+        });
+    }
+    table
 }
 
 /// `K_k(h) = sum_t c_t eq(point_t[k..], h)` over the blocks `h` of `2^k` words, `c_t` the term's
@@ -858,7 +891,21 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
     claim_points: impl IntoIterator<Item = &'a [E]>,
     gammas: &[E],
     families: &[(&dyn LinearFamily<E>, E)],
+    ch: impl BatchRounds<E>,
+) -> Result<(Vec<[E; 2]>, Vec<E>, E, E), ClaimBatchError> {
+    let k = stage_vars(view.committed_vars() - LANE_VARS);
+    prove_claim_batch_at(view, words, claim_points, gammas, families, ch, k)
+}
+
+// The cut is a local choice, independent of the transcript.
+fn prove_claim_batch_at<'a, V: ClaimView + ?Sized, E: ChallengeField>(
+    view: &V,
+    words: &[u64],
+    claim_points: impl IntoIterator<Item = &'a [E]>,
+    gammas: &[E],
+    families: &[(&dyn LinearFamily<E>, E)],
     mut ch: impl BatchRounds<E>,
+    k: usize,
 ) -> Result<(Vec<[E; 2]>, Vec<E>, E, E), ClaimBatchError> {
     let nc = view.committed_vars();
     let terms = expand_points(view, claim_points, gammas)?;
@@ -869,8 +916,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
     // the weight table `prod_j lane_j` and sum their scaled lane values.
     // Each term's banks over blocks of `2^k` words, in one pass over its support; its lanes are
     // their combination by `eq(point[..k], .)`.
-    let word_vars = nc - LANE_VARS;
-    let k = word_vars.saturating_sub(DENSE_WORD_VARS).clamp(STAGE_VARS, 2 * STAGE_VARS).min(word_vars);
+    debug_assert!(k <= MAX_STAGE_VARS && k <= nc - LANE_VARS);
     let mut phase = crate::slab::trace_enabled().then(crate::slab::PhaseTimer::start);
     let mut lap = |what: &str| {
         if let Some(p) = phase.as_mut() {
@@ -880,28 +926,34 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
     let points: Vec<&[E]> = terms.iter().map(|t| t.point.as_slice()).collect();
     let (supports, banks) = term_banks(words, &points, k);
     drop(points);
+    let banks = prefix_banks(&terms, banks, k);
     lap("claim batch: term banks");
-    let lanes: Vec<[E; 64]> = par::map_range(terms.len(), 16, |t| {
-        let lo = dsig_binfield::poly::eq_table(&terms[t].point[..k]);
-        let mut s = [E::ZERO; 64];
-        for (e, bank) in lo.iter().zip(banks[t].iter()) {
-            if *e != E::ZERO {
-                mul_add_slice(*e, bank, &mut s);
+    let lanes: Vec<[E; 64]> = par::map_range(banks.len(), 16, |t| {
+        let (i, _, bank) = &banks[t];
+        let lo = dsig_binfield::poly::eq_table(&terms[*i].point[..k]);
+        match bank {
+            Banks::Packed(block) => dsig_binfield::poly::packed_lanes(block, &lo),
+            Banks::Weighted(rows) => {
+                let mut s = [E::ZERO; 64];
+                for (e, bank) in lo.iter().zip(rows) {
+                    if *e != E::ZERO {
+                        mul_add_slice(*e, bank, &mut s);
+                    }
+                }
+                s
             }
         }
-        s
     });
     let mut group_of = Vec::with_capacity(terms.len());
     let mut groups: Vec<([[E; 2]; LANE_VARS], Vec<E>)> = Vec::new();
-    for (term, s) in terms.iter().zip(&lanes) {
+    for term in &terms {
         if groups.last().is_none_or(|(lane, _)| *lane != term.lane) {
             groups.push((term.lane, vec![E::ZERO; 1 << LANE_VARS]));
         }
-        let g = groups.len() - 1;
-        for (acc, v) in groups[g].1.iter_mut().zip(s) {
-            *acc ^= term.coef * *v;
-        }
-        group_of.push(g);
+        group_of.push(groups.len() - 1);
+    }
+    for ((i, coef, _), s) in banks.iter().zip(&lanes) {
+        mul_add_slice(*coef, s, &mut groups[group_of[*i]].1);
     }
     drop(lanes);
     let mut tables: Vec<(Vec<E>, Vec<E>)> = groups.into_iter().map(|(lane, s)| (lane_table(&lane), s)).collect();
@@ -953,6 +1005,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
     lap("claim batch: in-word rounds");
     let eq6: [E; 1 << LANE_VARS] = dsig_binfield::poly::eq_table(&point).try_into().expect("six bound variables");
     let scales: Vec<E> = (0..terms.len()).map(|i| tables[group_of[i]].0[0] * terms[i].coef).collect();
+    let bank_scales: Vec<E> = banks.iter().map(|(i, c, _)| tables[group_of[*i]].0[0] * *c).collect();
     drop(tables);
     drop(group_of);
     let n = words.len();
@@ -980,24 +1033,33 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
         }
     }
     let d = 1usize << k;
+    let lut = banks.iter().any(|(_, _, b)| matches!(b, Banks::Packed(_))).then(|| ByteLut::new(&eq6));
     let mut gm = par::fold_range(
-        terms.len(),
+        banks.len(),
         16,
         || vec![E::ZERO; d * d],
         |mut gm, t| {
-            if scales[t] == E::ZERO {
+            if bank_scales[t] == E::ZERO {
                 return gm;
             }
-            let lo = dsig_binfield::poly::eq_table(&terms[t].point[..k]);
-            // k is capped at twice STAGE_VARS. Keep the per-term projection local.
-            let mut beta = [E::ZERO; 1 << (2 * STAGE_VARS)];
+            let lo = dsig_binfield::poly::eq_table(&terms[banks[t].0].point[..k]);
+            let mut beta = [E::ZERO; 1 << MAX_STAGE_VARS];
             let beta = &mut beta[..d];
-            debug_assert_eq!(banks[t].len(), d);
-            for (b, bank) in beta.iter_mut().zip(banks[t].iter()) {
-                *b = dot(bank, &eq6);
+            match &banks[t].2 {
+                Banks::Weighted(rows) => {
+                    for (b, bank) in beta.iter_mut().zip(rows) {
+                        *b = dot(bank, &eq6);
+                    }
+                }
+                Banks::Packed(block) => {
+                    let lut = lut.as_ref().expect("packed block projection");
+                    for (b, &word) in beta.iter_mut().zip(*block) {
+                        *b = lut.eval(word);
+                    }
+                }
             }
             for (&l, row) in lo.iter().zip(gm.chunks_exact_mut(d)) {
-                let sl = scales[t] * l;
+                let sl = bank_scales[t] * l;
                 if sl != E::ZERO {
                     mul_add_slice(sl, beta, row);
                 }
@@ -1009,7 +1071,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
             a
         },
     );
-    drop(banks);
+    drop((banks, bank_scales, lut));
     lap("claim batch: Gamma");
     // The families' word weights at `rho`, each block widened to whole groups of `2^k` words: the
     // first `k` rounds run on them densely (`M` on the block's words through the byte table of

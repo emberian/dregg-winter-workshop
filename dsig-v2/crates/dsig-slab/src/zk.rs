@@ -31,8 +31,7 @@ use dsig_binfield::pcs::{
     self, BinCommitment, BinPcsError, BinPcsProof, BinProverState, BoundStatement, WORD_CLAIM_INDEX_BITS, WordClaim,
 };
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
-use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery};
-use dsig_binfield::zk_sumcheck::Char2Mask;
+use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::gf64::{as_words, as_words_mut};
 use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile, ChallengeField, GF2_64};
 use dsig_field::{arena, par, tile};
@@ -821,16 +820,58 @@ pub(crate) fn replay_table<Err: core::fmt::Debug, F: Fn(&mut XofRng) -> Result<V
     Ok(move || first.take().unwrap_or_else(|| fill(&mut before.again()).expect("the same table was filled once")))
 }
 
-/// The hiding slab prover over the challenge field `E`: the masks, the claims, the claim batch and
-/// the opening are `E`'s.
+/// A shape can be committed even when it is not a single hiding run. Keep
+/// its full footprint, but only expose a range for exactly one polynomial.
+/// The batch occupies the suffix. Both sides use the same slot numbering.
+struct PadRanges {
+    runs: Vec<Option<std::ops::Range<usize>>>,
+    batch: usize,
+}
+
+impl PadRanges {
+    fn new(shapes: &[Vec<Vec<usize>>]) -> Self {
+        let mut next = 0;
+        let runs = shapes.iter().map(|cop| {
+            let start = next;
+            next += cop_mask_slots(std::slice::from_ref(cop));
+            matches!(cop.as_slice(), [p] if p.len() == 1).then_some(start..next)
+        }).collect();
+        Self { runs, batch: next }
+    }
+
+    fn run(&self, i: usize, slots: usize) -> Option<std::ops::Range<usize>> {
+        self.runs.get(i)?.as_ref().filter(|r| r.len() == slots.max(1)).cloned()
+    }
+}
+
+/// Keep exactly one copy of the pads and wipe it on every exit, including
+/// errors between sampling and construction of the prover.
+struct SecretBank<E: ChallengeField> {
+    values: Vec<E>,
+}
+
+impl<E: ChallengeField> SecretBank<E> {
+    fn sample(count: usize, rng: &mut XofRng) -> Self {
+        let mut bank = Self { values: Vec::with_capacity(count) };
+        bank.values.resize_with(count, || ext(rng));
+        bank
+    }
+}
+
+impl<E: ChallengeField> Drop for SecretBank<E> {
+    fn drop(&mut self) {
+        wipe_exts_ct(&mut self.values);
+    }
+}
+
+/// The hiding slab prover over the challenge field `E`.
 pub struct ZkSlabProver<E: ChallengeField = BinExt> {
     profile: BinZkProfile,
     layout: Layout,
     data_words: SecretWords,
     uniform: Box<UniformProverState>,
-    bank: MaskBank<E>,
-    masks: Vec<Vec<(Char2Mask<E>, MaskLayout)>>,
-    batch_mask: (Char2Mask<E>, MaskLayout),
+    bank: SecretBank<E>,
+    ranges: PadRanges,
     next: usize,
     claims: Vec<(Vec<E>, Hid<E>)>,
     sparse: Vec<SparseQuery<E>>,
@@ -839,22 +880,6 @@ pub struct ZkSlabProver<E: ChallengeField = BinExt> {
     _resident: [Option<crate::gpu::ResidentGuard>; 2],
     #[cfg(feature = "vulkan")]
     _gpu_reservation: Option<crate::gpu::ProofReservation>,
-}
-
-impl<E: ChallengeField> Drop for ZkSlabProver<E> {
-    fn drop(&mut self) {
-        wipe_exts_ct(&mut self.bank.values);
-        for cop in &mut self.masks {
-            for (mask, _) in cop {
-                for poly in &mut mask.polys {
-                    wipe_exts_ct(poly);
-                }
-            }
-        }
-        for poly in &mut self.batch_mask.0.polys {
-            wipe_exts_ct(poly);
-        }
-    }
 }
 
 impl ZkSlabProver {
@@ -984,28 +1009,13 @@ impl<E: MulField> ZkSlabProver<E> {
         );
         laps.lap("zk commit: rebind generator");
         let bit_vars = layout.bit_vars();
-        let cop_slots = cop_mask_slots(shapes);
-        let (plan, reserved) = backend.prepare(&layout, cop_slots, E::WORDS, profile, choice, t)?;
-        let batch_slots = 2 * plan.params.bit_vars;
-
+        let ranges = PadRanges::new(shapes);
+        let (plan, reserved) = backend.prepare(&layout, ranges.batch, E::WORDS, profile, choice, t)?;
         laps.lap("zk commit: plan");
-        let mut bank = MaskBank::<E>::new();
-        let masks: Vec<Vec<(Char2Mask<E>, MaskLayout)>> = shapes
-            .iter()
-            .map(|cop| {
-                cop.iter()
-                    .map(|degrees| {
-                        let m = Char2Mask::random(degrees, || ext(rng));
-                        let l = bank.push_mask(&m);
-                        (m, l)
-                    })
-                    .collect()
-            })
-            .collect();
-        let bm = Char2Mask::random(&[batch_slots - 1], || ext(rng));
-        let bl = bank.push_mask(&bm);
-        debug_assert_eq!(bank.values.len(), cop_slots + batch_slots);
-
+        // Same order as sampling each polynomial and then the batch. Each
+        // slot is still an independent full-width field draw.
+        let count = ranges.batch + 2 * plan.params.bit_vars;
+        let bank = SecretBank::sample(count, rng);
         laps.lap("zk commit: mask bank");
         let start = crate::slab::Span::now();
         // The committed table's uniform words are the generator's next, here and at the opening.
@@ -1065,8 +1075,7 @@ impl<E: MulField> ZkSlabProver<E> {
                 pcs_state,
             }),
             bank,
-            masks,
-            batch_mask: (bm, bl),
+            ranges,
             next: 0,
             claims: Vec::new(),
             sparse: Vec::new(),
@@ -1088,12 +1097,8 @@ impl<E: MulField> ZkSlabProver<E> {
         t: &mut BinTranscript,
     ) -> Result<HiddenProof<C::Proof, E>, ZkSlabError<C::Error>> {
         let shape = c.hidden_shape(&self.layout);
-        let masks = self.masks.get(self.next).ok_or(ZkSlabError::Masks)?;
-        let [(mask, at)] = masks.as_slice() else { return Err(ZkSlabError::Masks) };
-        if mask.polys.len() != 1 || mask.polys[0].len() != shape.slots().max(1) {
-            return Err(ZkSlabError::Masks);
-        }
-        let (pads, base) = (mask.polys[0].as_slice(), at.offsets[0]);
+        let run = self.ranges.run(self.next, shape.slots()).ok_or(ZkSlabError::Masks)?;
+        let (base, pads) = (run.start, &self.bank.values[run]);
         t.absorb_word(LABEL_RUN, self.next as u64);
         let start = crate::slab::Span::now();
         let bits = crate::slab::Bits { layout: &self.layout, words: &self.data_words };
@@ -1127,7 +1132,7 @@ impl<E: MulField> ZkSlabProver<E> {
         wire: pcs::FiberWire,
         t: &mut BinTranscript,
     ) -> Result<ZkUniformOpening<E>, ZkSlabError<core::convert::Infallible>> {
-        if self.next != self.masks.len() || self.claims.is_empty() {
+        if self.next != self.ranges.runs.len() || self.claims.is_empty() {
             return Err(ZkSlabError::Masks);
         }
         let start = crate::slab::Span::now();
@@ -1165,8 +1170,8 @@ impl<E: MulField> ZkSlabProver<E> {
         self.data_words.clear();
         let table: &[u64] = held.as_deref().unwrap_or(as_words(&made));
         let n_claims = self.claims.len();
-        let batch_base = self.batch_mask.1.offsets[0];
-        let batch_pads = self.batch_mask.0.polys[0].as_slice();
+        let batch_base = self.ranges.batch;
+        let batch_pads = &self.bank.values[batch_base..];
         let (batch, point, batch_q) = prove_claim_batch_hidden(
             &self.uniform.reserved,
             table,
@@ -1264,10 +1269,8 @@ pub struct ZkSlabVerifier<E: ChallengeField = BinExt> {
     layout: Layout,
     commitment: BinCommitment,
     uniform: Box<UniformVerifierState>,
-    shapes: Vec<Vec<Vec<usize>>>,
+    ranges: PadRanges,
     num_masks: usize,
-    bank_layouts: Vec<Vec<MaskLayout>>,
-    batch_layout: MaskLayout,
     next: usize,
     claims: Vec<(Vec<E>, Hid<E>)>,
     sparse: Vec<SparseQuery<E>>,
@@ -1316,32 +1319,17 @@ impl<E: MulField> ZkSlabVerifier<E> {
         if opening.profile != profile {
             return Err(ZkSlabError::ProfileMismatch);
         }
-        let mut slot = 0usize;
-        let bank_layouts: Vec<Vec<MaskLayout>> = shapes
-            .iter()
-            .map(|cop| {
-                cop.iter()
-                    .map(|degrees| {
-                        let (l, nx) = MaskLayout::at(slot, degrees);
-                        slot = nx;
-                        l
-                    })
-                    .collect()
-            })
-            .collect();
-        let (plan, reserved) = backend.prepare(&layout, slot, E::WORDS, profile, choice, t)?;
-        let batch_slots = 2 * plan.params.bit_vars;
-        let (batch_layout, num_masks) = MaskLayout::at(slot, &[batch_slots - 1]);
+        let ranges = PadRanges::new(shapes);
+        let (plan, reserved) = backend.prepare(&layout, ranges.batch, E::WORDS, profile, choice, t)?;
+        let num_masks = ranges.batch + 2 * plan.params.bit_vars;
         let bound = bind_uniform_statement(t, &plan, shapes, num_masks, statement, &layout, profile, &opening.commitment);
         Ok(Self {
             profile,
             layout,
             commitment: opening.commitment.clone(),
             uniform: Box::new(UniformVerifierState { backend, plan, reserved, bound }),
-            shapes: shapes.to_vec(),
+            ranges,
             num_masks,
-            bank_layouts,
-            batch_layout,
             next: 0,
             claims: Vec::new(),
             sparse: Vec::new(),
@@ -1373,11 +1361,7 @@ impl<E: MulField> ZkSlabVerifier<E> {
         t: &mut BinTranscript,
     ) -> Result<(), ZkSlabError<C::Error>> {
         let shape = c.hidden_shape(&self.layout);
-        let layouts = self.bank_layouts.get(self.next).ok_or(ZkSlabError::Masks)?;
-        if self.shapes[self.next] != shape.mask_shape() {
-            return Err(ZkSlabError::Masks);
-        }
-        let base = layouts[0].offsets[0];
+        let base = self.ranges.run(self.next, shape.slots()).ok_or(ZkSlabError::Masks)?.start;
         t.absorb_word(LABEL_RUN, self.next as u64);
         let (hidden, queries) = run_coprocessor_verifier(c, &self.layout, proof, base, t)?;
         let expected_vars = self.layout.bit_vars();
@@ -1424,14 +1408,14 @@ impl<E: MulField> ZkSlabVerifier<E> {
         if opening.commitment != self.commitment {
             return Err(ZkSlabError::Commitment);
         }
-        if self.next != self.shapes.len() || self.claims.is_empty() {
+        if self.next != self.ranges.runs.len() || self.claims.is_empty() {
             return Err(ZkSlabError::Masks);
         }
         // `DSIG_SLAB_TRACE=1`: the claim batch's and the bank fold's wall times; the opening's
         // parts are `DSIG_PCS_TRACE=1`'s `verify:` lines.
         let mut laps = crate::slab::PhaseTimer::start();
         let u = *self.uniform;
-        let batch_base = self.batch_layout.offsets[0];
+        let batch_base = self.ranges.batch;
         let (reduced, batch_q) = verify_claim_batch_hidden(&u.reserved, &self.claims, batch_base, &opening.batch, t)
             .map_err(|_| ZkSlabError::Batch)?;
         if let Some(q) = batch_q {
@@ -1613,6 +1597,37 @@ mod tests {
             assert_eq!(moved[..], committed[..]);
             assert!(moved.iter().enumerate().all(|(c, w)| w.0 == table[u.plan.table_index(c)]));
         }
+    }
+
+    #[test]
+    fn flat_pads_keep_the_committed_partition_and_draw_order() {
+        use dsig_binfield::{zk_masks::MaskBank, zk_sumcheck::Char2Mask};
+        fn check<E: ChallengeField>() {
+            // Equal footprints need not be equal shapes. Only one polynomial
+            // is a run, including the one-slot placeholder for a zero-send run.
+            let shapes = vec![vec![vec![0]], vec![vec![2, 1]], vec![vec![2], vec![1]], vec![vec![4]], vec![]];
+            let ranges = PadRanges::new(&shapes);
+            assert_eq!(ranges.run(0, 0), Some(0..1));
+            assert_eq!(ranges.run(1, 5), None);
+            assert_eq!(ranges.run(2, 5), None);
+            assert_eq!(ranges.run(3, 5), Some(11..16));
+            assert_eq!(ranges.run(3, 4), None);
+            assert_eq!(ranges.run(4, 0), None);
+            assert_eq!(ranges.run(5, 0), None);
+            let mut rng = XofRng::from_seed([17; 32]);
+            let mut flat_rng = rng.again();
+            let mut old = MaskBank::<E>::new();
+            for degrees in shapes.iter().flatten() {
+                old.push_mask(&Char2Mask::random(degrees, || ext(&mut rng)));
+            }
+            assert_eq!(ranges.batch, old.values.len());
+            old.push_mask(&Char2Mask::random(&[41], || ext(&mut rng)));
+            let bank = SecretBank::<E>::sample(ranges.batch + 42, &mut flat_rng);
+            assert_eq!(bank.values, old.values);
+            assert_eq!(rng.next_u64(), flat_rng.next_u64());
+        }
+        check::<BinExt>();
+        check::<dsig_binfield::BinExt192>();
     }
 
     /// One seed, two witnesses: the commit's coins (masks, uniform words, commitment root) and the

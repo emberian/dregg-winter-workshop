@@ -1,0 +1,3 @@
+char2-svo	dsig-binfield	lib	-	trace192::tests::both_trace_fields_check_high_coordinates	light	-	--exact
+char2-svo	dsig-slab	lib	-	claim_batch::tests::every_split_cut_matches_dense_rounds intmul::tests::packed_single_row_preserves_six_messages_and_each_gather_weight zk::tests::flat_pads_keep_the_committed_partition_and_draw_order	light	-	--exact
+char2-svo	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	everyday_spend_reduced_fibers_preserve_every_other_field	light	-	--exact --nocapture
