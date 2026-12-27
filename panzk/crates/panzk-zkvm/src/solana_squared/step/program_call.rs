@@ -2,7 +2,9 @@
 //! A transparent program proof brought by a caller. The wire (`SSQPRG01`) carries
 //! the verifier's main block, including the descriptor, transcript and registers.
 //! For a block that cannot fit literally, SSQPRG02 omits the zero fourth
-//! limb of each three-word register. Its exact decoded length is bounded
+//! limb of each three-word register. If that is still too large, SSQPRG03
+//! also omits empty bit planes in the prefix following the header. The
+//! original 32 header words are literal. The exact decoded length is bounded
 //! by the verifier room. No descriptor instructions run during decoding.
 //! The receiver never loads the caller's VM code or interprets its descriptor as a
 //! host allocation plan. The same verifier reads the same relative block alone at
@@ -27,6 +29,7 @@ pub(crate) const VERIFIER_BOOK: &str = "verifier/verifier.sembook";
 
 const MAGIC: &[u8; 8] = b"SSQPRG01";
 const PACKED: &[u8; 8] = b"SSQPRG02";
+const PLANES: &[u8; 8] = b"SSQPRG03";
 const OUTS_AT: usize = 19;
 const UNBOUND_OUTS: usize = 3;
 const BOUND_OUTS: usize = 17;
@@ -57,29 +60,85 @@ impl ProvenLeg {
                 return Err(StepError::Shape("program register padding"));
             }
         }
-        Ok(encode(&block))
+        let bytes = encode(&block);
+        if bytes.len() > ProgramCall::MAX_BYTES {
+            return Err(StepError::Shape("program proof too large"));
+        }
+        Ok(bytes)
     }
 }
 
 // Only fixed offsets FILE and STOP are consulted. Bound the expansion
-// before allocating. Every four decoded words cost at least three on wire.
+// before allocating. The register tail always takes six bytes per decoded word.
 fn register_file(head: &[u64], n: usize) -> Option<usize> {
     let file = usize::try_from(*head.get(8)?).ok()?.checked_mul(2)?;
     if n <= ProgramCall::MAX_WORDS || n > root_room().arena_words || file < 32 || file > n
-        || !file.is_multiple_of(4) || !n.is_multiple_of(4) || n - (n - file) / 4 > ProgramCall::MAX_WORDS
+        || !file.is_multiple_of(4) || !n.is_multiple_of(4)
     {
         return None;
     }
     Some(file)
 }
 
+// Each group of up to eight words has one u64 mask. Bit k is present
+// iff some word has bit k set. In increasing k order one nonzero byte
+// holds that bit from all eight words, the first word in the low bit.
+// Dense transcript data costs at most one extra byte per word.
+fn planes(words: &[u64], out: &mut Vec<u8>) {
+    for group in words.chunks(8) {
+        let mut mask = group.iter().fold(0u64, |v, &x| v | x);
+        out.extend(mask.to_le_bytes());
+        while mask != 0 {
+            let bit = mask.trailing_zeros();
+            mask &= mask - 1;
+            let mut column = 0u8;
+            for (i, x) in group.iter().enumerate() {
+                column |= (((x >> bit) & 1) as u8) << i;
+            }
+            out.push(column);
+        }
+    }
+}
+
+fn read_planes(mut bytes: &[u8], out: &mut [u64]) -> Option<()> {
+    for group in out.chunks_mut(8) {
+        let (m, rest) = bytes.split_first_chunk::<8>()?;
+        let mut mask = u64::from_le_bytes(*m);
+        bytes = rest;
+        while mask != 0 {
+            let bit = mask.trailing_zeros();
+            mask &= mask - 1;
+            let (&column, rest) = bytes.split_first()?;
+            bytes = rest;
+            if column == 0 || (column as u16) >> group.len() != 0 {
+                return None;
+            }
+            for (i, x) in group.iter_mut().enumerate() {
+                *x |= u64::from((column >> i) & 1) << bit;
+            }
+        }
+    }
+    bytes.is_empty().then_some(())
+}
+
 fn encode(block: &[u64]) -> Vec<u8> {
     let packed = block.len() > ProgramCall::MAX_WORDS;
     let file = if packed { 2 * block[8] as usize } else { block.len() };
-    let mut b = Vec::with_capacity(8 + 8 * (block.len() - (block.len() - file) / 4));
-    b.extend(if packed { PACKED } else { MAGIC });
-    for x in block[..file].iter().chain(block[file..].chunks_exact(4).flat_map(|r| &r[..3])) {
+    let words = block.len() - (block.len() - file) / 4;
+    let sparse = words > ProgramCall::MAX_WORDS;
+    let mut b = Vec::with_capacity(8 + 8 * words);
+    b.extend(if sparse { PLANES } else if packed { PACKED } else { MAGIC });
+    let literal = if sparse { 32 } else { file };
+    for x in &block[..literal] {
         b.extend(x.to_le_bytes());
+    }
+    if sparse {
+        planes(&block[literal..file], &mut b);
+    }
+    for r in block[file..].chunks_exact(4) {
+        for x in &r[..3] {
+            b.extend(x.to_le_bytes());
+        }
     }
     b
 }
@@ -91,21 +150,32 @@ impl ProgramCall {
 
     pub fn from_node_bytes(bytes: &[u8]) -> Result<Self, String> {
         let (tag, raw) = bytes.split_at_checked(8).ok_or("program proof format")?;
-        if bytes.len() > Self::MAX_BYTES || raw.len() < 32 * 8 || !raw.len().is_multiple_of(8) {
+        if bytes.len() > Self::MAX_BYTES || raw.len() < 32 * 8 {
             return Err("program proof length".into());
         }
         let mut words = raw.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
-        let block: Arc<[u64]> = if tag == PACKED {
+        let block: Arc<[u64]> = if tag == PACKED || tag == PLANES {
             let head: [u64; 32] = std::array::from_fn(|_| words.next().unwrap());
             let n = usize::try_from(head[17]).ok().and_then(|v| v.checked_mul(2)).ok_or("program proof length")?;
             let file = register_file(&head, n).ok_or("program register file bounds")?;
-            if raw.len() / 8 != n - (n - file) / 4 {
+            let sparse = n - (n - file) / 4 > Self::MAX_WORDS;
+            if sparse != (tag == PLANES) {
+                return Err("noncanonical program proof format".into());
+            }
+            let tail = raw.len().checked_sub(6 * (n - file)).ok_or("short register file")?;
+            let min = 256 + 8 * (file - 32).div_ceil(8);
+            if (sparse && tail < min) || (!sparse && tail != 8 * file) {
                 return Err("program register file length".into());
             }
             let mut out = Vec::with_capacity(n);
             out.extend(head);
-            out.extend(words.by_ref().take(file - head.len()));
-            for r in raw[8 * file..].chunks_exact(24) {
+            if sparse {
+                out.resize(file, 0);
+                read_planes(&raw[256..tail], &mut out[32..]).ok_or("program proof bit planes")?;
+            } else {
+                out.extend(words.by_ref().take(file - head.len()));
+            }
+            for r in raw[tail..].chunks_exact(24) {
                 out.extend(r.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())));
                 out.push(0);
             }
@@ -269,5 +339,53 @@ mod tests {
             broken[8 + index * 8..16 + index * 8].copy_from_slice(&value.to_le_bytes());
             assert!(ProgramCall::from_node_bytes(&broken).is_err());
         }
+
+        // Moving FILE by one register crosses the format threshold
+        // without changing the expanded length.
+        big[8] = ((ProgramCall::MAX_WORDS - 12) / 2) as u64;
+        let mut exact = encode(&big);
+        assert_eq!(&exact[..8], PACKED);
+        assert_eq!(exact.len(), ProgramCall::MAX_BYTES);
+        assert_eq!(ProgramCall::from_node_bytes(&exact).unwrap().node_bytes(), exact);
+        exact.push(0);
+        assert!(ProgramCall::from_node_bytes(&exact).is_err());
+        big[8] += 2;
+        let mut next = encode(&big);
+        assert_eq!(&next[..8], PLANES);
+        assert_eq!(&*ProgramCall::from_node_bytes(&next).unwrap().block, &big);
+        next[..8].copy_from_slice(PACKED);
+        assert!(ProgramCall::from_node_bytes(&next).is_err());
+
+        // The sizes of the joined vault. A partial final group and all
+        // 64 planes exercise the tail alignment and high bit.
+        let mut vault = vec![0; 1_334_868];
+        let file = 422_540;
+        vault[..32].copy_from_slice(&block[..32]);
+        vault[8] = (file / 2) as u64;
+        vault[17] = (vault.len() / 2) as u64;
+        vault[32] = u64::MAX;
+        vault[39] = 1 << 63;
+        vault[file - 1] = 1;
+        vault[file..file + 4].copy_from_slice(&[4, 2, 7, 0]);
+        let wire = encode(&vault);
+        assert_eq!(&wire[..8], PLANES);
+        let restored = ProgramCall::from_node_bytes(&wire).unwrap();
+        assert_eq!(&*restored.block, &vault);
+        assert_eq!(restored.node_bytes(), wire);
+        let tail = wire.len() - 6 * (vault.len() - file);
+        for (at, v) in [(264 + 8, 0), (tail - 1, 16)] {
+            let mut bad = wire.clone();
+            bad[at] = v;
+            assert!(ProgramCall::from_node_bytes(&bad).is_err());
+        }
+        assert!(ProgramCall::from_node_bytes(&wire[..wire.len() - 1]).is_err());
+        let mut extra = wire.clone();
+        extra.push(0);
+        assert!(ProgramCall::from_node_bytes(&extra).is_err());
+        extra[..8].copy_from_slice(PACKED);
+        assert!(ProgramCall::from_node_bytes(&extra).is_err());
+        extra[..8].copy_from_slice(PLANES);
+        extra[8 + 17 * 8..8 + 18 * 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(ProgramCall::from_node_bytes(&extra).is_err());
     }
 }
