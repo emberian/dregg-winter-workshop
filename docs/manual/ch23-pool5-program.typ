@@ -26,7 +26,7 @@
 
 A buyer arrives with 250 units of quote currency and bids for two lots. Only one lot trades. The auction assigns 110 to the seller and returns 140 to the buyer. Now turn off the auction service. Can the seller still collect? Can the buyer spend 12 of the 140 on an inference worker? If the worker submits a claim at the very slot when the buyer may request a refund, what will either of them find after restarting?
 
-#link(<ch-dreggfi>)[Chapter 8] has shielded notes as an account of a ledger that settles on Solana. The same notes came first as a program of their own, `dreggference-program`, with its tree and its vault directly on Solana, and with quotes, orders, an auction and payment channels around it. No public deployment of it runs. It is here for two reasons. The note format is the one that the ledger uses. And the ways to finish alone were worked out on it, with figures from a local bank.
+#link(<ch-dreggfi>)[Chapter 8] has shielded notes as an account of a ledger that settles on Solana. The same notes came first as a program of their own, `dreggference-program`, with its tree and its vault directly on Solana, and with quotes, orders, an auction and payment channels around it. Its Devnet deployment closed on 22 December 2026. It is here for two reasons. The note format is the one that the ledger uses. And the ways to finish alone were worked out on it, with figures from a local bank.
 
 == What a wallet owns
 
@@ -64,7 +64,7 @@ The standard JoinSplit witness supplies the spending secret and guardian policy 
   Let `asset_id` be the 32-byte quote mint. Encode 250 as `fa 00 00 00 00 00 00 00`, add the buyer's owner root, a zero tag and a fresh salt, and hash the six fields of @fig-pool5-note. Suppose the commitment lands at index 23. The buyer records this position alongside the opening and pool identity. A later deposit with the same commitment at index 24 will have a different nullifier. A wallet scanning by commitment alone can therefore pick the wrong deposit.
 ]
 
-The tree has four children per node and depth 12, hence $4^12 = 16 thin 777 thin 216$ positions. The 10,096-byte pool account holds a frontier, 208 recent roots and 64 checkpoints spaced 64 leaves apart. A wallet can keep proving against a recent root as new deposits arrive. A frontier suffices to append, while a wallet returning to an old leaf also needs a retained path or enough history to reconstruct one.
+The tree has four children per node and depth 12, hence $4^12 = 16 thin 777 thin 216$ positions. The 10,128-byte pool account holds a frontier, 208 recent roots and 64 checkpoints spaced 64 leaves apart. A wallet can keep proving against a recent root as new deposits arrive. A frontier suffices to append, while a wallet returning to an old leaf also needs a retained path or enough history to reconstruct one.
 
 === Asset identity and the EVM variant
 
@@ -90,7 +90,7 @@ The number of outputs is a property of the particular proof statement. It determ
 
 The Solana JoinSplit uses one input root. Its flat depth-12 witness has 12,992 words, given by $4 thin 712 + 690 d$ at depth $d$. The banked circuit uses 13,410 words at that depth. Both expose the same 42 public words. The verifier, key digest and proof transcript have to agree on the compiled form. #link(<ch-compiler>)[Chapter 17] develops that distinction.
 
-A zero-value dummy makes room for a one-note payment in a two-input statement. It carries a nullifier even though the circuit waives the membership requirement. Its leaf-index word has bit 63 set, an index no tree slot has, so its nullifier is never a live note's. In an ordinary send, fresh randomness avoids a public constant marking every dummy. The bilateral quote protocol below deliberately reuses a dummy across revisions of one order.
+A zero-value dummy makes room for a one-note payment in a two-input statement. It carries a nullifier even though the circuit waives the membership requirement. Its leaf-index word has bit 63 set, an index no tree slot has, so matching a live note's nullifier would require a hash collision. In an ordinary send, fresh randomness avoids a public constant marking every dummy. The bilateral quote protocol below deliberately reuses a dummy across revisions of one order.
 
 #counterexample-box(
   "The same 100 units in both input slots",
@@ -109,19 +109,19 @@ An Osaka Anvil exercise makes the distinction tangible. Eight senders each funde
 
 == What a proof of innocence establishes
 
-A proof of innocence (PoI) uses a curator's clean set and the gaps between sorted flagged indices. The first commits to pairs of deposit index and commitment under `DRGPOI/CLN/v1`. The second uses `DRGPOI/GAP/v1` for its endpoints. A receiver that asks for innocence requires two association proofs, one per input slot, against the current roots.
+A proof of innocence (PoI) uses a curator's clean set and the gaps between sorted flagged indices. The first commits to pairs of deposit index and commitment under `DRGPOI/CLN/v1`. The second uses `DRGPOI/GAP/v1` for its endpoints. A receiver that asks for innocence requires two association proofs, one per input slot, against a pair of roots the chosen publisher still retains.
 
 To prevent a prover from screening one note and spending another, both proofs for an input compute a common digest. Its 134-byte preimage includes the 14-byte tag, the eight-byte schema `0x504F493500000001` and a fresh salt.
 $ H("DRGLINK/BUS/v1" || "schema"_8 || "cm"_32 || "idx"_8 || "scope"_32 || "dummy"_8 || "salt"_32). $
-The receiver compares the 32-byte result to the corresponding JoinSplit link. The dummy flag binds the zero-value exception across both statements.
+The receiver compares the 32-byte result to the corresponding JoinSplit link. The index word carries the same high bit as in the nullifier. The dummy flag binds the zero-value exception across both statements.
 
 #example-box("A gap-exclusion witness for deposit 23")[
   The circuit compares the shifted index $"idx" + 1$, so that a sentinel `lo = 0` can bound a gap that starts below deposit 0. Suppose the flagged deposits are indices `16` and `39`. Their shifted values `17` and `40`, together with sentinels `0` and $2^(64) - 1$, give gap leaves `(0, 17)`, `(17, 40)`, and `(40, 2^64 - 1)`.
 
-  Alice's deposit is at index `23`. She opens the gap leaf `(17, 40)` against the published gap root and the circuit checks $17 < 24 < 40$. She separately opens the clean leaf for `(23, cm)` against the clean root. Neither opening reveals `23` to the verifier. A user whose deposit was index `16` would need a gap with $"lo" < 17 < "hi"$, and no gap in the tree satisfies that, since `17` is itself an endpoint.
+  Alice's deposit is at index `23`. She opens the gap leaf `(17, 40)` against the published gap root and the circuit checks $17 < 24 < 40$. She separately opens the clean leaf for `(23, cm)` against the clean root. The index `23` is a witness in both checks. A user whose deposit was index `16` would need a gap with $"lo" < 17 < "hi"$, and no gap in the tree satisfies that, since `17` is itself an endpoint.
 ]
 
-At depth 12 the association circuit uses 9,297 witness words and 18 public words. This check adds no fixed holding period. Its conclusion is relative to the curator's lists at the checked roots. A later change to a list can require a new proof. The choice of curator, completeness of screening and treatment of earlier transfers remain policy questions.
+At depth 12 the flat association circuit has 9,297 witness words and 18 public words. The program's banked keys are for association trees of depth 2 or 6. This check adds no fixed holding period. Its conclusion is relative to the curator's lists at the checked roots. A later change to a list can require a new proof. The choice of curator, completeness of screening and treatment of earlier transfers remain policy questions.
 
 == Three ways to arrange an exchange <sec-exchange>
 
@@ -141,7 +141,7 @@ A `CoReceipt` is a shielded order that can be filled in parts. A 280-byte terms 
 
 $ F(t) = a - floor(((a-b)(t-t_0))/(t_1-t_0)), quad m(q,t) = ceil((q F(t))/Q). $
 
-The schedule uses the endpoint values outside that interval and the starting value for a zero-length interval. Rounding the partial price up protects the maker when a solver splits the sale. Each fill must take the entire remainder or meet `min_lot`.
+Through expiry the schedule uses the endpoint values outside that interval and the starting value for a zero-length interval. Rounding up protects the maker when a solver splits the sale. The host checks the slot and lot size (at least `min_lot` or the entire remainder) and computes the minimum. The proof checks delivery against that supplied minimum.
 
 #example-box("A partial fill at slot 1,060")[
   Maria offers 10,000 S for B. Her floor falls from 5,000 to 4,000 B between slots 1,000 and 1,100. The minimum lot is 1,000 S and expiry is slot 1,200. At slot 1,060 the full-order floor is 4,400 B. For 2,500 S the solver must deliver at least 1,100 B.
@@ -169,7 +169,7 @@ At each tick $t$, let $S(t)$ be the supply with ask at most $t$ and $D(t)$ the d
 
 The certificate checks quantity limits, equal volume on each side and each participant's price limit. Relative to the dual, strictly winning orders fill completely and strictly losing orders receive zero. At the margin, earlier slots on the same side have priority. The verifier recomputes both ticks, the realized surplus, its dual upper bound and the salted book and fill commitments. A proof of optimal surplus alone can allow several dual values. In the teaching book in `dsig-v2/docs`, both 35 and 38 certify a surplus of 298. Only 35 satisfies the certificate's first-crossing rule.
 
-The funded example clears its book in the open with `DarkFbaClearingCert::clear` in `dsig-dark-coord`. The certificate discloses the *entire book*, including unfilled orders, to whoever holds it. The private auction is `evaluate_role` in the same crate: three custodians hold replicated shares, one that deviates makes the run abort, and the proof shows the tick and the volume without the book. The funded example does not use it yet. Encrypted delivery to the resulting wallets protects a different part of the exchange, and the example assumes agreement on message order.
+The funded example clears its book in the open with `DarkFbaClearingCert::clear` in `dsig-dark-coord`. The certificate discloses the *entire book*, including unfilled orders, to whoever holds it. In the same crate three custodians with replicated shares run `evaluate_role` for a private auction. A detected deviation aborts the run. A separate step, `prove_role`, proves the result with tick and volume public and the book private. The funded example does not use it yet. Encrypted delivery to the resulting wallets protects a different part of the exchange, and the example assumes agreement on message order.
 
 === From a certificate to a backed note
 
@@ -199,7 +199,7 @@ Pass to $"GR"(2^128, 5) = ZZ_(2^128)[Y] slash (Y^5 + Y^2 + 1)$ (#link(<appC-galo
   Start with $u_0 = 1$, since $3 dot 1 equiv 1 mod 2$. One step gives $u_1 = 1 dot (2 - 3) = -1 equiv 3 mod 4$, and indeed $3 dot 3 = 9 equiv 1 mod 4$. The next gives $u_2 = 3 dot (2 - 9) = -21 equiv 11 mod 16$, and $3 dot 11 = 33 equiv 1 mod 16$. The third gives $u_3 = 11 dot (2 - 33) = -341 equiv 171 mod 256$, and $3 dot 171 = 513 = 2 dot 256 + 1$. Three steps reach $2^8$ and four more reach $2^(128)$. In the Galois ring the same iteration runs with $a$ and $u$ as polynomials of degree at most four in $Y$.
 ]
 
-For $M$ traders, encode each order as a step curve $v_(i,k) = b_(i,k) a_i$ across price buckets $k$. Each $b_(i,k)$ is a bit. A seller willing at one tick must remain willing at higher ticks, so $b_(i,k) <= b_(i,k+1)$. Buyers obey the reverse inequality. With $a_i <= "balance"_i <= B_"max"$ and $M B_"max" < 2^48$, the aggregate is monotone and stays within 48 bits. The bound counts traders, since all of them might contribute in one bucket.
+For $M$ traders, encode each order as a step curve $v_(i,k) = b_(i,k) a_i$ across price buckets $k$. Each $b_(i,k)$ is a bit. A seller willing at one tick must remain willing at higher ticks, so $b_(i,k) <= b_(i,k+1)$. Buyers obey the reverse inequality. With $a_i <= "balance"_i <= B_"max"$ and $M B_"max" < 2^48$, each side's aggregate is monotone and stays within 48 bits. The bound counts traders, since all of them might contribute in one bucket.
 
 #figure(
   kind: image,
@@ -254,9 +254,9 @@ For $M$ traders, encode each order as a step curve $v_(i,k) = b_(i,k) a_i$ acros
   caption: [Six price buckets. At bucket 2, supply of 70 meets demand of 100, allowing 70 trades. At bucket 3 supply reaches 110 while demand falls to 60. The jump past demand need not be the price of maximum volume.],
 ) <fig-step-curves>
 
-A broader optimization model admits constant-product liquidity pools. For a pool with reserves $R_1,R_2$, fee factors $n,d$ and positive dual prices $nu_1,nu_2$, an integer witness satisfying $n s^2 <= d nu_1 nu_2 R_1 R_2$ can bound a square-root term from below. Because the root is subtracted, this gives an upper bound on the corresponding dual contribution. The proof also checks the trade direction and fee conditions.
+A broader optimization model admits constant-product liquidity pools. For a pool with reserves $R_1,R_2$, fee factors $n,d$ and positive dual prices $nu_1,nu_2$, a nonnegative integer witness satisfying $n s^2 <= d nu_1 nu_2 R_1 R_2$ can bound a square-root term from below. Because the root is subtracted, this gives an upper bound on the corresponding dual contribution. The proof also checks the trade direction and fee conditions.
 
-After scaling by a common positive denominator $D$, let $U$ be the resulting upper bound and $u$ the utility of a feasible candidate. If $U-D u <= D epsilon$, every feasible competitor improves on $u$ by at most $epsilon$. This is the implication in `farkas_cert_global_gap_sound`. The two-order experiment above uses the discrete certificate and no AMM. A reader can check both its 110-unit consideration and its three-tick surplus using integers alone.
+Scale by a positive common multiple $D$ of all the fee numerators $n$. Let $U$ be the resulting upper bound and $u$ the utility of a feasible candidate. If $U-D u <= D epsilon$ for a natural number $epsilon$, every feasible competitor improves on $u$ by at most $epsilon$. This is the implication in `farkas_cert_global_gap_sound`. The two-order experiment above uses the discrete certificate and no AMM. A reader can check both its 110-unit consideration and its three-tick surplus using integers alone.
 
 == A worker's last payment
 
@@ -287,15 +287,15 @@ A worker recovering from a journal must distinguish the greatest voucher accepte
 
 The payer generated the chain and knows every preimage. If knowledge of any valid word sufficed to settle, the payer could choose tick one after receiving five ticks of work. The 26-public-word settlement proof therefore requires the payee's owner authorization for any positive claim, mode 0. The payer's refund authorization selects tick zero, mode 1, which the host permits starting at expiry. Both derive the same channel nullifier. A positive claim remains eligible at expiry, so the first successful close wins.
 
-The default proof supports up to 16 ticks. For unit price $p$, capacity $n$ and claimed tick $k$, the payee receives $k p$ and the buyer recovers $(n-k)p$. The proof uses a zero commitment for an absent output. Only positive notes are appended. A buyer with the original channel opening can try each admissible tick to reconstruct a positive refund against an authenticated commitment, even if the encrypted memo is unreadable. The buyer must still check the channel spend, the actual output's inclusion and the output's own spent status.
+The default proof supports up to 16 ticks. For unit price $p$ and claimed tick $k$, the payee receives $k p$ and the buyer recovers the deposit less $k p$. A lease funded at exactly $n p$ thus returns $(n-k)p$. The proof uses a zero commitment for an absent output. Only positive notes are appended. A buyer with the original channel opening can try each admissible tick to reconstruct a positive refund against an authenticated commitment, even if the encrypted memo is unreadable. The buyer must still check the channel spend, the actual output's inclusion and the output's own spent status.
 
-A sponsor can resume a saved proof package and encrypted deliveries without the note witness. It needs a compatible frozen key, journal and funded fee payer. The depth-12 PayWord key payload is 2,810,064 bytes, beyond the SBF verifier's 2,790,000-byte threshold for hashing two ordered halves separately. A proof built with the ordinary single host digest can verify locally and fail on the program. The following purchase and signed bank exercises use local deployments.
+A sponsor can resume a saved proof package and encrypted deliveries without the note witness. It needs a compatible frozen key, journal and funded fee payer. The old flat depth-12 PayWord key took 2,810,064 bytes. Above 2,790,000 bytes the SBF verifier hashes two ordered halves separately, so a proof using a single host digest could pass locally and fail on the program. The banked key fits below that threshold (631,641 bytes in `fi-operations.md`). The following purchase and signed bank exercises use local deployments.
 
 #block(breakable: false)[
 #example-box("One verified token after the auction")[
-  The registered Bonsai purchase in `verified_purchase` uses the same 140-unit buyer allocation. In this run `auction()` takes externally backed holdings on trust. The separate `backed_auction()` regression above tests the two Pool5 debits. The distinction matters because obtaining a certificate and issuing a note on a local ledger can succeed even if no external vault has received the funds.
+  The registered Bonsai purchase in `verified_purchase` uses the same 140-unit buyer allocation. The local fixture (`auction_on` today) takes external backing on trust. The separate `backed_auction()` regression above tests the two Pool5 debits. The distinction matters because obtaining a certificate and issuing a note on a local ledger can succeed even if no external vault has received the funds.
 
-  At four ticks of three, the buyer reserves 12 and receives 128 change. A spending limit of 20 bounds the reservation. The balance comes from the recovered 140-unit note. After the buyer verifies one token and releases one payment, the worker collects 3 and the buyer recovers 9. The vault falls from 250 to 247 on withdrawal. It still owes 110 to the seller and $128 + 9 = 137$ to the buyer.
+  At four ticks of three, the buyer reserves 12 and receives 128 change. A spending limit of 20 bounds the reservation. The first run's projected balance started from the limit. Its closing bill and the present caller start from the recovered 140-unit note. After the buyer verifies one token and releases one payment, the worker collects 3 and the buyer recovers 9. The vault falls from 250 to 247 on withdrawal. It still owes 110 to the seller and $128 + 9 = 137$ to the buyer.
 ]
 ]
 
@@ -307,7 +307,7 @@ The buyer can inspect the resulting ledger after the worker leaves. That test as
 
 For a short lease, the parties can make a different disclosure choice *before funding*. Opcode 116 exposes the asset, funding position, terms, tick, owner roots and output openings. It uses a distinct application tag. An existing private channel cannot switch to this mode. The worker commits to a Merkle tree with one independent authorization for each possible final tick, up to 16. The buyer supplies a separate timeout commitment. Both participants derive the same note and the worker checks the actual deposit and backing.
 
-The worker stops service, persists the final tick and opens just that tick's lock. Anyone holding the resulting packet can submit the close. Releasing two openings would let the first successful submission choose the amount. The buyer can separately open the timeout lock from expiry. Neither operation requires a spending key for the output notes.
+The worker must stop service, persist the final tick and open just that tick's lock. Anyone holding the resulting packet can submit the close. Releasing two openings would let the first successful submission choose the amount. The buyer can separately open the timeout lock from expiry. Neither operation requires a spending key for the output notes.
 
 #example-box("Two histories at slot 500")[
   Fund a Token-2022 lease at 1,000 units per tick for 12 ticks. At slot 500 the worker holds a valid voucher for five and the buyer is eligible for timeout. Run the two transactions on separate copies of the same funded bank. Let $i$ be the first free position.
@@ -349,9 +349,9 @@ The recovery criterion in `DurableEffect.lean` explains the progression. Fix the
 
 == Public balances and the last credit
 
-A `DRGTAB01` model tab associates one worker with a public escrow. The claim takes the creator royalty first, then applies the treasury rate to the remainder. For a claim of 1,000,000 units with a 5% royalty and the default 15% treasury fee, the creator receives 50,000, the treasury 142,500 and the worker 807,500. A payment in `$DREGG` waives the treasury fee, leaving the worker 950,000. When an eligible active operator bond has automatic compounding enabled, the worker share goes to the bond vault.
+A `DRGTAB01` model tab associates one worker with a public escrow. The claim takes the creator royalty first, then applies the treasury rate to the remainder. Suppose all three accounts can receive their shares. On a claim of 1,000,000 units with a 5% royalty and the default 15% treasury fee, the creator receives 50,000, the treasury 142,500 and the worker 807,500. A payment in `$DREGG` waives the treasury fee, leaving the worker 950,000. For that token the worker share goes to the bond vault if the bond is active, has nothing unbonding and compounds automatically.
 
-The `UserVault` alternative holds one balance in a 192-byte account. Each payee can have a separate 200-byte `PayChannel` with a Merkle-indexed chain segment and a monotonically allocated channel ID. A signed payee release or settlement at the cap can close it immediately. An owner's request instead starts a 4,320-slot grace period for collection.
+The `UserVault` alternative holds one balance in a 192-byte account. Each payee can have a separate 200-byte `PayChannel` with a Merkle-indexed chain segment and a monotonically allocated channel ID. Settlement closes it at the cap, or earlier with an advancing voucher, the release secret and the payee's signature. An owner's request instead starts a 4,320-slot grace period for collection.
 
 A loopback relay exercise bought 100 allowances against one such channel and restarted the registry before settlement. The relay collected 850,000 lamports in one claim and paid a 5,000 fee. Repeating collection credited zero. A 101st connection broke after its header. During close grace the relay recovered another 3,500 net and the vault released 270,000 of unused reserves. The bill was for the allowance. Knowing how much the buyer released tells us little about how much computation finished.
 
@@ -359,7 +359,7 @@ A loopback relay exercise bought 100 allowances against one such channel and res
 
 A payout can balance on paper and still overflow at its destination. Suppose a wallet has room for ten more units and both the target payment of eight and a callback credit of five name it. Checking each against the starting balance accepts both. Staging the first leaves room for two, so the joint transition must refuse.
 
-In `AtomicPayouts.lean` each key represents a particular owner, asset and accounting role such as escrow or wallet. For every key $k$, staging succeeds with remaining capacity $r'(k)$ exactly when
+`AtomicPayouts.lean` takes arbitrary keys. In the portal, credits to the same wallet in the same asset must share a key. For every key $k$, staging succeeds with remaining capacity $r'(k)$ exactly when
 $ r(k) = r'(k) + sum_(i : k_i = k) a_i. $
 This makes reordering and coalescing credits harmless. The final authorization gate can reject the entire candidate without changing the starting state. The comparison in `scripts/check-payouts` matched the Rust portal on 864 cases, including 170 accepts and 694 refusals. The model assumes stable state and exclusive commit. Once a remote host has applied a payout, restoring a local snapshot cannot undo it.
 
@@ -367,7 +367,7 @@ This makes reordering and coalescing credits harmless. The final authorization g
 
 The same question arises when the intended payee lives on another chain. An EVM target fill records a consumed key. A returning origin reader may need all 32 bytes of the winning Solana payout address. Two possible winners can share the low 160 bits while differing in the high 96. A filled bit plus the shortened address gives one observation for two different entitlements. The reader needs evidence binding the complete payout to the accepted fill.
 
-The reverse direction has its own trap. In the Agave slot-5 example, changing only the last nonce byte of the 376-byte packed order changed the intent and outcome account. The 48-byte bus value stayed identical. That fixture derives it from the deployment, target scope and a prefix of the invoice pin. To identify the original approval the wallet can compare the complete order embedded in `DRGPAY02`. Linking an originating Powercall also requires retaining its actual handle and comparing the request commitment derived from independently approved fields. #link(<ch-foreign>)[Chapter 20] follows that evidence across hosts.
+The reverse direction has its own trap. In the Agave slot-5 example, changing only the last nonce byte of the 376-byte packed order changed the intent and outcome account. The 48-byte bus value stayed identical. That fixture derives it from the deployment, target scope and a prefix of the invoice pin. To identify the original approval the wallet can compare the complete order embedded in the SDK's `DRGPAY03`. Linking an originating Powercall also requires retaining its actual handle and comparing the request commitment derived from independently approved fields. #link(<ch-foreign>)[Chapter 20] follows that evidence across hosts.
 
 What a reader can reconstruct depends on the history it keeps. In the local Osaka experiment in `placement-effects.md` a fill bundle already authenticated a branch of the vault storage trie. The publication supplied a candidate timestamp. Re-encoding the missing 40-byte leaf and checking its hash against that branch recovered the timestamp with zero additional witness bytes. A one-second change failed even though it still met the age test. A separate absence query needed another 69 bytes. In the Agave control, omitting any one of eleven account changes prevented reconstruction of the selected bank delta.
 
