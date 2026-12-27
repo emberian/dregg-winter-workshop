@@ -2835,6 +2835,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             trampoline_program_id: o.trampoline_program_id,
             relays: o.relays,
             layers: o.layers.is_some(),
+            bridged_mints: o.bridged_mints.clone(),
             credentials: o.credentials || o.demo_cohort,
             gated_pool: o.gated_pool,
             explorer: o.producers.len() <= WITH_EXPLORER,
