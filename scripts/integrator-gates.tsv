@@ -575,6 +575,9 @@ explorer	solana-squared-node	lib	-	explorer:: l1::tests::a_proof_vault_over_http
 fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
 ssq-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec1	-	-	light	-	--nocapture
+ssq-wired-decider	dsig-solana-wire	lib	std	ssqbdec2::	light	-	-
+ssq-wired-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec2	-	ssqbwir1_honest_settle_vault_node_and_negative_controls	light	-	--nocapture
+ssq-wired-decider	solana-squared-node	lib	-	vault_program::tests::four_row_demo_circuit_keys_are_refused_for_custody_vaults	light	-	-
 ssq-studio	panzk-zkvm	lib	-	solana_squared::collection::word_guest::tests::studio_words_match_the_registered_guests	heavy	GATE_GB=16	--exact --nocapture
 ssq-studio	panzk-zkvm	lib	-	solana_squared::step::closing::studio::tests::studio_checks_both_trees_and_the_guest_request	light	-	--exact --nocapture
 ssq-recursive	panzk-zkvm	lib	-	solana_squared::step::span::recursive::tests::dyadic_order_and_depth solana_squared::step::span::recursive::tests::three_shapes_five_batches solana_squared::step::span::recursive::tests::a_receipt_under_this_key_binds_no_ledger	light	-	--nocapture
