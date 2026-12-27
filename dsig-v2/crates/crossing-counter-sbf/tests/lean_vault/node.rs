@@ -92,6 +92,14 @@ pub fn send_lean(
     signers.extend_from_slice(extra);
     let run = |svm: &mut LiteSVM| {
         svm.expire_blockhash();
+        if program == TRAMPOLINE_PROGRAM && ixs[main_idx].data.get(v::CLAIM_EXIT_V3_IX_LEN + 64) == Some(&2) {
+            // Like the node, use a V1 transaction for calls beyond the legacy packet size.
+            use solana_message::{v1, VersionedMessage};
+            use solana_transaction::versioned::VersionedTransaction;
+            let config = v1::TransactionConfig::empty().with_compute_unit_limit(1_400_000).with_loaded_accounts_data_size_limit(64 << 20);
+            let msg = v1::Message::try_compile_with_config(&payer.pubkey(), &ixs[1..], svm.latest_blockhash(), config).unwrap();
+            return svm.send_transaction(VersionedTransaction::try_new(VersionedMessage::V1(msg), &signers).unwrap());
+        }
         svm.send_transaction(Transaction::new_signed_with_payer(
             &ixs,
             Some(&payer.pubkey()),
@@ -115,6 +123,9 @@ pub fn send_lean(
                 .find(|l| l.contains(&prefix))
                 .and_then(|l| u64::from_str_radix(l.strip_prefix(&prefix)?, 16).ok()?.checked_sub(1));
             assert!(b.quiet || check.is_some() || !log.contains("ccess violation"), "a fault that is no check's: {log}");
+            if program == TRAMPOLINE_PROGRAM && ixs[main_idx].data.get(v::CLAIM_EXIT_V3_IX_LEN + 64) == Some(&2) && check.is_none() {
+                eprintln!("sweep failed with {:?}\n{log}", e.err);
+            }
             Err(check)
         }
     }
@@ -153,7 +164,7 @@ pub fn init_clean_vault(
     (vault, vk_hash, esc_vk_hash)
 }
 
-fn make_mint_bytes(authority: &[u8; 32], supply: u64, decimals: u8) -> Vec<u8> {
+pub(super) fn make_mint_bytes(authority: &[u8; 32], supply: u64, decimals: u8) -> Vec<u8> {
     let mut m = vec![0u8; MINT_LEN];
     m[0] = 1;
     m[4..36].copy_from_slice(authority);
@@ -163,7 +174,7 @@ fn make_mint_bytes(authority: &[u8; 32], supply: u64, decimals: u8) -> Vec<u8> {
     m
 }
 
-fn make_token_bytes(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
+pub(super) fn make_token_bytes(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
     let mut d = vec![0u8; TOKEN_LEN];
     d[0..32].copy_from_slice(mint.as_ref());
     d[32..64].copy_from_slice(owner.as_ref());

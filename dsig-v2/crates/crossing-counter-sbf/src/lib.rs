@@ -59,6 +59,25 @@ mod program {
     /// at its address, which the program looks for, and make the counter first if none is there. Accounts: counter, holder (signer), and to make one the
     /// System program, or that third one and the System program.
     fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+        // LiteSVM fixed-price venue. The till pays 42 units of its
+        // inventory for 60 or 100 lamports, with both transfers in this CPI.
+        if let [0xf2, paid @ (60 | 100)] = data {
+            use pinocchio::{cpi::invoke_signed, instruction::{InstructionAccount, InstructionView}};
+            let [user, output, stock, till, token, _system] = accounts else { return Err(ProgramError::NotEnoughAccountKeys) };
+            let (authority, bump) = Address::try_find_program_address(&[b"till"], id).ok_or(ProgramError::InvalidSeeds)?;
+            if *till.address() != authority || !user.is_signer()
+                || *token.address() != Address::new_from_array([6,221,246,225,215,101,161,147,217,203,225,70,206,235,121,172,
+                    28,180,133,237,95,91,55,145,58,140,245,133,126,255,0,169]) {
+                return Err(ProgramError::InvalidArgument);
+            }
+            Transfer { from: user, to: till, lamports: u64::from(*paid) }.invoke()?;
+            let metas = [InstructionAccount::writable(stock.address()), InstructionAccount::writable(output.address()),
+                InstructionAccount::readonly_signer(till.address())];
+            let ix = InstructionView { program_id: token.address(), accounts: &metas, data: &[3, 42, 0, 0, 0, 0, 0, 0, 0] };
+            let bump = [bump];
+            let seeds = [Seed::from(&b"till"[..]), Seed::from(&bump)];
+            return invoke_signed(&ix, &[&*stock, &*output, &*till], &[Signer::from(&seeds)]);
+        }
         if let Some(address) = solana_crossing::empty(accounts, data, &BRIDGE) {
             // Whoever can make a counter there may send its address.
             let address = address?;

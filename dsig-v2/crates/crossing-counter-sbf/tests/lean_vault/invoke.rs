@@ -132,7 +132,7 @@ fn exit(b: &mut Both, to: Address, asked: &[u8], n: u64, index: usize, extra_sol
     let tramp_pda = Address::find_program_address(&[TRAMPOLINE_SEED, vault.as_ref()], &TRAMPOLINE).0;
     let target_prog = Address::new_from_array(asked[..32].try_into().unwrap());
     let mut accounts = vec![rw(vault), rw(outbox), rw(to), rw(me), ro(tramp_pda), ro(PROGRAM), ro(target_prog)];
-    if let Some(c) = Call::read(asked) {
+    if let Some(c) = Call::read_trampoline(asked) {
         accounts.extend(c.accounts().map(|(k, w)| AccountMeta {
             pubkey: Address::new_from_array(*k),
             is_signer: false,
@@ -286,5 +286,106 @@ mod each {
     #[test]
     fn a_call_that_is_told_with_a_change() {
         check_mutants(true, 250);
+    }
+}
+
+/// The external venue uses System and SPL CPIs. The preexisting balances
+/// of both the caller and the token account must survive each trade.
+#[test]
+fn swept_call_fills_or_rolls_back() {
+    let venue = life::who(0xa1);
+    assert_ne!(venue, PROGRAM);
+    let till = Address::find_program_address(&[b"till"], &venue).0;
+    let stock = life::who(0xa2);
+    assert_ne!(stock, TRAMPOLINE);
+    let mint = life::who(0xa3);
+    let output = life::who(0xa4);
+    let token = Address::new_from_array(dsig_solana_wire::claim_run::TOKEN);
+    let code = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/crossing_counter.so")).unwrap();
+    for (paid, floor) in [(100u8, 42), (60, 42), (60, 43)] {
+        let mut b = setup();
+        for svm in [&mut b.lean, &mut b.older[1]] {
+            svm.add_program(venue, &code).unwrap();
+        }
+        let vault = b.vault;
+        let user = caller(&vault);
+        let reserve = at(&[RESERVE_V3_SEED, vault.as_ref(), mint.as_ref()]);
+        let inbox = |i: u64| at(&[INBOX_V3_SEED, vault.as_ref(), &i.to_le_bytes()]);
+        b.put(user, SYSTEM, HAD, vec![]);
+        b.put(till, SYSTEM, HAD, vec![]);
+        b.put(mint, token, HAD, node::make_mint_bytes(&[99; 32], 1_000, 6));
+        for (k, owner, amount) in [(stock, till, 990), (output, user, 7), (reserve, vault, 3)] {
+            b.put(k, token, 10_000_000, node::make_token_bytes(&mint, &owner, amount));
+        }
+        let terms = ReturnSweep {
+            out_mint: mint.to_bytes(), min_out: floor, stealth_out_recipient: [0x71; 32],
+            stealth_refund_recipient: [0x72; 32], recovery: [0x73; 32],
+        };
+        let asked = terms.bind(&call(venue, false, &[
+            (user, true), (output, true), (stock, true), (till, true), (token, false), (SYSTEM, false),
+        ], &[0xf2, paid])).unwrap();
+        assert!(Call::read(&asked).is_none());
+        let parsed = Call::read_trampoline(&asked).unwrap();
+        assert_eq!(parsed.sweep, Some(terms));
+        assert_eq!(parsed.data, &[0xf2, paid]);
+        let (mut accounts, data) = exit(&mut b, user, &asked, 100, 1, 0);
+        let ob = accounts[1].pubkey;
+        accounts.extend([ro(mint), rw(reserve), ro(token), ro(SYSTEM), rw(inbox(1)), rw(inbox(2)), AccountMeta::new(b.payer.pubkey(), true)]);
+        let snapshot = |b: &Both| [vault, user, ob, till, stock, reserve, output, inbox(1), inbox(2)].map(|k| b.get(&k));
+        let old = snapshot(&b);
+        let send = |b: &mut Both, data| node::send_lean(b, TRAMPOLINE, &[], accounts.clone(), data, &[]);
+        for i in [0, 32, 40, 72, 104] {
+            let mut bad = data.clone();
+            bad[data.len() - ReturnSweep::LEN + i] ^= 1;
+            assert_eq!(send(&mut b, bad), Err(Some(if i == 0 { 886 } else { 879 })));
+            assert_eq!(old, snapshot(&b));
+        }
+        if paid == 60 && floor == 42 {
+            // Force a refusal on the second enqueue, after the first
+            // transfer and record creation. The original exit must still run.
+            let mut wrong = accounts.clone();
+            let index = wrong.len() - 2;
+            wrong[index] = rw(inbox(3));
+            assert!(node::send_lean(&mut b, TRAMPOLINE, &[], wrong, data.clone(), &[]).is_err());
+            assert_eq!(old, snapshot(&b));
+            assert!(b.get(&inbox(3)).data.is_empty());
+        }
+        let result = send(&mut b, data.clone());
+        if floor > 42 {
+            assert_eq!(result, Err(Some(891)));
+            assert_eq!(old, snapshot(&b));
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(b.get(&user).lamports, HAD);
+        assert_eq!(b.get(&till).lamports, HAD + u64::from(paid));
+        assert_eq!(b.get(&vault).lamports, old[0].lamports - u64::from(paid));
+        assert_eq!([stock, output, reserve].map(|k| u64::from_le_bytes(b.get(&k).data[64..72].try_into().unwrap())), [948, 7, 45]);
+        let before = VaultV3::from_bytes(&old[0].data).unwrap();
+        let after = VaultV3::from_bytes(&b.get(&vault).data).unwrap();
+        // Settlement already deducted 100 from the reserve. Only the change returns.
+        assert_eq!(after.sol_reserve, before.sol_reserve + 100 - u64::from(paid));
+        let mut chain = before.inbox_chain;
+        let mut check = |seq, mint, amount, decimals, to| {
+            let a = b.get(&inbox(seq));
+            let (r, payload) = InboxRecordV3::from_account_bytes(&a.data).unwrap();
+            assert_eq!(a.owner, PROGRAM);
+            assert!(payload.is_empty());
+            assert_eq!(r.payload_hash, inbox_payload_hash_v3(&H, &[]));
+            chain = inbox_chain_link_v3(&H, &chain, seq, r.posted_slot, &r.mint, r.amount,
+                &r.refund_to, &r.l2_recipient, r.kind, r.decimals, &r.payload_hash);
+            assert_eq!(r.chain, chain);
+            assert_eq!((r.seq, r.kind, r.mint, r.amount, r.decimals, r.l2_recipient, r.refund_to),
+                (seq, INBOX_KIND_DEPOSIT, mint, amount, decimals, to, terms.recovery));
+        };
+        check(1, terms.out_mint, 42, 6, terms.stealth_out_recipient);
+        if paid == 60 { check(2, [0; 32], 40, 0, terms.stealth_refund_recipient); }
+        else { assert!(b.get(&inbox(2)).data.is_empty()); }
+        assert_eq!(after.inbox_chain, chain);
+        assert_eq!(after.inbox_seq, if paid == 60 { 3 } else { 2 });
+        assert!(BatchOutboxV3::from_bytes(&b.get(&ob).data).unwrap().is_claimed(1));
+        let done = snapshot(&b);
+        assert!(send(&mut b, data).is_err());
+        assert_eq!(done, snapshot(&b));
     }
 }

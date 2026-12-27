@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.CleanClosedWorld
+import SolanaLift.Vault.TrampolineSweep
 import SolanaLift.Vault.AbsorbSound
 import SolanaLift.Ran.Invoke
 import SolanaLift.Ran.Plain
@@ -210,14 +211,14 @@ theorem Short.keeps (H : Short g) (F : Flat g) (K : Keeps side g m) : Short m :=
   obtain ⟨x, hx, b⟩ := H
   exact ⟨x, (K.wd F (by decide) (by decide)).trans hx, b⟩
 
-def layoutCheck := must 876 (eq (at_ countAt) (Trampoline.count + lit Trampoline.before))
+def layoutCheck := must 876 (le (lit Trampoline.before) (at_ countAt))
 def limits := must 875 (le (at_ vLen) (lit maxCallData))
 
 theorem checked (T : Tidy S) (F : Flat g) (w : Walked g c A L D l)
     (r : Runs S Trampoline.statements checks g m) :
     6 < c ∧ 481 ≤ l ∧ CountOK m D ∧ Short m ∧ Flat m := by
   have shape : checks = checks.take 4 ++ must 874 (le (lit iAccounts) ixl) ::
-      must 875 (le (w1 ixd iTold) 1) :: must 875 (le Trampoline.count (lit maxCallAccounts)) ::
+      must 875 (le (w1 ixd iTold) 2) :: must 875 (le Trampoline.count (lit maxCallAccounts)) ::
       ((checks.drop 7).take 4 ++ [limits, layoutCheck]) := by decide +kernel
   have pre := fixed_steps (a := checks.take 4) (W := scratch input) T F (by decide +kernel)
   rw [shape] at r
@@ -254,22 +255,19 @@ theorem checked (T : Tidy S) (F : Flat g) (w : Walked g c A L D l)
   cases limit
   rw [at_val] at hz
   obtain ⟨_, _, v2, test5, last⟩ := rest5.cons
-  obtain ⟨h5, same5⟩ := must_ok (r := 876) (t := eq (at_ countAt) (Trampoline.count + lit Trampoline.before)) test5
+  obtain ⟨h5, same5⟩ := must_ok (r := 876) (t := le (lit Trampoline.before) (at_ countAt)) test5
   change m = v2 at last
   rw [same5] at last
   subst m
   refine ⟨?_, len, cv, ⟨z, hz, lim⟩, K'.flat⟩
-  obtain ⟨y, hcnt, h2⟩ := eq_held h5
+  obtain ⟨_, _, lit7, hcnt, many⟩ := le_held h5
+  cases lit7
   rw [at_val, (K.trans K').wd F (by decide) (by decide), w.count] at hcnt
   cases hcnt
-  obtain ⟨t, ht, small⟩ := cv.count
-  change (Trampoline.count.val v).bind (fun u => some (u + .ofNat Trampoline.before)) = _ at h2
-  rw [ht, Option.bind_some] at h2
-  have e := congrArg UInt64.toNat (Option.some.inj h2)
   have few := w.few
-  rw [add_toNat (by change t.toNat + 7 < 2 ^ 64; omega), lit_toNat (by omega)] at e
-  change t.toNat + 7 = c at e
-  omega
+  change 7 ≤ (UInt64.ofNat c).toNat at many
+  rw [lit_toNat (by omega)] at many
+  exact many
 
 theorem copy_frame (T : Tidy' S) (F : Flat g) {src len : E} {dest : Nat}
     (h : ∀ x : UInt64, len.val g = some x → dest + x.toNat ≤ input) (lo : vLen + 8 ≤ dest)
@@ -812,10 +810,12 @@ theorem trampoline_accepted_claims_first {out : Assembled} (b : Trampoline.build
     (cp : ∀ a b n u z v, Flat u → S sysMemcpy [a, b, n] u = some (z, v) →
       bytesAt v a n.toNat = bytesAt u b n.toNat)
     (frame : AccountReturn S) {k : Nat} (e : Accepts out.prog h k vm v) :
-    ∃ n u g c A L D l m1 m2 m3 v2,
+    ∃ n u g c A L D l m1 m2 m3 v2 returned,
       accounts.eval S Trampoline.statements (n + 1) 0 vm.mem = .ok u ∧
       (put tagAt (w1 ixd)).eval S Trampoline.statements (n + 1) 0 u = .ok g ∧
-      Trampoline.execute.eval S Trampoline.statements n 1 g = .ok v.mem ∧
+      Trampoline.execute.eval S Trampoline.statements n 1 g = .ok returned ∧
+      Trampoline.afterTarget.eval S Trampoline.statements (n + 1) 0 returned = .ok v.mem ∧
+      ((ne Trampoline.mode 2).val returned = some false → Trampoline.Swept S returned v.mem) ∧
       Began vm.mem g c A L D l ∧ 6 < c ∧ 481 ≤ l ∧ DynamicWrites S beforeClaim g ∧
       Runs (S.only fun _ => false) Trampoline.statements (trampRow.take firstInvokeIdx) g m1 ∧
       TargetsAccount (table + 40) m1 ∧ OriginalTarget g m1 5 (A 5) ∧
@@ -828,7 +828,7 @@ theorem trampoline_accepted_claims_first {out : Assembled} (b : Trampoline.build
       TargetsAccount (table + 48) m3 ∧ OriginalTarget g m3 6 (A 6) ∧
       DecodedKey vm.mem m3 (A 6 + aKey) ∧
       bytesAt m3 (.ofNat (A 6 + aKey)) 32 = bytesAt vm.mem (.ofNat (A 6 + aKey)) 32 ∧
-      S sysInvoke (.ofNat ixAt :: v2) m3 = some (0, v.mem) := by
+      S sysInvoke (.ofNat ixAt :: v2) m3 = some (0, returned) := by
   have main := CleanClosedWorld.trampoline_accepted b hS V e
   obtain ⟨n, rfl⟩ : ∃ n, k = n + 1 := by
     cases k with
@@ -844,11 +844,12 @@ theorem trampoline_accepted_claims_first {out : Assembled} (b : Trampoline.build
   obtain ⟨_, -, -, Kt⟩ := put_word (p := tagAt) (by decide) Ku.flat putTag
   have w := wu.keeps Ku.flat Kt (by decide)
   have Kg := Ku.trans (Kt.widen (by decide))
-  obtain ⟨g1, test2, call⟩ := all_ok rest3
+  obtain ⟨g1, test2, rest4⟩ := all_ok rest3
+  obtain ⟨returned, call, tailRun⟩ := all_ok rest4
   obtain ⟨-, same2⟩ := must_ok test2
   subst g1
   have exec := called_ok (k := fExecute) (b := Trampoline.execute) (fs := Trampoline.statements) rfl call
-  have whole : Runs S Trampoline.statements trampRow g v.mem := run_flat exec
+  have whole : Runs S Trampoline.statements trampRow g returned := run_flat exec
   rw [← List.take_append_drop firstInvokeIdx trampRow] at whole
   obtain ⟨_, first, -⟩ := Runs.cut whole
   obtain ⟨many, len, -⟩ := first_bounds T Kg.flat w first
@@ -860,7 +861,13 @@ theorem trampoline_accepted_claims_first {out : Assembled} (b : Trampoline.build
   obtain ⟨frame2, ct2, len2⟩ := first_return T Kg.flat w frame real i1
   obtain ⟨read1, bytes1⟩ := input_key F Kg w (by omega : 5 < c) key1
   obtain ⟨read2, bytes2⟩ := input_key F Kg w many key2
-  exact ⟨n, u, g, c, A, L, D, l, m1, m2, m3, v2, walkedRun, putTag, exec,
+  have swept : (ne Trampoline.mode 2).val returned = some false → Trampoline.Swept S returned v.mem := by
+    intro mode2
+    rcases unless_ok (t := ne Trampoline.mode 2) (s := Trampoline.sweep) tailRun with ⟨plain, -⟩ | ⟨-, run⟩
+    · rw [mode2] at plain
+      cases plain
+    · exact Trampoline.sweep_ok run
+  exact ⟨n, u, g, c, A, L, D, l, m1, m2, m3, v2, returned, walkedRun, putTag, exec, tailRun, swept,
     ⟨Kg.flat, w, Kg⟩, many, len, before_claim T.tidy Kg.flat, r1, t1, key1,
     read1, bytes1, input_claim Kg w len claim, i1, between_frame T frame2.flat ct2 len2,
     len2, r2, t2, key2, read2, bytes2, i2⟩
