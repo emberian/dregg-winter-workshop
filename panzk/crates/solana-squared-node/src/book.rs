@@ -141,6 +141,8 @@ const MOST_EVM_SLCL: usize = 64 << 20;
 const UNSIGNED: &str = "sign the order with the one-time key of the account and leave signer_pubkey_hex empty";
 const UNREAD: &str = "the batch proof cannot settle this action. Use provedPool or a taker venue marked l1_proof";
 const NO_PROVED_POOL: &str = "this network settles by proofs and has no pool whose orders the proof of a batch takes in: its pool takes the orders of private notes alone, and there are no other markets";
+/// Said of a private order on a custody vault: the proof of its batches leaves no claim, and its book has no lane that checks a spend of private notes.
+const NOTES_UNSHOWN: &str = "this network settles by a proof that does not read private notes, so an order of one could never settle: nothing of it was taken";
 /// Why a vault that L1 runs the batches of refuses an action that leaves a claim.
 pub const CLAIMLESS: &str = "L1 runs this vault's batches itself, and nobody would show it what this action leaves to be shown";
 /// The salts of the transactions the proposer makes itself.
@@ -538,6 +540,8 @@ impl Env {
     /// Whether an order `a` leaves legs that somebody can show whoever settles this network's batches. It is asked of an order that everybody sees and of one that an envelope held.
     fn trades_here(&self, a: &MempoolAction) -> Result<(), String> {
         match a {
+            // It is cleared inside the batch ([`Draft::pay_flow`]), where nothing asks [`Self::shows`] any more, so it is refused before it is taken.
+            MempoolAction::FlowCurveOrder { .. } if self.claimless && self.pool.as_ref().is_some_and(|p| !p.shielded.on_l1()) => Err(NOTES_UNSHOWN.into()),
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.claimless && !self.proved => Err(CLAIMLESS.into()),
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.proved && self.pool.as_ref().is_none_or(|p| p.proved.is_none()) => Err(NO_PROVED_POOL.into()),
             MempoolAction::Market { act: MarketAct::Order { venue, signer_pubkey_hex, limit, .. } }
@@ -7688,6 +7692,53 @@ mod tests {
         let other = PublicPart { flow_paid_hex: Some(hex::encode(paid.to_bytes())), ..public.clone() };
         let b = assemble(&mut another, &before, &other, &[], false).unwrap();
         assert!(b.results.iter().all(Result::is_err), "{:?}", b.results);
+    }
+
+    /// The proof that a custody vault settles by reads no private notes. An order of one that got into a batch would stop the vault at that batch, so it is refused before it is in any.
+    #[test]
+    fn a_custody_vault_takes_no_private_order() {
+        use panzk_zkvm::solana_squared::flow_curve::FlowSide;
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            pool: true, custody: true, max_seqs: 8, max_rounds: 1, ticket_bits: 0, tickets: 0, relays: Some(0),
+            execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        assert!(member.claimless && member.proved);
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        // No note gets there either, so the rule is lifted until there is one to offer.
+        let rule = |t: &mut Two, on: bool| (t.sequencer.claimless, t.member.claimless) = (on, on);
+        rule(&mut t, false);
+        t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+        let mut alice = Trader::new(0);
+        let pay = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(alice.payee().0) };
+        assert!(t.batch(&[], vec![pay], &[]).results[0].is_ok());
+        let until = t.state.tip.slot + 3;
+        let order = alice.offer(&t, false, 3 * pool.ladder.collateral(FlowSide::Buy, 63).unwrap(), 63, until).0;
+
+        rule(&mut t, true);
+        let notes = |s: &DeskState| (s.notes.as_ref().unwrap().commitment(), s.opened_notes.clone());
+        let before = notes(&t.state);
+        let mut d = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+        assert_eq!(d.offer(&mut t.sequencer, order.clone().into()).err(), Some(NOTES_UNSHOWN.to_string()));
+        assert!(d.swaps.is_empty());
+        // Also a batch that somebody made with it in it: there it does nothing, for a member as for the sequencer.
+        let refused = t.batch(&[], vec![order.clone()], &[]);
+        assert_eq!(refused.results, [Err(NOTES_UNSHOWN.to_string())]);
+        assert!(refused.proofs.is_empty());
+        assert_eq!(notes(&t.state), before);
+
+        // The order was good: without the rule it is taken.
+        rule(&mut t, false);
+        let mut d = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+        d.offer(&mut t.sequencer, order.into()).unwrap();
+        assert_eq!(d.swaps.len(), 1);
     }
 
     /// At tick 75 one grain on each of 456 buy lots leaves 200 grains beyond the
