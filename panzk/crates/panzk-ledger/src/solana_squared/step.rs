@@ -36,6 +36,7 @@
 //!
 //! The digests here are 32 bytes; as the engine's 50-byte digests they end in 18 zeros ([`wide`]).
 
+pub mod agile_book;
 pub mod approval;
 pub mod bearer_venues;
 pub mod child;

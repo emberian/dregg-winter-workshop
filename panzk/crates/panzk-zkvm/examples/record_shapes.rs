@@ -35,7 +35,7 @@ use std::time::Instant;
 
 use panzk_zkvm::solana_squared::fission_child;
 use panzk_zkvm::solana_squared::self_upgrade::interface;
-use panzk_zkvm::solana_squared::step::{closed, closing, contract, fold, l1, l1_floor, last_wire::LastOpening, orders, rights_proof};
+use panzk_zkvm::solana_squared::step::{agile_book, closed, closing, contract, fold, l1, l1_floor, last_wire::LastOpening, orders, rights_proof};
 use panzk_zkvm::transparent_child::{TransparentChild, q22_leaf_child, static_reads_child};
 use panzk_zkvm::verifier_machine::Descriptor;
 use panzk_zkvm::zklean::ZkLeanTables;
@@ -142,6 +142,16 @@ fn run() -> Result<(), Failed> {
             "contract" => {
                 for shape in [contract::PLAIN, contract::BETTER] {
                     write(&format!("verifier/{shape}"), &mut || Ok(contract::shape_files(shape, &artifacts)?))?;
+                }
+            }
+            "zolean-agile-shard" => {
+                write(&format!("verifier/{}", agile_book::ZOLEAN_SHARD_SHAPE), &mut || {
+                    Ok(agile_book::shape_files_zolean_shard(&artifacts)?)
+                })?;
+            }
+            "agile" => {
+                for shape in [agile_book::STEP_SHAPE, agile_book::UPGRADE_SHAPE] {
+                    write(&format!("verifier/{shape}"), &mut || Ok(agile_book::shape_files(shape, &artifacts)?))?;
                 }
             }
             "micro" | "small" => {
