@@ -252,8 +252,8 @@ def signerReader : Native Nat := { reader with vk := fun _ => tag 71 }
 
 /-- The venue owes ten units, four of them to the signer, at one lamport
 per unit. The example opens the settled accounts and both cells. -/
-theorem paid : Pays comp asked signerReader (tag 90) (· = tag 11) (fun _ => False) (· = tag 70)
-    (fun _ _ => False) 0 [] StepWindOut.Example.root (.share right aliceKey) (slotOf venueKey) (tag 801) 4 := by
+theorem signedPayment (q : NotesAsked) (ps : List Pot) : Pays comp asked signerReader (tag 90) (· = tag 11) (fun _ => False) (· = tag 70)
+    q 0 ps StepWindOut.Example.root (.share right aliceKey) (slotOf venueKey) (tag 801) 4 := by
   have v := account_opens sound under (e := (wide venueKey, .vk venueAcc)) (.head _)
   have a := account_opens sound under (e := (wide aliceKey, .vk aliceAcc)) (.tail _ (.head _))
   dsimp only [enc, venueAcc, aliceAcc] at v a
@@ -262,6 +262,10 @@ theorem paid : Pays comp asked signerReader (tag 90) (· = tag 11) (fun _ => Fal
     ⟨1#64, 10#64, 0#64, 0#64⟩ right aliceKey _ rfl v (.inl rfl) rfl ofAlice 0 0 10
     FrozenVenueRights.Worked.both.1 ?_ (.dealer 1 1) (by decide) (by decide)
   exact .publicCell (tag 11) ⟨tagPlain, 1#64, 0#64, 0#64⟩ Dg.zero Dg.zero rfl rfl a rfl
+
+theorem paid : Pays comp asked signerReader (tag 90) (· = tag 11) (fun _ => False) (· = tag 70)
+    (fun _ _ => False) 0 [] StepWindOut.Example.root (.share right aliceKey) (slotOf venueKey) (tag 801) 4 :=
+  signedPayment _ _
 
 #assert_std_axioms paid
 end PublicRight
@@ -295,6 +299,87 @@ inductive Left (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg �
 theorem a_share_leaves (nb : ¬ Broken H Q) {l : List Paid} {p : Paid} {R : List Dg} (before : Left H Q N vault signed onTime holds Q' d pots ident root l) (new : ident p.item ∉ l.map fun q => ident q.item)
     (pays : Pays H Q N vault signed onTime holds Q' d pots root p.item p.place p.to p.n) (shown : Opens H Q root p.place R) (count : out (places l) p.place + p.n ≤ lamportsOf R) :
     Left H Q N vault signed onTime holds Q' d pots ident root (p :: l) := .cons p l before new pays fun _ => room_of_count nb shown count
+
+/-- Paid receipts are a subset of issued receipts. If the earlier payments
+fit in the earlier charges, the valuation of all kinds proves the vault has
+room for the next one, even if some issued receipts have yet to be used. -/
+theorem a_right_leaves (nb : ¬ Broken H Q) {l : List Paid} {p : Paid} {R : List Dg}
+    (before : Left H Q N vault signed onTime holds Q' d pots ident root l)
+    (new : ident p.item ∉ l.map fun q => ident q.item)
+    (pays : Pays H Q N vault signed onTime holds Q' d pots root p.item p.place p.to p.n)
+    (shown : Opens H Q root p.place R) {home : Dg} {kinds : List Dg}
+    {price : Dg → FrozenVenueRights.Price} {debt : Dg → Nat}
+    {c : StepWindOut.Claim} {cs : List StepWindOut.Claim}
+    (run : FrozenVenueRights.Charges H Q root home kinds price debt (c :: cs))
+    (nd : kinds.Nodup) (rich : (kinds.map fun k => (price k).worth (debt k)).sum ≤ lamportsOf R)
+    (here : p.place = slotOf home) (prior : out (places l) (slotOf home) ≤ StepWindOut.total cs)
+    (amount : p.n = c.pay) :
+    Left H Q N vault signed onTime holds Q' d pots ident root (p :: l) := by
+  apply a_share_leaves nb before new pays shown
+  have room := run.funded nd rich
+  simp only [StepWindOut.total, List.map_cons, List.sum_cons] at room prior
+  rw [here, amount]
+  omega
+
+#assert_std_axioms a_right_leaves
+
+namespace PublicRight
+open StepWindOut.Example FrozenVenueRights.Worked PanZk.Pool.Pool5Spend
+
+-- A depth-zero pool, so its only commitment is the root. The example
+-- needs the fields of an opened note, without evaluating a hash.
+def words4 : List Word := [1#64, 2#64, 3#64, 4#64]
+def coin : List Word := [right.a, 0#64, 0#64, 0#64]
+def cm6 := note5Commit coin 6#64 (ownerRoot5 (pkPrf5 words4) words4)
+    (List.replicate 4 0#64) [5#64, 6#64, 7#64]
+def mark6 : Dg :=
+  match note5Nullifier words4 cm6 0#64 words4 with
+  | [a, b, c, d] => ⟨a, b, c, d⟩
+  | _ => Dg.zero
+
+def six : Input 0 words4 :=
+  ⟨cm6, [mark6.a, mark6.b, mark6.c, mark6.d], coin, 6#64,
+    ⟨false, words4, words4, coin, 6#64, List.replicate 4 0#64, [5#64, 6#64, 7#64], 0#64,
+     rfl, rfl, rfl, rfl, rfl, (fun _ => by decide), (fun h => by cases h), (fun h => by cases h),
+     rfl, rfl, fun _ => rfl, fun _ => rfl, fun _ => ⟨[], rfl, by simp, rfl, rfl⟩⟩⟩
+
+def pool6 : Pot :=
+  ⟨poolKey, 0, words4, ⟨words4, lamports, coin⟩, ⟨[six.note], [], [], [cm6]⟩, []⟩
+
+def queries : NotesAsked := fun t w =>
+  (t = pk5Tag ∧ w = words4) ∨ (t = own5Tag ∧ w = pkPrf5 words4 ++ words4) ∨
+  (t = note5Tag ∧ w = six.note.block)
+
+def first : Paid := ⟨.share right aliceKey, slotOf venueKey, tag 801, 4⟩
+def second : Paid := ⟨.share Dg.zero mark6, slotOf venueKey, tag 802, 6⟩
+
+/-- One frozen account covers both receipts. Use the item itself as the
+identifier, with the public owner in one case and a nullifier in the other. -/
+theorem both_leave : Left comp asked signerReader (tag 90) (· = tag 11) (fun _ => False)
+    (· = tag 70) queries 0 [pool6] id StepWindOut.Example.root [second, first] := by
+  have v := account_opens sound under (e := (wide venueKey, .vk venueAcc)) (.head _)
+  dsimp only [enc, venueAcc] at v
+  simp only [slot_wide, nar_wide] at v
+  have done : Left comp asked signerReader (tag 90) (· = tag 11) (fun _ => False)
+      (· = tag 70) queries 0 [pool6] id StepWindOut.Example.root [first] :=
+    a_share_leaves (p := first) sound .nil (by simp) (signedPayment queries [pool6]) v (by decide)
+  have own : RightOwner comp asked signerReader (· = tag 11) queries 0 [pool6]
+      StepWindOut.Example.root (single mark6) Dg.zero mark6 :=
+    .note pool6 (.head _) rfl six
+      ⟨.inl ⟨rfl, rfl⟩, .inr (.inl ⟨rfl, rfl⟩), .inr (.inr ⟨rfl, rfl⟩)⟩
+      rfl rfl (.head _) (by intro h; cases h) mark6 rfl rfl
+  have pay : Pays comp asked signerReader (tag 90) (· = tag 11) (fun _ => False) (· = tag 70)
+      queries 0 [pool6] StepWindOut.Example.root second.item second.place second.to second.n :=
+    Pays.right (holds := fun x => x = tag 70) (signed := fun x => x = tag 11) venueKey (tag 70) ⟨tagPlain, 1#64, 0#64, 0#64⟩ Dg.zero Dg.zero
+      ⟨1#64, 10#64, 0#64, 0#64⟩ Dg.zero mark6 _ rfl v (.inl rfl) rfl (single mark6) 0 4 10
+      (singleOK mark6) own (.dealer 1 1) (by decide) (by decide)
+  refine a_right_leaves (p := second) sound done ?_ pay v (charged mark6) (List.pairwise_singleton _ _)
+    (by decide) rfl (by decide) rfl
+  simp only [List.map_cons, List.map_nil, List.mem_singleton, id_eq, first, second, Item.share.injEq]
+  exact fun h => (by decide : Dg.zero ≠ right) h.1
+
+#assert_std_axioms both_leave
+end PublicRight
 
 /-! ## Nobody is paid out of what is another's -/
 
