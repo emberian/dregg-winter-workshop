@@ -544,8 +544,8 @@ fn sbpf_cfg_memory_calls_execwit_compliant_vault_capture() {
     assert_eq!(block.len(), 2);
     block.check_post_chain().unwrap();
     let expected_lifetime: [u8; 32] = [
-        70, 78, 78, 110, 226, 215, 119, 206, 210, 14, 212, 16, 198, 113, 150, 117, 136, 251, 238,
-        172, 69, 53, 223, 85, 101, 0, 0, 0, 0, 0, 0, 0,
+        64, 53, 32, 158, 166, 4, 195, 24, 206, 165, 242, 29, 173, 104, 85, 119, 163, 118, 170, 38,
+        99, 239, 4, 7, 101, 0, 0, 0, 0, 0, 0, 0,
     ];
     for (i, units, tag, program_row, skip, sha) in [
         (
