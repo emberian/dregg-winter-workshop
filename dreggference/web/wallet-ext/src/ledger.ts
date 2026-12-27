@@ -26,9 +26,11 @@ const FEE = 5_000n;
 const GOOD_FOR = 20n;
 /** What the wallet answers when its account goes over to its next one-time key. */
 type Change = { account: string; next: string; auth: string };
-/** How the ledger says that another key has the place of that one (`solana_squared_node::holder::TAKEN`), and how many the wallet has to choose from. */
+/** How the ledger says that another key has the place of that one (`solana_squared_node::holder::TAKEN`), and how many choices are sent for one batch. Another choice helps where two devices drew the
+ *  same next key. Where the account itself went on in the open batch none does (`Batch::may_change`), and each that is sent is one of the few actions that the front lets an address do: then the next batch is waited for. */
 const TAKEN = /another has the place of this key/;
-const CHOICES = 16;
+const DRAWS = 3;
+const ELSEWHERE = "This wallet is being used on another device too, and that one went first.";
 /** What becomes of a link that two open at once: one has what was in it. */
 const LOST = "Somebody else was faster and has taken what was in this link.";
 /** How often a payment is signed again because the account went on by something else. */
@@ -1129,7 +1131,7 @@ export class Ledger {
     /** The link's account went on. That may be by a copy of ours that was taken a moment ago: the batches are looked through once more before somebody else is said to have it. */
     const lost = async () => { const at = await look(); if (at !== undefined) return at; throw new Error(LOST); };
     // `asked`: a node may have it, though it did not say so, or a batch went without it. While its slots last a copy may still be taken, so whoever gives up then does not say that nothing was done.
-    for (let tries = 1, again = 0, over = false, asked = false; ; tries++) {
+    for (let tries = 1, again = 0, passed = 0, over = false, asked = false; ; tries++) {
       let slot: string | undefined;
       try {
         slot = (await node.next()).slot;
@@ -1142,8 +1144,22 @@ export class Ledger {
         throw new Error("The batch went without it.");
       } catch (e) {
         const text = said(e), resign = async () => { signed = await sign(); txs.add(signed.tx); tries = 0; };
-        if (TAKEN.test(text) && ++choice < CHOICES) { await resign(); continue; }
         if (e instanceof Unanswered) asked = true;
+        if (TAKEN.test(text)) {
+          if (++choice < DRAWS) { await resign(); continue; }
+          let went = false;
+          while (!went && slot !== undefined && ++passed <= AGAIN) went = await this.#after(node, slot).then(() => true, () => false);
+          // By this transaction, or by another device's. The batches up to that state are looked through before it is signed again.
+          const a = await moved();
+          if (a) await this.#until(node, n, BigInt(a.seq));
+          const at = await look();
+          if (at !== undefined) return at;
+          if (link && await taken()) return await lost();
+          if (!went) throw asked ? new Unconfirmed(ELSEWHERE) : new Error(ELSEWHERE + " Nothing was done here. Try again in a moment.");
+          now = a ?? now; choice = 0;
+          await resign();
+          continue;
+        }
         if (full(e) && slot !== undefined) await this.#after(node, slot).catch(late => { throw asked ? new Unconfirmed(said(late)) : late; });
         // A batch that was made meanwhile may have it, and then nobody takes it again.
         if (asked && tries) await wait(4_000);
@@ -1511,7 +1527,11 @@ export class Ledger {
           const { seq } = await node.submit({ kind: "change_key", account: words(signed.change.account), next: words(signed.change.next), auth_hex: signed.change.auth, then: null });
           await this.#until(node, n, BigInt(seq));
         } catch (e) {
-          if (TAKEN.test(said(e)) && ++choice < CHOICES) continue;
+          if (TAKEN.test(said(e))) {
+            if (++choice < DRAWS) continue;
+            if (++retries < 4) { await this.#after(node, changeSlot).catch(() => undefined); choice = 0; continue; }
+            throw e instanceof Unanswered ? e : new Error(ELSEWHERE + " Nothing was done here. Try again in a moment.");
+          }
           if (full(e) && ++retries < 4) { await this.#after(node, changeSlot); continue; }
           throw e;
         }

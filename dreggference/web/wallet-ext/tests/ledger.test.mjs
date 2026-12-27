@@ -289,6 +289,55 @@ test("the account goes on elsewhere while a first copy may still be taken, and b
   assert.deepEqual([net.signings, txs.length, new Set(txs).size, net.signed.nonce, e.status], [2, 3, 1, 4n, "done"]);
 });
 
+const USED = "another has the place of this key or of the change to it: sign the change to your next choice";
+/** Run `f` with every wait cut to 5 ms. */
+const hurried = async f => { const real = globalThis.setTimeout; globalThis.setTimeout = (g, ms, ...x) => real(g, Math.min(ms, 5), ...x); try { return await f(); } finally { globalThis.setTimeout = real; } };
+
+test("where another device went first in this batch, the next one is waited for, and the front is not asked for every choice", async () => {
+  const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA);
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+  let closed = false; const nonces = [];
+  // The other device's payment is in the open batch: until that closes no choice is taken.
+  net.takes = (_, times) => {
+    nonces.push(net.signed.nonce);
+    if (closed) return { seq: done(net.signed, 1000) };
+    if (times === 3) setTimeout(() => { net.accounts.set(ANA, { nonce: 4, lamports: 1e9 - 7 }); make(["97".repeat(32)]); closed = true; }, 5);
+    return { refuses: USED };
+  };
+  const e = await ana.ledger.give(1000n);
+  assert.deepEqual([e.status, net.sent.length, nonces, net.accounts.get(ANA).lamports], ["done", 4, [3n, 3n, 3n, 4n], 1e9 - 7 - 1000]);
+});
+
+test("two that drew the same next key are told apart by the next choice, in the same batch", async () => {
+  const { net, wallet, done } = network1(), ana = wallet("ana", ANA), was = net.batches.length;
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+  net.takes = (_, times) => times === 1 ? { refuses: USED } : { seq: done(net.signed, 1000) };
+  assert.deepEqual([(await ana.ledger.give(1000n)).seq, net.sent.length], [String(was), 2]);
+});
+
+test("a copy that may have run and is refused here is found in the next batch, and not paid again", async () => {
+  const { net, wallet, done } = network1(), ana = wallet("ana", ANA);
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+  net.takes = (_, times) => {
+    if (times === 3) setTimeout(() => done(net.signed, 1000), 5);
+    return { refuses: times < 4 ? "it may have run: the other producers have it as well. Here it is refused: " + USED : "sent after it was in a batch" };
+  };
+  const e = await ana.ledger.give(1000n);
+  assert.deepEqual([e.status, net.sent.length, net.accounts.get(ANA).lamports], ["done", 3, 1e9 - 1000]);
+});
+
+test("whoever gives up behind another device says so, and says that nothing was done only where that is known", async () => {
+  for (const [refuses, says, status] of [[USED, /used on another device too.*Nothing was done here/, "failed"], ["it may have run: ask again. Here it is refused: " + USED, /^Error: Submission unconfirmed\..*another device/, "unconfirmed"]]) {
+    const { net, wallet, make } = network1(), ana = wallet("ana", ANA);
+    net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+    net.takes = (_, times) => { if (times % 3 === 0) make([]); return { refuses }; };
+    const date = Date.now, began = date(); let ahead = 0; Date.now = () => began + (ahead += 50);
+    try { await hurried(() => assert.rejects(ana.ledger.give(1000n), says)); } finally { Date.now = date; }
+    assert.equal(ana.store.get("activity")[0].status, status);
+    assert(net.sent.length <= 21, `${net.sent.length} sent`);
+  }
+});
+
 test("whoever gives up while a copy may still be taken does not say that nothing was done", async () => {
   const { net, wallet, make } = network1(), ana = wallet("ana", ANA);
   net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
