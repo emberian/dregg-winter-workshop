@@ -634,6 +634,8 @@ struct Common {
     told_slabs: BTreeMap<(u32, u32), SlabKeys>,
     /// The same of their one-time keys for the vault's next epoch, by epoch and place.
     told_steps: BTreeMap<(u64, u32), NextKey>,
+    /// Bounded deduplicated Flow public-board posts received over node gossip (`WireMsg::FlowBoardPost`), keyed by attempt digest.
+    flow_board_posts: BTreeMap<[u8; 32], Vec<Vec<u8>>>,
     sitting: Sitting,
     /// The committee's keys of slot encryption, in a network that has them.
     slots: Option<Arc<SlotKeys>>,
@@ -920,6 +922,33 @@ impl Common {
         }
         let now = self.env.seated.as_ref().map_or(0, |s| s.shares.epoch_of(self.seats.0));
         self.told_steps.retain(|at, _| at.0 > now);
+        Ok(())
+    }
+
+    /// Hear one authenticated Flow public-board post over node gossip (`WireMsg::FlowBoardPost`),
+    /// validating its tag and length and storing deduplicated posts bounded per attempt.
+    fn hear_flow_board(&mut self, attempt_hex: &str, post_wire_hex: &str) -> Result<(), String> {
+        const MAX_ATTEMPTS: usize = 4;
+        const MAX_POSTS_PER_ATTEMPT: usize = 1024;
+        let attempt: [u8; 32] = crate::config::decode_hex_exact("flow board attempt", attempt_hex)?;
+        let wire = unhex("flow board post", post_wire_hex)?;
+        if wire.len() < 8 || wire.len() > panzk_zkvm::solana_squared::flow_handover::ceremony::MAX_FRAME {
+            return Err("invalid flow board post length".into());
+        }
+        let known_tag = matches!(
+            &wire[..8],
+            b"FLOWREG1" | b"FLOWDL01" | b"FLOWRS02" | b"FLOWCMP1" | b"FLOWANS1" | b"FLOWESC1" | b"FLOWWIT1" | b"FLOWOK01"
+        );
+        if !known_tag {
+            return Err("unknown flow board post tag".into());
+        }
+        if !self.flow_board_posts.contains_key(&attempt) && self.flow_board_posts.len() >= MAX_ATTEMPTS {
+            self.flow_board_posts.pop_first();
+        }
+        let entry = self.flow_board_posts.entry(attempt).or_default();
+        if entry.len() < MAX_POSTS_PER_ATTEMPT && !entry.iter().any(|p| p.as_slice() == wire.as_slice()) {
+            entry.push(wire);
+        }
         Ok(())
     }
 
@@ -2230,6 +2259,7 @@ impl NodeCore {
             gifts: BTreeMap::new(),
             told_slabs: BTreeMap::new(),
             told_steps: BTreeMap::new(),
+            flow_board_posts: BTreeMap::new(),
             sitting: Sitting { at: vec![], keys: { let mut k: Vec<_> = (0..).zip(roster.iter().copied()).collect(); k.sort_unstable(); k } },
             dir: cfg.wal_dir.clone(),
             manifest: manifest.clone(),
@@ -2484,6 +2514,9 @@ impl NodeCore {
             NodeIn::Net { msg: WireMsg::MemberKeys { registration_hex }, .. } => c.hear_keys(&registration_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::SlabKeys { registration_hex }, .. } => c.hear_slab(&registration_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::StepKey { word_hex }, .. } => c.hear_step(&word_hex).map(|()| vec![]),
+            NodeIn::Net { msg: WireMsg::FlowBoardPost { attempt_hex, post_wire_hex }, .. } => {
+                c.hear_flow_board(&attempt_hex, &post_wire_hex).map(|()| vec![])
+            }
             NodeIn::Net { msg: WireMsg::SeatGiven { gift_hex }, .. } => c.hear_gift(&gift_hex).map(|()| vec![]),
             NodeIn::Net { from, msg: WireMsg::HandoffSignature { epoch, member, signature_hex } } => {
                 // Whether it is good is seen when L1 has what it is of. Until then one that somebody else sent would stand in the place of the member's own.

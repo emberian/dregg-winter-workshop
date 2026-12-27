@@ -1134,3 +1134,188 @@ fn proof_settled_keygen_defaults_to_lattice_tibe_and_honors_no_lattice_tibe() {
     assert!(Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "/tmp/x", "--no-lattice-tibe"]).is_ok());
     assert!(Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "/tmp/x", "--lattice-tibe", "--no-lattice-tibe"]).is_err());
 }
+
+
+/// Non-interactive subset-activating public-board dealing over node gossip (`WireMsg::FlowBoardPost`)
+/// and ZODA-published batch metadata (`PublicPart.flow_board`), surviving `f` offline seats and
+/// resolving sealed `Relay` complaints without aborting.
+#[test]
+fn flow_public_board_subset_activation_over_gossip_and_zoda_tolerates_offline_seats() {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+        use crate::book::PublicPart;
+        use panzk_zkvm::solana_squared::{
+            flow_curve::{FlowOrderSpec, FlowSide, encrypt_flow_limit_order, flow_escrow_app_tag, reconstruct_excess_demand, sum_flow_batch},
+            flow_handover::ceremony::{DisputeVerdict, Operator, Public},
+            flow_keeper::{FlowPayee, flow_terms},
+            flow_share_proof::verify_flow_share,
+        };
+        use dreggference_wire::pool5::DrgPool5Note;
+
+        let tmp = tempfile::tempdir().unwrap();
+        // 1) 12-seat committee (f = 3, t = 9): 3 seats (9, 10, 11) completely offline -> subset activates with 9!
+        let made_12 = generate_with_flow(
+            &KeygenOptions { committee_size: 12, fault_bound: 3, max_seqs: 2, first_epoch: Some(2), ..small(tmp.path().join("sub12")) },
+            false,
+            true,
+        ).unwrap();
+        let members_12: Vec<_> = (0..12).map(|i| {
+            let sk = crate::config::load_ed25519_signing_key(made_12.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap();
+            (sk, [0u8; 32])
+        }).collect();
+        let (pub_12, secrets_12, qual_12, active_12) = flow_ceremony::local_subset(
+            made_12.manifest.vault_address().unwrap(),
+            &[],
+            3,
+            &members_12,
+            &[9, 10, 11],
+            2,
+            |label| Ok(*blake3::hash(label.as_bytes()).as_bytes()),
+        ).unwrap();
+        assert_eq!(qual_12.dealers, (0..9u16).collect::<Vec<_>>());
+        assert_eq!(active_12, (0..9u16).collect::<Vec<_>>());
+        assert!(secrets_12[9].is_none() && secrets_12[10].is_none() && secrets_12[11].is_none());
+        let venue = [0x61; 32];
+        let spec = FlowOrderSpec { side: FlowSide::Buy, lot_qty: 55, limit_tick: 48 };
+        let payee = FlowPayee { money_owner: [5; 32], goods_owner: [6; 32], salt: [7; 24] };
+        let note = DrgPool5Note {
+            amount: 55, owner_root: [8; 32], asset_id: [9; 32], salt: [10; 24],
+            app_tag: flow_escrow_app_tag(&venue, &flow_terms(&spec, &payee), 1),
+        };
+        let (ct, _) = encrypt_flow_limit_order(pub_12.key(), venue, spec, 1, note, payee, &[0x21; 32]).unwrap();
+        let sum = sum_flow_batch(&[ct]);
+        let shares: Vec<_> = (0..9).map(|i| {
+            let s = secrets_12[i].as_ref().unwrap();
+            let prover = s.share_prover(0, 2).unwrap();
+            let sh = s.partial_decrypt_in_slot(&prover, &sum, 0).unwrap();
+            let prf = s.prove_share(&prover, &sum, &sh).unwrap();
+            assert!(verify_flow_share(pub_12.checks(), &sum, &sh, &prf));
+            sh
+        }).collect();
+        assert_eq!(reconstruct_excess_demand(pub_12.key(), &sum, 0, &shares).unwrap().buy_demand_by_tick[48], 55);
+
+        // 2) Full gossip (`WireMsg::FlowBoardPost`) + ZODA batch (`PublicPart.flow_board`) + `Action::Board` CLI
+        //    on a 4-seat committee with seat 3 offline, plus a sealed Relay complaint resolved privately!
+        let made_4 = generate_with_flow(&small(tmp.path().join("board4")), false, true).unwrap();
+        let ops: Vec<Operator> = (0..4).map(|i| {
+            let sk = crate::config::load_ed25519_signing_key(made_4.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap();
+            Operator::new(sk, [0x40 + i as u8; 32])
+        }).collect();
+        let mut ex = flow_ceremony::BoardExchange::from_manifest(&made_4.manifest, "board-attempt-1", None).unwrap();
+        for op in &ops {
+            let msg = ex.gossip_msg(&op.registration());
+            assert!(ex.admit_gossip(&msg).unwrap());
+        }
+        let plan = ex.plan(None).unwrap();
+        // Seats 0, 1, 2 deal; seat 3 is offline!
+        let d0 = plan.deal(0, &ops[0]).unwrap();
+        let d1 = plan.deal(1, &ops[1]).unwrap();
+        let d2 = plan.deal(2, &ops[2]).unwrap();
+        for d in [&d0, &d1, &d2] {
+            let msg = ex.gossip_msg(d);
+            assert!(ex.admit_gossip(&msg).unwrap());
+        }
+        // Seat 1 posts a signed complaint against dealer 0 -> dealer 0 answers once sealed to 1's FLOWREG1 key ->
+        // seat 1 verifies privately -> ResolvedSealed with ZERO share leakage!
+        let d0_hash = plan.deal_digest(&d0).unwrap();
+        let cmp = plan.complain(1, &ops[1], 0, d0_hash).unwrap();
+        let ans = plan.answer_complaint(0, &ops[0], 1, &d0).unwrap();
+        assert!(plan.verify_relay_answer(1, &ops[1], &d0, &ans).unwrap());
+        assert!(ex.admit_gossip(&ex.gossip_msg(&cmp)).unwrap());
+        assert!(ex.admit_gossip(&ex.gossip_msg(&ans)).unwrap());
+
+        let (board, _) = ex.build_board(&plan, None).unwrap();
+        let (qual, tr) = board.collect_qual().unwrap();
+        assert_eq!(qual.dealers, vec![0, 1, 2]);
+        assert_eq!(qual.verdicts, vec![DisputeVerdict::ResolvedSealed { dealer: 0, recipient: 1 }]);
+        for i in 0..3 {
+            let p = tr.receive(i as u16, &ops[i]).unwrap();
+            assert!(ex.admit_gossip(&ex.gossip_msg(p.receipt())).unwrap());
+        }
+        // Carry all board posts inside ZODA-published batch metadata (`PublicPart.flow_board`), round-trip via JSON,
+        // and verify an independent observer + `Action::Board` CLI converge on the exact same `Public` digest!
+        let part = PublicPart { slot: 1, inbox: 0, deposits: vec![], items: vec![], prices: [1, 1, 1_000], flow_board: ex.to_zoda_board_hex(), ..PublicPart::default() };
+        let restored = PublicPart::from_bytes(&part.to_bytes()).unwrap();
+        let mut peer_ex = flow_ceremony::BoardExchange::from_manifest(&made_4.manifest, "board-attempt-1", None).unwrap();
+        peer_ex.admit_zoda_board(&restored.flow_board).unwrap();
+        let (pub_zoda, qual_zoda, active_zoda) = peer_ex.finalize(None).unwrap();
+        assert_eq!((qual_zoda.dealers, active_zoda), (vec![0, 1, 2], vec![0, 1, 2]));
+
+        let board_dir = tmp.path().join("board-files");
+        fs::create_dir_all(&board_dir).unwrap();
+        for (idx, hex_post) in restored.flow_board.iter().enumerate() {
+            fs::write(board_dir.join(format!("{idx:03}.post")), hex::decode(hex_post).unwrap()).unwrap();
+        }
+        let cli_out = tmp.path().join("board-cli-out");
+        flow_ceremony::Action::Board {
+            network: made_4.network.clone(),
+            board_dir,
+            attempt: "board-attempt-1".into(),
+            out_dir: cli_out.clone(),
+            identity: None,
+            previous: None,
+            pin: None,
+        }.run().unwrap();
+        let cli_pin = fs::read_to_string(cli_out.join("flow.digest")).unwrap();
+        let cli_pub = Public::from_bytes(
+            crate::config::decode_hex_exact("pin", &cli_pin).unwrap(),
+            &fs::read(cli_out.join("flow.public")).unwrap(),
+        ).unwrap();
+        assert_eq!(cli_pub.digest(), pub_zoda.digest());
+
+        // 3) Registration equivocation in BoardExchange is strictly order-independent and rejected!
+        let sk0 = crate::config::load_ed25519_signing_key(made_4.keys_dir.join("committee-0.ed25519.key")).unwrap();
+        let reg_a = Operator::new(sk0.clone(), [0xA1; 32]).registration();
+        let reg_b = Operator::new(sk0, [0xB2; 32]).registration();
+        assert_ne!(reg_a, reg_b);
+        let mut ex_ab = flow_ceremony::BoardExchange::from_manifest(&made_4.manifest, "eq-reg", None).unwrap();
+        let mut ex_ba = flow_ceremony::BoardExchange::from_manifest(&made_4.manifest, "eq-reg", None).unwrap();
+        ex_ab.admit_bytes(&reg_a).unwrap();
+        ex_ab.admit_bytes(&reg_b).unwrap();
+        ex_ba.admit_bytes(&reg_b).unwrap();
+        ex_ba.admit_bytes(&reg_a).unwrap();
+        for op in &ops[1..] {
+            ex_ab.admit_bytes(&op.registration()).unwrap();
+            ex_ba.admit_bytes(&op.registration()).unwrap();
+        }
+        assert!(ex_ab.roster().err().unwrap().contains("equivocating"));
+        assert!(ex_ba.roster().err().unwrap().contains("equivocating"));
+
+        // 4) Duplicate / unexpected TCP route spam cannot DoS `relay_once_subset`!
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay_h = std::thread::spawn(move || {
+            flow_ceremony::relay_once_subset(listener, 4, 0, 3, std::time::Duration::from_secs(2))
+        });
+        // Connect an unauthenticated spammer sending an invalid route, then duplicate route [0, 0] twice.
+        let mut bad_route = std::net::TcpStream::connect(addr).unwrap();
+        let _ = std::io::Write::write_all(&mut bad_route, &[9, 9]);
+        // Now 3 honest peers connect on routes [0, 0], [0, 1], [0, 2]; plus a duplicate [0, 0] spammer!
+        let mut peers: Vec<_> = (0..3u8).map(|i| {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            std::io::Write::write_all(&mut s, &[0, i]).unwrap();
+            s
+        }).collect();
+        let mut dup_route = std::net::TcpStream::connect(addr).unwrap();
+        let _ = std::io::Write::write_all(&mut dup_route, &[0, 0]);
+        // Each honest peer sends a valid-length registration, deal, and receipt frame.
+        let send_frame = |s: &mut std::net::TcpStream, data: &[u8]| {
+            std::io::Write::write_all(s, &(data.len() as u32).to_le_bytes()).unwrap();
+            std::io::Write::write_all(s, data).unwrap();
+        };
+        let read_frames = |s: &mut std::net::TcpStream, count: usize| {
+            for _ in 0..count {
+                let mut lb = [0u8; 4];
+                std::io::Read::read_exact(s, &mut lb).unwrap();
+                let mut buf = vec![0u8; u32::from_le_bytes(lb) as usize];
+                std::io::Read::read_exact(s, &mut buf).unwrap();
+            }
+        };
+        for p in &mut peers { send_frame(p, b"FLOWREG1_stub"); }
+        for p in &mut peers { read_frames(p, 3); }
+        for p in &mut peers { send_frame(p, b"FLOWDL01_stub"); }
+        for p in &mut peers { read_frames(p, 3); }
+        for p in &mut peers { send_frame(p, b"FLOWOK01_stub"); }
+        for p in &mut peers { read_frames(p, 3); }
+        relay_h.join().unwrap().unwrap();
+    }).unwrap().join().unwrap();
+}

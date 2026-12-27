@@ -3367,6 +3367,12 @@ pub enum WireMsg {
         /// A member's word of its one-time key for the vault's next epoch ([`crate::quorum_seat::NextKey`]).
         word_hex: String,
     },
+    /// Authenticated public-board message for non-interactive subset-activating Flow key dealing / resharing
+    /// (`FLOWREG1`, `FLOWDL01`, `FLOWRS02`, `FLOWCMP1`, `FLOWANS1`, `FLOWESC1`, `FLOWWIT1`, `FLOWOK01`).
+    FlowBoardPost {
+        attempt_hex: String,
+        post_wire_hex: String,
+    },
     SlabKeys {
         registration_hex: String,
     },

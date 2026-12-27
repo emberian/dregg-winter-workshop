@@ -75,6 +75,10 @@ pub struct PublicPart {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde(deserialize_with = "crate::wire::legacy_words")]
     pub opened_ggm_hex: Vec<HexBytes>,
+    /// Authenticated Flow public-board posts (`FLOWREG1`, `FLOWDL01`, `FLOWRS02`, `FLOWCMP1`, `FLOWANS1`, `FLOWESC1`, `FLOWWIT1`, `FLOWOK01`)
+    /// carried in ZODA-published batch metadata for non-interactive subset-activating dealing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_board: Vec<String>,
 }
 
 #[cfg(test)]
@@ -123,6 +127,8 @@ pub(crate) struct PublicView<'a, Items> {
     pub(crate) flow_paid_hex: Option<&'a HexBytes>,
     #[serde(skip_serializing_if = "<[HexBytes]>::is_empty")]
     opened_ggm_hex: &'a [HexBytes],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    flow_board: &'a [String],
 }
 
 impl<Items: Serialize> PublicView<'_, Items> {
@@ -231,11 +237,11 @@ impl PublicPart {
     pub(crate) fn with_items<Items>(&self, items: Items) -> PublicView<'_, Items> {
         let Self {
             slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, slot_window, step_keys, tickets_given, tickets_without, silent_words, tables, flow_items, open_tickets,
-            flow_shares_hex, flow_clearing_hex, flow_paid_hex, opened_ggm_hex,
+            flow_shares_hex, flow_clearing_hex, flow_paid_hex, opened_ggm_hex, flow_board,
         } = self;
         PublicView {
             slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys,
-            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_deref(), flow_paid_hex: flow_paid_hex.as_ref(), opened_ggm_hex,
+            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_deref(), flow_paid_hex: flow_paid_hex.as_ref(), opened_ggm_hex, flow_board,
         }
     }
 
