@@ -643,6 +643,17 @@ export class Ledger {
     });
   }
 
+  /** Pay from the settled public account. An SPL inbox entry alone gives no spending authority. */
+  shieldReturn(asset: bigint, tokens: bigint, change: bigint): Promise<Entry> {
+    return this.#do("Paid call proceeds into the private balance", async () => {
+      const { node, n } = await this.#pinned(), a = await this.#mine(), { of } = await this.#shielded(node, n);
+      if (!n.oneTime || asset <= 0n || asset !== BigInt(of.asset)) throw new Error("The pool cannot take this return asset.");
+      if (tokens <= 0n || change < 0n || tokens > BigInt(a.tokens) || change + FEE > BigInt(a.lamports)) throw new Error("The public account needs the proceeds, change and fee first.");
+      const seq = await this.#update(a, change, FEE, { shieldReturn: { account: of.account, asset: String(asset), tokens: String(tokens) } });
+      return { seq: String(seq), moved: String(-(change + FEE)), detail: `Shielded ${tokens} units of asset ${asset} and ${change} lamports.` };
+    });
+  }
+
   /** Solana opens an address with the least that an account there holds, or more. Less waits in the vault until something is at the address, for nobody who has the exit paid adds to it. With `at`, what is
    *  at that address counts. Of a note's exit it is not asked, for the question would tell the server whose address the wallet asks after: then `lamports` alone have to do. */
   async #opens(solana: Solana, lamports: bigint, at?: string): Promise<void> {
@@ -836,16 +847,29 @@ export class Ledger {
     const { node, n } = await this.#pinned();
     const salt = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what])))));
     let choice = 0, now = at;
-    const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, what, until: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; until: string; tx: string; paid?: { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } } | null };
+    type Payment = { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } };
+    const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, what, until: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; until: string; tx: string; paid?: Payment | null; returned?: [string, Payment][] | null };
     let signed = await sign();
     const leave = what.leave as { to: string } | undefined, stays = words(PLAIN);
     // Of an agent's move the network makes the agent's part itself, and this account's is the other.
     const agent = (s: typeof signed) => ({ account: words(s.from), new_commitment: stays, auth_hex: s.auth.join(","), signer_pubkey_hex: null });
-    const action = (s: typeof signed): Record<string, unknown> => s.paid ? { kind: "shield", from: words(s.from), from_new_commitment: stays, fee: new U64(fee), auth_hex: s.auth.join(","), signer_pubkey_hex: null,
-      notes: [{ asset: new U64(0n), amount: new U64(s.paid.amount), owner_hex: s.paid.owner, salt_hex: s.paid.salt }],
-      records: [{ commitment_hex: s.paid.record.commitment, leaf_index: 0, ciphertext_hex: s.paid.record.ciphertext, body_hex: s.paid.record.body }] } : of ? { ...of, salt: words(salt), auth_hex: s.auth.join(","), signer_pubkey_hex: null } : to ? { kind: "agent_move", address_hex: to.address, what: to.what, number: words(salt)[0], with: agent(s) } : { kind: "transfer_or_exit", salt: words(salt), from: words(s.from), from_new_commitment: stays, to: s.to === null ? null : words(s.to),
+    // Preserve both orders. The signature commits to the note list, and each record goes with its corresponding leaf.
+    const shield = (s: typeof signed, paid: [string, Payment][]) => ({
+      kind: "shield", from: words(s.from), from_new_commitment: stays, fee: new U64(fee), auth_hex: s.auth.join(","), signer_pubkey_hex: null,
+      notes: paid.map(([asset, p]) => ({ asset: new U64(asset), amount: new U64(p.amount), owner_hex: p.owner, salt_hex: p.salt })),
+      records: paid.map(([, p]) => ({ commitment_hex: p.record.commitment, leaf_index: 0, ciphertext_hex: p.record.ciphertext, body_hex: p.record.body })),
+    });
+    const action = (s: typeof signed): Record<string, unknown> => {
+      if (what.shieldReturn) {
+        const paid = s.returned;
+        if (!paid || paid.length !== (lamports === 0n ? 1 : 2) || paid[0]?.[0] !== what.shieldReturn.asset || paid[0]?.[1].amount !== what.shieldReturn.tokens ||
+            (lamports !== 0n && (paid[1]?.[0] !== "0" || paid[1][1].amount !== String(lamports)))) throw new Error("The wallet did not return the approved notes.");
+        return shield(s, paid);
+      }
+      return s.paid ? shield(s, [["0", s.paid]]) : of ? { ...of, salt: words(salt), auth_hex: s.auth.join(","), signer_pubkey_hex: null } : to ? { kind: "agent_move", address_hex: to.address, what: to.what, number: words(salt)[0], with: agent(s) } : { kind: "transfer_or_exit", salt: words(salt), from: words(s.from), from_new_commitment: stays, to: s.to === null ? null : words(s.to),
       to_new_commitment: s.to === null ? null : stays, to_new_vk: under === undefined ? null : words(under), exit_recipient_hex: leave?.to ?? null,
       lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(fee), auth_hex: s.auth.join(","), signer_pubkey_hex: null };
+    };
     /** What was signed so far, and the first batch that was not looked through for it. */
     const txs = new Set([signed.tx]);
     let from = BigInt((await node.next()).seq);
