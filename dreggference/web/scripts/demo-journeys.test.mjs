@@ -146,7 +146,7 @@ async function visitor(t, who, all, { key } = {}) {
   });
   const balance = page.locator("p.balance").first();
   const holds = async n => await balance.innerText({ timeout: 1_000 }).catch(() => "") === sol(n);
-  /** A one-time account receives public SOL, an ordinary account receives two notes. */
+  /** An account that the visitor opens, with the SOL that the faucet gives it. */
   const account = async () => {
     await go("you");
     const open = page.getByRole("button", { name: "Open an account here", exact: true });
@@ -341,6 +341,7 @@ row("link: SOL sent by a link, taken by a browser that has nothing, seen on its 
   await b.page.getByRole("button", { name: `Take ${amount} SOL`, exact: true }).click();
   await b.page.getByRole("heading", { level: 1, name: `You received ${amount} SOL` }).waitFor(batch);
   assert.deepEqual((await b.page.evaluate(() => window.__titles)).filter(h => /empty|Nothing|cannot/.test(h)), [], "a link that holds SOL is never called empty on the way");
+  await b.go("you");
   await until("receiver holds the link amount", () => b.holds(5_000_000n));
   await a.end(); await b.end();
 });
