@@ -1042,6 +1042,17 @@ class CompileLook(unittest.TestCase):
         self.assertEqual(self.ask('END none busy\n', error + '\nEND red 20 s\n'), (error[4:], 2))
         self.assertEqual(self.ask('END none busy\n', error), ('', 2))
 
+    def test_an_error_is_new_whatever_the_parent_has(self):
+        text = Path(c.__file__).with_name('rust_compile_look.sh').read_text()
+        told = 'end() { echo "END $*"; exit 0; }\n' + text[text.index('bare() {'):]
+        x, y = 'a.rs:3:1: error: x\n', 'b.rs:9:4: error: y\n'
+        for old, new, want in (('', x, 'NEW ' + x + 'END red\n'), (x, x.replace('3:1', '7:1') + y, 'NEW ' + y + 'END red\n'),
+                               (x, x, 'END green but for what the parent has\n')):
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / '.lb-look.old').write_text(old)
+                (Path(d) / '.lb-look.new').write_text(new)
+                self.assertEqual(subprocess.run(['bash', '-c', told], cwd=d, capture_output=True, text=True).stdout, want)
+
     def test_it_is_asked_of_rust_alone_and_can_be_left_out(self):
         self.assertEqual(self.ask(changed=('a.md', 'b.lean')), ('', 0))
         self.assertEqual(self.ask(env={'CHANGE_LOOK': '0'}), ('', 0))

@@ -58,6 +58,6 @@ errors .lb-look.new || end none did not finish
 # Something does not compile. What the parent has already is not this change's.
 git apply -R --whitespace=nowarn .lb-look.patch 2>/dev/null; at "$parent" && errors .lb-look.old || end none did not finish on the parent
 bare() { sed -E 's/^([^:]+):[0-9]+:[0-9]+:/\1:/' "$1"; }
-found=$(paste -d'\t' <(bare .lb-look.new) .lb-look.new | awk -F'\t' 'NR==FNR{old[$0]++;next} old[$1]-- > 0 {next} {print "NEW " $2}' <(bare .lb-look.old) -)
+found=$(paste -d'\t' <(bare .lb-look.new) .lb-look.new | awk -F'\t' '!new{old[$0]++;next} old[$1]-- > 0 {next} {print "NEW " $2}' <(bare .lb-look.old) new=1 -)
 [ -n "$found" ] || end green but for what the parent has
 printf '%s\n' "$found" | head -20; end red
