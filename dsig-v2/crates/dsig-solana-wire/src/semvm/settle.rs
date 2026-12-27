@@ -262,6 +262,9 @@ pub fn settled(w: &[u64]) -> Option<&Batch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge_vault::{RootPublicFrame, anchor_log_link, told_exits_chain, told_inputs_chain, ulog_evidence};
+    use crate::keccak::HostKeccak256 as H;
+    use crate::semvm::last_proof::{CHECK_WORDS, CHECKED, S_NAME, S_OPENER, S_STATEMENT, S_WORK, WORDS as LAST_WORDS, decider_key, key as last_key, take, take_decider};
 
     #[test]
     fn only_a_check_is_settled() {
@@ -271,5 +274,191 @@ mod tests {
         // The account of a last proof's statement and proof, in which its payer wrote the rest.
         w[c::MAGIC] = u64::from_le_bytes(*crate::semvm::last_proof::PROOF_MAGIC);
         assert!(crate::semvm::last_proof::P_STATEMENT <= 8 * c::PHASE && settled(&w).is_none());
+    }
+
+    #[test]
+    fn is_whole_refuses_unpinned_key_or_wrong_key_list_and_accepts_exact() {
+        let instance: Dg = [21, 22, 23, 24];
+        let vault = [0x55u8; 32];
+        let payer = [0x44u8; 32];
+        let prog = [0x33u8; 32];
+        let good_circuit = [0x5Cu8; 32];
+        let other_circuit = [0x5Du8; 32];
+        let pinned_other = [0x44u8; 32];
+
+        let e0 = Crossing::value([0xA1, 0xA2, 0xA3, 0xA4], 500);
+        let x0 = Crossing::value([0xB1, 0xB2, 0xB3, 0xB4], 200);
+        let mut stmt = [0u64; LAST_WORDS];
+        stmt[0..4].copy_from_slice(&[0, 0, 0, 1 << 32]);
+        stmt[4..8].copy_from_slice(&[0x5151; 4]);
+        stmt[8..11].copy_from_slice(&[7, 1 << 20, 0]);
+        stmt[11..15].copy_from_slice(&[0x6161; 4]);
+        stmt[15..19].copy_from_slice(&instance);
+        stmt[19] = 1;
+        stmt[20..24].copy_from_slice(&ZERO);
+        stmt[24..28].copy_from_slice(&told_inputs_chain(&[e0]));
+        stmt[28..32].copy_from_slice(&told_exits_chain(&[x0]));
+
+        let make_check = |circuit: &[u8; 32]| -> ([u64; CHECK_WORDS], [u64; 4]) {
+            let mut s = [0u8; S_WORK];
+            s[..8].copy_from_slice(&CHECKED.to_le_bytes());
+            s[S_NAME..S_NAME + 32].copy_from_slice(circuit);
+            s[S_OPENER..S_STATEMENT].copy_from_slice(&payer);
+            s[S_STATEMENT..].copy_from_slice(bytes(&stmt));
+            let mut check = [0u64; CHECK_WORDS];
+            take(&H, &prog, &s, &payer, &mut check).unwrap();
+            let key_words: [u64; 4] = check[c::KEY..c::PHASE].try_into().unwrap();
+            let b = batch(&mut check).unwrap();
+            b.begin(&vault, 0, 0, &[0u8; 32]);
+            b.flows(&H, DEPOSIT, &e0.to_bytes()).unwrap();
+            b.flows(&H, EXIT, &x0.to_bytes()).unwrap();
+            (check, key_words)
+        };
+
+        let stmt32: &[u64; STATEMENT_WORDS] = stmt[..STATEMENT_WORDS].try_into().unwrap();
+        let good_key = last_key(&H, &prog, &good_circuit, stmt32);
+        let mut pinned_keys = [0u8; 64];
+        pinned_keys[..32].copy_from_slice(&pinned_other);
+        pinned_keys[32..].copy_from_slice(&good_key);
+        let v_exec = name(&H, &instance, &pinned_keys);
+
+        // Check under an unpinned circuit key with the vault's exact pinned key list (`name == is`, `!any`).
+        let (mut other_check, other_key_words) = make_check(&other_circuit);
+        let b_other = batch(&mut other_check).unwrap();
+        assert_eq!(b_other.is_whole(&H, &v_exec, &other_key_words, &pinned_keys, None), Err(Refused::Key));
+
+        // Check under the pinned key, but given a truncated, reordered, empty, misaligned, or oversized key list (`name != is` / shape).
+        let (mut good_check, good_key_words) = make_check(&good_circuit);
+        let b_good = batch(&mut good_check).unwrap();
+        let mut reordered = [0u8; 64];
+        reordered[..32].copy_from_slice(&good_key);
+        reordered[32..].copy_from_slice(&pinned_other);
+        assert_eq!(b_good.is_whole(&H, &v_exec, &good_key_words, &good_key, None), Err(Refused::Key));
+        assert_eq!(b_good.is_whole(&H, &v_exec, &good_key_words, &reordered, None), Err(Refused::Key));
+        assert_eq!(b_good.is_whole(&H, &v_exec, &good_key_words, &[], None), Err(Refused::Key));
+        assert_eq!(b_good.is_whole(&H, &v_exec, &good_key_words, &pinned_keys[..31], None), Err(Refused::Key));
+        assert_eq!(b_good.is_whole(&H, &v_exec, &good_key_words, &[0u8; 32 * (MAX_KEYS + 1)], None), Err(Refused::Key));
+
+        // The exact same check unaltered with the vault's pinned key list is accepted.
+        assert_eq!(b_good.is_whole(&H, &v_exec, &good_key_words, &pinned_keys, None), Ok(()));
+    }
+
+    #[test]
+    fn decider_settle_refuses_wrong_roster_or_qax_root_and_accepts_exact() {
+        let decider_prog = [0xABu8; 32];
+        let decider_key_id = [0xCDu8; 32];
+        let opener = [0xEFu8; 32];
+        let vault = [0x55u8; 32];
+        let instance: Dg = [60, 61, 62, 63];
+        let mut instance_bytes = [0u8; 32];
+        instance_bytes.copy_from_slice(bytes(&instance));
+
+        let e0 = Crossing::value([0xA1, 0xA2, 0xA3, 0xA4], 250);
+        let x0 = Crossing::value([0xB1, 0xB2, 0xB3, 0xB4], 200);
+        let ulog_0 = anchor_log_link(&H, &[0u8; 32], 0, &[1u8; 32], &[2u8; 32]);
+        let qax_bytes = [0x77u8; 32];
+        let qax_words: Dg = words(&qax_bytes);
+
+        let expected_vk = decider_key(&H, &decider_prog, &decider_key_id, &instance_bytes);
+        let mut pinned_keys = [0u8; 64];
+        pinned_keys[..32].copy_from_slice(&[0x44u8; 32]);
+        pinned_keys[32..].copy_from_slice(&expected_vk);
+        let v_exec = name(&H, &instance, &pinned_keys);
+        assert_eq!(v_exec, H.keccak256_slices(&[b"SSQKEYS1", bytes(&instance), &pinned_keys]));
+
+        let build = |roster_or_qax_root: Dg, evidence: [u64; 6]| -> ([u64; CHECK_WORDS], [u64; 4]) {
+            let frame = RootPublicFrame {
+                pre_root: [10, 11, 12, 13],
+                post_root: [20, 21, 22, 23],
+                inputs_chain: told_inputs_chain(&[e0]),
+                exits_root: told_exits_chain(&[x0]),
+                exits_total: 200,
+                exits_count: 1,
+                roster_or_qax_root,
+            };
+            let mut s = [0u8; S_WORK];
+            s[..8].copy_from_slice(&CHECKED.to_le_bytes());
+            s[S_NAME..S_NAME + 32].copy_from_slice(&decider_key_id);
+            s[S_OPENER..S_STATEMENT].copy_from_slice(&opener);
+            s[S_STATEMENT..S_STATEMENT + 256].copy_from_slice(bytes(&frame.to_decider_words(instance, 1, evidence)));
+            assert_eq!(&s[312..344], bytes(&roster_or_qax_root));
+            let mut check = [0u64; CHECK_WORDS];
+            take_decider(&H, &decider_prog, &s, &opener, &mut check).unwrap();
+            let vk_words: [u64; 4] = check[c::KEY..c::PHASE].try_into().unwrap();
+            let b = batch(&mut check).unwrap();
+            b.begin(&vault, 0, 0, &[0u8; 32]);
+            b.flows(&H, DEPOSIT, &e0.to_bytes()).unwrap();
+            b.flows(&H, EXIT, &x0.to_bytes()).unwrap();
+            (check, vk_words)
+        };
+
+        let (mut check, vk_words) = build(qax_words, ulog_evidence(&ulog_0, 1));
+        let b = batch(&mut check).unwrap();
+
+        // Any mismatch against the vault's roster/QAx root (each word, or zero) is refused with `Claims`.
+        for off in [0usize, 8, 16, 24, 31] {
+            let mut bad_qax = qax_bytes;
+            bad_qax[off] ^= 1;
+            assert_eq!(
+                b.check_decider_settle(&H, &v_exec, &bad_qax, 0, 1, Some(&ulog_0), &vk_words, &pinned_keys),
+                Err(Refused::Claims),
+                "flipped byte {off}"
+            );
+        }
+        assert_eq!(
+            b.check_decider_settle(&H, &v_exec, &[0u8; 32], 0, 1, Some(&ulog_0), &vk_words, &pinned_keys),
+            Err(Refused::Claims)
+        );
+
+        // Unpinned verifying key (even with exact `pinned_keys`), wrong key order, misaligned, or oversized list is refused with `Key`.
+        let unpinned_key = [0x99u64; 4];
+        let mut reordered = [0u8; 64];
+        reordered[..32].copy_from_slice(&expected_vk);
+        reordered[32..].copy_from_slice(&[0x44u8; 32]);
+        assert_eq!(
+            b.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, Some(&ulog_0), &unpinned_key, &pinned_keys),
+            Err(Refused::Key)
+        );
+        assert_eq!(
+            b.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, Some(&ulog_0), &vk_words, &reordered),
+            Err(Refused::Key)
+        );
+        assert_eq!(
+            b.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, Some(&ulog_0), &vk_words, &pinned_keys[..31]),
+            Err(Refused::Key)
+        );
+        assert_eq!(
+            b.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, Some(&ulog_0), &vk_words, &[0u8; 32 * (MAX_KEYS + 1)]),
+            Err(Refused::Key)
+        );
+
+        // The exact same check unaltered with the vault's matching roster/QAx root is accepted.
+        assert_eq!(
+            b.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, Some(&ulog_0), &vk_words, &pinned_keys),
+            Ok(false)
+        );
+
+        // Isolating `self.claims == ZERO` with the exact same ULog evidence: nonzero `v_roster_or_qax` is accepted (`Ok(false)`),
+        // while key/ULog mismatches are still refused; and pure crossing (`ulog_seq == 0`) returns `Ok(true)`.
+        let (mut zero_ulog_check, zero_ulog_vk) = build(ZERO, ulog_evidence(&ulog_0, 1));
+        let b_zero_ulog = batch(&mut zero_ulog_check).unwrap();
+        assert_eq!(
+            b_zero_ulog.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, Some(&ulog_0), &zero_ulog_vk, &pinned_keys),
+            Ok(false)
+        );
+        assert_eq!(
+            b_zero_ulog.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, Some(&ulog_0), &unpinned_key, &pinned_keys),
+            Err(Refused::Key)
+        );
+        assert_eq!(
+            b_zero_ulog.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, None, &zero_ulog_vk, &pinned_keys),
+            Err(Refused::Flows)
+        );
+        let (mut zero_check, zero_vk) = build(ZERO, [0u64; 6]);
+        let b_zero = batch(&mut zero_check).unwrap();
+        assert_eq!(
+            b_zero.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, None, &zero_vk, &pinned_keys),
+            Ok(true)
+        );
     }
 }

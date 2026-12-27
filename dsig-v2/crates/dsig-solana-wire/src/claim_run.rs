@@ -2529,4 +2529,237 @@ mod tests {
         assert_eq!(exits(&b, &Message::read(&b).unwrap()).unwrap(), (n, 6 * n));
         assert_eq!([1, 57, 58, 193, 194].map(call_blocks), [1, 1, 2, 2, 3]);
     }
+
+    fn open_claims_buf(checker: Option<&Checker>) -> Vec<u64> {
+        let words = space(64, 64, 0, 0).div_ceil(8);
+        let mut backing = vec![0u64; words];
+        // SAFETY: aligned `u64` slice viewed as mutable bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), words * 8) };
+        let (h, m) = split(buf).unwrap();
+        let mut data = Vec::new();
+        data.extend_from_slice(&64u32.to_le_bytes());
+        data.extend_from_slice(&64u32.to_le_bytes());
+        data.extend_from_slice(&[0x11; BOOK]);
+        data.push(0); // solana = 0
+        if let Some(c) = checker {
+            data.push(1);
+            data.extend_from_slice(&c.to_bytes());
+        } else {
+            data.push(0);
+        }
+        open(h, m, &[1u8; 32], &[2u8; 32], &data, 0, |_| None).unwrap();
+        backing
+    }
+
+    fn words_bytes(l: &[u64]) -> Vec<u8> {
+        l.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// One-row treasury circuit: `inp + 3 = out`.
+    fn add3_circuit() -> Vec<u8> {
+        let mut code = vec![0u8; 8 + 1 + 3 * 9];
+        code[..8].copy_from_slice(&1u64.to_le_bytes());
+        // mul = 0; wire 0 = Inp (0), wire 1 = Lit(3), wire 2 = Out (1)
+        code[18] = 3;
+        code[19..27].copy_from_slice(&3u64.to_le_bytes());
+        code[27] = 1;
+        code
+    }
+
+    #[test]
+    fn leg_refuses_forged_signature_and_accepts_valid() {
+        let mut backing = open_claims_buf(None);
+        // SAFETY: aligned `u64` slice viewed as mutable bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), backing.len() * 8) };
+        let (h, _) = split(buf).unwrap();
+
+        let pk = [0x31u8; 32];
+        let other_pk = [0x32u8; 32];
+        let (tx, key): (Dg, Dg) = ([21, 22, 23, 24], [31, 32, 33, 34]);
+        let (nonce, slot) = (41u64, 42u64);
+
+        // `canon` program: nop; r0 + 3 (maps 10 -> 13).
+        let mut prog = vec![0u8, 2, 0, 0, 1];
+        prog.extend_from_slice(&3u64.to_le_bytes());
+        let prog_circuit = [0x44u8; 50];
+
+        let floor = [0x66u8; 50];
+        let circ_code = add3_circuit();
+        let circ = Circuit::read(&circ_code).unwrap();
+        let mut vault_wires = vec![0u8]; // 0 private wires
+        vault_wires.extend_from_slice(&13u64.to_le_bytes());
+
+        let cases: [(u8, Dg, [u64; 4], Dg, Dg, Vec<u8>); 3] = [
+            (
+                SIGNER,
+                [5, 6, 7, 8],
+                [100, 0, 0, 0],
+                [1, 2, 3, 4],
+                signer_vk(&pk),
+                words_bytes(&[1, 2, 3, 4]),
+            ),
+            (
+                PROGRAM,
+                cell(13),
+                [100, 0, 0, 0],
+                cell(10),
+                program_vk(&canon_digest(&prog), &prog_circuit, &pk),
+                [&prog_circuit[..], &words_bytes(&[10, 13]), &prog].concat(),
+            ),
+            (
+                VAULT,
+                cell(13),
+                [(-3i64) as u64, 0, 0, 0],
+                cell(10),
+                vault_vk(&floor, &circ.digest(), &pk),
+                [&floor[..], &words_bytes(&[10, 13]), &(circ_code.len() as u16).to_le_bytes(), &circ_code, &vault_wires].concat(),
+            ),
+        ];
+
+        for (kind, com, moves, before, vk, rest) in cases {
+            let mut data = vec![kind];
+            data.extend_from_slice(&pk);
+            data.extend_from_slice(&words_bytes(&[tx, key, com].concat()));
+            data.extend_from_slice(&words_bytes(&moves[..3]));
+            data.extend_from_slice(&words_bytes(&[nonce, slot]));
+            data.extend_from_slice(&rest);
+
+            let blocks = [tx, key, com, moves, before, vk, h.inst, [1, nonce, slot, 0]];
+            let expected_msg = wide(&chain(&blocks));
+            let was = (h.claims, h.count, h.foreign);
+
+            // Forged signature, wrong signer, or signature of another message is refused with `Signature` and mutates nothing.
+            assert_eq!(leg(h, &data, |_, _| false), Err(Refused::Signature));
+            assert_eq!((h.claims, h.count, h.foreign), was);
+            assert_eq!(leg(h, &data, |k, m| k == &other_pk && m == expected_msg), Err(Refused::Signature));
+            assert_eq!((h.claims, h.count, h.foreign), was);
+            assert_eq!(leg(h, &data, |k, m| k == &pk && m != expected_msg), Err(Refused::Signature));
+            assert_eq!((h.claims, h.count, h.foreign), was);
+
+            // The exact same unaltered leg with a valid signature is accepted.
+            assert_eq!(leg(h, &data, |k, m| k == &pk && m == expected_msg), Ok(()));
+            assert_eq!((h.claims, h.count, h.foreign), (compress(&was.0, &chain(&blocks)), was.1 + 1, was.2 + 1));
+        }
+    }
+
+    #[test]
+    fn proven_leg_refuses_invalid_check_and_accepts_finished_match() {
+        use machine::{CHECK_MAGIC, DONE, PROGRAM as CHECKING, STATEMENT_WORDS, c};
+
+        let mut backing = open_claims_buf(None);
+        // SAFETY: aligned `u64` slice viewed as mutable bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), backing.len() * 8) };
+        let (h, _) = split(buf).unwrap();
+
+        let book = [0xB0u8; 32];
+        let vk = book_vk(&book);
+        let (tx, key, com, before): (Dg, Dg, Dg, Dg) = ([21, 22, 23, 24], [31, 32, 33, 34], [1, 2, 3, 4], [61, 62, 63, 64]);
+        let moves = [(-3_000i64) as u64, 0, 0, 0];
+        let (nonce, slot) = (5u64, 9u64);
+        let blocks = [tx, key, com, moves, before, vk, h.inst, [1, nonce, slot, 0]];
+        let stmt = chain(&blocks);
+
+        let data = [
+            &words_bytes(&[tx, key, com].concat())[..],
+            &words_bytes(&moves[..3]),
+            &words_bytes(&before),
+            &words_bytes(&vk),
+            &words_bytes(&[nonce, slot]),
+        ]
+        .concat();
+
+        let mut good = vec![0u64; c::LEN + STATEMENT_WORDS];
+        good[c::MAGIC] = CHECK_MAGIC;
+        good[c::KEY..c::PHASE].copy_from_slice(&dg(&book));
+        good[c::PHASE] = DONE;
+        good[c::LEN + 4..c::LEN + 8].copy_from_slice(&stmt);
+
+        // Wrong statement, unfinished check, wrong book key, bad magic, and truncated check are all refused with `Signature`.
+        for mutate in [
+            (|w: &mut [u64]| w[c::LEN + 4] ^= 1) as fn(&mut [u64]),
+            |w| w[c::PHASE] = CHECKING,
+            |w| w[c::KEY] ^= 1,
+            |w| w[c::MAGIC] ^= 1,
+        ] {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert_eq!(proven_leg(h, &data, &bad), Err(Refused::Signature));
+            assert_eq!((h.claims, h.count, h.foreign), (ZERO, 0, 0));
+        }
+        assert_eq!(proven_leg(h, &data, &good[..c::LEN + STATEMENT_WORDS - 1]), Err(Refused::Signature));
+        assert_eq!((h.claims, h.count, h.foreign), (ZERO, 0, 0));
+
+        // The exact same unaltered leg with the finished matching check is accepted.
+        assert_eq!(proven_leg(h, &data, &good), Ok(()));
+        assert_eq!((h.claims, h.count, h.foreign), (compress(&ZERO, &stmt), 1, 1));
+    }
+
+    #[test]
+    fn admitted_refuses_mismatched_pre_or_post_root_and_accepts_exact() {
+        use machine::{CHECK_MAGIC, DONE, PROGRAM as CHECKING, STATEMENT_WORDS, c};
+
+        let checker = Checker {
+            key: [5, 6, 7, 8],
+            env: [11, 12, 13, 14, 15, 0x30c],
+            ids: core::array::from_fn(|i| 100 + i as u64),
+        };
+        let mut backing = open_claims_buf(Some(&checker));
+        // SAFETY: aligned `u64` slice viewed as mutable bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), backing.len() * 8) };
+        let (h, _) = split(buf).unwrap();
+
+        let owner = [0x33u8; 32];
+        let (unit, count) = (1_000u64, 20u64);
+        let circ_code = add3_circuit();
+        let circ = Circuit::read(&circ_code).unwrap();
+        let mut terms = Terms::EMPTY;
+        terms.begin(&checker);
+        let (pre, post) = checker.roots(&mut terms, unit, count, &circ).unwrap();
+
+        let data = [&owner[..], &words_bytes(&[unit, count]), &circ_code].concat();
+        let mut good = vec![0u64; c::LEN + STATEMENT_WORDS];
+        good[c::MAGIC] = CHECK_MAGIC;
+        good[c::KEY..c::PHASE].copy_from_slice(&checker.key);
+        good[c::PHASE] = DONE;
+        good[c::LEN + 4..c::LEN + 8].copy_from_slice(&pre);
+        good[c::LEN + 11..c::LEN + 15].copy_from_slice(&post);
+
+        // Mismatched pre-root alone (post intact), mismatched post-root alone (pre intact), wrong checker key, unfinished check, bad magic, and truncated check are refused with `Floor`.
+        for mutate in [
+            (|w: &mut [u64]| w[c::LEN + 4] ^= 1) as fn(&mut [u64]),
+            |w| w[c::LEN + 11] ^= 1,
+            |w| w[c::KEY] ^= 1,
+            |w| w[c::PHASE] = CHECKING,
+            |w| w[c::MAGIC] ^= 1,
+        ] {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert_eq!(admitted(h, &data, &bad), Err(Refused::Floor));
+            assert_eq!((h.claims, h.count, h.foreign), (ZERO, 0, 0));
+        }
+        assert_eq!(admitted(h, &data, &good[..c::LEN + STATEMENT_WORDS - 1]), Err(Refused::Floor));
+        assert_eq!((h.claims, h.count, h.foreign), (ZERO, 0, 0));
+
+        // Isolated `h.floors != 1` refusal: magic, phase, key (`[0; 4]`), and roots all match an unopened checker.
+        let mut no_floors_buf = open_claims_buf(None);
+        // SAFETY: aligned `u64` slice viewed as mutable bytes.
+        let nf = unsafe { core::slice::from_raw_parts_mut(no_floors_buf.as_mut_ptr().cast::<u8>(), no_floors_buf.len() * 8) };
+        let (h_nf, _) = split(nf).unwrap();
+        let mut nf_terms = Terms::EMPTY;
+        nf_terms.begin(&Checker::default());
+        let (nf_pre, nf_post) = Checker::default().roots(&mut nf_terms, unit, count, &circ).unwrap();
+        let mut nf_check = vec![0u64; c::LEN + STATEMENT_WORDS];
+        nf_check[c::MAGIC] = CHECK_MAGIC;
+        nf_check[c::PHASE] = DONE;
+        nf_check[c::LEN + 4..c::LEN + 8].copy_from_slice(&nf_pre);
+        nf_check[c::LEN + 11..c::LEN + 15].copy_from_slice(&nf_post);
+        assert_eq!(admitted(h_nf, &data, &nf_check), Err(Refused::Floor));
+        assert_eq!((h_nf.claims, h_nf.count, h_nf.foreign), (ZERO, 0, 0));
+
+        // The exact same unaltered upgrade with the finished matching check is accepted.
+        let floor = checker.floor(unit, count);
+        let expected_claim = chain(&[short(&floor), vault_vk(&floor, &circ.digest(), &owner), [5, 0, 0, 0]]);
+        assert_eq!(admitted(h, &data, &good), Ok(()));
+        assert_eq!((h.claims, h.count, h.foreign), (compress(&ZERO, &expected_claim), 1, 1));
+    }
 }

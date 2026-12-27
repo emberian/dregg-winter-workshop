@@ -457,16 +457,31 @@ fn claims_are_opened_once_and_closed() {
     }
 }
 
+/// Assert both programs refuse the instruction: `solana_squared_sbf.so` at the target instruction index with `want_rust`, and Lean's handler with check `want_lean`.
+fn refuses_both(b: &mut Both, before: &[Instruction], accounts: Vec<AccountMeta>, data: Vec<u8>, want_lean: u64, want_rust: run::Refused) {
+    let limit = Instruction { program_id: COMPUTE_BUDGET, accounts: vec![], data: [&[2][..], &1_400_000u32.to_le_bytes()].concat() };
+    let ixs = [&[limit], before, &[Instruction { program_id: PROGRAM, accounts: accounts.clone(), data: data.clone() }]].concat();
+    b.rust.expire_blockhash();
+    let tx = Transaction::new_signed_with_payer(&ixs, Some(&b.payer.pubkey()), &[&b.payer], b.rust.latest_blockhash());
+    let sim = format!("{:?}", b.rust.simulate_transaction(tx).unwrap_err().err);
+    let want = format!("InstructionError({}, Custom({}))", before.len() + 1, want_rust as u32);
+    assert_eq!(sim, want, "expected Rust {want_rust:?} at ix {}", before.len() + 1);
+    assert_eq!(b.send(before, accounts, data, &[]), Err(Some(want_lean)));
+}
+
 #[test]
 fn keys_say_what_they_sign() {
     let mut b = opened(true);
     let mut n = 0;
     for kind in [Kind::Signer, Kind::Program, Kind::Treasury] {
         for (before, accounts, data) in [leg(&b, kind), consent(&b, kind)] {
-            assert!(b.send(&[sealed::signed(&[&holder()], &[1; 50])], accounts.clone(), data.clone(), &[]).is_err());
+            let was = head(&b, |h| (h.claims, h.count, h.foreign));
+            refuses_both(&mut b, &[sealed::signed(&[&holder()], &[1; 50])], accounts.clone(), data.clone(), 746, run::Refused::Signature);
+            assert_eq!(head(&b, |h| (h.claims, h.count, h.foreign)), was);
             b.send(&before, accounts, data, &[]).unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
             n += 1;
-            assert_eq!(head(&b, |h| h.count), n);
+            assert_eq!(head(&b, |h| (h.count, h.foreign)), (n, n));
+            assert_ne!(head(&b, |h| h.claims), was.0);
         }
     }
     let floor = [&[v::CLAIMS_FLOOR][..], &[4; 50], &[5; 50], &[6; 32]].concat();
@@ -497,8 +512,52 @@ fn what_was_not_shown_is_not_claimed() {
     let mut b = opened(false);
     // This ledger has no checker.
     let (accounts, data) = admitted(&mut b, 1, 1);
-    assert!(b.send(&[], accounts, data, &[]).is_err());
-    assert!(b.send(&[], mine(&b), [&[v::CLAIMS_NUMBER][..], &[7; 8]].concat(), &[]).is_err());
+    refuses_both(&mut b, &[], accounts, data, 794, run::Refused::Floor);
+    let own = mine(&b);
+    refuses_both(&mut b, &[], own, [&[v::CLAIMS_NUMBER][..], &[7; 8]].concat(), 794, run::Refused::Floor);
+
+    // `CLAIMS_PROVED`: wrong statement, unfinished check, and wrong book key are refused with `Signature`; the unaltered check is taken.
+    let mut b = opened(true);
+    let (accounts, data) = proved(&mut b);
+    let good_check = b.get(&CHECK);
+    let was = head(&b, |h| (h.claims, h.count, h.foreign));
+    for (byte_at, xor, want_lean) in [
+        (8 * (c::LEN + 4), 1u8, 786u64), // statement mismatch
+        (8 * c::PHASE, 3u8, 783),        // phase DONE (4) -> 7 (unfinished)
+        (8 * c::KEY, 1u8, 787),          // wrong book key
+    ] {
+        let mut bad = good_check.data.clone();
+        bad[byte_at] ^= xor;
+        b.put(CHECK, good_check.owner, good_check.lamports, bad);
+        refuses_both(&mut b, &[], accounts.clone(), data.clone(), want_lean, run::Refused::Signature);
+        assert_eq!(head(&b, |h| (h.claims, h.count, h.foreign)), was);
+    }
+    b.put(CHECK, good_check.owner, good_check.lamports, good_check.data);
+    b.send(&[], accounts, data, &[]).unwrap();
+    let after_proved = head(&b, |h| (h.claims, h.count, h.foreign));
+    assert_eq!((after_proved.1, after_proved.2), (1, 1));
+    assert_ne!(after_proved.0, was.0);
+
+    // `CLAIMS_ADMITTED`: mismatched pre-root alone, mismatched post-root alone, wrong checker key, and unfinished check are refused with `Floor`; the unaltered check is taken.
+    let (accounts, data) = admitted(&mut b, 1_000, 20);
+    let good_check = b.get(&CHECK);
+    for (byte_at, xor, want_lean) in [
+        (8 * (c::LEN + 4), 1u8, 798u64),  // pre-root mismatch only (post intact)
+        (8 * (c::LEN + 11), 1u8, 799u64), // post-root mismatch only (pre intact)
+        (8 * c::KEY, 1u8, 797u64),        // wrong checker key
+        (8 * c::PHASE, 3u8, 783u64),      // unfinished check
+    ] {
+        let mut bad = good_check.data.clone();
+        bad[byte_at] ^= xor;
+        b.put(CHECK, good_check.owner, good_check.lamports, bad);
+        refuses_both(&mut b, &[], accounts.clone(), data.clone(), want_lean, run::Refused::Floor);
+        assert_eq!(head(&b, |h| (h.claims, h.count, h.foreign)), after_proved);
+    }
+    b.put(CHECK, good_check.owner, good_check.lamports, good_check.data);
+    b.send(&[], accounts, data, &[]).unwrap();
+    let after_admitted = head(&b, |h| (h.claims, h.count, h.foreign));
+    assert_eq!((after_admitted.1, after_admitted.2), (2, 2));
+    assert_ne!(after_admitted.0, after_proved.0);
 }
 
 /// Each instruction with one thing about it changed: a bit of its data, its length, one account in the place of another, or a bit of the claims' head or of the check. The programs agree on
