@@ -28,7 +28,7 @@ const AGAIN: u64 = 150;
 const TIMES: u32 = 4;
 /// Slots of L1 for which a certified batch is left to who made it, before a prover settles it: some minutes, and many times what a settlement takes. No more than half of a lease, which is
 /// also what an entry of L1's queue may wait: the sequencer makes a batch for an entry when half of that is over, and past the whole of it the vault refuses every batch that leaves the entry behind.
-const RESCUE: u64 = 1_500;
+pub(super) const RESCUE: u64 = 1_500;
 /// The number of the job in which a prover proves a batch by itself.
 const OWN_JOB: u64 = 1 << 63;
 /// For how long a prover says that it is still at a job. No proof takes so long on a machine that is any use for it, so after that another may have the job.

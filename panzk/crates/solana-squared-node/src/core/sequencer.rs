@@ -43,6 +43,9 @@ use serde_json::to_value;
 use super::producers::{Draws, Making, made_by};
 use super::shelf::Shelf;
 use super::roots::{self, Halves, Roots, Task};
+
+#[path = "idle.rs"]
+mod idle;
 use super::{
     Body, Digest, opening_of,     BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
@@ -816,6 +819,7 @@ pub(super) struct Sequencer {
     behind: BTreeMap<u64, Sequenced>,
     /// Where the vault takes proofs: which batches settle together.
     roots: Option<Roots>,
+    idle: idle::Idle,
     /// The jobs that provers have, and when each prover last asked.
     lent: BTreeMap<Task, Lent>,
     provers: BTreeMap<u32, u64>,
@@ -1098,6 +1102,7 @@ impl Sequencer {
             checking: BTreeMap::new(),
             flight: None,
             behind: BTreeMap::new(),
+            idle: idle::Idle::default(),
             roots: matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
             provers: BTreeMap::new(),
@@ -3502,6 +3507,9 @@ impl Sequencer {
         let mine = |q: &Sequenced| q.until_ms.is_none_or(|t| t <= now);
         let mut all: Vec<Task> = self.behind.iter().filter(|(_, q)| q.settled.is_none() && q.cert.is_none() && mine(q)).map(|b| Task::Committee(*b.0)).collect();
         let Some(r) = &mut self.roots else { return Ok(all) };
+        if self.idle.plan(c, r, &self.behind, at.next, &mut all) {
+            return Ok(all);
+        }
         for (seq, q) in self.behind.iter().filter(|(_, q)| mine(q)) {
             if !r.has(*seq) {
                 if q.a.proofs.iter().any(|p| matches!(p, Proof::Mosaic(_))) {
@@ -3535,6 +3543,13 @@ impl Sequencer {
         Some(match *t {
             Task::Committee(_) => q.job.clone(),
             Task::Alone(_) => ProverJob::L1TransparentSpan { job_id: job_id ^ 1, first_seq: seq, last_seq: seq, room_name: room.clone(), tape_wire_hex: tape_wire_hex.clone() },
+            Task::Span { first, last } => ProverJob::L1TransparentSpan {
+                job_id: id(2 * (last + 1) * (1 << 20) + 3),
+                first_seq: first,
+                last_seq: last,
+                room_name: room.clone(),
+                tape_wire_hex: self.idle.get(first, last)?.tape.clone(),
+            },
             Task::Child(_) => {
                 let inside = q.inside().map(|(at, p)| Some((at as u32, hex::encode(wire::encode_claim_proof(p).ok()?)))).collect::<Option<_>>()?;
                 ProverJob::Child { job_id: id(1), seq, room_name: super::SPAN_ROOM.into(), tape_wire_hex: tape_wire_hex.clone(), inside }
@@ -3638,7 +3653,7 @@ impl Sequencer {
         format!("prover {by}'s proof of {what}{}: {e}", match t {
             Task::Committee(_) => " for the committee",
             Task::Child(_) | Task::Fold { .. } => " that is folded",
-            Task::Alone(_) | Task::Root { .. } => " for L1",
+            Task::Alone(_) | Task::Span { .. } | Task::Root { .. } => " for L1",
         })
     }
 
@@ -3695,7 +3710,15 @@ impl Sequencer {
                 // A batch may settle by a root of its own, and which of the two a proof is its key says.
                 let of_roots = super::root_key().is_ok_and(|k| key_hex == hex::encode(crate::l1::sealed_key_digest(&k[0])));
                 let root = self.roots.as_ref().filter(|_| of_roots).and_then(|r| r.wants_root(first, last));
-                let t = if let Some(t) = root { t } else if first == last && !of_roots { Task::Alone(first) } else { return Ok(vec![]) };
+                let t = if let Some(t) = root {
+                    t
+                } else if first == last && !of_roots {
+                    Task::Alone(first)
+                } else if !of_roots && self.idle.get(first, last).is_some_and(|s| s.words.is_none()) {
+                    Task::Span { first, last }
+                } else {
+                    return Ok(vec![]);
+                };
                 if matches!(t, Task::Alone(_)) && self.behind.get(&first).is_none_or(|q| q.l1_proof.is_some()) {
                     return Ok(vec![]);
                 }
@@ -3707,7 +3730,8 @@ impl Sequencer {
                 } else if let Some(told) = &told {
                     self.takes(c, &keys, &proof_words, first, last, [&told.deposits, &told.exits])
                 } else {
-                    let tape = &self.behind[&first].a.tape;
+                    // In a direct span only the last tape can have flows.
+                    let tape = &self.behind[&last].a.tape;
                     self.takes(c, &keys, &proof_words, first, last, [&tape.deposits, &tape.exits])
                 };
                 checked::none_waits()?;
@@ -3717,6 +3741,7 @@ impl Sequencer {
                 let out = vec![self.proved(c, &t, by)];
                 match (&t, &mut self.roots) {
                     (Task::Root { .. }, Some(r)) => r.take_root(&t, proof_words),
+                    (Task::Span { .. }, _) => self.idle.span.as_mut().expect("requested span").words = Some(proof_words),
                     _ => self.behind.get_mut(&first).ok_or("a batch")?.l1_proof = Some(proof_words),
                 }
                 after_proofs(out, self.push(c))
@@ -3921,6 +3946,7 @@ impl Sequencer {
             return Ok(out);
         }
         if let (Some(s), Some(r)) = (again.filter(|s| s.last > first && s.refused >= MOST_REFUSED), &mut self.roots) {
+            self.idle.give_up(first);
             r.give_up(first);
             self.sent = None;
             out.push(NodeEffect::Proofs(prover_market::Event::GivenUp { first, last: s.last }));
@@ -3940,8 +3966,29 @@ impl Sequencer {
     /// The action, last batch and exact prover task chosen for this settlement. `None` while something is still to be made. Anybody may settle a batch: its maker does, and the other
     /// producers when that takes too long.
     fn next_settlement(&self, c: &Common, first: u64) -> Result<Option<(L1Action, u64, Option<Task>)>, String> {
-        let Some(q) = self.behind.get(&first).filter(|q| q.until_ms.is_none_or(|t| t <= c.now_ms)) else { return Ok(None) };
         let warrant = |seq: u64| self.behind.get(&seq).and_then(|q| c.warrant(seq, q.cert.as_ref()?));
+        if let Some(s) = self.idle.span.as_ref().filter(|s| s.first == first) {
+            let last = s.last;
+            let (Some(words), Some(cert), Some(q)) = (&s.words, warrant(last), self.behind.get(&last)) else { return Ok(None) };
+            if c.now_ms < s.due || c.l1.as_ref().is_some_and(|l| l.asks(c.l1_slot) > q.a.header.inbox) {
+                return Ok(None);
+            }
+            let [vk_words, book_words] = super::vault_key(&c.manifest)?;
+            let action = L1Action::SettleTrustlessProof {
+                header: q.a.header,
+                cert,
+                between: self.behind.range(first..last).map(|b| digest_of(&b.1.a.header)).collect(),
+                vk_words,
+                book_words,
+                proof_words: words.clone(),
+                deposits: q.a.tape.deposits.clone(),
+                exits: q.a.tape.exits.clone(),
+                shown: self.shown(c, first, last)?,
+                keep: true,
+            };
+            return Ok(Some((action, last, Some(Task::Span { first, last }))));
+        }
+        let Some(q) = self.behind.get(&first).filter(|q| q.until_ms.is_none_or(|t| t <= c.now_ms)) else { return Ok(None) };
         if let Some(r) = self.roots.as_ref().and_then(|r| r.ready(first)) {
             // The last batch's certificate is of those before it.
             let (Some(last), Some(cert)) = (self.behind.get(&r.last), warrant(r.last)) else { return Ok(None) };
@@ -4026,6 +4073,7 @@ impl Sequencer {
             if let Some(s) = self.sent.take_if(|s| s.first < next).filter(|s| s.last + 1 == next) {
                 r.pace.settled(c.now_ms.saturating_sub(s.since_ms));
             }
+            self.idle.settled(next);
             r.settled(next);
         }
         let mut out = vec![];

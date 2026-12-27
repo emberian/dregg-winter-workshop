@@ -43,6 +43,8 @@ pub enum Task {
     Committee(u64),
     /// The proof by which L1 settles a batch alone.
     Alone(u64),
+    /// Consecutive tapes under the ordinary vault key, without children or folds.
+    Span { first: u64, last: u64 },
     /// The proof of a batch that is folded.
     Child(u64),
     /// One proof of the batches `first` to `mid - 1` and of `mid` to `last`, whose proofs there are.
@@ -55,26 +57,27 @@ impl Task {
     pub fn first(&self) -> u64 {
         match *self {
             Task::Committee(n) | Task::Alone(n) | Task::Child(n) => n,
-            Task::Fold { first, .. } | Task::Root { first, .. } => first,
+            Task::Span { first, .. } | Task::Fold { first, .. } | Task::Root { first, .. } => first,
         }
     }
 
     pub fn last(&self) -> u64 {
         match *self {
             Task::Committee(n) | Task::Alone(n) | Task::Child(n) => n,
-            Task::Fold { last, .. } | Task::Root { last, .. } => last,
+            Task::Span { last, .. } | Task::Fold { last, .. } | Task::Root { last, .. } => last,
         }
     }
 
     /// For the status.
     pub fn name(&self) -> &'static str {
+        if matches!(self, Task::Span { .. }) { return "span" }
         ["committee", "alone", "child", "fold", "root"][self.kind()]
     }
 
     fn kind(&self) -> usize {
         match self {
             Task::Committee(_) => 0,
-            Task::Alone(_) => 1,
+            Task::Alone(_) | Task::Span { .. } => 1,
             Task::Child(_) => 2,
             Task::Fold { .. } => 3,
             Task::Root { .. } => 4,
@@ -197,7 +200,7 @@ pub struct Halves<'a>(pub [(&'a Told, &'a Child); 2]);
 pub struct Roots {
     pub pace: Pace,
     /// Batches that settle at once, at most. With one, each settles alone.
-    most: u64,
+    pub(super) most: u64,
     batches: BTreeMap<u64, Batch>,
     /// By the number of the first of each; no two have a batch in common.
     parts: BTreeMap<u64, Part>,
@@ -547,7 +550,7 @@ impl Roots {
                 a.told.then(&b.told)
             }
             Task::Root { .. } => self.whole(t).map(|(told, _)| told.clone()),
-            Task::Committee(_) | Task::Alone(_) => None,
+            Task::Committee(_) | Task::Alone(_) | Task::Span { .. } => None,
         }
     }
 

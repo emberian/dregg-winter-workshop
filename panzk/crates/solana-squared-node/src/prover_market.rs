@@ -68,7 +68,7 @@ pub fn folds(first: u64, last: u64) -> Vec<Task> {
 /// The work of a proof, by that of the one by which a full batch settles alone: as long as each took on one machine.
 pub fn worth(t: &Task) -> u64 {
     match t {
-        Task::Alone(_) => 1,
+        Task::Alone(_) | Task::Span { .. } => 1,
         Task::Committee(_) | Task::Child(_) => 2,
         Task::Fold { .. } | Task::Root { .. } => 8,
     }
@@ -183,6 +183,7 @@ fn write_task(b: &mut Vec<u8>, t: Task) {
         Task::Child(n) => put(2, &[n]),
         Task::Fold { first, mid, last } => put(3, &[first, mid, last]),
         Task::Root { first, last } => put(4, &[first, last]),
+        Task::Span { first, last } => put(5, &[first, last]),
     }
 }
 
@@ -199,6 +200,11 @@ fn take_task(b: &mut &[u8]) -> Option<Task> {
                 return None;
             }
             Task::Fold { first, mid, last }
+        }
+        5 => {
+            let (first, last) = (take_u64(b)?, take_u64(b)?);
+            if first >= last { return None }
+            Task::Span { first, last }
         }
         4 => {
             let (first, last) = (take_u64(b)?, take_u64(b)?);
@@ -354,16 +360,17 @@ impl Attribution {
     }
 
     pub fn selected(&mut self, task: Task) {
-        if task.first() == self.next && matches!(task, Task::Root { .. } | Task::Alone(_)) && self.of.contains_key(&task) {
+        if task.first() == self.next && matches!(task, Task::Root { .. } | Task::Span { .. } | Task::Alone(_)) && self.of.contains_key(&task) {
             self.selected = Some(task);
         }
     }
 
     pub fn given_up(&mut self, first: u64, last: u64) {
-        let root = Task::Root { first, last };
-        self.of.remove(&root);
-        if self.selected == Some(root) {
-            self.selected = None;
+        for t in [Task::Root { first, last }, Task::Span { first, last }] {
+            self.of.remove(&t);
+            if self.selected == Some(t) {
+                self.selected = None;
+            }
         }
     }
 
@@ -377,17 +384,20 @@ impl Attribution {
         }
         let mut ways = BTreeMap::new();
         // Inside a queued observation the worker supplies one confirmed boundary at a time.
-        // A multi-batch settlement is one root even if someone else submitted it and
-        // this node only has its children or a competing standalone proof.
+        // A direct span has one ordinary proof. Otherwise keep the recursive tree,
+        // even where the node only knows some of its children.
         let confirmed = !self.pending.is_empty();
         if self.pending.front().is_some_and(|p| p.0 == next) {
             self.pending.pop_front();
         }
         if confirmed && next - self.next > 1 {
-            ways.insert(self.next, Task::Root { first: self.next, last: next - 1 });
+            let (first, last) = (self.next, next - 1);
+            let (span, root) = (Task::Span { first, last }, Task::Root { first, last });
+            let direct = self.selected == Some(span) || (self.of.contains_key(&span) && !self.of.contains_key(&root));
+            ways.insert(first, if direct { span } else { root });
         } else {
             for &t in self.of.keys() {
-                if t.last() < next && matches!(t, Task::Alone(_) | Task::Root { .. }) {
+                if t.last() < next && matches!(t, Task::Alone(_) | Task::Span { .. } | Task::Root { .. }) {
                     let rank = |x: Task| (self.selected == Some(x), x.last(), matches!(x, Task::Root { .. }));
                     let best = ways.entry(t.first()).or_insert(t);
                     if rank(t) > rank(*best) {
@@ -432,7 +442,7 @@ impl Attribution {
                 let way = ways.range(..=t.first()).next_back().map(|(_, &w)| w).filter(|w| w.last() >= t.first());
                 let used = match t {
                     Task::Committee(_) => true,
-                    Task::Alone(_) | Task::Root { .. } => way == Some(t),
+                    Task::Alone(_) | Task::Span { .. } | Task::Root { .. } => way == Some(t),
                     Task::Child(_) | Task::Fold { .. } => {
                         matches!(way, Some(Task::Root { first, last }) if is_node(first, last + 1, t.first(), t.last() + 1))
                             && !matches!(t, Task::Fold { first, mid, last } if first >= last || mid != split_inclusive(first, last))
@@ -463,7 +473,7 @@ impl Attribution {
                     return None;
                 }
             }
-            Event::GivenUp { first, last } if self.of.contains_key(&Task::Root { first, last }) => self.given_up(first, last),
+            Event::GivenUp { first, last } if self.of.contains_key(&Task::Root { first, last }) || self.of.contains_key(&Task::Span { first, last }) => self.given_up(first, last),
             Event::Observed { next, price } if next > self.observed() => self.pending.push_back((next, price)),
             Event::Settled { next } if next > self.next => return Some(self.settled(next)),
             Event::Credit { seq, who, lamports } if seq >= self.observed() && lamports > 0 && !self.credits.contains_key(&(seq, who)) => {
@@ -503,6 +513,7 @@ impl Attribution {
                 Task::Child(_) => (2, 0),
                 Task::Fold { mid, .. } => (3, mid),
                 Task::Root { .. } => (4, 0),
+                Task::Span { .. } => (5, 0),
             };
             b.push(kind);
             for n in [t.first(), mid, t.last()] {
@@ -538,6 +549,7 @@ impl Attribution {
                 2 => Task::Child(first),
                 3 if first < mid && mid <= last => Task::Fold { first, mid, last },
                 4 if first <= last => Task::Root { first, last },
+                5 if first < last => Task::Span { first, last },
                 _ => return None,
             };
             let by = match b[size - 33] {
