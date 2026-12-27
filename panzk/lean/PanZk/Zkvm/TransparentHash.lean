@@ -232,7 +232,7 @@ def roundLanes (jLow : List V) (rcv : Nat) : VM F (List (Nat × V)) := do
     let t := rhoOff i + (if i % 5 == 4 then 1 else 0)
     return (i, ← sum (ks.map fun k => z.getD ((k + t) % 64) 0))
 
-/-- `verifier::eq_prefix_256`: `Σ_{j < 256} eq(a, j) eq(b, j) = eq(a[0..8], b[0..8]) (1+b_8)(1+b_9)(1+b_10)`
+/-- `verifier::eq_prefix_1600` for an 8-variable digest point (`a_8 = a_9 = a_10 = 0`): `Σ_{j < 256} eq(a, j) eq(b, j) = eq(a[0..8], b[0..8]) (1+b_8)(1+b_9)(1+b_10)`
 for an 8-variable digest point `a` and an 11-variable row point `b`. -/
 def eqPrefix256 (a8 b : List V) : VM F V := do
   let p8 ← eqEval a8 (b.take 8)
