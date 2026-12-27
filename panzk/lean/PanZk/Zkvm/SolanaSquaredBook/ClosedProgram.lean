@@ -370,7 +370,7 @@ def progSrcs : List SemSrc := programs.zipIdx.map fun x => progSrc x.2 x.1
 
 /-- The step book's regions but its entry. -/
 def stepSrcs : List SemSrc := [climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
-    creditSrc, arriveSrc, createSrc, registerSrc, callSrc, bounceSrc, tokensSrc, treeSrc, nestSrc, loneSrc]
+    creditSrc, arriveSrc, createSrc, registerSrc, callSrc, bounceSrc, tokensSrc, bringSrc, sendSrc, treeSrc, nestSrc, loneSrc]
 
 /-- **The closed step book.** -/
 def closedStepBook : SemBook where

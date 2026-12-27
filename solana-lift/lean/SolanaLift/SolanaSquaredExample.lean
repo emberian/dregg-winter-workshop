@@ -56,7 +56,7 @@ def ledger : L2State where
 
 def cfg : Config := ⟨fun _ => false, fun k => if k = name 3 then usd else 0#64, [], 0#400,
   BitVec.toNat, fun _ => some ([0, 1, 2, 3, 4].map name), fun _ => none, fun k _ _ => k, fun vk _ _ _ => vk,
-  PanZk.Zkvm.SolanaSquared.subAsset, fun _ => none⟩
+  PanZk.Zkvm.SolanaSquared.subAsset, fun _ => none, fun _ => false, fun _ _ _ => true⟩
 
 def be : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ => false, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true, fun _ _ _ => false⟩
 

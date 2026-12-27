@@ -1344,13 +1344,13 @@ theorem step_plain : Plain solanaSquaredStepBook := by
   obtain ⟨lo, hi⟩ := checkBookCosts_sound ok.1.1.1.1.1 s m
   exact ⟨lo, hi, List.all_eq_true.mp book_noLook s m⟩
 
-attribute [local irreducible] upgradeProg in
+attribute [local irreducible] upgradeProg registerProg in
 /-- A tape region adds at most one non-halt row to a child's tape. The signature, climb
 and whole-key tree helpers have no tape in their postconditions. -/
 theorem step_pays_row (hs : IsComp H Q sponge) {src : SemSrc} (m : src ∈ solanaSquaredStepBook.srcs)
     (h₁ : src.regionId ≠ 1) (h₂ : src.regionId ≠ 2) (b : Option Nat) : PaysRow H Q sponge b src := by
   simp only [solanaSquaredStepBook, List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact entry_paid hs b
   · exact False.elim (h₁ (PanZk.Zkvm.SbpfChipletSound.regionC_id 1 "ssq_climb" 9 climbProg).1)
   · exact False.elim (h₂ (PanZk.Zkvm.SbpfChipletSound.regionC_id 2 "ssq_sig" 9 sigProg).1)
@@ -1370,6 +1370,8 @@ theorem step_pays_row (hs : IsComp H Q sponge) {src : SemSrc} (m : src ∈ solan
   · exact call_paid hs b
   · exact bounce_paid hs b
   · exact tokens_paid hs b
+  · exact bring_paid hs b
+  · exact send_paid hs b
   · exact tree_paid b
   · exact nest_paid hs b
   · exact lone_paid hs b
@@ -1541,7 +1543,7 @@ theorem closing_settles {E : Type} [Nonempty E] {cfg : Config} {be : Backend E} 
     (h : ClosedBy H Q By inst pre post (n :: ((chain H cl).words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Book.Broken H Q ∨ ∃ (acts : List (Action E)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = post ∧ acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays := by
+      rootOf H s' = post ∧ acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays H := by
   by_cases nb : Book.Broken H Q
   · exact .inl nb
   obtain ⟨ps, along⟩ := h

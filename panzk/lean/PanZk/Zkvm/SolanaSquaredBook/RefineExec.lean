@@ -115,7 +115,7 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
     (put_ : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x' m')) c.acc acc')
     (hw : ChainIn H Q Dg.zero [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')])
     (ha : ChainIn H Q Dg.zero (assetOfL k)) (hn : Q c.nm k)
-    (minted : m'.a = 3#64 → m'.c = (mintOf H k).a ∧ IsIn H Q (idKey (mintOf H k).a) (mintOf H k) c.reg)
+    (minted : m'.a = 3#64 → (m'.c = (mintOf H k).a ∧ fromL1 m'.c = false) ∧ IsIn H Q (idKey (mintOf H k).a) (mintOf H k) c.reg)
     (he : ChainIn H Q c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
       chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]]) :
     ∃ it l', it.exit? = none ∧ Mid H Q cfg be
@@ -181,8 +181,8 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
       rcases ok.2.2 with q | q
       · exact absurd q.1 n₁
       · exact ⟨q.1.resolve_left n₂, q.2⟩
-    have as : cfg.assetOf (wide k) = m'.c := (bc.asset k).trans (minted t3.1).1.symm
-    simp only [writable, as, bc.bridged, beq_self_eq_true, Bool.true_and, Bool.and_eq_true, Bool.not_eq_true', beq_eq_false_iff_ne, bne_iff_ne]
+    have as : cfg.assetOf (wide k) = m'.c := (bc.asset k).trans (minted t3.1).1.1.symm
+    simp only [writable, as, bc.bridged, (minted t3.1).1.2, Bool.or_false, beq_self_eq_true, Bool.true_and, Bool.and_eq_true, Bool.not_eq_true', beq_eq_false_iff_ne, bne_iff_ne]
     exact ⟨t3.2, t3.2⟩
   have mi : MintsIn H Q s.registry (put (wide k) (solAcc x' m') l₁) := h.mints.put fun n b q d e => by
     have t3 : m'.a = 3#64 ∧ m'.c = b := by
@@ -196,9 +196,9 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
       rcases ok.2.2 with q | q
       · exact absurd q.1 n₁
       · exact q.1.resolve_left n₂
-    obtain ⟨as, known⟩ := minted t3.1
+    obtain ⟨⟨as, own⟩, known⟩ := minted t3.1
     rw [nar_wide]
-    exact ⟨t3.2.symm.trans as, known.mint_mem nb h.base.good.registry h.base.within.registry (chain_ne_zero nb ha (by simp [assetOfL])) h.base.reg, ha⟩
+    exact ⟨⟨t3.2.symm.trans as, by rw [← t3.2]; exact own⟩, known.mint_mem nb h.base.good.registry h.base.within.registry (chain_ne_zero nb ha (by simp [assetOfL])) h.base.reg, ha⟩
   let it : EvItem := .write k (get (wide k) l₁) (solAcc x' m')
   have hb : it.blocks H c.tx = [⟨6#64, 0#64, 0#64, 0#64⟩, chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]] := by
     show [_, chain H [leafOf H k (get (wide k) l₁), chain H (enc (wide k) (solAcc x' m'))]] = _
@@ -345,7 +345,9 @@ theorem exit_refines {c : Cx} {s : L2State} {salt : Dg} {items : List EvItem} {g
     ev := ev_snoc (x := .exit x) h.ev trivial he
     turn := fun m => h.turn ((List.mem_append.1 m).resolve_right (by simp))
     op := h.op, wr := by rw [fm]; exact h.wr }
-  · rw [fe, amounts, List.map_append, neg, List.map_append]
+  · have fp : cfg.paid (items.filterMap EvItem.exit? ++ [(native, x.n.toNat)]) = cfg.paid (items.filterMap EvItem.exit?) ++ [(native, x.n.toNat)] := by
+      simp [Config.paid, List.filter_append]
+    rw [fe, fp, amounts, List.map_append, neg, List.map_append]
     show List.foldl _ _ _ = _
     rw [List.foldl_append]
     have := h.vault.1
@@ -358,6 +360,36 @@ theorem exit_refines {c : Cx} {s : L2State} {salt : Dg} {items : List EvItem} {g
     rw [fm, fe, toInt_of_lt amount]
     simp only [amounts, List.map_append, List.map_cons, List.map_nil, net_append]
     omega
+
+/-- Tokens that leave: the accounts gave up as many, and the vault's lamports are as they were. -/
+theorem send_refines (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} {salt : Dg} {items : List EvItem} {gs : List (Leg P)}
+    {l₁ l : Ledger} (h : Mid H Q cfg be c s salt items gs l₁ l) {x : Crossing} {rest : Dg} {a fa' fv' : Word} (class_ : fromL1 a = true) (amount : x.n.toNat < lim)
+    (flow_ : FlowAdd c.fa c.fv a x.n fa' fv') (he : ChainIn H Q c.ev [⟨20#64, x.n, x.kind, a⟩, x.to, x.data]) :
+    Mid H Q cfg be { c with fa := fa', fv := fv', pay := rest, ev := chainFrom H c.ev [⟨20#64, x.n, x.kind, a⟩, x.to, x.data] }
+      s salt (items ++ [.sent x a]) gs l₁ l := by
+  have ne : a ≠ 0#64 := ne_native_of_fromL1 class_
+  have fm : (items ++ [EvItem.sent x a]).filterMap EvItem.write? = items.filterMap EvItem.write? := by
+    rw [List.filterMap_append]; exact List.append_nil _
+  have fc : (items ++ [EvItem.sent x a]).filterMap EvItem.call? = items.filterMap EvItem.call? := by
+    rw [List.filterMap_append]; exact List.append_nil _
+  have fe : (items ++ [EvItem.sent x a]).filterMap EvItem.exit? = items.filterMap EvItem.exit? ++ [(a, x.n.toNat)] := by
+    rw [List.filterMap_append]; rfl
+  have fp : cfg.paid (items.filterMap EvItem.exit? ++ [(a, x.n.toNat)]) = cfg.paid (items.filterMap EvItem.exit?) := by
+    simp [Config.paid, List.filter_append, bc.uncounted class_]
+  refine {
+    base := ⟨h.base.good, h.base.within, h.base.acc, h.base.done, h.base.reg, h.base.vault, h.base.fees, h.base.inbox, h.base.slot, h.base.bond⟩
+    acc := h.acc, ledger := h.ledger, within := h.within, mints := h.mints, wrote := by rw [fm]; exact h.wrote, legs := h.legs
+    calls := by rw [fc]; exact h.calls
+    vault := by rw [fe, fp]; exact h.vault
+    flow := ?_
+    keys := by rw [fm]; exact h.keys
+    ev := ev_snoc (x := .sent x a) h.ev trivial he
+    turn := fun m => h.turn ((List.mem_append.1 m).resolve_right (by simp))
+    op := h.op, wr := by rw [fm]; exact h.wr }
+  refine (h.flow.add flow_).congr fun b => ?_
+  rw [fm, fe, ite_eq_right ne, toInt_of_lt amount]
+  simp only [amounts, List.map_append, List.map_cons, List.map_nil, net_append]
+  omega
 
 /-- **The kernel accepts the execution.** -/
 theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} {salt : Dg} {items : List EvItem} {gs : List (Leg P)}
@@ -434,7 +466,7 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     congr 1
     simp only [ws, List.map_map]
     exact List.map_congr_left fun w m => by simp only [Function.comp]; rw [(each w m).1]
-  have sv : solvent (adjust s.vault (neg (amounts (items.filterMap EvItem.exit?)))) = true := by rw [h.vault.1]; simp [solvent]
+  have sv : solvent (adjust s.vault (neg (amounts (cfg.paid (items.filterMap EvItem.exit?))))) = true := by rw [h.vault.1]; simp [solvent]
   have efees : (c.fees + fee).toNat = c.fees.toNat + fee.toNat := by
     have hf := h.base.good.fees
     rw [h.base.fees] at hf
@@ -476,6 +508,6 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     · show s.fees + fee.toNat = _
       rw [efees, b.fees]
 
-#assert_std_axioms open_refines write_refines leg_refines exit_refines finish_refines
+#assert_std_axioms open_refines write_refines leg_refines exit_refines send_refines finish_refines
 
 end PanZk.Zkvm.SolanaSquared.Book

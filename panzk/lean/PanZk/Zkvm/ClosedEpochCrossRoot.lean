@@ -429,16 +429,16 @@ def total (f : Cell → L2State) (a : Asset) (cs : List Cell) : Int := (cs.map f
 /-- What their vaults have of it. -/
 def vaults (f : Cell → L2State) (a : Asset) (cs : List Cell) : Int := (cs.map fun c => net (f c).vault a).sum
 
-theorem cells_conserve (a : Asset) : ∀ cs : List Cell, total Cell.after a cs - total Cell.before a cs = vaults Cell.after a cs - vaults Cell.before a cs
-  | [] => rfl
-  | c :: cs => by
-    have ih := cells_conserve a cs
-    have h := solanaSquared_zero_inflation a c.did c.ran
+theorem cells_conserve (a : Asset) : ∀ cs : List Cell, (∀ c ∈ cs, c.cfg.counted a = true) → total Cell.after a cs - total Cell.before a cs = vaults Cell.after a cs - vaults Cell.before a cs
+  | [], _ => rfl
+  | c :: cs, k => by
+    have ih := cells_conserve a cs fun x m => k x (List.mem_cons_of_mem _ m)
+    have h := solanaSquared_zero_inflation a c.did c.ran (k c List.mem_cons_self)
     simp only [total, vaults, List.map_cons, List.sum_cons] at *
     omega
 
 /-- Every ledger executes its own transaction under one shared step and decision. It debits the escrow and credits the payee on commit, the payer
-on fail for the actual refund. The enclosing batches conserve supply up to their vault changes. -/
+on fail for the actual refund. The enclosing batches conserve supply up to their vault changes, of every asset that the vaults count. -/
 theorem stitch_conservation_across_privateL3_and_venue {P : Panel} {all passes : Prop}
     {arb : Nat → Arbiter ι α} {off : Nat → Bool} (E : Enlisted P all passes arb off)
     (step : StepId) (terms : Nat → Terms) {cells : List Cell} (ne : cells ≠ [])
@@ -446,9 +446,9 @@ theorem stitch_conservation_across_privateL3_and_venue {P : Panel} {all passes :
     (takes : ∀ c ∈ cells, ∃ o, c.Receipt step (terms c.party) o) :
     (∃ o, Decided P (says arb passes) o ∧ (o = .commit → all) ∧
       ∀ c ∈ cells, c.Landed step (terms c.party) o) ∧
-    ∀ a, total Cell.after a cells - total Cell.before a cells =
+    ∀ a, (∀ c ∈ cells, c.cfg.counted a = true) → total Cell.after a cells - total Cell.before a cells =
       vaults Cell.after a cells - vaults Cell.before a cells := by
-  refine ⟨?_, fun a => cells_conserve a cells⟩
+  refine ⟨?_, fun a k => cells_conserve a cells k⟩
   obtain ⟨c, hc⟩ := List.exists_mem_of_ne_nil cells ne
   obtain ⟨o, r⟩ := takes c hc
   obtain ⟨_, d, lock⟩ := r.lands (laws c hc)

@@ -415,6 +415,7 @@ import PanZk.Zkvm.ShieldedIntentReclaim
 import PanZk.Zkvm.ShieldedFrozenExit
 import PanZk.Zkvm.SolanaSquaredBook.CrossRootPanelSound
 import PanZk.Zkvm.SolanaSquaredBook.NotesOut
+import PanZk.Zkvm.SolanaSquaredBook.Reserve
 import PanZk.Zkvm.SolanaSquaredBook.SettleV3
 import PanZk.Zkvm.SolanaSquaredBook.SettleV3Program
 import PanZk.Zkvm.SolanaSquaredBook.SettleV3Facts

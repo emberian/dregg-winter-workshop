@@ -384,10 +384,11 @@ impl std::fmt::Debug for Transition {
 pub const ROOM: &str = "venues";
 pub const VENUES: [Venue; 4] = [Venue::ScoringDealer, Venue::DarkLadder, Venue::PolytopeMargin, Venue::KernelBounty];
 const MAX_LEFT: usize = 64;
-const DONE: u64 = 23;
-const KEEP: u64 = 24;
-const TAKE: u64 = 25;
-const CHECK: u64 = 26;
+// Lean `Mosaic.nodeFinish`, `nodeKeep`, `nodeTake` and the first `venueSrc`: after the step's entry, as the closed book's own regions are.
+const DONE: u64 = super::END;
+const KEEP: u64 = DONE + 1;
+const TAKE: u64 = DONE + 2;
+const CHECK: u64 = DONE + 3;
 
 use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts};
 use crate::solana_squared::evidence::Proof;

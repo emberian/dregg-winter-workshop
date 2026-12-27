@@ -129,7 +129,7 @@ def nativeDeposit (row : Crossing × Dg × Dg) : Deposit :=
   let x := row.1
   ⟨native, x.n.toNat, wide x.to,
     if x.kind = kCall then some (wide row.2.2) else none,
-    if x.kind = kAccount then some (wide row.2.2) else none⟩
+    if x.kind = kAccount then some (wide row.2.2) else none, none⟩
 
 theorem entry_of_native {H : Comp} {Q : Asked} {row : Crossing × Dg × Dg}
     (kind : row.1.kind = kValue ∧ row.2.2 = Dg.zero ∨ row.1.kind = kCall ∨ row.1.kind = kAccount)
@@ -148,13 +148,13 @@ theorem entry_of_native {H : Comp} {Q : Asked} {row : Crossing × Dg × Dg}
   · exact .inl ⟨plain, by simp [nativeDeposit, plain, kValue, kCall, kAccount]⟩
   · exact .inr (.inl ⟨call, _, _, asked, digest, by simp [nativeDeposit, call, kCall, kAccount]⟩)
   · have fields : nativeDeposit row =
-        ⟨native, row.1.n.toNat, wide row.1.to, none, some (wide row.2.2)⟩ := by
+        ⟨native, row.1.n.toNat, wide row.1.to, none, some (wide row.2.2), none⟩ := by
       simp [nativeDeposit, account, kCall, kAccount]
     unfold EntryIs
     right
     right
     have verified : row.1.kind = kAccount ∧ ∃ back a, Q back a ∧ row.1.data = carried H back a ∧
-        nativeDeposit row = ⟨native, row.1.n.toNat, wide row.1.to, none, some (wide a)⟩ :=
+        nativeDeposit row = ⟨native, row.1.n.toNat, wide row.1.to, none, some (wide a), none⟩ :=
       ⟨account, _, _, asked, digest, fields⟩
     first | exact verified | exact .inl verified
 

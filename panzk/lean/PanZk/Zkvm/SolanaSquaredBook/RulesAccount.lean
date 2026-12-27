@@ -91,18 +91,120 @@ theorem tokenM_bwp {m : DW} {zero three : W .u64} (hm : m.Lt n) (h0 : zero.id < 
 theorem mintedM_bwp (hs : IsComp H Q sponge) {mint : W .mask} {rsib a zero : W .u64} {e r : DW} {b : Bool} (hm : mint.id < n) (hi : rsib.id < n) (ha : a.id < n)
     (h0 : zero.id < n) (he : e.Lt n) (hr : r.Lt n) (vm : V mint.id = maskOf b) (v0 : V zero.id = 0#64) :
     SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (mintedM mint rsib a zero e r) (fun _ n' _ => n ≤ n' ∧
-      (b = true → V a.id = (e.v V).a ∧ IsIn H Q (idKey (e.v V).a) (e.v V) (r.v V))) := by
+      (b = true → (V a.id = (e.v V).a ∧ fromL1 (V a.id) = false) ∧ IsIn H Q (idKey (e.v V).a) (e.v V) (r.v V))) := by
   have ka := he.a
   unfold mintedM
   refine bwp_withGuard_tail (by wlt) fun g₁ _ _ _ _ => ?_
   refine (SemBWP.of_semWP (wp_requireEqW (by wlt) (by wlt))).step ?_
   intro _ _ _ _ ⟨_, _, e1⟩
+  refine (SemBWP.of_semWP (wp_shrW (by wlt))).step ?_
+  intro h _ _ _ ⟨_, _, _, h1⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_
+  intro l _ _ _ ⟨_, _, _, h2⟩
+  refine (SemBWP.of_semWP (wp_eqW (by wlt) (by wlt))).step ?_
+  intro is _ _ _ ⟨_, _, _, h3⟩
+  refine (SemBWP.of_semWP (wp_notW (by wlt))).step ?_
+  intro own _ _ _ ⟨_, _, _, h4⟩
+  refine (SemBWP.of_semWP (wp_requireW (by wlt))).step ?_
+  intro _ _ _ _ ⟨_, _, h5⟩
   refine (memberM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt)).weaken ?_
   intro _ _ _ _ ⟨_, e2⟩
-  rw [vm, maskOf_getLsbD_zero] at e1 e2
-  refine ⟨by omega, fun t => ⟨e1 (by simpa using t), ?_⟩⟩
+  rw [vm, maskOf_getLsbD_zero] at e1 h5 e2
+  refine ⟨by omega, fun t => ⟨⟨e1 (by simpa using t), ?_⟩, ?_⟩⟩
+  · have h5 := h5 (by simpa using t)
+    rw [h4, h3, h2, h1, maskOf_not_eq, maskOf_getLsbD_zero, Bool.not_eq_true', decide_eq_false_iff_not] at h5
+    exact beq_eq_false_iff_ne.2 h5
   have := e2 (by simpa using t)
   rwa [show DW.v V ⟨zero, e.a, zero, zero⟩ = idKey (e.v V).a by simp only [DW.v, v0]; rfl] at this
+
+/-- What `tokenKindM` checks. -/
+theorem tokenKindM_bwp {b : Bool} {kind : W .u64} (hk : kind.id < n) :
+    SemBWP mem sponge CallOk V g b n es (tokenKindM kind) (fun _ n' _ => n ≤ n' ∧ (b = true → V kind.id &&& 0xff#64 = kToken ∧ (V kind.id).toNat < 2 ^ 16)) := by
+  unfold tokenKindM
+  bstep byte e1
+  bstep low e2
+  bstep five e3
+  refine (SemBWP.of_semWP (wp_requireEqW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_, _, e4⟩
+  bstep top e5
+  refine (SemBWP.of_semWP (wp_requireLtW (by wlt) (by wlt))).weaken ?_
+  intro _ _ _ _ ⟨_, _, e6⟩
+  refine ⟨by omega, fun t => ?_⟩
+  have e4 := e4 t
+  have e6 := e6 t
+  rw [e2, e1, e3] at e4
+  rw [e5] at e6
+  exact ⟨e4, e6⟩
+
+/-- And under a condition. -/
+theorem tokenKindM_guard {c : W .mask} {kind : W .u64} (hc : c.id < n) (hk : kind.id < n) :
+    SemBWP mem sponge CallOk V g true n es (withGuard c (tokenKindM kind)) (fun _ n' _ => n ≤ n' ∧
+      ((V c.id).getLsbD 0 = true → V kind.id &&& 0xff#64 = kToken ∧ (V kind.id).toNat < 2 ^ 16)) := by
+  refine bwp_withGuard_tail hc fun g₁ n₀ _ l _ => ?_
+  refine (tokenKindM_bwp (by omega)).weaken ?_
+  intro _ _ _ _ ⟨a, b⟩
+  exact ⟨by omega, fun t => b (by simpa using t)⟩
+
+/-- What `bridgeM` makes. -/
+theorem bridgeM_bwp (hs : IsComp H Q sponge) {mint : DW} {kind zero : W .u64} (hm : mint.Lt n) (hk : kind.id < n) (h0 : zero.id < n) (v0 : V zero.id = 0#64) :
+    SemBWP mem sponge CallOk V g true n es (bridgeM mint kind zero) (fun o n' _ => n ≤ n' ∧ (o.1.Lt n' ∧ o.2.id < n') ∧
+      o.1.v V = bridgeOf H (mint.v V) (V kind.id) ∧ V o.2.id = mintAsset H (V kind.id) (mint.v V) ∧ ChainIn H Q Dg.zero (bridgeOfL (mint.v V) (V kind.id))) := by
+  unfold bridgeM
+  bstep tag e7
+  refine SemBWP.step (chainM_bwp hs _ (by dlt) (by dall)) ?_
+  intro e _ _ _ ⟨_, he, e8⟩
+  have ⟨_, _, _, _⟩ := he
+  bstep bits e9
+  bstep l e10
+  bstep l1 e11
+  bstep a e12
+  have e8 := e8 rfl
+  simp only [List.map_cons, List.map_nil, dw0 v0, dwv, v0, e7] at e8
+  refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by wlt⟩, e8.1, ?_, e8.2⟩
+  rw [e12, e11, e10, e9]
+  show ((e.v V).a &&& _) ||| _ = _
+  rw [e8.1]; rfl
+
+theorem eqDM_bwp {x y : DW} (hx : x.Lt n) (hy : y.Lt n) :
+    SemBWP mem sponge CallOk V g true n es (eqDM x y) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧ V o.id = maskOf (decide (x.v V = y.v V))) := by
+  obtain ⟨_, _, _, _⟩ := hx
+  obtain ⟨_, _, _, _⟩ := hy
+  unfold eqDM
+  bstep e1 h1
+  bstep e2 h2
+  bstep e3 h3
+  bstep e4 h4
+  bstep e5 h5
+  bstep e6 h6
+  refine (SemBWP.of_semWP (wp_andW (by wlt) (by wlt))).weaken ?_
+  intro o _ _ _ ⟨_, b, _, h7⟩
+  refine ⟨by omega, b, ?_⟩
+  rw [h7, h6, h5, h4, h3, h2, h1, SemVmRefine.maskOf_and, SemVmRefine.maskOf_and, SemVmRefine.maskOf_and]
+  congr 1
+  rw [Bool.eq_iff_iff]
+  simp only [Bool.and_eq_true, decide_eq_true_eq, DW.v, Dg.mk.injEq, and_assoc]
+
+theorem roomM_bwp {pt : DW} {a m : W .u64} (hp : pt.Lt n) (ha : a.id < n) (hm : m.id < n) :
+    SemBWP mem sponge CallOk V g true n es (roomM pt a m) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧ V o.id = maskOf (roomW (pt.v V) (V a.id) (V m.id))) := by
+  obtain ⟨_, _, _, _⟩ := hp
+  unfold roomM
+  bstep one e1
+  bstep two e2
+  bstep k e3
+  bstep r1 h1
+  bstep r2 h2
+  bstep r3 h3
+  bstep r4 h4
+  bstep r5 h5
+  bstep s1 h6
+  bstep d h7
+  bstep s2 h8
+  bstep s h9
+  refine (SemBWP.of_semWP (wp_andW (by wlt) (by wlt))).weaken ?_
+  intro o _ _ _ ⟨_, b, _, h10⟩
+  refine ⟨by omega, b, ?_⟩
+  rw [h10, h9, h8, h7, h6, h5, h4, h3, h2, h1, e1, e2, e3, SemVmRefine.maskOf_and, SemBookWP.maskOf_or_maskOf, SemVmRefine.maskOf_and, SemVmRefine.maskOf_and]
+  rfl
 
 /-- What `takeM` checks and makes of an entry for `k`. -/
 theorem takeM_bwp (hs : IsComp H Q sponge) {c : CW} {k data : DW} {a kind zero one : W .u64} (hc : c.Lt n) (hk : k.Lt n) (hd : data.Lt n)
@@ -237,6 +339,6 @@ theorem backM_bwp (hs : IsComp H Q sponge) {c : CW} {k : DW} {p a kind zero one 
   rw [h7.1] at h8 h9
   exact .pure fun _ _ _ => ⟨by omega, ⟨by wlt, by dlt, by dlt, by wlt, by dlt⟩, facts, back.v V, what.v V, rfl, h7.2, ⟨h8, h9⟩, h10⟩
 
-#assert_std_axioms solM_bwp leaveM_bwp tokenM_bwp mintedM_bwp takeM_bwp queueM_bwp creditM_bwp backM_bwp
+#assert_std_axioms solM_bwp leaveM_bwp tokenM_bwp mintedM_bwp takeM_bwp queueM_bwp creditM_bwp backM_bwp bridgeM_bwp eqDM_bwp roomM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Book

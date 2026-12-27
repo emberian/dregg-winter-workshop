@@ -42,11 +42,11 @@ open PanZk.Zkvm.MlDsaBook (keccakW)
 set_option autoImplicit false
 
 /-- The closed book's entry, here. -/
-def rClose3 : Nat := 34
-def rRecord : Nat := 35
-def rOut : Nat := 36
-def rNode : Nat := 37
-def rLeaf : Nat := 38
+def rClose3 : Nat := 36
+def rRecord : Nat := 37
+def rOut : Nat := 38
+def rNode : Nat := 39
+def rLeaf : Nat := 40
 
 example : rProg + programs.length = rClose3 := by decide
 
@@ -146,7 +146,7 @@ def openM (pre z : DW) (zero : W .u64) : SemM (W .u64) := do
 
 /-! ## The lanes -/
 
-/-- `35`: an entry of the vault's inbox, a lane each; `a1` of them are left, which is one or more. Carried: the chain of what the step took
+/-- `37`: an entry of the vault's inbox, a lane each; `a1` of them are left, which is one or more. Carried: the chain of what the step took
 in so far and where it has to end, the vault's chain so far, the number this entry has, the slot, how many calls there were, and a word
 that makes sixteen. The last lane returns the vault's chain and the calls. -/
 def recordProg : SemM (W .u64) := do
@@ -207,7 +207,7 @@ def recordProg : SemM (W .u64) := do
     pure s0.fromConsPtr)
   muxW more o₁ e
 
-/-- `36`: an exit, a lane each; `a1` of them are left, which is one or more. Carried: the chain of what the step pays so far and where it has
+/-- `38`: an exit, a lane each; `a1` of them are left, which is one or more. Carried: the chain of what the step pays so far and where it has
 to end, the lamports so far, and a word that makes ten. The last lane returns the lamports. -/
 def outProg : SemM (W .u64) := do
   let p ← arg0W
@@ -247,7 +247,7 @@ def outProg : SemM (W .u64) := do
     pure sum')
   muxW more o₁ e
 
-/-- `38`: the leaf number `a0` of the exits at the cells from `base` on, of which there are `n`; zero past the last. Carried: `base`, `n`, the
+/-- `40`: the leaf number `a0` of the exits at the cells from `base` on, of which there are `n`; zero past the last. Carried: `base`, `n`, the
 vault's key. Returns where the leaf is. -/
 def leafProg : SemM (W .u64) := do
   let i ← arg0W
@@ -306,7 +306,7 @@ def leafProg : SemM (W .u64) := do
   let r ← allocD leaf
   pure r.fromHashPtr
 
-/-- `37`: the node over the `a1` leaves from number `a0` on, `a1` a power of two that is two or more. Carried as `38`. Its left child always;
+/-- `39`: the node over the `a1` leaves from number `a0` on, `a1` a power of two that is two or more. Carried as `40`. Its left child always;
 its right child where it has a leaf at all, and otherwise the left once more, both being of zeros. Returns where the node is. -/
 def nodeProg : SemM (W .u64) := do
   let i ← arg0W

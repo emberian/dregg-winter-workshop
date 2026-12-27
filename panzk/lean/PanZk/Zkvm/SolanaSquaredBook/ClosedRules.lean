@@ -27,7 +27,7 @@ def Closes (H : Comp) (Q : Asked) (P : Permutation) (mem : Heap) (pre inst : Dg)
 /-- What the lanes of claims are told of the instance. -/
 def hereAt (cs : List Word) : Word × Word × Word := (cs.getD 8 0#64, cs.getD 9 0#64, cs.getD 10 0#64)
 
-/-- The step book's regions have its contracts, but for its entry, which is region `22` here. A region that is new carries eight words, fifteen or
+/-- The step book's regions have its contracts, but for its entry, which is region `24` here. A region that is new carries eight words, fifteen or
 twenty-nine, as no region that the step book's call does. -/
 def closedContracts (H : Comp) (Q : Asked) (P : Permutation) : BookContracts closedStepBook := fun k =>
   if k = 0 then fun mem _ _ cs ret => cs.length = 8 ∧ Closes H Q P mem (dgAt cs 0) (dgAt cs 4) ret

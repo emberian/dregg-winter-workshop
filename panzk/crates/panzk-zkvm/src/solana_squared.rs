@@ -166,7 +166,7 @@ use std::collections::BTreeMap;
 
 use crate::bushel_host::{Digest50, digest50};
 use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, carried, next_first, update_of};
+use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, carried, is_token, next_first, update_of};
 use tree::Trie;
 
 pub type Digest = Digest50;
@@ -392,7 +392,7 @@ impl Deposit {
         (self.to[32..] == [0; 18]).then(|| Crossing { to: dg(&self.to), n: self.amount, kind: self.kind, data: self.data() })
     }
 
-    /// The same of an entry that a step ledger takes: lamports with what they bring, or tokens, which go back. An amount of another asset that is not said to be
+    /// The same of an entry that a step ledger takes: lamports with what they bring, or tokens. An amount of another asset that is not said to be
     /// tokens is neither.
     pub fn taken(&self) -> Option<Crossing> {
         self.crossing().filter(|x| x.is_token() || self.asset == NATIVE)
@@ -580,7 +580,7 @@ pub enum Refused {
 fn writable(cfg: &Rules<'_>, k: &Key, v: &Account) -> bool {
     match v {
         Account::Vk(_) => false,
-        Account::Mint { asset, .. } => (cfg.asset_of)(k) == Some(*asset) && !(cfg.bridged)(*asset) && *asset != NATIVE,
+        Account::Mint { asset, .. } => (cfg.asset_of)(k) == Some(*asset) && !(cfg.bridged)(*asset) && !step::is_l1_asset(*asset) && *asset != NATIVE,
         Account::Svm { .. } => true,
     }
 }
@@ -625,7 +625,15 @@ fn credit_to(a: Asset, n: u64, v: &Account) -> Option<Account> {
 /// The account a deposit goes to, after it. Lamports make an account where there is none and the place is
 /// free. `None`: no account can take it, and [`Action::Refund`] is what the kernel accepts, so the queue
 /// waits for no deposit (Lean `deposit_never_waits`).
-fn credited(cfg: &Rules<'_>, l: &Ledger, d: &Deposit) -> Result<Option<Account>, Refused> {
+fn credited(cfg: &Rules<'_>, s: &State, d: &Deposit) -> Result<Option<Account>, Refused> {
+    let l = &s.accounts;
+    // Tokens of the layer above, where their mint is registered, go to the account of a key that has room for them and to no other (Lean `taken`, `BookCfg.room`).
+    if is_token(d.kind) {
+        let Some(decimals) = step::decimals_of(d.kind) else { return Ok(None) };
+        let known = d.asset == step::l1_asset(&d.what, decimals) && member(&s.registry, &step::bridge_digest(&d.what, decimals))?;
+        let v = l.get(&d.to)?.filter(|v| known && v.as_vk().is_some_and(|v| step::room_for(&v.port, d.asset, d.amount)));
+        return Ok(v.and_then(|v| credit_to(d.asset, d.amount, v)));
+    }
     if !(cfg.bridged)(d.asset) {
         return Ok(None);
     }
@@ -703,7 +711,9 @@ impl State {
         }
         for &(a, n) in &e.exits {
             flow.push((a, n as i128));
-            bump(&mut s.vault, a, -(n as i128));
+            if !step::is_l1_asset(a) {
+                bump(&mut s.vault, a, -(n as i128));
+            }
         }
         flow.push((NATIVE, e.fee as i128));
         if !balanced(&flow) {
@@ -764,17 +774,20 @@ impl State {
                 insert(&mut s.done, &tx)?;
             }
             Action::Refund(d) => {
-                if self.next_deposit(cfg) != Some(d) || (d.kind == VALUE && credited(cfg, &self.accounts, d)?.is_some()) {
+                if self.next_deposit(cfg) != Some(d) || ((d.kind == VALUE || is_token(d.kind)) && credited(cfg, self, d)?.is_some()) {
                     return Err(Refused::Deposit);
                 }
                 s.inbox += 1;
             }
             Action::Deposit => {
                 // Only a step ledger's batches run a message as they take it in, or let an account in.
-                let d = self.next_deposit(cfg).filter(|d| d.kind == VALUE).ok_or(Refused::Deposit)?;
-                let v = credited(cfg, &self.accounts, d)?.ok_or(Refused::Deposit)?;
+                let d = self.next_deposit(cfg).filter(|d| d.kind == VALUE || is_token(d.kind)).ok_or(Refused::Deposit)?;
+                let v = credited(cfg, self, d)?.ok_or(Refused::Deposit)?;
                 s.accounts.put(d.to, v)?;
-                bump(&mut s.vault, d.asset, d.amount as i128);
+                // Of an asset of the class the ledger is the count (Lean `Config.aside`).
+                if !step::is_l1_asset(d.asset) {
+                    bump(&mut s.vault, d.asset, d.amount as i128);
+                }
                 s.inbox += 1;
             }
             Action::Tick => s.slot += 1,

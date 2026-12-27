@@ -184,7 +184,7 @@ theorem step_owing_port_conserves_non_home_and_nets_home_rights_to_zero
     {H : Comp} {cs : List Cell}
     (unique : (cs.map fun c => (c.vk.a, c.owner)).Nodup)
     (checked : Checked cfg H cs s t) :
-    (∀ a, supply t a - supply s a = net t.vault a - net s.vault a ∧
+    (∀ a, (cfg.counted a = true → supply t a - supply s a = net t.vault a - net s.vault a) ∧
       net (balances H t cs) a = net (balances H s cs) a) ∧
     (∀ k v, SolanaSquared.get k t.accounts = some (.vk v) → ∀ a, 0 ≤ net v.port a) ∧
     (∀ c ∈ cs, isHomeSubAsset cfg (wide c.owner) c.vk.a = false → 0 ≤ c.read H t) ∧
@@ -200,7 +200,7 @@ theorem step_owing_port_conserves_non_home_and_nets_home_rights_to_zero
     have ok := List.all_eq_true.1 signs c hc
     simp [valid, foreign] at ok
     exact ok.2
-  refine ⟨fun a => ⟨solanaSquared_zero_inflation a acts ran, same a⟩, ?_, safe, ?_, ?_⟩
+  refine ⟨fun a => ⟨fun k => solanaSquared_zero_inflation a acts ran k, same a⟩, ?_, safe, ?_, ?_⟩
   · intro k v hv a
     cases good.ledger.accounts _ (mem_key_of_get hv) with
     | vk _ g => exact net_nonneg_of_solvent (solvent_of_good g.port)

@@ -722,7 +722,7 @@ network with Solana programs every member runs a message's programs again; nothi
 
 | Theorem | Says | Rust |
 |---|---|---|
-| `SolanaSquaredL2.solanaSquared_zero_inflation`, `solanaSquared_bridged` | What the ledger holds changes by what the vault took in less what it paid, for every backend | `solana_squared.rs`, `State::apply` |
+| `SolanaSquaredL2.solanaSquared_zero_inflation`, `solanaSquared_bridged` | What the ledger holds of an asset that the vault's balances count changes by what the vault took in less what it paid, for every backend. For tokens of a registered Solana mint see `PrivateL3Svm.supply_gains` and `SolanaSquaredBook/Reserve.tokens_covered` | `solana_squared.rs`, `State::apply` |
 | `SolanaSquaredL2.vkAccount_needs_its_key`, `no_foreign_tx_squatting` | An account changes by its own key, a consented upgrade or a deposit; nobody uses up another's transaction | the same |
 | `SolanaSquaredL2.no_stranger_can_squat_derived_account`, `lamports_before_the_account`, `SolanaSquaredBook/Sound.tooth_an_account_at_anothers_address` | An account of a key is made at the hash of its key, floor, first commitment and a number its maker chose, and nobody makes another there. Lamports that came first are the account's | `ledger_run::home_of`, `Batch::create` |
 | `SolanaSquaredL2.solanaSquared_upgrade_preserves_floor` | An account with a floor keeps it, and every update is one the floor allows | `Action::Upgrade`, `Verifier::check_floor` |

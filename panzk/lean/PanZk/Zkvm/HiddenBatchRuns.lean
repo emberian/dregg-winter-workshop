@@ -72,7 +72,7 @@ theorem concrete_tiled_hiding_settles
     NextDeposits turbo D cfg s.inbox ds →
     (∃ x acts t, BookStep turbo D (rootOf turbo s) inst post x ∧ x.claims = [] ∧ x.deposits = ds ∧ x.exits = es ∧
       applyAll cfg (sigBackend turbo D inst) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays) ∨
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays turbo) ∨
     Broken turbo D ∨ Few S Q cs (totalBound R G T (rowBound G sh lv a p)) bank A := by
   intro G T p D cfg hsh ok runs
   exact tiled_hiding_settles S hS h2 sh logK W hW Q hQ node h0 h1 hnd cs _ inst post n ds es bank A s good reg
@@ -99,7 +99,7 @@ theorem concrete_hiding_settles_with_claims {P : Type} [Nonempty P] {cfg : Confi
     ∀ s, Good s → StateIn turbo D s → RootIn turbo D s → rootOf turbo s = pre → NextDeposits turbo D cfg s.inbox ds →
     (∃ x acts t, BookStep turbo D pre inst post x ∧ x.claims = bundle.map (Discharge.claim turbo inst) ∧
       x.deposits = ds ∧ x.exits = es ∧ applyAll cfg be s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays) ∨
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays turbo) ∨
     Broken turbo D ∨ Few S Q cs (totalBound R G T (rowBound G sh lv a p)) bank A := by
   intro G T p D hsh ok runs
   exact hiding_settles_with_claims S hS h2 G sh W hW hsh (HiddenTiled.step_apart sh logK W).1 Q hQ

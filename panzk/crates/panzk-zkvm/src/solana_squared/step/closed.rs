@@ -65,14 +65,14 @@ pub fn closed_book() -> &'static SemVmProgram {
 /// Lean `feeW`.
 pub const FEE: u64 = 5_000;
 /// Lean `rEnd`, `rSent`, `rPaid`, `rConsent`, `rFloor`, `rLeg`, `rAgreed`; and `rProg`, the lane of the first program.
-const END: u64 = 23;
-const SENT: u64 = 24;
-const PAID: u64 = 25;
-const CONSENT: u64 = 26;
-const LISTED: u64 = 27;
-const LEG: u64 = 28;
-const AGREED: u64 = 29;
-const PROGRAM: u64 = 31;
+const END: u64 = 25;
+const SENT: u64 = 26;
+const PAID: u64 = 27;
+const CONSENT: u64 = 28;
+const LISTED: u64 = 29;
+const LEG: u64 = 30;
+const AGREED: u64 = 31;
+const PROGRAM: u64 = 33;
 /// Lean `listDepth`.
 pub const LIST_DEPTH: usize = 10;
 /// The words of the header that have where the claims' tape is and where the instance's opening: cell `9`.
@@ -639,6 +639,9 @@ pub struct Room {
     pub lamports: usize,
     pub tokens: usize,
     pub registers: usize,
+    /// Entries of tokens of a registered mint above, which stay with an account, and exits of such tokens, in the first transaction.
+    pub brings: usize,
+    pub sends: usize,
     /// Transactions of legs, and their exits.
     pub transactions: usize,
     pub exits: usize,
@@ -657,7 +660,7 @@ pub struct Room {
 }
 
 const NONE: Room = Room {
-    ticks: 0, credits: 0, deposits: 0, shared: 0, lamports: 0, tokens: 0, registers: 0, transactions: 0, exits: 0, legs: 0, several: 0, signed: 0, agreed: 0, floors: 0, members: 0, signers: 0,
+    ticks: 0, credits: 0, deposits: 0, shared: 0, lamports: 0, tokens: 0, registers: 0, brings: 0, sends: 0, transactions: 0, exits: 0, legs: 0, several: 0, signed: 0, agreed: 0, floors: 0, members: 0, signers: 0,
     panels: 0,
 };
 
@@ -677,13 +680,16 @@ impl Room {
     /// A batch that fills it.
     fn full(&self) -> Result<Closed, StepError> {
         let names = Opening { id: [1; 50], chain: [2; 50] };
-        let (b, shown) = self.fill(&names, &mut |b, to, n| b.deposit(to, n))?;
+        let (b, shown) = self.fill(&names, &mut |b, to, n, mint| match mint {
+            None => b.deposit(to, n),
+            Some((mint, decimals)) => b.tokens(to, n, to, mint, decimals).map(drop),
+        })?;
         Closed::of(b, names, &shown).map_err(|_| StepError::Shape("a room"))
     }
 
-    /// The actions of a batch of the instance `names` opens that fills it, and what shows their claims. `enter` takes in an entry of lamports: for whom, and how
-    /// many ([`custody_room`] makes a record of it).
-    fn fill(&self, names: &Opening, enter: &mut dyn FnMut(&mut Batch, Root, u64) -> Result<(), StepError>) -> Result<(Batch, Vec<Shown>), StepError> {
+    /// The actions of a batch of the instance `names` opens that fills it, and what shows their claims. `enter` takes in an entry: for whom, how many
+    /// lamports, or tokens of which mint above and with which decimals ([`custody_room`] makes a record of it).
+    fn fill(&self, names: &Opening, enter: &mut dyn FnMut(&mut Batch, Root, u64, Option<(Root, u8)>) -> Result<(), StepError>) -> Result<(Batch, Vec<Shown>), StepError> {
         // The payer, whose account at 1 has tokens of the mint 3, as another's at 2 has.
         let (payer, mint) = ([1 << 20, 0, 0, 0], [3, 0, 0, 0]);
         let accounts = [([1 << 21, 0, 0, 0], payer), ([1 << 22, 0, 0, 0], [9, 0, 0, 0])].map(|(k, owner)| token_account(&k, &mint, &owner, 1, 1_000));
@@ -720,12 +726,16 @@ impl Room {
             genesis.extend([(escrow(i), super::account(&terms.vk(), &panel::OPEN)), (payee(i), super::account(&keys.vk(), &ZERO))]);
         }
 
-        let mut b = Batch::new(names.instance(), &Ledger::genesis(genesis, &[next])?);
+        // The mint above whose tokens stay here.
+        let above = ([6, 0, 0, 0], 6);
+        let bridged: &[(Root, u8)] = if self.brings > 0 { &[above] } else { &[] };
+        let mut b = Batch::new(names.instance(), &Ledger::genesis_of(genesis, &[next], &[], bridged)?);
         (0..self.ticks).for_each(|_| b.tick());
         let [src, dst] = accounts.each_ref().map(|a| root_at(&a.pubkey, 0).expect("32 bytes"));
-        [src, dst].into_iter().chain((2..self.credits).map(|_| payer)).try_for_each(|k| enter(&mut b, k, 1))?;
+        [src, dst].into_iter().chain((2..self.credits).map(|_| payer)).try_for_each(|k| enter(&mut b, k, 1, None))?;
         let funded = if of_several.is_empty() { payee(0) } else { holder(0) };
-        (0..self.deposits).try_for_each(|_| enter(&mut b, funded, self.exits as u64))?;
+        (0..self.deposits).try_for_each(|_| enter(&mut b, funded, self.exits as u64, None))?;
+        (0..self.brings).try_for_each(|_| enter(&mut b, funded, self.sends.max(1) as u64, Some(above)))?;
         (0..self.shared).try_for_each(|_| b.deposit(other, 1))?;
         (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
         let mut shown = Vec::new();
@@ -742,12 +752,17 @@ impl Room {
         }
         for t in 0..self.transactions {
             // The first pays every exit, with what was deposited for its first leg.
-            let (salt, exits) = ([t as u64, 2, 0, 0], vec![Crossing::value(payer, 1); if t == 0 { self.exits } else { 0 }]);
+            let first = |n: usize| if t == 0 { n } else { 0 };
+            let up = Crossing::token_back(payer, 1, above.1, above.0);
+            let (salt, exits) = ([t as u64, 2, 0, 0], [vec![Crossing::value(payer, 1); first(self.exits)], vec![up; first(self.sends)]].concat());
             let mine: Vec<usize> = (t..legs).step_by(self.transactions).collect();
             let tx = tx_of(&salt, &exits, mine.iter().map(|i| holder(*i)));
             let mut made = Vec::new();
             for i in mine {
-                let moves = Moves::lamports(if i == 0 { -(self.exits as i64) } else { 0 });
+                let mut moves = Moves::lamports(if i == 0 { -(self.exits as i64) } else { 0 });
+                if i == 0 && self.sends > 0 {
+                    (moves.asset, moves.amount) = (super::l1_asset(&above.0, above.1), -(self.sends as i64));
+                }
                 let m = b.leg_digest(&tx, &holder(i), &ZERO, &moves).ok_or(StepError::NoAccount)?;
                 let auth = if of_several[i] { Auth::Claimed } else { Auth::Signed(sign(&m)) };
                 shown.extend(of_several[i].then(|| agree(&m)));

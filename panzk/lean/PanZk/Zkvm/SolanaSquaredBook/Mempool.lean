@@ -69,7 +69,7 @@ structure Queue (C E : Type) where
   outs : List Deposit
 
 /-- A sealed entry, once it is known to be the message with the salt `m`. -/
-def sealedAs (to : Key) (n : Nat) (m : Digest) : Deposit := ⟨native, n, to, some m, none⟩
+def sealedAs (to : Key) (n : Nat) (m : Digest) : Deposit := ⟨native, n, to, some m, none, none⟩
 
 /-- `t` of the `n` holders signed `w`. -/
 def Vouched (n t : Nat) (says : Nat → Word_ K M → Prop) [∀ i w, Decidable (says i w)] (w : Word_ K M) : Prop :=
@@ -284,7 +284,8 @@ abbrev Law := L2State → Digest → Option L2State
 
 /-- The ledger with the entry `d` for the account it goes to, if one can take it. -/
 def credit (cfg : Config) (s : L2State) (d : Deposit) : Option L2State :=
-  (credited cfg s.accounts d).map fun v => { s with accounts := put d.to v s.accounts, vault := bump d.asset d.amount s.vault, inbox := s.inbox + 1 }
+  (taken cfg s d).map fun v =>
+    { s with accounts := put d.to v s.accounts, vault := if cfg.counted d.asset then bump d.asset d.amount s.vault else s.vault, inbox := s.inbox + 1 }
 
 /-- An entry goes back. -/
 def back (s : L2State) : L2State := { s with inbox := s.inbox + 1 }
@@ -328,7 +329,7 @@ def Keeps (law : Law) : Prop := ∀ u w m, law u m = some w → w.inbox = u.inbo
 theorem apply_deposit {cfg : Config} {be : Backend P} {s : L2State} {d : Deposit} (next : cfg.deposits[s.inbox]? = some d) :
     apply cfg be s .deposit = credit cfg s d := by
   simp only [apply, next, credit]
-  cases credited cfg s.accounts d <;> rfl
+  cases taken cfg s d <;> rfl
 
 theorem apply_refund {cfg : Config} {be : Backend P} {s u : L2State} {d : Deposit} (h : apply cfg be s (.refund d) = some u) :
     u = back s := by
@@ -444,11 +445,11 @@ def Shown (cfg : Config) (be : Backend P) (law : Law) : Prop :=
 /-- **Anybody can settle the next entry**, from the state and the entry alone, whatever the entry is: no entry stops the ones behind it. -/
 theorem anybody_can_settle {cfg : Config} {be : Backend P} {law : Law} (hs : Shown cfg be law) {s : L2State} {d : Deposit}
     (next : cfg.deposits[s.inbox]? = some d) : ∃ as, Took cfg be law s as (take cfg law s d) := by
-  have goes : (credited cfg s.accounts d = none ∨ d.call.isSome = true ∨ d.account.isSome = true) → apply cfg be s (.refund d) = some (back s) := fun c => by
+  have goes : (taken cfg s d = none ∨ d.call.isSome = true ∨ d.account.isSome = true) → apply cfg be s (.refund d) = some (back s) := fun c => by
     simp only [apply, next, true_and, c, ite_true, back]
   cases c : credit cfg s d with
   | none =>
-    have no : credited cfg s.accounts d = none := by simpa [credit] using c
+    have no : taken cfg s d = none := by simpa [credit] using c
     have e : take cfg law s d = back s := by simp only [take, c]
     rw [e]
     cases k : d.call with

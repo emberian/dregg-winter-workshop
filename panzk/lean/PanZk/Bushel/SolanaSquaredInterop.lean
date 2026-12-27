@@ -411,14 +411,11 @@ theorem upgrade_keeps {s s' : L2State} {vk : Digest50} {skip : Nat} {auth p : P}
       be.handover v.vk (cfg.handoverTx k (v.nonce + skip) vk) k (v.nonce + skip) vk auth = true ∧ SolanaSquared.admits be v.floor vk p = true ∧
       (∀ j, j ≠ k → SolanaSquared.get j s'.accounts = SolanaSquared.get j s.accounts) ∧
       ∀ a, SolanaSquared.supply s' a = SolanaSquared.supply s a := by
-  have cons := fun a => SolanaSquared.apply_conserves h a
   simp only [SolanaSquared.apply, g] at h
   obtain ⟨_, _, hand, adm, rfl⟩ := SolanaSquared.rekey_some h
   refine ⟨by rw [SolanaSquared.get_put, ite_eq_left rfl], hand, adm, fun j ne => ?_, fun a => ?_⟩
   · rw [SolanaSquared.get_put, ite_eq_right (Ne.symm ne)]
-  · have := cons a
-    simp only at this
-    omega
+  · simp only [SolanaSquared.supply, SolanaSquared.held_put, g, SolanaSquared.heldBy, Option.map_some, Option.getD_some, SolanaSquared.Account.holds]; omega
 
 end Chains
 

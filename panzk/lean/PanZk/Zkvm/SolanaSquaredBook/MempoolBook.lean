@@ -132,7 +132,7 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
             · rw [ite_eq_right fun q => kd q.1]; omega
           · rw [z, back_word, ite_eq_right (by simp)]; omega
     cases step with
-    | tick _ idle | register _ _ _ idle | mint _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
     | begin _ _ _ _ idle => exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
     | write _ _ _ _ _ _ _ _ _ _ _ _ _ first => exact plain rfl rfl (fun _ m => nomatch m) (by simp [first])
@@ -145,6 +145,10 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
     | tokens _ _ _ _ _ kind token _ idle room =>
       exact entry _ idle room rfl rfl rfl (.inl ⟨fun _ m => by rw [List.mem_singleton.1 m]; exact fun e : kind = kBack => absurd (e ▸ token) (by decide),
         fun e : kind = kCall => absurd (e ▸ token) (by decide)⟩)
+    | bring _ _ _ _ _ _ _ _ _ _ _ _ kind token _ idle room =>
+      exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun e : kind = kCall => absurd (e ▸ token) (by decide)⟩)
+    | send _ z _ _ _ opened _ token =>
+      exact plain rfl rfl (fun e m => by rw [List.mem_singleton.1 m]; exact fun e : z.kind = kBack => absurd (e ▸ token) (by decide)) (by simp [opened])
     | bounce _ _ back _ n _ _ idle room => exact entry _ idle room rfl rfl rfl (.inr ⟨⟨back, n, rfl⟩, idle⟩)
     | call _ _ _ _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun _ => show (1#64 : Word) ≠ 0#64 by decide⟩)
 
@@ -236,7 +240,7 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       simp only [Left.add, hd, he, List.nil_append] at e
       omega
     cases step with
-    | tick _ idle | register _ _ _ idle | mint _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
     | begin _ _ _ _ idle => exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
     | deposit _ k vk m fl cm pt pt' acc' data n idle room tag amount paid held_ old new put =>
@@ -266,18 +270,28 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       have e' := owes_rest least _ idle room rfl rfl rfl (.inl rfl) e
       have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
       exact (go t idle (by simpa [show kAccount ≠ kCall by decide] using e') h' (by rw [ei]; exact nd)).before ei fun _ _ took => ⟨_, .value _ first rfl ap took⟩
-    | tokens _ k back mint n kind token low idle room hd =>
+    | tokens _ k back mint n kind token low idle room hd hb why_ =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ e h nd => ?_, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
       obtain ⟨⟨d, first, is⟩, nd⟩ := NextDeposits.tail nd
       rw [is.tokens nb token hd] at first
-      obtain ⟨t, ap, h'⟩ := tokens_refines (be := be) bc h room first
-      have why : credit cfg s ⟨mintAsset mint, n.toNat, wide k, none, none⟩ = none := by simp [credit, credited, bc.unbridged]
+      obtain ⟨no, t, ap, h'⟩ := tokens_refines (be := be) nb bc h room why_ first
+      have why : credit cfg s ⟨mintAsset H kind mint, n.toNat, wide k, none, none, some (bridgeReg (bridgeOf H mint kind))⟩ = none := by simp only [credit, no, Option.map_none]
       have call : kind ≠ kCall := fun e => by rw [e] at token; exact absurd token (by decide)
       have back_ : kind ≠ kBack := fun e => by rw [e] at token; exact absurd token (by decide)
       have e' := owes_rest least _ idle room rfl rfl rfl (.inr (.inr ⟨fun _ m => by rw [List.mem_singleton.1 m]; exact back_, call⟩)) e
       have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
       exact (go t idle (by simpa [call] using e') h' (by rw [ei]; exact nd)).before ei fun _ _ took => ⟨_, .refund _ first rfl why ap took⟩
+    | bring _ k vk m fl cm pt pt' acc' back mint n kind token low idle room tag amount used paid hb known old new put hd =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ e h nd => ?_, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
+      obtain ⟨⟨d, first, is⟩, nd⟩ := NextDeposits.tail nd
+      rw [is.tokens nb token hd] at first
+      obtain ⟨t, ap, h'⟩ := bring_refines (be := be) nb bc h room tag amount used paid hb known old new put first
+      have call : kind ≠ kCall := fun e => by rw [e] at token; exact absurd token (by decide)
+      have e' := owes_rest least _ idle room rfl rfl rfl (.inl rfl) e
+      have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
+      exact (go t idle (by simpa [call] using e') h' (by rw [ei]; exact nd)).before ei fun _ _ took => ⟨_, .value _ first rfl ap took⟩
     | bounce _ k back s₀ n kind more idle room amount hd h₁ h₂ hs =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ e h nd => ?_, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
@@ -299,9 +313,9 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
         obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr (.inr rfl))
         have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
         have rest_ := go t idle (by simpa using e') h' (by rw [ei]; exact next)
-        have ent : entryOf k s₀ n kAccount = ⟨native, n.toNat, wide k, none, some (wide s₀)⟩ := ite_eq_right (by decide)
+        have ent : entryOf k s₀ n kAccount = ⟨native, n.toNat, wide k, none, some (wide s₀), none⟩ := ite_eq_right (by decide)
         refine rest_.before ei fun _ _ took => ⟨_, .refund _ first rfl ?_ ap took⟩
-        cases cr : credit cfg s ⟨native, n.toNat, wide k, none, some (wide s₀)⟩ with
+        cases cr : credit cfg s ⟨native, n.toNat, wide k, none, some (wide s₀), none⟩ with
         | none => rfl
         | some v =>
           obtain ⟨m, q, _⟩ := stays v (by rw [ent]; exact cr)
@@ -332,6 +346,15 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ _ => absurd idle opened, fun s salt items gs l₁ l e h mem w nd => ?_⟩
       refine go s salt _ _ _ _ ?_ (exit_refines h amount small held_ he) (List.mem_append_left _ mem) w nd
+      have skip : owes ([z] ++ y.exits) c.inbox y.deposits = owes y.exits c.inbox y.deposits := owes_skip least.fits fun j _ => by
+        simp [wentBack, own]
+      simp only [Left.add, List.nil_append, Nat.zero_add] at e
+      rw [e, skip]
+    | send _ z rest_ fa' fv' opened amount token low flow hb known hp owed_ he =>
+      obtain ⟨_, go⟩ := ih rfl hy
+      refine ⟨fun _ idle _ _ _ => absurd idle opened, fun s salt items gs l₁ l e h mem w nd => ?_⟩
+      refine go s salt _ _ _ _ ?_ (send_refines bc h (mintAsset_fromL1 H z.kind z.data) amount flow he) (List.mem_append_left _ mem) w nd
+      have own : z.kind ≠ kBack := fun e => by rw [e] at token; exact absurd token (by decide)
       have skip : owes ([z] ++ y.exits) c.inbox y.deposits = owes y.exits c.inbox y.deposits := owes_skip least.fits fun j _ => by
         simp [wentBack, own]
       simp only [Left.add, List.nil_append, Nat.zero_add] at e

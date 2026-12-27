@@ -198,7 +198,7 @@ theorem enters_applies {cfg : Config} {be : Backend P} {r : Reading} {s : L2Stat
     (mine : ∀ k ∈ ks, k ∈ ws.map name ∨ k ∈ cs.map name ∧ k ∈ legs.map (·.key))
     {l : PanZk.Zkvm.SolanaSquared.Ledger}
     (proved : legAll be tx s.slot (putAll s.accounts (writesOf r (changes name t₀ t' ws))) legs = some l)
-    (backed : solvent (adjust s.vault (neg (amounts exits))) = true) :
+    (backed : solvent (adjust s.vault (neg (amounts (cfg.paid exits)))) = true) :
     ∃ s', Entered cfg be r s name t₀ t' ws cs away ⟨tx, writesOf r (changes name t₀ t' ws), ev, legs, exits, fee⟩ s' := by
   have keys : (changes name t₀ t' ws).map (·.1) = ws.map name := by simp [changes, List.map_map, Function.comp_def]
   have wkeys : (writesOf r (changes name t₀ t' ws)).map (·.1) = ws.map name := by
@@ -344,7 +344,7 @@ theorem proved_bytecode_applies {sts : List Stmt} (pf : ∀ x ∈ sts, x.Proves)
         (∀ k ∈ ks, k ∈ ws.map name ∨ k ∈ cs.map name ∧ k ∈ legs.map (·.key)) →
         let e : Exec P := ⟨tx, writesOf r (changes name t₀ o.txn ws), .bytecode proof, legs, exits, fee⟩
         be.bytecode (statementOf s e) proof = true → legAll be tx s.slot (putAll s.accounts e.writes) legs = some l →
-        solvent (adjust s.vault (neg (amounts exits))) = true →
+        solvent (adjust s.vault (neg (amounts (cfg.paid exits)))) = true →
         ∃ s'', Entered cfg be r s name t₀ o.txn ws cs away e s'' := by
   have dis := fun x hx => (callees x hx).discharged' pf
   obtain ⟨s', run, ends⟩ := proved_invoking_refines (states dis) (pf st mem)
@@ -369,7 +369,7 @@ theorem bookRun_applies {runs : List (BookRun H)} {b : BookRun H} (mem : b ∈ r
         (∀ k ∈ ks, k ∈ ws.map name ∨ k ∈ cs.map name ∧ k ∈ legs.map (·.key)) →
         let e : Exec P := ⟨tx, writesOf r (changes name t₀ o.txn ws), .bytecode proof, legs, exits, fee⟩
         be.bytecode (statementOf s e) proof = true → legAll be tx s.slot (putAll s.accounts e.writes) legs = some l →
-        solvent (adjust s.vault (neg (amounts exits))) = true →
+        solvent (adjust s.vault (neg (amounts (cfg.paid exits)))) = true →
         ∃ s'', Entered cfg be r s name t₀ o.txn ws cs away e s'') ∨ SomeBroken runs :=
   (all_proved runs).imp_left fun pf => proved_bytecode_applies pf (List.mem_map_of_mem mem) callees states charged fresh named
 

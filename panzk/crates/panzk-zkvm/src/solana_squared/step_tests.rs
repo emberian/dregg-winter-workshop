@@ -94,23 +94,29 @@ impl Backend<Option<Signature>> for Sigs {
     }
 }
 
-/// The entry `x` as the kernel has it: tokens are of an asset that is not lamports' (Lean `mintAsset`), and no ledger of the book bridges it.
-fn entry_of(x: &Crossing) -> Deposit {
+/// The entry `x` as the kernel has it: tokens are of the asset of their mint (Lean `mintAsset`), which for an entry is in what it carries.
+fn entry_of(x: &Crossing, mint: &Root) -> Deposit {
     let lamports = Deposit::value(x.n, wide(&x.to));
-    if x.is_token() { Deposit { asset: 1 << 63 | x.data[0], kind: x.kind, ..lamports } } else { lamports }
+    match decimals_of(x.kind) {
+        Some(d) => Deposit { asset: l1_asset(mint, d), kind: x.kind, what: *mint, ..lamports },
+        None => lamports,
+    }
 }
 
 /// The book's rules as the kernel's (Lean `BookCfg`): a transaction names the accounts it touches, and a change of
 /// key is done under the book's digest of it.
 fn with_rules<R>(first: u64, deposits: &[Crossing], txs: &[&Transaction], f: impl FnOnce(&Rules<'_>) -> R) -> R {
-    let deposits: Vec<_> = deposits.iter().map(entry_of).collect();
+    with_entries(first, &deposits.iter().map(|x| entry_of(x, &ZERO)).collect::<Vec<_>>(), txs, f)
+}
+
+fn with_entries<R>(first: u64, deposits: &[Deposit], txs: &[&Transaction], f: impl FnOnce(&Rules<'_>) -> R) -> R {
     let touches = |t: &Transaction| t.writes.iter().map(|w| wide(&w.0)).chain(t.legs.iter().map(|g| wide(&g.key))).collect();
     let named: BTreeMap<Digest, Vec<Key>> = txs.iter().map(|t| (wide(&t.digest()), touches(t))).collect();
     f(&Rules {
         bridged: &|a| a == NATIVE,
         asset_of: &|k| Some(asset_of(&narrow(k)?)),
         first,
-        deposits: &deposits,
+        deposits,
         empty: wide(&EMPTY_DATA),
         place: None,
         names: &|tx| named.get(tx).cloned(),
@@ -141,14 +147,21 @@ fn action(t: &Transaction) -> Action<Option<Signature>> {
         writes: t.writes.iter().map(|(k, a)| (wide(k), a.clone())).collect(),
         evidence: Some(Evidence::Builtin(None)),
         legs: t.legs.iter().map(leg).collect(),
-        exits: t.exits.iter().map(|e| (NATIVE, e.n)).collect(),
+        exits: t.exits.iter().map(|e| (decimals_of(e.kind).map_or(NATIVE, |d| l1_asset(&e.data, d)), e.n)).collect(),
         fee: t.fee,
     })
 }
 
 /// Run `acts` through the kernel and compare every account and counter with `l`.
 fn agrees(from: &Ledger, l: &Ledger, deposits: &[Crossing], txs: &[&Transaction], acts: &[Action<Option<Signature>>]) {
-    let s = with_rules(from.inbox, deposits, txs, |cfg| kernel_of(from).apply_all(cfg, &Sigs, acts)).unwrap();
+    agrees_on(from, l, &deposits.iter().map(|x| entry_of(x, &ZERO)).collect::<Vec<_>>(), &[], txs, acts);
+}
+
+/// The same with the entries as the kernel has them, and `known` registered beside the keys.
+fn agrees_on(from: &Ledger, l: &Ledger, deposits: &[Deposit], known: &[Digest], txs: &[&Transaction], acts: &[Action<Option<Signature>>]) {
+    let mut s = kernel_of(from);
+    known.iter().for_each(|k| s.registry.put(k, [1; 32]).unwrap());
+    let s = with_entries(from.inbox, deposits, txs, |cfg| s.apply_all(cfg, &Sigs, acts)).unwrap();
     assert!(s.accounts.iter().eq(kernel_of(l).accounts.iter()), "the kernel leaves the same accounts");
     assert_eq!((s.vault, s.fees, s.inbox, s.slot), (vec![(NATIVE, l.vault as i128)], l.fees, l.inbox, l.slot));
 }
@@ -772,14 +785,14 @@ fn taking_the_last_entry_never_wraps_the_inbox() {
     l.inbox = u64::MAX - 1;
     let (to, back, mint) = ([1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]);
     let mut b = Batch::new(INST, &l);
-    b.tokens_back(to, u64::MAX, back, mint, 6).unwrap();
+    assert!(!b.tokens(to, u64::MAX, back, mint, 6).unwrap());
     let e = b.run().unwrap();
     assert_eq!(crate::sem_vm::SemTileCounts::of(&e).activations[18], 1);
     let data = b.published();
     l.replay(&data).unwrap();
     assert_eq!(l.inbox, u64::MAX);
     assert_eq!(l.root(), e.statement.settled_root);
-    assert!(b.tokens_back(to, 1, back, mint, 6).is_err());
+    assert!(b.tokens(to, 1, back, mint, 6).is_err());
     assert!(b.bounce(to, 1, back, mint).is_err());
     assert!(b.deposit(to, 1).is_err());
     assert!(b.arrive(to, 1, back, mint).is_err());
@@ -803,7 +816,7 @@ fn an_entry_of_tokens_goes_back_whole() {
     let sent = [(r(1), 5, 6), (r(50), 0, 0), (r(4_000), u64::MAX, 255), (taken, LIMIT, 9)];
     let mut b = Batch::new(INST, &l);
     b.deposit(r(1), 9).unwrap();
-    sent.iter().for_each(|&(to, n, decimals)| b.tokens_back(to, n, back, mint, decimals).unwrap());
+    sent.iter().for_each(|&(to, n, decimals)| assert!(!b.tokens(to, n, back, mint, decimals).unwrap()));
     b.deposit(r(1), 11).unwrap();
 
     let e = b.run().unwrap();
@@ -819,16 +832,18 @@ fn an_entry_of_tokens_goes_back_whole() {
     assert_eq!((b.ledger().vault, b.ledger().inbox), (plain.ledger().vault, l.inbox + 6));
 
     // The kernel does the same, and so does whoever goes on by the published data.
-    let refunds = b.deposits[1..5].iter().map(|x| Action::Refund(entry_of(x)));
+    let entries: Vec<_> = b.deposits.iter().map(|x| entry_of(x, &mint)).collect();
+    let refunds = entries[1..5].iter().map(|d| Action::Refund(d.clone()));
     let acts: Vec<_> = std::iter::once(Action::Deposit).chain(refunds).chain([Action::Deposit]).collect();
-    agrees(&l, b.ledger(), &b.deposits, &[], &acts);
+    agrees_on(&l, b.ledger(), &entries, &[], &[], &acts);
     let mut next = l.clone();
     next.replay(&b.published()).unwrap();
     assert_eq!(next.root(), b.ledger().root());
     // The program that runs a batch on L1 has no such item, and says so before it is asked.
     assert!(b.l1_items(4).is_none());
 
-    // The book itself: a kind that is no tokens', or with more than the decimals beside it, is no item. Another amount, mint or address is another batch.
+    // The book itself: a kind that is no tokens', or with more than the decimals beside it, is no item. Another amount, or another address to have
+    // it back, is another batch. Another mint, other decimals or another recipient is none: the item shows what the ledger has there, which is why the tokens go back.
     let at = item_at(&b, 18);
     let with = |i: usize, w: u64| {
         let mut b = b.clone();
@@ -836,9 +851,12 @@ fn an_entry_of_tokens_goes_back_whole() {
         b.run()
     };
     for kind in [0, 1, 2, 3, 4, 6, 5 | 1 << 16, 5 | 1 << 40, 0x104] {
-        assert!(matches!(with(13, kind), Err(StepError::Refused)), "{kind:#x}");
+        assert!(matches!(with(33, kind), Err(StepError::Refused)), "{kind:#x}");
     }
-    for (i, x) in [(0, 1), (3, 1), (4, 1), (7, 1), (8, 1), (11, 1), (12, 1), (13, 1 << 8)] {
+    for (i, x) in [(0, 1), (28, 1), (33, 1 << 8)] {
+        assert!(matches!(with(i, b.tape[at + i] ^ x), Err(StepError::Refused)), "word {i}");
+    }
+    for (i, x) in [(24, 1), (27, 1), (32, 1)] {
         assert_ne!(with(i, b.tape[at + i] ^ x).unwrap().statement.outs, e.statement.outs, "word {i}");
     }
 
@@ -852,10 +870,10 @@ fn an_entry_of_tokens_goes_back_whole() {
     }
 }
 
-/// A transaction pays in lamports, so none of its exits says that it is tokens, whatever evidence it has: L1 would pay it out of what others brought. The kernel here refuses it, and
-/// so does the book, on a tape that has everything else (Lean `Step.exit`, `plain`; `tokens_go_back`).
+/// An exit that says that it is tokens pays tokens (`send`), and only of a mint that is registered here: evidence of a transaction that moved lamports does not make one, whose recipient L1
+/// would pay from what others brought. The kernel here refuses it, and so does the book, on a tape that has everything else (Lean `Step.exit`, `plain`; `Step.send`, `known`).
 #[test]
-fn a_transaction_pays_no_tokens() {
+fn lamports_do_not_leave_as_tokens() {
     let l = ledger();
     let paid = |lamports| Account::Svm { lamports, token: None, data: wide(&EMPTY_DATA) };
     let t = |kind| Transaction { salt: r(77), writes: vec![(r(40), paid(800))], legs: vec![], exits: vec![Crossing { to: r(900), n: 200, kind, data: r(5) }], fee: 0 };
@@ -876,6 +894,106 @@ fn a_transaction_pays_no_tokens() {
         let mut b = Batch::new(INST, &l);
         b.deposit(r(40), 1_000).unwrap();
         assert!(matches!(b.transaction(&t(kind)), Err(StepError::Shape(_))), "{kind:#x}");
+    }
+}
+
+/// Tokens of a registered mint stay with the account of a key, move between accounts by signed legs, and leave as tokens of the mint. In between the ledger has as many as came, and nobody can
+/// send more than an account gave up, nor any of a mint that is not registered. The kernel, the published data and one proof agree (Lean `Step.bring`, `Step.send`, `Reserve.tokens_covered`).
+#[test]
+fn tokens_of_a_registered_mint_stay_move_and_leave() {
+    const MINT: Root = [70, 7, 8, 9];
+    const OTHER: Root = [71, 7, 8, 9];
+    let (back, usdc) = (r(41), l1_asset(&MINT, 6));
+    assert!(is_l1_asset(usdc) && !is_l1_asset(usd()) && usdc != l1_asset(&MINT, 9));
+    let mut l = ledger();
+    // Lamports first: a port that never had any has no room (Lean `roomW`).
+    let mut b = Batch::new(INST, &l);
+    b.register_bridge(MINT, 6).unwrap();
+    // Once: the id of its asset is then no other's, and no key and no mint of this ledger is what is registered.
+    assert_eq!(b.register_bridge(MINT, 6), Err(StepError::Place));
+    assert!(b.ledger().is_bridged(&MINT, 6) && !b.ledger().is_bridged(&MINT, 9) && !b.ledger().is_registered(&bridge_entry(&MINT, 6)));
+    assert!(!b.tokens(r(1), 5, back, MINT, 6).unwrap());
+    [1, 2].into_iter().for_each(|n| b.deposit(r(n), 1_000).unwrap());
+    b.run().unwrap();
+    l = b.ledger().clone();
+
+    let has = |b: &Batch, k: u64| crate::solana_squared::net(&b.ledger().get(&r(k)).unwrap().as_vk().unwrap().port, usdc);
+    let mut b = Batch::new(INST, &l);
+    assert!(b.tokens(r(1), 500, back, MINT, 6).unwrap());
+    // Not with other decimals, nor of another mint, nor for a wallet, nor past what a record holds, which go back.
+    for (to, n, mint, d) in [(r(1), 7, MINT, 9), (r(1), 7, OTHER, 6), (r(50), 7, MINT, 6), (r(6), 7, MINT, 6), (r(1), LIMIT - 500, MINT, 6), (r(1), LIMIT, MINT, 6), (r(1), u64::MAX, MINT, 6)] {
+        assert!(!b.tokens(to, n, back, mint, d).unwrap());
+    }
+    assert_eq!((has(&b, 1), b.exits.len(), b.ledger().vault), (500, 7, l.vault));
+    let took = b.deposits.clone();
+
+    // 200 go to the second account and 120 of those leave.
+    let moves = |lamports, amount| Moves { lamports, asset: usdc, amount };
+    let send = |b: &Batch, salt: u64, n: u64, legs: &[(u64, u8, Moves)], mint: Root| {
+        let exits = vec![Crossing::token_back(r(900), n, 6, mint)];
+        let legs: Vec<_> = legs.iter().map(|(k, o, m)| (*o, (r(*k), r(100), *m))).collect();
+        let plain: Vec<_> = legs.iter().map(|g| g.1).collect();
+        let legs = (0..legs.len()).map(|i| signed(b, legs[i].0, r(salt), &exits, &plain, i)).collect();
+        Transaction { salt: r(salt), legs, exits, ..Transaction::default() }
+    };
+    let t = send(&b, 500, 120, &[(1, 0, moves(0, -200)), (2, 1, moves(0, 80))], MINT);
+    b.transaction(&t).unwrap();
+    assert_eq!((has(&b, 1), has(&b, 2), b.ledger().vault), (300, 80, l.vault));
+    assert_eq!(b.exits.last(), Some(&Crossing { to: r(900), n: 120, kind: wire::token_kind(6), data: MINT }));
+    let e = b.run().unwrap();
+    assert_eq!(e.statement.settled_root, b.ledger().root());
+    assert!(b.claims.is_empty());
+    let mut next = l.clone();
+    next.replay(&b.published()).unwrap();
+    assert_eq!((next.root(), next.vault), (b.ledger().root(), l.vault));
+
+    // The kernel takes the same entries and gives the same back, and holds what came less what left.
+    let mints = [MINT, MINT, OTHER, MINT, MINT, MINT, MINT, MINT];
+    let entries: Vec<_> = took.iter().zip(&mints).map(|(x, m)| entry_of(x, m)).collect();
+    let acts: Vec<_> = std::iter::once(Action::Deposit).chain(entries[1..].iter().map(|d| Action::Refund(d.clone()))).chain([action(&t)]).collect();
+    agrees_on(&l, b.ledger(), &entries, &[bridge_digest(&MINT, 6)], &[&t], &acts);
+    // It credits what the book credits, and has no choice in it.
+    let mut s = kernel_of(&l);
+    s.registry.put(&bridge_digest(&MINT, 6), [1; 32]).unwrap();
+    with_entries(l.inbox, &entries, &[], |cfg| assert!(s.apply(cfg, &Sigs, &Action::Refund(entries[0].clone())).is_err()));
+
+    // More than the accounts gave up, a mint that is not registered, tokens from an account that has none: not by the engine, nor by the book on a tape that says so.
+    let refused = |f: &dyn Fn(&mut Batch) -> Result<(), StepError>| {
+        let mut b = Batch::new(INST, &l);
+        b.tokens(r(1), 500, back, MINT, 6).unwrap();
+        f(&mut b).is_err() || b.run().is_err()
+    };
+    assert!(!refused(&|b| b.transaction(&send(b, 501, 200, &[(1, 0, moves(0, -200))], MINT))));
+    assert!(refused(&|b| b.transaction(&send(b, 501, 201, &[(1, 0, moves(0, -200))], MINT))));
+    assert!(refused(&|b| b.lay(&send(b, 501, 200, &[(1, 0, moves(0, -200))], OTHER), false)));
+    assert!(refused(&|b| b.lay(&send(b, 501, 200, &[(1, 0, moves(-200, 0))], MINT), false)));
+    assert!(refused(&|b| b.transaction(&send(b, 501, 501, &[(1, 0, moves(0, -501))], MINT))));
+    // An entry that stays cannot be given back: the item that gives it back is refused where the record and the entry shown have room, and where the item says that one of them is not there.
+    let lie = |known: u64, there: u64| {
+        let mut b = Batch::new(INST, &l);
+        b.tokens(r(1), 500, back, MINT, 9).unwrap();
+        let at = item_at(&b, 18);
+        b.tape[at + 33] = wire::token_kind(6);
+        b.way(l.registry.way(&l1_key(usdc)));
+        // Its pointer goes where the other's was.
+        b.refs.pop();
+        b.tape[at + 35] = b.tape.pop().unwrap();
+        b.tape.splice(at + 36..at + 40, bridge_entry(&MINT, 6));
+        b.tape[at + 40..at + 42].copy_from_slice(&[there, known]);
+        b.run().map(drop)
+    };
+    for (known, there) in [(1, 1), (0, 1), (1, 0), (0, 0)] {
+        assert_eq!(lie(known, there), Err(StepError::Refused), "{known} {there}");
+    }
+
+    // One proof, whose statement has the tokens that came and those that left.
+    let (pre, dep, ex) = (l.root(), b.deposits.clone(), b.exits.clone());
+    let (z, _) = b.prove(BinZkProfile::Everyday80, [5; 32]).unwrap();
+    let ok = |dep: &[Crossing], ex: &[Crossing]| verify_batch_zk(&INST, &pre, dep, ex, BinZkProfile::Everyday80, &z).is_ok();
+    assert!(ok(&dep, &ex));
+    let last = ex.len() - 1;
+    for x in [Crossing { n: 121, ..ex[last] }, Crossing { data: OTHER, ..ex[last] }, Crossing { to: r(901), ..ex[last] }, Crossing { kind: wire::token_kind(5), ..ex[last] }] {
+        assert!(!ok(&dep, &[&ex[..last], &[x]].concat()), "{x:?}");
     }
 }
 

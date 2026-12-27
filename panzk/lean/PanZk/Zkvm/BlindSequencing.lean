@@ -448,9 +448,9 @@ theorem opened_batch_of_paid : ∀ (l : List (Action P × Option (Action P))) {s
   intro l s s₁ h
   simp only [blindBatch, h, Option.map_some, openedBatch, all l h]
 
-/-- Of every asset, a blind batch changes what the ledger holds by what the vault took in and paid out. -/
+/-- Of every asset that the vault counts, a blind batch changes what the ledger holds by what the vault took in and paid out. -/
 theorem blind_batch_conserves {s s' : L2State} {fees : List (Action P)} {os : List (Option (Action P))}
-    (h : blindBatch cfg be s fees os = some s') (a : Asset) :
+    (h : blindBatch cfg be s fees os = some s') (a : Asset) (k : cfg.counted a = true) :
     supply s' a - supply s a = net s'.vault a - net s.vault a := by
   cases hf : applyAll cfg be s fees with
   | none => simp only [blindBatch, hf, Option.map_none] at h; cases h

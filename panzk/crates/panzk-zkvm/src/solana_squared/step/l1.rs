@@ -21,7 +21,7 @@ use dsig_solana_wire::semvm::key::{self, Event, Form, Opening, make};
 use super::fold::shape_files_of;
 use crate::transparent_child::TransparentChild;
 use super::super::Account;
-use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, asset_of, step_book, tx_of};
+use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, asset_of, l1_asset, step_book, tx_of};
 use crate::sem_vm::{ChainOpening, SemBinPcsPolicy, SemExecution, SemVmProgram, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
 
 /// The opening of a proof for L1: its target, and its shape.
@@ -73,8 +73,10 @@ pub struct Room {
     /// Accounts that come down, and calls or accounts given back.
     pub arrivals: usize,
     pub bounces: usize,
-    /// Entries of tokens, which go back.
+    /// Entries of tokens that go back, ones that stay, and exits of tokens, which are in the transactions beside the other exits.
     pub tokens: usize,
+    pub brings: usize,
+    pub sends: usize,
     /// Calls that run. In a room without transactions they have the exits and the writes between them, else one write each.
     pub calls: usize,
     pub registers: usize,
@@ -92,7 +94,7 @@ pub struct Room {
     pub upgrades: usize,
 }
 
-const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, shared: 0, arrivals: 0, bounces: 0, tokens: 0, calls: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
+const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, shared: 0, arrivals: 0, bounces: 0, tokens: 0, brings: 0, sends: 0, calls: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
 
 /// The rooms with programs beside the crate, the smallest first. `large` is the largest whose tables are no longer than `2^13` lanes,
 /// and `huge` the largest at `2^15`: a hundred transactions of 127 signed legs between them.
@@ -108,13 +110,13 @@ pub const ROOMS: [(&str, Room); 7] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
-    ("open", Room { ticks: 4, deposits: 8, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, registers: 8, creates: 8, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
+    ("open", Room { ticks: 4, deposits: 8, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, brings: 4, sends: 4, registers: 8, creates: 8, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("claims", Room {
-        ticks: 4, deposits: 4, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
+        ticks: 4, deposits: 4, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, brings: 4, sends: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
         floors: 2, upgrades: 2,
     }),
     ("span", Room { ticks: 16, deposits: 16, transactions: 1_000, legs: 1_023, exits: 128, ..NONE }),
-    ("queue", Room { deposits: 2, credits: 8, shared: 2, arrivals: 2, bounces: 8, tokens: 2, calls: 8, exits: 16, writes: 32, ..NONE }),
+    ("queue", Room { deposits: 2, credits: 8, shared: 2, arrivals: 2, bounces: 8, tokens: 2, brings: 2, calls: 8, exits: 16, writes: 32, ..NONE }),
 ];
 
 /// What the keys of a room are made of.
@@ -159,6 +161,11 @@ impl Programs {
 /// The same pair as ClosedWorld.Ends.sharingTooth, sharing digit zero alone.
 pub(super) const SHARING: (Root, Root) = ([1231, 0, 0, 0], [37303, 0, 0, 0]);
 
+/// The step book's regions of a digit that keys share and of a tree with one leaf (Lean `rNest`, `rLone`).
+pub(super) const NEST: usize = 22;
+#[cfg(test)]
+pub(super) const LONE: usize = 23;
+
 /// Both books use the same tree regions. The sizing batch splits one digit on the first deposit
 /// and follows the nested paths on subsequent accesses. Allow all these paths to go the full
 /// eight digits. Each extra digit repeats treeProg, nestProg and the 32-level climb, plus loneProg
@@ -177,8 +184,8 @@ pub(super) fn counts_with_splits(exec: &SemExecution, shared: usize) -> Result<S
     };
     let (empty, split) = (measure(false, false)?, measure(true, false)?);
     let (single, nested) = (measure(false, true)?, measure(true, true)?);
-    // Each activation of rNest in the fixture is one shared digit. Only the first is a split.
-    let updates = room.activations[20].checked_sub(1).ok_or(StepError::Shape("no nested path in the sizing batch"))?;
+    // Each activation of NEST in the fixture is one shared digit. Only the first is a split.
+    let updates = room.activations[NEST].checked_sub(1).ok_or(StepError::Shape("no nested path in the sizing batch"))?;
     let extra = |a: usize, b: usize, c: usize, d: usize| (TREES - 2) * ((b - a) + updates * (d - c));
     for i in 0..empty.activations.len() {
         room.activations[i] += extra(empty.activations[i], split.activations[i], single.activations[i], nested.activations[i]);
@@ -214,7 +221,10 @@ impl Room {
         let mints: Vec<Root> = (0..self.mints).map(mint).collect();
         let (one, other) = SHARING;
         let accounts = (0..most).map(|i| (who(i), account(&keys.vk(), &ZERO))).chain((self.shared > 0).then(|| (one, account(&keys.vk(), &ZERO))));
-        let ledger = Ledger::genesis_with(accounts.collect(), &[], &mints)?;
+        // The mint above whose tokens stay here.
+        let l1_mint: Root = [6; 4];
+        let bridged: &[(Root, u8)] = if self.brings > 0 { &[(l1_mint, 6)] } else { &[] };
+        let ledger = Ledger::genesis_of(accounts.collect(), &[], &mints, bridged)?;
         let mut b = Batch::new([1; 4], &ledger);
         (0..self.ticks).for_each(|_| b.tick());
         (0..self.deposits).try_for_each(|_| b.deposit(who(0), self.exits as u64))?;
@@ -223,7 +233,8 @@ impl Room {
         (0..self.credits + self.shared).try_for_each(|_| b.deposit(to, 1))?;
         (0..self.arrivals as u64).try_for_each(|i| b.arrive([1 << 24 | i, 0, 0, 0], 1, ZERO, [5; 4]))?;
         (0..self.bounces).try_for_each(|_| b.send_back([1 << 24, 0, 0, 0], 1, ZERO, [5; 4]))?;
-        (0..self.tokens).try_for_each(|_| b.tokens_back(who(0), 1, ZERO, [5; 4], 6))?;
+        (0..self.tokens).try_for_each(|_| b.tokens(who(0), 1, ZERO, [5; 4], 6).map(|stays| assert!(!stays)))?;
+        (0..self.brings).try_for_each(|_| b.tokens(who(0), self.sends.max(1) as u64, ZERO, l1_mint, 6).map(|stays| assert!(stays)))?;
         for i in 0..self.calls {
             let alone = self.transactions == 0;
             let (n, exits) = (if alone { self.writes / self.calls } else { 1 }, if alone && i == 0 { self.exits } else { 0 });
@@ -247,7 +258,8 @@ impl Room {
         for t in 0..self.transactions {
             let (n, exits) = if t == 0 { (most, self.exits) } else { (1, 0) };
             let salt = [t as u64, 0, 0, 0];
-            let paid = vec![Crossing::value(who(0), 1); exits];
+            let sent = if t == 0 { self.sends } else { 0 };
+            let paid = [vec![Crossing::value(who(0), 1); exits], vec![Crossing::token_back(who(0), 1, 6, l1_mint); sent]].concat();
             // Accounts of nothing, made in the first.
             let writes: Vec<(Root, Account)> = (0..if t == 0 { self.writes } else { 0 })
                 .map(|i| match i.checked_sub(self.mints) {
@@ -258,7 +270,7 @@ impl Room {
             let tx = tx_of(&salt, &paid, writes.iter().map(|w| w.0).chain((0..n).map(who)));
             let legs = (0..n)
                 .map(|i| {
-                    let (key, moves) = (who(i), Moves::lamports(if i == 0 { -(exits as i64) } else { 0 }));
+                    let (key, moves) = (who(i), if i == 0 { Moves { lamports: -(exits as i64), asset: if sent > 0 { l1_asset(&l1_mint, 6) } else { 0 }, amount: -(sent as i64) } } else { Moves::lamports(0) });
                     let nonce = b.ledger().get(&key).and_then(|a| a.as_vk()).ok_or(StepError::NoAccount)?.nonce;
                     let m = b.leg_digest(&tx, &key, &ZERO, &moves).ok_or(StepError::NoAccount)?;
                     let auth = Auth::Signed(keys.sign(nonce, &m).ok_or(StepError::Shape("more legs than keys"))?);

@@ -3,6 +3,7 @@ import Dreggference.Evm.Weth9AccountKey
 import Dreggference.Evm.Weth9Solana
 import Dreggference.Evm.RecoverAgrees
 import PanZk.Zkvm.CredentialGate
+import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.ShieldedPublicLiquidity
 
 /-!
@@ -1210,10 +1211,9 @@ theorem atomic_exec_sound {cfg : Config} {be : Backend P} {s s' : L2State} {e : 
     | ordered p =>
       rw [he] at ok
       exact .inr (.inr ⟨p, rfl, ok, SolanaSquared.ordered_in_turn (SolanaSquared.exec_clears h).2 empty he⟩)
-  · have c := SolanaSquared.apply_conserves h a
-    have v : net s'.vault a = net s.vault a - net (amounts e.exits) a := by
-      rw [hs]; simp only [SolanaSquared.net_adjust, SolanaSquared.net_neg]; omega
-    omega
+  · rcases PanZk.Zkvm.PrivateL3.supply_moves h a with ⟨_, m⟩ | ⟨_, _, i, _⟩
+    · exact m
+    · rw [hs] at i; exact absurd i (by simp)
   · rw [hs]
     exact ⟨by simpa using fresh, List.mem_cons_self ..⟩
 
@@ -1844,7 +1844,7 @@ theorem atomic_three_substrate_witness (kP p p' : Digest) :
     have : ((Nat.toU256 1000).toNat : Int) = 1000 := by decide +kernel
     rw [this]
     simp [net, K]
-  · have := SolanaSquared.apply_conserves run a
+  · have := SolanaSquared.apply_conserves run a (SolanaSquared.counted_of rfl)
     simp only [s, s', ledger, ledger'] at this ⊢
     omega
 

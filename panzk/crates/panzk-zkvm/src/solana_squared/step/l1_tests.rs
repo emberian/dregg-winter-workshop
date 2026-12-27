@@ -23,7 +23,7 @@ fn batch_of(n: u64, every: bool) -> Batch {
         // To a free address, and to one whose place `A` has; tokens; a key, and an account under it.
         b.deposit([77, 0, 0, 0], 1).unwrap();
         b.deposit([1, 9, 9, 9], 2).unwrap();
-        b.tokens_back(A, 3, B, [4; 4], 9).unwrap();
+        assert!(!b.tokens(A, 3, B, [4; 4], 9).unwrap());
         b.register([5, 5, 5, 5]).unwrap();
         b.create([5; 4], None, ZERO, 0).unwrap();
     }

@@ -48,7 +48,7 @@ def transferOf (n : Nat) : Option (Key × Key) := (places.flatMap fun x => (plac
 def cfg : Config where
   bridged a := a == native
   assetOf _ := 7#64
-  deposits := [⟨native, 2, home 0, none, none⟩, ⟨native, 2, first 0, none, none⟩, ⟨native, 1, home 1, none, none⟩]
+  deposits := [⟨native, 2, home 0, none, none, none⟩, ⟨native, 2, first 0, none, none, none⟩, ⟨native, 1, home 1, none, none, none⟩]
   empty := 0#400
   home := made
   names tx := if tx.toNat < 200 then (transferOf (tx.toNat / 10)).map fun (x, y) => [x, y] else some ((places[tx.toNat % 10]?).toList)

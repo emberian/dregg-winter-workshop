@@ -209,7 +209,7 @@ theorem stalled_peer_leaves {P : Type} {cfg : Config} {be : Backend P} (M : Boun
     (at_ : SolanaSquared.get k s.accounts = some (.vk v)) (names : cfg.names tx = some [k]) (fresh : s.done.contains tx = false)
     (proved : be.leg v.vk (v.states tx s.slot ⟨k, com, ds, prf, 0⟩) prf = true)
     (port : v.port = [(M.asset, (M.escrow - a.paid : Int))])
-    (vault : SolanaSquared.solvent (SolanaSquared.adjust s.vault (SolanaSquared.neg (SolanaSquared.amounts [(M.asset, (M.valueOf o).toNat)]))) = true) :
+    (vault : SolanaSquared.solvent (SolanaSquared.adjust s.vault (SolanaSquared.neg (SolanaSquared.amounts (cfg.paid [(M.asset, (M.valueOf o).toNat)])))) = true) :
     ∃ s' w, SolanaSquared.apply cfg be s (.exec ⟨tx, [], ev, [⟨k, com, ds, prf, 0⟩], [(M.asset, (M.valueOf o).toNat)], 0⟩) = some s' ∧
       SolanaSquared.get k s'.accounts = some (.vk w) ∧ w.port = [(M.asset, (M.escrow - a'.paid : Int))] ∧ w.commitment = com := by
   have exact_ := (boundedPeerExit_signed_delta_exact M paid).1

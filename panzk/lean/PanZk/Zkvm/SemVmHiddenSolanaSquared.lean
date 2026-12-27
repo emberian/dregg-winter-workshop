@@ -82,7 +82,7 @@ def BatchExecution {P : Type} (H : Comp) (Q : Asked) (cfg : Config) (be : Backen
     ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧
       Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧ rootOf H s' = post ∧
       s'.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧
-      acts.flatMap exitsOf = es.map fun e => e.pays
+      acts.flatMap exitsOf = es.map fun e => e.pays H
 
 theorem BookStep.cursor {H : Comp} {Q : Asked} {pre inst post : Dg} {x : Left}
     (h : BookStep H Q pre inst post x) (nb : ¬ Broken H Q) {s t : L2State}
@@ -234,7 +234,7 @@ theorem hiding_settles_with_claims {P : Type} [Nonempty P] {cfg : Config} {be : 
     ∀ s, Good s → StateIn turbo D s → RootIn turbo D s → rootOf turbo s = pre → NextDeposits turbo D cfg s.inbox ds →
     (∃ x acts t, BookStep turbo D pre inst post x ∧ x.claims = bundle.map (Discharge.claim turbo inst) ∧
       x.deposits = ds ∧ x.exits = es ∧ applyAll cfg be s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays) ∨
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays turbo) ∨
     Broken turbo D ∨ Few S Q cs (totalBound R G T rows) bank A := by
   intro T D bc sigs ok hb hc hd he s g w ri e nd
   by_cases few : Few S Q cs (totalBound R G T rows) bank A

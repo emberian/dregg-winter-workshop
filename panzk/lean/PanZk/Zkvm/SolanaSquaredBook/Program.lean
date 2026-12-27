@@ -20,8 +20,9 @@ a new one. No address is ever in another's way (`Places`). An entry may be a **c
 message whose signers signed it above. `call` takes one: its lamports go to the account that pays for the message, and the next thing
 to end is that message's transaction, whose evidence says `posted` where another's has signatures. `bounce` gives one back instead, and claims that its message does not run (`stuckOf`). A batch
 that takes a call in has done one or the other. Or it may be an **account** of a Solana program, with its data: `arrive` puts it at its address, or
-`bounce` gives it back. An entry of **tokens** goes back whole (`tokens`): lamports are the one asset of the layer above that the book keeps, and nothing of the
-ledger is asked, so no such entry is ever in the way.
+`bounce` gives it back. An entry of **tokens** of a mint that is registered here is added to the balance of a key's account (`bring`), as an asset that no mint of the ledger can
+have (`fromL1`), and a transaction may send as many out again (`send`). It goes back whole (`tokens`) where the mint is not registered, or where the address has no account with room for it: the
+item shows which, so whoever makes the batch does not choose.
 
 **What it leaves as claims**: a claim is a digest of a statement somebody else must check (`Meaning`, in `Sound`):
 accepted evidence for writes, the present key's consent to a change of key, that a key refines a floor, and a leg whose proof
@@ -283,6 +284,13 @@ structure IsIn (key y r : Dg) : Prop where
   hashed : ChainIn H Q Dg.zero [key, y]
   put : ∃ r', Put H Q (slotOf key) (chain H [key, y]) (chain H [key, y]) r r'
 
+/-- `n` tokens of the entry `e`, whose asset is `a`, do not stay with `k`: the registry has another entry of the asset or none, or nobody at `k` has room for them. -/
+def NoRoom (acc reg k e : Dg) (a n : Word) : Prop :=
+  ∃ (y x m fl cm pt r r' : Dg) (known there : Bool), ChainIn H Q Dg.zero [l1Key a, y] ∧
+    Put H Q (slotOf (l1Key a)) (if known then chain H [l1Key a, y] else Dg.zero) (chain H [l1Key a, y]) reg r ∧ ChainIn H Q Dg.zero [k, x, m, fl, cm, pt] ∧
+    Put H Q (slotOf k) (if there then chain H [k, x, m, fl, cm, pt] else Dg.zero) (chain H [k, x, m, fl, cm, pt]) acc r' ∧
+    ¬ (y = e ∧ known = true ∧ there = true ∧ (m.a = tagPlain ∨ m.a = tagFloor) ∧ roomW pt a n = true)
+
 /-- The blocks of the root of `c`: the trees and counters, then the registry, then what L1 holds. -/
 def accBlocks (c : Cx) : List Dg := [c.acc, c.done, ⟨c.fees, c.inbox, 0#64, 0#64⟩]
 def topBlocks (c : Cx) : List Dg := [chain H (accBlocks c), c.reg, ⟨c.vault, c.slot, c.bond, 0#64⟩]
@@ -307,7 +315,7 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       (put : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x' m')) c.acc acc')
       (hw : ChainIn H Q Dg.zero [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')])
       (ha : ChainIn H Q Dg.zero (assetOfL k)) (hn : Q c.nm k)
-      (minted : m'.a = 3#64 → m'.c = (mintOf H k).a ∧ IsIn H Q (idKey (mintOf H k).a) (mintOf H k) c.reg)
+      (minted : m'.a = 3#64 → (m'.c = (mintOf H k).a ∧ fromL1 m'.c = false) ∧ IsIn H Q (idKey (mintOf H k).a) (mintOf H k) c.reg)
       (he : ChainIn H Q c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
         chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]]) :
       Step 7 c {}
@@ -331,7 +339,7 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
         { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
                  ev := chainFrom H c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)] }
   /-- More than a payment only beside evidence, which says what the message asks for; and nothing else gives an entry back. It is paid in lamports, so it is never
-  of the kind that is paid in tokens. -/
+  of the kind that is paid in tokens: `send` is for those. -/
   | exit (c : Cx) (x : Crossing) (rest : Dg) (opened : c.op ≠ 0#64) (amount : x.n.toNat < lim) (small : Small (c.fn + x.n))
       (held : (c.vault - x.n).toNat < lim) (told : x.kind = kValue ∨ c.wr = 1#64) (own : x.kind ≠ kBack) (plain : x.kind &&& 0xff#64 ≠ kToken)
       (hp : Q ⟨8#64, x.n, x.kind, 0#64⟩ rest ∧ Q x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest) ∧
@@ -394,12 +402,30 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
         (chain H (solRec k what ⟨1#64, l + n, 0#64, 0#64⟩)) c.acc acc') (hd : Q back what) :
       Step 13 c { deposits := [⟨k, n, kAccount, carried H back what⟩], acts := 1 }
         { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
-  /-- An entry of tokens goes back whole: the book keeps no asset of the layer above but lamports. `kind` is `kToken` with the mint's decimals in its second byte, and
-  `mint` the mint's address. -/
+  /-- An entry of tokens goes back whole, where it cannot stay. `kind` is `kToken` with the mint's decimals in its second byte, and `mint` the mint's address. -/
   | tokens (c : Cx) (k back mint : Dg) (n kind : Word) (token : kind &&& 0xff#64 = kToken) (low : kind.toNat < 2 ^ 16) (idle : c.op = 0#64)
-      (room : c.inbox + 1#64 ≠ 0#64) (hd : Q back mint) :
+      (room : c.inbox + 1#64 ≠ 0#64) (hd : Q back mint) (hb : ChainIn H Q Dg.zero (bridgeOfL mint kind))
+      (why : NoRoom H Q c.acc c.reg k (bridgeOf H mint kind) (mintAsset H kind mint) n) :
       Step 18 c { deposits := [⟨k, n, kind, carried H back mint⟩], exits := [⟨back, n, kind, mint⟩], acts := 1 }
         { c with inbox := c.inbox + 1#64 }
+  /-- An entry of tokens of a registered mint is added to the balance of a key's account, which has lamports, or had, and no other asset. -/
+  | bring (c : Cx) (k vk m fl cm pt pt' acc' back mint : Dg) (n kind : Word) (token : kind &&& 0xff#64 = kToken) (low : kind.toNat < 2 ^ 16) (idle : c.op = 0#64)
+      (room : c.inbox + 1#64 ≠ 0#64) (tag : m.a = tagPlain ∨ m.a = tagFloor) (amount : n.toNat < lim) (used : pt.a ≠ 0#64)
+      (paid : PortAdd pt 0#64 (mintAsset H kind mint) n pt') (hb : ChainIn H Q Dg.zero (bridgeOfL mint kind))
+      (known : IsIn H Q (l1Key (mintAsset H kind mint)) (bridgeOf H mint kind) c.reg)
+      (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt]) (new : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt'])
+      (put : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk, m, fl, cm, pt']) c.acc acc') (hd : Q back mint) :
+      Step 19 c { deposits := [⟨k, n, kind, carried H back mint⟩], acts := 1 } { c with acc := acc', inbox := c.inbox + 1#64 }
+  /-- Tokens of a registered mint leave with a transaction, whose accounts gave up as many (`flow`). The vault's lamports are as they were. -/
+  | send (c : Cx) (x : Crossing) (rest : Dg) (fa' fv' : Word) (opened : c.op ≠ 0#64) (amount : x.n.toNat < lim) (token : x.kind &&& 0xff#64 = kToken)
+      (low : x.kind.toNat < 2 ^ 16) (flow : FlowAdd c.fa c.fv (mintAsset H x.kind x.data) x.n fa' fv') (hb : ChainIn H Q Dg.zero (bridgeOfL x.data x.kind))
+      (known : IsIn H Q (l1Key (mintAsset H x.kind x.data)) (bridgeOf H x.data x.kind) c.reg)
+      (hp : Q ⟨8#64, x.n, x.kind, 0#64⟩ rest ∧ Q x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest) ∧
+        Q x.to (H x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest)))
+      (owes : c.pay = H x.to (H x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest)))
+      (he : ChainIn H Q c.ev [⟨20#64, x.n, x.kind, mintAsset H x.kind x.data⟩, x.to, x.data]) :
+      Step 20 c { exits := [x] }
+        { c with fa := fa', fv := fv', pay := rest, ev := chainFrom H c.ev [⟨20#64, x.n, x.kind, mintAsset H x.kind x.data⟩, x.to, x.data] }
   /-- An account of a key, at the address of what it is made of (`homeOf`). `l` lamports are there already, or nothing is. -/
   | create (c : Cx) (k vk fl cm acc' : Dg) (floored there : Bool) (number l : Word) (idle : c.op = 0#64) (some_ : vk ≠ Dg.zero)
       (plain : floored = false → fl = Dg.zero) (known : IsIn H Q vk Dg.zero c.reg)
@@ -415,6 +441,10 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
   /-- A mint is registered by its address, so whoever wants the id of another's asset has to find an address with it. -/
   | mint (c : Cx) (k reg' : Dg) (idle : c.op = 0#64) (some_ : (mintOf H k).a ≠ 0#64) (hashed : ChainIn H Q Dg.zero (assetOfL k))
       (put : Enters H Q (idKey (mintOf H k).a) (mintOf H k) c.reg reg') :
+      Step 15 c { acts := 1 } { c with reg := reg' }
+  /-- A mint of the layer above, with its decimals, so that its tokens have a balance here. Whoever is first with an id has it. -/
+  | bridge (c : Cx) (mint reg' : Dg) (kind : Word) (idle : c.op = 0#64) (token : kind &&& 0xff#64 = kToken) (low : kind.toNat < 2 ^ 16)
+      (hashed : ChainIn H Q Dg.zero (bridgeOfL mint kind)) (put : Enters H Q (l1Key (mintAsset H kind mint)) (bridgeOf H mint kind) c.reg reg') :
       Step 15 c { acts := 1 } { c with reg := reg' }
 
 /-- From an item to the end of the tape: what was left, and the last root. -/
@@ -623,10 +653,10 @@ def LeftOf (x : Dg) (q i : Nat) : Prop := x.nat = placeOf H i / 2 ^ (32 * q)
 /-! ## The programs -/
 
 /-- How many regions are items: those from `3` on. -/
-def items : Nat := 16
-def rTree : Nat := 19
-def rNest : Nat := 20
-def rLone : Nat := 21
+def items : Nat := 18
+def rTree : Nat := 21
+def rNest : Nat := 22
+def rLone : Nat := 23
 
 /-- Call the region of the next item, whose tag is the first word of cell `p`; its own cells follow. -/
 def jumpM (p : W .u64) (c : CW) : SemM (W .u64) := do
@@ -785,7 +815,7 @@ def digitM (x : DW) (q : W .u64) : SemM (W .u64) := do
   let t ← shlW y 32
   shrW t 32
 
-/-- `19`: one tree of the 32 levels over a digit. Carried: what is left of the key's place, and what the key has and gets; `arg1` is the digit's number. At `p`: `(siblings, whether
+/-- `21`: one tree of the 32 levels over a digit. Carried: what is left of the key's place, and what the key has and gets; `arg1` is the digit's number. At `p`: `(siblings, whether
 the leaf is more than the key's own)`, `_`; what shows that follows. Returns the roots before and after. -/
 def treeProg : SemM (W .u64) := do
   let p ← arg0W
@@ -808,7 +838,7 @@ def treeProg : SemM (W .u64) := do
   let levels ← constW 32#64
   callW one sib levels (idx :: (u.wires ++ u'.wires))
 
-/-- `20`: a leaf that is more than the key's own: the tree of several, or another key's record, for which the two get a tree. Carried as in `18`. At `p`: `(what shows the tree
+/-- `22`: a leaf that is more than the key's own: the tree of several, or another key's record, for which the two get a tree. Carried as in `21`. At `p`: `(what shows the tree
 of the next digit, how)`; then the other key and the five blocks of its record, or one. The lowest bit of `how` says whether it is another's record, and the next whether that has six blocks. -/
 def nestProg : SemM (W .u64) := do
   let p ← arg0W
@@ -862,7 +892,7 @@ def nestProg : SemM (W .u64) := do
   let ret ← consAllocW a.fromHashPtr c.fromHashPtr
   pure ret.fromConsPtr
 
-/-- `21`: one lane a level of a tree with one leaf `x` at `idx`, all others being `e` (`Lone`). -/
+/-- `23`: one lane a level of a tree with one leaf `x` at `idx`, all others being `e` (`Lone`). -/
 def loneProg : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
@@ -1105,11 +1135,61 @@ def tokenM (m : DW) (zero three : W .u64) : SemM (W .u64) := do
   let neg ← zero -w m.d
   muxW u neg m.d
 
-/-- A mint at `k` is of the asset of its entry `e`, which is registered. -/
+/-- A mint at `k` is of the asset of its entry `e`, which is registered, and which is none of the layer above. -/
 def mintedM (mint : W .mask) (rsib a zero : W .u64) (e reg : DW) : SemM Unit :=
   withGuard mint (do
     requireEqW a e.a
+    let h ← shrW a 48
+    let l ← constW l1Class
+    let is ← h === l
+    let own ← ~w is
+    requireW own
     memberM rsib ⟨zero, e.a, zero, zero⟩ e reg)
+
+/-- `kind` is of tokens. -/
+def tokenKindM (kind : W .u64) : SemM Unit := do
+  let byte ← constW 0xff#64
+  let low ← kind &&w byte
+  let five ← constW 5#64
+  requireEqW low five
+  let top ← constW 0x10000#64
+  requireLtW kind top
+
+/-- The entry of a mint of the layer above and its asset (`bridgeOf`, `mintAsset`). -/
+def bridgeM (mint : DW) (kind zero : W .u64) : SemM (DW × W .u64) := do
+  let tag ← constW 19#64
+  let e ← chainM ⟨zero, zero, zero, zero⟩ [mint, ⟨tag, kind, zero, zero⟩]
+  let bits ← constW 0xffffffffffff#64
+  let l ← e.a &&w bits
+  let l1 ← constW 0x351D000000000000#64
+  let a ← l ||w l1
+  pure (e, a)
+
+/-- Whether two digests are one. -/
+def eqDM (x y : DW) : SemM (W .mask) := do
+  let e₁ ← x.a === y.a
+  let e₂ ← x.b === y.b
+  let e₃ ← x.c === y.c
+  let e₄ ← x.d === y.d
+  let e₅ ← e₁ &&w e₂
+  let e₆ ← e₅ &&w e₃
+  e₆ &&w e₄
+
+/-- `roomW`. -/
+def roomM (pt : DW) (a n : W .u64) : SemM (W .mask) := do
+  let one ← constW 1#64
+  let two ← constW 2#64
+  let k ← constW 0x4000000000000000#64
+  let r₁ ← pt.a === one
+  let r₂ ← pt.a === two
+  let r₃ ← pt.c === a
+  let r₄ ← r₂ &&w r₃
+  let r₅ ← r₁ ||w r₄
+  let s₁ ← n <w k
+  let d ← pt.d +w n
+  let s₂ ← d <w k
+  let s ← s₁ &&w s₂
+  r₅ &&w s
 
 /-- `7`: the key; data and block before; data and block after; `(siblings, whether it was there)`, `(siblings of the mint in
 the registry, _)`. -/
@@ -1555,32 +1635,126 @@ def arriveProg : SemM (W .u64) := do
   let q ← addKW p 8#64
   jumpM q { c with acc, inbox, vault, deposits, acts }
 
-/-- `18`: whom tokens were for; who has them back; the mint; `(amount, kind)`. -/
+/-- `18`: the record at whom tokens were for; who has them back; the mint; `(amount, kind)`, `(siblings of that account, of the mint's entry in the registry)`; the entry that the registry has of the
+asset; `(whether there is an account, whether there is an entry)`, two words of zero. Where there is no account the record is the address and what the program makes of nothing. -/
 def tokensProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
   let zero ← constW 0#64
   let one ← constW 1#64
   let two ← constW 2#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
   requireEqW c.op zero
-  let k ← readD p
-  let p₁ ← addKW p 2#64
+  let (k, x, m, fl, cm, pt) ← readVk p
+  let p₁ ← addKW p 12#64
   let back ← readD p₁
+  let p₂ ← addKW p 14#64
+  let mint ← readD p₂
+  let p₃ ← addKW p 16#64
+  let (n, kind) ← consReadW p₃.toConsPtr
+  let p₄ ← addKW p 17#64
+  let (sib, rsib) ← consReadW p₄.toConsPtr
+  let p₅ ← addKW p 18#64
+  let y ← readD p₅
+  let p₆ ← addKW p 20#64
+  let (was, had) ← consReadW p₆.toConsPtr
+  let there ← bit0W was
+  let known ← bit0W had
+  tokenKindM kind
+  let (e, a) ← bridgeM mint kind zero
+  let key : DW := ⟨zero, a, one, zero⟩
+  let s ← chainM z [key, y]
+  let s₀ ← muxD known s z
+  let _ ← putM rsib key s₀ s c.reg
+  let leaf ← chainM z [k, x, m, fl, cm, pt]
+  let w ← muxD there leaf z
+  let _ ← putM sib k w leaf c.acc
+  let f₁ ← eqDM y e
+  let plain ← constW tagPlain
+  let floor ← constW tagFloor
+  let t₁ ← m.a === plain
+  let t₂ ← m.a === floor
+  let f₂ ← t₁ ||w t₂
+  let f₃ ← roomM pt a n
+  let g₁ ← f₁ &&w known
+  let g₂ ← g₁ &&w there
+  let g₃ ← g₂ &&w f₂
+  let g₄ ← g₃ &&w f₃
+  let no ← ~w g₄
+  requireW no
+  let data ← hashD back mint
+  let (inbox, deposits, acts) ← takeM c k data n kind zero one
+  let exits ← chainM c.exits [back, mint, ⟨two, n, kind, zero⟩]
+  let q ← addKW p 22#64
+  jumpM q { c with inbox, deposits, exits, acts }
+
+/-- `19`: the record; who has the tokens back; the mint; `(amount, kind)`, `(siblings of the account, of the mint's entry in the registry)`. -/
+def bringProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  requireEqW c.op zero
+  let (k, vk, m, fl, cm, pt) ← readVk p
+  let p₁ ← addKW p 12#64
+  let back ← readD p₁
+  let p₂ ← addKW p 14#64
+  let mint ← readD p₂
+  let p₃ ← addKW p 16#64
+  let (n, kind) ← consReadW p₃.toConsPtr
+  let p₄ ← addKW p 17#64
+  let (sib, rsib) ← consReadW p₄.toConsPtr
+  tokenKindM kind
+  let (e, a) ← bridgeM mint kind zero
+  memberM rsib ⟨zero, a, one, zero⟩ e c.reg
+  let _ ← tagM m.a
+  amountM n
+  let used ← neZeroW pt.a
+  requireW used
+  let pt' ← portM pt zero a n zero
+  let head ← chainM z [k, vk, m, fl, cm]
+  let old ← hashD head pt
+  let new ← hashD head pt'
+  let acc ← putM sib k old new c.acc
+  let data ← hashD back mint
+  let (inbox, deposits, acts) ← takeM c k data n kind zero one
+  let q ← addKW p 18#64
+  jumpM q { c with acc, inbox, deposits, acts }
+
+/-- `20`: the recipient, what the transaction owes after this exit, the mint, then `(amount, kind)`, `(siblings of the mint's entry in the registry, _)`. -/
+def sendProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let two ← constW 2#64
+  let ok ← neZeroW c.op
+  requireW ok
+  let to ← readD p
+  let p₁ ← addKW p 2#64
+  let pay ← readD p₁
   let p₂ ← addKW p 4#64
   let mint ← readD p₂
   let p₃ ← addKW p 6#64
   let (n, kind) ← consReadW p₃.toConsPtr
-  let byte ← constW 0xff#64
-  let low ← kind &&w byte
-  let five ← constW 5#64
-  requireEqW low five
-  let top ← constW 0x10000#64
-  requireLtW kind top
-  let data ← hashD back mint
-  let (inbox, deposits, acts) ← takeM c k data n kind zero one
-  let exits ← chainM c.exits [back, mint, ⟨two, n, kind, zero⟩]
+  let p₄ ← addKW p 7#64
+  let (rsib, _) ← consReadW p₄.toConsPtr
+  amountM n
+  tokenKindM kind
+  let (e, a) ← bridgeM mint kind zero
+  let one' ← constW 1#64
+  memberM rsib ⟨zero, a, one', zero⟩ e c.reg
+  let f ← flowM c.fa c.fv a n zero
+  let eight ← constW 8#64
+  let o₁ ← hashD ⟨eight, n, kind, zero⟩ pay
+  let o₂ ← hashD mint o₁
+  let o₃ ← hashD to o₂
+  sameD c.pay o₃
+  let twenty ← constW 20#64
+  let ev ← chainM c.ev [⟨twenty, n, kind, a⟩, to, mint]
+  let exits ← chainM c.exits [to, mint, ⟨two, n, kind, zero⟩]
   let q ← addKW p 8#64
-  jumpM q { c with inbox, deposits, exits, acts }
+  jumpM q { c with ev, exits, pay, fa := f.1, fv := f.2 }
 
 /-- `14`: the key; its floor; its commitment; `(siblings of the place, of the key in the registry)`, `(whether it has a floor, its maker's number)`,
 `(whether lamports are there, how many)`. The address is made here (`homeOf`). -/
@@ -1629,8 +1803,8 @@ def createProg : SemM (W .u64) := do
   let q ← addKW p 10#64
   jumpM q { c with acc, claims, acts }
 
-/-- `15`: a verifier key, or the address of a mint; `(siblings in the registry, whether it is a mint)`. The first word of a key is no zero, and so with the id of an asset, zero
-being lamports'. -/
+/-- `15`: a verifier key, or the address of a mint; `(siblings in the registry, how)`. The lowest bit of `how` says whether it is a mint of the ledger, the next whether it is one of the layer
+above, and from the ninth on it has the kind of that one's tokens. The first word of a key is no zero, and so with the id of an asset, zero being lamports'. -/
 def registerProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -1640,13 +1814,21 @@ def registerProg : SemM (W .u64) := do
   requireEqW c.op zero
   let x ← readD p
   let p₁ ← addKW p 2#64
-  let (sib, kind) ← consReadW p₁.toConsPtr
-  let mint ← bit0W kind
+  let (sib, how) ← consReadW p₁.toConsPtr
+  let mint ← bit0W how
+  let how₁ ← shrW how 1
+  let above ← bit0W how₁
+  let kind ← shrW how 8
+  withGuard above (tokenKindM kind)
   let two ← constW 2#64
   let m ← chainM z [x, ⟨two, zero, zero, zero⟩]
-  let key ← muxD mint ⟨zero, m.a, zero, zero⟩ x
-  let y ← muxD mint m z
-  let first ← muxW mint m.a x.a
+  let (e, a) ← bridgeM x kind zero
+  let key₀ ← muxD above ⟨zero, a, one, zero⟩ x
+  let y₀ ← muxD above e z
+  let first₀ ← muxW above a x.a
+  let key ← muxD mint ⟨zero, m.a, zero, zero⟩ key₀
+  let y ← muxD mint m y₀
+  let first ← muxW mint m.a first₀
   let ok ← neZeroW first
   requireW ok
   let reg ← enterM sib key y c.reg
@@ -1700,17 +1882,19 @@ def registerSrc : SemSrc := SemM.regionC 15 "ssq_register" 1 ncarry registerProg
 def callSrc : SemSrc := SemM.regionC 16 "ssq_call" 1 ncarry callProg
 def bounceSrc : SemSrc := SemM.regionC 17 "ssq_bounce" 1 ncarry bounceProg
 def tokensSrc : SemSrc := SemM.regionC 18 "ssq_tokens" 1 ncarry tokensProg
+def bringSrc : SemSrc := SemM.regionC 19 "ssq_bring" 1 ncarry bringProg
+def sendSrc : SemSrc := SemM.regionC 20 "ssq_send" 1 ncarry sendProg
 def treeSrc : SemSrc := SemM.regionC rTree "ssq_tree" 1 12 treeProg
 def nestSrc : SemSrc := SemM.regionC rNest "ssq_nest" 1 12 nestProg
 def loneSrc : SemSrc := SemM.regionC rLone "ssq_lone" 1 9 loneProg
 
 /-- **The SolanaSquared step book.** -/
 def solanaSquaredStepBook : SemBook where
-  name := "solana_squared_step_v7"
+  name := "solana_squared_step_v8"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := [entrySrc, climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
-    creditSrc, arriveSrc, createSrc, registerSrc, callSrc, bounceSrc, tokensSrc, treeSrc, nestSrc, loneSrc]
+    creditSrc, arriveSrc, createSrc, registerSrc, callSrc, bounceSrc, tokensSrc, bringSrc, sendSrc, treeSrc, nestSrc, loneSrc]
 
 /-- Four public argument words, the instance; thirteen public outputs, `Ac.words`. -/
 def stepAbi : StateAbi := ⟨4, 13⟩

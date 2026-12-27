@@ -36,6 +36,8 @@ pub enum EvItem {
     Write { key: Root, old: Option<Account>, new: Account },
     Call { key: Root, commitment: Root, moves: Moves },
     Exit(Crossing),
+    /// Tokens of the layer above left, of this asset.
+    Sent(Crossing, u64),
     /// An entry of the queue ordered the message, and nobody signed it here (Lean `EvItem.posted`): first, if it is there.
     Posted,
 }
@@ -78,6 +80,10 @@ impl Claim {
                         EvItem::Call { key, commitment, moves } => [[7, 0, 0, 0], chain(&[*tx, *key, *commitment, moves.words()])],
                         EvItem::Exit(x) => {
                             l.extend([[8, x.n, x.kind, 0], x.to, x.data]);
+                            continue;
+                        }
+                        EvItem::Sent(x, a) => {
+                            l.extend([[20, x.n, x.kind, *a], x.to, x.data]);
                             continue;
                         }
                         EvItem::Posted => {
@@ -197,7 +203,7 @@ fn check_evidence(chain: &Chain, tx: &Root, slot: u64, fee: u64, items: &[EvItem
                 after.push((wide(key), new.clone()));
             }
             EvItem::Call { key, commitment, moves } => calls.push((wide(key), wide(commitment), deltas_of(moves))),
-            EvItem::Exit(x) => exits.push(*x),
+            EvItem::Exit(x) | EvItem::Sent(x, _) => exits.push(*x),
             EvItem::Posted => {}
         }
     }

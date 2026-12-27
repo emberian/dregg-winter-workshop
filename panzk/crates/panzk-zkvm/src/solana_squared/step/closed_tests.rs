@@ -689,8 +689,8 @@ fn a_room_has_a_panel() {
     let lone = (TREES - 1) * (LEVELS + 1);
     let claims = super::super::l1::ROOMS.iter().find(|r| r.0 == "claims").unwrap().1.counts().unwrap();
     for counts in [&room, &claims] {
-        assert_eq!(counts.activations[21], lone);
-        assert!(counts.activations[20] >= TREES - 1);
+        assert_eq!(counts.activations[super::super::l1::LONE], lone);
+        assert!(counts.activations[super::super::l1::NEST] >= TREES - 1);
     }
     // All five accesses (one credit and two pairs of legs) traverse every digit.
     let (e, mut from) = escrow();
@@ -698,11 +698,11 @@ fn a_room_has_a_panel() {
     let (mut b, funded) = e.locked(&from);
     let paid = e.paid(&mut b, &e.seals(&[1, 2], 1, Outcome::Commit), &e.payee, LOCKED);
     let step = SemTileCounts::of(&b.run().unwrap());
-    assert_eq!(step.activations[20], 5 * (TREES - 1));
+    assert_eq!(step.activations[super::super::l1::NEST], 5 * (TREES - 1));
     assert!(step.fits(&claims), "{step:?}");
     let full = Closed::of(b, NAMES, &[funded, Shown::from(&paid)]).unwrap();
     let deep = SemTileCounts::of(&full.run().unwrap());
-    assert_eq!(deep.activations[20], step.activations[20]);
+    assert_eq!(deep.activations[super::super::l1::NEST], step.activations[super::super::l1::NEST]);
     assert!(deep.fits(&room), "{deep:?}");
     let counts = SemTileCounts::of(&panel_batch().run().unwrap());
     assert!(counts.fits(&room), "{counts:?}");

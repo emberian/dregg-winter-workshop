@@ -77,8 +77,8 @@ theorem settled_batch_is_the_runtimes {cfg : Config} {env : ExecEnv} {r : Readin
     PanZk.Zkvm.SolanaSquared.Book.Broken H Q ∨
       ∃ (acts : List (Action (Seen M ⊕ List (BookRun K)))) (s' : L2State), applyAll cfg (l1WithRuns K env r H Q N inst) s acts = some s' ∧
         Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧ rootOf H s' = post ∧ s'.inbox = s.inbox + ds.length ∧
-        acts.flatMap exitsOf = es.map (fun e => e.pays) ∧
-        (∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a) ∧ (Backed s → Backed s') ∧
+        acts.flatMap exitsOf = es.map (fun e => e.pays H) ∧
+        (∀ a, cfg.counted a = true → supply s' a - supply s a = net s'.vault a - net s.vault a) ∧ (Backed s → Backed s') ∧
         (∀ before e after, acts = before ++ .exec e :: after → e.writes ≠ [] →
           (∃ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m) ∧
             (∃ runs, (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ runs ≠ []) ∧
@@ -97,7 +97,7 @@ theorem settled_batch_is_the_runtimes {cfg : Config} {env : ExecEnv} {r : Readin
   · exact .inl nb
   refine (PanZk.Zkvm.SolanaSquared.Book.settles_with_claims bc (withRuns_sigs (l1Backend_sigs N inst)) proof hin shown hb hc hd he outs g w ri e nd).imp id ?_
   rintro ⟨_, acts, s', run, g', w', ri', e', _, ex⟩
-  refine ⟨acts, s', run, g', w', ri', e', ?_, ex, fun a => PanZk.Zkvm.SolanaSquared.solanaSquared_zero_inflation a acts run, backed_stays run,
+  refine ⟨acts, s', run, g', w', ri', e', ?_, ex, fun a k => PanZk.Zkvm.SolanaSquared.solanaSquared_zero_inflation a acts run k, backed_stays run,
     fun before x after q some_ => ?_, fun _ a _ m m' _ _ step k v at_ => PanZk.Zkvm.SolanaSquared.vkAccount_needs_its_key step at_⟩
   · obtain ⟨_, _, o₂, _⟩ := PanZk.Zkvm.SolanaSquared.Book.outs_eq outs
     rw [proof.inbox nb g w ri e g' w' ri' e', PanZk.Zkvm.SolanaSquared.Book.inBlocks_inj (PanZk.Zkvm.SolanaSquared.Book.chain_eq nb hin.deposits hd o₂)]
@@ -144,8 +144,8 @@ theorem settled_batch_is_ideal {cfg : Config} {env : ExecEnv} {r : Reading} {N :
     (homed : PanZk.Zkvm.SolanaSquared.AllHomed cfg (l1WithRuns K env r H Q N inst) s) :
     PanZk.Zkvm.SolanaSquared.Book.Broken H Q ∨ ∃ (acts : List (Action (Seen M ⊕ List (BookRun K)))) (s' : L2State), rootOf H s' = post ∧ Good s' ∧
       PanZk.Zkvm.SolanaSquared.Ideal.Run (fun s a k => PanZk.Zkvm.SolanaSquared.Agreed cfg (l1WithRuns K env r H Q N inst) s k a) L2State.ideal cfg (l1WithRuns K env r H Q N inst) s acts s' ∧
-      PanZk.Zkvm.SolanaSquared.AllHomed cfg (l1WithRuns K env r H Q N inst) s' ∧ acts.flatMap exitsOf = es.map (fun e => e.pays) ∧
-      ∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a := by
+      PanZk.Zkvm.SolanaSquared.AllHomed cfg (l1WithRuns K env r H Q N inst) s' ∧ acts.flatMap exitsOf = es.map (fun e => e.pays H) ∧
+      ∀ a, cfg.counted a = true → supply s' a - supply s a = net s'.vault a - net s.vault a := by
   refine (settled_batch_is_the_runtimes bc checks g w ri e nd).imp id ?_
   rintro ⟨acts, s', run, g', _, _, e', _, ex, _⟩
   obtain ⟨ideal, homed', sums⟩ := PanZk.Zkvm.SolanaSquared.every_run_is_ideal acts run homed
@@ -345,13 +345,13 @@ theorem paidIn_recorded {v : Vault} (q : Recorded cfg v) : ∀ (j i : Nat), i + 
     omega
 
 theorem exits_amt : ∀ es : List Crossing,
-    net (PanZk.Zkvm.SolanaSquared.amounts (es.map fun e => e.pays)) native = (amt (es.map fun e => (e.to, e.lamports)) : Int)
+    net (PanZk.Zkvm.SolanaSquared.amounts (es.map fun e => e.pays H)) native = (amt (es.map fun e => (e.to, e.lamports)) : Int)
   | [] => rfl
   | e :: es => by
     have ih := exits_amt es
     by_cases t : e.kind &&& 0xff#64 = PanZk.Zkvm.SolanaSquared.Book.kToken
     · simp only [PanZk.Zkvm.SolanaSquared.amounts, amt, List.map_cons, List.sum_cons, PanZk.Zkvm.SolanaSquared.Book.Crossing.pays_token t,
-        PanZk.Zkvm.SolanaSquared.Book.Crossing.lamports_token t, net, ite_eq_right (PanZk.Zkvm.SolanaSquared.Book.mintAsset_ne_native e.data)] at ih ⊢
+        PanZk.Zkvm.SolanaSquared.Book.Crossing.lamports_token t, net, ite_eq_right (PanZk.Zkvm.SolanaSquared.Book.mintAsset_ne_native H e.kind e.data)] at ih ⊢
       omega
     · simp only [PanZk.Zkvm.SolanaSquared.amounts, amt, List.map_cons, List.sum_cons, PanZk.Zkvm.SolanaSquared.Book.Crossing.pays_of t,
         PanZk.Zkvm.SolanaSquared.Book.Crossing.lamports_of t, net, ite_true] at ih ⊢
@@ -434,12 +434,12 @@ theorem ledgers_in_ledgers {P₂ P₃ : Type} {be : Backend P₂} {s s' : L2Stat
     {g : PanZk.Zkvm.SolanaSquared.Leg P₂} {gs hs : List (PanZk.Zkvm.SolanaSquared.Leg P₂)} (mine : e.legs = gs ++ g :: hs)
     (once : g.key ∉ gs.map (·.key) ∧ g.key ∉ hs.map (·.key)) (plain : e.writes = []) {v : VkAccount} (at_ : get g.key s.accounts = some (.vk v))
     {cfg' : Config} {be' : Backend P₃} {t t' : L2State} {acts : List (Action P₃)} (child : applyAll cfg' be' t acts = some t')
-    (moves : ∀ a, net (PanZk.Zkvm.SolanaSquared.ofDeltas g.deltas) a = net t'.vault a - net t.vault a) :
-    (∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a) ∧
+    (counts : ∀ a, cfg'.counted a = true) (moves : ∀ a, net (PanZk.Zkvm.SolanaSquared.ofDeltas g.deltas) a = net t'.vault a - net t.vault a) :
+    (∀ a, cfg.counted a = true → supply s' a - supply s a = net s'.vault a - net s.vault a) ∧
     (∃ v', get g.key s'.accounts = some (.vk v') ∧ PanZk.Zkvm.SolanaSquared.portSolvent cfg g.key v'.port = true ∧ ∀ a, net v'.port a - supply t' a = net v.port a - supply t a) ∧
     ∀ (tree : FractalSolanaSquared.Inst), tree.isLive = true → tree.Backed → ∀ events, (∀ a, (tree.run events).total a = tree.total a) ∧ (tree.run events).Backed := by
   obtain ⟨a, b⟩ := PanZk.Zkvm.PrivateL3.private_l3_cannot_inflate_public_l2 parent mine once plain at_ child
-    (fun a => by have := (PanZk.Zkvm.PrivateL3.vault_gains a acts child).2; rw [moves a, this]; omega)
+    (fun a => by have := (PanZk.Zkvm.PrivateL3.vault_gains a acts child (counts a)).2; rw [moves a, this]; omega)
   exact ⟨a, b, fun tree live backed events =>
     let ⟨x, y, _⟩ := FractalSolanaSquared.fractal_conservation_all_depths tree live backed events; ⟨x, y⟩⟩
 

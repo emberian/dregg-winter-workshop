@@ -155,7 +155,7 @@ def itemInputs (tx : Dg) : EvItem → Queries
   | .write k old new => chainInputs turbo Dg.zero [leafOf turbo k old, leafOf turbo k (some new)] ++ (chainInputs turbo Dg.zero (enc (wide k) new) ++
       old.toList.flatMap fun a => chainInputs turbo Dg.zero (enc (wide k) a))
   | .call key com d0 a d1 => chainInputs turbo Dg.zero (callOf tx key com d0 a d1)
-  | .exit _ | .posted => []
+  | .exit _ | .sent _ _ | .posted => []
 
 /-- What is hashed for the claims, by whoever knows them. -/
 def toldInputs (told : List (Told E)) : Queries :=
@@ -175,7 +175,7 @@ theorem told_hashed {D : Asked} {inst : Dg} {told : List (Told E)} (h : Covers D
     obtain ⟨h2, h3⟩ := h2.split
     exact ⟨h1.chain, h2.chain, fun a ea => Covers.chain fun x y m => h3 x y (List.mem_flatMap.2 ⟨a, by rw [ea]; exact List.mem_singleton_self a, m⟩)⟩
   | call => exact Covers.chain hi
-  | exit | posted => trivial
+  | exit | sent | posted => trivial
 
 /-- **The runtime publishes only what it has established.** Whenever it vouches for claims and roots, and what it hashed for the roots are of runs that the word machine made, there are transactions of which
 the claims are, each taken by the judge, and the runtime asked for every block of their claims to be hashed (`toldInputs`); or two of the blocks that it asked, or of the chain of what it is said to have
@@ -207,7 +207,7 @@ theorem told_settle {D : Asked} (nb : ¬ Broken turbo D) {inst post claims : Dg}
     (outs : (zeroAc.after turbo x).words = n :: (claims.words ++ ((chain turbo (inBlocks ds)).words ++ (chain turbo (outBlocks es)).words)))
     (nd : NextDeposits turbo D (bookCfg turbo D deposits) s.inbox ds) :
     ∃ acts t, applyAll (bookCfg turbo D deposits) (withJudge judge (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays := by
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays turbo := by
   have same : (told.map (Told.discharge (Sig × List Dg))).map (Discharge.claim turbo inst) = told.map Told.claim := by
     simp only [List.map_map]; rfl
   have hc' := hc.split.1.chain
@@ -253,7 +253,7 @@ theorem private_l3_svm_settles_on_public_l2 {R : Type} [LawfulField R] [Decidabl
       (∀ b ∈ toldInputs told, (dig b.1, dig b.2) ∈ askedBlocks asks) ∧
       (NextDeposits turbo D cfg s.inbox ds →
         (∃ acts t, applyAll cfg (withJudge judge (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-            t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays) ∨
+            t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays turbo) ∨
         Few S Qopen cs (totalBound R G T rows) bank A)) ∨
     (∃ T ∈ Ts, Crash K T.spongeRel TH.spongeRel known ∨ ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S) ∨
     Slip S rt (dig (answered inst claims roots)) run TH TR := by
@@ -313,15 +313,16 @@ theorem paidIn_next {cfg : Config} {n m : Nat} {d : Deposit} (h : cfg.deposits[n
 theorem amounts_append (l m : List (Asset × Nat)) (a : Asset) : net (amounts (l ++ m)) a = net (amounts l) a + net (amounts m) a := by
   simp only [amounts, List.map_append, net_append]
 
-/-- One action: the vault gains the deposit it takes in, less what leaves; and the queue moves by one for a deposit. -/
-theorem vault_moves {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s') (a : Asset) :
+/-- One action: the vault gains the deposit it takes in, less what leaves, of an asset that it counts; and the queue moves by one for a deposit. -/
+theorem vault_moves {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s') (a : Asset)
+    (k : cfg.counted a = true := by first | exact SolanaSquared.counted_native _ | rfl | assumption) :
     (s'.inbox = s.inbox ∧ net s'.vault a = net s.vault a - net (amounts (exitsOf act)) a) ∨
       ∃ d, cfg.deposits[s.inbox]? = some d ∧ s'.inbox = s.inbox + 1 ∧
         net s'.vault a = net s.vault a + (if d.asset = a then (d.amount : Int) else 0) - net (amounts (exitsOf act)) a := by
   cases act with
   | exec e =>
     obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := clear_some (exec_clears h).2
-    exact .inl ⟨rfl, by simp only [net_adjust, net_neg, exitsOf]; omega⟩
+    exact .inl ⟨rfl, by simp only [net_adjust, net_neg, SolanaSquared.net_paid k, exitsOf]; omega⟩
   | register vk => obtain rfl := (Option.some.inj h).symm; exact .inl ⟨rfl, by simp [exitsOf, amounts, net]⟩
   | create vk floor c n p => obtain ⟨_, _, _, _, rfl⟩ := create_some h; exact .inl ⟨rfl, by simp [exitsOf, amounts, net]⟩
   | upgrade k vk auth p =>
@@ -337,15 +338,64 @@ theorem vault_moves {cfg : Config} {be : Backend P} {s s' : L2State} {act : Acti
     split at h
     · cases h
     obtain rfl := (Option.some.inj h).symm
-    exact .inr ⟨d, ed, rfl, by simp only [net_bump, exitsOf, amounts, List.map_nil, net]; omega⟩
+    refine .inr ⟨d, ed, rfl, ?_⟩
+    by_cases e : d.asset = a
+    · subst e; simp only [k, ite_true, net_bump, exitsOf, amounts, List.map_nil, net]; omega
+    · split <;> simp only [net_bump, ite_eq_right e, exitsOf, amounts, List.map_nil, net] <;> omega
   | refund d =>
     obtain ⟨hd, _, rfl⟩ := refund_some h
     exact .inr ⟨d, hd, rfl, by simp only [exitsOf, amounts, List.map_cons, List.map_nil, net]; omega⟩
   | tick => obtain rfl := (Option.some.inj h).symm; exact .inl ⟨rfl, by simp [exitsOf, amounts, net]⟩
 
-/-- A batch: the vault gains the deposits it takes in, less what leaves. -/
-theorem vault_gains {cfg : Config} {be : Backend P} (a : Asset) : ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' →
-    s.inbox ≤ s'.inbox ∧ net s'.vault a = net s.vault a + paidIn cfg s.inbox s'.inbox a - net (amounts (acts.flatMap exitsOf)) a
+/-- One action, by what the accounts hold: of every asset, whether the vault counts it or not. -/
+theorem supply_moves {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s') (a : Asset) :
+    (s'.inbox = s.inbox ∧ SolanaSquared.supply s' a = SolanaSquared.supply s a - net (amounts (exitsOf act)) a) ∨
+      ∃ d, cfg.deposits[s.inbox]? = some d ∧ s'.inbox = s.inbox + 1 ∧
+        SolanaSquared.supply s' a = SolanaSquared.supply s a + (if d.asset = a then (d.amount : Int) else 0) - net (amounts (exitsOf act)) a := by
+  cases act with
+  | exec e =>
+    obtain ⟨_, _, l, written, l', ew, el, bal, _, rfl⟩ := clear_some (exec_clears h).2
+    have b := SolanaSquared.balanced_net bal a
+    have w := SolanaSquared.writeAll_held a _ ew
+    have g := SolanaSquared.legAllCfg_held a _ el
+    refine .inl ⟨rfl, ?_⟩
+    simp only [SolanaSquared.flow, net_append, net] at b
+    simp only [SolanaSquared.supply, exitsOf]
+    split at b <;> rename_i c <;> simp only [c, ite_true, ite_false] <;> omega
+  | register vk => obtain rfl := (Option.some.inj h).symm; exact .inl ⟨rfl, by simp [SolanaSquared.supply, exitsOf, amounts, net]⟩
+  | create vk floor c n p =>
+    obtain ⟨port, e, _, _, rfl⟩ := create_some h
+    refine .inl ⟨rfl, ?_⟩
+    simp only [SolanaSquared.supply, SolanaSquared.held_put, ← SolanaSquared.waiting_holds e a, SolanaSquared.Account.holds, exitsOf, amounts, List.map_nil, net]; omega
+  | upgrade k vk skip auth p =>
+    simp only [apply] at h
+    split at h
+    · rename_i v e
+      obtain ⟨_, _, _, _, rfl⟩ := rekey_some h
+      refine .inl ⟨rfl, ?_⟩
+      simp only [SolanaSquared.supply, SolanaSquared.held_put, e, SolanaSquared.heldBy, Option.map_some, Option.getD_some, SolanaSquared.Account.holds, exitsOf, amounts, List.map_nil, net]; omega
+    · cases h
+  | deposit =>
+    simp only [apply] at h
+    split at h
+    · cases h
+    rename_i d ed
+    split at h
+    · cases h
+    rename_i v ev
+    obtain rfl := (Option.some.inj h).symm
+    have cr := SolanaSquared.credited_holds (SolanaSquared.taken_some ev) a
+    refine .inr ⟨d, ed, rfl, ?_⟩
+    simp only [SolanaSquared.supply, SolanaSquared.held_put, cr, exitsOf, amounts, List.map_nil, net]; omega
+  | refund d =>
+    obtain ⟨hd, _, rfl⟩ := refund_some h
+    exact .inr ⟨d, hd, rfl, by simp only [SolanaSquared.supply, exitsOf, amounts, List.map_cons, List.map_nil, net]; omega⟩
+  | tick => obtain rfl := (Option.some.inj h).symm; exact .inl ⟨rfl, by simp [SolanaSquared.supply, exitsOf, amounts, net]⟩
+
+/-- **Of every asset, a batch leaves the accounts with what they had, what came down and less what went up**: whoever made it, whatever the vault counts. Where the vault does not count
+an asset (`Config.aside`), this is what says that no more of it leaves than came. -/
+theorem supply_gains {cfg : Config} {be : Backend P} (a : Asset) : ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' →
+    s.inbox ≤ s'.inbox ∧ SolanaSquared.supply s' a = SolanaSquared.supply s a + paidIn cfg s.inbox s'.inbox a - net (amounts (acts.flatMap exitsOf)) a
   | [], s, s', h => by
     obtain rfl := (Option.some.inj h).symm
     exact ⟨Nat.le_refl _, by simp [paidIn_self, amounts, net]⟩
@@ -354,18 +404,26 @@ theorem vault_gains {cfg : Config} {be : Backend P} (a : Asset) : ∀ (acts : Li
     split at h
     · cases h
     rename_i m e
-    obtain ⟨le, ih⟩ := vault_gains a acts h
+    obtain ⟨le, ih⟩ := supply_gains a acts h
     rw [List.flatMap_cons, amounts_append]
-    rcases vault_moves e a with ⟨i, v⟩ | ⟨d, hd, i, v⟩
+    rcases supply_moves e a with ⟨i, v⟩ | ⟨d, hd, i, v⟩
     · rw [i] at le ih; exact ⟨le, by omega⟩
     · rw [i] at le ih
       exact ⟨by omega, by rw [paidIn_next hd le]; omega⟩
+
+/-- A batch: the vault gains the deposits it takes in, less what leaves, of an asset that it counts. -/
+theorem vault_gains {cfg : Config} {be : Backend P} (a : Asset) (acts : List (Action P)) {s s' : L2State} (h : applyAll cfg be s acts = some s')
+    (k : cfg.counted a = true := by first | exact SolanaSquared.counted_native _ | rfl | assumption) :
+    s.inbox ≤ s'.inbox ∧ net s'.vault a = net s.vault a + paidIn cfg s.inbox s'.inbox a - net (amounts (acts.flatMap exitsOf)) a := by
+  have g := supply_gains a acts h
+  have z := solanaSquared_zero_inflation a acts h k
+  exact ⟨g.1, by omega⟩
 
 /-! ## Conservation -/
 
 /-- **A private child cannot inflate its parent.** The parent's kernel, under any verifiers, takes a transaction with one leg of the child's account.
 The child's kernel, under any verifiers, took actions from `t` to `t'`, and the leg moves the deposits they take in less what they pay (what the
-parent checks of the names in the leg). Then of every asset: the parent holds more by what its own vault gained and no more; its port for the
+parent checks of the names in the leg). Then of every asset: the parent holds more by what its own vault gained, where that counts it, and no more; its port for the
 child is not below zero; and the port less the child's holdings is what it was. Whoever has the child's keys, and whatever its proofs hide. -/
 theorem private_l3_cannot_inflate_public_l2 {P₂ P₃ : Type} {cfg : Config} {be : Backend P₂} {s s' : L2State} {e : Exec P₂}
     (parent : apply cfg be s (.exec e) = some s') {g : Leg P₂} {gs hs : List (Leg P₂)} (mine : e.legs = gs ++ g :: hs)
@@ -373,10 +431,10 @@ theorem private_l3_cannot_inflate_public_l2 {P₂ P₃ : Type} {cfg : Config} {b
     (at_ : SolanaSquared.get g.key s.accounts = some (.vk v))
     {cfg' : Config} {be' : Backend P₃} {t t' : L2State} {acts : List (Action P₃)} (child : applyAll cfg' be' t acts = some t')
     (moves : ∀ a, net (ofDeltas g.deltas) a = paidIn cfg' t.inbox t'.inbox a - net (amounts (acts.flatMap exitsOf)) a) :
-    (∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a) ∧
+    (∀ a, cfg.counted a = true → supply s' a - supply s a = net s'.vault a - net s.vault a) ∧
     ∃ v', SolanaSquared.get g.key s'.accounts = some (.vk v') ∧ SolanaSquared.portSolvent cfg g.key v'.port = true ∧
       ∀ a, net v'.port a - supply t' a = net v.port a - supply t a := by
-  refine ⟨fun a => SolanaSquared.apply_conserves parent a, ?_⟩
+  refine ⟨fun a k => SolanaSquared.apply_conserves parent a k, ?_⟩
   obtain ⟨_, _, l, w, l', hw, hl, _, _, rfl⟩ := clear_some (exec_clears parent).2
   rw [plain] at hw
   simp only [SolanaSquared.writeAll, Option.some.injEq, Prod.mk.injEq] at hw
@@ -406,8 +464,7 @@ theorem private_l3_cannot_inflate_public_l2 {P₂ P₃ : Type} {cfg : Config} {b
   refine ⟨v.after g, ?_, sol, fun a => ?_⟩
   · show SolanaSquared.get g.key l' = _
     rw [SolanaSquared.legAllCfg_other hs hr once.2, SolanaSquared.get_put, ite_eq_left rfl]
-  · have h₁ := (vault_gains a acts child).2
-    have h₂ := solanaSquared_zero_inflation a acts child
+  · have h₁ := (supply_gains a acts child).2
     have h₃ := moves a
     simp only [SolanaSquared.VkAccount.after, net_adjust]
     omega
@@ -493,7 +550,7 @@ theorem private_l3_views_simulated {R : Type} [LawfulCommRing R] (h2 : Char2 R) 
   have : SolanaSquared.evidenceOk (withJudge judge be) (stOf t.tx t.slot t.fee t.items) (.bytecode (.inr t.by_)) = false := h
   simp only [Told.discharge, Discharge.ok, this, Bool.and_false]
 
-#assert_std_axioms dig_turbo private_l3_vouched told_ok told_hashed told_settle private_l3_svm_settles_on_public_l2 vault_gains
+#assert_std_axioms dig_turbo private_l3_vouched told_ok told_hashed told_settle private_l3_svm_settles_on_public_l2 supply_gains vault_gains
   private_l3_cannot_inflate_public_l2 three_levels private_l3_seen private_l3_views_simulated tooth_judge_refuses tooth_empty_requests
 
 end PanZk.Zkvm.PrivateL3

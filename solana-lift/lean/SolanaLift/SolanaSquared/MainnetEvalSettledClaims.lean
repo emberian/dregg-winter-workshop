@@ -97,10 +97,10 @@ def SameOutbox (g : GuestMem) (A : Nat → Nat) (u : GuestMem) (B : Nat → Nat)
 
 /-- The exact exit of the kernel actions at this index, or a collision
 between the presented opening and this batch's tree. -/
-def PaidAt (u : GuestMem) (D : Nat) (v : Dg) (es : List Crossing) (acts : List (Action Seal)) : Prop :=
+def PaidAt (H : Comp) (u : GuestMem) (D : Nat) (v : Dg) (es : List Crossing) (acts : List (Action Seal)) : Prop :=
   let i := Clean.ClaimPath.index u D
   let x := Clean.ClaimPath.shown u D
-  (∃ y, es[i]? = some y ∧ exitLeaf y = x ∧ (acts.flatMap exitsOf)[i]? = some y.pays) ∨
+  (∃ y, es[i]? = some y ∧ exitLeaf y = x ∧ (acts.flatMap exitsOf)[i]? = some (y.pays H)) ∨
     Clean.ExitPath.Collision keccakF24 v (es.map exitLeaf) i x (Clean.ClaimPath.sibling u D)
 
 theorem settled_claim
@@ -114,7 +114,7 @@ theorem settled_claim
     (ch : Clean.Inbox.Chained st.inbox before rs saved g (A 1))
     (cur : AccountScan.num g (A 1 + (aData + v3ConsumedSeq)) = st.inbox)
     (boundary : Clean.Inbox.BoundaryRecord st.inbox saved g A)
-    (queue : ∀ j (hj : j < rs.length), cfg.deposits[st.inbox + j]? = some (depositOf rs[j]))
+    (queue : ∀ j (hj : j < rs.length), cfg.deposits[st.inbox + j]? = some (depositOf H rs[j]))
     {S : Runtime} {u₀ u z : GuestMem} {B L : Nat → Nat} {N J len : Nat}
     (T : AccountScan.Calls S) (hash : Hashes S d.setup.keccak) (compat : Clean.ClaimPath.Compatible d.setup.keccak)
     (walk : Began u₀ u N B L J len) (valid : IsVault u (J + len) (B 0))
@@ -127,12 +127,12 @@ theorem settled_claim
         Taken H (frameOf c.stmt).ref (w64 st.inbox) own ds ∧
         applyAll cfg (closedBackend H Q π inst) st acts = some st' ∧
         rootIs (rootOf H st') (wordsAt (r.after vault) v3StateRoot) ∧
-        Lawful cfg (closedBackend H Q π inst) st acts st' ∧ PaidAt u J (dgIn c.stmt 0) es acts) := by
+        Lawful cfg (closedBackend H Q π inst) st acts st' ∧ PaidAt H u J (dgIn c.stmt 0) es acts) := by
   obtain ⟨verified, debit⟩ := Clean.ClaimPath.claim_verified T hash compat walk valid claim
   refine ⟨debit, ?_⟩
   obtain ⟨few, chain, count, -⟩ := settled_prefix (d := d) s t e same ch cur boundary
   have q : ∀ j (hj : j < (Clean.Inbox.portion g A st.inbox rs).length),
-      cfg.deposits[st.inbox + j]? = some (depositOf (Clean.Inbox.portion g A st.inbox rs)[j]) := by
+      cfg.deposits[st.inbox + j]? = some (depositOf H (Clean.Inbox.portion g A st.inbox rs)[j]) := by
     intro j hj
     unfold Clean.Inbox.portion at hj ⊢
     rw [List.getElem_take]

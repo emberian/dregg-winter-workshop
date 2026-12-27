@@ -83,7 +83,7 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
     | credit _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | arrive _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | create _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
-    | register _ _ _ idle | mint _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
+    | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | upgrade _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | bounce _ k back what n _ _ idle _ _ hd _ _ _ =>
       refine ⟨fun _ => ?_, fun b => absurd idle b⟩
@@ -99,6 +99,7 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
       rcases List.mem_cons.1 m with rfl | m
       · exact .inl ⟨_, List.mem_append_left _ List.mem_cons_self, back, mint, c.inbox, hd, rfl, .inr ⟨Crossing.token_iff.2 token, rfl⟩⟩
       · exact up (all xs m)
+    | bring _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | call _ _ _ _ _ _ s tx pay _ _ idle _ _ _ _ _ _ _ _ _ _ hs hn _ =>
       refine ⟨fun _ => ?_, fun b => absurd idle b⟩
       obtain ⟨left, ks, ps, h₁, h₂, h₃, h₄, h₅, all⟩ := ih.2 (by simp)
@@ -123,6 +124,13 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
     | leg _ k _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened _ _ _ _ _ _ _ _ _ _ _ _ _ hn =>
       exact ⟨fun o => absurd o opened, fun _ => inside (ks' := [k]) (by simp) rfl rfl rfl rfl ⟨hn, trivial⟩⟩
     | exit _ e rest opened _ _ _ _ _ _ hp owes _ =>
+      refine ⟨fun o => absurd o opened, fun _ => ?_⟩
+      obtain ⟨left, ks, ps, h₁, h₂, h₃, h₄, h₅, all⟩ := ih.2 opened
+      simp only at h₁
+      subst h₁
+      exact ⟨e :: left, ks, ps, owes, ⟨hp.1, hp.2.1, hp.2.2, h₂⟩, h₃, h₄, by simp only [Left.add, h₅, List.cons_append, List.nil_append],
+        fun xs m => up (all xs m)⟩
+    | send _ e rest _ _ opened _ _ _ _ _ _ hp owes _ =>
       refine ⟨fun o => absurd o opened, fun _ => ?_⟩
       obtain ⟨left, ks, ps, h₁, h₂, h₃, h₄, h₅, all⟩ := ih.2 opened
       simp only at h₁
@@ -179,13 +187,13 @@ theorem run_answers {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x 
       exact ⟨ks' ++ ks, l' ++ l, fee, slot, by rw [chainFrom_append, ← et]; exact t,
         fun w => List.mem_append_right _ (by rw [chainFrom_append]; exact m (ew w))⟩
     cases step with
-    | tick _ idle | create _ _ _ _ _ _ _ _ _ _ idle | register _ _ _ idle | mint _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | create _ _ _ _ _ _ _ _ _ _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by cases m), fun b => absurd idle b⟩
     | deposit _ _ _ _ _ _ _ _ _ _ _ idle | credit _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact show kValue ≠ kCall by decide), fun b => absurd idle b⟩
     | arrive _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact show kAccount ≠ kCall by decide), fun b => absurd idle b⟩
-    | tokens _ _ _ _ _ kind token _ idle =>
+    | tokens _ _ _ _ _ kind token _ idle | bring _ _ _ _ _ _ _ _ _ _ _ _ kind token _ idle =>
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact fun e : kind = kCall => absurd (e ▸ token) (by decide)), fun b => absurd idle b⟩
     | bounce _ k back s n _ _ idle _ _ hd _ _ _ =>
       refine ⟨fun e m kd => ?_, fun b => absurd idle b⟩
@@ -203,6 +211,7 @@ theorem run_answers {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x 
       exact ⟨none_ (fun _ m => by cases m), fun b => inside (ks' := [k]) b rfl rfl rfl fun _ => .inl rfl⟩
     | leg _ k _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened =>
       exact ⟨none_ (fun _ m => by cases m), fun _ => inside (ks' := [k]) (by simp) rfl rfl rfl id⟩
+    | send _ _ _ _ _ opened => exact ⟨none_ (fun _ m => by cases m), fun _ => inside (ks' := []) opened rfl rfl rfl id⟩
     | exit _ _ _ opened => exact ⟨none_ (fun _ m => by cases m), fun _ => inside (ks' := []) opened rfl rfl rfl id⟩
     | finish _ fee done' opened _ ran _ _ _ _ named =>
       refine ⟨none_ (fun _ m => by cases m), fun _ => ⟨[], [], fee, c.slot, named.symm, fun w => List.mem_append_left _ ?_⟩⟩

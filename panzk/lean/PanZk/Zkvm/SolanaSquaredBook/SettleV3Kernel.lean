@@ -28,9 +28,14 @@ variable {H : Comp} {Q : Asked} {P : Permutation} {cfg : Config}
 
 /-! ## The queue -/
 
-/-- The entry of the kernel's queue that a record of the vault's inbox is: so many lamports, or so many of the asset of its mint, for its
-recipient, and nothing along. -/
-def depositOf (r : Record) : Deposit := ⟨if r.mint = Dg.zero then native else mintAsset r.mint, r.amount.toNat, wide r.recipient, none, none⟩
+/-- The entry of the kernel's queue that a record of the vault's inbox is: so many lamports for its recipient, or so many of the asset of its mint, which stay where the mint is registered with
+these decimals. -/
+def depositOf (H : Comp) (r : Record) : Deposit :=
+  if r.mint = Dg.zero then ⟨native, r.amount.toNat, wide r.recipient, none, none, none⟩
+  else ⟨mintAsset H (tokenKind r.decimals) r.mint, r.amount.toNat, wide r.recipient, none, none, some (bridgeReg (bridgeOf H r.mint (tokenKind r.decimals)))⟩
+
+theorem depositOf_call (r : Record) : (depositOf H r).call = none := by unfold depositOf; split <;> rfl
+theorem depositOf_account (r : Record) : (depositOf H r).account = none := by unfold depositOf; split <;> rfl
 
 theorem tokenKind_low (d : Word) : tokenKind d &&& 0xff#64 = kToken := by
   apply BitVec.eq_of_getLsbD_eq
@@ -54,7 +59,7 @@ theorem tokenKind_low (d : Word) : tokenKind d &&& 0xff#64 = kToken := by
     rw [z, Bool.and_false, z']
 
 /-- A record that enters is the entry of the queue that it is. -/
-theorem EntersAs.entryIs {r : Record} {x : Crossing} (h : EntersAs H r x) (c : r.Carried Q) : EntryIs H Q (depositOf r) x := by
+theorem EntersAs.entryIs {r : Record} {x : Crossing} (h : EntersAs H r x) (c : r.Carried Q) : EntryIs H Q (depositOf H r) x := by
   cases h with
   | lamports native =>
     refine .inl ⟨rfl, ?_⟩
@@ -68,7 +73,7 @@ theorem EntersAs.entryIs {r : Record} {x : Crossing} (h : EntersAs H r x) (c : r
 
 /-- **The records a run walked are the queue's next entries**, where the queue has them at their numbers. -/
 theorem Taken.next {ref : Word} : ∀ {i : Word} {rs : List Record} {ds : List Crossing} (n : Nat), Taken H ref i rs ds → (∀ r ∈ rs, r.Carried Q) →
-    (∀ j (hj : j < rs.length), cfg.deposits[n + j]? = some (depositOf rs[j])) → NextDeposits H Q cfg n ds := by
+    (∀ j (hj : j < rs.length), cfg.deposits[n + j]? = some (depositOf H rs[j])) → NextDeposits H Q cfg n ds := by
   intro i rs ds n t
   induction t generalizing n with
   | nil => intro _ _ j hj; exact absurd hj (Nat.not_lt_zero _)
@@ -156,22 +161,22 @@ private theorem cursor_le {be : Backend Seal} {s u : L2State} {as : List (Action
     rcases cursor_step ev with same | ⟨next, _⟩ <;> omega
 
 /-- One action per record, in queue order. A refund is possible only when credit fails. -/
-def forcedPlan (cfg : Config) (s : L2State) : List Record → List (Action Seal)
+def forcedPlan (H : Comp) (cfg : Config) (s : L2State) : List Record → List (Action Seal)
   | [] => []
   | r :: rs =>
-    let d := depositOf r
+    let d := depositOf H r
     (if (Mempool.credit cfg s d).isSome then .deposit else .refund d) ::
-      forcedPlan cfg (Mempool.take cfg (fun _ _ => none) s d) rs
+      forcedPlan H cfg (Mempool.take cfg (fun _ _ => none) s d) rs
 
 /-- **D1.** The cursor, the word comparison and the queue determine the entire list and the
 end state. The only remaining alternative is at least one full turn of the action counter. -/
 theorem forced_custody_actions {be : Backend Seal} {s u : L2State} {as : List (Action Seal)}
     {rs : List Record} (run : applyAll cfg be s as = some u)
-    (queue : ∀ j (hj : j < rs.length), cfg.deposits[s.inbox + j]? = some (depositOf rs[j]))
+    (queue : ∀ j (hj : j < rs.length), cfg.deposits[s.inbox + j]? = some (depositOf H rs[j]))
     (cursor : u.inbox = s.inbox + rs.length) (few : rs.length < 2 ^ 64)
     (count : w64 as.length = w64 rs.length) :
-    2 ^ 64 ≤ as.length ∨ as.length = rs.length ∧ as = forcedPlan cfg s rs ∧
-      u = Mempool.replay cfg (fun _ _ => none) s (rs.map depositOf) := by
+    2 ^ 64 ≤ as.length ∨ as.length = rs.length ∧ as = forcedPlan H cfg s rs ∧
+      u = Mempool.replay cfg (fun _ _ => none) s (rs.map (depositOf H)) := by
   by_cases big : 2 ^ 64 ≤ as.length
   · exact .inl big
   have len := w64_inj (Nat.lt_of_not_ge big) few count
@@ -195,21 +200,21 @@ theorem forced_custody_actions {be : Backend Seal} {s u : L2State} {as : List (A
       rw [List.length_cons] at cursor
       rcases cursor_step ev with same | ⟨next, kind⟩
       · omega
-      have first : cfg.deposits[s.inbox]? = some (depositOf r) := queue 0 (by simp)
+      have first : cfg.deposits[s.inbox]? = some (depositOf H r) := queue 0 (by simp)
       have rest := ih run (fun j hj => by
         rw [next, Nat.add_assoc, Nat.add_comm 1]
         exact queue (j + 1) (Nat.succ_lt_succ hj)) (by omega) tail
-      have one : a = (if (Mempool.credit cfg s (depositOf r)).isSome then .deposit else .refund (depositOf r)) ∧
-          Mempool.take cfg (fun _ _ => none) s (depositOf r) = v := by
+      have one : a = (if (Mempool.credit cfg s (depositOf H r)).isSome then .deposit else .refund (depositOf H r)) ∧
+          Mempool.take cfg (fun _ _ => none) s (depositOf H r) = v := by
         rcases kind with rfl | ⟨d, rfl⟩
         · rw [Mempool.apply_deposit first] at ev
-          simp only [Mempool.take, ev, Option.isSome_some, ite_true]
-          exact ⟨trivial, rfl⟩
+          refine ⟨by rw [ev]; rfl, ?_⟩
+          unfold Mempool.take
+          rw [ev, depositOf_call]
         · obtain ⟨q, why, rfl⟩ := refund_some ev
           obtain rfl := Option.some.inj (first.symm.trans q)
-          have fail : Mempool.credit cfg s (depositOf r) = none := by
-            simp only [depositOf, Option.isSome_none, Bool.false_eq_true, or_false] at why
-            change credited cfg s.accounts (depositOf r) = none at why
+          have fail : Mempool.credit cfg s (depositOf H r) = none := by
+            simp only [depositOf_call, depositOf_account, Option.isSome_none, Bool.false_eq_true, or_false] at why
             rw [Mempool.credit, why]; rfl
           simp only [Mempool.take, fail, Option.isSome_none, Bool.false_eq_true, ite_false]
           exact ⟨trivial, rfl⟩
@@ -235,12 +240,12 @@ the second record but leaves the cursor one short. -/
 #tooth tooth_forced_refund :
     let r : Record := ⟨0#64, 0#64, Dg.zero, 5#64, Dg.zero, Dg.zero, 0#64, Dg.zero⟩
     let t := { r with seq := 1#64, mint := ⟨1#64, 0#64, 0#64, 0#64⟩ }
-    let c := { Example.cfg with bridged := fun a => a == native, deposits := [depositOf r, depositOf t] }
+    let c := { Example.cfg with bridged := fun a => a == native, deposits := [depositOf H r, depositOf H t] }
     let s := { Example.start with accounts := [] }
-    let as : List (Action Seal) := [.deposit, .refund (depositOf t)]
-    let u := Mempool.replay c (fun _ _ => none) s ([r,t].map depositOf)
+    let as : List (Action Seal) := [.deposit, .refund (depositOf H t)]
+    let u := Mempool.replay c (fun _ _ => none) s ([r,t].map (depositOf H))
     ∀ be : Backend Seal, applyAll c be s as = some u ∧
-      as.length < 2 ^ 64 ∧ as = forcedPlan c s [r,t] ∧ u.inbox = 2 ∧
+      as.length < 2 ^ 64 ∧ as = forcedPlan H c s [r,t] ∧ u.inbox = 2 ∧
       (applyAll c be s [.deposit, .tick]).map (·.inbox) = some 1 ∧
       ∃ ds, Taken H 0#64 0#64 [r,t] ds ∧ as.length = owes [] 0#64 ds := by
   intro r t c s as u be
@@ -253,22 +258,21 @@ the second record but leaves the cursor one short. -/
     simp only [u, Mempool.replay, List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil,
       Mempool.take_inbox keeps]
     rfl
-  let v := Mempool.take c (fun _ _ => none) s (depositOf r)
+  let v := Mempool.take c (fun _ _ => none) s (depositOf H r)
   have first : apply c be s .deposit = some v := by rfl
-  have second : apply c be v (.refund (depositOf t)) = some u := by
+  have second : apply c be v (.refund (depositOf H t)) = some u := by
     have nonzero : t.mint ≠ Dg.zero := by change (⟨1#64,0#64,0#64,0#64⟩ : Dg) ≠ Dg.zero; decide
-    have off : c.bridged (depositOf t).asset = false := by
+    have off : c.bridged (depositOf H t).asset = false := by
       simp only [depositOf, nonzero, ite_false]
-      change (mintAsset ⟨1#64,0#64,0#64,0#64⟩ == native) = false
-      decide
-    have fail : credited c v.accounts (depositOf t) = none := by simp [credited, off]
+      exact beq_eq_false_iff_ne.2 (mintAsset_ne_native H _ _)
+    have fail : SolanaSquared.taken c v (depositOf H t) = none := by simp [SolanaSquared.taken, credited, off]
     rw [apply, ite_eq_left ⟨rfl, .inl fail⟩]
-    change some (Mempool.back v) = some (Mempool.take c (fun _ _ => none) v (depositOf t))
+    change some (Mempool.back v) = some (Mempool.take c (fun _ _ => none) v (depositOf H t))
     rw [Mempool.take, Mempool.credit, fail]; rfl
   have run : applyAll c be s as = some u := by
-    rw [show as = [.deposit, .refund (depositOf t)] from rfl, applyAll_one first, applyAll_one second]
+    rw [show as = [.deposit, .refund (depositOf H t)] from rfl, applyAll_one first, applyAll_one second]
     rfl
-  have queue : ∀ j (hj : j < [r,t].length), c.deposits[s.inbox + j]? = some (depositOf [r,t][j]) := by
+  have queue : ∀ j (hj : j < [r,t].length), c.deposits[s.inbox + j]? = some (depositOf H [r,t][j]) := by
     intro j hj
     have cases : j = 0 ∨ j = 1 := by simp at hj; omega
     rcases cases with rfl | rfl <;> rfl
@@ -288,13 +292,13 @@ theorem custody_settles (bc : BookCfg H Q cfg) {pre vault : Dg} {s : Settled} (h
       s.inbox = (if rs = [] then Dg.zero else linked keccakF24 prev rs) ∧ s.consumedTo = w64 st.inbox + w64 rs.length ∧
       s.exits = exitRoot keccakF24 vault (es.map exitLeaf) ∧ s.count = w64 es.length ∧ s.total.toNat = solTotal (es.map exitLeaf) ∧
       (s.committee ≠ Dg.zero → Approved H Q inst s) ∧ (s.committee = Dg.zero → s.rotation = Dg.zero) ∧
-      ((∀ j (hj : j < rs.length), cfg.deposits[st.inbox + j]? = some (depositOf rs[j])) →
+      ((∀ j (hj : j < rs.length), cfg.deposits[st.inbox + j]? = some (depositOf H rs[j])) →
         ∃ (acts : List (Action Seal)) (st' : L2State), applyAll cfg (closedBackend H Q P inst) st acts = some st' ∧
-          rootOf H st' = s.post ∧ acts.flatMap exitsOf = es.map (fun x => x.pays) ∧
+          rootOf H st' = s.post ∧ acts.flatMap exitsOf = es.map (fun x => x.pays H) ∧
           es.length ≤ 2048 ∧ st'.inbox = st.inbox + rs.length ∧
           (s.committee = Dg.zero → w64 acts.length = w64 rs.length ∧
             (2 ^ 64 ≤ acts.length ∨ acts.length = owes es (w64 st.inbox) ds ∧
-              acts = forcedPlan cfg st rs ∧ st' = Mempool.replay cfg (fun _ _ => none) st (rs.map depositOf))) ∧
+              acts = forcedPlan H cfg st rs ∧ st' = Mempool.replay cfg (fun _ _ => none) st (rs.map (depositOf H)))) ∧
           ∀ before x after, acts = before ++ .exec x :: after → x.writes ≠ [] →
             ∃ m t, applyAll cfg (closedBackend H Q P inst) st before = some m ∧ RanAt H P cfg inst m x t) := by
   by_cases nb : Broken H Q

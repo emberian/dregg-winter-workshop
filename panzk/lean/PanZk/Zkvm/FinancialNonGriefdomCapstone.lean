@@ -1854,7 +1854,7 @@ set_option exponentiation.threshold 512
 
 open SolanaSquared.PolytopeVault (ladder ladderEnv ladderCert)
 
-def deposit : Deposit := ⟨native, 104, 1#400, some 2#400, none⟩
+def deposit : Deposit := ⟨native, 104, 1#400, some 2#400, none, none⟩
 def start : DealerState := ⟨10, [0, 0, 0]⟩
 def sale : FillWithFee := ⟨⟨[0, 1, 0], [0, 0, 0], 0⟩, 1⟩
 def finish : Dg := ⟨1, 0, 0, 0⟩
@@ -2046,7 +2046,7 @@ venue's key proves of its rights what they are worth and nothing else (`keyed`),
 3. whoever holds a right that a pool still has, with the two checks, is paid what it is worth in full, and the venue has the worth of the others' after it;
 4. the order posted in this history was taken by an identifiable settlement, or
    its deposit and fee can be recovered in the same slot from the frozen desk. -/
-theorem financial_solvency_and_nongriefdom_capstone {P : Type} {be : Backend P} (nb : ¬ Broken H Q)
+theorem financial_solvency_and_nongriefdom_capstone {P : Type} {be : Backend P} (nb : ¬ Broken H Q) (above : ∀ a, cfg.aside a = true → cfg.bridged a = true)
     (history : PrepaidRun S R says D H Q N vault o events clock st) {v : Vault} (same : st.m.p.v = v)
     (f : v.frozen = true) {s₀ s : L2State} {acts : List (Action P)}
     (ran : applyAll cfg be s₀ acts = some s) (nd : (s₀.accounts.map (·.1)).Nodup) (ports : EntriesPortSolvent cfg s₀.accounts) (u : Beneath H Q v s) {k : Key} {w : VkAccount} {T : Terms} (here : (k, .vk w) ∈ s.accounts)
@@ -2070,7 +2070,7 @@ theorem financial_solvency_and_nongriefdom_capstone {P : Type} {be : Backend P} 
   have sole : ∀ κ ∈ T.kinds, Sole s.accounts k (cfg.subAsset k κ) := fun κ hk => by
     obtain ⟨own, br, na, no, un, sup, va⟩ := rights κ hk
     have is : isHomeSubAsset cfg k (cfg.subAsset k κ) = true := by simp [isHomeSubAsset, own, br, na]
-    exact subAsset_sole_issuer_backed is no ran nd un ports sup va
+    exact subAsset_sole_issuer_backed is no ran nd un ports sup va (counted_of (Bool.eq_false_iff.2 fun t => by rw [above _ t] at br; cases br))
   have V : Venue H Q N cfg vault s k w T := ⟨here, keyed.1, kinds, fun κ hk => (rights κ hk).1, fun κ hk => ⟨(rights κ hk).2.2.1, sole κ hk⟩, keyed.2⟩
   obtain ⟨a, b, c⟩ := frozen_subasset_unwind_preserves_vault_solvency nb h f u run
   refine ⟨⟨a, b⟩, fun κ hk => ⟨(c k _ (V.rights κ hk).1 (sole κ hk)).1, ?_⟩, fun pool _ _ _ _ _ _ _ checks word new there two some_ has =>
@@ -2097,7 +2097,7 @@ def label (x : Dg) : Nat :=
 
 def venue : VkAccount := ⟨0#400, none, 0#400, [(native, 10), (7#64, -5)], 1⟩
 def pool : VkAccount := ⟨4#400, none, 0#400, [(native, 0), (7#64, 5)], 1⟩
-def dep : Deposit := ⟨native, 10, 0#400, none, none⟩
+def dep : Deposit := ⟨native, 10, 0#400, none, none, none⟩
 def config : Config :=
   { bridged := fun a => a == native, assetOf := fun _ => native, deposits := [dep], empty := 0#400
     names := fun _ => some [0#400, 1#400], handoverTx := fun _ _ _ => 0#400, home := fun _ _ _ _ => 0#400
@@ -2461,7 +2461,7 @@ obtained under the same native verifier as the live trace. -/
   have covered : Covers config 0#400 venue terms ⟨frozen.m.p.v, [], []⟩ :=
     ⟨by kernel_decide, by intro e he; cases he⟩
   have cap := financial_solvency_and_nongriefdom_capstone (T := terms) (k := 0#400) (w := venue)
-    sound history rfl rfl issuance (by decide) ports beneath List.mem_cons_self (by decide)
+    sound (fun _ h => by cases h) history rfl rfl issuance (by decide) ports beneath List.mem_cons_self (by decide)
     rights ⟨shut, rated⟩ covered .here
   obtain ⟨_, debt, payout, checked⟩ := cap
   have circ := (debt 7#64 List.mem_cons_self).2

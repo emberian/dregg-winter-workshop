@@ -28,6 +28,36 @@ pub fn asset_of(mint: &Root) -> u64 {
     mint_entry(mint)[0]
 }
 
+/// The first sixteen bits of the id of an asset of the layer above, which no mint of a ledger has (Lean `l1Class`).
+pub const L1_CLASS: u64 = 0x351D;
+
+/// Whether the id is of an asset of the layer above (Lean `fromL1`). The ledger counts no reserve of one: what its accounts hold is the count.
+pub fn is_l1_asset(a: u64) -> bool {
+    a >> 48 == L1_CLASS
+}
+
+/// The digest of a mint of the layer above and its decimals (Lean `bridgeOf`). Anyone may register it ([`Batch::register_bridge`]), or a ledger begins with it ([`Ledger::genesis_of`]), and then
+/// its tokens have a balance here.
+pub fn bridge_entry(mint: &Root, decimals: u8) -> Root {
+    chain(&[*mint, [19, dsig_solana_wire::ledger_run::token_kind(decimals), 0, 0]])
+}
+
+/// The id of its asset (Lean `mintAsset`), by which the registry keeps it ([`l1_key`]): while a mint is registered no other can be whose tokens have its id.
+pub fn l1_asset(mint: &Root, decimals: u8) -> u64 {
+    bridge_entry(mint, decimals)[0] & 0xffff_ffff_ffff | L1_CLASS << 48
+}
+
+/// The decimals that the kind of what crosses names, where it is of tokens and names nothing else.
+pub(crate) fn decimals_of(kind: u64) -> Option<u8> {
+    u8::try_from(kind >> 8).ok().filter(|d| dsig_solana_wire::ledger_run::token_kind(*d) == kind)
+}
+
+/// Whether a port has room for `n` more of `a` (Lean `roomW`): one that has lamports, or had, and no other asset.
+pub(crate) fn room_for(p: &Balances, a: u64, n: u64) -> bool {
+    let fits = |has: u64| n < LIMIT && has.checked_add(n).is_some_and(|s| s < LIMIT);
+    port_words(p).is_some_and(|w| (w[0] == 1 || (w[0] == 2 && w[2] == a)) && fits(w[3]))
+}
+
 /// An element of the registry as the engine names it (Lean `mintReg`): a mint's digest with a bit beside its four words, which no key has.
 pub fn mint_digest(mint: &Root) -> Digest {
     let mut d = wide(&mint_entry(mint));
@@ -51,9 +81,21 @@ impl Record for Account {
     }
 }
 
+/// The same of a mint of the layer above (Lean `bridgeReg`): another bit.
+pub fn bridge_digest(mint: &Root, decimals: u8) -> Digest {
+    let mut d = wide(&bridge_entry(mint, decimals));
+    d[32] = 2;
+    d
+}
+
 /// By what the mint whose digest is `m` is kept in the registry: the id of its asset (Lean `idKey`), so that one id is one mint's.
 pub(super) fn id_key(m: &Root) -> Root {
     [0, m[0], 0, 0]
+}
+
+/// By what a mint of the layer above is kept there: the id of its asset, where no mint of the ledger is (Lean `l1Key`).
+pub(super) fn l1_key(asset: u64) -> Root {
+    [0, asset, 1, 0]
 }
 
 // --- Records ---
@@ -78,6 +120,7 @@ pub(super) fn record(k: &Root, a: &Account) -> Option<[Root; 6]> {
     match a {
         Account::Svm { lamports, token: None, data } => sol(1, *lamports, 0, 0, data),
         Account::Svm { lamports, token: Some((a, n)), data } => sol(2, *lamports, *a, *n, data),
+        Account::Mint { asset, .. } if is_l1_asset(*asset) => None,
         Account::Mint { lamports, asset, supply, data } => sol(3, *lamports, *asset, *supply, data),
         Account::Vk(v) => {
             let floor = v.floor.as_ref().map_or(Some(ZERO), narrow)?;
@@ -171,6 +214,16 @@ impl Ledger {
         self.registry.get(&id_key(&m)) == Some(&Kept(m))
     }
 
+    /// Whether tokens of the mint at `mint` have a balance here: it is registered, with these decimals.
+    pub fn is_bridged(&self, mint: &Root, decimals: u8) -> bool {
+        self.registry.get(&l1_key(l1_asset(mint, decimals))) == Some(&Kept(bridge_entry(mint, decimals)))
+    }
+
+    /// Register the mint of the layer above, unless another has the id of its asset.
+    pub(super) fn mark_bridge(&mut self, mint: &Root, decimals: u8) -> Result<Way, StepError> {
+        Self::mark(&mut self.registry, l1_key(l1_asset(mint, decimals)), bridge_entry(mint, decimals))
+    }
+
     /// A ledger's first accounts and registered keys. Batches change it after that.
     pub fn genesis(accounts: Vec<(Root, Account)>, keys: &[Root]) -> Result<Self, StepError> {
         Self::genesis_with(accounts, keys, &[])
@@ -178,10 +231,16 @@ impl Ledger {
 
     /// The same with the addresses of its first mints.
     pub fn genesis_with(accounts: Vec<(Root, Account)>, keys: &[Root], mints: &[Root]) -> Result<Self, StepError> {
+        Self::genesis_of(accounts, keys, mints, &[])
+    }
+
+    /// And with the mints of the layer above whose tokens have a balance here from the start, each with its decimals.
+    pub fn genesis_of(accounts: Vec<(Root, Account)>, keys: &[Root], mints: &[Root], bridged: &[(Root, u8)]) -> Result<Self, StepError> {
         let mut l = Ledger::default();
         mints.iter().try_for_each(|m| l.mark_mint(m).map(drop))?;
+        bridged.iter().try_for_each(|(m, d)| l.mark_bridge(m, *d).map(drop))?;
         for (k, a) in accounts {
-            if super::super::net(&a.holds(), NATIVE) != 0 {
+            if super::super::net(&a.holds(), NATIVE) != 0 || a.holds().iter().any(|(b, n)| is_l1_asset(*b) && *n != 0) {
                 return Err(StepError::Shape("an account that holds what no deposit brought"));
             }
             if l.get(&k).is_some() {

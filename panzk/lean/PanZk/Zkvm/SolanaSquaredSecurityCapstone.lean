@@ -15,6 +15,7 @@ import PanZk.Zkvm.SolanaSquaredBook.Queries
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 import PanZk.Zkvm.SolanaSquaredBook.WindOut
 import PanZk.Zkvm.SolanaSquaredBook.NotesOut
+import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Bushel.SparseCompile
 import PanZk.Bushel.PqQuorumWalletBook
 import PanZk.Pool.AmbientFlowPrivacy
@@ -958,7 +959,8 @@ theorem extractForgedFromCerts_isMultiForged {KCoins N_seats : Nat} (hN : 0 < N_
 
 /-- Valid conservation-preserving `SolanaSquared` kernel execution from `preState` to `postRoot`
 establishing `applyAll`, `Ideal.Run` (`nobody_else_debits`), `AllHomed`, and exact multi-asset
-zero-inflation value conservation (`supply s' a - supply preState a = net s'.vault a - net preState.vault a`). -/
+zero-inflation value conservation: of every asset the accounts have what they had, what the entries taken in brought and less what the exits `es` take; and of each that the
+state's vault counts, that is what the vault's balance changed by. -/
 def ValidConservingBatch (H : Comp) (Q : Asked) (P : Permutation)
     (cfgDeposits : List PanZk.Zkvm.SolanaSquared.Deposit) (inst : Dg)
     (preState : L2State) (ds es : List Crossing) (nActs : Word) (postRoot : Dg) : Prop :=
@@ -968,10 +970,11 @@ def ValidConservingBatch (H : Comp) (Q : Asked) (P : Permutation)
     applyAll cfg be preState acts = some s' ∧
     rootOf H s' = postRoot ∧
     w64 acts.length = nActs ∧
-    acts.flatMap PanZk.Zkvm.SolanaSquared.Book.exitsOf = es.map (fun e => e.pays) ∧
+    acts.flatMap PanZk.Zkvm.SolanaSquared.Book.exitsOf = es.map (fun e => e.pays H) ∧
     Ideal.Run (fun st a k => Agreed cfg be st k a) L2State.ideal cfg be preState acts s' ∧
     AllHomed cfg be s' ∧
-    ∀ asset : Asset, supply s' asset - supply preState asset = net s'.vault asset - net preState.vault asset
+    ∀ asset : Asset, (cfg.counted asset = true → supply s' asset - supply preState asset = net s'.vault asset - net preState.vault asset) ∧
+      supply s' asset = supply preState asset + PanZk.Zkvm.PrivateL3.paidIn cfg preState.inbox s'.inbox asset - net (PanZk.Zkvm.SolanaSquared.amounts (es.map fun e => e.pays H)) asset
 
 /-- **Closed Step-Book Settlement + Multi-Asset Value Conservation Bridge
 (`closedStep_imp_validConservingBatch_or_broken`):**
@@ -999,7 +1002,7 @@ theorem closedStep_imp_validConservingBatch_or_broken
       hBr' | ⟨acts, s', hApp, hRoot', hLen, hEx, _⟩
     · exact Or.inl hBr'
     · obtain ⟨hIdeal, hHomed', hCons⟩ := every_run_is_ideal acts hApp hHomed
-      exact Or.inr ⟨acts, s', hApp, hRoot', hLen, hEx, hIdeal, hHomed', hCons⟩
+      exact Or.inr ⟨acts, s', hApp, hRoot', hLen, hEx, hIdeal, hHomed', fun a => ⟨hCons a, by rw [← hEx]; exact (PanZk.Zkvm.PrivateL3.supply_gains a acts hApp).2⟩⟩
 
 /-- Round-by-round Fiat–Shamir L1 batch verifier specification over `roTwoSpec Q_fs R_fs`. -/
 structure L1RbrVerifier (Proof Q_fs : Type) (R_fs : Nat) (P : Permutation) where

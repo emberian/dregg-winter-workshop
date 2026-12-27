@@ -143,7 +143,7 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
         match i {
             EvItem::Write { key, .. } => written.push(at(key)?),
             EvItem::Call { key, moves, .. } => drop(legs.insert(at(key)?, moves.lamports as i128)),
-            EvItem::Exit(_) | EvItem::Posted => {}
+            EvItem::Exit(_) | EvItem::Sent(..) | EvItem::Posted => {}
         }
     }
     let sizes = sizes(chain, &p.message, &written, &p.before, &p.aside, &legs)?;
@@ -165,7 +165,7 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
                 }
                 calls.extend([words(&[*key, *commitment]), moves.lamports.to_le_bytes().to_vec()].concat());
             }
-            EvItem::Exit(_) | EvItem::Posted => {}
+            EvItem::Exit(_) | EvItem::Sent(..) | EvItem::Posted => {}
         }
     }
     // The longest input of an instruction, its accounts at their longest.

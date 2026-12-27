@@ -66,9 +66,9 @@ const OP_TABLE: usize = 10;
 /// The step book's region that ends a batch.
 const HALT: usize = 3;
 
-// In solanaSquaredStepBook v7, each tree (19) calls climb (1) for 32 levels
-// and its base case. A nested digit (20) adds another tree and, on a split,
-// one lone path (21) of the same length. Budget from the tier, never the keys.
+// In solanaSquaredStepBook v8, each tree (21) calls climb (1) for 32 levels
+// and its base case. A nested digit (22) adds another tree and, on a split,
+// one lone path (23) of the same length. Budget from the tier, never the keys.
 const CLIMB: usize = 11;
 const TREES: usize = CLIMB - 5;
 
@@ -76,7 +76,7 @@ const TREES: usize = CLIMB - 5;
 ///
 /// What a transaction of two programs takes is what `tests/solana_squared_private_l3.rs` prints. The runtime's run is by far the largest, and grows with the accounts that are opened whole, those of an
 /// invocation. So the small tier holds two such transactions on accounts of 512 bytes, the medium one two on 4 KiB, and the large one holds one on 64 KiB.
-const BATCH: [usize; 22] = [0, CLIMB, 9, 0, 4, 4, 4, 6, 6, 4, 4, 2, 2, 2, 2, 2, 3, 2, 2, TREES, TREES, CLIMB];
+const BATCH: [usize; 24] = [0, CLIMB, 9, 0, 4, 4, 4, 6, 6, 4, 4, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, TREES, TREES, CLIMB];
 const RUN: [usize; 24] = [0, 12, 10, 5, 8, 11, 11, 10, 11, 10, 8, 5, 5, 6, 8, 7, 6, 5, 5, 6, 8, 12, 5, 10];
 const RUNTIME: [usize; 24] = [0, 17, 15, 12, 13, 16, 13, 11, 15, 15, 8, 9, 9, 10, 6, 9, 12, 11, 9, 7, 10, 13, 8, 13];
 const HOST: [usize; 5] = [0, 11, 8, 11, 8];

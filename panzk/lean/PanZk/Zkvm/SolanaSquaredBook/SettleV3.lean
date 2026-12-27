@@ -15,7 +15,7 @@ Here is that statement over words, as a function of what a step leaves:
 * `kLink`, `kLeaf`, `kNode`: the vault's three hashes on whole words, over the permutation `F` of 24 rounds. A digest is four words, its
   first byte the lowest of the first.
 * `Record`: an entry of the vault's inbox, its 160 hashed bytes as 20 words; `linked` is the inbox's chain over a list of them.
-* `EntersAs`: the crossing that the ledger takes a record in as: lamports for whom the record names, or tokens that go back.
+* `EntersAs`: the crossing that the ledger takes a record in as: lamports or tokens for whom the record names. Whether tokens stay is the ledger's (`Step.bring`, `Step.tokens`).
 * `exitLeaf`: the leaf of an exit (`solana_squared_node::l1_clean::leaves`): a call keeps the digest of what it calls, tokens their mint
   and decimals, and everything else is lamports, to whoever settles where the exit says so.
 * `exitRoot`: the tree of 2,048 leaves, zero past the last, and zero for no exit at all (`bridge_vault::exit_v3_root`).
@@ -144,7 +144,7 @@ def settlerSentinel : Dg := ⟨BitVec.allOnes 64, BitVec.allOnes 64, BitVec.allO
 
 example : settlerKey.words = (List.range 4).map fun i => leWord ((("SSQ exit to whoever settled this".toList.map fun c => c.toNat.toUInt8).drop (8 * i)).take 8) := by decide
 
-/-- The leaf of an exit. Tokens: their mint and decimals, to whom they go back. A call: its lamports, and the digest of what it calls. Anything
+/-- The leaf of an exit. Tokens: their mint and decimals, to whom they go. A call: its lamports, and the digest of what it calls. Anything
 else is lamports for whom it names, and for whoever settles where it names them. -/
 def exitLeaf (x : Crossing) : ExitV3 :=
   if x.token then ⟨x.data, x.n, x.kind >>> 8, x.to, Dg.zero⟩

@@ -68,6 +68,7 @@ private theorem named_key {k : Dg} (h : Elem (wide k)) : k ≠ Dg.zero := by
     cases hx with
     | key a n => rwa [nar_wide]
     | mint m n => rwa [nar_mintReg]
+    | bridge m n => rwa [nar_bridgeReg]
   simpa only [nar_wide] using nz h
 
 private theorem get_of_mem {e : Key × Account} : ∀ {l : Ledger},

@@ -188,6 +188,7 @@ theorem bounce_region (hs : IsComp H Q sponge) :
 theorem arrive_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) arriveSrc := arrive_paid hs none
 
+set_option maxHeartbeats 1000000 in
 theorem tokens_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
     PaysRow H Q sponge budget tokensSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
@@ -198,38 +199,208 @@ theorem tokens_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   bstep one h1
   bstep two h2
   bstep u h3
-  bfrag readD_bwp (by wlt) with k h4
+  refine SemBWP.step (readVk_bwp (by wlt)) ?_
+  intro ⟨k, x, m, fl, cm, pt⟩ _ _ _ ⟨_, ⟨_, _, hm, _, _, _⟩, _⟩
+  dsimp only at *
+  have ⟨_, _, _, _⟩ := hm
   bstep p1 h5
   bfrag readD_bwp (by wlt) with back h6
   bstep p2 h7
   bfrag readD_bwp (by wlt) with mint h8
   bstep p3 h9
   bstep n h10
-  bstep byte h11
-  bstep low h12
-  bstep five h13
-  bstep u h14
-  bstep top h15
-  bstep u h16
-  bfrag hashD_bwp hs (by dlt) (by dlt) with data h17
-  refine SemBWP.step (takeM_bwp hs (cw_lt (by omega)) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 h1) ?_
-  intro ⟨inbox, deposits, acts⟩ _ _ _ ⟨_, ⟨_, _, _⟩, ⟨h33, h34, h35⟩, h36, h37⟩
+  bstep p4 h16
+  bstep sb h17
+  bstep p5 h18
+  bfrag readD_bwp (by wlt) with y h19
+  bstep p6 h21
+  bstep was h22
+  bstep there h23
+  bstep known h24
+  refine SemBWP.step (tokenKindM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, kinds⟩
+  obtain ⟨h11, h12⟩ := kinds rfl
+  refine SemBWP.step (bridgeM_bwp hs (by dlt) (by wlt) (by wlt) h0) ?_
+  intro ⟨e, a⟩ _ _ _ ⟨_, ⟨_, _⟩, h13, h14, h15⟩
   dsimp only at *
-  bfrag chainM_bwp hs _ (by dlt) (by dall) with exits h38
-  bstep q h39
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with s h20
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with s0 h20'
+  bfrag putM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with r h29
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with leaf h25
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with w h26
+  bfrag putM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with r' h27
+  refine SemBWP.step (eqDM_bwp (by dlt) (by dlt)) ?_
+  intro f1 _ _ _ ⟨_, _, h28⟩
+  bstep plain h30
+  bstep floor h31
+  bstep t1 h32
+  bstep t2 h33
+  bstep f3 h34
+  refine SemBWP.step (roomM_bwp (by dlt) (by wlt) (by wlt)) ?_
+  intro f4 _ _ _ ⟨_, _, h35⟩
+  bstep g1 h36
+  bstep g2 h37
+  bstep g3 h38
+  bstep g4 h39
+  bstep no h40
+  bstep u h41
+  bfrag hashD_bwp hs (by dlt) (by dlt) with data h42
+  refine SemBWP.step (takeM_bwp hs (cw_lt (by omega)) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 h1) ?_
+  intro ⟨inbox, deposits, acts⟩ _ _ _ ⟨_, ⟨_, _, _⟩, ⟨h43, h44, h45⟩, h46, h47⟩
+  dsimp only at *
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with exits h48
+  bstep q h49
   bjump next_ next
   rw [h0] at h3
-  rw [h12, h11, h13] at h14
-  rw [h15] at h16
-  rw [h17.1] at h36 h37
-  simp only [List.map_cons, List.map_nil, dwv, h0, h2] at h38
-  refine next.next' (.tokens (cw.cx V) (k.v V) (back.v V) (mint.v V) (V n.1.id) (V n.2.id) h14 h16 h3 h33 h17.2) ?_ ?_ ⟨trivial, h37, h38.2⟩
-  · simp only [CW.cx, h34]
-  · simp only [CW.ac, h35, h36, h38.1]; rfl
+  rw [h42.1] at h46 h47
+  simp only [List.map_cons, List.map_nil, dwv, h0, h2] at h48
+  simp only [List.map_cons, List.map_nil, dw0 h0, dwv, h0, h1, h14] at h20 h20' h25 h26 h29
+  rw [h24, maskOf_getLsbD_zero, h20.1] at h20'
+  rw [h20', h20.1] at h29
+  rw [h23, maskOf_getLsbD_zero, h25.1] at h26
+  rw [h26, h25.1] at h27
+  rw [h13] at h28
+  rw [h14] at h35
+  rw [h40, h39, h38, h37, h36, h35, h34, h33, h32, h31, h30, h28, h24, h23, SemVmRefine.maskOf_and, SemVmRefine.maskOf_and, SemBookWP.maskOf_or_maskOf, SemVmRefine.maskOf_and,
+    SemVmRefine.maskOf_and, maskOf_not_eq, maskOf_getLsbD_zero, Bool.not_eq_true'] at h41
+  refine next.next' (.tokens (cw.cx V) (k.v V) (back.v V) (mint.v V) (V n.1.id) (V n.2.id) h11 h12 h3 h43 h42.2 h15
+    ⟨y.v V, x.v V, m.v V, fl.v V, cm.v V, pt.v V, r.v V, r'.v V, (V was.2.id).getLsbD 0, (V was.1.id).getLsbD 0, h20.2, h29, h25.2, h27, fun q => ?_⟩) ?_ ?_
+    ⟨trivial, h47, h48.2⟩
+  · obtain ⟨q₁, q₂, q₃, q₄, q₅⟩ := q
+    have q₄ : V m.a.id = tagPlain ∨ V m.a.id = tagFloor := q₄
+    rw [decide_eq_true q₁, q₂, q₃, q₅] at h41
+    rcases q₄ with q₄ | q₄ <;> rw [q₄] at h41 <;> exact absurd h41 (by decide)
+  · simp only [CW.cx, h44]
+  · simp only [CW.ac, h45, h46, h48.1]; rfl
 
 theorem tokens_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) tokensSrc := tokens_paid hs none
 
-#assert_std_axioms credit_region call_region bounce_region arrive_region tokens_paid tokens_region
+set_option maxHeartbeats 1000000 in
+theorem bring_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget bringSrc := by
+  refine item_region _ _ (by decide) fun mem V es => ?_
+  unfold bringProg
+  (try dsimp only)
+  bstep p hp
+  bstep zero h0
+  bstep one h1
+  bstep u h3
+  refine SemBWP.step (readVk_bwp (by wlt)) ?_
+  intro ⟨k, vk, m, fl, cm, pt⟩ _ _ _ ⟨_, ⟨_, _, hm, _, _, hpt⟩, _⟩
+  dsimp only at *
+  have ⟨_, _, _, _⟩ := hm
+  have ⟨_, _, _, _⟩ := hpt
+  bstep p1 h4
+  bfrag readD_bwp (by wlt) with back h5
+  bstep p2 h6
+  bfrag readD_bwp (by wlt) with mint h7
+  bstep p3 h8
+  bstep n h9
+  bstep p4 h10
+  bstep s h11'
+  refine SemBWP.step (tokenKindM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, kinds⟩
+  obtain ⟨h11, h12⟩ := kinds rfl
+  refine SemBWP.step (bridgeM_bwp hs (by dlt) (by wlt) (by wlt) h0) ?_
+  intro ⟨e, a⟩ _ _ _ ⟨_, ⟨_, _⟩, h13, h14, h15⟩
+  dsimp only at *
+  refine SemBWP.step (memberM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, h16⟩
+  refine SemBWP.step (tagM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, _, h17, _⟩
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, h18⟩
+  bstep used h19
+  bstep u h20
+  bfrag portM_bwp (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 with pt' h21
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with head h22
+  bfrag hashD_bwp hs (by dlt) (by dlt) with old h23
+  bfrag hashD_bwp hs (by dlt) (by dlt) with new h24
+  bfrag putM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h25
+  bfrag hashD_bwp hs (by dlt) (by dlt) with data h42
+  refine SemBWP.step (takeM_bwp hs (cw_lt (by omega)) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 h1) ?_
+  intro ⟨inbox, deposits, acts⟩ _ _ _ ⟨_, ⟨_, _, _⟩, ⟨h43, h44, h45⟩, h46, h47⟩
+  dsimp only at *
+  bstep q h49
+  bjump next_ next
+  rw [h0] at h3
+  rw [h42.1] at h46 h47
+  have h16 := h16 rfl
+  simp only [dwv, h0, h1, h13, h14] at h16
+  rw [h0, h14] at h21
+  simp only [List.map_cons, List.map_nil, dw0 h0] at h22
+  rw [h22.1] at h23 h24
+  have old_ : ChainIn H Q Dg.zero [k.v V, vk.v V, m.v V, fl.v V, cm.v V, pt.v V] := ChainIn.append (l := [_, _, _, _, _]).2 ⟨h22.2, h23.2, trivial⟩
+  have new_ : ChainIn H Q Dg.zero [k.v V, vk.v V, m.v V, fl.v V, cm.v V, pt'.v V] := ChainIn.append (l := [_, _, _, _, _]).2 ⟨h22.2, h24.2, trivial⟩
+  rw [h23.1, h24.1] at h25
+  refine next.next' (.bring (cw.cx V) (k.v V) (vk.v V) (m.v V) (fl.v V) (cm.v V) (pt.v V) (pt'.v V) (acc.v V) (back.v V) (mint.v V) (V n.1.id) (V n.2.id) h11 h12 h3 h43 h17
+    (h18 rfl) (ne_of_mask h19 h20) h21 h15 h16 old_ new_ h25 h42.2) ?_ ?_ ⟨trivial, h47, trivial⟩
+  · simp only [CW.cx, h44]
+  · simp only [CW.ac, h45, h46]; rfl
+
+theorem bring_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) bringSrc := bring_paid hs none
+
+theorem send_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget sendSrc := by
+  refine item_region _ _ (by decide) fun mem V es => ?_
+  unfold sendProg
+  (try dsimp only)
+  bstep p hp
+  bstep zero h0
+  bstep two h2
+  bstep ok h3
+  bstep u h4
+  bfrag readD_bwp (by wlt) with to h5
+  bstep p1 h6
+  bfrag readD_bwp (by wlt) with rest h7
+  bstep p2 h8
+  bfrag readD_bwp (by wlt) with mint h9
+  bstep p3 h10
+  bstep n h16
+  bstep p4 h17
+  bstep s h18
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, h19⟩
+  refine SemBWP.step (tokenKindM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, kinds⟩
+  obtain ⟨h11, h12⟩ := kinds rfl
+  refine SemBWP.step (bridgeM_bwp hs (by dlt) (by wlt) (by wlt) h0) ?_
+  intro ⟨e, a⟩ _ _ _ ⟨_, ⟨_, _⟩, h13, h14, h15⟩
+  dsimp only at *
+  bstep one' h1'
+  refine SemBWP.step (memberM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, h20⟩
+  refine SemBWP.step (flowM_bwp (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0) ?_
+  intro f _ _ _ ⟨_, ⟨_, _⟩, h21⟩
+  bstep eight h22
+  bfrag hashD_bwp hs (by dlt) (by dlt) with o1 h23
+  bfrag hashD_bwp hs (by dlt) (by dlt) with o2 h24
+  bfrag hashD_bwp hs (by dlt) (by dlt) with o3 h25
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, h26⟩
+  bstep twenty h27
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with ev h28
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with exits h29
+  bstep q h30
+  bjump next_ next
+  have h20 := h20 rfl
+  simp only [dwv, h0, h1', h13, h14] at h20
+  rw [h14] at h21
+  simp only [List.map_cons, List.map_nil, dwv, h27, h14] at h28
+  simp only [List.map_cons, List.map_nil, dwv, h0, h2] at h29
+  simp only [dwv, h0, h22] at h23
+  rw [h23.1] at h24
+  rw [h24.1] at h25
+  refine next.next' (.send (cw.cx V) ⟨to.v V, V n.1.id, V n.2.id, mint.v V⟩ (rest.v V) (V f.1.id) (V f.2.id) (ne_of_mask h3 h4) (h19 rfl) h11 h12 h21 h15 h20
+    ⟨h23.2, h24.2, h25.2⟩ ((h26 rfl).trans h25.1) h28.2) ?_ ?_ ⟨trivial, trivial, h29.2⟩
+  · simp only [CW.cx, h28.1]
+  · simp only [CW.ac, Ac.after, w64_zero, h29.1]; rfl
+
+theorem send_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) sendSrc := send_paid hs none
+
+#assert_std_axioms bring_region send_region credit_region call_region bounce_region arrive_region tokens_paid tokens_region
 
 end PanZk.Zkvm.SolanaSquared.Book

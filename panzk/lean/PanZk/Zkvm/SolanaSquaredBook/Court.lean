@@ -153,6 +153,10 @@ def SameO : Option Ledger → Option Ledger → Prop
   | none, none => True
   | _, _ => False
 
+theorem taken_same {s t : L2State} (h : Same s t) (d : Deposit) : taken cfg s d = taken cfg t d := by
+  have e : s.registry.contains = t.registry.contains := funext h.registry.has
+  unfold taken; rw [e, credited_same h.accounts]
+
 theorem legAll_same {tx : Digest} {n : Nat} : ∀ (gs : List (Leg P)) {l m : Ledger}, SameLedger l m →
     SameO (legAllCfg cfg be tx n l gs) (legAllCfg cfg be tx n m gs)
   | [], _, _, h => h
@@ -233,14 +237,14 @@ theorem apply_same {s t : L2State} (h : Same s t) (a : Action P) : SameS (apply 
       · trivial
     · trivial
   | deposit =>
-    simp only [apply, h.inbox, credited_same h.accounts]
+    simp only [apply, h.inbox, taken_same h]
     split
     · trivial
     split
     · trivial
     · exact ⟨h.accounts.put _ _, h.registry, h.done, by simp only [h.vault], h.fees, by simp only, h.bond, h.slot⟩
   | refund d =>
-    simp only [apply, h.inbox, credited_same h.accounts]
+    simp only [apply, h.inbox, taken_same h]
     split
     · exact ⟨h.accounts, h.registry, h.done, h.vault, h.fees, by simp only, h.bond, h.slot⟩
     · trivial

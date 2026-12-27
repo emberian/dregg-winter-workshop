@@ -188,7 +188,7 @@ theorem Execution.applies {P : Type} (e : Execution j k w t xs z)
       ⟨tx,writesOf r (changes name t₀ (j.returned z).txn ws),.bytecode proof,legs,exits,fee⟩
     be.bytecode (statementOf s action) proof = true →
     legAll be tx s.slot (putAll s.accounts action.writes) legs = some l →
-    solvent (adjust s.vault (neg (amounts exits))) = true →
+    solvent (adjust s.vault (neg (amounts (cfg.paid exits)))) = true →
     j.execute.result = .ok () ∧ j.execute.cu + w.used.toNat = w.budget.toNat ∧
     action.legs = (invocations (xs.flatMap fun a => a.calls w)).map (callLeg name bind) ∧
       ∃ s', Entered cfg be r s name t₀ j.execute.txn ws cs away action s' := by

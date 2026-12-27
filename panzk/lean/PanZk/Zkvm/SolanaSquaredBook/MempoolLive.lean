@@ -227,11 +227,11 @@ alone is one the kernel takes, and it takes the entry in, so none is left that s
 theorem every_posted_entry_progresses (hs : Shown cfg be law) (hk : Keeps law) {s : L2State} {d : Deposit} (next : cfg.deposits[s.inbox]? = some d) :
     ∃ as u, Took cfg be law s as u ∧ End_ cfg law s d as u ∧ u = take cfg law s d ∧ u.inbox = s.inbox + 1 := by
   have ti := take_inbox (cfg := cfg) hk s d
-  have goes : (credited cfg s.accounts d = none ∨ d.call.isSome = true ∨ d.account.isSome = true) → apply cfg be s (.refund d) = some (back s) := fun c => by
+  have goes : (taken cfg s d = none ∨ d.call.isSome = true ∨ d.account.isSome = true) → apply cfg be s (.refund d) = some (back s) := fun c => by
     simp only [apply, next, true_and, c, ite_true, back]
   cases c : credit cfg s d with
   | none =>
-    have no : credited cfg s.accounts d = none := by simpa [credit] using c
+    have no : taken cfg s d = none := by simpa [credit] using c
     have e : take cfg law s d = back s := by simp only [take, c]
     refine ⟨[.refund d], back s, ?_, .back_ (.inl c), e.symm, by rw [← e]; exact ti⟩
     cases k : d.call with

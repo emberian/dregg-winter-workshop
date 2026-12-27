@@ -158,9 +158,55 @@ def accLeaf (H : Comp) (l : Ledger) (i : Nat) : Dg :=
 def assetOfL (key : Dg) : List Dg := [key, ⟨2#64, 0#64, 0#64, 0#64⟩]
 def mintOf (H : Comp) (key : Dg) : Dg := chain H (assetOfL key)
 
+/-! ### Assets of the layer above
+
+An asset of L1 has an id of a class of its own: its first sixteen bits. No mint of the ledger has such an id (`Step.write`), and what a key's account issues itself has another
+(`fromL1_subAsset`), so nobody here issues one. The highest bit is not set, so an id is a number wherever numbers have a sign. -/
+
+def l1Class : Word := 0x351D#64
+
+/-- The id is of an asset of the layer above. -/
+def fromL1 (a : Word) : Bool := a >>> 48 == l1Class
+
+/-- The id of the class with the low 48 bits of `w`. -/
+def bridgedOf (w : Word) : Word := (w &&& 0xffffffffffff#64) ||| 0x351D000000000000#64
+
+/-- The entry that a mint of the layer above is registered by. `kind` is that of what crosses: tokens, and the mint's decimals. The registry keeps it by the id of its asset (`l1Key`), so an
+asset is of one mint (`one_entry_an_asset`). -/
+def bridgeOfL (mint : Dg) (kind : Word) : List Dg := [mint, ⟨19#64, kind, 0#64, 0#64⟩]
+def bridgeOf (H : Comp) (mint : Dg) (kind : Word) : Dg := chain H (bridgeOfL mint kind)
+
+/-- The asset of a mint of the layer above. -/
+def mintAsset (H : Comp) (kind : Word) (mint : Dg) : Asset := bridgedOf (bridgeOf H mint kind).a
+
+theorem fromL1_bridged (w : Word) : fromL1 (bridgedOf w) = true := by
+  have c₁ : ∀ i < 64, (0xffffffffffff#64 : Word).getLsbD (48 + i) = false := by decide
+  have c₂ : ∀ i < 64, (0x351D000000000000#64 : Word).getLsbD (48 + i) = l1Class.getLsbD i := by decide
+  refine beq_iff_eq.2 (BitVec.eq_of_getLsbD_eq fun i hi => ?_)
+  rw [bridgedOf, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_and, c₁ i hi, c₂ i hi, Bool.and_false, Bool.false_or]
+
+theorem fromL1_native : fromL1 native = false := by decide
+
+/-- **A bearer asset that an account issues itself is none of the layer above**, whoever chose its account and its kind. -/
+theorem fromL1_subAsset (home : Key) (kind : BitVec 64) : fromL1 (subAsset home kind) = false := by
+  refine beq_eq_false_iff_ne.2 fun h => ?_
+  have b := congrArg (fun x : Word => x.getLsbD 15) h
+  simp only [subAsset, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, show (1#64 <<< 63 : BitVec 64).getLsbD (48 + 15) = true by decide, Bool.or_true,
+    show l1Class.getLsbD 15 = false by decide] at b
+  cases b
+
+theorem ne_native_of_fromL1 {a : Word} (h : fromL1 a = true) : a ≠ native := fun e => by rw [e, fromL1_native] at h; cases h
+
+theorem mintAsset_fromL1 (H : Comp) (kind : Word) (mint : Dg) : fromL1 (mintAsset H kind mint) = true := fromL1_bridged _
+
+theorem mintAsset_ne_native (H : Comp) (kind : Word) (mint : Dg) : mintAsset H kind mint ≠ native := ne_native_of_fromL1 (mintAsset_fromL1 H kind mint)
+
+/-- What the port `pt` has room for: `n` more of `a`, if it has lamports, or had, and no other asset. A port has one asset beside lamports. -/
+def roomW (pt : Dg) (a n : Word) : Bool := (pt.a == 1#64 || (pt.a == 2#64 && pt.c == a)) && (decide (n.toNat < lim) && decide ((pt.d + n).toNat < lim))
+
 /-! ## What a set's tree keeps
 
-An element is a digest of four words, or a mint's: that of four words with a bit beside them. -/
+An element is a digest of four words, or a mint's: that of four words with a bit beside them. A mint of the ledger has one bit there and one of the layer above another. -/
 
 /-- The entry in the registry of the mint whose digest is `m`. -/
 def mintReg (m : Dg) : Digest := wide m ||| 1#400 <<< 256
@@ -169,20 +215,29 @@ def isMint (x : Digest) : Bool := x.getLsbD 256
 /-- Where the id `a` of an asset is in the registry. No verifier key is there: the first word of one is not zero. -/
 def idKey (a : Word) : Dg := ⟨0#64, a, 0#64, 0#64⟩
 
+/-- The entry in the registry of the mint of the layer above whose digest is `e` (`bridgeOf`). -/
+def bridgeReg (e : Dg) : Digest := wide e ||| 1#400 <<< 257
+def isBridge (x : Digest) : Bool := x.getLsbD 257
+
+/-- Where the id `a` of an asset of the layer above is in the registry. No mint of the ledger is there. -/
+def l1Key (a : Word) : Dg := ⟨0#64, a, 1#64, 0#64⟩
+
 /-- What an element is kept by: a digest by itself, a mint by the id of its asset. -/
-def regKey (x : Digest) : Dg := if isMint x then idKey (nar x).a else nar x
+def regKey (x : Digest) : Dg := if isMint x then idKey (nar x).a else if isBridge x then l1Key (bridgedOf (nar x).a) else nar x
 def regNum (x : Digest) : Nat := slotOf (regKey x)
 /-- And what is kept: the key, and the mint's digest. -/
-def regL (x : Digest) : List Dg := [regKey x, if isMint x then nar x else Dg.zero]
+def regL (x : Digest) : List Dg := [regKey x, if isMint x || isBridge x then nar x else Dg.zero]
 /-- The record of the digest `x`, and of the mint `m`. -/
 def elemL (x : Dg) : List Dg := [x, Dg.zero]
 def mintL (m : Dg) : List Dg := [idKey m.a, m]
+def bridgeL (e : Dg) : List Dg := [l1Key (bridgedOf e.a), e]
 
 theorem wide_low (x : Dg) (i : Nat) (h : 256 ≤ i) : (wide x).getLsbD i = false := by
   simp only [wide, BitVec.getLsbD_setWidth]
   rw [BitVec.getLsbD_of_ge _ _ (by omega)]; simp
 
 theorem isMint_wide (x : Dg) : isMint (wide x) = false := wide_low x 256 (Nat.le_refl _)
+theorem isBridge_wide (x : Dg) : isBridge (wide x) = false := wide_low x 257 (by omega)
 
 theorem isMint_mintReg (m : Dg) : isMint (mintReg m) = true := by
   unfold isMint mintReg
@@ -200,37 +255,70 @@ theorem nar_mintReg (m : Dg) : nar (mintReg m) = m := by
       exact low _ i (by omega)
   rw [e, nar_wide]
 
+theorem isBridge_bridgeReg (e : Dg) : isBridge (bridgeReg e) = true := by
+  unfold isBridge bridgeReg
+  rw [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]; simp
+
+theorem isMint_bridgeReg (e : Dg) : isMint (bridgeReg e) = false := by
+  unfold isMint bridgeReg
+  rw [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, wide_low e 256 (Nat.le_refl _)]; simp
+
+theorem nar_bridgeReg (m : Dg) : nar (bridgeReg m) = m := by
+  have low : ∀ k i : Nat, k + i < 256 → (bridgeReg m).getLsbD (k + i) = (wide m).getLsbD (k + i) := fun k i h => by
+    unfold bridgeReg
+    rw [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]; simp [show k + i < 257 by omega]
+  have e : nar (bridgeReg m) = nar (wide m) := by
+    simp only [nar, Dg.mk.injEq]
+    refine ⟨?_, ?_, ?_, ?_⟩ <;>
+    · ext i hi
+      simp only [BitVec.getElem_extractLsb']
+      exact low _ i (by omega)
+  rw [e, nar_wide]
+
+theorem bridgeReg_inj {m n : Dg} (h : bridgeReg m = bridgeReg n) : m = n := by rw [← nar_bridgeReg m, h, nar_bridgeReg]
+
 theorem mintReg_inj {m n : Dg} (h : mintReg m = mintReg n) : m = n := by rw [← nar_mintReg m, h, nar_mintReg]
 
-theorem regKey_wide (x : Dg) : regKey (wide x) = x := by simp [regKey, isMint_wide, nar_wide]
+theorem regKey_wide (x : Dg) : regKey (wide x) = x := by simp [regKey, isMint_wide, isBridge_wide, nar_wide]
 theorem regNum_wide (x : Dg) : regNum (wide x) = slotOf x := by rw [regNum, regKey_wide]
-theorem regL_wide (x : Dg) : regL (wide x) = elemL x := by simp [regL, elemL, regKey_wide, isMint_wide]
+theorem regL_wide (x : Dg) : regL (wide x) = elemL x := by simp [regL, elemL, regKey_wide, isMint_wide, isBridge_wide]
 theorem regKey_mint (m : Dg) : regKey (mintReg m) = idKey m.a := by simp [regKey, isMint_mintReg, nar_mintReg]
 theorem regNum_mint (m : Dg) : regNum (mintReg m) = slotOf (idKey m.a) := by rw [regNum, regKey_mint]
 theorem regL_mint (m : Dg) : regL (mintReg m) = mintL m := by simp [regL, mintL, regKey_mint, isMint_mintReg, nar_mintReg]
+theorem regKey_bridge (e : Dg) : regKey (bridgeReg e) = l1Key (bridgedOf e.a) := by simp [regKey, isMint_bridgeReg, isBridge_bridgeReg, nar_bridgeReg]
+theorem regNum_bridge (e : Dg) : regNum (bridgeReg e) = slotOf (l1Key (bridgedOf e.a)) := by rw [regNum, regKey_bridge]
+theorem regL_bridge (e : Dg) : regL (bridgeReg e) = bridgeL e := by simp [regL, bridgeL, regKey_bridge, isMint_bridgeReg, isBridge_bridgeReg, nar_bridgeReg]
+theorem idKey_ne_l1Key (a b : Word) : idKey a ≠ l1Key b := fun h => by simp [idKey, l1Key] at h
 
-/-- An element of a set: a digest that is not zero, or a mint's. -/
+/-- An element of a set: a digest that is not zero, or a mint's, of the ledger or of the layer above. -/
 inductive Elem : Digest → Prop where
   | key (x : Dg) (h : x ≠ Dg.zero) : Elem (wide x)
   | mint (m : Dg) (h : m ≠ Dg.zero) : Elem (mintReg m)
+  | bridge (e : Dg) (h : e ≠ Dg.zero) : Elem (bridgeReg e)
 
 theorem regL_inj {x y : Digest} (hx : Elem x) (hy : Elem y) (h : regL x = regL y) : x = y := by
   cases hx with
   | key a ha => cases hy with
     | key b hb => rw [regL_wide, regL_wide] at h; rw [(List.cons.inj h).1]
     | mint n hn => rw [regL_wide, regL_mint] at h; simp only [elemL, mintL, List.cons.injEq, and_true] at h; exact absurd h.2.symm hn
+    | bridge n hn => rw [regL_wide, regL_bridge] at h; simp only [elemL, bridgeL, List.cons.injEq, and_true] at h; exact absurd h.2.symm hn
   | mint m hm => cases hy with
     | key b hb => rw [regL_wide, regL_mint] at h; simp only [elemL, mintL, List.cons.injEq, and_true] at h; exact absurd h.2 hm
     | mint n hn => rw [regL_mint, regL_mint] at h; simp only [mintL, List.cons.injEq, and_true] at h; rw [h.2]
+    | bridge n hn => rw [regL_mint, regL_bridge] at h; exact absurd (List.cons.inj h).1 (idKey_ne_l1Key _ _)
+  | bridge m hm => cases hy with
+    | key b hb => rw [regL_wide, regL_bridge] at h; simp only [elemL, bridgeL, List.cons.injEq, and_true] at h; exact absurd h.2 hm
+    | mint n hn => rw [regL_mint, regL_bridge] at h; exact absurd (List.cons.inj h).1.symm (idKey_ne_l1Key _ _)
+    | bridge n hn => rw [regL_bridge, regL_bridge] at h; simp only [bridgeL, List.cons.injEq, and_true] at h; rw [h.2]
 
-/-- Every mint of the ledger `l` is registered in `reg`, and its asset is the one of its entry. -/
+/-- Every mint of the ledger `l` is registered in `reg`, and its asset is the one of its entry, and none of the layer above. -/
 def MintsIn (H : Comp) (Q : Asked) (reg : List Digest) (l : Ledger) : Prop :=
   ∀ e ∈ l, ∀ n b m d, e.2 = .mint n b m d →
-    b = (mintOf H (nar e.1)).a ∧ mintReg (mintOf H (nar e.1)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar e.1))
+    (b = (mintOf H (nar e.1)).a ∧ fromL1 b = false) ∧ mintReg (mintOf H (nar e.1)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar e.1))
 
 theorem MintsIn.put {reg : List Digest} {l : Ledger} (h : MintsIn H Q reg l) {k : Key} {v : Account}
     (hv : ∀ n b m d, v = .mint n b m d →
-      b = (mintOf H (nar k)).a ∧ mintReg (mintOf H (nar k)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar k))) :
+      (b = (mintOf H (nar k)).a ∧ fromL1 b = false) ∧ mintReg (mintOf H (nar k)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar k))) :
     MintsIn H Q reg (put k v l) := by
   intro e he n b m d eq
   rcases mem_put he with rfl | he
@@ -479,11 +567,28 @@ structure StateIn (H : Comp) (Q : Asked) (s : L2State) : Prop where
 registry keeps an entry by its asset's id. -/
 theorem one_mint_an_asset (nb : ¬ Broken H Q) {s : L2State} (g : Good s) (w : StateIn H Q s) {k k' : Key} {n n' m m' : Nat} {b : Asset}
     {d d' : Digest} (h : (k, .mint n b m d) ∈ s.accounts) (h' : (k', .mint n' b m' d') ∈ s.accounts) : k = k' := by
-  obtain ⟨e, r, q⟩ := w.mints _ h _ _ _ _ rfl
-  obtain ⟨e', r', q'⟩ := w.mints _ h' _ _ _ _ rfl
+  obtain ⟨⟨e, _⟩, r, q⟩ := w.mints _ h _ _ _ _ rfl
+  obtain ⟨⟨e', _⟩, r', q'⟩ := w.mints _ h' _ _ _ _ rfl
   have t := mintReg_inj (one_by_key g.registry.slots r r' (by rw [regNum_mint, regNum_mint, ← e, ← e']))
   have k0 := (List.cons.inj (chain_eq nb q q' t)).1
   exact (g.ledger.keys _ h).trans ((congrArg wide k0).trans (g.ledger.keys _ h').symm)
+
+/-- What is in a set is the value at its place. -/
+theorem setLeaf_of_mem {x : Digest} {l : List Digest} (g : l.Pairwise (fun a b => regNum a ≠ regNum b)) (m : x ∈ l) : setLeaf H l (regNum x) = chain H (regL x) := by
+  unfold setLeaf
+  split
+  · rename_i y f
+    rw [one_by_key g (List.mem_of_find?_eq_some f) m (by simpa using List.find?_some f)]
+  · rename_i f
+    exact absurd (List.find?_eq_none.1 f x m) (by simp)
+
+/-- **One mint of the layer above an asset**: two that are registered and whose asset has one id are one, of one kind. -/
+theorem one_entry_an_asset (nb : ¬ Broken H Q) {l : List Digest} (g : GoodSet l) {m m' : Dg} {k k' : Word} (h : bridgeReg (bridgeOf H m k) ∈ l) (h' : bridgeReg (bridgeOf H m' k') ∈ l)
+    (q : ChainIn H Q Dg.zero (bridgeOfL m k)) (q' : ChainIn H Q Dg.zero (bridgeOfL m' k')) (e : mintAsset H k m = mintAsset H k' m') : m = m' ∧ k = k' := by
+  have a := bridgeReg_inj (one_by_key g.slots h h' (by rw [regNum_bridge, regNum_bridge]; exact congrArg (fun a => slotOf (l1Key a)) e))
+  have t := chain_eq nb q q' a
+  simp only [bridgeOfL, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at t
+  exact t
 
 /-- The blocks from the trees' roots up to the state's root were asked. -/
 def RootIn (H : Comp) (Q : Asked) (s : L2State) : Prop :=
@@ -492,6 +597,6 @@ def RootIn (H : Comp) (Q : Asked) (s : L2State) : Prop :=
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩]
 
 #assert_std_axioms nar_wide enc_val entry_val regL_inj get_of_leaf accLeaf_put put_slots mem_of_setLeaf fresh_of_setLeaf
-  one_mint_an_asset
+  one_mint_an_asset one_entry_an_asset fromL1_bridged fromL1_subAsset setLeaf_of_mem
 
 end PanZk.Zkvm.SolanaSquared.Book

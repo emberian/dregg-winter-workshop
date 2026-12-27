@@ -22,6 +22,8 @@ inductive EvItem where
   | write (k : Dg) (old : Option Account) (new : Account)
   | call (key com : Dg) (d0 a d1 : Word)
   | exit (x : Crossing)
+  /-- Tokens of the layer above left, of the asset `a`. -/
+  | sent (x : Crossing) (a : Word)
   /-- The message was ordered above, by the entry of the queue taken in last. Its transaction's first item, if any. -/
   | posted
 
@@ -34,6 +36,7 @@ def EvItem.blocks (H : Comp) (tx : Dg) : EvItem → List Dg
   | .write k old new => [⟨6#64, 0#64, 0#64, 0#64⟩, chain H [leafOf H k old, leafOf H k (some new)]]
   | .call key com d0 a d1 => [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf tx key com d0 a d1)]
   | .exit x => [⟨8#64, x.n, x.kind, 0#64⟩, x.to, x.data]
+  | .sent x a => [⟨20#64, x.n, x.kind, a⟩, x.to, x.data]
   | .posted => [SolanaSquared.Book.posted]
 
 /-- The accounts of an item are ones the book keeps, and the blocks of its digests were asked. -/
@@ -41,7 +44,7 @@ def EvItem.In (H : Comp) (Q : Asked) (tx : Dg) : EvItem → Prop
   | .write k old new => ChainIn H Q Dg.zero [leafOf H k old, leafOf H k (some new)] ∧ GoodAcc new ∧ ChainIn H Q Dg.zero (enc (wide k) new) ∧
       ∀ a, old = some a → GoodAcc a ∧ ChainIn H Q Dg.zero (enc (wide k) a)
   | .call key com d0 a d1 => ChainIn H Q Dg.zero (callOf tx key com d0 a d1)
-  | .exit _ | .posted => True
+  | .exit _ | .sent _ _ | .posted => True
 
 def EvItem.write? : EvItem → Option (Dg × Option Account × Account)
   | .write k o n => some (k, o, n)
@@ -53,6 +56,7 @@ def EvItem.call? : EvItem → Option (Key × Digest × PanZk.Bushel.DeltaVec)
 
 def EvItem.exit? : EvItem → Option (Asset × Nat)
   | .exit x => some (native, x.n.toNat)
+  | .sent x a => some (a, x.n.toNat)
   | _ => none
 
 /-- The statement of the evidence for a transaction that did `l`. -/
@@ -115,6 +119,7 @@ theorem item_inj (nb : ¬ Broken H Q) {tx : Dg} {x y : EvItem} (hx : x.In H Q tx
     simp only [callOf, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
     obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := e; rfl
   case exit.exit x y => obtain ⟨⟨h₁, h₂⟩, h₃, h₄⟩ := h; cases x; cases y; simp_all
+  case sent.sent x a y b => obtain ⟨⟨h₁, h₂, h₅⟩, h₃, h₄⟩ := h; cases x; cases y; simp_all
   all_goals (first | rfl | exact absurd h (by simp [SolanaSquared.Book.posted]) | exact absurd h.1 (by decide) | exact absurd h.1.1 (by decide))
 
 theorem items_inj (nb : ¬ Broken H Q) {tx : Dg} : ∀ {l m : List EvItem}, (∀ x ∈ l, x.In H Q tx) → (∀ x ∈ m, x.In H Q tx) →
@@ -155,7 +160,7 @@ def OrderedAs (l : List EvItem) (e : Evidence P) : Prop := (∃ p, e = .ordered 
 
 /-- The deposit that an entry of a kind with something beside lamports is. -/
 def entryOf (k s : Dg) (n kind : Word) : Deposit :=
-  if kind = kCall then ⟨native, n.toNat, wide k, some (wide s), none⟩ else ⟨native, n.toNat, wide k, none, some (wide s)⟩
+  if kind = kCall then ⟨native, n.toNat, wide k, some (wide s), none, none⟩ else ⟨native, n.toNat, wide k, none, some (wide s), none⟩
 
 /-- The statement with the blocks `l` holds. -/
 inductive Meaning (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) : List Dg → Prop where
@@ -389,6 +394,14 @@ theorem Enters.key_put (nb : ¬ Broken H Q) {l : List Digest} {x r r' : Dg} (h :
 theorem Enters.mint_put (nb : ¬ Broken H Q) {l : List Digest} {m r r' : Dg} (h : Enters H Q (idKey m.a) m r r') (g : GoodSet l) (ht : SetIn H Q l) (hm : m ≠ Dg.zero)
     (hr : r = mapRoot H (setLeaf H l)) : mintReg m ∉ l ∧ GoodSet (mintReg m :: l) ∧ SetIn H Q (mintReg m :: l) ∧ r' = mapRoot H (setLeaf H (mintReg m :: l)) :=
   set_put nb g ht (.mint m hm) (by rw [regL_mint]; exact h.hashed) hr (by rw [regNum_mint, regL_mint]; exact h.put)
+
+theorem Enters.bridge_put (nb : ¬ Broken H Q) {l : List Digest} {e r r' : Dg} (h : Enters H Q (l1Key (bridgedOf e.a)) e r r') (g : GoodSet l) (ht : SetIn H Q l) (hm : e ≠ Dg.zero)
+    (hr : r = mapRoot H (setLeaf H l)) : bridgeReg e ∉ l ∧ GoodSet (bridgeReg e :: l) ∧ SetIn H Q (bridgeReg e :: l) ∧ r' = mapRoot H (setLeaf H (bridgeReg e :: l)) :=
+  set_put nb g ht (.bridge e hm) (by rw [regL_bridge]; exact h.hashed) hr (by rw [regNum_bridge, regL_bridge]; exact h.put)
+
+theorem IsIn.bridge_mem (nb : ¬ Broken H Q) {l : List Digest} {e r : Dg} (h : IsIn H Q (l1Key (bridgedOf e.a)) e r) (g : GoodSet l) (ht : SetIn H Q l) (hm : e ≠ Dg.zero)
+    (hr : r = mapRoot H (setLeaf H l)) : bridgeReg e ∈ l :=
+  h.put.elim fun _ p => set_mem nb g ht (.bridge e hm) (by rw [regL_bridge]; exact h.hashed) hr (by rw [regNum_bridge, regL_bridge]; exact p)
 
 theorem IsIn.key_mem (nb : ¬ Broken H Q) {l : List Digest} {x r : Dg} (h : IsIn H Q x Dg.zero r) (g : GoodSet l) (ht : SetIn H Q l) (hx : x ≠ Dg.zero)
     (hr : r = mapRoot H (setLeaf H l)) : wide x ∈ l :=

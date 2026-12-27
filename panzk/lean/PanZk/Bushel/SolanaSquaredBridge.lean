@@ -101,15 +101,15 @@ theorem shown_exact {over : AssetId → Int} {tx : Digest50} {slot : Nat} {Q : L
 
 /-- **A transaction moves exactly what the object's calls move.** Take an execution that touches the account of an object, among whatever else is in it. After it the
 account commits to a state the class allows, and for every asset the account has gained what the state has: `over`, what it had beside, is the same number before and after. The
-key and the floor are the same. And the ledger as a whole has more or less of an asset only by what its vault took in or paid out. Or two of the states the
+key and the floor are the same. And the ledger as a whole has more or less of an asset that its vault counts only by what the vault took in or paid out. Or two of the states the
 object's legs showed have one commitment. -/
 theorem bushel_step_preserves_solanasquared_conservation {cfg : Config} {s s' : L2State} {e : Exec P}
     (h : SolanaSquared.apply cfg be s (.exec e) = some s') {v : VkAccount} (at_ : SolanaSquared.get k s.accounts = some (.vk v))
     (hosted : Hosted be K open_ v.vk) {over : AssetId → Int} {n : Nat} {x : B.State} (stands : Exact K over v n x) :
     (∃ w, SolanaSquared.get k s'.accounts = some (.vk w) ∧ (∃ Q, Shown be K open_ k e.tx s.slot Q v w) ∧ w.vk = v.vk ∧ w.floor = v.floor ∧
       ∀ Q, Shown be K open_ k e.tx s.slot Q v w → (∃ n' x', Exact K over w n' x') ∨ SolanaSquaredInterop.Broken K.H ((n, x) :: Q)) ∧
-    ∀ a, SolanaSquared.supply s' a - SolanaSquared.supply s a = net s'.vault a - net s.vault a := by
-  refine ⟨?_, SolanaSquared.apply_conserves h⟩
+    ∀ a, cfg.counted a = true → SolanaSquared.supply s' a - SolanaSquared.supply s a = net s'.vault a - net s.vault a := by
+  refine ⟨?_, fun a k => SolanaSquared.apply_conserves h a k⟩
   obtain ⟨_, _, _, _, _, ew, el, _, _, rfl⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
   obtain ⟨w, gw, u⟩ := SolanaSquared.legAllCfg_vk _ el (SolanaSquared.writeAll_vk _ ew at_)
   obtain ⟨Q, c⟩ := shown_of_updated (K := K) (open_ := open_) u

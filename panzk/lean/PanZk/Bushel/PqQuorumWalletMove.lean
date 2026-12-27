@@ -133,10 +133,10 @@ theorem moves_in_place {s s₁ s₂ : L2State} {e : Exec P} {g : Zkvm.SolanaSqua
     ∃ w, get g.key s₂.accounts = some (.vk w) ∧ w.vk = X ∧ Governed H Q C N inst be Pol ws w ∧ w.floor = v.floor ∧ (∀ a, net w.port a = net v.port a) ∧
       v.nonce + g.skip < w.nonce ∧ be.leg v.vk (v.states e.tx s.slot g) g.proof = true ∧
       (∃ n, v.nonce + g.skip < n ∧ n < w.nonce ∧ be.handover v.vk (cfg.handoverTx g.key n X) g.key n X auth = true ∧ cfg.handoverTx g.key n X ∈ s₂.done) ∧ e.tx ∈ s₂.done ∧
-      ∀ a, supply s₂ a - supply s a = net s₂.vault a - net s.vault a := by
+      ∀ a, cfg.counted a = true → supply s₂ a - supply s a = net s₂.vault a - net s.vault a := by
   obtain ⟨ok, at₁, d₁⟩ := exec_legs h₁ (by simp [one]) (by simp [one]) at_
-  have c₁ := fun a => apply_conserves h₁ a
-  have c₂ := fun a => apply_conserves h₂ a
+  have c₁ := fun a k => apply_conserves h₁ a k
+  have c₂ := fun a k => apply_conserves h₂ a k
   simp only [apply, at₁] at h₂
   obtain ⟨_, _, hand, _, rfl⟩ := rekey_some h₂
   have lt := lt_firstOfNext ((v.after g).nonce + skip)
@@ -151,7 +151,7 @@ theorem moves_in_place {s s₁ s₂ : L2State} {e : Exec P} {g : Zkvm.SolanaSqua
     omega
   · omega
   · exact List.mem_cons_of_mem _ (by rw [d₁]; exact List.mem_cons_self)
-  · have := c₁ a; have := c₂ a; omega
+  · intro k; have := c₁ a k; have := c₂ a k; omega
 
 /-- **All that a wallet holds goes over to an account under the book's key, in one transaction.** `old` is its leg and `new` is that of the new account, which moves in what `old` moves out, and `old` moves out all there is. Then the old
 account has nothing, the new one has what both had, of every asset, and is the wallet it was; each key accepted its own leg, and the transaction is done once.
@@ -164,12 +164,13 @@ theorem moves_over {s s' : L2State} {e : Exec P} {old new : Zkvm.SolanaSquared.L
     ∃ v' w', get old.key s'.accounts = some (.vk v') ∧ get new.key s'.accounts = some (.vk w') ∧ (∀ a, net v'.port a = 0) ∧ (∀ a, net w'.port a = net w.port a + net v.port a) ∧
       w'.vk = w.vk ∧ Governed H Q C N inst be Pol ws w' ∧ WalletStep H Q C inst w.vk Pol ws (w.states e.tx s.slot new) ∧
       be.leg v.vk (v.states e.tx s.slot old) old.proof = true ∧ be.leg w.vk (w.states e.tx s.slot new) new.proof = true ∧
-      e.tx ∈ s'.done ∧ (∀ e' : Exec P, e'.tx = e.tx → apply cfg be s' (.exec e') = none) ∧ ∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a := by
+      e.tx ∈ s'.done ∧ (∀ e' : Exec P, e'.tx = e.tx → apply cfg be s' (.exec e') = none) ∧
+      ∀ a, cfg.counted a = true → supply s' a - supply s a = net s'.vault a - net s.vault a := by
   have nd : (e.legs.map (·.key)).Nodup := by simp [legs, two]
   obtain ⟨ok, a₁, d⟩ := exec_legs h nd (by simp [legs]) at_
   obtain ⟨ok', a₂, -⟩ := exec_legs h nd (by simp [legs]) at'
   have done_ : e.tx ∈ s'.done := by rw [d]; exact List.mem_cons_self
-  refine ⟨_, _, a₁, a₂, fun a => ?_, fun a => ?_, rfl, ?_, (book.governs nb stands).step _ _ rfl ok', ok, ok', done_, fun e' q => no_replay (q ▸ done_), fun a => apply_conserves h a⟩
+  refine ⟨_, _, a₁, a₂, fun a => ?_, fun a => ?_, rfl, ?_, (book.governs nb stands).step _ _ rfl ok', ok, ok', done_, fun e' q => no_replay (q ▸ done_), fun a k => apply_conserves h a k⟩
   · show net (adjust v.port (ofDeltas old.deltas)) a = 0
     rw [net_adjust]; exact all a
   · show net (adjust w.port (ofDeltas new.deltas)) a = _

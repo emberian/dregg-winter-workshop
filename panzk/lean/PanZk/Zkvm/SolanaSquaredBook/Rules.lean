@@ -362,7 +362,7 @@ theorem jumpM_bwp {p : W .u64} {c : CW} (hp : p.id < n) (hc : c.Lt n) :
   intro o _ _ _ ⟨_, _, h, _⟩
   rw [h6, h5, h2] at h3
   have lt := (V t.1.id).isLt
-  have low : ((V t.1.id) - 3#64).toNat < 16 := h3
+  have low : ((V t.1.id) - 3#64).toNat < 18 := h3
   rw [BitVec.toNat_sub] at low
   simp only [BitVec.toNat_ofNat, Nat.reducePow, Nat.reduceMod] at low lt
   have := h rfl rfl

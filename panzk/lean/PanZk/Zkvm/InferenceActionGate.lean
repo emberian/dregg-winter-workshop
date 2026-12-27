@@ -341,7 +341,7 @@ theorem fallback_accepted {cfg : Config} {be : Backend P} {G : Gate} {s : L2Stat
     show exec cfg be s _ = _
     unfold exec clear
     simp only [does, hf, Bool.false_eq_true, ite_false, List.isEmpty_nil, Bool.true_or, Bool.not_true, writeAll, legAllCfg, legCfg, g,
-      VkAccount.states, Nat.add_zero, inKey_zero, hp, hport, hps, Bool.and_self, ite_true, amounts, List.map_nil, neg, adjust, List.foldl_nil, vault]
+      VkAccount.states, Nat.add_zero, inKey_zero, hp, hport, hps, Bool.and_self, ite_true, paid_nil, amounts, List.map_nil, neg, adjust, List.foldl_nil, vault]
     rfl
   · rw [get_put, ite_eq_left rfl]
 
@@ -468,7 +468,7 @@ private def start : L2State where
   slot := 5
 
 private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400, BitVec.toNat, fun _ => some [gateKey, thief], fun _ => none, fun k _ _ => k, fun vk _ _ _ => vk,
-  SolanaSquared.subAsset, fun _ => none⟩
+  SolanaSquared.subAsset, fun _ => none, fun _ => false, fun _ _ _ => true⟩
 
 /-- Accepts every leg: in particular the gate's release leg, true of the gate's own account, whatever the transaction. -/
 private def anyLeg : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ => false, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true, fun _ _ _ => false⟩

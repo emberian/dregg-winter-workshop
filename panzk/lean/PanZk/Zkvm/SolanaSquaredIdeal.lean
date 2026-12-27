@@ -135,7 +135,7 @@ theorem touched {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P
     obtain rfl := (Option.some.inj h).symm
     by_cases q : d.to = k
     · subst q
-      exact .inr (.inr (.inl ⟨d, v, rfl, next, rfl, c, by show get _ (put _ _ _) = _; rw [get_put, ite_eq_left rfl]⟩))
+      exact .inr (.inr (.inl ⟨d, v, rfl, next, rfl, taken_some c, by show get _ (put _ _ _) = _; rw [get_put, ite_eq_left rfl]⟩))
     · exact .inl (by show get _ (put _ _ _) = _; rw [get_put, ite_eq_right q])
   | refund d => obtain ⟨_, _, rfl⟩ := refund_some h; exact .inl rfl
   | tick => obtain rfl := (Option.some.inj h).symm; exact .inl rfl
@@ -195,7 +195,7 @@ theorem payments_arrive {cfg : Config} {be : Backend P} {s s' : L2State} (h : ap
   rw [get_put]
   by_cases q : d.to = k
   · subst q
-    rw [ite_eq_left rfl, show net (heldBy (some v)) a = net v.holds a from rfl, credited_holds c a]
+    rw [ite_eq_left rfl, show net (heldBy (some v)) a = net v.holds a from rfl, credited_holds (taken_some c) a]
     simp only [true_and]
   · rw [ite_eq_right q, ite_eq_right fun x => q x.1]; omega
 
@@ -269,13 +269,13 @@ inductive Ideal.Run (agreed : L2State → Action P → Key → Prop) (of : L2Sta
 /-- What the ledger is to those who have something in it. -/
 def L2State.ideal (s : L2State) : Ideal := ⟨s.at_, net s.vault⟩
 
-/-- **Any run is one of the ideal ledger**, whoever made the actions. Each step takes from those alone who agreed to it; all accounts of keys are at their own addresses throughout; and of each asset the
-ledger has as much more as the vault above. -/
+/-- **Any run is one of the ideal ledger**, whoever made the actions. Each step takes from those alone who agreed to it; all accounts of keys are at their own addresses throughout; and of each asset that
+the vault counts the ledger has as much more as the vault above. -/
 theorem every_run_is_ideal {cfg : Config} {be : Backend P} : ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' → AllHomed cfg be s →
     Ideal.Run (fun s a k => Agreed cfg be s k a) L2State.ideal cfg be s acts s' ∧ AllHomed cfg be s' ∧
-      ∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a := by
+      ∀ a, cfg.counted a = true → supply s' a - supply s a = net s'.vault a - net s.vault a := by
   intro acts s s' h all
-  refine ⟨?_, an_address_names_its_key acts h all, fun a => solanaSquared_zero_inflation a acts h⟩
+  refine ⟨?_, an_address_names_its_key acts h all, fun a k => solanaSquared_zero_inflation a acts h k⟩
   clear all
   induction acts generalizing s with
   | nil => obtain rfl := Option.some.inj h; exact .done _

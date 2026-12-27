@@ -86,7 +86,7 @@ pub const ACCOUNT: u64 = 2;
 /// Up only: the entry numbered in `data` goes back to whom it named (Lean `kBack`).
 pub const BACK: u64 = 3;
 /// Tokens of the ledger above, in the kind's first byte; the second has the mint's decimals (Lean `kToken`). Down, the data is of who has them back and the mint. Up, it is
-/// the mint. The book keeps no asset of the ledger above but lamports, so such an entry goes back whole in the batch that takes it in ([`Crossing::token_back`]). 4 is
+/// the mint. An entry of them is added to an account's balance where the mint is registered and the account has room, and goes back whole anywhere else. 4 is
 /// [`crate::bridge_vault::KIND_SEAL`].
 pub const TOKEN: u64 = 5;
 
@@ -116,7 +116,7 @@ impl Crossing {
         Crossing { to: back, n, kind: BACK, data: [index, 0, 0, 0] }
     }
 
-    /// `n` tokens of the mint at `mint`, whose amounts have `decimals`, given back whole.
+    /// `n` tokens of the mint at `mint`, whose amounts have `decimals`, that go up to `back`: an entry's return, or what a transaction sends.
     pub fn token_back(back: Dg, n: u64, decimals: u8, mint: Dg) -> Self {
         Crossing { to: back, n, kind: token_kind(decimals), data: mint }
     }

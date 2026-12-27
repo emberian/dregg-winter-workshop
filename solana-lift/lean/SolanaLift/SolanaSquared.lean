@@ -237,9 +237,9 @@ theorem writes_apply {cfg : Config} {be : Backend P} {s : L2State} {r : Reading}
     (legs : legAll be e.tx s.slot (putAll s.accounts (writesOf r cs)) e.legs = some l)
     (even : ∀ m, gain r cs m + net (e.legs.flatMap fun g => ofDeltas g.deltas) m + net (amounts e.exits) m +
       (if native = m then (e.fee : Int) else 0) = 0)
-    (backed : solvent (adjust s.vault (neg (amounts e.exits))) = true) :
+    (backed : solvent (adjust s.vault (neg (amounts (cfg.paid e.exits)))) = true) :
     PanZk.Zkvm.SolanaSquared.apply cfg be s (.exec e) = some { s with
-      accounts := l, vault := adjust s.vault (neg (amounts e.exits)), fees := s.fees + e.fee, done := e.tx :: s.done } := by
+      accounts := l, vault := adjust s.vault (neg (amounts (cfg.paid e.exits))), fees := s.fees + e.fee, done := e.tx :: s.done } := by
   refine PanZk.Zkvm.SolanaSquared.exec_accepts does fresh (.inr accepted) ?_ ?_ (by rw [writes]; exact legs) (fun m => ?_) backed (.inr turn)
   · rw [writes, writesOf, List.map_map]; exact distinct
   · intro w hw

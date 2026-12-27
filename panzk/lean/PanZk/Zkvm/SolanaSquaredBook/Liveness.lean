@@ -8,7 +8,8 @@ import PanZk.Zkvm.SolanaSquaredBook.Sound
 of the book, for whatever address it is: `deposit` where the address is a key's, `credit` where it is a Solana account's, a
 mint's or nobody's. The siblings and the records are the state's own, so an operator that has the state has the item.
 `no_address_squatting`: and the account an address is of can be made, whatever accounts others made. `backed_stays` keeps the hypothesis over any batch.
-`tokens_never_block` handles token entries and `tokens_go_back` pairs each one with a matching exit.
+`tokens_never_block`: an entry of tokens is an item from every state the book keeps, whatever its mint and its amount: `bring` where the mint is registered and a key's account has room, `tokens`
+everywhere else. That no more of them leave than came is in `Reserve`.
 
 The amount is below `lim`, `2^62` lamports, and the vault's balance with it: there are fewer lamports than that.
 -/
@@ -89,6 +90,23 @@ theorem free_put {k : Dg} (l : Ledger) (apart : ∀ e ∈ l, H Dg.zero (nar e.1)
     have := Dg.nat_inj same
     rw [show slot e.1 = slotOf (nar e.1) from rfl, dgOf_slotOf, dgOf_slotOf] at this
     rw [show slot e.1 = slotOf (nar e.1) from rfl, apart e m this]
+
+/-- The same of what the registry keeps by `k`. -/
+theorem reg_put {k : Dg} (l : List Digest) (apart : ∀ y ∈ l, H Dg.zero (regKey y) = H Dg.zero k → regKey y = k) (w : Dg) :
+    ∃ r', Put H All (slotOf k) (setLeaf H l (slotOf k)) w (mapRoot H (setLeaf H l)) r' := by
+  have there : ∀ i, setLeaf H l i ≠ Dg.zero → ∃ y ∈ l, regNum y = i ∧ setLeaf H l i = chain H (regL y) := fun i hi => by
+    unfold setLeaf at hi ⊢
+    split at hi
+    · rename_i y f
+      exact ⟨y, List.mem_of_find?_eq_some f, by simpa using List.find?_some f, rfl⟩
+    · exact absurd rfl hi
+  refine put_of (slotOf k) w (fun i hi => ?_) fun i hi same => ?_
+  · obtain ⟨y, _, rfl, v⟩ := there i hi
+    rw [v]; exact entry_val (chainIn_all _ _)
+  · obtain ⟨y, m, rfl, _⟩ := there i hi
+    have := Dg.nat_inj same
+    rw [regNum, dgOf_slotOf, dgOf_slotOf] at this
+    rw [regNum, apart y m this]
 
 /-- **The next deposit is an item, and nothing of it goes back**, wherever it goes and whoever else has an account. -/
 theorem deposit_never_blocks {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.op = 0#64) (backed : Backed s) (room : c.inbox + 1#64 ≠ 0#64)
@@ -185,6 +203,13 @@ theorem call_never_blocks {c : Cx} (idle : c.op = 0#64) (room : c.inbox + 1#64 �
       x.exits = [givenBack back n c.inbox] ∧ x.claims = [chain H (stuckOf (chain H (topBlocks H c)) k s n kind)] :=
   ⟨_, .bounce c k back s n kind more idle room amount trivial (chainIn_all _ _) (chainIn_all _ _) (chainIn_all _ _), rfl, rfl, rfl⟩
 
+theorem enc_shape (j : Key) (a : Account) : ∃ x m fl cm pt, enc j a = [nar j, x, m, fl, cm, pt] := by
+  cases a with
+  | svm l t x => cases t with
+    | none => exact ⟨_, _, _, _, _, rfl⟩
+    | some t => obtain ⟨b, q⟩ := t; exact ⟨_, _, _, _, _, rfl⟩
+  | mint l b q x => exact ⟨_, _, _, _, _, rfl⟩
+  | vk v => exact ⟨_, _, _, _, _, rfl⟩
 /-- **Nobody can take an address from who it belongs to.** Whatever accounts others made, at whatever addresses, the account that `k` is the address of (`homeOf`) can be made if it is not there, with
 the lamports that were sent to it before. Only an address that is another and hashes to the same 32 bytes would be in its way. -/
 theorem no_address_squatting {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.op = 0#64) {k vk fl cm : Dg} {floored : Bool} {number : Word}
@@ -203,19 +228,7 @@ theorem no_address_squatting {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.
         rw [← regL_wide, one_by_key h.good.registry.slots my known (by rw [same, regNum_wide])]
       · rename_i f
         exact absurd (List.find?_eq_none.1 f _ known) (by simp [regNum_wide])
-    have there : ∀ i, setLeaf H s.registry i ≠ Dg.zero → ∃ y ∈ s.registry, regNum y = i ∧ setLeaf H s.registry i = chain H (regL y) := fun i hi => by
-      unfold setLeaf at hi ⊢
-      split at hi
-      · rename_i y f
-        exact ⟨y, List.mem_of_find?_eq_some f, by simpa using List.find?_some f, rfl⟩
-      · exact absurd rfl hi
-    have := put_of (H := H) (f := setLeaf H s.registry) (slotOf vk) (chain H (elemL vk)) (fun i hi => by
-      obtain ⟨y, _, rfl, v⟩ := there i hi
-      rw [v]; exact entry_val (chainIn_all _ _)) fun i hi same => by
-      obtain ⟨y, m, rfl, _⟩ := there i hi
-      have := Dg.nat_inj same
-      rw [regNum, dgOf_slotOf, dgOf_slotOf] at this
-      rw [regNum, apart' y m this]
+    have := reg_put (H := H) s.registry apart' (chain H (elemL vk))
     rw [leaf, ← h.reg] at this
     exact this
   have reg : IsIn H All vk Dg.zero c.reg := ⟨chainIn_all _ _, r, p⟩
@@ -241,77 +254,91 @@ theorem no_address_squatting {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.
     rw [leaf, ← h.acc] at p'
     exact ⟨_, _, .create c k vk fl cm r' floored true number (w64 l) idle some_ plain reg (chainIn_all _ _) at_ (chainIn_all _ _) (chainIn_all _ _) p' (chainIn_all _ _)⟩
 
-/-- **Nor are tokens**, of any mint and any amount, for any address: nothing is asked of the ledger's accounts, and no claim is made. They leave again in the same batch. -/
-theorem tokens_never_block {c : Cx} (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (k back mint : Dg) (n : Word) {kind : Word}
-    (token : kind &&& 0xff#64 = kToken) (low : kind.toNat < 2 ^ 16) :
-    ∃ x, Step H All 18 c x { c with inbox := c.inbox + 1#64 } ∧ x.deposits = [⟨k, n, kind, carried H back mint⟩] ∧ x.exits = [⟨back, n, kind, mint⟩] ∧ x.claims = [] :=
-  ⟨_, .tokens c k back mint n kind token low idle room trivial, rfl, rfl, rfl⟩
 
-/-! ### Tokens leave as they came -/
+/-- **Nor are tokens**, of any mint and any amount, for any address, and no claim is made. They are added to the balance of a key's account that has room for them, where their mint is registered;
+anywhere else they leave again in the same batch, to whom the entry names. The state says which. -/
+theorem tokens_never_block {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (k back mint : Dg) (n : Word) {kind : Word}
+    (token : kind &&& 0xff#64 = kToken) (low : kind.toNat < 2 ^ 16) (apart : ∀ e ∈ s.accounts, H Dg.zero (nar e.1) = H Dg.zero k → nar e.1 = k)
+    (apart' : ∀ y ∈ s.registry, H Dg.zero (regKey y) = H Dg.zero (l1Key (mintAsset H kind mint)) → regKey y = l1Key (mintAsset H kind mint)) :
+    ∃ x c', x.deposits = [⟨k, n, kind, carried H back mint⟩] ∧ x.claims = [] ∧ c'.op = 0#64 ∧ c'.inbox = c.inbox + 1#64 ∧
+      ((Step H All 19 c x c' ∧ x.exits = []) ∨ (Step H All 18 c x c' ∧ x.exits = [⟨back, n, kind, mint⟩])) := by
+  let e := bridgeOf H mint kind
+  let a := mintAsset H kind mint
+  -- What the registry has of the asset.
+  obtain ⟨y, known, atReg⟩ : ∃ (y : Dg) (known : Bool), setLeaf H s.registry (slotOf (l1Key a)) = if known then chain H [l1Key a, y] else Dg.zero := by
+    cases f : s.registry.find? (fun x => regNum x == slotOf (l1Key a)) with
+    | none => exact ⟨Dg.zero, false, by unfold setLeaf; rw [f]; rfl⟩
+    | some x =>
+      have ek : regKey x = l1Key a := slotOf_inj (show regNum x = slotOf (l1Key a) by simpa using List.find?_some f)
+      refine ⟨if isMint x || isBridge x then nar x else Dg.zero, true, ?_⟩
+      unfold setLeaf; rw [f]
+      simp only [regL, ek, ite_true]
+  obtain ⟨r, putReg⟩ := reg_put (H := H) s.registry apart' (chain H [l1Key a, y])
+  rw [atReg, ← h.reg] at putReg
+  have hacc := h.acc
+  have goes : NoRoom H All c.acc c.reg k e a n → ∃ x c', x.deposits = [⟨k, n, kind, carried H back mint⟩] ∧ x.claims = [] ∧ c'.op = 0#64 ∧ c'.inbox = c.inbox + 1#64 ∧
+      ((Step H All 19 c x c' ∧ x.exits = []) ∨ (Step H All 18 c x c' ∧ x.exits = [⟨back, n, kind, mint⟩])) := fun why => by
+    have st := Step.tokens (H := H) (Q := All) c k back mint n kind token low idle room trivial (chainIn_all _ _) why
+    refine ⟨_, _, ?_, ?_, ?_, ?_, .inr ⟨st, ?_⟩⟩
+    · rfl
+    · rfl
+    · exact idle
+    · rfl
+    · rfl
+  cases f : s.accounts.find? (fun e => slot e.1 == slotOf k) with
+  | none =>
+    have leaf : accLeaf H s.accounts (slotOf k) = Dg.zero := by unfold accLeaf; rw [f]
+    obtain ⟨r', p⟩ := free_put s.accounts apart (chain H [k, Dg.zero, Dg.zero, Dg.zero, Dg.zero, Dg.zero])
+    rw [leaf, ← hacc] at p
+    exact goes ⟨y, Dg.zero, Dg.zero, Dg.zero, Dg.zero, Dg.zero, r, r', known, false, chainIn_all _ _, putReg, chainIn_all _ _, p, fun q => by cases q.2.2.1⟩
+  | some z =>
+    obtain ⟨j, w⟩ := z
+    have m := List.mem_of_find?_eq_some f
+    have leaf : accLeaf H s.accounts (slotOf k) = chain H (enc j w) := by unfold accLeaf; rw [f]
+    have ek : nar j = k := slotOf_inj (show slot j = slotOf k by simpa using List.find?_some f)
+    obtain ⟨x, b, fl, cm, pt, shape⟩ := enc_shape j w
+    rw [ek] at shape
+    rw [shape] at leaf
+    by_cases stays : y = e ∧ known = true ∧ (b.a = tagPlain ∨ b.a = tagFloor) ∧ roomW pt a n = true
+    · obtain ⟨rfl, rfl, tag, fits⟩ := stays
+      have g := h.good.ledger.accounts _ m
+      have ej : j = wide k := by rw [← ek]; exact h.good.ledger.keys _ m
+      subst ej
+      obtain ⟨v, rfl, gv, bl⟩ := vk_of_enc g shape tag
+      simp only [roomW, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at fits
+      obtain ⟨has, amount, sum⟩ := fits
+      have few : pt.b.toNat < lim := by
+        rw [← bl.port]
+        have hp := gv.port
+        generalize v.port = p at hp
+        cases hp with
+        | none => exact Nat.two_pow_pos 62
+        | one l hl => simp only [portW, portW_nat, lim_word hl]; exact hl
+        | two l b q hl => simp only [portW, portW_nat, lim_word hl]; exact hl
+      have paid : PortAdd pt 0#64 a n ⟨2#64, pt.b + 0#64, a, pt.d + n⟩ := by
+        refine ⟨by rw [small_iff]; decide, rfl, by simpa using few, .inr ⟨mintAsset_ne_native H kind mint, ?_, small_of_lt amount, rfl, rfl, rfl, sum⟩⟩
+        rcases has with q | q
+        · exact .inl (by rw [q]; decide)
+        · exact .inr q.2
+      have used : pt.a ≠ 0#64 := by
+        rcases has with q | q
+        · rw [q]; decide
+        · rw [q.1]; decide
+      obtain ⟨r', p⟩ := free_put s.accounts apart (chain H [k, x, b, fl, cm, ⟨2#64, pt.b + 0#64, a, pt.d + n⟩])
+      rw [leaf, ← hacc] at p
+      have st := Step.bring (H := H) (Q := All) c k x b fl cm pt _ r' back mint n kind token low idle room tag amount used paid (chainIn_all _ _)
+        ⟨chainIn_all _ _, r, putReg⟩ (chainIn_all _ _) (chainIn_all _ _) p trivial
+      refine ⟨_, _, ?_, ?_, ?_, ?_, .inl ⟨st, ?_⟩⟩
+      · rfl
+      · rfl
+      · exact idle
+      · rfl
+      · rfl
+    · obtain ⟨r', p⟩ := free_put s.accounts apart (chain H [k, x, b, fl, cm, pt])
+      rw [leaf, ← hacc] at p
+      exact goes ⟨y, x, b, fl, cm, pt, r, r', known, true, chainIn_all _ _, putReg, chainIn_all _ _, p, fun q => stays ⟨q.1, q.2.1, q.2.2.2.1, q.2.2.2.2⟩⟩
 
-/-- The exit `e` gives back what the entry `d` brought: as many tokens, of the mint and to the address that the entry's data is of. -/
-structure GivesBack (H : Comp) (Q : Asked) (d e : Crossing) : Prop where
-  amount : e.n = d.n
-  kind : e.kind = d.kind
-  asked : Q e.to e.data
-  data : d.data = carried H e.to e.data
-
-/-- One exit for each entry, in their order. -/
-inductive EachBack (H : Comp) (Q : Asked) : List Crossing → List Crossing → Prop where
-  | nil : EachBack H Q [] []
-  | cons {d e : Crossing} {ds es : List Crossing} (one : GivesBack H Q d e) (rest : EachBack H Q ds es) : EachBack H Q (d :: ds) (e :: es)
-
-theorem EachBack.mem {ds es : List Crossing} (h : EachBack H Q ds es) : ∀ e ∈ es, ∃ d ∈ ds, GivesBack H Q d e := by
-  induction h with
-  | nil => exact fun _ m => nomatch m
-  | @cons d _ _ _ one _ ih =>
-    intro x m
-    rcases List.mem_cons.1 m with rfl | m
-    · exact ⟨d, List.mem_cons_self, one⟩
-    · obtain ⟨d', m', g⟩ := ih x m
-      exact ⟨d', List.mem_cons_of_mem _ m', g⟩
-
-theorem run_tokens {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) :
-    EachBack H Q (x.deposits.filter Crossing.token) (x.exits.filter Crossing.token) := by
-  induction run with
-  | halt => exact .nil
-  | @more k k' c c' x y r step rest ih =>
-    have plain : x.deposits.filter Crossing.token = [] → x.exits.filter Crossing.token = [] →
-        EachBack H Q ((x.add y).deposits.filter Crossing.token) ((x.add y).exits.filter Crossing.token) := fun a b => by
-      simp only [Left.add, List.filter_append, a, b, List.nil_append]; exact ih
-    have no : ∀ {z : Crossing}, z.kind &&& 0xff#64 ≠ kToken → [z].filter Crossing.token = [] := fun {z} h =>
-      List.filter_eq_nil_iff.2 fun a m t => h (by rw [List.mem_singleton.1 m] at t; exact Crossing.token_iff.1 t)
-    cases step with
-    | tokens _ k back mint n kind token _ _ _ hd =>
-      have t : ∀ a b, Crossing.token ⟨a, n, kind, b⟩ = true := fun _ _ => Crossing.token_iff.2 token
-      simp only [Left.add, List.cons_append, List.nil_append, List.filter_cons, t, ite_true]
-      exact .cons ⟨rfl, rfl, hd, rfl⟩ ih
-    | exit _ _ _ _ _ _ _ _ _ p => exact plain rfl (no p)
-    | bounce _ _ _ _ _ kind more =>
-      have k : kind &&& 0xff#64 ≠ kToken := by
-        rcases more with rfl | rfl
-        · exact (show kCall &&& 0xff#64 ≠ kToken by decide)
-        · exact (show kAccount &&& 0xff#64 ≠ kToken by decide)
-      exact plain (no k) (no (show kBack &&& 0xff#64 ≠ kToken by decide))
-    | deposit | credit => exact plain (no (show kValue &&& 0xff#64 ≠ kToken by decide)) rfl
-    | call => exact plain (no (show kCall &&& 0xff#64 ≠ kToken by decide)) rfl
-    | arrive => exact plain (no (show kAccount &&& 0xff#64 ≠ kToken by decide)) rfl
-    | _ => exact plain rfl rfl
-
-/-- **Every token that a batch pays out came in with it.** Its exits of tokens are, one for one and in their order, the entries of tokens that it took: as many, of the
-same mint, to whom the entry names. So no transaction pays tokens, whatever its evidence says, and nobody is paid tokens out of what others brought. -/
-theorem tokens_go_back {pre inst post : Dg} {x : Left} (h : BookStep H Q pre inst post x) :
-    EachBack H Q (x.deposits.filter Crossing.token) (x.exits.filter Crossing.token) := by
-  obtain ⟨_, _, _, _, _, _, _, run⟩ := h
-  exact run_tokens run
-
-/-- **An exit of tokens has its entry** in the same batch. -/
-theorem token_exit_came_in {pre inst post : Dg} {x : Left} (h : BookStep H Q pre inst post x) {e : Crossing} (m : e ∈ x.exits) (t : e.token = true) :
-    ∃ d ∈ x.deposits, GivesBack H Q d e := by
-  obtain ⟨d, m', g⟩ := (tokens_go_back h).mem e (List.mem_filter.2 ⟨m, t⟩)
-  exact ⟨d, (List.mem_filter.1 m').1, g⟩
-
-/-- **A transaction's exit is never of tokens**: whatever a transaction owes, the book does not let such an exit out. -/
+/-- **An exit in lamports never says that it is of tokens**: L1 would pay it from a mint's reserve, and the accounts here gave up lamports. -/
 #tooth tooth_a_transaction_pays_tokens : ∀ {c c' : Cx} {x : Left}, Step H Q 9 c x c' → ∀ e ∈ x.exits, e.token = false := by
   intro c c' x step
   cases step with
@@ -320,7 +347,7 @@ theorem token_exit_came_in {pre inst post : Dg} {x : Left} (h : BookStep H Q pre
     rw [List.mem_singleton.1 m]
     exact Bool.eq_false_iff.2 fun t => plain (Crossing.token_iff.1 t)
 
-#assert_std_axioms free_put lamports_le backed_stays deposit_never_blocks call_never_blocks no_address_squatting
-  tokens_never_block run_tokens tokens_go_back token_exit_came_in tooth_a_transaction_pays_tokens
+#assert_std_axioms free_put reg_put lamports_le backed_stays deposit_never_blocks call_never_blocks no_address_squatting
+  tokens_never_block tooth_a_transaction_pays_tokens
 
 end PanZk.Zkvm.SolanaSquared.Book

@@ -22,7 +22,7 @@ instance and the digest. The replies to its reads and hashes must agree with the
 same arena and sponge as the step. -/
 def CheckedAt (k : Nat) (mem : Heap) (sponge : SpongeRel) (inst y : Dg) : Prop :=
   ∃ (i : Nat) (c : Dsig.Compiler.SlabCircuit.SlabCircuit) (a b fuel : Word) (cs : List Word) (rs : List Reply),
-    k = 26 + i ∧ venues[i]? = some c ∧ cs.length = 8 ∧
+    k = 28 + i ∧ venues[i]? = some c ∧ cs.length = 8 ∧
     dgAt cs 0 = inst ∧ dgAt cs 4 = y ∧
     let run := evalSrc (venueSrc i c) a b fuel cs rs
     run.status = 0#64 ∧ ∀ qr ∈ run.log, ReplyOk mem sponge qr
@@ -62,9 +62,9 @@ def contracts (H : Comp) (Q : Asked) (sponge : SpongeRel) : BookContracts nodeBo
   if k = 0 then fun mem _ _ cs ret => cs.length = 8 ∧
     Settled H Q mem sponge (dgAt cs 0) (dgAt cs 4) (recAt mem (mem ret).1)
       ((List.range 13).map (spineWord mem (mem ret).2))
-  else if k < 22 then stepContracts H Q k
-  else if k = 22 then fun mem _ _ cs ret => cs.length = 8 ∧ Entry H Q mem (dgAt cs 0) (dgAt cs 4) ret
-  else if k ≤ 25 then fun mem _ _ cs ret => cs.length = 16 ∧
+  else if k < 24 then stepContracts H Q k
+  else if k = 24 then fun mem _ _ cs ret => cs.length = 8 ∧ Entry H Q mem (dgAt cs 0) (dgAt cs 4) ret
+  else if k ≤ 27 then fun mem _ _ cs ret => cs.length = 16 ∧
     Walk H Q (Checked mem sponge (dgAt cs 12)) (dgAt cs 0) (dgAt cs 4) (dgAt cs 8) (recAt mem ret)
   else fun mem _ _ cs _ => cs.length = 8 ∧ CheckedAt k mem sponge (dgAt cs 0) (dgAt cs 4)
 
@@ -115,8 +115,8 @@ private theorem start (hs : IsComp H Q sponge) :
 private theorem checkedRegion {i : Nat} {c : Dsig.Compiler.SlabCircuit.SlabCircuit} (hc : venues[i]? = some c) :
     RegionSatisfiesContract nodeBook sponge (contracts H Q sponge) (venueSrc i c) := by
   intro mem a b fuel cs rs len st log
-  have src := (semRegionC_no_slots (26 + i) s!"ssq_venue_{i}" 1 8 (venueCheck i c)).1
-  have hi : (venueSrc i c).regionId = 26 + i := by unfold venueSrc; rw [src]
+  have src := (semRegionC_no_slots (28 + i) s!"ssq_venue_{i}" 1 8 (venueCheck i c)).1
+  have hi : (venueSrc i c).regionId = 28 + i := by unfold venueSrc; rw [src]
   have hn : (venueSrc i c).ncarry = 8 := by unfold venueSrc; rw [src]
   rw [hn] at len
   rw [hi]
@@ -147,7 +147,7 @@ private theorem visit_bwp {mem : Heap} {V : Nat → Word} {g : W .mask} {n : Nat
   have h := h rfl rfl
   have gt := gt rfl
   rw [hk] at gt
-  have big : 22 < (V tag.1.id).toNat := gt
+  have big : 24 < (V tag.1.id).toNat := gt
   dsimp only [contracts] at h
   rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)] at h
   split at h
@@ -226,7 +226,7 @@ private theorem dischargeRegion (hs : IsComp H Q sponge) :
   intro _ _ _ _ ⟨_, _, checked, _⟩
   have checked := checked rfl rfl
   rw [hk] at gt
-  have big : 25 < (V data.1.id).toNat := gt
+  have big : 27 < (V data.1.id).toNat := gt
   dsimp only [contracts] at checked
   rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)] at checked
   have ok : Checked mem sponge (DW.v V (dwAt 14)) (y.v V) := ⟨_, checked.2⟩

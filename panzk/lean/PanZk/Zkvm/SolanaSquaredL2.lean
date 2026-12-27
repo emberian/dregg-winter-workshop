@@ -27,7 +27,7 @@ carries every way to act, cleared together:
 
 **What the theorems say, and what they need.**
 
-* `solanaSquared_zero_inflation`: over any batch, of each asset, what the ledger holds changes by what the vault took
+* `solanaSquared_zero_inflation`: over any batch, of each asset that the vault counts, what the ledger holds changes by what the vault took
   in less what it paid out. It holds **for every backend**, one that accepts every proof included: the kernel computes
   what each account holds, before and after, and refuses an action that does not balance. A key's owner can prove
   anything about its own state and mints nothing. `solanaSquared_bridged`: for an asset of the bridge no account of the
@@ -306,6 +306,8 @@ structure Deposit where
   call : Option Digest := none
   /-- The digest of the owner and the data of an account that comes down whole (`AccountHomes`). -/
   account : Option Digest := none
+  /-- The registry entry without which nobody is credited: that of a mint of L1. -/
+  entry : Option Digest := none
   deriving DecidableEq, Repr
 
 structure Config where
@@ -333,6 +335,26 @@ structure Config where
   subAsset : Key → BitVec 64 → Asset := SolanaSquared.subAsset
   /-- Preimage opening of an active derived bearer sub-asset to its unique issuing `home` `VkAccount` and `kind`. -/
   subAssetOwner : Asset → Option (Key × BitVec 64) := fun _ => none
+  /-- Assets of L1 whose reserve the state does not count beside the ledger: what the ledger holds is the count (`supply_gains`). Never lamports (`counted`). -/
+  aside : Asset → Bool := fun _ => false
+  /-- Whether an account has room for so much more of an asset, where the ledger's commitment has not room for every balance. Lamports always have. -/
+  room : Account → Asset → Nat → Bool := fun _ _ _ => true
+
+/-- The state's vault has a balance of `a`. -/
+def Config.counted (cfg : Config) (a : Asset) : Bool := a == native || !cfg.aside a
+
+/-- The exits that the state's vault pays. -/
+def Config.paid (cfg : Config) (x : List (Asset × Nat)) : List (Asset × Nat) := x.filter fun e => cfg.counted e.1
+
+@[simp] theorem counted_native (cfg : Config) : cfg.counted native = true := by simp [Config.counted]
+
+theorem counted_of {cfg : Config} {a : Asset} (h : cfg.aside a = false) : cfg.counted a = true := by simp [Config.counted, h]
+
+@[simp] theorem paid_nil (cfg : Config) : cfg.paid [] = [] := rfl
+
+/-- Where nothing is set aside the vault pays every exit. -/
+theorem paid_all {cfg : Config} (h : ∀ a, cfg.aside a = false) (x : List (Asset × Nat)) : cfg.paid x = x :=
+  List.filter_eq_self.2 fun e _ => counted_of (h e.1)
 
 variable {P : Type}
 
@@ -620,7 +642,7 @@ def clear (cfg : Config) (be : Backend P) (s : L2State) (e : Exec P) : Option L2
       match legAllCfg cfg be e.tx s.slot l e.legs with
       | none => none
       | some l' =>
-        let vault := adjust s.vault (neg (amounts e.exits))
+        let vault := adjust s.vault (neg (amounts (cfg.paid e.exits)))
         if balanced (flow e written) && solvent vault then
           some { s with accounts := l', vault, fees := s.fees + e.fee, done := e.tx :: s.done }
         else none
@@ -654,8 +676,20 @@ def credited (cfg : Config) (l : Ledger) (d : Deposit) : Option Account :=
   else match d.account with
   | some x => arrived cfg l d x
   | none => match get d.to l with
-    | some v => creditTo d.asset d.amount v
+    | some v => if d.asset = native ∨ cfg.room v d.asset d.amount = true then creditTo d.asset d.amount v else none
     | none => if d.asset = native ∧ free cfg d.to l = true then some (.svm d.amount none cfg.empty) else none
+
+/-- The same in the state: where the deposit is of a mint of L1, only when that is registered. -/
+def taken (cfg : Config) (s : L2State) (d : Deposit) : Option Account :=
+  if d.entry.all s.registry.contains then credited cfg s.accounts d else none
+
+theorem taken_some {cfg : Config} {s : L2State} {d : Deposit} {v : Account} (h : taken cfg s d = some v) : credited cfg s.accounts d = some v := by
+  unfold taken at h; split at h
+  · exact h
+  · cases h
+
+@[simp] theorem taken_plain {cfg : Config} {s : L2State} {d : Deposit} (h : d.entry = none) : taken cfg s d = credited cfg s.accounts d := by
+  simp [taken, h]
 
 def admits (be : Backend P) (floor : Option Digest) (vk : Digest) (p : P) : Bool :=
   match floor with
@@ -693,10 +727,10 @@ def apply (cfg : Config) (be : Backend P) (s : L2State) : Action P → Option L2
     match cfg.deposits[s.inbox]? with
     | none => none
     | some d =>
-      match credited cfg s.accounts d with
+      match taken cfg s d with
       | none => none
-      | some v => some { s with accounts := put d.to v s.accounts, vault := bump d.asset d.amount s.vault, inbox := s.inbox + 1 }
-  | .refund d => if cfg.deposits[s.inbox]? = some d ∧ (credited cfg s.accounts d = none ∨ d.call.isSome = true ∨ d.account.isSome = true) then some { s with inbox := s.inbox + 1 } else none
+      | some v => some { s with accounts := put d.to v s.accounts, vault := if cfg.counted d.asset then bump d.asset d.amount s.vault else s.vault, inbox := s.inbox + 1 }
+  | .refund d => if cfg.deposits[s.inbox]? = some d ∧ (taken cfg s d = none ∨ d.call.isSome = true ∨ d.account.isSome = true) then some { s with inbox := s.inbox + 1 } else none
   | .tick => some { s with slot := s.slot + 1 }
 
 def applyAll (cfg : Config) (be : Backend P) (s : L2State) : List (Action P) → Option L2State
@@ -827,8 +861,8 @@ theorem legAllCfg_held {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat
 theorem clear_some {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : clear cfg be s e = some s') :
     s.done.contains e.tx = false ∧ (e.writes = [] ∨ evidenceOk be (statementOf s e) e.evidence = true) ∧
     ∃ l written l', writeAll cfg s.accounts e.writes = some (l, written) ∧ legAllCfg cfg be e.tx s.slot l e.legs = some l' ∧
-      balanced (flow e written) = true ∧ solvent (adjust s.vault (neg (amounts e.exits))) = true ∧
-      s' = { s with accounts := l', vault := adjust s.vault (neg (amounts e.exits)), fees := s.fees + e.fee,
+      balanced (flow e written) = true ∧ solvent (adjust s.vault (neg (amounts (cfg.paid e.exits)))) = true ∧
+      s' = { s with accounts := l', vault := adjust s.vault (neg (amounts (cfg.paid e.exits))), fees := s.fees + e.fee,
                     done := e.tx :: s.done } := by
   unfold clear at h
   split at h
@@ -998,7 +1032,10 @@ theorem credited_cases {cfg : Config} {l : Ledger} {d : Deposit} {v : Account} (
       · rename_i c; exact .inr (.inr ⟨e, c.1, _, (Option.some.inj h).symm⟩)
       · cases h
   split at h
-  · rename_i old e; exact .inl ⟨old, e, h⟩
+  · rename_i old e
+    split at h
+    · exact .inl ⟨old, e, h⟩
+    · cases h
   · rename_i e
     split at h
     · rename_i c; exact .inr (.inr ⟨e, c.1, _, (Option.some.inj h).symm⟩)
@@ -1035,7 +1072,7 @@ theorem deposit_never_waits {cfg : Config} {be : Backend P} {s : L2State} {d : D
     ((apply cfg be s .deposit).isSome = true ∧ apply cfg be s (.refund d) = none) ∨
       (apply cfg be s .deposit = none ∧ apply cfg be s (.refund d) = some { s with inbox := s.inbox + 1 }) := by
   simp only [apply, next, true_and, plain, alone]
-  cases credited cfg s.accounts d with
+  cases taken cfg s d with
   | none => exact .inr ⟨rfl, by simp⟩
   | some v => exact .inl ⟨rfl, by simp⟩
 
@@ -1058,6 +1095,7 @@ theorem account_arrives {cfg : Config} {be : Backend P} {s s' : L2State} {d : De
   · cases h
   rename_i v e
   obtain rfl := (Option.some.inj h).symm
+  have e := taken_some e
   simp only [credited, acc] at e
   split at e
   · cases e
@@ -1078,15 +1116,24 @@ theorem account_arrives {cfg : Config} {be : Backend P} {s s' : L2State} {d : De
     · cases e
 
 theorem refund_some {cfg : Config} {be : Backend P} {s s' : L2State} {d : Deposit} (h : apply cfg be s (.refund d) = some s') :
-    cfg.deposits[s.inbox]? = some d ∧ (credited cfg s.accounts d = none ∨ d.call.isSome = true ∨ d.account.isSome = true) ∧ s' = { s with inbox := s.inbox + 1 } := by
+    cfg.deposits[s.inbox]? = some d ∧ (taken cfg s d = none ∨ d.call.isSome = true ∨ d.account.isSome = true) ∧ s' = { s with inbox := s.inbox + 1 } := by
   simp only [apply] at h
   split at h
   · rename_i c; exact ⟨c.1, c.2, (Option.some.inj h).symm⟩
   · cases h
 
-/-- **One action changes what the ledger holds by what the vault's balance changes.** -/
+theorem net_paid {cfg : Config} {a : Asset} (k : cfg.counted a = true) : ∀ x : List (Asset × Nat), net (amounts (cfg.paid x)) a = net (amounts x) a
+  | [] => rfl
+  | (b, n) :: x => by
+    have ih := net_paid k x
+    simp only [Config.paid, List.filter_cons] at ih ⊢
+    by_cases e : b = a
+    · subst e; simp only [k, ite_true, amounts, List.map_cons, net] at ih ⊢; omega
+    · split <;> simp only [amounts, List.map_cons, net, ite_eq_right e] at ih ⊢ <;> omega
+
+/-- **One action changes what the ledger holds by what the vault's balance changes**, of every asset that the vault counts. Of another `supply_gains` says it. -/
 theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P}
-    (h : apply cfg be s act = some s') (a : Asset) : supply s' a - supply s a = net s'.vault a - net s.vault a := by
+    (h : apply cfg be s act = some s') (a : Asset) (k : cfg.counted a = true := by first | exact counted_native _ | rfl | assumption) : supply s' a - supply s a = net s'.vault a - net s.vault a := by
   cases act with
   | exec e =>
     obtain ⟨_, _, l, written, l', ew, el, bal, _, rfl⟩ := clear_some (exec_clears h).2
@@ -1094,7 +1141,7 @@ theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : 
     have w := writeAll_held a _ ew
     have g := legAllCfg_held a _ el
     simp only [flow, net_append, net] at b
-    simp only [supply, net_adjust, net_neg]
+    simp only [supply, net_adjust, net_neg, net_paid k]
     split at b <;> rename_i c <;> simp only [c, ite_true, ite_false] <;> omega
   | register vk => obtain rfl := (Option.some.inj h).symm; simp [supply]
   | create vk floor c n p =>
@@ -1116,15 +1163,15 @@ theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : 
     · cases h
     rename_i v ev
     obtain rfl := (Option.some.inj h).symm
-    have cr := credited_holds ev a
-    simp only [supply, held_put, net_bump, cr]; omega
+    have cr := credited_holds (taken_some ev) a
+    by_cases e : d.asset = a
+    · subst e; simp only [supply, held_put, k, ite_true, net_bump, cr]; omega
+    · simp only [ite_eq_right e] at cr
+      split <;> simp only [supply, held_put, net_bump, ite_eq_right e, cr] <;> omega
   | refund d => obtain ⟨_, _, rfl⟩ := refund_some h; simp [supply]
   | tick => obtain rfl := (Option.some.inj h).symm; simp [supply]
 
-/-- **No action of any mix mints.** Over a batch of Solana transactions, conservation steps, proofs under keys anyone
-registered, upgrades, deposits and exits, and for every asset: what the ledger holds changes by exactly what the L1
-vault took in less what it paid out. Nothing is assumed of the verifiers: this is the kernel's own arithmetic. -/
-theorem solanaSquared_zero_inflation {cfg : Config} {be : Backend P} (a : Asset) :
+theorem zero_inflation_of {cfg : Config} {be : Backend P} (a : Asset) (k : cfg.counted a = true) :
     ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' →
       supply s' a - supply s a = net s'.vault a - net s.vault a
   | [], s, s', h => by obtain rfl := (Option.some.inj h).symm; omega
@@ -1133,9 +1180,16 @@ theorem solanaSquared_zero_inflation {cfg : Config} {be : Backend P} (a : Asset)
     split at h
     · cases h
     · rename_i s₁ e
-      have h₁ := apply_conserves e a
-      have h₂ := solanaSquared_zero_inflation a acts h
+      have h₁ := apply_conserves e a k
+      have h₂ := zero_inflation_of a k acts h
       omega
+
+/-- **No action of any mix mints.** Over a batch of Solana transactions, conservation steps, proofs under keys anyone
+registered, upgrades, deposits and exits, and for every asset that the vault counts: what the ledger holds changes by exactly what the L1
+vault took in less what it paid out. Nothing is assumed of the verifiers: this is the kernel's own arithmetic. -/
+theorem solanaSquared_zero_inflation {cfg : Config} {be : Backend P} (a : Asset) (acts : List (Action P)) {s s' : L2State} (h : applyAll cfg be s acts = some s')
+    (k : cfg.counted a = true := by first | exact counted_native _ | rfl | assumption) :
+    supply s' a - supply s a = net s'.vault a - net s.vault a := zero_inflation_of a k acts h
 
 /-! ### Assets of the bridge are backed one for one -/
 
@@ -1242,7 +1296,7 @@ theorem apply_unissued {cfg : Config} {be : Backend P} {s s' : L2State} {act : A
     obtain rfl := (Option.some.inj h).symm
     refine u.put _ fun n b m d hv => ?_
     subst hv
-    rcases credited_cases ev with ⟨old, eo, ec⟩ | ⟨_, _, _, _, q⟩ | ⟨_, _, _, q⟩
+    rcases credited_cases (taken_some ev) with ⟨old, eo, ec⟩ | ⟨_, _, _, _, q⟩ | ⟨_, _, _, q⟩
     rotate_left
     · cases q
     · cases q
@@ -1300,8 +1354,9 @@ theorem supply_circulating {cfg : Config} {s : L2State} (u : Unissued cfg s.acco
 whoever's keys the batch's proofs are under. -/
 theorem solanaSquared_bridged {cfg : Config} {be : Backend P} {acts : List (Action P)} {s s' : L2State}
     (h : applyAll cfg be s acts = some s') (u : Unissued cfg s.accounts) {a : Asset} (br : cfg.bridged a = true)
-    (backed : circulating s a = net s.vault a) : circulating s' a = net s'.vault a := by
-  have z := solanaSquared_zero_inflation a acts h
+    (backed : circulating s a = net s.vault a) (k : cfg.counted a = true := by first | exact counted_native _ | rfl | assumption) :
+    circulating s' a = net s'.vault a := by
+  have z := zero_inflation_of a k acts h
   rw [supply_circulating u br, supply_circulating (applyAll_unissued acts h u) br] at z
   omega
 
@@ -1453,7 +1508,7 @@ theorem apply_subAsset_inv {cfg : Config} {be : Backend P} {a : Asset}
     obtain rfl := (Option.some.inj h).symm
     refine ⟨u.put _ fun n b m dg hv => ?_, ps.put _ fun w hv => ?_⟩
     · subst hv
-      rcases credited_cases ev with ⟨old, eo, ec⟩ | ⟨_, _, _, _, q⟩ | ⟨_, _, _, q⟩
+      rcases credited_cases (taken_some ev) with ⟨old, eo, ec⟩ | ⟨_, _, _, _, q⟩ | ⟨_, _, _, q⟩
       · cases old with
         | svm _ t _ =>
           cases t with
@@ -1470,7 +1525,7 @@ theorem apply_subAsset_inv {cfg : Config} {be : Backend P} {a : Asset}
       · cases q
       · cases q
     · subst hv
-      rcases credited_cases ev with ⟨old, eo, ec⟩ | ⟨_, _, _, _, q⟩ | ⟨_, _, _, q⟩
+      rcases credited_cases (taken_some ev) with ⟨old, eo, ec⟩ | ⟨_, _, _, _, q⟩ | ⟨_, _, _, q⟩
       · cases old with
         | svm _ t _ =>
           cases t with
@@ -1652,12 +1707,12 @@ theorem nonbridged_vault_zero {cfg : Config} {be : Backend P} {a : Asset} (nbr :
         cases act with
         | exec ex =>
           obtain ⟨_, _, _, _, _, _, _, _, sv, rfl⟩ := clear_some (exec_clears e).2
-          have ge0 : 0 ≤ net (adjust s.vault (neg (amounts ex.exits))) a := net_nonneg_of_solvent sv
-          have le0 : net (adjust s.vault (neg (amounts ex.exits))) a ≤ 0 := by
+          have ge0 : 0 ≤ net (adjust s.vault (neg (amounts (cfg.paid ex.exits)))) a := net_nonneg_of_solvent sv
+          have le0 : net (adjust s.vault (neg (amounts (cfg.paid ex.exits)))) a ≤ 0 := by
             rw [net_adjust, vz, net_neg]
-            have := net_amounts_nonneg a ex.exits
+            have := net_amounts_nonneg a (cfg.paid ex.exits)
             omega
-          show net (adjust s.vault (neg (amounts ex.exits))) a = 0
+          show net (adjust s.vault (neg (amounts (cfg.paid ex.exits)))) a = 0
           omega
         | register _ => obtain rfl := (Option.some.inj e).symm; exact vz
         | create _ _ _ _ _ => obtain ⟨_, _, _, _, rfl⟩ := create_some e; exact vz
@@ -1675,14 +1730,17 @@ theorem nonbridged_vault_zero {cfg : Config} {be : Backend P} {a : Asset} (nbr :
           · cases e
           rename_i v ev
           obtain rfl := (Option.some.inj e).symm
+          have ev := taken_some ev
           unfold credited at ev
           split at ev
           · cases ev
           rename_i hbr
           simp only [Bool.not_eq_true', Bool.not_eq_false] at hbr
           have hne : d.asset ≠ a := fun q => by rw [q, nbr] at hbr; cases hbr
-          rw [net_bump, vz, ite_eq_right hne]
-          omega
+          show net (if cfg.counted d.asset then bump d.asset d.amount s.vault else s.vault) a = 0
+          split
+          · rw [net_bump, vz, ite_eq_right hne]; omega
+          · exact vz
         | refund _ => obtain ⟨_, _, rfl⟩ := refund_some e; exact vz
         | tick => obtain rfl := (Option.some.inj e).symm; exact vz
       exact nonbridged_vault_zero nbr acts h step
@@ -1702,7 +1760,8 @@ theorem subAsset_sole_issuer_backed {cfg : Config} {be : Backend P} {home : Key}
     (u0 : Unminted a s.accounts)
     (ps0 : EntriesPortSolvent cfg s.accounts)
     (sup0 : supply s a = 0)
-    (v0 : net s.vault a = 0) :
+    (v0 : net s.vault a = 0)
+    (k : cfg.counted a = true := by first | exact counted_native _ | rfl | assumption) :
     (∀ e ∈ s'.accounts, e.1 ≠ home → 0 ≤ net e.2.holds a) ∧
       bearerCirculating home s'.accounts a = - net (heldBy (get home s'.accounts)) a := by
   have nbr := isHomeSubAsset_not_bridged own
@@ -1710,7 +1769,7 @@ theorem subAsset_sole_issuer_backed {cfg : Config} {be : Backend P} {home : Key}
   obtain ⟨u', ps'⟩ := applyAll_subAsset_inv noMint acts run u0 ps0
   have nd' := applyAll_nodup_keys acts run nd
   have vz' := nonbridged_vault_zero nbr acts run v0
-  have z := solanaSquared_zero_inflation a acts run
+  have z := zero_inflation_of a k acts run
   rw [sup0, v0, vz'] at z
   have sup' : supply s' a = 0 := by omega
   unfold supply at sup'
@@ -1851,7 +1910,7 @@ theorem vkAccount_needs_its_key {cfg : Config} {be : Backend P} {s s' : L2State}
     obtain rfl := (Option.some.inj h).symm
     by_cases q : d.to = k
     · subst q
-      obtain ⟨old, eo, ec⟩ := (credited_cases eu).resolve_right fun r => by
+      obtain ⟨old, eo, ec⟩ := (credited_cases (taken_some eu)).resolve_right fun r => by
         rw [g] at r; rcases r with ⟨_, _, e, _⟩ | ⟨e, _⟩ <;> cases e
       obtain rfl := Option.some.inj (g.symm.trans eo)
       obtain rfl := (Option.some.inj ec).symm
@@ -2129,8 +2188,8 @@ theorem exec_accepts_cfg {cfg : Config} {be : Backend P} {s : L2State} {e : Exec
     (ok : ∀ w ∈ e.writes, writable cfg w.1 w.2 = true ∧ isVk (get w.1 s.accounts) = false)
     (legs : legAllCfg cfg be e.tx s.slot (putAll s.accounts e.writes) e.legs = some l)
     (even : ∀ a, net (flow e (wrote s.accounts e.writes)) a = 0)
-    (backed : solvent (adjust s.vault (neg (amounts e.exits))) = true) (turn : e.writes = [] ∨ inTurn cfg s e.tx e.evidence = true) :
-    apply cfg be s (.exec e) = some { s with accounts := l, vault := adjust s.vault (neg (amounts e.exits)),
+    (backed : solvent (adjust s.vault (neg (amounts (cfg.paid e.exits)))) = true) (turn : e.writes = [] ∨ inTurn cfg s e.tx e.evidence = true) :
+    apply cfg be s (.exec e) = some { s with accounts := l, vault := adjust s.vault (neg (amounts (cfg.paid e.exits))),
                                              fees := s.fees + e.fee, done := e.tx :: s.done } := by
   have ev : (!(e.writes.isEmpty || (evidenceOk be (statementOf s e) e.evidence && inTurn cfg s e.tx e.evidence))) = false := by
     rcases evidence with h | h
@@ -2153,8 +2212,8 @@ theorem exec_accepts {cfg : Config} {be : Backend P} {s : L2State} {e : Exec P} 
     (ok : ∀ w ∈ e.writes, writable cfg w.1 w.2 = true ∧ isVk (get w.1 s.accounts) = false)
     (legs : legAll be e.tx s.slot (putAll s.accounts e.writes) e.legs = some l)
     (even : ∀ a, net (flow e (wrote s.accounts e.writes)) a = 0)
-    (backed : solvent (adjust s.vault (neg (amounts e.exits))) = true) (turn : e.writes = [] ∨ inTurn cfg s e.tx e.evidence = true) :
-    apply cfg be s (.exec e) = some { s with accounts := l, vault := adjust s.vault (neg (amounts e.exits)),
+    (backed : solvent (adjust s.vault (neg (amounts (cfg.paid e.exits)))) = true) (turn : e.writes = [] ∨ inTurn cfg s e.tx e.evidence = true) :
+    apply cfg be s (.exec e) = some { s with accounts := l, vault := adjust s.vault (neg (amounts (cfg.paid e.exits))),
                                              fees := s.fees + e.fee, done := e.tx :: s.done } :=
   exec_accepts_cfg does fresh evidence distinct ok (legAllCfg_of_legAll cfg legs) even backed turn
 
@@ -2256,7 +2315,7 @@ theorem vk_by_create {cfg : Config} {be : Backend P} {s s' : L2State} {act : Act
     split at gw
     · rename_i q
       obtain rfl := Option.some.inj gw
-      rcases credited_cases eu with ⟨old, eo, ec⟩ | ⟨_, _, _, _, x⟩ | ⟨_, _, _, x⟩
+      rcases credited_cases (taken_some eu) with ⟨old, eo, ec⟩ | ⟨_, _, _, _, x⟩ | ⟨_, _, _, x⟩
       · cases old with
         | svm l t x => cases t <;> simp only [creditTo] at ec <;> (repeat' split at ec) <;> simp at ec
         | mint l b s x => simp only [creditTo] at ec; split at ec <;> simp at ec
@@ -2756,7 +2815,7 @@ theorem floorSound : FloorSound be allows := by
 def cfg : Config where
   bridged a := a == usd
   assetOf _ := 0#64
-  deposits := [⟨usd, 500, cell, none, none⟩]
+  deposits := [⟨usd, 500, cell, none, none, none⟩]
   empty := 0#400
   names tx := some (if tx = 1#400 then [payer, wallet] else if tx = 2#400 then [wallet, cell] else if tx = 3#400 then [cell, pool]
     else if tx = 5#400 then [pool] else [])
@@ -2905,13 +2964,13 @@ Reusing the transfer digest for a handover lets a change of the cell's key consu
 
 /-- Lamports to an address with no account make one. -/
 theorem deposit_makes_an_account :
-    ((apply { cfg with bridged := fun _ => true, deposits := [⟨native, 5, 9#400, none, none⟩] } be start .deposit).bind
+    ((apply { cfg with bridged := fun _ => true, deposits := [⟨native, 5, 9#400, none, none, none⟩] } be start .deposit).bind
       fun s => get 9#400 s.accounts) = some (.svm 5 none 0#400) := by kernel_decide
 
 /-- **Somebody else's key at an address.** The pool's owner names the wallet's key's address by no account of their own: an account they make is at
 another. And five lamports sent ahead to the address of an account do not stop it from being made, and are the account's. -/
 #tooth tooth_an_account_is_where_it_says :
-    let c : Config := { cfg with bridged := fun _ => true, deposits := [⟨native, 5, cfg.home keyFolded none 7#400 0, none, none⟩] }
+    let c : Config := { cfg with bridged := fun _ => true, deposits := [⟨native, 5, cfg.home keyFolded none 7#400 0, none, none, none⟩] }
     let mine := c.home keyFolded none 7#400 0
     (∀ n < 8, ((apply c be start (.create keyAny none 7#400 n ())).map fun s => get mine s.accounts) = some none) ∧
       ((applyAll c be start [.deposit, .create keyAny none 7#400 0 (), .create keyFolded none 7#400 0 ()]).map fun s => get mine s.accounts) =
@@ -2922,24 +2981,24 @@ another. And five lamports sent ahead to the address of an account do not stop i
 of a ledger with sixteen places. It is not credited, whoever proposes; it leaves again, the pool's account is as it was, and
 the deposit behind it is taken in. Where it can be credited it may not be sent back. -/
 #tooth tooth_a_colliding_deposit_does_not_wait :
-    let c : Config := { cfg with bridged := fun _ => true, place := fun k => k.toNat % 16, deposits := [⟨native, 5, 20#400, none, none⟩, ⟨native, 7, pool, none, none⟩] }
-    apply c be start .deposit = none ∧ apply c be start (.refund ⟨native, 6, 20#400, none, none⟩) = none ∧
-      ((applyAll c be start [.refund ⟨native, 5, 20#400, none, none⟩, .deposit]).map fun s => (s.inbox, get 20#400 s.accounts, get pool s.accounts)) =
+    let c : Config := { cfg with bridged := fun _ => true, place := fun k => k.toNat % 16, deposits := [⟨native, 5, 20#400, none, none, none⟩, ⟨native, 7, pool, none, none, none⟩] }
+    apply c be start .deposit = none ∧ apply c be start (.refund ⟨native, 6, 20#400, none, none, none⟩) = none ∧
+      ((applyAll c be start [.refund ⟨native, 5, 20#400, none, none, none⟩, .deposit]).map fun s => (s.inbox, get 20#400 s.accounts, get pool s.accounts)) =
         some (2, none, some (.vk ⟨keyAny, none, 0#400, [(native, 307)], 0⟩)) ∧
-      applyAll c be start [.refund ⟨native, 5, 20#400, none, none⟩, .refund ⟨native, 7, pool, none, none⟩] = none := by kernel_decide
+      applyAll c be start [.refund ⟨native, 5, 20#400, none, none, none⟩, .refund ⟨native, 7, pool, none, none, none⟩] = none := by kernel_decide
 
 /-- **A message ordered on L1.** The deposit gives the wallet 30 lamports and orders the transfer with the salt 77, under a backend that takes orders.
 It runs once the deposit is taken in, and not before, nor when the deposit was another's, nor under another salt; or the deposit goes back and
 it does not run. -/
 #tooth tooth_an_order_runs_in_its_turn :
-    let at_ := fun call => { cfg with bridged := fun _ => true, deposits := [⟨native, 30, wallet, call, none⟩], salt := fun tx => if tx = 1#400 then some 77#400 else none }
+    let at_ := fun call => { cfg with bridged := fun _ => true, deposits := [⟨native, 30, wallet, call, none, none⟩], salt := fun tx => if tx = 1#400 then some 77#400 else none }
     let c := at_ (some 77#400)
     let b := { be with ordered := fun _ _ => true, bytecode := fun _ _ => false }
     let t : Exec Unit := ⟨1#400, [(payer, .svm 975 none 0#400), (wallet, .svm 100 (some (usd, 0)) 0#400)], .ordered (), [], [], 5⟩
     (applyAll c b start [.deposit, .exec t]).isSome = true ∧ applyAll c b start [.exec t] = none ∧
       applyAll (at_ none) b start [.deposit, .exec t] = none ∧ applyAll (at_ (some 78#400)) b start [.deposit, .exec t] = none ∧
-      (applyAll c b start [.refund ⟨native, 30, wallet, some 77#400, none⟩]).isSome = true ∧
-      applyAll c b start [.refund ⟨native, 30, wallet, some 77#400, none⟩, .exec t] = none ∧
+      (applyAll c b start [.refund ⟨native, 30, wallet, some 77#400, none, none⟩]).isSome = true ∧
+      applyAll c b start [.refund ⟨native, 30, wallet, some 77#400, none, none⟩, .exec t] = none ∧
       applyAll c b start [.deposit, .exec t, .exec t] = none := by kernel_decide
 
 /-- A commitment for running the court. It has collisions, and none on the states used here (`tooth_broken_is_decided`). -/

@@ -910,7 +910,7 @@ theorem replayCall_stays (cfg : Config) (be : Backend P) (resolve : Digest → O
   intro u w m ok
   obtain ⟨e, _, _, _, _, _, zero, ran⟩ := replayCall_exec ok
   obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := clear_some (exec_clears ran).2
-  simp only [net_adjust, net_neg, zero, Int.neg_zero, Int.add_zero]
+  simp only [net_adjust, net_neg, SolanaSquared.net_paid (SolanaSquared.counted_native cfg), zero, Int.neg_zero, Int.add_zero]
 
 theorem replayCall_shown (cfg : Config) (be : Backend P) (resolve : Digest → Option (Exec P)) :
     Shown cfg be (replayCall cfg be resolve) := by
@@ -928,7 +928,7 @@ open SolanaSquared.Example in
 /-- The 20-lamport transfer pays its fee. Replacing one lamport of the fee by
 a native exit balances the kernel action too, but the desk cannot pay it. -/
 #tooth tooth_replay_separates_fees_from_exits :
-    let c := { SolanaSquared.Example.cfg with salt := fun _ => some 1#400, deposits := [⟨native, 1, payer, some 1#400, none⟩] }
+    let c := { SolanaSquared.Example.cfg with salt := fun _ => some 1#400, deposits := [⟨native, 1, payer, some 1#400, none, none⟩] }
     let b := { SolanaSquared.Example.be with ordered := fun _ _ => true }
     let u := { start with inbox := 1, vault := [(native, 100)] }
     let pay := { transfer with evidence := .ordered () }
@@ -952,8 +952,8 @@ theorem take_moves {cfg : Config} {law : Law} (stays : Stays law) (s : L2State) 
     have more : net u.vault native = net s.vault native + (d.amount : Int) := by
       unfold credit at c
       obtain ⟨v, _, rfl⟩ := Option.map_eq_some_iff.1 c
-      show net (SolanaSquared.bump d.asset d.amount s.vault) native = _
-      rw [net_bump, ite_eq_left lamports]
+      show net (if cfg.counted d.asset then SolanaSquared.bump d.asset d.amount s.vault else s.vault) native = _
+      rw [lamports, SolanaSquared.counted_native, ite_eq_left rfl, net_bump, ite_eq_left rfl]
     cases k : d.call with
     | none => exact .inr ⟨rfl, more⟩
     | some m =>

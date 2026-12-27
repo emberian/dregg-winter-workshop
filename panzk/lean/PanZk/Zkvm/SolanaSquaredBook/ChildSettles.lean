@@ -208,7 +208,7 @@ structure TreeDid (H : Comp) (Q : Asked) (cfg : Config) (be : Backend (Seen M)) 
   root : RootIn H Q s'
   post : rootOf H s' = b.post
   count : w64 acts.length = b.n
-  exits : acts.flatMap exitsOf = b.es.map fun e => e.pays
+  exits : acts.flatMap exitsOf = b.es.map fun e => e.pays H
   inbox : s'.inbox = s.inbox + b.ds.length
 
 /-- **Every ledger of the tree runs.** L1 settled the batch at the top. Then at each ledger `u` of its tree, at any depth, some actions of the kernel take any state under the root that `u` was at to one
@@ -229,7 +229,7 @@ theorem every_ledger_runs {step : Dg → Prop} (sound : Sound H Q A step) (bc : 
   obtain ⟨_, _, o₂, _⟩ := outs_eq outs
   have ds := inBlocks_inj (chain_eq nb hin.deposits hd o₂)
   have close : (∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (treeBackend H Q N V b.inst leg kid) s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = b.post ∧ w64 acts.length = b.n ∧ acts.flatMap exitsOf = b.es.map fun e => e.pays) →
+      rootOf H s' = b.post ∧ w64 acts.length = b.n ∧ acts.flatMap exitsOf = b.es.map fun e => e.pays H) →
       ∃ acts s', TreeDid H Q cfg (treeBackend H Q N V b.inst leg kid) b s s' acts := by
     rintro ⟨acts, s', r, g', w', ri', e', n, ex⟩
     exact ⟨acts, s', r, g', w', ri', e', n, ex, by rw [st.inbox nb g w ri e g' w' ri' e', ds]⟩
@@ -384,7 +384,7 @@ theorem action_vault {s s' : L2State} {a : Action P} (h : apply cfg be s a = som
   cases a with
   | exec e =>
     obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := clear_some (exec_clears h).2
-    simp only [exitsOf, net_adjust, net_neg]; omega
+    simp only [exitsOf, net_adjust, net_neg, net_paid (counted_native cfg)]; omega
   | register => obtain rfl := (Option.some.inj h).symm; simp [exitsOf, amounts, net]
   | create => obtain ⟨_, _, _, _, rfl⟩ := create_some h; simp [exitsOf, amounts, net]
   | upgrade k vk auth p =>
@@ -400,7 +400,9 @@ theorem action_vault {s s' : L2State} {a : Action P} (h : apply cfg be s a = som
     split at h
     · cases h
     obtain rfl := (Option.some.inj h).symm
-    simp only [net_bump, came, cameAt, ed, exitsOf, amounts, List.map_nil, net]; omega
+    by_cases e : d.asset = native
+    · simp only [e, counted_native, ite_true, net_bump, came, cameAt, ed, exitsOf, amounts, List.map_nil, net]; omega
+    · split <;> simp only [net_bump, ite_eq_right e, came, cameAt, ed, exitsOf, amounts, List.map_nil, net] <;> omega
   | refund d =>
     obtain ⟨ed, _, rfl⟩ := refund_some h
     simp only [came, cameAt, ed, exitsOf, amounts, List.map_cons, List.map_nil, net]; omega
@@ -430,16 +432,16 @@ theorem came_next : ∀ {ds : List Crossing} {n : Nat}, NextDeposits H Q cfg n d
       · rw [Crossing.lamports_of (by rw [k]; decide)]; simp
       · rw [Crossing.lamports_of (by rw [k]; decide)]; simp
       · rw [Crossing.lamports_of (by rw [k]; decide)]; simp
-      · rw [Crossing.lamports_token k]; simp [mintAsset_ne_native mint]
+      · rw [Crossing.lamports_token k]; simp [mintAsset_ne_native H d.kind mint]
     rw [show n + (d :: ds).length = n + 1 + ds.length by simp only [List.length_cons]; omega, this]
     simp only [came, one, total', List.map_cons, List.sum_cons]; omega
 
-theorem net_exits : ∀ es : List Crossing, net (amounts (es.map fun e => e.pays)) native = total' es
+theorem net_exits : ∀ es : List Crossing, net (amounts (es.map fun e => e.pays H)) native = total' es
   | [] => rfl
   | e :: es => by
     have := net_exits es
     by_cases t : e.kind &&& 0xff#64 = kToken
-    · simp only [amounts, total', List.map_cons, List.sum_cons, Crossing.pays_token t, Crossing.lamports_token t, net, ite_eq_right (mintAsset_ne_native e.data)] at this ⊢
+    · simp only [amounts, total', List.map_cons, List.sum_cons, Crossing.pays_token t, Crossing.lamports_token t, net, ite_eq_right (mintAsset_ne_native H e.kind e.data)] at this ⊢
       omega
     · simp only [amounts, total', List.map_cons, List.sum_cons, Crossing.pays_of t, Crossing.lamports_of t, net, ite_true] at this ⊢
       omega
@@ -621,10 +623,10 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
       · exact .inr (up ((all t z).resolve_left (by rw [et]; exact q)) fun m l => q (mine t z m l))
     have none_ : ∀ {l : List Dg}, l = [] → ∀ z ∈ l, Other H Q z := fun e z m => by rw [e] at m; cases m
     cases step with
-    | tick _ idle | register _ _ _ idle | mint _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
+    | tick _ idle | register _ _ _ idle | mint _ _ _ idle | bridge _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | deposit _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | credit _ _ _ _ _ _ _ _ idle | arrive _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
-    | tokens _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
+    | tokens _ _ _ _ _ _ _ _ idle | bring _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | bounce _ _ _ _ _ _ _ idle _ _ _ _ _ hs =>
       exact ⟨fun _ => alone idle fun z m => by rw [List.mem_singleton.1 m]; exact ⟨_, _, rfl, hs.2.2.2.1, by simp⟩, fun b => absurd idle b⟩
     | create _ _ _ _ _ _ floored _ _ _ idle _ _ _ _ _ _ _ _ hf =>
@@ -655,6 +657,13 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
         exact l.one nb ⟨_, _, _, _, _, _, _, _, _, _, rfl, hl⟩
       · simp at m
     | exit _ e rest opened _ _ _ _ _ _ hp owes _ =>
+      refine ⟨fun o => absurd o opened, fun _ => ?_⟩
+      obtain ⟨left, ks, more, h₁, h₂, h₃, h₄, h₅, all⟩ := ih.2 opened
+      simp only at h₁
+      subst h₁
+      exact ⟨e :: left, ks, more, owes, ⟨hp.1, hp.2.1, hp.2.2, h₂⟩, h₃, h₄, by simp only [Left.add, h₅, List.cons_append, List.nil_append],
+        fun t z => (all t z).imp id fun p => up p fun m => by cases m⟩
+    | send _ e rest _ _ opened _ _ _ _ _ _ hp owes _ =>
       refine ⟨fun o => absurd o opened, fun _ => ?_⟩
       obtain ⟨left, ks, more, h₁, h₂, h₃, h₄, h₅, all⟩ := ih.2 opened
       simp only at h₁
@@ -782,7 +791,7 @@ theorem landing_is_paid (bc : BookCfg H Q cfg) {s s' : L2State} {e : Exec P}
   refine ⟨ok, key, dest, fit.value _ (List.mem_append_right _ (List.mem_filter.1 land).1), all, before, after, hv, hw, ?_⟩
   have out := bal native
   have amount : net (ofDeltas a.deltas) native = g.gain.toInt := by rw [delta]; simp [deltasOf, ofDeltas, net]
-  have paid : ((batch.es.filter fun x => !x.lands).map fun x => (native, x.n.toNat)) = (batch.es.filter fun x => !x.lands).map fun e => e.pays :=
+  have paid : ((batch.es.filter fun x => !x.lands).map fun x => (native, x.n.toNat)) = (batch.es.filter fun x => !x.lands).map fun e => e.pays H :=
     List.map_congr_left fun y m => (Crossing.pays_of (by rw [fit.value y (List.mem_append_right _ (List.mem_filter.1 m).1)]; decide)).symm
   rw [amount, fit.gain, exits, paid, net_exits, ite_eq_left rfl, total_split batch.es] at out
   omega

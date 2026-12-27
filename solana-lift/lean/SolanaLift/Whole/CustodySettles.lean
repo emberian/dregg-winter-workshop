@@ -117,7 +117,7 @@ theorem MultiEvidence.settles_ledger (e : MultiEvidence R c p I state base) (roo
     (own : List Record) (before : Dg) (few : own.length < 2 ^ 64)
     (chained : (frameOf c.stmt).inbox = if own = [] then Dg.zero else linked keccakF24 before own)
     (consumed : (frameOf c.stmt).consumedTo = w64 st.inbox + w64 own.length)
-    (queue : ∀ j (hj : j < own.length), cfg.deposits[st.inbox + j]? = some (depositOf own[j])) :
+    (queue : ∀ j (hj : j < own.length), cfg.deposits[st.inbox + j]? = some (depositOf H own[j])) :
     c.Unlucky R ∨ e.view.Broke ∨ c.Groundless H Q π R ∨ Broken H Q ∨
       (∃ (prev : Dg) (rs : List Record), LinksCollide keccakF24 prev rs before own) ∨
       ∃ (inst : Dg) (here : Word × Word × Word) (ds es : List Crossing) (acts : List (Action Seal)) (st' : L2State),
@@ -125,7 +125,7 @@ theorem MultiEvidence.settles_ledger (e : MultiEvidence R c p I state base) (roo
         (frameOf c.stmt).exits = exitRoot keccakF24 (dgIn c.stmt 0) (es.map exitLeaf) ∧ (frameOf c.stmt).count = w64 es.length ∧
         (frameOf c.stmt).total.toNat = solTotal (es.map exitLeaf) ∧
         applyAll cfg (closedBackend H Q π inst) st acts = some st' ∧
-        rootIs (rootOf H st') (wordsAt (r.after vault) v3StateRoot) ∧ acts.flatMap exitsOf = es.map (fun x => x.pays) := by
+        rootIs (rootOf H st') (wordsAt (r.after vault) v3StateRoot) ∧ acts.flatMap exitsOf = es.map (fun x => x.pays H) := by
   have words := e.clean_settlement same s
   rcases e.settled_run room same s with run | u | b
   · by_cases ground : SettledBy H Q π (dgIn c.stmt 4) (dgIn c.stmt 0) (frameOf c.stmt)

@@ -18,7 +18,8 @@
 //!   evidence of a Solana transaction, the proof of a leg under a key the program does not read, a consent, a floor.
 //! * A deposit always has a place: a key's account, a Solana account, or a new one ([`Batch::deposit`]; Lean `deposit_never_blocks`). No address is ever in another's way
 //!   ([`dsig_solana_wire::places`]; Lean `no_address_squatting`).
-//! * Tokens from the layer above go back whole ([`Batch::tokens_back`]).
+//! * Tokens from the layer above are added to the account of a key that has room for them, where their mint is registered ([`bridge_entry`]), and go back whole anywhere else
+//!   ([`Batch::tokens`]).
 //! * A transaction's digest names its exits ([`tx_of`]), so whoever signs a leg of it signs who is paid (Lean `step_pays`).
 //! * A mint is registered by its address ([`Batch::register_mint`]), and kept by the id of its asset ([`asset_of`]), so no two mints share one (Lean `one_mint_an_asset`).
 //!
@@ -120,8 +121,9 @@ pub fn wide(x: &Root) -> Digest {
 }
 
 mod state;
-pub use state::{Ledger, asset_of, mint_digest, mint_entry, narrow, short};
-use state::{id_key, record};
+pub use state::{L1_CLASS, Ledger, asset_of, bridge_digest, bridge_entry, is_l1_asset, l1_asset, mint_digest, mint_entry, narrow, short};
+pub(crate) use state::{decimals_of, room_for};
+use state::{id_key, l1_key, record};
 
 /// Why the operator cannot make a batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -578,22 +580,48 @@ impl Batch {
         Ok(())
     }
 
-    /// Take in the next entry made above, `amount` tokens of the mint at `mint` for `to`, and give them back whole to `back`. Nothing is asked of the accounts here and nothing is
-    /// claimed, so no such entry holds up the queue (Lean `Step.tokens`, `tokens_never_block`). `to` is whom the entry names; it may have an account here or none.
-    pub fn tokens_back(&mut self, to: Root, amount: u64, back: Root, mint: Root, decimals: u8) -> Result<(), StepError> {
+    /// Take in the next entry made above, `amount` tokens of the mint at `mint` for `to`. Where the mint is registered and `to` is the account of a key with room for them, they are added to
+    /// its balance (Lean `Step.bring`), and the answer is `true`. Anywhere else they go back whole to `back` in this batch, and the batch shows why (`Step.tokens`): which it is the ledger
+    /// says and nobody chooses, and one of the two is always there (`tokens_never_block`), so no such entry holds up the queue.
+    pub fn tokens(&mut self, to: Root, amount: u64, back: Root, mint: Root, decimals: u8) -> Result<bool, StepError> {
         let inbox = self.ledger.next_inbox()?;
-        if self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
-            return Err(StepError::Shape("more exits than a settlement records"));
+        let (asset, x) = (l1_asset(&mint, decimals), Crossing::token_back(back, amount, decimals, mint));
+        let kept = self.ledger.registry.get(&l1_key(asset)).copied();
+        let known = self.ledger.registry.way(&l1_key(asset));
+        let old = self.ledger.get(&to).cloned();
+        let rec = old.as_ref().map(|a| record(&to, a).ok_or(StepError::Shape("an account"))).transpose()?;
+        let port = old.as_ref().and_then(Account::as_vk).map(|v| &v.port);
+        let stays = self.ledger.is_bridged(&mint, decimals) && port.is_some_and(|p| room_for(p, asset, amount));
+        if stays {
+            let mut v = old.as_ref().and_then(Account::as_vk).ok_or(StepError::NoAccount)?.clone();
+            super::bump(&mut v.port, asset, i128::from(amount));
+            let way = self.ledger.put(to, Account::Vk(v))?;
+            self.tag(19);
+            self.tape.extend_from_slice(rec.ok_or(StepError::NoAccount)?.as_flattened());
+            self.tape.extend_from_slice([back, mint].as_flattened());
+            self.tape.extend([amount, x.kind]);
+            self.way(way);
+            self.way(known);
+        } else {
+            if self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
+                return Err(StepError::Shape("more exits than a settlement records"));
+            }
+            let way = self.ledger.acc.way(&to);
+            self.tag(18);
+            // Where nothing is, a record of the address alone, which nobody has.
+            self.tape.extend_from_slice(rec.unwrap_or([to, ZERO, ZERO, ZERO, ZERO, ZERO]).as_flattened());
+            self.tape.extend_from_slice([back, mint].as_flattened());
+            self.tape.extend([amount, x.kind]);
+            self.way(way);
+            self.way(known);
+            self.tape.extend(kept.unwrap_or_default().0);
+            self.tape.extend([rec.is_some() as u64, kept.is_some() as u64, 0, 0]);
+            self.exits.push(x);
         }
-        let x = Crossing::token_back(back, amount, decimals, mint);
-        self.tag(18);
-        self.tape.extend_from_slice([to, back, mint].as_flattened());
-        self.tape.extend([amount, x.kind, 0, 0]);
-        self.exits.push(x);
         self.ledger.inbox = inbox;
         self.deposits.push(Crossing { to, data: carried(&back, &mint), ..x });
         self.acts += 1;
-        Ok(())
+        Ok(stays)
     }
 
     /// Take in the next entry made above, a call: its lamports go to `to`, which pays for the message, and the message's transaction `t` runs.
@@ -644,22 +672,30 @@ impl Batch {
             return Err(StepError::Shape("a key whose first word is zero"));
         }
         let way = self.ledger.mark_vk(vk)?;
-        self.registered(vk, way, false);
+        self.registered(vk, way, 0);
         Ok(())
     }
 
     /// Register the mint at the address `mint`. Anyone may; the id of its asset is then no other mint's.
     pub fn register_mint(&mut self, mint: Root) -> Result<(), StepError> {
         let way = self.ledger.mark_mint(&mint)?;
-        self.registered(mint, way, true);
+        self.registered(mint, way, 1);
         Ok(())
     }
 
-    fn registered(&mut self, x: Root, way: Way, mint: bool) {
+    /// Register the mint at the address `mint` of the layer above, whose amounts have `decimals`, so that its tokens stay with the accounts here. Anyone may.
+    pub fn register_bridge(&mut self, mint: Root, decimals: u8) -> Result<(), StepError> {
+        let way = self.ledger.mark_bridge(&mint, decimals)?;
+        self.registered(mint, way, wire::token_kind(decimals) << 8 | 2);
+        Ok(())
+    }
+
+    /// `how`: `1` for a mint, `2` for one of the layer above beside the kind of its tokens from the ninth bit on (Lean `registerProg`).
+    fn registered(&mut self, x: Root, way: Way, how: u64) {
         self.tag(15);
         self.tape.extend(x);
         self.way(way);
-        self.tape.extend([mint as u64, 0, 0]);
+        self.tape.extend([how, 0, 0]);
         self.acts += 1;
     }
 
@@ -754,8 +790,13 @@ impl Batch {
         if self.exits.len().saturating_add(t.exits.len()) > dsig_solana_wire::bridge_vault::MAX_EXITS {
             return Err(StepError::Shape("more exits than a settlement records"));
         }
-        // More than a payment is beside evidence, and an entry's return and tokens are no transaction's to pay (Lean `Step.exit`: `told`, `own`, `plain`).
-        if t.exits.iter().any(|x| x.kind == wire::BACK || x.is_token() || (x.kind != wire::VALUE && t.writes.is_empty())) {
+        // Tokens leave where their mint is registered (Lean `Step.send`). More than a payment in lamports is beside evidence, and an entry's return is no transaction's to make (Lean
+        // `Step.exit`: `told`, `own`).
+        let may = |x: &Crossing| match decimals_of(x.kind) {
+            Some(d) => x.n < LIMIT && self.ledger.is_bridged(&x.data, d),
+            None => !x.is_token() && x.kind != wire::BACK && (x.kind == wire::VALUE || !t.writes.is_empty()),
+        };
+        if !t.exits.iter().all(may) {
             return Err(StepError::Shape("an exit that is not a transaction's to make"));
         }
         self.lay(t, ordered)
@@ -838,6 +879,17 @@ impl Batch {
             items.push(EvItem::Call { key: g.key, commitment: g.commitment, moves: g.moves });
         }
         for (i, x) in t.exits.iter().enumerate() {
+            if let Some(d) = decimals_of(x.kind) {
+                let known = self.ledger.registry.way(&l1_key(l1_asset(&x.data, d)));
+                self.tag(20);
+                self.tape.extend_from_slice([x.to, suffix[i + 1], x.data].as_flattened());
+                self.tape.extend([x.n, x.kind]);
+                self.way(known);
+                self.tape.push(0);
+                self.exits.push(*x);
+                items.push(EvItem::Sent(*x, l1_asset(&x.data, d)));
+                continue;
+            }
             self.tag(9);
             self.tape.extend(x.to);
             self.tape.extend(suffix[i + 1]);
@@ -861,7 +913,7 @@ impl Batch {
     }
 
     /// The tape as the L1 program reads it, item by item: [`ledger_run`]'s bytes, a signature in as many items
-    /// as `shown` values at a time make. `None` when the batch leaves a claim, which L1 has nobody to check for it, or takes in tokens: a vault that settles by such runs has no
+    /// as `shown` values at a time make. `None` when the batch leaves a claim, which L1 has nobody to check for it, or takes in tokens or sends some: a vault that settles by such runs has no
     /// entry of them.
     pub fn l1_items(&self, shown: usize) -> Option<Vec<Vec<u8>>> {
         use dsig_solana_wire::ledger_run as l1;

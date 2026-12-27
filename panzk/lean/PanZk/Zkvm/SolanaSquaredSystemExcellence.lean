@@ -57,7 +57,7 @@ theorem append_closed_batch {perm : Permutation} {inst post : Dg} {n : Word}
     (proof : ClosedStep H Q perm (rootOf H s) inst post
       (n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)))) :
     ∃ acts t, applyAll cfg (closedBackend H Q perm inst) start (bs ++ [acts]).flatten = some t ∧
-      rootOf H t = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (·.pays) ∧
+      rootOf H t = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (·.pays H) ∧
       ∀ before x after, acts = before ++ .exec x :: after → x.writes ≠ [] →
         ∃ m o, applyAll cfg (closedBackend H Q perm inst) s before = some m ∧
           RanAt H perm cfg inst m x o := by
@@ -423,8 +423,8 @@ and physical coverage after arbitrary allowed exits. The last inequality
 leaves every unclaimed exit and untaken deposit intact. -/
 structure FinancialSafety (H : Comp) (Q : Asked) (cfg : Config) (start s : L2State)
     (x : Snapshot) : Prop where
-  flows : ∀ a, supply s a - supply start a = net s.vault a - net start.vault a
-  tokens : ∀ a, cfg.bridged a = true → Unissued cfg start.accounts →
+  flows : ∀ a, cfg.counted a = true → supply s a - supply start a = net s.vault a - net start.vault a
+  tokens : ∀ a, cfg.bridged a = true → cfg.counted a = true → Unissued cfg start.accounts →
     circulating start a = net start.vault a → ∀ initial final, Tracks start s a initial final →
       circulating s a ≤ (final : Int)
   reserve : Mint.Covered s
@@ -466,10 +466,10 @@ theorem whole_ledger_financial_safety {bs : List (List (Action P))} {x : Snapsho
         fun k a home zero => (sign.2.2.2.2 k a home zero).2.1, cover,
         StepWindOut.never_stranded nb u venue has funded past,
         fun _ order => StepWindOut.all_paid nb venue order u' held cover⟩
-  refine ⟨fun a => solanaSquared_zero_inflation a _ ran, ?_, Mint.covered s, both.1, cash_notes both.1, both.2,
+  refine ⟨fun a k => solanaSquared_zero_inflation a _ ran k, ?_, Mint.covered s, both.1, cash_notes both.1, both.2,
     fun n alloc => Nat.le_trans (Nat.add_le_add_left alloc.bound _) both.1.1⟩
-  intro a bridged unissued initial _ _ tracks
-  rw [solanaSquared_bridged ran unissued bridged initial]
+  intro a bridged counted unissued initial _ _ tracks
+  rw [solanaSquared_bridged ran unissued bridged initial counted]
   unfold Tracks at tracks
   omega
 
@@ -490,7 +490,7 @@ theorem closed_financial_safety {perm : Permutation} {inst post : Dg} {n : Word}
       (n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
     (reached : Reached H Q N addr v) (frozen : v.frozen = true) (root : v.root = post) :
     ∃ acts t, applyAll cfg (closedBackend H Q perm inst) start (bs ++ [acts]).flatten = some t ∧
-      rootOf H t = v.root ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (·.pays) ∧
+      rootOf H t = v.root ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (·.pays H) ∧
       ∀ x, Unwound H Q N addr cfg start t v x →
         FinancialSafety H Q cfg start t x ∧ PortExit H Q N addr cfg t x := by
   obtain ⟨acts, t, replay, endRoot, count, paid, _⟩ := append_closed_batch
@@ -969,7 +969,7 @@ theorem rated_venue : Venue compress asked reader config (tag 90) issued 0#400 v
   intro k hk
   obtain ⟨own, br, na, no, un, sup, va⟩ := rights k hk
   exact ⟨na, subAsset_sole_issuer_backed (by simp [isHomeSubAsset, own, br, na]) no
-    port_run (by decide) un ports sup va⟩
+    port_run (by decide) un ports sup va (k := counted_of rfl)⟩
 
 def initialCover := Covers config 0#400 venue terms ⟨frozen.m.p.v, [], []⟩
 theorem covered : initialCover := ⟨by kernel_decide, by intro e he; cases he⟩
@@ -1104,7 +1104,7 @@ open StepWindOut.Example
 /-- Top up an issuer that already has the registered cells. The previous
 issuance is witnessed by `StepWindOut.Example.issuance`. No redemption
 is enabled until the deposit has reached the issuer. -/
-def incoming : Deposit := ⟨native, 10, wide venueKey, none, none⟩
+def incoming : Deposit := ⟨native, 10, wide venueKey, none, none, none⟩
 def funding := { config with deposits := [incoming] }
 def prior : L2State :=
   { issued with
@@ -1154,7 +1154,7 @@ def original : Counter :=
 def sent := original.posted 0 order.order aliceKey 10 1
 def opened : Counter := { sent with m := ⟨sent.m.p, { sent.m.q with outs := [incoming] }⟩ }
 def paid := opened.settled duty 1 (tag 80) 1 [] root
-def pending := paid.posted 1 (.clear ⟨native, 2, wide poolKey, none, none⟩) poolKey 2 0
+def pending := paid.posted 1 (.clear ⟨native, 2, wide poolKey, none, none, none⟩) poolKey 2 0
 def trace := [(1, paid, pending), (1, opened, paid), (0, sent, opened), (0, original, sent)]
 abbrev testSealing := FinancialNonGriefdom.Example.sealing
 abbrev votes := FinancialNonGriefdom.Example.votes
@@ -1462,10 +1462,13 @@ theorem token_observation :
   rw [balance]
   decide
 
-/-- The regular book cannot instantiate an SPL bridge by changing the
-choice of issuer or deposit list. -/
+/-- Beside lamports the book bridges the assets of Solana mints alone, whatever
+issuers and deposits there are. The vault's balances count none of those: what
+the accounts hold is the count, and `Book.tokens_covered` bounds what leaves. -/
 theorem closed_bridge_boundary (bc : BookCfg H Q cfg) {a : Asset} (token : a ≠ native) :
-    cfg.bridged a = false := by simp [bc.bridged, token]
+    cfg.bridged a = fromL1 a ∧ (cfg.bridged a = true → cfg.counted a = false) := by
+  have e : cfg.bridged a = fromL1 a := by simp [bc.bridged, token]
+  exact ⟨e, fun b => bc.uncounted (by rwa [e] at b)⟩
 
 /-- A dealer stock change, including its fee, and the reserve split
 are both checked on the trade actually submitted. -/

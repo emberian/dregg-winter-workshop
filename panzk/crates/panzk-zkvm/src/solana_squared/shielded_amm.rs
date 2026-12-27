@@ -1532,7 +1532,7 @@ pub enum Op {
     /// Lamports to an address above, and a fee.
     Exit { spend: Box<Spend>, to: Root, lamports: u64, fee: u64, salt: Root },
     /// Lamports to other accounts of the ledger, in the transaction that `opening` opens with `salt`. What of `out` they do not take is the fee: whoever
-    /// makes the salt has it name the amounts, as that of a deposit in a market of baskets does.
+    /// makes the salt has it name the amounts, as that of a deposit in a market of baskets does. Or tokens that go up out of the ledger (`step::Batch::tokens`), whose exits `opening` has.
     Pay { spend: Box<Spend>, out: u64, salt: Root, opening: Opening },
     /// A note into others of this account. Nothing moves.
     Renew { spend: Box<Spend>, salt: Root },
@@ -1742,7 +1742,8 @@ impl Op {
                 [-(out as i64), 0]
             }
             Op::Pay { spend, out, salt, opening } => {
-                if !opening.opens(&st.tx, salt) || !opening.exits.is_empty() || !opening.keys.contains(&short(&st.key)) {
+                // The owner signs the whole transaction (`pay_binding`), so its exits are the owner's too.
+                if !opening.opens(&st.tx, salt) || !opening.exits.iter().all(Crossing::is_token) || !opening.keys.contains(&short(&st.key)) {
                     return Err("the transaction pays somebody else".into());
                 }
                 let out = Some(*out).filter(|n| *n < LIMIT && *n != 0).ok_or("an amount")?;

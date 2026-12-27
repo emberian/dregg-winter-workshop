@@ -55,6 +55,8 @@ inductive Steps : Tower → Tower → Prop where
 
 /-- What a tower of `n` ledgers keeps: `made` is what each ledger holds beyond its vault, and `slack` what each port has beyond what its child had when it settled. -/
 structure Keeps (n : Nat) (made slack : Nat → Asset → Int) (w : Tower) : Prop where
+  /-- Every vault counts every asset. -/
+  counts : ∀ i a, (cfg i).counted a = true
   ran : ∀ i, ∃ acts, applyAll (cfg i) (be i) (w.settled i) acts = some (w.live i)
   held : ∀ i a, supply (w.live i) a - net (w.live i).vault a = made i a
   port : ∀ i, i < n → ∃ v, get (child i) (w.live i).accounts = some (.vk v) ∧ ∀ a, net v.port a - supply (w.settled (i + 1)) a = slack i a
@@ -73,15 +75,15 @@ theorem applyAll_snoc {Q : Type} {c : Config} {b : Backend Q} {m t : L2State} {a
 theorem Keeps.step {n : Nat} {made slack : Nat → Asset → Int} {w w' : Tower} (k : Keeps cfg be child n made slack w) (s : Step cfg be child w w') : Keeps cfg be child n made slack w' := by
   cases s with
   | act i a h apart =>
-    refine ⟨fun j => ?_, fun j b => ?_, fun j lt => ?_⟩ <;> by_cases q : j = i <;> dsimp only
+    refine ⟨k.counts, fun j => ?_, fun j b => ?_, fun j lt => ?_⟩ <;> by_cases q : j = i <;> dsimp only
     · subst q; rw [with_same]; obtain ⟨acts, r⟩ := k.ran j; exact ⟨_, applyAll_snoc h r⟩
     · rw [with_other _ _ q]; exact k.ran j
-    · subst q; rw [with_same]; have := apply_conserves h b; have := k.held j b; omega
+    · subst q; rw [with_same]; have := apply_conserves h b (k.counts _ b); have := k.held j b; omega
     · rw [with_other _ _ q]; exact k.held j b
     · subst q; rw [with_same, apart]; exact k.port j lt
     · rw [with_other _ _ q]; exact k.port j lt
   | settle i e h mine once plain its moves =>
-    refine ⟨fun j => ?_, fun j b => ?_, fun j lt => ?_⟩ <;> dsimp only
+    refine ⟨k.counts, fun j => ?_, fun j b => ?_, fun j lt => ?_⟩ <;> dsimp only
     · by_cases p : j = i + 1
       · subst p; rw [with_same, with_other _ _ (by omega)]; exact ⟨[], rfl⟩
       · rw [with_other _ _ p]
@@ -89,14 +91,14 @@ theorem Keeps.step {n : Nat} {made slack : Nat → Asset → Int} {w w' : Tower}
         · subst q; rw [with_same]; obtain ⟨acts, r⟩ := k.ran j; exact ⟨_, applyAll_snoc h r⟩
         · rw [with_other _ _ q]; exact k.ran j
     · by_cases q : j = i
-      · subst q; rw [with_same]; have := apply_conserves h b; have := k.held j b; omega
+      · subst q; rw [with_same]; have := apply_conserves h b (k.counts _ b); have := k.held j b; omega
       · rw [with_other _ _ q]; exact k.held j b
     · by_cases q : j = i
       · subst q
         obtain ⟨v, there, slack_⟩ := k.port j lt
         obtain ⟨acts, r⟩ := k.ran (j + 1)
         obtain ⟨v', after, -, same⟩ := (private_l3_cannot_inflate_public_l2 h mine once plain (its ▸ there) r
-          (fun a => by have := (vault_gains a acts r).2; rw [moves a, this]; omega)).2
+          (fun a => by have := (vault_gains a acts r (k.counts _ a)).2; rw [moves a, this]; omega)).2
         rw [with_same, with_same]
         exact ⟨v', its ▸ after, fun a => (same a).trans (slack_ a)⟩
       · rw [with_other _ _ q, with_other _ _ (by omega)]; exact k.port j lt
@@ -108,7 +110,7 @@ theorem Keeps.steps {n : Nat} {made slack : Nat → Asset → Int} {w w' : Tower
 
 /-- **Nothing is made at any depth.** A tower whose ledgers have settled, `n` of them each with an account for the next: after any steps every ledger holds as much more as its vault gained, and every port covers
 its child's last settled state as it did. -/
-theorem ledgers_at_any_depth {n : Nat} {w w' : Tower} (settled : w.settled = w.live) (has : ∀ i, i < n → ∃ v, get (child i) (w.live i).accounts = some (.vk v)) (s : Steps cfg be child w w') :
+theorem ledgers_at_any_depth {n : Nat} {w w' : Tower} (counts : ∀ i a, (cfg i).counted a = true) (settled : w.settled = w.live) (has : ∀ i, i < n → ∃ v, get (child i) (w.live i).accounts = some (.vk v)) (s : Steps cfg be child w w') :
     (∀ i a, supply (w'.live i) a - supply (w.live i) a = net (w'.live i).vault a - net (w.live i).vault a) ∧
     ∀ i, i < n → ∀ v, get (child i) (w.live i).accounts = some (.vk v) → ∃ v', get (child i) (w'.live i).accounts = some (.vk v') ∧
       ∀ a, net v'.port a - supply (w'.settled (i + 1)) a = net v.port a - supply (w.live (i + 1)) a := by
@@ -118,7 +120,7 @@ theorem ledgers_at_any_depth {n : Nat} {w w' : Tower} (settled : w.settled = w.l
     · exact ⟨fun _ => 0, fun h => absurd h lt⟩
   obtain ⟨p, hp⟩ := Classical.axiomOfChoice port
   have k := Keeps.steps (n := n) (made := fun i a => supply (w.live i) a - net (w.live i).vault a) (slack := fun i a => p i a - supply (w.live (i + 1)) a) s
-    ⟨fun i => ⟨[], by rw [settled]; rfl⟩, fun _ _ => rfl, fun i lt => by obtain ⟨v, h, e⟩ := hp i lt; exact ⟨v, h, fun a => by rw [settled, e a]⟩⟩
+    ⟨counts, fun i => ⟨[], by rw [settled]; rfl⟩, fun _ _ => rfl, fun i lt => by obtain ⟨v, h, e⟩ := hp i lt; exact ⟨v, h, fun a => by rw [settled, e a]⟩⟩
   refine ⟨fun i a => by have := k.held i a; omega, fun i lt v there => ?_⟩
   obtain ⟨v', h', e'⟩ := k.port i lt
   obtain ⟨v₀, h₀, e₀⟩ := hp i lt

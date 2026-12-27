@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use super::super::super::account;
+use super::super::super::{account, l1_asset};
 use super::*;
 
 const VAULT: [u8; 32] = [0x5a; 32];
@@ -36,7 +36,7 @@ fn batch(one: &Keys, records: &[InboxRecordV3], pays: u64) -> Closed {
     for r in records {
         let x = crossing_of(r);
         if x.is_token() {
-            b.tokens_back(x.to, x.n, key(&r.refund_to), key(&r.mint), r.decimals).unwrap();
+            b.tokens(x.to, x.n, key(&r.refund_to), key(&r.mint), r.decimals).unwrap();
         } else {
             b.deposit_back(x.to, x.n, key(&r.refund_to)).unwrap();
         }
@@ -105,6 +105,39 @@ fn an_exit_needs_the_committee() {
     assert!(c.clone().approved(rotation, [14; 32], signed([true, true, true])).unwrap().run().is_err());
     assert!(c.clone().approved(rotation, DATA, signed([false, false, true])).unwrap().run().is_err());
     assert!(c.clone().approved([7; 32], DATA, signed([true, true, true])).unwrap().run().is_err());
+}
+
+/// Tokens of a registered mint stay with the account, so their record has no leaf. What a transaction sends up has one, with the mint and the decimals, and as many.
+#[test]
+fn tokens_of_a_registered_mint_stay_and_leave_by_a_leaf_with_their_mint() {
+    let one = Keys::new([14; 32]);
+    let (mint, records) = ([0xcc; 32], [record(0, &ONE, 1_000, 0, [0; 32], 0), record(1, &ONE, 55, 0, [0xcc; 32], 6)]);
+    let ledger = Ledger::genesis_of(vec![(ONE, account(&one.vk(), &ZERO))], &[], &[], &[(key(&mint), 6)]).unwrap();
+    let sends = |n: u64| {
+        let mut b = Batch::new(names().instance(), &ledger);
+        b.deposit_back(ONE, 1_000, key(&records[0].refund_to)).unwrap();
+        assert!(b.tokens(ONE, 55, key(&records[1].refund_to), key(&mint), 6).unwrap());
+        if n != 0 {
+            let (salt, exits) = ([71, 0, 0, 0], vec![Crossing::token_back(OUT, n, 6, key(&mint))]);
+            let moves = Moves { lamports: 0, asset: l1_asset(&key(&mint), 6), amount: -(n as i64) };
+            let sig = one.sign(0, &b.leg_digest(&tx_of(&salt, &exits, [ONE].into_iter()), &ONE, &[1, 0, 0, 0], &moves).unwrap()).unwrap();
+            let legs = vec![StepLeg { key: ONE, commitment: [1, 0, 0, 0], moves, auth: Auth::Signed(sig) }];
+            b.transaction(&Transaction { salt, legs, exits, ..Transaction::default() }).unwrap();
+        }
+        Custody::new(Closed::of(b, names(), &[]).unwrap(), VAULT, records.to_vec(), [9; 32], 50).unwrap()
+    };
+    let stays = sends(0);
+    assert_eq!((stays.statement().consumed_to, stays.statement().exits_count, stays.statement().exits_merkle_root), (2, 0, [0; 32]));
+    stays.run().unwrap();
+
+    let c = sends(30);
+    let member = Keys::new([21; 32]);
+    let m = c.signs([0; 32], &DATA, 4);
+    let ok = c.approved([0; 32], DATA, Approval { threshold: 1, members: vec![(member.vk(), Some(member.sign(4, &m).unwrap()))], nonce: 4 }).unwrap();
+    let s = ok.statement();
+    let leaf = ExitV3 { mint, amount: 30, decimals: 6, recipient: bytes(&OUT), call_hash: [0; 32] };
+    assert_eq!((s.exits_count, s.exits_sol_total, s.exits_merkle_root), (1, 0, vault::exit_v3_root(&HostKeccak256, &VAULT, &[leaf])));
+    ok.run().unwrap();
 }
 
 /// Tokens go back: the entry is a record with a mint, and its leaf has the mint and the decimals.

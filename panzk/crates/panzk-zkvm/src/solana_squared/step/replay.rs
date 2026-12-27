@@ -10,6 +10,7 @@ use dsig_solana_wire::ledger_run::{EMPTY_DATA, GENERATION, next_first, update_of
 
 use super::super::bump;
 use super::{Account, LIMIT, Ledger, NATIVE, Root, StepError, VkAccount, ZERO, chain, home_of, narrow, wide};
+use super::state::{decimals_of, l1_asset};
 
 /// Words of a tape before its first item, and of the block that an item's tag is in.
 const HEADER: usize = 20;
@@ -35,8 +36,9 @@ fn words_of(tag: u64) -> Option<usize> {
         5 | 16 => 32,
         6 => 12,
         7 => 24,
-        8 | 11 => 36,
-        9 | 13 | 17 | 18 => 16,
+        8 | 11 | 19 => 36,
+        9 | 13 | 17 | 20 => 16,
+        18 => 44,
         10 => 4,
         12 | 14 => 20,
         15 => 8,
@@ -85,6 +87,17 @@ impl Ledger {
                 }
                 // An entry that goes back is taken in and paid at once.
                 17 | 18 => self.inbox = self.next_inbox()?,
+                // Tokens for an account of a key. The vault's count is of lamports.
+                19 => {
+                    let key = w.root(0);
+                    let mut v = self.of_key(&key)?;
+                    let asset = l1_asset(&w.root(28), decimals_of(w.0[33]).ok_or(StepError::Shape("a kind that is not of tokens"))?);
+                    bump(&mut v.port, asset, i128::from(w.0[32]));
+                    self.put(key, Account::Vk(v))?;
+                    self.inbox = self.next_inbox()?;
+                }
+                // What a transaction sends its legs have given up.
+                20 => {}
                 13 => {
                     let (to, lamports) = (w.root(0), w.0[4]);
                     let was = match self.get(&to) {
@@ -136,7 +149,11 @@ impl Ledger {
                     let key = home_of(&vk, floor.as_ref(), &commitment, w.0[15]);
                     self.put(key, Account::Vk(VkAccount { vk: wide(&vk), floor: floor.as_ref().map(wide), commitment: wide(&commitment), port, nonce: 0 }))?;
                 }
-                _ if w.0[5] == 1 => drop(self.mark_mint(&w.root(0))?),
+                _ if w.0[5] & 1 == 1 => drop(self.mark_mint(&w.root(0))?),
+                _ if w.0[5] & 2 == 2 => {
+                    let decimals = decimals_of(w.0[5] >> 8).ok_or(StepError::Shape("a kind that is not of tokens"))?;
+                    drop(self.mark_bridge(&w.root(0), decimals)?)
+                }
                 _ => drop(self.mark_vk(w.root(0))?),
             }
         }
@@ -204,20 +221,23 @@ mod tests {
         assert_eq!(b.arrive(other, 41, sol, [7; 4]), Err(StepError::Place));
         b.send_back(sol, 30, other, DATA).unwrap();
         b.bounce(sol, 20, other, [8; 4]).unwrap();
-        b.tokens_back(key, u64::MAX, other, [9; 4], 6).unwrap();
+        assert!(!b.tokens(key, u64::MAX, other, [9; 4], 6).unwrap());
+        b.register_bridge([9; 4], 6).unwrap();
+        assert!(b.tokens(key, 90, other, [9; 4], 6).unwrap());
         b.register_mint(mint).unwrap();
         let next = Keys::new([4; 32]).vk();
         b.register(next).unwrap();
         let made = b.create(vk, None, com, 7).unwrap();
         b.deposit(made, 600).unwrap();
         let svm = |lamports, data: Root| Account::Svm { lamports, token: None, data: wide(&data) };
+        let l1 = l1_asset(&[9; 4], 6);
         let leg = |key, lamports, auth| StepLeg { key, commitment: [2, 0, 0, 0], moves: Moves::lamports(lamports), auth };
         let t = Transaction {
             salt: [6; 4],
             writes: vec![(sol, svm(900, DATA)), (mint, Account::Mint { lamports: 60, asset: super::super::asset_of(&mint), supply: 0, data: wide(&DATA) })],
             // The first leaves some nonces out, as one that is signed again does.
-            legs: vec![leg(key, -140, Auth::ClaimedFor(5)), leg(made, 100, Auth::Claimed)],
-            exits: vec![Crossing { to: other, n: 50, kind: VALUE, data: ZERO }],
+            legs: vec![StepLeg { moves: Moves { lamports: -140, asset: l1, amount: -60 }, ..leg(key, 0, Auth::ClaimedFor(5)) }, leg(made, 100, Auth::Claimed)],
+            exits: vec![Crossing { to: other, n: 50, kind: VALUE, data: ZERO }, Crossing::token_back(other, 60, 6, [9; 4])],
             fee: 30,
         };
         b.transaction(&t).unwrap();
@@ -233,7 +253,7 @@ mod tests {
             }
             seen
         };
-        assert_eq!(tags, (4..=18).collect(), "every kind of item but the end is in this tape");
+        assert_eq!(tags, (4..=20).collect(), "every kind of item but the end is in this tape");
         let mut l = pre.clone();
         l.replay(&b.published()).unwrap();
         assert_eq!((l.root(), l.accounts().collect::<Vec<_>>()), (b.ledger().root(), b.ledger().accounts().collect()));

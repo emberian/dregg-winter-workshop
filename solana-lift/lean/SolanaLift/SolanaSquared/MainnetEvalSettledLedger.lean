@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Whole.CustodySettles
 import SolanaLift.SolanaSquared.MainnetEvalSettledBatch
+import PanZk.Zkvm.PrivateL3Svm
 
 /-!
 # What a settled batch did to the ledger
@@ -24,8 +25,11 @@ set_option autoImplicit false
 
 /-- The kernel's laws of the actions `acts`, that took `st` to `st'`. -/
 structure Lawful {S : Type} (cfg : Config) (be : Backend S) (st : L2State) (acts : List (Action S)) (st' : L2State) : Prop where
-  /-- What the accounts hold of an asset, with the fees, changes by what crossed between the ledger and the vault. -/
-  conserved : ∀ a, SolanaSquared.supply st' a - SolanaSquared.supply st a = SolanaSquared.net st'.vault a - SolanaSquared.net st.vault a
+  /-- Of every asset, what the accounts hold, with the fees, is what they held and what the entries taken in brought, less what the exits take. -/
+  crossed : ∀ a, SolanaSquared.supply st' a =
+    SolanaSquared.supply st a + PrivateL3.paidIn cfg st.inbox st'.inbox a - SolanaSquared.net (SolanaSquared.amounts (acts.flatMap exitsOf)) a
+  /-- And of an asset that the vault's balances count, as lamports, it changes by as much as they do. Tokens of Solana's mints they do not count. -/
+  conserved : ∀ a, cfg.counted a = true → SolanaSquared.supply st' a - SolanaSquared.supply st a = SolanaSquared.net st'.vault a - SolanaSquared.net st.vault a
   each : ∀ front act back, acts = front ++ act :: back → ∃ s s', applyAll cfg be st front = some s ∧ SolanaSquared.apply cfg be s act = some s' ∧
     (∀ e, act = .exec e → e.tx ∉ s.done) ∧
     ∀ (k : SolanaSquared.Key) (v : SolanaSquared.VkAccount), SolanaSquared.get k s.accounts = some (.vk v) →
@@ -36,7 +40,7 @@ structure Lawful {S : Type} (cfg : Config) (be : Backend S) (st : L2State) (acts
 
 theorem Lawful.of_run {S : Type} {cfg : Config} {be : Backend S} {st st' : L2State} {acts : List (Action S)}
     (h : applyAll cfg be st acts = some st') : Lawful cfg be st acts st' := by
-  refine ⟨fun a => SolanaSquared.solanaSquared_zero_inflation a acts h, fun front act back e => ?_⟩
+  refine ⟨fun a => (PrivateL3.supply_gains a acts h).2, fun a k => SolanaSquared.solanaSquared_zero_inflation a acts h k, fun front act back e => ?_⟩
   subst e
   obtain ⟨s, s', before, one⟩ := cut front h
   refine ⟨s, s', before, one, fun e q again => ?_, fun k v g => SolanaSquared.vkAccount_needs_its_key one g⟩
@@ -71,13 +75,13 @@ theorem settled_ledger (a : CleanAssumes d) (hr : r ∈ d.setup.runs) (req : Set
     (own : List Record) (before : Dg) (few : own.length < 2 ^ 64)
     (chained : (frameOf c.stmt).inbox = if own = [] then Dg.zero else linked keccakF24 before own)
     (consumed : (frameOf c.stmt).consumedTo = w64 st.inbox + w64 own.length)
-    (queue : ∀ j (hj : j < own.length), cfg.deposits[st.inbox + j]? = some (depositOf own[j])) :
+    (queue : ∀ j (hj : j < own.length), cfg.deposits[st.inbox + j]? = some (depositOf H own[j])) :
     c.Unlucky R ∨ e.view.Broke ∨ c.Groundless H Q π R ∨ Broken H Q ∨
       (∃ (prev : Dg) (rs : List Record), LinksCollide keccakF24 prev rs before own) ∨
       ∃ (inst : Dg) (here : Word × Word × Word) (ds es : List Crossing) (acts : List (Action Seal)) (st' : L2State),
         InstOf π (dgIn c.stmt 0) inst here ∧ Taken H (frameOf c.stmt).ref (w64 st.inbox) own ds ∧
         (frameOf c.stmt).exits = exitRoot keccakF24 (dgIn c.stmt 0) (es.map exitLeaf) ∧ (frameOf c.stmt).count = w64 es.length ∧
-        (frameOf c.stmt).total.toNat = solTotal (es.map exitLeaf) ∧ acts.flatMap exitsOf = es.map (fun x => x.pays) ∧
+        (frameOf c.stmt).total.toNat = solTotal (es.map exitLeaf) ∧ acts.flatMap exitsOf = es.map (fun x => x.pays H) ∧
         applyAll cfg (closedBackend H Q π inst) st acts = some st' ∧ rootIs (rootOf H st') (wordsAt (r.after vault) v3StateRoot) ∧
         Lawful cfg (closedBackend H Q π inst) st acts st' := by
   rcases e.settles_ledger (π := π) room same (a.settled hr req) bc g w ri under own before few chained consumed queue with

@@ -264,7 +264,7 @@ theorem closed_span_settles
       applyAll cfg (Closing.insideBackend H Q Says inst) before acts = some after ∧
       Good after ∧ StateIn H Q after ∧ RootIn H Q after ∧ rootOf H after = b ∧
       acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧
-      acts.flatMap exitsOf = es.map fun x => x.pays := by
+      acts.flatMap exitsOf = es.map fun x => x.pays H := by
   obtain ⟨runs, count⟩ := spanTree_runs nb
     (fun k u v o h => Closing.tree_runs hs nb hns signed (extracted k u v o h)) tree
   have applied := (Closing.runs_settle bc hd he runs g w ri e nd).resolve_left nb

@@ -252,9 +252,12 @@ directly from the vault. Walk the step's claims once in order, hashing all into 
 accumulator and only the claims left to the vault into the second. The directory's two
 relations are deliberately absent. -/
 
+/-- The regions of this book after the step's entry, `24`: `25` ends the walk, `26` keeps a claim, `27` takes one, and the venues are from `28` on. -/
+example : rEntry = 24 := rfl
+
 def visit (p : Wire) (all target left inst : DW) : SemM Wire := do
   let tag ← consReadW p.toConsPtr
-  requireLtW (← constW 22#64) tag.1
+  requireLtW (← constW 24#64) tag.1
   let q ← addKW p 2#64
   callW tag.1 q q (all.wires ++ target.wires ++ left.wires ++ inst.wires)
 
@@ -273,7 +276,7 @@ def discharge : SemM Wire := do
   let p ← arg0W
   let y ← readD p
   let data ← consReadW (← addKW p 2#64).toConsPtr
-  requireLtW (← constW 25#64) data.1
+  requireLtW (← constW 27#64) data.1
   let q ← addKW p 4#64
   let _ ← callW data.1 q q ((dwAt 14).wires ++ y.wires)
   let a ← hashD (dwAt 2) y
@@ -285,7 +288,7 @@ def venueCheck (i : Nat) (c : SlabCircuit) : SemM Wire := do
   constW 0#64
 
 def venueSrc (i : Nat) (c : SlabCircuit) : SemSrc :=
-  SemM.regionC (26 + i) s!"ssq_venue_{i}" 1 8 (venueCheck i c)
+  SemM.regionC (28 + i) s!"ssq_venue_{i}" 1 8 (venueCheck i c)
 
 def venueSrcs := venues.zipIdx.map fun x => venueSrc x.2 x.1
 
@@ -315,9 +318,9 @@ def closeVenues : SemM Wire := do
   pure ret.fromConsPtr
 
 def nodeEntry := SemM.regionC 0 "ssq_close_venues" 1 8 closeVenues
-def nodeFinish := SemM.regionC 23 "ssq_venues_done" 1 16 finish
-def nodeKeep := SemM.regionC 24 "ssq_venues_keep" 1 16 keep
-def nodeTake := SemM.regionC 25 "ssq_venues_take" 1 16 discharge
+def nodeFinish := SemM.regionC 25 "ssq_venues_done" 1 16 finish
+def nodeKeep := SemM.regionC 26 "ssq_venues_keep" 1 16 keep
+def nodeTake := SemM.regionC 27 "ssq_venues_take" 1 16 discharge
 
 def nodeBook : SemBook := { solanaSquaredStepBook with
   name := "solana_squared_venues"

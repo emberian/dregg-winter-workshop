@@ -1354,8 +1354,8 @@ theorem net_issuedOf (share : Nat → Asset) (a : Asset) : ∀ cs, net (issuedOf
 says, everybody else together holds the shares that the venue issued in it, one for one, and nobody holds less than none. With `shielded_lp_vault_always_solvent`:
 the notes that there are, are covered. -/
 theorem lp_holders_have_the_shares {Q : Type} {cfg : SolanaSquared.Config} {be : SolanaSquared.Backend Q} {home : Key} {a : Asset} {cs : List Cohort}
-    (own : SolanaSquared.isHomeSubAsset cfg home a = true) (noMint : ∀ k, cfg.assetOf k ≠ a) {acts : List (SolanaSquared.Action Q)} {s s' : SolanaSquared.L2State}
-    (run : SolanaSquared.applyAll cfg be s acts = some s') (nd : (s.accounts.map (·.1)).Nodup) (u0 : SolanaSquared.Unminted a s.accounts)
+    (own : SolanaSquared.isHomeSubAsset cfg home a = true) (noMint : ∀ k, cfg.assetOf k ≠ a) (_counted : cfg.counted a = true)
+    {acts : List (SolanaSquared.Action Q)} {s s' : SolanaSquared.L2State} (run : SolanaSquared.applyAll cfg be s acts = some s') (nd : (s.accounts.map (·.1)).Nodup) (u0 : SolanaSquared.Unminted a s.accounts)
     (ps0 : SolanaSquared.EntriesPortSolvent cfg s.accounts) (sup0 : SolanaSquared.supply s a = 0) (v0 : net s.vault a = 0)
     (port : net (SolanaSquared.heldBy (SolanaSquared.get home s'.accounts)) a = net (issuedOf (lpSubAsset home) cs) a) :
     (∀ e ∈ s'.accounts, e.1 ≠ home → 0 ≤ net e.2.holds a) ∧ SolanaSquared.bearerCirculating home s'.accounts a = sharesOf (lpSubAsset home) cs a := by
