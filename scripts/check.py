@@ -660,8 +660,8 @@ def wait_turn(v, req, lock):
                 # As earlyoom counts it: under 12 GB, with swap full, it ends compilers. What ZFS holds is not free to it.
                 # And a view may write 7 GB: on 2026-12-24 those of twenty checks took 47, and / fell from 60 GB free to 41 in half an hour.
                 room = free_gb("/") >= FLOOR_GB + 7 and avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if POOL else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
-                running = sum(1 for _, r in every.values() if r.get("began"))
-                full = running >= (MOST["critical"] if req["critical"] else MOST[kind]) or crowded(running)
+                run_now = sum(1 for _, r in every.values() if r.get("began"))
+                full = run_now >= (MOST["critical"] if req["critical"] else MOST[kind]) or crowded(run_now)
                 why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 25:
                     why = "line"
@@ -2396,10 +2396,14 @@ def deploy(repo=""):
         if repo not in THERE:
             sys.exit(f"check: {SECOND_AT} would say where {repo} is")
         cmd, there = HOSTS[repo][:-1], THERE[repo]
-        subprocess.run([*cmd, f"{there['in']} mkdir -p {there['at']}/code"], check=True)
-        subprocess.run([*cmd, f"{there['in']} tar -xmf - -C {there['at']}/code"], input=tar, check=True)
+        # On a machine of our own the new copy first takes a question through the line by itself, as on hbox: a copy that fell over there had
+        # stopped every question of two desks (2026-12-27).
+        new = "code.next" if ours(repo) else "code"
+        subprocess.run([*cmd, f"{there['in']} mkdir -p {there['at']}/code {there['at']}/{new}"], check=True)
+        subprocess.run([*cmd, f"{there['in']} tar -xmf - -C {there['at']}/{new}"], input=tar, check=True)
         if ours(repo):
             subprocess.run([*cmd, f"cat > {there['at']}/here.json; test -d {there['at']}/repo.git || git init -q --bare {there['at']}/repo.git"], input=json.dumps(there["here"]).encode(), check=True)
+            subprocess.run([*cmd, f"cd {there['at']} && python3 -I code.next/check.py _trial && mv code.next/registries.py code.next/integrator.py code.next/check.py code/"], check=True)
             start_push(repo)
         else:
             print(feed_once() or "it has the newest")
