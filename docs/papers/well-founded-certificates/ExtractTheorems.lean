@@ -1,6 +1,7 @@
 import Lean
 import Dsig.Logic.WfsWorked
 import Dsig.Logic.WfsLevels
+import Dsig.Logic.WfsBuckets
 import Dsig.Logic.WfsUnroll
 import Dsig.Logic.WfsWitness
 import Dsig.Certs.RankedReasonsSlabEmit
@@ -42,6 +43,8 @@ def groups : List (Name × List Name) := [
     ``checkTripleFlat_exact, ``blocker_example]),
   (`Dsig.Logic.WfsSolver, [``FlatProgram.ready_iff, ``reference_ok, ``solveAndCertify_complete,
     ``solveAndCertify_sound, ``solver_example]),
+  (`Dsig.Logic.WfsBuckets, [``Solver.buckets_size, ``Solver.buckets_get, ``Solver.buckets_spec,
+    ``Solver.buckets_accept, ``Solver.buckets_example]),
   (`Dsig.Logic.WfsSccChain, [``singleSccChain_stronglyConnected, ``singleSccChain_guard,
     ``singleSccChain_iterate, ``singleSccChain_rounds, ``singleSccChain_tight, ``singleSccChain_example]),
   (`Dsig.Logic.WfsUnroll, [``Unroll.layer_eval, ``Unroll.reduct_unroll_size, ``Unroll.unroll_eval,

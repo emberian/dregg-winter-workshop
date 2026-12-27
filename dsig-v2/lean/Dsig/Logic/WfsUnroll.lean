@@ -133,7 +133,17 @@ theorem singleSccChain_cost (k : Nat) :
     rw [← Nat.mul_assoc, Nat.mul_right_comm 3 n 6, Nat.mul_assoc 3 6 n]] at hi
   exact ⟨by unfold n; omega, by unfold n; omega, lo, hi⟩
 
-theorem cost_example : cost (unroll (singleSccChain 7) 5) = 410 := by decide
+/-- At k=7 the fourth round adds the last true atom. The fifth
+confirms equality, even though both outputs already equal the model. -/
+theorem cost_example :
+    let p := singleSccChain 7
+    cost (unroll p 4) = 328 ∧ cost (unroll p 5) = 410 ∧
+    ¬ SameSet (alternating p 3) (alternating p 4) ∧
+    alternating p 4 = wfsT p ∧ alternating p 5 = wfsT p := by
+  intro p
+  have hr : Rounds p 5 := singleSccChain_rounds 7
+  have hm : alternating p 5 = wfsT p := funext (rounds_model (singleSccChain_range _) hr)
+  exact ⟨by decide,by decide,hr.2.2 3 (by decide),(funext hr.2.1).trans hm,hm⟩
 
 #assert_std_axioms layer_eval reduct_unroll_size unroll_eval chain_dimensions singleSccChain_cost cost_example
 end Unroll
