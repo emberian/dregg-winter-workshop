@@ -626,6 +626,9 @@ theorem mint_tx_ne_multi_account_tx {H : Comp} {Q : Asked} (nb : ¬ Book.Broken 
 
 /-! ## Whole-Book `BookSem` Soundness (`B4`, via `SemBWP` + `meets_of_bwp`) -/
 
+-- The climb computes in full when a proof unfolds it. Nothing below looks inside.
+attribute [local irreducible] Studio.climbM
+
 private theorem regionC_id (id : Nat) (name : String) (cost ncarry : Nat) {α : SemTy} (p : SemM (W α)) :
     (SemM.regionC id name cost ncarry p).regionId = id := by
   have h := (semRegionC_no_slots id name cost ncarry p).1
@@ -658,7 +661,7 @@ private theorem boundBook_entrySrc (mint : Bool) {src}
   rcases hsrc with hsrc | rfl
   · exact mem_append_singleton_id (·.regionId) TransparentMachine.machineBook.srcs src
       (SemM.regionC 9 "custom_collection_bound" 1 8 (boundEntry mint)) TransparentMachine.ids hsrc hid
-  · simp [regionC_id] at hid
+  · rw [regionC_id] at hid; omega
 
 private theorem dw_lt_of {a b c d : Wire} {n : Nat}
     (ha : a.id < n) (hb : b.id < n) (hc : c.id < n) (hd : d.id < n) :
