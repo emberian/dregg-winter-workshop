@@ -10,7 +10,9 @@ import OleanAudit.Paths
 The paths mode takes one module or theorem per line, checks the roots' axioms,
 and writes their transitive declaration graph as JSON lines. See scripts/proof_paths.py.
 
-A root `M.+` is every compiled module under `M`, programs (a `main` in the import closure) aside.
+A root `M.+` imports the sources on Lake’s source path under `M`, programs (a `main` in the import closure) aside.
+Lake builds them via the library glob. A missing build artifact fails the audit. For dependencies
+without local sources, the compiled modules on the search path supply the list.
 Imports the roots and reports, for every declaration whose
 module starts with one of the roots' first components, the statements that hold for a reason other
 than the one their name gives:
@@ -131,7 +133,45 @@ def slopExpect : List (String × String) :=
    ("opens_either_second", "which says only that some block has a second preimage"),
    ("solvent_wit", "-"), ("isZero_wit", "-"), ("isOne_wit", "-"), ("encode_length", "-")]
 
+/-- Generate the import list from the same directory as Lake's library glob. Selecting only
+built files here would silently miss a new source and could include deleted modules' artifacts.
+Keep the search path fallback for libraries whose sources are outside the current project. -/
+def modulesUnder (m : Name) (search : List System.FilePath) : IO (Array Name) := do
+  -- Lake can put a library under a custom srcDir. The source path can
+  -- list the same directory once per target. Lean resolves a namespace
+  -- from one compiled root, so two distinct trees must not silently shadow.
+  let mut sources := []
+  for dir in ("." : System.FilePath) :: (← getSrcSearchPath) do
+    if ← (Lean.modToFilePath dir m "").isDir then
+      let path ← IO.FS.realPath dir
+      unless sources.contains path do sources := path :: sources
+  if sources.length > 1 then
+    throw <| IO.userError s!"ambiguous sources for {m}.+ in {sources}"
+  let ext := if sources.isEmpty then "olean" else "lean"
+  let dirs := if sources.isEmpty then search else sources
+  for dir in dirs do
+    let base := Lean.modToFilePath dir m ""
+    unless ← base.isDir do continue
+    let mut out := if ← (Lean.modToFilePath dir m ext).pathExists then #[m] else #[]
+    let mut todo := [(base, m)]
+    while let (d, n) :: rest := todo do
+      todo := rest
+      for e in ← d.readDir do
+        if ← e.path.isDir then todo := (e.path, n.str e.fileName) :: todo
+        else if e.fileName.endsWith ("." ++ ext) then
+          out := out.push (n.str (e.fileName.dropEnd (ext.length + 1)).toString)
+    unless out.isEmpty do return out.qsort Name.lt
+  throw <| IO.userError s!"no modules for {m}.+ in the project or on the search path"
+
 unsafe def selfTest : IO UInt32 := do
+  -- In dsig, hide all compiled directories: both independent sources must still be
+  -- discovered. In a dependent project, exercise the compiled fallback instead.
+  let localProbe ← (Lean.modToFilePath "." `AuditProbe "").isDir
+  let search ← if localProbe then pure [] else searchPathRef.get
+  let roots ← modulesUnder `AuditProbe search
+  unless roots.contains `AuditProbe.Clean && roots.contains `AuditProbe.Slop do
+    IO.eprintln s!"[FAIL] incomplete AuditProbe.+ source list: {roots}"
+    return 1
   let opts : Shape.Opts := { strictTelescopes := true, refute := true, coverage := true, jobs := 4 }
   let slop ← audit #[`AuditProbe.Slop] #[`AuditProbe] opts
   let clean ← audit #[`AuditProbe.Clean] #[`AuditProbe] opts
@@ -160,25 +200,6 @@ def baselineParts (l : String) : String × String :=
 /-- One finding as a baseline line: its rule and its declaration. -/
 def baselineLine (f : Name × String) : String := s!"{Shape.ruleOf f.2}\t{privateToUserName f.1}"
 
-/-- The modules under `m` on the search path (`m` itself too, if it is one). Where the current
-directory holds `m`'s sources, an `.olean` whose source is gone is left out. -/
-def modulesUnder (m : Name) : IO (Array Name) := do
-  let hasSources ← (Lean.modToFilePath "." m "").isDir
-  for dir in ← searchPathRef.get do
-    let base := Lean.modToFilePath dir m ""
-    unless ← base.isDir do continue
-    let mut out := if ← (Lean.modToFilePath dir m "olean").pathExists then #[m] else #[]
-    let mut todo := [(base, m)]
-    while let (d, n) :: rest := todo do
-      todo := rest
-      for e in ← d.readDir do
-        if ← e.path.isDir then todo := (e.path, n.str e.fileName) :: todo
-        else if e.fileName.endsWith ".olean" then
-          let n := n.str (e.fileName.dropEnd 6).toString
-          if !hasSources || (← (Lean.modToFilePath "." n "lean").pathExists) then out := out.push n
-    return out.qsort Name.lt
-  throw <| IO.userError s!"no directory for {m} on the search path"
-
 /-- Every module that defines `main` or imports one that does. Two programs cannot be imported
 together, so `M.+` leaves these out; each can be audited as a root of its own. -/
 partial def programs (mods : Array Name) : IO NameSet := do
@@ -187,7 +208,10 @@ partial def programs (mods : Array Name) : IO NameSet := do
     if let some b := (← memo.get).find? m then return b
     memo.modify (·.insert m false)
     unless mods.contains m do return false
-    let (data, region) ← readModuleData (← findOLean m)
+    let (data, region) ← try
+      readModuleData (← findOLean m)
+    catch e =>
+      throw <| IO.userError s!"cannot load {m} for the generated import list: {e}"
     let own := data.constNames.contains `main
     let imports := data.imports.map (·.module)
     let b := own || (← imports.anyM go)
@@ -202,7 +226,7 @@ def expandRoots (roots : Array Name) : IO (Array Name) := do
   let mut out := #[]
   for r in roots do
     let .str m "+" := r | out := out.push r
-    let mods ← modulesUnder m
+    let mods ← modulesUnder m (← searchPathRef.get)
     let progs ← programs mods
     unless progs.isEmpty do
       IO.println s!"olean-audit: left out of {m}.+, audit singly: {" ".intercalate (progs.toList.map toString)}"
