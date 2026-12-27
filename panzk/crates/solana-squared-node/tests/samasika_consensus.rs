@@ -84,6 +84,8 @@ const BOND: u64 = 1_000_000_000_000;
 const SOL: u64 = 1_000_000_000;
 const PLAIN: Root = [7, 0, 0, 0];
 const USERS: usize = 6;
+/// What each producer has to pay Solana with.
+const PURSE: u64 = 1_000 * SOL;
 
 fn user(n: usize) -> SigningKey {
     SigningKey::from_bytes(&[n as u8 + 0x40; 32])
@@ -130,6 +132,8 @@ struct Sim {
     manifest: NetworkManifest,
     dir: tempfile::TempDir,
     l1: InMemoryLiteSvmL1,
+    /// The same with the key of each producer, which pays for what that one does there.
+    purses: Vec<InMemoryLiteSvmL1>,
     nodes: BTreeMap<PeerId, Option<NodeCore>>,
     /// Nodes that nothing reaches and that reach nobody.
     apart: BTreeSet<PeerId>,
@@ -282,8 +286,16 @@ impl Sim {
         for u in (0..USERS).map(user) {
             l1.deposit(100 * SOL, &solana_key(&address(&u)), None).unwrap();
         }
+        let purses = (0..stakes.len()).map(|i| {
+            let name = if i == 0 { "operator.key".into() } else { format!("producer-{i}.key") };
+            let key = |name: &str| Arc::new(load_solana_keypair(made.keys_dir.join(name)).unwrap());
+            // The first has a key for this alone, and the others pay with their own (`deploy`).
+            let payer = key(if i == 0 { "payer.key" } else { &name });
+            l1.airdrop(&payer.to_bytes()[32..].try_into().unwrap(), PURSE).unwrap();
+            InMemoryLiteSvmL1::new(l1.rpc.clone(), &manifest, Some(payer), Some(key(&name))).unwrap()
+        }).collect();
         let mut s = Sim {
-            made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
+            made, manifest, dir, l1, purses, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], prove, proved: BTreeSet::new(), proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, beside: None, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
             delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(), no_strips: None, votes_fly: 0, bends: None, purse: None, pace: None,
@@ -602,18 +614,18 @@ impl Sim {
                     self.evidence_lost -= 1;
                     return;
                 }
-                match self.pace.as_mut().map(|x| x.begins(p, &a, self.now)) {
-                    Some(None) => {}
-                    Some(Some(ms @ 1..)) => self.at(self.now + ms, Event::Lands(p, a, true)),
-                    _ => self.submits(p, a),
+                if self.pace.is_none() {
+                    return self.submits(p, a);
                 }
+                self.queues(p, a);
             }
         }
     }
 
     /// L1 carries out `a` of node `p`.
     fn lands(&mut self, p: PeerId, a: &L1Action, answered: bool) {
-        let r = if self.prove { self.l1.execute_action(a) } else { self.l1.simulate_action(a) };
+        let l1 = if let PeerId::Producer(i) = p { &self.purses[i as usize] } else { &self.l1 };
+        let r = if self.prove { l1.execute_action(a) } else { l1.simulate_action(a) };
         if let (Ok(_), L1Action::SettleTrustlessProof { header, between, .. }) = (&r, a) {
             self.proved.extend(header.seq - between.len() as u64..=header.seq);
         }
@@ -664,9 +676,10 @@ impl Sim {
                     Event::Up(p) if self.nodes[&p].is_none() => self.up(p),
                     Event::Up(_) => {}
                     Event::Lands(p, a, answered) => {
-                        let up = self.nodes[&p].is_some();
-                        if self.pace.as_mut().is_none_or(|x| x.ends(p, &a, up)) {
+                        if self.pace.is_none() {
                             self.lands(p, &a, answered);
+                        } else {
+                            self.ends(p, &a);
                         }
                     }
                 }
@@ -797,10 +810,8 @@ impl Sim {
     }
 
     /// L1 with the purse and the stake of producer `i`.
-    fn as_producer(&self, i: usize) -> InMemoryLiteSvmL1 {
-        let name = if i == 0 { "operator.key".into() } else { format!("producer-{i}.key") };
-        let (key, payer) = (load_solana_keypair(self.made.keys_dir.join(name)).unwrap(), load_solana_keypair(self.made.keys_dir.join("payer.key")).unwrap());
-        InMemoryLiteSvmL1::new(self.l1.rpc.clone(), &self.manifest, Some(Arc::new(payer)), Some(Arc::new(key))).unwrap()
+    fn as_producer(&self, i: usize) -> &InMemoryLiteSvmL1 {
+        &self.purses[i]
     }
 
     /// The table of stakes as L1 has it now.

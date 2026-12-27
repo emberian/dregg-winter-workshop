@@ -2,10 +2,15 @@
 //! Which producer settles a batch, where all of them could. Whoever has the proof says so ([`crate::wire::WireMsg::Settles`]), and the others leave the batch to it: they have no proof of it made and send Solana nothing.
 //! Without that each of five has the same proof made and pays for the same settlement, and one of them is paid.
 //!
+//! While L1 is at one settlement, whoever has given its word for a later one has that one checked there already ([`Settlers::ahead`]), so that one transaction of it is left when its turn comes. A producer has one check at a
+//! time on L1, so among several that could settle a batch it goes to one that is not at an earlier one. Whoever has begun says so, and from then on it is that one's, whoever comes later with the same proof.
+//!
 //! A word forbids nothing, and nobody needs one. Of whoever gives it and does not settle the others wait for a time, once, and then go by its words no more for many batches. So with every word a lie, or none, each batch is
 //! settled as if there were none: whoever has its proof settles it.
 
 use std::collections::BTreeMap;
+
+use dsig_solana_wire::bridge_vault::MOST_AT_ONCE;
 
 /// The time that a settlement has here at the least and at the most, by whether L1 is shown proofs about private notes, which it checks one after another.
 /// Most take less than half of the least, so all producers reckon with the same, and whoever comes after one that did not keep its word has its time from the same moment everywhere.
@@ -18,8 +23,11 @@ const MOST_TIMES: u32 = 6;
 /// Words of one producer that are kept: more than batches can wait for L1.
 const MOST_WORDS: usize = 256;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Word {
     last: u64,
+    /// L1 has begun to check the proof, and is paid for that.
+    begun: bool,
 }
 
 /// A producer that did not keep its word.
@@ -52,17 +60,25 @@ impl Settlers {
         Settlers { place, words: BTreeMap::new(), void: BTreeMap::new(), next: 0, left: BTreeMap::new(), looked: None, took: FIRST_MS, done: BTreeMap::new() }
     }
 
-    /// Producer `by` says that it settles the batches `first` to `last`.
-    pub fn hear(&mut self, by: u32, first: u64, last: u64) {
-        if by >= self.place.1 || last < first || first < self.next || self.words.keys().filter(|k| k.1 == by).count() >= MOST_WORDS {
+    /// Producer `by` says that it settles the batches `first` to `last`, and whether it has `begun`.
+    pub fn hear(&mut self, by: u32, first: u64, last: u64, begun: bool) {
+        if by >= self.place.1 || last < first || last - first >= MOST_AT_ONCE as u64 || first < self.next || self.words.keys().filter(|k| k.1 == by).count() >= MOST_WORDS {
             return;
         }
-        self.words.insert((first, by), Word { last });
+        self.gives(by, first, last, begun);
     }
 
-    /// Whether this producer is still to say that it settles those.
-    pub fn says(&mut self, first: u64, last: u64) -> bool {
-        self.words.insert((first, self.place.0), Word { last }).is_none_or(|was| was.last != last)
+    /// Whether this producer is still to say that it settles those, or that it has begun.
+    pub fn says(&mut self, first: u64, last: u64, begun: bool) -> bool {
+        self.gives(self.place.0, first, last, begun)
+    }
+
+    /// Whether that word is another than the one before it. That one has begun stays so, also when the messages come in another order.
+    fn gives(&mut self, by: u32, first: u64, last: u64, begun: bool) -> bool {
+        let was = self.words.get(&(first, by)).copied();
+        let word = Word { last, begun: begun || was.is_some_and(|w| w.last == last && w.begun) };
+        self.words.insert((first, by), word);
+        was != Some(word)
     }
 
     fn is_believed(&self, by: u32) -> bool {
@@ -75,11 +91,27 @@ impl Settlers {
         (2 * self.took[usize::from(long)]).clamp(least, most)
     }
 
-    /// Of those that gave their word from the batch `first` on, the one that the others leave it to: whose settlement goes the farthest, and of those the batch's `maker`, or who comes next after it. All choose the same.
-    fn best(&self, first: u64, maker: u32) -> Option<(u32, u64)> {
+    /// Of those that gave their word from the batch `first` on, the one that the others leave it to: one that has begun, then one that is not `busy`, then whose settlement goes the farthest, and of those the batch's `maker`, or
+    /// who comes next after it. All choose the same.
+    fn best(&self, first: u64, maker: u32, busy: &[u32]) -> Option<(u32, u64)> {
         let n = self.place.1;
-        let of = self.words.range((first, 0)..=(first, u32::MAX)).map(|(k, w)| (k.1, w.last)).filter(|w| self.is_believed(w.0));
-        of.max_by_key(|w| (w.1, std::cmp::Reverse((w.0 + n - maker % n) % n)))
+        let of = self.words.range((first, 0)..=(first, u32::MAX)).map(|(k, w)| (k.1, *w)).filter(|w| self.is_believed(w.0));
+        of.max_by_key(|(by, w)| (w.begun, !busy.contains(by), w.last, std::cmp::Reverse((by + n - maker % n) % n))).map(|(by, w)| (by, w.last))
+    }
+
+    /// The batches that this producer settles next while others settle what is before them, from the batch `first` on, which L1 waits for: the first that no other is to settle. `None` where nobody has given a word for
+    /// something before them, for whoever comes with a proof of that may settle these with it.
+    pub fn ahead(&self, first: u64, maker: impl Fn(u64) -> Option<u32>) -> Option<(u64, u64)> {
+        let (mut at, mut busy) = (first, vec![]);
+        while busy.len() < self.place.1 as usize {
+            let (by, last) = self.best(at, maker(at)?, &busy)?;
+            if by == self.place.0 {
+                return (at > first).then_some((at, last));
+            }
+            busy.push(by);
+            at = last.checked_add(1)?;
+        }
+        None
     }
 
     /// To whom the settlement from the batch `first`, which L1 waits for, is left at `now_ms`, and up to which batch. `None`: this producer settles it if it can.
@@ -89,7 +121,7 @@ impl Settlers {
         if let Some((by, at)) = self.looked.take() {
             *self.left.entry(by).or_default() += now_ms.saturating_sub(at);
         }
-        while let Some((by, last)) = self.best(first, maker).filter(|b| b.0 != self.place.0) {
+        while let Some((by, last)) = self.best(first, maker, &[]).filter(|b| b.0 != self.place.0) {
             if *self.left.entry(by).or_default() < time {
                 self.looked = Some((by, now_ms));
                 return Some((by, last));
@@ -153,7 +185,7 @@ mod tests {
                 // They say it of everything, again and again, and of longer spans each time.
                 let began = now;
                 loop {
-                    (1..=liars).for_each(|by| (n..n + 8).for_each(|f| s.hear(by, f, f + 1 + (now + u64::from(by)) % 7)));
+                    (1..=liars).for_each(|by| (n..n + 8).for_each(|f| s.hear(by, f, f + 1 + (now + u64::from(by)) % 7, now % 200 == 0)));
                     if s.leaves(n, 1, false, now).is_none() {
                         break;
                     }
@@ -172,29 +204,40 @@ mod tests {
     #[test]
     fn a_lie_makes_nobody_elses_word_void() {
         let mut s = Settlers::new((0, 5));
-        s.hear(1, 0, 0);
+        s.hear(1, 0, 0, false);
         assert_eq!(s.leaves(0, 1, false, 0), Some((1, 0)));
-        s.hear(4, 0, 9);
+        s.hear(4, 0, 9, false);
         let time = s.time(false);
         assert_eq!(s.leaves(0, 1, false, 100), Some((4, 9)));
         assert_eq!(s.leaves(0, 1, false, time), Some((4, 9)));
         assert_eq!(s.leaves(0, 1, false, 100 + time), Some((1, 0)));
         assert_eq!(s.leaves(0, 1, false, 2 * time - 1), Some((1, 0)));
         s.settled(1);
-        s.hear(1, 1, 1);
-        s.hear(4, 1, 9);
+        s.hear(1, 1, 1, false);
+        s.hear(4, 1, 9, false);
         assert_eq!(s.leaves(1, 1, false, 3 * time), Some((1, 1)));
+    }
+
+    /// A word for more batches than L1 settles at once is none: whoever reckons on from where it ends would come to no end.
+    #[test]
+    fn nobody_says_more_than_a_settlement_has() {
+        let mut s = Settlers::new((0, 5));
+        s.hear(1, 0, u64::MAX, true);
+        s.hear(2, 0, MOST_AT_ONCE as u64, true);
+        assert_eq!(s.past(0), None);
+        s.hear(2, 0, MOST_AT_ONCE as u64 - 1, true);
+        assert_eq!(s.past(0), Some(MOST_AT_ONCE as u64 - 1));
     }
 
     /// Another settles the first of the batches that one said it settles together. The rest are left to nobody.
     #[test]
     fn a_word_is_over_when_its_first_batch_is_settled() {
         let mut s = Settlers::new((0, 5));
-        s.hear(1, 12, 15);
+        s.hear(1, 12, 15, false);
         assert!(s.have(12, 15) && s.past(15) == Some(15));
         s.settled(15);
         assert!(!s.have(15, 15) && s.past(15).is_none() && s.leaves(15, 2, false, 0).is_none());
-        s.hear(1, 12, 15);
+        s.hear(1, 12, 15, false);
         assert!(!s.have(15, 15));
     }
 
@@ -205,7 +248,7 @@ mod tests {
             for words in [vec![(1, 7), (3, 7)], vec![(0, 7), (4, 9), (2, 9)], vec![(0, 7), (1, 7), (2, 7), (3, 7), (4, 7)]] {
                 let chosen: Vec<_> = (0..5).map(|me| {
                     let mut s = Settlers::new((me, 5));
-                    words.iter().cycle().skip(me as usize).take(words.len()).for_each(|w| s.hear(w.0, 7, w.1));
+                    words.iter().cycle().skip(me as usize).take(words.len()).for_each(|w| s.hear(w.0, 7, w.1, false));
                     s.leaves(7, maker, false, 0).map_or(me, |w| w.0)
                 }).collect();
                 let who: Vec<u32> = words.iter().map(|w| w.0).collect();
@@ -214,5 +257,62 @@ mod tests {
                 assert!(chosen.iter().all(|c| first.contains(c)), "{chosen:?}");
             }
         }
+    }
+    /// What each of five would have checked early, where all have heard the same `words`: by whom, from which batch, to which, and whether it has begun.
+    fn early(words: &[(u32, u64, u64, bool)], first: u64) -> Vec<(u32, u64, u64)> {
+        let all = (0..5).filter_map(|me| {
+            let mut s = Settlers::new((me, 5));
+            words.iter().cycle().skip(me as usize).take(words.len()).for_each(|w| s.hear(w.0, w.1, w.2, w.3));
+            s.ahead(first, |n| Some((n % 5) as u32)).map(|(a, b)| (me, a, b))
+        });
+        all.collect()
+    }
+
+    /// However the proofs came to the producers, no batch is checked early by two, none that L1 waits for already, and none that somebody may still settle with one before it.
+    #[test]
+    fn nobody_checks_early_what_another_settles() {
+        let mut x = 7u64;
+        let mut below = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let mut most = 0;
+        for _ in 0..5_000 {
+            let mut words = vec![];
+            for first in 3..12 {
+                for by in 0..5 {
+                    if below(3) == 0 {
+                        words.push((by, first, first + below(2) * below(4), below(6) == 0));
+                    }
+                }
+            }
+            let mut early = early(&words, 3);
+            early.sort_by_key(|e| e.1);
+            most = most.max(early.len());
+            assert!(early.windows(2).all(|w| w[0].2 < w[1].1), "{early:?} of {words:?}");
+            for (by, a, b) in early {
+                assert!(a > 3 && words.iter().any(|w| (w.0, w.1, w.2) == (by, a, b)));
+                // Words that others gave lead there, one after another.
+                let mut ends = std::collections::BTreeSet::from([3]);
+                (3..a).for_each(|at| if ends.contains(&at) { ends.extend(words.iter().filter(|w| w.0 != by && w.1 == at).map(|w| w.2 + 1)) });
+                assert!(ends.contains(&a), "nobody settles what is before {a}: {words:?}");
+            }
+        }
+        assert_eq!(most, 4, "all but the one that L1 is at");
+    }
+
+    /// One producer has many of the proofs, and others have some of the same: they share them out. Whoever has begun keeps its batch, also when the batch's maker comes with the proof.
+    #[test]
+    fn the_checks_are_shared_out() {
+        let all = [(1, 5, 5, false), (1, 6, 6, false), (3, 6, 6, false), (1, 7, 7, false), (3, 7, 7, false), (0, 7, 7, false)];
+        assert_eq!(early(&all, 5), [(0, 7, 7), (3, 6, 6)]);
+        assert_eq!(early(&[(2, 5, 5, false), (4, 6, 6, true), (1, 6, 6, false)], 5), [(4, 6, 6)]);
+        assert_eq!(early(&[(2, 5, 5, false), (4, 6, 6, false), (1, 6, 6, false)], 5), [(1, 6, 6)]);
+        // And when L1 comes to it, it is still the one that has begun.
+        let mut s = Settlers::new((1, 5));
+        assert!(s.says(6, 6, false) && !s.says(6, 6, false));
+        s.hear(4, 6, 6, true);
+        s.hear(4, 6, 6, false);
+        assert_eq!(s.leaves(6, 1, false, 0), Some((4, 6)));
     }
 }

@@ -2685,10 +2685,12 @@ pub enum WireMsg {
         job: Option<ProverJob>,
     },
     /// A producer has the proof by which L1 settles the batches `first` to `last` at once, and settles them when L1 has come to the first. The other producers leave them to it for a while
-    /// ([`crate::core`], `settlers`).
+    /// ([`crate::core`], `settlers`). It says so once more when L1 has `begun` to check the proof, which it may while it is at the batches before.
     Settles {
         first: u64,
         last: u64,
+        #[serde(default)]
+        begun: bool,
     },
     /// A producer has settled, and L1 waits for the batch `next` now. Whoever settles that one looks there at once. It goes by what it sees there and not by this.
     Settled {

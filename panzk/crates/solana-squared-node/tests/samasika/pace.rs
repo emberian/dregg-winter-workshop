@@ -16,18 +16,47 @@ fn proof_ms(job: &ProverJob) -> u64 {
 }
 pub(super) const SETTLES_MS: u64 = 8_000;
 
+/// What is left of it when L1 has checked the proof before: one transaction.
+const LAST_MS: u64 = 800;
+
+/// The first and the last batch of a settlement, or of its check.
+fn of(a: &L1Action) -> Option<(u64, u64)> {
+    match a {
+        L1Action::SettleTrustlessProof { header, between, .. } => Some((header.seq - between.len() as u64, header.seq)),
+        _ => None,
+    }
+}
+
+/// Whether that is a settlement or its check.
+fn settles(a: &L1Action) -> bool {
+    matches!(a, L1Action::SettleTrustlessProof { .. } | L1Action::PrepareTrustlessProof { .. })
+}
+
+/// What one producer has L1 do, one thing after another (`l1_actions` of the node).
+#[derive(Default)]
+struct Hands {
+    /// What it is at, and until when.
+    at: Option<(L1Action, u64)>,
+    waiting: std::collections::VecDeque<L1Action>,
+    /// The batch whose proof L1 has checked for it, by its header. It is on L1, and outlives the producer's process.
+    checked: Option<[u8; 32]>,
+}
+
 /// L1 and the provers at their own speed.
 #[derive(Default)]
 pub(super) struct Pace {
     outputs: BTreeMap<u64, ProverOutput>,
     /// How many proofs provers were at.
     pub proofs: usize,
-    /// What each producer is at on L1, which takes one thing at a time from it.
-    at: BTreeMap<PeerId, (u64, u64)>,
-    /// Each settlement that was begun: by whom, of which batches, and when.
-    pub begun: Vec<(PeerId, u64, u64, u64)>,
+    hands: BTreeMap<PeerId, Hands>,
+    /// Each time that L1 began to check a proof: for whom, of which batches, when, and whether that was before their turn.
+    pub begun: Vec<(PeerId, u64, u64, u64, bool)>,
+    /// Settlements for which the check was done when their turn came.
+    pub found: usize,
     /// Until when L1 takes nothing.
     pub away_until: u64,
+    /// Nothing that is to be checked early gets to L1: so it is where nobody asks for it.
+    pub never_early: bool,
     /// Producers that say that they settle, and whose settlements come to nothing.
     pub never: BTreeSet<PeerId>,
     /// Producers that know nothing of the word: none reaches them, and they give none.
@@ -45,21 +74,113 @@ impl Pace {
         (proof_ms(job), self.outputs.entry(job.id()).or_insert_with(make).clone())
     }
 
-    /// Whether `p` begins that now, and how long it takes.
-    pub fn begins(&mut self, p: PeerId, a: &L1Action, now: u64) -> Option<u64> {
-        let L1Action::SettleTrustlessProof { header, between, .. } = a else { return Some(0) };
-        let of = (header.seq - between.len() as u64, header.seq);
-        if self.at.contains_key(&p) || now < self.away_until {
-            return None;
+    /// `p` is gone, and with it what it was at. What L1 has checked for it stays there.
+    fn drops(&mut self, p: PeerId) {
+        let h = self.hands.entry(p).or_default();
+        (h.at, h.waiting) = (None, Default::default());
+    }
+}
+
+impl Sim {
+    /// `p` has something for L1, which comes after all that it had before. The same settlement is not asked for twice.
+    pub(super) fn queues(&mut self, p: PeerId, a: L1Action) {
+        let x = self.pace.as_mut().unwrap();
+        // What gets to no L1 is lost, and is sent again.
+        if self.now < x.away_until && settles(&a) {
+            return;
         }
-        self.at.insert(p, of);
-        self.begun.push((p, of.0, of.1, now));
-        Some(SETTLES_MS)
+        let h = x.hands.entry(p).or_default();
+        if of(&a).is_none() || h.at.iter().map(|x| &x.0).chain(&h.waiting).all(|w| of(w) != of(&a)) {
+            h.waiting.push_back(a);
+        }
+        self.goes_on(p);
     }
 
-    /// Whether what `p` was at comes to an end on L1.
-    pub fn ends(&mut self, p: PeerId, a: &L1Action, up: bool) -> bool {
-        !matches!(a, L1Action::SettleTrustlessProof { .. }) || self.at.remove(&p).is_some() && up && !self.never.contains(&p)
+    /// `p` begins the next that it has for L1, if it is at nothing. An early check is done there at once, for it says what the vault is then, and `p` is busy for as long as it takes.
+    fn goes_on(&mut self, p: PeerId) {
+        loop {
+            let (now, prove) = (self.now, self.prove);
+            let x = self.pace.as_mut().unwrap();
+            let h = x.hands.entry(p).or_default();
+            if h.at.is_some() {
+                return;
+            }
+            let Some(a) = h.waiting.pop_front() else { return };
+            let ms = match &a {
+                L1Action::PrepareTrustlessProof { .. } if x.never_early || x.never.contains(&p) => 0,
+                L1Action::PrepareTrustlessProof { header, prefix, between, .. } => {
+                    assert!(prove);
+                    let PeerId::Producer(i) = p else { panic!("{p:?} settles nothing") };
+                    let r = self.purses[i as usize].execute_action(&a);
+                    if std::env::var_os("CHAOS_LOG").is_some() {
+                        println!("{now:>7} {p:?} checks {} early, after {}: {r:?}", header.seq, prefix.len());
+                    }
+                    if r.is_ok_and(|units| units > 0) {
+                        h.checked = Some(header.digest(&dsig_solana_wire::keccak::HostKeccak256));
+                        x.begun.push((p, header.seq - between.len() as u64, header.seq, now, true));
+                        SETTLES_MS - LAST_MS
+                    } else {
+                        LAST_MS
+                    }
+                }
+                L1Action::SettleTrustlessProof { header, .. } => {
+                    if h.checked.take() == Some(header.digest(&dsig_solana_wire::keccak::HostKeccak256)) {
+                        x.found += 1;
+                        LAST_MS
+                    } else {
+                        let (first, last) = of(&a).unwrap();
+                        x.begun.push((p, first, last, now, false));
+                        SETTLES_MS
+                    }
+                }
+                L1Action::Tidy => {
+                    h.checked = None;
+                    0
+                }
+                _ => 0,
+            };
+            if ms == 0 {
+                if !matches!(a, L1Action::PrepareTrustlessProof { .. }) {
+                    self.submits_now(p, &a);
+                }
+                continue;
+            }
+            h.at = Some((a.clone(), now + ms));
+            return self.at(now + ms, Event::Lands(p, a, true));
+        }
+    }
+
+    fn submits_now(&mut self, p: PeerId, a: &L1Action) {
+        self.lands(p, a, false);
+        let l1 = self.seen(p);
+        self.at(self.now, Event::Give(p, NodeIn::L1Observed(l1)));
+    }
+
+    /// What `p` was at on L1 comes to its end there, unless `p` went down meanwhile.
+    pub(super) fn ends(&mut self, p: PeerId, a: &L1Action) {
+        let (up, now) = (self.nodes[&p].is_some(), self.now);
+        let x = self.pace.as_mut().unwrap();
+        if !up {
+            return x.drops(p);
+        }
+        let h = x.hands.entry(p).or_default();
+        if h.at.as_ref().is_none_or(|w| w.1 != now || of(&w.0) != of(a)) {
+            return;
+        }
+        h.at = None;
+        if of(a).is_some() && !x.never.contains(&p) {
+            self.lands(p, a, true);
+        }
+        self.goes_on(p);
+    }
+
+    /// What the producers have, when L1 has given back what it holds for their checks.
+    fn purses(&self) -> u64 {
+        let of = |l: &InMemoryLiteSvmL1| {
+            l.execute_action(&L1Action::Tidy).unwrap();
+            l.payer_lamports().unwrap().unwrap()
+        };
+        self.purses.iter().map(of).sum()
     }
 }
 
@@ -71,6 +192,12 @@ pub(super) struct Ran {
     pub needed: usize,
     pub begun: usize,
     pub proofs: usize,
+    pub by: BTreeMap<PeerId, usize>,
+    /// Checks that L1 began before their turn, and settlements that found theirs done.
+    pub early: usize,
+    pub found: usize,
+    /// Lamports that all of that took from the producers.
+    pub paid: u64,
     /// How long batches waited from when they were locked, in the mean and at the most.
     pub mean_ms: u64,
     pub most_ms: u64,
@@ -79,14 +206,19 @@ pub(super) struct Ran {
 }
 
 /// `batches` one after another, each `every_ms`, with something that happens on the way.
-pub(super) fn run(name: &str, batches: u64, every_ms: u64, mut on_the_way: impl FnMut(&mut Sim)) -> Ran {
+pub(super) fn run(name: &str, batches: u64, every_ms: u64, on_the_way: impl FnMut(&mut Sim)) -> Ran {
+    paced(name, batches, every_ms, Pace::default(), on_the_way)
+}
+
+pub(super) fn paced(name: &str, batches: u64, every_ms: u64, pace: Pace, mut on_the_way: impl FnMut(&mut Sim)) -> Ran {
     let dir = tempfile::tempdir().unwrap();
     let o = KeygenOptions { two_gear: true, lease_slots: 9_000, drawn: Some([57; 32]), provers: 3, ..options(&[30, 25, 20, 15, 10], 256, 16, dir.path()) };
     let mut s = Sim::with_prover(dir, o, None, true);
     s.fixed_link_ms = Some(50);
     s.l1_slot_ms = 400;
     s.until("the first deposits are settled", 200_000, |s| !s.blocks().is_empty() && s.settled() == s.blocks().len() as u64);
-    s.pace = Some(Pace::default());
+    let had = s.purses();
+    s.pace = Some(pace);
     let first = s.settled();
     let (mut locked, mut settled) = (vec![], vec![]);
     let (mut paid, began) = (0, s.now);
@@ -104,12 +236,16 @@ pub(super) fn run(name: &str, batches: u64, every_ms: u64, mut on_the_way: impl 
     }
     let waits: Vec<u64> = settled.iter().zip(&locked).map(|(a, b)| a - b).collect();
     let pace = s.pace.take().unwrap();
+    let paid = had - s.purses();
+    let mut by = BTreeMap::new();
+    pace.begun.iter().for_each(|b| *by.entry(b.0).or_default() += 1);
+    let early = pace.begun.iter().filter(|b| b.4).count();
     // What ended on L1 is one settlement for all the batches that came to be settled at the same moment.
     let needed = settled.iter().collect::<BTreeSet<_>>().len();
     let idle_ms = (1..settled.len()).filter(|i| settled[*i] > settled[*i - 1] && locked[*i] + 8_000 < settled[*i - 1])
         .filter_map(|i| Some(pace.begun.iter().find(|b| b.1 == first + i as u64)?.3.saturating_sub(settled[i - 1]))).collect();
-    let r = Ran { idle_ms, batches: settled.len() as u64, needed, begun: pace.begun.len(), proofs: pace.proofs, mean_ms: waits.iter().sum::<u64>() / waits.len() as u64, most_ms: *waits.iter().max().unwrap(), took_ms: s.now - began };
-    println!("{name}: {} batches in {} settlements, {} begun ({:.2} times), {} proofs; all settled after {} ms; a batch waited {} ms, {} at the most; {:?}", r.batches, r.needed, r.begun, r.begun as f64 / r.needed as f64, r.proofs, r.took_ms, r.mean_ms, r.most_ms,
-        pace.begun.iter().map(|b| (match b.0 { PeerId::Producer(i) => i.to_string(), p => format!("{p:?}") }, b.1, b.2, b.3.saturating_sub(began) / 100)).collect::<Vec<_>>());
+    let r = Ran { idle_ms, batches: settled.len() as u64, needed, begun: pace.begun.len(), by, early, found: pace.found, paid, proofs: pace.proofs, mean_ms: waits.iter().sum::<u64>() / waits.len() as u64, most_ms: *waits.iter().max().unwrap(), took_ms: s.now - began };
+    println!("{name}: {} batches in {} settlements, {} begun ({:.2} times), {} early and {} of them found, {} lamports a batch, {} proofs; all settled after {} ms; a batch waited {} ms, {} at the most; {:?}", r.batches, r.needed, r.begun, r.begun as f64 / r.needed as f64, r.early, r.found, r.paid / r.batches, r.proofs, r.took_ms, r.mean_ms, r.most_ms,
+        pace.begun.iter().map(|b| (match b.0 { PeerId::Producer(i) => i.to_string(), p => format!("{p:?}") }, b.1, b.2, b.3.saturating_sub(began) / 100, b.4)).collect::<Vec<_>>());
     r
 }

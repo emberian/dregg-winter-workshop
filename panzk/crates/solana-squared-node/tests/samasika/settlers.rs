@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Who settles, where L1 settles by proofs and the provers take their time as in [`super::pace`]: whoever has a proof first is mostly not the batch's maker, and with nothing said all five have it made and send it.
 
-use super::pace::{SETTLES_MS, run};
+use super::pace::{Pace, SETTLES_MS, paced, run};
 use super::*;
 
 /// What `by` says to the other producers: that it settles all that comes.
@@ -13,7 +13,7 @@ fn lies(s: &mut Sim, by: impl IntoIterator<Item = u32>) {
     for i in by {
         for to in (0..5).filter(|j| *j != i) {
             for first in next..next + 4 {
-                s.send(PeerId::Producer(i), PeerId::Producer(to), WireMsg::Settles { first, last: first + 7 });
+                s.send(PeerId::Producer(i), PeerId::Producer(to), WireMsg::Settles { first, last: first + 7, begun: true });
             }
         }
     }
@@ -39,7 +39,7 @@ fn an_overtaken_word_holds_nothing_back() {
         let next = s.settled();
         if s.pace.as_ref().unwrap().begun.iter().any(|b| b.1 == next && s.now > b.3 + 2_000) && said.insert(next) {
             for to in 0..4 {
-                s.send(PeerId::Producer(4), PeerId::Producer(to), WireMsg::Settles { first: next, last: next + 3 });
+                s.send(PeerId::Producer(4), PeerId::Producer(to), WireMsg::Settles { first: next, last: next + 3, begun: false });
             }
         }
     });
@@ -86,4 +86,42 @@ fn a_network_goes_on_without_the_word() {
         let r = run(&format!("{old} old"), 10, 4_000, |s| s.pace.as_mut().unwrap().old.extend((0..old).map(PeerId::Producer)));
         assert!(r.took_ms <= 10 * (SETTLES_MS + 400) + 20_000, "{old} old: {} ms", r.took_ms);
     }
+}
+
+/// Ten batches at once. While one settles the next are checked, by whoever has given its word for them, so they are settled in at most half the time, and no more is paid for it: each is checked once.
+#[test]
+fn a_queue_settles_in_half_the_time() {
+    let run = |name: &str, never_early| paced(name, 10, 500, Pace { never_early, ..Pace::default() }, |_| {});
+    let (was, is) = (run("ten, one after another", true), run("ten, checked early", false));
+    assert_eq!((was.early, was.found), (0, 0));
+    assert!(2 * is.took_ms <= was.took_ms, "{} ms, and {} with nothing checked early", is.took_ms, was.took_ms);
+    assert!(is.begun <= was.begun.max(is.needed), "{} checks for {} settlements, and {} for {} before", is.begun, is.needed, was.begun, was.needed);
+    assert!(is.paid * was.batches <= was.paid * is.batches, "{} lamports, and {} with nothing checked early", is.paid, was.paid);
+}
+
+/// One that has the next batches checked early goes down amid it, and comes again. Nobody waits for it for longer than its time, and what L1 had for it is given back.
+#[test]
+fn whoever_checks_early_may_go_away() {
+    let mut gone = None;
+    let r = run("one goes away amid an early check", 10, 1_000, |s| {
+        if gone.is_none()
+            && let Some(b) = s.pace.as_ref().unwrap().begun.iter().find(|b| b.4 && s.now >= b.3 + 2_000).copied()
+        {
+            s.falls(b.0, false, 60_000);
+            gone = Some(b.0);
+        }
+    });
+    assert!(gone.is_some(), "nothing was checked early");
+    assert!(r.took_ms <= 10 * (SETTLES_MS + 400) + 40_000, "{} ms", r.took_ms);
+}
+
+/// Four that say of every batch that they have begun, and settle none: the fifth settles all of them, and pays for each check once.
+#[test]
+fn whoever_lies_makes_nobody_check_for_nothing() {
+    let r = run("4 lie that they have begun", 8, 2_000, |s| {
+        s.pace.as_mut().unwrap().never.extend((1..5).map(PeerId::Producer));
+        lies(s, 1..5);
+    });
+    let honest = r.by.get(&PeerId::Producer(0)).copied().unwrap_or(0);
+    assert!(honest <= r.needed + 1, "{honest} checks for {}", r.needed);
 }
