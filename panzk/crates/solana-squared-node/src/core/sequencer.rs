@@ -2993,7 +2993,8 @@ impl Sequencer {
         let msg = WireMsg::LockedBlock { lock_cert_hex: cert_hex, block_hex: hex::encode(b.to_bytes()), body };
         out.extend([BroadcastTarget::AllProducers, BroadcastTarget::AllCommittee, BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers, BroadcastTarget::AllProvers].map(|t| to_all(t, msg.clone())));
         out.push(NodeEffect::WsBroadcast(WsEvent::BlindBatchLocked { seq: b.seq, round: 0, blind_root_hex: hex::encode(b.batch), tickets: vec![] }));
-        out.extend(self.follow(c, wal)?);
+        // The others have to hear of the lock, whatever is wrong with what goes on from it here.
+        out.extend(self.follow(c, wal).unwrap_or_else(|e| vec![alert("producer", e)]));
         Ok(out)
     }
 
@@ -3209,8 +3210,30 @@ impl Sequencer {
         let mine = f.block.as_ref().is_none_or(|b| b.producer == self.me());
         // A batch is its maker's to promise.
         let signature = if mine { self.preconf(wal, p, var, promised)? } else { [0; 64] };
-        // It is promised. From here nothing fails but by a defect.
         let r = if mine { self.recorded[&seq].clone() } else { RecordedPreconf { preconf: p, signature, value_at_risk: 0, promised: false } };
+        // What may fail comes first, the state's place on the disk among it. A batch that is let go of here and is not among those behind is forgotten, and another would be made in its round: it stays
+        // in flight, and the next tick opens it again.
+        let f = self.flight.as_ref().ok_or("no flight")?;
+        let lock = f.p.lock.clone().ok_or("no lock")?;
+        let (after, whole) = After::of(&a.after, c.manifest.whole_every);
+        // The log goes on from this state once the batch is settled.
+        if let (Some(b), Some(states)) = (whole, &mut c.states) {
+            states.put(a.after.seq, &b)?;
+        }
+        let lock_cert_hex = hex::encode(encode_blind_cert(&lock)?);
+        let ticket_keys = by.keys
+            .iter()
+            .map(|(t, l)| Ok((*t, l.iter().map(|k| encode_ticket_key(k).map(hex::encode)).collect::<Result<_, _>>()?)))
+            .collect::<Result<_, String>>()?;
+        let releases = by.releases.iter().map(|r| encode_ticket_release(r).map(hex::encode)).collect::<Result<_, _>>()?;
+        let mut proofs = vec![];
+        for p in &a.proofs {
+            let mut w = BinWriter::new();
+            wire::write_claim_proof(&mut w, p)?;
+            proofs.push(hex::encode(w.finish()));
+        }
+        let release = Self::release_msg(&f.p.blind, &lock, None)?;
+        // From here to where it is among those behind nothing fails.
         let f = self.flight.take().expect("a flight");
         // The batch names its public part as it was locked. What the lock opened of it is beside, in the same bytes that the script has.
         let shows = f.sealed.map_or_else(|| f.p.shows, |s| self.witnesses(s));
@@ -3236,7 +3259,6 @@ impl Sequencer {
             self.taken.retain(|n, _| keeps.contains(n));
         }
         let block = f.block;
-        let lock = f.p.lock.expect("a lock");
         let mut out = vec![];
         if r.promised {
             let gossip = WireMsg::PreconfGossip {
@@ -3270,31 +3292,17 @@ impl Sequencer {
                 }
             }
         }
-        let (after, whole) = After::of(&a.after, c.manifest.whole_every);
-        // The log goes on from this state once the batch is settled.
-        if let (Some(b), Some(states)) = (whole, &mut c.states) {
-            states.put(a.after.seq, &b)?;
-        }
         let how = Sequencing {
             batch_wire_hex: hex::encode(encode_blind_batch(&f.p.blind)),
-            lock_cert_hex: hex::encode(encode_blind_cert(&lock)?),
+            lock_cert_hex,
             public_hex,
-            ticket_keys: by.keys
-                .iter()
-                .map(|(t, l)| Ok((*t, l.iter().map(|k| encode_ticket_key(k).map(hex::encode)).collect::<Result<_, _>>()?)))
-                .collect::<Result<_, String>>()?,
+            ticket_keys,
             slot_part_hex: by.slot_part_hex,
             seal: shows.seal,
             tickets_hex: shows.tickets_hex,
-            releases: by.releases.iter().map(|r| encode_ticket_release(r).map(hex::encode)).collect::<Result<_, _>>()?,
+            releases,
             after_hex: hex::encode(after.to_bytes()),
         };
-        let mut proofs = vec![];
-        for p in &a.proofs {
-            let mut w = BinWriter::new();
-            wire::write_claim_proof(&mut w, p)?;
-            proofs.push(hex::encode(w.finish()));
-        }
         let id = |what: &[u8]| {
             let d = digest50_framed(b"solana-squared.prover-job/v1", &[what, &digest]);
             // The high bit is of the jobs a prover gives itself.
@@ -3315,7 +3323,6 @@ impl Sequencer {
             deposits_wire: a.deposits.iter().map(|d| (hex::encode(d.to_bytes()), d.amount)).collect(),
             exits_wire: a.exits.iter().map(|e| (hex::encode(e.crossing().to_bytes()), e.amount)).collect(),
         };
-        let release = Self::release_msg(&f.p.blind, &lock, None)?;
         let (opening, pre_state) = (self.head.ledger.l1_opening(), self.head.ledger.commitment());
         // On the disk before anybody proves it. A batch that is made again after a restart says the same, and is heard once.
         if let Some(seat_bps) = self.shares_fees.filter(|_| mine) {

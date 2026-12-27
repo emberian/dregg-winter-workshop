@@ -1866,6 +1866,27 @@ fn a_batch_s_two_proofs_are_lent_at_once() {
     assert!(poll(&mut s, 7).is_none());
 }
 
+/// A sequencer whose disk takes no state for a while opens the batch that is locked when it can. Until then it makes no other in its round (`Audit::see`), whatever else is sent to it.
+#[test]
+fn a_sequencer_whose_disk_is_full_keeps_the_batch_that_is_locked() {
+    let c = cluster((4, 1), |m| m.whole_every = 1.try_into().unwrap());
+    let mut s = Sim::new(&c, 6, 0, None);
+    s.until("a batch, and nothing after it", 60_000, |s| s.vault().seq >= 1 && s.vault().inbox == s.vault().deposits_total_count);
+    s.run(3_000);
+    let (states, away, from) = (s.wal(SEQ).join("states"), s.wal(SEQ).join("states-away"), s.vault().seq);
+    std::fs::rename(&states, &away).unwrap();
+    std::fs::write(&states, b"no directory").unwrap();
+    let a = s.pay(&user(0), [0xA0; 32], SOL, 0);
+    s.submit(a);
+    s.run(6_000);
+    s.l1.deposit(SOL, &solana_key(&address(&user(1))), None).unwrap();
+    s.run(6_000);
+    assert_eq!(s.vault().seq, from, "a batch on L1 whose state is nowhere");
+    std::fs::remove_file(&states).unwrap();
+    std::fs::rename(&away, &states).unwrap();
+    s.until("the payment and the deposit on L1", 60_000, |s| s.vault().seq >= from + 2);
+}
+
 // --- What a member that was away does not know ---
 
 /// A treasury's circuit is admitted while a member is down. When it is back, another is down, and the quorum for the treasury's payment is
