@@ -146,6 +146,7 @@ from `pqtr-sched`.
 | `wallet-wasm/src/naming.rs`, `names-wasm` | Handles: taking one, looking one up without saying which, and the book of petnames |
 | `wallet-wasm/src/pieces.rs`, `art-wasm` | The studio's pieces: which are the wallet's, and giving one on; drawing, minting and checking them, on the browser's GPU where there is one |
 | `wallet-wasm/src/spend.rs`, `prover-wasm` | Swaps and exits of shielded notes: what is shown, and the proof |
+| `wallet-wasm/src/outbound.rs` | An order for a payment on an EVM chain: its terms, with a refund note of this wallet |
 | `wallet-wasm/src/credentials.rs`, `src/credentials.ts` | What a credential shows and what stays; the doors of a node where one acts once |
 | `src/disclosure.ts` | A reader's check of a disclosure |
 | `src/prover.ts` | Loads the prover, one instance a proof |

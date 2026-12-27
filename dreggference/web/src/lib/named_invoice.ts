@@ -2,7 +2,7 @@
 // named_crosschain_invoice::signing_input. Only the ordinary Plan enters OrderEscrow.
 import { keccak_256, sha3_256, sha3_512, shake256 } from "@noble/hashes/sha3.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
-import { address32, concat, hex, unhex } from "../../wallet-ext/src/wire.ts";
+import { concat, hex, unhex } from "../../wallet-ext/src/wire.ts";
 import { fundCall, invoice, memoDigest, orderData, orderId, read, record, scope, terms, typedDigest, type Eip1193, type Plan } from "../evm_onboarding.ts";
 import { parseNameLocator } from "./zooko_resolver.ts";
 
@@ -111,14 +111,15 @@ export async function checkBillingSignature(bill: NamedCrosschainInvoice, public
 /** Operator pins come from the application build, never a quote, URL or pasted call.
  * Only public data goes here. The file-based daemon does not serve HTTP. */
 export type BridgeRoute = NamedRoute & {
-  rates: string; escrowHash: string; gateHash: string; payer: string; payee: string;
+  rates: string; escrowHash: string; gateHash: string;
+  /** The contract that keeps the receipts of payments out of the ledger, and the hash of its code. */
   delivery: string; deliveryHash: string;
 };
 export function routeFor(routes: BridgeRoute[], chain: number, usdc: boolean) {
   const r = routes.find(r => r.chainId === chain && (r.token !== undefined) === usdc);
   if (!r) return;
-  for (const field of ["program", "genesis", "vault", "notes", "escrowHash", "gateHash", "payer", "deliveryHash"] as const) fixed(r[field], 32, field);
-  for (const field of ["gate", "escrow", "delivery", "payee"] as const) fixed(r[field], 20, field);
+  for (const field of ["program", "genesis", "vault", "notes", "escrowHash", "gateHash", "deliveryHash"] as const) fixed(r[field], 32, field);
+  for (const field of ["gate", "escrow", "delivery"] as const) fixed(r[field], 20, field);
   if (usdc) fixed(r.token!, 20, "USDC contract");
   return r;
 }
@@ -169,38 +170,9 @@ export function fillIntent(bill: NoteInvoice, payment: string, random: Uint8Arra
     record: { commitment_hex: hex(cm), ciphertext_hex: hex(ciphertext), body_hex: hex(body), leaf_index: 0, sealed_hex: null }, batch: null };
 }
 
-export function deliveryIntent(recipient: string, nonce: Uint8Array, lamports: bigint, amount: bigint, minimum: bigint) {
-  if (!/^0x[0-9a-fA-F]{40}$/.test(recipient)) throw new Error("Enter a fresh 0x address with 40 hex digits.");
-  if (minimum <= 0n || minimum > amount) throw new Error("The quote must cover your minimum output.");
-  if (nonce.length !== 32 || !nonce.some(Boolean) || lamports <= 0n || amount <= 0n || amount >= 1n << 64n || lamports >= 1n << 64n)
-    throw new Error("Check both amounts and the delivery nonce.");
-  return { kind: "deliver", nonce: Array.from(nonce), recipient: Array.from(fixed(recipient, 20, "recipient")), lamports, amount };
-}
-export type Delivery = ReturnType<typeof deliveryIntent>;
-
-/** No string field in either locally constructed Intent can contain this placeholder. */
-export function intentJSON(intent: Delivery | ReturnType<typeof fillIntent>) {
+/** No string field of a request made here can contain this placeholder. */
+export function intentJSON(intent: ReturnType<typeof fillIntent>) {
   return JSON.stringify(intent, (_, v) => typeof v === "bigint" ? "#" + v : v).replace(/"#(\d+)"/g, "$1");
-}
-
-/** Match the private .quote to the original request, including the solver’s
- * order digest and storage slot. Only the solver can derive the deposit key. */
-export function checkDelivery(r: BridgeRoute, request: Delivery, source: string) {
-  // Keep large JSON integers exact, including wei above MAX_SAFE_INTEGER.
-  const q = JSON.parse(source.replace(/("(?:[^"\\]|\\.)*")|(\d{16,})/g, (s, str) => str ?? '"' + s + '"'));
-  const recipient = Uint8Array.from(request.recipient), nonce = Uint8Array.from(request.nonce);
-  const chain = BigInt(r.chainId), token = r.token ? fixed(r.token, 20, "token") : new Uint8Array(20);
-  const genesis = fixed(r.genesis, 32, "genesis"), vault = fixed(r.vault, 32, "vault"), payee = fixed(r.payee, 20, "payee");
-  const order = hash(text("DRGXC/DELIVERY/v1"), genesis, vault, fixed(r.payer, 32, "payer"), word(chain),
-    fixed(r.delivery, 20, "delivery"), payee, token, recipient, word(request.lamports), word(request.amount), nonce);
-  const slot = hash(pad(payee), order), expected = hash(pad(token), pad(recipient), word(request.amount));
-  const matches = (a: unknown, b: Uint8Array) => Array.isArray(a) && a.length === b.length && b.every((x, i) => x === a[i]);
-  if (q.chain_id !== r.chainId || !matches(q.genesis, genesis) || !matches(q.vault, vault) || !matches(q.token, token)
-    || !matches(q.recipient, recipient) || !matches(q.nonce, nonce) || hex(payee) === hex(recipient)
-    || u64(q.amount, "output") !== request.amount || u64(q.lamports, "SOL") !== request.lamports
-    || q.order !== hex(order) || q.slot !== hex(slot)) throw new Error("Quote mismatch. Ask for the quote for this exact request.");
-  if (typeof q.deposit !== "string" || q.deposit.trim() !== q.deposit || q.deposit.length > 44 || /^0+$/.test(address32(q.deposit))) throw new Error("Invalid deposit address.");
-  return { order: hex(order), slot, expected, deposit: q.deposit as string };
 }
 
 /** Only the expired record for this exact order is eligible for a maker refund.

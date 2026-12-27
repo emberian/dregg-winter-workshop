@@ -37,6 +37,7 @@ pub mod market;
 pub mod ranges;
 pub mod node;
 pub mod notes;
+pub mod outbound;
 pub mod pieces;
 pub mod sealed;
 pub mod solana;

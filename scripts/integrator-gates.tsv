@@ -489,6 +489,7 @@ order-fill	solana-squared-runtime	lib	-	crosschain_solver::admission::tests::for
 order-fill	solana-squared-node	test:crosschain_solver	-	a_named_order_becomes_sol_and_pays_back_on_base	heavy	EVM_CROSSCHAIN_DEPLOY=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-crosschain-deploy GATE_GB=24	--ignored --exact --nocapture
 order-fill	solana-squared-node	test:crosschain_solver	-	a_named_token_order_becomes_sol_and_pays_back_on_base	heavy	EVM_CROSSCHAIN_DEPLOY=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-crosschain-deploy GATE_GB=24	--ignored --exact --nocapture
 order-fill	panzk-ledger	lib	-	reverse_order::	light	-	-
+order-fill	path:dreggference/web/wallet-ext/wallet-wasm	test:outbound	-	-	light	-	-
 order-fill	solana-squared-runtime	lib	-	a_reverse_order_pays_by_its_receipt_or_goes_back	light	-	-
 order-fill	dreggference-sdk	test:vault_order	-	an_order_is one_approval a_solver a_vaults the_program	light	-	-
 order-fill	panzk-zkvm	test:evm_crosschain	-	evm_crosschain	light	-	-
@@ -1008,6 +1009,7 @@ web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates
 web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh,scripts/browser-network.mjs	browser	-	scripts/stranger-proof-trade-walk.mjs	light	GATE_GB=12 WALK_ALLOWS_UNPROVED=name	-
 web-wallet	tree:dreggference/web,panzk/crates/panzk-zkvm/tests/data	node	-	scripts/dcapi-check.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/q3-protocols.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/outbound.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/naming.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/proof-desk.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/demo-checks.test.mjs	light	-	-

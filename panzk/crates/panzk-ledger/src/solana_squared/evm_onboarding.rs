@@ -32,6 +32,7 @@ use dsig_solana_wire::vault_order::{Ask, EXPIRED, FILLED, INVOICE, Invoice, Orde
 
 use super::NATIVE;
 use super::note_box::NoteBox;
+pub use super::reverse_terms::memo_digest;
 use super::shielded_amm::{Made, Opening, Shielded};
 use super::shielded_note::{self, note_asset};
 use super::step::{Root, wide};
@@ -40,7 +41,6 @@ type Word = [u8; 32];
 
 /// Lean `planTag`.
 const PLAN_TAG: &[u8; 16] = b"DRGXC/ONBOARD/v1";
-const MEMO_TAG: &[u8; 13] = b"DRGXC/MEMO/v1";
 
 /// The typed data's own part. Its hash is ERC-7683's `orderDataType`.
 pub const INTENT_TYPE: &str = "ShieldedIntent(uint256 sellWei,uint64 lamports,bytes32 note,bytes32 memo,bytes32 order,bytes32 invoice)";
@@ -53,11 +53,6 @@ pub const ORDER_DATA: usize = TERMS + INVOICE + 32;
 
 fn keccak(parts: &[&[u8]]) -> Word {
     HostKeccak256.keccak256_slices(parts)
-}
-
-/// What an order's terms say of the note's sealed record: the encapsulation and the body that its owner finds it by.
-pub fn memo_digest(ciphertext: &[u8], body: &[u8; 40]) -> Word {
-    keccak(&[MEMO_TAG, &(ciphertext.len() as u32).to_be_bytes(), ciphertext, body])
 }
 
 /// What an order for a private note is made of.

@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// A file handoff to crosschain-solver. Only a pinned private deployment can
-// request a transaction. The editable preview has no route into that path.
+// Orders between an EVM chain and private notes. Only a pinned private deployment can request a transaction, and the editable preview has no route into that path.
+// Both ways the user's own wallets sign, and a contract or an account that no key moves holds the money until the order settles.
 import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
 import { address32, hex, unhex } from "../../wallet-ext/src/wire";
 import { checker, type Chain } from "../chain";
 import { type Eip1193, SHIELD_FEE, maker, read, record, typedData } from "../evm_onboarding";
-import { decimal, said, sol, units } from "../format";
-import { accountKey, be, big, decodeAccount, fillRecord, mptLookup, openSlot } from "../interchain_atomic";
+import { base58, decimal, said, sol, units } from "../format";
+import { be, fillRecord } from "../interchain_atomic";
 import {
   type BridgeRoute, type DiscoveryRecord, type NamedRoute, type NoteInvoice, type PriceSheet,
-  checkDelivery, deliveryIntent, escrowTransaction, fillIntent, intentJSON, noteInvoice, refundCall, routeFor, solverPrice,
+  escrowTransaction, fillIntent, intentJSON, noteInvoice, refundCall, routeFor, solverPrice,
 } from "../lib/named_invoice";
+import { type Seen, checkDeliveryCode, overdue, receipt } from "../lib/outbound";
 import { parseNameLocator } from "../lib/zooko_resolver";
+import { type Entry, deliverRequest, refundRequest } from "../../wallet-ext/src/ledger";
 import type { Session } from "../session";
 import { Badge, Choice, Copy, CopyButton, Facts, Field, Go, Panel, Sum, Tabs, doing } from "../ui";
 import { InvoiceDrawer } from "./named_invoice";
@@ -65,7 +67,7 @@ export function EvmOnboardingCard(p: Props) {
 }
 
 type Order = { bill: NoteInvoice; packet: string; record: DiscoveryRecord; payment: string; who: string; owner: string; url: string; destination: string };
-type Status = { matched?: boolean; submitted?: string; escrow?: bigint; refund?: string; delivered?: boolean; exit?: boolean };
+type Status = { submitted?: string; escrow?: bigint; refund?: string; delivered?: boolean; locked?: boolean; back?: boolean; exit?: boolean };
 
 function Desk(p: Route & { lock: (v: boolean) => void }) {
   const { chain, session, token, reverse, chainId } = p;
@@ -78,7 +80,6 @@ function Desk(p: Route & { lock: (v: boolean) => void }) {
   const [sheet, setSheet] = createSignal<PriceSheet>(), live = () => !!sheet();
   const [input, setInput] = createSignal(reverse ? "0.5" : token ? "50" : "0.025");
   const [mode, select] = createSignal<"pool" | "name" | "sol">("pool"), [zero, setZero] = createSignal(true);
-  const [source, setSource] = createSignal<"pool" | "sol">("pool");
   const [recipient, setRecipient] = createSignal(""), [back, setBack] = createSignal("");
   const [min, setMin] = createSignal(token ? "48" : "0.024");
   const [exampleAddress, setExampleAddress] = createSignal("0x" + sample("e5", 20));
@@ -216,7 +217,6 @@ function Desk(p: Route & { lock: (v: boolean) => void }) {
       <Panel title={reverse ? "Send SOL" : "Send from " + p.name}
         side={<Badge kind={live() ? "live" : "local"}>{live() ? "Solver rates" : "Offline simulation"}</Badge>}>
         <div class="form" inert={frozen()}>
-          <Show when={reverse}><Choice name="SOL source" of={[["pool", "Shielded pool"], ["sol", "Native SOL"]]} value={source()} set={setSource} /></Show>
           <div class="ia-amounts">
             <Sum name="You send" of={reverse ? "SOL" : asset} value={input()} set={setInput} places={reverse ? 9 : places} />
             <Sum name={reverse ? "To " + p.name : "Into the shielded pool"} of={reverse ? asset : "SOL"}
@@ -251,8 +251,7 @@ function Desk(p: Route & { lock: (v: boolean) => void }) {
           <Facts of={[
             ["Rate per SOL", money(quote().rate, token)],
             ["Solver costs and spread", money(quote().cost, token)],
-            ...(!reverse ? [["Landing and overhead", sol(quote().landing + quote().extra)] as [string,string]]
-              : source() === "pool" ? [["Exit fee on top", sol(SHIELD_FEE)] as [string,string]] : []),
+            reverse ? ["Network fees on top", sol(2n * SHIELD_FEE)] : ["Landing and overhead", sol(quote().landing + quote().extra)],
             [reverse ? "Price valid until" : "Order expires", expired() ? "Expired" : when(quote().expiry)],
           ]} />
         </div>}</Show>
@@ -261,8 +260,8 @@ function Desk(p: Route & { lock: (v: boolean) => void }) {
           <Go of={rates} name={live() ? "Refresh solver rates" : "Get solver rates"} disabled={!valid()} />
           <Show when={!valid()}><p class="fine">Connect the matching <a href="#/network/node">Solana² node</a> for this route.</p></Show>
         </Show>
-        <Show when={!reverse} fallback={<DeliveryDesk {...p} route={route} source={source()} price={q()} live={live()} expired={expired()}
-          nonce={nonce} recipient={recipient().trim()} minimum={units(min(), places) ?? 0n} valid={!!valid()} lock={pin} update={setStatus} />}>
+        <Show when={!reverse} fallback={<DeliveryDesk {...p} route={route} price={q()} live={live()} expired={expired()}
+          recipient={recipient().trim()} minimum={units(min(), places) ?? 0n} valid={!!valid()} update={setStatus} />}>
           <div class="ia-actions">
             <Show when={!frozen() && (wallet() || live() || p.preview)}><Go of={connect} name={connected() ? "Reconnect wallet" : "Connect EVM wallet"} disabled={!wallet()} quiet /></Show>
             <Show when={live() && !order()}><Go of={prepare} name="Prepare private order" disabled={!connected() || !usable() || expired() || !q() || frozen()} /></Show>
@@ -360,10 +359,10 @@ function Call(p: { bill: NoteInvoice; live: boolean }) {
 
 function Tracker(p: { reverse: boolean; live: boolean; status: Status; landed: boolean; mode: string }) {
   const stages = () => p.reverse ? [
-    ["Match the private quote", "Check the recipient, nonce, token and both amounts before revealing a deposit address."],
-    ["Send SOL once", "Use the solver’s one-time address for a wallet transfer or a shielded exit."],
-    ["Receive on EVM", "The solver sends the quoted asset to the fresh address through OrderDelivery."],
-    ["Check delivery", p.status.delivered ? "Delivery receipt matches the supplied state root." : "The solver checks the storage proof against Seen.evm before collecting SOL."],
+    ["Lock the SOL", "Your private note pays an account of the ledger that no key moves. It names the payment, its last time and a refund note of yours."],
+    ["Somebody pays on EVM", "A solver, or anyone else, pays the recipient through OrderDelivery. The first to pay has the receipt."],
+    ["The payer collects", "A final block with the receipt sends the SOL to whoever paid."],
+    ["Or you take it back", "A final block after the last time without a receipt returns the SOL to your note. You can show it yourself."],
   ] : [
     ["Blinded EVM escrow", "The order names a note commitment. No Solana address appears in fund()."],
     ["Mint a private note", "The solver deposits to the NoteBox, then publishes the DRGPOOL5 note and discovery record."],
@@ -374,7 +373,7 @@ function Tracker(p: { reverse: boolean; live: boolean; status: Status; landed: b
   const state = (i: number) => {
     if (!p.live) return "";
     const s = p.status;
-    if (p.reverse) return [s.matched && "Quote matched", s.exit && "Check wallet activity", "", s.delivered && "Proof checked"][i];
+    if (p.reverse) return [s.locked && "Locked", s.delivered && "Receipt found in a final block", "", s.back && "Returned to your notes"][i];
     return [s.escrow ? "Funding observed by wallet" : s.submitted && "Submitted", p.landed && "Record published",
       s.escrow === 2n ? "Escrow closed by fill or expiry" : s.refund && "Refund submitted", s.exit && "Check wallet activity"][i];
   };
@@ -386,8 +385,8 @@ function Tracker(p: { reverse: boolean; live: boolean; status: Status; landed: b
         </div>
       </li>}</For>
     </ol>
-    <Show when={p.reverse} fallback={<p class="fine">An authority registers finalized Solana anchors. Proof admission excludes leaf verification and settlement gas.</p>}>
-      <p class="ia-warning">The solver controls the deposit key. There is no on-chain timeout or refund to DRGPOOL5. If the price expires before you send, keep your SOL and request new terms.</p>
+    <Show when={p.reverse} fallback={<p class="ia-warning">One authority says which Solana records each batch has. A false record from it could settle your order wrongly. Validators’ certificates cover the bank, not the records.</p>}>
+      <p class="ia-warning">The delivery contract’s code and the network’s view of the other chain decide where the SOL goes. If the network stops following that chain, the SOL stays locked.</p>
     </Show>
   </Panel>;
 }
@@ -395,10 +394,10 @@ function Tracker(p: { reverse: boolean; live: boolean; status: Status; landed: b
 function Privacy(p: { reverse: boolean }) {
   return <section class="ia-privacy" aria-label="Bridge privacy">
     <div><h2>What chain observers see</h2>
-      <p>{p.reverse ? "The deposit address receives SOL. A separate EVM payment reveals its recipient and amount."
+      <p>{p.reverse ? "An order with both amounts, the EVM recipient and its last time. It does not show which note paid."
         : "Wallet A funds an EVM order. A later Solana exit shows Wallet B and the amount. Neither transfer names the other wallet."}</p></div>
     <div><h2>What you own</h2>
-      <p>{p.reverse ? "You control the note until you authorize an exit. The solver can associate your deposit with the recipient."
+      <p>{p.reverse ? "Your wallet makes the refund note, so locked SOL goes to whoever paid or back to you. No solver holds it."
         : "The note holder controls spending. An exit proves a spend without naming the input note, breaking the direct address link."}</p></div>
     <p class="fine">Matching amounts, timing, address reuse and information shared with a solver can still link activity. <a href="#/docs/ethereum-orders">Read the order rules</a></p>
   </section>;
@@ -437,74 +436,98 @@ function Recovery(p: { route: BridgeRoute }) {
 }
 
 type DeliveryProps = Route & {
-  route: BridgeRoute | undefined; source: "pool" | "sol"; price: Price | undefined; live: boolean; expired: boolean;
-  nonce: Uint8Array; recipient: string; minimum: bigint; valid: boolean; lock: (value: boolean) => void; update: (s: Status) => void;
+  route: BridgeRoute | undefined; price: Price | undefined; live: boolean; expired: boolean; recipient: string; minimum: bigint; valid: boolean; update: (s: Status) => void;
 };
+/** How long somebody has to pay. A refund waits for it. */
+const TIMES = [["1800", "30 minutes"], ["3600", "1 hour"], ["21600", "6 hours"]] as const;
+
+/** What is asked for on the other chain, or why it cannot be. */
+function asks(p: DeliveryProps): bigint {
+  if (!/^0x[0-9a-fA-F]{40}$/.test(p.recipient) || /^0x0+$/.test(p.recipient)) throw new Error("Enter a fresh 0x address with 40 hex digits.");
+  if (!p.price || p.minimum <= 0n || p.minimum > p.price.output) throw new Error("The quote must cover your minimum output.");
+  return p.price.output;
+}
 
 function DeliveryDesk(p: DeliveryProps) {
-  const [source, setSource] = createSignal(""), [trusted, setTrusted] = createSignal(false);
-  const [matched, setMatched] = createSignal<ReturnType<typeof checkDelivery>>();
-  const [root, setRoot] = createSignal(""), [proof, setProof] = createSignal("");
-  const [verified, setVerified] = createSignal(false), [spent, setSpent] = createSignal(false);
-  const request = createMemo(() => attempt(() => p.price && deliveryIntent(p.recipient, p.nonce, p.price.input, p.price.output, p.minimum)));
-  const mark = () => p.update({ matched: !!matched(), exit: spent(), delivered: verified() });
-  const match = doing(async () => {
-    const intent = request().value;
-    if (!p.route || !p.live || !p.valid || !intent || p.expired || !trusted()) throw new Error("Check the request and quote source.");
-    setMatched(checkDelivery(p.route, intent, source()));
-    p.lock(true);
-    mark();
+  const [time, setTime] = createSignal<typeof TIMES[number][0]>("3600"), [known, setKnown] = createSignal(false);
+  const request = createMemo(() => attempt(() => asks(p)));
+  const proved = () => p.chain?.status()?.settled_by === "proof";
+  const usable = () => !!p.route && p.live && p.valid && !p.expired && !proved() && !!p.session?.me() && !p.session.elsewhere();
+  const lock = doing(async () => {
+    const amount = request().value, route = p.route, session = p.session, price = p.price, provider = wallet();
+    if (!route || !session || !price || amount === undefined || !usable() || !known()) throw new Error("Check the request, the network and both wallets.");
+    if (!provider) throw new Error("Open this page in an EIP-1193 wallet browser. It checks the delivery contract before anything is locked.");
+    await checkDeliveryCode(provider, p.chainId, clean(route.delivery), clean(route.deliveryHash));
+    if (!usable()) throw new Error("The network or the price changed.");
+    const done = await session.act(l => l.payAbroad({ chainId: BigInt(p.chainId), delivery: clean(route.delivery), recipient: clean(p.recipient), asset: route.token ? clean(route.token) : "00".repeat(20),
+      amount, expiry: now() + BigInt(time()), lamports: price.input + SHIELD_FEE }));
+    setKnown(false);
+    p.update({ locked: true });
+    return done;
   });
-  const exit = doing(async () => {
-    const destination = matched(), session = p.session, price = p.price;
-    if (!destination || !session || !price || !p.valid || p.expired || spent() || session.elsewhere()) throw new Error("Reconnect the wallet or request a fresh quote.");
-    setSpent(true); mark();
-    return session.act(ledger => ledger.exit(destination.deposit, price.input));
-  });
-  const verify = doing(async () => {
-    const delivery = matched(), route = p.route;
-    if (!route || !delivery || !/^[a-f0-9]{64}$/.test(clean(root().trim()))) throw new Error("Enter the independently finalized state root.");
-    const r = JSON.parse(proof()), nodes = (xs: string[]) => xs.map(x => unhex(clean(x)));
-    const account = mptLookup(unhex(clean(root().trim())), accountKey(unhex(clean(route.delivery))), nodes(r.accountProof), "OrderDelivery");
-    if (!account) throw new Error("No delivery contract at this root.");
-    const a = decodeAccount(account, "OrderDelivery");
-    if (hex(a.codeHash) !== clean(route.deliveryHash) || openSlot(a, big(delivery.slot), nodes(r.storageProof[0].proof), "Receipt") !== big(delivery.expected))
-      throw new Error("This root does not show the expected delivery.");
-    setVerified(true); setSpent(true); mark();
-    return "Receipt verified against the supplied root. The browser does not certify its finality.";
-  });
+  const orders = () => p.session?.view()?.activity.filter(a => a.outbound && a.status !== "failed" && a.outbound.asked.chainId === String(p.chainId)) ?? [];
   return <div class="form ia-delivery">
     <Show when={p.recipient && request().error}>{e => <p role="alert">{e()}</p>}</Show>
-    <Show when={request().value}>{intent =>
-      <Show when={p.live && p.route} fallback={<p class="fine">Minimum met in this simulation. No deposit address was requested.</p>}>
-        <Show when={matched()} fallback={<>
-          <p>Send the request privately to the solver. Keep it until delivery. Use a new request for each payment.</p>
-          <CopyButton text={intentJSON(intent())} name="Copy delivery request" />
-          <Field area name="Private solver quote (.quote)" value={source()} set={v => { setSource(v); setTrusted(false); match.clear(); }} />
-          <label class="with"><input type="checkbox" checked={trusted()} onChange={e => setTrusted(e.currentTarget.checked)} />I trust this solver and confirmed the quote’s source. Deposits have no refund.</label>
-          <Go of={match} name="Check private quote" disabled={!trusted() || !source() || p.expired || !p.valid} />
-        </>}>{d => <>
-          <Show when={!p.expired && !spent() && !verified() && p.valid} fallback={<p>Do not send again. Check delivery for this order.</p>}>
-            <p>Send exactly {sol(intent().lamports)} once. Only the solver can verify its deposit key.</p>
-            <code>{d().deposit}</code>
-            <Show when={p.source === "pool"} fallback={<div class="actions"><CopyButton text={d().deposit} name="Copy one-time deposit address" />
-              <button type="button" onClick={() => { setSpent(true); mark(); }}>I sent this deposit</button></div>}>
-              <Show when={!p.session?.me() || !!p.session.elsewhere()}><a href="#/you">Open your Solana² wallet</a></Show>
-            </Show>
-          </Show>
-          <Show when={p.source === "pool"}>
-            <Go of={exit} name="Authorize shielded exit" disabled={spent() || !p.valid || p.expired || !p.session?.me() || !!p.session.elsewhere()} />
-          </Show>
-          <Facts of={[["Order", <Copy text={d().order} what="delivery order" />], ["Receipt slot", <Copy text={hex(d().slot)} what="receipt slot" />]]} />
-          <details class="settings"><summary>Check Seen.evm delivery proof</summary>
-            <div class="form" onInput={() => { setVerified(false); mark(); verify.clear(); }}>
-              <Field name="Finalized state root" value={root()} set={setRoot} help="Pin the state root separately from the proof." />
-              <Field name="eth_getProof response for the receipt slot" area value={proof()} set={setProof} />
-              <Go of={verify} name="Verify MPT receipt" disabled={!proof() || !root()} />
-            </div>
-          </details>
-        </>}</Show>
+    <Show when={request().value !== undefined}>
+      <Show when={p.live && p.route} fallback={<p class="fine">Minimum met in this simulation. Nothing was locked.</p>}>
+        <label class="field"><span>Time to pay</span><select value={time()} onChange={e => setTime(e.currentTarget.value as ReturnType<typeof time>)}>
+          <For each={TIMES}>{([n, name]) => <option value={n}>{name}</option>}</For></select></label>
+        <Show when={!proved()} fallback={<p role="alert">This network settles by proofs, and no proof covers these orders yet. It refuses to lock the SOL.</p>}>
+          <label class="with"><input type="checkbox" checked={known()} onChange={e => setKnown(e.currentTarget.checked)} />I checked the recipient. An order cannot be cancelled before its time is over.</label>
+          <Go of={lock} name={"Lock " + sol(p.price!.input)} busy="Proving the payment…" disabled={!usable() || !known()} />
+          <Show when={!p.session?.me() || !!p.session.elsewhere()}><a href="#/you">Open your Solana² wallet</a></Show>
+          <p class="fine">Private notes pay for this. <a href="#/you">Shield SOL</a> first if you have none.</p>
+        </Show>
       </Show>
-    }</Show>
+    </Show>
+    <For each={orders()}>{e => <Outgoing entry={e} token={p.token} session={p.session!} chain={p.chain!} update={p.update} />}</For>
   </div>;
+}
+
+/** One order of this wallet, from what the ledger has and what a block that the network follows shows. It needs no solver to end. */
+function Outgoing(p: { entry: Entry; token: boolean; session: Session; chain: Chain; update: (s: Status) => void }) {
+  const o = () => p.entry.outbound!, [seen, setSeen] = createSignal<Seen>(), [stage, setStage] = createSignal<"none" | "locked" | "closed">();
+  const provider = () => { const w = wallet(); if (!w) throw new Error("Open this page in an EIP-1193 wallet browser."); return w; };
+  const look = doing(async () => {
+    const ledger = p.session.ledger();
+    if (!ledger) throw new Error("Open your wallet first.");
+    const at = await ledger.abroad(o());
+    setStage(at);
+    if (at === "closed") { await ledger.settledAbroad(p.entry.id); return "This order has settled."; }
+    if (at === "none") return "No batch has locked the SOL yet.";
+    const found = await receipt(provider(), p.chain.node(), o());
+    setSeen(found);
+    p.update({ locked: true, delivered: found.claimant !== null });
+    return found.claimant !== null ? "Paid by block " + found.block + ". The SOL goes to whoever paid." : overdue(o(), found) ? "Nobody paid in time. You can take the SOL back." : "Not paid by block " + found.block + ", the last that the network follows.";
+  });
+  const back = doing(async () => {
+    const found = seen();
+    if (!found || !overdue(o(), found)) throw new Error("Check the order again first.");
+    const done = await p.session.act(l => l.takeBack(p.entry.id, found.shown));
+    setStage("closed");
+    p.update({ back: true });
+    return done;
+  });
+  const native = () => /^0+$/.test(o().asked.asset);
+  return <section class="ia-order" aria-label="Your order to EVM">
+    <Facts of={[
+      ["Locked", sol(o().asked.lamports)],
+      ["Asks for", native() ? money(BigInt(o().asked.amount), false) : p.token ? money(BigInt(o().asked.amount), true) : o().asked.amount + " base units"],
+      ["Recipient", <Copy text={"0x" + o().asked.recipient} what="the recipient" />],
+      ["Pay before", when(BigInt(o().asked.expiry))],
+      ["Account", <a class="mono" href={"#/network/account/" + base58(o().account)}>{base58(o().account).slice(0, 8)}…</a>],
+      ...(seen()?.claimant ? [["Paid by", <Copy text={base58(seen()!.claimant!)} what="the payer’s Solana address" />] as [string, ReturnType<typeof Copy>]] : []),
+    ]} />
+    <Show when={!o().closed && stage() !== "closed"} fallback={<p class="fine">Settled. A refund is in your private notes.</p>}>
+      <div class="actions">
+        <CopyButton text={deliverRequest(o())} name="Copy request for a solver" />
+        <Go of={look} name="Check this order" quiet />
+        <Go of={back} name="Take the SOL back" disabled={!seen() || !overdue(o(), seen()!)} />
+      </div>
+      <details class="settings"><summary>Refund without this page</summary>
+        <p>Anyone running a solver can return the SOL with this request. It opens the refund note’s amount and pays no other address. <a href="#/docs/ethereum-orders">Order rules</a></p>
+        <CopyButton text={refundRequest(o())} name="Copy refund request" />
+      </details>
+    </Show>
+  </section>;
 }

@@ -21,25 +21,26 @@ function list<T>(r: Reader, max: number, read: () => T) {
 const blob = (r: Reader) => new Reader(r.hex(r.u32()));
 const wide = (r: Reader) => r.u64() + (r.u64() << 64n);
 
-export type ChainHead = { kind: "EVM" | "Solana"; chain: string; height: bigint | null; count: number };
+export type ChainHead = { kind: "EVM" | "Solana"; chain: string; height: bigint | null; count: number; /** Of an EVM chain, the hash of that block. */ hash?: string };
 export function followedHeads(view: { followed_hex: string }): ChainHead[] {
   const r = new Reader(view.followed_hex);
   const evm = list<ChainHead>(r, r.left, () => {
     const chain = String(r.u64()), blocks = blob(r), count = blocks.u32();
     check(blocks.left === count * 72);
-    let height: bigint | null = null;
+    let height: bigint | null = null, hash = "";
     for (let i = 0; i < count; i++) {
       const h = blocks.u64();
       check(height === null || h > height);
       height = h;
-      blocks.take(64); // block hash and state root
+      hash = blocks.hex(32);
+      blocks.take(32); // state root
     }
     r.take(40 * r.u32()); // older anchors
     if (flag(r)) {
       r.take(8 + 48 * 513);
       if (flag(r)) r.take(48 * 513);
     }
-    return { kind: "EVM", chain, count, height };
+    return { kind: "EVM", chain, count, height, hash };
   });
   const solana = list<ChainHead>(r, r.left, () => {
     const chain = r.hex(32), slots = blob(r), count = slots.u32();

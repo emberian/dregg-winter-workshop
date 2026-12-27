@@ -36,6 +36,11 @@ pub mod flow_keeper;
 #[allow(dead_code)]
 pub mod shielded_note;
 
+/// The terms by which lamports of a note leave for a payment on an EVM chain, and the account that holds them until then.
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/reverse_terms.rs"]
+#[allow(dead_code)]
+pub mod reverse_terms;
+
 /// What a market of claims comes to, as a function of the states of ledgers and chains.
 #[path = "../../../../../panzk/crates/panzk-contracts/src/solana_squared/market_rule.rs"]
 #[allow(dead_code)]
@@ -153,7 +158,7 @@ pub mod step {
     use dsig_solana_wire::ledger_run::{Crossing, ZERO, chain_from, compress, owed};
     pub use dsig_solana_wire::ledger_run::{Dg as Root, KEY_DEPTH, wide};
     pub use super::one_time::{CHOICES, JUMP, Keys, Signature, plan, plan_shared, seed_in, sig_ok};
-    pub use dsig_solana_wire::ledger_run::{GENERATION, LEG_KEYS, change_of, next_first, place_of};
+    pub use dsig_solana_wire::ledger_run::{GENERATION, LEG_KEYS, change_of, home_of, next_first, place_of};
 
     pub fn chain(l: &[Root]) -> Root {
         chain_from(ZERO, l)
@@ -164,7 +169,7 @@ pub mod step {
 
     /// The address of the account that the wallet makes under the key `vk`. Nobody makes another there.
     pub fn account_at(vk: &Root) -> [u8; 32] {
-        wide(&dsig_solana_wire::ledger_run::home_of(vk, None, &PLAIN, 0))[..32].try_into().expect("32 bytes")
+        wide(&home_of(vk, None, &PLAIN, 0))[..32].try_into().expect("32 bytes")
     }
 
     /// The digest of the transaction that pays `exits`, lamports alone, and touches `keys`, both in order.

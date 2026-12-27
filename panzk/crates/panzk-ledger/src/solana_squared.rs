@@ -129,6 +129,7 @@ pub mod market_evidence;
 pub use panzk_contracts::solana_squared::market_rule;
 pub mod note_box;
 pub mod reverse_order;
+pub mod reverse_terms;
 pub mod oblivious_directory_account;
 pub mod partition_hall;
 pub mod partition_key;

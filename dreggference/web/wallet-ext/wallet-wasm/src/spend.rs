@@ -382,6 +382,8 @@ record! {
         nullifier: Hex<32>,
         second_nullifier: Option<Hex<32>>,
         root: Hex<32>,
+        /// Of an order for a payment on another chain, what its lamports are locked under.
+        pub locked: Option<crate::outbound::Locked>,
     }
 }
 
@@ -722,7 +724,7 @@ impl Shielded {
             change: change_record,
             nullifier: Hex(picked.first.nullifier),
             second_nullifier: picked.second_nullifier(),
-            root: Hex(spending.root),
+            root: Hex(spending.root), locked: None,
         };
         Ok(Plan { title, effects, public, profile: self.profile.of(), circuit: self.key().spend_circuit(), spending, gate: None, flow: None })
     }
@@ -828,7 +830,7 @@ impl Swap {
             offer: Some(Terms {
                 sell: offer.sell, amount: Num(offer.amount), least: Num(offer.least), owner: Hex(offer.owner), salt_in: Hex(offer.salt_in), salt_out: Hex(offer.salt_out),
             }),
-            until: Some(self.until), payout: Some(record.into()), change: change_record, nullifier: Hex(picked.first.nullifier), second_nullifier: picked.second_nullifier(), root: Hex(spending.root),
+            until: Some(self.until), payout: Some(record.into()), change: change_record, nullifier: Hex(picked.first.nullifier), second_nullifier: picked.second_nullifier(), root: Hex(spending.root), locked: None,
         };
         Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
     }
@@ -990,7 +992,7 @@ impl Swap {
             change: change_record,
             nullifier: Hex(picked.first.nullifier),
             second_nullifier: picked.second_nullifier(),
-            root: Hex(spending.root),
+            root: Hex(spending.root), locked: None,
             flow_ciphertext: Some(Bytes(wire)),
             clearing_fee: Some(Num(made[2].amount)),
             keeper_cap: (!keeperless).then(|| Bytes(cap.to_bytes())),
@@ -1091,7 +1093,7 @@ impl Renew {
         ];
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
-        let public = Public { offer: None, flow_ciphertext: None, clearing_fee: None, keeper_cap: None, venue_id: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), second_nullifier: None, root: Hex(spending.root) };
+        let public = Public { offer: None, flow_ciphertext: None, clearing_fee: None, keeper_cap: None, venue_id: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), second_nullifier: None, root: Hex(spending.root), locked: None };
         Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
     }
 }
@@ -1126,7 +1128,7 @@ impl Exit {
             change: change_record,
             nullifier: Hex(picked.first.nullifier),
             second_nullifier: picked.second_nullifier(),
-            root: Hex(spending.root),
+            root: Hex(spending.root), locked: None,
         };
         Ok(Plan { title: "Take a shielded note out", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
     }

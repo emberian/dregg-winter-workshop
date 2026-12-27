@@ -65,6 +65,10 @@ try {
   assert.equal(await met.count(), 0);
   await card.getByLabel("Minimum output").fill("48");
   await met.waitFor();
+  // No solver's address is asked for or shown, and the page says where the SOL would be.
+  assert.equal(await card.getByLabel(/quote \(\.quote\)/).count(), 0);
+  assert.equal(await card.getByText(/one-time deposit address/i).count(), 0);
+  await card.getByText(/an account of the ledger that no key moves/).waitFor();
   await fit();
   assert.deepEqual(sent, [], "the rehearsal sends no orders");
   assert.deepEqual(errors, []);

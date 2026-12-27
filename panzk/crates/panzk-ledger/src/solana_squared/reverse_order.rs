@@ -20,126 +20,11 @@ use dsig_solana_wire::ledger_run::Crossing;
 
 use super::fission::Book;
 use super::market_evidence::{BlockAnchor, Seen};
-use super::shielded_note::{Hash, bytes};
+pub use super::reverse_terms::{Stage, Terms, reverse_order_digest, reverse_order_vk};
+use super::shielded_note::bytes;
 use super::step::claims::key_of;
-use super::step::{Root, home_of, short, tx_of, wide};
-use super::{Digest, LegStatement, NATIVE};
-use crate::bushel_host::digest50;
-
-/// One program key for every order. What an order is, its first commitment says, and so its address.
-pub fn reverse_order_digest() -> Digest {
-    digest50(b"solana-squared.vk.reverse-order/v1", &[])
-}
-
-pub fn reverse_order_vk() -> Root {
-    short(&reverse_order_digest())
-}
-
-/// What the user asks for, and what it gives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Terms {
-    /// The EVM chain, and the `OrderDelivery` contract on it.
-    pub chain_id: u64,
-    pub delivery: [u8; 20],
-    pub recipient: [u8; 20],
-    /// Zero for the chain's own coin.
-    pub asset: [u8; 20],
-    /// Base units of the asset. The receipt is of exactly these.
-    pub amount: u128,
-    /// The last time of the payment, in Unix seconds of that chain's blocks.
-    pub expiry: u64,
-    /// What is locked, and what of it the ledger has for the transaction that settles, either way.
-    pub lamports: u64,
-    pub fee: u64,
-    /// The account of notes, the note there that has `lamports - fee` back, and the digest of the record by which its owner finds it (zero for none).
-    pub notes: Root,
-    pub refund: Hash,
-    pub memo: Hash,
-    pub nonce: [u8; 32],
-}
-
-/// Where an order is. Its lamports are in the account at `Funded` alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    Open = 0,
-    Funded = 1,
-    Closed = 2,
-}
-
-/// Past any time in seconds. One in milliseconds would lock the lamports for good.
-const LATEST: u64 = 1 << 40;
-
-fn word(b: &[u8]) -> [u8; 32] {
-    let mut w = [0; 32];
-    w[32 - b.len()..].copy_from_slice(b);
-    w
-}
-
-impl Terms {
-    pub const LEN: usize = 8 + 3 * 20 + 16 + 3 * 8 + 4 * 32;
-
-    pub fn to_bytes(&self) -> [u8; Self::LEN] {
-        [
-            &self.chain_id.to_le_bytes()[..], &self.delivery, &self.recipient, &self.asset, &self.amount.to_le_bytes(), &self.expiry.to_le_bytes(),
-            &self.lamports.to_le_bytes(), &self.fee.to_le_bytes(), &bytes(&self.notes), &self.refund, &self.memo, &self.nonce,
-        ].concat().try_into().expect("fixed widths")
-    }
-
-    pub fn from_bytes(b: &[u8; Self::LEN]) -> Self {
-        let mut r = &b[..];
-        fn take<const N: usize>(r: &mut &[u8]) -> [u8; N] {
-            let (x, rest) = r.split_first_chunk().expect("fixed widths");
-            *r = rest;
-            *x
-        }
-        Terms {
-            chain_id: u64::from_le_bytes(take(&mut r)), delivery: take(&mut r), recipient: take(&mut r), asset: take(&mut r), amount: u128::from_le_bytes(take(&mut r)),
-            expiry: u64::from_le_bytes(take(&mut r)), lamports: u64::from_le_bytes(take(&mut r)), fee: u64::from_le_bytes(take(&mut r)),
-            notes: std::array::from_fn(|_| u64::from_le_bytes(take(&mut r))), refund: take(&mut r), memo: take(&mut r), nonce: take(&mut r),
-        }
-    }
-
-    /// Whether an account may be made for them.
-    pub fn fits(&self) -> Result<(), String> {
-        let good = self.delivery != [0; 20] && self.recipient != [0; 20] && self.recipient != self.delivery && self.amount != 0 && self.expiry != 0 && self.expiry < LATEST
-            && self.lamports > self.fee && i64::try_from(self.lamports).is_ok();
-        if good { Ok(()) } else { Err("not the terms of a payment".into()) }
-    }
-
-    /// What the order has to leave to whoever is paid.
-    pub fn pays(&self) -> Option<u64> {
-        self.lamports.checked_sub(self.fee).filter(|n| *n != 0)
-    }
-
-    pub fn commitment(&self, at: Stage) -> Root {
-        short(&digest50(b"solana-squared.reverse-order/state/v1", &[&self.to_bytes(), &[at as u8]]))
-    }
-
-    /// The account in the ledger.
-    pub fn address(&self) -> Root {
-        home_of(&reverse_order_vk(), None, &self.commitment(Stage::Open), 0)
-    }
-
-    /// What the payment on the other chain names it by. It has the ledger `inst` in it: the same terms in two ledgers are two payments.
-    pub fn order(&self, inst: &Root) -> [u8; 32] {
-        HostKeccak256.keccak256_slices(&[b"DRGXC/REVERSE/v1", &bytes(inst), &self.to_bytes()])
-    }
-
-    /// The slot of `OrderDelivery` where the receipt is: `keccak256(abi.encode(order, token, recipient, amount, deadline))`.
-    pub fn slot(&self, inst: &Root) -> [u8; 32] {
-        HostKeccak256.keccak256(self.words(inst).as_flattened())
-    }
-
-    fn words(&self, inst: &Root) -> [[u8; 32]; 5] {
-        [self.order(inst), word(&self.asset), word(&self.recipient), word(&self.amount.to_be_bytes()), word(&self.expiry.to_be_bytes())]
-    }
-
-    /// The call that pays it, by which `claimant` has the lamports on Solana. For the chain's own coin the call carries the amount.
-    pub fn deliver_call(&self, inst: &Root, claimant: &[u8; 32]) -> Vec<u8> {
-        let selector = HostKeccak256.keccak256(b"deliver(bytes32,address,address,uint256,uint64,bytes32)");
-        [&selector[..4], self.words(inst).as_flattened(), claimant].concat()
-    }
-}
+use super::step::{Root, short, tx_of, wide};
+use super::{LegStatement, NATIVE};
 
 /// What an order does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -293,7 +178,9 @@ fn words(b: &[u8]) -> Root {
 #[cfg(test)]
 mod tests {
     use super::super::Delta;
+    use super::super::Digest;
     use super::super::canonical_markets::fixtures::{Ethereum, followed};
+    use super::super::shielded_note::Hash;
     use super::*;
 
     const INST: Root = [5; 4];
@@ -360,6 +247,14 @@ mod tests {
             assert_eq!(ReverseLeg::from_bytes(&b[..b.len() - 1]), None);
             assert_eq!(ReverseLeg::from_bytes(&[&b[..], &[0]].concat()), None);
         }
+    }
+
+    /// As `unpaidMove` of the browser wallet writes it (`dreggference/web/scripts/outbound.test.mjs`).
+    #[test]
+    fn a_refund_is_in_the_bytes_that_a_page_writes() {
+        let page = [2, 3, 0, 0, 0, 0xc0, 0xff, 0xee, 2, 0, 0, 0, 1, 0, 0, 0, 0xaa, 2, 0, 0, 0, 0xbb, 0xcc, 0, 0, 0, 0];
+        let leg = ReverseLeg { terms: terms(), action: Move::Unpaid { header: vec![0xc0, 0xff, 0xee], account: vec![vec![0xaa], vec![0xbb, 0xcc]], storage: vec![] } };
+        assert_eq!(leg.to_bytes()[Terms::LEN..], page);
     }
 
     /// Every term is in the address, in what the payment is named by, and in the slot of its receipt; and the ledger is in the last two.

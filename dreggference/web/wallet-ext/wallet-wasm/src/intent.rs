@@ -463,6 +463,7 @@ choice! {
         SubmitFlowOrder(Box<spend::Swap>),
         SettleFlowOrder(Box<spend::SelfSettle>),
         ShieldedExit(Box<spend::Exit>),
+        ReverseOrder(Box<crate::outbound::Reverse>),
         ShieldedRenew(Box<spend::Renew>),
         ShieldedConsolidate(Box<spend::Consolidate>),
         Update(Box<Update>),
@@ -982,6 +983,7 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
             signs: Signs::FlowSelfSettle(Box::new(p)),
         }),
         Request::ShieldedExit(x) => x.plan(pins, me, notes).map(of_plan),
+        Request::ReverseOrder(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedRenew(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedConsolidate(x) => x.plan(pins, me, notes).map(|mut p| Read {
             title: p.title.into(),

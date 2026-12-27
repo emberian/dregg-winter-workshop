@@ -5,7 +5,7 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { flowQuote } from "../../src/flow-order.ts";
-import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, behindRelays, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, words } from "./node.ts";
 import { CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
@@ -68,8 +68,21 @@ export type Entry = {
   name?: string; owner?: string;
   /** Deposits in the hall of baskets that this wallet has not taken out. */
   hall?: { deposit: string; batch: string; taken: boolean };
+  /** Lamports locked for a payment on an EVM chain. */
+  outbound?: Outbound;
   proof?: VenueProof;
 };
+/** What the wallet makes of an order that leaves for another chain (`wallet-wasm/src/outbound.rs`), and what the page asked for. With it anybody can have the lamports sent on, to whoever has the
+ *  receipt of the payment, or back to this wallet's note, and to nobody else. Bytes are hex, numbers decimal. */
+export type Outbound = {
+  asked: { chainId: string; delivery: string; recipient: string; asset: string; amount: string; expiry: string; lamports: string };
+  terms: string; salt: string; account: string; funded: string; order: string; slot: string; call: string; owner: string; noteSalt: string; back: string;
+  record: { commitment: string; ciphertext: string; body: string };
+  /** The account paid: the receipt's holder, or this wallet. */
+  closed?: true;
+};
+/** What a final block of the chain shows of an order that nobody paid: its header, and the nodes of `eth_getProof` for the contract and for the receipt's slot, from the root down. */
+export type Unpaid = { header: string; account: readonly string[]; storage: readonly string[] };
 /** A payment that somebody left for a name of this wallet. How much it is, and whether its sender has it back, shows when it is taken: whoever asks a node about
  *  its account tells the node whose it is. */
 export type Letter = { number: string; seed: string };
@@ -218,9 +231,9 @@ export async function atItsNonce<T>(next: () => Promise<string>, after: (slot: s
  *  account went on. */
 const LOOKS = BigInt(AGAIN + 2) * SIGNED_FOR + 16n;
 /** What the list keeps: the last thirty, and before them whatever the wallet has to find again: an exit that nobody claimed or that no batch is known to have, a link that
- *  nobody opened, deposits in the hall, and an offer that a batch may still fill. */
+ *  nobody opened, deposits in the hall, an offer that a batch may still fill, and lamports locked for a payment on another chain. */
 export const kept = (l: Entry[]): Entry[] =>
-  l.filter((e, i) => i < 30 || (e.exit && !e.exit.claimed) || e.leaving || e.draft || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone));
+  l.filter((e, i) => i < 30 || (e.exit && !e.exit.claimed) || e.leaving || e.draft || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone) || (e.outbound && !e.outbound.closed && e.status !== "failed"));
 
 /** Lamports in the account of a link by what `payment` finds there: `null` where no batch ever paid them. Only the seed gets them back, so while nobody can say, they are there. */
 export async function stillIn(link: NonNullable<Entry["link"]>, payment: (seed: string) => Promise<string | null>): Promise<bigint | null> {
@@ -799,6 +812,40 @@ export class Ledger {
         return BigInt(batches);
       }, true);
     });
+  }
+
+  /** Lock lamports of a note for a payment on an EVM chain. No key moves them from then on: they go to whoever has the receipt of exactly this payment in the contract at `delivery`, or, once a final
+   *  block after `expiry` has none, into a new note of this wallet. What that takes is in the list before the node has the action. */
+  payAbroad(o: { chainId: bigint; delivery: string; recipient: string; asset: string; amount: bigint; expiry: bigint; lamports: bigint }): Promise<Entry> {
+    return this.#do("Locked for a payment on another chain", async id => {
+      const { node, n } = await this.#pinned(), { of } = await this.#shielded(node, n), random = hex(crypto.getRandomValues(new Uint8Array(32)));
+      const p = await this.wallet.approve({ reverseOrder: { of, ...o, fee: FEE, lockFee: FEE, random } }) as { spend: string; change: unknown; locked: Omit<Outbound, "asked"> };
+      const asked = { chainId: String(o.chainId), delivery: o.delivery, recipient: o.recipient, asset: o.asset, amount: String(o.amount), expiry: String(o.expiry), lamports: String(o.lamports) };
+      await this.#note(id, { outbound: { asked, ...p.locked } });
+      const { seq } = await node.submit({ kind: "reverse_order_fund", terms_hex: p.locked.terms, salt: words(p.locked.salt), pays: { spend_wire_hex: p.spend, change: recorded(p.change) }, fee: new U64(FEE) });
+      return { seq: String(seq), moved: String(-(o.lamports + FEE)), detail: "Whoever makes the payment has the lamports. If nobody does in time, they come back to you." };
+    });
+  }
+  /** Where the lamports of `o` are by the last header: `none` before a batch has locked them, `locked`, or `closed` once they went on. */
+  async abroad(o: Outbound): Promise<"none" | "locked" | "closed"> {
+    const a = await this.#account(o.account);
+    // Somebody may have sent lamports to the address before there was an account.
+    return !a || a.commitment === null ? "none" : a.commitment === o.funded ? "locked" : "closed";
+  }
+  /** Take back what nobody paid for in time. The node and every other checks what the block shows; this wallet signs nothing, since the terms name its note. */
+  takeBack(id: string, shown: Unpaid): Promise<Entry> {
+    return this.#do("Taken back from a payment on another chain", async () => {
+      const { node } = await this.#pinned(), o = (await this.activity()).find(a => a.id === id)?.outbound;
+      if (!o) throw new Error("This wallet has no such order.");
+      const { seq } = await node.submit({ kind: "reverse_order_settle", leg_hex: o.terms + unpaidMove(shown), refund: refundNote(o), record: recorded(o.record) });
+      await this.#note(id, { outbound: { ...o, closed: true } });
+      return { seq: String(seq), moved: o.back, detail: "It is a new private note of this wallet." };
+    });
+  }
+  /** Note that an order's account has paid. */
+  async settledAbroad(id: string): Promise<void> {
+    const o = (await this.activity()).find(a => a.id === id)?.outbound;
+    if (o && !o.closed) await this.#note(id, { outbound: { ...o, closed: true } });
   }
 
   /** Hand in the action `act`, which takes `lamports` to `to` on Solana and says the first batch that may have it; and find it there. */
@@ -2249,6 +2296,15 @@ export type ClaimsToOpen = { name: string; reads: "tokens_for_sol" | "lamports_f
 type ClaimProofs = { records: unknown[]; nonce: string; signatures: string[]; change: unknown; proofs?: string[] };
 /** A note's record as the node's own actions have it. */
 const recorded = (r: unknown) => { const x = r as { commitment: string; ciphertext: string; body: string } | null | undefined; return x ? { commitment_hex: x.commitment, leaf_index: 0, ciphertext_hex: x.ciphertext, body_hex: x.body } : null; };
+
+const refundNote = (o: Outbound) => ({ asset: new U64(0n), amount: new U64(o.back), owner_hex: o.owner, salt_hex: o.noteSalt });
+const u32 = (n: number) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n, true); return hex(b); };
+const part = (h: string) => u32(h.length / 2) + h, nodesOf = (l: readonly string[]) => u32(l.length) + l.map(part).join("");
+/** `reverse_order::Move::Unpaid` as `ReverseLeg::to_bytes` writes it after the terms. */
+export const unpaidMove = (u: Unpaid): string => "02" + part(u.header) + nodesOf(u.account) + nodesOf(u.storage);
+/** The request by which a solver, or anybody who runs `crosschain-solver`, pays an order, and the one by which they send its lamports back to this wallet's note. Neither opens anything else. */
+export const deliverRequest = (o: Outbound) => actionJson({ kind: "deliver", terms_hex: o.terms });
+export const refundRequest = (o: Outbound) => actionJson({ kind: "refund", terms_hex: o.terms, note: refundNote(o), record: recorded(o.record) });
 
 /** Check on this device that a batch of the hall was cleared as the node says: no other fills are worth more, and no lower prices clear. */
 export const checkResult = (core: Core, goods: number, r: HallResult): { primal: string; dual: string; gains: string[]; back: string[][] } =>
