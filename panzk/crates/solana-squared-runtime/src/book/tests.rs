@@ -377,6 +377,14 @@ struct Two {
 }
 
 impl Two {
+    /// Use the unmodified proof environment for admission checks alongside native transitions.
+    fn proof(m: &crate::config::NetworkManifest, dir: &std::path::Path) -> Self {
+        let env = |role: &str| Env::new(m, None, &dir.join(role)).unwrap();
+        let member = env("proof-member");
+        let state = DeskState::genesis(&member, m).unwrap();
+        Self::new(env("proof-sequencer"), member, state)
+    }
+
     fn new(mut sequencer: Env, mut member: Env, state: DeskState) -> Self {
         let deal = FlowKeyDeal::deal_seeded([0x42; 32], 4, 3, 0, 0).unwrap();
         [&mut sequencer, &mut member].into_iter().filter_map(|e| e.pool.as_mut()).for_each(|p| p.flow_key = Some(deal.epoch_key.clone()));
@@ -713,7 +721,7 @@ fn a_payment_signed_once_is_taken_in_a_later_batch() {
 fn a_box_lands_its_note_and_nobody_signs() {
     let dir = tempfile::tempdir().unwrap();
     let m = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap().manifest;
-    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(&m, &dir.path().join(n.to_string()));
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, &m).unwrap();
     let mut t = Two::new(sequencer, member, state);
@@ -749,7 +757,7 @@ fn a_box_lands_its_note_and_nobody_signs() {
 fn land_note_preserves_recipient_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let m = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap().manifest;
-    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(&m, &dir.path().join(n.to_string()));
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, &m).unwrap();
     let mut t = Two::new(sequencer, member, state);
@@ -776,6 +784,14 @@ fn land_note_preserves_recipient_discovery() {
     assert!(bad.results.iter().all(Result::is_err), "{:?}", bad.results);
     assert_eq!(net(&t.state.ledger.get(&b.address()).unwrap().holds(), NATIVE), i128::from(SOL + b.fee));
     assert!(t.state.notes.as_ref().unwrap().find(&b.note).is_none() && t.records.is_empty());
+    // Native discovery does not put a note-box claim in the proof book.
+    let mut proof = Two::proof(&m, dir.path());
+    proof.batch(&deposits, vec![], &[]);
+    let denied = proof.batch(&[], vec![land(memo, Some(wired(&r)))], &[]);
+    assert!(denied.results[0].as_ref().is_err_and(|why| why.contains("nothing here shows L1 this claim")), "{:?}", denied.results);
+    assert_eq!(net(&proof.state.ledger.get(&b.address()).unwrap().holds(), NATIVE), i128::from(SOL + b.fee));
+    assert!(proof.state.notes.as_ref().unwrap().find(&b.note).is_none() && proof.records.is_empty());
+
     let good = t.batch(&[], vec![land(memo, Some(wired(&r)))], &[]);
     assert!(good.results[0].is_ok(), "{:?}", good.results);
     assert_eq!(t.records.len(), 1);
@@ -2815,23 +2831,26 @@ fn a_member_makes_the_sequencers_header_without_its_proofs() {
     let state = DeskState::genesis(&member, m).unwrap();
     let mut t = Two::new(sequencer, member, state);
     let pool = t.member.pool.clone().unwrap();
-    let (pool_address, usd) = (address_of(&pool.pool), pool.shielded.asset);
+    let proved = pool.proved.expect("the public order clears in the proved pool");
 
-    // A user's account, and the genesis lamports.
+    // The sealed fee payer has an Ed25519 key. The public order uses a one-time key.
     let user = SigningKey::from_bytes(&[0x61; 32]);
     let me = user.verifying_key().to_bytes();
     let (vk, plain) = (vk_of(&VkDesc::Signer(me)), PLAIN);
     let key = home_of(&vk, None, &plain, 0);
     let create = MempoolAction::CreateAccount { vk, commitment: plain, number: 0, signer_pubkey_hex: Some(hex::encode(me)) };
+    let keys = Keys::new([0x62; 32]);
+    let owner = home_of(&keys.vk(), None, &plain, 0);
+    let account = MempoolAction::CreateAccount { vk: keys.vk(), commitment: plain, number: 0, signer_pubkey_hex: None };
     let g = m.genesis_pool.as_ref().unwrap();
-    let first = t.batch(&[(pool.faucet, 1 << 44), (pool_address, g.pool_lamports)], vec![create.clone(), create], &[]);
+    let first = t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), g.pool_lamports), (address_of(&proved.at), g.proved.as_ref().unwrap().lamports)], vec![create.clone(), create.clone(), account], &[]);
     assert!(first.results[0].is_ok() && first.results[1].is_err(), "an account is made once");
 
     // The faucet pays two notes to a confidential trader.
     let mut trader = Trader::new(0x71);
     let mut seller = Trader::new(0x72);
     let pays = [&mut trader, &mut seller].map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) });
-    t.batch(&[(address_of(&key), 100 * SOL)], pays.into(), &[]);
+    t.batch(&[(address_of(&key), SOL), (address_of(&owner), 100 * SOL)], pays.into(), &[]);
     let owned_notes = trader.notes(&t, NATIVE);
     assert_eq!(owned_notes[0].note.amount, pool.pays[0]);
 
@@ -2840,21 +2859,25 @@ fn a_member_makes_the_sequencers_header_without_its_proofs() {
     let (flow_swap, flow_spend) = trader.offer_with(&t, false, SOL, 80, slot + 5, FlowOrderCrowd::TradeNow);
     let sale = seller.offer_with(&t, true, 200_000_000, 50, slot + 5, FlowOrderCrowd::TradeNow).0;
     let record = a_record;
-    let order = Order { pool: wide(&pool.pool), asset: usd, ask: Ask { sell: false, amount: 2 * SOL, least: 1 }, fee: 500, until: slot + 1 };
-    let trade = |signature: [u8; 64]| MempoolAction::FissionOrder {
-        owner_key: key,
-        signer_pubkey_hex: hex::encode(me),
-        sell: false,
-        amount: 2 * SOL,
-        least: 1,
-        fee: 500,
-        until: slot + 1,
-        signature_hex: hex::encode(signature),
+    let order = orders::Order { market: proved.at, asset: proved.key.asset, sell: false, amount: 2 * SOL, least: 1, fee: 500, last: slot + 1 };
+    let trade = |signer: &Keys| MempoolAction::FissionOrder {
+        owner_key: owner,
+        signer_pubkey_hex: String::new(),
+        sell: order.sell,
+        amount: order.amount,
+        least: order.least,
+        fee: order.fee,
+        until: order.last,
+        signature_hex: hex::encode(signer.sign(0, &order.said(&t.member.inst, &owner, 0)).unwrap().to_bytes()),
     };
-    let signature = user.sign(&order.signed_digest(&t.member.inst, &key, 1)).to_bytes();
+    let ask = Ask { sell: order.sell, amount: order.amount, least: order.least };
+    let (expected, paid) = fission::replay(&proved.key, first.after.proved_pool.as_ref().unwrap(), &[ask]).unwrap();
+    let forged = trade(&Keys::new([0x63; 32]));
+    let signed = trade(&keys);
+    let prices = Prices { byte: 1, bit: 1, margin: 1_000 };
     let sealed = |nonce, slot, inst: &Root| {
         let (ciphertext, bits) = (vec![0xEE; 300], transfer_bits(1, 1));
-        let lamports = blind_fee(&Prices { byte: 1, bit: 1, margin: 1_000 }, 300, bits, 7).unwrap();
+        let lamports = blind_fee(&prices, 300, bits, 7).unwrap();
         let fee = blind_fee_message(inst, key, &me, &plain, nonce, slot, &ciphertext, lamports);
         (SealedOrder { ticket: 0, payer: me, ciphertext, bits, tip: 7, fee_signature: user.sign(&fee).to_bytes(), fee, void: None, signature: [0; 64] }, lamports)
     };
@@ -2868,19 +2891,28 @@ fn a_member_makes_the_sequencers_header_without_its_proofs() {
         assert!(Draft::new(&mut t.sequencer, &t.state, &[]).unwrap().offer(&mut t.sequencer, long.into()).unwrap_err().contains("record"));
     }
     // One more swap of the same note, and an order with another's signature, are refused and change nothing.
-    // What holds nothing pays for its place. In a batch with a trade of the same account it does not, or the trade would be signed for another nonce and the pool would trade with nobody.
+    // A sealed order pays for its place unless the payer is already held for a trade.
     let garbage = |order| Unsealed { order, holds: None, void: false };
     let (first_one, fee) = sealed(0, slot, &inst);
+    let mut reserved = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+    reserved.hold(key).unwrap();
+    assert!(reserved.pay_blind(&mut t.sequencer, &prices, &first_one, false).unwrap_err().contains("already trades"));
+    // Without the reservation the very same fee is paid, and replaying it beside the order costs nothing.
+    let replay = sealed(0, slot, &inst).0;
     assert_eq!(t.batch(&[], vec![], &[garbage(first_one)]).ran, [false]);
     assert_eq!(t.state.ledger.get(&key).unwrap().as_vk().unwrap().nonce, 1);
-    let beside = sealed(1, slot + 1, &inst).0;
-    let a = t.batch(&[], vec![flow_swap.clone(), flow_swap.clone(), trade([1; 64]), trade(signature), sale], &[garbage(beside)]);
+    let a = t.batch(&[], vec![flow_swap.clone(), flow_swap.clone(), forged, signed, sale], &[garbage(replay)]);
     assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, false, true, true]);
     assert_eq!(a.ran, [false]);
-    let v = t.state.ledger.get(&key).unwrap().as_vk().unwrap().clone();
-    assert_eq!((v.nonce, v.commitment), (2, wide(&plain)), "the sealed fee leg (nonce 0) and the order's leg (nonce 1)");
-    assert_eq!(net(&v.port, NATIVE), i128::from(98 * SOL - 500 - fee));
-    assert!(net(&v.port, usd) > 0 && t.state.pool.unwrap() != first.after.pool.unwrap());
+    let payer = t.state.ledger.get(&key).unwrap().as_vk().unwrap().clone();
+    assert_eq!((payer.nonce, net(&payer.port, NATIVE)), (1, i128::from(SOL - fee)));
+    let v = t.state.ledger.get(&owner).unwrap().as_vk().unwrap().clone();
+    assert_eq!((v.nonce, v.commitment), (1, wide(&plain)));
+    assert_eq!(net(&v.port, NATIVE), i128::from(98 * SOL - order.fee));
+    assert!(paid[0] > 0);
+    assert_eq!(net(&v.port, proved.key.asset), i128::from(paid[0]));
+    assert_eq!(t.state.proved_pool, Some(expected));
+    assert_eq!(t.commitment(&proved.at), wide(&expected.commitment()));
     assert_eq!(t.commitment(&pool.notes), wide(&t.state.notes.as_ref().unwrap().commitment()));
 
     // Out of the shielded account: the change note of the flow-curve spend pays an L1 exit.
@@ -2914,9 +2946,45 @@ fn a_member_makes_the_sequencers_header_without_its_proofs() {
     let mut other = t.state.clone();
     other.pool.as_mut().unwrap().fees += 1;
     assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
+
+    // Locally a single Ed25519 account can pay the sealed fee and then
+    // place the public order. The second signature must use nonce one.
+    let local = owner_collection_network(&dir.path().join("local"));
+    let m = &local.manifest;
+    let env = |who: &str| Env::local_steps(m, &dir.path().join(who));
+    let member = env("local-member");
+    let state = DeskState::genesis(&member, m).unwrap();
+    let mut local = Two::new(env("local-sequencer"), member, state);
+    let pool = local.member.pool.clone().unwrap();
+    let funds = m.genesis_pool.as_ref().unwrap().pool_lamports;
+    let first = local.batch(&[(address_of(&pool.pool), funds)], vec![create], &[]);
+    assert!(first.results[0].is_ok());
+    local.batch(&[(address_of(&key), 100 * SOL)], vec![], &[]);
+    let slot = local.state.ledger.slot + 1;
+    let (blind, fee) = sealed(0, slot, &local.member.inst);
+    assert_eq!(local.batch(&[], vec![], &[garbage(blind)]).ran, [false]);
+    assert_eq!(local.state.ledger.get(&key).unwrap().as_vk().unwrap().nonce, 1);
+    let order = Order { pool: wide(&pool.pool), asset: pool.shielded.asset, ask, fee: 500, until: slot + 1 };
+    let trade = |nonce| MempoolAction::FissionOrder {
+        owner_key: key,
+        signer_pubkey_hex: hex::encode(me),
+        sell: order.ask.sell,
+        amount: order.ask.amount,
+        least: order.ask.least,
+        fee: order.fee,
+        until: order.until,
+        signature_hex: hex::encode(user.sign(&order.signed_digest(&local.member.inst, &key, nonce)).to_bytes()),
+    };
+    let a = local.batch(&[], vec![trade(0), trade(1)], &[]);
+    assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, true], "{:?}", a.results);
+    let v = local.state.ledger.get(&key).unwrap().as_vk().unwrap().clone();
+    assert_eq!((v.nonce, v.commitment), (2, wide(&plain)));
+    assert_eq!(net(&v.port, NATIVE), i128::from(98 * SOL - order.fee - fee));
+    assert!(net(&v.port, pool.shielded.asset) > 0);
+    assert_ne!(local.state.pool, first.after.pool);
 }
 
-/// End-to-end sealed `ZoleanSupercompilerBounty` envelope opened in a live node batch:
+/// A sealed `ZoleanSupercompilerBounty` envelope opened in a native ledger batch
 /// creates & funds a `(SLBC, SLRN)` `KernelContract` (`c*a + c*b`), supercompiles it to `c*(a+b)`,
 /// seals with `bounty_hunter::seal` into a `SingleUseTicketEnvelope`, opens via GGM ticket releases
 /// into Phase 3 (`run_opened_ggm_bytes`), upgrades the live contract, verifies `Proof::KernelBounty`
@@ -2930,7 +2998,7 @@ fn sealed_kernel_bounty_upgrades_circuit_and_credits_finder_in_node_batch() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, m).unwrap();
     let mut t = Two::new(sequencer, member, state);
@@ -3119,8 +3187,8 @@ fn sealed_kernel_bounty_upgrades_circuit_and_credits_finder_in_node_batch() {
     assert_eq!(t.state.kernel_contracts[&bounty_key].1.principal, 2_000);
 }
 
-/// A sealed offer whose bounty is an agent: the envelope is opened in a batch, the agent takes the brain and pays the finder on L1 out of its treasury. The agent has no key, and nobody signs. One that
-/// names another finder than its certificate does nothing.
+/// In a native ledger batch, the agent takes the brain and creates a treasury exit for the finder.
+/// Nobody signs for it. An offer naming a finder other than the one certified does nothing.
 #[test]
 fn a_sealed_offer_puts_a_cheaper_brain_in_an_agent_and_pays_its_finder() {
     use panzk_zkvm::solana_squared::agent::{BrainAsks, Terms as AgentTerms};
@@ -3130,7 +3198,7 @@ fn a_sealed_offer_puts_a_cheaper_brain_in_an_agent_and_pays_its_finder() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, m).unwrap();
     let mut t = Two::new(sequencer, member, state);
@@ -3215,9 +3283,9 @@ fn weth9_node_words(bytes: &[u8]) -> Vec<u64> {
     bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect()
 }
 
-/// End-to-end atomic `zkSVM × zkEVM (EvmVkAccount Weth9BlockCircuit ZK proof) × DRGPOOL5`
-/// transaction settling on a live `solana-squared-node`, plus deterministic atomic reversion
-/// on 1-unit imbalance, bad signature, or spoofed non-WETH9 token semantics.
+/// The proof book refuses a registered EVM account without a recursive program proof.
+/// In a native batch the WETH9 circuit, ledger and shielded pool commit together.
+/// A one-unit imbalance, bad signature or different token semantics undo the transaction.
 #[test]
 fn atomic_zksvm_zkevm_drgpool5_transaction_settles_and_refuses_imbalance_or_spoofed_token() {
     use panzk_zkvm::solana_squared::evm_vk_account::{
@@ -3228,7 +3296,7 @@ fn atomic_zksvm_zkevm_drgpool5_transaction_settles_and_refuses_imbalance_or_spoo
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, m).unwrap();
     let mut t = Two::new(sequencer, member, state);
@@ -3281,6 +3349,12 @@ fn atomic_zksvm_zkevm_drgpool5_transaction_settles_and_refuses_imbalance_or_spoo
         circuit_slcl_hex: Some(hex::encode(slcl)),
         number: 0,
     };
+    // Pinning the native circuit alone cannot admit the account in a proof batch.
+    let mut proof = Two::proof(m, dir.path());
+    let denied = proof.batch(&[], vec![create_evm.clone()], &[]);
+    assert_eq!(denied.results[0].as_ref().unwrap_err(), "a registered EVM account requires a circuit and a recursive program proof");
+    assert!(proof.state.evm_circuits.is_empty());
+
     let mut unpinned = create_evm.clone();
     let MempoolAction::EvmAccountCreate { terms_hex, .. } = &mut unpinned else { unreachable!() };
     *terms_hex = hex::encode(EvmTerms { circuit: None, ..evm_terms }.to_bytes());
@@ -3503,7 +3577,7 @@ fn dollars_a_shielded_note_and_usdc_on_base_move_in_one_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, m).unwrap();
     let mut t = Two::new(sequencer, member, state);
@@ -3732,7 +3806,7 @@ fn zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end() {
     let mut made = owner_collection_network(dir.path());
     made.manifest.genesis_pool.as_mut().unwrap().zero_leak_clearing = true;
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let state = DeskState::genesis(&member, m).unwrap();
@@ -3831,7 +3905,7 @@ fn zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end() {
     // 3. Legacy network (`zero_leak_clearing == false`) MUST refuse `flow_clearing_hex` and accept v1 shares with exact `digest50_framed`.
     let mut legacy_manifest = made.manifest.clone();
     legacy_manifest.genesis_pool.as_mut().unwrap().zero_leak_clearing = false;
-    let mut legacy_env = Env::new(&legacy_manifest, None, &dir.path().join("legacy-check")).unwrap();
+    let mut legacy_env = Env::local_steps(&legacy_manifest, &dir.path().join("legacy-check"));
     legacy_env.pool.as_mut().unwrap().flow_key = Some(legacy_deal.epoch_key.clone());
     assert!(legacy_env.opened_flow(&pub_part).is_none(), "legacy network must refuse flow_clearing_hex");
     let legacy_opened = legacy_env.opened_flow(&downgrade).expect("legacy network accepts legacy v1 shares");
@@ -4176,7 +4250,7 @@ fn private_flow_waits_for_three_non_public_and_owner_signed_trade_now_replaces_i
     let dir = tempfile::tempdir().unwrap();
     let made = owner_collection_network(dir.path());
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let state = DeskState::genesis(&member, m).unwrap();

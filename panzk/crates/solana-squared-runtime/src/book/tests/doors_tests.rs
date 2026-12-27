@@ -28,16 +28,31 @@ struct Network {
     _dir: tempfile::TempDir,
 }
 
+enum Exercise {
+    Proof { gated_pool: bool },
+    NativeEvm { pool: bool },
+}
+
 impl Network {
     fn new(gated_pool: bool) -> Self {
-        Self::of(gated_pool, gated_pool)
+        Self::for_test(Exercise::Proof { gated_pool })
     }
 
-    fn of(pool: bool, gated_pool: bool) -> Self {
+    fn for_test(case: Exercise) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let (pool, gated_pool) = match case {
+            Exercise::Proof { gated_pool } => (gated_pool, gated_pool),
+            Exercise::NativeEvm { pool } => (pool, false),
+        };
         let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool, credentials: true, gated_pool, ..KeygenOptions::new(dir.path().join("net")) };
         let made = generate_cluster_configs(&options).unwrap();
-        let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| {
+            let at = dir.path().join(n.to_string());
+            match case {
+                Exercise::Proof { .. } => Env::new(&made.manifest, None, &at).unwrap(),
+                Exercise::NativeEvm { .. } => Env::local_steps(&made.manifest, &at),
+            }
+        };
         let (mut sequencer, member) = (env(1), env(2));
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, &made.manifest).unwrap();
@@ -229,7 +244,7 @@ impl Gated {
 /// so the batch is one that can be proved. Whoever comes with the old list after the word is not let in.
 #[test]
 fn a_step_through_a_door_stays_good_when_the_issuer_speaks_after_it() {
-    let mut n = Network::new(false);
+    let mut n = Network::for_test(Exercise::NativeEvm { pool: false });
     let g = Gated::new(&mut n);
     let step = g.step(&n.t.member.inst, &n.t.state, 600);
     let next = n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap();
@@ -268,7 +283,7 @@ fn a_step_through_a_door_stays_good_when_the_issuer_speaks_after_it() {
 /// The search of [`super::locked_generated`] on a network with doors: what receives at one, two words of the issuer of which either is its next, and what a credential does.
 #[test]
 fn what_comes_in_at_a_door_goes_through_with_everything_else() {
-    let mut n = Network::of(true, false);
+    let mut n = Network::for_test(Exercise::NativeEvm { pool: true });
     let g = Gated::new(&mut n);
     let speaks = |w: crate::doors::Word| MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(w.to_bytes()) } };
     let tomorrow = speaks(n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap());
