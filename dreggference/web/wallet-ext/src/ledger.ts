@@ -5,7 +5,7 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { flowQuote } from "../../src/flow-order.ts";
-import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
@@ -351,7 +351,8 @@ export class Ledger {
   async #sides(): Promise<{ n: Network; node: Node; solana: Solana }> {
     const n = await this.wallet.network();
     if (!n) throw new Error("No network is pinned.");
-    return { n, node: new Node(n.sequencer), solana: new Solana(n.rpc, n.sequencer) };
+    const url = await privateNodeUrl(n);
+    return { n, node: new Node(url), solana: new Solana(n.rpc, url) };
   }
   /** `me` is the wallet's Solana address. Its public account is under `under`, at `here`, which is made of that key: nobody makes another account there. */
   async #pinned(): Promise<{ n: Network; node: Node; solana: Solana; me: string; address: string; under: string; here: string }> {
@@ -429,8 +430,9 @@ export class Ledger {
   }
 
   async #settled(n: Network, solana: Solana): Promise<{ settled: string; data: Uint8Array }> {
-    if (await behindRelays(n.sequencer)) {
-      const s = await verifiedWindow(this.wallet, n, new Node(n.sequencer));
+    const url = await privateNodeUrl(n);
+    if (await behindRelays(url)) {
+      const s = await verifiedWindow(this.wallet, n, new Node(url));
       return { settled: s.settled, data: unhex(s.vault_hex) };
     }
     const { vault } = this.wallet.core.call<{ vault: string }>({ places: { pins: await this.wallet.pins() } }), a = await solana.account(vault);
@@ -2332,7 +2334,7 @@ export class Ledger {
   /** The records at batch `seq` and at those before it, `count` in all and the nearest first, of the node's answer that names no batch. `undefined` where the wallet asks Solana itself, or the batch is
    *  no relays are configured. Older positions need another authenticated window. */
   async #records(n: Network, node: Node, seq: bigint, count: number): Promise<(Uint8Array | undefined)[] | undefined> {
-    if (!await behindRelays(n.sequencer)) return undefined;
+    if (!await behindRelays(node.url)) return undefined;
     const s = await verifiedWindow(this.wallet, n, node), first = seq >= BigInt(count) ? seq - BigInt(count) + 1n : 0n;
     if (first < BigInt(s.from) || seq >= BigInt(s.settled)) throw new Error("Batch outside the verified L1 window.");
     const at = new Map(s.records.map(r => [String(BigInt(r.seq)), unhex(r.data_hex)]));
