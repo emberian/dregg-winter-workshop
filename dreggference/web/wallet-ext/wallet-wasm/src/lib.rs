@@ -27,6 +27,8 @@ pub mod guardian;
 pub mod intent;
 pub mod keys;
 pub mod light;
+pub mod frozen;
+use frozen::{bump, net};
 pub mod naming;
 pub mod claims;
 pub mod market;
@@ -153,6 +155,8 @@ choice! {
         /// Check that a batch's published bytes are the ones its header commits to, all of them. The blob is the [`light::Package`], of `light`
         /// bytes, and then those.
         VerifyBatch { anchor: Hex<{ light::ANCHOR_BYTES }>, light: usize },
+        /// Rebuild a frozen account from the pinned vault, genesis snapshot and groups of signed coded replies.
+        ReconstructEscape { pins: intent::Pins, account: Hex<32> },
         /// Where the pinned vault, the record with what batch `seq` pays and the shell of `account` are on L1.
         Places { pins: intent::Pins, seq: Option<json::Num>, account: Option<Hex<32>> },
         /// What the pinned vault's account on L1 says. The blob is its data.
@@ -281,6 +285,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Account => with_keys(|k| out(k.account())),
         Call::Review { request, pins } => with_keys(|k| out(intent::review(&request, &pins, &k.account(), k.notes()))),
         Call::Authorize { request, pins, shown, random } => with_keys(|k| k.authorize(&request, &pins, &shown.0, &random.0)),
+        Call::ReconstructEscape { pins, account } => out(frozen::reconstruct_escape_from_zoda_stripes(&pins, &account.0, blob)?),
         Call::VerifyLight { anchor } => out(light::verify(&anchor.0, blob)?),
         Call::Anchor { anchor } => out(light::anchor(&anchor.0)?),
         Call::VerifyAccount { anchor, account, me, one_time } => {

@@ -191,3 +191,81 @@ fn sol_and_spl_exit_proofs_and_escape_receipts() {
         }
     }
 }
+
+/// The same one-frame blobs as the seat HTTP API. Neither the opener nor a
+/// serialized state after the payment is supplied to the wallet.
+#[test]
+fn replay_a_frozen_account_from_authenticated_stripes() {
+    use dsig_binfield::{GF2_64, TensorZodaPlan, ZodaSecurityTarget, zoda::commit_zoda};
+    use solana2_wallet::frozen::{Ledger, stripes};
+    let (instance, mut v) = vault();
+    let keys = super::committee(20);
+    let mut roster = super::roster(&keys, 7, ZERO, ZERO);
+    roster.instance = instance;
+    let mut pins = pins();
+    pins["anchor"] = json!(hex(&roster.to_bytes()));
+    let account = [61; 32];
+    let key = dsig_solana_wire::claim_run::dg(&account);
+    let request = json!({"reconstructEscape": {"account":hex(&account), "pins":pins}});
+    let mut ledger = Ledger::default();
+    let genesis = ledger.to_snapshot_bytes();
+    let prev_state = ledger.commitment();
+    // Deposit at the address. The tape names the three empty trees and the state counters.
+    let mut data = ledger.l1_opening()[..96].to_vec();
+    data.resize(20 * 8, 0);
+    let mut transfer = [0u64; 28];
+    transfer[0] = 12;
+    transfer[4..8].copy_from_slice(&key);
+    transfer[16] = 100;
+    transfer[24] = 3;
+    data.extend(transfer.into_iter().flat_map(u64::to_le_bytes));
+    ledger.replay(&data).unwrap();
+    let mut words = vec![GF2_64(data.len() as u64)];
+    words.extend(data.as_chunks::<8>().0.iter().map(|b| GF2_64(u64::from_le_bytes(*b))));
+    words.resize(256, GF2_64(0));
+    let plan = TensorZodaPlan::for_word_table(8, 2, ZodaSecurityTarget::Das128).unwrap();
+    let (root, coded) = commit_zoda(&plan, &words).unwrap();
+    let h = v::Header {
+        instance, epoch: 7, seq: 0, prev_state, post_state: ledger.commitment(), zoda: root.to_bytes(),
+        inbox: 1, inbox_chain: ZERO, exits_root: ZERO, exits_total: 0, tip: dsig_solana_wire::samasika::Tip::GENESIS, trail: ZERO,
+    };
+    let cert = super::certificate(&keys, &v::cert_message(&h.digest(&H)), &[0, 2, 3]);
+    let mut head = vec![1, 0, 0, 0, 0];
+    head.extend(h.to_bytes());
+    head.extend([4, 3]);
+    head.extend(cert.members.as_flattened());
+    head.push(0);
+    for (i, sig) in cert.signatures { head.push(i as u8); head.extend(sig); }
+    v.batch_seq = 1;
+    v.consumed_seq = 1;
+    v.frozen = true;
+    v.state_root = ledger.commitment()[..32].try_into().unwrap();
+    let packet = |from, to| [head.clone(), stripes::pack(&coded, from..to).unwrap()].concat();
+    let mut corrupt = packet(0, 1);
+    *corrupt.last_mut().unwrap() ^= 1;
+    let first = packet(1, 8);
+    let rest = packet(8, 17);
+    let blob = |v: &v::VaultV3, all: &[&[u8]]| {
+        let framed = |data: &[u8]| [&(data.len() as u32).to_le_bytes()[..], data].concat();
+        let mut b = framed(&v.to_bytes());
+        b.extend(framed(&genesis));
+        b.extend((all.len() as u32).to_le_bytes());
+        for part in all { b.extend(framed(part)); }
+        b
+    };
+    let replay = |b: &[u8]| ask(request.clone(), b);
+    let good = blob(&v, &[&corrupt, &rest, &first]);
+    let page = replay(&good).unwrap();
+    assert_eq!(bytes(&page["opening"]), ledger.escape(&key, 0).unwrap());
+    assert_eq!(bytes(&page["tapes"][0]["dataHex"]), data);
+    assert!(replay(&good[..good.len()-1]).is_err());
+    assert!(replay(&blob(&v, &[&corrupt, &first, &first, &packet(8,16)])).unwrap_err().contains("InsufficientStripes"));
+    let mut unsigned = rest.clone();
+    unsigned[head.len()-1] ^= 1;
+    assert!(replay(&blob(&v, &[&first, &unsigned])).is_err());
+    v.state_root[0] ^= 1;
+    assert!(replay(&blob(&v, &[&first, &rest])).is_err());
+    v.state_root[0] ^= 1;
+    v.frozen = false;
+    assert!(replay(&blob(&v, &[&first, &rest])).is_err());
+}

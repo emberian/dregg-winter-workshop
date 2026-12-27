@@ -70,7 +70,7 @@ record! {
     }
 }
 
-fn entry(b: &[u8; ANCHOR_BYTES]) -> Result<Handoff, String> {
+pub(crate) fn entry(b: &[u8; ANCHOR_BYTES]) -> Result<Handoff, String> {
     let body = b[40..].try_into().expect("the body");
     let h = Handoff::from_body(b[8..40].try_into().expect("32 bytes"), body);
     if b[..8] != HANDOFF_TAG[..] || !h.numbers_sound() { Err("Not a committee's entry.".into()) } else { Ok(h) }
@@ -125,7 +125,7 @@ pub struct Package {
     pub sample: ZodaSampleProof,
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
     fn take<const N: usize>(&mut self) -> Option<&'a [u8; N]> {
@@ -320,4 +320,28 @@ pub(crate) fn note_archive(anchor: &[u8; ANCHOR_BYTES], now: u64, wire: &[u8], m
     let cert = r.cert()?;
     let msg = message(minute);
     (r.0.is_empty() && cert.signatures.windows(2).all(|w| w[0].0 < w[1].0) && (now / 60).abs_diff(minute) <= 1 && certified(&roster, &msg, &cert)).then_some(roster.instance)
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn length(&mut self) -> Option<usize> {
+        Some(u32::from_le_bytes(*self.take()?) as usize)
+    }
+
+    pub(crate) fn frame(&mut self) -> Option<&'a [u8]> {
+        let n = self.length()?;
+        let (b, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(b)
+    }
+}
+
+pub(crate) fn certified_stripes<'a>(anchor: &Handoff, seq: u64, prev: &[u8; 50], trail: &[u8; 32], b: &'a [u8]) -> Option<(Header, &'a [u8])> {
+    let mut r = Reader(b);
+    let mut steps = Reader(r.frame()?);
+    let walk = steps.walk()?;
+    let h = Header::from_bytes(r.take()?);
+    if !steps.0.is_empty() || h.instance != anchor.instance || h.seq != seq || h.prev_state != *prev || h.trail != *trail { return None }
+    let cert = r.cert()?;
+    let roster = follow(anchor, &walk)?;
+    (h.epoch == roster.epoch && certified(&roster, &cert_message(&h.digest(&HostKeccak256)), &cert)).then_some((h, r.0))
 }
