@@ -943,6 +943,11 @@ pub trait L1Rpc: Send + Sync {
     fn receipts(&self, program: &Pubkey, _vault: &Address) -> Result<Vec<(Pubkey, L1Account)>, String> {
         self.owned(program, vault::VERIFIED_RECEIPT_V3_MIN_LEN)
     }
+    /// The accounts of the slab verifier's program at `program` in which `payer` has proofs checked, or had.
+    fn stages(&self, program: &Pubkey, payer: &Pubkey) -> Result<Vec<Pubkey>, String> {
+        let _ = (program, payer);
+        Err("this L1 lists no accounts of proofs".into())
+    }
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String>;
     fn latest_blockhash(&self) -> Result<Hash, String>;
     /// Send a transaction and wait until it is confirmed: the compute units it took, zero where the cluster does not say.
@@ -1029,6 +1034,10 @@ pub struct VaultClient<R> {
     proven_by: Vec<u8>,
     /// Keys of proofs that are sealed, by the program and the digest. Held while one is written, so that it is written once.
     keys: Mutex<BTreeMap<(Address, [u8; 32]), Pubkey>>,
+    /// The slab verifier's program, where L1 is shown the proofs about private notes.
+    verifier: Option<Address>,
+    /// The accounts in which this payer has such proofs checked, or had, each with its program; `None` before L1 was asked for those of an earlier process ([`Self::begins_with`]).
+    stages: Mutex<Option<BTreeMap<Pubkey, Address>>>,
 }
 
 /// L1 over HTTP: `solana-test-validator`, Solana Devnet, `emberdancer` or a [`LiteSvmRpcServer`].
@@ -1067,6 +1076,8 @@ impl<R: L1Rpc> VaultClient<R> {
             authority: manifest.authority_pubkey()?,
             staker,
             stakers: manifest.producers.as_ref().map(|_| Mutex::default()),
+            verifier: slab::circuits_verifier(manifest)?,
+            stages: Mutex::default(),
             finder_tokens: Pubkey::new_from_array(manifest.finder_tokens()?),
             payer,
             operator,
@@ -1084,11 +1095,13 @@ impl<R: L1Rpc> VaultClient<R> {
     /// In one view, what is liquid and what this very payer is lending
     /// to the vault for checks. A kept check can outlive its settlement.
     pub(crate) fn settler_funds(&self) -> Result<(u64, u64), String> {
-        let keys = [self.payer()?.pubkey(), self.check_address()?.0, self.claims_address()?.0];
+        let stages = self.stages_known()?;
+        let mut keys = vec![self.payer()?.pubkey(), self.check_address()?.0, self.claims_address()?.0];
+        keys.extend(stages.iter().map(|s| s.0));
         let accounts = self.rpc.heads(&keys, 0)?;
-        let [payer, check, claims] = accounts.as_slice() else { return Err("incomplete payer balances".into()) };
-        let held = [check, claims].into_iter().filter_map(Option::as_ref)
-            .filter(|a| a.owner == self.program_id).fold(0u64, |s, a| s.saturating_add(a.lamports));
+        let (payer, others) = accounts.split_first().filter(|_| accounts.len() == keys.len()).ok_or("incomplete payer balances")?;
+        let owners = [self.program_id; 2].into_iter().chain(stages.iter().map(|s| s.1));
+        let held = others.iter().zip(owners).filter_map(|(a, by)| a.as_ref().filter(|a| a.owner == by)).fold(0u64, |s, a| s.saturating_add(a.lamports));
         Ok((payer.as_ref().map_or(0, |a| a.lamports), held))
     }
 
@@ -2425,15 +2438,18 @@ const RENT_FOR: Duration = Duration::from_secs(600);
 pub const MOST_CHECK: usize = 560 << 10;
 /// The same of a proof about private notes that is shown beside a batch: one has 726,356 bytes.
 const MOST_OF_NOTES: usize = 720 << 10;
-/// The same of the claims of a batch.
-const MOST_OF_CLAIMS: usize = 20 << 10;
-/// Bytes of accounts that whoever settles lends L1 at one time: the claims, with one proof about private notes, or with the check of its own proof. Each proof about notes has its account for as long as
+// The same of the claims of a batch, which no batch has more of.
+use crate::l1_shown::MOST_OF_CLAIMS;
+/// Bytes of accounts that whoever settles lends L1 at one time: the claims, with one proof about private notes, or with the check of its own proof. The account of the claims holds the nullifiers of all
+/// who spent of late, so it is as long as the ledger lets it be and not as one batch makes it. Each proof about notes has its account for as long as
 /// the claims' account has not read it, no two of them are there at once unless the settler has the rent of both, and the check's account is made when all are read ([`SettlementOp::Make`]). So this is
-/// enough for every batch, however many proofs it has. A settler with less can be stopped by whoever swaps in private; one with more settles such a batch sooner.
+/// enough for every batch, however many proofs it has, but one: the first with private notes after days without any, in which L1 ends every epoch since. A settler with less can be stopped by whoever swaps in private; one with more settles such a batch sooner.
 pub const MOST_LENT: usize = MOST_OF_NOTES + MOST_OF_CLAIMS;
 const _: () = assert!(MOST_CHECK + MOST_OF_CLAIMS <= MOST_LENT);
 /// Fees of some batches in a row: one has cost 1,750,000 lamports at most.
 const SETTLING_FEES: u64 = 20_000_000;
+/// How the part of an error begins that says that whoever settles has too few lamports for it. A node raises an alarm for it at once ([`crate::health::L1Watch::ends`]).
+pub(crate) const SHORT: &str = "the settler's purse is too small";
 
 /// Names the file with the key of an RPC provider that wants one. `~/.helius-key` when it is not set.
 pub const PROVIDER_KEY_FILE: &str = "HELIUS_API_KEY_FILE";
@@ -2784,6 +2800,13 @@ impl L1Rpc for HttpRpc {
     fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
         let config = json!({ "encoding": "base64", "commitment": "confirmed", "filters": [{ "dataSize": len }] });
         self.program_accounts(program, config)
+    }
+
+    fn stages(&self, program: &Pubkey, payer: &Pubkey) -> Result<Vec<Pubkey>, String> {
+        let at = |offset: usize, b: &[u8]| json!({ "memcmp": { "offset": offset, "bytes": bs58::encode(b).into_string() } });
+        let filters = [at(0, wire::STAGE_MAGIC), at(wire::STAGE_WRITER, payer.as_ref())];
+        let config = json!({ "encoding": "base64", "commitment": "confirmed", "filters": filters, "dataSlice": { "offset": 0, "length": 0 } });
+        Ok(self.program_accounts(program, config)?.into_iter().map(|a| a.0).collect())
     }
 
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {

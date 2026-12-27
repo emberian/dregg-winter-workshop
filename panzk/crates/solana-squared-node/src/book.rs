@@ -331,6 +331,10 @@ pub struct Env {
     pub key_set: u64,
     /// What a proof for this vault has room for, where L1 checks proofs. A batch with more would never settle, nor any after it.
     pub(crate) room: Option<SemTileCounts>,
+    /// Bytes that L1's account of a batch's claims may have ([`crate::l1_shown::MOST_OF_CLAIMS`]): whoever settles has the rent of so many.
+    pub(crate) most_claims: usize,
+    /// Milliseconds of a slot of the ledger where Solana's take 400.
+    slot_ms: u64,
     /// The vault pins the venue book, which checks the four public relations.
     pub(crate) venues: bool,
     /// Signs the faucet's payments ([`Draft::item`]).
@@ -348,6 +352,10 @@ pub struct Env {
 
 /// Why an order without what opens it is refused where a keeper pays it in the batch.
 pub(crate) const ASKS_A_KEEPER: &str = "Solana follows every leg of this network's private account and reads no order that waits for its owner: an order here names what pays it (keeper_cap_hex)";
+/// How an error begins that says that L1's account of claims has no room for a private action.
+pub(crate) const LANE_FULL: &str = "the private lane is full";
+/// Bytes that whoever chooses the orders of a sum leaves free, for the nullifiers of what the batch's envelopes turn out to hold.
+const SPARE_CLAIMS: usize = 12 << 10;
 /// How an error begins that says that a draft is full.
 pub(crate) const NO_ROOM: &str = "the batch has no room left";
 
@@ -456,6 +464,8 @@ impl Env {
             house: None,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
             proved: matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }),
+            most_claims: crate::l1_shown::MOST_OF_CLAIMS,
+            slot_ms: m.slot_len.saturating_mul(400),
             below: m.execution.tree()?.map(|tree| Code { tree }),
             key_set: 0,
             venues: matches!(&m.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == mosaic::ROOM),
@@ -567,7 +577,40 @@ impl Env {
         if !self.proved {
             return Err(CLAIMLESS.into());
         }
-        crate::l1_shown::Shown::of(self, claims, proofs).map(|_| ()).map_err(|e| format!("L1 cannot be shown it: {e}"))
+        let shown = crate::l1_shown::Shown::and_over(self, claims, proofs).map_err(|e| format!("L1 cannot be shown it: {e}"))?;
+        if shown.is_none_or(|s| s.1 == 0) {
+            return Ok(());
+        }
+        let slot = claims.iter().find_map(|c| if let Claim::Leg { slot, .. } = c { Some(*slot) } else { None });
+        Err(self.lane_is_full(slot.unwrap_or(0)))
+    }
+
+    /// What an owner is told whose private action L1's account of claims has no room for at `slot`. The nullifiers of an epoch are in it until the next is over.
+    fn lane_is_full(&self, slot: u64) -> String {
+        let of = self.pool.as_ref().map_or(1, |p| p.shielded.epoch_slots.max(1));
+        let left = (slot / of + 2).saturating_mul(of) - slot;
+        format!("{LANE_FULL}: so many private notes were spent of late that Solana has no room to be shown another now. There is room again in {} minutes at the latest, and sooner if others spend less. Your note is not spent, and nothing of yours is locked", left.saturating_mul(self.slot_ms).div_ceil(60_000))
+    }
+
+    /// How many orders of a flow curve one leg of `notes` can clear at `slot`, for L1 to be shown it in the account whose rent every settler has. Any number where L1 is shown no leg.
+    pub(crate) fn orders_that_fit(&self, notes: &Shielded, slot: u64) -> Result<usize, String> {
+        self.orders_beside(notes, slot, 0)
+    }
+
+    /// How many a sum may be opened of, that is asked for at `slot` and clears in a later one or never. By then an envelope can have held a spend, and an epoch can have ended, after which each spend is
+    /// shown to be new in one block more.
+    pub(crate) fn orders_to_open(&self, notes: &Shielded, slot: u64) -> Result<usize, String> {
+        let next = slot.saturating_add(notes.key.epoch_slots);
+        Ok(self.orders_beside(notes, slot, SPARE_CLAIMS)?.min(self.orders_beside(notes, next, SPARE_CLAIMS)?))
+    }
+
+    fn orders_beside(&self, notes: &Shielded, slot: u64, spare: usize) -> Result<usize, String> {
+        if !self.keeps_caps() {
+            return Ok(usize::MAX);
+        }
+        let (none, each) = notes.l1_clearing_bytes(slot)?;
+        let room = self.most_claims.saturating_sub(crate::l1_shown::KEPT_FOR_EXITS + spare + none);
+        Ok((room / each).min(dsig_solana_wire::claim_run::shielded::MAX_FLOW_ORDERS))
     }
 
     /// Whether `r` is the own of who has that seat in the epoch it names, by `seats`.
@@ -4727,8 +4770,9 @@ impl Draft {
         let good = |s: &&FlowSwap| (!on_l1 || env.flow_caps.contains_key(&s.intent.note)) && !before.contains(&s.intent.note);
         let mut all: Vec<u32> = self.swaps.iter().filter(good).filter_map(|s| Some(s.item? as u32)).collect();
         all.sort_unstable();
-        if on_l1 {
-            all.truncate(dsig_solana_wire::claim_run::shielded::MAX_FLOW_ORDERS);
+        // The others wait for the next batch.
+        if let Some(notes) = self.w.state.notes.as_ref().filter(|_| on_l1) {
+            all.truncate(env.orders_to_open(notes, self.w.slot()).unwrap_or(0));
         }
         if all.len() < LEAST_ORDERS { vec![] } else { all }
     }
@@ -4785,6 +4829,9 @@ impl Draft {
         }
         if self.w.slot() > *until {
             return Err("an offer past its last slot".into());
+        }
+        if env.orders_that_fit(notes, self.w.slot())? < crate::inputs::LEAST_ORDERS {
+            return Err(env.lane_is_full(self.w.slot()));
         }
         if !payout.sized()
             || payout.sealed_hex.is_some()
@@ -5184,7 +5231,9 @@ impl Draft {
         let mut clear = None;
         if let Some((of, opened)) = &summed {
             let flow = FlowClearedSummary::from_excess_demand(opened.demand(), of.len() as u32);
-            if flow.matched_lots > 0 || !env.keeps_caps() {
+            // A sum of more orders than L1 can be shown was chosen by a maker that is not honest: nobody settles a batch that clears it, so none does.
+            let fits = of.len() <= env.orders_that_fit(self.w.state.notes.as_ref().ok_or("no shielded account")?, slot)?;
+            if fits && (flow.matched_lots > 0 || !env.keeps_caps()) {
                 // Every order that the sums are of is paid, whether it was filled or not. So the block says nothing of who was.
                 clear = self.pay_flow(env, public, prove, &p, of, opened)?.map(|(c, fees)| {
                     (c, FlowClearedSummary { fee: fees.pool_fee.saturating_add(fees.settler_fee).saturating_add(fees.venue_fee - fees.venue_back), fees, ..flow })
@@ -6359,6 +6408,7 @@ mod tests {
     mod flow_orders_tests;
     mod locked_generated;
     mod locked_tests;
+    mod private_lane;
     mod proved_tests;
     mod sweep;
     mod venues_replay;

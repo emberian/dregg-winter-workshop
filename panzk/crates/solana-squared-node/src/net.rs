@@ -570,13 +570,13 @@ fn settles(a: &L1Action) -> Option<(u64, u64)> {
 /// takes minutes to settle on a real cluster, and meanwhile deposits come in and leases end.
 fn l1_loop(
     role: RoleKind, client: &SolanaRpcL1Client, name: &[u8; 32], every: Duration, actions: std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>,
-    slot: &watch::Sender<u64>, ws: &broadcast::Sender<WsEvent>, watch: &L1Watch,
+    slot: &watch::Sender<u64>, ws: &broadcast::Sender<WsEvent>, watch: &L1Watch, alarms: &Alarms,
     budget: Option<(u64, &crate::config::L1ExecutionKind)>,
 ) {
     let mut reserve = None;
     let (did, done) = std_mpsc::channel();
     std::thread::scope(|s| {
-        s.spawn(move || l1_actions(role, client, &actions, core, slot, ws, watch, &did));
+        s.spawn(move || l1_actions(role, client, &actions, core, slot, ws, (watch, alarms), &did));
         let mut down: Option<String> = None;
         // The first entry of the vault's log whose seals a watchtower has not read on L1 yet.
         let mut unread: Option<u64> = None;
@@ -644,7 +644,7 @@ fn l1_loop(
 /// Carry out what the state machine submits, until it ends.
 fn l1_actions(
     role: RoleKind, client: &SolanaRpcL1Client, actions: &std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>, slot: &watch::Sender<u64>,
-    ws: &broadcast::Sender<WsEvent>, watch: &L1Watch, did: &std_mpsc::Sender<()>,
+    ws: &broadcast::Sender<WsEvent>, (watch, alarms): (&L1Watch, &Alarms), did: &std_mpsc::Sender<()>,
 ) {
     let mut waiting: VecDeque<L1Action> = VecDeque::new();
     while let Some(action) = waiting.pop_front().or_else(|| actions.recv().ok()) {
@@ -652,7 +652,14 @@ fn l1_actions(
         let name = name_of(&action);
         watch.begins(name);
         let did_it = client.execute_action(&action);
-        watch.ends(&did_it);
+        // Nothing settles until somebody pays, and nobody who only sees batches wait knows whom.
+        if let Some(detail) = watch.ends(&did_it) {
+            let kind = "settler_purse";
+            if alarms.raise(kind, &detail) {
+                eprintln!("[{}] ALARM {kind}: {detail}", role.as_str());
+            }
+            let _ = ws.send(WsEvent::WatchtowerAlert { kind: kind.into(), detail });
+        }
         match did_it {
             Ok(units) => {
                 if let Some((first_seq, seq)) = settled {
@@ -2624,7 +2631,7 @@ async fn start_daemon(
     let _ = go_tx.send(opens);
 
     // L1. The client may block, and is made, used and dropped on its own thread.
-    let (l1_cfg, l1_manifest, l1_core, l1_slot, l1_ws) = (cfg.clone(), manifest.clone(), core_tx.clone(), slot.clone(), ws.clone());
+    let (l1_cfg, l1_manifest, l1_core, l1_slot, l1_ws, l1_alarms) = (cfg.clone(), manifest.clone(), core_tx.clone(), slot.clone(), ws.clone(), alarms.clone());
     let looks = if crate::l1::is_local(&crate::l1::rpc_url(&manifest)) { every } else { every.max(REMOTE_L1) };
     let l1_watch = Arc::new(L1Watch::new(looks));
     let watching = l1_watch.clone();
@@ -2635,7 +2642,7 @@ async fn start_daemon(
             Ok(client) => {
                 let _ = made_tx.send(Ok(()));
                 let budget = l1_cfg.producer_index.and_then(|i| crate::bill::fees_per_day(&l1_manifest, i as usize)).map(|d| (d, &l1_manifest.execution));
-                l1_loop(role, &client, &name, looks, l1_rx, &l1_core, &l1_slot, &l1_ws, &watching, budget);
+                l1_loop(role, &client, &name, looks, l1_rx, &l1_core, &l1_slot, &l1_ws, &watching, &l1_alarms, budget);
             }
             Err(e) => drop(made_tx.send(Err(e))),
         }

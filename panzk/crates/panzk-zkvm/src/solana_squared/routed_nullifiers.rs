@@ -544,6 +544,15 @@ impl RoutedVerifier {
         self.commit(tx, inserts)
     }
 
+    /// Bytes that [`Self::l1_spend`] writes for one nullifier that is recorded in the epoch that this is in, and shown unspent up to it.
+    pub(super) fn l1_spend_bytes(&self) -> usize {
+        let path = 50 * self.params.depth;
+        // A block that is not here is reckoned with the longest path that there is.
+        let beside = |b: &Block| self.closed.way(&b.key()).map_or(255, |w| w.0.len());
+        let history: usize = cover(self.params.levels, self.start, self.cur).iter().map(|b| 50 + 1 + 32 * beside(b) + 8 + 100 + path).sum();
+        8 + history + (self.params.levels as usize + 1) * (8 + 100 + 2 * path)
+    }
+
     /// End every epoch before `epoch`.
     pub fn advance_to(&mut self, epoch: u64) -> Result<(), Refusal> {
         while self.cur < epoch {

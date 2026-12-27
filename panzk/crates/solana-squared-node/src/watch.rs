@@ -778,6 +778,11 @@ impl Watch {
             Answer::Says { status, .. } => status["l1"]["payer_hours_left"].as_u64().map(|h| (h, status["l1"]["payer_sample_seconds"].as_u64().unwrap_or(0))),
             _ => None,
         };
+        // Whether L1 refused it a settlement for want of lamports: that is no estimate.
+        let short = match &answer {
+            Answer::Says { status, .. } => Some(status["l1"]["short_of_lamports"].as_str().map(str::to_owned)),
+            _ => None,
+        };
         let mut unready = None;
         // What this answer shows to be right again.
         let mut right: Vec<Until> = vec![];
@@ -862,12 +867,19 @@ impl Watch {
             Until::Shows(n, seq) => n == name && has_all >= *seq,
             _ => right.contains(u),
         });
-        if let Some((h, seconds)) = hours {
-            let until = Until::Funded(name.into());
-            let kind = if h <= 6 { Kind::PurseUrgent } else { Kind::Purse };
-            if h <= 24 {
+        let needs = match (short, hours) {
+            (Some(Some(why)), _) => Some(Some((Kind::PurseUrgent, format!("Solana refused {name} a settlement: {why}.")))),
+            (_, Some((h, seconds))) if h <= 24 => {
                 let rate = if seconds == 0 { "the busy-day budget".to_owned() } else { format!("the last {} minutes of spending", seconds / 60) };
-                let said = format!("{name} has {h} hours left for settlement fees based on {rate}.");
+                Some(Some((if h <= 6 { Kind::PurseUrgent } else { Kind::Purse }, format!("{name} has {h} hours left for settlement fees based on {rate}."))))
+            }
+            (Some(None), _) => Some(None),
+            // It did not say.
+            (None, _) => None,
+        };
+        if let Some(needs) = needs {
+            let until = Until::Funded(name.into());
+            if let Some((kind, said)) = needs {
                 // Retire the other level so the urgent warning has its own notification.
                 for t in self.troubles.iter_mut().filter(|t| t.over_ms.is_none() && t.until == until && t.kind != kind) {
                     t.over_ms = Some(ms);

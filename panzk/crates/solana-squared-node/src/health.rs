@@ -37,6 +37,19 @@ struct Seen {
     /// Lamports per day, remaining hours after rent and seconds of observations used.
     budget: Option<(u64, u64, u64)>,
     balances: VecDeque<(Instant, u64)>,
+    /// What L1 refused for want of lamports in the settler's purse, and what the payer had when that was seen first. It is over with the next settlement, or when the payer is given more.
+    short: Option<(String, Option<u64>)>,
+}
+
+impl Seen {
+    /// The payer has `lamports`, with what its settlements hold. More than it had when L1 refused it is a gift, and whether that is enough the next settlement says.
+    fn given(&mut self, lamports: u64) {
+        match &mut self.short {
+            Some((_, Some(had))) if lamports > *had => self.short = None,
+            Some((_, had)) => *had = Some(had.map_or(lamports, |h| h.min(lamports))),
+            None => {}
+        }
+    }
 }
 
 /// A sequencer whose payer has less than this many lamports cannot settle for long: a batch settled by proof cost 793,000 on Devnet (docs/guide/monitoring.md), so it is some 25 batches.
@@ -117,6 +130,7 @@ impl L1Watch {
 
     pub fn payer_has(&self, lamports: u64) {
         let mut s = self.seen();
+        s.given(lamports);
         s.payer = Some((lamports, Instant::now()));
         s.budget = None;
     }
@@ -124,6 +138,7 @@ impl L1Watch {
     pub fn settler_has(&self, liquid: u64, held: u64, reserve: u64, daily: u64) {
         let mut s = self.seen();
         let now = Instant::now();
+        s.given(liquid.saturating_add(held));
         s.payer = Some((liquid, now));
         let free = liquid.saturating_sub(reserve.saturating_sub(held));
         let (rate, secs) = recent(&mut s.balances, now, liquid.saturating_add(held)).unwrap_or((daily, 0));
@@ -134,16 +149,31 @@ impl L1Watch {
         self.seen().doing = Some((action.into(), Instant::now()));
     }
 
-    pub fn ends<T>(&self, r: &Result<T, String>) {
+    /// What came of the action that began last. What to raise an alarm with, where it failed for want of lamports to settle with.
+    pub fn ends<T>(&self, r: &Result<T, String>) -> Option<String> {
         let mut s = self.seen();
         let what = s.doing.take().map_or(String::new(), |d| d.0);
         match r {
-            Ok(_) => s.taken += 1,
+            Ok(_) => {
+                s.taken += 1;
+                if what.starts_with("Settle") {
+                    s.short = None;
+                }
+                None
+            }
             Err(e) => {
                 s.refused += 1;
                 s.last_refusal = Some(format!("{what}: {e}"));
+                let short = e.find(crate::l1::SHORT).map(|at| e[at..].to_string())?;
+                // The first look at the purse after this says what it has now.
+                s.short = Some((short.clone(), None));
+                Some(short)
             }
         }
+    }
+
+    fn short(&self) -> Option<String> {
+        self.seen().short.as_ref().map(|s| s.0.clone())
     }
 
     fn last_refusal(&self) -> Option<String> {
@@ -166,7 +196,7 @@ impl L1Watch {
         json!({
             "answered_ms_ago": s.answered.map(|t| t.elapsed().as_millis() as u64), "patience_ms": self.patience.as_millis() as u64, "error": s.error, "actions_taken": s.taken, "actions_refused": s.refused,
             "payer_sample_seconds": s.budget.map(|p| p.2), "payer_hours_left": s.budget.map(|p| p.1), "payer_lamports_per_day": s.budget.map(|p| p.0.to_string()),
-            "last_refusal": s.last_refusal, "payer_lamports": s.payer.map(|p| p.0.to_string()), "doing": s.doing.as_ref().map(|d| json!({ "action": d.0, "for_ms": d.1.elapsed().as_millis() as u64 })),
+            "short_of_lamports": s.short.as_ref().map(|x| &x.0), "last_refusal": s.last_refusal, "payer_lamports": s.payer.map(|p| p.0.to_string()), "doing": s.doing.as_ref().map(|d| json!({ "action": d.0, "for_ms": d.1.elapsed().as_millis() as u64 })),
         })
     }
 }
@@ -241,6 +271,9 @@ pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
     let payer = l1.seen().payer.map(|p| p.0).filter(|n| *n < LEAST_PAYER);
     if let Some(n) = payer.filter(|_| role == RoleKind::Sequencer && vault["frozen"] != true) {
         why.push(format!("the account that pays for its transactions has {n} lamports: fill it up before batches stop settling"));
+    }
+    if let Some(short) = l1.short().filter(|_| vault["frozen"] != true) {
+        why.push(short);
     }
     let held = &status["unprovable"]["held_back"];
     if held.is_object() && vault["frozen"] != true {
@@ -408,10 +441,26 @@ mod tests {
         assert_eq!(l1.to_json()["payer_hours_left"], 6);
         l1.settler_has(0, 500, 240, 240);
         assert_eq!(l1.to_json()["payer_hours_left"], 0);
+        // A settlement that lacks lamports is said at once and by any role, until the purse is given more or one settles.
+        let refused = Err::<u64, _>(format!("Custom(1); {}: K has 5", crate::l1::SHORT));
+        for role in [RoleKind::Sequencer, RoleKind::Prover] {
+            l1.payer_has(LEAST_PAYER);
+            l1.begins("SettleTrustlessProof");
+            assert_eq!(l1.ends(&refused).unwrap(), format!("{}: K has 5", crate::l1::SHORT));
+            l1.payer_has(LEAST_PAYER + 5);
+            l1.payer_has(LEAST_PAYER + 4);
+            assert!(unready(role, &l1, &good)[0].contains("K has 5") && l1.to_json()["short_of_lamports"].is_string());
+            l1.payer_has(LEAST_PAYER + 6);
+            assert!(unready(role, &l1, &good).is_empty(), "it was given more");
+        }
+        l1.ends(&refused);
+        l1.begins("SettleTrustlessProof");
+        assert!(l1.ends(&Ok::<_, String>(1)).is_none() && l1.to_json()["short_of_lamports"].is_null());
         l1.payer_has(u64::MAX);
-        l1.ends(&Err::<u64, _>("no".to_string()));
+        l1.begins("SettleBatch");
+        assert!(l1.ends(&Err::<u64, _>("no".to_string())).is_none());
         assert!(standing(STANDS_MS + 1, false)[0].contains("L1 last refused SettleBatch: no"));
-        assert_eq!((&l1.to_json()["actions_refused"], &l1.to_json()["last_refusal"]), (&json!(1), &json!("SettleBatch: no")));
+        assert_eq!((&l1.to_json()["actions_refused"], &l1.to_json()["last_refusal"]), (&json!(4), &json!("SettleBatch: no")));
     }
 
     #[test]

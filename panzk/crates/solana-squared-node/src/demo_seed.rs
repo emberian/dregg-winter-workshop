@@ -61,11 +61,12 @@ use panzk_zkvm::uniform_blind_vc::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
+use solana_signer::Signer as _;
 
 use crate::book::{PLAIN as COMMITMENT, address_of, unhex};
 use crate::cli::fresh_secret;
 use crate::config::{
-    NetworkManifest, decode_hex_exact, load_secret_32, write_secret_0600,
+    NetworkManifest, decode_hex_exact, load_secret_32, load_solana_keypair, write_secret_0600,
 };
 use crate::doors::SETS_DEPTH;
 use crate::holder::Holder;
@@ -351,6 +352,38 @@ struct Seeder {
     node: String,
     patience: Duration,
     begun: Instant,
+    /// The payer is one of the network's keys that settle.
+    settles: bool,
+}
+
+/// Whether `payer` is a key by which somebody settles the network whose keys are in `keys`: the first producer's or the sequencer's, another producer's, a prover's.
+fn is_settlers(keys: &Path, payer: &Pubkey) -> bool {
+    let settles = |name: &str| name == "payer.key" || name.ends_with(".key") && (name.starts_with("producer-") || name.starts_with("prover-"));
+    let named = fs::read_dir(keys).into_iter().flatten().flatten().filter(|f| f.file_name().to_str().is_some_and(settles));
+    named.filter_map(|f| load_solana_keypair(f.path()).ok()).any(|k| k.pubkey() == *payer)
+}
+
+/// Whether a demo may take `takes` lamports from a settler that has `has`, with what its settlements hold: what they ask for (`needs`) and six busy hours of their fees (`daily`) stay.
+fn spares(has: u64, takes: u64, needs: u64, daily: u64) -> Result<(), String> {
+    let stays = needs.saturating_add(daily / 4);
+    if has.saturating_sub(takes) >= stays {
+        return Ok(());
+    }
+    Err(format!("the payer settles this network's batches and has {has} lamports: a demo that takes {takes} would leave it less than the {stays} that it settles with. Pay it more, or name a key of the demo's own (--payer-key)"))
+}
+
+#[test]
+fn a_demo_leaves_a_settler_what_it_settles_with() {
+    assert!(spares(1_140, 100, 1_000, 160).is_ok() && spares(1_139, 100, 1_000, 160).unwrap_err().contains("1040"));
+    assert!(spares(50, 100, 0, 160).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let key = |name: &str| {
+        let k = solana_keypair::Keypair::new();
+        fs::write(dir.path().join(name), serde_json::to_vec(&k.to_bytes().to_vec()).unwrap()).unwrap();
+        k.pubkey()
+    };
+    let [payer, producer, prover, faucet, own] = ["payer.key", "producer-2.key", "prover-0.key", "faucet.key", "producer-1.ed25519"].map(key);
+    assert!([payer, producer, prover].iter().all(|k| is_settlers(dir.path(), k)) && ![faucet, own].iter().any(|k| is_settlers(dir.path(), k)));
 }
 
 impl Seeder {
@@ -358,7 +391,17 @@ impl Seeder {
         let m = NetworkManifest::load(manifest_path)?;
         let node = m.light_client_url.trim_end_matches('/').to_string();
         let l1 = SolanaRpcL1Client::from_manifest(&m, Some(payer_key), None)?;
-        Ok(Seeder { m, l1, node, patience, begun: Instant::now() })
+        let settles = is_settlers(&manifest_path.parent().unwrap_or(Path::new(".")).join("keys"), &load_solana_keypair(payer_key)?.pubkey());
+        Ok(Seeder { m, l1, node, patience, begun: Instant::now(), settles })
+    }
+
+    /// Whether the payer may spend `lamports` on a demo ([`spares`]).
+    fn may_take(&self, lamports: u64) -> Result<(), String> {
+        if !self.settles {
+            return Ok(());
+        }
+        let (liquid, held) = self.l1.settler_funds()?;
+        spares(liquid.saturating_add(held), lamports, self.l1.needs_to_settle(&self.m.execution)?, crate::bill::fees_per_day(&self.m, 0).unwrap_or(0))
     }
 
     fn say(&self, what: std::fmt::Arguments<'_>) {
@@ -488,6 +531,7 @@ impl Seeder {
         if deficit == 0 {
             return Ok(had);
         }
+        self.may_take(deficit)?;
         self.l1.deposit(deficit, &wide(&user.account()), None)?;
         self.until("L1 deposit to credit account", || {
             let now = self.holds(user)?;

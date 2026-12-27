@@ -294,3 +294,22 @@ fn idle_purse_warns_before_empty_and_clears_after_funding() {
     assert!(w.troubles.iter().all(|x| x.over_ms.is_some()));
     assert!(w.well());
 }
+
+/// A settler that Solana refuses for want of lamports is told of at once, however many hours its purse is said to last, and that it was paid.
+#[test]
+fn a_settler_without_the_rent_is_told_at_once() {
+    let (mut w, mut t) = (a_watch(), teller("true", None));
+    let update = |w: &mut Watch, ms, short: Option<&str>| {
+        let mut a = says("prover-0", true, 4, Some(3));
+        if let Answer::Says { status, .. } = &mut a {
+            status["l1"] = serde_json::json!({ "payer_hours_left": 30, "short_of_lamports": short });
+        }
+        w.node(ms, ms, "prover-0", a);
+    };
+    update(&mut w, 100, None);
+    assert!(hears(&mut t, &mut w, 6_000).is_none());
+    update(&mut w, 7_000, Some("K has 5 lamports. Send it 9"));
+    has(&hears(&mut t, &mut w, 13_000).unwrap(), &["Top up the settlement payer of prover-0.", "Solana refused prover-0 a settlement", "Send it 9"]);
+    update(&mut w, 14_000, None);
+    assert!(w.troubles.iter().all(|x| x.over_ms.is_some()) && w.well());
+}

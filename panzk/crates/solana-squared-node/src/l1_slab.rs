@@ -104,7 +104,7 @@ fn is_sealed(head: &[u8], digest: &[u8; 32]) -> bool {
 }
 
 /// The program that checks the proofs of private notes, where L1 is shown them.
-fn circuits_verifier(m: &NetworkManifest) -> Result<Option<Address>, String> {
+pub(super) fn circuits_verifier(m: &NetworkManifest) -> Result<Option<Address>, String> {
     m.genesis_pool.as_ref().filter(|p| p.shown_to_l1).map(|p| crate::config::decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)).transpose()
 }
 
@@ -286,6 +286,44 @@ impl<R: L1Rpc> VaultClient<R> {
     pub(super) fn stage(&self, c: &SlabCheck) -> Result<Pubkey, String> {
         let (by, salt) = (self.payer()?.pubkey(), salt(&c.proof));
         Ok(Pubkey::find_program_address(&[wire::STAGE_SEED, by.as_ref(), &salt], &Pubkey::new_from_array(c.verifier)).0)
+    }
+
+    /// The accounts of proofs that this payer may still have there.
+    pub(super) fn stages_known(&self) -> Result<Vec<(Pubkey, Address)>, String> {
+        let known = self.stages.lock().map_err(|_| "a thread stopped here")?;
+        Ok(known.iter().flatten().map(|(at, by)| (*at, *by)).collect())
+    }
+
+    /// Whoever settles goes on with the proofs `now`: close the accounts of all others of this payer's. Each has some 1.9 SOL of rent on Devnet, and one stays when somebody else settled the batch that it
+    /// was for, or when that batch settles with others after all. Nobody reads it then, and a purse that has what one settlement lends ([`MOST_LENT`]) lacks it for the next.
+    pub(super) fn begins_with(&self, now: &[SlabCheck]) -> Result<(), String> {
+        let (Some(verifier), payer) = (self.verifier, self.payer()?) else { return Ok(()) };
+        let lock = || self.stages.lock().map_err(|_| "a thread stopped here");
+        let first = lock()?.is_none();
+        if first {
+            // What an earlier process left. An L1 that does not say is asked once: what this one makes it knows by itself.
+            let there = self.rpc.stages(&Pubkey::new_from_array(verifier), &payer.pubkey()).unwrap_or_else(|e| {
+                eprintln!("accounts of proofs that an earlier process left are not looked for: {e}");
+                vec![]
+            });
+            *lock()? = Some(there.into_iter().map(|at| (at, verifier)).collect());
+        }
+        let mine = now.iter().map(|c| Ok((self.stage(c)?, c.verifier))).collect::<Result<BTreeMap<_, _>, String>>()?;
+        let others: Vec<_> = self.stages_known()?.into_iter().filter(|s| !mine.contains_key(&s.0)).collect();
+        for some in others.chunks(CLOSED_AT_ONCE) {
+            let ats: Vec<Pubkey> = some.iter().map(|s| s.0).collect();
+            let there = self.rpc.heads(&ats, 0)?;
+            let close = |(at, by): &(Pubkey, Address)| Instruction { program_id: Pubkey::new_from_array(*by), accounts: vec![signer(payer), rw(*at)], data: vec![wire::OP_CLOSE_STAGE] };
+            let left: Vec<Instruction> = some.iter().zip(there).filter(|(s, a)| a.as_ref().is_some_and(|a| a.owner == s.1)).map(|(s, _)| close(s)).collect();
+            if !left.is_empty() {
+                self.send(&left, &[payer], CALL_UNITS)?;
+                eprintln!("{} accounts of proofs of other batches are closed, and their rent is back", left.len());
+            }
+            let mut known = lock()?;
+            known.iter_mut().for_each(|k| ats.iter().for_each(|at| drop(k.remove(at))));
+        }
+        lock()?.get_or_insert_default().extend(mine);
+        Ok(())
     }
 
     /// Have a proof checked beside no settlement: the account in which it is.

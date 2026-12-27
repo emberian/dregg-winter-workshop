@@ -32,6 +32,14 @@ use std::fmt;
 const PIECE: usize = 3_400;
 const LEG_UNITS: u32 = 1_300_000;
 
+/// Bytes that the account of a batch's claims has at the most. Whoever settles lends its rent ([`crate::l1::MOST_LENT`]), and a batch that asked for more would stop the network for want of it. The
+/// account holds the longest leg of private notes: some 16 to 30 kB for each nullifier that the leg records, more as the network gets older, and 50 bytes for each that anybody recorded in the last two
+/// epochs of nullifiers. So its size is in the hands of whoever spends, and what would take it past this is in no batch: the owner's note is not spent, and there is room again when the epochs are over
+/// ([`Shown::and_over`], [`crate::book::Env::orders_that_fit`]). Every member asks the same.
+pub const MOST_OF_CLAIMS: usize = 384 << 10;
+/// What of it is kept for those who take their notes out: neither trades nor renewals fill it, so an exit waits behind other exits alone.
+pub const KEPT_FOR_EXITS: usize = 64 << 10;
+
 /// One call of the program on the account of claims.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Call {
@@ -160,6 +168,11 @@ impl TryFrom<String> for Shown {
     }
 }
 
+/// Bytes that a leg may take whose op is of this kind ([`dsig_solana_wire::claim_run::shielded::Op`]): 0 pays into notes and spends none, 1 takes a note out.
+fn may_take(most: usize, kind: Option<u8>) -> usize {
+    if matches!(kind, Some(0 | 1)) { most } else { most.saturating_sub(KEPT_FOR_EXITS) }
+}
+
 /// An account's words as bytes.
 fn slice(w: &mut [u64]) -> &mut [u8] {
     // SAFETY: words are bytes.
@@ -169,6 +182,12 @@ fn slice(w: &mut [u64]) -> &mut [u8] {
 impl Shown {
     /// For the claims of a batch of `env`'s ledger, given their proofs; `None` where it leaves L1 none.
     pub fn of(env: &Env, claims: &[Claim], proofs: &[Proof]) -> Result<Option<Self>, String> {
+        Ok(Self::and_over(env, claims, proofs)?.map(|s| s.0))
+    }
+
+    /// The same, and by how many bytes a leg is longer than those of its kind may be ([`MOST_OF_CLAIMS`]). What ends old epochs is not counted: it is there because nobody touched the notes for days, some
+    /// kilobyte for each epoch, and a leg is the one thing that ends them.
+    pub(crate) fn and_over(env: &Env, claims: &[Claim], proofs: &[Proof]) -> Result<Option<(Self, usize)>, String> {
         if claims.len() != proofs.len() {
             return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
         }
@@ -197,8 +216,8 @@ impl Shown {
     }
 
     /// Of the script `s` for the ledger `of`, which `who` stands for.
-    fn made(env: &Env, of: &StepChain, who: &Address, s: &Script) -> Result<Self, String> {
-        let (mut calls, mut checks) = (Vec::new(), Vec::new());
+    fn made(env: &Env, of: &StepChain, who: &Address, s: &Script) -> Result<(Self, usize), String> {
+        let (mut calls, mut checks, mut over) = (Vec::new(), Vec::new(), 0);
         let plain = |data| Call { data, signed: vec![] };
         for (i, show) in s.shows.iter().enumerate() {
             match show {
@@ -207,6 +226,8 @@ impl Shown {
                 Show::Call { op: op @ (CLAIMS_LEG | CLAIMS_CONSENT), data, signed } => calls.push(Call { data: [&[*op, 0][..], data].concat(), signed: signed.clone() }),
                 Show::Notes { verifier, begin, leg } => {
                     let at = claim_run::data_at(s.stack, s.heap);
+                    let takes = claim_run::space(s.stack, s.heap, leg.space(), 0) - leg.ended;
+                    over = over.max(takes.saturating_sub(may_take(env.most_claims, leg.op.get(dsig_solana_wire::note_out::KEY).copied())));
                     for (from, b) in leg.writes() {
                         for (k, piece) in b.chunks(PIECE).enumerate() {
                             calls.push(plain([&[CLAIMS_WRITE][..], &((at + from + k * PIECE) as u32).to_le_bytes(), piece].concat()));
@@ -225,7 +246,7 @@ impl Shown {
                 _ => return Err(format!("claim {i}: one that L1 is not shown here")),
             }
         }
-        Ok(Shown { space: s.space, opening: opening(&env.world, of, s)?, calls, checks })
+        Ok((Shown { space: s.space, opening: opening(&env.world, of, s)?, calls, checks }, over))
     }
 
     /// The account of `payer` for `vault` after the opening and after each call, by the program's own code. A signature has to be good. That the proofs of `checks` are is

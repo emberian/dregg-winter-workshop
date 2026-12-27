@@ -158,6 +158,13 @@ impl Svm {
             .filter_map(|(k, _)| Some((k, self.account(&k)?))).collect()
     }
 
+    /// The accounts of the slab verifier's program in which `payer` has proofs checked.
+    fn stages(&self, program: &Pubkey, payer: &Pubkey) -> Vec<(Pubkey, L1Account)> {
+        let mine = |d: &[u8]| d.starts_with(wire::STAGE_MAGIC) && d.get(wire::STAGE_WRITER..wire::STAGE_VK_KEY) == Some(payer.as_ref());
+        let all = self.svm.get_program_accounts(program).into_iter().filter(|a| mine(&a.1.data));
+        all.filter_map(|(k, _)| Some((k, self.account(&k)?))).collect()
+    }
+
     fn owned(&self, program: &Pubkey, len: usize) -> Vec<(Pubkey, L1Account)> {
         let all = self.svm.get_program_accounts(program).into_iter().filter(|a| a.1.data.len() == len);
         all.filter_map(|(k, _)| Some((k, self.account(&k)?))).collect()
@@ -345,6 +352,10 @@ impl L1Rpc for LiteSvmRpc {
         Ok(self.lock()?.owned(program, len))
     }
 
+    fn stages(&self, program: &Pubkey, payer: &Pubkey) -> Result<Vec<Pubkey>, String> {
+        Ok(self.lock()?.stages(program, payer).into_iter().map(|a| a.0).collect())
+    }
+
     fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
         let mut read = self.accounts(keys)?;
         read.iter_mut().flatten().for_each(|a| a.data.truncate(len));
@@ -479,6 +490,8 @@ impl LiteSvmRpc {
                 let filter = &p[1]["filters"][0];
                 let found = if filter["memcmp"]["offset"] == 136 {
                     l.receipts(&program, key_of(&filter["memcmp"]["bytes"])?.as_array())
+                } else if p[1]["filters"][1]["memcmp"]["offset"] == wire::STAGE_WRITER {
+                    l.stages(&program, &key_of(&p[1]["filters"][1]["memcmp"]["bytes"])?)
                 } else {
                     l.owned(&program, number(&filter["dataSize"])? as usize)
                 };

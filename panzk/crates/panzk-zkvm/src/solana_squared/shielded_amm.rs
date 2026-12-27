@@ -1825,6 +1825,8 @@ pub struct OnL1 {
     pub active: Vec<u8>,
     pub op: Vec<u8>,
     pub witness: Vec<u8>,
+    /// Bytes of the witness that end the epochs before the leg's: more the longer nobody has touched the account, and nothing of what its users do.
+    pub ended: usize,
     /// The proofs that the verifier's program checks beside it.
     pub proofs: Vec<ProvedSlab>,
 }
@@ -1970,10 +1972,11 @@ impl ShieldedLeg {
         let (account, active) = self.before.l1_image();
         let (mut v, mut witness) = (self.before.nullifiers.clone(), Vec::new());
         v.l1_advance(k.epoch(st.slot), &mut witness).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))?;
+        let ended = witness.len();
         for r in &self.routed {
             v.l1_spend(&r.tx, &r.inserts, &mut witness).map_err(|e| format!("a nullifier's history: {e:?}"))?;
         }
-        Ok(OnL1 { room: active.len() / 50 + self.routed.len() + extra, account, active, op: w, witness, proofs })
+        Ok(OnL1 { room: active.len() / 50 + self.routed.len() + extra, account, active, op: w, witness, ended, proofs })
     }
 }
 
@@ -2190,6 +2193,19 @@ impl Shielded {
 
     pub fn commitment(&self) -> Root {
         self.view.commitment()
+    }
+
+    /// Bytes of L1's account of claims that a leg takes which clears orders of a flow curve at `slot`: with none, and for each. What ends the epochs before it is not in it
+    /// ([`OnL1::ended`]). It holds every nullifier of the last two epochs, whoever's they are, so it grows with what all others spend.
+    pub fn l1_clearing_bytes(&self, slot: u64) -> Result<(usize, usize), String> {
+        let mut v = self.view.nullifiers.clone();
+        let active = v.footprint().active_values;
+        v.advance_to(self.key.epoch(slot)).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))?;
+        // The key, the numbers of the clearing, and the root of the escrows that wait.
+        let op = dsig_solana_wire::note_out::KEY + 5 + 5 * 8 + 50;
+        // Its last slot, its ciphertext's digest, its spend, its two notes and what its run crossed.
+        let order = 8 + 32 + 192 + 64 + 16;
+        Ok((claim_run::space(0, 0, on_l1::space(active, op, 0), 0) + 8, order + 2 * (50 + v.l1_spend_bytes())))
     }
 
     pub fn scope(&self) -> Hash {
@@ -3501,7 +3517,15 @@ mod tests {
             };
             assert_replay(&s, &made, slot);
             let st = state(&made, before, slot);
-            each(turn, kind, &made.leg.on_l1(&INST, &st, profile).unwrap(), &st, asked, rng);
+            let leg = made.leg.on_l1(&INST, &st, profile).unwrap();
+            // What is said beforehand of its size is enough for it, and not much more.
+            let spends = made.leg.routed.len() / 2;
+            if spends > 0 {
+                let (none, each) = s.l1_clearing_bytes(slot).unwrap();
+                let (takes, said) = (claim_run::space(0, 0, leg.space(), 0) - leg.ended, none + spends * each);
+                assert!(takes <= said && said <= takes + 1_000 * (1 + spends), "turn {turn}, kind {kind}: {takes} bytes, and {said} were said");
+            }
+            each(turn, kind, &leg, &st, asked, rng);
             s = made.after;
         }
     }

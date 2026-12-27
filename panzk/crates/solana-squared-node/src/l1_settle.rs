@@ -343,6 +343,10 @@ impl<R: L1Rpc> VaultClient<R> {
         }
         let by = self.payer()?;
         let keep = keep && matches!(work, Work::Check(_));
+        let (shown, lends) = if let Work::Check(c) = &work { (c.shown, true) } else { (None, false) };
+        if let Err(e) = self.begins_with(shown.map_or(&[], |s| &s.checks)) {
+            eprintln!("the accounts of proofs that this settler has left stay for now: {e}");
+        }
         let mut s = Settling { l1: self, h, cert, by, work, keep, calls: 0, told: 0, sent: (0, 0), flying: vec![], units: 0, slot: 0, seen: None, hash: None, claimed: false, refused: vec![] };
         let (begun, mut times) = (Instant::now(), String::new());
         let by_word = matches!(s.work, Work::Vouched);
@@ -355,7 +359,9 @@ impl<R: L1Rpc> VaultClient<R> {
             times += &format!(" {} {}", op.name(), asked.elapsed().as_millis());
             r
         };
-        let settled = if by_word { vouched(ask) } else if keep { kept(ask) } else { worked(ask) }?;
+        let settled = if by_word { vouched(ask) } else if keep { kept(ask) } else { worked(ask) };
+        // Solana says of a purse that is empty no more than the number 1.
+        let settled = settled.map_err(|e| e + &self.lacks_for(shown, lends))?;
         if settled {
             let n = s.between().len();
             let with = if n == 0 { String::new() } else { format!(" and the {n} before it") };
@@ -364,10 +370,27 @@ impl<R: L1Rpc> VaultClient<R> {
         if settled {
             return Ok(s.units);
         }
-        // Solana says of a purse that is empty no more than the number 1.
-        let (has, needs) = (self.balance(&by.pubkey().to_bytes())?, if by_word { 0 } else { self.rpc.rent_exempt_minimum(MOST_LENT)? });
-        let short = if has < needs { format!("; {} has {has} lamports now, and settling lends Solana up to {needs}", by.pubkey()) } else { String::new() };
-        Err(s.refused.join("; ") + &short)
+        let why = s.refused.join("; ") + &self.lacks_for(shown, lends);
+        // Where somebody else settled it, or it is refused for good, nobody asks for it again: its proofs' rent comes back now and not with the next batch.
+        if self.vault_data().and_then(|v| u64_at(&v, vault::V_SEQ)).is_ok_and(|seq| seq > h.seq)
+            && let Err(e) = self.begins_with(&[])
+        {
+            eprintln!("the accounts of proofs that this settler has left stay for now: {e}");
+        }
+        Err(why)
+    }
+
+    /// What to say of an attempt that failed where this payer has less than a settlement asks for, with what is in the accounts of its own: nothing where it has enough.
+    fn lacks_for(&self, shown: Option<&Shown>, lends: bool) -> String {
+        // The account of claims is longer than that where nobody touched the private notes for days.
+        let most = MOST_LENT.max(MOST_OF_NOTES + shown.map_or(0, |s| s.space));
+        let lent = if lends { self.rpc.rent_exempt_minimum(most) } else { Ok(0) };
+        let (Ok(lent), Ok((liquid, held)), Ok(by)) = (lent, self.settler_funds(), self.payer()) else { return String::new() };
+        let (has, needs) = (liquid.saturating_add(held), lent + SETTLING_FEES / 10);
+        if has >= needs {
+            return String::new();
+        }
+        format!("; {SHORT}: {} has {liquid} lamports and {held} in the accounts of its settlements, and a batch can ask for {needs}. Send it {} at the least", by.pubkey(), needs - has)
     }
 
     /// The payer's account for checks of this vault's proofs, and the seed it has under the payer's key.
@@ -609,9 +632,10 @@ impl<R: L1Rpc> Settling<'_, R> {
             SettlementOp::Fits => {
                 if let Work::Check(c) = &self.work {
                     let Some(held) = l1.rpc.latest_head(&self.address()?, HEAD, self.slot)? else { return Ok(false) };
-                    // An earlier batch's account can hold the rent that the next proof about private notes needs: then it is closed, and made again when all of them are read. One with this batch's check stays.
-                    let room = || Ok::<_, String>(!self.claims_wait()? || l1.balance(&self.by.pubkey().to_bytes())? >= SETTLING_FEES + l1.rpc.rent_exempt_minimum(MOST_OF_NOTES + MOST_OF_CLAIMS)?);
-                    return Ok(c.fits(&held.data, h)? || (self.keep && c.goes_in(&held, |n| l1.rpc.rent_exempt_minimum(n))? && room()?));
+                    // The account of a check can hold the rent that the next proof about private notes needs: then it is closed, and made again when all of them are read.
+                    let space = c.shown.map_or(0, |s| s.space);
+                    let room = || Ok::<_, String>(!self.claims_wait()? || l1.balance(&self.by.pubkey().to_bytes())? >= SETTLING_FEES + l1.rpc.rent_exempt_minimum(MOST_OF_NOTES + space)?);
+                    return Ok((c.fits(&held.data, h)? || self.keep && c.goes_in(&held, |n| l1.rpc.rent_exempt_minimum(n))?) && room()?);
                 }
                 let Some(held) = self.account()? else { return Ok(false) };
                 match &self.work {

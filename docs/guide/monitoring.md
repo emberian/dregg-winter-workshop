@@ -66,7 +66,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `alarms_total` | it rises. The label `kind` says what the node found: the table below |
 | `payer_hours_left` | on a proof network with several producers, the watch warns at 24 whole hours or less and again at six. The warning clears above 24 hours. See `l1.payer_hours_left` in `/status` |
 | `payer_lamports_per_day` | net spend over the last hour, scaled to a day. A top-up restarts sampling. With less than ten minutes of samples or no net spend the node uses [the busy-day estimate](operating.md) at the starting stake. `l1.payer_sample_seconds` is zero for this fallback. Hours use the balance after reserving settlement rent and fees, counting rent already held for this payer's checks and claims once |
-| `payer_lamports` | near what a day of batches costs (below). This account pays for the transactions, and lends Solana the account of each check. A sequencer is not ready under 20,000,000 |
+| `payer_lamports` | near what a day of batches costs (below). This account pays for the transactions, and lends Solana the account of each check. A sequencer is not ready under 20,000,000. `l1.short_of_lamports` in `/status` is set as soon as Solana refuses a settlement for want of lamports, says how much to send, and makes any node that settles not ready; the watch tells it at once |
 | `wal_bytes`, `disk_free_bytes` | the disk is filling: the first is the node's own log, the second all that is left where its directory is, whoever fills it |
 | `disk_refuses` | 1. The node's last write failed, and it signs nothing. `disk_error` in `/status` says why |
 
@@ -106,6 +106,7 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 | `committee_bad_opening` | a sequencer or producer | What a member gave for a locked batch counts for nothing: no signature of the batch's inputs with it, another member's share, or keys of other tickets |
 | `seats_audited` | any | The node's own account of which seats were slow to open a batch. Nothing is taken on Solana for it, whatever it says of what seats pay, and it can name an honest seat that was late |
 | `settlement_not_signed` | a member of a custody network | It has not signed what a batch settles as, and `detail` says why. See whether it has [its one-time keys and their record](key-handling.md#what-a-key-must-never-be-without) |
+| `settler_purse` | whoever settles | Solana refused it a settlement for want of lamports. `detail` names the account and how much to send. Nothing of this node settles until then, and nothing at all once every settler says so |
 | `hand_over` | a member | It could not sign the next committee's entry. Nothing settles after this epoch until a quorum has |
 | `epoch_over` | a member | It has handed over, and its secrets are gone. This is as it should be |
 | `producer` | a producer | A slot it won made no block, or a tick failed |

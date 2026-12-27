@@ -1207,6 +1207,7 @@ dark-ladder-flow	solana-squared-node	lib	-	book::tests::dark_ladder_flow_is_paid
 venues-private-orders	panzk-zkvm	lib	-	solana_squared::step::closed::mosaic::tests::attach_rejects_short_or_long_slot_lists_and_matches_none_placeholders	light	-	--exact --nocapture
 venues-private-orders	solana-squared-node	lib	-	core::sequencer::tests::producer_does_not_propose_a_batch_that_fails_member_replay	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --nocapture
 k1-venues-replay	solana-squared-node	lib	-	book::tests::venues_replay::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+settlers-purse	solana-squared-node	lib	-	private_lane:: a_demo_leaves_a_settler a_settler_without_the_rent_is_told_at_once	light	-	--nocapture
 venue-flow-crossing-node	solana-squared-node	lib	-	a_batchs_residual_crosses_with_a_self_funding_venue	heavy	-	-
 closed-by-proofs	solana-squared-node	lib	-	book::tests::proved_tests::	light	-	--nocapture
 ssq-escape-accounts	path:dsig-v2/crates/crossing-counter-sbf	test:escape_accounts	-	-	light	-	--nocapture

@@ -1121,6 +1121,8 @@ fn accounts_and_private_notes_settle_by_proofs() {
     let mut state = DeskState::genesis(&env, &n.manifest).unwrap();
 
     let one = std::cell::Cell::new(0);
+    // A settler whose work on a batch another ended.
+    let broken_off = std::cell::RefCell::new(None::<Arc<Keypair>>);
     // A batch of `actions`, made, proved, looked over as the sequencer does, and settled.
     let batch = |env: &mut Env, state: &mut DeskState, actions: Vec<MempoolAction>| -> Assembled {
         l.warp_slots(n.manifest.slot_len).unwrap();
@@ -1155,11 +1157,18 @@ fn accounts_and_private_notes_settle_by_proofs() {
             assert_eq!(l.observe_vault().unwrap().seq, s.seq);
         }
         let t = std::time::Instant::now();
-        // The turns that the settlement takes, by a stranger that has `lamports`.
-        let by = |lamports: u64, loses: Loses, shown: Option<Shown>| {
-            let prover = Arc::new(Keypair::new());
-            l.airdrop(&prover.pubkey().to_bytes(), lamports).unwrap();
-            let theirs = VaultClient::new(Arc::new(Silent::new(&l, loses)), &n.manifest, Some(prover), None).unwrap();
+        let client = |key: &Arc<Keypair>, loses: Loses| VaultClient::new(Arc::new(Silent::new(&l, loses)), &n.manifest, Some(key.clone()), None).unwrap();
+        // The longest account of claims that any batch may have, whoever filled it: what is after this batch's own in it says nothing.
+        let long = |shown: Option<Shown>| shown.map(|s| Shown { space: crate::l1_shown::MOST_OF_CLAIMS, ..s });
+        let of_proofs = |key: &Keypair| l.rpc.stages(&Pubkey::new_from_array(shown.as_ref().unwrap().checks[0].verifier), &key.pubkey()).unwrap().len();
+        // The turns that the settlement takes, by a stranger that has `lamports`, or by one who had them and began on an earlier batch.
+        let by = |lamports: u64, loses: Loses, shown: Option<Shown>, before: Option<Arc<Keypair>>| {
+            let prover = before.unwrap_or_else(|| {
+                let new = Arc::new(Keypair::new());
+                l.airdrop(&new.pubkey().to_bytes(), lamports).unwrap();
+                new
+            });
+            let theirs = client(&prover, loses);
             for attempt in 0.. {
                 match theirs.execute_action(&action(shown.clone())) {
                     Ok(units) => return (units, theirs.rpc.turns.load(Ordering::Relaxed)),
@@ -1169,23 +1178,35 @@ fn accounts_and_private_notes_settle_by_proofs() {
             unreachable!()
         };
         let least = l.needs_to_settle(&n.manifest.execution).unwrap();
+        if checks == 2 && one.get() == 0 {
+            // Somebody with the least purse is on the way with this batch when another settles it: the account of a proof stays, and the process is over.
+            let key = Arc::new(Keypair::new());
+            l.airdrop(&key.pubkey().to_bytes(), least).unwrap();
+            let theirs = client(&key, Loses::Answers);
+            assert!((0..100).any(|_| theirs.execute_action(&action(long(shown.clone()))).is_err() && of_proofs(&key) > 0), "it never begins on a proof");
+            *broken_off.borrow_mut() = Some(key);
+        }
         let units = match checks {
             0 => l.execute_action(&action(shown)).unwrap(),
-            // Whoever has the rent of both proofs' accounts waits for them together.
+            // By who began on the batch before, has the least purse, and has as long an account of claims to make as there is.
             1 => {
-                let (units, turns) = by(least, Loses::Nothing, shown);
+                let before = broken_off.borrow_mut().take().expect("somebody who was on the way");
+                assert_eq!(of_proofs(&before), 1, "what it left is there");
+                let (units, turns) = by(least, Loses::Nothing, long(shown.clone()), Some(before.clone()));
+                assert_eq!(of_proofs(&before), 0);
                 one.set(turns);
                 units
             }
+            // Whoever has the rent of both proofs' accounts waits for them together.
             2 if one.get() > 0 => {
-                let (units, turns) = by(3 * least, Loses::Nothing, shown);
+                let (units, turns) = by(3 * least, Loses::Nothing, shown, None);
                 println!("one proof takes {} turns, two {turns}", one.get());
                 // What is more is the second leg's, and none of its proof's.
                 assert!(turns <= one.get() + 4, "one proof takes {} turns, two {turns}", one.get());
                 units
             }
-            // Whoever has what `needs_to_settle` says settles both, wherever it is stopped.
-            _ => by(least, Loses::Answers, shown).0,
+            // Whoever has what `needs_to_settle` says settles both, wherever it is stopped, beside as long an account of claims as there is.
+            _ => by(least, Loses::Answers, long(shown.clone()), None).0,
         };
         println!("batch {}: {claims} claims, {checks} proofs of owners, {calls} calls: {units} units, {} ms", s.seq, t.elapsed().as_millis());
         assert_eq!(l.observe_vault().unwrap().seq, s.seq + 1);
@@ -1413,6 +1434,9 @@ impl Silent {
 }
 
 impl L1Rpc for Silent {
+    fn stages(&self, program: &Pubkey, payer: &Pubkey) -> Result<Vec<Pubkey>, String> {
+        self.l1.stages(program, payer)
+    }
     fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
         self.l1.owned(program, len)
     }
