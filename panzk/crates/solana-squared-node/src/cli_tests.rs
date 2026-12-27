@@ -592,7 +592,9 @@ fn the_staging_script_runs_commands_of_this_program() {
     let dir = tempfile::tempdir().unwrap();
     let at = std::fs::canonicalize(dir.path()).unwrap();
     let mut seen = std::collections::BTreeSet::new();
-    for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["maker"], vec!["journey"], vec!["sync-manifest"]] {
+    let to = Pubkey::new_from_array([7; 32]).to_string();
+    let deploy = vec!["--vault", "checks", "--playground", "deploy"];
+    for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["maker"], vec!["journey"], vec!["sync-manifest"], deploy.clone(), vec!["--sweep-to", &to, "--erase", "teardown"]] {
         let args = [&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", BIN, "--deploy-dir", at.to_str().unwrap()][..], &sub[..]].concat();
         // What earlier networks left there is named by its address on Solana.
         let there = Pubkey::new_from_array([9; 32]).to_string();
@@ -601,16 +603,27 @@ fn the_staging_script_runs_commands_of_this_program() {
         assert!(ok, "{sub:?}: {said}");
         let named = ["--program-id", "--trampoline-program-id", "--exit-verifier", "--sealer"].map(|f| said.contains(&format!("{f} {there}")));
         assert_eq!(named, [sub == ["--vault", "checks"]; 4], "{said}");
+        // `deploy` is every step, in the order in which one needs the other: the journey before a maker stands, and a gate only when one does.
+        if sub == deploy {
+            let steps: Vec<&str> = said.lines().filter_map(|l| l.split("] == ").nth(1)).filter(|l| !l.contains(": done")).collect();
+            let want = ["release", "network", "program", "bootstrap", "up", "playground", "stage", "journey", "maker", "maker-stands", "playwright", "maker-stands", "stranger"];
+            assert_eq!(steps, want, "{said}");
+            assert!(said.contains("localnet up --dir") && said.contains("--own-playground"), "{said}");
+        }
         for line in said.lines().filter(|l| l.contains(BIN)) {
             // As `printf %q` writes a word: with a backslash before what a shell would read as something else.
             let words: Vec<String> = line.split(BIN).nth(1).unwrap().split_whitespace().map(|w| w.trim_end_matches(')').replace('\\', "")).collect();
+            // The Playground's script only names the program there.
+            if words.is_empty() {
+                continue;
+            }
             if let Err(e) = Cli::try_parse_from(std::iter::once("solana-squared".to_string()).chain(words.clone())) {
                 panic!("the staging script runs `{}`, and this program says: {e}", words.join(" "));
             }
             seen.insert(words[0].clone());
         }
     }
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bootstrap", "explorer", "faucet", "front", "journey", "keygen", "manifest", "node", "onion-gateway", "onion-relay", "seed-demo", "watch"]);
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bootstrap", "explorer", "faucet", "front", "journey", "keygen", "manifest", "node", "onion-gateway", "onion-relay", "seed-demo", "sweep", "watch"]);
 }
 
 /// The staging script runs the watch over the staged network and over the public one with the command of the env file, which is in a file of its owner's and in nothing that the script prints; and
@@ -659,17 +672,27 @@ fn the_staging_script_deploys_where_keygen_says() {
     let [bin, funder, helius, deployed] = ["bin", "funder.json", "helius", "deployed"].map(|f| at.join(f));
     std::fs::create_dir(&bin).unwrap();
     // The key that deploys, as the list of 64 numbers that it is in its file, and the program.
-    let solana = "#!/bin/sh\nwhile [ $# -gt 1 ]; do [ \"$1\" = --program-id ] && id=\"$2\"; shift; done\nprintf '%s %s\\n' \"$(tr -d '[] ' < \"$id\")\" \"$1\" >> \"$DEPLOYED\"\n";
+    // Whatever else it is asked, whether the program is there above all, it does not know. The buffer has to be there, for the next attempt.
+    let solana = "#!/bin/sh\ncase \" $* \" in *\" program deploy \"*) ;; *) exit 1;; esac\n[ -z \"$FAILS\" ] || exit 1\nfor a; do [ \"$was\" = --buffer ] && { [ -s \"$a\" ] || exit 1; }; was=\"$a\"; done\nwhile [ $# -gt 1 ]; do [ \"$1\" = --program-id ] && id=\"$2\"; shift; done\nprintf '%s %s\\n' \"$(tr -d '[] ' < \"$id\")\" \"$1\" >> \"$DEPLOYED\"\n";
     std::fs::write(bin.join("solana"), solana).unwrap();
     std::fs::set_permissions(bin.join("solana"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(&funder, "[]").unwrap();
     std::fs::write(&helius, "a-key").unwrap();
-    let run = || {
+    let buffers = || std::fs::read_dir(at.join("net-trial1/buffers")).map_or(vec![], |d| d.map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect::<Vec<_>>());
+    let with = |more: &[(&str, &Path)]| {
         let args = ["--execute-stage", "--rev", "trial1", "--deploy-dir", at.to_str().unwrap(), "--funder-key", funder.to_str().unwrap(), "--solana-bin-dir", bin.to_str().unwrap(), "program"];
-        stage(&args, &[("HELIUS_API_KEY_FILE", &helius), ("DEPLOYED", &deployed)])
+        stage(&args, &[&[("HELIUS_API_KEY_FILE", helius.as_path()), ("DEPLOYED", deployed.as_path())][..], more].concat())
     };
+    let run = || with(&[]);
+    // An upload that broke off leaves its buffer's key, and the next goes on with the same one: another key would leave the program's rent behind in the first.
+    let (ok, said) = with(&[("FAILS", Path::new("1"))]);
+    let left = buffers();
+    assert!(!ok && said.contains("goes on from there") && left.len() == 4, "{said}");
+    let (ok, _) = with(&[("FAILS", Path::new("1"))]);
+    assert!(!ok && buffers().iter().all(|b| left.contains(b)) && !deployed.exists());
     let (ok, said) = run();
     assert!(ok, "{said}");
+    assert!(buffers().is_empty(), "a program that is up needs no buffer");
     let p = m.custody.as_ref().expect("a network that proofs settle has its custody programs");
     let want = [
         (m.program_id().unwrap(), "program", "vault_node.so"),

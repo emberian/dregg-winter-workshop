@@ -104,6 +104,21 @@ WITH_CREDENTIALS="${SSQ_WITH_CREDENTIALS:-0}"
 UNIFY_PLAY_ALIAS="${SSQ_UNIFY_PLAY_ALIAS:-1}"
 NETWORK_NAME="${SSQ_NETWORK_NAME:-Solana² Devnet}"
 
+# A Playground beside the proof network: a network of the same release that its own committee settles, on a Solana in memory, with the markets, agents, contracts
+# and credentials that a proof network has not. With it `/play` shows that one, and without it the proof network again. Fixed when `stage` starts the front.
+PLAYGROUND="${SSQ_PLAYGROUND:-0}"
+PLAY_BASE_PORT="${SSQ_PLAY_BASE_PORT:-21100}"
+PLAY_LAYERS_SO="${SSQ_PLAY_LAYERS_SO:-}"
+# The certificates that `solana-squared bounty offers` made, for the contracts that pay for a cheaper circuit. Without them the Playground has none.
+PLAY_OFFERS="${SSQ_PLAY_OFFERS:-}"
+PLAY_MEMORY_MAX="${SSQ_PLAY_MEMORY_MAX:-12G}"
+
+# Where the release was unpacked: `deploy` takes the binary and the page from it where they are not in the deployment directory yet.
+BUNDLE_DIR="${SSQ_BUNDLE:-${BUNDLE:-}}"
+# `teardown`: who gets what the keys of the network still have, and whether the release's files go too.
+SWEEP_TO="${SSQ_SWEEP_TO:-}"
+ERASE=0
+
 # GPU VkPipelineCache persistence (commit dd4ce2173: DSIG_VULKAN_CACHE_DIR)
 VK_CACHE_DIR="${DSIG_VULKAN_CACHE_DIR:-}"
 VK_DRIVER_FILES_VAL="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/radeon_icd.x86_64.json}"
@@ -139,6 +154,14 @@ Usage:
 
 Subcommands:
   plan          Preview network, program, bootstrap, up and stage (default).
+  deploy        From nothing to a staged network that passed its gates: files of the release, network,
+                program, bootstrap, up, playground, stage, journey, maker, playwright and stranger. What is
+                done is not done again, so after a break the same command goes on. It never swaps.
+                What follows `--` goes to `bootstrap`.
+  teardown      All of it down again: every staged unit of this release. With `--sweep-to ADDRESS` the
+                keys' SOL goes there; with `--erase` the release's files go too, but never the keys of a
+                network on a public cluster. Run it again after a break.
+  playground    Start `ssqnew-play`, a Playground of this release at --play-base-port (with --playground).
   program       After network, deploy vault_node.so, stake.so, trampoline.so,
                 escape_item.so, dsig_solana_sbf.so (the proofs of private notes, for
                 escape_item.so) and the external last_proof.so at the generated addresses. With
@@ -207,6 +230,11 @@ Options:
   --no-gpu                    Disable GPU proving on prover nodes.
   --credentials               Enable genesis test credential issuer (`--credentials`).
   --no-play-alias             Do not mount unified `/play` alias in `front.toml`.
+  --playground                Keep a Playground: `/play` shows a network of this release that its committee
+                              settles, with markets, agents and contracts. `stage` and `swap` need the same choice.
+  --play-base-port PORT       Base port of that Playground (default: 21100; it takes 100 from there).
+  --sweep-to ADDRESS          With `teardown`: where the lamports of the network's keys go.
+  --erase                     With `teardown`: remove the release's files as well.
 EOF
 }
 
@@ -261,7 +289,7 @@ SUBCMD=""
 EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run|--execute-stage|--confirm-public-cutover|--no-gpu|--credentials|--no-play-alias|--help|--) ;;
+    --dry-run|--execute-stage|--confirm-public-cutover|--no-gpu|--credentials|--no-play-alias|--playground|--erase|--help|--) ;;
     --*) [[ $# -ge 2 && "$2" != --* ]] || die "$1 requires a value" ;;
   esac
   case "$1" in
@@ -292,6 +320,10 @@ while [[ $# -gt 0 ]]; do
     --no-gpu) USE_GPU=0; shift ;;
     --credentials) WITH_CREDENTIALS=1; shift ;;
     --no-play-alias) UNIFY_PLAY_ALIAS=0; shift ;;
+    --playground) PLAYGROUND=1; shift ;;
+    --play-base-port) PLAY_BASE_PORT="$2"; shift 2 ;;
+    --sweep-to) SWEEP_TO="$2"; shift 2 ;;
+    --erase) ERASE=1; shift ;;
     -h|--help|help) usage; exit 0 ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
     -*) die "unknown option: $1 (try --help)" ;;
@@ -327,6 +359,9 @@ PUBLISH="$REPO_ROOT/dreggference/web/ops/network"
 UNITS="$HOME/.config/systemd/user"
 RUNTIME_UNITS="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user"
 BACKUP="$DEPLOY_DIR/swap-$REV.was"
+PLAY_DIR="$DEPLOY_DIR/play-$REV"
+DONE="$NET_DIR/.done"
+if [[ "$PLAYGROUND" == 1 && -z "$PLAY_LAYERS_SO" && -s "$(dirname "$CHECKS_SO")/crossing_counter.so" ]]; then PLAY_LAYERS_SO="$(dirname "$CHECKS_SO")/crossing_counter.so"; fi
 if [[ "$EXECUTE" == 1 && "$SUBCMD" != back ]]; then
   [[ ! -L "$NET_DIR" ]] && python3 -I -c 'import os, sys
 sys.exit(os.path.realpath(sys.argv[1]) == os.path.realpath(sys.argv[2]))' "$NET_DIR" "$DEPLOY_DIR/net-fi" || die "refusing to stage over an active or linked network"
@@ -354,6 +389,12 @@ validate_topology() {
   [[ "$READY_SECONDS" =~ ^[1-9][0-9]*$ && "$SEATS" =~ ^[1-9][0-9]{0,3}$ ]] || die "invalid timeout or seat count"
   [[ "$SLOT_LEN" =~ ^[1-9][0-9]{0,2}$ ]] || die "--slot-len must be 1..999"
   [[ "$PRODUCERS" != *, ]] || die "trailing comma in --producers"
+  [[ "$PLAYGROUND" =~ ^[01]$ ]] || die "SSQ_PLAYGROUND is 0 or 1"
+  if [[ "$PLAYGROUND" == 1 ]]; then
+    [[ "$PLAY_BASE_PORT" =~ ^[1-9][0-9]{3,4}$ ]] && (( PLAY_BASE_PORT + 99 <= 65535 )) || die "--play-base-port must leave 100 ports from it on"
+    (( PLAY_BASE_PORT > BASE_PORT + 99 || PLAY_BASE_PORT + 99 < BASE_PORT )) || die "the Playground's ports overlap the network's"
+    [[ "$UNIFY_PLAY_ALIAS" == 1 ]] || die "--playground and --no-play-alias: /play is one or the other"
+  fi
   if (( (TICKETS & (TICKETS - 1)) != 0 )); then
     die "--tickets must be a power of two (got '$TICKETS')"
   fi
@@ -480,10 +521,30 @@ write_solana_cli_cfg() {
   printf '%s' "$cli_cfg"
 }
 
+# CLI_CFG KEY SO: whether exactly this program is at that key's address, by the funder's authority. What follows the program in its account is empty room.
+program_is_there() {
+  local at funder tmp size
+  tmp="$(dirname "$2")"
+  at="$("$SOLANA_CMD" address -k "$2" 2>/dev/null)" && funder="$("$SOLANA_CMD" address -k "$FUNDER_KEY" 2>/dev/null)" || return 1
+  "$SOLANA_CMD" -C "$1" program show --output json "$at" > "$tmp/show.json" 2>/dev/null || return 1
+  python3 -I -c 'import json, sys
+sys.exit(json.load(open(sys.argv[1])).get("authority") != sys.argv[2])' "$tmp/show.json" "$funder" 2>/dev/null || return 1
+  rm -f -- "$tmp/there.so"
+  "$SOLANA_CMD" -C "$1" program dump "$at" "$tmp/there.so" > /dev/null 2>&1 || return 1
+  size="$(wc -c < "$3")"
+  cmp -s -n "$size" "$3" "$tmp/there.so" && [[ -z "$(tail -c "+$((size + 1))" "$tmp/there.so" | tr -d '\0' | head -c 1)" ]]
+}
+
 deploy_sbf() {
-  local cli_cfg="$1" key_path="$2" so_path="$3" label="$4"
+  local cli_cfg="$1" key_path="$2" so_path="$3" label="$4" buffer rc=0
+  buffer="$NET_DIR/buffers/$(basename "$key_path")"
   if [[ "$EXECUTE" -eq 1 && ! -e "$key_path" ]]; then
     note "$label is another network's too: not deployed. bootstrap refuses to go on without it"
+    return
+  fi
+  if [[ "$EXECUTE" -eq 1 ]] && program_is_there "$cli_cfg" "$key_path" "$so_path"; then
+    rm -f -- "$buffer"
+    note "$label is there already, byte for byte"
     return
   fi
   note "deploying $label: $so_path -> $(basename "$key_path")"
@@ -491,14 +552,15 @@ deploy_sbf() {
     "$SOLANA_CMD" -C "$cli_cfg" -k "$FUNDER_KEY" program deploy \
       --program-id "$key_path" \
       --upgrade-authority "$FUNDER_KEY" \
+      --buffer "$buffer" \
       --with-compute-unit-price 1000 \
       --max-sign-attempts 20 \
-      "$so_path" 2>&1 | sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g'
-    local rc="${PIPESTATUS[0]}"
-    [[ "$rc" -eq 0 ]] || die "$label deploy failed (rc=$rc)"
+      "$so_path" 2>&1 | sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g' || rc=$?
+    [[ "$rc" -eq 0 ]] || die "$label deploy failed (rc=$rc). What was written is in the buffer of $buffer: the same command goes on from there"
+    rm -f -- "$buffer"
   else
-    printf '[dry-run] %s -C %s -k %s program deploy --program-id %s --upgrade-authority %s --with-compute-unit-price 1000 --max-sign-attempts 20 %s\n' \
-      "$SOLANA_CMD" "$cli_cfg" "$FUNDER_KEY" "$key_path" "$FUNDER_KEY" "$so_path"
+    printf '[dry-run] %s -C %s -k %s program deploy --program-id %s --upgrade-authority %s --buffer %s --with-compute-unit-price 1000 --max-sign-attempts 20 %s\n' \
+      "$SOLANA_CMD" "$cli_cfg" "$FUNDER_KEY" "$key_path" "$FUNDER_KEY" "$buffer" "$so_path"
   fi
 }
 
@@ -612,7 +674,24 @@ sequencer = "${seq_url}"
 behind = ${behind_toml}
 EOF
   if [[ -n "$faucet_a_day" ]]; then printf '\n[limits]\nfaucet = %s\n' "$faucet_a_day"; fi
-  if [[ "$UNIFY_PLAY_ALIAS" -eq 1 ]]; then
+  if [[ "$PLAYGROUND" == 1 ]]; then
+    printf '\n# The Playground: a network that its committee settles, on a Solana in memory beside it.\n[[also]]\nat = "/play"\n'
+    if [[ -n "$PLAY_OFFERS" ]]; then printf 'web_root = "%s/web"\n' "$PLAY_DIR"; fi
+    cat <<EOF
+node = "http://127.0.0.1:$((PLAY_BASE_PORT + 2))"
+solana = "http://127.0.0.1:$((PLAY_BASE_PORT + 91))"
+explorer = "http://127.0.0.1:$((PLAY_BASE_PORT + 8))"
+[also.limits]
+# Its Solana is a process beside it: calls cost nothing, and people behind one router share an address.
+solana = 400
+solana_day = 80000
+sockets = 40
+looks = 400
+actions = 120
+all_actions = 300
+faucet = 60
+EOF
+  elif [[ "$UNIFY_PLAY_ALIAS" -eq 1 ]]; then
     cat <<EOF
 
 # Unified proof-settled network mounted at /play as well as /node (retiring the legacy committee-settled playground).
@@ -638,7 +717,7 @@ cmd_program() (
     tmp="$(mktemp -d "$NET_DIR/.deploy.XXXXXXXX")"
     trap 'rm -rf -- "$tmp"' EXIT
     python3 -I - "$NET_DIR" "$tmp" "$VAULT_KIND" <<'PY'
-import json, pathlib, subprocess, sys, tomllib
+import json, os, pathlib, subprocess, sys, tomllib
 net, out = map(pathlib.Path, sys.argv[1:3])
 m = tomllib.loads((net / "network.toml").read_text())
 ids = {"program": bytes.fromhex(m["program_id_hex"]), "trampoline": bytes.fromhex(m["trampoline_program_id_hex"])}
@@ -652,6 +731,10 @@ else:
         ids["escape"] = bytes(m["custody"]["escape_verifier"])
         # escape_item.so asks this one, at the address in the notes' key, whether the proof of a private note is good.
         ids["verifier"] = bytes.fromhex(m["genesis_pool"]["exit_verifier_hex"])
+def public_of(seed):
+    # RFC 8410 Ed25519 PKCS#8 prefix. No key material on argv or stdout.
+    pkcs8 = bytes.fromhex("302e020100300506032b657004220420") + seed
+    return subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"], input=pkcs8)[-32:]
 if len(set(ids.values())) != len(ids):
     sys.exit("the programs need distinct keys")
 for name, expected in ids.items():
@@ -659,12 +742,17 @@ for name, expected in ids.items():
     if not (net / "keys" / (name + ".key")).exists():
         continue
     seed = bytes.fromhex((net / "keys" / (name + ".key")).read_text())
-    # RFC 8410 Ed25519 PKCS#8 prefix. No key material on argv or stdout.
-    pkcs8 = bytes.fromhex("302e020100300506032b657004220420") + seed
-    public = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"], input=pkcs8)
-    if len(seed) != 32 or len(expected) != 32 or public[-32:] != expected:
+    if len(seed) != 32 or len(expected) != 32 or public_of(seed) != expected:
         sys.exit(f"{name}.key differs from network.toml")
     (out / (name + ".json")).write_text(json.dumps(list(seed + expected)))
+    # A program goes up through a buffer that has its whole rent. Under a key that is kept, whoever is broken off goes on with it, and leaves no SOL behind.
+    buffer = net / "buffers" / (name + ".json")
+    if not buffer.exists():
+        buffer.parent.mkdir(mode=0o700, exist_ok=True)
+        seed = os.urandom(32)
+        new = buffer.with_suffix(".new")
+        new.write_text(json.dumps(list(seed + public_of(seed))))
+        new.replace(buffer)
 PY
   fi
   validate_sbf_artifacts
@@ -847,6 +935,10 @@ PY
     printf '[dry-run] set gather_ms = %s on sequencer.toml and producer-*.toml; chmod 600 %s/*.toml; mkdir -p %s/logs\n' "$GATHER_MS" "$NET_DIR" "$NET_DIR"
   fi
 
+  write_public_front
+}
+
+write_public_front() {
   local lc_url seq_url
   lc_url="$(read_manifest_field "$NET_DIR/network.toml" "light_client_url" "http://127.0.0.1:$((BASE_PORT + 2))")"
   seq_url="$(read_manifest_field "$NET_DIR/network.toml" "sequencer_url" "http://127.0.0.1:$((BASE_PORT + 1))")"
@@ -865,10 +957,41 @@ cmd_bootstrap() {
       set +a
       "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
     )
+    [[ " ${EXTRA_ARGS[*]-} " == *" --dry-run "* ]] || is_done bootstrap
   else
     printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' \
       "$NET_DIR" "$(quote_cmd "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})"
   fi
+}
+
+# STEP: written when a step that pays or that a gate stands on has ended well. `deploy` does not do it again.
+is_done() { mkdir -p "$DONE" && touch "$DONE/$1"; }
+was_done() { [[ "$EXECUTE" == 1 && -e "$DONE/$1" ]]; }
+
+# UNIT: whether it is there, running or about to. One of another release under the same name is nobody's to pass over.
+staged_unit_runs() {
+  [[ "$EXECUTE" == 1 ]] || return 1
+  case "$(systemctl --user show -p ActiveState --value "$1")" in active|activating|reloading) ;; *) return 1 ;; esac
+  systemctl --user show -p ExecStart --value "$1" | grep -qF -e "$NET_DIR/" -e "$PLAY_DIR/" \
+    || die "$1 runs for another network: stop that one first, with its own --rev"
+}
+
+# UNIT PROPERTIES AND COMMAND...: start it, unless it runs.
+start_staged() {
+  local unit="$1"
+  shift
+  if staged_unit_runs "$unit"; then note "$unit runs already"; return; fi
+  if [[ "$EXECUTE" == 1 ]]; then systemctl --user reset-failed "$unit" 2>/dev/null || true; fi
+  run_cmd systemd-run --user -q "--unit=$unit" "$@"
+}
+
+# UNITS...: stop those that are there, whether they run or wait to be started again.
+stop_staged() {
+  local unit
+  for unit in "$@"; do
+    if staged_unit_runs "$unit"; then systemctl --user stop "$unit"; fi
+  done
+  systemctl --user reset-failed "$@" 2>/dev/null || true
 }
 
 # Check each service independently. is-active with multiple names succeeds
@@ -888,11 +1011,21 @@ wait_http() {
 import json,sys
 v=json.load(sys.stdin)["ok"]
 if sys.argv[1]=="ready": sys.exit(0 if v.get("ready") is True else 1)
+if sys.argv[1]=="playground": sys.exit(0 if v.get("settledBy")=="committee" and v.get("markets") is True else 1)
 sys.exit(0 if v.get("vault")==sys.argv[1] and v.get("settledBy")=="proof" else 1)' "$expected" <<<"$response"; then
         return
       fi
     fi
     (( SECONDS < deadline )) || die "timeout or wrong network at $url"
+    sleep 1
+  done
+}
+
+# URL: until something there answers, whatever it says.
+wait_answer() {
+  local deadline=$((SECONDS + READY_SECONDS))
+  until curl -sS -o /dev/null --max-time 8 "$1"; do
+    (( SECONDS < deadline )) || die "nothing answers at $1"
     sleep 1
   done
 }
@@ -911,7 +1044,11 @@ check_front() {
   wait_http "http://$2/ready"
   wait_http "http://$3/health"
   wait_http "http://$1/node/network" "$vault"
-  if [[ "$UNIFY_PLAY_ALIAS" == 1 ]]; then wait_http "http://$1/play/node/network" "$vault"; fi
+  if [[ "$PLAYGROUND" == 1 ]]; then
+    wait_http "http://$1/play/node/network" playground
+  elif [[ "$UNIFY_PLAY_ALIAS" == 1 ]]; then
+    wait_http "http://$1/play/node/network" "$vault"
+  fi
 }
 
 # A config discovery error must stop the command, including before a swap.
@@ -936,7 +1073,7 @@ cmd_up() {
     mem="$NODE_MEMORY_MAX"
     [[ "$n" == prover-* ]] && mem="$PROVER_MEMORY_MAX"
     local unit_args=(
-      systemd-run --user -q "--unit=ssqnew-$n"
+      "ssqnew-$n"
       -p "EnvironmentFile=$NET_DIR/node.env"
       -p "MemoryMax=$mem"
       -p "UMask=0077"
@@ -945,7 +1082,7 @@ cmd_up() {
       -p "StandardError=append:$NET_DIR/logs/$n.log"
       "$BIN" node --config "$NET_DIR/$n.toml"
     )
-    run_cmd "${unit_args[@]}"
+    start_staged "${unit_args[@]}"
   done
 
   # Start the 2 seat-vouched dregg-onion HORNET relays (second before first) + local onion-gateway
@@ -955,21 +1092,21 @@ cmd_up() {
   r2_addr="$(read_manifest_field "$NET_DIR/network.toml" "relays.second.addr" "127.0.0.1:$((BASE_PORT + 76 + PROVERS))")"
   door_addr="$(read_manifest_field "$NET_DIR/network.toml" "relays.door.addr" "127.0.0.1:$((BASE_PORT + 77 + PROVERS))")"
 
-  run_cmd systemd-run --user -q --unit=ssqnew-relay-second \
+  start_staged ssqnew-relay-second \
     -p "MemoryMax=1G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "StandardOutput=append:$NET_DIR/logs/relay-second.log" \
     -p "StandardError=append:$NET_DIR/logs/relay-second.log" \
     "$BIN" onion-relay --key-file "$NET_DIR/keys/relay-second.key" \
       --bind-addr "$r2_addr" --next "$door_addr" --ingress-key "$r1_key"
 
-  run_cmd systemd-run --user -q --unit=ssqnew-relay-first \
+  start_staged ssqnew-relay-first \
     -p "MemoryMax=1G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "StandardOutput=append:$NET_DIR/logs/relay-first.log" \
     -p "StandardError=append:$NET_DIR/logs/relay-first.log" \
     "$BIN" onion-relay --key-file "$NET_DIR/keys/relay-first.key" \
       --bind-addr "$r1_addr" --next "$r2_addr"
 
-  run_cmd systemd-run --user -q --unit=ssqnew-onion-gateway \
+  start_staged ssqnew-onion-gateway \
     -p "MemoryMax=1G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "StandardOutput=append:$NET_DIR/logs/onion-gateway.log" \
     -p "StandardError=append:$NET_DIR/logs/onion-gateway.log" \
@@ -1041,7 +1178,7 @@ start_staged_watch() {
     run_cmd systemctl --user daemon-reload
     died=(-p "OnFailure=ssqnew-watch-died.service")
   fi
-  run_cmd systemd-run --user -q --unit=ssqnew-watch ${died[@]+"${died[@]}"} \
+  start_staged ssqnew-watch ${died[@]+"${died[@]}"} \
     -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=2G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "Restart=always" -p "RestartSec=5" -p "StartLimitIntervalSec=0" \
     -p "StandardOutput=append:$NET_DIR/logs/watch.log" \
@@ -1066,10 +1203,7 @@ cmd_down() {
   for n in "${node_names[@]}"; do units+=("ssqnew-$n"); done
   units+=(ssqnew-onion-gateway ssqnew-relay-first ssqnew-relay-second)
   if [[ "$EXECUTE" -eq 1 ]]; then
-    for unit in "${units[@]}"; do
-      if systemctl --user is-active --quiet "$unit"; then systemctl --user stop "$unit"; fi
-    done
-    systemctl --user reset-failed "${units[@]}" 2>/dev/null || true
+    stop_staged "${units[@]}"
   else
     printf '[dry-run] %s\n' "$(quote_cmd systemctl --user stop "${units[@]}")"
   fi
@@ -1094,12 +1228,23 @@ cmd_stage() {
   render_front_toml "$STAGE_BIND_ADDR" "$web_root" "$lc_url" "http://$STAGE_FAUCET_ADDR" "http://$STAGE_EXPLORER_ADDR" "$seq_url" "$STAGE_FAUCET_A_DAY" \
     | write_file_or_preview "$NET_DIR/front-stage.toml" 644
 
+  # The public front is this choice of /play too, and the gate's stamp holds both files.
+  write_public_front
+
   if [[ "$EXECUTE" == 1 ]]; then
-    rm -f -- "$NET_DIR/.stage-id" "$NET_DIR/.playwright-ok"
     identity="$(gate_identity "$web")"
+    if staged_unit_runs ssqnew-front && staged_unit_runs ssqnew-faucet && staged_unit_runs ssqnew-explorer \
+      && printf '%s\n' "$identity" | cmp -s - "$NET_DIR/.stage-id"; then
+      check_front "$STAGE_BIND_ADDR" "$STAGE_FAUCET_ADDR" "$STAGE_EXPLORER_ADDR"
+      note "this release is staged already at http://$STAGE_BIND_ADDR"
+      return
+    fi
+    # Whatever a gate said was of another front, page or binary.
+    rm -f -- "$NET_DIR/.stage-id" "$NET_DIR/.playwright-ok" "$DONE/stranger"
+    stop_staged ssqnew-front ssqnew-explorer ssqnew-faucet
   fi
 
-  run_cmd systemd-run --user -q --unit=ssqnew-faucet \
+  start_staged ssqnew-faucet \
     -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=2G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "StandardOutput=append:$NET_DIR/logs/faucet.log" \
     -p "StandardError=append:$NET_DIR/logs/faucet.log" \
@@ -1107,14 +1252,14 @@ cmd_stage() {
       --ledger "$NET_DIR/faucet-paid.txt" --bind-addr "$STAGE_FAUCET_ADDR" \
       --here 20000000 --above 3000000 --daily 50
 
-  run_cmd systemd-run --user -q --unit=ssqnew-explorer \
+  start_staged ssqnew-explorer \
     -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=2G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "StandardOutput=append:$NET_DIR/logs/explorer.log" \
     -p "StandardError=append:$NET_DIR/logs/explorer.log" \
     "$BIN" explorer --network "$NET_DIR/network.toml" --data "$NET_DIR/explorer" \
       --bind-addr "$STAGE_EXPLORER_ADDR"
 
-  run_cmd systemd-run --user -q --unit=ssqnew-front \
+  start_staged ssqnew-front \
     -p "Environment=$FRONT_ENV" -p "MemoryMax=2G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "StandardOutput=append:$NET_DIR/logs/front.log" \
     -p "StandardError=append:$NET_DIR/logs/front.log" \
@@ -1130,12 +1275,9 @@ cmd_stage() {
 }
 
 cmd_unstage() {
-  local units=(ssqnew-front ssqnew-explorer ssqnew-faucet)
+  local units=(ssqnew-front ssqnew-explorer ssqnew-faucet ssqnew-play)
   if [[ "$EXECUTE" -eq 1 ]]; then
-    for unit in "${units[@]}"; do
-      if systemctl --user is-active --quiet "$unit"; then systemctl --user stop "$unit"; fi
-    done
-    systemctl --user reset-failed "${units[@]}" 2>/dev/null || true
+    stop_staged "${units[@]}"
   else
     printf '[dry-run] %s\n' "$(quote_cmd systemctl --user stop "${units[@]}")"
   fi
@@ -1185,7 +1327,7 @@ maker_command() {
 cmd_maker() {
   local maker_args=()
   maker_command "$NET_DIR"
-  run_cmd systemd-run --user -q --unit=ssqnew-maker \
+  start_staged ssqnew-maker \
     -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=4G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "Restart=on-failure" -p "RestartSec=30" -p "StartLimitIntervalSec=0" \
     -p "StandardOutput=append:$NET_DIR/logs/maker.log" \
@@ -1203,9 +1345,96 @@ cmd_journey() {
       set +a
       "${args[@]}"
     )
+    is_done journey
   else
     printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${args[@]}")"
   fi
+}
+
+# The state of the maker's order, as `seed-demo --keep` wrote it down: whether it waits in the window now, for a visitor to meet.
+maker_rests() {
+  curl -fsS --max-time 20 "http://$STAGE_BIND_ADDR/node/state" 2>/dev/null | python3 -I -c 'import json, sys
+order = json.load(open(sys.argv[1])).get("order") or {}
+window = json.load(sys.stdin)["ok"]["window"]
+sys.exit(not any(o["intent"] == order.get("intent") and o.get("shut") is None for o in window))' "$NET_DIR/demo-maker.json" 2>/dev/null
+}
+
+# A browser gate needs an order to cross, and the gate before it may just have taken that one.
+wait_for_maker() {
+  [[ "$EXECUTE" == 1 ]] || return 0
+  local deadline=$((SECONDS + READY_SECONDS))
+  until maker_rests; do
+    staged_unit_runs ssqnew-maker && [[ "$(systemctl --user show -p NRestarts --value ssqnew-maker)" -lt 3 ]] || die "the maker does not stay up: see $NET_DIR/logs/maker.log"
+    (( SECONDS < deadline )) || die "the maker has no order standing after $READY_SECONDS s: see $NET_DIR/logs/maker.log"
+    sleep 2
+  done
+}
+
+# The Playground's Solana ends with its processes, so each start is a new network in a directory of its own; the last three are kept. systemd stops all of
+# them with this script, and starts it again when it ends.
+render_playground() {
+  cat <<EOF
+#!/usr/bin/env bash
+# Written by scripts/stage-helius-devnet.sh for release $REV.
+set -euo pipefail
+cd "$PLAY_DIR"
+B=$(printf '%q' "$BIN")
+D="$PLAY_DIR/nets/\$(date -u +%m%d-%H%M%S)"
+trap 'if [[ -d "\$D" ]]; then "\$B" localnet down --dir "\$D" > /dev/null || true; fi' EXIT
+trap 'exit 0' TERM INT
+mkdir -p nets
+find nets -mindepth 1 -maxdepth 1 -type d -name '[01]*' | LC_ALL=C sort | head -n -2 | while read -r old; do rm -r -- "\$old"; done
+export RAYON_NUM_THREADS=4 DSIG_THREADS=4 SSQ_FLOOR_DIR="$FLOOR_DIR" SSQ_L1_DIR="$L1_DIR"
+"\$B" localnet up --dir "\$D" --base-port $PLAY_BASE_PORT --provers 1 --name Playground --program "$CHECKS_SO"${PLAY_LAYERS_SO:+ --layers "$PLAY_LAYERS_SO"} --demo --demo-cohort &
+wait \$!
+ln -sfn "\$D" current
+# Wallets elsewhere ask this Solana by way of the site: this passes on the calls that a wallet needs.
+"\$B" faucet --network "\$D/network.toml" --key-file "\$D/keys/payer.key" --ledger "\$D/paid.txt" --bind-addr 127.0.0.1:$((PLAY_BASE_PORT + 91)) --here 150000000 --daily 5000 > "\$D/logs/wallets.log" 2>&1 &
+EOF
+  if [[ -n "$PLAY_OFFERS" ]]; then
+    printf '"$B" seed-demo --dir "$D" --payer-key "$D/keys/payer.key" --no-agent --seed-flow-maker false --offers "%s" --artifacts "%s" > "$D/logs/contracts.log" 2>&1 &\n' "$PLAY_OFFERS" "$FLOOR_DIR"
+  fi
+  cat <<'EOF'
+# One slow answer is no failure: what is wrong for five minutes begins a new network.
+bad=0
+while (( bad < 10 )); do
+  if "$B" localnet status --dir "$D" > status.txt 2>&1; then bad=0; else bad=$((bad + 1)); echo "$(date -u +%FT%TZ) $bad: $(tail -n 1 status.txt | cut -c1-300)"; fi
+  sleep 30 & wait $!
+done
+exit 1
+EOF
+}
+
+# WEB: what the Playground needs on disk. Its page is the release's, with the contracts beside it where there are some.
+prepare_playground() {
+  local web_root="$DEPLOY_DIR/web/$1"
+  if [[ "$EXECUTE" == 1 ]]; then
+    [[ -x "$BIN" && -s "$CHECKS_SO" ]] || die "the Playground needs $BIN and $CHECKS_SO"
+    [[ -z "$PLAY_LAYERS_SO" || -s "$PLAY_LAYERS_SO" ]] || die "missing program $PLAY_LAYERS_SO"
+    [[ -z "$PLAY_OFFERS" || -s "$PLAY_OFFERS/offers.json" ]] || die "no offers.json in $PLAY_OFFERS: \`solana-squared bounty offers\` makes it"
+    mkdir -p "$PLAY_DIR"
+    if [[ -n "$PLAY_OFFERS" && ! -e "$PLAY_DIR/web/contracts/offers.json" ]]; then
+      rm -rf -- "$PLAY_DIR/web" "$PLAY_DIR/web.new"
+      cp -r -- "$web_root" "$PLAY_DIR/web.new"
+      mkdir -p "$PLAY_DIR/web.new/contracts"
+      cp -- "$PLAY_OFFERS"/* "$PLAY_DIR/web.new/contracts/"
+      mv -T -- "$PLAY_DIR/web.new" "$PLAY_DIR/web"
+    fi
+  fi
+  render_playground | write_file_or_preview "$PLAY_DIR/run.sh" 755
+}
+
+cmd_playground() {
+  [[ "$PLAYGROUND" == 1 ]] || die "a Playground of this release's own wants --playground (or SSQ_PLAYGROUND=1)"
+  validate_topology
+  prepare_playground "${WEB_TAG:-$REV}"
+  start_staged ssqnew-play \
+    -p "MemoryMax=$PLAY_MEMORY_MAX" -p "CPUWeight=50" -p "UMask=0077" -p "NoNewPrivileges=true" \
+    -p "Restart=always" -p "RestartSec=20" -p "TimeoutStopSec=60" -p "StartLimitIntervalSec=0" -p "LimitNOFILE=65536" \
+    -p "StandardOutput=append:$PLAY_DIR/play.log" \
+    -p "StandardError=append:$PLAY_DIR/play.log" \
+    /usr/bin/env bash "$PLAY_DIR/run.sh"
+  if [[ "$EXECUTE" == 1 ]]; then wait_http "http://127.0.0.1:$((PLAY_BASE_PORT + 2))/network" playground; fi
 }
 
 gate_identity() {
@@ -1244,7 +1473,7 @@ cmd_playwright() {
     rm -f -- "$stamp"
     [[ -n "$WEB_TAG" ]] || die "playwright requires --web"
     check_gate_tools
-    [[ "$UNIFY_PLAY_ALIAS" == 1 ]] || die "release gate requires unified /play/node"
+    [[ "$UNIFY_PLAY_ALIAS" == 1 ]] || die "release gate requires /play/node"
     identity="$(gate_identity "$WEB_TAG")"
     printf '%s\n' "$identity" | cmp -s - "$NET_DIR/.stage-id" || die "restart stage with the selected release"
     check_front "$STAGE_BIND_ADDR" "$STAGE_FAUCET_ADDR" "$STAGE_EXPLORER_ADDR"
@@ -1252,6 +1481,7 @@ cmd_playwright() {
   fi
   (( ${#EXTRA_ARGS[@]} == 0 )) || die "release gate does not accept forwarded arguments"
   local pw_args=("$NODE_BIN" "$script" --stage-url "$stage_url" --node-url "$stage_url/node" --onion-url "$onion_url")
+  if [[ "$PLAYGROUND" == 1 ]]; then pw_args+=(--own-playground); fi
   if [[ -n "$PLAYWRIGHT_SHOTS" ]]; then pw_args+=(--shots "$PLAYWRIGHT_SHOTS"); fi
   if [[ "$EXECUTE" == 1 ]]; then
     NODE_PATH="$PLAYWRIGHT_NODE_MODULES" "${pw_args[@]}"
@@ -1275,6 +1505,7 @@ cmd_stranger() {
     check_gate_tools
     [[ -r "$script" ]] || die "missing incognito stranger Playwright script: $script"
     NODE_PATH="$PLAYWRIGHT_NODE_MODULES" STAGE_URL="$stage_url" "${sw_args[@]}"
+    is_done stranger
     note "Incognito zero-extension stranger journey passed against $stage_url"
   else
     printf '[dry-run] NODE_PATH=%s STAGE_URL=%s %s\n' \
@@ -1369,6 +1600,30 @@ install_public_units() {
   if somebody_is_told; then
     render_watch_died_unit "$DEPLOY_DIR/bin/current/solana-squared" "$net/logs/watch.log" "${watch_args[@]}" \
       | write_file_or_preview "$UNITS/solana2-watch-died.service" 644
+  fi
+  if [[ "$PLAYGROUND" == 1 ]]; then
+    cat <<EOF | write_file_or_preview "$UNITS/solana2-play.service" 644
+[Unit]
+Description=Solana² Playground: a network with every part of the ledger, on a Solana runtime beside it
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/env bash ${PLAY_DIR}/run.sh
+Restart=always
+RestartSec=20
+TimeoutStopSec=60
+LimitNOFILE=65536
+MemoryMax=${PLAY_MEMORY_MAX}
+CPUWeight=50
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=append:${PLAY_DIR}/play.log
+StandardError=append:${PLAY_DIR}/play.log
+
+[Install]
+WantedBy=default.target
+EOF
   fi
   printf '[Service]\nMemoryMax=%s\n' "$PROVER_MEMORY_MAX" \
     | write_file_or_preview "$UNITS/solana2@prover-0.service.d/memory.conf" 644
@@ -1599,8 +1854,9 @@ restore_release() {
           file="${unit#solana2@}"
           wait_http "http://$(read_manifest_field "$DEPLOY_DIR/net-fi/${file%.service}.toml" bind_addr "")/ready" ready ;;
         solana2-front.service) wait_http "http://$PUBLIC_BIND_ADDR/node/network" ;;
-        solana2-faucet.service) wait_http "http://$PUBLIC_FAUCET_ADDR/ready" ;;
-        solana2-explorer.service) wait_http "http://$PUBLIC_EXPLORER_ADDR/health" ;;
+        # What ran before may be older than these two paths, and then it says 404 there: it answers, which is all that is asked.
+        solana2-faucet.service) wait_answer "http://$PUBLIC_FAUCET_ADDR/ready" ;;
+        solana2-explorer.service) wait_answer "http://$PUBLIC_EXPLORER_ADDR/health" ;;
       esac
     done
     require_active "${restore[@]}"
@@ -1624,6 +1880,7 @@ cmd_swap() {
     new_units+=("solana2@$n")
   done
   new_units+=(solana2-relay-second solana2-relay-first solana2-faucet solana2-explorer solana2-front)
+  if [[ "$PLAYGROUND" == 1 ]]; then new_units+=(solana2-play); fi
 
   local r1_addr r1_key r2_addr door_addr
   r1_addr="$(read_manifest_field "$NET_DIR/network.toml" "relays.first.addr" "127.0.0.1:$((BASE_PORT + 75 + PROVERS))")"
@@ -1636,7 +1893,7 @@ cmd_swap() {
     note "  1. Verify $DEPLOY_DIR/web/$web/index.html, $NET_DIR/.playwright-ok, and prepare public manifests"
     note "  2. Stop staged ssqnew-* units (down + unstage)"
     note "  3. Save links, manifests, unit files and all active services into $DEPLOY_DIR/swap-$REV.was"
-    note "  4. Stop active live solana2@*, solana2-{faucet,explorer,front,relay-first,relay-second}, AND retire legacy committee-settled solana2-play.service"
+    note "  4. Stop active live solana2@*, solana2-{faucet,explorer,front,relay-first,relay-second}, AND $(if [[ "$PLAYGROUND" == 1 ]]; then echo "put this release's Playground in the place of the old solana2-play.service"; else echo "retire legacy committee-settled solana2-play.service"; fi)"
     note "  5. Set aside every solana2* unit file, drop-in and boot link of the release that ran, and write this release's: nodes, front, faucet, explorer, relays, prover MemoryMax=$PROVER_MEMORY_MAX"
     note "  6. Flip symlinks: net-fi -> $NET_DIR, bin/current -> $BIN_TAG, bin/door -> current, web/current -> $web"
     note "  7. Start unified proof-settled units, and have them (and no unit of the release before) start with the machine: ${new_units[*]}, and then solana2-maker and solana2-watch"
@@ -1649,9 +1906,16 @@ cmd_swap() {
   [[ -s "$DEPLOY_DIR/web/$web/index.html" ]] || die "missing built web app: $DEPLOY_DIR/web/$web/index.html"
   # A rollback directory that was used is kept under another name, and the release may be tried again.
   if [[ -f "$BACKUP/restored" ]]; then mv -T -- "$BACKUP" "$BACKUP.$(date -u +%Y%m%dT%H%M%SZ)"; fi
-  [[ ! -e "$BACKUP" ]] || die "rollback directory exists: $BACKUP"
+  # Without `ready` in it the swap that made it ended before it changed anything.
+  if [[ -d "$BACKUP" && ! -e "$BACKUP/ready" ]]; then mv -T -- "$BACKUP" "$BACKUP.unused.$(date -u +%Y%m%dT%H%M%SZ)"; fi
+  [[ ! -e "$BACKUP" ]] || die "a swap of this release stands, or was broken off: \`back\` puts back what $BACKUP has"
   [[ "$BIN" -ef "$DEPLOY_DIR/bin/$BIN_TAG/solana-squared" ]] || die "public binary differs from staged binary"
   gate_identity "$web" | cmp -s - "$NET_DIR/.playwright-ok" || die "missing or stale gate for $web"
+  if grep -q '^solana = ' "$NET_DIR/front.toml"; then
+    [[ "$PLAYGROUND" == 1 && -s "$PLAY_DIR/run.sh" ]] || die "this release was staged with a Playground of its own: swap with --playground, or stage it again without"
+  else
+    [[ "$PLAYGROUND" == 0 ]] || die "this release was staged without a Playground of its own: stage it again with --playground"
+  fi
   mkdir -m 700 "$BACKUP"
   mkdir "$BACKUP/next"
   prepare_manifest "$BACKUP/next"
@@ -1702,8 +1966,164 @@ cmd_back() {
     return
   fi
   [[ "$CONFIRM_PUBLIC_CUTOVER" == 1 ]] || die "back requires --confirm-public-cutover"
-  [[ -L "$DEPLOY_DIR/net-fi" && "$DEPLOY_DIR/net-fi" -ef "$NET_DIR" ]] || die "revision is not current"
+  # A swap, or a way back, that was broken off before the links were changed has stopped services all the same.
+  [[ -L "$DEPLOY_DIR/net-fi" ]] && { [[ "$DEPLOY_DIR/net-fi" -ef "$NET_DIR" ]] || [[ -f "$BACKUP/ready" && "$(readlink "$DEPLOY_DIR/net-fi")" == "$(cat "$BACKUP/net-fi")" ]]; } || die "revision is not current"
   restore_release
+}
+
+# The binary and the page of the release, from where it was unpacked to where the units name them.
+install_release() {
+  local web="${WEB_TAG:-$REV}" bin_dir="$DEPLOY_DIR/bin/$BIN_TAG" tmp
+  if [[ "$EXECUTE" == 0 ]]; then note "would take $bin_dir and $DEPLOY_DIR/web/$web from ${BUNDLE_DIR:-<SSQ_BUNDLE>}, where they are not there"; return; fi
+  if [[ ! -x "$BIN" || ! -s "$DEPLOY_DIR/web/$web/index.html" ]]; then
+    [[ -d "$BUNDLE_DIR" ]] || die "no $BIN or no page $DEPLOY_DIR/web/$web, and SSQ_BUNDLE names no unpacked release to take them from"
+    (cd "$BUNDLE_DIR" && sha256sum -c --quiet SHA256SUMS) || die "$BUNDLE_DIR is not whole"
+  fi
+  if [[ ! -x "$BIN" ]]; then
+    [[ "$BIN" == "$bin_dir/solana-squared" ]] || die "no program at $BIN"
+    mkdir -p "$bin_dir"
+    cp -- "$BUNDLE_DIR/bin/solana-squared" "$bin_dir/solana-squared.new"
+    mv -T -- "$bin_dir/solana-squared.new" "$bin_dir/solana-squared"
+  fi
+  if [[ ! -s "$DEPLOY_DIR/web/$web/index.html" ]]; then
+    mkdir -p "$DEPLOY_DIR/web"
+    tmp="$DEPLOY_DIR/web/.$web.new"
+    rm -rf -- "$tmp"
+    cp -r -- "$BUNDLE_DIR/web" "$tmp"
+    mv -T -- "$tmp" "$DEPLOY_DIR/web/$web"
+  fi
+}
+
+alone_here() {
+  mkdir -p "$DEPLOY_DIR"
+  exec 9> "$DEPLOY_DIR/.stage-$REV.lock"
+  flock -n 9 || die "another deploy or teardown of $REV runs"
+}
+
+# NAME COMMAND...: a step of `deploy`, by name and time, so that whoever reads the log sees where it was broken off.
+step() {
+  local name="$1" began=$SECONDS
+  shift
+  note "== $name"
+  # The step's own children do not hold the lock when this ends.
+  "$@" 9>&-
+  note "== $name: done in $((SECONDS - began)) s"
+}
+
+cmd_deploy() {
+  local for_bootstrap=(${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
+  EXTRA_ARGS=()
+  WEB_TAG="${WEB_TAG:-$REV}"
+  validate_topology
+  if [[ "$EXECUTE" == 1 ]]; then
+    alone_here
+    # What the end needs is asked for at the beginning, and not when the network has been paid for.
+    check_gate_tools
+    [[ -r "$FUNDER_KEY" ]] || die "no funder key at $FUNDER_KEY"
+  fi
+  step release install_release
+  if [[ "$EXECUTE" == 1 && -e "$NET_DIR" && ! ( -s "$NET_DIR/node.env" && -s "$NET_DIR/front.toml" ) ]]; then
+    # Its keys were broken off while they were made. Nobody has paid them anything: `program` and `bootstrap` ask for node.env.
+    note "$NET_DIR is half a network, which nothing was paid to: set aside"
+    mv -T -- "$NET_DIR" "$NET_DIR.unfinished.$(date -u +%Y%m%dT%H%M%SZ)"
+  fi
+  if [[ "$EXECUTE" == 1 && -e "$NET_DIR" ]]; then note "== network: $NET_DIR is there"; else step network cmd_network; fi
+  if was_done bootstrap; then
+    note "== program, bootstrap: done before"
+  else
+    step program cmd_program
+    EXTRA_ARGS=(${for_bootstrap[@]+"${for_bootstrap[@]}"})
+    step bootstrap cmd_bootstrap
+    EXTRA_ARGS=()
+  fi
+  step up cmd_up
+  if [[ "$PLAYGROUND" == 1 ]]; then step playground cmd_playground; fi
+  step stage cmd_stage
+  # Before the maker stands: the journey's two orders are each other's, and a third would be summed with them.
+  if was_done journey; then note "== journey: done before"; else step journey cmd_journey; fi
+  step maker cmd_maker
+  if [[ "$EXECUTE" == 1 ]] && cmp -s "$NET_DIR/.stage-id" "$NET_DIR/.playwright-ok"; then
+    note "== playwright: this release passed before"
+  else
+    step maker-stands wait_for_maker
+    step playwright cmd_playwright
+  fi
+  if was_done stranger; then
+    note "== stranger: done before"
+  else
+    step maker-stands wait_for_maker
+    step stranger cmd_stranger
+  fi
+  note "staged and through its gates: $NET_DIR at http://$STAGE_BIND_ADDR. The public site is as it was. \`swap\` changes it, and \`teardown\` takes this away"
+}
+
+# Whether the network's Solana is a validator of this machine, whose SOL is nobody's.
+on_own_validator() { [[ "$L1_RPC_NODES" =~ ^http://127\.0\.0\.1:[0-9]+/?$ ]]; }
+
+cmd_teardown() {
+  (( ${#EXTRA_ARGS[@]} == 0 )) || die "teardown takes --sweep-to and --erase alone"
+  local kept="$DEPLOY_DIR/ended-$REV"
+  if [[ "$EXECUTE" == 1 ]]; then
+    alone_here
+    # `net-fi` was looked at above. A swap that was taken back leaves these files to `teardown`; one that stands is the public site.
+    [[ ! -f "$BACKUP/ready" ]] || die "$BACKUP is the way back from a swap of this release: \`back\` first"
+  fi
+  if [[ "$EXECUTE" == 0 || -s "$NET_DIR/network.toml" ]]; then
+    step unstage cmd_unstage
+    step down cmd_down
+    if [[ -r "$NET_DIR/node.env" ]]; then load_node_env; fi
+    if [[ "$EXECUTE" == 0 || -r "$NET_DIR/node.env" ]]; then step sweep sweep_keys; fi
+  elif [[ -e "$NET_DIR" ]]; then
+    note "$NET_DIR has no manifest, so nothing of it ever ran"
+  fi
+  if [[ "$ERASE" == 0 ]]; then note "stopped. The files stay: $NET_DIR"; return; fi
+  if [[ "$EXECUTE" == 0 ]]; then note "would remove bin/$BIN_TAG, web/${WEB_TAG:-$REV}, play-$REV and net-$REV under $DEPLOY_DIR, and keep the keys of a network on a public cluster in $kept"; return; fi
+  if [[ -d "$NET_DIR" ]] && ! on_own_validator && [[ ! -e "$kept" ]]; then
+    # A vault that still holds something is wound out by these keys, and rent of programs and circuits comes back to them.
+    rm -rf -- "$kept.new"
+    mkdir -m 700 "$kept.new"
+    cp -rp -- "$NET_DIR/keys" "$NET_DIR/network.toml" "$NET_DIR/node.env" "$kept.new/"
+    if [[ -d "$NET_DIR/buffers" ]]; then cp -rp -- "$NET_DIR/buffers" "$kept.new/"; fi
+    mv -T -- "$kept.new" "$kept"
+    note "the keys and the manifest are kept in $kept"
+  fi
+  local path
+  for path in "$PLAY_DIR" "$DEPLOY_DIR/bin/$BIN_TAG" "$DEPLOY_DIR/web/${WEB_TAG:-$REV}" "$NET_DIR"; do
+    if [[ -L "$path" ]] || { [[ "$path" != "$NET_DIR" ]] && release_link_names "$path"; }; then note "$path is in use by the public site: left"; continue; fi
+    rm -rf -- "$path"
+  done
+  # What `deploy` set aside. Where `program` was in one after all, a buffer's key is there, and its programs' keys are worth their rent.
+  for path in "$NET_DIR".unfinished.*; do
+    if [[ -d "$path/buffers" ]]; then note "$path has keys of programs: left"; elif [[ -d "$path" ]]; then rm -rf -- "$path"; fi
+  done
+  rm -f -- "$DEPLOY_DIR/node-$REV.env" "$RUNTIME_UNITS/ssqnew-watch-died.service"
+  systemctl --user daemon-reload
+  note "gone: the staged units and the files of $REV"
+}
+
+# PATH: whether one of the public site's links leads there.
+release_link_names() {
+  local link
+  for link in bin/current bin/door web/current; do
+    if [[ -e "$DEPLOY_DIR/$link" && "$DEPLOY_DIR/$link" -ef "$1" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# What the keys have is said in any case. It is sent where somebody named an address, and then `sweep` itself refuses while the vault owes anybody or a node answers.
+sweep_keys() {
+  local to="${SWEEP_TO:-}" args
+  if [[ -z "$to" ]]; then
+    if [[ "$EXECUTE" == 0 ]]; then note "would say what the keys of $NET_DIR have; --sweep-to ADDRESS sends it there"; return; fi
+    to="$("$SOLANA_CMD" address -k "$FUNDER_KEY")"
+  fi
+  args=("$BIN" sweep --dir "$NET_DIR" --to "$to")
+  if [[ -n "$SWEEP_TO" ]]; then args+=(--execute); fi
+  if [[ -n "$SWEEP_TO" ]] && on_own_validator; then args+=(--although-the-vault-owes); fi
+  if [[ "$EXECUTE" == 0 ]]; then printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${args[@]}")"; return; fi
+  if "${args[@]}"; then return; fi
+  [[ -z "$SWEEP_TO" ]] || die "the keys' SOL was not all sent: nothing was erased"
+  note "what the keys have could not be read"
 }
 
 cmd_status() {
@@ -1723,6 +2143,9 @@ cmd_status() {
 
 case "$SUBCMD" in
   plan) WEB_TAG="${WEB_TAG:-$REV}"; cmd_network; cmd_program; cmd_bootstrap; cmd_up; cmd_stage ;;
+  deploy)     cmd_deploy ;;
+  teardown)   cmd_teardown ;;
+  playground) cmd_playground ;;
   program)    cmd_program ;;
   network)    cmd_network ;;
   bootstrap)  cmd_bootstrap ;;

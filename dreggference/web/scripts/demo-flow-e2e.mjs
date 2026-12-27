@@ -51,6 +51,8 @@ const arg = name => {
 const LOCALNET = hasFlag("--localnet");
 const ALLOW_NO_RELAYS = hasFlag("--allow-no-relays");
 const SKIP_ENVELOPE = hasFlag("--skip-sealed-envelope");
+// The staged front shows a Playground beside the proof network, and not the proof network twice.
+const OWN_PLAYGROUND = hasFlag("--own-playground");
 const BIN = arg("--bin") ?? process.env.SOLANA_SQUARED_BIN;
 const PROGRAM = arg("--program") ?? process.env.VAULT_NODE_SO ?? join(repoRoot, "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so");
 const DIST = arg("--dist") ?? join(webRoot, "dist");
@@ -141,10 +143,17 @@ async function verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl }) {
   // Verify unified /play/node parity if staged front mounts /play
   if (!LOCALNET && stageUrl && nodeUrl === `${stageUrl}/node`) {
     const playNet = await fetchJson(stageUrl + "/play/node/network");
-    assert.equal(playNet.settledBy, "proof");
-    assert.equal(playNet.vault, net.vault, "different Playground vault");
-    assert.equal(playNet.anchor, net.anchor, "different Playground committee");
-    step("unified /play/node parity verified");
+    if (OWN_PLAYGROUND) {
+      assert.equal(playNet.settledBy, "committee", "the Playground is a network that its committee settles");
+      assert.notEqual(playNet.vault, net.vault, "the Playground is the proof network again");
+      for (const part of ["markets", "contracts", "credentials"]) assert.equal(playNet[part], true, "the Playground has no " + part);
+      step("a Playground of its own at /play/node");
+    } else {
+      assert.equal(playNet.settledBy, "proof");
+      assert.equal(playNet.vault, net.vault, "different Playground vault");
+      assert.equal(playNet.anchor, net.anchor, "different Playground committee");
+      step("unified /play/node parity verified");
+    }
   }
 
   const status = await fetchJson(`${nodeUrl}/status`);
