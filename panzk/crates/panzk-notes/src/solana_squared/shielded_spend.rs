@@ -284,3 +284,20 @@ impl Spending {
         Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof })
     }
 }
+
+/// The recursive receiver builds the same pinned plan as Spending::prove_machine.
+/// Keep the shipped instance in Dsig.Crypto.UniformMachineSpend tied to that
+/// choice even if a new layout or a different candidate starts fitting first.
+#[test]
+fn machine_spend_uses_the_three_word_bridge_row() {
+    use dsig_binfield::{BinTarget, pcs::OpeningEncoding};
+    let shape = dsig_slab::slab_circuit::machine::shape(spend_circuit(), 32).unwrap();
+    let p = &shape.params;
+    assert_eq!(p.target, BinTarget::Common128);
+    assert_eq!(p.encoding, OpeningEncoding::CanopyPaths);
+    assert_eq!((p.bit_vars, p.log_inv_rate, p.final_vars, p.pow_bits, p.queries), (21, 5, 7, 20, 45));
+    assert_eq!(p.fold_schedule, [6, 2]);
+    // In code order the low six bits are the row. The bank occupies rows 0 and 1.
+    assert_eq!(shape.bank.len(), 573);
+    assert_eq!(shape.bank.iter().map(|i| i & 63).max(), Some(1));
+}

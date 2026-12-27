@@ -4,7 +4,7 @@
 use dsig_binfield::pcs::{self, BinCommitment, BinProverState, BoundStatement, FiberWire};
 use dsig_binfield::pcs::uniform::{UniformError, UniformPlan, UniformShiftSolver};
 use dsig_binfield::pcs_plan::Destination;
-use dsig_binfield::{BinExt, BinTarget, BinTranscript, BinZkProfile, ChallengeField, GF2_64};
+use dsig_binfield::{BinExt, BinExt192, BinTarget, BinTranscript, BinZkProfile, ChallengeField, GF2_64};
 use dsig_field::rng::XofRng;
 
 use crate::claim_batch::{
@@ -19,14 +19,12 @@ use crate::zk::{LABEL_RUN, bind_uniform_statement, cop_mask_slots, fold_bank_que
 const LABEL_STATEMENT: &[u8] = b"dsig-spine/zk/statement";
 const LABEL_ROOTS: &[u8] = b"dsig-spine/zk/roots";
 
-fn rand_ext(rng: &mut XofRng) -> BinExt {
-    BinExt::from_words(&[
-        GF2_64(rng.next_u64()),
-        GF2_64(rng.next_u64()),
-        GF2_64(rng.next_u64()),
-        GF2_64(rng.next_u64()),
-        GF2_64(rng.next_u64()),
-    ])
+fn rand_ext<E: ChallengeField>(rng: &mut XofRng) -> E {
+    let mut x = E::ZERO;
+    for w in x.words_mut() {
+        *w = GF2_64(rng.next_u64());
+    }
+    x
 }
 
 fn commit_coset(plan: &UniformPlan, table: &[u64]) -> (BinCommitment, BinProverState) {
@@ -63,16 +61,16 @@ fn toy_word_and_wiring() -> (WordSystem, [u64; 5], [u64; 5]) {
 /// Runs two distinct valid witnesses through the real `ZkSlabProver` coprocessors,
 /// `prove_claim_batch_hidden`, `fold_bank_queries`, and `UniformPlan::open_hidden_batch_encoded`
 /// on shipped plans (`for_slab_128(19, Qrom128)` under `Standard128`, `for_slab_128(18, Classical128)`
-/// with tight `pad_null = 5`, and `Everyday80` `Destination::Chain`), constructs witness B's tape
-/// using the exact 1-shot `initBatch` + per-bank-row 320-bit `BankRow` shift (strictly zero on
+/// with tight `pad_null = 5`, Everyday80 Chain and the Common128 machine spend schedule).
+/// Constructs witness B's tape
+/// using the exact 1-shot `initBatch` + per-bank-row `BankRow` shift (strictly zero on
 /// every data-piece row `B_rows <= u < rows - J`), and verifies:
 ///   1. `batchEvalGo(initBatch, cop_rhs, r_batch) == 0` (`batchEvalGo_initBatch`),
 ///   2. `u_ker` is identically zero on every data-piece row (`bankRow_shift_off_data`),
 ///   3. all `2 * bit_vars` clear rounds of `z' = d0_full ^ d1_full ^ u_ker` vanish (`bankRow_all_rounds_zero`),
-///   4. serialized wire bytes of `HiddenProof`, `ClaimBatchProof`, and every non-stage-0-sibling
-///      field of `BinPcsProof` are byte-for-byte identical for both `FiberWire::Full` and
-///      `FiberWire::Reduced`, while `commitment.root` and `openings[0].siblings` differ, and both
-///      proofs verify under `verify_bound_encoded`.
+///   4. the paired hidden and batch proofs and all algebraic opening bytes agree. Stage-0
+///      authentication (root, siblings and, on the machine, the canopy) differs. Check full
+///      fibers on every plan and reduced fibers on the single-stage merged plans.
 #[test]
 fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
     let cases: Vec<(&str, BinZkProfile, UniformPlan)> = vec![
@@ -102,12 +100,24 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
     ];
 
     for (label, profile, plan) in cases {
+        paired::<BinExt>(label, profile, plan);
+    }
+
+    let row = dsig_binfield::pcs_plan::hiding_plans(21, BinTarget::Common128, Destination::Chain)
+        .find(|r| r.folds == [6, 2]).expect("the selected machine spend schedule");
+    let params = pcs::BinPcsParams::from_row(row).unwrap().with_encoding(pcs::OpeningEncoding::CanopyPaths);
+    let machine = UniformPlan::from_params(params, pcs::uniform::MIN_UNIFORM_ROWS_128).unwrap();
+    paired::<BinExt192>("Common128 machine spend schedule", BinZkProfile::Common128, machine);
+
+    fn paired<E: crate::intmul::MulField>(label: &str, profile: BinZkProfile, plan: UniformPlan) {
+        let canopy = plan.params.encoding == pcs::OpeningEncoding::CanopyPaths;
         let (sys, wa, wb) = toy_word_and_wiring();
         let layout = Layout::tiled(&[("w", &[Axis::zero(3, 5)]), ("pad", &[Axis::whole(1)])]).unwrap();
         let wseg = layout.id("w").unwrap();
-        let co = WordAndCo::bound(&layout, "w", &sys).unwrap();
+        let co = WordAndCo::bound(&layout, "w", &sys).unwrap().over::<E>();
         let mut wiring = Wiring::default();
         wiring.fixed_words.push((layout.word_range(wseg).start + 3, wa[3]));
+        let wiring = wiring.explicit().over::<E>();
 
         let mut data_a = vec![0u64; layout.words()];
         let mut data_b = vec![0u64; layout.words()];
@@ -118,11 +128,15 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
         let shape_co = co.hidden_shape(&layout);
         let shape_wr = wiring.hidden_shape(&layout);
         let shapes = vec![shape_co.mask_shape(), shape_wr.mask_shape()];
-        let cop_slots = cop_mask_slots(&shapes);
+        // The word-system fixture is smaller than Pool5Spend. Leave the unused
+        // masks unchanged so the first batch slot still straddles the spend's
+        // two bank rows (word 447 in the first, words 448 and 449 in the next).
+        let used = cop_mask_slots(&shapes);
+        let cop_slots = if canopy { assert!(used <= 149); 149 } else { used };
         let nc = plan.params.bit_vars;
         let batch_slots = 2 * nc;
         let total_slots = cop_slots + batch_slots;
-        let bank_words = total_slots * BinExt::WORDS;
+        let bank_words = total_slots * E::WORDS;
         let row_bits = plan.row_bits();
         let row_len = 1usize << row_bits;
         let rows = plan.rows();
@@ -139,10 +153,16 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
             .unwrap_or(0);
         assert!(b_rows >= 1 && b_rows < data_rows, "{label}: 1 <= b_rows < data_rows");
 
+        if canopy {
+            assert_eq!((bank_words, b_rows), (573, 2));
+            assert_eq!(reserved.bank_word_index(447) / row_len, 0);
+            assert_eq!(reserved.bank_word_index(448) / row_len, 1);
+        }
+
         let base_co = 0usize;
         let base_wr = shape_co.slots();
         let base_batch = cop_slots;
-        let run_co_prover = |data: &[u64], bank: &[BinExt], t: &mut BinTranscript| {
+        let run_co_prover = |data: &[u64], bank: &[E], t: &mut BinTranscript| {
             let bits = crate::slab::Bits { layout: &layout, words: data };
             let mut rng_c = XofRng::from_seed([0; 32]);
             t.absorb_word(LABEL_RUN, 0);
@@ -174,13 +194,15 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
             (hp0, hp1, claims, qs, [sent0, sent1])
         };
 
-        let expect_first_try = ((1usize << plan.pad_bits) - plan.params.queries) > 5;
+        // At this fixed seed the square micro-plan rejects two draws. Keep
+        // both rejection and acceptance in the regression.
+        let expect_first_try = plan.params.bit_vars != 18;
         let mut rng = XofRng::from_seed([0xA7; 32]);
         let (bank_a, table_a, bound_a, t_post_root, hp0_a, hp1_a, claims_a, queries_a, sent_a,
              t_before_batch, batch_a, r_batch, word_claim_a, eval_a, coins, pcs_a, pcs_a_red) = {
             let mut found = None;
             for attempt in 1..=32usize {
-                let bank_a: Vec<BinExt> = (0..total_slots).map(|_| rand_ext(&mut rng)).collect();
+                let bank_a: Vec<E> = (0..total_slots).map(|_| rand_ext(&mut rng)).collect();
                 let mut table_a = vec![0u64; n_words];
                 reserved.fill_committed_table(&data_a, &bank_a, &mut table_a).unwrap();
                 for (s, len) in plan.reserved_blocks() {
@@ -213,13 +235,19 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
                 let mut t_full = t_a.clone();
                 match plan.open_hidden_batch_encoded(&bound_a, &pcs_state_a, &eval_a, word_claim_a.as_ref(), FiberWire::Full, &mut t_full) {
                     Ok(pcs_a) => {
-                        if expect_first_try {
-                            assert_eq!(attempt, 1, "{label}: expected 0 retries");
-                        }
+                        assert_eq!(attempt == 1, expect_first_try, "{label}: unexpected retry behavior");
+                        plan.verify_bound_encoded(&bound_a, &comm_a, core::slice::from_ref(&eval_a),
+                            word_claim_a.as_ref(), &pcs_a, FiberWire::Full, &mut t_a.clone())
+                            .expect("witness A verifies on the full wire");
                         let mut t_red = t_a.clone();
-                        let pcs_a_red = plan
+                        let pcs_a_red = (!canopy).then(|| plan
                             .open_hidden_batch_encoded(&bound_a, &pcs_state_a, &eval_a, word_claim_a.as_ref(), FiberWire::Reduced, &mut t_red)
-                            .expect("shipped open_hidden_batch_encoded (Reduced)");
+                            .expect("shipped open_hidden_batch_encoded (Reduced)"));
+                        if let Some(reduced) = &pcs_a_red {
+                            plan.verify_bound_encoded(&bound_a, &comm_a, core::slice::from_ref(&eval_a),
+                                word_claim_a.as_ref(), reduced, FiberWire::Reduced, &mut t_a.clone())
+                                .expect("witness A verifies on the reduced wire");
+                        }
                         let mut t_coins = t_a.clone();
                         let (_, coins) = plan
                             .open_bound_with_coins(&bound_a, &pcs_state_a, core::slice::from_ref(&eval_a), word_claim_a.as_ref(), &mut t_coins)
@@ -241,7 +269,7 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
             .expect("UniformShiftSolver");
 
         // Witness B coprocessor bank via `HiddenRun.rebankAll`.
-        let mut bank_b = vec![BinExt::ZERO; total_slots];
+        let mut bank_b = bank_a.clone();
         {
             let bits_b = crate::slab::Bits { layout: &layout, words: &data_b };
             let mut rng_c = XofRng::from_seed([0; 32]);
@@ -252,7 +280,7 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
             let (inner0_b, _) = co.prove_in(&bits_b, &mut rng_c, &mut tx0).unwrap();
             assert_eq!(&inner0_b, hp0_a.inner());
             let mut pads0 = tx0.explained_pads();
-            pads0.resize(shape_co.slots(), BinExt::ZERO);
+            pads0.resize(shape_co.slots(), E::ZERO);
             let factors = {
                 let mut rec = Recorder::prover(base_co, shape_co, &pads0);
                 co.verify_in(&layout, &inner0_b, &mut rec, &mut rep0.clone()).unwrap();
@@ -260,7 +288,7 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
             };
             tb.absorb_ext(LABEL_PRODUCTS, hp0_a.products());
             tb.absorb_ext(LABEL_PRODUCTS, hp0_a.cross());
-            let e = tb.challenge_ext();
+            let e = tb.challenge_field::<E>();
             tb.absorb_ext(b"dsig-spine/hidden/opened", hp0_a.opened());
             pads0.truncate(shape_co.sends);
             for (j, &(fa, fb)) in factors.iter().enumerate() {
@@ -277,19 +305,19 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
             bank_b[base_wr..base_wr + shape_wr.slots()].copy_from_slice(&pads1);
         }
 
-        let gammas: Vec<BinExt> = {
+        let gammas: Vec<E> = {
             let mut tg = t_before_batch.clone();
             tg.absorb_count(b"dsig-slab/claim-batch/v1", claims_a.len());
             for (_, h) in &claims_a {
                 tg.absorb_ext(b"dsig-slab/claim-batch/value", &[h.c]);
             }
-            let gamma = tg.challenge_ext();
-            core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma))
+            let gamma = tg.challenge_field::<E>();
+            core::iter::successors(Some(E::ONE), |p| Some(*p * gamma))
                 .take(claims_a.len())
                 .collect()
         };
-        let claim_pts: Vec<&[BinExt]> = claims_a.iter().map(|(z, _)| z.as_slice()).collect();
-        let make_non_uniform_delta = |bank_delta_batch: &[BinExt]| -> Vec<u64> {
+        let claim_pts: Vec<&[E]> = claims_a.iter().map(|(z, _)| z.as_slice()).collect();
+        let make_non_uniform_delta = |bank_delta_batch: &[E]| -> Vec<u64> {
             let mut full_bank = bank_b.clone();
             for j in 0..batch_slots {
                 full_bank[base_batch + j] = bank_a[base_batch + j] ^ bank_delta_batch[j];
@@ -298,7 +326,7 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
             reserved.fill_committed_table(&data_b, &full_bank, &mut tb).unwrap();
             (0..n_words).map(|i| if plan.is_uniform(i) { 0 } else { table_a[i] ^ tb[i] }).collect()
         };
-        let eval_q_batch = |delta: &[u64]| -> Vec<BinExt> {
+        let eval_q_batch = |delta: &[u64]| -> Vec<E> {
             let (rounds, _) = claim_batch_clear_rounds_at(&reserved, delta, &claim_pts, &gammas, &r_batch);
             rounds.into_iter().flatten().collect()
         };
@@ -319,29 +347,29 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
             .find(|&&(s, _)| s == base_batch + 2 * (nc - 1))
             .map(|&(_, c)| c)
             .expect("last c0 slot present in batch_q");
-        assert_eq!(last_c0_coeff, BinExt::ONE, "{label}: last c0 slot has exact coefficient 1");
+        assert_eq!(last_c0_coeff, E::ONE, "{label}: last c0 slot has exact coefficient 1");
         let cop_rhs = batch_q
             .terms
             .iter()
             .filter(|&&(s, _)| s < base_batch)
-            .fold(BinExt::ZERO, |acc, &(s, c)| acc ^ (c * (bank_a[s] ^ bank_b[s])));
+            .fold(E::ZERO, |acc, &(s, c)| acc ^ (c * (bank_a[s] ^ bank_b[s])));
         let cop_claim_sum = claims_a
             .iter()
             .zip(&gammas)
-            .fold(BinExt::ZERO, |acc, ((_, h), &g)| {
-                let h_delta = h.terms.iter().fold(BinExt::ZERO, |a, &(s, c)| a ^ (c * (bank_a[s] ^ bank_b[s])));
+            .fold(E::ZERO, |acc, ((_, h), &g)| {
+                let h_delta = h.terms.iter().fold(E::ZERO, |a, &(s, c)| a ^ (c * (bank_a[s] ^ bank_b[s])));
                 acc ^ (g * h_delta)
             });
-        let top_prod = r_batch.iter().copied().fold(BinExt::ONE, |acc, r| acc * r);
+        let top_prod = r_batch.iter().copied().fold(E::ONE, |acc, r| acc * r);
         assert_eq!(cop_rhs, cop_claim_sum * top_prod, "{label}: cop_rhs matches Lean copClaimSum * topRowFactor");
-        let mut init_batch = vec![BinExt::ZERO; batch_slots];
+        let mut init_batch = vec![E::ZERO; batch_slots];
         init_batch[2 * (nc - 1)] = cop_rhs;
         let batch_eval_init = batch_q
             .terms
             .iter()
             .filter(|&&(s, _)| s >= base_batch)
             .fold(cop_rhs, |acc, &(s, c)| acc ^ (c * init_batch[s - base_batch]));
-        assert_eq!(batch_eval_init, BinExt::ZERO, "{label}: Lean initBatch cancels cop_rhs in batch_q");
+        assert_eq!(batch_eval_init, E::ZERO, "{label}: Lean initBatch cancels cop_rhs in batch_q");
 
         let delta_0 = make_non_uniform_delta(&init_batch);
         let u_0 = solver.explain_shift(&delta_0).expect("u_0");
@@ -353,26 +381,19 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
         let d1_full: Vec<u64> = delta_1.iter().zip(&u_1).map(|(&a, &b)| a ^ b).collect();
         let z: Vec<u64> = d0_full.iter().zip(&d1_full).map(|(&a, &b)| a ^ b).collect();
 
-        // Step 2: 1-shot per-bank-row 320-bit `BankRow` solver (`UniformShippedBridge.bankRow_shift_off_data`),
+        // Step 2: 1-shot per-bank-row `BankRow` solver (`UniformShippedBridge.bankRow_shift_off_data`),
         // touching ONLY bank rows `0..b_rows` and uniform rows `data_rows..rows` (zero on every data-piece row!).
-        let pad_null_dim = (1usize << plan.pad_bits) - plan.params.queries;
-        let all_k = solver.pad_kernel_shifts(pad_null_dim.min(8) * data_rows).expect("pad_kernel_shifts");
+        let pad_len = 1usize << plan.pad_bits;
         let mut u_ker = vec![0u64; n_words];
         for u in 0..b_rows {
             let row_target = dsig_binfield::poly::mle_eval_bits(
                 &z[u * row_len..(u + 1) * row_len],
                 &r_batch[..6 + row_bits],
             );
-            let row_vecs: Vec<&Vec<u64>> = all_k
-                .iter()
-                .enumerate()
-                .filter(|&(idx, _)| idx % data_rows == u)
-                .map(|(_, v)| v)
-                .collect();
-            let mut basis: [Option<(BinExt, Vec<u64>)>; 320] = core::array::from_fn(|_| None);
-            let mut rem = row_target;
-            let mut acc_masks = vec![0u64; row_vecs.len()];
-            let reduce_vec = |mut v: BinExt, masks: &mut [u64], basis: &[Option<(BinExt, Vec<u64>)>; 320]| -> Option<usize> {
+            let mut row_vecs = Vec::new();
+            let mut basis: Vec<Option<(E, Vec<u64>)>> = vec![None; E::BITS];
+            let mut rank = 0usize;
+            let reduce_vec = |mut v: E, masks: &mut [u64], basis: &[Option<(E, Vec<u64>)>]| -> Option<(usize, E)> {
                 while let Some(pos) = v.words().iter().enumerate().find_map(|(i, w)| {
                     (w.0 != 0).then(|| i * 64 + w.0.trailing_zeros() as usize)
                 }) {
@@ -382,15 +403,21 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
                             *a ^= b;
                         }
                     } else {
-                        return Some(pos);
+                        return Some((pos, v));
                     }
                 }
                 None
             };
-            for (ki, kv) in row_vecs.iter().enumerate() {
-                if rem == BinExt::ZERO {
-                    break;
-                }
+            // Project a unit pad word onto the opening kernel by adding its
+            // compensating shift. Only lift columns of this bank row, and
+            // stop once they span E. No dependence on the ordering of a basis
+            // covering every data row, or an arbitrary cap on its length.
+            for y in (0..pad_len).rev() {
+                let mut unit = vec![0u64; n_words];
+                unit[u * row_len + y] = 1;
+                let mut kv = solver.explain_shift(&unit).expect("pad projection");
+                kv[u * row_len + y] ^= 1;
+                let ki = row_vecs.len();
                 for bit in 0..64u32 {
                     let scale = GF2_64(1u64 << bit);
                     let row_scaled: Vec<u64> = kv[u * row_len..(u + 1) * row_len]
@@ -398,48 +425,27 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
                         .map(|&w| if w == 0 { 0 } else { (GF2_64(w) * scale).0 })
                         .collect();
                     let val = dsig_binfield::poly::mle_eval_bits(&row_scaled, &r_batch[..6 + row_bits]);
-                    let mut m = vec![0u64; row_vecs.len()];
+                    let mut m = vec![0u64; pad_len];
                     m[ki] = scale.0;
-                    let mut v = val;
-                    while let Some(pos) = v.words().iter().enumerate().find_map(|(i, w)| {
-                        (w.0 != 0).then(|| i * 64 + w.0.trailing_zeros() as usize)
-                    }) {
-                        if let Some((bv, bm)) = &basis[pos] {
-                            v ^= *bv;
-                            for (a, &b) in m.iter_mut().zip(bm) {
-                                *a ^= b;
-                            }
-                        } else {
-                            basis[pos] = Some((v, m));
-                            break;
-                        }
-                    }
-                    if reduce_vec(rem, &mut acc_masks, &basis).is_none() {
-                        let mut check_rem = row_target;
-                        let mut check_m = vec![0u64; row_vecs.len()];
-                        while let Some(pos) = check_rem.words().iter().enumerate().find_map(|(i, w)| {
-                            (w.0 != 0).then(|| i * 64 + w.0.trailing_zeros() as usize)
-                        }) {
-                            let (bv, bm) = basis[pos].as_ref().unwrap();
-                            check_rem ^= *bv;
-                            for (a, &b) in check_m.iter_mut().zip(bm) {
-                                *a ^= b;
-                            }
-                        }
-                        assert_eq!(check_rem, BinExt::ZERO);
-                        rem = BinExt::ZERO;
-                        acc_masks = check_m;
-                        break;
+                    if let Some((pos, v)) = reduce_vec(val, &mut m, &basis) {
+                        basis[pos] = Some((v, m));
+                        rank += 1;
                     }
                 }
+                row_vecs.push(kv);
+                if rank == E::BITS {
+                    break;
+                }
             }
-            assert_eq!(rem, BinExt::ZERO, "{label}: 1-shot BankRow solver spans bank row {u}");
-            for (ki, &mask) in acc_masks.iter().enumerate() {
+            assert_eq!(rank, E::BITS, "{label}: full binary rank on bank row {u}");
+            let mut acc_masks = vec![0u64; pad_len];
+            assert!(reduce_vec(row_target, &mut acc_masks, &basis).is_none());
+            for (kv, mask) in row_vecs.iter().zip(acc_masks) {
                 if mask == 0 {
                     continue;
                 }
                 let scale = GF2_64(mask);
-                for (dst, &w) in u_ker.iter_mut().zip(row_vecs[ki]) {
+                for (dst, &w) in u_ker.iter_mut().zip(kv) {
                     if w != 0 {
                         *dst ^= (GF2_64(w) * scale).0;
                     }
@@ -455,9 +461,15 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
         }
         // Verify `UniformBankRow.bankRow_all_rounds_zero`: ALL 2 * bit_vars claim-batch clear rounds vanish!
         let z_prime: Vec<u64> = z.iter().zip(&u_ker).map(|(&a, &b)| a ^ b).collect();
+        for u in 0..b_rows {
+            let folded = dsig_binfield::poly::mle_eval_bits(
+                &z_prime[u * row_len..(u + 1) * row_len], &r_batch[..6 + row_bits],
+            );
+            assert_eq!(folded, E::ZERO, "{label}: corrected bank row {u}");
+        }
         let q_after = eval_q_batch(&z_prime);
         assert!(
-            q_after.iter().all(|&x| x == BinExt::ZERO),
+            q_after.iter().all(|&x| x == E::ZERO),
             "{label}: BankRow 1-shot shift must clear all 2*bit_vars claim-batch rounds"
         );
 
@@ -506,32 +518,31 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
         let pcs_b = plan
             .open_hidden_batch_encoded(&bound_b, &pcs_state_b, &eval_b, word_claim_b.as_ref(), FiberWire::Full, &mut t_b)
             .expect("witness B opens via shipped open_hidden_batch_encoded (Full)");
-        let pcs_b_red = plan
+        let pcs_b_red = (!canopy).then(|| plan
             .open_hidden_batch_encoded(&bound_b, &pcs_state_b, &eval_b, word_claim_b.as_ref(), FiberWire::Reduced, &mut t_b_red)
-            .expect("witness B opens via shipped open_hidden_batch_encoded (Reduced)");
+            .expect("witness B opens via shipped open_hidden_batch_encoded (Reduced)"));
 
-        // Exact wire-byte comparison (BOTH Full and shipped Reduced wire encodings!):
-        assert_ne!(pcs_a.openings[0].siblings, pcs_b.openings[0].siblings, "{label}: stage-0 Merkle siblings differ");
-        let mut pcs_a_alg = pcs_a.clone();
-        let mut pcs_b_alg = pcs_b.clone();
-        pcs_a_alg.openings[0].siblings.clear();
-        pcs_b_alg.openings[0].siblings.clear();
-        assert_eq!(
-            pcs_a_alg.to_bytes(),
-            pcs_b_alg.to_bytes(),
-            "{label}: every non-stage-0-sibling wire byte of BinPcsProof (Full) must match identically"
-        );
-        let mut pcs_a_red_alg = pcs_a_red.clone();
-        let mut pcs_b_red_alg = pcs_b_red.clone();
-        pcs_a_red_alg.openings[0].siblings.clear();
-        pcs_b_red_alg.openings[0].siblings.clear();
-        assert_eq!(
-            pcs_a_red_alg.to_bytes(),
-            pcs_b_red_alg.to_bytes(),
-            "{label}: every non-stage-0-sibling wire byte of BinPcsProof (Reduced) must match identically"
-        );
+        // The public hash assumption concerns stage 0 alone. Keep all later trees and
+        // all opened fibers, including repeated paths, in the byte comparison.
+        let compare = |a: &pcs::BinPcsProof<E>, b: &pcs::BinPcsProof<E>| {
+            let (mut a, mut b) = (a.clone(), b.clone());
+            assert_ne!(a.openings[0].siblings, b.openings[0].siblings, "{label}: stage-0 Merkle siblings differ");
+            a.openings[0].siblings.clear();
+            b.openings[0].siblings.clear();
+            if canopy {
+                assert_ne!(a.canopies[0], b.canopies[0], "{label}: stage-0 canopies differ");
+                a.canopies[0].clear();
+                b.canopies[0].clear();
+            }
+            assert!(a == b, "{label}: all fields except stage-0 authentication must agree");
+            assert_eq!(a.to_bytes(), b.to_bytes(), "{label}: algebraic opening bytes");
+        };
+        compare(&pcs_a, &pcs_b);
+        if let Some(a) = &pcs_a_red {
+            compare(a, pcs_b_red.as_ref().unwrap());
+        }
 
-        // Both proofs verify under the shipped verifier path.
+        // Replay the paired witness from the same post-root transcript as A.
         let mut tv_b = t_post_root;
         tv_b.absorb_word(LABEL_RUN, 0);
         let mut rec0 = Recorder::verifier(base_co, shape_co, hp0_b.products());
@@ -551,7 +562,9 @@ fn shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality() {
         let mut tv_b_red = tv_b.clone();
         plan.verify_bound_encoded(&bound_b, &comm_b, core::slice::from_ref(&vred), vwc.as_ref(), &pcs_b, FiberWire::Full, &mut tv_b)
             .expect("witness B verifies under shipped verify_bound_encoded (Full)");
-        plan.verify_bound_encoded(&bound_b, &comm_b, core::slice::from_ref(&vred), vwc.as_ref(), &pcs_b_red, FiberWire::Reduced, &mut tv_b_red)
-            .expect("witness B verifies under shipped verify_bound_encoded (Reduced)");
+        if let Some(reduced) = &pcs_b_red {
+            plan.verify_bound_encoded(&bound_b, &comm_b, core::slice::from_ref(&vred), vwc.as_ref(), reduced, FiberWire::Reduced, &mut tv_b_red)
+                .expect("witness B verifies under shipped verify_bound_encoded (Reduced)");
+        }
     }
 }
