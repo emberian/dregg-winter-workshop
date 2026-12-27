@@ -59,8 +59,16 @@ impl Run {
     /// enough hash rows for the opening's fixed initial and final folds.
     pub fn room(&self) -> Result<SemTileCounts, String> {
         let mut counts = SemTileCounts::of(&self.execute()?);
-        counts.hash_ops = counts.hash_ops.max(16);
-        Ok(counts)
+        let opening = LastOpening::ROOM.shape;
+        let minimum = 6 + opening.first_fold + opening.final_vars;
+        loop {
+            let shape = self.program.shape_in_room(&counts);
+            let layout = self.program.build_plain_layout(&shape).map_err(|e| format!("venue layout: {e:?}"))?;
+            if layout.committed_vars() >= minimum {
+                return Ok(counts);
+            }
+            counts.hash_ops = counts.hash_ops.max(1).checked_mul(2).ok_or("venue room overflow")?;
+        }
     }
 
     /// One transparent child, regardless of the number of lots or payoffs.
