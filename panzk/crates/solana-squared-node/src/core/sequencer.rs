@@ -2964,6 +2964,11 @@ impl Sequencer {
         }
         let f = self.flight.as_mut().expect("a flight");
         f.sent_ms = c.now_ms;
+        let late = self.turn.is_some() && f.p.lock.is_some() && c.now_ms >= f.round_ms + 2 * c.round_ms;
+        if late && c.last_settled().is_some_and(|l| l >= self.head.seq) {
+            out.extend(self.ask_state(c));
+        }
+        let f = self.flight.as_mut().expect("a flight");
         let all = |m| to_all(BroadcastTarget::AllCommittee, m);
         if f.p.lock.is_some() {
             // A public part with orders in it is megabytes: whoever gave all that it has to give is not sent it again.
@@ -3435,9 +3440,12 @@ impl Sequencer {
         vec![to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true })]
     }
 
-    /// Whether this node cannot open the next batch, though it is locked: it is not on its chain, or its body or its lock is not here.
+    /// Whether this node cannot open the next batch, though it is locked: it is not on its chain, its body or its lock is not here,
+    /// or its locked flight is already settled on L1.
     fn lost(&self, c: &Common) -> bool {
-        self.flight.is_none() && c.chain.as_ref().is_some_and(|k| k.first() > self.head.seq || k.locked() > self.head.seq && (c.body_at(self.head.seq).is_none() || k.lock_of(self.head.seq).is_none()))
+        self.flight.as_ref().is_some_and(|f| f.p.lock.is_some() && c.last_settled().is_some_and(|l| l >= f.p.blind.lane.seq))
+            || self.flight.is_none()
+                && c.chain.as_ref().is_some_and(|k| k.first() > self.head.seq || k.locked() > self.head.seq && (c.body_at(self.head.seq).is_none() || k.lock_of(self.head.seq).is_none()))
     }
 
     /// Who waits here for something in the batch that is locked next: it is answered by that. The rest goes into a later one.
