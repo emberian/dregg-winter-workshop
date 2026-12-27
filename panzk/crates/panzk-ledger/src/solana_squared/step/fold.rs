@@ -96,8 +96,9 @@ pub const KEY_FILE: &str = "key.words";
 pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
-    use super::super::venue_circuit::general::LADDER_SHAPE;
-    SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK, ROOT_CLEARING, LADDER_SHAPE])
+    use super::super::fission_lob::personal;
+    use super::super::venue_circuit::general::{DEALER_SHAPE, LADDER_SHAPE};
+    SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE])
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
 }

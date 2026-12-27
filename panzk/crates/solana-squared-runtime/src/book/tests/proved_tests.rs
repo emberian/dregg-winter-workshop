@@ -45,6 +45,9 @@ impl Street {
         let e = t.member.markets.as_ref().unwrap();
         let mut expected = vec![address_of(&e.clmm), address_of(&e.book)];
         let dealers: Vec<_> = t.state.markets.as_ref().unwrap().claims.values().filter_map(|h| h.dealer.as_ref()).collect();
+        let shape = panzk_zkvm::solana_squared::venue_circuit::general::DEALER_SHAPE;
+        let file = std::path::Path::new("verifier").join(shape).join("verifier.desc");
+        assert!(panzk_zkvm::solana_squared::step::fold::files().contains(&file));
         assert_eq!(dealers.len(), 1);
         for d in dealers {
             assert!(venues.contains(&(address_of(&d.address), d.state.cash as u64)));

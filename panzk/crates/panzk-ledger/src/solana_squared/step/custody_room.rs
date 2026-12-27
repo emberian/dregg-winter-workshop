@@ -36,7 +36,7 @@ pub const SMALL: Room = Room {
     ..MICRO
 };
 
-/// The full room. The last proof must fit the 262,144 rows of the largest plan (`k = 18`), including one account creation and one draw. Tokens that stay and tokens that
+/// The full room. With one account creation and one draw, `ssq-lastproof-emit` counts 253,136 rows of the 262,144 in the largest plan (`k = 18`). Tokens that stay and tokens that
 /// leave take about 5,900 of them however few a batch has, so it has two changes of key and not four. It cannot do without the tokens: anybody can have a mint registered and send some, no batch
 /// leaves out an entry, and one that has no room here is an entry past which the vault never settles.
 pub const ROOM: Room = Room {

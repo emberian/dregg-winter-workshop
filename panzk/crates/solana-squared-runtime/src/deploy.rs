@@ -457,12 +457,6 @@ pub(crate) fn read_at_run_time(room: Option<&str>, roots: bool) -> Result<Vec<(P
         // What folds are made with is beside the rooms, here as there ([`crate::core::folding`]).
         let beside = rooms.parent().ok_or("no directory of the programs")?;
         files.extend(fold::files().into_iter().map(|f| (beside.join(&f), f)));
-        // A dealer node also creates orders, so it must resolve the issuer's
-        // descriptor even on installations with a smaller fold registry.
-        let dealer = Path::new("verifier").join(panzk_zkvm::solana_squared::venue_circuit::general::DEALER_SHAPE).join("verifier.desc");
-        if !files.iter().any(|(_, to)| *to == dealer) {
-            files.push((beside.join(&dealer), dealer));
-        }
     }
     Ok(files)
 }
@@ -875,8 +869,6 @@ mod tests {
             Programs::read(&rooms, name).unwrap();
         }
         assert!(rooms.join(fold::ROOT).join(fold::KEY_FILE).exists() && fold::files().iter().all(|f| dir.path().join(f).exists()));
-        use panzk_zkvm::solana_squared::{step::closing, venue_circuit::general::DEALER_SHAPE};
-        closing::descriptor(&dir.path().join("verifier"), DEALER_SHAPE).unwrap();
         assert!(write_artifacts("no-such-room", dir.path()).is_err());
     }
 
