@@ -9,11 +9,19 @@ set_option autoImplicit false
 def flatPublic (P : FlatProgram) (v : Values) : List (BitVec 64) :=
   (List.range P.n.toNat).flatMap fun a => [bitW (flatT v a),bitW (flatF v a)]
 
-def proveWfsSingleRankWitness (P : FlatProgram) (v : Values) (k : Levels) : Nat → BitVec 64 :=
+/-- Keep the closure in a record so native partial application cannot
+move construction of the entire assignment inside each lookup. -/
+structure Assignment where
+  read : Nat → BitVec 64
+
+@[noinline] def prepareAssignment (P : FlatProgram) (v : Values) (k : Levels) : Assignment :=
   if h : checkSingleFlat P v k = true then
     let ok := (checkSingleFlat_iff_wf P v k).mp h
-    (fillSingle ok.1.2 ok.1.rules_lt ok.2.2.2).val
-  else fun _ => 0
+    ⟨(fillSingle ok.1.2 ok.1.rules_lt ok.2.2.2).val⟩
+  else ⟨fun _ => 0⟩
+
+def proveWfsSingleRankWitness (P : FlatProgram) (v : Values) (k : Levels) : Nat → BitVec 64 :=
+  (prepareAssignment P v k).read
 
 theorem emitWfsSingleRankCircuit_eval_witness {P : FlatProgram} {v : Values} {k : Levels}
     (h : checkSingleFlat P v k = true) :
@@ -25,7 +33,7 @@ theorem emitWfsSingleRankCircuit_eval_witness {P : FlatProgram} {v : Values} {k 
     unfold flatPublic
     rw [funext ht,funext hf]
     rfl
-  rw [proveWfsSingleRankWitness, dite_eq_left h, pub]
+  rw [proveWfsSingleRankWitness, prepareAssignment, dite_eq_left h, pub]
   exact (fillSingle wf.2 wf.rules_lt hc).property
 
 theorem witness_example :

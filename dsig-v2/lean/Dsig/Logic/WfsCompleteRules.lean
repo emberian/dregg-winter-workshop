@@ -1,4 +1,5 @@
 import Dsig.Logic.WfsCompleteDefs
+import Dsig.Logic.WfsChunks
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -419,7 +420,23 @@ private def Filled.rules {s : RuleEmitState} {A : Witness → Prop} (h : Filled 
   | nil => exact h
   | cons p rs =>
     have hp := hm p List.mem_cons_self
-    exact Filled.rules (h.rule hd hwf cert p.2 hp (in_zip hp).1) hd hwf cert rs (fun q hq => hm q (List.mem_cons_of_mem p hq))
+    -- Move the rows just proved into the invariant. The next call
+    -- operates on an empty row list, keeping only its word cursor.
+    let one := emitOneRule (ruleArenaOff P) p.2 p.1 s
+    let a := h.rule hd hwf cert p.2 hp (in_zip hp).1
+    let B := fun w : Witness => A w ∧ ∀ row ∈ one.rows, row.Sat w
+    let clean : RuleEmitState := ⟨one.nextWord,[]⟩
+    let b : Filled clean B := ⟨a.data,a.size,fun w hw => ⟨a.ok w hw,by simp [clean]⟩⟩
+    let c := Filled.rules b (fun w hw => hd w hw.1) hwf cert rs
+      (fun q hq => hm q (List.mem_cons_of_mem p hq))
+    have eq : Chunks.rules (ruleArenaOff P) rs one =
+        Chunks.before one.rows (Chunks.rules (ruleArenaOff P) rs clean) := by
+      rw [← Chunks.many, show Chunks.before one.rows clean = one by simp [Chunks.before,clean]]
+    change Filled (Chunks.rules (ruleArenaOff P) rs one) A
+    rw [eq]
+    refine ⟨c.data,c.size,fun w hw => ?_⟩
+    obtain ⟨⟨ha, hprev⟩,hnext⟩ := c.ok w hw
+    exact ⟨ha, fun r hr => (List.mem_append.mp hr).elim (hprev r) (hnext r)⟩
 
 termination_by structural rs
 
