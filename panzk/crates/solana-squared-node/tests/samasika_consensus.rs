@@ -256,7 +256,15 @@ impl Sim {
             PeerId::Watchtower(_) => &self.made.watchtower,
             _ => &self.made.light_client,
         };
-        let cfg = RoleConfig { wal_dir: self.dir.path().join(format!("{p:?}")), poll_interval_ms: TICK, round_timeout_ms: ROUND_TIMEOUT_MS, ..RoleConfig::load(path).unwrap() };
+        let mut cfg = RoleConfig { wal_dir: self.dir.path().join(format!("{p:?}")), poll_interval_ms: TICK, round_timeout_ms: ROUND_TIMEOUT_MS, ..RoleConfig::load(path).unwrap() };
+        // A producer takes the keys of the faucet and of the house from beside its own, and the key files of all are made in one directory. Here as on hosts of their own, the first alone has those two.
+        if let (PeerId::Producer(1..), Some(own)) = (p, &mut cfg.secret_key_file) {
+            let host = self.dir.path().join(format!("{p:?}.keys"));
+            std::fs::create_dir_all(&host).unwrap();
+            let there = host.join(own.file_name().unwrap());
+            std::fs::copy(&own, &there).unwrap();
+            *own = there;
+        }
         let node = NodeCore::open(&cfg, &self.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
         self.nodes.insert(p, Some(node));
