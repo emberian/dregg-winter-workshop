@@ -30,25 +30,7 @@ fn both(what: &str, said: &Value, with: impl Fn(&Value) -> Value) -> Value {
 
 #[test]
 fn a_wallet_reads_this_node_and_the_next_one() {
-    // As in a rich rehearsal, found the books for reading. No market
-    // operation is needed to check their keys against a proof-settled root.
-    let n = Net::made(|o| o.execution = L1ExecutionKind::in_room(step::closed::mosaic::ROOM), |made| {
-        use solana_squared_node::markets::MarketsConfig;
-        let mut m = made.manifest.clone();
-        if m.genesis_markets.is_none() {
-            let p = m.genesis_pool.as_ref().unwrap();
-            let house = load_ed25519_signing_key(made.keys_dir.join("house.key")).unwrap();
-            let books = MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], addr(&house));
-            let genesis = m.genesis_ledger().unwrap();
-            let mut accounts: Vec<_> = genesis.accounts().map(|(k, v)| (*k, v.clone())).collect();
-            let registry = [panzk_zkvm::solana_squared::note_box::note_box_vk()];
-            assert_eq!(step::Ledger::genesis(accounts.clone(), &registry).unwrap().commitment(), genesis.commitment());
-            accounts.extend(books.accounts().unwrap());
-            m.genesis_ledger_hex = hex::encode(step::Ledger::genesis(accounts, &registry).unwrap().to_snapshot_bytes());
-            m.genesis_markets = Some(books);
-            m.save(&made.network).unwrap();
-        }
-    });
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
     assert_eq!(n.status()["settled_by"], "proof");
     let network = n.get("/network");
     // `Wallet.pins`.

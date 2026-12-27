@@ -795,6 +795,12 @@ impl Seeder {
         })
     }
 
+    /// Proof genesis opens its concentrated pool and house book with no
+    /// spendable demo purse. Rich rehearsals still fund the house.
+    fn takers_only(&self) -> bool {
+        self.m.genesis_markets.as_ref().is_some_and(|m| m.proof_shapes.is_some() && m.house_lamports == 0)
+    }
+
     /// Inspect live pool and secondary market reserves.
     fn verify_markets(&self, network: &Value) -> Result<MarketsSeedReport, String> {
         let state = self.ask("/state", None)?;
@@ -813,8 +819,18 @@ impl Seeder {
         let markets_enabled = network["markets"] == Value::Bool(true);
         let (mut books, mut claims_markets, mut scoring_dealers, mut dark_ladder_bins, mut hall_goods) = (0, 0, 0, 0, 0);
         let (mut autopoietic_venues, mut polytope_covers) = (0, 0);
+        if self.takers_only() && !markets_enabled {
+            return Err("the network does not advertise its proof markets".into());
+        }
         if markets_enabled {
             let m = self.ask("/markets", None)?;
+            if self.takers_only() {
+                let proved = |v: &Value| v["takersOnly"] == true && v["proofMode"] == "l1_proof";
+                let house = m["books"].as_array().and_then(|books| books.iter().find(|b| b["house"] == true));
+                if !proved(&m["clmm"]) || !house.is_some_and(proved) {
+                    return Err("expected a proof-settled concentrated pool and house book for takers".into());
+                }
+            }
             if !m.is_null() {
                 books = m["books"].as_array().map_or(0, Vec::len);
                 if let Some(claims) = m["claims"].as_array() {
@@ -824,8 +840,8 @@ impl Seeder {
                 dark_ladder_bins = m["darkLadder"]["bins"].as_array().map_or(0, Vec::len);
                 autopoietic_venues = m["autopoieticVenues"].as_array().ok_or("no venue list")?.len();
                 polytope_covers = m["polytopeCovers"].as_array().ok_or("no portfolio covers field")?.len();
-                if autopoietic_venues == 0 || dark_ladder_bins == 0 || !m["claims"].as_array().is_some_and(|cs|
-                    cs.iter().any(|c| c["dealer"]["nurbsDensity"].as_array().is_some_and(|a| !a.is_empty()))) {
+                if !self.takers_only() && (autopoietic_venues == 0 || dark_ladder_bins == 0 || !m["claims"].as_array().is_some_and(|cs|
+                    cs.iter().any(|c| c["dealer"]["nurbsDensity"].as_array().is_some_and(|a| !a.is_empty())))) {
                     return Err("expected a funded venue, ladder depth and Q62 spline dealer on the demo network".into());
                 }
                 hall_goods = m["hall"]["market"]["goods"].as_array().map_or(0, Vec::len);

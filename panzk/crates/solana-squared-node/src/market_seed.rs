@@ -129,6 +129,10 @@ impl Seeder {
     /// Never replenish a position that somebody has already traded or closed.
     pub(super) fn seed_markets(&self, dir: &Path) -> Result<(), String> {
         let Some(cfg) = &self.m.genesis_markets else { return Ok(()) };
+        // These openings are already in genesis. No demo signature can fund a gauge or cover.
+        if self.takers_only() {
+            return Ok(());
+        }
         let e = MarketsEnv::of(cfg)?;
         let signer = crate::config::load_ed25519_signing_key(dir.join("keys/house.key"))?;
         if signer.verifying_key().to_bytes() != e.house {

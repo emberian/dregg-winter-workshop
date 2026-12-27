@@ -1318,8 +1318,7 @@ fn a_dead_committee_sends_the_accounts_home() {
     assert_eq!(n.see().vault_lamports, rent + fees, "the fees are nobody's to take");
 }
 
-/// Verify that the seeder reports the reserves the proof network actually
-/// settled, even before that network offers secondary markets.
+/// A proof network begins with two taker venues and no funded demo house.
 #[test]
 fn seeded_market_http_gauge_and_bounties() {
     use solana_squared_node::demo_seed::{SeedDemoArgs, seed_demo};
@@ -1334,13 +1333,15 @@ fn seeded_market_http_gauge_and_bounties() {
     assert_eq!(report.status, "ready");
     assert_eq!(report.proved_pool_lamports, Some(n.shown(&reserve.at).lamports));
     assert!(report.proved_pool_lamports.unwrap() > 0);
-    assert_eq!(report.markets_enabled, n.m().genesis_markets.is_some());
-    if report.markets_enabled {
-        check_secondary_markets(&n, &args, &report);
-    } else {
-        assert_eq!((report.autopoietic_venues, report.polytope_covers, report.hall_goods), (0, 0, 0));
-        assert_eq!(seed_demo(&args).unwrap().markets, report);
+    assert!(report.markets_enabled && report.books > 0);
+    assert_eq!((report.autopoietic_venues, report.polytope_covers, report.scoring_dealers), (0, 0, 0));
+    let markets = ask("GET", &format!("{}/markets", n.gateway), None).unwrap();
+    let book = markets["books"].as_array().unwrap().iter().find(|b| b["house"] == true).unwrap();
+    for venue in [&markets["clmm"], book] {
+        assert_eq!(venue["takersOnly"], true);
+        assert_eq!(venue["proofMode"], "l1_proof");
     }
+    assert_eq!(seed_demo(&args).unwrap().markets, report);
 }
 
 fn check_secondary_markets(n: &Net, args: &solana_squared_node::demo_seed::SeedDemoArgs, report: &solana_squared_node::demo_seed::MarketsSeedReport) {
