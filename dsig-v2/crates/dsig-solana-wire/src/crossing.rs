@@ -71,8 +71,11 @@ pub const FETCH_TOKEN: u8 = 78;
 pub const OPEN: u8 = 79;
 pub const SEND: u8 = 80;
 pub const FILL: u8 = 81;
+/// [`ESCAPE`] of an account that had gone on into a ledger inside the vault's: the data have that ledger's name first ([`name_along`]), and the receipt is of the item that the name, the address and the digest make
+/// ([`crate::escape_item::below::home_id`]).
+pub const ESCAPE_BELOW: u8 = 82;
 /// What the program beside a proof vault has. Token accounts are not among them yet.
-pub const BESIDE: [u8; 10] = [TAKE, SEAL, LAND, BACK, ESCAPE, RECLAIM, MOVER, OPEN, SEND, FILL];
+pub const BESIDE: [u8; 11] = [TAKE, SEAL, LAND, BACK, ESCAPE, RECLAIM, MOVER, OPEN, SEND, FILL, ESCAPE_BELOW];
 
 pub const TICKET_SEED: &[u8; 8] = b"SSQXTIKT";
 /// The program has the account and no entry is made.

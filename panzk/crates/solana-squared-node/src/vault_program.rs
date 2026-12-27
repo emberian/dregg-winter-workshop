@@ -22,7 +22,7 @@ pub const ESCAPE_SO_ENV: &str = "SOLANA_SQUARED_ESCAPE_SO";
 pub const VAULT_OPS: [u8; 7] = v::VAULT_NODE_OPCODES;
 pub const STAKE_OPS: [u8; 4] = v::STAKE_OPCODES;
 /// The instructions of the program that has the accounts of other programs while they are in a proof vault's ledger (`crossing.so`): the vault has none for them.
-pub const CROSSING_OPS: [u8; 10] = x::BESIDE;
+pub const CROSSING_OPS: [u8; 11] = x::BESIDE;
 
 /// What the users of a proof network whose programs' accounts cross send to its crossing program, by what it is for.
 pub fn crossing_asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
@@ -30,7 +30,7 @@ pub fn crossing_asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
         return vec![];
     }
     vec![
-        ("accounts of programs that cross", vec![x::MOVER, x::OPEN, x::TAKE, x::SEAL, x::SEND, x::LAND, x::FILL, x::BACK, x::ESCAPE, x::RECLAIM]),
+        ("accounts of programs that cross", vec![x::MOVER, x::OPEN, x::TAKE, x::SEAL, x::SEND, x::LAND, x::FILL, x::BACK, x::ESCAPE, x::ESCAPE_BELOW, x::RECLAIM]),
         ("token accounts that cross", vec![x::SEND_TOKEN, x::FETCH_TOKEN]),
     ]
 }

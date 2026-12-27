@@ -28,6 +28,9 @@ use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
 
+#[path = "escape_accounts/ledgers_below.rs"]
+mod ledgers_below;
+
 const VAULT_PROGRAM: Address = Address::new_from_array([0x51; 32]);
 const PROGRAM: Address = Address::new_from_array([0x5E; 32]);
 const PROVER: Address = Address::new_from_array([0x1A; 32]);
@@ -199,6 +202,38 @@ fn vk(label: &str, parts: &[&[u8]]) -> Dg { short(digest50_framed(label.as_bytes
 fn notes() -> [Dg; 6] { [NOTES, short(digest50_framed(b"solana-squared.vk.shielded/v4", &[&[7; 50]])), [5, 3, 0, 0], ZERO, [13; 4], [1, 9_000_000, 0, 0]] }
 
 /// Lamports of a Solana key leave for where it says, and by its own signature alone.
+#[test]
+fn only_the_signing_token_owner_receives_the_lamports() {
+    let owner = holder();
+    let to = owner.pubkey();
+    let mut raw = [0u8; 165];
+    raw[..32].fill(7);
+    raw[32..64].copy_from_slice(to.as_ref());
+    raw[64..72].copy_from_slice(&11u64.to_le_bytes());
+    raw[108] = 1;
+    let mut normalized = raw;
+    normalized[64..72].fill(0);
+    let x = short(digest50_framed(b"solana-squared.account/v1", &[&dsig_solana_wire::claim_run::TOKEN, &[0], &normalized]));
+    let mut n = Net::frozen(&[[KEY, x, [2, HELD, 1, 11], ZERO, ZERO, ZERO]]);
+    let p = pins();
+    let of = |recipient: Address, data: [u8; 165]| move |n: &Net, salt: u64| {
+        let mut b = n.asks(0, SELF, &p, &recipient, None).data(salt, &item::token_opening(&data));
+        b[0] = item::TOKEN_LAMPORTS;
+        b
+    };
+    let signed = || Some(AccountMeta::new_readonly(to, true));
+    assert_eq!(n.open(vec![], of(to, raw), Some(ro(to)), &[]), Err(Some(1352)));
+    assert_eq!(n.open(vec![], of(EVE, raw), signed(), &[&owner]), Err(Some(1352)));
+    let mut other = raw;
+    other[0] ^= 1;
+    assert_eq!(n.open(vec![], of(to, other), signed(), &[&owner]), Err(Some(1353)));
+    other = raw;
+    other[109] = 1;
+    assert_eq!(n.open(vec![], of(to, other), signed(), &[&owner]), Err(Some(1351)));
+    let receipt = n.open(vec![], of(to, raw), signed(), &[&owner]).unwrap();
+    n.pays(receipt, &account_id(&H, &KEY), &to, HELD);
+}
+
 #[test]
 fn a_solana_key_has_its_lamports_out() {
     let (ann, bob) = (Keypair::new_from_array([1; 32]), Keypair::new_from_array([2; 32]));

@@ -188,6 +188,8 @@ where bItemPin := bMore
 /-! ## An account that is one item -/
 
 def aTag := "SSQESACT"
+/-- And one of an account of a ledger below that leaves by steps (`EscapeBelow`), which no step of this ledger's goes on with. -/
+def sTag := "SSQESBLW"
 /-- How an account is asked for: `Out.kSelf` to `Out.kProved`, or the account of a program that came down. -/
 def kGuest := 7
 /-- The data after the opcode and the salt: how, the vault's address, the state's root, the entries that the ledger took in, what is pinned, who is paid; whether the account was not made; and the opening of its record, after which comes what
@@ -229,13 +231,15 @@ def guest : Stm := .all [
   put (bNone + aLen) 0, put xFrom (lit bNone), .unless (eq (at_ countAt) 3) <| put xFrom (acct 3), brought,
   Crossing.marked (w8 (at_ Out.oFrom)) (at_ Crossing.xOwner) (at_ xBytes) (at_ xLen), same 1282 32 (lit lanes) Crossing.rec_ 0 32]
 
-/-- The run of an account that leaves with `xAmount`, as far as it is known, under the id at `bItem`. -/
-def begun : Stm := .all [
+/-- The run of an account that leaves with `xAmount`, as far as it is known, under the id at `bItem`, by the name `tag`. -/
+def begunAs (tag : String) : Stm := .all [
     pins, need 1218 [eq (w8 (dat dPins) 128) 1, eq (w8 (dat dPins) 128) 2],
-    put bRun (acct 1), putName 0 aTag, create (acct 0) nrun [(lit (nameAt 0), 8), (acct 0 + lit aKey, 32), (ixd + 1, 8)] (lit nLen),
-    .st .b8 nrun aData (.lit (word aTag)), copy 32 nrun (acct 0) (nk 0) aKey, copy 32 nrun (dat dVault) (nk 1), copy 32 nrun (lit Out.oKey) (nk 2), copy 32 nrun (dat dTo) (nk 3), copy 32 nrun (lit Out.oVk) (nk 4),
+    put bRun (acct 1), putName 0 tag, create (acct 0) nrun [(lit (nameAt 0), 8), (acct 0 + lit aKey, 32), (ixd + 1, 8)] (lit nLen),
+    .st .b8 nrun aData (.lit (word tag)), copy 32 nrun (acct 0) (nk 0) aKey, copy 32 nrun (dat dVault) (nk 1), copy 32 nrun (lit Out.oKey) (nk 2), copy 32 nrun (dat dTo) (nk 3), copy 32 nrun (lit Out.oVk) (nk 4),
     copy 32 nrun (lit Out.oCm) (nk 5), copy 32 nrun (lit bName) (nk 8), copy 32 nrun (dat dRoot) nRoot, copy 32 nrun (lit bItem) nItem,
     .st .b8 nrun (nw 0) (at_ Out.oLam), .st .b8 nrun (nw 1) (at_ xAmount)]
+
+def begun : Stm := begunAs aTag
 
 /-- An account leaves, or begins to leave by steps. Accounts: payer (signer), the run, System program; and the key (signer), the instructions sysvar, the run that read a one-time signature or the account with the bytes, as its kind asks. -/
 def account_ : Stm :=
@@ -322,21 +326,29 @@ def certify : Stm := .all [
   proof, .unless (eq (w1 nrun nShare) 0) countNote,
   become (.all [copy 32 nrun (acct 3) (aData + 40) aKey, copy 32 nrun (lit bReceipt) (aData + 72) 40])]
 
+/-- What an account of a ledger below is asked with, up to its record there, which is open then: `count` is asked of the number of accounts, and `kinds` of how it asks. -/
+def found (count : Test) (kinds : List Stm) : List Stm :=
+  let deep : E := w1 (dat dDeep)
+  [must 1270 (le (lit (dDeep + 2)) ixl), must 1340 (ne deep 0), must 1340 (le deep (lit mostBelow)), must 1270 count, isSystem 1271 (acct 2), put Out.oKind (w1 (dat dBy))] ++ kinds ++ [nonzero 1272 32 (dat dTo),
+    put xFrom (acct 3), put xAt (dat (dDeep + 1)), put xLeft (ixl - lit (dDeep + 1)), brought, put xAt (at_ xBytes), put xLeft (at_ xLen),
+    copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)), copy 32 (lit Out.oName) (dat dVault)] ++ (List.range mostBelow).map (fun i => .unless (le deep (lit i)) (into i)) ++ [
+    Crossing.next 1273 Out.dI 1, put Out.dI (w1 (at_ Out.dI)), must 1273 (le (at_ Out.dI) 1), .call Crossing.fAccount,
+    -- What its holder signs names the ledger that it is in.
+    put Out.oPaid 0, put xVault (lit Out.oName - lit aKey), put xKey (dat dTo - lit aKey), put xAmount 0, zero 64 (lit Out.oVk)]
+
+/-- Its id is of the ledger and of its address there. -/
+def belowItem : Stm := .all [putName 1 "SSQEBELO", hash (lit bItem) [(lit (nameAt 1), 8), (lit Out.oName, 32), (lit Out.oKey, 32)]]
+
 /-- An account of a ledger below, whole. Accounts: payer (signer), the receipt, System program, the account that has what is not in the instruction, the key (signer), the instructions sysvar or the run that read a one-time signature, the
 share's record, and the count of each ledger on the way, the vault's first. -/
 def below : Stm :=
   let by_ := at_ Out.oKind
   let deep : E := w1 (dat dDeep)
   let to (i : Nat) (s : Stm) : Stm := .unless (le deep (lit i)) s
-  .all <| [
-    must 1270 (le (lit (dDeep + 2)) ixl), must 1340 (ne deep 0), must 1340 (le deep (lit mostBelow)), must 1270 (eq (at_ countAt) (deep + 6)), isSystem 1271 (acct 2), put Out.oKind (w1 (dat dBy)), must 1272 (le by_ (lit Out.kRuns)), nonzero 1272 32 (dat dTo),
-    put xFrom (acct 3), put xAt (dat (dDeep + 1)), put xLeft (ixl - lit (dDeep + 1)), brought, put xAt (at_ xBytes), put xLeft (at_ xLen),
-    copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)), copy 32 (lit Out.oName) (dat dVault)] ++ (List.range mostBelow).map (fun i => to i (into i)) ++ [
-    Crossing.next 1273 Out.dI 1, put Out.dI (w1 (at_ Out.dI)), must 1273 (le (at_ Out.dI) 1), .call Crossing.fAccount,
-    -- What its holder signs names the ledger that it is in.
-    put Out.oPaid 0, put xVault (lit Out.oName - lit aKey), put xKey (dat dTo - lit aKey), put xAmount 0, zero 64 (lit Out.oVk), put Out.oSys (acct 4),
+  .all <| found (eq (at_ countAt) (deep + 6)) [must 1272 (le by_ (lit Out.kRuns))] ++ [
+    put Out.oSys (acct 4),
     .ite (eq by_ (lit Out.kSelf)) (itself (at_ Out.dI) (acct 4)) <| .all [.ite (eq (at_ Out.dI) 0) Out.account (unmade (at_ Out.dI)), .call Out.fTakes],
-    putName 1 "SSQEBELO", hash (lit bItem) [(lit (nameAt 1), 8), (lit Out.oName, 32), (lit Out.oKey, 32)], shared_ (acct 5)] ++
+    belowItem, shared_ (acct 5)] ++
     (List.range mostBelow).map (fun i => .unless (eq (at_ bSeen) 1) <| to i (counted i (acct (6 + i)))) ++ [
     begun, become .skip]
 
@@ -370,15 +382,18 @@ def leg : Stm :=
     framed "solana-squared.vk.book/v1" [(lit bItem, 32)], same 1307 32 (lit lanes) (lit Out.oVk),
     .st .b8 nrun (nw 3) (nd (nw 3) + 1), copy 32 nrun d (nk 5)]
 
-/-- One step of an account that leaves by steps. Data: whether it is the last, and what its kind shows. Accounts: the run's payer (signer), the run, and those of its kind. The last makes the run a receipt for all that the steps released. -/
-def step : Stm := .all [
-  need 1290 [eq (at_ countAt) 3, eq (at_ countAt) 4], must 1290 (le 2 ixl), signer 1291 (acct 0), put bRun (acct 1), owned 1292 nrun, must 1292 (eq (w8 nrun aLen) (lit nLen)), must 1292 (eq (w8 nrun aData) (.lit (word aTag))),
+/-- One step of a run with the name `tag`. `named` says which ledger the holder's word names, at `oName`, and `last` what comes of the run when that was the last step. Data: whether it is the last, and what its kind shows. Accounts: the run's payer (signer), the run, and those of its kind. -/
+def stepAs (tag : String) (named last : Stm) : Stm := .all [
+  need 1290 [eq (at_ countAt) 3, eq (at_ countAt) 4], must 1290 (le 2 ixl), signer 1291 (acct 0), put bRun (acct 1), owned 1292 nrun, must 1292 (eq (w8 nrun aLen) (lit nLen)), must 1292 (eq (w8 nrun aData) (.lit (word tag))),
   same 1293 32 nrun (acct 0) (nk 0) aKey, put bLast (w1 ixd 1), must 1294 (le (at_ bLast) 1), put xAt (ixd + 2), put xLeft (ixl - 2),
-  copy 32 (lit Out.oName) nrun 0 (nk 1), copy 32 (lit Out.oKey) nrun 0 (nk 2), copy 32 (lit Out.oVk) nrun 0 (nk 4), copy 32 (lit Out.oCm) nrun 0 (nk 5), put xKey (nrun + lit (nk 3) - lit aKey),
+  named, copy 32 (lit Out.oKey) nrun 0 (nk 2), copy 32 (lit Out.oVk) nrun 0 (nk 4), copy 32 (lit Out.oCm) nrun 0 (nk 5), put xKey (nrun + lit (nk 3) - lit aKey),
   put Out.oLam (nd (nw 0)), put Out.oPaid (nd (nw 1)), put Out.oKind (nd (nw 5)),
   .ite (eq (at_ Out.oKind) (lit Out.kTreasury)) update leg,
   .st .b8 nrun (nw 1) (at_ Out.oPaid + at_ xAmount),
-  .unless (eq (at_ bLast) 0) <| .all [must 1295 (ne (nd (nw 1)) 0), become .skip]]
+  .unless (eq (at_ bLast) 0) <| .all [must 1295 (ne (nd (nw 1)) 0), last]]
+
+/-- One step of an account of the vault's own ledger. The last makes the run a receipt for all that the steps released. -/
+def step : Stm := stepAs aTag (copy 32 (lit Out.oName) nrun 0 (nk 1)) (become .skip)
 
 /-- A run that reads the signature of the last one-time key (`Consent`), for a vault that is not asked. Data: a salt, the account's address, its key, who is paid, the signature's salt, the generation of the key, and the vault's address. Accounts: payer (signer), the run,
 System program. -/
@@ -397,7 +412,7 @@ def consent : Stm :=
 /-- Accounts: who opened it (signer), a run or a receipt, and who has its lamports. -/
 def shut : Stm := .all [
   must 1260 (eq (at_ countAt) 3), must 1260 (eq ixl 1), signer 1261 (acct 0), put bRun (acct 1), owned 1262 nrun, must 1262 (eq (w8 nrun aLen) (lit nLen)),
-  .ite (eq (w8 nrun aData) (lit checked)) (same 1263 32 nrun (acct 0) (aData + 104) aKey) (.all [need 1263 [eq (w8 nrun aData) (.lit (word rTag)), eq (w8 nrun aData) (.lit (word aTag))], same 1263 32 nrun (acct 0) (nk 0) aKey]),
+  .ite (eq (w8 nrun aData) (lit checked)) (same 1263 32 nrun (acct 0) (aData + 104) aKey) (.all [need 1263 [eq (w8 nrun aData) (.lit (word rTag)), eq (w8 nrun aData) (.lit (word aTag)), eq (w8 nrun aData) (.lit (word sTag))], same 1263 32 nrun (acct 0) (nk 0) aKey]),
   close nrun (acct 2)]
 
 end SolanaLift.Shown.EscapeItem

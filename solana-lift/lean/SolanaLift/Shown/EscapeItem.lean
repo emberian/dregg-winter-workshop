@@ -7,6 +7,8 @@ import SolanaLift.Shown.EscapeOwners
 import SolanaLift.Shown.EscapeAgent
 import SolanaLift.Shown.EscapeRights
 import SolanaLift.Shown.EscapePartition
+import SolanaLift.Shown.EscapeBelow
+import SolanaLift.Shown.EscapeToken
 
 /-!
 # What leaves a frozen vault beside its verifier
@@ -25,6 +27,7 @@ An account of the ledger is one item, or it holds for others and is a pot of the
 Any other account is one item, all of it, and the account of notes is none of these (`account_`):
 
 * **A Solana account without data** leaves for where its key says, and its key signs the transaction: the address of a program may do that too, by a call.
+* A live classic SPL account created in the ledger pays all its lamports to its signing owner. The token balance stays in the ledger.
 * **An account of a key** leaves by what the ledger asks of a leg of it (`SolanaLift.Vault.Out`): the last of its one-time keys, the Ed25519 key, the owner of its program. **What waits at the address of such an account that nobody
   made** leaves as the account would have, under the same id.
 * **A treasury, and an account under a book's key,** leave by steps (`step`). Each is an update of the circuit that the owner signs, or a finished last proof under the account's own key, and goes on from the one before. The vault has one id for
@@ -40,7 +43,7 @@ item itself. The vault does not count what it pays out of one account. This prog
 
 **A note in a partition market** leaves under its market-scoped nullifier. The public asset of the note circuit is the leg, and the key and outcome determine the lamports. Certification checks the vault pin and counts this share.
 
-What else has a record is refused: a program's account that was made in the ledger, whose address says nothing of whose it is; a token account; and an account under any other key, which holds for others.
+What else has a record is refused: a program's account that was made in the ledger, whose address says nothing of whose it is; a mint or a token account with extensions; and an account under any other key, which holds for others.
 
 The proof of what is private is a slab proof that the verifier's program checks, as it does every spend. What is public is opened here: the state root to the account's record, its key, the notes' state, and then
 the blocks or the path. That is more hashing than one transaction has units for, so it is a run, an account of its own, which `certify` makes into the receipt.
@@ -59,12 +62,13 @@ set_option autoImplicit false
 /-! ## The program -/
 
 def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems, items), (opCertify, certify), (opAccount, account_), (opStep, step), (opBelow, below),
-  (opBytes, buffer),
+  (opBytes, buffer), (opToken, tokenAccount),
   (opMaker, maker),
   (RangeOut.op, RangeOut.take),
   (BasketOut.op, BasketOut.take),
   (Owners.opHouse, Owners.house), (Owners.opBounty, Owners.bounty), (Owners.opChannel, Owners.channel),
   (AgentOut.op, AgentOut.take),
+  (opBelowSteps, belowSteps), (opBelowHome, home), (opBelowStep, belowStep), (opBelowCertify, belowCertify),
   (opPartition, partition),
   (Rights.op, Rights.handler),
   (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut)]

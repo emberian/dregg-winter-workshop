@@ -13,6 +13,8 @@
 #[path = "escape_rights.rs"]
 pub mod rights;
 
+pub mod below;
+
 use crate::bridge_vault::EscapeStatementV3;
 use crate::claim_run::{bytes, dg};
 use crate::keccak::{Digest, Keccak256Oracle};
@@ -37,6 +39,17 @@ pub const CONSENT_CLOSE: u8 = 44;
 
 /// How an account is asked for: [`crate::wind_out`]'s kinds from [`SELF`] to [`crate::wind_out::PROVED`], or the account of a program that came down.
 pub const GUEST: u8 = 7;
+
+/// An initialized classic SPL account created in the ledger. The owner signs and receives its lamports.
+pub const TOKEN_LAMPORTS: u8 = 30;
+
+/// The ledger commits the quantity separately from the account data.
+#[cfg(feature = "std")]
+pub fn token_opening(raw: &[u8; 165]) -> Vec<u8> {
+    let mut data = *raw;
+    data[64..72].fill(0);
+    [&crate::claim_run::TOKEN[..], &data].concat()
+}
 
 /// An account's run or receipt is at `[ACCOUNT_SEED, payer, salt]`, and a signature's run at `[ledger_run::RUN_SEED, vault, payer, salt]`.
 pub const ACCOUNT_SEED: &[u8; 8] = b"SSQESACT";

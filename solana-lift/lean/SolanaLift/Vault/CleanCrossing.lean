@@ -35,6 +35,7 @@ def opMover := 76
 def opOpen := 79
 def opSend := 80
 def opFill := 81
+def opEscapeBelow := 82
 
 /-- The program has the account and no entry is made yet; and the digest of what comes home is known and its bytes are not. -/
 def pSealed := 5
@@ -295,10 +296,12 @@ def reclaim : Stm := .all [
 
 /-- Data: the account's owner and its bytes, as for `fill`. Accounts: payer (signer), vault, the receipt, the vault's record that the receipt is used, the account,
 System program (these six are the vault's instruction 7), shell, the entry of the account's lamports, the vault's program, the account that has the bytes, and the
-record that the accounts of a new owner cross. The receipt is of the vault's last state, pays the account, and names the digest of what it is there. -/
-def escape : Stm :=
+record that the accounts of a new owner cross. The receipt is of the vault's last state, pays the account, and names the digest of what it is there. One that went on into a ledger inside the vault's (`below`) is named with that ledger and its
+address besides (`Shown.EscapeItem.home`, which has seen how it went there), and its data begin with the ledger's name. -/
+def escapeOf (below : Bool) : Stm :=
   let rcpt := acct 2
   let used := acct 3
+  let begins := if below then 33 else 1
   .all [
     must 340 (.mk .ge (at_ countAt) 10), apart 346 [(0, 1), (0, 3), (0, 4), (0, 6), (1, 3), (1, 4), (1, 6), (3, 4), (3, 6), (2, 6), (2, 4)],
     put xPayer (acct 0), put xLander (acct 0), put xVault (acct 1), put xKey (acct 4), put xShell (acct 6), put xRecord (acct 7), put zVp (acct 8), put xFrom (acct 9),
@@ -317,15 +320,21 @@ def escape : Stm :=
     same 355 32 (lit xNode) vault 0 (aData + Clean.v3EscapeVkHash), same 356 32 rcpt vault (aData + 136) aKey, same 357 32 rcpt vault (aData + 168) (aData + Clean.v3StateRoot),
     -- It pays lamports, to this account.
     allZero 358 32 rcpt (aData + 232), same 359 32 rcpt key (aData + 264) aKey,
-    put xAt (ixd + 1), put xLeft (ixl - 1), newOwner 10, brought,
-    marked (w8 shell (sf sMark)) (at_ xOwner) (at_ xBytes) (at_ xLen), same 360 32 (lit lanes) rcpt 0 (aData + 200),
+    must 343 (le (lit begins) ixl), put xAt (ixd + lit begins), put xLeft (ixl - lit begins), newOwner 10, brought,
+    marked (w8 shell (sf sMark)) (at_ xOwner) (at_ xBytes) (at_ xLen),
+    if below then .all [
+      copy 32 (lit xDigest) (lit lanes), putName 0 "SSQEBELG", hash (lit xNode) [(lit (nameAt 0), 8), (ixd + 1, 32), (key + lit aKey, 32), (lit xDigest, 32)], same 360 32 (lit xNode) rcpt 0 (aData + 200)]
+    else same 360 32 (lit lanes) rcpt 0 (aData + 200),
     closeRecord 361, .call fFilled]
+
+def escape : Stm := escapeOf false
+def escapeBelow : Stm := escapeOf true
 
 /-! ## The program -/
 
 def handlers : List (Nat × Stm) := [
   (opTake, take), (opSeal, seal_), (opLand, land), (opBack, back), (opEscape, escape), (opReclaim, reclaim),
-  (opMover, mover), (opOpen, open_), (opSend, send), (opFill, fill)]
+  (opMover, mover), (opOpen, open_), (opSend, send), (opFill, fill), (opEscapeBelow, escapeBelow)]
 
 structure All where
   instructions : List (Nat × Stm)
@@ -342,7 +351,7 @@ def statements : List Stm := [main, roundF, permuteF fRound, absorbF fPermute, c
 
 example : [main, roundF, permuteF fRound, absorbF fPermute, createF, filledF].length = fHandlers ∧ statements[fFilled]? = some filledF := by decide
 
-theorem crossing_opcodes_eq : handlers.map (·.1) = [70, 71, 72, 73, 74, 75, 76, 79, 80, 81] := by decide +kernel
+theorem crossing_opcodes_eq : handlers.map (·.1) = [70, 71, 72, 73, 74, 75, 76, 79, 80, 81, 82] := by decide +kernel
 
 theorem crossing_opcodes_nodup : (handlers.map (·.1)).Nodup := by decide +kernel
 
@@ -416,7 +425,7 @@ program it calls is the vault's owner (check 14, four words, `vaultOf`): so that
 theorem the_vaults_program_is_another :
     handlers.map (fun h => (h.1, before 10 h.2, before 14 h.2)) =
       [(opTake, none, none), (opSeal, none, none), (opLand, some 1, some 4), (opBack, none, none), (opEscape, some 1, some 4), (opReclaim, some 1, some 4),
-       (opMover, none, none), (opOpen, none, none), (opSend, some 1, some 4), (opFill, none, none)] := by decide +kernel
+       (opMover, none, none), (opOpen, none, none), (opSend, some 1, some 4), (opFill, none, none), (opEscapeBelow, some 1, some 4)] := by decide +kernel
 
 /-! ## What a shell goes through -/
 
@@ -452,7 +461,7 @@ def setsOf (s : Stm) : List Nat := sets s ++ if (Clean.calls s).contains fFilled
 theorem phases :
     handlers.map (fun h => (h.1, asked h.2, setsOf h.2)) =
       [(opTake, [], [pTaken, pSealed]), (opSeal, [pTaken], [pSealed]), (opLand, [pAway], [pLanded, pHome]), (opBack, [pHome, pSealed, pFetched], [pFetched]),
-       (opEscape, [pAway], [pHome]), (opReclaim, [pAway], [pHome]), (opMover, [], []), (opOpen, [], []), (opSend, [pSealed], [pAway]), (opFill, [pLanded], [pHome])] := by
+       (opEscape, [pAway], [pHome]), (opReclaim, [pAway], [pHome]), (opMover, [], []), (opOpen, [], []), (opSend, [pSealed], [pAway]), (opFill, [pLanded], [pHome]), (opEscapeBelow, [pAway], [pHome])] := by
   decide +kernel
 
 /-- From which phase to which an instruction takes a shell that is there. -/

@@ -6,13 +6,13 @@
 //! What the ledger does between is a settled batch that these tests write, with a receipt in the decider's name.
 
 use dsig_solana_wire::bridge_vault as v;
-use dsig_solana_wire::claim_run::{BRIDGE, TOKEN, dg};
+use dsig_solana_wire::claim_run::{BRIDGE, TOKEN, child, dg};
 use dsig_solana_wire::crossing as x;
 use dsig_solana_wire::crossing::{MINT_LEN, TOKEN_LEN};
 use dsig_solana_wire::escape_item as item;
 use dsig_solana_wire::keccak::HostKeccak256 as H;
-use dsig_solana_wire::ledger_run::{ZERO, bytes as dg_bytes, chain_from};
-use dsig_solana_wire::places::{EMPTY, digit, lone, place};
+use dsig_solana_wire::ledger_run::{Dg, ZERO, bytes as dg_bytes, chain_from};
+use dsig_solana_wire::places::{EMPTY, among, digit, lone, place};
 use litesvm::LiteSVM;
 use solana_account::Account;
 use solana_address::Address;
@@ -335,7 +335,7 @@ fn away() -> (World, u64) {
 }
 
 #[test]
-fn the_program_has_ten_instructions_and_the_vault_seven() {
+fn the_program_has_eleven_instructions_and_the_vault_seven() {
     let ops = |name: &str| -> Vec<u8> { String::from_utf8(World::artifact(name)).unwrap().lines().map(|l| l.parse().unwrap()).collect() };
     let mut beside = x::BESIDE.to_vec();
     beside.sort();
@@ -547,6 +547,55 @@ fn the_program_of_the_vaults_way_out_brings_the_counter_home() {
     w.fetch().unwrap();
     let c = w.get(&COUNTER);
     assert_eq!((c.owner, c.data, c.lamports), (COUNTERS, count(5), LAMPORTS - 2));
+}
+
+/// The counter had gone on into a ledger inside the vault's, which counted to 9 and is as dead as the vault. It comes home from there: the vault's last state says where it went and whose it was, and the ledger what it is now.
+#[test]
+fn the_counter_comes_home_from_a_ledger_inside_the_vaults() {
+    let (mut w, _) = away();
+    let (mark, me, shell) = (w.mark(), w.payer.pubkey(), w.shell());
+    let state = |records: &[[Dg; 6]], inbox: u64| -> ([u8; 32], Vec<Vec<u8>>) {
+        let leaves: Vec<_> = records.iter().map(|r| (digit(&place(&r[0]), 0), chain_from(ZERO, r))).collect();
+        let up = |r: &[Dg; 6]| among(&leaves, digit(&place(&r[0]), 0));
+        let a = chain_from(ZERO, &[up(&records[0]).1, [1; 4], [7, inbox, 0, 0]]);
+        let root = dg_bytes(&chain_from(ZERO, &[a, [2; 4], [LAMPORTS, 5, 9, 0]]));
+        let le = |l: &[Dg]| l.as_flattened().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        (root, records.iter().map(|r| [le(&[[1; 4], [2; 4], [LAMPORTS, 7, 5, 9]]), le(r), 1u64.to_le_bytes().to_vec(), le(up(r).0.as_slice())].concat()).collect())
+    };
+    let (key, at, steps) = (dg(COUNTER.as_ref()), [90, 6, 6, 6], ([51, 5, 5, 5], [52, 5, 5, 5]));
+    let now = x::marked(mark, COUNTERS.as_array(), &count(9));
+    let (inside, below) = state(&[[key, now, [1, LAMPORTS - 2, 0, 0], ZERO, ZERO, ZERO]], 6);
+    let gone: [u8; 96] = [&dg_bytes(&at)[..], COUNTERS.as_ref(), &dg_bytes(&x::marked(mark, COUNTERS.as_array(), &count(3)))].concat().try_into().unwrap();
+    let ledger = [at, child::vk(&steps.0, &steps.1), [5, 3, 0, 0], ZERO, dg(&inside), [1, LAMPORTS, 0, 0]];
+    let (root, opened) = state(&[[key, x::marked(mark, &x::BELOW, &gone), [1, 0, 0, 0], ZERO, ZERO, ZERO], ledger], 2);
+    w.settle_to(root, &[]);
+    w.clock(100 + WIND + 1);
+
+    let name = x::name_along(w.vault.as_array(), &[dg_bytes(&at)]);
+    let id = item::below::home_id(&H, &name, &key, &now);
+    let (run, vault) = (w.at(&[item::ACCOUNT_SEED, me.as_ref(), &1u64.to_le_bytes()], &ESCAPER), w.vault);
+    let p = pins();
+    let ask = item::Account { by: item::GUEST, vault: vault.as_array(), root: &root, inbox: 2, pins: &p, to: COUNTER.as_array(), opening: &opened[0], unmade: None };
+    let way = [item::below::Went { gone: &gone, into: item::Down { opening: &opened[1], program: steps.0, tree: steps.1, inbox: 6 }, opening: &below[0] }];
+    let all = ask.home(mark, &way, COUNTERS.as_array(), &count(9));
+    let from = Address::new_from_array([0xBB; 32]);
+    w.put(from, SYSTEM, 1 << 30, all.clone());
+    let record = |seeds: &[&[u8]]| Address::find_program_address(seeds, &ESCAPER).0;
+    let (share, counted) = (record(&[item::SHARE_SEED, vault.as_ref(), &root, &id]), record(&[item::COUNT_SEED, vault.as_ref(), &root, &name]));
+    let units = w.send(ESCAPER, vec![by(me), rw(run), ro(SYSTEM), ro(from), rw(share), rw(counted)], ask.home_data(1, 1, Err((0, all.len() as u32))), &[]).unwrap();
+
+    let used = w.at(&[b"SSQESCAP", vault.as_ref(), &id], &VAULT_PROGRAM);
+    let accounts = vec![by(me), rw(vault), ro(run), rw(used), rw(COUNTER), ro(SYSTEM), rw(shell), rw(w.entry(mark - 1)), ro(VAULT_PROGRAM), ro(SPL)];
+    let told = |op: u8, name: &[u8], n: u64| [&[op][..], name, COUNTERS.as_ref(), &[0], &count(n)].concat();
+    // The receipt says which ledger it is there in, and what it is; as one of the vault's own ledger it brings nothing home.
+    assert_eq!(w.send(CROSSING, accounts.clone(), told(x::ESCAPE, &[], 9), &[]), Err(Some(360)));
+    assert_eq!(w.send(CROSSING, accounts.clone(), told(x::ESCAPE_BELOW, vault.as_ref(), 9), &[]), Err(Some(360)));
+    assert_eq!(w.send(CROSSING, accounts.clone(), told(x::ESCAPE_BELOW, &name, 10), &[]), Err(Some(360)));
+    println!("home from below: {units} units, and {}", w.send(CROSSING, accounts.clone(), told(x::ESCAPE_BELOW, &name, 9), &[]).unwrap());
+    assert!(w.send(CROSSING, accounts, told(x::ESCAPE_BELOW, &name, 9), &[]).is_err(), "once");
+    w.fetch().unwrap();
+    let c = w.get(&COUNTER);
+    assert_eq!((c.owner, c.data, c.lamports), (COUNTERS, count(9), LAMPORTS - 2));
 }
 
 #[test]
