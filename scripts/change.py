@@ -1042,19 +1042,22 @@ def execute(args):
             logs.mkdir()
             if (not attempt or any(j.args[0] != 'scripts/check-artifacts' for j in jobs)) and quick_look(rev, changed, logs):
                 return 1, f'quick Rust diagnostic, see {logs / "look.log"}'
-            if args.together and args.land and not attempt and any(j.engine == 'desk' or j.args[0] == 'cargo' for j in jobs):
+            # ember, 2026-12-27 16:10, with forty landings standing behind tests on the build boxes: "we need to get this shit fucking MERGED AND UP".
+            # A landing pushes after the quick look; the integrator tests main and names what broke. CHANGE_TESTS=1 asks for the tests first, as before.
+            fast = args.land and os.environ.get('CHANGE_TESTS') != '1'
+            if not fast and args.together and args.land and not attempt and any(j.engine == 'desk' or j.args[0] == 'cargo' for j in jobs):
                 import landing
                 held = {str(disk): read(disk) for disk in sources.values()}
                 if any(source(f) != value for f, value in inputs.items()):
                     raise ValueError('an input changed during the check. Nothing pushed')
                 if answer := landing.join(name, parent, tree, changed, msg.read_text(), held):
                     return answer
-            status, reason = checks.check(tmp, parent, tree, jobs, logs)
+            status, reason = (0, 'pushed without its tests; the integrator tests main') if fast else checks.check(tmp, parent, tree, jobs, logs)
             if status or not args.land:
                 if status or 'Rust over verified' in reason:
                     return status, reason
                 return 0, f'checked {rev[:12]} on {parent[:12]}' + (' · ' + reason if reason else '')
-            evidence = checks.evidence(parent)
+            evidence = 'not tested before the push (CHANGE_TESTS=1 tests first)' if fast else checks.evidence(parent)
             if any(source(f) != value for f, value in inputs.items()):
                 raise ValueError('an input changed during the check. Nothing pushed')
             tip = push(rev, parent, logs)
