@@ -1,9 +1,0 @@
-family,n,m,L,method,words,public_words,and_rows,reads
-chain,64,64,63,one,1147,128,1592,128
-cycle,64,64,64,one,1280,128,1792,128
-singleSccChain,64,128,129,one,1801,128,2702,128
-mixed,64,96,143,one,1835,128,2696,128
-chain,256,256,255,one,4603,512,6392,512
-cycle,256,256,256,one,5120,512,7168,512
-singleSccChain,256,512,513,one,7177,512,10766,512
-mixed,256,384,575,one,7355,512,10808,512

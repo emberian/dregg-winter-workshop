@@ -1,0 +1,81 @@
+\section{Orders as Decompositions}\label{sec:compose}
+
+An accepted order says more than who wins. In this section we read it as a construction plan, and use the plan to compose certificates.
+
+\begin{figure*}[t]
+\centering
+\input{figures/term}
+\caption{Even's region of the example. Left: the Cartesian tree of the priorities $(1,2,1,4)$ in rank order, with the interval that each root dominates. Right: the
+term that the stack returns, a feedback at $d$ around the sequence of a feedback at $b$ around $a$, and $c$. Solid
+edges go forward through the sequence, dashed edges are the returns of the two feedbacks.}\label{fig:term}
+\end{figure*}
+
+\subsection{From an Order to a Term}
+
+\para{Cartesian trees.} The maximum of an array of priorities splits the array into the part before it and the part after it. Doing the same in both
+parts gives the Cartesian tree of the array~\cite{vuillemin1980unifying}. Equal maxima are split at the rightmost one. In a graph with an accepted order no edge returns from the part after the split to
+the maximum or to the part before it: such an edge would be a jump over a larger or an equal and later priority. The two parts therefore form a sequence. Edges
+from the maximum back into the part before it are allowed exactly if its priority is even. They form a feedback.
+
+\para{Terms.} We write these two operations as terms. A term is empty, a single vertex, a sequence $s \odot t$, whose edges between the parts lead from $s$ to
+$t$, or a feedback $\nu_q(t)$, which adds a last vertex of priority $q$ to $t$, with edges from it back into $t$ or to itself. A feedback is
+\emph{guarded} if $q$ is even and no priority of $t$ exceeds $q$. A term is \emph{well typed} if all its feedbacks are guarded and every edge ends in the
+term. Even's region of the example is
+\[ \nu_4\bigl( \nu_2(a) \odot c \bigr), \]
+with $b$ and $d$ as the added vertices (Figure~\ref{fig:term}).
+
+The stack of the checker computes this term. When a position is removed from the stack, its block is complete, and the block's subterm is attached to the position
+that removes it. This is a shift-reduce parser for operator precedence~\cite{floyd1963}, with priorities as precedences.
+
+\begin{thm}[coherence]\label{thm:coherence}
+For a finite graph with priorities, the following are equivalent:
+\begin{enumerate}[label=(\alph*),leftmargin=2.1em]
+\item every cycle has an even maximal priority;
+\item some order of the vertices is accepted by the checker, where Odd owns all vertices;
+\item the graph is isomorphic to the graph of a well-typed term;
+\item on no infinite path is the largest priority that occurs infinitely often odd.
+\end{enumerate}
+From an accepted order of $n$ vertices the term is computed with $2n$ shifts and reductions, and the serialization of any well-typed term is an accepted order.
+\end{thm}
+
+The step from (b) to (c) is the splitting just described, and (c) implies (a) because a cycle that uses the return of a feedback contains its
+guard, which dominates it. Condition~(a) gives an order by Theorem~\ref{thm:parity}. For a game with two players the theorem applies to each winning region after the
+winner's unselected moves are deleted, with priorities raised by one on Odd's side so that Odd's good priorities become even.
+
+\subsection{Open Systems}
+
+Large systems are built from parts, and one would like to certify the parts and not solve the whole again. An \emph{open system} $M : I \to O$ is a
+parity game with two lists of boundary vertices, inputs $I$ and outputs $O$, each with owner and priority. Systems $M_1 : I \to K$ and $M_2 : K \to O$ compose to
+$M_1 \odot M_2$ by gluing the outputs of the first to the inputs of the second. A system $M : I + F \to O + F$ has a \emph{trace} $\mathrm{Tr}_F(M) : I \to O$, in which each output in $F$ is glued to the input of the same name, as in traced
+monoidal categories~\cite{joyal1996traced} and cyclic sharing~\cite{hasegawa1997recursion}. This is the feedback of terms, with the guard in $F$.
+
+\begin{figure*}[t]
+\centering
+\input{figures/compose}
+\caption{The two operations on certificates. Left: composition along an interface $K$ adds a bound $R$ of the ranks of $M_2$ to the ranks of
+$M_1$, so that edges across the interface descend. Right: feedback through ports of an even priority that dominates the system places these ports above all other ranks.}\label{fig:compose}
+\end{figure*}
+
+\para{Two directions of composition.} Systems can also be compared. A map of interfaces preserves owners and priorities, and a \emph{square} from $M_1$ to $M_2$ along two such maps sends
+vertices to vertices, preserves owners and priorities, and sends each edge to an edge or to a single vertex. Squares compose vertically as functions and horizontally by gluing, and the two compositions
+satisfy the interchange law
+\[ (\alpha \odot \beta) \cdot (\gamma \odot \delta) = (\alpha \cdot \gamma) \odot (\beta \cdot \delta). \]
+Composition of systems is associative up to an invertible square that is natural and satisfies the pentagon equation. This is the structure of a double
+category~\cite{grandis1999limits} with one difference. Composing with the identity system, which has an edge from each input to its output, adds one relay vertex for each
+wire. The square that removes the relays is natural and satisfies the triangle equation, but it has no inverse. The laws matter for certificates in this way: a client may
+bracket a long composition as it likes, since certificates transfer along invertible squares.
+
+\para{Composing certificates.} For open systems it is convenient to let ranks decrease along edges and to test the target of a jump. A certificate for
+Even on a set $W$ of vertices of $M$ has a strategy that stays in $W$ and a rank such that each remaining edge $u \to v$ satisfies $r(v) < r(u)$, or $p(v)$ is even and dominates the vertices of $W$ whose
+ranks lie in $[r(u), r(v)]$. Outputs are exempt, since what follows them is unknown.
+
+\begin{thm}[composition of certificates]\label{thm:compose}
+(a) Let $M_1$ have no edges out of its outputs, let the certified outputs of $M_1$ be certified inputs of $M_2$, and let $R$ exceed all ranks of $M_2$. The ranks $r_1 + R$ on $M_1$ without its
+outputs and $r_2$ on $M_2$ certify $M_1 \odot M_2$. Computing them takes $n_1 + 2n_2$ steps for rank arrays of lengths $n_1$ and $n_2$.
+(b) Let the outputs in $F$ have no edges out of them, let certified outputs in $F$ be certified inputs, and let the ports in $F$ have even priorities that dominate the certified vertices. Then
+the ranks of $M$, with the ports of $F$ above them, certify $\mathrm{Tr}_F(M)$.
+\end{thm}
+
+Both parts can be read off Figure~\ref{fig:compose}. Edges across the interface descend, and jumps inside a part keep their intervals, because the shift moves
+all ranks of a part together. A return through $F$ ascends to a port that dominates everything. The guard is necessary. A single wire of
+priority 1 from an input to an output has a certificate, but its trace is a cycle of maximum 1 and has none.

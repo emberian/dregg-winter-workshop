@@ -1,0 +1,197 @@
+\newcommand{\TabCheckRows}{%
+guarded chain & 64 & 257 & 33 & 128 & 342 & 11.0 & 31.1 \\
+ & 1,024 & 4,097 & 513 & 2,048 & 57,844 & 169 & 342 \\
+ & 4,096 & 16,385 & 2,049 & 8,192 & 888,085 & 691 & 1,285 \\
+\addlinespace[2pt]
+threshold network & 64 & 319 & 10 & 128 & 207 & 54.2 & 3.82 \\
+ & 1,024 & 5,119 & 130 & 2,048 & 34,941 & 909 & 38.4 \\
+ & 4,096 & 20,479 & 514 & 8,192 & 676,007 & 3,662 & 185 \\
+\addlinespace[2pt]
+quorum & 65 & 97 & 2 & 130 & 38.1 & 18.5 & 2.06 \\
+ & 1,025 & 1,537 & 2 & 2,050 & 1,084 & 279 & 3.88 \\
+ & 4,097 & 6,145 & 2 & 8,194 & 11,514 & 1,091 & 10.6 \\
+\addlinespace[2pt]
+ladder, one player & 64 & 64 & 64 & 128 & 154 & 16.6 & 9.29 \\
+ & 1,024 & 1,024 & 1,024 & 2,048 & 4,156 & 265 & 15.7 \\
+ & 4,096 & 4,096 & 4,096 & 8,192 & 37,727 & 1,050 & 35.9 \\
+\addlinespace[2pt]
+ladder, two players & 64 & 141 & 64 & 128 & 111 & 22.8 & 4.86 \\
+ & 1,024 & 2,301 & 1,024 & 2,048 & 6,807 & 365 & 18.6 \\
+ & 4,096 & 9,213 & 4,096 & 8,192 & 96,886 & 1,501 & 64.6 \\
+\addlinespace[2pt]
+fairness formula & 576 & 768 & 3 & 1,152 & 742 & 181 & 4.10 \\
+ & 2,304 & 3,072 & 3 & 4,608 & 3,341 & 643 & 5.20 \\
+ & 4,608 & 6,144 & 3 & 9,216 & 8,995 & 1,308 & 6.87 \\}
+\newcommand{\TabJoinRows}{%
+win & 64 & 126 & 2,721 & 589 & 158 \\
+ & 256 & 510 & 13,021 & 3,531 & 1,196 \\
+ & 1,024 & 2,046 & 60,377 & 11,578 & 7,360 \\
+\addlinespace[2pt]
+access & 64 & 320 & 10,028 & 1,945 & 670 \\
+ & 256 & 1,280 & 47,176 & 8,900 & 4,434 \\
+ & 1,024 & 5,120 & 217,244 & 43,443 & 22,749 \\}
+\newcommand{\TabSparseRows}{%
+64 & 255 & 4,287 & 114 & 11,858 \\
+128 & 511 & 16,767 & 258 & 58,485 \\
+256 & 1,023 & 66,303 & 566 & 270,294 \\
+512 & 2,047 & 263,679 & 1,125 & -- \\
+1,024 & 4,095 & 1,051,647 & 2,475 & -- \\}
+\newcommand{\TabPasteRows}{%
+2 & 128 & 318 & 2.76 & 43.5 \\
+8 & 512 & 1,852 & 14.8 & 206 \\
+32 & 2,048 & 14,032 & 44.7 & 740 \\
+64 & 4,096 & 51,859 & 113 & 1,594 \\}
+\newcommand{\TabAllRows}{%
+guarded chain & 64 & \tl{solve\_whole} & 345 & 295 & 469 \\
+guarded chain & 64 & \tl{solve\_scc} & 331 & 296 & 482 \\
+guarded chain & 64 & \tl{solve\_certify} & 342 & 313 & 517 \\
+guarded chain & 64 & \tl{check\_single} & 11.0 & 10.2 & 17.9 \\
+guarded chain & 256 & \tl{solve\_whole} & 3,415 & 3,228 & 5,826 \\
+guarded chain & 256 & \tl{solve\_scc} & 3,725 & 3,346 & 5,975 \\
+guarded chain & 256 & \tl{solve\_certify} & 3,781 & 3,400 & 6,077 \\
+guarded chain & 256 & \tl{check\_single} & 66.2 & 37.1 & 70.9 \\
+guarded chain & 1,024 & \tl{solve\_whole} & 53,609 & 49,499 & 87,412 \\
+guarded chain & 1,024 & \tl{solve\_scc} & 58,020 & 50,076 & 89,539 \\
+guarded chain & 1,024 & \tl{solve\_certify} & 57,844 & 50,299 & 90,294 \\
+guarded chain & 1,024 & \tl{check\_single} & 169 & 151 & 282 \\
+guarded chain & 4,096 & \tl{solve\_whole} & 898,236 & 798,401 & 1,270,045 \\
+guarded chain & 4,096 & \tl{solve\_scc} & 869,122 & 795,900 & 1,058,921 \\
+guarded chain & 4,096 & \tl{solve\_certify} & 888,085 & 808,185 & 1,317,205 \\
+guarded chain & 4,096 & \tl{check\_single} & 691 & 615 & 1,148 \\
+quorum & 65 & \tl{solve\_agg\_fast} & 38.1 & 36.5 & 42.8 \\
+quorum & 65 & \tl{check\_agg\_flat} & 18.5 & 17.8 & 21.3 \\
+quorum & 257 & \tl{solve\_agg\_fast} & 170 & 167 & 182 \\
+quorum & 257 & \tl{check\_agg\_flat} & 68.7 & 66.4 & 71.9 \\
+quorum & 1,025 & \tl{solve\_agg\_fast} & 1,084 & 1,068 & 1,359 \\
+quorum & 1,025 & \tl{check\_agg\_flat} & 279 & 270 & 425 \\
+quorum & 4,097 & \tl{solve\_agg\_fast} & 11,514 & 11,407 & 12,402 \\
+quorum & 4,097 & \tl{check\_agg\_flat} & 1,091 & 1,077 & 1,329 \\
+threshold network & 64 & \tl{solve\_agg\_fast} & 207 & 197 & 254 \\
+threshold network & 64 & \tl{check\_agg\_flat} & 54.2 & 51.9 & 63.9 \\
+threshold network & 256 & \tl{solve\_agg\_fast} & 2,210 & 2,186 & 2,416 \\
+threshold network & 256 & \tl{check\_agg\_flat} & 208 & 204 & 216 \\
+threshold network & 1,024 & \tl{solve\_agg\_fast} & 34,941 & 34,048 & 35,957 \\
+threshold network & 1,024 & \tl{check\_agg\_flat} & 909 & 861 & 1,016 \\
+threshold network & 4,096 & \tl{solve\_agg\_fast} & 676,007 & 587,257 & 943,214 \\
+threshold network & 4,096 & \tl{check\_agg\_flat} & 3,662 & 3,477 & 3,919 \\
+ladder, one player & 64 & \tl{solve\_parity\_fast} & 154 & 149 & 159 \\
+ladder, one player & 64 & \tl{check\_single\_perm} & 16.6 & 15.9 & 20.3 \\
+ladder, one player & 256 & \tl{solve\_parity\_fast} & 694 & 668 & 726 \\
+ladder, one player & 256 & \tl{check\_single\_perm} & 62.4 & 61.2 & 66.5 \\
+ladder, one player & 1,024 & \tl{solve\_parity\_fast} & 4,156 & 3,844 & 4,443 \\
+ladder, one player & 1,024 & \tl{check\_single\_perm} & 265 & 252 & 283 \\
+ladder, one player & 2,048 & \tl{solve\_parity\_fast} & 11,686 & 11,192 & 12,306 \\
+ladder, one player & 2,048 & \tl{check\_single\_perm} & 513 & 501 & 530 \\
+ladder, one player & 4,096 & \tl{solve\_parity\_fast} & 37,727 & 36,579 & 39,497 \\
+ladder, one player & 4,096 & \tl{check\_single\_perm} & 1,050 & 1,034 & 1,074 \\
+ladder, two players & 64 & \tl{solve\_parity\_fast} & 111 & 109 & 113 \\
+ladder, two players & 64 & \tl{check\_single\_perm} & 22.8 & 22.0 & 23.8 \\
+ladder, two players & 256 & \tl{solve\_parity\_fast} & 684 & 674 & 687 \\
+ladder, two players & 256 & \tl{check\_single\_perm} & 87.6 & 86.8 & 89.1 \\
+ladder, two players & 1,024 & \tl{solve\_parity\_fast} & 6,807 & 6,648 & 7,107 \\
+ladder, two players & 1,024 & \tl{check\_single\_perm} & 365 & 357 & 376 \\
+ladder, two players & 2,048 & \tl{solve\_parity\_fast} & 25,667 & 25,070 & 26,835 \\
+ladder, two players & 2,048 & \tl{check\_single\_perm} & 734 & 708 & 776 \\
+ladder, two players & 4,096 & \tl{solve\_parity\_fast} & 96,886 & 93,642 & 146,612 \\
+ladder, two players & 4,096 & \tl{check\_single\_perm} & 1,501 & 1,430 & 2,302 \\
+fairness formula & 576 & \tl{solve\_parity\_fast} & 742 & 648 & 954 \\
+fairness formula & 576 & \tl{check\_single\_perm} & 181 & 159 & 252 \\
+fairness formula & 2,304 & \tl{solve\_parity\_fast} & 3,341 & 3,301 & 5,024 \\
+fairness formula & 2,304 & \tl{check\_single\_perm} & 643 & 629 & 1,008 \\
+fairness formula & 4,608 & \tl{solve\_parity\_fast} & 8,995 & 8,507 & 14,591 \\
+fairness formula & 4,608 & \tl{check\_single\_perm} & 1,308 & 1,292 & 2,066 \\
+chained modules & 128 & \tl{monolithic\_solve} & 318 & 274 & 429 \\
+chained modules & 128 & \tl{openfix\_paste\_k} & 2.76 & 2.62 & 3.85 \\
+chained modules & 128 & \tl{openfix\_paste\_2way} & 0.98 & 0.96 & 1.56 \\
+chained modules & 128 & \tl{check\_pasted} & 43.5 & 41.6 & 66.8 \\
+chained modules & 256 & \tl{monolithic\_solve} & 975 & 630 & 1,001 \\
+chained modules & 256 & \tl{openfix\_paste\_k} & 9.23 & 5.04 & 9.35 \\
+chained modules & 256 & \tl{openfix\_paste\_2way} & 3.08 & 1.82 & 3.12 \\
+chained modules & 256 & \tl{check\_pasted} & 135 & 83.5 & 136 \\
+chained modules & 512 & \tl{monolithic\_solve} & 1,852 & 1,508 & 2,445 \\
+chained modules & 512 & \tl{openfix\_paste\_k} & 14.8 & 9.92 & 18.3 \\
+chained modules & 512 & \tl{openfix\_paste\_2way} & 4.23 & 3.49 & 5.98 \\
+chained modules & 512 & \tl{check\_pasted} & 206 & 168 & 275 \\
+chained modules & 1,024 & \tl{monolithic\_solve} & 4,623 & 4,180 & 6,066 \\
+chained modules & 1,024 & \tl{openfix\_paste\_k} & 23.9 & 22.0 & 28.4 \\
+chained modules & 1,024 & \tl{openfix\_paste\_2way} & 7.95 & 7.19 & 9.87 \\
+chained modules & 1,024 & \tl{check\_pasted} & 379 & 342 & 488 \\
+chained modules & 2,048 & \tl{monolithic\_solve} & 14,032 & 12,115 & 20,077 \\
+chained modules & 2,048 & \tl{openfix\_paste\_k} & 44.7 & 39.2 & 73.8 \\
+chained modules & 2,048 & \tl{openfix\_paste\_2way} & 15.2 & 14.3 & 23.8 \\
+chained modules & 2,048 & \tl{check\_pasted} & 740 & 703 & 1,123 \\
+chained modules & 4,096 & \tl{monolithic\_solve} & 51,859 & 46,090 & 63,544 \\
+chained modules & 4,096 & \tl{openfix\_paste\_k} & 113 & 82.7 & 145 \\
+chained modules & 4,096 & \tl{openfix\_paste\_2way} & 45.4 & 27.7 & 46.1 \\
+chained modules & 4,096 & \tl{check\_pasted} & 1,594 & 1,343 & 2,239 \\
+decompilation & 64 & \tl{shunting\_yard\_2n} & 9.37 & 9.23 & 16.5 \\
+decompilation & 64 & \tl{argmax\_tree\_quad} & 25.1 & 24.1 & 35.1 \\
+decompilation & 256 & \tl{shunting\_yard\_2n} & 42.3 & 39.5 & 49.6 \\
+decompilation & 256 & \tl{argmax\_tree\_quad} & 334 & 313 & 354 \\
+decompilation & 1,024 & \tl{shunting\_yard\_2n} & 166 & 162 & 198 \\
+decompilation & 1,024 & \tl{argmax\_tree\_quad} & 5,714 & 4,675 & 6,616 \\
+decompilation & 2,048 & \tl{shunting\_yard\_2n} & 513 & 424 & 533 \\
+decompilation & 2,048 & \tl{argmax\_tree\_quad} & 27,908 & 19,953 & 36,845 \\
+win & 64 & \tl{solve\_nonground} & 589 & 517 & 720 \\
+win & 64 & \tl{check\_loglinear} & 158 & 142 & 198 \\
+win & 128 & \tl{solve\_nonground} & 1,608 & 1,290 & 1,769 \\
+win & 128 & \tl{check\_loglinear} & 503 & 449 & 535 \\
+win & 256 & \tl{solve\_nonground} & 3,531 & 3,189 & 4,225 \\
+win & 256 & \tl{check\_loglinear} & 1,196 & 1,134 & 1,362 \\
+win & 512 & \tl{solve\_nonground} & 6,840 & 5,562 & 7,907 \\
+win & 512 & \tl{check\_loglinear} & 2,855 & 2,307 & 2,979 \\
+win & 1,024 & \tl{solve\_nonground} & 11,578 & 9,980 & 14,073 \\
+win & 1,024 & \tl{check\_loglinear} & 7,360 & 6,732 & 8,392 \\
+access & 64 & \tl{solve\_nonground} & 1,945 & 1,856 & 2,041 \\
+access & 64 & \tl{check\_loglinear} & 670 & 631 & 688 \\
+access & 128 & \tl{solve\_nonground} & 4,340 & 3,973 & 5,641 \\
+access & 128 & \tl{check\_loglinear} & 1,549 & 1,421 & 2,312 \\
+access & 256 & \tl{solve\_nonground} & 8,900 & 7,984 & 12,313 \\
+access & 256 & \tl{check\_loglinear} & 4,434 & 3,071 & 5,095 \\
+access & 512 & \tl{solve\_nonground} & 16,726 & 16,069 & 17,614 \\
+access & 512 & \tl{check\_loglinear} & 7,170 & 6,891 & 11,573 \\
+access & 1,024 & \tl{solve\_nonground} & 43,443 & 38,414 & 48,473 \\
+access & 1,024 & \tl{check\_loglinear} & 22,749 & 19,952 & 33,005 \\
+sparse access & 64 & \tl{check\_sparse\_guarded} & 114 & 105 & 142 \\
+sparse access & 64 & \tl{check\_full\_envelope} & 11,858 & 11,422 & 13,038 \\
+sparse access & 128 & \tl{check\_sparse\_guarded} & 258 & 246 & 327 \\
+sparse access & 128 & \tl{check\_full\_envelope} & 58,485 & 53,320 & 61,406 \\
+sparse access & 256 & \tl{check\_sparse\_guarded} & 566 & 518 & 665 \\
+sparse access & 256 & \tl{check\_full\_envelope} & 270,294 & 258,255 & 275,347 \\
+sparse access & 512 & \tl{check\_sparse\_guarded} & 1,125 & 1,111 & 1,141 \\
+sparse access & 1,024 & \tl{check\_sparse\_guarded} & 2,475 & 2,415 & 2,719 \\}
+\newcommand{\GrowASolve}{\draw[solve] plot coordinates {(6.0000,2.5338) (8.0000,3.5776) (10.0000,4.7623) (12.0000,5.9485)};}
+\newcommand{\GrowACheck}{\draw[check] plot coordinates {(6.0000,1.0408) (8.0000,1.8210) (10.0000,2.2281) (12.0000,2.8394)};}
+\newcommand{\GrowBSolve}{\draw[solve] plot coordinates {(6.0000,2.3163) (8.0000,3.3443) (10.0000,4.5433) (12.0000,5.8300)};}
+\newcommand{\GrowBCheck}{\draw[check] plot coordinates {(6.0000,1.7341) (8.0000,2.3180) (10.0000,2.9586) (12.0000,3.5637)};}
+\newcommand{\GrowCSolve}{\draw[solve] plot coordinates {(6.0000,2.0451) (8.0000,2.8353) (10.0000,3.8330) (11.0000,4.4094) (12.0000,4.9863)};}
+\newcommand{\GrowCCheck}{\draw[check] plot coordinates {(6.0000,1.3581) (8.0000,1.9424) (10.0000,2.5625) (11.0000,2.8658) (12.0000,3.1763)};}
+\newcommand{\NChainSolve}{888}
+\newcommand{\NChainCheck}{0.69}
+\newcommand{\NChainRatio}{1{,}285}
+\newcommand{\NNetRatio}{185}
+\newcommand{\NLadderRatio}{64.6}
+\newcommand{\NFairRatio}{6.87}
+\newcommand{\NLadderCheck}{1.50}
+\newcommand{\NJoinLow}{1.57}
+\newcommand{\NJoinHigh}{3.73}
+\newcommand{\NSparseTime}{2.48}
+\newcommand{\NSparseMid}{0.57}
+\newcommand{\NFullMid}{270}
+\newcommand{\NSparseRatio}{477}
+\newcommand{\NPasteRatio}{459}
+\newcommand{\NPasteTime}{113}
+\newcommand{\NPasteSolve}{51.9}
+\newcommand{\NPasteCheck}{1.59}
+\newcommand{\NTermTime}{0.51}
+\newcommand{\NTermSlow}{27.9}
+\newcommand{\NOpLow}{36}
+\newcommand{\NOpHigh}{43}
+\newcommand{\NVisitLow}{76}
+\newcommand{\NVisitHigh}{128}
+\newcommand{\NLoadLow}{32}
+\newcommand{\NLoadHigh}{35}
+\newcommand{\NThreads}{48}
+\newcommand{\NProcessor}{AMD EPYC-Milan}
+\newcommand{\NRunId}{FIXCERT-20261227T100134Z}
+\newcommand{\NBinaryDigest}{d380e46f19d3a18b70bb589ae7de7d89514216625d39cdf1868623d04cfe52e6}

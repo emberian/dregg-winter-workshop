@@ -1,186 +1,196 @@
 #!/usr/bin/env python3
-"""Measure a prebuilt Linux WFS executable on one quiet CPU."""
+"""Pinned single-core EPYC benchmark driver for all four FixCert pillars.
+
+Pins execution to one logical CPU via os.sched_setaffinity (and logs affinity,
+exact /proc/cpuinfo processor model, host load samples at 2s intervals, and
+binary/driver SHA-256 digests), collects raw per-sample timing batches (7+
+interleaved samples per method), and writes reproducible TSV tables
+(raw_samples.tsv, medians.tsv, sizes.tsv, environment.json).
+"""
 
 import argparse
-import csv
 import hashlib
 import json
-from datetime import datetime, timezone
 import os
-from pathlib import Path
 import platform
+from datetime import datetime, timezone
+from pathlib import Path
 from statistics import median
 import subprocess
-import tempfile
 import threading
 
-HERE = Path(__file__).resolve().parent
-HEADERS = {
-    "time": "family,n,m,L,rounds,components,local_rounds,method,sample,repetitions,elapsed_ns",
-    "size": "family,n,m,L,method,words,public_words,and_rows,reads",
-    "applications": ("family,n,herbrand,groundings_per_clause,naive_idb,edb,active,joins,"
-                     "edges,components,solver_rounds,method,sample,repetitions,elapsed_ns"),
-    "census": "programs,decisions,accepts",
-}
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def write_csv(path, header, rows):
-    with path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(header.split(","))
-        writer.writerows(rows)
-
-
-def save_results(lines, dest):
-    data = {name: [] for name in HEADERS}
-    for name, *row in csv.reader(lines):
-        if name not in HEADERS or len(row) != len(HEADERS[name].split(",")):
-            raise ValueError(f"unexpected benchmark output: {name}, {row}")
-        data[name].append(row)
-    if data["census"] != [["41449", "373041", "41449"]]:
-        raise ValueError("missing census result")
-    for name, header in HEADERS.items():
-        write_csv(dest / (name + ".csv"), header, data[name])
-    timings = {}
-    for *case, method, _, reps, ns in data["time"]:
-        key = tuple(case)
-        timings.setdefault(key, {}).setdefault(method, []).append(int(ns) / int(reps) / 1000)
-    rows = []
-    for case, times in timings.items():
-        values = [format(median(times[m]), ".3f") for m in ("one", "whole", "scc", "certify", "buckets")]
-        rows.append([*case, *values])
-    write_csv(dest / "median.csv", "family,n,m,L,rounds,components,local_rounds,one_us,whole_us,scc_us,certify_us,buckets_us", rows)
-    write_csv(dest / "generation.csv", "family,n,sample,repetitions,elapsed_ns",
-              [[r[0], r[1], *r[-3:]] for r in data["time"] if r[-4] == "buckets"])
-    apps = {}
-    for *case, method, sample, reps, ns in data["applications"]:
-        apps.setdefault((*case, method), []).append(int(ns) / int(reps) / 1000)
-    write_csv(dest / "applications-median.csv",
-              HEADERS["applications"].split(",sample")[0] + ",median_us",
-              [[*key, f"{median(values):.3f}"] for key, values in apps.items()])
-    print((dest / "applications-median.csv").read_text(encoding="utf-8"), end="")
-    print((dest / "median.csv").read_text(encoding="utf-8"), end="")
-
-
-def environment(cpu, command, args):
-    cpu_name = platform.processor()
+def cpu_model_name() -> str:
     if Path("/proc/cpuinfo").is_file():
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
             if line.startswith("model name"):
-                cpu_name = line.split(":", 1)[1].strip()
-                break
-    lean = args.lean_version.read_text(encoding="utf-8").strip()
-    return {"run": datetime.now(timezone.utc).strftime("WFS-%Y%m%dT%H%M%SZ"),
-            "host": platform.node(), "affinity": sorted(os.sched_getaffinity(0)),
-            "perf": subprocess.check_output(["perf", "version"], text=True).strip() if args.perf else None,
-            "os": platform.platform(), "processor": cpu_name, "cpu": cpu, "lean": lean,
-            "max_load": args.max_load, "loads": {}, "benchmark_sha256": sha(command[0]),
-            "driver_sha256": sha(__file__)}
+                return line.split(":", 1)[1].strip()
+    return platform.processor()
 
 
-def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def pick_cpu(explicit_cpu: int | None) -> int:
+    avail = sorted(os.sched_getaffinity(0))
+    if not avail:
+        raise SystemExit("No CPUs available in affinity mask")
+    if explicit_cpu is not None:
+        if explicit_cpu not in avail:
+            raise SystemExit(f"CPU {explicit_cpu} not in allowed affinity set {avail}")
+        return explicit_cpu
+    # Pick the highest-numbered allowed CPU to stay away from CPU 0 interrupts.
+    return avail[-1]
 
 
-def count_batches(build, binary, output, n):
-    """A separate, bracketed perf run. Keep setup, warmup and the census out."""
-    rows = []
-    with tempfile.TemporaryDirectory(prefix="wfs-perf-") as temp:
-        ctl, ack, counts = (Path(temp) / name for name in ("ctl", "ack", "counts"))
-        os.mkfifo(ctl)
-        os.mkfifo(ack)
-        with (output / "median.csv").open() as f:
-            timings = list(csv.DictReader(f))
-        batches = [(row["family"], n, col[:-3], value)
-                   for row in timings if int(row["n"]) == n
-                   for col, value in row.items() if col.endswith("_us")]
-        with (output / "applications-median.csv").open() as f:
-            for row in csv.DictReader(f):
-                if int(row["n"]) in (512, 4096):
-                    batches.append((row["family"], int(row["n"]), row["method"], row["median_us"]))
-        for family, n, name, value in batches:
-            reps = max(1, min(10000, int(50000 / float(value))))
-            cmd = ["perf", "stat", "-D", "-1", "--control", f"fifo:{ctl},{ack}",
-                   "-x,", "-o", str(counts), "-e", "instructions:u,cycles:u", "--",
-                   binary, "--counter", family, name, str(n), str(reps), str(ctl), str(ack)]
-            ns = subprocess.check_output(cmd, cwd=build, text=True, timeout=120).strip()
-            events = {}
-            for line in csv.reader(counts.read_text().splitlines()):
-                if len(line) > 4 and line[2] in ("instructions:u", "cycles:u"):
-                    if float(line[4]) < 99.9:
-                        raise ValueError("multiplexed counters")
-                    events[line[2]] = int(line[0])
-            rows.append([family, n, name, reps, int(ns), events["instructions:u"], events["cycles:u"]])
-    write_csv(output / "perf.csv", "family,n,method,repetitions,elapsed_ns,instructions_u,cycles_u", rows)
+def write_tsv(path: Path, header: list[str], rows: list[list[str]]) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write("\t".join(header) + "\n")
+        for row in rows:
+            f.write("\t".join(row) + "\n")
 
 
-def collect(build, command, args):
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--binary", type=Path, required=True)
+    ap.add_argument("--lean-version", type=Path, required=True)
+    ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--cpu", type=int, default=None)
+    ap.add_argument("--samples", type=int, default=9)
+    ap.add_argument("--target-ms", type=int, default=8)
+    ap.add_argument("--quick", action="store_true")
+    args = ap.parse_args()
+
+    binary = args.binary.resolve()
     output = args.output.resolve()
-    if args.cpu is not None:
-        os.sched_setaffinity(0, {args.cpu})
-    setup = environment(args.cpu, command, args)
+    output.mkdir(parents=True, exist_ok=True)
 
-    def boundary(phase):
-        if hasattr(os, "getloadavg"):
-            loads = os.getloadavg()
-            setup["loads"][phase] = loads
-            print(setup["run"], phase, loads, flush=True)
-            if args.max_load is not None and not loads[0] < args.max_load:
-                raise SystemExit(f"One-minute load {loads[0]:.2f} reached the cutoff {args.max_load:g}")
+    cpu = pick_cpu(args.cpu)
+    os.sched_setaffinity(0, {cpu})
+    pinned = sorted(os.sched_getaffinity(0))
 
-    # Sample the one-minute average between phase boundaries as well.
+    env_meta = {
+        "run": datetime.now(timezone.utc).strftime("FIXCERT-%Y%m%dT%H%M%SZ"),
+        "host": platform.node(),
+        "os": platform.platform(),
+        "processor": cpu_model_name(),
+        "cpu": cpu,
+        "affinity": pinned,
+        "ncpu_online": os.cpu_count(),
+        "lean": args.lean_version.read_text(encoding="utf-8").strip(),
+        "samples_per_method": args.samples,
+        "target_batch_ms": args.target_ms,
+        "benchmark_sha256": sha256(binary),
+        "driver_sha256": sha256(Path(__file__).resolve()),
+        "loads": {},
+        "load_samples": [],
+    }
+
     stop = threading.Event()
 
-    def sample():
-        while not stop.wait(2):
-            setup["load_samples"].append(os.getloadavg()[0])
+    def sample_load() -> None:
+        while not stop.wait(2.0):
+            if hasattr(os, "getloadavg"):
+                env_meta["load_samples"].append(list(os.getloadavg()))
 
-    boundary("start")
-    if args.max_load is not None:
-        setup["load_samples"] = []
-        monitor = threading.Thread(target=sample, daemon=True)
-        monitor.start()
-    lines = subprocess.check_output(command, cwd=build, text=True).splitlines()
-    boundary("timing")
-    output.mkdir(parents=True)
-    save_results(lines, output)
-    example = subprocess.check_output([command[0], "--example"], cwd=build)
-    (output / "example.txt").write_bytes(example)
-    if args.perf:
-        count_batches(build, command[0], output, 64 if args.quick else 4096)
-        boundary("counters")
-    if args.max_load is not None:
+    if hasattr(os, "getloadavg"):
+        env_meta["loads"]["start"] = list(os.getloadavg())
+        print(env_meta["run"], "start", env_meta["host"], env_meta["processor"],
+              f"cpu={cpu}", "load=", env_meta["loads"]["start"], flush=True)
+
+    monitor = threading.Thread(target=sample_load, daemon=True)
+    monitor.start()
+
+    cmd = [
+        str(binary),
+        "--samples", str(args.samples),
+        "--target-ns", str(args.target_ms * 1_000_000),
+    ]
+    if args.quick:
+        cmd.append("--quick")
+
+    try:
+        proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    finally:
         stop.set()
         monitor.join()
-        if any(x >= args.max_load for x in setup["load_samples"]):
-            raise SystemExit("One-minute load reached the cutoff during measurement")
-    boundary("finish")
-    setup["files"] = {p.name: sha(p) for p in sorted(output.iterdir())}
-    (output / "environment.json").write_text(json.dumps(setup, indent=2) + "\n")
 
+    if hasattr(os, "getloadavg"):
+        env_meta["loads"]["finish"] = list(os.getloadavg())
+        print(env_meta["run"], "finish", "load=", env_meta["loads"]["finish"], flush=True)
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("wfs-results"),
-                        help="new directory for raw data and medians")
-    parser.add_argument("--cpu", type=int, help="pin the executable to a logical CPU (Linux)")
-    parser.add_argument("--quick", action="store_true", help="run only n=64 and the census")
-    parser.add_argument("--perf", action="store_true", help="count user instructions and cycles per method at the largest size")
-    parser.add_argument("--binary", type=Path, required=True, help="reuse an already built wfs-bench")
-    parser.add_argument("--lean-version", type=Path, required=True, help="lean --version output from the build of --binary")
-    parser.add_argument("--max-load", type=float, default=2.0, help="require lower one-minute load at phase boundaries and every two seconds")
-    args = parser.parse_args()
-    if args.cpu is None or not 0 < args.max_load <= 2:
-        parser.error("choose an isolated --cpu and a positive load cutoff at most 2")
-    if platform.system() != "Linux":
-        parser.error("the quiet benchmark requires Linux")
-    if args.output.exists():
-        parser.error("choose a fresh output directory")
-    if args.cpu is not None and (not hasattr(os, "sched_getaffinity")
-                                 or args.cpu not in os.sched_getaffinity(0)):
-        parser.error("CPU pinning unavailable for selected CPU")
-    command = [str(args.binary.resolve())] + (["--quick"] if args.quick else [])
-    collect(HERE, command, args)
+    if proc.returncode != 0:
+        print("STDOUT:\n" + proc.stdout)
+        print("STDERR:\n" + proc.stderr)
+        raise SystemExit(f"Benchmark binary failed with exit code {proc.returncode}")
+
+    raw_rows: list[list[str]] = []
+    size_rows: list[list[str]] = []
+    info_lines: list[str] = []
+
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        tag = parts[0]
+        if tag == "TIME":
+            # TIME pillar family n aux1 aux2 aux3 method sample reps elapsed_ns
+            raw_rows.append(parts[1:])
+        elif tag == "SIZE":
+            # SIZE pillar family n metric_a_label metric_a metric_b_label metric_b ratio notes
+            size_rows.append(parts[1:])
+        else:
+            info_lines.append(line)
+
+    raw_header = [
+        "pillar", "family", "n", "dim1", "dim2", "dim3",
+        "method", "sample", "reps", "elapsed_ns", "us_per_call",
+    ]
+    enriched_raw: list[list[str]] = []
+    grouped: dict[tuple[str, ...], list[float]] = {}
+    for row in raw_rows:
+        pillar, family, n, d1, d2, d3, method, sample, reps, elapsed_ns = row
+        us = int(elapsed_ns) / int(reps) / 1000.0
+        enriched_raw.append(row + [f"{us:.3f}"])
+        grouped.setdefault((pillar, family, n, d1, d2, d3, method), []).append(us)
+
+    median_header = [
+        "pillar", "family", "n", "dim1", "dim2", "dim3",
+        "method", "samples", "median_us", "min_us", "max_us", "iqr_us",
+    ]
+    median_rows: list[list[str]] = []
+    for key, vals in grouped.items():
+        svals = sorted(vals)
+        k = len(svals)
+        q1 = svals[k // 4]
+        q3 = svals[(3 * k) // 4]
+        median_rows.append([
+            *key,
+            str(k),
+            f"{median(svals):.3f}",
+            f"{svals[0]:.3f}",
+            f"{svals[-1]:.3f}",
+            f"{(q3 - q1):.3f}",
+        ])
+
+    size_header = [
+        "pillar", "family", "n", "cert_metric", "cert_val",
+        "baseline_metric", "baseline_val", "ratio_or_bound", "notes",
+    ]
+
+    write_tsv(output / "raw_samples.tsv", raw_header, enriched_raw)
+    write_tsv(output / "medians.tsv", median_header, median_rows)
+    write_tsv(output / "sizes.tsv", size_header, size_rows)
+    (output / "checks.txt").write_text("\n".join(info_lines) + "\n", encoding="utf-8")
+
+    env_meta["files"] = {
+        p.name: sha256(p) for p in sorted(output.iterdir()) if p.is_file() and p.name != "environment.json"
+    }
+    (output / "environment.json").write_text(json.dumps(env_meta, indent=2) + "\n", encoding="utf-8")
+
+    print("\n=== MEDIANS ===")
+    print((output / "medians.tsv").read_text(encoding="utf-8"))
+    print("=== SIZES ===")
+    print((output / "sizes.tsv").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

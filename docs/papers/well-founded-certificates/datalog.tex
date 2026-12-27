@@ -1,0 +1,61 @@
+\section{Rules with Variables}\label{sec:datalog}
+
+\subsection{Certificates as Tables}
+
+Programs are seldom written ground. The rules of the example, without $g$ and $h$, are the instances of the one clause
+\begin{equation}\label{eq:win}
+\rel{win}(X) \leftarrow \rel{move}(X,Y),\ \neg \rel{win}(Y)
+\end{equation}
+over the eight moves. A \emph{Datalog program} is a finite list of such clauses over relations of fixed arity, with constants from $\mathbb{N}$. It is \emph{safe} if every variable of a clause occurs in a
+positive premise. With a database $D$ of facts and a domain $\{0,\dots,N-1\}$ it stands for the ground program of all instances. Over six positions, there are 42 possible facts and 36 instances of~\eqref{eq:win}. A certificate should have the size of the facts that matter.
+
+The tie in test~(2) makes this possible. Grant every negated premise and close $D$ under the remaining positive clauses. A fact that is not derived even then has in each instance a positive premise that is not derived either. All these facts are false together, at rank $0$, and need not be listed.
+
+A \emph{table certificate} for $(P,D)$ is a strictly sorted list $A$ of facts with a truth value and a rank for each such that
+\begin{enumerate}[label=(\alph*),leftmargin=2.1em]
+\item $A$ contains $D$ and is closed: if a substitution maps all positive premises of a clause into $A$, the head is in $A$;
+\item the values and ranks are a single-rank certificate for the instances of (a), without their negated premises outside $A$.
+\end{enumerate}
+In the example the table has 13 rows, the eight moves and $\rel{win}(a)$ to $\rel{win}(e)$. There is no row for $\rel{win}(f)$, which is false. The rank is $0$ for the moves, $1$ for $\rel{win}(c)$ and $\rel{win}(e)$, and
+$2$ for the undefined $\rel{win}(a)$, $\rel{win}(b)$ and $\rel{win}(d)$.
+
+\begin{thm}[tables]\label{thm:table}
+For a table $A$ with truth values, some ranks form a table certificate if and only if the program is safe and well formed, $A$ is sorted, typed and closed, and the values, with all facts outside $A$ false, are the
+well-founded model over every domain that contains the constants of $P$, $D$ and $A$.
+\end{thm}
+
+Nothing in the certificate mentions $N$, so one table serves all sufficiently large domains.
+
+\subsection{Search in Place of Indexing}
+
+For ground programs every premise is a number, and the checker reads its rank in one step. Here premises are facts that have to be found, and the instances of condition~(a) are
+the results of joins. A hash table finds a fact in constant expected time but gives no such bound in the worst case. The table is sorted, so binary search does.
+
+To join the premises of a clause with $A$, take the first premise, find by two binary searches the contiguous range of rows that match its relation and those leading arguments that are already known. Test the other arguments on each row of the range, and continue from each match with the next premise. This handles any number of premises, cyclic
+joins included. Each resulting instance is translated to row numbers by one search per fact, and the ground scan of Section~\ref{sec:wfs} finishes the check.
+
+\begin{thm}[loglinear bound]\label{thm:loglinear}
+Let the clauses number $c$, let $J$ be the number of rows that the joins inspect, matching or not, let $\ell = \lfloor \log_2 \max(1,|A|) \rfloor$, and let the resulting ground program have $m$ rules and $L$ premises. The checker takes at most
+\[ 2\,(c + |D| + |A| + J + m + L)\,(\ell + 3) \]
+comparisons and visits, for every input, accepted or not.
+\end{thm}
+
+Variables thus add a logarithmic factor for each inspected row to the linear check of ground rules. The number $J$ depends on the order of the premises, and it can exceed the number of results when a partial match has no continuation.
+
+\subsection{Leaving out Blocked Facts}
+
+Closure can still force many false facts into the table. In
+\begin{equation}\label{eq:allow}
+\rel{allow}(X,Y) \leftarrow \rel{user}(X),\ \rel{item}(Y),\ \neg \rel{locked}(Y)
+\end{equation}
+with $N$ users, $N$ items and all items but one locked, only $N$ facts $\rel{allow}(x,y)$ are true, but a closed table lists all $N^2$. The absent facts are false for a reason that is in the table, the true fact $\rel{locked}(y)$.
+
+A \emph{guarded} table certificate uses this. It names a cut $g$ in the ranks. An instance with its positive premises in $A$ may now have its head outside $A$, if one of its negated premises is a true fact of rank below $g$. The omitted facts are inserted at rank $g$, and all ranks of the table from $g$ on are raised by one, so that the omitted facts come after their guards and before all atoms
+that rely on their falsity. Two conditions keep this sound: in the table, a true fact that relies on the falsity of an omitted one has rank at least $g$, and no fact that is false below $g$ has an instance with a positive premise outside the table.
+
+\begin{thm}[guarded tables]\label{thm:guarded}
+Every guarded table certificate determines the well-founded model over every domain that contains the constants, with all facts outside the table false, and every model has one. For clause~\eqref{eq:allow} and every $N \geq 1$ there is a guarded certificate with $4N-1$ rows, while every closed table has at
+least $N^2 + 3N - 1$.
+\end{thm}
+
+The condition on the guard is necessary. For $p \leftarrow \neg q$ and $q \leftarrow \neg p$ the table with $p$ alone, omitting $q$ without a guard, would certify $p$ as true, although both are undefined.

@@ -1,20 +1,12 @@
-% Median times on the guarded chain, both axes logarithmic. The points come from tab-growth.tex.
-\begin{tikzpicture}[x=0.93cm,y=0.62cm]
-\tikzset{scc/.style={mark=*,mark size=0.8mm},
-  one/.style={mark=*,mark size=0.8mm,mark options={fill=white}},
-  buckets/.style={mark=square*,mark size=0.7mm,mark options={fill=black!45}}}
-\foreach \e/\t in {0/1\,\textmu s,1/10\,\textmu s,2/100\,\textmu s,3/1\,ms,4/10\,ms,5/100\,ms,6/1\,s} {
-  \draw[black!12] (5.7,\e) -- (12.3,\e); \node[lbl,anchor=east] at (5.65,\e) {\t};}
-\foreach \n/\e in {64/6,256/8,{1{,}024}/10,{4{,}096}/12} {
-  \draw (\e,-0.35) -- (\e,-0.45); \node[lbl,anchor=north] at (\e,-0.5) {\n};}
-\draw (5.7,-0.35) -- (12.3,-0.35);
-\node[lbl,anchor=north] at (9,-1.15) {atoms $n$};
-\GrowSolve
-\GrowCheck
-\GrowRank
-\node[lbl,anchor=south east] at (9.75,4.45) {certifying solver};
-\node[lbl,anchor=south east] at (9.6,1.85) {checking the certificate};
-\node[lbl,anchor=north west] at (9.2,0.75) {generating the ranks};
-\draw[<->] (12.25,2.62) -- (12.25,5.52);
-\node[lbl,anchor=west] at (12.32,4.07) {$\GrowRatio\times$};
+% Solving and checking on logarithmic axes. The series are in numbers.tex, in units of log2 n and log10 microseconds.
+\begin{tikzpicture}[x=0.52cm,y=0.5cm]
+\foreach \s/\title/\sol/\chk in {0/{guarded chain}/\GrowASolve/\GrowACheck,8.1/{threshold network}/\GrowBSolve/\GrowBCheck,16.2/{ladder, two players}/\GrowCSolve/\GrowCCheck} {
+\begin{scope}[shift={(\s,0)}]
+\draw (5.5,0.7) rectangle (12.5,6.3);
+\foreach \e in {1,2,3,4,5,6} \draw[black!20] (5.5,\e) -- (12.5,\e);
+\foreach \x/\n in {6/64,8/256,10/1k,12/4k} {\draw (\x,0.7) -- (\x,0.85); \node[lbl] at (\x,0.25) {\n};}
+\node[lbl] at (9,6.75) {\title};
+\sol \chk
+\end{scope}}
+\foreach \e/\t in {1/{10\,\textmu s},2/{100\,\textmu s},3/{1\,ms},4/{10\,ms},5/{100\,ms},6/{1\,s}} \node[lbl,anchor=east] at (5.4,\e) {\t};
 \end{tikzpicture}

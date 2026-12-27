@@ -1,0 +1,132 @@
+\section{Well-Founded Models at Depth Two}\label{sec:wfs}
+
+\subsection{Rules with Negation as a Nested Fixpoint}
+
+A \emph{ground normal program} is a finite list of rules $h \leftarrow b_1, \dots, b_k, \neg c_1, \dots, \neg c_l$ over a set $\At$ of $n$ atoms. For a set $J$ of atoms, delete every rule that negates an
+atom of $J$ and drop the other negated premises. The remaining positive program has a least model $\G(J)$~\cite{gelfond1988stable}. Assuming more
+atoms true leaves fewer rules, so $\G$ reverses inclusion and $\G^2$ is monotone. The \emph{well-founded model} has the
+true atoms $\Ts$, the least fixpoint of $\G^2$, and the false atoms $\Fs = \At \setminus \G(\Ts)$. The others are undefined~\cite{vangelder1993alternating}.
+
+Read the graph of Figure~\ref{fig:game} once more, now as a game in which the two players alternate and a player without a move loses. A position is won if
+some successor is lost, or
+\[ v \leftarrow \neg u \quad \text{for every edge } v \to u. \]
+There is no rule for $f$, so $f$ is false, and $c$ and $e$ are true. The other rules say that $a$ holds if $b$ does not, $b$ if $a$ does not, and $d$ if $a$ does not. So $a$, $b$ and $d$ are undefined:
+the players can move among them forever.
+
+\para{Two nested fixpoints.} That $a$ is false means that every attempt to derive it meets an obstacle, forever if need be, which is a greatest
+fixpoint. That $a$ is true means that a finite derivation exists whose negated atoms are false in this sense, a least fixpoint around the greatest one. To
+write this as a formula, let the worlds of a frame be the atoms and the rules, and let the relation $\mathsf{r}$ lead from an atom to its rules,
+$\mathsf{p}$ from a rule to its positive premises, and $\mathsf{n}$ from a rule to its negated atoms.
+
+\begin{thm}[depth two]\label{thm:unify}
+An atom is true in the well-founded model exactly if it satisfies
+\[ \tau = \mu X.\, \dia{\mathsf{r}}\bigl( \bx{\mathsf{p}} X \wedge \bx{\mathsf{n}}\, \nu Y.\, \bx{\mathsf{r}} (\dia{\mathsf{p}} Y \vee \dia{\mathsf{n}} X) \bigr) \]
+and false exactly if it satisfies $\nu Y.\, \bx{\mathsf{r}} (\dia{\mathsf{p}} Y \vee \dia{\mathsf{n}} \tau)$.
+\end{thm}
+
+The inner fixpoint at a value $X$ is the set of atoms outside $\G(X)$, the greatest unfounded set of~\cite{vangelder1991wfs}, and one unfolding of the outer one derives the heads whose premises are true or, under negation, in
+that set. The variable $X$ of the least fixpoint occurs inside the greatest one, so the alternation is real. The frame has at most $n + 2m + L$ worlds and edges for $m$ rules
+with $L$ premises.
+
+By Theorem~\ref{thm:modal} the well-founded model therefore has a single-rank certificate already. It is not yet a good one. It needs two games, with 13 and 19 occurrences of subformulas
+for each world, and a stack for each. We now ask what the special form of these formulas makes unnecessary.
+
+\subsection{Ties in Place of Intervals}
+
+An infinite play in these games does one of two things. It may cross negation infinitely often, as between $a$ and $b$, and then neither ``true'' nor ``false'' has been
+established. Or it eventually runs through positive premises only. An atom that wants to be true loses such a play, and an atom that claims to be false wins it. Hence
+only one kind of cycle may support a claim: a cycle of positive premises among \emph{false} atoms. In the terms of
+Section~\ref{sec:parity}, only such cycles need jumps, and all their atoms may share one rank (Figure~\ref{fig:collapse}). With ties allowed there, all other support can strictly descend. No interval is
+left to test, and the ranks need not be different.
+
+\begin{figure*}[t]
+\centering
+\input{figures/collapse}
+\caption{Circular support in the two tests. Left: at arbitrary depth an edge may return over an interval that its source dominates, and the left end $L$ comes from the
+stack. Right: at depth two only false atoms may support each other in a cycle, and a comparison with ties suffices.}\label{fig:collapse}
+\end{figure*}
+
+\para{Threshold rules.} The argument does not depend on rules being conjunctions, only on a rule becoming easier to satisfy when more premises hold. We therefore state it for \emph{threshold rules}. A threshold rule $\rho$ has a
+head, a list of weighted positive premises, a list of weighted negated premises and a threshold $\theta$, all weights and thresholds being natural numbers. For sets $X$ and $Y$ of atoms its \emph{score} $s_\rho(X, Y)$ is the total weight
+of the positive premises in $X$ and of the negated premises in $Y$, and $\rho$ \emph{fires} at $(X,Y)$ if $s_\rho(X,Y) \geq \theta$. A normal rule is the case of unit weights with $\theta$ the
+number of premises. Negative weights reduce to this form by moving them to the complementary literal. With ``fires at $(X, \At\setminus J)$'' in place of the reduct, $\G$ and the well-founded model are defined as before~\cite{pelov2007wellfounded}.
+
+We extend the example by two atoms,
+\begin{equation}\label{eq:rules}
+\begin{aligned}
+g &\leftarrow 2\,c + e + a \geq 3, \\
+h &\leftarrow h + d \geq 2.
+\end{aligned}
+\end{equation}
+The premises $c$ and $e$ alone reach the threshold of $g$, so $g$ is true although $a$ is undefined. The rule for $h$ cannot fire without $h$, so $h$ is false.
+
+An \emph{interpretation} is a pair of disjoint sets $T$ and $F$ of atoms. We write $U$ for the atoms in neither, and for a set $X$ and an atom $a$ we write $X_{<a}$ and $X_{\leq a}$ for the members of $X$ with rank below $r(a)$ and
+at most $r(a)$.
+
+\begin{dfn}[single-rank certificate of an interpretation]\label{def:wfs}
+An interpretation $(T,F)$ with a rank $r : \At \to \{0,\dots,n-1\}$ is a \emph{single-rank certificate} for a program of threshold rules if
+\begin{enumerate}[label=(\arabic*),leftmargin=2.1em]
+\item every rule that fires at $(T,F)$ has its head in $T$, and every $a \in T$ has a rule that fires at $(T_{<a}, F_{<a})$;
+\item no rule for an atom $a \in F$ fires at $(\At \setminus F_{\leq a},\, \At \setminus T_{<a})$;
+\item every $a \in U$ has a rule that fires at $\bigl((T \cup U)_{<a},\, \At \setminus T\bigr)$.
+\end{enumerate}
+\end{dfn}
+
+Test~(2) grants a rule every premise that has not been ruled out earlier, or at the same rank for positive ones, and asks that the rule still fail. For a normal rule this
+means that some positive premise is in $F$ with $r(b) \leq r(a)$, or some negated atom is in $T$ with $r(c) < r(a)$. For the example,
+\[ r(a,\dots,h) = (5,5,2,5,2,0,4,0) \]
+is a certificate for $T = \{c, e, g\}$ and $F = \{f, h\}$. The atom $h$ is ruled out at its own rank by the tie that test~(2) admits: without $h$ its rule scores at most $1$. The support of $g$ has rank $2 < 4$. The undefined
+atoms $a$, $b$ and $d$ have rules with only negated premises that are not true.
+
+\begin{thm}[exactness at depth two]\label{thm:wfs}
+An interpretation of a program of threshold rules has a single-rank certificate if and only if it is the well-founded model.
+\end{thm}
+
+\emph{A certificate implies the model.} By induction on $k$ we show that true atoms of rank $k$ are in $\Ts$ and false atoms of rank at most $k$ are in $\Fs$. Let $X$ be the set of these false atoms. True atoms of
+smaller rank are in $\Ts$ by induction, so by test~(2) no rule for an atom of $X$ fires when all atoms outside $X$ are granted and only $\Ts$ is refused under negation. No atom of $X$ can then be the first to be derived in $\G(\Ts)$, and
+$X \subseteq \Fs$. The rule of test~(1) for a true atom of rank $k$ has its support in $\Ts$ and $X$, so its head is in $\Ts$. For the converse inclusions, $\At \setminus F$ is closed under the rules at $T$ by test~(2), and each of its atoms
+is derivable there in the order of ranks, by test~(1) or~(3). So $\G(T) = \At \setminus F$. With closure in test~(1) it follows that no stage of the computation of the model leaves $(T,F)$.
+
+\emph{The model has a certificate.} Compute the model in stages, where each stage adds the heads of rules that fire at the current pair, and all atoms that are not in $\G$ of the current true set. Rank the
+decided atoms by their stage, then the undefined ones by the step at which $\G(\Ts)$ derives them, and let the rank be the number of atoms that come strictly before. Atoms that become false in one stage tie, which is what test~(2) admits. \qed
+
+\smallskip
+The tests need no reduct, no order among the rules and no stack. A checker adds up, for each rule, the weights that each test admits.
+
+\begin{thm}[one scan]\label{thm:scan}
+For a program of $n$ atoms and $m$ threshold rules with $L$ premises in all, stored in arrays, a checker accepts exactly the single-rank certificates with $2n + m + L$ visits to atoms, rules and premises.
+\end{thm}
+
+For the example these are 39 visits. The accumulators switch from machine words to unbounded integers on overflow, so the answer is exact for all weights. By Theorem~\ref{thm:unify} the two kinds of certificates agree on every normal program:
+the single rank decides an atom as the two parity certificates do.
+
+\subsection{Approximation Operators}
+
+The step from normal rules to thresholds is an instance of a general fact. Approximation fixpoint theory~\cite{denecker2000approximations,fitting2002fixpoint} replaces a lattice of truth assignments by the square of
+pairs $(x,y)$, where $x$ collects what is certain and $y$ what is possible. The square has two orders, by truth and by precision~\cite{ginsberg1988multivalued}. A consequence operator $f(x,y)$ that increases in $x$ and decreases in $y$ determines the
+reduct operator $\G(y) = \mathrm{lfp}\, f(\cdot, y)$, the stable revision $(x,y) \mapsto (\G(y), \G(x))$ and the stage operator $(x,y) \mapsto (f(x,y), \G(x))$, all three without mentioning rules.
+
+\begin{thm}[coincidence]\label{thm:aft}
+On subsets of a finite set, the stable revision and the stage operator have the same least fixpoint in the precision order, namely $(t, \G(t))$ with $t = \mathrm{lfp}\, \G^2$, and it is consistent. Let $f$ and $g$ be two such consequence operators and $k$ a monotone map
+between their sets with $k(\emptyset) = \emptyset$ and $k(f(x,y)) = g(k(x), k(y))$ for all $x$ and $y$. Then $k$ maps the least fixpoint for $f$ to that for $g$.
+\end{thm}
+
+The well-founded model is thus a property of $f$ alone, and a syntax that presents the same $f$ inherits its certificates. A threshold rule presents the same operator as the normal rules of all its sets of premises
+whose weight reaches $\theta$, and the proof of Theorem~\ref{thm:wfs} in Lean transfers the tests along this presentation, rank by rank. The checker never builds it, because it can be exponentially large.
+
+\para{Quorums.} Let $t$ of $2t$ votes decide an atom, one threshold rule with $2t$ premises. A normal program that defines the same function of the votes needs a separate rule for
+each set of $t$ votes, since a rule that fires for two different such sets fires already for their intersection. It therefore has at least $\binom{2t}{t} \geq 2^t$ rules, while the certificate check for the threshold rule takes $6t + 3$ visits.
+
+\subsection{Games, Arguments and Distances}\label{sec:instances}
+
+\para{Tight ranges and rounds.} For normal programs the range of ranks cannot be reduced: in the chain $a_0$, $a_{i+1} \leftarrow a_i$ every certificate has $r(a_i) = i$. Nor does the check become as expensive as the solution. The
+\emph{guarded chain} has the rules $a_i \leftarrow \neg a_{i-1}$ and $a_i \leftarrow a_0$ for $0 < i < n$, and $a_0 \leftarrow a_0$ and $a_0 \leftarrow a_{n-1}, a_0$. All its atoms depend on each other, and iterating $\G^2$ takes $\lfloor n/2 \rfloor + 1$ rounds. Its certificate is
+still checked in one scan.
+
+\para{Win--move games and argumentation.} For the rules $v \leftarrow \neg u$ of a game no positive premises occur, and the tests become conditions on edges. A won position has a lost successor of smaller rank. All successors of a lost position are won and
+have smaller rank. No successor of a drawn position is lost, and at least one is drawn. The checker reads the graph and builds no rules. If the edges lead from an argument to its attackers, the same conditions describe the grounded semantics
+of argumentation frameworks~\cite{dung1995acceptability}, with accepted arguments in place of lost positions.
+
+\para{Shortest paths.} The same tie-breaking helps when values are distances. Let every vertex have a distance to a set of targets, along edges with natural numbers as costs. The equations $d(u) = \min_v (c_{uv} + d(v))$ can have false solutions if there
+are cycles of cost zero, whose members confirm each other. A rank excludes them. A certificate gives $d$ and $r$ such that no edge offers less than $d(u)$ and some edge from each other vertex of finite distance offers less, or
+the same with a smaller rank. Such ranks exist exactly for the true distances, and the check visits each vertex and each edge once.

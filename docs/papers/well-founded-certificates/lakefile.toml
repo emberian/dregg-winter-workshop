@@ -1,4 +1,4 @@
-name = "wellFoundedCertificates"
+name = "fixpointCertificates"
 version = "0.1.0"
 defaultTargets = ["ExtractTheorems"]
 
@@ -6,9 +6,9 @@ defaultTargets = ["ExtractTheorems"]
 name = "ExtractTheorems"
 
 [[lean_exe]]
-name = "wfs-bench"
+name = "fixcert-bench"
 srcDir = "bench"
-root = "WfsBench"
+root = "FixCertBench"
 
 [[require]]
 name = "dsig"

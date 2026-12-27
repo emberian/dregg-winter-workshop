@@ -1,0 +1,15 @@
+% The Cartesian tree of Even's region, the term it is, and the stack that returns it.
+\begin{tikzpicture}[x=1.4cm,y=1.1cm]
+\tikzset{nd/.style={draw,circle,inner sep=0pt,minimum size=5mm}}
+\node[nd] (d) at (1.5,1.7) {$d$}; \node[nd] (b) at (0.75,0.85) {$b$}; \node[nd] (a) at (0,0) {$a$}; \node[nd] (c) at (1.5,0) {$c$};
+\draw (d) -- (b); \draw (b) -- (a); \draw (b) -- (c);
+\node[lbl,right=0.4mm of d] {4, interval $[0,3]$}; \node[lbl,left=0.4mm of b] {2, $[0,2]$}; \node[lbl,below=0.4mm of a] {1, $[0,0]$}; \node[lbl,below=0.4mm of c] {1, $[2,2]$};
+\begin{scope}[shift={(3.55,0)}]
+\draw[rounded corners=2pt] (0,-0.35) rectangle (4.55,1.45);
+\draw[rounded corners=2pt] (0.2,-0.1) rectangle (2.15,0.95);
+\node[nd] (a2) at (0.6,0.32) {$a$}; \node[nd] (b2) at (1.7,0.32) {$b$}; \node[nd] (c2) at (2.75,0.32) {$c$}; \node[nd] (d2) at (4.05,0.32) {$d$};
+\draw[->] (a2) -- (b2); \draw[->] (b2) -- (c2); \draw[->] (c2) -- (d2);
+\draw[->,densely dashed] (b2) to[bend right=55] (a2);
+\draw[->,densely dashed] (d2) .. controls (3.7,1.5) and (0.6,1.5) .. (a2);
+\end{scope}
+\end{tikzpicture}

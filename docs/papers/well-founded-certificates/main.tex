@@ -6,7 +6,7 @@
 \usepackage{newtxtext,newtxmath}
 \usepackage{textcomp}
 \usepackage{microtype}
-\usepackage{booktabs,array,tabularx}
+\usepackage{booktabs,array,tabularx,longtable}
 \usepackage{enumitem}
 \usepackage{xcolor}
 \usepackage{titlesec}
@@ -14,21 +14,20 @@
 \usepackage[hyphens]{url}
 \definecolor{linkc}{rgb}{0.0,0.36,0.52}
 \usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
-  pdftitle={Single-Rank Linear-Time Certificates for Three-Valued Well-Founded Logic Programs: Ground Programs, Safe Datalog with Negation, Win-Move Games and Grounded Argumentation},
+  pdftitle={Single-Rank Linear and Loglinear Certificates for Nested Fixpoints},
   pdfauthor={Ember Arlynx},
-  pdfsubject={26 December 2026}]{hyperref}
+  pdfsubject={27 December 2026}]{hyperref}
 \input{figures/preamble}
-\input{tab-time}
-\input{tab-apps}
-\input{tab-growth}
+\input{numbers}
+\input{declarations}
 
 \titleformat{\section}{\Large\bfseries\raggedright}{\thesection}{0.8em}{}
-\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.7em}{}
+\titleformat{\subsection}{\large\bfseries\raggedright}{\thesubsection}{0.7em}{}
 \titlespacing*{\section}{0pt}{2.2ex plus .6ex minus .2ex}{1.1ex}
 \titlespacing*{\subsection}{0pt}{1.7ex plus .5ex minus .2ex}{0.8ex}
 \captionsetup{font=small,labelfont=bf,labelsep=colon}
 \setlist{nosep,leftmargin=1.6em}
-\setlength{\emergencystretch}{2em}
+\setlength{\emergencystretch}{2.5em}
 \raggedbottom
 \renewcommand{\dbltopfraction}{0.95}
 \renewcommand{\dblfloatpagefraction}{0.8}
@@ -43,16 +42,15 @@
 \newtheorem{dfn}{Definition}
 
 \newcommand{\At}{\mathit{At}}
-\newcommand{\Bp}{B^{+}}
-\newcommand{\Bn}{B^{-}}
 \newcommand{\G}{\Gamma}
 \newcommand{\Ts}{T^{*}}
 \newcommand{\Fs}{F^{*}}
-\newcommand{\Act}{P_{\!A}}
 \newcommand{\rel}[1]{\mathit{#1}}
 \newcommand{\us}{\,\textmu s}
+\newcommand{\dia}[1]{\langle #1\rangle}
+\newcommand{\bx}[1]{[#1]}
 \newcommand{\lean}[1]{{\small\ttfamily\begingroup\def\_{\char`\_\allowbreak}#1\endgroup}}
-\newcommand{\tl}[1]{{\ttfamily\begingroup\def\_{\char`\_\allowbreak}\def\.{.\allowbreak}#1\endgroup}}
+\newcommand{\tl}[1]{{\ttfamily\begingroup\def\_{\char`\_\allowbreak}#1\endgroup}}
 \newcommand{\para}[1]{\smallskip\noindent\textbf{#1}\quad}
 \newcommand{\RR}{\raggedright\arraybackslash}
 \newcommand{\rpart}[1]{\par\smallskip\noindent\emph{#1}\ }
@@ -62,15 +60,13 @@
 
 \twocolumn[{%
 \begin{center}
-{\LARGE\bfseries Single-Rank Linear-Time Certificates for\\[0.25ex] Three-Valued Well-Founded Logic Programs\par}
-\vspace{0.9ex}
-{\large Ground Programs, Safe Datalog with Negation, Win--Move Games and Grounded Argumentation\par}
+{\LARGE\bfseries Single-Rank Linear and Loglinear Certificates\\[0.25ex] for Nested Fixpoints\par}
 \vspace{1.6ex}
 {\large Ember Arlynx\par}
 \vspace{0.3ex}
 {\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
 \vspace{0.2ex}
-{\small 26 December 2026 \quad$\cdot$\quad \emph{Predominantly AI-generated work}\par}
+{\small 27 December 2026 \quad$\cdot$\quad \emph{Predominantly AI-generated work}\par}
 \end{center}
 \vspace{0.6ex}
 {\small\noindent\textbf{Abstract.}\quad
@@ -78,552 +74,29 @@
 \vspace{2.5ex}
 }]
 
-\section{Introduction}\label{sec:intro}
-
-Negation makes recursive rules hard to evaluate. A deductive database, an access policy or the rules of a game may say
-that a conclusion holds because another one does not, and the well-founded semantics~\cite{vangelder1991wfs} gives every
-such program one three-valued model, in which each atom is true, false or undefined. Consider the ground program
-\begin{equation}\label{eq:example}
-\begin{array}{@{}l@{\qquad}l@{\qquad}l@{}}
-a. & p \leftarrow q. & x \leftarrow \neg y. \\
-b \leftarrow \neg a. & q \leftarrow p. & y \leftarrow \neg x. \\
-c \leftarrow a, \neg b. & & z \leftarrow x, c.
-\end{array}
-\end{equation}
-The fact $a$ makes $b$ false and $c$ true. The atoms $p$ and $q$ are false, since each is supported only by the other.
-The atoms $x$ and $y$ are undefined, since each holds exactly if the other does not, and $z$ is undefined with $x$.
-
-A solver finds this model as an alternating fixpoint~\cite{vangelder1993alternating}. Each round runs two least-model
-computations, each in linear time~\cite{dowling1984linear}, and settles only what the previous round has made certain.
-Program~\eqref{eq:example} takes three rounds, and a program with $n$ atoms can take $\lfloor n/2 \rfloor + 1$. The usual
-remedy is to evaluate the strongly connected components of the dependency graph one after another. It does not help
-when the whole program is one component, and we exhibit such programs that still need $\lfloor n/2 \rfloor + 1$ rounds
-(Section~\ref{sec:wfs}).
-
-A client that receives a model wants to know that it is the right one without repeating this work. The difficulty is
-circularity. In program~\eqref{eq:example}, declaring $x$ and $z$ true and $y$ false is consistent with every rule, and
-so is declaring $p$ and $q$ true: an atom may be justified by an argument that returns to the atom itself. What rules
-such arguments out is an order. If every reason comes strictly before its conclusion, no chain of reasons can close into
-a circle, and each reason can be examined alone, without a fixpoint and without rounds.
-
-We turn this observation into a \emph{certificate} in the sense of certifying
-algorithms~\cite{mcconnell2011certifying}: the solver emits it with the model, and a much simpler checker accepts the
-pair only if the model is correct. The certificate is one integer $r(a) \in \{0,\dots,n-1\}$ for each atom $a$, its
-\emph{rank}. A true atom needs a rule whose body is true and has smaller ranks. Every rule for a false atom must
-contain a false premise whose rank is not larger, or a negated true atom whose rank is smaller. An undefined atom needs a
-rule that no true atom blocks, whose positive premises are not false and have smaller ranks. For
-program~\eqref{eq:example} the ranks
-\[ r(a,b,c,p,q,x,y,z) = (0,1,2,0,0,3,3,4) \]
-pass, and no assignment of ranks passes with other truth values.
-
-Programs are seldom written ground. The rule
-\begin{equation}\label{eq:win}
-\rel{win}(X) \leftarrow \rel{move}(X,Y),\ \neg \rel{win}(Y)
-\end{equation}
-says that a position is won if some move leads to a position that is not. Its meaning is that of its ground instances, of which there
-are $N^2$ over $N$ positions, although a position usually has few moves. A certificate should have the size of the facts
-that matter and not of the instances that could be written down. The weak comparison for false atoms makes this possible. All facts
-that remain underivable even when every negative literal is granted are false together, at one rank, and need not be listed.
-
-The contributions are the following.
-\begin{itemize}
-\item \emph{Exactness.} An interpretation passes the tests with some rank if and only if it is the well-founded
-  model. There are programs for which the tests admit only one rank, and that rank uses all $n$ values
-  (Section~\ref{sec:single}).
-\item \emph{A certifying solver and a single-scan checker.} The solver derives ranks from its own evaluation order, and
-  every answer that it returns is proved to pass the checker. The checker is one scan of flat arrays (Section~\ref{sec:solver}).
-\item \emph{Safe Datalog with negation.} The certificate is a finite table of facts with values and ranks. An accepted
-  table determines the well-founded model over every domain $\{0,\dots,N-1\}$ that contains the constants of program, database and table, and a certifying solver
-  produces one for every safe program and database (Section~\ref{sec:datalog}).
-\item \emph{Alternating fixpoints.} The equivalence holds for alternating fixpoints of operators on finite sets that a finite list of rules
-  presents. For win--move games and argumentation frameworks it yields one checker that reads the graph and builds no rules (Section~\ref{sec:alternating}).
-\item \emph{A linear-size constraint system.} The tests compile to $O(n+m+L)$ constraints over 64-bit words for $n$
-  atoms, $m$ rules and $L$ literal occurrences, independently of the number of rounds. For
-  $0<n<2^{32}$ and $m<2^{32}$ they are satisfiable exactly for the well-founded model (Section~\ref{sec:circuit}).
-\end{itemize}
-Section~\ref{sec:proved} states the results, all of them proved in Lean~4~\cite{demoura2021lean4}, and
-Section~\ref{sec:cost} measures solvers and checkers.
-
-\section{Preliminaries and Well-Founded Semantics}\label{sec:wfs}
-
-\para{Programs and interpretations.} A \emph{normal program} $P$ over a finite set $\At$ of $n$ atoms is a finite
-list of $m$ rules. A rule $\rho$, written $h \leftarrow \Bp(\rho), \neg \Bn(\rho)$, has a head $h \in \At$, a list $\Bp(\rho)$ of positive
-premises, and a list $\Bn(\rho)$ of atoms that occur negated. The number of literal occurrences is
-$L = \sum_\rho (|\Bp(\rho)| + |\Bn(\rho)|)$. Programs are ground until Section~\ref{sec:datalog}, and an atom may depend on itself through negation, so
-that a program need not be stratified~\cite{apt1988declarative}. An \emph{interpretation} is a pair $(T, F)$ of disjoint
-subsets of $\At$, the true and the false atoms. We write $U = \At \setminus (T \cup F)$ for the undefined atoms and
-$S = \At \setminus F$ for the atoms that are not false. A positive premise $b$ is true if $b \in T$ and false if
-$b \in F$. A negated atom $c$ makes its literal true if $c \in F$ and false if $c \in T$. A body is true if all its
-literals are. Program~\eqref{eq:example} has $n = m = 8$ and $L = 9$.
-
-\para{The alternating fixpoint.} Suppose we had a guess $J$ of the true atoms. Every rule that negates an atom of $J$
-could be deleted, and every other negative literal dropped as satisfied. What remains is the Gelfond--Lifschitz reduct
-$P^J$~\cite{gelfond1988stable}, a program without negation, which has a least model $\G(J)$. A larger guess deletes more
-rules, so $\G$ is antimonotone: an underestimate of the true atoms yields an overestimate, and that overestimate yields an
-underestimate again. Hence $\G^2$ is monotone, and iterating it from the empty set,
-\[ A_0 = \emptyset, \qquad A_{i+1} = \G^2(A_i), \]
-approaches the true atoms from below. The \emph{well-founded model} $(\Ts, \Fs)$ of $P$ consists of the least fixpoint
-$\Ts$ of $\G^2$ and of $\Fs = \At \setminus \G(\Ts)$~\cite{vangelder1993alternating}. One step $A_i \mapsto A_{i+1}$ is a
-\emph{round}, and we count the last one, which returns its argument. There are at most $n + 1$.
-
-For program~\eqref{eq:example}, $\G(\emptyset) = \{a, b, c, x, y, z\}$, and $\G$ of that set is $\{a\}$. Next,
-$\G(\{a\}) = \{a, c, x, y, z\}$ and $\G^2(\{a\}) = \{a, c\}$, and a third round returns $\{a, c\}$ again. Hence
-$\Ts = \{a, c\}$ and $\Fs = \{b, p, q\}$, and $x$, $y$ and $z$ are undefined.
-
-The original definition~\cite{vangelder1991wfs} builds both sets at once. A set $X$ is \emph{unfounded} with respect to
-$(T, F)$ if every rule for an atom of $X$ has a positive premise in $X \cup F$ or a negated atom in $T$. No atom of a set $X$
-that is unfounded with respect to $(T, \emptyset)$ can be the first of $X$ to be derived in $P^T$, so $X$ lies outside
-$\G(T)$. The operator
-\begin{align*}
-W_P(T, F) = \bigl(&\{\, h : \text{a rule for $h$ has a true body in $(T, F)$} \,\},\\
- &\At \setminus \G(T)\bigr)
-\end{align*}
-is iterated from $(T_0, F_0) = (\emptyset, \emptyset)$, and the limit of these \emph{stages} $(T_k, F_k)$ is again
-$(\Ts, \Fs)$~\cite{vangelder1993alternating}, which is therefore a fixpoint of $W_P$.
-
-\para{Many rounds in one component.} An atom \emph{depends} on the atoms in the bodies of its rules. A chain of negations
-$a_i \leftarrow \neg a_{i-1}$ propagates certainty by two atoms in each round, but evaluating its components in dependency order
-decides each atom once. The \emph{guarded chain} closes that shortcut. For $n>0$ atoms $a_0, \dots, a_{n-1}$ it has the rules
-\begin{equation}\label{eq:guarded}
-\begin{array}{@{}l@{\quad}l@{\qquad}l@{}}
-a_0 \leftarrow a_0. & a_0 \leftarrow a_{n-1}, a_0. & \\
-a_i \leftarrow \neg a_{i-1}. & a_i \leftarrow a_0. & (0 < i < n)
-\end{array}
-\end{equation}
-Both rules for the guard $a_0$ need $a_0$, so the guard is false and the rules $a_i \leftarrow a_0$ never fire. They
-still count as dependencies: every atom depends on $a_0$, and $a_0$ depends on every atom through $a_{n-1}$
-(Figure~\ref{fig:spine}). The program is therefore a single strongly connected component. Its true atoms are those of
-odd index, of which $k$ rounds find the ones of index at most $2k$, and the alternating fixpoint takes exactly
-$\lfloor n/2 \rfloor + 1$ rounds (Result~\ref{res:rounds}). An explicit unrolling of these rounds has two reduct layers per round, each with one gate for each of the $2n$ rules, and so a number of rule gates that is quadratic in $n$.
-
-\begin{figure}[t]
-\centering
-\input{figures/spine}
-\caption{The guarded chain~\eqref{eq:guarded} for $n = 6$. Solid arrows are positive dependencies, dashed arrows
-negative ones, from a rule's head to its body. Grey atoms are false, white atoms true. Round $k$ finds $a_{2k-2}$ false, since $\G(A_{k-1})$ is the first
-overestimate without it, and then $a_{2k-1}$ true. Round 4 returns its argument. The only rank is $r(a_i) = i$.}\label{fig:spine}
-\end{figure}
-
-\para{What a check has to establish.} An interpretation $(T, F)$ is the well-founded model if and only if it decides
-nothing without reason, $T \subseteq \Ts$ and $F \subseteq \Fs$, and leaves nothing undecided that has a reason,
-$\Ts \subseteq T$ and $\Fs \subseteq F$. Membership in a least fixpoint is a statement about derivations. Its standard witness is a
-\emph{level mapping}, a function from atoms to natural numbers that decreases from a conclusion to its premises. The
-model contains two least fixpoints, and each asks for its own level mapping.
-\begin{itemize}
-\item The mapping $\sigma$ justifies the decided atoms, by the conditions of Hitzler and
-  Wendt~\cite{hitzler2005uniform}. A true atom has a rule whose body is true and whose atoms have smaller level. Every
-  rule for a false atom contains a negated true atom of smaller level or a false positive premise whose level is not
-  larger. The levels may be equal in the last case, because the atoms of an unfounded set fall together: neither $p$ nor
-  $q$ of program~\eqref{eq:example} can come first.
-\item The mapping $\ell$ shows that no atom of $S$ should have been false, by the condition of Lifschitz et
-  al.~\cite{lifschitz1995loop} and of Ferrand and Deransart~\cite{ferrand1993proof}. Each atom of $S$ has a rule of $P^T$
-  whose positive premises are in $S$ and have smaller level, so that $S \subseteq \G(T)$.
-\end{itemize}
-The mappings justify what an interpretation claims. They do not notice what it leaves out: for the single fact $p$, the interpretation with $p$ undefined has no decided
-atom to justify, and the fact supports $p \in S$, yet $p$ is true in the model. The characterization by two mappings therefore includes two closure conditions.
-Every rule whose body is true in $(T,F)$ has its head in $T$. In addition, $S$ is closed under the reduct $P^T$: a rule with no negated atom in $T$ and all positive
-premises in $S$ has its head in $S$. We call $\sigma$ and $\ell$ with all of these conditions a \emph{two-level certificate}.
-
-An evaluation provides both orders. $\sigma(a)$ is the stage at which $a$ is decided, and $\ell(a)$ is the step at which $a$ is
-derived in $\G(\Ts)$. In program~\eqref{eq:example}, $\sigma$ is $1$ on $a$, $p$ and $q$, $2$ on $b$ and $3$ on $c$, and
-$\ell$ is $1$ on $a$, $x$ and $y$, $2$ on $c$ and $3$ on $z$.
-
-\section{Single-Rank Certificates and Equivalence}\label{sec:single}
-
-\para{One order suffices.} The two mappings constrain different sets, $\sigma$ the decided atoms and $\ell$ the atoms
-that are not false. They meet on the true atoms, and there $\sigma$ already does the work of $\ell$: the rule that
-supports a true atom under $\sigma$ has only false atoms under negation, so it is a rule of $P^T$, and its positive
-premises are true and earlier. What remains of $\ell$ are the undefined atoms, whose premises are true or undefined.
-Place every decided atom before every undefined one. Then the true premises are earlier without further condition, and
-the undefined ones are ordered by $\ell$. One order, the decided atoms by $\sigma$ followed by the undefined atoms by
-$\ell$, carries both mappings. Closure of $T$ remains as a condition on the rules, and closure of $S$ follows from the blocking of false atoms.
-
-\begin{dfn}[single-rank certificate]\label{def:cert}
-Let $P$ be a normal program over $n$ atoms. A \emph{single-rank certificate} for $P$ is an interpretation $(T, F)$
-with a rank $r : \At \to \{0, \dots, n-1\}$ that passes three tests.
-\begin{enumerate}[label=(\arabic*),leftmargin=2.1em]
-\item \emph{Support.} Every rule whose body is true has its head in $T$. Every $a \in T$ is the head of a rule
-  $\rho$ such that every $b \in \Bp(\rho)$ is in $T$ with $r(b) < r(a)$ and every $c \in \Bn(\rho)$ is in $F$ with
-  $r(c) < r(a)$.
-\item \emph{Blocking.} For every $a \in F$, every rule $\rho$ for $a$ has some $b \in \Bp(\rho)$ in $F$ with
-  $r(b) \le r(a)$, or some $c \in \Bn(\rho)$ in $T$ with $r(c) < r(a)$.
-\item \emph{Undefined support.} Every $a \in U$ is the head of a rule $\rho$ such that no $c \in \Bn(\rho)$ is in $T$ and
-  every $b \in \Bp(\rho)$ is not in $F$ and has $r(b) < r(a)$.
-\end{enumerate}
-\end{dfn}
-
-For program~\eqref{eq:example} take $T = \{a, c\}$, $F = \{b, p, q\}$ and the ranks of the introduction. Test~(1):
-the fact $a$ has an empty body, and $c \leftarrow a, \neg b$ has $r(a) = 0 < 2$ and $r(b) = 1 < 2$. No other rule
-has a true body. Test~(2): the rule for $b$ negates the true atom $a$ of rank $0 < 1$. The rule for $p$ has the
-false premise $q$ with $r(q) \le r(p)$, and the rule for $q$ has $p$. Test~(3): the rules for $x$ and $y$ negate
-an atom that is not true and have no positive premise, and $z \leftarrow x, c$ has $r(x) = 3 < 4$ and
-$r(c) = 2 < 4$ with neither premise false.
-
-\begin{thm}[exactness]\label{thm:exact}
-Let $P$ be a ground normal program and $(T, F)$ an interpretation. A rank $r$ for which $(T, F)$ and $r$ are a
-single-rank certificate exists if and only if $(T, F)$ is the well-founded model of $P$.
-\end{thm}
-
-The proof shows the role of each comparison. It is the argument of the Lean proof of Result~\ref{res:exact}.
-
-\emph{A certificate implies the model.} We show $T \subseteq \Ts$ and $F \subseteq \Fs$ by strong induction on $k$:
-every true atom of rank $k$ is in $\Ts$, and every false atom of rank at most $k$ is in $\Fs$. Let $X$ be the set of
-false atoms of rank at most $k$. By test~(2), every rule for an atom $a \in X$ has a false positive premise of rank at
-most $r(a)$, which is again in $X$, or a negated true atom of rank below $r(a) \le k$, which is in $\Ts$ by
-induction. So $X$ is unfounded with respect to $(\Ts, \emptyset)$, and
-$X \subseteq \At \setminus \G(\Ts) = \Fs$. For a true
-atom $a$ of rank $k$, the rule of test~(1) has positive premises in $\Ts$ by induction and negated atoms in $X$,
-so its body is true in $(\Ts, \Fs)$, and $a \in \Ts$ because the well-founded model is a fixpoint of $W_P$. For the
-converse inclusions we first show $\G(T) = S$. The set $S$ is closed under $P^T$: a rule with no negated atom in
-$T$ and all positive premises in $S$ cannot have a false head, by test~(2). Hence $\G(T) \subseteq S$. Every atom
-of $S$ is in $\G(T)$, by induction on its rank: for an undefined atom this is test~(3), and for a true atom the
-rule of test~(1) is a rule of $P^T$ with earlier premises in $T \subseteq S$. Now the stages $(T_k, F_k)$ stay inside
-$(T, F)$: a rule whose body is true in $(T_k, F_k)$ has a true body in $(T, F)$ and
-so a head in $T$ by the first part of test~(1), and $\At \setminus \G(T_k) \subseteq \At \setminus \G(T) = F$
-because $\G$ is antimonotone.
-
-\emph{The model has a certificate.} Order the decided atoms by the stage $\sigma$ at which they are decided, put all
-undefined atoms after them in the order $\ell$ of their derivation in $\G(\Ts)$, let atoms with equal $\sigma$ or equal $\ell$ tie, and let
-$r(a)$ be the number of atoms strictly before $a$, so that tied atoms have equal rank. Test~(1): a rule with a true body has a true head because the
-model is a fixpoint of $W_P$, and an atom that
-enters $T_k$ is the head of a rule whose body is true in $(T_{k-1}, F_{k-1})$, so that its premises were decided
-before stage $k$. Test~(2): an atom $a$ that enters $F_k$ is not in
-$\G(T_{k-1})$, so every rule for it has a negated atom in $T_{k-1}$ or a positive premise outside $\G(T_{k-1})$,
-which is in $F_k$ and so decided at stage $k$ at the latest. Test~(3): an undefined atom is derived in $\G(\Ts)$ by a rule with
-no negated atom in $\Ts$ whose premises are derived before it. Such a premise is not false, and it is either true
-and precedes every undefined atom, or undefined with a smaller $\ell$. \qed
-
-\begin{figure}[t]
-\centering
-\input{figures/cycles}
-\caption{The two cycles of program~\eqref{eq:example} under the three tests of Definition~\ref{def:cert}. A solid
-arrow is a positive dependency, a dashed arrow a negative one. On the positive cycle, true or undefined atoms need
-strictly descending positive premises, which a cycle does not have, while false atoms pass with equal ranks. On the
-negative cycle, a true atom and a false atom would each need the other to be earlier, while the undefined pair passes without a
-comparison between $x$ and $y$, because in the reduct by the true atoms both rules are facts. In the full program, however,
-$z \leftarrow x,c$ needs both $r(x)<r(z)$ and $r(c)<r(z)$.}\label{fig:cycles}
-\end{figure}
-
-\para{The role of each comparison.} Figure~\ref{fig:cycles} shows the tests on the two cycles of
-program~\eqref{eq:example}. On the positive cycle, strictness in tests~(1) and~(3) refuses both atoms true and
-both atoms undefined, and the weak comparison in test~(2) admits both false, with equal ranks. On the negative cycle,
-strictness in tests~(1) and~(2) refuses both stable models~\cite{gelfond1988stable} of the program: with $x$ true and $y$ false, each
-needs the other earlier. Test~(3) makes ``undefined'' a claim that has to be supported. Without it, the program
-$p \leftarrow p$ passes with $p$ undefined.
-
-For program~\eqref{eq:example}, dropping the ranks leaves the requirement that an atom is true, false or undefined as the bodies of its rules are, which makes the
-interpretation a fixpoint of Fitting's three-valued operator~\cite{fitting1985kripke}. Among the $3^8$ interpretations of program~\eqref{eq:example}, enumeration finds
-nine of those: $p$ and $q$ both true, both false or both undefined, combined with $(x, y, z)$ true, false, true, or false,
-true, false, or all undefined. With the ranks, one of the nine remains (Result~\ref{res:example}).
-
-\para{Tightness of the range.} For $n>0$ a fixed-width encoding needs $\lceil \log_2 n \rceil$ bits per atom, and no smaller range
-suffices for these tests. In the program with the fact $a_0$ and the rules $a_{i+1} \leftarrow a_i$ for
-$i + 1 < n$, every atom is true, and test~(1) forces $r(a_0) < r(a_1) < \dots < r(a_{n-1})$. Since ranks are below $n$,
-the only certificate has $r(a_i) = i$ (Result~\ref{res:strict}). The guarded chain~\eqref{eq:guarded} has the same unique
-rank, although it is a single component (Result~\ref{res:rounds}).
-
-\section{Certifying Solver and Single-Scan Checker}\label{sec:solver}
-
-A solver can propose ranks as it computes a model. We store programs and ranks as arrays of 32-bit words and truth values as bytes, and require
-$0<n<2^{32}$, $m<2^{32}$ and $L<2^{32}$.
-
-\para{Evaluation by components.} The proposal routine finds the strongly connected components with Tarjan's
-algorithm~\cite{tarjan1972depth} and evaluates each one after those it depends on, by the alternating fixpoint restricted to that
-component. External premises have their final values by then, possibly undefined. Each least model
-is computed by the queue algorithm of Dowling and Gallier~\cite{dowling1984linear}. The evaluation already contains both orders.
-In each round, the atoms that become false form one unfounded set and share a stage, and each atom that becomes true takes the next stage,
-in the order of the queue. This is $\sigma$. When a component is finished, the queue of its last overestimate gives
-$\ell$ for its undefined atoms. Stages and queue positions are offset by the number of atoms in preceding components.
-
-\begin{figure}[t]
-\centering
-\input{figures/buckets}
-\caption{Ranks from buckets for program~\eqref{eq:example}, with the stages $\sigma$ and derivation steps $\ell$ of
-Section~\ref{sec:wfs}, which count from one. The rank of an atom is the number of occupied buckets (grey) to the left of its own.}\label{fig:buckets}
-\end{figure}
-
-\para{Ranks from buckets.} Each atom gets the key
-\[ \kappa(a) = \sigma(a) \ \text{if $a$ is decided}, \qquad \kappa(a) = n + \ell(a) \ \text{if $a \in U$}, \]
-which places every decided atom before every undefined one. The proposal routine counts stages and steps from zero and is meant to keep both
-columns below $n$, so that every key is below $2n$. The theorem on the conversion takes these bounds as hypotheses, and the benchmark tests them on every program that it runs. The rank of $a$ is the number of
-distinct keys smaller than $\kappa(a)$. Three passes compute it without sorting: mark the bucket of each key in a table of $2n$
-entries, replace each entry by the number of marks before it, and look up each atom (Figure~\ref{fig:buckets}). The
-ranks are below $n$ and satisfy $r(a) < r(b)$ exactly if $\kappa(a) < \kappa(b)$. Strict
-comparisons and ties are therefore both preserved, and every two-level certificate with columns below $n$
-yields a rank that passes the three tests (Result~\ref{res:ranks}).
-
-\para{Certifying by checking.} Every returned answer passes the checker. The solver checks its proposal and, if necessary, returns a reference construction
-proved to pass. The graph traversal and the queues are thus outside the trusted argument, since an error in them could only produce a
-proposal that the check refuses. The reference construction evaluates the
-definitions of $W_P$ and of $\G(\Ts)$ directly. The composed function returns an acceptable
-certificate for every well-formed program, and nothing for a malformed one (Result~\ref{res:solver}).
-
-\para{Data layout.} The program is stored in compressed sparse row (CSR) form: an array of $m$ heads, and for positive and negative
-premises each an array of $m + 1$ offsets and an array of atoms. The checker first tests
-that the arrays have the lengths that belong together and that the offsets start at zero, do not decrease and end at the length of the premise arrays.
-
-\para{One scan.} Tests~(1) and~(3) ask, for an atom, whether \emph{some} rule supports it. Closure and
-test~(2) ask something of \emph{every} rule. Boolean marks on the atoms record that a support has appeared, so the
-certificate need not name a supporting rule. For each rule the scan folds over the premises and maintains five Booleans:
-the atoms are in range; the body is true; the body is true and strictly earlier than the head; the rule is blocked in the
-sense of test~(2); and no negated atom is true while every positive premise is not false and strictly earlier. The input
-is refused if an atom is out of range, if a body is true and its head is not, or if a head is false and its rule is not
-blocked. Each atom has two marks, which the third and the fifth Boolean set for the head of the rule. A final pass over the atoms
-refuses an invalid truth value, a rank that is not below $n$, a true atom without both marks, and an undefined atom without the second.
-
-The scan visits each rule and each literal occurrence once. For the formulation over lists of rules, which needs a single mark per atom, we prove that a profile of the scan charges exactly
-$2n + m + L$ visits: $n$ at once for the initialization of the marks, and one for each rule, each literal and each atom of the final pass
-(Result~\ref{res:checker}). This is $33$ for program~\eqref{eq:example}. The count is linear in the size of the program and does not depend on the number of rounds that a solver needed. It is what we call linear time, in the
-cost model in which a visit, with its array accesses and in-place updates, is one step.
-
-\section{Safe Datalog with Negation}\label{sec:datalog}
-
-\para{Clauses and groundings.} A \emph{schema} gives each of finitely many relations an arity. A \emph{clause}
-\[ h \leftarrow b_1, \dots, b_k, \neg c_1, \dots, \neg c_l \]
-is built from atoms whose arguments are variables or constants, and constants are natural numbers. It is \emph{safe} if every variable of $h$ and of the $c_j$ occurs
-in some $b_i$. A \emph{database} $D$ is a finite list of facts, which are atoms without variables. We call the pair of a program $P$ and
-$D$ well formed if every clause is safe and every atom and fact has the arity of its relation. Let $N$ exceed every constant
-of $P$ and $D$. The \emph{Herbrand base} $H_N$ consists of all facts with arguments in $\{0,\dots,N-1\}$, and the \emph{full
-grounding} $G_N$ is the program over $H_N$ with the facts of $D$ and every instance of every clause under a substitution of values below $N$ for its
-variables. The well-founded model of $(P, D)$ over $N$ is that of $G_N$.
-
-The base has $\sum_R N^{\mathrm{arity}(R)}$ facts and a clause with $v$ variables has $N^v$ instances. For
-rule~\eqref{eq:win} on the four positions $0,\dots,3$ with the moves $1 \to 0$, $2 \to 3$ and $3 \to 2$, these are $20$ facts and
-$16$ instances, and three of the instances have a move that exists (Figure~\ref{fig:envelope}).
-
-\para{The positive envelope.} Most of a full grounding is about facts that nobody could derive. Delete every negative literal from the
-clauses. This grants each negation, so the remaining positive program derives at least every fact that is true or undefined in the
-model. Let $A$ be any set of facts that contains $D$ and is closed under this positive program. If $h \notin A$, then
-every instance with head $h$ has a positive premise outside $A$, because otherwise closure would put $h$ into $A$. So
-$H_N \setminus A$ is an unfounded set, whatever the values inside $A$ are, and all its facts are false at the first stage. In terms
-of Definition~\ref{def:cert} they can share the rank $0$, since test~(2) compares a false atom with a false positive premise by $\le$. A
-client that knows $A$ therefore needs no entry for any fact outside it.
-
-\begin{figure}[t]
-\centering
-\input{figures/envelope}
-\caption{Rule~\eqref{eq:win} on four positions. Each cell is a fact of the Herbrand base. The six cells with a number are the
-table $A$ and show the rank. Facts in white cells are true and those in hatched cells undefined. The fourteen grey cells are outside the envelope and
-false.}\label{fig:envelope}
-\end{figure}
-
-\begin{dfn}[table certificate]\label{def:table}
-Let $(P, D)$ be well formed. A \emph{table certificate} is a strictly ordered list $A$ of facts, each with the arity of its relation, with one truth value and one rank per row, such
-that the following hold.
-\begin{enumerate}[label=(\alph*),leftmargin=2.1em]
-\item Every fact of $D$ is in $A$, and for every clause and every substitution that maps all its positive premises into $A$, the
-  instance of its head is in $A$.
-\item The values and ranks form a single-rank certificate for the \emph{active program} $\Act$. Its atoms are the rows of $A$. Its
-  rules are the facts of $D$ and the instances of clauses under the substitutions of~(a), without the negated facts that are not in $A$.
-\end{enumerate}
-\end{dfn}
-
-Safety makes this a finite and local condition. A substitution that sends the positive premises into $A$ is fixed on every
-variable of the clause, so the active rules are the results of joins over the table, and no domain is mentioned. In the example
-the table has the three moves and $\rel{win}(1)$, $\rel{win}(2)$ and $\rel{win}(3)$. The active rules are the moves and
-\begin{align*}
-\rel{win}(1) &\leftarrow \rel{move}(1,0), & \rel{win}(2) &\leftarrow \rel{move}(2,3), \neg \rel{win}(3),\\
-&& \rel{win}(3) &\leftarrow \rel{move}(3,2), \neg \rel{win}(2).
-\end{align*}
-The first has lost its literal $\neg\rel{win}(0)$, since $\rel{win}(0)$ is not in the table and hence false. The moves and
-$\rel{win}(1)$ are true, $\rel{win}(2)$ and $\rel{win}(3)$ are undefined, and the ranks $0$ for the moves and $1$ for the others pass.
-
-\begin{thm}[table certificates]\label{thm:table}
-Let $(P, D)$ be well formed and let $N$ exceed every constant of $P$ and $D$. An assignment of truth values to all facts is the
-well-founded model over $N$, with facts outside $H_N$ false, if and only if some table certificate whose facts have only arguments below $N$ has these values on its rows
-and all other facts are false.
-\end{thm}
-
-\emph{A table certificate gives the model.} We extend it to a single-rank certificate for $G_N$ and apply
-Theorem~\ref{thm:exact}. Facts outside $A$ become false with rank $0$. If there are any, every rank in the table is raised by one,
-which keeps the ranks below $|H_N|$. Consider an instance in $G_N$. If a positive premise is outside $A$, it is false with rank $0$. The
-body is then not true, which is all that closure asks, and if the head is false the instance meets test~(2), whatever rank the head has. By~(a) this covers every instance whose head is outside $A$. In the remaining
-case the instance is a rule of $\Act$, up to negated facts outside $A$. These are false and strictly earlier than every
-row of the table, so they satisfy the conditions of test~(1) on negated atoms, they are not true as test~(3) requires, and they block nothing. The three tests on $\Act$ therefore give the
-three tests on $G_N$, where the supports of true and undefined facts are those of $\Act$.
-
-\emph{The model has a table certificate.} Take for $A$ the least closed set, which the positive program derives from $D$. The
-arguments of its facts are constants of $P$ and $D$. By Theorem~\ref{thm:exact} the well-founded model of $\Act$ has ranks, and by the first part its values
-are those of the model over $N$. \qed
-
-\smallskip
-The table does not mention $N$. The same certificate thus determines the model over all sufficiently large domains, and these models agree on
-true and on undefined facts (Result~\ref{res:datalog}). The checker does not require $A$ to be least. A larger closed table is accepted as well, and only the
-solver undertakes to produce the least one.
-
-\para{Checking.} The checker tests arities, safety and the strict order of the rows, computes the joins of the
-clauses against the table, maps each instance to row numbers, and checks the three tests on the resulting rules by scans as in Section~\ref{sec:solver}. A join whose
-head is not in the table is refused at this point, so that~(a) needs no separate pass. For the joins the table
-is hashed by relation and by relation and first column, and row numbers are found in a third hash table that is filled in row
-order. For a body of the form $R(u,v), Q(v,w)$ with distinct variables the compiled code goes through the bucket of $R$ and, for each row in it, through the bucket
-of $Q$ for the shared value. For any other body each literal selects a bucket, and candidate rows that do not match are rejected. The definitions that the proofs refer to use a balanced search tree and general joins. The compiled code is proved to return the same
-list of active rules, with the same order and multiplicity (Result~\ref{res:joins}). The work of a check thus depends on the sizes of $D$ and $A$, on the number of candidate rows in the selected buckets, which in turn depends on the order of the literals, and on the active rules. No
-part of it enumerates the domain. Section~\ref{sec:cost} measures it.
-
-\para{Solving.} The certifying solver starts from the deduplicated database and adds the heads of all joins until nothing
-changes. This takes at most as many steps as there are facts over the constants of $P$ and $D$, and yields the least closed table. It then builds
-$\Act$. If $\Act$ has at least one atom and its numbers of atoms, rules and literal occurrences are below $2^{32}$, the ground solver proposes values and 32-bit ranks, and a proposal
-that passes the three tests on $\Act$ is returned. In every other case, an empty or oversized table included, the solver returns the reference construction, with natural numbers as ranks. It does not run the table checker
-again on its answer. That the checker accepts every returned answer is a theorem. An answer exists for every well-formed pair and for no other (Result~\ref{res:datalog-solver}).
-
-\section{Alternating Fixpoints, Games and Argumentation}\label{sec:alternating}
-
-\para{Operators with a finite presentation.} The well-founded model depends on the rules of a
-program only through the operator whose least fixpoint is $\G(J)$. Approximation fixpoint
-theory~\cite{denecker2000approximations,fitting2002fixpoint} takes such two-argument operators on lattices as its starting point and obtains the well-founded
-fixpoint from an antimonotone stable operator. We treat the case of a finite set with an operator given by rules. Let $\Phi$ map a guess $J$ and a set $I$ of
-derived atoms to a set of atoms. A ground program $P$ \emph{presents} $\Phi$ if $a \in \Phi_J(I)$ holds exactly if some rule of $P$ has head $a$, positive
-premises in $I$, and no negated atom in $J$. Then $\Phi$ is monotone in $I$ and antimonotone in $J$. Let
-$g(J)$ be the least fixpoint of $\Phi_J$.
-
-\begin{thm}[presented operators]\label{thm:alternating}
-Let $P$ be a ground program over $\At$ that presents $\Phi$. The map $g$ is antimonotone, $g^2$ is monotone, and $(T, F)$ has a single-rank
-certificate for $P$ if and only if $T$ is the least fixpoint of $g^2$ and $F = \At \setminus g(T)$.
-\end{thm}
-
-The proof identifies $\Phi_J$ with the consequence operator of the reduct $P^J$, whose least fixpoint is unique, so that $g = \G$. The use of the theorem is
-in the other direction. If $\Phi$ comes from a structure that is not a program, one can write down a presentation,
-simplify the three tests for it, and check them on the structure itself. The presentation then occurs in the proof and nowhere in the
-computation. We do this for two classical cases.
-
-\para{Win--move games.} Two players alternate in moving a token along the edges of a finite directed graph, and a player who cannot move
-loses. The set $\{\,v : \text{some successor of $v$ is not in $J$}\,\}$ is presented by the rules $v \leftarrow \neg w$ for the edges $v \to w$. Its
-alternating fixpoint gives the won positions as true, the lost ones as false and the drawn ones as undefined~\cite{vangelder1991wfs}. These rules have no positive premises and a single negative
-one, and Definition~\ref{def:cert} becomes a condition on each vertex.
-\begin{itemize}
-\item A won position has a lost successor of smaller rank.
-\item All successors of a lost position are won and have smaller rank.
-\item No successor of a drawn position is lost, and at least one is not won.
-\end{itemize}
-Closure, that a position with a lost successor is won, follows from the last two conditions. The third compares no ranks, since only positive premises order undefined atoms.
-
-\begin{figure}[t]
-\centering
-\input{figures/arena}
-\caption{One graph read in two ways, with the ranks that pass in both. In the game an arrow is a move and the player who cannot move
-loses. In the framework an arrow points to an attacker. Won positions are the rejected
-arguments and lost positions the accepted ones.}\label{fig:arena}
-\end{figure}
-
-\para{Grounded argumentation.} An argumentation framework~\cite{dung1995acceptability} is a finite set of arguments with an attack
-relation. A set $S$ defends $a$ if every attacker of $a$ is attacked by a member of $S$, and the \emph{grounded extension} is the least fixpoint of the map $\Delta$ that takes $S$ to the arguments it
-defends. Let $g(J)$ be the set of arguments with no attacker in $J$, presented by one rule per argument, $a \leftarrow \neg b_1, \dots, \neg b_k$
-with the attackers of $a$. Then $g^2 = \Delta$, so the true atoms are the grounded extension, the \emph{accepted} arguments. The false atoms are the arguments that it attacks, the \emph{rejected}
-ones, and the others are \emph{undecided}. The tests become the following.
-\begin{itemize}
-\item All attackers of an accepted argument are rejected and have smaller rank.
-\item A rejected argument has an accepted attacker of smaller rank.
-\item No attacker of an undecided argument is accepted, and at least one is not rejected.
-\end{itemize}
-These are the conditions for the game, with \emph{rejected} for \emph{won} and \emph{accepted} for \emph{lost}. If the edges of the game lead
-from an argument to its attackers, one certificate serves both readings (Figure~\ref{fig:arena}).
-
-\para{One checker for both.} The graph is stored in CSR form, with the successors or the attackers of each vertex in one row. A graph with $n$ vertices is \emph{well formed} if
-\begin{itemize}
-\item it has exactly $n+1$ offsets, which are natural numbers,
-\item the first offset is zero, the offsets do not decrease, and the last is the length of the array of destinations,
-\item and every destination is below $n$.
-\end{itemize}
-The labels are \emph{valid} if there are exactly $n$ of them, each a byte below three, and the checker requires exactly $n$ ranks, each a natural number below $n$, also for drawn positions, whose ranks it compares with
-nothing. The case $n=0$ is included. The scan
-reads each row once and keeps the Booleans that the three conditions ask for. The rows of an accepted input together hold exactly the stored edges, so each edge is visited once, and no rule is built. Labels are accepted with some ranks if
-and only if they are those of the game, or of the grounded semantics (Result~\ref{res:graphs}).
-
-\para{Certificates for one position.} The labels above cover the whole graph. Thapa certifies the draw of a single
-position $q$ by ranked sets of won and lost positions and a set $Z \ni q$ disjoint from them, in which every
-position has a successor in $Z$ and all successors outside $Z$ are among the won ones~\cite{thapa2026causal}. Such a certificate exists for $q$ if and
-only if $q$ is drawn in the model that our labels describe (Result~\ref{res:graphs}).
-
-\section{A Linear-Size Constraint System}\label{sec:circuit}
-
-The certificate also replaces a fixpoint by an existential statement: the model is the only interpretation for which ranks \emph{exist}
-that pass a conjunction of local tests. We make this precise by a system of Boolean constraints
-whose size is linear in the program. A system that recomputes the model round by round contains a copy of the program for every round, and a system that checks a certificate
-contains one. Each test mentions a bounded number of truth values and ranks, with two exceptions. A conjunction over the body of a rule
-becomes a chain with one new word and one constraint per literal. The choice of a
-supporting rule ranges over all rules, and the system leaves it to the assignment: the atom states the index of a
-rule, and a table lookup returns what has been established about that rule.
-
-\para{Constraint systems.} An assignment gives a 64-bit value to each of a fixed number of words. A linear
-form is the exclusive-or of a constant and of words shifted by constants. An \emph{AND constraint} states
-$A \wedge B = C$ bitwise for three linear forms. A \emph{lookup} states that a pair of linear forms is an address
-and the entry at that address in a table, and the table is itself a range of words of the assignment. Some words
-are designated as the \emph{input}. An input is \emph{satisfiable} if an assignment agrees with it on
-those words and satisfies every constraint.
-
-\para{Layout.} Each atom has ten words: its two status bits, $t$ and $f$, which are the input; its rank;
-a word for the range check $r(a) < n$; two masks derived from the status bits; and two rule indices with the two
-table entries read at them. Each rule has two bits, $v_1$ and $v_3$, which claim that the rule is a support in
-the sense of test~(1) and of test~(3), and one table entry that packs its head with the two bits. Each literal
-occurrence has the auxiliary words of its comparisons and one bit that says whether it blocks the rule.
-
-\para{Comparisons.} For words $x$, $y$ and a third word $c$, the AND constraint
-\[ (x \oplus y) \wedge \bigl(y \oplus (c \ll 1)\bigr) \;=\; c \oplus (c \ll 1) \]
-holds exactly if $c$ is the word of borrows of the subtraction $x - y$, and then the highest bit of $c$ is $1$
-exactly if $x < y$ as unsigned numbers. For ``$\le$'' the operands are exchanged and the bit is negated. A positive premise has three
-comparisons, one for each test. A negated atom has one, $r(c) < r(a)$, which serves both support and blocking.
-
-\para{The tests as constraints.} For a rule, the constraints force $v_1 = 1$ to imply that every positive premise
-is true and every negated atom false, each with a smaller rank than the head, and $v_3 = 1$ to imply that no
-negated atom is true and every positive premise is not false and has a smaller rank. Three chains of AND constraints run
-over each body. The first is closure: a true body needs a true head. The second is blocking: the head's bit $f$ and the
-negations of all blocking bits are not all $1$. The third states that $S$ is closed under $P^T$, which test~(2)
-implies. For an atom, the two lookups read the entries of the rules it names. If $t = 1$, the first entry must carry this
-atom as its head and $v_1 = 1$, and if $f = 0$, the second must carry this atom and $v_3 = 1$. A true atom also
-meets the second condition, since its support for test~(1) is a support for test~(3).
-
-\para{Size.} Let $L^{+}$ and $L^{-}$ be the numbers of positive and negative literal
-occurrences and $M$ the length of the lookup table, which for $m < 2^{32}$ is the least power of two that is at least $\max(m, 2)$.
-The system has
-\begin{align*}
-& 10n + M + 2m + 7L^{+} + 5L^{-} \ \text{words,}\\
-& 11n + 6m + 11L^{+} + 8L^{-} + (M-m) \ \text{AND constraints}
-\end{align*}
-and $2n$ lookups into one table of $M$ entries (Result~\ref{res:size}). For
-program~\eqref{eq:example}, with $L^{+} = 5$ and $L^{-} = 4$, these are 159 words, 223 AND constraints and 16
-lookups. Appendix~\ref{app:measure} attributes the terms.
-
-\para{Checking against unrolling.} On the guarded chain the certificate changes the order of growth. An explicit unrolling of the
-alternating fixpoint has two reduct layers per round, and a layer has one gate for each literal, rule and atom.
-One consequence step already saturates each reduct of this program, so no layer has to be repeated. With
-$\lfloor n/2 \rfloor + 1$ rounds the unrolling has between $5n^2$ and $18n^2$ Boolean gates, while the certificate system has between
-$26n$ and $39n$ words (Result~\ref{res:size}). At $n = 4{,}096$ these are 83,931,138 gates and 114,697 words.
-
-\para{Both directions, with a witness function.} Let $P$ be a ground program with $0<n<2^{32}$ and $m<2^{32}$ whose rules use only its atoms. An input is
-satisfiable if and only if it is the status vector of the well-founded model. For given truth values and natural ranks, a satisfying assignment that carries them
-exists if and only if the checker over lists of rules accepts them (Result~\ref{res:circuit}). From a satisfying
-assignment one reads the rank words. Conversely, a certificate determines the borrow words, the rule bits and the
-blocking bits, and the scan finds a supporting rule for each atom that needs one. A function in the
-development computes this assignment from an accepted flat certificate, and its output is proved to satisfy the system.
-
-\input{tab-status}
+\input{intro}
+\input{parity}
+\input{compose}
+\input{wfs}
+\input{datalog}
+\input{circuit}
+\input{status}
 \section{Formal Results}\label{sec:proved}
-
 \input{results}
-
-\section{Evaluation}\label{sec:cost}
-
 \input{costs}
-
-\section{Related Work}\label{sec:related}
-
 \input{related}
-
-\section{Conclusion}\label{sec:conclusion}
-
 \input{conclusion}
 
 {\footnotesize\tolerance=9999\setlength{\emergencystretch}{4em}\hfuzz=1pt\let\sloppy\relax
 \bibliographystyle{abbrvunsrt}
 \fontsize{7.8}{9.2}\selectfont
-\let\wfsbibitem\bibitem
-\def\bibitem{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}\wfsbibitem}
+\let\oldbibitem\bibitem
+\def\bibitem{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}\oldbibitem}
 \bibliography{refs}
 }
 
 \appendix
 \onecolumn
 \input{appendix}
-\input{measurements}
 
 \end{document}

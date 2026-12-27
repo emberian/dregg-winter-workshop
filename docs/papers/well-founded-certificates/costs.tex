@@ -1,84 +1,68 @@
-The evaluation asks how the cost of a check compares with the cost of solving, what the certificate adds to a
-solver, and whether checking a program with variables follows the size of the table and not of the grounding.
+\section{Evaluation}\label{sec:cost}
 
-\begin{figure}[t]
+\begin{table*}[t]
+\centering\small
+\caption{Solving and checking, medians in microseconds. The size $m$ counts edges, or rules and premises. The depth is the number of rounds of $\G^2$ for the first three programs and the number of distinct priorities for the games. The certificate has $2n$ integers in each case, a rank and a truth value or selected successor.}\label{tab:check}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Input & $n$ & $m$ & depth & integers & solve & check & ratio \\
+\midrule
+\TabCheckRows
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\para{Setting.} The measured programs are the Lean definitions of the checkers, compiled to native code by Lean~4.37.1. They ran on one core of an \NProcessor{} processor to which the process was pinned. The machine has \NThreads{} hardware threads and was shared: its one-minute load was between \NLoadLow{} and
+\NLoadHigh{} during the run. Each entry is the median of nine batches of at least 8\,ms, taken in turn over the methods. Appendix~\ref{app:measure} gives all medians with their ranges. Solving times are those of solvers written for this comparison, and
+only those for normal programs and for Datalog are verified (Results~\ref{res:normal} and~\ref{res:table}). The ratios describe these solvers and not the best known ones.
+
+\begin{figure*}[t]
 \centering
 \input{figures/growth}
-\caption{Median times on the guarded chain, both axes logarithmic. From one size to the next, $n$ grows by four, the time of the certifying solver by 11 to 17, and the times of checking and ranking by about four.}\label{fig:growth}
-\end{figure}
+\caption{Time to solve (squares, dashed) and to check (circles) against the number of atoms or vertices, on logarithmic axes.}\label{fig:growth}
+\end{figure*}
 
-\begin{table*}[t]
-\caption{Median times in microseconds on ground programs with $n$ atoms, $m$ rules and $L$ literal occurrences. \emph{Rounds} are those of the
-alternating fixpoint on the whole program. \emph{Solve} is the alternating fixpoint on the whole program and by strongly connected components (SCC). \emph{Rank} is the
-bucket passes, \emph{Certify} is the certifying solver, which solves by components, ranks and checks, and \emph{Check} is the flat scan. The last
-column divides the times of the certifying solver and the check.}\label{tab:time}
-\centering\footnotesize\setlength{\tabcolsep}{5.2pt}
-\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\para{Depth does not enter the check.} The first two programs of Table~\ref{tab:check} need a number of rounds linear in $n$, the guarded chain although it is one strongly connected component, and their solving time grows about quadratically (Figure~\ref{fig:growth}). The checks grow linearly. On the guarded
+chain with 4,096 atoms, solving takes \NChainSolve\,ms and checking \NChainCheck\,ms, a factor of \NChainRatio. The ladders have as many priorities as vertices, and the check of the ladder with two players at 4,096 priorities takes \NLadderCheck\,ms. On both ladders the
+check takes between \NOpLow{} and \NOpHigh\,ns per counted operation, whether there are 64 or 4,096 priorities. For the fairness formula the evaluation game is easy to solve, and the ratio is only \NFairRatio.
+
+\begin{table}[t]
+\centering\small
+\caption{Sorted tables, times in microseconds. Above: solving and checking for two programs. Below: clause~\eqref{eq:allow} with the guarded and with the closed table.}\label{tab:join}
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}lrrrrr@{}}
 \toprule
- & & & & & & \multicolumn{2}{c}{Solve} & & & & Certify \\
-\cmidrule(lr){7-8}
-Program & $n$ & $m$ & $L$ & SCCs & Rounds & Whole & By SCC & Rank & Certify & Check & / check \\
+Program & $N$ & rows & counted steps & solve & check \\
 \midrule
-\TabTimeRows
+\TabJoinRows
 \bottomrule
 \end{tabular}
-\end{table*}
 
-\begin{table*}[t]
-\caption{Safe Datalog with negation over a domain of $N$ values, with median times in microseconds. \emph{Base} is the number of facts over the domain and
-\emph{Instances} the number of substitutions into the clauses. The table certificate has $|A|$ rows, and its joins give the active rules
-besides the facts of $D$. \emph{Solve} is the certifying solver. \emph{Rank}, the bucket passes, is part of it. \emph{Check} includes validation, indexing, joins and the tests.}\label{tab:datalog}
-\centering\footnotesize\setlength{\tabcolsep}{7pt}
-\begin{tabular}{@{}lrrrrrrrrr@{}}
+\medskip
+\begin{tabular}{@{}rrrrr@{}}
 \toprule
- & & \multicolumn{2}{c}{Full grounding} & & & & & & \\
-\cmidrule(lr){3-4}
-Program & $N$ & Base & Instances & $|D|$ & $|A|$ & Joins & Solve & Rank & Check \\
+$N$ & guarded rows & closed rows & guarded & closed \\
 \midrule
-\TabDatalogRows
+\TabSparseRows
 \bottomrule
 \end{tabular}
-\end{table*}
+\end{table}
 
-\para{Setting.} The solvers, the rank generation and the checkers are compiled Lean~4 (version 4.37.1). They ran under Linux on one
-pinned core of an AMD EPYC Genoa server. The recorded one-minute load averages, the benchmark included, are between 0.082 and 0.765, rounded to three decimals. Each time is the median of seven
-samples. A sample is the mean over a batch of calls sized to last about 5\,ms, or 10\,ms for Datalog and graphs, or a single call if
-that takes longer. Instructions were counted in separate batches.
+\para{Tables.} The programs of Table~\ref{tab:join} are clause~\eqref{eq:win} and an access policy with two clauses, each with a join of two relations. A user is active in a role by membership in a group unless blocked, and is blocked from the roles that conflict with an active one. Here solving is itself a sequence of joins, and checking is faster only by factors between \NJoinLow{} and \NJoinHigh. The gain is that the
+check comes with a worst-case bound and does not trust the solver. For clause~\eqref{eq:allow} the size of the table decides. At $N = 256$ the closed table takes \NFullMid\,ms and the guarded one \NSparseMid\,ms, a factor of \NSparseRatio, and at $N = 1{,}024$ a guarded table of 4,095 rows replaces a closed one
+of 1,051,647 rows and takes \NSparseTime\,ms. The routine for guarded tables was written for this clause. It tests the guard once for each item and calls the verified ground scan for the rest, but it is not itself verified. The verified checker for closed tables builds lists of matches by appending, which adds to its time.
 
-\para{Ground programs.} A \emph{chain} is the fact $a_0$ with the rules $a_i \leftarrow \neg a_{i-1}$. A \emph{cycle} is the
-positive ring $a_i \leftarrow a_{(i+1) \bmod n}$, one unfounded set. The \emph{guarded chain} is program~\eqref{eq:guarded}. A
-\emph{mixed} program combines a chain, a positive ring, a ring of negations and atoms that depend on all three, so that
-every test and every truth value occurs. Appendix~\ref{app:measure} gives its rules.
+\begin{table}[t]
+\centering\small
+\caption{A chain of $k$ modules with 64 vertices each, times in microseconds.}\label{tab:paste}
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$k$ & $n$ & solve whole & compose ranks & check whole \\
+\midrule
+\TabPasteRows
+\bottomrule
+\end{tabular}
+\end{table}
 
-Table~\ref{tab:time} gives the times. Evaluation by components removes the
-quadratic growth from the chain and the mixed programs. On the guarded
-chain there is nothing to decompose. The time of the certifying solver grows by a factor of about 17 from 1,024 to 4,096 atoms and reaches
-436.0\,ms, while the check of the same program grows by a factor of about four and takes 329.1\,\textmu s
-(Figure~\ref{fig:growth}). At 4,096 atoms the check is faster by a
-factor of 1,325 in time and by a factor of 1,200 in instructions. In every row of the table it
-is at least 10.9 times as fast as the certifying solver.
-
-The time of the check follows the size of the program: it is between 13.4 and 16.1\,ns per atom, rule and literal in every
-row, and the bucket passes take between 14.9 and 16.2\,ns per atom, all rounded to one decimal. Solving by components, ranking and checking
-together cost less than 20.5 percent more than solving by components alone, and on the guarded chain of 4,096 atoms the
-median of the certifying solver is not above that of solving.
-
-\para{Datalog.} The program \emph{win} is rule~\eqref{eq:win} on a graph with a path to a terminal position and a separate cycle
-of drawn positions. The program \emph{access} grants a user $U$ a resource $R$ unless a conflicting activity blocks it:
-\[
-\begin{array}{@{}r@{\;}l@{}}
-\rel{active}(U,R) \leftarrow{}& \rel{member}(U,G),\ \rel{policy}(G,R),\\ & \neg \rel{blocked}(U,R).\\
-\rel{blocked}(U,R) \leftarrow{}& \rel{active}(U,Q),\ \rel{conflict}(Q,R).
-\end{array}
-\]
-The two relations depend on each other through negation, so the program is not stratified. Each user has one group and each group one policy.
-A resource with even number conflicts with itself, which leaves its grant undefined, and one with odd number conflicts with its predecessor.
-
-Table~\ref{tab:datalog} compares the table with the full grounding. At $N = 512$, \emph{access} has 1,310,720 facts in its base and
-268,435,456 instances of its two clauses. The envelope has 2,560 facts and 1,024 joins. The certifying solver takes 8.55\,ms, of which the ranks are
-39.2\,\textmu s, and the check of the certificate against program and database takes 0.829\,ms. From one row of a program to the next the grounding grows by a
-factor of four or eight and the check by a factor between 1.83 and 2.14, close to the factor of two by which the table and the joins grow.
-
-\para{Games and argumentation.} The test graph has $n$ vertices and $n$ edges. All vertices but one form a single component, with one exit to the
-remaining vertex, which is terminal. As a game and as a framework with 4,096 vertices it needs 2,049 rounds of the
-alternating fixpoint. The direct check of all labels and ranks takes 284.1\,\textmu s for the game and 308.3\,\textmu s for the framework.
+\para{Composition.} In a chain of 64 equal modules, solving the whole game takes \NPasteSolve\,ms. Given certificates of the modules, their ranks are shifted into place in \NPasteTime\us, less by a factor of \NPasteRatio, and a client who checks the composed certificate spends \NPasteCheck\,ms (Table~\ref{tab:paste}). The timed
+routine shifts all modules in one pass, where Theorem~\ref{thm:compose} is about two at a time. It is not verified, and the verified checker accepted each of its results. Computing the term of an order of 2,048 vertices takes \NTermTime\,ms with the stack and \NTermSlow\,ms by repeated search for the maximum.

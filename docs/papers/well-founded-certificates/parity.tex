@@ -1,0 +1,100 @@
+\section{Single-Rank Certificates for Parity Games}\label{sec:parity}
+
+\subsection{Certificates}
+
+Let $r$ be a bijection from the vertices to $\{0, \dots, n-1\}$. For a position $i$ let $A[i]$ be the priority of the vertex of rank $i$, and
+let $L[i]$ be the least $a \leq i$ with $A[k] \leq A[i]$ for all $a \leq k \leq i$. So $[L[i], i]$ is the longest interval that ends in $i$ and in which no priority
+exceeds the last one. In Figure~\ref{fig:game}, $A = (1,2,1,4,3,0)$ and $L = (0,0,2,0,4,5)$.
+
+\begin{dfn}[single-rank certificate of a game]\label{def:parity}
+A \emph{single-rank certificate} consists of a winner $w(v)$, a selected vertex $\sigma(v)$ and a rank $r(v) < n$ for each vertex such that
+\begin{enumerate}[label=(\arabic*),leftmargin=2.1em]
+\item $r$ is a bijection, and the vertices won by Even have the smallest ranks;
+\item if $w(v)$ owns $v$, then $v \to \sigma(v)$ is an edge and it is legal; if not, every edge $v \to u$ is legal.
+\end{enumerate}
+An edge $v \to u$ is \emph{legal} if $w(u) = w(v)$ and
+\begin{itemize}
+\item $r(v) < r(u)$, or
+\item $p(v)$ has the parity of $w(v)$ and $L[r(v)] \leq r(u)$.
+\end{itemize}
+\end{dfn}
+
+Ranks increase along a play here, except where a good priority permits a jump back. The case distinction on the owner also treats dead
+ends: a winner must have a move, and a loser without moves satisfies condition~(2) because there is nothing to test.
+
+In the example the jump $b \to a$ is legal since $p(b) = 2$ is even and $L[1] = 0 \leq 0$, and $d \to a$ is legal since
+$L[3] = 0 \leq 0$. The certificate has twelve numbers and six bits. Exchanging the ranks of $a$ and $b$ makes $a \to b$ a jump from
+priority 1, and the certificate is refused.
+
+\begin{thm}[exactness]\label{thm:parity}
+Every finite parity game has a single-rank certificate, and in every single-rank certificate $w(v)$ is the winner from $v$ and $\sigma$, on
+the vertices that the winner owns, is a winning strategy.
+\end{thm}
+
+\emph{A certificate implies the winner.} Take a play from Even's region that follows $\sigma$ where Even moves. By condition~(2)
+it stays in the region, and Even always has a move. Let the play be infinite. Let $q$ be the largest priority that it visits infinitely often and suppose that $q$ is odd. From some
+moment on no priority exceeds $q$. Let the play visit a vertex $x$ of priority $q$ after that moment. We claim that all later vertices have a
+larger rank than $x$. The next edge goes to a larger rank since $q$ is odd. Later, consider the first edge $v \to u$ with $r(v) > r(x) \geq r(u)$. It is
+a jump back, so $p(v)$ is even and dominates $[r(u), r(v)]$, an interval that contains $r(x)$. Hence $p(v) \geq q$, and $p(v) \neq q$ because one is even
+and the other odd, so $p(v) > q$, which is excluded. This proves the claim. But then the infinitely many visits to priority $q$ have strictly
+increasing ranks, and there are only $n$ of them. The argument for Odd is the same with parities exchanged.
+
+\emph{Every game has a certificate.} The order comes out of Zielonka's recursive algorithm~\cite{zielonka1998infinite}. Take a vertex $x$ of largest
+priority. Let $P$ be the player who profits from it: the player of its parity or, if $x$ is a dead end, the opponent of its owner. Collect the vertices from which $P$ can force the play to $x$, and write each new one in front
+of those found before. In this list every selected edge goes to the right, and $x$, which is last, may jump back over everything because its
+priority is the largest. Solve the rest of the game recursively. If the opponent wins nothing there, put the list of the rest in front: its edges
+into the collected part go to the right, and $x$ still dominates all. Otherwise collect in the same way the vertices from which the opponent can force the play into
+the region won in the rest, remove them together with this region, and solve what remains. The list of the opponent is then the one from what remains, followed by the collected one.
+Finally all of Even's vertices are written before all of Odd's, which is possible because no legal edge connects the two regions. \qed
+
+\smallskip
+The interval condition cannot be dropped. For two vertices of priorities 3 and 2 on a cycle, with ranks 0 and 1, the edge back from priority 2 passes if only the parity of
+its source is tested, yet the maximum of the cycle is 3 (Result~\ref{res:necessary}).
+
+\subsection{Checking in One Pass}
+
+\para{Interval maxima merge.} Let $M(a,b)$ be the largest entry of $A$ on $[a,b]$. For $a \leq b \leq c$,
+\begin{equation}\label{eq:cocycle}
+M(a,c) = \max\bigl(M(a,b),\, M(b,c)\bigr).
+\end{equation}
+In categorical terms the triples $a \leq b \leq c$ are the 2-simplices of the nerve of the ordinal $[n]$, the three pairs are the faces of
+such a triple, and~\eqref{eq:cocycle} is the cocycle condition for $M$ with values in the monoid $(\mathbb{N}, \max)$. Its use is that an
+interval, once known to be dominated, can be treated as a block. If a new position $i$ dominates a block that ends in
+$i-1$, it dominates or fails to dominate the block before that one as a whole.
+
+This gives the classical stack algorithm for the nearest larger value to the left~\cite{gabow1984scaling,berkman1993recursive}. The stack holds positions with strictly decreasing
+priorities, each standing for the block that it dominates. To insert $i$, remove from the top all positions with priority at most $A[i]$, set $L[i]$ to one more than the position that is now on top, or to
+$0$ if the stack is empty, and push $i$. Every position is inserted once and removed at most once. For the example the stack holds $0$, then $1$, then $1,2$, then $3$, then $3,4$ and $3,4,5$.
+
+\para{The checker.} It validates the graph and the lengths of the arrays, scatters the ranks into an inverse permutation, gathers $A$, runs the stack, and tests condition~(2) on the successors of each vertex. That $r$ is a bijection
+follows from reading each vertex back through the inverse.
+
+\begin{thm}[linear check]\label{thm:linear}
+The checker accepts exactly the single-rank certificates. It takes at most $5n + 2m$ operations: one per vertex or edge in each pass over them, and one per insertion into or
+removal from the stack.
+\end{thm}
+
+For the example it counts 43 operations. The bound does not mention priorities. A plain table of progress measures has one tuple of $d/2$ counters per vertex. On the descending
+ladder with $n = d$, in which vertex $i$ has priority $i$ and moves to $i-1$, this is $n^2/2$ entries against $2n$ numbers and $n$ bits
+here. Encodings of progress measures with fewer bits exist~\cite{jurdzinski2017succinct}, and Section~\ref{sec:related} compares them.
+
+\subsection{Modal \texorpdfstring{$\mu$}{mu}-Calculus}
+
+Formulas are built from atomic propositions, variables, Boolean connectives, the modalities $\dia{i}$ and $\bx{i}$ for the relations of a Kripke frame,
+and the binders $\mu X$ and $\nu X$ for least and greatest fixpoints. In the evaluation game~\cite{emerson1991tree} a vertex is a pair of
+a subformula occurrence and a world. Even moves at disjunctions and $\dia{i}$, Odd at conjunctions and $\bx{i}$, a variable leads back to its binder, and a binder has a larger priority than
+every binder in its scope, odd for $\mu$ and even for $\nu$. Negation exchanges the players.
+
+Read Figure~\ref{fig:game} as a frame with one proposition $s$, true at $d$. The formula
+\[ \nu X.\, \mu Y.\, (s \wedge \dia{} X) \vee \dia{} Y \]
+says that some path visits $s$ infinitely often. It holds at $a$, $b$, $c$, $d$ and $e$ and fails at $f$.
+
+\begin{thm}[model checking]\label{thm:modal}
+Let $K$ be a finite frame whose relations hold between its worlds, and let $\varphi$ be a formula over the propositions and relations of $K$ whose negated subformulas are closed. The evaluation game has a single-rank certificate, every
+certificate assigns Even to the vertex of $\varphi$ and a world $w$ of $K$ exactly if $\varphi$ holds at $w$ in the fixpoint semantics, and the check takes at most
+$15 \cdot |\varphi| \cdot |K|$ operations.
+\end{thm}
+
+Here $|\varphi|$ is the number of occurrences of subformulas, and $|K|$ that of worlds and edges. The proof relates each binder to the iteration that computes its
+fixpoint: a player who has to leave the binder's loop within finitely many rounds wins exactly on the least fixpoint, and one who may stay forever wins on
+the greatest.

@@ -1,139 +1,121 @@
-Table~\ref{tab:status} lists the results. All are machine-checked in Lean~4 against the libraries of the Lean distribution, and
-every declaration depends only on its three standard axioms, \texttt{propext}, \texttt{Classical.choice} and
-\texttt{Quot.sound}. Each result is given as a statement in mathematical terms, the names of the principal
-declarations, and its scope. Appendix~\ref{app:statements} prints all 119 declarations from the compiled modules. A ground program is \emph{well formed} if
-$0 < n < 2^{32}$ and every atom of a rule is among its $n$ atoms. A flat program is well formed if in addition its
-offsets are consistent and $m$ and $L$, the total of positive and negative occurrences, are below $2^{32}$.
+Table~\ref{tab:status} lists the results. All are machine-checked in Lean~4 against the libraries of the Lean distribution, and every declaration
+depends only on its three standard axioms, \tl{propext}, \tl{Classical.choice} and \tl{Quot.sound}. Each result is given as a statement, its principal declarations, and its scope.
+Appendix~\ref{app:statements} prints all \NTheorems{} declarations. A game is \emph{well formed} if its arrays have matching lengths, its row offsets start at zero, do not decrease and end at the number of edges, and every edge
+ends at a vertex.
 
-\begin{res}[exactness]\label{res:exact}
-For all sets $T$ and $F$ of atoms, a rank $r$ such that $(T, F)$ and $r$ are a single-rank certificate for $P$ exists if
-and only if $(T, F)$ is the limit $(\Ts, \Fs)$ of the iteration of $W_P$ from $(\emptyset, \emptyset)$. Equivalently, it exists
-if and only if $T = \G^2(T)$, $T$ is included in every set $X$ with $\G^2(X) \subseteq X$, and
-$F = \At \setminus \G(T)$. For well-formed $P$, a two-level certificate for $(T,F)$ in the sense of Section~\ref{sec:wfs}, with
-both closure conditions and with $\sigma$ and $\ell$ in 64-bit words, exists if and only if $(T,F) = (\Ts,\Fs)$.
-\leanpart{\lean{wfsSingleRank\_iff}, \lean{wfsSingleRank\_gamma\_iff}, \lean{wfs\_dualRank\_iff}.}
-\rpart{Scope.} The first two sentences require only that the atoms of each rule are among the $n$ atoms, even for $n=0$. The last sentence is about the
-predicate \lean{DualRankCert}, whose fields \lean{closed\_t} and \lean{closed\_s} are the closure conditions.
+\begin{res}[interval maxima]\label{res:interval}
+The maximum on intervals of a finite array satisfies~\eqref{eq:cocycle}. For every array $A$ the stack returns for each position $i$ the least left end of an interval that ends in $i$ and has no entry above $A[i]$. Insertions, removals and the final size of the stack add up to $2n$.
+An array has exactly one Cartesian tree that passes the local test on children and interval ends, and it has the same left ends.
+\leanpart{\lean{tropical\_2\_cocycle}, \lean{stack\_spec}, \lean{stack\_operations}, \lean{CartesianSpine.unique}.}
+\rpart{Scope.} Arrays of natural numbers of any length, with the rightmost of equal maxima as root.
 \end{res}
 
-\begin{res}[necessity and tightness]\label{res:strict}
-(a) For $p \leftarrow p$, the interpretation with $p$ undefined passes tests~(1) and~(2) and fails test~(3) for every
-rank, and the one with $p$ false has a certificate. (b) For $p \leftarrow q$, $q \leftarrow p$, a certificate exists, and
-every certificate has both atoms false and $r(p) = r(q)$. (c) For $x \leftarrow \neg y$, $y \leftarrow \neg x$, a
-certificate exists, and every certificate has both atoms undefined. (d) For every $n > 0$, the program with the fact $a_0$ and the
-rules $a_{i+1} \leftarrow a_i$ for $i + 1 < n$ has a certificate, and every certificate of it has all atoms true and $r(a_i) = i$.
-\leanpart{\lean{selfLoop\_needs\_u\_rank}, \lean{positiveCycle\_forces\_false},
-\lean{negativeCycle\_forces\_undefined}, \lean{factChain\_tight}.}
-\rpart{Scope.} Part~(d) is a lower bound on the range of ranks for the tests of Definition~\ref{def:cert}.
+\begin{res}[parity games]\label{res:parity}
+Let the checker accept a certificate for a game. For each vertex $v$, the certificate names the player $P$ as winner if and only if $P$ has a positional strategy on a closed set around $v$ that wins every play from $v$. In particular all accepted certificates
+name the same winners. At every vertex that its winner owns, the selected successor is the end of an edge, and the maximum of every cycle and the largest priority seen infinitely often on every infinite play that follows them have the winner's parity. For every well-formed game the certifying solver returns an accepted certificate.
+\leanpart{\lean{winner\_iff}, \lean{solveParityCertifying\_complete}, \lean{cycle\_max}, \lean{limsup\_winner}, \lean{positional\_determinacy}.}
+\rpart{Scope.} Finite games, the empty game, dead ends, parallel edges and equal priorities included. No statement on the running time of the solver.
 \end{res}
 
-\begin{res}[rounds]\label{res:rounds}
-On every program with $n$ atoms the alternating fixpoint stops after at most $n + 1$ rounds, counting the one that
-returns its argument, and then holds $\Ts$. On the chain with the fact $a_0$ and the rules
-$a_{i+1} \leftarrow \neg a_i$ it takes exactly $\lceil n/2 \rceil + 1$ rounds. The guarded chain~\eqref{eq:guarded} is
-strongly connected, its guard is false, round $k$ holds exactly the atoms $a_j$ with $j$ odd and $j \le 2k$, and it takes
-exactly $\lfloor n/2 \rfloor + 1$ rounds. Both programs have a certificate, and every certificate of either has $r(a_i) = i$.
-\leanpart{\lean{rounds\_le}, \lean{rounds\_model}, \lean{negChain\_rounds},
-\lean{singleSccChain\_stronglyConnected}, \lean{singleSccChain\_rounds}, \lean{singleSccChain\_tight}.}
-\rpart{Scope.} The statement that the iteration ends in $\Ts$ requires that the atoms of each rule are among the $n$ atoms. Both chains have $n>0$. We count rounds of $\G^2$ from the empty set.
+\begin{res}[cost of the check]\label{res:linear}
+The counted checker returns the answer of the checker and at most $5n + 2m$ operations. On the ladder with $2k$ vertices and priorities $0, \dots, 2k-1$, the rank and successor arrays have $4k$ entries, while any table that assigns a tuple of $k$ counters to exactly the vertices won by Even has $2k^2$.
+\leanpart{\lean{linear\_cost}, \lean{ladder\_separation}, \lean{ladder\_dense}.}
+\rpart{Scope.} Operations are visits to vertices and edges and stack operations, not machine instructions. The second statement concerns tables that store all counters, not compressed progress measures.
 \end{res}
 
-\begin{res}[ground checkers]\label{res:checker}
-The flat scan accepts a flat program, an array of bytes for the truth values and an array of 32-bit words if and only if the program is well
-formed, both arrays have length $n$, every truth value is valid, and the words are a rank with which the truth values
-pass the three tests. Truth values are accepted with some ranks if and only if the program is well formed and they are a valid encoding of its model.
-The checker over lists of rules takes an array of the three truth values and an array of natural numbers. It has the same two properties, without the bounds on $m$ and $L$. Its profile first compares $n$ and the lengths of the arrays. It charges $2n+m+L$ visits
-if $0<n<2^{32}$ and both arrays have length $n$, and zero otherwise.
-\leanpart{\lean{checkSingleFlat\_iff\_wf}, \lean{checkSingleFlat\_exact}, \lean{checkSingle\_exact}, \lean{checkSingleProfile\_eq}.}
-\rpart{Scope.} Every input, malformed ones included. The count is that of the scan over lists. Its $n$ visits for the initialization are charged at once, and it is not a statement on machine time.
+\begin{res}[modal $\mu$-calculus]\label{res:modal}
+Let $K$ be a finite frame whose edges are distinct and end at worlds, and let $\varphi$ use only its propositions and relations and have closed negated subformulas. For every world $w$ of $K$, $\varphi$ holds at $w$ in the fixpoint semantics if and only if Even wins from $\varphi$ and $w$ in the evaluation game. That game has an accepted certificate, every
+accepted certificate decides $\varphi$ at $w$, and its check takes at most $15 \cdot |\varphi| \cdot |K|$ operations.
+\leanpart{\lean{evalModal\_iff\_gameModels}, \lean{modal\_evalModal\_certification}.}
+\rpart{Scope.} Several relations, Boolean connectives, box and diamond, least and greatest fixpoints with shadowed variables, and the group modalities for everyone's and common knowledge. Free variables denote the empty set. In $|\varphi|$ a group modality counts also the members of its group.
 \end{res}
 
-\begin{res}[rank generation]\label{res:ranks}
-If all keys of a solver's record on $n < 2^{32}$ atoms are below $2n$, the bucket passes return $n$ ranks below $n$ with $r(a) < r(b)$ exactly if
-$\kappa(a) < \kappa(b)$, and every number below the count of distinct keys is a rank. If the flat check of two-level certificates accepts truth values with columns $\sigma$ and $\ell$, and both columns are below $n$, the flat scan accepts the truth values with these ranks. For a well-formed program, every two-level certificate
-of Section~\ref{sec:wfs}, with both closure conditions and 64-bit levels, can be converted to a passing rank.
-\leanpart{\lean{Solver.buckets\_spec}, \lean{Solver.buckets\_accept}, \lean{generate\_spec}, \lean{canonicalRanks\_spec}.}
-\rpart{Scope.} The bounds on keys and columns are hypotheses. We do not prove them for every trace of the solver by components, and the certifying solver does not rely on them.
+\begin{res}[orders and terms]\label{res:coherence}
+For a finite graph with priorities the four conditions of Theorem~\ref{thm:coherence} are equivalent. From an accepted order the stack returns a well-typed term whose graph is isomorphic to the given one by the ranks, and whose
+interpretation by composition and trace of open systems has the same edges. The term is the Cartesian tree of the priorities, and the parser takes $2n$ shifts and reductions. The serialization of every well-typed term is accepted. For an accepted certificate of a game this holds for the region of each player.
+\leanpart{\lean{coherence\_tfae}, \lean{decompile\_roundTrip}, \lean{shuntingYard\_eq\_argMaxTree}, \lean{flatten\_checked}, \lean{winning\_regions}.}
+\rpart{Scope.} Finite graphs. The count is of stack operations and leaves out the renaming of edges by ranks.
 \end{res}
 
-\begin{res}[certifying ground solver]\label{res:solver}
-On every well-formed flat program the certifying solver returns truth values and ranks, and they pass the flat scan. Whatever it
-returns, on any input, passes that scan and is the well-founded model.
-\leanpart{\lean{solveAndCertify\_complete}, \lean{solveAndCertify\_sound}, \lean{reference\_ok}.}
-\rpart{Scope.} The solver scans its proposal and returns the reference construction, which is proved to pass, if the scan refuses. That the proposal is always accepted is not claimed.
+\begin{res}[laws of composition]\label{res:category}
+Maps of interfaces and vertical composition of squares are associative with identities. Horizontal composition of squares preserves identities and satisfies the interchange law. Composition of open systems is associative up to a square with a two-sided inverse, which is natural and satisfies the pentagon equation.
+The unit squares are natural and satisfy the triangle equation. The composite of the identity on $I$ with $M$ has $|I|$ more internal vertices than $M$, and if $I$ is not empty its unit square has no inverse. The disjoint sum of squares is compatible with vertical composition.
+\leanpart{\lean{middle\_four\_interchange}, \lean{assoc\_natural}, \lean{pentagon}, \lean{triangle}, \lean{unit\_not\_invertible}.}
+\rpart{Scope.} Finite interfaces and systems. The structure is a pseudo double category except for the inverses of the unit squares.
 \end{res}
 
-\begin{res}[table certificates]\label{res:datalog}
-Let $(P, D)$ be well formed, $N$ larger than every constant of $P$ and $D$, and $s$ an assignment of truth values to all facts. The Datalog checker accepts some table of facts with the arities of their relations and all arguments below $N$, with values and
-ranks that report $s$, where facts outside the table are reported false, if and only if $s$ is the well-founded model of the full grounding $G_N$,
-with facts outside $H_N$ false. If the checker accepts any input for which $N$ exceeds all constants of $P$, $D$ and the table, the table is a subset of $H_N$ and reports the model over
-$N$. For two such bounds $M$ and $N$ the models are equal as assignments to all facts. The rules of $G_N$ are exactly the facts of $D$ and
-the instances of the clauses under all substitutions of values below $N$ for their variables.
-\leanpart{\lean{subHerbrand\_exact}, \lean{check\_sound}, \lean{domain\_independent}, \lean{lift\_certificate}, \lean{full\_grounding\_iff}.}
-\rpart{Scope.} Safe clauses over finitely many relations of fixed arity, without function symbols. Constants are natural numbers. Acceptance includes the check that $(P, D)$ is well formed and that every row has the arity of its relation. The bound $N$ may be zero if there are no constants.
+\begin{res}[composition of certificates]\label{res:compose}
+Both parts of Theorem~\ref{thm:compose} hold. In a certified system every cycle that follows the strategy has an even maximum, and in a certified system without outputs no infinite play has an odd largest recurring priority. Certificates transfer along invertible squares that preserve and reflect edges.
+\leanpart{\lean{cert\_hcomp\_linear}, \lean{pasteRanksCounted\_steps\_eq}, \lean{cert\_trace\_guarded}, \lean{cert\_no\_odd\_limsup}, \lean{cert\_pullback\_iso}.}
+\rpart{Scope.} Certificates for Even, under the conditions on outputs and ports stated in the theorem. The step count is for two rank arrays.
 \end{res}
 
-\begin{res}[certifying Datalog solver]\label{res:datalog-solver}
-The solver returns an answer if and only if $(P, D)$ is well formed. The answer is accepted by the checker, its table is the least one
-that contains $D$ and is closed under the clauses without their negative literals, and it reports the well-founded model over every $N$ that exceeds the constants of $P$ and $D$.
-\leanpart{\lean{solver\_complete}, \lean{solver\_none}, \lean{solver\_sound}, \lean{envelope\_least}.}
-\rpart{Scope.} No bound on the number of facts. No statement on the running time of the solver.
+\begin{res}[well-founded model at depth two]\label{res:unify}
+For every ground normal program and every atom, truth and falsity in the well-founded model are the two formulas of Theorem~\ref{thm:unify}, evaluated on the frame of its rules, which has at most $n + 2m + L$ worlds and edges. The two evaluation games have accepted certificates, checked in at most $195\,(n+2m+L)$ and $285\,(n+2m+L)$ operations. For every single-rank certificate $(T,F,r)$ and all accepted certificates of the two games, an atom is in $T$ exactly if the first names Even as its winner, and in $F$ exactly if the second does.
+\leanpart{\lean{wfs\_modal}, \lean{wfs\_parity\_certification}, \lean{certificates\_agree}.}
+\rpart{Scope.} Finite programs whose rules use only their $n$ atoms. Undefined atoms are those that satisfy neither formula.
 \end{res}
 
-\begin{res}[joins and indexes]\label{res:joins}
-Let the join of a clause body with a table start from a partial substitution $s$. A total assignment extends some result of the join if and only if it extends $s$ and maps every positive premise into the
-table. The active program uses the empty substitution, which every assignment extends. For well-formed $(P, D)$ the rules built from a table are the facts of $D$ and the instances of the clauses under exactly these assignments. Row lookup in
-the hash table agrees with the reference lookup in a balanced search tree on every table, and the compiled construction of the
-active program returns the same program as the reference definition.
-\leanpart{\lean{mem\_matchPos\_iff}, \lean{mem\_instances\_iff}, \lean{numberRows\_lookup}, \lean{plan\_eq}, \lean{activeProgram\_indexed}.}
-\rpart{Scope.} Equality of results, with the order and multiplicity of the rules. The number of candidate rows and of hash probes is not part of the statement.
+\begin{res}[threshold rules]\label{res:threshold}
+For a program of threshold rules over its $n$ atoms, $(T,F)$ has a single-rank certificate if and only if it is the well-founded model. The checker on arrays accepts truth values and a rank if and only if the arrays are well formed and Definition~\ref{def:wfs} holds, and it makes $2n+m+L$ visits. It accepts the answer of a certifying solver on every well-formed input. A normal
+program and its translation to unit weights have the same single-rank certificates and the same model.
+\leanpart{\lean{aggSingleRank\_iff}, \lean{checkAggSingleFlat\_iff}, \lean{checkAggSingleFlat\_visits}, \lean{solver\_flat}, \lean{normalToAgg\_cert\_iff}.}
+\rpart{Scope.} Weights and thresholds are arbitrary natural numbers, and zero, repeated atoms and empty rules are allowed. A visit may add unbounded integers, so visits are not a bound on bit operations.
 \end{res}
 
-\begin{res}[presented operators]\label{res:alternating}
-Let $P$ be a ground program whose rules use only its $n$ atoms, let $P$ present $\Phi$, and let $g(J)$ be a least fixpoint of $\Phi_J$ for every $J$, that is, $\Phi_J(g(J)) = g(J)$ and $g(J)$ is contained in every set $X$ with $\Phi_J(X) \subseteq X$. Then $g$ is antimonotone, $g^2$ is
-monotone, and $(T, F)$ has a single-rank certificate for $P$ if and only if $T$ is the least fixpoint of $g^2$ and $F = \At \setminus g(T)$.
-\leanpart{\lean{alternating\_exact}, \lean{mixed\_monotone}, \lean{mixed\_exact}.}
-\rpart{Scope.} Operators on subsets of a finite set that are given by a finite list of rules. Lattices without such a presentation are not covered.
+\begin{res}[approximation]\label{res:aft}
+The statements of Theorem~\ref{thm:aft} hold. For the change of base it is enough that $k$, applied to both coordinates, satisfies one inequality in the precision order at all pairs, since exchanging the coordinates gives the other.
+\leanpart{\lean{fundamental}, \lean{lax\_change\_of\_base}, \lean{finite\_bilattice}.}
+\rpart{Scope.} Subsets of finite sets, with consequence operators that increase in the first and decrease in the second argument.
 \end{res}
 
-\begin{res}[games and argumentation]\label{res:graphs}
-For a graph in CSR form, the direct checker accepts labels with some array of ranks if and only if the graph is well formed and the
-labels are valid, both in the sense of Section~\ref{sec:alternating}, and the won, lost and drawn positions are the true, false and undefined atoms of the alternating fixpoint of the map
-$J \mapsto \{\,v : \text{some successor of $v$ is not in $J$}\,\}$. The same scan with the two decided labels exchanged accepts exactly the grounded labeling of the framework
-whose rows list the attackers: the accepted arguments are the least fixpoint of $\Delta$ and the rejected ones those that they attack. The rows of an accepted graph contain as many entries in total as the graph has edges.
-In a well-formed graph with its model given, a position is drawn if and only if it has a certificate in the sense of Definition~13 of~\cite{thapa2026causal}.
-\leanpart{\lean{CSR.checkGame\_exact}, \lean{CSR.checkArg\_exact}, \lean{CSR.defense\_gamma}, \lean{CSR.checkRows\_visits},
-\lean{CSR.thapa\_draw\_iff}.}
-\rpart{Scope.} Finite graphs, the empty one included, with labels for all vertices and no bound on their size. The game is defined by this fixpoint, and strategies are not formalized. The graph and the labels of Figure~\ref{fig:arena} are \lean{CSR.example\_accepts}.
+\begin{res}[quorums]\label{res:quorum}
+Every normal program over the $2t$ votes and the head that defines the same one-step function as the quorum rule has at least $\binom{2t}{t} \geq 2^t$ rules, and such programs exist. The threshold program has one rule with $2t$ premises, and its check makes $6t+3$ visits.
+\leanpart{\lean{Quorum.exponential\_separation}, \lean{Quorum.exists\_equivalent}.}
+\rpart{Scope.} One layer of rules without auxiliary atoms, for all $t \geq 0$.
 \end{res}
 
-\begin{res}[constraint system]\label{res:circuit}
-Let $P$ be a well-formed ground program with $m < 2^{32}$. An input of the constraint system is satisfiable if and only if it is
-the list of the $2n$ status bits of the well-founded model. For every array of truth values and every array of
-natural numbers, both of length $n$, a satisfying assignment with these truth values as input and these numbers in the
-rank words exists if and only if the list checker accepts them. If the flat scan accepts a certificate for a flat program, the assignment that the
-witness function computes from it satisfies the system of the list program that the flat one stands for, and carries its ranks. The first statement also holds for a system that checks two-level certificates.
-\leanpart{\lean{emitWfsSingleRankCircuit\_sat\_iff}, \lean{emitWfsSingleRankCircuit\_rank\_iff},
-\lean{emitWfsSingleRankCircuit\_eval\_witness}, \lean{emitWfsDualRankCircuit\_sat\_iff}.}
-\rpart{Scope.} Satisfiability of the constraints by 64-bit words, for ground programs.
+\begin{res}[normal programs]\label{res:normal}
+Definition~\ref{def:wfs} for normal rules characterizes the well-founded model. In the chain with the fact $a_0$ and the rules $a_{i+1} \leftarrow a_i$, every certificate has $r(a_i) = i$. The guarded chain is strongly connected, iterating $\G^2$ on its $n$ atoms takes exactly $\lfloor n/2 \rfloor + 1$ rounds, counting the
+one that confirms the fixpoint, and its only rank is $r(a_i) = i$. The checkers on graphs accept labels with some rank if and only if they are the won, lost and drawn positions, or the grounded labeling of the argumentation framework. A certifying solver returns the model with a rank, and the checker on arrays accepts them, for every well-formed program.
+\leanpart{\lean{wfsSingleRank\_iff}, \lean{singleSccChain\_rounds}, \lean{solveAndCertify\_complete}, \lean{CSR.checkGame\_exact}, \lean{CSR.checkArg\_exact}.}
+\rpart{Scope.} Win--move games are defined by their alternating fixpoint. The lower bound on ranks is for these tests.
 \end{res}
 
-\begin{res}[size]\label{res:size}
-The size formulas of Section~\ref{sec:circuit} hold for every program, with $M$ the actual table length and the difference $M-m$ replaced by zero if it is negative.
-For $m<2^{32}$ the length is the least power of two that is at least $\max(m,2)$. For the guarded chain and every $n > 0$, the system has between $26n$ and $39n$ words. The
-unrolling into two reduct layers per round has $2k(n + m + L)$ gates for $k$ rounds, and at $k = \lfloor n/2 \rfloor + 1$ it computes $\Ts$ of the guarded chain and has between $5n^2$ and
-$18n^2$ gates.
-\leanpart{\lean{emitWfsSingleRankCircuit\_size}, \lean{ruleArenaLen\_least},
-\lean{Unroll.reduct\_unroll\_size}, \lean{Unroll.singleSccChain\_cost}.}
-\rpart{Scope.} The gate count concerns this explicit unrolling and is not a lower bound for other circuits.
+\begin{res}[shortest paths]\label{res:paths}
+For a finite graph with natural numbers as costs, ranks that pass the test of Section~\ref{sec:instances} exist if and only if $d$ gives the length of a shortest path to a target for each vertex, or no value if there is no path. These are also the least solutions of the distance equations, where smaller means less information. The check visits each vertex and each edge once.
+\leanpart{\lean{Tropical.quantitative\_tie\_breaking}, \lean{Tropical.checkTropical\_spec}.}
+\rpart{Scope.} Costs may be zero. The certificate contains the distances.
+\end{res}
+
+\begin{res}[table certificates]\label{res:table}
+Theorem~\ref{thm:table} and the bound of Theorem~\ref{thm:loglinear} hold. A join returns exactly the substitutions that map all premises into the table. Starting from a given partial substitution, it takes at most $2(\ell + 1) + J'\,(2\ell + 3)$ comparisons for $J'$ inspected rows and $\ell$ as in Theorem~\ref{thm:loglinear}. A certifying solver answers for every well-formed program and database, with the least closed table, and every answer is the well-founded model.
+\leanpart{\lean{checkTableLoglinear\_iff}, \lean{checkTableLoglinear\_steps\_le}, \lean{mem\_joinSortedCounted\_iff}, \lean{solver\_sound}.}
+\rpart{Scope.} Safe clauses without function symbols. Comparisons are of facts and prefixes of facts. The bound is in the rows inspected, not in the size of the result.
+\end{res}
+
+\begin{res}[guarded tables]\label{res:guarded}
+Theorem~\ref{thm:guarded} holds. The database of clause~\eqref{eq:allow} has $3N-1$ facts.
+\leanpart{\lean{guardedTableCert\_exact}, \lean{guardedTableCert\_sound}, \lean{sparse\_complement\_separation}.}
+\rpart{Scope.} The certificate as a set of conditions. No checker for guarded tables of arbitrary programs is part of the result.
+\end{res}
+
+\begin{res}[constraint systems]\label{res:circuit}
+Theorem~\ref{thm:circuit} holds. For games the system has exactly $11Q' + 46 + 213n + 89m$ words, $43 + 199n + 87m$ AND constraints and $4 + 14n + 2m$ lookups, where $Q'$ is the least power of two above $n$. For normal programs it has $2n$ lookups, and an assignment with a given rank exists exactly if the checker accepts it.
+\leanpart{\lean{circuit\_exact}, \lean{circuit\_counts}, \lean{modal\_circuit\_evalModal\_exact}, \lean{emitWfsSingleRankCircuit\_sat\_iff}, \lean{emitWfsSingleRankCircuit\_size}.}
+\rpart{Scope.} Satisfiability by 64-bit words. Threshold rules and tables have no constraint system here.
+\end{res}
+
+\begin{res}[necessity of the conditions]\label{res:necessary}
+Each of these changes accepts a wrong answer on a concrete input or refuses a right one: testing jumps without intervals or without their parity; feedback through an odd port; refusing ties of false atoms; admitting ties for true or undefined atoms, or for negated premises in both directions; omitting closure; distances without ranks; and omitting facts without a guard.
+Splitting at the left of two equal maxima cuts an edge that the interval test accepts. The semantics and the game of a formula differ on a frame with edges out of range, and on $\mu X.\neg X$.
+\leanpart{\lean{missing\_interval}, \lean{weak\_right\_crossing}, \lean{odd\_trace\_refutation}, \lean{Boundaries.positive\_block\_needs\_ties}, \lean{unguarded\_omission\_unsound}.}
+\rpart{Scope.} One input for each condition.
 \end{res}
 
 \begin{res}[the example]\label{res:example}
-The checker accepts the model of program~\eqref{eq:example} with the ranks of Section~\ref{sec:intro} and also with
-$(0,3,4,0,0,5,5,7)$, which counts atoms where the buckets count distinct keys, in $33$ charged visits each. With every array of ranks it
-refuses $p$ and $q$ undefined, $p$ and $q$ true, and $x$ and $z$ true with $y$ false, the other atoms being as in the
-model. Exactly nine interpretations are fixpoints of Fitting's operator, and one of them, the model, is accepted with the second array. The program has
-two stable models, $\{a, c, y\}$ and $\{a, c, x, z\}$.
-\leanpart{\lean{Worked.accepts}, \lean{checkSingleProfile\_eq}, \lean{Worked.rejects}, \lean{Worked.fixpoints}, \lean{Worked.stable}.}
-\rpart{Scope.} Program~\eqref{eq:example}, for every array of ranks where the statement says so.
+The checker accepts the certificate of Figure~\ref{fig:game} in 43 operations with $L = (0,0,2,0,4,5)$ and refuses it with the ranks of $a$ and $b$ exchanged. The stack returns the term of Figure~\ref{fig:term} from Even's region. The formula of Section~\ref{sec:parity} holds at $a$, $b$, $c$, $d$ and $e$ only. The solver returns the truth values and ranks of
+Section~\ref{sec:wfs}, accepted in 39 visits, and the 13-row table of Section~\ref{sec:datalog} is accepted.
+\leanpart{\lean{game\_accepted}, \lean{game\_term}, \lean{frame\_value}, \lean{rules\_solved}, \lean{table\_accepted}.}
+\rpart{Scope.} The example, by evaluation in Lean's kernel.
 \end{res}

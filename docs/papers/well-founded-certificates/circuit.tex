@@ -1,0 +1,23 @@
+\section{Linear-Size Constraint Systems}\label{sec:circuit}
+
+All tests above are local: each compares a bounded number of ranks and truth values. An existential statement, that ranks and strategies exist which pass them, therefore becomes a system of constraints whose size is linear in the game or program and independent of
+the nesting depth and of the number of rounds. Such systems are the input of proof systems for verifiable computation, where the prover supplies the certificate as a private assignment.
+
+\para{Constraints.} An assignment gives 64-bit values to a number of words. A linear form is an exclusive-or of shifted words and a constant. An \emph{AND constraint} states $A \wedge B = C$ bitwise for linear forms, and a \emph{lookup} states that a word is the entry of
+a table, a range of the assignment, at a given address. Some words are designated as public. A comparison $x < y$ takes one AND constraint and a word of borrows $c$,
+\[ (x \oplus y) \wedge \bigl(y \oplus (c \ll 1)\bigr) = c \oplus (c \ll 1), \]
+after which the highest bit of $c$ is $1$ exactly if $x < y$.
+
+\para{Games.} The stack of the checker is sequential and does not fit a system of independent constraints. The Cartesian tree of Section~\ref{sec:compose} takes its place. The assignment contains both children and both interval ends for each position, and the constraints
+state that the intervals of the children fit around their parent and that priorities do not increase downwards, strictly on the right. These local conditions have the Cartesian tree as their only solution, so the left ends are the numbers $L[i]$ of Definition~\ref{def:parity}. The winners are the public words.
+
+\para{Programs.} For normal programs no tree is needed. The assignment gives each atom its rank and the indices of the rules that support it, each premise takes a constant number of comparisons, and one lookup per index fetches what has been established about that rule.
+
+\begin{thm}[constraint systems]\label{thm:circuit}
+(a) For a well-formed game with fewer than $2^{64}$ vertices and all priorities below $2^{64}$, an assignment with given public words satisfies the system exactly if these words are the winners. The system has at most $68 + 235n + 89m$ words. With the evaluation game of a formula as in Theorem~\ref{thm:modal} it decides the formula at every world.
+(b) For a well-formed normal program with at least one atom and fewer than $2^{32}$ atoms and rules, an assignment with given public words satisfies the system exactly if these are the truth values of the well-founded model. With $L^{+}$ positive and $L^{-}$ negated premises it has
+\[ 10n + 2m + 7L^{+} + 5L^{-} + Q \]
+words, where $Q$ is the least power of two that is at least $\max(m,2)$.
+\end{thm}
+
+The proofs give both directions, and with them a function that computes a satisfying assignment from an accepted certificate.

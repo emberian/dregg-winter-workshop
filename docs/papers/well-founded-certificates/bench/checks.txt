@@ -1,0 +1,2 @@
+INFO	starting FixCertBench (quick=false, samples=9, targetNs=8000000)
+INFO	all_pillars_verified_and_timed_ok

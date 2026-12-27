@@ -1,14 +1,11 @@
-The well-founded semantics gives every finite normal logic program a three-valued model. The alternating fixpoint can
-take linearly many rounds to compute it, even if the dependency graph is strongly connected, and a client that
-validates a reported model by rerunning the iteration repeats all of them. We present certificates that avoid the
-iteration. For a ground program, a certificate assigns to each atom one integer below the number of atoms, a checker
-tests it in one scan of the rules, and an interpretation is accepted with some certificate if and only if it is the
-well-founded model. The range of the integers is tight. For safe Datalog with negation the certificate ranks only the
-rows of a finite table of facts, and an accepted table determines the well-founded model over every domain
-$\{0,\dots,N-1\}$ that contains all constants of the program, the database and the table. For alternating fixpoints
-with a finite rule presentation the same tests give direct checkers for win--move games and for the grounded semantics
-of argumentation frameworks. We present certifying solvers and, for ground programs with $0<n<2^{32}$ atoms and
-$m<2^{32}$ rules over these atoms, a linear-size constraint system whose only satisfiable input is the well-founded
-model. All results are machine-checked in Lean~4. In median times, solving a strongly connected program with 4,096
-atoms takes 436\,ms and checking its certificate 0.33\,ms, and a Datalog model over a domain with $2.7 \times 10^8$
-ground rule instances is checked in 0.83\,ms.
+Nested least and greatest fixpoints define the semantics of the modal $\mu$-calculus, parity games and logic programs with
+negation, and a client that receives a solver's answer needs evidence that is cheaper to check than to find. Progress measures
+for such fixpoints carry one counter per nested least fixpoint. We present certificates with one integer below $n$ and
+one selected successor for each of $n$ states, at every nesting depth. For parity games with $m$ edges they exist
+exactly for the winning regions and are checked in at most $5n+2m$ operations, independently of the number of priorities,
+and the result extends to modal $\mu$-calculus model checking. An accepted order is equivalent to a decomposition of the game into
+sequential composition and guarded feedback, along which certificates compose in linear time. We show that the well-founded
+semantics is a fixpoint of alternation depth two, for which a simpler test on three truth values suffices, also for
+weighted threshold rules. For safe Datalog with negation, certificates are tables checked by sorted
+joins with a loglinear bound. The tests for games and ground normal programs compile to linear-size constraint systems. All results are machine-checked in
+Lean~4. On a program of 4,096 atoms, solving takes \NChainSolve\,ms and checking \NChainCheck\,ms (medians).

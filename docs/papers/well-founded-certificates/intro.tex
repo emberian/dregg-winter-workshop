@@ -1,0 +1,78 @@
+\section{Introduction}\label{sec:intro}
+
+Many questions about finite systems ask for a fixpoint inside a fixpoint. Whether a scheduler can serve some request
+infinitely often is a greatest fixpoint around a least one, and formulas of the modal $\mu$-calculus~\cite{kozen1983results}
+nest the two kinds to any depth. Model checking such a formula amounts to solving a parity game~\cite{emerson1991tree}. A recursive
+rule with negation, such as an access policy that grants what no other rule denies, hides the same alternation in its
+semantics~\cite{vangelder1991wfs,vangelder1993alternating}.
+
+Solvers for these problems are intricate, and their answers are used by parties who did not run them. A \emph{certificate} in the sense of certifying
+algorithms~\cite{mcconnell2011certifying} lets such a party check the answer by a simpler computation. The difficulty is circular support. In a least fixpoint a state may not be justified
+by an argument that returns to it, while in a greatest fixpoint it may. For a single least fixpoint the standard remedy is a
+\emph{rank}, a number that decreases from a state to the states that support it, because a decreasing number cannot return.
+With nesting, one number seems too few: an inner least fixpoint may start again whenever an outer
+greatest fixpoint has been unfolded. The progress measures that certify parity games~\cite{jurdzinski2000small} therefore
+attach to each state a tuple with one counter for each odd priority, and deductive certificates for
+the $\mu$-calculus use rank functions as well~\cite{namjoshi2001certifying}. A plain table of such tuples has $n \cdot d/2$ entries for $n$ states and $d$
+priorities.
+
+This paper shows that one number per state is enough at every depth.
+
+\begin{figure*}[t]
+\centering
+\input{figures/game}
+\caption{The running example. Left: a parity game with Even's vertices round, Odd's vertices square, and priorities beside
+them. Even wins the white vertices, Odd the grey ones. Right: the vertices in the order of their ranks, with the edges that remain once each winner has selected a move.
+Solid edges go to a larger rank. The two dashed edges go back, from $b$ of priority 2 over the
+ranks $0$ to $1$, and from $d$ of priority 4 over the ranks $0$ to $3$. Each source has an even priority that no vertex in its interval exceeds.}\label{fig:game}
+\end{figure*}
+
+\para{The idea.} Figure~\ref{fig:game} shows a game in which the player Even wants the largest priority that is seen infinitely
+often to be even. Write the vertices in a line. An edge that goes to the right can never by itself close a cycle. An edge that
+goes back to the left does close cycles, and it is harmless if its source has an even priority that dominates every
+priority in the interval it jumps over: each cycle through that edge stays, at its worst, below this even priority. The nested
+fixpoints then need no counters of their own, because the priorities, read in this order, already say how the
+intervals nest. The order is a permutation of the states, one integer in $\{0,\dots,n-1\}$ for each.
+
+To check an order one has to know for each position how far to the left its priority dominates. Interval maxima satisfy
+$M(a,c) = \max(M(a,b), M(b,c))$ for $a \leq b \leq c$, so that known intervals merge and are never opened again, and a stack finds all left ends with $2n$
+insertions and removals. The checker is one pass over the vertices, one over the stack and one over the edges.
+
+\para{Contributions.}
+\begin{itemize}
+\item \emph{Certificates at every depth.} For a parity game with $n$ vertices and $m$ edges, one rank below $n$ and one
+  selected successor per vertex certify the winning regions of both players. A certificate exists exactly for these regions, and its
+  check takes at most $5n+2m$ operations for any number of priorities. The same holds for model checking the modal $\mu$-calculus (Section~\ref{sec:parity}).
+\item \emph{Structure and composition.} The order is a decomposition: the stack that checks it also returns a term that builds
+  the game from single vertices by sequential composition and by feedback through an even vertex, and such a term exists
+  exactly for the graphs without a cycle of odd maximum. Certificates of open systems compose along the same two operations, by a shift of ranks (Section~\ref{sec:compose}).
+\item \emph{Three truth values at depth two.} The well-founded model of a ground program is a pair of $\mu$-calculus formulas of
+  alternation depth two over a graph of its rules. At this depth ties can replace intervals, which removes the stack and
+  decides true, false and undefined atoms by one certificate. This simpler test covers rules with weighted
+  thresholds, which can be exponentially smaller than rules without them (Section~\ref{sec:wfs}).
+\item \emph{Rules with variables.} For safe Datalog with negation the certificate is a sorted table of facts. The check
+  finds rule instances by binary search, with a proved bound that is loglinear in the rows it inspects, and tables can
+  leave out facts that a negated premise already excludes (Section~\ref{sec:datalog}).
+\item \emph{Constraint systems.} The checks for games and for ground normal programs compile to systems of word constraints of linear size (Section~\ref{sec:circuit}).
+\end{itemize}
+All results are proved in Lean~4~\cite{demoura2021lean4}. Section~\ref{sec:proved} states them with their assumptions, and
+Section~\ref{sec:cost} measures solvers and checkers.
+
+\section{Parity Games}\label{sec:games}
+
+\para{Games and plays.} A \emph{parity game} is a finite directed graph with $n$ vertices and $m$ edges in which every vertex $v$ has an owner, Even or
+Odd, and a \emph{priority} $p(v) \in \mathbb{N}$. A token moves along the edges, and the owner of its vertex chooses the
+next edge. A player who has to move at a vertex without successors loses. An infinite play is won by Even if the largest
+priority that occurs infinitely often is even, and by Odd if it is odd. These games are positionally
+determined~\cite{emerson1991tree,zielonka1998infinite}: the vertices split into two \emph{winning regions}, and each player has a \emph{positional
+strategy}, one selected successor per vertex, that wins every play from the own region.
+
+In the game of Figure~\ref{fig:game} Even selects $a \to b$ and $c \to d$. Odd may alternate between $a$ and $b$, where the maximum is 2, or
+walk through $c$ and $d$, where it is 4. Even would lose by $c \to f$, since Even is stuck at $f$. Odd wins $e$ by moving to $f$. The
+game has $n = 6$, $m = 8$ and five different priorities.
+
+\para{What a certificate has to exclude.} Given both regions and both strategies, delete the moves that a winner did not select.
+What remains to be shown for Even's region is that it is closed under the remaining edges, that Even is never stuck, and that every cycle in it
+has an even maximum. The first two conditions are local. The third speaks of all cycles, of which there can be exponentially many. It can be decided by
+computing strongly connected components for the odd priorities~\cite{king2001complexity,hofmann2016certification}. We look for a test that a client can make on
+each edge alone, given a suitable labeling, because such a test needs no graph search, can be proved correct by an induction over plays, and translates into constraints one edge at a time.

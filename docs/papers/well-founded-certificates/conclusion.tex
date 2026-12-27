@@ -1,16 +1,6 @@
-The rule that justifies a true atom is already a support for it in the reduct, so only the undefined atoms need an order
-of their own. Placed after the decided atoms, they share a single rank with them, and equal ranks keep the weak
-comparison that an unfounded set needs. This one integer per atom replaces the rounds of the alternating fixpoint. A
-solver proposes it from its own evaluation order and falls back to a reference construction proved to pass, and one scan of a ground program checks it. The weak comparison also carries the result from
-ground programs to programs with variables, because all facts outside a closed table are false together at rank zero. The certificate then has
-the size of the facts that can be derived and not of the domain. Where the rules come from a graph, the tests can be read from the graph.
+\section{Conclusion}\label{sec:conclusion}
 
-The certificate covers a whole model. A client that asks about one fact would prefer a certificate for that fact alone, with
-the part of the table that it depends on. For drawn positions of a game such local certificates exist, and extending them to safe Datalog with
-positive recursion is the natural next question.
+A nested fixpoint needs one number per state to be checked. At arbitrary depth the priorities, read in rank order, supply the nesting, and a stack recovers it together with a term that builds the system. At depth two, the case of programs with negation, a tie of false atoms is the only circular support, and one scan
+decides all three truth values.
 
-\para{Artifact and disclosure.} The archive that accompanies this paper contains the Lean~4 modules of
-Table~\ref{tab:status}, the program that prints Appendix~\ref{app:statements} from them, the measurement program with its
-raw data, and a script that rebuilds the proofs, the tables and this document. This article is designated
-\textbf{Predominantly AI-generated work}: AI systems (Anthropic Claude and OpenAI GPT models) carried out the
-derivations, the Lean~4 proofs, the measurements and the drafting of the manuscript.
+The certificates cover whole models and not single queries. The verified solvers are references for completeness and not fast programs. The guarded tables of Section~\ref{sec:datalog} have a verified definition but no verified general checker. Whether ties can replace the stack at some depth above two, for a third truth value beside the two winners, is open.

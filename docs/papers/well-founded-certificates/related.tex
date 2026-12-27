@@ -1,51 +1,20 @@
-\para{Computing the well-founded model.} Van Gelder, Ross and Schlipf define the model by unfounded
-sets~\cite{vangelder1991wfs}, and Van Gelder gives the alternating fixpoint~\cite{vangelder1993alternating}, which
-for a finite ground program takes a number of steps at most proportional to the number of atoms times the number
-of atom occurrences~\cite{lonc2001computing}. Faster
-algorithms exist for classes of programs~\cite{berman1995faster,lonc2001computing,brass2001transformation}, and a recent solver combines
-well-founded evaluation with choices made by a SAT solver~\cite{eiter2026satwfs}. Any of
-these procedures can propose a certificate, and the checker does not depend on which one did. Systems for answer set
-programming instantiate rules only over atoms that are possibly derivable~\cite{kaufmann2016grounding}. The envelope of
-Section~\ref{sec:datalog} is the simplest such set. What we add is the proof that any closed table can be checked without
-trust in the grounder and determines the model of the full grounding.
+\section{Related Work}\label{sec:related}
 
-\para{Level mappings.} The two level conditions are known, each with an extremal clause. Test~(2) and the second half of test~(1) are
-conditions (WFii) and (WFi) of Hitzler and Wendt, with the same strict and weak comparisons, and their Theorem~5.2 states that the well-founded model is the
-\emph{greatest} model that meets them~\cite{hitzler2005uniform}. In the other direction, Lemma~3 of Lifschitz, McCain, Przymusinski and St\"ark
-characterizes the well-founded model as the \emph{least} pair of sets that is closed under the rules and admits a level
-mapping on the atoms that are not false, strictly decreasing along positive premises~\cite{lifschitz1995loop}. Hitzler
-and Wendt remark that the two characterizations are complementary. Ferrand and Deransart use the same conditions to
-prove that a specification includes the model~\cite{ferrand1993proof}, and Drabent restates their method with level
-mappings~\cite{drabent2025systematic}. Each characterization bounds the model from one side, and its extremal clause is not a test on the rules. The conjunction
-bounds it from both sides and needs neither clause. New here, to our knowledge, are the conjunction as an exact test, its
-form on one rank in $\{0, \dots, n-1\}$, and the tightness of that range. A model is stable exactly if its true atoms have a level
-ranking that decreases along the positive premises of a supporting rule~\cite{niemela2008difference}, a characterization that Hitzler and Wendt
-attribute to Fages~\cite{fages1994consistency}.
+\para{Certificates for parity games.} Progress measures~\cite{jurdzinski2000small} are the standard labeling with local tests. Each vertex has a tuple of counters. Succinct progress
+measures~\cite{jurdzinski2017succinct} encode them in $O(\log n \cdot \log d)$ bits per vertex and led to an algorithm in quasipolynomial time, as first found by Calude et al.~\cite{calude2017deciding}. They bound the space of a search over measures. Our labeling is not a measure into a fixed ordered set, since the test of a
+jump refers to the priorities of other vertices through $L$, and it is computed after the game is solved. In exchange it has one number below $n$, and one pass checks it. A positional strategy without any ranks is also a certificate. It is checked by a search for strongly connected
+components with odd maximum~\cite{hofmann2016certification}, in time $O((n+m)\log d)$ with the algorithm of King, Kupferman and Vardi~\cite{king2001complexity}. The rank removes the search and the logarithm and makes the test local. Orders of vertices of this kind are implicit in Zielonka's recursion~\cite{zielonka1998infinite}. That one
+permutation with interval maxima characterizes both winning regions, and its linear check, are new to our knowledge. Namjoshi's certifying model checker produces deductive proofs with rank functions~\cite{namjoshi2001certifying}, and Lapauw, Bruynooghe and Denecker describe solvers by operations on justifications~\cite{lapauw2021justifications}.
 
-\para{Verified Datalog.} Benzaken, Contejean and Dumbrava verify inference engines for positive and stratified Datalog in
-Coq~\cite{benzaken2017certifying}. Tantow, Gerlach, Mennicke and Kr\"otzsch
-verify in Lean~4 the checking of proof trees and of ordered proof graphs for positive Datalog with variables~\cite{tantow2025datalog}. They name
-negation as future work, stratified or under a general semantics for normal programs, and observe that certificate
-checkers for stratified Datalog did not yet exist. They also point out the difficulty, that a proof of a negated fact has to refer to all facts of a certain shape. The table
-certificate does this through closure: one pass over the joins shows that everything outside the table is false. The checker of
-Section~\ref{sec:datalog} covers safe Datalog with negation through recursion, of which stratified programs are a special case. A proof
-graph can justify a single derived fact, while our certificate is always for a whole model.
+\para{Verified theory of games.} Dittmann proves positional determinacy, also for infinite games, in Isabelle/HOL~\cite{dittmann2015parity}. Our proof is for finite games and yields an executable solver and checker.
 
-\para{Games and argumentation.} Thapa gives certificates for the won, lost and drawn positions of a
-win--move game, and reaches programs through a compilation of a fixed program and a database into such a
-game~\cite{thapa2026causal}. Our checker accepts a labeling of the whole game, and Result~\ref{res:graphs} relates the two notions of a draw. A game has no
-positive recursion, so the test for a draw compares no ranks, although our checker expects a bounded rank entry for every vertex. The rules of a program do, as $p \leftarrow p$ shows, and test~(3) ranks undefined atoms for that reason.
-Dung introduced the grounded extension and related it to the well-founded semantics~\cite{dung1995acceptability}. Caminada and Dunne
-number the accepted and rejected arguments of an admissible labeling by alternating maxima and minima along attacks, and call the labeling strongly admissible if all
-numbers are finite. The grounded labeling is the largest strongly admissible
-one~\cite{caminada2019strong}. The tests of Section~\ref{sec:alternating} accept any numbering that decreases in the same places, and the test for undecided
-arguments replaces the maximality.
+\para{Composition.} Traced monoidal categories model feedback~\cite{joyal1996traced,hasegawa1997recursion}. Watanabe et al. give a compositional semantics of open parity games in which a component is summarized by the results of its plays, and solve games
+from these summaries~\cite{watanabe2021compositional}. We compose certificates and not solutions, and characterize the closed graphs that have certificates as the terms with guarded feedback. The Cartesian tree~\cite{vuillemin1980unifying} and the stack for nearest larger values~\cite{gabow1984scaling,berkman1993recursive} are classical.
 
-\para{Certificates and justifications.} Justifications explain why an atom has its truth
-value~\cite{pontelli2009justifications} and have been developed into a semantic
-framework~\cite{denecker2015justifications}. Proof formats for answer set solvers certify
-inconsistency under the stable model semantics~\cite{alviano2019aspdrupe}, and verified checkers of solver output are standard
-for propositional satisfiability~\cite{cruzfilipe2017rat}. A concurrent preprint on incremental
-well-founded evaluation describes levels on true atoms along positive premises and unranked witnesses for false
-atoms, and its mechanized verifier recomputes the model on the affected atoms~\cite{xsi2026proofcarrying}. Conditions of that form are also met by $x$ true and $y$ false for
-$x \leftarrow \neg y$, $y \leftarrow \neg x$, which test~(2) refuses by its strict comparison.
+\para{Well-founded semantics.} The model is due to Van Gelder, Ross and Schlipf~\cite{vangelder1991wfs}, and its alternating fixpoint to Van Gelder~\cite{vangelder1993alternating}. Hitzler and Wendt characterize it as the greatest model with a level mapping that satisfies test~(2) and the support part of
+test~(1) for normal rules~\cite{hitzler2005uniform}, and Lifschitz et al. as the least one with a mapping on the atoms that are not false~\cite{lifschitz1995loop}. Our certificate joins both on one bounded rank, which replaces the extremal clauses by tests. The correspondence with a $\mu$-calculus formula makes precise that the semantics alternates once. Thapa certifies single positions of win--move games~\cite{thapa2026causal}.
+
+\para{Aggregates and approximation.} Approximation fixpoint theory~\cite{denecker2000approximations,fitting2002fixpoint} covers aggregates~\cite{pelov2007wellfounded}. For monotone thresholds our operator is the one obtained by treating each threshold as the disjunction of its sets of premises. The theory defines the semantics and does not address certificates.
+
+\para{Verified Datalog.} Benzaken et al. verify engines for stratified Datalog in Coq~\cite{benzaken2017certifying}, and Tantow et al. a checker of proof trees for positive Datalog in Lean~4, with negation as future work~\cite{tantow2025datalog}. A concurrent preprint maintains well-founded models under updates with a mechanized verifier~\cite{xsi2026proofcarrying}. Worst-case
+optimal joins~\cite{ngo2018worst} bound the rows inspected by the largest possible result. Our join does not, and Theorem~\ref{thm:loglinear} counts the rows.

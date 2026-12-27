@@ -1,0 +1,15 @@
+% Composition along an interface with the shift of ranks, and feedback under an even port.
+\begin{tikzpicture}[x=1.4cm,y=1.1cm]
+\tikzset{sys/.style={draw,rounded corners=2pt,minimum height=9mm,minimum width=13mm,align=center},port/.style={draw,circle,fill=white,inner sep=0pt,minimum size=2mm}}
+\node[sys] (M) at (0,0) {$M_1$}; \node[sys] (N) at (2.35,0) {$M_2$};
+\draw (-1.05,0) -- (M.west); \draw (N.east) -- (3.4,0);
+\foreach \y in {-0.22,0.22} {\draw[->] ($(M.east)+(0,\y)$) -- ($(N.west)+(0,\y)$); \node[port] at (1.175,\y) {};}
+\node[lbl] at (1.175,0.62) {$K$}; \node[lbl] at (-1.15,0.2) {$I$}; \node[lbl] at (3.5,0.2) {$O$};
+\node[lbl] at (0,-0.75) {ranks $r_1 + R$}; \node[lbl] at (2.35,-0.75) {ranks $r_2 < R$};
+\begin{scope}[shift={(5.6,0)}]
+\node[sys] (B) at (0,-0.1) {$M$}; \draw (-1.05,-0.32) -- ($(B.west)+(0,-0.22)$); \draw ($(B.east)+(0,-0.22)$) -- (1.05,-0.32);
+\draw[->] ($(B.east)+(0,0.18)$) .. controls (1.35,0.08) and (1.3,0.95) .. (0.1,0.95) -- (-0.1,0.95) .. controls (-1.3,0.95) and (-1.35,0.08) .. ($(B.west)+(0,0.18)$);
+\node[port,label={[lbl]above:{port $F$, even, priority $\geq$ all}}] at (0,0.95) {};
+\node[lbl] at (0,-0.85) {rank of $F$ above all others};
+\end{scope}
+\end{tikzpicture}

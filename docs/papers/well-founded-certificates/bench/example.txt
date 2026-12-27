@@ -1,3 +1,0 @@
-canonical ranks = #[0, 3, 4, 0, 0, 5, 5, 7]
-accept, visits = (true, 33)
-size,example,8,8,9,one,159,16,223,16

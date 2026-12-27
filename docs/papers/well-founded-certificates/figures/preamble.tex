@@ -1,11 +1,13 @@
 % Shared set-up of the figures. Line styles and greys only, so that they print in black and white.
 \usepackage{tikz}
-\usetikzlibrary{arrows.meta,calc,positioning,decorations.pathreplacing,patterns,plotmarks}
+\usetikzlibrary{arrows.meta,calc,positioning,patterns,plotmarks}
 \tikzset{
   >={Stealth[length=1.7mm,width=1.3mm]},
   every picture/.style={line width=0.5pt,font=\footnotesize},
   lbl/.style={font=\scriptsize,inner sep=1pt},
-  bx/.style={draw,align=center,inner sep=2.5pt,font=\scriptsize},
-  grey/.style={fill=black!18},
-  faint/.style={draw=black!45,text=black!55},
+  even/.style={draw,circle,inner sep=0pt,minimum size=5mm,fill=white},
+  odd/.style={draw,rectangle,inner sep=0pt,minimum size=4.6mm,fill=white},
+  shaded/.style={fill=black!15},
+  solve/.style={mark=square*,mark size=1.3pt,densely dashed},
+  check/.style={mark=*,mark size=1.4pt},
 }
