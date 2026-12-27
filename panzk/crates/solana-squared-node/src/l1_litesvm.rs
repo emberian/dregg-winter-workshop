@@ -210,17 +210,21 @@ impl LiteSvmRpc {
                     None => rpc.add_program(&b.id, &b.load()?)?,
                 }
             }
-            // The program that checks the proofs of private notes, which leave a frozen vault by it, is built apart from these: it is there where its file is named.
-            if std::env::var_os(VERIFIER_SO).is_none() {
-                return Ok(rpc);
-            }
         } else if let Some(tramp_id) = m.trampoline_program_id()?
             && let Some(tramp_so) = crate::vault_program::trampoline_of(None)?
         {
             rpc.add_program(&tramp_id, &tramp_so)?;
         }
-        if let Some(v) = crate::vault_program::notes_verifier(m)? {
-            let so = std::env::var_os(VERIFIER_SO).ok_or_else(|| format!("${VERIFIER_SO} names dsig_solana_sbf.so, the program that checks the proofs of private notes"))?;
+        let notes_so = std::env::var_os(VERIFIER_SO);
+        let notes = match (&m.custody, &m.genesis_pool) {
+            // A rehearsal supplies the private-note verifier even when one program verifies both named circuits.
+            // Standalone custody can omit the file.
+            (Some(_), Some(pool)) if notes_so.is_some() => Some(pool.way_out()?.verifier),
+            (Some(_), _) => None,
+            _ => crate::vault_program::notes_verifier(m)?,
+        };
+        if let Some(v) = notes {
+            let so = notes_so.ok_or_else(|| format!("${VERIFIER_SO} names dsig_solana_sbf.so, the program that checks the proofs of private notes"))?;
             let so = std::fs::read(&so).map_err(|e| format!("{}: {e}", so.display()))?;
             rpc.add_program(&v, &so)?;
         }
