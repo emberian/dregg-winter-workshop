@@ -131,7 +131,7 @@ fn a_markets_leg_closes_with_its_proof() {
     whole.3[1..5].copy_from_slice(&ZERO);
     assert_eq!(stated(&exec.statement), whole);
 
-    let heap = book.arena(&keys, &s.batch, &shown).unwrap();
+    let heap = book.arena(&INST, &keys, &s.batch, &shown).unwrap();
     println!("closing: a heap of {}, {} hashes", heap.len(), exec.hash_ops.len());
     let name = keys.digest();
     let ok = |pre: Root, heap: Vec<u64>| book.execute(&INST, &name, pre, heap).is_ok_and(|e| e.statement.outcome == SemOutcome::Ok);
@@ -342,7 +342,7 @@ fn a_ledger_inside_closes_with_its_proof() {
     whole.3[1..5].copy_from_slice(&ZERO);
     assert_eq!(stated(&exec.statement), whole);
 
-    let heap = book.arena(&keys, &batch, &shown).unwrap();
+    let heap = book.arena(&INST, &keys, &batch, &shown).unwrap();
     let name_ = keys.digest();
     let ok = |heap: Vec<u64>| book.execute(&INST, &name_, above.root(), heap).is_ok_and(|e| e.statement.outcome == SemOutcome::Ok);
     assert!(ok(heap.clone()));
@@ -714,7 +714,7 @@ fn signed_clmm_and_orderbook_settle_in_one_root() {
         assert!(counts.fits(&room()), "{counts:?}");
         let other = if at == 0 { &batch.claims[2..] } else { &batch.claims[..2] };
         assert_eq!(exec.statement.outs[1..5], chain(other));
-        let heap = cb.arena(&keys, &batch, &shown).unwrap();
+        let heap = cb.arena(&inst, &keys, &batch, &shown).unwrap();
         let record = 2 * heap[2] as usize + 8 * at;
         assert_eq!(heap[record], TRADED);
         let base = 2 * heap[record + 8 + 32] as usize;

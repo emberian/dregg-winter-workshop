@@ -1932,6 +1932,31 @@ impl Common {
         p.quote_flow(&pool, sell, amount)
     }
 
+    /// Read the ledger at the last root L1 accepted, including its transaction set.
+    fn settled_program(&self, key: &Root, tx: Option<Root>) -> Result<Value, String> {
+        if !self.manifest.execution.program_calls() {
+            return Err("programs need a vault that settles recursive proofs".into());
+        }
+        let l1 = self.l1.as_ref().ok_or("no vault snapshot yet")?;
+        let Some(seq) = self.last_settled() else { return Ok(Value::Null) };
+        let view = self.views.get(&seq).ok_or("waiting for the settled ledger")?;
+        let ledger = &view.state.ledger;
+        if ledger.commitment()[..] != l1.state[..] || view.header.post_state[..] != l1.state[..] {
+            return Err("waiting for a ledger at the vault root".into());
+        }
+        let Some(v) = ledger.get(key).and_then(|a| a.as_vk()) else { return Ok(Value::Null) };
+        // A VK is opaque. Readers compare the key with the one they derived
+        // at registration. The batch here is the snapshot, not the creation time.
+        Ok(json!({
+            "address": crate::programs::show(key), "vk_hex": hex::encode(&v.vk[..32]),
+            "commitment_hex": hex::encode(&v.commitment[..32]), "nonce": v.nonce.to_string(),
+            "port": v.port.iter().map(|(asset, n)| json!({"asset": asset.to_string(), "amount": n.to_string()})).collect::<Vec<_>>(),
+            "proofMode": ProofMode::L1Proof, "batch": seq.to_string(),
+            "transaction_hex": tx.filter(|k| ledger.is_done(k)).as_ref().map(crate::programs::show),
+            "ledger_root_hex": hex::encode(&l1.state), "slot": ledger.slot.to_string()
+        }))
+    }
+
     /// An account with what shows it, which has passed the light client's own check here.
     fn account_proof(&self, key: &Root) -> Result<Value, String> {
         if let Some(why) = self.lacks_state() {
@@ -2512,7 +2537,7 @@ impl NodeCore {
     fn rpc(&mut self, req_id: u64, req: RpcRequest) -> Result<Effects, String> {
         let c = &mut self.common;
         let of_state = matches!(req, RpcRequest::GetDeskState | RpcRequest::GetDeskStateSince { .. } | RpcRequest::GetNoteHistory { .. } | RpcRequest::QuoteAmm { .. } | RpcRequest::GetMarkets
-            | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetEvmAccounts
+            | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetEvmAccounts | RpcRequest::GetProgram { .. }
             | RpcRequest::QuoteMarket { .. } | RpcRequest::GetAccountLightProof { .. } | RpcRequest::GetChild { .. } | RpcRequest::GetLedger { .. } | RpcRequest::GetNames { .. }
             | RpcRequest::GetLetters { .. } | RpcRequest::GetStudio { .. } | RpcRequest::GetDoors { .. } | RpcRequest::GetPoolBuckets { .. } | RpcRequest::JudgeVerifier { .. }
             | RpcRequest::JudgeImprovement { .. });
@@ -2541,6 +2566,7 @@ impl NodeCore {
             RpcRequest::QuoteMarket { of: crate::markets::MarketQuote::Standings { addresses } } => c.standings(&addresses),
             RpcRequest::QuoteMarket { of } => crate::markets::quote(&c.env, c.state(), &of),
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
+            RpcRequest::GetProgram { account_key, tx } => c.settled_program(&account_key, tx),
             RpcRequest::GetChild { child } => c.child(child),
             RpcRequest::GetLedger { path } => c.ledger(&path),
             RpcRequest::GetBatch { seq } => match &self.of {
@@ -2558,6 +2584,11 @@ impl NodeCore {
                 c.judge_verifier(address_hex.as_deref(), &verifier_hex, &zolean_cert_hex, over.as_ref().map(|o| o.each_ref().map(String::as_str)))
             }
             RpcRequest::JudgeImprovement { address_hex, next_circuit_code_hex, zolean_cert_hex } => c.judge(&address_hex, &next_circuit_code_hex, &zolean_cert_hex),
+            // Historical blocks still decode native EVM actions. New requests
+            // must enter as a pinned program leg, even on a direct RPC node.
+            RpcRequest::SubmitAction { action } | RpcRequest::ListAction { action }
+                if matches!(action, wire::MempoolAction::EvmAccountCreate { .. } | wire::MempoolAction::EvmAccountStep { .. }) =>
+                Err("submit a registered EVM circuit through /evm/create or /evm/step".into()),
             RpcRequest::SubmitAction { action } => match &mut self.of {
                 Role::Sequencer(s) => {
                     let mut out = s.submit(c, req_id, action)?;
@@ -2891,7 +2922,7 @@ fn proven_market(pool: &ProvedPool, claim: &Claim) -> Result<closing::ProvenLeg,
 
 /// Whether the proof of a batch takes in what shows a claim, and leaves L1 nothing of it.
 pub(crate) fn is_taken_in(p: &Proof) -> bool {
-    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_))
+    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_))
 }
 
 /// Those of `proofs`, with the places of the claims they show.
@@ -2901,6 +2932,7 @@ pub(crate) fn taken_in(proofs: &[Proof]) -> impl Iterator<Item = (usize, &Proof)
 
 /// What a batch's proof takes in at once.
 pub(crate) enum Inside<'a> {
+    Program(usize, &'a closing::ProgramCall),
     /// The leg of a ledger inside, whose claim is at this place.
     Below(usize, &'a ChildLeg),
     /// The leg of a pool, and those of its orders at the places before it.
@@ -2922,6 +2954,7 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
                 orders.push((**f).clone());
             }
             Proof::ProvedPool(pool) if !orders.is_empty() => all.push(Inside::Traded { first, orders: std::mem::take(&mut orders), pool }),
+            Proof::Proven(l) if orders.is_empty() => all.push(Inside::Program(at, l)),
             Proof::Child(l) if orders.is_empty() => all.push(Inside::Below(at, l)),
             Proof::ProvedPool(_) => return Err("a pool's leg without its orders".into()),
             _ => return Err("a claim that a batch's proof does not take in here".into()),
@@ -2936,9 +2969,12 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
 pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof)], gpu: bool) -> Result<fold::Child, String> {
     let inside = inside(shown)?;
     let claim = |at: usize| tape.claims.get(at).ok_or("no such claim");
-    // Reject missing or invalid market children before proving any part of the span.
+    // Check all transmitted proofs against the actual tape before proving the span.
     let mut traded = Vec::new();
     for entry in &inside {
+        if let Inside::Program(at, by) = entry {
+            by.check_node(&tape.inst, claim(*at)?)?;
+        }
         if let Inside::Traded { first, orders, pool } = entry {
             let last = claim(*first + orders.len())?;
             let Claim::Leg { tx, .. } = last else { return Err("a claim that is no pool's leg".into()) };
@@ -2953,6 +2989,7 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     let keys = tree_keys()?;
     let mut left: Vec<usize> = (0..tape.claims.len()).collect();
     let below: Vec<(usize, &ChildLeg)> = inside.iter().filter_map(|x| if let Inside::Below(at, leg) = x { Some((*at, *leg)) } else { None }).collect();
+    let mut program_seed = below.len() + 1 + 2 * traded.len();
     for (n, (first, orders, last, tx, leg)) in traded.into_iter().enumerate() {
         let places = first..=first + orders.len();
         // The proof of the orders says where their claims are among those that the span still has.
@@ -2963,6 +3000,17 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
             left.iter().filter(|i| !places.contains(*i) || **i == first).map(|i| if *i == first { Closes::Traded(&by, last, &leg) } else { Closes::Left }).collect();
         span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(below.len() + 1 + 2 * n)))?.map_err(why)?;
         left.retain(|i| !places.contains(i));
+    }
+    // Each closing consumes one program. Retain the relative order of all
+    // remaining claims, including those that L1 is shown separately.
+    for item in &inside {
+        let Inside::Program(at, by) = item else { continue };
+        let place = left.binary_search(at).map_err(|_| "missing program claim")?;
+        let mut closes = vec![Closes::Left; left.len()];
+        closes[place] = Closes::Transmitted(claim(*at)?, by);
+        span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
+        program_seed += 1;
+        left.remove(place);
     }
     let mut pending = Vec::with_capacity(closing::MAX_BELOW);
     let mut done = 0;

@@ -3152,6 +3152,22 @@ impl Work {
                 for l in legs {
                     let auth = match &l.shown {
                         AcrossProof::OneTime(s) => authority(s, None)?.0,
+                        AcrossProof::Proven(_) => {
+                            if !env.proved || env.code_below().is_err() {
+                                return Err("the vault takes no program proofs".into());
+                            }
+                            if l.lamports != 0 || l.amount != 0 || *fee != 0 {
+                                let v = vk_account(self.batch.ledger(), &l.account)?;
+                                let moves = Moves { lamports: l.lamports, asset: l.asset, amount: l.amount };
+                                let vk = narrow(&v.vk).ok_or("not a registered program key")?;
+                                let pre = narrow(&v.commitment).ok_or("not a program commitment")?;
+                                if *salt != below::program_salt(l.account, vk, pre, l.commitment, v.nonce, moves) {
+                                    return Err("payment for another program transition".into());
+                                }
+                            }
+                            proofs.push(l.proof()?);
+                            Auth::Claimed
+                        }
                         AcrossProof::Mosaic(_) if !env.venues => return Err("the vault has no Mosaic venue key".into()),
                         _ => {
                             proofs.push(l.proof()?);
@@ -3524,6 +3540,9 @@ impl Work {
                         Ok(json!({ "prize": dec(prize), "finder": hex::encode(finder) }))
                     }
                 }
+            }
+            MempoolAction::EvmAccountCreate { .. } | MempoolAction::EvmAccountStep { .. } if env.claimless => {
+                Err("a registered EVM account requires a circuit and a recursive program proof".into())
             }
             MempoolAction::EvmAccountCreate { terms_hex, initial_supply_hex, initial_root_hex, circuit_slcl_hex, number } => {
                 let terms = evm_vk_account::Terms::from_bytes(&unhex("terms_hex", terms_hex)?).ok_or("not valid EVM account terms")?;

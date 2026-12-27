@@ -49,6 +49,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Register or invoke a bounded SLBC program on a proof-settled network.
+    #[command(subcommand)]
+    Program(crate::program_cli::Operation),
     /// Run one round of Flow epoch key generation or resharing with other operators.
     #[command(subcommand)]
     FlowCeremony(flow_ceremony::Action),
@@ -712,6 +715,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         dsig_field::par::configure(None, false);
     }
     match cli.command {
+        Commands::Program(action) => action.run(),
         Commands::FlowCeremony(action) => action.run(),
         Commands::PolytopeSettle { at, escrow, quote, receipt, only, legacy } => {
             use crate::claims::{Act, LegacyPosition, Receipt};

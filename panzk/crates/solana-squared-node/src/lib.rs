@@ -82,6 +82,8 @@ pub mod onion;
 pub mod outcomes;
 pub mod peers;
 pub mod prove;
+pub mod program_cli;
+mod programs;
 pub mod prover_market;
 pub mod purse;
 #[cfg(feature = "liars")]

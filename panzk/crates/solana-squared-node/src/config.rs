@@ -92,6 +92,11 @@ impl L1ExecutionKind {
         decode_hex_exact::<32>("execution.tree", tree).map(|b| Some(dsig_solana_wire::claim_run::dg(&b)))
     }
 
+    /// A program proof needs the recursive root and its registered tree.
+    pub fn program_calls(&self) -> bool {
+        matches!(self, Self::L1ZkProof { root: Some(_), tree: Some(_), .. })
+    }
+
     /// Whether batches settle here by roots too.
     pub fn takes_roots(&self) -> bool {
         matches!(self, Self::L1ZkProof { root: Some(_), .. })
@@ -788,7 +793,8 @@ impl NetworkManifest {
             // fixed Mosaic venues (dealer, dark ladder, polytope margin, kernel bounty) in the `venues` L1 proof room (`mosaicVenues`).
             "agents": self.execution == L1ExecutionKind::CommitteeFastPath && self.producers.is_some(),
             "contracts": self.execution == L1ExecutionKind::CommitteeFastPath,
-            "programLegs": self.execution.takes_roots(),
+            "programLegs": self.execution.program_calls(),
+            "programCalls": self.execution.program_calls(),
             "mosaicVenues": matches!(&self.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == panzk_zkvm::solana_squared::step::closed::mosaic::ROOM),
             "layers": self.layers_url.is_some(),
             "settledBy": if self.execution == L1ExecutionKind::CommitteeFastPath { "committee" } else { "proof" },

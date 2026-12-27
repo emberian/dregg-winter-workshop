@@ -120,10 +120,6 @@ impl ProgramPorts {
         {
             return Err("invalid program custody ports".into());
         }
-        // The three-output book authenticates gains but has no recipient.
-        if self.lamports < 0 || self.amount < 0 {
-            return Err("a debit needs a transaction-bound program".into());
-        }
         let moves = Moves { lamports: self.lamports, asset: self.asset, amount: self.amount };
         let opposite = Moves { lamports: -self.lamports, asset: self.asset, amount: -self.amount };
         let auth = authority(&self.auth_hex, None)?.0;
@@ -246,12 +242,13 @@ impl Next {
                 let moves = pair.as_ref().map_or(Moves::default(), |(m, _)| *m);
                 let key = ProvenKey { shapes: vec![*descriptor], terms: *terms, asset: moves.asset };
                 let v = n.batch.ledger().get(account).and_then(Account::as_vk).ok_or("no program account")?;
-                if v.vk != wide(&key.vk()) {
+                let registered = if ports.is_some() { key.bound_vk() } else { key.vk() };
+                if v.vk != wide(&registered) {
                     return Err("the account is under another program".into());
                 }
                 if ports.is_some() {
                     let before = narrow(&v.commitment).ok_or("invalid program commitment")?;
-                    if *salt != program_salt(*account, key.vk(), before, *commitment, v.nonce, moves) {
+                    if *salt != program_salt(*account, registered, before, *commitment, v.nonce, moves) {
                         return Err("payment for another program transition".into());
                     }
                 }
@@ -337,7 +334,16 @@ impl Settle {
         if !next.shown.is_empty() {
             return Err("a nested settlement needs its own ledger proof".into());
         }
-        let evidence = proofs.iter().map(Discharge::Program).collect::<Vec<_>>();
+        if proofs.len() != next.claims().len() {
+            return Err("one proof per program call is required".into());
+        }
+        let evidence = proofs.iter().zip(next.claims()).map(|(leg, claim)| {
+            if matches!(claim, Claim::Leg { vk, .. } if *vk == leg.key.bound_vk()) {
+                Discharge::Bound(leg)
+            } else {
+                Discharge::Program(leg)
+            }
+        }).collect::<Vec<_>>();
         let span = next.batch.proving_tape().prove_closed_child(crate::core::SPAN_ROOM, &keys, &evidence, entropy).map_err(why)?;
         span.holds()?;
         self.proof_hex = hex::encode(span.to_bytes());
@@ -544,7 +550,7 @@ mod tests {
         let (descriptor, terms, asset) = ([3; 4], [4; 4], 17);
         let (account, payer, commitment) = ([5; 4], [6; 4], [8; 4]);
         let owner = Keys::new([31; 32]);
-        let vk = ProvenKey { shapes: vec![descriptor], terms, asset }.vk();
+        let vk = ProvenKey { shapes: vec![descriptor], terms, asset }.bound_vk();
         let at = |vk, port| Account::Vk(VkAccount { vk: wide(&vk), floor: None, commitment: wide(&[9; 4]), nonce: 0, port });
         let ledger = Ledger::genesis(vec![(account, at(vk, vec![])), (payer, at(owner.vk(), vec![(NATIVE, 0), (asset, 11)]))], &[vk, owner.vk()]).unwrap();
         let kept = Kept { ledger, ..Kept::default() };
@@ -577,6 +583,19 @@ mod tests {
         assert!(replay(7).unwrap().batch.run().is_err());
         assert!(replay(12).is_err());
         assert!(replay(i64::MIN).is_err());
+
+        let refund = Moves { lamports: -3, asset, amount: -5 };
+        let post = [23; 4];
+        let salt = program_salt(account, vk, commitment, post, 1, refund);
+        let tx = tx_of(&salt, &[], [account, payer].into_iter());
+        let m = n.batch.leg_digest(&tx, &payer, &commitment, &Moves { lamports: 3, asset, amount: 5 }).unwrap();
+        let ports = ProgramPorts { payer, commitment, lamports: -3, asset, amount: -5, auth_hex: hex::encode(owner.sign(1, &m).unwrap().to_bytes()) };
+        let out = Act::Program { account, descriptor, terms, commitment: post, salt, ports: Some(ports) };
+        let back = Next::build(&of, &code, &n.after, &[], &[out], true).unwrap();
+        back.batch.run().unwrap();
+        let holds = |a| back.after.ledger.get(&a).unwrap().holds();
+        assert_eq!((net(&holds(account), NATIVE), net(&holds(account), asset)), (9, 3));
+        assert_eq!((net(&holds(payer), NATIVE), net(&holds(payer), asset)), (21, 8));
     }
 
     /// Use the installed market descriptor as a state-only program: the

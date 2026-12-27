@@ -1300,6 +1300,8 @@ const ORDERED: u8 = 43;
 const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
 const MOSAIC: u8 = 45;
+const PROVEN: u8 = 46;
+use panzk_zkvm::solana_squared::step::closing::ProgramCall;
 /// The tag of what shows that a call does not run.
 const STUCK: u8 = 8;
 
@@ -1571,6 +1573,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         Proof::ReverseOrder(l) => {
             w.u8(34);
             w.bytes(&l.to_bytes());
+        }
+        Proof::Proven(t) => {
+            w.u8(PROVEN);
+            w.bytes(&t.node_bytes());
         }
         Proof::Mosaic(t) => {
             w.u8(MOSAIC);
@@ -1894,6 +1900,8 @@ pub struct AcrossLeg {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcrossProof {
+    /// Hex of ProvenLeg::node_bytes(). Requires a network that settles roots.
+    Proven(String),
     /// Hex of a public venue order (`Transition::node_bytes`). The batch proof checks its circuit.
     Mosaic(String),
     /// A one-time payment, optionally valid through a named slot.
@@ -1916,6 +1924,7 @@ impl AcrossLeg {
                 desc: VkDesc::Signer(crate::config::decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?),
                 signature: crate::config::decode_hex_exact("signature_hex", signature_hex)?,
             },
+            AcrossProof::Proven(b) => Proof::Proven(Box::new(ProgramCall::from_node_bytes(&bytes(b)?)?)),
             AcrossProof::Mosaic(b) => Proof::Mosaic(Box::new(panzk_zkvm::solana_squared::step::closed::mosaic::Transition::from_node_bytes(&bytes(b)?)?)),
             AcrossProof::OneTime(_) => return Err("the step book checks this signature directly".into()),
             AcrossProof::Lane(b) => Proof::Lane(Box::new(LaneLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a step's account")?)),
@@ -2030,6 +2039,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         }
         11 => Proof::Lane(Box::new(LaneLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
         12 => Proof::Book(Box::new(BookLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
+        PROVEN => Proof::Proven(Box::new(ProgramCall::from_node_bytes(r.slice(ProgramCall::MAX_BYTES)?).ok()?)),
         MOSAIC => Proof::Mosaic(Box::new(panzk_zkvm::solana_squared::step::closed::mosaic::Transition::from_node_bytes(r.slice(1024)?).ok()?)),
         PANEL => Proof::Panel(Box::new(PanelLeg::from_bytes(r.slice(1 << 17)?)?)),
         0 => Proof::Signed {
@@ -3710,6 +3720,8 @@ pub enum RpcRequest {
     },
     /// Fetch verified `step::settle::LightProof` (handoffs + header + committee cert + 144 B ZODA sample + Merkle `Opening`) for `account_key`.
     GetAccountLightProof { account_key: Root },
+    /// A VK account in the last ledger whose root the vault accepted.
+    GetProgram { account_key: Root, tx: Option<Root> },
     /// `GET /child/<number>`: a child of this ledger with all of its state ([`crate::child::Kept::told`]).
     GetChild { child: u32 },
     /// A ledger inside this one, by the accounts that lead to it.

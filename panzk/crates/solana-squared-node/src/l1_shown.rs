@@ -175,6 +175,12 @@ impl Shown {
         let inside = crate::core::taken_in(proofs).collect::<Vec<_>>();
         crate::core::inside(&inside)?;
         for (claim, proof) in claims.iter().zip(proofs) {
+            if let Proof::Proven(t) = proof {
+                if !env.proved || env.code_below().is_err() {
+                    return Err("a program leg needs a recursive proof root".into());
+                }
+                t.check_node(&env.inst, claim)?;
+            }
             if let Proof::Mosaic(t) = proof {
                 if !env.venues || !inside.is_empty() {
                     return Err("venue legs require the direct venue proof".into());

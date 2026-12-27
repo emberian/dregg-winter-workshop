@@ -44,6 +44,11 @@ use super::{FUEL, LIMIT, Root, StepError, ZERO, batch_statement, chain, h};
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemTileCounts, SemVmError, SemVmProgram, SemVmZkProof, StateAbi};
 use crate::verifier_machine::Descriptor;
 
+#[path = "program_call.rs"]
+mod program_call;
+pub use program_call::ProgramCall;
+pub(crate) use program_call::VERIFIER_BOOK;
+
 /// The regions of the program that the heap names (Lean `entryId`, `leftId`, `provedId`, `doneId`, `tradedId`, `belowId`, `boundId`).
 const ENTRY: u64 = 9;
 const LEFT: u64 = 13;
@@ -165,6 +170,8 @@ pub struct BelowLeg {
 pub enum Shown<'a> {
     /// One stays a claim, for whoever checks the proof.
     Left,
+    /// A caller supplied the verifier block instead of a local program.
+    Transmitted(&'a Claim, &'a ProgramCall),
     /// The proof shows a leg.
     Proven(&'a Claim, &'a ProvenLeg),
     /// The proof shows a leg of an account under a [`ProvenKey::bound_vk`], and says where it is.
@@ -296,7 +303,7 @@ impl ClosingBook {
     }
 
     /// The run's heap (Lean `closingProg`): the batch's proof and the number of its key; the claims' records; and in cell 4 the keys. A record is its lane's number and what that lane reads.
-    fn arena(&self, keys: &Keys, batch: &Child, shown: &[Shown<'_>]) -> Result<Vec<u64>, StepError> {
+    fn arena(&self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>]) -> Result<Vec<u64>, StepError> {
         let mut heap = vec![0; 12];
         let all = keys.names();
         let first = put(&mut heap, all.iter().flatten().copied());
@@ -314,6 +321,12 @@ impl ClosingBook {
         for s in shown {
             match s {
                 Shown::Left => records.extend_from_slice([[LEFT, 0, 0, 0], next(1)?].as_flattened()),
+                Shown::Transmitted(claim, by) => {
+                    next(1)?;
+                    let (tag, rec) = by.append(inst, &mut heap, claim)?;
+                    records.extend([tag, 0, 0, 0]);
+                    records.extend_from_slice(rec.as_flattened());
+                }
                 Shown::Proven(claim, by) | Shown::Bound(claim, by) => {
                     next(1)?;
                     records.extend([if matches!(s, Shown::Bound(..)) { BOUND } else { PROVED }, 0, 0, 0]);
@@ -348,7 +361,7 @@ impl ClosingBook {
 
     /// The run on the proof of a batch of the instance `inst`, of all whose claims, in order, `shown` says what becomes.
     pub fn run(&self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>]) -> Result<SemExecution, StepError> {
-        let exec = self.execute(inst, &keys.digest(), batch.statement().pre_root, self.arena(keys, batch, shown)?)?;
+        let exec = self.execute(inst, &keys.digest(), batch.statement().pre_root, self.arena(inst, keys, batch, shown)?)?;
         if exec.statement.outcome != SemOutcome::Ok {
             return Err(StepError::Refused);
         }
@@ -398,7 +411,7 @@ impl ClosingBook {
             match s {
                 Shown::Left => claims.push(batch.claims[at]),
                 Shown::Traded(orders, ..) => at += orders.proof.statement.outs[0] as usize,
-                Shown::Proven(..) | Shown::Bound(..) | Shown::Below(..) => {}
+                Shown::Transmitted(..) | Shown::Proven(..) | Shown::Bound(..) | Shown::Below(..) => {}
             }
             at += 1;
         }

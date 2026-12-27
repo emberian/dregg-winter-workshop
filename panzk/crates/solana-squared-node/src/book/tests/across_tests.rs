@@ -420,3 +420,124 @@ fn sealed_kernel_bounty_upgrades_and_settles_by_l1_proof() {
     check(&takes, words, &claimed).unwrap();
     assert!(check(&takes, words, &Claimed { shown: None, ..claimed }).is_err());
 }
+
+/// Bring an actual verifier block over the action and peer wires, without
+/// installing the program in the node. The installed pool is just the
+/// caller's example book. An unfilled order has no value movement.
+#[test]
+#[ignore = "transparent program proof, closing and L1 root"]
+fn top_level_program_closes_by_proof() {
+    use panzk_zkvm::solana_squared::{fission::{Ask, Pool, PoolKey, Rate, Terms}, fission_child};
+    use panzk_zkvm::solana_squared::step::{closing::{ProgramCall, ProvenLeg}};
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        pool: false, max_seqs: 8, max_rounds: 1, ticket_bits: 0,
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let generated = generate_cluster_configs(&options).unwrap();
+    let m = generated.manifest;
+    assert!(m.execution.takes_roots());
+    let env = |i: u8| Env::new(&m, None, &dir.path().join(i.to_string())).unwrap();
+    let member = env(2);
+    let state = DeskState::genesis(&member, &m).unwrap();
+    let mut t = Two::new(env(1), member, state);
+
+    let shape = crate::core::proved_pool_shape().unwrap();
+    let rate = Rate { parts: 0, cap: LIMIT };
+    let pool = Pool { lamports: 1_000_000, tokens: 1_000_000, fees: 0, withheld: 0 };
+    let rule = PoolKey { terms: Terms { fee: rate, transfer: rate }, asset: NATIVE };
+    let ask = Ask { sell: false, amount: 1_000, least: 100_000 };
+    let (out, proof) = fission_child::prove(&rule, &pool, &[ask], [11; 32]).unwrap();
+    assert_eq!(out.gained, [0, 0]);
+    let key = fission_child::key_of(&rule, shape.digest());
+    let (account, create) = make(key.vk(), pool.commitment());
+    let leg = ProvenLeg { key, shape: (*shape).clone(), proof };
+    let bytes = leg.node_bytes().unwrap();
+    eprintln!("program proof {} bytes", bytes.len());
+    assert!(ProgramCall::from_node_bytes(&bytes[..bytes.len()-1]).is_err());
+    assert!(ProgramCall::from_node_bytes(&[&bytes[..], &[0; 16]].concat()).is_err());
+    let call = |commitment, proof: &[u8]| MempoolAction::AcrossInstances {
+        salt: [7; 4], fee: 0,
+        legs: vec![AcrossLeg { account, commitment, lamports: 0, asset: NATIVE, amount: 0, shown: AcrossProof::Proven(hex::encode(proof)) }],
+    };
+    let mut wrong = pool.commitment();
+    wrong[0] ^= 1;
+    let mut broken = bytes.clone();
+    // Change the first absorbed word without changing the descriptor or statement.
+    let at = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    broken[8 + 8 * at] ^= 1;
+    for bad in [call(wrong, &bytes), call(pool.commitment(), &broken), call(pool.commitment(), &[])] {
+        let mut probe = Two::new(env(3), env(4), DeskState::genesis(&env(5), &m).unwrap());
+        let a = probe.batch(&[], vec![create.clone(), bad], &[]);
+        assert_eq!(ok(&a), [true, false], "{:?}", a.results);
+    }
+    let action = call(pool.commitment(), &bytes);
+    assert!(serde_json::to_vec(&action).unwrap().len() < crate::net::MAX_BODY);
+    let a = t.batch(&[], vec![create, action], &[]);
+    assert_eq!(ok(&a), [true, true], "{:?}", a.results);
+    settle_program(dir, generated.keys_dir, m, &t, &a);
+}
+
+fn settle_program(dir: tempfile::TempDir, keys_dir: std::path::PathBuf, m: crate::config::NetworkManifest, t: &Two, a: &Assembled) {
+    use panzk_zkvm::solana_squared::step::{fold::FoldBook, l1::Opening1};
+    assert!(crate::l1_shown::Shown::of(&t.member, &a.tape.claims, &[]).is_err());
+    let [p] = &a.proofs[..] else { panic!("one program proof") };
+    let p = crate::wire::decode_claim_proof(&crate::wire::encode_claim_proof(p).unwrap()).unwrap();
+    assert!(crate::l1_shown::Shown::of(&t.member, &a.tape.claims, std::slice::from_ref(&p)).unwrap().is_none());
+    let inside = crate::core::taken_in(std::slice::from_ref(&p)).collect::<Vec<_>>();
+    assert_eq!(inside.len(), 1);
+    let span = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &inside, false).unwrap();
+    span.holds().unwrap();
+    assert!(span.claims.is_empty());
+    let keys = crate::core::tree_keys().unwrap();
+    let vm = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm"));
+    let root = FoldBook::read_root(vm, &keys).unwrap();
+    let receipt = root.prove_l1(&a.tape.inst, &keys, &span, Opening1::EVERYDAY, [44; 32]).unwrap();
+    assert_eq!(receipt.statement.outs[1..5], [0; 4]);
+    assert_eq!(receipt.statement.settled_root, a.tape.post);
+    receipt.verify().unwrap();
+    let words = receipt.words().unwrap();
+    let [key, book] = crate::core::root_key().unwrap();
+    use crate::l1_proof::{Claimed, Takes, Words, check};
+    let takes = Takes::of(&m).unwrap();
+    let claimed = Claimed { header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox,
+        deposits: &a.tape.deposits, exits: &a.tape.exits, shown: None };
+    check(&takes, Words { key: &key, book: &book, proof: &words }, &claimed).unwrap();
+    let mut corrupt = words.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(check(&takes, Words { key: &key, book: &book, proof: &corrupt }, &claimed).is_err());
+    crate::l1::tests::settle_first(dir, keys_dir, m, a, words, None);
+}
+
+#[test]
+#[ignore = "runs panzk-verifier-emit, recursive closing and the proof-checking vault"]
+fn authored_program_moves_custody_under_the_vault_proof() {
+    use panzk_zkvm::solana_squared::step::{account, span::recursive::mosaic::commitment};
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), pool: false,
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let generated = generate_cluster_configs(&o).unwrap();
+    let mut m = generated.manifest;
+    let owner = Keys::new([77; 32]);
+    let payer = home_of(&owner.vk(), None, &PLAIN, 0);
+    let mut accounts = crate::names::genesis();
+    let mut user = account(&owner.vk(), &PLAIN);
+    let Account::Vk(v) = &mut user else { unreachable!() };
+    v.port = vec![(NATIVE, 0), (17, 11)];
+    accounts.push((payer, user));
+    m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
+    let (program, create, call) = crate::program_cli::authored_call(dir.path(), t.member.inst, t.state.ledger.slot + 1, m.vault_address().unwrap(), payer, &owner);
+    let a = t.batch(&[(address_of(&payer), 30)], vec![create, call], &[]);
+    assert_eq!(ok(&a), [true, true], "{:?}", a.results);
+    assert_eq!(t.commitment(&program), wide(&commitment(&[3])));
+    let holdings = |k| a.after.ledger.get(&k).unwrap().holds();
+    assert_eq!((net(&holdings(program), NATIVE), net(&holdings(program), 17)), (12, 8));
+    assert_eq!((net(&holdings(payer), NATIVE), net(&holdings(payer), 17)), (18, 3));
+    settle_program(dir, generated.keys_dir, m, &t, &a);
+}

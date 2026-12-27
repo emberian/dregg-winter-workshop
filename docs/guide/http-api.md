@@ -32,7 +32,8 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /state?leaves=<n>&spent=<n>&records=<n>` | yes | The same without so many of the first commitments, nullifiers and payments of the shielded account. The three lists only grow: a wallet that has read them asks for the rest |
 | `GET /pool/buckets?from=<epoch>&to=<epoch>` | yes | The shielded account's nullifiers, a list for each of these epochs, with the account's proof and its notes' state. `to` past the account's epoch means up to it. The request is of two epochs and says nothing of the asker's notes ([privacy](privacy.md#nullifiers-that-a-light-wallet-can-keep-up-with)) |
 | `GET /v1/oblivious/l1-snapshot` | yes | The vault on Solana for a wallet that does not ask Solana itself, the same for everybody: `vault_hex`, `settled`, the `records` of what the batches from `from` on pay, and `light_hex`, the certified header of the last settled batch, by which the vault is [checked](privacy.md#solana-asked-by-the-node) |
-| `GET /evm` | yes | [EVM accounts](#evm-accounts), state roots and admitted circuit digests |
+| `GET /programs/<address>` | yes | [Settled account](#registered-programs) at a 32-byte hex address. Add `?tx=<digest>` to check a call. |
+| `GET /evm` | yes | [Earlier EVM accounts](#evm-accounts), state roots and admitted circuit digests |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
 | `GET /agents`, `/light/agent/<64 hex>` | yes | The agents without keys, and one with the proof of its account |
 | `GET /names`, `/names/whole`, `/names/tables` | yes | The directory of handles: its root, with the account whose state has it; all of it; the tables for private look-ups. `private` in the first says which of the two a reader should use, by the directory's size alone |
@@ -127,7 +128,8 @@ One JSON object a message, by its `event`:
 | `POST /improve` | yes | Submit a contract improvement or an Agile verifier change with its certificates |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
-| `POST /evm/create`, `/evm/step` | yes | Create or advance an [EVM account](#evm-accounts) |
+| `POST /programs/deploy`, `/programs/call` | yes | Signed [program registration and execution](#registered-programs) |
+| `POST /evm/create`, `/evm/step` | yes | Signed [EVM circuit registration and execution](#evm-accounts) |
 | `POST /market`, `/markets/quote` | yes | [An act on the markets](trading.md), and what an order would come to now |
 | `POST /credentials/enroll` | yes | `{attrs, hold}`: the test issuer enrolls whoever asks. `hold` is a hash of the holder's blinding factor (`uniform_blind_vc::vc_hold`). Answers `{slot, era}` when the ledger has them |
 | `POST /credentials/claim`, `/credentials/vote` | yes | A credential's presentation at the faucet, once a day each, and at the poll, once. Each is an action of the ledger, answered when its batch is certified. A claim whose payment failed is sent again for the same address |
@@ -279,11 +281,32 @@ A kernel contract in `GET /state` has a circuit (SLBC), execution order (SLRN), 
 
 Use a direct node for all five actions. The public front refuses them. A direct improvement discloses the certificate and finder to the node. For a sealed offer use `hunt-bounties`. A submission receipt names a batch. Check inclusion and settlement separately.
 
+### Registered programs
+
+Choose a network that reports `programCalls: true` in `GET /network`. Its vault checks recursive proofs. For a new network use the L1 proof execution mode with the venues room, root key and verifier tree. The direct step-ledger runner cannot take these proofs.
+
+Build `panzk-verifier-emit` with Lake in `panzk/lean` and put it on your path or pass `--emitter`. Use a common stem for the bounded, call-free SLBC v1 or v2 circuit, SLRN run order and MOSVK registration. Each words file contains one valid invocation in whitespace-separated unsigned decimal words. A state-only program takes its arguments followed by the old and new states. Deployment uses the old state and records the verifier shape locally.
+
+```sh
+solana-squared program deploy --bundle ./switch --state-words 1 --words first.words \
+  --network net/network.toml --key-file author.key --out deploy.json
+solana-squared program call --bundle ./switch --state-words 1 --words first.words \
+  --network net/network.toml --key-file author.key --account "$ADDRESS" --nonce 0 --out call.json
+```
+
+Submit the two signed files in order at Apps → Deploy or call a program. Wait for deployment before calling. Omit `--out` to submit from the CLI. A file signs the exact request string, vault and route with Ed25519. The program must enforce its own authorization rules. A proof is visible to the batch maker. Compare the address and verifier key with a local compilation before funding an account. A MOSVK digest alone cannot tell you which program the verifier checks.
+
+For value movement pass `--asset ID` on both commands. Use 0 for native payments. The circuit must constrain both signed gains and check who can receive a payment. Between arguments and the two states, the public words are the four-word transaction, nonce, slot, four-word account, four-word ledger instance, lamport gain and token gain. Encode negative gains in two’s complement. The token gain must be zero with asset 0.
+
+On a call, `--program-key "$VK" --slot "$SLOT"` fills the first 14 of those 16 words. Reserve their positions in the file. The proof applies only to the specified ledger slot. Use `--pay-from "$PAYER,$PAYER_NONCE,$PAYER_COMMITMENT"` to sign the opposite leg and fee with the key file, keeping the payer commitment unchanged, or `--payer signed-leg.json` for an independently signed second leg. The salt commits to the program key, account, old and new states, nonce and gains. A different slot or changed account needs a fresh call.
+
+`GET /programs/<address>?tx=<tx_hex>` reports the latest settled snapshot, including the account key, commitment, nonce, balances and zero-based batch number. A null transaction means the node has no such transaction at that root. The node can read any verification-key account this way. Compare the key, nonce, transaction and commitment before treating a call as settled.
+
 ### EVM accounts
 
-The front accepts creation and steps on their dedicated paths. Omit the action tag. Creation takes canonical terms, a number, an optional initial supply or state root, and an optional pinned circuit. The node refuses terms of a token whose code it has no law for (`panzk/crates/panzk-zkvm/src/solana_squared/evm_vk_account/law.rs`). It has three: WETH9, USDC on Base and the stock tokens of Robinhood Chain. `GET /evm` names the one of each account in `law`. A receiver of a stock token shows a credential at the venue its terms name. A step takes the account and salt as roots, fee, signed movement, resulting state root and proof. Include any signed payer and shielded spend in that same request. A shielded spend pays lamports, so with an account of another asset the payer takes them.
+Use the same commands with `--evm-terms terms.bin --state-words 9 --asset ID`. The canonical terms must name a supported token law and pin the SLBC circuit digest. The state contains the four words of `vk_of(VkDesc::EvmAccount(terms))`, the sequence starting at zero, and the four little-endian words of the Ethereum trie root. A call preserves the terms and increments the sequence. The signed files go to `/evm/create` and `/evm/step`. Read the resulting program commitment through `/programs/<address>`.
 
-The account sequence counts steps. The submission receipt's sequence identifies a ledger batch. Read the resulting state root from `GET /evm`. An Ethereum account proof against that root opens the token's storage root and code hash. The node does not publish transaction gas here.
+The registered circuit defines the transitions the proof authorizes. Check that its rules establish the intended token execution, signer and credential conditions before funding it. The old trie witness or a standalone 17-word block proof cannot authorize a call. `GET /evm` still describes accounts made by the earlier native verifier.
 
 For an accepted WETH9 plan with a satisfying witness and matching starting state without empty accounts, the batch gives the final state root subject to the hash assumption (`batch_state` in `dreggference/lean/Dreggference/Evm/Weth9BlockCircuit.lean`). This statement covers the token transfers. It leaves transaction signatures and fees to the caller. `batch_state` in `dreggference/lean/Dreggference/Evm/TokenBlockSound.lean` says the same for the other two tokens. The node checks a proof against the circuit whose digest the terms pin. It does not check how that circuit was made, so whoever relies on an account compares the digest with what `emit-evm-token-batch` gives for the batch.
 
@@ -314,6 +337,6 @@ In Lean (`PanZk.Zkvm.SovereignAgent`, `SovereignSpend`, `PanZk.Bushel.Soonvar`),
 | | |
 |---|---|
 | Body of a request to a node | 16 MiB |
-| Body of a request through the front | 2 MiB by default, 8 MiB for a proof and at `/names/ask`, `/improve/check` and `/verifier/check`, 16 MiB at `/improve` |
+| Body of a request through the front | 2 MiB by default, 8 MiB for a proof and at `/names/ask`, `/improve/check` and `/verifier/check`, 16 MiB at `/improve` and the program and EVM submission routes |
 | Through the front | [by address, with 429 and `Retry-After`](operating.md#face-strangers) |
 | A look that many want at once | asked of the node once a second |

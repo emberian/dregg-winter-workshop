@@ -240,7 +240,7 @@ fn looks(path: &str) -> bool {
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
-        || tail("/light/account/").or_else(|| tail("/light/agent/")).is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+        || tail("/light/account/").or_else(|| tail("/programs/")).or_else(|| tail("/light/agent/")).is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/agents/brain/").is_some_and(|k| k.len() == 100 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/names/letters/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || tail("/ledger/").is_some_and(|p| p.split('/').count() <= dsig_solana_wire::wind_out::MAX_WAY && p.split('/').all(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit())))
@@ -249,8 +249,8 @@ fn looks(path: &str) -> bool {
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// What of a look is passed on: `path`, of `/pool/buckets` the two epochs it is asked for, and of `/state` how much of its lists the asker has. No other look
-/// has a query. `None` for buckets of no epochs.
+/// Only forward the query fields each read understands. A program read
+/// can ask whether one transaction is in the settled ledger.
 fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
     // Numbers under these names, in this order, and nothing else.
     let numbers = |names: &[&str]| -> Option<String> {
@@ -262,6 +262,10 @@ fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
         parts.next().is_none().then(|| format!("{path}?{}", out.join("&")))
     };
     match path {
+        p if p.starts_with("/programs/") && query.is_some() => {
+            let tx = query?.strip_prefix("tx=").filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))?;
+            Some(format!("{path}?tx={tx}"))
+        }
         "/pool/buckets" => numbers(&["from", "to"]),
         // All of it is an answer to any question about it.
         "/state" | "/light/notes" => Some(numbers(&["leaves", "spent", "records"]).unwrap_or_else(|| path.into())),
@@ -277,7 +281,7 @@ fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
     if crate::net::note_sync::public(path, true) { return true; }
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -320,7 +324,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" | "/evm/create" | "/evm/step" => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         // Signed records and on-boarding actions only. No seat RPC or
         // network setup through the browser's directory route.
@@ -369,7 +373,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
 /// action tells everybody (a quote's side and amount, an order's opening for a keeper), nor what the issuer or the faucet of one node does.
 fn elsewhere(path: &str, body: &[u8]) -> bool {
     match path {
-        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/evm/create" | "/evm/step" | "/renew" | "/consolidate" | "/exit" | "/flow-settle" => true,
+        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | "/renew" | "/consolidate" | "/exit" | "/flow-settle" => true,
         "/swap" => !opened(body),
         _ => false,
     }
@@ -392,12 +396,12 @@ fn runs_once(path: &str, body: &[u8]) -> bool {
 }
 
 fn improves(path: &str) -> bool {
-    path.starts_with("/improve") || path == "/verifier/check"
+    path.starts_with("/improve") || path == "/verifier/check" || matches!(path, "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step")
 }
 
 fn post_limit(path: &str) -> usize {
     match path {
-        "/improve" => MOST_IMPROVEMENT,
+        "/improve" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" => MOST_IMPROVEMENT,
         _ if improves(path) => BODY_SHARE,
         KEY => crate::names_desk::MOST_KEY,
         p if crate::net::note_sync::public(p, true) => crate::names_desk::MOST_ASK,
@@ -1373,6 +1377,21 @@ mod tests {
     use super::*;
 
     use crate::onion::OnionRequest;
+
+    #[test]
+    fn program_routes_only_forward_exact_receipt_queries() {
+        let address = "cd".repeat(32);
+        let path = format!("/programs/{address}");
+        let query = format!("tx={}", "ef".repeat(32));
+        assert!(looks(&path));
+        assert!(!looks(&format!("{path}/")));
+        assert_eq!(asked_for(&path, Some(&query)), Some(format!("{path}?{query}")));
+        assert!(asked_for(&path, Some(&format!("{query}&x=1"))).is_none());
+        for route in ["/programs/deploy", "/programs/call", "/evm/create", "/evm/step"] {
+            assert!(takes(route) && improves(route));
+            assert_eq!(post_limit(route), crate::net::MAX_BODY);
+        }
+    }
 
     #[test]
     fn relay_shares_by_egress_and_holds_improvement_permits() {

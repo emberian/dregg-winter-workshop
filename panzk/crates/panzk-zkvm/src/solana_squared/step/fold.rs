@@ -88,7 +88,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::fission_child::{CLMM, ORDERBOOK};
     SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK])
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
-        .chain([ROOT_BOOK.into()]).collect()
+        .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
 }
 const ROOT_BOOK: &str = "solana_squared_root.semstate";
 

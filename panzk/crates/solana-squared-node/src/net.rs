@@ -1072,60 +1072,6 @@ struct JudgeRequest {
 }
 
 #[derive(Deserialize)]
-struct EvmCreateRequest {
-    terms_hex: String,
-    #[serde(default)]
-    initial_supply_hex: Option<String>,
-    #[serde(default)]
-    initial_root_hex: Option<String>,
-    #[serde(default)]
-    circuit_slcl_hex: Option<String>,
-    #[serde(default)]
-    number: u64,
-}
-
-impl EvmCreateRequest {
-    fn into_action(self) -> MempoolAction {
-        MempoolAction::EvmAccountCreate {
-            terms_hex: self.terms_hex,
-            initial_supply_hex: self.initial_supply_hex,
-            initial_root_hex: self.initial_root_hex,
-            circuit_slcl_hex: self.circuit_slcl_hex,
-            number: self.number,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct EvmStepRequest {
-    account: panzk_zkvm::solana_squared::step::Root,
-    salt: panzk_zkvm::solana_squared::step::Root,
-    fee: u64,
-    moved: i64,
-    after_root_hex: String,
-    evm_proof_hex: String,
-    #[serde(default)]
-    payer: Option<crate::wire::EvmPayerWire>,
-    #[serde(default)]
-    pool_spend: Option<crate::wire::EvmPoolSpendWire>,
-}
-
-impl EvmStepRequest {
-    fn into_action(self) -> MempoolAction {
-        MempoolAction::EvmAccountStep {
-            account: self.account,
-            salt: self.salt,
-            fee: self.fee,
-            moved: self.moved,
-            after_root_hex: self.after_root_hex,
-            evm_proof_hex: self.evm_proof_hex,
-            payer: self.payer,
-            pool_spend: self.pool_spend,
-        }
-    }
-}
-
-#[derive(Deserialize)]
 struct PromiseRequest {
     #[serde(alias = "instance", alias = "instanceHex")]
     instance_hex: String,
@@ -1216,6 +1162,7 @@ pub(crate) type Reply = Response<Full<Bytes>>;
 pub(crate) mod note_sync;
 
 pub(crate) struct Server {
+    program_calls: bool,
     collection: Option<Arc<flow_collection::Collection>>,
     role: RoleKind,
     me: PeerId,
@@ -1967,6 +1914,16 @@ impl Server {
             return self.credentials(method, path, body).await;
         }
         if method == Method::GET {
+            if let Some(key) = path.strip_prefix("/programs/") {
+                let tx = match q.map(|s| root_of_hex(s.strip_prefix("tx=").unwrap_or(""))).transpose() {
+                    Ok(t) => t,
+                    Err(e) => return bad(e),
+                };
+                return match root_of_hex(key) {
+                    Ok(account_key) => self.asked(RpcRequest::GetProgram { account_key, tx }).await,
+                    Err(e) => bad(e),
+                };
+            }
             if let Some(key) = path.strip_prefix("/light/account/") {
                 return match root_of_hex(key) {
                     Ok(account_key) => self.asked(RpcRequest::GetAccountLightProof { account_key }).await,
@@ -2097,8 +2054,20 @@ impl Server {
                 Err(e) => bad(e),
             },
             "/market" => self.act(path, body, |b| admitted(b, |b| parse(b).map(|act| MempoolAction::Market { act }))).await,
-            "/evm/create" => self.act(path, body, |b| parse::<EvmCreateRequest>(b).map(EvmCreateRequest::into_action)).await,
-            "/evm/step" => self.act(path, body, |b| parse::<EvmStepRequest>(b).map(EvmStepRequest::into_action)).await,
+            "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" => {
+                if !self.program_calls {
+                    return bad("programs require an L1 proof network with recursive roots".into());
+                }
+                let (vault, route) = (self.vault, path.to_owned());
+                let checked = aside(move || {
+                    let a = parse::<crate::programs::Signed>(&body).and_then(|s| s.action(vault, &route));
+                    (body, a)
+                }).await;
+                match checked {
+                    Ok((body, action)) => self.act(path, body, |_| action).await,
+                    Err(r) => r,
+                }
+            }
             "/submit" | "/improve" => self.act(path, body, |b| parse(b)).await,
             "/focil" => match parse(&body) {
                 Ok(action) => self.asked(RpcRequest::ListAction { action }).await,
@@ -2796,7 +2765,7 @@ async fn start_daemon(
     } else {
         None
     };
-    let server = Arc::new(Server { collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let server = Arc::new(Server { program_calls: manifest.execution.program_calls(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some(collection) = server.collection.clone() {
         tasks.spawn(collection.run(server.clone()));
     }
