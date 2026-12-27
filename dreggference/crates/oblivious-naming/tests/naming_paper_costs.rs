@@ -10,7 +10,7 @@ use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed, B32};
 use oblivious_naming::living::{LivingPrincipalRecord, NameLocator, RoutedCapSlot};
 use oblivious_naming::remote::active::{RecordServer, Records};
 use oblivious_naming::silent_preonboard::*;
-use oblivious_naming::vpir::{seal_living_record, COMPACT_RECORD_ROW_BYTES};
+use oblivious_naming::vpir::{EpochContext, ShortReader, VpirSnapshot, seal_living_record, COMPACT_RECORD_ROW_BYTES};
 use pqtr_core::Slot;
 use pqtr_sched::{Kind, Master, Tag};
 use zeroize::Zeroizing;
@@ -29,6 +29,7 @@ fn timed<T>(name: &str, f: impl FnOnce() -> T) -> T {
 }
 
 fn build() {
+    assert!(!cfg!(debug_assertions), "run with --profile measure or --release");
     let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
     let rayon = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into());
     println!("COST threads: available {threads}, RAYON_NUM_THREADS {rayon}, debug assertions {}", cfg!(debug_assertions));
@@ -150,24 +151,47 @@ fn lookup(names: usize) {
     say("lookup.names", names, "records");
     say("lookup.record_header", COMPACT_RECORD_ROW_BYTES, "bytes");
     say("lookup.record_sidecar", records[0].len() - COMPACT_RECORD_ROW_BYTES, "bytes");
+    let context = EpochContext { queue_head: [0; 50], toprf_key_commit: [0; 50], batch_seq: 0 };
+    let snapshot = VpirSnapshot::living(scope, 1, context, records.clone()).unwrap();
+    let root = snapshot.root;
+    // Both pins come from the account. Indexing and proving are publisher work.
+    let state = snapshot.dir_state_commit().unwrap();
+    let served = snapshot.into_openings().unwrap();
+    say("short.account", served.preimage().len(), "bytes");
+    say("short.root", root.to_bytes().len(), "bytes");
+    for (i, outcome) in [(names / 2, "hit"), (names + 1, "miss")] {
+        let (name, _) = locator(i);
+        let answer = served.answer(&name).unwrap();
+        say(&format!("short.{outcome}_opening"), answer.len(), "bytes");
+        let row = timed(&format!("short.{outcome}_authenticate"), || {
+            ShortReader::new(served.preimage(), &state, &root).unwrap().verify(&name, &answer).unwrap()
+        });
+        assert_eq!(row, records.get(i).map(Vec::as_slice));
+    }
+    drop(served);
     let server = timed("lookup.mirror_build", || RecordServer::new(scope, 1, None, &records).unwrap());
     say("lookup.descriptor", server.descriptor.len(), "bytes");
     let pin = sha256(&server.descriptor);
     // One name that is there and one that is not: the frames have the same lengths.
+    let read = timed("lookup.reader_reads_descriptor", || Records::read(&server.descriptor, &pin, &scope).unwrap());
+    let (upload, mut reader) = timed("lookup.reader_setup", || read.session(&[12; 32]).unwrap());
+    say("lookup.registration", upload.len(), "bytes");
+    let mut registered = timed("lookup.mirror_stage", || server.register(&upload).unwrap());
     let mut sizes = None;
     for i in [names / 2, names + 1] {
-        let read = timed("lookup.reader_reads_descriptor", || Records::read(&server.descriptor, &pin, &scope).unwrap());
         let (name, _) = locator(i);
-        let (request, asked) = timed("lookup.reader_setup_and_query", || read.ask(&name, &[i as u8; 32]).unwrap());
-        let reply = timed("lookup.mirror_answer", || server.answer(&request).unwrap());
-        let found = timed("lookup.reader_finish", || asked.finish(&reply).unwrap());
+        let (request, asked) = timed("lookup.reader_query", || reader.ask(&name).unwrap());
+        let reply = timed("lookup.mirror_answer", || registered.answer(&request).unwrap());
+        let (found, next) = timed("lookup.reader_finish", || asked.finish_next(&reply).unwrap());
+        reader = next;
         assert_eq!(found.as_ref(), records.get(i));
         let now = (request.len(), reply.len());
         assert_eq!(*sizes.get_or_insert(now), now);
     }
     let (request, reply) = sizes.unwrap();
     say("lookup.request", request, "bytes");
-    say("lookup.request_evaluation_key_part", oblivious_naming::remote::KEY_BYTES, "bytes");
+    assert_eq!(upload.len(), oblivious_naming::remote::KEY_BYTES);
+    assert_eq!(request, if names == 1_000 { 26_021 } else { 2_417_666 });
     say("lookup.reply", reply, "bytes");
 }
 
@@ -189,6 +213,7 @@ fn directory_function_lookup() {
             ToprfClient::blind_deterministic(p, b"GLOBAL", b"alice", ticket, &[0x50 + n; 32]).unwrap()
         });
         say("toprf.request_proof", req.request.proof.len(), "bytes");
+        say("toprf.ticket", req.rate_token.to_bytes().len(), "bytes");
         let wire = req.to_bytes();
         say("toprf.request", wire.len(), "bytes");
         let req = ToprfBlindRequest::from_bytes(&wire).unwrap();

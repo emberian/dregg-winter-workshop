@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    BsgsPublicMask, BsgsSubringBatchQuery, BsgsSubringConfig, BsgsSubringKskUpload, BsgsSubringLayerParams,
+    BsgsPrestagedMasks, BsgsPublicMask, BsgsSubringBatchQuery, BsgsSubringConfig, BsgsSubringKskUpload, BsgsSubringLayerParams,
     BsgsSubringPending, BsgsSubringResponse, BsgsSubringServerLayer, BsgsSubringSession, BsgsSubringSketch,
 };
 use dark_pouw::xof::SeedSource;
@@ -929,6 +929,100 @@ impl VpirSnapshot {
     }
 }
 
+/// Publisher-side index for short, individually authenticated answers.
+/// The publisher learns the requested key when serving this API directly.
+/// Private retrieval uses the three-table protocol instead.
+pub struct Openings {
+    snapshot: VpirSnapshot,
+    index: Index,
+}
+
+impl VpirSnapshot {
+    pub fn into_openings(self) -> Result<Openings, NamingError> {
+        let index = self.index()?;
+        if self.root.depth != 32 || self.account_epoch != self.root.epoch
+            || self.entries.iter().any(|e| !split_entry(e).is_ok_and(|(h, _)| h.flags & ROW_FLAG_LIVING_RECORD != 0))
+        {
+            return Err(BAD);
+        }
+        Ok(Openings { snapshot: self, index })
+    }
+}
+
+impl Openings {
+    pub fn preimage(&self) -> &DirectoryPreimage {
+        &self.index.preimage
+    }
+
+    /// Gap and its siblings, followed on hits by record siblings and the
+    /// complete living entry. Both trees use the dense insertion position.
+    pub fn answer(&self, key: &Digest50) -> Result<Vec<u8>, NamingError> {
+        let hit = self.index.slots.get(key).copied();
+        let slot = match hit {
+            Some(i) => i as u64,
+            None => self.index.gaps.find_containing_gap(key).ok_or(BAD)?.0,
+        };
+        let mut out = Vec::new();
+        CompactGapItem { slot_idx: slot, leaf: self.index.gaps.leaf(slot) }.encode_into(&mut out);
+        for sibling in self.index.gaps.merkle_path(slot) {
+            out.extend(sibling);
+        }
+        if let Some(i) = hit {
+            for sibling in self.index.records.merkle_path(slot) {
+                out.extend(sibling);
+            }
+            out.extend(&self.snapshot.entries[i - 1]);
+        }
+        Ok(out)
+    }
+}
+
+/// A light client of the living account. Obtain BOTH pins from the same
+/// certified account binding (node names::v2::Pins). The 397-byte v3
+/// preimage commits to the chain folds, never to the Merkle roots alone.
+pub struct ShortReader(DirectoryRoot);
+
+impl ShortReader {
+    pub fn new(raw: &DirectoryPreimage, state: &Digest50, root: &DirectoryRoot) -> Result<Self, NamingError> {
+        let (_, epoch, history) = account_fields(raw)?;
+        if tshake50(&[raw]) != *state || root.depth != 32 || !(1..=1u64 << 32).contains(&root.next_free_idx)
+            || root.epoch != epoch
+            || root.current_slot != history.slot || root.forced_queue_root != [0; 32]
+            || DirectoryRoot::from_bytes(&root.to_bytes()) != Some(*root)
+        {
+            return Err(NamingError::StaleDirectory);
+        }
+        Ok(Self(*root))
+    }
+
+    pub fn verify<'a>(&self, key: &Digest50, answer: &'a [u8]) -> Result<Option<&'a [u8]>, NamingError> {
+        let mut r = crate::wire::Reader(answer);
+        let item = CompactGapItem::decode(r.take(COMPACT_GAP_ITEM_BYTES).ok_or(BAD)?)?;
+        let slot = item.slot_idx;
+        let path = |r: &mut crate::wire::Reader<'_>| -> Result<Vec<Digest50>, NamingError> {
+            (0..self.0.depth).map(|_| r.fixed().ok_or(BAD)).collect()
+        };
+        if *key == KEY_MIN || *key == KEY_MAX || slot >= self.0.next_free_idx
+            || cmp_digest50(&item.leaf.lo, key) == Ordering::Greater
+            || cmp_digest50(key, &item.leaf.hi) != Ordering::Less
+            || merkle_root_from_path(item.leaf.hash(), slot, &path(&mut r)?) != self.0.gap_root
+        {
+            return Err(BAD);
+        }
+        if item.leaf.lo != *key {
+            return r.0.is_empty().then_some(None).ok_or(BAD);
+        }
+        let siblings = path(&mut r)?;
+        let (header, blob) = split_entry(r.0)?;
+        if header.name_key != *key || header.flags & ROW_FLAG_LIVING_RECORD == 0
+            || merkle_root_from_path(header.leaf(slot, blob)?.0, slot, &siblings) != self.0.record_root
+        {
+            return Err(BAD);
+        }
+        Ok(Some(r.0))
+    }
+}
+
 /// The compact root and index of living records under an account's fields.
 fn living_index(
     scope: [u8; 32],
@@ -1155,13 +1249,25 @@ impl VpirCompactMirror {
     }
 
     pub(crate) fn respond(&self, key: &BsgsSubringKskUpload, queries: &Queries) -> Result<Replies, NamingError> {
+        self.respond_staged(&self.stage(key)?, queries)
+    }
+
+    pub(crate) fn stage(&self, key: &BsgsSubringKskUpload) -> Result<[BsgsPrestagedMasks; 3], NamingError> {
+        let [gap, header, blob] = &self.tables;
+        Ok([gap.layer.prestage_ksk(key)?, header.layer.prestage_ksk(key)?, blob.layer.prestage_ksk(key)?])
+    }
+
+    pub(crate) fn respond_staged(
+        &self,
+        masks: &[BsgsPrestagedMasks; 3],
+        queries: &Queries,
+    ) -> Result<Replies, NamingError> {
         let answer = |i: usize| -> Result<_, NamingError> {
             let t = &self.tables[i];
             if queries[i].active_rows != READ_ROWS[i] {
                 return Err(BAD);
             }
-            let masks = t.layer.prestage_ksk(key)?;
-            Ok(t.layer.respond_slice(&t.weight, &queries[i], &masks)?)
+            Ok(t.layer.respond_slice(&t.weight, &queries[i], &masks[i])?)
         };
         Ok([answer(0)?, answer(1)?, answer(2)?])
     }
@@ -1783,6 +1889,33 @@ pub(crate) mod tests {
             batch_seq: 1,
         };
         VpirSnapshot::living(SCOPE, 2, ctx, entries.into()).unwrap()
+    }
+
+    #[test]
+    fn short_openings_authenticate_gap_record_sidecar_and_account() {
+        let s = snapshot();
+        let served = s.clone().into_openings().unwrap();
+        let raw = served.preimage();
+        let pin = s.dir_state_commit().unwrap();
+        let reader = ShortReader::new(raw, &pin, &s.root).unwrap();
+        let mut wrong = *raw;
+        wrong[17] ^= 1;
+        assert!(ShortReader::new(&wrong, &pin, &s.root).is_err());
+        for i in [0, 1, 2] {
+            let key = locator(i + 1).derive_zero_committee_keys().unwrap().0;
+            let answer = served.answer(&key).unwrap();
+            let expected = s.entries.get(i as usize).map(Vec::as_slice);
+            assert_eq!(reader.verify(&key, &answer).unwrap(), expected);
+            for at in [0, 8, 108, 1707, answer.len() - 1] {
+                let mut changed = answer.clone();
+                changed[at] ^= 1;
+                assert!(reader.verify(&key, &changed).is_err());
+            }
+            assert!(reader.verify(&key, &answer[1..]).is_err());
+            let mut longer = answer;
+            longer.push(0);
+            assert!(reader.verify(&key, &longer).is_err());
+        }
     }
 
     fn pair(s: &VpirSnapshot) -> (VpirCompactMirror, VpirActiveClient) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Single-use compact reader. A pinned descriptor carries the complete
+//! Single-use and ordered, key-cached compact readers. A pinned descriptor carries the complete
 //! encrypted snapshot, never projections or server-made evaluation masks.
 //! The three queries travel together: two rows of the packed gap buckets, one
 //! header and two rows of the packed sidecars, for every key.
@@ -8,7 +8,7 @@ use crate::toprf::ToprfPublicParams;
 use crate::vpir::{
     account_shape, CompactRecordHeaderRow, DirectoryPreimage, EpochContext, Index, Pending as ActivePending, Verified,
     VpirClientVerifierState, VpirCompactMirror, VpirSnapshot, COMPACT_RECORD_ROW_BYTES, READ_ROWS,
-    ROW_FLAG_LIVING_RECORD,
+    LOOKUPS_PER_KEY, ROW_FLAG_LIVING_RECORD,
 };
 
 const MAGIC: &[u8; 8] = b"DRGACT05";
@@ -17,7 +17,7 @@ const BAD: NamingError = NamingError::PirConfig("invalid compact directory");
 
 /// An immutable directory, with no access to the reader's verifier.
 pub struct RecordServer {
-    mirror: VpirCompactMirror,
+    mirror: std::sync::Arc<VpirCompactMirror>,
     pub descriptor: Vec<u8>,
 }
 
@@ -65,7 +65,7 @@ impl RecordServer {
         let pin = &snapshot.context.toprf_key_commit;
         let descriptor = descriptor(&snapshot.root, &index.preimage, pin, params, &snapshot.entries)?;
         Ok(Self {
-            mirror: VpirCompactMirror::compile_indexed(snapshot, index)?,
+            mirror: std::sync::Arc::new(VpirCompactMirror::compile_indexed(snapshot, index)?),
             descriptor,
         })
     }
@@ -91,7 +91,37 @@ impl RecordServer {
 
     pub fn answer(&self, bytes: &[u8]) -> Result<Vec<u8>, NamingError> {
         let (key, body) = bytes.split_at_checked(KEY_BYTES).ok_or(BAD)?;
-        let key = ReaderKey::from_bytes(key).ok_or(BAD)?;
+        self.register(key)?.answer(body)
+    }
+
+    /// Bind one upload to this snapshot and this ordered connection.
+    pub fn register(&self, upload: &[u8]) -> Result<Registered, NamingError> {
+        if upload.len() != KEY_BYTES {
+            return Err(BAD);
+        }
+        let key = ReaderKey::from_bytes(upload).ok_or(BAD)?;
+        Ok(Registered { mirror: self.mirror.clone(), masks: self.mirror.stage(&key.0)?, next: 0 })
+    }
+}
+
+/// Drop the connection on loss of ordering. Each side derives the layer
+/// offsets from the same ordinal. The server needs no global registry.
+pub struct Registered {
+    mirror: std::sync::Arc<VpirCompactMirror>,
+    masks: [BsgsPrestagedMasks; 3],
+    next: usize,
+}
+
+impl Registered {
+    /// Zero-based query number on the registered stream.
+    pub fn ordinal(&self) -> usize {
+        self.next
+    }
+
+    pub fn answer(&mut self, body: &[u8]) -> Result<Vec<u8>, NamingError> {
+        if self.next >= LOOKUPS_PER_KEY {
+            return Err(BAD);
+        }
         let mut r = Bytes(body);
         let mut read = |p: BsgsSubringLayerParams, rows: usize| -> Result<_, NamingError> {
             let w = words(&mut r, rows * p.k).ok_or(BAD)?;
@@ -99,7 +129,7 @@ impl RecordServer {
                 layer: p.layer,
                 k: p.k,
                 active_rows: rows,
-                row_offset: 0,
+                row_offset: self.next * rows,
                 b_packed: w
                     .into_iter()
                     .map(|x| {
@@ -118,9 +148,10 @@ impl RecordServer {
             return Err(BAD);
         }
         let mut out = Vec::new();
-        for response in self.mirror.respond(&key.0, &queries)? {
+        for response in self.mirror.respond_staged(&self.masks, &queries)? {
             out.extend(pack_bits(&response.b_star, STREAM_Q_BITS));
         }
+        self.next += 1;
         Ok(out)
     }
 }
@@ -272,11 +303,33 @@ impl Records {
     }
 
     pub fn ask(self, key: &Digest50, random: &[u8; 32]) -> Result<(Vec<u8>, Asked), NamingError> {
-        // `parse` rebuilt this index to the descriptor's own account preimage,
-        // whose hash is `self.state`, and compared the root it gives.
-        let mut state = VpirClientVerifierState::with_index(&self.snapshot, self.index, random)?;
-        let (queries, pending) = state.begin(*key)?;
-        let mut out = state.ksk().to_bytes(&CONFIG);
+        let (mut out, reader) = self.session(random)?;
+        let (request, pending) = reader.ask(key)?;
+        out.extend(request);
+        Ok((out, pending))
+    }
+
+    /// Send the upload once. Later requests contain only the selections.
+    /// The mirror can link queries using the same evaluation key.
+    pub fn session(self, random: &[u8; 32]) -> Result<(Vec<u8>, Session), NamingError> {
+        let state = VpirClientVerifierState::with_index(&self.snapshot, self.index, random)?;
+        Ok((state.ksk().to_bytes(&CONFIG), Session { state, next: 0 }))
+    }
+}
+
+pub struct Session {
+    state: VpirClientVerifierState,
+    next: usize,
+}
+
+impl Session {
+    /// Only a successfully verified response returns a usable reader.
+    pub fn ask(mut self, key: &Digest50) -> Result<(Vec<u8>, Asked), NamingError> {
+        if self.next >= LOOKUPS_PER_KEY {
+            return Err(BAD);
+        }
+        let (queries, pending) = self.state.begin(*key)?;
+        let mut out = Vec::new();
         for query in queries {
             let residues: Vec<_> = query
                 .b_packed
@@ -285,46 +338,81 @@ impl Records {
                 .collect();
             out.extend(pack_bits(&residues, STREAM_Q_BITS));
         }
-        Ok((out, Asked { state, pending }))
+        Ok((out, Asked { reader: self, pending }))
     }
 }
 
 pub struct Asked {
-    state: VpirClientVerifierState,
+    reader: Session,
     pending: ActivePending,
 }
 
 impl Asked {
     /// Even a framing error consumes the session and drops every sketch.
     pub fn finish(self, b: &[u8]) -> Result<Option<Vec<u8>>, NamingError> {
+        self.finish_next(b).map(|(row, _)| row)
+    }
+
+    pub fn finish_next(mut self, b: &[u8]) -> Result<(Option<Vec<u8>>, Session), NamingError> {
         let mut r = Bytes(b);
         let mut read = |p: BsgsSubringLayerParams, rows: usize| -> Result<_, NamingError> {
             Ok(BsgsSubringResponse {
-                row_offset: 0,
+                row_offset: self.reader.next * rows,
                 active_rows: rows,
                 n_cols: p.n_cols,
                 b_star: words(&mut r, rows * p.n_cols).ok_or(BAD)?,
             })
         };
-        let [g, h, b] = self.state.params();
+        let [g, h, b] = self.reader.state.params();
         let replies = [read(g, READ_ROWS[0])?, read(h, READ_ROWS[1])?, read(b, READ_ROWS[2])?];
         if !r.0.is_empty() {
             return Err(BAD);
         }
-        match self.state.finish(self.pending, replies)? {
-            Verified::Missing(_) => Ok(None),
+        let row = match self.reader.state.finish(self.pending, replies)? {
+            Verified::Missing(_) => None,
             Verified::Row(h, blob) => {
                 let mut row = h.to_bytes();
                 row.extend(blob);
-                Ok(Some(row))
+                Some(row)
             }
-        }
+        };
+        self.reader.next += 1;
+        Ok((row, self.reader))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_upload_serves_consecutive_distinct_slots() {
+        let snapshot = crate::vpir::tests::snapshot();
+        let server = RecordServer::from_snapshot(&snapshot, None).unwrap();
+        let commit = snapshot.dir_state_commit().unwrap();
+        let records = Records::read_pinned(&server.descriptor, &snapshot.root, &commit).unwrap();
+        let (upload, mut reader) = records.session(&[6; 32]).unwrap();
+        assert_eq!(upload.len(), KEY_BYTES);
+        assert!(server.register(&upload[1..]).is_err());
+        let mut registered = server.register(&upload).unwrap();
+        let mut size = None;
+        for i in [0, 2, 1] {
+            let expected = snapshot.entries.get(i);
+            let key = expected.map_or([88; 50], |e| e[12..62].try_into().unwrap());
+            let (q, pending) = reader.ask(&key).unwrap();
+            assert_eq!(*size.get_or_insert(q.len()), q.len());
+            assert!(q.len() < KEY_BYTES);
+            assert!(registered.answer(&q[1..]).is_err());
+            let reply = registered.answer(&q).unwrap();
+            let (row, next) = pending.finish_next(&reply).unwrap();
+            assert_eq!(row.as_ref(), expected);
+            reader = next;
+        }
+        let (q, pending) = reader.ask(&[89; 50]).unwrap();
+        let mut reply = registered.answer(&q).unwrap();
+        reply.push(0);
+        assert!(pending.finish_next(&reply).is_err());
+    }
 
     #[test]
     fn active_codec_checks_roots_and_all_three_reply_frames() {

@@ -355,3 +355,47 @@ fn a_request_proof_is_accepted_for_its_request_only() {
     assert!(VerifiedRequest::from_proof(&q, &proven).is_err());
     assert!(prove(&q, &state, &[9; 32]).is_err());
 }
+
+/// Components of the paper's two-of-three lookup, without proof or ticket
+/// costs. The wire benchmark measures those separately with the same quorum.
+#[test]
+#[ignore = "paper component timings, use --profile measure"]
+fn directory_arithmetic_costs() {
+    assert!(!cfg!(debug_assertions));
+    println!("COST debug assertions {}", cfg!(debug_assertions));
+    fn timed<T>(name: &str, f: impl FnOnce() -> T) -> T {
+        let t = std::time::Instant::now();
+        let out = std::hint::black_box(f());
+        println!("COST toprf.{name} = {:.6} ms", t.elapsed().as_secs_f64() * 1e3);
+        out
+    }
+    let (p, seats) = committee(2, 3);
+    let seed = input_seed(b"GLOBAL", b"alice").unwrap();
+    let (b, state) = timed("blind", || blind(&p, &seed, &[21; 32]));
+    let w = RequestWitness::of(&p, &state).unwrap();
+    let c = w.commitment();
+    let public = timed("public_vector", || RequestPublic::derive(&p, &b, &c));
+    assert!(public.holds(&w));
+    let quorum = p.quorum(&[0, 1]).unwrap();
+    let mut sum = [0u64; DEGREE];
+    for seat in &seats[..2] {
+        let mut key = vec![[0u64; DEGREE]; RANK];
+        for sub in seat.subshares.iter().filter(|s| owner(s.subset, quorum) == seat.id) {
+            for (k, part) in key.iter_mut().zip(sub.key.iter()) {
+                add_assign(k, &lift(part));
+            }
+        }
+        let mut rng = XofRng::from_seed([seat.id as u8; 32]);
+        let y = timed("share_inner_and_noise", || {
+            let mut y = inner(&b[..], &key);
+            add_assign(&mut y, &smudge(&mut rng));
+            y
+        });
+        add_assign(&mut sum, &y);
+    }
+    let value = timed("unblind_and_round", || {
+        sub_assign(&mut sum, &inner(&lift_all(&state.r), &p.master_pk[..]));
+        round(&sum, radius(p.subsets(), 2)).unwrap()
+    });
+    assert_eq!(value, round(&noiseless(&seats, &seed), 0).unwrap());
+}
