@@ -19,7 +19,13 @@ mkdir -p "$OUT" "$WEB/public/gate"
 # Which sources these are of, for the page to say. Nothing says it while they are being made.
 rm -f "$OUT/COMMIT"
 OF="$(node scripts/commit.mjs --modules)"
-bash wallet-ext/wallet-wasm/build.sh "$OUT"
+bash wallet-ext/wallet-wasm/build.sh "$OUT" || {
+  rc=$?
+  # Only the isolated browser fixture can exercise an oversized wallet.
+  # Production builds and the size gate still fail on the same bytes.
+  if [[ $rc != 65 || ${2:-} != --browser-fixture || $WEB == "$PWD" || ! -s $OUT/wallet.wasm ]]; then exit "$rc"; fi
+  echo "Browser fixture only. The wallet failed its production size check." >&2
+}
 node scripts/wallet-calls-check.mjs "$OUT/wallet.wasm"
 bash ../../panzk/scripts/build_passkey_wasm.sh "$DEST_ROOT/panzk/docs/panzk_passkey.wasm"
 for module in prover credentials names art; do bash wallet-ext/module.sh "$module" "$OUT" threads; done

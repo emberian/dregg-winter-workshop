@@ -34,7 +34,8 @@ SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
 # Use the same window and length hint as scripts/pack.mjs. The production
 # build also checks the actual .br payload and its decompressed contents.
 PACKED="$(node -e 'const z = require("node:zlib"), { constants: c } = z, b = require("node:fs").readFileSync(process.argv[1]); console.log(z.brotliCompressSync(b, { params: { [c.BROTLI_PARAM_LGWIN]: c.BROTLI_MAX_WINDOW_BITS, [c.BROTLI_PARAM_SIZE_HINT]: b.length } }).length)' "$OUT/wallet.wasm")"
-[ "$PACKED" -le 340000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 340,000" >&2; exit 1; }
 # A bare /root also matches the protocol label whir/root on a root build.
 ! LC_ALL=C grep -aFq -- "${HOME%/}/" "$OUT/wallet.wasm" || { echo "wallet.wasm names $HOME" >&2; exit 1; }
+# Exit 65 only for a complete, validated module that exceeds the size limit.
+[ "$PACKED" -le 340000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 340,000" >&2; exit 65; }
 echo "$OUT/wallet.wasm $SIZE bytes, $PACKED under Brotli"

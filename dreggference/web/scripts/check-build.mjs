@@ -107,7 +107,7 @@ async function spendBudget(stage, bytes) {
 }
 
 // The browser gates use this same production build, outside the hard-linked sources.
-function buildPage(stage) {
+function buildPage(stage, ...options) {
   const page = join(stage, "dreggference/web");
   mkdirSync(cache, { recursive: true });
   if (env.WEB_BUILD_TOOLS === "1") tools(stage);
@@ -120,14 +120,14 @@ function buildPage(stage) {
       !["src/wasm", "public/gate"].includes(relative(web, path)),
   });
   symlinkSync(join(web, "node_modules"), join(page, "node_modules"), "dir");
-  run("npm", ["run", "build:wasm", "--", stage]);
+  run("npm", ["run", "build:wasm", "--", stage, ...options]);
   run("npm", ["run", "build"], page);
 }
 
 // Keep the real HTTP run independent of the full site build. Reuse the
 // same toolchains and build just the two modules that the wallet loads.
 if (process.argv[2] === "--stage") {
-  buildPage(resolve(process.argv[3]));
+  buildPage(resolve(process.argv[3]), "--browser-fixture");
 } else if (env.FLOW_OWNER_TEST === "1") {
   test("a reopened web wallet collects a private swap on a vault-backed localnet", () => {
     const target = resolve(process.env.CARGO_TARGET_DIR || join(root, "target"));
