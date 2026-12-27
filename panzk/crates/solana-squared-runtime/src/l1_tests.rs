@@ -2807,6 +2807,31 @@ fn a_check_ahead_survives_restart_and_costs_the_same() {
     assert!(loser.execute_action(&second).is_err());
     loser.tidy().unwrap();
     assert_eq!(loser.settler_funds().unwrap(), (funds - fees(&race), 0));
+    // The producer observed cursor 0. By the time it starts checking 3,
+    // the vault has already reached 1 or 2. We can still check the exact
+    // remaining suffix. A different suffix cannot spend a lamport.
+    race.warp_slots(n.manifest.slot_len).unwrap();
+    let mut post = right.ledger().clone();
+    let (target, build) = prove_payments(&n, &race, &mut post, &keys[0], &[]);
+    let target = build(&target, n.certify(&target, &[0, 1, 2]));
+    let prefix = [h, header, end].map(|b| b.digest(&HostKeccak256));
+    let queued = target.clone().prepare_after(prefix.to_vec()).unwrap();
+    let mut wrong = prefix;
+    wrong[2][0] ^= 1;
+    let wrong = target.prepare_after(wrong.to_vec()).unwrap();
+    let one = n.open();
+    one.execute_action(&first).unwrap();
+    for (cursor, v) in [(1, &one), (2, &control)] {
+        v.warp_slots(4 * n.manifest.slot_len).unwrap();
+        let purse = v.payer_lamports().unwrap().unwrap();
+        assert!(v.execute_action(&wrong).is_err());
+        assert_eq!(v.payer_lamports().unwrap().unwrap(), purse);
+        assert!(v.execute_action(&queued).unwrap() > 0);
+        assert_eq!(v.observe_vault().unwrap().seq, cursor);
+    }
+    let purse = race.payer_lamports().unwrap().unwrap();
+    assert_eq!(race.execute_action(&queued).unwrap(), 0);
+    assert_eq!(race.payer_lamports().unwrap().unwrap(), purse);
 }
 
 /// A backlog with its proofs already available, unevenly distributed over
@@ -2878,6 +2903,18 @@ fn replay_queue(n: &Net, control: &InMemoryLiteSvmL1, jobs: &[L1Action], payers:
     println!("ten private batches, {used} checked early, {serial} -> {now} ms, {} -> {} lamports", fees(control), fees(&l));
     assert_eq!(l.observe_vault().unwrap().state, control.observe_vault().unwrap().state);
     assert!(fees(&l) <= fees(control));
+    // Check each purse separately. Overpayment on one must not be hidden
+    // by another's saving. Reclaim the kept check after comparing fees.
+    for (key, client) in payers.iter().zip(&clients) {
+        let paid = l.rpc.fees_paid(&key.pubkey());
+        assert!(paid <= control.rpc.fees_paid(&key.pubkey()));
+        let start = l.needs_to_settle(&n.manifest.execution).unwrap();
+        let (liquid, held) = client.settler_funds().unwrap();
+        assert_eq!(start, liquid + held + paid);
+        client.tidy().unwrap();
+        let (liquid, held) = client.settler_funds().unwrap();
+        assert_eq!((held, liquid + l.rpc.fees_paid(&key.pubkey())), (0, start));
+    }
     assert!(now * 2 <= serial);
 }
 
